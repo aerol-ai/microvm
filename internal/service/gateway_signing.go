@@ -87,7 +87,8 @@ var (
 	// gatewayKeysRefused is aerolvm_gateway_keys_refused_total{key=reason}:
 	// entries a node did not take. "unverified" is an entry the data ring
 	// did not sign, such as a key the cell added; "conflict" is two keys
-	// under one key id in one generation.
+	// under one key id in one generation. A ring-signed entry of another
+	// use is skipped, never counted here (offerLocked).
 	gatewayKeysRefused = expvar.NewMap("aerolvm_gateway_keys_refused_total")
 )
 
@@ -490,6 +491,10 @@ func (m *gatewayKeyMirror) clock() time.Time {
 // offerLocked takes the entries of one answer and returns the highest
 // generation in it that verified whole. Each entry must verify under the
 // data ring's keys; one that does not is refused and counted. A
+// ring-signed entry of another use (a cloud-identity key, say), or of a
+// use this build cannot read (a newer build's), is skipped and not
+// counted: the record carries every use, so counting it would page
+// SandboxdGatewayKeysRefused on every read of every node in the cell. A
 // generation that names one key id with two keys is refused whole. A
 // generation below the mirror's is ignored; the same one adds its keys; a
 // higher one replaces them.
@@ -509,6 +514,13 @@ func (m *gatewayKeyMirror) offerLocked(entries [][]byte) uint64 {
 	bad := map[uint64]bool{}
 	for _, raw := range entries {
 		e, _, err := signedkey.Verify(ks, signedkey.UseSandboxToken, raw)
+		if errors.Is(err, signedkey.ErrWrongUse) || errors.Is(err, signedkey.ErrMalformed) {
+			// Verify checks the signature first and returns its refusals
+			// as pkg/signing's errors, so these two are entries the data
+			// ring signed: another use, or a payload this build cannot
+			// read. Not a key anyone added.
+			continue
+		}
 		kid, ok := e.TokenKeyID()
 		if err != nil || !ok {
 			gatewayKeysRefused.Add("unverified", 1)

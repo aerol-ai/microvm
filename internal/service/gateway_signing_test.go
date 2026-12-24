@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"expvar"
@@ -27,6 +28,7 @@ import (
 	"github.com/aerol-ai/microvm/pkg/sandboxtoken"
 	"github.com/aerol-ai/microvm/pkg/secrets"
 	"github.com/aerol-ai/microvm/pkg/signedkey"
+	"github.com/aerol-ai/microvm/pkg/signing"
 )
 
 // signerSecret is the kube-apiserver for the one signer Secret: GET, and a
@@ -491,6 +493,72 @@ func TestGatewayMirrorGenerations(t *testing.T) {
 	m.ring = func() *secrets.Cipher { return nil }
 	if got := offer(entryFor(t, ring, newOtherKey(signedkey.GatewayKeyIDBit|8), 9)); got != 0 {
 		t.Fatal("an offer with no ring")
+	}
+}
+
+// The cell's record carries the entries of every use in one generation. A
+// ring-signed entry of another use (cloud identity), or of a use this
+// build cannot read, is skipped: the generation and its token keys are
+// taken, and nothing is counted as refused, so SandboxdGatewayKeysRefused
+// does not page on every read once another use is published (review F7).
+// An entry of another use that the ring did not sign is still refused.
+func TestGatewayMirrorSkipsOtherUses(t *testing.T) {
+	ring := newTestCipher(t)
+	now := time.Unix(1_900_000_000, 0)
+	m := &gatewayKeyMirror{ring: func() *secrets.Cipher { return ring }, now: func() time.Time { return now }, triedAt: now}
+	offer := func(entries ...[]byte) uint64 { m.mu.Lock(); defer m.mu.Unlock(); return m.offerLocked(entries) }
+	root, err := ring.RingSigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	idKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := func(signer *secrets.Cipher, gen uint64) []byte {
+		t.Helper()
+		r, err := signer.RingSigningKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := signedkey.Sign(r, signedkey.Entry{Use: signedkey.UseCloudIdentity, KeyID: "id-key_1", Generation: gen, Public: &idKey.PublicKey})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	// A use no build reads yet: a token entry's payload with its use byte
+	// changed, signed by the ring.
+	payload, err := signedkey.Encode(signedkey.Entry{Use: signedkey.UseSandboxToken, KeyID: strconv.FormatUint(uint64(signedkey.GatewayKeyIDBit|7), 10), Generation: 2, Public: newOtherKey(1).priv.Public()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload[1] = 4
+	future, err := signing.Sign(root, signing.KindSigningKey, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unverified, conflict := refusedCount("unverified"), refusedCount("conflict")
+	a, b := newOtherKey(signedkey.GatewayKeyIDBit|1), newOtherKey(signedkey.GatewayKeyIDBit|2)
+	if got := offer(entryFor(t, ring, a, 2), identity(ring, 2), future); got != 2 {
+		t.Fatalf("generation 2 with other uses: %d", got)
+	}
+	if _, ok := m.key(a.kid); !ok {
+		t.Fatal("the token key of generation 2 was not taken")
+	}
+	if got := offer(entryFor(t, ring, b, 3), identity(ring, 3)); got != 3 {
+		t.Fatalf("generation 3 with an identity entry: %d", got)
+	}
+	if _, ok := m.key(b.kid); !ok {
+		t.Fatal("the token key of generation 3 was not taken")
+	}
+	if u, c := refusedCount("unverified"), refusedCount("conflict"); u != unverified || c != conflict {
+		t.Fatalf("refused moved: unverified %d to %d, conflict %d to %d", unverified, u, conflict, c)
+	}
+	// Another use is no way around the root check.
+	if offer(identity(newTestCipher(t), 4)); refusedCount("unverified") != unverified+1 {
+		t.Fatal("an identity entry the ring did not sign was not refused")
 	}
 }
 
