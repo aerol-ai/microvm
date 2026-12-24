@@ -451,3 +451,48 @@ func TestLargestStateFitsTheSecret(t *testing.T) {
 		t.Fatalf("Open of the largest state = %d revoked, %v", len(got.Revoked), err)
 	}
 }
+
+// P3-17: the state's JSON field names are a stored format. Every gateway's
+// Secret holds them, so a renamed field makes each stored state unreadable
+// (Open refuses a field it does not know) and every gateway stops signing.
+// These literals hold every field a version 1 and a version 2 state can
+// have, written out by hand: a renamed or dropped field fails here.
+func TestOpenGoldenJSON(t *testing.T) {
+	const tok = `"token_keys":[` +
+		`{"id":1073741825,"seed":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","created":1800000000,"not_after":1800090000},` +
+		`{"id":1073741826,"seed":"CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg=","created":1800080000}]`
+	v1 := `{"version":1,"generation":4,` + tok + `}`
+	v2 := `{"version":2,"generation":4,` + tok + `,` +
+		`"approval_keys":[` +
+		`{"id":1073741825,"seed":"CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=","created":1800000000,"not_after":1800090000},` +
+		`{"id":1073741826,"seed":"CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo=","created":1800080000}],` +
+		`"identity":{"version":7,"content_sha256":"CwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCws=",` +
+		`"approval":"c2lnbmVkIGFwcHJvdmFs","helm_sha256":"DAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw="},` +
+		`"revoked":{"tok_0123456789ab":1810000000,"tok_ba9876543210":1820000000}}`
+	wantV1 := goodState()
+	wantV1.Version = 1
+	ring := dataRing(t)
+	for name, tc := range map[string]struct {
+		plain string
+		want  State
+	}{"version 1": {v1, wantV1}, "version 2": {v2, goodStateV2()}} {
+		sealed, err := ring.EncryptWithAAD([]byte(tc.plain), stateAAD(testWhere))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _, err := Open(ring, testWhere, sealed)
+		if err != nil || !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("%s: Open = %+v, %v", name, got, err)
+		}
+	}
+	// And this build writes those names: a state sealed here is the
+	// version 2 literal, field for field.
+	sealed, _, err := Seal(ring, testWhere, goodStateV2())
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, _, err := ring.OpenWithKeyID(sealed, stateAAD(testWhere))
+	if err != nil || string(plain) != v2 {
+		t.Fatalf("Seal wrote:\n%s\nwant:\n%s\n(%v)", plain, v2, err)
+	}
+}
