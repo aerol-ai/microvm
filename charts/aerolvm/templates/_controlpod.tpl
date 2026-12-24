@@ -81,7 +81,7 @@ containers:
         {{- if $edge }}
         # Caddy's admin API first, as on the worker (finding F15).
         for _ in $(seq 1 60); do
-          (exec 3<>/dev/tcp/127.0.0.1/2019) 2>/dev/null && break
+          [ -S {{ include "aerolvm.caddyAdminSocket" $root }} ] && break
           sleep 1
         done
         {{- end }}
@@ -136,7 +136,7 @@ containers:
       - { name: SB_DOMAIN, value: {{ $root.Values.edge.domain | quote }} }
       - { name: SB_PUBLIC_HOST, value: {{ $root.Values.edge.domain | quote }} }
       - { name: SB_INGRESS_ADVERTISE_HOST, value: {{ $root.Values.edge.domain | quote }} }
-      - { name: SB_CADDY_ADMIN_URL, value: "http://127.0.0.1:2019" }
+      - { name: SB_CADDY_ADMIN_URL, value: "unix://{{ include "aerolvm.caddyAdminSocket" $root }}" }
       - { name: SB_CADDY_SERVER_ID, value: srv0 }
       - { name: SB_L4_TLS_LISTEN, value: ":443" }
       - { name: SB_L4_TLS_FALLBACK, value: "127.0.0.1:8443" }
@@ -200,6 +200,7 @@ containers:
       - { name: tmp, mountPath: /tmp }
       {{- if $edge }}
       - { name: edge-cert, mountPath: /etc/aerolvm/tls, readOnly: true }
+      - { name: caddy-admin, mountPath: {{ include "aerolvm.caddyAdminDir" $root }} }
       {{- end }}
       {{- if and $gateway $kubeAPI }}
       - { name: agent-sandbox-tls, mountPath: /etc/aerolvm/agent-sandbox-api, readOnly: true }
@@ -224,6 +225,7 @@ containers:
       - { name: edge-tls, mountPath: /etc/aerolvm/tls, readOnly: true }
       - { name: edge-data, mountPath: /data }
       - { name: edge-state, mountPath: /config }
+      - { name: caddy-admin, mountPath: {{ include "aerolvm.caddyAdminDir" $root }} }
       {{- with include "aerolvm.publicSocketMount" $root }}{{ . | nindent 6 }}{{ end }}
   {{- end }}
 volumes:
@@ -258,5 +260,9 @@ volumes:
         - { key: tls.crt, path: tls.crt }
   - { name: edge-data, emptyDir: {} }
   - { name: edge-state, emptyDir: {} }
+  # Caddy's admin socket (aerolvm.caddyAdminDir): the edge and the agent
+  # mount it, both uid 65532, and this pod runs no sandbox, so the folder
+  # stays as the kubelet makes it.
+  - { name: caddy-admin, emptyDir: {} }
   {{- end }}
 {{- end -}}

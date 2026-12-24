@@ -25,6 +25,8 @@ The full record is the chart's **evidence pack**, [`EVIDENCE.md`](https://github
 
 Servers, gateways and the operator run under the `restricted` Pod Security level. The worker pod's `runtime` and `agent` containers are the one exception. With [privilege mode split](#privilege-mode), only `runtime` is.
 
+With HTTPS on, Caddy's admin API (it changes the edge's routes) listens on a Unix socket, `/run/aerolvm-caddy/admin.sock`, not on a port. Only the `edge` and `agent` containers mount its folder, and only uid 65532 and its group may open it. The `agent` opens it as uid 65532 on servers and gateways, as root in a worker in single mode, and as uid 65531 in split, which the `aerolvm` image adds to group 65532. That group comes from the image, as the WASM workers' group does, so keep the pod's `supplementalGroupsPolicy` at its default, `Merge`.
+
 ### Why the worker is privileged
 
 For every sandbox, the worker:

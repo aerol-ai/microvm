@@ -71,7 +71,7 @@ metadata:
 data:
   Caddyfile: |
     {
-    	admin localhost:2019
+    	admin unix/{{ include "aerolvm.caddyAdminSocket" . }}|0220
     	auto_https disable_redirects
     }
 

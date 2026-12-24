@@ -187,6 +187,11 @@ initContainers:
         chown 0:0 /run/aerolvm-egress
         chmod 0755 /run/aerolvm-egress
         chown 65532:65532 /run/aerolvm-egress
+        {{- if $root.Values.edge.enabled }}
+        chown 0:0 {{ include "aerolvm.caddyAdminDir" $root }}
+        chmod 0750 {{ include "aerolvm.caddyAdminDir" $root }}
+        chown 65532:65532 {{ include "aerolvm.caddyAdminDir" $root }}
+        {{- end }}
         {{- if $isolate }}
         chown 0:0 {{ $jailBase }}
         chmod 0755 {{ $jailBase }}
@@ -211,6 +216,9 @@ initContainers:
       - { name: supervisor-state, mountPath: /var/lib/aerolvm-supervisor }
       - { name: state, mountPath: /var/lib/sandboxd }
       - { name: run-egress, mountPath: /run/aerolvm-egress }
+      {{- if $root.Values.edge.enabled }}
+      - { name: caddy-admin, mountPath: {{ include "aerolvm.caddyAdminDir" $root }} }
+      {{- end }}
       {{- if $isolate }}
       - { name: isolate-jail, mountPath: {{ $jailBase }} }
       {{- end }}
@@ -513,6 +521,14 @@ containers:
         {{- else }}
         mkdir -p /var/lib/sandboxd/mounts /run/sandboxd
         chmod 0700 /var/lib/sandboxd/mounts /run/sandboxd
+        {{- if $root.Values.edge.enabled }}
+        # Caddy's admin socket folder, open to everyone as the kubelet
+        # makes an emptyDir: Caddy's, and closed to every other user, before
+        # sandboxd starts a WASM worker in this container. Owner first:
+        # Caddy may be making its socket there now.
+        chown 65532:65532 {{ include "aerolvm.caddyAdminDir" $root }}
+        chmod 0750 {{ include "aerolvm.caddyAdminDir" $root }}
+        {{- end }}
         {{- end }}
         {{- if $root.Values.edge.enabled }}
         # Caddy's admin API first, as systemd orders the two on a VM:
@@ -521,7 +537,7 @@ containers:
         # install that exposes only HTTP ports would never serve :443
         # (finding F15).
         for _ in $(seq 1 60); do
-          (exec 3<>/dev/tcp/127.0.0.1/2019) 2>/dev/null && break
+          [ -S {{ include "aerolvm.caddyAdminSocket" $root }} ] && break
           sleep 1
         done
         {{- end }}
@@ -710,7 +726,7 @@ containers:
       - { name: SB_ENABLE_CADDY, value: "true" }
       - { name: SB_DOMAIN, value: {{ $root.Values.edge.domain | quote }} }
       - { name: SB_PUBLIC_HOST, value: {{ $root.Values.edge.domain | quote }} }
-      - { name: SB_CADDY_ADMIN_URL, value: "http://127.0.0.1:2019" }
+      - { name: SB_CADDY_ADMIN_URL, value: "unix://{{ include "aerolvm.caddyAdminSocket" $root }}" }
       - { name: SB_CADDY_SERVER_ID, value: srv0 }
       - { name: SB_L4_TLS_LISTEN, value: ":443" }
       - { name: SB_L4_TLS_FALLBACK, value: "127.0.0.1:8443" }
@@ -815,6 +831,11 @@ containers:
       # The certificate alone, to see it change: sandboxd never
       # needs the key.
       - { name: edge-cert, mountPath: /etc/aerolvm/tls, readOnly: true }
+      # Caddy's admin socket. sandboxd only connects to it, which a
+      # read-only mount allows. In split, split-folders (root) has set the
+      # folder, so the agent mounts it read only: no root process writes in
+      # a folder the agent writes. In single the agent sets it itself.
+      - { name: caddy-admin, mountPath: {{ include "aerolvm.caddyAdminDir" $root }}{{ if $split }}, readOnly: true{{ end }} }
       {{- end }}
   {{- if $root.Values.edge.enabled }}
   - name: edge
@@ -841,6 +862,7 @@ containers:
       - { name: edge-tls, mountPath: /etc/aerolvm/tls, readOnly: true }
       - { name: edge-data, mountPath: /data }
       - { name: edge-state, mountPath: /config }
+      - { name: caddy-admin, mountPath: {{ include "aerolvm.caddyAdminDir" $root }} }
       {{- with include "aerolvm.publicSocketMount" $root }}{{ . | nindent 6 }}{{ end }}
   {{- end }}
   - name: egress
@@ -963,5 +985,8 @@ volumes:
         - { key: tls.crt, path: tls.crt }
   - { name: edge-data, emptyDir: {} }
   - { name: edge-state, emptyDir: {} }
+  # Caddy's admin socket (aerolvm.caddyAdminDir): the edge and the agent
+  # mount it, no other container.
+  - { name: caddy-admin, emptyDir: {} }
   {{- end }}
 {{- end -}}

@@ -263,6 +263,14 @@ sandboxd would refuse to start, so a mistake shows at `helm install`, not as
 crash-looping pods.
 */}}
 {{- define "aerolvm.publicSocketDir" -}}/run/sandboxd-public{{- end -}}
+{{- /* Caddy's admin API, on a unix socket in a volume only the edge and the
+agent mount (as scripts/install.sh does on a VM): on loopback every process
+in the pod's network could reach it. Caddy, uid 65532, makes the socket
+with mode 0220; the agent opens it as 65532 on a server or gateway, as
+root in privilege mode single, and as 65531 in split, which the agent
+image lists in group 65532 (packaging/images/aerolvm.Dockerfile). */ -}}
+{{- define "aerolvm.caddyAdminDir" -}}/run/aerolvm-caddy{{- end -}}
+{{- define "aerolvm.caddyAdminSocket" -}}{{ include "aerolvm.caddyAdminDir" . }}/admin.sock{{- end -}}
 {{- /* One folder down: the volume's own root belongs to root, and sandboxd,
 not root on a server or gateway, sets its socket folder's owner and mode. */ -}}
 {{- define "aerolvm.publicSocket" -}}{{ include "aerolvm.publicSocketDir" . }}/api/api.sock{{- end -}}
