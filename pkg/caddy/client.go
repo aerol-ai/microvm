@@ -853,6 +853,9 @@ func (c *Client) sendJSONDetail(ctx context.Context, method, target string, body
 // caddyErr formats an admin-API failure with Caddy's own explanation when it
 // gave one, so the status code is never the only clue.
 func caddyErr(what string, status int, detail string) error {
+	if err := certificateFilesError(detail); err != nil {
+		return fmt.Errorf("%s failed: %d: %w", what, status, err)
+	}
 	if detail == "" {
 		return fmt.Errorf("%s failed: %d", what, status)
 	}

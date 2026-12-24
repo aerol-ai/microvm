@@ -86,7 +86,9 @@ func (c *Client) Batch(ctx context.Context, fn func() error) error {
 
 // do is the one place admin requests leave the client: to the open batch if
 // there is one, otherwise to Caddy. Config mutations are serialized here
-// (admin_lock.go) unless the caller already holds the admin lock.
+// (admin_lock.go) unless the caller already holds the admin lock. A config
+// write Caddy refuses because its certificate files did not load comes
+// back as ErrEdgeCertificateFiles (refusedForCertificateFiles).
 func (c *Client) do(req *http.Request) (*http.Response, error) {
 	if mutatesConfig(req.Method) && !holdsAdminLock(req.Context()) {
 		c.adminMu.Lock()
@@ -97,7 +99,11 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 	if c.batch != nil {
 		return c.batch.RoundTrip(req)
 	}
-	return c.httpClient.Do(req)
+	resp, err := c.httpClient.Do(req)
+	if err != nil || !mutatesConfig(req.Method) || resp.StatusCode < http.StatusInternalServerError {
+		return resp, err
+	}
+	return refusedForCertificateFiles(resp)
 }
 
 // sendDirect bypasses the gate (the batch commit holds it).

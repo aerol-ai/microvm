@@ -88,7 +88,7 @@ It can:
 - cordon, evacuate, mark as gone, prepare for an upgrade, and delete your own gateways and workers, once they have joined;
 - say who it is (`aerolvm whoami`).
 
-It cannot do anything else. It cannot make a server join token, start or roll back an upgrade, move one sandbox by hand, make an API token, or read a sandbox or a secret. It cannot act on the orchestrator's servers. Any other call gets `403`, and so does any new call a later release adds, until that release allows it. A change to a node the orchestrator does not know yet gets `404`, or `503` while a server catches up after a restart.
+It cannot do anything else. It cannot make a server join token, start or roll back an upgrade, move one sandbox by hand, make an API token, or read a sandbox or a secret. It cannot act on the orchestrator's servers. Any other call gets `403`, and so does any new call a later release adds, until that release allows it. A change to a node the orchestrator does not know gets `404`. A server that is not the leader asks the leader first, because its own copy can be a little behind. You get `503` instead while a server catches up after a restart, or when it cannot reach the leader.
 
 Evacuate, mark as gone and delete do move or stop the sandboxes on that node. So if the credential leaks, the holder can take all your gateways and workers out of service. They cannot reach another customer's nodes: each customer has an orchestrator of their own. Keep the Secret as you keep any admin secret, and replace the token if it may have leaked.
 

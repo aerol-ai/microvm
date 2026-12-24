@@ -26,6 +26,7 @@ import (
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
 	"github.com/aerol-ai/microvm/operator/internal/aerolapi"
+	"github.com/aerol-ai/microvm/pkg/identitywire"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
@@ -82,7 +83,15 @@ type fakeAPI struct {
 	// liveCreated is a listed token's created_at, by id, when a test sets
 	// one (the servers send it; names alone carry the operator's).
 	liveCreated map[string]time.Time
-	listErr     error
+	// liveCreatedBy is a listed token's created_by, by id, as the servers
+	// record it: identitywire.AdminTokenCreator for the admin token, else
+	// the id of the token that made it. CreateToken fills it.
+	liveCreatedBy map[string]string
+	// secretIDs is each token secret's id, so CreateToken can name the
+	// token that made the next. CreateToken fills it; a test adds the
+	// tokens it seeds.
+	secretIDs map[string]string
+	listErr   error
 
 	// nodeErr, when set, answers every GetNode: a server that cannot be
 	// reached, or a leader change.
@@ -144,11 +153,23 @@ func (b *fakeBound) CreateToken(_ context.Context, name, role, team, expiresIn s
 	if b.liveTokens == nil {
 		b.liveTokens = map[string]string{}
 	}
-	b.liveTokens["tok_"+strconv.Itoa(b.tokSeq)] = name
+	id, secret := "tok_"+strconv.Itoa(b.tokSeq), "avm_secret_"+strconv.Itoa(b.tokSeq)
+	b.liveTokens[id] = name
+	createdBy := b.secretIDs[b.cred.Token]
+	if b.cred.Token == string(adminSecret().Data["token"]) {
+		createdBy = identitywire.AdminTokenCreator
+	}
+	if b.liveCreatedBy == nil {
+		b.liveCreatedBy = map[string]string{}
+	}
+	if b.secretIDs == nil {
+		b.secretIDs = map[string]string{}
+	}
+	b.liveCreatedBy[id], b.secretIDs[secret] = createdBy, id
 	return aerolapi.CreatedAPIToken{
-		APIToken: aerolapi.APIToken{ID: "tok_" + strconv.Itoa(b.tokSeq), Name: name, Role: role, Team: team,
+		APIToken: aerolapi.APIToken{ID: id, Name: name, Role: role, Team: team, CreatedBy: createdBy,
 			CreatedAt: now.Truncate(time.Second), ExpiresAt: now.Truncate(time.Second).Add(life)},
-		Token: "avm_secret_" + strconv.Itoa(b.tokSeq),
+		Token: secret,
 	}, nil
 }
 
@@ -173,7 +194,7 @@ func (b *fakeBound) ListTokens(context.Context) ([]aerolapi.APIToken, error) {
 	}
 	var out []aerolapi.APIToken
 	for id, name := range b.liveTokens {
-		out = append(out, aerolapi.APIToken{ID: id, Name: name, CreatedAt: b.liveCreated[id]})
+		out = append(out, aerolapi.APIToken{ID: id, Name: name, CreatedAt: b.liveCreated[id], CreatedBy: b.liveCreatedBy[id]})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil

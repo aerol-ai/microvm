@@ -908,6 +908,72 @@ quotas, an AWS KMS quota increase, more HSM sessions), or lower
 `SB_SECRET_PROVIDER_MAX_INFLIGHT` on every node. The re-check and the sweep
 use their own two slots and never take a create's.
 
+### Data ring rewrap needed
+
+`SandboxdDataRingRewrapNeeded`: a remote gateway or worker on Kubernetes
+starts its data ring from the operator's Secret (its log says `data ring:
+starting from the operator's copy`), and that file is wrapped under a key
+version that is not the key store's current one. sandboxd does not rewrap
+this file itself: the fix would last only until the pod is made again, and
+nodes would hold different files.
+
+1. Bump `orchestrator.remote.dataRing.rewrapGeneration` on the AerolCluster.
+   The operator runs one Job under the worker service account. The Job has
+   no Kubernetes API rights and reads the Secret read-only. It rewraps the
+   ring, checks that the new file opens to the same keys, and hands the new
+   file back in its termination message.
+2. The operator checks the file is the same ring, writes it to your Secret
+   (keeping the old file as `wrapped.prev`) and to the node Secrets. Each
+   node takes it at its next re-check (5 minutes); nothing restarts.
+3. Retire the old key version (for Vault, raise `min_decryption_version`)
+   only when both hold:
+   - `status.dataRing.rewrap` shows every pod on the new wrapping
+     (`podsUpdated` equals `podsTotal`), and
+   - `aerolvm_key_rows_stale` is 0 on every gateway and worker. Each
+     cluster secret row (sandbox env, registry and mount credentials)
+     wraps its own data key under the key store, not under the ring. The
+     hourly sweep moves those rows, not the Job, and until it has, a
+     retired version leaves them unreadable.
+
+AWS KMS rotates a key in place: there is no old version to retire. Do not
+move a cell to another AWS KMS key. A row's wrapped key does not name its
+KMS key, so the sweep cannot find the rows under the old key, and they need
+it for as long as they exist: it must stay enabled. A change to the
+key-store Secret (such as `SB_SECRET_AWS_KMS_KEY_ID`) also reaches a
+running gateway or worker only when its pod starts again.
+
+If the Job fails, the Secret is not touched: `status.dataRing.rewrap.message`
+and the Job's log say why. A ring with too many retired keys for a
+termination message (about 40 retired keys) is refused: retire old keys in
+the ring first.
+
+### Data ring copy refused
+
+`SandboxdDataRingCopyRefused`: the operator's Secret holds a data ring file
+this node does not take, because it is another ring, an older state of this
+ring (a key it holds is gone or back from retired), or because this node's
+key store identity cannot open it. The node keeps the copy it runs on.
+
+After a restart it tries the Secret's file, and tries again a few times
+when the key store is throttled or down. It falls back to `wrapped.prev`
+only when that file holds the same keys in the same states (another
+wrapping of them). Otherwise it does not start: it never starts from an
+older state, which would seal with a key that is not the current one. The
+log names the key and version it needs.
+
+1. Read the node's log (`data ring: the operator's copy was not taken`).
+2. Another ring or an older state: put back your Secret's ring at the state
+   the cluster's `status.dataRing` records (its `fingerprint` and `keys`).
+   The operator raises the `DataRing` condition, False, for this too.
+3. Cannot open: give the worker identity decrypt rights on the key named,
+   or put back a wrapping it can open.
+
+A cluster restored without its status (Velero's default) rebuilds
+`status.dataRing` from the operator's own node Secrets, in the cluster's
+namespace or the worker namespace. If none of them is the cluster's, the
+`DataRing` condition stays False (`RingUnknown`) until you name the ring
+with the `aerolvm.io/accept-data-ring` annotation the condition gives.
+
 ### Rotate the key-store key
 
 - **Vault / OpenBao:** `vault write -f transit/keys/<key>/rotate`. The hourly

@@ -142,6 +142,19 @@ func startPKCS11Helper(cfg config.Config, logger *slog.Logger) (pkcs11Helper, fu
 // the wrapped file's ring through the key store with custody "wrapped"
 // (generated on a fresh single node).
 func openServerKey(ctx context.Context, cfg config.Config, w secrets.DataKeyWrapper, logger *slog.Logger) (*secrets.Cipher, error) {
+	// A remote node on Kubernetes starts from the operator's copy of its
+	// data ring (Phase 4a.1): its current wrapping, else the one before the
+	// last rewrap. Neither opening stops the boot here, naming the key
+	// each one needs.
+	if cfg.CredentialKeyWrappedSource != "" && cfg.CredentialKeyCustody == secrets.CustodyWrapped {
+		f, ok, err := secrets.OpenManagedRing(secrets.ContextWithBackgroundPurpose(ctx, "boot"), w, cfg.CredentialKeyWrappedSource, cfg.CredentialKeyWrappedPath)
+		if err != nil {
+			return nil, err
+		}
+		if ok && logger != nil {
+			logger.Info("data ring: starting from the operator's copy", "source", cfg.CredentialKeyWrappedSource, "wrapped_under", secrets.WrappingWords(f))
+		}
+	}
 	exists := func(path string) bool {
 		if path == "" {
 			return false

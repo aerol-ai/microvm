@@ -922,6 +922,7 @@ jobs:
           bash scripts/build-caddy.sh build --output "$RUNNER_TEMP/caddy"
           "$RUNNER_TEMP/caddy" list-modules | grep -qx 'layer4'
           "$RUNNER_TEMP/caddy" list-modules | grep -qx 'http.reverse_proxy.upstreams.aerolvm_route'
+          "$RUNNER_TEMP/caddy" list-modules | grep -qx 'admin.api.aerolvm_tls_pairs'
           "$RUNNER_TEMP/caddy" version
           go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 -mode=binary -scan module "$RUNNER_TEMP/caddy"
 
@@ -1518,6 +1519,8 @@ jobs:
             exit 1
           fi
           helm template t charts/aerolvm $cluster $remote --set cluster.orchestrator.remote.dataRing.provider=vault --set cluster.orchestrator.remote.dataRing.vaultTokenSecret=tok --show-only templates/cluster.yaml | grep -q 'provider: "vault"' || { echo "::error::the vault data ring did not render"; exit 1; }
+          # A rewrap (orchestrator.remote.dataRing.rewrapGeneration) renders as a number.
+          helm template t charts/aerolvm $cluster $remote --set cluster.orchestrator.remote.dataRing.rewrapGeneration=3 --show-only templates/cluster.yaml | grep -q 'rewrapGeneration: 3$' || { echo "::error::rewrapGeneration did not render"; exit 1; }
           if helm template t charts/aerolvm $control --set identity.enabled=false >/dev/null 2>&1; then
             echo "::error::an orchestrator-only cell with identity off rendered"
             exit 1

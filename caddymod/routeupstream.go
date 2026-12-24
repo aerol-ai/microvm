@@ -1,4 +1,6 @@
-// Package caddymod holds AerolVM's Caddy plugins.
+// Package caddymod holds AerolVM's Caddy plugins: the upstream source below,
+// and admin.api.aerolvm_tls_pairs (tlspairs.go), which checks a certificate
+// and key pair before sandboxd makes Caddy load it again.
 //
 // http.reverse_proxy.upstreams.aerolvm_route finds a sandbox host's upstream
 // by asking the sandboxd route responder (internal/routedns) for its A

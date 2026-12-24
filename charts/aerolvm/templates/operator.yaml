@@ -95,6 +95,15 @@ rules:
   - apiGroups: [""]
     resources: [events]
     verbs: [create, patch]
+  {{- if eq $ns $workerNS }}
+  # A remote cell's data ring rewrap (orchestrator.remote.dataRing.
+  # rewrapGeneration): one Job in the workers' namespace, so this
+  # namespace's Role alone. It adds no power the pods right above does not
+  # give already.
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [get, list, watch, create, delete]
+  {{- end }}
   {{- if and (eq $ns $.Release.Namespace) ($.Values.enterprise | default dict).enabled }}
   # Enterprise mode: the servers take the admin token only from their own
   # pod, so the operator makes its own API token through a port-forward to

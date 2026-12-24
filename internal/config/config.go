@@ -696,6 +696,14 @@ type Config struct {
 	// CredentialKeyWrappedPath is the wrapped server-key file used when
 	// CredentialKeyCustody=wrapped. SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH.
 	CredentialKeyWrappedPath string
+	// CredentialKeyWrappedSource is the operator's copy of a remote node's
+	// wrapped data ring on Kubernetes (its Secret, mounted read-only), with
+	// the wrapping before the last rewrap next to it as <path>.prev. When
+	// set, sandboxd starts from the first of the two that opens, takes a
+	// later wrapping of the same ring from it, and never rewraps its key
+	// file itself: the operator's rewrap Job does (Phase 4a.1, review
+	// P2-2). SB_CREDENTIAL_KEY_WRAPPED_SOURCE.
+	CredentialKeyWrappedSource string
 	// CredentialKeyRingPath is custody=file's server-key ring, written by
 	// `sandboxd key rotate` (plans/customer-key-custody.md §13).
 	// SB_CREDENTIAL_KEY_RING_PATH; empty means KeyRingPath's default.
@@ -2824,6 +2832,7 @@ func load(keyTool bool) (Config, error) {
 		CredentialEncryptionKeyPath:       getEnv("SB_CREDENTIAL_ENCRYPTION_KEY_PATH", "/var/lib/sandboxd/credential_encryption.key"),
 		CredentialKeyCustody:              strings.ToLower(strings.TrimSpace(getEnv("SB_CREDENTIAL_KEY_CUSTODY", "file"))),
 		CredentialKeyWrappedPath:          getEnv("SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH", "/var/lib/sandboxd/credential_encryption.key.wrapped"),
+		CredentialKeyWrappedSource:        strings.TrimSpace(os.Getenv("SB_CREDENTIAL_KEY_WRAPPED_SOURCE")),
 		CredentialKeyRingPath:             strings.TrimSpace(os.Getenv("SB_CREDENTIAL_KEY_RING_PATH")),
 		MountsRootPath:                    getEnv("SB_MOUNTS_ROOT", "/var/lib/sandboxd/mounts"),
 		MountsCredentialsRuntimeDir:       getEnv("SB_MOUNTS_CRED_DIR", "/run/sandboxd"),
@@ -3194,7 +3203,9 @@ func load(keyTool bool) (Config, error) {
 		cfg.OTELTracesEnabled = true
 	}
 
-	if cfg.PATToken == "" {
+	// `sandboxd key` serves nothing: the operator's rewrap Job (Phase 4a.1)
+	// runs it with the key store's settings alone.
+	if cfg.PATToken == "" && !keyTool {
 		return Config{}, errors.New("SB_PAT_TOKEN is required")
 	}
 	cfg.WasmCodeRunModules = wasmCodeRunModules(getEnv("SB_WASM_CODERUN_MODULES", ""), cfg.WasmStandardModules)
@@ -3947,6 +3958,9 @@ func load(keyTool bool) (Config, error) {
 		if err := checkControlRing(cfg); err != nil {
 			return Config{}, err
 		}
+	}
+	if err := checkManagedRing(cfg); err != nil {
+		return Config{}, err
 	}
 	if err := cfg.loadPATScopeConfig(); err != nil {
 		return Config{}, err

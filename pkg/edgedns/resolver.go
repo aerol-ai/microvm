@@ -17,7 +17,8 @@ import (
 // "tcp://host:port" to ask over TCP only (through a tunnel such as
 // kubectl port-forward, which carries TCP alone). A lookup that gets no
 // answer is asked again of the next server, and a server that let a query
-// time out is asked last after that. No servers is the machine's own.
+// time out is asked last after that (askInTurn has the details). No
+// servers is the machine's own.
 func NewResolver(servers []string) (Resolver, error) {
 	if len(servers) == 0 {
 		return net.DefaultResolver, nil
@@ -37,7 +38,7 @@ func NewResolver(servers []string) (Resolver, error) {
 			return nil, fmt.Errorf("DNS server %q: not an address, a host name or host:port", s)
 		}
 		addr := net.JoinHostPort(host, port)
-		list.servers = append(list.servers, &server{addr: addr, r: oneServer(network, addr)})
+		list.servers = append(list.servers, &server{addr: addr, rank: len(list.servers), r: oneServer(network, addr)})
 	}
 	return list, nil
 }
@@ -67,12 +68,14 @@ func oneServer(network, addr string) *net.Resolver {
 type serverList struct{ servers []*server }
 
 // server is one DNS server: the address it is asked at, which errors
-// name, and the resolver that asks it.
+// name, its place in the order given, and the resolver that asks it.
 type server struct {
 	addr string
+	rank int
 	r    *net.Resolver
-	// silent: its last query timed out with no reply. Later lookups ask it
-	// after the servers that reply. A check makes 4 to 6 lookups under one
+	// timeouts is how many of its queries in a row timed out with no
+	// reply. A server with any is silent: later lookups ask it after the
+	// servers that reply. A check makes 4 to 6 lookups under one
 	// deadline, and a silent first server took its share of each, half
 	// the time left every time, until a live server 120 ms away no longer
 	// had the time to answer (review of #1940, P3-R2-2). A server that
@@ -80,8 +83,19 @@ type server struct {
 	// servers refuse the load balancer's name (another zone) at once, and
 	// must still be asked first for the zone's names, where a recursive
 	// resolver may hold a cached "no such name".
-	silent atomic.Bool
+	//
+	// One timeout may be a blip, and a silent server listed first may be
+	// the zone's own, which knows a record a later resolver still caches
+	// as missing. So a "no such name" from a later server is final only
+	// after each silent server listed before it has timed out twice
+	// (askInTurn; review of #1940, P3-R3-1).
+	timeouts atomic.Int32
 }
+
+// deadAfter is how many timeouts in a row end a silent server's second
+// chance: a server that let two queries in a row time out is down, not
+// blipping, and asking it again would only take time from the check.
+const deadAfter = 2
 
 func (l *serverList) LookupHost(ctx context.Context, host string) ([]string, error) {
 	return askInTurn(ctx, l, func(ctx context.Context, r *net.Resolver) ([]string, error) {
@@ -97,36 +111,75 @@ func (l *serverList) LookupCNAME(ctx context.Context, host string) (string, erro
 
 // askInTurn returns the first server's answer, and moves to the next server
 // only when one gives none: a name it says does not exist is an answer.
-// The servers go in the order given, those whose last query timed out
-// last. Each server gets an even share of the time left, so one that never
-// replies cannot use up the caller's whole deadline.
+// The servers go in the order given, the silent ones (whose last query
+// timed out) last. Each server gets an even share of the time left, so one
+// that never replies cannot use up the caller's whole deadline.
+//
+// A "no such name" is final at once, unless a silent server was listed
+// before the server that gave it. That silent server is then asked too,
+// with at most half the time left, unless it has timed out twice in a row:
+// one timeout may be a short blip on the zone's own server, while the
+// later server is a resolver that still caches "no such name" for a record
+// just fixed (review of #1940, P3-R3-1). Its answer wins; when it gives
+// none, the "no such name" stands.
 func askInTurn[T any](ctx context.Context, l *serverList, lookup func(context.Context, *net.Resolver) (T, error)) (T, error) {
-	silent := make([]bool, len(l.servers))
-	for i, s := range l.servers {
-		silent[i] = s.silent.Load()
+	type turn struct {
+		s        *server
+		timeouts int32
 	}
-	order := make([]*server, 0, len(l.servers))
-	for _, last := range []bool{false, true} {
-		for i, s := range l.servers {
-			if silent[i] == last {
-				order = append(order, s)
+	order := make([]turn, 0, len(l.servers))
+	for _, silent := range []bool{false, true} {
+		for _, s := range l.servers {
+			if n := s.timeouts.Load(); (n > 0) == silent {
+				order = append(order, turn{s, n})
 			}
 		}
 	}
+	// held is a "no such name" not yet final, and the rank of the server
+	// that gave it; -1 when there is none.
+	var held T
+	var heldErr error
+	heldRank := -1
+	recheck := func(t turn) bool { return t.s.rank < heldRank && t.timeouts < deadAfter }
 	var v T
 	var err error
-	for i, s := range order {
+	for i, t := range order {
+		if heldRank >= 0 && !recheck(t) {
+			continue
+		}
+		// Without a held answer, this server and those after it share the
+		// time left. With one, the servers still to recheck share half of
+		// it at most, and the rest stays for the caller's next lookup.
+		share := len(order) - i
+		if heldRank >= 0 {
+			share = 1
+			for _, rest := range order[i:] {
+				if recheck(rest) {
+					share++
+				}
+			}
+		}
 		sctx, cancel := ctx, context.CancelFunc(func() {})
 		if deadline, ok := ctx.Deadline(); ok {
-			sctx, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(order)-i))
+			sctx, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(share))
 		}
-		v, err = lookup(sctx, s.r)
+		v, err = lookup(sctx, t.s.r)
 		cancel()
-		err = askedOf(err, s.addr)
-		s.silent.Store(timedOut(err))
-		if err == nil || notFound(err) {
-			return v, err
+		err = askedOf(err, t.s.addr)
+		if timedOut(err) {
+			t.s.timeouts.Add(1)
+		} else {
+			t.s.timeouts.Store(0)
 		}
+		switch {
+		case err == nil:
+			return v, nil
+		case notFound(err):
+			held, heldErr, heldRank = v, err, t.s.rank
+		}
+	}
+	if heldRank >= 0 {
+		return held, heldErr
 	}
 	return v, err
 }
