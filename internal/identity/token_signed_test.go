@@ -28,6 +28,9 @@ func keySetOf(t *testing.T, keys ...crypto.PublicKey) signing.KeySet {
 	return ks
 }
 
+// testCell is a cell id in the cluster id's form.
+var testCell = "sha256:" + strings.Repeat("c0", 32)
+
 func signedRecord() TokenRecord {
 	return TokenRecord{
 		ID:         "tok_0123456789ab",
@@ -53,11 +56,11 @@ func TestTokenRecordSignatureRoundTrip(t *testing.T) {
 		func() TokenRecord {
 			r := signedRecord()
 			r.CreatedBy = strings.Repeat("c", MaxCreatedByLen)
-			r.CreatedAt = r.CreatedAt.Add(123 * time.Nanosecond)
+			r.ExpiresAt = r.CreatedAt.Add(MaxSignedTokenLifetime)
 			return r
 		}(),
 	} {
-		signed, err := SignTokenRecord(key, r)
+		signed, err := SignTokenRecord(key, testCell, r)
 		if err != nil {
 			t.Fatalf("SignTokenRecord(%s): %v", r.Name, err)
 		}
@@ -65,7 +68,7 @@ func TestTokenRecordSignatureRoundTrip(t *testing.T) {
 			t.Fatalf("signed record of %d bytes", len(signed))
 		}
 		r.Version = 42
-		id, err := VerifyTokenRecord(keys, r, signed)
+		id, err := VerifyTokenRecord(keys, testCell, r, signed)
 		if err != nil {
 			t.Fatalf("VerifyTokenRecord(%s): %v", r.Name, err)
 		}
@@ -75,7 +78,7 @@ func TestTokenRecordSignatureRoundTrip(t *testing.T) {
 		// A copy that crossed the FSM as JSON and back keeps the same
 		// instants in another location: it still checks.
 		r.CreatedAt, r.ExpiresAt = r.CreatedAt.In(time.FixedZone("x", 3600)), r.ExpiresAt.Local()
-		if _, err := VerifyTokenRecord(keys, r, signed); err != nil {
+		if _, err := VerifyTokenRecord(keys, testCell, r, signed); err != nil {
 			t.Fatalf("the same record in another zone: %v", err)
 		}
 	}
@@ -89,21 +92,21 @@ func TestVerifyTokenRecordRefuses(t *testing.T) {
 	key := approvalKey(1)
 	keys := keySetOf(t, key.Public())
 	good := signedRecord()
-	signed, err := SignTokenRecord(key, good)
+	signed, err := SignTokenRecord(key, testCell, good)
 	if err != nil {
 		t.Fatal(err)
 	}
 	other := signedRecord()
 	other.ID, other.Name = "tok_ba9876543210", "other"
-	otherSigned, err := SignTokenRecord(key, other)
+	otherSigned, err := SignTokenRecord(key, testCell, other)
 	if err != nil {
 		t.Fatal(err)
 	}
-	foreign, err := SignTokenRecord(approvalKey(9), good)
+	foreign, err := SignTokenRecord(approvalKey(9), testCell, good)
 	if err != nil {
 		t.Fatal(err)
 	}
-	payload, err := tokenRecordPayload(good)
+	payload, err := tokenRecordPayload(testCell, good)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,6 +120,17 @@ func TestVerifyTokenRecordRefuses(t *testing.T) {
 	}
 	changedSig := bytes.Clone(signed)
 	changedSig[len(changedSig)-1] ^= 1
+	rawSigned := func(r TokenRecord) []byte {
+		s, err := signing.Sign(key, signing.KindTokenRecord, rawTokenPayload(testCell, r))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	tooLong, enrollment, subSecond := signedRecord(), signedRecord(), signedRecord()
+	tooLong.ExpiresAt = tooLong.CreatedAt.Add(MaxSignedTokenLifetime + time.Second)
+	enrollment.Role, enrollment.OwnerRef = controlplane.RoleEnrollment, ""
+	subSecond.ExpiresAt = subSecond.ExpiresAt.Add(500 * time.Millisecond)
 
 	with := func(f func(*TokenRecord)) TokenRecord { r := signedRecord(); f(&r); return r }
 	cases := []struct {
@@ -143,10 +157,30 @@ func TestVerifyTokenRecordRefuses(t *testing.T) {
 		{"a key entry's signature", good, asKeyEntry, signing.ErrWrongKind},
 		{"a changed signature byte", good, changedSig, signing.ErrBadSignature},
 		{"truncated", good, signed[:len(signed)/2], signing.ErrMalformed},
+		// Rules a gateway holds when it signs hold where a node checks
+		// too: a good signature over a record no gateway would sign is
+		// refused.
+		{"a life past the cap", tooLong, rawSigned(tooLong), ErrInvalidTokenRecord},
+		{"an enrollment token", enrollment, rawSigned(enrollment), ErrInvalidTokenRecord},
+		{"a sub-second expiry", subSecond, rawSigned(subSecond), ErrInvalidTokenRecord},
 	}
 	for _, c := range cases {
-		if id, err := VerifyTokenRecord(keys, c.r, c.signed); !errors.Is(err, c.want) || id != "" {
+		if id, err := VerifyTokenRecord(keys, testCell, c.r, c.signed); !errors.Is(err, c.want) || id != "" {
 			t.Errorf("%s: VerifyTokenRecord = %q, %v; want %v", c.name, id, err, c.want)
+		}
+	}
+	// A record signed for another cell names it, apart from a changed
+	// record, and is refused there.
+	id, err := VerifyTokenRecord(keys, "sha256:other", good, signed)
+	if !errors.Is(err, ErrTokenRecordOtherCell) || errors.Is(err, ErrTokenRecordMismatch) || id != "" || !strings.Contains(err.Error(), testCell) {
+		t.Fatalf("another cell: VerifyTokenRecord = %q, %v; want ErrTokenRecordOtherCell naming %s", id, err, testCell)
+	}
+	if _, err := VerifyTokenRecord(keys, "", good, signed); !errors.Is(err, ErrTokenRecordMismatch) {
+		t.Fatalf("a reader with no cell: %v, want ErrTokenRecordMismatch", err)
+	}
+	for _, p := range [][]byte{nil, make([]byte, tokenRecordFixedLen), append(make([]byte, tokenRecordFixedLen), 5, 'a')} {
+		if c, ok := tokenRecordCell(p); ok {
+			t.Fatalf("a payload of %d bytes names cell %q", len(p), c)
 		}
 	}
 }
@@ -165,13 +199,34 @@ func TestSignTokenRecordRefuses(t *testing.T) {
 		"expires when created":     with(func(r *TokenRecord) { r.ExpiresAt = r.CreatedAt }),
 		"expires before created":   with(func(r *TokenRecord) { r.ExpiresAt = r.CreatedAt.Add(-time.Second) }),
 		"a long creator":           with(func(r *TokenRecord) { r.CreatedBy = strings.Repeat("c", MaxCreatedByLen+1) }),
+		"a life past the cap":      with(func(r *TokenRecord) { r.ExpiresAt = r.CreatedAt.Add(MaxSignedTokenLifetime + time.Second) }),
+		// The cap is a contract (Q3: a year), not only a constant.
+		"a year and a second":     with(func(r *TokenRecord) { r.ExpiresAt = r.CreatedAt.Add(365*24*time.Hour + time.Second) }),
+		"an enrollment token":     with(func(r *TokenRecord) { r.Role, r.OwnerRef = controlplane.RoleEnrollment, "" }),
+		"a sub-second created at": with(func(r *TokenRecord) { r.CreatedAt = r.CreatedAt.Add(time.Nanosecond) }),
+		"a sub-second expiry":     with(func(r *TokenRecord) { r.ExpiresAt = r.ExpiresAt.Add(-time.Millisecond) }),
 	}
 	for name, r := range cases {
-		if s, err := SignTokenRecord(approvalKey(1), r); !errors.Is(err, ErrInvalidTokenRecord) {
+		if s, err := SignTokenRecord(approvalKey(1), testCell, r); !errors.Is(err, ErrInvalidTokenRecord) {
 			t.Errorf("%s: SignTokenRecord = %x, %v; want ErrInvalidTokenRecord", name, s, err)
 		}
 	}
-	if _, err := SignTokenRecord(nil, signedRecord()); !errors.Is(err, signing.ErrUnsupportedKey) {
+	for name, cell := range map[string]string{
+		"no cell":           "",
+		"a long cell":       strings.Repeat("c", MaxCellLen+1),
+		"a cell with space": "sha256: x",
+		"a cell with a tab": "sha256:\tx",
+		"a non-ASCII cell":  "sha256:é",
+		"a cell with DEL":   "sha256:\x7f",
+	} {
+		if s, err := SignTokenRecord(approvalKey(1), cell, signedRecord()); !errors.Is(err, ErrInvalidTokenRecord) {
+			t.Errorf("%s: SignTokenRecord = %x, %v; want ErrInvalidTokenRecord", name, s, err)
+		}
+	}
+	if _, err := SignTokenRecord(approvalKey(1), strings.Repeat("~", MaxCellLen), signedRecord()); err != nil {
+		t.Fatalf("a cell at the bound: %v", err)
+	}
+	if _, err := SignTokenRecord(nil, testCell, signedRecord()); !errors.Is(err, signing.ErrUnsupportedKey) {
 		t.Fatalf("no key: SignTokenRecord = %v, want ErrUnsupportedKey", err)
 	}
 }
@@ -181,11 +236,12 @@ func TestSignTokenRecordRefuses(t *testing.T) {
 // from the layout in token_signed.go rather than from the encoder.
 func TestTokenRecordPayloadLayout(t *testing.T) {
 	r := signedRecord()
-	r.CreatedAt = time.Unix(1_800_000_000, 7)
 	want := []byte{1}
 	want = append(want, r.SecretHash...)
-	want = binary.BigEndian.AppendUint64(want, 1_800_000_000_000_000_007)
-	want = binary.BigEndian.AppendUint64(want, uint64(r.ExpiresAt.UnixNano()))
+	want = binary.BigEndian.AppendUint64(want, 1_800_000_000_000_000_000)
+	want = binary.BigEndian.AppendUint64(want, 1_807_776_000_000_000_000)
+	want = append(want, 71)
+	want = append(want, testCell...)
 	want = append(want, 16)
 	want = append(want, "tok_0123456789ab"...)
 	want = append(want, 9)
@@ -196,8 +252,49 @@ func TestTokenRecordPayloadLayout(t *testing.T) {
 	want = append(want, "team:payments"...)
 	want = append(want, 0, 27)
 	want = append(want, "oidc:corp:alice@example.com"...)
-	got, err := tokenRecordPayload(r)
+	got, err := tokenRecordPayload(testCell, r)
 	if err != nil || !bytes.Equal(got, want) {
 		t.Fatalf("payload = %x, %v\nwant      %x", got, err, want)
+	}
+}
+
+// rawTokenPayload builds a record's signed bytes from the layout in
+// token_signed.go, with none of its rules: what a gateway on a build
+// without them would have signed.
+func rawTokenPayload(cell string, r TokenRecord) []byte {
+	b := []byte{1}
+	b = append(b, r.SecretHash...)
+	b = binary.BigEndian.AppendUint64(b, uint64(r.CreatedAt.UnixNano()))
+	b = binary.BigEndian.AppendUint64(b, uint64(r.ExpiresAt.UnixNano()))
+	for _, f := range []string{cell, r.ID, r.Name, string(r.Role), r.OwnerRef} {
+		b = append(b, byte(len(f)))
+		b = append(b, f...)
+	}
+	b = binary.BigEndian.AppendUint16(b, uint16(len(r.CreatedBy)))
+	return append(b, r.CreatedBy...)
+}
+
+// The 2262 bound is a Unix second, so a time's zone does not move it: the
+// same instant is taken or refused in every zone.
+func TestSignedTimeBound(t *testing.T) {
+	west, east := time.FixedZone("west", -3600), time.FixedZone("east", 3600)
+	for _, tc := range []struct {
+		name string
+		t    time.Time
+		ok   bool
+	}{
+		{"2261 in its zone, 2262 in UTC", time.Date(2261, 12, 31, 23, 30, 0, 0, west), false},
+		{"2262 in its zone, 2261 in UTC", time.Date(2262, 1, 1, 0, 30, 0, 0, east), true},
+		{"the last second", time.Unix(maxSignedUnix-1, 0), true},
+		{"the bound", time.Unix(maxSignedUnix, 0), false},
+		{"the first second", time.Unix(1, 0), true},
+		{"1970", time.Unix(0, 0), false},
+	} {
+		for _, zone := range []*time.Location{time.UTC, west, east, time.Local} {
+			_, err := signedNanos("t", tc.t.In(zone))
+			if (err == nil) != tc.ok {
+				t.Errorf("%s in %s: %v, want taken %v", tc.name, zone, err, tc.ok)
+			}
+		}
 	}
 }

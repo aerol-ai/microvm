@@ -9,6 +9,8 @@ import (
 	"math"
 	"strconv"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/aerol-ai/microvm/pkg/signing"
 )
@@ -23,17 +25,23 @@ import (
 // one, so the orchestrator cannot add a sign-in issuer or a binding.
 //
 // An approval names the version it was made against (Base) and the one it
-// makes (Base+1). So an approval of an old proposal cannot undo a newer
-// change: the version it was made against has moved on. It covers the
-// file by its SHA-256, because pkg/signing signs at most 4000 bytes and a
-// file may hold MaxFileBytes.
+// makes (Base+1), and the base by its file's SHA-256 too. So the approved
+// versions form a chain: an approval of an old proposal cannot undo a
+// newer change (its base has moved on), and after the gateways' Secret is
+// restored from a backup, the versions approved since then on the old line
+// do not follow the new line, though their numbers may. It covers the file
+// by its SHA-256, because pkg/signing signs at most 4000 bytes and a file
+// may hold MaxFileBytes. It names its cell, as a token record does.
 //
 //	format          1 byte: 1
 //	source          1 byte: 1 console, 2 helm
 //	base            8 bytes: the version it was made against, big-endian
+//	base sha256     32 bytes: SHA-256 of the base version's file; all zero
+//	                for base 0, the Helm file before any approval
 //	version         8 bytes: base + 1, big-endian
 //	content sha256  32 bytes: SHA-256 of the file's bytes
 //	approved at     8 bytes: Unix nanoseconds, big-endian, after 1970
+//	cell            1-byte length, then the cell's id
 //	proposal id     1-byte length, then the console's proposal id; length 0
 //	                for helm
 //	approver        2-byte length, then the approver's principal id
@@ -53,11 +61,15 @@ const (
 	MaxApproverLen = 1024
 )
 
-const signInApprovalFixedLen = 1 + 1 + 8 + 8 + 32 + 8
+const signInApprovalFixedLen = 1 + 1 + 8 + 32 + 8 + 32 + 8
 
-// ErrMalformedApproval is an approval this format does not make, or one
-// Encode refuses to make.
-var ErrMalformedApproval = errors.New("identity: malformed sign-in approval")
+var (
+	// ErrMalformedApproval is an approval this format does not make, or
+	// one Encode refuses to make.
+	ErrMalformedApproval = errors.New("identity: malformed sign-in approval")
+	// ErrApprovalOtherCell is a good approval made for another cell.
+	ErrApprovalOtherCell = errors.New("identity: sign-in approval was made for another cell")
+)
 
 // SignInSource is where an approved identity-file version came from.
 type SignInSource byte
@@ -85,11 +97,16 @@ func (s SignInSource) String() string {
 // SignInApproval is one approved identity-file version.
 type SignInApproval struct {
 	Source SignInSource
+	// Cell is the id of the cell it was made for (ValidCell).
+	Cell string
 	// ProposalID is the console proposal approved; empty for helm.
 	ProposalID string
 	// BaseVersion is the version the change was made against; 0 is the
 	// file before any approved version.
 	BaseVersion uint64
+	// BaseSHA256 is the SHA-256 of the base version's file, and all zero
+	// for base 0.
+	BaseSHA256 [32]byte
 	// Version is the version this approval makes: BaseVersion + 1.
 	Version uint64
 	// ContentSHA256 is the SHA-256 of the approved file's bytes.
@@ -110,11 +127,12 @@ func SignSignInApproval(key crypto.Signer, a SignInApproval) ([]byte, error) {
 }
 
 // VerifySignInApproval checks that signed is a sign-in approval by a key
-// in keys and returns it with the id of the key that signed it. keys must
-// hold only approval keys whose entries the data ring signed. Whether the
-// approval follows the version a reader holds, and whether the file's
-// bytes match ContentSHA256, are the reader's to check.
-func VerifySignInApproval(keys signing.KeySet, signed []byte) (SignInApproval, string, error) {
+// in keys, made for cell (the reader's own), and returns it with the id of
+// the key that signed it. keys must hold only approval keys whose entries
+// the data ring signed. Whether the approval follows the version a reader
+// holds (base and base hash), and whether the file's bytes match
+// ContentSHA256, are the reader's to check.
+func VerifySignInApproval(keys signing.KeySet, cell string, signed []byte) (SignInApproval, string, error) {
 	p, keyID, err := signing.Verify(keys, signing.KindSignInApproval, signed)
 	if err != nil {
 		return SignInApproval{}, "", fmt.Errorf("identity: sign-in approval: %w", err)
@@ -123,6 +141,9 @@ func VerifySignInApproval(keys signing.KeySet, signed []byte) (SignInApproval, s
 	if err != nil {
 		return SignInApproval{}, "", err
 	}
+	if a.Cell != cell {
+		return SignInApproval{}, "", fmt.Errorf("%w: %q", ErrApprovalOtherCell, a.Cell)
+	}
 	return a, keyID, nil
 }
 
@@ -130,36 +151,51 @@ func encodeSignInApproval(a SignInApproval) ([]byte, error) {
 	if err := a.check(); err != nil {
 		return nil, err
 	}
-	b := make([]byte, 0, signInApprovalFixedLen+1+len(a.ProposalID)+2+len(a.Approver))
+	b := make([]byte, 0, signInApprovalFixedLen+1+len(a.Cell)+1+len(a.ProposalID)+2+len(a.Approver))
 	b = append(b, signInApprovalFormat, byte(a.Source))
 	b = binary.BigEndian.AppendUint64(b, a.BaseVersion)
+	b = append(b, a.BaseSHA256[:]...)
 	b = binary.BigEndian.AppendUint64(b, a.Version)
 	b = append(b, a.ContentSHA256[:]...)
 	b = binary.BigEndian.AppendUint64(b, uint64(a.ApprovedAt.UnixNano()))
-	b = append(b, byte(len(a.ProposalID)))
-	b = append(b, a.ProposalID...)
+	for _, f := range []string{a.Cell, a.ProposalID} {
+		b = append(b, byte(len(f)))
+		b = append(b, f...)
+	}
 	b = binary.BigEndian.AppendUint16(b, uint16(len(a.Approver)))
 	return append(b, a.Approver...), nil
 }
 
+// cutShort cuts a field with a 1-byte length from the front of p.
+func cutShort(p []byte) (string, []byte, bool) {
+	if len(p) < 1 || len(p) < 1+int(p[0]) {
+		return "", nil, false
+	}
+	n := int(p[0])
+	return string(p[1 : 1+n]), p[1+n:], true
+}
+
 func decodeSignInApproval(p []byte) (SignInApproval, error) {
-	if len(p) < signInApprovalFixedLen+1 {
+	if len(p) < signInApprovalFixedLen {
 		return SignInApproval{}, ErrMalformedApproval
 	}
 	a := SignInApproval{
 		Source:      SignInSource(p[1]),
 		BaseVersion: binary.BigEndian.Uint64(p[2:10]),
-		Version:     binary.BigEndian.Uint64(p[10:18]),
-		ApprovedAt:  time.Unix(0, int64(binary.BigEndian.Uint64(p[50:58]))),
+		Version:     binary.BigEndian.Uint64(p[42:50]),
+		ApprovedAt:  time.Unix(0, int64(binary.BigEndian.Uint64(p[82:90]))),
 	}
-	copy(a.ContentSHA256[:], p[18:50])
+	copy(a.BaseSHA256[:], p[10:42])
+	copy(a.ContentSHA256[:], p[50:82])
 	rest := p[signInApprovalFixedLen:]
-	n := int(rest[0])
-	if len(rest) < 1+n+2 {
+	var ok bool
+	if a.Cell, rest, ok = cutShort(rest); !ok {
 		return SignInApproval{}, ErrMalformedApproval
 	}
-	a.ProposalID = string(rest[1 : 1+n])
-	a.Approver = string(rest[1+n+2:])
+	if a.ProposalID, rest, ok = cutShort(rest); !ok || len(rest) < 2 {
+		return SignInApproval{}, ErrMalformedApproval
+	}
+	a.Approver = string(rest[2:])
 	// Encoding again holds every other rule in one place: another format
 	// byte, a length that does not match its field, and whatever check
 	// refuses to write, a read refuses too.
@@ -184,26 +220,49 @@ func (a SignInApproval) check() error {
 	default:
 		return fmt.Errorf("%w: unknown %s", ErrMalformedApproval, a.Source)
 	}
+	if !ValidCell(a.Cell) {
+		return fmt.Errorf("%w: cell %q is not 1 to %d printable ASCII bytes", ErrMalformedApproval, a.Cell, MaxCellLen)
+	}
 	if a.BaseVersion == math.MaxUint64 || a.Version != a.BaseVersion+1 {
 		return fmt.Errorf("%w: version %d after base %d, want base + 1", ErrMalformedApproval, a.Version, a.BaseVersion)
+	}
+	// Version 0 is the Helm file the cell was installed with, which no
+	// approval covers, so it has no hash in the chain; every later base
+	// does.
+	if (a.BaseVersion == 0) != (a.BaseSHA256 == [32]byte{}) {
+		return fmt.Errorf("%w: base %d with a base hash of %x; want a hash for every base but 0", ErrMalformedApproval, a.BaseVersion, a.BaseSHA256)
 	}
 	if a.ContentSHA256 == ([32]byte{}) {
 		return fmt.Errorf("%w: no content hash", ErrMalformedApproval)
 	}
-	if a.ApprovedAt.Unix() <= 0 || a.ApprovedAt.Year() >= 2262 {
+	if a.ApprovedAt.Unix() <= 0 || a.ApprovedAt.Unix() >= maxSignedUnix {
 		return fmt.Errorf("%w: approved at %v is outside 1970 to 2261", ErrMalformedApproval, a.ApprovedAt)
 	}
 	if a.Approver == "" || len(a.Approver) > MaxApproverLen {
 		return fmt.Errorf("%w: approver of %d bytes, want 1 to %d", ErrMalformedApproval, len(a.Approver), MaxApproverLen)
 	}
-	// The approval command prints the approver: no byte of it may move
-	// the terminal or split a log line.
-	for i := 0; i < len(a.Approver); i++ {
-		if c := a.Approver[i]; c < 0x20 || c == 0x7f {
-			return fmt.Errorf("%w: approver has control byte %#x", ErrMalformedApproval, c)
-		}
+	// The approval command prints the approver: nothing in it may move the
+	// terminal, split a log line, or turn the text around.
+	if r, bad := unprintableRune(a.Approver); bad {
+		return fmt.Errorf("%w: approver has %U", ErrMalformedApproval, r)
 	}
 	return nil
+}
+
+// unprintableRune finds the first rune of s that may not be shown to an
+// admin: invalid UTF-8 (a lone 0x9B is a terminal's CSI), a C0 or C1
+// control or DEL, a line or paragraph separator, or a bidi control, which
+// reorders what a terminal shows.
+func unprintableRune(s string) (rune, bool) {
+	if !utf8.ValidString(s) {
+		return utf8.RuneError, true
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) || unicode.In(r, unicode.Zl, unicode.Zp) {
+			return r, true
+		}
+	}
+	return 0, false
 }
 
 // checkProposalID accepts 1 to MaxProposalIDLen bytes of A-Z, a-z, 0-9,
