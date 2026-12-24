@@ -22,6 +22,7 @@ Use them during incidents and during scheduled drills:
 | [identity-and-access.md](identity-and-access.md) | A `SandboxdBreakGlassPATUse`, `SandboxdPATScopeDrift` or `SandboxdIdentity*` alert fires; rotating the PAT or the scrape token; turning on `SB_PAT_SCOPE=host`; a PROXY-protocol mismatch breaks HTTPS. |
 | [cluster-brake.md](cluster-brake.md) | `SandboxdClusterBrakeHeld` or `SandboxdClusterNodeUnheardTooLong` fires: the leader holds failover because many workers died at once or a remote cell cannot prove a death; or a `SandboxdClusterGatewayVeto`, `SandboxdClusterLiveness*`, `SandboxdClusterGraceBelowWorkerLease` or `SandboxdClusterLinkServersMissing` alert fires. |
 | [cluster-upgrades.md](cluster-upgrades.md) | A `SandboxdRollout*` or `SandboxdMemberBelowActiveVersion` alert fires; a rollout failed, is stuck, or waits on a manual or skipped node. |
+| [byoc-route-wall.md](byoc-route-wall.md) | A `SandboxdOrchestratorCallRefused`, `SandboxdPeerCertificateWithoutRole`, `SandboxdRemoteForward*`, `SandboxdLinkRelayRefused` or `SandboxdSandboxRouteRefused` alert fires on a BYOC remote-mode node or an orchestrator node. |
 | [kubernetes.md](kubernetes.md) | An `AerolVM*` alert from the Helm chart fires, or a pod, machine, zone or the operator fails on a Kubernetes install. |
 
 ## Incident Roles

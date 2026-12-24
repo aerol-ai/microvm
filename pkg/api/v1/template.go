@@ -90,7 +90,7 @@ func (h *handlers) clusterListTemplatesWrap(w http.ResponseWriter, r *http.Reque
 		h.listTemplates(w, r)
 		return
 	}
-	if r.Header.Get(clusterTemplateAggregateHeader) != "1" && h.forwardTemplateToLeader(w, r, c, clusterTemplateAggregateHeader) {
+	if r.Header.Get(clusterTemplateAggregateHeader) != "1" && h.forwardListToLeader(w, r, c, clusterTemplateAggregateHeader) {
 		return
 	}
 
@@ -124,6 +124,9 @@ func templateListKey(tpl *models.Template) string {
 }
 
 func (h *handlers) forwardTemplateToLeader(w http.ResponseWriter, r *http.Request, c cluster.Client, routedHeader string) bool {
+	if refuseLeaderCall(w, r, c) {
+		return true
+	}
 	leaderID := strings.TrimSpace(c.Leader())
 	if leaderID == "" {
 		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster leader unavailable")
@@ -182,7 +185,7 @@ func (h *handlers) clusterTemplateItemWrap(local http.Handler) http.HandlerFunc 
 			local.ServeHTTP(w, r)
 			return
 		}
-		if r.Header.Get(clusterTemplateItemLeaderHeader) != "1" && h.forwardTemplateToLeader(w, r, c, clusterTemplateItemLeaderHeader) {
+		if r.Header.Get(clusterTemplateItemLeaderHeader) != "1" && !clusterRemoteMode(c) && h.forwardTemplateToLeader(w, r, c, clusterTemplateItemLeaderHeader) {
 			return
 		}
 		raw, err := apihttp.ReadJSONBody(w, r)
@@ -209,6 +212,14 @@ func (h *handlers) clusterTemplateItemWrap(local http.Handler) http.HandlerFunc 
 		peer, inventoryUnknown, ok := templateOwnerFromInventory(c, r.PathValue("id"))
 		if !ok {
 			peer, ok = templateOwnerFromCatalog(c, r.PathValue("id"))
+		}
+		if !ok && clusterRemoteMode(c) && h.templateInCatalog(r, r.PathValue("id")) {
+			if h.templateFromOwnWorkers(w, r, c, raw) {
+				return
+			}
+			// Every own template worker was asked and said 404, so the
+			// answer is 404 even while a heartbeat's inventory trails.
+			inventoryUnknown = false
 		}
 		if !ok {
 			if inventoryUnknown {
@@ -244,7 +255,7 @@ func templateOwnerFromInventory(c cluster.Client, templateID string) (cluster.Me
 	if c == nil {
 		return owner, false, false
 	}
-	for _, member := range c.Members() {
+	for _, member := range clusterSweepMembers(c) {
 		if !clusterTemplateMemberEligible(c, member) {
 			continue
 		}
@@ -283,7 +294,7 @@ func templateOwnerFromCatalog(c cluster.Client, templateID string) (cluster.Memb
 		return cluster.Member{}, false
 	}
 	byID := make(map[string]cluster.Member)
-	for _, member := range c.Members() {
+	for _, member := range clusterSweepMembers(c) {
 		if clusterTemplateMemberEligible(c, member) {
 			byID[member.NodeID] = member
 		}

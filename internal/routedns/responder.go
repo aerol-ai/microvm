@@ -76,6 +76,12 @@ type Responder struct {
 	Owner   *OwnerTable
 	Ingress *IngressIndex
 	Miss    MissLookup
+	// OwnerHost, when set, is where an ingress answer finds the owner's
+	// host, in place of the placement's: a remote-mode gateway's own gossip
+	// (BYOC route-wall review round 2 P0-C; the cell writes the placement,
+	// and must not choose where a sandbox's users are sent). An owner it
+	// does not know is answered as in flux.
+	OwnerHost func(nodeID string) (string, bool)
 
 	missGroup singleflight.Group
 	negMu     sync.Mutex
@@ -229,10 +235,19 @@ func (r *Responder) ingressTarget(host string) (net.IP, string, error) {
 	if e.OwnerNodeID == r.SelfNodeID && r.LocalIP != nil {
 		return r.LocalIP, "", nil
 	}
-	if ip := net.ParseIP(e.OwnerHost); ip != nil {
+	owner := e.OwnerHost
+	if r.OwnerHost != nil {
+		if owner, ok = r.OwnerHost(e.OwnerNodeID); !ok {
+			if platform && r.LocalIP != nil {
+				return r.LocalIP, "", nil // in flux: the local router answers 503
+			}
+			return nil, "", errNoAnswer
+		}
+	}
+	if ip := net.ParseIP(owner); ip != nil {
 		return ip, "", nil
 	}
-	return nil, e.OwnerHost, nil
+	return nil, owner, nil
 }
 
 func (r *Responder) isPlatformHost(host string) bool {

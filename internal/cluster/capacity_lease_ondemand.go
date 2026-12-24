@@ -133,7 +133,9 @@ func (c *Cluster) ensureOwnerLeases(ctx context.Context, cmd command) {
 			continue
 		}
 		m, ok := c.gossip.lookupMember(owner)
-		if !ok || !m.Alive || !CanOwnSandboxRole(m.Role) || m.InternalURL == "" {
+		// A node behind the link pushes its lease and refuses a pull
+		// (capacity_push.go): its next push is the fetch.
+		if !ok || !m.Alive || !CanOwnSandboxRole(m.Role) || m.InternalURL == "" || !pullsCapacity(m) {
 			continue
 		}
 		f, own := c.capacityLeases.joinOnDemand(owner, now)
