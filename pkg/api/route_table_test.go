@@ -106,11 +106,13 @@ var orchestratorRoutes = map[routetable.Listener][]string{
 
 // fleetTicketRoutes are the admin routes a fleet manager's ticket opens
 // (Phase 5 item 6), with the action its ticket must name. Placement
-// deletes, node deletes, token admin (except a server join token) and the
-// deny list stay with the customer's admin, so none of them is here. A new
-// entry gives Aerol a power on every customer's cell: a reviewer must see
-// it here.
+// deletes, token admin (except a server join token) and the deletes of
+// gateways and workers stay with the customer's admin, so none of them
+// is here: the three server-node rows take a ticket for a server only
+// (serverNodeRoutes). A new entry gives Aerol a power on every
+// customer's cell: a reviewer must see it here.
 var fleetTicketRoutes = map[string]string{
+	"POST /v1/cluster/brake/release":              "cluster.brake-release",
 	"POST /v1/cluster/nodes/{id}/cordon":          "node.cordon",
 	"POST /v1/cluster/nodes/{id}/drain":           "node.drain",
 	"POST /v1/cluster/nodes/{id}/evacuate":        "node.evacuate",
@@ -124,6 +126,9 @@ var fleetTicketRoutes = map[string]string{
 	"PUT /v1/cluster/upgrade/files/{sha256}":      "rollout.upload-file",
 	"POST /v1/cluster/leader/transfer":            "cluster.leader-transfer",
 	"POST /v1/cluster/join-tokens":                "cluster.server-join-token",
+	"DELETE /v1/cluster/nodes/{id}":               "server.delete",
+	"POST /v1/cluster/nodes/{id}/gone":            "server.gone",
+	"DELETE /v1/cluster/members/{id}":             "server.remove",
 }
 
 // aerolOnRemoteCellRoutes are the routes that, on a server of a remote
@@ -138,6 +143,16 @@ var aerolOnRemoteCellRoutes = []string{
 	"POST /v1/cluster/upgrade/rollback",
 	"POST /v1/cluster/upgrade/stop",
 	"PUT /v1/cluster/upgrade/files/{sha256}",
+}
+
+// serverNodeRoutes are the routes that, on a server of a remote cell, are
+// Aerol's when they name one of the cell's servers (AerolOnServerNode):
+// they take a server out of the cell or fence it. A new entry takes a
+// route on the servers from the customer's admin on a remote cell.
+var serverNodeRoutes = []string{
+	"DELETE /v1/cluster/members/{id}",
+	"DELETE /v1/cluster/nodes/{id}",
+	"POST /v1/cluster/nodes/{id}/gone",
 }
 
 // enrollmentRoutes are the routes a remote cell's operator calls with the
@@ -179,7 +194,7 @@ func TestRouteTableRules(t *testing.T) {
 	}
 	var gotOrch = map[routetable.Listener][]string{}
 	gotTicket := map[string]string{}
-	var gotAerol, gotEnroll []string
+	var gotAerol, gotEnroll, gotServerNode []string
 	for _, l := range routetable.Listeners() {
 		for _, p := range routetable.Patterns(l) {
 			row, _ := routetable.Lookup(l, p)
@@ -203,8 +218,16 @@ func TestRouteTableRules(t *testing.T) {
 				if !fleetticket.ValidAction(row.Ticket) {
 					t.Errorf("%s %q: action %q is not one a ticket can name", l, p, row.Ticket)
 				}
-			} else if row.Ticket != "" || row.AerolOnRemoteCell || row.BodyInPath {
+			} else if row.Ticket != "" || row.AerolOnRemoteCell || row.AerolOnServerNode || row.BodyInPath {
 				t.Errorf("%s %q: a ticket action, Aerol-only or body-in-path on a row that takes no ticket", l, p)
+			}
+			if row.AerolOnServerNode {
+				gotServerNode = append(gotServerNode, p)
+				// The leader reads the node from {id}; a row cannot be Aerol's
+				// whole and per node at once.
+				if !strings.Contains(p, "/{id}") || row.AerolOnRemoteCell || !row.Allows(routetable.Customer) {
+					t.Errorf("%s %q: a server-node row names its node in {id}, is not Aerol's whole, and keeps the customer's admin", l, p)
+				}
 			}
 			if row.AerolOnRemoteCell {
 				gotAerol = append(gotAerol, p)
@@ -242,6 +265,16 @@ func TestRouteTableRules(t *testing.T) {
 	// One action, one route: a ticket for one route never fits another.
 	if actions := slices.Collect(maps.Values(gotTicket)); len(slices.Compact(slices.Sorted(slices.Values(actions)))) != len(actions) {
 		t.Errorf("two routes share a ticket action: %v", gotTicket)
+	}
+	if !slices.Equal(gotServerNode, serverNodeRoutes) {
+		t.Errorf("server-node routes on a remote cell = %v, want %v", gotServerNode, serverNodeRoutes)
+	}
+	// The rule asks only fleet.admin holders (server_node.go), so each
+	// route must need fleet.admin.
+	for _, p := range serverNodeRoutes {
+		if all[p] != string(controlplane.PermFleetAdmin) {
+			t.Errorf("%s: permission %q, want fleet.admin", p, all[p])
+		}
 	}
 	if !slices.Equal(gotAerol, aerolOnRemoteCellRoutes) {
 		t.Errorf("Aerol-only routes on a remote cell = %v, want %v", gotAerol, aerolOnRemoteCellRoutes)

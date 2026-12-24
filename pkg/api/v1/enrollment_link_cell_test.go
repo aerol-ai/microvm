@@ -3,6 +3,7 @@ package v1
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -209,6 +210,16 @@ type catchingUpStub struct{ *enrollStub }
 
 func (c *catchingUpStub) PlacementViewCaughtUp() bool { return false }
 
+// enrollNodeWrites are the five node writes the enrollment credential may
+// send; %s is the node id.
+var enrollNodeWrites = []struct{ method, path, body string }{
+	{http.MethodDelete, "/v1/cluster/nodes/%s", ""},
+	{http.MethodPost, "/v1/cluster/nodes/%s/cordon", ""},
+	{http.MethodPost, "/v1/cluster/nodes/%s/evacuate", `{}`},
+	{http.MethodPost, "/v1/cluster/nodes/%s/gone", ""},
+	{http.MethodPost, "/v1/cluster/nodes/%s/upgrade-prepare", `{"op":"x"}`},
+}
+
 // A node write by the enrollment credential, on a server still catching
 // up, answers 503 with Retry-After for a node it does not know, never 404:
 // the operator takes a delete's 404 as done, and an evacuate's as nothing
@@ -217,13 +228,7 @@ func (c *catchingUpStub) PlacementViewCaughtUp() bool { return false }
 // review's probe of #1965, kept as a regression test.)
 func TestEnrollmentNodeWritesWhileCatchingUp(t *testing.T) {
 	mux := joinRoutesMux(t, &catchingUpStub{newEnrollStub()}, enrollmentCaller())
-	writes := []struct{ method, path, body string }{
-		{http.MethodDelete, "/v1/cluster/nodes/%s", ""},
-		{http.MethodPost, "/v1/cluster/nodes/%s/cordon", ""},
-		{http.MethodPost, "/v1/cluster/nodes/%s/evacuate", `{}`},
-		{http.MethodPost, "/v1/cluster/nodes/%s/gone", ""},
-		{http.MethodPost, "/v1/cluster/nodes/%s/upgrade-prepare", `{"op":"x"}`},
-	}
+	writes := enrollNodeWrites
 	for _, tc := range []struct {
 		id   string
 		want int // 0: through the route table to the handler
@@ -282,6 +287,253 @@ func TestEnrollmentNodeReadHasNoSandboxIDs(t *testing.T) {
 		rec := serveRecovered(joinRoutesMux(t, stub, tc.caller), http.MethodGet, "/v1/cluster/nodes/wkr-1?sandboxes=50", "")
 		if rec.Code != http.StatusOK || stub.limit != tc.want {
 			t.Errorf("%s: %d %s, limit %d, want %d", tc.name, rec.Code, rec.Body.String(), stub.limit, tc.want)
+		}
+	}
+}
+
+// leaderAskStub is a caught-up follower: its own copy does not know pod-*
+// nodes, and the raft leader answers view (or err) for any node it is
+// asked about. asked keeps the ids it was asked for.
+type leaderAskStub struct {
+	*enrollStub
+	view  cluster.EnrollmentNodeView
+	err   error
+	asked []string
+}
+
+func (c *leaderAskStub) PlacementViewCaughtUp() bool { return true }
+
+func (c *leaderAskStub) LeaderEnrollmentNode(_ context.Context, id string) (cluster.EnrollmentNodeView, error) {
+	c.asked = append(c.asked, id)
+	return c.view, c.err
+}
+
+// A caught-up follower that does not know a node asks the raft leader's
+// copy before it answers a node write 404: its own copy can trail the
+// leader's, and the operator takes the 404 as done. (The round-3 review's
+// probe of #1965, kept as a regression test.) A leader that cannot be
+// asked is a 503; an older leader without the read leaves the 404, as
+// before. A known node and a server are answered from the follower's own
+// copy, with no call.
+func TestEnrollmentNodeWriteAsksTheLeader(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		view cluster.EnrollmentNodeView
+		err  error
+		want int // 0: through the route table to the handler
+	}{
+		{"the leader knows it as a worker", cluster.EnrollmentNodeView{WorkerOrGateway: true}, nil, 0},
+		{"the leader does not know it either", cluster.EnrollmentNodeView{}, nil, http.StatusNotFound},
+		{"the leader knows it as a server", cluster.EnrollmentNodeView{MayBeServer: true}, nil, http.StatusForbidden},
+		{"a server comes first", cluster.EnrollmentNodeView{MayBeServer: true, WorkerOrGateway: true}, nil, http.StatusForbidden},
+		{"no leader to ask", cluster.EnrollmentNodeView{}, cluster.ErrNotLeader, http.StatusServiceUnavailable},
+		{"the leader call failed", cluster.EnrollmentNodeView{WorkerOrGateway: true}, errors.New("cluster: leader enrollment node read: status 500"), http.StatusServiceUnavailable},
+		{"an older leader without the read", cluster.EnrollmentNodeView{}, cluster.ErrLeaderLacksEnrollmentRead, http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &leaderAskStub{enrollStub: newEnrollStub(), view: tc.view, err: tc.err}
+			mux := joinRoutesMux(t, stub, enrollmentCaller())
+			for _, c := range enrollNodeWrites {
+				path := strings.Replace(c.path, "%s", "pod-9", 1)
+				rec := serveRecovered(mux, c.method, path, c.body)
+				body := rec.Body.String()
+				switch tc.want {
+				case http.StatusNotFound:
+					if rec.Code != http.StatusNotFound || strings.TrimSpace(body) != `{"error":"not found"}` {
+						t.Errorf("%s %s: %d %s", c.method, path, rec.Code, body)
+					}
+				case http.StatusForbidden:
+					if !isEnrollmentRefusal(rec) {
+						t.Errorf("%s %s: %d %s", c.method, path, rec.Code, body)
+					}
+				case http.StatusServiceUnavailable:
+					if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" || !strings.Contains(body, "could not check the node with the cluster leader") {
+						t.Errorf("%s %s: %d %q %s", c.method, path, rec.Code, rec.Header().Get("Retry-After"), body)
+					}
+				default:
+					if isEnrollmentRefusal(rec) || strings.TrimSpace(body) == `{"error":"not found"}` || strings.Contains(body, "cluster leader") {
+						t.Errorf("%s %s: %d %s", c.method, path, rec.Code, body)
+					}
+				}
+			}
+			if len(stub.asked) != len(enrollNodeWrites) || stub.asked[0] != "pod-9" {
+				t.Fatalf("the leader was asked about %v", stub.asked)
+			}
+			stub.asked = nil
+			for _, id := range []string{"wkr-1", "srv-1"} {
+				serveRecovered(mux, http.MethodDelete, "/v1/cluster/nodes/"+id, "")
+			}
+			if len(stub.asked) != 0 {
+				t.Fatalf("a node the follower knows was asked of the leader: %v", stub.asked)
+			}
+		})
+	}
+}
+
+// leaderSideStub is enrollStub as the server a follower asks: leader names
+// the raft leader, self this server. catchingUp is a server that has not
+// yet applied its log after a restart; notReady is a leader whose term's
+// barrier has not returned (cluster.LeaderReadGate).
+type leaderSideStub struct {
+	*enrollStub
+	leader, self string
+	catchingUp   bool
+	notReady     bool
+}
+
+func (c *leaderSideStub) Leader() string              { return c.leader }
+func (c *leaderSideStub) SelfNodeID() string          { return c.self }
+func (c *leaderSideStub) PlacementViewCaughtUp() bool { return !c.catchingUp }
+func (c *leaderSideStub) LeaderReadReady(context.Context) error {
+	if c.notReady {
+		return cluster.ErrLeaderReadNotReady
+	}
+	return nil
+}
+
+// The leader's side of the check answers from its own copy, and only while
+// it is the leader; it never answers 404, which the asker takes for an
+// older leader without the read.
+func TestInternalEnrollmentNodeAnswersOnlyOnTheLeader(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	serve := func(c cluster.Client, id string) *httptest.ResponseRecorder {
+		svc := service.New(config.Config{}, logger, nil, nil, nil, nil, nil, nil, nil)
+		svc.AttachCluster(c)
+		h := &handlers{deps: Deps{Service: svc, Logger: logger}}
+		req := httptest.NewRequest(http.MethodGet, cluster.PublicInternalEnrollmentNodePath+"x", nil)
+		req.SetPathValue("id", id)
+		rec := httptest.NewRecorder()
+		h.clusterInternalEnrollmentNode(rec, req)
+		return rec
+	}
+	leader := &leaderSideStub{enrollStub: newEnrollStub(), leader: "srv-0", self: "srv-0"}
+	for id, want := range map[string]cluster.EnrollmentNodeView{
+		"srv-1":   {MayBeServer: true},
+		"wkr-1":   {WorkerOrGateway: true},
+		" gw-2 ":  {WorkerOrGateway: true},
+		"pod-9":   {},
+		"made-up": {},
+	} {
+		rec := serve(leader, id)
+		var got cluster.EnrollmentNodeView
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); rec.Code != http.StatusOK || err != nil || got != want {
+			t.Errorf("leader, %q: %d %s, want %+v", id, rec.Code, rec.Body.String(), want)
+		}
+	}
+	for name, tc := range map[string]struct {
+		c    cluster.Client
+		id   string
+		code int
+		text string
+	}{
+		"a follower": {&leaderSideStub{enrollStub: newEnrollStub(), leader: "srv-0", self: "srv-2"}, "pod-9", http.StatusServiceUnavailable, "not leader"},
+		"no leader":  {&leaderSideStub{enrollStub: newEnrollStub(), self: "srv-2"}, "pod-9", http.StatusServiceUnavailable, "not leader"},
+		// A leader that restarted and won the election before applying its
+		// log may not hold a worker admitted just before: "unknown" from it
+		// would reach the operator as a 404 (round 4 of the #1965 review).
+		"a leader not caught up": {&leaderSideStub{enrollStub: newEnrollStub(), leader: "srv-0", self: "srv-0", catchingUp: true}, "wkr-1", http.StatusServiceUnavailable, "catching up"},
+		// A follower that won the election before it applied a worker the
+		// old leader admitted: its "unknown" waits for its term's barrier.
+		"a leader not ready":         {&leaderSideStub{enrollStub: newEnrollStub(), leader: "srv-0", self: "srv-0", notReady: true}, "wkr-1", http.StatusServiceUnavailable, "election"},
+		"a node that cannot tell":    {newJoinStub(), "pod-9", http.StatusServiceUnavailable, "not a cluster server"},
+		"an empty id":                {leader, " ", http.StatusBadRequest, "invalid node id"},
+		"an id longer than any node": {leader, strings.Repeat("a", enrollNodeIDMaxBytes+1), http.StatusBadRequest, "invalid node id"},
+	} {
+		if rec := serve(tc.c, tc.id); rec.Code != tc.code || !strings.Contains(rec.Body.String(), tc.text) {
+			t.Errorf("%s: %d %s", name, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// Every spelling near the operator's name either fails to create or makes
+// a token the link-cell wall refuses: create and the wall use the same
+// exact-case check (identitywire.IsOperatorTokenName), so a case variant an
+// admin may make is an ordinary name to both. (The round-3 review's probe
+// of #1965, kept as a regression test: a wall that lower-cased the name
+// gave AEROLVM-OPERATOR-1, made by an SSO admin, a server join token.)
+func TestOperatorNameVariantsNeverPassTheWall(t *testing.T) {
+	h := newMintHarness(t, fleetAdminAs(controlplane.PrincipalOIDC))
+	for _, tc := range []struct {
+		name   string
+		create int
+	}{
+		{"AEROLVM-OPERATOR-1", http.StatusCreated},
+		{"Aerolvm-operator-2", http.StatusCreated},
+		{" aerolvm-operator-3", http.StatusForbidden}, // trimmed: the kept name
+		{"aerolvm-operator-4 ", http.StatusForbidden},
+		{"\taerolvm-operator-5", http.StatusForbidden},
+		{"aerolvm\u2010operator-6", http.StatusBadRequest}, // Unicode hyphen
+		{"aerolvm\uff0doperator-7", http.StatusBadRequest}, // full-width hyphen
+		{"\u0430erolvm-operator-8", http.StatusBadRequest}, // Cyrillic a
+		{"aerolvm-operator-", http.StatusForbidden},
+		{"aerolvm_operator-9", http.StatusCreated},
+		{"aerolvm-operator-10\u200b", http.StatusBadRequest}, // zero-width space
+	} {
+		body, _ := json.Marshal(map[string]string{"name": tc.name, "role": "admin", "team": "*", "expires_in": "1d"})
+		rec := h.call("person", http.MethodPost, "/v1/tokens", string(body))
+		if rec.Code != tc.create {
+			t.Errorf("create %q: %d %s, want %d", tc.name, rec.Code, rec.Body.String(), tc.create)
+			continue
+		}
+		if rec.Code != http.StatusCreated {
+			continue
+		}
+		var created models.CreatedAPIToken
+		if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil || created.Token == "" {
+			t.Fatalf("create %q: %v %s", tc.name, err, rec.Body.String())
+		}
+		if st, role := h.serverToken(created.Token); st.Code != http.StatusForbidden || role != "" || !strings.Contains(st.Body.String(), "takes links") {
+			t.Errorf("%q (stored %q) on a link cell: server join token %d %s (cluster asked %q)", tc.name, created.Name, st.Code, st.Body.String(), role)
+		}
+	}
+	plain, code := h.mint("person", "plain-admin")
+	if code != http.StatusCreated {
+		t.Fatalf("plain mint: %d", code)
+	}
+	if _, code := h.mint(plain, "aerolvm-operator-11"); code != http.StatusForbidden {
+		t.Fatalf("a token an SSO admin made named an operator token: %d", code)
+	}
+}
+
+// The servers record which token made each one (created_by): the admin
+// token's principal id (identitywire.AdminTokenCreator) for one it made,
+// else the id of the token that made it. The operator's sweep reads it to
+// revoke a chain grown from a stolen token (operator/internal/controller
+// operator_token.go). The round-3 review's 4-deep branch: admin token ->
+// t1 -> t2 -> t3 -> t5, and t1 -> t4.
+func TestOperatorTokenChainRecordsEachParent(t *testing.T) {
+	h := newMintHarness(t, controlplane.OperatorAccess())
+	mint := func(bearer, name string) string {
+		t.Helper()
+		secret, code := h.mint(bearer, name)
+		if code != http.StatusCreated {
+			t.Fatalf("mint %s: %d", name, code)
+		}
+		return secret
+	}
+	t1 := mint("person", "aerolvm-operator-1")
+	t2 := mint(t1, "aerolvm-operator-2")
+	t3 := mint(t2, "aerolvm-operator-3")
+	mint(t1, "aerolvm-operator-4")
+	mint(t3, "aerolvm-operator-5")
+	rec := h.call("person", http.MethodGet, "/v1/tokens", "")
+	var list models.APITokenList
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("list: %d %v", rec.Code, err)
+	}
+	ids, parents := map[string]string{}, map[string]string{}
+	for _, tk := range list.Tokens {
+		ids[tk.Name], parents[tk.Name] = tk.ID, tk.CreatedBy
+	}
+	for name, parent := range map[string]string{
+		"aerolvm-operator-1": identitywire.AdminTokenCreator,
+		"aerolvm-operator-2": ids["aerolvm-operator-1"],
+		"aerolvm-operator-3": ids["aerolvm-operator-2"],
+		"aerolvm-operator-4": ids["aerolvm-operator-1"],
+		"aerolvm-operator-5": ids["aerolvm-operator-3"],
+	} {
+		if parent == "" || parents[name] != parent {
+			t.Errorf("%s created_by %q, want %q", name, parents[name], parent)
 		}
 	}
 }

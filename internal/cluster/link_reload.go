@@ -10,8 +10,11 @@ package cluster
 // poll never sees half a file; a hand edit that does is refused, and the
 // next poll takes the finished one.
 //
-// The trust bundle joins this file with the customer's CA (Phase 4h);
-// until then the link trusts the cluster CA loaded at boot.
+// Trust is not in this file. The link trusts the cluster CA loaded at boot
+// (ca.crt, the customer's root in BYOC), and which sub-CA may sign the
+// orchestrator role is the role pins file's (SB_CLUSTER_CA_PINS_FILE,
+// ca_pins.go), which reloads on its own and closes a link its new pins
+// refuse.
 
 import (
 	"bytes"

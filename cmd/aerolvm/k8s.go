@@ -52,6 +52,8 @@ const (
 	k8sPass = "pass"
 	k8sFail = "fail"
 	k8sSkip = "skip"
+	// k8sWarn passes the run, as a skip does, but says what to look at.
+	k8sWarn = "warn"
 
 	// The release workflow's keyless signing identity (RELEASE-VERIFICATION.md),
 	// the rule anything that checks a release shares (pkg/release).
@@ -100,7 +102,7 @@ var k8sVerifyRules = []string{
 	k8sRuleFound, k8sRuleSigned, k8sRuleNoHostMounts, k8sRuleNoAPI, k8sRuleNoDNSToken, k8sRulePrivileged, k8sRulePrivilegeMode, k8sRuleRuntimes,
 	k8sRuleWorkerNS, k8sRulePodWorkerNS, k8sRuleReleaseNS, k8sRuleEgress, k8sRuleSandboxNS, k8sRulePodRights, k8sRuleSandboxPolicy,
 	k8sRuleGatewayPolicy, k8sRuleCrossGateway, k8sRuleRuntimeClasses, k8sRuleIngress, k8sRuleServerIngress, k8sRuleIMDS, k8sRoutesAccepted,
-	k8sLinksPassthrough, k8sRuleEdgeDNS, k8sRuleEdgeCert, k8sRuleEdgeChallenge, k8sRuleProbe,
+	k8sLinksPassthrough, k8sRuleEdgeDNS, k8sRuleEdgeCert, k8sRuleEdgeChain, k8sRuleEdgeChallenge, k8sRuleProbe,
 }
 
 // k8sPrivilegedContainers are the worker pod's containers that run
@@ -161,6 +163,9 @@ type k8sEnv struct {
 	// servedCert reads the leaf certificate a TLS server at addr serves
 	// for sni (edgedns.ServedCert); nil compares nothing with the edge.
 	servedCert func(ctx context.Context, addr, sni string) (*x509.Certificate, error)
+	// roots are the CAs the edge chain rule trusts (k8sEdgeChain); nil is
+	// this machine's.
+	roots *x509.CertPool
 }
 
 // k8sHeld is a probe sandbox verify holds (k8sEnv.hold).
@@ -1995,6 +2000,8 @@ func runK8s(ctx context.Context, a *app, args []string) int {
 			// A skip passes the run, so say it where a person or a CI log
 			// will see it, apart from the table.
 			a.note("aerolvm: warning: not checked: %s: %s", ch.Name, ch.Detail)
+		case k8sWarn:
+			a.note("aerolvm: warning: %s: %s", ch.Name, ch.Detail)
 		}
 	}
 	if c.json {
@@ -2048,7 +2055,9 @@ Checks, and exits 1 if any fails:
     this machine, to the edge Service's load balancer (a proxy in front
     fails), and the certificate in the edge's Secret names <domain> and
     *.<domain> with 14 days or more left; when <domain>:443 answers from
-    this machine, the certificate it serves is the Secret's;
+    this machine, the certificate it serves is the Secret's. It warns,
+    and does not fail, when the Secret's chain does not lead to a root
+    this machine trusts (a missing intermediate, a staging or private CA);
   - with the edge's certificate from acme-dns (edge.acmeDNS),
     _acme-challenge.<domain> is a CNAME to the acme-dns account's
     fulldomain;

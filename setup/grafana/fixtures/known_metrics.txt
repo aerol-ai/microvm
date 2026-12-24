@@ -54,6 +54,7 @@ aerolvm_egress_proxy_connections_cap
 aerolvm_egress_selftest_failures_total
 aerolvm_egress_selftest_ok
 aerolvm_go_goroutines
+aerolvm_time_seconds
 aerolvm_gossip_members_alive
 aerolvm_gossip_members_total
 aerolvm_host_pressure_can_admit
@@ -152,6 +153,8 @@ aerolvm_key_custody
 aerolvm_key_revoked
 aerolvm_key_rows_stale
 aerolvm_key_rows_retired
+aerolvm_data_ring_rewrap_needed
+aerolvm_data_ring_copy_refused
 aerolvm_key_store_calls_total
 aerolvm_key_store_call_seconds_bucket
 aerolvm_key_store_limiter_wait_seconds_bucket

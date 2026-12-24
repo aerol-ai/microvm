@@ -716,7 +716,7 @@ variable "download_mirror" {
 }
 
 variable "caddy_binary_url" {
-  description = "Optional URL of a prebuilt custom Caddy binary containing caddy-l4, caddy-dns/cloudflare, and certmagic-s3. When empty, install.sh uses the matching release asset if present and then falls back to Caddy's build service."
+  description = "Optional URL of a prebuilt custom Caddy binary containing caddy-l4, caddy-dns/cloudflare, and certmagic-s3. When empty, install.sh uses the matching release asset, from GitHub or the download mirror, and stops if neither has it."
   type        = string
   default     = ""
 }

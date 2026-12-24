@@ -27,7 +27,17 @@ import (
 //
 //	0 local_ip LocalIP/32 → fallback   breaks the self-dial loop (see below)
 //	1 sni apex            → fallback   the API never goes through the responder
-//	2 tls (any SNI)       → dial {l4.tls.server_name}.rt.internal:443
+//	2 tls (any SNI)       → aerolvm_route asks the responder for
+//	                        {l4.tls.server_name}.rt.internal, proxy dials
+//	                        the answer on :443 (L4Route, Caddy has the
+//	                        plugin's layer4 handler)
+//	                      → else dial {l4.tls.server_name}.rt.internal:443
+//	                        through the system resolver
+//
+// Without the handler, route 2 works only where the host's resolver routes
+// rt.internal to the responder (install.sh does it with systemd-resolved).
+// A Kubernetes pod has no such route, so every gateway refused the routing
+// mode until the handler (#1997).
 //
 // The loop: tls-mux listens on ":443", every address. When the responder
 // answers LocalIP (owner == self, or an unroutable platform host), the
@@ -63,16 +73,24 @@ type StaticRouteSpec struct {
 	// (HasRouteUpstream). The owner route then looks up with it, not with
 	// Caddy's stock "a" source.
 	RouteUpstream bool
+	// L4Route: this Caddy has the plugin's layer4 handler (HasL4Route).
+	// The ingress SNI route then asks the responder itself, and needs no
+	// system resolver route for rt.internal.
+	L4Route bool
 }
 
 // AerolVM's Caddy plugin (caddymod/, built into every release Caddy).
 // TestRouteUpstreamMatchesThePlugin checks these against the plugin's
-// source, and TestStaticSandboxRouteUsesThePlugin checks the route against
-// the config the plugin's own tests load
-// (caddymod/testdata/static_route_source.json).
+// source, and TestStaticSandboxRouteUsesThePlugin and
+// TestStaticIngressRoutesUseTheL4Handler check the routes against the
+// configs the plugin's own tests load (caddymod/testdata/).
 const (
 	routeUpstreamSource     = "aerolvm_route"
 	routeUpstreamStatusPath = "/aerolvm/route-upstream"
+	// The layer4 handler has its own status path: a Caddy built with an
+	// older plugin has the upstream source but not the handler.
+	l4RouteStatusPath  = "/aerolvm/l4-route"
+	l4RoutePlaceholder = "{l4.aerolvm_route.upstream}"
 )
 
 // StaticSandboxRoute is the owner http route (see the file comment).
@@ -116,9 +134,10 @@ func (c *Client) StaticSandboxRoute(spec StaticRouteSpec) map[string]any {
 // logs each one at ERROR. The plugin caches per host with no shared lock,
 // caches "not found" too and sends it to the router itself.
 //
-// The stock source stays for a Caddy without the plugin: install.sh falls
-// back to Caddy's build service when the release Caddy cannot be fetched,
-// and that service cannot add a private plugin. IPv4 only there: the
+// The stock source stays for a Caddy without the plugin: install.sh takes a
+// Caddy from Caddy's build service with --allow-unpatched-caddy when the
+// release Caddy cannot be fetched, and that service cannot add a private
+// plugin. IPv4 only there: the
 // responder answers only A, so the AAAA query doubled the lookups for
 // nothing.
 func staticRouteSource(spec StaticRouteSpec) map[string]any {
@@ -149,11 +168,46 @@ func staticRouteSource(spec StaticRouteSpec) map[string]any {
 // read goes straight to Caddy, so it works inside a Batch too. Any failure
 // reads as "no": the stock source is slower, never wrong.
 func (c *Client) HasRouteUpstream(ctx context.Context) bool {
+	return c.hasPluginPath(ctx, routeUpstreamStatusPath)
+}
+
+// HasL4Route reports whether this Caddy has the plugin's layer4 handler,
+// the same way HasRouteUpstream asks for the upstream source. "No" keeps
+// the ingress on the system resolver dial, which the boot probe checks.
+func (c *Client) HasL4Route(ctx context.Context) bool {
+	return c.hasPluginPath(ctx, l4RouteStatusPath)
+}
+
+func (c *Client) hasPluginPath(ctx context.Context, path string) bool {
 	if !c.enabled {
 		return false
 	}
-	status, _, err := c.sendDirect(ctx, http.MethodGet, c.baseURL+routeUpstreamStatusPath, nil)
+	status, _, err := c.sendDirect(ctx, http.MethodGet, c.baseURL+path, nil)
 	return err == nil && status == http.StatusOK
+}
+
+// staticSNIHandle is route 2's handler chain (see the file comment).
+func staticSNIHandle(spec StaticRouteSpec) []map[string]any {
+	name := "{l4.tls.server_name}." + RouteDNSZone
+	if !spec.L4Route {
+		return []map[string]any{{
+			"handler":   "proxy",
+			"upstreams": []map[string]any{{"dial": []string{name + ":443"}}},
+		}}
+	}
+	return []map[string]any{
+		{
+			"handler":  routeUpstreamSource,
+			"name":     name + ".",
+			"port":     "443",
+			"refresh":  "1s",
+			"resolver": spec.RouteDNSAddr,
+		},
+		{
+			"handler":   "proxy",
+			"upstreams": []map[string]any{{"dial": []string{l4RoutePlaceholder}}},
+		},
+	}
 }
 
 // StaticIngressRoutes are the tls-mux routes, in order (see the file comment).
@@ -176,12 +230,9 @@ func (c *Client) StaticIngressRoutes(spec StaticRouteSpec) []map[string]any {
 			"handle": fallback(),
 		},
 		{
-			"@id":   StaticSNIRouteID,
-			"match": []map[string]any{{"tls": map[string]any{}}},
-			"handle": []map[string]any{{
-				"handler":   "proxy",
-				"upstreams": []map[string]any{{"dial": []string{"{l4.tls.server_name}." + RouteDNSZone + ":443"}}},
-			}},
+			"@id":    StaticSNIRouteID,
+			"match":  []map[string]any{{"tls": map[string]any{}}},
+			"handle": staticSNIHandle(spec),
 		},
 	}
 }

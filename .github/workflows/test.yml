@@ -922,6 +922,9 @@ jobs:
           bash scripts/build-caddy.sh build --output "$RUNNER_TEMP/caddy"
           "$RUNNER_TEMP/caddy" list-modules | grep -qx 'layer4'
           "$RUNNER_TEMP/caddy" list-modules | grep -qx 'http.reverse_proxy.upstreams.aerolvm_route'
+          "$RUNNER_TEMP/caddy" list-modules | grep -qx 'layer4.handlers.aerolvm_route'
+          "$RUNNER_TEMP/caddy" list-modules | grep -qx 'admin.api.aerolvm_l4_route'
+          "$RUNNER_TEMP/caddy" list-modules | grep -qx 'admin.api.aerolvm_tls_pairs'
           "$RUNNER_TEMP/caddy" version
           go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 -mode=binary -scan module "$RUNNER_TEMP/caddy"
 
@@ -1327,6 +1330,9 @@ jobs:
             --set cluster.orchestrator.remote.caBundleSecret=cell-ca \
             --set cluster.orchestrator.remote.dataRing.wrappedKeySecret=data-ring-wrapped \
             --set cluster.orchestrator.remote.dataRing.keyStoreSecret=key-store \
+            --set cluster.externalCA.issuerRef.name=data-plane-ca \
+            --set "cluster.externalCA.rolePins.orchestrator={sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}" \
+            --set "cluster.externalCA.rolePins.dataPlane={sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd}" \
             --show-only templates/cluster.yaml > "$RUNNER_TEMP/chart-cluster-remote.yaml"
           helm template t charts/aerolvm --namespace aerolvm-system \
             --set mode=cluster --set 'cluster.zones={z-a,z-b,z-c}' \
@@ -1484,11 +1490,46 @@ jobs:
           # join address or its data ring, or an orchestrator-only cell
           # with identity off (no node would take a remote operator's
           # token) is refused.
-          remote="--set cluster.orchestrator.remote.apiURL=https://api.cell-1.example --set cluster.orchestrator.remote.joinURL=https://join.cell-1.example:443 --set cluster.orchestrator.remote.endpoints={link.cell-1.example:443} --set cluster.orchestrator.remote.enrollmentSecret=enroll --set cluster.orchestrator.remote.dataRing.wrappedKeySecret=data-ring-wrapped --set cluster.orchestrator.remote.dataRing.keyStoreSecret=key-store"
+          pina=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          pind=sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+          pins="--set cluster.externalCA.issuerRef.name=data-plane-ca --set cluster.externalCA.rolePins.orchestrator={$pina} --set cluster.externalCA.rolePins.dataPlane={$pind}"
+          remote="--set cluster.orchestrator.remote.apiURL=https://api.cell-1.example --set cluster.orchestrator.remote.joinURL=https://join.cell-1.example:443 --set cluster.orchestrator.remote.endpoints={link.cell-1.example:443} --set cluster.orchestrator.remote.enrollmentSecret=enroll --set cluster.orchestrator.remote.dataRing.wrappedKeySecret=data-ring-wrapped --set cluster.orchestrator.remote.dataRing.keyStoreSecret=key-store $pins"
           helm lint charts/aerolvm $cluster $remote
           out="$(helm template t charts/aerolvm $cluster $remote)"
           grep -q 'remote:' <<<"$out" && grep -q 'count: 0' <<<"$out" || { echo "::error::the remote shape rendered servers or no orchestrator.remote"; exit 1; }
+          # Phase 4h: a remote cell pins which CA signs which role, or is
+          # a lab that says so; never both, never neither.
+          grep -q "rolePins:" <<<"$out" && grep -q "\"$pina\"" <<<"$out" || { echo "::error::the remote cell rendered no role pins"; exit 1; }
+          if grep -q 'insecure-no-role-pins' <<<"$out"; then
+            echo "::error::a remote cell got the lab no-pins switch by default"
+            exit 1
+          fi
+          # refused <reason> <helm args>: the render fails, and for reason.
+          refused() {
+            want=$1
+            shift
+            if err="$(helm template t charts/aerolvm "$@" 2>&1 >/dev/null)"; then
+              echo "::error::rendered, but must be refused ($want): $*"
+              exit 1
+            fi
+            grep -qF -- "$want" <<<"$err" || { echo "::error::refused, but not because $want: $err"; exit 1; }
+          }
           control="--set mode=cluster --set cluster.zones={a,b,c} --set cluster.orchestrator.controlOnly.enabled=true --set identity.enabled=true"
+          nopins="--set cluster.externalCA.issuerRef.name= --set cluster.externalCA.rolePins=null"
+          refused "needs cluster.externalCA.issuerRef and cluster.externalCA.rolePins" $cluster $remote $nopins
+          # An issuer alone is no pins.
+          refused "needs cluster.externalCA.issuerRef and cluster.externalCA.rolePins" $cluster $remote --set cluster.externalCA.rolePins=null
+          refused "are both set: use one" $cluster $remote --set cluster.orchestrator.remote.insecureNoRolePins=true
+          helm template t charts/aerolvm $cluster $remote $nopins --set cluster.orchestrator.remote.insecureNoRolePins=true --show-only templates/cluster.yaml | grep -q 'aerolvm.io/insecure-no-role-pins: "true"' || { echo "::error::the lab no-pins switch rendered no annotation"; exit 1; }
+          refused "needs both orchestrator and dataPlane" $cluster $remote --set cluster.externalCA.rolePins.dataPlane=null
+          refused "lists $pina twice, or in both" $cluster $remote --set "cluster.externalCA.rolePins.dataPlane={$pina}"
+          refused "lists $pind twice, or in both" $cluster $remote --set "cluster.externalCA.rolePins.dataPlane={$pind,$pind}"
+          refused "is not sha256: and 64 lower-case hex digits" $cluster $remote --set "cluster.externalCA.rolePins.dataPlane={sha256:ABC}"
+          # Pins fit a cell with one side: remote, or control-only. A cell
+          # with servers and gateways or workers has one issuer for both.
+          refused "is for a remote cell" $cluster $pins
+          refused "rolePins needs cluster.externalCA.issuerRef" $control $pins --set cluster.externalCA.issuerRef.name=
+          helm template t charts/aerolvm $control $pins --show-only templates/cluster.yaml | grep -q "\"$pind\"" || { echo "::error::a control-only cell's role pins did not render"; exit 1; }
           helm lint charts/aerolvm $control
           out="$(helm template t charts/aerolvm $control)"
           grep -q 'controlOnly:' <<<"$out" && grep -q 'port: 7443' <<<"$out" || { echo "::error::the control-only shape rendered no orchestrator.controlOnly or no link port"; exit 1; }
@@ -1518,6 +1559,8 @@ jobs:
             exit 1
           fi
           helm template t charts/aerolvm $cluster $remote --set cluster.orchestrator.remote.dataRing.provider=vault --set cluster.orchestrator.remote.dataRing.vaultTokenSecret=tok --show-only templates/cluster.yaml | grep -q 'provider: "vault"' || { echo "::error::the vault data ring did not render"; exit 1; }
+          # A rewrap (orchestrator.remote.dataRing.rewrapGeneration) renders as a number.
+          helm template t charts/aerolvm $cluster $remote --set cluster.orchestrator.remote.dataRing.rewrapGeneration=3 --show-only templates/cluster.yaml | grep -q 'rewrapGeneration: 3$' || { echo "::error::rewrapGeneration did not render"; exit 1; }
           if helm template t charts/aerolvm $control --set identity.enabled=false >/dev/null 2>&1; then
             echo "::error::an orchestrator-only cell with identity off rendered"
             exit 1
@@ -1529,6 +1572,13 @@ jobs:
             exit 1
           fi
           helm template t charts/aerolvm $control --set cluster.orchestrator.controlOnly.insecureSharedRing=true | grep -q 'aerolvm.io/insecure-shared-ring: "true"' || { echo "::error::the lab shared-ring switch rendered no annotation"; exit 1; }
+          # The servers-only upgrade's floor: rendered when set, and not
+          # at all by default (the operator then starts no upgrade).
+          if grep -q 'upgradeFromMin: "' <<<"$out"; then
+            echo "::error::an orchestrator-only cell rendered a floor nobody set"
+            exit 1
+          fi
+          helm template t charts/aerolvm $control --set cluster.orchestrator.controlOnly.upgradeFromMin=v0.7.8 | grep -q 'upgradeFromMin: "v0.7.8"' || { echo "::error::the control-only upgradeFromMin did not render"; exit 1; }
           if helm template t charts/aerolvm $cluster $remote --set cluster.orchestrator.controlOnly.insecureSharedRing=true >/dev/null 2>&1; then
             echo "::error::a shared key ring on a cell that is not orchestrator-only rendered"
             exit 1

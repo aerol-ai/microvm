@@ -31,7 +31,7 @@ const (
 // it once per release that adds such a feature, and give the feature its
 // own constant naming the version that introduced it.
 const (
-	fsmOpsVersion              = 30
+	fsmOpsVersion              = 32
 	egressProfileFSMOpsVersion = 1 // opPutEgressProfile, opDeleteEgressProfile
 	// auditCallerFSMOpsVersion: audit records carry a hash-covered caller
 	// field (AuditCallerWritesAllowed).
@@ -96,7 +96,11 @@ const (
 // fsm_rollout.go); 29 is a rollout that keeps a cordon the operator adds
 // while it runs (rolloutCordonFSMOpsVersion in fsm_rollout.go); 30 is an
 // API token with role enrollment, which an older apply refuses
-// (enrollmentTokenFSMOpsVersion in enrollment.go, no new op).
+// (enrollmentTokenFSMOpsVersion in enrollment.go, no new op); 31 is the
+// mass-death brake, opSetBrake and opReleaseBrake (brakeFSMOpsVersion in
+// brake.go); 32 is a rollout's scope, one half of the cluster, and the
+// version floor of a servers-only finalize (rolloutScopeFSMOpsVersion in
+// fsm_rollout.go, no new op).
 // Versions
 // 6 to 8 are the gates in the block above.
 

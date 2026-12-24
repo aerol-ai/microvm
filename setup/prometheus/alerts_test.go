@@ -156,7 +156,7 @@ func TestClusterJoinAlertRules(t *testing.T) {
 	if err := yaml.Unmarshal(raw, &rules); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]bool{"SandboxdClusterCertRenewalFailing": false, "SandboxdClusterJoinsFailing": false}
+	want := map[string]bool{"SandboxdClusterCertRenewalFailing": false, "SandboxdClusterJoinsFailing": false, "SandboxdClusterRaftLegacyCertificates": false, "SandboxdClusterRaftPeerRefused": false}
 	metrics := goMetricLiterals(t, root)
 	metric := regexp.MustCompile(`aerolvm_[a-z0-9_]+`)
 	for _, g := range rules.Groups {
@@ -220,6 +220,8 @@ func TestKeyCustodyAlertRules(t *testing.T) {
 		"SandboxdKeyRevoked":             "critical",
 		"SandboxdKeyVersionRetiredInUse": "warning",
 		"SandboxdKeyStoreThrottling":     "warning",
+		"SandboxdDataRingRewrapNeeded":   "warning",
+		"SandboxdDataRingCopyRefused":    "critical",
 	}
 	seen := map[string]bool{}
 	for _, g := range rules.Groups {
@@ -383,6 +385,20 @@ func TestRootHelperRefusalAlertFires(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+// TestIdentityMirrorAlertFollowsTheNodeLimit runs promtool's unit tests for
+// SandboxdIdentityMirrorRefusingTokens
+// (testdata/sandboxd-identity-mirror.test.yaml): it fires past the node's
+// own limit, so a remote-mode node 1 h into a link cut, whose tokens still
+// work, does not page. Like TestRootHelperRefusalAlertFires it needs
+// promtool, and go-tests CI requires it.
+func TestIdentityMirrorAlertFollowsTheNodeLimit(t *testing.T) {
+	root := repoRoot(t)
+	promtool := chartTool(t, "PROMTOOL", "promtool")
+	if _, err := runTool(t, root, promtool, "test", "rules", filepath.Join(root, "setup", "prometheus", "testdata", "sandboxd-identity-mirror.test.yaml")); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // TestChartCarriesSetupAlertsAsIs checks the alerts the Helm chart carries

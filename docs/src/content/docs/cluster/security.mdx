@@ -88,7 +88,7 @@ It can:
 - cordon, evacuate, mark as gone, prepare for an upgrade, and delete your own gateways and workers, once they have joined;
 - say who it is (`aerolvm whoami`).
 
-It cannot do anything else. It cannot make a server join token, start or roll back an upgrade, move one sandbox by hand, make an API token, or read a sandbox or a secret. It cannot act on the orchestrator's servers. Any other call gets `403`, and so does any new call a later release adds, until that release allows it. A change to a node the orchestrator does not know yet gets `404`, or `503` while a server catches up after a restart.
+It cannot do anything else. It cannot make a server join token, start or roll back an upgrade, move one sandbox by hand, make an API token, or read a sandbox or a secret. It cannot act on the orchestrator's servers. Any other call gets `403`, and so does any new call a later release adds, until that release allows it. A change to a node the orchestrator does not know gets `404`. A server that is not the leader asks the leader first, because its own copy can be a little behind. You get `503` instead while a server catches up after a restart, or when it cannot reach the leader.
 
 Evacuate, mark as gone and delete do move or stop the sandboxes on that node. So if the credential leaks, the holder can take all your gateways and workers out of service. They cannot reach another customer's nodes: each customer has an orchestrator of their own. Keep the Secret as you keep any admin secret, and replace the token if it may have leaked.
 
@@ -151,6 +151,61 @@ Never open ports `7000` to `7003` to the internet. They are for the nodes only.
 - **Each node has its own node certificate.** It names the node. Other nodes accept it only from a node that is still in the cluster.
 - **They renew themselves.** A node certificate lasts 90 days. Each node renews its own after 60 days.
 - **A node whose node certificate expired cannot renew it.** This happens if a node was off for over 90 days. Run `sudo sandboxd reset --yes` on it, then join it again with a new join command.
+- **Port `7000` (Raft) requires a server certificate.** Servers keep the cluster's shared state over Raft, so on that port each server takes only another server, in both directions. A certificate that names the worker or ingress role is refused. A certificate from a node that was removed is refused too. When a server calls another server, the answer must come from the server it called.
+
+### Certificates with no role
+
+Certificates from `cluster-sign-node.sh` (Terraform's `one_line_join = false`) name no role. A server takes such a certificate on port `7000` unless the cluster admitted that node as a worker or ingress node, so these clusters keep working after an upgrade. When the cluster has no record of the node at all, each such connection adds 1 to `aerolvm_cluster_raft_legacy_cert_handshakes_total` and logs a warning, and the `SandboxdClusterRaftLegacyCertificates` alert fires.
+
+To stop that:
+
+1. Run `sudo sandboxd adopt` on the first server, then on each other server, as in [Let an older cluster use join commands](/cluster/upgrade/#let-an-older-cluster-use-join-commands). From then on, each node renews its certificate when two thirds of its life is gone (60 days for a 90-day certificate), and the new one names its role.
+2. Once the warnings stop, set `SB_CLUSTER_RAFT_REQUIRE_ROLE=true` on every server. Each server then refuses a certificate with no role on port `7000`. A server whose own certificate does not name the server role refuses to start, so set it only after step 1.
+
+`aerolvm_cluster_raft_peer_refusals_total` counts the refused connections. Its `key` label gives the reason, and the `SandboxdClusterRaftPeerRefused` alert fires when the count keeps rising.
+
+## Pin which CA signs which role
+
+This is for a cluster in [external-CA mode](/kubernetes/security/#keep-the-ca-key-outside-the-cluster) (`SB_CLUSTER_EXTERNAL_CA=true`) whose orchestrator someone else runs. Your root CA signs two CAs below it:
+
+- a **data-plane CA**, which you keep. It signs your gateways and workers.
+- an **orchestrator CA**, which you give to whoever runs the orchestrator. It signs the orchestrator's servers.
+
+Every node trusts your root, so the cluster ID stays the root's hash. On its own, though, the root lets either CA sign any role. A **pins file** says which CA may sign which role:
+
+```json title="/etc/sandboxd/ca-pins.json"
+{
+  "orchestrator": ["sha256:<hash of the orchestrator CA>"],
+  "data_plane": ["sha256:<hash of the data-plane CA>"]
+}
+```
+
+Point every node at it with `SB_CLUSTER_CA_PINS_FILE=/etc/sandboxd/ca-pins.json`. Then:
+
+- A **server** certificate must come from a CA on the `orchestrator` list. A **worker** or **gateway** (`ingress`) certificate must come from a CA on the `data_plane` list. A CA further down counts too.
+- Every node checks this on every connection to another node, in both directions: node to node calls, Raft, the link and its gateways, and joins.
+- A gateway or a worker that calls a worker or a gateway also checks that the certificate names that role. So a server certificate the orchestrator CA signed, with a worker's name in it, is refused too.
+- A server never counts a node as a server, or as any other role, unless the node's certificate names that role.
+- So the orchestrator CA cannot sign a worker or a gateway: no node takes one, no join admits one, and no gateway sends it a sandbox.
+- A join refused this way gets `403` with the reason `role_pin`. A node that joins by its certificate checks the other side too: the join port must show a server certificate, from a CA on the `orchestrator` list when the node has a pins file.
+
+A hash is `sha256:` and the SHA-256 of the CA's public key, the same form as the cluster ID. To get one:
+
+```bash
+openssl x509 -in orchestrator-ca.crt -pubkey -noout | openssl pkey -pubin -outform der | sha256sum
+```
+
+The rules for the file:
+
+- Each list names at least one CA. No CA is on both lists.
+- Never pin the root, or any other self-signed CA in `ca.crt`. Every certificate chains to it, so it would pin nothing. The node refuses such a file.
+- A node does not start with a file that is wrong, or that its own certificate fails.
+
+**Changes take effect without a restart.** Each node checks the file within 5 seconds of a change. It then closes every open connection whose other end the new file refuses. A file that is wrong is refused: the node keeps the pins it had, logs why, and sets `aerolvm_cluster_ca_pins_bad` to 1 until a good file comes. A node also refuses a renewed certificate of its own that the file refuses, and keeps the old one.
+
+**To take the orchestrator back**, add the CA that signs your own servers to the `orchestrator` list. Once your own servers run the cluster, remove the old orchestrator CA from the list, on every node. From then on, your nodes refuse the old servers, and close the connections they still hold to them. The cluster ID does not change. (An old server refuses the new file, because its own certificate fails it. That does not matter: your nodes no longer talk to it.)
+
+The gossip ring (port `7001`) uses its own key, not certificates. In a remote install your side makes the key for your nodes' ring, and no join answer gives it to a gateway or a worker.
 
 ## Change the admin token
 
@@ -185,19 +240,22 @@ Aerol's fleet manager keeps no standing token for your cell. Each call it makes 
 - It is signed by the AWS region's key, which never leaves AWS KMS.
 - It names your cell, one action (such as `node.drain`), and the exact call: its method, its path and query, and a hash of its body.
 - It lives five minutes at most.
-- The cell takes it once: every ticket call goes to the cell's leader, which refuses a copy sent again. A new leader, or a restarted one, takes only tickets signed about a minute after it took over, so an old ticket can't run again after an election.
+- The cell takes it once: every ticket call goes to the cell's leader, which refuses a copy sent again. A new leader, or a restarted one, takes only tickets signed at least 72 seconds after it took over, so an old ticket can't run again after an election. This holds while the cell's servers keep their clocks within 10 seconds of each other, which NTP does.
 
 So a ticket that leaks is good only for the one call it names, on your cell, before it expires, and only if that call has not run yet.
 
-A ticket works only for node care and for the servers Aerol runs:
+A ticket works only for node care, the brake release and the servers Aerol runs:
 
 | Who | What they may do on a managed cell |
 |---|---|
-| **Aerol, with a ticket** | Drain, cordon, uncordon and evacuate a node, and get a node ready for a new version. Run upgrades: start, stop, resume, finish, roll back, and send release files. Move the leader. Make a server join token, for a new server. |
-| **Your admin** | Drain, cordon, uncordon and evacuate a node, and get a node ready for a new version. Delete nodes and sandbox placements, manage tokens, make worker and ingress join tokens, and keep the list of removed nodes. A ticket never opens these. |
-| **Only Aerol** | Upgrades and moving the leader change the servers Aerol runs. On a managed cell your tokens are refused there with `403`. The cell's admin token, kept for emergencies, still works. |
+| **Aerol, with a ticket** | Drain, cordon, uncordon and evacuate a node, and get a node ready for a new version. Release the [mass-death brake](/durability/): the sandboxes on the workers the brake holds at that moment may then move. That is narrower than marking a worker gone: it acts only on workers the cell already holds as lost, and a worker cut off later is held again. Run upgrades: start, stop, resume, finish, roll back, and send release files. Move the leader. Make a server join token, for a new server. Delete one of the cell's servers, remove it from Raft, or mark it gone: the ticket names that server. |
+| **Your admin** | Drain, cordon, uncordon and evacuate a node, get a node ready for a new version, and release the brake. Aerol may do these too, with a ticket. |
+| **Only your admin** | Delete your gateways and workers, remove them from the cluster or mark them gone. Delete sandbox placements, manage tokens, make worker and ingress join tokens, and keep the list of removed nodes. A ticket never opens these. |
+| **Only Aerol** | Upgrades and moving the leader change the servers Aerol runs. Deleting a server, removing it from Raft or marking it gone takes it out of the cell. On a managed cell your tokens are refused there with `403`. The cell's admin token, kept for emergencies, still works. |
 
-Each ticket call writes one record to the cell's audit log. It names the ticket, the person at Aerol, the action, the reason, and the node or file it was for. These records are written even with `SB_AUDIT_API_RECORDS=off`: that setting turns off records of your own calls, not of what Aerol does on your cell. A refused ticket is counted in `aerolvm_auth_failures_total{key="fleet_ticket"}`, with the reason as `key2`.
+For a delete, a Raft removal or "gone", the cell's leader decides whether the node is a server. It reads its own records (the Raft members and the role each node joined with), not anything in the call. A server that is not the leader sends your call to the leader with your own credential, and the leader answers it. A node the cell does not know is treated as before: your admin's call goes through and finds nothing. A refused call is counted in `aerolvm_auth_failures_total` with `key2="server_node"`. If the cell has no leader right now, or the leader can't read its records, the call gets `503` with `Retry-After: 1` and nothing runs.
+
+Each ticket call writes one record to the cell's audit log. It names the ticket, the person at Aerol, the action, the reason, and the node or file it was for. These records are written even with `SB_AUDIT_API_RECORDS=off`: that setting turns off records of your own calls, not of what Aerol does on your cell. A refused ticket is counted in `aerolvm_auth_failures_total{key="fleet_ticket"}`, with the reason as `key2`. It writes one record for each reason, however often it is sent, so a copied ticket can't fill your audit log.
 
 The cell's settings are `SB_FLEET_CELL_ID` (the cell's name) and `SB_FLEET_TICKET_KEY` (the region's public key). `SB_FLEET_TICKET_KEY_NEXT` holds the next key while the region's key changes, so the change needs no outage. With no key set, the cell takes no ticket. The [fleet tickets runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md) has the steps for operators.
 

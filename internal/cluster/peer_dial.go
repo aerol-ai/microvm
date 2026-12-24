@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -58,4 +59,64 @@ func PeerDialPath(m Member, internalClient *http.Client, path string) (*http.Cli
 		return nil, "", err
 	}
 	return client, strings.TrimRight(base, "/") + path, nil
+}
+
+// dataPlanePeers are a pinned gateway's or worker's role-bound peer
+// clients and forward proxies (4h review F2), one set per data-plane role.
+// With role pins, a member this node's own gossip names a worker or a
+// gateway is dialed only with a client that requires that role in its
+// certificate: the pins pass a server certificate from the orchestrator's
+// CA, and ClientForPeer checks only the node ID, so without this a
+// certificate that CA signed naming a worker would be taken for it. nil on
+// a node without pins, which dials as before 4h.
+type dataPlanePeers struct {
+	worker, ingress roleBoundPeers
+}
+
+// roleBoundPeers are the peer clients for one role (make builds them) and
+// the forward proxies on their transports. Proxies are cached by node and
+// URL, so each binding keeps its own: a proxy built on another binding's
+// transport is never reused.
+type roleBoundPeers struct {
+	make    func(*http.Client, string) *http.Client
+	clients peerClientCache
+	proxies *proxyCache
+}
+
+func newDataPlanePeers(logger *slog.Logger) *dataPlanePeers {
+	return &dataPlanePeers{
+		worker:  roleBoundPeers{make: workerClientForPeer, proxies: newProxyCache(logger)},
+		ingress: roleBoundPeers{make: ingressClientForPeer, proxies: newProxyCache(logger)},
+	}
+}
+
+// forRole is the set for a member whose gossip names role; nil for any
+// other role, and on a node without pins (nil d).
+func (d *dataPlanePeers) forRole(role string) *roleBoundPeers {
+	if d == nil {
+		return nil
+	}
+	switch strings.TrimSpace(role) {
+	case JoinRoleWorker:
+		return &d.worker
+	case JoinRoleIngress:
+		return &d.ingress
+	}
+	return nil
+}
+
+// client is the role-bound client for nodeID; nil when base is not a TLS
+// client, so the caller fails closed.
+func (p *roleBoundPeers) client(base *http.Client, nodeID string) *http.Client {
+	return p.clients.getWith(base, nodeID, p.make)
+}
+
+func (d *dataPlanePeers) invalidate(nodeID string) {
+	if d == nil {
+		return
+	}
+	for _, p := range []*roleBoundPeers{&d.worker, &d.ingress} {
+		p.clients.invalidate(nodeID)
+		p.proxies.invalidate(nodeID)
+	}
 }

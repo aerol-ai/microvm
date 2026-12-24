@@ -204,6 +204,7 @@ var supportSettings = map[string]settingRule{
 	"SB_CLUSTER_EXTERNAL_CA":          isBool,
 	"SB_CLUSTER_INSECURE_GOSSIP":      isBool,
 	"SB_CLUSTER_INSECURE_CREDENTIALS": isBool,
+	"SB_CLUSTER_RAFT_REQUIRE_ROLE":    isBool,
 	"SB_AUDIT_INDEX_ENABLED":          isBool,
 	"SB_AUDIT_EXPORT_BACKEND":         oneOf("noop", "stdout", "file", "webhook", "s3", "bus"),
 	"SB_AUDIT_OVERFLOW_POLICY":        oneOf("gap", "spill"),
@@ -373,14 +374,18 @@ var supportLinkFamilies = map[string][]string{
 	"aerolvm_cluster_link_relay_dials_total":    {"ok", "refused"},
 	// The gateway's entry listener (link_entry.go).
 	"aerolvm_cluster_link_entry_refusals_total": {"header", "no_view", "not_linked", "kind"},
-	// Sync reports a gateway sent: unchanged or whole (link.go).
-	"aerolvm_cluster_link_reports_sent_total":               {"same", "full"},
-	"aerolvm_cluster_link_local_dials_total":                nil,
-	"aerolvm_cluster_link_streams_opened_total":             nil,
-	"aerolvm_cluster_link_redials_total":                    nil,
-	"aerolvm_cluster_link_aim_misses_total":                 nil,
-	"aerolvm_cluster_link_lanes_unconfirmed_total":          nil,
-	"aerolvm_cluster_link_servers_unlinked":                 nil,
+	// Sync reports a gateway sent: unchanged, whole, or only the changes
+	// (link.go).
+	"aerolvm_cluster_link_reports_sent_total":      {"same", "full", "changes"},
+	"aerolvm_cluster_link_local_dials_total":       nil,
+	"aerolvm_cluster_link_streams_opened_total":    nil,
+	"aerolvm_cluster_link_redials_total":           nil,
+	"aerolvm_cluster_link_aim_misses_total":        nil,
+	"aerolvm_cluster_link_lanes_unconfirmed_total": nil,
+	"aerolvm_cluster_link_servers_unlinked":        nil,
+	// On a remote cell's leader: servers without SB_CLUSTER_LINK_LISTEN
+	// (liveness.go). A count.
+	"aerolvm_cluster_link_servers_missing":                  nil,
 	"aerolvm_cluster_link_orchestrator_file_reloads_total":  nil,
 	"aerolvm_cluster_link_orchestrator_file_rejected_total": nil,
 	"aerolvm_cluster_link_orchestrator_file_bad":            nil,
@@ -424,7 +429,8 @@ var supportEventReasons = supportWords(
 	// and the AerolNode states it names an event after.
 	"AuditExportBehind", "Bootstrapped", "Decommission", "EvacuateRefused", "FailoverIncomplete",
 	"DataRingKeyRetired", "DataRingOverride", "DataRingRecordRebuilt", "DataRingRefused",
-	"DataRingReplaced", "DataRingRewrapped", "DataRingRotated", "SecretNotOurs",
+	"DataRingReplaced", "DataRingRewrapFailed", "DataRingRewrapStarted", "DataRingRewrapped",
+	"DataRingRotated", "SecretNotOurs", "GatewayLeaving",
 	"ImagesNotPinned", "ImagesPinned", "ImagesUnchecked", "NodeAdded", "PodEnded",
 	"PrePull", "PrePullFailing", "PrePullRefused", "PrePullSkipped", "Rollback", "Upgrade",
 	"UpgradeIsRemote", "UpgradeNotStarted", "UpgradePrepare", "UpgradePrepared", "UpgradePrepareSkipped",

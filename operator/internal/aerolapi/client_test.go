@@ -66,6 +66,8 @@ func fakeServer(t *testing.T) (*Client, *[]string) {
 			_ = json.NewEncoder(w).Encode(upgradewire.Rollout{TargetVersion: req.Version, Source: req.Source})
 		case r.URL.Path == upgradewire.ClusterUpgradeRollbackPath:
 			_, _ = w.Write([]byte(`{}`))
+		case r.URL.Path == upgradewire.ClusterUpgradeSigningPath && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(`{"on":false,"active_fsm_ops_version":31,"needs_fsm_ops_version":19}`))
 		default:
 			w.WriteHeader(http.StatusNoContent)
 		}
@@ -122,6 +124,12 @@ func TestClient(t *testing.T) {
 	}
 	if ro, err := c.Rollout(ctx); err != nil || ro != nil {
 		t.Fatalf("no rollout = %v %v", ro, err)
+	}
+	if fv, err := c.ActiveFSMOpsVersion(ctx); err != nil || fv != 31 {
+		t.Fatalf("active version = %d %v", fv, err)
+	}
+	if _, err := New(c.BaseURL, "wrong").ActiveFSMOpsVersion(ctx); !IsStatus(err, http.StatusUnauthorized) {
+		t.Fatalf("a refused read = %v", err)
 	}
 	ro, err := c.ApplyImages(ctx, "v0.7.2", upgradewire.ApplyRequest{Files: map[string]string{"x": "y"}})
 	if err != nil || ro.TargetVersion != "v0.7.2" || ro.Source != upgradewire.SourceImages {
@@ -310,10 +318,18 @@ func TestTokenRoutes(t *testing.T) {
 			w.WriteHeader(http.StatusNoContent)
 		case r.URL.Path == "/v1/whoami":
 			_, _ = w.Write([]byte(`{"principal":"token:tok_1"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/tokens":
+			_, _ = w.Write([]byte(`{"tokens":[` + created + `,{"id":"tok_3","name":"aerolvm-operator-3","created_by":"tok_1"}]}`))
 		}
 	}))
 	defer srv.Close()
 	c := New(srv.URL, "tok")
+	// The sweep reads each token's parent (created_by) from the list.
+	list, err := c.ListTokens(context.Background())
+	if err != nil || len(list) != 2 || list[1].CreatedBy != "tok_1" || list[0].CreatedBy != "" || list[0].CreatedAt.IsZero() {
+		t.Fatalf("list = %+v %v", list, err)
+	}
+	calls = nil
 	got, err := c.CreateToken(context.Background(), "aerolvm-operator-1", "admin", "*", "720h0m0s")
 	if err != nil || got.ID != "tok_1" || got.Token != "avm_s" || !got.ExpiresAt.Equal(time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)) {
 		t.Fatalf("create = %+v %v", got, err)

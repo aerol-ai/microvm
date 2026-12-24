@@ -97,9 +97,16 @@ type Server struct {
 	// ticketToLeader sends a follower's ticket call to the leader
 	// (fleet_ticket.go); set only where tickets are on.
 	ticketToLeader func(http.ResponseWriter, *http.Request)
+	// callToLeader sends a follower's customer call on a server-node
+	// route to the leader (server_node.go); set on a remote cell.
+	callToLeader func(http.ResponseWriter, *http.Request)
 	// ticketsSince is when this server began to take tickets: the term
 	// fence for a cluster client that cannot say when its term began.
 	ticketsSince time.Time
+	// ticketDenials holds the refused tickets already recorded, so each
+	// ticket writes one denied record per reason (ticket_denials.go);
+	// set where tickets are on.
+	ticketDenials *heldTickets[ticketDenialKey]
 	// pprofEnabled mounts /debug/pprof/ for fleet.admin (SB_ENABLE_PPROF,
 	// pprof.go).
 	pprofEnabled bool
@@ -246,6 +253,9 @@ func NewServer(logger *slog.Logger, service *service.Service, dockerClient *dock
 	s.authChain = buildAuthChain(s.patAuth(), s.sandboxTokenAuth(), validator, options.credentials)
 	// Fleet tickets: only on a server of a remote cell with a region key.
 	s.authChain = s.withFleetTickets(cfg, s.authChain)
+	if s.remoteCell {
+		s.callToLeader = s.forwardCallToLeader
+	}
 	if service != nil && (service.APIRecordsConfigured() || cfg.FleetTicketsOn()) {
 		// Before registerRoutes: every surface captures the hook when it
 		// mounts its routes. Where tickets are on the hook stays with
@@ -268,16 +278,23 @@ func NewServer(logger *slog.Logger, service *service.Service, dockerClient *dock
 		}, s.Handler)
 	}
 	s.registerRoutes(s.mux)
-	s.root = loggingMiddleware(s.logger, s.clusterControlHeaderGuard(s.mux))
+	s.root = s.wrapMux()
 	return s
 }
 
 func (s *Server) Handler() http.Handler {
 	if s.root == nil {
 		// A Server built without NewServer (tests) still serves its mux.
-		return loggingMiddleware(s.logger, s.clusterControlHeaderGuard(s.mux))
+		return s.wrapMux()
 	}
 	return s.root
+}
+
+// wrapMux puts the guards every listener shares in front of the routes: the
+// Connection-header guard first, so a client cannot ask a later hop to drop
+// a header the guards behind it or a peer rely on.
+func (s *Server) wrapMux() http.Handler {
+	return loggingMiddleware(s.logger, connectionHeaderGuard(s.clusterControlHeaderGuard(s.mux)))
 }
 
 // registerRoutes mounts every route on mux. Every one goes through a

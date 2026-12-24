@@ -66,6 +66,8 @@ var k8sAlerts = map[string]string{
 	"AerolVMEdgeCertWrongNames":           "warning",
 	"AerolVMEdgeTLSDown":                  "critical",
 	"AerolVMEdgeCertReadFailing":          "warning",
+	"AerolVMCellUnreachable":              "critical",
+	"AerolVMGatewayCellLinkDown":          "critical",
 }
 
 // chartSetupAlerts are the alerts the chart carries as copies of
@@ -73,7 +75,17 @@ var k8sAlerts = map[string]string{
 // so TestKubernetesChartRules leaves their runbook to the setup file and
 // TestChartCarriesSetupAlertsAsIs checks each copy against its source.
 var chartSetupAlerts = map[string]bool{
-	"SandboxdRootHelperRefusal": true,
+	"SandboxdRootHelperRefusal":             true,
+	"SandboxdDataRingRewrapNeeded":          true,
+	"SandboxdDataRingCopyRefused":           true,
+	"SandboxdClusterBrakeHeld":              true,
+	"SandboxdClusterNodeUnheardTooLong":     true,
+	"SandboxdClusterGatewayVeto":            true,
+	"SandboxdClusterLivenessViewsDisagree":  true,
+	"SandboxdClusterLivenessReportsRefused": true,
+	"SandboxdClusterGraceBelowWorkerLease":  true,
+	"SandboxdClusterLinkServersMissing":     true,
+	"SandboxdClockSkew":                     true,
 }
 
 // operatorMetrics are the operator's (P2) series, registered in its own Go

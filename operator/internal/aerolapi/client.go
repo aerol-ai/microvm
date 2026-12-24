@@ -415,6 +415,18 @@ func (c *Client) Rollout(ctx context.Context) (*upgradewire.Rollout, error) {
 	return &out, nil
 }
 
+// ActiveFSMOpsVersion reads the cell's active cluster version, as its FSM
+// op number. It asks the server-signing status, which a leader answers
+// whether or not the cell ever had a rollout (GET ClusterUpgradePath is a
+// 404 until the first one). A leader before v0.7.7 has no such route.
+func (c *Client) ActiveFSMOpsVersion(ctx context.Context) (int, error) {
+	var out upgradewire.ServerSigningStatus
+	if err := c.do(ctx, http.MethodGet, upgradewire.ClusterUpgradeSigningPath, nil, &out); err != nil {
+		return 0, err
+	}
+	return out.ActiveFSMOpsVersion, nil
+}
+
 // operatorDriver marks a call the Kubernetes-managed leader accepts (C13).
 const operatorDriver = "?driver=operator"
 
@@ -435,10 +447,13 @@ func (c *Client) Rollback(ctx context.Context) error {
 
 // APIToken is an API token as the server lists it: never its secret.
 type APIToken struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	Role      string    `json:"role"`
-	Team      string    `json:"team"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Role string `json:"role"`
+	Team string `json:"team"`
+	// CreatedBy is who made the token: identitywire.AdminTokenCreator for
+	// the admin token, else the id of the token that made it.
+	CreatedBy string    `json:"created_by"`
 	CreatedAt time.Time `json:"created_at"`
 	ExpiresAt time.Time `json:"expires_at"`
 }

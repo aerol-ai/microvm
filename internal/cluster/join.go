@@ -432,6 +432,8 @@ func JoinReason(err error) string {
 		return "no_link"
 	case errors.Is(err, ErrJoinFlatOnControlOnly):
 		return "remote_only"
+	case errors.Is(err, ErrCAPinRefused):
+		return "role_pin"
 	}
 	return "error"
 }
@@ -752,8 +754,9 @@ func (c *Cluster) joinVersion() string {
 	return version.Version
 }
 
-// joinVersionAllowed reports whether a joiner on build v, applying FSM ops
-// of version fv (0 when an older joiner did not say), may join (§6.5):
+// joinVersionAllowed reports whether a joiner with join role role, on
+// build v, applying FSM ops of version fv (0 when an older joiner did not
+// say), may join (§6.5):
 //
 //   - while a rollout is not finalized or rolled back, only on its target
 //     or its previous version (the rollout adds the node: done on the
@@ -764,14 +767,20 @@ func (c *Cluster) joinVersion() string {
 //     release itself;
 //   - before the active version was ever written, this server's build or
 //     one some live member runs (a cluster mid-upgrade runs two).
-func (c *Cluster) joinVersionAllowed(v string, fv int) bool {
+//
+// A rollout of one half of the cluster (its scope) never adds a node of
+// the other half, so such a joiner takes the active-version rule. That
+// matters for a managed cell's servers-only rollout: the servers may run
+// one release ahead of the data plane, so the rollout's previous version
+// is the servers' and not the one the cell's new workers run.
+func (c *Cluster) joinVersionAllowed(role, v string, fv int) bool {
 	v = strings.TrimSpace(v)
 	if v == "" {
 		return false
 	}
 	if c.fsm != nil {
 		r, active := c.fsm.rolloutView()
-		if r != nil && !rolloutTerminal(r) {
+		if r != nil && !rolloutTerminal(r) && scopeHoldsTier(r.Scope, joinRoleTier(role)) {
 			if v == r.TargetVersion {
 				return true
 			}
@@ -798,6 +807,18 @@ func (c *Cluster) joinVersionAllowed(v string, fv int) bool {
 		}
 	}
 	return false
+}
+
+// joinRoleTier is the rollout tier a joiner of join role role takes once
+// it runs (rolloutTierOf), for the scope check in joinVersionAllowed.
+func joinRoleTier(role string) string {
+	switch role {
+	case JoinRoleServer:
+		return rolloutTierServer
+	case JoinRoleIngress:
+		return rolloutTierIngress
+	}
+	return rolloutTierWorker
 }
 
 // joinURLs lists https://<host>:<join port> for every live server member.
@@ -1070,7 +1091,7 @@ func (c *Cluster) Join(ctx context.Context, req JoinRequest, source netip.Addr) 
 	if !ValidJoinNodeID(nodeID) {
 		return JoinResponse{}, fmt.Errorf("%w: %q", ErrJoinNodeIDInvalid, req.NodeID)
 	}
-	if !c.joinVersionAllowed(req.Version, req.FSMOpsVersion) {
+	if !c.joinVersionAllowed(role, req.Version, req.FSMOpsVersion) {
 		return JoinResponse{}, fmt.Errorf("%w: %q (cluster runs %s)", ErrJoinVersion, req.Version, c.joinVersion())
 	}
 	csr, err := ParseCertificateRequestPEM([]byte(req.CSR))

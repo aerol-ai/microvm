@@ -261,6 +261,12 @@ func TestWedgeStepsSignalOneProcess(t *testing.T) {
 		if strings.Contains(s.step.script, "'") {
 			t.Errorf("%s has a quote inside its single-quoted script: %s", s.name, s.step.script)
 		}
+		// $1 is the one match pgrep counted, and nothing else sets it: an
+		// edit such as "set -- -1" before the kill would signal every
+		// process the user may signal (review of #1940, P3-R4-1).
+		if n := strings.Count(s.step.script, "set --"); n != 1 {
+			t.Errorf("%s sets its arguments %d times, want once, from pgrep: %s", s.name, n, s.step.script)
+		}
 	}
 	// kubectl debug -i attaches after a short script has already printed
 	// (seen on the lab), so its output is read from the log instead.

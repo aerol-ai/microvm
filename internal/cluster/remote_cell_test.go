@@ -31,6 +31,9 @@ type remoteCell struct {
 	orch     *Cluster
 	gw, w    *Agent
 	cellSeen chan cellCall
+	// cut stops the orchestrator node: the data plane loses its whole
+	// cell, as in a link cut. Safe to call before the test's cleanup.
+	cut func()
 }
 
 // cellCall is one call that reached the orchestrator node.
@@ -56,10 +59,17 @@ func startRemoteCell(t *testing.T, workerAPI http.Handler) *remoteCell {
 	ocfg.ClusterTLSDir = dirs["orch-1"]
 	ocfg.ClusterLinkListenAddr = "127.0.0.1:0"
 	orch, closeOrch := newTestClusterFromConfig(t, ocfg)
-	t.Cleanup(closeOrch)
+	cut := sync.OnceFunc(closeOrch)
+	t.Cleanup(cut)
 	linkWaitLong(t, "orchestrator leader", func() bool { return orch.Leader() == "orch-1" })
-	rc := &remoteCell{orch: orch, cellSeen: make(chan cellCall, 16)}
+	rc := &remoteCell{orch: orch, cellSeen: make(chan cellCall, 16), cut: cut}
 	orch.internalServer.SetExtraHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if placementFeedPath(r.URL.Path) {
+			// The gateway's own placement feed: not a call these tests
+			// count.
+			http.NotFound(w, r)
+			return
+		}
 		peer, _ := InternalPeerFromContext(r.Context())
 		b, _ := io.ReadAll(r.Body)
 		select {

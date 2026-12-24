@@ -180,6 +180,11 @@ const (
 	// not know may still exist. Never a 404, which the operator takes as
 	// done.
 	EnrollmentNotCaughtUp
+	// EnrollmentLeaderUnknown refuses the request with a 503 and
+	// Retry-After: a follower that does not know the node could not ask
+	// the raft leader's copy (no leader, a leader change, a failed call),
+	// so the node may still exist. Never a 404, for the same reason.
+	EnrollmentLeaderUnknown
 )
 
 // EnrollIf is the verdict for a yes-or-no grant: allowed or refused.
@@ -281,6 +286,8 @@ func authorize(classify func(*http.Request) controlplane.Permission, grant NodeG
 				WriteError(w, http.StatusNotFound, "not found")
 			case EnrollmentNotCaughtUp:
 				writeNotCaughtUp(w)
+			case EnrollmentLeaderUnknown:
+				writeLeaderUnknown(w)
 			default:
 				deny(w, r, Denial{Permission: perm, Access: access})
 			}
@@ -393,6 +400,16 @@ const ReadOrSecretsTag = string(controlplane.PermSandboxRead) + "|" + string(con
 func writeNotCaughtUp(w http.ResponseWriter) {
 	cluster.RecordNotCaughtUpReject()
 	cls := Classify(cluster.ErrNotCaughtUp)
+	cls.SetRetryAfter(w)
+	WriteError(w, cls.Status, cls.Message)
+}
+
+// writeLeaderUnknown answers an EnrollmentLeaderUnknown verdict: 503 with
+// the leader-change Retry-After. The message names no peer: the cause
+// stays in this server.
+func writeLeaderUnknown(w http.ResponseWriter) {
+	cls := Classification{Status: http.StatusServiceUnavailable, RetryAfter: cluster.LeaderChangeRetryAfterSeconds,
+		Message: "this server could not check the node with the cluster leader; retry shortly"}
 	cls.SetRetryAfter(w)
 	WriteError(w, cls.Status, cls.Message)
 }

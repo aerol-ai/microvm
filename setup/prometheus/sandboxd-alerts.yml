@@ -758,6 +758,38 @@ groups:
           description: "{{ $labels.instance }} refused every join for 15 minutes. aerolvm_join_attempts_total{key=\"failure\"} carries the reason in key2 (token_invalid, token_expired, dial_back, version, rate_limited, ...); the audit log names each caller's address and token id."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md"
 
+      # The Raft transport requires a server certificate
+      # (internal/cluster/raft_peer.go). A certificate that names no role
+      # (cluster-sign-node.sh) is still taken while the cluster holds no
+      # record of the node, and counted: this alert says the cluster can
+      # not yet turn on SB_CLUSTER_RAFT_REQUIRE_ROLE. It clears once every
+      # server's certificate names its role.
+      - alert: SandboxdClusterRaftLegacyCertificates
+        expr: sum by (instance) (increase(aerolvm_cluster_raft_legacy_cert_handshakes_total[1h])) > 0
+        for: 1h
+        labels:
+          severity: warning
+          component: cluster-mtls
+        annotations:
+          summary: "A Raft peer's certificate names no role"
+          description: "{{ $labels.instance }} took a Raft connection from a certificate with no role in the last hour (its log names the peer). Run `sandboxd adopt` on the servers so their certificates renew with a role, then set SB_CLUSTER_RAFT_REQUIRE_ROLE=true."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#raft-peer-certificates"
+
+      # Refused Raft connections, by reason in key: not_server,
+      # record_not_server, no_role, tombstoned, wrong_node, no_node_id. A
+      # healthy cluster refuses none; a removed server that still runs is
+      # the usual cause.
+      - alert: SandboxdClusterRaftPeerRefused
+        expr: sum by (instance, key) (increase(aerolvm_cluster_raft_peer_refusals_total[15m])) > 0
+        for: 15m
+        labels:
+          severity: warning
+          component: cluster-mtls
+        annotations:
+          summary: "sandboxd is refusing Raft connections"
+          description: "{{ $labels.instance }} refused Raft connections ({{ $labels.key }}) for 15 minutes. Its log names the peer and the reason."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#raft-peer-certificates"
+
       # Provider boot/runtime canary (local always ok; awskms wrap/unwrap).
       - alert: SandboxdSecretProviderCanaryFailing
         expr: aerolvm_secret_provider_canary_ok == 0
@@ -832,6 +864,37 @@ groups:
           description: "More than 5% of {{ $labels.key }} calls from {{ $labels.instance }} were throttled for 15 minutes. Raise the key store's rate limit or lower SB_SECRET_PROVIDER_MAX_INFLIGHT across the fleet."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#key-store-throttling"
 
+      # A remote node on Kubernetes starts its data ring from the operator's
+      # Secret, which is wrapped under an old key version. sandboxd never
+      # rewraps that copy itself (it would last only until the pod is made
+      # again); the operator's rewrap Job does (plans/managed-sandbox-plane.md
+      # 4a.1).
+      - alert: SandboxdDataRingRewrapNeeded
+        expr: aerolvm_data_ring_rewrap_needed == 1
+        for: 1h
+        labels:
+          severity: warning
+          component: key-custody
+        annotations:
+          summary: "the operator's copy of the data ring is wrapped under an old key version"
+          description: "{{ $labels.instance }} starts its data ring from the operator's Secret, which is wrapped under a key version that is not the key store's current one. Bump the AerolCluster's orchestrator.remote.dataRing.rewrapGeneration. Retire the old version only when the cluster's status says every pod runs on the new wrapping and aerolvm_key_rows_stale is 0 on every gateway and worker (the sweep moves the cluster secret rows, not the Job)."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#data-ring-rewrap-needed"
+
+      # The operator's Secret holds a data ring wrapping this node does not
+      # take: another ring, an older state of it, or one its key store
+      # identity cannot open. The node runs on, but its next start may
+      # not: paged.
+      - alert: SandboxdDataRingCopyRefused
+        expr: aerolvm_data_ring_copy_refused == 1
+        for: 15m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "sandboxd does not take the data ring in the operator's Secret"
+          description: "{{ $labels.instance }} refused the operator's data ring file: it holds another ring, an older state of this one, or a wrapping this node's key store identity cannot open. The node keeps its own copy while it runs; after a restart it opens the Secret's file, or the wrapping before it only when that holds the same keys, and does not start if neither opens."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#data-ring-copy-refused"
+
   - name: sandboxd.cluster-topology
     interval: 30s
     rules:
@@ -853,6 +916,122 @@ groups:
           summary: "sandboxd cluster topology violation; ingress may not be serving"
           description: "aerolvm_cluster_topology_ok has been 0 for 5 minutes on {{ $labels.instance }}. Either more than 10 live ingress nodes without a declared shard-aware router, or mixed/hybrid roles above 10 live nodes. See /health cluster_topology for the exact reason."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-ingress-topology.md"
+
+  # The mass-death brake and the gateways' liveness reports
+  # (internal/cluster/brake.go, liveness.go).
+  - name: sandboxd.cluster-brake
+    interval: 30s
+    rules:
+      # Every rule here groups by aerolvm_cluster, so one Prometheus that
+      # scrapes many cells keeps them apart: the chart's ServiceMonitors add
+      # that label, and a plain Prometheus gets it from a target label in
+      # its scrape config (labels: {aerolvm_cluster: <cell>}). Without the
+      # label each rule still works for one cell. Only the leader sets these
+      # gauges; every other server reports 0, hence max.
+      #
+      # The leader holds the moves of nodes it may not call dead: their own
+      # link is down and the cell has no proof they died (a gateway that
+      # named them went silent, this leader is new, or the witness forgot
+      # them), or more than the share of workers died inside the window.
+      # Their sandboxes stay where they are, down, until the nodes come
+      # back, an operator deletes them or calls them gone, or an admin
+      # releases them. A short hold is a cut that healed; five minutes
+      # needs a person to decide.
+      - alert: SandboxdClusterBrakeHeld
+        expr: max by (aerolvm_cluster) (aerolvm_cluster_brake_held_nodes) > 0
+        for: 5m
+        labels:
+          severity: critical
+          component: cluster-brake
+        annotations:
+          summary: "The mass-death brake holds: sandboxes on nodes the cell lost are not being moved"
+          description: "{{ $labels.aerolvm_cluster }}: the leader has held the failover of {{ $value }} node(s) for 5 minutes, because the cell has no proof they died or more than the share of workers died at once. Run `aerolvm brake` to see why and which nodes. If a node is really gone, delete it (`aerolvm delete node`) or release the held nodes with `aerolvm brake release --reason`."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclusterbrakeheld"
+      # A node has been unheard for a quarter of an hour: its own link is
+      # down and the cell cannot prove it died. It is never moved on its
+      # own; a person must find out whether it still runs its sandboxes.
+      - alert: SandboxdClusterNodeUnheardTooLong
+        expr: max by (aerolvm_cluster) (aerolvm_cluster_brake_oldest_unheard_seconds) > 900
+        for: 1m
+        labels:
+          severity: critical
+          component: cluster-brake
+        annotations:
+          summary: "A node has been unheard for more than 15 minutes; its sandboxes are held"
+          description: "{{ $labels.aerolvm_cluster }}: a node has been unheard for {{ $value }} seconds. Its link is down and no gateway proves it died, so its sandboxes stay held and are down. Find out whether the node still runs. If it is gone for good, delete it (`aerolvm delete node`); if its site is only cut off, fix the link."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclusternodeunheardtoolong"
+      # A gateway names a worker alive while the worker's own link has
+      # been down for ten minutes. The gateway's word keeps the worker (it
+      # is never moved), so if the gateway is wrong the worker's sandboxes
+      # stay down with nothing else to say so.
+      - alert: SandboxdClusterGatewayVeto
+        expr: max by (aerolvm_cluster) (aerolvm_cluster_liveness_veto_oldest_seconds) > 600
+        for: 1m
+        labels:
+          severity: warning
+          component: cluster-brake
+        annotations:
+          summary: "A gateway names a worker alive whose own link has been down for 10 minutes"
+          description: "{{ $labels.aerolvm_cluster }}: for {{ $value }} seconds a gateway's liveness reports have named a worker whose own link is down. The worker is kept, not moved. Check the worker and its link (`aerolvm get nodes`); if it is gone, delete it (`aerolvm delete node`)."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclustergatewayveto"
+      # A worker's own link (its capacity pushes) still reaches the cell
+      # while the gateways' gossip has lost it, for a quarter of an hour:
+      # a partition inside the data plane. The gateways win: the worker is
+      # judged dead, cannot renew its lease, and its sandboxes move after the
+      # grace.
+      - alert: SandboxdClusterLivenessViewsDisagree
+        expr: sum by (aerolvm_cluster) (rate(aerolvm_cluster_liveness_views_disagree_total[10m])) > 0
+        for: 15m
+        labels:
+          severity: warning
+          component: cluster-brake
+        annotations:
+          summary: "Gateways lost a worker that still reaches the cell"
+          description: "{{ $labels.aerolvm_cluster }}: for 15 minutes the leader has found a worker that the gateways' liveness reports no longer name while its own capacity pushes still arrive. The gateways win: the worker cannot renew its lease, and its sandboxes move after the dead-owner grace. Check the network between the gateways and the worker."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclusterlivenessviewsdisagree"
+      # Orchestrator nodes keep refusing liveness reports: a change-only or
+      # hash-only report that does not match the list they hold. Each
+      # refusal makes the gateway send its full list next, so a steady rate
+      # means the two sides never agree, and the reports cost a full list
+      # every sync.
+      - alert: SandboxdClusterLivenessReportsRefused
+        expr: sum by (aerolvm_cluster) (rate(aerolvm_cluster_liveness_reports_total{key="refused"}[10m])) > 0.1
+        for: 15m
+        labels:
+          severity: warning
+          component: cluster-brake
+        annotations:
+          summary: "Orchestrator nodes keep refusing the gateways' liveness reports"
+          description: "{{ $labels.aerolvm_cluster }}: more than one liveness report every 10 seconds has been refused for 15 minutes. A gateway and an orchestrator node disagree on the list the reports build on. The cell still works (each refusal brings a full list), but check that gateways and orchestrator nodes run builds of one release."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclusterlivenessreportsrefused"
+      # The servers' SB_DEAD_OWNER_GRACE is shorter than twice the
+      # ownership lease a worker reported in the last hour. The leader already
+      # waits the longer time for that worker (a worker may run its sandboxes
+      # until its lease ends), so nothing runs twice; this says the setting is
+      # wrong.
+      - alert: SandboxdClusterGraceBelowWorkerLease
+        expr: max by (aerolvm_cluster) (aerolvm_cluster_dead_owner_grace_raised) == 1
+        for: 10m
+        labels:
+          severity: warning
+          component: cluster-brake
+        annotations:
+          summary: "The dead-owner grace is shorter than the workers' lease"
+          description: "{{ $labels.aerolvm_cluster }}: SB_DEAD_OWNER_GRACE on the servers is shorter than twice the ownership lease a worker reported in the last hour. The leader waits the longer time for that worker, so failover is slower than the setting says. Set the same SB_DEAD_OWNER_GRACE on servers and workers."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclustergracebelowworkerlease"
+      # In a cell with remote workers, a server without SB_CLUSTER_LINK_LISTEN
+      # cannot hear the gateways' reports. As leader it holds every node
+      # behind the link as unheard, so no remote worker ever fails over.
+      - alert: SandboxdClusterLinkServersMissing
+        expr: max by (aerolvm_cluster) (aerolvm_cluster_link_servers_missing) > 0
+        for: 10m
+        labels:
+          severity: warning
+          component: cluster-brake
+        annotations:
+          summary: "Servers in a remote cell do not serve the link"
+          description: "{{ $labels.aerolvm_cluster }}: {{ $value }} server(s) in a cell with remote workers do not set SB_CLUSTER_LINK_LISTEN. While one of them leads, no worker behind the link fails over. Set SB_CLUSTER_LINK_LISTEN on every server."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclusterlinkserversmissing"
 
   - name: sandboxd.remote-mcp
     interval: 30s
@@ -1045,8 +1224,9 @@ groups:
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/identity-and-access.md#patscopedrift"
 
       # The token mirror on a worker or ingress node has not synced from
-      # the server tier. Past SB_IDENTITY_MAX_STALE (60s) the node refuses
-      # API tokens with 503; metrics.read scrapes keep working (D16).
+      # the server tier. Past SB_IDENTITY_MAX_STALE (60s; 6h on a
+      # remote-mode node) the node refuses API tokens with 503;
+      # metrics.read scrapes keep working (D16).
       - alert: SandboxdIdentityMirrorStale
         expr: max by (instance) (aerolvm_identity_mirror_age_seconds) > 30
         for: 2m
@@ -1055,11 +1235,14 @@ groups:
           component: identity
         annotations:
           summary: "API token mirror is falling behind"
-          description: "The token mirror on {{ $labels.instance }} is {{ $value }}s old (it polls every 5s). At 60s the node refuses API tokens with 503."
+          description: "The token mirror on {{ $labels.instance }} is {{ $value }}s old (it polls every 5s). Past SB_IDENTITY_MAX_STALE (60s, or 6h on a node whose control cell is remote) the node refuses API tokens with 503."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/identity-and-access.md#mirrorstale"
 
+      # Past the node's own limit (aerolvm_identity_mirror_max_stale_seconds),
+      # not a fixed 60s: a remote-mode node keeps tokens working 6h into a
+      # cut. A node too old to publish the limit is held to 60s.
       - alert: SandboxdIdentityMirrorRefusingTokens
-        expr: max by (instance) (aerolvm_identity_mirror_age_seconds) > 60
+        expr: max by (instance) (aerolvm_identity_mirror_age_seconds) > max by (instance) (aerolvm_identity_mirror_max_stale_seconds or aerolvm_identity_mirror_age_seconds * 0 + 60)
         for: 1m
         labels:
           severity: critical
@@ -1251,7 +1434,7 @@ groups:
           component: edge
         annotations:
           summary: "the edge does not take the new certificate"
-          description: "{{ $labels.instance }}: Caddy refused the changed edge certificate {{ $value | humanize }} times in 15 minutes, so the edge still serves the one before. Most often tls.key does not match tls.crt. sandboxd's log has Caddy's reason."
+          description: "{{ $labels.instance }}: the edge did not take the changed certificate {{ $value | humanize }} times in 15 minutes, so it still serves the one before. Most often tls.key does not match tls.crt: the edge's own check then holds the reload back, before Caddy can refuse it. sandboxd's log has the reason."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertreloadfailing"
       # A certificate for other names is served without an error, and
       # every client then fails TLS, with no expiry near. 0 is also "not
@@ -1390,3 +1573,56 @@ groups:
           summary: "clients keep sending sandbox calls to an orchestrator node"
           description: "{{ $labels.instance }} serves no sandbox routes (SB_CLUSTER_SERVE_SANDBOX_ROUTES=false) and has answered sandbox calls with 421 for 10 minutes. A load balancer or DNS name points clients at the orchestrator instead of a gateway."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#sandbox-route-refused-sandboxdsandboxrouterefused"
+
+  - name: sandboxd.fleet-tickets
+    interval: 30s
+    rules:
+      # The ticket term fence holds while the servers' clocks are within
+      # 10 s of each other; 5 s leaves time to fix the clock first. Each
+      # skew alert reads a host's clock against the Prometheus server's: a
+      # clock value read during the scrape, less the scrape's timestamp, so
+      # the Prometheus host must keep good time too. Not
+      # node_timex_offset_seconds, which node-mixin's NodeClockSkewDetected
+      # reads: the Linux kernel holds that within 0.5 s, and chrony leaves
+      # it at 0, so it never shows a clock 7 s off.
+      #
+      # sandboxd's own clock (aerolvm_time_seconds): every install that
+      # scrapes sandboxd has this check.
+      - alert: SandboxdClockSkew
+        expr: abs(aerolvm_time_seconds - timestamp(aerolvm_time_seconds)) > 5
+        for: 2m
+        labels:
+          severity: warning
+          component: fleet-tickets
+        annotations:
+          summary: "a host's clock is more than 5 seconds off"
+          description: "{{ $labels.instance }}'s clock has been {{ $value }} s from the Prometheus server's clock for 2 minutes. On a cell server this matters for fleet tickets: the replay fence holds while the servers' clocks are within 10 seconds of each other. Fix the time source. If the skew passed 10 seconds, treat tickets taken around a leader election in that time as possibly run twice."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md#clock-skew-sandboxdclockskew"
+      # The same check on node_exporter's clock (node_time_seconds), for
+      # hosts that run it.
+      - alert: SandboxdServerClockOffset
+        expr: abs(node_time_seconds - timestamp(node_time_seconds)) > 5
+        for: 2m
+        labels:
+          severity: warning
+          component: fleet-tickets
+        annotations:
+          summary: "a host's clock is more than 5 seconds off"
+          description: "{{ $labels.instance }}'s clock has been {{ $value }} s from the Prometheus server's clock for 2 minutes. On a cell server this matters for fleet tickets: the replay fence holds while the servers' clocks are within 10 seconds of each other. Fix the time source. If the skew passed 10 seconds, treat tickets taken around a leader election in that time as possibly run twice."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md#server-clock-far-off-sandboxdserverclockoffset"
+      # A host that stops syncing drifts slowly, so the skew alerts fire
+      # only once it is 5 s off. This one says sooner that the sync
+      # stopped: the kernel says unsynced, and its error bound has reached
+      # its 16 s cap. The bound grows 0.5 ms a second while unsynced, so it
+      # gets there about 9 hours after the last sync. node-mixin's
+      # NodeClockNotSynchronising check.
+      - alert: SandboxdServerClockNotSynced
+        expr: min_over_time(node_timex_sync_status[5m]) == 0 and node_timex_maxerror_seconds >= 16
+        for: 10m
+        labels:
+          severity: warning
+          component: fleet-tickets
+        annotations:
+          summary: "a host's clock stopped syncing to a time source"
+          description: "{{ $labels.instance }} stopped syncing its clock to a time source some time ago: the kernel says it is not synced, and its error bound has reached its 16 s cap, which takes about 9 hours from the last sync. The clock drifts meanwhile. On a cell server this matters for fleet tickets: the replay fence holds while the servers' clocks are within 10 seconds of each other. Fix the time source, then check how far the clock drifted."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md#server-clock-not-synced-sandboxdserverclocknotsynced"
