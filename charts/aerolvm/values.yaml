@@ -869,7 +869,8 @@ cluster:
         # points at a Vault Agent proxy that adds the token itself.
         vaultTokenSecret: ""
         # Raise it to rewrap the ring under the key store's newest key
-        # version (after a Vault Transit rotate). The operator runs one Job
+        # version (after a Vault Transit rotate), or under the key the
+        # key-store Secret names now. The operator runs one Job
         # under the workers' service account, with no Kubernetes API
         # rights, checks that the file it hands back is the same ring, and
         # writes it to wrappedKeySecret, keeping the old file as
@@ -880,10 +881,16 @@ cluster:
         # cluster secret row (sandbox env, registry and mount credentials)
         # wraps its own data key under the key store too, and the hourly
         # sweep moves those rows, not this Job. AWS KMS rotates a key in
-        # place, with no old version to retire. Do not move a cell to
-        # another AWS KMS key: its rows stay under the old key, which must
-        # then stay enabled, and a running pod reads the key-store Secret
-        # (SB_SECRET_AWS_KMS_KEY_ID) only when it starts. If your GitOps
+        # place, with no old version to retire. To move a cell to another
+        # AWS KMS key, first list both keys in the key-store Secret's
+        # SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS and restart the gateway and
+        # worker pods; then name the new key in SB_SECRET_AWS_KMS_KEY_ID,
+        # restart them again (a running pod reads the key-store Secret only
+        # when it starts) and raise this. Disable the old key only when the
+        # two conditions above hold (podsUpdated, aerolvm_key_rows_stale),
+        # checked one hourly sweep after the last pod moved to the new key:
+        # until then, pods still on the old key seal rows under it;
+        # setup/runbooks/secrets-and-audit.md has the steps. If your GitOps
         # tool owns wrappedKeySecret, put the operator's new file into Git
         # too: a Secret put back to the old wrapping is refused, and the
         # nodes keep the new one.

@@ -10,9 +10,11 @@ import (
 )
 
 // secretBlobStoreAdapter maps store.ClusterSecretRecord ↔ secrets.SecretBlob
-// so pkg/secrets never imports internal/store.
+// so pkg/secrets never imports internal/store. landed, when set, sees each
+// row Put stored (Service.noteLandedSecretRow).
 type secretBlobStoreAdapter struct {
-	store *store.Store
+	store  *store.Store
+	landed func(sealed []byte)
 }
 
 func newSecretBlobStore(st *store.Store) secrets.BlobStore {
@@ -20,6 +22,16 @@ func newSecretBlobStore(st *store.Store) secrets.BlobStore {
 		return nil
 	}
 	return secretBlobStoreAdapter{store: st}
+}
+
+// secretRowStore is the row store of the sealing provider and of peer
+// copies: a row stored through it under another key than the one the
+// sweep moves to counts as stale at once (#2009 review, P2-2).
+func (s *Service) secretRowStore() secrets.BlobStore {
+	if s.store == nil {
+		return nil
+	}
+	return secretBlobStoreAdapter{store: s.store, landed: s.noteLandedSecretRow}
 }
 
 func (a secretBlobStoreAdapter) Put(ctx context.Context, rec secrets.SecretBlob) error {
@@ -45,8 +57,13 @@ func (a secretBlobStoreAdapter) Put(ctx context.Context, rec secrets.SecretBlob)
 		retired := append([]string(nil), (*rec.RetiredRecipients)...)
 		storeRec.RetireRecipients = &retired
 	}
-	_, err = a.store.PutClusterSecret(ctx, storeRec)
-	return err
+	if _, err = a.store.PutClusterSecret(ctx, storeRec); err != nil {
+		return err
+	}
+	if a.landed != nil {
+		a.landed(rec.SealedPayload)
+	}
+	return nil
 }
 
 func (a secretBlobStoreAdapter) Get(ctx context.Context, ref string) (*secrets.SecretBlob, error) {

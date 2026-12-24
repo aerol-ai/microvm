@@ -130,7 +130,7 @@ func acceptFor(t *testing.T, rec *v1.DataRingStatus, raw []byte) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return acceptName(rec, ringStatus(ringWrapped, id))
+	return acceptName(rec, ringStatus(ringWrapped, id), id.Wrapping)
 }
 
 // controlOnlyCluster is Aerol's side of the same cell: servers only.

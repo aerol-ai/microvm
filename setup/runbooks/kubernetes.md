@@ -1366,10 +1366,12 @@ usually Prometheus's own clock.
 
 The chart leaves out the setup file's two node_exporter clock alerts
 (`SandboxdServerClockOffset` and `SandboxdServerClockNotSynced`): on a
-shared cluster they would fire for every node. This alert already reads
-the clock of each node that runs a sandboxd pod, and kube-prometheus-stack's
-node alerts, `NodeClockSkewDetected` and `NodeClockNotSynchronising`,
-watch every node's clock.
+shared cluster they would fire for every node. kube-prometheus-stack's
+`NodeClockNotSynchronising` is the same check as the not-synced alert.
+Its `NodeClockSkewDetected` sees only a clock that the time daemon is
+still slewing (under half a second), so for skew on the nodes that run
+sandboxd, the chart relies on this alert, which reads the clock of each
+node that runs a sandboxd pod.
 
 ## Alerts still to come
 

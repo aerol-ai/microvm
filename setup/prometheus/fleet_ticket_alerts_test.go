@@ -126,10 +126,11 @@ func TestFleetTicketClockAlertsFire(t *testing.T) {
 
 // TestChartLeavesOutNodeClockAlerts pins what the chart carries of the
 // fleet-ticket group. Its two node_exporter alerts have no selector, so on
-// a shared cluster they would fire for every node, repeating
-// kube-prometheus-stack's NodeClockSkewDetected and
-// NodeClockNotSynchronising. SandboxdClockSkew reads sandboxd's own clock,
-// so only nodes that run sandboxd can fire it.
+// a shared cluster they would fire for every node. kube-prometheus-stack's
+// NodeClockNotSynchronising is the same check as the not-synced alert; its
+// NodeClockSkewDetected sees only a clock still being slewed, under half a
+// second. SandboxdClockSkew reads sandboxd's own clock, so only nodes
+// that run sandboxd can fire it, and it is the chart's skew check.
 func TestChartLeavesOutNodeClockAlerts(t *testing.T) {
 	chart := alertsByName(t, chartRulesPath(repoRoot(t)))
 	for name, want := range map[string]bool{

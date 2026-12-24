@@ -305,32 +305,6 @@ func TestRetireWaitsForTheRowSweep(t *testing.T) {
 	}
 }
 
-// TestAWSRowsDoNotNameTheirKey (R3-P2-2, the AWS case): an AWS KMS row's
-// wrapped key carries no key ID, so the sweep counts a row under another
-// KMS key as current and never moves it, and the row opens only with the
-// key it was sealed under. This is why the docs no longer offer a move to
-// another AWS KMS key and say the old key must stay enabled.
-func TestAWSRowsDoNotNameTheirKey(t *testing.T) {
-	ctx := context.Background()
-	oldKey, _ := NewFakeKMS()
-	newKey, _ := NewFakeKMS()
-	b := rewrapBinding("sb-2")
-	row := sealWith(t, oldKey, b)
-	if state, err := ClassifyRow(row, nil, ProviderAWSKMS, ""); err != nil || state != RowCurrent {
-		t.Fatalf("an AWS row is %v (%v)", state, err)
-	}
-	if _, err := OpenRawEnvelopeExternalBound(row, b, func(w []byte) ([]byte, error) {
-		return newKey.Unwrap(ctx, w, EncryptionContextForBinding(b))
-	}); err == nil {
-		t.Fatal("a row opened with a key it was not sealed under")
-	}
-	if _, err := OpenRawEnvelopeExternalBound(row, b, func(w []byte) ([]byte, error) {
-		return oldKey.Unwrap(ctx, w, EncryptionContextForBinding(b))
-	}); err != nil {
-		t.Fatalf("the row does not open with its own key: %v", err)
-	}
-}
-
 func readWrapped(t *testing.T, path string) WrappedKeyFile {
 	t.Helper()
 	f, err := ReadWrappedKeyFile(path)
