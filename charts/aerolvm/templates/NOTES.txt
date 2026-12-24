@@ -109,11 +109,27 @@ podMode.runtimeClasses must exist:
 
    aerolvm token create --name <you> --role admin --team '*' --expires-in {{ include "aerolvm.scrapeTokenExpiresIn" . }}
 {{- else if .Values.edge.enabled -}}
+{{- $records := include "aerolvm.edgeRecords" . -}}
+{{- if eq $records "externalDNS" -}}
+2. ExternalDNS writes {{ .Values.edge.domain }} and *.{{ .Values.edge.domain }} from the annotation on the gateways' Service:
+{{- else if eq $records "aerol" -}}
+2. Aerol writes {{ .Values.edge.domain }} and *.{{ .Values.edge.domain }} once the gateways' Service has its address:
+{{- else -}}
 2. Point {{ .Values.edge.domain }} and *.{{ .Values.edge.domain }} at the gateways' Service:
+{{- end }}
 
    kubectl -n {{ .Release.Namespace }} get svc {{ .Values.cluster.name }}-gateway
 
-   The API is then https://{{ .Values.edge.domain }}.
+   The API is then https://{{ .Values.edge.domain }}. The operator checks both records; if
+   they are wrong, the AerolCluster's EdgeDNS condition says which one to fix:
+
+   kubectl -n {{ .Release.Namespace }} describe aerolcluster {{ .Values.cluster.name }}
+{{- if include "aerolvm.edgeACMEDNS" . }}
+
+   The certificate comes through acme-dns. It waits for the Secret
+   {{ .Values.edge.acmeDNS.loginSecret }} (the acme-dns login: username, password, subdomain,
+   fulldomain) and a CNAME from _acme-challenge.{{ .Values.edge.domain }} to that fulldomain.
+{{- end }}
 
 3. Read the admin token, then point an SDK at https://{{ .Values.edge.domain }} with it:
 {{- else -}}
@@ -219,7 +235,14 @@ AerolVM is starting in {{ .Release.Namespace }} ({{ .Values.mode }} mode).
    kubectl -n {{ .Release.Namespace }} wait --for=condition=Ready pod/{{ include "aerolvm.name" . }}-0 --timeout=5m
 
 {{ if .Values.edge.enabled -}}
+{{- $records := include "aerolvm.edgeRecords" . -}}
+{{- if eq $records "externalDNS" -}}
+2. ExternalDNS writes {{ .Values.edge.domain }} and *.{{ .Values.edge.domain }} from the annotation on the edge Service:
+{{- else if eq $records "aerol" -}}
+2. Aerol writes {{ .Values.edge.domain }} and *.{{ .Values.edge.domain }} once the edge Service has its address:
+{{- else -}}
 2. Point {{ .Values.edge.domain }} and *.{{ .Values.edge.domain }} at the edge Service's address:
+{{- end }}
 
    kubectl -n {{ .Release.Namespace }} get svc {{ include "aerolvm.name" . }}-edge
 

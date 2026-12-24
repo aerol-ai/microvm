@@ -22,6 +22,10 @@ metadata:
   name: {{ include "aerolvm.name" . }}-edge
   labels:
     {{- include "aerolvm.labels" . | nindent 4 }}
+  {{- with include "aerolvm.edgeExternalDNS" . | fromJson }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
   type: {{ .Values.edge.service.type }}
   selector:

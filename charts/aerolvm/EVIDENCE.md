@@ -835,6 +835,33 @@ is a release build: it pins its release's toolboxd (linux/amd64) and
 checks the agent PCR16 names against it, and another agent is "not
 proven".
 
+With the edge on (`edge.enabled`), two more rules check what clients of
+the API host and sandbox links need. The domain and a random name under
+it must resolve, from the machine verify runs on (or the DNS servers in
+`--dns-server`), to the edge Service's load balancer (the gateways'
+Service in cluster mode). A proxy in front fails on purpose: it breaks
+SSH and raw TCP ports. In cluster mode the rule also takes the
+AerolCluster's `edge.dnsCheck.alsoAccept` and `nat64Prefixes`, so a
+private zone you listed passes. The certificate in the Secret the edge
+mounts must name the domain and its wildcard and have 14 days or more
+left. When `<domain>:443` answers from that machine, the certificate it
+serves must be the Secret's: Caddy keeps serving the one before when it
+refuses a reload. Verify asks kubectl for the Secret's `tls.crt` only
+(jsonpath). kubectl itself receives the whole Secret from the API server,
+`tls.key` included, and prints only `tls.crt`, so the key never reaches
+the CLI but does reach kubectl on that machine. AerolVM writes no DNS
+record and calls no DNS provider. Behind your own Gateway, or when verify
+may not read the Service or the Secret, these rules skip.
+
+When the certificate comes through acme-dns (`edge.acmeDNS`, cluster
+mode), a third rule checks that `_acme-challenge.<domain>` is a CNAME to
+the acme-dns account's `fulldomain`. Without it the first certificate and
+every renewal fail. Verify asks kubectl for the login Secret's
+`fulldomain` only; as above, kubectl receives the whole Secret, password
+included, and the CLI never sees the password. The operator checks the
+same record once a minute and reports it in the AerolCluster's
+`EdgeACMEDNS` condition.
+
 Two rules only report and never fail: each worker pool's privilege mode,
 and each pool's runtimes with its Firecracker backend. The runtimes are the
 ones the workers will offer, worked out from their own settings by the same
@@ -897,5 +924,8 @@ pods.
 - worker machines allow IMDSv2 only, with a hop limit of 1
 - the Gateway accepted every AerolVM route
 - the sandbox-link listener passes TLS through
+- the edge domain and its wildcard point at the edge's load balancer
+- the edge certificate covers the domain and its wildcard, with 14 days or more left
+- the _acme-challenge record points at the edge's acme-dns account
 - a &lt;runtime&gt; sandbox cannot reach the worker, another pod or the Kubernetes API
 <!-- verify-rules:end -->

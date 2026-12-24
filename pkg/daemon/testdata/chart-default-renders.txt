@@ -1,6 +1,6 @@
 # helm template digests of the default install (pkg/daemon/chart_podmode_test.go).
 de3ac8a71006d353a58cf8d268f4c124d38ad3c0402265eb981753abcca654e9  auto
-1c103bb7e670c8114af18dc8d56b609f61a65f39acb78bd808d0e2128a47812a  bank preset
+31fee0b73ae2eecfa8dad156f2aacf18ed9721d4a171c750462eb3c79311d294  bank preset
 c8466a1f855c4879328835c73fbd7c8d63da0deeef56b6731fd1284b383382f4  cluster
 48ccb93a87fe97179889f7cbcf65699cafa1f07a37135e5039af5229a8ca8c21  cluster agent-sandbox API
 8a7eb490a847b048270b5f41777072634273893367b1dd001e339b50ef5b18d0  cluster cells, policy, gateway ref

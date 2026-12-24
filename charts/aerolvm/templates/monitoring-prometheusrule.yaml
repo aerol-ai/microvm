@@ -7,6 +7,9 @@ wrapped, less the alerts the values turn off. */}}
 {{- fail (printf "monitoring/rules.yaml does not parse: %s" $file.Error) }}
 {{- end }}
 {{- $disabled := .Values.monitoring.prometheusRule.disabledAlerts | default list }}
+{{- /* The edge's alerts (ER15) only mean something with the edge on. Their
+names still count below, so disabledAlerts may name them either way. */}}
+{{- $skipGroups := ternary (list) (list "aerolvm.kubernetes.edge") .Values.edge.enabled }}
 {{- $alerts := list }}
 {{- $groups := list }}
 {{- range $file.groups }}
@@ -19,7 +22,7 @@ wrapped, less the alerts the values turn off. */}}
 {{- $rules = append $rules . }}
 {{- end }}
 {{- end }}
-{{- if $rules }}
+{{- if and $rules (not (has .name $skipGroups)) }}
 {{- $groups = append $groups (dict "name" .name "rules" $rules) }}
 {{- end }}
 {{- end }}

@@ -1,0 +1,327 @@
+---
+title: DNS and certificates
+description: Point your domain at AerolVM with any DNS provider, and get its HTTPS certificate from any issuer. AerolVM checks both and never calls your DNS provider.
+---
+
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+With the [edge](/kubernetes/networking/#https-for-the-api-and-sandbox-links) on, AerolVM serves the API and every sandbox link under one domain. This page shows the ways to set up that domain's DNS records and its certificate, and how AerolVM checks them.
+
+AerolVM never calls a DNS provider. It holds no DNS provider token. It only reads the records, the same way your users' computers do.
+
+## What AerolVM needs
+
+Say your domain is `sandboxes.example.com`. AerolVM needs three things:
+
+| What | Why |
+|---|---|
+| A DNS record for `sandboxes.example.com` | The API is `https://sandboxes.example.com`. |
+| A DNS record for `*.sandboxes.example.com` | Each sandbox link is a name under it, such as `https://<sandbox id>-3000.sandboxes.example.com`. |
+| One certificate for both names | One wildcard certificate covers every sandbox link. |
+
+Both records point at the edge's load balancer:
+
+| Mode | The edge's Service |
+|---|---|
+| Single mode | `<release>-edge`, such as `aerolvm-edge` |
+| Cluster mode | `<cluster>-gateway`, such as `aerolvm-gateway` |
+
+<Aside type="caution">
+Do not put a proxy in front, such as Cloudflare's orange cloud. A proxy breaks SSH and raw TCP ports, and your sandbox traffic would go through a third party. AerolVM's check fails on a proxy on purpose.
+</Aside>
+
+## Choose who writes the records
+
+Set `edge.records` to one of three values.
+
+### You write them (the default)
+
+```yaml title="values.yaml"
+edge:
+  enabled: true
+  domain: sandboxes.example.com
+  records: manual
+```
+
+After the install, read the load balancer's address:
+
+```bash title="Your machine"
+kubectl -n aerolvm get svc aerolvm-edge                # single mode
+kubectl -n aerolvm-system get svc aerolvm-gateway      # cluster mode
+```
+
+Then add two records at your DNS provider, once:
+
+- If the address is a name (as on AWS), add a `CNAME` for each name, pointing at it. A domain at the top of its zone (`example.com` itself) cannot have a `CNAME`; use your provider's alias or flattened record there.
+- If the address is an IP (as on GKE and AKS), add an `A` record for each name.
+
+### ExternalDNS writes them
+
+If your cluster runs [ExternalDNS](https://kubernetes-sigs.github.io/external-dns/), let it write the records:
+
+```yaml title="values.yaml"
+edge:
+  enabled: true
+  domain: sandboxes.example.com
+  records: externalDNS
+```
+
+The chart puts ExternalDNS's annotation on the edge's Service:
+
+```yaml
+external-dns.alpha.kubernetes.io/hostname: sandboxes.example.com,*.sandboxes.example.com
+```
+
+ExternalDNS then writes both records with its own credentials, at any provider it supports. If you set the same annotation yourself in `cluster.gateways.service.annotations`, yours wins. Behind your own Gateway (`cluster.gateways.gatewayRef`), the chart adds no annotation: ExternalDNS can read the names from the routes instead.
+
+### Aerol writes them
+
+For a name under an Aerol zone (the managed sandbox plane), Aerol's fleet manager writes both records and keeps them pointing at your edge, once it ships. Until then, add the two records by hand, as in [You write them](#you-write-them-the-default). The chart adds nothing for this value yet.
+
+```yaml title="values.yaml"
+edge:
+  enabled: true
+  domain: <your org>.<region>.<aerol domain>
+  records: aerol
+```
+
+## Choose where the certificate comes from
+
+Pick one of three.
+
+### Your cert-manager issuer
+
+Name any [cert-manager](https://cert-manager.io) issuer that can sign a wildcard:
+
+```yaml title="values.yaml"
+edge:
+  certManager:
+    issuerRef: { name: letsencrypt-dns, kind: ClusterIssuer }
+```
+
+That can be:
+
+- ACME DNS-01 with one of cert-manager's built-in DNS providers (Route 53, Cloudflare, Azure DNS, Google Cloud DNS, Akamai, DigitalOcean, RFC2136, acme-dns), or a webhook provider for any other.
+- A private certificate authority, such as Vault, Venafi or AWS Private CA.
+
+At most DNS providers, Cloudflare included, a token can change a whole zone, not one name. To keep a token for your main domain out of the cluster, add one `CNAME` from `_acme-challenge.sandboxes.example.com` to a small zone that only cert-manager writes, and set `cnameStrategy: Follow` on the issuer's DNS-01 solver.
+
+### acme-dns (cluster mode)
+
+[acme-dns](https://github.com/joohoi/acme-dns) is a small DNS server that holds challenge records. Its login can change one record and nothing else, so there is no DNS provider token anywhere. Aerol uses it for Aerol names, and you can run your own.
+
+1. Register with the acme-dns server. Its answer has a `username`, `password`, `subdomain` and `fulldomain`.
+2. At your DNS provider, add a `CNAME` from `_acme-challenge.sandboxes.example.com` to that `fulldomain`.
+3. Put the login in a Secret in the release namespace:
+
+   ```bash title="Your machine"
+   kubectl -n aerolvm-system create secret generic edge-acme-dns-login \
+     --from-literal=username=<username> --from-literal=password=<password> \
+     --from-literal=subdomain=<subdomain> --from-literal=fulldomain=<fulldomain>
+   ```
+
+4. Set the values. Leave `certManager.issuerRef` empty:
+
+   ```yaml title="values.yaml"
+   edge:
+     enabled: true
+     domain: sandboxes.example.com
+     acmeDNS:
+       host: https://auth.acme-dns.example.com
+       loginSecret: edge-acme-dns-login
+       email: ops@example.com
+   ```
+
+The `host` must start with `https://`. Over plain HTTP, the login would cross the network unencrypted, and anyone who read it could get a certificate for `*.sandboxes.example.com`. The chart and the operator refuse `http://`. For a lab only, `allowInsecureHTTP: true` lets it through.
+
+The chart makes an `Issuer` named `<release>-edge` with cert-manager's built-in `acmeDNS` solver. The operator turns your login into the account Secret that solver reads (`<cluster>-edge-acme-dns`), and deletes that Secret when you turn acme-dns off. Once a minute, it also looks up the `_acme-challenge` CNAME. The AerolCluster's `EdgeACMEDNS` condition says what it found:
+
+| `EdgeACMEDNS` reason | What it means |
+|---|---|
+| `AccountWritten` | The account Secret is written, and `_acme-challenge.<domain>` points at the login's `fulldomain`. |
+| `Checking` | The account Secret is written, and the first look-up of the CNAME has not finished yet. |
+| `LoginMissing` | The login Secret is not there. The certificate waits. |
+| `LoginUnreadable` | The operator could not read the login Secret. The message says why. |
+| `LoginIncomplete` | The login Secret has an empty key. The message names it. |
+| `InsecureHost` | `host` is `http://` without `allowInsecureHTTP`. The operator writes no account Secret. |
+| `AccountWriteFailed` | The operator could not write the account Secret. It tries again on its next pass. |
+| `ChallengeNoRecord` | `_acme-challenge.<domain>` has no CNAME. The certificate cannot be issued or renewed. |
+| `ChallengeWrongTarget` | `_acme-challenge.<domain>` points at another name, such as an old account's. |
+| `LookupFailed` | The DNS the operator asks did not answer. The check tries again in 15 seconds. |
+| `InvalidDNSCheck` | A value in `edge.dnsCheck` does not parse. The message names it. |
+
+The ACME server is Let's Encrypt by default. To use another one, set `server`. A server that needs external account binding (such as ZeroSSL or Google) also needs `externalAccountBinding.keyID`, and `keySecret`: a Secret with the key `secret` that holds the MAC key the server gives you.
+
+An ACME server of your own (for example step-ca on your network) often has a TLS certificate from your own CA. cert-manager does not trust that CA, and the Issuer stays not ready with `x509: certificate signed by unknown authority`. Put the CA's PEM in `caBundle`:
+
+```yaml title="values.yaml"
+edge:
+  acmeDNS:
+    server: https://acme.example.internal/directory
+    caBundle: |
+      -----BEGIN CERTIFICATE-----
+      ...
+      -----END CERTIFICATE-----
+```
+
+`caBundle` is only for the ACME server. cert-manager talks to the acme-dns server (`host`) with the public roots, so that server needs a publicly trusted certificate.
+
+### Bring your own certificate
+
+Put the certificate and key in a `kubernetes.io/tls` Secret for both names, and name it:
+
+```yaml title="values.yaml"
+edge:
+  existingTLSSecret: my-edge-tls
+```
+
+Nothing in AerolVM renews it. Put the new one in the same Secret before it expires; the edge serves it within about two minutes, with no restart. The expiry alert below warns you 14 days ahead.
+
+## How AerolVM checks
+
+The checks are the same, whichever way you chose.
+
+**The records (cluster mode).** Once a minute, the operator looks up your domain and a random name under it. It compares the answers with the load balancer's addresses. It writes the result in the AerolCluster's `EdgeDNS` condition, and in the metric `aerolvm_edge_dns_ok` (1 when both records are right, 0 when not; no value while it cannot tell). The look-ups run apart from the operator's other work, so a slow DNS never holds up the cluster.
+
+```bash title="Your machine"
+kubectl -n aerolvm-system describe aerolcluster aerolvm
+```
+
+| `EdgeDNS` reason | What it means |
+|---|---|
+| `OnEdge` | Both records point at the edge. |
+| `Checking` | The first look-up has not finished yet. |
+| `NoRecord` | A record is missing. The message names it. |
+| `WrongAddress` | A record gives other addresses than the load balancer's. The message says what it saw and what it expected. That is an old load balancer or a proxy in front, or an address that is right for your network: see below. |
+| `PrivateAnswer` | The answer is private addresses while the load balancer is public: most likely a private zone. The condition is `Unknown`. |
+| `EdgeNameNotFound` | The DNS cannot find even the load balancer's own name, as behind a DNS firewall. The condition is `Unknown`. |
+| `NoEdgeAddress` | The load balancer has no address yet. Wait a minute. |
+| `LookupFailed` | The DNS the operator asks did not answer. The check tries again in 15 seconds. |
+| `NotALoadBalancer` | The gateways' Service is not a load balancer. Point the records at what is in front of it. |
+| `BehindGateway` | The gateways are behind your own Gateway. The operator does not check the records; point them at your Gateway's address. |
+| `InvalidDNSCheck` | A value in `edge.dnsCheck` does not parse. The message names it. |
+
+**When your network sees different DNS.** By default the operator asks its own pod's DNS. If that DNS gives answers that are right for your network but not the public ones, set `edge.dnsCheck`:
+
+```yaml title="values.yaml"
+edge:
+  dnsCheck:
+    enabled: true                   # false turns the operator's DNS checks off
+    nameservers: [10.0.0.2]         # DNS servers to ask: host, host:port or tcp://host:port
+    alsoAccept: [10.20.0.0/16]      # more addresses, CIDRs or host names that are the edge
+    nat64Prefixes: [64:ff9b:1::/96] # DNS64 prefixes besides 64:ff9b::/96
+```
+
+- A private zone or a PrivateLink endpoint: list its addresses in `alsoAccept`, or ask a DNS that sees the public zone in `nameservers`.
+- More than one server in `nameservers`: they are asked in order, the next only when one does not answer. "No such name" is an answer, so list only servers that see the public zone.
+- A DNS firewall: ask a DNS that can see the public zone, or turn the check off. The operator can tell a DNS firewall apart (`EdgeNameNotFound`) only when the load balancer has a host name, as on AWS.
+- IPv6-only with DNS64: the check reads the IPv4 address inside a `64:ff9b::/96` address. Add your network's own prefix in `nat64Prefixes`.
+
+A fixed record turns the condition `True` as soon as the DNS the operator asks gets it. A DNS that answered "no such name" keeps that answer for the zone's negative-cache time, often 5 to 60 minutes. To skip that wait, list your zone's own name servers first in `nameservers`, then a resolver that answers for any zone: the zone's servers cache nothing, but they refuse the load balancer's name, which is in another zone, and the check then asks the next server.
+
+**The certificate.** Once a minute, sandboxd asks its own edge for the certificate it serves, with a TLS handshake, and reads it. So the numbers are what clients get, even when a new Secret did not load. It publishes:
+
+| Metric | What it is |
+|---|---|
+| `aerolvm_edge_tls_ok` | 1 if the last handshake got a certificate back, 0 if it failed or timed out. |
+| `aerolvm_edge_cert_not_after_unix` | When the served certificate expires. 0 while the handshake fails. |
+| `aerolvm_edge_cert_names_missing` | How many of `<domain>` and `*.<domain>` the served certificate does not name: 0, 1 or 2. 0 while the handshake fails. |
+| `aerolvm_edge_cert_reload_failures_total` | How often the edge refused a changed certificate, most often a key that does not match. |
+| `aerolvm_edge_cert_read_failures_total` | How many handshakes failed. |
+
+A refused certificate needs fixing within the hour. In the Caddy that AerolVM ships, it can stop the edge from serving TLS at all about an hour later, until the edge restarts. `aerolvm_edge_tls_ok` shows that, and the runbook entry for `AerolVMEdgeTLSDown` has the fix. In cluster mode the workers run an edge too. Deleting a worker's pod ends its sandboxes, so the runbook restarts only its edge and its sandboxd.
+
+sandboxd also makes the edge load the Secret's files once when it starts, so a renewal that came while it was down is not missed.
+
+**Alerts.** With `monitoring.enabled`, the chart adds six alerts. `AerolVMEdgeTLSDown` is one per pod, so it names the pod whose edge failed; the others are one per cluster:
+
+| Alert | Fires when |
+|---|---|
+| [`AerolVMEdgeDNSNotOnEdge`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgednsnotonedge) | `aerolvm_edge_dns_ok` is 0 for 15 minutes. |
+| [`AerolVMEdgeCertExpiring`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertexpiring) | A pod serves a certificate with less than 14 days left, or an expired one. |
+| [`AerolVMEdgeCertReloadFailing`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertreloadfailing) | A pod's edge refused a changed certificate for 10 minutes, so it still serves the one before. |
+| [`AerolVMEdgeCertWrongNames`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertwrongnames) | A pod serves a certificate that does not name `<domain>` or `*.<domain>`, for 10 minutes. |
+| [`AerolVMEdgeTLSDown`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgetlsdown) | A pod's edge has answered no handshake for 10 minutes. Critical. |
+| [`AerolVMEdgeCertReadFailing`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertreadfailing) | 3 or more of a pod's handshakes failed in 15 minutes. |
+
+**Before you go live.** [`aerolvm k8s verify`](/kubernetes/security/#check-a-live-install) checks both records from your own machine, or from the DNS servers you give in `--dns-server`. In cluster mode it also takes `edge.dnsCheck.alsoAccept` and `nat64Prefixes`. It checks that the certificate in the Secret covers both names with 14 days or more left. When `<domain>:443` answers from your machine, it also checks that the edge serves that same certificate. With acme-dns, it also checks the `_acme-challenge` CNAME. verify asks kubectl for the Secret's `tls.crt` and the login's `fulldomain` only. kubectl itself receives each whole Secret from the API server, the key and the password included; verify never reads them.
+
+## Check it from your app
+
+Set `SB_API_URL=https://sandboxes.example.com` and run a sandbox. If DNS or the certificate is wrong, the first call fails with a DNS or TLS error.
+
+<Tabs syncKey="lang">
+  <TabItem label="TypeScript">
+    ```ts
+    import { MicroVM } from "@aerol-ai/aerolvm-sdk";
+
+    const client = new MicroVM(); // reads SB_API_URL and SB_PAT_TOKEN
+
+    const sandbox = await client.create({ image: "ubuntu:22.04" });
+    const result = await sandbox.exec("echo hello over HTTPS");
+    console.log(result.stdout);
+
+    await sandbox.destroy();
+    ```
+  </TabItem>
+  <TabItem label="Python">
+    ```python
+    from microvm import MicroVM
+
+    client = MicroVM()  # reads SB_API_URL and SB_PAT_TOKEN
+
+    sandbox = client.create(image="ubuntu:22.04")
+    result = sandbox.exec("echo hello over HTTPS")
+    print(result["stdout"])
+
+    sandbox.destroy()
+    ```
+  </TabItem>
+  <TabItem label="Go">
+    ```go
+    client, err := microvm.NewClient() // reads SB_API_URL and SB_PAT_TOKEN
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    sandbox, err := client.Create(ctx, sdktypes.CreateSandboxOptions{Image: "ubuntu:22.04"})
+    if err != nil {
+        log.Fatal(err)
+    }
+    defer sandbox.Destroy(ctx)
+
+    result, err := sandbox.ExecCommand(ctx, "echo hello over HTTPS")
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Print(result.Stdout)
+    ```
+  </TabItem>
+  <TabItem label="Rust">
+    ```rust
+    use aerolvm_sdk::{Client, CreateOptions};
+
+    let client = Client::new(None, None)?; // reads SB_API_URL and SB_PAT_TOKEN
+
+    let sandbox = client.create(CreateOptions {
+        image: "ubuntu:22.04".into(),
+        ..Default::default()
+    })?;
+    let result = sandbox.exec("echo hello over HTTPS")?;
+    print!("{}", result.stdout);
+
+    sandbox.destroy()?;
+    ```
+  </TabItem>
+  <TabItem label="Java">
+    ```java
+    MicroVMClient client = new MicroVMClient(); // reads SB_API_URL and SB_PAT_TOKEN
+
+    Sandbox sandbox = client.create(new CreateOptions().setImage("ubuntu:22.04"));
+    ExecResult result = sandbox.exec("echo hello over HTTPS");
+    System.out.print(result.stdout);
+
+    sandbox.destroy();
+    ```
+  </TabItem>
+</Tabs>
