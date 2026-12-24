@@ -151,7 +151,9 @@ type zoneMemory struct {
 type nodeFact struct {
 	zone      string
 	leaseFile bool
-	seen      time.Time // when it was recorded
+	// lease is the node's own ownership lease, as it last reported it.
+	lease time.Duration
+	seen  time.Time // when it was recorded
 }
 
 func (z *zoneMemory) record(nodeID, zone string) {
@@ -201,6 +203,44 @@ func (z *zoneMemory) leaseFileOf(nodeID string) bool {
 	z.mu.RLock()
 	defer z.mu.RUnlock()
 	return z.zones[nodeID].leaseFile
+}
+
+// leaseOf is nodeID's own ownership lease as it last reported it, or 0.
+func (z *zoneMemory) leaseOf(nodeID string) time.Duration {
+	if z == nil {
+		return 0
+	}
+	z.mu.RLock()
+	defer z.mu.RUnlock()
+	return z.zones[nodeID].lease
+}
+
+// longestLeaseSince is the longest ownership lease a node reported at or
+// after since, leaving out the nodes skip names. skip runs after the lock
+// is let go: it reads other locks (the FSM, the gone marks).
+func (z *zoneMemory) longestLeaseSince(since time.Time, skip func(string) bool) time.Duration {
+	if z == nil {
+		return 0
+	}
+	type lease struct {
+		id string
+		d  time.Duration
+	}
+	z.mu.RLock()
+	var recent []lease
+	for id, f := range z.zones {
+		if f.lease > 0 && !f.seen.Before(since) {
+			recent = append(recent, lease{id, f.lease})
+		}
+	}
+	z.mu.RUnlock()
+	var out time.Duration
+	for _, l := range recent {
+		if l.d > out && (skip == nil || !skip(l.id)) {
+			out = l.d
+		}
+	}
+	return out
 }
 
 // lastHeard is when nodeID's last heartbeat reached this server (C19), or

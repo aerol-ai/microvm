@@ -13,6 +13,7 @@ go 1.26.0
 require (
 	github.com/caddyserver/caddy/v2 v2.11.8-0.20261106223313-31f9f0cb9949
 	github.com/caddyserver/certmagic v0.25.6
+	github.com/mholt/caddy-l4 v0.1.2
 	github.com/miekg/dns v1.1.73
 	go.uber.org/zap v1.28.0
 )

@@ -27,7 +27,10 @@ func TestKubernetesChartRemoteCellMonitoring(t *testing.T) {
 		// A remote cell needs its data ring (Phase 4a); monitoring does
 		// not depend on it.
 		"cluster.orchestrator.remote.dataRing.wrappedKeySecret=data-ring-wrapped",
-		"cluster.orchestrator.remote.dataRing.keyStoreSecret=key-store")
+		"cluster.orchestrator.remote.dataRing.keyStoreSecret=key-store",
+		// And its role pins (Phase 4h).
+		"cluster.externalCA.issuerRef.name=data-plane-ca", "cluster.externalCA.rolePins.orchestrator={sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}",
+		"cluster.externalCA.rolePins.dataPlane={sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd}")
 	with := func(base []string, sets ...string) []string { return append(append([]string{}, base...), sets...) }
 
 	for _, tc := range []struct {

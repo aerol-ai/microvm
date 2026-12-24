@@ -195,11 +195,11 @@ func TestL4WakeHoldOnlyAfterAWake(t *testing.T) {
 		{"container with a role, already running, push in flight", container, true, true, 0},
 	} {
 		if tc.pushing {
-			svc.identity.inflight.Store(tc.sb.ID, struct{}{})
+			svc.identity.pushes.claim(tc.sb.ID)
 		}
 		if got := svc.l4WakeHold(tc.sb, tc.wasRunning); got != tc.want {
 			t.Errorf("%s: hold %s, want %s", tc.name, got, tc.want)
 		}
-		svc.identity.inflight.Delete(tc.sb.ID)
+		svc.identity.pushes.release(tc.sb.ID)
 	}
 }

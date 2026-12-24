@@ -52,6 +52,7 @@ single mode), `aerolvm_component` is the kind of pod, and `namespace` and
 | What breaks | What the operator does | What AerolVM does | What a person does | Alerts |
 |---|---|---|---|---|
 | A gateway pod | Starts a new gateway pod. | The load balancer drops the old one. Clients retry and connect through another gateway. | Nothing, unless it keeps happening. | [AerolVMPodNotReady](#aerolvmpodnotready) |
+| Every gateway of a remote cell at once (`cluster.orchestrator.remote`) | Takes each old gateway out of the cluster once its pod is gone, then starts new gateways. Each new gateway is a new node. | The cell has no link until a new gateway links. The control cell keeps its last view of this cell, so nothing moves meanwhile. | Nothing. With an operator from before the fix for [#2029](https://github.com/aerol-ai/microvm/issues/2029), see [Every gateway of a remote cell is gone](#every-gateway-of-a-remote-cell-is-gone). | [AerolVMNodeLost](#aerolvmnodelost) |
 | A server pod | Starts a new server pod in the same zone, with the same disk. | Raft keeps working with the other servers. | Nothing. If the disk is lost too, see the next row. | [AerolVMNodeLost](#aerolvmnodelost), [AerolVMPodNotReady](#aerolvmpodnotready) |
 | Two of three servers | Starts new pods where the disks still exist. It replaces no lost server while any server is in maintenance mode. | No new sandboxes can be placed until a majority is back. Running sandboxes keep running, and their links keep working. | If two disks are lost, recover the cluster from the last server: see [Recover from lost servers](#recover-from-lost-servers). | [AerolVMNodeLost](#aerolvmnodelost) |
 | A worker's `agent` container | Nothing. The node shows as Restarting for a short time. | The kubelet restarts the container. It finds its sandboxes again; they never stopped. | Nothing, unless it does not come back. | [AerolVMPodNotReady](#aerolvmpodnotready) |
@@ -96,6 +97,49 @@ itself.
 
 4. Check that a leader is back with `aerolvm cluster-info`. The operator
    then starts new servers in place of the lost ones.
+
+### Every gateway of a remote cell is gone
+
+This is for a remote cell (`cluster.orchestrator.remote`) whose gateways
+all went at once: a gateway node pool replaced or lost, a bad rollout, or
+a zone outage with every gateway in that zone.
+
+The control cell hears about this cell only through its gateways. With no
+gateway left, it hears nothing, so it keeps listing the old gateways as
+alive. That is on purpose: it keeps placement and routing steady through a
+cut link. The operator does not wait for those gateways to show as not
+alive: a gateway owns no sandboxes, so once its pod is gone the operator
+takes it out of the cluster and starts a new one.
+
+An operator from before the fix for
+[#2029](https://github.com/aerol-ai/microvm/issues/2029) waits for "not
+alive", which never comes. You see:
+
+- the old gateways' AerolNodes stay `Suspect`, with no new gateway made;
+- the cell's workers show `Restarting`;
+- [AerolVMNodeLost](#aerolvmnodelost) fires with `role="gateway"`.
+
+With such an operator, take each old gateway out of the cluster yourself.
+Do this only for gateways whose pods are gone:
+
+```bash
+kubectl get pods -n <namespace> -l app.kubernetes.io/component=gateway   # the old pods must not be listed
+aerolvm delete node <old gateway>
+```
+
+Run `aerolvm delete node` against the control cell's API, not this
+cell's: with no gateway, this cell has no API. The control cell's address
+is `cluster.orchestrator.remote.apiURL`; point `SB_API_URL` or your login
+at it. The delete needs `fleet.admin` there. When Aerol runs the control
+cell, that means Aerol's fleet manager (as for a
+[brake release](cluster-brake.md)): send Aerol the old gateway names and
+ask for the delete.
+
+The plain delete is enough, because a gateway owns no sandboxes. Do not add
+`--force`: if the delete says the node still serves sandboxes, it is not a
+gateway, so stop. After the delete, the operator marks the old gateway
+Removed within about 30 seconds and starts a new one. The delete also
+fences the old name: the cell refuses any link from it from then on.
 
 ## AerolVMMetricsDown
 
@@ -343,6 +387,8 @@ Suspect first, then Dead after the grace period.
   it dead and it still owns sandboxes, which the failover moves. After 10
   minutes the operator removes it anyway, with a `FailoverIncomplete`
   Warning event; removing it hands over what is left.
+- Gateways of a remote cell that stay `Suspect` with no new gateway: see
+  [Every gateway of a remote cell is gone](#every-gateway-of-a-remote-cell-is-gone).
 
 **Fix.**
 
@@ -816,15 +862,47 @@ certificate than the one served, see
 
 ## AerolVMEdgeCertReloadFailing
 
-**What it means.** The edge certificate's Secret changed, and Caddy
-refused the new one on at least one pod for 10 minutes. sandboxd tries
+**What it means.** The edge certificate's Secret changed, and the edge
+did not take the new one on at least one pod for 10 minutes. sandboxd tries
 again once a minute. Until a reload works, the edge serves the certificate
 before, so a renewal that looks done in cert-manager is not what clients
 get. A pod that restarts loads the new files and may then fail to start
 its edge.
 
-**Check.** The pod's sandboxd log has Caddy's reason:
-`kubectl -n <namespace> logs <pod> -c agent | grep "did not reload"`.
+Before each reload, the edge checks the new files the way Caddy loads
+them. When Caddy would refuse them, sandboxd does not send the reload, and
+its log says "the edge would refuse these certificate files". This matters
+because a refused reload is what set off the edge's hang about an hour
+later ([below](#the-edge-stops-serving-tls-about-an-hour-after-a-refused-certificate)).
+An edge image from before this check has no check, so Caddy refuses the
+reload itself.
+
+The check guards only sandboxd's reload. Caddy reads the files again on
+any change to the edge's config: a `tls` port exposure, the layer4 setup,
+and on a node without proxy routing every sandbox route. Until the Secret
+is fixed, those changes fail too, and their error says "the edge refused
+this config change: Caddy loads its certificate files again on every
+change, and they do not load".
+
+A reload counts as done only once the edge serves the new certificate.
+sandboxd and the edge read the Secret from two volumes, and the kubelet
+updates each on its own. If sandboxd's copy changes first, the reload
+loads the edge's old files. sandboxd then logs "caddy reloaded its
+certificates, but the edge serves another one than the file", counts a
+failure, and reloads again at the next check. One such line during a
+renewal is normal. If the edge still serves the other certificate, the
+next reloads come later each time: 2, 4, 8, then 15 minutes after the
+miss, because each reload closes WebSocket and terminal sessions through
+the edge 10 minutes later. In between, sandboxd logs "the edge still
+serves another one than the file; waiting before the next reload" and
+counts a failure each minute, so the alert fires as before. Lines that go
+on mean the edge's copy of the Secret does not change. A reload whose
+handshake fails (the edge lost its `:443` listener) is not sent again:
+sandboxd looks again each minute, and the edge audit puts the listener
+back.
+
+**Check.** The pod's sandboxd log has the reason:
+`kubectl -n <namespace> logs <pod> -c agent | grep -e "did not reload" -e "serves another one"`.
 Most often `tls.key` does not match `tls.crt`: compare their public keys,
 `openssl x509 -noout -pubkey -in tls.crt` and
 `openssl pkey -pubout -in tls.key`.
@@ -856,8 +934,8 @@ asks for both; check `edge.domain`. A certificate you brought
 
 **What it means.** For 10 minutes, every TLS handshake a pod's sandboxd
 made with its own edge failed. sandboxd makes one a minute, for
-`<domain>`, to the edge's local TLS site: the site the edge's `:443`
-listener hands the API host to. When that fails, the API host and sandbox
+`<domain>`, through the edge's `:443` listener, as clients connect. When
+that fails, the API host and sandbox
 links fail through that pod too. While it lasts, the pod's
 `aerolvm_edge_cert_not_after_unix` and `aerolvm_edge_cert_names_missing`
 read 0, "not known", so the other certificate alerts stay quiet.
@@ -867,9 +945,11 @@ each worker, and without gateways the one AerolVM pod. The alert names
 the pod. It fires once per pod, so a fault on many pods sends many
 alerts: group them by `alertname` in Alertmanager.
 
-The handshake does not pass through `:443` itself. An edge that answers
-on its local site but has lost its `:443` listener (see step 2 of the fix
-below) reads as up: test a sandbox link too.
+An edge that restarted alone has lost its `:443` listener and the sandbox
+routes, which sandboxd installs. sandboxd checks for them once a minute
+and puts them back (its log: `edge audit: the edge's Caddy lost what
+sandboxd installed`), so that alone does not last 10 minutes. If the log
+says `edge audit failed`, the reason follows it.
 
 **Check.**
 
@@ -901,13 +981,24 @@ load the same Secret, so that is often all of them at once. The pods stay
 Running and Ready. Putting a good certificate in the Secret does not end
 it.
 
-**Cause.** A lock wedge in upstream Caddy and certmagic, at the versions
-AerolVM ships. When Caddy refuses a certificate, its certificate cache is
-left pointing at the half-loaded config. certmagic's OCSP check, once an
-hour, then panics in that config while it holds the cache's lock, and the
-lock is never released. The next reload waits for ever, and every
-handshake waits behind it. Details, the upstream code and the fix that is
-coming are in [#1958](https://github.com/aerol-ai/microvm/issues/1958).
+**Cause.** A lock wedge in upstream Caddy and certmagic. When Caddy
+refuses a certificate, its certificate cache is left pointing at the
+half-loaded config. certmagic's OCSP check, once an hour, then panics in
+that config while it holds the cache's lock, and the lock is never
+released. The next reload waits for ever, and every handshake waits behind
+it. Details and the upstream code are in
+[#1958](https://github.com/aerol-ai/microvm/issues/1958).
+
+Two changes guard against it. An edge image built with
+`caddymod/patches` has the bug fixed
+([edge-certificate-reload.md](edge-certificate-reload.md) shows how to
+check a Caddy binary). And sandboxd now asks the edge to check a changed
+pair before it sends the reload, so its reload never sends a pair Caddy
+would refuse ([AerolVMEdgeCertReloadFailing](#aerolvmedgecertreloadfailing)).
+Other changes to the edge's config still make Caddy read the files, and
+Caddy still refuses those while the pair is bad. With the patched Caddy
+that no longer hangs the edge.
+An older edge image has neither, so the steps below are still for it.
 
 **Fix.** First correct the Secret: a matching `tls.crt` and `tls.key`
 (with cert-manager, delete the Secret and it issues a new pair). Restart
@@ -963,11 +1054,15 @@ Why each step:
    other way today to restart only the edge. The finished debug container
    stays listed in the pod until the pod is replaced.
 2. The new Caddy starts with only its base config: no `:443` listener and
-   no sandbox routes. sandboxd puts them back when it starts, and not
-   before ([#1967](https://github.com/aerol-ai/microvm/issues/1967)):
-   sandbox links through this pod stay down until step 2. A sandboxd
-   restart is the same event as an agent upgrade: sandboxes keep running.
-   You need permission to create `pods/exec`.
+   no sandbox routes. sandboxd checks for them once a minute and puts them
+   back ([#1967](https://github.com/aerol-ai/microvm/issues/1967)); its
+   log then has `edge audit: the edge's Caddy lost what sandboxd
+   installed`. An older sandboxd, whose metrics have no
+   `aerolvm_edge_config_repairs_total`, puts them back only when it
+   starts: sandbox links through this pod stay down until step 2. Step 2
+   also makes sandboxd reload the corrected certificate at once. A
+   sandboxd restart is the same event as an agent upgrade: sandboxes keep
+   running. You need permission to create `pods/exec`.
 
 Which process matches:
 
@@ -1006,6 +1101,103 @@ failures. If every handshake fails for 10 minutes,
 [the edge stops serving TLS about an hour after a refused certificate](#the-edge-stops-serving-tls-about-an-hour-after-a-refused-certificate).
 An edge that restarts: its log (`-c edge`) says why.
 
+## AerolVMCellUnreachable
+
+**What it means.** This install runs gateways and workers for a control
+cell in another cluster (`cluster.orchestrator.remote`). No gateway has held a
+link to that cell for over 5 minutes. The `cell` label names the cell.
+
+While the link is down:
+
+- Sandboxes keep running on their workers. Sandboxes with
+  `failover.policy=recreate` pause until the link is back, as on any
+  worker that loses the cluster's leader.
+- Calls on running sandboxes without `failover.policy=recreate`, like
+  exec and file calls, keep working. Each gateway sends them to the
+  worker its copy of the cell's placements names, and the worker answers
+  from its own records (404 for a sandbox deleted just before the cut).
+- Calls that need the cell answer 503 with code `orchestrator_unreachable`
+  and a `Retry-After` header: creates, deletes, other changes, calls on
+  a sandbox with `failover.policy=recreate`, and calls on a sandbox the
+  gateway's copy does not hold yet. Nothing ran in the cell, so a client
+  can send the call again.
+- Gateways stay ready. A gateway is ready once it has reached the cell
+  and loaded its placements since it started; losing the cell after that
+  does not take it out of the load balancer, so clients get the 503 with
+  `Retry-After` instead of a closed port.
+- API tokens keep working up to `SB_IDENTITY_MAX_STALE` into the cut (6
+  hours by default in this mode). A token revoked during the cut stops
+  working within about 30 seconds of the link coming back.
+- A gateway that restarts during the cut stays not ready until the link
+  is back: it has nothing to route from yet. Do not restart gateways to
+  "fix" a cut.
+
+**Check.**
+
+- `GET /health` on a gateway: `cluster_link.state` is `down`. For how
+  long and on which pods, graph `aerolvm_cluster_cell_link_up` (on
+  `/v1/metrics`, which needs `metrics.read`).
+- The gateway's log: look for `cluster link: session to orchestrator
+  ended` and `cluster link: dial orchestrator failed`. The error on the
+  dial line says whether the connection or the TLS handshake failed.
+- From a gateway pod, can it reach each `host:port` in
+  `cluster.orchestrator.remote.endpoints` (port 443 for a cell made with
+  this chart's `controlOnly`)? A firewall, proxy or DNS change on your
+  side is the usual cause.
+- Is the cell itself up? Ask its operator (for a managed cell, Aerol).
+
+**Fix.**
+
+- Restore the outbound path to the link addresses. Gateways dial again on
+  their own; the alert clears within a minute of the first session.
+- The cell moved to new addresses: update `cluster.orchestrator.remote.endpoints`.
+  Running gateways pick up the change without a restart.
+- Want tokens to stop sooner in a long cut? Set `SB_IDENTITY_MAX_STALE`
+  lower on the gateways and workers. Calls with API tokens then answer 503
+  once that time has passed.
+
+## AerolVMGatewayCellLinkDown
+
+**What it means.** One gateway (the `pod` label) has had no link to the
+control cell (the `cell` label) for over 5 minutes, while another gateway
+of the same install still has one. So the cell is up and the path from
+the other gateways works; the fault is on this pod or its node.
+
+The gateway has already taken itself out of the load balancer: about 10
+seconds (`SB_READY_LEADER_GRACE`, never less than 10 s for this rule)
+after it lost the link while another
+gateway kept its link, its `GET /ready` started to fail. Gateways learn
+which of them hold the link over gossip. So new connections go to the
+other gateways. A connection a client already holds to this pod (HTTP
+keep-alive) stays on it until it closes, and its calls that need the cell
+get 503 `orchestrator_unreachable` until then. During an upgrade the pod
+can stay ready instead: when it runs an older build, or when every
+gateway that still has the link runs one (an older build does not report
+its link). Then every client whose connection lands on it gets that 503
+on calls that need the cell, while the same calls work through the other
+gateways. Either way, this alert is about a pod that stays broken.
+
+**Check.**
+
+- `GET /health` on that pod: `cluster_link.state` is `down`; on the
+  others it is `up`.
+- `GET /ready` on that pod fails with `this gateway lost its control
+  cell link`.
+- The pod's log: look for `cluster link: dial orchestrator failed`. The
+  error says whether the connection or the TLS handshake failed.
+- What is different about this pod: its node (a firewall or route on that
+  node only), its network policy, or a DNS answer that pod got.
+
+**Fix.**
+
+- Delete the pod. Its replacement stays out of the load balancer until it
+  reaches the cell and loads its placements, so clients go to the healthy
+  gateways in the meantime. If the new pod lands on the same node and
+  stays not ready, the fault is the node: cordon it and delete the pod
+  again.
+- If every gateway loses its link, this alert stops and
+  [AerolVMCellUnreachable](#aerolvmcellunreachable) fires instead.
+
 ## SandboxdEdgeCertExpiring
 
 The per-instance version of
@@ -1035,9 +1227,11 @@ in `setup/prometheus/sandboxd-alerts.yml`. Read Caddy's log
 and follow that entry. To restart the edge after the certificate is
 right: `systemctl restart caddy`. A wedged Caddy does not stop when asked,
 so systemd kills it when the unit's stop timeout ends. Then
-`systemctl restart sandboxd`: the new Caddy has only its base config, and
-sandboxd puts its routes back when it starts. Sandboxes keep running
-through both.
+`systemctl restart sandboxd`: the new Caddy has only its base config.
+sandboxd puts its routes back within a minute on its own, but the restart
+also reloads the corrected certificate at once, and an older sandboxd
+(no `aerolvm_edge_config_repairs_total` in its metrics) puts them back
+only when it starts. Sandboxes keep running through both.
 
 ## SandboxdEdgeCertReadFailing
 
@@ -1058,6 +1252,90 @@ It never fires in privilege mode `single`, which has no root helper.
 **Check.** The alert's `instance` is the worker pod's address. Find the
 pod from it: `kubectl get pods -A -o wide | grep <address without the port>`.
 Then follow the runbook above.
+
+## SandboxdDataRingRewrapNeeded
+
+**What it means.** A gateway or worker of a remote cell starts its data
+ring from the operator's Secret, and that file is wrapped under a key
+version that is not the key store's current one. This alert is the same
+rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name
+and its runbook: [Data ring rewrap needed](secrets-and-audit.md#data-ring-rewrap-needed).
+
+**Check.** Read `status.dataRing.rewrap` on the AerolCluster. Raise
+`spec.orchestrator.remote.dataRing.rewrapGeneration` if no rewrap ran
+since the key store's last rotate.
+
+## SandboxdDataRingCopyRefused
+
+**What it means.** A gateway or worker refused the data ring file in the
+operator's Secret: another ring, or a wrapping its key store identity
+cannot open. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Data ring copy refused](secrets-and-audit.md#data-ring-copy-refused).
+
+**Check.** Read the `DataRing` condition on the AerolCluster, then the
+pod's log for the line that names the file and the key.
+
+## SandboxdClusterBrakeHeld
+
+**What it means.** The leader is holding the failover of nodes it may not
+call dead. This alert and the six below are the same rules as in
+`setup/prometheus/sandboxd-alerts.yml`, so they keep those names and their
+runbook: [Mass-death brake](cluster-brake.md#sandboxdclusterbrakeheld).
+They only fire in a cell with remote workers, or with
+`SB_CLUSTER_BRAKE=true`.
+
+**Check.** The alert's `aerolvm_cluster` is the cell. Run `aerolvm brake`
+against it, then follow the runbook above.
+
+## SandboxdClusterNodeUnheardTooLong
+
+A node has been unheard for more than 15 minutes. See
+[the runbook](cluster-brake.md#sandboxdclusternodeunheardtoolong).
+
+## SandboxdClusterGatewayVeto
+
+A gateway names a worker alive whose own link has been down for 10
+minutes. See [the runbook](cluster-brake.md#sandboxdclustergatewayveto).
+
+## SandboxdClusterLivenessViewsDisagree
+
+See [the runbook](cluster-brake.md#sandboxdclusterlivenessviewsdisagree).
+
+## SandboxdClusterLivenessReportsRefused
+
+See [the runbook](cluster-brake.md#sandboxdclusterlivenessreportsrefused).
+
+## SandboxdClusterGraceBelowWorkerLease
+
+See [the runbook](cluster-brake.md#sandboxdclustergracebelowworkerlease).
+
+## SandboxdClusterLinkServersMissing
+
+See [the runbook](cluster-brake.md#sandboxdclusterlinkserversmissing).
+
+## SandboxdClockSkew
+
+**What it means.** A pod's clock has been more than 5 seconds from the
+Prometheus server's clock for 2 minutes. On a BYOC cell's server this
+matters for fleet tickets: their replay fence holds while the servers'
+clocks are within 10 seconds of each other. It is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Clock skew](byoc-fleet-tickets.md#clock-skew-sandboxdclockskew).
+
+**Check.** A pod reads its node's clock, so fix the time source on the
+node that runs the pod (the alert's `instance` is the pod). Also check the
+clock of the node that runs Prometheus: a skew on every pod at once is
+usually Prometheus's own clock.
+
+The chart leaves out the setup file's two node_exporter clock alerts
+(`SandboxdServerClockOffset` and `SandboxdServerClockNotSynced`): on a
+shared cluster they would fire for every node. kube-prometheus-stack's
+`NodeClockNotSynchronising` is the same check as the not-synced alert.
+Its `NodeClockSkewDetected` sees only a clock that the time daemon is
+still slewing (under half a second), so for skew on the nodes that run
+sandboxd, the chart relies on this alert, which reads the clock of each
+node that runs a sandboxd pod.
 
 ## Alerts still to come
 

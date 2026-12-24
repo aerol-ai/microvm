@@ -41,6 +41,9 @@ type WrappedKeyFile struct {
 	Provider string `json:"provider"`
 	KeyRef   string `json:"key_ref,omitempty"`
 	Wrapped  []byte `json:"wrapped"`
+	// WrappedUnder names the AWS KMS key Wrapped is under (RingEntry's,
+	// #1994). Older builds, and the operator, ignore it.
+	WrappedUnder string `json:"wrapped_under,omitempty"`
 	// Check is HMAC-SHA256(serverKey, serverKeyCheckLabel)[:16]: a wrong key
 	// is caught before the store opens instead of failing every decrypt.
 	Check []byte `json:"check"`
@@ -55,8 +58,10 @@ type WrappedKeyFile struct {
 }
 
 // KeyVersion names what the file is wrapped under, for the custody report:
-// "vault:v3", "p11:<label>", or "" when the backend does not say.
-func (f WrappedKeyFile) KeyVersion() string { return WrappedKeyVersion(f.Wrapped) }
+// "vault:v3", "p11:<label>", "awskms:<key id>", or "" when nothing says.
+func (f WrappedKeyFile) KeyVersion() string {
+	return RingEntry{Wrapped: f.Wrapped, WrappedUnder: f.WrappedUnder}.version()
+}
 
 // Fingerprint names the ring the file holds, the same through a rewrap and
 // a key rotation (pkg/ringwire): what the operator records for a remote
@@ -102,11 +107,11 @@ func WrapServerKey(ctx context.Context, w DataKeyWrapper, key []byte, provider, 
 	if w == nil {
 		return WrappedKeyFile{}, fmt.Errorf("%w: no key store to wrap the server key", ErrProviderUnavailable)
 	}
-	wrapped, err := w.Wrap(ctx, key, serverKeyWrapContext())
+	wrapped, under, err := wrapNamed(ctx, w, key, serverKeyWrapContext())
 	if err != nil {
 		return WrappedKeyFile{}, fmt.Errorf("wrap server key: %w", err)
 	}
-	return WrappedKeyFile{Format: WrappedKeyFormat, Provider: provider, KeyRef: keyRef, Wrapped: wrapped, Check: serverKeyCheck(key)}, nil
+	return WrappedKeyFile{Format: WrappedKeyFormat, Provider: provider, KeyRef: keyRef, Wrapped: wrapped, WrappedUnder: under, Check: serverKeyCheck(key)}, nil
 }
 
 // ErrServerKeyCheck means the key store unwrapped the file to a key whose
@@ -139,6 +144,13 @@ func ReadWrappedKeyFile(path string) (WrappedKeyFile, error) {
 	if err != nil {
 		return WrappedKeyFile{}, fmt.Errorf("read wrapped server key: %w", err)
 	}
+	return ParseWrappedKeyFile(raw, path)
+}
+
+// ParseWrappedKeyFile is ReadWrappedKeyFile's check of the file's bytes,
+// for bytes that come from elsewhere than a key file of this node: an
+// operator's Secret, a rewrap Job's answer. name names them in errors.
+func ParseWrappedKeyFile(raw []byte, path string) (WrappedKeyFile, error) {
 	var f WrappedKeyFile
 	if err := json.Unmarshal(raw, &f); err != nil {
 		return WrappedKeyFile{}, fmt.Errorf("wrapped server key %s is not valid JSON: %w", path, err)

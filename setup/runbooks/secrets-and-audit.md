@@ -86,12 +86,48 @@ only `ca.crt`, `node.crt`, and `node.key`.
 | `SandboxdAuditWitnessShipFailing` | Heads have not reached the witness for 15 minutes (`aerolvm_secret_audit_witness_healthy` is 0 and failures keep rising) | Fix the path to S3, the node role's witness grants or the bucket policy (the log names the error). Do not restart the node until the witness answers: boot validation needs it |
 | `SandboxdAuditWitnessForeignHead` | This node's witness key holds a head this node did not ship (`aerolvm_secret_audit_witness_foreign_head_total` rose) | Check for a duplicate `SB_NODE_ID`, then treat it as a security incident: [foreign head](#foreign-head-sandboxdauditwitnessforeignhead) |
 | `SandboxdClusterCertExpiring` | Node (<14 days) or CA (<30 days) certificate approaches expiry | Sign a fresh node pair and atomically replace `node.crt`/`node.key`; prefer ≤90-day leaf certs |
+| `SandboxdClusterRaftLegacyCertificates` | A server took a Raft connection from a certificate that names no role | [Raft peer certificates](#raft-peer-certificates) |
+| `SandboxdClusterRaftPeerRefused` | A server keeps refusing Raft connections | [Raft peer certificates](#raft-peer-certificates) |
 | `SandboxdSecretProviderCanaryFailing` | Provider boot/runtime canary is down; with wrapped custody the node also cannot see a revoke | Check the key store's reachability and this node's grants; consider `SB_SECRET_PROVIDER_STRICT_BOOT` |
 | `SandboxdServerKeyPlaintext` | An enterprise node keeps its server key in plaintext | [Wrap it](#server-key-in-plaintext) |
 | `SandboxdKeyRevoked` | The customer's key store revoked the key; the node stopped | [Key revoked](#key-revoked) |
 | `SandboxdKeyVersionRetiredInUse` | Rows are on a key version the key store no longer decrypts | [Re-enable the version](#retired-key-version-in-use) |
 | `SandboxdKeyStoreThrottling` | The key store throttles over 5% of calls | [Raise its limit](#key-store-throttling) |
 | `SandboxdRootHelperRefusal` | The root helper refused a call from sandboxd: drift between the two, or a compromised sandboxd asking for root | Read the helper's own log on that node, then compare versions: [root helper refusal](#root-helper-refusal-sandboxdroothelperrefusal) |
+
+## Raft peer certificates
+
+The Raft transport (port 7000) requires a server certificate, accepted and
+dialed (`internal/cluster/raft_peer.go`). A certificate that names a role
+other than `server` is refused, and so is one for a removed node. When a
+server dials an address that is a server in its Raft configuration, the
+answer must name that server.
+
+**`SandboxdClusterRaftLegacyCertificates`.** A certificate with no role
+(signed by `cluster-sign-node.sh`) is still taken when the cluster holds no
+record of the node, counted in
+`aerolvm_cluster_raft_legacy_cert_handshakes_total`, and logged once a
+minute per peer. To clear it:
+
+1. Run `sudo sandboxd adopt` on the seed, then on every other server. Each
+   node then renews at two thirds of its certificate's life, and the new
+   certificate names its role.
+2. When the alert has cleared on every server, set
+   `SB_CLUSTER_RAFT_REQUIRE_ROLE=true` on every server and restart them one
+   at a time. A server whose own certificate does not name `server` then
+   refuses to start; its log says why.
+
+**`SandboxdClusterRaftPeerRefused`.** `aerolvm_cluster_raft_peer_refusals_total`
+counts refusals by reason (`key`); the server's log names the peer:
+
+| `key` | Meaning | First action |
+|---|---|---|
+| `not_server` | The certificate names worker, ingress or an unclear role | Find the machine at the peer's address. A server with that certificate needs a server certificate (rejoin it with a server join token) |
+| `record_not_server` | A certificate with no role, from a node the cluster admitted as worker or ingress | Same as `not_server` |
+| `no_role` | A certificate with no role, and `SB_CLUSTER_RAFT_REQUIRE_ROLE` is on | Re-sign that server (step 1 above), or turn the switch off until it renews |
+| `tombstoned` | The node was removed, or its key revoked | Stop sandboxd on that machine, or rejoin it with a new join token |
+| `wrong_node` | The address is server A in the Raft configuration, and the answer named server B | Check for two nodes sharing an address, or a stale Raft configuration (`aerolvm get nodes`) |
+| `no_node_id` | The certificate names no `node:<id>` | Re-sign the node's certificate |
 
 ## Audit export connectors
 
@@ -908,20 +944,131 @@ quotas, an AWS KMS quota increase, more HSM sessions), or lower
 `SB_SECRET_PROVIDER_MAX_INFLIGHT` on every node. The re-check and the sweep
 use their own two slots and never take a create's.
 
+### Data ring rewrap needed
+
+`SandboxdDataRingRewrapNeeded`: a remote gateway or worker on Kubernetes
+starts its data ring from the operator's Secret (its log says `data ring:
+starting from the operator's copy`), and that file is wrapped under a key
+version that is not the key store's current one. sandboxd does not rewrap
+this file itself: the fix would last only until the pod is made again, and
+nodes would hold different files.
+
+1. Bump `orchestrator.remote.dataRing.rewrapGeneration` on the AerolCluster.
+   The operator runs one Job under the worker service account. The Job has
+   no Kubernetes API rights and reads the Secret read-only. It rewraps the
+   ring, checks that the new file opens to the same keys, and hands the new
+   file back in its termination message.
+2. The operator checks the file is the same ring, writes it to your Secret
+   (keeping the old file as `wrapped.prev`) and to the node Secrets. Each
+   node takes it at its next re-check (5 minutes); nothing restarts.
+3. Retire the old key version (for Vault, raise `min_decryption_version`)
+   only when both hold:
+   - `status.dataRing.rewrap` shows every pod on the new wrapping
+     (`podsUpdated` equals `podsTotal`), and
+   - `aerolvm_key_rows_stale` is 0 on every gateway and worker. Each
+     cluster secret row (sandbox env, registry and mount credentials)
+     wraps its own data key under the key store, not under the ring. The
+     hourly sweep moves those rows, not the Job, and until it has, a
+     retired version leaves them unreadable.
+
+AWS KMS rotates a key in place: there is no old version to retire. To move
+a cell to another AWS KMS key, follow
+[Rotate the key-store key](#rotate-the-key-store-key): list both keys in
+`SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS` first, and this Job is part of step 2.
+Disable the old key only when `aerolvm_key_rows_stale` is 0 on every
+gateway and worker and `podsUpdated` equals `podsTotal`. A change to the
+key-store Secret (such as `SB_SECRET_AWS_KMS_KEY_ID`) reaches a running
+gateway or worker only when its pod starts again.
+
+If the Job fails, the Secret is not touched: `status.dataRing.rewrap.message`
+and the Job's log say why. A ring with too many retired keys for a
+termination message (about 40 retired keys) is refused: retire old keys in
+the ring first.
+
+### Data ring copy refused
+
+`SandboxdDataRingCopyRefused`: the operator's Secret holds a data ring file
+this node does not take, because it is another ring, an older state of this
+ring (a key it holds is gone or back from retired), or because this node's
+key store identity cannot open it. The node keeps the copy it runs on.
+
+After a restart it tries the Secret's file, and tries again a few times
+when the key store is throttled or down. It falls back to `wrapped.prev`
+only when that file holds the same keys in the same states (another
+wrapping of them). Otherwise it does not start: it never starts from an
+older state, which would seal with a key that is not the current one. The
+log names the key and version it needs.
+
+1. Read the node's log (`data ring: the operator's copy was not taken`).
+2. Another ring or an older state: put back your Secret's ring at the state
+   the cluster's `status.dataRing` records (its `fingerprint` and `keys`).
+   The operator raises the `DataRing` condition, False, for this too. It
+   also refuses the same keys wrapped another way (`WrappingChanged`),
+   unless it wrote that file itself (`rewrapGeneration`) or the file is a
+   Vault rotation step: a key staged after a transit rotate, under a newer
+   version of the same transit key, with every other key on the version the
+   record names. That step goes through with no annotation.
+3. Cannot open: give the worker identity decrypt rights on the key named,
+   or put back a wrapping it can open.
+
+A cluster restored without its status (Velero's default) rebuilds
+`status.dataRing` from the operator's own node Secrets, in the cluster's
+namespace or the worker namespace. If none of them is the cluster's, the
+`DataRing` condition stays False (`RingUnknown`) until you name the ring
+with the `aerolvm.io/accept-data-ring` annotation the condition gives.
+
 ### Rotate the key-store key
 
 - **Vault / OpenBao:** `vault write -f transit/keys/<key>/rotate`. The hourly
   sweep rewraps rows and the server-key file. When `aerolvm_key_rows_stale`
   is 0 on every member, raise `min_decryption_version`.
-- **AWS KMS:** rotates in place; nothing to do.
+- **AWS KMS:** AWS rotates a key in place, so a rotation needs nothing. To
+  move a cell to another key (B in place of A), keys are per-node settings,
+  so it takes four steps, as for PKCS#11:
+  1. Give the nodes' AWS identity `kms:Encrypt` and `kms:Decrypt` on B. Put
+     the key ids (or key ARNs) of A and B in
+     `SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS` on every node and restart node by
+     node. An alias is refused in this list: it can point at another key
+     later. While the list is set, every row names the key it is under, so
+     the sweep rewraps the rows sealed before this release once, under A.
+  2. When `aerolvm_key_decryptable{key="awskms",key2="awskms:<B's key id>"}`
+     shows on every member, make B the sealing key: set
+     `SB_SECRET_AWS_KMS_KEY_ID` to B node by node, or, if it names an alias,
+     point the alias at B. On Kubernetes, change the key-store Secret,
+     restart the gateway and worker pods (a pod reads the Secret only when
+     it starts; an alias needs no restart), and raise
+     `orchestrator.remote.dataRing.rewrapGeneration`.
+  3. Wait until
+     `aerolvm_key_current{key="awskms",key2="awskms:<B's key id>"}` shows on
+     every member. Then wait one more sweep interval (1 hour) after the
+     last member moved to B, and check that `aerolvm_key_rows_stale` is 0
+     on every member. Until the last member moved, the others still sealed
+     with A, and their rows reach members that already swept: a member
+     counts such a row in the gauge as soon as it arrives, and its next
+     pass moves it. On Kubernetes, also wait until
+     `status.dataRing.rewrap` shows `podsUpdated` equal to `podsTotal`.
+  4. Empty `SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS` and restart node by node,
+     then disable A. If `aerolvm_key_rows_retired` is above 0 before that,
+     some rows are under a key no node lists (an older move): add that key
+     to the list, and wait for the next sweep.
+
+  A node that seals with B and does not list A cannot open A's rows. With
+  `SB_CREDENTIAL_KEY_CUSTODY=wrapped` it does not start, and the log names
+  `SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS`. In file custody it starts; when
+  `SB_SECRET_AWS_KMS_KEY_ID` is a key id or key ARN, each sweep counts A's
+  rows in `aerolvm_key_rows_retired` (`SandboxdKeyVersionRetiredInUse`
+  alerts) and logs the key they are under. With an alias it cannot tell
+  without a call to AWS, so only the opens fail.
 - **PKCS#11:** labels are per-node settings, so it takes four steps:
   1. Create label B. Add B to `SB_SECRET_PKCS11_DECRYPT_KEY_LABELS` on every
      node and restart node by node.
   2. When `aerolvm_key_decryptable{key="pkcs11",key2="p11:B"}` shows on every
      member, set `SB_SECRET_PKCS11_KEY_LABEL=B` and move A into the decrypt
      labels, node by node.
-  3. Wait until `aerolvm_key_rows_stale` is 0 and
-     `aerolvm_key_current{key="pkcs11",key2="p11:B"}` shows on every member.
+  3. Wait until `aerolvm_key_current{key="pkcs11",key2="p11:B"}` shows on
+     every member. Then wait one more sweep interval (1 hour) after the
+     last member moved to B, and check that `aerolvm_key_rows_stale` is 0
+     on every member, as for AWS KMS above.
   4. Remove A from the decrypt labels, then destroy A.
 
 ### Rotate the server key

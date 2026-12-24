@@ -115,6 +115,27 @@ func TestCoverage95LiftPrepareAndCapacity(t *testing.T) {
 		}
 	})
 
+	t.Run("local_image_orchestrator_unreachable", func(t *testing.T) {
+		// A node-bound image on a remote-mode node in a cut: the same 503
+		// orchestrator_unreachable as an unbound create, not the 500 an
+		// unknown placement error gets.
+		stub := &clusterStub{
+			Noop:      cluster.NewNoop("node-a", "http://node-a", ""),
+			selectErr: errors.Join(cluster.ErrOrchestratorUnreachable, errors.New("no cell node in view")),
+			members:   []cluster.Member{{NodeID: "node-a", Role: config.NodeRoleServer}},
+		}
+		svc := testServiceWithCluster(stub)
+		var status int
+		var code string
+		rr := httptest.NewRecorder()
+		_, ok := Prepare(rr, httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil), svc, models.CreateSandboxRequest{
+			Image: docker.BuiltImageNamespace + "/abc:latest",
+		}, func(_ http.ResponseWriter, c int, ec, _ string) { status, code = c, ec }, PrepareOptions{})
+		if ok || status != http.StatusServiceUnavailable || code != models.ErrorCodeOrchestratorUnreachable || rr.Header().Get("Retry-After") != "5" {
+			t.Fatalf("ok=%v status=%d code=%q retry=%q, want 503 %s with Retry-After 5", ok, status, code, rr.Header().Get("Retry-After"), models.ErrorCodeOrchestratorUnreachable)
+		}
+	})
+
 	t.Run("select_self_not_drained", func(t *testing.T) {
 		stub := &clusterStub{
 			Noop:         cluster.NewNoop("node-a", "http://node-a", ""),
@@ -228,6 +249,7 @@ func TestPrepareCoverage95Branches(t *testing.T) {
 		svc := testServiceWithCluster(stub)
 		r := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil)
 		r.Header.Set(HeaderTarget, "node-b")
+		r.Header.Set(cluster.HeaderForwarded, "1")
 		w := httptest.NewRecorder()
 		_, ok := Prepare(w, r, svc, models.CreateSandboxRequest{Image: "alpine:3.20"}, nil, PrepareOptions{})
 		if ok || w.Code != http.StatusMisdirectedRequest {

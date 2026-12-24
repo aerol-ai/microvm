@@ -3,6 +3,7 @@ package api
 import (
 	"bufio"
 	"errors"
+	"expvar"
 	"log/slog"
 	"net"
 	"net/http"
@@ -62,6 +63,53 @@ func hasClusterControlHeader(header http.Header) bool {
 		}
 	}
 	return false
+}
+
+// connectionHeaderGuard refuses, with 400, a request whose Connection
+// header names a credential or an AerolVM header. A proxy removes every
+// header Connection names before it sends a request on (RFC 9110 §7.6.1):
+// Caddy, a load balancer, and this node's own forward to a peer. A client
+// that names its own credential or a routing marker there asks every hop to
+// drop it on the way, and no AerolVM client needs that. Refusing it here,
+// before any handler, keeps each hop's view of the call the same.
+func connectionHeaderGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if name, ok := connectionNamesKeptHeader(r.Header); ok {
+			connectionHeaderRefused.Add(1)
+			apihttp.WriteError(w, http.StatusBadRequest, "the Connection header may not name "+name)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// connectionHeaderRefused counts the requests connectionHeaderGuard refused.
+var connectionHeaderRefused = expvar.NewInt("aerolvm_api_connection_header_refused_total")
+
+// keptHeaders are the headers a hop must never drop: the credentials the
+// API reads (a WebSocket handshake carries its bearer in
+// Sec-WebSocket-Protocol) and the cookie. X-Cluster-* and X-Aerol* headers
+// are kept by prefix (connectionNamesKeptHeader).
+var keptHeaders = map[string]bool{
+	"authorization":          true,
+	"x-api-key":              true,
+	"cookie":                 true,
+	"sec-websocket-protocol": true,
+}
+
+// connectionNamesKeptHeader returns the first header h's Connection header
+// names that a hop must keep, in the form the client wrote it.
+func connectionNamesKeptHeader(h http.Header) (string, bool) {
+	for _, v := range h["Connection"] {
+		for _, token := range strings.Split(v, ",") {
+			token = strings.TrimSpace(token)
+			lower := strings.ToLower(token)
+			if keptHeaders[lower] || strings.HasPrefix(lower, "x-cluster-") || strings.HasPrefix(lower, "x-aerol") {
+				return token, true
+			}
+		}
+	}
+	return "", false
 }
 
 func loggingMiddleware(logger *slog.Logger, next http.Handler) http.Handler {

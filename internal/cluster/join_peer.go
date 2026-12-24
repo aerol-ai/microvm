@@ -48,7 +48,8 @@ func RefusePeerKey(c Client, nodeID string, leaf *x509.Certificate) error {
 	return checker.CheckPeerKey(strings.TrimSpace(nodeID), leaf)
 }
 
-// CheckPeerKey is the server's rule: tombstones, then the admitted key.
+// CheckPeerKey is the server's rule: tombstones, then the admitted key,
+// then (with role pins) a Raft server's ID on a server's certificate.
 func (c *Cluster) CheckPeerKey(nodeID string, leaf *x509.Certificate) error {
 	if c == nil || c.fsm == nil {
 		return nil
@@ -56,6 +57,24 @@ func (c *Cluster) CheckPeerKey(nodeID string, leaf *x509.Certificate) error {
 	if err := c.fsm.peerTrustSnapshot().checkPeerCert(nodeID, leaf, time.Now().UnixNano()); err != nil {
 		c.denyHits.hit(denyHitKey, nodeID)
 		return err
+	}
+	return c.checkServerIDRole(nodeID, leaf)
+}
+
+// checkServerIDRole: with role pins, the CA on the data-plane list signs
+// any node ID it likes, and an external-CA server has no admitted key to
+// catch it. The server-only routes (token writes, join writes, the CA key)
+// read the role by node ID (peerIsServer), so a worker's certificate
+// naming a Raft server's ID would pass them: a configured server's ID is
+// taken only on a server's certificate, which the pins tie to the
+// orchestrator list (4h review). No pins, no check: a flat cluster's one
+// CA signs every role, so the certificate adds nothing.
+func (c *Cluster) checkServerIDRole(nodeID string, leaf *x509.Certificate) error {
+	if leaf == nil || !c.rolePinned() || c.raft == nil || c.raft.raft == nil || ExtractPeerRole(leaf) == JoinRoleServer {
+		return nil
+	}
+	if _, ok := c.configuredServer(nodeID); ok {
+		return fmt.Errorf("%w: node %s is a Raft server, and its certificate names role %q", ErrPeerCertNotServer, nodeID, ExtractPeerRole(leaf))
 	}
 	return nil
 }

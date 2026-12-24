@@ -232,6 +232,15 @@ func refuseOrchestrator(c *v1.AerolCluster) string {
 	if insecureSharedRing(c) && orchestratorShape(c) != shapeControlOnly {
 		return "the annotation " + AnnotationInsecureSharedRing + " is for orchestrator.controlOnly only"
 	}
+	if insecureNoRolePins(c) && orchestratorShape(c) != shapeRemote {
+		return "the annotation " + AnnotationInsecureNoRolePins + " is for orchestrator.remote only: no other cell needs role pins"
+	}
+	// One issuer signs every node of a cell (nodeCertificate), and no CA
+	// may be on both lists: a cell with servers and gateways or workers
+	// would have every node refuse to start (4h review L1).
+	if rolePins(c) != nil && orchestratorShape(c) == shapeLocal {
+		return "security.externalCA.rolePins is for an orchestrator.remote or orchestrator.controlOnly cell: this cell's servers, gateways and workers all get their certificates from the one issuer, and no CA may be on both lists"
+	}
 	switch orchestratorShape(c) {
 	case shapeRemote:
 		r := o.Remote
@@ -256,10 +265,8 @@ func refuseOrchestrator(c *v1.AerolCluster) string {
 		if why := checkDataRing(c, r.DataRing); why != "" {
 			return why
 		}
-		if externalCA(c) {
-			// Phase 4h joins remote nodes by the customer's CA; until
-			// then a remote cell's nodes join with tokens.
-			return "security.externalCA is not supported with orchestrator.remote yet"
+		if why := checkRemotePins(c); why != "" {
+			return why
 		}
 	case shapeControlOnly:
 		if s.Gateways.MinReplicas != 0 || len(s.WorkerPools) != 0 {
@@ -568,7 +575,8 @@ func addOrchestrator(spec *corev1.PodSpec, in StampInput) {
 // operator's own Secrets (syncDataRing), which hold only the ring the cell
 // started with. The ring, and a Vault token, are in a volume only setup
 // mounts (addSetup); setup copies them owner-only where sandboxd reads
-// them (setupScript), and the sandboxd container never mounts it. The key
+// them (setupScript), and the sandboxd container never mounts it: it
+// mounts only the ring's ciphertext files, live (LiveRingVolume). The key
 // store's settings come as environment from <cell>-node-key-store. A
 // lab's plain ring is a file too, never environment, so it is in neither
 // the pod spec nor sandboxd.env; with it, the opt-out sandboxd needs to
@@ -596,6 +604,18 @@ func addDataRing(spec *corev1.PodSpec, c *v1.AerolCluster) []corev1.EnvVar {
 			items = append(items, corev1.KeyToPath{Key: nodeVaultTokenKey, Path: nodeVaultTokenKey})
 			env = append(env, corev1.EnvVar{Name: "SB_SECRET_VAULT_TOKEN_FILE", Value: vaultTokenFile})
 		}
+		// The ring's two files again, live, for sandboxd itself (Phase
+		// 4a.1): it starts from them, the newest that opens, and takes a
+		// rewrap from them while it runs. Ciphertext only, never the Vault
+		// token; optional, since wrapped.prev comes only with a rewrap.
+		spec.Volumes = append(spec.Volumes, corev1.Volume{Name: LiveRingVolume, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+			SecretName:  NodeDataRingSecret(c.Name),
+			Items:       []corev1.KeyToPath{{Key: WrappedDataRingKey, Path: WrappedDataRingKey}, {Key: WrappedDataRingPrevKey, Path: WrappedDataRingPrevKey}},
+			DefaultMode: ptr(readMode(spec, agent.SecurityContext, 0o440)),
+			Optional:    ptr(true),
+		}}})
+		agent.VolumeMounts = append(agent.VolumeMounts, corev1.VolumeMount{Name: LiveRingVolume, MountPath: liveRingDir, ReadOnly: true})
+		env = append(env, corev1.EnvVar{Name: "SB_CREDENTIAL_KEY_WRAPPED_SOURCE", Value: liveRingDir + "/" + WrappedDataRingKey})
 	}
 	spec.Volumes = append(spec.Volumes, corev1.Volume{Name: DataRingVolume, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
 		SecretName:  NodeDataRingSecret(c.Name),

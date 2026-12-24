@@ -44,8 +44,10 @@ import (
 // replaced in that time. And a sweep revokes every other token named
 // aerolvm-operator-*, whether the servers are host-scoped or not: one left
 // by a crash between its create and the Secret write, or by a replacement
-// whose revoke failed. The token lives in a Secret next to the admin
-// token's, which only the operator reads.
+// whose revoke failed, after a grace; and at once one that neither the
+// admin token nor the operator's own tokens made (a chain from a stolen
+// token). The token lives in a Secret next to the admin token's, which
+// only the operator reads.
 //
 // The admin token goes over the API Service only while some server pod is
 // not host-scoped, and so takes it (apiCredentials): while enterprise mode
@@ -66,14 +68,15 @@ const (
 	// operatorTokenSweepEvery spaces the sweeps: one token list read per
 	// cluster per period, and one after anything was made.
 	operatorTokenSweepEvery = 10 * time.Minute
-	// operatorTokenSweepGrace: the sweep leaves a token younger than this.
+	// operatorTokenSweepGrace: the sweep leaves a token younger than this
+	// when the operator may have made it (operatorToken.madeByOperator).
 	// Another operator replica may have just made it and still be writing
 	// it to the Secret (a leader change, a slow write), so this replica's
 	// view does not hold it yet. Past the revoke wait with room to spare;
 	// a crash's leftover goes on a later sweep.
 	operatorTokenSweepGrace = 15 * time.Minute
 	// operatorTokenPrefix names the operator's tokens: only servers take
-	// them, and only the admin token or the current one makes one.
+	// them, and only the admin token or another such token makes one.
 	operatorTokenPrefix = identitywire.OperatorTokenPrefix
 )
 
@@ -116,6 +119,23 @@ func (t operatorToken) usable(now time.Time) bool {
 func (t operatorToken) rotateDue(now time.Time) bool {
 	life := t.Expires.Sub(t.Created)
 	return now.After(t.Created.Add(life * 2 / 3))
+}
+
+// madeByOperator reports whether tok was made by the admin token or by one
+// of the operator's own tokens: the current one, or a replaced one still
+// in its wait. Those are the only parents of a token the operator made
+// and may not have stored yet (another replica's, after a leader change
+// or a slow write). Every server lists created_by; an empty one names no
+// parent.
+func (t operatorToken) madeByOperator(tok aerolapi.APIToken) bool {
+	switch tok.CreatedBy {
+	case "":
+		return false
+	case identitywire.AdminTokenCreator, t.ID:
+		return true
+	}
+	_, replaced := t.pending()[tok.CreatedBy]
+	return replaced
 }
 
 // pending is every replaced token not yet revoked, with its revoke time.
@@ -530,6 +550,14 @@ func (r *ClusterReconciler) revokeClient(ctx context.Context, c *v1.AerolCluster
 // between their create and the Secret write, or whose revoke never
 // happened. Once per operatorTokenSweepEvery per cluster, and at once
 // after a token was made.
+//
+// The grace (operatorTokenSweepGrace) is only for a token the operator
+// may have made itself and not stored yet: one the admin token, the
+// current token or a replaced one still in its wait made (created_by).
+// Any other is revoked on this sweep, however young. The servers let any
+// operator token make more operator tokens, at any depth (round-3 review
+// of #1965), so without this a stolen token could make the next one every
+// few minutes and always hold one younger than the grace.
 func (r *ClusterReconciler) sweepOperatorTokens(ctx context.Context, c *v1.AerolCluster, cur operatorToken, now time.Time, force bool) error {
 	r.sweepMu.Lock()
 	last, seen := r.sweptAt[c.UID]
@@ -554,7 +582,7 @@ func (r *ClusterReconciler) sweepOperatorTokens(ctx context.Context, c *v1.Aerol
 		if at, waiting := keep[t.ID]; waiting && now.Before(at) {
 			continue
 		}
-		if made, ok := operatorTokenMadeAt(t); ok && now.Sub(made) < operatorTokenSweepGrace {
+		if made, ok := operatorTokenMadeAt(t); ok && now.Sub(made) < operatorTokenSweepGrace && cur.madeByOperator(t) {
 			continue
 		}
 		if err := api.RevokeToken(ctx, t.ID); err != nil {

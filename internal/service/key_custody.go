@@ -31,13 +31,14 @@ func KeyStoreOptions(cfg config.Config, nodeID string, pkcs11 secrets.DataKeyWra
 	vault := cfg.SecretVaultOptions()
 	vault.NodeID = nodeID
 	return secrets.ProviderOptions{
-		Name:        secrets.NormalizeProviderName(cfg.SecretProvider),
-		AWSKMSKeyID: cfg.SecretAWSkmsKeyID,
-		Vault:       vault,
-		PKCS11:      pkcs11,
-		MaxInFlight: cfg.SecretProviderMaxInFlight,
-		Observer:    recordKeyStoreLimiterWait,
-		Calls:       recordKeyStoreCall,
+		Name:                secrets.NormalizeProviderName(cfg.SecretProvider),
+		AWSKMSKeyID:         cfg.SecretAWSkmsKeyID,
+		AWSKMSDecryptKeyIDs: cfg.SecretAWSkmsDecryptKeyIDs,
+		Vault:               vault,
+		PKCS11:              pkcs11,
+		MaxInFlight:         cfg.SecretProviderMaxInFlight,
+		Observer:            recordKeyStoreLimiterWait,
+		Calls:               recordKeyStoreCall,
 	}
 }
 
@@ -283,9 +284,21 @@ type keyCustodyState struct {
 	// the target it was made for. Both under mu.
 	sweptVersion string
 	resealedRing string
+	// sweepTarget is the version the running or last pass moves rows to,
+	// set when the pass reads it; landedStale counts rows stored since
+	// then that are not under it (a peer's copy sealed by a node not yet
+	// restarted onto it). A pass may already be past such a row's place,
+	// so the count it publishes adds those that landed while it ran
+	// (noteLandedSecretRow). Both under mu.
+	sweepTarget string
+	landedStale int
 	// loops are StartKeyCustody's goroutines, so a shutdown (or a test)
 	// can wait for them to stop touching the gauges.
 	loops sync.WaitGroup
+	// dataRingWrapping is ringwire's Wrapping of the key file this node
+	// starts from, when the operator manages it (managed_ring.go): GET
+	// /health shows it, and a file read per health probe is too many.
+	dataRingWrapping atomic.Value
 }
 
 // KeyRevoked reports whether the customer's key store revoked the server
@@ -370,6 +383,7 @@ func (s *Service) StartKeyCustody(ctx context.Context) {
 		// is recorded now.
 		s.noteServerKeyRing(entries)
 	}
+	s.noteDataRingWrapping()
 	reseal := make(chan struct{}, 1)
 	s.keyCustody.loops.Add(2)
 	go func() {
@@ -429,6 +443,7 @@ func (s *Service) RecheckServerKey(ctx context.Context) string {
 	s.retryEgressCAClear(ctx)
 	cctx, cancel := context.WithTimeout(secrets.ContextForBackground(secrets.ContextWithBackgroundPurpose(ctx, "recheck")), keyRecheckTimeout)
 	defer cancel()
+	s.adoptManagedRing(cctx)
 	f, err := secrets.ReadWrappedKeyFile(s.cfg.CredentialKeyWrappedPath)
 	if err == nil {
 		_, err = secrets.UnwrapServerKey(cctx, s.keyStoreWrapper, f)
@@ -736,12 +751,26 @@ func (s *Service) SweepKeys(ctx context.Context) (int, error) {
 	// new version is published.
 	s.keyCustody.mu.Lock()
 	sameTarget := s.keyCustody.sweptVersion == current
-	s.keyCustody.mu.Unlock()
+	s.keyCustody.sweepTarget = current
+	landedBefore := s.keyCustody.landedStale
 	if !sameTarget {
+		// Under mu, so a row landing now (noteLandedSecretRow) cannot
+		// turn this unknown into a count.
 		keyRowsStale.Set(-1)
 	}
+	s.keyCustody.mu.Unlock()
 	s.publishKeyVersions(current)
 	provider := secrets.NormalizeProviderName(s.cfg.SecretProvider)
+	// With one AWS KMS key there is no version to move to, so every row
+	// counts current. A row named for another key does not open here
+	// (Unwrap tries the sealing key alone): the node seals with a new key
+	// and does not list the old one. Count those as retired, which alerts,
+	// and say which key. A sealing key given as an alias names no key
+	// without a call, so that case stays quiet.
+	unlisted, foreign := "", map[string]int{}
+	if provider == secrets.ProviderAWSKMS && current == "" {
+		unlisted, _ = secrets.AWSKeyVersion(s.cfg.SecretAWSkmsKeyID)
+	}
 	after := ""
 	for {
 		rows, err := s.store.ListClusterSecretsBatch(ctx, after, keySweepPage)
@@ -750,6 +779,12 @@ func (s *Service) SweepKeys(ctx context.Context) (int, error) {
 		}
 		for _, row := range rows {
 			state, cerr := secrets.ClassifyRow(row.SealedPayload, s.cipher, provider, current)
+			if cerr == nil && state == secrets.RowCurrent && unlisted != "" {
+				if under := secrets.RowKeyName(row.SealedPayload); under != "" && under != unlisted {
+					retired++
+					foreign[under]++
+				}
+			}
 			if cerr != nil || state != secrets.RowStale {
 				continue
 			}
@@ -767,6 +802,17 @@ func (s *Service) SweepKeys(ctx context.Context) (int, error) {
 				return stale, rerr
 			case rerr != nil:
 				s.logger.Warn("key custody: row not rewrapped", "ref", row.Ref, "error", rerr)
+				continue
+			}
+			if st, cerr := secrets.ClassifyRow(rewrapped, s.cipher, provider, current); cerr != nil || st != secrets.RowCurrent {
+				// The key store wrapped it under another key than the one
+				// this pass moves to: an alias moved while AWS KMS still
+				// spreads the change (Encrypt may land on the old key just
+				// after DescribeKey saw the new one). The row stays stale,
+				// so step 3 of a move cannot read 0 on it; the next pass
+				// tries again.
+				s.logger.Warn("key custody: row rewrapped under another key than the current one; the next pass retries",
+					"ref", row.Ref, "current", current, "under", secrets.RowKeyName(rewrapped))
 				continue
 			}
 			unlock := lockSecretSandboxOps(row.SandboxID)
@@ -791,13 +837,51 @@ func (s *Service) SweepKeys(ctx context.Context) (int, error) {
 		s.logger.Warn("key custody: server-key file not rewrapped", "error", ferr)
 	}
 	stale += fileStale
+	for under, n := range foreign {
+		s.logger.Warn("key custody: rows are under an AWS KMS key this node does not list; they do not open here: list it in SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS",
+			"key", under, "rows", n, "sealing_key", unlisted)
+	}
+	// Rows stored while the pass ran, under another key than current: the
+	// pass may have been past their place already. Counting one it did
+	// see twice only keeps the gauge above 0 until the next pass.
+	s.keyCustody.mu.Lock()
+	stale += s.keyCustody.landedStale - landedBefore
+	s.keyCustody.sweptVersion = current
 	finished = true
 	keyRowsStale.Set(int64(stale))
 	keyRowsRetired.Set(int64(retired))
-	s.keyCustody.mu.Lock()
-	s.keyCustody.sweptVersion = current
 	s.keyCustody.mu.Unlock()
 	return stale, nil
+}
+
+// noteLandedSecretRow counts a row this node just stored, a peer's copy or
+// its own seal, when it is not under the key the sweep moves rows to: a
+// peer not yet restarted onto the new key still seals with the old one.
+// The gauge must not read 0 while such a row is here (step 3 of a key move
+// waits for 0 on every member), so it goes up now, and the next pass
+// counts the row again. It parses the envelope only: no key-store call.
+func (s *Service) noteLandedSecretRow(sealed []byte) {
+	if s == nil {
+		return
+	}
+	s.keyCustody.mu.Lock()
+	defer s.keyCustody.mu.Unlock()
+	current := s.keyCustody.sweepTarget
+	if current == "" {
+		// No pass has read a version, or the key store has none to move
+		// to (AWS KMS with one key): nothing is stale.
+		return
+	}
+	state, err := secrets.ClassifyRow(sealed, s.cipher, secrets.NormalizeProviderName(s.cfg.SecretProvider), current)
+	if err != nil || state != secrets.RowStale {
+		return
+	}
+	s.keyCustody.landedStale++
+	// Under mu, so a pass that finishes now publishes its count with this
+	// row in it or sees the gauge this sets; -1 (unknown) stays.
+	if v := keyRowsStale.Value(); v >= 0 {
+		keyRowsStale.Set(v + 1)
+	}
 }
 
 // rewrapServerKeyFile moves the wrapped server-key file onto the current
@@ -812,6 +896,12 @@ func (s *Service) rewrapServerKeyFile(ctx context.Context, current string) (int,
 	if err != nil {
 		return 1, err
 	}
+	if s.managedRing() {
+		// The operator's copy (Phase 4a.1): a rewrap here would last only
+		// until the pod is made again, and would differ from every other
+		// node's. Say so; the operator's rewrap Job does it.
+		return reportManagedRewrap(f, current), nil
+	}
 	if f.StaleRingKeys(current) == 0 {
 		return 0, nil
 	}
@@ -821,6 +911,16 @@ func (s *Service) rewrapServerKeyFile(ctx context.Context, current string) (int,
 	if err != nil {
 		return 1, err
 	}
+	if n := nf.StaleRingKeys(current); n > 0 {
+		// Wrapped under another key than current (an alias still
+		// spreading, as for a row): not moved, so not written either.
+		s.logger.Warn("key custody: server-key file rewrapped under another key than the current one; the next pass retries",
+			"current", current, "under", nf.KeyVersion(), "stale_keys", n)
+		return 1, nil
+	}
+	// The file names the key it is under now, as `sandboxd key rewrap`
+	// writes it: after a move to another AWS KMS key that is a new key id.
+	nf.Provider, nf.KeyRef = secrets.NormalizeProviderName(s.cfg.SecretProvider), KeyStoreRef(s.cfg)
 	if err := secrets.ReplaceWrappedKeyFile(path, f, nf); err != nil {
 		// ErrKeyFileChanged: `sandboxd key rotate` edited it meanwhile; the
 		// next pass rewraps what it wrote.
@@ -848,9 +948,20 @@ func (s *Service) publishKeyVersions(current string) {
 	if current != "" {
 		setInfo(keyCurrentGauge, []string{current})
 	}
-	if d, ok := s.pkcs11Helper.(decryptableKeys); ok {
+	switch d, ok := s.pkcs11Helper.(decryptableKeys); {
+	case ok:
 		setInfo(keyDecryptableMap, d.DecryptableKeyVersions())
-	} else if current != "" {
+	case current != "" && backend == secrets.ProviderAWSKMS:
+		// A move to another AWS KMS key waits on this (#1994): the new key
+		// shows on every member before any of them seals with it.
+		versions := []string{current}
+		for _, id := range s.cfg.SecretAWSkmsDecryptKeyIDs {
+			if v, ok := secrets.AWSKeyVersion(id); ok {
+				versions = append(versions, v)
+			}
+		}
+		setInfo(keyDecryptableMap, versions)
+	case current != "":
 		setInfo(keyDecryptableMap, []string{current})
 	}
 }

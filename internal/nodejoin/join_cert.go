@@ -9,8 +9,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/config"
 )
 
 // Join by certificate (external-CA mode, C23, plan §15.2.1). The pod's
@@ -59,11 +61,35 @@ func externalCAIdentity(tlsDir string) (*x509.CertPool, tls.Certificate, string,
 }
 
 // certClient trusts the bank's CA for the join port and shows the pod's
-// certificate.
-func certClient(pool *x509.CertPool, pair tls.Certificate) *http.Client {
+// certificate. The port must answer with a server's certificate, from a
+// CA on the orchestrator list when the node has pins (JoinServerCheck).
+func certClient(pool *x509.CertPool, pair tls.Certificate, pins *config.CAPinsFile) *http.Client {
 	return &http.Client{Timeout: joinTimeout, Transport: joinTransport(&tls.Config{
 		RootCAs: pool, ServerName: clusterServerName, Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12,
+		VerifyConnection: cluster.JoinServerCheck(pins),
 	})}
+}
+
+// caPinsEnv names the pins file (config.loadCAPinsConfig).
+const caPinsEnv = "SB_CLUSTER_CA_PINS_FILE"
+
+// joinPins is the pins file this node will run with, when it names one:
+// in sandboxd.env, or in the environment of the process (a pod's setup
+// container). A file named but unreadable or bad stops the join, as it
+// would stop sandboxd.
+func joinPins(env nodeEnv) (*config.CAPinsFile, error) {
+	path := env.get(caPinsEnv)
+	if path == "" {
+		path = strings.TrimSpace(os.Getenv(caPinsEnv))
+	}
+	if path == "" {
+		return nil, nil
+	}
+	f, err := config.ReadCAPinsFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", caPinsEnv, err)
+	}
+	return &f, nil
 }
 
 func (j *Joiner) runByCert(ctx context.Context, o JoinOptions) (JoinResult, error) {
@@ -126,9 +152,13 @@ func (j *Joiner) runByCert(ctx context.Context, o JoinOptions) (JoinResult, erro
 		}
 		defer closeListeners()
 	}
+	pins, err := joinPins(env)
+	if err != nil {
+		return JoinResult{}, err
+	}
 	client := j.Client
 	if client == nil {
-		client = certClient(pool, pair)
+		client = certClient(pool, pair, pins)
 	}
 	j.printf("[join] joining as %s (%s) by its certificate\n", nodeID, role)
 	var resp cluster.JoinResponse
