@@ -468,7 +468,7 @@ groups:
           component: edge
         annotations:
           summary: "{{ $labels.aerolvm_cluster }}'s edge does not take the new certificate"
-          description: "In {{ $labels.namespace }}/{{ $labels.aerolvm_cluster }}, Caddy refused the changed edge certificate {{ $value | humanize }} times in 15 minutes on at least one pod, so the edge still serves the one before. Most often the Secret's tls.key does not match its tls.crt. The pod's sandboxd log has Caddy's reason."
+          description: "In {{ $labels.namespace }}/{{ $labels.aerolvm_cluster }}, the edge did not take the changed certificate {{ $value | humanize }} times in 15 minutes on at least one pod, so it still serves the one before. Most often the Secret's tls.key does not match its tls.crt: the edge's own check then holds the reload back, before Caddy can refuse it. The pod's sandboxd log has the reason."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertreloadfailing"
       - alert: AerolVMEdgeCertWrongNames
         expr: max by (namespace, aerolvm_cluster) (aerolvm_edge_cert_names_missing) > 0

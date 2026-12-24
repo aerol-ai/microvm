@@ -1282,7 +1282,7 @@ groups:
           component: edge
         annotations:
           summary: "the edge does not take the new certificate"
-          description: "{{ $labels.instance }}: Caddy refused the changed edge certificate {{ $value | humanize }} times in 15 minutes, so the edge still serves the one before. Most often tls.key does not match tls.crt. sandboxd's log has Caddy's reason."
+          description: "{{ $labels.instance }}: the edge did not take the changed certificate {{ $value | humanize }} times in 15 minutes, so it still serves the one before. Most often tls.key does not match tls.crt: the edge's own check then holds the reload back, before Caddy can refuse it. sandboxd's log has the reason."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertreloadfailing"
       # A certificate for other names is served without an error, and
       # every client then fails TLS, with no expiry near. 0 is also "not

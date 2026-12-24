@@ -378,7 +378,7 @@ tests:
               aerolvm_cluster: prod
             exp_annotations:
               summary: "prod's edge does not take the new certificate"
-              description: "In cells/prod, Caddy refused the changed edge certificate 12 times in 15 minutes on at least one pod, so the edge still serves the one before. Most often the Secret's tls.key does not match its tls.crt. The pod's sandboxd log has Caddy's reason."
+              description: "In cells/prod, the edge did not take the changed certificate 12 times in 15 minutes on at least one pod, so it still serves the one before. Most often the Secret's tls.key does not match its tls.crt: the edge's own check then holds the reload back, before Caddy can refuse it. The pod's sandboxd log has the reason."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertreloadfailing"
 
   # A pod serves a certificate without the wildcard for 10 minutes: one
