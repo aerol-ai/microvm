@@ -354,10 +354,18 @@ func (a *Agent) doServerJSON(ctx context.Context, method, path string, in, out a
 	members := a.controlPlaneMembers()
 	if len(members) == 0 {
 		a.logNoControlPlaneMembers(method, path, path)
+		if a.link != nil {
+			return fmt.Errorf("%w: no cell node in view", ErrOrchestratorUnreachable)
+		}
 		return errors.New("cluster agent: no live server-role control-plane members")
 	}
 	var firstErr error
 	roleLess := true
+	// reached is doControlPlaneBytes's rule: a remote-mode call that got
+	// to no cell node at all is ErrOrchestratorUnreachable (a sandbox
+	// token minted in a cut answers 503 orchestrator_unreachable, not a
+	// 400); one that may have got there keeps its own error.
+	reached := false
 	for _, m := range members {
 		err := a.tryServerMember(ctx, m, method, path, body, out)
 		if err == nil {
@@ -368,10 +376,16 @@ func (a *Agent) doServerJSON(ctx context.Context, method, path string, in, out a
 		if firstErr == nil || errors.Is(firstErr, ErrPeerCertNotServer) {
 			firstErr = err
 		}
+		if !neverReachedPeer(err) {
+			reached = true
+		}
 		if errors.Is(err, ErrPeerCertNotServer) || isStatus(err, http.StatusServiceUnavailable) || errors.Is(err, ErrNotLeader) || neverReachedPeer(err) {
 			continue
 		}
 		return err
+	}
+	if a.link != nil && !reached {
+		return fmt.Errorf("%w: %w", ErrOrchestratorUnreachable, firstErr)
 	}
 	if roleLess {
 		return fmt.Errorf("%w: %v", ErrServersNameNoRole, firstErr)

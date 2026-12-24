@@ -66,6 +66,8 @@ var k8sAlerts = map[string]string{
 	"AerolVMEdgeCertWrongNames":           "warning",
 	"AerolVMEdgeTLSDown":                  "critical",
 	"AerolVMEdgeCertReadFailing":          "warning",
+	"AerolVMCellUnreachable":              "critical",
+	"AerolVMGatewayCellLinkDown":          "critical",
 }
 
 // chartSetupAlerts are the alerts the chart carries as copies of

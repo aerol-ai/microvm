@@ -21,6 +21,15 @@ type identityRecorder interface {
 	RecordIdentityConfig(identity.Summary) bool
 }
 
+// tokenAuthenticator is the avm_ token check the chain runs first (§5.2).
+// A worker's or gateway's copy of the token list can run one poll behind
+// the peer that forwarded a call, so a miss on a peer's forward catches up
+// once before it is refused (#2025); nothing else ever polls. A function
+// of its own so a test pins the catch-up: without it, #2025 comes back.
+func tokenAuthenticator(lookup identity.TokenLookup, logger *slog.Logger) *identity.TokenAuthenticator {
+	return identity.NewTokenAuthenticator(lookup, logger).CatchUpOnForward(api.PeerForwarded)
+}
+
 // wireIdentityFile loads the identity file (SB_IDENTITY_FILE,
 // plans/identity-and-access.md §5.5) and returns the API options that put
 // the OIDC verifier in the authenticator chain and its issuers in the

@@ -205,6 +205,15 @@ func TestPlacementFeedWanted(t *testing.T) {
 		"the API on an ingress": {config.Config{AgentSandboxAPI: true, NodeRole: config.NodeRoleIngress}, true},
 		"the API on a worker":   {config.Config{AgentSandboxAPI: true, NodeRole: config.NodeRoleWorker}, false},
 		"neither":               {config.Config{NodeRole: config.NodeRoleIngress}, false},
+		// A chart gateway (#1997): routing off, the edge on. Its per-sandbox
+		// routes need the feed to follow placements (review of #2007, P2-1).
+		"an ingress with the edge, routing off": {config.Config{NodeRole: config.NodeRoleIngress, EnableCaddy: true, Domain: "sbx.example.com"}, true},
+		"an ingress with Caddy, no domain":      {config.Config{NodeRole: config.NodeRoleIngress, EnableCaddy: true}, false},
+		"an ingress with a domain, no Caddy":    {config.Config{NodeRole: config.NodeRoleIngress, Domain: "sbx.example.com"}, false},
+		"a worker with the edge, routing off":   {config.Config{NodeRole: config.NodeRoleWorker, EnableCaddy: true, Domain: "sbx.example.com"}, false},
+		// Phase 3 item 4: a remote gateway routes from the feed in a cut.
+		"a remote gateway": {config.Config{ClusterOrchestratorRemote: true, NodeRole: config.NodeRoleIngress}, true},
+		"a remote worker":  {config.Config{ClusterOrchestratorRemote: true, NodeRole: config.NodeRoleWorker}, false},
 	} {
 		if got := placementFeedWanted(tc.cfg); got != tc.want {
 			t.Errorf("%s = %v, want %v", name, got, tc.want)
@@ -221,5 +230,27 @@ func TestPlacementFeedWanted(t *testing.T) {
 	defer a.stopPlacementFeed()
 	if a.feed == nil {
 		t.Fatal("no feed for the agent-sandbox API without proxy routing")
+	}
+}
+
+// A chart gateway runs with proxy routing off (#1997) and serves links
+// through per-sandbox Caddy routes. Its Agent still starts the feed, and
+// SubscribePlacement hands the ingress reconcile a wake channel: without
+// one the reconcile runs only on its 5 s tick, and a new link answers 404
+// through the gateway until then (review of #2007, P2-1).
+func TestPlacementFeedOnAGatewayWithRoutingOff(t *testing.T) {
+	a := &Agent{
+		cfg:    config.Config{NodeRole: config.NodeRoleIngress, EnableCaddy: true, Domain: "sbx.example.com"},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	a.startPlacementFeed()
+	defer a.stopPlacementFeed()
+	if a.feed == nil {
+		t.Fatal("no placement feed on a gateway with routing off")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if a.SubscribePlacement(ctx) == nil {
+		t.Fatal("SubscribePlacement is nil on a gateway with routing off: its reconcile would wait for the tick")
 	}
 }
