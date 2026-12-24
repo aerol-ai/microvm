@@ -73,6 +73,10 @@ func rewrapRig(t *testing.T) (*ClusterReconciler, client.Client, map[string]stri
 		t.Fatal(err)
 	}
 	r.Templates = "aerolvm-pod-templates"
+	// The key the Job wraps under, which its file names (checkRewrapped):
+	// another key than the ring's own, so the wrapping key moves, as a new
+	// Vault version moves it.
+	setKeyStoreKey(t, cl, "alias/new-data-ring")
 	health := map[string]string{}
 	r.PodWrapping = func(_ context.Context, p *corev1.Pod) (string, error) {
 		if w, ok := health[p.Name]; ok {
@@ -81,6 +85,19 @@ func rewrapRig(t *testing.T) (*ClusterReconciler, client.Client, map[string]stri
 		return "", fmt.Errorf("%s does not answer", p.Name)
 	}
 	return r, cl, health
+}
+
+// setKeyStoreKey names key in the customer's key-store Secret.
+func setKeyStoreKey(t *testing.T, cl client.Client, key string) {
+	t.Helper()
+	var s corev1.Secret
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: "key-store"}, &s); err != nil {
+		t.Fatal(err)
+	}
+	s.Data["SB_SECRET_AWS_KMS_KEY_ID"] = []byte(key)
+	if err := cl.Update(context.Background(), &s); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func raiseRewrap(t *testing.T, cl client.Client, gen int64) {
@@ -117,6 +134,13 @@ func endJob(t *testing.T, cl client.Client, gen int64, ok bool, msg string) {
 	if j == nil {
 		t.Fatalf("no rewrap Job for generation %d", gen)
 	}
+	// The fake API server gives no UID; the Job controller's pod names it.
+	if j.UID == "" {
+		j.UID = types.UID("uid-" + j.Name)
+		if err := cl.Update(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+	}
 	code := int32(0)
 	if ok {
 		j.Status.Succeeded = 1
@@ -129,7 +153,8 @@ func endJob(t *testing.T, cl client.Client, gen int64, ok bool, msg string) {
 		t.Fatal(err)
 	}
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: j.Name + "-x", Namespace: j.Namespace, Labels: j.Spec.Template.Labels},
+		ObjectMeta: metav1.ObjectMeta{Name: j.Name + "-x", Namespace: j.Namespace, Labels: j.Spec.Template.Labels,
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: j.Name, UID: j.UID, Controller: ptr(true)}}},
 		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: rewrapContainer,
 			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: code, Message: msg}}}}},
 	}
@@ -276,8 +301,8 @@ func TestRewrapJobFails(t *testing.T) {
 // TestRewrapRefusesAnotherFile (item 6): the Job's file is taken only as
 // the cell's own ring, with the same keys, from the cell's key store.
 func TestRewrapRefusesAnotherFile(t *testing.T) {
-	src := dataRingSource{wire: wire(t, wrappedRing(1, "awskms", ""))}
-	d := &v1.DataRingSpec{}
+	src := dataRingSource{wire: wire(t, wrappedRing(1, "awskms", "")), keyStore: map[string][]byte{"SB_SECRET_AWS_KMS_KEY_ID": []byte(" alias/new\n")}}
+	d := &v1.DataRingSpec{KeyStoreSecret: corev1.LocalObjectReference{Name: "key-store"}}
 	staged := []byte(`{"format":2,"provider":"awskms","key_ref":"alias/k","wrapped":"YQ==","check":"` + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 16)) +
 		`","ring":[{"id":0,"state":"current","wrapped":"YQ==","check":"` + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 16)) +
 		`"},{"id":1,"state":"decrypt","wrapped":"Yg==","check":"` + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 16)) + `"}]}`)
@@ -290,6 +315,10 @@ func TestRewrapRefusesAnotherFile(t *testing.T) {
 		{"another ring", string(wrappedRing(2, "awskms", "")), "another ring"},
 		{"other keys", string(staged), "staged, promoted or retired"},
 		{"another provider", string(wrappedRing(1, "vault", "vault:v2:")), "wrapped by vault"},
+		// #1966 review R3-P3-5: a file under a key the key store does not
+		// name (a worker's own KMS key) is not the Job's.
+		{"another key", string(rewrapRingFile(1, "alias/not-yours", "junk:")), "names the key alias/not-yours, and secret key-store names alias/new"},
+		{"no key named", string(rewrapRingFile(1, "", "v2:")), "names the key (nothing named)"},
 	} {
 		_, why := checkRewrapped([]byte(tc.raw), src, d)
 		if (tc.want == "") != (why == "") || !strings.Contains(why, tc.want) {
@@ -366,7 +395,7 @@ func TestRewrapWriteConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	endJob(t, cl, 1, true, string(rewrapRingFile(1, "alias/new-data-ring", "v2:")))
-	src := dataRingSource{wire: wire(t, raw), resourceVersion: s.ResourceVersion}
+	src := dataRingSource{wire: wire(t, raw), resourceVersion: s.ResourceVersion, keyStore: map[string][]byte{"SB_SECRET_AWS_KMS_KEY_ID": []byte("alias/new-data-ring")}}
 	if err := r.finishRewrap(ctx, &cur, cur.Spec.Orchestrator.Remote.DataRing, src, *cur.Status.DataRing.Rewrap); err != nil {
 		t.Fatal(err)
 	}
@@ -514,6 +543,22 @@ func TestRewrapJobSpec(t *testing.T) {
 	if len(ctr.VolumeMounts) != 1 || !ctr.VolumeMounts[0].ReadOnly || len(p.Volumes) != 1 || p.Volumes[0].Secret == nil ||
 		p.Volumes[0].Secret.SecretName != NodeDataRingSecret("prod") || len(p.Volumes[0].Secret.Items) != 1 || p.Volumes[0].Secret.Items[0].Key != WrappedDataRingKey {
 		t.Fatalf("mounts %+v %+v", ctr.VolumeMounts, p.Volumes)
+	}
+	// Never root, whatever user the worker agent runs as, and under the
+	// runtime's seccomp profile (#1966 review R3-P3-7). The Secret's files
+	// then open to that user: others may read them when the pod has no
+	// fsGroup, the volume being mounted in this one container alone.
+	sc := ctr.SecurityContext
+	if sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot || sc.RunAsUser == nil || *sc.RunAsUser != rewrapUser || sc.RunAsGroup == nil || *sc.RunAsGroup != rewrapUser ||
+		sc.SeccompProfile == nil || sc.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault || sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
+		t.Fatalf("security %+v", sc)
+	}
+	if mode := *p.Volumes[0].Secret.DefaultMode; p.SecurityContext != nil && p.SecurityContext.FSGroup != nil {
+		if mode != 0o400 {
+			t.Fatalf("mode %o with fsGroup", mode)
+		}
+	} else if mode != 0o404 {
+		t.Fatalf("mode %o for user %d with no fsGroup", mode, rewrapUser)
 	}
 	if len(ctr.EnvFrom) != 1 || ctr.EnvFrom[0].SecretRef.Name != NodeKeyStoreSecret("prod") || !hasEnv(ctr.Env, "SB_CREDENTIAL_KEY_CUSTODY") || hasEnv(ctr.Env, "SB_SECRET_VAULT_TOKEN_FILE") {
 		t.Fatalf("env %+v %+v", ctr.EnvFrom, ctr.Env)

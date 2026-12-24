@@ -121,14 +121,14 @@ func ringFile(tag string, keys ...testKey) []byte {
 }
 
 // acceptFor is the aerolvm.io/accept-data-ring value that lets the ring
-// file raw in.
-func acceptFor(t *testing.T, raw []byte) string {
+// file raw in over the record rec.
+func acceptFor(t *testing.T, rec *v1.DataRingStatus, raw []byte) string {
 	t.Helper()
 	id, err := ringwire.Parse(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return acceptName(ringStatus(ringWrapped, id))
+	return acceptName(rec, ringStatus(ringWrapped, id))
 }
 
 // controlOnlyCluster is Aerol's side of the same cell: servers only.

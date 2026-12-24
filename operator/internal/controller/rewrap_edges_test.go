@@ -33,8 +33,10 @@ func rewrapState(t *testing.T, rw *v1.DataRingRewrapStatus, job *batchv1.Job, ms
 		objs = append(objs, s)
 	}
 	if job != nil {
+		job.UID = types.UID("uid-" + job.Name)
 		objs = append(objs, job, &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: job.Name + "-x", Namespace: job.Namespace, Labels: map[string]string{LabelRewrapJob: job.Name}},
+			ObjectMeta: metav1.ObjectMeta{Name: job.Name + "-x", Namespace: job.Namespace, Labels: map[string]string{LabelRewrapJob: job.Name},
+				OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: job.UID, Controller: ptr(true)}}},
 			Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: rewrapContainer,
 				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Message: msg}}}}},
 		})
@@ -56,7 +58,7 @@ func doneJob(gen int64, ok bool) *batchv1.Job {
 // reconcile, to be tried again, and no step after it runs.
 func TestRewrapAPIErrors(t *testing.T) {
 	ctx := context.Background()
-	newFile := string(rewrapRingFile(1, "alias/new-data-ring", "v2:"))
+	newFile := string(rewrapRingFile(1, "alias/customer-data-ring", "v2:"))
 	running := func() *v1.DataRingRewrapStatus {
 		return &v1.DataRingRewrapStatus{Generation: 1, Phase: rewrapRunning, Job: RewrapJobName("prod", 1)}
 	}

@@ -51,7 +51,8 @@ import (
 const (
 	// WrappedDataRingPrevKey keeps the file before the last rewrap, in
 	// wrappedKeySecret and the node Secrets: a node that cannot open the
-	// new one yet starts from it.
+	// new one yet starts from it, while it holds the same keys (a rotation
+	// step since then makes it an older state, and it is dropped).
 	WrappedDataRingPrevKey = "wrapped.prev"
 	// LiveRingVolume is sandboxd's own, live view of the ring's two files
 	// (addDataRing), and liveRingDir where it is mounted.
@@ -63,6 +64,9 @@ const (
 	componentRewrap = "data-ring-rewrap"
 	rewrapContainer = "rewrap"
 	terminationLog  = "/dev/termination-log"
+	// rewrapUser is the Job's user and group: distroless's nonroot, as
+	// the pre-pull pods use.
+	rewrapUser = 65532
 	// The rewrap's phases (status.dataRing.rewrap.phase).
 	rewrapRunning   = "Running"
 	rewrapWriting   = "Writing"
@@ -183,7 +187,13 @@ func (r *ClusterReconciler) rewrapJob(ctx context.Context, c *v1.AerolCluster, d
 	if c.Spec.Images.PullPolicy != "" {
 		agent.ImagePullPolicy = c.Spec.Images.PullPolicy
 	}
+	// The agent's hardening, but never its user: the worker agent runs as
+	// root, and a rewrap reads one file and calls the key store (#1966
+	// review R3-P3-7). readMode below opens the Secret's files to this
+	// user; the kubelet makes the termination log writable by any user.
 	sc := setupSecurity(agent.SecurityContext)
+	sc.RunAsNonRoot, sc.RunAsUser, sc.RunAsGroup = ptr(true), ptr[int64](rewrapUser), ptr[int64](rewrapUser)
+	sc.SeccompProfile = &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}
 	spec := corev1.PodSpec{
 		RestartPolicy:                corev1.RestartPolicyNever,
 		ServiceAccountName:           tpl.Spec.ServiceAccountName,
@@ -320,7 +330,10 @@ func jobFailed(j *batchv1.Job) bool {
 	return j.Status.Failed > 0
 }
 
-// rewrapMessage is the termination message of the Job's newest pod.
+// rewrapMessage is the termination message of the Job's newest pod. Only a
+// pod the Job controls counts (its controller reference names the Job's
+// UID): the label alone is anyone's who may make a pod in the worker
+// namespace (#1966 review R3-P3-5).
 func (r *ClusterReconciler) rewrapMessage(ctx context.Context, job *batchv1.Job) (string, error) {
 	var pods corev1.PodList
 	if err := r.List(ctx, &pods, client.InNamespace(job.Namespace), client.MatchingLabels{LabelRewrapJob: job.Name}); err != nil {
@@ -330,6 +343,9 @@ func (r *ClusterReconciler) rewrapMessage(ctx context.Context, job *batchv1.Job)
 		return pods.Items[j].CreationTimestamp.Before(&pods.Items[i].CreationTimestamp)
 	})
 	for _, p := range pods.Items {
+		if owner := metav1.GetControllerOf(&p); owner == nil || owner.UID != job.UID {
+			continue
+		}
 		for _, s := range p.Status.ContainerStatuses {
 			if s.Name == rewrapContainer && s.State.Terminated != nil {
 				return s.State.Terminated.Message, nil
@@ -341,7 +357,11 @@ func (r *ClusterReconciler) rewrapMessage(ctx context.Context, job *batchv1.Job)
 
 // checkRewrapped takes the Job's file only as the ring the nodes have now:
 // the same fingerprint, the same keys in the same states (a key rotation
-// step since the Job started is refused), the provider the cell names.
+// step since the Job started is refused), the provider the cell names, and
+// the key the key-store Secret names, which is the one the Job wrapped
+// under (sandboxd key rewrap writes KeyStoreRef). The operator cannot open
+// the file; the key check keeps a file wrapped under some other key out
+// (#1966 review R3-P3-5).
 func checkRewrapped(raw []byte, src dataRingSource, d *v1.DataRingSpec) (ringwire.Identity, string) {
 	if len(strings.TrimSpace(string(raw))) == 0 {
 		return ringwire.Identity{}, "the Job wrote no file"
@@ -356,8 +376,29 @@ func checkRewrapped(raw []byte, src dataRingSource, d *v1.DataRingSpec) (ringwir
 		return id, "its keys are not the ones the cell's ring holds now: a key was staged, promoted or retired while the Job ran"
 	case id.Provider != dataRingProvider(d):
 		return id, fmt.Sprintf("it is wrapped by %s, and orchestrator.remote.dataRing.provider is %s", orNone(id.Provider), dataRingProvider(d))
+	case id.KeyRef != keyStoreRef(dataRingProvider(d), src.keyStore):
+		return id, fmt.Sprintf("it names the key %s, and secret %s names %s", orNone(id.KeyRef), d.KeyStoreSecret.Name, orNone(keyStoreRef(dataRingProvider(d), src.keyStore)))
 	}
 	return id, ""
+}
+
+// keyStoreRef is the key the key-store settings name, as sandboxd writes
+// it into a wrapped file's key_ref (internal/service KeyStoreRef, which
+// this module cannot import): the AWS KMS key id, or Vault's
+// <transit mount>/<key name>.
+func keyStoreRef(provider string, settings map[string][]byte) string {
+	get := func(k string) string { return strings.TrimSpace(string(settings[k])) }
+	switch provider {
+	case providerAWSKMS:
+		return get("SB_SECRET_AWS_KMS_KEY_ID")
+	case providerVault:
+		mount := get("SB_SECRET_VAULT_TRANSIT_MOUNT")
+		if mount == "" {
+			mount = "transit"
+		}
+		return strings.Trim(mount, "/") + "/" + get("SB_SECRET_VAULT_KEY_NAME")
+	}
+	return ""
 }
 
 // writeRewrapped writes the new file over the version the Job read, and

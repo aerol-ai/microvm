@@ -71,7 +71,7 @@ func TestDataRingChangesAfterStart(t *testing.T) {
 	got := reconcileCluster(t, r)
 	cond := meta.FindStatusCondition(got.Status.Conditions, CondDataRing)
 	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "RingChanged" ||
-		!strings.Contains(cond.Message, ringFingerprint(1)) || !strings.Contains(cond.Message, AnnotationAcceptDataRing+`: "`+acceptFor(t, wrappedRing(2, "awskms", ""))+`"`) {
+		!strings.Contains(cond.Message, ringFingerprint(1)) || !strings.Contains(cond.Message, AnnotationAcceptDataRing+`: "`+acceptFor(t, got.Status.DataRing, wrappedRing(2, "awskms", ""))+`"`) {
 		t.Fatalf("changed ring: %+v", cond)
 	}
 	for _, ns := range []string{testNS, testWorkerNS} {
@@ -85,7 +85,7 @@ func TestDataRingChangesAfterStart(t *testing.T) {
 
 	// The annotation naming another ring does not let this one in, nor
 	// does the fingerprint alone.
-	got.Annotations = map[string]string{AnnotationAcceptDataRing: acceptFor(t, wrappedRing(3, "awskms", ""))}
+	got.Annotations = map[string]string{AnnotationAcceptDataRing: acceptFor(t, got.Status.DataRing, wrappedRing(3, "awskms", ""))}
 	if err := cl.Update(ctx, got); err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +110,7 @@ func TestDataRingChangesAfterStart(t *testing.T) {
 
 	// A deliberate move to ring 2: the annotation names it.
 	setWrapped(t, cl, wrappedRing(2, "awskms", ""))
-	got.Annotations = map[string]string{AnnotationAcceptDataRing: acceptFor(t, wrappedRing(2, "awskms", ""))}
+	got.Annotations = map[string]string{AnnotationAcceptDataRing: acceptFor(t, got.Status.DataRing, wrappedRing(2, "awskms", ""))}
 	if err := cl.Update(ctx, got); err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +237,7 @@ func TestDecideRing(t *testing.T) {
 	badKeys := promoted
 	badKeys.Keys = []v1.DataRingKey{{ID: 0, State: "current", Check: "not hex"}}
 	used := promoted
-	used.AcceptedOverride = acceptName(one)
+	used.AcceptedOverride = acceptName(&promoted, one)
 	// The rewrap Job's own file (Phase 4a.1): status says it is writing
 	// that wrapping.
 	writing := promoted
@@ -269,23 +269,26 @@ func TestDecideRing(t *testing.T) {
 		{"retire", remoteCluster(), ptr(promoted), retired, true, "", 2, 1, "DataRingKeyRetired"},
 		{"rewrap: the same keys, the wrapping the rewrap Job wrote", remoteCluster(), ptr(writing), rewrapped, true, "", 2, 1, "DataRingRewrapped"},
 		{"the same keys, a wrapping no rewrap wrote", remoteCluster(), ptr(promoted), rewrapped, true, "WrappingChanged", 0, 0, ""},
-		{"the same keys, a wrapping no rewrap wrote, named", annotated(acceptName(rewrapped)), ptr(promoted), rewrapped, true, "WrappingChanged", 0, 0, ""},
+		{"the same keys, a wrapping no rewrap wrote, named", annotated(acceptName(&promoted, rewrapped)), ptr(promoted), rewrapped, true, "", 2, 1, "DataRingOverride"},
+		{"the same keys, a wrapping no rewrap wrote, named over another record", annotated(acceptName(&staged, rewrapped)), ptr(promoted), rewrapped, true, "WrappingChanged", 0, 0, ""},
 		{"the same keys, not the wrapping the rewrap writes", remoteCluster(), ptr(writing), elsewhere, true, "WrappingChanged", 0, 0, ""},
 		{"revert to before the rotation", remoteCluster(), ptr(promoted), one, true, "RingChanged", 0, 0, ""},
 		{"revert to before the retire", remoteCluster(), ptr(retired), promoted, true, "RingChanged", 0, 0, ""},
 		{"revert, the fingerprint alone named", annotated(one.Fingerprint), ptr(promoted), one, true, "RingChanged", 0, 0, ""},
-		{"revert, named exactly", annotated(acceptName(one)), ptr(promoted), one, true, "", 1, 0, "DataRingOverride"},
-		{"revert, named by an override used already", annotated(acceptName(one)), ptr(used), one, true, "RingChanged", 0, 0, ""},
+		{"revert, named exactly", annotated(acceptName(&promoted, one)), ptr(promoted), one, true, "", 1, 0, "DataRingOverride"},
+		{"revert, named for the same move from another record", annotated(acceptName(&staged, one)), ptr(promoted), one, true, "RingChanged", 0, 0, ""},
+		{"revert, named by an override used already", annotated(acceptName(&promoted, one)), ptr(used), one, true, "RingChanged", 0, 0, ""},
+		{"revert, named again after an override was used", annotated(acceptName(&used, one)), ptr(used), one, true, "", 1, 0, "DataRingOverride"},
 		{"another ring", remoteCluster(), ptr(one), other, true, "RingChanged", 0, 0, ""},
-		{"another ring, named", annotated(acceptName(other)), ptr(one), other, true, "", 1, 0, "DataRingOverride"},
+		{"another ring, named", annotated(acceptName(&one, other)), ptr(one), other, true, "", 1, 0, "DataRingOverride"},
 		{"no record after the start", remoteCluster(), nil, one, true, "RingUnknown", 0, 0, ""},
-		{"no record after the start, named", annotated(acceptName(one)), nil, one, true, "", 1, 0, "DataRingOverride"},
+		{"no record after the start, named", annotated(acceptName(nil, one)), nil, one, true, "", 1, 0, "DataRingOverride"},
 		{"a legacy record with no key list", remoteCluster(), legacy, one, true, "RingUnknown", 0, 0, ""},
 		{"a record whose keys do not read", remoteCluster(), &badKeys, promoted, true, "RingUnknown", 0, 0, ""},
 		{"wrapped to the lab ring", remoteCluster(), ptr(one), lab, true, "RingChanged", 0, 0, ""},
-		{"wrapped to the lab ring, named", annotated(acceptName(lab)), ptr(one), lab, true, "RingChanged", 0, 0, ""},
+		{"wrapped to the lab ring, named", annotated(acceptName(&one, lab)), ptr(one), lab, true, "RingChanged", 0, 0, ""},
 		{"the lab ring to wrapped", remoteCluster(), ptr(lab), one, true, "RingChanged", 0, 0, ""},
-		{"the lab ring to wrapped, named", annotated(acceptName(one)), ptr(lab), one, true, "", 1, 0, "DataRingOverride"},
+		{"the lab ring to wrapped, named", annotated(acceptName(&lab, one)), ptr(lab), one, true, "", 1, 0, "DataRingOverride"},
 	} {
 		next, events, f := decideRing(tc.c, tc.rec, tc.cur, tc.started)
 		if tc.reason != "" {
@@ -312,23 +315,39 @@ func TestDecideRing(t *testing.T) {
 	if next.Fingerprint != one.Fingerprint || len(next.Keys) != 2 || next.Keys[0].State != "retired" {
 		t.Fatalf("a retire by leaving key 0 out: %+v", next)
 	}
-	// An override is recorded once used, kept while its annotation stays,
-	// and forgotten once it goes.
-	next, _, _ = decideRing(annotated(acceptName(one)), ptr(promoted), one, true)
-	if next.AcceptedOverride != acceptName(one) {
+	// An override is recorded once used, and kept with or without its
+	// annotation (#1966 review R3-P3-1): it is what makes every later
+	// value differ from it.
+	v := acceptName(&promoted, one)
+	next, _, _ = decideRing(annotated(v), ptr(promoted), one, true)
+	if next.AcceptedOverride != v {
 		t.Fatalf("override not recorded: %+v", next)
 	}
-	if next, _, _ = decideRing(annotated(acceptName(one)), &next, one, true); next.AcceptedOverride != acceptName(one) {
-		t.Fatalf("override dropped while its annotation stays: %+v", next)
+	if next, _, _ = decideRing(remoteCluster(), &next, one, true); next.AcceptedOverride != v {
+		t.Fatalf("override dropped with its annotation: %+v", next)
 	}
-	if next, _, _ = decideRing(remoteCluster(), &next, one, true); next.AcceptedOverride != "" {
-		t.Fatalf("override kept with no annotation: %+v", next)
+	// Back at promoted by a later step, the used value still lets nothing
+	// in, and the next value differs from it.
+	back := promoted
+	back.AcceptedOverride = v
+	if _, _, f := decideRing(annotated(v), &back, one, true); f == nil || f.reason != "RingChanged" {
+		t.Fatalf("a used value, back at the state it moved from: %v", f)
 	}
-	// The refusal says what to set, and that a used value is used.
-	_, _, f := decideRing(annotated(acceptName(one)), ptr(used), one, true)
-	if f == nil || !strings.Contains(f.why, AnnotationAcceptDataRing+`: "`+acceptName(one)+`"`) || !strings.Contains(f.why, "used once already") ||
+	if acceptName(&back, one) == v || acceptName(&staged, one) == v || acceptName(nil, one) == v {
+		t.Fatal("two moves share one value")
+	}
+	// The refusal says what to set.
+	_, _, f := decideRing(annotated(v), ptr(used), one, true)
+	if f == nil || !strings.Contains(f.why, AnnotationAcceptDataRing+`: "`+acceptName(&used, one)+`"`) ||
 		!strings.Contains(f.why, "goes back from key 1 to key 0") {
 		t.Fatalf("refusal = %v", f)
+	}
+	// WrappingChanged names its ways out, and not rewrapGeneration as one
+	// (#1966 review R3-P3-6): a rewrap rewraps the nodes' file, not this.
+	_, _, f = decideRing(remoteCluster(), ptr(promoted), rewrapped, true)
+	if f == nil || !strings.Contains(f.why, "Put back the file the operator wrote") || !strings.Contains(f.why, "Vault transit rotate") ||
+		!strings.Contains(f.why, AnnotationAcceptDataRing+`: "`+acceptName(&promoted, rewrapped)+`"`) || strings.Contains(f.why, "or raise rewrapGeneration") {
+		t.Fatalf("WrappingChanged = %v", f)
 	}
 	if _, _, f := decideRing(remoteCluster(), &v1.DataRingStatus{Kind: ringInsecure}, one, true); f == nil || !strings.Contains(f.why, "lab's plain data ring (fingerprint not recorded)") {
 		t.Fatalf("message = %v", f)
