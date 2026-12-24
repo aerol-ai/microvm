@@ -58,6 +58,9 @@ func TestIdentityMaxStaleByMode(t *testing.T) {
 			}
 			if tc.remote {
 				t.Setenv("SB_CLUSTER_ORCHESTRATOR", "remote")
+				// Remote mode needs a wrapped data ring; this test is about
+				// the token limit, so it takes the lab opt-out.
+				t.Setenv("SB_CLUSTER_INSECURE_CREDENTIALS", "true")
 				if tc.role == NodeRoleIngress {
 					t.Setenv("SB_CLUSTER_ORCHESTRATOR_FILE", writeOrchestratorFile(t, `{"endpoints":["link.cell-1.example:443"]}`))
 				}

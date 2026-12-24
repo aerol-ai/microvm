@@ -11,6 +11,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 	"github.com/aerol-ai/microvm/pkg/api/clusterroute"
+	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -31,7 +32,13 @@ func (h *handlers) clusterGetNode(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	detail, err := detailer.NodeDetail(r.Context(), id, parsePositiveIntQuery(r, "sandboxes"))
+	limit := parsePositiveIntQuery(r, "sandboxes")
+	if access, _ := controlplane.AccessFromContext(r.Context()); access.Enrollment() {
+		// The enrollment credential reads a node's state, never the IDs of
+		// the sandboxes on it: the remote operator does not ask for them.
+		limit = 0
+	}
+	detail, err := detailer.NodeDetail(r.Context(), id, limit)
 	if err != nil {
 		writeNodeError(w, err)
 		return

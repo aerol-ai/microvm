@@ -154,8 +154,8 @@ func (s *Service) apiTokenRecordFor(ctx context.Context, req models.CreateAPITok
 		return identity.TokenRecord{}, ErrAPITokenOperatorSuccessorOnly
 	}
 	role := controlplane.Role(strings.TrimSpace(req.Role))
-	if !role.Valid() {
-		return identity.TokenRecord{}, fmt.Errorf("%w: role must be viewer, runner, auditor or admin", ErrAPITokenInvalid)
+	if !role.ValidTokenRole() {
+		return identity.TokenRecord{}, fmt.Errorf("%w: role must be viewer, runner, auditor, admin or enrollment", ErrAPITokenInvalid)
 	}
 	team := strings.TrimSpace(req.Team)
 	switch {
@@ -417,7 +417,7 @@ func (s *Service) runAPITokenGauge(ctx context.Context, counter apiTokenCounter,
 // setAPITokenGauge publishes every role, zeros included, so a role whose
 // last token was revoked reads 0 rather than its stale count.
 func setAPITokenGauge(counts map[controlplane.Role]int) {
-	for _, role := range []controlplane.Role{controlplane.RoleViewer, controlplane.RoleRunner, controlplane.RoleAuditor, controlplane.RoleAdmin} {
+	for _, role := range []controlplane.Role{controlplane.RoleViewer, controlplane.RoleRunner, controlplane.RoleAuditor, controlplane.RoleAdmin, controlplane.RoleEnrollment} {
 		v := new(expvar.Int)
 		v.Set(int64(counts[role]))
 		apiTokensByRole.Set(string(role), v)

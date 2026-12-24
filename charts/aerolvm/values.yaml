@@ -820,11 +820,57 @@ cluster:
       # change reaches running gateways without a restart.
       endpoints: []
       # A Secret in this namespace whose key "token" is this install's
-      # enrollment credential on the orchestrator. Make it first.
+      # enrollment credential on the orchestrator. Make it first: an API
+      # token made on the orchestrator with role enrollment and team '*'
+      # (aerolvm token create --role enrollment). It may only make worker
+      # and gateway join tokens, read the members and the rollout, and run
+      # node steps on this install's own nodes.
       enrollmentSecret: ""
       # A Secret in this namespace whose key "ca.crt" is the CA bundle the
       # operator trusts apiURL by. Empty: the system roots.
       caBundleSecret: ""
+      # The data plane's own key ring. It seals what the gateways and
+      # workers keep (sandbox env, registry and mount credentials, cluster
+      # secrets, sandbox tokens). The orchestrator never holds it, and a
+      # remote join sends none, so it is required. Make the Secrets first.
+      # The nodes never read them directly: the operator copies them into
+      # Secrets of its own, and only while the ring is the one the cell
+      # started with (status.dataRing on the AerolCluster), at the state
+      # it recorded or a later one: a key rotation and a rewrap go
+      # through, and a copy from before one (a GitOps revert) is refused.
+      # To give a started cell a refused ring on purpose, see the
+      # annotation aerolvm.io/accept-data-ring in docs/kubernetes/values.
+      dataRing:
+        # A Secret in this namespace whose key "wrapped" is the ring,
+        # wrapped by your key store: run `sandboxd key wrap --generate
+        # --seed` once, with the settings below.
+        wrappedKeySecret: ""
+        # A Secret in this namespace whose keys are the key store's
+        # settings, given to the gateways and workers as environment:
+        # SB_SECRET_PROVIDER (the same as provider below) and its own
+        # SB_SECRET_* settings, such as SB_SECRET_AWS_KMS_KEY_ID or
+        # SB_SECRET_VAULT_ADDR and SB_SECRET_VAULT_KEY_NAME, and AWS_*
+        # settings such as AWS_REGION. Settings only: a credential there
+        # (VAULT_TOKEN, AWS_SECRET_ACCESS_KEY, ...) is refused. AWS
+        # credentials come from the nodes' service account (IRSA), and
+        # only the gateways' and workers' identity may decrypt with the key.
+        keyStoreSecret: ""
+        # The key store that wraps the ring: awskms or vault. pkcs11 is
+        # not supported here yet (the vendor's PKCS#11 module would have to
+        # be in the sandboxd image).
+        provider: awskms
+        # For provider vault: a Secret in this namespace whose key "token"
+        # is the Vault token. Only the setup container mounts it, and
+        # writes it owner-only to the file sandboxd reads; sandboxd's own
+        # container never mounts it. Setup copies it at each pod start, so
+        # use a token that outlives the pods. Empty: SB_SECRET_VAULT_ADDR
+        # points at a Vault Agent proxy that adds the token itself.
+        vaultTokenSecret: ""
+      # A lab on one machine only, in place of dataRing: the operator makes
+      # a plain ring with no key store, and the nodes start with
+      # SB_CLUSTER_INSECURE_CREDENTIALS=true. The ring reaches sandboxd as
+      # a file, never as environment.
+      insecureDataRing: false
     # This install runs only the orchestrator, for gateways and workers in
     # another cluster: no gateways or worker pools are made, whatever
     # gateways and workerPools say. Its servers listen for links on 7443,
@@ -838,6 +884,12 @@ cluster:
       linkService:
         type: LoadBalancer
         annotations: {}
+      # The servers hold only the control ring, never a customer's data
+      # ring, and refuse to start with anything that would give them one.
+      # true keeps one shared key ring on them instead: a lab only. Each
+      # server warns at start and shows key_ring "insecure-shared" on
+      # /health.
+      insecureSharedRing: false
   # The Kubernetes agent-sandbox API (C17; docs: Kubernetes API): the
   # gateways serve agents.x-k8s.io/v1beta1 Sandbox, so `kubectl get
   # sandboxes` and agent-sandbox clients work against AerolVM. Namespace N

@@ -87,11 +87,23 @@ func TestControlOnlyCellRefusesAFlatJoin(t *testing.T) {
 	if JoinErrorStatus(ErrJoinFlatOnControlOnly) != http.StatusForbidden || JoinReason(ErrJoinFlatOnControlOnly) != "remote_only" {
 		t.Fatalf("status %d, reason %q", JoinErrorStatus(ErrJoinFlatOnControlOnly), JoinReason(ErrJoinFlatOnControlOnly))
 	}
-	// A cell that serves sandbox routes still takes a flat join (dial-back
-	// as before).
+	// An orchestrator node that still serves sandbox routes (the lab's
+	// shared-ring opt-out) refuses a flat join too: the link listener alone
+	// makes it one (Phase 4a review P1-1).
 	c.cfg.ClusterNoSandboxRoutes = false
+	if _, _, err := c.joinReach(context.Background(), JoinRoleWorker, false, nil, netip.MustParseAddr("203.0.113.9")); !errors.Is(err, ErrJoinFlatOnControlOnly) {
+		t.Fatalf("a flat join on a link node that serves sandbox routes = %v", err)
+	}
+	c.link = nil
+	c.cfg.ClusterLinkListenAddr = "127.0.0.1:7443"
+	if _, _, err := c.joinReach(context.Background(), JoinRoleIngress, false, nil, netip.MustParseAddr("203.0.113.9")); !errors.Is(err, ErrJoinFlatOnControlOnly) {
+		t.Fatalf("a flat join on a node with a link listener = %v", err)
+	}
+	// A normal cell (no link, routes on) still takes a flat join (dial-back
+	// as before).
+	c.cfg.ClusterLinkListenAddr = ""
 	if _, _, err := c.joinReach(context.Background(), JoinRoleWorker, false, nil, netip.MustParseAddr("203.0.113.9")); errors.Is(err, ErrJoinFlatOnControlOnly) {
-		t.Fatal("a flat join refused on a cell that serves sandbox routes")
+		t.Fatal("a flat join refused on a normal cell")
 	}
 }
 

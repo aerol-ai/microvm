@@ -1711,7 +1711,12 @@ type HealthStatus struct {
 	// link never changes Status, so liveness passes through a cut
 	// (plans/managed-sandbox-plane.md §5.5).
 	ClusterLink *ClusterLinkStatus `json:"cluster_link,omitempty"`
-	Version     string             `json:"version"`
+	// KeyRing is "insecure-shared" on an orchestrator node that listens
+	// for links but keeps one shared key ring on the lab opt-out
+	// (SB_CLUSTER_INSECURE_SHARED_RING), so it could open the data plane's
+	// sealed data; otherwise empty (plans/managed-sandbox-plane.md 4a).
+	KeyRing string `json:"key_ring,omitempty"`
+	Version string `json:"version"`
 }
 
 // ClusterLinkStatus is HealthStatus.ClusterLink. /health needs no token,
@@ -1812,7 +1817,8 @@ type ErrorResponse struct {
 // (plans/identity-and-access.md §5.2). It only ever describes the caller.
 type WhoAmI struct {
 	Principal WhoAmIPrincipal `json:"principal"`
-	// Role is viewer, runner, auditor or admin.
+	// Role is viewer, runner, auditor, admin, or enrollment (a remote
+	// cell's enrollment credential).
 	Role string `json:"role"`
 	// Team is "*" for a caller that acts on every team, the team name for a
 	// team-bound credential, and absent for a managed account.

@@ -398,6 +398,11 @@ type AerolClusterStatus struct {
 	// of it is left.
 	// +optional
 	PoolDecommission []PoolDecommission `json:"poolDecommission,omitempty"`
+	// DataRing is the data ring a remote cell's gateways and workers
+	// hold, recorded before the first of them gets it. Once the cell has
+	// started, the operator gives the nodes no other ring.
+	// +optional
+	DataRing *DataRingStatus `json:"dataRing,omitempty"`
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }

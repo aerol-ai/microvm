@@ -490,6 +490,12 @@ func (s *Service) resealIdentityKeys(ctx context.Context, count func(uint32, boo
 		// Servers keep the keys once they sign (server_signing.go).
 		return nil
 	}
+	ring := s.sharedRing()
+	if ring == nil {
+		// Neither side of a split cell seals keys with its ring
+		// (newIdentityKeyRecord), so its ring rotation has none to move.
+		return nil
+	}
 	backend := s.identityBackend()
 	set, err := backend.ReadIdentityKeys(ctx)
 	if err != nil {
@@ -512,7 +518,7 @@ func (s *Service) resealIdentityKeys(ctx context.Context, count func(uint32, boo
 			// Sealed with the servers' own key, not the ring.
 			continue
 		}
-		out, from, changed, err := s.cipher.Reseal(k.SealedPrivate, cloudidentity.SealAAD(k.ID))
+		out, from, changed, err := ring.Reseal(k.SealedPrivate, cloudidentity.SealAAD(k.ID))
 		switch {
 		case errors.Is(err, secrets.ErrKeyRevoked):
 			return err

@@ -212,10 +212,10 @@ func keyRotate(ctx context.Context, cfg config.Config, step string, retireID uin
 			}
 			fmt.Fprintf(out, `staged: key %d (decrypt only) in %s
 next:
-  1. copy %s to every node%s
-  2. wait until aerolvm_server_key_ring{key="%d",key2="decrypt"} shows on every member (within SB_SECRET_PROVIDER_RECHECK_INTERVAL)
+  1. copy %s to %s%s
+  2. wait until aerolvm_server_key_ring{key="%d",key2="decrypt"} shows on each of them (within SB_SECRET_PROVIDER_RECHECK_INTERVAL)
   3. sandboxd key rotate --promote, and copy the file again
-`, e.ID, r.path, r.path, plaintextNote(cfg), e.ID)
+`, e.ID, r.path, r.path, ringNodes(cfg), plaintextNote(cfg), e.ID)
 		case "promote":
 			next, from, to, err := secrets.PromoteRingKey(r.entries)
 			if err != nil {
@@ -226,11 +226,11 @@ next:
 			}
 			fmt.Fprintf(out, `promoted: key %d is current, key %d is decrypt only, in %s
 next:
-  1. copy %s to every node%s; each node seals new data with key %d after its next re-read and reseals its rows
-  2. wait until aerolvm_server_key_rows{key="%d"} is 0 and aerolvm_server_key_ring{key="%d",key2="current"} shows on every member,
+  1. copy %s to %s%s; each node seals new data with key %d after its next re-read and reseals its rows
+  2. wait until aerolvm_server_key_rows{key="%d"} is 0 and aerolvm_server_key_ring{key="%d",key2="current"} shows on each of them,
      and until SB_SANDBOX_TOKEN_MAX_TTL (default 24h) has passed: sandbox tokens signed with key %d stop working when it is retired
   3. sandboxd key rotate --retire %d, and copy the file again
-`, to, from, r.path, r.path, plaintextNote(cfg), to, from, to, from, from)
+`, to, from, r.path, r.path, ringNodes(cfg), plaintextNote(cfg), to, from, to, from, from)
 		case "retire":
 			next, err := secrets.RetireRingKey(r.entries, retireID)
 			if err != nil {
@@ -239,9 +239,9 @@ next:
 			if err := r.save(ctx, next); err != nil {
 				return err
 			}
-			fmt.Fprintf(out, "retired: key %d is gone from %s\nnext: copy %s to every node%s\n", retireID, r.path, r.path, plaintextNote(cfg))
+			fmt.Fprintf(out, "retired: key %d is gone from %s\nnext: copy %s to %s%s\n", retireID, r.path, r.path, ringNodes(cfg), plaintextNote(cfg))
 			if retireID == 0 && cfg.CredentialKeyCustody != secrets.CustodyWrapped {
-				fmt.Fprintf(out, "then remove the retired key itself: SB_CREDENTIAL_ENCRYPTION_KEY from the env files and the key file %s, on every node\n", cfg.CredentialEncryptionKeyPath)
+				fmt.Fprintf(out, "then remove the retired key itself: SB_CREDENTIAL_ENCRYPTION_KEY from the env files and the key file %s, on %s\n", cfg.CredentialEncryptionKeyPath, ringNodes(cfg))
 			}
 		default:
 			return fmt.Errorf("unknown rotation step %q", step)
@@ -254,10 +254,33 @@ next:
 // cred bundle from cluster-init holds the key as it was then.
 func plaintextNote(cfg config.Config) string {
 	join := ", and into the cred bundle future joiners use"
+	switch cfg.KeyRing() {
+	case config.KeyRingData:
+		// A remote join never carries the data ring: each new gateway or
+		// worker gets the file the way the first one did.
+		join = ", and to every gateway or worker that joins later"
+	case config.KeyRingControl:
+		join = ", and into the cred bundle future servers use"
+	}
 	if cfg.CredentialKeyCustody == secrets.CustodyWrapped {
 		return " (it is ciphertext)" + join
 	}
 	return " (it holds the keys in plaintext: copy it like the key file, over a secure channel, mode 0600)" + join
+}
+
+// ringNodes names the nodes that hold the ring this node holds (Phase 4a
+// review P3-5): in a split cell the data ring is on the data plane's
+// gateways and workers only, the control ring on the orchestrator's
+// servers only. Copying either to the other side is what the split is
+// there to stop.
+func ringNodes(cfg config.Config) string {
+	switch cfg.KeyRing() {
+	case config.KeyRingData:
+		return "every gateway and worker of this data plane (the data ring; never to the orchestrator, which does not hold it)"
+	case config.KeyRingControl:
+		return "every orchestrator server (the control ring; never to a gateway or worker, which holds its own data ring)"
+	}
+	return "every node"
 }
 
 // ringLines describes a ring for `sandboxd key status`.

@@ -88,6 +88,33 @@ func TestKeyRotateWrapped(t *testing.T) {
 	}
 }
 
+// TestRotateTextNamesTheRingsNodes: the rotation steps say where the file
+// goes by the ring this node holds (Phase 4a review P3-5). In a split cell
+// a data ring goes to the data plane only and a control ring to the
+// orchestrator's servers only; the text never says "every node" there.
+func TestRotateTextNamesTheRingsNodes(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		cfg        config.Config
+		nodes, not string
+		join       string
+	}{
+		{"single node", config.Config{}, "every node", "orchestrator", "cred bundle future joiners use"},
+		{"flat cluster", config.Config{EnableCluster: true}, "every node", "orchestrator", "cred bundle future joiners use"},
+		{"remote gateway or worker", config.Config{EnableCluster: true, ClusterOrchestratorRemote: true, CredentialKeyCustody: secrets.CustodyWrapped},
+			"every gateway and worker of this data plane", "every node", "every gateway or worker that joins later"},
+		{"orchestrator server", config.Config{EnableCluster: true, ClusterLinkListenAddr: "0.0.0.0:7443"},
+			"every orchestrator server", "every node", "cred bundle future servers use"},
+		{"orchestrator server on the lab's shared ring", config.Config{EnableCluster: true, ClusterLinkListenAddr: "0.0.0.0:7443", ClusterInsecureSharedRing: true},
+			"every node", "orchestrator", "cred bundle future joiners use"},
+	} {
+		got := ringNodes(tc.cfg) + plaintextNote(tc.cfg)
+		if !strings.HasPrefix(got, tc.nodes) || strings.Contains(ringNodes(tc.cfg), tc.not) || !strings.Contains(got, tc.join) {
+			t.Errorf("%s: %q", tc.name, got)
+		}
+	}
+}
+
 // TestKeyRotateFileCustody: with custody=file the ring file is written
 // next to the key file and the retire of key 0 says to remove the key.
 func TestKeyRotateFileCustody(t *testing.T) {

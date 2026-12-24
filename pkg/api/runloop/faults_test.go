@@ -176,13 +176,37 @@ func TestSnapshotListPagingAndUpdateFields(t *testing.T) {
 	expectStatus(t, env.do(t, http.MethodPost, "/disk_snapshots/"+page.Snapshots[0].ID, `{`, nil), http.StatusBadRequest)
 }
 
+// clientLeavesAtTheRuntime is a request context the client drops once the
+// create or snapshot reaches the fake runtime's block: the handler has done
+// its own store reads by then and can only be waiting. These tests used a
+// 30 ms deadline, which on a busy host could expire during those reads, so
+// the handler wrote the read's error ("context deadline exceeded"). The
+// 10 s timer only keeps a request that never reaches the runtime from
+// hanging the test; it fails the test when it fires.
+func clientLeavesAtTheRuntime(t *testing.T, env *testEnv) (context.Context, context.CancelFunc) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	env.runtime.setOnBlock(cancel)
+	safety := time.AfterFunc(10*time.Second, cancel)
+	return ctx, func() {
+		if !safety.Stop() {
+			t.Errorf("the request never reached the runtime's block")
+		}
+		env.runtime.setOnBlock(nil)
+		cancel()
+	}
+}
+
 func TestSnapshotRequestCancelled(t *testing.T) {
 	env := newTestEnv(t)
 	devbox := env.mustCreate(t, "")
-	env.runtime.blockSnapshot = make(chan struct{})
-	defer close(env.runtime.blockSnapshot)
 	for _, action := range []string{"snapshot_disk", "snapshot_disk_async"} {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		// Snapshots hold one service-wide lock, so each action gets its own
+		// block, released after the client leaves: the next action's
+		// snapshot then reaches the runtime too.
+		block := make(chan struct{})
+		env.runtime.setBlockSnapshot(block)
+		ctx, cancel := clientLeavesAtTheRuntime(t, env)
 		req := httptest.NewRequest(http.MethodPost, devboxesPath+"/"+devbox.ID+"/"+action, strings.NewReader(`{}`)).WithContext(ctx)
 		rr := httptest.NewRecorder()
 		old := snapshotHold
@@ -190,6 +214,7 @@ func TestSnapshotRequestCancelled(t *testing.T) {
 		env.handler.ServeHTTP(rr, req)
 		snapshotHold = old
 		cancel()
+		close(block)
 		if rr.Body.Len() != 0 {
 			t.Fatalf("%s wrote after the client left: %s", action, rr.Body.String())
 		}
@@ -200,7 +225,7 @@ func TestSnapshotRequestCancelled(t *testing.T) {
 func TestCreateRequestCancelledKeepsCreating(t *testing.T) {
 	env := newTestEnv(t)
 	env.runtime.blockCreate = make(chan struct{})
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	ctx, cancel := clientLeavesAtTheRuntime(t, env)
 	defer cancel()
 	req := httptest.NewRequest(http.MethodPost, devboxesPath, strings.NewReader(`{}`)).WithContext(ctx)
 	req.Header.Set("X-Request-Id", "gone")

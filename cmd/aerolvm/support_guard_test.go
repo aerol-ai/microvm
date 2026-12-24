@@ -157,7 +157,8 @@ var supportEventEmitters = map[string]int{"Event": 2, "Eventf": 2, "AnnotatedEve
 // and of each wrapper that passes one of its parameters on as the reason
 // (r.event, prepareEvent, setState), resolved to the constants it can be.
 // A name of the API package (apiDir) resolves there; a local variable
-// resolves to every value the function assigns it. calls counts the calls
+// resolves to every value the function assigns it; a field (e.reason)
+// resolves as fieldValues says. calls counts the calls
 // whose reason resolved. A reason it cannot resolve is a problem.
 func operatorEventReasons(controllerDir, apiDir string) (calls int, reasons, problems []string, err error) {
 	ctl, err := parseGoDir(controllerDir)
@@ -264,11 +265,16 @@ func operatorEventReasons(controllerDir, apiDir string) (calls int, reasons, pro
 			if id, ok := arg.(*ast.Ident); ok && isWrapper && slices.Index(ps, id.Name) == wi {
 				return true // the wrapper's own pass-through; its callers are read
 			}
-			var values []ast.Expr
-			if id, ok := arg.(*ast.Ident); ok && ctl.named[id.Name] == nil {
-				values = localValues(fd.Body, id.Name)
-			} else {
-				values = []ast.Expr{arg}
+			values := []ast.Expr{arg}
+			switch a := arg.(type) {
+			case *ast.Ident:
+				if ctl.named[a.Name] == nil {
+					values = localValues(fd.Body, a.Name)
+				}
+			case *ast.SelectorExpr:
+				if x, ok := a.X.(*ast.Ident); ok && !apiNames[x.Name] {
+					values = ctl.fieldValues(fd.Body, x.Name, a.Sel.Name)
+				}
 			}
 			var got []string
 			for _, v := range values {
@@ -313,6 +319,105 @@ func localValues(body *ast.BlockStmt, name string) []ast.Expr {
 		}
 		return true
 	})
+	return out
+}
+
+// fieldValues is every value the package's composite literals give field f
+// of x's struct type, where x is a variable of body. The data ring's
+// events are built as values and raised after the status write, so their
+// reasons reach the event call as a field. There is no type checker here:
+// x's type is the one struct type that has every field body reads from x.
+// No such type, more than one, or a literal that leaves f out is nil (a
+// problem), never a guess.
+func (d *goDir) fieldValues(body *ast.BlockStmt, x, f string) []ast.Expr {
+	read := map[string]bool{}
+	ast.Inspect(body, func(n ast.Node) bool {
+		if s, ok := n.(*ast.SelectorExpr); ok {
+			if id, ok := s.X.(*ast.Ident); ok && id.Name == x {
+				read[s.Sel.Name] = true
+			}
+		}
+		return true
+	})
+	typ, index, found := "", 0, 0
+	for _, file := range d.files {
+		ast.Inspect(file, func(n ast.Node) bool {
+			ts, ok := n.(*ast.TypeSpec)
+			if !ok {
+				return true
+			}
+			st, ok := ts.Type.(*ast.StructType)
+			if !ok {
+				return true
+			}
+			var names []string
+			for _, field := range st.Fields.List {
+				for _, name := range field.Names {
+					names = append(names, name.Name)
+				}
+			}
+			for name := range read {
+				if !slices.Contains(names, name) {
+					return true
+				}
+			}
+			typ, index, found = ts.Name.Name, slices.Index(names, f), found+1
+			return true
+		})
+	}
+	if found != 1 {
+		return nil
+	}
+	isT := func(e ast.Expr) bool {
+		if s, ok := e.(*ast.StarExpr); ok {
+			e = s.X
+		}
+		id, ok := e.(*ast.Ident)
+		return ok && id.Name == typ
+	}
+	var out []ast.Expr
+	whole := true
+	take := func(cl *ast.CompositeLit) {
+		for i, el := range cl.Elts {
+			if kv, ok := el.(*ast.KeyValueExpr); ok {
+				if k, ok := kv.Key.(*ast.Ident); ok && k.Name == f {
+					out = append(out, kv.Value)
+					return
+				}
+			} else if i == index {
+				out = append(out, el)
+				return
+			}
+		}
+		whole = false
+	}
+	for _, file := range d.files {
+		ast.Inspect(file, func(n ast.Node) bool {
+			cl, ok := n.(*ast.CompositeLit)
+			if !ok {
+				return true
+			}
+			switch t := cl.Type.(type) {
+			case *ast.Ident:
+				if isT(t) {
+					take(cl)
+				}
+			case *ast.ArrayType:
+				// []T{{...}}: the elements leave the type out.
+				if isT(t.Elt) {
+					for _, el := range cl.Elts {
+						if inner, ok := el.(*ast.CompositeLit); ok && inner.Type == nil {
+							take(inner)
+						}
+					}
+				}
+			}
+			return true
+		})
+	}
+	if !whole {
+		return nil
+	}
 	return out
 }
 
@@ -432,6 +537,24 @@ func (r *R) run(c *C, n any) {
 	r.event(c, "Normal", reasonFor(c), "m")
 	r.Recorder.Event(c, "Normal")
 }
+type quiet struct{ reason, level string }
+type note struct{ typ, reason, msg string }
+type refusal struct{ reason, why string }
+func notes() []note {
+	out := []note{{"Normal", "Queued", "m"}}
+	return append(out, note{typ: "Warning", reason: "QueuedLate", msg: "m"}, note{"Normal", "QueuedThird", "m"})
+}
+func (r *R) say(c *C) {
+	for _, e := range notes() {
+		r.event(c, e.typ, e.reason, e.msg)
+	}
+	f := &refusal{"RefusedAsEvent", "w"}
+	r.event(c, "Warning", f.reason, f.why)
+	var g *refusal
+	r.event(c, "Warning", g.reason, "m")
+	q, loud := quiet{level: "x"}, quiet{"Loud", "y"}
+	r.event(c, "Normal", q.reason, q.level+loud.level)
+}
 `)
 	write(filepath.Join(clusterDir, "link.go"), `package cluster
 import "expvar"
@@ -454,13 +577,24 @@ var d = expvar.NewFloat("aerolvm_cluster_link_sub_ratio")
 		t.Fatal(err)
 	}
 	slices.Sort(reasons)
-	want := []string{"Down", "Down", "MissedAnnotated", "MissedDeepCopy", "Missed-Dash", "RefusedTwice", "Up"}
+	want := []string{"Down", "Down", "MissedAnnotated", "MissedDeepCopy", "Missed-Dash", "Queued", "QueuedLate", "QueuedThird", "RefusedAsEvent", "RefusedTwice", "Up"}
 	slices.Sort(want)
-	if !slices.Equal(reasons, want) || calls != 6 {
-		t.Errorf("reasons = %v from %d calls; want %v from 6", reasons, calls, want)
+	if !slices.Equal(reasons, want) || calls != 8 {
+		t.Errorf("reasons = %v from %d calls; want %v from 8", reasons, calls, want)
 	}
-	if len(problems) != 2 || !strings.Contains(problems[0], "c.go:20:") || !strings.Contains(problems[1], "c.go:21:") {
-		t.Errorf("problems = %v; want the field (line 20) and the reasonFor call (line 21)", problems)
+	// Line 20: a field of a type the package does not declare. Line 21: a
+	// call. Line 38: g reads only reason, which three types have (the last
+	// one, refusal, would read). Line 40: one quiet literal leaves reason
+	// out (the other one would read).
+	wantProblems := []string{"c.go:20:", "c.go:21:", "c.go:38:", "c.go:40:"}
+	if len(problems) != len(wantProblems) {
+		t.Errorf("problems = %v; want lines 20, 21, 38 and 40", problems)
+	} else {
+		for i, w := range wantProblems {
+			if !strings.Contains(problems[i], w) {
+				t.Errorf("problem %d = %q; want %s", i, problems[i], w)
+			}
+		}
 	}
 	states, err := apiStates(apiDir)
 	if err != nil {

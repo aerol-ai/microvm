@@ -96,6 +96,7 @@ func TestRemoteFirstNodeNeedsNoPeers(t *testing.T) {
 	} {
 		t.Run(tc.role, func(t *testing.T) {
 			setJoinClusterEnv(t, tc.role)
+			setDataRingEnv(t)
 			t.Setenv("SB_CLUSTER_BOOTSTRAP", "false")
 			t.Setenv("SB_CLUSTER_ORCHESTRATOR", "remote")
 			t.Setenv("SB_BOOTSTRAP_PEERS", "")

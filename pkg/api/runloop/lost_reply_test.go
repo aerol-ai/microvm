@@ -144,11 +144,16 @@ func TestLostReplyWithFailedCleanupKeepsAWatcher(t *testing.T) {
 	devbox := env.mustCreate(t, "")
 	loseExecReply(env)
 	ref := execRef{session: plainSession(devbox.ID, "cleanup-failure")}
-	env.toolbox.failAlways("DELETE /process/session/"+ref.session, http.StatusServiceUnavailable)
+	deletes := "DELETE /process/session/" + ref.session
+	env.toolbox.failAlways(deletes, http.StatusServiceUnavailable)
 	if _, err := env.h.startExecution(context.Background(), devbox.ID, "echo done", "", "cleanup-failure"); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(50 * time.Millisecond)
+	// The watcher stores the outcome before its first delete, so two
+	// refused deletes mean the outcome is stored and cleanup has failed
+	// more than once. It used to sleep 50 ms and check: on a busy host the
+	// watcher had not stored the outcome yet.
+	waitFor(t, "two refused session deletes", func() bool { return env.toolbox.faultHitCount(deletes) >= 2 })
 	if !watcherAlive(env.h.execs, resultKey(devbox.ID, ref.id())) || env.toolbox.sessionCount() != 1 {
 		t.Fatal("a session whose cleanup keeps failing has no owner")
 	}

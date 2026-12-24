@@ -81,7 +81,11 @@ func (r Role) Grants(p Permission) bool { return rolePermissions[r][p] }
 // RequiresFleet reports whether r may only be bound to every team (FleetTeam).
 // auditor and admin see the whole fleet by definition (§5.3); a token or an
 // identity-file binding that names one team for them is invalid (T3, T6).
-func (r Role) RequiresFleet() bool { return r == RoleAuditor || r == RoleAdmin }
+// The enrollment credential acts on a cell's nodes, which belong to no
+// team, so it is bound to every team too.
+func (r Role) RequiresFleet() bool {
+	return r == RoleAuditor || r == RoleAdmin || r == RoleEnrollment
+}
 
 // RequiresFleet reports whether p is granted only through a binding to every
 // team, whatever the role. metrics.read is: the counters are fleet-wide.
@@ -122,6 +126,12 @@ func (a Access) Can(p Permission) bool {
 		// "authenticated" is refused, so a sandbox token never reaches
 		// whoami, /mcp or any route the edge's scope check might miss.
 		return p == PermSandboxExec && a.SandboxToken != nil
+	}
+	if a.Enrollment() {
+		// The enrollment credential holds no verb, "authenticated"
+		// included: each route it may call grants it by name
+		// (apihttp.Router.Enrollment). Deny by default.
+		return false
 	}
 	switch p {
 	case PermAuthenticated:
@@ -206,6 +216,11 @@ func HintPrincipal(kind PrincipalKind) bool {
 func DenyHint(a Access, p Permission) string {
 	if !HintPrincipal(a.Principal.Kind) {
 		return ""
+	}
+	if a.Enrollment() {
+		// No role is "the next one up" from enrollment: it is a different
+		// credential, not a weaker admin.
+		return enrollmentHint(p)
 	}
 	have := "role " + string(a.EffectiveRole()) + " on " + teamPhrase(a.Team())
 	if p == PermClusterInternal {
