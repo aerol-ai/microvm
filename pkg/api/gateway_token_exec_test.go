@@ -63,6 +63,7 @@ type execCell struct {
 	*cluster.Noop
 	mu      sync.Mutex
 	record  cluster.GatewayKeys
+	reads   int
 	gateway *service.Service
 	owner   string
 }
@@ -70,7 +71,14 @@ type execCell struct {
 func (c *execCell) FetchGatewayKeys(context.Context) (cluster.GatewayKeys, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.reads++
 	return c.record, nil
+}
+
+func (c *execCell) readCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.reads
 }
 
 func (c *execCell) FetchGatewayKeysFromGateways(context.Context) (cluster.GatewayKeys, error) {
@@ -165,17 +173,13 @@ func TestAddedKeyTokenCannotExec(t *testing.T) {
 			accept: map[string]controlplane.Access{"avm_runner": tokenAccess("payments", controlplane.RoleRunner)},
 		}))
 
-	rec, tok := issueToken(t, srv, "avm_runner", "sb-a", `{"expires_in":"10m"}`)
-	if rec.Code != http.StatusCreated || tokenKeyID(tok.Token) != strconv.FormatUint(uint64(signedkey.GatewayKeyIDBit|1), 10) {
-		t.Fatalf("mint through the gateway: %d %s", rec.Code, rec.Body.String())
-	}
-	if rr := do(t, srv, http.MethodPost, "/v1/sandboxes/sb-a/toolbox/process/execute", tok.Token, `{"command":"ls"}`, nil); rr.Code != http.StatusNoContent {
-		t.Fatalf("exec with the gateway's token: %d %s", rr.Code, rr.Body.String())
-	}
-
 	// The cell adds a key of its own: an entry signed by a root that is
 	// not the data ring's, at a higher generation, so it would win if
-	// anything took it.
+	// anything took it. It is added before the worker reads the cell's
+	// copy at all (a mint reads it too), so the forged exec below is the
+	// worker's first read and is refused for the entry's root, not only
+	// for an unknown key id (review F2: added after a read, the worker's
+	// 5 s wait between reads hid the entry).
 	_, added, _ := ed25519.GenerateKey(rand.Reader)
 	addedID := signedkey.GatewayKeyIDBit | 9
 	cellRoot, err := secrets.NewCipher("", filepath.Join(t.TempDir(), "cell-key"))
@@ -193,6 +197,7 @@ func TestAddedKeyTokenCannotExec(t *testing.T) {
 	cell.mu.Lock()
 	cell.record = cluster.GatewayKeys{Generation: gen + 1, Entries: append(append([][]byte(nil), entries...), entry)}
 	cell.mu.Unlock()
+	readsBefore := cell.readCount()
 
 	id, _ := sandboxtoken.NewTokenID()
 	now := time.Now()
@@ -204,12 +209,22 @@ func TestAddedKeyTokenCannotExec(t *testing.T) {
 	if rr := do(t, srv, http.MethodPost, "/v1/sandboxes/sb-a/toolbox/process/execute", forged, `{"command":"ls"}`, nil); rr.Code != http.StatusUnauthorized {
 		t.Fatalf("exec with the cell's key: %d %s", rr.Code, rr.Body.String())
 	}
-	if paths, _ := up.seen(); len(paths) != 1 {
-		t.Fatalf("toolboxd saw %v, want only the gateway token's call", paths)
+	if cell.readCount() == readsBefore {
+		t.Fatal("the worker refused the forged token without reading the cell's copy, which holds the added key")
 	}
-	// The gateway's token still runs.
+	if paths, _ := up.seen(); len(paths) != 0 {
+		t.Fatalf("toolboxd saw %v, want no call", paths)
+	}
+	// The gateways still sign, and their token runs.
+	rec, tok := issueToken(t, srv, "avm_runner", "sb-a", `{"expires_in":"10m"}`)
+	if rec.Code != http.StatusCreated || tokenKeyID(tok.Token) != strconv.FormatUint(uint64(signedkey.GatewayKeyIDBit|1), 10) {
+		t.Fatalf("mint through the gateway: %d %s", rec.Code, rec.Body.String())
+	}
 	if rr := do(t, srv, http.MethodPost, "/v1/sandboxes/sb-a/toolbox/process/execute", tok.Token, `{"command":"ls"}`, nil); rr.Code != http.StatusNoContent {
 		t.Fatalf("exec with the gateway's token after the add: %d %s", rr.Code, rr.Body.String())
+	}
+	if paths, _ := up.seen(); len(paths) != 1 {
+		t.Fatalf("toolboxd saw %v, want only the gateway token's call", paths)
 	}
 }
 
