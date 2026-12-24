@@ -4360,8 +4360,9 @@ func (s *Service) HasLocalSandbox(ctx context.Context, id string) bool {
 // forwarded call reaches it while the control cell cannot be reached
 // (cluster/cut_routing.go). held: a live row is here. servable: it may be
 // served with no word from the cell, because it lacks failover.policy=
-// recreate and so never moves on its own. A recreate sandbox may be moved
-// by the cell during the cut; it keeps the cut's 503. So does a row this
+// recreate, so the cell does not recreate it elsewhere. A recreate
+// sandbox may be moved by the cell during the cut; it keeps the cut's
+// 503. So does a row this
 // node released for a move (C9): only the cell knows whether the move
 // happened, and the sweep that drops a moved-away row needs the cell, so
 // the row stays here through the cut while the sandbox may run elsewhere.

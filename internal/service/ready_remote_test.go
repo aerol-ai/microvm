@@ -105,12 +105,26 @@ func TestServiceReadyRemote(t *testing.T) {
 				return remoteLinkCluster{link: cluster.CellLink{LastContact: now.Add(-20 * time.Second),
 					DownSince: now.Add(-20 * time.Second), LinkedPeers: 1}, linkOK: true, feedRunning: true, feedLoaded: true}
 			}},
-		{name: "gateway alone, past a set grace", role: config.NodeRoleIngress, grace: 3 * time.Second,
+		{name: "gateway alone, past a set grace above the floor", role: config.NodeRoleIngress, grace: 12 * time.Second,
+			build: func(now time.Time) remoteLinkCluster {
+				return remoteLinkCluster{link: cluster.CellLink{LastContact: now.Add(-13 * time.Second),
+					DownSince: now.Add(-13 * time.Second), LinkedPeers: 1}, linkOK: true, feedRunning: true, feedLoaded: true}
+			},
+			wantErr: "(more than 12s) while 1 other gateway(s) hold theirs"},
+		// P3-R3-4: a grace under CellLinkLoneGraceMin is raised to it for
+		// this rule. In a full cut a peer can still say "cl" about 9 s in,
+		// so 5 s in is no proof this gateway is alone.
+		{name: "gateway with a 1s grace, a peer still linked 5s in", role: config.NodeRoleIngress, grace: time.Second,
 			build: func(now time.Time) remoteLinkCluster {
 				return remoteLinkCluster{link: cluster.CellLink{LastContact: now.Add(-5 * time.Second),
 					DownSince: now.Add(-5 * time.Second), LinkedPeers: 1}, linkOK: true, feedRunning: true, feedLoaded: true}
+			}},
+		{name: "gateway with a 1s grace, alone past the floor", role: config.NodeRoleIngress, grace: time.Second,
+			build: func(now time.Time) remoteLinkCluster {
+				return remoteLinkCluster{link: cluster.CellLink{LastContact: now.Add(-11 * time.Second),
+					DownSince: now.Add(-11 * time.Second), LinkedPeers: 1}, linkOK: true, feedRunning: true, feedLoaded: true}
 			},
-			wantErr: "(more than 3s) while 1 other gateway(s) hold theirs"},
+			wantErr: "(more than 10s) while 1 other gateway(s) hold theirs"},
 		{name: "every gateway without its link", role: config.NodeRoleIngress,
 			build: func(now time.Time) remoteLinkCluster {
 				return remoteLinkCluster{link: cluster.CellLink{LastContact: now.Add(-time.Hour),

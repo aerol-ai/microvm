@@ -63,11 +63,20 @@ type CellLink struct {
 // grace while another live gateway gossips that it holds its link. Then
 // the cut is this gateway's alone, and it would answer 503 to calls its
 // peers can serve. When every gateway loses the link at once, each drops
-// "cl" within cellLinkEvery and a gossip round, before any grace ends, so
-// none of them is alone.
+// "cl" within CellLinkLoneGraceMin, so none of them is alone. The caller
+// passes a grace of at least that.
 func (l CellLink) LostAlone(grace time.Duration, now time.Time) bool {
 	return !l.Up && l.LinkedPeers > 0 && !l.DownSince.IsZero() && now.Sub(l.DownSince) > grace
 }
+
+// CellLinkLoneGraceMin is the shortest grace the lone-gateway rule may use
+// (service.Ready raises SB_READY_LEADER_GRACE to it for this rule only).
+// When every gateway loses the link at once, a peer still says "cl" until
+// yamux sees its session is dead (linkKeepAliveInterval + linkWriteTimeout,
+// about 6 s), its next cellLinkEvery refresh (2 s) and a gossip round. A
+// shorter grace would take gateways out of the load balancer in a full
+// cut, which part A's rule keeps them in.
+const CellLinkLoneGraceMin = 10 * time.Second
 
 // cellLinkDown is when this node first saw its link down; zero while up.
 type cellLinkDown struct {

@@ -113,20 +113,23 @@ func TestRoutingInACut(t *testing.T) {
 	worker := cluster.OwnerInfo{NodeID: "worker-a", APIURL: "http://worker-a", InternalURL: "https://10.0.0.7:7443", Epoch: 7}
 	retry := strconv.Itoa(cluster.OrchestratorUnreachableRetryAfterSeconds)
 	for _, tc := range []struct {
-		name       string
-		ownerHop   bool // a forward from the gateway, not a client call
-		hasRow     bool // the gateway's feed holds a servable row
-		rowTenant  string
-		caller     string
-		store      []cutRow
-		caughtUp   bool
-		wantStatus int
-		wantSentTo string
-		wantRanOn  string
-		wantCode   string
+		name      string
+		ownerHop  bool // a forward from the gateway, not a client call
+		hasRow    bool // the gateway's feed holds a servable row
+		rowTenant string
+		caller    string
+		store     []cutRow
+		caughtUp  bool
+		// lookupNames: this node's own lookup reaches the cell (only the
+		// gateway lost its link) and names this owner.
+		lookupNames *cluster.OwnerInfo
+		wantStatus  int
+		wantSentTo  string
+		wantRanOn   string
+		wantCode    string
 	}{
 		// The gateway (the edge).
-		{name: "gateway: a sandbox that never moves goes to its owner by the feed", hasRow: true,
+		{name: "gateway: a sandbox the cell does not recreate goes to its owner by the feed", hasRow: true,
 			wantStatus: http.StatusAccepted, wantSentTo: "worker-a"},
 		{name: "gateway: no feed row answers the cut", wantStatus: http.StatusServiceUnavailable,
 			wantCode: models.ErrorCodeOrchestratorUnreachable},
@@ -135,7 +138,7 @@ func TestRoutingInACut(t *testing.T) {
 		{name: "gateway: another tenant's sandbox answers as an unknown id", hasRow: true, rowTenant: "acct-b", caller: "acct-a",
 			wantStatus: http.StatusServiceUnavailable, wantCode: models.ErrorCodeOrchestratorUnreachable},
 		// The owner: a forward routed here by a feed row.
-		{name: "owner: its own sandbox that never moves is served", ownerHop: true, caughtUp: true,
+		{name: "owner: its own sandbox the cell does not recreate is served", ownerHop: true, caughtUp: true,
 			store: []cutRow{{id: "sb-cut"}}, wantStatus: http.StatusNoContent, wantRanOn: "sb-cut"},
 		{name: "owner: a row deleted just before the cut answers 404 from its store", ownerHop: true, caughtUp: true,
 			store: []cutRow{{id: "sb-other"}}, wantStatus: http.StatusNotFound},
@@ -153,11 +156,22 @@ func TestRoutingInACut(t *testing.T) {
 			wantCode: models.ErrorCodeOrchestratorUnreachable},
 		{name: "owner: not caught up and no row is no 404", ownerHop: true,
 			wantStatus: http.StatusServiceUnavailable},
+		// P3-R3-2: one gateway lost its link, and the cell moved the
+		// sandbox (a drain) through the other gateways. The old owner still
+		// holds a row, but its own lookup reaches the cell and names the
+		// new owner: the forward gets "not here", and nothing runs.
+		{name: "owner: a sandbox moved while only the gateway is cut gets not here", ownerHop: true, caughtUp: true,
+			store:       []cutRow{{id: "sb-cut"}},
+			lookupNames: &cluster.OwnerInfo{NodeID: "worker-b", APIURL: "http://worker-b", Epoch: 9},
+			wantStatus:  http.StatusMisdirectedRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stub := newCutStub()
 			stub.caughUp = tc.caughtUp || !tc.ownerHop
 			stub.hasRow, stub.owner = tc.hasRow, worker
+			if tc.lookupNames != nil {
+				stub.stubCluster.owner, stub.stubCluster.ownerErr = *tc.lookupNames, nil
+			}
 			stub.row = cluster.Placement{SandboxID: "sb-cut", OwnerNodeID: "worker-a", OwnerRef: tc.rowTenant}
 			svc := svcWithCutRows(t, stub, tc.store...)
 			var ranOn []string

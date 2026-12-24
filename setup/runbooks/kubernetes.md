@@ -1069,17 +1069,18 @@ of the same install still has one. So the cell is up and the path from
 the other gateways works; the fault is on this pod or its node.
 
 The gateway has already taken itself out of the load balancer: about 10
-seconds (`SB_READY_LEADER_GRACE`) after it lost the link while another
+seconds (`SB_READY_LEADER_GRACE`, never less than 10 s for this rule)
+after it lost the link while another
 gateway kept its link, its `GET /ready` started to fail. Gateways learn
-which of them hold the link over gossip. So clients now go to the other
-gateways, and this alert is about a pod that stays broken, not about
-clients that get errors. During an upgrade the pod can stay ready
-instead: when it runs an older build, or when every gateway that still
-has the link runs one (an older build does not report its link). Then
-the clients whose
-connections land on it get 503 `orchestrator_unreachable` on every call
-that needs the cell, while the same calls work through the other
-gateways.
+which of them hold the link over gossip. So new connections go to the
+other gateways. A connection a client already holds to this pod (HTTP
+keep-alive) stays on it until it closes, and its calls that need the cell
+get 503 `orchestrator_unreachable` until then. During an upgrade the pod
+can stay ready instead: when it runs an older build, or when every
+gateway that still has the link runs one (an older build does not report
+its link). Then every client whose connection lands on it gets that 503
+on calls that need the cell, while the same calls work through the other
+gateways. Either way, this alert is about a pod that stays broken.
 
 **Check.**
 

@@ -47,7 +47,7 @@ func TestHasLocalSandbox(t *testing.T) {
 }
 
 // LocalSandboxInACut is the owner's own answer to a call forwarded in a cut
-// (cluster/cut_routing.go): serve only a held row that never moves; a
+// (cluster/cut_routing.go): serve only a held row the cell does not recreate; a
 // missing or destroyed row is a 404; a recreate row, a row released for a
 // move (fence lapsed or not) and a store error keep the cut's 503.
 func TestLocalSandboxInACut(t *testing.T) {

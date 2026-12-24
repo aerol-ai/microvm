@@ -75,6 +75,15 @@ func TestCellLinkDownSince(t *testing.T) {
 	}
 }
 
+// P3-R3-4: the lone-gateway floor covers how long a peer can still say
+// "cl" in a full cut: yamux's session death, one refresh, a gossip round
+// (counted as one second). A change to any of those must move the floor.
+func TestCellLinkLoneGraceMinCoversAFullCut(t *testing.T) {
+	if need := linkKeepAliveInterval + linkWriteTimeout + cellLinkEvery + time.Second; CellLinkLoneGraceMin < need {
+		t.Fatalf("CellLinkLoneGraceMin = %s, want at least %s", CellLinkLoneGraceMin, need)
+	}
+}
+
 func TestCellLinkLostAlone(t *testing.T) {
 	now := time.Unix(5000, 0)
 	grace := 10 * time.Second

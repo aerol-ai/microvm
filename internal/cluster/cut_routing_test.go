@@ -24,12 +24,13 @@ func cutGateway(t *testing.T, loaded bool, rows map[string]Placement, members ..
 		nodeID: "gw-1",
 		link:   &agentLink{client: &LinkClient{reg: newLinkRegistry(), infos: newLinkInfoBook()}},
 		gossip: &gossipNode{memberIndex: index},
-		feed:   &agentPlacementFeed{rows: rows, loadedOnce: loaded},
+		feed:   &agentPlacementFeed{rows: rows, loadedOnce: loaded, synced: loaded},
 	}
 }
 
 // Phase 3 item 4: a gateway in a cut routes by its feed row only for a
-// sandbox that never moves, owned by a live worker of its own network.
+// sandbox the cell does not recreate, owned by a live worker of its own
+// network, from a feed that has not lost its place in the change ring.
 func TestCutOwnerOf(t *testing.T) {
 	worker := Member{NodeID: "worker-a", Role: config.NodeRoleWorker, Alive: true, InternalURL: "https://10.0.0.7:7443"}
 	dead := Member{NodeID: "worker-dead", Role: config.NodeRoleWorker, InternalURL: "https://10.0.0.8:7443"}
@@ -47,7 +48,7 @@ func TestCutOwnerOf(t *testing.T) {
 		agent *Agent
 		want  bool
 	}{
-		{name: "a sandbox that never moves", agent: cutGateway(t, true, rowsOf(row(nil)), worker, dead, gw2), want: true},
+		{name: "a sandbox the cell does not recreate", agent: cutGateway(t, true, rowsOf(row(nil)), worker, dead, gw2), want: true},
 		{name: "recreate policy", agent: cutGateway(t, true, rowsOf(row(func(p *Placement) { p.FailoverRecreate = true })), worker)},
 		{name: "reserved", agent: cutGateway(t, true, rowsOf(row(func(p *Placement) { p.State = PlacementStateReserved })), worker)},
 		{name: "deleting", agent: cutGateway(t, true, rowsOf(row(func(p *Placement) { p.State = PlacementStateDeleting })), worker)},
@@ -58,6 +59,13 @@ func TestCutOwnerOf(t *testing.T) {
 		{name: "owner not in this network's gossip", agent: cutGateway(t, true, rowsOf(row(nil)))},
 		{name: "no row", agent: cutGateway(t, true, map[string]Placement{}, worker)},
 		{name: "feed never loaded", agent: cutGateway(t, false, rowsOf(row(nil)), worker)},
+		// P3-R3-1: after a Resnapshot answer the rows missed changes until
+		// the walk reloads them (and the random wait before it).
+		{name: "feed lost its place in the change ring", agent: func() *Agent {
+			a := cutGateway(t, true, rowsOf(row(nil)), worker)
+			a.feed.synced = false
+			return a
+		}()},
 		{name: "no feed", agent: func() *Agent { a := cutGateway(t, true, nil, worker); a.feed = nil; return a }()},
 		{name: "a worker (no link client)", agent: func() *Agent {
 			a := cutGateway(t, true, rowsOf(row(nil)), worker)

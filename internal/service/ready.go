@@ -95,10 +95,15 @@ func (s *Service) readyRemote(ctx context.Context, r cluster.ControlPlaneContact
 			return fmt.Errorf("%w: the placement feed has not loaded yet", ErrNotReady)
 		}
 	}
+	// SB_READY_LEADER_GRACE, but never under CellLinkLoneGraceMin: a shorter
+	// wait could see a peer still say "cl" in a full cut and take this
+	// gateway out. Only this rule gets the floor; the leader rule above
+	// keeps the setting as it is.
 	grace := s.cfg.ReadyLeaderGrace
 	if grace <= 0 {
 		grace = config.DefaultReadyLeaderGrace
 	}
+	grace = max(grace, cluster.CellLinkLoneGraceMin)
 	if now := time.Now(); known && st.LostAlone(grace, now) {
 		return fmt.Errorf("%w: this gateway lost its control cell link %s ago (more than %s) while %d other gateway(s) hold theirs",
 			ErrNotReady, now.Sub(st.DownSince).Round(time.Second), grace, st.LinkedPeers)

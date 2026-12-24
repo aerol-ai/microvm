@@ -232,7 +232,8 @@ func (rt *router) serveFromLease() bool {
 
 // cutOwner is the owner by this gateway's placement feed for a call made
 // while the cell cannot be reached (cluster.CutOwnerReader), for a sandbox
-// that never moves. A scoped caller gets it only for its own sandbox: one
+// the cell does not recreate (see cluster/cut_routing.go for what can be
+// stale). A scoped caller gets it only for its own sandbox: one
 // of another tenant answers as an id the feed does not hold, with the
 // cut's 503, so the cut adds no way to tell the two apart.
 func (rt *router) cutOwner() (cluster.OwnerInfo, bool) {
@@ -254,9 +255,12 @@ func (rt *router) cutOwner() (cluster.OwnerInfo, bool) {
 // while the cell cannot be reached. The edge routed it here by a feed row,
 // which may trail a delete made just before the cut: then the store holds
 // no row and the local handler answers 404, and nothing runs on any other
-// sandbox. A held sandbox that never moves is served (serveLocal still
-// applies the ownership fence and the catch-up check). A recreate one, or
-// a store that cannot be read, reports false: the cut's 503 answers.
+// sandbox. A held sandbox the cell does not recreate is served
+// (serveLocal still applies the ownership fence and the catch-up check).
+// A recreate one, a row released for a move, or a store that cannot be
+// read, reports false: the cut's 503 answers. This runs only when this
+// node's own lookup fails with the cut: when it reaches the cell (only
+// the gateway lost its link), a moved sandbox gets the usual "not here".
 func (rt *router) serveOwnStoreInACut(localID string) bool {
 	held, servable := rt.svc.LocalSandboxInACut(rt.r.Context(), localID)
 	if held && !servable {

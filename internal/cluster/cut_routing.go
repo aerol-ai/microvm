@@ -7,16 +7,30 @@ package cluster
 // and the owner answers from its own store (pkg/api/clusterroute).
 //
 // Which rows: only a placed sandbox with an active owner and without
-// failover.policy=recreate. Such a sandbox never moves, so its owner in
-// the feed is its owner now, however old the row. A recreate sandbox may be
-// moved by the cell during the cut, and a reserved, deleting or orphaned
-// row names no owner to trust; those keep the 503.
+// failover.policy=recreate. The cell never recreates such a sandbox on its
+// own; it moves only by an operator move (a drain), which needs the cell.
+// A recreate sandbox may be moved by the cell during the cut, and a
+// reserved, deleting or orphaned row names no owner to trust; those keep
+// the 503.
 //
-// What can be stale: a row the cell deleted just before the cut, which the
-// feed had not applied yet. The call then reaches the old owner, whose own
-// store no longer holds the sandbox, and it answers 404 (never runs the
-// call on another sandbox). An id cannot be deleted and reused during the
-// cut: deletes and creates need the cell and answer 503.
+// What can be stale, and why it runs nothing on the wrong sandbox (the
+// owner decides, in pkg/api/clusterroute):
+//   - A delete the feed had not applied when the cut began: the old owner's
+//     store no longer holds the row, and it answers 404.
+//   - A move the feed had not applied: the old owner's row is the one it
+//     released for the move, and that row keeps the 503. Only a feed that
+//     was already far behind before the cut, past the old owner's sweep of
+//     that row, gets a 404 there.
+//
+// Both hold while the workers are cut off too: then nothing can delete,
+// create or move a sandbox, or sweep a moved row, since all of it needs
+// the cell. When this gateway alone lost its link, the cell goes on with
+// all of that through the other gateways while this feed is frozen. Then
+// the old owner is not cut off: its own lookup (the route's ownerOf in
+// pkg/api/clusterroute) reaches the cell and names the current owner, so a
+// moved or re-created sandbox gets "not here" (421) and a deleted one a
+// true 404. The owner's store check runs only when that lookup fails with
+// the cut too.
 
 // CutOwnerReader is the Cluster side of routing in a cut. ok is false on any
 // node that is not a remote-mode gateway with a loaded feed, and for any
@@ -36,9 +50,12 @@ func (a *Agent) CutOwnerOf(sandboxID string) (Placement, OwnerInfo, bool) {
 	f := a.feed
 	f.mu.RLock()
 	p, ok := f.rows[sandboxID]
-	loaded := f.loadedOnce
+	// After a Resnapshot answer the rows have missed changes, how many is
+	// unknown, until the page walk reloads them. The feed's own views
+	// refuse them for that time too (feedView); so does this.
+	usable := f.loadedOnce && f.synced
 	f.mu.RUnlock()
-	if !loaded || !ok || !servableInACut(p) {
+	if !usable || !ok || !servableInACut(p) {
 		return Placement{}, OwnerInfo{}, false
 	}
 	m, ok := a.DataPlaneWorker(p.OwnerNodeID)
@@ -55,7 +72,7 @@ func (a *Agent) CutOwnerOf(sandboxID string) (Placement, OwnerInfo, bool) {
 }
 
 // servableInACut reports whether a feed row can route a call with no word
-// from the cell: placed, owned, and never moved by the cell.
+// from the cell: placed, owned, and never recreated elsewhere by the cell.
 func servableInACut(p Placement) bool {
 	return !p.FailoverRecreate && !p.IsReserved() && !p.IsDeleting() && !p.IsOrphaned()
 }
