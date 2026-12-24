@@ -75,6 +75,7 @@ const keyUsage = `usage: sandboxd key <command> [--env-file PATH]...
   wrap --generate       make a new server key and write only the wrapped file
        [--seed]         (cluster mode: only on the seed, before its first boot)
   rewrap                re-wrap the server-key file under the key store's newest key
+  rewrap --out PATH     the operator's rewrap Job: write the rewrapped ring to PATH, not over the key file
   unwrap --to-file --i-understand-plaintext
                         write the server key back to a plaintext file (rollback)
   ack-migration         acknowledge that old plaintext copies are destroyed
@@ -105,6 +106,7 @@ func runKeyCLI(args []string, out io.Writer) error {
 	stage := fs.Bool("stage", false, "rotate: add a new decrypt-only key")
 	promote := fs.Bool("promote", false, "rotate: make the staged key current")
 	retire := fs.Int64("retire", -1, "rotate: retire this key id")
+	outPath := fs.String("out", "", "rewrap: write the rewrapped file here instead of over the key file (the operator's rewrap Job: its termination message)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -130,6 +132,12 @@ func runKeyCLI(args []string, out io.Writer) error {
 		}
 		return keyWrap(ctx, cfg, out)
 	case "rewrap":
+		if *outPath != "" {
+			return keyRewrapTo(ctx, cfg, *outPath, out)
+		}
+		if err := refuseManagedRing(cfg, "rewrap"); err != nil {
+			return err
+		}
 		return keyRewrap(ctx, cfg, out)
 	case "unwrap":
 		if !*toFile || !*understand {
@@ -149,6 +157,9 @@ func runKeyCLI(args []string, out io.Writer) error {
 		}
 		if steps != 1 {
 			return errors.New("rotate takes exactly one of --stage, --promote or --retire ID")
+		}
+		if err := refuseManagedRing(cfg, "rotate"); err != nil {
+			return err
 		}
 		if *retire > int64(^uint32(0)) {
 			return fmt.Errorf("--retire %d is not a key id", *retire)
@@ -469,6 +480,59 @@ func keyRewrap(ctx context.Context, cfg config.Config, out io.Writer) error {
 			return err
 		}
 		fmt.Fprintf(out, "rewrapped: %s, %s -> %s (rows rewrap in the daemon's sweep)\n", path, orUnknown(f.KeyVersion()), orUnknown(nf.KeyVersion()))
+		return nil
+	})
+}
+
+// refuseManagedRing: a node whose data ring is the operator's copy
+// (SB_CREDENTIAL_KEY_WRAPPED_SOURCE, Phase 4a.1) never changes its key
+// file by hand. The next start or the watch would put the operator's
+// file back, and the node would differ from every other one meanwhile.
+func refuseManagedRing(cfg config.Config, cmd string) error {
+	if cfg.CredentialKeyWrappedSource == "" {
+		return nil
+	}
+	return fmt.Errorf("%s: this node's data ring is the operator's copy of a Secret (SB_CREDENTIAL_KEY_WRAPPED_SOURCE=%s), not a file to change here; a rewrap is the operator's rewrap Job (bump the AerolCluster's orchestrator.remote.dataRing.rewrapGeneration), and a rotation is made where the Secret's ring is made", cmd, cfg.CredentialKeyWrappedSource)
+}
+
+// keyRewrapTo is the operator's rewrap Job (Phase 4a.1): it rewraps the
+// ring it is given, read-only, under the key store's newest key, checks
+// that the new wrapping opens to the very same keys, and writes the new
+// file to out (the Job's termination message), never over the input. It
+// refuses a file too big for a termination message.
+func keyRewrapTo(ctx context.Context, cfg config.Config, outPath string, out io.Writer) error {
+	path := cfg.CredentialKeyWrappedPath
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read wrapped data ring: %w", err)
+	}
+	// The input is a Secret's mount: read-only ciphertext, with whatever
+	// mode bits the kubelet gives it, so not ReadWrappedKeyFile's.
+	f, err := secrets.ParseWrappedKeyFile(raw, path)
+	if err != nil {
+		return err
+	}
+	return withKeyStore(ctx, cfg, func(ctx context.Context, w secrets.DataKeyWrapper) error {
+		nf, err := secrets.RewrapRing(ctx, w, f)
+		if err != nil {
+			return err
+		}
+		nf.Provider, nf.KeyRef = secrets.NormalizeProviderName(cfg.SecretProvider), service.KeyStoreRef(cfg)
+		// RewrapRing changes only the wrapped bytes; each live key must
+		// open again and match its check: the very same keys, under the
+		// new wrapping. The operator checks the ids, states and checks
+		// again (Identity.Shape) before it takes the file.
+		if _, err := secrets.UnwrapRing(ctx, w, nf, nil); err != nil {
+			return fmt.Errorf("verify the new wrapping: %w", err)
+		}
+		msg, err := secrets.MarshalForTermination(nf)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(outPath, msg, 0o600); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "rewrapped: %s, %s -> %s, written to %s (%d bytes)\n", path, orUnknown(f.KeyVersion()), orUnknown(nf.KeyVersion()), outPath, len(msg))
 		return nil
 	})
 }

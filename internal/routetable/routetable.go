@@ -490,6 +490,7 @@ var apiRows = map[string]Row{
 	"GET /v1/cluster/internal/denied-nodes":               peer,
 	"GET /v1/cluster/internal/drain/{id}":                 peer,
 	"GET /v1/cluster/internal/drained-nodes":              peer,
+	"GET /v1/cluster/internal/enrollment-node/{id}":       peer,
 	"GET /v1/cluster/internal/node-storage-retirements":   peer,
 	"GET /v1/cluster/internal/placement-by-name/{name}":   peer,
 	"GET /v1/cluster/internal/placement/{id}":             peer,

@@ -178,6 +178,14 @@ func ValidTokenName(name string) bool {
 // only narrows where the token works and who may make it.
 const OperatorTokenPrefix = "aerolvm-operator-"
 
+// AdminTokenCreator is the created_by of a token the admin token made: the
+// admin token's principal id (controlplane.OperatorAccess). Any other
+// token's created_by is the id of the token that made it. The operator's
+// sweep reads it to keep only the tokens it or the admin token made: the
+// servers let any operator token make more, so a stolen one could
+// otherwise keep itself alive.
+const AdminTokenCreator = "operator"
+
 // IsOperatorTokenName reports whether name is kept for the operator's own
 // tokens. Exact case, like the operator's own sweep: "Aerolvm-operator-x"
 // is an ordinary name.

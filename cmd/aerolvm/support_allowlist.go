@@ -428,7 +428,8 @@ var supportEventReasons = supportWords(
 	// and the AerolNode states it names an event after.
 	"AuditExportBehind", "Bootstrapped", "Decommission", "EvacuateRefused", "FailoverIncomplete",
 	"DataRingKeyRetired", "DataRingOverride", "DataRingRecordRebuilt", "DataRingRefused",
-	"DataRingReplaced", "DataRingRewrapped", "DataRingRotated", "SecretNotOurs",
+	"DataRingReplaced", "DataRingRewrapFailed", "DataRingRewrapStarted", "DataRingRewrapped",
+	"DataRingRotated", "SecretNotOurs",
 	"ImagesNotPinned", "ImagesPinned", "ImagesUnchecked", "NodeAdded", "PodEnded",
 	"PrePull", "PrePullFailing", "PrePullRefused", "PrePullSkipped", "Rollback", "Upgrade",
 	"UpgradeIsRemote", "UpgradeNotStarted", "UpgradePrepare", "UpgradePrepared", "UpgradePrepareSkipped",

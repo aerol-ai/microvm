@@ -286,6 +286,10 @@ type keyCustodyState struct {
 	// loops are StartKeyCustody's goroutines, so a shutdown (or a test)
 	// can wait for them to stop touching the gauges.
 	loops sync.WaitGroup
+	// dataRingWrapping is ringwire's Wrapping of the key file this node
+	// starts from, when the operator manages it (managed_ring.go): GET
+	// /health shows it, and a file read per health probe is too many.
+	dataRingWrapping atomic.Value
 }
 
 // KeyRevoked reports whether the customer's key store revoked the server
@@ -370,6 +374,7 @@ func (s *Service) StartKeyCustody(ctx context.Context) {
 		// is recorded now.
 		s.noteServerKeyRing(entries)
 	}
+	s.noteDataRingWrapping()
 	reseal := make(chan struct{}, 1)
 	s.keyCustody.loops.Add(2)
 	go func() {
@@ -429,6 +434,7 @@ func (s *Service) RecheckServerKey(ctx context.Context) string {
 	s.retryEgressCAClear(ctx)
 	cctx, cancel := context.WithTimeout(secrets.ContextForBackground(secrets.ContextWithBackgroundPurpose(ctx, "recheck")), keyRecheckTimeout)
 	defer cancel()
+	s.adoptManagedRing(cctx)
 	f, err := secrets.ReadWrappedKeyFile(s.cfg.CredentialKeyWrappedPath)
 	if err == nil {
 		_, err = secrets.UnwrapServerKey(cctx, s.keyStoreWrapper, f)
@@ -811,6 +817,12 @@ func (s *Service) rewrapServerKeyFile(ctx context.Context, current string) (int,
 	f, err := secrets.ReadWrappedKeyFile(path)
 	if err != nil {
 		return 1, err
+	}
+	if s.managedRing() {
+		// The operator's copy (Phase 4a.1): a rewrap here would last only
+		// until the pod is made again, and would differ from every other
+		// node's. Say so; the operator's rewrap Job does it.
+		return reportManagedRewrap(f, current), nil
 	}
 	if f.StaleRingKeys(current) == 0 {
 		return 0, nil
