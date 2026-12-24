@@ -131,6 +131,10 @@ var routePermissions = map[string]string{
 	// commands and uploads are fleet.admin; the leader's node steps, the
 	// fence check and server-to-node file copies are peer-only.
 	"GET /v1/cluster/upgrade":                           "fleet.admin",
+	"GET /v1/cluster/sub-ca-renewal":                    "fleet.admin",
+	"POST /v1/cluster/sub-ca-renewal":                   "fleet.admin",
+	"POST /v1/cluster/sub-ca-renewal/certificate":       "fleet.admin",
+	"POST /v1/cluster/sub-ca-renewal/installed":         "fleet.admin",
 	"POST /v1/cluster/upgrade/operator":                 "fleet.admin",
 	"POST /v1/cluster/upgrade":                          "fleet.admin",
 	"POST /v1/cluster/upgrade/stop":                     "fleet.admin",
