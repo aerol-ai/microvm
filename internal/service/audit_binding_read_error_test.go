@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"testing"
@@ -18,7 +19,9 @@ import (
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/privmode"
+	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/auditlog"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // lookupCluster is a cluster client that reads over the network, like the
@@ -31,6 +34,10 @@ type lookupCluster struct {
 	placements   map[string]cluster.Placement
 	lookups      int
 	placementOfs int
+	// block, when set, holds each read until it is closed; started gets
+	// one signal per read that reached the hold.
+	block   chan struct{}
+	started chan struct{}
 }
 
 func newLookupCluster(self string) *lookupCluster {
@@ -39,8 +46,18 @@ func newLookupCluster(self string) *lookupCluster {
 
 func (c *lookupCluster) LookupPlacement(_ context.Context, id string) (cluster.Placement, bool, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.lookups++
+	block, started := c.block, c.started
+	c.mu.Unlock()
+	if block != nil {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-block
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.err != nil {
 		return cluster.Placement{}, false, c.err
 	}
@@ -245,6 +262,131 @@ func TestEgressAuditBindingRemembersAFailedReadBriefly(t *testing.T) {
 	if lookups, _ := cl.counts(); lookups != 6 {
 		t.Fatalf("lookups = %d, want 6 (the other sandbox read)", lookups)
 	}
+}
+
+// readErrorEntry is a sandbox's remembered failed read, if any.
+func readErrorEntry(svc *Service, id string) (auditOwnershipLease, bool) {
+	l := svc.ownershipLeases()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e, ok := l.entries[id]
+	return e, ok && e.readErr != nil
+}
+
+// The memo lasts auditBindingReadErrorTTL from the failed read, not a
+// lease's 15 s: past the window, a record must read again.
+func TestEgressAuditBindingRemembersAFailedReadForItsWindowOnly(t *testing.T) {
+	cl := newLookupCluster("node-a")
+	readErr := errors.New("cluster agent: control plane GET /internal/placement/sb-window: 503 Service Unavailable")
+	cl.set(readErr)
+	svc := &Service{cfg: config.Config{EnableCluster: true}, cluster: cl}
+	before := time.Now()
+	if err := svc.validateEgressAuditBinding(context.Background(), "sb-window", "inc-1"); !errors.Is(err, readErr) {
+		t.Fatalf("error = %v, want the read error", err)
+	}
+	after := time.Now()
+	e, ok := readErrorEntry(svc, "sb-window")
+	if !ok {
+		t.Fatal("the failed read was not remembered")
+	}
+	if e.expiresAt.Before(before.Add(auditBindingReadErrorTTL)) || e.expiresAt.After(after.Add(auditBindingReadErrorTTL)) {
+		t.Fatalf("memo ends %v after the read, want %v (not the %v lease)", e.expiresAt.Sub(before), auditBindingReadErrorTTL, auditOwnershipLeaseTTL)
+	}
+}
+
+// A lifecycle boundary that lands while a failing read is in flight wins:
+// the memo goes through put's epoch fence, so a failure read for the old
+// lifetime is not remembered past it, and the new lifetime's first record
+// reads again.
+func TestEgressAuditBindingFailedReadDoesNotOutliveABoundary(t *testing.T) {
+	const id = "sb-fence"
+	readErr := errors.New("cluster agent: control plane GET /internal/placement/sb-fence: 503 Service Unavailable")
+	cl := newLookupCluster("node-a")
+	cl.set(readErr)
+	cl.block, cl.started = make(chan struct{}), make(chan struct{}, 1)
+	svc := &Service{cfg: config.Config{EnableCluster: true}, cluster: cl}
+	svc.ownershipLeases().errTTL = time.Hour
+
+	first := make(chan error, 1)
+	go func() { first <- svc.validateEgressAuditBinding(context.Background(), id, "inc-1") }()
+	select {
+	case <-cl.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the placement read never started")
+	}
+	svc.invalidateAuditOwnershipLease(id)
+	close(cl.block)
+	if err := <-first; !errors.Is(err, readErr) {
+		t.Fatalf("in-flight record: %v, want the read error", err)
+	}
+	if e, ok := readErrorEntry(svc, id); ok {
+		t.Fatalf("a failed read from before the boundary is remembered after it: %+v", e)
+	}
+
+	cl.mu.Lock()
+	cl.block = nil
+	cl.mu.Unlock()
+	cl.set(nil, cluster.Placement{SandboxID: id, OwnerNodeID: "node-a", IncarnationID: "inc-1"})
+	if err := svc.validateEgressAuditBinding(context.Background(), id, "inc-1"); err != nil {
+		t.Fatalf("the first record after the boundary: %v, want accepted", err)
+	}
+	if lookups, _ := cl.counts(); lookups != 2 {
+		t.Fatalf("lookups = %d, want 2 (the record after the boundary read again)", lookups)
+	}
+}
+
+// A sender that hangs up says nothing about the cell: its end is never
+// remembered, so the sandbox's next record, from a sender still there, is
+// not refused for the window (#2073 review, round 2). In standalone mode
+// the row read runs apart from the request, so a hung-up first sender does
+// not fail the read for the others in its flight either.
+func TestEgressAuditBindingDoesNotRememberTheCallersOwnEnd(t *testing.T) {
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	t.Run("cluster", func(t *testing.T) {
+		cl := newLookupCluster("node-a")
+		cl.set(context.Canceled)
+		svc := &Service{cfg: config.Config{EnableCluster: true}, cluster: cl}
+		svc.ownershipLeases().errTTL = time.Hour
+		if err := svc.validateEgressAuditBinding(gone, "sb-gone", "inc-1"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("hung-up sender: %v, want context.Canceled", err)
+		}
+		if e, ok := readErrorEntry(svc, "sb-gone"); ok {
+			t.Fatalf("the caller's own cancel was remembered: %+v", e)
+		}
+		cl.set(nil, cluster.Placement{SandboxID: "sb-gone", OwnerNodeID: "node-a", IncarnationID: "inc-1"})
+		if err := svc.validateEgressAuditBinding(context.Background(), "sb-gone", "inc-1"); err != nil {
+			t.Fatalf("next sender: %v, want accepted", err)
+		}
+		if lookups, _ := cl.counts(); lookups != 2 {
+			t.Fatalf("lookups = %d, want 2", lookups)
+		}
+	})
+
+	t.Run("standalone", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "state.db")
+		st, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		if err := st.Create(context.Background(), &models.Sandbox{
+			ID: "sb-local", Image: "wasm", Status: models.SandboxStatusStarted, AuditIncarnationID: "inc-1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		svc := &Service{cfg: config.Config{DBPath: dbPath}, store: st}
+		if err := svc.validateEgressAuditBinding(gone, "sb-local", "inc-1"); err != nil {
+			t.Fatalf("hung-up sender: %v, want accepted (the row read is not tied to the request)", err)
+		}
+		if e, ok := readErrorEntry(svc, "sb-local"); ok {
+			t.Fatalf("a failed read was remembered: %+v", e)
+		}
+		if err := svc.validateEgressAuditBinding(context.Background(), "sb-local", "inc-1"); err != nil {
+			t.Fatalf("next sender: %v, want accepted", err)
+		}
+	})
 }
 
 // The ingest answers a failed read with 503, never 401, because the worker

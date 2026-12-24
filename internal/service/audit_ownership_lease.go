@@ -72,6 +72,10 @@ const (
 	// (cluster.LeaderChangeRetryAfterSeconds); the agent's read error does
 	// not carry the header, so the memo uses its value.
 	auditBindingReadErrorTTL = 2 * time.Second
+	// auditBindingStoreReadTimeout bounds the standalone row read, which
+	// runs apart from the request (see resolveAuditBinding): the same
+	// bound the agent's placement read has.
+	auditBindingStoreReadTimeout = 5 * time.Second
 )
 
 var (
@@ -255,8 +259,13 @@ func (s *Service) validateEgressAuditBinding(ctx context.Context, sandboxID, inc
 		if err != nil {
 			// Remembered briefly, as the error it is: the records in the
 			// window answer 503 without a read of their own. A lifecycle
-			// boundary replaces it with a fence, like any lease.
-			leases.put(sandboxID, auditOwnershipLease{readErr: err, expiresAt: time.Now().Add(leases.errTTL), epoch: epoch}, time.Now())
+			// boundary replaces it with a fence, like any lease. Never the
+			// caller's own end: a sender that hung up says nothing about
+			// the cell, and remembering it would turn the sandbox's next
+			// records into 503s for the window (#2073 review, round 2).
+			if cerr := ctx.Err(); cerr == nil || !errors.Is(err, cerr) {
+				leases.put(sandboxID, auditOwnershipLease{readErr: err, expiresAt: time.Now().Add(leases.errTTL), epoch: epoch}, time.Now())
+			}
 			return leaseResolution{}, err
 		}
 		lease.epoch = epoch
@@ -331,7 +340,12 @@ func (s *Service) resolveAuditBinding(ctx context.Context, sandboxID string) (au
 	if s.store == nil {
 		return auditOwnershipLease{}, errAuditIngestBindingStale
 	}
-	sandbox, err := s.store.Get(ctx, sandboxID)
+	// Apart from the request, as in the cluster branch: other records join
+	// this read's single flight, so the first sender hanging up must not
+	// fail them all (#2073 review, round 2).
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditBindingStoreReadTimeout)
+	defer cancel()
+	sandbox, err := s.store.Get(readCtx, sandboxID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			// A deleted sandbox is a settled answer, so it is worth leasing:
