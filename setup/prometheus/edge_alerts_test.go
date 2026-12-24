@@ -114,9 +114,11 @@ func TestEdgeCertAlertRule(t *testing.T) {
 // too, and deleting a worker's pod ends its sandboxes. So the TLSDown
 // alerts and the runbook's fix for the Caddy wedge send a pod with
 // sandboxes to an in-place restart of its edge, then its sandboxd (a new
-// Caddy has no sandbox routes until sandboxd starts). The commands pick
-// the process by name: when the pod's containers share one process list,
-// process 1 is the pause process, and a signal to it ends every sandbox.
+// Caddy has no sandbox routes until sandboxd starts). The runbook's two
+// steps are checked by TestWedgeStepsSignalOneProcess: when the pod's
+// containers share one process list, it also holds process 1 (the pause
+// process: a signal to it ends every sandbox) and every process of the
+// pod's container sandboxes (P2-R3-1).
 func TestEdgeTLSDownKeepsSandboxes(t *testing.T) {
 	root := repoRoot(t)
 	descriptions := map[string]string{}
@@ -159,6 +161,18 @@ func TestEdgeTLSDownKeepsSandboxes(t *testing.T) {
 		t.Errorf("AerolVMEdgeTLSDown does not tell a gateway from a worker: %s", d)
 	}
 
+	section := wedgeSection(t, root)
+	for _, line := range strings.Split(section, "\n") {
+		if strings.Contains(line, "delete pod") && !strings.Contains(line, "app.kubernetes.io/component=gateway") {
+			t.Errorf("the wedge fix deletes a pod that is not a gateway: %s", line)
+		}
+	}
+}
+
+// wedgeSection is the runbook's entry for the Caddy wedge, up to the
+// next alert.
+func wedgeSection(t *testing.T, root string) string {
+	t.Helper()
 	runbook, err := os.ReadFile(filepath.Join(root, "setup", "runbooks", "kubernetes.md"))
 	if err != nil {
 		t.Fatal(err)
@@ -168,22 +182,90 @@ func TestEdgeTLSDownKeepsSandboxes(t *testing.T) {
 		t.Fatal("the runbook lost the wedge section")
 	}
 	section, _, _ = strings.Cut(section, "\n## ")
-	for _, want := range []string{
-		"--target=edge",
-		"-- pkill -QUIT -x caddy",
-		"-c agent -- pkill -TERM -x -f sandboxd",
-	} {
-		if !strings.Contains(section, want) {
-			t.Errorf("the wedge fix lacks %q", want)
-		}
-	}
-	if m := regexp.MustCompile(`kill\s+(-[A-Z]+\s+)?1\b`).FindString(section); m != "" {
-		t.Errorf("the wedge fix signals process 1 (%q): in a pod with one process list that is the pause process", m)
-	}
+	return section
+}
+
+// wedgeStep is one of the runbook's two worker steps: the kubectl line
+// that runs it, and the script it hands to sh -c in the pod.
+type wedgeStep struct {
+	line, script string
+}
+
+// wedgeSteps finds the two steps in the wedge section: the debug
+// container's (step 1, Caddy) and the agent's (step 2, sandboxd).
+func wedgeSteps(t *testing.T, section string) (caddy, sandboxd wedgeStep) {
+	t.Helper()
 	for _, line := range strings.Split(section, "\n") {
-		if strings.Contains(line, "delete pod") && !strings.Contains(line, "app.kubernetes.io/component=gateway") {
-			t.Errorf("the wedge fix deletes a pod that is not a gateway: %s", line)
+		_, rest, ok := strings.Cut(line, " -- sh -c '")
+		if !ok {
+			continue
 		}
+		end := strings.LastIndex(rest, "'")
+		if end < 0 {
+			t.Fatalf("unterminated script: %s", line)
+		}
+		step := wedgeStep{line: line, script: rest[:end]}
+		switch {
+		case strings.Contains(line, " debug ") && strings.Contains(line, "--target=edge"):
+			caddy = step
+		case strings.Contains(line, " exec ") && strings.Contains(line, " -c agent "):
+			sandboxd = step
+		}
+	}
+	if caddy.script == "" || sandboxd.script == "" {
+		t.Fatalf("the wedge fix lacks a step: edge %q, agent %q", caddy.line, sandboxd.line)
+	}
+	return caddy, sandboxd
+}
+
+// Review of #1940, P2-R3-1: in a pod whose containers share one process
+// list, the list holds every process of the pod's container sandboxes,
+// and a customer's program can be named caddy or sandboxd. pkill by name
+// quit them too. So each step picks only a container's first process
+// (-P 0: its parent is outside the pod), lists what matched, and signals
+// only when exactly one process matched. TestWedgeStepsRun runs the two
+// scripts.
+func TestWedgeStepsSignalOneProcess(t *testing.T) {
+	section := wedgeSection(t, repoRoot(t))
+	if strings.Contains(section, "pkill") {
+		t.Error("the wedge fix uses pkill, which signals every match")
+	}
+	if m := regexp.MustCompile(`kill\s+(-[A-Z]+\s+)?[0-9]`).FindString(section); m != "" {
+		t.Errorf("the wedge fix signals a process number typed in (%q): in a pod with one process list, 1 is the pause process", m)
+	}
+	caddy, sandboxd := wedgeSteps(t, section)
+	pgrep := regexp.MustCompile(`pgrep [^;)]*`)
+	for _, s := range []struct {
+		name   string
+		step   wedgeStep
+		match  string
+		signal string
+	}{
+		{"step 1", caddy, "-x caddy", "kill -QUIT $1"},
+		{"step 2", sandboxd, "-x -f sandboxd", "kill -TERM $1"},
+	} {
+		calls := pgrep.FindAllString(s.step.script, -1)
+		if len(calls) < 2 {
+			t.Errorf("%s does not both list and count its matches: %s", s.name, s.step.script)
+		}
+		for _, c := range calls {
+			if !strings.Contains(c, "-P 0") || !strings.HasSuffix(strings.TrimSpace(c), s.match) {
+				t.Errorf("%s: %q does not take only a container's first process named by %q", s.name, c, s.match)
+			}
+		}
+		for _, want := range []string{"set -- $(pgrep ", "pgrep -a ", "[ $# = 1 ] || {", "exit 1; }", s.signal} {
+			if !strings.Contains(s.step.script, want) {
+				t.Errorf("%s lacks %q: %s", s.name, want, s.step.script)
+			}
+		}
+		if strings.Contains(s.step.script, "'") {
+			t.Errorf("%s has a quote inside its single-quoted script: %s", s.name, s.step.script)
+		}
+	}
+	// kubectl debug -i attaches after a short script has already printed
+	// (seen on the lab), so its output is read from the log instead.
+	if !strings.Contains(section, "logs -f $pod -c $dbg") || !strings.Contains(caddy.line, "--container=$dbg") {
+		t.Error("step 1 does not show the debug container's output: an operator cannot see what matched or whether it stopped")
 	}
 }
 

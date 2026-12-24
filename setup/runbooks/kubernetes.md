@@ -926,8 +926,8 @@ within about two minutes.
 
 **A pod with sandboxes**: a worker in cluster mode, or the one AerolVM pod
 without gateways. Do not delete it: that ends every sandbox on it. Restart
-only its edge, then only its sandboxd. Sandboxes keep running through
-both.
+only its edge, then only its sandboxd. Each step signals one process, the
+container's own Caddy or sandboxd, and nothing inside a sandbox.
 
 ```
 ns=<the pod's namespace>     # workers run in the workers' namespace
@@ -935,11 +935,20 @@ pod=<the pod the alert names>
 image=$(kubectl -n $ns get pod $pod -o jsonpath='{.spec.containers[?(@.name=="agent")].image}')
 
 # 1. Make the wedged Caddy quit. Kubernetes starts the edge container again.
-kubectl -n $ns debug $pod --target=edge --image=$image --profile=general -- pkill -QUIT -x caddy
+dbg=quit-caddy-$(date +%s)
+kubectl -n $ns debug $pod --target=edge --image=$image --profile=general --container=$dbg -- sh -c 'set -- $(pgrep -P 0 -x caddy); pgrep -a -P 0 -x caddy; [ $# = 1 ] || { echo "stop: $# processes match, not 1. Nothing was signalled."; exit 1; }; kill -QUIT $1 && echo "sent SIGQUIT to $1"'
+for i in $(seq 30); do kubectl -n $ns logs -f $pod -c $dbg 2>/dev/null && break; sleep 1; done
 
 # 2. Once the edge container is ready again, restart sandboxd.
-kubectl -n $ns exec $pod -c agent -- pkill -TERM -x -f sandboxd
+kubectl -n $ns exec $pod -c agent -- sh -c 'set -- $(pgrep -P 0 -x -f sandboxd); pgrep -a -P 0 -x -f sandboxd; [ $# = 1 ] || { echo "stop: $# processes match, not 1. Nothing was signalled."; exit 1; }; kill -TERM $1 && echo "sent SIGTERM to $1"'
 ```
+
+Each command first lists the processes it matched. It sends its signal
+only when exactly one process matches; otherwise it prints `stop:` and
+sends nothing. Then do not go on to the next step, and do not signal a
+process by hand. Step 1 finds no `caddy` while the edge container is
+restarting: wait until `kubectl -n $ns get pod $pod` shows it ready, then
+look again.
 
 Why each step:
 
@@ -947,22 +956,34 @@ Why each step:
    both wait for the lock the wedge holds. SIGQUIT makes it quit at once.
    The edge image has no shell, so the command runs in a debug container
    that shares the edge's processes. It uses the pod's own sandboxd image,
-   which is already on the node. You need permission to patch
-   `pods/ephemeralcontainers`. The finished debug container stays listed
-   in the pod until the pod is replaced.
+   which is already on the node. The last line prints the debug
+   container's output once it has started. You need
+   permission to patch `pods/ephemeralcontainers`, which many incident
+   roles lack: then ask a cluster admin to run this step. There is no
+   other way today to restart only the edge. The finished debug container
+   stays listed in the pod until the pod is replaced.
 2. The new Caddy starts with only its base config: no `:443` listener and
    no sandbox routes. sandboxd puts them back when it starts, and not
    before ([#1967](https://github.com/aerol-ai/microvm/issues/1967)):
    sandbox links through this pod stay down until step 2. A sandboxd
-   restart keeps every sandbox running. You need permission to create
-   `pods/exec`.
+   restart is the same event as an agent upgrade: sandboxes keep running.
+   You need permission to create `pods/exec`.
 
-Both commands pick the process by name, never by number. With WASM, V8 or
-Firecracker sandboxes, or external storage, the pod's containers share one
-process list, and process 1 is the pod's pause process. A signal to it
-restarts the whole pod and ends every sandbox. `-x -f sandboxd` matches
-only the agent's sandboxd, not the egress container's
-`sandboxd egress-gateway`.
+Which process matches:
+
+- `-x caddy` takes a process named exactly `caddy`; `-x -f sandboxd`
+  takes one whose whole command line is `sandboxd`. That leaves out the
+  egress container's `sandboxd egress-gateway`.
+- `-P 0` takes only a process whose parent is outside the pod: the first
+  process of a container. This matters when the pod's containers share one
+  process list. The chart does that with WASM, V8, Firecracker or external
+  storage on, in privilege mode `single`. The list then also holds every
+  process in the pod's container sandboxes, and a customer's program can
+  be called `caddy` or `sandboxd`. A sandbox's processes have a parent
+  inside the pod, so `-P 0` leaves them out.
+- Never type a process number into a signal command. In a pod with one
+  process list, process 1 is the pod's pause process, and a signal to it
+  restarts the whole pod and ends every sandbox.
 
 **Check** that a sandbox link on that pod answers, and that its sandboxd
 log has `caddy reloaded its certificates`.
