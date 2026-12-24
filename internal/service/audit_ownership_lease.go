@@ -268,6 +268,19 @@ func (s *Service) resolveAuditBinding(ctx context.Context, sandboxID string) (au
 		if c == nil {
 			return auditOwnershipLease{}, errAuditIngestBindingStale
 		}
+		// A sandbox this node made while cut off has no placement until it
+		// registers, yet it is this node's and its egress is real: an open
+		// journal row binds it to self, with the record's incarnation, so
+		// none of its audit records is dropped meanwhile.
+		if s.store != nil {
+			inc, held, err := s.store.OpenCutoffJournalIncarnation(ctx, sandboxID)
+			if err != nil {
+				return auditOwnershipLease{}, err
+			}
+			if held {
+				return auditOwnershipLease{incarnationID: strings.TrimSpace(inc), ownedBySelf: true, expiresAt: expiresAt}, nil
+			}
+		}
 		p, ok := c.PlacementOf(sandboxID)
 		// An orphan has no active owner and therefore no legitimate worker. Do
 		// not let a capability retained by the dead owner's process continue to
