@@ -204,6 +204,18 @@ func (a *Agent) resetPlacementFeed(f *agentPlacementFeed) {
 	}
 }
 
+// running reports whether the feed's loop still runs. It returns for good
+// when the server has no change feed (an older build); the view is then the
+// page walk's.
+func (f *agentPlacementFeed) running() bool {
+	select {
+	case <-f.done:
+		return false
+	default:
+		return true
+	}
+}
+
 // takeResetPending reports and clears a reset the loop has not yet waited
 // its spread for.
 func (f *agentPlacementFeed) takeResetPending() bool {
@@ -438,6 +450,10 @@ func (a *Agent) resyncPlacementFeed(ctx context.Context, f *agentPlacementFeed) 
 	}
 	reset := f.resetting
 	f.resetting = false
+	// This walk began after every reset so far, so none still waits for
+	// one (a reset during a resnapshot's wait would otherwise hold the
+	// next poll back by another spread).
+	f.resetPending = false
 	next := make(map[string]Placement, len(walked))
 	for _, p := range walked {
 		if cur, ok := next[p.SandboxID]; !ok || placementAtLeast(p, cur) {

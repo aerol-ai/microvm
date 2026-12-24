@@ -468,11 +468,48 @@ func TestCellGenerationFollowersRunOnResetAndOverflowOnly(t *testing.T) {
 		t.Fatal("an overflow did not reset the followers")
 	}
 	agent.followersStop()
+	agent.followersStop() // Close twice is safe
 	if err := agent.cellGen.confirm(ctx, genID('d'), "none", true, "3"); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(20 * time.Millisecond)
 	if count() != start+2 {
 		t.Fatal("the follower loop ran after it was stopped")
+	}
+}
+
+// A feed whose loop stopped (the server has no change feed) leaves the view
+// to the page walk: the reset counts the view reset at the event, so the
+// ingress reconcile does not wait for a walk landing that never comes, and
+// the gauge is not left at 1.
+func TestAgentPlacementFeedResetOnAStoppedFeed(t *testing.T) {
+	agent := newAgentControlPlaneHarness(t, http.NotFoundHandler())
+	done := make(chan struct{})
+	close(done)
+	agent.feed = &agentPlacementFeed{rows: map[string]Placement{}, done: done}
+	cellGenerationResettingPlacements.Set(0)
+	agent.resetCellGenerationFollowers(CellGenerationEvent{ID: genID('b'), Previous: genID('a'), Reset: true, Cut: "5"})
+	if agent.PlacementViewResets() != 1 || cellGenerationResettingPlacements.Value() != 0 {
+		t.Fatalf("stopped feed: view resets %d, resetting %d", agent.PlacementViewResets(), cellGenerationResettingPlacements.Value())
+	}
+}
+
+// A walk that lands after a reset clears the reset's pending wait: it began
+// after the reset, so the loop must not wait a spread again before its next
+// poll (a reset during a resnapshot's wait).
+func TestAgentPlacementFeedLandingClearsAPendingReset(t *testing.T) {
+	cp := &restoreControlPlane{}
+	cp.set(placementHistory{rows: []Placement{keepRow("sb1", "w1", 20)}, head: 30})
+	agent := newAgentControlPlaneHarness(t, cp, Member{NodeID: "worker-self", Alive: true, Role: config.NodeRoleWorker})
+	f := &agentPlacementFeed{rows: map[string]Placement{"sb0": keepRow("sb0", "w1", 5)}, loadedOnce: true}
+	agent.feed = f
+	agent.resetPlacementFeed(f)
+	if err := agent.resyncPlacementFeed(context.Background(), f); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.resetPending || f.resetting || !f.synced || f.cursor != 30 {
+		t.Fatalf("after the landing: pending %v, resetting %v, synced %v, cursor %d", f.resetPending, f.resetting, f.synced, f.cursor)
 	}
 }

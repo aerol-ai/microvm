@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"expvar"
+	"sync"
 	"time"
 )
 
@@ -41,9 +42,12 @@ func init() {
 // a.feed, which startPlacementFeed sets.
 func (a *Agent) startCellGenerationFollowers(events <-chan CellGenerationEvent, unsubscribe func()) {
 	done := make(chan struct{})
+	var once sync.Once
 	a.followersStop = func() {
-		close(done)
-		unsubscribe()
+		once.Do(func() {
+			close(done)
+			unsubscribe()
+		})
 	}
 	go func() {
 		for {
@@ -79,9 +83,10 @@ func (a *Agent) resetCellGenerationFollowers(ev CellGenerationEvent) {
 	cellGenerationResets.Add("denied", 1)
 	logReset("denied")
 
-	if a.feed == nil {
-		// No feed: the view is the page walk, and a walk that starts from
-		// now on reads the new history.
+	if a.feed == nil || !a.feed.running() {
+		// No feed, or one that stopped (a server without the change feed):
+		// the view is the page walk, and a walk that starts from now on
+		// reads the new history.
 		a.resetPlacementMarks()
 		a.placementViewResets.Add(1)
 		return
