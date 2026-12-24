@@ -166,6 +166,15 @@ func Classify(err error) Classification {
 	// the metric and this node's log, never to the caller.
 	case errors.Is(err, rootclient.ErrRefused):
 		return Classification{Status: http.StatusInternalServerError, Message: "internal error: the node's root helper refused a call this node made", Log: true, LogLevel: slog.LevelError}
+	// A remote-mode node reached no node of its control cell (the link is
+	// cut): nothing ran there, so retryable, with a code an SDK can act on.
+	// Above every service sentinel: a service that wraps the cut in its own
+	// error (a sandbox token mint wraps it in ErrSandboxTokensUnavailable,
+	// "no server key loaded") still answers the cut, since the only fix is
+	// the link coming back. Above the transport cases too: the error wraps
+	// the dial failure that proved it, and that one's answer has no code.
+	case errors.Is(err, cluster.ErrOrchestratorUnreachable):
+		return Classification{Status: http.StatusServiceUnavailable, Code: models.ErrorCodeOrchestratorUnreachable, RetryAfter: cluster.OrchestratorUnreachableRetryAfterSeconds, Message: OrchestratorUnreachableMessage, LogLevel: slog.LevelWarn, Log: true}
 	case errors.Is(err, store.ErrNotFound):
 		return Classification{Status: http.StatusNotFound, Message: "sandbox not found", Kind: ErrKindNotFound}
 	// A keyed create whose Idempotency-Key was used with a different request.
@@ -569,12 +578,6 @@ func Classify(err error) Classification {
 	// name an internal address or host; the error goes to this node's log.
 	case errors.Is(err, cluster.ErrClusterTLS):
 		return Classification{Status: http.StatusInternalServerError, Message: "internal error: this node's TLS connection to another cluster node failed; an operator must check the cluster certificates", Log: true, LogLevel: slog.LevelError}
-	// A remote-mode node reached no node of its control cell (the link is
-	// cut): nothing ran there, so retryable, with a code an SDK can act on.
-	// Above the transport cases below: the error wraps the dial failure
-	// that proved it, and that one's answer has no code.
-	case errors.Is(err, cluster.ErrOrchestratorUnreachable):
-		return Classification{Status: http.StatusServiceUnavailable, Code: models.ErrorCodeOrchestratorUnreachable, RetryAfter: cluster.OrchestratorUnreachableRetryAfterSeconds, Message: OrchestratorUnreachableMessage, LogLevel: slog.LevelWarn, Log: true}
 	// A write that found no reachable leader: an election is in flight.
 	// Retryable, and worded without the error itself, which names the old
 	// leader's internal address.

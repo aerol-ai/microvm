@@ -143,6 +143,8 @@ type feedCluster struct {
 	*cluster.Noop
 	since int64
 	reads int
+	// signErr, when set, is what a sandbox token sign returns.
+	signErr error
 }
 
 func (c *feedCluster) FetchSigningKeys(context.Context) (cluster.SigningKeys, error) {
@@ -151,6 +153,9 @@ func (c *feedCluster) FetchSigningKeys(context.Context) (cluster.SigningKeys, er
 }
 
 func (c *feedCluster) SignSandboxToken(context.Context, cluster.SandboxTokenSignRequest) (cluster.SandboxTokenSignResponse, error) {
+	if c.signErr != nil {
+		return cluster.SandboxTokenSignResponse{}, c.signErr
+	}
 	return cluster.SandboxTokenSignResponse{}, errors.New("not here")
 }
 
