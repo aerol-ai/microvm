@@ -130,9 +130,11 @@ cell.
    cannot join; running nodes keep working.
 2. Re-enroll with a new credential, as in
    [Re-enroll a data plane](#re-enroll-a-data-plane), steps 1 to 3.
-3. Find what it did. `aerolvm access review --since <when it may have
-   leaked> --export-dir <dir>` (or `--export s3://<bucket>[/<prefix>]`)
-   lists the token's calls. Then check:
+3. Find what it did. `aerolvm audit search --since <when it may have
+   leaked> --export-dir <dir> --caller <tok_id> --limit 0` (or
+   `--export s3://<bucket>[/<prefix>]` in place of `--export-dir`) lists
+   each call the token made: when, the route, and the ID it acted on
+   (`target=`). Then check:
    - `aerolvm get jointokens`: revoke each join token it made with
      `aerolvm delete jointoken <id>`;
    - `aerolvm get nodes`: delete each node that is not one of yours with

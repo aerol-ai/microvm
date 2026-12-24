@@ -195,6 +195,11 @@ survivor or replacement node.
 
 ## After a Control Cell Restore: Re-apply Revocations
 
+**Before the restore**, read the part on sandboxes made after the backup,
+at the end of this section. Within minutes of the restore, workers destroy
+the ones older than about an hour, and the one setting that keeps them
+must change first.
+
 A backup holds the cluster's records as they were when it was taken. So a
 restore brings back what was revoked after that:
 
@@ -212,19 +217,32 @@ keeps running sees no token change the cell makes until the cell's count
 passes the point the gateway had read to: it keeps the revokes it already
 saw, but a new token, or a revoke you make now, may not reach it. A
 gateway that restarts reads the whole list again, with the revoked tokens
-in it.
+in it. Workers work the same way: a worker checks the token again on
+every call a gateway forwards to it (exec, files and the rest).
+
+Tokens made between the backup and the restore are not in the restored
+cell. A gateway or worker that keeps running still takes them, until it
+restarts. After the restarts in steps 5 and 6 they are refused: make them
+again with `aerolvm token create`, and give them to their users.
 
 As soon as the restored cell has a leader:
 
 1. Do not restart gateways or workers yet: a restart now loads the
    restored list, with the revoked tokens back in it.
-2. Find what was revoked since the backup. For tokens:
-   `aerolvm access review --since <backup time> --export-dir <dir>` (or
-   `--export s3://<bucket>[/<prefix>]`) reads the audit export and lists
-   every token revoked in that time, and who did it. For nodes and join
-   tokens, read the delete calls in the same audit export (sandboxd
-   records every call that changes something, unless
-   `SB_AUDIT_API_RECORDS=off`).
+2. Find what was revoked or deleted since the backup:
+
+   ```
+   aerolvm audit search --since <backup time, RFC3339> --export-dir <dir> \
+     --kind api --result ok --limit 0 \
+     | grep -E '"DELETE /v1/(tokens|cluster/nodes|cluster/join-tokens)/\{id\}"'
+   ```
+
+   Use `--export s3://<bucket>[/<prefix>]` in place of `--export-dir` to
+   read the export from S3. Each line is one call: when, who
+   (`caller=`), and the ID it removed (`target=`). `/v1/tokens/` is an API
+   token, `/v1/cluster/nodes/` a node, and `/v1/cluster/join-tokens/` a
+   join token. sandboxd records every call that changes something,
+   unless `SB_AUDIT_API_RECORDS=off`.
 3. Revoke each one again with the command in the table.
 4. Check that `aerolvm token list`, `aerolvm get nodes` and
    `aerolvm get jointokens` no longer show them.
@@ -234,18 +252,53 @@ As soon as the restored cell has a leader:
    replacement is ready before the next
    ([AerolVMGatewayCellLinkDown](kubernetes.md#aerolvmgatewaycelllinkdown)
    says how a new gateway pod joins the load balancer).
+6. Then restart the workers, one at a time. Until a worker restarts, it
+   refuses (401) every token made after the restore on each call a
+   gateway forwards to it, and it does not see the revokes from step 3.
+   Restart only the server on the worker, never the machine or the pod.
+   Its sandboxes keep running; only calls to them fail until the server
+   is back.
+   - On a VM: `sudo systemctl restart sandboxd`. Wait until it answers
+     before the next worker.
+   - On Kubernetes: restart only the `agent` container, with
+     `kubectl -n <namespace> exec <pod> -c agent -- /bin/bash -c 'kill 1'`.
+     Wait until the pod is ready again before the next worker. Never
+     delete a worker pod: that ends every sandbox on it.
 
 On a remote cell (BYOC), API tokens, join tokens and your gateways and
 workers are the customer's admin's to revoke or delete
 ([who may call what](byoc-fleet-tickets.md#who-may-call-what-on-a-remote-cell)).
 So Aerol restores the cell, and the customer's admin runs the steps above.
 
-Sandboxes made after the backup are not in the restored cell. When a
-worker next checks its sandboxes against a cell with more than one
-server, it destroys each one the cell has no placement for. It keeps a
-sandbox younger than `SB_AUDIT_DELETED_GRACE` (1 hour by default) less
-1 minute, and places it again. A cell with one server places them all
-again instead.
+Sandboxes made after the backup are not in the restored cell. Each
+worker checks its sandboxes against the cell every
+`SB_RECONCILE_INTERVAL` (5 minutes by default), restart or not. So within
+minutes of the restore, for each sandbox the cell has no placement for:
+
+- Younger than `SB_AUDIT_DELETED_GRACE` (1 hour by default) less
+  1 minute: the worker places it again, and it keeps working.
+- Older: the worker destroys it. Its running programs and the files
+  inside it are gone, and its owner has to make it again.
+
+On a cell with one server, that server places its own sandboxes again,
+whatever their age. Workers follow the rule above.
+
+To keep more of them, raise `SB_AUDIT_DELETED_GRACE` on every worker,
+**before the restore**, to more than the backup's age (24h at most). A
+worker reads it only when it starts:
+
+- On a VM: set it in `/etc/sandboxd/sandboxd.env`, then
+  `sudo systemctl restart sandboxd`, one worker at a time. Sandboxes keep
+  running.
+- On Kubernetes: `worker.extraEnv` reaches a worker only when its pod is
+  made, and a new pod ends the sandboxes on it. So on a running install
+  this buys no time. Set it ahead, in `worker.extraEnv`, if you want this
+  room after a restore.
+
+The setting also keeps the cell's record of each sandbox that worker
+deletes for that long (at most `SB_AUDIT_DELETED_INDEX_MAX` records in
+all, 100000 by default). Set it back once the workers have placed their
+sandboxes again.
 
 Not built yet (plans/managed-sandbox-plane.md Phase 3 item 7): a cell
 generation that makes every node read the whole token list again after a

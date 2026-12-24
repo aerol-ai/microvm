@@ -101,7 +101,7 @@ func TestCanAdmitIsCountedNotMinned(t *testing.T) {
 // TestIdentityRowMetricsAreRegistered keeps the "Identity and access" row of
 // the D9 dashboard (plans/identity-and-access.md §5.15) real past the
 // fixture: every aerolvm_* name its panels query must be registered in the
-// Go tree, as the string literal an expvar.New*/Publish call names. A metric
+// Go tree (registrationLiteral). A metric
 // renamed or removed in code fails here, not on an empty production panel.
 func TestIdentityRowMetricsAreRegistered(t *testing.T) {
 	rowMetricsRegistered(t, "d9-security-isolation.json", "Identity and access")
@@ -135,6 +135,15 @@ func TestDataPlaneDashboardMetricsAreRegistered(t *testing.T) {
 		})
 	}
 }
+
+// registrationLiteral finds a metric name where Go registers it: the first
+// argument of a call (expvar.NewMap, expvar.Publish,
+// scaleobs.NewDurationBuckets, a package's own gauge helper), a
+// client_golang collector's Name field, or a named constant a registration
+// uses (usagemetrics.MetricReservedCPU = "…"). Any other quoted name is not
+// a registration: cmd/aerolvm's support allowlist quotes the link metrics
+// as map keys, so a rename in internal/cluster/link.go passed this check.
+var registrationLiteral = regexp.MustCompile(`(?:\w\(\s*|\bName:\s*|\w\s*=\s*)"(aerolvm_[a-z0-9_]+)"`)
 
 func rowMetricsRegistered(t *testing.T, dashboard, row string) {
 	t.Helper()
@@ -180,9 +189,8 @@ func rowMetricsRegistered(t *testing.T, dashboard, row string) {
 		t.Fatalf("%s has no %q row with panels; the check would pass vacuously", dashboard, row)
 	}
 	registered := map[string]bool{}
-	literalRE := regexp.MustCompile(`"(aerolvm_[a-z0-9_]+)"`)
 	// operator/ is its own Go module; its metrics are client_golang
-	// collectors whose Name is the same kind of literal.
+	// collectors, registered by their Name field.
 	for _, dir := range []string{"cmd", "internal", "pkg", "operator"} {
 		err := filepath.WalkDir(filepath.Join(root, dir), func(path string, d os.DirEntry, err error) error {
 			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
@@ -192,7 +200,7 @@ func rowMetricsRegistered(t *testing.T, dashboard, row string) {
 			if err != nil {
 				return err
 			}
-			for _, m := range literalRE.FindAllStringSubmatch(string(src), -1) {
+			for _, m := range registrationLiteral.FindAllStringSubmatch(string(src), -1) {
 				registered[m[1]] = true
 			}
 			return nil
