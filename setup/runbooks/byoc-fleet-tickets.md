@@ -9,9 +9,12 @@ makes to a cell's servers carries a fleet ticket (`pkg/fleetticket`):
 - living five minutes at most, with up to a minute of clock skew;
 - taken once, by the cell's leader, which serves every ticket call.
 
-A server of a remote cell (a server with `SB_CLUSTER_LINK_LISTEN`) checks
-it in `pkg/api/fleet_ticket.go`. The routes a ticket opens, and the action
-each needs, are the rows with `FleetTicket` in
+A remote (managed) cell is exactly a cluster whose servers set
+`SB_CLUSTER_LINK_LISTEN`: the link that the customer's gateways dial
+(`config.RemoteCell`). Flat clusters, single nodes and self-hosted
+clusters without the link keep today's rules. A server of a remote cell
+checks tickets in `pkg/api/fleet_ticket.go`. The routes a ticket opens,
+and the action each needs, are the rows with `FleetTicket` in
 `internal/routetable/routetable.go`.
 
 ## Settings
@@ -81,6 +84,7 @@ with the reason as `key2`.
 | `replay_cache_full` | 503 | The leader holds 100,000 live tickets. | Only Aerol's key makes tickets: find the flood at the fleet manager. It clears as tickets expire. |
 | `no_leader` | 503 | The cell has no leader right now. | Wait for the election (`Retry-After: 1`). The ticket was not spent: send it again. |
 | `not_leader` | 503 | A server forwarded the call, and the leader moved on the way. | Send the same ticket again. A steady rise means leadership is flapping: check the servers. |
+| `new_leader` | 503 | The leader is new (an election or a restart), and the ticket was signed before its term fence. | Wait `Retry-After`, sign a new ticket, send it. The old ticket never becomes good. A rise outside elections means the fleet manager's clock is behind: check NTP. |
 
 A follower that cannot reach the leader answers `503` with "the cell's
 leader cannot be reached from this server"; the ticket was not spent. A
@@ -100,22 +104,43 @@ and writes the one audit record. So the same ticket sent to two servers,
 or twice to one, meets the one record on the leader, and the second copy
 is refused (`replay`).
 
-What is left: the leader keeps its record in memory. After a leader
-change or a leader restart, a copy of a ticket the old leader took can be
-taken once more, until the ticket expires (five minutes at most). It can
-only repeat the exact call the ticket names, and every call a ticket opens
-sets a state (stopped, cordoned, finalized), so a call run twice leaves the
-cell as once.
+The leader keeps that record in memory, so a new leader, or the same
+server after a restart, does not know what was taken before. The term
+fence covers this. A leader takes only tickets signed at least 62 seconds
+after it began to lead: 60 seconds for a fleet manager clock that runs
+ahead, plus 2 seconds of slack. A ticket the old leader took was signed
+before that, so it cannot run again. A leader that lost its place stops
+leading within half a second (Raft's leader lease), so it cannot take a
+new ticket either.
+
+The cost: for about a minute after each election (up to 67 seconds after
+a restart), every ticket gets `503` (`new_leader`) with `Retry-After`. The
+fleet manager waits, signs a new ticket, and sends it. A ticket signed
+before the fence never becomes good. The fence assumes the fleet
+manager's clock and the cell's clocks are within a minute of each other,
+which the ticket's time check needs too. Keep NTP on.
+
+Why not record ticket ids in Raft: every ticket call would wait for a Raft
+write before it runs; the state machine and its snapshots would carry a
+table of short-lived ids with its own expiry sweep; and a new Raft command
+is a change that every server's log replay must understand forever. The
+fence needs no new state, and elections are rare.
 
 ## Audit
 
-Each ticket call writes one api record through the cell's audit log, with
-the default `SB_AUDIT_API_RECORDS` (mutations): the caller is
-`fleet_ticket:<ticket id>` with the person's name, the request names the
-route and target, and the reason is `fleet_ticket action=<action>: <why>`.
-With `SB_AUDIT_API_RECORDS=off` no record is written; the `fleet ticket
-taken` log line still is. A ticket refused for its call is a denied record
-that names the ticket; a ticket that is no good is an `auth_denied` record.
+Each ticket call writes one api record through the cell's audit log: the
+caller is `fleet_ticket:<ticket id>` with the person's name, the request
+names the route and target, and the reason is
+`fleet_ticket action=<action>: <why>`. A ticket refused for its call is a
+denied record that names the ticket. Both are written even with
+`SB_AUDIT_API_RECORDS=off`: that setting is the customer's switch for
+their own calls, and these records are the customer's account of what
+Aerol did. The customer's own calls, and a ticket that is no good (an
+`auth_denied` record), follow the setting as before.
+
+One case writes no record for anyone: the cluster's audit gate is closed
+while a live member runs a build too old to read caller records. The
+`fleet ticket taken` log line is still written.
 
 Aerol's own action log (managed plane Phase 4 g) is not built yet. It
 plugs in through `api.WithFleetTicketActionLog`, which gets each ticket
