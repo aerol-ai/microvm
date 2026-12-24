@@ -117,6 +117,8 @@ containers:
       # Asking a server for the owner on every routed request costs the
       # servers by traffic; the cache costs them by sandbox (E3).
       - { name: SB_CLUSTER_OWNER_CACHE, value: "true" }
+      # As on the workers: no Service publishes the host-port range.
+      - { name: SB_EXPOSE_TCP, value: "false" }
       {{- if $gateway }}
       # The gateway serves sandbox links by SNI, and SSH. Ingress proxy
       # routing (C11, plans/ingress-proxy-routing.md) stays off here for now:

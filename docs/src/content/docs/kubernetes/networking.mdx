@@ -29,6 +29,8 @@ The edge is AerolVM's build of Caddy, in a container named `edge`. Where it runs
 
 The edge serves HTTPS only. There is no port 80 and no redirect from `http://`, so clients use `https://` addresses.
 
+Raw TCP ports are off on Kubernetes. A [TCP port](/tcp-ports/) gets an address on a port from a pool of about 1,000, and the Service above lets in none of them. So the chart sets `SB_EXPOSE_TCP=false`, and exposing a port with `protocol: "tcp"` fails with a 501 error, code `tcp_expose_unavailable`. Before, it returned a `tcp://` address that reached nothing. Use `protocol: "tls"` instead: TLS ports go through port 443, so they work here.
+
 ### Step 1: Get a certificate
 
 The certificate covers the domain and its wildcard (`sandboxes.example.com` and `*.sandboxes.example.com`). It comes from [cert-manager](https://cert-manager.io), so install cert-manager first, with an issuer that can sign a wildcard:

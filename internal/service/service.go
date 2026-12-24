@@ -2296,6 +2296,14 @@ func (s *Service) replayExposedPorts(ctx context.Context, id string, exposedPort
 					"sandbox_id", id, "port", port)
 				continue
 			}
+			if errors.Is(err, ErrTCPExposeUnavailable) {
+				// A tcp port stored before SB_EXPOSE_TCP=false: the same
+				// reasoning. The placement keeps its record, but this owner
+				// stores no row for it, so it is no longer listed here.
+				s.logger.Info("cluster: a stored tcp port is not exposed again; this install publishes no host-port range (SB_EXPOSE_TCP=false)",
+					"sandbox_id", id, "port", port)
+				continue
+			}
 			s.logger.Warn(failMsg,
 				"sandbox_id", id, "port", port, "protocol", route.Protocol, "host_port", route.HostPort, "err", err)
 			if firstErr == nil {
@@ -4452,6 +4460,7 @@ func (s *Service) GetSandboxWithOptions(ctx context.Context, id string, opts Get
 	s.attachFailoverReady(ctx, sb)
 	sb.EgressStatus = s.EgressStatus(ctx, sb)
 	s.showEgressProfiles(ctx, sb)
+	s.hideUnservedTCPLinks(sb)
 	if opts.IncludeEnv {
 		env, loadErr := s.loadEnv(ContextWithSecretAuditCorrelation(ctx, opts.CorrelationID), id, sb.AuditIncarnationID)
 		if loadErr != nil {
@@ -4486,6 +4495,9 @@ func (s *Service) ListSandboxesWithOptions(ctx context.Context, tagFilter map[st
 	// and internal callers see all. Applied before the tag filter so a tenant
 	// can't tag-probe across owners.
 	sandboxes = filterByOwnerScope(ctx, sandboxes)
+	for _, sb := range sandboxes {
+		s.hideUnservedTCPLinks(sb)
+	}
 	if len(tagFilter) == 0 {
 		s.attachFailoverReadyAll(ctx, sandboxes)
 		if err := s.applyListEnvOptions(ctx, sandboxes, opts); err != nil {
@@ -6495,6 +6507,13 @@ func (s *Service) exposePortLocked(ctx context.Context, id string, port int, pro
 	// so a refused call changes nothing.
 	if isPodSandbox(sandbox) {
 		return models.ExposePortResponse{}, ErrPodLinksUnsupported
+	}
+	// No ingress of this install publishes the host-port range. Before the
+	// public flip and the host-port reservation, so a retry reserves
+	// nothing. A port already stored as tcp is refused too: its URL is
+	// just as dead.
+	if canonicalProto == models.ExposedPortProtocolTCP && s.cfg.TCPExposeOff {
+		return models.ExposePortResponse{}, ErrTCPExposeUnavailable
 	}
 	// IRON RULE (plans/custom-domains.md): a sandbox with custom domains
 	// cannot also publish protocol=tcp/tls exposures. The L4 listener is
