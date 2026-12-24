@@ -298,6 +298,9 @@ type Agent struct {
 	// contact is the last successful control-plane exchange, for /ready
 	// (readiness.go).
 	contact agentContact
+	// cellDown is when this remote-mode node first saw its cell link
+	// down (CellLink.DownSince).
+	cellDown cellLinkDown
 	// leaderProbeHook stands in for Leader in readiness tests. Always nil
 	// in production.
 	leaderProbeHook func() string
@@ -1497,11 +1500,21 @@ func (a *Agent) PlacementViewForShards(filter PlacementShardFilter) ([]Placement
 	return out, v
 }
 
-// maxPlacementPages bounds the page walk. At MaxPlacementPageLimit rows per
-// page this covers far more than the 100k-sandbox target; it exists so a
-// control plane that keeps emitting cursors cannot spin a reconcile tick
-// forever.
+// maxPlacementPages bounds the page walk. At agentPlacementPageLimit rows
+// per page it covers 1,024,000 rows, ten times the 100k-sandbox target; it
+// exists so a control plane that keeps emitting cursors cannot spin a
+// reconcile tick forever.
 const maxPlacementPages = 1024
+
+// agentPlacementPageLimit is the page size of the agent's walk. The server
+// builds each page under its FSM read lock, and Raft applies wait for that
+// lock: about 2.5 us a row (clone plus the byte-budget marshal), so the
+// server's 5000-row maximum held it about 12 ms a page (20 ms at worst) on
+// 100k wide rows, and 1000 rows about 2.6 ms. The server's work for the
+// whole walk is the same at any page size (about 250 ms at 100k); the
+// price is one round trip a page, 100 instead of 20 at 100k, and a full
+// walk runs only at a feed's start and after a resnapshot.
+const agentPlacementPageLimit = DefaultPlacementPageLimit
 
 // fetchPlacementPages walks the paged endpoint until the cursor is exhausted.
 // Every response stays inside the JSON size ceiling, which one unbounded read
@@ -1512,7 +1525,7 @@ const maxPlacementPages = 1024
 // the walk rather than looping.
 func (a *Agent) fetchPlacementPages(filter PlacementShardFilter) ([]Placement, error) {
 	var out []Placement
-	req := PlacementPageRequest{Limit: MaxPlacementPageLimit, ShardFilter: filter}
+	req := PlacementPageRequest{Limit: agentPlacementPageLimit, ShardFilter: filter}
 	for page := 0; page < maxPlacementPages; page++ {
 		ctx, cancel := context.WithTimeout(context.Background(), controlPlanePlacementRequestTimeout)
 		var resp PlacementPageResponse
@@ -1839,6 +1852,11 @@ func (a *Agent) doControlPlaneBytes(ctx context.Context, method, publicPath, int
 	members := a.controlPlaneMembers()
 	if len(members) == 0 {
 		a.logNoControlPlaneMembers(method, publicPath, internalPath)
+		if a.link != nil {
+			// A gateway drops a cell node from its view when its last
+			// session to it ends, so an empty view is a cut link.
+			return fmt.Errorf("%w: no cell node in view", ErrOrchestratorUnreachable)
+		}
 		return errors.New("cluster agent: no live server-role control-plane members")
 	}
 	leaderCall := isLeaderCall(internalPath)
@@ -1846,6 +1864,12 @@ func (a *Agent) doControlPlaneBytes(ctx context.Context, method, publicPath, int
 		members = a.leaderFirst(members)
 	}
 	var firstErr error
+	// reached turns true for good once a try may have got to a cell node.
+	// Only a remote-mode call that reached none is ErrOrchestratorUnreachable
+	// ("nothing ran"); one that may have run keeps its own error, so the
+	// answer never claims less than may have happened (see
+	// ErrOrchestratorUnreachable for what makes a retried create safe).
+	reached := false
 	for _, m := range members {
 		err := a.tryControlPlaneMember(ctx, m, method, publicPath, internalPath, body, out)
 		// A gateway that holds no session to m refused before any byte
@@ -1869,12 +1893,18 @@ func (a *Agent) doControlPlaneBytes(ctx context.Context, method, publicPath, int
 		if leaderCall && errors.Is(err, ErrNotLeader) {
 			agentNotLeaderTotal.Add(1)
 		}
+		if !neverReachedPeer(err) {
+			reached = true
+		}
 		if isStatus(err, http.StatusServiceUnavailable) || errors.Is(err, ErrNotLeader) || neverReachedPeer(err) {
 			continue
 		}
 		return err
 	}
 	if firstErr != nil {
+		if a.link != nil && !reached {
+			return fmt.Errorf("%w: %w", ErrOrchestratorUnreachable, firstErr)
+		}
 		return firstErr
 	}
 	return ErrNotLeader

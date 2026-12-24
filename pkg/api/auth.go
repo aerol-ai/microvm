@@ -737,7 +737,7 @@ func mapAuthFailure(linkKind string, err error) *authFailure {
 	if errors.As(err, &ticket) {
 		return mapTicketRefusal(linkKind, ticket)
 	}
-	if errors.Is(err, errTicketToLeader) {
+	if errors.Is(err, errTicketToLeader) || errors.Is(err, errServerNodeToLeader) {
 		return &authFailure{kind: linkKind, toLeader: true}
 	}
 	if ce, ok := controlplane.AsCredentialError(err); ok {
@@ -783,6 +783,14 @@ func mapAuthFailure(linkKind string, err error) *authFailure {
 		return &authFailure{status: http.StatusUnauthorized, kind: linkKind, reason: "servers_only"}
 	case errors.Is(err, errAerolOnly):
 		return &authFailure{status: http.StatusForbidden, kind: linkKind, reason: "aerol_only", message: errAerolOnly.Error()}
+	case errors.Is(err, errAerolServerNode):
+		return &authFailure{status: http.StatusForbidden, kind: linkKind, reason: "server_node", message: err.Error()}
+	case errors.Is(err, errServerNodeNoLeader):
+		return &authFailure{status: http.StatusServiceUnavailable, kind: linkKind, reason: "no_leader", message: err.Error(), retryAfter: 1}
+	case errors.Is(err, errServerNodeNotLeader):
+		return &authFailure{status: http.StatusServiceUnavailable, kind: linkKind, reason: "not_leader", message: err.Error(), retryAfter: 1}
+	case errors.Is(err, errServerNodeUnknown):
+		return &authFailure{status: http.StatusServiceUnavailable, kind: linkKind, reason: "role_unavailable", message: err.Error(), retryAfter: 1}
 	case errors.Is(err, errBadTeamHeader):
 		return &authFailure{status: http.StatusBadRequest, kind: linkKind, reason: "bad_team", message: err.Error()}
 	case errors.As(err, &notBound):
@@ -882,12 +890,17 @@ func (s *Server) withAuth(surface authSurface, next http.Handler) http.Handler {
 		credential := surface.credential(s, r)
 		access, failure := s.authenticate(r, credential)
 		if failure != nil && failure.toLeader {
-			// The leader takes the ticket, counts it and records the call.
-			if s.ticketToLeader == nil {
-				writeTicketNoLeader(w)
+			// The leader takes the ticket, or decides the server-node
+			// rule, and counts and records the call.
+			to, noLeader := s.ticketToLeader, writeTicketNoLeader
+			if failure.kind != string(controlplane.PrincipalFleetTicket) {
+				to, noLeader = s.callToLeader, writeServerNodeNoLeader
+			}
+			if to == nil {
+				noLeader(w)
 				return
 			}
-			s.ticketToLeader(w, r)
+			to(w, r)
 			return
 		}
 		s.observeAuth(r, access, failure)

@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"sort"
 	"time"
 )
 
@@ -101,6 +102,24 @@ func (l *placementChangeLog) at(i int) placementChangeEntry {
 	return l.buf[(l.start+i)%len(l.buf)]
 }
 
+// firstAfter is the position of the oldest live entry with index > since,
+// or l.n when there is none. Every poll asks it, under the FSM read lock,
+// and an up-to-date cursor's answer is l.n: a walk from the oldest entry
+// read the whole ring (65,536 entries, about 55 µs) on every idle poll of
+// every gateway, and Raft applies wait behind read locks. Entries are in
+// index order (record resets the ring when an index goes backwards; equal
+// indexes are one multi-row op), so a binary search gives the walk's
+// answer in at most 17 reads.
+func (l *placementChangeLog) firstAfter(since uint64) int {
+	return searchChangesAfter(l.n, since, func(i int) uint64 { return l.at(i).index })
+}
+
+// searchChangesAfter is firstAfter over any index order, so a test can
+// count the entries it reads.
+func searchChangesAfter(n int, since uint64, indexAt func(int) uint64) int {
+	return sort.Search(n, func(i int) bool { return indexAt(i) > since })
+}
+
 // PlacementChange is one sandbox's latest state since a cursor.
 type PlacementChange struct {
 	// Index is the Raft index of the newest change seen for this id in the
@@ -145,10 +164,7 @@ func (f *placementFSM) changesSinceLocked(since uint64) PlacementChangesResponse
 	}
 
 	// Walk the entries newer than since in order, grouping by index.
-	first := 0
-	for first < l.n && l.at(first).index <= since {
-		first++
-	}
+	first := l.firstAfter(since)
 	budget := placementChangesByteBudget
 	pos := map[string]int{} // id -> position in resp.Changes
 	lastComplete := since

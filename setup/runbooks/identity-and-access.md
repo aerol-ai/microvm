@@ -109,6 +109,15 @@ Before that, a call another node passed on with a token this list does not
 have yet also gets that 503 when the node cannot ask a server
 (`aerolvm_identity_mirror_catchup_lookups_total`, `unchecked` or `timeout`).
 
+On a node whose control cell is remote (`SB_CLUSTER_ORCHESTRATOR=remote`),
+the limit is 6 hours, so API tokens keep working through a link cut. A token
+revoked during the cut works on that node until the link is back; the first
+good sync after that applies the revoke, within about 30 seconds (the
+mirror's retry wait is at most 30 seconds, plus one 5-second poll). Set `SB_IDENTITY_MAX_STALE` lower to shorten
+that window. The warning still fires at 30 seconds; the critical alert fires
+only past the node's own limit. A cut link is the usual cause there: see
+[AerolVMCellUnreachable](kubernetes.md#aerolvmcellunreachable).
+
 1. Check the server tier: `GET /v1/cluster/leader` and `/v1/cluster/members`.
    A server tier that is down already blocks creates; fix that first
    (`lost-quorum-recovery.md`).

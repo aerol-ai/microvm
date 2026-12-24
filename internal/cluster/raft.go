@@ -46,10 +46,13 @@ type raftNode struct {
 	// heartbeats is the transport raft was given: pipelines plus the gate
 	// Close shuts before it closes the stores (raft_heartbeat_gate.go).
 	heartbeats *heartbeatGateTransport
-	logStore   closableLogStore
-	stableStr  *raftboltdb.BoltStore
-	snaps      raft.SnapshotStore
-	logger     *slog.Logger
+	// peers is the Raft peer rule on the TLS transport (raft_peer.go); nil
+	// on the plain TCP transport.
+	peers     *raftPeerPolicy
+	logStore  closableLogStore
+	stableStr *raftboltdb.BoltStore
+	snaps     raft.SnapshotStore
+	logger    *slog.Logger
 }
 
 // raftSetupConfig captures the inputs setupRaft needs.
@@ -69,6 +72,10 @@ type raftSetupConfig struct {
 	// listener uses. nil is reserved for isolated unit tests; cluster
 	// configuration requires TLS.
 	TLS *ClusterTLS
+	// RequireServerRole is SB_CLUSTER_RAFT_REQUIRE_ROLE: the Raft transport
+	// refuses a certificate that names no role, and setup refuses this
+	// node unless its own certificate names server (raft_peer.go).
+	RequireServerRole bool
 }
 
 // testTuneRaft is set only by this package's TestMain, to shorten Raft's
@@ -164,11 +171,19 @@ func setupRaft(cfg raftSetupConfig, fsm *placementFSM, logger *slog.Logger) (*ra
 		return nil, fmt.Errorf("raft setup: resolve advertise addr %q: %w", cfg.AdvertiseAddr, err)
 	}
 	var transport *raft.NetworkTransport
+	var peers *raftPeerPolicy
 	if cfg.TLS != nil {
+		if err := checkOwnRaftCertificate(cfg.TLS, cfg.RequireServerRole, logger); err != nil {
+			_ = logStore.Close()
+			_ = stableStore.Close()
+			return nil, err
+		}
 		// mTLS path: build a TLS StreamLayer ourselves and hand it to
 		// NewNetworkTransport. raft.NewTCPTransport doesn't expose this seam,
-		// which is why we duplicate the binding logic.
-		stream, terr := newTLSStreamLayer(cfg.BindAddr, advertise, cfg.TLS.serverConfig(), cfg.TLS.clientConfig())
+		// which is why we duplicate the binding logic. Every Raft peer must
+		// show a server's certificate (raft_peer.go).
+		peers = newRaftPeerPolicy(cfg.RequireServerRole, fsm.peerTrustSnapshot, logger)
+		stream, terr := newRaftStreamLayer(cfg.BindAddr, advertise, cfg.TLS.serverConfig(), cfg.TLS.clientConfig(), peers)
 		if terr != nil {
 			_ = logStore.Close()
 			_ = stableStore.Close()
@@ -223,6 +238,7 @@ func setupRaft(cfg raftSetupConfig, fsm *placementFSM, logger *slog.Logger) (*ra
 		_ = stableStore.Close()
 		return nil, guard.refusedOr(fmt.Errorf("raft setup: NewRaft: %w", err), logger)
 	}
+	peers.setServers(raftServersOf(r))
 
 	if cfg.BootstrapCluster {
 		bootstrap := raft.Configuration{
@@ -244,6 +260,7 @@ func setupRaft(cfg raftSetupConfig, fsm *placementFSM, logger *slog.Logger) (*ra
 		transport:  transport,
 		pipelines:  pipelines,
 		heartbeats: heartbeats,
+		peers:      peers,
 		logStore:   logStore,
 		stableStr:  stableStore,
 		snaps:      snaps,
