@@ -2,6 +2,7 @@ package v1
 
 import (
 	"context"
+	"crypto/x509"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
+	"github.com/aerol-ai/microvm/pkg/identitywire"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -113,7 +115,8 @@ func (h *handlers) forwardTokenWrite(w http.ResponseWriter, r *http.Request) boo
 // clusterInternalAPITokenWrite applies a peer's token write on the leader,
 // or forwards it one hop there. FSM verdicts travel in a 200 body so they
 // survive the hops; anything else is a 503 the caller retries elsewhere.
-// Only a server may send one (IsTokenWritePeer). Every write
+// Only a server may send one (IsTokenWritePeer), or on a split cell a
+// gateway its own signed creates (tokenWriteRefusal). Every write
 // is recorded here with the sending node and the record's created_by, a
 // refused one at most once a minute per node (RecordInternalTokenWrite):
 // the cluster.internal routes are otherwise never recorded (api_audit.go).
@@ -130,16 +133,15 @@ func (h *handlers) clusterInternalAPITokenWrite(w http.ResponseWriter, r *http.R
 		apihttp.WriteError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	peerID, _ := r.Context().Value(clusterPeerNodeIDContextKey{}).(string)
-	checker, ok := h.deps.Service.Cluster().(tokenWritePeerChecker)
-	if !ok || !checker.IsTokenWritePeer(peerID) {
+	peerID, leaf := internalPeer(r)
+	if why := h.tokenWriteRefusal(peerID, leaf, req); why != "" {
 		if h.deps.Logger != nil {
-			h.deps.Logger.Warn("cluster: refused an API token write from a node that may not send one", "peer", peerID,
-				"token_id", tokenWriteID(req), "created_by", req.Token.CreatedBy)
+			h.deps.Logger.Warn("cluster: refused an API token write from a node that may not send it", "peer", peerID,
+				"token_id", tokenWriteID(req), "created_by", req.Token.CreatedBy, "why", why)
 		}
 		h.deps.Service.RecordInternalTokenWrite(r.Context(), peerID, req, http.StatusForbidden, true)
 		apihttp.WriteJSON(w, http.StatusOK, cluster.APITokenWriteOutcome(
-			fmt.Errorf("%w: node %q is not a server", cluster.ErrAPITokenWriterRefused, peerID)))
+			fmt.Errorf("%w: %s", cluster.ErrAPITokenWriterRefused, why)))
 		return
 	}
 	resp, err := writer.WriteAPIToken(r.Context(), req)
@@ -155,6 +157,46 @@ func (h *handlers) clusterInternalAPITokenWrite(w http.ResponseWriter, r *http.R
 	}
 	h.deps.Service.RecordInternalTokenWrite(r.Context(), peerID, req, http.StatusOK, false)
 	apihttp.WriteJSON(w, http.StatusOK, resp)
+}
+
+// tokenWriteRefusal says why the peer that sent req may not write it, or
+// "" when it may. A server writes any token write. On a split cell
+// (plans/managed-sandbox-plane.md Phase 4i) a gateway also writes the
+// tokens it makes there, and nothing else:
+//   - only on a cell that serves the link: a flat cluster's gateways make
+//     no tokens;
+//   - only a create, and only one it signed: the data plane takes a token
+//     only with the customer's signature, so an unsigned one from a
+//     gateway is a mistake or a forgery. A revoke goes to a server with
+//     the caller's own credential, as today;
+//   - never one of the cell's own credentials: an enrollment token, or a
+//     token named as the Kubernetes operator's, which the servers take on
+//     routes that are Aerol's on a remote cell (pkg/api fleet_ticket.go
+//     aerolOnly). The customer's gateway must not mint those.
+//
+// The gateway's role comes from its verified certificate and admitted
+// record (cluster.PeerRole), never from the request. A worker gets
+// nothing: it never makes tokens.
+func (h *handlers) tokenWriteRefusal(peerID string, leaf *x509.Certificate, req cluster.APITokenWriteRequest) string {
+	if checker, ok := h.deps.Service.Cluster().(tokenWritePeerChecker); ok && checker.IsTokenWritePeer(peerID) {
+		return ""
+	}
+	if cluster.PeerRole(h.deps.Service.Cluster(), peerID, leaf) != cluster.JoinRoleIngress {
+		return fmt.Sprintf("node %q is not a server", peerID)
+	}
+	switch {
+	case !h.servesLink():
+		return fmt.Sprintf("gateway %q: only a cell that serves the link takes tokens from its gateways", peerID)
+	case req.Delete:
+		return fmt.Sprintf("gateway %q: a gateway sends a revoke with the caller's own credential, never as itself", peerID)
+	case len(req.Token.Signed) == 0:
+		return fmt.Sprintf("gateway %q: a gateway writes only token records it signed", peerID)
+	case req.Token.Role == controlplane.RoleEnrollment:
+		return fmt.Sprintf("gateway %q: enrollment tokens are made on the cell only", peerID)
+	case identitywire.IsOperatorTokenName(req.Token.Name):
+		return fmt.Sprintf("gateway %q: the %s* names are the cell's operator tokens", peerID, identitywire.OperatorTokenPrefix)
+	}
+	return ""
 }
 
 // tokenWriteID is the token a write names: the record's for a create, the
