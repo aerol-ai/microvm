@@ -1824,6 +1824,13 @@ func (h *handlers) clusterInternalPlacementChanges(w http.ResponseWriter, r *htt
 	if refuseStalePlacementRead(w, c) {
 		return
 	}
+	// A restore's new generation id can commit while the poll is parked:
+	// what it read may be the new history, under the node's old id. A read
+	// answered 503 is read again; it is never a write run twice.
+	if cluster.CellGenerationMoved(r.Context(), c) {
+		cluster.RefuseCellGenerationMoved(w)
+		return
+	}
 	for i := range resp.Changes {
 		if resp.Changes[i].Placement != nil {
 			redactPlacementSecretFields(resp.Changes[i].Placement)

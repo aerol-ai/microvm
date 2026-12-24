@@ -45,6 +45,11 @@ func maybeRecoverRaftClusterFromPeersFile(
 	if err != nil {
 		return fmt.Errorf("raft recovery: parse %s: %w", path, err)
 	}
+	// Recovery keeps only this server's log: what the lost servers
+	// committed past it is gone, so the cell gets a new generation id.
+	if err := markRecoverQuorumGeneration(cfg.DataDir, cfg.NodeID, configuration, logStore, snaps, logger); err != nil {
+		return fmt.Errorf("raft recovery: %w", err)
+	}
 	recoveryFSM := newPlacementFSMWithRecoveryStore(fsm.recoveryStore)
 	// Recovery applies the whole local log with this build and saves the
 	// result as the new snapshot, so it asks setupRaft's version guard too

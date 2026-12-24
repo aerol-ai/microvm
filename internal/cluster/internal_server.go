@@ -71,6 +71,9 @@ type internalServer struct {
 	// Installed by New on an orchestrator node with the link; nil
 	// elsewhere, which answers 404.
 	capacityPush atomic.Pointer[capacityPushFunc]
+	// cellGen is the cell generation rules (cell_generation_wire.go),
+	// installed by New; nil answers every route as before.
+	cellGen atomic.Pointer[cellGenerationGate]
 	// orchestratorWall is the data-route wall on this listener's own
 	// routes (route_wall.go): set on a remote-mode agent only.
 	orchestratorWall atomic.Bool
@@ -141,13 +144,39 @@ func startInternalServer(bindAddr string, ct *ClusterTLS, applyHandler func(cont
 func (s *internalServer) registerRoutes(mux routeMux, applyHandler func(context.Context, []byte) error) {
 	route := func(pattern string, serve func(w http.ResponseWriter, r *http.Request, peerID string)) {
 		mux.Handle(pattern, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// The cell generation (cell_generation_wire.go) is outermost:
+			// every answer, a refusal included, carries the id.
+			gate := s.cellGenerationGate()
+			if gate != nil {
+				cur, _, _ := gate.cellGenerationServing()
+				stampCellGeneration(w, cur.ID)
+			}
 			peerID, ok := s.authorizePeerRequest(w, r)
 			if !ok || s.walls(w, r, pattern) {
 				return
 			}
-			serve(w, r, peerID)
+			if gate == nil {
+				if pattern == cellGenerationProbePattern {
+					http.Error(w, "cluster: no cell generation here", http.StatusServiceUnavailable)
+					return
+				}
+				serve(w, r, peerID)
+				return
+			}
+			startID, ok := admitCellGeneration(gate, w, r, pattern == cellGenerationProbePattern)
+			if !ok {
+				return
+			}
+			if r.Header.Get(HeaderCellGenerationSeen) == "" {
+				serve(w, r, peerID)
+				return
+			}
+			serve(w, r.WithContext(contextWithCellGenerationStart(r.Context(), startID)), peerID)
+			checkCellGenerationStraddle(gate, startID, s.logError)
 		}))
 	}
+	// The probe has no handler of its own: admitCellGeneration answers it.
+	route(cellGenerationProbePattern, func(http.ResponseWriter, *http.Request, string) {})
 	route("POST "+InternalAPIPath, func(w http.ResponseWriter, r *http.Request, peerID string) {
 		// The TLS handshake verifies the chain and authorizePeerRequest binds
 		// the leaf to a node identity/membership entry. Cap the body as well.
@@ -282,6 +311,36 @@ func (s *internalServer) SetExtraHandler(h http.Handler) {
 }
 
 // SetReadIndexHandler installs the InternalReadIndexPath handler.
+// cellGenerationProbePattern is the probe's route on this listener.
+const cellGenerationProbePattern = "GET " + InternalCellGenerationPath
+
+// SetCellGenerationGate installs the cell generation rules (New, with the
+// Cluster). Until then, and on a server built by hand in tests, every route
+// answers as before.
+func (s *internalServer) SetCellGenerationGate(g cellGenerationGate) {
+	if s == nil {
+		return
+	}
+	if g == nil {
+		s.cellGen.Store(nil)
+		return
+	}
+	s.cellGen.Store(&g)
+}
+
+func (s *internalServer) cellGenerationGate() cellGenerationGate {
+	if p := s.cellGen.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func (s *internalServer) logError(msg string, args ...any) {
+	if s.logger != nil {
+		s.logger.Error(msg, args...)
+	}
+}
+
 func (s *internalServer) SetReadIndexHandler(fn readIndexFunc) {
 	if s == nil {
 		return

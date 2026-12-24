@@ -1,0 +1,560 @@
+package cluster
+
+import (
+	"context"
+	"errors"
+	"expvar"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// The node side of the cell generation id (design note 2.3). A node keeps
+// the id it last confirmed in its database, sends it with every call to a
+// server (Seen), and takes an answer only when it carries that id. A
+// stamped 503 with another id ran no handler; the node then asks the
+// leader's probe once, adopts or resets, and retries the call once after an
+// adopt. Until the probe confirms, the node-wide hold is armed
+// (CellGenerationUnconfirmed), so no destroy path acts on a view the cell
+// may no longer share.
+
+// ErrCellGenerationUnconfirmed is a call refused because this node has not
+// confirmed the cell's generation id. Nothing ran on the server. It is
+// ErrNotLeader to callers: a 503, asked again with backoff, never fatal.
+var ErrCellGenerationUnconfirmed = fmt.Errorf("%w: this node has not confirmed the cell's generation id", ErrNotLeader)
+
+// errCellGenerationAnswerNotTaken is a 2xx the node does not take, from a
+// server outside the cell's current history: no header while the node
+// holds an id (an obsolete server, out of Raft since the cell took its
+// first id), or an id the node held before (P3-10). Nothing such a server
+// runs commits in this cell, so the call moves to the next server, as on
+// a 503 (design note 2.3).
+var errCellGenerationAnswerNotTaken = fmt.Errorf("%w: answer not taken: it carries no or an old cell generation id", ErrNotLeader)
+
+// errCellGenerationAnswerRefused is a 2xx with an id the node has never
+// held. This build's servers never send one (a mismatch is a 503 that ran
+// nothing), so its handler may have run in a history the node has not
+// confirmed: the call is not sent again anywhere.
+var errCellGenerationAnswerRefused = errors.New("cluster: answer refused: it carries another cell generation id; it may have run")
+
+// cellGenerationMismatchError is a stamped 503 with another id: the server
+// ran no handler.
+type cellGenerationMismatchError struct{ got string }
+
+func (e *cellGenerationMismatchError) Error() string {
+	return "cluster: cell generation mismatch (server holds " + e.got + ")"
+}
+
+// Is makes the mismatch a 503 to the member loop.
+func (e *cellGenerationMismatchError) Is(target error) bool { return target == ErrNotLeader }
+
+// CellGenerationRecord is a node's confirmed id as its database keeps it.
+type CellGenerationRecord struct {
+	ID string
+	// Recent are the ids confirmed before ID, newest first.
+	Recent []string
+	// RootCut is ID's root cut in the wire form.
+	RootCut string
+}
+
+// CellGenerationStore keeps the confirmed id in the node's database
+// (internal/store cell_generation), so a backup and restore keeps it with
+// the rows it describes.
+type CellGenerationStore interface {
+	CellGeneration(ctx context.Context) (CellGenerationRecord, bool, error)
+	ConfirmCellGeneration(ctx context.Context, id, rootCut string, now time.Time) (CellGenerationRecord, error)
+}
+
+// Option configures New and NewAgent.
+type Option func(*options)
+
+type options struct {
+	genStore CellGenerationStore
+}
+
+// WithCellGenerationStore gives the node its database's confirmed id. A
+// node without one keeps the id in memory only and starts as "none".
+func WithCellGenerationStore(s CellGenerationStore) Option {
+	return func(o *options) { o.genStore = s }
+}
+
+func buildOptions(opts []Option) options {
+	var o options
+	for _, fn := range opts {
+		if fn != nil {
+			fn(&o)
+		}
+	}
+	return o
+}
+
+// CellGenerationEvent is a confirmed id change, for the followers that must
+// reset (PR B: tokens, deny set, placements).
+type CellGenerationEvent struct {
+	// ID is the newly confirmed id; Previous the one before ("" for none).
+	ID, Previous string
+	// Reset is true when a restore lies between them; Cut is then its
+	// cut ("unknown" or an index) and the followers reload.
+	Reset bool
+	Cut   string
+	// Overflow is set when events were dropped for a slow subscriber since
+	// its last one: it must treat this as a reset with an unknown cut.
+	Overflow bool
+}
+
+var (
+	// cellGenerationNodeConfirms counts confirmed id changes by key: adopt,
+	// reset, match (a mismatch the probe found already resolved).
+	cellGenerationNodeConfirms = expvar.NewMap("aerolvm_cluster_generation_confirms_total")
+	// cellGenerationNodeRefused counts answers the node refused by key:
+	// mismatch (a stamped 503), no_header, stale_server (an answer from a
+	// server still on an id this node left), changed (a 2xx with another
+	// id), probe_failed, and old_id: the cell itself answers with an id
+	// this node held before (AerolVMCellGenerationWentBack).
+	cellGenerationNodeRefused      = expvar.NewMap("aerolvm_cluster_generation_refused_total")
+	cellGenerationUnconfirmedGauge = expvar.NewInt("aerolvm_cluster_generation_unconfirmed")
+)
+
+// nodeCellGeneration is a node's confirmed id and its hold.
+type nodeCellGeneration struct {
+	store CellGenerationStore
+	mu    sync.Mutex
+	rec   CellGenerationRecord
+	// unconfirmed is the node-wide hold: a mismatch was seen and no probe
+	// has confirmed an id since.
+	unconfirmed atomic.Bool
+	// probeMu makes the probe single-flight; lastKind, under it, is how
+	// the last probe confirmed the id, for a caller that waited behind it.
+	probeMu  sync.Mutex
+	lastKind generationVerdictKind
+	// kicking keeps the background probe (kick) to one at a time.
+	kicking atomic.Bool
+	// staleProbeAt is when kickStale last started a probe (unix nanos).
+	staleProbeAt atomic.Int64
+	subMu        sync.Mutex
+	subs         []*cellGenerationSub
+}
+
+type cellGenerationSub struct {
+	ch       chan CellGenerationEvent
+	overflow bool
+}
+
+// loadNodeCellGeneration reads the confirmed id at start. An unreadable
+// database is an error: a node must not start as "none" over a database
+// that holds an id.
+func loadNodeCellGeneration(ctx context.Context, s CellGenerationStore) (*nodeCellGeneration, error) {
+	g := &nodeCellGeneration{store: s}
+	if s == nil {
+		return g, nil
+	}
+	rec, ok, err := s.CellGeneration(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("cell generation: %w", err)
+	}
+	if ok {
+		g.rec = rec
+	}
+	return g, nil
+}
+
+// seen is the Seen header value.
+func (g *nodeCellGeneration) seen() string {
+	if id := g.current().ID; id != "" {
+		return id
+	}
+	return CellGenerationSeenNone
+}
+
+func (g *nodeCellGeneration) current() CellGenerationRecord {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.rec
+}
+
+func (g *nodeCellGeneration) arm() {
+	if !g.unconfirmed.Swap(true) {
+		cellGenerationUnconfirmedGauge.Set(1)
+	}
+}
+
+func (g *nodeCellGeneration) disarm() {
+	if g.unconfirmed.Swap(false) {
+		cellGenerationUnconfirmedGauge.Set(0)
+	}
+}
+
+// checkAnswer applies the node rule to an answer's status and stamp. A nil
+// error takes the answer. stale reports an answer from a server on an id
+// this node held before: a follower that lags, or the whole cell gone back
+// (P2-2), which only the probe can tell apart (kickStale).
+func (g *nodeCellGeneration) checkAnswer(status int, got string) (stale bool, err error) {
+	rec := g.current()
+	ok2xx := status >= 200 && status < 300
+	if got == rec.ID {
+		return false, nil
+	}
+	if slices.Contains(rec.Recent, got) && got != "" {
+		// Never taken. A 503 from it ran nothing and the next server is
+		// asked.
+		cellGenerationNodeRefused.Add("stale_server", 1)
+		if ok2xx {
+			return true, errCellGenerationAnswerNotTaken
+		}
+		return true, nil
+	}
+	if !ok2xx {
+		if status == http.StatusServiceUnavailable && got != "" {
+			cellGenerationNodeRefused.Add("mismatch", 1)
+			g.arm()
+			return false, &cellGenerationMismatchError{got: got}
+		}
+		// Any other refusal keeps its own meaning.
+		return false, nil
+	}
+	if got == "" {
+		// An answer with no header while this node holds an id: an
+		// obsolete server, which the member list does not filter.
+		cellGenerationNodeRefused.Add("no_header", 1)
+		return false, errCellGenerationAnswerNotTaken
+	}
+	cellGenerationNodeRefused.Add("changed", 1)
+	g.arm()
+	return false, errCellGenerationAnswerRefused
+}
+
+// confirm records id as confirmed and tells the subscribers.
+func (g *nodeCellGeneration) confirm(ctx context.Context, id, rootCut string, reset bool, cut string) error {
+	g.mu.Lock()
+	prev := g.rec
+	if prev.ID == id {
+		g.mu.Unlock()
+		return nil
+	}
+	next := CellGenerationRecord{ID: id, RootCut: rootCut}
+	if g.store != nil {
+		rec, err := g.store.ConfirmCellGeneration(ctx, id, rootCut, time.Now())
+		if err != nil {
+			g.mu.Unlock()
+			return err
+		}
+		next = rec
+	} else {
+		if prev.ID != "" {
+			next.Recent = append(next.Recent, prev.ID)
+		}
+		for _, r := range prev.Recent {
+			if r != id && len(next.Recent) < 4 {
+				next.Recent = append(next.Recent, r)
+			}
+		}
+	}
+	g.rec = next
+	g.mu.Unlock()
+	g.publish(CellGenerationEvent{ID: id, Previous: prev.ID, Reset: reset, Cut: cut})
+	return nil
+}
+
+func (g *nodeCellGeneration) publish(ev CellGenerationEvent) {
+	g.subMu.Lock()
+	defer g.subMu.Unlock()
+	for _, s := range g.subs {
+		e := ev
+		e.Overflow = s.overflow
+		select {
+		case s.ch <- e:
+			s.overflow = false
+		default:
+			s.overflow = true
+		}
+	}
+}
+
+// subscribe returns the confirmed id changes from now on.
+func (g *nodeCellGeneration) subscribe() (<-chan CellGenerationEvent, func()) {
+	s := &cellGenerationSub{ch: make(chan CellGenerationEvent, 16)}
+	g.subMu.Lock()
+	g.subs = append(g.subs, s)
+	g.subMu.Unlock()
+	var once sync.Once
+	return s.ch, func() {
+		once.Do(func() {
+			g.subMu.Lock()
+			defer g.subMu.Unlock()
+			g.subs = slices.DeleteFunc(g.subs, func(x *cellGenerationSub) bool { return x == s })
+		})
+	}
+}
+
+// probeVerdict is a parsed probe answer.
+type probeVerdict struct {
+	id      string
+	kind    generationVerdictKind
+	cut     string
+	rootCut string
+}
+
+// parseProbeAnswer reads the probe's headers.
+func parseProbeAnswer(h http.Header) (probeVerdict, error) {
+	v := probeVerdict{id: h.Get(HeaderCellGeneration), rootCut: h.Get(HeaderCellGenerationRootCut)}
+	if !validCellGenerationID(v.id) || !validWireCut(v.rootCut, true) {
+		return v, errors.New("cluster: malformed generation probe answer")
+	}
+	switch {
+	case h.Get(HeaderCellGenerationAdopt) == "1":
+		v.kind = verdictAdopt
+	case h.Get(HeaderCellGenerationCut) != "":
+		v.kind, v.cut = verdictReset, h.Get(HeaderCellGenerationCut)
+		if !validWireCut(v.cut, false) {
+			return v, errors.New("cluster: malformed generation probe cut")
+		}
+	default:
+		v.kind = verdictMatch
+	}
+	return v, nil
+}
+
+// validWireCut reports whether s is a cut as the wire spells it: an index,
+// "unknown", or (for a root cut) "none".
+func validWireCut(s string, root bool) bool {
+	if s == "unknown" || (root && s == "none") {
+		return true
+	}
+	_, err := strconv.ParseUint(s, 10, 64)
+	return err == nil
+}
+
+// resolve runs the probe through ask, single-flight: a caller that waited
+// behind another's probe finds the id already confirmed and reuses it.
+// seenGot is the id the mismatch named.
+func (g *nodeCellGeneration) resolve(ctx context.Context, seenGot string, ask func(ctx context.Context, seen string) (probeVerdict, error)) (generationVerdictKind, error) {
+	g.probeMu.Lock()
+	defer g.probeMu.Unlock()
+	if cur := g.current(); seenGot != "" && cur.ID == seenGot {
+		// Confirmed by the probe this caller waited behind: after a reset
+		// its call must not go again before the node reloads, either.
+		g.disarm()
+		return g.lastKind, nil
+	}
+	v, err := ask(ctx, g.seen())
+	if err != nil {
+		cellGenerationNodeRefused.Add("probe_failed", 1)
+		return verdictReset, err
+	}
+	if err := g.refuseWentBack(v.id); err != nil {
+		return verdictReset, err
+	}
+	switch v.kind {
+	case verdictMatch:
+		if v.id != g.current().ID {
+			return verdictReset, errors.New("cluster: generation probe matched another id")
+		}
+		cellGenerationNodeConfirms.Add("match", 1)
+	case verdictAdopt:
+		if g.current().ID != "" {
+			// Adopt is only for a node with none; a leader of this build
+			// never says it to an id.
+			return verdictReset, errors.New("cluster: generation probe said adopt to a node that holds an id")
+		}
+		if err := g.confirm(ctx, v.id, v.rootCut, false, ""); err != nil {
+			return verdictReset, err
+		}
+		cellGenerationNodeConfirms.Add("adopt", 1)
+	default:
+		if err := g.confirm(ctx, v.id, v.rootCut, true, v.cut); err != nil {
+			return verdictReset, err
+		}
+		cellGenerationNodeConfirms.Add("reset", 1)
+	}
+	g.lastKind = v.kind
+	g.disarm()
+	return v.kind, nil
+}
+
+// errCellGenerationWentBack is a cell answering with an id this node held
+// before. Ids are never reused and history only moves forward (P2-2), so
+// the cell this node now reaches is not the one it confirmed with: split
+// brain, or a restore of the servers that skipped the marker (P3-11).
+var errCellGenerationWentBack = errors.New("cluster: the cell answers with an id this node held before; split brain or an unmarked restore")
+
+// refuseWentBack keeps the confirmed id and the hold (fail closed) when id
+// is one of the ids this node held before.
+func (g *nodeCellGeneration) refuseWentBack(id string) error {
+	if id == "" || !slices.Contains(g.current().Recent, id) {
+		return nil
+	}
+	cellGenerationNodeRefused.Add("old_id", 1)
+	g.arm()
+	return errCellGenerationWentBack
+}
+
+// kick runs resolve in the background, at most one at a time, for a call
+// that saw the hold armed but asks no probe itself (the capacity push, the
+// signing keys): an idle node still confirms the id without waiting for
+// its next control-plane call.
+func (g *nodeCellGeneration) kick(seenGot string, ask func(ctx context.Context, seen string) (probeVerdict, error)) {
+	if g.unconfirmed.Load() {
+		g.startProbe(seenGot, ask)
+	}
+}
+
+// cellGenerationStaleProbeEvery spaces the probes stale answers start.
+var cellGenerationStaleProbeEvery = 5 * time.Second
+
+// kickStale asks the probe, at most once per cellGenerationStaleProbeEvery,
+// after an answer from a server on an id this node held before. A lagging
+// follower is normal, so the hold is not armed; but when the cell itself
+// went back, every server answers so, no call ever sees a mismatch, and
+// only the probe finds it (refuseWentBack, the WentBack alert).
+func (g *nodeCellGeneration) kickStale(ask func(ctx context.Context, seen string) (probeVerdict, error)) {
+	now := time.Now().UnixNano()
+	last := g.staleProbeAt.Load()
+	if now-last < int64(cellGenerationStaleProbeEvery) || !g.staleProbeAt.CompareAndSwap(last, now) {
+		return
+	}
+	g.startProbe("", ask)
+}
+
+func (g *nodeCellGeneration) startProbe(seenGot string, ask func(ctx context.Context, seen string) (probeVerdict, error)) {
+	if !g.kicking.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer g.kicking.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*controlPlaneRequestTimeout)
+		defer cancel()
+		_, _ = g.resolve(ctx, seenGot, ask)
+	}()
+}
+
+// askCellGenerationProbe asks the leader first, then each other server,
+// for the verdict on seen. A follower answers 503 and the next is asked.
+func (a *Agent) askCellGenerationProbe(ctx context.Context, seen string) (probeVerdict, error) {
+	members := a.leaderFirst(a.controlPlaneMembers())
+	var firstErr error
+	for _, m := range members {
+		v, err := a.probeMember(ctx, m, seen)
+		if err == nil {
+			a.leaderHint.Store(m.NodeID)
+			return v, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr == nil {
+		firstErr = errors.New("cluster agent: no server to ask for the cell generation")
+	}
+	return probeVerdict{}, firstErr
+}
+
+func (a *Agent) probeMember(ctx context.Context, m Member, seen string) (probeVerdict, error) {
+	if a.internalClient == nil || strings.TrimSpace(m.InternalURL) == "" {
+		return probeVerdict{}, ErrPeerInternalURLRequired
+	}
+	ctx, cancel := context.WithTimeout(ctx, controlPlaneRequestTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(m.InternalURL, "/")+InternalCellGenerationPath, nil)
+	if err != nil {
+		return probeVerdict{}, err
+	}
+	SetPeerNodeIDHeader(req, a.nodeID)
+	if a.patToken != "" {
+		setPeerPAT(req, a.patToken)
+	}
+	req.Header.Set(HeaderCellGenerationSeen, seen)
+	resp, err := DoPeer(a.ClientForPeer(m.NodeID), req)
+	if err != nil {
+		return probeVerdict{}, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		return probeVerdict{}, statusError{status: resp.StatusCode, message: "generation probe"}
+	}
+	return parseProbeAnswer(resp.Header)
+}
+
+// CellGenerationUnconfirmed reports the node-wide hold: this node saw a
+// cell generation it has not confirmed. Every destroy path that acts on
+// the cell's view holds while it is true (the cut-off lane's cellHeld).
+func (a *Agent) CellGenerationUnconfirmed() bool {
+	return a != nil && a.cellGen != nil && a.cellGen.unconfirmed.Load()
+}
+
+// CellGeneration is the id this node confirmed; "" for none.
+func (a *Agent) CellGeneration() string {
+	if a == nil || a.cellGen == nil {
+		return ""
+	}
+	return a.cellGen.current().ID
+}
+
+// SubscribeCellGeneration returns this node's confirmed id changes.
+func (a *Agent) SubscribeCellGeneration() (<-chan CellGenerationEvent, func()) {
+	return a.cellGen.subscribe()
+}
+
+// cellGenerationStartBackoff bounds the start probe's waits.
+var cellGenerationStartBackoff = [2]time.Duration{250 * time.Millisecond, 30 * time.Second}
+
+// startCellGenerationProbe asks the probe at start for a node with none,
+// before its loops' first calls need it, and asks again with backoff until
+// a server answers (P3-4): right after start gossip may list no server
+// yet, and a cell with no id yet answers 503. Never fatal: a node's calls
+// run as before meanwhile, and the first stamped 503 asks too. It stops
+// once the node holds an id, or at Close.
+func (a *Agent) startCellGenerationProbe() {
+	if a.cellGen.current().ID != "" {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.cellGenStop = cancel
+	go func() {
+		defer cancel()
+		wait := cellGenerationStartBackoff[0]
+		for a.cellGen.current().ID == "" {
+			pctx, pcancel := context.WithTimeout(ctx, 2*controlPlaneRequestTimeout)
+			_, err := a.cellGen.resolve(pctx, "", a.askCellGenerationProbe)
+			pcancel()
+			if err == nil {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(wait):
+			}
+			wait = min(2*wait, cellGenerationStartBackoff[1])
+		}
+	}()
+}
+
+// cellGenerationHolds is the hold every client reports; the cut-off lane's
+// cellHeld type-asserts it.
+type cellGenerationHolds interface {
+	CellGenerationUnconfirmed() bool
+}
+
+var (
+	_ cellGenerationHolds = (*Agent)(nil)
+	_ cellGenerationHolds = (*Cluster)(nil)
+	_ cellGenerationHolds = (*Noop)(nil)
+)
+
+// CellGenerationUnconfirmed is false on a node with no cluster.
+func (n *Noop) CellGenerationUnconfirmed() bool { return false }
+
+// CellGeneration is "" on a node with no cluster: it has no cell.
+func (n *Noop) CellGeneration() string { return "" }
+
+// SubscribeCellGeneration on a node with no cluster never sends.
+func (n *Noop) SubscribeCellGeneration() (<-chan CellGenerationEvent, func()) {
+	return make(chan CellGenerationEvent), func() {}
+}

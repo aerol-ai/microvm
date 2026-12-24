@@ -319,6 +319,8 @@ type command struct {
 	// Brake carries opSetBrake and BrakeRelease opReleaseBrake (brake.go).
 	Brake        *BrakeChange  `json:"brake,omitempty"`
 	BrakeRelease *BrakeRelease `json:"brake_release,omitempty"`
+	// CellGeneration carries opSetCellGeneration (fsm_cell_generation.go).
+	CellGeneration *CellGenerationChange `json:"cell_generation,omitempty"`
 }
 
 type reservationCommand struct {
@@ -758,6 +760,9 @@ type placementFSM struct {
 	// this server's, not replicated state, and nil writes nothing.
 	brake     BrakeRecord
 	actionLog ActionLog
+	// cellGen is the cell generation id and its recent history
+	// (fsm_cell_generation.go, snapshotted).
+	cellGen CellGenerationState
 
 	// subMu guards subscribers. Separate from mu so a slow subscriber accept
 	// can't block FSM reads — Apply takes mu briefly to write, releases it,
@@ -2218,6 +2223,8 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 		return f.applySetBrakeLocked(cmd)
 	case opReleaseBrake:
 		return f.applyReleaseBrakeLocked(cmd, log.Index)
+	case opSetCellGeneration:
+		return f.applySetCellGenerationLocked(cmd, log.Index)
 	case opPutServerSigning:
 		result, err := f.applyPutServerSigningLocked(cmd)
 		if err != nil {
@@ -4415,6 +4422,11 @@ type fsmSnapshotPayload struct {
 	// snapshot decodes it as nil, a brake that never held. Nothing writes
 	// it until every server applies the brake ops (brakeFSMOpsVersion).
 	Brake *BrakeRecord
+	// CellGeneration is the cell generation id and its history
+	// (fsm_cell_generation.go). Optional: an older snapshot decodes it as
+	// nil, a cell with no id yet. Nothing writes it until every server
+	// applies the op (cellGenerationFSMOpsVersion).
+	CellGeneration *CellGenerationState
 }
 
 type placementSnapshotRow struct {
@@ -4483,6 +4495,7 @@ func (f *placementFSM) Snapshot() (raft.FSMSnapshot, error) {
 	identityKeys, identityRoles := f.identitySnapshotLocked()
 	activeVersion, rollout := f.rolloutSnapshotLocked()
 	brake := f.brakeSnapshotLocked()
+	cellGen := f.cellGenerationSnapshotLocked()
 	return &fsmSnapshot{
 		version:            version,
 		rows:               rows,
@@ -4512,6 +4525,7 @@ func (f *placementFSM) Snapshot() (raft.FSMSnapshot, error) {
 		activeVersion:      activeVersion,
 		rollout:            rollout,
 		brake:              brake,
+		cellGen:            cellGen,
 		recoveryStore:      f.recoveryStore,
 		recoveryRefs:       recoveryRefs,
 		guard:              beginRecoverySnapshot(f.recoveryStore),
@@ -4634,6 +4648,7 @@ func (f *placementFSM) restoreSnapshot(raw []byte) error {
 	f.restoreDeniedNodesLocked(payload.DeniedNodes, payload.Version, len(payload.RevokedKeys) > 0)
 	f.restoreRolloutLocked(payload.ActiveVersion, payload.Rollout)
 	f.restoreBrakeLocked(payload.Brake)
+	f.restoreCellGenerationLocked(payload.CellGeneration)
 	f.auditACLs = make(map[string]AuditACL, len(payload.AuditACLs))
 	f.auditACLLatest = make(map[string]string)
 	f.auditACLBySandbox = make(map[string]map[string]struct{})
@@ -4806,6 +4821,7 @@ type fsmSnapshot struct {
 	activeVersion      *ActiveVersion
 	rollout            *RolloutRecord
 	brake              BrakeRecord
+	cellGen            *CellGenerationState
 	recoveryStore      placementRecoveryStore
 	recoveryRefs       []string
 	// guard is the store's Put tracking this snapshot began; Release ends
@@ -4859,6 +4875,7 @@ func (s *fsmSnapshot) Persist(sink raft.SnapshotSink) (err error) {
 		ActiveVersion:      s.activeVersion,
 		Rollout:            s.rollout,
 		Brake:              s.brakePayload(),
+		CellGeneration:     s.cellGen,
 	}); err != nil {
 		_ = sink.Cancel()
 		return fmt.Errorf("fsmSnapshot: encode: %w", err)

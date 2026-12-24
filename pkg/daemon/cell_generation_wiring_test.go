@@ -1,0 +1,49 @@
+package daemon
+
+import (
+	"context"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/store"
+)
+
+// TestCellGenerationStoreAdapter: the cluster client reads and writes the
+// node's confirmed id through state.db, so the id survives a restart and
+// a backup carries it with the rows it describes.
+func TestCellGenerationStoreAdapter(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s cluster.CellGenerationStore = cellGenerationStore{db: st}
+	if _, ok, err := s.CellGeneration(ctx); err != nil || ok {
+		t.Fatalf("a new database holds an id: %v %v", ok, err)
+	}
+	a, b := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	if _, err := s.ConfirmCellGeneration(ctx, a, "none", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := s.ConfirmCellGeneration(ctx, b, "40", time.Now())
+	if err != nil || rec.ID != b || rec.RootCut != "40" || !slices.Equal(rec.Recent, []string{a}) {
+		t.Fatalf("confirm = %+v, %v", rec, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	got, ok, err := cellGenerationStore{db: st}.CellGeneration(ctx)
+	if err != nil || !ok || got.ID != b || got.RootCut != "40" || !slices.Equal(got.Recent, []string{a}) {
+		t.Fatalf("after reopen = %+v %v %v", got, ok, err)
+	}
+}

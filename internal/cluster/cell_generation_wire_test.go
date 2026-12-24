@@ -1,0 +1,202 @@
+package cluster
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+// fakeGenGate is a cellGenerationGate with a fixed view.
+type fakeGenGate struct {
+	hist  []CellGeneration
+	ready bool
+	// leaderErr is cellGenerationLeaderHistory's error (ErrNotLeader on a
+	// follower); leaderHist, when set, is the history after the barrier
+	// (a leader that had not applied the latest op when the request came).
+	leaderErr  error
+	leaderHist []CellGeneration
+}
+
+func (g *fakeGenGate) cellGenerationServing() (CellGeneration, bool, bool) {
+	if len(g.hist) == 0 {
+		return CellGeneration{}, false, g.ready
+	}
+	return g.hist[len(g.hist)-1], true, g.ready
+}
+
+func (g *fakeGenGate) cellGenerationLeaderHistory(context.Context) ([]CellGeneration, error) {
+	if g.leaderErr != nil {
+		return nil, g.leaderErr
+	}
+	if g.leaderHist != nil {
+		return g.leaderHist, nil
+	}
+	return g.hist, nil
+}
+
+// TestAdmitCellGeneration pins rules 0 to 5 (design note 2.2): which
+// requests reach the handler, and that every mismatch, none included, is a
+// stamped 503 that ran nothing (P2-1, round 3).
+func TestAdmitCellGeneration(t *testing.T) {
+	a, b := genID('a'), genID('b')
+	first := []CellGeneration{{ID: a, Reason: CellGenerationBootstrap, Index: 5}}
+	restored := []CellGeneration{first[0], {ID: b, From: a, CutIndex: 9, Reason: CellGenerationRestore, Index: 12}}
+	cases := []struct {
+		name      string
+		gate      *fakeGenGate
+		seen      string
+		runs      bool
+		status    int
+		stamp     string
+		key       string
+		wantStart string
+	}{
+		{"no header: as before", &fakeGenGate{hist: first, ready: true}, "", true, 200, a, "", a},
+		{"no header, not ready: as before", &fakeGenGate{hist: first}, "", true, 200, a, "", a},
+		{"malformed", &fakeGenGate{hist: first, ready: true}, "abc", false, 400, a, "", ""},
+		{"rule 0: not ready, unstamped", &fakeGenGate{hist: first}, a, false, 503, "", "not_ready", ""},
+		{"rule 2: none, no id", &fakeGenGate{ready: true}, "none", true, 200, "", "", ""},
+		{"rule 2: an id, no id here", &fakeGenGate{ready: true}, a, false, 503, "", "no_server_id", ""},
+		{"rule 3: match", &fakeGenGate{hist: restored, ready: true}, b, true, 200, b, "", b},
+		{"rule 4: follower", &fakeGenGate{hist: restored, ready: true, leaderErr: ErrNotLeader}, a, false, 503, b, "follower_503", ""},
+		{"rule 4: follower, none", &fakeGenGate{hist: first, ready: true, leaderErr: ErrNotLeader}, "none", false, 503, a, "follower_503", ""},
+		{"rule 5: barrier failed", &fakeGenGate{hist: restored, ready: true, leaderErr: fmt.Errorf("%w: x", ErrLeaderReadNotReady)}, a, false, 503, b, "barrier_failed", ""},
+		{"rule 5: caught up", &fakeGenGate{hist: first, ready: true, leaderHist: restored}, b, true, 200, b, "leader_caught_up", b},
+		{"rule 5: mismatch", &fakeGenGate{hist: restored, ready: true}, a, false, 503, b, "leader_503", ""},
+		{"rule 5: none at the first id runs nothing", &fakeGenGate{hist: first, ready: true}, "none", false, 503, a, "leader_503", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := expvarMapValue(cellGenerationMismatch, tc.key)
+			r := httptest.NewRequest(http.MethodGet, "/v1/cluster/internal/placements", nil)
+			if tc.seen != "" {
+				r.Header.Set(HeaderCellGenerationSeen, tc.seen)
+			}
+			w := httptest.NewRecorder()
+			start, runs := admitCellGeneration(tc.gate, w, r, false)
+			if runs {
+				w.WriteHeader(http.StatusOK)
+			}
+			if runs != tc.runs || w.Code != tc.status {
+				t.Fatalf("runs %v status %d, want %v %d (%s)", runs, w.Code, tc.runs, tc.status, w.Body.String())
+			}
+			if got := w.Header().Get(HeaderCellGeneration); got != tc.stamp {
+				t.Fatalf("stamp %q, want %q", got, tc.stamp)
+			}
+			if start != tc.wantStart {
+				t.Fatalf("start id %q, want %q", start, tc.wantStart)
+			}
+			if tc.status == 503 && w.Header().Get("Retry-After") != "1" {
+				t.Fatal("a 503 with no Retry-After")
+			}
+			if tc.key != "" && expvarMapValue(cellGenerationMismatch, tc.key) != before+1 {
+				t.Fatalf("key %s not counted", tc.key)
+			}
+		})
+	}
+}
+
+// TestCellGenerationProbe: the probe is a leader call that answers the
+// verdict and nothing else: adopt for none against a first id, reset with
+// the cut after a restore, match for the current id; a follower, a leader
+// with no id, a missing header and a failed barrier answer no verdict.
+func TestCellGenerationProbe(t *testing.T) {
+	a, b := genID('a'), genID('b')
+	first := []CellGeneration{{ID: a, Reason: CellGenerationBootstrap, Index: 5}}
+	restored := []CellGeneration{first[0], {ID: b, From: a, CutIndex: 9, Reason: CellGenerationRestore, Index: 12}}
+	cases := []struct {
+		name    string
+		gate    *fakeGenGate
+		seen    string
+		status  int
+		verdict string
+		adopt   string
+		cut     string
+		root    string
+	}{
+		{"none, first id: adopt", &fakeGenGate{hist: first, ready: true}, "none", 200, "adopt", "1", "", "none"},
+		{"none after a restore: reset", &fakeGenGate{hist: restored, ready: true}, "none", 200, "reset", "", "9", "9"},
+		{"old id: reset", &fakeGenGate{hist: restored, ready: true}, a, 200, "reset", "", "9", "9"},
+		{"unknown id: reset, unknown", &fakeGenGate{hist: restored, ready: true}, genID('c'), 200, "reset", "", "unknown", "9"},
+		{"current id: match", &fakeGenGate{hist: restored, ready: true}, b, 200, "match", "", "", "9"},
+		{"follower", &fakeGenGate{hist: restored, ready: true, leaderErr: ErrNotLeader}, a, 503, "", "", "", ""},
+		{"barrier failed", &fakeGenGate{hist: restored, ready: true, leaderErr: fmt.Errorf("%w: x", ErrLeaderReadNotReady)}, a, 503, "", "", "", ""},
+		{"no id yet", &fakeGenGate{ready: true}, "none", 503, "", "", "", ""},
+		{"not ready", &fakeGenGate{hist: restored}, a, 503, "", "", "", ""},
+		{"no header", &fakeGenGate{hist: restored, ready: true}, "", 400, "", "", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, InternalCellGenerationPath, nil)
+			if tc.seen != "" {
+				r.Header.Set(HeaderCellGenerationSeen, tc.seen)
+			}
+			w := httptest.NewRecorder()
+			if _, runs := admitCellGeneration(tc.gate, w, r, true); runs {
+				t.Fatal("the probe reached a handler")
+			}
+			if w.Code != tc.status {
+				t.Fatalf("status %d, want %d (%s)", w.Code, tc.status, w.Body.String())
+			}
+			if w.Header().Get(HeaderCellGenerationAdopt) != tc.adopt || w.Header().Get(HeaderCellGenerationCut) != tc.cut ||
+				w.Header().Get(HeaderCellGenerationRootCut) != tc.root {
+				t.Fatalf("headers %v", w.Header())
+			}
+			if tc.status != 200 {
+				return
+			}
+			var ans cellGenerationProbeAnswer
+			if err := json.NewDecoder(w.Body).Decode(&ans); err != nil || ans.Verdict != tc.verdict || ans.ID != tc.gate.hist[len(tc.gate.hist)-1].ID {
+				t.Fatalf("answer %+v, %v", ans, err)
+			}
+			if w.Header().Get(HeaderCellGeneration) != ans.ID {
+				t.Fatal("the probe's answer is not stamped with the current id")
+			}
+		})
+	}
+}
+
+// TestCellGenerationMovedAndStraddle: a long-poll whose id moved answers
+// 503 (it is a read); an answer whose handler ran is only counted, never
+// converted (C3-2); a first id under a none request is the same history.
+func TestCellGenerationMovedAndStraddle(t *testing.T) {
+	a, b := genID('a'), genID('b')
+	g := &fakeGenGate{hist: []CellGeneration{{ID: a, Reason: CellGenerationBootstrap}}, ready: true}
+	c := &genGateClient{Noop: &Noop{}, fakeGenGate: g}
+	ctx := contextWithCellGenerationStart(context.Background(), a)
+	if CellGenerationMoved(ctx, c) || CellGenerationMoved(context.Background(), c) || CellGenerationMoved(ctx, &Noop{}) {
+		t.Fatal("moved with no move")
+	}
+	if CellGenerationMoved(contextWithCellGenerationStart(context.Background(), ""), c) {
+		t.Fatal("a first id under a none request counted as a move")
+	}
+	before := expvarMapValue(cellGenerationMismatch, "straddle")
+	var logged []string
+	logf := func(msg string, _ ...any) { logged = append(logged, msg) }
+	checkCellGenerationStraddle(g, a, logf)
+	checkCellGenerationStraddle(g, "", logf)
+	if expvarMapValue(cellGenerationMismatch, "straddle") != before || len(logged) != 0 {
+		t.Fatal("a straddle with no change was counted")
+	}
+	g.hist = append(g.hist, CellGeneration{ID: b, From: a, CutIndex: 3, Reason: CellGenerationRestore})
+	if !CellGenerationMoved(ctx, c) {
+		t.Fatal("a move under a long-poll was missed")
+	}
+	checkCellGenerationStraddle(g, a, logf)
+	if expvarMapValue(cellGenerationMismatch, "straddle") != before+1 || len(logged) != 1 {
+		t.Fatal("a straddle was not counted and logged")
+	}
+	w := httptest.NewRecorder()
+	RefuseCellGenerationMoved(w)
+	if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "1" {
+		t.Fatalf("moved answer %d %v", w.Code, w.Header())
+	}
+}
+
+type genGateClient struct {
+	*Noop
+	*fakeGenGate
+}

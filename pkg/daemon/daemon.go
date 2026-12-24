@@ -822,9 +822,9 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 			err           error
 		)
 		if cfg.IsServer() {
-			clusterClient, err = cluster.New(cfg, logger, admitter)
+			clusterClient, err = cluster.New(cfg, logger, admitter, cluster.WithCellGenerationStore(cellGenerationStore{db: db}))
 		} else {
-			clusterClient, err = cluster.NewAgent(cfg, logger, admitter)
+			clusterClient, err = cluster.NewAgent(cfg, logger, admitter, cluster.WithCellGenerationStore(cellGenerationStore{db: db}))
 		}
 		if err != nil {
 			return fmt.Errorf("start cluster mode: %w", err)

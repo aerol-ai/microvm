@@ -202,6 +202,11 @@ type DrainStateResponse struct {
 // capacity heartbeats, and delegates every authoritative placement read/write
 // to server-role nodes.
 type Agent struct {
+	// cellGen is the cell generation id this node confirmed and its
+	// node-wide hold (cell_generation_node.go); cellGenStop stops the
+	// start probe.
+	cellGen     *nodeCellGeneration
+	cellGenStop context.CancelFunc
 	// drained caches the control plane's drained set (drained_nodes.go).
 	drained drainedNodesCache
 	// activeVersion caches the control plane's active cluster version
@@ -328,7 +333,7 @@ type Agent struct {
 	ownedRecoveryCursor string
 }
 
-func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter) (*Agent, error) {
+func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter, opts ...Option) (*Agent, error) {
 	if !cfg.EnableCluster {
 		return nil, errors.New("cluster.NewAgent: cfg.EnableCluster is false; use NewNoop")
 	}
@@ -359,8 +364,14 @@ func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitte
 	if commitTimeout <= 0 {
 		commitTimeout = 5 * time.Second
 	}
+	// The confirmed id before any call goes out: every call carries it.
+	cellGen, err := loadNodeCellGeneration(context.Background(), buildOptions(opts).genStore)
+	if err != nil {
+		return nil, fmt.Errorf("cluster.NewAgent: %w", err)
+	}
 
 	a := &Agent{
+		cellGen:       cellGen,
 		cfg:           cfg,
 		logger:        logger,
 		nodeID:        nodeID,
@@ -450,6 +461,9 @@ func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitte
 	if a.internalServer != nil {
 		a.internalServer.SetPeerAuthorizer(a.peerAuthorizer(gn))
 	}
+	// A node with no id asks the leader for one before its loops' first
+	// calls do (design note 2.3, P3-4).
+	a.startCellGenerationProbe()
 	// Worker/ingress nodes own sandboxes too. Without this loop a placement
 	// reassigned to a dedicated worker is never materialized by anything:
 	// the only automatic recreation loop belonged to *Cluster, and pkg/daemon's
@@ -1793,6 +1807,9 @@ func (a *Agent) Close() error {
 	if a.upgradePruneStop != nil {
 		a.upgradePruneStop()
 	}
+	if a.cellGenStop != nil {
+		a.cellGenStop()
+	}
 	a.stopOwnerWatcher()
 	a.stopPlacementFeed()
 	a.link.close()
@@ -1894,6 +1911,28 @@ func (a *Agent) doControlPlaneJSON(ctx context.Context, method, publicPath, inte
 }
 
 func (a *Agent) doControlPlaneBytes(ctx context.Context, method, publicPath, internalPath string, body []byte, out any) error {
+	err := a.doControlPlaneBytesOnce(ctx, method, publicPath, internalPath, body, out)
+	var mm *cellGenerationMismatchError
+	if a.cellGen == nil || !errors.As(err, &mm) {
+		return err
+	}
+	// A server answered a stamped 503 with another cell generation id: no
+	// handler ran there (design note 2.2 rule 5), so the call may go again.
+	// Ask the leader once. After an adopt (only a first id between) or a
+	// mismatch already resolved, the call goes again, once; after a reset
+	// the node's copies must reload first, so the caller retries later.
+	kind, perr := a.cellGen.resolve(ctx, mm.got, a.askCellGenerationProbe)
+	if perr != nil || kind == verdictReset {
+		return ErrCellGenerationUnconfirmed
+	}
+	err = a.doControlPlaneBytesOnce(ctx, method, publicPath, internalPath, body, out)
+	if errors.As(err, &mm) {
+		return ErrCellGenerationUnconfirmed
+	}
+	return err
+}
+
+func (a *Agent) doControlPlaneBytesOnce(ctx context.Context, method, publicPath, internalPath string, body []byte, out any) error {
 	members := a.controlPlaneMembers()
 	if len(members) == 0 {
 		a.logNoControlPlaneMembers(method, publicPath, internalPath)
@@ -1934,6 +1973,12 @@ func (a *Agent) doControlPlaneBytes(ctx context.Context, method, publicPath, int
 		}
 		if firstErr == nil {
 			firstErr = err
+		}
+		var mm *cellGenerationMismatchError
+		if errors.As(err, &mm) {
+			// The id is the cell's, so every other server would answer the
+			// same: the caller asks the probe now (doControlPlaneBytes).
+			return err
 		}
 		if leaderCall && errors.Is(err, ErrNotLeader) {
 			agentNotLeaderTotal.Add(1)
@@ -2080,7 +2125,25 @@ func (a *Agent) doHTTPRequest(ctx context.Context, client *http.Client, endpoint
 	if a.patToken != "" {
 		setPeerPAT(req, a.patToken)
 	}
+	if a.cellGen != nil {
+		req.Header.Set(HeaderCellGenerationSeen, a.cellGen.seen())
+	}
 	resp, err := DoPeer(client, req)
+	if err == nil && a.cellGen != nil {
+		// The node rule (cell_generation_node.go) before anything reads
+		// the answer.
+		got := resp.Header.Get(HeaderCellGeneration)
+		stale, gerr := a.cellGen.checkAnswer(resp.StatusCode, got)
+		if stale {
+			a.cellGen.kickStale(a.askCellGenerationProbe)
+		}
+		if gerr != nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+			_ = resp.Body.Close()
+			a.cellGen.kick(got, a.askCellGenerationProbe)
+			return gerr
+		}
+	}
 	if err != nil {
 		// DoPeer named the failure without the server's URL: ErrClusterTLS
 		// (logged here with the endpoint, so a create entering on a worker
