@@ -55,8 +55,11 @@ truth for sandbox state.
 | `sudo` / root | The installer writes to `/etc/`, `/var/lib/`, and `systemd`. |
 | Open ports | `443/TCP` (HTTPS), `2220/TCP` (SSH gateway), `22000-23000/TCP` (raw-TCP exposes - only if you'll use them). |
 
-`21212/TCP` (the API port) and `2019/TCP` (Caddy admin) bind to the host but
-should **not** be exposed publicly - Caddy fronts the API on `:443`.
+`21212/TCP` (the API port) binds to the host but should **not** be exposed
+publicly - Caddy fronts the API on `:443`. Caddy's admin API is on a unix
+socket, `/run/aerolvm-caddy/admin.sock`, not on a port. A server set up by an
+older installer still has it on `2019/TCP`: keep that port closed too, or run
+the installer again to move it.
 
 ---
 

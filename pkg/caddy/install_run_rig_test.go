@@ -69,6 +69,7 @@ systemctl() {
 	echo "systemctl $*" >>"$LOG"
 	case "$*" in
 	"is-active --quiet sandboxd") [[ "${SANDBOXD_ACTIVE:-true}" == true ]] ;;
+	"is-active --quiet caddy") [[ "${CADDY_ACTIVE:-false}" == true ]] ;;
 	"is-active --quiet "*) return 0 ;;
 	esac
 	return 0
@@ -89,6 +90,7 @@ install_mount_tools() { echo "install_mount_tools" >>"$LOG"; }
 install_caddy_package() { echo "install_caddy_package" >>"$LOG"; }
 drop_caddy_apt_source() { :; }
 verify_custom_caddy_binary() { echo "verify_custom_caddy_binary $2" >>"$LOG"; }
+prepare_caddy_admin_socket_dir() { echo "prepare_caddy_admin_socket_dir" >>"$LOG"; }
 `
 	mainFlow := "\nif [[ \"$CONFIG_ONLY\" == \"true\" ]]; then\n\tif [[ $FAKE_EUID -ne 0 ]]; then\n"
 	if strings.Count(src, mainFlow) != 1 {

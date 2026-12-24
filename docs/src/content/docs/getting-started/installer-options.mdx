@@ -183,7 +183,7 @@ Caddy gets exactly two certificates from Let's Encrypt: one for `sandbox.example
 | Port | What uses it |
 |---|---|
 | `21212` | The AerolVM API. In domain mode, Caddy forwards HTTPS traffic to it, so keep it closed. |
-| `2019` | Caddy's admin API. It listens on `127.0.0.1` only. Never open it. |
+| `2019` | Caddy's admin API, on a server set up by an older installer. It listens on `127.0.0.1` only. Run the installer again to move it to a file socket, `/run/aerolvm-caddy/admin.sock`, that only Caddy and sandboxd can open. Never open port 2019. |
 | `111` | `rpcbind`. The installer turns it off. Mounting an NFS version 3 share that locks files starts it again, on every address, until the server restarts. A server set up by an older installer may still run it. Turn it off with `sudo systemctl disable --now rpcbind.socket rpcbind.service`. |
 
 The SSH gateway listens on `0.0.0.0:2220`. Change it with `SB_SSH_LISTEN_ADDR`.

@@ -224,6 +224,19 @@ SANDBOXD_UNIT_FILE="/etc/systemd/system/sandboxd.service"
 NODE_SETTINGS_FILE="/etc/sandboxd/node.json"
 CADDY_ENV_FILE="/etc/default/caddy"
 CADDYFILE_PATH="/etc/caddy/Caddyfile"
+# Caddy's admin API listens on a unix socket, not on a TCP port: only the
+# users the file system lets in can reach a socket, where every local
+# process can reach a loopback port. The socket's folder is Caddy's and
+# setgid, so the socket Caddy makes there takes the folder's group: the
+# helper socket's group in privilege mode split (sandboxd's user is in it),
+# caddy's own in single, where sandboxd runs as root. Mode 0220: a client
+# needs write only to connect. resolve_caddy_admin picks the address a run
+# renders; a node moves to the socket on a full run (switch_caddy_admin_to_socket).
+CADDY_ADMIN_SOCKET_DIR="/run/aerolvm-caddy"
+CADDY_ADMIN_SOCKET="$CADDY_ADMIN_SOCKET_DIR/admin.sock"
+CADDY_ADMIN_TCP="localhost:2019"
+CADDY_ADMIN_URL="unix://$CADDY_ADMIN_SOCKET"
+CADDY_ADMIN_LISTEN="unix/$CADDY_ADMIN_SOCKET|0220"
 # The flags this run was given, each followed by a space (flag_given).
 GIVEN_FLAGS=" "
 # true when PUBLIC_HOST came from this machine's address, not from
@@ -3129,7 +3142,7 @@ SB_API_HOST=0.0.0.0
 SB_API_PORT=21212
 SB_DOMAIN=$DOMAIN
 SB_PUBLIC_HOST=$PUBLIC_HOST
-SB_CADDY_ADMIN_URL=http://127.0.0.1:2019
+SB_CADDY_ADMIN_URL=$CADDY_ADMIN_URL
 SB_CADDY_SERVER_ID=srv0
 SB_DB_PATH=/var/lib/sandboxd/state.db
 SB_DOCKER_NETWORK=bridge
@@ -3321,7 +3334,7 @@ write_caddyfile() {
 	if [[ -z "$DOMAIN" ]]; then
 		cat > /etc/caddy/Caddyfile <<EOF
 {
-	admin localhost:2019
+	admin $CADDY_ADMIN_LISTEN
 }
 
 :80 {
@@ -3421,7 +3434,7 @@ EOF
 	fi
 	cat > /etc/caddy/Caddyfile <<EOF
 {
-	admin localhost:2019${email_line}
+	admin $CADDY_ADMIN_LISTEN${email_line}
 	# caddy-l4 owns :443; the HTTPS sites below run on 127.0.0.1:8443 and
 	# only receive traffic forwarded from caddy-l4's SNI fallback route.
 	# Disable Caddy's auto-managed :80 -> :443 redirect since :443 isn't ours.
@@ -3630,14 +3643,86 @@ EOF
 }
 
 write_caddy_systemd_dropin() {
-	if [[ -z "$DNS_PROVIDER" && "$CADDY_STORAGE_S3" != "true" ]]; then
+	local lines=""
+	if [[ -n "$DNS_PROVIDER" || "$CADDY_STORAGE_S3" == "true" ]]; then
+		lines+=$'EnvironmentFile=/etc/default/caddy\n'
+	fi
+	if [[ "$CADDY_ADMIN_URL" == unix://* ]]; then
+		# The admin socket's folder (CADDY_ADMIN_SOCKET_DIR), made at every
+		# start: /run is empty after a reboot.
+		lines+="ExecStartPre=+/usr/bin/install -d -o caddy -g $(caddy_admin_socket_group) -m 2750 $CADDY_ADMIN_SOCKET_DIR"$'\n'
+	fi
+	if [[ -z "$lines" ]]; then
 		return
 	fi
 	mkdir -p /etc/systemd/system/caddy.service.d
-	cat > /etc/systemd/system/caddy.service.d/override.conf <<'EOF'
-[Service]
-EnvironmentFile=/etc/default/caddy
-EOF
+	printf '[Service]\n%s' "$lines" >/etc/systemd/system/caddy.service.d/override.conf
+}
+
+# resolve_caddy_admin picks the admin address this run renders: the socket,
+# except on a --config-only run of a node whose sandboxd.env still names the
+# TCP port. --config-only restarts nothing (`sandboxd upgrade node` restarts
+# Caddy only for a new Caddy binary), so it must not move sandboxd off the
+# address the running Caddy listens on; the next full run moves the node.
+resolve_caddy_admin() {
+	if [[ "$CONFIG_ONLY" == "true" ]] && [[ -f "$SANDBOXD_ENV_FILE" ]] &&
+		! grep -q '^SB_CADDY_ADMIN_URL=unix://' "$SANDBOXD_ENV_FILE"; then
+		CADDY_ADMIN_URL="http://127.0.0.1:2019"
+		CADDY_ADMIN_LISTEN="$CADDY_ADMIN_TCP"
+	fi
+}
+
+# caddy_admin_socket_group is the group that may open the admin socket
+# besides Caddy: the one sandboxd's user is in under privilege mode split.
+caddy_admin_socket_group() {
+	if [[ "${PRIVILEGE_MODE:-single}" == "split" ]]; then
+		echo "$ROOTD_SOCKET_GROUP"
+	else
+		echo caddy
+	fi
+}
+
+# prepare_caddy_admin_socket_dir makes the socket's folder now, as the
+# drop-in does at Caddy's start, and gives a socket already there the group
+# of this run's privilege mode: a switch of mode keeps Caddy running.
+prepare_caddy_admin_socket_dir() {
+	local group
+	group="$(caddy_admin_socket_group)"
+	install -d -o caddy -g "$group" -m 2750 "$CADDY_ADMIN_SOCKET_DIR"
+	# A folder already there (a switch of privilege mode, no reboot) may keep
+	# its old group under install -d; set it.
+	chgrp "$group" "$CADDY_ADMIN_SOCKET_DIR"
+	if [[ -S "$CADDY_ADMIN_SOCKET" ]]; then
+		chgrp "$group" "$CADDY_ADMIN_SOCKET"
+	fi
+}
+
+# switch_caddy_admin_to_socket moves a running Caddy's admin API from the
+# TCP port to the socket, before sandboxd restarts onto the socket's
+# address. A reload through the old port applies the new Caddyfile and keeps
+# Caddy's listeners; if it does not bring the socket up, Caddy restarts.
+# Either way Caddy then runs the Caddyfile alone, without the routes
+# sandboxd wrote, and sandboxd's restart later in this run writes them
+# back, as after a Caddy upgrade. A stopped Caddy reads the new Caddyfile
+# when it starts; one already on the socket is left alone.
+switch_caddy_admin_to_socket() {
+	[[ "$CADDY_ADMIN_URL" == unix://* ]] || return 0
+	prepare_caddy_admin_socket_dir
+	if [[ -S "$CADDY_ADMIN_SOCKET" ]] || ! systemctl is-active --quiet caddy; then
+		return 0
+	fi
+	echo "Moving Caddy's admin API from $CADDY_ADMIN_TCP to $CADDY_ADMIN_SOCKET"
+	if caddy reload --config "$CADDYFILE_PATH" --address "$CADDY_ADMIN_TCP" --force; then
+		local i
+		for i in $(seq 1 10); do
+			if [[ -S "$CADDY_ADMIN_SOCKET" ]]; then
+				return 0
+			fi
+			sleep 0.5
+		done
+	fi
+	echo "warning: caddy reload did not bring up $CADDY_ADMIN_SOCKET; restarting Caddy" >&2
+	systemctl restart caddy
 }
 
 write_systemd_unit() {
@@ -3918,6 +4003,7 @@ apply_config_only() {
 		if [[ "$PRIVILEGE_MODE" == "split" ]]; then
 			resolve_split_ids
 		fi
+		resolve_caddy_admin
 		write_environment
 		write_node_settings
 		prepare_key_custody
@@ -6438,6 +6524,8 @@ write_healthcheck_script
 write_healthcheck_units
 
 systemctl daemon-reload
+# Before any sandboxd restart below: sandboxd.env names the socket now.
+switch_caddy_admin_to_socket
 restart_split_services
 systemctl enable --now aerolvm-egress-gateway.socket aerolvm-egress-gateway.service
 hand_off_to_upgrader
