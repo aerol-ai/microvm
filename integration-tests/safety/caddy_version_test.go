@@ -1,6 +1,7 @@
 package safety
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -112,6 +113,16 @@ func caddyBuilders(p caddyPins) map[string][]string {
 			`build_go() { env -u GOFLAGS -u GOPRIVATE -u GONOPROXY "${go_settings[@]}" go "$@"; }`,
 			`build -mod=readonly -trimpath`,
 			`-tags nobadger,nomysql,nopgx`,
+			// The Go: the build's go.mod takes the root go.mod's go and
+			// toolchain lines, the Go that will run the build is checked
+			// before any download, and the binary's Go after the build.
+			`want_go="$(go_floor)"`,
+			`write_build_mod "$build"`,
+			`have_go="$(build_go_version "$build" "$want_go")"`,
+			`check_go_version "$work/caddy" "$want_go"`,
+			// git applies the patches; without it the failed apply would
+			// read as a patch that needs a rebase.
+			"\tneed_git\n\twork=\"$(mktemp -d",
 		},
 		".github/workflows/release.yml": {
 			caddyBuildCall + "dist/caddy_${{ matrix.suffix }}",
@@ -167,10 +178,18 @@ func TestCaddyBuildsUseThePinnedVersion(t *testing.T) {
 // file exists, so a binary that failed the check must never be there.
 func TestCaddyBuildChecksTheBinaryBeforeOutput(t *testing.T) {
 	src := readRepoFile(t, "scripts", "build-caddy.sh")
-	check := strings.Index(src, "\tcheck_build_info \"$work/caddy\"\n")
 	move := strings.Index(src, "\tmv -f \"$work/caddy\" \"$out\"\n")
-	if check < 0 || move < 0 || move < check {
-		t.Errorf("%s must build to $work/caddy, run check_build_info on it, and only then move it to --output", caddyBuildScript)
+	for _, check := range []string{"\tcheck_build_info \"$work/caddy\"\n", "\tcheck_go_version \"$work/caddy\" \"$want_go\"\n"} {
+		if at := strings.Index(src, check); at < 0 || move < 0 || move < at {
+			t.Errorf("%s must build to $work/caddy, run %q on it, and only then move it to --output", caddyBuildScript, strings.TrimSpace(check))
+		}
+	}
+	// The Go that will run the build is checked before the first module
+	// download (prepare_sources), not after minutes of them.
+	goCheck := strings.Index(src, "\thave_go=\"$(build_go_version \"$build\" \"$want_go\")\"\n")
+	sources := strings.Index(src, "\tprepare_sources \"$work/src\"\n")
+	if goCheck < 0 || sources < 0 || sources < goCheck {
+		t.Errorf("%s must check the build's Go (build_go_version) before prepare_sources downloads anything", caddyBuildScript)
 	}
 	if strings.Contains(src, `-o "$out"`) {
 		t.Errorf("%s builds straight to --output", caddyBuildScript)
@@ -254,14 +273,26 @@ func caddyBuildProblems(root string, known map[string][]string) ([]string, error
 }
 
 // mayBuildCaddy says whether a file of this name can build Caddy: a script,
-// a workflow or job, Go, a Makefile or a container build file.
+// a workflow or job, Go, a Makefile, a template that renders a script
+// (Terraform's .tftpl cloud-init, a chart's .tpl), or a container build file
+// in any of its usual names and cases (Dockerfile, Dockerfile.edge,
+// Dockerfile-edge, edge.Dockerfile, edge.dockerfile).
 func mayBuildCaddy(name string) bool {
 	switch filepath.Ext(name) {
-	case ".sh", ".yml", ".yaml", ".go", ".py", ".Dockerfile", ".Containerfile":
+	case ".sh", ".yml", ".yaml", ".go", ".py", ".tftpl", ".tpl":
 		return true
 	}
-	return name == "Makefile" || name == "Dockerfile" || name == "Containerfile" ||
-		strings.HasPrefix(name, "Dockerfile.") || strings.HasPrefix(name, "Containerfile.")
+	if name == "Makefile" {
+		return true
+	}
+	lower := strings.ToLower(name)
+	for _, image := range []string{"dockerfile", "containerfile"} {
+		if lower == image || strings.HasPrefix(lower, image+".") || strings.HasPrefix(lower, image+"-") ||
+			strings.HasSuffix(lower, "."+image) {
+			return true
+		}
+	}
+	return false
 }
 
 func TestCaddyBuildProblems(t *testing.T) {
@@ -292,6 +323,16 @@ func TestCaddyBuildProblems(t *testing.T) {
 			body: "import \"github.com/caddyserver/caddy/v2\"\nimport \"github.com/caddyserver/caddy/v2/modules/caddyhttp\"\n"},
 		{name: "a text file is not a build", file: "notes/caddy.txt",
 			body: "xcaddy build\n"},
+		{name: "a Terraform cloud-init template that runs xcaddy", file: "Terraform/templates/rogue.sh.tftpl",
+			body: "#!/bin/bash\nxcaddy build --output /usr/bin/caddy\n", want: "runs xcaddy"},
+		{name: "a chart template that builds Caddy's main package", file: "charts/edge/templates/_build.tpl",
+			body: "go install github.com/caddyserver/caddy/v2/cmd/caddy@latest\n", want: "Caddy's own command package"},
+		{name: "a Dockerfile-<name> that runs xcaddy", file: "images/Dockerfile-edge",
+			body: "RUN xcaddy build\n", want: "runs xcaddy"},
+		{name: "a lowercase <name>.dockerfile that runs xcaddy", file: "images/edge.dockerfile",
+			body: "RUN xcaddy build\n", want: "runs xcaddy"},
+		{name: "a lowercase containerfile that runs xcaddy", file: "images/rogue/containerfile",
+			body: "RUN xcaddy build\n", want: "runs xcaddy"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -663,7 +704,14 @@ func TestCaddyExtraRequire(t *testing.T) {
 		{name: "one module", line: `CADDY_EXTRA_REQUIRE="` + minio + `"`, want: minio + "\n"},
 		{name: "two modules", line: `CADDY_EXTRA_REQUIRE="` + minio + ` golang.org/x/net@v0.47.0"`, want: minio + "\ngolang.org/x/net@v0.47.0\n"},
 		{name: "a pseudo-version", line: `CADDY_EXTRA_REQUIRE="example.com/m@v0.0.0-20250922022452-8af482af5f39"`, want: "example.com/m@v0.0.0-20250922022452-8af482af5f39\n"},
-		{name: "no line", line: "", want: "has no CADDY_EXTRA_REQUIRE line", refused: true},
+		// Any module in the build, the Caddy core's own included: it can
+		// only raise a version.
+		{name: "a module the Caddy core uses", line: `CADDY_EXTRA_REQUIRE="golang.org/x/net@v0.65.0"`, want: "golang.org/x/net@v0.65.0\n"},
+		{name: "no line", line: "", want: "must have one CADDY_EXTRA_REQUIRE line; it has 0", refused: true},
+		{name: "a second line, which read would drop", line: `CADDY_EXTRA_REQUIRE=""` + "\n" + `CADDY_EXTRA_REQUIRE="` + minio + `"`,
+			want: "must have one CADDY_EXTRA_REQUIRE line; it has 2", refused: true},
+		{name: "single quotes", line: `CADDY_EXTRA_REQUIRE='` + minio + `'`, want: `line is not CADDY_EXTRA_REQUIRE="<module>@<version> ..."`, refused: true},
+		{name: "a comment after the value", line: `CADDY_EXTRA_REQUIRE="` + minio + `" # for an advisory`, want: `line is not CADDY_EXTRA_REQUIRE="<module>@<version> ..."`, refused: true},
 		{name: "no version", line: `CADDY_EXTRA_REQUIRE="github.com/minio/minio-go/v7"`, want: "is not <module>@<version>", refused: true},
 		{name: "a query, not a version", line: `CADDY_EXTRA_REQUIRE="github.com/minio/minio-go/v7@latest"`, want: "is not <module>@<version>", refused: true},
 		{name: "shell text", line: `CADDY_EXTRA_REQUIRE="example.com/m@v1.0.0;x"`, want: "is not <module>@<version>", refused: true},
@@ -778,6 +826,251 @@ func makeWritable(root string) {
 		}
 		return nil
 	})
+}
+
+// goVersionKey runs build-caddy.sh's go_version_key; ok is false when it
+// refuses the version.
+func goVersionKey(t *testing.T, v string) (key int, ok bool) {
+	t.Helper()
+	out := filepath.Join(t.TempDir(), "key")
+	code, stderr := runBuildCaddyFuncs(t, t.TempDir(), `go_version_key '`+v+`' >"`+out+`"`)
+	if code != 0 {
+		return 0, false
+	}
+	raw, _ := os.ReadFile(out)
+	key, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil {
+		t.Fatalf("go_version_key %s printed %q (%v); stderr %q", v, raw, err, stderr)
+	}
+	return key, true
+}
+
+// Go versions order by number, not as text (1.26.3 is older than 1.26.12),
+// and a release candidate comes before its .0 release.
+func TestCaddyGoVersionOrder(t *testing.T) {
+	for _, tc := range []struct {
+		a, b  string
+		order int // the sign of a - b
+	}{
+		{"go1.26.12", "1.26.12", 0},
+		{"go1.26.3", "1.26.12", -1},
+		{"go1.26.0", "1.26.12", -1},
+		{"go1.22.2", "1.26.12", -1},
+		{"go1.26.13", "1.26.12", 1},
+		{"go1.27rc1", "1.26.12", 1},
+		{"go1.27rc1", "1.27.0", -1},
+		{"go1.27beta1", "1.27.0", -1},
+		{"1.27", "1.27.0", 0},
+		{"go1.100.0", "1.99.9", 1},
+		{"go2.0.0", "1.99.99", 1},
+	} {
+		t.Run(tc.a+" vs "+tc.b, func(t *testing.T) {
+			a, okA := goVersionKey(t, tc.a)
+			b, okB := goVersionKey(t, tc.b)
+			if !okA || !okB {
+				t.Fatalf("go_version_key refused %s (%v) or %s (%v)", tc.a, okA, tc.b, okB)
+			}
+			if got := cmp.Compare(a, b); got != tc.order {
+				t.Fatalf("%s vs %s: order %d (keys %d, %d), want %d", tc.a, tc.b, got, a, b, tc.order)
+			}
+		})
+	}
+	for _, v := range []string{"", "devel go1.27-abcdef", "go1.26.x", "1.26.012", "go1", "1.26.12 X:boringcrypto"} {
+		t.Run("refuses "+v, func(t *testing.T) {
+			if key, ok := goVersionKey(t, v); ok {
+				t.Fatalf("go_version_key %q = %d, want a refusal", v, key)
+			}
+		})
+	}
+}
+
+// The build's go.mod takes the root go.mod's go and toolchain lines, so
+// GOTOOLCHAIN=auto runs the build with the Go sandboxd and the release build
+// with (R4-P2-1: before, go mod init and tidy left `go 1.26.0`, and a host
+// Go 1.22 switched only to that). go_floor is the oldest Go the binary may
+// carry.
+func TestCaddyGoFloorAndBuildMod(t *testing.T) {
+	rootLine := regexp.MustCompile(`(?m)^go (\S+)$`).FindStringSubmatch(readRepoFile(t, "go.mod"))
+	if rootLine == nil {
+		t.Fatal("the root go.mod has no go line")
+	}
+	cases := []struct {
+		name, gomod string
+		floor       string // or the refusal
+		buildMod    string
+		refused     bool
+	}{
+		{name: "this repo's go.mod", gomod: readRepoFile(t, "go.mod"), floor: rootLine[1],
+			buildMod: "module caddy\n\ngo " + rootLine[1] + "\n"},
+		{name: "a go line", gomod: "module m\n\ngo 1.26.12\n", floor: "1.26.12",
+			buildMod: "module caddy\n\ngo 1.26.12\n"},
+		{name: "a newer toolchain line", gomod: "module m\n\ngo 1.26.0\n\ntoolchain go1.26.12\n", floor: "1.26.12",
+			buildMod: "module caddy\n\ngo 1.26.0\n\ntoolchain go1.26.12\n"},
+		{name: "an older toolchain line", gomod: "module m\n\ngo 1.26.12\n\ntoolchain go1.26.3\n", floor: "1.26.12",
+			buildMod: "module caddy\n\ngo 1.26.12\n\ntoolchain go1.26.3\n"},
+		{name: "a require block does not count", gomod: "module m\n\ngo 1.26.12\n\nrequire (\n\tgo.example/x v1.0.0\n)\n", floor: "1.26.12",
+			buildMod: "module caddy\n\ngo 1.26.12\n"},
+		{name: "no go line", gomod: "module m\n", floor: "has no go line this script can read", refused: true},
+		{name: "a go line it cannot read", gomod: "module m\n\ngo 1.26.x\n", floor: "has no go line this script can read (go 1.26.x)", refused: true},
+		{name: "toolchain default", gomod: "module m\n\ngo 1.26.12\n\ntoolchain default\n", floor: "toolchain line (default) is not go<version>", refused: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte(tc.gomod), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			build := filepath.Join(root, "build")
+			if err := os.Mkdir(build, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			out := filepath.Join(root, "floor")
+			code, stderr := runBuildCaddyFuncs(t, root, `floor="$(go_floor)"; echo "$floor" >"`+out+`"; write_build_mod "`+build+`"`)
+			if tc.refused {
+				if code == 0 || !strings.Contains(stderr, tc.floor) {
+					t.Fatalf("exit %d, stderr %q: want a refusal saying %q", code, stderr, tc.floor)
+				}
+				return
+			}
+			floor, _ := os.ReadFile(out)
+			mod, _ := os.ReadFile(filepath.Join(build, "go.mod"))
+			if code != 0 || strings.TrimSpace(string(floor)) != tc.floor || string(mod) != tc.buildMod {
+				t.Fatalf("exit %d, floor %q, go.mod %q, stderr %q: want floor %q, go.mod %q", code, floor, mod, stderr, tc.floor, tc.buildMod)
+			}
+		})
+	}
+}
+
+// Before any module download, the build asks the go command in the build
+// folder which Go it runs. GOTOOLCHAIN=auto switches to the go line's Go;
+// GOTOOLCHAIN=local answers with the older Go, which must stop the build.
+func TestCaddyBuildGoVersion(t *testing.T) {
+	cases := []struct {
+		name, goenv string // what go env GOVERSION prints; "fail" = it fails
+		code        int
+		stderr      string
+	}{
+		{name: "the go line's Go", goenv: "go1.26.12"},
+		{name: "a newer Go", goenv: "go1.26.13"},
+		{name: "an older Go that did not switch (GOTOOLCHAIN=local)", goenv: "go1.22.2", code: 1,
+			stderr: "Go go1.22.2 cannot build Caddy: the build needs go 1.26.12 or newer"},
+		{name: "a newer patch of an older minor", goenv: "go1.25.99", code: 1, stderr: "Go go1.25.99 cannot build Caddy"},
+		{name: "go env fails", goenv: "fail", code: 1, stderr: "Go (go env failed) cannot build Caddy"},
+		{name: "a devel Go", goenv: "devel go1.27-abcdef", code: 1, stderr: "Go devel go1.27-abcdef cannot build Caddy"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module caddy\n\ngo 1.26.12\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			out := filepath.Join(dir, "out")
+			// host_build_go stands in for go env GOVERSION, and must run in
+			// the build folder, whose go.mod picks the Go.
+			script := `host_build_go() { [[ -f go.mod && "$*" == "env GOVERSION" ]] || { echo "go $* ran in $PWD" >&2; return 1; }; [[ '` + tc.goenv + `' != fail ]] && echo '` + tc.goenv + `'; }
+build_go_version "` + dir + `" 1.26.12 >"` + out + `"`
+			code, stderr := runBuildCaddyFuncs(t, dir, script)
+			if code != tc.code || !strings.Contains(stderr, tc.stderr) {
+				t.Fatalf("exit %d, stderr %q: want exit %d and %q", code, stderr, tc.code, tc.stderr)
+			}
+			if got, _ := os.ReadFile(out); tc.code == 0 && strings.TrimSpace(string(got)) != tc.goenv {
+				t.Fatalf("printed %q, want %q", got, tc.goenv)
+			}
+		})
+	}
+}
+
+// After the build, the binary's own record of its Go must be the root
+// go.mod's Go or newer, or the binary does not reach --output.
+func TestCaddyCheckGoVersion(t *testing.T) {
+	cases := []struct {
+		name, version string // the first line of go version /fake/caddy, after "/fake/caddy: "
+		code          int
+		stderr        string
+	}{
+		{name: "the root go.mod's Go", version: "go1.26.12"},
+		{name: "a newer Go", version: "go1.26.13"},
+		{name: "a newer release candidate", version: "go1.27rc1"},
+		{name: "a GOEXPERIMENT build", version: "go1.26.12 X:nocoverageredesign"},
+		{name: "a host Go 1.26.3 (R4-P2-1)", version: "go1.26.3", code: 1,
+			stderr: "/fake/caddy was built with go1.26.3, older than go 1.26.12"},
+		{name: "a host Go 1.22.2 switched to go 1.26.0 (R4-P2-1)", version: "go1.26.0", code: 1,
+			stderr: "/fake/caddy was built with go1.26.0, older than go 1.26.12"},
+		{name: "a devel Go", version: "devel go1.27-abcdef", code: 1, stderr: "not a Go release"},
+		{name: "go version fails", version: "", code: 1, stderr: "go version /fake/caddy failed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			script := `host_go() { [[ "$1" == version && "$2" == /fake/caddy ]] || return 1; [[ -n '` + tc.version + `' ]] || return 1; echo '/fake/caddy: ` + tc.version + `'; }
+check_go_version /fake/caddy 1.26.12`
+			code, stderr := runBuildCaddyFuncs(t, t.TempDir(), script)
+			if code != tc.code || !strings.Contains(stderr, tc.stderr) || (tc.code == 0 && stderr != "") {
+				t.Fatalf("exit %d, stderr %q: want exit %d and %q", code, stderr, tc.code, tc.stderr)
+			}
+		})
+	}
+}
+
+// Every command applies the patches with git apply. Without git, the build
+// says so before it downloads anything (R4-P3-1), instead of reporting a
+// patch that does not apply.
+func TestCaddyBuildNeedsGit(t *testing.T) {
+	withGit := t.TempDir()
+	if err := os.WriteFile(filepath.Join(withGit, "git"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, path string
+		code       int
+		stderr     string
+	}{
+		{name: "git installed", path: withGit},
+		{name: "no git", path: t.TempDir(), code: 1, stderr: "git is not installed, and the build applies caddymod/patches with git apply"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, stderr := runBuildCaddyFuncs(t, t.TempDir(), `PATH="`+tc.path+`"; need_git`)
+			if code != tc.code || !strings.Contains(stderr, tc.stderr) {
+				t.Fatalf("exit %d, stderr %q: want exit %d and %q", code, stderr, tc.code, tc.stderr)
+			}
+		})
+	}
+}
+
+// A source install gets the tools the Caddy build needs: Go (with make) and
+// git (R4-P3-1: a plain Ubuntu image has no git). A release install gets
+// neither.
+func TestInstallPackagesAddsGoAndGitForASourceInstall(t *testing.T) {
+	src := installShSource(t)
+	const (
+		goPkgs  = "apt-get install -y golang-go make"
+		gitPkgs = "apt-get install -y git"
+	)
+	cases := []struct {
+		name        string
+		source      bool
+		has         string // stub functions for the programs the host has
+		want, never []string
+	}{
+		{name: "a source install on a bare host", source: true, want: []string{goPkgs, gitPkgs}},
+		{name: "a source install with Go", source: true, has: "go() { :; }\n", want: []string{gitPkgs}, never: []string{goPkgs}},
+		{name: "a source install with Go and git", source: true, has: "go() { :; }\ngit() { :; }\n", never: []string{goPkgs, gitPkgs}},
+		{name: "a release install", never: []string{goPkgs, gitPkgs}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			script := mountToolStubs + fakeAptGet + fakeRPCSystemctl + serverPathStubs + tc.has +
+				mountToolFuncs(t, src) + installShFunction(t, src, "install_packages") + "install_packages\necho DONE\n"
+			env := mountToolEnv()
+			if tc.source {
+				env["BUILD_FROM_SOURCE"] = "true"
+			}
+			calls, stdout, _ := runInstallSh(t, script, env)
+			if !strings.Contains(stdout, "DONE") {
+				t.Fatalf("install_packages did not finish; stdout: %s", stdout)
+			}
+			checkCalls(t, calls, append([]string{"ensure_docker"}, tc.want...), tc.never)
+		})
+	}
 }
 
 // The build-service fallback asks for the pinned plugins, and checks the

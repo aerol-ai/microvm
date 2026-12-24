@@ -81,13 +81,19 @@ under. `scripts/build-caddy.sh`:
    certmagic v0.25.6 ("What scanners see" has the rule). The patched zip
    must hash to the manifest's `h1:` hash;
 5. builds Caddy with the go command, the way xcaddy does (same main
-   package, same flags), with the plugins `scripts/install.sh` pins, the
-   minimum versions in its `CADDY_EXTRA_REQUIRE` (a module only a plugin
-   uses, raised past an advisory before the plugin requires the fix),
-   `caddymod` from the checkout, and each patched module replaced by its
-   patched version. The manifest's hashes go into the build's `go.sum`
-   before the go command sees it, and the build runs with `-mod=readonly`:
-   content that does not match fails the build. The build ignores
+   package, same flags), with the root `go.mod`'s Go or newer (the build's
+   `go.mod` copies its `go` and `toolchain` lines, so `GOTOOLCHAIN=auto`
+   switches to that Go, as for `sandboxd`), with the plugins
+   `scripts/install.sh` pins, the minimum versions in its
+   `CADDY_EXTRA_REQUIRE` (any module in the build, raised only, never
+   lowered; meant for a module only a plugin uses, raised past an advisory
+   before the plugin requires the fix. The patch tests build from
+   `caddymod/go.mod` and do not apply these entries, so a module caddymod
+   uses is raised there instead), `caddymod` from the checkout, and each
+   patched module replaced by its patched version. The manifest's hashes
+   go into the build's `go.sum` before the go command sees it, and the
+   build runs with `-mod=readonly`: content that does not match fails the
+   build. The build ignores
    `GOFLAGS`, `GOPRIVATE` and `GONOPROXY`, set in the environment or saved
    with `go env -w`, and says so: they could send the patched modules past
    the local proxy;
@@ -95,8 +101,9 @@ under. `scripts/build-caddy.sh`:
    patched module is the manifest's version, replaced by its patched version
    and hash. A plugin that asked for a newer certmagic would otherwise get
    the patched older copy without a word. It also fails if a
-   `CADDY_EXTRA_REQUIRE` module is not in the binary: that entry does
-   nothing and must go. Only then does the binary reach `--output`.
+   `CADDY_EXTRA_REQUIRE` module is not in the binary (that entry does
+   nothing and must go), or if the binary was built with a Go older than
+   the root `go.mod`'s. Only then does the binary reach `--output`.
 
 ### What scanners see
 
@@ -241,8 +248,9 @@ When you move `CADDY_BUILD_VERSION` (or a Caddy bump moves certmagic):
 
 If you build your own Caddy, for `install.sh --caddy-binary-url` or for your
 own edge image, run `scripts/build-caddy.sh build --output <file>` from the
-release's tag. It needs Go (the version in `go.mod`), git, and the Go module
-proxy or your own `GOPROXY` mirror; leave the checksum database on. A plain
+release's tag. It needs Go (the version in `go.mod`, or an older Go that may
+download it: `GOTOOLCHAIN=auto`, the default), git, and the Go module proxy
+or your own `GOPROXY` mirror; leave the checksum database on. A plain
 xcaddy build, or a Caddy from Caddy's download service, does not have these
 fixes, nor AerolVM's own plugin. `install.sh` takes the release's Caddy
 (from GitHub, then the mirror), or with `--build-from-source` runs this

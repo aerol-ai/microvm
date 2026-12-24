@@ -372,13 +372,16 @@ CADDY_BUILD_VERSION="v2.11.8-0.20261106223313-31f9f0cb9949"
 CADDY_L4_MODULE="github.com/mholt/caddy-l4@v0.1.2"
 CADDY_DNS_CLOUDFLARE_MODULE="github.com/caddy-dns/cloudflare@v0.2.4"
 CADDY_STORAGE_S3_MODULE="github.com/ss098/certmagic-s3@v0.0.0-20250922022452-8af482af5f39"
-# Minimum versions for modules that only a plugin uses, as
-# <module>@<version> words: how a known advisory in one (minio-go, say) is
-# fixed before the plugin releases a version that requires the fix.
-# scripts/build-caddy.sh requires each one and fails once the build no
-# longer uses the module. Empty when no advisory needs it; drop an entry
-# once a plugin pin requires that version or later
-# (setup/runbooks/edge-certificate-reload.md).
+# Minimum versions for modules in the Caddy build, as <module>@<version>
+# words. An entry can name any module the build uses, and can only raise its
+# version, never lower it. It is how a known advisory in a module only a
+# plugin uses (minio-go, say) is fixed before the plugin releases a version
+# that requires the fix; raise a module caddymod uses in caddymod/go.mod
+# instead, where the patch tests see it too. scripts/build-caddy.sh requires
+# each one and fails once the build no longer uses the module. Empty when no
+# advisory needs it; drop an entry once the build requires that version or
+# later anyway (setup/runbooks/edge-certificate-reload.md). Keep it on one
+# line: the build refuses a second CADDY_EXTRA_REQUIRE line.
 CADDY_EXTRA_REQUIRE=""
 # The stock Caddy package, which provides the caddy user, caddy.service and
 # /etc/caddy; install_custom_caddy then swaps in the plugin build. It comes
@@ -2792,6 +2795,11 @@ install_packages() {
 		fi
 		if [[ "$BUILD_FROM_SOURCE" == "true" ]] && ! command -v go >/dev/null 2>&1; then
 			apt-get install -y golang-go make
+		fi
+		# A source install builds Caddy with scripts/build-caddy.sh, which
+		# applies caddymod/patches with git apply; a minimal image has no git.
+		if [[ "$BUILD_FROM_SOURCE" == "true" ]] && ! command -v git >/dev/null 2>&1; then
+			apt-get install -y git
 		fi
 	else
 		echo "Only apt-based distributions are supported by this installer right now" >&2
