@@ -85,14 +85,14 @@ func TestDataRingChangesAfterStart(t *testing.T) {
 
 	// The annotation naming another ring does not let this one in, nor
 	// does the fingerprint alone.
-	got.Annotations = map[string]string{AnnotationAcceptDataRing: acceptFor(t, got.Status.DataRing, wrappedRing(3, "awskms", ""))}
+	got.Annotations[AnnotationAcceptDataRing] = acceptFor(t, got.Status.DataRing, wrappedRing(3, "awskms", ""))
 	if err := cl.Update(ctx, got); err != nil {
 		t.Fatal(err)
 	}
 	if got = reconcileCluster(t, r); nodeRing(t, cl, testNS) != ring1 {
 		t.Fatal("an annotation for another ring let ring 2 in")
 	}
-	got.Annotations = map[string]string{AnnotationAcceptDataRing: ringFingerprint(2)}
+	got.Annotations[AnnotationAcceptDataRing] = ringFingerprint(2)
 	if err := cl.Update(ctx, got); err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +110,7 @@ func TestDataRingChangesAfterStart(t *testing.T) {
 
 	// A deliberate move to ring 2: the annotation names it.
 	setWrapped(t, cl, wrappedRing(2, "awskms", ""))
-	got.Annotations = map[string]string{AnnotationAcceptDataRing: acceptFor(t, got.Status.DataRing, wrappedRing(2, "awskms", ""))}
+	got.Annotations[AnnotationAcceptDataRing] = acceptFor(t, got.Status.DataRing, wrappedRing(2, "awskms", ""))
 	if err := cl.Update(ctx, got); err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +247,7 @@ func TestDecideRing(t *testing.T) {
 	ptr := func(s v1.DataRingStatus) *v1.DataRingStatus { return &s }
 	annotated := func(v string) *v1.AerolCluster {
 		c := remoteCluster()
-		c.Annotations = map[string]string{AnnotationAcceptDataRing: v}
+		c.Annotations[AnnotationAcceptDataRing] = v
 		return c
 	}
 	for _, tc := range []struct {

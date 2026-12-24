@@ -38,9 +38,11 @@ import (
 )
 
 // remoteCluster is a customer's cell: gateways and workers here, its
-// orchestrator at Aerol.
+// orchestrator at Aerol. It runs with the lab's no-pins switch, so its
+// nodes join with tokens; pinnedRemote is the cell a customer runs.
 func remoteCluster() *v1.AerolCluster {
 	c := testCluster()
+	c.Annotations = map[string]string{AnnotationInsecureNoRolePins: "true"}
 	c.Spec.Servers = v1.ServerSpec{}
 	c.Spec.Orchestrator = &v1.OrchestratorSpec{Remote: &v1.RemoteOrchestratorSpec{
 		APIURL: "https://api.cell-1.example/", JoinURL: "https://join.cell-1.example:443/",
@@ -58,7 +60,7 @@ func remoteCluster() *v1.AerolCluster {
 // customer's.
 func labDataRing(c *v1.AerolCluster) *v1.AerolCluster {
 	c.Spec.Orchestrator.Remote.DataRing = nil
-	c.Annotations = map[string]string{AnnotationInsecureDataRing: "true"}
+	annotate(AnnotationInsecureDataRing)(c)
 	return c
 }
 
@@ -188,14 +190,15 @@ func TestRefuseOrchestrator(t *testing.T) {
 		{"remote empty CA name", remoteCluster, func(c *v1.AerolCluster) {
 			c.Spec.Orchestrator.Remote.CABundleSecret = &corev1.LocalObjectReference{}
 		}, "caBundleSecret.name is empty"},
-		{"remote external CA", remoteCluster, func(c *v1.AerolCluster) {
-			c.Spec.Security.ExternalCA = &v1.ExternalCASpec{IssuerRef: v1.IssuerRef{Name: "bank"}}
-		}, "not supported with orchestrator.remote"},
+		// Phase 4h: a remote cell is pinned, or a lab.
+		{"remote with no pins", pinnedRemote, func(c *v1.AerolCluster) { c.Spec.Security.ExternalCA.RolePins = nil }, "needs security.externalCA with rolePins"},
+		{"remote with no external CA", pinnedRemote, func(c *v1.AerolCluster) { c.Spec.Security.ExternalCA = nil }, "needs security.externalCA with rolePins"},
+		{"remote pins and the lab's", pinnedRemote, annotate(AnnotationInsecureNoRolePins), "are both set: use one"},
+		{"lab no-pins on a control-only cell", controlOnlyCluster, annotate(AnnotationInsecureNoRolePins), "orchestrator.remote only"},
+		{"lab no-pins on a local cell", testCluster, annotate(AnnotationInsecureNoRolePins), "orchestrator.remote only"},
 		// Phase 4a: a remote join sends no key ring, so the cell brings one.
 		{"remote no data ring", remoteCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.Remote.DataRing = nil }, "dataRing is empty"},
-		{"remote data ring and the lab's", remoteCluster, func(c *v1.AerolCluster) {
-			c.Annotations = map[string]string{AnnotationInsecureDataRing: "true"}
-		}, "both set"},
+		{"remote data ring and the lab's", remoteCluster, annotate(AnnotationInsecureDataRing), "both set"},
 		{"remote no wrapped key name", remoteCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.Remote.DataRing.WrappedKeySecret.Name = "" }, "wrappedKeySecret.name is empty"},
 		{"remote no key store name", remoteCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.Remote.DataRing.KeyStoreSecret.Name = "" }, "keyStoreSecret.name is empty"},
 		{"remote data ring in the gossip secret", remoteCluster, func(c *v1.AerolCluster) {
@@ -226,14 +229,14 @@ func TestRefuseOrchestrator(t *testing.T) {
 			t.Errorf("%s: refuseSpec = %q, want %q", tc.name, got, tc.want)
 		}
 	}
-	for name, c := range map[string]*v1.AerolCluster{"remote": remoteCluster(), "control-only": controlOnlyCluster(), "local": testCluster()} {
+	for name, c := range map[string]*v1.AerolCluster{"remote": pinnedRemote(), "lab remote": remoteCluster(), "control-only": controlOnlyCluster(), "local": testCluster()} {
 		if got := refuseSpec(c); got != "" {
 			t.Errorf("a good %s cell is refused: %s", name, got)
 		}
 	}
 	lab := remoteCluster()
 	lab.Spec.Orchestrator.Remote.APIURL = "http://127.0.0.1:21212"
-	lab.Annotations = map[string]string{AnnotationInsecureOrchestratorAPI: "true"}
+	annotate(AnnotationInsecureOrchestratorAPI)(lab)
 	if got := refuseSpec(lab); got != "" {
 		t.Errorf("an http:// lab API with the annotation is refused: %s", got)
 	}

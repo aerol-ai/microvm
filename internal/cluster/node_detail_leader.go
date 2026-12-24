@@ -61,10 +61,19 @@ var _ NodeDetailLeaderReader = (*Cluster)(nil)
 // NodeDetail reads one node. This server's own copy answers, unless it
 // does not know the node and this server is a follower: then the leader's
 // copy answers. An older leader without the read leaves this server's own
-// ErrUnknownNode; a leader that cannot be asked is ErrNodeLeaderUnasked.
+// ErrUnknownNode; a leader that cannot be asked, or this server leading
+// before its copy is ready (LeaderReadReady), is ErrNodeLeaderUnasked.
 func (c *Cluster) NodeDetail(ctx context.Context, nodeID string, sandboxIDLimit int) (NodeDetail, error) {
 	d, err := c.LocalNodeDetail(ctx, nodeID, sandboxIDLimit)
-	if !errors.Is(err, ErrUnknownNode) || errors.Is(err, ErrNodeDeleted) || strings.TrimSpace(nodeID) == "" || c.readsOwnCopyAsLeader() {
+	if !errors.Is(err, ErrUnknownNode) || errors.Is(err, ErrNodeDeleted) || strings.TrimSpace(nodeID) == "" {
+		return d, err
+	}
+	if c.readsOwnCopyAsLeader() {
+		// The leader's "unknown" is the leader read's answer: an operator
+		// takes the 404 as done, so a new leader's copy must be current.
+		if rerr := c.LeaderReadReady(ctx); rerr != nil {
+			return NodeDetail{}, fmt.Errorf("%w: %v", ErrNodeLeaderUnasked, rerr)
+		}
 		return d, err
 	}
 	ld, lerr := c.askLeaderNodeDetail(ctx, nodeID, sandboxIDLimit)
@@ -90,6 +99,9 @@ func (c *Cluster) NodeDetail(ctx context.Context, nodeID string, sandboxIDLimit 
 // guess: an error is not "unknown".
 func (c *Cluster) LeaderNodeDetail(ctx context.Context, nodeID string, sandboxIDLimit int) (NodeDetail, error) {
 	if c.readsOwnCopyAsLeader() {
+		if err := c.LeaderReadReady(ctx); err != nil {
+			return NodeDetail{}, err
+		}
 		return c.LocalNodeDetail(ctx, nodeID, sandboxIDLimit)
 	}
 	return c.askLeaderNodeDetail(ctx, nodeID, sandboxIDLimit)

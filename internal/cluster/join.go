@@ -432,6 +432,8 @@ func JoinReason(err error) string {
 		return "no_link"
 	case errors.Is(err, ErrJoinFlatOnControlOnly):
 		return "remote_only"
+	case errors.Is(err, ErrCAPinRefused):
+		return "role_pin"
 	}
 	return "error"
 }

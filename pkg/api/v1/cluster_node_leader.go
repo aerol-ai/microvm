@@ -39,6 +39,9 @@ func (h *handlers) clusterInternalNodeDetail(w http.ResponseWriter, r *http.Requ
 		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: not leader")
 		return
 	}
+	if refuseUnreadyLeaderRead(w, r, c) {
+		return
+	}
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" || len(id) > enrollNodeIDMaxBytes {
 		apihttp.WriteError(w, http.StatusBadRequest, "invalid node id")

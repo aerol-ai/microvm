@@ -182,6 +182,9 @@ type Cluster struct {
 	// barrierHook stands in for verifyLeaderAndBarrier in tests. Always nil
 	// in production.
 	barrierHook func(timeout time.Duration) error
+	// leaderReadTerm is the leader term whose barrier has returned, so this
+	// server's copy may answer leader reads in it (LeaderReadReady).
+	leaderReadTerm atomic.Uint64
 
 	// recreator is the service-layer hook the owner watcher uses to bring up
 	// a sandbox the FSM says we own but the local store doesn't have. Set via
@@ -247,6 +250,8 @@ type Cluster struct {
 	joinAdvertisePort int
 	joinDial          dialFunc
 	certRenewStop     context.CancelFunc
+	// caPinsStop ends the role-pins file poll (ca_pins.go), nil without it.
+	caPinsStop context.CancelFunc
 
 	// Rollouts (rollout*.go, upgrade_*.go): the node side of an upgrade
 	// step, the release-file server, the leader's driver and its loop.
@@ -303,6 +308,11 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter) (*
 	if clusterTLS != nil && clusterTLS.NodeID() != nodeID {
 		return nil, fmt.Errorf("cluster.New: node certificate identity %q does not match node id %q", clusterTLS.NodeID(), nodeID)
 	}
+	// Role pins before any listener or dial: every TLS config built from
+	// here on checks them (ca_pins.go).
+	if err := clusterTLS.usePins(cfg.ClusterCAPinsFile, logger); err != nil {
+		return nil, fmt.Errorf("cluster.New: %w", err)
+	}
 
 	rn, err := setupRaft(raftSetupConfig{
 		NodeID:            nodeID,
@@ -348,9 +358,11 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter) (*
 	// fail handshake in exactly one way (chain mismatch) regardless of which
 	// channel they hit.
 	if clusterTLS != nil {
+		tr := newInternalTransport(clusterTLS.clientConfig())
+		clusterTLS.trackTransport(tr)
 		c.internalClient = &http.Client{
 			Timeout:   commitTimeout + 2*time.Second,
-			Transport: newInternalTransport(clusterTLS.clientConfig()),
+			Transport: tr,
 		}
 		c.mtlsProxies = newProxyCache(logger)
 		is, err := startInternalServer(cfg.ClusterInternalListenAddr, clusterTLS, c.ApplyEncoded, logger)
@@ -557,6 +569,7 @@ func (c *Cluster) startJoinService() {
 	if !c.cfg.ClusterExternalCA {
 		c.certRenewStop = startCertRenewer(&certRenewer{tls: c.tls, nodeID: c.nodeID, logger: c.logger, renew: c.renewViaServers})
 	}
+	c.caPinsStop = c.tls.startPinsWatch()
 }
 
 func (c *Cluster) SelfNodeID() string { return c.nodeID }
@@ -2367,6 +2380,11 @@ func (c *Cluster) AuthoritativePlacementsByIDs(ctx context.Context, ids []string
 		return nil, errors.New("cluster: authoritative placement read unavailable")
 	}
 	if c.raft.raft.State() == raft.Leader {
+		// A new leader's copy can still name the owner from before a
+		// failover, and the reconciler destroys a local copy on that answer.
+		if err := c.LeaderReadReady(ctx); err != nil {
+			return nil, err
+		}
 		return c.fsm.placementsByIDs(ids), nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, controlPlanePlacementRequestTimeout)
@@ -2479,6 +2497,9 @@ func (c *Cluster) Close() error {
 	var firstErr error
 	if c.certRenewStop != nil {
 		c.certRenewStop()
+	}
+	if c.caPinsStop != nil {
+		c.caPinsStop()
 	}
 	if c.rolloutStop != nil {
 		c.rolloutStop()

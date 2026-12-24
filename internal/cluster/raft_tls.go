@@ -21,6 +21,10 @@ type tlsStreamLayer struct {
 	listener  net.Listener
 	advertise net.Addr
 	tlsConfig *tls.Config // client config — the listener already wraps server-side
+	// ct tracks both ends' connections for the role pins (ca_pins.go), so a
+	// pins change closes a Raft stream to a server it refuses. nil: plain
+	// crypto/tls.
+	ct *ClusterTLS
 	// peers is the Raft peer rule (raft_peer.go), run on every accepted
 	// and dialed connection after the chain check. nil: the chain check
 	// alone (a bare stream layer in a test).
@@ -35,12 +39,7 @@ func (s *tlsStreamLayer) Dial(addr raft.ServerAddress, timeout time.Duration) (n
 	// The peer rule binds the answer to the server this address is, so the
 	// config is per dial. Raft pools its connections, so this is per new
 	// connection, not per RPC.
-	conn, err := tls.DialWithDialer(dialer, "tcp", string(addr), s.peers.wrap(s.tlsConfig, string(addr)))
-	if err != nil {
-		// A nil *tls.Conn in a net.Conn is not a nil net.Conn.
-		return nil, err
-	}
-	return conn, nil
+	return s.ct.dial(dialer, "tcp", string(addr), s.peers.wrap(s.tlsConfig, string(addr)))
 }
 
 func (s *tlsStreamLayer) Accept() (net.Conn, error) { return s.listener.Accept() }
@@ -51,17 +50,18 @@ func (s *tlsStreamLayer) Addr() net.Addr            { return s.advertise }
 // serverCfg) and returns a StreamLayer suitable for
 // raft.NewNetworkTransportWithConfig.
 func newTLSStreamLayer(bindAddr string, advertise net.Addr, serverCfg, clientCfg *tls.Config) (*tlsStreamLayer, error) {
-	return newRaftStreamLayer(bindAddr, advertise, serverCfg, clientCfg, nil)
+	return newRaftStreamLayer(nil, bindAddr, advertise, serverCfg, clientCfg, nil)
 }
 
-// newRaftStreamLayer is newTLSStreamLayer with the Raft peer rule on both
-// ends (nil: none). Only the Raft transport gets it: the internal HTTPS
-// listener and the link share serverConfig and serve workers and gateways.
-func newRaftStreamLayer(bindAddr string, advertise net.Addr, serverCfg, clientCfg *tls.Config, peers *raftPeerPolicy) (*tlsStreamLayer, error) {
+// newRaftStreamLayer is newTLSStreamLayer whose connections ct tracks (nil:
+// none), with the Raft peer rule on both ends (nil: none). Only the Raft
+// transport gets the rule: the internal HTTPS listener and the link share
+// serverConfig and serve workers and gateways.
+func newRaftStreamLayer(ct *ClusterTLS, bindAddr string, advertise net.Addr, serverCfg, clientCfg *tls.Config, peers *raftPeerPolicy) (*tlsStreamLayer, error) {
 	if serverCfg == nil || clientCfg == nil {
 		return nil, errors.New("cluster raft tls: server and client TLS configs are required")
 	}
-	ln, err := tls.Listen("tcp", bindAddr, peers.wrap(serverCfg, ""))
+	ln, err := ct.listen("tcp", bindAddr, peers.wrap(serverCfg, ""))
 	if err != nil {
 		return nil, fmt.Errorf("cluster raft tls: listen on %q: %w", bindAddr, err)
 	}
@@ -82,6 +82,7 @@ func newRaftStreamLayer(bindAddr string, advertise net.Addr, serverCfg, clientCf
 		listener:  ln,
 		advertise: advertise,
 		tlsConfig: clientCfg,
+		ct:        ct,
 		peers:     peers,
 	}, nil
 }

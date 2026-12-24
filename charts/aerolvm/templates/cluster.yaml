@@ -59,8 +59,40 @@ start, so every pod would crash-loop: refused here instead. */}}
 {{- if and $ring.vaultTokenSecret (ne $provider "vault") }}
 {{- fail "cluster.orchestrator.remote.dataRing.vaultTokenSecret is for provider vault only" }}
 {{- end }}
-{{- if .Values.cluster.externalCA.issuerRef.name }}
-{{- fail "cluster.externalCA is not supported with cluster.orchestrator.remote yet" }}
+{{- /* Phase 4h: the orchestrator's CA is not the customer's, so a remote
+cell pins which CA signs which role; only a lab runs without. */}}
+{{- $pinned := and .Values.cluster.externalCA.issuerRef.name (.Values.cluster.externalCA.rolePins | default dict).orchestrator }}
+{{- if and $pinned $remote.insecureNoRolePins }}
+{{- fail "cluster.externalCA.rolePins and cluster.orchestrator.remote.insecureNoRolePins are both set: use one" }}
+{{- end }}
+{{- if and (not $pinned) (not $remote.insecureNoRolePins) }}
+{{- fail "cluster.orchestrator.remote needs cluster.externalCA.issuerRef and cluster.externalCA.rolePins: the orchestrator's CA is not yours, and without pins it could sign a gateway or worker your nodes would trust (insecureNoRolePins: true for a lab on one machine)" }}
+{{- end }}
+{{- end }}
+{{- with .Values.cluster.externalCA.rolePins }}
+{{- if or .orchestrator .dataPlane }}
+{{- if not $.Values.cluster.externalCA.issuerRef.name }}
+{{- fail "cluster.externalCA.rolePins needs cluster.externalCA.issuerRef: the pins name CAs under that issuer's root" }}
+{{- end }}
+{{- /* One issuer signs every node of a cell. In a cell with servers and
+gateways or workers no CA could sign both, so every node would refuse
+to start: only a remote or a control-only cell has one side. */}}
+{{- if not (or $isRemote $controlOnly) }}
+{{- fail "cluster.externalCA.rolePins is for a remote cell (cluster.orchestrator.remote) or a control-only one (cluster.orchestrator.controlOnly): this cell's servers, gateways and workers all get their certificates from the one issuer, and no CA may be on both lists" }}
+{{- end }}
+{{- if not (and .orchestrator .dataPlane) }}
+{{- fail "cluster.externalCA.rolePins needs both orchestrator and dataPlane, each with at least one CA" }}
+{{- end }}
+{{- $seen := dict }}
+{{- range concat .orchestrator .dataPlane }}
+{{- if not (regexMatch "^sha256:[0-9a-f]{64}$" .) }}
+{{- fail (printf "cluster.externalCA.rolePins: %q is not sha256: and 64 lower-case hex digits" .) }}
+{{- end }}
+{{- if hasKey $seen . }}
+{{- fail (printf "cluster.externalCA.rolePins lists %s twice, or in both orchestrator and dataPlane: a CA signs one side only" .) }}
+{{- end }}
+{{- $_ := set $seen . true }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- if and (not $controlOnly) (not .Values.cluster.workerPools) }}
@@ -227,13 +259,16 @@ metadata:
   {{- $dnsCheck := .Values.edge.dnsCheck | default dict }}
   {{- $dnsCheckOff := eq (toString (dig "enabled" true $dnsCheck)) "false" }}
   {{- $insecureOrchestrator := and $isRemote $remote.insecureAPI }}
-  {{- if or $insecureOrchestrator (and $isRemote $remote.insecureDataRing) $sharedRing (include "aerolvm.edgeACMEDNS" .) $dnsCheckOff $dnsCheck.nameservers $dnsCheck.alsoAccept $dnsCheck.nat64Prefixes }}
+  {{- if or $insecureOrchestrator (and $isRemote $remote.insecureDataRing) (and $isRemote $remote.insecureNoRolePins) $sharedRing (include "aerolvm.edgeACMEDNS" .) $dnsCheckOff $dnsCheck.nameservers $dnsCheck.alsoAccept $dnsCheck.nat64Prefixes }}
   annotations:
     {{- if $insecureOrchestrator }}
     aerolvm.io/insecure-orchestrator-api: "true"
     {{- end }}
     {{- if and $isRemote $remote.insecureDataRing }}
     aerolvm.io/insecure-data-ring: "true"
+    {{- end }}
+    {{- if and $isRemote $remote.insecureNoRolePins }}
+    aerolvm.io/insecure-no-role-pins: "true"
     {{- end }}
     {{- if $sharedRing }}
     aerolvm.io/insecure-shared-ring: "true"
@@ -418,6 +453,19 @@ spec:
       issuerRef:
         kind: {{ .kind | default "ClusterIssuer" }}
         name: {{ .name | quote }}
+      {{- with ($.Values.cluster.externalCA.rolePins | default dict) }}
+      {{- if .orchestrator }}
+      rolePins:
+        orchestrator:
+          {{- range .orchestrator }}
+          - {{ . | quote }}
+          {{- end }}
+        dataPlane:
+          {{- range .dataPlane }}
+          - {{ . | quote }}
+          {{- end }}
+      {{- end }}
+      {{- end }}
     {{- end }}
     {{- end }}
 ---
