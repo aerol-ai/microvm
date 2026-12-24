@@ -164,6 +164,46 @@ func TestPeerRoleUnderPinsNeedsTheCertificateRole(t *testing.T) {
 	}
 }
 
+// The server-only routes (token writes, join writes, the CA key) read the
+// role by node ID: with pins, the per-request key check takes a Raft
+// server's ID only on a server's certificate.
+func TestCheckPeerKeyUnderPinsTakesAServerIDOnlyOnAServerCertificate(t *testing.T) {
+	w := newPinWorld(t)
+	pins := w.pinsPath(t, cas(w.aerol), cas(w.data))
+	follower, leaderID := newEgressInmemFollower(t)
+	c := &Cluster{nodeID: "eg-raft-follower", fsm: newPlacementFSM(), raft: &raftNode{raft: follower}}
+	forged := w.data.leaf(t, leaderID, JoinRoleWorker)
+	server := w.aerol.leaf(t, leaderID, JoinRoleServer)
+	worker := w.data.leaf(t, "wkr-1", JoinRoleWorker)
+
+	// Without pins, as before: one CA signs every role.
+	if err := c.CheckPeerKey(leaderID, forged.Leaf); err != nil {
+		t.Fatalf("no pins: %v", err)
+	}
+	c.tls = w.node(t, w.aerol, "eg-raft-follower", JoinRoleServer, pins)
+	if !c.IsTokenWritePeer(leaderID) {
+		t.Fatal("the leader is no token-write peer: the test proves nothing")
+	}
+	for name, check := range map[string]func(string, *tls.Certificate) error{
+		"the internal listener": func(id string, pair *tls.Certificate) error { return c.CheckPeerKey(id, pair.Leaf) },
+		"the public API":        func(id string, pair *tls.Certificate) error { return RefusePeerKey(c, id, pair.Leaf) },
+	} {
+		if err := check(leaderID, &forged); !errors.Is(err, ErrPeerCertNotServer) {
+			t.Errorf("%s: a worker certificate naming Raft server %s = %v, want ErrPeerCertNotServer", name, leaderID, err)
+		}
+		if err := check(leaderID, &server); err != nil {
+			t.Errorf("%s: the real server: %v", name, err)
+		}
+		if err := check("wkr-1", &worker); err != nil {
+			t.Errorf("%s: a worker under its own ID: %v", name, err)
+		}
+	}
+	// Before Raft runs there is no server list to read: nothing to refuse.
+	if err := (&Cluster{fsm: newPlacementFSM(), tls: c.tls}).CheckPeerKey(leaderID, forged.Leaf); err != nil {
+		t.Fatalf("no Raft: %v", err)
+	}
+}
+
 // J1: the joining side of a join by certificate takes only a server's
 // certificate on the join port, from a CA the pins put on the
 // orchestrator list when it has pins.
