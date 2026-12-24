@@ -85,12 +85,31 @@ func TestDataRingStateModel(t *testing.T) {
 		}
 	}
 	lose := func(t *testing.T, cl client.Client) { loseDataRingRecord(t, cl) }
-	loseNodeSecret := func(t *testing.T, cl client.Client) {
+	loseIn := func(namespaces ...string) func(*testing.T, client.Client) {
+		return func(t *testing.T, cl client.Client) {
+			for _, ns := range namespaces {
+				var s corev1.Secret
+				if err := cl.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: NodeDataRingSecret("prod")}, &s); err != nil {
+					t.Fatal(err)
+				}
+				if err := cl.Delete(context.Background(), &s); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	// Both copies: the worker namespace's is read too (#1966 review
+	// R3-P3-3).
+	loseNodeSecret := loseIn(testNS, testWorkerNS)
+	// workerCopyNotOurs takes the operator's mark off the worker
+	// namespace's copy.
+	workerCopyNotOurs := func(t *testing.T, cl client.Client) {
 		var s corev1.Secret
-		if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: NodeDataRingSecret("prod")}, &s); err != nil {
+		if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testWorkerNS, Name: NodeDataRingSecret("prod")}, &s); err != nil {
 			t.Fatal(err)
 		}
-		if err := cl.Delete(context.Background(), &s); err != nil {
+		delete(s.Annotations, AnnotationCopiedFrom)
+		if err := cl.Update(context.Background(), &s); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -118,9 +137,16 @@ func TestDataRingStateModel(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// accept names the move to raw from the record the cell holds now, as
+	// the refusal does; replay puts back the value accept set last.
+	var used string
 	accept := func(raw []byte) func(*testing.T, client.Client) {
-		return func(t *testing.T, cl client.Client) { annotateAccept(t, cl, acceptFor(t, raw)) }
+		return func(t *testing.T, cl client.Client) {
+			used = acceptFor(t, getCluster(t, cl).Status.DataRing, raw)
+			annotateAccept(t, cl, used)
+		}
 	}
+	replay := func(t *testing.T, cl client.Client) { annotateAccept(t, cl, used) }
 	unannotate := func(t *testing.T, cl client.Client) { annotateAccept(t, cl, "") }
 	for _, tc := range []struct {
 		name  string
@@ -172,17 +198,26 @@ func TestDataRingStateModel(t *testing.T) {
 			{both(legacy, nodeSecret(wrappedRing(9, "awskms", ""), true), set(ringPromoted)), nil, "RingUnknown", "DataRingRefused"},
 		}},
 		{"a lost record and a nodes' Secret that is not the operator's", []step{
-			{both(lose, nodeSecret(ringPre, false), set(ringPromoted)), nil, "RingUnknown", "DataRingRefused"},
+			{both(lose, nodeSecret(ringPre, false), workerCopyNotOurs, set(ringPromoted)), nil, "RingUnknown", "DataRingRefused"},
+		}},
+		{"a lost record is rebuilt from the worker namespace's copy (the cell made again)", []step{
+			{set(ringPromoted), ringPromoted, "Wrapped", ""},
+			{both(lose, loseIn(testNS), set(ringPre)), nil, "RingChanged", "DataRingRecordRebuilt"},
+			{set(ringRetired), ringRetired, "Wrapped", "DataRingKeyRetired"},
 		}},
 		{"the override is used once", []step{
 			{set(ringPromoted), ringPromoted, "Wrapped", ""},
 			{set(ringPre), ringPromoted, "RingChanged", ""},
 			{accept(ringPre), ringPre, "Wrapped", "DataRingOverride"},
-			// The cell moves on, and the annotation stays in Git.
+			// The cell moves on, back to the very state the override
+			// moved from, and the annotation stays in Git.
 			{set(ringPromoted), ringPromoted, "Wrapped", "DataRingRotated"},
 			{set(ringPre), ringPromoted, "RingChanged", "DataRingRefused"},
-			// Taken off and put back: used again.
+			// Taken off and put back (a GitOps revert of both): still
+			// nothing (#1966 review R3-P3-1).
 			{unannotate, ringPromoted, "RingChanged", ""},
+			{replay, ringPromoted, "RingChanged", ""},
+			// The same move again on purpose: the value its refusal names.
 			{accept(ringPre), ringPre, "Wrapped", "DataRingOverride"},
 		}},
 	} {

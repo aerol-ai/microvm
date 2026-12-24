@@ -32,7 +32,7 @@ func TestDeepCopies(t *testing.T) {
 				ControlOnly: &ControlOnlySpec{LinkEndpoints: []string{"link:443"}, LinkService: GatewayServiceSpec{Annotations: map[string]string{"a": "b"}}},
 			},
 		},
-		Status: AerolClusterStatus{Rollout: &RolloutStatus{ID: "r"}, DataRing: &DataRingStatus{Kind: "Wrapped", Fingerprint: "f", Keys: []DataRingKey{{ID: 0, State: "current", Check: "c"}}}, Conditions: []metav1.Condition{{Type: "Ready"}},
+		Status: AerolClusterStatus{Rollout: &RolloutStatus{ID: "r"}, DataRing: &DataRingStatus{Kind: "Wrapped", Fingerprint: "f", Keys: []DataRingKey{{ID: 0, State: "current", Check: "c"}}, Rewrap: &DataRingRewrapStatus{Generation: 1, Phase: "Succeeded", PodsUpdated: 2, PodsTotal: 3}}, Conditions: []metav1.Condition{{Type: "Ready"}},
 			ReleaseImages:    []ReleaseImages{{Version: "v1.0.0", Registry: "r", Digests: map[string]string{"aerolvm": "sha256:a"}}},
 			RanBeforePinning: &VersionsSeen{Versions: []string{"v0.9.0"}, Digests: []VersionDigests{{Version: "v0.9.0", Digests: map[string]string{"aerolvm": "sha256:b"}}}}},
 	}
@@ -56,12 +56,26 @@ func TestDeepCopies(t *testing.T) {
 	cp.Spec.Orchestrator.Remote.DataRing.WrappedKeySecret.Name = "changed"
 	cp.Spec.Orchestrator.Remote.DataRing.VaultTokenSecret.Name = "changed"
 	cp.Status.DataRing.Fingerprint = "changed"
+	cp.Status.DataRing.Rewrap.PodsUpdated = 9
 	cp.Spec.Orchestrator.Remote.Endpoints[0] = "changed"
 	cp.Spec.Orchestrator.Remote.CABundleSecret.Name = "changed"
 	cp.Spec.Orchestrator.ControlOnly.LinkEndpoints[0] = "changed"
-	if o := c.Spec.Orchestrator; o.Remote.DataRing.WrappedKeySecret.Name != "w" || o.Remote.DataRing.VaultTokenSecret.Name != "t" || c.Status.DataRing.Fingerprint != "f" || o.Remote.Endpoints[0] != "link:443" ||
+	if o := c.Spec.Orchestrator; o.Remote.DataRing.WrappedKeySecret.Name != "w" || o.Remote.DataRing.VaultTokenSecret.Name != "t" || c.Status.DataRing.Fingerprint != "f" || c.Status.DataRing.Rewrap.PodsUpdated != 2 || o.Remote.Endpoints[0] != "link:443" ||
 		o.Remote.CABundleSecret.Name != "ca" || o.ControlOnly.LinkEndpoints[0] != "link:443" {
 		t.Fatal("the orchestrator copy shares memory with the original")
+	}
+	// The data ring types on their own, nil included.
+	if got := c.Status.DataRing.Rewrap.DeepCopy(); got == c.Status.DataRing.Rewrap || !reflect.DeepEqual(got, c.Status.DataRing.Rewrap) {
+		t.Fatal("rewrap status copy")
+	}
+	if got := c.Status.DataRing.DeepCopy(); got.Rewrap == c.Status.DataRing.Rewrap || !reflect.DeepEqual(got, c.Status.DataRing) {
+		t.Fatal("data ring status copy")
+	}
+	if got := c.Spec.Orchestrator.Remote.DataRing.DeepCopy(); got.VaultTokenSecret == c.Spec.Orchestrator.Remote.DataRing.VaultTokenSecret || !reflect.DeepEqual(got, c.Spec.Orchestrator.Remote.DataRing) {
+		t.Fatal("data ring spec copy")
+	}
+	if (*DataRingRewrapStatus)(nil).DeepCopy() != nil || (*DataRingStatus)(nil).DeepCopy() != nil || (*DataRingSpec)(nil).DeepCopy() != nil {
+		t.Fatal("a nil copy is not nil")
 	}
 	n := &AerolNode{Status: AerolNodeStatus{Decommission: &DecommissionStatus{Moved: 1}, Conditions: []metav1.Condition{{Type: "X"}}}}
 	if !reflect.DeepEqual(n, n.DeepCopy()) {

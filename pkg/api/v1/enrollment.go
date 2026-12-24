@@ -3,6 +3,7 @@ package v1
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -120,6 +121,8 @@ func (h *handlers) enrollOwnNode(r *http.Request, _ controlplane.Access) apihttp
 // not yet applied the log, which may not know a node that exists, answers
 // 503 instead (cluster.ErrNotCaughtUp, as deleteNodeLocal does): taken as
 // done, a delete's 404 would leave the node admitted and its cert good.
+// A caught-up follower can still trail the leader, so it asks the leader
+// before it answers 404 (enrollNodeFromLeader).
 func (h *handlers) enrollOwnNodeWrite(r *http.Request, _ controlplane.Access) apihttp.EnrollmentVerdict {
 	id, checker, ok := h.enrollNodeChecker(r)
 	switch {
@@ -130,7 +133,56 @@ func (h *handlers) enrollOwnNodeWrite(r *http.Request, _ controlplane.Access) ap
 	case !cluster.CaughtUp(h.deps.Service.Cluster()):
 		return apihttp.EnrollmentNotCaughtUp
 	}
+	return enrollNodeFromLeader(r, checker, id)
+}
+
+// enrollNodeFromLeader answers a node write for an ID this server does not
+// know, from the raft leader's copy (cluster.LeaderEnrollmentNode): a
+// follower's copy can trail the leader's, and a 404 is taken as "already
+// gone" (round-3 review of #1965). The leader answers from its own copy
+// with no call. A leader on an older build, without the read, leaves this
+// server's own 404, as before; a leader that cannot be asked is a 503.
+func enrollNodeFromLeader(r *http.Request, checker cluster.EnrollmentNodeChecker, id string) apihttp.EnrollmentVerdict {
+	asker, ok := checker.(cluster.EnrollmentLeaderChecker)
+	if !ok {
+		return apihttp.EnrollmentNotFound
+	}
+	view, err := asker.LeaderEnrollmentNode(r.Context(), id)
+	switch {
+	case errors.Is(err, cluster.ErrLeaderLacksEnrollmentRead):
+		return apihttp.EnrollmentNotFound
+	case err != nil:
+		return apihttp.EnrollmentLeaderUnknown
+	case view.MayBeServer:
+		return apihttp.EnrollmentRefused
+	case view.WorkerOrGateway:
+		return apihttp.EnrollmentAllowed
+	}
 	return apihttp.EnrollmentNotFound
+}
+
+// clusterInternalEnrollmentNode is the leader's side of
+// enrollNodeFromLeader: this server's own answer for one node, only while
+// it is the leader. A follower answers 503 and the asker gets a 503 too;
+// the read never answers 404, which the asker takes for an older leader.
+func (h *handlers) clusterInternalEnrollmentNode(w http.ResponseWriter, r *http.Request) {
+	c := h.deps.Service.Cluster()
+	checker, ok := c.(cluster.EnrollmentNodeChecker)
+	if !ok {
+		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: not a cluster server")
+		return
+	}
+	if leader := c.Leader(); leader == "" || leader != c.SelfNodeID() {
+		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: not leader")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" || len(id) > enrollNodeIDMaxBytes {
+		apihttp.WriteError(w, http.StatusBadRequest, "invalid node id")
+		return
+	}
+	apihttp.WriteJSON(w, http.StatusOK, cluster.EnrollmentNodeView{
+		MayBeServer: checker.NodeMayBeServer(id), WorkerOrGateway: checker.NodeIsWorkerOrGateway(id)})
 }
 
 // refuseServerJoinTokenCaller is the second wall on a server join token,
