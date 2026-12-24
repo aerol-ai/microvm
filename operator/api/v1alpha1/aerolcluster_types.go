@@ -351,6 +351,30 @@ type SecuritySpec struct {
 // Secret's ca.crt: that CA is every node's trust.
 type ExternalCASpec struct {
 	IssuerRef IssuerRef `json:"issuerRef"`
+	// RolePins says which CA under the root in ca.crt may sign which
+	// role (SB_CLUSTER_CA_PINS_FILE), on every node. A remote cell needs
+	// it: the root signs a CA for Aerol's orchestrator and one the
+	// customer keeps for its gateways and workers, and without pins the
+	// orchestrator's CA could sign a worker. A change to the lists
+	// reaches every running node, with no restart (the take-home swap).
+	// +optional
+	RolePins *RolePinsSpec `json:"rolePins,omitempty"`
+}
+
+// RolePinsSpec lists CAs by the hash of their public key:
+// "sha256:<hex>", as `openssl x509 -pubkey -noout | openssl pkey -pubin
+// -outform der | sha256sum` gives it.
+type RolePinsSpec struct {
+	// Orchestrator lists the CAs that may sign a server.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:items:Pattern=`^sha256:[0-9a-f]{64}$`
+	// +listType=set
+	Orchestrator []string `json:"orchestrator"`
+	// DataPlane lists the CAs that may sign a gateway or a worker.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:items:Pattern=`^sha256:[0-9a-f]{64}$`
+	// +listType=set
+	DataPlane []string `json:"dataPlane"`
 }
 
 // AerolClusterStatus is what the operator saw last.

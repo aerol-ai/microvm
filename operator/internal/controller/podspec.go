@@ -75,6 +75,9 @@ const (
 	// JoinCAEnv carries the operator's CA, base64, to setup alone: setup
 	// keeps SB_JOIN_ settings out of sandboxd.env.
 	JoinCAEnv = "SB_JOIN_OPERATOR_CA"
+	// RemoteJoinURLEnv carries a remote cell's orchestrator.remote.joinURL
+	// to setup, which quotes it: the spec's text never becomes shell.
+	RemoteJoinURLEnv = "SB_JOIN_REMOTE_URL"
 	// CreatePolicyVolume holds the operator's create policy, when the
 	// AerolCluster names one.
 	CreatePolicyVolume = "create-policy"
@@ -351,6 +354,7 @@ func Stamp(t corev1.PodTemplateSpec, in StampInput) (*corev1.Pod, error) {
 	addOrchestrator(&pod.Spec, in)
 	if externalCA(c) {
 		useNodeCert(&pod.Spec, n.Name, in.Maintenance)
+		addCAPins(&pod.Spec, c, in.Maintenance)
 	}
 	addCreatePolicy(&pod.Spec, in.Cluster)
 	addFederation(&pod.Spec, in.Cluster)
@@ -478,8 +482,15 @@ func addSetup(spec *corev1.PodSpec, in StampInput) error {
 		cmd = fmt.Sprintf(`exec sandboxd init --files-only --role %s --node-id %s --advertise "%s"`, role, n.Name, advertise(in))
 	case ext:
 		// The certificate in the TLS dir is the credential: no token, no
-		// CA hash (the bank's CA beside it is the trust).
-		cmd = fmt.Sprintf(`exec sandboxd join %s --by-certificate --role %s --node-id %s --advertise "%s" --files-only`, joinServiceURL(in.Cluster), role, n.Name, advertise(in))
+		// CA hash (the bank's CA beside it is the trust). A remote cell's
+		// node joins the orchestrator's join listener as this cluster
+		// reaches it (RemoteJoinURLEnv); its gossip key and peers are
+		// already in its settings (addOrchestrator).
+		url := joinServiceURL(in.Cluster)
+		if remoteOrchestrator(in.Cluster) != nil {
+			url = `"$` + RemoteJoinURLEnv + `" --remote`
+		}
+		cmd = fmt.Sprintf(`exec sandboxd join %s --by-certificate --role %s --node-id %s --advertise "%s" --files-only`, url, role, n.Name, advertise(in))
 	default:
 		if in.JoinURL == "" || len(in.JoinCA) == 0 {
 			return fmt.Errorf("pod %s joins, but the operator has no join URL and CA to give it", n.Name)
@@ -509,6 +520,9 @@ func addSetup(spec *corev1.PodSpec, in StampInput) error {
 		setup.VolumeMounts = append(append([]corev1.VolumeMount{}, setup.VolumeMounts...),
 			corev1.VolumeMount{Name: JoinIdentityVolume, MountPath: joinIdentityMount, ReadOnly: true})
 		setup.Env = append(setup.Env, corev1.EnvVar{Name: JoinCAEnv, Value: base64.StdEncoding.EncodeToString(in.JoinCA)})
+	}
+	if ro := remoteOrchestrator(in.Cluster); ro != nil && ext && !in.Bootstrap {
+		setup.Env = append(setup.Env, corev1.EnvVar{Name: RemoteJoinURLEnv, Value: strings.TrimRight(ro.JoinURL, "/")})
 	}
 	// The data ring and a Vault token (addDataRing): setup copies them;
 	// the agent reads only the copies.
