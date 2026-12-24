@@ -60,7 +60,9 @@ func shouldRecordCall(r *http.Request, perm controlplane.Permission, policy serv
 }
 
 // recordRoute is the AuditHook. NewServer installs it unless
-// SB_AUDIT_API_RECORDS=off, so "off" costs nothing per request.
+// SB_AUDIT_API_RECORDS=off on a server that takes no fleet ticket, so
+// "off" costs nothing per request there. The policy is the caller's: a
+// ticket call is recorded with "off" too (service.APIAuditPolicyFor).
 func (s *Server) recordRoute(w http.ResponseWriter, r *http.Request, call apihttp.RouteCall, next http.Handler) {
 	if call.Permission == controlplane.PermClusterInternal {
 		if next != nil {
@@ -68,7 +70,7 @@ func (s *Server) recordRoute(w http.ResponseWriter, r *http.Request, call apihtt
 		}
 		return
 	}
-	policy := s.service.APIAuditPolicy()
+	policy := s.service.APIAuditPolicyFor(r.Context())
 	if next == nil {
 		// Refused: its 403 is already written. A refusal is recorded
 		// whatever the method; it answers "who tried what they may not do".

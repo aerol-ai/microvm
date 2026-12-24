@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/aerol-ai/microvm/pkg/secrets"
 )
@@ -106,6 +107,23 @@ func (c Config) SharedRingLab() bool {
 func checkControlRing(cfg Config) error {
 	if cfg.KeyRing() == KeyRingControl && cfg.ClusterInsecureCredentials {
 		return errors.New("SB_CLUSTER_LINK_LISTEN refuses SB_CLUSTER_INSECURE_CREDENTIALS=true: an orchestrator node's ring comes only from its own cell (init on the first server, a server join after), never from a plain key handed in past the key checks, which could be the data plane's (SB_CLUSTER_INSECURE_SHARED_RING=true keeps one shared ring, for a lab only)")
+	}
+	return nil
+}
+
+// checkManagedRing: the operator's copy of the ring
+// (SB_CREDENTIAL_KEY_WRAPPED_SOURCE) is a wrapped ring, so it means
+// something only with wrapped custody; and it must not be the key file
+// itself, which sandboxd writes and the Secret's mount never allows.
+func checkManagedRing(cfg Config) error {
+	src := cfg.CredentialKeyWrappedSource
+	switch {
+	case src == "":
+		return nil
+	case cfg.CredentialKeyCustody != "wrapped":
+		return errors.New("SB_CREDENTIAL_KEY_WRAPPED_SOURCE needs SB_CREDENTIAL_KEY_CUSTODY=wrapped: it is the operator's copy of a wrapped data ring")
+	case filepath.Clean(src) == filepath.Clean(cfg.CredentialKeyWrappedPath):
+		return fmt.Errorf("SB_CREDENTIAL_KEY_WRAPPED_SOURCE is the key file itself (%s): it must be the operator's read-only copy, apart from the file sandboxd writes", src)
 	}
 	return nil
 }

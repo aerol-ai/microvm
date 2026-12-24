@@ -1142,6 +1142,29 @@ It never fires in privilege mode `single`, which has no root helper.
 pod from it: `kubectl get pods -A -o wide | grep <address without the port>`.
 Then follow the runbook above.
 
+## SandboxdDataRingRewrapNeeded
+
+**What it means.** A gateway or worker of a remote cell starts its data
+ring from the operator's Secret, and that file is wrapped under a key
+version that is not the key store's current one. This alert is the same
+rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name
+and its runbook: [Data ring rewrap needed](secrets-and-audit.md#data-ring-rewrap-needed).
+
+**Check.** Read `status.dataRing.rewrap` on the AerolCluster. Raise
+`spec.orchestrator.remote.dataRing.rewrapGeneration` if no rewrap ran
+since the key store's last rotate.
+
+## SandboxdDataRingCopyRefused
+
+**What it means.** A gateway or worker refused the data ring file in the
+operator's Secret: another ring, or a wrapping its key store identity
+cannot open. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Data ring copy refused](secrets-and-audit.md#data-ring-copy-refused).
+
+**Check.** Read the `DataRing` condition on the AerolCluster, then the
+pod's log for the line that names the file and the key.
+
 ## Alerts still to come
 
 The plan lists these alerts too. They wait on a metric or on a later phase:

@@ -9,8 +9,25 @@
 //	check                  plan             built  column
 //	the data-route wall    Phase 4 d        yes    Callers: Orchestrator
 //	the action-log check   Phase 4 g        no     ActionLog
-//	the fleet-ticket check Phase 5 item 6   no     Callers: FleetTicket
+//	the fleet-ticket check Phase 5 item 6   yes    Callers: FleetTicket,
+//	                                               Ticket, AerolOnRemoteCell
 //	the enrollment grants  Phase 5 item 3   yes    Callers: Enrollment
+//
+// The fleet-ticket check. Aerol's fleet manager keeps no standing token
+// for any cell: each call carries a ticket that names one cell, one
+// action and the exact request, and lives five minutes (pkg/fleetticket).
+// A server of a remote cell (a link listener) takes one only on a row
+// with FleetTicket, and only when the ticket's action is the row's Ticket
+// (pkg/api fleet_ticket.go). So the row decides what Aerol may do on a
+// customer's cell. The rows give Aerol the rollout, node care and the
+// server join token; the customer's admin keeps placement deletes, node
+// deletes, the rest of token admin and the deny list. With the other rows
+// a break-in at Aerol can stop a rollout or cordon a node, but not
+// delete a sandbox. The server join token is the exception, by design: it
+// seats a new server, and a server holds what Aerol's own servers on the
+// cell already hold (the CA key, a Raft seat). On a remote cell Aerol
+// runs those servers, so it adds a machine, not a new holder of that
+// power; it is still one call, for that exact request, within minutes.
 //
 // The wall. In remote mode (SB_CLUSTER_ORCHESTRATOR=remote) a gateway or
 // worker sits in the customer's network and the orchestrator cell sits at
@@ -72,8 +89,8 @@ const (
 	// this is the plan's "customer admin".
 	Customer
 	// FleetTicket is Aerol's fleet manager with a five-minute ticket for
-	// one cell and one action (Phase 5 item 6). Not checked yet: the rows
-	// say which admin routes the ticket check will take one on.
+	// one cell, one action and one request (Phase 5 item 6). Only a
+	// server of a remote cell takes one, and only on these rows.
 	FleetTicket
 	// Peer is a cluster node calling as itself over mTLS: node to node in
 	// a flat cluster, and the customer's gateways and workers to each
@@ -106,6 +123,22 @@ type Row struct {
 	// Why says, for an Orchestrator row, which 5.3 cell-to-node row the
 	// route serves.
 	Why string
+	// Ticket is, on a FleetTicket row, the action a ticket must name to be
+	// taken here ("node.drain"). One action per route, so a ticket to
+	// cordon a node cannot uncordon it.
+	Ticket string
+	// AerolOnRemoteCell: on a server of a remote cell, the route is
+	// Aerol's, because it changes the servers Aerol runs (rollouts, the
+	// leader). The customer's people and tokens are refused there; a
+	// ticket, the cell's PAT (break-glass) and the cell's Kubernetes
+	// operator token, which lives with Aerol's servers, are taken. A flat
+	// cluster and a single node keep the row's Callers as they are.
+	AerolOnRemoteCell bool
+	// BodyInPath: the route's {sha256} names the body's SHA-256 and the
+	// handler refuses any other bytes (a release file upload). A ticket's
+	// body hash is then checked against the path, so a file of up to
+	// 256 MiB streams to the handler instead of being read first.
+	BodyInPath bool
 }
 
 // Allows reports whether c may call the route.
@@ -140,11 +173,36 @@ var (
 	data       = Row{Callers: Customer, SandboxData: true}
 	admin      = Row{Callers: Customer, ActionLog: true}
 	adminData  = Row{Callers: Customer, ActionLog: true, SandboxData: true}
-	fleet      = Row{Callers: Customer | FleetTicket, ActionLog: true}
 	peer       = Row{Callers: Peer}
 	peerData   = Row{Callers: Peer, SandboxData: true}
 	joinLog    = Row{Callers: Anyone, ActionLog: true}
 )
+
+// fleet is an admin write the customer's admin and a fleet ticket for
+// action may both make.
+func fleet(action string) Row {
+	return Row{Callers: Customer | FleetTicket, ActionLog: true, Ticket: action}
+}
+
+// aerol is fleet, but on a remote cell the route is Aerol's
+// (AerolOnRemoteCell).
+func aerol(action string) Row {
+	r := fleet(action)
+	r.AerolOnRemoteCell = true
+	return r
+}
+
+// bodyInPath marks r's {sha256} as its body's hash (Row.BodyInPath).
+func bodyInPath(r Row) Row {
+	r.BodyInPath = true
+	return r
+}
+
+// ServerJoinTokenAction is the action a fleet ticket names to make a
+// server join token (POST /v1/cluster/join-tokens). The join-token handler
+// checks it again, apart from the row (pkg/api/v1 enrollment.go): a server
+// token is the one call that hands out the cell's CA key and a Raft seat.
+const ServerJoinTokenAction = "cluster.server-join-token"
 
 // enrolled is r for a route the enrollment credential may call too.
 func enrolled(r Row) Row {
@@ -347,36 +405,49 @@ var apiRows = map[string]Row{
 	"GET /debug/pprof/trace":                        call,
 
 	// Fleet admin: writes the fleet manager may make with a ticket
-	// (Phase 5 item 6: the version pin and rollout steps, drain, cordon,
-	// evacuate). Uncordon undoes a cordon, so it goes with it.
-	"POST /v1/cluster/upgrade":                    fleet,
-	"POST /v1/cluster/upgrade/stop":               fleet,
-	"POST /v1/cluster/upgrade/resume":             fleet,
-	"POST /v1/cluster/upgrade/finalize":           fleet,
-	"POST /v1/cluster/upgrade/rollback":           fleet,
-	"POST /v1/cluster/nodes/{id}/upgrade-prepare": enrolled(fleet),
-	"POST /v1/cluster/nodes/{id}/drain":           fleet,
-	"POST /v1/cluster/nodes/{id}/cordon":          enrolled(fleet),
-	"POST /v1/cluster/nodes/{id}/uncordon":        fleet,
-	"POST /v1/cluster/nodes/{id}/evacuate":        enrolled(fleet),
+	// (Phase 5 item 6), one action per route. Node care (drain, cordon,
+	// evacuate, fetching a new version ahead) stays the customer's
+	// admin's too. Uncordon undoes a cordon, so it goes with it.
+	"POST /v1/cluster/nodes/{id}/upgrade-prepare": enrolled(fleet("node.upgrade-prepare")),
+	"POST /v1/cluster/nodes/{id}/drain":           fleet("node.drain"),
+	"POST /v1/cluster/nodes/{id}/cordon":          enrolled(fleet("node.cordon")),
+	"POST /v1/cluster/nodes/{id}/uncordon":        fleet("node.uncordon"),
+	"POST /v1/cluster/nodes/{id}/evacuate":        enrolled(fleet("node.evacuate")),
+	// Rollouts and the leader change the servers, which on a remote cell
+	// Aerol runs: there they are Aerol's, with the cell's PAT kept for
+	// break-glass (AerolOnRemoteCell). Anywhere else the customer's admin
+	// keeps them. The file upload's ticket names the file by the hash in
+	// its path, so the file is not read twice.
+	"POST /v1/cluster/upgrade":               aerol("rollout.start"),
+	"POST /v1/cluster/upgrade/stop":          aerol("rollout.stop"),
+	"POST /v1/cluster/upgrade/resume":        aerol("rollout.resume"),
+	"POST /v1/cluster/upgrade/finalize":      aerol("rollout.finalize"),
+	"POST /v1/cluster/upgrade/rollback":      aerol("rollout.rollback"),
+	"PUT /v1/cluster/upgrade/files/{sha256}": bodyInPath(aerol("rollout.upload-file")),
+	"POST /v1/cluster/leader/transfer":       aerol("cluster.leader-transfer"),
+	// A server join token makes a machine one of the cell's servers. On a
+	// remote cell Aerol runs the servers, so a ticket may make one
+	// (ServerJoinTokenAction); the join-token handler gives a ticket a
+	// server token only, and on a cell that takes links gives a server
+	// token only to Aerol's own credentials (pkg/api/v1 enrollment.go).
+	// Worker and gateway tokens stay the customer's admin's and the
+	// enrollment credential's.
+	"POST /v1/cluster/join-tokens": enrolled(fleet(ServerJoinTokenAction)),
 
 	// Fleet admin: writes that need the customer's admin. Placement
-	// deletes, node deletes, token admin and the deny list are on this
-	// side by Phase 5 item 6's rule.
+	// deletes, node deletes, token admin (except a server join token) and
+	// the deny list are on this side by Phase 5 item 6's rule.
 	"DELETE /v1/cluster/nodes/{id}":                   enrolled(admin),
 	"POST /v1/cluster/nodes/{id}/gone":                enrolled(admin),
 	"DELETE /v1/cluster/members/{id}":                 admin, // deny list
 	"DELETE /v1/cluster/orphans/{id}":                 admin, // placement delete
 	"POST /v1/cluster/orphans/{id}/reclaim-local":     admin,
-	"POST /v1/cluster/join-tokens":                    enrolled(admin), // the enrollment credential: worker and gateway tokens only
 	"DELETE /v1/cluster/join-tokens/{id}":             admin,
 	"POST /v1/cluster/adopt":                          admin, // node admissions
-	"POST /v1/cluster/leader/transfer":                admin,
 	"POST /v1/cluster/nodes/{id}/storage-retired":     admin,
 	"DELETE /v1/cluster/nodes/{id}/storage-retired":   admin,
 	"POST /v1/cluster/upgrade/signing/start":          admin,
 	"POST /v1/cluster/upgrade/signing/end-old-tokens": admin,
-	"PUT /v1/cluster/upgrade/files/{sha256}":          admin,
 	"POST /v1/cluster/wasm-migrate":                   adminData, // the checkpoint passes through the server
 	"POST /v1/node/upgrade":                           admin,
 	"POST /v1/node/upgrade-prepare":                   admin,
@@ -414,6 +485,7 @@ var apiRows = map[string]Row{
 	"GET /v1/cluster/internal/denied-nodes":               peer,
 	"GET /v1/cluster/internal/drain/{id}":                 peer,
 	"GET /v1/cluster/internal/drained-nodes":              peer,
+	"GET /v1/cluster/internal/enrollment-node/{id}":       peer,
 	"GET /v1/cluster/internal/node-storage-retirements":   peer,
 	"GET /v1/cluster/internal/placement-by-name/{name}":   peer,
 	"GET /v1/cluster/internal/placement/{id}":             peer,

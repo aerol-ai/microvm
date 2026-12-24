@@ -3,6 +3,7 @@ package controlplane
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/aerol-ai/microvm/pkg/sandboxtoken"
 )
@@ -281,5 +282,37 @@ func TestSandboxTokenCanOnlyExec(t *testing.T) {
 	}
 	if HintPrincipal(PrincipalSandboxToken) || DenyHint(noClaims, PermSandboxRead) != "" {
 		t.Fatal("a sandbox token refusal carries a hint")
+	}
+}
+
+// A fleet ticket holds fleet.admin and nothing else, even though its Access
+// is a fleet-wide admin: the edge took it for one call. Without its ticket
+// it holds nothing. It is never host-capable and never gets a deny hint.
+func TestFleetTicketCanOnlyFleetAdmin(t *testing.T) {
+	call := FleetTicketCall{ID: "0a1b", Action: "node.drain", Actor: "Ana\x1b[31m", Reason: "patch"}
+	exp := time.Date(2026, 12, 24, 10, 5, 0, 0, time.UTC)
+	a := FleetTicketAccess(call, exp)
+	if a.Principal != (Principal{Kind: PrincipalFleetTicket, ID: "fleet_ticket:0a1b", Name: "Ana[31m"}) ||
+		!a.Fleet || a.Role != RoleAdmin || !a.ExpiresAt.Equal(exp) || a.FleetTicket == nil || *a.FleetTicket != call {
+		t.Fatalf("FleetTicketAccess = %+v", a)
+	}
+	for _, p := range allPermissions {
+		if got, want := a.Can(p), p == PermFleetAdmin; got != want {
+			t.Fatalf("Can(%s) = %v, want %v", p, got, want)
+		}
+	}
+	if a.Can(PermAuthenticated) || a.Can(PermClusterInternal) || a.HostCapable() {
+		t.Fatal("a fleet ticket holds a pseudo-permission or host power")
+	}
+	if HostCapable(ContextWithAccess(context.Background(), a)) {
+		t.Fatal("a fleet ticket's context is host-capable")
+	}
+	noTicket := a
+	noTicket.FleetTicket = nil
+	if noTicket.Can(PermFleetAdmin) {
+		t.Fatal("a fleet ticket principal without its ticket holds fleet.admin")
+	}
+	if HintPrincipal(PrincipalFleetTicket) || DenyHint(a, PermSandboxExec) != "" {
+		t.Fatal("a fleet ticket refusal carries a hint")
 	}
 }

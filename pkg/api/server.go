@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/cloudidentity"
 	"github.com/aerol-ai/microvm/internal/config"
@@ -90,6 +91,15 @@ type Server struct {
 	// nodes the Kubernetes operator's own API token works on
 	// (operator_token.go).
 	takesOperatorTokens bool
+	// remoteCell is a server of a remote cell (SB_CLUSTER_LINK_LISTEN):
+	// some admin routes there are Aerol's (fleet_ticket.go aerolOnly).
+	remoteCell bool
+	// ticketToLeader sends a follower's ticket call to the leader
+	// (fleet_ticket.go); set only where tickets are on.
+	ticketToLeader func(http.ResponseWriter, *http.Request)
+	// ticketsSince is when this server began to take tickets: the term
+	// fence for a cluster client that cannot say when its term began.
+	ticketsSince time.Time
 	// pprofEnabled mounts /debug/pprof/ for fleet.admin (SB_ENABLE_PPROF,
 	// pprof.go).
 	pprofEnabled bool
@@ -205,6 +215,7 @@ func NewServer(logger *slog.Logger, service *service.Service, dockerClient *dock
 		orchestratorWall: cfg.EnableCluster && cfg.OrchestratorRemote(),
 		// A single node is its own server.
 		takesOperatorTokens: !cfg.EnableCluster || cfg.IsServer(),
+		remoteCell:          cfg.RemoteCell(),
 		pprofEnabled:        cfg.EnablePprof,
 		auditLimiter: apiv1.NewAuditRateLimiter(apiv1.AuditRateLimiterConfig{
 			IdentityRate: cfg.AuditRateLimitIdentity,
@@ -233,10 +244,17 @@ func NewServer(logger *slog.Logger, service *service.Service, dockerClient *dock
 	s.patScopeHost = cfg.PATScopeHostOnly()
 	s.l4ProxyProtocol = cfg.L4FallbackProxyProtocol
 	s.authChain = buildAuthChain(s.patAuth(), s.sandboxTokenAuth(), validator, options.credentials)
-	if service != nil && service.APIRecordsConfigured() {
+	// Fleet tickets: only on a server of a remote cell with a region key.
+	s.authChain = s.withFleetTickets(cfg, s.authChain)
+	if service != nil && (service.APIRecordsConfigured() || cfg.FleetTicketsOn()) {
 		// Before registerRoutes: every surface captures the hook when it
-		// mounts its routes.
+		// mounts its routes. Where tickets are on the hook stays with
+		// SB_AUDIT_API_RECORDS=off: a ticket call is recorded whatever it
+		// says (recordRoute asks the policy per caller).
 		s.audit = s.recordRoute
+	}
+	if cfg.FleetTicketsOn() && options.ticketActions != nil {
+		s.audit = s.withTicketActionLog(s.audit, options.ticketActions)
 	}
 	// /mcp is a sandbox surface: a node that serves no sandbox route
 	// does not build it (sandbox_routes_off.go).

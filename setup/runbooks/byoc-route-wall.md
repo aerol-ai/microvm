@@ -143,7 +143,11 @@ knows. A change to any other node ID answers `404`, and the operator reads
 that as "not there" and goes on. A server ID answers `403`. A server that
 has just restarted and not yet caught up with the cluster answers `503`
 with `Retry-After` instead of `404`, because it may not know the node yet;
-the operator retries.
+the operator retries. A server that is not the Raft leader and does not
+know the node asks the leader before it answers `404`, because its own
+copy can be a little behind. If it cannot reach the leader (an election,
+a network split), it answers `503` with `Retry-After` and the operator
+retries.
 
 One case is expected. The operator cordons a worker it is taking away
 before that worker has joined (a scale-down racing a new pod). The cordon
@@ -162,9 +166,13 @@ A `404` on a node that has joined is not expected: check
 
 On an orchestrator node that takes links (`SB_CLUSTER_LINK_LISTEN`), a
 server join token answers `403` unless the call came straight to the
-orchestrator with the admin token, a server's certificate or the
-Kubernetes operator's own API token (`aerolvm-operator-...`). A call over a
-link, a sign-in (SSO or another identity provider), a Kubernetes user, a
-managed provider's caller and every other API token are refused, an admin
-token for team `*` included. Make server join tokens with the admin token
-on the orchestrator itself.
+orchestrator with the admin token, a server's certificate, the
+Kubernetes operator's own API token (`aerolvm-operator-...`), or a fleet
+ticket for `cluster.server-join-token` that names this exact call
+(`byoc-fleet-tickets.md`). A call over a link, a sign-in (SSO or another
+identity provider), a Kubernetes user, a managed provider's caller and
+every other API token are refused, an admin token for team `*` included.
+A fleet ticket that asks for a worker or ingress token is refused too
+("a fleet ticket makes a server join token only"): sign a new ticket for
+a server token. Make server join tokens with the admin token on the
+orchestrator itself, or with a ticket from the fleet manager.

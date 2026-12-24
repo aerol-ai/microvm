@@ -106,6 +106,7 @@ var enrollmentScopeRows = map[string]string{
 	"GET /v1/cluster/internal/denied-nodes":                    "-YY--",
 	"GET /v1/cluster/internal/drain/{id}":                      "-YY--",
 	"GET /v1/cluster/internal/drained-nodes":                   "-YY--",
+	"GET /v1/cluster/internal/enrollment-node/{id}":            "-YY--",
 	"GET /v1/cluster/internal/move/{id}/bundle":                "-YY--",
 	"GET /v1/cluster/internal/node-storage-retirements":        "-YY--",
 	"GET /v1/cluster/internal/placement-by-name/{name}":        "-YY--",
@@ -469,17 +470,18 @@ func TestEnrollmentScopeTable(t *testing.T) {
 }
 
 // joinScopeCluster is the cell's server with join tokens: it records the
-// roles it was asked for. links says whether it takes links from gateways.
+// roles it was asked for, and who for. links says whether it takes links
+// from gateways.
 type joinScopeCluster struct {
 	*enrollmentScopeCluster
-	asked []string
-	links bool
+	asked, by []string
+	links     bool
 }
 
 func (c *joinScopeCluster) ServesLink() bool { return c.links }
 
 func (c *joinScopeCluster) CreateJoinToken(_ context.Context, req cluster.JoinTokenCreateRequest) (cluster.JoinTokenCreated, error) {
-	c.asked = append(c.asked, req.Role)
+	c.asked, c.by = append(c.asked, req.Role), append(c.by, req.CreatedBy)
 	return cluster.JoinTokenCreated{}, nil
 }
 

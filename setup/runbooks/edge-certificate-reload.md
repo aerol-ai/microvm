@@ -70,11 +70,20 @@ move the module to a version that has the fix, then run the release again:
 
 - Go itself (the module is `stdlib` or `toolchain`): bump the `go` line in
   the root `go.mod` to a Go release with the fix. CI and the release
-  install the Go that line names.
-- A plugin or one of its modules (layer4, Cloudflare DNS, S3 storage,
-  minio-go and so on): bump the plugin's `CADDY_*_MODULE` pin in
-  `scripts/install.sh` to a version that has the fix, or that requires a
-  version of the module that has it.
+  install the Go that line names, and `scripts/build-caddy.sh` builds
+  Caddy with that Go or newer.
+- A plugin (layer4, Cloudflare DNS, S3 storage): bump the plugin's
+  `CADDY_*_MODULE` pin in `scripts/install.sh` to a version that has the
+  fix.
+- A module only a plugin uses (minio-go and so on): bump the plugin's pin
+  to a version that requires the fixed module. If no plugin version does
+  yet, add `<module>@<fixed version>` to `CADDY_EXTRA_REQUIRE` in
+  `scripts/install.sh` (words split by spaces, on its one line). The build
+  requires that version, and stops once the build no longer uses the
+  module. Take the entry out when the build requires that version or a
+  later one anyway: the build log says so. An entry can name any module in
+  the build and only raises it, but a module caddymod uses goes in
+  `caddymod/go.mod` (next item), where the patch tests see it too.
 - One of caddymod's modules: bump it in `caddymod/go.mod` with
   `go get <module>@<fixed version>` and `go mod tidy`.
 - The Caddy core or certmagic: bump `CADDY_BUILD_VERSION`, or certmagic in

@@ -51,6 +51,11 @@ TLS_ISSUER="acme"
 CADDY_BUILD_URL_BASE="https://caddyserver.com/api/download"
 CADDY_BINARY_URL=""
 CADDY_BINARY_URL_EXPLICIT="false"
+# Caddy's build service cannot build AerolVM's Caddy: it has neither the
+# patches in caddymod/patches (a refused certificate reload can hang every
+# TLS handshake) nor AerolVM's own plugin. install_custom_caddy uses it only
+# when this is true (--allow-unpatched-caddy), for one run.
+ALLOW_UNPATCHED_CADDY="false"
 WITH_GVISOR="false"
 RUNSC_PATH=""
 WITH_ISOLATE="false"
@@ -330,15 +335,17 @@ agent_may_own_folders() {
 # together, and run mirror-sync.sh --deps before the release that ships them.
 
 # Two Caddy pins. CADDY_VERSION is a Caddy release: the stock package below
-# and the build-service fallback in install_custom_caddy, which can only
-# build releases. CADDY_BUILD_VERSION is the Caddy core (a Go module
+# and the build-service fallback in install_custom_caddy (taken only with
+# --allow-unpatched-caddy), which can only build releases.
+# CADDY_BUILD_VERSION is the Caddy core (a Go module
 # version) of every custom build this project makes. Each one runs
 # scripts/build-caddy.sh, which reads these pins and applies the patches in
 # caddymod/patches: the build each release attaches
 # (.github/workflows/release.yml), the integration harness
 # (integration-tests/lib/build.sh), the kind and EKS edge images
 # (scripts/k8s-dev.sh, integration-tests/k8s/cell/build-job.yaml), the e2e
-# tests (Makefile, internal/service/testfixtures/caddyfx). Before these pins,
+# tests (Makefile, internal/service/testfixtures/caddyfx), and a source
+# install (install_custom_caddy with --build-from-source). Before these pins,
 # the release build named no version and shipped whatever Caddy was newest
 # on release day, untested. integration-tests/safety/caddy_version_test.go
 # fails if any place builds Caddy without that script, or if the patches no
@@ -365,6 +372,17 @@ CADDY_BUILD_VERSION="v2.11.8-0.20261106223313-31f9f0cb9949"
 CADDY_L4_MODULE="github.com/mholt/caddy-l4@v0.1.2"
 CADDY_DNS_CLOUDFLARE_MODULE="github.com/caddy-dns/cloudflare@v0.2.4"
 CADDY_STORAGE_S3_MODULE="github.com/ss098/certmagic-s3@v0.0.0-20250922022452-8af482af5f39"
+# Minimum versions for modules in the Caddy build, as <module>@<version>
+# words. An entry can name any module the build uses, and can only raise its
+# version, never lower it. It is how a known advisory in a module only a
+# plugin uses (minio-go, say) is fixed before the plugin releases a version
+# that requires the fix; raise a module caddymod uses in caddymod/go.mod
+# instead, where the patch tests see it too. scripts/build-caddy.sh requires
+# each one and fails once the build no longer uses the module. Empty when no
+# advisory needs it; drop an entry once the build requires that version or
+# later anyway (setup/runbooks/edge-certificate-reload.md). Keep it on one
+# line: the build refuses a second CADDY_EXTRA_REQUIRE line.
+CADDY_EXTRA_REQUIRE=""
 # The stock Caddy package, which provides the caddy user, caddy.service and
 # /etc/caddy; install_custom_caddy then swaps in the plugin build. It comes
 # from Caddy's GitHub release, not the Cloudsmith apt repository: that
@@ -560,8 +578,15 @@ Options:
   --caddy-binary-url <url>     Download URL for a prebuilt custom Caddy binary
                                containing caddy-l4, caddy-dns/cloudflare, and
                                certmagic-s3. Defaults to the matching GitHub
-                               release asset when available, then falls back to
-                               Caddy's build service.
+                               release asset (then the download mirror). With
+                               --build-from-source, Caddy is built from the
+                               checkout with scripts/build-caddy.sh instead.
+  --allow-unpatched-caddy      If no AerolVM Caddy can be downloaded or built,
+                               use a Caddy from Caddy's build service. It lacks
+                               AerolVM's Caddy patches (a refused certificate
+                               reload can hang every TLS handshake) and
+                               AerolVM's own plugin. Off by default: the
+                               install stops instead. For this run only.
   --download-mirror <url|off>  Where a download goes next when its own source
                                (GitHub, for most files) fails: release files
                                from <url>/aerolvm/<tag>/, pinned third-party
@@ -2129,6 +2154,10 @@ while [[ $# -gt 0 ]]; do
 			CADDY_BINARY_URL_EXPLICIT="true"
 			shift 2
 			;;
+		--allow-unpatched-caddy)
+			ALLOW_UNPATCHED_CADDY="true"
+			shift
+			;;
 		--install-prefix)
 			INSTALL_PREFIX="$2"
 			INSTALL_PREFIX_EXPLICIT="true"
@@ -2767,6 +2796,11 @@ install_packages() {
 		if [[ "$BUILD_FROM_SOURCE" == "true" ]] && ! command -v go >/dev/null 2>&1; then
 			apt-get install -y golang-go make
 		fi
+		# A source install builds Caddy with scripts/build-caddy.sh, which
+		# applies caddymod/patches with git apply; a minimal image has no git.
+		if [[ "$BUILD_FROM_SOURCE" == "true" ]] && ! command -v git >/dev/null 2>&1; then
+			apt-get install -y git
+		fi
 	else
 		echo "Only apt-based distributions are supported by this installer right now" >&2
 		exit 1
@@ -2827,6 +2861,26 @@ verify_custom_caddy_binary() {
 	done
 }
 
+# warn_unpatched_caddy REASON prints the --allow-unpatched-caddy warning. The
+# install prints it again at the end, below the summary, where it is seen.
+UNPATCHED_CADDY_REASON=""
+warn_unpatched_caddy() {
+	UNPATCHED_CADDY_REASON="$1"
+	{
+		echo "################################################################"
+		echo "WARNING: installing an UNPATCHED Caddy from Caddy's build service"
+		echo "(--allow-unpatched-caddy), because ${UNPATCHED_CADDY_REASON}."
+		echo "- It lacks AerolVM's Caddy patches: after Caddy refuses a"
+		echo "  certificate reload, every TLS handshake can hang until Caddy"
+		echo "  restarts."
+		echo "- It lacks AerolVM's own plugin: sandboxd routes with Caddy's"
+		echo "  stock lookup and logs a warning."
+		echo "Run the installer again without --allow-unpatched-caddy once"
+		echo "that is fixed, to put AerolVM's Caddy in its place."
+		echo "################################################################"
+	} >&2
+}
+
 install_custom_caddy() {
 	# Replace the apt-installed Caddy binary with a custom build that includes
 	# every plugin AerolVM needs. caddy-l4 is always required so sandboxes can
@@ -2834,9 +2888,14 @@ install_custom_caddy() {
 	# layer4 admin API. caddy-dns/$DNS_PROVIDER is added when --dns-provider
 	# is set so DNS-01 wildcard TLS works.
 	#
-	# Prefer the pinned release artifact. The live Caddy build service is a
-	# fallback only; if it stalls at 0 bytes, bounded curl timeouts fail
-	# bootstrap cleanly instead of leaving cloud-init running forever.
+	# AerolVM's Caddy comes from the release (GitHub, then the mirror) or,
+	# for a source install, from scripts/build-caddy.sh on the same
+	# checkout. Caddy's build service is a last resort taken only with
+	# --allow-unpatched-caddy: its Caddy lacks the patches in
+	# caddymod/patches and AerolVM's own plugin, so without the flag the
+	# install stops instead. If the service stalls at 0 bytes, bounded curl
+	# timeouts fail bootstrap cleanly instead of leaving cloud-init running
+	# forever.
 	local provider="${1:-}"
 	local arch_tag
 	local arch_extra=""
@@ -2868,8 +2927,23 @@ install_custom_caddy() {
 		required_modules+=("caddy.storage.s3")
 	fi
 
-	local tmp_binary
-	if [[ -n "$CADDY_BINARY_URL" ]]; then
+	local tmp_binary unpatched_reason=""
+	if [[ "$BUILD_FROM_SOURCE" == "true" && "$CADDY_BINARY_URL_EXPLICIT" != "true" ]]; then
+		# The checkout's own Caddy: the same pins, patches and plugin as the
+		# release built from it. Go is already here for make build.
+		local build_dir
+		build_dir="$(mktemp -d)"
+		echo "Building AerolVM's Caddy from this checkout (scripts/build-caddy.sh)"
+		if bash scripts/build-caddy.sh build --output "$build_dir/caddy" &&
+			verify_custom_caddy_binary "$build_dir/caddy" "Caddy built from this checkout" "${required_modules[@]}"; then
+			systemctl stop caddy >/dev/null 2>&1 || true
+			install -m 0755 "$build_dir/caddy" "$caddy_path"
+			rm -rf "$build_dir"
+			return
+		fi
+		rm -rf "$build_dir"
+		unpatched_reason="scripts/build-caddy.sh could not build Caddy from this checkout (its messages are above)"
+	elif [[ -n "$CADDY_BINARY_URL" ]]; then
 		local prebuilt_dir
 		local prebuilt_asset
 		prebuilt_dir="$(mktemp -d)"
@@ -2877,7 +2951,7 @@ install_custom_caddy() {
 		tmp_binary="$prebuilt_dir/$prebuilt_asset"
 		echo "Downloading prebuilt custom Caddy from ${CADDY_BINARY_URL}"
 		# An AerolVM release URL, explicit or not, falls back to the
-		# mirror's copy of the same release file before the build service.
+		# mirror's copy of the same release file.
 		if fetch_with_fallback "$tmp_binary" "$(release_mirror_path "$CADDY_BINARY_URL")" "$CADDY_BINARY_URL"; then
 			if [[ "$CADDY_BINARY_URL_EXPLICIT" != "true" ]] \
 				&& ! verify_downloads "$prebuilt_dir" "$prebuilt_asset"; then
@@ -2907,8 +2981,17 @@ install_custom_caddy() {
 			echo "Failed to install custom Caddy from explicit --caddy-binary-url: ${CADDY_BINARY_URL}" >&2
 			exit 1
 		fi
-		echo "Prebuilt custom Caddy release asset unavailable; falling back to Caddy build service" >&2
+		unpatched_reason="the release's Caddy (${CADDY_BINARY_URL}) could not be downloaded from GitHub or the download mirror"
+	else
+		unpatched_reason="no release Caddy URL is set"
 	fi
+	if [[ "$ALLOW_UNPATCHED_CADDY" != "true" ]]; then
+		echo "Cannot install AerolVM's Caddy: ${unpatched_reason}." >&2
+		echo "Caddy's build service could build a Caddy instead, but it would lack AerolVM's Caddy patches (after Caddy refuses a certificate reload, every TLS handshake can hang until Caddy restarts) and AerolVM's own plugin." >&2
+		echo "Fix the cause and run the installer again, or pass --allow-unpatched-caddy to use that Caddy for now." >&2
+		exit 1
+	fi
+	warn_unpatched_caddy "$unpatched_reason"
 
 	# Caddy build server accepts repeated &p= for additional modules, each
 	# at the version after its @. It always builds the newest Caddy core: it
@@ -6404,6 +6487,9 @@ echo "  kernel never hands these out as outbound source ports — eliminates ran
 echo "  failures on ExposeTCPPort. 1000 slots = max concurrent TCP exposures per host."
 echo "systemd restart policy: always (5 second backoff, 10 restarts per 5 minutes)"
 echo "Health watchdog: sandboxd-healthcheck.timer probes the liveness socket every 30 seconds and restarts sandboxd only after 3 failed probes in a row over 90 seconds"
+if [[ -n "$UNPATCHED_CADDY_REASON" ]]; then
+	warn_unpatched_caddy "$UNPATCHED_CADDY_REASON"
+fi
 
 # init or join: the host is set up; sandboxd does the rest.
 if [[ -n "$NODE_COMMAND" ]]; then

@@ -127,6 +127,13 @@ func (a Access) Can(p Permission) bool {
 		// whoami, /mcp or any route the edge's scope check might miss.
 		return p == PermSandboxExec && a.SandboxToken != nil
 	}
+	if a.Principal.Kind == PrincipalFleetTicket {
+		// fleet.admin alone, and only with its ticket: the edge took the
+		// ticket on the one route it names, so a handler that asks for any
+		// other verb (an in-process call, a check inside the handler) gets
+		// no. Not even whoami: a ticket is one call, not a session.
+		return p == PermFleetAdmin && a.FleetTicket != nil
+	}
 	if a.Enrollment() {
 		// The enrollment credential holds no verb, "authenticated"
 		// included: each route it may call grants it by name
@@ -166,7 +173,9 @@ func (a Access) HostCapable() bool {
 	switch a.Principal.Kind {
 	case PrincipalOperator, PrincipalNode, PrincipalSystem:
 		return true
-	case PrincipalSandboxToken:
+	case PrincipalSandboxToken, PrincipalFleetTicket:
+		// A fleet ticket's routes need no host power, and Aerol gets none
+		// on the customer's hosts through one.
 		return false
 	}
 	return a.EffectiveRole() == RoleAdmin && a.Fleet

@@ -464,6 +464,7 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	mux.Handle("GET "+cluster.PublicInternalSnapshotNodePath, internalOp(http.HandlerFunc(h.clusterInternalSnapshotNode)))
 	mux.Handle("GET "+cluster.PublicInternalSnapshotIndexPath, internalOp(http.HandlerFunc(h.clusterInternalSnapshotIndex)))
 	mux.Handle("GET "+cluster.PublicInternalDrainStatePath+"{id}", internalOp(http.HandlerFunc(h.clusterInternalDrainState)))
+	mux.Handle("GET "+cluster.PublicInternalEnrollmentNodePath+"{id}", internalOp(http.HandlerFunc(h.clusterInternalEnrollmentNode)))
 	mux.Handle("GET "+cluster.PublicInternalDrainedNodesPath, internalOp(http.HandlerFunc(h.clusterInternalDrainedNodes)))
 	mux.Handle("GET "+cluster.PublicInternalActiveVersionPath, internalOp(http.HandlerFunc(h.clusterInternalActiveVersion)))
 	mux.Handle("GET "+cluster.PublicInternalDeniedNodesPath, internalOp(http.HandlerFunc(h.clusterInternalDeniedNodes)))
