@@ -102,7 +102,14 @@ Put the token in a Secret in your cluster, under the key `token`. Name that Secr
 
 The orchestrator makes an enrollment token only once every server runs this release. Until then, `aerolvm token create --role enrollment` gets an error and nothing is made, whichever server takes the call.
 
-An orchestrator node that takes links from gateways (`SB_CLUSTER_LINK_LISTEN`) also refuses a server join token to every call that comes in over a link, whatever token it carries, the admin token included. Make server join tokens on the orchestrator itself.
+An orchestrator node that takes links from gateways (`SB_CLUSTER_LINK_LISTEN`) is stricter about server join tokens, because a server join token makes a machine one of the orchestrator's servers:
+
+- It refuses one to every call that comes in over a link, whatever token it carries, the admin token included.
+- A call made on the orchestrator itself gets one only with the admin token, a server's certificate, or an admin API token for team `*`. A sign-in (SSO or another identity provider), a Kubernetes user, a managed provider's caller and a team's token all get `403`.
+
+So on such an orchestrator, an API token for team `*` belongs to whoever runs the orchestrator (in Aerol's managed service, to Aerol), like the admin token. Never give one to a customer. Give each customer tokens for their own team. The enrollment credential is the one team `*` token a customer's cluster holds, and its role lets it do only what the list above says.
+
+A node that takes no links does not change: any fleet admin can make a server join token there.
 
 ## The Cloudflare token
 

@@ -67,6 +67,19 @@ type EnrollmentNodeChecker interface {
 	NodeIsWorkerOrGateway(nodeID string) bool
 }
 
+// LinkCell is a server that may take links from remote gateways
+// (Cluster.ServesLink). Its gateways and workers run on a customer's
+// network, so the server join token wall (pkg/api/v1 enrollment.go) gives
+// a server token there only to Aerol's own fleet credentials.
+type LinkCell interface {
+	ServesLink() bool
+}
+
+// ServesLink reports whether this node takes links from remote gateways
+// (SB_CLUSTER_LINK_LISTEN). New sets the link once, so the answer never
+// changes while the node runs.
+func (c *Cluster) ServesLink() bool { return c != nil && c.link != nil }
+
 // NodeMayBeServer reports whether nodeID is, or may be, a server of this
 // cell: this node itself, a member of the Raft configuration, a node
 // admitted with the server role, or a member whose gossip role names

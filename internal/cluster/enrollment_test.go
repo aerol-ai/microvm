@@ -186,6 +186,25 @@ func TestRoleNamesDataPlane(t *testing.T) {
 	}
 }
 
+// ServesLink follows the link listener (SB_CLUSTER_LINK_LISTEN), which New
+// turns into the link; TestJoinRemoteNode checks a real one. A node
+// without it, or no cluster at all, takes no links.
+func TestServesLink(t *testing.T) {
+	var _ LinkCell = (*Cluster)(nil)
+	for name, tc := range map[string]struct {
+		c    *Cluster
+		want bool
+	}{
+		"no cluster": {nil, false},
+		"no link":    {&Cluster{}, false},
+		"link":       {&Cluster{link: &orchestratorLink{}}, true},
+	} {
+		if got := tc.c.ServesLink(); got != tc.want {
+			t.Errorf("%s: ServesLink = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
 // The leader writes an enrollment token only when every Raft server's
 // build accepts the role: an older apply refuses it (TokenRecord.Validate),
 // so the replicas would part ways. A revoke and a token of another role are

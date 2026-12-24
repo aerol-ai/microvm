@@ -23,16 +23,34 @@ func enrollmentCaller() controlplane.Access {
 	return controlplane.TokenAccess("tok_enr", "cell-1-enrollment", controlplane.RoleEnrollment, controlplane.FleetTeam, time.Now().Add(time.Hour))
 }
 
-// customerAdmin is an admin token, the strongest credential a customer
-// could hold on the cell.
-func customerAdmin() controlplane.Access {
-	return controlplane.TokenAccess("tok_adm", "acme-admin", controlplane.RoleAdmin, controlplane.FleetTeam, time.Now().Add(time.Hour))
+// fleetAdminToken is an admin API token for team *: on a cell that takes
+// links, Aerol's own credential (the operator's token is one), never a
+// customer's.
+func fleetAdminToken() controlplane.Access {
+	return controlplane.TokenAccess("tok_adm", "fleet-admin", controlplane.RoleAdmin, controlplane.FleetTeam, time.Now().Add(time.Hour))
+}
+
+// teamAdminToken is an admin API token for one team: the strongest token a
+// customer holds on a cell that takes links.
+func teamAdminToken() controlplane.Access {
+	return controlplane.TokenAccess("tok_team", "acme-admin", controlplane.RoleAdmin, "acme", time.Now().Add(time.Hour))
+}
+
+// fleetAdminAs is a fleet admin of kind: the strongest that kind of caller
+// could be, so a refusal is the kind's alone.
+func fleetAdminAs(kind controlplane.PrincipalKind) controlplane.Access {
+	return controlplane.Access{Fleet: true, Role: controlplane.RoleAdmin, Principal: controlplane.Principal{Kind: kind, ID: string(kind) + ":alice"}}
 }
 
 // enrollStub is a server's cluster for these tests: srv-* are the cell's
 // servers, wkr-* and gw-* its gateways and workers, and any other ID a node
-// it does not know.
-type enrollStub struct{ *joinStubCluster }
+// it does not know. links says whether it takes links from gateways.
+type enrollStub struct {
+	*joinStubCluster
+	links bool
+}
+
+func (c *enrollStub) ServesLink() bool { return c.links }
 
 func (c *enrollStub) NodeMayBeServer(id string) bool {
 	id = strings.TrimSpace(id)
@@ -147,30 +165,55 @@ func TestEnrollmentCredentialCannotMintServerJoinToken(t *testing.T) {
 
 // The second wall: the join-token handler itself refuses a server token to
 // the enrollment credential, and on an orchestrator to any call that came
-// over the link, an admin's included. A fleet admin calling the cell
-// directly still gets one. These run the handler without the route table,
-// so a grant that wrongly let a server token through is still caught.
+// over the link, an admin's included. On a node that takes links, a direct
+// call gets one only with a fleet credential: the admin token, a server's
+// certificate, or an admin API token for team *. A team's admin, a
+// sign-in, a Kubernetes user and the managed provider are refused there,
+// and still get one on a cell that takes no links. These run the handler
+// without the route table, so a grant that wrongly let a server token
+// through is still caught.
 func TestServerJoinTokenCallerWall(t *testing.T) {
 	overLink := func(r *http.Request) *http.Request { return r.WithContext(cluster.ContextArrivedOverLink(r.Context())) }
 	direct := func(r *http.Request) *http.Request { return r }
+	const linkCell, flatCell = true, false
 	for _, tc := range []struct {
 		name   string
 		caller controlplane.Access
 		via    func(*http.Request) *http.Request
+		links  bool
 		role   string
 		want   int
 		why    string
 	}{
-		{"enrollment, server", enrollmentCaller(), direct, "server", http.StatusForbidden, "enrollment credential"},
-		{"enrollment, server, over the link", enrollmentCaller(), overLink, "Server", http.StatusForbidden, "enrollment credential"},
-		{"customer admin over the link, server", customerAdmin(), overLink, "server", http.StatusForbidden, "came over the link"},
-		{"operator over the link, server", joinOperator(), overLink, " SERVER", http.StatusForbidden, "came over the link"},
-		{"customer admin over the link, worker", customerAdmin(), overLink, "worker", http.StatusCreated, ""},
-		{"enrollment, ingress", enrollmentCaller(), direct, "ingress", http.StatusCreated, ""},
-		{"fleet admin on the cell, server", joinOperator(), direct, "server", http.StatusCreated, ""},
-		{"admin token on the cell, server", customerAdmin(), direct, "server", http.StatusCreated, ""},
+		{"enrollment, server", enrollmentCaller(), direct, linkCell, "server", http.StatusForbidden, "enrollment credential"},
+		{"enrollment, server, over the link", enrollmentCaller(), overLink, linkCell, "Server", http.StatusForbidden, "enrollment credential"},
+		{"enrollment, server, no links", enrollmentCaller(), direct, flatCell, "server", http.StatusForbidden, "enrollment credential"},
+		{"fleet token over the link, server", fleetAdminToken(), overLink, linkCell, "server", http.StatusForbidden, "came over the link"},
+		{"operator over the link, server", joinOperator(), overLink, linkCell, " SERVER", http.StatusForbidden, "came over the link"},
+		{"fleet token over the link, worker", fleetAdminToken(), overLink, linkCell, "worker", http.StatusCreated, ""},
+		{"enrollment, ingress", enrollmentCaller(), direct, linkCell, "ingress", http.StatusCreated, ""},
+		// A cell that takes links: Aerol's fleet credentials only.
+		{"operator on a link cell, server", joinOperator(), direct, linkCell, "server", http.StatusCreated, ""},
+		{"fleet token on a link cell, server", fleetAdminToken(), direct, linkCell, "server", http.StatusCreated, ""},
+		{"server cert on a link cell, server", controlplane.NodeAccess("srv-2", controlplane.NodeRoleServer), direct, linkCell, "server", http.StatusCreated, ""},
+		{"team admin on a link cell, server", teamAdminToken(), direct, linkCell, "server", http.StatusForbidden, "takes links"},
+		{"worker cert on a link cell, server", controlplane.NodeAccess("wkr-1", controlplane.NodeRoleWorker), direct, linkCell, "server", http.StatusForbidden, "takes links"},
+		{"sso fleet admin on a link cell, server", fleetAdminAs(controlplane.PrincipalOIDC), direct, linkCell, "Server", http.StatusForbidden, "takes links"},
+		{"kubernetes user on a link cell, server", fleetAdminAs(controlplane.PrincipalKubernetes), direct, linkCell, "server", http.StatusForbidden, "takes links"},
+		{"managed provider on a link cell, server", fleetAdminAs(controlplane.PrincipalControlPlane), direct, linkCell, "server", http.StatusForbidden, "takes links"},
+		{"no principal on a link cell, server", controlplane.Access{Fleet: true, Role: controlplane.RoleAdmin}, direct, linkCell, "server", http.StatusForbidden, "takes links"},
+		{"team admin on a link cell, worker", teamAdminToken(), direct, linkCell, "worker", http.StatusCreated, ""},
+		{"sso fleet admin on a link cell, ingress", fleetAdminAs(controlplane.PrincipalOIDC), direct, linkCell, "ingress", http.StatusCreated, ""},
+		// A cell that takes no links (flat, single node): as before.
+		{"operator, no links, server", joinOperator(), direct, flatCell, "server", http.StatusCreated, ""},
+		{"fleet token, no links, server", fleetAdminToken(), direct, flatCell, "server", http.StatusCreated, ""},
+		{"team admin, no links, server", teamAdminToken(), direct, flatCell, "server", http.StatusCreated, ""},
+		{"sso fleet admin, no links, server", fleetAdminAs(controlplane.PrincipalOIDC), direct, flatCell, "server", http.StatusCreated, ""},
+		{"kubernetes user, no links, server", fleetAdminAs(controlplane.PrincipalKubernetes), direct, flatCell, "server", http.StatusCreated, ""},
+		{"managed provider, no links, server", fleetAdminAs(controlplane.PrincipalControlPlane), direct, flatCell, "server", http.StatusCreated, ""},
 	} {
 		stub := newEnrollStub()
+		stub.links = tc.links
 		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 		svc := service.New(config.Config{}, logger, nil, nil, nil, nil, nil, nil, nil)
 		svc.AttachCluster(stub)
@@ -184,6 +227,20 @@ func TestServerJoinTokenCallerWall(t *testing.T) {
 		}
 		if tc.why != "" && !strings.Contains(rec.Body.String(), tc.why) {
 			t.Fatalf("%s: refusal %s", tc.name, rec.Body.String())
+		}
+	}
+}
+
+// servesLink is false on a node with no service or no cluster that can
+// say, as on a single node.
+func TestServesLinkWithoutACell(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	for name, h := range map[string]*handlers{
+		"no service": {},
+		"no cluster": {deps: Deps{Service: service.New(config.Config{}, logger, nil, nil, nil, nil, nil, nil, nil)}},
+	} {
+		if h.servesLink() {
+			t.Fatalf("%s: serves links", name)
 		}
 	}
 }

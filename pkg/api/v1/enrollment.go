@@ -132,7 +132,9 @@ func (h *handlers) enrollOwnNodeWrite(r *http.Request, _ controlplane.Access) ap
 // credential it carries. A link call comes from the customer's network:
 // their gateways, their workers, and their own users' calls those
 // forward. A server token for any of them would put the customer's
-// machine in the cell's Raft. It reports whether it answered.
+// machine in the cell's Raft. On a node that takes links, a direct call
+// gets one only with Aerol's own fleet credential (linkCellServerTokenCaller).
+// It reports whether it answered.
 func (h *handlers) refuseServerJoinTokenCaller(w http.ResponseWriter, r *http.Request) bool {
 	access, _ := controlplane.AccessFromContext(r.Context())
 	var why string
@@ -141,12 +143,45 @@ func (h *handlers) refuseServerJoinTokenCaller(w http.ResponseWriter, r *http.Re
 		why = "the enrollment credential makes worker and gateway join tokens only"
 	case cluster.ArrivedOverLink(r):
 		why = "a call that came over the link never gets a server join token"
+	case h.servesLink() && !linkCellServerTokenCaller(access):
+		why = "this cell takes links, so a server join token needs a fleet credential"
 	default:
 		return false
 	}
 	if h.deps.Logger != nil {
 		h.deps.Logger.Warn("cluster: refused a server join token", "principal", access.Principal.ID, "why", why)
 	}
-	apihttp.WriteError(w, http.StatusForbidden, "cluster: "+why+"; make server join tokens on the cell itself with a fleet admin credential")
+	apihttp.WriteError(w, http.StatusForbidden, "cluster: "+why+"; make server join tokens on the cell itself with the admin token or an admin API token for team *")
 	return true
+}
+
+// servesLink reports whether this node takes links from remote gateways:
+// a cell whose gateways and workers run on a customer's network.
+func (h *handlers) servesLink() bool {
+	if h.deps.Service == nil {
+		return false
+	}
+	cell, ok := h.deps.Service.Cluster().(cluster.LinkCell)
+	return ok && cell.ServesLink()
+}
+
+// linkCellServerTokenCaller is who may make a server join token on a cell
+// that takes links: Aerol's own fleet credentials. That is the admin
+// token (PAT), a server's certificate (refuseNonServerNode checks it
+// again), and an API token for team * (the Kubernetes operator makes its
+// own with the PAT, and mints server pods' tokens with it). A customer
+// gets team tokens only, so a customer's admin is refused, and so is every
+// sign-in (SSO, an IdP), a Kubernetes user and the managed provider: each
+// may stand for a customer's person, and a server token puts a machine in
+// the cell's Raft. A kind added later is refused until it is named here.
+func linkCellServerTokenCaller(a controlplane.Access) bool {
+	switch a.Principal.Kind {
+	case controlplane.PrincipalOperator:
+		return true
+	case controlplane.PrincipalNode:
+		return a.NodeRole == controlplane.NodeRoleServer
+	case controlplane.PrincipalToken:
+		return a.Fleet
+	}
+	return false
 }

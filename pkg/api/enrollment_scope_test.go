@@ -25,7 +25,8 @@ import (
 //	E  the enrollment credential (an API token with role enrollment)
 //	W  a worker's certificate, no bearer
 //	G  a gateway's certificate, no bearer
-//	C  a customer's admin token, arriving over the link
+//	C  an admin token for team * (the strongest token), arriving over the
+//	   link: the worst a customer's network could send
 //	F  the fleet admin: the operator token, on the cell itself
 //
 // Each letter is what the route table answers that caller:
@@ -43,7 +44,8 @@ import (
 // The route table is one wall. The join-token handler is the second: it
 // refuses a server token to the enrollment credential and to every call
 // that came over the link (C's "Y" on POST /v1/cluster/join-tokens is for
-// worker and gateway tokens; TestServerJoinTokenRefusedOverTheLink).
+// worker and gateway tokens), and on a cell that takes links to every
+// caller but a fleet credential (TestServerJoinTokenRefusedOverTheLink).
 //
 // A route added without a row here fails TestEnrollmentScopeTable, and so
 // does a row whose route is gone. Adding an E grant is a security decision
@@ -304,8 +306,8 @@ func enrollmentScopeServer(t *testing.T) *Server {
 	svc := service.New(cfg, discardLogger(), st, nil, nil, nil, nil, nil, nil)
 	svc.AttachCluster(&enrollmentScopeCluster{&nodeRoleCluster{Noop: cluster.NewNoop("srv-1", "http://srv-1", "")}})
 	tokens := stubCredential{prefix: "avm_", kind: controlplane.PrincipalToken, accept: map[string]controlplane.Access{
-		"avm_enrollment":     tokenAccess(controlplane.FleetTeam, controlplane.RoleEnrollment),
-		"avm_customer_admin": tokenAccess(controlplane.FleetTeam, controlplane.RoleAdmin),
+		"avm_enrollment": tokenAccess(controlplane.FleetTeam, controlplane.RoleEnrollment),
+		"avm_admin_all":  tokenAccess(controlplane.FleetTeam, controlplane.RoleAdmin),
 	}}
 	return NewServer(discardLogger(), svc, nil, nil, cfg, "pat-token", nil, WithCredentialAuthenticator(controlplane.PrincipalToken, tokens))
 }
@@ -323,7 +325,7 @@ func asCaller(req *http.Request, caller string) *http.Request {
 		req = asNode(req, "gw-1", controlplane.NodeRoleIngress)
 		req.RemoteAddr = "10.0.0.9:7002"
 	case "C":
-		req.Header.Set("Authorization", "Bearer avm_customer_admin")
+		req.Header.Set("Authorization", "Bearer avm_admin_all")
 		req = req.WithContext(cluster.ContextArrivedOverLink(req.Context()))
 	case "F":
 		req.Header.Set("Authorization", "Bearer pat-token")
@@ -467,11 +469,14 @@ func TestEnrollmentScopeTable(t *testing.T) {
 }
 
 // joinScopeCluster is the cell's server with join tokens: it records the
-// roles it was asked for.
+// roles it was asked for. links says whether it takes links from gateways.
 type joinScopeCluster struct {
 	*enrollmentScopeCluster
 	asked []string
+	links bool
 }
+
+func (c *joinScopeCluster) ServesLink() bool { return c.links }
 
 func (c *joinScopeCluster) CreateJoinToken(_ context.Context, req cluster.JoinTokenCreateRequest) (cluster.JoinTokenCreated, error) {
 	c.asked = append(c.asked, req.Role)
@@ -496,35 +501,53 @@ func joinScopeHandler(t *testing.T, c cluster.Client) http.Handler {
 	svc := service.New(cfg, discardLogger(), st, nil, nil, nil, nil, nil, nil)
 	svc.AttachCluster(c)
 	tokens := stubCredential{prefix: "avm_", kind: controlplane.PrincipalToken, accept: map[string]controlplane.Access{
-		"avm_enrollment":     tokenAccess(controlplane.FleetTeam, controlplane.RoleEnrollment),
-		"avm_customer_admin": tokenAccess(controlplane.FleetTeam, controlplane.RoleAdmin),
+		"avm_enrollment": tokenAccess(controlplane.FleetTeam, controlplane.RoleEnrollment),
+		"avm_admin_all":  tokenAccess(controlplane.FleetTeam, controlplane.RoleAdmin),
+		"avm_admin_acme": tokenAccess("acme", controlplane.RoleAdmin),
 	}}
-	return NewServer(discardLogger(), svc, nil, nil, cfg, "pat-token", nil, WithCredentialAuthenticator(controlplane.PrincipalToken, tokens)).Handler()
+	oidc := stubCredential{prefix: "eyJ", kind: controlplane.PrincipalOIDC, accept: map[string]controlplane.Access{
+		"eyJadmin": oidcAccess(controlplane.FleetTeam, controlplane.RoleAdmin),
+	}}
+	return NewServer(discardLogger(), svc, nil, nil, cfg, "pat-token", nil,
+		WithCredentialAuthenticator(controlplane.PrincipalToken, tokens),
+		WithCredentialAuthenticator(controlplane.PrincipalOIDC, oidc)).Handler()
 }
 
 // On a cell's server, a server join token goes only to a fleet admin that
 // is not the enrollment credential and did not come over the link. The
-// enrollment credential is stopped by the route table; a customer's admin
-// token, and even the operator token, over the link by the handler. The
-// worker and gateway tokens the remote operator needs still work.
+// enrollment credential is stopped by the route table; an admin token for
+// team *, and even the operator token, over the link by the handler. On a
+// cell that takes links, a direct call gets one only with a fleet
+// credential: the operator token or an admin token for team *, Aerol's own.
+// A team's admin is refused by the route table, and an SSO fleet admin by
+// the handler. A cell that takes no links is as before. The worker and
+// gateway tokens the remote operator needs still work.
 func TestServerJoinTokenRefusedOverTheLink(t *testing.T) {
+	const linkCell, flatCell = true, false
 	for _, tc := range []struct {
 		name, bearer, role string
-		overLink           bool
+		overLink, links    bool
 		want               int
 		why                string
 	}{
-		{"enrollment, server", "avm_enrollment", "server", false, http.StatusForbidden, "role enrollment cannot fleet.admin"},
-		{"enrollment over the link, server", "avm_enrollment", "server", true, http.StatusForbidden, "role enrollment cannot fleet.admin"},
-		{"enrollment, worker", "avm_enrollment", "worker", false, http.StatusCreated, ""},
-		{"enrollment over the link, ingress", "avm_enrollment", "ingress", true, http.StatusCreated, ""},
-		{"customer admin over the link, server", "avm_customer_admin", "server", true, http.StatusForbidden, "came over the link"},
-		{"customer admin over the link, worker", "avm_customer_admin", "worker", true, http.StatusCreated, ""},
-		{"operator token over the link, server", "pat-token", "server", true, http.StatusForbidden, "came over the link"},
-		{"operator token on the cell, server", "pat-token", "server", false, http.StatusCreated, ""},
-		{"admin token on the cell, server", "avm_customer_admin", "server", false, http.StatusCreated, ""},
+		{"enrollment, server", "avm_enrollment", "server", false, linkCell, http.StatusForbidden, "role enrollment cannot fleet.admin"},
+		{"enrollment over the link, server", "avm_enrollment", "server", true, linkCell, http.StatusForbidden, "role enrollment cannot fleet.admin"},
+		{"enrollment, worker", "avm_enrollment", "worker", false, linkCell, http.StatusCreated, ""},
+		{"enrollment over the link, ingress", "avm_enrollment", "ingress", true, linkCell, http.StatusCreated, ""},
+		{"admin token for team * over the link, server", "avm_admin_all", "server", true, linkCell, http.StatusForbidden, "came over the link"},
+		{"admin token for team * over the link, worker", "avm_admin_all", "worker", true, linkCell, http.StatusCreated, ""},
+		{"operator token over the link, server", "pat-token", "server", true, linkCell, http.StatusForbidden, "came over the link"},
+		{"operator token on a link cell, server", "pat-token", "server", false, linkCell, http.StatusCreated, ""},
+		{"admin token for team * on a link cell, server", "avm_admin_all", "server", false, linkCell, http.StatusCreated, ""},
+		{"team admin on a link cell, server", "avm_admin_acme", "server", false, linkCell, http.StatusForbidden, "cannot fleet.admin"},
+		{"sso fleet admin on a link cell, server", "eyJadmin", "server", false, linkCell, http.StatusForbidden, "takes links"},
+		{"sso fleet admin on a link cell, ingress", "eyJadmin", "ingress", false, linkCell, http.StatusCreated, ""},
+		{"operator token, no links, server", "pat-token", "server", false, flatCell, http.StatusCreated, ""},
+		{"admin token for team *, no links, server", "avm_admin_all", "server", false, flatCell, http.StatusCreated, ""},
+		{"sso fleet admin, no links, server", "eyJadmin", "server", false, flatCell, http.StatusCreated, ""},
+		{"team admin, no links, server", "avm_admin_acme", "server", false, flatCell, http.StatusForbidden, "cannot fleet.admin"},
 	} {
-		c := &joinScopeCluster{enrollmentScopeCluster: &enrollmentScopeCluster{&nodeRoleCluster{Noop: cluster.NewNoop("srv-1", "http://srv-1", "")}}}
+		c := &joinScopeCluster{enrollmentScopeCluster: &enrollmentScopeCluster{&nodeRoleCluster{Noop: cluster.NewNoop("srv-1", "http://srv-1", "")}}, links: tc.links}
 		h := joinScopeHandler(t, c)
 		req := httptest.NewRequest(http.MethodPost, cluster.PublicJoinTokensPath, strings.NewReader(`{"role":"`+tc.role+`","ttl":"1h"}`))
 		req.Header.Set("Authorization", "Bearer "+tc.bearer)
@@ -559,7 +582,7 @@ func TestEnrollmentLeavesExistingCredentialsAlone(t *testing.T) {
 		routes := registeredRoutes(t, server)
 		bearers := []string{"pat-token", "avm_viewer_payments", "avm_runner_payments", "avm_viewer_all", "avm_runner_all", "avm_auditor", "eyJadmin", "eyJviewer_payments"}
 		if name == "flat cluster" {
-			bearers = []string{"pat-token", "avm_customer_admin"}
+			bearers = []string{"pat-token", "avm_admin_all"}
 		}
 		checked := 0
 		for pattern, h := range routes {
@@ -572,7 +595,7 @@ func TestEnrollmentLeavesExistingCredentialsAlone(t *testing.T) {
 				switch bearer {
 				case "pat-token":
 					access, known = controlplane.OperatorAccess(), true
-				case "avm_customer_admin":
+				case "avm_admin_all":
 					access, known = tokenAccess(controlplane.FleetTeam, controlplane.RoleAdmin), true
 				}
 				if !known {
