@@ -236,6 +236,168 @@ func TestMarkRecoverQuorumGeneration(t *testing.T) {
 	}
 }
 
+var errMarkerIO = errors.New("planted I/O failure")
+
+// failingMarkerLogs fails one LogStore call. lastOK is how many LastIndex
+// calls succeed first, so the configuration read can pass and the cut
+// read fail; gap answers ErrLogNotFound for that index, as a compacted
+// log does.
+type failingMarkerLogs struct {
+	raft.LogStore
+	fail   string
+	lastOK int
+	gap    uint64
+}
+
+func (f *failingMarkerLogs) FirstIndex() (uint64, error) {
+	if f.fail == "first" {
+		return 0, errMarkerIO
+	}
+	return f.LogStore.FirstIndex()
+}
+
+func (f *failingMarkerLogs) LastIndex() (uint64, error) {
+	if f.fail == "last" {
+		if f.lastOK == 0 {
+			return 0, errMarkerIO
+		}
+		f.lastOK--
+	}
+	return f.LogStore.LastIndex()
+}
+
+func (f *failingMarkerLogs) GetLog(i uint64, l *raft.Log) error {
+	if f.fail == "get" {
+		return errMarkerIO
+	}
+	if i == f.gap {
+		return raft.ErrLogNotFound
+	}
+	return f.LogStore.GetLog(i, l)
+}
+
+type failingMarkerSnaps struct{ raft.SnapshotStore }
+
+func (failingMarkerSnaps) List() ([]*raft.SnapshotMeta, error) { return nil, errMarkerIO }
+
+// TestMarkerWritersStopOnAnIOError: a writer that cannot read the history
+// it put back, or cannot write or clear its files, fails the boot instead
+// of booting with no marker. A hole in the log (a compacted entry) is not
+// an error.
+func TestMarkerWritersStopOnAnIOError(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	stores := func(fail string, lastOK int) (raft.LogStore, raft.SnapshotStore) {
+		logs, snaps := markerStores(t, 9, 0, raft.Configuration{}, 3, voters("srv-1"))
+		if fail == "list" {
+			return logs, failingMarkerSnaps{snaps}
+		}
+		return &failingMarkerLogs{LogStore: logs, fail: fail, lastOK: lastOK}, snaps
+	}
+	for _, fail := range []string{"last", "list"} {
+		logs, snaps := stores(fail, 0)
+		if _, err := putBackCutIndex(logs, snaps); !errors.Is(err, errMarkerIO) {
+			t.Fatalf("cut with %s failing = %v", fail, err)
+		}
+		if err := markRecoverQuorumGeneration(t.TempDir(), "srv-1", voters("srv-1"), logs, snaps, logger); !errors.Is(err, errMarkerIO) {
+			t.Fatalf("recover-quorum with %s failing = %v", fail, err)
+		}
+	}
+	for _, fail := range []string{"list", "first", "last", "get"} {
+		logs, snaps := stores(fail, 0)
+		if _, err := putBackConfiguration(logs, snaps); !errors.Is(err, errMarkerIO) {
+			t.Fatalf("configuration with %s failing = %v", fail, err)
+		}
+	}
+	logs, snaps := markerStores(t, 9, 0, raft.Configuration{}, 3, voters("srv-1"))
+	if conf, err := putBackConfiguration(&failingMarkerLogs{LogStore: logs, gap: 2}, snaps); err != nil || !onlyVoterIs(conf, "srv-1") {
+		t.Fatalf("a log with a hole = %+v, %v", conf, err)
+	}
+
+	request := func(t *testing.T, dir string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, raftlogdir.RestoreRequestName), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// markerDir makes the marker's path a directory with a file in it.
+	markerDir := func(t *testing.T, dir string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(cellGenerationMarkerPath(dir), "x"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	notADir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notADir, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		run  func(t *testing.T) error
+	}{
+		{"restore: the request cannot be read", func(t *testing.T) error {
+			logs, snaps := stores("", 0)
+			return markRestoredGeneration(notADir, "srv-1", logs, snaps, logger)
+		}},
+		{"restore: the configuration cannot be read", func(t *testing.T) error {
+			dir := t.TempDir()
+			request(t, dir)
+			logs, snaps := stores("list", 0)
+			return markRestoredGeneration(dir, "srv-1", logs, snaps, logger)
+		}},
+		{"restore: the cut cannot be read", func(t *testing.T) error {
+			dir := t.TempDir()
+			request(t, dir)
+			logs, snaps := stores("last", 1)
+			return markRestoredGeneration(dir, "srv-1", logs, snaps, logger)
+		}},
+		{"restore: the marker cannot be written", func(t *testing.T) error {
+			dir := t.TempDir()
+			request(t, dir)
+			markerDir(t, dir)
+			logs, snaps := stores("", 0)
+			return markRestoredGeneration(dir, "srv-1", logs, snaps, logger)
+		}},
+		{"restore: the request cannot be removed", func(t *testing.T) error {
+			dir := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(dir, raftlogdir.RestoreRequestName, "x"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			logs, snaps := markerStores(t, 9, 0, raft.Configuration{}, 3, voters("srv-1", "srv-2"))
+			return markRestoredGeneration(dir, "srv-1", logs, snaps, logger)
+		}},
+		{"recover-quorum: the marker cannot be written", func(t *testing.T) error {
+			dir := t.TempDir()
+			markerDir(t, dir)
+			logs, snaps := stores("", 0)
+			return markRecoverQuorumGeneration(dir, "srv-1", voters("srv-1"), logs, snaps, logger)
+		}},
+		{"write: the folder is gone", func(t *testing.T) error {
+			_, err := writeCellGenerationMarker(filepath.Join(t.TempDir(), "gone"), 1, CellGenerationRestore, time.Now())
+			return err
+		}},
+		{"write: the rename is refused", func(t *testing.T) error {
+			dir := t.TempDir()
+			markerDir(t, dir)
+			return writeFileDurable(cellGenerationMarkerPath(dir), []byte("{}"))
+		}},
+		{"remove: the marker cannot be removed", func(t *testing.T) error {
+			dir := t.TempDir()
+			markerDir(t, dir)
+			return removeCellGenerationMarker(dir)
+		}},
+		{"sync: the folder is gone", func(t *testing.T) error {
+			return syncDirOf(filepath.Join(t.TempDir(), "gone", "file"))
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.run(t); err == nil {
+				t.Fatal("no error")
+			}
+		})
+	}
+}
+
 // TestRestoredServerNamesItsHistory is the restore path end to end: a
 // server whose Raft files came back from a backup taken under id A starts,
 // writes a marker at the backup's last index, refuses joins while it is
