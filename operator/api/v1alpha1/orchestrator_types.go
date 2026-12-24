@@ -216,4 +216,14 @@ type ControlOnlySpec struct {
 	// listener (port 443). Default LoadBalancer.
 	// +optional
 	LinkService GatewayServiceSpec `json:"linkService,omitempty"`
+	// UpgradeFromMin is spec.version's upgrade_from_min, from its
+	// release.json: the oldest release its servers run beside. Set it in
+	// the same update as spec.version. An upgrade here moves the servers
+	// only and sends it, and the leader refuses one while a node of the
+	// data plane runs an older release. Empty, no upgrade starts (fail
+	// closed: the leader refuses one without it too), and a Warning event
+	// names this field.
+	// +kubebuilder:validation:Pattern=`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`
+	// +optional
+	UpgradeFromMin string `json:"upgradeFromMin,omitempty"`
 }
