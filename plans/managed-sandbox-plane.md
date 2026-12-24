@@ -1508,16 +1508,23 @@ log.
    on a fixed list of routes: pause and resume creates, the cut-off
    budget, cell limits, trial caps, the version pin and rollout steps,
    drain, cordon, evacuate, a manual brake release (ER3, D23), the
-   take-home fence and backups. Placement
+   take-home fence, backups, and a server join token for a new
+   orchestrator server (the follow-up to the enrollment credential,
+   #1965; until tickets ship, a link cell takes only the admin token, a
+   server certificate or Aerol's operator token for it). Placement
    deletes, node deletes, token admin and the deny list need the
-   customer's admin. A break-in at Aerol can then pause creates, but not
+   customer's admin. On a remote cell, the upgrade and rollout routes
+   are Aerol's: a fleet ticket or the admin token, never the customer's
+   admin (decided 2026-12-24 under the owner's "best for the bank"
+   rule). A ticket that names a target (a node id) works only on that
+   target, and a server refuses a ticket id it has already seen. A break-in at Aerol can then pause creates, but not
    delete sandboxes, and only while it can still call KMS. The fleet
    manager paces Sign calls under the region's KMS ECC quota (1,000 a
    second, shared and adjustable), retries throttled calls with backoff
    and alerts on throttling, so a region-wide action spreads over seconds
    (ER13). Tests: an
-   expired ticket, a ticket for another cell and a ticket for another
-   action are refused; the one route-table test (4d, ER8) fails if an
+   expired ticket, a ticket for another cell, another action or another
+   target, and a replayed ticket are refused; the one route-table test (4d, ER8) fails if an
    admin route has no row, so no route is on neither side.
    Built by M2 (ER20): without it, Aerol's M2 scripts would call each
    cell with its admin secret (`cluster_controller.go:305-321`), the
