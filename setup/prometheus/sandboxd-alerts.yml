@@ -758,6 +758,38 @@ groups:
           description: "{{ $labels.instance }} refused every join for 15 minutes. aerolvm_join_attempts_total{key=\"failure\"} carries the reason in key2 (token_invalid, token_expired, dial_back, version, rate_limited, ...); the audit log names each caller's address and token id."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md"
 
+      # The Raft transport requires a server certificate
+      # (internal/cluster/raft_peer.go). A certificate that names no role
+      # (cluster-sign-node.sh) is still taken while the cluster holds no
+      # record of the node, and counted: this alert says the cluster can
+      # not yet turn on SB_CLUSTER_RAFT_REQUIRE_ROLE. It clears once every
+      # server's certificate names its role.
+      - alert: SandboxdClusterRaftLegacyCertificates
+        expr: sum by (instance) (increase(aerolvm_cluster_raft_legacy_cert_handshakes_total[1h])) > 0
+        for: 1h
+        labels:
+          severity: warning
+          component: cluster-mtls
+        annotations:
+          summary: "A Raft peer's certificate names no role"
+          description: "{{ $labels.instance }} took a Raft connection from a certificate with no role in the last hour (its log names the peer). Run `sandboxd adopt` on the servers so their certificates renew with a role, then set SB_CLUSTER_RAFT_REQUIRE_ROLE=true."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#raft-peer-certificates"
+
+      # Refused Raft connections, by reason in key: not_server,
+      # record_not_server, no_role, tombstoned, wrong_node, no_node_id. A
+      # healthy cluster refuses none; a removed server that still runs is
+      # the usual cause.
+      - alert: SandboxdClusterRaftPeerRefused
+        expr: sum by (instance, key) (increase(aerolvm_cluster_raft_peer_refusals_total[15m])) > 0
+        for: 15m
+        labels:
+          severity: warning
+          component: cluster-mtls
+        annotations:
+          summary: "sandboxd is refusing Raft connections"
+          description: "{{ $labels.instance }} refused Raft connections ({{ $labels.key }}) for 15 minutes. Its log names the peer and the reason."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#raft-peer-certificates"
+
       # Provider boot/runtime canary (local always ok; awskms wrap/unwrap).
       - alert: SandboxdSecretProviderCanaryFailing
         expr: aerolvm_secret_provider_canary_ok == 0

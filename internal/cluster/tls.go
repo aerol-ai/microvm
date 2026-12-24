@@ -120,18 +120,24 @@ type ClusterTLS struct {
 // SelfRole is the role this node's own certificate names
 // (ExtractPeerRole), "" when it names none or cannot be read.
 func (t *ClusterTLS) SelfRole() string {
+	return ExtractPeerRole(t.selfLeaf())
+}
+
+// selfLeaf is this node's own certificate as the next handshake shows it;
+// nil when it cannot be read.
+func (t *ClusterTLS) selfLeaf() *x509.Certificate {
 	if t == nil {
-		return ""
+		return nil
 	}
 	cert, err := t.certificateForHandshake()
 	if err != nil {
-		return ""
+		return nil
 	}
 	leaf, err := leafCertificate(cert)
 	if err != nil {
-		return ""
+		return nil
 	}
-	return ExtractPeerRole(leaf)
+	return leaf
 }
 
 // NodeID returns the node-bound identity extracted from the local node cert.
