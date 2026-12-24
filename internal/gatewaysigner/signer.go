@@ -55,11 +55,12 @@ import (
 // generation, as long as that generation is the lost Secret's or later.
 // It can be lower only when every gateway restarted while the cell's
 // copy was behind the lost Secret (a cut link, then a wipe); the restart
-// can then make an id again with a new key. A worker that holds the old
-// key refuses the new one at the same generation (a "conflict" refusal,
-// SandboxdGatewayKeysRefused) and takes it at a higher one, so tokens of
-// the old key stop, as after any wipe. Both keys are gateway keys the
-// data ring signed: this costs tokens, never trust.
+// can then make an id again with a new key. Workers that stayed up hold
+// the lost, higher generation and ignore the new sets until a later
+// rotation passes it, so until then tokens of the new keys fail on them
+// too; at a generation they hold, a reused id with a new key is refused
+// as a conflict (SandboxdGatewayKeysRefused). Both keys are gateway keys
+// the data ring signed: this costs tokens, never trust (#2033).
 
 // FreshFor is how long a gateway signs with a state after its last good
 // read of the Secret, while reads fail: a short API-server outage does not
