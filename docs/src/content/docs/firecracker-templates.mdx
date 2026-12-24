@@ -270,6 +270,8 @@ Templates built by an older release are different: their sandboxes can write onl
 
 The server counts these templates in its `aerolvm_firecracker_templates_needing_recreate` metric, and logs a warning for each one at start and when you list templates. It never rebuilds one by itself.
 
+After an upgrade, the server may save some templates again, one at a time. A template it is saving again is left out of the count until that save ends, because the new save can fix it. If one save runs longer than the template build timeout (`SB_FIRECRACKER_TEMPLATE_BUILD_TIMEOUT`, 45 minutes by default), the server logs a warning that names that template, and its `aerolvm_firecracker_template_resaves_stuck` metric goes to 1. The templates waiting behind that save are then counted. The metric goes back to 0 when the save ends.
+
 Two things do not work yet for a sandbox made from a template with the writable disk, with or without `containerCommand`: saving it as a snapshot with `createSnapshot`, and setting `overlay_size_gb` on the create. Both are refused with a plain error. See [How a template sandbox writes to its disk](/firecracker-hydration/#how-a-template-sandbox-writes-to-its-disk) for how it works.
 
 ## List your templates

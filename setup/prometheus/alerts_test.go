@@ -156,7 +156,7 @@ func TestClusterJoinAlertRules(t *testing.T) {
 	if err := yaml.Unmarshal(raw, &rules); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]bool{"SandboxdClusterCertRenewalFailing": false, "SandboxdClusterJoinsFailing": false}
+	want := map[string]bool{"SandboxdClusterCertRenewalFailing": false, "SandboxdClusterJoinsFailing": false, "SandboxdClusterRaftLegacyCertificates": false, "SandboxdClusterRaftPeerRefused": false}
 	metrics := goMetricLiterals(t, root)
 	metric := regexp.MustCompile(`aerolvm_[a-z0-9_]+`)
 	for _, g := range rules.Groups {

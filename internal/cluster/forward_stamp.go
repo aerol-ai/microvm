@@ -159,7 +159,7 @@ func PATOriginFromContext(ctx context.Context) string {
 // StampForward marks out, an outbound request that carries a user's request
 // to a peer, as a forward, and copies what the peer needs to treat it as the
 // same call. Every path that forwards a user's request calls it: the
-// reverse-proxy Director behind ForwardHTTP (clusterroute, clustercreate,
+// reverse proxy behind ForwardHTTP (its Rewrite; clusterroute, clustercreate,
 // the runloop forwardToNode, js-bundle and template routing) and every
 // fan-out client that builds a fresh request (the clusterlist merge, image
 // build routing, template item routing, the per-worker catalogue lists). A
@@ -268,8 +268,8 @@ func StampForward(out *http.Request, access controlplane.Access) {
 	auditlog.MarkForwarded(out.Context())
 }
 
-// stampForwardFromContext is StampForward for the reverse-proxy Director,
-// which has only the outbound request; its context is the inbound one.
+// stampForwardFromContext is StampForward for the reverse proxy's Rewrite,
+// given the outbound request; its context is the inbound one.
 func stampForwardFromContext(out *http.Request) {
 	access, _ := controlplane.AccessFromContext(out.Context())
 	StampForward(out, access)

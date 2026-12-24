@@ -354,6 +354,18 @@ wrk-2        worker   Ready,SchedulingDisabled   v0.7.0    9
 
 `drain` waits 10 minutes by default and leaves the node cordoned either way. `--migrate` moves its WASM sandboxes to another worker first. `--evacuate` moves each `failover.policy="recreate"` sandbox to another worker, in another zone when one has room: the new copy's image is pulled first, then the old copy stops and the new one starts with the same ID and link, so the downtime is a stop plus a start. The owners of its other sandboxes get a notice in each sandbox's audit log. `delete node` works for every role. A deleted node is refused by every other node until it joins again with a new token, so run `sudo sandboxd reset --yes` on that machine before you reuse it. Deleting a node that still owns sandboxes needs `--force`. Each of these is safe to run again.
 
+### When many nodes die at once
+
+If more than a share of the workers die at once, or the cluster cannot prove that a node died, the leader holds its sandboxes where they are. It does not move them. A cut network link looks like a dead fleet, and a sandbox must never run on two nodes at once. See [Durability](/durability/#when-many-nodes-die-at-once).
+
+| To do this | Run |
+|---|---|
+| See whether the brake holds, and which nodes it holds | `aerolvm brake` |
+| Move a node that is gone for good | `aerolvm delete node <id> --force` |
+| Let the moves of the nodes held now go ahead, for one window | `aerolvm brake release --reason "zone eu-1a is gone"` |
+
+Deleting a node is the best proof that it is gone: its sandboxes move at the next check. `release` frees the nodes held at that moment, by ID; a node cut off after it is held again, and so is a released node that is heard again and then cut off again. It needs an admin who is a named person (an API token or single sign-on, not the shared operator token) and a reason. Both go in the audit log. After the window (5 minutes by default) the released nodes are held again if they are still dead and not yet moved. A second release of the same nodes inside the window changes nothing.
+
 ### Add a node
 
 ```bash

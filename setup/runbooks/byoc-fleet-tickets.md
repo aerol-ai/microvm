@@ -40,14 +40,24 @@ cell.
 | Routes | Taken from |
 |---|---|
 | Node care: drain, cordon, uncordon, evacuate, upgrade-prepare | A ticket, or the customer's admin |
+| The brake release (`POST /v1/cluster/brake/release`, `cluster-brake.md`) | A ticket for `cluster.brake-release`, or the customer's admin. A ticket names one person at Aerol, who goes in the audit record. |
 | Rollouts (`POST /v1/cluster/upgrade` and its stop, resume, finalize, rollback), release file uploads, leader transfer | A ticket, the cell's PAT (break-glass), a server of the cell, or the cell's Kubernetes operator token. The customer's people and tokens get `403` (`aerol_only`). |
 | Join tokens (`POST /v1/cluster/join-tokens`) | A server join token: a ticket for `cluster.server-join-token`, the cell's PAT, a server of the cell, or the cell's Kubernetes operator token; everyone else gets `403` (`byoc-route-wall.md`). A worker or ingress join token: the customer's admin or the enrollment credential. A ticket that asks for one gets `403` ("a fleet ticket makes a server join token only"). |
-| Every other admin route: node and placement deletes, join token revokes, API tokens, the deny list, signing start and end, single-node upgrades | The customer's admin only. A ticket gets `403` (`wrong_route`). |
+| Taking a node out of the cell: delete (`DELETE /v1/cluster/nodes/{id}`, which also denies it), Raft removal (`DELETE /v1/cluster/members/{id}`), and marking it gone (`POST /v1/cluster/nodes/{id}/gone`) | For one of the cell's servers: a ticket for `server.delete`, `server.remove` or `server.gone` that names that server, the cell's PAT, a server of the cell, or the cell's Kubernetes operator token. The customer's people and tokens get `403` (`server_node`). For a gateway, a worker, or a node the cell does not know: the customer's admin (and the enrollment credential for delete and gone), as before. A ticket for one gets `403` (`not_server`). |
+| Every other admin route: placement deletes, `storage-retired`, join token revokes, API tokens, signing start and end, single-node upgrades | The customer's admin only. A ticket gets `403` (`wrong_route`). |
 
 The Kubernetes operator token is a per-cell credential in Aerol's own
 cluster: only the PAT or the operator can make one, it works only on
 servers, and it lives next to the servers. It is not a fleet manager
 token. Refusing it would stop `driver=operator` rollouts.
+
+Which node is a server is the leader's call, from the cell's own records:
+the Raft configuration and each node's admitted role, read after a Raft
+barrier (`cluster.ServerNodeAtLeader`). Gossip, and anything the caller
+sends, does not count. A server that is not the leader sends the
+customer's call to the leader with the caller's own credential, and the
+leader decides, counts and records it once. A ticket on these routes is
+checked at the leader the same way.
 
 ## Change the region key (no outage)
 
@@ -86,6 +96,8 @@ with the reason as `key2`.
 | `no_leader` | 503 | The cell has no leader right now. | Wait for the election (`Retry-After: 1`). The ticket was not spent: send it again. |
 | `not_leader` | 503 | A server forwarded the call, and the leader moved on the way. | Send the same ticket again. A steady rise means leadership is flapping: check the servers. |
 | `new_leader` | 503 | The leader is new (an election or a restart), and the ticket was signed before its term fence. | Wait `Retry-After`, sign a new ticket, send it. The old ticket never becomes good. A rise outside elections means the fleet manager's clock is behind: check NTP. |
+| `not_server` | 403 | A `server.delete`, `server.remove` or `server.gone` ticket for a node that is not one of the cell's servers. | Gateways and workers are the customer's: ask them. A rise means the fleet manager has a wrong node list. |
+| `role_unavailable` | 503 | The leader could not read whether the node is a server (its Raft barrier did not finish). | Send the same ticket again after `Retry-After`; it was not spent. A steady rise means the leader is overloaded or stuck: check the servers. |
 
 A follower that cannot reach the leader answers `503` with "the cell's
 leader cannot be reached from this server"; the ticket was not spent. A
@@ -94,7 +106,11 @@ leader may have run the call. Read the cell's state before a new ticket
 for the same step.
 
 The customer's tokens refused on Aerol's routes count as
-`{key="token", key2="aerol_only"}` (or the kind of the credential).
+`{key="token", key2="aerol_only"}` (or the kind of the credential). On
+the routes that take a node out of the cell, a customer's call that names
+a server counts as `key2="server_node"`; when the leader cannot decide it
+is `503` with `Retry-After: 1` and counts as `no_leader`, `not_leader` or
+`role_unavailable`. Nothing ran: send it again.
 
 ## Replays and the leader
 
@@ -107,12 +123,24 @@ is refused (`replay`).
 
 The leader keeps that record in memory, so a new leader, or the same
 server after a restart, does not know what was taken before. The term
-fence covers this. A leader takes only tickets signed at least 62 seconds
-after it began to lead: 60 seconds for a fleet manager clock that runs
-ahead, plus 2 seconds of slack. A ticket the old leader took was signed
-before that, so it cannot run again. A leader that lost its place stops
-leading within half a second (Raft's leader lease), so it cannot take a
-new ticket either.
+fence covers this. A leader takes only tickets signed at least 72 seconds
+after it began to lead: 60 seconds, because the old leader took tickets
+signed up to a minute past its own clock, plus 12 seconds of slack. A
+ticket the old leader took was signed before that, so it cannot run
+again. A leader that lost its place stops leading within half a second
+(Raft's leader lease), so it cannot take a new ticket either.
+
+This holds while the cell's servers' clocks are within 10 seconds of
+each other: an old leader whose clock runs more than that ahead of the
+new leader's could have taken a ticket the new leader would take too.
+The fleet manager's clock does not matter here. With NTP on, servers
+are far under a second apart; 10 seconds also covers a server that
+lost its time source for a while, or that boots with its clock a few
+seconds off. Keep NTP on, and after a server's clock has been far off
+(more than 10 seconds), treat tickets taken around an election as
+possibly run twice: read the cell's state. The `SandboxdServerClockOffset`
+alert tells you when a server's clock is more than 5 seconds off; see
+[Server clock far off](#server-clock-far-off-sandboxdserverclockoffset).
 
 Why a second run matters: running a ticket call twice is not harmless.
 The routes come in pairs that undo each other. An old uncordon copy, run
@@ -120,18 +148,35 @@ after a later cordon, undoes the cordon, and an old resume undoes a later
 stop. Without the fence, one leader-transfer copy could move the leader
 from server to server, because each new leader's record starts empty.
 
-The cost: for about a minute after each election (up to 67 seconds after
-a restart), every ticket gets `503` (`new_leader`) with `Retry-After`. The
-fleet manager waits, signs a new ticket, and sends it. A ticket signed
-before the fence never becomes good. The fence assumes the fleet
-manager's clock and the cell's clocks are within a minute of each other,
-which the ticket's time check needs too. Keep NTP on.
+The cost: for about 72 seconds after each election (up to 77 seconds
+after a restart), every ticket gets `503` (`new_leader`) with
+`Retry-After`. The fleet manager waits, signs a new ticket, and sends
+it. `Retry-After` is enough: a ticket signed after waiting that long is
+past the fence. A ticket signed before the fence never becomes good.
+The ticket's time check needs the fleet manager's clock within a minute
+of the cell's. Keep NTP on.
 
 Why not record ticket ids in Raft: every ticket call would wait for a Raft
 write before it runs; the state machine and its snapshots would carry a
 table of short-lived ids with its own expiry sweep; and a new Raft command
 is a change that every server's log replay must understand forever. The
 fence needs no new state, and elections are rare.
+
+## Server clock far off (SandboxdServerClockOffset)
+
+The alert reads node_exporter's `node_timex_offset_seconds`, so run
+node_exporter on the cell's servers (its timex collector is on by
+default). It fires when a host's clock has been more than 5 seconds off
+for 2 minutes. 5 seconds leaves time to fix the clock before the 10
+second limit above.
+
+1. Fix the time source on that host. Check that NTP (chrony or
+   systemd-timesyncd) runs and reaches its servers. Wait until the
+   offset is back under a second.
+2. If the offset passed 10 seconds while that host was a server, read
+   the cell's state for every ticket call taken around a leader election
+   in that time (see [Replays and the leader](#replays-and-the-leader)).
+   One of them may have run twice.
 
 ## Audit
 
@@ -144,6 +189,15 @@ denied record that names the ticket. Both are written even with
 their own calls, and these records are the customer's account of what
 Aerol did. The customer's own calls, and a ticket that is no good (an
 `auth_denied` record), follow the setting as before.
+
+A refused ticket writes one denied record per server for each reason,
+however often it is sent: the first refusal says what every later copy
+would, and `aerolvm_auth_failures_total` still counts each one. So one
+ticket, even a spent one, cannot fill the audit log in its five minutes.
+Each server holds this list until the ticket expires, up to 100,000
+tickets; past that it records no new refusal and logs "fleet ticket
+refusals not recorded". Only Aerol's key makes tickets, so that log line
+means a flood from Aerol's side: raise it.
 
 One case writes no record for anyone: the cluster's audit gate is closed
 while a live member runs a build too old to read caller records. The

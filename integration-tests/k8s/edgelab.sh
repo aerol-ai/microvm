@@ -30,9 +30,11 @@
 #             cert-manager checks DNS-01 through edge-dns only; then the
 #             chart again (helm upgrade --reuse-values) with edge.acmeDNS
 #             (Pebble as the ACME server, its CA as edge.acmeDNS.caBundle),
-#             edge.dnsCheck.nameservers = edge-dns, and the gateways'
+#             edge.dnsCheck.nameservers = edge-dns, the gateways'
 #             Service a LoadBalancer whose address the kit sets to the
-#             Service's own (kind has no load balancer).
+#             Service's own (kind has no load balancer), and
+#             worker.diskFloorRatio 0 (each older worker is decommissioned
+#             so a new one runs with it).
 #   run       account: the operator wrote the account Secret from the login.
 #             issued: cert-manager got <domain> and *.<domain> from Pebble.
 #             served: each gateway serves it, and its
@@ -143,6 +145,27 @@ wait_for() {
 }
 svc_ip() { kc -n "$1" get svc "$2" -o jsonpath='{.spec.clusterIP}'; }
 worker_ns() { kc get pods -A -l app.kubernetes.io/component=worker -o jsonpath='{.items[0].metadata.namespace}'; }
+# worker_pods: "<name> <disk floor> <agent ready>" per worker pod, the
+# floor as its agent got it (SB_DISK_FLOOR_RATIO).
+worker_pods() {
+  kc get pods -A -l app.kubernetes.io/component=worker -o jsonpath='{range .items[*]}{.metadata.name} {.spec.containers[?(@.name=="agent")].env[?(@.name=="SB_DISK_FLOOR_RATIO")].value} {.status.containerStatuses[?(@.name=="agent")].ready}{"\n"}{end}'
+}
+# workers_floor0 <count>: decommissions each worker whose floor is not 0
+# (its AerolNode has the pod's name), so the operator replaces it; true
+# once none is left and <count> workers with floor 0 are Ready.
+workers_floor0() {
+  local name floor ready stale=0 n=0
+  while read -r name floor ready; do
+    [[ -n "$name" ]] || continue
+    if [[ "$floor" != 0 ]]; then
+      stale=$((stale + 1))
+      kc -n "$ns" annotate aerolnode "$name" aerolvm.io/decommission=true --overwrite >/dev/null 2>&1 || true
+    elif [[ "$ready" == true ]]; then
+      n=$((n + 1))
+    fi
+  done < <(worker_pods)
+  ((stale == 0 && n >= $1))
+}
 # not_after <pem file>: the certificate's expiry, in Unix seconds.
 not_after() {
   local d
@@ -384,10 +407,23 @@ print(json.dumps({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "ed
     kc -n "$lab" get secret edgelab-ca -o jsonpath='{.data.ca\.crt}' | base64 -d | sed 's/^/      /'
     printf '  dnsCheck:\n    nameservers: ["%s"]\n' "$edge_dns"
     printf 'cluster:\n  gateways:\n    service:\n      type: LoadBalancer\n'
+    # Every kind node's sandbox volume is the one Docker disk this
+    # machine's other clusters and images fill too: with the default 20%
+    # floor, verify's probe sandbox fails "at capacity" on a laptop with
+    # little of it free. The floor guards a worker's own disk, which this
+    # lab does not test.
+    printf 'worker:\n  diskFloorRatio: "0"\n'
   } > "$sd/values-edgelab.yaml"
   "$HELM" --kube-context "$ctx" upgrade "$release" "$ROOT/charts/aerolvm" -n "$ns" --reuse-values \
     -f "$sd/values-edgelab.yaml" --wait=false >/dev/null
   wait_for 180 gateway_is_lb || { say "FAIL setup: the operator did not make $cluster-gateway a LoadBalancer"; exit 1; }
+  # A worker reads the floor when its pod is made, and the operator makes
+  # a new worker pod only for a version change or a decommission: the
+  # workers k8s-dev.sh made keep 20% until they are replaced.
+  local workers
+  workers="$(worker_pods | wc -l | tr -d ' ')"
+  wait_for 900 workers_floor0 "$workers" ||
+    { say "FAIL setup: $workers workers with disk floor 0 not Ready in 15 min"; exit 1; }
   # kind has no load balancer: the Service's own address stands in for it.
   local gw_ip
   gw_ip="$(svc_ip "$ns" "$cluster-gateway")"
