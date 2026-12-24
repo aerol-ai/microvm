@@ -422,6 +422,9 @@ spec:
         annotations:
           {{- toYaml . | nindent 10 }}
         {{- end }}
+      {{- with .Values.cluster.orchestrator.controlOnly.upgradeFromMin }}
+      upgradeFromMin: {{ . | quote }}
+      {{- end }}
   {{- end }}
   {{- if .Values.edge.enabled }}
   edge:
