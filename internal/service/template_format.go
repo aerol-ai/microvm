@@ -91,6 +91,22 @@ func (s *Service) claimTemplateResave(templateID string) bool {
 	return !held
 }
 
+// templateResavesPending lists the templates whose snapshot a re-save is
+// queued for or saving now. A template held off after a failed save is not
+// pending: its snapshot stays as it is.
+func (s *Service) templateResavesPending() map[string]bool {
+	s.templateResaveMu.Lock()
+	defer s.templateResaveMu.Unlock()
+	pending := make(map[string]bool, len(s.templateResaveQueue)+1)
+	for _, id := range s.templateResaveQueue {
+		pending[id] = true
+	}
+	if s.templateResaveSaving != "" {
+		pending[s.templateResaveSaving] = true
+	}
+	return pending
+}
+
 // releaseTemplateResave lets go of the flag: at once when the save worked
 // or was no longer needed, else after templateResaveRetryAfter.
 func (s *Service) releaseTemplateResave(templateID string, err error) {
@@ -141,18 +157,26 @@ func (s *Service) queueTemplateResave(templateID string) {
 // drainTemplateResaves is the queue's worker. It ends when the queue is
 // empty, under the same lock queueTemplateResave takes, so a template
 // queued as it ends starts the next worker.
+//
+// When the queue is empty it counts the templates that need creating again
+// (#1792) once more. That count left out the templates queued here, as a
+// re-save can give a template a writable-root snapshot and so settle it
+// (FlagTemplatesNeedingRecreate); now their new snapshots are known.
 func (s *Service) drainTemplateResaves() {
 	defer s.templateRebuildWG.Done()
 	for {
 		s.templateResaveMu.Lock()
 		if len(s.templateResaveQueue) == 0 {
 			s.templateResaveQueue = nil
+			s.templateResaveSaving = ""
 			s.templateResaveRunning = false
 			s.templateResaveMu.Unlock()
+			s.flagTemplatesNeedingRecreateFromStore(context.Background(), "after saving template snapshots again")
 			return
 		}
 		templateID := s.templateResaveQueue[0]
 		s.templateResaveQueue = s.templateResaveQueue[1:]
+		s.templateResaveSaving = templateID
 		s.templateResaveMu.Unlock()
 
 		err := s.withTemplateSnapshotLock(templateID, s.templateSaveTimeout(), func(ctx context.Context) error {

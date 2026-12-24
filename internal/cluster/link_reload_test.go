@@ -22,7 +22,12 @@ func TestLinkClientSetEndpoints(t *testing.T) {
 	srv1, addr1 := startLinkServer(t, tlsByID["orch-1"], LinkServerConfig{})
 	srv2, addr2 := startLinkServer(t, tlsByID["orch-2"], LinkServerConfig{})
 	cli := startLinkClient(t, tlsByID["gw-1"], LinkClientConfig{Endpoints: []string{addr1}})
-	linkWait(t, "linked to orch-1", func() bool { return srv1.IsLinked("gw-1") })
+	// Each end registers the session after its own handshake, so the
+	// server can list it before the client does; kept is the client's.
+	linkWait(t, "linked to orch-1", func() bool {
+		_, ok := cli.reg.get("orch-1")
+		return ok && srv1.IsLinked("gw-1")
+	})
 	kept, _ := cli.reg.get("orch-1")
 
 	if added, removed := cli.SetEndpoints([]string{addr1, addr2}); added != 1 || removed != 0 {

@@ -363,12 +363,14 @@ type Service struct {
 	// templateFormats is the Firecracker driver's snapshot-format seam, and
 	// templateResaves holds a flag per template whose snapshot a re-save
 	// is queued for or running (template_format.go). templateResaveMu
-	// guards the queue of those re-saves and whether its one worker runs
+	// guards the queue of those re-saves, the one its worker is saving
+	// (templateResaveSaving) and whether the worker runs
 	// (queueTemplateResave).
 	templateFormats       TemplateSnapshotFormats
 	templateResaves       sync.Map
 	templateResaveMu      sync.Mutex
 	templateResaveQueue   []string
+	templateResaveSaving  string
 	templateResaveRunning bool
 	// templateRecreateWarned holds the id of each template this process has
 	// already warned needs creating again (template_recreate.go): one
