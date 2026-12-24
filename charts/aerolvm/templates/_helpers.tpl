@@ -566,3 +566,15 @@ word. */}}
 {{- end }}
 {{- end }}
 {{- end -}}
+
+{{- /* "true" for a remote cell's install (cluster.orchestrator.remote):
+its gateways and workers, with the orchestrator elsewhere. */ -}}
+{{- define "aerolvm.remoteCell" -}}
+{{- if and (eq .Values.mode "cluster") (ne ((.Values.cluster.orchestrator.remote | default dict).apiURL | default "") "") }}true{{ end }}
+{{- end -}}
+
+{{- /* The Secret a remote cell's gateways keep their token signing state
+in (gateway-signer.yaml). */ -}}
+{{- define "aerolvm.gatewaySignerSecret" -}}
+{{ .Values.cluster.name }}-gateway-signer
+{{- end -}}

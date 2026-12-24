@@ -348,14 +348,22 @@ func (c *Cipher) Encrypt(plain []byte) ([]byte, error) {
 }
 
 func (c *Cipher) EncryptWithAAD(plain []byte, aad []byte) ([]byte, error) {
+	sealed, _, err := c.SealWithKeyID(plain, aad)
+	return sealed, err
+}
+
+// SealWithKeyID is EncryptWithAAD that also says which ring key sealed the
+// blob. A caller cannot learn it from CurrentKeyID before or after the
+// seal: a promote may come between.
+func (c *Cipher) SealWithKeyID(plain []byte, aad []byte) ([]byte, uint32, error) {
 	r, err := c.activeRing()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	gcm := r.keys[r.current]
 	nonce := make([]byte, gcm.NonceSize())
 	if _, err := io.ReadFull(randReader, nonce); err != nil {
-		return nil, fmt.Errorf("nonce: %w", err)
+		return nil, 0, fmt.Errorf("nonce: %w", err)
 	}
 	var out []byte
 	if r.current != 0 {
@@ -364,7 +372,7 @@ func (c *Cipher) EncryptWithAAD(plain []byte, aad []byte) ([]byte, error) {
 		binary.BigEndian.PutUint32(out[1:keyIDHeaderLen], r.current)
 	}
 	out = append(out, nonce...)
-	return gcm.Seal(out, nonce, plain, aad), nil
+	return gcm.Seal(out, nonce, plain, aad), r.current, nil
 }
 
 // Decrypt opens a sealed blob produced by Encrypt. Tampering, truncation, or

@@ -34,12 +34,12 @@ func TestEvidencePackListsVerifyRules(t *testing.T) {
 }
 
 // Every check verify reports on a full cluster-mode install, default or pod
-// mode or with the edge on its own load balancer, is a rule in the
-// registry, and every rule is reported by one of the three: the registry is
-// the whole list.
+// mode, with the edge on its own load balancer, or a remote cell's, is a
+// rule in the registry, and every rule is reported by one of the four: the
+// registry is the whole list.
 func TestVerifyReportsEveryRule(t *testing.T) {
 	seen := map[string]bool{}
-	for _, f := range []*fakeK8s{clusterK8s(), podModeClusterK8s(), edgeClusterK8s(t)} {
+	for _, f := range []*fakeK8s{clusterK8s(), podModeClusterK8s(), edgeClusterK8s(t), remoteCellK8s()} {
 		for _, c := range k8sVerify(context.Background(), f.env(), k8sClusterOpts) {
 			name := c.Name
 			for _, rt := range k8sClusterOpts.probeRuntimes {

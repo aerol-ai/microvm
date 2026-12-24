@@ -215,7 +215,7 @@ Karpenter sets both by default. EKS managed node groups with a custom launch tem
 - **An audit witness** (`audit.witness`): an S3 bucket with Object Lock, where each node writes the head of its audit chain. Make the bucket and the node role as [Turn it on](/enterprise/enterprise-mode/#turn-it-on) shows.
 - **An audit export** that leaves the node (`audit.export`): a second S3 bucket, or your collector over https.
 
-Each node signs in to S3 through IRSA: a service account the chart makes (`audit.credentials.serviceAccount`, with your role in its annotations), whose role reaches only the AerolVM server container of each pod. That account has no Kubernetes rights. With `cluster.agentSandboxAPI`, the gateways run as `<cluster>-gateway` instead, which has that API's two rights and gets the same annotations, so the role must trust it too. Keys in a Secret work as well. EKS Pod Identity does not: the workers' egress policy keeps them off its agent's link-local address. With `networkPolicy.enabled`, a private S3 address, such as an interface VPC endpoint, also goes in `networkPolicy.extraEgressCIDRs`.
+Each node signs in to S3 through IRSA: a service account the chart makes (`audit.credentials.serviceAccount`, with your role in its annotations), whose role reaches only the AerolVM server container of each pod. That account has no Kubernetes rights. With `cluster.agentSandboxAPI`, or in a remote cell (`cluster.orchestrator.remote`), the gateways run as `<cluster>-gateway` instead, which gets the same annotations, so the role must trust it too. Keys in a Secret work as well. EKS Pod Identity does not: the workers' egress policy keeps them off its agent's link-local address. With `networkPolicy.enabled`, a private S3 address, such as an interface VPC endpoint, also goes in `networkPolicy.extraEgressCIDRs`.
 
 ```yaml title="values.yaml"
 identity:
@@ -288,7 +288,8 @@ aerolvm k8s verify --namespace aerolvm
 It exits 1 if any rule fails:
 
 - every image is signed by the AerolVM release workflow (needs `cosign` v3+);
-- no pod mounts a folder from the node (except a split `agent`'s read-only `/sys/fs/cgroup`), holds a Kubernetes API credential (except the operator), or holds a DNS provider token;
+- no pod mounts a folder from the node (except a split `agent`'s read-only `/sys/fs/cgroup`), or holds a DNS provider token;
+- only the operator holds a Kubernetes API credential, with two checked cases: in pod mode, a worker's rights stop at pods in the sandbox namespace, and a remote cell's gateways hold one in `agent` only, which may only read and update their signing Secret;
 - only the worker pods' `runtime` and `agent` containers are privileged;
 - the worker namespace is labelled `privileged`, and the release namespace enforces `restricted` (cluster mode);
 - NetworkPolicies limit the workers' egress, and who reaches the workers and servers;
