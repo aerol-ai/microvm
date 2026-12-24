@@ -63,8 +63,10 @@ func (p *KMSProvider) Put(ctx context.Context, sandboxID string, s Secrets, reci
 	}
 	binding := SealBinding{SandboxID: sandboxID, IncarnationID: incarnationID, Ref: ref, Version: version, Generation: gen}
 	encCtx := EncryptionContextForBinding(binding)
-	sealed, err := SealRawEnvelopeWrappedBound(plain, recipients, binding, func(dek []byte) ([]byte, error) {
-		return p.wrapper.Wrap(ctx, dek, encCtx)
+	// The name of the key comes back in the same Encrypt answer: no call
+	// is added to the create path.
+	sealed, err := sealRawEnvelopeNamed(plain, recipients, binding, func(dek []byte) ([]byte, string, error) {
+		return wrapNamed(ctx, p.wrapper, dek, encCtx)
 	})
 	if err != nil {
 		return Handle{}, mapProviderWrapError(err)

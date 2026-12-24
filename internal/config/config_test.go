@@ -1223,6 +1223,21 @@ func TestClusterCredentialKeyValidation(t *testing.T) {
 		}
 	})
 
+	// #1994: the keys a node opens with while a cell moves to another AWS
+	// KMS key, by key id or key ARN.
+	t.Run("secret_provider_awskms_decrypt_keys", func(t *testing.T) {
+		dir := t.TempDir()
+		setClusterDefaults(t, filepath.Join(dir, "cred.key"))
+		t.Setenv("SB_CREDENTIAL_ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+		t.Setenv("SB_SECRET_PROVIDER", "awskms")
+		t.Setenv("SB_SECRET_AWS_KMS_KEY_ID", "alias/aerolvm")
+		t.Setenv("SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS", "key-a, ,arn:aws:kms:test-region:test-account:key/key-b")
+		cfg, err := Load()
+		if err != nil || strings.Join(cfg.SecretAWSkmsDecryptKeyIDs, ",") != "key-a,arn:aws:kms:test-region:test-account:key/key-b" {
+			t.Fatalf("decrypt keys = %q %v", cfg.SecretAWSkmsDecryptKeyIDs, err)
+		}
+	})
+
 	t.Run("secret_provider_awskms_requires_key", func(t *testing.T) {
 		dir := t.TempDir()
 		setClusterDefaults(t, filepath.Join(dir, "cred.key"))
