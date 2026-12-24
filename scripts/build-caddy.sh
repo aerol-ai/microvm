@@ -3,9 +3,10 @@
 # scripts/install.sh pins, AerolVM's own plugin (caddymod/) from this
 # checkout, and the patches in caddymod/patches/ on the Caddy and certmagic
 # sources. Every place that builds Caddy runs this script (release.yml, the
-# integration harness, the kind and EKS edge images, the e2e tests), so they
-# all build the same Caddy. integration-tests/safety/caddy_version_test.go
-# checks that nothing else builds Caddy.
+# integration harness, the kind and EKS edge images, the e2e tests, a source
+# install with scripts/install.sh --build-from-source), so they all build the
+# same Caddy. integration-tests/safety/caddy_version_test.go checks that
+# nothing else builds Caddy.
 #
 # Why the patches: caddymod/patches/README.md. In short: without them, some
 # minutes to an hour after Caddy refuses a certificate reload, every TLS
@@ -59,6 +60,50 @@ log() { echo "build-caddy: $*" >&2; }
 # pin NAME prints scripts/install.sh's NAME="value".
 pin() { sed -n "s/^$1=\"\(.*\)\"$/\1/p" "$root/scripts/install.sh"; }
 
+# extra_requires prints scripts/install.sh's CADDY_EXTRA_REQUIRE entries, one
+# per line, after checking them. Each is <module>@<version>: a minimum
+# version for a module that only a plugin uses, so an advisory in it can be
+# fixed before the plugin releases a version that requires the fix. go mod
+# tidy keeps such a requirement in the build's own go.mod (its packages are
+# in the build); it would drop it from caddymod/go.mod, which does not import
+# the plugins. The arguments are the pinned plugin modules.
+extra_requires() {
+	local entries=() entry mod seen=" "
+	grep -q '^CADDY_EXTRA_REQUIRE="' "$root/scripts/install.sh" || die "scripts/install.sh has no CADDY_EXTRA_REQUIRE line"
+	# read -a splits on spaces without expanding a * in the line.
+	read -r -a entries <<<"$(pin CADDY_EXTRA_REQUIRE)"
+	for entry in ${entries[@]+"${entries[@]}"}; do
+		[[ "$entry" =~ ^[A-Za-z0-9][-A-Za-z0-9._~/]*@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+incompatible)?$ ]] ||
+			die "CADDY_EXTRA_REQUIRE: $entry is not <module>@<version>"
+		mod="${entry%@*}"
+		[[ "$seen" != *" $mod "* ]] || die "CADDY_EXTRA_REQUIRE names $mod twice"
+		seen+="$mod "
+		if [[ "$mod" == "$caddy_module" || "$mod" == "$plugin" ]] || printf '%s\n' "$@" | grep -qxF "$mod" ||
+			manifest_modules | awk '{print $1}' | grep -qxF "$mod"; then
+			die "CADDY_EXTRA_REQUIRE: $mod has its own pin (CADDY_BUILD_VERSION, a CADDY_*_MODULE plugin pin or caddymod/patches/manifest.txt); move that pin instead"
+		fi
+		printf '%s\n' "$entry"
+	done
+}
+
+# check_extra_requires BINARY ENTRY... fails unless BINARY uses every module
+# an entry names: an entry for a module the build no longer uses does
+# nothing, so it must go. The go command never selects a lower version than
+# a requirement; a higher one means a plugin now requires it, and the entry
+# can go too.
+check_extra_requires() {
+	local bin="$1" info entry mod want got
+	shift
+	(($#)) || return 0
+	info="$(host_go version -m "$bin")" || die "go version -m $bin failed"
+	for entry in "$@"; do
+		mod="${entry%@*}" want="${entry##*@}"
+		got="$(printf '%s\n' "$info" | awk -v mod="$mod" '$1 == "dep" && $2 == mod {print $3}')"
+		[[ -n "$got" ]] || die "CADDY_EXTRA_REQUIRE names $mod, but $bin does not use it: drop the entry from scripts/install.sh"
+		[[ "$got" == "$want" ]] || log "the build selected $mod $got, above CADDY_EXTRA_REQUIRE's $want: a plugin now requires it, so the entry can go"
+	done
+}
+
 sha256() {
 	if command -v sha256sum >/dev/null 2>&1; then
 		sha256sum "$1" | awk '{print $1}'
@@ -88,9 +133,16 @@ manifest_modules() { manifest_lines | awk '!seen[$1]++ {print $1, $2, $6, $7}'; 
 work=""
 go_settings=()
 cleanup() {
-	# The private module cache is made writable (-modcacherw), so this can
-	# remove it.
-	[[ -z "$work" ]] || rm -rf "$work"
+	# The script's own exit code, whatever the cleanup does.
+	local rc=$?
+	if [[ -n "$work" ]]; then
+		# -modcacherw keeps the private module cache writable, but not a Go
+		# toolchain that a GOTOOLCHAIN switch downloaded into it: go makes
+		# those files read-only.
+		chmod -R u+w "$work" 2>/dev/null || true
+		rm -rf "$work" 2>/dev/null || log "could not clean up $work"
+	fi
+	exit "$rc"
 }
 trap cleanup EXIT
 
@@ -250,7 +302,7 @@ check_build_info() {
 }
 
 cmd_build() {
-	local out="" version l4 cloudflare s3 mod ver pver psum build reqs=() reps=()
+	local out="" version l4 cloudflare s3 mod ver pver psum build extra entry reqs=() reps=() extras=()
 	while (($#)); do
 		case "$1" in
 		--output)
@@ -269,6 +321,11 @@ cmd_build() {
 	s3="$(pin CADDY_STORAGE_S3_MODULE)"
 	[[ -n "$version" && -n "$l4" && -n "$cloudflare" && -n "$s3" ]] ||
 		die "scripts/install.sh lacks CADDY_BUILD_VERSION or a CADDY_*_MODULE plugin pin"
+	# An assignment, so a refused entry stops the script (set -e).
+	extra="$(extra_requires "${l4%@*}" "${cloudflare%@*}" "${s3%@*}")"
+	for entry in $extra; do
+		extras+=("$entry")
+	done
 
 	new_work
 	prepare_sources "$work/src"
@@ -286,6 +343,9 @@ cmd_build() {
 	} >"$build/main.go"
 	(cd "$build" && host_build_go mod init caddy) >/dev/null 2>&1 || die "go mod init failed"
 	reqs=(-require="$caddy_module@$version" -require="$l4" -require="$cloudflare" -require="$s3")
+	for entry in ${extras[@]+"${extras[@]}"}; do
+		reqs+=(-require="$entry")
+	done
 	reps=(-replace="$plugin=$root/caddymod")
 	while read -r mod ver pver psum; do
 		reps+=(-replace="$mod=$mod@$pver")
@@ -301,6 +361,7 @@ cmd_build() {
 	(cd "$build" && CGO_ENABLED="${CGO_ENABLED:-0}" build_go build -mod=readonly -trimpath \
 		-ldflags "-w -s" -tags nobadger,nomysql,nopgx -o "$work/caddy" .) || die "go build failed"
 	check_build_info "$work/caddy"
+	check_extra_requires "$work/caddy" ${extras[@]+"${extras[@]}"}
 	# Only a binary that passed the check reaches --output: callers that
 	# skip the build when the file exists must never reuse a bad one.
 	mkdir -p "$(dirname "$out")"
@@ -351,7 +412,7 @@ sources)
 	cmd_sources "$@"
 	;;
 *)
-	sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//' >&2
+	sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//' >&2
 	exit 2
 	;;
 esac

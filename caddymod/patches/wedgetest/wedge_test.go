@@ -11,7 +11,9 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -20,6 +22,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -64,42 +67,50 @@ func TestRefusedCertificateReloadKeepsServing(t *testing.T) {
 	certC := ca.leaf(t, responder.URL, 3)
 	mismatched := keyPair{chainPEM: certA.chainPEM, keyPEM: certC.keyPEM}
 
-	adminAddr, edgeAddr := freeAddr(t), freeAddr(t)
 	logFile := filepath.Join(t.TempDir(), "caddy.log")
 	storage := t.TempDir()
-	config := func(p keyPair, first bool) []byte {
-		tlsApp := map[string]any{
-			"certificates":          map[string]any{"load_pem": []any{map[string]any{"certificate": p.chainPEM, "key": p.keyPEM}}},
-			"disable_storage_clean": true,
-		}
-		if first {
-			// The cache takes its scan intervals from the TLS app that
-			// creates it. The later configs have no automation block, like
-			// the edge's, so a config that fails to load has none either.
-			tlsApp["automation"] = map[string]any{"ocsp_interval": "50ms", "renew_interval": "50ms"}
-		}
+	// The test loads configs with caddy.Load, so Caddy's admin endpoint is
+	// off: one port fewer to find.
+	base := func(apps map[string]any) []byte {
 		raw, err := json.Marshal(map[string]any{
-			"admin":   map[string]any{"listen": adminAddr, "config": map[string]any{"persist": false}},
+			"admin":   map[string]any{"disabled": true, "config": map[string]any{"persist": false}},
 			"logging": map[string]any{"logs": map[string]any{"default": map[string]any{"writer": map[string]any{"output": "file", "filename": logFile}}}},
 			"storage": map[string]any{"module": "file_system", "root": storage},
-			"apps": map[string]any{
-				"tls": tlsApp,
-				"http": map[string]any{"servers": map[string]any{"edge": map[string]any{
-					"listen":                  []string{edgeAddr},
-					"automatic_https":         map[string]any{"disable": true},
-					"tls_connection_policies": []any{map[string]any{}},
-					"routes":                  []any{map[string]any{"handle": []any{map[string]any{"handler": "static_response", "body": "ok"}}}},
-				}}},
-			},
+			"apps":    apps,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return raw
 	}
+	// The cache takes its scan intervals from the TLS app that creates it,
+	// and that app is still provisioning when the first scans run. With no
+	// certificate to scan, they never call into it: Caddy itself reads and
+	// writes that app's fields without a lock then, and -race reports it.
+	// Later apps reach the cache only once started (the Caddy patch).
+	scanConfig := base(map[string]any{"tls": map[string]any{
+		"automation":            map[string]any{"ocsp_interval": "50ms", "renew_interval": "50ms"},
+		"disable_storage_clean": true,
+	}})
+	// The configs that serve have no automation block, like the edge's, so
+	// a config that fails to load has none either.
+	config := func(p keyPair, edgeAddr string) []byte {
+		return base(map[string]any{
+			"tls": map[string]any{
+				"certificates":          map[string]any{"load_pem": []any{map[string]any{"certificate": p.chainPEM, "key": p.keyPEM}}},
+				"disable_storage_clean": true,
+			},
+			"http": map[string]any{"servers": map[string]any{"edge": map[string]any{
+				"listen":                  []string{edgeAddr},
+				"automatic_https":         map[string]any{"disable": true},
+				"tls_connection_policies": []any{map[string]any{}},
+				"routes":                  []any{map[string]any{"handle": []any{map[string]any{"handler": "static_response", "body": "ok"}}}},
+			}}},
+		})
+	}
 
-	if err := caddy.Load(config(certA, true), true); err != nil {
-		t.Fatalf("loading certificate A: %v", err)
+	if err := caddy.Load(scanConfig, true); err != nil {
+		t.Fatalf("loading the scan intervals: %v", err)
 	}
 	// A wedged Caddy cannot stop: Stop would wait for the same lock.
 	wedged := false
@@ -108,10 +119,14 @@ func TestRefusedCertificateReloadKeepsServing(t *testing.T) {
 			_ = caddy.Stop()
 		}
 	})
+	edgeAddr, err := loadOnFreePort(freeAddr, func(addr string) []byte { return config(certA, addr) })
+	if err != nil {
+		t.Fatalf("loading certificate A: %v", err)
+	}
 	wantCert(t, edgeAddr, ca.pool, certA, "before any reload")
 
 	// 2. Refused.
-	if answered, err := reload(config(mismatched, false)); !answered {
+	if answered, err := reload(config(mismatched, edgeAddr)); !answered {
 		wedged = true
 		t.Fatalf("the first refused reload did not answer in %s", reloadWait)
 	} else if err == nil {
@@ -123,7 +138,7 @@ func TestRefusedCertificateReloadKeepsServing(t *testing.T) {
 	scansReachStapling(t, &asked, "after the refused reload", logFile)
 
 	// 4. A second refused reload answers, and handshakes still work.
-	if answered, err := reload(config(mismatched, false)); !answered {
+	if answered, err := reload(config(mismatched, edgeAddr)); !answered {
 		wedged = true
 		_, herr := handshake(edgeAddr, ca.pool)
 		t.Fatalf("the second refused reload did not answer in %s: Caddy is wedged, as in the lab. A handshake then: %v. Logged: %s",
@@ -135,7 +150,7 @@ func TestRefusedCertificateReloadKeepsServing(t *testing.T) {
 	scansReachStapling(t, &asked, "after the second refused reload", logFile)
 
 	// 5. A good reload still works.
-	if answered, err := reload(config(certC, false)); !answered {
+	if answered, err := reload(config(certC, edgeAddr)); !answered {
 		wedged = true
 		t.Fatalf("the good reload did not answer in %s. Logged: %s", reloadWait, maintenancePanics(logFile))
 	} else if err != nil {
@@ -145,6 +160,84 @@ func TestRefusedCertificateReloadKeepsServing(t *testing.T) {
 
 	if p := maintenancePanics(logFile); p != "none" {
 		t.Errorf("certificate maintenance panicked: %s", p)
+	}
+}
+
+// A port another process takes between freeAddr and Caddy's listen must not
+// fail the run: the load tries another port, and only for that error.
+func TestLoadOnFreePort(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	held, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	serve := func(handler string) func(addr string) []byte {
+		return func(addr string) []byte {
+			raw, err := json.Marshal(map[string]any{
+				"admin":   map[string]any{"disabled": true, "config": map[string]any{"persist": false}},
+				"logging": map[string]any{"logs": map[string]any{"default": map[string]any{"writer": map[string]any{"output": "discard"}}}},
+				"apps": map[string]any{"http": map[string]any{"servers": map[string]any{"s": map[string]any{
+					"listen":          []string{addr},
+					"automatic_https": map[string]any{"disable": true},
+					"routes":          []any{map[string]any{"handle": []any{map[string]any{"handler": handler, "body": "ok"}}}},
+				}}}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return raw
+		}
+	}
+	cases := []struct {
+		name      string
+		taken     int // picks that return the held port
+		handler   string
+		wantPicks int
+		wantErr   string // "" = loads and serves
+	}{
+		{name: "a taken port is tried again on a new one", taken: 1, handler: "static_response", wantPicks: 2},
+		{name: "a free port loads at once", handler: "static_response", wantPicks: 1},
+		{name: "only taken ports give up", taken: 100, handler: "static_response", wantPicks: 5, wantErr: "every port was taken"},
+		{name: "another error is not tried again", handler: "no_such_handler", wantPicks: 1, wantErr: "no_such_handler"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(func() { _ = caddy.Stop() })
+			picks := 0
+			pick := func() (string, error) {
+				picks++
+				if picks <= tc.taken {
+					return held.Addr().String(), nil
+				}
+				return freeAddr()
+			}
+			addr, err := loadOnFreePort(pick, serve(tc.handler))
+			if picks != tc.wantPicks {
+				t.Errorf("picked %d ports, want %d", picks, tc.wantPicks)
+			}
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want one saying %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if addr == held.Addr().String() {
+				t.Fatalf("returned the taken port %s", addr)
+			}
+			resp, err := http.Get("http://" + addr + "/")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if body, _ := io.ReadAll(resp.Body); string(body) != "ok" {
+				t.Fatalf("Caddy on %s answered %q", addr, body)
+			}
+		})
 	}
 }
 
@@ -300,12 +393,37 @@ func (a authority) leaf(t *testing.T, ocspURL string, serial int64) keyPair {
 	}
 }
 
-func freeAddr(t *testing.T) string {
-	t.Helper()
+// freeAddr returns a port that was free a moment ago. Another process can
+// take it before Caddy listens on it; loadOnFreePort covers that.
+func freeAddr() (string, error) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatal(err)
+		return "", err
 	}
 	defer l.Close()
-	return l.Addr().String()
+	return l.Addr().String(), nil
+}
+
+// loadOnFreePort loads config(addr) for a port from pick, and tries a new
+// port when the one it got was taken before Caddy could listen on it. Once
+// Caddy listens, its listener pool keeps the port across reloads, so only
+// the first config that listens needs this.
+func loadOnFreePort(pick func() (string, error), config func(addr string) []byte) (string, error) {
+	var err error
+	for range 5 {
+		var addr string
+		if addr, err = pick(); err != nil {
+			return "", err
+		}
+		if err = caddy.Load(config(addr), true); err == nil || !addrInUse(err) {
+			return addr, err
+		}
+	}
+	return "", fmt.Errorf("every port was taken before Caddy listened on it, the last: %w", err)
+}
+
+// addrInUse says whether a load failed because its port was taken. Caddy
+// wraps the listen error with %v, so the text is all that is left of it.
+func addrInUse(err error) bool {
+	return errors.Is(err, syscall.EADDRINUSE) || strings.Contains(err.Error(), "address already in use")
 }

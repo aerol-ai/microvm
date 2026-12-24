@@ -81,7 +81,9 @@ under. `scripts/build-caddy.sh`:
    certmagic v0.25.6 ("What scanners see" has the rule). The patched zip
    must hash to the manifest's `h1:` hash;
 5. builds Caddy with the go command, the way xcaddy does (same main
-   package, same flags), with the plugins `scripts/install.sh` pins,
+   package, same flags), with the plugins `scripts/install.sh` pins, the
+   minimum versions in its `CADDY_EXTRA_REQUIRE` (a module only a plugin
+   uses, raised past an advisory before the plugin requires the fix),
    `caddymod` from the checkout, and each patched module replaced by its
    patched version. The manifest's hashes go into the build's `go.sum`
    before the go command sees it, and the build runs with `-mod=readonly`:
@@ -92,8 +94,9 @@ under. `scripts/build-caddy.sh`:
 6. reads the binary's build info (`go version -m`) and fails unless each
    patched module is the manifest's version, replaced by its patched version
    and hash. A plugin that asked for a newer certmagic would otherwise get
-   the patched older copy without a word. Only then does the binary reach
-   `--output`.
+   the patched older copy without a word. It also fails if a
+   `CADDY_EXTRA_REQUIRE` module is not in the binary: that entry does
+   nothing and must go. Only then does the binary reach `--output`.
 
 ### What scanners see
 
@@ -152,9 +155,10 @@ cache has the old one: the go command refuses a cached module whose hash is
 not the one in `go.sum`.
 
 `integration-tests/safety/caddy_version_test.go` checks that every place
-that builds Caddy calls the script and none runs xcaddy, and that the
-manifest matches the patch files, `CADDY_BUILD_VERSION`, and caddymod's
-`go.mod` and `go.sum`.
+that builds Caddy calls the script, and that none runs xcaddy or builds
+Caddy's own command package (scripts, workflows, Go files, Makefiles and
+Dockerfiles). It also checks that the manifest matches the patch files,
+`CADDY_BUILD_VERSION`, and caddymod's `go.mod` and `go.sum`.
 
 ## Tests
 
@@ -163,8 +167,11 @@ own tests) against the patched modules: caddymod's own `go.mod`, with each
 patched module replaced by its patched version from the local proxy, the
 way the build uses them:
 
-- `wedgetest`: a whole Caddy in process. It serves certificate A, refuses a
-  reload whose key does not match, lets the OCSP scan run every 50ms,
+- `wedgetest`: a whole Caddy in process. A first config with no
+  certificate sets the scans to every 50ms; with nothing to scan, they
+  never reach a config that is still provisioning, which `-race` would
+  report as a data race in Caddy itself. Then Caddy serves certificate A,
+  refuses a reload whose key does not match, lets the OCSP scan run,
   refuses a second time, and then checks that a handshake still gets
   certificate A and that a good reload to certificate C works. The
   certificates' OCSP URL is a local responder, so each scan that gets past
@@ -237,6 +244,9 @@ own edge image, run `scripts/build-caddy.sh build --output <file>` from the
 release's tag. It needs Go (the version in `go.mod`), git, and the Go module
 proxy or your own `GOPROXY` mirror; leave the checksum database on. A plain
 xcaddy build, or a Caddy from Caddy's download service, does not have these
-fixes. `install.sh` falls back to that download service only when neither
-GitHub nor the mirror answers; that Caddy has never carried AerolVM's own
-plugin either.
+fixes, nor AerolVM's own plugin. `install.sh` takes the release's Caddy
+(from GitHub, then the mirror), or with `--build-from-source` runs this
+script on the checkout. If that fails, the install stops. Only with
+`--allow-unpatched-caddy` does it take a Caddy from the download service
+instead, and it warns twice: when it installs it and at the end of the
+install.

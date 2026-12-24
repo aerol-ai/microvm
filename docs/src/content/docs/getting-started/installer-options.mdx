@@ -311,7 +311,7 @@ For each file, the installer tries these places in order and stops at the first 
 |---|---|---|
 | 1 | The file's own home | GitHub for AerolVM releases, Caddy, CNI plugins, BuildKit, `workerd` and Firecracker. |
 | 2 | The mirror | AerolVM releases are under `aerolvm/<tag>/`, with the same file names as on GitHub. Other projects' files are under `deps/<project>/<version>/`. |
-| 3 | The project's own download site | Only where one exists. The custom Caddy build falls back to Caddy's build service. |
+| 3 | The project's own download site | Only where one exists. Not for AerolVM's Caddy: if GitHub and the mirror both fail, the install stops. See `--allow-unpatched-caddy`. |
 
 A place that fails is retried twice, a few seconds apart, and then the installer moves on. So a GitHub outage costs seconds, not minutes. The last place is retried for longer, because there is nothing after it.
 
@@ -346,7 +346,8 @@ In the [cluster setup](/cluster/aws/#firecracker-files-and-the-download-mirror),
 | `--l4-proxy-protocol` | Domain mode only. Passes each caller's real address through Caddy to the server, so audit records and alerts show it instead of `127.0.0.1`. Off by default. |
 | `--lb-health-port <port>` | Domain mode only. For a server behind a load balancer: serves `/health` on this port over plain HTTP for the balancer's health check. It answers `200` only when the whole path a user takes works (Caddy, its port 443 and the AerolVM server), so the balancer stops sending users to this server while any part is down. Open the port to the load balancer only. Off by default. See [Put a load balancer in front](/cluster/aws/#step-6-add-a-load-balancer-for-production). |
 | `--firecracker-binary-path <path>`, `--firecracker-jailer-path <path>`, `--firecracker-kernel-path <path>` | With `--with-firecracker`: where to put `firecracker`, `jailer` and the guest kernel, instead of the default places. The kernel's config goes next to it, as `<path>.config`. The three must differ. Each must be a clean full path: it starts with `/`, has no `.` or `..` part, and uses only letters, digits and `/._+-`. With `--privilege-mode split`, a path under `/var/lib/sandboxd/`, `/run/` or `/etc/sandboxd/` is refused: `sandboxd`'s user owns those folders in split, and root installs these files. The installer saves them for later runs, and writes them to the server's settings as `SB_FIRECRACKER_BINARY`, `SB_JAILER_BINARY` and `SB_FIRECRACKER_KERNEL`. |
-| `--build-from-source` | Build `sandboxd` and `toolboxd` from the current checkout instead of downloading them. |
+| `--build-from-source` | Build `sandboxd`, `toolboxd` and Caddy from the current checkout instead of downloading them. Caddy is built with `scripts/build-caddy.sh`, the way each release builds it. |
+| `--allow-unpatched-caddy` | Only if AerolVM's Caddy cannot be downloaded (or, with `--build-from-source`, built): take a Caddy from Caddy's build service instead of stopping. That Caddy lacks AerolVM's Caddy patches, so after Caddy refuses a certificate reload, every TLS handshake can hang until Caddy restarts. It also lacks AerolVM's own Caddy plugin. The installer prints a warning, and again at the end. Run the installer again without this option once the download works. For this run only. |
 
 ## Next steps
 

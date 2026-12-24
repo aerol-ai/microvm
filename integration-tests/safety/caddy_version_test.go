@@ -2,6 +2,7 @@ package safety
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -97,6 +98,11 @@ func caddyBuilders(p caddyPins) map[string][]string {
 			// Every plugin is in the binary, at its pinned version.
 			`printf '\t_ "%s"\n' "$plugin" "${l4%@*}" "${cloudflare%@*}" "${s3%@*}"`,
 			`reqs=(-require="$caddy_module@$version" -require="$l4" -require="$cloudflare" -require="$s3")`,
+			// install.sh's CADDY_EXTRA_REQUIRE minimums, checked and then
+			// found in the binary.
+			`extra="$(extra_requires "${l4%@*}" "${cloudflare%@*}" "${s3%@*}")"`,
+			`reqs+=(-require="$entry")`,
+			`check_extra_requires "$work/caddy" ${extras[@]+"${extras[@]}"}`,
 			`reps=(-replace="$plugin=$root/caddymod")`,
 			// The patched modules come by version from the local proxy,
 			// and the build takes only go.sum's hashes for them. No
@@ -136,6 +142,10 @@ func caddyBuilders(p caddyPins) map[string][]string {
 			`const caddyVersion = "` + v + `"`,
 			`exec.Command("bash", filepath.Join(root, "scripts", "build-caddy.sh"), "build", "--output", binPath)`,
 			`"manifest.txt"`,
+		},
+		// A source install (--build-from-source) builds the checkout's Caddy.
+		"scripts/install.sh": {
+			caddyBuildCall + `"$build_dir/caddy"`,
 		},
 	}
 }
@@ -182,31 +192,44 @@ func TestCaddyPluginUsesThePinnedVersion(t *testing.T) {
 
 // Nothing runs xcaddy: it replaces a patched module with a local folder,
 // which leaves no version or hash in the binary for scanners to match, and
-// it cannot pin the patched modules' hashes. Every place that calls the
+// it cannot pin the patched modules' hashes. Nothing builds Caddy's own
+// command package (caddy/v2/cmd, or its main package cmd/caddy) either: that
+// is a Caddy without the patches or the pins. Every place that calls the
 // build script is in caddyBuilders: a new place that builds Caddy cannot
 // skip a pin or a patch.
 func TestEveryCaddyBuildUsesTheScript(t *testing.T) {
-	builds := regexp.MustCompile(`xcaddy/cmd/xcaddy@|\bxcaddy"?\s+build\b`)
+	problems, err := caddyBuildProblems(filepath.Join("..", ".."), caddyBuilders(readCaddyPins(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range problems {
+		t.Error(p)
+	}
+}
+
+// caddyBuildProblems walks root for files that build Caddy (scripts,
+// workflows, Go files, Makefiles, Dockerfiles) and reports each that does it
+// another way than the build script, or calls the script without a
+// caddyBuilders entry.
+func caddyBuildProblems(root string, known map[string][]string) ([]string, error) {
+	xcaddy := regexp.MustCompile(`xcaddy/cmd/xcaddy@|\bxcaddy"?\s+build\b`)
+	// build-caddy.sh's own main.go names the package as $caddy_module/cmd.
+	direct := regexp.MustCompile(`caddyserver/caddy/v2/cmd\b`)
 	calls := regexp.MustCompile(`build-caddy\.sh"?\)?,? "?build\b`)
-	known := caddyBuilders(readCaddyPins(t))
-	root := filepath.Join("..", "..")
 	skipDirs := map[string]bool{".git": true, "node_modules": true, "docs": true, "bin": true, "vendor": true, ".claude": true, "safety": true}
+	var problems []string
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() {
-			if skipDirs[d.Name()] || strings.HasPrefix(d.Name(), ".tf") {
+			if path != root && (skipDirs[d.Name()] || strings.HasPrefix(d.Name(), ".tf")) {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		switch filepath.Ext(path) {
-		case ".sh", ".yml", ".yaml", ".go", ".py":
-		default:
-			if d.Name() != "Makefile" {
-				return nil
-			}
+		if !mayBuildCaddy(d.Name()) {
+			return nil
 		}
 		raw, err := os.ReadFile(path)
 		if err != nil {
@@ -214,18 +237,83 @@ func TestEveryCaddyBuildUsesTheScript(t *testing.T) {
 		}
 		rel, _ := filepath.Rel(root, path)
 		rel = filepath.ToSlash(rel)
-		if builds.Match(raw) {
-			t.Errorf("%s runs xcaddy; build Caddy with %s, which applies install.sh's pins and caddymod/patches and keeps the patched modules visible to scanners", rel, caddyBuildScript)
+		if xcaddy.Match(raw) {
+			problems = append(problems, fmt.Sprintf("%s runs xcaddy; build Caddy with %s, which applies install.sh's pins and caddymod/patches and keeps the patched modules visible to scanners", rel, caddyBuildScript))
+		}
+		if direct.Match(raw) {
+			problems = append(problems, fmt.Sprintf("%s builds Caddy's own command package, without the patches or the pins; build Caddy with %s", rel, caddyBuildScript))
 		}
 		if calls.Match(raw) {
 			if _, ok := known[rel]; !ok {
-				t.Errorf("%s builds Caddy with %s but is not in caddyBuilders; add it there", rel, caddyBuildScript)
+				problems = append(problems, fmt.Sprintf("%s builds Caddy with %s but is not in caddyBuilders; add it there", rel, caddyBuildScript))
 			}
 		}
 		return nil
 	})
-	if err != nil {
-		t.Fatal(err)
+	return problems, err
+}
+
+// mayBuildCaddy says whether a file of this name can build Caddy: a script,
+// a workflow or job, Go, a Makefile or a container build file.
+func mayBuildCaddy(name string) bool {
+	switch filepath.Ext(name) {
+	case ".sh", ".yml", ".yaml", ".go", ".py", ".Dockerfile", ".Containerfile":
+		return true
+	}
+	return name == "Makefile" || name == "Dockerfile" || name == "Containerfile" ||
+		strings.HasPrefix(name, "Dockerfile.") || strings.HasPrefix(name, "Containerfile.")
+}
+
+func TestCaddyBuildProblems(t *testing.T) {
+	known := map[string][]string{"scripts/known.sh": nil}
+	cases := []struct {
+		name, file, body string
+		want             string // "" = no problem
+	}{
+		{name: "a Dockerfile that runs xcaddy", file: "packaging/images/rogue.Dockerfile",
+			body: "FROM caddy:builder\nRUN xcaddy build --with github.com/mholt/caddy-l4\n", want: "runs xcaddy"},
+		{name: "a plain Dockerfile that runs xcaddy", file: "images/rogue/Dockerfile",
+			body: "RUN xcaddy build\n", want: "runs xcaddy"},
+		{name: "a Dockerfile.<name> that installs xcaddy", file: "images/Dockerfile.edge",
+			body: "RUN go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest\n", want: "runs xcaddy"},
+		{name: "a script that builds Caddy's main package", file: "scripts/rogue-caddy.sh",
+			body: "go build -o caddy github.com/caddyserver/caddy/v2/cmd/caddy\n", want: "Caddy's own command package"},
+		{name: "a Dockerfile that installs Caddy's main package", file: "packaging/images/rogue2.Dockerfile",
+			body: "RUN go install github.com/caddyserver/caddy/v2/cmd/caddy@v2.11.9\n", want: "Caddy's own command package"},
+		{name: "a Go main around Caddy's command package", file: "cmd/mycaddy/main.go",
+			body: "package main\n\nimport caddycmd \"github.com/caddyserver/caddy/v2/cmd\"\n\nfunc main() { caddycmd.Main() }\n", want: "Caddy's own command package"},
+		{name: "a new caller of the script", file: "scripts/new-edge.sh",
+			body: "bash scripts/build-caddy.sh build --output /tmp/caddy\n", want: "is not in caddyBuilders"},
+		{name: "a known caller of the script", file: "scripts/known.sh",
+			body: "bash scripts/build-caddy.sh build --output /tmp/caddy\n"},
+		{name: "a Dockerfile that copies the built binary", file: "packaging/images/edge.Dockerfile",
+			body: "COPY ${TARGETARCH}/caddy /usr/bin/caddy\n"},
+		{name: "a Caddy module that imports the core, not the command", file: "caddymod/route.go",
+			body: "import \"github.com/caddyserver/caddy/v2\"\nimport \"github.com/caddyserver/caddy/v2/modules/caddyhttp\"\n"},
+		{name: "a text file is not a build", file: "notes/caddy.txt",
+			body: "xcaddy build\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, filepath.FromSlash(tc.file))
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(tc.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			got, err := caddyBuildProblems(root, known)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch {
+			case tc.want == "" && len(got) != 0:
+				t.Fatalf("reported %q, want nothing", got)
+			case tc.want != "" && (len(got) != 1 || !strings.Contains(got[0], tc.file) || !strings.Contains(got[0], tc.want)):
+				t.Fatalf("reported %q, want one problem naming %s and saying %q", got, tc.file, tc.want)
+			}
+		})
 	}
 }
 
@@ -511,6 +599,187 @@ func TestCaddyPatchTestsRunInCI(t *testing.T) {
 	}
 }
 
+// runBuildCaddyFuncs runs script after build-caddy.sh's functions and
+// settings (the file up to its command dispatch), with root set to root.
+// It returns the exit code and stderr.
+func runBuildCaddyFuncs(t *testing.T, root, script string) (int, string) {
+	t.Helper()
+	bashPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not available")
+	}
+	src := readRepoFile(t, "scripts", "build-caddy.sh")
+	end := strings.Index(src, "\ncase \"${1:-}\" in\n")
+	if end < 0 {
+		t.Fatalf("%s has no command dispatch", caddyBuildScript)
+	}
+	funcs := filepath.Join(t.TempDir(), "build-caddy-funcs.sh")
+	if err := os.WriteFile(funcs, []byte(src[:end+1]), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := filepath.Abs(filepath.Join("..", "..", "caddymod", "patches", "manifest.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bashPath, "-c", `source "$1"; root="$2"; manifest="$3"; `+script, "_", funcs, root, manifest)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	code := 0
+	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) {
+			t.Fatal(err)
+		}
+		code = exit.ExitCode()
+	}
+	return code, stderr.String()
+}
+
+// CADDY_EXTRA_REQUIRE raises a module that only a plugin uses, when an
+// advisory in it is fixed before the plugin requires the fix. It must not
+// stand in for a pin that has its own place (the core, a plugin, a patched
+// module), and every entry must be a plain <module>@<version>: the build
+// passes it to go mod edit -require.
+func TestCaddyExtraRequire(t *testing.T) {
+	p := readCaddyPins(t)
+	plugins := fmt.Sprintf("%q %q %q", strings.SplitN(p.l4, "@", 2)[0], strings.SplitN(p.cloudflare, "@", 2)[0], strings.SplitN(p.s3, "@", 2)[0])
+	const minio = "github.com/minio/minio-go/v7@v7.0.95"
+	patches, err := parseCaddyPatches(readCaddyPatchInputs(t).manifest)
+	if err != nil || len(patches) == 0 {
+		t.Fatalf("reading the patch manifest: %v", err)
+	}
+	patched := patches[0].module
+	current, currentWant := caddyExtraRequire(t), ""
+	for _, e := range strings.Fields(current) {
+		currentWant += e + "\n"
+	}
+	cases := []struct {
+		name, line string // line = install.sh's CADDY_EXTRA_REQUIRE line
+		want       string // printed entries, or the refusal
+		refused    bool
+	}{
+		{name: "this branch's list", line: `CADDY_EXTRA_REQUIRE="` + current + `"`, want: currentWant},
+		{name: "empty", line: `CADDY_EXTRA_REQUIRE=""`},
+		{name: "one module", line: `CADDY_EXTRA_REQUIRE="` + minio + `"`, want: minio + "\n"},
+		{name: "two modules", line: `CADDY_EXTRA_REQUIRE="` + minio + ` golang.org/x/net@v0.47.0"`, want: minio + "\ngolang.org/x/net@v0.47.0\n"},
+		{name: "a pseudo-version", line: `CADDY_EXTRA_REQUIRE="example.com/m@v0.0.0-20250922022452-8af482af5f39"`, want: "example.com/m@v0.0.0-20250922022452-8af482af5f39\n"},
+		{name: "no line", line: "", want: "has no CADDY_EXTRA_REQUIRE line", refused: true},
+		{name: "no version", line: `CADDY_EXTRA_REQUIRE="github.com/minio/minio-go/v7"`, want: "is not <module>@<version>", refused: true},
+		{name: "a query, not a version", line: `CADDY_EXTRA_REQUIRE="github.com/minio/minio-go/v7@latest"`, want: "is not <module>@<version>", refused: true},
+		{name: "shell text", line: `CADDY_EXTRA_REQUIRE="example.com/m@v1.0.0;x"`, want: "is not <module>@<version>", refused: true},
+		{name: "a glob", line: `CADDY_EXTRA_REQUIRE="*"`, want: "* is not <module>@<version>", refused: true},
+		{name: "a module twice", line: `CADDY_EXTRA_REQUIRE="` + minio + ` github.com/minio/minio-go/v7@v7.0.96"`, want: "names github.com/minio/minio-go/v7 twice", refused: true},
+		{name: "the Caddy core", line: `CADDY_EXTRA_REQUIRE="github.com/caddyserver/caddy/v2@v2.11.10"`, want: "has its own pin", refused: true},
+		{name: "a plugin", line: `CADDY_EXTRA_REQUIRE="` + strings.SplitN(p.l4, "@", 2)[0] + `@v9.0.0"`, want: "has its own pin", refused: true},
+		{name: "AerolVM's plugin", line: `CADDY_EXTRA_REQUIRE="` + caddyPlugin + `@v1.0.0"`, want: "has its own pin", refused: true},
+		{name: "a patched module", line: `CADDY_EXTRA_REQUIRE="` + patched + `@v9.0.0"`, want: "has its own pin", refused: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.Mkdir(filepath.Join(root, "scripts"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "scripts", "install.sh"), []byte("X=1\n"+tc.line+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			out := filepath.Join(root, "out")
+			code, stderr := runBuildCaddyFuncs(t, root, `extra_requires `+plugins+` >"`+out+`"`)
+			got, _ := os.ReadFile(out)
+			if tc.refused {
+				if code == 0 || !strings.Contains(stderr, tc.want) {
+					t.Fatalf("exit %d, stderr %q: want a refusal saying %q", code, stderr, tc.want)
+				}
+				return
+			}
+			if code != 0 || string(got) != tc.want {
+				t.Fatalf("exit %d, printed %q, stderr %q: want %q", code, got, stderr, tc.want)
+			}
+		})
+	}
+}
+
+// caddyExtraRequire is install.sh's CADDY_EXTRA_REQUIRE value.
+func caddyExtraRequire(t *testing.T) string {
+	t.Helper()
+	m := regexp.MustCompile(`(?m)^CADDY_EXTRA_REQUIRE="([^"]*)"$`).FindStringSubmatch(installShSource(t))
+	if m == nil {
+		t.Fatal(`install.sh has no CADDY_EXTRA_REQUIRE="..." line`)
+	}
+	return m[1]
+}
+
+// After the build, every CADDY_EXTRA_REQUIRE module must be in the binary:
+// an entry for a module the build no longer uses does nothing and must go.
+func TestCaddyCheckExtraRequires(t *testing.T) {
+	const info = "caddy: go1.26.12\n\tpath\tcaddy\n\tdep\tgithub.com/minio/minio-go/v7\tv7.0.96\th1:abc=\n\tdep\tgolang.org/x/net\tv0.47.0\th1:def=\n"
+	cases := []struct {
+		name    string
+		entries string
+		code    int
+		stderr  string
+	}{
+		{name: "no entries, no go call", entries: "", stderr: ""},
+		{name: "the version asked for", entries: "golang.org/x/net@v0.47.0", stderr: ""},
+		{name: "a plugin moved past it", entries: "github.com/minio/minio-go/v7@v7.0.95",
+			stderr: "selected github.com/minio/minio-go/v7 v7.0.96, above CADDY_EXTRA_REQUIRE's v7.0.95"},
+		{name: "a module the build does not use", entries: "golang.org/x/net@v0.47.0 example.com/gone@v1.0.0", code: 1,
+			stderr: "names example.com/gone, but /fake/caddy does not use it: drop the entry"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// host_go stands in for go version -m; with no entries it
+			// must not run at all.
+			script := `host_go() { [[ -n "` + tc.entries + `" ]] || { echo "go ran" >&2; return 1; }; printf '%b' "` + strings.ReplaceAll(info, "\t", `\t`) + `"; }
+check_extra_requires /fake/caddy ` + tc.entries
+			code, stderr := runBuildCaddyFuncs(t, t.TempDir(), script)
+			if code != tc.code {
+				t.Fatalf("exit %d, want %d; stderr %q", code, tc.code, stderr)
+			}
+			if tc.stderr == "" && stderr != "" || !strings.Contains(stderr, tc.stderr) {
+				t.Fatalf("stderr %q, want %q", stderr, tc.stderr)
+			}
+		})
+	}
+}
+
+// A Go toolchain that a GOTOOLCHAIN switch downloads into the build's
+// private module cache is read-only even with -modcacherw. The exit trap
+// must still clean the build folder up, and keep the script's exit code:
+// a failing cleanup used to turn a good build's 0 into 1.
+func TestCaddyBuildCleansUpReadOnlyFiles(t *testing.T) {
+	for _, code := range []int{0, 3} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			parent := t.TempDir()
+			work := filepath.Join(parent, "work")
+			t.Cleanup(func() { makeWritable(work) })
+			script := `work="$4"
+mkdir -p "$work/modcache/golang.org/toolchain@v0.0.1-go1.26.10.linux-amd64/bin"
+echo go >"$work/modcache/golang.org/toolchain@v0.0.1-go1.26.10.linux-amd64/bin/go"
+chmod -R a-w "$work/modcache/golang.org"
+exit ` + strconv.Itoa(code)
+			got, stderr := runBuildCaddyFuncs(t, parent, strings.Replace(script, `"$4"`, `"`+work+`"`, 1))
+			if got != code {
+				t.Errorf("exit %d, want the script's own %d; stderr %q", got, code, stderr)
+			}
+			if _, err := os.Stat(work); !os.IsNotExist(err) {
+				t.Errorf("the build folder is still there (%v); stderr %q", err, stderr)
+			}
+		})
+	}
+}
+
+// makeWritable lets t.TempDir's cleanup take a tree a failed test left
+// read-only.
+func makeWritable(root string) {
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err == nil && d.IsDir() {
+			_ = os.Chmod(path, 0o755)
+		}
+		return nil
+	})
+}
+
 // The build-service fallback asks for the pinned plugins, and checks the
 // core after the download: the service ignores a requested Caddy version.
 func TestBuildServiceFallbackUsesThePins(t *testing.T) {
@@ -523,6 +792,153 @@ func TestBuildServiceFallbackUsesThePins(t *testing.T) {
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("install_custom_caddy does not contain %q", want)
+		}
+	}
+}
+
+// installCaddyStubs replaces every program and install.sh function that
+// install_custom_caddy runs. Each logs its call to $LOG; FAKE_FETCH_OK,
+// FAKE_BUILD_OK and FAKE_SERVICE_OK pick whether the release download,
+// scripts/build-caddy.sh and Caddy's build service work.
+const installCaddyStubs = `
+uname() { echo x86_64; }
+mktemp() { if [[ "${1:-}" == -d ]]; then echo /fake-tmp/dir; else echo /fake-tmp/file; fi; }
+basename() { echo "${1##*/}"; }
+rm() { :; }
+systemctl() { echo "systemctl $*" >>"$LOG"; }
+install() { echo "install $*" >>"$LOG"; }
+release_mirror_path() { echo "aerolvm/v1.0.0/${1##*/}"; }
+fetch_with_fallback() { echo "fetch_with_fallback $*" >>"$LOG"; [[ "$FAKE_FETCH_OK" == 1 ]]; }
+verify_downloads() { echo "verify_downloads $*" >>"$LOG"; }
+verify_custom_caddy_binary() { echo "verify_custom_caddy_binary $1" >>"$LOG"; }
+check_caddy_core_version() { echo "check_caddy_core_version $1" >>"$LOG"; }
+handoff_add() { echo "handoff_add $*" >>"$LOG"; }
+bash() { echo "bash $*" >>"$LOG"; [[ "$FAKE_BUILD_OK" == 1 ]]; }
+curl_download() { echo "curl_download $1" >>"$LOG"; [[ "$FAKE_SERVICE_OK" == 1 ]]; }
+`
+
+// Caddy's build service has neither the patches in caddymod/patches nor
+// AerolVM's own plugin, so install.sh takes a Caddy from it only with
+// --allow-unpatched-caddy, and says so loudly. A source install builds the
+// checkout's Caddy with the build script instead.
+func TestInstallCustomCaddyNeedsTheOptInForTheBuildService(t *testing.T) {
+	bashPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not available")
+	}
+	src := installShSource(t)
+	fn := installShFunction(t, src, "warn_unpatched_caddy", "install_custom_caddy")
+	const (
+		release = "https://github.com/aerol-ai/microvm/releases/download/v1.0.0/caddy_linux_amd64"
+		service = "https://caddyserver.com/api/download?os=linux&arch=amd64"
+		built   = "bash scripts/build-caddy.sh build --output /fake-tmp/dir/caddy"
+	)
+	cases := []struct {
+		name                    string
+		source, explicit, allow bool
+		fetchOK, buildOK        bool
+		wantCode                int
+		want, never             []string // calls, in order
+		wantErr                 string
+		warns                   bool
+	}{
+		{name: "the release's Caddy", fetchOK: true,
+			want:  []string{"fetch_with_fallback /fake-tmp/dir/caddy_linux_amd64 aerolvm/v1.0.0/caddy_linux_amd64 " + release, "install -m 0755 /fake-tmp/dir/caddy_linux_amd64 /usr/bin/caddy"},
+			never: []string{"curl_download", "bash "}},
+		{name: "no release Caddy: the install stops", wantCode: 1,
+			want: []string{"fetch_with_fallback"}, never: []string{"curl_download", "install "},
+			wantErr: "Cannot install AerolVM's Caddy: the release's Caddy (" + release + ") could not be downloaded from GitHub or the download mirror."},
+		{name: "no release Caddy, with the opt-in: the build service, loudly", allow: true,
+			want:  []string{"fetch_with_fallback", "curl_download " + service, "check_caddy_core_version /fake-tmp/file", "install -m 0755 /fake-tmp/file /usr/bin/caddy"},
+			warns: true},
+		{name: "an explicit URL that fails stops even with the opt-in", explicit: true, allow: true, wantCode: 1,
+			want: []string{"fetch_with_fallback"}, never: []string{"curl_download"},
+			wantErr: "explicit --caddy-binary-url"},
+		{name: "a source install builds the checkout's Caddy", source: true, buildOK: true,
+			want:  []string{built, "verify_custom_caddy_binary /fake-tmp/dir/caddy", "install -m 0755 /fake-tmp/dir/caddy /usr/bin/caddy"},
+			never: []string{"fetch_with_fallback", "curl_download"}},
+		{name: "a source install whose build fails stops", source: true, wantCode: 1,
+			want: []string{built}, never: []string{"curl_download", "install "},
+			wantErr: "Cannot install AerolVM's Caddy: scripts/build-caddy.sh could not build Caddy from this checkout"},
+		{name: "a source install whose build fails, with the opt-in", source: true, allow: true,
+			want:  []string{built, "curl_download " + service, "install -m 0755 /fake-tmp/file /usr/bin/caddy"},
+			warns: true},
+		{name: "a source install with an explicit URL takes the URL", source: true, explicit: true, fetchOK: true,
+			want:  []string{"fetch_with_fallback", "install -m 0755 /fake-tmp/dir/caddy_linux_amd64 /usr/bin/caddy"},
+			never: []string{"bash ", "curl_download"}},
+	}
+	yes := func(b bool) string {
+		if b {
+			return "true"
+		}
+		return "false"
+	}
+	one := func(b bool) string {
+		if b {
+			return "1"
+		}
+		return "0"
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			empty := filepath.Join(dir, "empty-path")
+			if err := os.Mkdir(empty, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			log := filepath.Join(dir, "calls.log")
+			vars := map[string]string{
+				"PATH": empty, "LOG": log, "CADDY_BINARY_URL": release, "CADDY_BINARY_URL_EXPLICIT": yes(tc.explicit),
+				"BUILD_FROM_SOURCE": yes(tc.source), "ALLOW_UNPATCHED_CADDY": yes(tc.allow), "CADDY_STORAGE_S3": "false",
+				"UPGRADER_HANDOFF": "false", "CADDY_BUILD_URL_BASE": "https://caddyserver.com/api/download",
+				"CADDY_L4_MODULE": "l4@v1", "CADDY_DNS_CLOUDFLARE_MODULE": "cf@v1", "CADDY_STORAGE_S3_MODULE": "s3@v1",
+				"FAKE_FETCH_OK": one(tc.fetchOK), "FAKE_BUILD_OK": one(tc.buildOK), "FAKE_SERVICE_OK": "1",
+			}
+			script := "set -euo pipefail\n"
+			for k, v := range vars {
+				script += k + "='" + v + "'\n"
+			}
+			script += installCaddyStubs + fn + "\ninstall_custom_caddy cloudflare\n"
+			cmd := exec.Command(bashPath, "-c", script)
+			var stderr strings.Builder
+			cmd.Stderr = &stderr
+			code := 0
+			if err := cmd.Run(); err != nil {
+				var exit *exec.ExitError
+				if !errors.As(err, &exit) {
+					t.Fatal(err)
+				}
+				code = exit.ExitCode()
+			}
+			raw, _ := os.ReadFile(log)
+			t.Logf("calls:\n%s\nstderr:\n%s", raw, stderr.String())
+			if code != tc.wantCode {
+				t.Fatalf("exit %d, want %d", code, tc.wantCode)
+			}
+			checkCalls(t, strings.Split(strings.TrimSpace(string(raw)), "\n"), tc.want, tc.never)
+			if tc.wantErr != "" {
+				if !strings.Contains(stderr.String(), tc.wantErr) {
+					t.Errorf("stderr lacks %q", tc.wantErr)
+				}
+				if !strings.Contains(stderr.String(), "pass --allow-unpatched-caddy") && !tc.explicit {
+					t.Errorf("the refusal does not name --allow-unpatched-caddy")
+				}
+			}
+			if got := strings.Contains(stderr.String(), "WARNING: installing an UNPATCHED Caddy"); got != tc.warns {
+				t.Errorf("warning printed = %v, want %v", got, tc.warns)
+			}
+		})
+	}
+
+	// The warning comes again at the end of the install, below the summary;
+	// the flag is for one run (not saved in node.json) and in --help.
+	end := strings.LastIndex(src, "\necho \"Health watchdog:")
+	if end < 0 || !strings.Contains(src[end:], "\nif [[ -n \"$UNPATCHED_CADDY_REASON\" ]]; then\n\twarn_unpatched_caddy \"$UNPATCHED_CADDY_REASON\"\nfi\n") {
+		t.Error("install.sh does not repeat the unpatched-Caddy warning after its summary")
+	}
+	for _, want := range []string{"\t\t--allow-unpatched-caddy)\n\t\t\tALLOW_UNPATCHED_CADDY=\"true\"\n", "\n  --allow-unpatched-caddy  ", "\nALLOW_UNPATCHED_CADDY=\"false\"\n"} {
+		if !strings.Contains(src, want) {
+			t.Errorf("install.sh lacks %q", want)
 		}
 	}
 }
