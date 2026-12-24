@@ -113,9 +113,12 @@ type DataRingSpec struct {
 	// operator checks it is the same ring and writes it to
 	// wrappedKeySecret, keeping the old file as "wrapped.prev". The
 	// gateways and workers take it within one key re-check, with no
-	// restart. status.dataRing.rewrap shows how many have it: retire the
-	// old key version only when all of them do. The gateways and workers
-	// never rewrap the operator's file themselves.
+	// restart. status.dataRing.rewrap shows how many have it. Retire the
+	// old key version only when all of them do and aerolvm_key_rows_stale
+	// is 0 on every gateway and worker: each cluster secret row wraps its
+	// own data key under the key store too, and the hourly sweep moves
+	// those rows, not this Job. The gateways and workers never rewrap the
+	// operator's file themselves.
 	// +optional
 	// +kubebuilder:validation:Minimum=0
 	RewrapGeneration int64 `json:"rewrapGeneration,omitempty"`
@@ -150,9 +153,9 @@ type DataRingStatus struct {
 	// +optional
 	CurrentKey int64 `json:"currentKey,omitempty"`
 	// AcceptedOverride is the aerolvm.io/accept-data-ring value the
-	// operator last acted on. An override is used once: the same value
-	// left on the cell lets nothing else through, and the operator forgets
-	// it once the annotation is gone.
+	// operator last acted on. A value names one move, from the state the
+	// cell was at to the ring it let in, so once used it lets nothing
+	// else through, left on the cell or put back later.
 	// +optional
 	AcceptedOverride string `json:"acceptedOverride,omitempty"`
 	// Rewrap is the last rewrap dataRing.rewrapGeneration asked for.

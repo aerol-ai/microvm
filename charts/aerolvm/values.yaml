@@ -805,16 +805,24 @@ cluster:
         # points at a Vault Agent proxy that adds the token itself.
         vaultTokenSecret: ""
         # Raise it to rewrap the ring under the key store's newest key
-        # version (after a Vault Transit rotate, or to move to another AWS
-        # KMS key). The operator runs one Job under the workers' service
-        # account, with no Kubernetes API rights, checks that the file it
-        # hands back is the same ring, and writes it to wrappedKeySecret,
-        # keeping the old file as "wrapped.prev". The gateways and workers
-        # take it within one key re-check, with no restart. Retire the old
-        # key version only when status.dataRing.rewrap shows podsUpdated
-        # equal to podsTotal. If your GitOps tool owns wrappedKeySecret,
-        # put the operator's new file into Git too: a Secret put back to
-        # the old wrapping is refused, and the nodes keep the new one.
+        # version (after a Vault Transit rotate). The operator runs one Job
+        # under the workers' service account, with no Kubernetes API
+        # rights, checks that the file it hands back is the same ring, and
+        # writes it to wrappedKeySecret, keeping the old file as
+        # "wrapped.prev". The gateways and workers take it within one key
+        # re-check, with no restart. Retire the old key version only when
+        # status.dataRing.rewrap shows podsUpdated equal to podsTotal AND
+        # aerolvm_key_rows_stale is 0 on every gateway and worker: each
+        # cluster secret row (sandbox env, registry and mount credentials)
+        # wraps its own data key under the key store too, and the hourly
+        # sweep moves those rows, not this Job. AWS KMS rotates a key in
+        # place, with no old version to retire. Do not move a cell to
+        # another AWS KMS key: its rows stay under the old key, which must
+        # then stay enabled, and a running pod reads the key-store Secret
+        # (SB_SECRET_AWS_KMS_KEY_ID) only when it starts. If your GitOps
+        # tool owns wrappedKeySecret, put the operator's new file into Git
+        # too: a Secret put back to the old wrapping is refused, and the
+        # nodes keep the new one.
         rewrapGeneration: 0
       # A lab on one machine only, in place of dataRing: the operator makes
       # a plain ring with no key store, and the nodes start with
