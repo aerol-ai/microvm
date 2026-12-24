@@ -6,6 +6,7 @@ import (
 	"expvar"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"slices"
 	"strconv"
@@ -468,6 +469,13 @@ func (a *Agent) askCellGenerationProbe(ctx context.Context, seen string) (probeV
 			a.leaderHint.Store(m.NodeID)
 			return v, nil
 		}
+		if errors.Is(err, errCellGenerationLeaderRefused) {
+			// The leader answered: no other server has a verdict, as the
+			// probe is a leader call. At 2,000 nodes this keeps a round to
+			// one request while a cell has no id yet (a long rollout).
+			a.leaderHint.Store(m.NodeID)
+			return probeVerdict{}, err
+		}
 		if firstErr == nil {
 			firstErr = err
 		}
@@ -500,9 +508,25 @@ func (a *Agent) probeMember(ctx context.Context, m Member, seen string) (probeVe
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode != http.StatusOK {
-		return probeVerdict{}, statusError{status: resp.StatusCode, message: "generation probe"}
+		err := error(statusError{status: resp.StatusCode, message: "generation probe"})
+		if leaderRefusal(resp.Header.Get(HeaderCellGenerationRefused)) {
+			err = fmt.Errorf("%w: %w", errCellGenerationLeaderRefused, err)
+		}
+		return probeVerdict{}, err
 	}
 	return parseProbeAnswer(resp.Header)
+}
+
+// errCellGenerationLeaderRefused wraps a probe refusal only the leader
+// gives: it holds no id yet, or has not passed its barrier.
+var errCellGenerationLeaderRefused = errors.New("cluster agent: the leader refused the generation probe")
+
+// leaderRefusal reports a probe refusal key that only a leader sends
+// (answerCellGenerationProbe, after cellGenerationLeaderHistory). A
+// follower's (follower_503) or a server not ready (not_ready) is not one:
+// the leader may still be later in the list.
+func leaderRefusal(key string) bool {
+	return key == "no_server_id" || key == "barrier_failed"
 }
 
 // CellGenerationUnconfirmed reports the node-wide hold: this node saw a
@@ -542,8 +566,7 @@ func (a *Agent) startCellGenerationProbe() {
 	a.cellGenStop = cancel
 	go func() {
 		defer cancel()
-		wait := cellGenerationStartBackoff[0]
-		for a.cellGen.current().ID == "" {
+		for round := 0; a.cellGen.current().ID == ""; round++ {
 			pctx, pcancel := context.WithTimeout(ctx, 2*controlPlaneRequestTimeout)
 			_, err := a.cellGen.resolve(pctx, "", a.askCellGenerationProbe)
 			pcancel()
@@ -553,11 +576,26 @@ func (a *Agent) startCellGenerationProbe() {
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(wait):
+			case <-time.After(cellGenerationStartWait(round, rand.Int64N)):
 			}
-			wait = min(2*wait, cellGenerationStartBackoff[1])
 		}
 	}()
+}
+
+// cellGenerationStartWait is the wait after start probe round n (0-based):
+// the backoff's first value doubling to its cap, spread over 80 to 120 %.
+// The spread keeps 2,000 nodes that started together from asking in step.
+// jitter(n) returns a value in [0, n).
+func cellGenerationStartWait(round int, jitter func(int64) int64) time.Duration {
+	base := cellGenerationStartBackoff[1]
+	if round < 30 { // the cap is reached long before; this keeps the shift in range
+		base = min(cellGenerationStartBackoff[0]<<round, base)
+	}
+	spread := int64(base) * 2 / 5
+	if spread <= 0 {
+		return base
+	}
+	return base - time.Duration(spread/2) + time.Duration(jitter(spread+1))
 }
 
 // cellGenerationHolds is the hold every client reports; the cut-off lane's

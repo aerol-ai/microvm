@@ -36,6 +36,10 @@ const (
 	// HeaderCellGenerationRootCut is the current id's root cut, on every
 	// probe answer: a Raft index, "none" or "unknown".
 	HeaderCellGenerationRootCut = "X-Aerolvm-Cell-Generation-Root-Cut"
+	// HeaderCellGenerationRefused is the key of a rules 503 (the
+	// aerolvm_cluster_generation_mismatch_total key), so a probing node can tell
+	// the leader's answer from a follower's and end its round.
+	HeaderCellGenerationRefused = "X-Aerolvm-Cell-Generation-Refused"
 	// CellGenerationSeenNone is the Seen value of a node with no id.
 	CellGenerationSeenNone = "none"
 
@@ -91,6 +95,7 @@ func parseCellGenerationSeen(v string) (id string, none, ok bool) {
 // an empty answer or a 401.
 func refuseCellGeneration(w http.ResponseWriter, key, msg string) {
 	cellGenerationMismatch.Add(key, 1)
+	w.Header().Set(HeaderCellGenerationRefused, key)
 	w.Header().Set("Retry-After", "1")
 	http.Error(w, "cluster: "+msg, http.StatusServiceUnavailable)
 }

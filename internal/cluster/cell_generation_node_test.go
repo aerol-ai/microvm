@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
+	"math/rand/v2"
 	"net/http"
 	"slices"
 	"sync"
@@ -705,6 +707,116 @@ func TestAgentCellGenerationRule(t *testing.T) {
 			t.Fatalf("id %q after %d probes, unconfirmed %v", agent.CellGeneration(), probes.Load(), agent.CellGenerationUnconfirmed())
 		}
 	})
+}
+
+// TestCellGenerationProbeRoundEndsAtTheLeader (P3-5): once the leader has
+// answered, a probe round asks no other server, as the probe is a leader
+// call; a follower's refusal or a not-ready server's does not end it.
+func TestCellGenerationProbeRoundEndsAtTheLeader(t *testing.T) {
+	ids := []string{"srv-a", "srv-b", "srv-c"}
+	dirs := writeTestClusterTLSDirs(t, append([]string{"worker-self"}, ids...)...)
+	var mu sync.Mutex
+	gates := map[string]fakeGenGate{}
+	hits := map[string]int{}
+	index := newGossipMemberIndex()
+	var client *http.Client
+	for _, id := range ids {
+		srv, c := newNodeBoundForwardServerWithDirs(t, dirs, "worker-self", id, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			g := gates[id]
+			hits[id]++
+			mu.Unlock()
+			admitCellGeneration(&g, w, r, true)
+		}))
+		client = c
+		index.upsert(Member{NodeID: id, APIURL: srv.URL, InternalURL: srv.URL, Alive: true, Role: config.NodeRoleServer})
+	}
+	agent := &Agent{nodeID: "worker-self", internalClient: client, gossip: &gossipNode{memberIndex: index}}
+	follower := fakeGenGate{ready: true, leaderErr: ErrNotLeader}
+	set := func(a, b, c fakeGenGate) {
+		mu.Lock()
+		defer mu.Unlock()
+		gates["srv-a"], gates["srv-b"], gates["srv-c"] = a, b, c
+		hits = map[string]int{}
+	}
+	ask := func(hint string) (map[string]int, error) {
+		agent.leaderHint.Store(hint)
+		_, err := agent.askCellGenerationProbe(context.Background(), CellGenerationSeenNone)
+		mu.Lock()
+		defer mu.Unlock()
+		return maps.Clone(hits), err
+	}
+
+	cases := []struct {
+		name      string
+		a, b, c   fakeGenGate
+		hint      string
+		leaderHit string
+	}{
+		{"the leader has no id yet", follower, follower, fakeGenGate{ready: true}, "srv-c", "srv-c"},
+		{"the leader has not passed its barrier", follower, follower, fakeGenGate{ready: true, leaderErr: errors.New("barrier")}, "srv-c", "srv-c"},
+		{"a stale hint: a follower first", follower, follower, fakeGenGate{ready: true}, "srv-a", "srv-c"},
+		{"a server not ready first", fakeGenGate{ready: false}, follower, fakeGenGate{ready: true}, "srv-a", "srv-c"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			set(tc.a, tc.b, tc.c)
+			got, err := ask(tc.hint)
+			if !errors.Is(err, errCellGenerationLeaderRefused) {
+				t.Fatalf("err = %v, want the leader's refusal", err)
+			}
+			var se statusError
+			if !errors.As(err, &se) || se.status != http.StatusServiceUnavailable {
+				t.Fatalf("err = %v, want the 503 kept", err)
+			}
+			if got[tc.leaderHit] != 1 {
+				t.Fatalf("hits %v: the leader %s was not asked once", got, tc.leaderHit)
+			}
+			if tc.hint == tc.leaderHit && len(got) != 1 {
+				t.Fatalf("hits %v: the round went on past the leader", got)
+			}
+			if h, _ := agent.leaderHint.Load().(string); h != tc.leaderHit {
+				t.Fatalf("leader hint %q, want %q", h, tc.leaderHit)
+			}
+		})
+	}
+
+	// Only followers and servers not ready: every server is asked.
+	set(fakeGenGate{ready: false}, follower, follower)
+	got, err := ask("srv-a")
+	if err == nil || errors.Is(err, errCellGenerationLeaderRefused) || len(got) != 3 {
+		t.Fatalf("no leader answer: err %v hits %v, want every server asked", err, got)
+	}
+}
+
+// TestCellGenerationStartWait (P3-5): the start probe's wait doubles from
+// the first value to the cap, and is spread over 80 to 120 % of it.
+func TestCellGenerationStartWait(t *testing.T) {
+	low := func(int64) int64 { return 0 }
+	mid := func(n int64) int64 { return n / 2 }
+	high := func(n int64) int64 { return n - 1 }
+	want := []time.Duration{250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second,
+		4 * time.Second, 8 * time.Second, 16 * time.Second, 30 * time.Second, 30 * time.Second}
+	for round, w := range want {
+		if got := cellGenerationStartWait(round, mid); got != w {
+			t.Fatalf("round %d: %v, want %v", round, got, w)
+		}
+		if got := cellGenerationStartWait(round, low); got != w*4/5 {
+			t.Fatalf("round %d low: %v, want %v", round, got, w*4/5)
+		}
+		if got := cellGenerationStartWait(round, high); got != w*6/5 {
+			t.Fatalf("round %d high: %v, want %v", round, got, w*6/5)
+		}
+	}
+	if got := cellGenerationStartWait(1000, mid); got != 30*time.Second {
+		t.Fatalf("round 1000: %v, want the cap", got)
+	}
+	// The real jitter stays in the band.
+	for range 200 {
+		if got := cellGenerationStartWait(7, rand.Int64N); got < 24*time.Second || got > 36*time.Second {
+			t.Fatalf("jittered wait %v outside 24-36 s", got)
+		}
+	}
 }
 
 // TestNoopCellGeneration: a node with no cluster holds nothing.

@@ -250,9 +250,10 @@ func markRestoredGeneration(dataDir, nodeID string, logs raft.LogStore, snaps ra
 }
 
 // markRecoverQuorumGeneration is the recover-quorum writer, called with the
-// peers file's configuration before raft.RecoverCluster. It runs first so a
-// crash during recovery leaves the marker with peers.json: the next boot
-// recovers again and keeps the marker's nonce and the smaller cut.
+// peers file's configuration after raft.RecoverCluster and before peers.json
+// is renamed (raft_recovery.go). A refused recovery leaves no marker, and a
+// crash in between recovers again at the next boot, which keeps the
+// marker's nonce and the smaller cut.
 func markRecoverQuorumGeneration(dataDir, nodeID string, conf raft.Configuration, logs raft.LogStore, snaps raft.SnapshotStore, logger *slog.Logger) error {
 	if !onlyVoterIs(conf, nodeID) {
 		cellGenerationMarkerSkipped.Add("multi_voter", 1)
