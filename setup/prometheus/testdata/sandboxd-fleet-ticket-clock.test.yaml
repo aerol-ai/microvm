@@ -1,0 +1,118 @@
+# promtool unit tests for the sandboxd.fleet-tickets alerts
+# (sandboxd-alerts.yml). The fleet ticket replay fence holds while the
+# cell's servers keep their clocks within 10 s of each other.
+# SandboxdServerClockOffset: an offset over 5 s for 2 minutes fires.
+# SandboxdServerClockNotSynced: a host that stopped syncing fires even
+# though its offset reading went stale at 0, which the offset alert cannot
+# see; a synced host, and an unsynced one whose kernel error bound is still
+# under its 16 s cap, do not. fleet_ticket_alerts_test.go runs them when
+# promtool is on PATH. promtool's clock starts at 0.
+rule_files:
+  - ../sandboxd-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # s1 stopped syncing: its offset reads 0 (stale), the kernel says
+  # unsynced, and its error bound reaches 16 s at 5 minutes. It fires 10
+  # minutes after that, and the offset alert never does. s2 is synced. s3
+  # is unsynced, but its error bound is far under the cap.
+  - interval: 1m
+    input_series:
+      - series: 'node_timex_offset_seconds{instance="s1:9100",job="node"}'
+        values: '0x30'
+      - series: 'node_timex_sync_status{instance="s1:9100",job="node"}'
+        values: '0x30'
+      - series: 'node_timex_maxerror_seconds{instance="s1:9100",job="node"}'
+        values: '15 15.2 15.4 15.6 15.8 16x25'
+      - series: 'node_timex_offset_seconds{instance="s2:9100",job="node"}'
+        values: '0.001x30'
+      - series: 'node_timex_sync_status{instance="s2:9100",job="node"}'
+        values: '1x30'
+      - series: 'node_timex_maxerror_seconds{instance="s2:9100",job="node"}'
+        values: '0.01x30'
+      - series: 'node_timex_offset_seconds{instance="s3:9100",job="node"}'
+        values: '0x30'
+      - series: 'node_timex_sync_status{instance="s3:9100",job="node"}'
+        values: '0x30'
+      - series: 'node_timex_maxerror_seconds{instance="s3:9100",job="node"}'
+        values: '2x30'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: SandboxdServerClockNotSynced
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: SandboxdServerClockNotSynced
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: fleet-tickets
+              instance: "s1:9100"
+              job: node
+            exp_annotations:
+              summary: "a host's clock is not synced to a time source"
+              description: "s1:9100 has not synced its clock to a time source for 10 minutes, and the kernel's error bound is at its 16 s cap. Its clock offset reading is stale, so SandboxdServerClockOffset cannot see it drift. On a cell server this matters for fleet tickets: the replay fence holds while the servers' clocks are within 10 seconds of each other. Fix the time source."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md#server-clock-not-synced-sandboxdserverclocknotsynced"
+      - eval_time: 25m
+        alertname: SandboxdServerClockOffset
+        exp_alerts: []
+
+  # A host that syncs again clears it: its status goes back to 1 at 20
+  # minutes, so the 5-minute minimum is 1 again from 25 minutes. Until
+  # then the alert stays up, so a host that drops again soon after does
+  # not restart the 10 minutes.
+  - interval: 1m
+    input_series:
+      - series: 'node_timex_sync_status{instance="s1:9100",job="node"}'
+        values: '0x19 1x15'
+      - series: 'node_timex_maxerror_seconds{instance="s1:9100",job="node"}'
+        values: '16x35'
+    alert_rule_test:
+      - eval_time: 18m
+        alertname: SandboxdServerClockNotSynced
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: fleet-tickets
+              instance: "s1:9100"
+              job: node
+            exp_annotations:
+              summary: "a host's clock is not synced to a time source"
+              description: "s1:9100 has not synced its clock to a time source for 10 minutes, and the kernel's error bound is at its 16 s cap. Its clock offset reading is stale, so SandboxdServerClockOffset cannot see it drift. On a cell server this matters for fleet tickets: the replay fence holds while the servers' clocks are within 10 seconds of each other. Fix the time source."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md#server-clock-not-synced-sandboxdserverclocknotsynced"
+      - eval_time: 22m
+        alertname: SandboxdServerClockNotSynced
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: fleet-tickets
+              instance: "s1:9100"
+              job: node
+            exp_annotations:
+              summary: "a host's clock is not synced to a time source"
+              description: "s1:9100 has not synced its clock to a time source for 10 minutes, and the kernel's error bound is at its 16 s cap. Its clock offset reading is stale, so SandboxdServerClockOffset cannot see it drift. On a cell server this matters for fleet tickets: the replay fence holds while the servers' clocks are within 10 seconds of each other. Fix the time source."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md#server-clock-not-synced-sandboxdserverclocknotsynced"
+      - eval_time: 26m
+        alertname: SandboxdServerClockNotSynced
+        exp_alerts: []
+
+  # A clock 6 s behind for 2 minutes fires the offset alert; 4 s does not.
+  - interval: 1m
+    input_series:
+      - series: 'node_timex_offset_seconds{instance="s4:9100",job="node"}'
+        values: '-6x10'
+      - series: 'node_timex_offset_seconds{instance="s5:9100",job="node"}'
+        values: '4x10'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: SandboxdServerClockOffset
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: fleet-tickets
+              instance: "s4:9100"
+              job: node
+            exp_annotations:
+              summary: "a host's clock is more than 5 seconds off"
+              description: "s4:9100 reports a clock offset of 6 s for 2 minutes. On a cell server this matters for fleet tickets: the replay fence holds while the servers' clocks are within 10 seconds of each other. Fix the time source. If the offset passed 10 seconds, treat tickets taken around a leader election in that time as possibly run twice."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md#server-clock-far-off-sandboxdserverclockoffset"

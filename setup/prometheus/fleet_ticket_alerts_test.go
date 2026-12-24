@@ -11,9 +11,10 @@ import (
 
 // TestFleetTicketAlertRules lints the fleet-ticket group: the server clock
 // alert exists and is complete, fires above 5 s either way (the ticket
-// fence holds to 10 s), reads node_exporter's offset, and its runbook_url
-// lands on a heading of setup/runbooks/byoc-fleet-tickets.md that the
-// clock paragraph links to.
+// fence holds to 10 s) and reads node_exporter's offset; the not-synced
+// alert catches the host whose offset went stale. Each runbook_url lands on
+// a heading of setup/runbooks/byoc-fleet-tickets.md that the clock
+// paragraph links to.
 func TestFleetTicketAlertRules(t *testing.T) {
 	root := repoRoot(t)
 	raw, err := os.ReadFile(filepath.Join(root, "setup", "prometheus", "sandboxd-alerts.yml"))
@@ -41,6 +42,8 @@ func TestFleetTicketAlertRules(t *testing.T) {
 		expr     string
 	}{
 		"SandboxdServerClockOffset": {"warning", "abs(node_timex_offset_seconds) > 5"},
+		// The offset goes stale once a host stops syncing; this one sees that.
+		"SandboxdServerClockNotSynced": {"warning", "min_over_time(node_timex_sync_status[5m]) == 0 and node_timex_maxerror_seconds >= 16"},
 	}
 	seen := map[string]bool{}
 	for _, g := range rules.Groups {
@@ -70,5 +73,20 @@ func TestFleetTicketAlertRules(t *testing.T) {
 		if !seen[name] {
 			t.Errorf("no %s rule", name)
 		}
+	}
+}
+
+// TestFleetTicketClockAlertsFire runs promtool's unit tests for the clock
+// alerts (testdata/sandboxd-fleet-ticket-clock.test.yaml). The case that
+// matters: a host that stopped syncing reads a stale offset of 0, so the
+// offset alert stays quiet while the not-synced alert fires. It needs
+// promtool on PATH (or PROMTOOL), and skips without it unless
+// AEROLVM_CHART_TOOLS=require.
+func TestFleetTicketClockAlertsFire(t *testing.T) {
+	root := repoRoot(t)
+	promtool := chartTool(t, "PROMTOOL", "promtool")
+	tests := filepath.Join(root, "setup", "prometheus", "testdata", "sandboxd-fleet-ticket-clock.test.yaml")
+	if _, err := runTool(t, root, promtool, "test", "rules", tests); err != nil {
+		t.Fatal(err)
 	}
 }

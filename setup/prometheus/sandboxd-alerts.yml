@@ -1587,3 +1587,19 @@ groups:
           summary: "a host's clock is more than 5 seconds off"
           description: "{{ $labels.instance }} reports a clock offset of {{ $value }} s for 2 minutes. On a cell server this matters for fleet tickets: the replay fence holds while the servers' clocks are within 10 seconds of each other. Fix the time source. If the offset passed 10 seconds, treat tickets taken around a leader election in that time as possibly run twice."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md#server-clock-far-off-sandboxdserverclockoffset"
+      # The offset above is the time daemon's last estimate. When the host
+      # stops syncing, that estimate goes stale (often near 0) while the
+      # clock drifts, so the offset alert stays quiet just when the 10 s
+      # margin may be going. This is node-mixin's NodeClockNotSynchronising
+      # check: the kernel says unsynced, and its own error bound has hit its
+      # 16 s cap.
+      - alert: SandboxdServerClockNotSynced
+        expr: min_over_time(node_timex_sync_status[5m]) == 0 and node_timex_maxerror_seconds >= 16
+        for: 10m
+        labels:
+          severity: warning
+          component: fleet-tickets
+        annotations:
+          summary: "a host's clock is not synced to a time source"
+          description: "{{ $labels.instance }} has not synced its clock to a time source for 10 minutes, and the kernel's error bound is at its 16 s cap. Its clock offset reading is stale, so SandboxdServerClockOffset cannot see it drift. On a cell server this matters for fleet tickets: the replay fence holds while the servers' clocks are within 10 seconds of each other. Fix the time source."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md#server-clock-not-synced-sandboxdserverclocknotsynced"

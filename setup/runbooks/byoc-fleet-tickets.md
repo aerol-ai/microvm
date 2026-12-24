@@ -141,6 +141,9 @@ seconds off. Keep NTP on, and after a server's clock has been far off
 possibly run twice: read the cell's state. The `SandboxdServerClockOffset`
 alert tells you when a server's clock is more than 5 seconds off; see
 [Server clock far off](#server-clock-far-off-sandboxdserverclockoffset).
+A server that stopped syncing can drift with no offset to show, so
+`SandboxdServerClockNotSynced` tells you that; see
+[Server clock not synced](#server-clock-not-synced-sandboxdserverclocknotsynced).
 
 Why a second run matters: running a ticket call twice is not harmless.
 The routes come in pairs that undo each other. An old uncordon copy, run
@@ -177,6 +180,28 @@ second limit above.
    the cell's state for every ticket call taken around a leader election
    in that time (see [Replays and the leader](#replays-and-the-leader)).
    One of them may have run twice.
+
+## Server clock not synced (SandboxdServerClockNotSynced)
+
+`node_timex_offset_seconds` is the time daemon's last estimate. When a
+host stops syncing, the estimate goes stale (often near 0) while the
+clock drifts, so the offset alert above stays quiet. This alert covers
+that case. It fires when the kernel's error bound
+(`node_timex_maxerror_seconds`) has reached its 16 second cap and the
+kernel has said "not synced" at least once in the last 5 minutes, for 10
+minutes in a row. The 5 minutes keep a host that syncs and drops again
+from restarting the 10, and keep the alert up for 5 minutes after the
+host syncs again. That is the node-mixin's `NodeClockNotSynchronising`
+check.
+
+1. Fix the time source on that host, as for
+   [Server clock far off](#server-clock-far-off-sandboxdserverclockoffset).
+   Check that NTP (chrony or systemd-timesyncd) runs, reaches its
+   servers, and is allowed to set the kernel clock.
+2. Once it syncs again, read the offset. If it passed 10 seconds while
+   that host was a server, read the cell's state for every ticket call
+   taken around a leader election in that time (see
+   [Replays and the leader](#replays-and-the-leader)).
 
 ## Audit
 
