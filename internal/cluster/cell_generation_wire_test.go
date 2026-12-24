@@ -39,7 +39,7 @@ func (g *fakeGenGate) cellGenerationLeaderHistory(context.Context) ([]CellGenera
 
 // TestAdmitCellGeneration pins rules 0 to 5 (design note 2.2): which
 // requests reach the handler, and that every mismatch, none included, is a
-// stamped 503 that ran nothing (P2-1, round 3).
+// stamped 503 that ran nothing (P2-1).
 func TestAdmitCellGeneration(t *testing.T) {
 	a, b := genID('a'), genID('b')
 	first := []CellGeneration{{ID: a, Reason: CellGenerationBootstrap, Index: 5}}

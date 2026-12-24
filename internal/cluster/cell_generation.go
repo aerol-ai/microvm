@@ -16,6 +16,9 @@ import (
 // (fsm_cell_generation.go, design note 1.2). One per server. It writes the
 // cell's first id, and the new id a marker asks for (cell_generation_marker.go).
 //
+// "Design note" in the cell generation files is plans/cell-generation-id.md;
+// the section numbers and finding codes (P2-1, C3-1, ...) cited are its own.
+//
 // It follows the lazy bootstrap pattern (Service.EnsureLayer4Ready): an
 // atomic.Bool latch that closes once the FSM holds an id and no marker is
 // pending, and a mutex so one pass runs at a time. Until the latch closes
