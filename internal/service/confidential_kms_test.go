@@ -210,7 +210,7 @@ func waitAttested(t *testing.T, svc *Service, a *fakeAgent, id string, n int) {
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		got, plain, errs := a.delivered()
-		_, busy := svc.identity.inflight.Load(id)
+		busy := svc.identityPushInFlight(id)
 		if len(errs) > 0 || plain != 0 {
 			t.Fatalf("agent errors %v, %d plaintext tokens", errs, plain)
 		}

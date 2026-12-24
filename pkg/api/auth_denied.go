@@ -193,7 +193,7 @@ func (s *Server) recordAuthFailure(r *http.Request, f *authFailure) {
 		// The caller's policy: a refused fleet ticket that named its
 		// caller is Aerol's attempt, recorded with "off" too.
 		ctx := controlplane.ContextWithAccess(r.Context(), f.caller)
-		if !s.service.APIAuditPolicyFor(ctx).Enabled {
+		if !s.service.APIAuditPolicyFor(ctx).Enabled || !s.recordTicketDenial(f.caller, f.reason) {
 			return
 		}
 		route := describeRoute(r)

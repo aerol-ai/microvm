@@ -10,6 +10,15 @@ package main
 // only the intermediate release taught the cluster. `aerolvm upgrade plan`
 // then prints the releases to step through.
 //
+// It is also the oldest data plane this release's servers run beside
+// after a servers-only rollout (checkScopeVersions in
+// internal/cluster/rollout.go). A managed cell's customer may pin its data
+// plane for up to 2 releases that change cluster state (an FSM ops version
+// bump; plans/managed-sandbox-plane.md, Phase 7 item 1). Raising it above
+// the release two state-changing releases back makes the leader refuse the
+// servers' upgrade of a cell pinned that far behind, which breaks that
+// promise: such a release needs the owner's sign-off first.
+//
 // Release B of plans/firecracker-v1.18-kvm.md moves the KVM backend to
 // Firecracker v1.18.0, which cannot load a stop snapshot v1.15.1 made. Only
 // Release A records snapshot formats, boots such a stop fresh from its kept

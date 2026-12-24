@@ -195,3 +195,34 @@ func TestNodeDetailWithNoLeaderOrOnTheLeader(t *testing.T) {
 		}
 	}
 }
+
+// The leader's node reads wait for its term's barrier when they answer
+// from its own copy: LeaderNodeDetail always, NodeDetail when the copy does
+// not know the node. NodeDetail's other answers are this server's own, as
+// on any server, and run no barrier.
+func TestLeaderNodeReadsWaitForTheTermBarrier(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name         string
+		barrierErr   error
+		read         func(c *Cluster) error
+		want         error
+		wantBarriers int32
+	}{
+		{name: "the leader read, ready", read: func(c *Cluster) error { _, err := c.LeaderNodeDetail(ctx, "pod-9", 0); return err }, want: ErrUnknownNode, wantBarriers: 1},
+		{name: "the leader read, not ready", barrierErr: errors.New("quorum lost"), read: func(c *Cluster) error { _, err := c.LeaderNodeDetail(ctx, "pod-9", 0); return err }, want: ErrLeaderReadNotReady, wantBarriers: 1},
+		{name: "a node the leader does not know, ready", read: func(c *Cluster) error { _, err := c.NodeDetail(ctx, "pod-9", 0); return err }, want: ErrUnknownNode, wantBarriers: 1},
+		{name: "a node the leader does not know, not ready", barrierErr: errors.New("quorum lost"), read: func(c *Cluster) error { _, err := c.NodeDetail(ctx, "pod-9", 0); return err }, want: ErrNodeLeaderUnasked, wantBarriers: 1},
+		{name: "an empty node id is its own answer", barrierErr: errors.New("quorum lost"), read: func(c *Cluster) error { _, err := c.NodeDetail(ctx, " ", 0); return err }, want: ErrUnknownNode},
+	} {
+		h := newHookLeader(6)
+		h.barrierErr = tc.barrierErr
+		err := tc.read(h.Cluster)
+		if !errors.Is(err, tc.want) || tc.want == ErrNodeLeaderUnasked && errors.Is(err, ErrUnknownNode) {
+			t.Errorf("%s: %v, want %v", tc.name, err, tc.want)
+		}
+		if got := h.barriers.Load(); got != tc.wantBarriers {
+			t.Errorf("%s: %d barriers, want %d", tc.name, got, tc.wantBarriers)
+		}
+	}
+}

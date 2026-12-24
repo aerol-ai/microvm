@@ -3540,10 +3540,12 @@ write_caddy_env() {
 }
 
 # write_route_dns_resolver routes the ingress zone (and ONLY that zone) to the
-# sandboxd route responder. caddy-l4 dials "{sni}.rt.internal" through the
-# system resolver; sandboxd refuses SB_INGRESS_PROXY_ROUTING at boot if this
-# routing is missing (routedns.ProbeName), so a half-configured node stays on
-# the per-sandbox route path.
+# sandboxd route responder. The release Caddy's aerolvm_route layer4 handler
+# asks the responder itself (#1997), but a Caddy without it (one from Caddy's
+# build service, --allow-unpatched-caddy) dials "{sni}.rt.internal" through
+# the system resolver. sandboxd then refuses SB_INGRESS_PROXY_ROUTING at boot
+# if this routing is missing (routedns.ProbeName), so a half-configured node
+# stays on the per-sandbox route path.
 #
 # WHY a dedicated dummy link, not a resolved.conf.d drop-in: DNS servers in
 # resolved's GLOBAL section serve every name, and Domains=~rt.internal there

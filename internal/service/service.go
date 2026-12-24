@@ -1178,7 +1178,7 @@ func (s *Service) ConfigureSecretProvider(ctx context.Context) error {
 		wrapper = w
 	}
 	p, wrapper, err := secrets.NewProvider(ctx, secrets.ProviderOptions{
-		Name: name, Cipher: s.dataRing(), Store: newSecretBlobStore(s.store), Prebuilt: wrapper,
+		Name: name, Cipher: s.dataRing(), Store: s.secretRowStore(), Prebuilt: wrapper,
 	})
 	if err != nil {
 		return err
@@ -4401,6 +4401,38 @@ func (s *Service) HasLocalSandbox(ctx context.Context, id string) bool {
 	}
 	held, err := s.store.HasSandbox(ctx, id)
 	return held || err != nil
+}
+
+// LocalSandboxInACut is what this node's own store says about id when a
+// forwarded call reaches it while the control cell cannot be reached
+// (cluster/cut_routing.go). held: a live row is here. servable: it may be
+// served with no word from the cell, because it lacks failover.policy=
+// recreate, so the cell does not recreate it elsewhere. A recreate
+// sandbox may be moved by the cell during the cut; it keeps the cut's
+// 503. So does a row this
+// node released for a move (C9): only the cell knows whether the move
+// happened, and the sweep that drops a moved-away row needs the cell, so
+// the row stays here through the cut while the sandbox may run elsewhere.
+// A store error reads as held and not servable, so it never turns into a
+// 404.
+func (s *Service) LocalSandboxInACut(ctx context.Context, id string) (held, servable bool) {
+	if s == nil || s.store == nil || strings.TrimSpace(id) == "" {
+		return false, false
+	}
+	sb, err := s.store.Get(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, false
+	}
+	if err != nil || sb == nil {
+		return true, false
+	}
+	if sb.Status == models.SandboxStatusDestroyed {
+		return false, false
+	}
+	if !s.movedRowFence(sb).IsZero() {
+		return true, false
+	}
+	return true, sb.Failover == nil || !sb.Failover.ShouldRecreate()
 }
 
 // RouteRecheck reports whether the cluster router may route a call once more
@@ -7659,8 +7691,10 @@ func (s *Service) Health(ctx context.Context) (models.HealthStatus, error) {
 
 	clusterTopology := ""
 	clusterNodes := 0
+	var clusterLink *models.ClusterLinkStatus
 	if s.cfg.EnableCluster {
 		clusterTopology = "ok"
+		clusterLink = cellLinkStatus(s.Cluster())
 		if c := s.Cluster(); c != nil {
 			// Health reports node counts and the topology contract, both
 			// of which are identity/role facts.
@@ -7685,6 +7719,7 @@ func (s *Service) Health(ctx context.Context) (models.HealthStatus, error) {
 		ClusterTopology:  clusterTopology,
 		ClusterNodes:     clusterNodes,
 		KeyCustody:       keyCustody,
+		ClusterLink:      clusterLink,
 		KeyRing:          keyRing,
 		DataRingWrapping: s.DataRingWrapping(),
 		Version:          version.Version,
