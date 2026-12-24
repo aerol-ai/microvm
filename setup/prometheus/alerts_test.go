@@ -362,9 +362,26 @@ func TestRootHelperRefusalAlertRule(t *testing.T) {
 // PROMTOOL), and skips without it unless AEROLVM_CHART_TOOLS=require; the
 // go-tests CI job installs promtool and requires it.
 func TestRootHelperRefusalAlertFires(t *testing.T) {
+	promtoolSetupAndChart(t, "sandboxd-rootd-refusals.test.yaml")
+}
+
+// TestGatewaySignerAlertsFire runs promtool's unit tests for the two
+// counter alerts of the gateway signer
+// (testdata/sandboxd-gateway-signer.test.yaml): a node's first reset or
+// refusal fires through the "unless ... offset 15m" branch, a later one
+// through increase(), and a flat counter does not. Same tools rule as
+// TestRootHelperRefusalAlertFires.
+func TestGatewaySignerAlertsFire(t *testing.T) {
+	promtoolSetupAndChart(t, "sandboxd-gateway-signer.test.yaml")
+}
+
+// promtoolSetupAndChart runs a promtool test file from testdata on
+// sandboxd-alerts.yml, then again with the chart's rules in its place.
+func promtoolSetupAndChart(t *testing.T, name string) {
+	t.Helper()
 	root := repoRoot(t)
 	promtool := chartTool(t, "PROMTOOL", "promtool")
-	tests := filepath.Join(root, "setup", "prometheus", "testdata", "sandboxd-rootd-refusals.test.yaml")
+	tests := filepath.Join(root, "setup", "prometheus", "testdata", name)
 	t.Run("setup", func(t *testing.T) {
 		if _, err := runTool(t, root, promtool, "test", "rules", tests); err != nil {
 			t.Fatal(err)
@@ -379,7 +396,7 @@ func TestRootHelperRefusalAlertFires(t *testing.T) {
 		if n := strings.Count(string(raw), setupRules); n != 1 {
 			t.Fatalf("%s names ../sandboxd-alerts.yml %d times in rule_files, want 1", tests, n)
 		}
-		chartTests := filepath.Join(t.TempDir(), "chart-rootd-refusals.test.yaml")
+		chartTests := filepath.Join(t.TempDir(), "chart-"+name)
 		swapped := strings.Replace(string(raw), setupRules, "  - "+chartRulesPath(root)+"\n", 1)
 		if err := os.WriteFile(chartTests, []byte(swapped), 0o600); err != nil {
 			t.Fatal(err)

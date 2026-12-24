@@ -1,0 +1,108 @@
+# promtool unit tests for SandboxdGatewaySignerReset and
+# SandboxdGatewayKeysRefused (sandboxd-alerts.yml, BYOC Phase 4b): the
+# first reset or refusal on a node fires within 15 minutes, though its
+# series is born at 1 where increase() sees no rise; a later one fires
+# through increase(); a flat counter does not. alerts_test.go runs them
+# when promtool is on PATH.
+rule_files:
+  - ../sandboxd-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # The first reset on a gateway: the series appears at 1 and stays there.
+  # It fires at once and clears once the series is 15 minutes old.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_gateway_signer_resets_total{instance="gw1:8080",job="sandboxd",key="wiped"}'
+        values: '_x9 1x30'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "gw1:8080"
+              key: wiped
+            exp_annotations:
+              summary: "a gateway found its signer Secret wiped"
+              description: "gw1:8080 found the gateways' signer Secret wiped: it held less than the keys the cell published. The gateway wrote new keys above them, so sandbox tokens signed before stop working. Only the gateways write that Secret: find who changed it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset"
+      - eval_time: 30m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts: []
+
+  # A later reset on a series that already exists fires through
+  # increase(); the flat counter before it does not.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_gateway_signer_resets_total{instance="gw2:8080",job="sandboxd",key="rolled-back"}'
+        values: '1x30 2x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts: []
+      - eval_time: 33m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "gw2:8080"
+              key: rolled-back
+            exp_annotations:
+              summary: "a gateway found its signer Secret rolled-back"
+              description: "gw2:8080 found the gateways' signer Secret rolled-back: it held less than the keys the cell published. The gateway wrote new keys above them, so sandbox tokens signed before stop working. Only the gateways write that Secret: find who changed it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset"
+
+  # The first refusal on a worker fires at once, and clears once the
+  # series is 15 minutes old.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_gateway_keys_refused_total{instance="w1:8080",job="sandboxd",key="unverified"}'
+        values: '_x9 1x30'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SandboxdGatewayKeysRefused
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SandboxdGatewayKeysRefused
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "w1:8080"
+              key: unverified
+            exp_annotations:
+              summary: "a node refused the gateways' signed keys (unverified)"
+              description: "w1:8080 refused sandbox token key entries (unverified): the data ring did not sign them, or two keys share one key id. Nobody but the gateways can add a key that verifies, so treat an unverified entry as a security incident until a ring rotation step done out of order is ruled out."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-keys-refused"
+      - eval_time: 30m
+        alertname: SandboxdGatewayKeysRefused
+        exp_alerts: []
+
+  # A later refusal fires through increase(); a flat counter does not.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_gateway_keys_refused_total{instance="w2:8080",job="sandboxd",key="conflict"}'
+        values: '3x30 4x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: SandboxdGatewayKeysRefused
+        exp_alerts: []
+      - eval_time: 33m
+        alertname: SandboxdGatewayKeysRefused
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "w2:8080"
+              key: conflict
+            exp_annotations:
+              summary: "a node refused the gateways' signed keys (conflict)"
+              description: "w2:8080 refused sandbox token key entries (conflict): the data ring did not sign them, or two keys share one key id. Nobody but the gateways can add a key that verifies, so treat an unverified entry as a security incident until a ring rotation step done out of order is ruled out."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-keys-refused"
