@@ -103,13 +103,9 @@ func cellLinkStatus(c cluster.Client) *models.ClusterLinkStatus {
 	if !ok {
 		return nil
 	}
-	out := &models.ClusterLinkStatus{State: "down", LinkedCellNodes: st.LinkedCellNodes, LeaderKnown: st.LeaderID != ""}
+	out := &models.ClusterLinkStatus{State: "down"}
 	if st.Up {
 		out.State = "up"
-	}
-	if !st.LastContact.IsZero() {
-		age := int64(time.Since(st.LastContact) / time.Second)
-		out.SecondsSinceContact = &age
 	}
 	return out
 }

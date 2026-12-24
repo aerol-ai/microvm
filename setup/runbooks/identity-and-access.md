@@ -105,7 +105,8 @@ metrics scrapes, which keep working. SSO and the PAT are not affected.
 On a node whose control cell is remote (`SB_CLUSTER_ORCHESTRATOR=remote`),
 the limit is 6 hours, so API tokens keep working through a link cut. A token
 revoked during the cut works on that node until the link is back; the first
-sync after it applies the revoke. Set `SB_IDENTITY_MAX_STALE` lower to shorten
+good sync after that applies the revoke, within about 30 seconds (the
+mirror's retry wait is at most 30 seconds, plus one 5-second poll). Set `SB_IDENTITY_MAX_STALE` lower to shorten
 that window. The warning still fires at 30 seconds; the critical alert fires
 only past the node's own limit. A cut link is the usual cause there: see
 [AerolVMCellUnreachable](kubernetes.md#aerolvmcellunreachable).

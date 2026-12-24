@@ -1852,9 +1852,10 @@ func (a *Agent) doControlPlaneBytes(ctx context.Context, method, publicPath, int
 	}
 	var firstErr error
 	// reached turns true for good once a try may have got to a cell node.
-	// Only a remote-mode call that reached none is ErrOrchestratorUnreachable:
-	// one that may have run keeps its own error, so a create with no name
-	// is never answered with a 503 an SDK would send again.
+	// Only a remote-mode call that reached none is ErrOrchestratorUnreachable
+	// ("nothing ran"); one that may have run keeps its own error, so the
+	// answer never claims less than may have happened (see
+	// ErrOrchestratorUnreachable for what makes a retried create safe).
 	reached := false
 	for _, m := range members {
 		err := a.tryControlPlaneMember(ctx, m, method, publicPath, internalPath, body, out)

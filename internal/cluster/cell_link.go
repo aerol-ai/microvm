@@ -16,8 +16,12 @@ import (
 // this data plane. Nothing ran in the cell, so the call is safe to send
 // again. The API answers 503 orchestrator_unreachable with Retry-After
 // (plans/managed-sandbox-plane.md §5.5, Phase 3 item 4). A call that
-// reached the cell and may have run keeps its own error: never this one,
-// or an SDK would send a create with no name twice.
+// reached the cell and may have run keeps its own error (502 or 504), so
+// the answer stays true: this one says nothing ran. That is not what keeps
+// a retried create from running twice; the SDKs retry 502 and 504 as
+// well, and the create's Idempotency-Key (every SDK sends one) is what
+// makes the retry safe. The split helps a plain HTTP client that retries
+// only a 503.
 var ErrOrchestratorUnreachable = errors.New("cluster: the control cell cannot be reached over the link")
 
 // OrchestratorUnreachableRetryAfterSeconds is the Retry-After for

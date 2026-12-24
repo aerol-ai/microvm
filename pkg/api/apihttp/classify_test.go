@@ -474,6 +474,9 @@ func TestClassifyOrchestratorUnreachable(t *testing.T) {
 		{"no cell node in view", fmt.Errorf("%w: no cell node in view", cluster.ErrOrchestratorUnreachable)},
 		{"every try refused", fmt.Errorf("%w: %w", cluster.ErrOrchestratorUnreachable, refused)},
 		{"wrapped by the caller", fmt.Errorf("cluster: delete placement: %w", fmt.Errorf("%w: %w", cluster.ErrOrchestratorUnreachable, refused))},
+		// A sandbox token minted in a cut (service.IssueSandboxToken's
+		// wrap of doServerJSON's error): it was the catch-all's 400.
+		{"a sandbox token minted in a cut", fmt.Errorf("a server did not sign the token: %w", fmt.Errorf("%w: no cell node in view", cluster.ErrOrchestratorUnreachable))},
 	} {
 		c := Classify(tc.err)
 		if c.Status != http.StatusServiceUnavailable || c.Code != models.ErrorCodeOrchestratorUnreachable ||

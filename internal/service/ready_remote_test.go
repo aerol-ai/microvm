@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync/atomic"
@@ -117,11 +118,13 @@ func TestServiceReadyRemote(t *testing.T) {
 // nodes have no cluster_link.
 func TestHealthReportsTheCellLink(t *testing.T) {
 	noop := func() *cluster.Noop { return cluster.NewNoop("n1", "http://127.0.0.1:1", "127.0.0.1") }
-	seconds := func(n int64) *int64 { return &n }
 	for _, tc := range []struct {
 		name   string
 		client func(now time.Time) cluster.Client
 		want   *models.ClusterLinkStatus
+		// wantJSON is the public answer: /health needs no token, so it
+		// says only up or down (review of #1980, P3-4).
+		wantJSON string
 	}{
 		{name: "flat cluster", client: func(time.Time) cluster.Client { return noop() }},
 		{name: "cluster client that is not remote", client: func(time.Time) cluster.Client {
@@ -130,14 +133,14 @@ func TestHealthReportsTheCellLink(t *testing.T) {
 		{name: "link up", client: func(now time.Time) cluster.Client {
 			return remoteLinkCluster{Noop: noop(), probes: new(atomic.Int32), linkOK: true,
 				link: cluster.CellLink{Up: true, LinkedCellNodes: 2, LeaderID: "orch-1", LastContact: now.Add(-3 * time.Second)}}
-		}, want: &models.ClusterLinkStatus{State: "up", LinkedCellNodes: 2, LeaderKnown: true, SecondsSinceContact: seconds(3)}},
+		}, want: &models.ClusterLinkStatus{State: "up"}, wantJSON: `{"state":"up"}`},
 		{name: "link down for 90 s", client: func(now time.Time) cluster.Client {
 			return remoteLinkCluster{Noop: noop(), probes: new(atomic.Int32), linkOK: true,
-				link: cluster.CellLink{LastContact: now.Add(-90 * time.Second)}}
-		}, want: &models.ClusterLinkStatus{State: "down", SecondsSinceContact: seconds(90)}},
+				link: cluster.CellLink{LeaderID: "orch-1", LastContact: now.Add(-90 * time.Second)}}
+		}, want: &models.ClusterLinkStatus{State: "down"}, wantJSON: `{"state":"down"}`},
 		{name: "never reached the cell", client: func(time.Time) cluster.Client {
 			return remoteLinkCluster{Noop: noop(), probes: new(atomic.Int32), linkOK: true}
-		}, want: &models.ClusterLinkStatus{State: "down"}},
+		}, want: &models.ClusterLinkStatus{State: "down"}, wantJSON: `{"state":"down"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc, _, _ := newServiceRuntimeHarness(t, &recordingRuntime{managed: map[string]*models.SandboxRuntimeState{}})
@@ -164,19 +167,12 @@ func TestHealthReportsTheCellLink(t *testing.T) {
 			if got.ClusterLink == nil {
 				t.Fatal("cluster_link missing")
 			}
-			link := *got.ClusterLink
-			if (link.SecondsSinceContact == nil) != (tc.want.SecondsSinceContact == nil) {
-				t.Fatalf("seconds_since_contact = %v, want %v", link.SecondsSinceContact, tc.want.SecondsSinceContact)
+			if *got.ClusterLink != *tc.want {
+				t.Fatalf("cluster_link = %+v, want %+v", *got.ClusterLink, *tc.want)
 			}
-			if link.SecondsSinceContact != nil {
-				// One second of slack for a slow run.
-				if d := *link.SecondsSinceContact - *tc.want.SecondsSinceContact; d < 0 || d > 1 {
-					t.Fatalf("seconds_since_contact = %d, want %d", *link.SecondsSinceContact, *tc.want.SecondsSinceContact)
-				}
-			}
-			link.SecondsSinceContact, tc.want.SecondsSinceContact = nil, nil
-			if link != *tc.want {
-				t.Fatalf("cluster_link = %+v, want %+v", link, *tc.want)
+			raw, err := json.Marshal(got.ClusterLink)
+			if err != nil || string(raw) != tc.wantJSON {
+				t.Fatalf("cluster_link on the wire = %s (%v), want %s", raw, err, tc.wantJSON)
 			}
 		})
 	}

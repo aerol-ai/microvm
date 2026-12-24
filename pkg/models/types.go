@@ -1708,26 +1708,21 @@ type HealthStatus struct {
 	KeyCustody string `json:"key_custody,omitempty"`
 	// ClusterLink is a remote-mode node's link to its control cell
 	// (SB_CLUSTER_ORCHESTRATOR=remote); nil on every other node. A down
-	// link never changes Status: the node keeps serving calls on running
-	// sandboxes (plans/managed-sandbox-plane.md §5.5).
+	// link never changes Status, so liveness passes through a cut
+	// (plans/managed-sandbox-plane.md §5.5).
 	ClusterLink *ClusterLinkStatus `json:"cluster_link,omitempty"`
 	Version     string             `json:"version"`
 }
 
-// ClusterLinkStatus is HealthStatus.ClusterLink. /health is public, so it
-// names no node.
+// ClusterLinkStatus is HealthStatus.ClusterLink. /health needs no token,
+// so it says only whether the link is up: no node, no session count, and
+// no time of the last contact, which would tell anyone when a cut began
+// (the window in which a token revoked during it still works). The detail
+// is on /v1/metrics, which needs metrics.read:
+// aerolvm_cluster_cell_link_up and aerolvm_cluster_link_sessions_open.
 type ClusterLinkStatus struct {
 	// State is "up" or "down".
 	State string `json:"state"`
-	// LinkedCellNodes is how many cell nodes a gateway holds a link
-	// session to; always 0 on a worker, which reaches the cell through
-	// its gateways.
-	LinkedCellNodes int `json:"linked_cell_nodes"`
-	// LeaderKnown says this node knows the cell's current leader.
-	LeaderKnown bool `json:"leader_known"`
-	// SecondsSinceContact is the age of this node's last successful call
-	// to the cell; absent when it has made none since it started.
-	SecondsSinceContact *int64 `json:"seconds_since_contact,omitempty"`
 }
 
 type ExecRequest struct {

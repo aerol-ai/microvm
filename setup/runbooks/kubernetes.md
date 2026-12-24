@@ -1027,15 +1027,16 @@ While the link is down:
   `Retry-After` instead of a closed port.
 - API tokens keep working up to `SB_IDENTITY_MAX_STALE` into the cut (6
   hours by default in this mode). A token revoked during the cut stops
-  working as soon as the link is back.
+  working within about 30 seconds of the link coming back.
 - A gateway that restarts during the cut stays not ready until the link
   is back: it has nothing to route from yet. Do not restart gateways to
   "fix" a cut.
 
 **Check.**
 
-- `GET /health` on a gateway: `cluster_link.state` is `down`, and
-  `seconds_since_contact` says how long ago it last reached the cell.
+- `GET /health` on a gateway: `cluster_link.state` is `down`. For how
+  long and on which pods, graph `aerolvm_cluster_cell_link_up` (on
+  `/v1/metrics`, which needs `metrics.read`).
 - The gateway's log: look for `cluster link: session to orchestrator
   ended` and `cluster link: dial orchestrator failed`. The error on the
   dial line says whether the connection or the TLS handshake failed.
@@ -1054,6 +1055,39 @@ While the link is down:
 - Want tokens to stop sooner in a long cut? Set `SB_IDENTITY_MAX_STALE`
   lower on the gateways and workers. Calls with API tokens then answer 503
   once that time has passed.
+
+## AerolVMGatewayCellLinkDown
+
+**What it means.** One gateway (the `pod` label) has had no link to the
+control cell (the `cell` label) for over 5 minutes, while another gateway
+of the same install still has one. So the cell is up and the path from
+the other gateways works; the fault is on this pod or its node.
+
+The gateway stays ready, so the load balancer keeps sending it
+connections. Behind the L4 LoadBalancer, the clients whose connections
+land on it get 503 `orchestrator_unreachable` on every call that needs
+the cell (creates, deletes, and calls whose sandbox it must look up),
+while the same calls work through the other gateways. With three
+gateways, that is about one client in three.
+
+**Check.**
+
+- `GET /health` on that pod: `cluster_link.state` is `down`; on the
+  others it is `up`.
+- The pod's log: look for `cluster link: dial orchestrator failed`. The
+  error says whether the connection or the TLS handshake failed.
+- What is different about this pod: its node (a firewall or route on that
+  node only), its network policy, or a DNS answer that pod got.
+
+**Fix.**
+
+- Delete the pod. Its replacement stays out of the load balancer until it
+  reaches the cell and loads its placements, so clients go to the healthy
+  gateways in the meantime. If the new pod lands on the same node and
+  stays not ready, the fault is the node: cordon it and delete the pod
+  again.
+- If every gateway loses its link, this alert stops and
+  [AerolVMCellUnreachable](#aerolvmcellunreachable) fires instead.
 
 ## SandboxdEdgeCertExpiring
 

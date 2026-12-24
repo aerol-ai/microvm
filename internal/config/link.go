@@ -149,9 +149,10 @@ const MaxLinkLanes = 16
 // remote-mode node (plans/managed-sandbox-plane.md ER6 item 10): API tokens
 // keep working 6 hours into a link cut, where a flat cluster's 60 s would
 // lock every caller out of their running sandboxes within a minute. A
-// token revoked during a cut stops working when the link is back and the
-// mirror replays the revoke; a customer who wants a shorter window sets
-// SB_IDENTITY_MAX_STALE.
+// token revoked during a cut stops working once the mirror's next good sync
+// replays the revoke: within about 30 s of the link coming back (the
+// mirror's retry backoff is capped at 30 s, plus one 5 s poll). A customer
+// who wants a shorter window sets SB_IDENTITY_MAX_STALE.
 const DefaultRemoteIdentityMaxStale = 6 * time.Hour
 
 // orchestratorRemoteEnv reports SB_CLUSTER_ORCHESTRATOR=remote for the
