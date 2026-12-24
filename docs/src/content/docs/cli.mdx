@@ -517,6 +517,7 @@ aerolvm token revoke tok_7Hq2aBcDeFgH
 ```
 
 - **`create`** prints the new token on stdout, and only this once. Store it right away. All four flags are required. `--team '*'` means every team, and `auditor` and `admin` need it.
+- **`--role enrollment`** (with `--team '*'`) makes a remote install's [enrollment credential](/cluster/security/#the-enrollment-credential). It can only make worker and ingress join tokens, read the members and the upgrade, and run node steps on that install's own nodes.
 - **`list`** shows each token's ID, name, role, team, expiry and creator. It never shows a secret.
 - **`revoke`** takes the ID (`tok_…`) or the token itself. It succeeds even when the token is already gone. Every server stops accepting it within seconds.
 - `create` and `revoke` need an admin. `list` needs an auditor or an admin.

@@ -46,7 +46,9 @@ func (r TokenRecord) Validate() error {
 		return fmt.Errorf("%w: id %q", ErrInvalidTokenRecord, r.ID)
 	case !identitywire.ValidTokenName(r.Name):
 		return fmt.Errorf("%w: name %q", ErrInvalidTokenRecord, r.Name)
-	case !r.Role.Valid():
+	case !r.Role.ValidTokenRole():
+		// A token may also be the enrollment credential, which no identity
+		// file or OIDC binding can name.
 		return fmt.Errorf("%w: role %q", ErrInvalidTokenRecord, r.Role)
 	case len(r.SecretHash) != 32:
 		return fmt.Errorf("%w: secret hash is %d bytes", ErrInvalidTokenRecord, len(r.SecretHash))

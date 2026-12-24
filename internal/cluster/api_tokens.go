@@ -118,11 +118,17 @@ func (r APITokenWriteResponse) err() error {
 }
 
 // WriteAPIToken creates or revokes a token. The leader checks the upgrade
-// gate and applies; a follower forwards one hop to the leader. The proposer
-// stamps the time into the entry, so every replica applies the same one.
+// gate and applies; a follower forwards one hop to the leader. The
+// enrollment gate runs first, on both. The proposer stamps the time into
+// the entry, so every replica applies the same one.
 func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (APITokenWriteResponse, error) {
 	if c == nil || c.raft == nil || c.raft.raft == nil {
 		return APITokenWriteResponse{}, fmt.Errorf("cluster: node holds no placement state")
+	}
+	// Before the forward, on every server: an older leader has no such
+	// check, and would propose an enrollment token its own build refuses.
+	if err := c.enrollmentTokenWriteAllowed(req); err != nil {
+		return APITokenWriteResponse{}, err
 	}
 	if c.raft.raft.State() != raft.Leader {
 		var out APITokenWriteResponse

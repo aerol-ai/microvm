@@ -397,6 +397,11 @@ type notifyCloseConn struct {
 	closed chan struct{}
 }
 
+// LocalAddr marks every request on this stream as one that came over the
+// link (ArrivedOverLink): http.Server puts the connection's local address
+// on each request's context.
+func (c *notifyCloseConn) LocalAddr() net.Addr { return linkCallAddr{c.Conn.LocalAddr()} }
+
 func (c *notifyCloseConn) Close() error {
 	err := c.Conn.Close()
 	c.once.Do(func() { close(c.closed) })

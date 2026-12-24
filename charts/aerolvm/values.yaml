@@ -820,7 +820,11 @@ cluster:
       # change reaches running gateways without a restart.
       endpoints: []
       # A Secret in this namespace whose key "token" is this install's
-      # enrollment credential on the orchestrator. Make it first.
+      # enrollment credential on the orchestrator. Make it first: an API
+      # token made on the orchestrator with role enrollment and team '*'
+      # (aerolvm token create --role enrollment). It may only make worker
+      # and gateway join tokens, read the members and the rollout, and run
+      # node steps on this install's own nodes.
       enrollmentSecret: ""
       # A Secret in this namespace whose key "ca.crt" is the CA bundle the
       # operator trusts apiURL by. Empty: the system roots.
