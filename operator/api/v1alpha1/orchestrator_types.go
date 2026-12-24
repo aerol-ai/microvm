@@ -107,7 +107,13 @@ type DataRingSpec struct {
 	// +optional
 	VaultTokenSecret *corev1.LocalObjectReference `json:"vaultTokenSecret,omitempty"`
 	// RewrapGeneration, raised, rewraps the data ring under the key
-	// store's newest key version (plans/managed-sandbox-plane.md 4a.1).
+	// store's newest key version, or under the key keyStoreSecret names
+	// now (plans/managed-sandbox-plane.md 4a.1). A move to another AWS KMS
+	// key lists both keys in keyStoreSecret's
+	// SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS before it names the new one, and
+	// the old key is disabled only once every pod has the new file and,
+	// one hourly sweep after the last pod moved to the new key,
+	// aerolvm_key_rows_stale is 0 on every gateway and worker.
 	// The operator runs one Job, under the workers' service account and
 	// with no Kubernetes API rights, that hands back the new file; the
 	// operator checks it is the same ring and writes it to
@@ -136,10 +142,11 @@ type DataRingStatus struct {
 	Fingerprint string `json:"fingerprint"`
 	// WrappingKey is what a wrapped ring is wrapped under: the provider,
 	// its key and, for Vault, the key versions. Once the cell has started
-	// it changes only through dataRing.rewrapGeneration: a Secret wrapped
-	// under anything else (a GitOps tool that put an old file back, say)
-	// is refused with the DataRing condition, and the nodes keep their
-	// file.
+	// it changes only through dataRing.rewrapGeneration, or through a
+	// Vault rotation step that adds a key under a newer version of the
+	// same transit key: a Secret wrapped under anything else (a GitOps
+	// tool that put an old file back, say) is refused with the DataRing
+	// condition, and the nodes keep their file.
 	// +optional
 	WrappingKey string `json:"wrappingKey,omitempty"`
 	// Keys are every key the ring has had since the cell recorded it,
@@ -154,8 +161,9 @@ type DataRingStatus struct {
 	CurrentKey int64 `json:"currentKey,omitempty"`
 	// AcceptedOverride is the aerolvm.io/accept-data-ring value the
 	// operator last acted on. A value names one move, from the state the
-	// cell was at to the ring it let in, so once used it lets nothing
-	// else through, left on the cell or put back later.
+	// cell was at to the one ring file it let in (its keys and how they
+	// are wrapped), so once used it lets nothing else through, left on
+	// the cell or put back later.
 	// +optional
 	AcceptedOverride string `json:"acceptedOverride,omitempty"`
 	// Rewrap is the last rewrap dataRing.rewrapGeneration asked for.
@@ -171,6 +179,13 @@ type DataRingKey struct {
 	State string `json:"state"`
 	// Check is the key's check value, in hex.
 	Check string `json:"check"`
+	// Version is the key-store version this key is wrapped under, such as
+	// vault:v2; empty for a retired key and for AWS KMS. A Vault rotation
+	// step that only adds keys under a newer version of the same transit
+	// key goes through on its own; a key recorded here under another
+	// version is an older file, and is refused.
+	// +optional
+	Version string `json:"version,omitempty"`
 }
 
 // DataRingRewrapStatus is one rewrap of a remote cell's data ring.
