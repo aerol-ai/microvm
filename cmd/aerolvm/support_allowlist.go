@@ -204,6 +204,7 @@ var supportSettings = map[string]settingRule{
 	"SB_CLUSTER_EXTERNAL_CA":          isBool,
 	"SB_CLUSTER_INSECURE_GOSSIP":      isBool,
 	"SB_CLUSTER_INSECURE_CREDENTIALS": isBool,
+	"SB_CLUSTER_RAFT_REQUIRE_ROLE":    isBool,
 	"SB_AUDIT_INDEX_ENABLED":          isBool,
 	"SB_AUDIT_EXPORT_BACKEND":         oneOf("noop", "stdout", "file", "webhook", "s3", "bus"),
 	"SB_AUDIT_OVERFLOW_POLICY":        oneOf("gap", "spill"),
