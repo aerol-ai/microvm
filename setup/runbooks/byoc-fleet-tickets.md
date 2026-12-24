@@ -40,6 +40,7 @@ cell.
 | Routes | Taken from |
 |---|---|
 | Node care: drain, cordon, uncordon, evacuate, upgrade-prepare | A ticket, or the customer's admin |
+| The brake release (`POST /v1/cluster/brake/release`, `cluster-brake.md`) | A ticket for `cluster.brake-release`, or the customer's admin. A ticket names one person at Aerol, who goes in the audit record. |
 | Rollouts (`POST /v1/cluster/upgrade` and its stop, resume, finalize, rollback), release file uploads, leader transfer | A ticket, the cell's PAT (break-glass), a server of the cell, or the cell's Kubernetes operator token. The customer's people and tokens get `403` (`aerol_only`). |
 | Join tokens (`POST /v1/cluster/join-tokens`) | A server join token: a ticket for `cluster.server-join-token`, the cell's PAT, a server of the cell, or the cell's Kubernetes operator token; everyone else gets `403` (`byoc-route-wall.md`). A worker or ingress join token: the customer's admin or the enrollment credential. A ticket that asks for one gets `403` ("a fleet ticket makes a server join token only"). |
 | Every other admin route: node and placement deletes, join token revokes, API tokens, the deny list, signing start and end, single-node upgrades | The customer's admin only. A ticket gets `403` (`wrong_route`). |

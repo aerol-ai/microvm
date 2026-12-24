@@ -1777,6 +1777,14 @@ type Config struct {
 	// A crash sends no notice and still gets only the grace. 0 turns the
 	// wait off; a window no longer than the grace changes nothing.
 	ClusterRestartWindow time.Duration
+	// ClusterBrake turns on the mass-death brake (brake.go): SB_CLUSTER_BRAKE,
+	// on by default only on an orchestrator node with SB_CLUSTER_LINK_LISTEN.
+	// ClusterBrakeShare is the share of workers that may die inside one
+	// ClusterBrakeWindow before the leader holds every move and orphaning
+	// it cannot confirm (SB_CLUSTER_BRAKE_SHARE, SB_CLUSTER_BRAKE_WINDOW).
+	ClusterBrake       bool
+	ClusterBrakeShare  float64
+	ClusterBrakeWindow time.Duration
 	// OwnershipLeaseFile is where a cluster worker writes its ownership lease
 	// for the runtime supervisor to enforce with sandboxd down
 	// (SB_OWNERSHIP_LEASE_FILE, internal/ownerlease; default empty: not
@@ -3944,6 +3952,9 @@ func load(keyTool bool) (Config, error) {
 	// The link's listeners first: the admin token listener's port check
 	// (loadPATScopeConfig) must see them.
 	if err := cfg.loadLinkConfig(); err != nil {
+		return Config{}, err
+	}
+	if err := cfg.loadBrakeConfig(); err != nil {
 		return Config{}, err
 	}
 	if err := cfg.loadFleetTicketConfig(); err != nil {

@@ -449,6 +449,10 @@ step_run() {
   verify verify-ok
   ok verify_ok
   check verify-ok "$rc" "verify passes, every rule (a docker probe sandbox too), and says the edge serves the Secret's certificate"
+  # Pebble's root is not one the verify Job trusts: the chain rule warns,
+  # and verify still passes (review of #1940, P3-R2-6).
+  ok edge_rule verify-ok WARN "edge certificate's chain"
+  check verify-chain-warns "$rc" "the chain rule warns about Pebble's root, which the verify Job does not trust, and verify still passes"
 
   # p2-1
   step_p21 "$expiry"
@@ -503,6 +507,18 @@ step_p21() {
   done
   check p2-1-metric "$bad" "the Secret's new certificate (its key is not the Secret's; notAfter $(not_after "$saved/other.crt")) is refused: reload failures$before ->$after; every gateway serves the Pebble one, and its metric stays $1"
   say "  $(cut -c1-330 "$sd/evidence/p21-$pod.log")"
+  # The edge's own check (caddymod tls-pairs) held the reload back, so
+  # Caddy never refused one: the trigger of the #1958 wedge never happens.
+  bad=0
+  for pod in $(gateways); do
+    grep -q "the edge would refuse these certificate files" "$sd/evidence/p21-$pod.log" || bad=1
+    # Caddy logs the check's own 422 ("load_files[0] ..."): it ran in this
+    # edge. A refused reload would log "loading new config: ..." instead.
+    kc -n "$ns" logs "$pod" -c edge --since=10m > "$sd/evidence/p21-$pod.edge.log" 2>/dev/null || bad=1
+    grep -q "load_files\\[0\\].*private key does not match public key" "$sd/evidence/p21-$pod.edge.log" || bad=1
+    ! grep -q "loading new config.*private key does not match public key" "$sd/evidence/p21-$pod.edge.log" || bad=1
+  done
+  check p21-held-back "$bad" "each gateway's sandboxd held the reload back on the edge's own check, the check ran in each edge, and no Caddy refused a reload"
   verify verify-p21
   ok grep -q "^FAIL the edge certificate.*serves another certificate" "$sd/evidence/verify-p21.edge"
   check p2-1-verify "$rc" "verify fails: the edge serves another certificate than the Secret's"

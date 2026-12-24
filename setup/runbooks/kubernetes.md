@@ -816,15 +816,47 @@ certificate than the one served, see
 
 ## AerolVMEdgeCertReloadFailing
 
-**What it means.** The edge certificate's Secret changed, and Caddy
-refused the new one on at least one pod for 10 minutes. sandboxd tries
+**What it means.** The edge certificate's Secret changed, and the edge
+did not take the new one on at least one pod for 10 minutes. sandboxd tries
 again once a minute. Until a reload works, the edge serves the certificate
 before, so a renewal that looks done in cert-manager is not what clients
 get. A pod that restarts loads the new files and may then fail to start
 its edge.
 
-**Check.** The pod's sandboxd log has Caddy's reason:
-`kubectl -n <namespace> logs <pod> -c agent | grep "did not reload"`.
+Before each reload, the edge checks the new files the way Caddy loads
+them. When Caddy would refuse them, sandboxd does not send the reload, and
+its log says "the edge would refuse these certificate files". This matters
+because a refused reload is what set off the edge's hang about an hour
+later ([below](#the-edge-stops-serving-tls-about-an-hour-after-a-refused-certificate)).
+An edge image from before this check has no check, so Caddy refuses the
+reload itself.
+
+The check guards only sandboxd's reload. Caddy reads the files again on
+any change to the edge's config: a `tls` port exposure, the layer4 setup,
+and on a node without proxy routing every sandbox route. Until the Secret
+is fixed, those changes fail too, and their error says "the edge refused
+this config change: Caddy loads its certificate files again on every
+change, and they do not load".
+
+A reload counts as done only once the edge serves the new certificate.
+sandboxd and the edge read the Secret from two volumes, and the kubelet
+updates each on its own. If sandboxd's copy changes first, the reload
+loads the edge's old files. sandboxd then logs "caddy reloaded its
+certificates, but the edge serves another one than the file", counts a
+failure, and reloads again at the next check. One such line during a
+renewal is normal. If the edge still serves the other certificate, the
+next reloads come later each time: 2, 4, 8, then 15 minutes after the
+miss, because each reload closes WebSocket and terminal sessions through
+the edge 10 minutes later. In between, sandboxd logs "the edge still
+serves another one than the file; waiting before the next reload" and
+counts a failure each minute, so the alert fires as before. Lines that go
+on mean the edge's copy of the Secret does not change. A reload whose
+handshake fails (the edge lost its `:443` listener) is not sent again:
+sandboxd looks again each minute, and the edge audit puts the listener
+back.
+
+**Check.** The pod's sandboxd log has the reason:
+`kubectl -n <namespace> logs <pod> -c agent | grep -e "did not reload" -e "serves another one"`.
 Most often `tls.key` does not match `tls.crt`: compare their public keys,
 `openssl x509 -noout -pubkey -in tls.crt` and
 `openssl pkey -pubout -in tls.key`.
@@ -856,8 +888,8 @@ asks for both; check `edge.domain`. A certificate you brought
 
 **What it means.** For 10 minutes, every TLS handshake a pod's sandboxd
 made with its own edge failed. sandboxd makes one a minute, for
-`<domain>`, to the edge's local TLS site: the site the edge's `:443`
-listener hands the API host to. When that fails, the API host and sandbox
+`<domain>`, through the edge's `:443` listener, as clients connect. When
+that fails, the API host and sandbox
 links fail through that pod too. While it lasts, the pod's
 `aerolvm_edge_cert_not_after_unix` and `aerolvm_edge_cert_names_missing`
 read 0, "not known", so the other certificate alerts stay quiet.
@@ -867,9 +899,11 @@ each worker, and without gateways the one AerolVM pod. The alert names
 the pod. It fires once per pod, so a fault on many pods sends many
 alerts: group them by `alertname` in Alertmanager.
 
-The handshake does not pass through `:443` itself. An edge that answers
-on its local site but has lost its `:443` listener (see step 2 of the fix
-below) reads as up: test a sandbox link too.
+An edge that restarted alone has lost its `:443` listener and the sandbox
+routes, which sandboxd installs. sandboxd checks for them once a minute
+and puts them back (its log: `edge audit: the edge's Caddy lost what
+sandboxd installed`), so that alone does not last 10 minutes. If the log
+says `edge audit failed`, the reason follows it.
 
 **Check.**
 
@@ -901,13 +935,24 @@ load the same Secret, so that is often all of them at once. The pods stay
 Running and Ready. Putting a good certificate in the Secret does not end
 it.
 
-**Cause.** A lock wedge in upstream Caddy and certmagic, at the versions
-AerolVM ships. When Caddy refuses a certificate, its certificate cache is
-left pointing at the half-loaded config. certmagic's OCSP check, once an
-hour, then panics in that config while it holds the cache's lock, and the
-lock is never released. The next reload waits for ever, and every
-handshake waits behind it. Details, the upstream code and the fix that is
-coming are in [#1958](https://github.com/aerol-ai/microvm/issues/1958).
+**Cause.** A lock wedge in upstream Caddy and certmagic. When Caddy
+refuses a certificate, its certificate cache is left pointing at the
+half-loaded config. certmagic's OCSP check, once an hour, then panics in
+that config while it holds the cache's lock, and the lock is never
+released. The next reload waits for ever, and every handshake waits behind
+it. Details and the upstream code are in
+[#1958](https://github.com/aerol-ai/microvm/issues/1958).
+
+Two changes guard against it. An edge image built with
+`caddymod/patches` has the bug fixed
+([edge-certificate-reload.md](edge-certificate-reload.md) shows how to
+check a Caddy binary). And sandboxd now asks the edge to check a changed
+pair before it sends the reload, so its reload never sends a pair Caddy
+would refuse ([AerolVMEdgeCertReloadFailing](#aerolvmedgecertreloadfailing)).
+Other changes to the edge's config still make Caddy read the files, and
+Caddy still refuses those while the pair is bad. With the patched Caddy
+that no longer hangs the edge.
+An older edge image has neither, so the steps below are still for it.
 
 **Fix.** First correct the Secret: a matching `tls.crt` and `tls.key`
 (with cert-manager, delete the Secret and it issues a new pair). Restart
@@ -963,11 +1008,15 @@ Why each step:
    other way today to restart only the edge. The finished debug container
    stays listed in the pod until the pod is replaced.
 2. The new Caddy starts with only its base config: no `:443` listener and
-   no sandbox routes. sandboxd puts them back when it starts, and not
-   before ([#1967](https://github.com/aerol-ai/microvm/issues/1967)):
-   sandbox links through this pod stay down until step 2. A sandboxd
-   restart is the same event as an agent upgrade: sandboxes keep running.
-   You need permission to create `pods/exec`.
+   no sandbox routes. sandboxd checks for them once a minute and puts them
+   back ([#1967](https://github.com/aerol-ai/microvm/issues/1967)); its
+   log then has `edge audit: the edge's Caddy lost what sandboxd
+   installed`. An older sandboxd, whose metrics have no
+   `aerolvm_edge_config_repairs_total`, puts them back only when it
+   starts: sandbox links through this pod stay down until step 2. Step 2
+   also makes sandboxd reload the corrected certificate at once. A
+   sandboxd restart is the same event as an agent upgrade: sandboxes keep
+   running. You need permission to create `pods/exec`.
 
 Which process matches:
 
@@ -1118,9 +1167,11 @@ in `setup/prometheus/sandboxd-alerts.yml`. Read Caddy's log
 and follow that entry. To restart the edge after the certificate is
 right: `systemctl restart caddy`. A wedged Caddy does not stop when asked,
 so systemd kills it when the unit's stop timeout ends. Then
-`systemctl restart sandboxd`: the new Caddy has only its base config, and
-sandboxd puts its routes back when it starts. Sandboxes keep running
-through both.
+`systemctl restart sandboxd`: the new Caddy has only its base config.
+sandboxd puts its routes back within a minute on its own, but the restart
+also reloads the corrected certificate at once, and an older sandboxd
+(no `aerolvm_edge_config_repairs_total` in its metrics) puts them back
+only when it starts. Sandboxes keep running through both.
 
 ## SandboxdEdgeCertReadFailing
 
@@ -1164,6 +1215,44 @@ runbook: [Data ring copy refused](secrets-and-audit.md#data-ring-copy-refused).
 
 **Check.** Read the `DataRing` condition on the AerolCluster, then the
 pod's log for the line that names the file and the key.
+
+## SandboxdClusterBrakeHeld
+
+**What it means.** The leader is holding the failover of nodes it may not
+call dead. This alert and the six below are the same rules as in
+`setup/prometheus/sandboxd-alerts.yml`, so they keep those names and their
+runbook: [Mass-death brake](cluster-brake.md#sandboxdclusterbrakeheld).
+They only fire in a cell with remote workers, or with
+`SB_CLUSTER_BRAKE=true`.
+
+**Check.** The alert's `aerolvm_cluster` is the cell. Run `aerolvm brake`
+against it, then follow the runbook above.
+
+## SandboxdClusterNodeUnheardTooLong
+
+A node has been unheard for more than 15 minutes. See
+[the runbook](cluster-brake.md#sandboxdclusternodeunheardtoolong).
+
+## SandboxdClusterGatewayVeto
+
+A gateway names a worker alive whose own link has been down for 10
+minutes. See [the runbook](cluster-brake.md#sandboxdclustergatewayveto).
+
+## SandboxdClusterLivenessViewsDisagree
+
+See [the runbook](cluster-brake.md#sandboxdclusterlivenessviewsdisagree).
+
+## SandboxdClusterLivenessReportsRefused
+
+See [the runbook](cluster-brake.md#sandboxdclusterlivenessreportsrefused).
+
+## SandboxdClusterGraceBelowWorkerLease
+
+See [the runbook](cluster-brake.md#sandboxdclustergracebelowworkerlease).
+
+## SandboxdClusterLinkServersMissing
+
+See [the runbook](cluster-brake.md#sandboxdclusterlinkserversmissing).
 
 ## Alerts still to come
 

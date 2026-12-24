@@ -71,7 +71,7 @@ var reviewedOwnerScopeUses = map[string]scopeUse{
 // of issue #537, and nothing else.
 var reviewedHostCapableUses = map[string]scopeUse{
 	"hostCapable":                          {0, "the predicate"},
-	"Service.validateCreateMounts":         {1, "raw host-side mounts"},
+	"refuseRawMounts":                      {1, "raw host-side mounts (validateCreateMounts, and the cluster router's CheckCreateHostPowers)"},
 	"Service.createIsolateSandbox":         {1, "file:// bundle refs read off the host"},
 	"Service.persistCustomDomainsOnCreate": {1, "custom domains on create without a DNS proof"},
 	"Service.BindCreateCustomDomains":      {1, "custom domains on create without a DNS proof, on the server that binds them"},

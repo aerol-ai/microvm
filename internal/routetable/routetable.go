@@ -373,6 +373,7 @@ var apiRows = map[string]Row{
 	"POST /v1/identity/keys/rotate":   admin,
 
 	// Fleet admin: reads.
+	"GET /v1/cluster/brake":                         call,
 	"GET /v1/cluster/leader":                        call,
 	"GET /v1/cluster/members":                       enrolled(call),
 	"GET /v1/cluster/join-tokens":                   call,
@@ -433,6 +434,10 @@ var apiRows = map[string]Row{
 	// Worker and gateway tokens stay the customer's admin's and the
 	// enrollment credential's.
 	"POST /v1/cluster/join-tokens": enrolled(fleet(ServerJoinTokenAction)),
+	// The brake release (D23): the customer's admin, or the fleet manager
+	// with a ticket for cluster.brake-release. It frees only the nodes held
+	// at that moment, by ID, and is audited with its caller.
+	"POST /v1/cluster/brake/release": fleet("cluster.brake-release"),
 
 	// Fleet admin: writes that need the customer's admin. Placement
 	// deletes, node deletes, token admin (except a server join token) and
@@ -486,6 +491,7 @@ var apiRows = map[string]Row{
 	"GET /v1/cluster/internal/drain/{id}":                 peer,
 	"GET /v1/cluster/internal/drained-nodes":              peer,
 	"GET /v1/cluster/internal/enrollment-node/{id}":       peer,
+	"GET /v1/cluster/internal/node-detail/{id}":           peer,
 	"GET /v1/cluster/internal/node-storage-retirements":   peer,
 	"GET /v1/cluster/internal/placement-by-name/{name}":   peer,
 	"GET /v1/cluster/internal/placement/{id}":             peer,

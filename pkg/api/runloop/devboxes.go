@@ -158,6 +158,9 @@ func (h *handlers) waitForDevboxStatus(w http.ResponseWriter, r *http.Request, i
 		if f, ok := h.creates.get(id); ok {
 			signal = f.done
 		}
+		if h.testBeforeStatusSleep != nil {
+			h.testBeforeStatusSleep(id)
+		}
 		if !sleepUntil(r.Context(), deadline, statusPollInterval, signal) {
 			return
 		}

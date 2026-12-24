@@ -55,10 +55,20 @@ func AuthenticatedPeerNodeID(r *http.Request) (string, error) {
 // IsLivePeer reports whether nodeID is present and alive in the caller's
 // current gossip view. It deliberately uses the local view: authenticating a
 // forwarded request must not recurse through another cluster HTTP request.
+// On a remote cell's server, a node behind the link is alive when the
+// dead-owner loop's verdict says so (Cluster.livePeer): the worker's lease
+// reads pass this check, so the check and the loop give one answer.
 func IsLivePeer(c Client, nodeID string) bool {
 	nodeID = strings.TrimSpace(nodeID)
 	if c == nil || nodeID == "" {
 		return false
+	}
+	if judge, ok := c.(interface {
+		livePeer(string) (bool, bool)
+	}); ok {
+		if alive, judged := judge.livePeer(nodeID); judged {
+			return alive
+		}
 	}
 	if lookup, ok := c.(interface {
 		LookupMember(string) (Member, bool)
