@@ -130,6 +130,14 @@ type ArtifactCatalogRequest struct {
 	// peer handler overrides it with the authenticated identity; a node may
 	// only ever ask for its own.
 	ForNodeID string `json:"for_node_id,omitempty"`
+	// ID makes the read a point lookup of (Tenant, ID): the page holds that
+	// row from the first publisher, in node order, that holds it, or no
+	// row, and never a cursor (route-wall review round 3 N4: a remote
+	// gateway's template miss read the whole catalogue, up to 512 pages).
+	// Publishers and PublisherEpoch are as for a walk. A server older than
+	// the field ignores it and answers the walk's first page, so a reader
+	// checks each row's id, and a cursor tells it to walk on.
+	ID string `json:"id,omitempty"`
 }
 
 // ArtifactCatalogSnapshot is one node's whole inventory of one kind, as the
@@ -691,6 +699,17 @@ func (f *placementFSM) artifactCatalogPage(req ArtifactCatalogRequest) ArtifactC
 		if pending := state.Pending[forNode].Epoch; pending > page.PublisherEpoch {
 			page.PublisherEpoch = pending
 		}
+	}
+	if id := strings.TrimSpace(req.ID); id != "" {
+		// One map lookup per publisher, not a walk of every row.
+		key := artifactCatalogRowKey(tenant, id)
+		for _, nodeID := range nodeIDs {
+			if row, ok := state.Committed[nodeID].Rows[key]; ok {
+				page.Rows = []ArtifactCatalogRow{row}
+				break
+			}
+		}
+		return page
 	}
 
 	// The walk is ordered by (node, id) so the cursor is a single comparable

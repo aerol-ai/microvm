@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 )
 
@@ -19,7 +18,7 @@ import (
 // forwards it (internal/cluster/forward.go). A sandbox call that reached
 // an orchestrator node at Aerol would carry the customer's data through
 // Aerol, and through the link back to the worker. So such a node mounts
-// its routes through controlOnlyMux.
+// its routes behind the route gate (route_gate.go) with this rule on.
 //
 // One rule, read from each route's own permission, so a new route needs
 // no list of its own:
@@ -42,45 +41,6 @@ var sandboxRoutesRefused = expvar.NewInt("aerolvm_api_sandbox_routes_refused_tot
 
 // sandboxFacades are whole sandbox surfaces.
 var sandboxFacades = []string{"/daytona", "/e2b", "/runloop"}
-
-// controlOnlyMux mounts routes for a node that serves no sandbox route.
-type controlOnlyMux struct{ next apihttp.Mux }
-
-func (m controlOnlyMux) Handle(pattern string, h http.Handler) {
-	if isSandboxFacade(pattern) {
-		m.next.Handle(pattern, http.HandlerFunc(refuseSandboxRoute))
-		return
-	}
-	if rh, ok := apihttp.RouteOf(h); ok {
-		m.next.Handle(pattern, sandboxRouteGate{route: rh, next: h})
-		return
-	}
-	m.next.Handle(pattern, h)
-}
-
-// sandboxRouteGate refuses the calls on one route that need a sandbox
-// verb, before authentication: whether a node serves sandbox routes is
-// its setting, not the caller's business. RouteBy routes decide per call
-// (GET /v1/sandboxes/{id} needs sandbox.secrets only with include_env).
-type sandboxRouteGate struct {
-	route *apihttp.RouteHandler
-	next  http.Handler
-}
-
-func (g sandboxRouteGate) refuses(r *http.Request) bool {
-	return sandboxVerb(g.route.PermissionFor(r))
-}
-
-func (g sandboxRouteGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if g.refuses(r) {
-		refuseSandboxRoute(w, r)
-		return
-	}
-	g.next.ServeHTTP(w, r)
-}
-
-// Unwrap keeps the route visible to apihttp.RouteOf.
-func (g sandboxRouteGate) Unwrap() http.Handler { return g.next }
 
 // isSandboxFacade reports whether pattern ("GET /e2b/sandboxes" or
 // "/daytona/toolbox/{id}") belongs to an SDK facade.

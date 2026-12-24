@@ -125,6 +125,8 @@ func TestEnsureOwnerLeasesFetchesOnlyWhatAdmissionWouldRefuse(t *testing.T) {
 		prepare  func(*Cluster, Member)
 		owner    func(*Cluster, Member) string
 		wantHits int32
+		// after checks what peer.hits cannot see.
+		after func(*testing.T, *Cluster, Member)
 	}{
 		{name: "no lease", wantHits: 1},
 		{
@@ -143,6 +145,25 @@ func TestEnsureOwnerLeasesFetchesOnlyWhatAdmissionWouldRefuse(t *testing.T) {
 		{name: "owner gossip lists as dead", edit: func(m *Member) { m.Alive = false }},
 		{name: "owner that cannot hold sandboxes", edit: func(m *Member) { m.Role = config.NodeRoleIngress }},
 		{name: "owner gossip does not know", owner: func(*Cluster, Member) string { return "worker-unknown" }},
+		{
+			// It pushes its lease, and its /v1/capacity refuses an
+			// orchestrator node (the data-route wall): a pull would only
+			// fail.
+			name: "owner behind the link",
+			prepare: func(c *Cluster, w Member) {
+				w.InternalURL = linkInternalURL(w.NodeID)
+				c.gossip.currentMemberIndex().replace([]Member{w})
+			},
+			// The link address does not reach the test peer, so a pull
+			// would show up only as a failed fetch.
+			after: func(t *testing.T, c *Cluster, w Member) {
+				c.capacityLeases.mu.RLock()
+				defer c.capacityLeases.mu.RUnlock()
+				if _, tried := c.capacityLeases.onDemandFailed[w.NodeID]; tried {
+					t.Fatal("the leader tried to pull a node behind the link")
+				}
+			},
+		},
 		{name: "this server is the owner", owner: func(c *Cluster, _ Member) string { return c.nodeID }},
 		{
 			name: "failed less than a gap ago",
@@ -178,6 +199,9 @@ func TestEnsureOwnerLeasesFetchesOnlyWhatAdmissionWouldRefuse(t *testing.T) {
 			}
 			if tc.wantHits > 0 && !c.capacityLeases.freshLease(worker.NodeID, time.Now()) {
 				t.Fatal("no fresh lease after a successful on-demand fetch")
+			}
+			if tc.after != nil {
+				tc.after(t, c, worker)
 			}
 		})
 	}

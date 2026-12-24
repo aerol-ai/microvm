@@ -30,6 +30,16 @@ import (
 //	spec, ports, custom domains            the sender owns the sandbox now
 //	secret recipients, delete, begin       the write is fenced on the sender as
 //	delete, move abort                     the owner (the FSM checks the fence)
+//	delete                                 also, from a gateway only, on a
+//	                                       leader that serves remote nodes,
+//	                                       one fenced exactly on a placement
+//	                                       this leader holds, after a
+//	                                       barrier, left on a node its deny
+//	                                       set holds (a remote gateway's
+//	                                       DELETE of a sandbox on a deleted
+//	                                       node: abandonedDeleteBound). A
+//	                                       delete's volume reclaim names the
+//	                                       sender or no node
 //	reassign                               to the sender, of a WASM sandbox
 //	                                       (the WASM migration's import)
 //	drain mark, snapshot home, catalogue   the node it names is the sender
@@ -138,7 +148,7 @@ func (c *Cluster) checkPeerProposal(ctx context.Context, cmd command) (sender, r
 	if peer.nodeID != "" {
 		role = PeerRole(c, peer.nodeID, peer.leaf)
 	}
-	if peerMayPropose(role, peer.nodeID, cmd, leaderProposalState{placementFSM: c.fsm, c: c, now: time.Now()}) {
+	if peerMayPropose(role, peer.nodeID, cmd, leaderProposalState{placementFSM: c.fsm, c: c, now: time.Now(), ctx: ctx}) {
 		return peer.nodeID, role, nil
 	}
 	if role == "" {
@@ -280,6 +290,33 @@ type proposalState interface {
 	// (volume_proposals.go).
 	volumeForProposal(tenant, id string) (models.Volume, bool)
 	volumeByNameForProposal(tenant, name string) (models.Volume, bool)
+	// servesRemoteNodes reports whether this leader takes remote nodes'
+	// calls (a link listener), and nodeDeletedForProposal whether its deny
+	// set holds nodeID (abandonedDeleteBound).
+	servesRemoteNodes() bool
+	nodeDeletedForProposal(nodeID string) bool
+	// authoritativeForProposal reports whether the leader is still the
+	// leader and has applied every committed write (abandonedDeleteBound).
+	authoritativeForProposal() bool
+}
+
+func (s leaderProposalState) servesRemoteNodes() bool {
+	return s.c != nil && strings.TrimSpace(s.c.cfg.ClusterLinkListenAddr) != ""
+}
+
+func (s leaderProposalState) nodeDeletedForProposal(nodeID string) bool {
+	return s.isNodeDenied(strings.TrimSpace(nodeID))
+}
+
+func (s leaderProposalState) authoritativeForProposal() bool {
+	if s.c == nil {
+		return false
+	}
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.c.awaitAuthoritativeFSM(ctx) == nil
 }
 
 func (s leaderProposalState) proposalNowUnix() int64 {
@@ -303,6 +340,9 @@ type leaderProposalState struct {
 	*placementFSM
 	c   *Cluster
 	now time.Time
+	// ctx bounds a barrier the rule runs (authoritativeForProposal): the
+	// proposing peer's request.
+	ctx context.Context
 }
 
 func (s leaderProposalState) reclaimAdoptable(cur VolumeReclaim, sender string) bool {
@@ -431,8 +471,18 @@ func peerMayPropose(role, sender string, cmd command, st proposalState) bool {
 		// owner writes only the sandbox, so its word on whose name it is
 		// proves nothing. The owner re-adds what the sandbox holds.
 		return cmd.Op != opAddCustomDomain || existingHasHostname(p, strings.TrimSpace(cmd.Hostname))
-	case opUpdateSecretRecipients, opDelete, opBeginDelete:
+	case opUpdateSecretRecipients, opBeginDelete:
 		return fencedOnSender
+	case opDelete:
+		// The reclaims a delete records are drained by the node it names
+		// (fsm_volume_reclaims.go). An honest node names itself
+		// (stampVolumeReclaims), as opDeleteVolume must
+		// (volume_proposals.go); naming another would hand that node, or
+		// none at all, the bytes to clean (route-wall review round 4 R4-1).
+		if r := strings.TrimSpace(cmd.VolumeReclaimNodeID); r != "" && !is(r) {
+			return false
+		}
+		return fencedOnSender || abandonedDeleteBound(role, cmd, st)
 	case opMoveHandoff:
 		// Only the abort a source sends for itself; opening a handoff is the
 		// leader's (beginMoveHandoff).
@@ -479,6 +529,56 @@ func peerMayPropose(role, sender string, cmd command, st proposalState) bool {
 	// The tenant volume rows and attachments before servers sign: open to
 	// any node (see the table above).
 	return true
+}
+
+// abandonedDeleteBound reports whether a gateway's delete of a placement
+// it does not own may go to the FSM: a gateway in remote mode deleting a
+// sandbox left on a deleted node, for a caller it checked itself
+// (abandoned_placement.go AbandonedDeleter, route-wall review round 3 N2).
+//
+//   - Only a gateway. It holds every caller's token, so the rule gives it
+//     nothing it could not do as that caller. A worker runs tenant code: a
+//     sandbox escape there must not delete every tenant's sandbox left on
+//     a deleted node, with its recovery record and volume attachments
+//     (round 4 R4-1). The leader cannot check the tenant itself.
+//   - Only on a leader that serves remote nodes (a link listener), so a
+//     flat cluster's leader refuses it as before.
+//   - The delete names the lifetime exactly, and the leader holds that
+//     placement after a barrier: every write committed before this check
+//     is applied (awaitAuthoritativeFSM). Without it, a new leader still
+//     catching up reads a placement it has not applied yet as gone, and a
+//     delete let through then lands on it once applied (round 4 R4-2). A
+//     placement that is gone, or not this fence's, is refused: the
+//     gateway reads again and answers from that (deleteAbandonedPlacement).
+//   - The leader's own deny set says the node the placement is left on was
+//     deleted: a gateway's word, or its mirror, counts for nothing. A
+//     reservation never qualifies: its create owns the rollback.
+//
+// The FSM compares the fence again when it applies, so a placement handed
+// to a live node in between is left alone.
+func abandonedDeleteBound(role string, cmd command, st proposalState) bool {
+	if role != JoinRoleIngress || !st.servesRemoteNodes() {
+		return false
+	}
+	inc := strings.TrimSpace(cmd.ExpectedIncarnationID)
+	if !cmd.ExpectedOwnerNodeIDSet || inc == "" {
+		return false
+	}
+	if !st.authoritativeForProposal() {
+		return false
+	}
+	p, ok := st.placementForProposal(cmd.SandboxID, false)
+	if !ok || strings.TrimSpace(p.IncarnationID) != inc || strings.TrimSpace(p.OwnerNodeID) != strings.TrimSpace(cmd.ExpectedOwnerNodeID) {
+		return false
+	}
+	if p.IsReserved() {
+		return false
+	}
+	node := p.OwnerNodeID
+	if p.IsOrphaned() {
+		node = p.OrphanedOwnerNodeID
+	}
+	return st.nodeDeletedForProposal(node)
 }
 
 // reserveRetryBound reports whether a worker's or gateway's reserve may

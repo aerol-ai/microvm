@@ -112,6 +112,11 @@ func (a *Agent) forwardToServer(w http.ResponseWriter, r *http.Request, retry5xx
 		http.Error(w, ErrNoServerForward.Error(), http.StatusServiceUnavailable)
 		return
 	}
+	// In remote mode the servers are the cell: not one byte of the call,
+	// its body or its credential goes there (remote_forward.go).
+	if a.refuseServerCall(w, r) {
+		return
+	}
 	if r.Header.Get(HeaderForwarded) == "1" {
 		// A server never sends a token write to a worker; one that arrives
 		// forwarded would only bounce.
