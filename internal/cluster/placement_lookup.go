@@ -9,7 +9,8 @@ import (
 // because a read failed, not because the row is gone. The Agent is one: it
 // reads over the network, and its PlacementOf answers a timeout, a 5xx or a
 // connection error with the same false as a 404. A Client that reads its
-// own FSM copy (Cluster, Noop) leaves it out, because its miss is an answer.
+// own FSM copy (Cluster, Noop) leaves it out: its miss is an answer, once
+// a restarted server has caught up (LookupPlacement checks CaughtUp).
 //
 // It is optional, like ShutdownPreparer, so the many test clients that embed
 // Noop and override PlacementOf keep working: Noop must not answer for them.
@@ -38,5 +39,10 @@ func LookupPlacement(ctx context.Context, c Client, sandboxID string) (Placement
 		return l.LookupPlacement(ctx, sandboxID)
 	}
 	p, ok := c.PlacementOf(sandboxID)
+	// A server that restarted and has not caught up may not have the row
+	// yet: its miss is not an answer either (catch_up.go, CaughtUp).
+	if !ok && !CaughtUp(c) {
+		return Placement{}, false, ErrNotCaughtUp
+	}
 	return p, ok, nil
 }

@@ -99,13 +99,17 @@ func TestEgressAuditBindingReadErrorIsNotALease(t *testing.T) {
 			if !errors.Is(err, tc.err) {
 				t.Fatalf("binding error = %v, want it to wrap the read error", err)
 			}
-			if _, ok, _ := svc.ownershipLeases().observe(id, time.Now()); ok {
-				t.Fatal("a failed read left a lease behind")
+			// What the failure leaves is its error, for a moment: never a
+			// "not owned" answer.
+			if lease, ok, _ := svc.ownershipLeases().observe(id, time.Now()); ok && (lease.readErr == nil || lease.ownedBySelf) {
+				t.Fatalf("a failed read left a lease behind: %+v", lease)
 			}
 
-			// The read recovers: the very next record is checked again and
-			// accepted. No lease from the failure stands in the way.
+			// The read recovers: the first record after the short window is
+			// checked again and accepted. No lease from the failure stands
+			// in the way.
 			cl.set(nil, cluster.Placement{SandboxID: id, OwnerNodeID: "node-a", IncarnationID: "inc-1"})
+			endReadErrorWindow(svc, id)
 			if err := svc.validateEgressAuditBinding(context.Background(), id, "inc-1"); err != nil {
 				t.Fatalf("binding after the read recovered: %v", err)
 			}
@@ -131,6 +135,115 @@ func TestEgressAuditBindingMissingPlacementStillLeases(t *testing.T) {
 	}
 	if lease, ok, _ := svc.ownershipLeases().observe("sb-gone", time.Now()); !ok || lease.ownedBySelf {
 		t.Fatalf("lease = %+v, %v; want a leased not-owned answer", lease, ok)
+	}
+}
+
+// endReadErrorWindow ends a sandbox's failed-read memo now, as if
+// auditBindingReadErrorTTL had passed.
+func endReadErrorWindow(svc *Service, id string) {
+	l := svc.ownershipLeases()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if e, ok := l.entries[id]; ok && e.readErr != nil {
+		e.expiresAt = time.Now().Add(-time.Nanosecond)
+		l.entries[id] = e
+	}
+}
+
+// While reads fail, the records of one sandbox cost one read per short
+// window, not one each (#2073 review P2): in a leader or quorum loss every
+// server answers the read 503 fast, and a read per record landed on servers
+// that were already failing. Each record still gets the error, so the
+// ingest answers 503 and the worker spills it. The first record after the
+// window reads again; a read that has recovered is accepted; a lifecycle
+// boundary ends the memo at once.
+func TestEgressAuditBindingRemembersAFailedReadBriefly(t *testing.T) {
+	const id = "sb-outage"
+	readErr := errors.New("cluster agent: control plane GET /internal/placement/sb-outage: 503 Service Unavailable")
+	cl := newLookupCluster("node-a")
+	cl.set(readErr)
+	svc := &Service{cfg: config.Config{EnableCluster: true}, cluster: cl}
+	// The window is the servers' own Retry-After for that 503, far shorter
+	// than a lease: a longer one would refuse records past the outage.
+	if got, want := svc.ownershipLeases().errTTL, time.Duration(cluster.LeaderChangeRetryAfterSeconds)*time.Second; got != want || got >= auditOwnershipLeaseTTL {
+		t.Fatalf("failed-read window = %v, want %v (the servers' Retry-After), under the %v lease", got, want, auditOwnershipLeaseTTL)
+	}
+	// A long window, so a slow host cannot end it mid-test.
+	svc.ownershipLeases().errTTL = time.Hour
+
+	const records = 1000
+	for i := range records {
+		err := svc.validateEgressAuditBinding(context.Background(), id, "inc-1")
+		if !errors.Is(err, readErr) || errors.Is(err, errAuditIngestBindingStale) {
+			t.Fatalf("record %d: error = %v, want the read error (a 503), never a stale binding", i, err)
+		}
+	}
+	// Many senders at once, as a busy worker posts: still no new read.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 100 {
+				if err := svc.validateEgressAuditBinding(context.Background(), id, "inc-1"); !errors.Is(err, readErr) {
+					t.Errorf("concurrent record: error = %v, want the read error", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if lookups, _ := cl.counts(); lookups != 1 {
+		t.Fatalf("lookups = %d for %d records in one window, want 1", lookups, records+800)
+	}
+	// The ingest answers a remembered failure the same 503.
+	ing := &auditIngestServer{svc: svc, token: "master-key"}
+	if rec := postEgressRecord(t, ing, scopedAuditCapability(t, "master-key", id, "inc-1")); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("ingest status in the window = %d (%s), want 503", rec.Code, rec.Body.String())
+	}
+
+	// After the window the first record reads again; still failing, it
+	// starts a new window.
+	endReadErrorWindow(svc, id)
+	for range 3 {
+		if err := svc.validateEgressAuditBinding(context.Background(), id, "inc-1"); !errors.Is(err, readErr) {
+			t.Fatalf("after the window: error = %v, want the read error", err)
+		}
+	}
+	if lookups, _ := cl.counts(); lookups != 2 {
+		t.Fatalf("lookups = %d, want 2 (one per window)", lookups)
+	}
+
+	// The read recovers: the first record after the window is accepted.
+	cl.set(nil, cluster.Placement{SandboxID: id, OwnerNodeID: "node-a", IncarnationID: "inc-1"})
+	endReadErrorWindow(svc, id)
+	if err := svc.validateEgressAuditBinding(context.Background(), id, "inc-1"); err != nil {
+		t.Fatalf("after the read recovered: %v", err)
+	}
+
+	// A lifecycle boundary ends a memo at once: the next record reads.
+	cl.set(readErr)
+	svc.invalidateAuditOwnershipLease(id)
+	if err := svc.validateEgressAuditBinding(context.Background(), id, "inc-1"); !errors.Is(err, readErr) {
+		t.Fatalf("after the boundary: error = %v, want the read error", err)
+	}
+	svc.invalidateAuditOwnershipLease(id)
+	cl.set(nil)
+	// The read works again and still finds the placement: accepted at once.
+	if err := svc.validateEgressAuditBinding(context.Background(), id, "inc-1"); err != nil {
+		t.Fatalf("a boundary left the memo standing: error = %v, want the fresh read's acceptance", err)
+	}
+	if lookups, _ := cl.counts(); lookups != 5 {
+		t.Fatalf("lookups = %d, want 5", lookups)
+	}
+
+	// Another sandbox has its own window: one memo never answers for it.
+	cl.set(readErr)
+	if err := svc.validateEgressAuditBinding(context.Background(), "sb-other", "inc-1"); !errors.Is(err, readErr) {
+		t.Fatalf("other sandbox: %v", err)
+	}
+	if lookups, _ := cl.counts(); lookups != 6 {
+		t.Fatalf("lookups = %d, want 6 (the other sandbox read)", lookups)
 	}
 }
 
@@ -182,6 +295,7 @@ func TestAuditIngestCountsSplitModeUnverifiedAsLost(t *testing.T) {
 
 	// A settled answer is not a loss to count, in either mode.
 	cl.set(nil)
+	endReadErrorWindow(svc, "sb-split")
 	lostBefore = auditIngestUnverifiedLostTotal.Value()
 	if rec := postEgressRecord(t, ing, scopedAuditCapability(t, "master-key", "sb-split", "inc-1")); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("missing placement: status = %d, want 401", rec.Code)
@@ -348,6 +462,43 @@ func TestDrainMarksSpilledEgressUnverified(t *testing.T) {
 	}
 	if len(limited) != 2 {
 		t.Fatalf("markers under the budget = %d, want 2 (sb-a's second lifetime is the same sandbox's budget)", len(limited))
+	}
+}
+
+// A marker's id comes from its batch's content: the same batch written
+// again after a crash repeats it, and two batches of one sandbox lifetime
+// get two markers, so the second never reads as a copy of the first.
+func TestUnverifiedEgressMarkerIDsFollowTheBatch(t *testing.T) {
+	sink := &fileAuditSink{}
+	now := time.Now().UTC()
+	batch := func(ids ...string) []SecretAuditEvent {
+		out := make([]SecretAuditEvent, 0, len(ids))
+		for _, id := range ids {
+			out = append(out, SecretAuditEvent{EventID: id, SandboxID: "sb-1", IncarnationID: "inc-1", Kind: secretAuditKindEgress})
+		}
+		return out
+	}
+	id := func(evs []SecretAuditEvent) string {
+		t.Helper()
+		m := sink.unverifiedEgressMarkers(evs, now)
+		if len(m) != 1 {
+			t.Fatalf("markers = %d, want 1", len(m))
+		}
+		return m[0].EventID
+	}
+	first := id(batch("ev-1", "ev-2"))
+	if again := id(batch("ev-1", "ev-2")); again != first {
+		t.Fatalf("the same batch got two ids: %s, %s", first, again)
+	}
+	for name, other := range map[string][]SecretAuditEvent{
+		"another batch":       batch("ev-3", "ev-4"),
+		"same first, more":    batch("ev-1", "ev-2", "ev-5"),
+		"another incarnation": {{EventID: "ev-1", SandboxID: "sb-1", IncarnationID: "inc-2", Kind: secretAuditKindEgress}},
+		"another sandbox":     {{EventID: "ev-1", SandboxID: "sb-2", IncarnationID: "inc-1", Kind: secretAuditKindEgress}},
+	} {
+		if got := id(other); got == first {
+			t.Fatalf("%s: marker id %s repeats the first batch's", name, got)
+		}
 	}
 }
 

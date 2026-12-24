@@ -752,8 +752,13 @@ record's binding: does this node still own the sandbox, under the
 incarnation the record names? On a cluster agent node that check reads the
 sandbox's placement from the cell. When the read fails (a timeout, a 5xx,
 no cell node in view, or the cell link is cut), the ingest answers `503`
-and counts `aerolvm_audit_ingest_unverified_total`. A failed read is not
-cached. The next record reads again.
+and counts `aerolvm_audit_ingest_unverified_total`. A failed read is never
+kept as a "not owned" answer. The node remembers the failure for 2 seconds
+per sandbox, and the records in that window get the same `503` without a
+read of their own. So while reads fail, each sandbox costs the cell one
+read per 2 seconds, not one per record. The first record after the window
+reads again. A server that restarted and has not caught up answers the
+same way.
 
 What happens to the record next depends on the privilege mode:
 
@@ -768,7 +773,9 @@ What happens to the record next depends on the privilege mode:
   `aerolvm_audit_spill_egress_unverified_total` adds up those counts. The
   record is indexed under the sandbox, so
   `GET /v1/sandboxes/{id}/audit` shows it to whoever reads that sandbox's
-  history.
+  history, with no kind filter or with `kind=egress` (the egress view
+  shows it next to the records it counts). `aerolvm audit search` prints
+  its count as `count=n`.
 - **Split mode.** The records are lost. See the next section.
 
 Each spilled record is a dial that really happened on this node, under its

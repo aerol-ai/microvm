@@ -134,8 +134,18 @@ type fsmOnlyClient struct {
 
 func (c fsmOnlyClient) PlacementOf(string) (Placement, bool) { return c.placement, c.present }
 
+// catchingUpClient is a server that restarted and has not caught up yet.
+type catchingUpClient struct {
+	fsmOnlyClient
+	caughtUp bool
+}
+
+func (c catchingUpClient) PlacementViewCaughtUp() bool { return c.caughtUp }
+
 // A client without PlacementLookup answers from PlacementOf, whose miss is
-// an answer. A nil client is an error, never a miss.
+// an answer once the server has caught up. A miss before that is
+// ErrNotCaughtUp (#2073 review P3-3), and a hit is a hit. A nil client is
+// an error, never a miss.
 func TestLookupPlacementFallsBackToPlacementOf(t *testing.T) {
 	noop := NewNoop("self", "", "")
 	if _, found, err := LookupPlacement(context.Background(), noop, "sb"); found || err != nil {
@@ -147,6 +157,18 @@ func TestLookupPlacementFallsBackToPlacementOf(t *testing.T) {
 	}
 	if _, isLookup := Client(local).(PlacementLookup); isLookup {
 		t.Fatal("test client must not implement PlacementLookup")
+	}
+	behind := catchingUpClient{fsmOnlyClient: fsmOnlyClient{Noop: noop}}
+	if _, found, err := LookupPlacement(context.Background(), behind, "sb"); found || !errors.Is(err, ErrNotCaughtUp) {
+		t.Fatalf("catching-up miss = %v, %v; want ErrNotCaughtUp", found, err)
+	}
+	behind.placement, behind.present = Placement{SandboxID: "sb", IncarnationID: "inc-2"}, true
+	if p, found, err := LookupPlacement(context.Background(), behind, "sb"); !found || err != nil || p.IncarnationID != "inc-2" {
+		t.Fatalf("catching-up hit = (%+v, %v, %v), want the placement", p, found, err)
+	}
+	caughtUp := catchingUpClient{fsmOnlyClient: fsmOnlyClient{Noop: noop}, caughtUp: true}
+	if _, found, err := LookupPlacement(context.Background(), caughtUp, "sb"); found || err != nil {
+		t.Fatalf("caught-up miss = %v, %v; want a miss with no error", found, err)
 	}
 	if _, found, err := LookupPlacement(context.Background(), nil, "sb"); found || !errors.Is(err, errNoPlacementClient) {
 		t.Fatalf("nil client lookup = %v, %v; want errNoPlacementClient", found, err)

@@ -162,7 +162,7 @@ func TestPostOrSpillWorkerEgressSpillsWhenUnverified(t *testing.T) {
 	}
 }
 
-// A long cut at a steady dial rate (#2054; ad8561f's round-2 P3-7): every
+// A long cut at a steady dial rate (#2054): every
 // post gets 503, and the running spill writer keeps every record, in order,
 // with no gap marker and no drop. The worker posts from one goroutine, so
 // this test does too: the loopback round trip paces it the way it paces
