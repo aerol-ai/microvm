@@ -233,8 +233,11 @@ if [[ "$edge" == 1 || "$mode" == cluster ]]; then
     sleep 2
   done
   if [[ "$edge" == 1 ]]; then
+    # Raw TCP ports on, so split.sh's hostport step can reach one from
+    # another pod (the chart turns them off by default).
     edge_flags=(--set edge.enabled=true --set edge.domain=aerolvm.test
-      --set edge.certManager.issuerRef.name=aerolvm-dev --set edge.service.type=ClusterIP)
+      --set edge.certManager.issuerRef.name=aerolvm-dev --set edge.service.type=ClusterIP
+      --set edge.exposeTCP=true)
   fi
 fi
 

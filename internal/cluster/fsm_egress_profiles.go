@@ -100,9 +100,9 @@ const (
 // mass-death brake, opSetBrake and opReleaseBrake (brakeFSMOpsVersion in
 // brake.go); 32 is a rollout's scope, one half of the cluster, and the
 // version floor of a servers-only finalize (rolloutScopeFSMOpsVersion in
-// fsm_rollout.go, no new op); 33 is the cell generation id,
-// opSetCellGeneration (cellGenerationFSMOpsVersion in
-// fsm_cell_generation.go).
+// fsm_rollout.go, no new op); 33 is the customer's operator's reported
+// release, opSetOperatorVersion, and the leader's refusal of a rollout too
+// far past it (operatorSkewFSMOpsVersion in operator_skew.go).
 // Versions
 // 6 to 8 are the gates in the block above.
 

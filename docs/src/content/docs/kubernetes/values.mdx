@@ -155,6 +155,7 @@ Know this about warm sandboxes:
 | `edge.existingTLSSecret` | Your own `kubernetes.io/tls` Secret for the domain and its wildcard, instead of an issuer. | none |
 | `edge.resources` | The `edge` container. | 0.25 CPU, 256 MiB |
 | `edge.service.type` | Single mode: the `aerolvm-edge` Service's type. (Cluster mode uses `cluster.gateways.service`.) | `LoadBalancer` |
+| `edge.exposeTCP` | Turns raw TCP ports on, for clients inside the cluster. No Service publishes their port pool, so off, a `protocol: "tcp"` expose fails with a 501, `tcp_expose_unavailable`. See [Networking](/kubernetes/networking/). Needs the edge. | `false` |
 
 ## Monitoring
 
