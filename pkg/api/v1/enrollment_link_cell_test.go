@@ -10,10 +10,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/identity"
+	"github.com/aerol-ai/microvm/internal/routetable"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
@@ -146,6 +148,58 @@ func TestOperatorTokenMintsServerJoinTokensOnALinkCell(t *testing.T) {
 			t.Fatalf("%s: server join token %d %s", name, rec.Code, rec.Body.String())
 		}
 		h.stub.createReq.Role = ""
+	}
+}
+
+// The join-token handler's own wall for a fleet ticket, apart from the
+// edge and the route table (the harness hands the caller straight to the
+// routes). On a cell that takes links, a ticket gets a server join token
+// only when its action is cluster.server-join-token: a ticket for another
+// action is refused even if a row change let it reach the handler. A
+// ticket never gets a worker or gateway token, on any cell: its action
+// says "server join token", and the record must not say what did not
+// happen. Nothing is asked of the cluster for a refusal.
+func TestFleetTicketJoinTokenWall(t *testing.T) {
+	ticket := func(action string) controlplane.Access {
+		return controlplane.FleetTicketAccess(controlplane.FleetTicketCall{ID: "0123456789abcdef0123456789abcdef", Action: action, Actor: "Ana Lima"}, time.Now().Add(time.Minute))
+	}
+	for _, tc := range []struct {
+		name   string
+		action string
+		links  bool
+		role   string
+		want   int
+		why    string
+	}{
+		{"server token, link cell", routetable.ServerJoinTokenAction, true, "server", http.StatusCreated, ""},
+		{"server token, another action, link cell", "node.drain", true, "server", http.StatusForbidden, "or a fleet ticket"},
+		{"server token, no action, link cell", "", true, "server", http.StatusForbidden, "or a fleet ticket"},
+		{"worker token, link cell", routetable.ServerJoinTokenAction, true, "worker", http.StatusForbidden, "makes a server join token only"},
+		{"gateway token, link cell", routetable.ServerJoinTokenAction, true, " Ingress ", http.StatusForbidden, "makes a server join token only"},
+		{"no role, link cell", routetable.ServerJoinTokenAction, true, "", http.StatusForbidden, "makes a server join token only"},
+		{"worker token, no links", routetable.ServerJoinTokenAction, false, "worker", http.StatusForbidden, "makes a server join token only"},
+		{"server token in capitals, link cell", routetable.ServerJoinTokenAction, true, "SERVER", http.StatusCreated, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newMintHarness(t, ticket(tc.action))
+			h.stub.links = tc.links
+			h.stub.createReq.Role = "untouched"
+			rec := h.call("person", http.MethodPost, "/v1/cluster/join-tokens", `{"role":"`+tc.role+`","ttl":"10m0s"}`)
+			made := h.stub.createReq.Role != "untouched"
+			if rec.Code != tc.want || made != (tc.want == http.StatusCreated) {
+				t.Fatalf("%d %s (cluster asked: %v)", rec.Code, rec.Body.String(), made)
+			}
+			if tc.why != "" && !strings.Contains(rec.Body.String(), tc.why) {
+				t.Fatalf("refusal %s, want it to say %q", rec.Body.String(), tc.why)
+			}
+		})
+	}
+	// The wall's list, kind by kind: a ticket with no ticket attached is no
+	// ticket.
+	bare := ticket(routetable.ServerJoinTokenAction)
+	bare.FleetTicket = nil
+	if linkCellServerTokenCaller(bare) {
+		t.Fatal("a fleet ticket principal with no ticket passed the wall")
 	}
 }
 

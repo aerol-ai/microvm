@@ -106,9 +106,10 @@ var orchestratorRoutes = map[routetable.Listener][]string{
 
 // fleetTicketRoutes are the admin routes a fleet manager's ticket opens
 // (Phase 5 item 6), with the action its ticket must name. Placement
-// deletes, node deletes, token admin and the deny list stay with the
-// customer's admin, so none of them is here. A new entry gives Aerol a
-// power on every customer's cell: a reviewer must see it here.
+// deletes, node deletes, token admin (except a server join token) and the
+// deny list stay with the customer's admin, so none of them is here. A new
+// entry gives Aerol a power on every customer's cell: a reviewer must see
+// it here.
 var fleetTicketRoutes = map[string]string{
 	"POST /v1/cluster/nodes/{id}/cordon":          "node.cordon",
 	"POST /v1/cluster/nodes/{id}/drain":           "node.drain",
@@ -122,6 +123,7 @@ var fleetTicketRoutes = map[string]string{
 	"POST /v1/cluster/upgrade/stop":               "rollout.stop",
 	"PUT /v1/cluster/upgrade/files/{sha256}":      "rollout.upload-file",
 	"POST /v1/cluster/leader/transfer":            "cluster.leader-transfer",
+	"POST /v1/cluster/join-tokens":                "cluster.server-join-token",
 }
 
 // aerolOnRemoteCellRoutes are the routes that, on a server of a remote

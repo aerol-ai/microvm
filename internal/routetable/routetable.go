@@ -21,8 +21,13 @@
 // (pkg/api fleet_ticket.go). So the row decides what Aerol may do on a
 // customer's cell. The rows give Aerol the rollout, node care and the
 // server join token; the customer's admin keeps placement deletes, node
-// deletes, token admin and the deny list, so a break-in at Aerol can stop
-// a rollout or cordon a node, but not delete a sandbox.
+// deletes, the rest of token admin and the deny list. With the other rows
+// a break-in at Aerol can stop a rollout or cordon a node, but not
+// delete a sandbox. The server join token is the exception, by design: it
+// seats a new server, and a server holds what Aerol's own servers on the
+// cell already hold (the CA key, a Raft seat). On a remote cell Aerol
+// runs those servers, so it adds a machine, not a new holder of that
+// power; it is still one call, for that exact request, within minutes.
 //
 // The wall. In remote mode (SB_CLUSTER_ORCHESTRATOR=remote) a gateway or
 // worker sits in the customer's network and the orchestrator cell sits at
@@ -192,6 +197,12 @@ func bodyInPath(r Row) Row {
 	r.BodyInPath = true
 	return r
 }
+
+// ServerJoinTokenAction is the action a fleet ticket names to make a
+// server join token (POST /v1/cluster/join-tokens). The join-token handler
+// checks it again, apart from the row (pkg/api/v1 enrollment.go): a server
+// token is the one call that hands out the cell's CA key and a Raft seat.
+const ServerJoinTokenAction = "cluster.server-join-token"
 
 // enrolled is r for a route the enrollment credential may call too.
 func enrolled(r Row) Row {
@@ -414,16 +425,23 @@ var apiRows = map[string]Row{
 	"POST /v1/cluster/upgrade/rollback":      aerol("rollout.rollback"),
 	"PUT /v1/cluster/upgrade/files/{sha256}": bodyInPath(aerol("rollout.upload-file")),
 	"POST /v1/cluster/leader/transfer":       aerol("cluster.leader-transfer"),
+	// A server join token makes a machine one of the cell's servers. On a
+	// remote cell Aerol runs the servers, so a ticket may make one
+	// (ServerJoinTokenAction); the join-token handler gives a ticket a
+	// server token only, and on a cell that takes links gives a server
+	// token only to Aerol's own credentials (pkg/api/v1 enrollment.go).
+	// Worker and gateway tokens stay the customer's admin's and the
+	// enrollment credential's.
+	"POST /v1/cluster/join-tokens": enrolled(fleet(ServerJoinTokenAction)),
 
 	// Fleet admin: writes that need the customer's admin. Placement
-	// deletes, node deletes, token admin and the deny list are on this
-	// side by Phase 5 item 6's rule.
+	// deletes, node deletes, token admin (except a server join token) and
+	// the deny list are on this side by Phase 5 item 6's rule.
 	"DELETE /v1/cluster/nodes/{id}":                   enrolled(admin),
 	"POST /v1/cluster/nodes/{id}/gone":                enrolled(admin),
 	"DELETE /v1/cluster/members/{id}":                 admin, // deny list
 	"DELETE /v1/cluster/orphans/{id}":                 admin, // placement delete
 	"POST /v1/cluster/orphans/{id}/reclaim-local":     admin,
-	"POST /v1/cluster/join-tokens":                    enrolled(admin), // the enrollment credential: worker and gateway tokens only
 	"DELETE /v1/cluster/join-tokens/{id}":             admin,
 	"POST /v1/cluster/adopt":                          admin, // node admissions
 	"POST /v1/cluster/nodes/{id}/storage-retired":     admin,

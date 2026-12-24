@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/routetable"
 	"github.com/aerol-ai/microvm/internal/service"
+	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
@@ -75,7 +77,7 @@ func ticketProbe(s *Server) (http.Handler, func() []probeCall) {
 	for pattern := range fleetTicketRoutes {
 		mux.Handle(pattern, s.route(controlplane.PermFleetAdmin, probe))
 	}
-	for _, pattern := range []string{"DELETE /v1/cluster/nodes/{id}", "POST /v1/cluster/join-tokens"} {
+	for _, pattern := range []string{"DELETE /v1/cluster/nodes/{id}", "DELETE /v1/cluster/join-tokens/{id}"} {
 		mux.Handle(pattern, s.route(controlplane.PermFleetAdmin, probe))
 	}
 	return mux, func() []probeCall {
@@ -168,6 +170,7 @@ func TestFleetTicketTaken(t *testing.T) {
 		"POST /v1/cluster/upgrade/rollback":           {"/v1/cluster/upgrade/rollback", `{"reason":"canary failed"}`},
 		"POST /v1/cluster/upgrade/stop":               {"/v1/cluster/upgrade/stop", ""},
 		"POST /v1/cluster/leader/transfer":            {"/v1/cluster/leader/transfer", `{"to":"s-2"}`},
+		"POST /v1/cluster/join-tokens":                {"/v1/cluster/join-tokens", `{"role":"server","ttl":"10m0s"}`},
 	}
 	file := bytes.Repeat([]byte("release bytes "), 100_000) // 1.4 MB: over the body cap, named by its path
 	sum := sha256.Sum256(file)
@@ -274,7 +277,8 @@ func TestFleetTicketRefusals(t *testing.T) {
 		{name: "an upload whose ticket names other bytes", method: http.MethodPut, target: upload, body: string(file), signedBody: ptr("other bytes"), action: "rollout.upload-file", want: 403, reason: "wrong_body"},
 		{name: "an upload path that is not a hash", method: http.MethodPut, target: "/v1/cluster/upgrade/files/not-hex", body: string(file), action: "rollout.upload-file", want: 403, reason: "wrong_body"},
 		{name: "a route only the customer's admin may call", method: http.MethodDelete, target: "/v1/cluster/nodes/w-1", want: 403, reason: "wrong_route"},
-		{name: "another customer-admin route, for its own request", target: "/v1/cluster/join-tokens", action: "node.drain", want: 403, reason: "wrong_route"},
+		{name: "another customer-admin route, for its own request", method: http.MethodDelete, target: "/v1/cluster/join-tokens/jt-1", want: 403, reason: "wrong_route"},
+		{name: "a ticket for another action on the join-token route", target: "/v1/cluster/join-tokens", body: `{"role":"server"}`, want: 403, reason: "wrong_action"},
 		{name: "over the link, from a gateway", peer: peerTLSRole("gw-1", controlplane.NodeRoleIngress), want: 401, reason: "not_direct"},
 		{name: "forwarded by a gateway", peer: peerTLSRole("gw-1", controlplane.NodeRoleIngress), forwarded: true, want: 401, reason: "not_direct"},
 		{name: "forwarded by a worker", peer: peerTLSRole("w-9", controlplane.NodeRoleWorker), forwarded: true, want: 401, reason: "not_direct"},
@@ -1231,6 +1235,74 @@ func TestAerolOnlyRuleIsExactlyTheLinkListener(t *testing.T) {
 				if rec := serveReq(h, req); rec.Code != want {
 					t.Errorf("%s: the customer's admin token got %d, want %d", pattern, rec.Code, want)
 				}
+			}
+		})
+	}
+}
+
+// A server join token with a fleet ticket, end to end on a cell's server:
+// the edge's ticket check, the route table, and the real join-token handler
+// with its server token wall. On a cell that takes links, a ticket for
+// cluster.server-join-token makes a server token for exactly the request
+// it names. A ticket for another action, a ticket asking for a worker or
+// gateway token, and a ticket over the link are refused, and no token is
+// made. On a cell that takes no links (a flat cluster's server, even one
+// given a region key), tickets are off: the bearer is no credential there.
+func TestFleetTicketServerJoinToken(t *testing.T) {
+	key := ticketKey(1)
+	flat := config.Config{EnableCluster: true, NodeRole: config.NodeRoleServer, FleetCellID: ticketCell,
+		FleetTicketKeys: []ed25519.PublicKey{key.Public().(ed25519.PublicKey)}}
+	const server = `{"role":"server","ttl":"10m0s"}`
+	for _, tc := range []struct {
+		name         string
+		cfg          config.Config
+		links        bool
+		action, body string
+		overLink     bool
+		want         int
+		why          string
+	}{
+		{name: "a ticket for a server join token", cfg: remoteCellConfig(key), links: true, action: routetable.ServerJoinTokenAction, body: server, want: http.StatusCreated},
+		{name: "a ticket for another action", cfg: remoteCellConfig(key), links: true, action: "node.drain", body: server, want: http.StatusForbidden, why: "action is not this route's"},
+		{name: "a ticket for a worker token", cfg: remoteCellConfig(key), links: true, action: routetable.ServerJoinTokenAction, body: `{"role":"worker"}`, want: http.StatusForbidden, why: "makes a server join token only"},
+		{name: "a ticket for a gateway token", cfg: remoteCellConfig(key), links: true, action: routetable.ServerJoinTokenAction, body: `{"role":"ingress"}`, want: http.StatusForbidden, why: "makes a server join token only"},
+		{name: "a ticket for a token of no role (a worker's)", cfg: remoteCellConfig(key), links: true, action: routetable.ServerJoinTokenAction, body: `{}`, want: http.StatusForbidden, why: "makes a server join token only"},
+		{name: "a ticket over the link", cfg: remoteCellConfig(key), links: true, action: routetable.ServerJoinTokenAction, body: server, overLink: true, want: http.StatusForbidden, why: "came over the link"},
+		{name: "a ticket on a cell that takes no links", cfg: flat, action: routetable.ServerJoinTokenAction, body: server, want: http.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			tc.cfg.PATToken = "pat-token"
+			svc := service.New(tc.cfg, discardLogger(), st, nil, nil, nil, nil, nil, nil)
+			c := &joinScopeCluster{enrollmentScopeCluster: &enrollmentScopeCluster{&nodeRoleCluster{Noop: cluster.NewNoop("srv-1", "http://srv-1", "")}}, links: tc.links}
+			svc.AttachCluster(c)
+			s := NewServer(discardLogger(), svc, nil, nil, tc.cfg, "pat-token", nil)
+			if s.remoteCell != tc.links || hasTicketLink(s) != tc.links {
+				t.Fatalf("remote cell %v, takes tickets %v; want both %v", s.remoteCell, hasTicketLink(s), tc.links)
+			}
+			if tc.links {
+				leaderSinceLongAgo(t, s)
+			}
+			req := newTicketRequest(http.MethodPost, cluster.PublicJoinTokensPath, tc.body)
+			tk := ticketFor(t, req, tc.body, tc.action)
+			req.Header.Set("Authorization", "Bearer "+bearerOf(t, key, tk))
+			if tc.overLink {
+				req = req.WithContext(cluster.ContextArrivedOverLink(req.Context()))
+			}
+			rec := serveReq(s.Handler(), req)
+			made := len(c.asked) == 1 && c.asked[0] == cluster.JoinRoleServer
+			if rec.Code != tc.want || made != (tc.want == http.StatusCreated) || len(c.asked) > 1 {
+				t.Fatalf("%d %s (cluster asked for %v)", rec.Code, rec.Body.String(), c.asked)
+			}
+			if made && c.by[0] != "fleet_ticket:"+tk.IDString() {
+				t.Fatalf("the token is made by %q, want the ticket", c.by[0])
+			}
+			if tc.why != "" && !strings.Contains(rec.Body.String(), tc.why) {
+				t.Fatalf("refusal %s, want it to say %q", rec.Body.String(), tc.why)
 			}
 		})
 	}
