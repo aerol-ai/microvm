@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -59,6 +60,63 @@ func TestKeyedLocks(t *testing.T) {
 		t.Fatalf("a free lock refused a done ctx: %v", err)
 	}
 	unlockC()
+	if n := l.keys(); n != 0 {
+		t.Fatalf("keys left behind: %d", n)
+	}
+}
+
+// tryLock fails only on its own key (a holder or a waiter of it), never on
+// another key's holder, and a failed try leaves no entry behind. The reaps
+// try the destroy lock with it: with shared stripes, a reap skipped behind
+// an unrelated sandbox's destroy (review of #1959, P3-2).
+func TestKeyedLocksTryLock(t *testing.T) {
+	var l keyedLocks[string]
+	unlockA := l.lock("a")
+	for i := 0; i < 256; i++ {
+		other := "b-" + strconv.Itoa(i)
+		unlock, ok := l.tryLock(other)
+		if !ok {
+			t.Fatalf("a try of %q failed while only %q was held", other, "a")
+		}
+		unlock()
+	}
+	// A try never waits. One that blocked on the held lock fails here in
+	// seconds, not at the test binary's timeout.
+	tried := make(chan bool, 1)
+	go func() {
+		_, ok := l.tryLock("a")
+		tried <- ok
+	}()
+	select {
+	case ok := <-tried:
+		if ok {
+			t.Fatal("a try took a held lock")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a try of a held lock waited for it")
+	}
+	if n, k := l.refs("a"), l.keys(); n != 1 || k != 1 {
+		t.Fatalf("after failed tries: refs(a) = %d, keys = %d, want 1 and 1", n, k)
+	}
+	unlockA()
+	if n := l.keys(); n != 0 {
+		t.Fatalf("keys left behind: %d", n)
+	}
+	// Free again: the try takes it, and a waiter queues behind the try.
+	unlock, ok := l.tryLock("a")
+	if !ok {
+		t.Fatal("a try of a free lock failed")
+	}
+	got := make(chan struct{})
+	go func() {
+		l.lock("a")()
+		close(got)
+	}()
+	if !waitFor(5*time.Second, func() bool { return l.refs("a") == 2 }) {
+		t.Fatal("the waiter never queued")
+	}
+	unlock()
+	<-got
 	if n := l.keys(); n != 0 {
 		t.Fatalf("keys left behind: %d", n)
 	}

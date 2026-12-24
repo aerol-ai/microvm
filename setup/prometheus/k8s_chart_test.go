@@ -60,6 +60,12 @@ var k8sAlerts = map[string]string{
 	"AerolVMFinalizePending":              "warning",
 	"AerolVMUsageExporterStale":           "warning",
 	"AerolVMSandboxEgressToClusterRanges": "warning",
+	"AerolVMEdgeDNSNotOnEdge":             "warning",
+	"AerolVMEdgeCertExpiring":             "warning",
+	"AerolVMEdgeCertReloadFailing":        "warning",
+	"AerolVMEdgeCertWrongNames":           "warning",
+	"AerolVMEdgeTLSDown":                  "critical",
+	"AerolVMEdgeCertReadFailing":          "warning",
 }
 
 // chartSetupAlerts are the alerts the chart carries as copies of
@@ -82,6 +88,7 @@ var operatorMetrics = []string{
 	"aerolvm_operator_maintenance_servers",
 	"aerolvm_operator_node_certificates_pending",
 	"aerolvm_operator_cert_renewal_failures_total",
+	"aerolvm_edge_dns_ok",
 }
 
 // operatorHistograms are operator histograms: their _bucket, _count and
@@ -660,6 +667,10 @@ func TestKubernetesChartRendersMonitoring(t *testing.T) {
 	var want []any
 	for _, g := range file["groups"].([]any) {
 		group := g.(map[string]any)
+		if group["name"] == "aerolvm.kubernetes.edge" {
+			// Only with edge.enabled: TestKubernetesChartRendersEdgeAlerts.
+			continue
+		}
 		var kept []any
 		for _, r := range group["rules"].([]any) {
 			if r.(map[string]any)["alert"] != "AerolVMPodNotReady" {
@@ -670,7 +681,7 @@ func TestKubernetesChartRendersMonitoring(t *testing.T) {
 	}
 	got := dig(rulesDocs[0], "spec", "groups")
 	if !reflect.DeepEqual(got, want) {
-		t.Errorf("the PrometheusRule's groups differ from charts/aerolvm/monitoring/rules.yaml less AerolVMPodNotReady")
+		t.Errorf("the PrometheusRule's groups differ from charts/aerolvm/monitoring/rules.yaml less AerolVMPodNotReady and the edge group (edge off)")
 	}
 
 	// The dashboards: one ConfigMap per file, holding it unchanged.
@@ -753,10 +764,11 @@ func helmAtLeast(v string, major, minor int) bool {
 
 // The operator's metrics the chart's alerts and dashboards read are the
 // ones its code registers: the operator is its own module, outside the
-// cmd/internal/pkg scan that checks sandboxd's.
+// cmd/internal/pkg scan that checks sandboxd's. Most are aerolvm_operator_*;
+// aerolvm_edge_dns_ok keeps the name the managed-plane plan gives it.
 func TestKubernetesChartOperatorMetricsRegistered(t *testing.T) {
 	root := repoRoot(t)
-	literal := regexp.MustCompile(`"(aerolvm_operator_[a-z0-9_]+)"`)
+	literal := regexp.MustCompile(`"(aerolvm_[a-z0-9_]+)"`)
 	registered := map[string]bool{}
 	err := filepath.WalkDir(filepath.Join(root, "operator"), func(path string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {

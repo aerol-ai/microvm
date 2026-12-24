@@ -291,7 +291,7 @@ The shared-storage cert-reuse guarantee is exercised end-to-end by
 runs sandboxd in-process, and asserts that a fresh Caddy pointed at the same
 S3 bucket reuses the cert rather than triggering a second ACME order. Requires
 a local Docker daemon; the first run pulls ~500 MB of images and builds Caddy
-via xcaddy (~30 s). Not in CI.
+with `scripts/build-caddy.sh` (~30 s). Not in CI.
 
 ---
 

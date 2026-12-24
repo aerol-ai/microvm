@@ -22,7 +22,8 @@
 # objects — that is what makes re-running against a `--keep` cluster free
 # instead of a 50s cross-compile plus an 80MB upload every time.
 #
-# Prereqs: go, zig (cross-compile CC), aws. xcaddy only for --with-caddy.
+# Prereqs: go, zig (cross-compile CC), aws. --with-caddy builds through the
+# source tree's scripts/build-caddy.sh (it needs only go and git).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -98,7 +99,6 @@ preflight() {
   require_bin go "install Go 1.26+ (brew install go)"
   require_bin zig "brew install zig   # provides the cross-compiling C toolchain sandboxd's CGO sqlite needs"
   require_bin git "xcode-select --install"
-  (( WITH_CADDY )) && require_bin xcaddy "go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest"
   return 0
 }
 
@@ -327,14 +327,13 @@ build_one_arch() {
   if (( WITH_CADDY )); then
     # D5: Caddy is normally REUSED from the release, because this program does
     # not touch pkg/caddy. Building it is opt-in for the case where it does.
-    log "build: caddy_linux_${arch} (xcaddy)"
+    # The source tree's own script, so the Caddy matches that commit's pins
+    # and caddymod/patches, as its release would.
+    log "build: caddy_linux_${arch} (scripts/build-caddy.sh)"
+    [[ -f "${src}/scripts/build-caddy.sh" ]] \
+      || die "build: ${src} has no scripts/build-caddy.sh (it predates the patched Caddy build); drop --with-caddy to reuse the release Caddy"
     ( cd "$src" && GOOS=linux GOARCH="$goarch" CGO_ENABLED=0 \
-        xcaddy build v2.11.8-0.20261106223313-31f9f0cb9949 \
-          --with github.com/aerol-ai/microvm/caddymod=./caddymod \
-          --with github.com/mholt/caddy-l4@v0.1.2 \
-          --with github.com/caddy-dns/cloudflare@v0.2.4 \
-          --with github.com/ss098/certmagic-s3@v0.0.0-20250922022452-8af482af5f39 \
-          --output "${out}/caddy_linux_${arch}" )
+        bash scripts/build-caddy.sh build --output "${out}/caddy_linux_${arch}" )
     assert_linux_elf "${out}/caddy_linux_${arch}" "$arch"
   fi
 }

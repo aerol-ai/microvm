@@ -62,6 +62,7 @@ single mode), `aerolvm_component` is the kind of pod, and `namespace` and
 | A person deletes or drains a worker pod | Its webhook refuses the delete, also while the pod's sandboxes are still moving, unless every sandbox has moved or the pod has `aerolvm.io/force-delete=true`. The worker PodDisruptionBudget holds evictions (`kubectl drain`, node group updates, Karpenter) until the operator deletes the pod itself. | If the delete goes through, every sandbox on that pod ends. | Decommission a worker instead of deleting it. | [AerolVMWorkerPodLost](#aerolvmworkerpodlost) |
 | The bank's certificate issuer (external-CA mode only) | Retries. | Running nodes keep their certificates and keep working. New machines wait to join. | Fix the issuer. | [AerolVMNodeCertificateFailing](#aerolvmnodecertificatefailing) |
 | The cloud has no machines of that type | Keeps the new pods Pending and waits. | Headroom covers new sandboxes for a while. Then creates get "no room" (503 with Retry-After). | Pick another machine type, or raise the cloud quota. | [AerolVMNodePending](#aerolvmnodepending), [AerolVMHeadroomLow](#aerolvmheadroomlow), [AerolVMCreatesRefusedNoRoom](#aerolvmcreatesrefusednoroom) |
+| The edge's DNS records or certificate (`edge.enabled`) | Checks once a minute that `<domain>` and `*.<domain>` point at the gateways' load balancer, and sets the cluster's EdgeDNS condition (cluster mode). It writes no record. | Running sandboxes keep running. The API host and sandbox links fail until the record or the certificate is fixed. | Fix the record at your DNS provider, or the certificate's issuer. | [AerolVMEdgeDNSNotOnEdge](#aerolvmedgednsnotonedge), [AerolVMEdgeCertExpiring](#aerolvmedgecertexpiring), [AerolVMEdgeCertReloadFailing](#aerolvmedgecertreloadfailing), [AerolVMEdgeCertWrongNames](#aerolvmedgecertwrongnames), [AerolVMEdgeTLSDown](#aerolvmedgetlsdown), [AerolVMEdgeCertReadFailing](#aerolvmedgecertreadfailing) |
 | Object storage | Nothing. | Snapshots and audit export wait and retry. | Fix the storage or its permissions. | Not in the chart yet: see `SandboxdAuditExportLagging` in `setup/prometheus/sandboxd-alerts.yml`. |
 
 ### Recover from lost servers
@@ -713,6 +714,338 @@ by the worker's firewall, which does not count.
   purpose, with an egress profile in AerolVM and the same range in
   `networkPolicy.extraEgressCIDRs`.
 - A sandbox that should not: stop it, and tell its owner.
+
+## AerolVMEdgeDNSNotOnEdge
+
+*Cluster mode.*
+
+**What it means.** The cluster has an edge domain (`edge.domain`), and the
+operator found that the domain, or a name under it, does not point at the
+gateways' load balancer. It checks once a minute, for both records:
+`<domain>` and `*.<domain>`. The API is `https://<domain>` and each sandbox
+link is a name under it, so a wrong record breaks them. AerolVM never writes
+these records: you do, or your ExternalDNS does. With `edge.records: aerol`,
+Aerol's fleet manager writes them once it ships; until then, add them by
+hand.
+
+The operator asks its own DNS resolver: by default the operator pod's, or
+the servers in `edge.dnsCheck.nameservers`. What that resolver sees can
+differ from what clients see. The servers are asked in order, the next
+only when one does not answer, and "no such name" is an answer: list only
+servers that see the public zone. A private zone first hides it.
+
+**Check.** The condition says what the resolver answered and what it
+expected:
+`kubectl -n <namespace> get aerolcluster <cluster> -o jsonpath='{.status.conditions[?(@.type=="EdgeDNS")].message}'`.
+The load balancer's address is on the Service:
+`kubectl -n <namespace> get svc <cluster>-gateway`. The alert's
+`aerolcluster_namespace` and `aerolcluster` name the cluster.
+
+**Fix.**
+
+- `NoRecord`: add the two records at your DNS provider. Use a CNAME to the
+  load balancer's name when it has one; at the zone's apex, use your
+  provider's alias or flattened record.
+- `WrongAddress` with an old address: the load balancer was made again
+  (the Service was deleted, or its type changed). Point the records at the
+  new address.
+- `WrongAddress` with a proxy's address (such as Cloudflare's orange
+  cloud): turn the proxy off for these two names. A proxy breaks SSH and
+  raw TCP ports, and sends sandbox traffic through a third party.
+- `WrongAddress` with an address that is right for your network (a
+  private zone, a PrivateLink endpoint, a load balancer in front that
+  passes TLS through): do not change the record. List the address, its
+  CIDR or its host name in `edge.dnsCheck.alsoAccept`.
+- `PrivateAnswer` (the check is Unknown): the resolver answered with a
+  private address while the load balancer is public. This is most often a
+  split-horizon zone. Point `edge.dnsCheck.nameservers` at a resolver that
+  sees what clients see, or list the private addresses in
+  `edge.dnsCheck.alsoAccept`.
+- `EdgeNameNotFound` (the check is Unknown): the resolver could not find
+  even the load balancer's own name. A DNS firewall or a resolver that
+  only knows internal zones does this. Set `edge.dnsCheck.nameservers`, or
+  turn the check off with `edge.dnsCheck.enabled: false`. The operator can
+  tell this case only when the load balancer has a host name (as on AWS);
+  with an IP address alone, the same resolver gives `NoRecord`.
+- An IPv6-only cluster with DNS64: the check reads the IPv4 address inside
+  a `64:ff9b::/96` address. A network-specific prefix goes in
+  `edge.dnsCheck.nat64Prefixes`.
+- ExternalDNS (`edge.records: externalDNS`): read its log. It needs the
+  hostname annotation on the gateways' Service, and a zone it may write.
+
+**After a fix.** A failed check runs again every 15 seconds, so the
+condition turns `True` as soon as the resolver gets the new record. A
+resolver that answered "no such name" keeps that answer for the zone's
+negative-cache time: the last number of the zone's SOA record, often 5 to
+60 minutes, and up to 3 hours at some providers. To skip the wait, list your
+zone's own name servers first in `edge.dnsCheck.nameservers`, then a
+resolver that answers for any zone. The zone's own servers cache nothing,
+but they refuse names in other zones, such as the load balancer's, and
+the check then asks the next server. Alone, they leave the check Unknown.
+
+## AerolVMEdgeCertExpiring
+
+**What it means.** A pod of the cluster serves a certificate for
+`<domain>` and `*.<domain>` that expires within 14 days, or has expired.
+When it expires, the API host and every sandbox link fail TLS. Each server
+and worker pod reads, once a minute, the certificate its own edge serves
+(a TLS handshake, not the file), so this is what clients get. The alert is
+one per cluster, with the soonest expiry. Installs without Kubernetes have
+the same check per instance: `SandboxdEdgeCertExpiring` in
+`setup/prometheus/sandboxd-alerts.yml`.
+
+**Check.** Which certificate? `kubectl -n <namespace> get certificate`. A
+cert-manager certificate renews with 30 days left, so 14 days left means
+renewals have failed for two weeks. Read why:
+`kubectl -n <namespace> describe certificate <release>-edge`, then its
+CertificateRequest, Order and Challenge. If the Secret holds a newer
+certificate than the one served, see
+[AerolVMEdgeCertReloadFailing](#aerolvmedgecertreloadfailing).
+
+**Fix.**
+
+- An ACME DNS-01 challenge that fails: the issuer cannot write the
+  `_acme-challenge.<domain>` TXT record. Check its DNS credentials, or, with
+  `edge.acmeDNS`, the AerolCluster's `EdgeACMEDNS` condition and the CNAME
+  from `_acme-challenge.<domain>` to the login's `fulldomain`.
+- A CA rate limit: wait for it to clear, or add a second ACME CA as the
+  issuer (`edge.acmeDNS.server` and `externalAccountBinding`).
+- A certificate you brought (`edge.existingTLSSecret`): nothing in AerolVM
+  renews it. Put the new one in the Secret; sandboxd reloads it within a
+  minute.
+
+## AerolVMEdgeCertReloadFailing
+
+**What it means.** The edge certificate's Secret changed, and Caddy
+refused the new one on at least one pod for 10 minutes. sandboxd tries
+again once a minute. Until a reload works, the edge serves the certificate
+before, so a renewal that looks done in cert-manager is not what clients
+get. A pod that restarts loads the new files and may then fail to start
+its edge.
+
+**Check.** The pod's sandboxd log has Caddy's reason:
+`kubectl -n <namespace> logs <pod> -c agent | grep "did not reload"`.
+Most often `tls.key` does not match `tls.crt`: compare their public keys,
+`openssl x509 -noout -pubkey -in tls.crt` and
+`openssl pkey -pubout -in tls.key`.
+
+**Fix.** Put a matching pair in the Secret. With cert-manager, delete the
+Secret and it issues a new pair. The next check, within a minute, reloads
+it, and the alert clears.
+
+Fix it within the hour. A refused certificate can stop the edge from
+serving TLS at all about an hour later, until its edge restarts: see
+[the edge stops serving TLS about an hour after a refused certificate](#the-edge-stops-serving-tls-about-an-hour-after-a-refused-certificate).
+
+## AerolVMEdgeCertWrongNames
+
+**What it means.** A pod's edge serves a certificate that does not name
+`<domain>`, or does not cover a name under it (`*.<domain>`). Clients fail
+TLS on the names it lacks, though no expiry is near. The alert's value is
+how many of the two names are missing.
+
+**Check.** Read the names the edge serves:
+`openssl s_client -connect <domain>:443 -servername <domain> </dev/null | openssl x509 -noout -ext subjectAltName`.
+Then read the Secret's certificate the same way.
+
+**Fix.** Issue a certificate for both names. With cert-manager, the chart
+asks for both; check `edge.domain`. A certificate you brought
+(`edge.existingTLSSecret`) must name `<domain>` and `*.<domain>`.
+
+## AerolVMEdgeTLSDown
+
+**What it means.** For 10 minutes, every TLS handshake a pod's sandboxd
+made with its own edge failed. sandboxd makes one a minute, for
+`<domain>`, to the edge's local TLS site: the site the edge's `:443`
+listener hands the API host to. When that fails, the API host and sandbox
+links fail through that pod too. While it lasts, the pod's
+`aerolvm_edge_cert_not_after_unix` and `aerolvm_edge_cert_names_missing`
+read 0, "not known", so the other certificate alerts stay quiet.
+
+Every pod with an edge has this check: in cluster mode each gateway and
+each worker, and without gateways the one AerolVM pod. The alert names
+the pod. It fires once per pod, so a fault on many pods sends many
+alerts: group them by `alertname` in Alertmanager.
+
+The handshake does not pass through `:443` itself. An edge that answers
+on its local site but has lost its `:443` listener (see step 2 of the fix
+below) reads as up: test a sandbox link too.
+
+**Check.**
+
+- Is it the wedge below? The edge's log has a panic and a reload that
+  timed out:
+  `kubectl -n <namespace> logs <pod> -c edge | grep -E 'tls.cache.maintenance.*panic|10s timeout'`.
+  Most often [AerolVMEdgeCertReloadFailing](#aerolvmedgecertreloadfailing)
+  fired about an hour before.
+- If not: is the edge container running and ready?
+  `kubectl -n <namespace> get pod <pod>`, then
+  `kubectl -n <namespace> logs <pod> -c edge` for why it stopped.
+- sandboxd's error, each minute:
+  `kubectl -n <namespace> logs <pod> -c agent | grep "cannot read the certificate the edge serves"`.
+  "context deadline exceeded" is an edge that takes the connection and
+  never answers (the wedge). "connection refused" is an edge that is not
+  listening.
+
+**Fix.** For the wedge, see below. For an edge container that does not
+start, its log says why; most often its certificate pair is refused, see
+[AerolVMEdgeCertReloadFailing](#aerolvmedgecertreloadfailing).
+
+### The edge stops serving TLS about an hour after a refused certificate
+
+**Symptom.** Every TLS handshake to the edge hangs: the connection opens,
+and the handshake never finishes. It starts up to an hour after the edge
+refused a certificate (a `tls.key` that does not match `tls.crt`), on
+every pod that refused it. In cluster mode the gateways and the workers
+load the same Secret, so that is often all of them at once. The pods stay
+Running and Ready. Putting a good certificate in the Secret does not end
+it.
+
+**Cause.** A lock wedge in upstream Caddy and certmagic, at the versions
+AerolVM ships. When Caddy refuses a certificate, its certificate cache is
+left pointing at the half-loaded config. certmagic's OCSP check, once an
+hour, then panics in that config while it holds the cache's lock, and the
+lock is never released. The next reload waits for ever, and every
+handshake waits behind it. Details, the upstream code and the fix that is
+coming are in [#1958](https://github.com/aerol-ai/microvm/issues/1958).
+
+**Fix.** First correct the Secret: a matching `tls.crt` and `tls.key`
+(with cert-manager, delete the Secret and it issues a new pair). Restart
+an edge only after the Secret is right: an edge that starts with a
+refused pair does not start. Then restart each edge the alert names. How
+depends on the pod.
+
+**A gateway pod** (cluster mode) holds no sandboxes. Restart the gateways:
+
+```
+kubectl -n <namespace> delete pod -l app.kubernetes.io/component=gateway,aerolvm.io/cluster=<cluster>
+```
+
+The operator makes new gateway pods, which load the corrected Secret,
+within about two minutes.
+
+**A pod with sandboxes**: a worker in cluster mode, or the one AerolVM pod
+without gateways. Do not delete it: that ends every sandbox on it. Restart
+only its edge, then only its sandboxd. Each step signals one process, the
+container's own Caddy or sandboxd, and nothing inside a sandbox.
+
+```
+ns=<the pod's namespace>     # workers run in the workers' namespace
+pod=<the pod the alert names>
+image=$(kubectl -n $ns get pod $pod -o jsonpath='{.spec.containers[?(@.name=="agent")].image}')
+
+# 1. Make the wedged Caddy quit. Kubernetes starts the edge container again.
+dbg=quit-caddy-$(date +%s)
+kubectl -n $ns debug $pod --target=edge --image=$image --profile=general --container=$dbg -- sh -c 'set -- $(pgrep -P 0 -x caddy); pgrep -a -P 0 -x caddy; [ $# = 1 ] || { echo "stop: $# processes match, not 1. Nothing was signalled."; exit 1; }; kill -QUIT $1 && echo "sent SIGQUIT to $1"'
+for i in $(seq 30); do kubectl -n $ns logs -f $pod -c $dbg 2>/dev/null && break; sleep 1; done
+
+# 2. Once the edge container is ready again, restart sandboxd.
+kubectl -n $ns exec $pod -c agent -- sh -c 'set -- $(pgrep -P 0 -x -f sandboxd); pgrep -a -P 0 -x -f sandboxd; [ $# = 1 ] || { echo "stop: $# processes match, not 1. Nothing was signalled."; exit 1; }; kill -TERM $1 && echo "sent SIGTERM to $1"'
+```
+
+Each command first lists the processes it matched. It sends its signal
+only when exactly one process matches; otherwise it prints `stop:` and
+sends nothing. Then do not go on to the next step, and do not signal a
+process by hand. Step 1 finds no `caddy` while the edge container is
+restarting: wait until `kubectl -n $ns get pod $pod` shows it ready, then
+look again.
+
+Why each step:
+
+1. A wedged Caddy does not stop on SIGTERM or on its admin API's `/stop`:
+   both wait for the lock the wedge holds. SIGQUIT makes it quit at once.
+   The edge image has no shell, so the command runs in a debug container
+   that shares the edge's processes. It uses the pod's own sandboxd image,
+   which is already on the node. The last line prints the debug
+   container's output once it has started. You need
+   permission to patch `pods/ephemeralcontainers`, which many incident
+   roles lack: then ask a cluster admin to run this step. There is no
+   other way today to restart only the edge. The finished debug container
+   stays listed in the pod until the pod is replaced.
+2. The new Caddy starts with only its base config: no `:443` listener and
+   no sandbox routes. sandboxd puts them back when it starts, and not
+   before ([#1967](https://github.com/aerol-ai/microvm/issues/1967)):
+   sandbox links through this pod stay down until step 2. A sandboxd
+   restart is the same event as an agent upgrade: sandboxes keep running.
+   You need permission to create `pods/exec`.
+
+Which process matches:
+
+- `-x caddy` takes a process named exactly `caddy`; `-x -f sandboxd`
+  takes one whose whole command line is `sandboxd`. That leaves out the
+  egress container's `sandboxd egress-gateway`.
+- `-P 0` takes only a process whose parent is outside the pod: the first
+  process of a container. This matters when the pod's containers share one
+  process list. The chart does that with WASM, V8, Firecracker or external
+  storage on, in privilege mode `single`. The list then also holds every
+  process in the pod's container sandboxes, and a customer's program can
+  be called `caddy` or `sandboxd`. A sandbox's processes have a parent
+  inside the pod, so `-P 0` leaves them out.
+- Never type a process number into a signal command. In a pod with one
+  process list, process 1 is the pod's pause process, and a signal to it
+  restarts the whole pod and ends every sandbox.
+
+**Check** that a sandbox link on that pod answers, and that its sandboxd
+log has `caddy reloaded its certificates`.
+
+## AerolVMEdgeCertReadFailing
+
+**What it means.** At least 3 of a pod's once-a-minute TLS handshakes with
+its own edge failed in the last 15 minutes. The edge is in the same pod
+and answers every handshake when it is well, so clients get the same
+failures. If every handshake fails for 10 minutes,
+[AerolVMEdgeTLSDown](#aerolvmedgetlsdown) follows.
+
+**Check.** The pod's sandboxd log has each error:
+`kubectl -n <namespace> logs <pod> -c agent | grep "cannot read the certificate the edge serves"`.
+"context deadline exceeded" is an edge that is slow or wedged.
+"connection refused" is an edge that restarted or is not listening:
+`kubectl -n <namespace> describe pod <pod>`.
+
+**Fix.** A wedged edge: the fix in
+[the edge stops serving TLS about an hour after a refused certificate](#the-edge-stops-serving-tls-about-an-hour-after-a-refused-certificate).
+An edge that restarts: its log (`-c edge`) says why.
+
+## SandboxdEdgeCertExpiring
+
+The per-instance version of
+[AerolVMEdgeCertExpiring](#aerolvmedgecertexpiring), in
+`setup/prometheus/sandboxd-alerts.yml`, for installs without Kubernetes.
+The alert's `instance` is the sandboxd whose edge serves the certificate.
+Follow that entry.
+
+## SandboxdEdgeCertReloadFailing
+
+The per-instance version of
+[AerolVMEdgeCertReloadFailing](#aerolvmedgecertreloadfailing), in
+`setup/prometheus/sandboxd-alerts.yml`. Read that sandboxd's log
+(`journalctl -u sandboxd | grep "did not reload"`), then follow that entry.
+
+## SandboxdEdgeCertWrongNames
+
+The per-instance version of
+[AerolVMEdgeCertWrongNames](#aerolvmedgecertwrongnames), in
+`setup/prometheus/sandboxd-alerts.yml`. Follow that entry.
+
+## SandboxdEdgeTLSDown
+
+The per-instance version of [AerolVMEdgeTLSDown](#aerolvmedgetlsdown),
+in `setup/prometheus/sandboxd-alerts.yml`. Read Caddy's log
+(`journalctl -u caddy | grep -E 'tls.cache.maintenance.*panic|10s timeout'`)
+and follow that entry. To restart the edge after the certificate is
+right: `systemctl restart caddy`. A wedged Caddy does not stop when asked,
+so systemd kills it when the unit's stop timeout ends. Then
+`systemctl restart sandboxd`: the new Caddy has only its base config, and
+sandboxd puts its routes back when it starts. Sandboxes keep running
+through both.
+
+## SandboxdEdgeCertReadFailing
+
+The per-instance version of
+[AerolVMEdgeCertReadFailing](#aerolvmedgecertreadfailing), in
+`setup/prometheus/sandboxd-alerts.yml`. Read that sandboxd's log
+(`journalctl -u sandboxd | grep "cannot read the certificate the edge serves"`),
+then follow that entry.
 
 ## SandboxdRootHelperRefusal
 

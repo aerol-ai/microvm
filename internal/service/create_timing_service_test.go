@@ -73,17 +73,22 @@ func TestFirecrackerCreateRecordsPersistStage(t *testing.T) {
 // all of them before svc_persist itself and inside it: a warm KVM create
 // spent ~10 ms in svc_persist with sandboxd at 500m (M2 (a), kind and EKS)
 // and no stage said which part. svc_persist_insert, the store write, comes
-// inside svc_persist_row. The audit line is made slow here, so its time
-// must land in svc_persist_log and in no other part: a mark in the wrong
-// place moves it.
+// inside svc_persist_row. The audit line's time must land in
+// svc_persist_log and in no other part: a mark in the wrong place moves
+// it. The handler notes which parts were marked when the line was
+// written, so the test sees where the line ran without timing the other
+// parts. It used to check that each other part took less than the slow
+// line's 100 ms, and a store read slowed by a loaded runner broke that
+// (svc_persist_read 268 ms in CI on #1968, with svc_persist_log right).
 func TestFirecrackerCreateSplitsPersistStage(t *testing.T) {
 	svc, _, rt := newPolicyHarness(t)
 	svc.cfg.EnableFirecracker = true
 	svc.admitter = nil
 	svc.SetFirecrackerRuntime(rt)
 	const slow = 100 * time.Millisecond
-	svc.logger = slog.New(slowAuditLine{Handler: slog.NewTextHandler(io.Discard, nil), delay: slow})
 	ctx, timing := createtiming.With(context.Background())
+	audit := slowAuditLine{Handler: slog.NewTextHandler(io.Discard, nil), delay: slow, timing: timing, marked: &[]string{}}
+	svc.logger = slog.New(audit)
 	if _, err := svc.CreateSandbox(ctx, models.CreateSandboxRequest{Runtime: models.RuntimeFirecracker, Image: "docker://alpine"}); err != nil {
 		t.Fatalf("CreateSandbox: %v", err)
 	}
@@ -111,14 +116,16 @@ func TestFirecrackerCreateSplitsPersistStage(t *testing.T) {
 	if durs["svc_persist_insert"] > durs["svc_persist_row"]+0.001 {
 		t.Errorf("svc_persist_insert %.3f ms is past svc_persist_row %.3f ms", durs["svc_persist_insert"], durs["svc_persist_row"])
 	}
-	slowMS := float64(slow.Milliseconds())
-	if durs["svc_persist_log"] < slowMS {
-		t.Errorf("svc_persist_log %.3f ms, want the slow audit line's %v in it: %v", durs["svc_persist_log"], slow, durs)
+	// The line ran after svc_persist_egress was marked and before
+	// svc_persist_log was: its time is in svc_persist_log, and only there,
+	// as the parts are back to back.
+	if got, want := strings.Join(*audit.marked, " "), strings.Join(want[:4], " "); got != want {
+		t.Errorf("parts marked when the audit line was written: %q, want %q", got, want)
 	}
-	for _, name := range []string{"svc_persist_row", "svc_persist_domains", "svc_persist_egress", "svc_persist_read"} {
-		if durs[name] >= slowMS {
-			t.Errorf("%s %.3f ms holds the audit line's time: %v", name, durs[name], durs)
-		}
+	// A lower bound only: the sleep cannot take less than slow, whatever
+	// the runner's load.
+	if durs["svc_persist_log"] < float64(slow.Milliseconds()) {
+		t.Errorf("svc_persist_log %.3f ms, want the slow audit line's %v in it: %v", durs["svc_persist_log"], slow, durs)
 	}
 }
 
@@ -354,14 +361,25 @@ func TestCreateSandboxRefreshesPendingImageGCAsync(t *testing.T) {
 }
 
 // slowAuditLine is a log handler that takes delay over the create's audit
-// line, so a test can see which stage holds it.
+// line, so a test can see which stage holds it. With timing set, it also
+// keeps in marked the svc_persist parts already recorded when the line
+// came.
 type slowAuditLine struct {
 	slog.Handler
-	delay time.Duration
+	delay  time.Duration
+	timing *createtiming.CreateTiming
+	marked *[]string
 }
 
 func (h slowAuditLine) Handle(ctx context.Context, r slog.Record) error {
 	if r.Message == "audit sandbox created" {
+		if h.timing != nil {
+			for _, st := range h.timing.Stages() {
+				if strings.HasPrefix(st.Name, "svc_persist") {
+					*h.marked = append(*h.marked, st.Name)
+				}
+			}
+		}
 		time.Sleep(h.delay)
 	}
 	return h.Handler.Handle(ctx, r)

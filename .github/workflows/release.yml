@@ -400,24 +400,32 @@ jobs:
           go build -trimpath -ldflags "$LDFLAGS" -o ../dist/aerolvm-operator_${{ matrix.suffix }} ./cmd/aerolvm-operator
           chmod 0755 ../dist/aerolvm-operator_${{ matrix.suffix }}
 
+      # Once per release, before any Caddy is built: the patches' regression
+      # tests (a refused certificate reload must not wedge TLS) against the
+      # patched modules, and caddymod's modules (Caddy core and certmagic
+      # among them) against the Go vulnerability database. Either failing
+      # stops the release; so does the binary scan after the amd64 build.
+      - name: Test the Caddy patches and check Caddy's modules (Linux amd64)
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        shell: bash
+        run: |
+          bash scripts/build-caddy.sh test
+          (cd caddymod && go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 -scan module)
+
       - name: Build custom Caddy (Linux only)
         if: matrix.goos == 'linux'
         shell: bash
         run: |
           mkdir -p dist
-          # The Caddy core and plugins are pinned in scripts/install.sh
-          # (CADDY_BUILD_VERSION and the CADDY_*_MODULE lines);
-          # integration-tests/safety/caddy_version_test.go keeps this in step.
-          # caddymod is AerolVM's own plugin, from this checkout: the owner
-          # route's upstream lookup (pkg/caddy staticRouteSource).
-          go install github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.6
+          # scripts/build-caddy.sh is the one way Caddy is built: the core
+          # and plugins pinned in scripts/install.sh (CADDY_BUILD_VERSION and
+          # the CADDY_*_MODULE lines), caddymod (AerolVM's own plugin, from
+          # this checkout: the owner route's upstream lookup), and the
+          # patches in caddymod/patches (a refused certificate reload must
+          # not wedge TLS). integration-tests/safety/caddy_version_test.go
+          # keeps every Caddy build on it.
           CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} GOARM=${{ matrix.goarm }} \
-            "$(go env GOPATH)/bin/xcaddy" build v2.11.8-0.20261106223313-31f9f0cb9949 \
-            --output dist/caddy_${{ matrix.suffix }} \
-            --with github.com/aerol-ai/microvm/caddymod=./caddymod \
-            --with github.com/mholt/caddy-l4@v0.1.2 \
-            --with github.com/caddy-dns/cloudflare@v0.2.4 \
-            --with github.com/ss098/certmagic-s3@v0.0.0-20250922022452-8af482af5f39
+            bash scripts/build-caddy.sh build --output dist/caddy_${{ matrix.suffix }}
           chmod 0755 dist/caddy_${{ matrix.suffix }}
           if [[ "${{ matrix.goarch }}" == "amd64" ]]; then
             dist/caddy_${{ matrix.suffix }} list-modules | grep -qx 'layer4'
@@ -427,6 +435,11 @@ jobs:
             dist/caddy_${{ matrix.suffix }} list-modules | grep -qx 'http.reverse_proxy.upstreams.aerolvm_route'
             dist/caddy_${{ matrix.suffix }} list-modules | grep -qx 'admin.api.aerolvm_route'
             dist/caddy_${{ matrix.suffix }} version | grep -q '^v2\.11\.8-0\.20261106223313-31f9f0cb9949 '
+            # Every module in the built binary against the Go vulnerability
+            # database, the plugins' own modules included, which the module
+            # scan above does not see. A known advisory stops the release:
+            # setup/runbooks/edge-certificate-reload.md says how to unblock it.
+            go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 -mode=binary -scan module dist/caddy_${{ matrix.suffix }}
           fi
 
       - name: Upload build artifacts

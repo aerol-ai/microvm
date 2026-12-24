@@ -58,26 +58,11 @@ type isolateEgressPolicyUpdater interface {
 type egressPolicyLocks [64]sync.Mutex
 
 func (l *egressPolicyLocks) lock(id string) func() {
-	mu := l.stripe(id)
-	mu.Lock()
-	return mu.Unlock
-}
-
-// tryLock takes id's stripe only if it is free. A background pass uses it
-// so it never waits behind a step that holds the stripe for seconds; it
-// skips the sandbox and a later pass tries again.
-func (l *egressPolicyLocks) tryLock(id string) (func(), bool) {
-	mu := l.stripe(id)
-	if !mu.TryLock() {
-		return nil, false
-	}
-	return mu.Unlock, true
-}
-
-func (l *egressPolicyLocks) stripe(id string) *sync.Mutex {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(id))
-	return &l[h.Sum32()%uint32(len(l))]
+	mu := &l[h.Sum32()%uint32(len(l))]
+	mu.Lock()
+	return mu.Unlock
 }
 
 // getAfterPolicyChange reads a sandbox's row once no policy change for it

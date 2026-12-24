@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
+	"github.com/aerol-ai/microvm/pkg/edgedns"
 	"github.com/aerol-ai/microvm/pkg/runtimeoffer"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
@@ -99,6 +100,13 @@ type ClusterReconciler struct {
 	// nodes (warnVersionBehind).
 	lagMu     sync.Mutex
 	lagWarned map[types.UID]string
+
+	// Resolver answers the edge DNS check (edge_dns.go); nil is the pod's
+	// own DNS. DNS runs the edge's lookups off this worker; nil makes
+	// one, which SetupWithManager starts.
+	Resolver edgedns.Resolver
+	DNS      *EdgeDNSChecker
+	dnsOnce  sync.Once
 }
 
 func (r *ClusterReconciler) now() time.Time {
@@ -125,9 +133,13 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	logger := log.FromContext(ctx)
 	var c v1.AerolCluster
 	if err := r.Get(ctx, req.NamespacedName, &c); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.forgetEdge(req.NamespacedName)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if c.DeletionTimestamp != nil {
+		r.forgetEdge(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
 	why, reason := refuseSpec(&c), "Unsupported"
@@ -177,6 +189,8 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err := r.syncEdgeSecret(ctx, &c); err != nil {
 		return ctrl.Result{}, err
 	}
+	r.syncEdgeACMEDNS(ctx, &c)
+	r.checkEdgeDNS(ctx, &c)
 	if err := r.syncCreatePolicy(ctx, &c); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -943,6 +957,9 @@ func (r *ClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	if r.API == nil {
 		r.API = DefaultAPIFactory
+	}
+	if err := mgr.Add(r.dns()); err != nil {
+		return err
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1.AerolCluster{}).
