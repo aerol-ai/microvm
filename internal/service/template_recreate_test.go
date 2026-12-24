@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -97,22 +98,34 @@ func TestTemplateNeedsRecreate(t *testing.T) {
 	}
 }
 
-// TestFlagTemplatesNeedingRecreate: the gauge counts the templates that need
-// creating again in each list, and each one is warned about once per
-// process, however often templates are listed.
-func TestFlagTemplatesNeedingRecreate(t *testing.T) {
+// TestListTemplatesCountingRecreate: each list counts the templates that
+// need creating again into the gauge and returns the node's templates, and
+// each one is warned about once per process, however often templates are
+// listed.
+func TestListTemplatesCountingRecreate(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _ := newTemplateHarness(t)
 	var logs bytes.Buffer
-	svc := &Service{logger: slog.New(slog.NewTextHandler(&logs, nil))}
-	old := func(id string) *models.Template {
-		return &models.Template{ID: id, Image: "docker://alpine:3.19", Status: models.TemplateStatusReadyNoSnapshot, RootfsPath: recreateDisk(t, "")}
+	svc.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	now := time.Now().UTC()
+	for _, tpl := range []*models.Template{
+		{ID: "tpl-a", Status: models.TemplateStatusReadyNoSnapshot, RootfsPath: recreateDisk(t, "")},
+		{ID: "tpl-new", Status: models.TemplateStatusReadyNoSnapshot, RootfsPath: recreateDisk(t, `{"resolv_conf":true}`)},
+		{ID: "tpl-b", Status: models.TemplateStatusReadyNoSnapshot, RootfsPath: recreateDisk(t, "")},
+		{ID: "tpl-building", Status: models.TemplateStatusBuildingRootfs},
+	} {
+		tpl.Image, tpl.CreatedAt, tpl.UpdatedAt = "docker://alpine:3.19", now, now
+		if err := st.CreateTemplate(ctx, tpl); err != nil {
+			t.Fatal(err)
+		}
 	}
-	a, b := old("tpl-a"), old("tpl-b")
-	fixed := &models.Template{ID: "tpl-new", Status: models.TemplateStatusReadyNoSnapshot, RootfsPath: recreateDisk(t, `{"resolv_conf":true}`)}
-	building := &models.Template{ID: "tpl-building", Status: models.TemplateStatusBuildingRootfs}
 
-	step := func(name string, templates []*models.Template, wantGauge int64, wantWarnings int) {
+	step := func(name string, wantListed int, wantGauge int64, wantWarnings int) {
 		t.Helper()
-		svc.FlagTemplatesNeedingRecreate(templates)
+		listed, err := svc.ListTemplatesCountingRecreate(ctx)
+		if err != nil || len(listed) != wantListed {
+			t.Fatalf("%s: listed %d templates (%v), want %d", name, len(listed), err, wantListed)
+		}
 		if got := templatesNeedingRecreateGauge.Value(); got != wantGauge {
 			t.Fatalf("%s: gauge = %d, want %d", name, got, wantGauge)
 		}
@@ -120,9 +133,9 @@ func TestFlagTemplatesNeedingRecreate(t *testing.T) {
 			t.Fatalf("%s: %d warnings, want %d:\n%s", name, got, wantWarnings, logs.String())
 		}
 	}
-	step("start", []*models.Template{a, nil, fixed, b, building}, 2, 2)
+	step("start", 4, 2, 2)
 	for _, id := range []string{"tpl-a", "tpl-b"} {
-		if !strings.Contains(logs.String(), "template_id="+id) {
+		if recreateWarnings(logs.String(), id) != 1 {
 			t.Fatalf("no warning names %s:\n%s", id, logs.String())
 		}
 	}
@@ -132,10 +145,25 @@ func TestFlagTemplatesNeedingRecreate(t *testing.T) {
 			t.Fatalf("the warning does not say %q:\n%s", want, logs.String())
 		}
 	}
-	step("listed again", []*models.Template{a, fixed, b}, 2, 2)
-	step("tpl-b deleted", []*models.Template{a, fixed}, 1, 2)
-	step("tpl-a deleted too", []*models.Template{fixed}, 0, 2)
-	step("no templates", nil, 0, 2)
+	step("listed again", 4, 2, 2)
+	for i, id := range []string{"tpl-b", "tpl-a", "tpl-new", "tpl-building"} {
+		if err := st.DeleteTemplate(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+		step(id+" deleted", 3-i, max(int64(1-i), 0), 2)
+	}
+
+	// A list that fails is returned as it is, and leaves the gauge alone.
+	templatesNeedingRecreateGauge.Set(7)
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if listed, err := svc.ListTemplatesCountingRecreate(ctx); err == nil || listed != nil {
+		t.Fatalf("a closed store listed %v, %v", listed, err)
+	}
+	if got := templatesNeedingRecreateGauge.Value(); got != 7 {
+		t.Fatalf("a failed list set the gauge to %d", got)
+	}
 }
 
 // TestFlagTemplatesNeedingRecreateAtStart: the start scan reads every
@@ -203,6 +231,8 @@ func TestFlagTemplatesNeedingRecreateWaitsForResaves(t *testing.T) {
 			setTemplateGOARCH(t, "arm64") // nested virtualization is not judged here
 			ctx := context.Background()
 			svc, st, templatesDir := newHealthHarness(t)
+			// A slow runner never makes the re-saves overdue here.
+			svc.cfg.FirecrackerTemplateBuildTimeout = time.Hour
 			logs := &syncWriter{}
 			svc.logger = slog.New(slog.NewTextHandler(logs, nil))
 			svc.SetTemplateSnapshotFormats(&fakeTemplateFormats{binary: "v9.0.0"})
@@ -251,6 +281,206 @@ func TestFlagTemplatesNeedingRecreateWaitsForResaves(t *testing.T) {
 				t.Fatalf("tpl-other warned %d times, want once", n)
 			}
 		})
+	}
+}
+
+// recreateResaveHarness seeds tpl-a, in a snapshot format this binary saves
+// again, and tpl-other, which needs recreating and is not saved again; both
+// have a read-only-root snapshot and no disk record. A save of tpl-a waits
+// for release (also called at cleanup) and gives it a writable root when
+// rootOverlay is set. One save may take an hour, so nothing here is overdue
+// unless a test says so.
+func recreateResaveHarness(t *testing.T, rootOverlay bool) (*Service, *syncWriter, *fakeTemplateSnapshotter, func()) {
+	t.Helper()
+	setTemplateGOARCH(t, "arm64") // nested virtualization is not judged here
+	svc, st, templatesDir := newHealthHarness(t)
+	svc.cfg.FirecrackerTemplateBuildTimeout = time.Hour
+	logs := &syncWriter{}
+	svc.logger = slog.New(slog.NewTextHandler(logs, nil))
+	svc.SetTemplateSnapshotFormats(&fakeTemplateFormats{binary: "v9.0.0"})
+	seedTemplateFormat(t, st, templatesDir, "tpl-a", "v8.0.0")
+	seedTemplateFormat(t, st, templatesDir, "tpl-other", "v9.0.0")
+	block := make(chan struct{})
+	release := sync.OnceFunc(func() { close(block) })
+	t.Cleanup(release) // after the harness's wait for rebuilds, so it runs first
+	snap := &fakeTemplateSnapshotter{block: block, format: "v9.0.0", rootOverlay: rootOverlay}
+	svc.SetTemplateSnapshotter(snap)
+	svc.SetTemplateCIDAllocator(&fakeCIDAllocator{cid: 42})
+	return svc, logs, snap, release
+}
+
+// firstCountOnly runs f in the first count only. Later counts go straight
+// on: unlike sync.OnceFunc, they do not wait for f to end, which would put
+// the counts one after another by itself.
+func firstCountOnly(f func()) func() {
+	var ran atomic.Bool
+	return func() {
+		if ran.CompareAndSwap(false, true) {
+			f()
+		}
+	}
+}
+
+// waitRecreateTest polls cond for up to 10 s.
+func waitRecreateTest(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !cond(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("waited 10 s for %s", what)
+		}
+	}
+}
+
+func recreateCount(t *testing.T, svc *Service) int64 {
+	t.Helper()
+	if _, err := svc.ListTemplatesCountingRecreate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return templatesNeedingRecreateGauge.Value()
+}
+
+// TestTemplateRecreateCountReadsPendingBeforeTheList (the review's stale
+// list): a re-save that ends after a count read the pending re-saves and
+// before it listed the templates is still left out of that count. Read the
+// other way round, the count sees the old read-only snapshot with no re-save
+// pending, and warns about a template its re-save settled.
+func TestTemplateRecreateCountReadsPendingBeforeTheList(t *testing.T) {
+	svc, logs, _, release := recreateResaveHarness(t, true)
+	svc.ResaveTemplateSnapshotsForNestedVirtAtStart(context.Background())
+	svc.testAfterRecreateCountPending = firstCountOnly(func() {
+		release()
+		waitRecreateTest(t, "the re-save to end", func() bool { return len(svc.templateResavesPending()) == 0 })
+	})
+	if got := recreateCount(t, svc); got != 1 {
+		t.Fatalf("a count across the end of the re-save: gauge = %d, want 1 (tpl-other only)", got)
+	}
+	if !svc.WaitForTemplateRebuilds(10 * time.Second) {
+		t.Fatal("the re-saves did not end")
+	}
+	if got := templatesNeedingRecreateGauge.Value(); got != 1 {
+		t.Fatalf("after the re-saves: gauge = %d, want 1", got)
+	}
+	if n := recreateWarnings(logs.String(), "tpl-a"); n != 0 {
+		t.Fatalf("tpl-a, settled by its re-save, was warned about:\n%s", logs.String())
+	}
+}
+
+// TestTemplateRecreateCountsRunOneAtATime (the review's slow list): the
+// count that runs when the re-saves end waits for a list's count that
+// started before them, so it sets the gauge last, from the new snapshot. A
+// list that set the gauge after it would drop tpl-a, which still needs
+// recreating, until the next list.
+func TestTemplateRecreateCountsRunOneAtATime(t *testing.T) {
+	svc, logs, _, release := recreateResaveHarness(t, false)
+	svc.ResaveTemplateSnapshotsForNestedVirtAtStart(context.Background())
+	svc.testAfterRecreateCountPending = firstCountOnly(func() {
+		release()
+		waitRecreateTest(t, "the re-save to end", func() bool { return len(svc.templateResavesPending()) == 0 })
+		// Time for the worker's count to run, if it did not wait for this one.
+		if svc.WaitForTemplateRebuilds(300 * time.Millisecond) {
+			t.Error("the worker's count ran while a list's count was running")
+		}
+	})
+	if got := recreateCount(t, svc); got != 1 {
+		t.Fatalf("the list's count: gauge = %d, want 1 (tpl-a was being saved)", got)
+	}
+	if !svc.WaitForTemplateRebuilds(10 * time.Second) {
+		t.Fatal("the re-saves did not end")
+	}
+	if got := templatesNeedingRecreateGauge.Value(); got != 2 {
+		t.Fatalf("after the re-saves: gauge = %d, want 2 (tpl-a keeps a read-only root)", got)
+	}
+	if n := recreateWarnings(logs.String(), "tpl-a"); n != 1 {
+		t.Fatalf("tpl-a warned %d times, want once:\n%s", n, logs.String())
+	}
+}
+
+// TestTemplateRecreateCountTakesInAnOverdueResave (the review's stuck
+// re-save): a template whose re-save has been pending for longer than one
+// save may take is counted, and its warning says the re-save is pending.
+// The count when the re-saves end drops it from the gauge if the new
+// snapshot settles it.
+func TestTemplateRecreateCountTakesInAnOverdueResave(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		rootOverlay bool
+		wantAfter   int64
+	}{
+		{name: "the re-save gives it a writable root", rootOverlay: true, wantAfter: 1},
+		{name: "the re-save keeps a read-only root", wantAfter: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, logs, _, release := recreateResaveHarness(t, tc.rootOverlay)
+			ctx := context.Background()
+			svc.ResaveTemplateSnapshotsForNestedVirtAtStart(ctx)
+			svc.FlagTemplatesNeedingRecreateAtStart(ctx)
+			if got := templatesNeedingRecreateGauge.Value(); got != 1 || recreateWarnings(logs.String(), "tpl-a") != 0 {
+				t.Fatalf("at start: gauge = %d, want 1 and no warning for tpl-a:\n%s", got, logs.String())
+			}
+			// The re-save was queued two hours ago; one save may take one.
+			svc.templateResaveMu.Lock()
+			svc.templateResaveSince["tpl-a"] = time.Now().Add(-2 * time.Hour)
+			svc.templateResaveMu.Unlock()
+			if got := recreateCount(t, svc); got != 2 {
+				t.Fatalf("with the re-save overdue: gauge = %d, want 2", got)
+			}
+			if recreateWarnings(logs.String(), "tpl-a") != 1 || !strings.Contains(logs.String(), "resave_pending_for=2h0m0s") ||
+				!strings.Contains(logs.String(), "re-save of its snapshot is still pending") {
+				t.Fatalf("tpl-a's warning does not say its re-save is pending:\n%s", logs.String())
+			}
+
+			release()
+			if !svc.WaitForTemplateRebuilds(10 * time.Second) {
+				t.Fatal("the re-save did not end")
+			}
+			if got := templatesNeedingRecreateGauge.Value(); got != tc.wantAfter {
+				t.Fatalf("after the re-save: gauge = %d, want %d", got, tc.wantAfter)
+			}
+			if n := recreateWarnings(logs.String(), "tpl-a"); n != 1 {
+				t.Fatalf("tpl-a warned %d times, want once", n)
+			}
+		})
+	}
+}
+
+// TestTemplateQueuedAgainWhileSavingKeepsItsWait: a template queued again
+// while its save runs (its flag is let go before the worker moves on) is
+// pending from that new queueing, not overdue as if it had no start.
+func TestTemplateQueuedAgainWhileSavingKeepsItsWait(t *testing.T) {
+	svc, _, snap, release := recreateResaveHarness(t, false)
+	calls := func() int {
+		snap.mu.Lock()
+		defer snap.mu.Unlock()
+		return snap.calls
+	}
+	// The first save fails, so the second one saves again (a template a
+	// save already fixed is left alone).
+	snap.err = errors.New("save failed")
+	svc.ResaveTemplateSnapshotsForNestedVirtAtStart(context.Background())
+	waitRecreateTest(t, "the first save", func() bool { return calls() == 1 })
+	second := make(chan struct{})
+	letSecond := sync.OnceFunc(func() { close(second) })
+	t.Cleanup(letSecond)
+	snap.mu.Lock()
+	snap.err, snap.block = nil, second
+	snap.mu.Unlock()
+
+	queuedAgain := time.Now()
+	svc.queueTemplateResave("tpl-a")
+	release()
+	waitRecreateTest(t, "the second save", func() bool { return calls() == 2 })
+	if since, ok := svc.templateResavesPending()["tpl-a"]; !ok || since.Before(queuedAgain) {
+		t.Fatalf("during its second save, tpl-a is pending since %v (%v), want %v or later", since, ok, queuedAgain)
+	}
+	if got := recreateCount(t, svc); got != 1 {
+		t.Fatalf("during the second save: gauge = %d, want 1 (tpl-a is not overdue)", got)
+	}
+	letSecond()
+	if !svc.WaitForTemplateRebuilds(10 * time.Second) {
+		t.Fatal("the re-saves did not end")
+	}
+	if pending := svc.templateResavesPending(); len(pending) != 0 || len(svc.templateResaveSince) != 0 {
+		t.Fatalf("after the re-saves: pending %v, queue times %v", pending, svc.templateResaveSince)
 	}
 }
 
