@@ -41,9 +41,10 @@
 #              the sandbox through a B gateway is run by that gateway and
 #              sent to A as its own proposal (the route wall's abandoned
 #              delete): 204, the gateway's audit line, then 404; the
-#              preview URL stops answering, the worker's AerolNode and pod
-#              go, and a new worker serves. It notes how long the
-#              sandbox's container still ran after the 204
+#              preview URL goes from the in-flux 503 to the edge's 404
+#              "Sandbox not found", the worker's AerolNode and pod go,
+#              and a new worker serves. It notes how long the sandbox's
+#              container still ran after the 204
 #   upgrade    a second build; A's spec.version raised alone: the cell rolls
 #              B's nodes too, B follows with its spec.version still on the
 #              old one and rolls nothing back
@@ -627,8 +628,8 @@ check_drain() {
   [[ -z "$state" || "$state" == Removed ]] || rc=1
   step "$rc" "drain: worker $owner, decommissioned through the link, leaves the cell" "state ${state:-gone}"
   rc=0
-  ready="$(workers_ready 600)" || rc=1
-  step "$rc" "drain: a new worker serves in B (workers ready ${ready}/${b_workers})"
+  ready="$(workers_serving 600 "$owner")" || rc=1
+  step "$rc" "drain: a new worker serves in B ($ready of $b_workers Serving workers besides $owner)"
   create_within 120 "drain: after $owner left"
   api b DELETE "/sandboxes/$id" >/dev/null || true
 }
@@ -658,27 +659,33 @@ serve() {
   run "$1" "echo $srv | base64 -d >/tmp/$2.sh && (setsid sh /tmp/$2.sh >/dev/null 2>&1 </dev/null &) && echo started" >/dev/null
 }
 
-# preview <host>: what B's edge answers at https://<host>/ ("" for nothing),
-# with the name pinned to the port-forward. Fails when the edge itself does
-# not answer, so a check that the URL stopped answering cannot pass on a
-# dead port-forward.
+# preview <host>: what B's edge answers at https://<host>/, as "<code>
+# <body>", with the name pinned to the port-forward. Fails when the edge
+# sends no HTTP answer for that host (curl's code 000: no port-forward, a
+# reset, a timeout), so no answer is never read as an answer.
 preview() {
+  local code
   edge_forward || return 1
-  curl -sk --max-time 10 --resolve "$1:$port_edge:127.0.0.1" "https://$1:$port_edge/" || true
+  code="$(curl -sk -o "$sd/preview-body" -w '%{http_code}' --max-time 10 --resolve "$1:$port_edge:127.0.0.1" "https://$1:$port_edge/" || true)"
+  [[ -n "$code" && "$code" != 000 ]] || return 1
+  printf '%s %s' "$code" "$(cat "$sd/preview-body" 2>/dev/null)"
 }
 
-# preview_wait <host> <answers|stops> <seconds>: until the preview URL
-# answers "byoc-preview" (answers), or B's edge answers and the URL no
-# longer does (stops). Prints the last answer; fails at the bound.
+# preview_wait <host> <answers|influx|gone> <seconds>: until the preview URL
+# answers the sandbox's server (answers: "200 byoc-preview"), the gateways'
+# route for a placement in flux (influx: 503, the route an orphaned
+# placement gets, ingress_delta.go), or the edge's own answer for a host
+# with no route (gone: 404 "Sandbox not found", edge-config.yaml). Prints
+# the last answer; fails at the bound.
 preview_wait() {
   local out="" ok=1 end=$((SECONDS + $3))
   while ((SECONDS < end)); do
     if out="$(preview "$1")"; then
-      if [[ "$2" == answers ]]; then
-        [[ "$out" == byoc-preview ]] && ok=0
-      else
-        [[ "$out" != byoc-preview ]] && ok=0
-      fi
+      case "$2" in
+        answers) [[ "$out" == "200 byoc-preview" ]] && ok=0 ;;
+        influx) [[ "$out" == "503 Sandbox placement in flux"* ]] && ok=0 ;;
+        gone) [[ "$out" == "404 Sandbox not found"* ]] && ok=0 ;;
+      esac
       ((ok == 0)) && break
     fi
     sleep 3
@@ -688,30 +695,36 @@ preview_wait() {
 }
 
 # in_worker <worker pod> <name>: yes while `sh /tmp/<name>.sh` runs in that
-# worker's pod. Its runtime container runs containerd, and a runc
-# sandbox's processes show in that container's /proc. The pattern's [d]
-# keeps grep from finding its own command line.
+# worker's pod, no when it does not, error when kubectl exec fails. The
+# runtime container runs containerd, so a runc sandbox's processes are its
+# descendants and show in its /proc. The pattern's [d] keeps grep from
+# finding its own command line.
 in_worker() {
-  local pat="${2%?}[${2: -1}]\\.sh"
-  if kb -n "$WNS" exec "$1" -c runtime -- sh -c "grep -l '$pat' /proc/[0-9]*/cmdline 2>/dev/null | head -n 1" 2>/dev/null | grep -q .; then
+  local pat="${2%?}[${2: -1}]\\.sh" out
+  if ! out="$(kb -n "$WNS" exec "$1" -c runtime -- sh -c "grep -l '$pat' /proc/[0-9]*/cmdline 2>/dev/null | head -n 1" 2>/dev/null)"; then
+    echo error
+  elif [[ -n "$out" ]]; then
     echo yes
   else
     echo no
   fi
 }
 
-# workers_ready <seconds>: until B counts b_workers workers ready, then
-# prints the count. B's phase does not show this: it counts servers and
-# gateways, never workers (operator cluster_controller.go, phase).
-workers_ready() {
-  local ready=0 end=$((SECONDS + $1))
+# workers_serving <seconds> <deleted node>: until B has b_workers Serving
+# worker AerolNodes besides the deleted node, then prints how many. Neither
+# B's phase (it counts servers and gateways only) nor .status.workers.ready
+# shows this: that counts the deleted node while it still serves, and is
+# only as fresh as the last full cluster reconcile.
+workers_serving() {
+  local n=0 end=$((SECONDS + $1))
   while ((SECONDS < end)); do
-    ready="$(kb -n "$NS" get aerolcluster aerolvm -o jsonpath='{.status.workers.ready}' 2>/dev/null || true)"
-    ((${ready:-0} >= b_workers)) && break
+    n="$(kb -n "$NS" get aerolnodes -o jsonpath='{range .items[?(@.spec.role=="worker")]}{.metadata.name}={.status.state}{"\n"}{end}' 2>/dev/null |
+      grep -v "^$2=" | grep -c '=Serving$' || true)"
+    ((${n:-0} >= b_workers)) && break
     sleep 10
   done
-  echo "${ready:-0}"
-  ((${ready:-0} >= b_workers))
+  echo "${n:-0}"
+  ((${n:-0} >= b_workers))
 }
 
 # previews: a busybox nc loop in the sandbox answers HTTP on 8080; the
@@ -748,7 +761,7 @@ check_previews() {
 # sandbox's container runs until the operator retires the pod: the step
 # notes how long it still ran after the 204.
 check_abandoned() {
-  local id owner code end lines rc url host out node pod ready t0 seen=0
+  local id owner code end lines rc url host out node pod ready t0 seen=0 probe errs=0
   id="$(create)" || { step 1 "abandoned: a sandbox to leave behind" "$id"; return 0; }
   owner="$(api b GET "/cluster/placements/$id" | j "d['owner']['node_id']" 2>/dev/null || true)"
   if [[ -z "$owner" ]]; then
@@ -770,6 +783,15 @@ check_abandoned() {
   if [[ "$rc" != 0 ]]; then
     api b DELETE "/sandboxes/$id" >/dev/null || true
     return 0
+  fi
+  # The orphaned placement's route answers 503 "in flux" until the
+  # placement goes; seeing it shows the orphaning reached the edge, so the
+  # 404 after the DELETE is the delete's doing.
+  t0=$SECONDS
+  if out="$(preview_wait "$host" influx 60)"; then
+    note "abandoned: the preview URL answered \"in flux\" $((SECONDS - t0)) s after the node delete"
+  else
+    note "abandoned: the preview URL did not answer \"in flux\" within 60 s of the node delete: $(cut -c1-120 <<<"$out")"
   fi
   # Until a gateway has copied A's deny set (it asks every 5 s), it cannot
   # tell a deleted node from one that died: it answers 410 for the orphan
@@ -801,9 +823,12 @@ check_abandoned() {
   [[ "$code" == 404 ]] || rc=1
   step "$rc" "abandoned: a second DELETE answers 404" "HTTP $code"
   # The route goes with the placement, while the container may still run.
+  # The edge then answers the host itself; the in-flux route staying is
+  # the route left behind. Its removal rides the ingress delta, and the
+  # audit pass that puts Caddy right runs once a minute.
   rc=0
-  out="$(preview_wait "$host" stops 60)" || rc=1
-  step "$rc" "abandoned: the preview URL no longer reaches the sandbox" "$((SECONDS - t0)) s after the 204: $(cut -c1-120 <<<"$out")"
+  out="$(preview_wait "$host" gone 120)" || rc=1
+  step "$rc" "abandoned: the preview URL ends in the edge's 404 \"Sandbox not found\"" "$((SECONDS - t0)) s after the 204: $(cut -c1-120 <<<"${out:-no answer}")"
   # The operator retires a deleted node: its AerolNode, then its pod, go.
   # Until the pod goes, the sandbox's container keeps running in it.
   end=$((SECONDS + 600))
@@ -811,17 +836,21 @@ check_abandoned() {
     node="$(kb -n "$NS" get aerolnodes -o jsonpath="{range .items[?(@.metadata.name==\"$owner\")]}{.metadata.name}{end}" 2>/dev/null || echo "?")"
     pod=no
     kb -n "$WNS" get pod "$owner" >/dev/null 2>&1 && pod=yes
-    [[ "$pod" == yes && "$(in_worker "$owner" srv-abandoned)" == yes ]] && seen=$((SECONDS - t0))
+    if [[ "$pod" == yes ]]; then
+      probe="$(in_worker "$owner" srv-abandoned)"
+      [[ "$probe" == yes ]] && seen=$((SECONDS - t0))
+      [[ "$probe" == error ]] && errs=$((errs + 1))
+    fi
     [[ -z "$node" && "$pod" == no ]] && break
     sleep 5
   done
   rc=0
   [[ -z "$node" && "$pod" == no ]] || rc=1
   step "$rc" "abandoned: worker $owner and its pod are gone, and the sandbox's container with them" "AerolNode ${node:-gone}, pod $pod, $((SECONDS - t0)) s after the 204"
-  note "abandoned: the sandbox's container still ran ${seen} s after the 204 (last seen in $owner's pod, checked every 5 s); its pod was gone $((SECONDS - t0)) s after the 204"
+  note "abandoned: the sandbox's container still ran ${seen} s after the 204 (last seen in $owner's pod; one look about every 5 s, $errs failed); its pod was gone $((SECONDS - t0)) s after the 204"
   rc=0
-  ready="$(workers_ready 600)" || rc=1
-  step "$rc" "abandoned: a new worker serves in B (workers ready ${ready}/${b_workers})"
+  ready="$(workers_serving 600 "$owner")" || rc=1
+  step "$rc" "abandoned: a new worker serves in B ($ready of $b_workers Serving workers besides $owner)"
 }
 
 netem() {
