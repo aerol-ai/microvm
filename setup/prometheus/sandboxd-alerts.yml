@@ -1393,6 +1393,23 @@ groups:
           description: "Nodes still sign sandbox tokens with the shared server key. `aerolvm upgrade signing` names the members that hold it back. Upgrade or delete them, or start server signing anyway (`aerolvm upgrade signing start`)."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#server-signing-held"
 
+      # The leader refused a data-plane rollout, or one of every node, for
+      # the customer's operator (internal/cluster operator_skew.go): it is
+      # more than one minor release behind the target, or on a cell with
+      # an enrollment credential it never reported its version. The wave
+      # waits for the customer's chart upgrade. Only the leader counts, so
+      # sum() over the servers. Servers-only rollouts are never refused.
+      - alert: SandboxdRolloutOperatorTooOld
+        expr: sum(increase(aerolvm_rollout_operator_skew_refusals_total[1h])) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: rollout
+        annotations:
+          summary: "a rollout waits for the customer to upgrade the AerolVM chart"
+          description: "The leader refused a rollout of the data plane because the customer's operator is more than one minor release behind the target, or has not reported its version. The refusal's hint names the chart upgrade the customer runs (or the EKS stack update). The operator reports its new version by itself; then start the rollout again."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#operator-too-old"
+
   # The root helper (aerolvm-rootd, plans/security-gaps-m1-m4.md §3.3, eng
   # review D9). sandboxd counts every call the helper or its containerd
   # gate refused; aerolvm_rootd_refusals_total is an expvar map, so the call
