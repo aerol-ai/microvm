@@ -167,50 +167,33 @@ func (c *Cluster) AuthoritativeNodeStorageRetirements(ctx context.Context) ([]No
 //
 // Anything that authorizes an irreversible act reads through here; a second
 // leadership check alone would not close the apply lag.
+//
+// Callers share barriers. A caller joins the next barrier that has not
+// started yet, so the barrier that answers it always started after it
+// arrived, and proves what a barrier of its own would. Before, every caller
+// ran its own barrier, one at a time, so N callers waited for N barriers in
+// a row: a mass delete of the sandboxes left on a deleted node ran past its
+// 5 s budget and answered 503 (route-wall review round 5 R5-2). Now every
+// caller that arrives while one barrier runs waits for the next one only.
 func (c *Cluster) awaitAuthoritativeFSM(ctx context.Context) error {
-	if c == nil || c.raft == nil || c.raft.raft == nil {
+	if c == nil || (c.barrierHook == nil && (c.raft == nil || c.raft.raft == nil)) {
 		return fmt.Errorf("cluster: authoritative read unavailable")
 	}
-	timeout := c.commitTimeout
-	if timeout <= 0 {
-		timeout = controlPlaneRequestTimeout
-	}
-	// The caller's deadline bounds the WHOLE operation, and a caller that
-	// brought none still gets one. Neither raft future below is cancellable:
-	// Barrier's timeout bounds enqueueing the entry, not waiting for the FSM
-	// to apply it, so a stuck FSM would otherwise hold this caller — a
-	// maintenance loop, or a peer handler whose client is already gone —
-	// indefinitely, and then answer with a nil error long after its deadline.
+	// The caller's deadline bounds its wait, and a caller that brought none
+	// still gets one. Neither raft future is cancellable: Barrier's timeout
+	// bounds enqueueing the entry, not waiting for the FSM to apply it, so a
+	// stuck FSM would otherwise hold this caller — a maintenance loop, or a
+	// peer handler whose client is already gone — indefinitely, and then
+	// answer with a nil error long after its deadline.
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeout)
+		ctx, cancel = context.WithTimeout(ctx, c.barrierTimeout())
 		defer cancel()
 	}
-	if dl, ok := ctx.Deadline(); ok {
-		if remaining := time.Until(dl); remaining > 0 && remaining < timeout {
-			timeout = remaining
-		}
-	}
-
-	// One barrier at a time. The goroutine below cannot be cancelled, so
-	// without this an unbounded number of abandoned reads would park an
-	// unbounded number of goroutines inside raft; the slot is released only
-	// when raft actually returns, and everyone else fails closed on their own
-	// deadline instead of piling up.
+	round := c.joinBarrierRound()
 	select {
-	case c.barrierSlot() <- struct{}{}:
-	case <-ctx.Done():
-		return fmt.Errorf("cluster: authoritative read gave up waiting for an in-flight fsm barrier: %w", ctx.Err())
-	}
-
-	done := make(chan error, 1)
-	go func() {
-		defer func() { <-c.barrierSlot() }()
-		done <- c.verifyLeaderAndBarrier(timeout)
-	}()
-	select {
-	case err := <-done:
-		return err
+	case <-round.done:
+		return round.err
 	case <-ctx.Done():
 		// Fail CLOSED: the barrier never completed, so nothing here is
 		// authoritative and the caller must not treat the local FSM as such.
@@ -218,13 +201,65 @@ func (c *Cluster) awaitAuthoritativeFSM(ctx context.Context) error {
 	}
 }
 
-// barrierSlot is the single-admission channel, created on first use so a
-// Cluster built as a struct literal behaves like a constructed one.
-func (c *Cluster) barrierSlot() chan struct{} {
-	c.authoritativeBarrierOnce.Do(func() {
-		c.authoritativeBarrier = make(chan struct{}, 1)
-	})
-	return c.authoritativeBarrier
+// barrierRound is one shared fsm barrier: done closes when it has returned,
+// and err is then its answer for every caller that joined it.
+type barrierRound struct {
+	done   chan struct{}
+	err    error
+	joined int // callers that joined it, for tests
+}
+
+// joinBarrierRound returns the next barrier round, which has not started,
+// and starts the runner when none is running.
+func (c *Cluster) joinBarrierRound() *barrierRound {
+	c.barrierMu.Lock()
+	defer c.barrierMu.Unlock()
+	if c.barrierNext == nil {
+		c.barrierNext = &barrierRound{done: make(chan struct{})}
+	}
+	r := c.barrierNext
+	r.joined++
+	if !c.barrierRunning {
+		c.barrierRunning = true
+		go c.runBarrierRounds()
+	}
+	return r
+}
+
+// runBarrierRounds runs the next round until no caller is waiting for one.
+// It takes a round out of barrierNext before its barrier starts, under the
+// lock that callers join under, so no caller joins a round that has
+// started: one that arrives during it waits for the round after.
+func (c *Cluster) runBarrierRounds() {
+	for {
+		c.barrierMu.Lock()
+		r := c.barrierNext
+		c.barrierNext = nil
+		if r == nil {
+			c.barrierRunning = false
+			c.barrierMu.Unlock()
+			return
+		}
+		c.barrierMu.Unlock()
+		r.err = c.runBarrier(c.barrierTimeout())
+		close(r.done)
+	}
+}
+
+func (c *Cluster) runBarrier(timeout time.Duration) error {
+	if c.barrierHook != nil {
+		return c.barrierHook(timeout)
+	}
+	return c.verifyLeaderAndBarrier(timeout)
+}
+
+// barrierTimeout bounds enqueueing one barrier, and a caller that brought no
+// deadline.
+func (c *Cluster) barrierTimeout() time.Duration {
+	if c.commitTimeout > 0 {
+		return c.commitTimeout
+	}
+	return controlPlaneRequestTimeout
 }
 
 // verifyLeaderAndBarrier is the uninterruptible half: a quorum round proving

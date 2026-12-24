@@ -496,3 +496,25 @@ func TestUnknownFSMErrorKeepsItsPrefixAndStaysInternal(t *testing.T) {
 		t.Fatalf("FSM verdict = %v, want it to match ErrReservationConflict", conflict)
 	}
 }
+
+// Route-wall review round 5 R5-1: the leader's answer to a gateway's
+// abandoned delete that its state said no to crosses both hops as its own
+// sentinel, a 403 as before, and is not taken for a role refusal there.
+func TestAbandonedDeleteNotTakenCrossesTheHops(t *testing.T) {
+	err := fmt.Errorf("%w: gateway \"gw-1\", sandbox \"sb\": the leader holds no placement for it (placement_gone)", ErrAbandonedDeleteNotTaken)
+	status := ApplyErrorStatus(err)
+	if status != http.StatusForbidden {
+		t.Fatalf("ApplyErrorStatus = %d, want 403", status)
+	}
+	round := forwardApplyStatus(status, err.Error())
+	if !errors.Is(round, ErrAbandonedDeleteNotTaken) || errors.Is(round, ErrPeerProposalRefused) {
+		t.Fatalf("leader-forward = %v, want ErrAbandonedDeleteNotTaken only", round)
+	}
+	relayed := statusError{status: http.StatusForbidden, message: err.Error()}
+	if !errors.Is(relayed, ErrAbandonedDeleteNotTaken) || errors.Is(relayed, ErrPeerProposalRefused) {
+		t.Fatalf("agent hop = %v, want ErrAbandonedDeleteNotTaken only", relayed)
+	}
+	if errors.Is(statusError{status: http.StatusInternalServerError, message: err.Error()}, ErrAbandonedDeleteNotTaken) {
+		t.Fatal("a 500 matched the 403 sentinel")
+	}
+}

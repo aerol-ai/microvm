@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -424,4 +425,157 @@ func TestAuthoritativeRetirementReadHonoursItsDeadline(t *testing.T) {
 
 	c.fsm.mu.Unlock()
 	unlocked = true
+}
+
+// gatedBarrier is a barrierHook whose calls each wait for a release: the
+// test sees when a barrier starts, and chooses when it returns and with
+// what. calls counts the barriers run.
+type gatedBarrier struct {
+	started chan int
+	release chan error
+	calls   atomic.Int32
+}
+
+func newGatedBarrier() *gatedBarrier {
+	return &gatedBarrier{started: make(chan int, 16), release: make(chan error)}
+}
+
+func (g *gatedBarrier) hook(time.Duration) error {
+	g.started <- int(g.calls.Add(1))
+	return <-g.release
+}
+
+// waitJoined waits until n callers have joined the round that has not
+// started yet.
+func waitJoined(t *testing.T, c *Cluster, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		c.barrierMu.Lock()
+		joined := 0
+		if c.barrierNext != nil {
+			joined = c.barrierNext.joined
+		}
+		c.barrierMu.Unlock()
+		if joined == n {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("%d callers never joined the next barrier", n)
+}
+
+func awaitAsync(c *Cluster, ctx context.Context) chan error {
+	out := make(chan error, 1)
+	go func() { out <- c.awaitAuthoritativeFSM(ctx) }()
+	return out
+}
+
+// Route-wall review round 5 R5-2: callers share fsm barriers, and the order
+// still holds. A barrier answers only the callers that joined before it
+// started: one that arrives while a barrier runs joins the next round, and
+// gets that round's answer.
+func TestAuthoritativeBarrierAnswersOnlyEarlierCallers(t *testing.T) {
+	g := newGatedBarrier()
+	c := &Cluster{barrierHook: g.hook}
+
+	first := c.joinBarrierRound()
+	if n := <-g.started; n != 1 {
+		t.Fatalf("barrier %d started, want 1", n)
+	}
+	late := c.joinBarrierRound() // arrives while barrier 1 runs
+	if late == first {
+		t.Fatal("a caller joined a barrier that had already started")
+	}
+	g.release <- nil
+	<-first.done
+	if first.err != nil {
+		t.Fatalf("first caller = %v", first.err)
+	}
+	if n := <-g.started; n != 2 {
+		t.Fatalf("barrier %d started, want 2", n)
+	}
+	select {
+	case <-late.done:
+		t.Fatal("a caller that arrived during barrier 1 was answered before barrier 2 returned")
+	default:
+	}
+	notLeader := errors.New("not the leader any more")
+	g.release <- notLeader
+	<-late.done
+	if !errors.Is(late.err, notLeader) {
+		t.Fatalf("late caller = %v, want barrier 2's answer", late.err)
+	}
+	if got := g.calls.Load(); got != 2 {
+		t.Fatalf("barriers = %d, want 2", got)
+	}
+}
+
+// R5-2: the callers waiting while one barrier runs all share the next one,
+// and the runner stops once no caller waits.
+func TestAuthoritativeBarrierSharedByWaitingCallers(t *testing.T) {
+	g := newGatedBarrier()
+	c := &Cluster{barrierHook: g.hook}
+	ctx := context.Background()
+
+	blocker := c.joinBarrierRound()
+	<-g.started
+	const n = 50
+	waiting := make([]chan error, n)
+	for i := range waiting {
+		waiting[i] = awaitAsync(c, ctx)
+	}
+	waitJoined(t, c, n)
+	g.release <- nil
+	<-blocker.done
+	<-g.started
+	g.release <- nil
+	for i, ch := range waiting {
+		if err := <-ch; err != nil {
+			t.Fatalf("caller %d = %v", i, err)
+		}
+	}
+	if got := g.calls.Load(); got != 2 {
+		t.Fatalf("barriers = %d for 1 + %d callers, want 2", got, n)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c.barrierMu.Lock()
+		running := c.barrierRunning
+		c.barrierMu.Unlock()
+		if !running {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the barrier runner did not stop")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// R5-2: a caller that gives up fails closed, and does not hold up the
+// next caller, which still gets a barrier that started after it arrived.
+func TestAuthoritativeBarrierCallerGivesUp(t *testing.T) {
+	g := newGatedBarrier()
+	c := &Cluster{barrierHook: g.hook}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := c.awaitAuthoritativeFSM(ctx); err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a caller past its deadline = %v, want it to fail closed", err)
+	}
+	<-g.started
+	next := awaitAsync(c, context.Background()) // no deadline: barrierTimeout bounds it
+	waitJoined(t, c, 1)
+	g.release <- nil
+	<-g.started
+	g.release <- nil
+	if err := <-next; err != nil {
+		t.Fatalf("the next caller = %v", err)
+	}
+	if got := (&Cluster{}).barrierTimeout(); got != controlPlaneRequestTimeout {
+		t.Fatalf("default barrier timeout = %v", got)
+	}
+	if got := (&Cluster{commitTimeout: time.Second}).barrierTimeout(); got != time.Second {
+		t.Fatalf("barrier timeout = %v, want the commit timeout", got)
+	}
 }

@@ -164,11 +164,13 @@ func (a *Agent) DeleteAbandonedPlacementViaCell(ctx context.Context, p Placement
 // ErrPlacementNotAbandoned. A retry after a delete that landed finds it
 // gone and answers nil, as the first did.
 //
-// The cell's leader refuses a gateway's delete of a placement it does not
-// hold, or no longer under that fence (abandonedDeleteBound), where a
-// server's own delete is a no-op. So a refusal is read the same way: gone
-// or another lifetime is nil, an owner value that moved is one more round,
-// and only the same placement keeps the refusal.
+// The cell's leader does not take a gateway's delete of a placement it
+// does not hold, or no longer under that fence (abandonedDeleteBound,
+// ErrAbandonedDeleteNotTaken), where a server's own delete is a no-op. So
+// that answer is read the same way: gone or another lifetime is nil, an
+// owner value that moved is one more round, and only the same placement
+// keeps the refusal. ErrPeerProposalRefused is read the same way too: a
+// leader from before round 5 R5-1 answered every one of them with it.
 func deleteAbandonedPlacement(ctx context.Context, c Client, p Placement) error {
 	id := strings.TrimSpace(p.SandboxID)
 	inc := strings.TrimSpace(p.IncarnationID)
@@ -180,7 +182,7 @@ func deleteAbandonedPlacement(ctx context.Context, c Client, p Placement) error 
 			return fmt.Errorf("%w: %s", ErrPlacementNotAbandoned, id)
 		}
 		refused := c.DeletePlacementExact(ctx, id, p.OwnerNodeID, inc)
-		if refused != nil && !errors.Is(refused, ErrPeerProposalRefused) {
+		if refused != nil && !errors.Is(refused, ErrAbandonedDeleteNotTaken) && !errors.Is(refused, ErrPeerProposalRefused) {
 			return refused
 		}
 		read, err := c.AuthoritativePlacementsByIDs(ctx, []string{id})
