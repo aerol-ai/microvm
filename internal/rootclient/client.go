@@ -358,8 +358,7 @@ func (c *Client) Info() (Info, bool) {
 // session while this one waited. The mutex guards only the bookkeeping:
 // the call itself runs in its own goroutine (start), and every caller, the
 // one that started it included, waits for its result or its own context,
-// whichever ends first (review M2, N1). Any handshake will do, the one in
-// flight too, so it is recheck with no floor.
+// whichever ends first (review M2, N1).
 func (c *Client) handshake(ctx context.Context, stale *session) error {
 	c.mu.Lock()
 	if c.closed {
@@ -375,8 +374,30 @@ func (c *Client) handshake(ctx context.Context, stale *session) error {
 		c.mu.Unlock()
 		return nil
 	}
+	return c.waitLocked(ctx, cur)
+}
+
+// waitLocked joins the handshake in flight, or starts one on cur, and
+// waits for its result. It is called with c.mu held and releases it.
+func (c *Client) waitLocked(ctx context.Context, cur *session) error {
+	a := c.inflight
+	if a == nil {
+		var err error
+		if a, err = c.startLocked(ctx, cur); err != nil {
+			c.mu.Unlock()
+			return err
+		}
+	}
 	c.mu.Unlock()
-	return c.recheck(ctx, 0)
+	if c.testDialStep != nil {
+		c.testDialStep("wait")
+	}
+	select {
+	case <-a.done:
+		return a.err
+	case <-ctx.Done():
+		return c.unavailable(ctx.Err())
+	}
 }
 
 // startLocked starts a handshake on cur's connection, or a new one. It runs
@@ -1010,9 +1031,9 @@ func (c *Client) DialContainerd(ctx context.Context, _ string) (net.Conn, error)
 }
 
 // recheck returns the result of a handshake that started after the
-// after'th one, even with the latch set. It joins one in flight that
-// started late enough (callers that recheck at once share it), waits out
-// one that started too early, and starts its own, on the current
+// after'th one, even with the latch set. It waits out one in flight that
+// started too early, then joins one that started late enough (callers
+// that recheck at once share it), or starts its own, on the current
 // connection or a fresh one, when none runs.
 func (c *Client) recheck(ctx context.Context, after uint64) error {
 	for {
@@ -1021,25 +1042,20 @@ func (c *Client) recheck(ctx context.Context, after uint64) error {
 			c.mu.Unlock()
 			return c.closedErr()
 		}
-		a := c.inflight
-		if a == nil {
-			var err error
-			if a, err = c.startLocked(ctx, c.sess.Load()); err != nil {
-				c.mu.Unlock()
-				return err
-			}
+		early := c.inflight
+		if early == nil || early.seq > after {
+			return c.waitLocked(ctx, c.sess.Load())
 		}
+		// It started before the dial connected: its answer may come from a
+		// helper the dial did not reach. Wait it out, and never return it.
 		c.mu.Unlock()
 		if c.testDialStep != nil {
 			c.testDialStep("wait")
 		}
 		select {
-		case <-a.done:
+		case <-early.done:
 		case <-ctx.Done():
 			return c.unavailable(ctx.Err())
-		}
-		if a.seq > after {
-			return a.err
 		}
 	}
 }

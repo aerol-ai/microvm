@@ -635,4 +635,33 @@ func TestHandshakeFromBeforeTheDialDoesNotVouchForIt(t *testing.T) {
 	if n := reached.Load(); n != 0 {
 		t.Fatalf("%d containerd calls reached the new helper's gate", n)
 	}
+
+	// The early handshake hangs past the dial's deadline: the dial gives up
+	// as the caller asked, with no connection left open, and the early one
+	// is not cut short for the callers that share it.
+	c.mu.Lock()
+	hung := &attempt{done: make(chan struct{}), conn: idle, seq: c.started.Add(1)}
+	c.inflight = hung
+	c.mu.Unlock()
+	c.testDialStep = nil
+	short, cancel := context.WithTimeout(ctxT(t), 50*time.Millisecond)
+	defer cancel()
+	conn, err = c.DialContainerd(short, "")
+	if conn != nil || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("dial past its deadline = %v, %v, want no connection and ErrUnavailable", conn, err)
+	}
+	c.mu.Lock()
+	still := c.inflight == hung
+	c.inflight = nil
+	c.mu.Unlock()
+	close(hung.done)
+	if !still {
+		t.Fatal("the dial that gave up ended the handshake it was waiting out")
+	}
+	eventually(t, func() error {
+		if n := sw.open.Load(); n != 0 {
+			return fmt.Errorf("%d connections open after the dial gave up", n)
+		}
+		return nil
+	})
 }
