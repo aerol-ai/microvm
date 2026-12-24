@@ -42,6 +42,9 @@ const CheckLabel = "aerolvm-server-key-check/v1"
 // so the two are never confused in a status or a log line.
 const fingerprintLabel = "aerolvm-ring-fingerprint/v1\x00"
 
+// wrappingLabel starts Identity.Wrapping's digest.
+const wrappingLabel = "aerolvm-ring-wrapping/v1\x00"
+
 // keySetLabel keys KeySetName.
 const keySetLabel = "aerolvm-ring-key-set/v1\x00"
 
@@ -128,6 +131,16 @@ type Identity struct {
 	// Versions are the key-store versions the live keys are wrapped
 	// under, sorted, each once; empty for AWS KMS.
 	Versions []string
+	// Wrapping is a short digest of the live keys' wrapped bytes: the same
+	// for two copies of one wrapping, different after any rewrap, even one
+	// under the same AWS KMS key, whose name does not change. It names no
+	// key. A node shows it on GET /health, so the operator can count the
+	// nodes on a rewrap's new wrapping (Phase 4a.1).
+	Wrapping string
+	// Shape is KeySetName(Keys): every key's id, state and check, retired
+	// ones too. A rewrap keeps it, and a rotation step changes it. The
+	// operator refuses a rewrap whose file has another shape.
+	Shape string
 	// Keys are the ring's keys, by id; Current is the id of the one that
 	// seals.
 	Keys    []Key
@@ -200,11 +213,18 @@ func Parse(raw []byte) (Identity, error) {
 	sort.Slice(entries, func(i, j int) bool { return entries[i].ID < entries[j].ID })
 	id := Identity{Fingerprint: Fingerprint(entries[0].Check), Provider: f.Provider, KeyRef: f.KeyRef}
 	seen := map[string]bool{}
+	wrapping := sha256.New()
+	wrapping.Write([]byte(wrappingLabel))
 	for _, e := range entries {
 		id.Keys = append(id.Keys, Key{ID: e.ID, State: e.State, Check: append([]byte(nil), e.Check...)})
 		if e.State == StateRetired {
 			continue
 		}
+		var n [8]byte
+		binary.BigEndian.PutUint32(n[:4], e.ID)
+		binary.BigEndian.PutUint32(n[4:], uint32(len(e.Wrapped)))
+		wrapping.Write(n[:])
+		wrapping.Write(e.Wrapped)
 		if e.State == StateCurrent {
 			if !bytes.Equal(e.Wrapped, f.Wrapped) || !bytes.Equal(e.Check, f.Check) {
 				return Identity{}, fmt.Errorf("%w: the top-level key is not the ring's current key (edited by hand?)", ErrNotARing)
@@ -217,6 +237,8 @@ func Parse(raw []byte) (Identity, error) {
 		}
 	}
 	sort.Strings(id.Versions)
+	id.Wrapping = hex.EncodeToString(wrapping.Sum(nil)[:8])
+	id.Shape = KeySetName(id.Keys)
 	return id, nil
 }
 

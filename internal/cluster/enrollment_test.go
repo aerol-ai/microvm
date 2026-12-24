@@ -165,6 +165,12 @@ func TestNodeMayBeServer(t *testing.T) {
 		if got := leader.NodeIsWorkerOrGateway(tc.id); got != tc.known {
 			t.Errorf("NodeIsWorkerOrGateway(%.24q) = %v, want %v", tc.id, got, tc.known)
 		}
+		// The leader answers a follower's question from this same copy,
+		// with no call (enrollment_leader.go).
+		want := EnrollmentNodeView{MayBeServer: tc.mayBeServer, WorkerOrGateway: tc.known}
+		if got, err := leader.LeaderEnrollmentNode(ctx, tc.id); err != nil || got != want {
+			t.Errorf("LeaderEnrollmentNode(%.24q) = %+v, %v; want %+v", tc.id, got, err, want)
+		}
 	}
 	var _ EnrollmentNodeChecker = leader
 	if _, ok := any(&Agent{}).(EnrollmentNodeChecker); ok {

@@ -194,6 +194,15 @@ var reviewedRingUpkeep = map[string]ringUpkeep{
 	"Service.SweepKeys":       {2, "rewraps this node's rows' data keys onto the key store's current version"},
 }
 
+// ringAccessors are the three ring accessors, which name one another and
+// DataRingFor. Only they are exempt by name, not all of key_rings.go: a new
+// seal there is a ring use like any other (#1966 review R3-P3-8).
+var ringAccessors = map[string]bool{
+	"Service.dataRing":    true,
+	"Service.controlRing": true,
+	"Service.sharedRing":  true,
+}
+
 // TestKeyRingCallSites: every s.cipher use is either ring upkeep or goes
 // through dataRing, controlRing or sharedRing, as reviewedRingUses lists.
 func TestKeyRingCallSites(t *testing.T) {
@@ -249,7 +258,7 @@ func TestKeyRingCallSites(t *testing.T) {
 						ring = "data"
 					}
 				}
-				if ring == "" || name == "key_rings.go" {
+				if ring == "" || ringAccessors[key] {
 					return true
 				}
 				u := got[key]

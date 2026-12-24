@@ -158,6 +158,43 @@ func TestFollow(t *testing.T) {
 	}
 }
 
+// TestWrappingAndShape (Phase 4a.1): a rewrap keeps the fingerprint and
+// the shape and changes the wrapping; a rotation step changes the shape.
+// (A retired key with bytes left is no longer a ring Parse takes: see
+// TestParse.)
+func TestWrappingAndShape(t *testing.T) {
+	ring := func(entries ...entry) Identity {
+		t.Helper()
+		cur := entries[len(entries)-1]
+		raw, _ := json.Marshal(file{Format: formatRing, Provider: "vault", KeyRef: "transit/k", Wrapped: cur.Wrapped, Check: cur.Check, Ring: entries})
+		id, err := Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	gone := entry{ID: 0, State: StateRetired, Check: check(1)}
+	base := ring(gone, entry{ID: 1, State: StateCurrent, Wrapped: []byte("vault:v3:a"), Check: check(2)})
+	again := ring(gone, entry{ID: 1, State: StateCurrent, Wrapped: []byte("vault:v3:a"), Check: check(2)})
+	rewrapped := ring(gone, entry{ID: 1, State: StateCurrent, Wrapped: []byte("vault:v4:b"), Check: check(2)})
+	staged := ring(gone, entry{ID: 2, State: StateDecrypt, Wrapped: []byte("vault:v3:c"), Check: check(3)}, entry{ID: 1, State: StateCurrent, Wrapped: []byte("vault:v3:a"), Check: check(2)})
+	promoted := ring(gone, entry{ID: 1, State: StateDecrypt, Wrapped: []byte("vault:v3:a"), Check: check(2)}, entry{ID: 2, State: StateCurrent, Wrapped: []byte("vault:v3:c"), Check: check(3)})
+	switch {
+	case len(base.Wrapping) != 16 || len(base.Shape) != 16:
+		t.Fatalf("digest sizes: %+v", base)
+	case again.Wrapping != base.Wrapping || again.Shape != base.Shape || again.Fingerprint != base.Fingerprint:
+		t.Fatal("two copies of one file differ")
+	case rewrapped.Fingerprint != base.Fingerprint || rewrapped.Shape != base.Shape || rewrapped.Wrapping == base.Wrapping:
+		t.Fatalf("a rewrap: %+v vs %+v", rewrapped, base)
+	case staged.Shape == base.Shape || promoted.Shape == base.Shape || promoted.Shape == staged.Shape || staged.Fingerprint != base.Fingerprint:
+		t.Fatal("a rotation step keeps the shape")
+	case base.Shape != KeySetName(base.Keys):
+		t.Fatal("the shape is not the key set's name")
+	case base.Wrapping == base.Shape:
+		t.Fatal("the two digests are not apart")
+	}
+}
+
 func TestFingerprint(t *testing.T) {
 	key := bytes.Repeat([]byte{9}, 32)
 	if PlainFingerprint(key) != Fingerprint(KeyCheck(key)) || len(PlainFingerprint(key)) != 32 {

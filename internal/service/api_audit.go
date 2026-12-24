@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
@@ -96,9 +97,38 @@ func (s *Service) APIAuditPolicy() APIAuditPolicy {
 	}
 }
 
-// APIRecordsConfigured reports whether api records can ever be written on
-// this node (SB_AUDIT_API_RECORDS is not off). The edge installs its hook
-// only then, so "off" costs nothing per request.
+// APIAuditPolicyFor is APIAuditPolicy for the caller in ctx. A fleet ticket
+// call is Aerol acting on the customer's cell, and its record is the
+// customer's account of what Aerol did, so SB_AUDIT_API_RECORDS=off, the
+// customer's switch for their own calls, does not hide it. The cluster
+// audit gate still holds: while a live member is too old to read caller
+// records, nobody's are written.
+func (s *Service) APIAuditPolicyFor(ctx context.Context) APIAuditPolicy {
+	p := s.APIAuditPolicy()
+	if s == nil || p.Enabled || !isFleetTicketCall(ctx) {
+		return p
+	}
+	return APIAuditPolicy{
+		Enabled:  s.auditCallerWritesAllowed(),
+		ExecArgv: strings.TrimSpace(s.cfg.AuditExecCommand) == config.AuditExecCommandFull,
+		Durable:  s.cfg.AuditAPIDurable,
+	}
+}
+
+// isFleetTicketCall reports whether ctx's caller is a fleet ticket.
+func isFleetTicketCall(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	a, ok := controlplane.AccessFromContext(ctx)
+	return ok && a.FleetTicket != nil
+}
+
+// APIRecordsConfigured reports whether the customer's own api records can
+// ever be written on this node (SB_AUDIT_API_RECORDS is not off). The edge
+// installs its hook only then, or where fleet tickets are on (their calls
+// are recorded anyway, APIAuditPolicyFor), so "off" costs nothing per
+// request anywhere else.
 func (s *Service) APIRecordsConfigured() bool {
 	return s != nil && s.apiRecordsMode() != config.AuditAPIRecordsOff
 }
@@ -120,12 +150,41 @@ var auditAPIRecordsTotal = expvar.NewMap("aerolvm_audit_api_records_total")
 // caller in ctx. It never blocks on disk unless call.Durable is set and
 // durable records are configured.
 func (s *Service) RecordAPICall(ctx context.Context, call APICall) {
-	if s == nil || s.apiRecordsMode() == config.AuditAPIRecordsOff || !s.auditCallerWritesAllowed() {
+	if s == nil || !s.auditCallerWritesAllowed() || s.apiRecordsMode() == config.AuditAPIRecordsOff && !isFleetTicketCall(ctx) {
 		return
 	}
 	ev := s.apiEvent(ctx, call)
 	ev.Caller = AuditCallerFromContext(ctx)
+	ev.Reason = fleetTicketReason(ctx)
 	s.emitAPIEvent(ev, call.Durable && s.cfg.AuditAPIDurable)
+}
+
+// fleetTicketReason is a fleet ticket call's record reason: the ticket's
+// action and why, as Aerol's fleet manager signed them. The caller already
+// holds the ticket id (fleet_ticket:<id>) and the person (Name), and the
+// request the route and target, so the one record has the five things a
+// ticket call is audited by. Reason is an existing field, so every build
+// re-marshals the record byte for byte. Empty for any other caller.
+func fleetTicketReason(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	a, ok := controlplane.AccessFromContext(ctx)
+	if !ok || a.FleetTicket == nil {
+		return ""
+	}
+	// The ticket's format already refuses control characters; this keeps
+	// them out of the record whatever built the Access. No length cut: the
+	// format caps the reason at 1024 bytes, and the record keeps all of it.
+	noControl := func(s string) string {
+		return strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) {
+				return -1
+			}
+			return r
+		}, s)
+	}
+	return "fleet_ticket action=" + noControl(a.FleetTicket.Action) + ": " + noControl(a.FleetTicket.Reason)
 }
 
 // KindAPITokenPeerWrite is the record of one API token write a cluster

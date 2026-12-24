@@ -98,6 +98,14 @@ import (
 // Verify refuses every version but this one.
 const Version = "aerolvm-signed/v1\x00"
 
+// The kinds. One constant per kind, so two features never share a name.
+const (
+	// KindFleetTicket is Aerol's fleet manager's five-minute ticket for one
+	// call on one cell (pkg/fleetticket; plans/managed-sandbox-plane.md
+	// Phase 5 item 6).
+	KindFleetTicket = "fleet-ticket"
+)
+
 // Size limits.
 const (
 	// MaxKindLen bounds a kind name.
