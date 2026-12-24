@@ -157,7 +157,29 @@ func TestGatewayKeysReadAtAGateway(t *testing.T) {
 	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &got) != nil || got.Generation != 1 || len(got.Entries) != 1 {
 		t.Fatalf("a signer gateway = %d %s", rr.Code, rr.Body.String())
 	}
-	if rr := read(signerGatewayHandlers(t, false)); rr.Code != http.StatusServiceUnavailable {
+	// The 503 is the signer's own, never a fall-through to the cell's copy:
+	// this gateway's cell would answer 200 (review S19).
+	h := signerGatewayHandlers(t, false)
+	cell := &feedCell{Noop: cluster.NewNoop("gw-1", "http://gw-1", ""), rec: cluster.GatewayKeys{Generation: 7}}
+	h.deps.Service.AttachCluster(cell)
+	rr = read(h)
+	if rr.Code != http.StatusServiceUnavailable || !strings.Contains(rr.Body.String(), service.ErrGatewaySigningOff.Error()) {
 		t.Fatalf("a gateway with no state = %d %s", rr.Code, rr.Body.String())
 	}
+	if cell.reads != 0 {
+		t.Fatalf("a signer gateway with no state read the cell's copy %d times", cell.reads)
+	}
+}
+
+// feedCell is a server's view of the cell's copy, counting its reads.
+type feedCell struct {
+	*cluster.Noop
+	rec   cluster.GatewayKeys
+	reads int
+}
+
+func (c *feedCell) GatewayKeys() (cluster.GatewayKeys, bool) { c.reads++; return c.rec, true }
+
+func (c *feedCell) WriteGatewayKeys(context.Context, cluster.GatewayKeys) (cluster.GatewayKeys, error) {
+	return c.rec, nil
 }
