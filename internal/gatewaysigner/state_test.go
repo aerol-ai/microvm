@@ -20,6 +20,9 @@ func ringOf(t *testing.T, keys ...secrets.RingKey) *secrets.Cipher {
 
 func key(b byte) []byte { return bytes.Repeat([]byte{b}, 32) }
 
+// testWhere is the Secret the state tests seal for.
+const testWhere = "aerolvm-system/prod-gateway-signer"
+
 func dataRing(t *testing.T) *secrets.Cipher {
 	return ringOf(t, secrets.RingKey{ID: 0, Key: key(1), Current: true})
 }
@@ -39,16 +42,16 @@ func goodState() State {
 // that sealed it.
 func TestSealOpenRoundTrip(t *testing.T) {
 	ring := dataRing(t)
-	sealed, err := Seal(ring, goodState())
+	sealed, sealedBy, err := Seal(ring, testWhere, goodState())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if bytes.Contains(sealed, key(7)) || bytes.Contains(sealed, []byte("token_keys")) {
 		t.Fatal("the sealed state shows its contents")
 	}
-	got, keyID, err := Open(ring, sealed)
-	if err != nil || keyID != 0 || !reflect.DeepEqual(got, goodState()) {
-		t.Fatalf("Open = %+v, %d, %v", got, keyID, err)
+	got, keyID, err := Open(ring, testWhere, sealed)
+	if err != nil || keyID != 0 || sealedBy != 0 || !reflect.DeepEqual(got, goodState()) {
+		t.Fatalf("Open = %+v, %d (sealed by %d), %v", got, keyID, sealedBy, err)
 	}
 	cur, ok := got.Current()
 	if !ok || cur.ID != TokenKeyIDBit|2 {
@@ -83,7 +86,7 @@ func TestValidateRefuses(t *testing.T) {
 		if err := s.Validate(); !errors.Is(err, ErrInvalid) {
 			t.Errorf("%s: Validate = %v, want ErrInvalid", name, err)
 		}
-		if _, err := Seal(ring, s); !errors.Is(err, ErrInvalid) {
+		if _, _, err := Seal(ring, testWhere, s); !errors.Is(err, ErrInvalid) {
 			t.Errorf("%s: Seal = %v, want ErrInvalid", name, err)
 		}
 	}
@@ -94,7 +97,7 @@ func TestValidateRefuses(t *testing.T) {
 func TestOpenRefuses(t *testing.T) {
 	ring := dataRing(t)
 	other := ringOf(t, secrets.RingKey{ID: 0, Key: key(2), Current: true})
-	good, err := Seal(ring, goodState())
+	good, _, err := Seal(ring, testWhere, goodState())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,27 +116,32 @@ func TestOpenRefuses(t *testing.T) {
 		ring   *secrets.Cipher
 		sealed []byte
 	}{
-		"another ring":        {other, good},
-		"a changed byte":      {ring, changed},
-		"empty":               {ring, nil},
-		"another blob's AAD":  {ring, sealRaw(`{"version":1}`, []byte("aerolvm-other/v1"))},
-		"not JSON":            {ring, sealRaw(`not json`, stateAAD)},
-		"not an object":       {ring, sealRaw(`[1]`, stateAAD)},
-		"an unknown field":    {ring, sealRaw(`{"version":1,"generation":1,"token_keys":[`+keyJSON+`],"extra":1}`, stateAAD)},
-		"bytes after it":      {ring, sealRaw(`{"version":1,"generation":1,"token_keys":[`+keyJSON+`]} {}`, stateAAD)},
-		"a state that is bad": {ring, sealRaw(`{"version":1,"generation":0,"token_keys":[`+keyJSON+`]}`, stateAAD)},
-		"a field of bad type": {ring, sealRaw(`{"version":1,"generation":"1","token_keys":[`+keyJSON+`]}`, stateAAD)},
-		"a newer bad state":   {ring, sealRaw(`{"version":2,"generation":1,"token_keys":[]}`, stateAAD)},
-		"version of bad type": {ring, sealRaw(`{"version":"1"}`, stateAAD)},
+		"another ring":       {other, good},
+		"a changed byte":     {ring, changed},
+		"empty":              {ring, nil},
+		"another blob's AAD": {ring, sealRaw(`{"version":1}`, []byte("aerolvm-other/v1"))},
+		"the label alone":    {ring, sealRaw(`{"version":1}`, []byte(stateAADLabel))},
+		// A state copied from another Secret (another cell's, or another
+		// name in this one) does not open here.
+		"another Secret's state": {ring, sealRaw(`{"version":1,"generation":1,"token_keys":[`+keyJSON+`]}`, stateAAD("aerolvm-system/other-gateway-signer"))},
+		"another namespace's":    {ring, sealRaw(`{"version":1,"generation":1,"token_keys":[`+keyJSON+`]}`, stateAAD("other/prod-gateway-signer"))},
+		"not JSON":               {ring, sealRaw(`not json`, stateAAD(testWhere))},
+		"not an object":          {ring, sealRaw(`[1]`, stateAAD(testWhere))},
+		"an unknown field":       {ring, sealRaw(`{"version":1,"generation":1,"token_keys":[`+keyJSON+`],"extra":1}`, stateAAD(testWhere))},
+		"bytes after it":         {ring, sealRaw(`{"version":1,"generation":1,"token_keys":[`+keyJSON+`]} {}`, stateAAD(testWhere))},
+		"a state that is bad":    {ring, sealRaw(`{"version":1,"generation":0,"token_keys":[`+keyJSON+`]}`, stateAAD(testWhere))},
+		"a field of bad type":    {ring, sealRaw(`{"version":1,"generation":"1","token_keys":[`+keyJSON+`]}`, stateAAD(testWhere))},
+		"a newer bad state":      {ring, sealRaw(`{"version":2,"generation":1,"token_keys":[]}`, stateAAD(testWhere))},
+		"version of bad type":    {ring, sealRaw(`{"version":"1"}`, stateAAD(testWhere))},
 	}
 	for name, c := range cases {
-		if s, _, err := Open(c.ring, c.sealed); !errors.Is(err, ErrUnreadable) {
+		if s, _, err := Open(c.ring, testWhere, c.sealed); !errors.Is(err, ErrUnreadable) {
 			t.Errorf("%s: Open = %+v, %v; want ErrUnreadable", name, s, err)
 		}
 	}
 
 	ring.Revoke()
-	if _, _, err := Open(ring, good); !errors.Is(err, ErrUnreadable) || !errors.Is(err, secrets.ErrKeyRevoked) {
+	if _, _, err := Open(ring, testWhere, good); !errors.Is(err, ErrUnreadable) || !errors.Is(err, secrets.ErrKeyRevoked) {
 		t.Fatalf("Open after revoke = %v, want ErrUnreadable and ErrKeyRevoked", err)
 	}
 }
@@ -143,15 +151,15 @@ func TestOpenRefuses(t *testing.T) {
 func TestNewerState(t *testing.T) {
 	ring := dataRing(t)
 	plain := `{"version":2,"generation":3,"token_keys":[{"id":1073741826,"seed":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","created":1800000000}],"identity":{"keys":[]}}`
-	sealed, err := ring.EncryptWithAAD([]byte(plain), stateAAD)
+	sealed, err := ring.EncryptWithAAD([]byte(plain), stateAAD(testWhere))
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, _, err := Open(ring, sealed)
+	s, _, err := Open(ring, testWhere, sealed)
 	if err != nil || s.Version != 2 || s.Generation != 3 {
 		t.Fatalf("Open = %+v, %v", s, err)
 	}
-	if _, err := Seal(ring, s); !errors.Is(err, ErrNewerState) {
+	if _, _, err := Seal(ring, testWhere, s); !errors.Is(err, ErrNewerState) {
 		t.Fatalf("Seal of a newer state = %v, want ErrNewerState", err)
 	}
 }
@@ -160,30 +168,30 @@ func TestNewerState(t *testing.T) {
 // key is retired, and sealing again puts it under the new current key.
 func TestStateFollowsTheRingRotation(t *testing.T) {
 	ring := dataRing(t)
-	old, err := Seal(ring, goodState())
+	old, _, err := Seal(ring, testWhere, goodState())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := ring.SetRing([]secrets.RingKey{{ID: 0}, {ID: 1, Key: key(3), Current: true}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, keyID, err := Open(ring, old); err != nil || keyID != 0 {
+	if _, keyID, err := Open(ring, testWhere, old); err != nil || keyID != 0 {
 		t.Fatalf("after promote: Open = %d, %v; want the old key", keyID, err)
 	}
-	resealed, err := Seal(ring, goodState())
+	resealed, sealedBy, err := Seal(ring, testWhere, goodState())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, keyID, err := Open(ring, resealed); err != nil || keyID != 1 {
-		t.Fatalf("resealed: Open = %d, %v; want key 1", keyID, err)
+	if _, keyID, err := Open(ring, testWhere, resealed); err != nil || keyID != 1 || sealedBy != 1 {
+		t.Fatalf("resealed: Open = %d (sealed by %d), %v; want key 1", keyID, sealedBy, err)
 	}
 	if err := ring.SetRing([]secrets.RingKey{{ID: 1, Current: true}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := Open(ring, old); !errors.Is(err, ErrUnreadable) {
+	if _, _, err := Open(ring, testWhere, old); !errors.Is(err, ErrUnreadable) {
 		t.Fatalf("after retire: the old state opened (%v)", err)
 	}
-	if _, _, err := Open(ring, resealed); err != nil {
+	if _, _, err := Open(ring, testWhere, resealed); err != nil {
 		t.Fatalf("after retire: the resealed state = %v", err)
 	}
 }

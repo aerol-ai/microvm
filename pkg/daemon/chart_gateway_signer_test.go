@@ -263,6 +263,40 @@ func TestChartGatewaySignerAntiAffinity(t *testing.T) {
 	if gw["affinity"] != nil {
 		t.Fatalf("none still sets %v", gw["affinity"])
 	}
+
+	// In pod mode the sandboxes are pods of their own, in the sandbox
+	// namespace, with no cluster label: a second term keeps gateways off
+	// their machines too, in both forms.
+	sandboxTerm := map[string]any{
+		"topologyKey": "kubernetes.io/hostname",
+		"namespaces":  []any{"aerolvm-sandboxes"},
+		"labelSelector": map[string]any{"matchLabels": map[string]any{
+			"app.kubernetes.io/name": "aerolvm", "app.kubernetes.io/component": "sandbox"}},
+	}
+	for _, v := range []string{"required", "preferred"} {
+		out, err := renderChart(helm, append(slices.Clone(remoteCellFlags), "--set", "install.mode=pod", "--set", "podMode.networkPolicyEnforced=true",
+			"--set", "cluster.workerPools[0].quota.cpu=4", "--set", "cluster.workerPools[0].quota.memoryGiB=8",
+			"--set", "cluster.gateways.workerAntiAffinity="+v)...)
+		if err != nil {
+			t.Fatalf("%s, pod mode: %v", v, err)
+		}
+		anti := dig(podTemplate(t, out, "gateway"), "affinity", "podAntiAffinity")
+		var terms []any
+		if v == "required" {
+			terms, _ = anti["requiredDuringSchedulingIgnoredDuringExecution"].([]any)
+		} else {
+			weighted, _ := anti["preferredDuringSchedulingIgnoredDuringExecution"].([]any)
+			for _, w := range weighted {
+				terms = append(terms, dig(w.(map[string]any), "podAffinityTerm"))
+			}
+		}
+		if len(terms) != 2 || !reflect.DeepEqual(terms[1], sandboxTerm) {
+			t.Fatalf("%s, pod mode: %v", v, anti)
+		}
+		if worker, _ := terms[0].(map[string]any); dig(worker, "labelSelector", "matchLabels")["app.kubernetes.io/component"] != "worker" {
+			t.Fatalf("%s, pod mode: the worker term is gone: %v", v, terms[0])
+		}
+	}
 	if _, err := render("sometimes"); err == nil || !strings.Contains(err.Error(), "workerAntiAffinity is preferred, required or none") {
 		t.Fatalf("a bad value = %v", err)
 	}

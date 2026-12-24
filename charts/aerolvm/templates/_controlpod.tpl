@@ -40,20 +40,27 @@ automountServiceAccountToken: false
 {{- fail (printf "cluster.gateways.workerAntiAffinity is preferred, required or none, got %q" $anti) }}
 {{- end }}
 {{- if ne $anti "none" }}
-{{- $term := dict "topologyKey" "kubernetes.io/hostname" "namespaces" (uniq (list $root.Release.Namespace $root.Values.cluster.workerNamespace)) "labelSelector" (dict "matchLabels" (dict "aerolvm.io/cluster" $root.Values.cluster.name "app.kubernetes.io/component" "worker")) }}
-# Not on a worker's machine: a worker runs sandboxes, and the account's
-# token on this machine reaches the signing keys. Separate node pools for
-# gateways and workers make it certain (cluster.gateways.nodeSelector).
+{{- $terms := list (dict "topologyKey" "kubernetes.io/hostname" "namespaces" (uniq (list $root.Release.Namespace $root.Values.cluster.workerNamespace)) "labelSelector" (dict "matchLabels" (dict "aerolvm.io/cluster" $root.Values.cluster.name "app.kubernetes.io/component" "worker"))) }}
+{{- if eq $root.Values.install.mode "pod" }}
+{{- /* In pod mode each sandbox is a pod of its own, in the sandbox namespace, with no cluster label (internal/runtime/kubepod podspec.go). */}}
+{{- $terms = append $terms (dict "topologyKey" "kubernetes.io/hostname" "namespaces" (list $root.Values.podMode.sandboxNamespace) "labelSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "aerolvm" "app.kubernetes.io/component" "sandbox"))) }}
+{{- end }}
+# Not on a machine that runs sandboxes (a worker's, and in pod mode a
+# sandbox pod's): the account's token on this machine reaches the signing
+# keys. Separate node pools for gateways and workers make it certain
+# (cluster.gateways.nodeSelector).
 affinity:
   podAntiAffinity:
     {{- if eq $anti "required" }}
     requiredDuringSchedulingIgnoredDuringExecution:
-      - {{- toYaml $term | nindent 8 }}
+      {{- toYaml $terms | nindent 6 }}
     {{- else }}
     preferredDuringSchedulingIgnoredDuringExecution:
+      {{- range $terms }}
       - weight: 100
         podAffinityTerm:
-          {{- toYaml $term | nindent 10 }}
+          {{- toYaml . | nindent 10 }}
+      {{- end }}
     {{- end }}
 {{- end }}
 {{- else if and $gateway $kubeAPI }}

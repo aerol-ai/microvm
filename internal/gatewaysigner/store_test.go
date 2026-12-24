@@ -24,6 +24,7 @@ type fakeAPI struct {
 	exists  bool
 	version int
 	code    int // when set, every call answers it
+	onPut   func()
 }
 
 func (f *fakeAPI) object() map[string]any {
@@ -51,6 +52,9 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet:
 		_ = json.NewEncoder(w).Encode(f.object())
 	case r.Method == http.MethodPut:
+		if f.onPut != nil {
+			f.onPut()
+		}
 		var in map[string]any
 		body, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(body, &in)
@@ -200,7 +204,7 @@ func TestStoreNewerState(t *testing.T) {
 	ctx := context.Background()
 	ring := dataRing(t)
 	plain := `{"version":2,"generation":3,"token_keys":[{"id":1073741826,"seed":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","created":1800000000}],"identity":{}}`
-	sealed, err := ring.EncryptWithAAD([]byte(plain), stateAAD)
+	sealed, err := ring.EncryptWithAAD([]byte(plain), stateAAD("aerolvm/t-gateway-signer"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,6 +216,23 @@ func TestStoreNewerState(t *testing.T) {
 	}
 	if _, err := g.Save(ctx, l, stateAt(4)); !errors.Is(err, ErrNewerState) {
 		t.Fatalf("Save over a newer state = %v, want ErrNewerState", err)
+	}
+}
+
+// A state copied in from another Secret (another cell's, sealed by the
+// same ring) does not open: Load says ErrUnreadable, never Empty, and the
+// gateway does not sign with it.
+func TestStoreRefusesACopiedState(t *testing.T) {
+	ring := dataRing(t)
+	for _, where := range []string{"aerolvm/other-gateway-signer", "other/t-gateway-signer"} {
+		sealed, _, err := Seal(ring, where, stateAt(3))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := &fakeAPI{exists: true, version: 1, data: map[string]any{SecretDataKey: base64.StdEncoding.EncodeToString(sealed)}}
+		if l, err := gateway(t, f, ring).Load(context.Background()); !errors.Is(err, ErrUnreadable) {
+			t.Fatalf("a state sealed for %s: Load = %+v, %v; want ErrUnreadable", where, l, err)
+		}
 	}
 }
 
@@ -239,6 +260,22 @@ func TestStoreReseal(t *testing.T) {
 	}
 	if l, err := g.Load(ctx); err != nil || l.RingKeyID != 2 {
 		t.Fatalf("Load after reseal: %d, %v", l.RingKeyID, err)
+	}
+
+	// A promote while the write is on its way: the answer names the key
+	// that sealed what was written (2), not the ring's new current key, so
+	// the next write still seals it again under the new one.
+	f.set(func(f *fakeAPI) {
+		f.onPut = func() {
+			if err := ring.SetRing([]secrets.RingKey{{ID: 2}, {ID: 3, Key: key(4), Current: true}}); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	l, _ = g.Load(ctx)
+	w, err = g.Save(ctx, l, stateAt(3))
+	if err != nil || w.RingKeyID != 2 || ring.CurrentKeyID() != 3 {
+		t.Fatalf("promote during the write: RingKeyID %d (current %d), %v; want 2", w.RingKeyID, ring.CurrentKeyID(), err)
 	}
 }
 

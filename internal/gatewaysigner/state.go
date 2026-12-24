@@ -49,9 +49,16 @@ const MaxTokenKeys = 4
 // SeedSize is a token key's seed: an Ed25519 seed.
 const SeedSize = 32
 
-// stateAAD binds the sealed state to its job: no other blob the data ring
-// seals opens as a state, and the state opens as nothing else.
-var stateAAD = []byte("aerolvm-gateway-signer-state/v1")
+// stateAADLabel names the sealed state's job in its AAD.
+const stateAADLabel = "aerolvm-gateway-signer-state/v1"
+
+// stateAAD binds a sealed state to its job and to the Secret it lives in,
+// where ("namespace/name"; the name carries the cluster's): no other blob
+// the data ring seals opens as a state, a state opens as nothing else,
+// and a state copied into another Secret does not open there.
+func stateAAD(where string) []byte {
+	return []byte(stateAADLabel + "\x00" + where)
+}
 
 // The refusals.
 var (
@@ -136,31 +143,35 @@ func (s State) Validate() error {
 	return nil
 }
 
-// Seal returns s sealed by the ring's current key. It seals only a state of
-// this build's version, so nothing a newer build added is lost.
-func Seal(ring *secrets.Cipher, s State) ([]byte, error) {
+// Seal returns s sealed by the ring's current key for the Secret where
+// ("namespace/name"), and the id of the key that sealed it. It seals only
+// a state of this build's version, so nothing a newer build added is lost.
+func Seal(ring *secrets.Cipher, where string, s State) ([]byte, uint32, error) {
 	if s.Version > StateVersion {
-		return nil, ErrNewerState
+		return nil, 0, ErrNewerState
 	}
 	if s.Version != StateVersion {
-		return nil, fmt.Errorf("%w: version %d, this build writes %d", ErrInvalid, s.Version, StateVersion)
+		return nil, 0, fmt.Errorf("%w: version %d, this build writes %d", ErrInvalid, s.Version, StateVersion)
 	}
 	if err := s.Validate(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	plain, err := json.Marshal(s)
 	if err != nil {
-		return nil, fmt.Errorf("gateway signer: encode state: %w", err)
+		return nil, 0, fmt.Errorf("gateway signer: encode state: %w", err)
 	}
-	return ring.EncryptWithAAD(plain, stateAAD)
+	// The key id is the one that sealed the blob, not the ring's current
+	// key read after: a promote between the two would name another key.
+	return ring.SealWithKeyID(plain, stateAAD(where))
 }
 
-// Open reads a sealed state and returns it with the id of the ring key that
-// sealed it. A state of this build's version is read strictly: a field it
-// does not know is refused. A newer one is read for the fields this build
-// knows (its Version tells the caller not to write over it).
-func Open(ring *secrets.Cipher, sealed []byte) (State, uint32, error) {
-	plain, keyID, err := ring.OpenWithKeyID(sealed, stateAAD)
+// Open reads a state sealed for the Secret where and returns it with the
+// id of the ring key that sealed it. A state of this build's version is
+// read strictly: a field it does not know is refused. A newer one is read
+// for the fields this build knows (its Version tells the caller not to
+// write over it).
+func Open(ring *secrets.Cipher, where string, sealed []byte) (State, uint32, error) {
+	plain, keyID, err := ring.OpenWithKeyID(sealed, stateAAD(where))
 	if err != nil {
 		// The cipher's error says nothing of the plaintext; wrapping it
 		// keeps a revoked ring (secrets.ErrKeyRevoked) visible.

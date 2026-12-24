@@ -43,17 +43,26 @@ func (p k8sPod) mountedOutsideAgent(volume string) bool {
 // k8sSignerRights checks the accounts of a remote cell's gateways. Every
 // binding that names one, or every account of its namespace, may give it
 // get and update on the gateways' signing Secret, by name, in their own
-// namespace, and nothing else. An install with no such gateway reports
-// nothing.
+// namespace, and nothing else. The Secret's name is the chart's,
+// <cluster>-gateway-signer from the pod's aerolvm.io/cluster label, never
+// what the pod's own setting names: a gateway told to keep its keys in
+// another Secret, such as the data ring's, with a Role to match, would
+// otherwise pass. An install with no such gateway reports nothing.
 func k8sSignerRights(ctx context.Context, env k8sEnv, pods []k8sPod) []k8sCheck {
 	accounts := map[k8sAccount]bool{}
 	secrets := map[string]map[string]bool{} // by namespace
+	var wrong []string
 	for _, p := range pods {
 		s := p.signerSecret()
 		if s == "" {
 			continue
 		}
 		accounts[p.account()] = true
+		want := p.Metadata.Labels["aerolvm.io/cluster"] + "-gateway-signer"
+		if s != want {
+			wrong = append(wrong, p.Metadata.Namespace+"/"+p.Metadata.Name+" keeps its keys in "+s+", not "+want)
+			continue
+		}
 		if secrets[p.Metadata.Namespace] == nil {
 			secrets[p.Metadata.Namespace] = map[string]bool{}
 		}
@@ -61,6 +70,10 @@ func k8sSignerRights(ctx context.Context, env k8sEnv, pods []k8sPod) []k8sCheck 
 	}
 	if len(accounts) == 0 {
 		return nil
+	}
+	if len(wrong) > 0 {
+		slices.Sort(wrong)
+		return []k8sCheck{{Name: k8sRuleSignerRights, Result: k8sFail, Detail: strings.Join(wrong, "; ")}}
 	}
 	judge := func(b k8sBinding, r k8sRole, clusterWide bool) string {
 		for _, rule := range r.Rules {

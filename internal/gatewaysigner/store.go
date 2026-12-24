@@ -80,7 +80,7 @@ func (s *Store) Load(ctx context.Context) (Loaded, error) {
 	if len(sealed) == 0 {
 		return Loaded{Empty: true, secret: sec}, nil
 	}
-	st, keyID, err := Open(s.ring, sealed)
+	st, keyID, err := Open(s.ring, s.where(), sealed)
 	if err != nil {
 		return Loaded{}, err
 	}
@@ -103,7 +103,7 @@ func (s *Store) Save(ctx context.Context, prev Loaded, next State) (Loaded, erro
 			return Loaded{}, fmt.Errorf("%w: %d after %d", ErrGeneration, next.Generation, prev.State.Generation)
 		}
 	}
-	sealed, err := Seal(s.ring, next)
+	sealed, keyID, err := Seal(s.ring, s.where(), next)
 	if err != nil {
 		return Loaded{}, err
 	}
@@ -115,8 +115,11 @@ func (s *Store) Save(ctx context.Context, prev Loaded, next State) (Loaded, erro
 	if err != nil {
 		return Loaded{}, classify(err)
 	}
-	return Loaded{State: next, RingKeyID: s.ring.CurrentKeyID(), secret: written}, nil
+	return Loaded{State: next, RingKeyID: keyID, secret: written}, nil
 }
+
+// where is the Secret, as the sealed state's AAD names it.
+func (s *Store) where() string { return s.namespace + "/" + s.name }
 
 func classify(err error) error {
 	switch kubeapi.APIErrorCode(err) {

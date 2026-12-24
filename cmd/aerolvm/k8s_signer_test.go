@@ -106,6 +106,13 @@ func TestK8sVerifyRemoteCellRefuses(t *testing.T) {
 			k8sRuleSignerRights, "gives get secrets on every Secret"},
 		{"another Secret", role(`{"apiGroups":[""],"resources":["secrets"],"resourceNames":["prod-gateway-signer","prod-worker-a-join"],"verbs":["get"]}`),
 			k8sRuleSignerRights, "gives get secrets on Secret prod-worker-a-join"},
+		// The name comes from the cluster label, not the pod's own setting:
+		// a gateway pointed at another Secret, with a Role to match, fails.
+		{"the setting names another Secret", func(f *fakeK8s) {
+			gateway(f, `"env":[{"name":"SB_CLUSTER_GATEWAY_SIGNER_SECRET","value":"prod-gateway-signer"}]`,
+				`"env":[{"name":"SB_CLUSTER_GATEWAY_SIGNER_SECRET","value":"data-ring-wrapped"}]`)
+			role(`{"apiGroups":[""],"resources":["secrets"],"resourceNames":["data-ring-wrapped"],"verbs":["get","update"]}`)(f)
+		}, k8sRuleSignerRights, "aerolvm-system/prod-gateway-abc keeps its keys in data-ring-wrapped, not prod-gateway-signer"},
 		{"ConfigMaps", role(`{"apiGroups":[""],"resources":["configmaps"],"resourceNames":["prod-gateway-signer"],"verbs":["get"]}`),
 			k8sRuleSignerRights, "gives get configmaps"},
 		{"another API group", role(`{"apiGroups":["apps"],"resources":["secrets"],"resourceNames":["prod-gateway-signer"],"verbs":["get"]}`),
