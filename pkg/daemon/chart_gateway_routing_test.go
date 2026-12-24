@@ -78,7 +78,11 @@ func TestChartGatewayBootSkipsTheRoutingProbe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the gateway's config does not load: %v", err)
 	}
-	if !cfg.IsIngress() || !cfg.EnableCaddy || cfg.Domain == "" || cfg.IngressProxyRouting {
+	// An ingress with Caddy and a domain is also what keeps the placement
+	// feed on with routing off (internal/cluster placementFeedWanted,
+	// TestPlacementFeedWanted), so its per-sandbox routes follow each
+	// placement change at once.
+	if !cfg.IsIngress() || !cfg.IngressProxyRoutingApplies() || cfg.IngressProxyRouting {
 		t.Fatalf("gateway config: ingress %v, caddy %v, domain %q, routing %v; want an ingress node with Caddy and a domain, routing off",
 			cfg.IsIngress(), cfg.EnableCaddy, cfg.Domain, cfg.IngressProxyRouting)
 	}

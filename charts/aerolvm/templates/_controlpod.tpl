@@ -123,8 +123,9 @@ containers:
       # its Caddy route looks up *.rt.internal through the pod's DNS, which
       # never reaches sandboxd's route responder in a pod. Its boot probe
       # then failed on every Kubernetes after 60 seconds, and the gateway
-      # went on with per-sandbox Caddy routes (#1997). Off, it routes the
-      # same way without the wait.
+      # went on with per-sandbox Caddy routes (#1997). Off, it starts
+      # without that wait and keeps those routes; the placement feed that
+      # keeps them current still runs (it follows the edge, not this flag).
       - { name: SB_INGRESS_PROXY_ROUTING, value: "false" }
       - { name: SB_ENABLE_SSH_GATEWAY, value: "true" }
       {{- end }}
