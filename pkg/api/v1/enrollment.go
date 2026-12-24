@@ -22,20 +22,25 @@ import (
 //	GET    /v1/cluster/members                      the members, every pass
 //	GET    /v1/cluster/upgrade                      the rollout (the desired version)
 //	POST   /v1/cluster/join-tokens                  worker and gateway tokens only
-//	GET    /v1/cluster/nodes/{id}                   its own nodes only (enrollOwnNode)
-//	DELETE /v1/cluster/nodes/{id}                   "
-//	POST   /v1/cluster/nodes/{id}/cordon            "
+//	GET    /v1/cluster/nodes/{id}                   any node but a server (enrollOwnNode)
+//	GET    /v1/cluster/nodes/{id}/audit-export      "
+//	GET    /v1/cluster/nodes/{id}/upgrade-prepare   "
+//	POST   /v1/cluster/nodes/{id}/cordon            a known gateway or worker (enrollOwnNodeWrite)
 //	POST   /v1/cluster/nodes/{id}/evacuate          "
 //	POST   /v1/cluster/nodes/{id}/gone              "
-//	GET    /v1/cluster/nodes/{id}/audit-export      "
+//	DELETE /v1/cluster/nodes/{id}                   "
 //	POST   /v1/cluster/nodes/{id}/upgrade-prepare   "
-//	GET    /v1/cluster/nodes/{id}/upgrade-prepare   "
 //
 // Never a rollout start, stop, resume, finalize or rollback, never a
 // placement or a sandbox, never a token, a server join token or the cell's
-// secrets. Its own nodes are the cell's gateways and workers: any node that
-// is not, and may not be, one of the cell's servers
-// (cluster.ServerNodeChecker).
+// secrets, and never a server node (cluster.EnrollmentNodeChecker).
+//
+// What a leaked one can do: take the customer's own gateways and workers
+// out of service (cordon, evacuate, mark as gone, delete). Evacuate moves
+// or stops a node's sandboxes; gone and delete let failover move or stop
+// them. That reach is one customer's data plane only, because each
+// customer has a control cell of their own (plans/managed-sandbox-plane.md
+// D2); the grants check no owner.
 //
 // The sub-CA renewal (the cell sends a new CSR to the customer's operator
 // 60 days before its sub-CA expires) is the enrollment service's other half
@@ -43,7 +48,9 @@ import (
 // enrollAny here, like the rollout read.
 
 // enrollAny grants the enrollment credential every request on the route.
-func enrollAny(*http.Request, controlplane.Access) bool { return true }
+func enrollAny(*http.Request, controlplane.Access) apihttp.EnrollmentVerdict {
+	return apihttp.EnrollmentAllowed
+}
 
 // enrollJoinTokenRoles are the join tokens the enrollment credential may
 // make: the roles of the nodes a remote cell's operator runs.
@@ -54,38 +61,69 @@ var enrollJoinTokenRoles = map[string]bool{cluster.JoinRoleWorker: true, cluster
 // seat. It reads the role the way CreateJoinToken does (trimmed, lower
 // case, empty is worker) from the body it puts back for the handler. A body
 // it cannot read is refused.
-func enrollJoinToken(r *http.Request, _ controlplane.Access) bool {
+func enrollJoinToken(r *http.Request, _ controlplane.Access) apihttp.EnrollmentVerdict {
 	if r.Body == nil {
-		return false
+		return apihttp.EnrollmentRefused
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, apihttp.MaxJSONBodyBytes+1))
 	_ = r.Body.Close()
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	if err != nil || int64(len(body)) > apihttp.MaxJSONBodyBytes {
-		return false
+		return apihttp.EnrollmentRefused
 	}
 	var req cluster.JoinTokenCreateRequest
 	if err := json.Unmarshal(body, &req); err != nil {
-		return false
+		return apihttp.EnrollmentRefused
 	}
 	role := strings.ToLower(strings.TrimSpace(req.Role))
 	if role == "" {
 		role = cluster.JoinRoleWorker
 	}
-	return enrollJoinTokenRoles[role]
+	return apihttp.EnrollIf(enrollJoinTokenRoles[role])
 }
 
-// enrollOwnNode grants a node route only for one of the cell's own gateways
-// and workers: a node that this node, holding the Raft view, knows is not a
-// server. A worker or gateway cannot tell, so it refuses; the operator
-// calls the cell's API, which a server answers.
-func (h *handlers) enrollOwnNode(r *http.Request, _ controlplane.Access) bool {
+// enrollNodeIDMaxBytes caps the {id} an enrollment grant looks up: a DNS
+// name's limit, which a Kubernetes pod name and a node on the link
+// (validLinkToken) keep to. No node of the cell has a longer one.
+const enrollNodeIDMaxBytes = 253
+
+// enrollNodeChecker is the node grants' view of the cell, or false on a
+// node that cannot tell a server from a worker (a worker, a gateway, a
+// single node): the grants then refuse. The operator calls the cell's
+// API, which a server answers.
+func (h *handlers) enrollNodeChecker(r *http.Request) (string, cluster.EnrollmentNodeChecker, bool) {
 	id := strings.TrimSpace(r.PathValue("id"))
-	if id == "" || h.deps.Service == nil {
-		return false
+	if id == "" || len(id) > enrollNodeIDMaxBytes || h.deps.Service == nil {
+		return "", nil, false
 	}
-	checker, ok := h.deps.Service.Cluster().(cluster.ServerNodeChecker)
-	return ok && !checker.NodeMayBeServer(id)
+	checker, ok := h.deps.Service.Cluster().(cluster.EnrollmentNodeChecker)
+	return id, checker, ok
+}
+
+// enrollOwnNode grants a node read for any node that this server knows is
+// not one of the cell's servers. A node that has not joined yet passes, so
+// the read answers 404 as it does for anyone: the operator reads that as
+// "still joining".
+func (h *handlers) enrollOwnNode(r *http.Request, _ controlplane.Access) apihttp.EnrollmentVerdict {
+	id, checker, ok := h.enrollNodeChecker(r)
+	return apihttp.EnrollIf(ok && !checker.NodeMayBeServer(id))
+}
+
+// enrollOwnNodeWrite grants a node write (cordon, evacuate, gone, delete,
+// upgrade-prepare) only for one of the cell's own gateways and workers: a
+// node the cell knows by that role and never as a server. A server is
+// refused. Any other ID (made up, or a server's that has not joined yet)
+// is not found, so nothing is written for it; the operator reads a 404 on
+// a node as "not there" and goes on.
+func (h *handlers) enrollOwnNodeWrite(r *http.Request, _ controlplane.Access) apihttp.EnrollmentVerdict {
+	id, checker, ok := h.enrollNodeChecker(r)
+	switch {
+	case !ok || checker.NodeMayBeServer(id):
+		return apihttp.EnrollmentRefused
+	case checker.NodeIsWorkerOrGateway(id):
+		return apihttp.EnrollmentAllowed
+	}
+	return apihttp.EnrollmentNotFound
 }
 
 // refuseServerJoinTokenCaller is the second wall on a server join token,

@@ -30,12 +30,18 @@ func customerAdmin() controlplane.Access {
 }
 
 // enrollStub is a server's cluster for these tests: srv-* are the cell's
-// servers, every other node is a gateway or a worker.
+// servers, wkr-* and gw-* its gateways and workers, and any other ID a node
+// it does not know.
 type enrollStub struct{ *joinStubCluster }
 
 func (c *enrollStub) NodeMayBeServer(id string) bool {
 	id = strings.TrimSpace(id)
 	return id == "" || strings.HasPrefix(id, "srv-")
+}
+
+func (c *enrollStub) NodeIsWorkerOrGateway(id string) bool {
+	id = strings.TrimSpace(id)
+	return !c.NodeMayBeServer(id) && (strings.HasPrefix(id, "wkr-") || strings.HasPrefix(id, "gw-"))
 }
 
 func newEnrollStub() *enrollStub { return &enrollStub{joinStubCluster: newJoinStub()} }
@@ -72,7 +78,7 @@ func TestEnrollJoinTokenGrant(t *testing.T) {
 		{`{"role":"worker","pad":"` + strings.Repeat("a", int(apihttp.MaxJSONBodyBytes)) + `"}`, false},
 	} {
 		r := httptest.NewRequest(http.MethodPost, "/v1/cluster/join-tokens", strings.NewReader(tc.body))
-		if got := enrollJoinToken(r, enrollmentCaller()); got != tc.want {
+		if got := enrollJoinToken(r, enrollmentCaller()) == apihttp.EnrollmentAllowed; got != tc.want {
 			t.Errorf("%.60q: grant = %v, want %v", tc.body, got, tc.want)
 		}
 		left, _ := io.ReadAll(r.Body)
@@ -82,11 +88,11 @@ func TestEnrollJoinTokenGrant(t *testing.T) {
 	}
 	r := httptest.NewRequest(http.MethodPost, "/v1/cluster/join-tokens", nil)
 	r.Body = nil
-	if enrollJoinToken(r, enrollmentCaller()) {
+	if enrollJoinToken(r, enrollmentCaller()) != apihttp.EnrollmentRefused {
 		t.Fatal("a request with no body is granted")
 	}
 	r = httptest.NewRequest(http.MethodPost, "/v1/cluster/join-tokens", io.NopCloser(failingReader{}))
-	if enrollJoinToken(r, enrollmentCaller()) {
+	if enrollJoinToken(r, enrollmentCaller()) != apihttp.EnrollmentRefused {
 		t.Fatal("a body that fails to read is granted")
 	}
 }
@@ -182,50 +188,89 @@ func TestServerJoinTokenCallerWall(t *testing.T) {
 	}
 }
 
-// The own-node routes: the enrollment credential acts on the cell's
-// gateways and workers, never on a server, and only where this node can
-// tell which is which. A route it is not granted refuses it for every node.
+// The node routes: the enrollment credential reads any node but a server,
+// and writes only to a node the cell knows as one of its gateways or
+// workers. A server is refused; a write to any other ID (made up, or a
+// server's that has not joined) is not found and reaches no handler. Only
+// a node that can tell servers from workers grants any of them. A route it
+// is not granted refuses it for every node.
 func TestEnrollmentOwnNodeRoutes(t *testing.T) {
-	ownNode := []struct{ method, path, body string }{
+	type call struct{ method, path, body string }
+	reads := []call{
 		{http.MethodGet, "/v1/cluster/nodes/%s", ""},
+		{http.MethodGet, "/v1/cluster/nodes/%s/audit-export", ""},
+		{http.MethodGet, "/v1/cluster/nodes/%s/upgrade-prepare", ""},
+	}
+	writes := []call{
 		{http.MethodDelete, "/v1/cluster/nodes/%s", ""},
 		{http.MethodPost, "/v1/cluster/nodes/%s/cordon", ""},
 		{http.MethodPost, "/v1/cluster/nodes/%s/evacuate", `{}`},
 		{http.MethodPost, "/v1/cluster/nodes/%s/gone", ""},
-		{http.MethodGet, "/v1/cluster/nodes/%s/audit-export", ""},
 		{http.MethodPost, "/v1/cluster/nodes/%s/upgrade-prepare", `{"op":"x"}`},
-		{http.MethodGet, "/v1/cluster/nodes/%s/upgrade-prepare", ""},
 	}
-	notGranted := []struct{ method, path, body string }{
+	notGranted := []call{
 		{http.MethodPost, "/v1/cluster/nodes/%s/uncordon", ""},
 		{http.MethodPost, "/v1/cluster/nodes/%s/drain", ""},
 		{http.MethodDelete, "/v1/cluster/members/%s", ""},
 		{http.MethodPost, "/v1/cluster/nodes/%s/storage-retired", `{"reason":"x"}`},
 	}
+	const (
+		allowed  = "allowed"
+		refused  = "refused"
+		notFound = "not found"
+	)
+	long := "wkr-" + strings.Repeat("x", enrollNodeIDMaxBytes)
 	at := func(path, id string) string { return strings.Replace(path, "%s", id, 1) }
+	outcome := func(rec *httptest.ResponseRecorder) string {
+		switch {
+		case isEnrollmentRefusal(rec):
+			return refused
+		case rec.Code == http.StatusNotFound && strings.TrimSpace(rec.Body.String()) == `{"error":"not found"}`:
+			return notFound
+		}
+		return allowed
+	}
 	serverMux := joinRoutesMux(t, newEnrollStub(), enrollmentCaller())
 	// Noop cannot tell a server from a worker: fail closed.
 	blindMux := joinRoutesMux(t, newJoinStub(), enrollmentCaller())
-	for _, call := range ownNode {
-		for id, want := range map[string]bool{"wkr-1": true, "gw-1": true, "srv-1": false, "srv-2": false} {
-			rec := serveRecovered(serverMux, call.method, at(call.path, id), call.body)
-			if refused := isEnrollmentRefusal(rec); refused == want {
-				t.Errorf("%s %s: refused=%v %d %s", call.method, at(call.path, id), refused, rec.Code, rec.Body.String())
+	for _, tc := range []struct {
+		id          string
+		read, write string
+	}{
+		{"wkr-1", allowed, allowed},
+		{"gw-1", allowed, allowed},
+		{"srv-1", refused, refused},
+		{"srv-2", refused, refused},
+		{"new-pod-1", allowed, notFound}, // not joined yet: a read answers 404 as for anyone
+		{"future-srv", allowed, notFound},
+		{long, refused, refused},
+	} {
+		for _, group := range []struct {
+			calls []call
+			want  string
+		}{{reads, tc.read}, {writes, tc.write}} {
+			for _, c := range group.calls {
+				rec := serveRecovered(serverMux, c.method, at(c.path, tc.id), c.body)
+				if got := outcome(rec); got != group.want {
+					t.Errorf("%s %.40s: %s, want %s (%d %s)", c.method, at(c.path, tc.id), got, group.want, rec.Code, rec.Body.String())
+				}
 			}
 		}
-		if rec := serveRecovered(blindMux, call.method, at(call.path, "wkr-1"), call.body); !isEnrollmentRefusal(rec) {
-			t.Errorf("%s %s on a node that cannot tell: %d %s", call.method, call.path, rec.Code, rec.Body.String())
+	}
+	for _, c := range append(append([]call{}, reads...), writes...) {
+		if rec := serveRecovered(blindMux, c.method, at(c.path, "wkr-1"), c.body); !isEnrollmentRefusal(rec) {
+			t.Errorf("%s %s on a node that cannot tell: %d %s", c.method, c.path, rec.Code, rec.Body.String())
 		}
 	}
-	for _, call := range notGranted {
-		if rec := serveRecovered(serverMux, call.method, at(call.path, "wkr-1"), call.body); !isEnrollmentRefusal(rec) {
-			t.Errorf("%s %s: %d %s", call.method, call.path, rec.Code, rec.Body.String())
+	for _, c := range notGranted {
+		if rec := serveRecovered(serverMux, c.method, at(c.path, "wkr-1"), c.body); !isEnrollmentRefusal(rec) {
+			t.Errorf("%s %s: %d %s", c.method, c.path, rec.Code, rec.Body.String())
 		}
 	}
 	h := &handlers{}
 	r := httptest.NewRequest(http.MethodGet, "/v1/cluster/nodes/wkr-1", nil)
 	r.SetPathValue("id", "wkr-1")
-	if h.enrollOwnNode(r, enrollmentCaller()) {
+	if h.enrollOwnNode(r, enrollmentCaller()) != apihttp.EnrollmentRefused || h.enrollOwnNodeWrite(r, enrollmentCaller()) != apihttp.EnrollmentRefused {
 		t.Fatal("no service: granted")
 	}
 }

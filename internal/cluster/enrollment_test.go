@@ -3,15 +3,18 @@ package cluster
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // A request is marked as one that came over the link only by the link's
@@ -89,14 +92,16 @@ func TestRoleNamesServer(t *testing.T) {
 	}
 }
 
-// NodeMayBeServer is what the enrollment credential's own-node routes ask:
-// it says yes for this node, every Raft server, a node admitted as a
-// server and a member whose role names one, and for anything it cannot
-// tell; no only for a node known as a worker or gateway, or not known.
+// NodeMayBeServer is what the enrollment credential's node reads ask: it
+// says yes for this node, every Raft server, a node admitted as a server
+// and a member whose role names one, and for anything it cannot tell; no
+// only for a node known as a worker or gateway, or not known.
+// NodeIsWorkerOrGateway is what its node writes ask: yes only for a node
+// the cell knows as a gateway or a worker and never as a server.
 func TestNodeMayBeServer(t *testing.T) {
 	var nilCluster *Cluster
-	if !nilCluster.NodeMayBeServer("w-1") {
-		t.Fatal("a cluster with no Raft view cannot tell: yes")
+	if !nilCluster.NodeMayBeServer("w-1") || nilCluster.NodeIsWorkerOrGateway("w-1") {
+		t.Fatal("a cluster with no Raft view cannot tell: may be a server, not a known worker")
 	}
 	leader, cleanup := newJoinTestCluster(t, "enr-srv-1", true, nil, joinClusterOpts{caDir: writeSharedCAStore(t)})
 	defer cleanup()
@@ -104,6 +109,7 @@ func TestNodeMayBeServer(t *testing.T) {
 	ctx := context.Background()
 	if _, err := leader.WriteJoin(ctx, JoinWriteRequest{Kind: joinWriteAdopt, Adopt: &JoinAdoptCommand{Nodes: []AdmittedNode{
 		{NodeID: "enr-wkr-1", Role: JoinRoleWorker, KeyHash: testKey("enr-wkr-1")},
+		{NodeID: "enr-wkr-2", Role: JoinRoleWorker, KeyHash: testKey("enr-wkr-2")},
 		{NodeID: "enr-gw-1", Role: JoinRoleIngress, KeyHash: testKey("enr-gw-1")},
 		{NodeID: "enr-srv-2", Role: JoinRoleServer, KeyHash: testKey("enr-srv-2")},
 	}}}); err != nil {
@@ -112,41 +118,71 @@ func TestNodeMayBeServer(t *testing.T) {
 	if err := leader.raft.raft.AddNonvoter("enr-srv-3", "127.0.0.1:1", 0, 0).Error(); err != nil {
 		t.Fatal(err)
 	}
+	if err := leader.SetNodeDrainState(ctx, "enr-drained-only", true); err != nil {
+		t.Fatal(err)
+	}
+	applyRaftCommand(t, leader, command{
+		Op: opPlace, SandboxID: "sb-enr-owner", OwnerNodeID: "enr-owner", OwnerAPIURL: "http://enr-owner",
+		IncarnationID: "inc-sb-enr-owner", Spec: &models.CreateSandboxRequest{Image: "alpine"},
+	})
 	stopGossipRefresh(t, leader)
 	index := leader.gossip.currentMemberIndex()
 	index.upsert(Member{NodeID: "enr-gossip-wkr", Role: config.NodeRoleWorker, Alive: true})
+	index.upsert(Member{NodeID: "enr-gossip-gw-dead", Role: config.NodeRoleIngress, Alive: false})
 	index.upsert(Member{NodeID: "enr-gossip-mixed", Role: config.NodeRoleMixed, Alive: true})
 	index.upsert(Member{NodeID: "enr-gossip-old", Alive: true})
 	// A worker admitted as one but gossiping server is still refused.
 	index.upsert(Member{NodeID: "enr-wkr-1", Role: config.NodeRoleServer, Alive: true})
 
 	for _, tc := range []struct {
-		id   string
-		want bool
+		id                 string
+		mayBeServer, known bool
 	}{
-		{"", true},
-		{"  ", true},
-		{"enr-srv-1", true},        // this node
-		{" enr-srv-1 ", true},      // this node, padded
-		{"enr-srv-2", true},        // admitted as a server, not in Raft yet
-		{"enr-srv-3", true},        // in Raft with no admitted record
-		{"enr-gossip-mixed", true}, // gossips mixed
-		{"enr-wkr-1", true},        // admitted worker that gossips server
-		{"enr-gw-1", false},        // admitted gateway
-		{"enr-gossip-wkr", false},  // gossips worker
-		{"enr-gossip-old", false},  // gossips no role (an older build): not a Raft server
-		{"enr-unknown", false},     // unknown: the route answers 404 as for anyone
+		{"", true, false},
+		{"  ", true, false},
+		{"enr-srv-1", true, false},          // this node
+		{" enr-srv-1 ", true, false},        // this node, padded
+		{"enr-srv-2", true, false},          // admitted as a server, not in Raft yet
+		{"enr-srv-3", true, false},          // in Raft with no admitted record
+		{"enr-gossip-mixed", true, false},   // gossips mixed
+		{"enr-wkr-1", true, false},          // admitted worker that gossips server
+		{"enr-wkr-2", false, true},          // admitted worker
+		{" enr-wkr-2 ", false, true},        // admitted worker, padded as the handlers trim
+		{"enr-gw-1", false, true},           // admitted gateway
+		{"ENR-GW-1", false, false},          // IDs match exactly
+		{"enr-gossip-wkr", false, true},     // gossips worker
+		{"enr-gossip-gw-dead", false, true}, // gossips ingress, now dead
+		{"enr-owner", false, true},          // owns a sandbox
+		{"enr-gossip-old", false, false},    // gossips no role (an older build): not a Raft server
+		{"enr-drained-only", false, false},  // only a cordon's drain mark
+		{"enr-unknown", false, false},       // unknown: a read answers 404 as for anyone
+		{"future-server-7", false, false},   // a server that has not joined yet
+		{strings.Repeat("x", 256<<10), false, false},
 	} {
-		if got := leader.NodeMayBeServer(tc.id); got != tc.want {
-			t.Errorf("NodeMayBeServer(%q) = %v, want %v", tc.id, got, tc.want)
+		if got := leader.NodeMayBeServer(tc.id); got != tc.mayBeServer {
+			t.Errorf("NodeMayBeServer(%.24q) = %v, want %v", tc.id, got, tc.mayBeServer)
+		}
+		if got := leader.NodeIsWorkerOrGateway(tc.id); got != tc.known {
+			t.Errorf("NodeIsWorkerOrGateway(%.24q) = %v, want %v", tc.id, got, tc.known)
 		}
 	}
-	var _ ServerNodeChecker = leader
-	if _, ok := any(&Agent{}).(ServerNodeChecker); ok {
+	var _ EnrollmentNodeChecker = leader
+	if _, ok := any(&Agent{}).(EnrollmentNodeChecker); ok {
 		t.Fatal("an Agent cannot tell a server: it must not offer the check")
 	}
-	if _, ok := any(NewNoop("n1", "", "")).(ServerNodeChecker); ok {
+	if _, ok := any(NewNoop("n1", "", "")).(EnrollmentNodeChecker); ok {
 		t.Fatal("Noop has no servers to check")
+	}
+}
+
+func TestRoleNamesDataPlane(t *testing.T) {
+	for role, want := range map[string]bool{
+		"worker": true, "ingress": true, " Worker ": true, "server,worker": true, "INGRESS": true,
+		"": false, "server": false, "mixed": false, "workers": false, "gateway": false,
+	} {
+		if got := roleNamesDataPlane(role); got != want {
+			t.Errorf("roleNamesDataPlane(%q) = %v, want %v", role, got, want)
+		}
 	}
 }
 
@@ -186,5 +222,62 @@ func TestEnrollmentTokenWriteGate(t *testing.T) {
 	index.upsert(Member{NodeID: "enr-gate-b", Alive: true, FSMOpsVersion: fsmOpsVersion})
 	if _, err := c.WriteAPIToken(ctx, APITokenWriteRequest{Token: second}); err != nil {
 		t.Fatalf("every server upgraded: %v", err)
+	}
+}
+
+// The gate runs on a follower before it forwards (review of #1965, F1).
+// The servers are upgraded one at a time with the leader last, so an older
+// leader with newer followers is the normal state for a whole rollout. That
+// leader has no gate: had the follower forwarded, it would have proposed the
+// record, the older replicas would have refused it and the newer ones stored
+// it. Here the leader is a stub that counts what reaches it.
+func TestEnrollmentTokenGateBeforeForward(t *testing.T) {
+	follower, leaderID := newEgressInmemFollower(t)
+	for _, tc := range []struct {
+		name          string
+		leaderVersion int
+		req           func() APITokenWriteRequest
+		forwarded     bool
+	}{
+		{"enrollment, older leader", enrollmentTokenFSMOpsVersion - 1, func() APITokenWriteRequest {
+			return APITokenWriteRequest{Token: newTokenRecord(t, "cell-1-enrollment", controlplane.FleetTeam, controlplane.RoleEnrollment)}
+		}, false},
+		{"enrollment, leader on this build", fsmOpsVersion, func() APITokenWriteRequest {
+			return APITokenWriteRequest{Token: newTokenRecord(t, "cell-1-enrollment", controlplane.FleetTeam, controlplane.RoleEnrollment)}
+		}, true},
+		{"runner, older leader", enrollmentTokenFSMOpsVersion - 1, func() APITokenWriteRequest {
+			return APITokenWriteRequest{Token: newTokenRecord(t, "ci", "payments", controlplane.RoleRunner)}
+		}, true},
+		{"revoke, older leader", enrollmentTokenFSMOpsVersion - 1, func() APITokenWriteRequest {
+			return APITokenWriteRequest{Delete: true, ID: "tok_gone"}
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var forwards atomic.Int32
+			leader := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != PublicInternalAPITokenWritePath {
+					http.NotFound(w, r)
+					return
+				}
+				forwards.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{}`)
+			}))
+			defer leader.Close()
+			index := newGossipMemberIndex()
+			index.upsert(Member{NodeID: leaderID, InternalURL: leader.URL, Alive: true, FSMOpsVersion: tc.leaderVersion})
+			c := &Cluster{nodeID: "eg-raft-follower", raft: &raftNode{raft: follower}, internalClient: leader.Client(),
+				patToken: "pat", gossip: &gossipNode{memberIndex: index}, fsm: newPlacementFSM()}
+			_, err := c.WriteAPIToken(context.Background(), tc.req())
+			if got := forwards.Load() == 1; got != tc.forwarded {
+				t.Fatalf("forwarded = %v (err %v), want %v", got, err, tc.forwarded)
+			}
+			if tc.forwarded && err != nil {
+				t.Fatalf("forwarded write: %v", err)
+			}
+			if !tc.forwarded && (!errors.Is(err, ErrClusterVersion) || !strings.Contains(err.Error(), "enrollment tokens need")) {
+				t.Fatalf("held-back write: %v", err)
+			}
+		})
 	}
 }

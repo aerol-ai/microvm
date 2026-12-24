@@ -350,10 +350,10 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}/drain", op(h.viaServers(h.otherNode, http.HandlerFunc(h.clusterDrainNode))))
 	// cordon is drain's clear name (`aerolvm cordon`): the same admission-
 	// only mark. /drain stays for older clients and the lifecycle script.
-	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}/cordon", enrollOp(h.enrollOwnNode, h.viaServers(h.otherNode, http.HandlerFunc(h.clusterDrainNode))))
+	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}/cordon", enrollOp(h.enrollOwnNodeWrite, h.viaServers(h.otherNode, http.HandlerFunc(h.clusterDrainNode))))
 	mux.Handle("GET "+PathPrefix+"/cluster/nodes/{id}", d.enrolled(h.enrollOwnNode).RouteForNodes(permFleet, nodeGrantSelf, h.viaServers(h.otherNode, http.HandlerFunc(h.clusterGetNode))))
 	// Any role. DELETE /cluster/members/{id} keeps its servers-only answers.
-	mux.Handle("DELETE "+PathPrefix+"/cluster/nodes/{id}", enrollOp(h.enrollOwnNode, h.viaServers(nil, http.HandlerFunc(h.clusterDeleteNode))))
+	mux.Handle("DELETE "+PathPrefix+"/cluster/nodes/{id}", enrollOp(h.enrollOwnNodeWrite, h.viaServers(nil, http.HandlerFunc(h.clusterDeleteNode))))
 	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}/uncordon", op(h.viaServers(h.otherNode, http.HandlerFunc(h.clusterUncordonNode))))
 	// How far a node's audit export trails its disk: the operator waits for
 	// it before it deletes a decommissioned worker's pod. A server asks the
@@ -362,11 +362,11 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	mux.Handle("GET "+cluster.PublicInternalAuditExportPath, internalOp(http.HandlerFunc(h.clusterInternalAuditExport)))
 	// The operator's "this node's machine is gone" (C19): the leader may
 	// fail it over at its ownership lease limit instead of after the grace.
-	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}/gone", enrollOp(h.enrollOwnNode, http.HandlerFunc(h.clusterNodeGone)))
+	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}/gone", enrollOp(h.enrollOwnNodeWrite, http.HandlerFunc(h.clusterNodeGone)))
 	// One decommission pass over a cordoned node (C9): moves its
 	// recreate-policy sandboxes, tells the owners of the rest, and at the
 	// deadline stops them. The operator calls it until done.
-	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}/evacuate", enrollOp(h.enrollOwnNode, http.HandlerFunc(h.clusterEvacuateNode)))
+	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}/evacuate", enrollOp(h.enrollOwnNodeWrite, http.HandlerFunc(h.clusterEvacuateNode)))
 	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}/storage-retired", op(h.viaServers(nil, http.HandlerFunc(h.clusterRetireNodeStorage))))
 	mux.Handle("DELETE "+PathPrefix+"/cluster/nodes/{id}/storage-retired", op(h.viaServers(nil, http.HandlerFunc(h.clusterRevokeNodeStorageRetirement))))
 	mux.Handle("GET "+PathPrefix+"/cluster/storage-retirements", op(http.HandlerFunc(h.clusterListNodeStorageRetirements)))
@@ -385,7 +385,7 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	// that node's half, for a server's certificate only. No SDK method (D5).
 	mux.Handle("POST "+upgradewire.NodeUpgradePreparePath, op(http.HandlerFunc(h.nodeUpgradePrepareStart)))
 	mux.Handle("GET "+upgradewire.NodeUpgradePreparePath, op(http.HandlerFunc(h.nodeUpgradePrepareStatus)))
-	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}"+upgradewire.ClusterNodeUpgradePrepareSuffix, enrollOp(h.enrollOwnNode, h.viaServers(h.otherNode, http.HandlerFunc(h.clusterNodeUpgradePrepare))))
+	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}"+upgradewire.ClusterNodeUpgradePrepareSuffix, enrollOp(h.enrollOwnNodeWrite, h.viaServers(h.otherNode, http.HandlerFunc(h.clusterNodeUpgradePrepare))))
 	mux.Handle("GET "+PathPrefix+"/cluster/nodes/{id}"+upgradewire.ClusterNodeUpgradePrepareSuffix, enrollOp(h.enrollOwnNode, h.viaServers(h.otherNode, http.HandlerFunc(h.clusterNodeUpgradePrepare))))
 	mux.Handle("POST "+cluster.PublicInternalUpgradePreparePath, internalOp(http.HandlerFunc(h.clusterInternalUpgradePrepare)))
 	mux.Handle("GET "+cluster.PublicInternalUpgradePreparePath, internalOp(http.HandlerFunc(h.clusterInternalUpgradePrepare)))

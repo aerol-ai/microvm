@@ -56,12 +56,15 @@ func ContextArrivedOverLink(ctx context.Context) context.Context {
 	return context.WithValue(ctx, http.LocalAddrContextKey, linkCallAddr{inner})
 }
 
-// ServerNodeChecker is the server's answer to "may this node be one of the
-// cell's servers?" (Cluster.NodeMayBeServer). Only a node that holds the
-// Raft view implements it: a worker or gateway (Agent) cannot tell, and
-// the enrollment grant that asks refuses there.
-type ServerNodeChecker interface {
+// EnrollmentNodeChecker answers the enrollment credential's node grants
+// (pkg/api/v1 enrollment.go): may this node be one of the cell's servers
+// (Cluster.NodeMayBeServer), and is it one of the cell's own gateways or
+// workers (Cluster.NodeIsWorkerOrGateway)? Only a node that holds the Raft
+// view implements it: a worker or gateway (Agent) cannot tell, and the
+// grants refuse there.
+type EnrollmentNodeChecker interface {
 	NodeMayBeServer(nodeID string) bool
+	NodeIsWorkerOrGateway(nodeID string) bool
 }
 
 // NodeMayBeServer reports whether nodeID is, or may be, a server of this
@@ -72,18 +75,15 @@ type ServerNodeChecker interface {
 // cell's other nodes (its own gateways and workers) and never on these:
 // deleting a server takes it out of Raft.
 //
-// A node it has no record of at all is not a server: the node routes then
-// answer as they do for anyone (an unknown node is a 404, and a delete of
-// one writes nothing, deleteNodeLocal).
+// A node it has no record of at all is not a server: the node reads then
+// answer as they do for anyone (an unknown node is a 404). The node writes
+// ask NodeIsWorkerOrGateway as well.
 func (c *Cluster) NodeMayBeServer(nodeID string) bool {
 	nodeID = strings.TrimSpace(nodeID)
 	if c == nil || c.fsm == nil || c.raft == nil || c.raft.raft == nil || nodeID == "" || nodeID == c.nodeID {
 		return true
 	}
 	future := c.raft.raft.GetConfiguration()
-	if future.Error() != nil {
-		return true
-	}
 	for _, srv := range future.Configuration().Servers {
 		if string(srv.ID) == nodeID {
 			return true
@@ -95,7 +95,33 @@ func (c *Cluster) NodeMayBeServer(nodeID string) bool {
 	if m, ok := c.LookupMember(nodeID); ok && roleNamesServer(m.Role) {
 		return true
 	}
-	return false
+	// The raft in go.mod never fails this read. One that did would have
+	// listed no server above, so the answer is then "may be a server".
+	return future.Error() != nil
+}
+
+// NodeIsWorkerOrGateway reports whether nodeID is a node this cell knows
+// as one of its own gateways or workers, and not as a server: admitted or
+// listed in the rollout with that role, a gossip member with it (alive or
+// not), or the owner of placements. The enrollment credential's writes to
+// a node (cordon, evacuate, gone, delete, upgrade-prepare) need it, so
+// they write nothing for an ID the cell never knew: a made-up one, or the
+// ID of a server that has not joined yet. A drain mark alone does not
+// count: a cordon is what writes one.
+func (c *Cluster) NodeIsWorkerOrGateway(nodeID string) bool {
+	nodeID = strings.TrimSpace(nodeID)
+	if c.NodeMayBeServer(nodeID) {
+		return false
+	}
+	if role, ok := c.recordedNode(nodeID); ok && roleNamesDataPlane(role) {
+		return true
+	}
+	if c.gossip != nil {
+		if m, ok := c.gossip.memberlistMember(nodeID); ok && roleNamesDataPlane(m.Role) {
+			return true
+		}
+	}
+	return c.fsm.ownedCount(nodeID) > 0
 }
 
 // roleNamesServer reports whether a node role (admitted, listed in the
@@ -113,16 +139,39 @@ func roleNamesServer(role string) bool {
 	return false
 }
 
+// roleNamesDataPlane reports whether a node role names a gateway or a
+// worker, alone or in a list. NodeIsWorkerOrGateway asks it only once
+// NodeMayBeServer has said no.
+func roleNamesDataPlane(role string) bool {
+	for raw := range strings.SplitSeq(role, ",") {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case config.NodeRoleWorker, config.NodeRoleIngress:
+			return true
+		}
+	}
+	return false
+}
+
 // enrollmentTokenFSMOpsVersion: opPutAPIToken takes a token with role
 // enrollment. No new op: an older build's apply refuses the role
 // (TokenRecord.Validate) while newer replicas store it.
 const enrollmentTokenFSMOpsVersion = 30
 
-// enrollmentTokenWriteAllowed is the leader's gate for an API token with
-// role enrollment: every Raft server must accept the role before one is
+// enrollmentTokenWriteAllowed is the gate for an API token with role
+// enrollment: every Raft server must accept the role before one is
 // written. A build before enrollmentTokenFSMOpsVersion refuses the record in
 // its apply (TokenRecord.Validate), so the replicas would part ways. A
 // revoke, and a token of any other role, need no more than the token op.
+//
+// Every server runs it, a follower before it forwards: the servers are
+// upgraded one at a time with the leader last, and an older leader has no
+// such check. It would propose the record, its own build and every other
+// older one would refuse it, and the new ones would store it. Any server
+// can answer: it reads the Raft configuration and the gossiped versions.
+// No other path reaches an older leader. Its own service refuses the role,
+// a worker or gateway may not send a token write (IsTokenWritePeer), and a
+// newer follower forwards only once every server, that leader included,
+// accepts the role.
 func (c *Cluster) enrollmentTokenWriteAllowed(req APITokenWriteRequest) error {
 	if req.Delete || req.Token.Role != controlplane.RoleEnrollment {
 		return nil

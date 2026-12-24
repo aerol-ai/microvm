@@ -17,10 +17,16 @@ import (
 // and a grant never opens a route to another caller.
 func TestRouterEnrollmentGrant(t *testing.T) {
 	enroll := tokenOn(controlplane.FleetTeam, controlplane.RoleEnrollment)
-	onlyWorkers := func(r *http.Request, a controlplane.Access) bool {
-		return a.Enrollment() && r.URL.Query().Get("role") == "worker"
+	onlyWorkers := func(r *http.Request, a controlplane.Access) EnrollmentVerdict {
+		switch r.URL.Query().Get("role") {
+		case "worker":
+			return EnrollIf(a.Enrollment())
+		case "unknown":
+			return EnrollmentNotFound
+		}
+		return EnrollmentRefused
 	}
-	grantAll := func(*http.Request, controlplane.Access) bool { return true }
+	grantAll := func(*http.Request, controlplane.Access) EnrollmentVerdict { return EnrollmentAllowed }
 	for _, tc := range []struct {
 		name   string
 		access controlplane.Access
@@ -31,6 +37,7 @@ func TestRouterEnrollmentGrant(t *testing.T) {
 	}{
 		{"enrollment, granted", enroll, controlplane.PermFleetAdmin, onlyWorkers, "/x?role=worker", http.StatusNoContent},
 		{"enrollment, grant says no", enroll, controlplane.PermFleetAdmin, onlyWorkers, "/x?role=server", http.StatusForbidden},
+		{"enrollment, not in its reach", enroll, controlplane.PermFleetAdmin, onlyWorkers, "/x?role=unknown", http.StatusNotFound},
 		{"enrollment, no grant", enroll, controlplane.PermFleetAdmin, nil, "/x?role=worker", http.StatusForbidden},
 		{"enrollment, no grant, authenticated only", enroll, controlplane.PermAuthenticated, nil, "/x", http.StatusForbidden},
 		{"enrollment, granted, authenticated only", enroll, controlplane.PermAuthenticated, grantAll, "/x", http.StatusNoContent},
@@ -38,6 +45,8 @@ func TestRouterEnrollmentGrant(t *testing.T) {
 		{"viewer, open grant", tokenOn(controlplane.FleetTeam, controlplane.RoleViewer), controlplane.PermFleetAdmin, grantAll, "/x", http.StatusForbidden},
 		{"worker node, open grant", controlplane.NodeAccess("w1", controlplane.NodeRoleWorker), controlplane.PermFleetAdmin, grantAll, "/x", http.StatusForbidden},
 		{"admin, grant says no", tokenOn(controlplane.FleetTeam, controlplane.RoleAdmin), controlplane.PermFleetAdmin, onlyWorkers, "/x?role=server", http.StatusNoContent},
+		{"admin, grant says not found", tokenOn(controlplane.FleetTeam, controlplane.RoleAdmin), controlplane.PermFleetAdmin, onlyWorkers, "/x?role=unknown", http.StatusNoContent},
+		{"viewer, grant says not found", tokenOn(controlplane.FleetTeam, controlplane.RoleViewer), controlplane.PermFleetAdmin, onlyWorkers, "/x?role=unknown", http.StatusForbidden},
 		{"operator, no grant", controlplane.OperatorAccess(), controlplane.PermFleetAdmin, nil, "/x", http.StatusNoContent},
 	} {
 		var c reached
@@ -80,5 +89,23 @@ func TestRouterEnrollmentGrant(t *testing.T) {
 	}
 	if rh, _ := RouteOf(Router{}.Route(controlplane.PermFleetAdmin, http.NotFoundHandler())); rh.EnrollmentGrant() != nil {
 		t.Fatal("a plain route grants the enrollment credential")
+	}
+	// A not-found verdict is a refusal like the 403: the audit seam records
+	// it as not allowed, and the handler never runs.
+	var calls []RouteCall
+	var c reached
+	audited := Router{Authenticate: as(enroll), Enrollment: onlyWorkers, Audit: func(w http.ResponseWriter, r *http.Request, call RouteCall, next http.Handler) {
+		calls = append(calls, call)
+		if next != nil {
+			next.ServeHTTP(w, r)
+		}
+	}}.Route(controlplane.PermFleetAdmin, c.handler())
+	rec := httptest.NewRecorder()
+	audited.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/x?role=unknown", nil))
+	if rec.Code != http.StatusNotFound || c.n != 0 || len(calls) != 1 || calls[0].Allowed {
+		t.Fatalf("not found: %d, reached %d, audited %+v", rec.Code, c.n, calls)
+	}
+	if EnrollIf(true) != EnrollmentAllowed || EnrollIf(false) != EnrollmentRefused {
+		t.Fatal("EnrollIf")
 	}
 }

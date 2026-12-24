@@ -149,14 +149,39 @@ type Router struct {
 	Enrollment EnrollmentGrant
 }
 
-// EnrollmentGrant reports whether the enrollment credential
+// EnrollmentGrant decides whether the enrollment credential
 // (controlplane.RoleEnrollment) may make this request. That credential
 // holds no permission of its own, so a route it may call says so here, by
 // request where it matters (a worker join token but not a server one, a
 // data-plane node but not a server). It is asked only for that credential,
 // never for any other caller. A grant may read the request body if it
 // leaves an equal body in place for the handler.
-type EnrollmentGrant func(r *http.Request, a controlplane.Access) bool
+type EnrollmentGrant func(r *http.Request, a controlplane.Access) EnrollmentVerdict
+
+// EnrollmentVerdict is an EnrollmentGrant's answer.
+type EnrollmentVerdict uint8
+
+const (
+	// EnrollmentRefused refuses the request with the route table's 403.
+	// It is the zero value.
+	EnrollmentRefused EnrollmentVerdict = iota
+	// EnrollmentAllowed lets the request through to the handler.
+	EnrollmentAllowed
+	// EnrollmentNotFound refuses the request with a 404: it names an
+	// object outside the credential's reach that the caller is not told
+	// more about, such as a node the cell does not know as one of its
+	// gateways or workers. The remote operator reads a 404 on a node as
+	// "not there" and goes on, where a 403 would keep it retrying.
+	EnrollmentNotFound
+)
+
+// EnrollIf is the verdict for a yes-or-no grant: allowed or refused.
+func EnrollIf(ok bool) EnrollmentVerdict {
+	if ok {
+		return EnrollmentAllowed
+	}
+	return EnrollmentRefused
+}
 
 // Route returns next behind authenticate → authorize(perm) → audit seam.
 func (rt Router) Route(perm controlplane.Permission, next http.Handler) http.Handler {
@@ -233,15 +258,22 @@ func authorize(classify func(*http.Request) controlplane.Permission, grant NodeG
 		}
 		access, ok := controlplane.AccessFromContext(r.Context())
 		call := RouteCall{Permission: perm, Access: access, HasAccess: ok}
+		verdict := EnrollmentRefused
 		if ok {
-			call.Allowed = access.Can(perm) ||
-				(grant != nil && access.NodeLimited() && grant(r, access)) ||
-				(enroll != nil && access.Enrollment() && enroll(r, access))
+			call.Allowed = access.Can(perm) || (grant != nil && access.NodeLimited() && grant(r, access))
+			if !call.Allowed && enroll != nil && access.Enrollment() {
+				verdict = enroll(r, access)
+				call.Allowed = verdict == EnrollmentAllowed
+			}
 		} else {
 			call.Allowed = teamVerb(perm)
 		}
 		if !call.Allowed {
-			deny(w, r, Denial{Permission: perm, Access: access})
+			if verdict == EnrollmentNotFound {
+				WriteError(w, http.StatusNotFound, "not found")
+			} else {
+				deny(w, r, Denial{Permission: perm, Access: access})
+			}
 			if audit != nil {
 				audit(w, r, call, nil)
 			}
