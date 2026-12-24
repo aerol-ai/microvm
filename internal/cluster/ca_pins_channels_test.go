@@ -44,10 +44,11 @@ func call(client *http.Client, url string) error {
 	return resp.Body.Close()
 }
 
-// startPinsTestRaft is a node's Raft stream layer, echoing what it reads.
+// startPinsTestRaft is a node's Raft stream layer, echoing what it reads:
+// tracked for the pins and with the Raft peer rule, as setupRaft builds it.
 func startPinsTestRaft(t *testing.T, ct *ClusterTLS) *tlsStreamLayer {
 	t.Helper()
-	layer, err := newTLSStreamLayerFor(ct, "127.0.0.1:0", nil, ct.serverConfig(), ct.clientConfig())
+	layer, err := newRaftStreamLayer(ct, "127.0.0.1:0", nil, ct.serverConfig(), ct.clientConfig(), newRaftPeerPolicy(false, nil, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,6 +161,19 @@ func TestCAPinsEveryChannel(t *testing.T) {
 		// ...and by the dialer.
 		if _, err := layer.Dial(raft.ServerAddress(startPinsTestRaft(t, dpSrv).listener.Addr().String()), 5*time.Second); !errors.Is(err, ErrCAPinRefused) {
 			t.Fatalf("dial to a data-plane server = %v", err)
+		}
+		// A gateway the pins allow is still no Raft peer: the Raft rule
+		// refuses it after the pins check, on both ends (raft_peer.go).
+		c, err = startPinsTestRaft(t, gw).Dial(addr, 5*time.Second)
+		if err == nil {
+			_, err = roundTrip(t, c, "append", 6)
+			_ = c.Close()
+		}
+		if err == nil {
+			t.Fatal("a gateway got a Raft stream")
+		}
+		if _, err := layer.Dial(raft.ServerAddress(startPinsTestRaft(t, gw).listener.Addr().String()), 5*time.Second); !errors.Is(err, ErrRaftPeerNotServer) {
+			t.Fatalf("dial to a gateway = %v", err)
 		}
 	})
 

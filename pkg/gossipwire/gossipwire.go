@@ -82,6 +82,13 @@ type NodeMeta struct {
 	// which only fails over sooner. Omitted while false, so a running
 	// node's meta is byte for byte what it was.
 	Restarting bool `json:"rs,omitempty"`
+	// LinkServer says this server serves the BYOC link (SB_CLUSTER_LINK_LISTEN):
+	// the cell is a remote one. A server without it cannot hear the data
+	// plane, so on a remote cell it holds every death it cannot hear and
+	// peers raise a condition (aerolvm_cluster_link_servers_missing). It
+	// rides the same two copies as rs; omitted while false, so a flat
+	// node's meta is byte for byte what it was.
+	LinkServer bool `json:"lk,omitempty"`
 }
 
 // cutDowns are the smaller copies Fit tries, in order. A truncated record
@@ -94,8 +101,8 @@ type NodeMeta struct {
 // access.
 func cutDowns(m NodeMeta) []NodeMeta {
 	return []NodeMeta{
-		{NodeID: m.NodeID, APIURL: m.APIURL, DataPlaneHost: m.DataPlaneHost, RaftAddr: m.RaftAddr, InternalURL: m.InternalURL, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion, PATScope: m.PATScope, BuildVersion: m.BuildVersion, Arch: m.Arch, Restarting: m.Restarting},
-		{NodeID: m.NodeID, APIURL: m.APIURL, DataPlaneHost: m.DataPlaneHost, RaftAddr: m.RaftAddr, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion, PATScope: m.PATScope, BuildVersion: m.BuildVersion, Arch: m.Arch, Restarting: m.Restarting},
+		{NodeID: m.NodeID, APIURL: m.APIURL, DataPlaneHost: m.DataPlaneHost, RaftAddr: m.RaftAddr, InternalURL: m.InternalURL, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion, PATScope: m.PATScope, BuildVersion: m.BuildVersion, Arch: m.Arch, Restarting: m.Restarting, LinkServer: m.LinkServer},
+		{NodeID: m.NodeID, APIURL: m.APIURL, DataPlaneHost: m.DataPlaneHost, RaftAddr: m.RaftAddr, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion, PATScope: m.PATScope, BuildVersion: m.BuildVersion, Arch: m.Arch, Restarting: m.Restarting, LinkServer: m.LinkServer},
 		{NodeID: m.NodeID, APIURL: m.APIURL, RaftAddr: m.RaftAddr, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion},
 		{NodeID: m.NodeID, RaftAddr: m.RaftAddr, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion},
 		{NodeID: m.NodeID, RaftAddr: m.RaftAddr, FSMOpsVersion: m.FSMOpsVersion},
@@ -105,7 +112,7 @@ func cutDowns(m NodeMeta) []NodeMeta {
 
 // Encode is the record as peers get it whole.
 func Encode(m NodeMeta) []byte {
-	// Only strings, an int and a bool: Marshal cannot fail.
+	// Only strings, an int and bools: Marshal cannot fail.
 	b, _ := json.Marshal(m)
 	return b
 }

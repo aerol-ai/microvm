@@ -116,6 +116,8 @@ type Cluster struct {
 	// Close can stop its loop. See dead_owner.go for the reconciler logic.
 	deadOwners        *deadOwnerTracker
 	deadOwnerLoopStop context.CancelFunc
+	// brake is the leader's mass-death brake (brake.go); nil holds nothing.
+	brake *massDeathBrake
 	// orphanRetryLoopStop ends startOrphanRetryLoop.
 	orphanRetryLoopStop context.CancelFunc
 	// orphanRetry is the leader's place in the orphaned-recovery backlog
@@ -310,13 +312,14 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter) (*
 	}
 
 	rn, err := setupRaft(raftSetupConfig{
-		NodeID:           nodeID,
-		BindAddr:         cfg.RaftBindAddr,
-		AdvertiseAddr:    cfg.RaftAdvertiseAddr,
-		DataDir:          cfg.RaftDataDir,
-		WALDir:           cfg.RaftWALDir,
-		BootstrapCluster: cfg.ClusterBootstrap,
-		TLS:              clusterTLS,
+		NodeID:            nodeID,
+		BindAddr:          cfg.RaftBindAddr,
+		AdvertiseAddr:     cfg.RaftAdvertiseAddr,
+		DataDir:           cfg.RaftDataDir,
+		WALDir:            cfg.RaftWALDir,
+		BootstrapCluster:  cfg.ClusterBootstrap,
+		TLS:               clusterTLS,
+		RequireServerRole: cfg.ClusterRaftRequireRole,
 	}, fsm, logger)
 	if err != nil {
 		return nil, fmt.Errorf("cluster.New: raft: %w", err)
@@ -338,6 +341,7 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter) (*
 		patToken:      cfg.ClusterPeerPAT(),
 		commitTimeout: commitTimeout,
 		deadOwners:    newDeadOwnerTracker(),
+		brake:         newMassDeathBrake(cfg),
 		tls:           clusterTLS,
 		denyHits:      &denyHitRecorder{logger: logger},
 	}
@@ -1825,6 +1829,12 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 		// leader's rollout code, after its upgrade gate and the transition
 		// tables; a raw forward could move a rollout past both.
 		return errRolloutOpNotForwardable
+	}
+	if isBrakeOp(cmd.Op) {
+		// Only the leader's brake code writes the brake, and a release only
+		// after the admin route's checks (brake.go); a raw forward could
+		// free it with no reason, or as a node.
+		return errBrakeOpNotForwardable
 	}
 	// What no peer may forward is refused above; what only a server may
 	// propose is refused here, by the sender's admitted role.

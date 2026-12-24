@@ -532,7 +532,12 @@ func (l *pinnedListener) Accept() (net.Conn, error) {
 // dial is tls.DialWithDialer to a cluster peer.
 func (t *ClusterTLS) dial(dialer *net.Dialer, network, addr string, cfg *tls.Config) (net.Conn, error) {
 	if !t.pinned() {
-		return tls.DialWithDialer(dialer, network, addr, cfg)
+		conn, err := tls.DialWithDialer(dialer, network, addr, cfg)
+		if err != nil {
+			// A nil *tls.Conn in a net.Conn is not a nil net.Conn.
+			return nil, err
+		}
+		return conn, nil
 	}
 	ctx := context.Background()
 	if dialer.Timeout != 0 {

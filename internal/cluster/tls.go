@@ -56,10 +56,20 @@ func AuthenticatedPeerNodeID(r *http.Request) (string, error) {
 // IsLivePeer reports whether nodeID is present and alive in the caller's
 // current gossip view. It deliberately uses the local view: authenticating a
 // forwarded request must not recurse through another cluster HTTP request.
+// On a remote cell's server, a node behind the link is alive when the
+// dead-owner loop's verdict says so (Cluster.livePeer): the worker's lease
+// reads pass this check, so the check and the loop give one answer.
 func IsLivePeer(c Client, nodeID string) bool {
 	nodeID = strings.TrimSpace(nodeID)
 	if c == nil || nodeID == "" {
 		return false
+	}
+	if judge, ok := c.(interface {
+		livePeer(string) (bool, bool)
+	}); ok {
+		if alive, judged := judge.livePeer(nodeID); judged {
+			return alive
+		}
 	}
 	if lookup, ok := c.(interface {
 		LookupMember(string) (Member, bool)
@@ -133,18 +143,24 @@ type ClusterTLS struct {
 // SelfRole is the role this node's own certificate names
 // (ExtractPeerRole), "" when it names none or cannot be read.
 func (t *ClusterTLS) SelfRole() string {
+	return ExtractPeerRole(t.selfLeaf())
+}
+
+// selfLeaf is this node's own certificate as the next handshake shows it;
+// nil when it cannot be read.
+func (t *ClusterTLS) selfLeaf() *x509.Certificate {
 	if t == nil {
-		return ""
+		return nil
 	}
 	cert, err := t.certificateForHandshake()
 	if err != nil {
-		return ""
+		return nil
 	}
 	leaf, err := leafCertificate(cert)
 	if err != nil {
-		return ""
+		return nil
 	}
-	return ExtractPeerRole(leaf)
+	return leaf
 }
 
 // NodeID returns the node-bound identity extracted from the local node cert.

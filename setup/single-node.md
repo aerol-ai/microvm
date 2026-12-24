@@ -188,7 +188,7 @@ languages.
 | View daemon logs | `journalctl -u sandboxd -f` |
 | View Caddy logs | `journalctl -u caddy -f` |
 | Restart daemon | `sudo systemctl restart sandboxd` |
-| Restart Caddy | `sudo systemctl restart caddy` |
+| Restart Caddy | `sudo systemctl restart caddy` (sandboxd puts its routes back on its own: within a minute, or within 5 minutes in IP mode) |
 | Re-read PAT | `grep SB_PAT_TOKEN /etc/sandboxd/sandboxd.env` |
 | Re-read Cloudflare token | `cat /etc/default/caddy` |
 | Upgrade | Re-run the installer with no flags; see [Upgrading](#upgrading). State and certs are preserved. |

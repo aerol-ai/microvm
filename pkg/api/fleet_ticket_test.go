@@ -79,7 +79,7 @@ func ticketProbe(s *Server) (http.Handler, func() []probeCall) {
 	for pattern := range fleetTicketRoutes {
 		mux.Handle(pattern, s.route(controlplane.PermFleetAdmin, probe))
 	}
-	for _, pattern := range []string{"DELETE /v1/cluster/nodes/{id}", "DELETE /v1/cluster/join-tokens/{id}"} {
+	for _, pattern := range []string{"DELETE /v1/cluster/orphans/{id}", "DELETE /v1/cluster/join-tokens/{id}"} {
 		mux.Handle(pattern, s.route(controlplane.PermFleetAdmin, probe))
 	}
 	return mux, func() []probeCall {
@@ -158,9 +158,12 @@ func hasTicketLink(s *Server) bool {
 // gets the caller and the exact body.
 func TestFleetTicketTaken(t *testing.T) {
 	current, next := ticketKey(1), ticketKey(2)
-	s := NewServer(discardLogger(), nil, nil, nil, remoteCellConfig(current, next), "pat-token", nil)
-	h, calls := ticketProbe(s)
+	// The leader of a cell of two servers: the server-node routes take a
+	// ticket for a server only (server_node.go).
+	cell := newTestCell(remoteCellConfig(current, next), "s-1", "s-1", "s-2")
+	h, calls := cell.handlers["s-1"], cell.ran["s-1"]
 	targets := map[string]struct{ target, body string }{
+		"POST /v1/cluster/brake/release":              {"/v1/cluster/brake/release", `{"reason":"the cell lost its link; every worker is back"}`},
 		"POST /v1/cluster/nodes/{id}/cordon":          {"/v1/cluster/nodes/w-1/cordon", ""},
 		"POST /v1/cluster/nodes/{id}/drain":           {"/v1/cluster/nodes/w-1/drain", ""},
 		"POST /v1/cluster/nodes/{id}/evacuate":        {"/v1/cluster/nodes/w-1/evacuate?dry_run=true", ""},
@@ -173,6 +176,9 @@ func TestFleetTicketTaken(t *testing.T) {
 		"POST /v1/cluster/upgrade/stop":               {"/v1/cluster/upgrade/stop", ""},
 		"POST /v1/cluster/leader/transfer":            {"/v1/cluster/leader/transfer", `{"to":"s-2"}`},
 		"POST /v1/cluster/join-tokens":                {"/v1/cluster/join-tokens", `{"role":"server","ttl":"10m0s"}`},
+		"DELETE /v1/cluster/nodes/{id}":               {"/v1/cluster/nodes/s-2", ""},
+		"POST /v1/cluster/nodes/{id}/gone":            {"/v1/cluster/nodes/s-2/gone", ""},
+		"DELETE /v1/cluster/members/{id}":             {"/v1/cluster/members/s-2", ""},
 	}
 	file := bytes.Repeat([]byte("release bytes "), 100_000) // 1.4 MB: over the body cap, named by its path
 	sum := sha256.Sum256(file)
@@ -278,7 +284,7 @@ func TestFleetTicketRefusals(t *testing.T) {
 		{name: "a body that cannot be read", setBody: errBody{}, want: 400, reason: "body_unreadable"},
 		{name: "an upload whose ticket names other bytes", method: http.MethodPut, target: upload, body: string(file), signedBody: ptr("other bytes"), action: "rollout.upload-file", want: 403, reason: "wrong_body"},
 		{name: "an upload path that is not a hash", method: http.MethodPut, target: "/v1/cluster/upgrade/files/not-hex", body: string(file), action: "rollout.upload-file", want: 403, reason: "wrong_body"},
-		{name: "a route only the customer's admin may call", method: http.MethodDelete, target: "/v1/cluster/nodes/w-1", want: 403, reason: "wrong_route"},
+		{name: "a route only the customer's admin may call", method: http.MethodDelete, target: "/v1/cluster/orphans/sb-1", want: 403, reason: "wrong_route"},
 		{name: "another customer-admin route, for its own request", method: http.MethodDelete, target: "/v1/cluster/join-tokens/jt-1", want: 403, reason: "wrong_route"},
 		{name: "a ticket for another action on the join-token route", target: "/v1/cluster/join-tokens", body: `{"role":"server"}`, want: 403, reason: "wrong_action"},
 		{name: "over the link, from a gateway", peer: peerTLSRole("gw-1", controlplane.NodeRoleIngress), want: 401, reason: "not_direct"},
@@ -559,14 +565,17 @@ func TestAerolOnlyOnARemoteCell(t *testing.T) {
 		"eyJadmin":   oidcAccess(controlplane.FleetTeam, controlplane.RoleAdmin),
 		"eyJopnamed": opNamed,
 	}}
-	node := func(cfg config.Config) *Server {
+	node := func(cfg config.Config, svc *service.Service) *Server {
 		cfg.IdentityEnabled, cfg.MCPEnabled = true, true
-		return NewServer(discardLogger(), nil, nil, nil, cfg, "pat-token", nil,
+		return NewServer(discardLogger(), svc, nil, nil, cfg, "pat-token", nil,
 			WithCredentialAuthenticator(controlplane.PrincipalToken, identity.NewTokenAuthenticator(set, discardLogger())),
 			WithCredentialAuthenticator(controlplane.PrincipalOIDC, oidc))
 	}
-	cell := node(remoteCellConfig(key))
-	flat := node(config.Config{EnableCluster: true, NodeRole: config.NodeRoleServer})
+	// The cell's leader knows s-2 as a server and w-1 as not one: the
+	// server-node rows are the customer admin's for w-1
+	// (TestServerNodeRule covers a server).
+	cell := node(remoteCellConfig(key), leaderService(remoteCellConfig(key), "s-2"))
+	flat := node(config.Config{EnableCluster: true, NodeRole: config.NodeRoleServer}, nil)
 	type caller struct {
 		name     string
 		bearer   string
@@ -587,10 +596,16 @@ func TestAerolOnlyOnARemoteCell(t *testing.T) {
 		row, _ := routetable.Lookup(routetable.API, pattern)
 		method, path, _ := strings.Cut(pattern, " ")
 		target := strings.NewReplacer("{id}", "w-1", "{sha256}", strings.Repeat("ab", 32)).Replace(path)
+		// A ticket on a server-node row acts on a server only.
+		serverTarget := strings.NewReplacer("{id}", "s-2").Replace(path)
 		for _, srv := range []*Server{cell, flat} {
 			h, _ := ticketProbe(srv)
 			for _, c := range callers {
-				req := newTicketRequest(method, target, "")
+				to := target
+				if c.bearer == "" && row.AerolOnServerNode {
+					to = serverTarget
+				}
+				req := newTicketRequest(method, to, "")
 				bearer := c.bearer
 				if bearer == "" {
 					if srv == flat {
@@ -838,6 +853,13 @@ type cellCluster struct {
 	// since is each server's term start as leader; a server missing from
 	// it has not recorded one yet.
 	since map[string]time.Time
+	// servers is the leader's record of which nodes are the cell's
+	// servers (cluster.ServerNodeAtLeader); roleErr, when set, is its
+	// read failing.
+	servers map[string]bool
+	roleErr *error
+	// asked counts the reads, when set.
+	asked *int
 }
 
 func (c cellCluster) Leader() string { return *c.leader }
@@ -853,6 +875,19 @@ func (c cellCluster) LeaderTermStart() (time.Time, bool) {
 func (c cellCluster) LookupMember(id string) (cluster.Member, bool) {
 	m, ok := c.members[id]
 	return m, ok
+}
+
+func (c cellCluster) ServerNodeAtLeader(_ context.Context, id string) (bool, error) {
+	if c.asked != nil {
+		*c.asked++
+	}
+	if *c.leader != c.SelfNodeID() {
+		return false, cluster.ErrNotLeader
+	}
+	if c.roleErr != nil && *c.roleErr != nil {
+		return false, *c.roleErr
+	}
+	return c.servers[id], nil
 }
 
 func (c cellCluster) ForwardHTTP(target cluster.Endpoint, w http.ResponseWriter, r *http.Request) {
@@ -1034,10 +1069,10 @@ func TestServeAuditWithoutHook(t *testing.T) {
 }
 
 // testCell is a cell's servers in one process: who leads, each server's
-// term start as leader, the gossip index, and a forward served on the
-// target's handler as the cluster's node-pinned mTLS forward delivers it
-// (the sender's server certificate, the forward marker, Authorization and
-// the body as sent).
+// term start as leader, the gossip index, and a forward through the real
+// peer proxy (cluster.NewPeerForwarder), served on the target's handler as
+// its internal listener delivers it (from the sender's server certificate,
+// as a live peer).
 type testCell struct {
 	cfg      config.Config
 	leader   string
@@ -1047,6 +1082,13 @@ type testCell struct {
 	handlers map[string]http.Handler
 	ran      map[string]func() []probeCall
 	forwards []string
+	// roles and roleErr are the leader's records of which nodes are
+	// servers, and its read failing (cellCluster).
+	roles   map[string]bool
+	roleErr error
+	asked   int
+	// opts are each server's options (its authenticators).
+	opts []ServerOption
 }
 
 // newTestCell builds the cell's servers, each a leader since an hour ago
@@ -1055,10 +1097,12 @@ func newTestCell(cfg config.Config, leader string, ids ...string) *testCell {
 	c := &testCell{
 		cfg: cfg, leader: leader, since: map[string]time.Time{}, members: map[string]cluster.Member{},
 		servers: map[string]*Server{}, handlers: map[string]http.Handler{}, ran: map[string]func() []probeCall{},
+		roles: map[string]bool{},
 	}
 	for _, id := range ids {
 		c.members[id] = cluster.Member{NodeID: id, Alive: true, InternalURL: "https://" + id + ":7001"}
 		c.since[id] = time.Now().Add(-time.Hour)
+		c.roles[id] = true
 		c.start(id)
 	}
 	return c
@@ -1068,18 +1112,37 @@ func newTestCell(cfg config.Config, leader string, ids ...string) *testCell {
 // record, as after a restart.
 func (c *testCell) start(id string) {
 	svc := service.New(c.cfg, discardLogger(), nil, nil, nil, nil, nil, nil, nil)
-	svc.AttachCluster(cellCluster{Noop: cluster.NewNoop(id, "", ""), leader: &c.leader, members: c.members, forward: c.forward, since: c.since})
-	c.servers[id] = NewServer(discardLogger(), svc, nil, nil, c.cfg, "pat-token", nil)
+	svc.AttachCluster(cellCluster{Noop: cluster.NewNoop(id, "", ""), leader: &c.leader, members: c.members, forward: c.forward, since: c.since,
+		servers: c.roles, roleErr: &c.roleErr, asked: &c.asked})
+	c.servers[id] = NewServer(discardLogger(), svc, nil, nil, c.cfg, "pat-token", nil, c.opts...)
 	c.handlers[id], c.ran[id] = ticketProbe(c.servers[id])
 }
 
 func (c *testCell) forward(self string, target cluster.Endpoint, w http.ResponseWriter, r *http.Request) {
 	c.forwards = append(c.forwards, self+">"+target.NodeID)
-	fwd := r.Clone(r.Context())
-	fwd.TLS = peerTLSRole(self, controlplane.NodeRoleServer)
-	fwd.Header.Set(cluster.HeaderForwarded, "1")
-	fwd.RemoteAddr = "10.0.0.2:7001"
-	c.handlers[target.NodeID].ServeHTTP(w, fwd)
+	deliver := cellTransport{h: c.handlers[target.NodeID], self: self}
+	cluster.NewPeerForwarder(self, func(string) *http.Client { return &http.Client{Transport: deliver} })(target, w, r)
+}
+
+// cellTransport hands the peer proxy's request to the target's handler
+// in process, as the target's internal listener would.
+type cellTransport struct {
+	h    http.Handler
+	self string
+}
+
+func (t cellTransport) RoundTrip(out *http.Request) (*http.Response, error) {
+	in := out.Clone(cluster.ContextWithInternalPeer(out.Context(), t.self))
+	in.TLS = peerTLSRole(t.self, controlplane.NodeRoleServer)
+	in.RemoteAddr = "10.0.0.2:7001"
+	in.RequestURI = out.URL.RequestURI()
+	if in.Body == nil {
+		// A server always hands its handler a body.
+		in.Body = http.NoBody
+	}
+	rec := httptest.NewRecorder()
+	t.h.ServeHTTP(rec, in)
+	return rec.Result(), nil
 }
 
 // leaderSinceLongAgo puts s's term start an hour back, for a test about
@@ -1265,7 +1328,9 @@ func TestAerolOnlyRuleIsExactlyTheLinkListener(t *testing.T) {
 		{"link listener and a ticket key", remoteCellConfig(key), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := opNode(set, tc.cfg, nil)
+			// Every server here would know s-2 as a server; only the link
+			// listener asks.
+			s := opNode(set, tc.cfg, leaderService(tc.cfg, "s-2"))
 			if s.remoteCell != tc.managed || tc.cfg.RemoteCell() != tc.managed || s.remoteCell != (tc.cfg.ClusterLinkListenAddr != "") {
 				t.Fatalf("remoteCell %v, config %v, want %v", s.remoteCell, tc.cfg.RemoteCell(), tc.managed)
 			}
@@ -1273,14 +1338,16 @@ func TestAerolOnlyRuleIsExactlyTheLinkListener(t *testing.T) {
 			for pattern := range fleetTicketRoutes {
 				row, _ := routetable.Lookup(routetable.API, pattern)
 				method, path, _ := strings.Cut(pattern, " ")
-				req := newTicketRequest(method, strings.NewReplacer("{id}", "w-1", "{sha256}", strings.Repeat("ab", 32)).Replace(path), "")
-				req.Header.Set("Authorization", "Bearer "+ordinary)
-				want := http.StatusAccepted
-				if tc.managed && row.AerolOnRemoteCell {
-					want = http.StatusForbidden
-				}
-				if rec := serveReq(h, req); rec.Code != want {
-					t.Errorf("%s: the customer's admin token got %d, want %d", pattern, rec.Code, want)
+				for _, id := range []string{"w-1", "s-2"} {
+					req := newTicketRequest(method, strings.NewReplacer("{id}", id, "{sha256}", strings.Repeat("ab", 32)).Replace(path), "")
+					req.Header.Set("Authorization", "Bearer "+ordinary)
+					want := http.StatusAccepted
+					if tc.managed && (row.AerolOnRemoteCell || row.AerolOnServerNode && id == "s-2") {
+						want = http.StatusForbidden
+					}
+					if rec := serveReq(h, req); rec.Code != want {
+						t.Errorf("%s on %s: the customer's admin token got %d, want %d", pattern, id, rec.Code, want)
+					}
 				}
 			}
 		})

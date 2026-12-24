@@ -264,3 +264,24 @@ func TestCapacityReportsOwnershipLeaseFile(t *testing.T) {
 		}
 	}
 }
+
+// The capacity heartbeat carries this node's ownership lease, so a remote
+// cell's leader never moves its sandboxes before the lease runs out, even
+// with a shorter SB_DEAD_OWNER_GRACE on the servers (#1960 P2-2). Outside
+// cluster mode there is no lease to send.
+func TestCapacityReportsOwnershipLease(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	for _, tc := range []struct {
+		cfg  config.Config
+		want int64
+	}{
+		{cfg: config.Config{ClusterDeadOwnerGrace: 2 * time.Minute}, want: 0},
+		{cfg: config.Config{EnableCluster: true, ClusterDeadOwnerGrace: 2 * time.Minute}, want: 60_000},
+		{cfg: config.Config{EnableCluster: true}, want: 15_000},
+	} {
+		svc := New(tc.cfg, logger, nil, nil, nil, nil, nil, nil, nil)
+		if got := svc.Capacity().OwnershipLeaseMS; got != tc.want {
+			t.Fatalf("grace %s, cluster %v: OwnershipLeaseMS = %d, want %d", tc.cfg.ClusterDeadOwnerGrace, tc.cfg.EnableCluster, got, tc.want)
+		}
+	}
+}

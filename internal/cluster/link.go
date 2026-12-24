@@ -790,6 +790,9 @@ type LinkServerConfig struct {
 	// in the sync answer (LinkInfo.Lanes). 0 means DefaultLinkLanes; 1
 	// is one session per gateway, as before lanes.
 	Lanes int
+	// OnLink runs when a gateway opens a session, after it is registered
+	// and before any of its streams is served.
+	OnLink func(gatewayID string, lane int)
 	// OnUnlink runs when a gateway's last session ends and no newer
 	// session replaced it: its cached clients and reports go with it.
 	OnUnlink func(gatewayID string)
@@ -1006,6 +1009,9 @@ func (s *LinkServer) accept(raw net.Conn) {
 	}
 	sess := &linkSession{peerID: peerID, lane: lane, mux: mux, started: time.Now(), leaf: leaf}
 	s.reg.put(sess)
+	if s.cfg.OnLink != nil {
+		s.cfg.OnLink(peerID, lane)
+	}
 	if s.cfg.Logger != nil {
 		s.cfg.Logger.Info("cluster link: gateway linked", "peer", peerID, "lane", lane, "remote", raw.RemoteAddr().String())
 	}
@@ -1664,27 +1670,19 @@ func (c *LinkClient) Info() LinkInfo { return c.infos.view() }
 func (c *LinkClient) syncLoop(ctx context.Context, sess *linkSession) {
 	t := time.NewTicker(linkSyncEvery)
 	defer t.Stop()
-	// held is the report hash the node's last answer says it holds;
-	// fullAt is when the last full report went (linkReportToSend).
-	var held string
-	var fullAt time.Time
+	// sender picks each report's form from the node's last answer: the
+	// hash only, the changes, or the full list (linkReportSender).
+	var sender linkReportSender
 	for {
 		var report LinkReport
 		if c.cfg.Report != nil {
 			report = c.cfg.Report()
 		}
 		now := time.Now()
-		send := linkReportToSend(report, held, now.Sub(fullAt))
+		send := sender.next(report, now)
 		info, err := linkSyncOnce(ctx, sess, send)
-		held = ""
+		sender.answered(info, err, send, report.Members, now)
 		if err == nil {
-			held = info.ReportHash
-			if send.Same {
-				linkReportsSent.Add("same", 1)
-			} else {
-				fullAt = now
-				linkReportsSent.Add("full", 1)
-			}
 			c.infos.put(info, time.Now())
 			c.noteUnlinked()
 			// The answer may name a node no loop can cover yet.
