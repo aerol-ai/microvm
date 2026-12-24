@@ -28,6 +28,32 @@ tests:
       - eval_time: 1m30s
         alertname: SandboxdKeyRevoked
         exp_alerts: []
+      # Revoked for exactly 1 minute: fires now. This pins `for: 1m`; a
+      # longer `for:` is still pending here and fails this case.
+      - eval_time: 2m
+        alertname: SandboxdKeyRevoked
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              job: sandboxd
+              instance: "10.0.0.3:21212"
+            exp_annotations:
+              summary: "sandboxd stopped: the customer's key store revoked the server key"
+              description: "10.0.0.3:21212 saw the key revoked on SB_SECRET_PROVIDER_REVOKE_AFTER consecutive re-checks. Sealed creates, starts, exec and SSH fail with 503 key_revoked; running sandboxes keep running. It resumes on its own within one re-check of the key being restored."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#key-revoked"
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              namespace: dp
+              aerolvm_cluster: dp
+              aerolvm_component: worker
+              pod: dp-worker-0
+              instance: "10.0.0.4:21212"
+            exp_annotations:
+              summary: "sandboxd stopped: the customer's key store revoked the server key"
+              description: "10.0.0.4:21212 saw the key revoked on SB_SECRET_PROVIDER_REVOKE_AFTER consecutive re-checks. Sealed creates, starts, exec and SSH fail with 503 key_revoked; running sandboxes keep running. It resumes on its own within one re-check of the key being restored."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#key-revoked"
       - eval_time: 3m
         alertname: SandboxdKeyRevoked
         exp_alerts:

@@ -260,8 +260,17 @@ As soon as the restored cell has a leader:
    is back.
    - On a VM: `sudo systemctl restart sandboxd`. Wait until it answers
      before the next worker.
-   - On Kubernetes: restart only the `agent` container, with
-     `kubectl -n <namespace> exec <pod> -c agent -- /bin/bash -c 'kill 1'`.
+   - On Kubernetes: restart only sandboxd in the `agent` container:
+
+     ```
+     kubectl -n <namespace> exec <pod> -c agent -- sh -c 'set -- $(pgrep -P 0 -x -f sandboxd); pgrep -a -P 0 -x -f sandboxd; [ $# = 1 ] || { echo "stop: $# processes match, not 1. Nothing was signalled."; exit 1; }; kill -TERM $1 && echo "sent SIGTERM to $1"'
+     ```
+
+     It signals only when exactly one process matches; otherwise it
+     prints `stop:` and sends nothing. Never type a process number such
+     as `kill 1`: in a pod with one process list, process 1 is the pod's
+     pause process, and a signal to it ends every sandbox on the worker
+     ([why](kubernetes.md#the-edge-stops-serving-tls-about-an-hour-after-a-refused-certificate)).
      Wait until the pod is ready again before the next worker. Never
      delete a worker pod: that ends every sandbox on it.
 

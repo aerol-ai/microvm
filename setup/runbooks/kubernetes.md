@@ -715,9 +715,14 @@ lost once they move again, except the time they were stuck.
 
 - A database error: see [AerolVMPodNotReady](#aerolvmpodnotready).
 - Still stuck with a healthy database: restart only the agent container.
-  Its sandboxes keep running, and it starts new counters:
-  `kubectl -n <namespace> exec <pod> -c agent -- /bin/bash -c 'kill 1'`.
-  Never delete the worker pod for this: that ends every sandbox on it.
+  Its sandboxes keep running, and it starts new counters. Use step 2 of
+  the [safe restart](#the-edge-stops-serving-tls-about-an-hour-after-a-refused-certificate),
+  which signals only sandboxd:
+  `kubectl -n <namespace> exec <pod> -c agent -- sh -c 'set -- $(pgrep -P 0 -x -f sandboxd); pgrep -a -P 0 -x -f sandboxd; [ $# = 1 ] || { echo "stop: $# processes match, not 1. Nothing was signalled."; exit 1; }; kill -TERM $1 && echo "sent SIGTERM to $1"'`.
+  Never type a process number such as `kill 1`: in a pod with one process
+  list, process 1 is the pod's pause process, and a signal to it ends
+  every sandbox. Never delete the worker pod for this: that ends every
+  sandbox on it.
 - You do not want usage per team: set `worker.usageMetrics.enabled=false`.
   The counters and this alert go away.
 
