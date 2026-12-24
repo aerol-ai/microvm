@@ -116,9 +116,10 @@ func (c *Client) StaticSandboxRoute(spec StaticRouteSpec) map[string]any {
 // logs each one at ERROR. The plugin caches per host with no shared lock,
 // caches "not found" too and sends it to the router itself.
 //
-// The stock source stays for a Caddy without the plugin: install.sh falls
-// back to Caddy's build service when the release Caddy cannot be fetched,
-// and that service cannot add a private plugin. IPv4 only there: the
+// The stock source stays for a Caddy without the plugin: install.sh takes a
+// Caddy from Caddy's build service with --allow-unpatched-caddy when the
+// release Caddy cannot be fetched, and that service cannot add a private
+// plugin. IPv4 only there: the
 // responder answers only A, so the AAAA query doubled the lookups for
 // nothing.
 func staticRouteSource(spec StaticRouteSpec) map[string]any {
