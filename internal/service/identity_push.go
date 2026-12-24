@@ -273,8 +273,13 @@ func (s *Service) pushIdentityToken(ctx context.Context, sb *models.Sandbox, row
 
 // signIdentityToken signs sb's token: here, until servers sign or on a
 // server; else by a server, which builds the claims from the sandbox's
-// placement and checks this node owns it (SignIdentityTokenFor).
+// placement and checks this node owns it (SignIdentityTokenFor). In a
+// remote cell a gateway signs it, whatever the server signing record says
+// (identity_gateways.go).
 func (s *Service) signIdentityToken(ctx context.Context, sb *models.Sandbox, row store.SandboxIdentity) (cloudidentity.Token, error) {
+	if s.remoteDataNode() {
+		return s.signIdentityTokenAtGateway(ctx, sb, row)
+	}
 	if agent, ok := s.Cluster().(signingFeedCluster); ok && s.currentSigningMode().on {
 		resp, err := agent.SignIdentityToken(ctx, cluster.IdentityTokenSignRequest{SandboxID: sb.ID, IncarnationID: sb.AuditIncarnationID})
 		switch {

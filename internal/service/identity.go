@@ -189,6 +189,11 @@ func (s *Service) EnsureIdentityKeysReady(ctx context.Context) error {
 	if !s.IdentityEnabled() {
 		return ErrIdentityDisabled
 	}
+	if s.identityKeysAtGateways() {
+		// A remote cell: the gateways keep the keys, and no other node
+		// makes one or signs with one (identity_gateways.go).
+		return ErrIdentityAtGateways
+	}
 	if s.identity.keysReady.Load() {
 		return nil
 	}
@@ -560,17 +565,26 @@ func (s *Service) CheckIdentityKeyRecords(keys []cloudidentity.KeyRecord) error 
 	return nil
 }
 
-// IdentityDiscovery is the OIDC discovery document.
+// IdentityDiscovery is the OIDC discovery document. In a remote cell
+// only a signer gateway, the issuer, serves it.
 func (s *Service) IdentityDiscovery() ([]byte, error) {
 	if !s.IdentityEnabled() {
 		return nil, ErrIdentityDisabled
+	}
+	if s.identityKeysAtGateways() && s.identitySignerGateway() == nil {
+		return nil, ErrIdentityAtGateways
 	}
 	return cloudidentity.Discovery(s.cfg.IdentityIssuerURL)
 }
 
 // IdentityJWKS is the public key set: the active key and every key rotated
-// out less than two hours ago (D1.3). It holds public keys only.
+// out less than two hours ago (D1.3). It holds public keys only. In a
+// remote cell a signer gateway serves it from the signer Secret, and no
+// other node serves one (identity_gateways.go).
 func (s *Service) IdentityJWKS(ctx context.Context) ([]byte, error) {
+	if s.IdentityEnabled() && s.identityKeysAtGateways() {
+		return s.gatewayIdentityJWKS()
+	}
 	signer, err := s.currentIdentityKeys(ctx)
 	if err != nil {
 		return nil, err
@@ -588,7 +602,12 @@ func (s *Service) IdentityJWKS(ctx context.Context) ([]byte, error) {
 // signs at once, as before. ifActive, when set, makes the call idempotent
 // under retries: it rotates only while that key is still the active one,
 // and otherwise answers with the current state.
+// In a remote cell it is a gateway's, by the same rules
+// (identity_gateways.go).
 func (s *Service) RotateIdentityKey(ctx context.Context, ifActive string) (*models.IdentityKeyRotation, error) {
+	if s.IdentityEnabled() && s.identityKeysAtGateways() {
+		return s.rotateIdentityKeyAtGateway(ctx, ifActive)
+	}
 	set, rotated, _, err := s.rotateIdentityKey(ctx, ifActive, false)
 	if err != nil {
 		return nil, err

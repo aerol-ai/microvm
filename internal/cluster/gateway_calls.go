@@ -12,10 +12,10 @@ import (
 
 // Calls a remote cell's nodes make to its gateways (plans/managed-sandbox-plane.md
 // Phase 4b). There the gateways, not the servers, hold the keys that sign
-// sandbox tokens (internal/gatewaysigner), so a worker asks a gateway to
-// sign for a sandbox it owns, and reads the gateways' signed key entries
-// from them as well as from the cell: during a link cut the gateways are
-// the only source (condition 5).
+// sandbox tokens and cloud-identity tokens (internal/gatewaysigner), so a
+// worker asks a gateway to sign for a sandbox it owns, and reads the
+// gateways' signed key entries from them as well as from the cell: during
+// a link cut the gateways are the only source (condition 5).
 //
 // The calls go only to a peer whose certificate names the ingress role
 // (IngressClientForPeer), never to one that only says so in gossip, as the
@@ -114,5 +114,19 @@ func (a *Agent) FetchGatewayKeysFromGateways(ctx context.Context) (GatewayKeys, 
 func (a *Agent) SignSandboxTokenAtGateway(ctx context.Context, req SandboxTokenSignRequest) (SandboxTokenSignResponse, error) {
 	var out SandboxTokenSignResponse
 	err := a.doGatewayJSON(ctx, http.MethodPost, PublicInternalSandboxTokenSignPath, req, &out)
+	return out, err
+}
+
+// SignIdentityTokenAtGateway has a gateway sign a cloud-identity token for
+// a sandbox this node owns (Phase 4b part 5: in a remote cell the gateways
+// keep the identity keys). A 410 is a role taken off the allow list, as
+// from a server (SignIdentityToken).
+func (a *Agent) SignIdentityTokenAtGateway(ctx context.Context, req IdentityTokenSignRequest) (IdentityTokenSignResponse, error) {
+	var out IdentityTokenSignResponse
+	req.SandboxID = strings.TrimSpace(req.SandboxID)
+	err := a.doGatewayJSON(ctx, http.MethodPost, PublicInternalIdentityTokenSignPath, req, &out)
+	if isStatus(err, http.StatusGone) {
+		return out, fmt.Errorf("%w: %v", ErrIdentityRoleGone, err)
+	}
 	return out, err
 }

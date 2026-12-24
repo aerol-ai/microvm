@@ -42,9 +42,9 @@ import (
 // older tokens need to keep working.
 //
 // The server signing record (cluster fsm_server_signing.go) still exists
-// in a remote cell: it gates cloud identity, the SSH bridge key check and
-// confidential release, which move to the gateways with identity (Phase
-// 4b, part 5). For sandbox tokens it no longer counts there.
+// in a remote cell: it gates the SSH bridge key check, confidential
+// release and platform volumes (issue #2046). For sandbox tokens and cloud
+// identity (identity_gateways.go) it no longer counts there.
 
 var (
 	// ErrGatewaySigningOff is a sign call to a remote cell's node that has
@@ -122,8 +122,10 @@ func (s *Service) remoteDataNode() bool {
 // name in namespace, read and written through api (pkg/daemon, before
 // StartServerSigningUpkeep). The state is sealed with the data ring, and a
 // key on its way out lasts the longest token lifetime this node issues.
-// Nothing is read here: the first pass reads the Secret, and a bad Secret
-// shows in the phase, never as a failed boot.
+// On an issuer (SB_IDENTITY_ISSUER_URL) it keeps the cloud-identity keys
+// too, with the next key's lead SB_IDENTITY_KEY_LEAD
+// (identity_gateways.go). Nothing is read here: the first pass reads the
+// Secret, and a bad Secret shows in the phase, never as a failed boot.
 func (s *Service) UseGatewaySignerSecret(api gatewaysigner.SecretAPI, namespace, name string) error {
 	st, err := gatewaysigner.NewStore(api, namespace, name, s.dataRing())
 	if err != nil {
@@ -132,6 +134,11 @@ func (s *Service) UseGatewaySignerSecret(api gatewaysigner.SecretAPI, namespace,
 	g, err := gatewaysigner.NewSigner(st, s.sandboxTokenMaxTTL())
 	if err != nil {
 		return err
+	}
+	if s.IdentityEnabled() {
+		if err := g.EnableIdentity(s.identityKeyLead()); err != nil {
+			return err
+		}
 	}
 	s.SetGatewaySigner(g)
 	return nil

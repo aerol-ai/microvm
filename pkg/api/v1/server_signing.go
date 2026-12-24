@@ -61,8 +61,15 @@ func (h *handlers) clusterInternalIdentityTokenSign(w http.ResponseWriter, r *ht
 		return
 	}
 	peerID, leaf := internalPeer(r)
-	server := cluster.PeerRole(h.deps.Service.Cluster(), peerID, leaf) == cluster.JoinRoleServer
-	resp, err := h.deps.Service.SignIdentityTokenFor(r.Context(), peerID, server, req)
+	role := cluster.PeerRole(h.deps.Service.Cluster(), peerID, leaf)
+	var resp cluster.IdentityTokenSignResponse
+	var err error
+	if h.deps.Service.SignsSandboxTokensAtGateways() {
+		// A remote cell: a gateway signs, for a worker only.
+		resp, err = h.deps.Service.SignIdentityTokenAtGatewayFor(r.Context(), peerID, role, req)
+	} else {
+		resp, err = h.deps.Service.SignIdentityTokenFor(r.Context(), peerID, role == cluster.JoinRoleServer, req)
+	}
 	if err != nil {
 		apihttp.WriteError(w, signStatus(err), err.Error())
 		return
@@ -112,7 +119,7 @@ func (h *handlers) clusterInternalGuestRelease(w http.ResponseWriter, r *http.Re
 func signStatus(err error) int {
 	switch {
 	case errors.Is(err, service.ErrSignNotOwner), errors.Is(err, service.ErrGuestReleaseRefused), errors.Is(err, service.ErrSignConfidential),
-		errors.Is(err, service.ErrSignedAtGateways):
+		errors.Is(err, service.ErrSignedAtGateways), errors.Is(err, service.ErrIdentityAtGateways):
 		return http.StatusForbidden
 	case errors.Is(err, store.ErrNotFound), errors.Is(err, service.ErrIdentityNotOnSandbox), errors.Is(err, service.ErrIdentityDisabled),
 		errors.Is(err, service.ErrConfidentialReleaseOff):
