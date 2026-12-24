@@ -168,7 +168,7 @@ func setupRaft(cfg raftSetupConfig, fsm *placementFSM, logger *slog.Logger) (*ra
 		// mTLS path: build a TLS StreamLayer ourselves and hand it to
 		// NewNetworkTransport. raft.NewTCPTransport doesn't expose this seam,
 		// which is why we duplicate the binding logic.
-		stream, terr := newTLSStreamLayer(cfg.BindAddr, advertise, cfg.TLS.serverConfig(), cfg.TLS.clientConfig())
+		stream, terr := newTLSStreamLayerFor(cfg.TLS, cfg.BindAddr, advertise, cfg.TLS.serverConfig(), cfg.TLS.clientConfig())
 		if terr != nil {
 			_ = logStore.Close()
 			_ = stableStore.Close()

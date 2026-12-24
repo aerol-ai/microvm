@@ -968,7 +968,9 @@ func (s *LinkServer) Serve(ln net.Listener) {
 func (s *LinkServer) accept(raw net.Conn) {
 	_ = raw.SetDeadline(time.Now().Add(internalTLSHandshakeTimeout))
 	lane := 0
-	conn := tls.Server(raw, s.tlsConfig(&lane))
+	// Tracked by the role pins (ca_pins.go): a pins change that refuses
+	// the gateway closes the session.
+	conn := s.cfg.TLS.serverConn(raw, s.tlsConfig(&lane))
 	if err := conn.HandshakeContext(s.ctx); err != nil {
 		if errors.Is(err, errLinkAimMissed) {
 			linkSessionRefusals.Add("aimed_elsewhere", 1)
@@ -977,7 +979,7 @@ func (s *LinkServer) accept(raw net.Conn) {
 		} else {
 			linkSessionRefusals.Add("handshake", 1)
 		}
-		_ = raw.Close()
+		_ = conn.Close()
 		return
 	}
 	_ = raw.SetDeadline(time.Time{})
@@ -1566,7 +1568,15 @@ func (c *LinkClient) dial(ctx context.Context, endpoint string, target linkTarge
 		if target.lane > 0 {
 			tlsCfg.NextProtos = append(tlsCfg.NextProtos, linkLaneALPN(target.lane))
 		}
+		// The base check first: with role pins, clientConfig's own
+		// VerifyConnection is the pin check, and an aimed dial keeps it.
+		base := tlsCfg.VerifyConnection
 		tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			if base != nil {
+				if err := base(cs); err != nil {
+					return err
+				}
+			}
 			if len(cs.PeerCertificates) == 0 {
 				return errors.New("no orchestrator certificate")
 			}
@@ -1583,9 +1593,15 @@ func (c *LinkClient) dial(ctx context.Context, endpoint string, target linkTarge
 		_ = raw.Close()
 		return nil, fmt.Errorf("cluster link: lane %d needs an aim, and %q cannot be aimed at", target.lane, target.id)
 	}
-	conn := tls.Client(raw, tlsCfg)
+	conn := c.cfg.TLS.clientConn(raw, tlsCfg)
 	if err := conn.HandshakeContext(dialCtx); err != nil {
-		_ = raw.Close()
+		_ = conn.Close()
+		// A pin refusal is no aim miss: the node is who it says, and its
+		// CA may not sign its role. The redial backs off as for any
+		// failure.
+		if errors.Is(err, ErrCAPinRefused) {
+			return nil, fmt.Errorf("tls handshake: %w", err)
+		}
 		if errors.Is(err, errLinkLaneUnconfirmed) {
 			linkLanesUnconfirmed.Add(1)
 			c.infos.endLanes(target.id)

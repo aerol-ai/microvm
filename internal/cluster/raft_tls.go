@@ -21,6 +21,10 @@ type tlsStreamLayer struct {
 	listener  net.Listener
 	advertise net.Addr
 	tlsConfig *tls.Config // client config — the listener already wraps server-side
+	// ct tracks both ends' connections for the role pins (ca_pins.go), so a
+	// pins change closes a Raft stream to a server it refuses. nil: plain
+	// crypto/tls.
+	ct *ClusterTLS
 }
 
 // Dial opens an outbound TLS connection to addr. The peer must present a cert
@@ -28,7 +32,7 @@ type tlsStreamLayer struct {
 // surface to raft as "could not contact peer", which it retries.
 func (s *tlsStreamLayer) Dial(addr raft.ServerAddress, timeout time.Duration) (net.Conn, error) {
 	dialer := &net.Dialer{Timeout: timeout}
-	return tls.DialWithDialer(dialer, "tcp", string(addr), s.tlsConfig)
+	return s.ct.dial(dialer, "tcp", string(addr), s.tlsConfig)
 }
 
 func (s *tlsStreamLayer) Accept() (net.Conn, error) { return s.listener.Accept() }
@@ -39,10 +43,15 @@ func (s *tlsStreamLayer) Addr() net.Addr            { return s.advertise }
 // serverCfg) and returns a StreamLayer suitable for
 // raft.NewNetworkTransportWithConfig.
 func newTLSStreamLayer(bindAddr string, advertise net.Addr, serverCfg, clientCfg *tls.Config) (*tlsStreamLayer, error) {
+	return newTLSStreamLayerFor(nil, bindAddr, advertise, serverCfg, clientCfg)
+}
+
+// newTLSStreamLayerFor is newTLSStreamLayer whose connections ct tracks.
+func newTLSStreamLayerFor(ct *ClusterTLS, bindAddr string, advertise net.Addr, serverCfg, clientCfg *tls.Config) (*tlsStreamLayer, error) {
 	if serverCfg == nil || clientCfg == nil {
 		return nil, errors.New("cluster raft tls: server and client TLS configs are required")
 	}
-	ln, err := tls.Listen("tcp", bindAddr, serverCfg)
+	ln, err := ct.listen("tcp", bindAddr, serverCfg)
 	if err != nil {
 		return nil, fmt.Errorf("cluster raft tls: listen on %q: %w", bindAddr, err)
 	}
@@ -63,5 +72,6 @@ func newTLSStreamLayer(bindAddr string, advertise net.Addr, serverCfg, clientCfg
 		listener:  ln,
 		advertise: advertise,
 		tlsConfig: clientCfg,
+		ct:        ct,
 	}, nil
 }

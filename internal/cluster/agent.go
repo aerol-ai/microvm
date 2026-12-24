@@ -221,7 +221,9 @@ type Agent struct {
 	denyMirrorStop context.CancelFunc
 	// certRenewStop ends the node cert renewal loop (cert_renew.go).
 	certRenewStop context.CancelFunc
-	denyHits      *denyHitRecorder
+	// caPinsStop ends the role-pins file poll (ca_pins.go), nil without it.
+	caPinsStop context.CancelFunc
+	denyHits   *denyHitRecorder
 	// lastControlPlaneTLSLogUnix is when this agent last logged a
 	// control-plane call that failed in TLS (peer_tls_error.go).
 	lastControlPlaneTLSLogUnix atomic.Int64
@@ -342,6 +344,10 @@ func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitte
 	if clusterTLS != nil && clusterTLS.NodeID() != nodeID {
 		return nil, fmt.Errorf("cluster.NewAgent: node certificate identity %q does not match node id %q", clusterTLS.NodeID(), nodeID)
 	}
+	// Role pins before any listener or dial (ca_pins.go).
+	if err := clusterTLS.usePins(cfg.ClusterCAPinsFile, logger); err != nil {
+		return nil, fmt.Errorf("cluster.NewAgent: %w", err)
+	}
 
 	commitTimeout := cfg.ClusterRaftCommitTimeout
 	if commitTimeout <= 0 {
@@ -363,9 +369,11 @@ func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitte
 		// Same idle-pool sizing as Cluster.internalClient — workers are the
 		// nodes that forward to the leader, so under-pooling here is what
 		// produced the leader_forward p90 tail.
+		tr := newInternalTransport(clusterTLS.clientConfig())
+		clusterTLS.trackTransport(tr)
 		a.internalClient = &http.Client{
 			Timeout:   commitTimeout + 2*time.Second,
-			Transport: newInternalTransport(clusterTLS.clientConfig()),
+			Transport: tr,
 		}
 		a.mtlsProxies = newProxyCache(logger)
 		is, err := startInternalServer(cfg.ClusterInternalListenAddr, clusterTLS, a.ApplyEncoded, logger)
@@ -444,6 +452,7 @@ func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitte
 	if clusterTLS != nil && !cfg.ClusterExternalCA {
 		a.certRenewStop = startCertRenewer(&certRenewer{tls: clusterTLS, nodeID: nodeID, logger: logger, renew: a.renewViaServers})
 	}
+	a.caPinsStop = clusterTLS.startPinsWatch()
 	a.startUpgradeNode()
 	return a, nil
 }
@@ -1728,6 +1737,9 @@ func (a *Agent) Close() error {
 	var firstErr error
 	if a.certRenewStop != nil {
 		a.certRenewStop()
+	}
+	if a.caPinsStop != nil {
+		a.caPinsStop()
 	}
 	if a.denyMirrorStop != nil {
 		a.denyMirrorStop()
