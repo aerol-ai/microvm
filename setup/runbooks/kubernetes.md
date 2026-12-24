@@ -1322,6 +1322,20 @@ runbook: [Token record refused](secrets-and-audit.md#token-record-refused).
 **Check.** Read the pod's log for "refused an API token record": each line
 names the token id and the reason.
 
+## SandboxdTokenRecordsUnchecked
+
+**What it means.** A gateway or worker of a remote cell has refused API
+token records for five minutes because it could not check them: it has
+read no approval key, or no signed revoked-token list, from the gateways
+since it started. It fails closed, so API tokens get 401 on that pod. This
+is an outage of the gateways' key feed, not a security incident. This
+alert is the same rule as in `setup/prometheus/sandboxd-alerts.yml`, so it
+keeps that name and its runbook:
+[Token records unchecked](secrets-and-audit.md#token-records-unchecked).
+
+**Check.** Check that a gateway pod's signer is ready
+(`SandboxdGatewaySignerNotReady`) and that the pod reaches the gateway pods.
+
 ## SandboxdClusterBrakeHeld
 
 **What it means.** The leader is holding the failover of nodes it may not

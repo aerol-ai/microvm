@@ -286,7 +286,8 @@ func NewTokenMirror(feed TokenFeed, cfg MirrorConfig) *TokenMirror {
 // LookupToken answers from the copy. fresh is false before the first sync
 // and once the copy is older than MaxStale (or StaleFloor, if longer). On
 // a split cell a record the customer's gateways did not sign as it stands,
-// or revoked, is not found (record_gate.go).
+// one they revoked, or one this node cannot check yet is not found
+// (record_gate.go), on a stale copy too.
 func (m *TokenMirror) LookupToken(id string) (TokenRecord, bool, bool) {
 	m.mu.RLock()
 	rec, ok := m.rows[id]

@@ -226,6 +226,7 @@ func TestKeyCustodyAlertRules(t *testing.T) {
 		"SandboxdGatewaySignerReset":     "critical",
 		"SandboxdGatewayKeysRefused":     "critical",
 		"SandboxdTokenRecordRefused":     "critical",
+		"SandboxdTokenRecordsUnchecked":  "critical",
 	}
 	seen := map[string]bool{}
 	for _, g := range rules.Groups {

@@ -960,13 +960,14 @@ groups:
       # its own (no_cell). The orchestrator, which Aerol runs, serves the
       # token list, so this is the check that it added or changed no token.
       # A revoked token the cell still serves is the customer's own revoke
-      # and is not paged. A series is born at 1, where increase() sees no
+      # and is not paged; a record the node could not check yet (no_keys,
+      # no_revoked_list) pages below, as an outage. A series is born at 1, where increase() sees no
       # rise, so the second clause fires on a new series.
       - alert: SandboxdTokenRecordRefused
         expr: |
-          sum by (instance, key) (increase(aerolvm_token_record_refused_total{key!="revoked"}[15m])) > 0
+          sum by (instance, key) (increase(aerolvm_token_record_refused_total{key!~"revoked|no_keys|no_revoked_list"}[15m])) > 0
           or
-          count by (instance, key) (aerolvm_token_record_refused_total{key!="revoked"} unless aerolvm_token_record_refused_total offset 15m)
+          count by (instance, key) (aerolvm_token_record_refused_total{key!~"revoked|no_keys|no_revoked_list"} unless aerolvm_token_record_refused_total offset 15m)
         for: 0m
         labels:
           severity: critical
@@ -975,6 +976,26 @@ groups:
           summary: "a node refused API token records the cell served ({{ $labels.key }})"
           description: "{{ $labels.instance }} refused API token records the cell served ({{ $labels.key }}): no gateway signed them as they stand, or they were signed for another cell. Callers with those tokens get 401 on this node. Only the orchestrator serves the token list, so treat it as a security incident unless the runbook's known cause applies."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-record-refused"
+
+      # A gateway or worker of a remote cell refused API token records it
+      # could not check (internal/identity record_gate.go): it has read no
+      # approval key (no_keys) or no signed revoked-token list
+      # (no_revoked_list) from the gateways since it started. It fails
+      # closed, since "nothing revoked" and "not read yet" look the same, so
+      # callers with API tokens get 401 on that node. This is an outage of
+      # the gateways' key feed, not a sign of a bad cell: a healthy cell
+      # never refuses for these after its first read, which a lookup waits
+      # for. Five minutes rides out a gateway restart.
+      - alert: SandboxdTokenRecordsUnchecked
+        expr: sum by (instance, key) (increase(aerolvm_token_record_refused_total{key=~"no_keys|no_revoked_list"}[10m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a node cannot check API token records ({{ $labels.key }})"
+          description: "{{ $labels.instance }} refused API token records it could not check ({{ $labels.key }}): it has read no approval key, or no signed revoked-token list, from the gateways since it started. It fails closed, so callers with API tokens get 401 on this node until a gateway answers it. This is an outage, not a security incident."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
 
   - name: sandboxd.cluster-topology
     interval: 30s

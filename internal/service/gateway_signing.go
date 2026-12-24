@@ -902,12 +902,16 @@ func (m *gatewayKeyMirror) approvalKeys() (signing.KeySet, uint64, bool) {
 }
 
 // isRevoked reports whether a list the data ring signed names id, and its
-// token has not expired.
-func (m *gatewayKeyMirror) isRevoked(id string) bool {
+// token has not expired; and whether the node has taken such a list since
+// it started (revokedGen above 0: a gateway signs an empty list too).
+// Before it has, the record gate refuses what it would take
+// (no_revoked_list), since "nothing revoked" and "not read yet" look the
+// same.
+func (m *gatewayKeyMirror) isRevoked(id string) (revoked, listRead bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	exp, ok := m.revoked[id]
-	return ok && exp > m.clock().Unix()
+	return ok && exp > m.clock().Unix(), m.revokedGen > 0
 }
 
 // gatewayRecordKeys is a remote data node's identity.RecordKeys: approval
@@ -920,7 +924,7 @@ type gatewayRecordKeys struct {
 
 func (k gatewayRecordKeys) ApprovalKeys() (signing.KeySet, uint64, bool) { return k.m.approvalKeys() }
 func (k gatewayRecordKeys) RefreshApprovalKeys()                         { k.m.refreshIfDue() }
-func (k gatewayRecordKeys) Revoked(id string) bool                       { return k.m.isRevoked(id) }
+func (k gatewayRecordKeys) Revoked(id string) (bool, bool)               { return k.m.isRevoked(id) }
 func (k gatewayRecordKeys) Cells() []string {
 	if k.cells == nil {
 		return nil

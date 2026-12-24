@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"log/slog"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -18,7 +19,7 @@ import (
 
 // fakeRecordKeys is a data node's key source in miniature: a key set and
 // its generation, a revoked list, the node's cells, and a refresh that
-// can bring the next key set.
+// can bring the next key set, the first revoked list and revocations.
 type fakeRecordKeys struct {
 	mu        sync.Mutex
 	set       signing.KeySet
@@ -29,6 +30,11 @@ type fakeRecordKeys struct {
 	refreshes int
 	// next is what a refresh brings: a key set at the next generation.
 	next []crypto.PublicKey
+	// noList: no revoked list read yet. listNext: a refresh reads one,
+	// naming revokeNext, as one gateway answer brings keys and list.
+	noList     bool
+	listNext   bool
+	revokeNext []string
 }
 
 func (k *fakeRecordKeys) ApprovalKeys() (signing.KeySet, uint64, bool) {
@@ -46,12 +52,21 @@ func (k *fakeRecordKeys) RefreshApprovalKeys() {
 		k.gen++
 		k.have, k.next = true, nil
 	}
+	if k.listNext {
+		k.noList, k.listNext = false, false
+		for _, id := range k.revokeNext {
+			if k.revoked == nil {
+				k.revoked = map[string]bool{}
+			}
+			k.revoked[id] = true
+		}
+	}
 }
 
-func (k *fakeRecordKeys) Revoked(id string) bool {
+func (k *fakeRecordKeys) Revoked(id string) (bool, bool) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	return k.revoked[id]
+	return k.revoked[id], !k.noList
 }
 
 func (k *fakeRecordKeys) Cells() []string {
@@ -426,5 +441,171 @@ func TestRecordGateForgetsDeletedTokens(t *testing.T) {
 	newRecordGate(keys, nil).refuse(a, RecordRefusedRevoked, nil)
 	if refusedCount(RecordRefusedRevoked) != before+1 {
 		t.Fatal("a refusal with no logger was not counted")
+	}
+}
+
+// The first lookup on a node that just started, before its first key read
+// ended. That read brings the approval key and the gateways' signed list
+// together, and the list is asked after it, so a token the list revokes is
+// refused on its first call, not only from its second (review P2-4). A
+// token it does not revoke is taken on that same call.
+func TestRecordGateFirstLookupAfterBoot(t *testing.T) {
+	key := approvalKey(1)
+	for _, revoked := range []bool{true, false} {
+		feed := newFakeFeed()
+		_, rec := signedMint(t, key, testCell, "ci")
+		rec = feed.put(rec)
+		keys := &fakeRecordKeys{cells: []string{testCell}, next: []crypto.PublicKey{key.Public()}, noList: true, listNext: true}
+		if revoked {
+			keys.revokeNext = []string{rec.ID}
+		}
+		var logs bytes.Buffer
+		m := gatedMirror(t, feed, keys, &logs)
+		before := refusedCount(RecordRefusedRevoked)
+		_, found, _ := m.LookupToken(rec.ID)
+		counted := refusedCount(RecordRefusedRevoked) - before
+		if found == revoked || keys.refreshes != 1 || (counted == 1) != revoked {
+			t.Fatalf("revoked by the first read %v: found %v, refreshes %d, revoked counted %d", revoked, found, keys.refreshes, counted)
+		}
+	}
+}
+
+// Until a node has read a signed revoked list it cannot tell "nothing
+// revoked" from "not read yet", so a record that would pass is refused as
+// no_revoked_list, after one read (review P3-34). With no approval key at
+// all the reason is no_keys, not unknown_key (P3-35). Both are logged as
+// an outage, not as the cell serving a bad record. A record with something
+// wrong with it keeps its own reason. Once the node can check, the record
+// passes.
+func TestRecordGateFailsClosedUntilItCanCheck(t *testing.T) {
+	key := approvalKey(1)
+	cases := []struct {
+		name             string
+		haveKeys, noList bool
+		unsigned         bool
+		reason           string
+		refreshes        int
+	}{
+		{"keys, no list", true, true, false, RecordRefusedNoRevokedList, 1},
+		{"keys, no list, an unsigned record", true, true, true, RecordRefusedUnsigned, 0},
+		{"no keys", false, false, false, RecordRefusedNoKeys, 1},
+		{"no keys, no list", false, true, false, RecordRefusedNoKeys, 1},
+		{"no keys, an unsigned record", false, false, true, RecordRefusedUnsigned, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			keys := &fakeRecordKeys{cells: []string{testCell}, noList: tc.noList}
+			if tc.haveKeys {
+				keys.setKeys(t, 1, key.Public())
+			}
+			feed := newFakeFeed()
+			_, rec := signedMint(t, key, testCell, "ci")
+			if tc.unsigned {
+				_, rec = mint(t, "plain", "payments", controlplane.RoleRunner)
+			}
+			rec = feed.put(rec)
+			var logs bytes.Buffer
+			m := gatedMirror(t, feed, keys, &logs)
+			before := refusedCount(tc.reason)
+			if _, found, _ := m.LookupToken(rec.ID); found || refusedCount(tc.reason) != before+1 || keys.refreshes != tc.refreshes {
+				t.Fatalf("found %v, %s counted %d, refreshes %d", found, tc.reason, refusedCount(tc.reason)-before, keys.refreshes)
+			}
+			outage := tc.reason == RecordRefusedNoKeys || tc.reason == RecordRefusedNoRevokedList
+			if strings.Contains(logs.String(), "SandboxdTokenRecordsUnchecked") != outage ||
+				strings.Contains(logs.String(), "SandboxdTokenRecordRefused") == outage {
+				t.Fatalf("the log for %s:\n%s", tc.reason, logs.String())
+			}
+			if tc.unsigned {
+				return
+			}
+			keys.setKeys(t, 2, key.Public())
+			keys.mu.Lock()
+			keys.noList = false
+			keys.mu.Unlock()
+			if _, found, _ := m.LookupToken(rec.ID); !found {
+				t.Fatal("the record stayed refused once the node could check it")
+			}
+		})
+	}
+}
+
+// A stale copy still answers (a stale metrics read takes it), so the gate
+// runs on it too: an unsigned record is not found there either (review
+// P3-33).
+func TestRecordGateRunsOnAStaleCopy(t *testing.T) {
+	key := approvalKey(1)
+	keys := &fakeRecordKeys{cells: []string{testCell}}
+	keys.setKeys(t, 1, key.Public())
+	feed := newFakeFeed()
+	_, unsigned := mint(t, "plain", "payments", controlplane.RoleRunner)
+	unsigned = feed.put(unsigned)
+	_, good := signedMint(t, key, testCell, "ci")
+	good = feed.put(good)
+	clock := &mirrorClock{now: testNow}
+	m := NewTokenMirror(feed, MirrorConfig{Now: clock.Now, RecordKeys: keys})
+	mustSync(t, m)
+	clock.advance(DefaultMaxStale + time.Second)
+	if _, found, fresh := m.LookupToken(unsigned.ID); found || fresh {
+		t.Fatalf("an unsigned record on a stale copy: found %v, fresh %v", found, fresh)
+	}
+	if _, found, fresh := m.LookupToken(good.ID); !found || fresh {
+		t.Fatalf("a good record on a stale copy: found %v, fresh %v", found, fresh)
+	}
+}
+
+// A cached verdict holds for one record as it stands. The cell may serve
+// any bytes under a version, so each field changed at the same Version
+// checks the record again, and the change fails it. The fields come from
+// TokenRecord itself: a field added later fails here until it has a
+// change below and sameRecord compares it (review P3-32).
+func TestRecordGateCacheComparesEveryField(t *testing.T) {
+	key := approvalKey(1)
+	keys := &fakeRecordKeys{cells: []string{testCell}}
+	keys.setKeys(t, 1, key.Public())
+	feed := newFakeFeed()
+	_, rec := signedMint(t, key, testCell, "ci")
+	rec = feed.put(rec)
+	var logs bytes.Buffer
+	m := gatedMirror(t, feed, keys, &logs)
+	if _, found, _ := m.LookupToken(rec.ID); !found {
+		t.Fatal("a good record was refused")
+	}
+	typ := reflect.TypeFor[TokenRecord]()
+	for i := range typ.NumField() {
+		f := typ.Field(i)
+		if f.Name == "Version" || f.Name == "ID" {
+			// The version is what stays the same here; the id is the
+			// lookup key, so the copy never serves another under it.
+			continue
+		}
+		changed := rec.Clone()
+		v := reflect.ValueOf(&changed).Elem().Field(i)
+		switch x := v.Addr().Interface().(type) {
+		case *string:
+			*x += "x"
+		case *controlplane.Role:
+			*x = controlplane.RoleAdmin
+		case *time.Time:
+			*x = x.Add(time.Hour)
+		case *[]byte:
+			*x = append(*x, 1)
+		default:
+			t.Fatalf("TokenRecord.%s (%s) has no change here: add one, and compare it in sameRecord", f.Name, f.Type)
+		}
+		if reflect.DeepEqual(changed, rec) {
+			t.Fatalf("the change to %s changed nothing", f.Name)
+		}
+		m.mu.Lock()
+		m.rows[rec.ID] = changed
+		m.mu.Unlock()
+		if _, found, _ := m.LookupToken(rec.ID); found {
+			t.Errorf("a record with another %s under its version took the cached verdict", f.Name)
+		}
+		m.mu.Lock()
+		m.rows[rec.ID] = rec
+		m.mu.Unlock()
+		if _, found, _ := m.LookupToken(rec.ID); !found {
+			t.Fatalf("the record back as signed was refused after the %s change", f.Name)
+		}
 	}
 }

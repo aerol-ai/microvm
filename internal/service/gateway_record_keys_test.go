@@ -203,7 +203,7 @@ func TestGatewayMirrorRevokedUnion(t *testing.T) {
 	exp := func(d time.Duration) int64 { return now.Add(d).Unix() }
 	revoked := func(ids ...string) bool {
 		for _, id := range ids {
-			if !m.isRevoked(id) {
+			if !revokedIn(m, id) {
 				return false
 			}
 		}
@@ -214,7 +214,7 @@ func TestGatewayMirrorRevokedUnion(t *testing.T) {
 	feed.set(3, list, signRevoked(t, ring, 3, list))
 	m.refresh()
 	if !revoked(a, b) || feed.lastAfter() != 0 {
-		t.Fatalf("the first list: a %v b %v, revoked_after %d", m.isRevoked(a), m.isRevoked(b), feed.lastAfter())
+		t.Fatalf("the first list: a %v b %v, revoked_after %d", revokedIn(m, a), revokedIn(m, b), feed.lastAfter())
 	}
 	m.refresh()
 	if feed.lastAfter() != 3 {
@@ -232,8 +232,8 @@ func TestGatewayMirrorRevokedUnion(t *testing.T) {
 	full := map[string]int64{c: exp(time.Hour), d: exp(time.Hour)}
 	feed.set(9, map[string]int64{c: exp(time.Hour)}, signRevoked(t, ring, 9, full))
 	m.refresh()
-	if m.isRevoked(c) || refusedCount("unverified") != unverified+2 {
-		t.Fatalf("a forged list: c %v, refused %d", m.isRevoked(c), refusedCount("unverified")-unverified)
+	if revokedIn(m, c) || refusedCount("unverified") != unverified+2 {
+		t.Fatalf("a forged list: c %v, refused %d", revokedIn(m, c), refusedCount("unverified")-unverified)
 	}
 	m.refresh()
 	if feed.lastAfter() != 3 {
@@ -256,7 +256,7 @@ func TestGatewayMirrorRevokedUnion(t *testing.T) {
 	m.mu.Lock()
 	_, held := m.revoked[f]
 	m.mu.Unlock()
-	if m.isRevoked(f) || held {
+	if revokedIn(m, f) || held {
 		t.Fatal("an expired token was added")
 	}
 
@@ -266,7 +266,7 @@ func TestGatewayMirrorRevokedUnion(t *testing.T) {
 	ownList := gatewaysigner.RevokedList{Generation: 7, Revoked: own, Signed: signRevoked(t, ring, 7, own)}
 	m.ownRevoked = func() (gatewaysigner.RevokedList, error) { return ownList, nil }
 	m.refresh()
-	if !m.isRevoked(e) {
+	if !revokedIn(m, e) {
 		t.Fatal("the signer's own list was not taken")
 	}
 	ownList.Signed = []byte("not checked again")
@@ -283,7 +283,7 @@ func TestGatewayMirrorRevokedUnion(t *testing.T) {
 
 	// A token's revocation ends with the token.
 	now = now.Add(time.Hour)
-	if m.isRevoked(a) || !m.isRevoked(b) {
+	if revokedIn(m, a) || !revokedIn(m, b) {
 		t.Fatal("expiry: a should be past, b still revoked")
 	}
 	// A failed read changes nothing.
@@ -291,7 +291,7 @@ func TestGatewayMirrorRevokedUnion(t *testing.T) {
 	feed.err = errors.New("no gateway")
 	feed.mu.Unlock()
 	m.refresh()
-	if !m.isRevoked(b) {
+	if !revokedIn(m, b) {
 		t.Fatal("a failed read dropped a revocation")
 	}
 }
@@ -346,7 +346,7 @@ func TestGatewayMirrorRevokedCap(t *testing.T) {
 		t.Fatalf("one over: %d held, %d dropped", n, refusedCount("revoked_overflow")-overflow)
 	}
 	// The one dropped ends soonest (the first list's), lowest id first.
-	if m.isRevoked(testTokenID(0)) || !m.isRevoked(testTokenID(1)) || !m.isRevoked(testTokenID(2*half)) {
+	if revokedIn(m, testTokenID(0)) || !revokedIn(m, testTokenID(1)) || !revokedIn(m, testTokenID(2*half)) {
 		t.Fatal("the wrong revocation was dropped")
 	}
 }
@@ -439,16 +439,57 @@ func TestGatewayRecordKeysEndToEnd(t *testing.T) {
 		gw.gatewaySigningPass(ctx)
 		rc.worker.gatewayMirror().refresh()
 	}
-	if k.Revoked(rec.ID) {
-		t.Fatal("revoked before the revoke")
+	if r, read := k.Revoked(rec.ID); r || !read {
+		t.Fatalf("before the revoke: revoked %v, a list read %v", r, read)
 	}
 	write(map[string]int64{rec.ID: rec.ExpiresAt.Unix()})
-	if !k.Revoked(rec.ID) || !gw.tokenRecordKeys().Revoked(rec.ID) {
+	if !revokedBy(k, rec.ID) || !revokedBy(gw.tokenRecordKeys(), rec.ID) {
 		t.Fatal("the revocation did not reach the worker and the gateway")
 	}
 	// The Secret restored from a backup taken before the revoke.
 	write(nil)
-	if !k.Revoked(rec.ID) {
+	if !revokedBy(k, rec.ID) {
 		t.Fatal("a restored Secret undid the revocation on the worker")
 	}
+}
+
+// A node has read a revoked list only once one the data ring signed came
+// in, even an empty one: before that, and after only a list it could not
+// verify, the record gate fails closed (no_revoked_list).
+func TestGatewayMirrorListRead(t *testing.T) {
+	ring := newTestCipher(t)
+	other, err := secrets.NewCipherRing([]secrets.RingKey{{ID: 0, Key: key32(9), Current: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_900_000_000, 0)
+	feed := &revokedFeed{}
+	m := &gatewayKeyMirror{ring: func() *secrets.Cipher { return ring }, now: func() time.Time { return now }, gateways: feed.fetch}
+	id := testTokenID(1)
+	if r, read := m.isRevoked(id); r || read {
+		t.Fatalf("before any read: revoked %v, read %v", r, read)
+	}
+	forged := map[string]int64{id: now.Add(time.Hour).Unix()}
+	feed.set(2, forged, signRevoked(t, other, 2, forged))
+	m.refresh()
+	if r, read := m.isRevoked(id); r || read {
+		t.Fatalf("after a list it could not verify: revoked %v, read %v", r, read)
+	}
+	feed.set(3, map[string]int64{}, signRevoked(t, ring, 3, map[string]int64{}))
+	m.refresh()
+	if r, read := m.isRevoked(id); r || !read {
+		t.Fatalf("after an empty signed list: revoked %v, read %v", r, read)
+	}
+}
+
+// revokedIn is m's answer for id, without whether a list was read.
+func revokedIn(m *gatewayKeyMirror, id string) bool {
+	r, _ := m.isRevoked(id)
+	return r
+}
+
+// revokedBy is k's answer for id, without whether a list was read.
+func revokedBy(k identity.RecordKeys, id string) bool {
+	r, _ := k.Revoked(id)
+	return r
 }

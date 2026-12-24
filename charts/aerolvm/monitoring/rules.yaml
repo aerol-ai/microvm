@@ -647,9 +647,9 @@ groups:
 
       - alert: SandboxdTokenRecordRefused
         expr: |
-          sum by (instance, key) (increase(aerolvm_token_record_refused_total{key!="revoked"}[15m])) > 0
+          sum by (instance, key) (increase(aerolvm_token_record_refused_total{key!~"revoked|no_keys|no_revoked_list"}[15m])) > 0
           or
-          count by (instance, key) (aerolvm_token_record_refused_total{key!="revoked"} unless aerolvm_token_record_refused_total offset 15m)
+          count by (instance, key) (aerolvm_token_record_refused_total{key!~"revoked|no_keys|no_revoked_list"} unless aerolvm_token_record_refused_total offset 15m)
         for: 0m
         labels:
           severity: critical
@@ -658,6 +658,17 @@ groups:
           summary: "a node refused API token records the cell served ({{ $labels.key }})"
           description: "{{ $labels.instance }} refused API token records the cell served ({{ $labels.key }}): no gateway signed them as they stand, or they were signed for another cell. Callers with those tokens get 401 on this node. Only the orchestrator serves the token list, so treat it as a security incident unless the runbook's known cause applies."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-record-refused"
+
+      - alert: SandboxdTokenRecordsUnchecked
+        expr: sum by (instance, key) (increase(aerolvm_token_record_refused_total{key=~"no_keys|no_revoked_list"}[10m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a node cannot check API token records ({{ $labels.key }})"
+          description: "{{ $labels.instance }} refused API token records it could not check ({{ $labels.key }}): it has read no approval key, or no signed revoked-token list, from the gateways since it started. It fails closed, so callers with API tokens get 401 on this node until a gateway answers it. This is an outage, not a security incident."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
 
   # The mass-death brake and the gateways' liveness reports
   # (internal/cluster/brake.go, liveness.go): copies of the

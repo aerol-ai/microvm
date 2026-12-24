@@ -1102,7 +1102,35 @@ API token record". The reasons:
    support at once. Those tokens do not work on any node that checks them.
 
 A revoked token the cell still serves (`revoked`) is the customer's own
-revoke. It is counted but not paged.
+revoke. It is counted but not paged. A record the node could not check yet
+(`no_keys`, `no_revoked_list`) is an outage, not this alert: see
+[Token records unchecked](#token-records-unchecked).
+
+### Token records unchecked
+
+`SandboxdTokenRecordsUnchecked`: a gateway or worker of a remote cell has
+refused API token records for five minutes because it could not check
+them. Callers with API tokens get 401 on that node. The node logs each
+refused record once, under "could not check yet". The reasons:
+
+- `no_keys`: the node has read no approval key from the gateways since it
+  started.
+- `no_revoked_list`: it has read no revoked-token list that the data ring
+  signed. Until it has, it cannot tell "nothing revoked" from "not read
+  yet", so it refuses rather than let a revoked token through.
+
+A healthy cell never refuses for these: a lookup on a node that just
+started waits for its first read (up to about 4 s). So the gateways' key
+feed does not reach this node.
+
+1. Check that at least one gateway signs: `aerolvm_gateway_signer{key="ready"}`
+   is 1 on a gateway. `SandboxdGatewaySignerNotReady` fires when it is not;
+   see [Gateway signer reset](#gateway-signer-reset).
+2. Check that the node reaches the gateways over the cluster network: it
+   reads each gateway's key feed, and a link cut or a network policy can
+   block that.
+3. It clears on the node's next read (every minute, and on a lookup at
+   most every 5 s) once a gateway answers. No restart is needed.
 
 ### Rotate the key-store key
 
