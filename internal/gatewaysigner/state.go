@@ -27,6 +27,11 @@
 //     orchestrator cannot serve an older one;
 //   - the API tokens a gateway revoked, so the orchestrator cannot bring
 //     one back.
+//
+// Version 3 adds the cloud-identity keys (Phase 4b part 5): the RSA keys
+// that sign each sandbox's cloud-identity token, which a customer's cloud
+// account trusts through the JWKS. Whoever holds them can act as any
+// sandbox in that account, so they move off the orchestrator too.
 package gatewaysigner
 
 import (
@@ -35,7 +40,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 
+	"github.com/aerol-ai/microvm/internal/cloudidentity"
 	"github.com/aerol-ai/microvm/pkg/identitywire"
 	"github.com/aerol-ai/microvm/pkg/secrets"
 	"github.com/aerol-ai/microvm/pkg/signedkey"
@@ -45,8 +53,8 @@ import (
 // StateVersion is the state layout this build writes. A newer build may
 // add fields under a higher version; this build still reads that state and
 // signs with it, but never writes over it (Store.Save), so it cannot drop
-// what it does not know. A version 1 state is read as it is and written
-// back as version 2.
+// what it does not know. A version 1 or 2 state is read as it is and
+// written back as version 3.
 //
 // That holds only while a later version never loosens a rule Validate runs
 // here (more approval keys, a longer list): this build checks a newer
@@ -54,7 +62,15 @@ import (
 // which also stops this gateway signing sandbox tokens until it is
 // upgraded. So a later version adds fields and tightens rules, never
 // loosens one.
-const StateVersion = 2
+const StateVersion = 3
+
+// IdentitySeal is the Seal of every identity key record in a state. The
+// record's SealedPrivate is the key's PKCS#8 DER with no seal of its own:
+// the data ring seals it with the whole state, as it does the token
+// keys' seeds. A server never opens one (cloudidentity.SealServer and
+// the shared ring are the servers' seals), so it cannot be mistaken for
+// either.
+const IdentitySeal = "gateway-state"
 
 // MaxApprovalKeys bounds the approval keys a state holds: the current one
 // and one on its way out.
@@ -187,6 +203,19 @@ type State struct {
 	// same bytes for the same list (encoding/json sorts map keys).
 	// Version 2.
 	Revoked map[string]int64 `json:"revoked,omitempty"`
+	// IdentityKeys is the cell's cloud-identity key set, in
+	// internal/cloudidentity's form, so the JWKS, the next key's lead and
+	// the rotation rules are the ones the servers apply: one active key,
+	// at most one next key, and retired keys for their JWKS window. Each
+	// record's Seal is IdentitySeal. nil until a gateway that signs
+	// identity tokens makes the first key. Version 3.
+	IdentityKeys *cloudidentity.KeySet `json:"identity_keys,omitempty"`
+	// IdentityAutoPromote is the id of a next identity key that a ring
+	// promote or a rolled-back Secret put in: the gateways make it the
+	// active key on their own once its lead has passed, so a key the
+	// earlier ring key could open stops signing without anyone asking.
+	// Version 3.
+	IdentityAutoPromote string `json:"identity_auto_promote,omitempty"`
 }
 
 // A token key's Seed is its private key. fmt and log/slog print these
@@ -207,13 +236,45 @@ func (k TokenKey) LogValue() slog.Value {
 	return slog.GroupValue(slog.Any("id", k.ID), slog.Int64("created", k.Created), slog.Int64("not_after", k.NotAfter))
 }
 
-// LogValue is the state without its seeds.
+// LogValue is the state without its seeds and private keys. fmt prints
+// IdentityKeys inside a State as a pointer, never its records; printing
+// the key set on its own would print the private keys, so nothing does.
 func (s State) LogValue() slog.Value {
-	ids := make([]uint32, len(s.TokenKeys))
-	for i, k := range s.TokenKeys {
-		ids[i] = k.ID
+	ids := func(keys []TokenKey) []uint32 {
+		out := make([]uint32, len(keys))
+		for i, k := range keys {
+			out[i] = k.ID
+		}
+		return out
 	}
-	return slog.GroupValue(slog.Int("version", s.Version), slog.Any("generation", s.Generation), slog.Any("token_key_ids", ids))
+	var identity []string
+	if s.IdentityKeys != nil {
+		for _, k := range s.IdentityKeys.Keys {
+			identity = append(identity, k.ID)
+		}
+	}
+	return slog.GroupValue(slog.Int("version", s.Version), slog.Any("generation", s.Generation),
+		slog.Any("token_key_ids", ids(s.TokenKeys)), slog.Any("approval_key_ids", ids(s.ApprovalKeys)), slog.Int("revoked", len(s.Revoked)),
+		slog.Any("identity_key_ids", identity))
+}
+
+// clone is a copy of s that shares nothing a caller may change: the key
+// lists, the floor and the revoked list are its own. A key's Seed and the
+// floor's hashes are shared: nothing writes into them.
+func (s State) clone() State {
+	out := s
+	out.TokenKeys = slices.Clone(s.TokenKeys)
+	out.ApprovalKeys = slices.Clone(s.ApprovalKeys)
+	out.Revoked = maps.Clone(s.Revoked)
+	if s.Identity != nil {
+		f := *s.Identity
+		out.Identity = &f
+	}
+	if s.IdentityKeys != nil {
+		k := s.IdentityKeys.Clone()
+		out.IdentityKeys = &k
+	}
+	return out
 }
 
 // Current is the key that signs now.
@@ -247,6 +308,12 @@ func (s State) Validate() error {
 		return fmt.Errorf("%w: %d token keys, want 1 to %d", ErrInvalid, n, MaxTokenKeys)
 	}
 	if err := validateKeys("token", s.TokenKeys); err != nil {
+		return err
+	}
+	if s.Version < 3 && (s.IdentityKeys != nil || s.IdentityAutoPromote != "") {
+		return fmt.Errorf("%w: a version %d state holds version 3 fields", ErrInvalid, s.Version)
+	}
+	if err := s.validateIdentity(); err != nil {
 		return err
 	}
 	if s.Version < 2 {
@@ -290,6 +357,51 @@ func (s State) Validate() error {
 	for id, expires := range s.Revoked {
 		if !identitywire.ValidAPITokenID(id) || expires <= 0 || expires >= MaxRevokedExpiry {
 			return fmt.Errorf("%w: revoked token %q expiring at %d", ErrInvalid, id, expires)
+		}
+	}
+	return nil
+}
+
+// validateIdentity checks the identity keys by the servers' key-set rules,
+// plus the state's own: a set that exists has an active key, the set's
+// Generation is 0 (the state's generation orders writes, so one state has
+// one form), every private key is its record's key, and every key fits
+// an entry (pkg/signedkey), so a state never holds a key its entries could
+// not publish. The checks parse each private key: at most
+// cloudidentity.MaxKeys of them, on a read and a write.
+func (s State) validateIdentity() error {
+	if s.IdentityKeys == nil {
+		if s.IdentityAutoPromote != "" {
+			return fmt.Errorf("%w: an identity key to promote, with no identity keys", ErrInvalid)
+		}
+		return nil
+	}
+	set := *s.IdentityKeys
+	if err := set.Validate(); err != nil {
+		return fmt.Errorf("%w: identity keys: %w", ErrInvalid, err)
+	}
+	if _, ok := set.Active(); !ok || set.Generation != 0 {
+		return fmt.Errorf("%w: identity keys with no active key, or generation %d", ErrInvalid, set.Generation)
+	}
+	for _, k := range set.Keys {
+		if k.Seal != IdentitySeal {
+			return fmt.Errorf("%w: identity key %s has seal %q", ErrInvalid, k.ID, k.Seal)
+		}
+		key, err := cloudidentity.ParsePrivateKey(k.SealedPrivate)
+		if err == nil {
+			err = k.CheckPrivate(key)
+		}
+		if err == nil {
+			_, err = signedkey.Encode(signedkey.Entry{Use: signedkey.UseCloudIdentity, KeyID: k.ID, Generation: 1, Public: &key.PublicKey})
+		}
+		if err != nil {
+			// The parse and check errors name no key material.
+			return fmt.Errorf("%w: identity key %s: %w", ErrInvalid, k.ID, err)
+		}
+	}
+	if id := s.IdentityAutoPromote; id != "" {
+		if next, ok := set.Pending(); !ok || next.ID != id {
+			return fmt.Errorf("%w: identity key %s to promote is not the next key", ErrInvalid, id)
 		}
 	}
 	return nil

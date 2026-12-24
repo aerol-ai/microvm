@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/cloudidentity"
 	"github.com/aerol-ai/microvm/pkg/secrets"
 	"github.com/aerol-ai/microvm/pkg/signing"
 )
@@ -152,7 +153,7 @@ func TestOpenRefuses(t *testing.T) {
 		"bytes after it":         {ring, sealRaw(`{"version":1,"generation":1,"token_keys":[`+keyJSON+`]} {}`, stateAAD(testWhere))},
 		"a state that is bad":    {ring, sealRaw(`{"version":1,"generation":0,"token_keys":[`+keyJSON+`]}`, stateAAD(testWhere))},
 		"a field of bad type":    {ring, sealRaw(`{"version":1,"generation":"1","token_keys":[`+keyJSON+`]}`, stateAAD(testWhere))},
-		"a newer bad state":      {ring, sealRaw(`{"version":3,"generation":1,"token_keys":[]}`, stateAAD(testWhere))},
+		"a newer bad state":      {ring, sealRaw(fmt.Sprintf(`{"version":%d,"generation":1,"token_keys":[]}`, StateVersion+1), stateAAD(testWhere))},
 		"version of bad type":    {ring, sealRaw(`{"version":"1"}`, stateAAD(testWhere))},
 		// Version 1 builds never write the Phase 4i fields.
 		"a version 1 state with a revoked list": {ring, sealRaw(`{"version":1,"generation":1,"token_keys":[`+keyJSON+`],"revoked":{"tok_0123456789ab":1900000000}}`, stateAAD(testWhere))},
@@ -174,13 +175,13 @@ func TestOpenRefuses(t *testing.T) {
 // what this build knows, so it can sign; never sealed again by this build.
 func TestNewerState(t *testing.T) {
 	ring := dataRing(t)
-	plain := `{"version":3,"generation":3,"token_keys":[{"id":1073741826,"seed":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","created":1800000000}],"future":{"keys":[]}}`
+	plain := fmt.Sprintf(`{"version":%d,"generation":3,"token_keys":[{"id":1073741826,"seed":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","created":1800000000}],"future":{"keys":[]}}`, StateVersion+1)
 	sealed, err := ring.EncryptWithAAD([]byte(plain), stateAAD(testWhere))
 	if err != nil {
 		t.Fatal(err)
 	}
 	s, _, err := Open(ring, testWhere, sealed)
-	if err != nil || s.Version != 3 || s.Generation != 3 {
+	if err != nil || s.Version != StateVersion+1 || s.Generation != 3 {
 		t.Fatalf("Open = %+v, %v", s, err)
 	}
 	if _, _, err := Seal(ring, testWhere, s); !errors.Is(err, ErrNewerState) {
@@ -436,6 +437,22 @@ func TestLargestStateFitsTheSecret(t *testing.T) {
 		// The latest expiry the rules allow: 10 digits.
 		s.Revoked[fmt.Sprintf("tok_%012d", i)] = MaxRevokedExpiry - 1
 	}
+	// Every identity key the servers' rules allow: one active, one next,
+	// the rest retired.
+	now := time.Unix(1_900_000_000, 0)
+	identity := cloudidentity.KeySet{}
+	for range cloudidentity.MaxKeys - 1 {
+		var err error
+		if identity, err = identity.Rotate(identityRecord(t, now, 0), now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	identity, err := identity.WithPending(identityRecord(t, now, cloudidentity.MaxNextKeyLead), now)
+	if err != nil || len(identity.Keys) != cloudidentity.MaxKeys {
+		t.Fatalf("%d identity keys, %v", len(identity.Keys), err)
+	}
+	next, _ := identity.Pending()
+	s.IdentityKeys, s.IdentityAutoPromote = &identity, next.ID
 	ring := dataRing(t)
 	sealed, _, err := Seal(ring, testWhere, s)
 	if err != nil {

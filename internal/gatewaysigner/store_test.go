@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -206,7 +207,7 @@ func TestStoreNeverReadsUnreadableAsEmpty(t *testing.T) {
 func TestStoreNewerState(t *testing.T) {
 	ctx := context.Background()
 	ring := dataRing(t)
-	plain := `{"version":3,"generation":3,"token_keys":[{"id":1073741826,"seed":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","created":1800000000}],"future":{}}`
+	plain := fmt.Sprintf(`{"version":%d,"generation":3,"token_keys":[{"id":1073741826,"seed":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","created":1800000000}],"future":{}}`, StateVersion+1)
 	sealed, err := ring.EncryptWithAAD([]byte(plain), stateAAD("aerolvm/t-gateway-signer"))
 	if err != nil {
 		t.Fatal(err)
@@ -214,7 +215,7 @@ func TestStoreNewerState(t *testing.T) {
 	f := &fakeAPI{exists: true, version: 1, data: map[string]any{SecretDataKey: base64.StdEncoding.EncodeToString(sealed)}}
 	g := gateway(t, f, ring)
 	l, err := g.Load(ctx)
-	if err != nil || l.State.Version != 3 {
+	if err != nil || l.State.Version != StateVersion+1 {
 		t.Fatalf("Load = %+v, %v", l, err)
 	}
 	if _, err := g.Save(ctx, l, stateAt(4)); !errors.Is(err, ErrNewerState) {

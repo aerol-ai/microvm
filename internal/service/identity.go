@@ -674,9 +674,7 @@ func (s *Service) rotateIdentityKey(ctx context.Context, ifActive string, now bo
 		return cloudidentity.KeySet{}, false, false, err
 	}
 	if notReady.ID != "" {
-		from := time.Unix(0, notReady.NotBeforeUnixNano).UTC()
-		return set, false, published, fmt.Errorf("%w: key %s is in the JWKS and may sign from %s (in %s); rotate again then",
-			cloudidentity.ErrNextKeyNotReady, notReady.ID, from.Format(time.RFC3339), from.Sub(s.identityNow()).Round(time.Second))
+		return set, false, published, notReady.NotReady(s.identityNow())
 	}
 	return set, rotated, false, nil
 }
