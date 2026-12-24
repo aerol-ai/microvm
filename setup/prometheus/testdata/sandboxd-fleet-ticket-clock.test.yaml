@@ -1,15 +1,16 @@
-# promtool unit tests for the sandboxd.fleet-tickets alerts
-# (sandboxd-alerts.yml). The fleet ticket replay fence holds while the
-# cell's servers keep their clocks within 10 s of each other.
-# SandboxdClockSkew (sandboxd's clock) and SandboxdServerClockOffset
-# (node_exporter's): a clock more than 5 s ahead of or behind the scrape's
-# timestamp for 2 minutes fires; 4 s does not. A clock series here is
-# 'N+60xK' at a 1m interval: it reads N s more than the sample's own
-# timestamp at every scrape, so its skew is N.
+# promtool unit tests for the node_exporter clock alerts of
+# sandboxd-alerts.yml's sandboxd.fleet-tickets group. The fleet ticket
+# replay fence holds while the cell's servers keep their clocks within
+# 10 s of each other. SandboxdServerClockOffset: a clock more than 5 s
+# ahead of or behind the scrape's timestamp for 2 minutes fires; 4 s does
+# not. A clock series here is 'N+60xK' at a 1m interval: it reads N s
+# more than the sample's own timestamp at every scrape, so its skew is N.
 # SandboxdServerClockNotSynced: a host that stopped syncing fires before it
 # has drifted far enough for a skew alert; a synced host, and an unsynced
 # one whose kernel error bound is still under its 16 s cap, do not.
-# fleet_ticket_alerts_test.go runs them when promtool is on PATH.
+# fleet_ticket_alerts_test.go runs them when promtool is on PATH. The
+# Helm chart leaves these two alerts out, so they run on the setup file
+# only; SandboxdClockSkew's tests are in sandboxd-clock-skew.test.yaml.
 # promtool's clock starts at 0.
 rule_files:
   - ../sandboxd-alerts.yml
@@ -134,39 +135,3 @@ tests:
               summary: "a host's clock is more than 5 seconds off"
               description: "s6:9100's clock has been 7 s from the Prometheus server's clock for 2 minutes. On a cell server this matters for fleet tickets: the replay fence holds while the servers' clocks are within 10 seconds of each other. Fix the time source. If the skew passed 10 seconds, treat tickets taken around a leader election in that time as possibly run twice."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md#server-clock-far-off-sandboxdserverclockoffset"
-
-  # sandboxd's own clock, on an install with no node_exporter: the same
-  # rule. w1 is 7 s ahead and w3 8 s behind; w2 is 4 s ahead.
-  - interval: 1m
-    input_series:
-      - series: 'aerolvm_time_seconds{instance="w1:8080",job="sandboxd"}'
-        values: '7+60x10'
-      - series: 'aerolvm_time_seconds{instance="w2:8080",job="sandboxd"}'
-        values: '4+60x10'
-      - series: 'aerolvm_time_seconds{instance="w3:8080",job="sandboxd"}'
-        values: '-8+60x10'
-    alert_rule_test:
-      - eval_time: 1m
-        alertname: SandboxdClockSkew
-        exp_alerts: []
-      - eval_time: 3m
-        alertname: SandboxdClockSkew
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              component: fleet-tickets
-              instance: "w1:8080"
-              job: sandboxd
-            exp_annotations:
-              summary: "a host's clock is more than 5 seconds off"
-              description: "w1:8080's clock has been 7 s from the Prometheus server's clock for 2 minutes. On a cell server this matters for fleet tickets: the replay fence holds while the servers' clocks are within 10 seconds of each other. Fix the time source. If the skew passed 10 seconds, treat tickets taken around a leader election in that time as possibly run twice."
-              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md#clock-skew-sandboxdclockskew"
-          - exp_labels:
-              severity: warning
-              component: fleet-tickets
-              instance: "w3:8080"
-              job: sandboxd
-            exp_annotations:
-              summary: "a host's clock is more than 5 seconds off"
-              description: "w3:8080's clock has been 8 s from the Prometheus server's clock for 2 minutes. On a cell server this matters for fleet tickets: the replay fence holds while the servers' clocks are within 10 seconds of each other. Fix the time source. If the skew passed 10 seconds, treat tickets taken around a leader election in that time as possibly run twice."
-              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md#clock-skew-sandboxdclockskew"

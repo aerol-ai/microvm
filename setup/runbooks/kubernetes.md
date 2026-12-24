@@ -1268,6 +1268,27 @@ See [the runbook](cluster-brake.md#sandboxdclustergracebelowworkerlease).
 
 See [the runbook](cluster-brake.md#sandboxdclusterlinkserversmissing).
 
+## SandboxdClockSkew
+
+**What it means.** A pod's clock has been more than 5 seconds from the
+Prometheus server's clock for 2 minutes. On a BYOC cell's server this
+matters for fleet tickets: their replay fence holds while the servers'
+clocks are within 10 seconds of each other. It is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Clock skew](byoc-fleet-tickets.md#clock-skew-sandboxdclockskew).
+
+**Check.** A pod reads its node's clock, so fix the time source on the
+node that runs the pod (the alert's `instance` is the pod). Also check the
+clock of the node that runs Prometheus: a skew on every pod at once is
+usually Prometheus's own clock.
+
+The chart leaves out the setup file's two node_exporter clock alerts
+(`SandboxdServerClockOffset` and `SandboxdServerClockNotSynced`): on a
+shared cluster they would fire for every node. This alert already reads
+the clock of each node that runs a sandboxd pod, and kube-prometheus-stack's
+node alerts, `NodeClockSkewDetected` and `NodeClockNotSynchronising`,
+watch every node's clock.
+
 ## Alerts still to come
 
 The plan lists these alerts too. They wait on a metric or on a later phase:
