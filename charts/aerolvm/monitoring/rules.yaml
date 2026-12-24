@@ -188,6 +188,21 @@ groups:
           description: "A server with the aerolvm.io/maintenance annotation runs no sandboxd, and the operator replaces no lost server until every maintenance annotation is gone."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmservermaintenancetoolong"
 
+      # The shared CRDs (Phase 5 item 2, ER20): a CRD older than the
+      # operator drops the fields the operator writes. With upgradeCRDs on,
+      # the chart's hook updates the CRDs before the new operator starts,
+      # so this fires only when CRDs are applied by hand and one was missed.
+      - alert: AerolVMCRDsBehind
+        expr: max by (namespace, crd) (aerolvm_operator_crd_behind) > 0
+        for: 30m
+        labels:
+          severity: warning
+          component: operator
+        annotations:
+          summary: "The AerolVM CRD {{ $labels.crd }} is older than the operator"
+          description: "The CRD comes from an older release than the operator, or names no release. The Kubernetes API server drops the fields the CRD lacks from what the operator writes, so new status fields are lost. Apply this release's CRDs."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcrdsbehind"
+
   # Room for new sandboxes, on the workers' own numbers.
   - name: aerolvm.kubernetes.capacity
     rules:

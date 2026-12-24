@@ -813,6 +813,27 @@ jobs:
           mv values.stamped charts/aerolvm/values.yaml
           grep -qx "    aerolvm-operator: $OPERATOR_DIGEST" charts/aerolvm/values.yaml
 
+      # The CRDs are cluster-wide, so two AerolVM installs in one cluster
+      # share them. Each CRD names its release, and the chart's CRD upgrade
+      # hook never replaces a CRD with an older release's (aerolvm-operator
+      # --apply-crds); a CRD that names none counts as the oldest. The
+      # operator's crds_test.go runs this step on a copy of the CRDs.
+      - name: Write the release into the chart's CRDs
+        run: |
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::release tag '$VERSION' is not vMAJOR.MINOR.PATCH"
+            exit 1
+          fi
+          for f in charts/aerolvm/crds/*.yaml; do
+            if [[ "$(grep -cx '  annotations:' "$f")" != 1 ]]; then
+              echo "::error::$f must have exactly one line '  annotations:' (metadata.annotations) for this step to fill"
+              exit 1
+            fi
+            awk '{ print } $0 == "  annotations:" { print "    aerolvm.io/release: " ENVIRON["VERSION"] }' "$f" > crd.stamped
+            mv crd.stamped "$f"
+            grep -qx "    aerolvm.io/release: $VERSION" "$f"
+          done
+
       - name: Package and push
         env:
           GHCR_USER: ${{ github.actor }}

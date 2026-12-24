@@ -4216,6 +4216,9 @@ func load(keyTool bool) (Config, error) {
 	if err := validateTLSIssuer(cfg); err != nil {
 		return Config{}, err
 	}
+	if _, err := CaddyAdminSocket(cfg.CaddyAdminURL); err != nil {
+		return Config{}, err
+	}
 
 	if cfg.EnableCustomDomains {
 		// Custom-domain ingress relies on a wildcard cert under Domain and a

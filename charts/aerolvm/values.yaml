@@ -1090,9 +1090,11 @@ cluster:
     replicas: 2
     # Helm installs the CRDs on the first install only. On: a short Job
     # before each `helm upgrade` updates AerolVM's two CRDs to this chart's
-    # (its role may update only those two). Off when someone else manages
-    # CRDs (Argo CD applies crds/ itself); then apply charts/aerolvm/crds/
-    # before each upgrade.
+    # (its role may update only those two). CRDs are cluster-wide: the Job
+    # keeps CRDs from a newer release (aerolvm.io/release), which another
+    # install may have put there, and says so in a Warning event. Off when
+    # someone else manages CRDs (Argo CD applies crds/ itself); then apply
+    # charts/aerolvm/crds/ before each upgrade.
     upgradeCRDs: true
     # Run every release image by the digest its tag named when the
     # operator first met the version, so a tag moved in the registry or a

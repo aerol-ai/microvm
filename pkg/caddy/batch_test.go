@@ -27,12 +27,24 @@ type fullCaddy struct {
 
 func newFullCaddy(t *testing.T, cfg string) (*fullCaddy, *Client) {
 	t.Helper()
+	f := newFullCaddyFake(t, cfg)
+	srv := httptest.NewServer(f.handler())
+	t.Cleanup(srv.Close)
+	c := New(config.Config{EnableCaddy: true, CaddyAdminURL: srv.URL, CaddyServerID: "srv0", Domain: "d.test", L4TLSListen: ":443", L4TLSFallback: "127.0.0.1:8443", HTTPClientTimeout: 5 * time.Second})
+	return f, c
+}
+
+func newFullCaddyFake(t *testing.T, cfg string) *fullCaddy {
+	t.Helper()
 	var root any
 	if err := json.Unmarshal([]byte(cfg), &root); err != nil {
 		t.Fatal(err)
 	}
-	f := &fullCaddy{emu: newConfigEmulator(root)}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return &fullCaddy{emu: newConfigEmulator(root)}
+}
+
+func (f *fullCaddy) handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if r.URL.Path == "/load" {
@@ -51,10 +63,7 @@ func newFullCaddy(t *testing.T, cfg string) (*fullCaddy, *Client) {
 		resp, _ := f.emu.RoundTrip(r)
 		w.WriteHeader(resp.StatusCode)
 		_, _ = io.Copy(w, resp.Body)
-	}))
-	t.Cleanup(srv.Close)
-	c := New(config.Config{EnableCaddy: true, CaddyAdminURL: srv.URL, CaddyServerID: "srv0", Domain: "d.test", L4TLSListen: ":443", L4TLSFallback: "127.0.0.1:8443", HTTPClientTimeout: 5 * time.Second})
-	return f, c
+	})
 }
 
 func (f *fullCaddy) counts() (loads, writes int) {

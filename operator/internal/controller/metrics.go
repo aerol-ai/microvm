@@ -83,10 +83,15 @@ var (
 		Name: "aerolvm_sub_ca_not_after_seconds",
 		Help: "When the orchestrator sub-CA runs out, in Unix seconds: on the cell, the certificate its CA issuer signs with; on the customer's side, the one the open renewal replaces, or the new one once installed (ER20).",
 	}, []string{"aerolcluster_namespace", "aerolcluster"})
+	// One per AerolVM CRD (crd_release.go).
+	crdsBehind = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "aerolvm_operator_crd_behind",
+		Help: "1 when this AerolVM CRD on the cluster comes from an older release than the operator, or names no release: the API server drops the fields it lacks from the operator's writes. 0 when it is not older. Absent while the operator cannot read it, and on an operator that is not a release build.",
+	}, []string{"crd"})
 )
 
 func init() {
 	metrics.Registry.MustRegister(reconcileErrors, nodeStates, workerPodsLost, decommissionSeconds,
 		upgradeStepFailures, joinTokenErrors, joinRequests, maintenanceServers, nodeCertsPending, certRenewalFailures, egressFloorReadErrors, sandboxPodsSwept,
-		workerCARestored, gatewayPoliciesRestored, edgeDNSOK, subCANotAfter)
+		workerCARestored, gatewayPoliciesRestored, edgeDNSOK, subCANotAfter, crdsBehind)
 }

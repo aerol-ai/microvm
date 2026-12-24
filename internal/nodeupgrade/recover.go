@@ -84,6 +84,14 @@ func (u *Upgrader) resolve(ctx context.Context, st *State, dbSafe bool) (bool, e
 	}
 	var problems []error
 	revertedSandboxd := false
+	// A move of Caddy's admin API to TCP that started is finished, whichever
+	// way the op settles: every build reaches TCP, and Caddy, the Caddyfile
+	// and sandboxd's env files agree again before any of them restarts.
+	if st.CaddyAdmin == caddyAdminMoving {
+		if err := u.moveCaddyAdminToTCP(ctx, st); err != nil {
+			problems = append(problems, err)
+		}
+	}
 	if phase != PhaseRevert && allNewInPlace(st) {
 		if st.CaddyRestart && !st.CaddyRestarted {
 			if err := u.Host.RestartUnit(ctx, caddyUnit); err != nil {
