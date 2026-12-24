@@ -85,6 +85,11 @@ func TestRolePermissionMatrix(t *testing.T) {
 		{"pre-roles scoped literal", Access{Identity: Identity{OwnerRef: "acct"}}, set(r, s, w, x, ar, au)},
 		// A principal with no role holds nothing: fail closed.
 		{"principal without a role", Access{Fleet: true, Principal: Principal{Kind: PrincipalToken, ID: "tok"}}, set(au)},
+		// The enrollment credential holds nothing, not even
+		// "authenticated": each route it may call grants it by name
+		// (apihttp.Router.Enrollment).
+		{"enrollment credential", boundAccess(PrincipalToken, RoleEnrollment, FleetTeam), set()},
+		{"enrollment misbound to a team", boundAccess(PrincipalToken, RoleEnrollment, "payments"), set()},
 	}
 	for _, tc := range cases {
 		for _, p := range allPermissions {
@@ -105,7 +110,7 @@ func mustControlPlane(t *testing.T, id Identity) Access {
 }
 
 func TestRoleAndPermissionFleetRules(t *testing.T) {
-	for role, want := range map[Role]bool{RoleViewer: false, RoleRunner: false, RoleAuditor: true, RoleAdmin: true, "": false} {
+	for role, want := range map[Role]bool{RoleViewer: false, RoleRunner: false, RoleAuditor: true, RoleAdmin: true, RoleEnrollment: true, "": false} {
 		if role.RequiresFleet() != want {
 			t.Errorf("%q.RequiresFleet() = %v, want %v", role, !want, want)
 		}

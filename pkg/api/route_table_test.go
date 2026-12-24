@@ -138,14 +138,38 @@ var aerolOnRemoteCellRoutes = []string{
 	"PUT /v1/cluster/upgrade/files/{sha256}",
 }
 
+// enrollmentRoutes are the routes a remote cell's operator calls with the
+// enrollment credential (Phase 5 item 3). Adding to it lets a credential
+// kept in the customer's cluster call a route on Aerol's cell, a decision
+// a reviewer must see here. A server join token is never one of them: the
+// join-token grant takes worker and gateway tokens only.
+var enrollmentRoutes = []string{
+	"DELETE /v1/cluster/nodes/{id}",
+	"GET /v1/cluster/members",
+	"GET /v1/cluster/nodes/{id}",
+	"GET /v1/cluster/nodes/{id}/audit-export",
+	"GET /v1/cluster/nodes/{id}/upgrade-prepare",
+	"GET /v1/cluster/upgrade",
+	"GET /v1/whoami",
+	"POST /v1/cluster/join-tokens",
+	"POST /v1/cluster/nodes/{id}/cordon",
+	"POST /v1/cluster/nodes/{id}/evacuate",
+	"POST /v1/cluster/nodes/{id}/gone",
+	"POST /v1/cluster/nodes/{id}/upgrade-prepare",
+}
+
 // TestRouteTableRules holds the columns to the rules the plan sets, read
 // against each route's own permission, so a row cannot quietly drift.
 func TestRouteTableRules(t *testing.T) {
-	all := map[string]string{} // pattern -> permission tag
+	all := map[string]string{}   // pattern -> permission tag
+	granted := map[string]bool{} // patterns whose route grants the enrollment credential
 	for _, s := range routeTableConfigs() {
 		for pattern, h := range registeredRoutes(t, s) {
 			if rh, ok := apihttp.RouteOf(h); ok {
 				all[pattern] = rh.PermissionTag()
+				if rh.EnrollmentGrant() != nil {
+					granted[pattern] = true
+				}
 			} else {
 				all[pattern] = "public"
 			}
@@ -153,7 +177,7 @@ func TestRouteTableRules(t *testing.T) {
 	}
 	var gotOrch = map[routetable.Listener][]string{}
 	gotTicket := map[string]string{}
-	var gotAerol []string
+	var gotAerol, gotEnroll []string
 	for _, l := range routetable.Listeners() {
 		for _, p := range routetable.Patterns(l) {
 			row, _ := routetable.Lookup(l, p)
@@ -186,12 +210,18 @@ func TestRouteTableRules(t *testing.T) {
 			if row.BodyInPath && (!strings.HasPrefix(p, "PUT ") || !strings.HasSuffix(p, "/{sha256}")) {
 				t.Errorf("%s %q: only an upload named by its {sha256} carries its body hash in its path", l, p)
 			}
+			if row.Allows(routetable.Enrollment) {
+				gotEnroll = append(gotEnroll, p)
+				if l != routetable.API || row.SandboxData || !row.Allows(routetable.Customer) {
+					t.Errorf("%s %q: the enrollment credential calls customer API routes with no sandbox data", l, p)
+				}
+			}
 			if row.Callers == 0 {
 				t.Errorf("%s %q: nobody may call it", l, p)
 			}
 			switch l {
 			case routetable.Internal:
-				if row.Allows(routetable.Anyone|routetable.Customer|routetable.FleetTicket) || !row.Allows(routetable.Peer) {
+				if row.Allows(routetable.Anyone|routetable.Customer|routetable.FleetTicket|routetable.Enrollment) || !row.Allows(routetable.Peer) {
 					t.Errorf("internal %q: only cluster nodes reach the internal listener", p)
 				}
 			case routetable.Join:
@@ -214,6 +244,14 @@ func TestRouteTableRules(t *testing.T) {
 	if !slices.Equal(gotAerol, aerolOnRemoteCellRoutes) {
 		t.Errorf("Aerol-only routes on a remote cell = %v, want %v", gotAerol, aerolOnRemoteCellRoutes)
 	}
+	if !slices.Equal(gotEnroll, enrollmentRoutes) {
+		t.Errorf("enrollment routes = %v, want %v", gotEnroll, enrollmentRoutes)
+	}
+	// The rows and the grants in pkg/api/v1's route table name the same
+	// routes: a grant with no row, or a row with no grant, fails here.
+	if got := slices.Sorted(maps.Keys(granted)); !slices.Equal(got, enrollmentRoutes) {
+		t.Errorf("routes that grant the enrollment credential = %v, want the table's %v", got, enrollmentRoutes)
+	}
 
 	for pattern, perm := range all {
 		row, _ := routetable.Lookup(routetable.API, pattern)
@@ -224,7 +262,7 @@ func TestRouteTableRules(t *testing.T) {
 				t.Errorf("%q is public: its row's callers are Anyone alone", pattern)
 			}
 		case perm == string(controlplane.PermClusterInternal):
-			if row.Allows(routetable.Anyone|routetable.Customer|routetable.FleetTicket) || !row.Allows(routetable.Peer) {
+			if row.Allows(routetable.Anyone|routetable.Customer|routetable.FleetTicket|routetable.Enrollment) || !row.Allows(routetable.Peer) {
 				t.Errorf("%q (cluster.internal) is a peer route: Peer, and Orchestrator only on the allow-list", pattern)
 			}
 		default:
