@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -248,13 +249,13 @@ func TestOpenKnownAnswer(t *testing.T) {
 
 // No print or log of a key, a state or a read shows a seed, in any form.
 func TestSeedsNeverPrinted(t *testing.T) {
-	st := goodState()
+	st := goodStateV2()
 	l := Loaded{State: st, RingKeyID: 2}
 	var logged bytes.Buffer
-	slog.New(slog.NewJSONHandler(&logged, nil)).Info("x", "state", st, "loaded", l, "key", st.TokenKeys[0])
-	slog.New(slog.NewTextHandler(&logged, nil)).Info("x", "state", st, "loaded", l, "key", st.TokenKeys[0])
-	out := fmt.Sprintf("%v %+v %#v %s %v %+v %#v", st, st, st, st.TokenKeys, l, l, l) + logged.String()
-	for _, k := range st.TokenKeys {
+	slog.New(slog.NewJSONHandler(&logged, nil)).Info("x", "state", st, "loaded", l, "key", st.TokenKeys[0], "approval", st.ApprovalKeys[1])
+	slog.New(slog.NewTextHandler(&logged, nil)).Info("x", "state", st, "loaded", l, "key", st.TokenKeys[0], "approval", st.ApprovalKeys[1])
+	out := fmt.Sprintf("%v %+v %#v %s %s %v %+v %#v", st, st, st, st.TokenKeys, st.ApprovalKeys, l, l, l) + logged.String()
+	for _, k := range append(slices.Clone(st.TokenKeys), st.ApprovalKeys...) {
 		for _, form := range []string{
 			fmt.Sprint(k.Seed[:4])[1:8], // "7 7 7 7"
 			fmt.Sprintf("%#v", k.Seed[:4])[7:],
@@ -266,7 +267,7 @@ func TestSeedsNeverPrinted(t *testing.T) {
 			}
 		}
 	}
-	for _, want := range []string{"1073741825", "token_key_ids", "generation"} {
+	for _, want := range []string{"1073741825", "token_key_ids", "approval_key_ids", "generation"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("the output lost %q:\n%s", want, out)
 		}

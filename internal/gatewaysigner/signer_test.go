@@ -5,9 +5,12 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -53,8 +56,15 @@ func emptySecret() *fakeAPI { return &fakeAPI{exists: true} }
 func (f *fakeAPI) writes() int { f.mu.Lock(); defer f.mu.Unlock(); return f.version }
 
 // verifyEntries checks entries as a worker does, under ring's verify keys,
-// and returns them by key id.
+// and returns the sandbox-token ones by key id (entriesOf).
 func verifyEntries(t *testing.T, ring *secrets.Cipher, entries [][]byte) map[uint32]signedkey.Entry {
+	t.Helper()
+	return entriesOf(t, ring, entries, signedkey.UseSandboxToken)
+}
+
+// entriesOf checks every entry under its own use, as a worker does, and
+// returns the ones of use by key id.
+func entriesOf(t *testing.T, ring *secrets.Cipher, entries [][]byte, use signedkey.Use) map[uint32]signedkey.Entry {
 	t.Helper()
 	ks, err := signing.NewKeySet(ring.RingVerifyKeys()...)
 	if err != nil {
@@ -63,14 +73,19 @@ func verifyEntries(t *testing.T, ring *secrets.Cipher, entries [][]byte) map[uin
 	out := map[uint32]signedkey.Entry{}
 	for _, raw := range entries {
 		e, _, err := signedkey.Verify(ks, signedkey.UseSandboxToken, raw)
+		if errors.Is(err, signedkey.ErrWrongUse) {
+			e, _, err = signedkey.Verify(ks, signedkey.UseApproval, raw)
+		}
 		if err != nil {
 			t.Fatalf("an entry does not verify: %v", err)
 		}
-		kid, ok := e.TokenKeyID()
-		if !ok {
-			t.Fatalf("entry %q has no token key id", e.KeyID)
+		kid, err := strconv.ParseUint(e.KeyID, 10, 32)
+		if err != nil || uint32(kid)&TokenKeyIDBit == 0 {
+			t.Fatalf("entry %q has no gateway key id", e.KeyID)
 		}
-		out[kid] = e
+		if e.Use == use {
+			out[uint32(kid)] = e
+		}
 	}
 	return out
 }
@@ -95,7 +110,8 @@ func currentID(t *testing.T, g *Signer) uint32 {
 }
 
 // A new cell: the cell has answered and holds nothing, so the first
-// gateway makes generation 1, signs with key 1, and its entries verify.
+// gateway makes generation 1, signs with token key 1 and approval key 1,
+// and its entries verify, each under its own use.
 func TestSignerFirstState(t *testing.T) {
 	ring, f := dataRing(t), emptySecret()
 	g := signerOn(t, f, ring, newClock())
@@ -110,7 +126,7 @@ func TestSignerFirstState(t *testing.T) {
 		t.Fatalf("current key = %d", kid)
 	}
 	gen, entries, err := g.Entries()
-	if err != nil || gen != 1 || len(entries) != 1 {
+	if err != nil || gen != 1 || len(entries) != 2 {
 		t.Fatalf("Entries = %d, %d, %v", gen, len(entries), err)
 	}
 	got := verifyEntries(t, ring, entries)
@@ -118,6 +134,12 @@ func TestSignerFirstState(t *testing.T) {
 	_, priv, _ := g.SandboxTokenSigner()
 	if e.Generation != 1 || !e.NotAfter.IsZero() || !bytes.Equal(e.Public.(ed25519.PublicKey), priv.Public().(ed25519.PublicKey)) {
 		t.Fatalf("entry = %+v", e)
+	}
+	a := entriesOf(t, ring, entries, signedkey.UseApproval)[TokenKeyIDBit|1]
+	kid, apriv, err := g.ApprovalSigner()
+	if err != nil || kid != TokenKeyIDBit|1 || a.Generation != 1 || !a.NotAfter.IsZero() ||
+		!bytes.Equal(a.Public.(ed25519.PublicKey), apriv.Public().(ed25519.PublicKey)) || apriv.Equal(priv) {
+		t.Fatalf("approval entry = %+v, signer %d, %v", a, kid, err)
 	}
 	// A second pass reads the same state and writes nothing.
 	if st := mustSync(t, g, 1, true); st.Generation != 1 || f.writes() != 1 {
@@ -391,7 +413,9 @@ func TestSignerEntries(t *testing.T) {
 	mustSync(t, g, 1, true) // generation 2: key 1 retires
 	_, a, _ := g.Entries()
 	_, b, _ := g.Entries()
-	if len(a) != 2 || !bytes.Equal(a[0], b[0]) || !bytes.Equal(a[1], b[1]) {
+	// Token keys 1 (ending) and 2, and approval key 1, which a ring
+	// promote leaves as it is.
+	if len(a) != 3 || !bytes.Equal(a[0], b[0]) || !bytes.Equal(a[1], b[1]) || !bytes.Equal(a[2], b[2]) {
 		t.Fatal("two reads of one generation differ")
 	}
 	a[0][0] ^= 1 // a caller's copy is its own
@@ -400,8 +424,11 @@ func TestSignerEntries(t *testing.T) {
 	}
 	clock.add(SignLead + testMaxTTL + sandboxtoken.ClockSkew)
 	_, c, err := g.Entries()
-	if err != nil || len(c) != 1 {
+	if err != nil || len(c) != 2 {
 		t.Fatalf("after key 1 ended: %d entries, %v", len(c), err)
+	}
+	if _, ok := entriesOf(t, ring, c, signedkey.UseApproval)[TokenKeyIDBit|1]; !ok {
+		t.Fatal("the approval key's entry is gone")
 	}
 	if _, ok := verifyEntries(t, ring, c)[TokenKeyIDBit|2]; !ok {
 		t.Fatal("the current key's entry is gone")
@@ -447,6 +474,7 @@ func TestRotateBoundsTheKeys(t *testing.T) {
 		{ID: TokenKeyIDBit | 5, Seed: key(5), Created: 1, NotAfter: now.Unix() + 20},
 		{ID: TokenKeyIDBit | 9, Seed: key(9), Created: 1},
 	}}
+	st.ApprovalKeys = []ApprovalKey{{ID: TokenKeyIDBit | 9, Seed: key(19), Created: 1}}
 	next, err := rotate(st, 10, now, testMaxTTL, bytes.NewReader(key(10)))
 	if err != nil {
 		t.Fatal(err)
@@ -647,5 +675,243 @@ func TestSignerSealedWith(t *testing.T) {
 	}
 	if _, _, _, err := g.SealedWith(); !errors.Is(err, ErrNotSigning) || !strings.Contains(err.Error(), string(PhaseUnreachable)) {
 		t.Fatalf("after reads failed: %v", err)
+	}
+}
+
+// A rotation writes the state it read forward: the approval keys, the
+// identity floor and the revoked list are the customer's, not the ring's,
+// so a ring promote or a rolled-back Secret never drops them. A dropped
+// approval key would stop every signed token record and approval from
+// checking; a dropped revoked list would bring revoked tokens back.
+func TestSignerRotationKeepsTheApprovalState(t *testing.T) {
+	v2 := func(clock *testClock) State {
+		now := clock.now().Unix()
+		s := goodState()
+		s.TokenKeys = []TokenKey{{ID: TokenKeyIDBit | 4, Seed: key(8), Created: now - 3600}}
+		s.ApprovalKeys = []ApprovalKey{{ID: TokenKeyIDBit | 2, Seed: key(9), Created: now - 7200}}
+		s.Identity = &IdentityFloor{Version: 7, ContentSHA256: key(11), Approval: []byte("signed approval"), HelmSHA256: key(12)}
+		s.Revoked = map[string]int64{"tok_0123456789ab": now + 86400}
+		return s
+	}
+	for _, tc := range []struct {
+		name      string
+		published uint64
+		promote   bool
+		gen       uint64
+	}{
+		{"a ring promote", 4, true, 5},
+		{"a rolled-back Secret", 9, false, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ring, f, clock := dataRing(t), emptySecret(), newClock()
+			want := v2(clock)
+			sealed, _, err := Seal(ring, "aerolvm/t-gateway-signer", want)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.set(func(f *fakeAPI) { f.data = map[string]any{SecretDataKey: base64.StdEncoding.EncodeToString(sealed)} })
+			if tc.promote {
+				if err := ring.SetRing([]secrets.RingKey{{ID: 0}, {ID: 1, Key: key(3), Current: true}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			g := signerOn(t, f, ring, clock)
+			if st := mustSync(t, g, tc.published, true); st.Generation != tc.gen || f.writes() != 1 {
+				t.Fatalf("Sync = %+v, writes %d", st, f.writes())
+			}
+			got := g.loaded.State
+			if !reflect.DeepEqual(got.ApprovalKeys, want.ApprovalKeys) || !reflect.DeepEqual(got.Identity, want.Identity) ||
+				!reflect.DeepEqual(got.Revoked, want.Revoked) {
+				t.Fatalf("the rotation wrote approval keys %v, identity %+v, revoked %v; want %v, %+v, %v",
+					got.ApprovalKeys, got.Identity, got.Revoked, want.ApprovalKeys, want.Identity, want.Revoked)
+			}
+		})
+	}
+}
+
+// A state's clone is its own: a change to the clone's lists, floor or
+// revoked list leaves the state it came from as it was. rotate writes the
+// clone, while the signer may still hold the state it read.
+func TestStateCloneSharesNothing(t *testing.T) {
+	st := goodStateV2()
+	want := goodStateV2()
+	c := st.clone()
+	if !reflect.DeepEqual(c, st) {
+		t.Fatalf("clone = %+v", c)
+	}
+	c.TokenKeys[0].NotAfter = 1
+	c.ApprovalKeys[0].Created = 2
+	c.Identity.Version = 99
+	c.Revoked["tok_0123456789ab"] = 3
+	c.Revoked["tok_0000000000aa"] = 4
+	if !reflect.DeepEqual(st, want) {
+		t.Fatalf("a change to the clone changed the state: %+v", st)
+	}
+	if empty := (State{Version: 1, Generation: 1}).clone(); empty.Identity != nil || empty.Revoked != nil || empty.ApprovalKeys != nil {
+		t.Fatalf("clone of a state with no version 2 fields = %+v", empty)
+	}
+}
+
+// A state a version 1 build wrote has no approval key. The pass adds one by
+// a rotation, the Secret first, so the new key's entry is published under
+// a new generation before anything it signs is sent. A newer build's state
+// is never written over, so a gateway with one and no approval key signs
+// no records.
+func TestSignerAddsAnApprovalKey(t *testing.T) {
+	ring, f, clock := dataRing(t), emptySecret(), newClock()
+	v1 := goodState()
+	v1.Version = 1
+	plain, err := json.Marshal(v1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seal writes only this build's version; a version 1 build sealed this.
+	sealed, err := ring.EncryptWithAAD(plain, stateAAD("aerolvm/t-gateway-signer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.set(func(f *fakeAPI) { f.data = map[string]any{SecretDataKey: base64.StdEncoding.EncodeToString(sealed)} })
+	g := signerOn(t, f, ring, clock)
+	if st := mustSync(t, g, 4, true); st.Generation != 5 || f.writes() != 1 {
+		t.Fatalf("Sync = %+v, writes %d", st, f.writes())
+	}
+	got := g.loaded.State
+	a, ok := got.CurrentApproval()
+	if got.Version != StateVersion || !ok || a.ID != TokenKeyIDBit|5 || len(got.ApprovalKeys) != 1 {
+		t.Fatalf("state = %+v", got)
+	}
+	kid, _, err := g.ApprovalSigner()
+	_, entries, _ := g.Entries()
+	if err != nil || kid != a.ID || len(entriesOf(t, ring, entries, signedkey.UseApproval)) != 1 {
+		t.Fatalf("ApprovalSigner = %d, %v; entries %d", kid, err, len(entries))
+	}
+	// The next pass has what it needs: no write.
+	if st := mustSync(t, g, 5, true); st.Generation != 5 || f.writes() != 1 {
+		t.Fatalf("second pass: %+v, writes %d", st, f.writes())
+	}
+
+	newer := fmt.Sprintf(`{"version":%d,"generation":4,"token_keys":[{"id":1073741826,"seed":"CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg=","created":1800080000}]}`, StateVersion+1)
+	sealed, err = ring.EncryptWithAAD([]byte(newer), stateAAD("aerolvm/t-gateway-signer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2 := emptySecret()
+	f2.set(func(f *fakeAPI) { f.data = map[string]any{SecretDataKey: base64.StdEncoding.EncodeToString(sealed)} })
+	g2 := signerOn(t, f2, ring, clock)
+	mustSync(t, g2, 4, true)
+	if _, _, err := g2.ApprovalSigner(); !errors.Is(err, ErrNotSigning) || f2.writes() != 0 {
+		t.Fatalf("a newer state with no approval key: %v, writes %d", err, f2.writes())
+	}
+}
+
+// The approval key signs only while the gateway signs, by the token key's
+// lead rule: a new current key waits SignLead, and the key on its way out
+// signs meanwhile.
+func TestSignerApprovalSigner(t *testing.T) {
+	ring, f, clock := dataRing(t), emptySecret(), newClock()
+	g := signerOn(t, f, ring, clock)
+	if _, _, err := g.ApprovalSigner(); !errors.Is(err, ErrNotSigning) {
+		t.Fatalf("before a read: %v", err)
+	}
+	now := clock.now().Unix()
+	st := goodState()
+	st.TokenKeys = []TokenKey{{ID: TokenKeyIDBit | 4, Seed: key(8), Created: now - 3600}}
+	st.ApprovalKeys = []ApprovalKey{
+		{ID: TokenKeyIDBit | 2, Seed: key(9), Created: now - 7200, NotAfter: now + 86400},
+		{ID: TokenKeyIDBit | 3, Seed: key(10), Created: now - 30},
+	}
+	sealed, _, err := Seal(ring, "aerolvm/t-gateway-signer", st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.set(func(f *fakeAPI) { f.data = map[string]any{SecretDataKey: base64.StdEncoding.EncodeToString(sealed)} })
+	mustSync(t, g, 4, true)
+	if kid, _, err := g.ApprovalSigner(); err != nil || kid != TokenKeyIDBit|2 {
+		t.Fatalf("in the lead: %d, %v", kid, err)
+	}
+	clock.add(SignLead)
+	kid, priv, err := g.ApprovalSigner()
+	if err != nil || kid != TokenKeyIDBit|3 || !priv.Equal(ed25519.NewKeyFromSeed(key(10))) {
+		t.Fatalf("after the lead: %d, %v", kid, err)
+	}
+	// No good read for longer than FreshFor: no signing.
+	f.set(func(f *fakeAPI) { f.code = http.StatusInternalServerError })
+	clock.add(FreshFor + time.Second)
+	if _, err := g.Sync(context.Background(), 4, true); err == nil {
+		t.Fatal("a failed read passed")
+	}
+	if _, _, err := g.ApprovalSigner(); !errors.Is(err, ErrNotSigning) {
+		t.Fatalf("after FreshFor: %v", err)
+	}
+}
+
+// The revoked list is served from the last good read, even past FreshFor:
+// a list read before an outage still names tokens the customer revoked.
+// A caller's copy is its own. A Secret found empty drops it.
+func TestSignerRevoked(t *testing.T) {
+	ring, f, clock := dataRing(t), emptySecret(), newClock()
+	g := signerOn(t, f, ring, clock)
+	if l, ok := g.Revoked(); ok || l != nil {
+		t.Fatalf("before a read: %v, %v", l, ok)
+	}
+	st := goodState()
+	st.ApprovalKeys = []ApprovalKey{{ID: TokenKeyIDBit | 3, Seed: key(10), Created: 1_800_000_000}}
+	st.Revoked = map[string]int64{"tok_0123456789ab": clock.now().Unix() + 3600}
+	sealed, _, err := Seal(ring, "aerolvm/t-gateway-signer", st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.set(func(f *fakeAPI) { f.data = map[string]any{SecretDataKey: base64.StdEncoding.EncodeToString(sealed)} })
+	mustSync(t, g, 4, true)
+	l, ok := g.Revoked()
+	if !ok || !reflect.DeepEqual(l, st.Revoked) {
+		t.Fatalf("Revoked = %v, %v", l, ok)
+	}
+	l["tok_0000000000aa"] = 1
+	f.set(func(f *fakeAPI) { f.code = http.StatusInternalServerError })
+	clock.add(FreshFor + time.Minute)
+	if _, err := g.Sync(context.Background(), 4, true); err == nil {
+		t.Fatal("a failed read passed")
+	}
+	if l, ok := g.Revoked(); !ok || !reflect.DeepEqual(l, st.Revoked) {
+		t.Fatalf("after FreshFor, or after a caller's change: %v, %v", l, ok)
+	}
+	// A wiped Secret, and no word from the cell yet: the gateway drops
+	// what it held and has no list to serve.
+	f.set(func(f *fakeAPI) { f.code, f.data = 0, nil })
+	if st := mustSync(t, g, 0, false); st.Phase != PhaseWaitingForCell {
+		t.Fatalf("after a wipe: %+v", st)
+	}
+	if l, ok := g.Revoked(); ok || l != nil {
+		t.Fatalf("after a wipe: %v, %v", l, ok)
+	}
+}
+
+// A rotation keeps a live approval key on its way out, drops one that has
+// ended, and adds a current key when none is left. A key it cannot make
+// fails the whole write.
+func TestRotateApprovalKeys(t *testing.T) {
+	now := time.Unix(1_900_000_000, 0)
+	st := goodState()
+	st.ApprovalKeys = []ApprovalKey{
+		{ID: TokenKeyIDBit | 1, Seed: key(9), Created: 1, NotAfter: now.Unix()}, // ended now
+		{ID: TokenKeyIDBit | 3, Seed: key(10), Created: 2},
+	}
+	next, err := rotate(st, 5, now, testMaxTTL, bytes.NewReader(key(5)))
+	if err != nil || len(next.ApprovalKeys) != 1 || next.ApprovalKeys[0].ID != TokenKeyIDBit|3 {
+		t.Fatalf("rotate = %v, %v", next.ApprovalKeys, err)
+	}
+	st.ApprovalKeys = []ApprovalKey{{ID: TokenKeyIDBit | 1, Seed: key(9), Created: 1, NotAfter: now.Unix() + 60}}
+	next, err = rotate(st, 5, now, testMaxTTL, bytes.NewReader(append(key(5), key(6)...)))
+	if err != nil || len(next.ApprovalKeys) != 2 || next.ApprovalKeys[1].ID != TokenKeyIDBit|5 || next.ApprovalKeys[1].NotAfter != 0 {
+		t.Fatalf("rotate with no current approval key = %v, %v", next.ApprovalKeys, err)
+	}
+	// One key's worth of randomness: the token key is made, the approval
+	// key is not, and nothing is returned.
+	if _, err := rotate(goodState(), 5, now, testMaxTTL, bytes.NewReader(key(5))); err == nil {
+		t.Fatal("a rotation that could not make its approval key")
+	}
+	if _, err := firstState(1, now, bytes.NewReader(key(1))); err == nil {
+		t.Fatal("a first state that could not make its approval key")
 	}
 }

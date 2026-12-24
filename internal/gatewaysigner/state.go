@@ -35,6 +35,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 
 	"github.com/aerol-ai/microvm/pkg/identitywire"
 	"github.com/aerol-ai/microvm/pkg/secrets"
@@ -207,13 +209,33 @@ func (k TokenKey) LogValue() slog.Value {
 	return slog.GroupValue(slog.Any("id", k.ID), slog.Int64("created", k.Created), slog.Int64("not_after", k.NotAfter))
 }
 
-// LogValue is the state without its seeds.
+// LogValue is the state without its seeds: the key ids, and the size of
+// the revoked list.
 func (s State) LogValue() slog.Value {
-	ids := make([]uint32, len(s.TokenKeys))
-	for i, k := range s.TokenKeys {
-		ids[i] = k.ID
+	ids := func(keys []TokenKey) []uint32 {
+		out := make([]uint32, len(keys))
+		for i, k := range keys {
+			out[i] = k.ID
+		}
+		return out
 	}
-	return slog.GroupValue(slog.Int("version", s.Version), slog.Any("generation", s.Generation), slog.Any("token_key_ids", ids))
+	return slog.GroupValue(slog.Int("version", s.Version), slog.Any("generation", s.Generation),
+		slog.Any("token_key_ids", ids(s.TokenKeys)), slog.Any("approval_key_ids", ids(s.ApprovalKeys)), slog.Int("revoked", len(s.Revoked)))
+}
+
+// clone is a copy of s that shares nothing a caller may change: the key
+// lists, the floor and the revoked list are its own. A key's Seed and the
+// floor's hashes are shared: nothing writes into them.
+func (s State) clone() State {
+	out := s
+	out.TokenKeys = slices.Clone(s.TokenKeys)
+	out.ApprovalKeys = slices.Clone(s.ApprovalKeys)
+	out.Revoked = maps.Clone(s.Revoked)
+	if s.Identity != nil {
+		f := *s.Identity
+		out.Identity = &f
+	}
+	return out
 }
 
 // Current is the key that signs now.

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strconv"
 	"sync"
@@ -235,9 +236,14 @@ func (g *Signer) syncLocked(ctx context.Context, published uint64, known bool) (
 	// The Secret's own state: sign with it now, even before a rotation
 	// below is written.
 	g.take(l, now)
-	if l.State.Version > StateVersion || l.RingKeyID == g.store.ring.CurrentKeyID() {
+	if l.State.Version > StateVersion {
 		// A newer build's state is that build's to rotate (Store.Save
 		// refuses to write over it).
+		return false, nil
+	}
+	// A state with no approval key (a version 1 build wrote it) gets one by
+	// a rotation, the Secret first, as a ring promote does.
+	if _, ok := l.State.CurrentApproval(); ok && l.RingKeyID == g.store.ring.CurrentKeyID() {
 		return false, nil
 	}
 	next, err := rotate(l.State, l.State.Generation+1, now, g.maxTTL, g.random())
@@ -332,16 +338,22 @@ func (g *Signer) SandboxTokenSigner() (uint32, ed25519.PrivateKey, error) {
 	return k.ID, ed25519.NewKeyFromSeed(k.Seed), nil
 }
 
-// signingKey is the key that signs at now: the current key once it is
-// SignLead old, before that the newest key on its way out that has not
-// ended, and the current key when there is none.
+// signingKey is the token key that signs at now (signingKeyOf).
 func signingKey(st State, now time.Time) (TokenKey, bool) {
-	cur, ok := st.Current()
+	return signingKeyOf(st.TokenKeys, now)
+}
+
+// signingKeyOf is the key of keys that signs at now: the current key once
+// it is SignLead old, before that the newest key on its way out that has
+// not ended, and the current key when there is none. The lead gives every
+// node time to read a new key's entry before anything it signed arrives.
+func signingKeyOf(keys []TokenKey, now time.Time) (TokenKey, bool) {
+	cur, ok := currentKey(keys)
 	if !ok || now.Unix() >= cur.Created+int64(SignLead/time.Second) {
 		return cur, ok
 	}
 	prev, found := TokenKey{}, false
-	for _, k := range st.TokenKeys {
+	for _, k := range keys {
 		if k.NotAfter != 0 && k.NotAfter > now.Unix() && (!found || k.Created > prev.Created) {
 			prev, found = k, true
 		}
@@ -352,15 +364,47 @@ func signingKey(st State, now time.Time) (TokenKey, bool) {
 	return prev, true
 }
 
+// ApprovalSigner is the approval key that signs API token records and
+// identity-file approvals now (Phase 4i), while the gateway signs, by the
+// same lead rule as the token key. ErrNotSigning otherwise, and while the
+// state holds no approval key.
+func (g *Signer) ApprovalSigner() (uint32, ed25519.PrivateKey, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.signingLocked() {
+		return 0, nil, ErrNotSigning
+	}
+	k, ok := signingKeyOf(g.loaded.State.ApprovalKeys, g.clock())
+	if !ok {
+		return 0, nil, ErrNotSigning
+	}
+	return k.ID, ed25519.NewKeyFromSeed(k.Seed), nil
+}
+
+// Revoked is the revoked-token list this gateway last read, as a copy:
+// token id to its expiry, Unix seconds. Unlike signing it outlives
+// FreshFor: a list read before an outage is still a list of tokens the
+// customer revoked, and entries leave it only when their tokens expire.
+// ok is false while the gateway holds no state.
+func (g *Signer) Revoked() (map[string]int64, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.have {
+		return nil, false
+	}
+	return maps.Clone(g.loaded.State.Revoked), true
+}
+
 // Sign signs c with the current key.
 func (g *Signer) Sign(c sandboxtoken.Claims) (string, sandboxtoken.Claims, error) {
 	return sandboxtoken.Sign(g, c)
 }
 
 // Entries returns the generation this gateway signs with and one entry per
-// token key of it that has not ended, each signed by the data ring's
-// current signing key (pkg/signedkey). They are public. ErrNotSigning
-// while the gateway holds no state.
+// key of it that has not ended, token keys first, then approval keys
+// (Phase 4i), each signed by the data ring's current signing key
+// (pkg/signedkey) under its own use. They are public. ErrNotSigning while
+// the gateway holds no state.
 func (g *Signer) Entries() (uint64, [][]byte, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -369,10 +413,19 @@ func (g *Signer) Entries() (uint64, [][]byte, error) {
 	}
 	now := g.clock()
 	st := g.loaded.State
-	var live []TokenKey
-	for _, k := range st.TokenKeys {
-		if k.NotAfter == 0 || now.Before(time.Unix(k.NotAfter, 0)) {
-			live = append(live, k)
+	type useKey struct {
+		use signedkey.Use
+		key TokenKey
+	}
+	var live []useKey
+	for _, set := range []struct {
+		use  signedkey.Use
+		keys []TokenKey
+	}{{signedkey.UseSandboxToken, st.TokenKeys}, {signedkey.UseApproval, st.ApprovalKeys}} {
+		for _, k := range set.keys {
+			if k.NotAfter == 0 || now.Before(time.Unix(k.NotAfter, 0)) {
+				live = append(live, useKey{set.use, k})
+			}
 		}
 	}
 	ringKey := g.store.ring.CurrentKeyID()
@@ -384,9 +437,10 @@ func (g *Signer) Entries() (uint64, [][]byte, error) {
 		return 0, nil, err
 	}
 	out := make([][]byte, 0, len(live))
-	for _, k := range live {
+	for _, uk := range live {
+		k := uk.key
 		e := signedkey.Entry{
-			Use:        signedkey.UseSandboxToken,
+			Use:        uk.use,
 			KeyID:      strconv.FormatUint(uint64(k.ID), 10),
 			Generation: st.Generation,
 			Public:     ed25519.NewKeyFromSeed(k.Seed).Public(),
@@ -432,20 +486,32 @@ func newKey(gen uint64, now time.Time, r io.Reader) (TokenKey, error) {
 	return TokenKey{ID: id, Seed: seed, Created: now.Unix()}, nil
 }
 
-// firstState is a state with one new key, at generation gen.
+// firstState is a state with one new token key and one new approval key,
+// at generation gen. Both keys take the id the write of gen makes: they
+// are filed by use (pkg/signedkey), so the two never meet in one set.
 func firstState(gen uint64, now time.Time, r io.Reader) (State, error) {
 	k, err := newKey(gen, now, r)
 	if err != nil {
 		return State{}, err
 	}
-	s := State{Version: StateVersion, Generation: gen, TokenKeys: []TokenKey{k}}
+	a, err := newKey(gen, now, r)
+	if err != nil {
+		return State{}, err
+	}
+	s := State{Version: StateVersion, Generation: gen, TokenKeys: []TokenKey{k}, ApprovalKeys: []ApprovalKey{a}}
 	return s, s.Validate()
 }
 
-// rotate is st at generation gen with a new current key. The old current
-// key checks tokens until every token it signed has expired; keys whose
-// end has passed are dropped, and when more than MaxTokenKeys would be
-// left, the keys that end first go.
+// rotate is st at generation gen with a new current token key. The old
+// current token key checks tokens until every token it signed has
+// expired; keys whose end has passed are dropped, and when more than
+// MaxTokenKeys would be left, the keys that end first go.
+//
+// Everything else in st is the customer's, not the ring's, and goes
+// forward as it was: the approval keys (records and approvals they signed
+// must keep checking), the identity floor and the revoked-token list. A
+// state with no current approval key (one a version 1 build wrote) gets
+// one here, under the same id rule as the token key.
 func rotate(st State, gen uint64, now time.Time, maxTTL time.Duration, r io.Reader) (State, error) {
 	k, err := newKey(gen, now, r)
 	if err != nil {
@@ -467,6 +533,20 @@ func rotate(st State, gen uint64, now time.Time, maxTTL time.Duration, r io.Read
 	}
 	slices.SortFunc(keep, func(a, b TokenKey) int { return cmp.Compare(b.NotAfter, a.NotAfter) })
 	keep = keep[:min(len(keep), MaxTokenKeys-1)]
-	next := State{Version: StateVersion, Generation: gen, TokenKeys: append(keep, k)}
+	next := st.clone()
+	next.Version, next.Generation, next.TokenKeys = StateVersion, gen, append(keep, k)
+	next.ApprovalKeys = next.ApprovalKeys[:0]
+	for _, a := range st.ApprovalKeys {
+		if a.NotAfter == 0 || a.NotAfter > now.Unix() {
+			next.ApprovalKeys = append(next.ApprovalKeys, a)
+		}
+	}
+	if _, ok := next.CurrentApproval(); !ok {
+		a, err := newKey(gen, now, r)
+		if err != nil {
+			return State{}, err
+		}
+		next.ApprovalKeys = append(next.ApprovalKeys, a)
+	}
 	return next, next.Validate()
 }
