@@ -162,6 +162,7 @@ type fakeK8s struct {
 	resolver      edgedns.Resolver
 	aerolClusters map[string]string
 	served        func(addr, sni string) (*x509.Certificate, error)
+	roots         *x509.CertPool // the edge chain rule's CAs; nil is this machine's
 }
 
 // goodK8s is a clean single-mode install: every check passes.
@@ -189,6 +190,7 @@ func (f *fakeK8s) env() k8sEnv {
 	return k8sEnv{
 		resolver:   f.resolver,
 		servedCert: f.servedCert(),
+		roots:      f.roots,
 		kubectl: func(_ context.Context, args ...string) ([]byte, error) {
 			f.kubectlCalls = append(f.kubectlCalls, strings.Join(args, " "))
 			switch {

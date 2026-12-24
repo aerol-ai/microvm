@@ -127,6 +127,8 @@ func caddyBuilders(p caddyPins) map[string][]string {
 		".github/workflows/release.yml": {
 			caddyBuildCall + "dist/caddy_${{ matrix.suffix }}",
 			"list-modules | grep -qx 'http.reverse_proxy.upstreams.aerolvm_route'",
+			// sandboxd asks it before a certificate reload (pkg/caddy cert_reload.go).
+			"list-modules | grep -qx 'admin.api.aerolvm_tls_pairs'",
 			`version | grep -q '^` + strings.ReplaceAll(v, ".", `\.`) + ` '`,
 		},
 		"integration-tests/lib/build.sh": {

@@ -313,12 +313,31 @@ func TestNewResolverAsksASilentServerLast(t *testing.T) {
 			t.Fatalf("LookupCNAME %d: %v", i, err)
 		}
 	}
-	// b's "no such name" is an answer too: a is still not asked.
+	// b's "no such name" is an answer too. a, listed before b, gets one
+	// more chance at it (P3-R3-1), times out a second time, and is then
+	// down: the next "no such name" from b is final without it. The second
+	// chance has half the time left, so the caller's next lookup keeps the
+	// other half.
+	start := time.Now()
+	if err := lookup("missing.test."); !notFound(err) {
+		t.Fatalf("a missing name: %v", err)
+	}
+	if took := time.Since(start); took > 1500*time.Millisecond {
+		t.Fatalf("a's second chance took %s of the lookup's 2 s, want half", took)
+	}
+	if got := settled(aAsked); got == aBefore {
+		t.Fatal("a, silent once, was not asked again before b's no such name stood")
+	}
+	aBefore = settled(aAsked)
+	start = time.Now()
 	if err := lookup("missing.test."); !notFound(err) {
 		t.Fatalf("a missing name: %v", err)
 	}
 	if got := settled(aAsked); got != aBefore {
-		t.Fatalf("a was asked %d more times after it did not answer", got-aBefore)
+		t.Fatalf("a was asked %d more times after it timed out twice", got-aBefore)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("b's final no such name took %s", took)
 	}
 
 	// b goes silent, a answers again: b, which replied last time, is asked
@@ -339,6 +358,74 @@ func TestNewResolverAsksASilentServerLast(t *testing.T) {
 	if got := settled(bAsked); got != bBefore {
 		t.Fatalf("b was asked %d more times after it went silent", got-bBefore)
 	}
+}
+
+// Review of #1940, P3-R3-1, the runbook's advice after a fix: the zone's
+// own server first, then a recursive resolver that still caches "no such
+// name" for the fixed record. The zone's server misses one query (a short
+// blip), so it is asked last from then on, and the resolver's cached "no
+// such name" came back as final: a fixed edge read as NoRecord. Now the
+// zone's server is asked again before that answer stands, and its record
+// wins. Once it answers, it is first again.
+func TestNewResolverBlipThenStaleNegativeCache(t *testing.T) {
+	zone, zoneAsked, zoneOn := switchedUDPDNS(t) // off: the blip
+	stale, staleAsked := nxUDPDNS(t)
+	r, err := NewResolver([]string{zone, stale})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lookup := func() ([]string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		return r.LookupHost(ctx, "edge.test.")
+	}
+	if _, err := lookup(); !notFound(err) {
+		t.Fatalf("during the blip, the resolver's answer: %v", err)
+	}
+	zoneOn.Store(true)
+	start := time.Now()
+	if ips, err := lookup(); err != nil || len(ips) != 1 || ips[0] != "192.0.2.7" {
+		t.Fatalf("after the blip = %v, %v; want the zone's record over the cached no such name", ips, err)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("the second chance took %s", took)
+	}
+	if settled(staleAsked) == 0 {
+		t.Fatal("the resolver, asked first while the zone's server was silent, was not asked")
+	}
+	zoneBefore, staleBefore := settled(zoneAsked), settled(staleAsked)
+	if _, err := lookup(); err != nil {
+		t.Fatal(err)
+	}
+	if settled(zoneAsked) == zoneBefore || settled(staleAsked) != staleBefore {
+		t.Fatal("the zone's server, which answered, is not first again")
+	}
+}
+
+// nxUDPDNS answers "no such name" to every query, as a resolver that
+// caches a record's absence does, and counts the queries.
+func nxUDPDNS(t *testing.T) (string, *atomic.Int32) {
+	addr, asked, on := udpDNSWith(t, func(query []byte) []byte {
+		var p dnsmessage.Parser
+		h, err := p.Start(query)
+		if err != nil {
+			t.Errorf("query: %v", err)
+			return nil
+		}
+		q, err := p.Question()
+		if err != nil {
+			t.Errorf("question: %v", err)
+			return nil
+		}
+		out, err := (&dnsmessage.Message{Header: dnsmessage.Header{ID: h.ID, Response: true, RecursionAvailable: true, RCode: dnsmessage.RCodeNameError},
+			Questions: []dnsmessage.Question{q}}).Pack()
+		if err != nil {
+			t.Errorf("pack: %v", err)
+		}
+		return out
+	})
+	on.Store(true)
+	return addr, asked
 }
 
 // A server that replies, even "refused", keeps its place. The runbook
