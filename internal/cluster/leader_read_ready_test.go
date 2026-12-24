@@ -43,6 +43,10 @@ type windowNode struct {
 	r     *raft.Raft
 	fsm   *placementFSM
 	trans *gatedTransport
+	// applyGate holds raft's FSM goroutine before it applies an entry;
+	// logGate holds every write to the raft log (on a leader, the leader
+	// loop itself). Both are open until a test closes them.
+	applyGate, logGate *stallGate
 }
 
 // newWindowCluster starts three voters on gated in-memory transports, each
@@ -51,12 +55,20 @@ type windowNode struct {
 // a timer (raft heartbeats carry no commit index).
 func newWindowCluster(t *testing.T) []*windowNode {
 	t.Helper()
+	return newWindowClusterWith(t, time.Hour)
+}
+
+// newWindowClusterWith is newWindowCluster with its commit timeout. A
+// short one lets followers learn a commit from the timer.
+func newWindowClusterWith(t *testing.T, commitTimeout time.Duration) []*windowNode {
+	t.Helper()
 	ids := []string{"srv-a", "srv-b", "srv-c"}
 	servers := make([]raft.Server, 0, len(ids))
 	nodes := make([]*windowNode, 0, len(ids))
 	for _, id := range ids {
 		_, inner := raft.NewInmemTransport(raft.ServerAddress(id))
-		nodes = append(nodes, &windowNode{id: id, fsm: newPlacementFSM(), trans: &gatedTransport{InmemTransport: inner}})
+		nodes = append(nodes, &windowNode{id: id, fsm: newPlacementFSM(), trans: &gatedTransport{InmemTransport: inner},
+			applyGate: &stallGate{}, logGate: &stallGate{}})
 		servers = append(servers, raft.Server{ID: raft.ServerID(id), Address: raft.ServerAddress(id), Suffrage: raft.Voter})
 	}
 	for _, a := range nodes {
@@ -72,20 +84,107 @@ func newWindowCluster(t *testing.T) []*windowNode {
 		conf.HeartbeatTimeout = 150 * time.Millisecond
 		conf.ElectionTimeout = 150 * time.Millisecond
 		conf.LeaderLeaseTimeout = 150 * time.Millisecond
-		conf.CommitTimeout = time.Hour
+		conf.CommitTimeout = commitTimeout
 		conf.LogOutput = io.Discard
-		logs, snaps := raft.NewInmemStore(), raft.NewInmemSnapshotStore()
-		if err := raft.BootstrapCluster(conf, logs, logs, snaps, n.trans, raft.Configuration{Servers: servers}); err != nil {
+		stable, snaps := raft.NewInmemStore(), raft.NewInmemSnapshotStore()
+		logs := stallLogStore{InmemStore: stable, gate: n.logGate}
+		if err := raft.BootstrapCluster(conf, logs, stable, snaps, n.trans, raft.Configuration{Servers: servers}); err != nil {
 			t.Fatal(err)
 		}
-		r, err := raft.NewRaft(conf, n.fsm, logs, logs, snaps, n.trans)
+		r, err := raft.NewRaft(conf, stallFSM{placementFSM: n.fsm, gate: n.applyGate}, logs, stable, snaps, n.trans)
 		if err != nil {
 			t.Fatal(err)
 		}
 		n.r = r
 		t.Cleanup(func() { _ = r.Shutdown().Error() })
+		// Runs first: a node held at a gate could not shut down.
+		t.Cleanup(func() { n.applyGate.open(); n.logGate.open() })
 	}
 	return nodes
+}
+
+// stallGate holds callers while it is closed. entered gets a signal when a
+// caller is held, so a test knows the stall has begun.
+type stallGate struct {
+	mu      sync.Mutex
+	held    chan struct{}
+	entered chan struct{}
+}
+
+// close holds every later caller until open.
+func (g *stallGate) close() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.held == nil {
+		g.held, g.entered = make(chan struct{}), make(chan struct{}, 1)
+	}
+}
+
+func (g *stallGate) open() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.held != nil {
+		close(g.held)
+		g.held = nil
+	}
+}
+
+// waitEntered blocks until a caller is held at the closed gate.
+func (g *stallGate) waitEntered(t *testing.T) {
+	t.Helper()
+	g.mu.Lock()
+	entered := g.entered
+	g.mu.Unlock()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("nothing reached the closed gate")
+	}
+}
+
+func (g *stallGate) pass() {
+	g.mu.Lock()
+	held, entered := g.held, g.entered
+	g.mu.Unlock()
+	if held == nil {
+		return
+	}
+	select {
+	case entered <- struct{}{}:
+	default:
+	}
+	<-held
+}
+
+// stallFSM is a node's FSM behind its apply gate: a closed gate stalls
+// raft's FSM goroutine while reads of the copy go on.
+type stallFSM struct {
+	*placementFSM
+	gate *stallGate
+}
+
+func (f stallFSM) Apply(l *raft.Log) any {
+	f.gate.pass()
+	return f.placementFSM.Apply(l)
+}
+
+// stallLogStore is a node's raft log behind its log gate. A leader writes
+// its own entries from its leader loop, so a closed gate stops that loop:
+// no lease check, no VerifyLeader, while State() still says Leader. That
+// is a leader in a process pause.
+type stallLogStore struct {
+	*raft.InmemStore
+	gate *stallGate
+}
+
+func (s stallLogStore) StoreLog(l *raft.Log) error {
+	s.gate.pass()
+	return s.InmemStore.StoreLog(l)
+}
+
+func (s stallLogStore) StoreLogs(logs []*raft.Log) error {
+	s.gate.pass()
+	return s.InmemStore.StoreLogs(logs)
 }
 
 func waitWindow(t *testing.T, what string, ok func() bool) {
