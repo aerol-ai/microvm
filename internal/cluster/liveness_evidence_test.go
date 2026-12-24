@@ -68,8 +68,12 @@ func TestLivenessEvidenceTable(t *testing.T) {
 		g1, g2 = effective(g1, g2), effective(g2, g1)
 		named := func(s evidenceGW) bool { return s != gwNever }
 		any := func(s evidenceGW) bool { return g1 == s || g2 == s }
+		// The gateways lost it: every namer settled, none names it, and
+		// this server heard a whole window. That wins over its own link.
+		lost := !forgotten && (named(g1) || named(g2)) && !fresh &&
+			!any(gwNaming) && !any(gwSilent) && !any(gwUnsettled)
 		switch {
-		case denied:
+		case denied, lost:
 			return deathConfirmed, false
 		case own:
 			return deathNone, false
@@ -77,10 +81,8 @@ func TestLivenessEvidenceTable(t *testing.T) {
 			return deathUnheard, false
 		case any(gwNaming):
 			return deathNone, true
-		case fresh, any(gwSilent), any(gwUnsettled):
-			return deathUnheard, false
 		}
-		return deathConfirmed, false
+		return deathUnheard, false
 	}
 	cases := 0
 	for _, own := range []bool{false, true} {
@@ -140,6 +142,11 @@ func TestLivenessEvidenceTable(t *testing.T) {
 							wantV, wantVeto := expect(own, denied, fresh, forgotten, g1, g2)
 							if got := j.verdict("w-1"); got != wantV || j.vetoes["w-1"] != wantVeto {
 								t.Errorf("%s: verdict %d veto %v, want %d veto %v", name, got, j.vetoes["w-1"], wantV, wantVeto)
+							}
+							// One answer for "alive": the peer check that lets the
+							// worker's lease reads through says what the loop says.
+							if alive, peer := c.ownerAlive("w-1"), IsLivePeer(c, "w-1"); alive != peer || alive != (wantV == deathNone) {
+								t.Errorf("%s: ownerAlive %v, IsLivePeer %v, want both %v", name, alive, peer, wantV == deathNone)
 							}
 						}
 					}
@@ -255,7 +262,7 @@ func TestBrakeEvidenceTable(t *testing.T) {
 			for range 20 {
 				b.round(r, "gw-1", "gw-2")
 			}
-		}, false, false, false},
+		}, true, false, false}, // the gateways win
 		{"every gateway that named it lost it", func(b *brakeCell, r map[string][]string) {
 			r["gw-1"] = []string{"gw-1", "w-2"}
 			for range 20 {
@@ -293,7 +300,7 @@ func TestBrakeEvidenceTable(t *testing.T) {
 		}, false, false, true},
 		{"released before the cut", func(b *brakeCell, r map[string][]string) {
 			b.c.reconcileDeadOwners(context.Background()) // w-3's hold
-			if _, err := b.c.ReleaseBrake(context.Background(), "alice", "w-3's site is gone"); err != nil {
+			if _, err := b.c.ReleaseBrake(context.Background(), brakeAdmin("alice"), "w-3's site is gone"); err != nil {
 				b.t.Fatal(err)
 			}
 			cut(b, r)
@@ -301,7 +308,7 @@ func TestBrakeEvidenceTable(t *testing.T) {
 		{"released after the cut", func(b *brakeCell, r map[string][]string) {
 			cut(b, r)
 			b.c.reconcileDeadOwners(context.Background())
-			if _, err := b.c.ReleaseBrake(context.Background(), "alice", "site 1 is gone"); err != nil {
+			if _, err := b.c.ReleaseBrake(context.Background(), brakeAdmin("alice"), "site 1 is gone"); err != nil {
 				b.t.Fatal(err)
 			}
 		}, true, true, false},

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 )
 
@@ -17,9 +18,10 @@ import (
 // hashes, so an older reader verifies it.
 const auditKindClusterBrake = "cluster_brake"
 
-// auditSubsystemBrake is the system caller of brake records: the leader's
-// dead-owner loop holds and frees it. A release names its admin in the
-// record's destination, and the API record of the call names its caller.
+// auditSubsystemBrake is the system caller of a hold or a clear: the
+// leader's dead-owner loop holds and frees the brake. A release's caller is
+// the person who released it (brakeCaller), also named in the record's
+// destination.
 const auditSubsystemBrake = "brake"
 
 // RecordBrake writes the record of one brake change
@@ -64,8 +66,23 @@ func (s *Service) RecordBrake(ev cluster.BrakeEvent) {
 		Destination: strings.Join(fields, " "),
 	}
 	if s.auditCallerWritesAllowed() {
-		rec.Caller = AuditCallerFromContext(controlplane.ContextWithSystemCaller(context.Background(), auditSubsystemBrake))
+		rec.Caller = brakeCaller(ev.Actor)
 	}
 	ensureSecretAuditEventID(&rec)
 	sink.Emit(rec)
+}
+
+// brakeCaller is a brake record's structured caller: the person who
+// released it, by their credential's kind and ID (so a release by the
+// fleet manager's credential is told apart from one by the customer's
+// admin, D23), or the brake subsystem for a hold or a clear.
+func brakeCaller(by cluster.BrakeActor) *auditlog.Caller {
+	if by.ID == "" || by.Kind == "" {
+		return AuditCallerFromContext(controlplane.ContextWithSystemCaller(context.Background(), auditSubsystemBrake))
+	}
+	c := &auditlog.Caller{Kind: by.Kind, ID: by.ID}
+	if name := controlplane.SanitizeDisplayName(by.Name); name != "" && name != by.ID {
+		c.Name = name
+	}
+	return c
 }

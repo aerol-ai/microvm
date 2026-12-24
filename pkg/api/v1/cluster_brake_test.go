@@ -20,7 +20,7 @@ type brakeStubCluster struct {
 	*staleReadStubCluster
 	leader   string
 	err      error
-	released []string // "by: reason"
+	released []string // "kind|id|name: reason"
 }
 
 func (c *brakeStubCluster) Leader() string {
@@ -34,12 +34,12 @@ func (c *brakeStubCluster) BrakeStatus() cluster.BrakeStatus {
 	return cluster.BrakeStatus{Held: true, Reason: cluster.BrakeReasonUnheard, Link: true, Unheard: 2}
 }
 
-func (c *brakeStubCluster) ReleaseBrake(_ context.Context, by, reason string) (cluster.BrakeStatus, error) {
-	c.released = append(c.released, by+": "+reason)
+func (c *brakeStubCluster) ReleaseBrake(_ context.Context, by cluster.BrakeActor, reason string) (cluster.BrakeStatus, error) {
+	c.released = append(c.released, by.Kind+"|"+by.ID+"|"+by.Name+": "+reason)
 	if c.err != nil {
 		return cluster.BrakeStatus{}, c.err
 	}
-	return cluster.BrakeStatus{Held: true, LastRelease: &cluster.BrakeRelease{By: by, Reason: reason}}, nil
+	return cluster.BrakeStatus{Held: true, LastRelease: &cluster.BrakeRelease{By: by.ID, ByKind: by.Kind, ByID: by.ID, Reason: reason}}, nil
 }
 
 func brakeRequest(method, body string, forwarded bool) *http.Request {
@@ -109,7 +109,7 @@ func TestClusterBrakeRoutes(t *testing.T) {
 			}
 			if tc.method == http.MethodPost {
 				s := tc.c.(*brakeStubCluster)
-				if len(s.released) != 1 || s.released[0] != "Ana Admin (tok_1): AZ lost" || st.LastRelease == nil {
+				if len(s.released) != 1 || s.released[0] != "token|tok_1|Ana Admin: AZ lost" || st.LastRelease == nil {
 					t.Fatalf("released %v, status %+v", s.released, st)
 				}
 			}
@@ -147,10 +147,11 @@ func TestClusterBrakeReleaseNeedsAPerson(t *testing.T) {
 		{"sandbox key", &controlplane.Principal{Kind: controlplane.PrincipalSandboxKey, ID: "sb-1"}, ""},
 		{"sandbox token", &controlplane.Principal{Kind: controlplane.PrincipalSandboxToken, ID: "stk_1"}, ""},
 		{"token with no id", &controlplane.Principal{Kind: controlplane.PrincipalToken, Name: "Ana"}, ""},
-		{"token", &controlplane.Principal{Kind: controlplane.PrincipalToken, ID: "tok_1", Name: "Ana Admin"}, "Ana Admin (tok_1)"},
-		{"sso", &controlplane.Principal{Kind: controlplane.PrincipalOIDC, ID: "oidc:idp:42", Name: "oidc:idp:42"}, "oidc:idp:42"},
-		{"kubernetes", &controlplane.Principal{Kind: controlplane.PrincipalKubernetes, ID: "kubernetes:ana"}, "kubernetes:ana"},
-		{"control plane", &controlplane.Principal{Kind: controlplane.PrincipalControlPlane, ID: "controlplane:ops", Name: "Fleet ops"}, "Fleet ops (controlplane:ops)"},
+		{"token", &controlplane.Principal{Kind: controlplane.PrincipalToken, ID: "tok_1", Name: "Ana Admin"}, "token|tok_1|Ana Admin"},
+		{"a name with a control character", &controlplane.Principal{Kind: controlplane.PrincipalToken, ID: "tok_2", Name: "Bo\x1b[31mb"}, "token|tok_2|Bo[31mb"},
+		{"sso", &controlplane.Principal{Kind: controlplane.PrincipalOIDC, ID: "oidc:idp:42", Name: "oidc:idp:42"}, "oidc|oidc:idp:42|oidc:idp:42"},
+		{"kubernetes", &controlplane.Principal{Kind: controlplane.PrincipalKubernetes, ID: "kubernetes:ana"}, "kubernetes|kubernetes:ana|"},
+		{"control plane", &controlplane.Principal{Kind: controlplane.PrincipalControlPlane, ID: "controlplane:ops", Name: "Fleet ops"}, "controlplane|controlplane:ops|Fleet ops"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &brakeStubCluster{staleReadStubCluster: &staleReadStubCluster{Noop: cluster.NewNoop("srv", "", "")}}

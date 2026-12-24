@@ -447,10 +447,15 @@ func readLinkJSON(r io.Reader, v any) error {
 // named it lately has reported without it since (liveness.go).
 type linkWitness struct {
 	now func() time.Time
-	// evidence is the evidence window (the brake's window, SB_CLUSTER_BRAKE_
-	// WINDOW): which gateways' sightings of a node count, and how long this
-	// server must have heard the cell before it confirms any death.
+	// evidence is the evidence window: which gateways' sightings of a node
+	// count, and how long this server must have heard the cell before it
+	// confirms any death. Zero (every server today) is linkEvidenceWindow,
+	// the brake's default window; only tests set it.
 	evidence time.Duration
+	// removed reports a gateway the operator deleted or called gone: it
+	// never reports again, so it is no namer (verdict). nil removes none.
+	// It runs outside the witness's lock.
+	removed func(gatewayID string) bool
 
 	mu       sync.RWMutex
 	nodes    map[string]linkWitnessed
@@ -466,14 +471,21 @@ type linkWitnessed struct {
 	m    LinkMember
 	seen time.Time
 	by   string // the gateway whose report named it last
-	// seenBy is when each gateway last named it.
+	// seenBy is when each gateway last named it. A gateway's sighting of
+	// itself is not in it: a gateway that dies cannot report itself gone,
+	// so its own sightings would make its death unconfirmable.
 	seenBy map[string]time.Time
 }
 
 // linkGatewayRun is one gateway's reports: the last, and the first of its
-// current run without a gap longer than linkReportAlive.
+// current run. A run starts again after a gap longer than
+// linkReportAlive, on a new session from the gateway (newRun), and on a
+// report that names nothing or leaves out the gateway after its run named
+// it: each may be a gateway whose gossip is filling in again.
 type linkGatewayRun struct {
 	since, last time.Time
+	// self: a report of this run named the gateway itself.
+	self bool
 }
 
 // linkConfirmAfter is how long a gateway must have reported without a gap
@@ -527,30 +539,48 @@ func (w *linkWitness) evidenceWindow() time.Duration {
 // server has heard the cell for less than one evidence window: a server
 // that restarted after a gateway went quiet never saw that gateway's
 // sightings.
+//
+// A gateway the operator deleted or called gone (removed) is no namer: it
+// never reports again, and the operator's word is the evidence for it. A
+// node only it named is unheard (no namer is left).
+//
+// A namer's last report is not checked to come after its sighting: a
+// namer that reported in the last linkReportAlive and whose last report
+// named the node makes that sighting that recent, so the node is alive.
 func (w *linkWitness) verdict(nodeID string) witnessVerdict {
 	now := w.now()
 	w.mu.RLock()
-	defer w.mu.RUnlock()
 	n, ok := w.nodes[nodeID]
 	if !ok {
+		w.mu.RUnlock()
 		return witnessUnheard
 	}
 	if now.Sub(n.seen) <= linkReportAlive {
+		w.mu.RUnlock()
 		return witnessAlive
 	}
 	window := w.evidenceWindow()
 	if w.heardSince.IsZero() || now.Sub(w.heardSince) < window {
+		w.mu.RUnlock()
 		return witnessUnheard
 	}
 	from := n.seen.Add(-window)
 	named := 0
+	var quiet []string // namers that did not report, settled, since
 	for gw, at := range n.seenBy {
 		if at.Before(from) {
 			continue
 		}
-		named++
 		g, ok := w.gateways[gw]
-		if !ok || now.Sub(g.last) > linkReportAlive || !g.last.After(at) || g.last.Sub(g.since) < linkConfirmAfter {
+		if !ok || now.Sub(g.last) > linkReportAlive || g.last.Sub(g.since) < linkConfirmAfter {
+			quiet = append(quiet, gw)
+			continue
+		}
+		named++
+	}
+	w.mu.RUnlock()
+	for _, gw := range quiet {
+		if w.removed == nil || !w.removed(gw) {
 			return witnessUnheard
 		}
 	}
@@ -558,6 +588,19 @@ func (w *linkWitness) verdict(nodeID string) witnessVerdict {
 		return witnessUnheard
 	}
 	return witnessLost
+}
+
+// newRun starts gw's run again: a new session from it. A gateway that
+// restarted, or whose session dropped, may send lists its gossip has not
+// filled in yet, so its reports count as evidence of a death only once it
+// has reported for linkConfirmAfter again, however short the gap was.
+func (w *linkWitness) newRun(gw string) {
+	now := w.now()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	run := w.gateways[gw]
+	run.since, run.self = now, false
+	w.gateways[gw] = run
 }
 
 // holds reports whether a gateway named nodeID within linkForgetAfter.
@@ -611,6 +654,7 @@ func (w *linkWitness) record(gw string, r LinkReport) []LinkMember {
 	defer w.mu.Unlock()
 	asOf := w.asOfLocked(now)
 	var changed []LinkMember
+	self := false
 	for _, m := range r.Members {
 		m.NodeID = strings.TrimSpace(m.NodeID)
 		if m.NodeID == "" || !CanServeDataPlaneOnly(m.Role) {
@@ -625,7 +669,12 @@ func (w *linkWitness) record(gw string, r LinkReport) []LinkMember {
 		if seenBy == nil {
 			seenBy = map[string]time.Time{}
 		}
-		seenBy[gw] = now
+		if m.NodeID == gw {
+			// Alive now (it reports), but no namer of itself (seenBy).
+			self = true
+		} else {
+			seenBy[gw] = now
+		}
 		w.nodes[m.NodeID] = linkWitnessed{m: m, seen: now, by: gw, seenBy: seenBy}
 	}
 	if w.last.IsZero() || now.Sub(w.last) > linkReportAlive {
@@ -633,10 +682,10 @@ func (w *linkWitness) record(gw string, r LinkReport) []LinkMember {
 	}
 	w.last = now
 	run := w.gateways[gw]
-	if now.Sub(run.last) > linkReportAlive {
+	if now.Sub(run.last) > linkReportAlive || len(r.Members) == 0 || (run.self && !self) {
 		run.since = now
 	}
-	run.last = now
+	run.last, run.self = now, self
 	w.gateways[gw] = run
 	window := w.evidenceWindow()
 	for id, n := range w.nodes {

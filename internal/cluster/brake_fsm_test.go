@@ -353,13 +353,13 @@ func TestReleaseBrakeRefusedOffTheLeader(t *testing.T) {
 		t.Fatal("a cluster with no raft says every server applies the brake ops")
 	}
 	ctx := context.Background()
-	if _, err := c.ReleaseBrake(ctx, "alice", strings.Repeat("r", maxBrakeReasonLen+1)); !errors.Is(err, ErrBrakeReasonRequired) {
+	if _, err := c.ReleaseBrake(ctx, brakeAdmin("alice"), strings.Repeat("r", maxBrakeReasonLen+1)); !errors.Is(err, ErrBrakeReasonRequired) {
 		t.Fatalf("an overlong reason = %v", err)
 	}
-	if _, err := c.ReleaseBrake(ctx, "  ", "why"); !errors.Is(err, ErrBrakeActorRequired) {
+	if _, err := c.ReleaseBrake(ctx, brakeAdmin("  "), "why"); !errors.Is(err, ErrBrakeActorRequired) {
 		t.Fatalf("a release naming no one = %v", err)
 	}
-	if _, err := c.ReleaseBrake(ctx, strings.Repeat("a", maxBrakeByLen+1), "why"); !errors.Is(err, ErrNotLeader) {
+	if _, err := c.ReleaseBrake(ctx, brakeAdmin(strings.Repeat("a", maxBrakeByLen+1)), "why"); !errors.Is(err, ErrNotLeader) {
 		t.Fatalf("release off the leader = %v", err)
 	}
 }

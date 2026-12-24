@@ -197,6 +197,12 @@ func (c *Cluster) deleteNodeLocal(ctx context.Context, nodeID string, force bool
 	if c.deadOwners != nil {
 		c.deadOwners.clear(nodeID)
 	}
+	// Its failover is done, as at the end of a dead owner's: its gone mark
+	// and its facts (zone, lease) would only fill their bounded maps, and a
+	// deleted node's lease must set no other node's wait (deadOwnerGraces,
+	// which also leaves deleted nodes out on the servers that keep a copy).
+	c.gone.forget(nodeID)
+	c.capacityLeases.forgetNode(nodeID)
 	// Its decommission, if any, is over.
 	c.keepDecommission(nodeID, nil)
 	c.invalidatePeerClient(nodeID)

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -189,12 +190,26 @@ func TestLinkRegistryLanes(t *testing.T) {
 func TestLinkClientHoldsLanes(t *testing.T) {
 	tlsByID := linkTestTLS(t, map[string]string{"orch-1": JoinRoleServer, "gw-1": JoinRoleIngress})
 	var unlinks atomic.Int32
+	var linksMu sync.Mutex
+	links := map[int]int{} // lane -> sessions opened on it
+	linked := func(lane int) int {
+		linksMu.Lock()
+		defer linksMu.Unlock()
+		return links[lane]
+	}
 	answer := LinkInfo{NodeID: "orch-1", Servers: []LinkMember{{NodeID: "orch-1", Role: JoinRoleServer}}, Lanes: 3}
 	srv, addr := startLinkServer(t, tlsByID["orch-1"], LinkServerConfig{
 		Lanes: 3,
 		Handlers: map[string]LinkStreamHandler{
 			LinkStreamCall: echoHandler,
 			LinkStreamSync: linkSyncHandler(func(string, LinkReport) {}, func() LinkInfo { return answer }),
+		},
+		OnLink: func(gw string, lane int) {
+			if gw == "gw-1" {
+				linksMu.Lock()
+				links[lane]++
+				linksMu.Unlock()
+			}
 		},
 		OnUnlink: func(string) { unlinks.Add(1) },
 	})
@@ -237,6 +252,11 @@ func TestLinkClientHoldsLanes(t *testing.T) {
 	})
 	if now := linkLanesOf(srv.reg, "gw-1"); now[0] != held[0] || now[2] != held[2] {
 		t.Fatal("a lane drop cut another lane")
+	}
+	// The node is told of each session and its lane: the witness starts a
+	// gateway's run again only on a new lane 0, the one its reports ride.
+	if linked(0) != 1 || linked(1) != 2 || linked(2) != 1 {
+		t.Fatalf("sessions linked by lane = %d, %d, %d; want 1, 2, 1", linked(0), linked(1), linked(2))
 	}
 	if unlinks.Load() != 0 {
 		t.Fatal("the node unlinked the gateway while it held other lanes")

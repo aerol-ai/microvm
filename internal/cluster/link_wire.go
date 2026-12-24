@@ -150,6 +150,7 @@ func (c *Cluster) newOrchestratorLink(cfg config.Config, ct *ClusterTLS, logger 
 		return nil, errors.New("SB_CLUSTER_LINK_LISTEN needs cluster TLS (SB_CLUSTER_TLS_DIR)")
 	}
 	l := &orchestratorLink{witness: newLinkWitness()}
+	l.witness.removed = c.nodeRemoved
 	srv, err := NewLinkServer(LinkServerConfig{
 		TLS:       ct,
 		Authorize: c.authorizeLinkGateway,
@@ -158,6 +159,7 @@ func (c *Cluster) newOrchestratorLink(cfg config.Config, ct *ClusterTLS, logger 
 			LinkStreamSync: linkSyncHandler(c.recordLinkReport, c.linkInfo),
 		},
 		Lanes:    cfg.ClusterLinkLanes,
+		OnLink:   c.linkGatewayLinked,
 		OnUnlink: c.linkGatewayGone,
 		Logger:   logger,
 	})
@@ -227,6 +229,24 @@ func (c *Cluster) dropLinkPeer(nodeID string) {
 		c.link.server.DropPeer(nodeID)
 		c.link.relay.forget(nodeID)
 	}
+}
+
+// linkGatewayLinked starts the gateway's run of reports again on a new
+// sync session (lane 0, the one its reports ride). A gateway that
+// restarted opens every lane again, and may send lists its gossip has not
+// filled in yet; its reports confirm no death until it has reported for
+// linkConfirmAfter on the new session (linkWitness.newRun), however short
+// the gap. Another lane coming back stops no report, so it starts nothing.
+func (c *Cluster) linkGatewayLinked(gw string, lane int) {
+	if lane == 0 && c.link != nil {
+		c.link.witness.newRun(gw)
+	}
+}
+
+// nodeRemoved reports a node the operator deleted (on every server, from
+// the FSM) or called gone (on the leader that took the call).
+func (c *Cluster) nodeRemoved(nodeID string) bool {
+	return c.fsm.isNodeDenied(nodeID) || c.gone.isGone(nodeID)
 }
 
 // linkGatewayGone drops the cached clients whose connections rode the

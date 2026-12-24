@@ -138,7 +138,7 @@ func TestBrakeReleaseDoesNotMoveANewCut(t *testing.T) {
 	}
 	b.ticks()
 	b.wantOwner("sb-1", "w-1")
-	st, err := b.c.ReleaseBrake(ctx, "alice", "site 1 is gone for good; move w-1")
+	st, err := b.c.ReleaseBrake(ctx, brakeAdmin("alice"), "site 1 is gone for good; move w-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +157,7 @@ func TestBrakeReleaseDoesNotMoveANewCut(t *testing.T) {
 		t.Fatalf("held nodes = %v, want the new cut", got)
 	}
 	// A second release frees it, with its own event.
-	if _, err := b.c.ReleaseBrake(ctx, "bob", "site 2 too"); err != nil {
+	if _, err := b.c.ReleaseBrake(ctx, brakeAdmin("bob"), "site 2 too"); err != nil {
 		t.Fatal(err)
 	}
 	b.c.reconcileDeadOwners(ctx)
@@ -248,7 +248,7 @@ func TestBrakeConcurrentReleasesAuditOnce(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			_, _ = b.c.ReleaseBrake(ctx, who, "zone lost, says "+who)
+			_, _ = b.c.ReleaseBrake(ctx, brakeAdmin(who), "zone lost, says "+who)
 		}()
 	}
 	close(start)
@@ -323,21 +323,29 @@ func TestBrakeOneGatewayDoesNotConfirmAPartition(t *testing.T) {
 // not move a worker that has been dead for 30 s. A flat cluster keeps 30 s.
 func TestDeadOwnerGraceCoversTheWorkersLease(t *testing.T) {
 	b := newBrakeCell(t, 1, true, func(cfg *config.Config) { cfg.ClusterDeadOwnerGrace = 30 * time.Second })
-	if got := b.c.effectiveDeadOwnerGrace(true); got != 30*time.Second || deadOwnerGraceRaised.Value() != 0 {
+	grace := func(remote bool, id string) time.Duration { return b.c.deadOwnerGraces(remote, time.Now())(id) }
+	if got := grace(true, "w-1"); got != 30*time.Second || deadOwnerGraceRaised.Value() != 0 {
 		t.Fatalf("no lease heard: grace %s, raised %d", got, deadOwnerGraceRaised.Value())
 	}
 	b.c.capacityLeases.setReportedUnmarked("w-1", leaseSnapshot(60*time.Second), time.Now())
-	if got := b.c.effectiveDeadOwnerGrace(true); got != 120*time.Second || deadOwnerGraceRaised.Value() != 1 ||
+	if got := grace(true, "w-1"); got != 120*time.Second || deadOwnerGraceRaised.Value() != 1 ||
 		deadOwnerGraceSeconds.Value() != 120 || b.c.BrakeStatus().GraceSeconds != 120 {
 		t.Fatalf("a worker's 60 s lease: grace %s, raised %d, gauge %d", got, deadOwnerGraceRaised.Value(), deadOwnerGraceSeconds.Value())
 	}
-	if got := b.c.effectiveDeadOwnerGrace(false); got != 30*time.Second || deadOwnerGraceRaised.Value() != 0 {
+	if got := grace(true, "w-new"); got != 120*time.Second {
+		t.Fatalf("a node with no lease heard waits the longest recent one: %s", got)
+	}
+	if got := grace(false, "w-1"); got != 30*time.Second || deadOwnerGraceRaised.Value() != 0 {
 		t.Fatalf("a flat cluster: grace %s", got)
 	}
-	// A node cannot stop every failover for longer than the bound.
+	// A node cannot stop its own failover for longer than the bound, and
+	// slows no other node that told its own lease.
 	b.c.capacityLeases.setReportedUnmarked("w-x", leaseSnapshot(1000*time.Hour), time.Now())
-	if got := b.c.effectiveDeadOwnerGrace(true); got != 2*maxReportedOwnershipLease {
+	if got := grace(true, "w-x"); got != 2*maxReportedOwnershipLease {
 		t.Fatalf("a huge lease: grace %s", got)
+	}
+	if got := grace(true, "w-1"); got != 120*time.Second {
+		t.Fatalf("w-x's huge lease slowed w-1: grace %s", got)
 	}
 	b.c.capacityLeases.forgetNode("w-x")
 
@@ -560,7 +568,7 @@ func TestNoteLinkServersWarnsOnChange(t *testing.T) {
 func TestOwnershipLeaseNilMemory(t *testing.T) {
 	var c *capacityLeaseCache
 	var z *zoneMemory
-	if c.ownershipLeaseOf("w-1") != 0 || c.longestOwnershipLease() != 0 || z.leaseOf("w-1") != 0 || z.longestLease() != 0 {
+	if c.ownershipLeaseOf("w-1") != 0 || c.longestRecentOwnershipLease(time.Time{}, nil) != 0 || z.leaseOf("w-1") != 0 || z.longestLeaseSince(time.Time{}, nil) != 0 {
 		t.Fatal("a nil memory reported a lease")
 	}
 }

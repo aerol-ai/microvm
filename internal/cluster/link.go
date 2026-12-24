@@ -790,6 +790,9 @@ type LinkServerConfig struct {
 	// in the sync answer (LinkInfo.Lanes). 0 means DefaultLinkLanes; 1
 	// is one session per gateway, as before lanes.
 	Lanes int
+	// OnLink runs when a gateway opens a session, after it is registered
+	// and before any of its streams is served.
+	OnLink func(gatewayID string, lane int)
 	// OnUnlink runs when a gateway's last session ends and no newer
 	// session replaced it: its cached clients and reports go with it.
 	OnUnlink func(gatewayID string)
@@ -1004,6 +1007,9 @@ func (s *LinkServer) accept(raw net.Conn) {
 	}
 	sess := &linkSession{peerID: peerID, lane: lane, mux: mux, started: time.Now(), leaf: leaf}
 	s.reg.put(sess)
+	if s.cfg.OnLink != nil {
+		s.cfg.OnLink(peerID, lane)
+	}
 	if s.cfg.Logger != nil {
 		s.cfg.Logger.Info("cluster link: gateway linked", "peer", peerID, "lane", lane, "remote", raw.RemoteAddr().String())
 	}

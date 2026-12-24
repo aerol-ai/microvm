@@ -16,19 +16,27 @@ import (
 //
 // The rule on a remote cell (the coordinator's decision for #1960, D8:
 // never run a sandbox twice): the default is hold. A node behind the link
-// whose own link is down is dead only on positive evidence: every gateway
-// that named it in its evidence window has reported without it since,
-// without a gap, for linkConfirmAfter (link_sync.go, verdict). An operator
-// deleting the node, or calling it gone, is the other positive evidence
-// (brake.go). Anything else is unheard, and the brake holds it:
+// is dead only on positive evidence: every gateway that named it in its
+// evidence window has reported without it since, without a gap, for
+// linkConfirmAfter (link_sync.go, verdict). An operator deleting the node,
+// or calling it gone, is the other positive evidence (brake.go). Anything
+// else is alive or unheard, and the brake holds an unheard node:
 //
 //	own link  reports                                         verdict
-//	alive     any                                             alive (the views disagree if a gateway lost it)
+//	any       every gateway that named it, settled, lost it   confirmed: moves, even above the brake's share
+//	alive     anything else                                   alive
 //	gone      a gateway names it                              alive (a gateway veto; alerted after a while)
-//	gone      every gateway that named it, settled, lost it   confirmed: moves, even above the brake's share
 //	gone      a gateway that named it went quiet              unheard: held
 //	gone      no gateway this server heard named it           unheard: held (it forgot, or restarted)
 //	gone      this server heard the cell under one window     unheard: held (a fresh server confirms nothing)
+//
+// The gateways' settled absence wins over the node's own link (the views
+// disagree, and are counted). The node is then dead for the lease too: the
+// peer check that lets its lease reads through (IsLivePeer, livePeer)
+// reads this same verdict, so it cannot renew its ownership lease, its
+// own fence stops its sandboxes within that lease, and the grace (at least
+// twice the lease) runs out after that. One answer for "alive": a node the
+// loop keeps can renew, and a node it would move cannot.
 //
 // On a remote cell, the only nodes judged by gossip alone are those gossip
 // holds at a real address and the Raft servers: the orchestrator nodes.
@@ -58,9 +66,10 @@ const (
 )
 
 // livenessViewsDisagree counts the checks that found a node behind the
-// link a gateway no longer names while its own link still reaches the
-// cell. It is not moved. It rises once per tick (about every 5 s) while
-// the views disagree.
+// link the gateways lost (settled, none names it) while its own link still
+// reaches the cell. The gateways win: it is dead, so it cannot renew its
+// lease and it moves after the grace. It rises once per tick (about every
+// 5 s) while the views disagree.
 var livenessViewsDisagree = expvar.NewInt("aerolvm_cluster_liveness_views_disagree_total")
 
 // livenessJudge judges nodes for one dead-owner tick, each node once.
@@ -149,43 +158,31 @@ func (j *livenessJudge) judge(nodeID string) deathVerdict {
 	if c.fsm.isNodeDenied(nodeID) {
 		return deathConfirmed // the operator deleted it
 	}
-	m, inGossip := c.gossip.lookupMember(nodeID)
-	if !j.remote {
-		if inGossip && m.Alive {
-			return deathNone
-		}
-		return deathUnconfirmed
+	if v, byGossip := j.gossipVerdict(nodeID); byGossip {
+		return v
 	}
-	// On a remote cell only the orchestrator's own nodes are judged by
-	// gossip: those it holds at their own address, or held there lately
-	// (the member list drops a dead node on its next refresh), and the
-	// Raft servers.
-	flat := inGossip && !isLinkInternalURL(m.InternalURL)
-	if !inGossip {
-		flat = c.brake.wasFlat(nodeID)
+	witness := witnessUnheard
+	if c.link != nil {
+		witness = c.link.witness.verdict(nodeID)
 	}
-	if flat || j.serverSet()[nodeID] {
-		if inGossip && m.Alive && !isLinkInternalURL(m.InternalURL) {
-			return deathNone
-		}
-		return deathUnconfirmed
-	}
-	if c.ownLinkAlive(nodeID, j.now) {
-		// Only a gateway that lost it is a second view that disagrees. With
-		// no gateway reporting, the worker's own pushes, which ride a
-		// gateway's entry, run out within their lease on their own.
-		if j.tick && c.link != nil && c.link.witness.verdict(nodeID) == witnessLost {
+	own := c.ownLinkAlive(nodeID, j.now)
+	switch {
+	case witness == witnessLost:
+		// The gateways' settled absence wins over the node's own link (a
+		// capacity push still riding a gateway's entry, say): the peer
+		// check reads this verdict, so the node cannot renew its lease
+		// and fences itself before the grace runs out.
+		if own && j.tick {
 			livenessViewsDisagree.Add(1)
 		}
+		return deathConfirmed
+	case own:
 		return deathNone
-	}
-	if c.link == nil {
+	case c.link == nil:
 		// A server without the link in a remote cell: it cannot hear the
 		// data plane at all.
 		return deathUnheard
-	}
-	switch c.link.witness.verdict(nodeID) {
-	case witnessAlive:
+	case witness == witnessAlive:
 		// A gateway names it while its own link is down: a gateway veto.
 		// It is not moved, so it is timed for its alert: a worker the
 		// cell cannot reach must not strand its sandboxes quietly.
@@ -193,10 +190,34 @@ func (j *livenessJudge) judge(nodeID string) deathVerdict {
 			j.vetoes[nodeID] = true
 		}
 		return deathNone
-	case witnessLost:
-		return deathConfirmed
 	}
 	return deathUnheard
+}
+
+// gossipVerdict is the verdict of a node judged by gossip alone, and
+// whether nodeID is one: every node of a flat cluster, and on a remote
+// cell the orchestrator's own nodes, those gossip holds at their own
+// address, or held there lately (the member list drops a dead node on its
+// next refresh), and the Raft servers.
+func (j *livenessJudge) gossipVerdict(nodeID string) (deathVerdict, bool) {
+	m, inGossip := j.c.gossip.lookupMember(nodeID)
+	if !j.remote {
+		if inGossip && m.Alive {
+			return deathNone, true
+		}
+		return deathUnconfirmed, true
+	}
+	flat := inGossip && !isLinkInternalURL(m.InternalURL)
+	if !inGossip {
+		flat = j.c.brake.wasFlat(nodeID)
+	}
+	if flat || j.serverSet()[nodeID] {
+		if inGossip && m.Alive && !isLinkInternalURL(m.InternalURL) {
+			return deathNone, true
+		}
+		return deathUnconfirmed, true
+	}
+	return deathNone, false
 }
 
 // ownerVerdict judges nodeID now, alone (the rejoin fence, tests).
@@ -208,6 +229,24 @@ func (c *Cluster) ownerVerdict(nodeID string) deathVerdict {
 // and its rejoin fence share.
 func (c *Cluster) ownerAlive(nodeID string) bool {
 	return c.ownerVerdict(nodeID) == deathNone
+}
+
+// livePeer is the peer check's answer (IsLivePeer) for a node behind a
+// remote cell's link: alive exactly when the dead-owner loop's verdict
+// is. A worker's ownership lease is renewed only by reads this check lets
+// through, so the two must agree. A worker the loop keeps but the check
+// refused would lose its lease and stop its sandboxes, and nothing would
+// ever move them. judged is false for a node judged by gossip alone, which
+// the member check reads the same way, and off a remote cell.
+func (c *Cluster) livePeer(nodeID string) (alive, judged bool) {
+	if c == nil || c.gossip == nil || c.fsm == nil {
+		return false, false
+	}
+	j := c.newLivenessJudge(time.Now(), nil, false)
+	if _, byGossip := j.gossipVerdict(nodeID); byGossip {
+		return false, false
+	}
+	return j.verdict(nodeID) == deathNone, true
 }
 
 // markByVerdict marks nodeID from its verdict: an alive node is cleared
@@ -224,9 +263,10 @@ func (c *Cluster) markByVerdict(nodeID string, v deathVerdict, now time.Time, al
 }
 
 var (
-	// deadOwnerGraceSeconds is the dead-owner grace the leader uses.
+	// deadOwnerGraceSeconds is the longest dead-owner grace the leader
+	// waits for a node heard within the last hour (deadOwnerGraces).
 	deadOwnerGraceSeconds = expvar.NewInt("aerolvm_cluster_dead_owner_grace_seconds")
-	// deadOwnerGraceRaised is 1 while that grace is twice the workers' lease,
+	// deadOwnerGraceRaised is 1 while that grace is twice a worker's lease,
 	// not SB_DEAD_OWNER_GRACE, because the setting is too short.
 	deadOwnerGraceRaised = expvar.NewInt("aerolvm_cluster_dead_owner_grace_raised")
 	// linkServersMissing is how many servers of a remote cell do not serve
@@ -234,32 +274,54 @@ var (
 	linkServersMissing = expvar.NewInt("aerolvm_cluster_link_servers_missing")
 )
 
-// effectiveDeadOwnerGrace is the grace the leader waits on this tick. A
-// worker trusts its ownership lease for half its own grace, and the other
-// half is the margin for clock rates, the loops' ticks and the time it
-// takes to call a node dead (OwnershipLease). Should the cell's grace be
-// set below a worker's lease plus that margin (a rollback on the servers
-// alone, say), the leader could move a sandbox the worker still runs. So
-// on a remote cell, whose workers send their lease with their capacity,
-// the leader waits at least twice the longest lease it heard, and says so.
-// A flat cluster keeps SB_DEAD_OWNER_GRACE.
-func (c *Cluster) effectiveDeadOwnerGrace(remote bool) time.Duration {
+// recentLeaseWindow is how long a worker's reported lease counts for the
+// nodes this server holds no lease for: a worker that has not reported in
+// that long was scaled in or is down, and its own failover reads its own
+// lease anyway.
+const recentLeaseWindow = time.Hour
+
+// deadOwnerGraces is the grace the leader waits on this tick, for each
+// node. A worker trusts its ownership lease for half its own grace, and
+// the other half is the margin for clock rates, the loops' ticks and the
+// time it takes to call a node dead (OwnershipLease). Should the cell's
+// grace be set below a worker's lease plus that margin (a rollback on the
+// servers alone, say), the leader could move a sandbox the worker still
+// runs. So on a remote cell, whose workers send their lease with their
+// capacity, each node waits at least twice its own lease, the one it acts
+// on (nodeOwnershipLease), and the leader says so. A node's lease sets
+// only its own wait: one worker that once ran with a long grace must not
+// slow every other node's failover for good. A node this server holds no
+// lease for (it never reported one here) waits twice the longest lease a
+// node reported within recentLeaseWindow, the safe side; a node deleted or
+// called gone is left out of that, and so is a lease older than the
+// window, so a follower that becomes leader brings no old maximum back.
+// The gauges show that cell-wide wait. A flat cluster keeps
+// SB_DEAD_OWNER_GRACE.
+func (c *Cluster) deadOwnerGraces(remote bool, now time.Time) func(nodeID string) time.Duration {
 	set := DeadOwnerGrace(c.cfg)
-	grace := set
+	cell := set
 	if remote {
-		grace = max(grace, 2*c.capacityLeases.longestOwnershipLease())
+		cell = max(set, 2*c.capacityLeases.longestRecentOwnershipLease(now.Add(-recentLeaseWindow), c.nodeRemoved))
 	}
-	raised := grace != set
-	deadOwnerGraceSeconds.Set(int64(grace / time.Second))
+	raised := cell != set
+	deadOwnerGraceSeconds.Set(int64(cell / time.Second))
 	deadOwnerGraceRaised.Set(0)
 	if raised {
 		deadOwnerGraceRaised.Set(1)
 	}
-	if c.brake != nil && c.brake.setGrace(grace) && raised && c.logger != nil {
+	if c.brake != nil && c.brake.setGrace(cell) && raised && c.logger != nil {
 		c.logger.Warn("cluster: SB_DEAD_OWNER_GRACE is shorter than twice a worker's ownership lease; the leader waits longer",
-			"configured", set, "used", grace)
+			"configured", set, "used", cell)
 	}
-	return grace
+	return func(nodeID string) time.Duration {
+		if !remote {
+			return set
+		}
+		if c.capacityLeases.ownershipLeaseOf(nodeID) > 0 {
+			return max(set, 2*c.nodeOwnershipLease(nodeID))
+		}
+		return cell
+	}
 }
 
 // noteLinkServers sets the remote cell's missing-link gauge, and warns when

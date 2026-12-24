@@ -128,7 +128,9 @@ type BrakeRecord struct {
 	Workers   int       `json:"workers,omitempty"`
 	ClearedAt time.Time `json:"cleared_at,omitzero"`
 	// ReleasedNodes is each node a manual release freed, until when. Only
-	// these nodes move past the hold: a node cut after the release is held.
+	// these nodes move past the hold, for the cut they were held for: a
+	// node cut after the release is held, and so is a released node cut
+	// again after it was heard alive (BrakeChange.Heard ends its release).
 	// The brake clearing ends every release.
 	ReleasedNodes map[string]time.Time `json:"released_nodes,omitempty"`
 	// ReleasedUntil ends the last manual release; Release is that release.
@@ -147,25 +149,59 @@ func (r BrakeRecord) releasedAt(nodeID string, now time.Time, span time.Duration
 }
 
 // BrakeChange is opSetBrake's payload: the leader's decision and what it
-// saw, at its own clock.
+// saw, at its own clock. A change with Heard changes no hold: it ends the
+// releases of the nodes heard alive again under them, each by the end
+// of the release it was heard under (a newer release of the node stays).
 type BrakeChange struct {
-	Held    bool      `json:"held,omitempty"`
-	Reason  string    `json:"reason,omitempty"`
-	At      time.Time `json:"at"`
-	Dead    int       `json:"dead,omitempty"`
-	Workers int       `json:"workers,omitempty"`
+	Held    bool                 `json:"held,omitempty"`
+	Reason  string               `json:"reason,omitempty"`
+	At      time.Time            `json:"at"`
+	Dead    int                  `json:"dead,omitempty"`
+	Workers int                  `json:"workers,omitempty"`
+	Heard   map[string]time.Time `json:"heard,omitempty"`
 }
 
 // BrakeRelease is opReleaseBrake's payload and the FSM's record of it: the
 // nodes it frees, by ID, until Until. Seq is the Raft index it applied at,
 // set by the apply.
 type BrakeRelease struct {
+	// By names the person, "name (id)"; ByKind and ByID are their
+	// credential's kind and ID (BrakeActor).
 	By     string    `json:"by"`
+	ByKind string    `json:"by_kind,omitempty"`
+	ByID   string    `json:"by_id,omitempty"`
 	Reason string    `json:"reason"`
 	At     time.Time `json:"at"`
 	Until  time.Time `json:"until"`
 	Nodes  []string  `json:"nodes,omitempty"`
 	Seq    uint64    `json:"seq,omitempty"`
+}
+
+// BrakeActor is the person behind a manual release: their credential's
+// kind (a controlplane.PrincipalKind: an API token, single sign-on,
+// Kubernetes, or the managed control plane, which is how the fleet
+// manager acts) and ID, and their name. The kind is what tells a release
+// by the fleet manager from one by the customer's admin (D23).
+type BrakeActor struct {
+	Kind string `json:"kind"`
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
+}
+
+// label is the actor in one line: "name (id)", or the ID alone.
+func (a BrakeActor) label() string {
+	if a.Name == "" || a.Name == a.ID {
+		return a.ID
+	}
+	return a.Name + " (" + a.ID + ")"
+}
+
+// clip bounds s to n bytes.
+func clip(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
 }
 
 // brakeReleaseApplyResult is opReleaseBrake's FSM answer. Changed is false
@@ -183,9 +219,12 @@ type ActionLogEvent struct {
 	At     time.Time `json:"at"`
 	Action string    `json:"action"`
 	Actor  string    `json:"actor"`
-	Target string    `json:"target,omitempty"`
-	Reason string    `json:"reason,omitempty"`
-	Nodes  []string  `json:"nodes,omitempty"`
+	// ActorKind is the actor's credential kind (BrakeActor.Kind): the
+	// customer's admin or the fleet manager.
+	ActorKind string   `json:"actor_kind,omitempty"`
+	Target    string   `json:"target,omitempty"`
+	Reason    string   `json:"reason,omitempty"`
+	Nodes     []string `json:"nodes,omitempty"`
 }
 
 // ActionLogBrakeRelease is the manual release's action name.
@@ -204,9 +243,12 @@ type ActionLog interface {
 // BrakeEvent is a brake change for the audit log: "held", "cleared" or
 // "released".
 type BrakeEvent struct {
-	Kind    string
-	Reason  string
-	By      string
+	Kind   string
+	Reason string
+	By     string
+	// Actor is the person behind a release, for the record's structured
+	// caller; By is the same person in one line.
+	Actor   BrakeActor
 	Dead    int
 	Workers int
 	Nodes   []string
@@ -222,7 +264,7 @@ type BrakeRecorder interface {
 // BrakeController is the brake's admin API, on a server.
 type BrakeController interface {
 	BrakeStatus() BrakeStatus
-	ReleaseBrake(ctx context.Context, by, reason string) (BrakeStatus, error)
+	ReleaseBrake(ctx context.Context, by BrakeActor, reason string) (BrakeStatus, error)
 }
 
 // BrakeStatus is the leader's view of the brake.
@@ -312,7 +354,10 @@ type massDeathBrake struct {
 	// nodes a gateway keeps alive while their own link is down, by since.
 	holding map[string]brakeHold
 	vetoes  map[string]time.Time
-	last    BrakeView
+	// spent is each released node heard alive again, by the end of the
+	// release it was heard under (noteHeard). Every server keeps it.
+	spent map[string]time.Time
+	last  BrakeView
 }
 
 func newMassDeathBrake(cfg config.Config) *massDeathBrake {
@@ -326,7 +371,7 @@ func newMassDeathBrake(cfg config.Config) *massDeathBrake {
 	}
 	return &massDeathBrake{shareOn: cfg.ClusterBrake, share: share, window: window, grace: DeadOwnerGrace(cfg),
 		seen: map[string]time.Time{}, flat: map[string]time.Time{}, moved: map[string]time.Time{},
-		holding: map[string]brakeHold{}, vetoes: map[string]time.Time{}}
+		holding: map[string]brakeHold{}, vetoes: map[string]time.Time{}, spent: map[string]time.Time{}}
 }
 
 // decide takes the leader's view and the FSM's record and returns whether
@@ -428,6 +473,45 @@ func (b *massDeathBrake) observe(j *livenessJudge, members []Member, now time.Ti
 			delete(b.flat, id)
 		}
 	}
+}
+
+// noteHeard records each released node heard alive again (verdict none),
+// by the end of the release it was heard under: that release has done its
+// work, the cut it was for is over, and a second cut of the node is held
+// again (evaluateBrake). It runs on every server with the brake on, so a
+// follower that becomes leader knows of a heal its old leader had no time
+// to write to Raft. Keyed by the release's end, so a heal never spends a
+// newer release of the node.
+func (b *massDeathBrake) noteHeard(j *livenessJudge, rec BrakeRecord) {
+	// The verdicts first: a judge may read this brake (wasFlat).
+	heard := map[string]time.Time{}
+	for id, until := range rec.ReleasedNodes {
+		if j.verdict(id) == deathNone {
+			heard[id] = until
+		}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for id, until := range b.spent {
+		if cur, ok := rec.ReleasedNodes[id]; !ok || !cur.Equal(until) {
+			delete(b.spent, id)
+		}
+	}
+	maps.Copy(b.spent, heard)
+}
+
+// spentReleases is each node of rec's releases heard alive again under
+// its release, by that release's end.
+func (b *massDeathBrake) spentReleases(rec BrakeRecord) map[string]time.Time {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := map[string]time.Time{}
+	for id, until := range b.spent {
+		if cur, ok := rec.ReleasedNodes[id]; ok && cur.Equal(until) {
+			out[id] = until
+		}
+	}
+	return out
 }
 
 // wasFlat reports whether this server saw nodeID in gossip at its own
@@ -658,10 +742,18 @@ func (c *Cluster) evaluateBrake(ctx context.Context, j *livenessJudge, live map[
 	}
 	c.writeBrake(ctx, v, rec, held, reason, changed, now)
 	rec = c.fsm.brakeRecord()
+	// A release frees the cut it was for: a released node heard alive
+	// again is held if it is cut again, at once, and its release is
+	// ended in Raft too.
+	spent := c.brake.spentReleases(rec)
+	c.endSpentReleases(ctx, spent, now)
 
 	holds := map[string]string{}
 	for id := range marks {
-		if live[id] || c.gone.isGone(id) || rec.releasedAt(id, now, span) {
+		if live[id] || c.gone.isGone(id) {
+			continue
+		}
+		if _, heard := spent[id]; !heard && rec.releasedAt(id, now, span) {
 			continue
 		}
 		switch {
@@ -702,6 +794,21 @@ func (c *Cluster) writeBrake(ctx context.Context, v BrakeView, rec BrakeRecord, 
 		c.logger.Info("cluster: mass-death brake cleared", "dead", v.Dead, "workers", v.Workers)
 	}
 	c.recordBrakeEvent(BrakeEvent{Kind: kind, Reason: reason, Dead: v.Dead, Workers: v.Workers, At: at})
+}
+
+// endSpentReleases ends in Raft the releases of the nodes heard alive
+// again under them, so the record says so and a server that restarted
+// since agrees. A failed write is retried next tick: the heal stays in
+// this server's memory while the release does (noteHeard).
+func (c *Cluster) endSpentReleases(ctx context.Context, spent map[string]time.Time, now time.Time) {
+	if len(spent) == 0 || !c.brakeReplicated() {
+		return
+	}
+	change := BrakeChange{At: now.UTC(), Heard: spent}
+	if _, err := c.applyBrakeOp(ctx, command{Op: opSetBrake, Brake: &change}); err != nil {
+		c.logger.Warn("cluster: could not end the releases of nodes heard again; they are held again and the write retries next tick",
+			"nodes", len(spent), "err", err)
+	}
 }
 
 // brakeView counts the workers: every node that may own sandboxes in the
@@ -791,21 +898,21 @@ func (c *Cluster) recordBrakeEvent(ev BrakeEvent) {
 
 // ReleaseBrake is the manual release (ER3, D23): the nodes the brake holds
 // now move, by ID, for one window; a node cut after it is held at once. by
-// names the person who asks, reason is required. It runs on the leader;
+// is the person who asks, reason is required. It runs on the leader;
 // the API forwards a call that reaches another server. A release that
 // frees no node a release in force does not already free changes nothing
 // and writes no second event, however many admins ask at once.
-func (c *Cluster) ReleaseBrake(ctx context.Context, by, reason string) (BrakeStatus, error) {
-	by, reason = strings.TrimSpace(by), strings.TrimSpace(reason)
+func (c *Cluster) ReleaseBrake(ctx context.Context, by BrakeActor, reason string) (BrakeStatus, error) {
+	reason = strings.TrimSpace(reason)
+	by = BrakeActor{Kind: clip(strings.TrimSpace(by.Kind), maxBrakeByLen), ID: clip(strings.TrimSpace(by.ID), maxBrakeByLen),
+		Name: clip(strings.TrimSpace(by.Name), maxBrakeByLen)}
 	if reason == "" || len(reason) > maxBrakeReasonLen {
 		return BrakeStatus{}, fmt.Errorf("%w (at most %d characters)", ErrBrakeReasonRequired, maxBrakeReasonLen)
 	}
-	if by == "" {
+	if by.Kind == "" || by.ID == "" {
 		return BrakeStatus{}, ErrBrakeActorRequired
 	}
-	if len(by) > maxBrakeByLen {
-		by = by[:maxBrakeByLen]
-	}
+	label := clip(by.label(), maxBrakeByLen)
 	if !c.IsLeader() {
 		return BrakeStatus{}, ErrNotLeader
 	}
@@ -817,15 +924,17 @@ func (c *Cluster) ReleaseBrake(ctx context.Context, by, reason string) (BrakeSta
 		return BrakeStatus{}, ErrBrakeNotHeld
 	}
 	now := time.Now().UTC()
-	rel := BrakeRelease{By: by, Reason: reason, At: now, Until: now.Add(c.brake.releaseSpan()), Nodes: nodes}
+	rel := BrakeRelease{By: label, ByKind: by.Kind, ByID: by.ID, Reason: reason, At: now,
+		Until: now.Add(c.brake.releaseSpan()), Nodes: nodes}
 	res, err := c.applyBrakeOp(ctx, command{Op: opReleaseBrake, BrakeRelease: &rel})
 	if err != nil {
 		return BrakeStatus{}, err
 	}
 	if r, ok := res.(brakeReleaseApplyResult); ok && r.Changed {
 		brakeReleases.Add(1)
-		c.logger.Warn("cluster: mass-death brake released by hand", "by", by, "reason", reason, "nodes", len(nodes), "until", rel.Until)
-		c.recordBrakeEvent(BrakeEvent{Kind: "released", Reason: reason, By: by, Nodes: nodes, At: now, Until: rel.Until})
+		c.logger.Warn("cluster: mass-death brake released by hand", "by", label, "by_kind", by.Kind, "reason", reason,
+			"nodes", len(nodes), "until", rel.Until)
+		c.recordBrakeEvent(BrakeEvent{Kind: "released", Reason: reason, By: label, Actor: by, Nodes: nodes, At: now, Until: rel.Until})
 	}
 	return c.BrakeStatus(), nil
 }
@@ -865,10 +974,20 @@ func (c *Cluster) SetActionLog(l ActionLog) { c.fsm.setActionLog(l) }
 // applySetBrakeLocked holds or frees the brake. A change to the state it
 // already has is a no-op, so a leader that retries after a commit it did
 // not hear about writes nothing new. Freeing the brake ends every release.
+// A change with Heard only ends those nodes' releases, and is as safe to
+// retry.
 func (f *placementFSM) applySetBrakeLocked(cmd command) error {
 	ch := cmd.Brake
 	if ch == nil || ch.At.IsZero() {
 		return errors.New("cluster: a brake change carries no state")
+	}
+	if len(ch.Heard) > 0 {
+		for id, until := range ch.Heard {
+			if cur, ok := f.brake.ReleasedNodes[id]; ok && cur.Equal(until) {
+				delete(f.brake.ReleasedNodes, id)
+			}
+		}
+		return nil
 	}
 	switch {
 	case ch.Held && !f.brake.Held:
@@ -923,7 +1042,7 @@ func (f *placementFSM) applyReleaseBrakeLocked(cmd command, index uint64) any {
 	r.Nodes = slices.Clone(rel.Nodes)
 	f.brake.ReleasedUntil, f.brake.Release = r.Until, &r
 	if f.actionLog != nil {
-		f.actionLog.Record(ActionLogEvent{Seq: index, At: r.At, Action: ActionLogBrakeRelease, Actor: r.By,
+		f.actionLog.Record(ActionLogEvent{Seq: index, At: r.At, Action: ActionLogBrakeRelease, Actor: r.By, ActorKind: r.ByKind,
 			Target: "cluster", Reason: r.Reason, Nodes: slices.Clone(r.Nodes)})
 	}
 	return brakeReleaseApplyResult{Changed: true}

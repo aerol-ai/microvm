@@ -441,13 +441,13 @@ func (c *capacityLeaseCache) ownershipLeaseOf(nodeID string) time.Duration {
 	return c.zones.leaseOf(nodeID)
 }
 
-// longestOwnershipLease is the longest ownership lease any node told this
-// server, or 0.
-func (c *capacityLeaseCache) longestOwnershipLease() time.Duration {
+// longestRecentOwnershipLease is the longest ownership lease a node told
+// this server at or after since, leaving out the nodes skip names, or 0.
+func (c *capacityLeaseCache) longestRecentOwnershipLease(since time.Time, skip func(string) bool) time.Duration {
 	if c == nil {
 		return 0
 	}
-	return c.zones.longestLease()
+	return c.zones.longestLeaseSince(since, skip)
 }
 
 // lastHeard is when nodeID's last heartbeat reached this server (C19).

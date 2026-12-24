@@ -215,11 +215,14 @@ func (c *Cluster) reconcileDeadOwners(ctx context.Context) {
 	servers := c.raftServerSet()
 	judge := c.newLivenessJudge(now, servers, leading)
 	members := c.gossip.members()
-	active := c.brakeActive(c.fsm.brakeRecord(), judge.remote)
+	rec := c.fsm.brakeRecord()
+	active := c.brakeActive(rec, judge.remote)
 	if active {
-		// Every server keeps its record of the workers, so a new leader
-		// does not start blind (brake.go).
+		// Every server keeps its record of the workers and of the released
+		// nodes heard again, so a new leader does not start blind
+		// (brake.go).
 		c.brake.observe(judge, members, now)
+		c.brake.noteHeard(judge, rec)
 	}
 	if !leading {
 		c.brake.lostLead()
@@ -228,7 +231,7 @@ func (c *Cluster) reconcileDeadOwners(ctx context.Context) {
 		deadOwnerGraceSeconds.Set(0)
 		return
 	}
-	grace := c.effectiveDeadOwnerGrace(judge.remote)
+	graceOf := c.deadOwnerGraces(judge.remote, now)
 	c.noteLinkServers(judge)
 
 	// Refresh the dead set: any tracked node that is alive is cleared
@@ -299,7 +302,7 @@ func (c *Cluster) reconcileDeadOwners(ctx context.Context) {
 		// lease has run out, nothing it runs is live, so the grace is not
 		// needed. A gone machine is not restarting or upgrading either.
 		gone := c.gone.isGone(nodeID)
-		if now.Sub(since) < grace && !c.goneFailoverDue(nodeID, now) {
+		if now.Sub(since) < graceOf(nodeID) && !c.goneFailoverDue(nodeID, now) {
 			continue
 		}
 		// A node the rollout is upgrading is restarting, not dead: no

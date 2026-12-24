@@ -66,27 +66,28 @@ func (h *handlers) clusterBrakeRelease(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// brakeReleaseActor names the person behind a release, as "name (id)", or
-// refuses the call: only a credential that names one person may release.
-func brakeReleaseActor(r *http.Request) (string, bool) {
+// brakeReleaseActor is the person behind a release: their credential's
+// kind and ID, and their name, which the audit record keeps as its
+// structured caller. It refuses the call unless the credential names one
+// person.
+func brakeReleaseActor(r *http.Request) (cluster.BrakeActor, bool) {
 	access, ok := controlplane.AccessFromContext(r.Context())
 	if !ok {
-		return "", false
+		return cluster.BrakeActor{}, false
 	}
 	p := access.Principal
 	switch p.Kind {
 	case controlplane.PrincipalToken, controlplane.PrincipalOIDC, controlplane.PrincipalKubernetes, controlplane.PrincipalControlPlane:
 	default:
-		return "", false
+		return cluster.BrakeActor{}, false
 	}
-	id, name := strings.TrimSpace(p.ID), strings.TrimSpace(p.Name)
-	switch {
-	case id == "":
-		return "", false
-	case name == "" || name == id:
-		return id, true
+	id := strings.TrimSpace(p.ID)
+	if id == "" {
+		return cluster.BrakeActor{}, false
 	}
-	return name + " (" + id + ")", true
+	// Names come from outside (token names, claims); the record is
+	// evidence, so control characters never reach it.
+	return cluster.BrakeActor{Kind: string(p.Kind), ID: id, Name: controlplane.SanitizeDisplayName(p.Name)}, true
 }
 
 // onBrakeLeader runs serve on the leader, and forwards the call to it from

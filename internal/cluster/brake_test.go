@@ -32,6 +32,11 @@ func (r *brakeTestRecorder) RecordBrake(ev BrakeEvent) {
 	r.events = append(r.events, ev)
 }
 
+// brakeAdmin is a release by an API token named id.
+func brakeAdmin(id string) BrakeActor {
+	return BrakeActor{Kind: "token", ID: id}
+}
+
 func (r *brakeTestRecorder) kinds() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -94,8 +99,10 @@ func newBrakeCell(t *testing.T, workers int, link bool, mutate func(*config.Conf
 		b.at.Store(brakeT0.UnixNano())
 		b.w = newLinkWitness()
 		b.w.now = func() time.Time { return time.Unix(0, b.at.Load()) }
-		c.link = &orchestratorLink{witness: b.w}
-		t.Cleanup(func() { c.link = nil }) // runs before cleanup: Close would end a link server this test has none of
+		b.w.removed = c.nodeRemoved // as newOrchestratorLink wires it
+		// No gateway links to this server: a delete ends no session.
+		c.link = &orchestratorLink{witness: b.w, server: &LinkServer{reg: newLinkRegistry()}}
+		t.Cleanup(func() { c.link = nil }) // runs before cleanup: Close would close a link server that never served
 	}
 	brakeHeldGauge.Set(0)
 	return b
@@ -227,8 +234,9 @@ func TestBrakeHoldsWhenHalfTheCellGoesSilent(t *testing.T) {
 
 // TestBrakeLetsAGatewayConfirmedDeathGo: a worker whose own link and the
 // gateways both lost it moves; so do confirmed deaths above the share, while
-// the brake holds; and a worker the gateways lost but whose own pushes
-// still arrive is not dead at all (the views disagree).
+// the brake holds; and so does a worker the gateways lost whose own pushes
+// still arrive: the gateways win (the views disagree, and are counted), it
+// cannot renew its lease, and it moves after its grace.
 func TestBrakeLetsAGatewayConfirmedDeathGo(t *testing.T) {
 	b := newBrakeCell(t, 4, true, nil)
 	all := []string{"gw-1", "w-1", "w-2", "w-3", "w-4"}
@@ -250,16 +258,16 @@ func TestBrakeLetsAGatewayConfirmedDeathGo(t *testing.T) {
 	b.ticks()
 	b.wantMoved("sb-2")
 	b.wantMoved("sb-3")
-	b.wantOwner("sb-4", "w-4")
+	b.wantMoved("sb-4")
 	rec := b.c.fsm.brakeRecord()
 	if !rec.Held || rec.Reason != BrakeReasonShare || brakeHeldGauge.Value() != 1 {
 		t.Fatalf("three deaths in four: brake %+v gauge %d", rec, brakeHeldGauge.Value())
 	}
-	if brakeConfirmed.Value()-confirmedBefore != 2 {
-		t.Fatalf("confirmed moves while held = %d, want 2", brakeConfirmed.Value()-confirmedBefore)
+	if brakeConfirmed.Value()-confirmedBefore != 3 {
+		t.Fatalf("confirmed moves while held = %d, want 3", brakeConfirmed.Value()-confirmedBefore)
 	}
-	if _, marked := b.c.deadOwners.snapshot()["w-4"]; marked || livenessViewsDisagree.Value() == disagreeBefore {
-		t.Fatal("a worker whose own link is alive was marked, or the disagreement went uncounted")
+	if livenessViewsDisagree.Value() == disagreeBefore {
+		t.Fatal("w-4's own link and the gateways disagree, and nothing counted it")
 	}
 }
 
@@ -361,7 +369,7 @@ func TestBrakeCountsIdleWorkers(t *testing.T) {
 func TestBrakeManualRelease(t *testing.T) {
 	b := newBrakeCell(t, 0, true, func(cfg *config.Config) { cfg.ClusterBrakeWindow = time.Second })
 	ctx := context.Background()
-	if _, err := b.c.ReleaseBrake(ctx, "alice", "nothing to release"); !errors.Is(err, ErrBrakeNotHeld) {
+	if _, err := b.c.ReleaseBrake(ctx, brakeAdmin("alice"), "nothing to release"); !errors.Is(err, ErrBrakeNotHeld) {
 		t.Fatalf("release of a free brake = %v", err)
 	}
 	// Two owners no gateway ever named, and no gateway reports: unheard.
@@ -376,19 +384,19 @@ func TestBrakeManualRelease(t *testing.T) {
 	log := &brakeTestLog{}
 	b.c.SetActionLog(log)
 	for _, reason := range []string{"", "   "} {
-		if _, err := b.c.ReleaseBrake(ctx, "alice", reason); !errors.Is(err, ErrBrakeReasonRequired) {
+		if _, err := b.c.ReleaseBrake(ctx, brakeAdmin("alice"), reason); !errors.Is(err, ErrBrakeReasonRequired) {
 			t.Fatalf("release with reason %q = %v", reason, err)
 		}
 	}
 	releasesBefore := brakeReleases.Value()
-	st, err := b.c.ReleaseBrake(ctx, "alice", "region eu-1 is lost; move its sandboxes")
+	st, err := b.c.ReleaseBrake(ctx, brakeAdmin("alice"), "region eu-1 is lost; move its sandboxes")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if st.LastRelease == nil || st.LastRelease.By != "alice" || st.ReleasedUntil.IsZero() {
 		t.Fatalf("status after release = %+v", st)
 	}
-	if _, err := b.c.ReleaseBrake(ctx, "bob", "again"); err != nil {
+	if _, err := b.c.ReleaseBrake(ctx, brakeAdmin("bob"), "again"); err != nil {
 		t.Fatal(err)
 	}
 	calls, events := log.snapshot()
@@ -420,7 +428,7 @@ func TestBrakeManualRelease(t *testing.T) {
 	// A release after the window is a new one, with its own event. An
 	// actor name past the cap is cut to it.
 	long := strings.Repeat("a", maxBrakeByLen+10)
-	if _, err := b.c.ReleaseBrake(ctx, long, "zone eu-1b too"); err != nil {
+	if _, err := b.c.ReleaseBrake(ctx, brakeAdmin(long), "zone eu-1b too"); err != nil {
 		t.Fatal(err)
 	}
 	if calls, events := log.snapshot(); calls != 2 || len(events) != 2 {
@@ -451,7 +459,7 @@ func TestBrakeHoldsInMemoryOnAnOlderCluster(t *testing.T) {
 	if st := b.c.BrakeStatus(); !st.Held || st.Reason != BrakeReasonUnheard || st.Since.IsZero() {
 		t.Fatalf("status of an in-memory hold = %+v", st)
 	}
-	if _, err := b.c.ReleaseBrake(context.Background(), "alice", "why"); !errors.Is(err, ErrClusterVersion) {
+	if _, err := b.c.ReleaseBrake(context.Background(), brakeAdmin("alice"), "why"); !errors.Is(err, ErrClusterVersion) {
 		t.Fatalf("release on an older cluster = %v", err)
 	}
 }
@@ -475,7 +483,7 @@ func TestBrakeOpsNeedTheirVersion(t *testing.T) {
 		if b.c.fsm.brakeRecord().Held || !b.c.brake.isHeld() || b.c.brakeReplicated() {
 			t.Fatalf("active version %d: record %+v, in memory %v", fv, b.c.fsm.brakeRecord(), b.c.brake.isHeld())
 		}
-		if _, err := b.c.ReleaseBrake(context.Background(), "alice", "why"); !errors.Is(err, ErrClusterVersion) {
+		if _, err := b.c.ReleaseBrake(context.Background(), brakeAdmin("alice"), "why"); !errors.Is(err, ErrClusterVersion) {
 			t.Fatalf("active version %d: release = %v", fv, err)
 		}
 	}
@@ -502,7 +510,7 @@ func TestBrakeIsOffOnAFlatClusterByDefault(t *testing.T) {
 	if b.c.gossip.selfMember().LinkServer {
 		t.Fatal("a server without the link gossips that it serves it")
 	}
-	if _, err := b.c.ReleaseBrake(context.Background(), "alice", "why"); !errors.Is(err, ErrBrakeNotHeld) {
+	if _, err := b.c.ReleaseBrake(context.Background(), brakeAdmin("alice"), "why"); !errors.Is(err, ErrBrakeNotHeld) {
 		t.Fatalf("release = %v", err)
 	}
 }
@@ -571,6 +579,8 @@ func TestBrakeSurvivesALeaderChange(t *testing.T) {
 			// A brake write that reaches a server that lost the lead is not
 			// forwarded: it fails, and the FSM keeps the new leader's record.
 			s.cluster().writeBrake(ctx, BrakeView{Dead: 9, Workers: 9}, s.cluster().fsm.brakeRecord(), true, "a stale tick", true, time.Now())
+			// So does the end of a spent release: it is retried next tick.
+			s.cluster().endSpentReleases(ctx, map[string]time.Time{"w-1": time.Now()}, time.Now())
 			fc.settle()
 			if rec := s.cluster().fsm.brakeRecord(); rec.Held {
 				t.Fatalf("a follower wrote the brake: %+v", rec)

@@ -215,16 +215,30 @@ func (z *zoneMemory) leaseOf(nodeID string) time.Duration {
 	return z.zones[nodeID].lease
 }
 
-// longestLease is the longest ownership lease any node reported.
-func (z *zoneMemory) longestLease() time.Duration {
+// longestLeaseSince is the longest ownership lease a node reported at or
+// after since, leaving out the nodes skip names. skip runs after the lock
+// is let go: it reads other locks (the FSM, the gone marks).
+func (z *zoneMemory) longestLeaseSince(since time.Time, skip func(string) bool) time.Duration {
 	if z == nil {
 		return 0
 	}
+	type lease struct {
+		id string
+		d  time.Duration
+	}
 	z.mu.RLock()
-	defer z.mu.RUnlock()
+	var recent []lease
+	for id, f := range z.zones {
+		if f.lease > 0 && !f.seen.Before(since) {
+			recent = append(recent, lease{id, f.lease})
+		}
+	}
+	z.mu.RUnlock()
 	var out time.Duration
-	for _, f := range z.zones {
-		out = max(out, f.lease)
+	for _, l := range recent {
+		if l.d > out && (skip == nil || !skip(l.id)) {
+			out = l.d
+		}
 	}
 	return out
 }
