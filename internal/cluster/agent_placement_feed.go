@@ -13,7 +13,8 @@ import (
 )
 
 // Agent half of the placement delta feed (plans/ingress-proxy-routing.md
-// §3.4, task T2). With SB_INGRESS_PROXY_ROUTING on, an ingress Agent keeps
+// §3.4, task T2). An Agent that wants it (placementFeedWanted: proxy
+// routing, or an ingress whose edge serves sandbox links) keeps
 // the whole placement view current from the server's change log instead of
 // re-walking /internal/placements/page every 5s:
 //
@@ -27,8 +28,8 @@ import (
 // higher Placement.Version, and a delete removes a row only if the row is
 // not newer than the delete's index, which makes replay idempotent.
 //
-// With the flag off, none of this runs: PlacementsForShards keeps its page
-// walk and SubscribePlacement returns nil, exactly as before.
+// On a node that does not want it, none of this runs: PlacementsForShards
+// keeps its page walk and SubscribePlacement returns nil.
 //
 // Age limit (plan C4 part 3, invariant I7). The rows are only as fresh as the
 // last poll the control plane answered. An ingress cut off from every server
@@ -142,18 +143,30 @@ func (f *agentPlacementFeed) waitBeforeResnapshot(ctx context.Context) bool {
 }
 
 // placementFeedWanted: the feed runs for proxy routing (which needs Caddy
-// and a domain, IngressProxyRoutingApplies) and for the agent-sandbox API
+// and a domain, IngressProxyRoutingApplies), on an ingress node whose edge
+// serves sandbox links (Caddy and a domain), and for the agent-sandbox API
 // on an ingress node (C17), whose hub needs it whether the node serves
 // sandbox links or not. It also runs on every remote-mode gateway
 // (SB_CLUSTER_ORCHESTRATOR=remote): when the link to the cell is cut, the
 // gateway routes calls on running sandboxes from these rows (CutOwnerOf).
+//
+// An ingress with routing off still serves every link through its own
+// per-sandbox Caddy routes, and the feed is what keeps them current: it
+// wakes the ingress reconcile on each placement change
+// (SubscribePlacement), and the reconcile reads the feed's rows instead of
+// walking the placement pages. Without it a new link answers 404 through
+// that ingress until the next reconcile tick (up to 5 s), and each tick
+// walks the pages. Chart gateways run with routing off (#1997): tying the
+// feed to the routing flag took it from them (review of #2007, P2-1).
 func placementFeedWanted(cfg config.Config) bool {
-	return cfg.IngressProxyRouting || (cfg.AgentSandboxAPI && cfg.IsIngress()) ||
-		(cfg.OrchestratorRemote() && cfg.IsIngress())
+	if cfg.IngressProxyRouting {
+		return true
+	}
+	return cfg.IsIngress() && (cfg.IngressProxyRoutingApplies() || cfg.AgentSandboxAPI || cfg.OrchestratorRemote())
 }
 
-// startPlacementFeed launches the feed when the node routes without
-// per-sandbox Caddy writes. It is idempotent.
+// startPlacementFeed launches the feed when placementFeedWanted. It is
+// idempotent.
 func (a *Agent) startPlacementFeed() {
 	if a == nil || !placementFeedWanted(a.cfg) || a.feed != nil {
 		return
