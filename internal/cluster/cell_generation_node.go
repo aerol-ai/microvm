@@ -40,8 +40,10 @@ var errCellGenerationAnswerNotTaken = fmt.Errorf("%w: answer not taken: it carri
 // errCellGenerationAnswerRefused is a 2xx with an id the node has never
 // held. This build's servers never send one (a mismatch is a 503 that ran
 // nothing), so its handler may have run in a history the node has not
-// confirmed: the call is not sent again anywhere.
-var errCellGenerationAnswerRefused = errors.New("cluster: answer refused: it carries another cell generation id; it may have run")
+// confirmed: the call is not sent again anywhere. It is ErrPeerReplyLost
+// to callers, a 502 ("it may have run"): a 503 would have an SDK send a
+// create with no name again.
+var errCellGenerationAnswerRefused = fmt.Errorf("%w: answer refused: it carries another cell generation id", ErrPeerReplyLost)
 
 // cellGenerationMismatchError is a stamped 503 with another id: the server
 // ran no handler.
@@ -116,7 +118,7 @@ var (
 	// mismatch (a stamped 503), no_header, stale_server (an answer from a
 	// server still on an id this node left), changed (a 2xx with another
 	// id), probe_failed, and old_id: the cell itself answers with an id
-	// this node held before (AerolVMCellGenerationWentBack).
+	// this node held before (SandboxdCellGenerationWentBack).
 	cellGenerationNodeRefused      = expvar.NewMap("aerolvm_cluster_generation_refused_total")
 	cellGenerationUnconfirmedGauge = expvar.NewInt("aerolvm_cluster_generation_unconfirmed")
 )
@@ -166,7 +168,12 @@ func loadNodeCellGeneration(ctx context.Context, s CellGenerationStore) (*nodeCe
 
 // seen is the Seen header value.
 func (g *nodeCellGeneration) seen() string {
-	if id := g.current().ID; id != "" {
+	return cellGenerationSeenValue(g.current().ID)
+}
+
+// cellGenerationSeenValue is the Seen header value for a confirmed id.
+func cellGenerationSeenValue(id string) string {
+	if id != "" {
 		return id
 	}
 	return CellGenerationSeenNone
@@ -190,14 +197,24 @@ func (g *nodeCellGeneration) disarm() {
 	}
 }
 
-// checkAnswer applies the node rule to an answer's status and stamp. A nil
-// error takes the answer. stale reports an answer from a server on an id
-// this node held before: a follower that lags, or the whole cell gone back
-// (P2-2), which only the probe can tell apart (kickStale).
-func (g *nodeCellGeneration) checkAnswer(status int, got string) (stale bool, err error) {
+// checkAnswer applies the node rule to an answer's status and stamp. sent
+// is the id the request carried ("" for none). The answer is judged
+// against it, not against the id the node holds now: another call's probe
+// can confirm a new id while this one is in flight, and judged against
+// that, a 503 that ran nothing would pass as a plain refusal (the call
+// never goes again), and a 2xx that ran would be sent to the next server
+// and run twice. A nil error takes the answer. stale reports an answer
+// from a server on an id this node held before: a follower that lags, or
+// the whole cell gone back (P2-2), which only the probe can tell apart
+// (kickStale).
+func (g *nodeCellGeneration) checkAnswer(status int, sent, got string) (stale bool, err error) {
 	rec := g.current()
 	ok2xx := status >= 200 && status < 300
-	if got == rec.ID {
+	if got == sent {
+		// Answered under the id the request named (none included: a cell
+		// with no id answers unstamped). Whatever ran, ran in the history
+		// this call was made in, even if another call's probe has moved
+		// the node on since.
 		return false, nil
 	}
 	if slices.Contains(rec.Recent, got) && got != "" {
@@ -216,6 +233,12 @@ func (g *nodeCellGeneration) checkAnswer(status int, got string) (stale bool, er
 			return false, &cellGenerationMismatchError{got: got}
 		}
 		// Any other refusal keeps its own meaning.
+		return false, nil
+	}
+	if got == rec.ID {
+		// Another call confirmed this id while this one was in flight.
+		// This build's servers run no handler under an id the request
+		// did not name; the answer matches what the node holds now.
 		return false, nil
 	}
 	if got == "" {

@@ -2125,15 +2125,17 @@ func (a *Agent) doHTTPRequest(ctx context.Context, client *http.Client, endpoint
 	if a.patToken != "" {
 		setPeerPAT(req, a.patToken)
 	}
+	var sent string
 	if a.cellGen != nil {
-		req.Header.Set(HeaderCellGenerationSeen, a.cellGen.seen())
+		sent = a.cellGen.current().ID
+		req.Header.Set(HeaderCellGenerationSeen, cellGenerationSeenValue(sent))
 	}
 	resp, err := DoPeer(client, req)
 	if err == nil && a.cellGen != nil {
 		// The node rule (cell_generation_node.go) before anything reads
-		// the answer.
+		// the answer, against the id this request carried.
 		got := resp.Header.Get(HeaderCellGeneration)
-		stale, gerr := a.cellGen.checkAnswer(resp.StatusCode, got)
+		stale, gerr := a.cellGen.checkAnswer(resp.StatusCode, sent, got)
 		if stale {
 			a.cellGen.kickStale(a.askCellGenerationProbe)
 		}

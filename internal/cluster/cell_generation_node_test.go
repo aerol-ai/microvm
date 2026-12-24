@@ -59,32 +59,47 @@ func (s *fakeGenStore) ConfirmCellGeneration(_ context.Context, id, rootCut stri
 func TestNodeCellGenerationCheckAnswer(t *testing.T) {
 	a, b, w := genID('a'), genID('b'), genID('f')
 	held := CellGenerationRecord{ID: a, Recent: []string{w}}
+	// moved is a node that sent a (or none) and confirmed b while the call
+	// was in flight, through another call's probe.
+	moved := CellGenerationRecord{ID: b, Recent: []string{a, w}}
 	cases := []struct {
 		name   string
 		rec    CellGenerationRecord
+		sent   string // "" sends none; "-" sends rec.ID
 		status int
 		got    string
 		want   string // "", "nottaken" (next server), "refused" (stop), "mismatch"
 		armed  bool
+		stale  bool
 	}{
-		{"match", held, 200, a, "", false},
-		{"none held, unstamped 2xx", CellGenerationRecord{}, 200, "", "", false},
-		{"none held, unstamped 503", CellGenerationRecord{}, 503, "", "", false},
-		{"held, unstamped 2xx: an obsolete server", held, 200, "", "nottaken", false},
-		{"held, unstamped 503: the next server", held, 503, "", "", false},
-		{"an old id's 2xx", held, 200, w, "nottaken", false},
-		{"an old id's 503: the next server", held, 503, w, "", false},
-		{"another id's 503", held, 503, b, "mismatch", true},
-		{"none held, a stamped 503", CellGenerationRecord{}, 503, a, "mismatch", true},
-		{"another id's 2xx", held, 200, b, "refused", true},
-		{"none held, a stamped 2xx", CellGenerationRecord{}, 200, a, "refused", true},
-		{"another id's 404 keeps its meaning", held, 404, b, "", false},
+		{"match", held, "-", 200, a, "", false, false},
+		{"none held, unstamped 2xx", CellGenerationRecord{}, "-", 200, "", "", false, false},
+		{"none held, unstamped 503", CellGenerationRecord{}, "-", 503, "", "", false, false},
+		{"held, unstamped 2xx: an obsolete server", held, "-", 200, "", "nottaken", false, false},
+		{"held, unstamped 503: the next server", held, "-", 503, "", "", false, false},
+		{"an old id's 2xx", held, "-", 200, w, "nottaken", false, true},
+		{"an old id's 503: the next server", held, "-", 503, w, "", false, true},
+		{"another id's 503", held, "-", 503, b, "mismatch", true, false},
+		{"none held, a stamped 503", CellGenerationRecord{}, "-", 503, a, "mismatch", true, false},
+		{"another id's 2xx", held, "-", 200, b, "refused", true, false},
+		{"none held, a stamped 2xx", CellGenerationRecord{}, "-", 200, a, "refused", true, false},
+		{"another id's 404 keeps its meaning", held, "-", 404, b, "", false, false},
+		// In flight across another call's confirm: judged by what was sent.
+		{"sent none, 503 stamped the id adopted meanwhile: still a mismatch", CellGenerationRecord{ID: a}, "", 503, a, "mismatch", true, false},
+		{"sent none, unstamped 2xx (a write that straddled the first id): taken", CellGenerationRecord{ID: a}, "", 200, "", "", false, false},
+		{"sent the old id, its 2xx: taken, never run again", moved, a, 200, a, "", false, false},
+		{"sent the old id, a 503 stamped the new one: a mismatch", moved, a, 503, b, "mismatch", true, false},
+		{"sent the old id, a 2xx stamped the new one: taken", moved, a, 200, b, "", false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := &nodeCellGeneration{rec: tc.rec}
-			stale, err := g.checkAnswer(tc.status, tc.got)
-			if stale != (tc.got == w) {
+			sent := tc.sent
+			if sent == "-" {
+				sent = tc.rec.ID
+			}
+			stale, err := g.checkAnswer(tc.status, sent, tc.got)
+			if stale != tc.stale {
 				t.Fatalf("stale = %v for %q", stale, tc.got)
 			}
 			var mm *cellGenerationMismatchError
@@ -371,7 +386,7 @@ func TestCellGenerationWentBack(t *testing.T) {
 		defer func() { done <- struct{}{} }()
 		return probeVerdict{id: b, kind: verdictMatch, rootCut: "none"}, nil
 	}
-	if stale, err := g2.checkAnswer(503, a); !stale || err != nil || g2.unconfirmed.Load() {
+	if stale, err := g2.checkAnswer(503, b, a); !stale || err != nil || g2.unconfirmed.Load() {
 		t.Fatalf("stale 503: %v %v armed %v", stale, err, g2.unconfirmed.Load())
 	}
 	g2.kickStale(lagging)
@@ -616,11 +631,51 @@ func TestAgentCellGenerationRule(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		}))
 		agent.cellGen, _ = loadNodeCellGeneration(context.Background(), &fakeGenStore{rec: CellGenerationRecord{ID: a}, ok: true})
-		if err := reserve(agent); !errors.Is(err, errCellGenerationAnswerRefused) || errors.Is(err, ErrNotLeader) {
+		// A 502 to callers ("it may have run"), never a 503 an SDK sends again.
+		if err := reserve(agent); !errors.Is(err, errCellGenerationAnswerRefused) || errors.Is(err, ErrNotLeader) || !errors.Is(err, ErrPeerReplyLost) {
 			t.Fatalf("reserve = %v", err)
 		}
 		if !agent.CellGenerationUnconfirmed() {
 			t.Fatal("an answer under an unknown id did not arm the hold")
+		}
+	})
+
+	// Another call's probe confirms an id while this call is in flight. The
+	// answer is judged by the id this call sent, not the one held now.
+	t.Run("in flight: a 503 under the id adopted meanwhile is still a mismatch", func(t *testing.T) {
+		var runs atomic.Int32
+		var agent *Agent
+		inner := genServerHarness(&fakeGenGate{hist: first, ready: true}, &runs)
+		agent = newAgentControlPlaneHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != InternalCellGenerationPath && r.Header.Get(HeaderCellGenerationSeen) == CellGenerationSeenNone {
+				_ = agent.cellGen.confirm(r.Context(), a, "none", false, "")
+			}
+			inner.ServeHTTP(w, r)
+		}))
+		agent.cellGen, _ = loadNodeCellGeneration(context.Background(), nil)
+		// The refusal ran nothing; the call goes again with a and runs once.
+		if err := reserve(agent); err != nil || runs.Load() != 1 {
+			t.Fatalf("reserve = %v, runs %d", err, runs.Load())
+		}
+	})
+
+	t.Run("in flight: a 2xx under the id sent is taken, never run again", func(t *testing.T) {
+		var runs atomic.Int32
+		var agent *Agent
+		agent = newAgentControlPlaneHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == InternalCellGenerationPath {
+				http.Error(w, "down", http.StatusServiceUnavailable)
+				return
+			}
+			// It runs under a; the node resets to b before the answer lands.
+			runs.Add(1)
+			_ = agent.cellGen.confirm(r.Context(), b, "none", true, "9")
+			w.Header().Set(HeaderCellGeneration, r.Header.Get(HeaderCellGenerationSeen))
+			w.WriteHeader(http.StatusOK)
+		}))
+		agent.cellGen, _ = loadNodeCellGeneration(context.Background(), &fakeGenStore{rec: CellGenerationRecord{ID: a}, ok: true})
+		if err := reserve(agent); err != nil || runs.Load() != 1 {
+			t.Fatalf("reserve = %v, runs %d", err, runs.Load())
 		}
 	})
 
