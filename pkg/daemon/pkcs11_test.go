@@ -219,7 +219,7 @@ func TestOpenServerKeyFromTheOperatorsCopy(t *testing.T) {
 		t.Fatalf("started on another key, or did not say so: %s", logs.String())
 	}
 	put(secrets.ManagedRingPrev(src), foreign)
-	if _, err := openServerKey(ctx, cfg, fake, nil); err == nil || !strings.Contains(err.Error(), "awskms alias/new-data-ring") || !strings.Contains(err.Error(), "opens from neither") {
+	if _, err := openServerKey(ctx, cfg, fake, nil); err == nil || !strings.Contains(err.Error(), "awskms alias/new-data-ring") || !strings.Contains(err.Error(), "does not open from the operator's files") {
 		t.Fatalf("neither opening = %v", err)
 	}
 }

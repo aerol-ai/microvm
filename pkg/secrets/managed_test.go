@@ -75,8 +75,10 @@ func readJSON(t *testing.T, path string) []byte {
 }
 
 // TestOpenManagedRing: a node starts from the operator's file, else from
-// the one before the last rewrap; with neither opening, it names the key
-// each one needs and does not start (review P2-2, item 1).
+// the one before the last rewrap when it holds the same keys; with neither
+// opening, it names the key each one needs and does not start (review
+// P2-2, item 1). Without a current file it can read, it does not start
+// from the previous one, which may be an older state (R3-P2-1).
 func TestOpenManagedRing(t *testing.T) {
 	ctx := context.Background()
 	f, node, _ := managedRing(t)
@@ -89,13 +91,14 @@ func TestOpenManagedRing(t *testing.T) {
 		name      string
 		src, prev *WrappedKeyFile
 		want      *WrappedKeyFile
-		err       string
+		err       []string
 	}{
 		{name: "the current file opens", src: &rewrapped, prev: &f, want: &rewrapped},
 		{name: "only the previous one opens", src: &foreign, prev: &f, want: &f},
 		{name: "no previous file", src: &rewrapped, want: &rewrapped},
-		{name: "neither opens", src: &foreign, prev: &foreign, err: "opens from neither"},
-		{name: "the current file is broken", src: &WrappedKeyFile{Format: 9}, prev: &f, want: &f},
+		{name: "neither opens", src: &foreign, prev: &foreign, err: []string{"does not open from the operator's files", "vault transit/data-ring vault:v9", ".prev, wrapped under"}},
+		{name: "the current file is broken", src: &WrappedKeyFile{Format: 9}, prev: &f, err: []string{"live/wrapped", "not a wrapped server-key ring"}},
+		{name: "only the previous file", prev: &f, err: []string{"live/wrapped is missing", "may be an older state"}},
 		{name: "no Secret mounted"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -116,9 +119,11 @@ func TestOpenManagedRing(t *testing.T) {
 			}
 			got, ok, err := OpenManagedRing(ctx, node, src, dst)
 			switch {
-			case tc.err != "":
-				if err == nil || !strings.Contains(err.Error(), tc.err) || !strings.Contains(err.Error(), "vault transit/data-ring vault:v9") || !strings.Contains(err.Error(), ManagedRingPrev(src)) {
-					t.Fatalf("err = %v, want one naming both files and the key", err)
+			case tc.err != nil:
+				for _, want := range tc.err {
+					if err == nil || !strings.Contains(err.Error(), want) {
+						t.Fatalf("err = %v, want %q", err, want)
+					}
 				}
 				if !bytes.Equal(readJSON(t, dst), mustJSON(f)) {
 					t.Fatal("a refused start changed the key file")
