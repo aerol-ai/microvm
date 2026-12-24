@@ -65,7 +65,7 @@ func TestCustomDomainCallsGoToServers(t *testing.T) {
 		if _, sent := call("/v1/sandboxes", `{"image":"alpine","custom_domains":["app.customer.com"]}`, map[string]string{clustercreate.HeaderIdempotencyKey: "k-1"}); !sent || rec.sent[len(rec.sent)-1] != "POST /v1/sandboxes" {
 			t.Errorf("%s keyed create: sent=%v %v", role, sent, rec.sent)
 		}
-		if _, sent := call("/v1/sandboxes", `{"image":"alpine","custom_domains":["app.customer.com"]}`, map[string]string{clustercreate.HeaderTarget: "self-1", clustercreate.HeaderID: "sb-1"}); sent {
+		if _, sent := call("/v1/sandboxes", `{"image":"alpine","custom_domains":["app.customer.com"]}`, map[string]string{clustercreate.HeaderTarget: "self-1", clustercreate.HeaderID: "sb-1", cluster.HeaderForwarded: "1"}); sent {
 			t.Errorf("%s: the owner's half of a create went back to a server", role)
 		}
 		if _, sent := call("/v1/sandboxes", `{"image":"alpine"}`, nil); sent {

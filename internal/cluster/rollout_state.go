@@ -69,6 +69,8 @@ type rolloutEvent struct {
 	Kind string
 	// Target is apply's target version.
 	Target string
+	// Scope is apply's scope (rolloutScopeFSMOpsVersion).
+	Scope string
 }
 
 // rolloutVerdict is decideRollout's answer.
@@ -179,6 +181,11 @@ func decideRollout(cur *RolloutRecord, ev rolloutEvent) rolloutVerdict {
 			cmd = cmdApplySame
 		}
 	}
+	if cmd == cmdApplySame && cur.Scope != ev.Scope {
+		if v, ok := decideScopeChange(cur, state, ev.Scope); ok {
+			return v
+		}
+	}
 	for _, row := range rolloutCommandTable {
 		if row.Cmd != cmd || !containsState(row.States, state) {
 			continue
@@ -243,6 +250,56 @@ func decideRollout(cur *RolloutRecord, ev rolloutEvent) rolloutVerdict {
 		v.Reason = "there is no rollout"
 	}
 	return v
+}
+
+// decideScopeChange answers an apply to the current rollout's target with
+// another scope (rolloutScopeFSMOpsVersion). ok is false where the table
+// answers as for any apply to that target: a rollback in flight is
+// refused, and after one a new rollout starts.
+//
+// A servers-only rollout finalized at the target leaves the data plane on
+// the older build, so an apply of the data plane, or of every node, to
+// the same target starts a new rollout. A whole-cluster or data-plane
+// rollout finalized there leaves every node on it (the data plane never
+// runs ahead of the servers), so any scope is done. In every other state
+// a rollout of another scope is in flight, and answering with it would
+// move nodes the caller did not ask for, or leave out ones it did.
+func decideScopeChange(cur *RolloutRecord, state, scope string) (rolloutVerdict, bool) {
+	switch state {
+	case upgradewire.StateRollingBack, upgradewire.StateRolledBack:
+		return rolloutVerdict{}, false
+	case upgradewire.StateFinalized, upgradewire.StateFinalizing:
+		switch {
+		case cur.Scope != upgradewire.ScopeServers:
+			return rolloutVerdict{}, false
+		case state == upgradewire.StateFinalized:
+			return rolloutVerdict{Outcome: outcomeNew, To: upgradewire.StateStaging}, true
+		}
+	}
+	return refusedIn(state, fmt.Sprintf("a %s rollout to %s is %s, and this apply is for %s", scopeName(cur.Scope), cur.TargetVersion, state, scopeTarget(scope)),
+		"wait for it to be finalized (aerolvm upgrade status), or apply it again with its own scope"), true
+}
+
+// scopeTarget names the nodes a scope moves, for a refusal.
+func scopeTarget(scope string) string {
+	switch scope {
+	case upgradewire.ScopeServers:
+		return "the servers"
+	case upgradewire.ScopeDataPlane:
+		return "the data plane"
+	}
+	return "every node"
+}
+
+// scopeName is a scope as a refusal names it.
+func scopeName(scope string) string {
+	switch scope {
+	case upgradewire.ScopeServers:
+		return "servers-only"
+	case upgradewire.ScopeDataPlane:
+		return "data-plane"
+	}
+	return "whole-cluster"
 }
 
 func refusedIn(state, reason, hint string) rolloutVerdict {

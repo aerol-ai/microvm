@@ -3,11 +3,14 @@ package v1
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/sandboxtoken"
@@ -40,6 +43,42 @@ func TestCreateSandboxTokenHandler(t *testing.T) {
 	if rr.Code != http.StatusCreated || rr.Header().Get("Cache-Control") != "no-store" || !sandboxtoken.IsToken(tok.Token) ||
 		tok.SandboxID != "sb-tok" || strings.Join(tok.Methods, ",") != "GET" {
 		t.Fatalf("issue = %d %s", rr.Code, rr.Body.String())
+	}
+}
+
+// A sandbox token minted on a remote-mode worker in a link cut: servers
+// sign, and the sign call reached no cell node. The service wraps that in
+// ErrSandboxTokensUnavailable; the answer is still the cut's 503
+// orchestrator_unreachable with Retry-After, so a client knows to retry
+// once the link is back (review of #1980, P3-1). A server that was reached
+// and failed keeps the older answer.
+func TestCreateSandboxTokenInACut(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		signErr    error
+		wantCode   string
+		wantRetry  string
+		wantStatus int
+	}{
+		{"no cell node in view", fmt.Errorf("%w: no cell node in view", cluster.ErrOrchestratorUnreachable),
+			models.ErrorCodeOrchestratorUnreachable, strconv.Itoa(cluster.OrchestratorUnreachableRetryAfterSeconds), http.StatusServiceUnavailable},
+		{"a server answered 503", fmt.Errorf("%w: busy", cluster.ErrPeerUnavailable), "", "", http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, db := newProxyTestHandler(t, config.Config{EnableCluster: true, NodeRole: config.NodeRoleWorker})
+			createProxySandbox(t, db, "sb-tok", "127.0.0.1", "toolbox-secret")
+			h.deps.Service.AttachCluster(&feedCluster{Noop: cluster.NewNoop("wkr-1", "http://wkr-1", ""), since: 5, signErr: tc.signErr})
+			req := httptest.NewRequest(http.MethodPost, "/v1/sandboxes/sb-tok/tokens", strings.NewReader(`{"expires_in":"1m"}`))
+			req.SetPathValue("id", "sb-tok")
+			rr := httptest.NewRecorder()
+			h.createSandboxToken(rr, req)
+			var body models.ErrorResponse
+			_ = json.Unmarshal(rr.Body.Bytes(), &body)
+			if rr.Code != tc.wantStatus || body.Code != tc.wantCode || rr.Header().Get("Retry-After") != tc.wantRetry {
+				t.Fatalf("mint = %d code %q Retry-After %q (%s), want %d code %q Retry-After %q",
+					rr.Code, body.Code, rr.Header().Get("Retry-After"), rr.Body.String(), tc.wantStatus, tc.wantCode, tc.wantRetry)
+			}
+		})
 	}
 }
 

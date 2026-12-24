@@ -78,22 +78,35 @@ func TestParse(t *testing.T) {
 		entry{ID: 0, State: StateRetired, Check: check(1)},
 		entry{ID: 1, State: StateDecrypt, Wrapped: w, Check: check(2)},
 	))
-	want := []Key{{0, StateRetired, check(1)}, {1, StateDecrypt, check(2)}, {2, StateCurrent, check(3)}}
+	want := []Key{{0, StateRetired, check(1), ""}, {1, StateDecrypt, check(2), ""}, {2, StateCurrent, check(3), ""}}
 	if err != nil || id.Current != 2 || len(id.Keys) != 3 || KeySetName(id.Keys) != KeySetName(want) {
 		t.Fatalf("keys = %+v current %d, %v", id.Keys, id.Current, err)
 	}
-	if id, _ := Parse(one); id.Current != 0 || KeySetName(id.Keys) != KeySetName([]Key{{0, StateCurrent, check(1)}}) {
+	if id, _ := Parse(one); id.Current != 0 || KeySetName(id.Keys) != KeySetName([]Key{{0, StateCurrent, check(1), ""}}) {
 		t.Fatalf("a format 1 file's keys = %+v", id.Keys)
+	}
+	// Each live key names the version it is wrapped under (#1993); a
+	// retired key has none, and an untagged one says nothing.
+	id, err = Parse(ring(
+		entry{ID: 0, State: StateRetired, Check: check(1)},
+		entry{ID: 1, State: StateDecrypt, Wrapped: []byte("vault:v3:y"), Check: check(2)},
+		entry{ID: 2, State: StateCurrent, Wrapped: []byte("vault:v4:x"), Check: check(3)},
+	))
+	if err != nil || id.Keys[0].Version != "" || id.Keys[1].Version != "vault:v3" || id.Keys[2].Version != "vault:v4" {
+		t.Fatalf("versions = %+v, %v", id.Keys, err)
+	}
+	if id, _ := Parse(one); id.Keys[0].Version != "" {
+		t.Fatalf("an AWS key names a version: %+v", id.Keys)
 	}
 }
 
 func TestKeySetName(t *testing.T) {
-	a := []Key{{0, StateDecrypt, check(1)}, {1, StateCurrent, check(2)}}
+	a := []Key{{0, StateDecrypt, check(1), ""}, {1, StateCurrent, check(2), ""}}
 	for name, other := range map[string][]Key{
-		"another state": {{0, StateCurrent, check(1)}, {1, StateDecrypt, check(2)}},
-		"another check": {{0, StateDecrypt, check(1)}, {1, StateCurrent, check(3)}},
-		"another id":    {{0, StateDecrypt, check(1)}, {2, StateCurrent, check(2)}},
-		"a key fewer":   {{0, StateCurrent, check(1)}},
+		"another state": {{0, StateCurrent, check(1), ""}, {1, StateDecrypt, check(2), ""}},
+		"another check": {{0, StateDecrypt, check(1), ""}, {1, StateCurrent, check(3), ""}},
+		"another id":    {{0, StateDecrypt, check(1), ""}, {2, StateCurrent, check(2), ""}},
+		"a key fewer":   {{0, StateCurrent, check(1), ""}},
 	} {
 		if KeySetName(other) == KeySetName(a) {
 			t.Errorf("%s: the same name", name)
@@ -102,6 +115,11 @@ func TestKeySetName(t *testing.T) {
 	// Order does not matter, and the name is short hex.
 	if n := KeySetName([]Key{a[1], a[0]}); n != KeySetName(a) || len(n) != 16 {
 		t.Fatalf("name %q", n)
+	}
+	// Nor do the versions: a rewrap keeps the keys.
+	rewrapped := []Key{{0, StateDecrypt, check(1), "vault:v2"}, {1, StateCurrent, check(2), "vault:v2"}}
+	if KeySetName(rewrapped) != KeySetName(a) {
+		t.Fatal("a rewrap changed the key set's name")
 	}
 }
 

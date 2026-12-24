@@ -166,6 +166,11 @@ func setBaseRunEnv(t *testing.T) runTestPaths {
 	// Port 0 lets the kernel pick a free one in the same bind, so there is
 	// no window between choosing a port and binding it.
 	t.Setenv("SB_CLUSTER_INTERNAL_LISTEN", "127.0.0.1:0")
+	// The same for the join listener, which every cluster server role
+	// starts: its default is the fixed 0.0.0.0:7003. A failed bind there is
+	// only logged, so a clash failed no test, but the loser ran without a
+	// join listener. The advertised join port is read from the bound one.
+	t.Setenv("SB_CLUSTER_JOIN_LISTEN_ADDR", "127.0.0.1:0")
 
 	return paths
 }
@@ -525,7 +530,6 @@ func TestRun_GracefulShutdownWithClusterBootstrap(t *testing.T) {
 	t.Setenv("SB_RAFT_DATA_DIR", filepath.Join(paths.rootDir, "raft"))
 	t.Setenv("SB_GOSSIP_BIND_ADDR", "127.0.0.1:0")
 	t.Setenv("SB_GOSSIP_ADVERTISE_ADDR", "127.0.0.1:0")
-	t.Setenv("SB_SELF_API_ADVERTISE_URL", "http://127.0.0.1:8080")
 
 	if err := runWithAutoCancel(t, 250*time.Millisecond, nil); err != nil {
 		t.Fatalf("Run returned error: %v", err)
@@ -592,7 +596,6 @@ func TestRun_SSHGatewayWithCluster(t *testing.T) {
 	t.Setenv("SB_RAFT_DATA_DIR", filepath.Join(paths.rootDir, "raft"))
 	t.Setenv("SB_GOSSIP_BIND_ADDR", "127.0.0.1:0")
 	t.Setenv("SB_GOSSIP_ADVERTISE_ADDR", "127.0.0.1:0")
-	t.Setenv("SB_SELF_API_ADVERTISE_URL", "http://127.0.0.1:8080")
 
 	if err := runWithAutoCancel(t, 200*time.Millisecond, nil); err != nil {
 		t.Fatalf("Run returned error: %v", err)
@@ -611,7 +614,6 @@ func TestRun_ClusterWorkerWithFirecracker(t *testing.T) {
 	t.Setenv("SB_RAFT_DATA_DIR", filepath.Join(paths.rootDir, "raft"))
 	t.Setenv("SB_GOSSIP_BIND_ADDR", "127.0.0.1:0")
 	t.Setenv("SB_GOSSIP_ADVERTISE_ADDR", "127.0.0.1:0")
-	t.Setenv("SB_SELF_API_ADVERTISE_URL", "http://127.0.0.1:8080")
 	t.Setenv("SB_ENABLE_FIRECRACKER", "true")
 	t.Setenv("SB_FIRECRACKER_BINARY", "/bin/true")
 	t.Setenv("SB_JAILER_BINARY", "/bin/true")

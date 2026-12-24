@@ -243,6 +243,86 @@ the version `GET /v1/join/cluster-info` names.
 `SandboxdClusterCertRenewalFailing`. See
 [secrets-and-audit.md](secrets-and-audit.md).
 
+## Managed cells: servers first, data plane later
+
+A managed cell is upgraded in two halves, each its own rollout. The
+rollout's `scope` says which half it moves (`aerolvm upgrade status`
+shows `servers only` or `data-plane only` under Settings):
+
+1. Aerol's operator moves the cell's servers (`scope: servers`) when the
+   cell's `spec.version` moves. The customer's gateways and workers stay
+   on their release. The fleet manager sets
+   `spec.orchestrator.controlOnly.upgradeFromMin` in the same update: the
+   new version's `upgrade_from_min`. If it is empty, no upgrade starts,
+   and the operator says why in an `UpgradeNotStarted` Warning event.
+2. Later, in the customer's window, Aerol's fleet manager moves the data
+   plane (`scope: data-plane`) through `POST /v1/cluster/upgrade`. The
+   customer's operator follows it and swaps each node's image.
+
+What the cell holds to:
+
+- **The servers may run ahead of a pinned data plane by up to 2 releases
+  that change cluster state**, the pin's limit. The cell does not count
+  releases. A servers-only rollout's request carries the target's
+  `upgrade_from_min`, and the leader refuses one without it
+  (`bad_request`). The leader refuses it with
+  `version_skew` if the data plane runs a release below that floor, or
+  below the floor in the target's `release.json` when the leader holds
+  it (an upload). The refusal names the data-plane node that is behind.
+  Move the data plane first. Each release keeps its `upgrade_from_min` at
+  or below the release two state-changing releases back, so a data plane
+  within the pin is never refused. The fleet manager, which holds the
+  release list, ends a pin past its limit.
+- **The data plane never runs ahead of the servers.** A data-plane rollout
+  past the servers' release is refused with `version_skew`.
+- **The active cluster version follows the data plane.** A servers-only
+  finalize leaves it where it is, so the data plane keeps getting
+  sandboxes, and features that need the new version stay off. The
+  data plane's own finalize moves it. On a cell that never ran a scoped
+  rollout, the leader also moves it when no rollout runs, once every
+  live node runs a newer build. After a scoped finalize it does not: a
+  data-plane node that is down or restarting is not live, so the leader
+  could move the version past it, and the version never goes down. From
+  then on only a rollout's finalize moves the version, until a rollout of
+  every node is finalized (the log says "waits for a rollout's
+  finalize"). On a cell with a link listener, a leader that just started
+  also waits for the first gateway report before it moves the version:
+  until then it does not know which build the data plane runs (the log
+  says "waits for the first gateway report").
+- **Each rollback moves only its own half.** A data-plane rollback never
+  takes the servers back below a release they finalized. Aerol's operator
+  never rolls back a data-plane rollout, even when its `spec.version`
+  goes back to the data plane's release.
+- While the servers run ahead after a scoped rollout, a rollout with no
+  scope is refused (`rollout_conflict`): its rollback would take the
+  servers back below a release they finalized. Move the data plane first.
+- An apply with another scope than the rollout in flight is refused with
+  `rollout_conflict`. Wait until it is finalized.
+- New nodes keep joining. During a servers-only rollout a new gateway or
+  worker joins on any build that supports the active cluster version, as
+  when no rollout runs; only a new server must be on the rollout's target
+  or previous release. A data-plane rollout is the same the other way
+  round.
+
+**One full wave first.** Scopes work only once the cell's active cluster
+version has them (version 32 at the time of writing). A cell on an older
+version takes one rollout of every node, data plane included, and only its
+finalize turns scopes on. A scoped apply before then is refused with
+`cluster_version`, and a leader from a release before scopes drops the
+field and moves every node. So Aerol's operator reads the cell's cluster
+version before it starts an upgrade, and below version 32 it starts
+nothing. It never starts a rollout of every node on its own, as that
+would move the customer's data plane outside its window. It sets the
+`ServersOnlyUpgrade` condition on the AerolCluster to `False` (reason
+`ClusterVersionTooOld`, or `ClusterVersionUnread` when the read fails)
+and writes an `UpgradeNotStarted` Warning event, then waits. The way out:
+in the customer's window, Aerol's fleet manager starts one rollout of
+every node (an apply with no scope) to the new release. Aerol's operator
+carries out its servers' part. Once that rollout is finalized, the
+condition turns `True` and later upgrades move the servers only. A
+leader from a release before v0.7.7 has no route for the read, so there
+the condition says `ClusterVersionUnread`; the way out is the same.
+
 ## Finalize and rollback in short
 
 - `aerolvm upgrade finalize` commits the new active cluster version

@@ -147,6 +147,12 @@ func (h *handlers) clusterNodeUpgradePrepare(w http.ResponseWriter, r *http.Requ
 	}
 	ans, err := fwd.UpgradePrepareOnPeer(r.Context(), id, req)
 	switch {
+	case errors.Is(err, cluster.ErrUnknownMember) && nodeMissNeedsRetry(r, c, id):
+		// Not "not running": this server's gossip may not have the node yet
+		// (#1990). Nothing was sent to the node, so a POST is safe to send
+		// again.
+		setNodeReadRetryAfter(w)
+		writeNodeUpgradeError(w, http.StatusServiceUnavailable, upgradewire.ErrorResponse{Error: "unavailable", Reason: nodeReadRetryText})
 	case errors.Is(err, cluster.ErrUnknownMember), errors.Is(err, cluster.ErrUpgradePrepareUnsupported):
 		writeNodeUpgradeError(w, http.StatusNotFound, upgradewire.ErrorResponse{Error: "not_found", Reason: err.Error()})
 	case err != nil:

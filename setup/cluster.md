@@ -222,6 +222,24 @@ If a workload can tolerate writable-layer loss but should keep its sandbox ID,
 create it with `failover.policy="recreate"`. Local-only images are rejected
 for this policy because another worker cannot pull them.
 
+**When many owners die at once, the brake may hold failover.** On a remote
+cell the default is to hold: the leader moves a node only when every
+gateway that named it in the last 5 minutes still reports and no longer
+names it (even if the node's own link is up), or when an operator deleted
+it or called it gone.
+On top of that it holds every move it cannot confirm while more than
+`SB_CLUSTER_BRAKE_SHARE` (50%) of the workers died inside
+`SB_CLUSTER_BRAKE_WINDOW`. The share rule is on by default only on a remote
+cell's orchestrator nodes (`SB_CLUSTER_LINK_LISTEN`); a flat cluster turns
+it on with `SB_CLUSTER_BRAKE=true`. Every server of a remote cell must set
+`SB_CLUSTER_LINK_LISTEN`: a leader without it holds every remote worker.
+A remote cell also waits 120 s, not 30 s (`SB_DEAD_OWNER_GRACE`; set the
+same value on servers and workers), so a dead worker's sandboxes start to
+move about 135 to 145 seconds after it dies in a small cell, and about 145
+to 155 seconds (210 at worst) at 2,000 workers. See
+[`runbooks/cluster-brake.md`](runbooks/cluster-brake.md) for the rule,
+the manual release (`aerolvm brake release --reason`), and the alerts.
+
 See [Durability and Failover](https://microvm.aerol.ai/durability) for the
 production runbook.
 
@@ -1178,6 +1196,7 @@ file themselves can set them directly in `/etc/sandboxd/cluster.env`.
 | `SB_GOSSIP_ADVERTISE_ADDR` | yes | Gossip address peers connect to. Cannot be `0.0.0.0`. |
 | `SB_GOSSIP_SECRET_KEY` | yes | Base64 16/24/32-byte AES key. Same on every node. |
 | `SB_CLUSTER_INSECURE_GOSSIP` | no | Opt out of gossip-key requirement. **Only safe on a fully isolated network.** |
+| `SB_CLUSTER_RAFT_REQUIRE_ROLE` | no | Servers only. `true`: the Raft port refuses a certificate that names no role, and a server whose own certificate does not name the server role refuses to start. Default `false`: such a certificate is taken and counted. A certificate naming another role is refused either way. See `docs/src/content/docs/cluster/security.mdx`. |
 | `SB_CREDENTIAL_ENCRYPTION_KEY` | yes | Base64 32-byte key for sealed registry/mount creds. Same on every node. |
 | `SB_CREDENTIAL_ENCRYPTION_KEY_PATH` | no | Fallback file if env unset. Default `/var/lib/sandboxd/credential_encryption.key`. |
 | `SB_CLUSTER_INSECURE_CREDENTIALS` | no | Opt out of shared-key requirement. **Recovered sandboxes lose private-registry/mount creds without it.** |

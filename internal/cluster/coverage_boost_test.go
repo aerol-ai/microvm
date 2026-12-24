@@ -673,9 +673,19 @@ func writeTestClusterTLSDirs(t *testing.T, nodeIDs ...string) map[string]string 
 
 func newTestClusterWithTLSDir(t *testing.T, nodeID string, bootstrap bool, gossipPeers []string, tlsDir string) (*Cluster, func()) {
 	t.Helper()
+	c, cleanup, err := newTestClusterWithTLSDirCfg(t, nodeID, bootstrap, gossipPeers, tlsDir, nil)
+	if err != nil {
+		t.Fatalf("cluster.New(%s, tls): %v", nodeID, err)
+	}
+	return c, cleanup
+}
+
+// newTestClusterWithTLSDirCfg is newTestClusterWithTLSDir with the config
+// changed by mutate before New, and New's error returned.
+func newTestClusterWithTLSDirCfg(t *testing.T, nodeID string, bootstrap bool, gossipPeers []string, tlsDir string, mutate func(*config.Config)) (*Cluster, func(), error) {
+	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	testClusterMu.Lock()
-	c, err := New(config.Config{
+	cfg := config.Config{
 		EnableCluster:                 true,
 		NodeID:                        nodeID,
 		RaftBindAddr:                  "127.0.0.1:0",
@@ -690,10 +700,15 @@ func newTestClusterWithTLSDir(t *testing.T, nodeID string, bootstrap bool, gossi
 		ClusterCapacityGossipInterval: time.Second,
 		ClusterTLSDir:                 tlsDir,
 		ClusterInternalListenAddr:     "127.0.0.1:0",
-	}, logger, nil)
+	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	testClusterMu.Lock()
+	c, err := New(cfg, logger, nil)
 	testClusterMu.Unlock()
 	if err != nil {
-		t.Fatalf("cluster.New(%s, tls): %v", nodeID, err)
+		return nil, nil, err
 	}
 	guardClusterConfig(t, &c.cfg)
 	return c, func() {
@@ -703,7 +718,7 @@ func newTestClusterWithTLSDir(t *testing.T, nodeID string, bootstrap bool, gossi
 			t.Logf("cluster.Close(%s): %v", nodeID, err)
 		}
 		time.Sleep(50 * time.Millisecond)
-	}
+	}, nil
 }
 
 func newTestClusterWithTLS(t *testing.T, nodeID string, bootstrap bool, gossipPeers []string) (*Cluster, func()) {

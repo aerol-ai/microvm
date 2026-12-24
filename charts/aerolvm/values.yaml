@@ -813,7 +813,9 @@ cluster:
       apiURL: ""
       insecureAPI: false
       # Its join listener as this cluster reaches it, such as
-      # https://join.cell-1.example:443. TLS must pass through to it.
+      # https://join.cell-1.example:443. TLS must pass through to it. The
+      # gateways and workers join there with the certificates your issuer
+      # signs (cluster.externalCA).
       # Workers join through it too, and with networkPolicy.enabled a
       # worker reaches a private address (a PrivateLink endpoint) only
       # once networkPolicy.extraEgressCIDRs lists it.
@@ -869,7 +871,8 @@ cluster:
         # points at a Vault Agent proxy that adds the token itself.
         vaultTokenSecret: ""
         # Raise it to rewrap the ring under the key store's newest key
-        # version (after a Vault Transit rotate). The operator runs one Job
+        # version (after a Vault Transit rotate), or under the key the
+        # key-store Secret names now. The operator runs one Job
         # under the workers' service account, with no Kubernetes API
         # rights, checks that the file it hands back is the same ring, and
         # writes it to wrappedKeySecret, keeping the old file as
@@ -880,10 +883,16 @@ cluster:
         # cluster secret row (sandbox env, registry and mount credentials)
         # wraps its own data key under the key store too, and the hourly
         # sweep moves those rows, not this Job. AWS KMS rotates a key in
-        # place, with no old version to retire. Do not move a cell to
-        # another AWS KMS key: its rows stay under the old key, which must
-        # then stay enabled, and a running pod reads the key-store Secret
-        # (SB_SECRET_AWS_KMS_KEY_ID) only when it starts. If your GitOps
+        # place, with no old version to retire. To move a cell to another
+        # AWS KMS key, first list both keys in the key-store Secret's
+        # SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS and restart the gateway and
+        # worker pods; then name the new key in SB_SECRET_AWS_KMS_KEY_ID,
+        # restart them again (a running pod reads the key-store Secret only
+        # when it starts) and raise this. Disable the old key only when the
+        # two conditions above hold (podsUpdated, aerolvm_key_rows_stale),
+        # checked one hourly sweep after the last pod moved to the new key:
+        # until then, pods still on the old key seal rows under it;
+        # setup/runbooks/secrets-and-audit.md has the steps. If your GitOps
         # tool owns wrappedKeySecret, put the operator's new file into Git
         # too: a Secret put back to the old wrapping is refused, and the
         # nodes keep the new one.
@@ -893,6 +902,12 @@ cluster:
       # SB_CLUSTER_INSECURE_CREDENTIALS=true. The ring reaches sandboxd as
       # a file, never as environment.
       insecureDataRing: false
+      # A remote install needs cluster.externalCA with rolePins: the
+      # orchestrator's CA is not yours, and without pins it could sign a
+      # gateway or worker your nodes would trust and send work to. Only a
+      # lab on one machine runs without them, with this set to true; its
+      # nodes then join with tokens from the orchestrator.
+      insecureNoRolePins: false
     # This install runs only the orchestrator, for gateways and workers in
     # another cluster: no gateways or worker pools are made, whatever
     # gateways and workerPools say. Its servers listen for links on 7443,
@@ -912,6 +927,12 @@ cluster:
       # server warns at start and shows key_ring "insecure-shared" on
       # /health.
       insecureSharedRing: false
+      # The version's upgrade_from_min, from its release.json: the oldest
+      # release its servers run beside. An upgrade here moves the servers
+      # only, and the leader refuses one while a gateway or worker runs an
+      # older release. Set it with each new version: empty, no upgrade
+      # starts, and a Warning event says why.
+      upgradeFromMin: ""
   # The Kubernetes agent-sandbox API (C17; docs: Kubernetes API): the
   # gateways serve agents.x-k8s.io/v1beta1 Sandbox, so `kubectl get
   # sandboxes` and agent-sandbox clients work against AerolVM. Namespace N
@@ -1037,6 +1058,23 @@ cluster:
   #   issuerRef: { kind: ClusterIssuer, name: bank-ca }
   externalCA:
     issuerRef: {}
+    # Which CA under your root may sign which role, checked by every node
+    # on every cluster connection (SB_CLUSTER_CA_PINS_FILE). Required with
+    # cluster.orchestrator.remote: your root signs one CA for the
+    # orchestrator (Aerol's) and one you keep for your gateways and
+    # workers, and ca.crt must be the root. Only for a remote or a
+    # control-only cell: one issuer signs every node of a cell, and no CA
+    # is on both lists. Each entry is a CA's public key hash,
+    # sha256:<64 hex>:
+    #   openssl x509 -in ca.crt -pubkey -noout | openssl pkey -pubin -outform der | sha256sum
+    # A change to a list reaches every running node within about a minute,
+    # with no restart, and closes the connections it now refuses: to take
+    # the orchestrator home, put your own orchestrator CA in place of
+    # Aerol's. For example:
+    #   rolePins:
+    #     orchestrator: ["sha256:3b1f…"]
+    #     dataPlane: ["sha256:9c0e…"]
+    rolePins: {}
   operator:
     replicas: 2
     # Helm installs the CRDs on the first install only. On: a short Job

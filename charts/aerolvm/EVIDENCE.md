@@ -867,6 +867,13 @@ and each pool's runtimes with its Firecracker backend. The runtimes are the
 ones the workers will offer, worked out from their own settings by the same
 rule sandboxd uses. Workers of one pool that differ are listed apart.
 
+One rule warns and never fails: the edge certificate's chain. A Secret
+whose chain does not lead to a root that the machine running verify
+trusts (a missing intermediate, a staging CA, a self-signed certificate)
+is served like any other, and clients that do not trust its issuer fail.
+A private CA that your clients trust gives the same warning, which is why
+it is not a failure.
+
 In pod mode (section 12), found from the worker pods' own settings, no pod
 may be privileged at all. The rules that start "in pod mode" run in place
 of the privileged worker namespace and the worker egress policy, and the
@@ -927,6 +934,7 @@ pods.
 - the sandbox-link listener passes TLS through
 - the edge domain and its wildcard point at the edge's load balancer
 - the edge certificate covers the domain and its wildcard, with 14 days or more left
+- the edge certificate's chain leads to a root this machine trusts
 - the _acme-challenge record points at the edge's acme-dns account
 - a &lt;runtime&gt; sandbox cannot reach the worker, another pod or the Kubernetes API
 <!-- verify-rules:end -->

@@ -50,9 +50,15 @@ const (
 // NodeRecord is the largest record a node named name sends from a pod in
 // namespace: its addresses as Stamp and the setup script give them, and the
 // largest values above for the rest. Host PAT scope and the restart notice
-// are counted too: any node may send them. A server's internal URL and Raft
-// address are its name; a gateway's or worker's internal URL is its pod IP,
-// and it has no Raft address.
+// are counted too: any node may send them. So are the link flags, where
+// the cell's shape (addOrchestrator) makes a node send one: "lk" on a
+// control-only cell's server, which serves the link, and "cl" on a remote
+// cell's gateway, which holds it (internal/cluster gossip.go). Without
+// them a name could pass here and still lose fields once its node is
+// linked. A cell's shape cannot change after it starts, so a flat cell,
+// whose nodes send neither, is measured without them. A server's internal
+// URL and Raft address are its name; a gateway's or worker's internal URL
+// is its pod IP, and it has no Raft address.
 func NodeRecord(c *v1.AerolCluster, role, name, namespace string) gossipwire.NodeMeta {
 	host := nodeDNS(name, roleService(role, c.Name), namespace)
 	version := newNodeVersion(c)
@@ -65,10 +71,12 @@ func NodeRecord(c *v1.AerolCluster, role, name, namespace string) gossipwire.Nod
 		InternalURL: fmt.Sprintf("https://%s:%d", recordPodIP, InternalPort),
 		PublicHost:  c.Spec.Edge.Domain, FSMOpsVersion: recordFSMOps, PATScope: "host",
 		BuildVersion: version, Arch: recordArch, Restarting: true,
+		CellLinked: role == v1.RoleGateway && remoteOrchestrator(c) != nil,
 	}
 	if role == v1.RoleServer {
 		m.InternalURL = fmt.Sprintf("https://%s:%d", host, InternalPort)
 		m.RaftAddr = fmt.Sprintf("%s:%d", host, RaftPort)
+		m.LinkServer = controlOnly(c)
 	}
 	return m
 }

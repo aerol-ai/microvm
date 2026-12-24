@@ -355,6 +355,17 @@ spec:
                               for a service
                             type: string
                         type: object
+                      upgradeFromMin:
+                        description: |-
+                          UpgradeFromMin is spec.version's upgrade_from_min, from its
+                          release.json: the oldest release its servers run beside. Set it in
+                          the same update as spec.version. An upgrade here moves the servers
+                          only and sends it, and the leader refuses one while a node of the
+                          data plane runs an older release. Empty, no upgrade starts (fail
+                          closed: the leader refuses one without it too), and a Warning event
+                          names this field.
+                        pattern: ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$
+                        type: string
                     type: object
                   remote:
                     description: |-
@@ -430,7 +441,13 @@ spec:
                           rewrapGeneration:
                             description: |-
                               RewrapGeneration, raised, rewraps the data ring under the key
-                              store's newest key version (plans/managed-sandbox-plane.md 4a.1).
+                              store's newest key version, or under the key keyStoreSecret names
+                              now (plans/managed-sandbox-plane.md 4a.1). A move to another AWS KMS
+                              key lists both keys in keyStoreSecret's
+                              SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS before it names the new one, and
+                              the old key is disabled only once every pod has the new file and,
+                              one hourly sweep after the last pod moved to the new key,
+                              aerolvm_key_rows_stale is 0 on every gateway and worker.
                               The operator runs one Job, under the workers' service account and
                               with no Kubernetes API rights, that hands back the new file; the
                               operator checks it is the same ring and writes it to
@@ -571,6 +588,39 @@ spec:
                         required:
                         - kind
                         - name
+                        type: object
+                      rolePins:
+                        description: |-
+                          RolePins says which CA under the root in ca.crt may sign which
+                          role (SB_CLUSTER_CA_PINS_FILE), on every node. A remote cell needs
+                          it: the root signs a CA for Aerol's orchestrator and one the
+                          customer keeps for its gateways and workers, and without pins the
+                          orchestrator's CA could sign a worker. Only a remote or a
+                          control-only cell takes it: one issuer signs every node of a cell,
+                          and no CA is on both lists. A change to the lists reaches every
+                          running node, with no restart (the take-home swap).
+                        properties:
+                          dataPlane:
+                            description: DataPlane lists the CAs that may sign a gateway
+                              or a worker.
+                            items:
+                              pattern: ^sha256:[0-9a-f]{64}$
+                              type: string
+                            minItems: 1
+                            type: array
+                            x-kubernetes-list-type: set
+                          orchestrator:
+                            description: Orchestrator lists the CAs that may sign
+                              a server.
+                            items:
+                              pattern: ^sha256:[0-9a-f]{64}$
+                              type: string
+                            minItems: 1
+                            type: array
+                            x-kubernetes-list-type: set
+                        required:
+                        - dataPlane
+                        - orchestrator
                         type: object
                     required:
                     - issuerRef
@@ -1045,8 +1095,9 @@ spec:
                     description: |-
                       AcceptedOverride is the aerolvm.io/accept-data-ring value the
                       operator last acted on. A value names one move, from the state the
-                      cell was at to the ring it let in, so once used it lets nothing
-                      else through, left on the cell or put back later.
+                      cell was at to the one ring file it let in (its keys and how they
+                      are wrapped), so once used it lets nothing else through, left on
+                      the cell or put back later.
                     type: string
                   currentKey:
                     description: CurrentKey is the id of the key that seals.
@@ -1078,6 +1129,14 @@ spec:
                           type: integer
                         state:
                           description: State is current, decrypt or retired.
+                          type: string
+                        version:
+                          description: |-
+                            Version is the key-store version this key is wrapped under, such as
+                            vault:v2; empty for a retired key and for AWS KMS. A Vault rotation
+                            step that only adds keys under a newer version of the same transit
+                            key goes through on its own; a key recorded here under another
+                            version is an older file, and is refused.
                           type: string
                       required:
                       - check
@@ -1139,10 +1198,11 @@ spec:
                     description: |-
                       WrappingKey is what a wrapped ring is wrapped under: the provider,
                       its key and, for Vault, the key versions. Once the cell has started
-                      it changes only through dataRing.rewrapGeneration: a Secret wrapped
-                      under anything else (a GitOps tool that put an old file back, say)
-                      is refused with the DataRing condition, and the nodes keep their
-                      file.
+                      it changes only through dataRing.rewrapGeneration, or through a
+                      Vault rotation step that adds a key under a newer version of the
+                      same transit key: a Secret wrapped under anything else (a GitOps
+                      tool that put an old file back, say) is refused with the DataRing
+                      condition, and the nodes keep their file.
                     type: string
                 required:
                 - fingerprint

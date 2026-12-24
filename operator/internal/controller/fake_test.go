@@ -52,6 +52,13 @@ type fakeAPI struct {
 	applyErr   error
 	applied    []string
 	rolledBack int
+	// scopes is the scope of each apply, in order, and floors its
+	// upgrade_from_min. activeFV answers ActiveFSMOpsVersion (the scope
+	// version by default), activeFVErr refuses it.
+	scopes      []string
+	floors      []string
+	activeFV    int
+	activeFVErr error
 
 	// auditExport answers AuditExport by node; auditExportErr answers a
 	// node it lacks (nil: a 404).
@@ -114,7 +121,9 @@ type tokenCall struct {
 	cred                          Credentials
 }
 
-func newFakeAPI() *fakeAPI { return &fakeAPI{ready: true, nodes: map[string]aerolapi.Node{}} }
+func newFakeAPI() *fakeAPI {
+	return &fakeAPI{ready: true, nodes: map[string]aerolapi.Node{}, activeFV: upgradewire.ScopeFSMOpsVersion}
+}
 
 func (f *fakeAPI) factory(base string, cred Credentials) AerolAPI {
 	f.mu.Lock()
@@ -335,12 +344,22 @@ func (f *fakeAPI) UpgradePrepareStatus(_ context.Context, id string) (upgradewir
 func (f *fakeAPI) Rollout(context.Context) (*upgradewire.Rollout, error) {
 	return f.rollout, f.rolloutErr
 }
-func (f *fakeAPI) ApplyImages(_ context.Context, v string, _ upgradewire.ApplyRequest) (*upgradewire.Rollout, error) {
+func (f *fakeAPI) ApplyImages(_ context.Context, v string, req upgradewire.ApplyRequest) (*upgradewire.Rollout, error) {
 	f.applied = append(f.applied, v)
+	f.scopes = append(f.scopes, req.Scope)
+	f.floors = append(f.floors, req.UpgradeFromMin)
 	if f.applyErr != nil {
 		return nil, f.applyErr
 	}
-	return &upgradewire.Rollout{TargetVersion: v, State: upgradewire.StateRunning}, nil
+	// The leader's checkApplyFloor, before its cluster version check: a
+	// servers-only apply needs a floor, and no other scope takes one.
+	if (req.Scope == upgradewire.ScopeServers) != (req.UpgradeFromMin != "") {
+		return nil, &aerolapi.Error{Status: http.StatusBadRequest, Code: "bad_request", Reason: "a servers-only rollout needs upgrade_from_min, and no other scope takes one"}
+	}
+	return &upgradewire.Rollout{TargetVersion: v, State: upgradewire.StateRunning, Scope: req.Scope}, nil
+}
+func (f *fakeAPI) ActiveFSMOpsVersion(context.Context) (int, error) {
+	return f.activeFV, f.activeFVErr
 }
 func (f *fakeAPI) Rollback(context.Context) error {
 	f.rolledBack++

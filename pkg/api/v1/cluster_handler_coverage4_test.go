@@ -105,6 +105,7 @@ func TestClusterCreateWrap_MisdirectedTarget(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", strings.NewReader(`{"image":"alpine:3.20"}`))
 	req.Header.Set(clusterCreateTargetHeader, "node-b")
+	req.Header.Set(cluster.HeaderForwarded, "1")
 	rr := httptest.NewRecorder()
 	h.clusterCreateWrap(rr, req)
 	if rr.Code != http.StatusMisdirectedRequest {
@@ -118,6 +119,7 @@ func TestClusterCreateWrap_ForwardedMissingCreateID(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", strings.NewReader(`{"image":"alpine:3.20"}`))
 	req.Header.Set(clusterCreateTargetHeader, "node-a")
+	req.Header.Set(cluster.HeaderForwarded, "1")
 	rr := httptest.NewRecorder()
 	h.clusterCreateWrap(rr, req)
 	if rr.Code != http.StatusBadRequest {
