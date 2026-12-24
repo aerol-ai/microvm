@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -327,6 +328,25 @@ func entryFor(t *testing.T, ring *secrets.Cipher, k otherKey, gen uint64) []byte
 	return raw
 }
 
+// entryUses is the use of each entry of rec, in order, checked under the
+// ring's keys.
+func entryUses(t *testing.T, ring *secrets.Cipher, rec cluster.GatewayKeys) []signedkey.Use {
+	t.Helper()
+	keys, err := signing.NewKeySet(ring.RingVerifyKeys()...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uses := make([]signedkey.Use, 0, len(rec.Entries))
+	for _, raw := range rec.Entries {
+		e, _, err := signedkey.VerifyFor(keys, []signedkey.Use{signedkey.UseSandboxToken, signedkey.UseApproval}, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		uses = append(uses, e.Use)
+	}
+	return uses
+}
+
 func refusedCount(reason string) int64 { return mapCount(gatewayKeysRefused, reason) }
 
 // mapCount is the value under key in an expvar map of counters, 0 when
@@ -347,8 +367,8 @@ func TestRemoteCellTokens(t *testing.T) {
 	rc.st.setGateways(gw)
 	ctx := context.Background()
 	gw.gatewaySigningPass(ctx)
-	if rec := rc.st.published(); rec.Generation != 1 || len(rec.Entries) != 2 {
-		t.Fatalf("published %+v", rec)
+	if rec := rc.st.published(); rec.Generation != 1 || !slices.Equal(entryUses(t, rc.ring, rec), []signedkey.Use{signedkey.UseSandboxToken, signedkey.UseApproval}) {
+		t.Fatalf("published %v at %d", entryUses(t, rc.ring, rec), rec.Generation)
 	}
 	if gw.GatewaySignerPhase() != string(gatewaysigner.PhaseReady) || rc.worker.GatewaySignerPhase() != "" {
 		t.Fatalf("phases %q %q", gw.GatewaySignerPhase(), rc.worker.GatewaySignerPhase())
@@ -590,8 +610,10 @@ func TestCustomerRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	gw.gatewaySigningPass(ctx)
-	if rec := rc.st.published(); rec.Generation != 2 || len(rec.Entries) != 2 {
-		t.Fatalf("after the rotation the cell holds %d entries at %d", len(rec.Entries), rec.Generation)
+	// Both token keys, then the approval key: a ring promote leaves the
+	// approval key as it is (gatewaysigner rotate).
+	if rec := rc.st.published(); rec.Generation != 2 || !slices.Equal(entryUses(t, rc.ring, rec), []signedkey.Use{signedkey.UseSandboxToken, signedkey.UseSandboxToken, signedkey.UseApproval}) {
+		t.Fatalf("after the rotation the cell holds %v at %d", entryUses(t, rc.ring, rec), rec.Generation)
 	}
 	fresh := rc.mustIssue()
 	if c, err := rc.worker.VerifySandboxToken(fresh.Token); err != nil || c.KeyID != signedkey.GatewayKeyIDBit|1 {
