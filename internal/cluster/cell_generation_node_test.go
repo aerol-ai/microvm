@@ -376,6 +376,11 @@ func TestCellGenerationWentBack(t *testing.T) {
 	}
 	g2.kickStale(lagging)
 	<-done
+	// Wait for the first probe to end, so only the spacing can stop the
+	// second.
+	for wait := time.Now().Add(5 * time.Second); g2.kicking.Load() && time.Now().Before(wait); {
+		time.Sleep(time.Millisecond)
+	}
 	g2.kickStale(lagging)
 	time.Sleep(20 * time.Millisecond)
 	if asks.Load() != 1 || g2.unconfirmed.Load() || g2.current().ID != b {
