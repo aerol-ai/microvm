@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 )
 
 // tlsPairsPath is caddymod's pair check (caddymod/tlspairs.go, PairsPath;
@@ -18,6 +19,43 @@ const tlsPairsPath = "/aerolvm/tls-pairs"
 // says Caddy would refuse the files, most often a tls.key that is not
 // tls.crt's key.
 var ErrCertificatePairRefused = errors.New("the edge would refuse these certificate files, so they were not reloaded")
+
+// ErrEdgeCertificateFiles is a config change the edge's Caddy refused
+// because the certificate files its config loads did not load. Caddy reads
+// them again on every config change, not only on sandboxd's reload (review
+// of #1981, P3-1). So while a bad pair sits in the Secret, every edge config
+// write fails: a tls port route, the layer4 bootstrap, a route on a node
+// without proxy routing. The pair check guards only the reload. This makes
+// the other writes say why, not just "500".
+var ErrEdgeCertificateFiles = errors.New("the edge refused this config change: Caddy loads its certificate files again on every change, and they do not load; fix the TLS Secret (tls.crt and tls.key)")
+
+// certificateFilesError is ErrEdgeCertificateFiles with Caddy's reason
+// when detail, an admin API error body, is a certificate file that did not
+// load (caddytls's "loading certificates: ..." or "caching unmanaged
+// certificate: ..."), and nil for any other error.
+func certificateFilesError(detail string) error {
+	if !strings.Contains(detail, "loading certificates: ") && !strings.Contains(detail, "caching unmanaged certificate: ") {
+		return nil
+	}
+	return fmt.Errorf("%w: %s", ErrEdgeCertificateFiles, apiErrorText(detail))
+}
+
+// refusedForCertificateFiles reads the start of a 5xx answer to a config
+// write. When Caddy says its certificate files did not load, the answer
+// becomes ErrEdgeCertificateFiles; any other answer goes back to the caller
+// as it came, body and all. Only a failed write pays for the read.
+func refusedForCertificateFiles(resp *http.Response) (*http.Response, error) {
+	head, _ := io.ReadAll(io.LimitReader(resp.Body, caddyErrDetailMax))
+	if err := certificateFilesError(string(head)); err != nil {
+		resp.Body.Close()
+		return nil, err
+	}
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(head), resp.Body), resp.Body}
+	return resp, nil
+}
 
 // ReloadCertificates makes Caddy read the TLS certificates its config loads
 // from files again (C25 in plans/kubernetes-v2-architecture.md). On

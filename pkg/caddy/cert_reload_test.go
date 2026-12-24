@@ -171,6 +171,93 @@ func TestReloadCertificatesTransportFailures(t *testing.T) {
 	}
 }
 
+// Review of #1981, P3-1: Caddy loads its certificate files again on every
+// config change, so with a bad pair in the Secret any edge config write
+// fails, not only the reload. Such a 5xx comes back as
+// ErrEdgeCertificateFiles with Caddy's reason; any other answer reaches the
+// caller as it came, body and all.
+func TestEdgeConfigWritesNameTheCertificateFiles(t *testing.T) {
+	const mismatch = `{"error":"provision tls: loading certificates: tls: private key does not match public key"}`
+	const noNames = `{"error":"provision tls: caching unmanaged certificate: certificate has no names"}`
+	const automate = `{"error":"provision tls: loading certificates with 'automate' requires array of strings, got: string"}`
+	long := `{"error":"boom ` + strings.Repeat("x", 3*caddyErrDetailMax) + `"}`
+	for _, tc := range []struct {
+		name, method string
+		status       int
+		body         string
+		wantFiles    string // the reason in an ErrEdgeCertificateFiles; "" = passed through
+	}{
+		{"a route write after a bad renewal", http.MethodPut, 500, mismatch, "provision tls: loading certificates: tls: private key does not match public key"},
+		{"a patch, certificate with no names", http.MethodPatch, 500, noNames, "certificate has no names"},
+		{"a delete", http.MethodDelete, 500, mismatch, "private key does not match public key"},
+		{"another 500, longer than the part read", http.MethodPut, 500, long, ""},
+		{"a 400 is the caller's", http.MethodPut, 400, mismatch, ""},
+		{"a read is the caller's", http.MethodGet, 500, mismatch, ""},
+		{"a config error, not a file", http.MethodPost, 500, automate, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			c := New(config.Config{EnableCaddy: true, CaddyAdminURL: srv.URL, HTTPClientTimeout: 5 * time.Second})
+			req, _ := http.NewRequestWithContext(context.Background(), tc.method, srv.URL+"/config/apps/http/servers/srv0/routes/0", strings.NewReader("{}"))
+			resp, err := c.do(req)
+			if tc.wantFiles != "" {
+				if !errors.Is(err, ErrEdgeCertificateFiles) || !strings.Contains(err.Error(), tc.wantFiles) || resp != nil {
+					t.Fatalf("= %v, %v; want ErrEdgeCertificateFiles with %q", resp, err, tc.wantFiles)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			got, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != tc.status || string(got) != tc.body {
+				t.Fatalf("= %d %d bytes, want %d and the body as it came (%d bytes)", resp.StatusCode, len(got), tc.status, len(tc.body))
+			}
+		})
+	}
+
+	// The same through the callers: a write that keeps Caddy's reason, the
+	// batch's one load, and the reload racing a key change (P3-2).
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/config/":
+			_, _ = io.WriteString(w, `{"apps":{"http":{"servers":{"srv0":{"routes":[]}}}}}`)
+		case r.Method == http.MethodGet:
+			_, _ = io.WriteString(w, `{"load_files":[{"certificate":"/c","key":"/k"}]}`)
+		case r.URL.Path == tlsPairsPath:
+			_, _ = io.WriteString(w, `{"checked":1}`)
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, mismatch)
+		}
+	}))
+	defer srv.Close()
+	c := New(config.Config{EnableCaddy: true, CaddyAdminURL: srv.URL, CaddyServerID: "srv0", HTTPClientTimeout: 5 * time.Second})
+	ctx := context.Background()
+	_, _, err := c.sendJSONDetail(ctx, http.MethodPut, srv.URL+"/config/apps/http/servers/srv0/routes/0", []byte("{}"))
+	if !errors.Is(err, ErrEdgeCertificateFiles) {
+		t.Fatalf("a route write: %v", err)
+	}
+	err = c.Batch(ctx, func() error {
+		_, err := c.sendJSON(ctx, http.MethodPost, srv.URL+"/config/apps/http/servers/srv0/routes", []byte(`{"@id":"x"}`))
+		return err
+	})
+	if !errors.Is(err, ErrEdgeCertificateFiles) || !strings.Contains(err.Error(), "load batched caddy config failed: 500") {
+		t.Fatalf("the batch's load: %v", err)
+	}
+	if ok, err := c.ReloadCertificates(ctx); ok || !errors.Is(err, ErrEdgeCertificateFiles) || errors.Is(err, ErrCertificatePairRefused) {
+		t.Fatalf("a reload after the check passed and the key changed: %v %v", ok, err)
+	}
+	if err := caddyErr("x", 500, "boom"); errors.Is(err, ErrEdgeCertificateFiles) || err.Error() != "x failed: 500: boom" {
+		t.Fatalf("caddyErr on another error: %v", err)
+	}
+}
+
 // The check's path is the plugin's PairsPath, read from its source: the
 // plugin is its own Go module, so this one cannot import it.
 func TestTLSPairsPathMatchesPlugin(t *testing.T) {
