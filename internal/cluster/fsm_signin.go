@@ -223,7 +223,7 @@ func checkSignInProposal(w *SignInProposalWrite) error {
 		return nil
 	case !validSignInContent(w.Content):
 		return fmt.Errorf("%w: a proposal of %d bytes, want 1 to %d", ErrSignInInvalid, len(w.Content), identity.MaxFileBytes)
-	case w.Proposer == "" || len(w.Proposer) > maxSignInProposerLen || !safeToPrint(w.Proposer):
+	case w.Proposer == "" || len(w.Proposer) > maxSignInProposerLen || !fixedPrintable(w.Proposer):
 		return fmt.Errorf("%w: proposer of %d bytes, want 1 to %d printable", ErrSignInInvalid, len(w.Proposer), maxSignInProposerLen)
 	}
 	return nil

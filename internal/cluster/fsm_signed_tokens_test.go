@@ -408,6 +408,7 @@ func TestFSMSignedTokenCreatedBy(t *testing.T) {
 		{"signed, a bidi override", "alice\u202eexe", true, false},
 		{"signed, a zero-width space", "ali\u200bce", true, false},
 		{"signed, a line separator", "alice\u2028root", true, false},
+		{"signed, outside the fixed text (an emoji)", "alice \U0001F600", true, false},
 		{"unsigned, long", strings.Repeat("a", MaxSignedCreatedByLen+1), false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -430,6 +431,46 @@ func TestFSMSignedTokenCreatedBy(t *testing.T) {
 	}
 }
 
+// P3-29: the apply's text rule is a fixed list, pinned here code point
+// by code point. A change to it is a change to the apply, which needs a
+// new FSM gate; so is a Go bump that would change it, which this cannot
+// be, since it reads no Unicode table.
+func TestFixedPrintablePinned(t *testing.T) {
+	for r, want := range map[rune]bool{
+		0x0020: true, 0x007E: true, 0x00A0: true, 0x00AC: true, 0x00AE: true, 0x00E9: true, 0x024F: true,
+		0x0370: true, 0x03B1: true, 0x03FF: true, 0x0400: true, 0x0436: true, 0x04FF: true,
+		0x3040: true, 0x3042: true, 0x30FF: true, 0x4E00: true, 0x738B: true, 0x9FFF: true, 0xAC00: true, 0xD7A3: true,
+		// Controls, format and bidi characters, separators.
+		0x0000: false, 0x001B: false, 0x001F: false, 0x007F: false, 0x0080: false, 0x0085: false, 0x009B: false, 0x009F: false,
+		0x00AD: false, 0x0600: false, 0x061C: false, 0x180E: false, 0x200B: false, 0x200D: false, 0x200E: false, 0x200F: false,
+		0x2028: false, 0x2029: false, 0x202A: false, 0x202E: false, 0x2060: false, 0x2066: false, 0x2069: false,
+		0xFEFF: false, 0xFFF9: false, 0xFFFD: false, 0xE0001: false, 0xE007F: false,
+		// Just outside each range, and outside them all.
+		0x0250: false, 0x036F: false, 0x0500: false, 0x303F: false, 0x3100: false, 0x4DFF: false, 0xA000: false,
+		0xABFF: false, 0xD7A4: false, 0x1F600: false, 0x10FFFF: false,
+	} {
+		if got := fixedPrintable(string(r)); got != want {
+			t.Errorf("fixedPrintable(U+%04X) = %v, want %v", r, got, want)
+		}
+	}
+	if fixedPrintable("alice\xff") || fixedPrintable("\xc0\x80") || !fixedPrintable("") {
+		t.Fatal("the UTF-8 check moved")
+	}
+}
+
+// Today's tables find nothing in the fixed ranges that SafeToPrint would
+// refuse. If a Go bump changes that, this fails, and the fixed list is
+// changed behind a new FSM gate; replicas meanwhile still agree.
+func TestFixedPrintableAgreesWithTodaysTables(t *testing.T) {
+	for _, rg := range fixedPrintableRanges {
+		for r := rg.lo; r <= rg.hi; r++ {
+			if !SafeToPrint(string(r)) {
+				t.Errorf("U+%04X is in the fixed ranges, but this build's tables refuse it", r)
+			}
+		}
+	}
+}
+
 // The rule itself, for text that never reaches the apply: a command is
 // JSON, which turns invalid UTF-8 into U+FFFD on the way.
 func TestCheckSignedCreatedBy(t *testing.T) {
@@ -438,11 +479,27 @@ func TestCheckSignedCreatedBy(t *testing.T) {
 		"alice\xff":                   false,
 		"\xc0\x80":                    false,
 		"alice\u0085":                 false,
+		"alice \U0001F600":            false,
+		"عربي":                        false,
 		"\ufeffalice":                 false,
 		"alice\u2029":                 false,
 	} {
 		if err := CheckSignedCreatedBy(in); (err == nil) != ok {
 			t.Errorf("CheckSignedCreatedBy(%q) = %v, want ok %v", in, err, ok)
+		}
+	}
+}
+
+// SafeToPrint, the routes' rule by this build's tables: it takes any
+// script, and refuses controls, format characters and separators.
+func TestSafeToPrint(t *testing.T) {
+	for in, ok := range map[string]bool{
+		"oidc:corp:alice": true, "console:José 王": true, "alice \U0001F600": true, "عربي": true,
+		"alice\xff": false, "alice\x1b[2J": false, "a\u0085b": false, "a\u200bb": false,
+		"a\u202eb": false, "a\u2028b": false, "a\u00adb": false, "a\U000E0001b": false,
+	} {
+		if got := SafeToPrint(in); got != ok {
+			t.Errorf("SafeToPrint(%q) = %v, want %v", in, got, ok)
 		}
 	}
 }

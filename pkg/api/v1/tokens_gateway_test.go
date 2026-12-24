@@ -85,10 +85,13 @@ func TestTokenWriteFromAGateway(t *testing.T) {
 		}, false, "created_by of 257 bytes"},
 		{"a gateway, 900 KiB created_by with an escape and a bidi override", "gw-1", cluster.JoinRoleIngress, false, func(r *cluster.APITokenWriteRequest) {
 			r.Token.CreatedBy = "\x1b[2J\u202e" + strings.Repeat("a", 900<<10)
-		}, false, "created_by of"},
+		}, false, "created_by is not printable text by this build"},
 		{"a gateway, created_by with an escape", "gw-1", cluster.JoinRoleIngress, false, func(r *cluster.APITokenWriteRequest) {
 			r.Token.CreatedBy = "alice\x1b[2J"
-		}, false, "created_by is not printable"},
+		}, false, "created_by is not printable text by this build"},
+		{"a gateway, created_by outside the apply's fixed text", "gw-1", cluster.JoinRoleIngress, false, func(r *cluster.APITokenWriteRequest) {
+			r.Token.CreatedBy = "alice \U0001F600"
+		}, false, "invalid token record: created_by is not printable text"},
 		{"a server, a long created_by (the apply judges a signed one)", "srv-1", cluster.JoinRoleServer, false, func(r *cluster.APITokenWriteRequest) {
 			r.Token.CreatedBy = strings.Repeat("a", cluster.MaxSignedCreatedByLen+1)
 		}, true, ""},
