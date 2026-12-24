@@ -66,6 +66,9 @@ func TestAdmitCellGeneration(t *testing.T) {
 		{"rule 5: barrier failed", &fakeGenGate{hist: restored, ready: true, leaderErr: fmt.Errorf("%w: x", ErrLeaderReadNotReady)}, a, false, 503, b, "barrier_failed", ""},
 		{"rule 5: caught up", &fakeGenGate{hist: first, ready: true, leaderHist: restored}, b, true, 200, b, "leader_caught_up", b},
 		{"rule 5: mismatch", &fakeGenGate{hist: restored, ready: true}, a, false, 503, b, "leader_503", ""},
+		// The id moved during the barrier: the 503 names the id the node
+		// must confirm, the one after it.
+		{"rule 5: mismatch, moved under the barrier", &fakeGenGate{hist: first, ready: true, leaderHist: restored}, "none", false, 503, b, "leader_503", ""},
 		{"rule 5: none at the first id runs nothing", &fakeGenGate{hist: first, ready: true}, "none", false, 503, a, "leader_503", ""},
 	}
 	for _, tc := range cases {
