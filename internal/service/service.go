@@ -517,8 +517,16 @@ type Service struct {
 	// event for the same sandbox. Removing the container fires the event
 	// while DestroySandbox is still finalizing; unserialized, the event
 	// handler raced it through the cluster placement delete and failed on
-	// the placement the API path had just removed, once per destroy.
-	destroyLocks egressPolicyLocks
+	// the placement the API path had just removed, once per destroy. The
+	// reconcile reap and the stale-ownership pass try it too (#1954).
+	//
+	// One lock per sandbox, not a shared stripe: a teardown can hold it for
+	// seconds (an unmount, a Raft apply), and with stripes a reap's try
+	// failed behind an unrelated sandbox's destroy, and an API destroy
+	// waited behind an unrelated reap. Entries go when their last holder
+	// or waiter leaves. Lock order: lifecycle lock, then this one, then the
+	// egress stripes.
+	destroyLocks keyedLocks[string]
 	// lifecycleLocks is the lifecycle boundary (lifecycle_boundary.go): one
 	// lock per sandbox around every start, stop, pause, resume, destroy,
 	// restart on failure, wake, timed stop or delete, die/stop/destroy event,
@@ -1812,6 +1820,7 @@ func (s *Service) reconcileStaleOwnership(ctx context.Context) {
 func (s *Service) reapStaleLocalSandbox(ctx context.Context, sandbox *models.Sandbox, placement cluster.Placement) error {
 	unlock, ok := s.destroyLocks.tryLock(sandbox.ID)
 	if !ok {
+		s.noteReapSkipped(reapSkipStaleOwner, sandbox.ID)
 		return nil
 	}
 	defer unlock()
@@ -1837,8 +1846,18 @@ func (s *Service) destroyStaleLocalSandbox(ctx context.Context, sandbox *models.
 }
 
 func (s *Service) finalizeStaleLocalSandbox(ctx context.Context, sandbox *models.Sandbox, placement cluster.Placement, runtimeAlreadyGone bool) error {
+	_, err := s.finalizeStaleLocalSandboxRemoved(ctx, sandbox, placement, runtimeAlreadyGone)
+	return err
+}
+
+// finalizeStaleLocalSandboxRemoved is finalizeStaleLocalSandbox, and says
+// whether its own delete removed the row. Only then is the lifetime's
+// teardown this caller's: the destroy event's obsolete branch meters the
+// final usage and drops the usage cursor, keyed by id, only on true (#1954).
+// True with an error means the row went and the runtime destroy failed.
+func (s *Service) finalizeStaleLocalSandboxRemoved(ctx context.Context, sandbox *models.Sandbox, placement cluster.Placement, runtimeAlreadyGone bool) (removed bool, err error) {
 	if s == nil || sandbox == nil || strings.TrimSpace(sandbox.ID) == "" {
-		return nil
+		return false, nil
 	}
 	self := ""
 	if c := s.Cluster(); c != nil {
@@ -1847,20 +1866,20 @@ func (s *Service) finalizeStaleLocalSandbox(ctx context.Context, sandbox *models
 	localIncarnation := strings.TrimSpace(sandbox.AuditIncarnationID)
 	placementIncarnation := strings.TrimSpace(placement.IncarnationID)
 	if placement.SandboxID != sandbox.ID || localIncarnation == "" || placementIncarnation == "" {
-		return errors.New("stale local sandbox lifecycle identity is missing")
+		return false, errors.New("stale local sandbox lifecycle identity is missing")
 	}
 	if placementIncarnation == localIncarnation && strings.TrimSpace(placement.OwnerNodeID) == self && !placement.IsOrphaned() {
-		return nil
+		return false, nil
 	}
 	if err := s.retainSandboxAuditACL(ctx, sandbox); err != nil {
-		return err
+		return false, err
 	}
 	var rt runtime.Runtime
 	if !runtimeAlreadyGone {
 		var err error
 		rt, err = s.runtimeForSandbox(sandbox)
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
 	for _, port := range sandbox.ExposedPorts {
@@ -1878,7 +1897,7 @@ func (s *Service) finalizeStaleLocalSandbox(ctx context.Context, sandbox *models
 		// the current lifecycle. Tomb its local ciphertext without contacting
 		// any peer belonging to either lifecycle.
 		if _, err := s.store.DeleteClusterSecretsOriginatorWithOutbox(ctx, sandbox.ID, localIncarnation, nil); err != nil {
-			return fmt.Errorf("delete stale-lifecycle local secrets: %w", err)
+			return false, fmt.Errorf("delete stale-lifecycle local secrets: %w", err)
 		}
 	}
 	if s.isWasmSandbox(sandbox) && s.store != nil {
@@ -1886,22 +1905,22 @@ func (s *Service) finalizeStaleLocalSandbox(ctx context.Context, sandbox *models
 		// deletes external manifests and is therefore lifecycle-wide, not valid
 		// for an obsolete owner materialization.
 		if err := s.store.DeleteAllWasmStateKV(ctx, sandbox.ID); err != nil {
-			return err
+			return false, err
 		}
 		if err := s.store.DeleteAllWasmCheckpointPushes(ctx, sandbox.ID); err != nil {
-			return err
+			return false, err
 		}
 	}
 	removed, runStart, err := s.deleteSandboxRowAndFenceAudit(ctx, sandbox)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !removed {
 		// Another path removed this lifetime's row and tore it down, or the
 		// id holds a later lifetime now. The runtime destroy is skipped too:
 		// a cold containerd container or a pod is named after the id, so it
 		// could be the later lifetime's (#1954).
-		return nil
+		return false, nil
 	}
 	if !runtimeAlreadyGone {
 		// The gateway lets go once the workload is gone and before the
@@ -1919,7 +1938,7 @@ func (s *Service) finalizeStaleLocalSandbox(ctx context.Context, sandbox *models
 			// goes with the row for the same reason.
 			s.forgetRunStartOf(sandbox.ID, runStart)
 			s.releaseSlot(sandbox)
-			return err
+			return true, err
 		}
 	}
 	// This node's copy is gone (the row first, then the runtime): its
@@ -1934,7 +1953,7 @@ func (s *Service) finalizeStaleLocalSandbox(ctx context.Context, sandbox *models
 	if !s.isWasmSandbox(sandbox) {
 		s.schedulePendingImageGC(ctx, models.SandboxEngine(sandbox), sandbox.Image)
 	}
-	return nil
+	return true, nil
 }
 
 // obsoleteLocalPlacement returns an authoritative proof that sandbox is only

@@ -83,6 +83,22 @@ func (l *keyedLocks[K]) lockCtx(ctx context.Context, k K) (func(), error) {
 	return l.unlockFunc(k, e), nil
 }
 
+// tryLock takes k's lock only if it is free, and returns its unlock. A
+// background pass uses it so it never waits behind a step that holds k for
+// seconds: it skips k, and a later pass tries again. Only a holder or
+// waiter of k itself makes it fail, never another key's. A failed try
+// leaves no entry behind.
+func (l *keyedLocks[K]) tryLock(k K) (func(), bool) {
+	e := l.enter(k)
+	select {
+	case e.sem <- struct{}{}:
+		return l.unlockFunc(k, e), true
+	default:
+		l.leave(k, e)
+		return nil, false
+	}
+}
+
 // held reports whether a call holds or waits for k's lock: reconcile leaves
 // a sandbox a lifecycle step holds to that step.
 func (l *keyedLocks[K]) held(k K) bool { return l.refs(k) > 0 }
