@@ -3,6 +3,7 @@ package routedns
 import (
 	"context"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -102,7 +103,7 @@ func TestResponderOwnerAnswers(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			in := query(t, addr, tc.host, dns.TypeA)
+			in := query(t, addr, strings.TrimSuffix(tc.host, ".")+"."+OwnerZone, dns.TypeA)
 			if in.Rcode != tc.wantRcode || aOf(in) != tc.wantA {
 				t.Fatalf("rcode=%s A=%q, want %s %q", dns.RcodeToString[in.Rcode], aOf(in), dns.RcodeToString[tc.wantRcode], tc.wantA)
 			}
@@ -118,7 +119,7 @@ func TestResponderOwnerAnswers(t *testing.T) {
 			}
 		})
 	}
-	if in := query(t, addr, "sb1.sandbox.test", dns.TypeAAAA); in.Rcode != dns.RcodeSuccess || len(in.Answer) != 0 {
+	if in := query(t, addr, "sb1.sandbox.test."+OwnerZone, dns.TypeAAAA); in.Rcode != dns.RcodeSuccess || len(in.Answer) != 0 {
 		t.Fatalf("AAAA for an IPv4 target should be NODATA, got rcode=%s answers=%v", dns.RcodeToString[in.Rcode], in.Answer)
 	}
 }
@@ -264,14 +265,14 @@ func TestCaddyStyleResolverNeverLeavesTheResponder(t *testing.T) {
 	}}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if ips, err := res.LookupIPAddr(ctx, "sb1.sandbox.test."); err != nil || len(ips) != 1 || ips[0].IP.String() != "10.0.0.5" {
+	if ips, err := res.LookupIPAddr(ctx, "sb1.sandbox.test."+OwnerZone+"."); err != nil || len(ips) != 1 || ips[0].IP.String() != "10.0.0.5" {
 		t.Fatalf("hit: ips=%v err=%v", ips, err)
 	}
-	if _, err := res.LookupIPAddr(ctx, "missing.sandbox.test."); err == nil {
+	if _, err := res.LookupIPAddr(ctx, "missing.sandbox.test."+OwnerZone+"."); err == nil {
 		t.Fatal("miss resolved")
 	}
 	for _, name := range asked() {
-		if name != "sb1.sandbox.test." && name != "missing.sandbox.test." {
+		if name != "sb1.sandbox.test."+OwnerZone+"." && name != "missing.sandbox.test."+OwnerZone+"." {
 			t.Fatalf("responder saw an unexpected name %q (search-domain expansion)", name)
 		}
 	}
@@ -343,7 +344,7 @@ func TestResponderListenAndServe(t *testing.T) {
 	// the servers read it: no wait for start-up is needed.
 	for _, network := range []string{"udp", "tcp"} {
 		m := new(dns.Msg)
-		m.SetQuestion("sb1.sandbox.test.", dns.TypeA)
+		m.SetQuestion("sb1.sandbox.test."+OwnerZone+".", dns.TypeA)
 		c := &dns.Client{Net: network, Timeout: 10 * time.Second}
 		in, _, err := c.Exchange(m, addr)
 		if err != nil || aOf(in) != "10.0.0.5" {

@@ -22,6 +22,12 @@ import (
 // domain (and only this domain) to the responder.
 const IngressZone = caddy.RouteDNSZone
 
+// OwnerZone is the suffix the owner's static route appends to the Host
+// ("{http.request.host}.owner.internal"). Its names are answered only
+// from the owner table (ownerTarget): a sandbox's own address, never
+// loopback or a node's. Each route gets only its own zone's answers.
+const OwnerZone = caddy.OwnerDNSZone
+
 // ProbeName is answered with ProbeIP so a boot check can prove the node's
 // SYSTEM resolver routes the ingress zone to this responder. caddy-l4 dials
 // through that resolver; a node whose routing domain is missing must not turn
@@ -183,8 +189,11 @@ func (r *Responder) answer(name string, qtype uint16) (dns.RR, int) {
 		ip = net.ParseIP(ProbeIP)
 	} else if host, ok := strings.CutSuffix(name, "."+IngressZone); ok {
 		ip, cname, err = r.ingressTarget(host)
+	} else if host, ok := strings.CutSuffix(name, "."+OwnerZone); ok {
+		ip, err = r.ownerTarget(host)
 	} else {
-		ip, err = r.ownerTarget(name)
+		// Outside both zones: no route asks such a name.
+		err = errNoAnswer
 	}
 	if err != nil {
 		return nil, dns.RcodeNameError
@@ -207,13 +216,21 @@ func (r *Responder) ownerTarget(host string) (net.IP, error) {
 		return nil, errNoAnswer
 	}
 	t, ok := r.Owner.Lookup(host)
-	if !ok || t.State != TargetReady || t.IP == nil || t.IP.IsLoopback() {
+	if !ok || t.State != TargetReady || !sandboxAddress(t.IP) {
 		return nil, errNoAnswer
 	}
 	if DerivedPort(host, r.ToolboxPort) != t.Port {
 		return nil, errNoAnswer
 	}
 	return t.IP, nil
+}
+
+// sandboxAddress reports whether ip can be a sandbox's own address: not
+// loopback, link-local, multicast or unspecified. The owner route is for
+// sandboxes only.
+func sandboxAddress(ip net.IP) bool {
+	return ip != nil && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast() &&
+		!ip.IsInterfaceLocalMulticast() && !ip.IsMulticast() && !ip.IsUnspecified()
 }
 
 // ingressTarget answers caddy-l4's per-connection dial for an SNI.
