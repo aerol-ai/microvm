@@ -216,6 +216,15 @@ type State struct {
 	// earlier ring key could open stops signing without anyone asking.
 	// Version 3.
 	IdentityAutoPromote string `json:"identity_auto_promote,omitempty"`
+	// IdentityRekey marks identity keys a ring promote or a rolled-back
+	// Secret left in place: the earlier ring key could open them, and the
+	// gateway that wrote it could not put a new next key in (it does not
+	// keep the keys, or the set was at cloudidentity.MaxKeys). The next
+	// gateway that keeps the keys does it before any other identity step,
+	// and clears this in the same write; until then no rotation runs, so a
+	// next key the earlier ring key could open never becomes active.
+	// Version 3.
+	IdentityRekey bool `json:"identity_rekey,omitempty"`
 }
 
 // A token key's Seed is its private key. fmt and log/slog print these
@@ -255,7 +264,7 @@ func (s State) LogValue() slog.Value {
 	}
 	return slog.GroupValue(slog.Int("version", s.Version), slog.Any("generation", s.Generation),
 		slog.Any("token_key_ids", ids(s.TokenKeys)), slog.Any("approval_key_ids", ids(s.ApprovalKeys)), slog.Int("revoked", len(s.Revoked)),
-		slog.Any("identity_key_ids", identity))
+		slog.Any("identity_key_ids", identity), slog.Bool("identity_rekey", s.IdentityRekey))
 }
 
 // clone is a copy of s that shares nothing a caller may change: the key
@@ -371,8 +380,8 @@ func (s State) Validate() error {
 // cloudidentity.MaxKeys of them, on a read and a write.
 func (s State) validateIdentity() error {
 	if s.IdentityKeys == nil {
-		if s.IdentityAutoPromote != "" {
-			return fmt.Errorf("%w: an identity key to promote, with no identity keys", ErrInvalid)
+		if s.IdentityAutoPromote != "" || s.IdentityRekey {
+			return fmt.Errorf("%w: an identity key to promote or rekey, with no identity keys", ErrInvalid)
 		}
 		return nil
 	}

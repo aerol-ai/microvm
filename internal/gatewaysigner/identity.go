@@ -28,6 +28,9 @@ import (
 //	ring promote, or a    a new next key in place of the one the earlier
 //	rolled-back Secret    ring key could open, made active on its own once
 //	                      its lead has passed (IdentityAutoPromote)
+//	IdentityRekey         the same, for a promote or a roll-back that a
+//	                      gateway without the keys, or a set at the key
+//	                      bound, could not rekey; first of all steps
 //
 // The customer's rotation (RotateIdentity) is the servers' rotate route:
 // it makes the next key active once its lead has passed.
@@ -99,8 +102,9 @@ func publicIdentity(set cloudidentity.KeySet) cloudidentity.KeySet {
 // rotate at once rotate once: the loser reads the winner's state, finds
 // the key it meant to replace already gone, and answers with that state.
 // A Secret the pass must handle first (empty, rolled back, a newer
-// build's, or a ring promote) answers ErrNotSigning, and the pass handles
-// it within a pass interval.
+// build's, a ring promote, or keys owed a rekey) answers ErrNotSigning,
+// and the pass handles it within a pass interval. Keys owed a rekey wait
+// for a gateway that keeps them, or for room under the key bound.
 func (g *Signer) RotateIdentity(ctx context.Context, ifActive string) (set cloudidentity.KeySet, rotated bool, err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -133,6 +137,11 @@ func (g *Signer) rotateIdentityLocked(ctx context.Context, want *string) (cloudi
 	g.take(l, now)
 	if l.State.IdentityKeys == nil {
 		return cloudidentity.KeySet{}, false, false, ErrNoIdentityKey
+	}
+	if l.State.IdentityRekey {
+		// Its next key could be one the earlier ring key opens: a
+		// rotation now would make that key active.
+		return cloudidentity.KeySet{}, false, false, fmt.Errorf("%w: the identity keys wait for a rekey after a ring promote or a rolled-back Secret", ErrNotSigning)
 	}
 	st := l.State.clone()
 	set := *st.IdentityKeys
@@ -174,15 +183,25 @@ func (g *Signer) rotateIdentityLocked(ctx context.Context, want *string) (cloudi
 }
 
 // upkeepIdentity is the identity keys' step on st, which this gateway is
-// about to write or would write for this step alone: the first key, a
-// next key, or the next key made active when IdentityAutoPromote asks
-// and its lead has passed. changed reports a step. Nothing changes while
-// the gateway does not keep the keys. A step that would hold more than
-// cloudidentity.MaxKeys keys waits until retired keys leave the JWKS, as a
-// rotation on a server does: sandbox tokens must not stop for it.
+// about to write or would write for this step alone: the first key, the
+// rekey IdentityRekey asks for, a next key, or the next key made active
+// when IdentityAutoPromote asks and its lead has passed. changed reports
+// a step. Nothing changes while the gateway does not keep the keys. A
+// step that would hold more than cloudidentity.MaxKeys keys waits until
+// retired keys leave the JWKS, as a rotation on a server does: sandbox
+// tokens must not stop for it.
 func (g *Signer) upkeepIdentity(st State, now time.Time) (State, bool, error) {
 	if g.identityLead == 0 {
 		return st, false, nil
+	}
+	if st.IdentityRekey && st.IdentityKeys != nil {
+		// Before the promote below: the next key it would make active
+		// may be one the earlier ring key opens.
+		out, err := g.rekeyIdentity(st, now)
+		if err != nil {
+			return st, false, err
+		}
+		return out, !out.IdentityRekey, nil
 	}
 	var set cloudidentity.KeySet
 	if st.IdentityKeys != nil {
@@ -230,19 +249,25 @@ func (g *Signer) upkeepIdentity(st State, now time.Time) (State, bool, error) {
 // passed. The active key signs until then: a key that signs before the
 // copies of the JWKS hold it would fail every token. A state with no
 // identity key gets its first keys instead.
+//
+// A gateway that cannot do it now (it does not keep the keys, or the set
+// is at cloudidentity.MaxKeys with no next key to replace) sets
+// IdentityRekey instead, so the rekey is owed in the Secret, not by this
+// gateway: the next gateway that keeps the keys and has room does it
+// (upkeepIdentity), and clears it in that same write. Two gateways that
+// race on it write once; the loser reads the rekeyed state.
 func (g *Signer) rekeyIdentity(st State, now time.Time) (State, error) {
-	if g.identityLead == 0 {
-		return st, nil
-	}
 	if st.IdentityKeys == nil {
+		if g.identityLead == 0 {
+			// No key the earlier ring key could open.
+			return st, nil
+		}
 		st, _, err := g.upkeepIdentity(st, now)
 		return st, err
 	}
 	set := st.IdentityKeys.Clone()
-	if _, ok := set.Pending(); !ok && len(set.Published(now)) >= cloudidentity.MaxKeys {
-		// No room for a next key: the upkeep puts one in once retired
-		// keys leave, and the customer's rotation replaces the active
-		// key then.
+	if _, ok := set.Pending(); g.identityLead == 0 || (!ok && len(set.Published(now)) >= cloudidentity.MaxKeys) {
+		st.IdentityRekey = true
 		return st, nil
 	}
 	rec, err := g.newIdentityKey(now, g.identityLead)
@@ -252,7 +277,7 @@ func (g *Signer) rekeyIdentity(st State, now time.Time) (State, error) {
 	if set, err = set.WithPending(rec, now); err != nil {
 		return State{}, err
 	}
-	st.IdentityKeys, st.IdentityAutoPromote = &set, rec.ID
+	st.IdentityKeys, st.IdentityAutoPromote, st.IdentityRekey = &set, rec.ID, false
 	return st, nil
 }
 

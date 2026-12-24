@@ -10,12 +10,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"math/big"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cloudidentity"
+	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/pkg/secrets"
 	"github.com/aerol-ai/microvm/pkg/signedkey"
 	"github.com/aerol-ai/microvm/pkg/signing"
@@ -82,9 +85,52 @@ func identityRecord(t *testing.T, at time.Time, lead time.Duration) cloudidentit
 	return rec
 }
 
+// recordFor is key's record, as the signer makes it.
+func recordFor(t *testing.T, key *rsa.PrivateKey, at time.Time, lead time.Duration) cloudidentity.KeyRecord {
+	t.Helper()
+	g := &Signer{newRSA: func() (*rsa.PrivateKey, error) { return key, nil }}
+	rec, err := g.newIdentityKey(at, lead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rec
+}
+
+// exponent3Key is an RSA key of cloudidentity.KeyBits with public exponent
+// 3, which crypto/rsa never makes and signedkey.Encode refuses.
+func exponent3Key(t *testing.T) *rsa.PrivateKey {
+	t.Helper()
+	e, one := big.NewInt(3), big.NewInt(1)
+	prime := func() *big.Int {
+		for {
+			p, err := rand.Prime(rand.Reader, cloudidentity.KeyBits/2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if new(big.Int).Mod(new(big.Int).Sub(p, one), e).Sign() != 0 {
+				return p
+			}
+		}
+	}
+	for {
+		p, q := prime(), prime()
+		n := new(big.Int).Mul(p, q)
+		if p.Cmp(q) == 0 || n.BitLen() != cloudidentity.KeyBits {
+			continue
+		}
+		phi := new(big.Int).Mul(new(big.Int).Sub(p, one), new(big.Int).Sub(q, one))
+		k := &rsa.PrivateKey{PublicKey: rsa.PublicKey{N: n, E: 3}, D: new(big.Int).ModInverse(e, phi), Primes: []*big.Int{p, q}}
+		k.Precompute()
+		if err := k.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+}
+
 // identityEntries checks entries as a worker does and returns the
 // cloud-identity ones by kid. Token entries are counted, not returned.
-func identityEntries(t *testing.T, ring *secrets.Cipher, entries [][]byte) (map[string]signedkey.Entry, int) {
+func identityEntries(t *testing.T, ring *secrets.Cipher, gen uint64, entries [][]byte) (map[string]signedkey.Entry, int) {
 	t.Helper()
 	ks, err := signing.NewKeySet(ring.RingVerifyKeys()...)
 	if err != nil {
@@ -99,6 +145,10 @@ func identityEntries(t *testing.T, ring *secrets.Cipher, entries [][]byte) (map[
 		e, _, err := signedkey.Verify(ks, signedkey.UseCloudIdentity, raw)
 		if err != nil {
 			t.Fatalf("an entry does not verify: %v", err)
+		}
+		if e.Generation != gen {
+			// The generation ties the entry to its record (review F3).
+			t.Fatalf("identity entry %s at generation %d, want %d", e.KeyID, e.Generation, gen)
 		}
 		out[e.KeyID] = e
 	}
@@ -192,7 +242,7 @@ func TestIdentityFirstKeys(t *testing.T) {
 	if err != nil || gen != 1 {
 		t.Fatalf("Entries = %d, %v", gen, err)
 	}
-	ids, tokens := identityEntries(t, ring, entries)
+	ids, tokens := identityEntries(t, ring, gen, entries)
 	if tokens != 1 || len(ids) != 2 {
 		t.Fatalf("entries: %d token, %d identity", tokens, len(ids))
 	}
@@ -429,19 +479,19 @@ func TestIdentityRingPromote(t *testing.T) {
 	if len(done.TokenKeys) != len(promoted.TokenKeys) || done.TokenKeys[len(done.TokenKeys)-1].ID != promoted.TokenKeys[len(promoted.TokenKeys)-1].ID {
 		t.Fatal("the identity promote rotated a token key")
 	}
-	_, entries, err := g.Entries()
+	gen, entries, err := g.Entries()
 	if err != nil {
 		t.Fatal(err)
 	}
-	ids, _ := identityEntries(t, ring, entries)
+	ids, _ := identityEntries(t, ring, gen, entries)
 	retired := ids[oldActive.ID]
 	if len(ids) != 3 || !retired.NotAfter.Equal(clock.now().Add(cloudidentity.RetiredKeyPublishedFor).Truncate(time.Second)) {
 		t.Fatalf("entries: %d, retired key ends %s", len(ids), retired.NotAfter)
 	}
 	// The retired key leaves the entries when its window ends.
 	clock.add(cloudidentity.RetiredKeyPublishedFor)
-	_, entries, _ = g.Entries()
-	if ids, _ := identityEntries(t, ring, entries); len(ids) != 2 || ids[oldActive.ID].KeyID != "" {
+	gen, entries, _ = g.Entries()
+	if ids, _ := identityEntries(t, ring, gen, entries); len(ids) != 2 || ids[oldActive.ID].KeyID != "" {
 		t.Fatalf("entries after the window: %d", len(ids))
 	}
 }
@@ -473,6 +523,136 @@ func TestIdentityResets(t *testing.T) {
 	wiped := stored(t, f, ring)
 	if active, _ := wiped.IdentityKeys.Active(); active.ID == oldActive.ID || active.ID == next.ID || wiped.IdentityAutoPromote != "" {
 		t.Fatalf("after the wipe: active %s, promote %q", active.ID, wiped.IdentityAutoPromote)
+	}
+}
+
+// A ring promote or a rolled-back Secret taken by a gateway that does not
+// keep the identity keys (a part 5a gateway, or a part 5b gateway with
+// identity off) owes the rekey in the Secret (review F1). That gateway's
+// later passes leave it owed; no rotation runs meanwhile; the next
+// gateway that keeps the keys puts a new next key in, clears it in the
+// same write, and makes the new key active after its lead. Neither key
+// the earlier ring key could open signs again. A failed rekey write leaves
+// it owed.
+func TestIdentityRekeyOwed(t *testing.T) {
+	for _, trigger := range []string{"ring promote", "rolled-back Secret"} {
+		t.Run(trigger, func(t *testing.T) {
+			ctx := context.Background()
+			ring, f, clock := dataRing(t), emptySecret(), newClock()
+			on := identityOn(t, signerOn(t, f, ring, clock))
+			off := signerOn(t, f, ring, clock)
+			mustSync(t, on, 0, true)
+			first := stored(t, f, ring)
+			oldActive, _ := first.IdentityKeys.Active()
+			oldNext, _ := first.IdentityKeys.Pending()
+
+			clock.add(time.Minute)
+			if trigger == "ring promote" {
+				if err := ring.SetRing([]secrets.RingKey{{ID: 0}, {ID: 1, Key: key(3), Current: true}}); err != nil {
+					t.Fatal(err)
+				}
+				mustSync(t, off, first.Generation, true)
+			} else if st := mustSync(t, off, first.Generation+4, true); st.Reset != ResetRolledBack {
+				t.Fatalf("Status = %+v", st)
+			}
+			owed := stored(t, f, ring)
+			active, _ := owed.IdentityKeys.Active()
+			next, _ := owed.IdentityKeys.Pending()
+			if !owed.IdentityRekey || active.ID != oldActive.ID || next.ID != oldNext.ID || owed.IdentityAutoPromote != "" {
+				t.Fatalf("after the %s: rekey %t, active %s, next %s, promote %q", trigger, owed.IdentityRekey, active.ID, next.ID, owed.IdentityAutoPromote)
+			}
+			clock.add(testLead)
+			mustSync(t, off, owed.Generation, true)
+			if !stored(t, f, ring).IdentityRekey {
+				t.Fatal("a gateway without the keys cleared the rekey")
+			}
+			if _, _, err := on.RotateIdentity(ctx, ""); !errors.Is(err, ErrNotSigning) {
+				t.Fatalf("a rotation with a rekey owed = %v", err)
+			}
+
+			f.set(func(f *fakeAPI) { f.putCode = 500 })
+			_, _ = on.Sync(ctx, owed.Generation, true)
+			f.set(func(f *fakeAPI) { f.putCode = 0 })
+			if !stored(t, f, ring).IdentityRekey {
+				t.Fatal("the rekey was cleared by a write that failed")
+			}
+
+			mustSync(t, on, owed.Generation, true)
+			rekeyed := stored(t, f, ring)
+			active, _ = rekeyed.IdentityKeys.Active()
+			newNext, ok := rekeyed.IdentityKeys.Pending()
+			if rekeyed.IdentityRekey || !ok || newNext.ID == oldNext.ID || active.ID != oldActive.ID || rekeyed.IdentityAutoPromote != newNext.ID ||
+				rekeyed.Generation != owed.Generation+1 {
+				t.Fatalf("the rekey: rekey %t, active %s, next %s (old %s), promote %q, generation %d",
+					rekeyed.IdentityRekey, active.ID, newNext.ID, oldNext.ID, rekeyed.IdentityAutoPromote, rekeyed.Generation)
+			}
+			for _, k := range rekeyed.IdentityKeys.Published(clock.now()) {
+				if k.ID == oldNext.ID {
+					t.Fatal("the old next key is still in the JWKS")
+				}
+			}
+
+			clock.add(testLead)
+			mustSync(t, on, rekeyed.Generation, true)
+			done := stored(t, f, ring)
+			if active, _ := done.IdentityKeys.Active(); active.ID != newNext.ID {
+				t.Fatalf("after the lead the active key is %s, want %s", active.ID, newNext.ID)
+			}
+			// The customer's rotation runs again, and never on an old key.
+			set, _, err := on.RotateIdentity(ctx, "")
+			if active, _ := set.Active(); !errors.Is(err, cloudidentity.ErrNextKeyNotReady) || active.ID == oldNext.ID || active.ID == oldActive.ID {
+				t.Fatalf("the rotation after: %s, %v", active.ID, err)
+			}
+		})
+	}
+}
+
+// Two gateways that keep the keys and race on an owed rekey write once:
+// the loser reads the winner's rekeyed state and finds nothing to do.
+func TestIdentityRekeyRace(t *testing.T) {
+	ctx := context.Background()
+	ring, f, clock := dataRing(t), emptySecret(), newClock()
+	a := identityOn(t, signerOn(t, f, ring, clock))
+	b := identityOn(t, signerOn(t, f, ring, clock))
+	off := signerOn(t, f, ring, clock)
+	mustSync(t, a, 0, true)
+	if err := ring.SetRing([]secrets.RingKey{{ID: 0}, {ID: 1, Key: key(3), Current: true}}); err != nil {
+		t.Fatal(err)
+	}
+	mustSync(t, off, 1, true)
+	owed := stored(t, f, ring)
+	snapshot := func() map[string]any {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return maps.Clone(f.data)
+	}
+	flagged := snapshot()
+
+	// a wins: its rekeyed state lands between b's read and b's write.
+	mustSync(t, a, owed.Generation, true)
+	won := stored(t, f, ring)
+	winner := snapshot()
+	f.set(func(f *fakeAPI) { f.data, f.version = flagged, f.version+1 })
+	fired := false
+	f.set(func(f *fakeAPI) {
+		f.onPut = func() {
+			if !fired {
+				fired = true
+				f.data = winner
+				f.version++
+			}
+		}
+	})
+	if _, err := b.Sync(ctx, owed.Generation, true); err != nil {
+		t.Fatal(err)
+	}
+	f.set(func(f *fakeAPI) { f.onPut = nil })
+	got := stored(t, f, ring)
+	wantNext, _ := won.IdentityKeys.Pending()
+	gotNext, _ := got.IdentityKeys.Pending()
+	if !fired || got.Generation != won.Generation || gotNext.ID != wantNext.ID || got.IdentityRekey {
+		t.Fatalf("the race: fired %t, generation %d (want %d), next %s (want %s), rekey %t",
+			fired, got.Generation, won.Generation, gotNext.ID, wantNext.ID, got.IdentityRekey)
 	}
 }
 
@@ -663,14 +843,32 @@ func TestIdentityKeysAtTheBound(t *testing.T) {
 	}
 	mustSync(t, g, noNext.Generation, true)
 	got := stored(t, f, ring)
-	if len(got.TokenKeys) != len(noNext.TokenKeys)+1 || got.IdentityAutoPromote != "" || len(got.IdentityKeys.Keys) != cloudidentity.MaxKeys {
-		t.Fatalf("ring promote at the bound: %d token keys, promote %q, %d identity keys", len(got.TokenKeys), got.IdentityAutoPromote, len(got.IdentityKeys.Keys))
+	if len(got.TokenKeys) != len(noNext.TokenKeys)+1 || got.IdentityAutoPromote != "" || len(got.IdentityKeys.Keys) != cloudidentity.MaxKeys || !got.IdentityRekey {
+		t.Fatalf("ring promote at the bound: %d token keys, promote %q, %d identity keys, rekey %t", len(got.TokenKeys), got.IdentityAutoPromote, len(got.IdentityKeys.Keys), got.IdentityRekey)
 	}
-	// Once the retired keys leave the JWKS, the pass puts a next key in.
+	before, _ := got.IdentityKeys.Active()
+	// The rekey is owed: no rotation, and the pass waits for room.
+	if _, _, err := g.RotateIdentity(ctx, ""); !errors.Is(err, ErrNotSigning) {
+		t.Fatalf("a rotation with a rekey owed = %v", err)
+	}
+	writes = f.writes()
+	if mustSync(t, g, got.Generation, true); f.writes() != writes {
+		t.Fatal("a rekey written with no room")
+	}
+	// Once the retired keys leave the JWKS, the pass puts the next key in
+	// and asks for its promote, so the key from before the ring promote
+	// stops signing on its own (review F2).
 	clock.add(cloudidentity.RetiredKeyPublishedFor)
 	mustSync(t, g, got.Generation, true)
-	if done := stored(t, f, ring); len(done.IdentityKeys.Keys) != 2 || !done.IdentityKeys.HasPending() {
-		t.Fatalf("after the window: %d keys", len(done.IdentityKeys.Keys))
+	done := stored(t, f, ring)
+	next, ok := done.IdentityKeys.Pending()
+	if len(done.IdentityKeys.Keys) != 2 || !ok || done.IdentityAutoPromote != next.ID || done.IdentityRekey {
+		t.Fatalf("after the window: %d keys, promote %q, rekey %t", len(done.IdentityKeys.Keys), done.IdentityAutoPromote, done.IdentityRekey)
+	}
+	clock.add(testLead)
+	mustSync(t, g, done.Generation, true)
+	if active, _ := stored(t, f, ring).IdentityKeys.Active(); active.ID != next.ID || active.ID == before.ID {
+		t.Fatalf("after the lead the active key is %s, want %s", active.ID, next.ID)
 	}
 }
 
@@ -764,6 +962,15 @@ func TestStateIdentityRules(t *testing.T) {
 		"another key's private half":     with(func(s *State) { s.IdentityKeys.Keys[0].SealedPrivate = other.SealedPrivate }),
 		"a private half that is not DER": with(func(s *State) { s.IdentityKeys.Keys[1].SealedPrivate = []byte("x") }),
 		"a promote of the active key":    with(func(s *State) { a, _ := s.IdentityKeys.Active(); s.IdentityAutoPromote = a.ID }),
+		"version 2 with a rekey owed": with(func(s *State) {
+			s.Version, s.IdentityKeys, s.IdentityAutoPromote, s.IdentityRekey = 2, nil, "", true
+		}),
+		"a rekey owed with no keys": with(func(s *State) { s.IdentityKeys, s.IdentityAutoPromote, s.IdentityRekey = nil, "", true }),
+		"a key no entry can carry": with(func(s *State) {
+			// Exponent 3: the servers' set rules take it, an entry does not.
+			s.IdentityKeys.Keys[1] = recordFor(t, exponent3Key(t), now, testLead)
+			s.IdentityAutoPromote = s.IdentityKeys.Keys[1].ID
+		}),
 	}
 	for name, s := range bad {
 		if err := s.Validate(); !errors.Is(err, ErrInvalid) {
@@ -810,7 +1017,7 @@ func TestStateIdentityNotPrinted(t *testing.T) {
 // generation's entries fit what the cell takes (internal/cluster
 // maxGatewayKeyEntries, 16).
 func TestIdentityBounds(t *testing.T) {
-	if n := MaxTokenKeys + MaxApprovalKeys + cloudidentity.MaxKeys; n > 16 {
-		t.Fatalf("a state publishes up to %d entries, over the cell's 16", n)
+	if n := MaxTokenKeys + MaxApprovalKeys + cloudidentity.MaxKeys; n > cluster.MaxGatewayKeyEntries {
+		t.Fatalf("a state publishes up to %d entries, over the cell's %d", n, cluster.MaxGatewayKeyEntries)
 	}
 }
