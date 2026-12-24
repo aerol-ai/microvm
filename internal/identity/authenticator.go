@@ -84,7 +84,9 @@ func (a *TokenAuthenticator) Authenticate(r *http.Request, bearer string) (contr
 	if !found && fresh && a.forwarded != nil {
 		// Only a fresh miss: a stale copy keeps its 503, and a hit is
 		// answered as it stands (a revoke the copy has not seen yet is
-		// inside the poll window, as on every other request).
+		// inside the poll window, as on every other request). A catch-up
+		// that could not ask the server tier answers not fresh, so the
+		// miss is a 503 to retry rather than a 401.
 		if cu, ok := a.lookup.(TokenCatchUp); ok && a.forwarded(r) {
 			rec, found, fresh = cu.LookupAfterCatchUp(r.Context(), tok.ID)
 		}
