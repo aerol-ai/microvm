@@ -658,6 +658,8 @@ type Member struct {
 	// placement sends it nothing new, and the leader waits the restart
 	// window, not only the grace, before moving its sandboxes.
 	Restarting bool `json:"restarting,omitempty"`
+	// LinkServer says the node serves the BYOC link ("lk"): a remote cell.
+	LinkServer bool `json:"link_server,omitempty"`
 	// Voter and Leader come from the Raft configuration and leadership, not
 	// gossip, so only a Raft server can fill them in (AnnotateRaftRoles).
 	// Both stay false for workers, ingress nodes and any member listed

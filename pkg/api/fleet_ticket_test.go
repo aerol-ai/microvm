@@ -161,6 +161,7 @@ func TestFleetTicketTaken(t *testing.T) {
 	s := NewServer(discardLogger(), nil, nil, nil, remoteCellConfig(current, next), "pat-token", nil)
 	h, calls := ticketProbe(s)
 	targets := map[string]struct{ target, body string }{
+		"POST /v1/cluster/brake/release":              {"/v1/cluster/brake/release", `{"reason":"the cell lost its link; every worker is back"}`},
 		"POST /v1/cluster/nodes/{id}/cordon":          {"/v1/cluster/nodes/w-1/cordon", ""},
 		"POST /v1/cluster/nodes/{id}/drain":           {"/v1/cluster/nodes/w-1/drain", ""},
 		"POST /v1/cluster/nodes/{id}/evacuate":        {"/v1/cluster/nodes/w-1/evacuate?dry_run=true", ""},

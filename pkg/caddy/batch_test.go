@@ -304,6 +304,41 @@ func TestBatchLoadAndFetchErrors(t *testing.T) {
 	}
 }
 
+// NewCaddyConfigEmulator answers a GET of a /config/ path as Caddy does
+// (checked on a live Caddy in the #1967 kind lab: a restarted edge answers
+// /config/apps/layer4 with 200 null and its tls-mux path with 400). /id/
+// and every write are as in NewConfigEmulator.
+func TestCaddyConfigEmulatorGets(t *testing.T) {
+	var root any
+	_ = json.Unmarshal([]byte(`{"apps":{"http":{"servers":{"srv0":{"routes":[{"@id":"api"}]}}}}}`), &root)
+	e := NewCaddyConfigEmulator(root)
+	for _, tc := range []struct {
+		method, path, body string
+		want               int
+		wantBody           string
+	}{
+		{"GET", "/config/", "", 200, `{"apps":{"http":{"servers":{"srv0":{"routes":[{"@id":"api"}]}}}}}`},
+		{"GET", "/config/apps/layer4", "", 200, "null"},
+		{"GET", "/config/apps/layer4/servers/tls-mux", "", 400, ""},
+		{"GET", "/config/apps/http/servers/srv0/routes/0", "", 200, `{"@id":"api"}`},
+		{"GET", "/config/apps/http/servers/srv0/routes/1", "", 400, ""},
+		{"GET", "/config/apps/http/servers/srv0/routes/x", "", 400, ""},
+		{"GET", "/id/api", "", 200, `{"@id":"api"}`},
+		{"GET", "/id/missing", "", 404, ""},
+		{"PUT", "/config/apps/layer4", `{"servers":{}}`, 200, ""},
+		{"GET", "/config/apps/layer4/servers/tls-mux", "", 200, "null"},
+	} {
+		resp, err := e.RoundTrip(httptest.NewRequest(tc.method, "http://caddy"+tc.path, strings.NewReader(tc.body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != tc.want || (tc.wantBody != "" && strings.TrimSpace(string(raw)) != tc.wantBody) {
+			t.Fatalf("%s %s = %d %s, want %d %s", tc.method, tc.path, resp.StatusCode, raw, tc.want, tc.wantBody)
+		}
+	}
+}
+
 func TestConfigEmulatorSemantics(t *testing.T) {
 	var root any
 	_ = json.Unmarshal([]byte(`{"a":{"list":[{"@id":"x","v":1},{"v":2}],"k":1}}`), &root)

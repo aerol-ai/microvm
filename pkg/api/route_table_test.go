@@ -111,6 +111,7 @@ var orchestratorRoutes = map[routetable.Listener][]string{
 // entry gives Aerol a power on every customer's cell: a reviewer must see
 // it here.
 var fleetTicketRoutes = map[string]string{
+	"POST /v1/cluster/brake/release":              "cluster.brake-release",
 	"POST /v1/cluster/nodes/{id}/cordon":          "node.cordon",
 	"POST /v1/cluster/nodes/{id}/drain":           "node.drain",
 	"POST /v1/cluster/nodes/{id}/evacuate":        "node.evacuate",
