@@ -53,9 +53,15 @@ func TestCellGenerationLoopMarker(t *testing.T) {
 		t.Fatalf("restore record = %+v", r)
 	}
 
+	// The compare-and-set would refuse a second op too; the nonce check
+	// means none is proposed at all (no lost race counted).
+	raced := expvarMapValue(cellGenerationProposals, "lost_race")
 	pass(marker)
 	if again := c.fsm.cellGenerationHistory(); c.cellGenerationMarkerPending() || len(again) != 2 || again[1].ID != hist[1].ID {
 		t.Fatalf("replayed marker: pending %v, history %+v", c.cellGenerationMarkerPending(), again)
+	}
+	if expvarMapValue(cellGenerationProposals, "lost_race") != raced {
+		t.Fatal("a replayed marker proposed a second op")
 	}
 
 	// Fill the kept history, so the oldest record is past the marker's cut.
