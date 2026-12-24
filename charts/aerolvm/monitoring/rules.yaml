@@ -303,6 +303,24 @@ groups:
           description: "A node certificate has waited for the issuer for over 10 minutes. Running nodes keep working until their certificates expire; new nodes cannot join. The AerolNode condition CertificatePending says which request waits and why."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmnodecertificatefailing"
 
+      # The soonest-expiring certificate in a node's ca.crt: the cluster's
+      # CA, or your issuer's in external-CA mode and on a remote cell.
+      # Nodes read it only when they start, and replacing it is not built
+      # yet, so 30 days is the time to plan the change. Not the node's own
+      # certificate: an external issuer may sign short ones that renew
+      # often, and this rule would page on each. 0 is "not read yet". It
+      # keeps firing once the CA has expired.
+      - alert: AerolVMClusterCAExpiring
+        expr: min by (namespace, aerolvm_cluster) (aerolvm_cluster_mtls_ca_not_after_unix > 0) - time() < 2592000
+        for: 10m
+        labels:
+          severity: warning
+          component: identity
+        annotations:
+          summary: "{{ $labels.aerolvm_cluster }}'s cluster CA expires within 30 days"
+          description: "A pod of {{ $labels.namespace }}/{{ $labels.aerolvm_cluster }} trusts a CA certificate that expires in {{ $value | humanizeDuration }} (a negative time has expired). Once it expires, nodes refuse each other's certificates: links, joins and Raft fail. Nodes read ca.crt only when they start; plan the change with the CA's owner now."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmclustercaexpiring"
+
   # Upgrades (C13). The rollout gauges come from the Raft state, so every
   # server reports the same values; max() keeps one.
   - name: aerolvm.kubernetes.upgrades
@@ -602,6 +620,23 @@ groups:
           summary: "sandboxd does not take the data ring in the operator's Secret"
           description: "{{ $labels.instance }} refused the operator's data ring file: it holds another ring, an older state of this one, or a wrapping this node's key store identity cannot open. The node keeps its own copy while it runs; after a restart it opens the Secret's file, or the wrapping before it only when that holds the same keys, and does not start if neither opens."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#data-ring-copy-refused"
+
+      # The key store revoked the key the data ring is wrapped under (with
+      # AWS KMS: the customer disabled the key or scheduled its deletion),
+      # and the node
+      # stopped its sealed work. A remote cell's gateways and workers run
+      # with wrapped custody, so this is how a data plane learns of it. A
+      # copy of the setup rule; 0 on a node without wrapped custody.
+      - alert: SandboxdKeyRevoked
+        expr: aerolvm_key_revoked == 1
+        for: 1m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "sandboxd stopped: the customer's key store revoked the server key"
+          description: "{{ $labels.instance }} saw the key revoked on SB_SECRET_PROVIDER_REVOKE_AFTER consecutive re-checks. Sealed creates, starts, exec and SSH fail with 503 key_revoked; running sandboxes keep running. It resumes on its own within one re-check of the key being restored."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#key-revoked"
 
   # The mass-death brake and the gateways' liveness reports
   # (internal/cluster/brake.go, liveness.go): copies of the

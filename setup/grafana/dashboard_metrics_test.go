@@ -119,6 +119,23 @@ func TestRolloutRowMetricsAreRegistered(t *testing.T) {
 	rowMetricsRegistered(t, "d5-cluster-health.json", "Rollouts")
 }
 
+// TestDataPlaneDashboardMetricsAreRegistered is the same check for every
+// row of the D12 data plane dashboard (plans/managed-sandbox-plane.md
+// Phase 7 item 8). Its edge row reads the operator's aerolvm_edge_dns_ok,
+// which is why the check reads operator/ too.
+func TestDataPlaneDashboardMetricsAreRegistered(t *testing.T) {
+	for _, row := range []string{
+		"Control cell link",
+		"Certificates",
+		"Edge",
+		"Failover brake (control cell)",
+	} {
+		t.Run(row, func(t *testing.T) {
+			rowMetricsRegistered(t, "d12-data-plane.json", row)
+		})
+	}
+}
+
 func rowMetricsRegistered(t *testing.T, dashboard, row string) {
 	t.Helper()
 	_, filename, _, ok := runtime.Caller(0)
@@ -164,7 +181,9 @@ func rowMetricsRegistered(t *testing.T, dashboard, row string) {
 	}
 	registered := map[string]bool{}
 	literalRE := regexp.MustCompile(`"(aerolvm_[a-z0-9_]+)"`)
-	for _, dir := range []string{"cmd", "internal", "pkg"} {
+	// operator/ is its own Go module; its metrics are client_golang
+	// collectors whose Name is the same kind of literal.
+	for _, dir := range []string{"cmd", "internal", "pkg", "operator"} {
 		err := filepath.WalkDir(filepath.Join(root, dir), func(path string, d os.DirEntry, err error) error {
 			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 				return err

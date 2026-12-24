@@ -193,6 +193,67 @@ Do not start every survivor. Follow
 [lost-quorum-recovery.md](lost-quorum-recovery.md) after restoring the chosen
 survivor or replacement node.
 
+## After a Control Cell Restore: Re-apply Revocations
+
+A backup holds the cluster's records as they were when it was taken. So a
+restore brings back what was revoked after that:
+
+| Revoked after the backup | Back after the restore? | Revoke it again |
+|---|---|---|
+| An API token | Yes: a revoke deletes the token's record | `aerolvm token revoke <tok_id>` |
+| A deleted node, which the cell then denies | Yes | `aerolvm delete node <id> --force` |
+| A join token | Yes | `aerolvm delete jointoken <id>` |
+| `deny_subjects` in the identity file | No: it is a file on the nodes | Nothing to do |
+
+Each gateway and worker of the cell keeps its own copy of the token list,
+and reads only the changes made after the last one it read. The restored
+cell counts its changes again from the backup's point. So a gateway that
+keeps running sees no token change the cell makes until the cell's count
+passes the point the gateway had read to: it keeps the revokes it already
+saw, but a new token, or a revoke you make now, may not reach it. A
+gateway that restarts reads the whole list again, with the revoked tokens
+in it.
+
+As soon as the restored cell has a leader:
+
+1. Do not restart gateways or workers yet: a restart now loads the
+   restored list, with the revoked tokens back in it.
+2. Find what was revoked since the backup. For tokens:
+   `aerolvm access review --since <backup time> --export-dir <dir>` (or
+   `--export s3://<bucket>[/<prefix>]`) reads the audit export and lists
+   every token revoked in that time, and who did it. For nodes and join
+   tokens, read the delete calls in the same audit export (sandboxd
+   records every call that changes something, unless
+   `SB_AUDIT_API_RECORDS=off`).
+3. Revoke each one again with the command in the table.
+4. Check that `aerolvm token list`, `aerolvm get nodes` and
+   `aerolvm get jointokens` no longer show them.
+5. Now restart the gateways, one at a time, so each reads the corrected
+   list. Clients call the gateways, so this is where a token is checked
+   first. On Kubernetes, delete one gateway's pod and wait until its
+   replacement is ready before the next
+   ([AerolVMGatewayCellLinkDown](kubernetes.md#aerolvmgatewaycelllinkdown)
+   says how a new gateway pod joins the load balancer).
+
+On a remote cell (BYOC), API tokens, join tokens and your gateways and
+workers are the customer's admin's to revoke or delete
+([who may call what](byoc-fleet-tickets.md#who-may-call-what-on-a-remote-cell)).
+So Aerol restores the cell, and the customer's admin runs the steps above.
+
+Sandboxes made after the backup are not in the restored cell. When a
+worker next checks its sandboxes against a cell with more than one
+server, it destroys each one the cell has no placement for. It keeps a
+sandbox younger than `SB_AUDIT_DELETED_GRACE` (1 hour by default) less
+1 minute, and places it again. A cell with one server places them all
+again instead.
+
+Not built yet (plans/managed-sandbox-plane.md Phase 3 item 7): a cell
+generation that makes every node read the whole token list again after a
+restore, a list on each gateway that keeps refusing what it saw revoked,
+one `aerolvm` command that re-applies the revocations, a command that
+lists denied nodes, and a put-back after a restore that keeps every
+sandbox a worker still holds. Until then, use the steps above.
+
 ## Rollback
 
 If verification fails:

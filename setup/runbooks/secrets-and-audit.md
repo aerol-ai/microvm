@@ -910,6 +910,16 @@ The node resumes on its own within one re-check of the key coming back
 (`key_recovered` record); no restart. A `403`, an outage or a retired version
 never counts toward a revoke.
 
+**On a remote install (BYOC).** The key is the customer's: the gateways and
+workers keep the data ring wrapped by the customer's key store, and the
+chart carries this alert for them. When the customer disables the AWS KMS
+key or schedules its deletion, every gateway and worker that uses it stops
+its sealed work as above. The control cell does not hold the data ring and
+keeps working. To undo it, the customer runs `aws kms enable-key` (and
+`aws kms cancel-key-deletion`) on that same key. Do not point the install
+at a new key to get going again: the rows already wrapped under the old
+key still need it (see [Data ring rewrap needed](#data-ring-rewrap-needed)).
+
 ### Revoke on purpose
 
 | Backend | Revoke | Undo |

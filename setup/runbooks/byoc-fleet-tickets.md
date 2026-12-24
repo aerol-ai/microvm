@@ -74,6 +74,73 @@ checked at the leader the same way.
    old key stops working.
 5. Schedule the old KMS key for deletion.
 
+## Re-enroll a data plane
+
+The customer's operator calls the cell with an enrollment credential: an
+API token with the `enrollment` role, kept in the customer's cluster in
+the Secret that `cluster.orchestrator.remote.enrollmentSecret` names,
+under the key `token`. What it may do is in
+[the enrollment credential](../../docs/src/content/docs/cluster/security.mdx).
+Only the operator uses it. Gateways and workers that have joined use
+their own node certificates, so a credential that ends or is revoked
+stops none of them. But until there is a working one, the operator makes
+no join token, so new gateway and worker pods cannot join, and it cannot
+cordon, evacuate or delete the data plane's nodes.
+
+Re-enroll when the credential is close to its end (`--expires-in`), when
+it is refused, or when the data plane is installed again. With the
+customer's admin token, signed in to the cell:
+
+1. Make a new credential:
+
+   ```bash
+   aerolvm token create --name <data plane>-enrollment --role enrollment --team '*' --expires-in 30d
+   ```
+
+2. Put it in the Secret, under the key `token`. Read it from a file, so
+   it is not in your shell history:
+
+   ```bash
+   kubectl -n <namespace> create secret generic <enrollmentSecret> --from-file=token=<file> --dry-run=client -o yaml | kubectl apply -f -
+   ```
+
+3. The operator reads the Secret on its next pass. Check that the
+   AerolCluster's `OrchestratorReachable` condition is `True`, with
+   reason `Answered` (`kubectl -n <namespace> describe aerolcluster <name>`).
+   Reason `NoEnrollmentCredential` means the Secret or its `token` key is
+   missing. Reason `Unreachable` means the cell did not answer, or
+   refused the credential: its message says which.
+4. Revoke the old credential: `aerolvm token list` shows its ID, then
+   `aerolvm token revoke <tok_id>`.
+
+Not built yet: a one-time enrollment token that Aerol's enrollment
+service trades for the operator's credential (plans/managed-sandbox-plane.md
+Phase 5 item 3). Until then, use the steps above.
+
+## The enrollment credential leaked
+
+A leaked enrollment credential lets its holder take the customer's
+gateways and workers out of service (cordon, evacuate, mark as gone,
+delete) and make worker and ingress join tokens. It cannot read a
+sandbox or a secret, make an API token, or reach another customer's
+cell.
+
+1. Revoke it now, before anything else: `aerolvm token revoke <tok_id>`
+   (`aerolvm token list` shows the ID). Until step 2 is done, new pods
+   cannot join; running nodes keep working.
+2. Re-enroll with a new credential, as in
+   [Re-enroll a data plane](#re-enroll-a-data-plane), steps 1 to 3.
+3. Find what it did. `aerolvm access review --since <when it may have
+   leaked> --export-dir <dir>` (or `--export s3://<bucket>[/<prefix>]`)
+   lists the token's calls. Then check:
+   - `aerolvm get jointokens`: revoke each join token it made with
+     `aerolvm delete jointoken <id>`;
+   - `aerolvm get nodes`: delete each node that is not one of yours with
+     `aerolvm delete node <id> --force`, which also denies it;
+   - nodes it cordoned: `aerolvm uncordon <id>`.
+4. Find how it leaked (who could read the Secret, and where it was
+   copied) and close that path.
+
 ## Refused tickets
 
 Every refusal counts in `aerolvm_auth_failures_total{key="fleet_ticket"}`,

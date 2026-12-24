@@ -583,6 +583,43 @@ certificates expire. New nodes cannot join.
 
 - Fix the issuer or its approval policy. The operator retries by itself.
 
+## AerolVMClusterCAExpiring
+
+*Cluster mode.*
+
+**What it means.** A pod trusts a CA certificate that expires within 30
+days. It is the soonest-expiring certificate in the node's `ca.crt`. That
+is the cluster's own CA (for a remote install, the control cell's), or
+your issuer's CA in external-CA mode. Once it expires, nodes refuse each
+other's certificates: links, joins and Raft fail. The CA AerolVM makes
+itself lasts 10 years, so this alert is almost always about a CA someone
+else issued.
+
+**Check.**
+
+- The alert says how long is left. A negative time has expired.
+- In external-CA mode, read the bundle a node got from your issuer, and
+  print each certificate's end date and name (the date comes first):
+
+  ```bash
+  kubectl -n <namespace> get secret <node>-cert -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
+  openssl storeutl -noout -text -certs ca.crt | grep -E 'Not After|Subject:'
+  ```
+
+- Is it the root or an intermediate CA? Only its owner can renew it: your
+  PKI team for your issuer, Aerol for a managed cell.
+
+**Fix.**
+
+- Replacing the cluster's CA on running nodes is not built yet. Until
+  then:
+  1. Tell the CA's owner now, with the date. Thirty days is the time to
+     plan, not to wait.
+  2. Do not edit `ca.crt` on running nodes, and do not point
+     `cluster.externalCA.issuerRef` at an issuer with another CA. Each node
+     reads `ca.crt` only when it starts. The first certificate in it also
+     names the cluster (`cluster_id` in join answers).
+
 ## AerolVMRolloutFailed
 
 **What it means.** An AerolVM upgrade stopped at its first failed node. It
@@ -1152,6 +1189,21 @@ gateways. Either way, this alert is about a pod that stays broken.
 - If every gateway loses its link, this alert stops and
   [AerolVMCellUnreachable](#aerolvmcellunreachable) fires instead.
 
+## SandboxdCellLinkDown
+
+The per-node version of the two alerts above, in
+`setup/prometheus/sandboxd-alerts.yml`, for a Prometheus that does not
+use the chart's rules. It fires on each gateway or worker whose link to
+its control cell (the `key` label) has been down for 5 minutes. A gateway
+counts the link as up while it holds a session to the cell and knows its
+leader; a worker, while the leader answered within `SB_READY_LEADER_GRACE`.
+When it fires on every node of the install, follow
+[AerolVMCellUnreachable](#aerolvmcellunreachable). When it fires on one
+gateway only, follow
+[AerolVMGatewayCellLinkDown](#aerolvmgatewaycelllinkdown). When it fires
+on workers only, their gateways are the place to look: a worker reaches
+the cell through them.
+
 ## SandboxdEdgeCertExpiring
 
 The per-instance version of
@@ -1230,6 +1282,22 @@ runbook: [Data ring copy refused](secrets-and-audit.md#data-ring-copy-refused).
 **Check.** Read the `DataRing` condition on the AerolCluster, then the
 pod's log for the line that names the file and the key.
 
+## SandboxdKeyRevoked
+
+**What it means.** Your key store says the key that wraps the data ring
+is gone: disabled, scheduled for deletion or deleted. The gateway or
+worker stopped its sealed work. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Key revoked](secrets-and-audit.md#key-revoked). A remote
+install's gateways and workers keep the data ring wrapped by your key
+store, so this is how they show a key you turned off. The control cell
+does not hold that ring and keeps working.
+
+**Check.** The alert's `instance` is the pod's address. Find the pod from
+it: `kubectl get pods -A -o wide | grep <address without the port>`.
+`GET /health` on it shows `"key_custody": "revoked"`. Then follow the
+runbook above.
+
 ## SandboxdClusterBrakeHeld
 
 **What it means.** The leader is holding the failover of nodes it may not
@@ -1268,9 +1336,158 @@ See [the runbook](cluster-brake.md#sandboxdclustergracebelowworkerlease).
 
 See [the runbook](cluster-brake.md#sandboxdclusterlinkserversmissing).
 
+## Data plane (BYOC) runbooks
+
+This part is for an install with `cluster.orchestrator.remote`: your
+gateways and workers here, and a control cell that runs somewhere else
+(for a managed cell, at Aerol). The **D12 Data Plane** dashboard
+(`setup/grafana/d12-data-plane.json`) shows the link to the cell, the
+certificates and the edge. Its brake row shows data only when your
+Prometheus also scrapes the cell's servers.
+
+**The alerts, one line each** (plans/managed-sandbox-plane.md Phase 7
+item 8):
+
+| Alert | What it says | Runbook |
+|---|---|---|
+| `AerolVMCellUnreachable` | No gateway has reached the control cell for 5 minutes. | [Entry](#aerolvmcellunreachable) |
+| `AerolVMGatewayCellLinkDown` | One gateway has not reached the cell for 5 minutes, while other gateways have. | [Entry](#aerolvmgatewaycelllinkdown) |
+| `SandboxdCellLinkDown` | One node's link to the cell has been down for 5 minutes (setup rules). | [Entry](#sandboxdcelllinkdown) |
+| `SandboxdClusterBrakeHeld` | The cell's leader holds the failover of nodes it cannot call dead. It fires where the cell's servers are scraped. | [Entry](#sandboxdclusterbrakeheld) |
+| `AerolVMClusterCAExpiring` | The CA the nodes trust expires within 30 days. | [Entry](#aerolvmclustercaexpiring) |
+| `SandboxdClusterCertExpiring` | The same, or a node's own certificate within 14 days (setup rules). | [secrets-and-audit.md](secrets-and-audit.md#alerts) |
+| `AerolVMEdgeCertExpiring` | The edge certificate expires within 14 days. | [Entry](#aerolvmedgecertexpiring) |
+| `AerolVMEdgeDNSNotOnEdge` | For 15 minutes, the domain has not pointed at the gateways. | [Entry](#aerolvmedgednsnotonedge) |
+| `SandboxdKeyRevoked` | Your key store revoked the key that wraps the data ring. | [Entry](#sandboxdkeyrevoked) |
+
+The other alerts the plan names wait on work still being built: see
+[Alerts still to come](#alerts-still-to-come).
+
+**What to do when:**
+
+| When | Runbook |
+|---|---|
+| The link to the cell is down | [AerolVMCellUnreachable](#aerolvmcellunreachable) |
+| The cell lost quorum (`recover-quorum`) | [lost-quorum-recovery.md](lost-quorum-recovery.md#a-remote-install-byoc) |
+| The cell was restored from a backup | [backup-restore.md](backup-restore.md#after-a-control-cell-restore-re-apply-revocations) |
+| A trial becomes paid | [Trial to paid](#trial-to-paid) |
+| A trial ends | [Trial end](#trial-end) |
+| The edge certificate hits the CA's limit | [The certificate limit](#the-certificate-limit) |
+| A zone is lost | [A lost zone on a remote install](#a-lost-zone-on-a-remote-install) |
+| The data plane needs a new enrollment credential | [byoc-fleet-tickets.md](byoc-fleet-tickets.md#re-enroll-a-data-plane) |
+| The enrollment credential leaked | [byoc-fleet-tickets.md](byoc-fleet-tickets.md#the-enrollment-credential-leaked) |
+| You turned off the KMS key | [SandboxdKeyRevoked](#sandboxdkeyrevoked) |
+
+### Trial to paid
+
+The plan runs a trial's control cell as one pod in a Kubernetes cluster
+kept for trials. When the trial becomes paid, Aerol moves the cell to a
+paid cluster and grows it to 3 pods. The data plane changes nothing; new
+sandboxes get `503` for those minutes, and running ones keep running.
+
+Not built yet: the one-pod trial cell, the cell-wide pause of new
+sandboxes, and the move by backup and restore
+(plans/managed-sandbox-plane.md Phase 6 item 6, Phase 5 items 2 and 5).
+Until then, there is nothing to move:
+
+- A control-only cell runs 3 or 5 servers from the start. The operator
+  refuses any other `servers.count`. So a trial cell is already at its
+  paid size, and a trial that becomes paid keeps its cell where it is.
+- A cell cannot be moved to another Kubernetes cluster today: a backup
+  restores only on the node it came from
+  ([backup docs](../../docs/src/content/docs/cluster/backup.mdx)).
+- On the data plane, nothing changes: no new values, no new enrollment
+  credential.
+
+### Trial end
+
+The plan: when a trial ends, the cell refuses new sandboxes with a named
+"trial ended" error, running ones keep running for a wait of some days,
+and then a script removes the cell and everything it used.
+
+Not built yet: that pause, its error, and the clean-up script
+(plans/managed-sandbox-plane.md Phase 5 item 5, Phase 6 item 6). Until
+then, a trial ends when its data plane is removed, on the customer's
+side:
+
+1. Tell the trial's users first. Every sandbox on the data plane ends.
+2. Revoke the data plane's enrollment credential on the cell:
+   `aerolvm token revoke <tok_id>` (`aerolvm token list` shows the ID).
+3. Uninstall the data plane as in the **Uninstall** section of
+   [the production guide](../../docs/src/content/docs/kubernetes/production.mdx).
+   Helm keeps the worker namespace, where the sandboxes run, on purpose;
+   that guide says how to remove it.
+4. The cell then sees every gateway and worker as gone, and its brake may
+   hold them. That is expected: Aerol deletes the cell next.
+
+### The certificate limit
+
+Each data plane has one edge certificate, for its domain and the wildcard
+under it: the cert-manager Certificate `<release>-edge` in the release
+namespace. With the chart's acme-dns issuer it comes from Let's Encrypt
+unless you set another ACME server. A public CA issues only so many
+certificates for one domain each week. At the limit, the certificate does
+not renew:
+
+- `kubectl -n <namespace> describe certificate <release>-edge` and
+  `kubectl -n <namespace> get certificaterequests`: the ACME error names
+  the limit.
+- [AerolVMEdgeCertExpiring](#aerolvmedgecertexpiring) fires 14 days
+  before the old certificate ends.
+
+What to do:
+
+- Do not delete the certificate's Secret, or reinstall, to try again: each
+  new certificate counts against the limit.
+- Wait for the limit to clear, or add a second ACME CA as the issuer
+  (`edge.acmeDNS.server` and `edge.acmeDNS.externalAccountBinding`).
+- Not built yet: counting new certificates each week, holding sign-ups
+  near the limit, and a domain used only for data-plane names
+  (plans/managed-sandbox-plane.md ER15). Until then, use the steps above.
+
+### A lost zone on a remote install
+
+The "A whole zone" row in [When things break](#when-things-break) is for
+an install with its own servers. A remote install has none here: the
+cell's servers are elsewhere. When one zone of this install is lost:
+
+- Gateways in the other zones carry on, and the load balancer drops the
+  lost ones. The operator keeps trying to run a gateway in each zone of
+  `cluster.zones`.
+- The operator starts workers in the other zones: a floor in each zone
+  (the pool's `minWorkers` shared over the zones), then more while a
+  zone has less free room than the pool's `headroomPercent` plus
+  `zoneLossReservePercent`. The free room comes from the members list,
+  which the cell sends, so while the link is down as well, only the
+  floor is added.
+- The lost zone's AerolNodes go `Suspect`, then `Dead`. When a machine's
+  Kubernetes Node object is deleted, the operator tells the cell that
+  machine is gone. Sandboxes with `failover.policy=recreate` are rebuilt
+  in the other zones.
+- The cell's brake may hold the lost workers: their zone's gateways no
+  longer report them, so the leader cannot prove they died
+  ([SandboxdClusterBrakeHeld](#sandboxdclusterbrakeheld)). Run
+  `aerolvm brake`. If the zone is gone for good, follow
+  [cluster-brake.md](cluster-brake.md#sandboxdclusterbrakeheld): delete
+  each gone node with `aerolvm delete node <id> --force`, or release the
+  brake with a reason. On a remote cell, the customer's admin or an Aerol
+  ticket may release it
+  ([who may call what](byoc-fleet-tickets.md#who-may-call-what-on-a-remote-cell)).
+- Watch [AerolVMHeadroomLow](#aerolvmheadroomlow).
+
 ## Alerts still to come
 
 The plan lists these alerts too. They wait on a metric or on a later phase:
+
+- **Cut-off mode on, and a cut-off budget under 20 %** (BYOC Phase 3
+  item 6, cut-off creates): not built yet.
+- **The action-log outbox near its cap** (BYOC Phase 4g): not built yet.
+- **Any token or sign-in signature refusal** (BYOC Phases 4b and 4i): not
+  built yet.
+- **A version pin within 14 days of its end** (BYOC Phase 7 item 1): not
+  built yet.
+- **The link's round trip** (issue #2050): no metric yet. The link panels
+  on the D12 dashboard show redials and "not leader" answers.
 
 - **Raft leader changes above normal.** sandboxd has no leader-change
   counter yet. Until then, [AerolVMNodeLost](#aerolvmnodelost) and the Raft
