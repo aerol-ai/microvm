@@ -9,11 +9,13 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// TestFleetTicketAlertRules lints the fleet-ticket group: the server clock
-// alert exists and is complete, fires above 5 s either way (the ticket
-// fence holds to 10 s), reads node_exporter's offset, and its runbook_url
-// lands on a heading of setup/runbooks/byoc-fleet-tickets.md that the
-// clock paragraph links to.
+// TestFleetTicketAlertRules lints the fleet-ticket group: the two skew
+// alerts exist and are complete, and fire above 5 s either way (the ticket
+// fence holds to 10 s), on sandboxd's clock and on node_exporter's, each
+// against the scrape's timestamp; the not-synced alert catches a host
+// that stopped syncing before it drifts that far. Each runbook_url lands on
+// a heading of setup/runbooks/byoc-fleet-tickets.md that the clock
+// paragraph links to.
 func TestFleetTicketAlertRules(t *testing.T) {
 	root := repoRoot(t)
 	raw, err := os.ReadFile(filepath.Join(root, "setup", "prometheus", "sandboxd-alerts.yml"))
@@ -35,12 +37,22 @@ func TestFleetTicketAlertRules(t *testing.T) {
 		}
 	}
 	const runbookURL = "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md#"
+	// The clock paragraph under the replay fence is where a reader learns
+	// the fence needs good clocks, so it links to every clock alert's
+	// section; a link from another section does not count.
+	_, replays, _ := strings.Cut(string(runbook), "\n## Replays and the leader\n")
+	replays, _, _ = strings.Cut(replays, "\n## ")
 
 	want := map[string]struct {
 		severity string
 		expr     string
 	}{
-		"SandboxdServerClockOffset": {"warning", "abs(node_timex_offset_seconds) > 5"},
+		// sandboxd's own clock, so an install with no node_exporter has it.
+		"SandboxdClockSkew": {"warning", "abs(aerolvm_time_seconds - timestamp(aerolvm_time_seconds)) > 5"},
+		// Never node_timex_offset_seconds: Linux holds it within 0.5 s.
+		"SandboxdServerClockOffset": {"warning", "abs(node_time_seconds - timestamp(node_time_seconds)) > 5"},
+		// A host that stopped syncing, before it drifts 5 s.
+		"SandboxdServerClockNotSynced": {"warning", "min_over_time(node_timex_sync_status[5m]) == 0 and node_timex_maxerror_seconds >= 16"},
 	}
 	seen := map[string]bool{}
 	for _, g := range rules.Groups {
@@ -61,8 +73,8 @@ func TestFleetTicketAlertRules(t *testing.T) {
 			if !ok || !anchors[anchor] {
 				t.Errorf("%s: runbook_url %q is not a heading of byoc-fleet-tickets.md", r.Alert, r.Annotations["runbook_url"])
 			}
-			if !strings.Contains(string(runbook), "(#"+anchor+")") {
-				t.Errorf("%s: the runbook never links to its own section #%s", r.Alert, anchor)
+			if !strings.Contains(replays, "(#"+anchor+")") {
+				t.Errorf("%s: the replay fence's clock paragraph does not link to its section #%s", r.Alert, anchor)
 			}
 		}
 	}
@@ -70,5 +82,20 @@ func TestFleetTicketAlertRules(t *testing.T) {
 		if !seen[name] {
 			t.Errorf("no %s rule", name)
 		}
+	}
+}
+
+// TestFleetTicketClockAlertsFire runs promtool's unit tests for the clock
+// alerts (testdata/sandboxd-fleet-ticket-clock.test.yaml): a clock 7 s
+// ahead or behind the scrape fires each skew alert and 4 s does not, and a
+// host that stopped syncing fires the not-synced alert before it drifts. It needs
+// promtool on PATH (or PROMTOOL), and skips without it unless
+// AEROLVM_CHART_TOOLS=require.
+func TestFleetTicketClockAlertsFire(t *testing.T) {
+	root := repoRoot(t)
+	promtool := chartTool(t, "PROMTOOL", "promtool")
+	tests := filepath.Join(root, "setup", "prometheus", "testdata", "sandboxd-fleet-ticket-clock.test.yaml")
+	if _, err := runTool(t, root, promtool, "test", "rules", tests); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -105,14 +105,18 @@ type identityState struct {
 	// refreshMu single-flights its refresh.
 	signer    atomic.Pointer[identitySigner]
 	refreshMu sync.Mutex
-	// inflight holds the sandboxes a push is running for, so the first push,
-	// a start's push and the refresher never deliver twice at once.
-	inflight sync.Map
+	// pushes holds the sandboxes a push is running for, so the first push,
+	// a start's push and the refresher never deliver twice at once, and a
+	// push asked for while one runs is not lost (identity_push.go).
+	pushes identityPushes
 	// Seams; nil in production.
 	backend identityBackend
 	now     func() time.Time
 	rand    io.Reader
 	deliver func(ctx context.Context, sb *models.Sandbox, token string) error
+	// afterPush runs when a push has ended, before its run checks for a
+	// push asked for meanwhile and lets go of the sandbox.
+	afterPush func(id string)
 	// confidentialCall stands in for a confidential agent's attested
 	// token routes (confidential_refresh.go).
 	confidentialCall func(ctx context.Context, sb *models.Sandbox, path string, body, out any) error

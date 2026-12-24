@@ -138,9 +138,14 @@ are far under a second apart; 10 seconds also covers a server that
 lost its time source for a while, or that boots with its clock a few
 seconds off. Keep NTP on, and after a server's clock has been far off
 (more than 10 seconds), treat tickets taken around an election as
-possibly run twice: read the cell's state. The `SandboxdServerClockOffset`
-alert tells you when a server's clock is more than 5 seconds off; see
+possibly run twice: read the cell's state. The `SandboxdClockSkew` alert
+tells you when a server's clock is more than 5 seconds off; see
+[Clock skew](#clock-skew-sandboxdclockskew). `SandboxdServerClockOffset`
+is the same check on node_exporter's clock; see
 [Server clock far off](#server-clock-far-off-sandboxdserverclockoffset).
+A server that stopped syncing drifts slowly, so
+`SandboxdServerClockNotSynced` tells you sooner; see
+[Server clock not synced](#server-clock-not-synced-sandboxdserverclocknotsynced).
 
 Why a second run matters: running a ticket call twice is not harmless.
 The routes come in pairs that undo each other. An old uncordon copy, run
@@ -162,21 +167,61 @@ table of short-lived ids with its own expiry sweep; and a new Raft command
 is a change that every server's log replay must understand forever. The
 fence needs no new state, and elections are rare.
 
-## Server clock far off (SandboxdServerClockOffset)
+## Clock skew (SandboxdClockSkew)
 
-The alert reads node_exporter's `node_timex_offset_seconds`, so run
-node_exporter on the cell's servers (its timex collector is on by
-default). It fires when a host's clock has been more than 5 seconds off
-for 2 minutes. 5 seconds leaves time to fix the clock before the 10
-second limit above.
+The alert compares a host's clock with the Prometheus server's.
+sandboxd reports its host's time when Prometheus scrapes it
+(`aerolvm_time_seconds`), and the alert takes off the time of the
+scrape. It fires when the two have been more than 5 seconds apart for
+2 minutes. 5 seconds leaves time to fix the clock before the 10 second
+limit above. Every install that scrapes sandboxd has this alert; no
+node_exporter is needed. The Prometheus host must keep good time too:
+if every host fires at once, the Prometheus host's clock is the one
+that is off.
 
 1. Fix the time source on that host. Check that NTP (chrony or
-   systemd-timesyncd) runs and reaches its servers. Wait until the
-   offset is back under a second.
-2. If the offset passed 10 seconds while that host was a server, read
+   systemd-timesyncd) runs and reaches its servers: `chronyc tracking`
+   shows how far off the clock is ("System time"). Wait until the skew
+   is back under a second.
+2. If the skew passed 10 seconds while that host was a server, read
    the cell's state for every ticket call taken around a leader election
    in that time (see [Replays and the leader](#replays-and-the-leader)).
    One of them may have run twice.
+
+## Server clock far off (SandboxdServerClockOffset)
+
+The same check as [Clock skew](#clock-skew-sandboxdclockskew), on
+node_exporter's clock (`node_time_seconds`), for hosts that run
+node_exporter. On such a host both alerts fire together; follow the
+steps there. It does not read `node_timex_offset_seconds`: the Linux
+kernel keeps that within half a second, and chrony leaves it at 0, so it
+never shows a clock that is 7 seconds off.
+
+## Server clock not synced (SandboxdServerClockNotSynced)
+
+A host that stops syncing drifts slowly, so the skew alerts above fire
+only once it is 5 seconds off. This alert says sooner that the sync
+stopped. It fires when the kernel's error bound
+(`node_timex_maxerror_seconds`) has reached its 16 second cap and the
+kernel has said "not synced" at least once in the last 5 minutes, for 10
+minutes in a row. The bound grows by half a millisecond each second
+while the host is not synced, so it reaches the cap about 9 hours after
+the last sync: the sync stopped long before the alert. The 5 minutes
+keep a host that syncs and drops again from restarting the 10, and keep
+the alert up for 5 minutes after the host syncs again. That is the
+node-mixin's `NodeClockNotSynchronising` check.
+
+1. Fix the time source on that host, as for
+   [Clock skew](#clock-skew-sandboxdclockskew). Check that NTP (chrony
+   or systemd-timesyncd) runs, reaches its servers, and is allowed to
+   set the kernel clock.
+2. Find how far the clock drifted while it was not synced: `chronyc
+   tracking` on the host, the time daemon's log (the step it made when
+   it synced again), or the host's skew in Prometheus
+   (`aerolvm_time_seconds - timestamp(aerolvm_time_seconds)`). If it
+   passed 10 seconds while that host was a server, read the cell's state
+   for every ticket call taken around a leader election in that time
+   (see [Replays and the leader](#replays-and-the-leader)).
 
 ## Audit
 
