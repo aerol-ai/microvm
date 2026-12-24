@@ -323,6 +323,45 @@ condition turns `True` and later upgrades move the servers only. A
 leader from a release before v0.7.7 has no route for the read, so there
 the condition says `ClusterVersionUnread`; the way out is the same.
 
+## Operator too old
+
+Alert `SandboxdRolloutOperatorTooOld`. A rollout moves only `sandboxd`.
+The customer's operator, its CRDs and the pods it builds move only when
+the customer upgrades the AerolVM chart (`helm upgrade`, or an update of
+the EKS stack). An operator that is too old can build pods that a new
+`sandboxd` no longer fits.
+
+So the customer's operator reports its own release to the cell. The
+rollout read shows it as `operator_version`, and the operator reports
+again whenever that is not its own. From cluster version 37 (a number
+that may still change before release), the leader refuses a new rollout
+with `operator_skew` (409) when:
+
+- the target is more than one minor release past the operator's release
+  (a newer major release counts as too far), or
+- the cell has an enrollment credential (a customer-run data plane), and
+  the operator never reported, or reported a build that is not a
+  release.
+
+The leader checks a data-plane rollout and a rollout of every node. It
+never refuses a servers-only rollout for this: Aerol can always move its
+own servers. It does not check a target that is not a release tag (a dev
+build). There is no flag that skips the check.
+
+The refusal names the command. The customer runs it in their cluster:
+
+```bash title="Customer's machine"
+helm upgrade aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm --version <target> \
+  --namespace aerolvm-system --reuse-values
+```
+
+`<target>` is the rollout's release without the `v`, for example `0.9.0`.
+On the EKS stack, update the stack with that AerolVM version instead. The
+new operator reports its release by itself. Then start the rollout again.
+The metric `aerolvm_rollout_operator_skew_refusals_total` counts the
+refusals: key `skew` for an operator that is too old, key `unknown` for
+one that never reported.
+
 ## Finalize and rollback in short
 
 - `aerolvm upgrade finalize` commits the new active cluster version
