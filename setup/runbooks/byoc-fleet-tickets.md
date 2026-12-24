@@ -41,7 +41,8 @@ cell.
 |---|---|
 | Node care: drain, cordon, uncordon, evacuate, upgrade-prepare | A ticket, or the customer's admin |
 | Rollouts (`POST /v1/cluster/upgrade` and its stop, resume, finalize, rollback), release file uploads, leader transfer | A ticket, the cell's PAT (break-glass), a server of the cell, or the cell's Kubernetes operator token. The customer's people and tokens get `403` (`aerol_only`). |
-| Every other admin route: node and placement deletes, join tokens, API tokens, the deny list, signing start and end, single-node upgrades | The customer's admin only. A ticket gets `403` (`wrong_route`). |
+| Join tokens (`POST /v1/cluster/join-tokens`) | A server join token: a ticket for `cluster.server-join-token`, the cell's PAT, a server of the cell, or the cell's Kubernetes operator token; everyone else gets `403` (`byoc-route-wall.md`). A worker or ingress join token: the customer's admin or the enrollment credential. A ticket that asks for one gets `403` ("a fleet ticket makes a server join token only"). |
+| Every other admin route: node and placement deletes, join token revokes, API tokens, the deny list, signing start and end, single-node upgrades | The customer's admin only. A ticket gets `403` (`wrong_route`). |
 
 The Kubernetes operator token is a per-cell credential in Aerol's own
 cluster: only the PAT or the operator can make one, it works only on
