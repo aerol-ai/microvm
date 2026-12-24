@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"expvar"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/store"
 	"golang.org/x/sync/singleflight"
 )
@@ -268,7 +270,20 @@ func (s *Service) resolveAuditBinding(ctx context.Context, sandboxID string) (au
 		if c == nil {
 			return auditOwnershipLease{}, errAuditIngestBindingStale
 		}
-		p, ok := c.PlacementOf(sandboxID)
+		// A failed read is not an answer (#2054). An agent's PlacementOf
+		// answers a timeout, a 5xx or a connection error with "not found",
+		// which leased "not owned" here and dropped every record for the
+		// lease's life: the ingest said 401, and a worker never retries a
+		// 4xx. As an error it becomes a 503, and the worker spills the
+		// record for the drain instead.
+		//
+		// WithoutCancel: other records join this read's single flight, so
+		// the first sender hanging up must not fail them all. The read keeps
+		// its own timeout, as PlacementOf always had.
+		p, ok, err := cluster.LookupPlacement(context.WithoutCancel(ctx), c, sandboxID)
+		if err != nil {
+			return auditOwnershipLease{}, fmt.Errorf("egress audit binding: placement read: %w", err)
+		}
 		// An orphan has no active owner and therefore no legitimate worker. Do
 		// not let a capability retained by the dead owner's process continue to
 		// append after Raft has fenced that owner.

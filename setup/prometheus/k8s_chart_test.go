@@ -76,6 +76,7 @@ var k8sAlerts = map[string]string{
 // TestChartCarriesSetupAlertsAsIs checks each copy against its source.
 var chartSetupAlerts = map[string]bool{
 	"SandboxdRootHelperRefusal":             true,
+	"SandboxdAuditEgressRecordsLost":        true,
 	"SandboxdDataRingRewrapNeeded":          true,
 	"SandboxdDataRingCopyRefused":           true,
 	"SandboxdClusterBrakeHeld":              true,
