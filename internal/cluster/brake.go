@@ -64,7 +64,7 @@ const (
 
 	// brakeFSMOpsVersion is the build that applies opSetBrake and
 	// opReleaseBrake.
-	brakeFSMOpsVersion = 30
+	brakeFSMOpsVersion = 31
 
 	// brakeClearAfter is how long the leader's own view must stay under
 	// the share, with nothing unheard, before it frees a held brake. A new

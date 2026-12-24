@@ -467,13 +467,12 @@ func TestBrakeHoldsInMemoryOnAnOlderCluster(t *testing.T) {
 // TestBrakeOpsNeedTheirVersion: a cell whose active version is below
 // brakeFSMOpsVersion never commits a brake op, whatever the brake decides:
 // the hold stays in the leader's memory and a release is refused. Each
-// version below the brake's is tried, the one just below it included, so
-// should another feature take a version first and the brake ops move up
-// (the E40 enrollment scope, #1965, gates on 30 too), a cell at that
-// version still never applies one.
+// version below the brake's is tried, the one just below it included: the
+// E40 enrollment scope (#1965) took 30 first, so the brake ops are at 31
+// and a cell at 30 never applies one.
 func TestBrakeOpsNeedTheirVersion(t *testing.T) {
-	if brakeFSMOpsVersion > fsmOpsVersion || brakeFSMOpsVersion < 30 {
-		t.Fatalf("brakeFSMOpsVersion %d outside 30..fsmOpsVersion %d", brakeFSMOpsVersion, fsmOpsVersion)
+	if brakeFSMOpsVersion > fsmOpsVersion || brakeFSMOpsVersion <= enrollmentTokenFSMOpsVersion {
+		t.Fatalf("brakeFSMOpsVersion %d outside %d..fsmOpsVersion %d", brakeFSMOpsVersion, enrollmentTokenFSMOpsVersion+1, fsmOpsVersion)
 	}
 	b := newBrakeCell(t, 0, true, nil)
 	b.place("sb-1", "w-1") // no gateway ever named w-1: unheard, so held
