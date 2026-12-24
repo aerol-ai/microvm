@@ -105,10 +105,10 @@ The orchestrator makes an enrollment token only once every server runs this rele
 An orchestrator node that takes links from gateways (`SB_CLUSTER_LINK_LISTEN`) is stricter about server join tokens, because a server join token makes a machine one of the orchestrator's servers:
 
 - It refuses one to every call that comes in over a link, whatever token it carries, the admin token included.
-- A call made on the orchestrator itself gets one only with the admin token, a server's certificate, or the Kubernetes operator's own API token (its name starts with `aerolvm-operator-`). Only the admin token or the operator's own token can make a token with that name.
+- A call made on the orchestrator itself gets one only with the admin token, a server's certificate, the Kubernetes operator's own API token (its name starts with `aerolvm-operator-`), or one of [Aerol's fleet tickets](#aerols-fleet-tickets-managed-cells) for that exact call. Only the admin token or the operator's own token can make a token with that name. A ticket makes a server join token only, never a worker or ingress one.
 - Every other caller gets `403`: a sign-in (SSO or another identity provider), a Kubernetes user, a managed provider's caller, and every other API token, an admin token for team `*` included. Any admin can make an admin token for team `*`, so such a token proves nothing.
 
-Even so, do not give a customer an admin role on such an orchestrator, by token or by sign-in: an admin can still call the other admin routes, such as starting an upgrade. Give each customer tokens for their own team. The enrollment credential is the one team `*` token a customer's cluster holds, and its role lets it do only what the list above says.
+Even so, do not give a customer an admin role on such an orchestrator, by token or by sign-in: an admin can still call the other admin routes, such as deleting a node. Give each customer tokens for their own team. The enrollment credential is the one team `*` token a customer's cluster holds, and its role lets it do only what the list above says.
 
 A node that takes no links does not change: any fleet admin can make a server join token there.
 
@@ -175,6 +175,31 @@ The first line it prints is the new token. Save it in your password manager. The
 6. On every node, remove `SB_PAT_TOKEN_PREVIOUS`, and the old fingerprint. Restart them one at a time again. The old token stops working.
 
 The [identity and access runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/identity-and-access.md#rotatepat) has the same steps, for operators.
+
+## Aerol's fleet tickets (managed cells)
+
+This applies only when Aerol runs your cluster's servers for you (a managed cell: servers with `SB_CLUSTER_LINK_LISTEN`). Everywhere else nothing here is on.
+
+Aerol's fleet manager keeps no standing token for your cell. Each call it makes carries a **fleet ticket**:
+
+- It is signed by the AWS region's key, which never leaves AWS KMS.
+- It names your cell, one action (such as `node.drain`), and the exact call: its method, its path and query, and a hash of its body.
+- It lives five minutes at most.
+- The cell takes it once: every ticket call goes to the cell's leader, which refuses a copy sent again. A new leader, or a restarted one, takes only tickets signed about a minute after it took over, so an old ticket can't run again after an election.
+
+So a ticket that leaks is good only for the one call it names, on your cell, before it expires, and only if that call has not run yet.
+
+A ticket works only for node care and for the servers Aerol runs:
+
+| Who | What they may do on a managed cell |
+|---|---|
+| **Aerol, with a ticket** | Drain, cordon, uncordon and evacuate a node, and get a node ready for a new version. Run upgrades: start, stop, resume, finish, roll back, and send release files. Move the leader. Make a server join token, for a new server. |
+| **Your admin** | Drain, cordon, uncordon and evacuate a node, and get a node ready for a new version. Delete nodes and sandbox placements, manage tokens, make worker and ingress join tokens, and keep the list of removed nodes. A ticket never opens these. |
+| **Only Aerol** | Upgrades and moving the leader change the servers Aerol runs. On a managed cell your tokens are refused there with `403`. The cell's admin token, kept for emergencies, still works. |
+
+Each ticket call writes one record to the cell's audit log. It names the ticket, the person at Aerol, the action, the reason, and the node or file it was for. These records are written even with `SB_AUDIT_API_RECORDS=off`: that setting turns off records of your own calls, not of what Aerol does on your cell. A refused ticket is counted in `aerolvm_auth_failures_total{key="fleet_ticket"}`, with the reason as `key2`.
+
+The cell's settings are `SB_FLEET_CELL_ID` (the cell's name) and `SB_FLEET_TICKET_KEY` (the region's public key). `SB_FLEET_TICKET_KEY_NEXT` holds the next key while the region's key changes, so the change needs no outage. With no key set, the cell takes no ticket. The [fleet tickets runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md) has the steps for operators.
 
 ## After a leak
 

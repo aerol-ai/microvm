@@ -87,3 +87,39 @@ func TestCommandRows(t *testing.T) {
 		}
 	}
 }
+
+// The ticket columns: the action a ticket must name, the rows that are
+// Aerol's on a remote cell, and the one row whose path holds its body's
+// hash. The full lists are pinned in pkg/api's route test.
+func TestTicketRows(t *testing.T) {
+	for _, tc := range []struct {
+		pattern    string
+		ticket     string
+		aerol      bool
+		bodyInPath bool
+	}{
+		{"POST /v1/cluster/nodes/{id}/drain", "node.drain", false, false},
+		{"POST /v1/cluster/nodes/{id}/upgrade-prepare", "node.upgrade-prepare", false, false},
+		{"POST /v1/cluster/upgrade", "rollout.start", true, false},
+		{"POST /v1/cluster/leader/transfer", "cluster.leader-transfer", true, false},
+		// A server join token: the customer's admin keeps worker and gateway
+		// tokens, so the row is not Aerol's (the handler limits a ticket).
+		{"POST /v1/cluster/join-tokens", ServerJoinTokenAction, false, false},
+		{"PUT /v1/cluster/upgrade/files/{sha256}", "rollout.upload-file", true, true},
+		// The customer's admin's alone: no ticket, and nothing Aerol's.
+		{"DELETE /v1/cluster/nodes/{id}", "", false, false},
+		{"DELETE /v1/cluster/members/{id}", "", false, false},
+		{"DELETE /v1/cluster/join-tokens/{id}", "", false, false},
+		{"POST /v1/cluster/upgrade/signing/start", "", false, false},
+		{"POST /v1/node/upgrade", "", false, false},
+	} {
+		row, ok := Lookup(API, tc.pattern)
+		if !ok || row.Ticket != tc.ticket || row.AerolOnRemoteCell != tc.aerol || row.BodyInPath != tc.bodyInPath ||
+			row.Allows(FleetTicket) != (tc.ticket != "") || !row.Allows(Customer) || !row.ActionLog {
+			t.Errorf("%s = %+v, %v; want ticket %q, Aerol's %v, body in path %v", tc.pattern, row, ok, tc.ticket, tc.aerol, tc.bodyInPath)
+		}
+	}
+	if r := bodyInPath(aerol("x")); r != (Row{Callers: Customer | FleetTicket, ActionLog: true, Ticket: "x", AerolOnRemoteCell: true, BodyInPath: true}) {
+		t.Fatalf("bodyInPath(aerol) = %+v", r)
+	}
+}

@@ -469,17 +469,18 @@ func TestEnrollmentScopeTable(t *testing.T) {
 }
 
 // joinScopeCluster is the cell's server with join tokens: it records the
-// roles it was asked for. links says whether it takes links from gateways.
+// roles it was asked for, and who for. links says whether it takes links
+// from gateways.
 type joinScopeCluster struct {
 	*enrollmentScopeCluster
-	asked []string
-	links bool
+	asked, by []string
+	links     bool
 }
 
 func (c *joinScopeCluster) ServesLink() bool { return c.links }
 
 func (c *joinScopeCluster) CreateJoinToken(_ context.Context, req cluster.JoinTokenCreateRequest) (cluster.JoinTokenCreated, error) {
-	c.asked = append(c.asked, req.Role)
+	c.asked, c.by = append(c.asked, req.Role), append(c.by, req.CreatedBy)
 	return cluster.JoinTokenCreated{}, nil
 }
 

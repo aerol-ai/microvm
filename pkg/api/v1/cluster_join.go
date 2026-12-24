@@ -29,8 +29,9 @@ import (
 // A server token and adopt also refuse a caller whose mTLS cert names a
 // node that is not a server (refuseNonServerNode). A server token also
 // refuses the enrollment credential and any call that came over the link,
-// and on a node that takes links every caller but a fleet credential
-// (refuseServerJoinTokenCaller, enrollment.go).
+// and on a node that takes links every caller but a fleet credential or a
+// fleet ticket (refuseServerJoinTokenCaller, enrollment.go). A fleet
+// ticket gets a server token and no other (refuseTicketJoinTokenRole).
 //	POST   /v1/cluster/internal/join/write    peer, Raft servers only: a follower's write to the leader
 //	POST   /v1/cluster/internal/renew-cert    peer: renew this caller's cert (admitted key)
 //	POST   /v1/cluster/internal/ca-key        peer, servers only: the CA key for adopt
@@ -141,6 +142,9 @@ func (h *handlers) clusterCreateJoinToken(w http.ResponseWriter, r *http.Request
 	var req cluster.JoinTokenCreateRequest
 	if err := apihttp.DecodeJSON(w, r, &req); err != nil {
 		apihttp.WriteError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if h.refuseTicketJoinTokenRole(w, r, req.Role) {
 		return
 	}
 	if strings.EqualFold(strings.TrimSpace(req.Role), cluster.JoinRoleServer) &&
