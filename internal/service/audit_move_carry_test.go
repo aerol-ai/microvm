@@ -2487,6 +2487,29 @@ func TestHandoffPinsAfterASlowWitnessRecovers(t *testing.T) {
 				if got := time.Duration(svc.moveAuditPinHold.Load()); got < lo || got > hi {
 					t.Fatalf("after %s (%s): estimate %s, want %s to %s (from %s)", ship.name, shipTook, got, lo, hi, slow)
 				}
+				// On a loaded machine that ship can itself be slow (in CI it
+				// took about 0.5 s for its two 20 ms calls), and the estimate
+				// is then its time, as it should be: high enough that some of
+				// a burst give up at once. That is not what this test is
+				// about, so ship again until the estimate is one a fast
+				// witness gives. A ship only lowers it (lowerPinHold): if
+				// that broke, this never ends and the deadline fails the test.
+				// Not before the second burst: a ship there would hide a pin
+				// hold that counts its wait behind the burst.
+				more := 0
+				for deadline := time.Now().Add(30 * time.Second); moveAuditPinQueueTooLong(int64(kind.n-1), time.Duration(svc.moveAuditPinHold.Load()), wait); more++ {
+					if time.Now().After(deadline) {
+						t.Fatalf("after 30 s of regular ships on a %s witness the estimate is still %s: %d moves would give up at once",
+							fastCall, time.Duration(svc.moveAuditPinHold.Load()), kind.n)
+					}
+					if err := svc.shipSecretAuditHead(ctx); err != nil || svc.witnessShipFailing.Load() {
+						t.Fatalf("a regular ship while waiting for the estimate: %v (latch %v)", err, svc.witnessShipFailing.Load())
+					}
+				}
+				if more > 0 {
+					t.Logf("the first ship took %s; the estimate came down to %s after %d more", shipTook.Round(time.Millisecond),
+						time.Duration(svc.moveAuditPinHold.Load()).Round(time.Millisecond), more)
+				}
 				// Each burst counts the moves that gave up at once on the
 				// estimate, not the moves that pinned: on a loaded machine
 				// (CI runs several test packages on one runner) a late pin may
