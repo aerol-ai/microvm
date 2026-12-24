@@ -950,6 +950,9 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		if err := svc.EnsureLayer4Ready(ctx); err != nil {
 			logger.Warn("failed to ensure caddy layer4 app at startup; will retry on first L4 exposure", "error", err)
 		}
+		// Puts back what boot installs in the edge when the edge restarts
+		// alone (#1967): the latch above stays set, and nothing else would.
+		svc.StartEdgeAudit(ctx)
 	}
 
 	// Ingress proxy routing (plans/ingress-proxy-routing.md §5): engage (or

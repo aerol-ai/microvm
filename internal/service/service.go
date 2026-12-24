@@ -464,8 +464,19 @@ type Service struct {
 	// best-effort (caddy may not be reachable yet on a cold start), so the
 	// expose path retries under l4Mu when the latch is still false. atomic
 	// load gives a lock-free fast path on the steady-state hot path.
-	l4Mu       sync.Mutex
-	l4Ready    atomic.Bool
+	l4Mu    sync.Mutex
+	l4Ready atomic.Bool
+
+	// edgeStatic is the static routes CommitIngressProxyRouting installed,
+	// nil before and after a rollback; AuditEdge puts them back when the
+	// edge loses them (edge_audit.go). edgeStaticMu orders the audit's
+	// writes against the rollback's removal.
+	edgeStaticMu sync.Mutex
+	edgeStatic   *edgeStaticRoutes
+	// edgeAuditFailing makes the audit log a failure once per run of
+	// failures, not every minute.
+	edgeAuditFailing atomic.Bool
+
 	snapshotMu sync.Mutex
 	l4WakeMu   sync.Mutex
 	l4WakeTCP  net.Listener

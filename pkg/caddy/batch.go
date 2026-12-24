@@ -154,12 +154,28 @@ type configEmulator struct {
 	mu   sync.Mutex
 	root any
 	orig any
+	// caddyGets answers GET of a /config/ path exactly as Caddy does; see
+	// NewCaddyConfigEmulator.
+	caddyGets bool
 }
 
 // NewConfigEmulator returns the in-memory admin API that Batch uses. It is
 // exported for tests elsewhere that need a Caddy whose whole config they can
 // read back.
 func NewConfigEmulator(root any) http.RoundTripper { return newConfigEmulator(root) }
+
+// NewCaddyConfigEmulator is NewConfigEmulator, but a GET of a /config/ path
+// answers as Caddy's admin API does, not with Batch's 404: a missing last key
+// is 200 null, and a path under a missing key is 400 (invalid traversal).
+// Tests of code that reads a Caddy which may have lost parts of its config
+// (the edge audit, issue #1967) use it: with the 404 the first audit passed
+// its tests and then, on a real Caddy, read the 400 as an error and never
+// repaired the edge.
+func NewCaddyConfigEmulator(root any) http.RoundTripper {
+	e := newConfigEmulator(root)
+	e.caddyGets = true
+	return e
+}
 
 func newConfigEmulator(root any) *configEmulator {
 	return &configEmulator{root: root, orig: deepCopy(root)}
@@ -211,6 +227,9 @@ func (e *configEmulator) apply(method, urlPath string, body any) (int, any) {
 		return http.StatusNotFound, errBody("unknown object ID or path %s", urlPath)
 	}
 	if method == http.MethodGet {
+		if e.caddyGets && strings.HasPrefix(urlPath, "/config") {
+			return caddyGet(e.root, segs)
+		}
 		v, found := lookup(e.root, segs)
 		if !found {
 			return http.StatusNotFound, errBody("path %s not found", urlPath)
@@ -355,6 +374,27 @@ func lookup(v any, segs []string) (any, bool) {
 		}
 	}
 	return v, true
+}
+
+// caddyGet walks segs as Caddy's admin API does for a GET (unsyncedConfigAccess):
+// the last key of an object is returned even when absent (null), and any
+// step into something that is not an object or array is 400.
+func caddyGet(v any, segs []string) (int, any) {
+	for i, s := range segs {
+		switch t := v.(type) {
+		case map[string]any:
+			v = t[s]
+		case []any:
+			idx, err := strconv.Atoi(s)
+			if err != nil || idx < 0 || idx >= len(t) {
+				return http.StatusBadRequest, errBody("invalid array index %q", s)
+			}
+			v = t[idx]
+		default:
+			return http.StatusBadRequest, errBody("invalid traversal path at: %s", strings.Join(segs[:i+1], "/"))
+		}
+	}
+	return http.StatusOK, v
 }
 
 // setAt replaces the value at segs, creating missing object keys.
