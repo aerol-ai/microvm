@@ -185,6 +185,12 @@ func TestRefreshStaticSandboxRouteFailures(t *testing.T) {
 // A Caddy that keeps dropping the connection is retried, then reported;
 // one that recovers is used; a caller that gives up is let go at once.
 func TestRefreshStaticSandboxRouteRetries(t *testing.T) {
+	// The defaults: a Caddy restarting under the upgrade gets 3 tries,
+	// half a second apart, before engage is refused. The cases below
+	// shorten the wait only.
+	if refreshAttempts != 3 || refreshRetryWait != 500*time.Millisecond {
+		t.Fatalf("refresh defaults = %d tries, %v apart; want 3, 500ms", refreshAttempts, refreshRetryWait)
+	}
 	defer func(n int, w time.Duration) { refreshAttempts, refreshRetryWait = n, w }(refreshAttempts, refreshRetryWait)
 	refreshAttempts, refreshRetryWait = 3, 10*time.Millisecond
 
