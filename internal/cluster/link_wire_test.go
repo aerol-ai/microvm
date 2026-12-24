@@ -434,6 +434,11 @@ func TestLinkRemoteCell(t *testing.T) {
 	}
 	orchSeen := make(chan string, 16)
 	orch.internalServer.SetExtraHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if placementFeedPath(r.URL.Path) {
+			// The gateway's own placement feed: not a call this test counts.
+			http.NotFound(w, r)
+			return
+		}
 		peer, _ := InternalPeerFromContext(r.Context())
 		select {
 		case orchSeen <- peer:

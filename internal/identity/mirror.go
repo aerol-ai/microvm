@@ -40,9 +40,27 @@ import (
 // and TokenAuthenticator refuses tokens with 503, except on metrics.read
 // routes (D16).
 //
-// Requests never trigger a sync: a lookup is always a map read. The first
-// sync starts with the daemon and retries in the same loop, so the request
-// path never calls the server tier, even before the first sync (L2, D21).
+// A request a caller sends straight to this node never triggers a sync: its
+// lookup is a map read. The first sync starts with the daemon and retries
+// in the same loop, so that path never calls the server tier, even before
+// the first sync (L2, D21).
+//
+// The one exception is a request a live cluster peer forwarded here (#2025).
+// The peer took the token from its own copy, so a miss here is this copy
+// running up to one poll behind the peer's, and the caller would get a 401
+// for a token that works. LookupAfterCatchUp polls once and looks again:
+//
+//	forwarded miss ─► join the catch-up poll in flight, or start one
+//	                  (at most one per CatchUpGap, single-flight per node)
+//	              ─► the same poll the loop runs (pollMu: one at a time,
+//	                 from the cursor, merged by the version rule)
+//	              ─► look again; still unknown ─► the same 401 as before
+//
+// A caller outside the cluster cannot start one: only the internal
+// listener's live, admitted peers forward, and they check the token first.
+// Whatever the peers send, at most one catch-up poll a second leaves this
+// node. The wait is bounded by CatchUpWait, after which the request is
+// answered from the copy as it is.
 
 // TokenChange is one token's latest state since a cursor.
 type TokenChange struct {
@@ -109,6 +127,24 @@ const (
 	DefaultResnapshotSpread = 30 * time.Second
 	defaultPageLimit        = 2000
 	maxSyncBackoff          = 30 * time.Second
+	// DefaultCatchUpGap is the least time between two catch-up polls on one
+	// node. It caps the extra load at one poll a second per node, whatever
+	// the request rate: every forwarded miss on a node in the same second
+	// shares one poll, so the cap does not grow with sandboxes or traffic.
+	// At 2,000 nodes the worst case, every node missing every second, is
+	// 2,000 delta polls a second on the server tier (each a 304 or a small
+	// delta, the request the loop already sends), next to the loop's steady
+	// ~360 a second. In practice a miss needs a token made in the last poll
+	// interval, and one catch-up brings it, so a token costs each node that
+	// serves it at most one or two polls.
+	DefaultCatchUpGap = time.Second
+	// DefaultCatchUpWait bounds how long a forwarded request waits for the
+	// catch-up: one gap and one delta poll (a round trip to a server, a few
+	// milliseconds on a healthy tier). The forward itself sets no response
+	// deadline (it streams), so the bound is set against the caller: under
+	// the mirror's own request timeout (5 s), and small next to a create.
+	// After it the request is answered from the copy as it is, as before.
+	DefaultCatchUpWait = 2 * time.Second
 	// maxPollsPerSync bounds one Sync's "More" loop, so a server that keeps
 	// saying More cannot pin the loop; the next tick carries on.
 	maxPollsPerSync = 64
@@ -117,10 +153,18 @@ const (
 // MirrorConfig tunes a TokenMirror. Zero values take the defaults; tests
 // inject the clock, the random source and the sleep.
 type MirrorConfig struct {
-	SyncInterval     time.Duration
-	MaxStale         time.Duration
+	SyncInterval time.Duration
+	MaxStale     time.Duration
+	// StaleFloor, when set, returns a floor for MaxStale, read on every
+	// lookup: the life of a cut-off grant (plans/managed-sandbox-plane.md
+	// Phase 3 item 6), so a token keeps working as long as the grant that
+	// lets the data plane create during a cut. Grants are not built yet, so
+	// nothing sets it; zero leaves MaxStale as it is.
+	StaleFloor       func() time.Duration
 	ResnapshotSpread time.Duration
 	PageLimit        int
+	CatchUpGap       time.Duration
+	CatchUpWait      time.Duration
 	Logger           *slog.Logger
 	Now              func() time.Time
 	// Rand returns a uniform float in [0, 1).
@@ -141,6 +185,12 @@ func (c MirrorConfig) withDefaults() MirrorConfig {
 	}
 	if c.PageLimit <= 0 {
 		c.PageLimit = defaultPageLimit
+	}
+	if c.CatchUpGap <= 0 {
+		c.CatchUpGap = DefaultCatchUpGap
+	}
+	if c.CatchUpWait <= 0 {
+		c.CatchUpWait = DefaultCatchUpWait
 	}
 	if c.Now == nil {
 		c.Now = time.Now
@@ -188,7 +238,33 @@ type TokenMirror struct {
 	// server tier and left the copy current.
 	lastSync atomic.Int64
 
+	// pollMu runs one poll or page walk at a time, the loop's or a
+	// catch-up's. Each reads the cursor under it, so polls stay in cursor
+	// order: two polls from the same cursor, answered by servers at
+	// different points, could otherwise merge an older answer after a newer
+	// one and bring back a token the newer one deleted.
+	pollMu sync.Mutex
+	// catchUpMu guards catchUpCur (the catch-up poll pending or in flight)
+	// and catchUpLast (when the last one was due to start).
+	catchUpMu   sync.Mutex
+	catchUpCur  *catchUpPoll
+	catchUpLast time.Time
+	// runCtx is Run's context: a catch-up poll belongs to the node, not to
+	// the request that started it, so it ends with the daemon, not the call.
+	runCtx atomic.Pointer[context.Context]
+
 	staleLogged bool // run loop only
+}
+
+// catchUpPoll is one catch-up poll that every forwarded miss in its window
+// shares. done closes when it has run; skipped and err say how. waiters
+// counts the lookups that joined it (under catchUpMu).
+type catchUpPoll struct {
+	start   time.Time
+	done    chan struct{}
+	waiters int
+	skipped bool
+	err     error
 }
 
 // NewTokenMirror builds a mirror over feed. It holds nothing until Run (or
@@ -201,13 +277,23 @@ func NewTokenMirror(feed TokenFeed, cfg MirrorConfig) *TokenMirror {
 }
 
 // LookupToken answers from the copy. fresh is false before the first sync
-// and once the copy is older than MaxStale.
+// and once the copy is older than MaxStale (or StaleFloor, if longer).
 func (m *TokenMirror) LookupToken(id string) (TokenRecord, bool, bool) {
 	m.mu.RLock()
 	rec, ok := m.rows[id]
 	synced := m.synced
 	m.mu.RUnlock()
-	return rec, ok, synced && m.age() <= m.cfg.MaxStale
+	return rec, ok, synced && m.age() <= m.maxStale()
+}
+
+// maxStale is MaxStale, raised to StaleFloor's answer when that is longer.
+func (m *TokenMirror) maxStale() time.Duration {
+	if m.cfg.StaleFloor != nil {
+		if floor := m.cfg.StaleFloor(); floor > m.cfg.MaxStale {
+			return floor
+		}
+	}
+	return m.cfg.MaxStale
 }
 
 // Age is how long since the copy was last known current. Before the first
@@ -240,6 +326,7 @@ func (m *TokenMirror) Cursor() uint64 {
 func (m *TokenMirror) Run(ctx context.Context) {
 	activeMirror.Store(m)
 	defer activeMirror.CompareAndSwap(m, nil)
+	m.runCtx.Store(&ctx)
 	backoff := m.cfg.SyncInterval
 	for ctx.Err() == nil {
 		if m.forced.Load() {
@@ -285,10 +372,135 @@ func (m *TokenMirror) pollDelay() time.Duration {
 
 // Sync runs one step: the page walk if one is due, otherwise one poll.
 func (m *TokenMirror) Sync(ctx context.Context) error {
+	m.pollMu.Lock()
+	defer m.pollMu.Unlock()
 	if m.needResync.Load() {
 		return m.resync(ctx)
 	}
 	return m.poll(ctx)
+}
+
+// TokenCatchUp is a token index that can catch up before it answers a
+// forwarded miss (TokenMirror). TokenAuthenticator calls it only for a
+// request a live cluster peer forwarded. fresh false means the copy could
+// not be checked against the server tier for this token, so the caller
+// answers 503 (retry), as for a stale copy.
+type TokenCatchUp interface {
+	LookupAfterCatchUp(ctx context.Context, id string) (rec TokenRecord, found, fresh bool)
+}
+
+// LookupAfterCatchUp answers a lookup that missed on a forwarded request:
+// it waits for a catch-up poll that began at or after the miss, then looks
+// again. A miss joins the poll pending or in flight. If that one began
+// before the miss and the token is still unknown, it waits for the next
+// one too, since the earlier poll may have read the server before the
+// token was made. Either way the wait ends at CatchUpWait. A token the
+// poll did not bring stays unknown, and a revoked one stays revoked (the
+// poll merges under the version rule, in cursor order).
+//
+// When the token is still unknown and the server tier was not asked (the
+// poll failed, it was skipped for a page walk, or the wait ran out), the
+// answer is not fresh. The peer took the token from its own copy, so
+// "unknown" would be a guess. Not fresh is a 503 the client can retry, and
+// it still refuses the call: nothing is ever taken because a poll failed.
+func (m *TokenMirror) LookupAfterCatchUp(ctx context.Context, id string) (TokenRecord, bool, bool) {
+	arrived := m.cfg.Now()
+	ctx, cancel := context.WithTimeout(ctx, m.cfg.CatchUpWait)
+	defer cancel()
+	for {
+		p := m.catchUp()
+		select {
+		case <-p.done:
+		case <-ctx.Done():
+			catchUpLookups.Add("timeout", 1)
+			return m.lookupUnchecked(id)
+		}
+		rec, found, fresh := m.LookupToken(id)
+		if found {
+			catchUpLookups.Add("found", 1)
+			return rec, found, fresh
+		}
+		if p.skipped || p.err != nil {
+			catchUpLookups.Add("unchecked", 1)
+			return rec, false, false
+		}
+		if !p.start.Before(arrived) {
+			catchUpLookups.Add("unknown", 1)
+			return rec, found, fresh
+		}
+	}
+}
+
+// lookupUnchecked is the copy's answer when the wait ran out: a token the
+// copy holds by now (the run loop may have brought it) as it stands, and a
+// miss as not fresh.
+func (m *TokenMirror) lookupUnchecked(id string) (TokenRecord, bool, bool) {
+	rec, found, fresh := m.LookupToken(id)
+	if found {
+		return rec, found, fresh
+	}
+	return rec, false, false
+}
+
+// catchUp returns the catch-up poll pending or in flight, or starts one:
+// now, or when CatchUpGap has passed since the last one was due.
+func (m *TokenMirror) catchUp() *catchUpPoll {
+	m.catchUpMu.Lock()
+	defer m.catchUpMu.Unlock()
+	if p := m.catchUpCur; p != nil {
+		p.waiters++
+		return p
+	}
+	start := m.cfg.Now()
+	if !m.catchUpLast.IsZero() {
+		if next := m.catchUpLast.Add(m.cfg.CatchUpGap); next.After(start) {
+			start = next
+		}
+	}
+	p := &catchUpPoll{start: start, done: make(chan struct{}), waiters: 1}
+	m.catchUpCur, m.catchUpLast = p, start
+	go m.runCatchUp(p)
+	return p
+}
+
+// runCatchUp runs p at its start time, then lets every waiter look again.
+// It runs under Run's context, bounded by CatchUpWait, so a request that
+// gives up does not cancel a poll others share.
+func (m *TokenMirror) runCatchUp(p *catchUpPoll) {
+	base := context.Background()
+	if rc := m.runCtx.Load(); rc != nil {
+		base = *rc
+	}
+	if d := p.start.Sub(m.cfg.Now()); d > 0 && !m.cfg.Sleep(base, d) {
+		p.err = base.Err()
+	} else {
+		ctx, cancel := context.WithTimeout(base, m.cfg.CatchUpWait)
+		p.skipped, p.err = m.catchUpOnce(ctx)
+		cancel()
+	}
+	switch {
+	case p.skipped:
+		catchUpPolls.Add("skipped", 1)
+	case p.err != nil:
+		catchUpPolls.Add("error", 1)
+	default:
+		catchUpPolls.Add("ok", 1)
+	}
+	m.catchUpMu.Lock()
+	m.catchUpCur = nil
+	m.catchUpMu.Unlock()
+	close(p.done)
+}
+
+// catchUpOnce is one poll, as the loop runs it. A copy waiting for a page
+// walk is skipped: a walk is the loop's to run, never a request's.
+func (m *TokenMirror) catchUpOnce(ctx context.Context) (skipped bool, err error) {
+	m.pollMu.Lock()
+	defer m.pollMu.Unlock()
+	if m.needResync.Load() {
+		return true, nil
+	}
+	return false, m.poll(ctx)
 }
 
 func (m *TokenMirror) poll(ctx context.Context) error {
@@ -435,10 +647,10 @@ func (m *TokenMirror) noteFresh() {
 
 // noteStale logs entering the stale state once.
 func (m *TokenMirror) noteStale() {
-	if !m.staleLogged && m.age() > m.cfg.MaxStale {
+	if limit := m.maxStale(); !m.staleLogged && m.age() > limit {
 		m.staleLogged = true
 		m.logWarn("identity: token mirror is stale; API tokens are refused with 503 except on metrics.read routes",
-			"age", m.age().Round(time.Second), "max_stale", m.cfg.MaxStale)
+			"age", m.age().Round(time.Second), "max_stale", limit)
 	}
 }
 
@@ -473,6 +685,15 @@ var (
 	mirrorResnapshots = expvar.NewInt("aerolvm_identity_mirror_resnapshots_total")
 	// mirrorPagesRefused counts feed responses refused over the size cap.
 	mirrorPagesRefused = expvar.NewInt("aerolvm_identity_mirror_page_refused_total")
+	// catchUpPolls counts catch-up polls by result: ok, error, or skipped
+	// (the copy was waiting for a page walk).
+	catchUpPolls = expvar.NewMap("aerolvm_identity_mirror_catchup_polls_total")
+	// catchUpLookups counts forwarded misses by what the catch-up gave:
+	// found (the token came with the poll), unknown (it did not: the same
+	// 401 as before), unchecked (the poll failed or was skipped: 503) or
+	// timeout (no poll finished within CatchUpWait: 503). More lookups than
+	// polls is the single-flight sharing one poll.
+	catchUpLookups = expvar.NewMap("aerolvm_identity_mirror_catchup_lookups_total")
 )
 
 func init() {
@@ -482,6 +703,16 @@ func init() {
 	expvar.Publish("aerolvm_identity_mirror_age_seconds", expvar.Func(func() any {
 		if m := activeMirror.Load(); m != nil {
 			return m.age().Seconds()
+		}
+		return 0
+	}))
+	// aerolvm_identity_mirror_max_stale_seconds: the age past which this
+	// node refuses API tokens. The limit differs by mode (60 s, 6 h on a
+	// remote-mode node), so an alert compares the age with this node's own
+	// limit rather than a fixed number. 0 on a node with no mirror.
+	expvar.Publish("aerolvm_identity_mirror_max_stale_seconds", expvar.Func(func() any {
+		if m := activeMirror.Load(); m != nil {
+			return m.maxStale().Seconds()
 		}
 		return 0
 	}))

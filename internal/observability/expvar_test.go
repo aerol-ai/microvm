@@ -207,3 +207,40 @@ func TestGoGoroutinesGaugeIsLive(t *testing.T) {
 		t.Fatalf("aerolvm_go_goroutines went %d -> %d with %d goroutines parked", before, after, parked)
 	}
 }
+
+// aerolvm_time_seconds is the wall clock at the read, not at registration:
+// two reads a moment apart see the clock move, each within the reads
+// around it. The SandboxdClockSkew alert takes the scrape's timestamp off
+// it, so a frozen or rounded value would read as skew.
+func TestTimeSecondsGaugeIsTheWallClock(t *testing.T) {
+	read := func() float64 {
+		for _, s := range CollectAerolVMExpvars() {
+			if s.Name != "aerolvm_time_seconds" {
+				continue
+			}
+			switch {
+			case s.Float != nil:
+				return *s.Float
+			case s.Int64 != nil: // a read that fell on a whole second
+				return float64(*s.Int64)
+			}
+		}
+		t.Fatal("aerolvm_time_seconds is not collected")
+		return 0
+	}
+	// One microsecond of slack: a float64 of today's Unix time holds about
+	// a quarter of one.
+	const slack = 1e-6
+	for range 2 {
+		lo := float64(time.Now().UnixNano()) / 1e9
+		got := read()
+		hi := float64(time.Now().UnixNano()) / 1e9
+		if got < lo-slack || got > hi+slack {
+			t.Fatalf("aerolvm_time_seconds = %.6f, read between %.6f and %.6f", got, lo, hi)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got, want := wallClockSeconds(time.Unix(1_800_000_000, 250_000_000)), 1_800_000_000.25; got != want {
+		t.Fatalf("wallClockSeconds = %v, want %v (sub-second kept)", got, want)
+	}
+}

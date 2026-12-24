@@ -498,6 +498,24 @@ func isForwarded(r *http.Request) bool {
 	return r.Header.Get(cluster.HeaderForwarded) == "1"
 }
 
+// PeerForwarded reports whether a live cluster peer forwarded r: the
+// internal listener took it from that peer (it marks a request only after
+// the peer's certificate, deny list, admitted key and live membership all
+// checked), the verified certificate names the same node, and it carries
+// the forward marker. The token authenticator's catch-up keys on it
+// (identity.TokenAuthenticator.CatchUpOnForward), so a caller outside the
+// cluster can never start a mirror poll: a marker on a public request
+// fails the first check, and on the public listener the header guard
+// refuses it anyway.
+func PeerForwarded(r *http.Request) bool {
+	peer, ok := cluster.InternalPeerFromContext(r.Context())
+	if !ok || !isForwarded(r) {
+		return false
+	}
+	cert, ok := mtlsPeer(r)
+	return ok && cert == peer
+}
+
 // mtlsPeer returns the node id proven by the request's verified mTLS leaf.
 // Most requests carry no client certificate; checking that first skips the
 // error AuthenticatedPeerNodeID would allocate on every public request.

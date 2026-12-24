@@ -177,6 +177,9 @@ func (h *handlers) clusterInternalEnrollmentNode(w http.ResponseWriter, r *http.
 		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: not leader")
 		return
 	}
+	if refuseUnreadyLeaderRead(w, r, c) {
+		return
+	}
 	// A leader still catching up after a restart may not hold the node yet,
 	// and its "unknown" would reach the operator as a 404, which it takes
 	// as done. The asker reads this 503 as "could not check" and answers
