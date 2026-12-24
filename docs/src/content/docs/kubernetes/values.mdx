@@ -155,6 +155,7 @@ Know this about warm sandboxes:
 | `edge.existingTLSSecret` | Your own `kubernetes.io/tls` Secret for the domain and its wildcard, instead of an issuer. | none |
 | `edge.resources` | The `edge` container. | 0.25 CPU, 256 MiB |
 | `edge.service.type` | Single mode: the `aerolvm-edge` Service's type. (Cluster mode uses `cluster.gateways.service`.) | `LoadBalancer` |
+| `edge.exposeTCP` | Turns raw TCP ports on, for clients inside the cluster. No Service publishes their port pool, so off, a `protocol: "tcp"` expose fails with a 501, `tcp_expose_unavailable`. See [Networking](/kubernetes/networking/). Needs the edge. | `false` |
 
 ## Monitoring
 
@@ -205,6 +206,7 @@ Everything under `cluster` applies when `mode: cluster`.
 | `cluster.orchestrator.remote.insecureNoRolePins` | A lab on one machine only: run the remote cell with no [role pins](/kubernetes/security/#pin-which-ca-signs-which-role), its nodes joining with tokens. Every other remote install needs `cluster.externalCA` with `rolePins`. | `false` |
 | `cluster.orchestrator.controlOnly` | Preview, not ready for production. Run only the orchestrator here, for gateways and workers in another cluster. `enabled`: turn it on; no gateways or worker pools are made. The servers listen for links on 7443, behind a Service on 443, and serve no sandbox route. `linkEndpoints`: what remote gateways dial to reach that Service (`host:port`), sent in their join answer. Here only the admin token, a server's certificate or the operator's own API token can make a server join token ([why](/cluster/security/#the-enrollment-credential)). Never give a customer an admin role here; give them tokens for their own team. | off |
 | `cluster.orchestrator.controlOnly.linkService` | The link Service: `type` and `annotations`. | `LoadBalancer` |
+| `cluster.orchestrator.controlOnly.upgradeFromMin` | The `upgrade_from_min` in the version's `release.json`: the oldest release its servers run beside. An upgrade here moves the servers only, and the leader refuses one while a gateway or worker in the other cluster runs an older release. Set it each time you change the version. If it is empty, no upgrade starts, and a Warning event says why. | empty |
 | `cluster.operator.replicas` | Operator pods. One leads at a time. | `2` |
 | `cluster.operator.upgradeCRDs` | Update the two CRDs with a short Job on each `helm upgrade`. The Job never replaces CRDs from a newer release, which another install in the cluster may have put there. Set `false` if Argo CD or someone else manages CRDs. | `true` |
 | `cluster.operator.pinImageDigests` | Run the release images by the digest each tag pointed to when the operator first saw the version, so a moved tag changes nothing. Set `false` if the operator cannot read your mirror (see [Signed images](/kubernetes/security/#signed-images)). | `true` |

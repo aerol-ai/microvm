@@ -121,6 +121,7 @@ var supportSettings = map[string]settingRule{
 	"SB_UPGRADE_DRIVER":          oneOf("operator"),
 	"SB_REMOTE_UPGRADE":          isBool,
 	"SB_INGRESS_PROXY_ROUTING":   isBool,
+	"SB_EXPOSE_TCP":              isBool,
 	"SB_SANDBOX_INTERCONNECT":    isBool,
 	"SB_OPERATOR_VOLUME_SCOPE":   isSet, // op- and 16 hex of SHA-256(SB_PAT_TOKEN): a fingerprint of the admin token
 	"SB_KUBEPOD_DEFAULT_RUNTIME": isSet, // a key of SB_KUBEPOD_RUNTIME_CLASSES: a name the operator chose

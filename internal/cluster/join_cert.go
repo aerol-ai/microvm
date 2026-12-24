@@ -75,7 +75,7 @@ func (c *Cluster) JoinByCert(ctx context.Context, leaf *x509.Certificate, req Jo
 	if err != nil {
 		return JoinResponse{}, err
 	}
-	if !c.joinVersionAllowed(req.Version, req.FSMOpsVersion) {
+	if !c.joinVersionAllowed(role, req.Version, req.FSMOpsVersion) {
 		return JoinResponse{}, fmt.Errorf("%w: %q (cluster runs %s)", ErrJoinVersion, req.Version, c.joinVersion())
 	}
 	keyHash, err := PublicKeyHash(leaf.PublicKey)
