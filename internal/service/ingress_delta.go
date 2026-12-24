@@ -59,7 +59,8 @@ func (s *Service) buildClusterIngressIntents(placements []cluster.Placement, sel
 	needL4 := s.cfg.Domain != ""
 	tlsPeerPort := l4ListenPort(s.cfg.L4TLSListen)
 
-	for _, placement := range placements {
+	// Never a host the cell wrote, in remote mode (ingress_remote.go).
+	for _, placement := range s.withLocalOwnerHosts(placements) {
 		p := placement
 		if p.SandboxID == "" || p.OwnerNodeID == self {
 			continue

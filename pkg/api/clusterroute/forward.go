@@ -441,7 +441,7 @@ func (rt *router) route(fromLeader bool) (again bool) {
 	case errors.Is(err, cluster.ErrOrphaned):
 		// The owner died and was evicted; the placement points nowhere.
 		rt.cache.Forget(rt.id)
-		if opts.Destroy && destroyAbandoned(c, localID, w, r, rt.serveLocal) {
+		if opts.Destroy && destroyAbandoned(c, localID, w, r, write, rt.serveLocal) {
 			return false
 		}
 		write(w, http.StatusGone, "sandbox owner died; placement orphaned (manual recovery required)")
@@ -482,7 +482,7 @@ func (rt *router) route(fromLeader bool) (again bool) {
 		// leader is handing its sandboxes off. Nothing there can serve
 		// the call, so it is never forwarded (abandoned.go).
 		rt.cache.Forget(rt.id)
-		if opts.Destroy && destroyAbandoned(c, localID, w, r, rt.serveLocal) {
+		if opts.Destroy && destroyAbandoned(c, localID, w, r, write, rt.serveLocal) {
 			return false
 		}
 		writeOwnerDeleted(w, write)

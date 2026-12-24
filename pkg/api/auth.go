@@ -137,7 +137,7 @@ func (s *Server) sandboxTokenAuth() sandboxTokenAuthenticator {
 // patAuth is the server's PAT authenticator.
 func (s *Server) patAuth() patAuthenticator {
 	return patAuthenticator{token: s.patToken, previous: s.patTokenPrevious, sha256: s.patSHA256, local: s.localToken,
-		hostOnly: s.patScopeHost, trustClientIP: s.l4ProxyProtocol, nodeRole: s.nodeRole}
+		hostOnly: s.patScopeHost, trustClientIP: s.l4ProxyProtocol, remote: s.orchestratorWall, nodeRole: s.nodeRole}
 }
 
 // nodeRole is the role the peer whose verified certificate r carries was
@@ -177,6 +177,9 @@ type patAuthenticator struct {
 	// trustClientIP is SB_L4_FALLBACK_PROXY_PROTOCOL: Caddy's
 	// X-AerolVM-Client-IP then marks its loopback traffic as public.
 	trustClientIP bool
+	// remote is SB_CLUSTER_ORCHESTRATOR=remote on a cluster node: the PAT
+	// then works only for a local tool (remoteAccess).
+	remote bool
 	// nodeRole reads a peer's admitted role (Server.nodeRole); nil reads
 	// none, and an unknown role gets the least.
 	nodeRole func(r *http.Request, peer string) string
@@ -257,6 +260,9 @@ func (p patAuthenticator) Authenticate(r *http.Request, bearer string) (controlp
 	if !p.matches(bearer) {
 		return controlplane.Access{}, false, nil
 	}
+	if p.remote {
+		return p.remoteAccess(r)
+	}
 	if p.hostOnly {
 		switch requestOrigin(r, p.trustClientIP) {
 		case originPublic:
@@ -271,6 +277,35 @@ func (p patAuthenticator) Authenticate(r *http.Request, bearer string) (controlp
 		if peer, ok := mtlsPeer(r); ok {
 			return controlplane.NodeAccess(peer, p.roleOf(r, peer)), true, nil
 		}
+	}
+	return controlplane.OperatorAccess(), true, nil
+}
+
+// errPATRemote refuses the PAT from anywhere but a local tool on a
+// remote-mode node (remoteAccess).
+var errPATRemote = errors.New("operator token refused: remote mode takes it only from this host")
+
+// remoteAccess answers the PAT on a remote-mode node (BYOC: its
+// orchestrator cell is outside this network). The PAT is the cell's fleet
+// admin credential, and Phase 4 d keeps the cell away from sandbox data
+// whatever token it carries. The wall reads the sending peer's
+// certificate, so a network caller with no certificate never meets it,
+// and a join gives a remote node the PAT's hashes (join_pat.go): the PAT
+// alone would open every route to anyone holding it. So here it works
+// only for a local tool (localCaller), whatever SB_PAT_SCOPE says and
+// even with SB_PAT_TOKEN_SHA256 set by hand (route-wall review P0-1).
+//
+// A peer that sends it acting for itself gets what its certificate's role
+// allows, as with no token at all; the wall then applies. A forwarded PAT
+// is refused: it came from another host.
+func (p patAuthenticator) remoteAccess(r *http.Request) (controlplane.Access, bool, error) {
+	if !isForwarded(r) {
+		if peer, ok := mtlsPeer(r); ok {
+			return controlplane.NodeAccess(peer, p.roleOf(r, peer)), true, nil
+		}
+	}
+	if !localCaller(r) {
+		return controlplane.Access{}, true, errPATRemote
 	}
 	return controlplane.OperatorAccess(), true, nil
 }
@@ -704,6 +739,8 @@ func mapAuthFailure(linkKind string, err error) *authFailure {
 		return &authFailure{status: http.StatusUnauthorized, kind: linkKind, reason: "pat_origin", message: patScopeMessage}
 	case errors.Is(err, errLocalToken):
 		return &authFailure{status: http.StatusUnauthorized, kind: linkKind, reason: "local_only"}
+	case errors.Is(err, errPATRemote):
+		return &authFailure{status: http.StatusUnauthorized, kind: linkKind, reason: "pat_remote", message: patScopeMessage}
 	case errors.Is(err, errOperatorTokenPlace):
 		return &authFailure{status: http.StatusUnauthorized, kind: linkKind, reason: "servers_only"}
 	case errors.Is(err, errBadTeamHeader):

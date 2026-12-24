@@ -1940,6 +1940,13 @@ const ErrorCodeCreateInProgress = "create_in_progress"
 // container or Firecracker runtime.
 const ErrorCodeFailoverRecreateUnavailable = "failover_recreate_unavailable"
 
+// ErrorCodeRemoteModeUnsupported is returned (501, no Retry-After) by a
+// gateway or worker whose orchestrator runs elsewhere
+// (SB_CLUSTER_ORCHESTRATOR=remote) for a call only the orchestrator could
+// serve: such a node never sends a user's call, body or credential to it.
+// Retrying won't help: make the call on the orchestrator's own API.
+const ErrorCodeRemoteModeUnsupported = "remote_mode_unsupported"
+
 // Key-store error codes, each returned with 503 when the key store that wraps
 // sandbox secrets (SB_SECRET_PROVIDER) answers with one of its five error
 // classes (plans/customer-key-custody.md, eng review Section 2). The response

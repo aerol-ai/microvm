@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"expvar"
 	"strings"
 	"sync"
@@ -204,17 +205,8 @@ func (s *Service) noteSkippedEvent(sandbox *models.Sandbox, event docker.DockerE
 	}
 }
 
-// runStartOfRow reads the run start of the lifetime whose row a path is
-// about to delete, for forgetRunStartOf once the row is gone. Read before
-// the delete: a create of the id waits for the row to be gone (it replays
-// the row while it exists), so what is read here is never a later
-// lifetime's.
-func (s *Service) runStartOfRow(id string) time.Time {
-	return s.runStarts.at(id)
-}
-
 // forgetRunStartOf drops id's run start after its row's delete, if it is
-// still the one runStartOfRow read. A create of the id that ran once the
+// still the one deleteRowOfLifetime read. A create of the id that ran once the
 // row was gone has recorded its own start by now; dropping that by id
 // would let the old container's late die or destroy act on the new
 // sandbox, where the container name repeats (cold containerd, kubepod),
@@ -222,6 +214,33 @@ func (s *Service) runStartOfRow(id string) time.Time {
 // (releaseSlot).
 func (s *Service) forgetRunStartOf(id string, runStart time.Time) {
 	s.runStarts.forgetIf(id, runStart)
+}
+
+// deleteRowOfLifetime deletes sb's row if it is still sb's lifetime (same
+// AuditIncarnationID), and says whether it did. Every row-delete path goes
+// through it (#1954): an id lives again after a destroy, and a path that
+// comes second to a row (another path deleted it first) or late (a create
+// wrote the id's next lifetime since) must not delete by id. A false is
+// logged; it is not an error.
+//
+// It also returns the run start recorded for the id, read just before the
+// delete, for forgetRunStartOf once removed is true. A removed row was
+// there until this delete, and a create of the id waits for its row to be
+// gone (it replays the row while it exists), so the start read is this
+// lifetime's. When removed is false the start may be a later lifetime's
+// (its create noted it after another path removed this row), and the
+// caller must not forget it: that is what the gate on removed is for.
+func (s *Service) deleteRowOfLifetime(ctx context.Context, sb *models.Sandbox) (removed bool, runStart time.Time, err error) {
+	if s.testBeforeSandboxRowDelete != nil {
+		s.testBeforeSandboxRowDelete(sb.ID)
+	}
+	runStart = s.runStarts.at(sb.ID)
+	removed, err = s.store.DeleteLifetime(ctx, sb.ID, sb.AuditIncarnationID)
+	if err == nil && !removed && s.logger != nil {
+		s.logger.Info("sandbox row already gone or of a later lifetime; its teardown is not this path's",
+			"sandbox_id", sb.ID, "audit_incarnation_id", sb.AuditIncarnationID)
+	}
+	return removed, runStart, err
 }
 
 // afterSandboxRowDelete runs the test hook for the window after a row
