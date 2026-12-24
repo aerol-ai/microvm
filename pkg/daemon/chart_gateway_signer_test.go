@@ -20,8 +20,13 @@ import (
 // the token.
 
 // remoteCellFlags render a remote cell: gateways and workers, with the
-// orchestrator elsewhere.
+// orchestrator elsewhere. The chart refuses a remote cell without role
+// pins on its own CA (4h review), so these set the pinned form a real
+// install uses.
 var remoteCellFlags = append(slices.Clone(chartClusterFlags),
+	"--set", "cluster.externalCA.issuerRef.name=data-plane-ca",
+	"--set", "cluster.externalCA.rolePins.orchestrator={sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}",
+	"--set", "cluster.externalCA.rolePins.dataPlane={sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd}",
 	"--set", "cluster.orchestrator.remote.apiURL=https://orchestrator.example",
 	"--set", "cluster.orchestrator.remote.joinURL=https://join.orchestrator.example:443",
 	"--set", "cluster.orchestrator.remote.endpoints={link.orchestrator.example:443}",
