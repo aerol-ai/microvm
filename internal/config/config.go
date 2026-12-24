@@ -2094,7 +2094,8 @@ type Config struct {
 	IdentitySyncInterval time.Duration
 	// IdentityMaxStale is how long a token mirror may go without a sync
 	// before the node refuses API tokens with 503 (metrics.read routes
-	// excepted, CEO review D16). SB_IDENTITY_MAX_STALE. Default 60s.
+	// excepted, CEO review D16). SB_IDENTITY_MAX_STALE. Default 60s; 6h
+	// on a remote-mode node (DefaultRemoteIdentityMaxStale).
 	IdentityMaxStale time.Duration
 	// TokenMaxTTL caps an API token's lifetime: every token expires.
 	// SB_TOKEN_MAX_TTL. Default 8760h (365 days); 2160h (90 days) in
@@ -2244,6 +2245,14 @@ type Config struct {
 	// node joins by its certificate and cert-manager renews it.
 	// SB_CLUSTER_EXTERNAL_CA.
 	ClusterExternalCA bool
+	// ClusterRaftRequireRole makes the Raft transport refuse a certificate
+	// that names no role (a legacy one: cluster-sign-node.sh signs none),
+	// and this node refuse to start unless its own certificate names
+	// server. Off: a role-less certificate is taken as before, counted
+	// (aerolvm_cluster_raft_legacy_cert_handshakes_total). A certificate that
+	// names any role but server is refused either way.
+	// SB_CLUSTER_RAFT_REQUIRE_ROLE.
+	ClusterRaftRequireRole bool
 	// ClusterInternalListenAddr is the bind address for the mTLS internal
 	// listener. SB_CLUSTER_INTERNAL_LISTEN. Default 0.0.0.0:7002.
 	ClusterInternalListenAddr string
@@ -3040,6 +3049,7 @@ func load(keyTool bool) (Config, error) {
 		RunloopBlueprintMapJSON:       strings.TrimSpace(os.Getenv("SB_RUNLOOP_BLUEPRINT_MAP_JSON")),
 		ClusterTLSDir:                 strings.TrimSpace(os.Getenv("SB_CLUSTER_TLS_DIR")),
 		ClusterExternalCA:             getEnvBool("SB_CLUSTER_EXTERNAL_CA", false),
+		ClusterRaftRequireRole:        getEnvBool("SB_CLUSTER_RAFT_REQUIRE_ROLE", false),
 		ClusterInternalListenAddr:     getEnv("SB_CLUSTER_INTERNAL_LISTEN", "0.0.0.0:7002"),
 		ClusterInternalAdvertiseURL:   strings.TrimSpace(os.Getenv("SB_CLUSTER_INTERNAL_ADVERTISE")),
 		ClusterJoinListenAddr:         strings.TrimSpace(os.Getenv("SB_CLUSTER_JOIN_LISTEN_ADDR")),

@@ -87,6 +87,15 @@ func TestHostCapableGates(t *testing.T) {
 			if tc.host != (err == nil) || (!tc.host && !errors.Is(err, models.ErrMountOperatorOnly)) {
 				t.Errorf("raw mount: err = %v, host %v", err, tc.host)
 			}
+			// The same gate at the edge server, before a cluster create is
+			// placed or forwarded.
+			err = CheckCreateHostPowers(tc.ctx, models.CreateSandboxRequest{Image: "alpine", Mounts: raw})
+			if tc.host != (err == nil) || (!tc.host && !errors.Is(err, models.ErrMountOperatorOnly)) {
+				t.Errorf("raw mount at the edge: err = %v, host %v", err, tc.host)
+			}
+			if err := CheckCreateHostPowers(tc.ctx, models.CreateSandboxRequest{Image: "alpine"}); err != nil {
+				t.Errorf("no raw mount at the edge: err = %v", err)
+			}
 
 			// Gate 2: file:// bundle refs read off the host (isolate.go).
 			svc.cfg.EnableIsolate = true

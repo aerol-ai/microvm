@@ -108,7 +108,6 @@ func setClusterAgentEnv(t *testing.T, role string) {
 	t.Setenv("SB_GOSSIP_BIND_ADDR", "127.0.0.1:0")
 	t.Setenv("SB_RAFT_ADVERTISE_ADDR", "127.0.0.1:0")
 	t.Setenv("SB_GOSSIP_ADVERTISE_ADDR", "127.0.0.1:0")
-	t.Setenv("SB_SELF_API_ADVERTISE_URL", "http://127.0.0.1:8080")
 }
 
 func TestCov96RunAuditExportBackendOpenFails(t *testing.T) {
@@ -258,7 +257,6 @@ func TestCov96RunClusterHeartbeatInventoryProviders(t *testing.T) {
 	t.Setenv("SB_RAFT_DATA_DIR", filepath.Join(paths.rootDir, "raft"))
 	t.Setenv("SB_GOSSIP_BIND_ADDR", "127.0.0.1:0")
 	t.Setenv("SB_GOSSIP_ADVERTISE_ADDR", "127.0.0.1:0")
-	t.Setenv("SB_SELF_API_ADVERTISE_URL", "http://127.0.0.1:8080")
 	// The capacity-lease loop invokes the template + wasm inventory
 	// callbacks on every tick; a short interval makes them run in-window.
 	t.Setenv("SB_CAPACITY_GOSSIP_INTERVAL", "10ms")

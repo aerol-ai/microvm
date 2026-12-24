@@ -57,14 +57,14 @@ const (
 // and falls through to the local handler. The X-Cluster-Forwarded header set
 // by ForwardHTTP guards against infinite loops if the placement view is stale.
 func (h *handlers) clusterForwardWrap(local http.Handler) http.Handler {
-	return clusterroute.Wrap(h.deps.Service, clusterroute.Options{WriteError: apihttp.WriteError, Logger: h.deps.Logger}, local)
+	return clusterroute.Wrap(h.deps.Service, clusterroute.Options{WriteError: apihttp.WriteError, WriteErrorCode: apihttp.WriteErrorCode, Logger: h.deps.Logger}, local)
 }
 
 // clusterDestroyForwardWrap is clusterForwardWrap for the sandbox DELETE: a
 // sandbox left on a deleted node is deleted by a server instead of
 // forwarded (clusterroute abandoned.go).
 func (h *handlers) clusterDestroyForwardWrap(local http.Handler) http.Handler {
-	return clusterroute.Wrap(h.deps.Service, clusterroute.Options{WriteError: apihttp.WriteError, Destroy: true, Logger: h.deps.Logger}, local)
+	return clusterroute.Wrap(h.deps.Service, clusterroute.Options{WriteError: apihttp.WriteError, WriteErrorCode: apihttp.WriteErrorCode, Destroy: true, Logger: h.deps.Logger}, local)
 }
 
 // clusterCreateWrap is the handler for POST /v1/sandboxes. It implements the
@@ -588,7 +588,7 @@ func (h *handlers) clusterListByName(w http.ResponseWriter, r *http.Request, c c
 		return
 	case err != nil:
 		// Fixed words: the error can name a server's internal URL.
-		clusterroute.WriteLookupFailed(w, apihttp.WriteError, h.deps.Logger, clusterroute.SandboxNameLookup, name, err)
+		clusterroute.WriteLookupFailedCode(w, apihttp.WriteError, apihttp.WriteErrorCode, h.deps.Logger, clusterroute.SandboxNameLookup, name, err)
 		return
 	}
 	if owner.IsSelf {

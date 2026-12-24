@@ -1,0 +1,101 @@
+package prometheus_test
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+)
+
+// TestFleetTicketAlertRules lints the fleet-ticket group: the two skew
+// alerts exist and are complete, and fire above 5 s either way (the ticket
+// fence holds to 10 s), on sandboxd's clock and on node_exporter's, each
+// against the scrape's timestamp; the not-synced alert catches a host
+// that stopped syncing before it drifts that far. Each runbook_url lands on
+// a heading of setup/runbooks/byoc-fleet-tickets.md that the clock
+// paragraph links to.
+func TestFleetTicketAlertRules(t *testing.T) {
+	root := repoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(root, "setup", "prometheus", "sandboxd-alerts.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rules ruleFile
+	if err := yaml.Unmarshal(raw, &rules); err != nil {
+		t.Fatalf("sandboxd-alerts.yml does not parse: %v", err)
+	}
+	runbook, err := os.ReadFile(filepath.Join(root, "setup", "runbooks", "byoc-fleet-tickets.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchors := map[string]bool{}
+	for _, line := range strings.Split(string(runbook), "\n") {
+		if heading, ok := strings.CutPrefix(line, "## "); ok {
+			anchors[githubAnchor(heading)] = true
+		}
+	}
+	const runbookURL = "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md#"
+	// The clock paragraph under the replay fence is where a reader learns
+	// the fence needs good clocks, so it links to every clock alert's
+	// section; a link from another section does not count.
+	_, replays, _ := strings.Cut(string(runbook), "\n## Replays and the leader\n")
+	replays, _, _ = strings.Cut(replays, "\n## ")
+
+	want := map[string]struct {
+		severity string
+		expr     string
+	}{
+		// sandboxd's own clock, so an install with no node_exporter has it.
+		"SandboxdClockSkew": {"warning", "abs(aerolvm_time_seconds - timestamp(aerolvm_time_seconds)) > 5"},
+		// Never node_timex_offset_seconds: Linux holds it within 0.5 s.
+		"SandboxdServerClockOffset": {"warning", "abs(node_time_seconds - timestamp(node_time_seconds)) > 5"},
+		// A host that stopped syncing, before it drifts 5 s.
+		"SandboxdServerClockNotSynced": {"warning", "min_over_time(node_timex_sync_status[5m]) == 0 and node_timex_maxerror_seconds >= 16"},
+	}
+	seen := map[string]bool{}
+	for _, g := range rules.Groups {
+		for _, r := range g.Rules {
+			w, ok := want[r.Alert]
+			if !ok {
+				continue
+			}
+			seen[r.Alert] = true
+			if g.Name != "sandboxd.fleet-tickets" || r.For == "" || r.Labels["severity"] != w.severity || r.Labels["component"] != "fleet-tickets" ||
+				r.Annotations["summary"] == "" || r.Annotations["description"] == "" {
+				t.Errorf("%s: incomplete rule in group %s: %+v", r.Alert, g.Name, r)
+			}
+			if strings.TrimSpace(r.Expr) != w.expr {
+				t.Errorf("%s: expr %q, want %q", r.Alert, r.Expr, w.expr)
+			}
+			anchor, ok := strings.CutPrefix(r.Annotations["runbook_url"], runbookURL)
+			if !ok || !anchors[anchor] {
+				t.Errorf("%s: runbook_url %q is not a heading of byoc-fleet-tickets.md", r.Alert, r.Annotations["runbook_url"])
+			}
+			if !strings.Contains(replays, "(#"+anchor+")") {
+				t.Errorf("%s: the replay fence's clock paragraph does not link to its section #%s", r.Alert, anchor)
+			}
+		}
+	}
+	for name := range want {
+		if !seen[name] {
+			t.Errorf("no %s rule", name)
+		}
+	}
+}
+
+// TestFleetTicketClockAlertsFire runs promtool's unit tests for the clock
+// alerts (testdata/sandboxd-fleet-ticket-clock.test.yaml): a clock 7 s
+// ahead or behind the scrape fires each skew alert and 4 s does not, and a
+// host that stopped syncing fires the not-synced alert before it drifts. It needs
+// promtool on PATH (or PROMTOOL), and skips without it unless
+// AEROLVM_CHART_TOOLS=require.
+func TestFleetTicketClockAlertsFire(t *testing.T) {
+	root := repoRoot(t)
+	promtool := chartTool(t, "PROMTOOL", "promtool")
+	tests := filepath.Join(root, "setup", "prometheus", "testdata", "sandboxd-fleet-ticket-clock.test.yaml")
+	if _, err := runTool(t, root, promtool, "test", "rules", tests); err != nil {
+		t.Fatal(err)
+	}
+}

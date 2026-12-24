@@ -155,9 +155,15 @@ func TestStubbedToolboxEdges(t *testing.T) {
 			}
 		}},
 		{"buffered exec reports no duration", "exec-zero", func(t *testing.T, tools *Tools, sb *microvm.Sandbox) {
+			// The toolbox gives no duration, so exec reports the time it
+			// measured around the call: at least the stub's delay, and at
+			// most what the test measured around Exec. Neither bound
+			// depends on how fast the box is (#1991).
+			start := time.Now()
 			got, err := tools.Exec(ctx, sb, ExecRequest{Command: "echo", Buffered: true})
-			if err != nil || got.Stdout != "hi" || got.DurationMS != 0 {
-				t.Fatalf("exec = %+v %v", got, err)
+			took := time.Since(start).Milliseconds()
+			if least := execZeroDelay.Milliseconds(); err != nil || got.Stdout != "hi" || got.DurationMS < least || got.DurationMS > took {
+				t.Fatalf("exec = %+v %v, want a duration from %d to %d ms", got, err, least, took)
 			}
 		}},
 		{"stream refused", "stream-500", func(t *testing.T, tools *Tools, sb *microvm.Sandbox) {
@@ -199,6 +205,10 @@ func toolsAgainst(t *testing.T, mode string) (*Tools, *microvm.Sandbox) {
 	return tools, sb
 }
 
+// execZeroDelay is how long the exec-zero stub waits before it answers, so
+// the time exec measures itself has a floor the test can check.
+const execZeroDelay = 5 * time.Millisecond
+
 type stubToolbox struct{ mode string }
 
 func (s stubToolbox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -232,6 +242,7 @@ func (s stubToolbox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "exec-bad":
 		fmt.Fprint(w, `nope`)
 	case "exec-zero":
+		time.Sleep(execZeroDelay)
 		fmt.Fprint(w, `{"exit_code":0,"stdout":"hi","duration_ms":0}`)
 	case "stream-500":
 		http.Error(w, "no", http.StatusInternalServerError)

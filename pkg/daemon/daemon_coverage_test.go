@@ -137,33 +137,22 @@ func TestRun_ProviderFactoryErrorReturnsError(t *testing.T) {
 	}
 }
 
+// A single-node Run with the SSH gateway on stops cleanly once it serves.
+// setBaseRunEnv puts the API and the gateway on free ports: this test used
+// to leave them on their defaults, [::]:21212 and [::]:2220, so it could
+// clash with a sandboxd on the same host. It also stopped Run after a
+// fixed 300 ms, which on a loaded host came before Run served.
 func TestRun_GracefulShutdown(t *testing.T) {
-	t.Setenv("SB_PAT_TOKEN", "test-token")
-	t.Setenv("SB_PUBLIC_HOST", "localhost")
-	statePath := filepath.Join(t.TempDir(), "state.db")
-	t.Setenv("SB_DB_PATH", statePath)
-	t.Setenv("SB_TOOLBOX_BINARY_PATH", "/bin/true")
-	mountsRoot := t.TempDir()
-	t.Setenv("SB_MOUNTS_ROOT", mountsRoot)
-	t.Setenv("SB_MOUNTS_CRED_DIR", filepath.Join(mountsRoot, "creds"))
-	t.Setenv("SB_SSH_HOST_KEY_PATH", filepath.Join(t.TempDir(), "ssh_host_ed25519_key"))
-	t.Setenv("SB_LISTEN_ADDR", "127.0.0.1:0")
-	// Allow config to default to single-node mixed mode when cluster is disabled.
+	_ = setBaseRunEnv(t)
 	t.Setenv("SB_ENABLE_CLUSTER", "false")
-	t.Setenv("SB_ENABLE_FIRECRACKER", "false")
 	t.Setenv("SB_ENABLE_WASM", "false")
-	t.Setenv("SB_ENABLE_CADDY", "false")
-	t.Setenv("SB_CREDENTIAL_ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() {
-		done <- Run(ctx, testLogger(), nil)
-	}()
-	time.Sleep(300 * time.Millisecond)
-	cancel()
-	if err := <-done; err != nil {
+	t.Setenv("SB_ENABLE_SSH_GATEWAY", "true")
+	served, err := runUntilServing(t, 0, nil, nil)
+	if err != nil {
 		t.Fatalf("Run returned error: %v", err)
+	}
+	if !served {
+		t.Fatal("Run stopped before it served")
 	}
 }
 
@@ -891,7 +880,6 @@ func TestCoverage95LiftRunErrorBranches(t *testing.T) {
 		t.Setenv("SB_RAFT_DATA_DIR", filepath.Join(paths.rootDir, "raft"))
 		t.Setenv("SB_GOSSIP_BIND_ADDR", "127.0.0.1:0")
 		t.Setenv("SB_GOSSIP_ADVERTISE_ADDR", "127.0.0.1:0")
-		t.Setenv("SB_SELF_API_ADVERTISE_URL", "http://127.0.0.1:8080")
 		t.Setenv("SB_ENABLE_WASM", "true")
 		t.Setenv("SB_WASM_RUN_DIR", filepath.Join(paths.rootDir, "wasm-run"))
 		t.Setenv("SB_WASM_MODULES_DIR", filepath.Join(paths.rootDir, "wasm-mod"))
@@ -964,7 +952,6 @@ func TestCoverage95LiftRunErrorBranches(t *testing.T) {
 		t.Setenv("SB_RAFT_DATA_DIR", raft)
 		t.Setenv("SB_GOSSIP_BIND_ADDR", "127.0.0.1:0")
 		t.Setenv("SB_GOSSIP_ADVERTISE_ADDR", "127.0.0.1:0")
-		t.Setenv("SB_SELF_API_ADVERTISE_URL", "http://127.0.0.1:8080")
 		if err := runUntilBootFails(t, nil); err == nil {
 			t.Fatal("expected cluster start failure")
 		}
@@ -1328,7 +1315,6 @@ func TestCoverage95RunExtendedWiringBranches(t *testing.T) {
 				t.Setenv("SB_GOSSIP_BIND_ADDR", "127.0.0.1:0")
 				t.Setenv("SB_RAFT_ADVERTISE_ADDR", "127.0.0.1:0")
 				t.Setenv("SB_GOSSIP_ADVERTISE_ADDR", "127.0.0.1:0")
-				t.Setenv("SB_SELF_API_ADVERTISE_URL", "http://127.0.0.1:8080")
 			}
 			if tc.name == "auto_import_pull_observer" {
 				t.Setenv("SB_AUTO_IMPORT_CLUSTER_PAT_PATH", paths.clusterPATPath)
@@ -1856,7 +1842,6 @@ func TestCoverage95MoreWiringAndRunBranches(t *testing.T) {
 			name: "docker_ready_socket",
 			setup: func(t *testing.T, paths runTestPaths) {
 				t.Setenv("SB_DOCKER_READY_SOCKET_ENABLED", "true")
-				t.Setenv("SB_DOCKER_READY_SOCKET_DIR", filepath.Join(paths.rootDir, "ready"))
 			},
 		},
 		{
@@ -1891,7 +1876,6 @@ func TestCoverage95MoreWiringAndRunBranches(t *testing.T) {
 				t.Setenv("SB_RAFT_ADVERTISE_ADDR", "127.0.0.1:0")
 				t.Setenv("SB_GOSSIP_ADVERTISE_ADDR", "127.0.0.1:0")
 				t.Setenv("SB_RAFT_DATA_DIR", filepath.Join(paths.rootDir, "raft"))
-				t.Setenv("SB_SELF_API_ADVERTISE_URL", "http://127.0.0.1:8080")
 				t.Setenv("SB_ENABLE_WASM", "true")
 				t.Setenv("SB_WASM_RUN_DIR", filepath.Join(paths.rootDir, "wasm-run"))
 				t.Setenv("SB_WASM_MODULES_DIR", filepath.Join(paths.rootDir, "wasm-modules"))

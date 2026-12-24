@@ -120,6 +120,7 @@ func TestPrepareReserveSelfCarriesReserveStages(t *testing.T) {
 	// The target side of a forward: the header names this node and the id.
 	fwd := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil)
 	fwd.Header.Set(HeaderTarget, "node-a")
+	fwd.Header.Set(cluster.HeaderForwarded, "1")
 	fwd.Header.Set(HeaderID, "sb-self")
 	target, ok := Prepare(httptest.NewRecorder(), fwd, svc, models.CreateSandboxRequest{Image: "alpine:3.20"}, nil, PrepareOptions{})
 	if !ok {

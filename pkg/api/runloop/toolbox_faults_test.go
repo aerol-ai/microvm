@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -376,13 +377,24 @@ func TestStreamHeartbeatAndMidStreamFailure(t *testing.T) {
 		t.Fatalf("stream = %q", rr.Body.String())
 	}
 
+	// The session reads start failing once the stream has started: its
+	// first live-output read (only the stream reads a running command's
+	// logs). A 100 ms timer used to set the fault, and when the stream
+	// started after the watcher had seen it fail, the stream's first state
+	// read went to the toolbox and the handler answered a plain 502.
 	var broken executionView
 	expectStatus(t, env.do(t, http.MethodPost, "/"+devbox.ID+"/execute_async", `{"command":"block-broken"}`, &broken), http.StatusOK)
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		env.toolbox.failAlways("GET /process/session/"+broken.ExecutionID, http.StatusInternalServerError)
-	}()
+	var breakOnce sync.Once
+	logs := "/process/session/" + broken.ExecutionID + "/command/"
+	env.toolbox.setBeforeServe(func(r *http.Request) {
+		if strings.Contains(r.URL.Path, logs) && strings.HasSuffix(r.URL.Path, "/logs") {
+			breakOnce.Do(func() {
+				env.toolbox.failAlways("GET /process/session/"+broken.ExecutionID, http.StatusInternalServerError)
+			})
+		}
+	})
 	rr = env.do(t, http.MethodGet, "/"+devbox.ID+"/executions/"+broken.ExecutionID+"/stream_stderr_updates", nil, nil)
+	env.toolbox.setBeforeServe(nil)
 	if !strings.Contains(rr.Body.String(), "event: error") {
 		t.Fatalf("stream = %q", rr.Body.String())
 	}
@@ -453,12 +465,19 @@ func TestDevboxEdgeFaults(t *testing.T) {
 	defer close(env.runtime.blockCreate)
 	var prov devboxView
 	expectStatus(t, env.do(t, http.MethodPost, "", `{}`, &prov), http.StatusOK)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	// The client leaves once the wait has read the devbox as provisioning
+	// and is about to sleep. A 30 ms deadline used to end this, and on a
+	// busy host it could end during the handler's own store read, which
+	// then wrote "context deadline exceeded".
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	sleeps := 0
+	env.h.testBeforeStatusSleep = func(string) { sleeps++; cancel() }
+	defer func() { env.h.testBeforeStatusSleep = nil }()
 	rr := httptest.NewRecorder()
 	env.h.waitForDevboxStatus(rr, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"statuses":["running"]}`)).WithContext(ctx), prov.ID)
-	if rr.Body.Len() != 0 {
-		t.Fatalf("abandoned wait wrote %s", rr.Body.String())
+	if rr.Body.Len() != 0 || sleeps != 1 {
+		t.Fatalf("abandoned wait wrote %s after %d sleeps, want nothing after 1", rr.Body.String(), sleeps)
 	}
 
 	execSQL(t, env.store, `DROP TABLE sandbox_compat_state`)

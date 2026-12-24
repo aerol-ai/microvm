@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"expvar"
 	"io"
 	"log/slog"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 	"github.com/aerol-ai/microvm/pkg/api/clusterroute"
 	"github.com/aerol-ai/microvm/pkg/capacity"
+	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/createtiming"
 	"github.com/aerol-ai/microvm/pkg/docker"
 	"github.com/aerol-ai/microvm/pkg/egresspolicy"
@@ -145,6 +147,11 @@ func (o PrepareOptions) metric(suffix string) string {
 	return prefix + "." + suffix
 }
 
+// unforwardedCreateRefused counts the creates Prepare refused because they
+// came with no forward marker: from a node acting as itself (node_create),
+// or naming a create target (create_target).
+var unforwardedCreateRefused = expvar.NewMap("aerolvm_cluster_create_unforwarded_refused_total")
+
 func Prepare(w http.ResponseWriter, r *http.Request, svc *service.Service, req models.CreateSandboxRequest, writeError ErrorWriter, opts PrepareOptions) (Decision, bool) {
 	if writeError == nil {
 		writeError = func(w http.ResponseWriter, status int, _, message string) {
@@ -162,6 +169,26 @@ func Prepare(w http.ResponseWriter, r *http.Request, svc *service.Service, req m
 	c := svc.Cluster()
 	if c == nil {
 		return Decision{}, true
+	}
+
+	// Who runs a create is decided on the forward, never on a call a node
+	// makes as itself. Every forward sets the marker (ForwardHTTP), so a
+	// node principal with none is a node calling for itself, and no node
+	// creates a user's sandbox that way: it would run with a node's host
+	// powers and no user behind it. The create target pair names the
+	// reservation another server made for its caller, so it too counts only
+	// on a forward. Both are refused before anything is read or reserved.
+	if r.Header.Get(cluster.HeaderForwarded) != "1" {
+		if access, ok := controlplane.AccessFromContext(r.Context()); ok && access.Principal.Kind == controlplane.PrincipalNode {
+			unforwardedCreateRefused.Add("node_create", 1)
+			writeMsg(w, http.StatusForbidden, "cluster: a node does not create sandboxes as itself")
+			return Decision{}, false
+		}
+		if strings.TrimSpace(r.Header.Get(HeaderTarget)) != "" || strings.TrimSpace(r.Header.Get(HeaderID)) != "" {
+			unforwardedCreateRefused.Add("create_target", 1)
+			writeMsg(w, http.StatusBadRequest, "cluster: a create target is taken only from a forwarded create")
+			return Decision{}, false
+		}
 	}
 
 	if targetNodeID := strings.TrimSpace(r.Header.Get(HeaderTarget)); targetNodeID != "" {
@@ -195,6 +222,15 @@ func Prepare(w http.ResponseWriter, r *http.Request, svc *service.Service, req m
 			return Decision{}, false
 		}
 		return Decision{ReservationID: sandboxID}, true
+	}
+
+	// The host powers a create asks for are checked here, against the
+	// caller this node authenticated, before any reservation or forward.
+	// The node that runs the create checks them again.
+	if err := service.CheckCreateHostPowers(r.Context(), req); err != nil {
+		cl := apihttp.Classify(err)
+		writeError(w, cl.Status, cl.Code, cl.Message)
+		return Decision{}, false
 	}
 
 	// A worker or gateway sends a create that names a platform volume to a
@@ -362,6 +398,9 @@ func Prepare(w http.ResponseWriter, r *http.Request, svc *service.Service, req m
 				writeMsg(w, http.StatusServiceUnavailable, err.Error())
 				return Decision{}, false
 			}
+			if writeOrchestratorUnreachable(w, err, writeError, opts.Logger) {
+				return Decision{}, false
+			}
 			writeMsg(w, http.StatusInternalServerError, "placement: "+err.Error())
 			return Decision{}, false
 		}
@@ -444,6 +483,9 @@ func Prepare(w http.ResponseWriter, r *http.Request, svc *service.Service, req m
 				w.Header().Set("Retry-After", strconv.Itoa(cluster.CapacityRetryAfterSeconds))
 			}
 			writeMsg(w, http.StatusServiceUnavailable, err.Error())
+			return Decision{}, false
+		}
+		if writeOrchestratorUnreachable(w, err, writeError, opts.Logger) {
 			return Decision{}, false
 		}
 		writeMsg(w, http.StatusInternalServerError, "placement: "+err.Error())
@@ -625,6 +667,14 @@ func sendCreateToServer(w http.ResponseWriter, r *http.Request, c cluster.Client
 	fw.ForwardToServerOnce(w, r)
 }
 
+// writeOrchestratorUnreachable answers a create step that needed the
+// control cell while this remote-mode node cannot reach it: 503
+// orchestrator_unreachable with Retry-After, not the 500 an unknown
+// placement error gets. Nothing was reserved, so a retry is safe.
+func writeOrchestratorUnreachable(w http.ResponseWriter, err error, writeError ErrorWriter, logger *slog.Logger) bool {
+	return errors.Is(err, cluster.ErrOrchestratorUnreachable) && WriteClassifiedError(w, err, writeError, logger)
+}
+
 // WriteClassifiedError answers err with apihttp.Classify's answer when the
 // table knows it, and reports whether it did. An error that only reaches
 // Classify's catch-all is left to the caller, which keeps its own answer
@@ -652,6 +702,11 @@ func WriteClassifiedError(w http.ResponseWriter, err error, writeError ErrorWrit
 // local create is rolled back.
 func WritePeerCallFailure(w http.ResponseWriter, err error, what string, writeError ErrorWriter, logger *slog.Logger) bool {
 	if !errors.Is(err, cluster.ErrPeerUnavailable) && !errors.Is(err, cluster.ErrPeerReplyLost) && !errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, cluster.ErrOrchestratorUnreachable) {
+		// A cut link wraps the failed dial: WriteClassifiedError answers it
+		// with its code (orchestrator_unreachable).
 		return false
 	}
 	if logger != nil {

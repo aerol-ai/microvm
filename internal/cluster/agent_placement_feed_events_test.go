@@ -211,6 +211,9 @@ func TestPlacementFeedWanted(t *testing.T) {
 		"an ingress with Caddy, no domain":      {config.Config{NodeRole: config.NodeRoleIngress, EnableCaddy: true}, false},
 		"an ingress with a domain, no Caddy":    {config.Config{NodeRole: config.NodeRoleIngress, Domain: "sbx.example.com"}, false},
 		"a worker with the edge, routing off":   {config.Config{NodeRole: config.NodeRoleWorker, EnableCaddy: true, Domain: "sbx.example.com"}, false},
+		// Phase 3 item 4: a remote gateway routes from the feed in a cut.
+		"a remote gateway": {config.Config{ClusterOrchestratorRemote: true, NodeRole: config.NodeRoleIngress}, true},
+		"a remote worker":  {config.Config{ClusterOrchestratorRemote: true, NodeRole: config.NodeRoleWorker}, false},
 	} {
 		if got := placementFeedWanted(tc.cfg); got != tc.want {
 			t.Errorf("%s = %v, want %v", name, got, tc.want)

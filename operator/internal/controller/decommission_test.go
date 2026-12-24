@@ -393,6 +393,53 @@ func TestDecommissionWaitsWhenARefusedWorkerCannotBeRead(t *testing.T) {
 	}
 }
 
+// The node read's 503 (#1990: a server that does not know the node and
+// could not check it with the leader) is no answer, for a worker the
+// operator never saw join too. A 404 there ends the moves at once, and the
+// pod goes with whatever the worker owns: so a 503 keeps the drain window,
+// and after the leader refuses the evacuate as not alive it does not end
+// the moves. Only the 404 that follows, the leader's own "unknown", does.
+func TestDecommissionOfAnUnseenWorkerWaitsOnA503(t *testing.T) {
+	c := bootstrapped(testCluster())
+	window := metav1.Duration{Duration: time.Minute}
+	c.Spec.WorkerPools[0].Decommission = v1.DecommissionSpec{DrainWindow: &window}
+	n := node("prod-general-uuuuu", v1.RoleWorker, "general", "z-a")
+	g := newNodeRig(t, c, n, machine("m1"))
+	g.api.evacuateLikeTheServer()
+	g.reconcile(n.Name)
+	got := g.node(n.Name)
+	got.Annotations = map[string]string{v1.AnnotationDecommission: "true"}
+	if err := g.cl.Update(context.Background(), got); err != nil {
+		t.Fatal(err)
+	}
+	g.running(g.pod(testWorkerNS, n.Name), "m1", false)
+	g.api.mu.Lock()
+	g.api.nodeErr = &aerolapi.Error{Status: http.StatusServiceUnavailable, Reason: "this server does not see the node yet, or could not check it with the cluster leader; retry shortly"}
+	g.api.mu.Unlock()
+	held := func(when, state string) {
+		t.Helper()
+		got := g.node(n.Name)
+		if len(g.api.deleted) != 0 || g.pod(testWorkerNS, n.Name) == nil || got.Status.State != state || !got.Status.LastUpdated.IsZero() {
+			t.Fatalf("%s: deleted %v, pod kept %v, state %s (%s)", when, g.api.deleted, g.pod(testWorkerNS, n.Name) != nil, got.Status.State, got.Status.Reason)
+		}
+	}
+	g.reconcile(n.Name)
+	held("in the drain window", v1.StateDraining)
+	g.now = g.now.Add(2 * time.Minute)
+	for range 2 {
+		g.reconcile(n.Name)
+	}
+	held("after a refused evacuate", v1.StateDecommissioning)
+
+	g.api.mu.Lock()
+	g.api.nodeErr = nil
+	g.api.mu.Unlock()
+	g.reconcile(n.Name)
+	if got := g.node(n.Name); got.Status.State != v1.StateRemoved || g.pod(testWorkerNS, n.Name) != nil {
+		t.Fatalf("the 404 that followed: state %s (%s), pod kept %v", got.Status.State, got.Status.Reason, g.pod(testWorkerNS, n.Name) != nil)
+	}
+}
+
 // A decommissioning worker whose pod goes while the leader refuses its
 // evacuate is lost(): the dead-owner failover has it. The refusal's
 // condition goes with it; lost() says what it waits for now (#1887 review).

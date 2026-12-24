@@ -29,6 +29,11 @@ var (
 	// sandboxes may have no DNS until an operator creates them again
 	// (template_recreate.go). Set by the start scan and by each list.
 	templatesNeedingRecreateGauge = expvar.NewInt("aerolvm_firecracker_templates_needing_recreate")
+	// templateResavesStuckGauge: 1 while the template snapshot re-save
+	// running now has run past its time limit, so the re-saves queued
+	// behind it wait (template_format.go). Set and cleared only under the
+	// re-save queue's lock.
+	templateResavesStuckGauge = expvar.NewInt("aerolvm_firecracker_template_resaves_stuck")
 
 	// Counters — incremented at terminal transitions in the reconciler,
 	// rebuild path, and puller. Rates over these power alert rules:

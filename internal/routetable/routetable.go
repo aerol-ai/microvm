@@ -10,7 +10,8 @@
 //	the data-route wall    Phase 4 d        yes    Callers: Orchestrator
 //	the action-log check   Phase 4 g        no     ActionLog
 //	the fleet-ticket check Phase 5 item 6   yes    Callers: FleetTicket,
-//	                                               Ticket, AerolOnRemoteCell
+//	                                               Ticket, AerolOnRemoteCell,
+//	                                               AerolOnServerNode
 //	the enrollment grants  Phase 5 item 3   yes    Callers: Enrollment
 //
 // The fleet-ticket check. Aerol's fleet manager keeps no standing token
@@ -19,11 +20,12 @@
 // A server of a remote cell (a link listener) takes one only on a row
 // with FleetTicket, and only when the ticket's action is the row's Ticket
 // (pkg/api fleet_ticket.go). So the row decides what Aerol may do on a
-// customer's cell. The rows give Aerol the rollout, node care and the
-// server join token; the customer's admin keeps placement deletes, node
-// deletes, the rest of token admin and the deny list. With the other rows
-// a break-in at Aerol can stop a rollout or cordon a node, but not
-// delete a sandbox. The server join token is the exception, by design: it
+// customer's cell. The rows give Aerol the rollout, node care, the server
+// join token, and taking a server out of the cell (delete, Raft removal,
+// "gone"); the customer's admin keeps placement deletes, the deletes of
+// their own gateways and workers, and the rest of token admin. With the
+// other rows a break-in at Aerol can stop a rollout or cordon a node, but
+// not delete a sandbox. The server join token is the exception, by design: it
 // seats a new server, and a server holds what Aerol's own servers on the
 // cell already hold (the CA key, a Raft seat). On a remote cell Aerol
 // runs those servers, so it adds a machine, not a new holder of that
@@ -134,6 +136,16 @@ type Row struct {
 	// operator token, which lives with Aerol's servers, are taken. A flat
 	// cluster and a single node keep the row's Callers as they are.
 	AerolOnRemoteCell bool
+	// AerolOnServerNode: on a server of a remote cell, the route is
+	// Aerol's when its {id} names one of the cell's servers, because it
+	// takes that server out of the cell or fences it (delete, Raft
+	// removal, "gone"). The leader decides which node is a server, from
+	// the cell's own records (internal/cluster server_node.go); a
+	// follower sends the customer's call there. Gateways and workers
+	// stay the customer admin's, and a ticket on such a row acts on a
+	// server only. A flat cluster and a single node keep the row's
+	// Callers as they are.
+	AerolOnServerNode bool
 	// BodyInPath: the route's {sha256} names the body's SHA-256 and the
 	// handler refuses any other bytes (a release file upload). A ticket's
 	// body hash is then checked against the path, so a file of up to
@@ -189,6 +201,15 @@ func fleet(action string) Row {
 func aerol(action string) Row {
 	r := fleet(action)
 	r.AerolOnRemoteCell = true
+	return r
+}
+
+// aerolServerNode is fleet, but on a remote cell the route is Aerol's
+// when it names a server (AerolOnServerNode), and a ticket for action
+// acts on a server only.
+func aerolServerNode(action string) Row {
+	r := fleet(action)
+	r.AerolOnServerNode = true
 	return r
 }
 
@@ -434,17 +455,25 @@ var apiRows = map[string]Row{
 	// Worker and gateway tokens stay the customer's admin's and the
 	// enrollment credential's.
 	"POST /v1/cluster/join-tokens": enrolled(fleet(ServerJoinTokenAction)),
+	// Taking a node out of the cell, or fencing it: a delete (a deny
+	// record, and Raft removal for a server), a Raft removal, and "gone"
+	// (its sandboxes may fail over while it may still run). On a remote
+	// cell these are Aerol's for a server, which Aerol runs, and the
+	// customer admin's for their gateways and workers (AerolOnServerNode);
+	// a ticket acts on a server only. Anywhere else the customer's admin
+	// keeps them for every node. The customer's own kill switch is the
+	// link itself (outbound 443), which they always hold.
+	"DELETE /v1/cluster/nodes/{id}":    enrolled(aerolServerNode("server.delete")),
+	"POST /v1/cluster/nodes/{id}/gone": enrolled(aerolServerNode("server.gone")),
+	"DELETE /v1/cluster/members/{id}":  aerolServerNode("server.remove"),
 	// The brake release (D23): the customer's admin, or the fleet manager
 	// with a ticket for cluster.brake-release. It frees only the nodes held
 	// at that moment, by ID, and is audited with its caller.
 	"POST /v1/cluster/brake/release": fleet("cluster.brake-release"),
 
 	// Fleet admin: writes that need the customer's admin. Placement
-	// deletes, node deletes, token admin (except a server join token) and
-	// the deny list are on this side by Phase 5 item 6's rule.
-	"DELETE /v1/cluster/nodes/{id}":                   enrolled(admin),
-	"POST /v1/cluster/nodes/{id}/gone":                enrolled(admin),
-	"DELETE /v1/cluster/members/{id}":                 admin, // deny list
+	// deletes, token admin (except a server join token) and the deletes of
+	// gateways and workers are on this side by Phase 5 item 6's rule.
 	"DELETE /v1/cluster/orphans/{id}":                 admin, // placement delete
 	"POST /v1/cluster/orphans/{id}/reclaim-local":     admin,
 	"DELETE /v1/cluster/join-tokens/{id}":             admin,
@@ -491,6 +520,7 @@ var apiRows = map[string]Row{
 	"GET /v1/cluster/internal/drain/{id}":                 peer,
 	"GET /v1/cluster/internal/drained-nodes":              peer,
 	"GET /v1/cluster/internal/enrollment-node/{id}":       peer,
+	"GET /v1/cluster/internal/node-detail/{id}":           peer,
 	"GET /v1/cluster/internal/node-storage-retirements":   peer,
 	"GET /v1/cluster/internal/placement-by-name/{name}":   peer,
 	"GET /v1/cluster/internal/placement/{id}":             peer,

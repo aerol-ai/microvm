@@ -115,6 +115,7 @@ func TestDaytonaForwardedRetryWithAReusedKey(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/daytona/sandbox", strings.NewReader(body))
 		req.Header.Set("Idempotency-Key", "job-5")
 		req.Header.Set(clustercreate.HeaderTarget, "owner")
+		req.Header.Set(cluster.HeaderForwarded, "1")
 		req.Header.Set(clustercreate.HeaderID, id)
 		h.createSandbox(rr, req)
 		return rr

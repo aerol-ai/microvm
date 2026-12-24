@@ -108,6 +108,7 @@ var enrollmentScopeRows = map[string]string{
 	"GET /v1/cluster/internal/drain/{id}":                      "-YY--",
 	"GET /v1/cluster/internal/drained-nodes":                   "-YY--",
 	"GET /v1/cluster/internal/enrollment-node/{id}":            "-YY--",
+	"GET /v1/cluster/internal/node-detail/{id}":                "-YY--",
 	"GET /v1/cluster/internal/move/{id}/bundle":                "-YY--",
 	"GET /v1/cluster/internal/node-storage-retirements":        "-YY--",
 	"GET /v1/cluster/internal/placement-by-name/{name}":        "-YY--",

@@ -349,10 +349,32 @@ func TestOrphanRetryBoundsAWalkThatFindsNoRoom(t *testing.T) {
 }
 
 // Creates keep landing while a backlog drains: each pass gives the leader
-// back the rest of its tick, so a create waits at most about one pass's
-// budget behind recovery, not the whole drain.
+// back the rest of its tick, so a create waits at most about one pass
+// behind recovery, not the whole drain.
+//
+// The test counts passes, not time (#1982). It used to allow 30
+// passes and a create of at most the budget plus 2 s, and a loaded box
+// broke it two ways:
+//   - A pass ends at its rate's moves or at orphanRetryBudget of wall
+//     time. Each move is a Raft write, so on a loaded machine a pass moves
+//     fewer and the drain needs more passes.
+//   - The room nodes' capacity was seeded once, as a heartbeat, and a
+//     capacity lease goes stale 15 s after its heartbeat. A drain that ran
+//     past that found no node with room, so its last passes moved none.
+//
+// Now the room nodes report before each pass, as live nodes do, and
+// every pass must move at least one orphan until none is left. A create
+// may see at most two passes end while it waits: the one it started in,
+// and the next, whose first move Raft can apply in the same batch as the
+// create. Any later pass proposes its moves after the create is applied,
+// so a third would need the create's goroutine to sit idle for a whole
+// pass. The last pass is not counted: it may move only the last orphan or
+// two, so it can be short. A create that waited behind the whole drain
+// sees every counted pass end. The rate of 20 moves a pass makes the
+// drain at least 15 passes, so that case stands out even on a fast
+// machine.
 func TestOrphanRetryLeavesRoomForCreates(t *testing.T) {
-	c, cleanup := newTestClusterWithRoleCfg(t, "srv-recovery-creates", config.NodeRoleServer, true, nil, orphanRetryRate(100))
+	c, cleanup := newTestClusterWithRoleCfg(t, "srv-recovery-creates", config.NodeRoleServer, true, nil, orphanRetryRate(20))
 	defer cleanup()
 	waitForLeader(t, c, 10*time.Second)
 	quietOrphanLoop(c)
@@ -370,11 +392,12 @@ func TestOrphanRetryLeavesRoomForCreates(t *testing.T) {
 	seedGossipView(t, c, room)
 
 	// Foreground creates, one after another, for as long as the drain runs.
+	// passEnds counts the passes that have ended, but for the last.
+	var passEnds atomic.Int64
 	stop := make(chan struct{})
 	type result struct {
-		n       int
-		slowest time.Duration
-		err     error
+		n, maxEnds int
+		err        error
 	}
 	done := make(chan result, 1)
 	go func() {
@@ -386,7 +409,7 @@ func TestOrphanRetryLeavesRoomForCreates(t *testing.T) {
 				return
 			default:
 			}
-			started := time.Now()
+			before := passEnds.Load()
 			err := c.applyCommand(context.Background(), command{Op: opPlace, SandboxID: fmt.Sprintf("sb-create-%04d", i),
 				OwnerNodeID: "room-0", IncarnationID: fmt.Sprintf("inc-create-%04d", i), Spec: &models.CreateSandboxRequest{Image: "alpine"}})
 			if err != nil {
@@ -395,26 +418,34 @@ func TestOrphanRetryLeavesRoomForCreates(t *testing.T) {
 				return
 			}
 			r.n++
-			r.slowest = max(r.slowest, time.Since(started))
+			r.maxEnds = max(r.maxEnds, int(passEnds.Load()-before))
 		}
 	}()
-	passes := 0
-	for c.fsm.orphanedRecoveryLen() > 0 && passes < 30 {
-		c.retryOrphanedRecoveries(context.Background())
+	// Each pass moves at least one, so n passes always drain n orphans.
+	passes, stalled := 0, false
+	for c.fsm.orphanedRecoveryLen() > 0 && passes < n && !stalled {
+		seedCapacityHeartbeats(c, room)
+		stalled = c.retryOrphanedRecoveries(context.Background()) == 0
 		passes++
+		if c.fsm.orphanedRecoveryLen() > 0 {
+			passEnds.Add(1)
+		}
 	}
 	close(stop)
 	r := <-done
 	if r.err != nil {
 		t.Fatalf("a create failed during the drain: %v", r.err)
 	}
-	if c.fsm.orphanedRecoveryLen() != 0 {
-		t.Fatalf("%d orphans left after %d passes", c.fsm.orphanedRecoveryLen(), passes)
+	if left := c.fsm.orphanedRecoveryLen(); left != 0 {
+		t.Fatalf("%d orphans left after %d passes (the last moved none: %v)", left, passes, stalled)
 	}
-	if r.n == 0 || r.slowest > orphanRetryBudget+2*time.Second {
-		t.Fatalf("creates during the drain: %d, slowest %s", r.n, r.slowest)
+	if passes < n/20 {
+		t.Fatalf("%d passes drained %d orphans, past the rate's 20 a pass", passes, n)
 	}
-	t.Logf("%d orphans moved in %d passes alongside %d creates (slowest %s)", n, passes, r.n, r.slowest)
+	if r.n == 0 || r.maxEnds > 2 {
+		t.Fatalf("creates during the drain: %d; one of them waited while %d of the %d passes ended", r.n, r.maxEnds, passes)
+	}
+	t.Logf("%d orphans moved in %d passes alongside %d creates (at most %d passes ended during one create)", n, passes, r.n, r.maxEnds)
 }
 
 // The index keeps one entry per row: the same orphan time again changes
