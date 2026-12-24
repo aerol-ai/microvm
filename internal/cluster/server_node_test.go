@@ -79,8 +79,12 @@ func TestServerNodeAtLeader(t *testing.T) {
 func TestServerNodeAtLeaderNeedsTheLeader(t *testing.T) {
 	follower, _ := newEgressInmemFollower(t)
 	c := &Cluster{nodeID: "eg-raft-follower", fsm: newPlacementFSM(), raft: &raftNode{raft: follower}}
-	if got, err := c.ServerNodeAtLeader(context.Background(), "srvn-any"); !errors.Is(err, ErrNotLeader) || got {
-		t.Fatalf("a follower: %v, %v", got, err)
+	// It answers before any barrier: one that passed would not make a
+	// follower's records the leader's.
+	barriers := 0
+	c.barrierHook = func(time.Duration) error { barriers++; return nil }
+	if got, err := c.ServerNodeAtLeader(context.Background(), "srvn-any"); !errors.Is(err, ErrNotLeader) || got || barriers != 0 {
+		t.Fatalf("a follower: %v, %v, %d barriers", got, err, barriers)
 	}
 	var nilCluster *Cluster
 	for name, c := range map[string]*Cluster{"nil": nilCluster, "empty": {}, "no raft": {fsm: newPlacementFSM()}, "no raft node": {fsm: newPlacementFSM(), raft: &raftNode{}}} {

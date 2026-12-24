@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strings"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
@@ -101,7 +100,7 @@ func (s *Server) serverNodeAtLeader(ctx context.Context, id string) (bool, error
 	if !ok {
 		return false, errors.New("server node rule: this server holds no Raft view")
 	}
-	return checker.ServerNodeAtLeader(ctx, strings.TrimSpace(id))
+	return checker.ServerNodeAtLeader(ctx, id)
 }
 
 // forwardCallToLeader sends a customer's call on a server-node route from
