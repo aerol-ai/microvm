@@ -270,13 +270,15 @@ func TestValidateRefusesVersion2(t *testing.T) {
 		"too many approval keys": with(func(s *State) {
 			s.ApprovalKeys = append(s.ApprovalKeys, ApprovalKey{ID: TokenKeyIDBit | 3, Seed: key(13), Created: 1, NotAfter: 2})
 		}),
-		"an approval id without the bit": with(func(s *State) { s.ApprovalKeys[1].ID = 2 }),
-		"an approval id a server's":      with(func(s *State) { s.ApprovalKeys[1].ID = 1<<31 | TokenKeyIDBit | 2 }),
-		"an approval id twice":           with(func(s *State) { s.ApprovalKeys[0].ID = s.ApprovalKeys[1].ID }),
-		"a short approval seed":          with(func(s *State) { s.ApprovalKeys[1].Seed = s.ApprovalKeys[1].Seed[:31] }),
-		"an approval key with no time":   with(func(s *State) { s.ApprovalKeys[1].Created = 0 }),
-		"no current approval key":        with(func(s *State) { s.ApprovalKeys[1].NotAfter = 1_800_090_000 }),
-		"two current approval keys":      with(func(s *State) { s.ApprovalKeys[0].NotAfter = 0 }),
+		"an approval id without the bit":                  with(func(s *State) { s.ApprovalKeys[1].ID = 2 }),
+		"an approval id a server's":                       with(func(s *State) { s.ApprovalKeys[1].ID = 1<<31 | TokenKeyIDBit | 2 }),
+		"an approval id twice":                            with(func(s *State) { s.ApprovalKeys[0].ID = s.ApprovalKeys[1].ID }),
+		"a short approval seed":                           with(func(s *State) { s.ApprovalKeys[1].Seed = s.ApprovalKeys[1].Seed[:31] }),
+		"an approval key with no time":                    with(func(s *State) { s.ApprovalKeys[1].Created = 0 }),
+		"no current approval key":                         with(func(s *State) { s.ApprovalKeys[1].NotAfter = 1_800_090_000 }),
+		"two current approval keys":                       with(func(s *State) { s.ApprovalKeys[0].NotAfter = 0 }),
+		"an approval key with the token key's seed":       with(func(s *State) { s.ApprovalKeys[1].Seed = key(8) }),
+		"an approval key with a retired token key's seed": with(func(s *State) { s.ApprovalKeys[0].Seed = key(7) }),
 		// Only an approval key makes an approval.
 		"a floor with no approval key":         with(func(s *State) { s.ApprovalKeys = nil }),
 		"a floor at version 0":                 with(func(s *State) { s.Identity.Version = 0 }),

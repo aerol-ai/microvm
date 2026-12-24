@@ -45,6 +45,13 @@ import (
 // signs with it, but never writes over it (Store.Save), so it cannot drop
 // what it does not know. A version 1 state is read as it is and written
 // back as version 2.
+//
+// That holds only while a later version never loosens a rule Validate runs
+// here (more approval keys, a longer list): this build checks a newer
+// state by its own rules, and one that breaks them reads as ErrUnreadable,
+// which also stops this gateway signing sandbox tokens until it is
+// upgraded. So a later version adds fields and tightens rules, never
+// loosens one.
 const StateVersion = 2
 
 // MaxApprovalKeys bounds the approval keys a state holds: the current one
@@ -53,14 +60,20 @@ const MaxApprovalKeys = 2
 
 // The revoked-token list's bounds. Every entry leaves when its token
 // expires, and a gateway-made token on a split cell always expires within
-// its max lifetime (at most a year), so the list drains by itself.
+// a year (the signed record's own rule, internal/identity
+// MaxSignedTokenLifetime), so the list drains by itself.
 //
 // RevokedCreateLimit is where token creates stop (503 and an alert) until
 // entries expire. A revoke still writes past it: refusing a revoke would
 // keep a token the customer wants gone. MaxRevoked is the hard bound that
 // keeps the sealed state inside a Secret's 1 MiB with room to spare (see
-// TestLargestStateFitsTheSecret); the gap between the two is for revokes
-// of tokens made before creates stopped.
+// TestLargestStateFitsTheSecret).
+//
+// So that a revoke never meets MaxRevoked, the gateway's token create
+// (4i part 3) also refuses a create, with the same 503 and alert, while
+// len(Revoked) plus the live tokens the gateways made is MaxRevoked or
+// more. Then every live token can still be revoked: "revoke all" after a
+// leak always writes, however many tokens there are.
 const (
 	RevokedCreateLimit = 10_000
 	MaxRevoked         = 20_000
@@ -221,6 +234,16 @@ func (s State) Validate() error {
 	if len(s.ApprovalKeys) > 0 {
 		if err := validateKeys("approval", s.ApprovalKeys); err != nil {
 			return err
+		}
+		// An approval key is a key of its own, never a token key under
+		// another name: one that repeats a token key's seed would sign
+		// records and approvals with a key that also signs sandbox tokens.
+		for _, a := range s.ApprovalKeys {
+			for _, k := range s.TokenKeys {
+				if bytes.Equal(a.Seed, k.Seed) {
+					return fmt.Errorf("%w: approval key %d repeats token key %d's seed", ErrInvalid, a.ID, k.ID)
+				}
+			}
 		}
 	}
 	if s.Identity != nil {
