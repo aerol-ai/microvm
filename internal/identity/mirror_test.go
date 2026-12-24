@@ -252,6 +252,86 @@ func TestTokenMirrorStaleness(t *testing.T) {
 	}
 }
 
+// TestTokenMirrorRevokeDuringACutAppliesOnReconnect: a remote-mode mirror
+// (6 h limit, config DefaultRemoteIdentityMaxStale) keeps tokens working
+// through a link cut, and a token revoked during the cut stops working at
+// the first good sync after it: the delta replays the revoke. Past the
+// limit no token is vouched for.
+func TestTokenMirrorRevokeDuringACutAppliesOnReconnect(t *testing.T) {
+	const remoteLimit = 6 * time.Hour
+	feed := newFakeFeed()
+	_, a := mint(t, "a", "payments", controlplane.RoleRunner)
+	a = feed.put(a)
+	_, b := mint(t, "b", "payments", controlplane.RoleRunner)
+	b = feed.put(b)
+	clock := &mirrorClock{now: testNow}
+	m := NewTokenMirror(feed, MirrorConfig{Now: clock.Now, MaxStale: remoteLimit})
+	mustSync(t, m)
+
+	// The cut: every poll fails, and the cell revokes a.
+	feed.changesErr = errors.New("link cut")
+	feed.del(a.ID)
+	clock.advance(5 * time.Hour)
+	if err := m.Sync(t.Context()); err == nil {
+		t.Fatal("a poll in the cut reports the error")
+	}
+	for _, id := range []string{a.ID, b.ID} {
+		if found, fresh := lookupState(m, id); !found || !fresh {
+			t.Fatalf("5 h into the cut: %s found=%v fresh=%v, want it still working", id, found, fresh)
+		}
+	}
+
+	// The link is back.
+	feed.changesErr = nil
+	mustSync(t, m)
+	if found, _ := lookupState(m, a.ID); found {
+		t.Fatal("a token revoked during the cut still works after the reconnect")
+	}
+	if found, fresh := lookupState(m, b.ID); !found || !fresh {
+		t.Fatalf("after the reconnect: b found=%v fresh=%v, want it working", found, fresh)
+	}
+
+	// A cut longer than the limit: nothing is vouched for.
+	feed.changesErr = errors.New("link cut")
+	clock.advance(remoteLimit + time.Second)
+	if _, fresh := lookupState(m, b.ID); fresh {
+		t.Fatal("past the limit a token is still vouched for")
+	}
+}
+
+// TestTokenMirrorStaleFloor: StaleFloor (the cut-off grant's life, Phase 3
+// item 6) raises the limit when it is longer than MaxStale and never
+// lowers it.
+func TestTokenMirrorStaleFloor(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		floor func() time.Duration
+		limit time.Duration
+	}{
+		{name: "no floor", limit: DefaultMaxStale},
+		{name: "a floor longer than MaxStale", floor: func() time.Duration { return 2 * time.Hour }, limit: 2 * time.Hour},
+		{name: "a floor shorter than MaxStale", floor: func() time.Duration { return 10 * time.Second }, limit: DefaultMaxStale},
+		{name: "a zero floor", floor: func() time.Duration { return 0 }, limit: DefaultMaxStale},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			feed := newFakeFeed()
+			_, a := mint(t, "a", "payments", controlplane.RoleRunner)
+			a = feed.put(a)
+			clock := &mirrorClock{now: testNow}
+			m := NewTokenMirror(feed, MirrorConfig{Now: clock.Now, StaleFloor: tc.floor})
+			mustSync(t, m)
+			clock.advance(tc.limit)
+			if _, fresh := lookupState(m, a.ID); !fresh {
+				t.Fatalf("at the limit (%v) the copy is not fresh", tc.limit)
+			}
+			clock.advance(time.Second)
+			if _, fresh := lookupState(m, a.ID); fresh {
+				t.Fatalf("past the limit (%v) the copy is still fresh", tc.limit)
+			}
+		})
+	}
+}
+
 // TestTokenMirrorResnapshot: a cursor older than the server's ring asks for
 // a page walk, which the mirror does on its next step.
 func TestTokenMirrorResnapshot(t *testing.T) {
@@ -539,6 +619,33 @@ func TestMirrorAgeMetric(t *testing.T) {
 	defer activeMirror.Store(nil)
 	if v.String() != "7" {
 		t.Fatalf("age = %s, want 7", v.String())
+	}
+}
+
+// The limit gauge is the node's own: 0 with no mirror, MaxStale, or the
+// floor when that is longer.
+func TestMirrorMaxStaleMetric(t *testing.T) {
+	v := expvar.Get("aerolvm_identity_mirror_max_stale_seconds")
+	if v == nil {
+		t.Fatal("limit metric not published")
+	}
+	activeMirror.Store(nil)
+	defer activeMirror.Store(nil)
+	if v.String() != "0" {
+		t.Fatalf("no mirror: %s", v.String())
+	}
+	for _, tc := range []struct {
+		cfg  MirrorConfig
+		want string
+	}{
+		{MirrorConfig{}, "60"},
+		{MirrorConfig{MaxStale: 6 * time.Hour}, "21600"},
+		{MirrorConfig{StaleFloor: func() time.Duration { return 2 * time.Hour }}, "7200"},
+	} {
+		activeMirror.Store(NewTokenMirror(newFakeFeed(), tc.cfg))
+		if v.String() != tc.want {
+			t.Fatalf("%+v: limit = %s, want %s", tc.cfg, v.String(), tc.want)
+		}
 	}
 }
 

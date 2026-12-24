@@ -379,3 +379,51 @@ func TestReconcileBackfillsMissingPlacementForManagedLocalSandbox(t *testing.T) 
 		t.Fatalf("ownership replay was not idempotent; calls = %d", len(recorder.asserted))
 	}
 }
+
+// refusingLeaderCluster is node-n's cluster while the raft leader refuses
+// leader reads: it won an election and its term's barrier has not returned
+// (cluster.LeaderReadReady).
+type refusingLeaderCluster struct {
+	*cluster.Noop
+	asked int
+}
+
+func (c *refusingLeaderCluster) AuthoritativePlacementsByIDs(context.Context, []string) (map[string]cluster.Placement, error) {
+	c.asked++
+	return nil, cluster.ErrLeaderReadNotReady
+}
+
+// Right after an election the new leader's copy can name a sandbox's owner
+// from before a failover, and this sweep destroys a local copy whose
+// placement names another owner. The leader refuses that read until its
+// term's barrier returns (cluster.LeaderReadReady); this pins the other
+// half: a refused read keeps the running copy, runtime and row, for the
+// next pass to decide.
+func TestReconcileStaleOwnershipKeepsTheCopyWhileTheLeaderIsNotReady(t *testing.T) {
+	ctx := context.Background()
+	rt := &recordingRuntime{}
+	svc, st, _ := newServiceRuntimeHarness(t, rt)
+	svc.cfg.EnableCluster = true
+	refusing := &refusingLeaderCluster{Noop: cluster.NewNoop("node-n", "http://node-n", "")}
+	svc.AttachCluster(refusing)
+	now := time.Now().UTC()
+	if err := st.Create(ctx, &models.Sandbox{
+		ID: "sb-window", Image: "alpine", Status: models.SandboxStatusStarted,
+		Runtime: models.RuntimeDocker, ContainerID: "ctr-sb-window", ContainerIP: "10.0.0.9",
+		AuditIncarnationID: "inc-sb-window", CreatedAt: now.Add(-3 * time.Hour), UpdatedAt: now, LastActiveAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	svc.reconcileStaleOwnership(ctx)
+
+	if refusing.asked == 0 {
+		t.Fatal("the sweep never asked the leader")
+	}
+	if len(rt.destroyIDs) != 0 {
+		t.Fatalf("destroyed %v on a refused leader read", rt.destroyIDs)
+	}
+	if _, err := st.Get(ctx, "sb-window"); err != nil {
+		t.Fatalf("the row is gone after a refused leader read: %v", err)
+	}
+}

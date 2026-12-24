@@ -1,0 +1,65 @@
+# promtool unit tests for SandboxdIdentityMirrorRefusingTokens
+# (sandboxd-alerts.yml): it fires past the node's own token-mirror limit,
+# 60 s on a flat cluster and 6 h on a remote-mode node
+# (plans/managed-sandbox-plane.md Phase 3 item 4), and holds a node too old
+# to publish its limit to 60 s. alerts_test.go runs them when promtool is
+# on PATH.
+rule_files:
+  - ../sandboxd-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      # A flat node 90 s behind: past its 60 s limit.
+      - series: 'aerolvm_identity_mirror_age_seconds{instance="flat:21212",job="sandboxd"}'
+        values: '90x10'
+      - series: 'aerolvm_identity_mirror_max_stale_seconds{instance="flat:21212",job="sandboxd"}'
+        values: '60x10'
+      # A remote-mode node an hour into a cut: tokens still work.
+      - series: 'aerolvm_identity_mirror_age_seconds{instance="cut:21212",job="sandboxd"}'
+        values: '3600x10'
+      - series: 'aerolvm_identity_mirror_max_stale_seconds{instance="cut:21212",job="sandboxd"}'
+        values: '21600x10'
+      # A remote-mode node past its 6 h limit.
+      - series: 'aerolvm_identity_mirror_age_seconds{instance="long:21212",job="sandboxd"}'
+        values: '22000x10'
+      - series: 'aerolvm_identity_mirror_max_stale_seconds{instance="long:21212",job="sandboxd"}'
+        values: '21600x10'
+      # A node too old to publish its limit, 90 s behind: held to 60 s.
+      - series: 'aerolvm_identity_mirror_age_seconds{instance="old:21212",job="sandboxd"}'
+        values: '90x10'
+      # A node with no mirror publishes 0 and 0.
+      - series: 'aerolvm_identity_mirror_age_seconds{instance="server:21212",job="sandboxd"}'
+        values: '0x10'
+      - series: 'aerolvm_identity_mirror_max_stale_seconds{instance="server:21212",job="sandboxd"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: SandboxdIdentityMirrorRefusingTokens
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: identity
+              instance: "flat:21212"
+            exp_annotations:
+              summary: "API tokens are refused on a node: its token mirror is stale"
+              description: "The token mirror on flat:21212 is 90s old, past SB_IDENTITY_MAX_STALE. Every avm_ token gets 503 there except metrics scrapes; SSO and the PAT still work."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/identity-and-access.md#mirrorstale"
+          - exp_labels:
+              severity: critical
+              component: identity
+              instance: "long:21212"
+            exp_annotations:
+              summary: "API tokens are refused on a node: its token mirror is stale"
+              description: "The token mirror on long:21212 is 22000s old, past SB_IDENTITY_MAX_STALE. Every avm_ token gets 503 there except metrics scrapes; SSO and the PAT still work."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/identity-and-access.md#mirrorstale"
+          - exp_labels:
+              severity: critical
+              component: identity
+              instance: "old:21212"
+            exp_annotations:
+              summary: "API tokens are refused on a node: its token mirror is stale"
+              description: "The token mirror on old:21212 is 90s old, past SB_IDENTITY_MAX_STALE. Every avm_ token gets 503 there except metrics scrapes; SSO and the PAT still work."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/identity-and-access.md#mirrorstale"

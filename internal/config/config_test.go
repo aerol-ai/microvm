@@ -54,6 +54,7 @@ func TestLoadCases(t *testing.T) {
 			"SB_CLUSTER_RESERVE_APPLY_LIMIT",
 			"SB_CLUSTER_ORPHAN_RETRY_RATE",
 			"SB_CLUSTER_EXTERNAL_CA",
+			"SB_CLUSTER_RAFT_REQUIRE_ROLE",
 			"SB_IMAGE_PULL_MAX_CONCURRENT",
 			"SB_IMAGE_PULL_FAILURE_BACKOFF",
 			"SB_DATA_PLANE_ADVERTISE_HOST",
@@ -138,6 +139,11 @@ func TestLoadCases(t *testing.T) {
 				}
 				if cfg.ClusterExternalCA {
 					t.Fatal("expected the external-CA mode off by default")
+				}
+				// Off in every mode: enterprise mode does not refuse scripted
+				// clusters, whose certificates name no role.
+				if cfg.ClusterRaftRequireRole {
+					t.Fatal("expected SB_CLUSTER_RAFT_REQUIRE_ROLE off by default")
 				}
 				if cfg.ClusterReserveApplyLimit != 256 {
 					t.Fatalf("expected default ClusterReserveApplyLimit=256, got %d", cfg.ClusterReserveApplyLimit)
@@ -1217,6 +1223,21 @@ func TestClusterCredentialKeyValidation(t *testing.T) {
 		}
 	})
 
+	// #1994: the keys a node opens with while a cell moves to another AWS
+	// KMS key, by key id or key ARN.
+	t.Run("secret_provider_awskms_decrypt_keys", func(t *testing.T) {
+		dir := t.TempDir()
+		setClusterDefaults(t, filepath.Join(dir, "cred.key"))
+		t.Setenv("SB_CREDENTIAL_ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+		t.Setenv("SB_SECRET_PROVIDER", "awskms")
+		t.Setenv("SB_SECRET_AWS_KMS_KEY_ID", "alias/aerolvm")
+		t.Setenv("SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS", "key-a, ,arn:aws:kms:test-region:test-account:key/key-b")
+		cfg, err := Load()
+		if err != nil || strings.Join(cfg.SecretAWSkmsDecryptKeyIDs, ",") != "key-a,arn:aws:kms:test-region:test-account:key/key-b" {
+			t.Fatalf("decrypt keys = %q %v", cfg.SecretAWSkmsDecryptKeyIDs, err)
+		}
+	})
+
 	t.Run("secret_provider_awskms_requires_key", func(t *testing.T) {
 		dir := t.TempDir()
 		setClusterDefaults(t, filepath.Join(dir, "cred.key"))
@@ -2186,6 +2207,25 @@ func TestAuditExportShutdownDrainSetting(t *testing.T) {
 		}
 		if cfg.AuditExportShutdownDrain != tc.want {
 			t.Fatalf("SB_AUDIT_EXPORT_SHUTDOWN_DRAIN=%q: %s, want %s", tc.env, cfg.AuditExportShutdownDrain, tc.want)
+		}
+	}
+}
+
+// SB_CLUSTER_RAFT_REQUIRE_ROLE turns the Raft role check strict; it stays
+// off in enterprise mode, which does not refuse scripted clusters.
+func TestClusterRaftRequireRole(t *testing.T) {
+	t.Setenv("SB_PAT_TOKEN", "token")
+	for _, tc := range []struct {
+		env  string
+		want bool
+	}{{"", false}, {"false", false}, {"true", true}} {
+		t.Setenv("SB_CLUSTER_RAFT_REQUIRE_ROLE", tc.env)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.ClusterRaftRequireRole != tc.want {
+			t.Fatalf("SB_CLUSTER_RAFT_REQUIRE_ROLE=%q: %v, want %v", tc.env, cfg.ClusterRaftRequireRole, tc.want)
 		}
 	}
 }

@@ -271,3 +271,61 @@ func TestRolloutRecordHelpers(t *testing.T) {
 		t.Fatal("helpers")
 	}
 }
+
+// An apply to the current rollout's target with another scope
+// (rolloutScopeFSMOpsVersion), in every state and for every pair of
+// scopes: after a servers-only finalize the other halves start a new
+// rollout; a rollback in flight or over answers as for any apply; a
+// whole-cluster or data-plane rollout finalizing or finalized answers as
+// done; anything else is a rollout of another scope in flight, refused.
+func TestRolloutApplyWithAnotherScope(t *testing.T) {
+	scopes := []string{upgradewire.ScopeAll, upgradewire.ScopeServers, upgradewire.ScopeDataPlane}
+	for _, state := range allRolloutStates[1:] {
+		for _, cur := range scopes {
+			for _, ev := range scopes {
+				r := rolloutIn(state)
+				r.Scope = cur
+				got := decideRollout(r, rolloutEvent{Kind: evApply, Target: "v2", Scope: ev})
+				same := decideRollout(rolloutIn(state), rolloutEvent{Kind: evApply, Target: "v2"})
+				var want string
+				switch {
+				case cur == ev:
+					want = same.Outcome
+				case state == upgradewire.StateRollingBack || state == upgradewire.StateRolledBack:
+					want = same.Outcome
+				case cur == upgradewire.ScopeServers && state == upgradewire.StateFinalized:
+					want = outcomeNew
+				case cur != upgradewire.ScopeServers && (state == upgradewire.StateFinalized || state == upgradewire.StateFinalizing):
+					want = outcomeNoop
+				default:
+					want = outcomeRefused
+				}
+				if got.Outcome != want {
+					t.Errorf("%s %q rollout, apply %q = %+v, want %s", state, cur, ev, got, want)
+				}
+				if want == outcomeRefused && cur != ev && state != upgradewire.StateRollingBack && (got.Code != upgradewire.ErrCodeRolloutConflict || !strings.Contains(got.Reason, scopeName(cur)) || !strings.Contains(got.Reason, scopeTarget(ev))) {
+					t.Errorf("%s %q rollout, apply %q: refusal %+v names neither scope", state, cur, ev, got)
+				}
+				// Another target is never about scopes.
+				other := decideRollout(r, rolloutEvent{Kind: evApply, Target: "v3", Scope: ev})
+				if base := decideRollout(rolloutIn(state), rolloutEvent{Kind: evApply, Target: "v3"}); other.Outcome != base.Outcome {
+					t.Errorf("%s %q rollout, apply %q to another target = %s, want %s", state, cur, ev, other.Outcome, base.Outcome)
+				}
+			}
+		}
+	}
+	if got := decideRollout(nil, rolloutEvent{Kind: evApply, Target: "v2", Scope: upgradewire.ScopeServers}); got.Outcome != outcomeNew {
+		t.Fatalf("a first rollout with a scope = %+v", got)
+	}
+	for scope, tiers := range map[string]string{upgradewire.ScopeAll: "server ingress worker", upgradewire.ScopeServers: "server", upgradewire.ScopeDataPlane: "ingress worker"} {
+		var held []string
+		for _, tier := range []string{rolloutTierServer, rolloutTierIngress, rolloutTierWorker} {
+			if scopeHoldsTier(scope, tier) {
+				held = append(held, tier)
+			}
+		}
+		if strings.Join(held, " ") != tiers {
+			t.Errorf("scope %q holds %v, want %s", scope, held, tiers)
+		}
+	}
+}

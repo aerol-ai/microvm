@@ -118,48 +118,147 @@ var errIdentityRoleRemoved = errors.New("the role tag was removed from the allow
 // server's refusal to sign for a tag no longer allowed (410).
 var ErrIdentityRoleRemoved = errIdentityRoleRemoved
 
+// identityPushes is the set of sandboxes a push runs for: one run at a time
+// per sandbox. A push asked for while one runs (a start while the create's
+// push, or the refresher's, is still finishing) is not dropped: it marks the
+// run, and the run pushes once more before it lets go (#2034). A push that
+// was running may have gone to the sandbox before its stop, so only a push
+// that starts after the request is sure to reach the started one. Requests
+// made during one push all fold into that one more push, so a burst of
+// starts costs at most one extra push and never a second goroutine.
+type identityPushes struct {
+	mu sync.Mutex
+	// runs holds the sandboxes a push runs for, and whether one more push
+	// was asked for during it.
+	runs map[string]identityPushRun
+}
+
+// identityPushRun is one sandbox's run. again, not an empty why, says no
+// push was asked for: a request is kept whatever its why (#2045).
+type identityPushRun struct {
+	again bool
+	why   string
+}
+
+// claim takes the sandbox for a push, if none runs for it.
+func (p *identityPushes) claim(id string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, busy := p.runs[id]; busy {
+		return false
+	}
+	if p.runs == nil {
+		p.runs = map[string]identityPushRun{}
+	}
+	p.runs[id] = identityPushRun{}
+	return true
+}
+
+// request takes the sandbox for a push, as claim does. If a push runs for
+// it already, it asks that run for one more push, for why, and reports false.
+func (p *identityPushes) request(id, why string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, busy := p.runs[id]; busy {
+		p.runs[id] = identityPushRun{again: true, why: why}
+		return false
+	}
+	if p.runs == nil {
+		p.runs = map[string]identityPushRun{}
+	}
+	p.runs[id] = identityPushRun{}
+	return true
+}
+
+// release ends a push. If a push was asked for meanwhile, the caller keeps
+// the sandbox and must run it: release clears the request and returns its
+// why. Otherwise it lets go. The check and the let-go are one step under
+// the lock, so a request can never land between them and be lost.
+func (p *identityPushes) release(id string) (why string, again bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if run := p.runs[id]; run.again {
+		p.runs[id] = identityPushRun{}
+		return run.why, true
+	}
+	delete(p.runs, id)
+	return "", false
+}
+
+// busy reports whether a push runs for the sandbox.
+func (p *identityPushes) busy(id string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, busy := p.runs[id]
+	return busy
+}
+
 // pushIdentityTokenSoon delivers a token to one sandbox in the background,
 // retrying while its toolbox comes up (the first token after a create, and
-// a start's). A push already running for the sandbox makes this a no-op.
+// a start's). If a push already runs for the sandbox, that run pushes once
+// more when it ends.
 func (s *Service) pushIdentityTokenSoon(id, why string) {
 	if !s.IdentityEnabled() || id == "" {
 		return
 	}
-	if _, busy := s.identity.inflight.LoadOrStore(id, struct{}{}); busy {
+	if !s.identity.pushes.request(id, why) {
 		return
 	}
-	go func() {
-		defer s.identity.inflight.Delete(id)
-		started := time.Now()
-		ctx, cancel := context.WithTimeout(context.Background(), identityPushWindow)
-		defer cancel()
-		backoff := 100 * time.Millisecond
-		for {
-			done, err := s.pushIdentityTokenByID(ctx, id, why)
-			if done {
-				if err == nil && why == identityPushFirst {
-					identityFirstTokenLatency.Observe(time.Since(started))
-				}
-				return
-			}
-			select {
-			case <-ctx.Done():
-				s.logger.Warn("identity: token not delivered yet; the refresher will retry", "sandbox_id", id, "why", why, "error", err)
-				return
-			case <-time.After(backoff):
-			}
-			if backoff < 2*time.Second {
-				backoff *= 2
-			}
+	go s.runIdentityPushes(id, why)
+}
+
+// runIdentityPushes owns the sandbox's run: it pushes, then pushes again
+// for as long as pushes were asked for during the last one.
+func (s *Service) runIdentityPushes(id, why string) {
+	for {
+		s.pushIdentityTokenWithRetry(id, why)
+		next, again := s.endIdentityPush(id)
+		if !again {
+			return
 		}
-	}()
+		why = next
+	}
+}
+
+// endIdentityPush is release, after the afterPush seam.
+func (s *Service) endIdentityPush(id string) (why string, again bool) {
+	if s.identity.afterPush != nil {
+		s.identity.afterPush(id)
+	}
+	return s.identity.pushes.release(id)
+}
+
+// pushIdentityTokenWithRetry is one push: it retries within
+// identityPushWindow while the toolbox comes up.
+func (s *Service) pushIdentityTokenWithRetry(id, why string) {
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), identityPushWindow)
+	defer cancel()
+	backoff := 100 * time.Millisecond
+	for {
+		done, err := s.pushIdentityTokenByID(ctx, id, why)
+		if done {
+			if err == nil && why == identityPushFirst {
+				identityFirstTokenLatency.Observe(time.Since(started))
+			}
+			return
+		}
+		select {
+		case <-ctx.Done():
+			s.logger.Warn("identity: token not delivered yet; the refresher will retry", "sandbox_id", id, "why", why, "error", err)
+			return
+		case <-time.After(backoff):
+		}
+		if backoff < 2*time.Second {
+			backoff *= 2
+		}
+	}
 }
 
 // identityPushInFlight reports whether a push is running for the sandbox
 // now: the first token's, a start's, or the refresher's.
 func (s *Service) identityPushInFlight(id string) bool {
-	_, busy := s.identity.inflight.Load(id)
-	return busy
+	return s.identity.pushes.busy(id)
 }
 
 // programHoldAfterStart is how long a started sandbox's agent may hold its
@@ -460,10 +559,16 @@ func (s *Service) refreshIdentityTokens(ctx context.Context) int {
 }
 
 func (s *Service) refreshOne(ctx context.Context, row store.SandboxIdentity) bool {
-	if _, busy := s.identity.inflight.LoadOrStore(row.SandboxID, struct{}{}); busy {
+	if !s.identity.pushes.claim(row.SandboxID) {
 		return false
 	}
-	defer s.identity.inflight.Delete(row.SandboxID)
+	defer func() {
+		// A start during this push asked for a push of its own: this one
+		// may have gone to the sandbox before its stop.
+		if why, again := s.endIdentityPush(row.SandboxID); again {
+			go s.runIdentityPushes(row.SandboxID, why)
+		}
+	}()
 	sb, err := s.store.Get(ctx, row.SandboxID)
 	if err != nil || sb.Status != models.SandboxStatusStarted {
 		return false

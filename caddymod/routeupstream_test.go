@@ -26,6 +26,7 @@ import (
 // answer is how the stub responder answers one name.
 type answer struct {
 	ip    string        // the A record; empty (and no rcode) is NODATA
+	cname string        // a CNAME record instead (an owner known by name)
 	rcode int           // an error rcode instead of an answer
 	delay time.Duration // before answering
 	drop  bool          // never answer
@@ -82,6 +83,11 @@ func (s *stubResponder) serve(w dns.ResponseWriter, req *dns.Msg) {
 		m.Rcode = dns.RcodeNameError
 	case a.rcode != 0:
 		m.Rcode = a.rcode
+	case a.cname != "":
+		m.Answer = append(m.Answer, &dns.CNAME{
+			Hdr:    dns.RR_Header{Name: q.Name, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 1},
+			Target: dns.Fqdn(a.cname),
+		})
 	case a.ip != "" && q.Qtype == dns.TypeA:
 		m.Answer = append(m.Answer, &dns.A{
 			Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 1},

@@ -33,7 +33,7 @@ var ErrNoGateway = errors.New("cluster agent: no live gateway to send the call t
 // IngressClientForPeer is ClientForPeer that also requires the peer's
 // certificate to name the ingress role.
 func IngressClientForPeer(base *http.Client, nodeID string) *http.Client {
-	return roleClientForPeer(base, nodeID, JoinRoleIngress, ErrPeerCertNotGateway)
+	return roleClientForPeer(base, nodeID, ErrPeerCertNotGateway, JoinRoleIngress)
 }
 
 // gatewayMembers are the live members that gossip the ingress role, this

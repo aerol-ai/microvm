@@ -338,6 +338,12 @@ func TestUpgradeNodeStageWorkerCopiesFromServers(t *testing.T) {
 	if _, _, err := g.u.copyFrom(ctx, Member{NodeID: "x"}, strings.Repeat("9", 64)); err == nil {
 		t.Fatal("copy from a member without a URL")
 	}
+	// A server the call cannot reach is worth asking again. Before, only a
+	// context that ended mid-call reached this, so coverage of it came and
+	// went from run to run.
+	if _, retry, err := g.u.copyFrom(context.Background(), Member{NodeID: "gone", InternalURL: "http://127.0.0.1:1"}, strings.Repeat("9", 64)); err == nil || !retry {
+		t.Fatalf("copy from an unreachable server = retry %v, %v", retry, err)
+	}
 }
 
 func writeOpState(t *testing.T, dir, op, phase, errMsg string) {

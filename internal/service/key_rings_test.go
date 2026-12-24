@@ -194,7 +194,9 @@ var reviewedRingUpkeep = map[string]ringUpkeep{
 	"Service.StartKeyCustody": {1, "starts this node's key-store lease"},
 	"Service.revokeKey":       {1, "drops this node's key when the key store revokes it"},
 	"Service.recoverKey":      {1, "puts this node's key back after the key store recovers"},
-	"Service.SweepKeys":       {2, "rewraps this node's rows' data keys onto the key store's current version"},
+	"Service.SweepKeys":       {3, "rewraps this node's rows' data keys onto the key store's current version, and checks each rewrap landed there"},
+	// The same classify as the sweep, on a row this node just stored.
+	"Service.noteLandedSecretRow": {1, "tells whether a row this node just stored is under the key the sweep moves to"},
 }
 
 // ringAccessors are the three ring accessors, which name one another and

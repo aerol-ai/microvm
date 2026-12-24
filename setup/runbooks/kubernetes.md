@@ -52,6 +52,7 @@ single mode), `aerolvm_component` is the kind of pod, and `namespace` and
 | What breaks | What the operator does | What AerolVM does | What a person does | Alerts |
 |---|---|---|---|---|
 | A gateway pod | Starts a new gateway pod. | The load balancer drops the old one. Clients retry and connect through another gateway. | Nothing, unless it keeps happening. | [AerolVMPodNotReady](#aerolvmpodnotready) |
+| Every gateway of a remote cell at once (`cluster.orchestrator.remote`) | Takes each old gateway out of the cluster once its pod is gone, then starts new gateways. Each new gateway is a new node. | The cell has no link until a new gateway links. The control cell keeps its last view of this cell, so nothing moves meanwhile. | Nothing. With an operator from before the fix for [#2029](https://github.com/aerol-ai/microvm/issues/2029), see [Every gateway of a remote cell is gone](#every-gateway-of-a-remote-cell-is-gone). | [AerolVMNodeLost](#aerolvmnodelost) |
 | A server pod | Starts a new server pod in the same zone, with the same disk. | Raft keeps working with the other servers. | Nothing. If the disk is lost too, see the next row. | [AerolVMNodeLost](#aerolvmnodelost), [AerolVMPodNotReady](#aerolvmpodnotready) |
 | Two of three servers | Starts new pods where the disks still exist. It replaces no lost server while any server is in maintenance mode. | No new sandboxes can be placed until a majority is back. Running sandboxes keep running, and their links keep working. | If two disks are lost, recover the cluster from the last server: see [Recover from lost servers](#recover-from-lost-servers). | [AerolVMNodeLost](#aerolvmnodelost) |
 | A worker's `agent` container | Nothing. The node shows as Restarting for a short time. | The kubelet restarts the container. It finds its sandboxes again; they never stopped. | Nothing, unless it does not come back. | [AerolVMPodNotReady](#aerolvmpodnotready) |
@@ -96,6 +97,49 @@ itself.
 
 4. Check that a leader is back with `aerolvm cluster-info`. The operator
    then starts new servers in place of the lost ones.
+
+### Every gateway of a remote cell is gone
+
+This is for a remote cell (`cluster.orchestrator.remote`) whose gateways
+all went at once: a gateway node pool replaced or lost, a bad rollout, or
+a zone outage with every gateway in that zone.
+
+The control cell hears about this cell only through its gateways. With no
+gateway left, it hears nothing, so it keeps listing the old gateways as
+alive. That is on purpose: it keeps placement and routing steady through a
+cut link. The operator does not wait for those gateways to show as not
+alive: a gateway owns no sandboxes, so once its pod is gone the operator
+takes it out of the cluster and starts a new one.
+
+An operator from before the fix for
+[#2029](https://github.com/aerol-ai/microvm/issues/2029) waits for "not
+alive", which never comes. You see:
+
+- the old gateways' AerolNodes stay `Suspect`, with no new gateway made;
+- the cell's workers show `Restarting`;
+- [AerolVMNodeLost](#aerolvmnodelost) fires with `role="gateway"`.
+
+With such an operator, take each old gateway out of the cluster yourself.
+Do this only for gateways whose pods are gone:
+
+```bash
+kubectl get pods -n <namespace> -l app.kubernetes.io/component=gateway   # the old pods must not be listed
+aerolvm delete node <old gateway>
+```
+
+Run `aerolvm delete node` against the control cell's API, not this
+cell's: with no gateway, this cell has no API. The control cell's address
+is `cluster.orchestrator.remote.apiURL`; point `SB_API_URL` or your login
+at it. The delete needs `fleet.admin` there. When Aerol runs the control
+cell, that means Aerol's fleet manager (as for a
+[brake release](cluster-brake.md)): send Aerol the old gateway names and
+ask for the delete.
+
+The plain delete is enough, because a gateway owns no sandboxes. Do not add
+`--force`: if the delete says the node still serves sandboxes, it is not a
+gateway, so stop. After the delete, the operator marks the old gateway
+Removed within about 30 seconds and starts a new one. The delete also
+fences the old name: the cell refuses any link from it from then on.
 
 ## AerolVMMetricsDown
 
@@ -343,6 +387,8 @@ Suspect first, then Dead after the grace period.
   it dead and it still owns sandboxes, which the failover moves. After 10
   minutes the operator removes it anyway, with a `FailoverIncomplete`
   Warning event; removing it hands over what is left.
+- Gateways of a remote cell that stay `Suspect` with no new gateway: see
+  [Every gateway of a remote cell is gone](#every-gateway-of-a-remote-cell-is-gone).
 
 **Fix.**
 
@@ -1055,6 +1101,103 @@ failures. If every handshake fails for 10 minutes,
 [the edge stops serving TLS about an hour after a refused certificate](#the-edge-stops-serving-tls-about-an-hour-after-a-refused-certificate).
 An edge that restarts: its log (`-c edge`) says why.
 
+## AerolVMCellUnreachable
+
+**What it means.** This install runs gateways and workers for a control
+cell in another cluster (`cluster.orchestrator.remote`). No gateway has held a
+link to that cell for over 5 minutes. The `cell` label names the cell.
+
+While the link is down:
+
+- Sandboxes keep running on their workers. Sandboxes with
+  `failover.policy=recreate` pause until the link is back, as on any
+  worker that loses the cluster's leader.
+- Calls on running sandboxes without `failover.policy=recreate`, like
+  exec and file calls, keep working. Each gateway sends them to the
+  worker its copy of the cell's placements names, and the worker answers
+  from its own records (404 for a sandbox deleted just before the cut).
+- Calls that need the cell answer 503 with code `orchestrator_unreachable`
+  and a `Retry-After` header: creates, deletes, other changes, calls on
+  a sandbox with `failover.policy=recreate`, and calls on a sandbox the
+  gateway's copy does not hold yet. Nothing ran in the cell, so a client
+  can send the call again.
+- Gateways stay ready. A gateway is ready once it has reached the cell
+  and loaded its placements since it started; losing the cell after that
+  does not take it out of the load balancer, so clients get the 503 with
+  `Retry-After` instead of a closed port.
+- API tokens keep working up to `SB_IDENTITY_MAX_STALE` into the cut (6
+  hours by default in this mode). A token revoked during the cut stops
+  working within about 30 seconds of the link coming back.
+- A gateway that restarts during the cut stays not ready until the link
+  is back: it has nothing to route from yet. Do not restart gateways to
+  "fix" a cut.
+
+**Check.**
+
+- `GET /health` on a gateway: `cluster_link.state` is `down`. For how
+  long and on which pods, graph `aerolvm_cluster_cell_link_up` (on
+  `/v1/metrics`, which needs `metrics.read`).
+- The gateway's log: look for `cluster link: session to orchestrator
+  ended` and `cluster link: dial orchestrator failed`. The error on the
+  dial line says whether the connection or the TLS handshake failed.
+- From a gateway pod, can it reach each `host:port` in
+  `cluster.orchestrator.remote.endpoints` (port 443 for a cell made with
+  this chart's `controlOnly`)? A firewall, proxy or DNS change on your
+  side is the usual cause.
+- Is the cell itself up? Ask its operator (for a managed cell, Aerol).
+
+**Fix.**
+
+- Restore the outbound path to the link addresses. Gateways dial again on
+  their own; the alert clears within a minute of the first session.
+- The cell moved to new addresses: update `cluster.orchestrator.remote.endpoints`.
+  Running gateways pick up the change without a restart.
+- Want tokens to stop sooner in a long cut? Set `SB_IDENTITY_MAX_STALE`
+  lower on the gateways and workers. Calls with API tokens then answer 503
+  once that time has passed.
+
+## AerolVMGatewayCellLinkDown
+
+**What it means.** One gateway (the `pod` label) has had no link to the
+control cell (the `cell` label) for over 5 minutes, while another gateway
+of the same install still has one. So the cell is up and the path from
+the other gateways works; the fault is on this pod or its node.
+
+The gateway has already taken itself out of the load balancer: about 10
+seconds (`SB_READY_LEADER_GRACE`, never less than 10 s for this rule)
+after it lost the link while another
+gateway kept its link, its `GET /ready` started to fail. Gateways learn
+which of them hold the link over gossip. So new connections go to the
+other gateways. A connection a client already holds to this pod (HTTP
+keep-alive) stays on it until it closes, and its calls that need the cell
+get 503 `orchestrator_unreachable` until then. During an upgrade the pod
+can stay ready instead: when it runs an older build, or when every
+gateway that still has the link runs one (an older build does not report
+its link). Then every client whose connection lands on it gets that 503
+on calls that need the cell, while the same calls work through the other
+gateways. Either way, this alert is about a pod that stays broken.
+
+**Check.**
+
+- `GET /health` on that pod: `cluster_link.state` is `down`; on the
+  others it is `up`.
+- `GET /ready` on that pod fails with `this gateway lost its control
+  cell link`.
+- The pod's log: look for `cluster link: dial orchestrator failed`. The
+  error says whether the connection or the TLS handshake failed.
+- What is different about this pod: its node (a firewall or route on that
+  node only), its network policy, or a DNS answer that pod got.
+
+**Fix.**
+
+- Delete the pod. Its replacement stays out of the load balancer until it
+  reaches the cell and loads its placements, so clients go to the healthy
+  gateways in the meantime. If the new pod lands on the same node and
+  stays not ready, the fault is the node: cordon it and delete the pod
+  again.
+- If every gateway loses its link, this alert stops and
+  [AerolVMCellUnreachable](#aerolvmcellunreachable) fires instead.
+
 ## SandboxdEdgeCertExpiring
 
 The per-instance version of
@@ -1216,6 +1359,29 @@ See [the runbook](cluster-brake.md#sandboxdclustergracebelowworkerlease).
 ## SandboxdClusterLinkServersMissing
 
 See [the runbook](cluster-brake.md#sandboxdclusterlinkserversmissing).
+
+## SandboxdClockSkew
+
+**What it means.** A pod's clock has been more than 5 seconds from the
+Prometheus server's clock for 2 minutes. On a BYOC cell's server this
+matters for fleet tickets: their replay fence holds while the servers'
+clocks are within 10 seconds of each other. It is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Clock skew](byoc-fleet-tickets.md#clock-skew-sandboxdclockskew).
+
+**Check.** A pod reads its node's clock, so fix the time source on the
+node that runs the pod (the alert's `instance` is the pod). Also check the
+clock of the node that runs Prometheus: a skew on every pod at once is
+usually Prometheus's own clock.
+
+The chart leaves out the setup file's two node_exporter clock alerts
+(`SandboxdServerClockOffset` and `SandboxdServerClockNotSynced`): on a
+shared cluster they would fire for every node. kube-prometheus-stack's
+`NodeClockNotSynchronising` is the same check as the not-synced alert.
+Its `NodeClockSkewDetected` sees only a clock that the time daemon is
+still slewing (under half a second), so for skew on the nodes that run
+sandboxd, the chart relies on this alert, which reads the clock of each
+node that runs a sandboxd pod.
 
 ## Alerts still to come
 

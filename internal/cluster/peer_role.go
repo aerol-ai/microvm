@@ -36,6 +36,10 @@ import (
 // certificate signed before roles were (cluster-sign-node.sh) names none:
 // on a server, the admitted record or Raft membership still names the
 // role; elsewhere it is unknown, and unknown gets the least.
+//
+// With role pins (ca_pins.go) a server's answer must also be the
+// certificate's role, or it is none: the pins vouch for the certificate's
+// role, never for the node ID it names.
 
 // PeerRoleReader is what a server node knows about a peer beyond its
 // certificate: its admitted record and Raft membership. Implemented by
@@ -54,10 +58,26 @@ func PeerRole(c Client, nodeID string, leaf *x509.Certificate) string {
 	}
 	certRole := ExtractPeerRole(leaf)
 	if reader, ok := c.(PeerRoleReader); ok {
-		return reader.PeerRoleFor(nodeID, certRole)
+		role := reader.PeerRoleFor(nodeID, certRole)
+		// With role pins, the certificate's role is what the pins checked:
+		// a role decided by node ID alone (a record, Raft membership) must
+		// be the same, or a data-plane CA's worker certificate naming a
+		// server would read as that server (4h review F2b).
+		if role != certRole && rolePinned(c) {
+			return ""
+		}
+		return role
 	}
 	return certRole
 }
+
+// rolePinned reports whether c runs with role pins (ca_pins.go).
+func rolePinned(c Client) bool {
+	p, ok := c.(interface{ rolePinned() bool })
+	return ok && p.rolePinned()
+}
+
+func (c *Cluster) rolePinned() bool { return c != nil && c.tls.pinned() }
 
 // PeerRoleFor is a server's answer (see the table above): server only for
 // a configured Raft server whose admitted record, if any, says server; the

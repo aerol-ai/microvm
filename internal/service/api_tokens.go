@@ -353,8 +353,11 @@ func (s *Service) StartAPITokens(ctx context.Context) error {
 		if _, server := s.Cluster().(identity.TokenLookup); !server {
 			m := identity.NewTokenMirror(feed, identity.MirrorConfig{
 				SyncInterval: s.cfg.IdentitySyncInterval,
-				MaxStale:     s.cfg.IdentityMaxStale,
-				Logger:       s.logger,
+				// 6h on a remote-mode node (config
+				// DefaultRemoteIdentityMaxStale). Cut-off creates (Phase
+				// 3 item 6) set StaleFloor to their grant's life here.
+				MaxStale: s.cfg.IdentityMaxStale,
+				Logger:   s.logger,
 				// Only a remote cell's gateways and workers check the
 				// records: there the orchestrator that serves them is Aerol's.
 				RecordKeys: s.tokenRecordKeys(),

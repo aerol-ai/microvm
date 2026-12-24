@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // aerolvm_go_goroutines is the process's live goroutine count, read when
@@ -17,6 +18,21 @@ import (
 // every aerolvm_* expvar, export it with no change of their own.
 func init() {
 	expvar.Publish("aerolvm_go_goroutines", expvar.Func(func() any { return runtime.NumGoroutine() }))
+	expvar.Publish("aerolvm_time_seconds", expvar.Func(func() any { return wallClockSeconds(time.Now()) }))
+}
+
+// wallClockSeconds is aerolvm_time_seconds: this host's wall clock in Unix
+// seconds, read when scraped: node_exporter's node_time_seconds, from
+// sandboxd. Less the scrape's own timestamp it is the host's clock skew against the
+// Prometheus server, which the SandboxdClockSkew alert watches: a cell
+// server's fleet tickets need the servers' clocks within 10 s of each
+// other (setup/runbooks/byoc-fleet-tickets.md), and the shipped stack
+// scrapes sandboxd but not node_exporter. The kernel's own offset reading
+// cannot stand in: Linux holds it within 0.5 s, and chrony leaves it at 0.
+func wallClockSeconds(now time.Time) float64 {
+	// Whole seconds and the fraction apart: one float64 division of the
+	// nanoseconds rounds the last digits.
+	return float64(now.Unix()) + float64(now.Nanosecond())/1e9
 }
 
 type ExpvarSample struct {

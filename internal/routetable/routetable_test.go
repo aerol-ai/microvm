@@ -21,7 +21,8 @@ func TestLookup(t *testing.T) {
 		{API, "/v1/sandboxes/{id}/toolbox/{path...}", true, Customer, Orchestrator | Peer | Anyone, true, false},
 		{API, "POST /v1/cluster/nodes/{id}/move", true, Orchestrator | Peer, Customer, false, false},
 		{API, "POST /v1/cluster/nodes/{id}/drain", true, Customer | FleetTicket, Orchestrator, false, true},
-		{API, "DELETE /v1/cluster/nodes/{id}", true, Customer, FleetTicket | Orchestrator, false, true},
+		{API, "DELETE /v1/cluster/nodes/{id}", true, Customer | FleetTicket, Orchestrator, false, true},
+		{API, "DELETE /v1/cluster/orphans/{id}", true, Customer, FleetTicket | Orchestrator, false, true},
 		{API, "GET /health", true, Anyone, Orchestrator, false, false},
 		{API, "GET /v1/cluster/internal/move/{id}/bundle", true, Peer, Orchestrator, true, false},
 		{Internal, "/", true, Orchestrator | Peer, Customer, false, false},
@@ -96,32 +97,40 @@ func TestTicketRows(t *testing.T) {
 		pattern    string
 		ticket     string
 		aerol      bool
+		serverNode bool
 		bodyInPath bool
 	}{
-		{"POST /v1/cluster/nodes/{id}/drain", "node.drain", false, false},
-		{"POST /v1/cluster/nodes/{id}/upgrade-prepare", "node.upgrade-prepare", false, false},
-		{"POST /v1/cluster/upgrade", "rollout.start", true, false},
-		{"POST /v1/cluster/leader/transfer", "cluster.leader-transfer", true, false},
+		{"POST /v1/cluster/nodes/{id}/drain", "node.drain", false, false, false},
+		{"POST /v1/cluster/nodes/{id}/upgrade-prepare", "node.upgrade-prepare", false, false, false},
+		{"POST /v1/cluster/upgrade", "rollout.start", true, false, false},
+		{"POST /v1/cluster/leader/transfer", "cluster.leader-transfer", true, false, false},
 		// A server join token: the customer's admin keeps worker and gateway
 		// tokens, so the row is not Aerol's (the handler limits a ticket).
-		{"POST /v1/cluster/join-tokens", ServerJoinTokenAction, false, false},
+		{"POST /v1/cluster/join-tokens", ServerJoinTokenAction, false, false, false},
 		// The brake release (D23): the customer's admin, or a ticket.
-		{"POST /v1/cluster/brake/release", "cluster.brake-release", false, false},
-		{"PUT /v1/cluster/upgrade/files/{sha256}", "rollout.upload-file", true, true},
+		{"POST /v1/cluster/brake/release", "cluster.brake-release", false, false, false},
+		{"PUT /v1/cluster/upgrade/files/{sha256}", "rollout.upload-file", true, false, true},
+		// Aerol's for a server, the customer's admin's for the rest.
+		{"DELETE /v1/cluster/nodes/{id}", "server.delete", false, true, false},
+		{"POST /v1/cluster/nodes/{id}/gone", "server.gone", false, true, false},
+		{"DELETE /v1/cluster/members/{id}", "server.remove", false, true, false},
 		// The customer's admin's alone: no ticket, and nothing Aerol's.
-		{"DELETE /v1/cluster/nodes/{id}", "", false, false},
-		{"DELETE /v1/cluster/members/{id}", "", false, false},
-		{"DELETE /v1/cluster/join-tokens/{id}", "", false, false},
-		{"POST /v1/cluster/upgrade/signing/start", "", false, false},
-		{"POST /v1/node/upgrade", "", false, false},
+		{"DELETE /v1/cluster/orphans/{id}", "", false, false, false},
+		{"DELETE /v1/cluster/join-tokens/{id}", "", false, false, false},
+		{"POST /v1/cluster/nodes/{id}/storage-retired", "", false, false, false},
+		{"POST /v1/cluster/upgrade/signing/start", "", false, false, false},
+		{"POST /v1/node/upgrade", "", false, false, false},
 	} {
 		row, ok := Lookup(API, tc.pattern)
-		if !ok || row.Ticket != tc.ticket || row.AerolOnRemoteCell != tc.aerol || row.BodyInPath != tc.bodyInPath ||
+		if !ok || row.Ticket != tc.ticket || row.AerolOnRemoteCell != tc.aerol || row.AerolOnServerNode != tc.serverNode || row.BodyInPath != tc.bodyInPath ||
 			row.Allows(FleetTicket) != (tc.ticket != "") || !row.Allows(Customer) || !row.ActionLog {
-			t.Errorf("%s = %+v, %v; want ticket %q, Aerol's %v, body in path %v", tc.pattern, row, ok, tc.ticket, tc.aerol, tc.bodyInPath)
+			t.Errorf("%s = %+v, %v; want ticket %q, Aerol's %v, Aerol's for a server %v, body in path %v", tc.pattern, row, ok, tc.ticket, tc.aerol, tc.serverNode, tc.bodyInPath)
 		}
 	}
 	if r := bodyInPath(aerol("x")); r != (Row{Callers: Customer | FleetTicket, ActionLog: true, Ticket: "x", AerolOnRemoteCell: true, BodyInPath: true}) {
 		t.Fatalf("bodyInPath(aerol) = %+v", r)
+	}
+	if r := aerolServerNode("x"); r != (Row{Callers: Customer | FleetTicket, ActionLog: true, Ticket: "x", AerolOnServerNode: true}) {
+		t.Fatalf("aerolServerNode = %+v", r)
 	}
 }

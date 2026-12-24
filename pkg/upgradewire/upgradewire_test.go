@@ -135,6 +135,56 @@ func TestCheckFirecrackerFiles(t *testing.T) {
 	}
 }
 
+// A rollout's scope: three values, sent only when set, so a whole-cluster
+// apply is the same bytes as before scopes. An older leader decodes a
+// scoped apply as one for every node, and an older operator decodes a
+// scoped rollout as before; both are the "one full wave first" and
+// old-operator cases the cluster and the operator handle.
+func TestScopeWire(t *testing.T) {
+	for _, scope := range []string{ScopeAll, ScopeServers, ScopeDataPlane} {
+		if err := CheckScope(scope); err != nil {
+			t.Errorf("CheckScope(%q) = %v", scope, err)
+		}
+	}
+	for _, scope := range []string{"workers", "Servers", " servers", "all"} {
+		if err := CheckScope(scope); err == nil {
+			t.Errorf("CheckScope(%q) passed", scope)
+		}
+	}
+	b, err := json.Marshal(ApplyRequest{Version: "v1", Source: SourceImages})
+	if err != nil || strings.Contains(string(b), "scope") {
+		t.Fatalf("a whole-cluster apply sends a scope: %s %v", b, err)
+	}
+	if strings.Contains(string(b), "upgrade_from_min") {
+		t.Fatalf("an apply without a floor sends one: %s", b)
+	}
+	b, err = json.Marshal(ApplyRequest{Version: "v1", Source: SourceImages, Scope: ScopeServers, UpgradeFromMin: "v0.7.8"})
+	if err != nil || !strings.Contains(string(b), `"scope":"servers"`) || !strings.Contains(string(b), `"upgrade_from_min":"v0.7.8"`) {
+		t.Fatalf("wire name: %s %v", b, err)
+	}
+	var oldApply struct {
+		Version string `json:"version"`
+		Source  string `json:"source"`
+	}
+	if err := json.Unmarshal(b, &oldApply); err != nil || oldApply.Version != "v1" {
+		t.Fatalf("an older leader reads %+v, %v", oldApply, err)
+	}
+	raw := `{"id":"r1","state":"running","target_version":"v0.8.0","scope":"servers","nodes":[{"node_id":"s1","state":"upgrading","operator":true}]}`
+	var r Rollout
+	if err := json.Unmarshal([]byte(raw), &r); err != nil || r.Scope != ScopeServers {
+		t.Fatalf("Rollout scope decode: %+v %v", r, err)
+	}
+	var oldRollout struct {
+		ID            string        `json:"id"`
+		State         string        `json:"state"`
+		TargetVersion string        `json:"target_version"`
+		Nodes         []RolloutNode `json:"nodes"`
+	}
+	if err := json.Unmarshal([]byte(raw), &oldRollout); err != nil || oldRollout.TargetVersion != "v0.8.0" || len(oldRollout.Nodes) != 1 {
+		t.Fatalf("an older operator reads %+v, %v", oldRollout, err)
+	}
+}
+
 // An older leader or node decodes the request into a type without the new
 // field. It must still decode, and see only today's files.
 func TestFirecrackerFilesAreIgnoredByAnOlderDecoder(t *testing.T) {
