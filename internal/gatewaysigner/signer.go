@@ -49,10 +49,16 @@ import (
 // worker takes.
 //
 // Key ids. A key made by the write of generation N has the id
-// TokenKeyIDBit | N. Generations only go up, so a key id is never used
-// twice, not even after a wiped Secret starts again above the published
-// generation; a worker that holds the old set sees a new id, not an old
-// id with a new key.
+// TokenKeyIDBit | N. Generations only go up, so a key id is not used
+// twice, even after a wiped Secret starts again above the published
+// generation, as long as that generation is the lost Secret's or later.
+// It can be lower only when every gateway restarted while the cell's
+// copy was behind the lost Secret (a cut link, then a wipe); the restart
+// can then make an id again with a new key. A worker that holds the old
+// key refuses the new one at the same generation (a "conflict" refusal,
+// SandboxdGatewayKeysRefused) and takes it at a higher one, so tokens of
+// the old key stop, as after any wipe. Both keys are gateway keys the
+// data ring signed: this costs tokens, never trust.
 
 // FreshFor is how long a gateway signs with a state after its last good
 // read of the Secret, while reads fail: a short API-server outage does not
@@ -235,9 +241,16 @@ func (g *Signer) syncLocked(ctx context.Context, published uint64, known bool) (
 	// The Secret's own state: sign with it now, even before a rotation
 	// below is written.
 	g.take(l, now)
-	if l.State.Version > StateVersion || l.RingKeyID == g.store.ring.CurrentKeyID() {
+	if l.State.Version > StateVersion || l.RingKeyID >= g.store.ring.CurrentKeyID() {
 		// A newer build's state is that build's to rotate (Store.Save
-		// refuses to write over it).
+		// refuses to write over it). A Secret sealed under a later ring
+		// key than this gateway's current one is a promote this gateway
+		// has not re-read yet (each node takes it at its own ring
+		// re-read, minutes apart): rotating it back under the older key
+		// would start two gateways rotating against each other at every
+		// pass, and each rotation drops the oldest key that signed live
+		// tokens. A ring's current key id never goes lower, so the
+		// later seal is the one to keep.
 		return false, nil
 	}
 	next, err := rotate(l.State, l.State.Generation+1, now, g.maxTTL, g.random())

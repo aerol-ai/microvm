@@ -356,6 +356,47 @@ func TestSignerRotatesOnRingPromote(t *testing.T) {
 	}
 }
 
+// Each gateway takes a ring promote at its own ring re-read, minutes
+// apart. A gateway that still has the old key current reads a Secret the
+// promoted gateway sealed under the new key: it signs with that state and
+// never rotates it back, so the two never rotate against each other and
+// no key that signed live tokens is dropped (#2031 review F1).
+func TestSignerPromoteTakenAtDifferentTimes(t *testing.T) {
+	f, clock := emptySecret(), newClock()
+	behind := ringOf(t, secrets.RingKey{ID: 0, Key: key(1), Current: true}, secrets.RingKey{ID: 1, Key: key(3)})
+	promoted := ringOf(t, secrets.RingKey{ID: 0, Key: key(1)}, secrets.RingKey{ID: 1, Key: key(3), Current: true})
+	b := signerOn(t, f, behind, clock)
+	mustSync(t, b, 0, true) // generation 1, sealed under key 0
+	first := currentID(t, b)
+	a := signerOn(t, f, promoted, clock)
+	if st := mustSync(t, a, 1, true); st.Generation != 2 || a.loaded.RingKeyID != 1 {
+		t.Fatalf("the promoted gateway: %+v, ring key %d", st, a.loaded.RingKeyID)
+	}
+	for i := range 8 {
+		clock.add(15 * time.Second)
+		g := b
+		if i%2 == 1 {
+			g = a
+		}
+		if st := mustSync(t, g, 2, true); st.Generation != 2 || !st.Signing {
+			t.Fatalf("pass %d: %+v", i, st)
+		}
+	}
+	if f.writes() != 2 || b.loaded.RingKeyID != 1 {
+		t.Fatalf("writes %d, the gateway behind holds ring key %d", f.writes(), b.loaded.RingKeyID)
+	}
+	if ka, kb := currentID(t, a), currentID(t, b); ka != kb {
+		t.Fatalf("the gateways sign with %d and %d", ka, kb)
+	}
+	_, entries, err := b.Entries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := verifyEntries(t, behind, entries); len(got) != 2 || got[first].Public == nil {
+		t.Fatalf("the first key is gone: %+v", got)
+	}
+}
+
 // A state from a newer build is signed with but never written over, not
 // even for a ring promote: that build rotates it.
 func TestSignerNewerState(t *testing.T) {
