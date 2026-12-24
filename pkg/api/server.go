@@ -240,16 +240,23 @@ func NewServer(logger *slog.Logger, service *service.Service, dockerClient *dock
 		}, s.Handler)
 	}
 	s.registerRoutes(s.mux)
-	s.root = loggingMiddleware(s.logger, s.clusterControlHeaderGuard(s.mux))
+	s.root = s.wrapMux()
 	return s
 }
 
 func (s *Server) Handler() http.Handler {
 	if s.root == nil {
 		// A Server built without NewServer (tests) still serves its mux.
-		return loggingMiddleware(s.logger, s.clusterControlHeaderGuard(s.mux))
+		return s.wrapMux()
 	}
 	return s.root
+}
+
+// wrapMux puts the guards every listener shares in front of the routes: the
+// Connection-header guard first, so a client cannot ask a later hop to drop
+// a header the guards behind it or a peer rely on.
+func (s *Server) wrapMux() http.Handler {
+	return loggingMiddleware(s.logger, connectionHeaderGuard(s.clusterControlHeaderGuard(s.mux)))
 }
 
 // registerRoutes mounts every route on mux. Every one goes through a

@@ -448,7 +448,7 @@ var onBehalfRoutes = map[string]bool{
 }
 
 // isForwarded reports whether a peer reverse-proxied this request on a
-// user's behalf (cluster.ForwardHTTP's Director sets the marker).
+// user's behalf (cluster.ForwardHTTP's proxy sets the marker).
 func isForwarded(r *http.Request) bool {
 	return r.Header.Get(cluster.HeaderForwarded) == "1"
 }
