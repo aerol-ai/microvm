@@ -241,6 +241,63 @@ func TestLoadOnFreePort(t *testing.T) {
 	}
 }
 
+// A connection reset by a closing listener is tried again, up to three
+// tries in all; it is not a wedge.
+func TestHandshakeTriesAResetAgain(t *testing.T) {
+	ca := newCA(t)
+	leaf := ca.leaf(t, "http://127.0.0.1:1/ocsp", 7)
+	pair, err := tls.X509KeyPair([]byte(leaf.chainPEM), []byte(leaf.keyPEM))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		resets int
+		ok     bool
+	}{{resets: 0, ok: true}, {resets: 2, ok: true}, {resets: 3}}
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("%d resets", tc.resets), func(t *testing.T) {
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			go func() {
+				for n := 0; ; n++ {
+					c, err := l.Accept()
+					if err != nil {
+						return
+					}
+					if n < tc.resets {
+						// Linger 0: Close sends a reset, as a closing
+						// listener does to a queued connection.
+						_ = c.(*net.TCPConn).SetLinger(0)
+						_ = c.Close()
+						continue
+					}
+					go func() {
+						s := tls.Server(c, &tls.Config{Certificates: []tls.Certificate{pair}})
+						_ = s.Handshake()
+						_ = s.Close()
+					}()
+				}
+			}()
+			got, err := handshake(l.Addr().String(), ca.pool)
+			if !tc.ok {
+				if err == nil || !reset(err) {
+					t.Fatalf("err = %v, want the third reset", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.SerialNumber.Cmp(leaf.serial) != 0 {
+				t.Fatalf("got certificate serial %v, want %v", got.SerialNumber, leaf.serial)
+			}
+		})
+	}
+}
+
 // reloadWait is how long a reload may take. A healthy one takes
 // milliseconds; a wedged one never answers.
 const reloadWait = 20 * time.Second
@@ -286,14 +343,35 @@ func wantCert(t *testing.T, addr string, roots *x509.CertPool, want keyPair, whe
 }
 
 // handshake gives up after 5s: a wedged Caddy never answers a ClientHello.
+//
+// A reset is tried again, twice. On Linux each config listens on its own
+// SO_REUSEPORT socket, and caddy.Load returns once the old server has
+// started to shut down, not once its socket is closed (Caddy's App.Stop
+// says so). A connection the kernel put in the old socket's queue is reset
+// when that socket closes: 3 of 400 runs on a loaded test box. A wedged
+// Caddy times out instead, so the retry cannot hide it.
 func handshake(addr string, roots *x509.CertPool) (*x509.Certificate, error) {
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", addr,
-		&tls.Config{ServerName: serverName, RootCAs: roots, MinVersion: tls.VersionTLS12})
-	if err != nil {
-		return nil, err
+	var err error
+	for try := 0; try < 3; try++ {
+		var conn *tls.Conn
+		conn, err = tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", addr,
+			&tls.Config{ServerName: serverName, RootCAs: roots, MinVersion: tls.VersionTLS12})
+		if err == nil {
+			defer conn.Close()
+			return conn.ConnectionState().PeerCertificates[0], nil
+		}
+		if !reset(err) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
-	defer conn.Close()
-	return conn.ConnectionState().PeerCertificates[0], nil
+	return nil, err
+}
+
+// reset says whether the server reset the connection: ECONNRESET, or EPIPE
+// when the reset came before the ClientHello was written.
+func reset(err error) bool {
+	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
 }
 
 // maintenancePanics returns the panics certificate maintenance logged, or
