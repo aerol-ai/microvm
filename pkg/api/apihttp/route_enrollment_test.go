@@ -25,6 +25,8 @@ func TestRouterEnrollmentGrant(t *testing.T) {
 			return EnrollmentNotFound
 		case "catching-up":
 			return EnrollmentNotCaughtUp
+		case "leader-unknown":
+			return EnrollmentLeaderUnknown
 		}
 		return EnrollmentRefused
 	}
@@ -42,6 +44,8 @@ func TestRouterEnrollmentGrant(t *testing.T) {
 		{"enrollment, not in its reach", enroll, controlplane.PermFleetAdmin, onlyWorkers, "/x?role=unknown", http.StatusNotFound},
 		{"enrollment, server catching up", enroll, controlplane.PermFleetAdmin, onlyWorkers, "/x?role=catching-up", http.StatusServiceUnavailable},
 		{"admin, grant says catching up", tokenOn(controlplane.FleetTeam, controlplane.RoleAdmin), controlplane.PermFleetAdmin, onlyWorkers, "/x?role=catching-up", http.StatusNoContent},
+		{"enrollment, leader not asked", enroll, controlplane.PermFleetAdmin, onlyWorkers, "/x?role=leader-unknown", http.StatusServiceUnavailable},
+		{"admin, grant says leader not asked", tokenOn(controlplane.FleetTeam, controlplane.RoleAdmin), controlplane.PermFleetAdmin, onlyWorkers, "/x?role=leader-unknown", http.StatusNoContent},
 		{"enrollment, no grant", enroll, controlplane.PermFleetAdmin, nil, "/x?role=worker", http.StatusForbidden},
 		{"enrollment, no grant, authenticated only", enroll, controlplane.PermAuthenticated, nil, "/x", http.StatusForbidden},
 		{"enrollment, granted, authenticated only", enroll, controlplane.PermAuthenticated, grantAll, "/x", http.StatusNoContent},
@@ -116,6 +120,14 @@ func TestRouterEnrollmentGrant(t *testing.T) {
 	audited.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/x?role=catching-up", nil))
 	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" || !strings.Contains(rec.Body.String(), "catching up") || c.n != 0 || len(calls) != 1 || calls[0].Allowed {
 		t.Fatalf("not caught up: %d %q %s, reached %d, audited %+v", rec.Code, rec.Header().Get("Retry-After"), rec.Body.String(), c.n, calls)
+	}
+	// A follower that could not ask the leader answers the same way, with
+	// its own words.
+	calls = nil
+	rec = httptest.NewRecorder()
+	audited.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/x?role=leader-unknown", nil))
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" || !strings.Contains(rec.Body.String(), "cluster leader") || c.n != 0 || len(calls) != 1 || calls[0].Allowed {
+		t.Fatalf("leader unknown: %d %q %s, reached %d, audited %+v", rec.Code, rec.Header().Get("Retry-After"), rec.Body.String(), c.n, calls)
 	}
 	if EnrollIf(true) != EnrollmentAllowed || EnrollIf(false) != EnrollmentRefused {
 		t.Fatal("EnrollIf")

@@ -143,7 +143,11 @@ knows. A change to any other node ID answers `404`, and the operator reads
 that as "not there" and goes on. A server ID answers `403`. A server that
 has just restarted and not yet caught up with the cluster answers `503`
 with `Retry-After` instead of `404`, because it may not know the node yet;
-the operator retries.
+the operator retries. A server that is not the Raft leader and does not
+know the node asks the leader before it answers `404`, because its own
+copy can be a little behind. If it cannot reach the leader (an election,
+a network split), it answers `503` with `Retry-After` and the operator
+retries.
 
 One case is expected. The operator cordons a worker it is taking away
 before that worker has joined (a scale-down racing a new pod). The cordon
