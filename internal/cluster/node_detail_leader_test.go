@@ -95,6 +95,11 @@ func TestFollowerNodeDetailAsksTheLeader(t *testing.T) {
 	if path != PublicInternalNodeDetailPath+"pod%209" || query != "sandboxes=3" || auth != "Bearer pat" || peer != "eg-raft-follower" {
 		t.Fatalf("leader saw %q ?%q, Authorization %q, peer %q", path, query, auth, peer)
 	}
+	// LeaderNodeDetail on a follower always asks, even about a node this
+	// server knows: the reads beside NodeDetail want the leader's view.
+	if d, err := c.LeaderNodeDetail(ctx, "wkr-known", 0); err != nil || d.NodeID != "pod 9" {
+		t.Fatalf("LeaderNodeDetail on a follower = %+v, %v; want the leader's", d, err)
+	}
 
 	for _, tc := range []struct {
 		name    string
