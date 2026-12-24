@@ -173,6 +173,7 @@ var enrollmentRoutes = []string{
 	"POST /v1/cluster/nodes/{id}/evacuate",
 	"POST /v1/cluster/nodes/{id}/gone",
 	"POST /v1/cluster/nodes/{id}/upgrade-prepare",
+	"POST /v1/cluster/upgrade/operator",
 }
 
 // TestRouteTableRules holds the columns to the rules the plan sets, read
