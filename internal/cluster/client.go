@@ -305,13 +305,14 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter) (*
 	}
 
 	rn, err := setupRaft(raftSetupConfig{
-		NodeID:           nodeID,
-		BindAddr:         cfg.RaftBindAddr,
-		AdvertiseAddr:    cfg.RaftAdvertiseAddr,
-		DataDir:          cfg.RaftDataDir,
-		WALDir:           cfg.RaftWALDir,
-		BootstrapCluster: cfg.ClusterBootstrap,
-		TLS:              clusterTLS,
+		NodeID:            nodeID,
+		BindAddr:          cfg.RaftBindAddr,
+		AdvertiseAddr:     cfg.RaftAdvertiseAddr,
+		DataDir:           cfg.RaftDataDir,
+		WALDir:            cfg.RaftWALDir,
+		BootstrapCluster:  cfg.ClusterBootstrap,
+		TLS:               clusterTLS,
+		RequireServerRole: cfg.ClusterRaftRequireRole,
 	}, fsm, logger)
 	if err != nil {
 		return nil, fmt.Errorf("cluster.New: raft: %w", err)

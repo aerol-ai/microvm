@@ -151,6 +151,18 @@ Never open ports `7000` to `7003` to the internet. They are for the nodes only.
 - **Each node has its own node certificate.** It names the node. Other nodes accept it only from a node that is still in the cluster.
 - **They renew themselves.** A node certificate lasts 90 days. Each node renews its own after 60 days.
 - **A node whose node certificate expired cannot renew it.** This happens if a node was off for over 90 days. Run `sudo sandboxd reset --yes` on it, then join it again with a new join command.
+- **Port `7000` (Raft) requires a server certificate.** Servers keep the cluster's shared state over Raft, so on that port each server takes only another server, in both directions. A certificate that names the worker or ingress role is refused. A certificate from a node that was removed is refused too. When a server calls another server, the answer must come from the server it called.
+
+### Certificates with no role
+
+Certificates from `cluster-sign-node.sh` (Terraform's `one_line_join = false`) name no role. A server takes such a certificate on port `7000` unless the cluster admitted that node as a worker or ingress node, so these clusters keep working after an upgrade. When the cluster has no record of the node at all, each such connection adds 1 to `aerolvm_cluster_raft_legacy_cert_handshakes_total` and logs a warning, and the `SandboxdClusterRaftLegacyCertificates` alert fires.
+
+To stop that:
+
+1. Run `sudo sandboxd adopt` on the first server, then on each other server, as in [Let an older cluster use join commands](/cluster/upgrade/#let-an-older-cluster-use-join-commands). From then on, each node renews its certificate when two thirds of its life is gone (60 days for a 90-day certificate), and the new one names its role.
+2. Once the warnings stop, set `SB_CLUSTER_RAFT_REQUIRE_ROLE=true` on every server. Each server then refuses a certificate with no role on port `7000`. A server whose own certificate does not name the server role refuses to start, so set it only after step 1.
+
+`aerolvm_cluster_raft_peer_refusals_total` counts the refused connections. Its `key` label gives the reason, and the `SandboxdClusterRaftPeerRefused` alert fires when the count keeps rising.
 
 ## Change the admin token
 
