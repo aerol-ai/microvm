@@ -168,6 +168,18 @@ func Restore(ctx context.Context, o RestoreOptions) (RestoreResult, error) {
 	if testHookRestore != nil {
 		testHookRestore("keys", r.path(archiveLib))
 	}
+	if idx.hasTree(archiveRaft) {
+		// The Raft files came back from the backup: the next start decides
+		// whether the cell's history went back (restore_generation.go). A
+		// worker's backup holds no Raft files and asks nothing.
+		raftDir := r.path(archiveRaft)
+		if err := writeRestoreRequest(raftDir, r.stamp); err != nil {
+			return res, fmt.Errorf("the restore is in place, but %s could not be written (%w): create that file before starting sandboxd, or the cell keeps its generation id",
+				filepath.Join(raftDir, raftlogdir.RestoreRequestName), err)
+		}
+		restored, _ := ReadNode(r.path(archiveConfig))
+		reportRestoredGeneration(o.Out, o.Err, raftDir, restored, readEnvValue(r.path(archiveConfig), "SB_BOOTSTRAP_PEERS"))
+	}
 	// The wrapped key and the ring were written 0600 (restorer.mode): a
 	// chmod by name here would follow a link put in their place.
 	if p := r.path(key(wrappedName)); exists(p) {
