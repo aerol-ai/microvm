@@ -111,7 +111,10 @@ sandboxd restart or crash never resets established HTTP(S) connections
   port {sbport}, resolver 127.0.0.1:$SB_ROUTE_DNS_PORT, refresh 1s}` and one
   static fallback upstream, `127.0.0.1:21213`. The owner zone is answered
   only from the owner table, with a sandbox's own address, so a Host never
-  reaches the ingress zone's answers. The `{sbport}` default is the toolbox/preview
+  reaches the ingress zone's answers. A Caddy that kept running across an
+  upgrade may still hold an older owner route; engage brings it up to date
+  in place (`RefreshStaticSandboxRoute`) before the responder serves, and
+  writes nothing when it is current. The `{sbport}` default is the toolbox/preview
   port. Custom hosts map to their bound port through a responder SRV-free
   path: the responder returns the owner-local target IP, and the custom port
   comes from a per-host `map` entry. Custom-domain binding is rare (an attach),

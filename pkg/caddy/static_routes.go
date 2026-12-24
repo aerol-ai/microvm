@@ -26,7 +26,7 @@ import (
 //
 // Ingress tls-mux: three routes ahead of the fallback.
 //
-//	0 local_ip 127.0.0.0/8 → fallback  breaks the self-dial loop (see below)
+//	0 local_ip loopback   → fallback   breaks the self-dial loop (see below)
 //	1 sni apex            → fallback   the API never goes through the responder
 //	2 tls (any SNI)       → aerolvm_route asks the responder for
 //	                        {l4.tls.server_name}.rt.internal, proxy dials
@@ -44,10 +44,10 @@ import (
 // answers LocalIP (owner == self, or an unroutable platform host), the
 // dial lands on tls-mux AGAIN. Route 0 matches that second pass by its
 // local address and hands it to the http app, which terminates with the
-// wildcard cert. It matches all of 127.0.0.0/8, not only LocalIP: any
-// arrival on a loopback address is this node calling itself. External
-// clients never arrive on a loopback local address. Spike-verified with
-// the production build.
+// wildcard cert. It matches all of loopback (127.0.0.0/8 and ::1), not
+// only LocalIP: any arrival on a loopback address is this node calling
+// itself. External clients never arrive on a loopback local address.
+// Spike-verified with the production build.
 //
 // The owner route and the SNI route ask the responder in zones of their
 // own: the owner route {host}.owner.internal (OwnerDNSZone), answered only
@@ -179,14 +179,16 @@ func staticRouteSource(spec StaticRouteSpec) map[string]any {
 // zone, fully qualified (trailing dot: no search-domain expansion).
 const ownerLookupName = "{http.request.host}." + OwnerDNSZone + "."
 
-// SelfDialRanges is route 0's local_ip match: all of loopback, plus localIP
-// when it lies outside it (an operator's own marker address).
+// SelfDialRanges is route 0's local_ip match: all of loopback, IPv4 and
+// IPv6, plus localIP when it lies outside both (an operator's own marker
+// address).
 func SelfDialRanges(localIP string) []string {
-	ranges := []string{"127.0.0.0/8"}
-	if ip, err := netip.ParseAddr(localIP); err == nil && !netip.MustParsePrefix(ranges[0]).Contains(ip.Unmap()) {
-		ranges = append(ranges, netip.PrefixFrom(ip, ip.BitLen()).String())
+	ranges := []string{"127.0.0.0/8", "::1/128"}
+	ip, err := netip.ParseAddr(localIP)
+	if err != nil || ip.Unmap().IsLoopback() {
+		return ranges
 	}
-	return ranges
+	return append(ranges, netip.PrefixFrom(ip, ip.BitLen()).String())
 }
 
 // HasRouteUpstream reports whether this Caddy has AerolVM's upstream plugin.

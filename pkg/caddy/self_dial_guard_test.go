@@ -163,7 +163,7 @@ func TestSelfDialGuardCoversLoopback(t *testing.T) {
 			local := []netip.Addr{
 				netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr(routedns.ProbeIP),
 				netip.MustParseAddr("127.0.0.2"), netip.MustParseAddr("127.255.255.254"),
-				netip.MustParseAddr(localIP),
+				netip.MustParseAddr("::1"), netip.MustParseAddr(localIP),
 			}
 			for _, a := range loopbackAnswers(t, localIP) {
 				local = append(local, a)
@@ -175,7 +175,7 @@ func TestSelfDialGuardCoversLoopback(t *testing.T) {
 					}
 				}
 			}
-			for _, outside := range []string{"203.0.113.9", "10.0.0.7", "::ffff:203.0.113.9"} {
+			for _, outside := range []string{"203.0.113.9", "10.0.0.7", "::ffff:203.0.113.9", "2001:db8::9", "::2"} {
 				a := netip.MustParseAddr(outside).Unmap()
 				if got := firstRoute(t, routes, a, "sb1."+guardDomain); got != 2 {
 					t.Fatalf("an outside arrival on %s takes route %d, want the SNI route", a, got)
@@ -183,11 +183,16 @@ func TestSelfDialGuardCoversLoopback(t *testing.T) {
 			}
 		})
 	}
-	if got := caddy.SelfDialRanges("not-an-ip"); len(got) != 1 || got[0] != "127.0.0.0/8" {
-		t.Fatalf("SelfDialRanges(junk) = %v", got)
-	}
-	if got := caddy.SelfDialRanges("fd00::5"); len(got) != 2 || got[1] != "fd00::5/128" {
-		t.Fatalf("SelfDialRanges(IPv6) = %v", got)
+	for in, want := range map[string]string{
+		"not-an-ip": "127.0.0.0/8 ::1/128",
+		"127.0.0.9": "127.0.0.0/8 ::1/128",
+		"::1":       "127.0.0.0/8 ::1/128",
+		"fd00::5":   "127.0.0.0/8 ::1/128 fd00::5/128",
+		"10.0.0.5":  "127.0.0.0/8 ::1/128 10.0.0.5/32",
+	} {
+		if got := strings.Join(caddy.SelfDialRanges(in), " "); got != want {
+			t.Fatalf("SelfDialRanges(%q) = %s, want %s", in, got, want)
+		}
 	}
 }
 
