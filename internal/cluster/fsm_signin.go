@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"sort"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/aerol-ai/microvm/internal/identity"
 	"github.com/aerol-ai/microvm/pkg/signing"
@@ -195,23 +193,6 @@ func validSignInID(id string) bool {
 	for i := 0; i < len(id); i++ {
 		c := id[i]
 		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
-			return false
-		}
-	}
-	return true
-}
-
-// safeToPrint reports whether a gateway may print s to the customer's
-// admin, as it prints the proposer: valid UTF-8 (a lone 0x9B is a
-// terminal's CSI) with no C0 or C1 control, DEL, line or paragraph
-// separator, or bidi control, which reorders what a terminal shows. The
-// same rule as an approval's approver (internal/identity).
-func safeToPrint(s string) bool {
-	if !utf8.ValidString(s) {
-		return false
-	}
-	for _, r := range s {
-		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) || unicode.In(r, unicode.Zl, unicode.Zp) {
 			return false
 		}
 	}

@@ -384,3 +384,65 @@ func TestWriteSignedAPIToken(t *testing.T) {
 		t.Fatalf("op 31 is in the log %d times, want 2", n)
 	}
 }
+
+// P2-3: a gateway's signed record carries its own created_by, which every
+// server keeps in memory and snapshots and Aerol's audit record shows. The
+// apply takes it only as 1 to MaxSignedCreatedByLen printable bytes. An
+// unsigned record (a server's, from the caller's own principal id) is
+// taken as before.
+func TestFSMSignedTokenCreatedBy(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		createdBy string
+		signed    bool
+		takes     bool
+	}{
+		{"signed, a principal id", "oidc:corp:alice@example.com", true, true},
+		{"signed, at the bound", strings.Repeat("a", MaxSignedCreatedByLen), true, true},
+		{"signed, a name in another script", "oidc:corp:zoë", true, true},
+		{"signed, one byte over", strings.Repeat("a", MaxSignedCreatedByLen+1), true, false},
+		{"signed, 900 KiB with an escape and a bidi override", "\x1b[2J\u202e" + strings.Repeat("a", 900<<10), true, false},
+		{"signed, empty", "", true, false},
+		{"signed, an escape", "alice\x1b[2J", true, false},
+		{"signed, a newline", "alice\nroot", true, false},
+		{"signed, a bidi override", "alice\u202eexe", true, false},
+		{"signed, a zero-width space", "ali\u200bce", true, false},
+		{"signed, a line separator", "alice\u2028root", true, false},
+		{"unsigned, long", strings.Repeat("a", MaxSignedCreatedByLen+1), false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newTokenLog(t)
+			l.setActive(signedTokensFSMOpsVersion, 0)
+			rec := newTokenRecord(t, "ci", "payments", controlplane.RoleRunner)
+			rec.CreatedBy = tc.createdBy
+			if tc.signed {
+				rec.Signed = []byte("customer signature")
+			}
+			err := asApplyErr(l.put(rec))
+			_, found := l.fsm.apiTokens().lookup(rec.ID)
+			if tc.takes != (err == nil && found) {
+				t.Fatalf("apply = %v, stored %v; want taken %v", err, found, tc.takes)
+			}
+			if !tc.takes && !errors.Is(err, identity.ErrInvalidTokenRecord) {
+				t.Fatalf("apply = %v; want ErrInvalidTokenRecord", err)
+			}
+		})
+	}
+}
+
+// The rule itself, for text that never reaches the apply: a command is
+// JSON, which turns invalid UTF-8 into U+FFFD on the way.
+func TestCheckSignedCreatedBy(t *testing.T) {
+	for in, ok := range map[string]bool{
+		"oidc:corp:alice@example.com": true,
+		"alice\xff":                   false,
+		"\xc0\x80":                    false,
+		"alice\u0085":                 false,
+		"\ufeffalice":                 false,
+		"alice\u2029":                 false,
+	} {
+		if err := CheckSignedCreatedBy(in); (err == nil) != ok {
+			t.Errorf("CheckSignedCreatedBy(%q) = %v, want ok %v", in, err, ok)
+		}
+	}
+}

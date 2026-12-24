@@ -80,6 +80,18 @@ func TestTokenWriteFromAGateway(t *testing.T) {
 		{"a worker, signed", "wkr-1", cluster.JoinRoleWorker, false, nil, false, "is not a server"},
 		{"a certificate with no role, signed", "old-1", "", false, nil, false, "is not a server"},
 		{"a certificate that says server but is not one", "fake-1", cluster.JoinRoleServer, false, nil, false, "is not a server"},
+		{"a gateway, created_by over the bound", "gw-1", cluster.JoinRoleIngress, false, func(r *cluster.APITokenWriteRequest) {
+			r.Token.CreatedBy = strings.Repeat("a", cluster.MaxSignedCreatedByLen+1)
+		}, false, "created_by of 257 bytes"},
+		{"a gateway, 900 KiB created_by with an escape and a bidi override", "gw-1", cluster.JoinRoleIngress, false, func(r *cluster.APITokenWriteRequest) {
+			r.Token.CreatedBy = "\x1b[2J\u202e" + strings.Repeat("a", 900<<10)
+		}, false, "created_by of"},
+		{"a gateway, created_by with an escape", "gw-1", cluster.JoinRoleIngress, false, func(r *cluster.APITokenWriteRequest) {
+			r.Token.CreatedBy = "alice\x1b[2J"
+		}, false, "created_by is not printable"},
+		{"a server, a long created_by (the apply judges a signed one)", "srv-1", cluster.JoinRoleServer, false, func(r *cluster.APITokenWriteRequest) {
+			r.Token.CreatedBy = strings.Repeat("a", cluster.MaxSignedCreatedByLen+1)
+		}, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -110,6 +122,48 @@ func TestTokenWriteFromAGateway(t *testing.T) {
 			}
 			if len(sink.events) != 1 || sink.events[0].Result != "denied" || sink.events[0].Caller == nil || sink.events[0].Caller.ID != "node:"+tc.id {
 				t.Fatalf("the refusal is not on the record: %+v", sink.events)
+			}
+		})
+	}
+}
+
+// admittedRoleCell is a server whose admitted records give each node a
+// role (cluster.PeerRoleReader), as a real server's FSM does.
+type admittedRoleCell struct {
+	*signedTokenCell
+	admitted map[string]string
+}
+
+func (c *admittedRoleCell) PeerRoleFor(nodeID, _ string) string { return c.admitted[nodeID] }
+
+// P3-18: the role is the admitted record's, never the certificate's alone.
+// A certificate that says gateway, for a node the cell admitted as a
+// worker, writes nothing; one that says worker, for a node admitted as a
+// gateway, writes its signed create.
+func TestTokenWriteRoleFromTheAdmittedRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		cert, admitted string
+		taken          bool
+	}{
+		{"a gateway certificate, admitted as a worker", cluster.JoinRoleIngress, cluster.JoinRoleWorker, false},
+		{"a worker certificate, admitted as a gateway", cluster.JoinRoleWorker, cluster.JoinRoleIngress, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+			svc := service.New(config.Config{EnableCluster: true}, logger, nil, nil, nil, nil, nil, nil, nil)
+			stub := &admittedRoleCell{
+				signedTokenCell: &signedTokenCell{tokenFeedCluster: &tokenFeedCluster{Noop: cluster.NewNoop("srv", "http://srv", "")}},
+				admitted:        map[string]string{"node-1": tc.admitted},
+			}
+			svc.AttachCluster(stub)
+			svc.UseAuditSinkForTest(&tokenAuditSink{})
+			h := &handlers{deps: Deps{Service: svc, Logger: logger}}
+			rr := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, cluster.PublicInternalAPITokenWritePath, strings.NewReader(tokenWriteBody(t, nil)))
+			h.clusterInternalAPITokenWrite(rr, asRolePeer(req, "node-1", tc.cert))
+			if got := stub.writes == 1; rr.Code != http.StatusOK || got != tc.taken {
+				t.Fatalf("status %d, written %v, body %s; want written %v", rr.Code, got, rr.Body.String(), tc.taken)
 			}
 		})
 	}

@@ -103,6 +103,11 @@ func (f *placementFSM) applyPutAPITokenLocked(cmd command) (any, error) {
 		return nil, fmt.Errorf("%w: a signed API token needs active cluster version %d, it is %d",
 			ErrClusterVersion, signedTokensFSMOpsVersion, f.activeFVValue())
 	}
+	if len(in.Signed) > 0 {
+		if err := CheckSignedCreatedBy(in.CreatedBy); err != nil {
+			return nil, fmt.Errorf("placementFSM: opPutAPIToken: %w", err)
+		}
+	}
 	s := f.apiTokens()
 	s.mu.Lock()
 	defer s.mu.Unlock()
