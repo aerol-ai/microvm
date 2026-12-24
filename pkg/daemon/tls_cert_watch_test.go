@@ -420,6 +420,140 @@ func TestWatchTLSCertificateStartsWithoutTheFile(t *testing.T) {
 	}
 }
 
+// Review of #1981, P3-3: sandboxd and the edge read the Secret from two
+// volumes that the kubelet updates each on its own. When sandboxd's copy
+// changes first, a reload makes the edge read its old files again and
+// succeeds. The new file must not count as loaded until the edge serves it,
+// or the reloads stop and the edge serves the old certificate until it
+// expires.
+func TestWatchTLSCertificateWaitsForTheEdgesCopy(t *testing.T) {
+	fastWatch(t)
+	dir := t.TempDir()
+	mine, edges := filepath.Join(dir, "sandboxd", "tls.crt"), filepath.Join(dir, "edge", "tls.crt")
+	write := func(path string, leaf *x509.Certificate) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, _, _ := testCert(t, time.Now().Add(20*24*time.Hour))
+	renewed, _, _ := testCert(t, time.Now().Add(80*24*time.Hour))
+	write(mine, before)
+	write(edges, before)
+	var mu sync.Mutex
+	var serving *x509.Certificate
+	var reloads atomic.Int32
+	// The edge loads its own volume's files; it serves what it loaded.
+	reload := func(context.Context) (bool, error) {
+		leaf, err := fileLeaf(edges)
+		if err != nil {
+			return false, err
+		}
+		mu.Lock()
+		serving = leaf
+		mu.Unlock()
+		reloads.Add(1)
+		return true, nil
+	}
+	served := func(context.Context) (*x509.Certificate, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if serving == nil {
+			return nil, errors.New("the edge serves nothing yet")
+		}
+		return serving, nil
+	}
+	servingIs := func(c *x509.Certificate) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return serving != nil && bytes.Equal(serving.Raw, c.Raw)
+	}
+	var logs syncBuf
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		watchTLSCertificate(ctx, mine, testEdgeDomain, reload, served, slog.New(slog.NewTextHandler(&logs, nil)))
+		close(done)
+	}()
+	waitUntil(t, func() bool { return reloads.Load() == 1 })
+	time.Sleep(50 * time.Millisecond) // five checks
+	if n := reloads.Load(); n != 1 {
+		t.Fatalf("%d reloads while both copies were the same, want 1", n)
+	}
+	failuresBefore := edgeCertReloadFailures.Value()
+
+	write(mine, renewed) // sandboxd's copy first; the edge's is still the one before
+	waitUntil(t, func() bool { return reloads.Load() >= 4 })
+	if servingIs(renewed) {
+		t.Fatal("the edge serves a file its volume does not have")
+	}
+	if edgeCertReloadFailures.Value() == failuresBefore || !strings.Contains(logs.String(), "the edge serves another one than the file") {
+		t.Fatalf("a reload the edge did not take is not counted or logged: failures %d -> %d, logs: %s",
+			failuresBefore, edgeCertReloadFailures.Value(), logs.String())
+	}
+
+	write(edges, renewed) // the kubelet catches up
+	waitUntil(t, func() bool { return servingIs(renewed) })
+	time.Sleep(20 * time.Millisecond) // the reload that took it is recorded
+	n := reloads.Load()
+	time.Sleep(50 * time.Millisecond)
+	if got := reloads.Load(); got != n {
+		t.Fatalf("%d more reloads after the edge serves the file, want none", got-n)
+	}
+	cancel()
+	<-done
+}
+
+// A handshake that fails right after a reload says nothing about the files:
+// the file is not recorded, the next check reloads again, and no reload
+// failure is counted (the reader counts the failed handshake).
+func TestWatchTLSCertificateRetriesWhenTheHandshakeFails(t *testing.T) {
+	fastWatch(t)
+	cert := filepath.Join(t.TempDir(), "tls.crt")
+	leaf, pemText, _ := testCert(t, time.Now().Add(80*24*time.Hour))
+	if err := os.WriteFile(cert, []byte(pemText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var reloads atomic.Int32
+	reload := func(context.Context) (bool, error) { reloads.Add(1); return true, nil }
+	served := func(context.Context) (*x509.Certificate, error) {
+		if reloads.Load() < 3 {
+			return nil, errors.New("connection refused")
+		}
+		return leaf, nil
+	}
+	failuresBefore := edgeCertReloadFailures.Value()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		watchTLSCertificate(ctx, cert, testEdgeDomain, reload, served, slog.New(slog.NewTextHandler(&syncBuf{}, nil)))
+		close(done)
+	}()
+	waitUntil(t, func() bool { return reloads.Load() >= 3 })
+	time.Sleep(20 * time.Millisecond)
+	n := reloads.Load()
+	time.Sleep(50 * time.Millisecond)
+	if got := reloads.Load(); got != n {
+		t.Fatalf("%d more reloads once the edge serves the file, want none", got-n)
+	}
+	if got := edgeCertReloadFailures.Value() - failuresBefore; got != 0 {
+		t.Fatalf("%d reload failures counted for failed handshakes, want 0", got)
+	}
+	cancel()
+	<-done
+
+	// A file whose leaf does not parse cannot be compared: it counts as
+	// loaded, as before the check.
+	if err := os.WriteFile(cert, []byte("not a certificate"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !edgeServesFile(context.Background(), served, cert, slog.New(slog.NewTextHandler(&syncBuf{}, nil))) {
+		t.Fatal("a file with no leaf to compare was not recorded")
+	}
+}
+
 // The file removed between the digest and the parse (the kubelet swapping
 // the link): the read fails and nothing changes.
 func TestLeafNotAfterMissingFile(t *testing.T) {

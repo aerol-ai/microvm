@@ -110,7 +110,7 @@ tests:
               instance: "w1:21212"
             exp_annotations:
               summary: "the edge does not take the new certificate"
-              description: "w1:21212: Caddy refused the changed edge certificate 12 times in 15 minutes, so the edge still serves the one before. Most often tls.key does not match tls.crt. sandboxd's log has Caddy's reason."
+              description: "w1:21212: the edge did not take the changed certificate 12 times in 15 minutes, so it still serves the one before. Most often tls.key does not match tls.crt: the edge's own check then holds the reload back, before Caddy can refuse it. sandboxd's log has the reason."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertreloadfailing"
 
   # The served certificate lacks a name for 10 minutes: fires. One that
