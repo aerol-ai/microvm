@@ -2094,7 +2094,8 @@ type Config struct {
 	IdentitySyncInterval time.Duration
 	// IdentityMaxStale is how long a token mirror may go without a sync
 	// before the node refuses API tokens with 503 (metrics.read routes
-	// excepted, CEO review D16). SB_IDENTITY_MAX_STALE. Default 60s.
+	// excepted, CEO review D16). SB_IDENTITY_MAX_STALE. Default 60s; 6h
+	// on a remote-mode node (DefaultRemoteIdentityMaxStale).
 	IdentityMaxStale time.Duration
 	// TokenMaxTTL caps an API token's lifetime: every token expires.
 	// SB_TOKEN_MAX_TTL. Default 8760h (365 days); 2160h (90 days) in

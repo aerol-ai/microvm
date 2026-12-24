@@ -1,9 +1,11 @@
 package clusterroute
 
 import (
+	"errors"
 	"log/slog"
 	"net/http"
 
+	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 )
@@ -48,7 +50,29 @@ const OwnerAddressUnknownMessage = "cluster: the sandbox's node has no address y
 // WriteLookupFailed answers a cluster lookup of kind that failed with a 503
 // in fixed words, and logs the lookup's key (the sandbox id, name or
 // snapshot asked for) and error. The caller sets any Retry-After first.
+// A lookup that failed because this remote-mode node cannot reach its
+// control cell gets the orchestrator_unreachable answer instead
+// (WriteLookupFailedCode), without its code in this envelope.
 func WriteLookupFailed(w http.ResponseWriter, write ErrorWriter, logger *slog.Logger, kind *LookupKind, key string, err error) {
+	WriteLookupFailedCode(w, write, nil, logger, kind, key, err)
+}
+
+// WriteLookupFailedCode is WriteLookupFailed for a caller whose envelope
+// carries an error code (v1's models.ErrorResponse): coded, when set,
+// writes the orchestrator_unreachable answer with its code. The cut answer
+// sets its own Retry-After over any the caller set.
+func WriteLookupFailedCode(w http.ResponseWriter, write ErrorWriter, coded CodeErrorWriter, logger *slog.Logger, kind *LookupKind, key string, err error) {
+	if errors.Is(err, cluster.ErrOrchestratorUnreachable) {
+		kind.log.Warn(logger, key, "cluster: a lookup for an API call needs the control cell, which cannot be reached", "lookup", kind.name, "key", key, "error", err)
+		cls := apihttp.Classify(err)
+		cls.SetRetryAfter(w)
+		if coded != nil {
+			coded(w, cls.Status, cls.Code, cls.Message)
+			return
+		}
+		write(w, cls.Status, cls.Message)
+		return
+	}
 	kind.log.Warn(logger, key, "cluster: a lookup for an API call failed", "lookup", kind.name, "key", key, "error", err)
 	write(w, http.StatusServiceUnavailable, "cluster: "+kind.name+" failed; retry shortly")
 }
