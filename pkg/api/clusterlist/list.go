@@ -65,6 +65,28 @@ type Transport struct {
 	// PeerClient, when set, returns a cached per-node mTLS client (no transport
 	// clone per dial). Cluster/Agent implement this via ClientForPeer.
 	PeerClient func(nodeID string) *http.Client
+	// Dial, when set, is the node's own peer dial (PeerDialMember), which
+	// every sweep uses in place of PeerClient. It is where a remote-mode
+	// agent keeps a sweep, and the caller's credential with it, inside its
+	// own network: only a worker its gossip holds, at the address gossip
+	// has (route-wall review round 2 P0-A). The list sweep dialed around it
+	// before, so the cell could name itself, or any host, as an owner.
+	Dial func(cluster.Member) (*http.Client, string, error)
+}
+
+// peerMemberDialer is implemented by cluster.Cluster / cluster.Agent.
+type peerMemberDialer interface {
+	PeerDialMember(cluster.Member) (*http.Client, string, error)
+}
+
+// remoteDataPlane is a remote-mode agent's own view of its workers
+// (cluster.Agent). There the owners a sweep asks come from it alone: the
+// cell's placement page says which node owns a row, never what that node
+// is or where it listens, and its members list is not asked at all.
+type remoteDataPlane interface {
+	OrchestratorRemote() bool
+	DataPlaneWorker(nodeID string) (cluster.Member, bool)
+	DataPlaneWorkers() []cluster.Member
 }
 
 // Options controls cluster-wide list fan-out.
@@ -121,7 +143,20 @@ func TransportFromCluster(c cluster.Client) Transport {
 	if p, ok := c.(PeerClientProvider); ok {
 		tr.PeerClient = p.ClientForPeer
 	}
+	if d, ok := c.(peerMemberDialer); ok {
+		tr.Dial = d.PeerDialMember
+	}
 	return tr
+}
+
+// ownerView is where SelectPeersForPage looks owners up, and the members
+// it fans out to when the placement index cannot answer: the node's own
+// gossip in remote mode, the cluster's members otherwise.
+func ownerView(c cluster.Client) (lookup func(string) (cluster.Member, bool), members func() []cluster.Member) {
+	if dp, ok := c.(remoteDataPlane); ok && dp.OrchestratorRemote() {
+		return dp.DataPlaneWorker, dp.DataPlaneWorkers
+	}
+	return memberLookupFn(c), c.Members
 }
 
 // OwnerRefFromContext returns the tenant OwnerRef for non-operator callers.
@@ -156,7 +191,7 @@ func SelectPeersForPage(c cluster.Client, ownerRef, pageToken string, limit int)
 		OwnerRef:  strings.TrimSpace(ownerRef),
 	})
 	selfID := c.SelfNodeID()
-	lookup := memberLookupFn(c)
+	lookup, members := ownerView(c)
 
 	if page.Authoritative {
 		if len(page.Placements) == 0 {
@@ -174,7 +209,7 @@ func SelectPeersForPage(c cluster.Client, ownerRef, pageToken string, limit int)
 		// silent vacuum.
 		aliveOwners := 0
 		out := make([]cluster.Member, 0, 32)
-		for _, m := range c.Members() {
+		for _, m := range members() {
 			if !m.Alive || m.NodeID == "" || m.NodeID == selfID {
 				continue
 			}
@@ -660,18 +695,27 @@ func wantIDsQuery(want map[string]struct{}) string {
 }
 
 func dialPeer(m cluster.Member, tr Transport) (*http.Client, string, error) {
-	var cached *http.Client
-	if tr.PeerClient != nil {
-		cached = tr.PeerClient(m.NodeID)
-	}
-	client, base, err := cluster.PeerDialCached(m, tr.InternalClient, cached)
-	if err != nil {
-		return nil, "", err
-	}
 	// Fail closed for list: InternalClient must be present so we never hit
 	// plaintext advertise URLs with any credential.
 	if tr.InternalClient == nil {
 		return nil, "", errors.New("cluster list requires mTLS InternalClient")
+	}
+	var (
+		client *http.Client
+		base   string
+		err    error
+	)
+	if tr.Dial != nil {
+		client, base, err = tr.Dial(m)
+	} else {
+		var cached *http.Client
+		if tr.PeerClient != nil {
+			cached = tr.PeerClient(m.NodeID)
+		}
+		client, base, err = cluster.PeerDialCached(m, tr.InternalClient, cached)
+	}
+	if err != nil {
+		return nil, "", err
 	}
 	return withTimeout(client), base, nil
 }

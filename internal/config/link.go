@@ -209,6 +209,15 @@ func (cfg *Config) validateLinkConfig() error {
 		if other := cfg.linkPortTaken(port, "SB_CLUSTER_LINK_LISTEN"); other != "" {
 			return fmt.Errorf("SB_CLUSTER_LINK_LISTEN %q uses the port of %s; give it a port of its own", cfg.ClusterLinkListenAddr, other)
 		}
+		// A remote gateway reads an owner or a create target on a node of
+		// the cell as the cell aiming its users' calls at itself, and pages
+		// (SandboxdRemoteForwardToCell, route-wall review round 4 R4-4). So
+		// a cell that serves remote gateways runs no sandboxes: its servers
+		// serve no sandbox routes and hold only the server role (checked
+		// below). The operator sets both (orchestrator.go).
+		if !cfg.ClusterNoSandboxRoutes {
+			return errors.New("SB_CLUSTER_LINK_LISTEN needs SB_CLUSTER_SERVE_SANDBOX_ROUTES=false: an orchestrator node that serves remote gateways runs no sandboxes; set it, and give the node only the server role")
+		}
 	}
 	if len(cfg.ClusterLinkEndpoints) > 0 {
 		// What remote gateways dial: the link listener as reached from the

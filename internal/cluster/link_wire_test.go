@@ -592,6 +592,26 @@ func TestLinkRemoteCell(t *testing.T) {
 	if got := <-workerSeen; got != "orch-1" {
 		t.Fatalf("worker saw %q", got)
 	}
+	// The same relay to the worker's own Raft-apply route: a remote-mode
+	// node walls it for the orchestrator (Phase 4 d, route_wall.go), and
+	// not for its own gateway.
+	refusedBefore := wallRefusals()
+	for _, tc := range []struct {
+		from   *http.Client
+		walled bool
+	}{{orch.ClientForPeer("w-1"), true}, {gw.ClientForPeer("w-1"), false}} {
+		resp, err := tc.from.Post(m.InternalURL+InternalAPIPath, "application/json", strings.NewReader("{}"))
+		if err != nil {
+			t.Fatalf("apply on the worker: %v", err)
+		}
+		resp.Body.Close()
+		if walled := resp.StatusCode == http.StatusMisdirectedRequest; walled != tc.walled {
+			t.Fatalf("apply on the worker = %d, want walled %v", resp.StatusCode, tc.walled)
+		}
+	}
+	if got := wallRefusals() - refusedBefore; got != 1 {
+		t.Fatalf("refusal counter moved by %d, want 1", got)
+	}
 
 	// The gateway re-reads its orchestrator file (Phase 2 item 1). A bad
 	// file is refused and the link stays; a new endpoint (a forwarder to

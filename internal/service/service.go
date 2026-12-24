@@ -8995,7 +8995,7 @@ func (s *Service) addClusterIngressExpectedRoutes(expectedHTTP, expectedTCPServe
 		return
 	}
 	self := c.SelfNodeID()
-	for _, p := range c.PlacementsForShards(s.clusterIngressShardFilter(c, self)) {
+	for _, p := range s.withLocalOwnerHosts(c.PlacementsForShards(s.clusterIngressShardFilter(c, self))) {
 		if p.SandboxID == "" || p.OwnerNodeID == self {
 			continue
 		}
@@ -9346,6 +9346,10 @@ func (s *Service) ReconcileClusterIngress(ctx context.Context) error {
 	// the view came from an older cache. Either would claim a route that
 	// was never installed (node_installed_version, the lag).
 	placements, seen := c.PlacementViewForShards(shardFilter)
+	// In remote mode the owners' hosts come from this node's own gossip, never
+	// the cell (ingress_remote.go), and the hash sees them, so a worker
+	// that joins gossip after its placement gets its live routes next tick.
+	placements = s.withLocalOwnerHosts(placements)
 
 	// Idle-skip: hash the relevant slice of the placement view. If nothing
 	// changed since the last successful reconcile, return without touching
