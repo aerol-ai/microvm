@@ -382,6 +382,13 @@ func TestLostQuorumRecoveryRefusesBelowTheActiveVersion(t *testing.T) {
 			beforeSnaps, beforeLast := snapshotIDs(t, dir), lastLogIndex(t, dir)
 			_, err := startServer(t, dir)
 			_, statErr := os.Stat(peers)
+			// A one-voter recovery names a new generation; a refused one
+			// leaves no marker, or a later boot without peers.json would
+			// give the cell a new id for a recovery that never ran.
+			marker, markerErr := readCellGenerationMarker(dir)
+			if markerErr != nil {
+				t.Fatal(markerErr)
+			}
 			if tc.want == "" {
 				if err != nil {
 					t.Fatalf("setupRaft: %v, want a recovery", err)
@@ -389,7 +396,13 @@ func TestLostQuorumRecoveryRefusesBelowTheActiveVersion(t *testing.T) {
 				if !os.IsNotExist(statErr) {
 					t.Fatalf("peers.json is still there after a recovery: %v", statErr)
 				}
+				if marker == nil || marker.Reason != CellGenerationRecoverQuorum || marker.CutIndex != beforeLast {
+					t.Fatalf("marker after a recovery = %+v, want recover_quorum at %d", marker, beforeLast)
+				}
 				return
+			}
+			if marker != nil {
+				t.Fatalf("a refused recovery left a marker: %+v", marker)
 			}
 			var ref *BelowActiveVersionError
 			if !errors.As(err, &ref) || ref.Where != tc.want || ref.ActiveFV != above {

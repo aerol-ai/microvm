@@ -45,11 +45,6 @@ func maybeRecoverRaftClusterFromPeersFile(
 	if err != nil {
 		return fmt.Errorf("raft recovery: parse %s: %w", path, err)
 	}
-	// Recovery keeps only this server's log: what the lost servers
-	// committed past it is gone, so the cell gets a new generation id.
-	if err := markRecoverQuorumGeneration(cfg.DataDir, cfg.NodeID, configuration, logStore, snaps, logger); err != nil {
-		return fmt.Errorf("raft recovery: %w", err)
-	}
 	recoveryFSM := newPlacementFSMWithRecoveryStore(fsm.recoveryStore)
 	// Recovery applies the whole local log with this build and saves the
 	// result as the new snapshot, so it asks setupRaft's version guard too
@@ -58,6 +53,15 @@ func maybeRecoverRaftClusterFromPeersFile(
 	recoveryFSM.bootGuard.Store(fsm.bootGuard.Load())
 	if err := raft.RecoverCluster(rcfg, recoveryFSM, logStore, stableStore, snaps, transport, configuration); err != nil {
 		return fmt.Errorf("raft recovery: recover cluster from %s: %w", path, err)
+	}
+	// Recovery kept only this server's log: what the lost servers
+	// committed past it is gone, so the cell gets a new generation id.
+	// Written after the recovery, so a refused one leaves no marker; and
+	// before peers.json is renamed, so a crash in between runs the
+	// recovery and this again at the next boot. The recovery's snapshot
+	// sits at the old last index, so the cut is the same as before it.
+	if err := markRecoverQuorumGeneration(cfg.DataDir, cfg.NodeID, configuration, logStore, snaps, logger); err != nil {
+		return fmt.Errorf("raft recovery: %w", err)
 	}
 	appliedPath := path + ".applied." + strconv.FormatInt(time.Now().Unix(), 10)
 	if err := os.Rename(path, appliedPath); err != nil {
