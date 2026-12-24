@@ -1,16 +1,20 @@
 // AerolVM's Caddy plugins. A Go module of its own, so the custom Caddy build
-// (xcaddy --with github.com/aerol-ai/microvm/caddymod=./caddymod) pulls only
-// Caddy's dependencies, and sandboxd's go.mod never takes Caddy's.
+// (scripts/build-caddy.sh, which builds this folder in) pulls only Caddy's
+// dependencies, and sandboxd's go.mod never takes Caddy's.
 //
-// The Caddy version is scripts/install.sh's CADDY_BUILD_VERSION:
-// integration-tests/safety/caddy_version_test.go keeps the two in step.
+// The Caddy version is scripts/install.sh's CADDY_BUILD_VERSION, and the
+// Caddy and certmagic versions are the ones caddymod/patches/manifest.txt
+// patches (its tests build against them through this file):
+// integration-tests/safety/caddy_version_test.go keeps them in step.
 module github.com/aerol-ai/microvm/caddymod
 
 go 1.26.0
 
 require (
 	github.com/caddyserver/caddy/v2 v2.11.8-0.20261106223313-31f9f0cb9949
+	github.com/caddyserver/certmagic v0.25.6
 	github.com/miekg/dns v1.1.73
+	go.uber.org/zap v1.28.0
 )
 
 require (
@@ -32,7 +36,6 @@ require (
 	github.com/aryann/difflib v0.0.0-20210328193216-ff5ff6dc229b // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/bits-and-blooms/bitset v1.25.0 // indirect
-	github.com/caddyserver/certmagic v0.25.6 // indirect
 	github.com/caddyserver/zerossl v0.1.6 // indirect
 	github.com/ccoveille/go-safecast/v2 v2.0.1 // indirect
 	github.com/cenkalti/backoff/v5 v5.0.3 // indirect
@@ -142,7 +145,6 @@ require (
 	go.step.sm/crypto v0.92.0 // indirect
 	go.uber.org/automaxprocs v1.6.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
-	go.uber.org/zap v1.28.0 // indirect
 	go.uber.org/zap/exp v0.3.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
 	golang.org/x/crypto v0.60.0 // indirect
