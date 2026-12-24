@@ -273,6 +273,11 @@ One wrapper around every agent route. In order:
    The flag rides a 200, not a 503: an upgrade fence reads the same
    index, and a rollout that upgrades an older server (to open the gate
    that clears the marker) must not wait on the marker.
+   The wrapper's outer stamp, which also covers a refusal before the
+   rules (the peer check, the walls), leaves the answer unstamped too
+   while this server is not ready (review P3-6 on #2079). A node does not
+   read a not-ready server's id as a mismatch, arm its hold and probe for
+   nothing.
 1. No `Seen` header at all (an old build): answer as today. A new build
    always sends one (2.1), so this rule is for old builds only (P1-1).
    Implementation: rule 1 runs before rule 0. A server calling a server
@@ -412,7 +417,11 @@ copy.
     leave those out today: the gossip index keeps every live server with
     an internal URL (`gossip.go:246-256`), and an Agent does not know the
     active version. The node-side rule covers flat and remote mode with
-    no new member data.
+    no new member data. Implementation: this holds for a refusal too
+    (review P3-2 on #2079). A 304, 404, 409 or 410 with no header, to a
+    node that holds an id, is not taken: a frozen copy's "unchanged" or
+    "gone" says nothing about this cell. A 503 with no header (rule 0,
+    rule 2) already moves to the next member.
 - **During a reset walk (P3-3):** a page must carry the new id. A page with
   no header or another id is retried on the next server, never merged.
   (With P2-1, a server whose id differs answers 503 anyway.)
@@ -471,7 +480,10 @@ copy.
     goes straight to the probe: the id is the cell's, so every other
     server would answer the same.
   - A caller that waited behind another's probe reuses its verdict: after
-    a reset it does not retry either.
+    a reset it does not retry either. The verdict kept is the one that
+    changed the id (review P3-3 on #2079): a later probe that only
+    matches (`kickStale`, another caller) does not overwrite it, so a call
+    sent under the old id that lands after it still reads the reset.
   - Calls outside `doControlPlaneBytes` (the capacity push, the signing
     keys) send `Seen` and check the answer too; when one arms the hold,
     it starts the probe in the background, one at a time (`kick`), so an
@@ -755,7 +767,14 @@ add the rest:
   cut is stored with the id; the minimum of two root cuts is never above
   the tree cut (a table over the tree cases).
 - **No header (P3-10):** a node that holds an id moves past an
-  answer with no header; a node with no id takes it.
+  answer with no header, a 304, 404, 409 or 410 included (review P3-2);
+  a node with no id takes it.
+- **Review follow-ups on #2079 (PR B1):** a later match does not overwrite
+  the reset a waiting call reads (P3-3); a not-ready server's peer-check
+  refusal carries no id (P3-6); a server's hold sets the unconfirmed
+  gauge (P3-8); the loop wakes on a leadership event; the leader history
+  refuses on a follower and before the barrier; the member loop stops at
+  the first mismatch; a stale answer starts the background probe (P3-7).
 - **The id in the database (P2-3):** a backup and restore of a
   node keeps the id with the rows; the confirm writes the holds, the base
   and the id in one transaction; a crash after it computes the carry

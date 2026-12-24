@@ -53,7 +53,7 @@ The metrics:
 | `aerolvm_cluster_generation_mismatch_total{key}` | server | Node calls this server refused, by rule (`not_ready`, `follower_503`, `leader_503`, ...). |
 | `aerolvm_cluster_generation_confirms_total{key}` | node | Ids this node confirmed: `adopt` (the first id), `reset` (after a restore), `match`. |
 | `aerolvm_cluster_generation_refused_total{key}` | node | Answers this node did not take; `old_id` means the cell went back. |
-| `aerolvm_cluster_generation_unconfirmed` | node | 1 while this node saw an id it has not confirmed. |
+| `aerolvm_cluster_generation_unconfirmed` | node, server | 1 while this node saw an id it has not confirmed; on a server, while its database id is not its Raft copy's, or a marker is pending. |
 | `aerolvm_cluster_generation_resets_total{key}` | node | Copies of cell state this node reset after a restore: `denied` (deleted nodes), `placements` (a gateway's placement view). |
 | `aerolvm_cluster_generation_resetting{key}` | node | 1 from the restore until the gateway's placement read lands (`placements`). |
 
@@ -98,6 +98,12 @@ A node saw a new id 15 minutes ago, and its question to the leader keeps
 failing. Its calls to the cell get `503`, and the paths that would delete
 sandboxes on the cell's word wait.
 
+On a server it means the id in the server's database is still not the id
+in its Raft copy: the self-confirm keeps failing. The server's log shows
+`cell generation: self-confirm failed` with the error. A server with a
+pending marker does not fire this alert; `SandboxdCellGenerationPending`
+covers it.
+
 1. Check that the cell has a leader: `aerolvm cluster-info`.
 2. Check this node's link to the servers: the node's log shows the failed
    `GET /internal/cell-generation` calls and their errors.
@@ -105,11 +111,13 @@ sandboxes on the cell's word wait.
 
 ## Marker skipped (`SandboxdCellGenerationMarkerSkipped`)
 
-A server restored or recovered Raft state whose configuration lists more
-than one voter, or not this server alone. A restored history with live
-peers is not one this server can name on its own, so it wrote no marker,
-and the cell keeps its id. Nodes then cannot tell the restored history from
-the one they saw, as with builds before the generation id.
+A server restored or recovered Raft state and the cell got no new id.
+Most often the configuration lists more than one voter, or not this server
+alone: a restored history with live peers is not one this server can name
+on its own, so it wrote no marker. Or a marker was dropped as too old
+(`stale`). Either way the cell keeps its id, and nodes cannot tell the
+restored history from the one they saw, as with builds before the
+generation id.
 
 `key` says which case:
 
@@ -119,6 +127,9 @@ the one they saw, as with builds before the generation id.
   as the only voter, then rejoins the rest.
 - `multi_voter`: a quorum recovery from a `peers.json` that lists more than
   one voter. Use `sandboxd recover-quorum`, which keeps one voter.
+- `stale`: a marker named a cut older than the 8 ids the cell keeps, so
+  the server could not name its parent and dropped it. The cell had moved
+  on 8 times since the backup. Treat the restore as one with no new id.
 
 If the restore stands as it is, restart the gateways and then the workers
 after you re-apply any revocations made after the backup, as the restore
