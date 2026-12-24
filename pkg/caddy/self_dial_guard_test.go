@@ -146,14 +146,31 @@ func askA(t *testing.T, addr, name string) net.IP {
 
 // Route 0 covers every loopback address: any loopback answer the SNI route
 // dials comes back to tls-mux and goes to the local HTTPS site, never
-// through the SNI route again. An outside client never matches it.
+// through the SNI route again. An outside client never matches it. The
+// same holds whether the SNI route dials with Caddy's stock proxy or with
+// the plugin's layer4 handler (L4Route): the guard is the match, not the
+// handler.
 func TestSelfDialGuardCoversLoopback(t *testing.T) {
 	c := guardClient()
-	for _, localIP := range []string{"127.0.0.1", "127.0.0.2", "10.0.0.5"} {
-		t.Run("LocalIP "+localIP, func(t *testing.T) {
-			routes := asJSON(t, c.StaticIngressRoutes(caddy.StaticRouteSpec{LocalIP: localIP}))
+	for _, tc := range []struct {
+		localIP string
+		l4      bool
+	}{
+		{"127.0.0.1", false}, {"127.0.0.2", false}, {"10.0.0.5", false},
+		{"127.0.0.1", true}, {"127.0.0.2", true}, {"10.0.0.5", true},
+	} {
+		localIP := tc.localIP
+		name := "LocalIP " + localIP
+		if tc.l4 {
+			name += ", layer4 handler"
+		}
+		t.Run(name, func(t *testing.T) {
+			routes := asJSON(t, c.StaticIngressRoutes(caddy.StaticRouteSpec{LocalIP: localIP, L4Route: tc.l4, RouteDNSAddr: "127.0.0.1:53053"}))
 			if routes[0]["@id"] != caddy.StaticLoopbackRouteID || routes[len(routes)-1]["@id"] != caddy.StaticSNIRouteID {
 				t.Fatalf("route order %v %v", routes[0]["@id"], routes[len(routes)-1]["@id"])
+			}
+			if sni, _ := json.Marshal(routes[len(routes)-1]["handle"]); strings.Contains(string(sni), `"aerolvm_route"`) != tc.l4 {
+				t.Fatalf("SNI route handle %s: layer4 handler = %v, want %v", sni, !tc.l4, tc.l4)
 			}
 			fallback, _ := json.Marshal(routes[0]["handle"])
 			apex, _ := json.Marshal(routes[1]["handle"])
