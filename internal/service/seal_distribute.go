@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -820,15 +822,10 @@ func secretRecipientsInclude(recipients []string, want map[string]struct{}) bool
 // secretRefanoutPlacements returns one authoritative placement snapshot for a
 // durable-secret page. Agent.AuthoritativePlacementsByIDs uses one leader RPC,
 // keeping restart work O(pages) rather than O(secrets) without creating a
-// destructive not-found/error ambiguity.
+// destructive not-found/error ambiguity. The rows it would retire are
+// confirmed with a strict read (confirmedSecretPlacements).
 func (s *Service) secretRefanoutPlacements(ctx context.Context, rows []store.ClusterSecretRecord) (map[string]cluster.Placement, error) {
-	ids := make([]string, 0, len(rows))
-	for _, rec := range rows {
-		if id := strings.TrimSpace(rec.SandboxID); id != "" {
-			ids = append(ids, id)
-		}
-	}
-	placements, err := s.authoritativeSecretPlacements(ctx, ids)
+	placements, err := s.confirmedSecretPlacements(ctx, secretRowsHeld(rows))
 	if err != nil {
 		return nil, fmt.Errorf("authoritative cluster placement snapshot during secret re-fanout: %w", err)
 	}
@@ -873,6 +870,85 @@ func (s *Service) authoritativeSecretPlacements(ctx context.Context, ids []strin
 		return nil, errors.New("authoritative cluster placement snapshot returned no result")
 	}
 	return placements, nil
+}
+
+// confirmedSecretPlacements is authoritativeSecretPlacements for a caller
+// that retires sealed rows on the answer. held maps each sandbox id to the
+// lifetimes (incarnations) the caller's rows hold for it. A row is retired
+// when its sandbox has no placement, a deleting one, or one of another
+// lifetime, and the retire tombs the sealed env on every holder.
+//
+// The per-term read can give exactly those answers for a live sandbox: a
+// leader replaced while paused still answers from its old FSM (R2 in
+// internal/cluster strict_placement_read.go), so a sandbox made, or an id
+// reused, through the new leader looks gone. So each sandbox whose answer
+// would retire one of its rows is read again with a strict read, and the
+// strict answer replaces the first one. A strict read that fails fails the
+// whole read, as a failed per-term read does, and every caller then retires
+// nothing. A sandbox with nothing to retire costs no strict read.
+func (s *Service) confirmedSecretPlacements(ctx context.Context, held map[string][]string) (map[string]cluster.Placement, error) {
+	ids := make([]string, 0, len(held))
+	for id := range held {
+		ids = append(ids, id)
+	}
+	placements, err := s.authoritativeSecretPlacements(ctx, ids)
+	if err != nil || placements == nil {
+		return placements, err
+	}
+	var retire []string
+	for id, lifetimes := range held {
+		id = strings.TrimSpace(id)
+		p, ok := placements[id]
+		if id != "" && slices.ContainsFunc(lifetimes, func(l string) bool { return retiresSecretLifetime(p, ok, l) }) {
+			retire = append(retire, id)
+		}
+	}
+	if len(retire) == 0 {
+		return placements, nil
+	}
+	slices.Sort(retire)
+	retire = slices.Compact(retire)
+	strict, err := cluster.StrictPlacementsByIDs(ctx, s.Cluster(), retire)
+	if err != nil {
+		return nil, fmt.Errorf("confirm sealed-secret retirement: %w", err)
+	}
+	out := maps.Clone(placements)
+	for _, id := range retire {
+		if p, ok := strict[id]; ok {
+			out[id] = p
+		} else {
+			delete(out, id)
+		}
+	}
+	return out, nil
+}
+
+// retiresSecretLifetime reports whether a placement answer retires a sealed
+// row of lifetime: no placement, a deleting one, or another lifetime's.
+func retiresSecretLifetime(p cluster.Placement, ok bool, lifetime string) bool {
+	return !ok || p.IsDeleting() || strings.TrimSpace(p.IncarnationID) != strings.TrimSpace(lifetime)
+}
+
+// secretRowsHeld maps each row's sandbox to the lifetimes its rows bind. A
+// row whose ref does not parse adds its sandbox with no lifetime: it is
+// read, never retired on the answer (prepareSecretRefanoutRecord refuses it).
+func secretRowsHeld(rows []store.ClusterSecretRecord) map[string][]string {
+	held := make(map[string][]string, len(rows))
+	for _, rec := range rows {
+		id := strings.TrimSpace(rec.SandboxID)
+		if id == "" {
+			continue
+		}
+		parsed, err := secrets.ParseRef(rec.Ref)
+		if err != nil || strings.TrimSpace(parsed.IncarnationID) == "" {
+			if _, ok := held[id]; !ok {
+				held[id] = nil
+			}
+			continue
+		}
+		held[id] = append(held[id], parsed.IncarnationID)
+	}
+	return held
 }
 
 // standaloneLiveIncarnations is the standalone authority for a page of sealed

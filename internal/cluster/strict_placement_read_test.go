@@ -95,11 +95,14 @@ func TestStrictReadRefusesWhileTheLeaderApplyLoopStalls(t *testing.T) {
 // a log write (a process pause: no lease check runs) and it is cut off. A
 // follower wins and commits the failover's move of sb-pause to node-n. The
 // old leader still says it leads, and its leader read, latched for its
-// term, answers node-x. A strict read sent during the pause and served once
-// it ends gets a refusal, never node-x: VerifyLeader fails on a server
-// another one has replaced.
+// term, answers node-x. The new leader also takes sb-new, a sandbox made
+// during the pause, which the old leader's read does not have at all: the
+// "no placement" answer a node retires a sealed env on, or destroys an
+// unplaced sandbox on. A strict read sent during the pause and served once
+// it ends gets a refusal, never node-x or "no placement": VerifyLeader
+// fails on a server another one has replaced.
 func TestStrictReadRefusesOnALeaderReplacedDuringAPause(t *testing.T) {
-	const id, inc = "sb-pause", "inc-sb-pause"
+	const id, inc, made = "sb-pause", "inc-sb-pause", "sb-new"
 	nodes := newWindowClusterWith(t, 20*time.Millisecond)
 	waitWindow(t, "a leader", func() bool { return windowLeader(nodes) != nil })
 	old := windowLeader(nodes)
@@ -141,11 +144,13 @@ func TestStrictReadRefusesOnALeaderReplacedDuringAPause(t *testing.T) {
 	})
 	applyOnWindowNode(t, leader, command{Op: opReassign, SandboxID: id, OwnerNodeID: "node-n", OwnerAPIURL: "http://node-n",
 		ExpectedIncarnationID: inc, ReassignCause: reassignCauseFailover})
+	applyOnWindowNode(t, leader, command{Op: opPlace, SandboxID: made, OwnerNodeID: "node-n", OwnerAPIURL: "http://node-n",
+		IncarnationID: "inc-" + made, Spec: &models.CreateSandboxRequest{Image: "alpine"}})
 	if old.r.State() != raft.Leader {
 		t.Fatalf("the paused leader stepped down (%v): no window", old.r.State())
 	}
-	got, err := c.AuthoritativePlacementsByIDs(ctx, []string{id})
-	if err != nil || ownerIn(got, id) != "node-x" {
+	got, err := c.AuthoritativePlacementsByIDs(ctx, []string{id, made})
+	if _, has := got[made]; err != nil || ownerIn(got, id) != "node-x" || has {
 		t.Fatalf("the pause did not open the window: %v, %v", got, err)
 	}
 
@@ -155,7 +160,7 @@ func TestStrictReadRefusesOnALeaderReplacedDuringAPause(t *testing.T) {
 	}
 	done := make(chan answer, 1)
 	go func() {
-		got, err := c.StrictPlacementsByIDs(ctx, []string{id})
+		got, err := c.StrictPlacementsByIDs(ctx, []string{id, made})
 		done <- answer{got, err}
 	}()
 	waitWindow(t, "the strict read to wait on its barrier", func() bool {
@@ -176,6 +181,30 @@ func TestStrictReadRefusesOnALeaderReplacedDuringAPause(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the strict read never returned")
+	}
+}
+
+// A strict read that fails is counted, so an operator sees destroys held
+// back; one that answers is not.
+func TestStrictPlacementsByIDsCountsFailures(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name       string
+		barrierErr error
+		want       int64
+	}{
+		{name: "a strict answer"},
+		{name: "a refused read", barrierErr: errors.New("quorum lost"), want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHookLeader(3)
+			h.barrierErr = tc.barrierErr
+			before := strictReadFailures.Value()
+			_, err := StrictPlacementsByIDs(ctx, h.Cluster, []string{"sb-1"})
+			if got := strictReadFailures.Value() - before; got != tc.want || (err != nil) != (tc.want > 0) {
+				t.Fatalf("counted %d for %v, want %d", got, err, tc.want)
+			}
+		})
 	}
 }
 

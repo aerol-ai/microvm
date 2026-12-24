@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"errors"
+	"expvar"
 	"fmt"
 )
 
@@ -82,14 +83,30 @@ var (
 	_ StrictLeaderReadGate  = (*Cluster)(nil)
 )
 
+// strictReadFailures counts the strict reads that failed. Every destroy
+// decision that needs one waits while they fail, so this is what shows an
+// operator that destroys are held back: a cell whose servers are not all
+// upgraded (an older server answers without the strict mark), or a leader
+// that cannot prove it leads. A few during a leader change are normal.
+var strictReadFailures = expvar.NewInt("aerolvm_cluster_strict_placement_read_failures_total")
+
 // StrictPlacementsByIDs is c's strict read. A client without one (Noop, a
 // test stub) has no raft log to trail, so its authoritative read is the
 // whole truth.
 func StrictPlacementsByIDs(ctx context.Context, c Client, ids []string) (map[string]Placement, error) {
+	var (
+		out map[string]Placement
+		err error
+	)
 	if r, ok := c.(StrictPlacementReader); ok {
-		return r.StrictPlacementsByIDs(ctx, ids)
+		out, err = r.StrictPlacementsByIDs(ctx, ids)
+	} else {
+		out, err = c.AuthoritativePlacementsByIDs(ctx, ids)
 	}
-	return c.AuthoritativePlacementsByIDs(ctx, ids)
+	if err != nil {
+		strictReadFailures.Add(1)
+	}
+	return out, err
 }
 
 // StrictLeaderRead is c's StrictLeaderRead. A server that cannot run one
