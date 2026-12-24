@@ -101,24 +101,33 @@ func TestPackagingTemplatesUseTheAdminSocket(t *testing.T) {
 	}
 }
 
-// --config-only restarts nothing, so it keeps the admin address the running
-// Caddy listens on: a node still on the TCP port stays there until a full
-// run moves it.
+// The files a run writes first name the TCP port while the sandboxd that
+// runs after it might not reach the socket: --config-only restarts nothing,
+// so it keeps the address the running Caddy listens on, and a run that
+// hands off to `sandboxd upgrade node` keeps the TCP port until the
+// hand-off succeeded (a failed one puts back the old sandboxd), then moves
+// (afterHandoff). A node already on the socket stays there.
 func TestInstallResolveCaddyAdmin(t *testing.T) {
 	raw := installSource(t)
-	funcs := installAdminConsts(t, raw) + installShFunctions(t, raw, "resolve_caddy_admin")
+	funcs := installAdminConsts(t, raw) + installShFunctions(t, raw, "resolve_caddy_admin", "use_caddy_admin_tcp")
 	dir := t.TempDir()
 	envFile := filepath.Join(dir, "sandboxd.env")
+	const onTCP = "SB_PAT_TOKEN=a\nSB_CADDY_ADMIN_URL=http://127.0.0.1:2019\n"
 	for _, tc := range []struct {
-		name, configOnly, env string // env "" = no file
-		wantURL, wantListen   string
+		name, configOnly, handoff, env string // env "" = no file
+		wantURL, wantListen            string
+		afterHandoff                   bool
 	}{
-		{name: "full run, node on the TCP port", configOnly: "false", env: "SB_CADDY_ADMIN_URL=http://127.0.0.1:2019\n", wantURL: adminSocketURL, wantListen: adminSocketListen},
-		{name: "full run, new node", configOnly: "false", wantURL: adminSocketURL, wantListen: adminSocketListen},
-		{name: "--config-only, node on the TCP port", configOnly: "true", env: "SB_PAT_TOKEN=a\nSB_CADDY_ADMIN_URL=http://127.0.0.1:2019\n", wantURL: "http://127.0.0.1:2019", wantListen: "localhost:2019"},
-		{name: "--config-only, node from before the setting", configOnly: "true", env: "SB_PAT_TOKEN=a\n", wantURL: "http://127.0.0.1:2019", wantListen: "localhost:2019"},
-		{name: "--config-only, node on the socket", configOnly: "true", env: "SB_CADDY_ADMIN_URL=" + adminSocketURL + "\n", wantURL: adminSocketURL, wantListen: adminSocketListen},
-		{name: "--config-only, no env file", configOnly: "true", wantURL: adminSocketURL, wantListen: adminSocketListen},
+		{name: "full run, node on the TCP port", configOnly: "false", handoff: "false", env: onTCP, wantURL: adminSocketURL, wantListen: adminSocketListen},
+		{name: "full run, new node", configOnly: "false", handoff: "false", wantURL: adminSocketURL, wantListen: adminSocketListen},
+		{name: "hand-off, node on the TCP port", configOnly: "false", handoff: "true", env: onTCP, wantURL: "http://127.0.0.1:2019", wantListen: "localhost:2019", afterHandoff: true},
+		{name: "hand-off, node from before the setting", configOnly: "false", handoff: "true", env: "SB_PAT_TOKEN=a\n", wantURL: "http://127.0.0.1:2019", wantListen: "localhost:2019", afterHandoff: true},
+		{name: "hand-off, no env file", configOnly: "false", handoff: "true", wantURL: "http://127.0.0.1:2019", wantListen: "localhost:2019", afterHandoff: true},
+		{name: "hand-off, node on the socket", configOnly: "false", handoff: "true", env: "SB_CADDY_ADMIN_URL=" + adminSocketURL + "\n", wantURL: adminSocketURL, wantListen: adminSocketListen},
+		{name: "--config-only, node on the TCP port", configOnly: "true", handoff: "false", env: onTCP, wantURL: "http://127.0.0.1:2019", wantListen: "localhost:2019"},
+		{name: "--config-only, node from before the setting", configOnly: "true", handoff: "false", env: "SB_PAT_TOKEN=a\n", wantURL: "http://127.0.0.1:2019", wantListen: "localhost:2019"},
+		{name: "--config-only, node on the socket", configOnly: "true", handoff: "false", env: "SB_CADDY_ADMIN_URL=" + adminSocketURL + "\n", wantURL: adminSocketURL, wantListen: adminSocketListen},
+		{name: "--config-only, no env file", configOnly: "true", handoff: "false", wantURL: adminSocketURL, wantListen: adminSocketListen},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_ = os.Remove(envFile)
@@ -127,12 +136,16 @@ func TestInstallResolveCaddyAdmin(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			out, err := runInstallBash(t, funcs+"CONFIG_ONLY="+tc.configOnly+"\nSANDBOXD_ENV_FILE='"+envFile+"'\n"+
-				"resolve_caddy_admin\nprintf '%s\\n%s\\n' \"$CADDY_ADMIN_URL\" \"$CADDY_ADMIN_LISTEN\"\n")
+			out, err := runInstallBash(t, funcs+"CONFIG_ONLY="+tc.configOnly+"\nUPGRADER_HANDOFF="+tc.handoff+"\nSANDBOXD_ENV_FILE='"+envFile+"'\n"+
+				"resolve_caddy_admin\nprintf '%s\\n%s\\n%s\\n' \"$CADDY_ADMIN_URL\" \"$CADDY_ADMIN_LISTEN\" \"$CADDY_ADMIN_AFTER_HANDOFF\"\n")
 			if err != nil {
 				t.Fatalf("%v\n%s", err, out)
 			}
-			if want := tc.wantURL + "\n" + tc.wantListen + "\n"; out != want {
+			after := "false"
+			if tc.afterHandoff {
+				after = "true"
+			}
+			if want := tc.wantURL + "\n" + tc.wantListen + "\n" + after + "\n"; out != want {
 				t.Fatalf("resolved\n%s\nwant\n%s", out, want)
 			}
 		})
@@ -196,9 +209,12 @@ func makeSocket(t *testing.T, path string) {
 }
 
 // A full run moves a running Caddy onto the socket before sandboxd restarts
-// onto it: a reload through the old port, else a restart. A Caddy already
-// on the socket, or not running, is left alone; the folder (and a socket
-// already there) always gets the group of the run's privilege mode.
+// onto it: admin.listen alone, set through the old port (Caddy keeps every
+// route sandboxd wrote: caddymod TestAdminListenMoveKeepsRoutes), else a
+// restart. Never a reload, which loads the Caddyfile alone in place of the
+// running config. A Caddy already on the socket, or not running, is left
+// alone; the folder (and a socket already there) always gets the group of
+// the run's privilege mode.
 func TestInstallSwitchesCaddyAdminToTheSocket(t *testing.T) {
 	raw := installSource(t)
 	dir := adminSocketDir(t)
@@ -216,15 +232,16 @@ systemctl() {
 	echo "systemctl $*" >>"$LOG"
 	[[ "$*" != "is-active --quiet caddy" || "$CADDY_ACTIVE" == true ]]
 }
-caddy() {
-	echo "caddy $*" >>"$LOG"
-	if [[ "$RELOAD_MAKES_SOCKET" == true ]]; then
+curl() {
+	echo "curl $*" >>"$LOG"
+	if [[ "$MOVE_MAKES_SOCKET" == true ]]; then
 		ln -s "$READY" "$CADDY_ADMIN_SOCKET"
 	fi
-	return "$RELOAD_RC"
+	return "$MOVE_RC"
 }
+caddy() { echo "caddy $*" >>"$LOG"; }
 `
-	reload := "caddy reload --config /etc/caddy/Caddyfile --address localhost:2019 --force\n"
+	move := "curl -fsS -m 10 -o /dev/null -X POST -H Content-Type: application/json --data \"unix/SOCKET|0220\" http://localhost:2019/config/admin/listen\n"
 	for _, tc := range []struct {
 		name, mode, url  string
 		active, onSocket bool
@@ -240,12 +257,12 @@ caddy() {
 			want: "install -d -o caddy -g caddy -m 2750 SOCKDIR\nchgrp caddy SOCKDIR\nchgrp caddy SOCKET\n"},
 		{name: "already on the socket, now split", mode: "split", url: adminSocketURL, active: true, onSocket: true, rc: "0",
 			want: "install -d -o caddy -g aerolvm -m 2750 SOCKDIR\nchgrp aerolvm SOCKDIR\nchgrp aerolvm SOCKET\n"},
-		{name: "reload moves it", mode: "split", url: adminSocketURL, active: true, makes: true, rc: "0",
-			want: "install -d -o caddy -g aerolvm -m 2750 SOCKDIR\nchgrp aerolvm SOCKDIR\nsystemctl is-active --quiet caddy\n" + reload},
-		{name: "reload fails: restart", mode: "single", url: adminSocketURL, active: true, rc: "1", warn: true,
-			want: "install -d -o caddy -g caddy -m 2750 SOCKDIR\nchgrp caddy SOCKDIR\nsystemctl is-active --quiet caddy\n" + reload + "systemctl restart caddy\n"},
-		{name: "reload leaves no socket: restart", mode: "single", url: adminSocketURL, active: true, rc: "0", warn: true,
-			want: "install -d -o caddy -g caddy -m 2750 SOCKDIR\nchgrp caddy SOCKDIR\nsystemctl is-active --quiet caddy\n" + reload + "systemctl restart caddy\n"},
+		{name: "the move brings the socket up", mode: "split", url: adminSocketURL, active: true, makes: true, rc: "0",
+			want: "install -d -o caddy -g aerolvm -m 2750 SOCKDIR\nchgrp aerolvm SOCKDIR\nsystemctl is-active --quiet caddy\n" + move},
+		{name: "the move fails: restart", mode: "single", url: adminSocketURL, active: true, rc: "1", warn: true,
+			want: "install -d -o caddy -g caddy -m 2750 SOCKDIR\nchgrp caddy SOCKDIR\nsystemctl is-active --quiet caddy\n" + move + "systemctl restart caddy\n"},
+		{name: "the move leaves no socket: restart", mode: "single", url: adminSocketURL, active: true, rc: "0", warn: true,
+			want: "install -d -o caddy -g caddy -m 2750 SOCKDIR\nchgrp caddy SOCKDIR\nsystemctl is-active --quiet caddy\n" + move + "systemctl restart caddy\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_ = os.RemoveAll(socketDir)
@@ -267,7 +284,7 @@ caddy() {
 			}
 			out, err := runInstallBash(t, funcs+stubs+"PRIVILEGE_MODE="+tc.mode+"\nROOTD_SOCKET_GROUP=aerolvm\nCADDYFILE_PATH=/etc/caddy/Caddyfile\n"+
 				"CADDY_ADMIN_URL='"+tc.url+"'\nswitch_caddy_admin_to_socket\n",
-				"LOG="+log, "READY="+ready, "CADDY_ACTIVE="+yes(tc.active), "RELOAD_MAKES_SOCKET="+yes(tc.makes), "RELOAD_RC="+tc.rc)
+				"LOG="+log, "READY="+ready, "CADDY_ACTIVE="+yes(tc.active), "MOVE_MAKES_SOCKET="+yes(tc.makes), "MOVE_RC="+tc.rc)
 			if err != nil {
 				t.Fatalf("%v\n%s", err, out)
 			}
@@ -276,17 +293,20 @@ caddy() {
 			if string(calls) != want {
 				t.Fatalf("calls:\n%s\nwant:\n%s", calls, want)
 			}
-			if got := strings.Contains(out, "warning: caddy reload did not bring up"); got != tc.warn {
+			if got := strings.Contains(out, "warning: Caddy's admin API did not move to"); got != tc.warn {
 				t.Fatalf("warning printed = %v, want %v:\n%s", got, tc.warn, out)
 			}
 		})
 	}
 }
 
-// The switch runs after the units are reloaded (a restart then reads the
-// new drop-in) and before anything restarts sandboxd onto the socket; and
-// --config-only resolves the address before it writes sandboxd.env, which
-// resolve_caddy_admin reads.
+// A full run picks the address once it knows whether it hands off, before
+// it writes sandboxd.env (which resolve_caddy_admin reads). The switch runs
+// after the units are reloaded (a restart then reads the new drop-in),
+// after the hand-off and the move that follows it, and just before
+// sandboxd restarts onto the socket: until then the running sandboxd uses
+// the TCP port. --config-only resolves the address before it writes
+// sandboxd.env, and never moves Caddy.
 func TestInstallCaddyAdminSteps(t *testing.T) {
 	src := installSource(t)
 	order := func(t *testing.T, from int, steps ...string) {
@@ -301,15 +321,19 @@ func TestInstallCaddyAdminSteps(t *testing.T) {
 			at += i + len(strings.TrimSuffix(step, "\n"))
 		}
 	}
-	main := strings.Index(src, "\nrecord_sandboxd_state\ninstall_binaries\nmark_switch_back\nwrite_environment\n")
+	main := strings.Index(src, "\ninstall_packages\n")
 	if main < 0 {
 		t.Fatal("no main install flow")
 	}
-	order(t, main, "\nwrite_caddy_systemd_dropin\n", "\nwrite_caddyfile\n", "\nsystemctl daemon-reload\n",
-		"\nswitch_caddy_admin_to_socket\n", "\nrestart_split_services\n", "\nhand_off_to_upgrader\n",
+	order(t, main, "\nprepare_upgrader_handoff\n", "\nresolve_caddy_admin\n", "\nrecord_sandboxd_state\ninstall_binaries\nmark_switch_back\nwrite_environment\n",
+		"\nwrite_caddy_systemd_dropin\n", "\nwrite_caddyfile\n", "\nsystemctl daemon-reload\n",
+		"\nrestart_split_services\n", "\nhand_off_to_upgrader\n", "\nfinish_firecracker_after_handoff\n",
+		"\nmove_caddy_admin_after_handoff\n", "\nswitch_caddy_admin_to_socket\n",
 		"\n\trestart_sandboxd_if_reconfigured\n", "systemctl enable --now caddy sandboxd")
-	if strings.Count(src, "\nswitch_caddy_admin_to_socket\n") != 1 {
-		t.Fatal("the switch runs other than once, in the main flow")
+	for _, step := range []string{"\nswitch_caddy_admin_to_socket\n", "\nmove_caddy_admin_after_handoff\n", "\nresolve_caddy_admin\n"} {
+		if strings.Count(src, step) != 1 {
+			t.Fatalf("%s runs other than once, in the main flow", strings.TrimSpace(step))
+		}
 	}
 	cfgOnly := strings.Index(src, "\napply_config_only() {\n")
 	if cfgOnly < 0 {
@@ -347,6 +371,118 @@ func TestInstallConfigOnlyKeepsTheAdminAddress(t *testing.T) {
 			calls := r.calls()
 			if strings.Contains(calls, "prepare_caddy_admin_socket_dir") || strings.Contains(calls, "systemctl restart caddy") {
 				t.Fatalf("--config-only moved Caddy; calls:\n%s", calls)
+			}
+		})
+	}
+}
+
+// adminUpgrader is fakeUpgrader that also logs the admin address
+// sandboxd.env and the Caddyfile name when it runs (what the sandboxd it
+// starts, or puts back, reads), and keeps a copy of sandboxd.env.
+const adminUpgrader = `#!/usr/bin/env bash
+# usage: sandboxd upgrade node <version> --sha256 <file>=<hash> ...
+echo "sandboxd $*" >>"$LOG"
+if [[ "${1:-} ${2:-}" == "upgrade node" ]]; then
+	[[ "${3:-}" == "--help" ]] && exit 0
+	echo "at the hand-off: $(grep '^SB_CADDY_ADMIN_URL=' "$RIG/sandboxd/sandboxd.env") $(grep -o 'admin [^ ]*' "$RIG/caddy/Caddyfile" | head -n1)" >>"$LOG"
+	cp "$RIG/sandboxd/sandboxd.env" "$RIG/env-at-handoff"
+	if [[ -n "${UPGRADER_FAIL:-}" ]]; then
+		echo "upgrade failed: $UPGRADER_FAIL" >&2
+		exit 1
+	fi
+	printf '{\n  "op": "x",\n  "result": "upgraded"\n}\n'
+	exit 0
+fi
+echo "BOOTED A SECOND DAEMON" >>"$LOG"
+`
+
+// A re-run that hands off to `sandboxd upgrade node` keeps a node on the
+// TCP port through the hand-off: a new sandboxd that fails its health check
+// is replaced by the old one, which may not reach a socket, and the run
+// ends there with sandboxd.env, the Caddyfile and Caddy all still on TCP.
+// Once the hand-off succeeded the run moves the node: only the admin line
+// of sandboxd.env changes (its mode stays 0600), then the drop-in and the
+// Caddyfile, then the running Caddy through the old port, then sandboxd
+// restarts onto the socket (the upgrader's restart read TCP). The rig
+// answers the move with a failure, so Caddy restarts here; the move itself
+// is TestInstallSwitchesCaddyAdminToTheSocket's. A node already on the
+// socket keeps it through the hand-off, and nothing moves after.
+func TestInstallMovesCaddyAdminAfterTheHandOff(t *testing.T) {
+	const (
+		tcpLine    = "SB_CADDY_ADMIN_URL=http://127.0.0.1:2019"
+		socketLine = "SB_CADDY_ADMIN_URL=" + adminSocketURL
+		mkdir      = "ExecStartPre=+/usr/bin/install -d -o caddy -g caddy -m 2750 /run/aerolvm-caddy\n"
+	)
+	for _, tc := range []struct {
+		name        string
+		line        string // the node's admin line before the run
+		fail        bool
+		caddyActive bool
+		wantAt      string // what the upgrader saw
+		moves       bool
+	}{
+		{name: "node on the TCP port", line: tcpLine, caddyActive: true, wantAt: tcpLine + " admin localhost:2019", moves: true},
+		{name: "node on the TCP port, the hand-off fails", line: tcpLine, fail: true, caddyActive: true, wantAt: tcpLine + " admin localhost:2019"},
+		{name: "node on the socket", line: socketLine, wantAt: socketLine + " admin " + adminSocketListen},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRunRig(t)
+			prefix := r.path("bin")
+			r.write("bin/sandboxd", adminUpgrader, 0o755)
+			r.write("bin/toolboxd", "old toolboxd\n", 0o755)
+			r.write("sandboxd/sandboxd.env", "SB_PAT_TOKEN=kept-pat\nSB_TOOLBOX_BINARY_PATH="+prefix+"/toolboxd\n"+tc.line+"\n", 0o600)
+			args := append(r.release("v0.6.12", true, true), "--install-prefix", prefix, "--public-host", "203.0.113.9",
+				// A local Caddy: the release default is a download.
+				"--caddy-binary-url", "file://"+r.path("rel/caddy_linux_amd64"))
+			env := []string{"RIG=" + r.dir, "CADDY_ACTIVE=" + map[bool]string{true: "true", false: "false"}[tc.caddyActive]}
+			if tc.fail {
+				env = append(env, "UPGRADER_FAIL=health")
+			}
+			out, err := r.run(r.env(env...), args...)
+			calls := r.calls()
+			if tc.fail != (err != nil) {
+				t.Fatalf("install.sh: %v\n%s\ncalls:\n%s", err, out, calls)
+			}
+			if !strings.Contains(calls, "at the hand-off: "+tc.wantAt+"\n") {
+				t.Fatalf("the upgrader did not see %q; calls:\n%s", tc.wantAt, calls)
+			}
+			envAfter, cf := r.read("sandboxd/sandboxd.env"), r.read("caddy/Caddyfile")
+			dropIn, _ := os.ReadFile(r.path("systemd/system/caddy.service.d/override.conf"))
+			if !tc.moves {
+				// As the upgrader saw them, and nothing moved Caddy.
+				if envAfter != r.read("env-at-handoff") || strings.Contains(calls, "localhost:2019/config/admin/listen") ||
+					strings.Contains(calls, "systemctl restart caddy") || strings.Contains(calls, "systemctl restart sandboxd") {
+					t.Fatalf("moved after the hand-off:\nenv:\n%s\ncalls:\n%s", envAfter, calls)
+				}
+				wantSocket := tc.line == socketLine
+				if strings.Contains(cf, "\tadmin "+adminSocketListen+"\n") != wantSocket || strings.Contains(string(dropIn), mkdir) != wantSocket {
+					t.Fatalf("Caddyfile or drop-in does not match the node's address:\n%s\n%s", cf, dropIn)
+				}
+				if tc.fail && !strings.Contains(out, "sandboxd upgrade node failed") {
+					t.Fatalf("output:\n%s", out)
+				}
+				return
+			}
+			// The env file as the run wrote it, with the admin line alone
+			// changed, and still root's alone.
+			if want := strings.Replace(r.read("env-at-handoff"), tcpLine+"\n", socketLine+"\n", 1); envAfter != want {
+				t.Fatalf("env after the move:\n%s\nwant:\n%s", envAfter, want)
+			}
+			if fi, err := os.Stat(r.path("sandboxd/sandboxd.env")); err != nil || fi.Mode().Perm() != 0o600 {
+				t.Fatalf("sandboxd.env mode: %v %v", fi.Mode(), err)
+			}
+			if !strings.Contains(cf, "\tadmin "+adminSocketListen+"\n") || strings.Contains(cf, "2019") || string(dropIn) != "[Service]\n"+mkdir {
+				t.Fatalf("Caddyfile:\n%s\ndrop-in:\n%s", cf, dropIn)
+			}
+			at := func(s string) int { return strings.Index(calls, s) }
+			handoff := at("at the hand-off: ")
+			reload := handoff + strings.Index(calls[handoff:], "systemctl daemon-reload")
+			if !(handoff < reload && reload < at("localhost:2019/config/admin/listen") &&
+				at("localhost:2019/config/admin/listen") < at("systemctl restart caddy") && at("systemctl restart caddy") < at("systemctl restart sandboxd")) {
+				t.Fatalf("the move is out of order; calls:\n%s", calls)
+			}
+			if !strings.Contains(out, "warning: Caddy's admin API did not move to") {
+				t.Fatalf("output:\n%s", out)
 			}
 		})
 	}

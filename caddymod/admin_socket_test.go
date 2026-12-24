@@ -41,80 +41,139 @@ func TestCaddyfileAdminOnASocket(t *testing.T) {
 	}
 }
 
-// A node install.sh moves off the TCP admin port gets `caddy reload
-// --address localhost:2019`: a POST /load through the old port of a config
-// whose admin is the socket. Caddy then answers on the socket, with the
-// socket's mode, and no longer on the port.
-func TestAdminMovesFromTCPToASocketOnLoad(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	t.Setenv("XDG_DATA_HOME", t.TempDir())
-	// A socket path must fit in sun_path (104 bytes on macOS).
-	dir, err := os.MkdirTemp("", "cadm")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	sock := filepath.Join(dir, "admin.sock")
-	tcp := freeAddr(t)
+// adminTestConfig is a node's running config: the admin API on listen, and
+// one server whose only route is one sandboxd wrote through the admin API
+// (@id "sb"), not one from the Caddyfile.
+func adminTestConfig(listen, serve string) []byte {
+	b, _ := json.Marshal(map[string]any{
+		"admin": map[string]any{"listen": listen, "config": map[string]any{"persist": false}},
+		"apps": map[string]any{"http": map[string]any{"servers": map[string]any{
+			"srv0": map[string]any{
+				"listen":          []string{serve},
+				"automatic_https": map[string]any{"disable": true},
+				"routes": []any{map[string]any{
+					"@id":    "sb",
+					"handle": []any{map[string]any{"handler": "static_response", "body": "sandbox route"}},
+				}},
+			},
+		}}},
+	})
+	return b
+}
 
-	admin := func(listen string) []byte {
-		b, _ := json.Marshal(map[string]any{"admin": map[string]any{"listen": listen, "config": map[string]any{"persist": false}}})
-		return b
-	}
-	if err := caddy.Load(admin(tcp), true); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = caddy.Stop() })
-
-	plain := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 5 * time.Second}
-	req, _ := http.NewRequest(http.MethodPost, "http://"+tcp+"/load", bytes.NewReader(admin("unix/"+sock+"|0220")))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Cache-Control", "must-revalidate") // caddy reload --force
-	resp, err := plain.Do(req)
-	if err != nil {
-		t.Fatalf("load through the TCP port: %v", err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("load through the TCP port: %d %s", resp.StatusCode, body)
-	}
-
-	info, err := os.Stat(sock)
-	if err != nil || info.Mode()&os.ModeSocket == 0 {
-		t.Fatalf("no admin socket after the load: %v %v", info, err)
-	}
-	if perm := info.Mode().Perm(); perm != 0o220 {
-		t.Fatalf("admin socket mode %o, want 220", perm)
-	}
-
-	onSocket := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{
-		DisableKeepAlives: true,
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+// adminClient reaches the admin API at a listen address: a unix socket
+// ("unix/<path>[|mode]") or a TCP host:port.
+func adminClient(listen string) (*http.Client, string) {
+	tr := &http.Transport{DisableKeepAlives: true}
+	if rest, ok := strings.CutPrefix(listen, "unix/"); ok {
+		sock, _, _ := strings.Cut(rest, "|")
+		tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var d net.Dialer
 			return d.DialContext(ctx, "unix", sock)
-		},
-	}}
-	resp, err = onSocket.Get("http://localhost/config/admin/listen")
-	if err != nil {
-		t.Fatalf("admin on the socket: %v", err)
+		}
+		return &http.Client{Transport: tr, Timeout: 5 * time.Second}, "http://localhost"
 	}
-	body, _ = io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), sock) {
-		t.Fatalf("admin on the socket: %d %s", resp.StatusCode, body)
-	}
+	return &http.Client{Transport: tr, Timeout: 5 * time.Second}, "http://" + listen
+}
 
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		resp, err := plain.Get("http://" + tcp + "/config/")
-		if err != nil {
-			break // the TCP port is closed
-		}
-		_ = resp.Body.Close()
-		if time.Now().After(deadline) {
-			t.Fatalf("the TCP admin port still answers (%d) after the move", resp.StatusCode)
-		}
-		time.Sleep(50 * time.Millisecond)
+func getBody(c *http.Client, url string) (int, string, error) {
+	resp, err := c.Get(url)
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b), nil
+}
+
+// Moving a node's admin API between the TCP port and the socket changes
+// admin.listen alone, through the address it leaves: POST
+// /config/admin/listen. install.sh moves a node to the socket this way
+// (switch_caddy_admin_to_socket), and the upgrader moves it back to TCP
+// before it starts a sandboxd that reaches TCP only (nodeupgrade
+// moveCaddyAdminToTCP). Caddy answers the POST, then listens on the new
+// address alone, and every route sandboxd wrote stays: traffic still gets
+// it, and the admin API still has it by its id. A whole-config load (caddy
+// reload) would have replaced it with the Caddyfile's routes.
+func TestAdminListenMoveKeepsRoutes(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	plain := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 5 * time.Second}
+	for _, toSocket := range []bool{true, false} {
+		name := map[bool]string{true: "TCP port to the socket", false: "socket to the TCP port"}[toSocket]
+		t.Run(name, func(t *testing.T) {
+			// A socket path must fit in sun_path (104 bytes on macOS).
+			dir, err := os.MkdirTemp("", "cadm")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			sock := filepath.Join(dir, "admin.sock")
+			tcp, serve := freeAddr(t), freeAddr(t)
+			from, to := tcp, "unix/"+sock+"|0220"
+			if !toSocket {
+				from, to = to, tcp
+			}
+			if err := caddy.Load(adminTestConfig(from, serve), true); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = caddy.Stop() })
+			if code, body, err := getBody(plain, "http://"+serve+"/"); err != nil || code != http.StatusOK || body != "sandbox route" {
+				t.Fatalf("before the move, traffic got %d %q (%v)", code, body, err)
+			}
+
+			fromClient, fromBase := adminClient(from)
+			payload, _ := json.Marshal(to)
+			req, _ := http.NewRequest(http.MethodPost, fromBase+"/config/admin/listen", bytes.NewReader(payload))
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := fromClient.Do(req)
+			if err != nil {
+				t.Fatalf("move: %v", err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("move: %d %s", resp.StatusCode, body)
+			}
+
+			if toSocket {
+				info, err := os.Stat(sock)
+				if err != nil || info.Mode()&os.ModeSocket == 0 || info.Mode().Perm() != 0o220 {
+					t.Fatalf("admin socket after the move: %v %v, want a socket with mode 0220", info, err)
+				}
+			}
+			toClient, toBase := adminClient(to)
+			if code, body, err := getBody(toClient, toBase+"/config/admin/listen"); err != nil || code != http.StatusOK || body != string(payload)+"\n" {
+				t.Fatalf("admin at the new address: %d %q (%v)", code, body, err)
+			}
+			if code, body, err := getBody(toClient, toBase+"/id/sb"); err != nil || code != http.StatusOK || !strings.Contains(body, "sandbox route") {
+				t.Fatalf("the sandbox route by its id after the move: %d %q (%v)", code, body, err)
+			}
+			if code, body, err := getBody(plain, "http://"+serve+"/"); err != nil || code != http.StatusOK || body != "sandbox route" {
+				t.Fatalf("after the move, traffic got %d %q (%v)", code, body, err)
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				code, _, err := getBody(fromClient, fromBase+"/config/")
+				if err != nil {
+					break // the old address is closed
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("the old admin address %s still answers (%d) after the move", from, code)
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			// Moved back to TCP, Caddy leaves no socket file: install.sh
+			// reads one there as a node already on the socket.
+			for !toSocket {
+				if _, err := os.Lstat(sock); os.IsNotExist(err) {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("the admin socket file is still there after the move back to TCP")
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+		})
 	}
 }

@@ -68,6 +68,9 @@ type Upgrader struct {
 	// Raft server to refuse a build below the cluster's active version
 	// (issue #1795); nil skips it.
 	CheckFSMOpsVersion func(ctx context.Context, fv int) error
+	// CaddyAdminListen sets a running Caddy's admin.listen through its
+	// admin socket (moveCaddyAdminToTCP); nil is postCaddyAdminListen.
+	CaddyAdminListen func(ctx context.Context, socket, listen string) error
 	// hook is called at named points of apply; the crash-safety tests stop
 	// the upgrader there. Nil in production.
 	hook func(point string)
@@ -436,18 +439,30 @@ func (u *Upgrader) installedVersion(ctx context.Context) string {
 // version and the cluster FSM op version it applies (0 when it does not
 // say).
 func (u *Upgrader) binaryVersion(ctx context.Context, bin string) (string, int, error) {
+	info, err := u.binaryInfo(ctx, bin)
+	return info.Version, info.FSMOpsVersion, err
+}
+
+// buildInfo is what the upgrader reads from `sandboxd version -o json`.
+// Features lists what the build can do that an older one cannot
+// (FeatureCaddyAdminSocket); a build from before the list has none.
+type buildInfo struct {
+	Version       string   `json:"version"`
+	FSMOpsVersion int      `json:"fsm_ops_version"`
+	Features      []string `json:"features"`
+}
+
+// binaryInfo runs bin's `version -o json`.
+func (u *Upgrader) binaryInfo(ctx context.Context, bin string) (buildInfo, error) {
 	out, err := u.Host.Run(ctx, bin, "version", "-o", "json")
 	if err != nil {
-		return "", 0, fmt.Errorf("%s version: %w: %s", bin, err, strings.TrimSpace(string(out)))
+		return buildInfo{}, fmt.Errorf("%s version: %w: %s", bin, err, strings.TrimSpace(string(out)))
 	}
-	var info struct {
-		Version       string `json:"version"`
-		FSMOpsVersion int    `json:"fsm_ops_version"`
-	}
+	var info buildInfo
 	if err := json.Unmarshal(out, &info); err != nil || info.Version == "" {
-		return "", 0, fmt.Errorf("%s version -o json printed no version", bin)
+		return buildInfo{}, fmt.Errorf("%s version -o json printed no version", bin)
 	}
-	return info.Version, info.FSMOpsVersion, nil
+	return info, nil
 }
 
 // checkOrder refuses a downgrade unless the request is a rollback (§6.3
@@ -708,7 +723,9 @@ func (u *Upgrader) readMeta(st *State, stageDir string) (*release.Metadata, erro
 // asked, so a wrong version argument fails before anything stops. replaced
 // is false when the op keeps the installed sandboxd. fv is the cluster op
 // set the staged one applies, 0 when it does not say: a build from before
-// `sandboxd version`, which printed fv from the start.
+// `sandboxd version`, which printed fv from the start. What the staged one
+// can do also decides whether the op moves Caddy's admin API back to TCP
+// before it starts (planCaddyAdmin).
 func (u *Upgrader) checkStagedVersion(ctx context.Context, st *State, stageDir string) (fv int, replaced bool, err error) {
 	f := st.file(roleSandboxd)
 	if f == nil || !f.Changed {
@@ -716,16 +733,18 @@ func (u *Upgrader) checkStagedVersion(ctx context.Context, st *State, stageDir s
 	}
 	bin := u.stagedPath(stageDir, f)
 	if !containsMarker(bin, []byte(VersionCommandMarker)) {
+		u.planCaddyAdmin(st, nil)
 		return 0, true, nil
 	}
-	v, fv, err := u.binaryVersion(ctx, bin)
+	info, err := u.binaryInfo(ctx, bin)
 	if err != nil {
 		return 0, true, err
 	}
-	if v != st.Version {
-		return 0, true, fmt.Errorf("the staged sandboxd is %s, not %s", v, st.Version)
+	if info.Version != st.Version {
+		return 0, true, fmt.Errorf("the staged sandboxd is %s, not %s", info.Version, st.Version)
 	}
-	return fv, true, nil
+	u.planCaddyAdmin(st, info.Features)
+	return info.FSMOpsVersion, true, nil
 }
 
 // InstalledHostSetup is the hash of the install.sh that last set this host
@@ -754,7 +773,8 @@ func RecordHostSetup(stateDir, sum string) error {
 // planHostApply decides whether the swap runs `sandboxd host apply` (§6.3
 // step 7): only when the target's install.sh differs from the one that set
 // the host up. A rollback never does: every host change keeps working
-// with the previous binary.
+// with the previous binary. The one that does not, Caddy's admin API on a
+// socket, the op moves back to TCP itself (planCaddyAdmin).
 func (u *Upgrader) planHostApply(st *State, meta *release.Metadata, req Request) error {
 	st.HostApply = HostApplyNotNeeded
 	if meta == nil || req.Rollback {
@@ -918,6 +938,13 @@ func (u *Upgrader) apply(ctx context.Context, st *State, stageDir string, req Re
 		}
 		st.HostApply = HostApplyDone
 		u.logf("applied the release's host setup")
+	}
+	// Before Caddy's restart (which then reads the Caddyfile's TCP address)
+	// and before sandboxd starts.
+	if st.CaddyAdmin == caddyAdminToTCP {
+		if err := u.moveCaddyAdminToTCP(ctx, st); err != nil {
+			return u.revert(st, err, p)
+		}
 	}
 	if st.GatewayRestart {
 		if err := u.Host.RestartUnit(ctx, gatewayUnit); err != nil {

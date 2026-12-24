@@ -59,7 +59,8 @@ truth for sandbox state.
 publicly - Caddy fronts the API on `:443`. Caddy's admin API is on a unix
 socket, `/run/aerolvm-caddy/admin.sock`, not on a port. A server set up by an
 older installer still has it on `2019/TCP`: keep that port closed too, or run
-the installer again to move it.
+the installer again to move it. A rollback to a release from before the socket
+moves it back to the port first, so the older sandboxd can reach it.
 
 ---
 
