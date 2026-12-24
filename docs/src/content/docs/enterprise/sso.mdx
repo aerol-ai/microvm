@@ -297,6 +297,7 @@ Listing needs an `auditor` or an `admin`. Revoking needs an `admin`.
 
 - **The list never shows a secret.** Expired tokens stay on the list for 30 days, marked `expired`. Then the server removes them.
 - **A revoke works everywhere within seconds.** Servers that hold the cluster's shared state stop accepting the token at once. Other servers stop within one sync: within about 6 seconds, because each one polls every 5 seconds, with up to a second of random delay.
+- **A new token works at once.** Sometimes a server passes your call to the server that runs your sandbox, and that server has not synced the new token yet. It then checks for new tokens once before it answers. It does this at most once a second.
 - **Revoking twice is safe.** A token that is already gone still returns success.
 
 ## Act for one of several teams
@@ -977,7 +978,7 @@ Client settings, read by every SDK and the CLI:
 
 ### Monitoring
 
-- **Metrics:** `aerolvm_auth_requests_total` (by credential kind and origin), `aerolvm_auth_failures_total` (by reason), `aerolvm_identity_mirror_age_seconds`, `aerolvm_identity_jwks_fetch_total`, `aerolvm_identity_file_info`, `aerolvm_identity_file_load_errors_total`, `aerolvm_api_tokens` (by role), `aerolvm_pat_scope_drift` and `aerolvm_auth_client_ip_dropped_total`.
+- **Metrics:** `aerolvm_auth_requests_total` (by credential kind and origin), `aerolvm_auth_failures_total` (by reason), `aerolvm_identity_mirror_age_seconds`, `aerolvm_identity_mirror_catchup_polls_total` and `aerolvm_identity_mirror_catchup_lookups_total` (by result), `aerolvm_identity_jwks_fetch_total`, `aerolvm_identity_file_info`, `aerolvm_identity_file_load_errors_total`, `aerolvm_api_tokens` (by role), `aerolvm_pat_scope_drift` and `aerolvm_auth_client_ip_dropped_total`.
 - **Alerts:** they are in [`setup/prometheus/sandboxd-alerts.yml`](https://github.com/aerol-ai/microvm/blob/main/setup/prometheus/sandboxd-alerts.yml). They fire when:
   - the server token is used from outside;
   - servers have different `SB_PAT_SCOPE` settings;

@@ -1298,8 +1298,12 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	// The chain runs the avm_ token authenticator before the OIDC verifier
 	// (§5.2). The verifier and the sign-in discovery issuers are wired only
 	// when an identity file is configured (SB_IDENTITY_FILE).
+	// A worker's or gateway's mirror can run one poll behind the peer that
+	// forwarded a call, so a miss on a peer's forward catches up once
+	// before it is a 401 (#2025); nothing else ever polls.
 	serverOpts := []api.ServerOption{
-		api.WithCredentialAuthenticator(controlplane.PrincipalToken, identity.NewTokenAuthenticator(svc.APITokenLookup(), logger)),
+		api.WithCredentialAuthenticator(controlplane.PrincipalToken,
+			identity.NewTokenAuthenticator(svc.APITokenLookup(), logger).CatchUpOnForward(api.PeerForwarded)),
 	}
 	serverOpts = append(serverOpts, wireIdentityFile(ctx, cfg, svc, logger)...)
 	server := api.NewServer(logger, svc, dockerClient, builder, cfg, cfg.PATToken, cp.Validator, serverOpts...)
