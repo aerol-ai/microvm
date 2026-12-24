@@ -32,9 +32,10 @@
 // start. A helper whose parent is not the agent's (Config.CgroupParent)
 // fails the handshake with a ParentMovedError, and the client tells the
 // agent once (Config.OnCgroupParentMoved), which starts again to read the
-// new one. Every containerd connection after the first shakes hands again
-// before it is made, so the agent finds out as soon as it reconnects to a
-// helper that came back, before the gate refuses its containers.
+// new one. Every containerd connection shakes hands again once it is made
+// and before it is used (DialContainerd), so the agent finds out as soon
+// as it reconnects to a helper that came back, before the gate refuses its
+// containers.
 //
 // A call the helper or its gate refuses, on either path, comes back as an
 // error matching ErrRefused, which the API turns into a 500, and is
@@ -259,6 +260,9 @@ type attempt struct {
 	done chan struct{}
 	conn *grpc.ClientConn // closed by Close, to end the attempt at once
 	err  error
+	// seq numbers the attempt among all this client started (Client.started),
+	// so a containerd dial can tell one that began after it connected.
+	seq uint64
 }
 
 // Client talks to the helper. It is safe for concurrent use.
@@ -274,9 +278,16 @@ type Client struct {
 	ready    atomic.Bool // latch: a handshake succeeded on the current session
 	mu       sync.Mutex  // single flight: guards inflight, closed and session swaps
 	inflight *attempt
+	started  atomic.Uint64 // handshakes started; written under mu (startLocked)
 	sess     atomic.Pointer[session]
 	dials    atomic.Uint64 // successful dials of the helper's own connection
 	closed   bool
+	// testDialStep, when set, runs at two points of a containerd dial:
+	// "between", after it connected and before the handshake that checks
+	// it, where the helper can be swapped for another; and "wait", when
+	// recheck is about to wait on a handshake, where one that started
+	// before the dial can end. Tests only: nil in production.
+	testDialStep func(step string)
 	// tooOld is the last handshake's verdict when it found the helper too
 	// old, else nil. gRPC passes a dialer's error on as text only, so this
 	// is how a containerd call the dialer refused learns why (review N5).
@@ -347,7 +358,8 @@ func (c *Client) Info() (Info, bool) {
 // session while this one waited. The mutex guards only the bookkeeping:
 // the call itself runs in its own goroutine (start), and every caller, the
 // one that started it included, waits for its result or its own context,
-// whichever ends first (review M2, N1).
+// whichever ends first (review M2, N1). Any handshake will do, the one in
+// flight too, so it is recheck with no floor.
 func (c *Client) handshake(ctx context.Context, stale *session) error {
 	c.mu.Lock()
 	if c.closed {
@@ -355,25 +367,16 @@ func (c *Client) handshake(ctx context.Context, stale *session) error {
 		return c.closedErr()
 	}
 	cur := c.sess.Load()
-	if (stale == nil && c.ready.Load()) || (stale != nil && cur != stale) {
+	// A session another caller replaced is settled: that caller shook hands
+	// after this one loaded stale. One that a failed handshake dropped (cur
+	// nil) is not: every caller that loaded it before the failure would
+	// pass with no handshake at all (#1992). It shakes hands again.
+	if (stale == nil && c.ready.Load()) || (stale != nil && cur != nil && cur != stale) {
 		c.mu.Unlock()
 		return nil
 	}
-	a := c.inflight
-	if a == nil {
-		var err error
-		if a, err = c.startLocked(ctx, cur); err != nil {
-			c.mu.Unlock()
-			return err
-		}
-	}
 	c.mu.Unlock()
-	select {
-	case <-a.done:
-		return a.err
-	case <-ctx.Done():
-		return c.unavailable(ctx.Err())
-	}
+	return c.recheck(ctx, 0)
 }
 
 // startLocked starts a handshake on cur's connection, or a new one. It runs
@@ -398,7 +401,7 @@ func (c *Client) startLocked(ctx context.Context, cur *session) (*attempt, error
 	} else {
 		conn, rpc = cur.conn, cur.rpc
 	}
-	a := &attempt{done: make(chan struct{}), conn: conn}
+	a := &attempt{done: make(chan struct{}), conn: conn, seq: c.started.Add(1)}
 	c.inflight = a
 	go c.run(context.WithoutCancel(ctx), a, cur, rpc, fresh)
 	return a, nil
@@ -962,35 +965,83 @@ func (c *Client) dial(ctx context.Context) (net.Conn, error) {
 	return conn, nil
 }
 
-// DialContainerd is the dialer containerd's client uses: it shakes hands
-// with the helper, then connects to its socket, where the gate answers
-// containerd's API. A helper that is down, too old, or whose cgroup parent
-// moved fails the dial with the handshake's error.
+// DialContainerd is the dialer containerd's client uses: it connects to
+// the helper's socket, where the gate answers containerd's API, then shakes
+// hands with the helper before it hands the connection over. A helper that
+// is down fails the dial; one that is too old, or whose cgroup parent
+// moved, fails it with the handshake's error, and the connection is closed
+// unused.
 //
-// Every containerd connection is made right after a handshake of its own
-// (recheck), the first one too: the helper the client last shook hands
-// with may be gone, swapped for a newer one or started again with its
-// runtime container, and a containerd client made after that (the event
-// monitor's, say) would otherwise reach the new helper's gate on the old
-// handshake. So a helper whose parent moved is found before any container
-// reaches its gate. One Version call per containerd connection; calls on an
-// open connection add none.
+// Every containerd connection gets a handshake of its own (recheck), the
+// first one too: the helper the client last shook hands with may be gone,
+// swapped for a newer one or started again with its runtime container, and
+// a containerd client made after that (the event monitor's, say) would
+// otherwise reach the new helper's gate on the old handshake.
+//
+// The handshake runs on the session's connection, not on this one, so it
+// vouches for this one only if it started after this one connected. A
+// helper whose parent moved belongs to a runtime container that started
+// again: the old helper is gone before the new one listens, so a handshake
+// that starts after the dial cannot get the old one's answer. Shaking
+// hands first, then dialing, left a window: the container restarted
+// between the two, and the dial reached the new helper's gate on the old
+// helper's answer, where the gate refused, counted and audited the call
+// (#1992). One Version call per containerd connection; calls on an open
+// connection add none.
 func (c *Client) DialContainerd(ctx context.Context, _ string) (net.Conn, error) {
-	if err := c.recheck(ctx); err != nil {
+	// A closed client's containerd clients still redial while sandboxd
+	// stops: refuse them before they connect, as the handshake did first.
+	if c.isClosed() {
+		return nil, c.closedErr()
+	}
+	conn, err := c.dial(ctx)
+	if err != nil {
 		return nil, err
 	}
-	return c.dial(ctx)
+	after := c.started.Load()
+	if c.testDialStep != nil {
+		c.testDialStep("between")
+	}
+	if err := c.recheck(ctx, after); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 
-// recheck shakes hands with the helper again, on the current connection,
-// even with the latch set: callers that recheck at once share one
-// handshake. With no session it is Ensure, whose handshake is fresh.
-func (c *Client) recheck(ctx context.Context) error {
-	s := c.sess.Load()
-	if s == nil {
-		return c.Ensure(ctx)
+// recheck returns the result of a handshake that started after the
+// after'th one, even with the latch set. It joins one in flight that
+// started late enough (callers that recheck at once share it), waits out
+// one that started too early, and starts its own, on the current
+// connection or a fresh one, when none runs.
+func (c *Client) recheck(ctx context.Context, after uint64) error {
+	for {
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			return c.closedErr()
+		}
+		a := c.inflight
+		if a == nil {
+			var err error
+			if a, err = c.startLocked(ctx, c.sess.Load()); err != nil {
+				c.mu.Unlock()
+				return err
+			}
+		}
+		c.mu.Unlock()
+		if c.testDialStep != nil {
+			c.testDialStep("wait")
+		}
+		select {
+		case <-a.done:
+		case <-ctx.Done():
+			return c.unavailable(ctx.Err())
+		}
+		if a.seq > after {
+			return a.err
+		}
 	}
-	return c.handshake(ctx, s)
 }
 
 // ContainerdOptions make containerd's Go client reach containerd through

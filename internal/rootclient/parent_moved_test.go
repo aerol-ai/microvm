@@ -3,7 +3,10 @@ package rootclient
 import (
 	"context"
 	"errors"
+	"expvar"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -13,6 +16,7 @@ import (
 	cntr "github.com/containerd/containerd/v2/client"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
@@ -181,7 +185,7 @@ func TestContainerdRedialShakesHandsAgain(t *testing.T) {
 	// With no session, a recheck is a first handshake.
 	_ = c.Close()
 	c2 := newClient(t, sock)
-	if err := c2.recheck(ctxT(t)); err != nil {
+	if err := c2.recheck(ctxT(t), 0); err != nil {
 		t.Fatal(err)
 	}
 	if v, _ := f.counts(); v != 5 {
@@ -231,5 +235,404 @@ func TestParentMovedFirstContainerdClient(t *testing.T) {
 	}
 	if got := hook.heard(); len(got) != 1 {
 		t.Fatalf("the agent heard %v, want the move once", got)
+	}
+}
+
+// switchSocket stands at the helper's socket path and passes each
+// connection on to the helper it points at. Pointing it at another helper
+// (to) ends every connection to the one before, as that helper's end
+// would: the runtime container started again, with a new helper. Unlike a
+// helper's own Shutdown, which waits for a connection that has not sent
+// its first bytes, it can do so between a dial's two steps. It counts the
+// connections still open, to show the client leaves none behind.
+type switchSocket struct {
+	path string
+	open atomic.Int32 // connections passed on and not yet closed
+
+	mu     sync.Mutex
+	target string
+	ends   map[net.Conn]string // both ends of each connection, and the helper it reached
+}
+
+func newSwitchSocket(t *testing.T, target string) *switchSocket {
+	t.Helper()
+	s := &switchSocket{path: sockPath(t), target: target, ends: map[net.Conn]string{}}
+	ln, err := net.Listen("unix", s.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = ln.Close()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for c := range s.ends {
+			_ = c.Close()
+		}
+	})
+	go func() {
+		for {
+			in, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go s.pass(in)
+		}
+	}()
+	return s
+}
+
+// pass connects in to the helper the socket points at now, under the lock,
+// so a switch never misses a connection to the helper before.
+func (s *switchSocket) pass(in net.Conn) {
+	s.mu.Lock()
+	out, err := net.Dial("unix", s.target)
+	if err != nil {
+		s.mu.Unlock()
+		_ = in.Close()
+		return
+	}
+	s.ends[in], s.ends[out] = s.target, s.target
+	s.mu.Unlock()
+	s.open.Add(1)
+	done := make(chan struct{}, 2)
+	go func() { _, _ = io.Copy(out, in); done <- struct{}{} }()
+	go func() { _, _ = io.Copy(in, out); done <- struct{}{} }()
+	<-done
+	_ = in.Close()
+	_ = out.Close()
+	<-done
+	s.mu.Lock()
+	delete(s.ends, in)
+	delete(s.ends, out)
+	s.mu.Unlock()
+	s.open.Add(-1)
+}
+
+// to points the socket at target and ends every connection to another.
+func (s *switchSocket) to(target string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.target = target
+	for c, at := range s.ends {
+		if at != target {
+			_ = c.Close()
+		}
+	}
+}
+
+func (s *switchSocket) at() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.target
+}
+
+// refusalsCounted sums aerolvm_rootd_refusals_total: a containerd call
+// the gate refused is counted there, and audited through the same call.
+func refusalsCounted() int64 {
+	var n int64
+	refusalsTotal.Do(func(kv expvar.KeyValue) {
+		if inner, ok := kv.Value.(*expvar.Map); ok {
+			inner.Do(func(kv expvar.KeyValue) {
+				if v, ok := kv.Value.(*expvar.Int); ok {
+					n += v.Value()
+				}
+			})
+		}
+	})
+	return n
+}
+
+// restartedHelpers serves a helper with the agent's cgroup parent, the
+// one before the runtime container started again, and one with the new
+// parent, whose gate refuses, counts and audits every containerd call that
+// reaches it. The switch points at the first.
+func restartedHelpers(t *testing.T) (sw *switchSocket, newSock string, reached *atomic.Int32) {
+	t.Helper()
+	const before, after = "/kubepods/pod1/ctr-a/sandboxes", "/kubepods/pod1/ctr-b/sandboxes"
+	oldSock, newSock := sockPath(t), sockPath(t)
+	realHelperWith(t, oldSock, func(c *rootd.Config) { c.Policy.CgroupParent = before }, nil)
+	reached = &atomic.Int32{}
+	realHelperWith(t, newSock, func(c *rootd.Config) { c.Policy.CgroupParent = after }, func(o *rootd.Options) {
+		o.Containerd = func(_ any, _ grpc.ServerStream) error {
+			reached.Add(1)
+			return rootdpb.Refused(codes.InvalidArgument, "cgroup", "test gate: refused")
+		}
+	})
+	return newSwitchSocket(t, oldSock), newSock, reached
+}
+
+// TestContainerdDialChecksTheHelperItReached ⭐ (#1992): the runtime
+// container starts again between a containerd dial's two steps, and with
+// it a helper whose sandboxes' cgroup parent moved. The handshake that
+// lets the connection through must start after the dial, so it cannot get
+// its answer from the helper before: no containerd call reaches the new
+// helper's gate, and none is counted, or audited, as a refusal. Shaking
+// hands first and dialing second let the first call through on the old
+// helper's answer.
+func TestContainerdDialChecksTheHelperItReached(t *testing.T) {
+	sw, newSock, reached := restartedHelpers(t)
+	hook := &movedHook{}
+	c := parentClient(t, sw.path, "/kubepods/pod1/ctr-a/sandboxes", hook)
+	if err := c.Ensure(ctxT(t)); err != nil {
+		t.Fatal(err)
+	}
+	var restart sync.Once
+	c.testDialStep = func(step string) {
+		if step == "between" {
+			restart.Do(func() { sw.to(newSock) })
+		}
+	}
+	refusals := refusalsCounted()
+	ctr, err := cntr.New(c.Socket(), append(c.ContainerdOptions(), cntr.WithDefaultNamespace("aerolvm"))...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctr.Close()
+	// The first call dials, and the container restarts between the steps.
+	_, err = ctr.Version(ctxT(t))
+	if sw.at() != newSock {
+		t.Fatal("the restart never came: no containerd dial ran both steps")
+	}
+	if n := reached.Load(); n != 0 {
+		t.Fatalf("containerd Version = %v, and %d calls reached the new helper's gate", err, n)
+	}
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("containerd Version = %v, want ErrUnavailable", err)
+	}
+	var pm *ParentMovedError
+	eventually(t, func() error {
+		if err := c.Ensure(ctxT(t)); !errors.As(err, &pm) {
+			return fmt.Errorf("Ensure = %v, want a ParentMovedError", err)
+		}
+		return nil
+	})
+	if _, err := ctr.Version(ctxT(t)); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("containerd Version after the move = %v, want ErrUnavailable", err)
+	}
+	if n := reached.Load(); n != 0 {
+		t.Fatalf("%d containerd calls reached the new helper's gate", n)
+	}
+	if got := refusalsCounted(); got != refusals {
+		t.Fatalf("refusals counted went from %d to %d", refusals, got)
+	}
+	if got := hook.heard(); len(got) != 1 {
+		t.Fatalf("the agent heard %v, want the move once", got)
+	}
+}
+
+// TestStaleSessionAfterAFailedHandshake (#1992): a handshake fails (here
+// the parent moved) and drops the session. A caller that loaded that
+// session before the failure must shake hands again, not take the drop
+// for a newer session another caller made, and pass with none.
+func TestStaleSessionAfterAFailedHandshake(t *testing.T) {
+	sw, newSock, _ := restartedHelpers(t)
+	c := parentClient(t, sw.path, "/kubepods/pod1/ctr-a/sandboxes", &movedHook{})
+	if err := c.Ensure(ctxT(t)); err != nil {
+		t.Fatal(err)
+	}
+	stale := c.sess.Load()
+	sw.to(newSock)
+	var pm *ParentMovedError
+	eventually(t, func() error {
+		if err := c.recheck(ctxT(t), c.started.Load()); !errors.As(err, &pm) {
+			return fmt.Errorf("a new handshake = %v, want a ParentMovedError", err)
+		}
+		return nil
+	})
+	if s := c.sess.Load(); s != nil {
+		t.Fatal("a failed handshake kept its session")
+	}
+	before := c.started.Load()
+	if err := c.handshake(ctxT(t), stale); !errors.As(err, &pm) {
+		t.Fatalf("handshake on the dropped session = %v, want a ParentMovedError", err)
+	}
+	if n := c.started.Load() - before; n != 1 {
+		t.Fatalf("%d handshakes started for the dropped session, want 1", n)
+	}
+}
+
+// TestFailedContainerdDialLeavesNoConnection (#1992): a containerd dial
+// whose handshake fails after it connected closes that connection; a
+// helper whose parent moved is asked again on every redial, and each one
+// would otherwise leave a socket open for as long as sandboxd runs.
+func TestFailedContainerdDialLeavesNoConnection(t *testing.T) {
+	sw, newSock, reached := restartedHelpers(t)
+	c := parentClient(t, sw.path, "/kubepods/pod1/ctr-a/sandboxes", &movedHook{})
+	if err := c.Ensure(ctxT(t)); err != nil {
+		t.Fatal(err)
+	}
+	sw.to(newSock)
+	var pm *ParentMovedError
+	eventually(t, func() error {
+		if err := c.recheck(ctxT(t), c.started.Load()); !errors.As(err, &pm) {
+			return fmt.Errorf("a new handshake = %v, want a ParentMovedError", err)
+		}
+		if n := sw.open.Load(); n != 0 {
+			return fmt.Errorf("%d connections open", n)
+		}
+		return nil
+	})
+	const dials = 5
+	for i := range dials {
+		conn, err := c.DialContainerd(ctxT(t), "")
+		if !errors.As(err, &pm) || conn != nil {
+			t.Fatalf("dial %d = %v, %v, want no connection and a ParentMovedError", i+1, conn, err)
+		}
+	}
+	eventually(t, func() error {
+		if n := sw.open.Load(); n != 0 {
+			return fmt.Errorf("%d of %d failed dials left a connection open", n, dials)
+		}
+		return nil
+	})
+	if n := reached.Load(); n != 0 {
+		t.Fatalf("%d containerd calls reached the new helper's gate", n)
+	}
+
+	// sandboxd stops while a dial is between its steps: that dial closes
+	// what it made, and a dial after the client closed connects to nothing
+	// (it never comes between the steps, which only a connection does).
+	var betweens atomic.Int32
+	c.testDialStep = func(step string) {
+		if step == "between" && betweens.Add(1) == 1 {
+			_ = c.Close()
+		}
+	}
+	if conn, err := c.DialContainerd(ctxT(t), ""); conn != nil || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("dial while the client closed = %v, %v, want no connection and ErrUnavailable", conn, err)
+	}
+	if conn, err := c.DialContainerd(ctxT(t), ""); conn != nil || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("dial on a closed client = %v, %v, want no connection and ErrUnavailable", conn, err)
+	}
+	if n := betweens.Load(); n != 1 {
+		t.Fatalf("%d dials connected, want 1: the one the close came during (a closed client must not connect)", n)
+	}
+	eventually(t, func() error {
+		if n := sw.open.Load(); n != 0 {
+			return fmt.Errorf("%d connections open after the client closed", n)
+		}
+		return nil
+	})
+}
+
+// TestConcurrentContainerdDialsDuringARestart (#1992): several containerd
+// clients dial at once while the runtime container starts again. Each
+// dial waits between its two steps until all of them have connected; then
+// the old helper goes and the new one, whose parent moved, comes. Every
+// dial needs a handshake that started after it connected, so none reaches
+// the new helper's gate, and the refusal count stays where it was.
+func TestConcurrentContainerdDialsDuringARestart(t *testing.T) {
+	const clients = 8
+	sw, newSock, reached := restartedHelpers(t)
+	hook := &movedHook{}
+	c := parentClient(t, sw.path, "/kubepods/pod1/ctr-a/sandboxes", hook)
+	if err := c.Ensure(ctxT(t)); err != nil {
+		t.Fatal(err)
+	}
+	var arrived atomic.Int32
+	release := make(chan struct{})
+	c.testDialStep = func(step string) {
+		if step != "between" {
+			return
+		}
+		if arrived.Add(1) == clients {
+			sw.to(newSock)
+			close(release)
+		}
+		select {
+		case <-release:
+		case <-time.After(5 * time.Second): // a dial that never came: the check below says so
+		}
+	}
+	refusals := refusalsCounted()
+	ctx := ctxT(t)
+	errs := make([]error, clients)
+	var wg sync.WaitGroup
+	for i := range clients {
+		ctr, err := cntr.New(c.Socket(), append(c.ContainerdOptions(), cntr.WithDefaultNamespace("aerolvm"))...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ctr.Close()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, errs[i] = ctr.Version(ctx)
+		}()
+	}
+	wg.Wait()
+	if n := arrived.Load(); n < clients {
+		t.Fatalf("%d of %d dials came between their two steps", n, clients)
+	}
+	if n := reached.Load(); n != 0 {
+		t.Fatalf("%d containerd calls reached the new helper's gate (Version errors: %v)", n, errs)
+	}
+	for i, err := range errs {
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("client %d: containerd Version = %v, want ErrUnavailable", i+1, err)
+		}
+	}
+	var pm *ParentMovedError
+	eventually(t, func() error {
+		if err := c.Ensure(ctxT(t)); !errors.As(err, &pm) {
+			return fmt.Errorf("Ensure = %v, want a ParentMovedError", err)
+		}
+		return nil
+	})
+	if got := refusalsCounted(); got != refusals {
+		t.Fatalf("refusals counted went from %d to %d", refusals, got)
+	}
+	if got := hook.heard(); len(got) != 1 {
+		t.Fatalf("the agent heard %v, want the move once", got)
+	}
+}
+
+// TestHandshakeFromBeforeTheDialDoesNotVouchForIt (#1992): a handshake
+// that started before a containerd dial connected is still running when
+// the dial's check comes, and it answers yes: the helper before, now gone,
+// answered it. The dial must not take that answer. It waits that
+// handshake out and starts its own, which finds the parent moved. The test
+// holds the early handshake open and ends it when the dial waits on it.
+func TestHandshakeFromBeforeTheDialDoesNotVouchForIt(t *testing.T) {
+	sw, newSock, reached := restartedHelpers(t)
+	c := parentClient(t, sw.path, "/kubepods/pod1/ctr-a/sandboxes", &movedHook{})
+	if err := c.Ensure(ctxT(t)); err != nil {
+		t.Fatal(err)
+	}
+	sw.to(newSock)
+	// Close ends an attempt through its connection: give it one that
+	// never dials.
+	idle, err := grpc.NewClient("passthrough:///early", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = idle.Close() })
+	c.mu.Lock()
+	early := &attempt{done: make(chan struct{}), conn: idle, seq: c.started.Add(1)}
+	c.inflight = early
+	c.mu.Unlock()
+	var waits atomic.Int32
+	c.testDialStep = func(step string) {
+		if step == "wait" && waits.Add(1) == 1 {
+			c.mu.Lock()
+			c.inflight = nil
+			c.mu.Unlock()
+			close(early.done) // early.err stays nil: the answer is yes
+		}
+	}
+	conn, err := c.DialContainerd(ctxT(t), "")
+	if conn != nil {
+		_ = conn.Close()
+		t.Fatalf("the dial took the yes of a handshake that started before it connected (%d waits)", waits.Load())
+	}
+	var pm *ParentMovedError
+	if !errors.As(err, &pm) && !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("dial = %v, want a ParentMovedError or ErrUnavailable", err)
+	}
+	if n := waits.Load(); n < 2 {
+		t.Fatalf("the dial waited on %d handshakes, want the early one and its own", n)
+	}
+	if n := reached.Load(); n != 0 {
+		t.Fatalf("%d containerd calls reached the new helper's gate", n)
 	}
 }
