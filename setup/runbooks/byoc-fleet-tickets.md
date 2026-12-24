@@ -42,12 +42,21 @@ cell.
 | Node care: drain, cordon, uncordon, evacuate, upgrade-prepare | A ticket, or the customer's admin |
 | Rollouts (`POST /v1/cluster/upgrade` and its stop, resume, finalize, rollback), release file uploads, leader transfer | A ticket, the cell's PAT (break-glass), a server of the cell, or the cell's Kubernetes operator token. The customer's people and tokens get `403` (`aerol_only`). |
 | Join tokens (`POST /v1/cluster/join-tokens`) | A server join token: a ticket for `cluster.server-join-token`, the cell's PAT, a server of the cell, or the cell's Kubernetes operator token; everyone else gets `403` (`byoc-route-wall.md`). A worker or ingress join token: the customer's admin or the enrollment credential. A ticket that asks for one gets `403` ("a fleet ticket makes a server join token only"). |
-| Every other admin route: node and placement deletes, join token revokes, API tokens, the deny list, signing start and end, single-node upgrades | The customer's admin only. A ticket gets `403` (`wrong_route`). |
+| Taking a node out of the cell: delete (`DELETE /v1/cluster/nodes/{id}`, which also denies it), Raft removal (`DELETE /v1/cluster/members/{id}`), and marking it gone (`POST /v1/cluster/nodes/{id}/gone`) | For one of the cell's servers: a ticket for `server.delete`, `server.remove` or `server.gone` that names that server, the cell's PAT, a server of the cell, or the cell's Kubernetes operator token. The customer's people and tokens get `403` (`server_node`). For a gateway, a worker, or a node the cell does not know: the customer's admin (and the enrollment credential for delete and gone), as before. A ticket for one gets `403` (`not_server`). |
+| Every other admin route: placement deletes, `storage-retired`, join token revokes, API tokens, signing start and end, single-node upgrades | The customer's admin only. A ticket gets `403` (`wrong_route`). |
 
 The Kubernetes operator token is a per-cell credential in Aerol's own
 cluster: only the PAT or the operator can make one, it works only on
 servers, and it lives next to the servers. It is not a fleet manager
 token. Refusing it would stop `driver=operator` rollouts.
+
+Which node is a server is the leader's call, from the cell's own records:
+the Raft configuration and each node's admitted role, read after a Raft
+barrier (`cluster.ServerNodeAtLeader`). Gossip, and anything the caller
+sends, does not count. A server that is not the leader sends the
+customer's call to the leader with the caller's own credential, and the
+leader decides, counts and records it once. A ticket on these routes is
+checked at the leader the same way.
 
 ## Change the region key (no outage)
 
@@ -86,6 +95,8 @@ with the reason as `key2`.
 | `no_leader` | 503 | The cell has no leader right now. | Wait for the election (`Retry-After: 1`). The ticket was not spent: send it again. |
 | `not_leader` | 503 | A server forwarded the call, and the leader moved on the way. | Send the same ticket again. A steady rise means leadership is flapping: check the servers. |
 | `new_leader` | 503 | The leader is new (an election or a restart), and the ticket was signed before its term fence. | Wait `Retry-After`, sign a new ticket, send it. The old ticket never becomes good. A rise outside elections means the fleet manager's clock is behind: check NTP. |
+| `not_server` | 403 | A `server.delete`, `server.remove` or `server.gone` ticket for a node that is not one of the cell's servers. | Gateways and workers are the customer's: ask them. A rise means the fleet manager has a wrong node list. |
+| `role_unavailable` | 503 | The leader could not read whether the node is a server (its Raft barrier did not finish). | Send the same ticket again after `Retry-After`; it was not spent. A steady rise means the leader is overloaded or stuck: check the servers. |
 
 A follower that cannot reach the leader answers `503` with "the cell's
 leader cannot be reached from this server"; the ticket was not spent. A
@@ -94,7 +105,11 @@ leader may have run the call. Read the cell's state before a new ticket
 for the same step.
 
 The customer's tokens refused on Aerol's routes count as
-`{key="token", key2="aerol_only"}` (or the kind of the credential).
+`{key="token", key2="aerol_only"}` (or the kind of the credential). On
+the routes that take a node out of the cell, a customer's call that names
+a server counts as `key2="server_node"`; when the leader cannot decide it
+is `503` with `Retry-After: 1` and counts as `no_leader`, `not_leader` or
+`role_unavailable`. Nothing ran: send it again.
 
 ## Replays and the leader
 

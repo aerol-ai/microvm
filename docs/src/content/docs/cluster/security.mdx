@@ -193,9 +193,11 @@ A ticket works only for node care and for the servers Aerol runs:
 
 | Who | What they may do on a managed cell |
 |---|---|
-| **Aerol, with a ticket** | Drain, cordon, uncordon and evacuate a node, and get a node ready for a new version. Run upgrades: start, stop, resume, finish, roll back, and send release files. Move the leader. Make a server join token, for a new server. |
-| **Your admin** | Drain, cordon, uncordon and evacuate a node, and get a node ready for a new version. Delete nodes and sandbox placements, manage tokens, make worker and ingress join tokens, and keep the list of removed nodes. A ticket never opens these. |
-| **Only Aerol** | Upgrades and moving the leader change the servers Aerol runs. On a managed cell your tokens are refused there with `403`. The cell's admin token, kept for emergencies, still works. |
+| **Aerol, with a ticket** | Drain, cordon, uncordon and evacuate a node, and get a node ready for a new version. Run upgrades: start, stop, resume, finish, roll back, and send release files. Move the leader. Make a server join token, for a new server. Delete one of the cell's servers, remove it from Raft, or mark it gone: the ticket names that server. |
+| **Your admin** | Drain, cordon, uncordon and evacuate a node, and get a node ready for a new version. Delete your gateways and workers, remove them from the cluster or mark them gone, delete sandbox placements, manage tokens, and make worker and ingress join tokens. A ticket never deletes, removes or marks gone a gateway or a worker. |
+| **Only Aerol** | Upgrades and moving the leader change the servers Aerol runs. Deleting a server, removing it from Raft or marking it gone takes it out of the cell. On a managed cell your tokens are refused there with `403`. The cell's admin token, kept for emergencies, still works. |
+
+For a delete, a Raft removal or "gone", the cell's leader decides whether the node is a server. It reads its own records (the Raft members and the role each node joined with), not anything in the call. A server that is not the leader sends your call to the leader with your own credential, and the leader answers it. A node the cell does not know is treated as before: your admin's call goes through and finds nothing. A refused call is counted in `aerolvm_auth_failures_total` with `key2="server_node"`. If the cell has no leader right now, or the leader can't read its records, the call gets `503` with `Retry-After: 1` and nothing runs.
 
 Each ticket call writes one record to the cell's audit log. It names the ticket, the person at Aerol, the action, the reason, and the node or file it was for. These records are written even with `SB_AUDIT_API_RECORDS=off`: that setting turns off records of your own calls, not of what Aerol does on your cell. A refused ticket is counted in `aerolvm_auth_failures_total{key="fleet_ticket"}`, with the reason as `key2`.
 

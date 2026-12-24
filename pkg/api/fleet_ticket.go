@@ -174,6 +174,10 @@ func (e *fleetTicketRefusal) message() string {
 		return "fleet ticket refused: the leader changed while the call was forwarded; retry with the same ticket"
 	case "new_leader":
 		return "fleet ticket refused: the cell has a new leader, which takes only tickets signed after it took over; sign a new ticket after Retry-After"
+	case "not_server":
+		return "fleet ticket refused: on this route a ticket acts on one of the cell's servers only, and this node is not one"
+	case "role_unavailable":
+		return "fleet ticket refused: the leader could not read whether this node is one of the cell's servers; retry with the same ticket"
 	}
 	return "fleet ticket refused"
 }
@@ -197,7 +201,7 @@ func mapTicketRefusal(linkKind string, e *fleetTicketRefusal) *authFailure {
 		f.retryAfter = e.retryAfter
 	case e.reason == "replay_cache_full":
 		f.retryAfter = 60
-	case e.reason == "no_leader" || e.reason == "not_leader":
+	case e.reason == "no_leader" || e.reason == "not_leader" || e.reason == "role_unavailable":
 		// About one election.
 		f.retryAfter = 1
 	}
@@ -225,7 +229,11 @@ type fleetTicketAuthenticator struct {
 	// termStart is when this server, the leader, started leading in its
 	// current term; ok is false while that is not recorded yet.
 	termStart func() (start time.Time, ok bool)
-	logger    *slog.Logger
+	// serverNode reports, on the leader, whether a node is one of the
+	// cell's servers (Server.serverNodeAtLeader): a ticket on an
+	// AerolOnServerNode row acts on a server only.
+	serverNode func(ctx context.Context, id string) (bool, error)
+	logger     *slog.Logger
 }
 
 // errTicketToLeader: a good ticket on a server that does not lead the
@@ -311,6 +319,19 @@ func (f fleetTicketAuthenticator) Authenticate(r *http.Request, bearer string) (
 		return controlplane.Access{}, true, refuseTicketAfter("new_leader", &access, termStartUnknownRetry)
 	} else if fence := start.Add(fleetticket.MaxSkew + termFenceSlack); t.IssuedAt.Before(fence) {
 		return controlplane.Access{}, true, refuseTicketAfter("new_leader", &access, fence.Sub(now))
+	}
+	// A ticket on a server-node row acts on a server only: the customer's
+	// admin keeps those routes for their gateways and workers. Asked at
+	// the leader, after the fence, from the cell's records.
+	if row.AerolOnServerNode {
+		switch server, err := f.serverNode(r.Context(), r.PathValue("id")); {
+		case errors.Is(err, cluster.ErrNotLeader):
+			return controlplane.Access{}, true, refuseTicket(http.StatusServiceUnavailable, "not_leader", &access)
+		case err != nil:
+			return controlplane.Access{}, true, refuseTicket(http.StatusServiceUnavailable, "role_unavailable", &access)
+		case !server:
+			return controlplane.Access{}, true, refuseTicket(http.StatusForbidden, "not_server", &access)
+		}
 	}
 	// Last, so a ticket refused above is not spent: the fleet manager may
 	// fix the call and send the same ticket again.
@@ -423,11 +444,15 @@ var errAerolOnly = errors.New("on this cell, this route is for Aerol's fleet man
 // credential of Aerol's, not a fleet manager's standing token, and
 // refusing it would stop driver=operator rollouts. Anywhere but a remote
 // cell, and on every other route, nothing changes.
+//
+// A row with AerolOnServerNode is Aerol's only when its {id} names one of
+// the cell's servers, which the leader decides (server_node.go).
 func (s *Server) aerolOnly(r *http.Request, a controlplane.Access) error {
 	if !s.remoteCell {
 		return nil
 	}
-	if row, ok := routetable.Lookup(routetable.API, r.Pattern); !ok || !row.AerolOnRemoteCell {
+	row, ok := routetable.Lookup(routetable.API, r.Pattern)
+	if !ok || !row.AerolOnRemoteCell && !row.AerolOnServerNode {
 		return nil
 	}
 	switch a.Principal.Kind {
@@ -441,6 +466,9 @@ func (s *Server) aerolOnly(r *http.Request, a controlplane.Access) error {
 		if identitywire.IsOperatorTokenName(a.Principal.Name) {
 			return nil
 		}
+	}
+	if !row.AerolOnRemoteCell {
+		return s.serverNodeRule(r, a)
 	}
 	return errAerolOnly
 }
@@ -520,7 +548,7 @@ func (s *Server) withFleetTickets(cfg config.Config, chain []authLink) []authLin
 			peer, ok := mtlsPeer(r)
 			return ok && s.nodeRole(r, peer) == controlplane.NodeRoleServer
 		},
-		leader: s.leadsCell, termStart: s.leaderTermStart,
+		leader: s.leadsCell, termStart: s.leaderTermStart, serverNode: s.serverNodeAtLeader,
 		logger: s.logger,
 	}}
 	s.ticketToLeader, s.ticketsSince = s.forwardTicketToLeader, time.Now()
@@ -574,15 +602,21 @@ func (s *Server) leaderTermStart() (time.Time, bool) {
 // This server writes no record and counts nothing for it: the leader does,
 // once.
 func (s *Server) forwardTicketToLeader(w http.ResponseWriter, r *http.Request) {
+	s.forwardToLeader(w, r, writeTicketNoLeader)
+}
+
+// forwardToLeader sends r to the leader over the cluster's node-pinned
+// mTLS, or answers with noLeader when it cannot.
+func (s *Server) forwardToLeader(w http.ResponseWriter, r *http.Request, noLeader func(http.ResponseWriter)) {
 	c := s.cell()
 	if c == nil {
-		writeTicketNoLeader(w)
+		noLeader(w)
 		return
 	}
 	leaderID := strings.TrimSpace(c.Leader())
 	member, ok := memberByID(c, leaderID)
 	if leaderID == "" || !ok || !member.Alive || strings.TrimSpace(member.InternalURL) == "" {
-		writeTicketNoLeader(w)
+		noLeader(w)
 		return
 	}
 	c.ForwardHTTP(cluster.Endpoint{NodeID: member.NodeID, InternalURL: member.InternalURL, APIURL: member.APIURL}, w, r)
