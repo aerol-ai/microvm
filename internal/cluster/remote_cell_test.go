@@ -64,6 +64,12 @@ func startRemoteCell(t *testing.T, workerAPI http.Handler) *remoteCell {
 	linkWaitLong(t, "orchestrator leader", func() bool { return orch.Leader() == "orch-1" })
 	rc := &remoteCell{orch: orch, cellSeen: make(chan cellCall, 16), cut: cut}
 	orch.internalServer.SetExtraHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if placementFeedPath(r.URL.Path) {
+			// The gateway's own placement feed: not a call these tests
+			// count.
+			http.NotFound(w, r)
+			return
+		}
 		peer, _ := InternalPeerFromContext(r.Context())
 		b, _ := io.ReadAll(r.Body)
 		select {

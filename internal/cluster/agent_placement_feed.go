@@ -144,9 +144,12 @@ func (f *agentPlacementFeed) waitBeforeResnapshot(ctx context.Context) bool {
 // placementFeedWanted: the feed runs for proxy routing (which needs Caddy
 // and a domain, IngressProxyRoutingApplies) and for the agent-sandbox API
 // on an ingress node (C17), whose hub needs it whether the node serves
-// sandbox links or not.
+// sandbox links or not. It also runs on every remote-mode gateway
+// (SB_CLUSTER_ORCHESTRATOR=remote): when the link to the cell is cut, the
+// gateway routes calls on running sandboxes from these rows (CutOwnerOf).
 func placementFeedWanted(cfg config.Config) bool {
-	return cfg.IngressProxyRouting || (cfg.AgentSandboxAPI && cfg.IsIngress())
+	return cfg.IngressProxyRouting || (cfg.AgentSandboxAPI && cfg.IsIngress()) ||
+		(cfg.OrchestratorRemote() && cfg.IsIngress())
 }
 
 // startPlacementFeed launches the feed when the node routes without

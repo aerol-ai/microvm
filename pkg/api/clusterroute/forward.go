@@ -230,6 +230,42 @@ func (rt *router) serveFromLease() bool {
 	return false
 }
 
+// cutOwner is the owner by this gateway's placement feed for a call made
+// while the cell cannot be reached (cluster.CutOwnerReader), for a sandbox
+// that never moves. A scoped caller gets it only for its own sandbox: one
+// of another tenant answers as an id the feed does not hold, with the
+// cut's 503, so the cut adds no way to tell the two apart.
+func (rt *router) cutOwner() (cluster.OwnerInfo, bool) {
+	cr, ok := rt.c.(cluster.CutOwnerReader)
+	if !ok {
+		return cluster.OwnerInfo{}, false
+	}
+	p, owner, ok := cr.CutOwnerOf(rt.id)
+	if !ok {
+		return cluster.OwnerInfo{}, false
+	}
+	if caller := strings.TrimSpace(service.OwnerRefForCreate(rt.r.Context())); caller != "" && strings.TrimSpace(p.OwnerRef) != caller {
+		return cluster.OwnerInfo{}, false
+	}
+	return owner, true
+}
+
+// serveOwnStoreInACut answers a forwarded call from this node's own store
+// while the cell cannot be reached. The edge routed it here by a feed row,
+// which may trail a delete made just before the cut: then the store holds
+// no row and the local handler answers 404, and nothing runs on any other
+// sandbox. A held sandbox that never moves is served (serveLocal still
+// applies the ownership fence and the catch-up check). A recreate one, or
+// a store that cannot be read, reports false: the cut's 503 answers.
+func (rt *router) serveOwnStoreInACut(localID string) bool {
+	held, servable := rt.svc.LocalSandboxInACut(rt.r.Context(), localID)
+	if held && !servable {
+		return false
+	}
+	rt.serveLocal(localID)
+	return true
+}
+
 // serveLocal hands the request to the local handler, whose answer for an id
 // with no local row is 404. While this node's placement view is catching up
 // after a restart that 404 is a guess: the placement (or the move away from
@@ -395,6 +431,19 @@ func (rt *router) route(fromLeader bool) (again bool) {
 		// on an older build) cannot be compared and keeps its answer.
 		if id, leaderOwner, ok := rt.leaderNamesSelf(byName); ok {
 			localID, owner = id, leaderOwner
+		}
+	}
+	if errors.Is(err, cluster.ErrOrchestratorUnreachable) {
+		// The control cell cannot be reached (cluster/cut_routing.go).
+		switch rt.hop {
+		case cluster.RouteHopOwner:
+			if rt.serveOwnStoreInACut(localID) {
+				return false
+			}
+		case cluster.RouteHopEdge:
+			if cutOwner, ok := rt.cutOwner(); ok {
+				owner, err = cutOwner, nil
+			}
 		}
 	}
 	lookupFailed := err != nil && !errors.Is(err, cluster.ErrUnknownSandbox) && !errors.Is(err, cluster.ErrOrphaned)

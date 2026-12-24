@@ -1017,10 +1017,15 @@ While the link is down:
 - Sandboxes keep running on their workers. Sandboxes with
   `failover.policy=recreate` pause until the link is back, as on any
   worker that loses the cluster's leader.
+- Calls on running sandboxes without `failover.policy=recreate`, like
+  exec and file calls, keep working. Each gateway sends them to the
+  worker its copy of the cell's placements names, and the worker answers
+  from its own records (404 for a sandbox deleted just before the cut).
 - Calls that need the cell answer 503 with code `orchestrator_unreachable`
-  and a `Retry-After` header: creates, deletes, other changes, and calls
-  whose sandbox the gateway must look up. Nothing ran in the cell, so a
-  client can send the call again.
+  and a `Retry-After` header: creates, deletes, other changes, calls on
+  a sandbox with `failover.policy=recreate`, and calls on a sandbox the
+  gateway's copy does not hold yet. Nothing ran in the cell, so a client
+  can send the call again.
 - Gateways stay ready. A gateway is ready once it has reached the cell
   and loaded its placements since it started; losing the cell after that
   does not take it out of the load balancer, so clients get the 503 with
@@ -1063,17 +1068,25 @@ control cell (the `cell` label) for over 5 minutes, while another gateway
 of the same install still has one. So the cell is up and the path from
 the other gateways works; the fault is on this pod or its node.
 
-The gateway stays ready, so the load balancer keeps sending it
-connections. Behind the L4 LoadBalancer, the clients whose connections
-land on it get 503 `orchestrator_unreachable` on every call that needs
-the cell (creates, deletes, and calls whose sandbox it must look up),
-while the same calls work through the other gateways. With three
-gateways, that is about one client in three.
+The gateway has already taken itself out of the load balancer: about 10
+seconds (`SB_READY_LEADER_GRACE`) after it lost the link while another
+gateway kept its link, its `GET /ready` started to fail. Gateways learn
+which of them hold the link over gossip. So clients now go to the other
+gateways, and this alert is about a pod that stays broken, not about
+clients that get errors. During an upgrade the pod can stay ready
+instead: when it runs an older build, or when every gateway that still
+has the link runs one (an older build does not report its link). Then
+the clients whose
+connections land on it get 503 `orchestrator_unreachable` on every call
+that needs the cell, while the same calls work through the other
+gateways.
 
 **Check.**
 
 - `GET /health` on that pod: `cluster_link.state` is `down`; on the
   others it is `up`.
+- `GET /ready` on that pod fails with `this gateway lost its control
+  cell link`.
 - The pod's log: look for `cluster link: dial orchestrator failed`. The
   error says whether the connection or the TLS handshake failed.
 - What is different about this pod: its node (a firewall or route on that
