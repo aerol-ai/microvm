@@ -189,12 +189,12 @@ Aerol's fleet manager keeps no standing token for your cell. Each call it makes 
 
 So a ticket that leaks is good only for the one call it names, on your cell, before it expires, and only if that call has not run yet.
 
-A ticket works only for node care and for the servers Aerol runs:
+A ticket works only for node care, the brake release and the servers Aerol runs:
 
 | Who | What they may do on a managed cell |
 |---|---|
-| **Aerol, with a ticket** | Drain, cordon, uncordon and evacuate a node, and get a node ready for a new version. Run upgrades: start, stop, resume, finish, roll back, and send release files. Move the leader. Make a server join token, for a new server. |
-| **Your admin** | Drain, cordon, uncordon and evacuate a node, and get a node ready for a new version. Delete nodes and sandbox placements, manage tokens, make worker and ingress join tokens, and keep the list of removed nodes. A ticket never opens these. |
+| **Aerol, with a ticket** | Drain, cordon, uncordon and evacuate a node, and get a node ready for a new version. Release the [mass-death brake](/durability/). Run upgrades: start, stop, resume, finish, roll back, and send release files. Move the leader. Make a server join token, for a new server. |
+| **Your admin** | Drain, cordon, uncordon and evacuate a node, and get a node ready for a new version. Release the brake. Delete nodes and sandbox placements, manage tokens, make worker and ingress join tokens, and keep the list of removed nodes. A ticket never opens these. |
 | **Only Aerol** | Upgrades and moving the leader change the servers Aerol runs. On a managed cell your tokens are refused there with `403`. The cell's admin token, kept for emergencies, still works. |
 
 Each ticket call writes one record to the cell's audit log. It names the ticket, the person at Aerol, the action, the reason, and the node or file it was for. These records are written even with `SB_AUDIT_API_RECORDS=off`: that setting turns off records of your own calls, not of what Aerol does on your cell. A refused ticket is counted in `aerolvm_auth_failures_total{key="fleet_ticket"}`, with the reason as `key2`.

@@ -121,8 +121,10 @@ until the nodes come back or a person decides.
    the new cut too.
 
    A release needs a named person: an API token (`avm_...`) or single
-   sign-on, with `fleet.admin`. The shared operator token and node or
-   server certificates are refused (`403`). The reason is required. Both
+   sign-on, with `fleet.admin`, or on a remote cell Aerol's fleet manager
+   with a fleet ticket for `cluster.brake-release` (D23), which names one
+   person at Aerol. The shared operator token and node or server
+   certificates are refused (`403`). The reason is required. Both
    go in the audit log (kind `cluster_brake`) and in the cell's action
    log. For one window the leader moves the released nodes. Releasing the
    same nodes again inside the window changes nothing and writes no

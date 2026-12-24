@@ -568,7 +568,8 @@ log with your name. Safe to repeat: releasing the same nodes again inside
 the window changes nothing.
 
 Needs an admin who is a named person: an API token (avm_) or single
-sign-on. The operator token is refused. Exit 1 when the brake holds
+sign-on. On a remote cell, Aerol's fleet manager may also release, with a
+fleet ticket. The operator token is refused. Exit 1 when the brake holds
 nothing to release.
 `
 

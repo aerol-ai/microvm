@@ -132,7 +132,7 @@ func TestClusterBrakeRoutes(t *testing.T) {
 // credential that names one person. The shared operator token, a node or
 // server certificate, a background loop and a sandbox credential are
 // refused (403) before the cluster is asked; a token, single sign-on,
-// Kubernetes or the managed control plane is named as "name (id)", or by
+// Kubernetes, the managed control plane or a fleet ticket (D23) is named as "name (id)", or by
 // its id alone when it has no other name.
 func TestClusterBrakeReleaseNeedsAPerson(t *testing.T) {
 	for _, tc := range []struct {
@@ -152,6 +152,8 @@ func TestClusterBrakeReleaseNeedsAPerson(t *testing.T) {
 		{"sso", &controlplane.Principal{Kind: controlplane.PrincipalOIDC, ID: "oidc:idp:42", Name: "oidc:idp:42"}, "oidc|oidc:idp:42|oidc:idp:42"},
 		{"kubernetes", &controlplane.Principal{Kind: controlplane.PrincipalKubernetes, ID: "kubernetes:ana"}, "kubernetes|kubernetes:ana|"},
 		{"control plane", &controlplane.Principal{Kind: controlplane.PrincipalControlPlane, ID: "controlplane:ops", Name: "Fleet ops"}, "controlplane|controlplane:ops|Fleet ops"},
+		{"fleet ticket", &controlplane.Principal{Kind: controlplane.PrincipalFleetTicket, ID: "fleet_ticket:0a1b", Name: "Ravi at Aerol"}, "fleet_ticket|fleet_ticket:0a1b|Ravi at Aerol"},
+		{"fleet ticket with no id", &controlplane.Principal{Kind: controlplane.PrincipalFleetTicket, Name: "Ravi at Aerol"}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &brakeStubCluster{staleReadStubCluster: &staleReadStubCluster{Noop: cluster.NewNoop("srv", "", "")}}

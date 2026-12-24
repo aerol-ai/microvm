@@ -48,7 +48,7 @@ func (h *handlers) clusterBrakeRelease(w http.ResponseWriter, r *http.Request) {
 		}
 		by, ok := brakeReleaseActor(r)
 		if !ok {
-			apihttp.WriteError(w, http.StatusForbidden, "a brake release needs a named person: use an API token (avm_) or single sign-on, not the operator token or a node's certificate")
+			apihttp.WriteError(w, http.StatusForbidden, "a brake release needs a named person: use an API token (avm_), single sign-on or a fleet ticket, not the operator token or a node's certificate")
 			return
 		}
 		st, err := ctrl.ReleaseBrake(r.Context(), by, req.Reason)
@@ -77,7 +77,10 @@ func brakeReleaseActor(r *http.Request) (cluster.BrakeActor, bool) {
 	}
 	p := access.Principal
 	switch p.Kind {
-	case controlplane.PrincipalToken, controlplane.PrincipalOIDC, controlplane.PrincipalKubernetes, controlplane.PrincipalControlPlane:
+	case controlplane.PrincipalToken, controlplane.PrincipalOIDC, controlplane.PrincipalKubernetes, controlplane.PrincipalControlPlane,
+		// The fleet manager (D23): a ticket for cluster.brake-release names
+		// one person at Aerol, and its id is the ticket's.
+		controlplane.PrincipalFleetTicket:
 	default:
 		return cluster.BrakeActor{}, false
 	}
