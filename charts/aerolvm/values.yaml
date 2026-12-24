@@ -811,7 +811,9 @@ cluster:
       apiURL: ""
       insecureAPI: false
       # Its join listener as this cluster reaches it, such as
-      # https://join.cell-1.example:443. TLS must pass through to it.
+      # https://join.cell-1.example:443. TLS must pass through to it. The
+      # gateways and workers join there with the certificates your issuer
+      # signs (cluster.externalCA).
       # Workers join through it too, and with networkPolicy.enabled a
       # worker reaches a private address (a PrivateLink endpoint) only
       # once networkPolicy.extraEgressCIDRs lists it.
@@ -898,6 +900,12 @@ cluster:
       # SB_CLUSTER_INSECURE_CREDENTIALS=true. The ring reaches sandboxd as
       # a file, never as environment.
       insecureDataRing: false
+      # A remote install needs cluster.externalCA with rolePins: the
+      # orchestrator's CA is not yours, and without pins it could sign a
+      # gateway or worker your nodes would trust and send work to. Only a
+      # lab on one machine runs without them, with this set to true; its
+      # nodes then join with tokens from the orchestrator.
+      insecureNoRolePins: false
     # This install runs only the orchestrator, for gateways and workers in
     # another cluster: no gateways or worker pools are made, whatever
     # gateways and workerPools say. Its servers listen for links on 7443,
@@ -1034,6 +1042,23 @@ cluster:
   #   issuerRef: { kind: ClusterIssuer, name: bank-ca }
   externalCA:
     issuerRef: {}
+    # Which CA under your root may sign which role, checked by every node
+    # on every cluster connection (SB_CLUSTER_CA_PINS_FILE). Required with
+    # cluster.orchestrator.remote: your root signs one CA for the
+    # orchestrator (Aerol's) and one you keep for your gateways and
+    # workers, and ca.crt must be the root. Only for a remote or a
+    # control-only cell: one issuer signs every node of a cell, and no CA
+    # is on both lists. Each entry is a CA's public key hash,
+    # sha256:<64 hex>:
+    #   openssl x509 -in ca.crt -pubkey -noout | openssl pkey -pubin -outform der | sha256sum
+    # A change to a list reaches every running node within about a minute,
+    # with no restart, and closes the connections it now refuses: to take
+    # the orchestrator home, put your own orchestrator CA in place of
+    # Aerol's. For example:
+    #   rolePins:
+    #     orchestrator: ["sha256:3b1f…"]
+    #     dataPlane: ["sha256:9c0e…"]
+    rolePins: {}
   operator:
     replicas: 2
     # Helm installs the CRDs on the first install only. On: a short Job

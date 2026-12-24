@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptrace"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -37,6 +38,33 @@ var ErrPeerCertNamesNoRole = errors.New("cluster tls: the peer's certificate nam
 // to one that merely says so in gossip. A certificate signed before roles
 // were (cluster-sign-node.sh) names none and is refused.
 func ServerClientForPeer(base *http.Client, nodeID string) *http.Client {
+	return roleClientForPeer(base, nodeID, ErrPeerCertNotServer, JoinRoleServer)
+}
+
+// ErrPeerCertNotGossipedRole is a worker or a gateway, as the gossip names
+// it, whose certificate names another role (dataPlanePeerClient).
+var ErrPeerCertNotGossipedRole = errors.New("cluster tls: the peer's certificate does not name the role its gossip does")
+
+// workerClientForPeer is ClientForPeer that also requires the peer's
+// certificate to name the worker role; ingressClientForPeer, the ingress
+// role. With role pins, a node dials a member the gossip names a worker
+// or a gateway with the one for that role (dataPlanePeerClient), so a
+// certificate the orchestrator's CA signed (role server) naming that
+// member's ID is never taken for it (4h review F2): the pins pass a server
+// certificate from that CA, and ClientForPeer checks only the ID. A remote
+// mode node dials only workers its own gossip holds (remoteTarget).
+func workerClientForPeer(base *http.Client, nodeID string) *http.Client {
+	return roleClientForPeer(base, nodeID, ErrPeerCertNotGossipedRole, JoinRoleWorker)
+}
+
+func ingressClientForPeer(base *http.Client, nodeID string) *http.Client {
+	return roleClientForPeer(base, nodeID, ErrPeerCertNotGossipedRole, JoinRoleIngress)
+}
+
+// roleClientForPeer is ClientForPeer that also requires the peer's
+// certificate to name one of roles; notRole wraps a refusal. nil when base
+// is not a TLS client: the caller must not dial without the check.
+func roleClientForPeer(base *http.Client, nodeID string, notRole error, roles ...string) *http.Client {
 	client := ClientForPeer(base, nodeID)
 	if client == nil || client == base {
 		return nil
@@ -57,17 +85,15 @@ func ServerClientForPeer(base *http.Client, nodeID string) *http.Client {
 		if err != nil {
 			return fmt.Errorf("cluster tls: parse peer certificate: %w", err)
 		}
-		if role := ExtractPeerRole(cert); role != JoinRoleServer {
+		if role := ExtractPeerRole(cert); !slices.Contains(roles, role) {
 			if certNamesNoRole(cert) {
-				return fmt.Errorf("%w: %w: node:%s", ErrPeerCertNotServer, ErrPeerCertNamesNoRole, strings.TrimSpace(nodeID))
+				return fmt.Errorf("%w: %w: node:%s", notRole, ErrPeerCertNamesNoRole, strings.TrimSpace(nodeID))
 			}
-			return fmt.Errorf("%w: node:%s holds a %q certificate", ErrPeerCertNotServer, strings.TrimSpace(nodeID), role)
+			return fmt.Errorf("%w: node:%s holds a %q certificate", notRole, strings.TrimSpace(nodeID), role)
 		}
 		return nil
 	}
-	cloned := tr.Clone()
-	cloned.TLSClientConfig = tlsCfg
-	return &http.Client{Transport: cloned, CheckRedirect: client.CheckRedirect, Jar: client.Jar, Timeout: client.Timeout}
+	return &http.Client{Transport: peerTransport(tr, tlsCfg), CheckRedirect: client.CheckRedirect, Jar: client.Jar, Timeout: client.Timeout}
 }
 
 // certNamesNoRole reports whether cert names no role in any form, neither

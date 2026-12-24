@@ -2252,6 +2252,10 @@ type Config struct {
 	// node joins by its certificate and cert-manager renews it.
 	// SB_CLUSTER_EXTERNAL_CA.
 	ClusterExternalCA bool
+	// ClusterCAPinsFile is the pins file (ca_pins.go): which sub-CA of the
+	// external CA may sign which role. Empty: the CA signs every role, as
+	// before. SB_CLUSTER_CA_PINS_FILE.
+	ClusterCAPinsFile string
 	// ClusterRaftRequireRole makes the Raft transport refuse a certificate
 	// that names no role (a legacy one: cluster-sign-node.sh signs none),
 	// and this node refuse to start unless its own certificate names
@@ -4019,6 +4023,14 @@ func load(keyTool bool) (Config, error) {
 	}
 	if err := cfg.loadCellRouting(); err != nil {
 		return Config{}, err
+	}
+	// Not for `sandboxd key`: it never opens a cluster connection, and
+	// init runs it where the pins file may not be (a pod's setup
+	// container), so a node's key can be put right even with a bad file.
+	if !keyTool {
+		if err := cfg.loadCAPinsConfig(); err != nil {
+			return Config{}, err
+		}
 	}
 	if err := cfg.loadAgentSandboxAPINamespaces(); err != nil {
 		return Config{}, err
