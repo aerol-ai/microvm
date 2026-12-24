@@ -85,6 +85,9 @@ func TestJoinRemoteNode(t *testing.T) {
 	})
 	defer cleanup()
 	waitForLeader(t, leader, 10*time.Second)
+	if !leader.ServesLink() {
+		t.Fatal("a node with SB_CLUSTER_LINK_LISTEN does not say it takes links")
+	}
 	var dials atomic.Int64
 	leader.joinDial = countingDial(&dials)
 	ctx := context.Background()
