@@ -170,13 +170,18 @@ type Cluster struct {
 	// applyWaitBoundsHook shortens awaitApply's leader-loss grace and poll
 	// interval in tests. Always nil in production.
 	applyWaitBoundsHook func() (grace, interval time.Duration)
-	// authoritativeBarrierOnce/authoritativeBarrier admit ONE fsm barrier at
-	// a time. A raft barrier cannot be cancelled, so the goroutine waiting on
-	// one outlives an abandoned read; holding the slot until raft returns is
-	// what keeps that at one goroutine rather than one per caller. See
-	// awaitAuthoritativeFSM.
-	authoritativeBarrierOnce sync.Once
-	authoritativeBarrier     chan struct{}
+	// barrierMu guards barrierNext and barrierRunning. ONE goroutine runs
+	// the fsm barriers, one at a time: a raft barrier cannot be cancelled,
+	// so a goroutine waiting on one outlives an abandoned read, and one
+	// runner keeps that at one goroutine rather than one per caller. The
+	// callers that arrive while a barrier runs share the next one
+	// (barrierNext). See awaitAuthoritativeFSM.
+	barrierMu      sync.Mutex
+	barrierRunning bool
+	barrierNext    *barrierRound
+	// barrierHook stands in for verifyLeaderAndBarrier in tests. Always nil
+	// in production.
+	barrierHook func(timeout time.Duration) error
 
 	// recreator is the service-layer hook the owner watcher uses to bring up
 	// a sandbox the FSM says we own but the local store doesn't have. Set via

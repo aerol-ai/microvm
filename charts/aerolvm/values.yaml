@@ -632,13 +632,71 @@ networkPolicy:
 # from cert-manager (a chart prerequisite when this is on): point
 # certManager.issuerRef at your issuer, or name a kubernetes.io/tls Secret
 # you keep yourself. No pod holds a DNS provider token. Point the domain and
-# its wildcard at edge.service.
+# its wildcard at edge.service. AerolVM never calls a DNS provider: it only
+# checks the two records (cluster mode: the AerolCluster's EdgeDNS
+# condition; `aerolvm k8s verify`). Docs: kubernetes/dns-and-certificates.
 edge:
   enabled: false
   domain: ""
+  # Who writes the records <domain> and *.<domain>:
+  #   manual       you add them once at your DNS provider (the default).
+  #   externalDNS  your cluster's ExternalDNS: the chart puts its hostname
+  #                annotation on the edge's Service (cluster mode: the
+  #                gateways' Service).
+  #   aerol        a name under an Aerol zone, for the managed plane: Aerol's
+  #                fleet manager writes them once it ships; until then,
+  #                add them by hand.
+  records: manual
+  # Cluster mode: the operator's check that <domain> and *.<domain> point
+  # at the gateways' load balancer (the EdgeDNS condition and
+  # aerolvm_edge_dns_ok), and the _acme-challenge check with acmeDNS.
+  # `aerolvm k8s verify` takes alsoAccept and nat64Prefixes from here; it
+  # asks your machine's DNS, or the servers in its --dns-server.
+  dnsCheck:
+    enabled: true
+    # DNS servers to ask instead of the cluster's DNS, when it cannot see
+    # the public records (a DNS firewall, a private zone): "1.1.1.1",
+    # "10.0.0.2:53", or "tcp://host:port" for TCP only. With more than
+    # one, they are asked in order: the next only when one does not answer.
+    # "No such name" is an answer, so list only servers that see the public
+    # zone. A server that let a query time out is asked last for the rest
+    # of that check.
+    nameservers: []
+    # More answers that count as the edge, for split horizon: addresses,
+    # CIDRs, or host names (an internal load balancer, a PrivateLink
+    # endpoint) a private zone gives clients inside your network.
+    alsoAccept: []
+    # DNS64 prefixes besides the well-known 64:ff9b::/96, which always
+    # counts: an address in one is compared by the IPv4 address it carries.
+    nat64Prefixes: []
   certManager:
     # For example { name: letsencrypt-dns, kind: ClusterIssuer }.
     issuerRef: {}
+  # Cluster mode: an ACME certificate through an acme-dns server, with no
+  # DNS provider token anywhere. Set host and the chart makes a namespaced
+  # Issuer with cert-manager's built-in acmeDNS solver; leave issuerRef
+  # empty. _acme-challenge.<domain> must be a CNAME to the login's
+  # fulldomain. loginSecret is a Secret in the release namespace with
+  # username, password, subdomain and fulldomain (acme-dns's /register
+  # answer); the operator turns it into the account Secret cert-manager
+  # reads.
+  acmeDNS:
+    # https:// only: the login can answer a challenge for the wildcard.
+    host: ""
+    loginSecret: ""
+    # Allow an http:// host, for a lab's acme-dns (never in production).
+    allowInsecureHTTP: false
+    # The ACME directory. Another CA (one with its own weekly limit) needs
+    # externalAccountBinding: keyID, and keySecret, a Secret with key
+    # "secret" holding the base64url MAC key the CA gives.
+    server: https://acme-v02.api.letsencrypt.org/directory
+    # PEM of the CA behind the ACME server's own TLS certificate, for a
+    # private ACME server (your own CA). Empty: the public roots.
+    caBundle: ""
+    email: ""
+    externalAccountBinding:
+      keyID: ""
+      keySecret: ""
   # A Secret with tls.crt and tls.key for <domain> and *.<domain>, instead
   # of a cert-manager Certificate.
   existingTLSSecret: ""

@@ -142,3 +142,50 @@ func TestChartNotesWarnWhenConfidentialWorkersKeepAuditRecordsAlone(t *testing.T
 		})
 	}
 }
+
+// The notes say who writes the edge's two records (edge.records, ER15),
+// where the operator reports them, and, with acme-dns, what the
+// certificate waits for. Manual records keep their words.
+func TestChartNotesNameWhoWritesTheEdgeRecords(t *testing.T) {
+	helm := chartHelm(t)
+	edge := []string{"--set", "edge.enabled=true", "--set", "edge.domain=aerolvm.test", "--set", "edge.certManager.issuerRef.name=ci"}
+	with := func(base []string, more ...string) []string { return append(slices.Clone(base), more...) }
+	cluster := with(chartClusterFlags, edge...)
+	acme := with(chartClusterFlags, "--set", "edge.enabled=true", "--set", "edge.domain=aerolvm.test",
+		"--set", "edge.acmeDNS.host=https://auth.acme-dns.example", "--set", "edge.acmeDNS.loginSecret=acme-login")
+	for _, tc := range []struct {
+		name  string
+		flags []string
+		want  []string
+		not   []string
+	}{
+		{name: "cluster, manual", flags: cluster,
+			want: []string{"2. Point aerolvm.test and *.aerolvm.test at the gateways' Service:\n\n   kubectl -n aerolvm-system get svc aerolvm-gateway",
+				"EdgeDNS condition says which one to fix", "describe aerolcluster aerolvm"},
+			not: []string{"ExternalDNS", "acme-dns"}},
+		{name: "cluster, ExternalDNS", flags: with(cluster, "--set", "edge.records=externalDNS"),
+			want: []string{"2. ExternalDNS writes aerolvm.test and *.aerolvm.test from the annotation on the gateways' Service:\n\n   kubectl"}},
+		{name: "cluster, Aerol", flags: with(cluster, "--set", "edge.records=aerol"),
+			want: []string{"2. Aerol writes aerolvm.test and *.aerolvm.test once the gateways' Service has its address:"}},
+		{name: "cluster, acme-dns", flags: with(acme, "--set", "edge.records=aerol"),
+			want: []string{"It waits for the Secret\n   acme-login", "a CNAME from _acme-challenge.aerolvm.test to that fulldomain."}},
+		{name: "single, manual", flags: edge,
+			want: []string{"2. Point aerolvm.test and *.aerolvm.test at the edge Service's address:\n\n   kubectl"}},
+		{name: "single, ExternalDNS", flags: with(edge, "--set", "edge.records=externalDNS"),
+			want: []string{"2. ExternalDNS writes aerolvm.test and *.aerolvm.test from the annotation on the edge Service:\n\n   kubectl"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			notes := renderNotes(t, helm, tc.flags...)
+			for _, want := range tc.want {
+				if !strings.Contains(notes, want) {
+					t.Errorf("notes lack %q:\n%s", want, notes)
+				}
+			}
+			for _, bad := range tc.not {
+				if strings.Contains(notes, bad) {
+					t.Errorf("notes say %q:\n%s", bad, notes)
+				}
+			}
+		})
+	}
+}

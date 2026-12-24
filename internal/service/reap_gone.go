@@ -3,10 +3,32 @@ package service
 import (
 	"context"
 	"errors"
+	"expvar"
 
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
+
+// Which background pass skipped a sandbox, as the key of
+// aerolvm_sandbox_reap_skips_total.
+const (
+	reapSkipGone       = "gone_runtime"
+	reapSkipStaleOwner = "stale_owner"
+)
+
+// sandboxReapSkipsTotal counts the sandboxes a reap left for a later pass
+// because a teardown of the same sandbox held its destroy lock. A key that
+// keeps rising with the same sandbox_id in the log is a teardown that does
+// not end (a hung unmount, a Raft apply that never returns).
+var sandboxReapSkipsTotal = expvar.NewMap("aerolvm_sandbox_reap_skips_total")
+
+func (s *Service) noteReapSkipped(pass, id string) {
+	sandboxReapSkipsTotal.Add(pass, 1)
+	if s.logger != nil {
+		s.logger.Info("reconcile: a teardown of this sandbox is under way; not reaped this pass",
+			"sandbox_id", id, "pass", pass)
+	}
+}
 
 // reapGoneSandbox tears down a sandbox whose runtime reconcile found
 // definitively gone, and deletes its row. It is one of the paths that tear
@@ -17,17 +39,17 @@ import (
 // lifetime down, and the one second to the row deleted by id the row a
 // same-id create had written since, and tore down its routes and mounts.
 //
-// A pass never waits for the lock: a destroy under way holds it for
-// seconds, and does this teardown itself. The sandbox is skipped, and the
-// next pass reaps it if it is still here. The row is read again under the
-// lock, so a destroy that finished first, or a create of the id since,
-// leaves nothing to reap.
+// A pass never waits for the lock. The lock is this sandbox's own (one per
+// id), so only an API destroy, a destroy event or the stale-ownership pass
+// of this same sandbox holds it, for seconds, and that holder does this
+// teardown itself. The sandbox is skipped and counted
+// (noteReapSkipped), and the next pass reaps it if it is still here. The
+// row is read again under the lock, so a destroy that finished first, or
+// a create of the id since, leaves nothing to reap.
 func (s *Service) reapGoneSandbox(ctx context.Context, sandbox *models.Sandbox) error {
 	unlock, ok := s.destroyLocks.tryLock(sandbox.ID)
 	if !ok {
-		if s.logger != nil {
-			s.logger.Info("reconcile: a teardown of this sandbox is under way; not reaped this pass", "sandbox_id", sandbox.ID)
-		}
+		s.noteReapSkipped(reapSkipGone, sandbox.ID)
 		return nil
 	}
 	defer unlock()

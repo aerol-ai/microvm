@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/aerol-ai/microvm/pkg/firecracker"
@@ -92,17 +93,17 @@ func (s *Service) claimTemplateResave(templateID string) bool {
 }
 
 // templateResavesPending lists the templates whose snapshot a re-save is
-// queued for or saving now. A template held off after a failed save is not
-// pending: its snapshot stays as it is.
-func (s *Service) templateResavesPending() map[string]bool {
+// queued for or saving now, with when each was queued. A template held off
+// after a failed save is not pending: its snapshot stays as it is.
+func (s *Service) templateResavesPending() map[string]time.Time {
 	s.templateResaveMu.Lock()
 	defer s.templateResaveMu.Unlock()
-	pending := make(map[string]bool, len(s.templateResaveQueue)+1)
+	pending := make(map[string]time.Time, len(s.templateResaveQueue)+1)
 	for _, id := range s.templateResaveQueue {
-		pending[id] = true
+		pending[id] = s.templateResaveSince[id]
 	}
 	if s.templateResaveSaving != "" {
-		pending[s.templateResaveSaving] = true
+		pending[s.templateResaveSaving] = s.templateResaveSince[s.templateResaveSaving]
 	}
 	return pending
 }
@@ -146,6 +147,10 @@ func (s *Service) queueTemplateResave(templateID string) {
 	s.templateResaveMu.Lock()
 	defer s.templateResaveMu.Unlock()
 	s.templateResaveQueue = append(s.templateResaveQueue, templateID)
+	if s.templateResaveSince == nil {
+		s.templateResaveSince = map[string]time.Time{}
+	}
+	s.templateResaveSince[templateID] = time.Now()
 	if s.templateResaveRunning {
 		return
 	}
@@ -161,11 +166,17 @@ func (s *Service) queueTemplateResave(templateID string) {
 // When the queue is empty it counts the templates that need creating again
 // (#1792) once more. That count left out the templates queued here, as a
 // re-save can give a template a writable-root snapshot and so settle it
-// (FlagTemplatesNeedingRecreate); now their new snapshots are known.
+// (countTemplatesNeedingRecreate); now their new snapshots are known.
 func (s *Service) drainTemplateResaves() {
 	defer s.templateRebuildWG.Done()
 	for {
 		s.templateResaveMu.Lock()
+		// The template saved last is no longer pending: its row holds its
+		// new snapshot, or its old one after a failed save. Unless a create
+		// queued it again once its flag was let go: that is a new wait.
+		if !slices.Contains(s.templateResaveQueue, s.templateResaveSaving) {
+			delete(s.templateResaveSince, s.templateResaveSaving)
+		}
 		if len(s.templateResaveQueue) == 0 {
 			s.templateResaveQueue = nil
 			s.templateResaveSaving = ""

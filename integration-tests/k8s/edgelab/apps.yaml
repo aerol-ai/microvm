@@ -1,0 +1,123 @@
+# edgelab.sh's stand-ins, part 2: the apps. edgelab.sh fills in the
+# @...@ names: the lab image (acme-dns and Pebble built from pinned
+# commits, no registry), the CoreDNS image kind already runs, and the
+# Services' addresses. edge-dns's ConfigMap (Corefile and zone) is the
+# kit's: it rewrites the zone to move the records.
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: acme-dns, namespace: edgelab }
+data:
+  config.cfg: |
+    [general]
+    listen = "0.0.0.0:53"
+    protocol = "both"
+    domain = "auth.acme.lab"
+    nsname = "auth.acme.lab"
+    nsadmin = "admin.acme.lab"
+    records = [
+        "auth.acme.lab. A @ACME_DNS_IP@",
+        "auth.acme.lab. NS auth.acme.lab.",
+    ]
+    debug = false
+    [database]
+    engine = "sqlite"
+    connection = "/data/acme-dns.db"
+    [api]
+    ip = "0.0.0.0"
+    disable_registration = false
+    port = "80"
+    tls = "none"
+    acme_cache_dir = "/data/api-certs"
+    notification_email = ""
+    corsorigins = ["*"]
+    use_header = false
+    header_name = "X-Forwarded-For"
+    [logconfig]
+    loglevel = "info"
+    logtype = "stdout"
+    logformat = "text"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: acme-dns, namespace: edgelab }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: acme-dns } }
+  template:
+    metadata: { labels: { app: acme-dns } }
+    spec:
+      containers:
+        - name: acme-dns
+          image: @LAB_IMAGE@
+          imagePullPolicy: Never
+          command: ["/acme-dns", "-c", "/config/config.cfg"]
+          volumeMounts:
+            - { name: config, mountPath: /config }
+            - { name: data, mountPath: /data }
+      volumes:
+        - { name: config, configMap: { name: acme-dns } }
+        - { name: data, emptyDir: {} }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: pebble, namespace: edgelab }
+data:
+  pebble.json: |
+    {
+      "pebble": {
+        "listenAddress": "0.0.0.0:14000",
+        "managementListenAddress": "0.0.0.0:15000",
+        "certificate": "/tls/tls.crt",
+        "privateKey": "/tls/tls.key",
+        "httpPort": 5002,
+        "tlsPort": 5001,
+        "ocspResponderURL": "",
+        "externalAccountBindingRequired": false,
+        "certificateValidityPeriod": 7776000
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: pebble, namespace: edgelab }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: pebble } }
+  template:
+    metadata: { labels: { app: pebble } }
+    spec:
+      containers:
+        - name: pebble
+          image: @LAB_IMAGE@
+          imagePullPolicy: Never
+          command: ["/pebble", "-config", "/config/pebble.json", "-dnsserver", "@EDGE_DNS_IP@:53"]
+          env:
+            # No random wait before a validation, and no nonces refused on
+            # purpose: the run is about DNS, not about ACME retries.
+            - { name: PEBBLE_VA_NOSLEEP, value: "1" }
+            - { name: PEBBLE_WFE_NONCEREJECT, value: "0" }
+          volumeMounts:
+            - { name: config, mountPath: /config }
+            - { name: tls, mountPath: /tls }
+      volumes:
+        - { name: config, configMap: { name: pebble } }
+        - { name: tls, secret: { secretName: pebble-tls } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: edge-dns, namespace: edgelab }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: edge-dns } }
+  template:
+    metadata: { labels: { app: edge-dns } }
+    spec:
+      containers:
+        - name: coredns
+          image: @COREDNS_IMAGE@
+          imagePullPolicy: IfNotPresent
+          args: ["-conf", "/etc/coredns/Corefile"]
+          volumeMounts:
+            - { name: zone, mountPath: /etc/coredns }
+      volumes:
+        - { name: zone, configMap: { name: edge-dns } }

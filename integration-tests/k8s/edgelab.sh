@@ -1,0 +1,547 @@
+#!/usr/bin/env bash
+# edgelab.sh: the edge's DNS and certificate (ER15, docs: kubernetes/
+# dns-and-certificates) end to end on a local kind cluster in cluster mode.
+# No cloud and no DNS provider: acme-dns, Pebble (the ACME test CA) and a
+# CoreDNS that serves the domain's zone run in the cluster, in the edgelab
+# namespace.
+#
+#   AEROL_K8S_MODE=cluster AEROL_KIND_CLUSTER=aerolvm-edgelab AEROL_K8S_EDGE=1 \
+#     HELM=<helm 3.8 or later> scripts/k8s-dev.sh
+#   KUBECTL_CONTEXT=kind-aerolvm-edgelab HELM=<helm> PROMTOOL=<promtool> \
+#     integration-tests/k8s/edgelab.sh <state-dir> setup run
+#   integration-tests/k8s/edgelab.sh <state-dir> teardown
+#
+# It refuses any kubectl context but a local kind cluster's (kind-<name>,
+# listed by kind get clusters), whatever the step: the steps move DNS
+# records, stop cert-manager and put a wrong certificate in the edge's
+# Secret.
+#
+# Needs Docker, kind, kubectl, Helm, Go, git, openssl, curl, dig, python3
+# and promtool on this machine. No image comes from Docker Hub: acme-dns
+# (v2.0.2) and Pebble (v2.10.3) are built here from pinned commits, with
+# the aerolvm CLI and the kind node's own kubectl, into one image FROM
+# scratch that kind loads; CoreDNS is the image kind already runs.
+#
+# Steps (each prints PASS or FAIL lines into <state-dir>/edgelab.txt):
+#   setup     the lab image; edgelab/lab.yaml and edgelab/apps.yaml; an
+#             acme-dns account (/register) as the login Secret; the zone:
+#             <domain> and *.<domain> at the gateways' Service address,
+#             _acme-challenge.<domain> a CNAME to the account's fulldomain;
+#             cert-manager checks DNS-01 through edge-dns only; then the
+#             chart again (helm upgrade --reuse-values) with edge.acmeDNS
+#             (Pebble as the ACME server, its CA as edge.acmeDNS.caBundle),
+#             edge.dnsCheck.nameservers = edge-dns, and the gateways'
+#             Service a LoadBalancer whose address the kit sets to the
+#             Service's own (kind has no load balancer).
+#   run       account: the operator wrote the account Secret from the login.
+#             issued: cert-manager got <domain> and *.<domain> from Pebble.
+#             served: each gateway serves it, and its
+#               aerolvm_edge_cert_not_after_unix is that certificate's.
+#             dns-ok: EdgeDNS is True, aerolvm_edge_dns_ok 1, and
+#               AerolVMEdgeDNSNotOnEdge does not fire on that series.
+#             verify-ok: aerolvm k8s verify passes (its probe sandbox, of
+#               public.ecr.aws/docker/library/alpine, too), and says the
+#               edge serves the Secret's certificate.
+#             p2-1: with cert-manager stopped, a certificate whose key is
+#               not the Secret's: every gateway refuses it (reload
+#               failures rise), keeps serving the one it had, and its
+#               metric stays on that one; verify fails "serves another
+#               certificate". Then the Secret is put back.
+#             dns-wrong: the records moved to 203.0.113.10: EdgeDNS False
+#               (WrongAddress), aerolvm_edge_dns_ok 0, the alert fires on
+#               that series (promtool), verify fails the DNS rule. Then the
+#               records are put back and EdgeDNS is True again.
+#   teardown  the edgelab namespace and its ClusterRoleBinding, cert-manager
+#             as it was (the kind cluster goes with
+#             `AEROL_KIND_CLUSTER=aerolvm-edgelab scripts/k8s-dev.sh down`)
+#
+# Evidence goes to <state-dir>/evidence/: the verify runs' JSON, the
+# metrics read, the conditions and the promtool tests.
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+L="$HERE/edgelab"
+sd="${1:?usage: edgelab.sh <state-dir> <step> [step...]}"; shift
+mkdir -p "$sd/evidence"
+sd="$(cd "$sd" && pwd)"
+ctx="${KUBECTL_CONTEXT:-kind-aerolvm-edgelab}"
+kind_cluster="${ctx#kind-}"
+if [[ "$ctx" != kind-* ]] || ! kind get clusters 2>/dev/null | grep -qx "$kind_cluster"; then
+  echo "edgelab.sh: refusing to run against context \"$ctx\": only a local kind cluster (kind-<name>, listed by kind get clusters)" >&2
+  exit 2
+fi
+# shellcheck source=port-forward.sh
+. "$HERE/port-forward.sh"
+# Docker's credential helper can hang on the keychain; the lab pulls
+# nothing, so an empty config is enough.
+export DOCKER_CONFIG="${EDGELAB_DOCKER_CONFIG:-$sd/docker-config}"
+mkdir -p "$DOCKER_CONFIG"
+HELM="${HELM:-helm}"
+PROMTOOL="${PROMTOOL:-promtool}"
+
+ns=aerolvm-system
+release=aerolvm
+cluster=aerolvm
+domain=aerolvm.test
+lab=edgelab
+wrong_ip=203.0.113.10
+acme_dns_commit=4e5a69e5fb742dde4f755b7f56aee2aea76e19bf # v2.0.2
+pebble_commit=5caaab384f267491d407b1ecaf2286cb69078fc4   # v2.10.3
+pf_port_base="${EDGELAB_PORT_BASE:-17400}"
+
+report="$sd/edgelab.txt"
+touch "$report"
+kc() { command kubectl --context "$ctx" "$@"; }
+say() { echo "$*" | tee -a "$report"; }
+check() { # name rc detail
+  if [[ "$2" == 0 ]]; then say "PASS $1: $3"; else say "FAIL $1: $3"; failed=$((failed + 1)); fi
+}
+failed=0
+pfs=()
+stop_pfs() {
+  local p
+  for p in ${pfs[@]+"${pfs[@]}"}; do pf_stop "$p"; done
+  pfs=()
+}
+# put_back undoes, best effort, what a step left broken: p2-1 sets
+# p21_saved (the Secret's certificate, saved) while cert-manager is stopped
+# and the Secret holds another certificate; dns-wrong sets zone_moved (the
+# challenge CNAME's target) while the records point off the edge. Both
+# steps end by calling it; the EXIT trap calls it when a step dies.
+p21_saved=""
+zone_moved=""
+put_back() {
+  if [[ -n "$p21_saved" ]]; then
+    printf '{"data":{"tls.crt":"%s"}}' "$(cat "$p21_saved")" > "$sd/putback.json"
+    kc -n "$ns" patch secret "$release-edge-tls" --type=merge --patch-file "$sd/putback.json" >/dev/null || true
+    kc -n cert-manager scale deploy cert-manager --replicas=1 >/dev/null || true
+    rm -f "$sd/putback.json"
+    p21_saved=""
+  fi
+  if [[ -n "$zone_moved" ]]; then
+    zone "$(svc_ip "$ns" "$cluster-gateway")" "$zone_moved" || true
+    zone_moved=""
+  fi
+}
+trap 'stop_pfs; put_back' EXIT
+# forward <var: local port> <n> <namespace> <target> <remote port>:
+# a port-forward this kit owns, on pf_port_base + n.
+forward() {
+  local _var="$1" _port=$((pf_port_base + $2)) _pid
+  pf_start _pid "$_port" --context "$ctx" -n "$3" port-forward "$4" "$_port:$5" || return 1
+  pfs+=("$_pid")
+  printf -v "$_var" '%s' "$_port"
+}
+# wait_for <seconds> <command...>: until the command succeeds.
+wait_for() {
+  local end=$((SECONDS + $1))
+  shift
+  until "$@"; do
+    ((SECONDS < end)) || return 1
+    sleep 5
+  done
+}
+svc_ip() { kc -n "$1" get svc "$2" -o jsonpath='{.spec.clusterIP}'; }
+worker_ns() { kc get pods -A -l app.kubernetes.io/component=worker -o jsonpath='{.items[0].metadata.namespace}'; }
+# not_after <pem file>: the certificate's expiry, in Unix seconds.
+not_after() {
+  local d
+  d="$(openssl x509 -in "$1" -noout -enddate)" || return 1
+  python3 -c 'import sys, calendar, time; print(calendar.timegm(time.strptime(sys.argv[1], "%b %d %H:%M:%S %Y %Z")))' "${d#notAfter=}"
+}
+secret_cert() { # namespace name file
+  kc -n "$1" get secret "$2" -o jsonpath='{.data.tls\.crt}' | base64 -d > "$3"
+}
+condition() { # type: "<status> <reason> <message>"
+  kc -n "$ns" get aerolcluster "$cluster" -o json | python3 -c '
+import json, sys
+for c in json.load(sys.stdin).get("status", {}).get("conditions", []):
+    if c["type"] == sys.argv[1]:
+        print(c["status"], c.get("reason", ""), c.get("message", ""))' "$1"
+}
+condition_is() { [[ "$(condition "$1")" == "$2 $3"* ]]; }
+
+# --- the zone ----------------------------------------------------------------
+# zone <address> <challenge CNAME target>: edge-dns's Corefile and zone, and
+# a restart so CoreDNS reads them now (a ConfigMap reaches a pod in up to a
+# minute, and the file plugin reloads only on a higher serial).
+zone() {
+  local d="$sd/dns" acme_ip
+  mkdir -p "$d"
+  acme_ip="$(svc_ip "$lab" acme-dns)"
+  printf '%s:1053 {\n    file /etc/coredns/db.%s\n    errors\n    log\n}\nauth.acme.lab:1053 {\n    forward . %s:53\n    errors\n}\n' \
+    "$domain" "$domain" "$acme_ip" > "$d/Corefile"
+  {
+    printf '$ORIGIN %s.\n' "$domain"
+    printf '@ 30 IN SOA ns.%s. admin.%s. %s 30 30 600 30\n' "$domain" "$domain" "$(date +%s)"
+    printf '@ 30 IN NS ns.%s.\n' "$domain"
+    printf 'ns 30 IN A %s\n' "$(svc_ip "$lab" edge-dns)"
+    printf '@ 30 IN A %s\n' "$1"
+    printf '* 30 IN A %s\n' "$1"
+    [[ -z "$2" ]] || printf '_acme-challenge 30 IN CNAME %s.\n' "$2"
+  } > "$d/db"
+  kc -n "$lab" create configmap edge-dns --from-file=Corefile="$d/Corefile" --from-file="db.$domain=$d/db" \
+    --dry-run=client -o yaml | kc apply -f - >/dev/null
+  if kc -n "$lab" get deploy edge-dns >/dev/null 2>&1; then
+    kc -n "$lab" rollout restart deploy/edge-dns >/dev/null
+    kc -n "$lab" rollout status deploy/edge-dns --timeout=2m >/dev/null
+  fi
+}
+# ask <type> <name>: what edge-dns answers, as dig +short prints it.
+ask() {
+  local p rc=0
+  forward p 1 "$lab" deploy/edge-dns 1053 || return 1
+  dig +tcp +short +time=3 -p "$p" @127.0.0.1 "$1" "$2" || rc=$?
+  stop_pfs
+  return $rc
+}
+# ok <command...>: rc is 0 when the command succeeds, else 1. set -e stops
+# the kit on a failed command, and a failed check must only be counted.
+ok() { if "$@"; then rc=0; else rc=1; fi; }
+
+# --- metrics -------------------------------------------------------------------
+# gateway_metrics <pod> <file>: the pod's /v1/metrics, read with the admin
+# token (cluster mode keeps it in Secret aerolvm-admin).
+gateway_metrics() {
+  local p auth="$sd/auth" rc=0
+  forward p 2 "$ns" "pod/$1" 21212 || return 1
+  ( umask 077; printf 'Authorization: Bearer %s\n' "$(kc -n "$ns" get secret aerolvm-admin -o jsonpath='{.data.token}' | base64 -d)" > "$auth" )
+  curl -sf --max-time 10 -H "@$auth" "http://127.0.0.1:$p/v1/metrics" > "$2" || rc=$?
+  stop_pfs
+  return $rc
+}
+metric() { # file name: the value, as an integer
+  awk -v n="$2" '$1 == n { printf "%d\n", $2 + 0; found = 1 } END { if (!found) exit 1 }' "$1"
+}
+# served_cert <pod> <file>: the certificate the pod's edge serves for the
+# domain, read through a port-forward to its port 443.
+served_cert() {
+  local p rc=0
+  forward p 3 "$ns" "pod/$1" 443 || return 1
+  # Python, not openssl s_client: the handshake needs a time limit. A
+  # wedged edge accepts the connection and never answers, and s_client
+  # then waits for ever.
+  python3 -I -c '
+import socket, ssl, sys
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=20) as raw:
+    with ctx.wrap_socket(raw, server_hostname=sys.argv[2]) as tls:
+        sys.stdout.write(ssl.DER_cert_to_PEM_cert(tls.getpeercert(binary_form=True)))
+' "$p" "$domain" > "$2" 2>/dev/null || rc=$?
+  stop_pfs
+  return $rc
+}
+operator_metrics() { # file
+  local p pod rc=0
+  pod="$(kc -n "$ns" get pods -l app.kubernetes.io/component=operator -o jsonpath='{.items[0].metadata.name}')"
+  forward p 4 "$ns" "pod/$pod" 8080 || return 1
+  curl -sf --max-time 10 "http://127.0.0.1:$p/metrics" > "$1" || rc=$?
+  stop_pfs
+  return $rc
+}
+gateways() { kc -n "$ns" get pods -l app.kubernetes.io/component=gateway --field-selector=status.phase=Running -o jsonpath='{.items[*].metadata.name}'; }
+# edge_matches <expiry> <tag>: every gateway serves a certificate with that
+# expiry and reports it in aerolvm_edge_cert_not_after_unix, with no name
+# missing. Writes what it read to evidence/<tag>-<pod>.*.
+edge_matches() {
+  local pod got served
+  for pod in $(gateways); do
+    gateway_metrics "$pod" "$sd/evidence/$2-$pod.metrics" || return 1
+    served_cert "$pod" "$sd/evidence/$2-$pod.served.pem" || return 1
+    got="$(metric "$sd/evidence/$2-$pod.metrics" aerolvm_edge_cert_not_after_unix)" || return 1
+    served="$(not_after "$sd/evidence/$2-$pod.served.pem")" || return 1
+    [[ "$got" == "$1" && "$served" == "$1" ]] || return 1
+    [[ "$(metric "$sd/evidence/$2-$pod.metrics" aerolvm_edge_cert_names_missing)" == 0 ]] || return 1
+  done
+}
+# alert_test <tag> <series line> <want>: promtool runs the chart's rules on
+# the series as scraped, held for 20 minutes; want 1 (the alert fires at
+# 16m, after its for: 15m) or 0 (it does not).
+alert_test() {
+  local f="$sd/evidence/$1.promtool.yaml" exp
+  [[ "${2##* }" == "$((1 - $3))" ]] || return 1
+  if [[ "$3" == 1 ]]; then exp=$'\n          - labels: "{}"\n            value: 1'; else exp=' []'; fi
+  printf 'rule_files:\n  - %s\nevaluation_interval: 1m\ntests:\n  - interval: 1m\n    input_series:\n      - series: %s\n        values: "%sx20"\n    promql_expr_test:\n      - expr: count(ALERTS{alertname="AerolVMEdgeDNSNotOnEdge",alertstate="firing"})\n        eval_time: 16m\n        exp_samples:%s\n' \
+    "$ROOT/charts/aerolvm/monitoring/rules.yaml" "'${2% *}'" "${2##* }" "$exp" > "$f"
+  "$PROMTOOL" test rules "$f" > "$sd/evidence/$1.promtool.txt" 2>&1
+}
+dns_ok_series() { grep '^aerolvm_edge_dns_ok{' "$1" | grep "aerolcluster=\"$cluster\"" | grep "aerolcluster_namespace=\"$ns\"" || true; }
+
+# verify <tag>: aerolvm k8s verify in a Job; its JSON in evidence/<tag>.json,
+# the edge rules' lines and a count of all rules in evidence/<tag>.edge.
+# The Job reads the admin token from its own namespace (verify-token), for
+# the probe sandbox.
+verify() {
+  local name out="$sd/evidence/$1"
+  name="verify-$1-$(date +%s)"
+  : > "$out.edge"
+  kc -n "$ns" get secret aerolvm-admin -o json | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+print(json.dumps({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "verify-token", "namespace": sys.argv[1]},
+                  "data": {"token": s["data"]["token"]}}))' "$lab" | kc apply -f - >/dev/null
+  sed -e "s|@NAME@|$name|" -e "s|@LAB_IMAGE@|$lab_image|" -e "s|@NS@|$ns|g" -e "s|@WORKER_NS@|$(worker_ns)|" \
+    -e "s|@CLUSTER@|$cluster|g" -e "s|@EDGE_DNS_IP@|$(svc_ip "$lab" edge-dns)|" "$L/verify.yaml" | kc apply -f - >/dev/null
+  wait_for 600 job_done "$name" || { say "verify $1: the Job did not finish"; return 0; }
+  kc -n "$lab" logs "job/$name" > "$out.log" 2>&1 || true
+  python3 -c '
+import json, sys
+# The pod log holds stderr too, and its lines ("aerolvm: ...") can land in
+# the middle of the JSON.
+lines = [l for l in open(sys.argv[1]).read().splitlines(keepends=True) if not l.startswith("aerolvm: ")]
+start = next(i for i, l in enumerate(lines) if l.startswith("{"))
+doc = json.JSONDecoder().raw_decode("".join(lines[start:]))[0]
+json.dump(doc, open(sys.argv[2], "w"), indent=2)
+count = {}
+for c in doc["checks"]:
+    count[c["result"]] = count.get(c["result"], 0) + 1
+    if "edge" in c["name"] or "_acme-challenge" in c["name"]:
+        print(c["result"].upper(), c["name"] + ":", c.get("detail", ""))
+others = [c["result"].upper() + " " + c["name"] for c in doc["checks"] if c["result"] != "pass" and "edge" not in c["name"]]
+print("verify ok=%s: %s; not passed, apart from the edge rules: %s" % (doc["ok"], ", ".join("%d %s" % (n, r) for r, n in sorted(count.items())),
+      "; ".join(others) or "none"))' "$out.log" "$out.json" > "$out.edge" || echo "verify $1: no JSON in its log" > "$out.edge"
+  sed 's/^/  /' "$out.edge" | tee -a "$report"
+}
+job_done() { [[ -n "$(kc -n "$lab" get job "$1" -o jsonpath='{.status.succeeded}{.status.failed}')" ]]; }
+edge_rule() { grep -q "^$2 the $3" "$sd/evidence/$1.edge"; } # tag RESULT rule-start
+
+lab_image_tag() { cat "$sd/image/acme-dns" "$sd/image/pebble" "$sd/image/aerolvm" "$sd/image/kubectl" | shasum -a 256 | cut -c1-12; }
+
+step_setup() {
+  local arch src p login
+  echo "== setup"
+  case "$(docker info --format '{{.Architecture}}')" in aarch64|arm64) arch=arm64 ;; *) arch=amd64 ;; esac
+  mkdir -p "$sd/image" "$sd/src"
+  # acme-dns and Pebble from their release commits; go build runs none of
+  # their code. Pebble vendors its modules.
+  for src in "acme-dns https://github.com/joohoi/acme-dns.git $acme_dns_commit" \
+    "pebble https://github.com/letsencrypt/pebble.git $pebble_commit"; do
+    set -- $src
+    if [[ "$(git -C "$sd/src/$1" rev-parse HEAD 2>/dev/null)" != "$3" ]]; then
+      mkdir -p "$sd/src/$1"
+      git -C "$sd/src/$1" init -q
+      git -C "$sd/src/$1" fetch -q --depth 1 "$2" "$3"
+      git -C "$sd/src/$1" -c advice.detachedHead=false checkout -q FETCH_HEAD
+    fi
+    [[ "$(git -C "$sd/src/$1" rev-parse HEAD)" == "$3" ]] || { say "FAIL setup: $1 is not at $3"; exit 1; }
+  done
+  (cd "$sd/src/acme-dns" && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -o "$sd/image/acme-dns" .)
+  (cd "$sd/src/pebble" && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -o "$sd/image/pebble" ./cmd/pebble)
+  (cd "$ROOT" && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -o "$sd/image/aerolvm" ./cmd/aerolvm)
+  docker cp "$kind_cluster-control-plane:/usr/bin/kubectl" "$sd/image/kubectl" >/dev/null
+  printf 'FROM scratch\nCOPY acme-dns pebble aerolvm kubectl /\nENV PATH=/\n' > "$sd/image/Dockerfile"
+  lab_image="aerolvm-edgelab:$(lab_image_tag)"
+  docker build -q -t "$lab_image" "$sd/image" >/dev/null
+  kind load docker-image "$lab_image" --name "$kind_cluster" >/dev/null
+
+  kc apply -f "$L/lab.yaml" >/dev/null
+  kc -n "$lab" wait --for=condition=Ready certificate/edgelab-ca certificate/pebble-tls --timeout=2m >/dev/null
+  # The zone before CoreDNS starts; its challenge record once acme-dns has
+  # given the account.
+  zone "$(svc_ip "$ns" "$cluster-gateway")" ""
+  sed -e "s|@LAB_IMAGE@|$lab_image|g" -e "s|@ACME_DNS_IP@|$(svc_ip "$lab" acme-dns)|" \
+    -e "s|@EDGE_DNS_IP@|$(svc_ip "$lab" edge-dns)|" \
+    -e "s|@COREDNS_IMAGE@|$(kc -n kube-system get deploy coredns -o jsonpath='{.spec.template.spec.containers[0].image}')|" \
+    "$L/apps.yaml" | kc apply -f - >/dev/null
+  kc -n "$lab" rollout status deploy/acme-dns deploy/pebble deploy/edge-dns --timeout=3m >/dev/null
+
+  # The login, as enrollment would hand it over: acme-dns's /register.
+  login="$sd/login.json"
+  if ! kc -n "$ns" get secret edge-acme-dns-login >/dev/null 2>&1; then
+    forward p 5 "$lab" svc/acme-dns 80
+    ( umask 077; curl -sf --max-time 10 -X POST "http://127.0.0.1:$p/register" > "$login" )
+    stop_pfs
+    python3 -c '
+import json, sys
+l = json.load(open(sys.argv[1]))
+print(json.dumps({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "edge-acme-dns-login", "namespace": sys.argv[2]},
+                  "stringData": {k: l[k] for k in ("username", "password", "subdomain", "fulldomain")}}))' "$login" "$ns" |
+      kc apply -f - >/dev/null
+  fi
+  fulldomain="$(kc -n "$ns" get secret edge-acme-dns-login -o jsonpath='{.data.fulldomain}' | base64 -d)"
+  zone "$(svc_ip "$ns" "$cluster-gateway")" "$fulldomain"
+  say "setup: _acme-challenge.$domain -> $(ask CNAME "_acme-challenge.$domain" | tr '\n' ' ')"
+
+  # cert-manager checks a DNS-01 record before it asks the CA to: through
+  # edge-dns only, as the domain's own DNS.
+  local edge_dns args
+  edge_dns="$(svc_ip "$lab" edge-dns)"
+  args="$(kc -n cert-manager get deploy cert-manager -o jsonpath='{.spec.template.spec.containers[0].args}')"
+  if [[ "$args" != *"--dns01-recursive-nameservers=$edge_dns:53"* ]]; then
+    kc -n cert-manager patch deploy cert-manager --type=json -p "[
+      {\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/args/-\",\"value\":\"--dns01-recursive-nameservers=$edge_dns:53\"},
+      {\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/args/-\",\"value\":\"--dns01-recursive-nameservers-only\"}]" >/dev/null
+    kc -n cert-manager rollout status deploy/cert-manager --timeout=3m >/dev/null
+  fi
+
+  # The chart again, with the edge's certificate from acme-dns.
+  {
+    printf 'edge:\n  certManager:\n    issuerRef:\n      name: ""\n'
+    printf '  acmeDNS:\n    host: http://acme-dns.%s.svc\n    loginSecret: edge-acme-dns-login\n    allowInsecureHTTP: true\n' "$lab"
+    printf '    server: https://pebble.%s.svc:14000/dir\n    caBundle: |\n' "$lab"
+    kc -n "$lab" get secret edgelab-ca -o jsonpath='{.data.ca\.crt}' | base64 -d | sed 's/^/      /'
+    printf '  dnsCheck:\n    nameservers: ["%s"]\n' "$edge_dns"
+    printf 'cluster:\n  gateways:\n    service:\n      type: LoadBalancer\n'
+  } > "$sd/values-edgelab.yaml"
+  "$HELM" --kube-context "$ctx" upgrade "$release" "$ROOT/charts/aerolvm" -n "$ns" --reuse-values \
+    -f "$sd/values-edgelab.yaml" --wait=false >/dev/null
+  wait_for 180 gateway_is_lb || { say "FAIL setup: the operator did not make $cluster-gateway a LoadBalancer"; exit 1; }
+  # kind has no load balancer: the Service's own address stands in for it.
+  local gw_ip
+  gw_ip="$(svc_ip "$ns" "$cluster-gateway")"
+  kc -n "$ns" patch svc "$cluster-gateway" --subresource=status --type=merge \
+    -p "{\"status\":{\"loadBalancer\":{\"ingress\":[{\"ip\":\"$gw_ip\"}]}}}" >/dev/null
+  [[ "$(ask A "$domain")" == "$gw_ip" ]] || zone "$gw_ip" "$fulldomain"
+  say "setup: $domain and *.$domain -> $(ask A "$domain"), the load balancer $gw_ip"
+  echo "$lab_image" > "$sd/lab-image"
+}
+gateway_is_lb() { [[ "$(kc -n "$ns" get svc "$cluster-gateway" -o jsonpath='{.spec.type}')" == LoadBalancer ]]; }
+
+issued_by_pebble() {
+  secret_cert "$ns" "$release-edge-tls" "$sd/evidence/secret.pem" &&
+    openssl x509 -in "$sd/evidence/secret.pem" -noout -issuer | grep -q Pebble
+}
+account_holds_login() { # file
+  python3 -c '
+import json, sys
+a = json.load(open(sys.argv[1]))[sys.argv[2]]
+assert a["fulldomain"] == sys.argv[3], a["fulldomain"]
+assert all(a[k] for k in ("username", "password", "subdomain"))' "$1" "$domain" "$fulldomain_now" 2>/dev/null
+}
+verify_ok() {
+  edge_rule verify-ok PASS "edge domain" && edge_rule verify-ok PASS "edge certificate" &&
+    grep -q "$domain:443 serves it" "$sd/evidence/verify-ok.edge" && edge_rule verify-ok PASS "_acme-challenge" &&
+    grep -q "^verify ok=True" "$sd/evidence/verify-ok.edge"
+}
+
+step_run() {
+  local expiry f series rc
+  lab_image="$(cat "$sd/lab-image")"
+  echo "== run"
+  # account
+  f="$sd/evidence/account.json"
+  ok wait_for 120 account_written "$f"
+  [[ "$rc" == 0 ]] && ok account_holds_login "$f"
+  check account "$rc" "Secret $cluster-edge-acme-dns holds the login for $domain; EdgeACMEDNS: $(condition EdgeACMEDNS)"
+  rm -f "$f"
+
+  # issued
+  ok wait_for 300 issued_by_pebble
+  check issued "$rc" "$(openssl x509 -in "$sd/evidence/secret.pem" -noout -issuer -enddate | tr '\n' ' ')$(openssl x509 -in "$sd/evidence/secret.pem" -noout -text | grep -o 'DNS:[^,]*' | tr '\n' ' ')"
+  expiry="$(not_after "$sd/evidence/secret.pem")"
+
+  # served: the mounted Secret reaches the pods in about a minute, and each
+  # watch looks once a minute.
+  ok wait_for 240 edge_matches "$expiry" served
+  check served "$rc" "every gateway ($(gateways)) serves the Pebble certificate, and its aerolvm_edge_cert_not_after_unix is $expiry, that certificate's notAfter, with aerolvm_edge_cert_names_missing 0"
+
+  # dns-ok
+  ok wait_for 180 condition_is EdgeDNS True OnEdge
+  check dns-ok-condition "$rc" "EdgeDNS: $(condition EdgeDNS)"
+  operator_metrics "$sd/evidence/dns-ok.metrics" || true
+  series="$(dns_ok_series "$sd/evidence/dns-ok.metrics")"
+  ok alert_test dns-ok "$series" 0
+  check dns-ok-alert "$rc" "$series; AerolVMEdgeDNSNotOnEdge does not fire on it (promtool)"
+
+  # verify-ok
+  verify verify-ok
+  ok verify_ok
+  check verify-ok "$rc" "verify passes, every rule (a docker probe sandbox too), and says the edge serves the Secret's certificate"
+
+  # p2-1
+  step_p21 "$expiry"
+
+  # dns-wrong
+  zone_moved="$fulldomain_now"
+  zone "$wrong_ip" "$fulldomain_now"
+  ok wait_for 240 condition_is EdgeDNS False WrongAddress
+  check dns-wrong-condition "$rc" "EdgeDNS: $(condition EdgeDNS)"
+  operator_metrics "$sd/evidence/dns-wrong.metrics" || true
+  series="$(dns_ok_series "$sd/evidence/dns-wrong.metrics")"
+  ok alert_test dns-wrong "$series" 1
+  check dns-wrong-alert "$rc" "$series; AerolVMEdgeDNSNotOnEdge fires on it after 15 minutes (promtool)"
+  verify verify-dns-wrong
+  ok edge_rule verify-dns-wrong FAIL "edge domain"
+  check verify-dns-wrong "$rc" "verify fails the DNS rule"
+  put_back
+  ok wait_for 240 condition_is EdgeDNS True OnEdge
+  check dns-back "$rc" "records put back; EdgeDNS: $(condition EdgeDNS)"
+  say "== $failed failed"
+  [[ "$failed" == 0 ]]
+}
+account_written() {
+  fulldomain_now="$(kc -n "$ns" get secret edge-acme-dns-login -o jsonpath='{.data.fulldomain}' | base64 -d)"
+  kc -n "$ns" get secret "$cluster-edge-acme-dns" -o jsonpath='{.data.acmedns\.json}' 2>/dev/null | base64 -d > "$1" && [[ -s "$1" ]]
+}
+
+# step_p21 <expiry of the certificate served>: a certificate whose key is
+# not the Secret's. cert-manager is stopped so it does not mend the Secret
+# first.
+step_p21() {
+  local saved="$sd/p21" pod before="" after="" bad=0 rc
+  mkdir -p "$saved"
+  ( umask 077; kc -n "$ns" get secret "$release-edge-tls" -o jsonpath='{.data.tls\.crt}' > "$saved/tls.crt.b64" )
+  for pod in $(gateways); do
+    gateway_metrics "$pod" "$sd/evidence/p21-before-$pod.metrics" || true
+    before="$before $pod=$(metric "$sd/evidence/p21-before-$pod.metrics" aerolvm_edge_cert_reload_failures_total || echo 0)"
+  done
+  p21_saved="$saved/tls.crt.b64"
+  kc -n cert-manager scale deploy cert-manager --replicas=0 >/dev/null
+  kc -n cert-manager wait --for=delete pod -l app.kubernetes.io/component=controller --timeout=2m >/dev/null 2>&1 || true
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout "$saved/other.key" -out "$saved/other.crt" -days 30 \
+    -subj "/CN=$domain" -addext "subjectAltName=DNS:$domain,DNS:*.$domain" 2>/dev/null
+  printf '{"data":{"tls.crt":"%s"}}' "$(base64 < "$saved/other.crt" | tr -d '\n')" > "$saved/patch.json"
+  kc -n "$ns" patch secret "$release-edge-tls" --type=merge --patch-file "$saved/patch.json" >/dev/null
+  wait_for 300 reload_failed_everywhere "$before" || bad=1
+  edge_matches "$1" p21-after || bad=1
+  for pod in $(gateways); do
+    after="$after $pod=$(metric "$sd/evidence/p21-after-$pod.metrics" aerolvm_edge_cert_reload_failures_total || echo '?')"
+    # The line the runbook (AerolVMEdgeCertReloadFailing) greps for.
+    kc -n "$ns" logs "$pod" -c agent --since=10m 2>/dev/null | grep "did not reload" | tail -n 1 > "$sd/evidence/p21-$pod.log" || true
+  done
+  check p2-1-metric "$bad" "the Secret's new certificate (its key is not the Secret's; notAfter $(not_after "$saved/other.crt")) is refused: reload failures$before ->$after; every gateway serves the Pebble one, and its metric stays $1"
+  say "  $(cut -c1-330 "$sd/evidence/p21-$pod.log")"
+  verify verify-p21
+  ok grep -q "^FAIL the edge certificate.*serves another certificate" "$sd/evidence/verify-p21.edge"
+  check p2-1-verify "$rc" "verify fails: the edge serves another certificate than the Secret's"
+  put_back
+  kc -n cert-manager rollout status deploy/cert-manager --timeout=3m >/dev/null
+  rm -f "$saved/other.key" "$saved/patch.json"
+}
+# reload_failed_everywhere "<pod>=<count> ...": each gateway's reload
+# failures rose above the count before.
+reload_failed_everywhere() {
+  local kv pod n now
+  for kv in $1; do
+    pod="${kv%%=*}" n="${kv#*=}"
+    gateway_metrics "$pod" "$sd/evidence/p21-after-$pod.metrics" || return 1
+    now="$(metric "$sd/evidence/p21-after-$pod.metrics" aerolvm_edge_cert_reload_failures_total)" || return 1
+    ((now > n)) || return 1
+  done
+}
+
+step_teardown() {
+  echo "== teardown"
+  kc -n cert-manager get deploy cert-manager >/dev/null 2>&1 && kc -n cert-manager scale deploy cert-manager --replicas=1 >/dev/null
+  kc delete clusterrolebinding edgelab-verify --ignore-not-found >/dev/null
+  kc delete namespace "$lab" --ignore-not-found --wait=false >/dev/null
+  echo "edgelab.sh: the lab is gone; the kind cluster goes with AEROL_KIND_CLUSTER=$kind_cluster scripts/k8s-dev.sh down"
+}
+
+# Sourced with no step (the safety tests): the functions and the trap only.
+if [[ $# -eq 0 ]]; then
+  (return 0 2>/dev/null) && return 0
+  echo "usage: edgelab.sh <state-dir> setup|run|teardown ..." >&2
+  exit 2
+fi
+say "== $(date -u +%Y-%m-%dT%H:%M:%SZ) edgelab.sh $* (aerolvm at $(git -C "$ROOT" rev-parse HEAD))"
+for s in "$@"; do
+  case "$s" in
+    setup) step_setup ;;
+    run) step_run ;;
+    teardown) step_teardown ;;
+    *) echo "edgelab.sh: unknown step $s (setup, run, teardown)" >&2; exit 2 ;;
+  esac
+done

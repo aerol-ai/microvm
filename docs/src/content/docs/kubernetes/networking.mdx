@@ -38,6 +38,8 @@ The certificate covers the domain and its wildcard (`sandboxes.example.com` and 
 
 Or bring your own certificate: put it in a `kubernetes.io/tls` Secret and set `edge.existingTLSSecret` instead of an issuer.
 
+[DNS and certificates](/kubernetes/dns-and-certificates/) has every choice: ExternalDNS or Aerol writing the records, a certificate through acme-dns with no DNS token, and how AerolVM checks both.
+
 ### Step 2: Turn on the edge
 
 ```yaml title="values.yaml"
@@ -70,7 +72,7 @@ cluster:
 
 ### Step 3: Point DNS at it
 
-Read the load balancer's address, then make two DNS records for it: the domain and its wildcard.
+Read the load balancer's address, then make two DNS records for it: the domain and its wildcard. (Or let [ExternalDNS write them](/kubernetes/dns-and-certificates/#externaldns-writes-them).)
 
 ```bash title="Your machine"
 kubectl -n aerolvm get svc aerolvm-edge                    # single mode

@@ -414,6 +414,104 @@ groups:
           description: "Sandbox connections to {{ $labels.key }} addresses were refused at more than three times the usual rate. Each was blocked. A sandbox scanning the cluster's network looks like this, so find which sandboxes they were."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmsandboxegresstoclusterranges"
 
+  # The edge's DNS names and certificate (ER15). The chart renders this
+  # group only with edge.enabled. The certificate alerts are per cluster
+  # (one per AerolCluster, or per release in single mode), not per pod:
+  # every server and worker pod reads what its own edge serves, and one bad
+  # Secret would otherwise page once per pod (review of #1940, P3-5).
+  # setup/prometheus/sandboxd-alerts.yml has the per-instance versions
+  # (SandboxdEdgeCert*) for installs without Kubernetes.
+  - name: aerolvm.kubernetes.edge
+    rules:
+      # The operator checks once a minute that <domain> and *.<domain>
+      # point at the gateways' load balancer: 0 is a missing record, an old
+      # address or a proxy in front. The series is absent while it cannot
+      # tell (no load balancer address yet, a DNS timeout, a resolver that
+      # cannot see the load balancer's own name, or behind the bank's own
+      # Gateway). A failed check is tried again every 15 seconds, so the
+      # alert clears as soon as the resolver the operator asks forgets a
+      # cached "no such name" (the zone's negative-cache time, often 5 to
+      # 60 minutes). 15 minutes leaves time for a new record to reach it.
+      - alert: AerolVMEdgeDNSNotOnEdge
+        expr: aerolvm_edge_dns_ok == 0
+        for: 15m
+        labels:
+          severity: warning
+          component: edge
+        annotations:
+          summary: "{{ $labels.aerolcluster }}'s domain does not point at its edge"
+          description: "The domain of AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }}, or its wildcard, has no record or points somewhere other than the gateways' load balancer, as the operator's DNS resolver sees it. The API and sandbox links fail, or go through a proxy that breaks SSH and TCP ports. The cluster's EdgeDNS condition says what it saw and what it expected."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgednsnotonedge"
+      # The soonest expiry any pod of the cluster serves. cert-manager
+      # renews a 90-day certificate with 30 days left, so 14 days left
+      # means renewals have failed for two weeks. It keeps firing once the
+      # certificate has expired: that is when it matters most. 0 is "not
+      # read yet".
+      - alert: AerolVMEdgeCertExpiring
+        expr: min by (namespace, aerolvm_cluster) (aerolvm_edge_cert_not_after_unix > 0) - time() < 1209600
+        for: 10m
+        labels:
+          severity: warning
+          component: edge
+        annotations:
+          summary: "{{ $labels.aerolvm_cluster }}'s edge certificate expires within 14 days"
+          description: "A pod of {{ $labels.namespace }}/{{ $labels.aerolvm_cluster }} serves an edge certificate that expires in {{ $value | humanizeDuration }} (a negative time has expired). Once it expires, the API host and every sandbox link fail TLS. A cert-manager certificate should have renewed by now: read its events and the issuer's. A certificate you brought (edge.existingTLSSecret) is yours to renew."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertexpiring"
+      # sandboxd tries a refused reload again once a minute, so 10 refusals
+      # in 15 minutes on one pod is a certificate Caddy will not take, not
+      # a busy moment. The edge still serves the one before.
+      - alert: AerolVMEdgeCertReloadFailing
+        expr: max by (namespace, aerolvm_cluster) (increase(aerolvm_edge_cert_reload_failures_total[15m])) >= 10
+        for: 0m
+        labels:
+          severity: warning
+          component: edge
+        annotations:
+          summary: "{{ $labels.aerolvm_cluster }}'s edge does not take the new certificate"
+          description: "In {{ $labels.namespace }}/{{ $labels.aerolvm_cluster }}, Caddy refused the changed edge certificate {{ $value | humanize }} times in 15 minutes on at least one pod, so the edge still serves the one before. Most often the Secret's tls.key does not match its tls.crt. The pod's sandboxd log has Caddy's reason."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertreloadfailing"
+      - alert: AerolVMEdgeCertWrongNames
+        expr: max by (namespace, aerolvm_cluster) (aerolvm_edge_cert_names_missing) > 0
+        for: 10m
+        labels:
+          severity: warning
+          component: edge
+        annotations:
+          summary: "{{ $labels.aerolvm_cluster }}'s edge certificate does not name its domain"
+          description: "A pod of {{ $labels.namespace }}/{{ $labels.aerolvm_cluster }} serves an edge certificate that lacks {{ $value }} of the two names it needs: the domain and *.<domain>. Clients fail TLS on the names it lacks."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertwrongnames"
+      # The handshake a pod's sandboxd makes with its own edge each minute
+      # has failed for 10 minutes: that edge serves no TLS. The other edge
+      # metrics read 0, "not known", meanwhile, so this is the alert that
+      # fires. One per pod: the pod is what to restart. Seen in a lab:
+      # Caddy wedged by a certificate it refused about an hour before (an
+      # upstream lock bug), every handshake hanging, on every gateway at
+      # once. The series is absent where sandboxd makes no handshake.
+      - alert: AerolVMEdgeTLSDown
+        expr: min by (namespace, aerolvm_cluster, pod) (aerolvm_edge_tls_ok) == 0
+        for: 10m
+        labels:
+          severity: critical
+          component: edge
+        annotations:
+          summary: "{{ $labels.pod }}'s edge serves no TLS"
+          description: "In {{ $labels.namespace }}/{{ $labels.aerolvm_cluster }}, the TLS handshake pod {{ $labels.pod }} makes with its own edge has failed for 10 minutes, so the API host and sandbox links fail through that pod. If the edge refused a certificate about an hour before (AerolVMEdgeCertReloadFailing), Caddy is wedged: correct the Secret, then restart the edge. A gateway pod can be deleted. A worker, or the pod without gateways, holds sandboxes that deleting it would end: restart only its edge, then its sandboxd, as the runbook shows."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgetlsdown"
+      # A pod's edge answers every handshake when it is well (it is in the
+      # same pod), so 3 failures out of 15 in 15 minutes is not noise. It
+      # also fires first when an edge stops answering, before
+      # AerolVMEdgeTLSDown.
+      - alert: AerolVMEdgeCertReadFailing
+        expr: max by (namespace, aerolvm_cluster) (increase(aerolvm_edge_cert_read_failures_total[15m])) >= 3
+        for: 0m
+        labels:
+          severity: warning
+          component: edge
+        annotations:
+          summary: "TLS handshakes with {{ $labels.aerolvm_cluster }}'s edge fail"
+          description: "In {{ $labels.namespace }}/{{ $labels.aerolvm_cluster }}, {{ $value | humanize }} of a pod's once-a-minute TLS handshakes with its own edge failed in 15 minutes. Clients get the same failures. The pod's sandboxd log says why (\"cannot read the certificate the edge serves\")."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertreadfailing"
+
   # The root helper (privilege mode split, plans/security-gaps-m1-m4.md M1).
   # These alerts are copies of setup/prometheus/sandboxd-alerts.yml, name
   # and runbook link included, not Kubernetes versions: the docs and the
