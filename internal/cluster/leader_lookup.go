@@ -157,28 +157,9 @@ func (c *Cluster) leaderPlacementRead(ctx context.Context, path string) (lookup 
 	}
 	ctx, cancel := context.WithTimeout(ctx, controlPlaneRequestTimeout)
 	defer cancel()
-	leader := c.Leader()
-	if leader == "" {
-		return PlacementLookupResponse{}, false, ErrNotLeader
-	}
-	if c.currentInternalClient() == nil || c.gossip == nil {
-		return PlacementLookupResponse{}, false, ErrPeerInternalURLRequired
-	}
-	peerInternal := c.gossip.peerInternalURL(leader)
-	if peerInternal == "" {
-		return PlacementLookupResponse{}, false, ErrPeerInternalURLRequired
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(peerInternal, "/")+path, nil)
+	resp, err := c.leaderGet(ctx, path, "leader placement read")
 	if err != nil {
-		return PlacementLookupResponse{}, false, fmt.Errorf("cluster: build leader placement read: %w", err)
-	}
-	SetPeerNodeIDHeader(req, c.nodeID)
-	if c.patToken != "" {
-		setPeerPAT(req, c.patToken)
-	}
-	resp, err := DoPeer(c.ClientForPeer(leader), req)
-	if err != nil {
-		return PlacementLookupResponse{}, false, fmt.Errorf("cluster: leader placement read: %w", err)
+		return PlacementLookupResponse{}, false, err
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
@@ -195,4 +176,36 @@ func (c *Cluster) leaderPlacementRead(ctx context.Context, path string) (lookup 
 		return PlacementLookupResponse{}, false, fmt.Errorf("cluster: decode leader placement read: %w", err)
 	}
 	return lookup, true, nil
+}
+
+// leaderGet sends one GET (path) to the raft leader over the node-pinned
+// mTLS channel, as this node, and returns the leader's answer for the
+// caller to read and close. No leader known is ErrNotLeader; no address
+// for it, or no internal client, is ErrPeerInternalURLRequired. what names
+// the read in errors.
+func (c *Cluster) leaderGet(ctx context.Context, path, what string) (*http.Response, error) {
+	leader := c.Leader()
+	if leader == "" {
+		return nil, ErrNotLeader
+	}
+	if c.currentInternalClient() == nil || c.gossip == nil {
+		return nil, ErrPeerInternalURLRequired
+	}
+	peerInternal := c.gossip.peerInternalURL(leader)
+	if peerInternal == "" {
+		return nil, ErrPeerInternalURLRequired
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(peerInternal, "/")+path, nil)
+	if err != nil {
+		return nil, fmt.Errorf("cluster: build %s: %w", what, err)
+	}
+	SetPeerNodeIDHeader(req, c.nodeID)
+	if c.patToken != "" {
+		setPeerPAT(req, c.patToken)
+	}
+	resp, err := DoPeer(c.ClientForPeer(leader), req)
+	if err != nil {
+		return nil, fmt.Errorf("cluster: %s: %w", what, err)
+	}
+	return resp, nil
 }
