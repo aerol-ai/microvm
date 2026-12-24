@@ -2446,8 +2446,8 @@ func (s *Service) validateCreateMounts(ctx context.Context, mounts []models.Moun
 	// A rebuild on a node that never had the sandbox has no host powers;
 	// its mounts are the owner's platform volumes, rebuilt from this node's
 	// configuration (rebuildSpecWithoutHostPowers), and nothing else.
-	if !hostCapable(ctx) && len(mounts) > 0 && !isRebuiltSpec(ctx) {
-		return models.ErrMountOperatorOnly
+	if err := refuseRawMounts(ctx, mounts); err != nil {
+		return err
 	}
 	for i := range mounts {
 		if err := mounts[i].Validate(s.cfg.ToolboxMountPath); err != nil {
@@ -2485,6 +2485,29 @@ func (s *Service) validateCreateMounts(ctx context.Context, mounts []models.Moun
 		return s.mounts.Available()
 	}
 	return nil
+}
+
+// refuseRawMounts is the raw-mount host power: a caller that is not
+// host-capable may name no raw mount (validateCreateMounts says why). A
+// rebuild's mounts are its owner's platform volumes, rebuilt here.
+func refuseRawMounts(ctx context.Context, mounts []models.MountSpec) error {
+	if !hostCapable(ctx) && len(mounts) > 0 && !isRebuiltSpec(ctx) {
+		return models.ErrMountOperatorOnly
+	}
+	return nil
+}
+
+// CheckCreateHostPowers is the cluster router's check of a create's host
+// powers, against the caller it authenticated, before it reserves and
+// forwards. It covers raw mounts, the one host-capable create input no
+// check at intake covered: the server that takes a create proves its custom
+// domains (BindCreateCustomDomains), and intake refuses file:// bundle refs
+// (ValidateClusterIsolateBundleRef) and images read off the host
+// (requireRegistryImage). The node that runs the create asks again
+// (validateCreateMounts), so the answer never rests on one node's view of
+// the caller.
+func CheckCreateHostPowers(ctx context.Context, req models.CreateSandboxRequest) error {
+	return refuseRawMounts(ctx, req.Mounts)
 }
 
 func validateUniqueMountTargets(mounts []models.MountSpec) error {

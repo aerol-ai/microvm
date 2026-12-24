@@ -174,6 +174,7 @@ func TestIdentityCreateGoesToServer(t *testing.T) {
 		r := httptest.NewRequest(http.MethodPost, PathPrefix+"/sandboxes", nil)
 		if target != "" {
 			r.Header.Set(clustercreate.HeaderTarget, target)
+			r.Header.Set(cluster.HeaderForwarded, "1")
 		}
 		return r
 	}

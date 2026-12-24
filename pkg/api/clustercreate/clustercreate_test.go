@@ -581,6 +581,7 @@ func TestPrepare_ForwardedHeaderValidation(t *testing.T) {
 	t.Run("wrong_target_rejected", func(t *testing.T) {
 		r := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil)
 		r.Header.Set(HeaderTarget, "node-b")
+		r.Header.Set(cluster.HeaderForwarded, "1")
 		w := httptest.NewRecorder()
 		var status int
 		_, ok := Prepare(w, r, svc, baseReq, func(_ http.ResponseWriter, code int, _, _ string) {
@@ -597,6 +598,7 @@ func TestPrepare_ForwardedHeaderValidation(t *testing.T) {
 	t.Run("forwarded_missing_id_rejected", func(t *testing.T) {
 		r := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil)
 		r.Header.Set(HeaderTarget, "node-a")
+		r.Header.Set(cluster.HeaderForwarded, "1")
 		w := httptest.NewRecorder()
 		var status int
 		_, ok := Prepare(w, r, svc, baseReq, func(_ http.ResponseWriter, code int, _, _ string) {
@@ -613,6 +615,7 @@ func TestPrepare_ForwardedHeaderValidation(t *testing.T) {
 	t.Run("forwarded_self_with_id_accepted", func(t *testing.T) {
 		r := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil)
 		r.Header.Set(HeaderTarget, "node-a")
+		r.Header.Set(cluster.HeaderForwarded, "1")
 		r.Header.Set(HeaderID, "sb-fixed")
 		w := httptest.NewRecorder()
 		decision, ok := Prepare(w, r, svc, baseReq, nil, PrepareOptions{})
@@ -805,6 +808,7 @@ func TestPrepareLocalImageCoverageBranches(t *testing.T) {
 		svc := testServiceWithCluster(stub)
 		r := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil)
 		r.Header.Set(HeaderTarget, "worker-b")
+		r.Header.Set(cluster.HeaderForwarded, "1")
 		decision, ok := Prepare(httptest.NewRecorder(), r, svc, models.CreateSandboxRequest{
 			Image: docker.BuiltImageNamespace + "/abc:latest",
 		}, nil, PrepareOptions{})
