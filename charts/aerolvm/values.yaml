@@ -705,6 +705,14 @@ edge:
     limits: { cpu: 250m, memory: 256Mi }
   service:
     type: LoadBalancer
+  # Raw TCP ports (expose_port protocol=tcp). The edge serves each one on a
+  # host port of the pod, which no Service publishes, so the tcp://<domain>
+  # address it answers reaches nothing from outside the cluster. Off (the
+  # default): such an expose fails with a 501, tcp_expose_unavailable. On:
+  # clients inside the cluster can use the pod's address and the host_port
+  # (single mode lets every pod in; cluster mode only this install's pods
+  # and networkPolicy.extraIngressFrom). Needs edge.enabled.
+  exposeTCP: false
 
 # Prometheus monitoring (plans/kubernetes-v2-architecture.md P6, P9): a
 # ServiceMonitor per kind of pod, a PrometheusRule with the alerts in

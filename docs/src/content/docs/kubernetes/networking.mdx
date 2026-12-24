@@ -29,7 +29,9 @@ The edge is AerolVM's build of Caddy, in a container named `edge`. Where it runs
 
 The edge serves HTTPS only. There is no port 80 and no redirect from `http://`, so clients use `https://` addresses.
 
-Raw TCP ports are off on Kubernetes. A [TCP port](/tcp-ports/) gets an address on a port from a pool of about 1,000, and the Service above lets in none of them. So the chart sets `SB_EXPOSE_TCP=false`, and exposing a port with `protocol: "tcp"` fails with a 501 error, code `tcp_expose_unavailable`. Before, it returned a `tcp://` address that reached nothing. Use `protocol: "tls"` instead: TLS ports go through port 443, so they work here.
+Raw TCP ports are off on Kubernetes by default. A [TCP port](/tcp-ports/) gets an address on a port from a pool of about 1,000, and the Service above lets in none of them. So the chart sets `SB_EXPOSE_TCP=false`, and exposing a port with `protocol: "tcp"` fails with a 501 error, code `tcp_expose_unavailable`. Before, it returned a `tcp://` address that reached nothing. Use `protocol: "tls"` instead: TLS ports go through port 443, so they work here.
+
+If your clients run inside the cluster, you can turn TCP ports on with `edge.exposeTCP: true` (it needs the edge). A client then connects to the worker pod's address on the port's `host_port`. In single mode any pod can do that. In cluster mode only this install's own pods and the callers in `networkPolicy.extraIngressFrom` can. The `tcp://` address in the answer still names your domain, so it works from outside only if you publish the port pool yourself.
 
 ### Step 1: Get a certificate
 

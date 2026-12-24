@@ -22,7 +22,7 @@ These addresses only work on a server install. TCP ports work with or without a 
 </Aside>
 
 <Aside type="note" title="On Kubernetes, use TLS ports">
-The Helm chart turns TCP ports off. Its Service lets in port 443 (and 2220 for SSH) only, so a `tcp://` address would reach nothing. `exposePort` with `"tcp"` fails with a 501 error, code `tcp_expose_unavailable`, and changes nothing. TLS ports go through port 443, so they work on Kubernetes. Web ports work too.
+The Helm chart turns TCP ports off by default. Its Service lets in port 443 (and 2220 for SSH) only, so a `tcp://` address would reach nothing. `exposePort` with `"tcp"` fails with a 501 error, code `tcp_expose_unavailable`, and changes nothing. TLS ports go through port 443, so they work on Kubernetes. Web ports work too. For clients inside the cluster, see [Kubernetes networking](/kubernetes/networking/) to turn TCP ports on.
 </Aside>
 
 ## Connect to a database with a TCP port

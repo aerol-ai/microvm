@@ -697,9 +697,10 @@ containers:
       # The egress container's user, by number (C6).
       - { name: SB_EGRESS_GATEWAY_USER, value: "65532" }
       # No Service publishes the host-port range (the gateways publish 443
-      # and SSH), so a protocol=tcp expose would answer with a URL that
-      # reaches nothing: refuse it. http and tls go through 443.
-      - { name: SB_EXPOSE_TCP, value: "false" }
+      # and SSH), so a protocol=tcp expose answers with a URL that reaches
+      # nothing from outside: refuse it, unless edge.exposeTCP opens it for
+      # clients inside the cluster. http and tls go through 443.
+      - { name: SB_EXPOSE_TCP, value: {{ ternary "true" "false" (and $root.Values.edge.enabled $root.Values.edge.exposeTCP) | quote }} }
       {{- with $root.Values.worker.defaultRuntime }}
       - { name: SB_CONTAINER_RUNTIME, value: {{ . | quote }} }
       {{- end }}
