@@ -745,6 +745,11 @@ monitoring:
   # Cluster mode: required. Naming <cluster.name>-admin, the operator's
   # admin token, works too, but gives Prometheus a token that can do
   # everything.
+  # A remote cell (cluster.orchestrator.remote): required, and only an
+  # API token. Make it on the orchestrator (aerolvm login <its API>
+  # first), and turn on identity.enabled here: the gateways and workers
+  # refuse the admin token from the network, and there is no -admin
+  # Secret.
   scrapeToken:
     existingSecret: ""
     key: token

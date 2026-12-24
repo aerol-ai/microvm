@@ -1297,3 +1297,96 @@ groups:
           summary: "TLS handshakes with the edge fail"
           description: "{{ $labels.instance }}: {{ $value | humanize }} of sandboxd's once-a-minute TLS handshakes with its own edge failed in 15 minutes. Clients get the same failures. sandboxd's log says why (\"cannot read the certificate the edge serves\")."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertreadfailing"
+
+  # BYOC remote mode (plans/managed-sandbox-plane.md Phase 4 d): the
+  # customer's gateways and workers refuse the orchestrator cell's calls to
+  # sandbox data, and send user calls only to their own workers. These
+  # counters move only with SB_CLUSTER_ORCHESTRATOR=remote (and the D5 one
+  # only on a server with SB_CLUSTER_SERVE_SANDBOX_ROUTES=false). A refusal
+  # series is born at 1, where increase() sees no rise, so the page-at-once
+  # rules also fire on a series that did not exist 5 minutes ago.
+  - name: sandboxd.byoc-wall
+    interval: 30s
+    rules:
+      - alert: SandboxdOrchestratorCallRefused
+        expr: |
+          sum by (instance, key2) (increase(aerolvm_cluster_orchestrator_calls_refused_total{key="orchestrator"}[5m])) > 0
+          or
+          count by (instance, key2) (aerolvm_cluster_orchestrator_calls_refused_total{key="orchestrator"} unless aerolvm_cluster_orchestrator_calls_refused_total{key="orchestrator"} offset 5m)
+        for: 0m
+        labels:
+          severity: critical
+          component: byoc-wall
+        annotations:
+          summary: "an orchestrator node called a route the data-route wall refuses"
+          description: "{{ $labels.instance }} refused a call on {{ $labels.key2 }} from an orchestrator node in the last 5 minutes. The cell may call a customer node only on the allow-listed commands; nothing reached the route. Find which cell node and why before anything else."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#orchestrator-call-refused-sandboxdorchestratorcallrefused"
+      - alert: SandboxdPeerCertificateWithoutRole
+        expr: |
+          sum by (instance, key2) (increase(aerolvm_cluster_orchestrator_calls_refused_total{key="no_role"}[5m])) > 0
+          or
+          count by (instance, key2) (aerolvm_cluster_orchestrator_calls_refused_total{key="no_role"} unless aerolvm_cluster_orchestrator_calls_refused_total{key="no_role"} offset 5m)
+        for: 0m
+        labels:
+          severity: warning
+          component: byoc-wall
+        annotations:
+          summary: "a peer whose certificate names no node role was walled"
+          description: "{{ $labels.instance }} refused a peer call on {{ $labels.key2 }}: the certificate names no node role. It is most often one of your own nodes with a certificate from an external CA that left out the aerolvm-role URI; its calls to this node fail until it has one."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#peer-certificate-without-role-sandboxdpeercertificatewithoutrole"
+      - alert: SandboxdRemoteForwardRefused
+        expr: |
+          sum by (instance, key) (increase(aerolvm_cluster_remote_forward_refusals_total{key=~"role|address"}[5m])) > 0
+          or
+          count by (instance, key) (aerolvm_cluster_remote_forward_refusals_total{key=~"role|address"} unless aerolvm_cluster_remote_forward_refusals_total{key=~"role|address"} offset 5m)
+        for: 0m
+        labels:
+          severity: critical
+          component: byoc-wall
+        annotations:
+          summary: "the orchestrator pointed a user's call at a node that is not one of this network's workers"
+          description: "{{ $labels.instance }} would not send a user's call or create where the orchestrator pointed ({{ $labels.key }}): a node that is not a worker, or an address that is not the worker's own. Nothing was sent; the caller got a 502. An honest cell never does this."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#remote-forward-refused-sandboxdremoteforwardrefused"
+      - alert: SandboxdRemoteForwardToCell
+        expr: |
+          sum by (instance, key) (increase(aerolvm_cluster_remote_forward_refusals_total{key="cell_target"}[5m])) > 0
+          or
+          count by (instance, key) (aerolvm_cluster_remote_forward_refusals_total{key="cell_target"} unless aerolvm_cluster_remote_forward_refusals_total{key="cell_target"} offset 5m)
+        for: 0m
+        labels:
+          severity: critical
+          component: byoc-wall
+        annotations:
+          summary: "the orchestrator named one of its own nodes as the place for a sandbox's data"
+          description: "{{ $labels.instance }} would not send a user's call or create to an orchestrator node that the orchestrator named as a sandbox's owner or a create's target. Nothing was sent; the caller got a 501. An honest cell never does this: its nodes run no sandboxes."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#remote-forward-to-the-orchestrator-sandboxdremoteforwardtocell"
+      - alert: SandboxdRemoteForwardWorkerUnseen
+        expr: sum by (instance) (increase(aerolvm_cluster_remote_forward_refusals_total{key=~"unknown|dead"}[10m])) > 10
+        for: 10m
+        labels:
+          severity: warning
+          component: byoc-wall
+        annotations:
+          summary: "user calls keep going to workers this gateway does not see alive"
+          description: "{{ $labels.instance }} refused more than 10 user calls in 10 minutes because the orchestrator named a worker its own gossip does not hold alive. A few during a worker join or loss are normal; this many means its gossip and the orchestrator's view disagree. Callers get a 503 with Retry-After."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#remote-forward-worker-unseen-sandboxdremoteforwardworkerunseen"
+      - alert: SandboxdLinkRelayRefused
+        expr: sum by (instance, key) (increase(aerolvm_cluster_link_relay_refusals_total{key=~"role|address|port"}[10m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+          component: byoc-wall
+        annotations:
+          summary: "the gateway keeps refusing relays the orchestrator asks for"
+          description: "{{ $labels.instance }} refused relays for 10 minutes ({{ $labels.key }}): the orchestrator asked to reach a node that is not a worker, or a worker whose gossiped address or port a relay may not reach. One during a gateway's own reconnect is normal; this long is not."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#link-relay-refused-sandboxdlinkrelayrefused"
+      - alert: SandboxdSandboxRouteRefused
+        expr: sum by (instance) (increase(aerolvm_api_sandbox_routes_refused_total[10m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+          component: byoc-wall
+        annotations:
+          summary: "clients keep sending sandbox calls to an orchestrator node"
+          description: "{{ $labels.instance }} serves no sandbox routes (SB_CLUSTER_SERVE_SANDBOX_ROUTES=false) and has answered sandbox calls with 421 for 10 minutes. A load balancer or DNS name points clients at the orchestrator instead of a gateway."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#sandbox-route-refused-sandboxdsandboxrouterefused"

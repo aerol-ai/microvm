@@ -83,6 +83,9 @@ type Server struct {
 	// noSandboxRoutes: SB_CLUSTER_SERVE_SANDBOX_ROUTES=false
 	// (sandbox_routes_off.go).
 	noSandboxRoutes bool
+	// orchestratorWall: SB_CLUSTER_ORCHESTRATOR=remote, the data-route
+	// wall (route_gate.go).
+	orchestratorWall bool
 	// takesOperatorTokens is a single node or a cluster server: the only
 	// nodes the Kubernetes operator's own API token works on
 	// (operator_token.go).
@@ -188,17 +191,18 @@ func NewServer(logger *slog.Logger, service *service.Service, dockerClient *dock
 		service.SetImageBuilder(builder)
 	}
 	s := &Server{
-		logger:          logger,
-		service:         service,
-		containerEngine: cfg.ContainerEngine,
-		patToken:        patToken,
-		validator:       validator,
-		identityEnabled: cfg.IdentityEnabled,
-		discovery:       options.discovery,
-		mcpResource:     options.mcpResource,
-		domain:          cfg.Domain,
-		clusterEnabled:  cfg.EnableCluster,
-		noSandboxRoutes: !cfg.ServesSandboxRoutes(),
+		logger:           logger,
+		service:          service,
+		containerEngine:  cfg.ContainerEngine,
+		patToken:         patToken,
+		validator:        validator,
+		identityEnabled:  cfg.IdentityEnabled,
+		discovery:        options.discovery,
+		mcpResource:      options.mcpResource,
+		domain:           cfg.Domain,
+		clusterEnabled:   cfg.EnableCluster,
+		noSandboxRoutes:  !cfg.ServesSandboxRoutes(),
+		orchestratorWall: cfg.EnableCluster && cfg.OrchestratorRemote(),
 		// A single node is its own server.
 		takesOperatorTokens: !cfg.EnableCluster || cfg.IsServer(),
 		pprofEnabled:        cfg.EnablePprof,
@@ -264,8 +268,13 @@ func (s *Server) Handler() http.Handler {
 // document, the RFC 9728 metadata and the E2B runtime proxy. NewServer
 // passes the real mux; the registry test a recording one.
 func (s *Server) registerRoutes(mux apihttp.Mux) {
-	if s.noSandboxRoutes {
-		mux = controlOnlyMux{next: mux}
+	// The route gate (route_gate.go), only on a node with one of its rules.
+	if s.noSandboxRoutes || s.orchestratorWall {
+		gate := gateMux{next: mux, noSandboxRoutes: s.noSandboxRoutes}
+		if s.orchestratorWall {
+			gate.fromOrchestrator = s.fromOrchestrator
+		}
+		mux = gate
 	}
 	// /health is unversioned: it is meant for liveness probes (k8s, load
 	// balancers) which should keep working across API version rollouts.

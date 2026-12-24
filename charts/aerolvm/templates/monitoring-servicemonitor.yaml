@@ -1,4 +1,23 @@
 {{- if .Values.monitoring.enabled }}
+{{- /* A remote cell (cluster.orchestrator.remote): its gateways and
+workers take the admin token only from a tool on the node, never from the
+network (BYOC route wall), and this install makes no <cluster>-admin
+Secret, since its servers are the orchestrator's. Prometheus reads them
+with a viewer API token, which each node checks against its own copy of
+the token list; it is made on the orchestrator, where tokens live (a
+gateway refuses token writes). Refused here, not at the first scrape. */}}
+{{- $orchestrator := (.Values.cluster | default dict).orchestrator | default dict }}
+{{- if and (ne .Values.mode "single") (($orchestrator.remote | default dict).apiURL) }}
+{{- if not (.Values.identity | default dict).enabled }}
+{{- fail "monitoring.enabled on a remote cell (cluster.orchestrator.remote) needs identity.enabled=true: its gateways and workers refuse the admin token from the network, so Prometheus reads them with a viewer API token, and with identity off no node takes one." }}
+{{- end }}
+{{- if not .Values.monitoring.scrapeToken.existingSecret }}
+{{- fail (printf "monitoring.enabled on a remote cell needs monitoring.scrapeToken.existingSecret, the name of a Secret in %s that holds Prometheus's token under the key %q. Make the token on the orchestrator, where this cell's tokens live: sign in to its API with `aerolvm login <orchestrator API>`, then run `kubectl -n %s create secret generic aerolvm-metrics-token --from-literal=%s=\"$(aerolvm token create --name prometheus --role viewer --team '*' --expires-in %s)\"` and set existingSecret=aerolvm-metrics-token." .Release.Namespace .Values.monitoring.scrapeToken.key .Release.Namespace .Values.monitoring.scrapeToken.key (include "aerolvm.scrapeTokenExpiresIn" .)) }}
+{{- end }}
+{{- if eq .Values.monitoring.scrapeToken.existingSecret (printf "%s-admin" .Values.cluster.name) }}
+{{- fail (printf "monitoring.scrapeToken.existingSecret names %s-admin, the admin token's Secret. A remote cell has no such Secret, and its gateways and workers refuse the admin token from the network. Use a viewer API token made on the orchestrator." .Values.cluster.name) }}
+{{- end }}
+{{- end }}
 {{- /* Cluster mode has no default scrape token. The API token Secret is
 single mode's alone, so Prometheus could read nothing with it (issue #1343
 F40); the operator's admin token reaches every node but can do everything,

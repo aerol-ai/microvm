@@ -219,8 +219,14 @@ func TestDashboardEndpoints(t *testing.T) {
 		if !strings.Contains(body, wantMapLine) {
 			t.Fatalf("body missing map metric line %q:\n%s", wantMapLine, body)
 		}
-		if strings.Contains(body, "cmdline") || strings.Contains(body, "memstats") {
-			t.Fatalf("prometheus endpoint should only expose aerolvm_* expvars; body contains stdlib vars:\n%s", body)
+		// Check names, not the whole body: a label value may hold any word
+		// (the wall labels a refusal with its route, such as
+		// "GET /debug/pprof/cmdline").
+		for _, line := range strings.Split(strings.TrimSpace(body), "\n") {
+			name := strings.TrimPrefix(strings.TrimPrefix(line, "# HELP "), "# TYPE ")
+			if !strings.HasPrefix(name, "aerolvm_") {
+				t.Fatalf("prometheus endpoint should only expose aerolvm_* expvars; found %q", line)
+			}
 		}
 	})
 }

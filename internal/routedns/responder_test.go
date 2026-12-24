@@ -178,6 +178,42 @@ func TestResponderIngressAnswers(t *testing.T) {
 	}
 }
 
+// BYOC route-wall review round 2 P0-C: on a remote-mode gateway the cell
+// writes the placements, so the owner's host comes from the gateway's own
+// gossip (OwnerHost), never the row. An owner gossip does not know is in
+// flux: the local router for a platform host, a close for a custom one.
+func TestResponderIngressOwnerHostFromGossip(t *testing.T) {
+	const cellHost = "203.0.113.66"
+	r := newTestResponder()
+	r.OwnerHost = func(nodeID string) (string, bool) {
+		host, ok := map[string]string{"w1": "10.0.0.7", "w2": "w2.internal.example"}[nodeID]
+		return host, ok
+	}
+	r.Ingress.Replace([]cluster.Placement{
+		{SandboxID: "sbA", OwnerNodeID: "w1", OwnerDataPlaneHost: cellHost, PublicTraffic: true, CustomHostnames: []string{"app.customer.com"}},
+		{SandboxID: "sbDNS", OwnerNodeID: "w2", OwnerDataPlaneHost: cellHost, PublicTraffic: true},
+		{SandboxID: "sbCell", OwnerNodeID: "orch-1", OwnerDataPlaneHost: cellHost, PublicTraffic: true, CustomHostnames: []string{"cell.customer.com"}},
+		{SandboxID: "sbSelf", OwnerNodeID: "self", OwnerDataPlaneHost: cellHost, PublicTraffic: true},
+	}, testDomain)
+	addr, _ := startResponder(t, r)
+	for _, tc := range []struct {
+		sni, want string
+		rcode     int
+	}{
+		{"sbA.sandbox.test", "10.0.0.7", dns.RcodeSuccess},
+		{"app.customer.com", "10.0.0.7", dns.RcodeSuccess},
+		{"sbDNS.sandbox.test", "CNAME w2.internal.example.", dns.RcodeSuccess},
+		{"sbCell.sandbox.test", "127.0.0.2", dns.RcodeSuccess},
+		{"cell.customer.com", "", dns.RcodeNameError},
+		{"sbSelf.sandbox.test", "127.0.0.2", dns.RcodeSuccess},
+	} {
+		in := query(t, addr, tc.sni+"."+IngressZone, dns.TypeA)
+		if in.Rcode != tc.rcode || aOf(in) != tc.want {
+			t.Errorf("%s: rcode=%s answer=%q, want %s %q", tc.sni, dns.RcodeToString[in.Rcode], aOf(in), dns.RcodeToString[tc.rcode], tc.want)
+		}
+	}
+}
+
 // A brand-new sandbox the index hasn't seen: one control-plane read per
 // host no matter how many connections arrive, and a miss is remembered.
 func TestResponderOnMissSingleFlightAndNegativeCache(t *testing.T) {

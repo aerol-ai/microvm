@@ -50,13 +50,13 @@ func TestNoSandboxRoutesOverEveryRoute(t *testing.T) {
 		if !tagged {
 			// Public routes (health, sign-in discovery, the dashboard
 			// page) are served as they are.
-			if _, isGate := got.(sandboxRouteGate); isGate {
+			if _, isGate := got.(routeGate); isGate {
 				t.Errorf("%s is public but gated", pattern)
 			}
 			served[pattern] = true
 			continue
 		}
-		gate, isGate := got.(sandboxRouteGate)
+		gate, isGate := got.(routeGate)
 		if !isGate {
 			t.Errorf("%s is not gated with sandbox routes off", pattern)
 			continue
@@ -66,7 +66,7 @@ func TestNoSandboxRoutesOverEveryRoute(t *testing.T) {
 		}
 		for _, req := range sampleRequests(pattern) {
 			want := sandboxVerb(rh.PermissionFor(req))
-			if gate.refuses(req) != want {
+			if gate.refusesSandbox(req) != want {
 				t.Errorf("%s %s: refuses = %v, want %v (needs %s)", req.Method, req.URL, !want, want, rh.PermissionFor(req))
 				continue
 			}

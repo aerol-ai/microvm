@@ -278,6 +278,10 @@ func TestAgentArtifactCatalogRoundTrip(t *testing.T) {
 	if lastRead.Tenant != "tenant-a" {
 		t.Fatalf("read request tenant = %q; a worker must ask for its caller's tenant only", lastRead.Tenant)
 	}
+	// Round 3 N4: a point read's id reaches the control plane.
+	if _, err := agent.ArtifactCatalog(ctx, ArtifactCatalogRequest{Kind: ArtifactKindTemplate, ID: "tpl-1"}); err != nil || lastRead.ID != "tpl-1" {
+		t.Fatalf("point read = %v, sent id %q", err, lastRead.ID)
+	}
 
 	authoritative = false
 	if _, err := agent.ArtifactCatalog(ctx, ArtifactCatalogRequest{Kind: ArtifactKindJSBundle, Tenant: "tenant-a"}); err == nil {
@@ -383,6 +387,63 @@ func TestArtifactCatalogReadIsPagedNotTruncated(t *testing.T) {
 	}
 	if len(seen) != expectedRows {
 		t.Fatalf("the paged walk returned %d of %d rows; a truncated read sends the rest back to the peer sweep", len(seen), expectedRows)
+	}
+}
+
+// Route-wall review round 3 N4: a point read of one id answers that row
+// from the first publisher holding it, or none, with no cursor, however
+// large the catalogue; only within the tenant asked; never from a
+// withdrawn node. Publishers and the asker's epoch come back as for a
+// walk.
+func TestArtifactCatalogPointRead(t *testing.T) {
+	fsm := newPlacementFSM()
+	for i := range 32 {
+		rows := []ArtifactCatalogRow{{ID: "tpl-shared", Payload: []byte(fmt.Sprintf(`{"from":%d}`, i))}}
+		for j := range 64 {
+			rows = append(rows, ArtifactCatalogRow{ID: fmt.Sprintf("tpl-%02d-%02d", i, j), Payload: make([]byte, maxArtifactCatalogRowBytes)})
+		}
+		seedCommittedCatalog(fsm, ArtifactKindTemplate, fmt.Sprintf("worker-%02d", i), int64(i+1), 1, rows...)
+	}
+	seedCommittedCatalog(fsm, ArtifactKindJSBundle, "worker-00", 1, 1,
+		ArtifactCatalogRow{ID: "b-1", Tenant: "team-a", Payload: []byte(`{}`)})
+	seedCommittedCatalog(fsm, ArtifactKindTemplate, "worker-zz", 1, 1, ArtifactCatalogRow{ID: "tpl-withdrawn", Payload: []byte(`{}`)})
+	gone := fsm.artifactCatalog[ArtifactKindTemplate].Committed["worker-zz"]
+	gone.Withdrawn = true
+	fsm.artifactCatalog[ArtifactKindTemplate].Committed["worker-zz"] = gone
+
+	for _, tc := range []struct {
+		name, kind, tenant, id string
+		want                   string // the row's payload, or "" for none
+	}{
+		{"an id deep in the walk", ArtifactKindTemplate, "", "tpl-31-63", ""},
+		{"an id many nodes hold, from the first", ArtifactKindTemplate, "", " tpl-shared ", `{"from":0}`},
+		{"an id nobody holds", ArtifactKindTemplate, "", "tpl-nobody", ""},
+		{"an id only a withdrawn node holds", ArtifactKindTemplate, "", "tpl-withdrawn", ""},
+		{"a bundle in its tenant", ArtifactKindJSBundle, "team-a", "b-1", `{}`},
+		{"a bundle asked for from another tenant", ArtifactKindJSBundle, "team-b", "b-1", ""},
+		{"a kind nobody published", "nope", "", "x", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := fsm.artifactCatalogPage(ArtifactCatalogRequest{Kind: tc.kind, Tenant: tc.tenant, ID: tc.id, ForNodeID: "worker-03"})
+			if !page.Authoritative || page.NextPageToken != "" {
+				t.Fatalf("page = %+v, want authoritative with no cursor", page)
+			}
+			switch {
+			case tc.id == "tpl-31-63":
+				if len(page.Rows) != 1 || page.Rows[0].ID != "tpl-31-63" {
+					t.Fatalf("rows = %d, want the one row", len(page.Rows))
+				}
+			case tc.want == "":
+				if len(page.Rows) != 0 {
+					t.Fatalf("rows = %+v, want none", page.Rows)
+				}
+			case len(page.Rows) != 1 || string(page.Rows[0].Payload) != tc.want:
+				t.Fatalf("rows = %+v, want one with %s", page.Rows, tc.want)
+			}
+			if tc.kind == ArtifactKindTemplate && (len(page.Publishers) != 32 || page.PublisherEpoch != 4) {
+				t.Fatalf("publishers %d, epoch %d; want 32 and worker-03's 4", len(page.Publishers), page.PublisherEpoch)
+			}
+		})
 	}
 }
 
