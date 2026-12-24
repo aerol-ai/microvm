@@ -618,6 +618,33 @@ func TestAgentCellGenerationRule(t *testing.T) {
 			t.Fatal("an answer under an unknown id did not arm the hold")
 		}
 	})
+
+	t.Run("a call outside the member loop starts the probe", func(t *testing.T) {
+		// The capacity push and the signing keys call doHTTPRequest
+		// directly: an idle node must still confirm, in the background.
+		var probes atomic.Int32
+		inner := genServerHarness(&fakeGenGate{hist: restored, ready: true}, &atomic.Int32{})
+		agent := newAgentControlPlaneHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == InternalCellGenerationPath {
+				probes.Add(1)
+			}
+			inner.ServeHTTP(w, r)
+		}))
+		agent.cellGen, _ = loadNodeCellGeneration(context.Background(), &fakeGenStore{rec: CellGenerationRecord{ID: a}, ok: true})
+		m := agent.controlPlaneMembers()[0]
+		err := agent.doHTTPRequest(context.Background(), agent.ClientForPeer(m.NodeID), m.InternalURL+InternalCapacityPushPath, http.MethodPost, []byte("{}"), nil)
+		var mm *cellGenerationMismatchError
+		if !errors.As(err, &mm) {
+			t.Fatalf("push = %v, want a mismatch", err)
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for agent.CellGeneration() != b && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if agent.CellGeneration() != b || probes.Load() != 1 || agent.CellGenerationUnconfirmed() {
+			t.Fatalf("id %q after %d probes, unconfirmed %v", agent.CellGeneration(), probes.Load(), agent.CellGenerationUnconfirmed())
+		}
+	})
 }
 
 // TestNoopCellGeneration: a node with no cluster holds nothing.
