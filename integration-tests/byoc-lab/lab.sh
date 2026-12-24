@@ -21,7 +21,8 @@
 #              the forwarders, an enrollment token on A (role enrollment) as
 #              B's enrollment credential, then B, and waits until both cells
 #              are Ready
-#   check      only443, members, create-exec, failover, drain and previews
+#   check      only443, members, create-exec, failover, drain, previews and
+#              abandoned
 #   only443    a pod in B reaches A through the forwarders on 443, and none
 #              of A's own ports: B's nodes carry a firewall (chain BYOC-LAB,
 #              the customer's) that lets out only 443 and DNS, and nothing
@@ -35,6 +36,11 @@
 #   previews   a sandbox's port, exposed through a B gateway, answers at
 #              its preview URL on B's edge (the gateways' Caddy, on the
 #              lab's domain with a self-signed certificate)
+#   abandoned  the worker holding a sandbox is deleted on A (force), its
+#              pod still running; a DELETE of the sandbox through a B
+#              gateway is run by that gateway and sent to A as its own
+#              proposal (the route wall's abandoned delete): 204, the
+#              gateway's audit line, then 404; B is Ready again after
 #   upgrade    a second build; A's spec.version raised alone: the cell rolls
 #              B's nodes too, B follows with its spec.version still on the
 #              old one and rolls nothing back
@@ -172,6 +178,18 @@ api() {
   fi
   auth "$1" || return 1
   curl -s --max-time 120 -H "@$sd/auth-$1" -H 'Content-Type: application/json' -X "$2" "http://127.0.0.1:$port/v1$3" ${4:+-d "$4"}
+}
+
+# api_code <a|b> <method> <path>: as api, but prints only the HTTP status
+# (000 when no answer came); the body goes to $sd/last-body.
+api_code() {
+  local port="$port_a" svc=aerolvm-api
+  [[ "$1" == b ]] && port="$port_b" svc=aerolvm-gateways
+  if ! curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$port/ready"; then
+    forward "$1" "$svc" 21212 "$port" || { echo 000; return 0; }
+  fi
+  auth "$1" || { echo 000; return 0; }
+  curl -s -o "$sd/last-body" -w '%{http_code}' --max-time 120 -H "@$sd/auth-$1" -X "$2" "http://127.0.0.1:$port/v1$3" || true
 }
 
 build_images() {
@@ -643,6 +661,53 @@ check_previews() {
   api b DELETE "/sandboxes/$id" >/dev/null || true
 }
 
+# check_abandoned: a sandbox left on a deleted node (route wall, N2). In
+# remote mode A's servers take no user's call, so a B gateway runs the
+# DELETE and sends it to A as its own proposal, which A takes only for a
+# node in its deny set. The worker is deleted with force while its pod
+# still runs, as `aerolvm delete node --force` does: the sandbox (no
+# recreate policy) is orphaned from it, and nothing may forward to it.
+check_abandoned() {
+  local id owner code end lines rc
+  id="$(create)" || { step 1 "abandoned: a sandbox to leave behind" "$id"; return 0; }
+  owner="$(api b GET "/cluster/placements/$id" | j "d['owner']['node_id']" 2>/dev/null || true)"
+  [[ -n "$owner" ]] || { step 1 "abandoned: the sandbox's worker is known" "$id"; return 0; }
+  code="$(api_code a DELETE "/cluster/nodes/$owner?force=true")"
+  rc=0
+  [[ "$code" == 200 ]] || rc=1
+  step "$rc" "abandoned: worker $owner deleted on A while it holds sandbox $id" "HTTP $code $(head -c 300 "$sd/last-body" 2>/dev/null)"
+  [[ "$rc" == 0 ]] || return 0
+  # B's nodes copy A's deny set every 5 s; a gateway that has not yet
+  # would send the call to the worker. 503 is retried (Retry-After 5).
+  sleep 15
+  end=$((SECONDS + 90))
+  while ((SECONDS < end)); do
+    code="$(api_code b DELETE "/sandboxes/$id")"
+    [[ "$code" == 503 || "$code" == 000 ]] || break
+    sleep 5
+  done
+  rc=0
+  [[ "$code" == 204 ]] || rc=1
+  step "$rc" "abandoned: a DELETE through a B gateway deletes it" "HTTP $code $(head -c 300 "$sd/last-body" 2>/dev/null)"
+  # The gateway ran it, not the worker: the audit line names the caller.
+  lines="$(kb -n "$NS" logs -l app.kubernetes.io/component=gateway -c agent --since=10m --max-log-requests=10 2>/dev/null |
+    grep "audit sandbox destroyed after its node was deleted" | grep "sandbox_id=$id" || true)"
+  rc=0
+  grep -q "caller_kind=[a-z]" <<<"$lines" || rc=1
+  step "$rc" "abandoned: a B gateway ran the delete and named the caller" "$(head -n 1 <<<"$lines" | cut -c1-400)"
+  code="$(api_code b GET "/sandboxes/$id")"
+  rc=0
+  [[ "$code" == 404 ]] || rc=1
+  step "$rc" "abandoned: the sandbox is gone (GET 404)" "HTTP $code"
+  code="$(api_code b DELETE "/sandboxes/$id")"
+  rc=0
+  [[ "$code" == 404 ]] || rc=1
+  step "$rc" "abandoned: a second DELETE answers 404" "HTTP $code"
+  rc=0
+  wait_phase b 600 || rc=1
+  step "$rc" "abandoned: cell B is Ready again after $owner was deleted"
+}
+
 netem() {
   local name img
   img="$(docker inspect -f '{{.Config.Image}}' "$A-control-plane")"
@@ -794,13 +859,14 @@ down() {
 for s in "$@"; do
   case "$s" in
     up) up ;;
-    check) check_only443; check_members; check_create_exec; check_failover; check_drain; check_previews ;;
+    check) check_only443; check_members; check_create_exec; check_failover; check_drain; check_previews; check_abandoned ;;
     only443) check_only443 ;;
     members) check_members ;;
     create-exec) check_create_exec ;;
     failover) check_failover ;;
     drain) check_drain ;;
     previews) check_previews ;;
+    abandoned) check_abandoned ;;
     upgrade) check_upgrade ;;
     netem) netem ;;
     latency) check_latency ;;
