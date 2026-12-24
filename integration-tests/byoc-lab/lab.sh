@@ -462,6 +462,10 @@ cluster:
       # B's own data ring (Phase 4a): a remote join sends none. The lab
       # has no key store, so the operator makes a plain one.
       insecureDataRing: true
+      # No role pins (Phase 4h): the lab has one CA, cell A's own, which
+      # signs every role, so B's nodes join with tokens. Only a lab runs
+      # a remote cell without pins.
+      insecureNoRolePins: true
   operator:
     replicas: 1
 VALUES

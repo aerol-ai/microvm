@@ -750,6 +750,30 @@ groups:
           description: "{{ $labels.aerolvm_cluster }}: {{ $value }} server(s) in a cell with remote workers do not set SB_CLUSTER_LINK_LISTEN. While one of them leads, no worker behind the link fails over. Set SB_CLUSTER_LINK_LISTEN on every server."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclusterlinkserversmissing"
 
+  # Clock skew (BYOC fleet tickets). The cell's servers must keep their
+  # clocks within 10 s of each other for the fleet ticket replay fence to
+  # hold; this alerts at 5 s. It reads sandboxd's own clock against the
+  # Prometheus server's (a clock value read during the scrape, less the
+  # scrape's timestamp), so the Prometheus host must keep good time too.
+  # A copy of SandboxdClockSkew in setup/prometheus/sandboxd-alerts.yml's
+  # sandboxd.fleet-tickets group. That group's two node_exporter alerts
+  # stay out of the chart: they have no selector, so on a shared cluster
+  # they would fire for every node_exporter, twice over with
+  # kube-prometheus-stack's NodeClockSkewDetected and
+  # NodeClockNotSynchronising, which watch the node clocks there.
+  - name: aerolvm.kubernetes.fleet-tickets
+    rules:
+      - alert: SandboxdClockSkew
+        expr: abs(aerolvm_time_seconds - timestamp(aerolvm_time_seconds)) > 5
+        for: 2m
+        labels:
+          severity: warning
+          component: fleet-tickets
+        annotations:
+          summary: "a host's clock is more than 5 seconds off"
+          description: "{{ $labels.instance }}'s clock has been {{ $value }} s from the Prometheus server's clock for 2 minutes. On a cell server this matters for fleet tickets: the replay fence holds while the servers' clocks are within 10 seconds of each other. Fix the time source. If the skew passed 10 seconds, treat tickets taken around a leader election in that time as possibly run twice."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md#clock-skew-sandboxdclockskew"
+
   # Per-team usage sums (C20), as in the "Usage per team" docs. Each adds
   # one counter across every worker and every incarnation, so a worker
   # restart, a worker that leaves or a leader change loses or

@@ -101,6 +101,9 @@ func (a *Agent) LeaderOwnerOfName(ctx context.Context, ownerRef, name string) (s
 // a worker sends.
 func (c *Cluster) LeaderOwnerOf(ctx context.Context, sandboxID string) (Placement, OwnerInfo, error) {
 	if c.readsOwnCopyAsLeader() {
+		if err := c.LeaderReadReady(ctx); err != nil {
+			return Placement{}, OwnerInfo{}, err
+		}
 		// The hot row: the router needs the owner, its epoch and the
 		// tenant, never the recovery payload. One read answers all three,
 		// so the tenant checked and the owner routed to are the same row.
@@ -128,6 +131,9 @@ func (c *Cluster) LeaderOwnerOf(ctx context.Context, sandboxID string) (Placemen
 // LeaderOwnerOfName is LeaderOwnerOf for a per-owner name.
 func (c *Cluster) LeaderOwnerOfName(ctx context.Context, ownerRef, name string) (string, OwnerInfo, error) {
 	if c.readsOwnCopyAsLeader() {
+		if err := c.LeaderReadReady(ctx); err != nil {
+			return "", OwnerInfo{}, err
+		}
 		return c.OwnerOfName(ownerRef, name)
 	}
 	return ownerOfNameByKey(ownerRef, name, c.nodeID, func(key string) (PlacementLookupResponse, error) {
