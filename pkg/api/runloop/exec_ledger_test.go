@@ -109,6 +109,10 @@ func asRequestError(err error, target *requestError) bool {
 // toolbox) and finishes once the devbox runs again.
 func TestCleanupWaitsForAStoppedDevbox(t *testing.T) {
 	env := newTestEnv(t)
+	// All three: the delete loop's first retry waits watchMinBackoff (100
+	// ms by default), longer than the 80 ms the check below watches, so a
+	// devbox that never stopped would show at most one delete in it.
+	shorten(t, &watchMinBackoff, 10*time.Millisecond)
 	shorten(t, &watchMaxBackoff, 10*time.Millisecond)
 	shorten(t, &watchIdleBackoff, 10*time.Millisecond)
 	devbox := env.mustCreate(t, "")
@@ -124,7 +128,7 @@ func TestCleanupWaitsForAStoppedDevbox(t *testing.T) {
 	// 30 ms and look for the session gone, which failed whenever that
 	// in-flight delete reached the toolbox later than 30 ms.
 	atSuspend := env.toolbox.faultHitCount(deletes)
-	time.Sleep(80 * time.Millisecond) // watcher rounds: 10 ms apart
+	time.Sleep(80 * time.Millisecond) // about 8 watcher rounds: every backoff is 10 ms here
 	if extra := env.toolbox.faultHitCount(deletes) - atSuspend; extra > 1 || env.toolbox.sessionCount() != 1 {
 		t.Fatalf("cleanup reached the toolbox of a stopped devbox: %d deletes after the suspend", extra)
 	}
