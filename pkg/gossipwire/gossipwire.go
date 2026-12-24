@@ -82,6 +82,16 @@ type NodeMeta struct {
 	// which only fails over sooner. Omitted while false, so a running
 	// node's meta is byte for byte what it was.
 	Restarting bool `json:"rs,omitempty"`
+	// CellLinked is set on a remote-mode gateway (SB_CLUSTER_ORCHESTRATOR=
+	// remote) while it holds a link to its control cell. A gateway whose
+	// own link has been down past SB_READY_LEADER_GRACE while another
+	// gateway says "cl" is not ready, so the load balancer stops sending
+	// it calls it could only answer 503 (plans/managed-sandbox-plane.md
+	// Phase 3 item 4). Omitted while false: flat nodes, workers, cell
+	// nodes and every node on an older build never set it, so none of
+	// them ever counts as a linked peer. It rides the same two copies as
+	// rs.
+	CellLinked bool `json:"cl,omitempty"`
 	// LinkServer says this server serves the BYOC link (SB_CLUSTER_LINK_LISTEN):
 	// the cell is a remote one. A server without it cannot hear the data
 	// plane, so on a remote cell it holds every death it cannot hear and
@@ -101,8 +111,8 @@ type NodeMeta struct {
 // access.
 func cutDowns(m NodeMeta) []NodeMeta {
 	return []NodeMeta{
-		{NodeID: m.NodeID, APIURL: m.APIURL, DataPlaneHost: m.DataPlaneHost, RaftAddr: m.RaftAddr, InternalURL: m.InternalURL, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion, PATScope: m.PATScope, BuildVersion: m.BuildVersion, Arch: m.Arch, Restarting: m.Restarting, LinkServer: m.LinkServer},
-		{NodeID: m.NodeID, APIURL: m.APIURL, DataPlaneHost: m.DataPlaneHost, RaftAddr: m.RaftAddr, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion, PATScope: m.PATScope, BuildVersion: m.BuildVersion, Arch: m.Arch, Restarting: m.Restarting, LinkServer: m.LinkServer},
+		{NodeID: m.NodeID, APIURL: m.APIURL, DataPlaneHost: m.DataPlaneHost, RaftAddr: m.RaftAddr, InternalURL: m.InternalURL, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion, PATScope: m.PATScope, BuildVersion: m.BuildVersion, Arch: m.Arch, Restarting: m.Restarting, CellLinked: m.CellLinked, LinkServer: m.LinkServer},
+		{NodeID: m.NodeID, APIURL: m.APIURL, DataPlaneHost: m.DataPlaneHost, RaftAddr: m.RaftAddr, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion, PATScope: m.PATScope, BuildVersion: m.BuildVersion, Arch: m.Arch, Restarting: m.Restarting, CellLinked: m.CellLinked, LinkServer: m.LinkServer},
 		{NodeID: m.NodeID, APIURL: m.APIURL, RaftAddr: m.RaftAddr, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion},
 		{NodeID: m.NodeID, RaftAddr: m.RaftAddr, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion},
 		{NodeID: m.NodeID, RaftAddr: m.RaftAddr, FSMOpsVersion: m.FSMOpsVersion},

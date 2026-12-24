@@ -50,7 +50,7 @@ func newRevokeRig(t *testing.T) *revokeRig {
 // ends its sessions at its next sync, and refuses its redial.
 func TestLinkDeniedGatewayLosesItsLink(t *testing.T) {
 	rig := newRevokeRig(t)
-	refusedBefore := linkSessionRefusals.Get("revoked")
+	refusedBefore := revokedRefusals()
 	rig.denied.Store(true) // the operator deletes gw-1
 
 	if c, err := rig.srv.Open(context.Background(), "gw-1", LinkStreamRelay, "w-1"); err == nil {
@@ -70,9 +70,20 @@ func TestLinkDeniedGatewayLosesItsLink(t *testing.T) {
 	if got := rig.reports.Load() - before; got != 0 {
 		t.Fatalf("%d reports from the deleted gw-1 were taken", got)
 	}
-	if v := linkSessionRefusals.Get("revoked"); v == nil || (refusedBefore != nil && v.String() == refusedBefore.String()) {
-		t.Fatalf("revoked refusals did not move: %v", v)
+	if got := revokedRefusals(); got <= refusedBefore {
+		t.Fatalf("revoked refusals did not move: %d, before %d", got, refusedBefore)
 	}
+}
+
+// revokedRefusals reads the "revoked" count by value. The map is the test
+// process's: a saved *expvar.Int is the live counter, so comparing it with
+// itself after the key exists (an earlier test, or a second -count run)
+// always failed.
+func revokedRefusals() int64 {
+	if v, ok := linkSessionRefusals.Get("revoked").(interface{ Value() int64 }); ok {
+		return v.Value()
+	}
+	return 0
 }
 
 // TestLinkDeniedGatewayDroppedAtSync: with no relay to notice, the next

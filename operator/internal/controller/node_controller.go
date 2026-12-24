@@ -972,7 +972,8 @@ func (r *NodeReconciler) machineGone(ctx context.Context, n *v1.AerolNode, pod *
 // its sandboxes are the dead-owner failover's. Once gossip sees the node
 // dead and it owns nothing, or the failover has had lostFailoverBound, it
 // leaves the cluster and the AerolNode is removed; the cluster controller
-// makes a replacement.
+// makes a replacement. A gateway leaves as soon as its pod is gone at the
+// API server, alive or not (#2029).
 func (r *NodeReconciler) lost(ctx context.Context, n *v1.AerolNode, api AerolAPI) (ctrl.Result, error) {
 	leaving := n.Annotations[v1.AnnotationDecommission] == "true"
 	if n.Status.State != v1.StateDead && n.Status.State != v1.StateSuspect {
@@ -1014,6 +1015,25 @@ func (r *NodeReconciler) lost(ctx context.Context, n *v1.AerolNode, api AerolAPI
 		// answers that node not alive with its count: the case below.
 	case err != nil:
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+	case node.Alive && n.Spec.Role == v1.RoleGateway:
+		// A gateway does not wait for "not alive": that answer may never
+		// come (#2029). A remote cell's servers judge its data plane only by
+		// the gateways' own reports, so with every gateway gone their last
+		// word, alive, stands. That freeze must stay: it keeps placement,
+		// ingress routes and the version gates still through a link cut.
+		// A gateway owns no sandboxes, so there is no failover to wait for.
+		// The member delete below writes the deny record, which fences its
+		// identity (its sessions end, a new one is refused), and only then
+		// is it Removed and replaced by a new node. This holds whatever
+		// version the servers run, so the fix lives here. The pod must be
+		// gone at the API server, not only in the cache, which can be behind.
+		if gone, err := r.podGoneAtAPI(ctx, n); err != nil || !gone {
+			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+		}
+		if r.Recorder != nil {
+			r.Recorder.Event(n, corev1.EventTypeNormal, "GatewayLeaving",
+				"its pod is gone and the cluster still lists it alive; a gateway owns nothing, so it leaves the cluster now")
+		}
 	case node.Alive:
 		// Its machine still runs it (a partition): nothing to remove. Should
 		// it die again, the failover gets its whole bound again.
@@ -1044,6 +1064,17 @@ func (r *NodeReconciler) lost(ctx context.Context, n *v1.AerolNode, api AerolAPI
 	}
 	r.setState(n, v1.StateRemoved, why)
 	return ctrl.Result{Requeue: true}, nil
+}
+
+// podGoneAtAPI reports whether the API server, past the cache, holds no pod
+// for n.
+func (r *NodeReconciler) podGoneAtAPI(ctx context.Context, n *v1.AerolNode) (bool, error) {
+	var p corev1.Pod
+	err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: r.podNamespace(n.Spec.Role), Name: n.Name}, &p)
+	if apierrors.IsNotFound(err) {
+		return true, nil
+	}
+	return false, err
 }
 
 // CondAwaitingFailover is on a lost gateway or worker while gossip sees it

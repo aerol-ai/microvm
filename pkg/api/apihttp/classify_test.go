@@ -460,6 +460,69 @@ func TestClassifyPeerCallFailures(t *testing.T) {
 	}
 }
 
+// Phase 3 item 4: a remote-mode node whose control cell is cut off answers
+// a call that needs the cell with 503 orchestrator_unreachable and a
+// Retry-After, in fixed words, however the error is wrapped. The dial
+// failure it wraps would get a 503 with no code; the code wins. A plain
+// peer failure keeps its own answer.
+func TestClassifyOrchestratorUnreachable(t *testing.T) {
+	refused := fmt.Errorf("%w: %w", cluster.ErrPeerUnavailable, &net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.ParseIP("10.0.3.17"), Port: 7443}, Err: syscall.ECONNREFUSED})
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"no cell node in view", fmt.Errorf("%w: no cell node in view", cluster.ErrOrchestratorUnreachable)},
+		{"every try refused", fmt.Errorf("%w: %w", cluster.ErrOrchestratorUnreachable, refused)},
+		{"wrapped by the caller", fmt.Errorf("cluster: delete placement: %w", fmt.Errorf("%w: %w", cluster.ErrOrchestratorUnreachable, refused))},
+		// A sandbox token minted in a cut, as service.IssueSandboxToken
+		// wraps doServerJSON's error: the service's own sentinel outside,
+		// the cut inside. The cut wins.
+		{"a sandbox token minted in a cut", fmt.Errorf("%w: %w", service.ErrSandboxTokensUnavailable,
+			fmt.Errorf("a server did not sign the token: %w", fmt.Errorf("%w: no cell node in view", cluster.ErrOrchestratorUnreachable)))},
+		{"a cut wrapped in a not found", fmt.Errorf("%w: %w", store.ErrNotFound, fmt.Errorf("%w: no cell node in view", cluster.ErrOrchestratorUnreachable))},
+	} {
+		c := Classify(tc.err)
+		if c.Status != http.StatusServiceUnavailable || c.Code != models.ErrorCodeOrchestratorUnreachable ||
+			c.RetryAfter != cluster.OrchestratorUnreachableRetryAfterSeconds || c.Message != OrchestratorUnreachableMessage || !c.Log {
+			t.Fatalf("%s: classification = %+v, want a logged 503 orchestrator_unreachable with Retry-After %d", tc.name, c, cluster.OrchestratorUnreachableRetryAfterSeconds)
+		}
+		rec := httptest.NewRecorder()
+		WriteStoreAwareError(nil, rec, tc.err)
+		var body models.ErrorResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &body)
+		if rec.Code != http.StatusServiceUnavailable || body.Code != models.ErrorCodeOrchestratorUnreachable || rec.Header().Get("Retry-After") == "" {
+			t.Fatalf("%s: WriteStoreAwareError = %d %+v Retry-After %q", tc.name, rec.Code, body, rec.Header().Get("Retry-After"))
+		}
+	}
+	if c := Classify(refused); c.Code != "" || c.RetryAfter != cluster.LeaderChangeRetryAfterSeconds {
+		t.Fatalf("a plain peer failure = %+v, want its own answer", c)
+	}
+
+	// An unexpose in a cut, as service.UnexposePort wraps it: the cut's
+	// status, code and Retry-After, and the fact the answer outside a cut
+	// gives, that the port is still exposed.
+	unexpose := fmt.Errorf("%w: %w", service.ErrPortRecordUnavailable,
+		fmt.Errorf("cluster: remove exposed port: %w", fmt.Errorf("%w: %w", cluster.ErrOrchestratorUnreachable, refused)))
+	c := Classify(unexpose)
+	if c.Status != http.StatusServiceUnavailable || c.Code != models.ErrorCodeOrchestratorUnreachable ||
+		c.RetryAfter != cluster.OrchestratorUnreachableRetryAfterSeconds || !strings.Contains(c.Message, "the port is still exposed") ||
+		!strings.Contains(c.Message, "control cell") {
+		t.Fatalf("an unexpose in a cut = %+v, want 503 orchestrator_unreachable saying the port is still exposed", c)
+	}
+	rec := httptest.NewRecorder()
+	WriteStoreAwareError(nil, rec, unexpose)
+	var body models.ErrorResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	if rec.Code != http.StatusServiceUnavailable || body.Code != models.ErrorCodeOrchestratorUnreachable || body.Error != c.Message {
+		t.Fatalf("an unexpose in a cut, written = %d %+v", rec.Code, body)
+	}
+	// Outside a cut the port's own answer stays.
+	if c := Classify(fmt.Errorf("%w: cluster: remove exposed port: no leader", service.ErrPortRecordUnavailable)); c.Code != "" ||
+		c.Message != service.ErrPortRecordUnavailable.Error() {
+		t.Fatalf("an unexpose with no leader = %+v, want the port's own answer", c)
+	}
+}
+
 // A network policy the node's firewall can't enforce reaches the client as
 // 501 with its stable code and the service's message, which names the
 // refused field and the flag that fixes the node.

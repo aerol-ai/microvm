@@ -72,6 +72,11 @@ func TestServePrometheusMetrics(t *testing.T) {
 	if !strings.Contains(body, "\naerolvm_go_goroutines ") {
 		t.Errorf("missing aerolvm_go_goroutines in output")
 	}
+	// Also internal/observability's: SandboxdClockSkew reads it, less the
+	// scrape's timestamp, on every install that scrapes sandboxd.
+	if !strings.Contains(body, "\n# TYPE aerolvm_time_seconds gauge\naerolvm_time_seconds ") {
+		t.Errorf("missing the aerolvm_time_seconds gauge in output")
+	}
 }
 
 type badString struct{}

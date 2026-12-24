@@ -72,6 +72,11 @@ func TestAgentPlacementFeedTracksTheServer(t *testing.T) {
 	oldMin := feedBackoffMin
 	feedBackoffMin = 20 * time.Millisecond
 	defer func() { feedBackoffMin = oldMin }()
+	// The forced resnapshot below waits up to this before its walk
+	// (resnapshotDelay); at the default it could take 7.5 s.
+	oldSpread := feedResnapshotSpreadMax
+	feedResnapshotSpreadMax = 20 * time.Millisecond
+	defer func() { feedResnapshotSpreadMax = oldSpread }()
 
 	srv, cleanup := newTestCluster(t, "srv-feed-agent", true, nil)
 	defer cleanup()

@@ -13,6 +13,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/version"
+	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
 
 // Edge paths of the join service that need no Raft: a Cluster literal with
@@ -113,7 +114,7 @@ func TestJoinServiceEdges(t *testing.T) {
 	}
 
 	// Small helpers.
-	if c.joinVersionAllowed("", 0) || c.joinVersionAllowed("v9.9.9", 0) || !c.joinVersionAllowed(version.Version, 0) {
+	if c.joinVersionAllowed(JoinRoleWorker, "", 0) || c.joinVersionAllowed(JoinRoleWorker, "v9.9.9", 0) || !c.joinVersionAllowed(JoinRoleWorker, version.Version, 0) {
 		t.Fatal("joinVersionAllowed without gossip")
 	}
 	if got := c.bootstrapPeers(); got == nil || len(got) != 0 {
@@ -145,6 +146,96 @@ func mustSharedCA(t *testing.T) *ClusterCA {
 		t.Fatal(err)
 	}
 	return ca
+}
+
+// A managed cell's servers may run one release ahead of its data plane,
+// so a servers-only rollout's previous version is the servers' release,
+// not the one the cell's new gateways and workers run. A rollout never
+// adds a node outside its scope, so such a joiner takes the active-version
+// rule, through both join routes; a joiner inside the scope keeps the
+// rollout's rule. Each refusal is ErrJoinVersion; a joiner that passes the
+// check stops at the next one (a bad CSR, no link listener).
+func TestJoinVersionDuringAScopedRollout(t *testing.T) {
+	on := rolloutScopeFSMOpsVersion
+	src := netip.MustParseAddr("127.0.0.1")
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, scope string
+		// role -> version -> the error a join gets
+		want map[string]map[string]error
+	}{
+		// Servers move from v0.9.1 to v0.10.0; the data plane runs v0.9.0.
+		{name: "servers only", scope: upgradewire.ScopeServers, want: map[string]map[string]error{
+			JoinRoleWorker:  {"v0.9.0": nil, "v0.10.0": nil, "v0.8.0": ErrJoinVersion},
+			JoinRoleIngress: {"v0.9.0": nil},
+			JoinRoleServer:  {"v0.9.0": ErrJoinVersion, "v0.9.1": nil, "v0.10.0": nil},
+		}},
+		// The data plane moves from v0.9.0 to v0.9.1; a server joins on
+		// any build that supports the active version.
+		{name: "data plane", scope: upgradewire.ScopeDataPlane, want: map[string]map[string]error{
+			JoinRoleWorker: {"v0.9.0": nil, "v0.9.1": nil, "v0.8.0": ErrJoinVersion},
+			JoinRoleServer: {"v0.9.1": nil, "v0.8.0": ErrJoinVersion},
+		}},
+		// Today's rule for every role: a whole-cluster rollout from v0.9.1.
+		{name: "every node", scope: upgradewire.ScopeAll, want: map[string]map[string]error{
+			JoinRoleWorker: {"v0.9.0": ErrJoinVersion, "v0.9.1": nil, "v0.10.0": nil},
+			JoinRoleServer: {"v0.9.0": ErrJoinVersion, "v0.9.1": nil},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := edgeCluster(t, "edge-s")
+			idx := uint64(0)
+			apply := func(cmd command) {
+				idx++
+				applyDenyLogAt(t, c.fsm, idx, cmd)
+			}
+			apply(activeCmd(on, 0, "v0.9.0", 1))
+			tokens := map[string]string{}
+			for _, role := range []string{JoinRoleServer, JoinRoleWorker, JoinRoleIngress} {
+				token, rec := testJoinToken(t, role, time.Now().UnixNano(), time.Hour, true)
+				apply(putTokenCmd(rec, time.Now().UnixNano()))
+				tokens[role] = token
+			}
+			target, prev, tier := "v0.10.0", "v0.9.1", rolloutTierServer
+			if tc.scope == upgradewire.ScopeDataPlane {
+				target, prev, tier = "v0.9.1", "v0.9.0", rolloutTierWorker
+			}
+			cmd := scopedApplyCmd("r1", target, tc.scope, 2, &RolloutNodeRecord{NodeID: "n-a", Tier: tier, State: upgradewire.NodePending})
+			cmd.RolloutCmd.New.PreviousVersion = prev
+			apply(cmd)
+			if r, _ := c.fsm.rolloutView(); r == nil || r.Scope != tc.scope || rolloutTerminal(r) {
+				t.Fatalf("rollout = %+v", r)
+			}
+			for role, byVersion := range tc.want {
+				for v, want := range byVersion {
+					// v0.8.0 is a build from before the active version.
+					fv := on
+					if v == "v0.8.0" {
+						fv = on - 1
+					}
+					c.cfg.ClusterExternalCA = false
+					_, err := c.Join(ctx, JoinRequest{Token: tokens[role], Role: role, NodeID: "n-" + role, Version: v, FSMOpsVersion: fv, CSR: "x"}, src)
+					if wantErr := want; wantErr == nil {
+						wantErr = ErrJoinBadRequest
+						if !errors.Is(err, wantErr) {
+							t.Errorf("Join(%s on %s) = %v, want past the version check", role, v, err)
+						}
+					} else if !errors.Is(err, wantErr) {
+						t.Errorf("Join(%s on %s) = %v, want %v", role, v, err, wantErr)
+					}
+					c.cfg.ClusterExternalCA = true
+					leaf, _ := externalCALeaf(t, "c-"+role, role)
+					_, err = c.JoinByCert(ctx, leaf, JoinByCertRequest{Version: v, FSMOpsVersion: fv, Remote: true}, src)
+					switch {
+					case want != nil && !errors.Is(err, want):
+						t.Errorf("JoinByCert(%s on %s) = %v, want %v", role, v, err, want)
+					case want == nil && errors.Is(err, ErrJoinVersion):
+						t.Errorf("JoinByCert(%s on %s) = %v, want past the version check", role, v, err)
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestJoinCredentialBundle(t *testing.T) {

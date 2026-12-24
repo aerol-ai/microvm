@@ -296,7 +296,8 @@ Listing needs an `auditor` or an `admin`. Revoking needs an `admin`.
 </Tabs>
 
 - **The list never shows a secret.** Expired tokens stay on the list for 30 days, marked `expired`. Then the server removes them.
-- **A revoke works everywhere within seconds.** Servers that hold the cluster's shared state stop accepting the token at once. Other servers stop within one sync: within about 6 seconds, because each one polls every 5 seconds, with up to a second of random delay.
+- **A revoke works everywhere within seconds.** Servers, which hold the cluster's shared state, stop accepting the token at once. Workers and gateways stop within one sync: within about 6 seconds, because each one polls every 5 seconds, with up to a second of random delay.
+- **A new token works on the first call, almost always.** Your call can land on one node and be passed on to the worker or gateway that runs your sandbox. That node may not have synced the new token yet. If so, it asks a server for new tokens once before it answers, at most once a second, and waits at most 2 seconds. If it still cannot confirm the token, because the server it asked is a little behind, it answers `401`. If it cannot reach a server in time, it answers `503`. Retry either one after a second or two.
 - **Revoking twice is safe.** A token that is already gone still returns success.
 
 ## Act for one of several teams
@@ -957,7 +958,7 @@ Every action that changes something is recorded, with one exception. Calls in th
 | `SB_IDENTITY_FILE` | Empty | The identity file. Empty means tokens-only mode. |
 | `SB_TOKEN_MAX_TTL` | `8760h` (365 days) | The longest an API token may last. 90 days at most in enterprise mode. |
 | `SB_IDENTITY_SYNC_INTERVAL` | `5s` | How often servers without the cluster's shared state fetch token changes. |
-| `SB_IDENTITY_MAX_STALE` | `60s` | After this long without a sync, a server refuses API tokens, except to read metrics. |
+| `SB_IDENTITY_MAX_STALE` | `60s` (`6h` when `SB_CLUSTER_ORCHESTRATOR=remote`) | After this long without a sync, a server refuses API tokens, except to read metrics. On a split install the copy can be 6 hours old, so tokens keep working through a link cut; a token revoked during the cut stops working within about 30 seconds of the link coming back. Set it lower to shorten that window. |
 | `SB_PAT_SCOPE` | `any` | `host` limits the server token to the server and cluster servers. Enterprise mode requires it. |
 | `SB_PUBLIC_API_SOCKET` | `/run/sandboxd-public/api.sock` | The socket Caddy uses when `SB_PAT_SCOPE=host`. |
 | `SB_PAT_LOCAL_LISTEN` | Empty | With `SB_PAT_SCOPE=host`, a loopback listener of its own (`127.0.0.1:<port>`) where the server token works; the API port then takes it from no one, loopback included. The node's own tools (`sandboxd key rotate`, the upgrade check, `sandboxd init`, `join` and `adopt`) send the server token there. Pick a port no other listener uses: the node refuses one that is (21213 is the ingress proxy's) or one in `SB_L4_PORT_RANGE_START`..`END`. The Helm chart sets `127.0.0.1:21219` in enterprise mode, since a mesh sidecar delivers outside callers from loopback. |
@@ -977,7 +978,7 @@ Client settings, read by every SDK and the CLI:
 
 ### Monitoring
 
-- **Metrics:** `aerolvm_auth_requests_total` (by credential kind and origin), `aerolvm_auth_failures_total` (by reason), `aerolvm_identity_mirror_age_seconds`, `aerolvm_identity_jwks_fetch_total`, `aerolvm_identity_file_info`, `aerolvm_identity_file_load_errors_total`, `aerolvm_api_tokens` (by role), `aerolvm_pat_scope_drift` and `aerolvm_auth_client_ip_dropped_total`.
+- **Metrics:** `aerolvm_auth_requests_total` (by credential kind and origin), `aerolvm_auth_failures_total` (by reason), `aerolvm_identity_mirror_age_seconds`, `aerolvm_identity_mirror_catchup_polls_total` and `aerolvm_identity_mirror_catchup_lookups_total` (by result), `aerolvm_identity_jwks_fetch_total`, `aerolvm_identity_file_info`, `aerolvm_identity_file_load_errors_total`, `aerolvm_api_tokens` (by role), `aerolvm_pat_scope_drift` and `aerolvm_auth_client_ip_dropped_total`.
 - **Alerts:** they are in [`setup/prometheus/sandboxd-alerts.yml`](https://github.com/aerol-ai/microvm/blob/main/setup/prometheus/sandboxd-alerts.yml). They fire when:
   - the server token is used from outside;
   - servers have different `SB_PAT_SCOPE` settings;

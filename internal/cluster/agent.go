@@ -221,7 +221,9 @@ type Agent struct {
 	denyMirrorStop context.CancelFunc
 	// certRenewStop ends the node cert renewal loop (cert_renew.go).
 	certRenewStop context.CancelFunc
-	denyHits      *denyHitRecorder
+	// caPinsStop ends the role-pins file poll (ca_pins.go), nil without it.
+	caPinsStop context.CancelFunc
+	denyHits   *denyHitRecorder
 	// lastControlPlaneTLSLogUnix is when this agent last logged a
 	// control-plane call that failed in TLS (peer_tls_error.go).
 	lastControlPlaneTLSLogUnix atomic.Int64
@@ -272,6 +274,9 @@ type Agent struct {
 	// peer's certificate (IngressClientForPeer): the calls only a remote
 	// cell's gateways answer (gateway_calls.go).
 	gatewayClients peerClientCache
+	// dataPlane binds a dial to a worker or a gateway to that role in the
+	// peer's certificate (peer_dial.go); nil without role pins.
+	dataPlane *dataPlanePeers
 	// serverProven is set once a server has proven its role to this node:
 	// from then on, servers whose certificates name no role never stand
 	// for the whole server tier (FetchSigningKeys).
@@ -302,6 +307,9 @@ type Agent struct {
 	// contact is the last successful control-plane exchange, for /ready
 	// (readiness.go).
 	contact agentContact
+	// cellDown is when this remote-mode node first saw its cell link
+	// down (CellLink.DownSince).
+	cellDown cellLinkDown
 	// leaderProbeHook stands in for Leader in readiness tests. Always nil
 	// in production.
 	leaderProbeHook func() string
@@ -346,6 +354,10 @@ func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitte
 	if clusterTLS != nil && clusterTLS.NodeID() != nodeID {
 		return nil, fmt.Errorf("cluster.NewAgent: node certificate identity %q does not match node id %q", clusterTLS.NodeID(), nodeID)
 	}
+	// Role pins before any listener or dial (ca_pins.go).
+	if err := clusterTLS.usePins(cfg.ClusterCAPinsFile, logger); err != nil {
+		return nil, fmt.Errorf("cluster.NewAgent: %w", err)
+	}
 
 	commitTimeout := cfg.ClusterRaftCommitTimeout
 	if commitTimeout <= 0 {
@@ -367,11 +379,16 @@ func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitte
 		// Same idle-pool sizing as Cluster.internalClient — workers are the
 		// nodes that forward to the leader, so under-pooling here is what
 		// produced the leader_forward p90 tail.
+		tr := newInternalTransport(clusterTLS.clientConfig())
+		clusterTLS.trackTransport(tr)
 		a.internalClient = &http.Client{
 			Timeout:   commitTimeout + 2*time.Second,
-			Transport: newInternalTransport(clusterTLS.clientConfig()),
+			Transport: tr,
 		}
 		a.mtlsProxies = newProxyCache(logger)
+		if clusterTLS.pinned() {
+			a.dataPlane = newDataPlanePeers(logger)
+		}
 		is, err := startInternalServer(cfg.ClusterInternalListenAddr, clusterTLS, a.ApplyEncoded, logger)
 		if err != nil {
 			return nil, fmt.Errorf("cluster.NewAgent: internal server: %w", err)
@@ -448,6 +465,7 @@ func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitte
 	if clusterTLS != nil && !cfg.ClusterExternalCA {
 		a.certRenewStop = startCertRenewer(&certRenewer{tls: clusterTLS, nodeID: nodeID, logger: logger, renew: a.renewViaServers})
 	}
+	a.caPinsStop = clusterTLS.startPinsWatch()
 	a.startUpgradeNode()
 	return a, nil
 }
@@ -510,7 +528,29 @@ func (a *Agent) PeerDialMember(m Member) (*http.Client, string, error) {
 		}
 		m = own
 	}
+	if p := a.boundPeers(m.NodeID); p != nil {
+		client := p.client(a.internalClient, m.NodeID)
+		if client == nil {
+			return nil, "", ErrPeerInternalURLRequired
+		}
+		return PeerDialCached(m, a.internalClient, client)
+	}
 	return PeerDialCached(m, a.internalClient, a.ClientForPeer(m.NodeID))
+}
+
+// boundPeers is the role-bound set (dataPlanePeers) for a dial to nodeID:
+// by the role this node's own gossip gives it, never one a caller or the
+// cell names. nil without role pins, and for a member the gossip names a
+// server or does not hold, which is dialed as before.
+func (a *Agent) boundPeers(nodeID string) *roleBoundPeers {
+	if a.dataPlane == nil || a.gossip == nil {
+		return nil
+	}
+	m, ok := a.gossip.lookupMember(strings.TrimSpace(nodeID))
+	if !ok {
+		return nil
+	}
+	return a.dataPlane.forRole(m.Role)
 }
 
 func (a *Agent) invalidatePeerClient(nodeID string) {
@@ -520,6 +560,7 @@ func (a *Agent) invalidatePeerClient(nodeID string) {
 	a.peerClients.invalidate(nodeID)
 	a.serverClients.invalidate(nodeID)
 	a.gatewayClients.invalidate(nodeID)
+	a.dataPlane.invalidate(nodeID)
 	a.mtlsProxies.invalidate(nodeID)
 }
 
@@ -1335,6 +1376,10 @@ func (a *Agent) ForwardHTTP(target Endpoint, w http.ResponseWriter, r *http.Requ
 		target = Endpoint{NodeID: m.NodeID, InternalURL: m.InternalURL, APIURL: m.APIURL}
 	}
 	SetPeerNodeIDHeader(r, a.nodeID)
+	if p := a.boundPeers(target.NodeID); p != nil {
+		forwardHTTPWithMetrics(p.proxies, func(id string) *http.Client { return p.client(a.internalClient, id) }, target, w, r)
+		return
+	}
 	forwardHTTPWithMetrics(a.mtlsProxies, a.ClientForPeer, target, w, r)
 }
 
@@ -1502,11 +1547,21 @@ func (a *Agent) PlacementViewForShards(filter PlacementShardFilter) ([]Placement
 	return out, v
 }
 
-// maxPlacementPages bounds the page walk. At MaxPlacementPageLimit rows per
-// page this covers far more than the 100k-sandbox target; it exists so a
-// control plane that keeps emitting cursors cannot spin a reconcile tick
-// forever.
+// maxPlacementPages bounds the page walk. At agentPlacementPageLimit rows
+// per page it covers 1,024,000 rows, ten times the 100k-sandbox target; it
+// exists so a control plane that keeps emitting cursors cannot spin a
+// reconcile tick forever.
 const maxPlacementPages = 1024
+
+// agentPlacementPageLimit is the page size of the agent's walk. The server
+// builds each page under its FSM read lock, and Raft applies wait for that
+// lock: about 2.5 us a row (clone plus the byte-budget marshal), so the
+// server's 5000-row maximum held it about 12 ms a page (20 ms at worst) on
+// 100k wide rows, and 1000 rows about 2.6 ms. The server's work for the
+// whole walk is the same at any page size (about 250 ms at 100k); the
+// price is one round trip a page, 100 instead of 20 at 100k, and a full
+// walk runs only at a feed's start and after a resnapshot.
+const agentPlacementPageLimit = DefaultPlacementPageLimit
 
 // fetchPlacementPages walks the paged endpoint until the cursor is exhausted.
 // Every response stays inside the JSON size ceiling, which one unbounded read
@@ -1517,7 +1572,7 @@ const maxPlacementPages = 1024
 // the walk rather than looping.
 func (a *Agent) fetchPlacementPages(filter PlacementShardFilter) ([]Placement, error) {
 	var out []Placement
-	req := PlacementPageRequest{Limit: MaxPlacementPageLimit, ShardFilter: filter}
+	req := PlacementPageRequest{Limit: agentPlacementPageLimit, ShardFilter: filter}
 	for page := 0; page < maxPlacementPages; page++ {
 		ctx, cancel := context.WithTimeout(context.Background(), controlPlanePlacementRequestTimeout)
 		var resp PlacementPageResponse
@@ -1734,6 +1789,9 @@ func (a *Agent) Close() error {
 	if a.certRenewStop != nil {
 		a.certRenewStop()
 	}
+	if a.caPinsStop != nil {
+		a.caPinsStop()
+	}
 	if a.denyMirrorStop != nil {
 		a.denyMirrorStop()
 	}
@@ -1844,6 +1902,11 @@ func (a *Agent) doControlPlaneBytes(ctx context.Context, method, publicPath, int
 	members := a.controlPlaneMembers()
 	if len(members) == 0 {
 		a.logNoControlPlaneMembers(method, publicPath, internalPath)
+		if a.link != nil {
+			// A gateway drops a cell node from its view when its last
+			// session to it ends, so an empty view is a cut link.
+			return fmt.Errorf("%w: no cell node in view", ErrOrchestratorUnreachable)
+		}
 		return errors.New("cluster agent: no live server-role control-plane members")
 	}
 	leaderCall := isLeaderCall(internalPath)
@@ -1851,6 +1914,12 @@ func (a *Agent) doControlPlaneBytes(ctx context.Context, method, publicPath, int
 		members = a.leaderFirst(members)
 	}
 	var firstErr error
+	// reached turns true for good once a try may have got to a cell node.
+	// Only a remote-mode call that reached none is ErrOrchestratorUnreachable
+	// ("nothing ran"); one that may have run keeps its own error, so the
+	// answer never claims less than may have happened (see
+	// ErrOrchestratorUnreachable for what makes a retried create safe).
+	reached := false
 	for _, m := range members {
 		err := a.tryControlPlaneMember(ctx, m, method, publicPath, internalPath, body, out)
 		// A gateway that holds no session to m refused before any byte
@@ -1874,12 +1943,18 @@ func (a *Agent) doControlPlaneBytes(ctx context.Context, method, publicPath, int
 		if leaderCall && errors.Is(err, ErrNotLeader) {
 			agentNotLeaderTotal.Add(1)
 		}
+		if !neverReachedPeer(err) {
+			reached = true
+		}
 		if isStatus(err, http.StatusServiceUnavailable) || errors.Is(err, ErrNotLeader) || neverReachedPeer(err) {
 			continue
 		}
 		return err
 	}
 	if firstErr != nil {
+		if a.link != nil && !reached {
+			return fmt.Errorf("%w: %w", ErrOrchestratorUnreachable, firstErr)
+		}
 		return firstErr
 	}
 	return ErrNotLeader

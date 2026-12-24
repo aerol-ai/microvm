@@ -720,6 +720,15 @@ func (w *linkWitness) heard() bool {
 	return !w.last.IsZero() && w.now().Sub(w.last) <= linkReportAlive
 }
 
+// everHeard reports whether any gateway has reported since this process
+// started. Before the first report the member list holds no data-plane
+// node, which is not the same as a data plane that is gone.
+func (w *linkWitness) everHeard() bool {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return !w.last.IsZero()
+}
+
 // reportedWithin reports whether a gateway named nodeID in the last d.
 func (w *linkWitness) reportedWithin(nodeID string, d time.Duration) bool {
 	w.mu.RLock()

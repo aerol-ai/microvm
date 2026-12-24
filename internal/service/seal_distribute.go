@@ -1177,7 +1177,7 @@ func (s *Service) UpsertClusterSecretBlob(ctx context.Context, blob secrets.Secr
 	if err := validatePeerSecretBlob(ctx, s, blob, originatorNodeID); err != nil {
 		return err
 	}
-	if err := newSecretBlobStore(s.store).Put(ctx, blob); err != nil {
+	if err := s.secretRowStore().Put(ctx, blob); err != nil {
 		if errors.Is(err, store.ErrClusterSecretTombBlocksPut) {
 			return fmt.Errorf("%w: %v", ErrInvalidClusterSecretBlob, err)
 		}

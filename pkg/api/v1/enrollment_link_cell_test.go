@@ -372,16 +372,24 @@ func TestEnrollmentNodeWriteAsksTheLeader(t *testing.T) {
 
 // leaderSideStub is enrollStub as the server a follower asks: leader names
 // the raft leader, self this server. catchingUp is a server that has not
-// yet applied its log after a restart.
+// yet applied its log after a restart; notReady is a leader whose term's
+// barrier has not returned (cluster.LeaderReadGate).
 type leaderSideStub struct {
 	*enrollStub
 	leader, self string
 	catchingUp   bool
+	notReady     bool
 }
 
 func (c *leaderSideStub) Leader() string              { return c.leader }
 func (c *leaderSideStub) SelfNodeID() string          { return c.self }
 func (c *leaderSideStub) PlacementViewCaughtUp() bool { return !c.catchingUp }
+func (c *leaderSideStub) LeaderReadReady(context.Context) error {
+	if c.notReady {
+		return cluster.ErrLeaderReadNotReady
+	}
+	return nil
+}
 
 // The leader's side of the check answers from its own copy, and only while
 // it is the leader; it never answers 404, which the asker takes for an
@@ -423,7 +431,10 @@ func TestInternalEnrollmentNodeAnswersOnlyOnTheLeader(t *testing.T) {
 		// A leader that restarted and won the election before applying its
 		// log may not hold a worker admitted just before: "unknown" from it
 		// would reach the operator as a 404 (round 4 of the #1965 review).
-		"a leader not caught up":     {&leaderSideStub{enrollStub: newEnrollStub(), leader: "srv-0", self: "srv-0", catchingUp: true}, "wkr-1", http.StatusServiceUnavailable, "catching up"},
+		"a leader not caught up": {&leaderSideStub{enrollStub: newEnrollStub(), leader: "srv-0", self: "srv-0", catchingUp: true}, "wkr-1", http.StatusServiceUnavailable, "catching up"},
+		// A follower that won the election before it applied a worker the
+		// old leader admitted: its "unknown" waits for its term's barrier.
+		"a leader not ready":         {&leaderSideStub{enrollStub: newEnrollStub(), leader: "srv-0", self: "srv-0", notReady: true}, "wkr-1", http.StatusServiceUnavailable, "election"},
 		"a node that cannot tell":    {newJoinStub(), "pod-9", http.StatusServiceUnavailable, "not a cluster server"},
 		"an empty id":                {leader, " ", http.StatusBadRequest, "invalid node id"},
 		"an id longer than any node": {leader, strings.Repeat("a", enrollNodeIDMaxBytes+1), http.StatusBadRequest, "invalid node id"},
