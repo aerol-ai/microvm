@@ -355,6 +355,9 @@ func (s *Service) StartAPITokens(ctx context.Context) error {
 				SyncInterval: s.cfg.IdentitySyncInterval,
 				MaxStale:     s.cfg.IdentityMaxStale,
 				Logger:       s.logger,
+				// Only a remote cell's gateways and workers check the
+				// records: there the orchestrator that serves them is Aerol's.
+				RecordKeys: s.tokenRecordKeys(),
 			})
 			s.apiTokenMirror = m
 			go m.Run(ctx)

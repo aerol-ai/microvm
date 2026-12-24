@@ -1159,13 +1159,25 @@ anyone but the gateway signer's service account.
 
 ## SandboxdGatewayKeysRefused
 
-**What it means.** A gateway or worker refused signed key entries the data
-ring did not sign, or two keys under one key id. This alert is the same
-rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name
-and its runbook: [Gateway keys refused](secrets-and-audit.md#gateway-keys-refused).
+**What it means.** A gateway or worker refused signed key entries or a
+revoked-token list the data ring did not sign, two keys under one key id,
+or dropped revocations from a full list. This alert is the same rule as
+in `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Gateway keys refused](secrets-and-audit.md#gateway-keys-refused).
 
 **Check.** Read the node's ring with `sandboxd key status` and compare it
 with the gateways'.
+
+## SandboxdTokenRecordRefused
+
+**What it means.** A gateway or worker of a remote cell refused API token
+records the cell served: no gateway signed them as they stand, or they
+were signed for another cell. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Token record refused](secrets-and-audit.md#token-record-refused).
+
+**Check.** Read the pod's log for "refused an API token record": each line
+names the token id and the reason.
 
 ## SandboxdClusterBrakeHeld
 

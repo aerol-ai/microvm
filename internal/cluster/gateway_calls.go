@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -98,13 +99,16 @@ func (a *Agent) doGatewayJSON(ctx context.Context, method, path string, in, out 
 }
 
 // FetchGatewayKeysFromGateways reads the signed key entries from the
-// first gateway that holds some. A node keeps the highest generation it
-// has verified from any source, so one gateway's answer is enough; a
-// gateway a pass behind the Secret is caught up on the next read.
-func (a *Agent) FetchGatewayKeysFromGateways(ctx context.Context) (GatewayKeys, error) {
-	var out GatewayKeys
-	if err := a.doGatewayJSON(ctx, http.MethodGet, PublicInternalGatewayKeysPath, nil, &out); err != nil {
-		return GatewayKeys{}, err
+// first gateway that holds some, with its revoked list when its Secret
+// generation is above revokedAfter (RevokedAfterParam). A node keeps the
+// highest generation it has verified from any source, so one gateway's
+// answer is enough; a gateway a pass behind the Secret is caught up on the
+// next read.
+func (a *Agent) FetchGatewayKeysFromGateways(ctx context.Context, revokedAfter uint64) (GatewayKeysAnswer, error) {
+	var out GatewayKeysAnswer
+	path := PublicInternalGatewayKeysPath + "?" + RevokedAfterParam + "=" + strconv.FormatUint(revokedAfter, 10)
+	if err := a.doGatewayJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return GatewayKeysAnswer{}, err
 	}
 	return out, nil
 }

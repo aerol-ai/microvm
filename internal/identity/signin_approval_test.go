@@ -106,8 +106,9 @@ func TestSignInApprovalEncodeRefuses(t *testing.T) {
 		"no approver":            with(func(a *SignInApproval) { a.Approver = "" }),
 		"approver too long":      with(func(a *SignInApproval) { a.Approver = strings.Repeat("a", MaxApproverLen+1) }),
 	}
-	// Nothing in the approver may move the terminal, split a log line or
-	// turn the text around when the approve command prints it.
+	// Nothing in the approver may move the terminal, split a log line,
+	// turn the text around or hide in it when the approve command prints
+	// it.
 	for name, approver := range map[string]string{
 		"a newline":             "alice\nroot",
 		"an escape":             "alice\x1b[2J",
@@ -122,6 +123,10 @@ func TestSignInApprovalEncodeRefuses(t *testing.T) {
 		"a bidi override":       "alice\u202eexe.txt",
 		"a bidi isolate":        "alice\u2066x\u2069",
 		"an Arabic letter mark": "alice\u061c",
+		"a zero-width space":    "ali\u200bce",
+		"a byte order mark":     "\ufeffalice",
+		"a zero-width joiner":   "ali\u200dce",
+		"a soft hyphen":         "ali\u00adce",
 	} {
 		cases["approver with "+name] = with(func(a *SignInApproval) { a.Approver = approver })
 	}

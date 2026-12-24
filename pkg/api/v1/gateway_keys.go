@@ -3,7 +3,9 @@ package v1
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"strconv"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
@@ -30,7 +32,12 @@ func (h *handlers) clusterInternalGatewayKeys(w http.ResponseWriter, r *http.Req
 	// A signer gateway answers with its own entries: during a link cut it
 	// is a worker's only source (condition 5). 503 while it holds no state,
 	// so the worker reads the next gateway.
-	if rec, signer, err := h.deps.Service.GatewayKeysFromSigner(); signer {
+	after, err := revokedAfter(r)
+	if err != nil {
+		apihttp.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if rec, signer, err := h.deps.Service.GatewayKeysFromSigner(after); signer {
 		if err != nil {
 			apihttp.WriteError(w, http.StatusServiceUnavailable, err.Error())
 			return
@@ -101,4 +108,18 @@ func gatewayKeysWriteStatus(err error) int {
 		return http.StatusConflict
 	}
 	return http.StatusServiceUnavailable
+}
+
+// revokedAfter reads cluster.RevokedAfterParam: the Secret generation
+// whose revoked list the reader holds, 0 when it holds none.
+func revokedAfter(r *http.Request) (uint64, error) {
+	v := r.URL.Query().Get(cluster.RevokedAfterParam)
+	if v == "" {
+		return 0, nil
+	}
+	n, err := strconv.ParseUint(v, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a whole number", cluster.RevokedAfterParam)
+	}
+	return n, nil
 }

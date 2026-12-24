@@ -81,8 +81,8 @@ func (c *execCell) readCount() int {
 	return c.reads
 }
 
-func (c *execCell) FetchGatewayKeysFromGateways(context.Context) (cluster.GatewayKeys, error) {
-	return cluster.GatewayKeys{}, errors.New("no gateway answered")
+func (c *execCell) FetchGatewayKeysFromGateways(context.Context, uint64) (cluster.GatewayKeysAnswer, error) {
+	return cluster.GatewayKeysAnswer{}, errors.New("no gateway answered")
 }
 
 func (c *execCell) PublishGatewayKeys(_ context.Context, k cluster.GatewayKeys) (cluster.GatewayKeys, error) {

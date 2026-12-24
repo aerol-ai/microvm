@@ -901,12 +901,14 @@ func TestSignerApprovalSigner(t *testing.T) {
 
 // The revoked list is served from the last good read, even past FreshFor:
 // a list read before an outage still names tokens the customer revoked.
-// A caller's copy is its own. A Secret found empty drops it.
+// It comes signed by the data ring for its generation, one signature per
+// generation and ring key, and a caller's copy is its own. A Secret found
+// empty drops it.
 func TestSignerRevoked(t *testing.T) {
 	ring, f, clock := dataRing(t), emptySecret(), newClock()
 	g := signerOn(t, f, ring, clock)
-	if l, ok := g.Revoked(); ok || l != nil {
-		t.Fatalf("before a read: %v, %v", l, ok)
+	if l, err := g.RevokedList(); !errors.Is(err, ErrNotSigning) || l.Revoked != nil {
+		t.Fatalf("before a read: %+v, %v", l, err)
 	}
 	st := goodState()
 	st.ApprovalKeys = []ApprovalKey{{ID: TokenKeyIDBit | 3, Seed: key(10), Created: 1_800_000_000}}
@@ -917,18 +919,62 @@ func TestSignerRevoked(t *testing.T) {
 	}
 	f.set(func(f *fakeAPI) { f.data = map[string]any{SecretDataKey: base64.StdEncoding.EncodeToString(sealed)} })
 	mustSync(t, g, 4, true)
-	l, ok := g.Revoked()
-	if !ok || !reflect.DeepEqual(l, st.Revoked) {
-		t.Fatalf("Revoked = %v, %v", l, ok)
+	verifyKeys, err := signing.NewKeySet(ring.RingVerifyKeys()...)
+	if err != nil {
+		t.Fatal(err)
 	}
-	l["tok_0000000000aa"] = 1
+	l, err := g.RevokedList()
+	if err != nil || l.Generation != 4 || !reflect.DeepEqual(l.Revoked, st.Revoked) {
+		t.Fatalf("RevokedList = %+v, %v", l, err)
+	}
+	if gen, err := VerifyRevoked(verifyKeys, l.Revoked, l.Signed); err != nil || gen != 4 {
+		t.Fatalf("the list does not verify: %d, %v", gen, err)
+	}
+	again, _ := g.RevokedList()
+	if !bytes.Equal(again.Signed, l.Signed) {
+		t.Fatal("two reads of one generation signed twice")
+	}
+	l.Revoked["tok_0000000000aa"] = 1
+	l.Signed[0] ^= 1
 	f.set(func(f *fakeAPI) { f.code = http.StatusInternalServerError })
 	clock.add(FreshFor + time.Minute)
 	if _, err := g.Sync(context.Background(), 4, true); err == nil {
 		t.Fatal("a failed read passed")
 	}
-	if l, ok := g.Revoked(); !ok || !reflect.DeepEqual(l, st.Revoked) {
-		t.Fatalf("after FreshFor, or after a caller's change: %v, %v", l, ok)
+	l, err = g.RevokedList()
+	if err != nil || !reflect.DeepEqual(l.Revoked, st.Revoked) || !bytes.Equal(l.Signed, again.Signed) {
+		t.Fatalf("after FreshFor, or after a caller's change: %+v, %v", l, err)
+	}
+	// A ring promote: the same generation, signed again under the new key.
+	if err := ring.SetRing([]secrets.RingKey{{ID: 0}, {ID: 1, Key: key(3), Current: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if l, err = g.RevokedList(); err != nil || bytes.Equal(l.Signed, again.Signed) {
+		t.Fatalf("after a promote: %v, the same signature", err)
+	}
+	// A new generation under the same ring key is signed again, never
+	// answered with the last generation's signature.
+	st5 := st
+	st5.Generation = 5
+	st5.Revoked = map[string]int64{"tok_0123456789ab": clock.now().Unix() + 3600, "tok_0123456789ac": clock.now().Unix() + 7200}
+	sealed5, _, err := Seal(ring, "aerolvm/t-gateway-signer", st5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.set(func(f *fakeAPI) {
+		f.code, f.data = 0, map[string]any{SecretDataKey: base64.StdEncoding.EncodeToString(sealed5)}
+	})
+	mustSync(t, g, 5, true)
+	verifyKeys, err = signing.NewKeySet(ring.RingVerifyKeys()...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l5, err := g.RevokedList()
+	if err != nil || l5.Generation != 5 || len(l5.Revoked) != 2 {
+		t.Fatalf("generation 5 = %+v, %v", l5, err)
+	}
+	if gen, err := VerifyRevoked(verifyKeys, l5.Revoked, l5.Signed); err != nil || gen != 5 {
+		t.Fatalf("generation 5 does not verify: %d, %v", gen, err)
 	}
 	// A wiped Secret, and no word from the cell yet: the gateway drops
 	// what it held and has no list to serve.
@@ -936,8 +982,8 @@ func TestSignerRevoked(t *testing.T) {
 	if st := mustSync(t, g, 0, false); st.Phase != PhaseWaitingForCell {
 		t.Fatalf("after a wipe: %+v", st)
 	}
-	if l, ok := g.Revoked(); ok || l != nil {
-		t.Fatalf("after a wipe: %v, %v", l, ok)
+	if l, err := g.RevokedList(); !errors.Is(err, ErrNotSigning) {
+		t.Fatalf("after a wipe: %+v, %v", l, err)
 	}
 }
 

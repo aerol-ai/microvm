@@ -72,6 +72,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -189,6 +190,16 @@ func (e Entry) TokenKeyID() (kid uint32, ok bool) {
 	return n, err == nil
 }
 
+// GatewayKeyID is the kid of a key a gateway makes: a sandbox-token or an
+// approval entry's. ok is false for a cloud-identity entry.
+func (e Entry) GatewayKeyID() (kid uint32, ok bool) {
+	if e.Use != UseSandboxToken && e.Use != UseApproval {
+		return 0, false
+	}
+	n, err := parseGatewayKeyID(e.Use, e.KeyID)
+	return n, err == nil
+}
+
 // Encode returns e's payload, or an error naming the field that breaks the
 // layout's rules.
 func Encode(e Entry) ([]byte, error) {
@@ -260,6 +271,14 @@ func Sign(ring crypto.Signer, e Entry) ([]byte, error) {
 // refuses an entry for any use but use. It checks no generation and no
 // NotAfter: those are the reader's, which holds the set.
 func Verify(ring signing.KeySet, use Use, signed []byte) (Entry, string, error) {
+	return VerifyFor(ring, []Use{use}, signed)
+}
+
+// VerifyFor is Verify for a reader that files entries of more than one use
+// apart (a data node holds sandbox-token and approval keys from one
+// answer): one signature check, and an entry whose use is not in uses is
+// refused, as Verify refuses one.
+func VerifyFor(ring signing.KeySet, uses []Use, signed []byte) (Entry, string, error) {
 	p, root, err := signing.Verify(ring, signing.KindSigningKey, signed)
 	if err != nil {
 		return Entry{}, "", fmt.Errorf("signed key: %w", err)
@@ -268,8 +287,8 @@ func Verify(ring signing.KeySet, use Use, signed []byte) (Entry, string, error) 
 	if err != nil {
 		return Entry{}, "", err
 	}
-	if e.Use != use {
-		return Entry{}, "", fmt.Errorf("%w: %s, want %s", ErrWrongUse, e.Use, use)
+	if !slices.Contains(uses, e.Use) {
+		return Entry{}, "", fmt.Errorf("%w: %s, want %v", ErrWrongUse, e.Use, uses)
 	}
 	return e, root, nil
 }

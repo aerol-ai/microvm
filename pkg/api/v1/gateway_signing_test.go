@@ -147,17 +147,33 @@ func TestSignRouteAtAGateway(t *testing.T) {
 // worker reads during a link cut (condition 5); 503 while it holds no
 // state, so the worker reads the next gateway.
 func TestGatewayKeysReadAtAGateway(t *testing.T) {
-	read := func(h *handlers) *httptest.ResponseRecorder {
+	read := func(h *handlers, query string) *httptest.ResponseRecorder {
 		rr := httptest.NewRecorder()
-		h.clusterInternalGatewayKeys(rr, asRolePeer(httptest.NewRequest(http.MethodGet, cluster.PublicInternalGatewayKeysPath, nil), "wkr-1", cluster.JoinRoleWorker))
+		h.clusterInternalGatewayKeys(rr, asRolePeer(httptest.NewRequest(http.MethodGet, cluster.PublicInternalGatewayKeysPath+query, nil), "wkr-1", cluster.JoinRoleWorker))
 		return rr
 	}
-	rr := read(signerGatewayHandlers(t, true))
-	var got cluster.GatewayKeys
-	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &got) != nil || got.Generation != 1 || len(got.Entries) != 1 {
+	h := signerGatewayHandlers(t, true)
+	// A sandbox-token entry and an approval entry, and the Secret's
+	// revoked list (none yet) signed at its generation, for a reader that
+	// holds no list.
+	rr := read(h, "")
+	var got cluster.GatewayKeysAnswer
+	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &got) != nil || got.Generation != 1 || len(got.Entries) != 2 ||
+		len(got.Revoked) != 0 || len(got.RevokedSigned) == 0 {
 		t.Fatalf("a signer gateway = %d %s", rr.Code, rr.Body.String())
 	}
-	if rr := read(signerGatewayHandlers(t, false)); rr.Code != http.StatusServiceUnavailable {
+	// A reader that holds generation 1's list gets the entries alone.
+	rr = read(h, "?"+cluster.RevokedAfterParam+"=1")
+	got = cluster.GatewayKeysAnswer{}
+	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &got) != nil || len(got.Entries) != 2 || got.RevokedSigned != nil {
+		t.Fatalf("revoked_after=1 = %d %s", rr.Code, rr.Body.String())
+	}
+	for _, bad := range []string{"-1", "x", "1.5", "18446744073709551616"} {
+		if rr := read(h, "?"+cluster.RevokedAfterParam+"="+bad); rr.Code != http.StatusBadRequest {
+			t.Fatalf("revoked_after=%s = %d %s", bad, rr.Code, rr.Body.String())
+		}
+	}
+	if rr := read(signerGatewayHandlers(t, false), ""); rr.Code != http.StatusServiceUnavailable {
 		t.Fatalf("a gateway with no state = %d %s", rr.Code, rr.Body.String())
 	}
 }

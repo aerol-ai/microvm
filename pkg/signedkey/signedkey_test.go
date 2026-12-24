@@ -335,6 +335,34 @@ func TestVerify(t *testing.T) {
 			t.Errorf("%s: Verify = %+v, %q, %v; want %v", c.name, e, by, err, c.want)
 		}
 	}
+
+	// VerifyFor takes an entry of any use it names, with one check, and
+	// refuses the rest as Verify does.
+	both := []Use{UseSandboxToken, UseApproval}
+	for _, c := range []struct {
+		signed []byte
+		want   Entry
+	}{{signedTok, tok}, {signedAppr, appr}} {
+		if got, by, err := VerifyFor(roots, both, c.signed); err != nil || !equalEntry(got, c.want) || by != wantRoot {
+			t.Fatalf("VerifyFor(%s) = %+v, %s, %v", c.want.Use, got, by, err)
+		}
+	}
+	for _, c := range []struct {
+		name   string
+		signed []byte
+		uses   []Use
+		want   error
+	}{
+		{"identity entry, gateway uses", signedID, both, ErrWrongUse},
+		{"no use", signedTok, nil, ErrWrongUse},
+		{"not signed by the ring", added, both, signing.ErrUnknownKey},
+		{"a changed byte", changed, both, signing.ErrBadSignature},
+		{"no entry", badPayload, both, ErrMalformed},
+	} {
+		if e, by, err := VerifyFor(roots, c.uses, c.signed); !errors.Is(err, c.want) || by != "" {
+			t.Errorf("%s: VerifyFor = %+v, %q, %v; want %v", c.name, e, by, err, c.want)
+		}
+	}
 }
 
 func TestEntryHelpers(t *testing.T) {
@@ -368,6 +396,19 @@ func TestEntryHelpers(t *testing.T) {
 	}
 	if _, ok := numeric.TokenKeyID(); ok {
 		t.Fatal("an identity entry with an all-digit kid has a token kid")
+	}
+	// GatewayKeyID reads both kinds of key a gateway makes, and no other.
+	if kid, ok := approvalEntry().GatewayKeyID(); !ok || kid != 1<<30|2 {
+		t.Fatalf("approval GatewayKeyID = %d, %v", kid, ok)
+	}
+	if kid, ok := tokenEntry().GatewayKeyID(); !ok || kid != 1<<30|1 {
+		t.Fatalf("token GatewayKeyID = %d, %v", kid, ok)
+	}
+	if _, ok := numeric.GatewayKeyID(); ok {
+		t.Fatal("an identity entry has a gateway kid")
+	}
+	if _, ok := bad.GatewayKeyID(); ok {
+		t.Fatal("a bad kid parsed as a gateway kid")
 	}
 	for _, c := range []struct {
 		notAfter time.Time

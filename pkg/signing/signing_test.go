@@ -162,6 +162,7 @@ var contractKinds = []string{
 	KindSigningKey,
 	KindTokenRecord,
 	KindSignInApproval,
+	KindRevokedTokens,
 }
 
 // TestContract is the one contract every kind and every key type keeps

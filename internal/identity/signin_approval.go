@@ -251,14 +251,16 @@ func (a SignInApproval) check() error {
 
 // unprintableRune finds the first rune of s that may not be shown to an
 // admin: invalid UTF-8 (a lone 0x9B is a terminal's CSI), a C0 or C1
-// control or DEL, a line or paragraph separator, or a bidi control, which
-// reorders what a terminal shows.
+// control or DEL, a line or paragraph separator, or a format character
+// (Cf). Cf holds the bidi controls, which reorder what a terminal shows,
+// and the invisible ones (U+200B zero-width space, U+FEFF), with which
+// two approvers that differ look the same.
 func unprintableRune(s string) (rune, bool) {
 	if !utf8.ValidString(s) {
 		return utf8.RuneError, true
 	}
 	for _, r := range s {
-		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) || unicode.In(r, unicode.Zl, unicode.Zp) {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
 			return r, true
 		}
 	}

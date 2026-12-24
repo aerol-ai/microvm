@@ -12,6 +12,28 @@ import (
 // gateway_keys.go).
 const PublicInternalGatewayKeysPath = "/v1/cluster/internal/gateway-keys"
 
+// GatewayKeysAnswer is a signer gateway's answer on the feed route: its
+// entries and, when the reader holds an older one (RevokedAfterParam), the
+// revoked API tokens of its Secret (Phase 4i: token id to the token's
+// expiry, Unix seconds) with the data ring's signature over them and the
+// Secret's generation (internal/gatewaysigner SignRevoked). A server
+// answers GatewayKeys alone: the revoked list never enters the FSM record,
+// so the cell, which Aerol runs, neither holds nor serves it.
+type GatewayKeysAnswer struct {
+	GatewayKeys
+	Revoked       map[string]int64 `json:"revoked,omitempty"`
+	RevokedSigned []byte           `json:"revoked_signed,omitempty"`
+}
+
+// RevokedAfterParam is the feed's query parameter: the highest Secret
+// generation whose revoked list the reader holds. A signer gateway sends
+// its list only when its own generation is above it, so a steady cell
+// sends none (the list can hold 20,000 ids and every node reads the feed
+// each minute). Every Secret write raises the generation, so a new
+// revocation always is. The list's signature names its generation, so no
+// one without the data ring can move a reader past a list it never saw.
+const RevokedAfterParam = "revoked_after"
+
 // PublishGatewayKeys has the leader write k: a remote gateway's call,
 // after it wrote its signing Secret. It goes only to servers that prove
 // their role (doServerJSON), and is tried on the next server until the

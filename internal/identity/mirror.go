@@ -127,6 +127,10 @@ type MirrorConfig struct {
 	Rand func() float64
 	// Sleep waits d or until ctx ends; false means ctx ended.
 	Sleep func(ctx context.Context, d time.Duration) bool
+	// RecordKeys turns on the check of a split cell's signed records
+	// (record_gate.go): set on a remote cell's gateways and workers only.
+	// nil everywhere else, and a lookup is the map read it always was.
+	RecordKeys RecordKeys
 }
 
 func (c MirrorConfig) withDefaults() MirrorConfig {
@@ -179,6 +183,9 @@ type TokenMirror struct {
 	cursor uint64
 	synced bool
 
+	// gate checks each record a lookup returns; nil off a split cell.
+	gate *recordGate
+
 	// needResync: the next Sync page-walks. forced: the server asked for it
 	// (a resnapshot), so the run loop waits the spread first. Only the
 	// first sync at boot walks at once.
@@ -195,19 +202,25 @@ type TokenMirror struct {
 // Sync) completes its first page walk, and is never fresh before that.
 func NewTokenMirror(feed TokenFeed, cfg MirrorConfig) *TokenMirror {
 	cfg = cfg.withDefaults()
-	m := &TokenMirror{feed: feed, cfg: cfg, started: cfg.Now(), rows: map[string]TokenRecord{}}
+	m := &TokenMirror{feed: feed, cfg: cfg, started: cfg.Now(), rows: map[string]TokenRecord{}, gate: newRecordGate(cfg.RecordKeys, cfg.Logger)}
 	m.needResync.Store(true)
 	return m
 }
 
 // LookupToken answers from the copy. fresh is false before the first sync
-// and once the copy is older than MaxStale.
+// and once the copy is older than MaxStale. On a split cell a record the
+// customer's gateways did not sign as it stands, or revoked, is not found
+// (record_gate.go).
 func (m *TokenMirror) LookupToken(id string) (TokenRecord, bool, bool) {
 	m.mu.RLock()
 	rec, ok := m.rows[id]
 	synced := m.synced
 	m.mu.RUnlock()
-	return rec, ok, synced && m.age() <= m.cfg.MaxStale
+	fresh := synced && m.age() <= m.cfg.MaxStale
+	if ok && m.gate != nil && !m.gate.allow(rec) {
+		return TokenRecord{}, false, fresh
+	}
+	return rec, ok, fresh
 }
 
 // Age is how long since the copy was last known current. Before the first
@@ -312,14 +325,19 @@ func (m *TokenMirror) poll(ctx context.Context) error {
 			m.requestResnapshot(since, resp.Floor)
 			return errResnapshot
 		}
+		var gone []string
 		m.mu.Lock()
 		for _, ch := range resp.Changes {
 			mergeTokenChange(m.rows, ch)
+			if _, ok := m.rows[ch.ID]; !ok {
+				gone = append(gone, ch.ID)
+			}
 		}
 		if resp.Next > m.cursor {
 			m.cursor = resp.Next
 		}
 		m.mu.Unlock()
+		m.gate.forget(gone...)
 		if !resp.More {
 			m.markSynced()
 			return nil
@@ -400,6 +418,9 @@ func (m *TokenMirror) resync(ctx context.Context) error {
 	m.rows = rows
 	m.cursor = cursor
 	m.synced = true
+	// Under mu: a poll may change the rows once they are the copy. The
+	// gate never takes mu, so the order is safe.
+	m.gate.retain(rows)
 	m.mu.Unlock()
 	m.needResync.Store(false)
 	m.forced.Store(false)

@@ -86,6 +86,8 @@ type cellState struct {
 	racer     *cluster.GatewayKeys
 	publishes int
 	cellReads int
+	// gatewayReads is each gateway read's revoked_after.
+	gatewayReads []uint64
 }
 
 func (st *cellState) setRecord(k cluster.GatewayKeys) {
@@ -144,16 +146,17 @@ func (c *cellView) FetchGatewayKeys(context.Context) (cluster.GatewayKeys, error
 	return c.st.record, nil
 }
 
-func (c *cellView) FetchGatewayKeysFromGateways(context.Context) (cluster.GatewayKeys, error) {
+func (c *cellView) FetchGatewayKeysFromGateways(_ context.Context, revokedAfter uint64) (cluster.GatewayKeysAnswer, error) {
 	c.st.mu.Lock()
 	gs := c.st.gateways
+	c.st.gatewayReads = append(c.st.gatewayReads, revokedAfter)
 	c.st.mu.Unlock()
 	for _, g := range gs {
-		if rec, signer, err := g.GatewayKeysFromSigner(); signer && err == nil {
+		if rec, signer, err := g.GatewayKeysFromSigner(revokedAfter); signer && err == nil {
 			return rec, nil
 		}
 	}
-	return cluster.GatewayKeys{}, cluster.ErrNoGateway
+	return cluster.GatewayKeysAnswer{}, cluster.ErrNoGateway
 }
 
 func (c *cellView) PublishGatewayKeys(_ context.Context, k cluster.GatewayKeys) (cluster.GatewayKeys, error) {
@@ -344,7 +347,7 @@ func TestRemoteCellTokens(t *testing.T) {
 	rc.st.setGateways(gw)
 	ctx := context.Background()
 	gw.gatewaySigningPass(ctx)
-	if rec := rc.st.published(); rec.Generation != 1 || len(rec.Entries) != 1 {
+	if rec := rc.st.published(); rec.Generation != 1 || len(rec.Entries) != 2 {
 		t.Fatalf("published %+v", rec)
 	}
 	if gw.GatewaySignerPhase() != string(gatewaysigner.PhaseReady) || rc.worker.GatewaySignerPhase() != "" {
@@ -659,7 +662,7 @@ func TestAllGatewaysReplaced(t *testing.T) {
 	if fresh.GatewaySignerPhase() != string(gatewaysigner.PhaseWaitingForCell) {
 		t.Fatalf("phase %q", fresh.GatewaySignerPhase())
 	}
-	if _, _, err := fresh.GatewayKeysFromSigner(); !errors.Is(err, ErrGatewaySigningOff) {
+	if _, _, err := fresh.GatewayKeysFromSigner(0); !errors.Is(err, ErrGatewaySigningOff) {
 		t.Fatalf("entries from a gateway that does not sign: %v", err)
 	}
 }
@@ -959,7 +962,7 @@ func TestGatewaySigningOffAndLocal(t *testing.T) {
 	flat, _, _ := testTokenService(t, time.Hour)
 	flat.cfg.EnableCluster = true
 	flat.SetGatewaySigner(g)
-	if _, signer, _ := flat.GatewayKeysFromSigner(); signer || flat.GatewaySignerPhase() != "" {
+	if _, signer, _ := flat.GatewayKeysFromSigner(0); signer || flat.GatewaySignerPhase() != "" {
 		t.Fatal("a flat node answered as a signer")
 	}
 	body, _ := json.Marshal(tokenClaims())

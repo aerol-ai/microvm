@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"slices"
 	"strconv"
 	"sync"
@@ -140,6 +139,7 @@ type Signer struct {
 	readAt  time.Time
 	status  Status
 	entries entryCache
+	revoked revokedCache
 }
 
 type entryCache struct {
@@ -395,20 +395,6 @@ func (g *Signer) ApprovalSigner() (uint32, ed25519.PrivateKey, error) {
 		return 0, nil, ErrNotSigning
 	}
 	return k.ID, ed25519.NewKeyFromSeed(k.Seed), nil
-}
-
-// Revoked is the revoked-token list this gateway last read, as a copy:
-// token id to its expiry, Unix seconds. Unlike signing it outlives
-// FreshFor: a list read before an outage is still a list of tokens the
-// customer revoked, and entries leave it only when their tokens expire.
-// ok is false while the gateway holds no state.
-func (g *Signer) Revoked() (map[string]int64, bool) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if !g.have {
-		return nil, false
-	}
-	return maps.Clone(g.loaded.State.Revoked), true
 }
 
 // Sign signs c with the current key.
