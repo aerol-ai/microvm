@@ -1706,7 +1706,12 @@ type HealthStatus struct {
 	// the server key and the node has stopped processing their data;
 	// otherwise empty (plans/customer-key-custody.md §10).
 	KeyCustody string `json:"key_custody,omitempty"`
-	Version    string `json:"version"`
+	// KeyRing is "insecure-shared" on an orchestrator node that listens
+	// for links but keeps one shared key ring on the lab opt-out
+	// (SB_CLUSTER_INSECURE_SHARED_RING), so it could open the data plane's
+	// sealed data; otherwise empty (plans/managed-sandbox-plane.md 4a).
+	KeyRing string `json:"key_ring,omitempty"`
+	Version string `json:"version"`
 }
 
 type ExecRequest struct {

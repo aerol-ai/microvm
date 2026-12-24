@@ -14,6 +14,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/cloudidentity"
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/identitywire"
@@ -364,14 +365,21 @@ func (s *Service) newIdentityKeyRecord() (cloudidentity.KeyRecord, error) {
 	if s.currentSigningMode().on {
 		return cloudidentity.KeyRecord{}, fmt.Errorf("%w: only servers make signing keys", ErrIdentityUnavailable)
 	}
-	if s.cipher == nil {
+	// A key sealed with the ring is opened by whichever node signs next, on
+	// either side of a split cell, and the two sides hold different rings:
+	// there only servers make keys, sealed for servers (key_rings.go).
+	ring := s.sharedRing()
+	if ring == nil && s.keyRing() != config.KeyRingShared {
+		return cloudidentity.KeyRecord{}, fmt.Errorf("%w: a cell split between an orchestrator and a data plane seals signing keys for servers only; start server signing first", ErrIdentityUnavailable)
+	}
+	if ring == nil {
 		return cloudidentity.KeyRecord{}, fmt.Errorf("%w: no server key to seal the signing key with", ErrIdentityUnavailable)
 	}
 	key, err := cloudidentity.GenerateKey(s.identityRand())
 	if err != nil {
 		return cloudidentity.KeyRecord{}, err
 	}
-	return cloudidentity.NewKeyRecord(key, s.identityNow(), s.cipher.EncryptWithAAD)
+	return cloudidentity.NewKeyRecord(key, s.identityNow(), ring.EncryptWithAAD)
 }
 
 // The next key (cloudidentity.KeyRecord.NotBeforeUnixNano). Every change of
@@ -506,7 +514,8 @@ func (s *Service) ensureIdentityNextKey(ctx context.Context) (bool, error) {
 }
 
 func (s *Service) openIdentityKey(rec cloudidentity.KeyRecord) (*rsa.PrivateKey, error) {
-	if s.cipher == nil && rec.Seal != cloudidentity.SealServer {
+	ring := s.sharedRing()
+	if ring == nil && rec.Seal != cloudidentity.SealServer {
 		return nil, fmt.Errorf("%w: no server key to open the signing key with", ErrIdentityUnavailable)
 	}
 	var der []byte
@@ -518,7 +527,7 @@ func (s *Service) openIdentityKey(rec cloudidentity.KeyRecord) (*rsa.PrivateKey,
 		}
 		der, err = sealer.Open(rec.SealedPrivate, cloudidentity.SealAAD(rec.ID))
 	} else {
-		der, err = s.cipher.DecryptWithAAD(rec.SealedPrivate, cloudidentity.SealAAD(rec.ID))
+		der, err = ring.DecryptWithAAD(rec.SealedPrivate, cloudidentity.SealAAD(rec.ID))
 	}
 	if err != nil {
 		// Never the bytes: only which key could not be opened.

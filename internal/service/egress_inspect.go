@@ -113,10 +113,11 @@ func (s *Service) loadEgressCA() (egress.InspectCA, bool, error) {
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		return egress.InspectCA{}, false, fmt.Errorf("egress inspection CA: %w", err)
 	}
-	if s.cipher == nil {
+	ring := s.dataRing()
+	if ring == nil {
 		return egress.InspectCA{}, false, errors.New("egress inspection CA: no node cipher to open its key")
 	}
-	key, err := s.cipher.Decrypt(rec.SealedKey)
+	key, err := ring.Decrypt(rec.SealedKey)
 	if err != nil {
 		return egress.InspectCA{}, false, fmt.Errorf("egress inspection CA key: %w", err)
 	}
@@ -130,7 +131,10 @@ func (s *Service) loadEgressCA() (egress.InspectCA, bool, error) {
 }
 
 func (s *Service) createEgressCA() (egress.InspectCA, error) {
-	if s.cipher == nil {
+	// The CA signs certificates for the customer's sandbox traffic: its key
+	// is the customer's data (key_rings.go).
+	ring := s.dataRing()
+	if ring == nil {
 		return egress.InspectCA{}, errors.New("egress inspection needs the node cipher to seal its CA key")
 	}
 	name := "aerolvm-node"
@@ -141,7 +145,7 @@ func (s *Service) createEgressCA() (egress.InspectCA, error) {
 	if err != nil {
 		return egress.InspectCA{}, err
 	}
-	sealed, err := s.cipher.Encrypt(keyPEM)
+	sealed, err := ring.Encrypt(keyPEM)
 	if err != nil {
 		return egress.InspectCA{}, fmt.Errorf("seal egress inspection CA key: %w", err)
 	}

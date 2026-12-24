@@ -290,7 +290,8 @@ func TestKubernetesChartEdgeRecordsAndCertificates(t *testing.T) {
 	// when its values ask for it, alone or together, and nothing else does.
 	t.Run("the edge's annotations next to the remote orchestrator's", func(t *testing.T) {
 		remote := []string{"cluster.orchestrator.remote.joinURL=https://join.example",
-			"cluster.orchestrator.remote.endpoints={10.0.0.1:7946}", "cluster.orchestrator.remote.enrollmentSecret=enroll"}
+			"cluster.orchestrator.remote.endpoints={10.0.0.1:7946}", "cluster.orchestrator.remote.enrollmentSecret=enroll",
+			"cluster.orchestrator.remote.dataRing.wrappedKeySecret=data-ring-wrapped", "cluster.orchestrator.remote.dataRing.keyStoreSecret=key-store"}
 		insecure := []string{"cluster.orchestrator.remote.apiURL=http://orch.example:8080", "cluster.orchestrator.remote.insecureAPI=true"}
 		secure := []string{"cluster.orchestrator.remote.apiURL=https://orch.example"}
 		dnsCheck := []string{"edge.dnsCheck.nameservers={10.0.0.2}"}
