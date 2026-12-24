@@ -245,6 +245,84 @@ func TestAuditEdgeAfterRollback(t *testing.T) {
 	}
 }
 
+// The real RollbackIngressProxyRouting against an audit that runs while the
+// rollback's batch lands in Caddy, the moment the static routes are gone
+// but the rollback has not returned. The rollback clears the record before
+// its batch, so that audit finds nothing of routing's to put back. Clearing
+// it after the batch instead would let the audit put the owner route back,
+// and it would catch every *.domain host after the move to per-sandbox
+// routes (review of #1988, round 1, P3-1).
+func TestAuditEdgeRacesARealRollback(t *testing.T) {
+	e, url := newRestartingEdge(t)
+	var (
+		svc     *Service
+		logs    lockedLog
+		started sync.Once
+		audited = make(chan error, 1)
+	)
+	// Batch ends with POST /load (the whole config), which the edge's
+	// emulator does not serve: this front applies it as Caddy does, then
+	// starts the audit and returns once the audit holds edgeStaticMu. The
+	// audit's GETs then wait for the batch to finish (the client's gate).
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.Method == http.MethodPost && r.URL.Path == "/load" {
+			var root any
+			if err := json.Unmarshal(body, &root); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			e.mu.Lock()
+			e.emu = caddy.NewCaddyConfigEmulator(root)
+			e.mu.Unlock()
+			started.Do(func() {
+				go func() { audited <- svc.AuditEdge(context.Background()) }()
+				for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+					if !svc.edgeStaticMu.TryLock() {
+						return
+					}
+					svc.edgeStaticMu.Unlock()
+				}
+				t.Error("the audit never took edgeStaticMu")
+			})
+			return
+		}
+		req, _ := http.NewRequestWithContext(r.Context(), r.Method, url+r.URL.RequestURI(), bytes.NewReader(body))
+		req.Header = r.Header.Clone()
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	t.Cleanup(front.Close)
+
+	// An ingress-only single node: the rollback's batch is only the removal.
+	svc = edgeAuditService(t, e, front.URL, true, false)
+	svc.cfg.NodeRole = config.NodeRoleIngress
+	svc.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	if err := svc.RollbackIngressProxyRouting(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-audited:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the audit never ran: the rollback sent no /load")
+	}
+	if strings.Contains(logs.String(), "putting it back") {
+		t.Errorf("the audit repaired the edge during the rollback:\n%s", logs.String())
+	}
+	if cfg := e.config(t); strings.Contains(cfg, caddy.StaticSandboxRouteID) {
+		t.Fatalf("the owner static route is back after the rollback:\n%s", cfg)
+	}
+}
+
 // An edge that does not answer: the audit returns the error and writes
 // nothing; the repair's own failure is returned too.
 func TestAuditEdgeErrors(t *testing.T) {
