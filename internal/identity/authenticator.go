@@ -26,10 +26,19 @@ import (
 // Every step is local: a checksum, a map read, one SHA-256 of 43 bytes and
 // a constant-time compare. A spray of malformed or unknown tokens costs no
 // server-tier call (CEO review D21).
+//
+// One case waits: a miss on a request a cluster peer forwarded, when the
+// lookup is a mirror (TokenCatchUp). The peer took the token from its own
+// copy, so this copy is behind it; the lookup waits for one shared poll
+// and looks again (LookupAfterCatchUp, #2025). A caller cannot reach that
+// path with a token the peer did not take, so a spray still costs nothing.
 type TokenAuthenticator struct {
 	lookup TokenLookup
 	logger *slog.Logger
 	now    func() time.Time
+	// forwarded reports a request a live cluster peer forwarded here; nil
+	// (single node, tests) never catches up.
+	forwarded func(*http.Request) bool
 	// lastStaleLog throttles the stale-accept log line to one a minute.
 	lastStaleLog atomic.Int64
 }
@@ -37,6 +46,15 @@ type TokenAuthenticator struct {
 // NewTokenAuthenticator builds the authenticator over lookup.
 func NewTokenAuthenticator(lookup TokenLookup, logger *slog.Logger) *TokenAuthenticator {
 	return &TokenAuthenticator{lookup: lookup, logger: logger, now: time.Now}
+}
+
+// CatchUpOnForward makes a miss on a request forwarded reports true wait
+// for the lookup to catch up, when the lookup can (TokenCatchUp). forwarded
+// must be true only for a call a live, authenticated cluster peer sent: it
+// is what keeps a caller from starting a poll.
+func (a *TokenAuthenticator) CatchUpOnForward(forwarded func(*http.Request) bool) *TokenAuthenticator {
+	a.forwarded = forwarded
+	return a
 }
 
 // staleAcceptLogInterval bounds the stale-accept log line (D16).
@@ -63,6 +81,14 @@ func (a *TokenAuthenticator) Authenticate(r *http.Request, bearer string) (contr
 		return controlplane.Access{}, true, refuse(controlplane.RejectMalformed)
 	}
 	rec, found, fresh := a.lookup.LookupToken(tok.ID)
+	if !found && fresh && a.forwarded != nil {
+		// Only a fresh miss: a stale copy keeps its 503, and a hit is
+		// answered as it stands (a revoke the copy has not seen yet is
+		// inside the poll window, as on every other request).
+		if cu, ok := a.lookup.(TokenCatchUp); ok && a.forwarded(r) {
+			rec, found, fresh = cu.LookupAfterCatchUp(r.Context(), tok.ID)
+		}
+	}
 	staleAccept := false
 	if !fresh {
 		// A mirror that cannot sync might still hold a revoked token.

@@ -13,7 +13,9 @@ sandboxd knows four kinds of caller:
 - **API tokens** (`avm_…`), minted by an admin with `aerolvm token create`.
   Every node checks them against an in-memory copy of the token list. Worker
   and ingress nodes keep that copy (the "mirror") fresh by polling the Raft
-  servers every 5 seconds.
+  servers every 5 seconds. When another node forwards a call with a token
+  the copy does not have yet, the node polls once more (at most once a
+  second) before it refuses the call.
 - **SSO tokens** from the company's identity provider, checked on each node
   with the provider's published signing keys (the JWKS) and the role
   bindings in the identity file (`SB_IDENTITY_FILE`).
@@ -56,6 +58,8 @@ have positional labels: `key`, then `key2`.
 | `aerolvm_auth_client_ip_dropped_total` | `X-AerolVM-Client-IP` headers ignored because they did not come from Caddy. |
 | `aerolvm_pat_scope_drift` | Live members whose `SB_PAT_SCOPE` differs from this node's. |
 | `aerolvm_identity_mirror_age_seconds` | Age of this node's token list (0 on Raft servers and single nodes). |
+| `aerolvm_identity_mirror_catchup_polls_total{key=<result>}` | Extra polls for a forwarded call whose token the copy did not have: ok, error, skipped (a full reload was due). At most one a second per node. |
+| `aerolvm_identity_mirror_catchup_lookups_total{key=<result>}` | Forwarded calls that waited for such a poll: found, unknown (refused as before), timeout (no answer within 2 s). More lookups than polls means calls shared a poll. |
 | `aerolvm_identity_stale_accept_total` | Metrics scrapes accepted from a stale token list (by design). |
 | `aerolvm_identity_jwks_fetch_total{key=<issuer>,key2=<result>}` | Signing-key fetches: ok, error, too_large. |
 | `aerolvm_identity_jwks_last_success_timestamp{key=<issuer>}` | Unix time of the last good fetch. |
