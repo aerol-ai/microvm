@@ -19,6 +19,14 @@
 // that race on the first state or on a rotation get one winner, and the
 // loser reads the winner's state. That needs no lock and no orchestrator,
 // so it works during a link cut, and the state outlives every gateway pod.
+//
+// Version 2 adds what Phase 4i keeps here, for the same reasons:
+//   - the approval key, which signs API token records and identity-file
+//     approvals, so the orchestrator cannot add a token or a sign-in issuer;
+//   - the newest identity-file version the gateways approved, so the
+//     orchestrator cannot serve an older one;
+//   - the API tokens a gateway revoked, so the orchestrator cannot bring
+//     one back.
 package gatewaysigner
 
 import (
@@ -28,15 +36,56 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/aerol-ai/microvm/pkg/identitywire"
 	"github.com/aerol-ai/microvm/pkg/secrets"
 	"github.com/aerol-ai/microvm/pkg/signedkey"
+	"github.com/aerol-ai/microvm/pkg/signing"
 )
 
 // StateVersion is the state layout this build writes. A newer build may
 // add fields under a higher version; this build still reads that state and
 // signs with it, but never writes over it (Store.Save), so it cannot drop
-// what it does not know.
-const StateVersion = 1
+// what it does not know. A version 1 state is read as it is and written
+// back as version 2.
+//
+// That holds only while a later version never loosens a rule Validate runs
+// here (more approval keys, a longer list): this build checks a newer
+// state by its own rules, and one that breaks them reads as ErrUnreadable,
+// which also stops this gateway signing sandbox tokens until it is
+// upgraded. So a later version adds fields and tightens rules, never
+// loosens one.
+const StateVersion = 2
+
+// MaxApprovalKeys bounds the approval keys a state holds: the current one
+// and one on its way out.
+const MaxApprovalKeys = 2
+
+// The revoked-token list's bounds. Every entry leaves when its token
+// expires, and a gateway-made token on a split cell always expires within
+// a year (the signed record's own rule, internal/identity
+// MaxSignedTokenLifetime), so the list drains by itself.
+//
+// RevokedCreateLimit is where token creates stop (503 and an alert) until
+// entries expire. A revoke still writes past it: refusing a revoke would
+// keep a token the customer wants gone. MaxRevoked is the hard bound that
+// keeps the sealed state inside a Secret's 1 MiB with room to spare (see
+// TestLargestStateFitsTheSecret).
+//
+// So that a revoke never meets MaxRevoked, the gateway's token create
+// (4i part 3) also refuses a create, with the same 503 and alert, while
+// len(Revoked) plus the live tokens the gateways made is MaxRevoked or
+// more. Then every live token can still be revoked: "revoke all" after a
+// leak always writes, however many tokens there are.
+const (
+	RevokedCreateLimit = 10_000
+	MaxRevoked         = 20_000
+)
+
+// MaxRevokedExpiry bounds a revoked token's expiry, Unix seconds: the
+// start of 2262. A signed token record holds its expiry in Unix
+// nanoseconds, which end in April 2262, so no token expires later; the
+// bound also keeps each list entry to 10 digits.
+const MaxRevokedExpiry int64 = 9_214_646_400
 
 // TokenKeyIDBit marks a gateway's sandbox-token key id. It is the entry
 // codec's rule (pkg/signedkey GatewayKeyIDBit), so a state never holds a
@@ -88,6 +137,35 @@ type TokenKey struct {
 	NotAfter int64 `json:"not_after,omitempty"`
 }
 
+// ApprovalKey is the key that signs API token records and identity-file
+// approvals (pkg/signedkey UseApproval). It has a token key's fields and
+// rules, its id in the same gateways' range, but it is never derived from
+// the data ring: a ring rotation reseals it and leaves it as it is, so the
+// records it signed keep checking.
+type ApprovalKey = TokenKey
+
+// IdentityFloor is the newest identity-file version the gateways approved.
+// A gateway writes it here before it sends the approval to the
+// orchestrator, so this write is where two approvals race: the Secret's
+// resourceVersion lets one win, and the other is stale. Every data node
+// then refuses an identity file older than it, whatever the orchestrator
+// serves.
+type IdentityFloor struct {
+	// Version is the approved version, 1 or more.
+	Version uint64 `json:"version"`
+	// ContentSHA256 is the SHA-256 of that version's file.
+	ContentSHA256 []byte `json:"content_sha256"`
+	// Approval is the signed approval (internal/identity SignInApproval in
+	// pkg/signing's form). It is kept so any gateway can send it again if
+	// the orchestrator did not get it, such as during a link cut.
+	Approval []byte `json:"approval"`
+	// HelmSHA256 is the SHA-256 of the last Helm ConfigMap file a gateway
+	// signed as a version. A gateway signs the ConfigMap again only when
+	// its hash differs from this, so a pod restart makes no new version.
+	// Empty until the first one.
+	HelmSHA256 []byte `json:"helm_sha256,omitempty"`
+}
+
 // State is a cell's gateway signing state.
 type State struct {
 	Version int `json:"version"`
@@ -98,6 +176,17 @@ type State struct {
 	// TokenKeys holds exactly one current key (NotAfter 0) and the keys on
 	// their way out.
 	TokenKeys []TokenKey `json:"token_keys"`
+	// ApprovalKeys holds no key yet, or exactly one current key and at
+	// most one on its way out. Version 2.
+	ApprovalKeys []ApprovalKey `json:"approval_keys,omitempty"`
+	// Identity is the identity-file floor; nil until the first approval.
+	// Version 2.
+	Identity *IdentityFloor `json:"identity,omitempty"`
+	// Revoked maps each API token a gateway revoked to the token's expiry,
+	// Unix seconds. A map, so a token is listed once and the JSON is the
+	// same bytes for the same list (encoding/json sorts map keys).
+	// Version 2.
+	Revoked map[string]int64 `json:"revoked,omitempty"`
 }
 
 // A token key's Seed is its private key. fmt and log/slog print these
@@ -129,7 +218,16 @@ func (s State) LogValue() slog.Value {
 
 // Current is the key that signs now.
 func (s State) Current() (TokenKey, bool) {
-	for _, k := range s.TokenKeys {
+	return currentKey(s.TokenKeys)
+}
+
+// CurrentApproval is the approval key that signs now.
+func (s State) CurrentApproval() (ApprovalKey, bool) {
+	return currentKey(s.ApprovalKeys)
+}
+
+func currentKey(keys []TokenKey) (TokenKey, bool) {
+	for _, k := range keys {
 		if k.NotAfter == 0 {
 			return k, true
 		}
@@ -148,18 +246,70 @@ func (s State) Validate() error {
 	if n := len(s.TokenKeys); n == 0 || n > MaxTokenKeys {
 		return fmt.Errorf("%w: %d token keys, want 1 to %d", ErrInvalid, n, MaxTokenKeys)
 	}
+	if err := validateKeys("token", s.TokenKeys); err != nil {
+		return err
+	}
+	if s.Version < 2 {
+		// A version 1 build never writes these, so a version 1 state that
+		// holds one was not made by the rules it claims.
+		if len(s.ApprovalKeys) > 0 || s.Identity != nil || len(s.Revoked) > 0 {
+			return fmt.Errorf("%w: a version %d state holds version 2 fields", ErrInvalid, s.Version)
+		}
+		return nil
+	}
+	if n := len(s.ApprovalKeys); n > MaxApprovalKeys {
+		return fmt.Errorf("%w: %d approval keys, want at most %d", ErrInvalid, n, MaxApprovalKeys)
+	}
+	if len(s.ApprovalKeys) > 0 {
+		if err := validateKeys("approval", s.ApprovalKeys); err != nil {
+			return err
+		}
+		// An approval key is a key of its own, never a token key under
+		// another name: one that repeats a token key's seed would sign
+		// records and approvals with a key that also signs sandbox tokens.
+		for _, a := range s.ApprovalKeys {
+			for _, k := range s.TokenKeys {
+				if bytes.Equal(a.Seed, k.Seed) {
+					return fmt.Errorf("%w: approval key %d repeats token key %d's seed", ErrInvalid, a.ID, k.ID)
+				}
+			}
+		}
+	}
+	if s.Identity != nil {
+		if len(s.ApprovalKeys) == 0 {
+			// Only an approval key makes an approval.
+			return fmt.Errorf("%w: an identity floor with no approval key", ErrInvalid)
+		}
+		if err := s.Identity.validate(); err != nil {
+			return err
+		}
+	}
+	if n := len(s.Revoked); n > MaxRevoked {
+		return fmt.Errorf("%w: %d revoked tokens, want at most %d", ErrInvalid, n, MaxRevoked)
+	}
+	for id, expires := range s.Revoked {
+		if !identitywire.ValidAPITokenID(id) || expires <= 0 || expires >= MaxRevokedExpiry {
+			return fmt.Errorf("%w: revoked token %q expiring at %d", ErrInvalid, id, expires)
+		}
+	}
+	return nil
+}
+
+// validateKeys checks one list of keys: gateway key ids, each once, a full
+// seed, good times, and exactly one current key.
+func validateKeys(kind string, keys []TokenKey) error {
 	seen := map[uint32]bool{}
 	current := 0
-	for _, k := range s.TokenKeys {
+	for _, k := range keys {
 		switch {
 		case k.ID&TokenKeyIDBit == 0 || k.ID&(1<<31) != 0 || k.ID == TokenKeyIDBit:
-			return fmt.Errorf("%w: token key id %d is not a gateway key id", ErrInvalid, k.ID)
+			return fmt.Errorf("%w: %s key id %d is not a gateway key id", ErrInvalid, kind, k.ID)
 		case seen[k.ID]:
-			return fmt.Errorf("%w: token key id %d twice", ErrInvalid, k.ID)
+			return fmt.Errorf("%w: %s key id %d twice", ErrInvalid, kind, k.ID)
 		case len(k.Seed) != SeedSize:
-			return fmt.Errorf("%w: token key %d has a seed of %d bytes", ErrInvalid, k.ID, len(k.Seed))
+			return fmt.Errorf("%w: %s key %d has a seed of %d bytes", ErrInvalid, kind, k.ID, len(k.Seed))
 		case k.Created <= 0 || k.NotAfter < 0:
-			return fmt.Errorf("%w: token key %d has bad times", ErrInvalid, k.ID)
+			return fmt.Errorf("%w: %s key %d has bad times", ErrInvalid, kind, k.ID)
 		}
 		seen[k.ID] = true
 		if k.NotAfter == 0 {
@@ -167,7 +317,21 @@ func (s State) Validate() error {
 		}
 	}
 	if current != 1 {
-		return fmt.Errorf("%w: %d current token keys, want 1", ErrInvalid, current)
+		return fmt.Errorf("%w: %d current %s keys, want 1", ErrInvalid, current, kind)
+	}
+	return nil
+}
+
+func (f *IdentityFloor) validate() error {
+	switch {
+	case f.Version == 0:
+		return fmt.Errorf("%w: identity floor at version 0", ErrInvalid)
+	case len(f.ContentSHA256) != 32:
+		return fmt.Errorf("%w: identity floor hash of %d bytes", ErrInvalid, len(f.ContentSHA256))
+	case len(f.Approval) == 0 || len(f.Approval) > signing.MaxSignedSize:
+		return fmt.Errorf("%w: identity floor approval of %d bytes, want 1 to %d", ErrInvalid, len(f.Approval), signing.MaxSignedSize)
+	case len(f.HelmSHA256) != 0 && len(f.HelmSHA256) != 32:
+		return fmt.Errorf("%w: helm file hash of %d bytes", ErrInvalid, len(f.HelmSHA256))
 	}
 	return nil
 }
