@@ -36,11 +36,14 @@
 #   previews   a sandbox's port, exposed through a B gateway, answers at
 #              its preview URL on B's edge (the gateways' Caddy, on the
 #              lab's domain with a self-signed certificate)
-#   abandoned  the worker holding a sandbox is deleted on A (force), its
-#              pod still running; a DELETE of the sandbox through a B
-#              gateway is run by that gateway and sent to A as its own
-#              proposal (the route wall's abandoned delete): 204, the
-#              gateway's audit line, then 404; B is Ready again after
+#   abandoned  the worker holding a sandbox with an exposed port is
+#              deleted on A (force), its pod still running; a DELETE of
+#              the sandbox through a B gateway is run by that gateway and
+#              sent to A as its own proposal (the route wall's abandoned
+#              delete): 204, the gateway's audit line, then 404; the
+#              preview URL stops answering, the worker's AerolNode and pod
+#              go, and a new worker serves. It notes how long the
+#              sandbox's container still ran after the 204
 #   upgrade    a second build; A's spec.version raised alone: the cell rolls
 #              B's nodes too, B follows with its spec.version still on the
 #              old one and rolls nothing back
@@ -78,6 +81,10 @@ report="$sd/lab.txt"
 A=aerolvm-byoc-a
 B=aerolvm-byoc-b
 NS=aerolvm-system
+# B's worker pods (cluster.workerNamespace, the chart's default), and how
+# many its one pool keeps (minWorkers).
+WNS=aerolvm-workers
+b_workers=2
 tag="${BYOC_LAB_VERSION:-v0.0.0-byoc.1}"
 tag2="${BYOC_LAB_VERSION2:-v0.0.0-byoc.2}"
 helm="${HELM:-helm}"
@@ -109,6 +116,10 @@ step() {
     failed=1
   fi
 }
+
+# note <text>: a measurement, in the report beside the checks. It passes
+# or fails nothing.
+note() { echo "NOTE $1" | tee -a "$report"; }
 
 # j <python expression over d>: reads JSON on stdin.
 j() { python3 -c 'import json,sys
@@ -165,10 +176,10 @@ auth() {
   mv "$f.new" "$f"
 }
 
-# api <a|b> <method> <path> [<body>]: a call to A's API or a B gateway. A
-# gateway's port-forward is made again when it stopped answering (its pod
-# was deleted).
-api() {
+# reach <a|b>: prints the local port of A's API or of a B gateway, ready
+# for a call: the port-forward made again when it stopped answering (its
+# pod was deleted), and the header file made. api and api_code share it.
+reach() {
   local port="$port_a" svc=aerolvm-api
   # With the edge on, B's gateway Service carries only 443 and 2220; the
   # gateways' names Service still has the API port.
@@ -177,18 +188,21 @@ api() {
     forward "$1" "$svc" 21212 "$port" || return 1
   fi
   auth "$1" || return 1
+  echo "$port"
+}
+
+# api <a|b> <method> <path> [<body>]: a call to A's API or a B gateway.
+api() {
+  local port
+  port="$(reach "$1")" || return 1
   curl -s --max-time 120 -H "@$sd/auth-$1" -H 'Content-Type: application/json' -X "$2" "http://127.0.0.1:$port/v1$3" ${4:+-d "$4"}
 }
 
 # api_code <a|b> <method> <path>: as api, but prints only the HTTP status
 # (000 when no answer came); the body goes to $sd/last-body.
 api_code() {
-  local port="$port_a" svc=aerolvm-api
-  [[ "$1" == b ]] && port="$port_b" svc=aerolvm-gateways
-  if ! curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$port/ready"; then
-    forward "$1" "$svc" 21212 "$port" || { echo 000; return 0; }
-  fi
-  auth "$1" || { echo 000; return 0; }
+  local port
+  port="$(reach "$1")" || { echo 000; return 0; }
   curl -s -o "$sd/last-body" -w '%{http_code}' --max-time 120 -H "@$sd/auth-$1" -X "$2" "http://127.0.0.1:$port/v1$3" || true
 }
 
@@ -430,7 +444,7 @@ cluster:
     - name: general
       runtimes: [runc]
       machine: { cpu: 4, memoryGiB: 8 }
-      minWorkers: 2
+      minWorkers: $b_workers
       maxWorkers: 3
       headroomPercent: 0
       decommission: { drainWindow: 30s, deadline: 5m }
@@ -594,10 +608,14 @@ check_failover() {
 }
 
 check_drain() {
-  local id owner end state rc
+  local id owner end state rc ready
   id="$(create)" || { step 1 "drain: a sandbox to drain" "$id"; return; }
   owner="$(api b GET "/cluster/placements/$id" | j "d['owner']['node_id']" 2>/dev/null || true)"
-  [[ -n "$owner" ]] || { step 1 "drain: the sandbox's worker is known" "$id"; return; }
+  if [[ -z "$owner" ]]; then
+    step 1 "drain: the sandbox's worker is known" "$id"
+    api b DELETE "/sandboxes/$id" >/dev/null || true
+    return
+  fi
   kb -n "$NS" annotate aerolnode "$owner" aerolvm.io/decommission=true --overwrite >/dev/null
   end=$((SECONDS + 600))
   while ((SECONDS < end)); do
@@ -609,8 +627,8 @@ check_drain() {
   [[ -z "$state" || "$state" == Removed ]] || rc=1
   step "$rc" "drain: worker $owner, decommissioned through the link, leaves the cell" "state ${state:-gone}"
   rc=0
-  wait_phase b 600 || rc=1
-  step "$rc" "drain: cell B is Ready again (a new worker serves)"
+  ready="$(workers_ready 600)" || rc=1
+  step "$rc" "drain: a new worker serves in B (workers ready ${ready}/${b_workers})"
   create_within 120 "drain: after $owner left"
   api b DELETE "/sandboxes/$id" >/dev/null || true
 }
@@ -631,15 +649,78 @@ edge_forward() {
   return 1
 }
 
+# serve <id> <name>: a busybox nc loop in the sandbox answers HTTP on 8080
+# with "byoc-preview". It runs as `sh /tmp/<name>.sh`, so in_worker can find
+# it. base64, so no quote of the server reaches the sandbox's shell twice.
+serve() {
+  local srv
+  srv="$(printf '%s\n' 'while :; do printf "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nbyoc-preview" | nc -l -p 8080; done' | base64 | tr -d '\n')"
+  run "$1" "echo $srv | base64 -d >/tmp/$2.sh && (setsid sh /tmp/$2.sh >/dev/null 2>&1 </dev/null &) && echo started" >/dev/null
+}
+
+# preview <host>: what B's edge answers at https://<host>/ ("" for nothing),
+# with the name pinned to the port-forward. Fails when the edge itself does
+# not answer, so a check that the URL stopped answering cannot pass on a
+# dead port-forward.
+preview() {
+  edge_forward || return 1
+  curl -sk --max-time 10 --resolve "$1:$port_edge:127.0.0.1" "https://$1:$port_edge/" || true
+}
+
+# preview_wait <host> <answers|stops> <seconds>: until the preview URL
+# answers "byoc-preview" (answers), or B's edge answers and the URL no
+# longer does (stops). Prints the last answer; fails at the bound.
+preview_wait() {
+  local out="" ok=1 end=$((SECONDS + $3))
+  while ((SECONDS < end)); do
+    if out="$(preview "$1")"; then
+      if [[ "$2" == answers ]]; then
+        [[ "$out" == byoc-preview ]] && ok=0
+      else
+        [[ "$out" != byoc-preview ]] && ok=0
+      fi
+      ((ok == 0)) && break
+    fi
+    sleep 3
+  done
+  echo "$out"
+  return "$ok"
+}
+
+# in_worker <worker pod> <name>: yes while `sh /tmp/<name>.sh` runs in that
+# worker's pod. Its runtime container runs containerd, and a runc
+# sandbox's processes show in that container's /proc. The pattern's [d]
+# keeps grep from finding its own command line.
+in_worker() {
+  local pat="${2%?}[${2: -1}]\\.sh"
+  if kb -n "$WNS" exec "$1" -c runtime -- sh -c "grep -l '$pat' /proc/[0-9]*/cmdline 2>/dev/null | head -n 1" 2>/dev/null | grep -q .; then
+    echo yes
+  else
+    echo no
+  fi
+}
+
+# workers_ready <seconds>: until B counts b_workers workers ready, then
+# prints the count. B's phase does not show this: it counts servers and
+# gateways, never workers (operator cluster_controller.go, phase).
+workers_ready() {
+  local ready=0 end=$((SECONDS + $1))
+  while ((SECONDS < end)); do
+    ready="$(kb -n "$NS" get aerolcluster aerolvm -o jsonpath='{.status.workers.ready}' 2>/dev/null || true)"
+    ((${ready:-0} >= b_workers)) && break
+    sleep 10
+  done
+  echo "${ready:-0}"
+  ((${ready:-0} >= b_workers))
+}
+
 # previews: a busybox nc loop in the sandbox answers HTTP on 8080; the
 # port is exposed through a B gateway, and its preview URL is fetched from
 # B's edge with the name pinned to the port-forward.
 check_previews() {
-  local id url host out="" rc=0 end srv
+  local id url host out="" rc=0
   id="$(create)" || { step 1 "previews: a create for the preview" "$id"; return 0; }
-  # base64, so no quote of the server reaches the sandbox's shell twice.
-  srv="$(printf '%s\n' 'while :; do printf "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nbyoc-preview" | nc -l -p 8080; done' | base64 | tr -d '\n')"
-  run "$id" "echo $srv | base64 -d >/tmp/srv.sh && (setsid sh /tmp/srv.sh >/dev/null 2>&1 </dev/null &) && echo started" >/dev/null
+  serve "$id" srv
   url="$(api b POST "/sandboxes/$id/ports/8080" '{}' | j "d['public_url']" 2>/dev/null || true)"
   host="${url#*://}" host="${host%%/*}" host="${host%%:*}"
   if [[ "$host" != *".$domain" ]]; then
@@ -648,15 +729,7 @@ check_previews() {
     return 0
   fi
   step 0 "previews: port 8080 exposed with a URL on $domain" "$url"
-  end=$((SECONDS + 120))
-  while ((SECONDS < end)); do
-    if edge_forward; then
-      out="$(curl -sk --max-time 10 --resolve "$host:$port_edge:127.0.0.1" "https://$host:$port_edge/" || true)"
-      [[ "$out" == byoc-preview ]] && break
-    fi
-    sleep 3
-  done
-  [[ "$out" == byoc-preview ]] || rc=1
+  out="$(preview_wait "$host" answers 120)" || rc=1
   step "$rc" "previews: the preview URL answers through B's edge" "$(cut -c1-200 <<<"$out")"
   api b DELETE "/sandboxes/$id" >/dev/null || true
 }
@@ -667,25 +740,49 @@ check_previews() {
 # node in its deny set. The worker is deleted with force while its pod
 # still runs, as `aerolvm delete node --force` does: the sandbox (no
 # recreate policy) is orphaned from it, and nothing may forward to it.
+#
+# After the 204 the step checks what goes with the sandbox: its preview
+# route, then the worker's AerolNode and pod (the pod holds the sandbox's
+# container and the worker's own rows, on emptyDir volumes), and that a new
+# worker serves. sandboxd does not act on its own node's deletion, so the
+# sandbox's container runs until the operator retires the pod: the step
+# notes how long it still ran after the 204.
 check_abandoned() {
-  local id owner code end lines rc
+  local id owner code end lines rc url host out node pod ready t0 seen=0
   id="$(create)" || { step 1 "abandoned: a sandbox to leave behind" "$id"; return 0; }
   owner="$(api b GET "/cluster/placements/$id" | j "d['owner']['node_id']" 2>/dev/null || true)"
-  [[ -n "$owner" ]] || { step 1 "abandoned: the sandbox's worker is known" "$id"; return 0; }
+  if [[ -z "$owner" ]]; then
+    step 1 "abandoned: the sandbox's worker is known" "$id"
+    api b DELETE "/sandboxes/$id" >/dev/null || true
+    return 0
+  fi
+  serve "$id" srv-abandoned
+  url="$(api b POST "/sandboxes/$id/ports/8080" '{}' | j "d['public_url']" 2>/dev/null || true)"
+  host="${url#*://}" host="${host%%/*}" host="${host%%:*}"
+  rc=0
+  out="$(preview_wait "$host" answers 120)" || rc=1
+  [[ "$(in_worker "$owner" srv-abandoned)" == yes ]] || rc=1
+  step "$rc" "abandoned: the sandbox answers at its preview URL, and its server runs in worker $owner's pod" "${url:-no URL}: $(cut -c1-120 <<<"$out")"
   code="$(api_code a DELETE "/cluster/nodes/$owner?force=true")"
   rc=0
   [[ "$code" == 200 ]] || rc=1
   step "$rc" "abandoned: worker $owner deleted on A while it holds sandbox $id" "HTTP $code $(head -c 300 "$sd/last-body" 2>/dev/null)"
-  [[ "$rc" == 0 ]] || return 0
-  # B's nodes copy A's deny set every 5 s; a gateway that has not yet
-  # would send the call to the worker. 503 is retried (Retry-After 5).
-  sleep 15
-  end=$((SECONDS + 90))
+  if [[ "$rc" != 0 ]]; then
+    api b DELETE "/sandboxes/$id" >/dev/null || true
+    return 0
+  fi
+  # Until a gateway has copied A's deny set (it asks every 5 s), it cannot
+  # tell a deleted node from one that died: it answers 410 for the orphan
+  # and sends nothing on. 503 comes from a leader change, or from a server
+  # that has not applied the orphaning yet. Both are retried; a gateway
+  # that keeps answering 410 still fails at the bound.
+  end=$((SECONDS + 120))
   while ((SECONDS < end)); do
     code="$(api_code b DELETE "/sandboxes/$id")"
-    [[ "$code" == 503 || "$code" == 000 ]] || break
+    [[ "$code" == 503 || "$code" == 410 || "$code" == 000 ]] || break
     sleep 5
   done
+  t0=$SECONDS
   rc=0
   [[ "$code" == 204 ]] || rc=1
   step "$rc" "abandoned: a DELETE through a B gateway deletes it" "HTTP $code $(head -c 300 "$sd/last-body" 2>/dev/null)"
@@ -703,9 +800,28 @@ check_abandoned() {
   rc=0
   [[ "$code" == 404 ]] || rc=1
   step "$rc" "abandoned: a second DELETE answers 404" "HTTP $code"
+  # The route goes with the placement, while the container may still run.
   rc=0
-  wait_phase b 600 || rc=1
-  step "$rc" "abandoned: cell B is Ready again after $owner was deleted"
+  out="$(preview_wait "$host" stops 60)" || rc=1
+  step "$rc" "abandoned: the preview URL no longer reaches the sandbox" "$((SECONDS - t0)) s after the 204: $(cut -c1-120 <<<"$out")"
+  # The operator retires a deleted node: its AerolNode, then its pod, go.
+  # Until the pod goes, the sandbox's container keeps running in it.
+  end=$((SECONDS + 600))
+  while ((SECONDS < end)); do
+    node="$(kb -n "$NS" get aerolnodes -o jsonpath="{range .items[?(@.metadata.name==\"$owner\")]}{.metadata.name}{end}" 2>/dev/null || echo "?")"
+    pod=no
+    kb -n "$WNS" get pod "$owner" >/dev/null 2>&1 && pod=yes
+    [[ "$pod" == yes && "$(in_worker "$owner" srv-abandoned)" == yes ]] && seen=$((SECONDS - t0))
+    [[ -z "$node" && "$pod" == no ]] && break
+    sleep 5
+  done
+  rc=0
+  [[ -z "$node" && "$pod" == no ]] || rc=1
+  step "$rc" "abandoned: worker $owner and its pod are gone, and the sandbox's container with them" "AerolNode ${node:-gone}, pod $pod, $((SECONDS - t0)) s after the 204"
+  note "abandoned: the sandbox's container still ran ${seen} s after the 204 (last seen in $owner's pod, checked every 5 s); its pod was gone $((SECONDS - t0)) s after the 204"
+  rc=0
+  ready="$(workers_ready 600)" || rc=1
+  step "$rc" "abandoned: a new worker serves in B (workers ready ${ready}/${b_workers})"
 }
 
 netem() {

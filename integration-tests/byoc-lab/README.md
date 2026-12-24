@@ -49,9 +49,9 @@ step fails.
 | `members` | A lists every B gateway and worker as alive. |
 | `create-exec` | A sandbox made through a B gateway runs a command. |
 | `failover` | A create works after A's Raft leader pod is deleted, and again after a B gateway pod is deleted. |
-| `drain` | A worker holding a sandbox is decommissioned through the link. It leaves, B is Ready again, and a create works. |
+| `drain` | A worker holding a sandbox is decommissioned through the link. It leaves, B counts its workers ready again (B's phase counts only gateways and servers), and a create works. |
 | `previews` | B's gateways run the chart's edge (`edge.enabled`, domain `byoc.test`, a self-signed issuer). A server in a sandbox on port 8080 gets a URL, and the URL answers through the edge. |
-| `abandoned` | The worker holding a sandbox is deleted on A with force while its pod still runs, so the sandbox is left on a deleted node. A DELETE through a B gateway answers 204: the gateway runs it and sends it to A as its own proposal, and its log has the audit line naming the caller. Then a GET and a second DELETE answer 404, and B is Ready again. |
+| `abandoned` | The worker holding a sandbox is deleted on A with force while its pod still runs, so the sandbox is left on a deleted node. A DELETE through a B gateway answers 204: the gateway runs it and sends it to A as its own proposal, and its log has the audit line naming the caller. Then a GET and a second DELETE answer 404, the sandbox's preview URL (a port exposed before the delete) stops answering, the worker's AerolNode and pod go, and a new worker serves. The report notes how long the sandbox's container still ran after the 204: sandboxd does not act on its own node's deletion, so it runs until the operator retires the pod. |
 | `upgrade` | A second build. Only A's `spec.version` is raised. A's servers and B's nodes both move to it. B, still asking for the old version, rolls nothing back. |
 
 `check` runs every step but `upgrade`, which builds a second set of
