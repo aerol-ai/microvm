@@ -355,10 +355,11 @@ func TemplateNeedsPush(tpl *models.Template) bool {
 	return tpl.Status == models.TemplateStatusReady
 }
 
-// writeTemplateArtifactTar streams the four files into a tar. Order is
-// (manifest.json, rootfs.ext4, snapshot.memory, snapshot.state); the
-// puller in PR 6-B.2 reads manifest.json first to learn schema/sizes,
-// then extracts the rest by basename. The tar format is USTAR with
+// writeTemplateArtifactTar streams the files into a tar. Order is
+// (manifest.json, rootfs.ext4, snapshot.memory, snapshot.state), then the
+// overlay image and the disk's record when there are; the puller in
+// PR 6-B.2 reads manifest.json first to learn schema/sizes, then extracts
+// the rest by basename. The tar format is USTAR with
 // default mode 0o644 — Docker's import endpoint accepts uncompressed
 // tarballs as a single layer.
 func writeTemplateArtifactTar(w *io.PipeWriter, manifest TemplateArtifactManifest, rootfs, mem, state, overlay string) (rerr error) {
@@ -398,6 +399,17 @@ func writeTemplateArtifactTar(w *io.PipeWriter, manifest TemplateArtifactManifes
 	if overlay != "" {
 		if err := writeTarSparse(tw, templateOverlayEntry, overlay); err != nil {
 			return fmt.Errorf("tar %s: %w", templateOverlayEntry, err)
+		}
+	}
+	// The disk's record (template_recreate.go) goes with the disk, so a
+	// node that pulls the template back still knows what the build put on
+	// it. A disk with no record, or one that does not decode, sends none:
+	// the pulled template then looks old, a false alarm, never a missed
+	// one. Older pullers skip a file they do not know.
+	if rec, ok := readTemplateDiskRecord(rootfs); ok {
+		buf, _ := json.Marshal(rec) // a struct of a bool always encodes
+		if err := writeTarRegular(tw, templateDiskRecordFilename, int64(len(buf)), nil, buf); err != nil {
+			return fmt.Errorf("tar %s: %w", templateDiskRecordFilename, err)
 		}
 	}
 	return nil
