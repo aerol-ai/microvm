@@ -566,9 +566,10 @@ func setupMounts(agent []corev1.VolumeMount) []corev1.VolumeMount {
 	var out []corev1.VolumeMount
 	for _, m := range agent {
 		switch m.Name {
-		case EtcVolume, StateVolume, TLSVolume, OrchestratorVolume, "tmp":
+		case EtcVolume, StateVolume, TLSVolume, OrchestratorVolume, CAPinsVolume, "tmp":
 			// A remote gateway's orchestrator file too: the join then
-			// keeps it and writes none of its own.
+			// keeps it and writes none of its own. And the pins file: a
+			// join by certificate checks the join port with it.
 			out = append(out, m)
 		}
 	}

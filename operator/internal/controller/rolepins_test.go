@@ -59,9 +59,31 @@ func TestCheckRolePins(t *testing.T) {
 	if got := refuseSpec(c); !strings.Contains(got, "in both") {
 		t.Errorf("a local cell with one CA on both lists: refuseSpec = %q", got)
 	}
+	// A local cell's nodes all come from the one issuer, which can be on
+	// one list only: its servers or its gateways and workers would refuse
+	// to start (4h review L1).
 	c.Spec.Security.ExternalCA.RolePins.DataPlane = []string{pinData}
-	if got := refuseSpec(c); got != "" {
-		t.Errorf("a pinned local cell is refused: %s", got)
+	if got := refuseSpec(c); !strings.Contains(got, "is for an orchestrator.remote or orchestrator.controlOnly cell") {
+		t.Errorf("a pinned local cell: refuseSpec = %q", got)
+	}
+	// A control-only cell runs servers only: pins fit it.
+	ctl := controlOnlyCluster()
+	ctl.Spec.Security.ExternalCA = &v1.ExternalCASpec{IssuerRef: c.Spec.Security.ExternalCA.IssuerRef,
+		RolePins: &v1.RolePinsSpec{Orchestrator: []string{pinAerol}, DataPlane: []string{pinData}}}
+	if got := refuseSpec(ctl); got != "" {
+		t.Errorf("a pinned control-only cell is refused: %s", got)
+	}
+	if got := refuseSpec(pinnedRemote()); got != "" {
+		t.Errorf("a pinned remote cell is refused: %s", got)
+	}
+	// The lab switch is the exact value "true": anything else is no
+	// switch, so a remote cell with it and no pins is refused (R6).
+	for _, v := range []string{"True", "yes", "1", " true", ""} {
+		lab := remoteCluster()
+		lab.Annotations = map[string]string{AnnotationInsecureNoRolePins: v}
+		if got := refuseSpec(lab); !strings.Contains(got, "needs security.externalCA with rolePins") {
+			t.Errorf("lab annotation %q: refuseSpec = %q", v, got)
+		}
 	}
 }
 
@@ -173,24 +195,23 @@ func TestStampRolePins(t *testing.T) {
 		return ""
 	}
 
-	// A pinned local cell: every role, server 0 too.
-	local := bootstrapped(externalCACluster())
-	local.Spec.Security.ExternalCA.RolePins = &v1.RolePinsSpec{Orchestrator: []string{pinAerol}, DataPlane: []string{pinData}}
-	for _, tc := range []struct {
-		n    *v1.AerolNode
-		ns   string
-		boot bool
-	}{
-		{node("prod-server-0", v1.RoleServer, "", "z-a"), testNS, true},
-		{node("prod-gw-aaaaa", v1.RoleGateway, "", "z-a"), testNS, false},
-		{node("prod-general-aaaaa", v1.RoleWorker, "general", "z-a"), testWorkerNS, false},
-	} {
-		if why := pinned(stamp(local, tc.n, tc.ns, tc.boot, false), false); why != "" {
-			t.Errorf("%s: pins %s", tc.n.Name, why)
+	// A pinned control-only cell: its servers, server 0 too. Setup mounts
+	// the file as well: a join by certificate checks the join port with it.
+	ctl := bootstrapped(controlOnlyCluster())
+	ctl.Spec.Security.ExternalCA = &v1.ExternalCASpec{IssuerRef: externalCACluster().Spec.Security.ExternalCA.IssuerRef,
+		RolePins: &v1.RolePinsSpec{Orchestrator: []string{pinAerol}, DataPlane: []string{pinData}}}
+	for _, boot := range []bool{true, false} {
+		p := stamp(ctl, node("prod-server-0", v1.RoleServer, "", "z-a"), testNS, boot, false)
+		if why := pinned(p, false); why != "" {
+			t.Errorf("server (bootstrap %v): pins %s", boot, why)
+		}
+		setup := p.Spec.InitContainers[len(p.Spec.InitContainers)-1]
+		if m := mountNamed(setup.VolumeMounts, CAPinsVolume); m == nil || m.MountPath != caPinsDir || !m.ReadOnly {
+			t.Errorf("server (bootstrap %v): setup has no pins file", boot)
 		}
 	}
 	// A maintenance pod runs no sandboxd and never waits on the file.
-	if why := pinned(stamp(local, node("prod-server-1", v1.RoleServer, "", "z-b"), testNS, false, true), true); why != "" {
+	if why := pinned(stamp(ctl, node("prod-server-1", v1.RoleServer, "", "z-b"), testNS, false, true), true); why != "" {
 		t.Errorf("maintenance pod: pins %s", why)
 	}
 	// No pins, no file: an external-CA cell without them, and token mode.
@@ -219,6 +240,9 @@ func TestStampRolePins(t *testing.T) {
 			t.Errorf("%s: pins %s", tc.n.Name, why)
 		}
 		setup := p.Spec.InitContainers[len(p.Spec.InitContainers)-1]
+		if mountNamed(setup.VolumeMounts, CAPinsVolume) == nil || envValue(setup.Env, "SB_CLUSTER_CA_PINS_FILE") != caPinsDir+"/"+CAPinsKey {
+			t.Errorf("%s: setup cannot read the pins file", tc.n.Name)
+		}
 		cmd := setup.Command[2]
 		if !strings.Contains(cmd, `sandboxd join "$`+RemoteJoinURLEnv+`" --remote --by-certificate --role `+tc.role) || strings.Contains(cmd, "reboot") ||
 			strings.Contains(cmd, "--from-operator") || strings.Contains(cmd, ServersService("prod")) {

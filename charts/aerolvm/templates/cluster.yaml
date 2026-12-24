@@ -74,13 +74,24 @@ cell pins which CA signs which role; only a lab runs without. */}}
 {{- if not $.Values.cluster.externalCA.issuerRef.name }}
 {{- fail "cluster.externalCA.rolePins needs cluster.externalCA.issuerRef: the pins name CAs under that issuer's root" }}
 {{- end }}
+{{- /* One issuer signs every node of a cell. In a cell with servers and
+gateways or workers no CA could sign both, so every node would refuse
+to start: only a remote or a control-only cell has one side. */}}
+{{- if not (or $isRemote $controlOnly) }}
+{{- fail "cluster.externalCA.rolePins is for a remote cell (cluster.orchestrator.remote) or a control-only one (cluster.orchestrator.controlOnly): this cell's servers, gateways and workers all get their certificates from the one issuer, and no CA may be on both lists" }}
+{{- end }}
 {{- if not (and .orchestrator .dataPlane) }}
 {{- fail "cluster.externalCA.rolePins needs both orchestrator and dataPlane, each with at least one CA" }}
 {{- end }}
+{{- $seen := dict }}
 {{- range concat .orchestrator .dataPlane }}
 {{- if not (regexMatch "^sha256:[0-9a-f]{64}$" .) }}
 {{- fail (printf "cluster.externalCA.rolePins: %q is not sha256: and 64 lower-case hex digits" .) }}
 {{- end }}
+{{- if hasKey $seen . }}
+{{- fail (printf "cluster.externalCA.rolePins lists %s twice, or in both orchestrator and dataPlane: a CA signs one side only" .) }}
+{{- end }}
+{{- $_ := set $seen . true }}
 {{- end }}
 {{- end }}
 {{- end }}

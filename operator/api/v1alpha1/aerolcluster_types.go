@@ -355,8 +355,10 @@ type ExternalCASpec struct {
 	// role (SB_CLUSTER_CA_PINS_FILE), on every node. A remote cell needs
 	// it: the root signs a CA for Aerol's orchestrator and one the
 	// customer keeps for its gateways and workers, and without pins the
-	// orchestrator's CA could sign a worker. A change to the lists
-	// reaches every running node, with no restart (the take-home swap).
+	// orchestrator's CA could sign a worker. Only a remote or a
+	// control-only cell takes it: one issuer signs every node of a cell,
+	// and no CA is on both lists. A change to the lists reaches every
+	// running node, with no restart (the take-home swap).
 	// +optional
 	RolePins *RolePinsSpec `json:"rolePins,omitempty"`
 }

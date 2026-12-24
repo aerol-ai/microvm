@@ -1039,8 +1039,10 @@ cluster:
     # on every cluster connection (SB_CLUSTER_CA_PINS_FILE). Required with
     # cluster.orchestrator.remote: your root signs one CA for the
     # orchestrator (Aerol's) and one you keep for your gateways and
-    # workers, and ca.crt must be the root. Each entry is a CA's public
-    # key hash, sha256:<64 hex>:
+    # workers, and ca.crt must be the root. Only for a remote or a
+    # control-only cell: one issuer signs every node of a cell, and no CA
+    # is on both lists. Each entry is a CA's public key hash,
+    # sha256:<64 hex>:
     #   openssl x509 -in ca.crt -pubkey -noout | openssl pkey -pubin -outform der | sha256sum
     # A change to a list reaches every running node within about a minute,
     # with no restart, and closes the connections it now refuses: to take
