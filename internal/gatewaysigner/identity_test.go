@@ -142,8 +142,13 @@ func identityEntries(t *testing.T, ring *secrets.Cipher, gen uint64, entries [][
 			tokens++
 			continue
 		}
-		if _, _, err := signedkey.Verify(ks, signedkey.UseApproval, raw); err == nil {
-			// The approval key's entry (Phase 4i); signer_test.go checks it.
+		if e, _, err := signedkey.Verify(ks, signedkey.UseApproval, raw); err == nil {
+			// The approval key's entry (Phase 4i): skipped by its use, so
+			// an entry of any other use still fails below. signer_test.go
+			// checks the rest of it.
+			if e.Generation != gen {
+				t.Fatalf("approval entry %s at generation %d, want %d", e.KeyID, e.Generation, gen)
+			}
 			continue
 		}
 		e, _, err := signedkey.Verify(ks, signedkey.UseCloudIdentity, raw)
@@ -419,17 +424,18 @@ func TestIdentityAddedAtARingPromote(t *testing.T) {
 // A state with no approval key (a build before Phase 4i wrote it), sealed
 // under the current ring key: the pass adds the approval key by a
 // token-key rotation, and the identity keys take their usual step in the
-// same write. The ring key is the same, so they are not rekeyed: a
+// same write. The ring key is the same, so they are not rekeyed for it: a
 // version 3 state keeps its active and next keys, with no promote put in;
-// a version 1 state gets its first ones.
+// a version 1 state gets its first ones. A rekey an earlier promote left
+// owed still runs first, and a write that fails keeps it owed.
 func TestApprovalKeyAddedWithIdentity(t *testing.T) {
 	ring := dataRing(t)
 	clock := newClock()
-	withKeys := func() State {
+	withKeys := func(rekey bool) State {
 		f := emptySecret()
 		mustSync(t, identityOn(t, signerOn(t, f, ring, clock)), 0, true)
 		st := stored(t, f, ring)
-		st.ApprovalKeys = nil
+		st.ApprovalKeys, st.IdentityRekey = nil, rekey
 		return st
 	}
 	v1 := goodState()
@@ -438,7 +444,8 @@ func TestApprovalKeyAddedWithIdentity(t *testing.T) {
 		name string
 		old  State
 	}{
-		{"version 3 with identity keys", withKeys()},
+		{"version 3 with identity keys", withKeys(false)},
+		{"version 3 with a rekey owed", withKeys(true)},
 		{"version 1", v1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -454,6 +461,14 @@ func TestApprovalKeyAddedWithIdentity(t *testing.T) {
 			}
 			f.set(func(f *fakeAPI) { f.data = map[string]any{SecretDataKey: base64.StdEncoding.EncodeToString(sealed)} })
 			g := identityOn(t, signerOn(t, f, ring, clock))
+			if tc.old.IdentityRekey {
+				f.set(func(f *fakeAPI) { f.putCode = 500 })
+				_, _ = g.Sync(context.Background(), tc.old.Generation, true)
+				f.set(func(f *fakeAPI) { f.putCode = 0 })
+				if st := stored(t, f, ring); !st.IdentityRekey || len(st.ApprovalKeys) != 0 || f.writes() != 0 {
+					t.Fatalf("a write that failed changed the Secret: %v, writes %d", st.LogValue(), f.writes())
+				}
+			}
 			gen := tc.old.Generation + 1
 			if st := mustSync(t, g, tc.old.Generation, true); st.Generation != gen || f.writes() != 1 {
 				t.Fatalf("Status = %+v, writes %d", st, f.writes())
@@ -463,17 +478,30 @@ func TestApprovalKeyAddedWithIdentity(t *testing.T) {
 				got.TokenKeys[len(got.TokenKeys)-1].ID != TokenKeyIDBit|uint32(gen) || got.Version != StateVersion {
 				t.Fatalf("stored = %v", got.LogValue())
 			}
-			if got.IdentityKeys == nil || len(got.IdentityKeys.Keys) != 2 || got.IdentityAutoPromote != "" || got.IdentityRekey {
-				t.Fatalf("identity keys: %v, promote %q", got.LogValue(), got.IdentityAutoPromote)
+			if got.IdentityKeys == nil || got.IdentityRekey {
+				t.Fatalf("identity keys: %v", got.LogValue())
 			}
-			if tc.old.IdentityKeys != nil {
-				oldActive, _ := tc.old.IdentityKeys.Active()
-				oldNext, _ := tc.old.IdentityKeys.Pending()
-				active, _ := got.IdentityKeys.Active()
-				next, _ := got.IdentityKeys.Pending()
-				if active.ID != oldActive.ID || next.ID != oldNext.ID {
-					t.Fatalf("the identity keys changed: active %s, next %s", active.ID, next.ID)
+			active, _ := got.IdentityKeys.Active()
+			next, ok := got.IdentityKeys.Pending()
+			if tc.old.IdentityKeys == nil {
+				if len(got.IdentityKeys.Keys) != 2 || !ok || got.IdentityAutoPromote != "" {
+					t.Fatalf("first identity keys: %v, promote %q", got.LogValue(), got.IdentityAutoPromote)
 				}
+				return
+			}
+			oldActive, _ := tc.old.IdentityKeys.Active()
+			oldNext, _ := tc.old.IdentityKeys.Pending()
+			if !ok || active.ID != oldActive.ID {
+				t.Fatalf("the identity keys: active %s, next %s %t", active.ID, next.ID, ok)
+			}
+			if tc.old.IdentityRekey {
+				// The rekey: a new next key, made active on its own after
+				// the lead.
+				if next.ID == oldNext.ID || got.IdentityAutoPromote != next.ID {
+					t.Fatalf("the rekey: next %s (old %s), promote %q", next.ID, oldNext.ID, got.IdentityAutoPromote)
+				}
+			} else if next.ID != oldNext.ID || len(got.IdentityKeys.Keys) != 2 || got.IdentityAutoPromote != "" {
+				t.Fatalf("the identity keys changed: next %s, promote %q", next.ID, got.IdentityAutoPromote)
 			}
 		})
 	}
