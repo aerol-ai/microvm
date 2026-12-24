@@ -568,6 +568,13 @@ func TestBrakeSurvivesALeaderChange(t *testing.T) {
 	for _, s := range fc.up() {
 		if s.cluster() != next {
 			s.cluster().reconcileDeadOwners(ctx)
+			// A brake write that reaches a server that lost the lead is not
+			// forwarded: it fails, and the FSM keeps the new leader's record.
+			s.cluster().writeBrake(ctx, BrakeView{Dead: 9, Workers: 9}, s.cluster().fsm.brakeRecord(), true, "a stale tick", true, time.Now())
+			fc.settle()
+			if rec := s.cluster().fsm.brakeRecord(); rec.Held {
+				t.Fatalf("a follower wrote the brake: %+v", rec)
+			}
 			break
 		}
 	}

@@ -22,10 +22,11 @@ const (
 	gwDropped                     // named it, settled, reports without it
 	gwSilent                      // named it, quiet since
 	gwUnsettled                   // named it, reports without it, but its run is under linkConfirmAfter
+	gwStale                       // named it 10 m ago, quiet since
 )
 
 func (g evidenceGW) String() string {
-	return [...]string{"never", "naming", "dropped", "silent", "unsettled"}[g]
+	return [...]string{"never", "naming", "dropped", "silent", "unsettled", "stale"}[g]
 }
 
 // evidenceCell is a remote cell's server with no Raft: enough to judge.
@@ -41,16 +42,30 @@ func evidenceCell(t *testing.T) (*Cluster, *linkWitness) {
 
 // TestLivenessEvidenceTable is the rule over every evidence state (#1960):
 // the node's own link up or down, each of two gateways naming it, having
-// dropped it, silent, or unsettled, this server fresh (heard the cell for
+// dropped it, silent, unsettled, or with only a sighting from before the
+// window, this server fresh (heard the cell for
 // under one evidence window) or old, the node forgotten by the witness or
 // known, and the operator's delete. The default is hold: a node whose own
 // link is down is dead only when every gateway that named it is settled
 // and none names it any more, and this server has heard a whole window. A
 // gateway that names it keeps it alive (a veto, timed for its alert).
 func TestLivenessEvidenceTable(t *testing.T) {
-	states := []evidenceGW{gwNever, gwNaming, gwDropped, gwSilent, gwUnsettled}
+	states := []evidenceGW{gwNever, gwNaming, gwDropped, gwSilent, gwUnsettled, gwStale}
+	// A stale sighting counts only when it is the node's last: one more
+	// than a window before another gateway's sighting is no evidence, so
+	// that quiet gateway does not hold the node.
+	effective := func(s, other evidenceGW) evidenceGW {
+		if s != gwStale {
+			return s
+		}
+		if other == gwNever || other == gwStale {
+			return gwSilent
+		}
+		return gwNever
+	}
 	now := time.Unix(2_000_000, 0)
 	expect := func(own, denied, fresh, forgotten bool, g1, g2 evidenceGW) (deathVerdict, bool) {
+		g1, g2 = effective(g1, g2), effective(g2, g1)
 		named := func(s evidenceGW) bool { return s != gwNever }
 		any := func(s evidenceGW) bool { return g1 == s || g2 == s }
 		switch {
@@ -95,6 +110,9 @@ func TestLivenessEvidenceTable(t *testing.T) {
 								case gwUnsettled:
 									node.seenBy[gw] = now.Add(-time.Minute)
 									run.since = now.Add(-10 * time.Second)
+								case gwStale:
+									node.seenBy[gw] = now.Add(-10 * time.Minute)
+									run.last = now.Add(-30 * time.Second)
 								}
 								w.gateways[gw] = run
 								if at := node.seenBy[gw]; at.After(node.seen) {
@@ -129,7 +147,7 @@ func TestLivenessEvidenceTable(t *testing.T) {
 			}
 		}
 	}
-	if cases < 300 {
+	if cases < 480 {
 		t.Fatalf("only %d cases", cases)
 	}
 }

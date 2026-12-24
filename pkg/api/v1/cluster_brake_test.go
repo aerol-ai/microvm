@@ -97,6 +97,9 @@ func TestClusterBrakeRoutes(t *testing.T) {
 			if rr.Code != tc.want {
 				t.Fatalf("status = %d, want %d; body=%s", rr.Code, tc.want, rr.Body.String())
 			}
+			if tc.name == "release, lost the lead" && rr.Header().Get("Retry-After") == "" {
+				t.Fatal("a lost lead answers 503 with no Retry-After")
+			}
 			if tc.want != http.StatusOK {
 				return
 			}

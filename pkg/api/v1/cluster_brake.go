@@ -57,10 +57,8 @@ func (h *handlers) clusterBrakeRelease(w http.ResponseWriter, r *http.Request) {
 			apihttp.WriteError(w, http.StatusBadRequest, err.Error())
 		case errors.Is(err, cluster.ErrBrakeNotHeld), errors.Is(err, cluster.ErrClusterVersion):
 			apihttp.WriteError(w, http.StatusConflict, err.Error())
-		case errors.Is(err, cluster.ErrNotLeader):
-			w.Header().Set("Retry-After", "1")
-			apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: not leader")
 		case err != nil:
+			// A lost lead (ErrNotLeader) is a 503 with Retry-After here.
 			apihttp.WriteStoreAwareError(h.deps.Logger, w, err)
 		default:
 			apihttp.WriteJSON(w, http.StatusOK, st)

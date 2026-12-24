@@ -10,7 +10,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -468,4 +470,97 @@ func TestUnheardTimeIsNotGraceTime(t *testing.T) {
 	time.Sleep(2 * brakeTestGrace)
 	b.c.reconcileDeadOwners(context.Background())
 	b.wantMoved("sb-1")
+}
+
+// TestMassDeathBrakeForgetsOldEntries: the brake's own memory is bounded.
+// A worker that left the member list is kept for the window or
+// linkForgetAfter, whichever is longer, and a flat node for
+// linkForgetAfter, then dropped; a move leaves the record once its death
+// left the window; the held list a release names is capped.
+func TestMassDeathBrakeForgetsOldEntries(t *testing.T) {
+	b := newMassDeathBrake(config.Config{ClusterBrake: true, ClusterBrakeWindow: time.Minute})
+	j := &livenessJudge{c: &Cluster{nodeID: "srv"}, remote: true, cache: map[string]deathVerdict{"w-1": deathUnheard, "w-2": deathNone}}
+	t0 := time.Unix(1_000_000, 0)
+	members := []Member{
+		{NodeID: "srv", Role: config.NodeRoleServer},
+		{NodeID: "w-1", Role: config.NodeRoleWorker, InternalURL: "https://10.0.0.1:7002"},
+		{NodeID: "w-2", Role: config.NodeRoleWorker, InternalURL: linkInternalURL("w-2")},
+	}
+	b.observe(j, members, t0)
+	if _, ok := b.seen["w-1"]; !ok || !b.wasFlat("w-1") || b.wasFlat("w-2") {
+		t.Fatalf("first sight: seen %v, flat %v", b.seen, b.flat)
+	}
+	// w-1 leaves the list. It is still counted an hour on ...
+	b.observe(j, members[2:], t0.Add(linkForgetAfter))
+	if _, ok := b.seen["w-1"]; !ok || !b.wasFlat("w-1") {
+		t.Fatal("w-1 was dropped before linkForgetAfter")
+	}
+	// ... and dropped after. w-2, still listed, stays.
+	b.observe(j, members[2:], t0.Add(linkForgetAfter+time.Second))
+	if _, ok := b.seen["w-1"]; ok || b.wasFlat("w-1") {
+		t.Fatal("w-1 outlived linkForgetAfter")
+	}
+	if _, ok := b.seen["w-2"]; !ok {
+		t.Fatal("a listed worker was dropped")
+	}
+
+	b.noteMoved("w-1", t0, t0)
+	b.noteMoved("w-3", t0.Add(2*time.Minute), t0.Add(2*time.Minute))
+	if _, ok := b.moved["w-1"]; ok || len(b.moved) != 1 {
+		t.Fatalf("moved = %v, want only w-3", b.moved)
+	}
+
+	holds := map[string]string{}
+	for i := range maxBrakeReleaseNodes + 5 {
+		holds[fmt.Sprintf("w-%05d", i)] = BrakeReasonUnheard
+	}
+	b.setHolding(holds, t0)
+	defer b.setHolding(nil, t0)
+	if ids := b.heldNodeIDs(); len(ids) != maxBrakeReleaseNodes || ids[0] != "w-00000" {
+		t.Fatalf("held list: %d ids from %v, want %d sorted", len(ids), ids[:1], maxBrakeReleaseNodes)
+	}
+}
+
+// TestMarkByVerdict: one verdict, one mark. Alive clears, unheard gets an
+// unheard mark, confirmed a dead one.
+func TestMarkByVerdict(t *testing.T) {
+	c := &Cluster{deadOwners: newDeadOwnerTracker()}
+	now := time.Now()
+	var cleared []string
+	alive := func(id string) { cleared = append(cleared, id) }
+	c.markByVerdict("w-1", deathNone, now, alive)
+	c.markByVerdict("w-2", deathUnheard, now, alive)
+	c.markByVerdict("w-3", deathConfirmed, now, alive)
+	marks := c.deadOwners.snapshot()
+	if !slices.Equal(cleared, []string{"w-1"}) || len(marks) != 2 || !c.deadOwners.isUnheard("w-2") || c.deadOwners.isUnheard("w-3") {
+		t.Fatalf("cleared %v, marks %v", cleared, marks)
+	}
+}
+
+// TestNoteLinkServersWarnsOnChange: the leader warns when a server of a
+// remote cell does not serve the link, once per change, and the gauge
+// follows every tick.
+func TestNoteLinkServersWarnsOnChange(t *testing.T) {
+	var logs strings.Builder
+	c := &Cluster{brake: newMassDeathBrake(config.Config{}), logger: slog.New(slog.NewTextHandler(&logs, nil))}
+	defer linkServersMissing.Set(0)
+	for _, n := range []int{1, 1, 0} {
+		c.noteLinkServers(&livenessJudge{missing: n})
+		if linkServersMissing.Value() != int64(n) {
+			t.Fatalf("gauge = %d, want %d", linkServersMissing.Value(), n)
+		}
+	}
+	if got := strings.Count(logs.String(), "does not serve the link"); got != 1 {
+		t.Fatalf("%d warnings, want 1: %s", got, logs.String())
+	}
+}
+
+// TestOwnershipLeaseNilMemory: a server with no capacity cache or zone
+// memory knows no lease, and says 0.
+func TestOwnershipLeaseNilMemory(t *testing.T) {
+	var c *capacityLeaseCache
+	var z *zoneMemory
+	if c.ownershipLeaseOf("w-1") != 0 || c.longestOwnershipLease() != 0 || z.leaseOf("w-1") != 0 || z.longestLease() != 0 {
+		t.Fatal("a nil memory reported a lease")
+	}
 }
