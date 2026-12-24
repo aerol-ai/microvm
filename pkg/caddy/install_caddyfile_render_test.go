@@ -43,7 +43,9 @@ func renderInstall(t *testing.T, installSh string, vars map[string]string) (env,
 	}
 	fn := func(name string) string { return installShFunc(t, string(raw), name) }
 	out := t.TempDir()
-	script := fn("write_environment") + fn("write_caddyfile")
+	// The admin address constants, as install.sh sets them at the top.
+	consts := strings.Join(regexp.MustCompile(`(?m)^CADDY_ADMIN_[A-Z_]+=.*$`).FindAllString(string(raw), -1), "\n") + "\n"
+	script := consts + fn("write_environment") + fn("write_caddyfile")
 	// Replacements are tried in argument order: the public socket's path
 	// is kept, so the rendered Caddyfile names the real one.
 	script = strings.NewReplacer("/run/sandboxd-public", "/run/sandboxd-public",
