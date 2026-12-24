@@ -44,6 +44,31 @@ its own registry and tag, which are what they name. */ -}}
 {{- .Values.edge.existingTLSSecret | default (printf "%s-edge-tls" (include "aerolvm.name" .)) -}}
 {{- end -}}
 
+{{- /* Who writes the edge's two DNS records (ER15): manual, externalDNS or
+aerol. Read with dig: an upgrade with --reuse-values keeps the old values,
+which have no edge.records. */ -}}
+{{- define "aerolvm.edgeRecords" -}}
+{{- dig "records" "manual" .Values.edge | default "manual" -}}
+{{- end -}}
+
+{{- /* "true" when the chart makes the acme-dns Issuer for the edge
+certificate: edge.acmeDNS.host is set and no certificate is brought. */ -}}
+{{- define "aerolvm.edgeACMEDNS" -}}
+{{- if and .Values.edge.enabled (dig "acmeDNS" "host" "" .Values.edge) (not .Values.edge.existingTLSSecret) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- /* ExternalDNS's annotation for the edge's Service: both names, so one
+Service carries the API host and every sandbox link. */ -}}
+{{- define "aerolvm.edgeExternalDNS" -}}
+{{- if and .Values.edge.enabled (eq (include "aerolvm.edgeRecords" .) "externalDNS") -}}
+{{- dict "external-dns.alpha.kubernetes.io/hostname" (printf "%s,*.%s" .Values.edge.domain .Values.edge.domain) | toJson -}}
+{{- else -}}
+{}
+{{- end -}}
+{{- end -}}
+
 {{- /* An address or a CIDR as a CIDR: a bare address is one host. */ -}}
 {{- define "aerolvm.cidr" -}}
 {{- if contains "/" . -}}

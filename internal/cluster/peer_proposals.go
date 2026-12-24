@@ -88,6 +88,18 @@ import (
 // propose that op (403 on both apply listeners).
 var ErrPeerProposalRefused = errors.New("cluster: this node's role may not propose this change")
 
+// ErrAbandonedDeleteNotTaken is a remote gateway's delete of a sandbox
+// left on a deleted node that the leader did not take for a reason of
+// state, not of role (abandonedDeleteBound): its barrier failed, or the
+// placement is gone, has another lifetime or owner, is a reservation, or
+// its node is not deleted after all. Each is normal around a leader
+// change, a retried DELETE or a node that joined again, so the leader logs
+// it at INFO with its reason, and the gateway reads the placement back
+// (deleteAbandonedPlacement). It is a 403 on the wire, as the role refusal
+// it used to be logged as at WARN, which sent operators looking for a rogue
+// gateway (route-wall review round 5 R5-1).
+var ErrAbandonedDeleteNotTaken = errors.New("cluster: the leader did not take this delete of a sandbox left on a deleted node")
+
 // agentProposableOps are the ops Agent code proposes through the server
 // tier, each with the rule that binds it to its sender (peerMayPropose). A
 // new Agent op must be added here, or a worker's or gateway's proposal of
@@ -148,8 +160,22 @@ func (c *Cluster) checkPeerProposal(ctx context.Context, cmd command) (sender, r
 	if peer.nodeID != "" {
 		role = PeerRole(c, peer.nodeID, peer.leaf)
 	}
-	if peerMayPropose(role, peer.nodeID, cmd, leaderProposalState{placementFSM: c.fsm, c: c, now: time.Now(), ctx: ctx}) {
+	var notTaken abandonedVerdict
+	if peerMayPropose(role, peer.nodeID, cmd, leaderProposalState{placementFSM: c.fsm, c: c, now: time.Now(), ctx: ctx, notTaken: &notTaken}) {
 		return peer.nodeID, role, nil
+	}
+	if notTaken.reason != "" {
+		// Not a role refusal: the gateway may send this delete, and the
+		// state said no (round 5 R5-1). INFO, with the reason.
+		detail := abandonedNotTakenText[notTaken.reason]
+		if notTaken.err != nil {
+			detail += ": " + notTaken.err.Error()
+		}
+		if c.logger != nil {
+			c.logger.Info("cluster: did not take a gateway's delete of a sandbox left on a deleted node",
+				"peer", peer.nodeID, "sandbox_id", cmd.SandboxID, "reason", notTaken.reason, "detail", detail)
+		}
+		return "", "", fmt.Errorf("%w: gateway %q, sandbox %q: %s (%s)", ErrAbandonedDeleteNotTaken, peer.nodeID, cmd.SandboxID, detail, notTaken.reason)
 	}
 	if role == "" {
 		role = "unknown"
@@ -295,9 +321,13 @@ type proposalState interface {
 	// set holds nodeID (abandonedDeleteBound).
 	servesRemoteNodes() bool
 	nodeDeletedForProposal(nodeID string) bool
-	// authoritativeForProposal reports whether the leader is still the
-	// leader and has applied every committed write (abandonedDeleteBound).
-	authoritativeForProposal() bool
+	// authoritativeForProposal answers whether the leader is still the
+	// leader and has applied every committed write (abandonedDeleteBound):
+	// nil, or why not.
+	authoritativeForProposal() error
+	// noteAbandonedNotTaken records why abandonedDeleteBound did not take
+	// a delete it was in scope for (checkPeerProposal logs it).
+	noteAbandonedNotTaken(v abandonedVerdict)
 }
 
 func (s leaderProposalState) servesRemoteNodes() bool {
@@ -308,15 +338,21 @@ func (s leaderProposalState) nodeDeletedForProposal(nodeID string) bool {
 	return s.isNodeDenied(strings.TrimSpace(nodeID))
 }
 
-func (s leaderProposalState) authoritativeForProposal() bool {
+func (s leaderProposalState) authoritativeForProposal() error {
 	if s.c == nil {
-		return false
+		return errors.New("cluster: no leader to run a barrier")
 	}
 	ctx := s.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return s.c.awaitAuthoritativeFSM(ctx) == nil
+	return s.c.awaitAuthoritativeFSM(ctx)
+}
+
+func (s leaderProposalState) noteAbandonedNotTaken(v abandonedVerdict) {
+	if s.notTaken != nil {
+		*s.notTaken = v
+	}
 }
 
 func (s leaderProposalState) proposalNowUnix() int64 {
@@ -343,6 +379,8 @@ type leaderProposalState struct {
 	// ctx bounds a barrier the rule runs (authoritativeForProposal): the
 	// proposing peer's request.
 	ctx context.Context
+	// notTaken, when set, gets why an abandoned delete was not taken.
+	notTaken *abandonedVerdict
 }
 
 func (s leaderProposalState) reclaimAdoptable(cur VolumeReclaim, sender string) bool {
@@ -482,7 +520,14 @@ func peerMayPropose(role, sender string, cmd command, st proposalState) bool {
 		if r := strings.TrimSpace(cmd.VolumeReclaimNodeID); r != "" && !is(r) {
 			return false
 		}
-		return fencedOnSender || abandonedDeleteBound(role, cmd, st)
+		if fencedOnSender {
+			return true
+		}
+		v := abandonedDeleteBound(role, cmd, st)
+		if !v.taken && v.reason != "" {
+			st.noteAbandonedNotTaken(v)
+		}
+		return v.taken
 	case opMoveHandoff:
 		// Only the abort a source sends for itself; opening a handoff is the
 		// leader's (beginMoveHandoff).
@@ -556,29 +601,72 @@ func peerMayPropose(role, sender string, cmd command, st proposalState) bool {
 //
 // The FSM compares the fence again when it applies, so a placement handed
 // to a live node in between is left alone.
-func abandonedDeleteBound(role string, cmd command, st proposalState) bool {
+//
+// The first two checks are of role and scope: a delete that fails them is
+// one an honest gateway never sends, and the leader refuses it as any
+// other role refusal. A delete that passes them and is not taken has a
+// reason of state (round 5 R5-1), in the verdict.
+func abandonedDeleteBound(role string, cmd command, st proposalState) abandonedVerdict {
 	if role != JoinRoleIngress || !st.servesRemoteNodes() {
-		return false
+		return abandonedVerdict{}
 	}
 	inc := strings.TrimSpace(cmd.ExpectedIncarnationID)
 	if !cmd.ExpectedOwnerNodeIDSet || inc == "" {
-		return false
+		return abandonedVerdict{}
 	}
-	if !st.authoritativeForProposal() {
-		return false
+	if err := st.authoritativeForProposal(); err != nil {
+		return abandonedVerdict{reason: notTakenBarrier, err: err}
 	}
 	p, ok := st.placementForProposal(cmd.SandboxID, false)
-	if !ok || strings.TrimSpace(p.IncarnationID) != inc || strings.TrimSpace(p.OwnerNodeID) != strings.TrimSpace(cmd.ExpectedOwnerNodeID) {
-		return false
-	}
-	if p.IsReserved() {
-		return false
+	switch {
+	case !ok:
+		return abandonedVerdict{reason: notTakenGone}
+	case strings.TrimSpace(p.IncarnationID) != inc:
+		return abandonedVerdict{reason: notTakenOtherLifetime}
+	case strings.TrimSpace(p.OwnerNodeID) != strings.TrimSpace(cmd.ExpectedOwnerNodeID):
+		return abandonedVerdict{reason: notTakenOwnerMoved}
+	case p.IsReserved():
+		return abandonedVerdict{reason: notTakenReserved}
 	}
 	node := p.OwnerNodeID
 	if p.IsOrphaned() {
 		node = p.OrphanedOwnerNodeID
 	}
-	return st.nodeDeletedForProposal(node)
+	if !st.nodeDeletedForProposal(node) {
+		return abandonedVerdict{reason: notTakenNodeNotDeleted}
+	}
+	return abandonedVerdict{taken: true}
+}
+
+// abandonedVerdict is abandonedDeleteBound's answer: taken, or the reason
+// a delete in scope was not, or neither (a role refusal).
+type abandonedVerdict struct {
+	taken  bool
+	reason string
+	err    error // the barrier's, for notTakenBarrier
+}
+
+// The reasons a gateway's delete in scope is not taken. Each is a log
+// value, so an operator can tell them apart from a role refusal and from
+// each other.
+const (
+	notTakenBarrier        = "barrier_failed"
+	notTakenGone           = "placement_gone"
+	notTakenOtherLifetime  = "other_lifetime"
+	notTakenOwnerMoved     = "owner_moved"
+	notTakenReserved       = "reserved"
+	notTakenNodeNotDeleted = "node_not_deleted"
+)
+
+// abandonedNotTakenText says each reason in words, for the error the
+// gateway gets back.
+var abandonedNotTakenText = map[string]string{
+	notTakenBarrier:        "the leader could not prove it is still the leader with every write applied",
+	notTakenGone:           "the leader holds no placement for it (a retry of a delete that landed)",
+	notTakenOtherLifetime:  "its placement has another lifetime now",
+	notTakenOwnerMoved:     "its placement has another owner now",
+	notTakenReserved:       "its placement is a reservation, whose create owns the rollback",
+	notTakenNodeNotDeleted: "the leader's deny set does not hold its node",
 }
 
 // reserveRetryBound reports whether a worker's or gateway's reserve may

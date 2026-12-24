@@ -22,7 +22,8 @@ exercised by `make integration-single-isolate` (UC-103/104/105) and
 - `terraform`, `go`, `awscli`, `jq`, `yq`, `curl`, `openssl`, `ssh`
 - `zig` (`brew install zig`) — the cross-compiling C toolchain the local
   artifact build needs; `sandboxd` links CGO sqlite, so a pure-Go cross-compile
-  is not an option. `xcaddy` only for `--with-caddy`.
+  is not an option. `--with-caddy` builds Caddy with `scripts/build-caddy.sh`
+  (Go and git; it fetches its own modules).
 - AWS credentials with permission to create EC2/VPC/etc.
 - `config/secrets.yml` populated (PAT, Cloudflare token) — see `config/secrets.example.yml`
 - `integration-tests/scenarios/domains.yml` — copy from `domains.example.yml`, fill in

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1160,6 +1161,83 @@ func TestStartMovedChecksTheLifetime(t *testing.T) {
 			t.Fatalf("the import went: %v", err)
 		}
 	})
+}
+
+// An import that fails after it placed its row (here its identity write)
+// removes that row, and only its own lifetime's: if another path removed
+// it and a later lifetime of the id was placed here in that window, the
+// later row stays (#1954; review of #1959, P3-3).
+func TestFailedImportRemovesOnlyItsOwnRow(t *testing.T) {
+	for _, later := range []bool{false, true} {
+		name := "its own row"
+		if later {
+			name = "a later lifetime placed in the window"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			cipher, err := secrets.NewCipher("", filepath.Join(t.TempDir(), "key"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			src, srcRT, _ := moveWorker(t, "worker-a", cipher)
+			dst, _, dstC := moveWorker(t, "worker-b", cipher)
+			// The target's store at a path this test knows, so a trigger
+			// can fail its identity write.
+			st, path := cb96OpenStore(t)
+			st.SetSecretCipher(cipher)
+			dst.store = st
+			t.Cleanup(dst.moveTimers.stop)
+			cb96SQL(t, path, `CREATE TRIGGER p33_identity BEFORE INSERT ON sandbox_identity BEGIN SELECT RAISE(ABORT, 'p33'); END`)
+
+			srcRT.snapshot = bytes.Repeat([]byte("vm memory "), 10_000)
+			if err := src.store.Create(ctx, &models.Sandbox{ID: "sb-vm", Name: "sb-vm", Image: "alpine", Runtime: models.RuntimeFirecracker,
+				Status: models.SandboxStatusStarted, ContainerID: "vm", AuditIncarnationID: "inc-1"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := src.store.PutSandboxIdentity(ctx, store.SandboxIdentity{SandboxID: "sb-vm", RoleTag: "deploy", Audience: "a"}); err != nil {
+				t.Fatal(err)
+			}
+			srv := serveBundles(src, "worker-b")
+			t.Cleanup(srv.Close)
+			dstC.srv = srv
+			if got := src.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", "", "", ""); got != MoveReleased {
+				t.Fatal(got)
+			}
+			reached := false
+			dst.testBeforeSandboxRowDelete = func(string) {
+				dst.testBeforeSandboxRowDelete = nil
+				reached = true
+				if !later {
+					return
+				}
+				// Another path removed the import's row, and the id's
+				// next lifetime was placed here.
+				if removed, err := dst.store.DeleteLifetime(ctx, "sb-vm", "inc-1"); err != nil || !removed {
+					t.Errorf("the other deleter: %v %v", removed, err)
+				}
+				if err := dst.store.Create(ctx, &models.Sandbox{ID: "sb-vm", Name: "sb-vm", Image: "alpine", Runtime: models.RuntimeFirecracker,
+					Status: models.SandboxStatusStarted, ContainerID: "vm", AuditIncarnationID: "inc-2"}); err != nil {
+					t.Errorf("the later lifetime: %v", err)
+				}
+			}
+			if err := dst.ImportMove(ctx, "sb-vm", "worker-a", nil); err == nil || !strings.Contains(err.Error(), "its identity") {
+				t.Fatalf("import = %v, want it to fail at its identity write", err)
+			}
+			if !reached {
+				t.Fatal("the failed import never deleted the row it placed")
+			}
+			row, err := dst.store.Get(ctx, "sb-vm")
+			if !later {
+				if !errors.Is(err, store.ErrNotFound) {
+					t.Fatalf("the failed import's row: %v %+v, want it gone", err, row)
+				}
+				return
+			}
+			if err != nil || row.AuditIncarnationID != "inc-2" {
+				t.Fatalf("the later lifetime's row: %v %+v, want it kept", err, row)
+			}
+		})
+	}
 }
 
 // A drop can arrive late too (V2): the leader's best-effort drop after a

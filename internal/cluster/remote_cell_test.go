@@ -305,10 +305,41 @@ func TestRemoteGatewayDeletesAbandonedSandboxThroughTheCell(t *testing.T) {
 		t.Fatalf("the gateway's own check of a live sandbox = %v, want ErrPlacementNotAbandoned", err)
 	}
 	// A gateway whose deny view is wrong, or that lies, sends it anyway.
-	if err := rc.gw.DeletePlacementExact(ctx, "sb-live", "w-1", live.IncarnationID); !errors.Is(err, ErrPeerProposalRefused) {
-		t.Fatalf("the cell took the delete of a sandbox on a live node: %v", err)
+	// Round 5 R5-1: the cell says why, and it is not a role refusal.
+	if err := rc.gw.DeletePlacementExact(ctx, "sb-live", "w-1", live.IncarnationID); !errors.Is(err, ErrAbandonedDeleteNotTaken) ||
+		errors.Is(err, ErrPeerProposalRefused) || !strings.Contains(err.Error(), notTakenNodeNotDeleted) {
+		t.Fatalf("the cell took the delete of a sandbox on a live node, or called it a role refusal: %v", err)
 	}
 	if _, found := rc.orch.fsm.get("sb-live"); !found {
 		t.Fatal("the cell deleted a sandbox on a live node")
+	}
+
+	// Round 5 R5-2: a mass delete after a big node is deleted, all at once,
+	// through the link and a real leader. Each delete's barrier is shared
+	// with the deletes waiting beside it; every one lands.
+	const mass = 24
+	ps := make([]Placement, mass)
+	for i := range ps {
+		id := fmt.Sprintf("sb-mass-%d", i)
+		abandonedPlace(t, rc.orch, id, "w-gone")
+		ps[i] = read(id)
+	}
+	var wg sync.WaitGroup
+	errs := make([]error, mass)
+	for i := range ps {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = d.DeleteAbandonedPlacement(ctx, ps[i])
+		}()
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("mass delete %d: %v", i, err)
+		}
+		if _, found := rc.orch.fsm.get(ps[i].SandboxID); found {
+			t.Fatalf("mass delete %d: the cell still holds the placement", i)
+		}
 	}
 }

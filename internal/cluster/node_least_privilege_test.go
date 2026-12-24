@@ -1,12 +1,15 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -122,13 +125,26 @@ type fakeProposalState struct {
 	// stale is a leader whose barrier fails: it cannot prove it is still
 	// the leader with every committed write applied.
 	stale bool
+	// notTaken, when set, gets why an abandoned delete was not taken.
+	notTaken *abandonedVerdict
 }
 
 func (f fakeProposalState) servesRemoteNodes() bool { return f.remote }
 
 func (f fakeProposalState) nodeDeletedForProposal(id string) bool { return f.denied[id] }
 
-func (f fakeProposalState) authoritativeForProposal() bool { return !f.stale }
+func (f fakeProposalState) authoritativeForProposal() error {
+	if f.stale {
+		return errors.New("stale leader")
+	}
+	return nil
+}
+
+func (f fakeProposalState) noteAbandonedNotTaken(v abandonedVerdict) {
+	if f.notTaken != nil {
+		*f.notTaken = v
+	}
+}
 
 func (f fakeProposalState) reclaimAdoptable(cur VolumeReclaim, _ string) bool {
 	return f.adoptable[cur.key()]
@@ -349,6 +365,18 @@ func TestPeerMayPropose(t *testing.T) {
 // a looser fence or an unknown role. A delete of a placement that is gone
 // or no longer matches the fence passes: the FSM deletes no placement, and
 // a retry answers as the delete that landed did.
+// abandonedNotTakenWant is the reason TestPeerMayProposeAbandonedDelete's
+// cases give for a delete in scope that is not taken.
+var abandonedNotTakenWant = map[string]string{
+	"a leader that cannot prove it is caught up": notTakenBarrier,
+	"a placement the leader does not hold":       notTakenGone,
+	"a fence the placement no longer has":        notTakenOwnerMoved,
+	"another lifetime under the id":              notTakenOtherLifetime,
+	"on a node that still exists":                notTakenNodeNotDeleted,
+	"orphaned from a node that only died":        notTakenNodeNotDeleted,
+	"a reservation on the deleted node":          notTakenReserved,
+}
+
 func TestPeerMayProposeAbandonedDelete(t *testing.T) {
 	st := fakeProposalState{
 		remote: true,
@@ -399,8 +427,15 @@ func TestPeerMayProposeAbandonedDelete(t *testing.T) {
 		{"a leader that serves no remote nodes", flat, JoinRoleIngress, onDeleted, false},
 		{"begin delete is not widened", st, JoinRoleIngress, func() command { c := onDeleted; c.Op = opBeginDelete; return c }(), false},
 	} {
+		var v abandonedVerdict
+		tc.st.notTaken = &v
 		if got := peerMayPropose(tc.role, "gw-1", tc.cmd, tc.st); got != tc.want {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+		// Round 5 R5-1: a delete in scope that is not taken says why; a
+		// role refusal, or a delete taken, says nothing.
+		if want := abandonedNotTakenWant[tc.name]; v.reason != want {
+			t.Errorf("%s: reason %q, want %q", tc.name, v.reason, want)
 		}
 	}
 
@@ -422,9 +457,10 @@ func TestPeerMayProposeAbandonedDelete(t *testing.T) {
 	}
 	// No Raft, no barrier: not authoritative. A real leader's barrier is
 	// TestRemoteGatewayDeletesAbandonedSandboxThroughTheCell's.
-	if ls.authoritativeForProposal() || (leaderProposalState{}).authoritativeForProposal() {
+	if ls.authoritativeForProposal() == nil || (leaderProposalState{}).authoritativeForProposal() == nil {
 		t.Fatal("a leader with no Raft is authoritative")
 	}
+	ls.noteAbandonedNotTaken(abandonedVerdict{reason: notTakenGone}) // no recorder: a no-op
 }
 
 // Route-wall review round 4 R4-1, the reviewer's probe kept as a test: a
@@ -458,6 +494,114 @@ func TestWorkerMayNotDeleteAnotherTenantsOrphan(t *testing.T) {
 	flat.remote = false
 	if peerMayPropose(JoinRoleWorker, "wkr-evil", cmd, flat) || peerMayPropose(JoinRoleIngress, "gw-1", cmd, flat) {
 		t.Fatal("a flat leader takes it")
+	}
+}
+
+// Route-wall review round 5 R5-1: the leader logged a gateway's delete
+// that its state said no to (a failed barrier, a retry after a delete that
+// landed) as a role refusal, at WARN, and operators went looking for a
+// rogue gateway. Now such a delete gets ErrAbandonedDeleteNotTaken and an
+// INFO line with its reason; only a real role refusal keeps the WARN.
+func TestCheckPeerProposalSaysWhyAnAbandonedDeleteWasNotTaken(t *testing.T) {
+	var barrierErr error
+	var logs bytes.Buffer
+	c := &Cluster{fsm: newPlacementFSM(), logger: slog.New(slog.NewTextHandler(&logs, nil)),
+		barrierHook: func(time.Duration) error { return barrierErr }}
+	c.cfg.ClusterLinkListenAddr = "0.0.0.0:7443"
+	for i, p := range []struct{ id, owner string }{{"sb-on-deleted", "wkr-deleted"}, {"sb-live", "wkr-live"}} {
+		applyFSMCommand(t, c.fsm, uint64(i+1), command{Op: opPlace, SandboxID: p.id, OwnerNodeID: p.owner, OwnerAPIURL: "http://" + p.owner,
+			IncarnationID: "inc-" + p.id, Spec: &models.CreateSandboxRequest{Image: "alpine"}})
+	}
+	set := map[string]bool{"wkr-deleted": true}
+	c.fsm.deniedSet.Store(&set)
+	gw := ContextWithApplyPeer(context.Background(), "gw-1", roleCert("gw-1", JoinRoleIngress))
+	wkr := ContextWithApplyPeer(context.Background(), "wkr-7", roleCert("wkr-7", JoinRoleWorker))
+	del := func(id, owner string) command {
+		return command{Op: opDelete, SandboxID: id, ExpectedOwnerNodeID: owner, ExpectedOwnerNodeIDSet: true, ExpectedIncarnationID: "inc-" + id}
+	}
+	for _, tc := range []struct {
+		name    string
+		ctx     context.Context
+		cmd     command
+		barrier error
+		want    error  // nil: taken
+		line    string // in the log, when not taken
+	}{
+		{"taken", gw, del("sb-on-deleted", "wkr-deleted"), nil, nil, ""},
+		{"a retry after a delete that landed", gw, del("sb-gone", "wkr-deleted"), nil, ErrAbandonedDeleteNotTaken, "level=INFO msg=\"cluster: did not take a gateway's delete of a sandbox left on a deleted node\" peer=gw-1 sandbox_id=sb-gone reason=placement_gone"},
+		{"a barrier that failed", gw, del("sb-on-deleted", "wkr-deleted"), ErrNotLeader, ErrAbandonedDeleteNotTaken, "reason=barrier_failed"},
+		{"a node that is not deleted", gw, del("sb-live", "wkr-live"), nil, ErrAbandonedDeleteNotTaken, "reason=node_not_deleted"},
+		{"a worker", wkr, del("sb-on-deleted", "wkr-deleted"), nil, ErrPeerProposalRefused, "level=WARN msg=\"cluster: refused a raw apply a peer's role may not propose\" peer=wkr-7 role=worker"},
+	} {
+		logs.Reset()
+		barrierErr = tc.barrier
+		_, _, err := c.checkPeerProposal(tc.ctx, tc.cmd)
+		if tc.want == nil {
+			if err != nil || logs.Len() != 0 {
+				t.Fatalf("%s: %v, log %q; want taken, no line", tc.name, err, logs.String())
+			}
+			continue
+		}
+		if !errors.Is(err, tc.want) {
+			t.Fatalf("%s: %v, want %v", tc.name, err, tc.want)
+		}
+		if tc.want == ErrAbandonedDeleteNotTaken && (errors.Is(err, ErrPeerProposalRefused) || strings.Contains(logs.String(), "level=WARN")) {
+			t.Fatalf("%s: still a role refusal: %v, log %q", tc.name, err, logs.String())
+		}
+		if !strings.Contains(logs.String(), tc.line) {
+			t.Fatalf("%s: log %q, want %q", tc.name, logs.String(), tc.line)
+		}
+		if tc.barrier != nil && (!strings.Contains(err.Error(), tc.barrier.Error()) || !strings.Contains(logs.String(), tc.barrier.Error())) {
+			t.Fatalf("%s: %v, log %q: want the barrier's error named", tc.name, err, logs.String())
+		}
+	}
+}
+
+// Route-wall review round 5 R5-2: a mass delete after a big node is
+// deleted. The N gateway deletes that arrive while a barrier runs share the
+// next barrier, and every one is taken and applies.
+func TestConcurrentAbandonedDeletesShareOneBarrier(t *testing.T) {
+	g := newGatedBarrier()
+	c := &Cluster{fsm: newPlacementFSM(), barrierHook: g.hook}
+	c.cfg.ClusterLinkListenAddr = "0.0.0.0:7443"
+	const n = 40
+	for i := range n {
+		applyFSMCommand(t, c.fsm, uint64(i+1), command{Op: opPlace, SandboxID: fmt.Sprintf("sb-%d", i), OwnerNodeID: "wkr-deleted",
+			OwnerAPIURL: "http://wkr-deleted", IncarnationID: fmt.Sprintf("inc-%d", i), Spec: &models.CreateSandboxRequest{Image: "alpine"}})
+	}
+	set := map[string]bool{"wkr-deleted": true}
+	c.fsm.deniedSet.Store(&set)
+	ctx := context.Background()
+
+	blocker := c.joinBarrierRound() // a barrier already running, as under load
+	<-g.started
+	taken := make(chan bool, n)
+	for i := range n {
+		cmd := command{Op: opDelete, SandboxID: fmt.Sprintf("sb-%d", i), ExpectedOwnerNodeID: "wkr-deleted",
+			ExpectedOwnerNodeIDSet: true, ExpectedIncarnationID: fmt.Sprintf("inc-%d", i)}
+		go func() {
+			taken <- peerMayPropose(JoinRoleIngress, "gw-1", cmd, leaderProposalState{placementFSM: c.fsm, c: c, now: time.Now(), ctx: ctx})
+		}()
+	}
+	waitJoined(t, c, n)
+	g.release <- nil
+	<-blocker.done
+	<-g.started
+	g.release <- nil
+	for range n {
+		if !<-taken {
+			t.Fatal("a delete was not taken")
+		}
+	}
+	if got := g.calls.Load(); got != 2 {
+		t.Fatalf("barriers = %d for %d deletes behind one running barrier, want 2 (one each)", got, n)
+	}
+	for i := range n {
+		applyFSMCommand(t, c.fsm, uint64(n+i+1), command{Op: opDelete, SandboxID: fmt.Sprintf("sb-%d", i), ExpectedOwnerNodeID: "wkr-deleted",
+			ExpectedOwnerNodeIDSet: true, ExpectedIncarnationID: fmt.Sprintf("inc-%d", i)})
+		if _, ok := c.fsm.get(fmt.Sprintf("sb-%d", i)); ok {
+			t.Fatalf("sb-%d is still placed", i)
+		}
 	}
 }
 

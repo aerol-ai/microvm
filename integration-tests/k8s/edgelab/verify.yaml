@@ -1,0 +1,59 @@
+# `aerolvm k8s verify` run from inside the lab cluster, where the edge's
+# load balancer address (the gateways' Service address) answers on 443, so
+# verify compares the certificate the edge serves with the Secret's. It
+# asks edge-dns (--dns-server), the domain's own DNS. The account reads
+# everything verify reads, Secrets too: a throwaway kind cluster only. The
+# probe sandbox's image comes from ECR Public, not Docker Hub. edgelab.sh
+# fills in @...@ and runs one Job per verify.
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: verify, namespace: edgelab }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: edgelab-verify
+  labels: { aerolvm.io/lab: edgelab }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: cluster-admin }
+subjects:
+  - { kind: ServiceAccount, name: verify, namespace: edgelab }
+---
+apiVersion: batch/v1
+kind: Job
+metadata: { name: @NAME@, namespace: edgelab }
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      serviceAccountName: verify
+      restartPolicy: Never
+      securityContext: { runAsUser: 65532, runAsGroup: 65532, runAsNonRoot: true }
+      containers:
+        - name: verify
+          image: @LAB_IMAGE@
+          imagePullPolicy: Never
+          command:
+            - /aerolvm
+            - k8s
+            - verify
+            - --namespace=@NS@
+            - --worker-namespace=@WORKER_NS@
+            - --cluster=@CLUSTER@
+            - --skip-signatures
+            - --dns-server=@EDGE_DNS_IP@
+            - --probe-runtimes=docker
+            - --probe-image=public.ecr.aws/docker/library/alpine:3.20
+            - --json
+          env:
+            - { name: HOME, value: /tmp }
+            # The probe sandbox goes through a gateway's API port, as the
+            # admin (the kit copies the token into this namespace). Not the
+            # <cluster>-api Service: its servers take only AerolVM's own pods.
+            - { name: SB_API_URL, value: "http://@CLUSTER@-gateways.@NS@.svc:21212" }
+            - name: SB_PAT_TOKEN
+              valueFrom: { secretKeyRef: { name: verify-token, key: token } }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - { name: tmp, emptyDir: {} }

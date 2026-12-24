@@ -1,0 +1,193 @@
+# promtool unit tests for the sandboxd.edge alerts (sandboxd-alerts.yml,
+# plans/managed-sandbox-plane.md ER15). SandboxdEdgeCertExpiring: under 14
+# days left fires, and keeps firing once the certificate has expired; 30
+# days left, and a sandboxd that has not read a certificate yet (0), do
+# not. SandboxdEdgeCertReloadFailing: a reload refused every minute fires,
+# one busy moment does not. SandboxdEdgeCertWrongNames: a missing name for
+# 10 minutes fires. SandboxdEdgeTLSDown: 10 minutes of failed handshakes
+# fires, failures every other minute do not. SandboxdEdgeCertReadFailing:
+# 3 failed handshakes in 15 minutes fire, 1 or 2 do not.
+# edge_alerts_test.go runs them when promtool is on PATH;
+# the chart's per-cluster versions are in k8s-chart-rules.test.yaml.
+# promtool's clock starts at 0, so a value is seconds from the start.
+rule_files:
+  - ../sandboxd-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # 13 days left fires after 10 minutes; 30 days left and 0 never do.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_edge_cert_not_after_unix{instance="w1:21212",job="sandboxd"}'
+        values: '1123200x20'
+      - series: 'aerolvm_edge_cert_not_after_unix{instance="w2:21212",job="sandboxd"}'
+        values: '2592000x20'
+      - series: 'aerolvm_edge_cert_not_after_unix{instance="w3:21212",job="sandboxd"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: SandboxdEdgeCertExpiring
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SandboxdEdgeCertExpiring
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: edge
+              instance: "w1:21212"
+              job: sandboxd
+            exp_annotations:
+              summary: "the edge certificate expires within 14 days"
+              description: "w1:21212 serves an edge certificate that expires at 1970-01-14 00:00:00 +0000 UTC. Once it expires, the API host and every sandbox link fail TLS. A cert-manager certificate should have renewed by now: read its events and the issuer's. A certificate you brought (edge.existingTLSSecret) is yours to renew."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertexpiring"
+
+  # A certificate that expired at 1 minute still fires: that is when it
+  # matters most.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_edge_cert_not_after_unix{instance="w1:21212",job="sandboxd"}'
+        values: '60x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: SandboxdEdgeCertExpiring
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: edge
+              instance: "w1:21212"
+              job: sandboxd
+            exp_annotations:
+              summary: "the edge certificate expires within 14 days"
+              description: "w1:21212 serves an edge certificate that expires at 1970-01-01 00:01:00 +0000 UTC. Once it expires, the API host and every sandbox link fail TLS. A cert-manager certificate should have renewed by now: read its events and the issuer's. A certificate you brought (edge.existingTLSSecret) is yours to renew."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertexpiring"
+
+  # 14 days and 20 minutes left at the start: it crosses the line at 20
+  # minutes and fires 10 minutes later. A renewal before that clears it.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_edge_cert_not_after_unix{instance="w1:21212",job="sandboxd"}'
+        values: '1210800x40'
+      - series: 'aerolvm_edge_cert_not_after_unix{instance="w2:21212",job="sandboxd"}'
+        values: '1210800x25 8985600x15'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: SandboxdEdgeCertExpiring
+        exp_alerts: []
+      - eval_time: 32m
+        alertname: SandboxdEdgeCertExpiring
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: edge
+              instance: "w1:21212"
+              job: sandboxd
+            exp_annotations:
+              summary: "the edge certificate expires within 14 days"
+              description: "w1:21212 serves an edge certificate that expires at 1970-01-15 00:20:00 +0000 UTC. Once it expires, the API host and every sandbox link fail TLS. A cert-manager certificate should have renewed by now: read its events and the issuer's. A certificate you brought (edge.existingTLSSecret) is yours to renew."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertexpiring"
+
+  # A reload refused at every check (once a minute) fires at 10 refusals;
+  # a single refused reload, and a sandboxd with none, do not.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_edge_cert_reload_failures_total{instance="w1:21212",job="sandboxd"}'
+        values: '0+1x20'
+      - series: 'aerolvm_edge_cert_reload_failures_total{instance="w2:21212",job="sandboxd"}'
+        values: '0x5 1x15'
+      - series: 'aerolvm_edge_cert_reload_failures_total{instance="w3:21212",job="sandboxd"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SandboxdEdgeCertReloadFailing
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SandboxdEdgeCertReloadFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: edge
+              instance: "w1:21212"
+            exp_annotations:
+              summary: "the edge does not take the new certificate"
+              description: "w1:21212: Caddy refused the changed edge certificate 12 times in 15 minutes, so the edge still serves the one before. Most often tls.key does not match tls.crt. sandboxd's log has Caddy's reason."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertreloadfailing"
+
+  # The served certificate lacks a name for 10 minutes: fires. One that
+  # names both (0) does not.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_edge_cert_names_missing{instance="w1:21212",job="sandboxd"}'
+        values: '0x5 1x20'
+      - series: 'aerolvm_edge_cert_names_missing{instance="w2:21212",job="sandboxd"}'
+        values: '0x25'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: SandboxdEdgeCertWrongNames
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: SandboxdEdgeCertWrongNames
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: edge
+              instance: "w1:21212"
+            exp_annotations:
+              summary: "the edge certificate does not name the domain"
+              description: "w1:21212 serves an edge certificate that lacks 1 of the two names it needs: the domain and *.<domain>. Clients fail TLS on the names it lacks."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertwrongnames"
+
+  # The edge stops answering at minute 6 (the lab's wedged Caddy): down
+  # for 10 minutes fires at 16. An edge that answers, and one whose
+  # handshakes fail every other minute, do not: that is
+  # SandboxdEdgeCertReadFailing's case.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_edge_tls_ok{instance="w1:21212",job="sandboxd"}'
+        values: '1x5 0x20'
+      - series: 'aerolvm_edge_tls_ok{instance="w2:21212",job="sandboxd"}'
+        values: '1x25'
+      - series: 'aerolvm_edge_tls_ok{instance="w3:21212",job="sandboxd"}'
+        values: '0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: SandboxdEdgeTLSDown
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: SandboxdEdgeTLSDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: edge
+              instance: "w1:21212"
+              job: sandboxd
+            exp_annotations:
+              summary: "the edge serves no TLS"
+              description: "w1:21212: sandboxd's TLS handshake with its own edge has failed for 10 minutes, so the API host and every sandbox link fail there. If the edge refused a certificate about an hour before (SandboxdEdgeCertReloadFailing), Caddy is wedged: correct the certificate, then restart Caddy, then sandboxd, as the runbook shows. Sandboxes keep running."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgetlsdown"
+
+  # A handshake failing every minute fires at 3 failures, before
+  # SandboxdEdgeTLSDown; 1 or 2 failures in 15 minutes do not.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_edge_cert_read_failures_total{instance="w1:21212",job="sandboxd"}'
+        values: '0+1x20'
+      - series: 'aerolvm_edge_cert_read_failures_total{instance="w2:21212",job="sandboxd"}'
+        values: '0x5 1x15'
+      - series: 'aerolvm_edge_cert_read_failures_total{instance="w3:21212",job="sandboxd"}'
+        values: '0x3 1x3 2x14'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: SandboxdEdgeCertReadFailing
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: SandboxdEdgeCertReadFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: edge
+              instance: "w1:21212"
+            exp_annotations:
+              summary: "TLS handshakes with the edge fail"
+              description: "w1:21212: 6 of sandboxd's once-a-minute TLS handshakes with its own edge failed in 15 minutes. Clients get the same failures. sandboxd's log says why (\"cannot read the certificate the edge serves\")."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertreadfailing"

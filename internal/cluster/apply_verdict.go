@@ -32,6 +32,10 @@ func ApplyErrorStatus(err error) int {
 		// The sender's role may not propose this op: final, whichever
 		// server answers (peer_proposals.go).
 		return http.StatusForbidden
+	case errors.Is(err, ErrAbandonedDeleteNotTaken):
+		// A gateway's abandoned delete the state said no to: a 403 as it
+		// always was, so the gateway reads the placement back.
+		return http.StatusForbidden
 	case errors.Is(err, ErrCreateBackpressure):
 		return http.StatusTooManyRequests
 	case errors.Is(err, ErrTeamQuotaExceeded):
@@ -168,6 +172,9 @@ func forwardApplyStatus(status int, message string) error {
 		}
 		if strings.Contains(message, ErrPeerProposalRefused.Error()) {
 			return fmt.Errorf("%w: %s", ErrPeerProposalRefused, message)
+		}
+		if strings.Contains(message, ErrAbandonedDeleteNotTaken.Error()) {
+			return fmt.Errorf("%w: %s", ErrAbandonedDeleteNotTaken, message)
 		}
 	case http.StatusServiceUnavailable:
 		switch {

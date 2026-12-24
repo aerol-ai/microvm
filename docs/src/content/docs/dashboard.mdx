@@ -224,6 +224,8 @@ Do `crashed` or `out_of_memory` stops rise together with `restarted` starts? The
 
 `aerolvm_sandbox_stale_events_total` counts runtime events that `sandboxd` skipped because they belong to another run of the sandbox. Such an event arrives late: the sandbox started again, or it was deleted and then created again with the same ID. The event says nothing about the sandbox as it is now, so `sandboxd` only logs it. The `key` label says how `sandboxd` told: `other_container` means the event names another container than the sandbox's own, and `earlier_run` means the event is older than the start of the sandbox's current run. A rise is not an error.
 
+`aerolvm_sandbox_reap_skips_total` counts the times a reconcile pass left a sandbox for a later pass. The pass cleans up a sandbox whose container is gone, or a copy of a sandbox that now runs on another node. It skips the sandbox while a delete of that same sandbox is still running, because that delete does the cleanup itself. The `key` label names the pass: `gone_runtime` or `stale_owner`. A few skips are normal. If the count keeps rising and the log names the same `sandbox_id` each time, a delete of that sandbox is stuck, for example on an unmount that never ends.
+
 ## Profile the server with pprof
 
 **pprof** is Go's built-in profiler. It shows where `sandboxd` spends its CPU time and what holds its memory. It also shows what each **goroutine** does. A goroutine is one task that a Go program runs side by side with others.
