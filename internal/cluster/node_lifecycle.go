@@ -388,8 +388,10 @@ func nodeLifecycleError(status int, message string) error {
 	return statusError{status: status, message: message}
 }
 
-// NodeDetail reads one node from this server's gossip view and FSM.
-func (c *Cluster) NodeDetail(_ context.Context, nodeID string, sandboxIDLimit int) (NodeDetail, error) {
+// LocalNodeDetail reads one node from this server's gossip view and FSM
+// alone. NodeDetail (node_detail_leader.go) asks the leader when this
+// misses on a follower.
+func (c *Cluster) LocalNodeDetail(_ context.Context, nodeID string, sandboxIDLimit int) (NodeDetail, error) {
 	nodeID = strings.TrimSpace(nodeID)
 	if c.fsm.isNodeDenied(nodeID) {
 		return NodeDetail{}, ErrNodeDeleted

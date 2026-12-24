@@ -99,6 +99,11 @@ func (h *handlers) clusterNodeAuditExport(w http.ResponseWriter, r *http.Request
 	}
 	st, err := fetcher.FetchAuditExportStatusFromPeer(r.Context(), id)
 	switch {
+	case errors.Is(err, cluster.ErrUnknownMember) && nodeMissNeedsRetry(r, c, id):
+		// The operator waits on a 503, within its audit wait; a 404 would
+		// delete the pod with what has not shipped.
+		setNodeReadRetryAfter(w)
+		apihttp.WriteError(w, http.StatusServiceUnavailable, nodeReadRetryText)
 	case errors.Is(err, cluster.ErrUnknownMember), errors.Is(err, cluster.ErrAuditExportStatusUnsupported):
 		apihttp.WriteError(w, http.StatusNotFound, err.Error())
 	case err != nil:
@@ -154,6 +159,11 @@ func clusterNodeTarget[T any](h *handlers, w http.ResponseWriter, r *http.Reques
 
 func writeNodeError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, cluster.ErrNodeLeaderUnasked):
+		// Not "unknown": a follower that does not know the node could not
+		// ask the leader (#1990), and a 404 would read as "owns nothing".
+		setNodeReadRetryAfter(w)
+		apihttp.WriteError(w, http.StatusServiceUnavailable, nodeReadRetryText)
 	case errors.Is(err, cluster.ErrNotCaughtUp):
 		clusterroute.WriteNotCaughtUp(w, apihttp.WriteError)
 	case errors.Is(err, cluster.ErrNotLeader):
