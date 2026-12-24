@@ -271,6 +271,13 @@ func TestStrictReadWithNoRaftOrNoReader(t *testing.T) {
 	if err != nil || got == nil {
 		t.Fatalf("StrictPlacementsByIDs(noop) = %v, %v", got, err)
 	}
+	// A client with a strict reader answers through it.
+	reader := newHookLeader(1)
+	reader.fsm.placements["sb"] = Placement{SandboxID: "sb", OwnerNodeID: "node-n"}
+	got, err = StrictPlacementsByIDs(ctx, reader.Cluster, []string{"sb"})
+	if err != nil || ownerIn(got, "sb") != "node-n" || reader.barriers.Load() != 1 {
+		t.Fatalf("StrictPlacementsByIDs(cluster) = %v, %v after %d barriers", got, err, reader.barriers.Load())
+	}
 	// A server that does not lead runs no barrier for a strict read, and a
 	// hook follower has no raft to find the leader with.
 	h := newHookLeader(1)
