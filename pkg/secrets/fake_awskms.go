@@ -27,6 +27,7 @@ type FakeAWSKMSAPI struct {
 	keys     map[string]cipher.AEAD // by key ARN
 	aliases  map[string]string      // alias name → key ARN
 	disabled map[string]bool
+	pending  map[string]bool // pending deletion
 	// Decrypts counts Decrypt calls, failed ones included.
 	Decrypts int
 }
@@ -37,7 +38,7 @@ const fakeKMSBlob = "fake-kms:"
 
 // NewFakeAWSKMSAPI returns a FakeAWSKMSAPI with no keys.
 func NewFakeAWSKMSAPI() *FakeAWSKMSAPI {
-	return &FakeAWSKMSAPI{keys: map[string]cipher.AEAD{}, aliases: map[string]string{}, disabled: map[string]bool{}}
+	return &FakeAWSKMSAPI{keys: map[string]cipher.AEAD{}, aliases: map[string]string{}, disabled: map[string]bool{}, pending: map[string]bool{}}
 }
 
 // FakeAWSKeyARN is the ARN FakeAWSKMSAPI gives the key id.
@@ -77,6 +78,15 @@ func (f *FakeAWSKMSAPI) Disable(id string, disabled bool) {
 	f.disabled[FakeAWSKeyARN(id)] = disabled
 }
 
+// PendDeletion schedules the key id for deletion, or cancels that. As in
+// AWS KMS, a key pending deletion refuses Encrypt and Decrypt with
+// KMSInvalidStateException, and DescribeKey says PendingDeletion.
+func (f *FakeAWSKMSAPI) PendDeletion(id string, pending bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pending[FakeAWSKeyARN(id)] = pending
+}
+
 // lookup is the ARN of the key keyID names: a key id, a key ARN, an alias
 // name or an alias ARN. Called with mu held.
 func (f *FakeAWSKMSAPI) lookup(keyID *string) (string, error) {
@@ -97,10 +107,14 @@ func (f *FakeAWSKMSAPI) lookup(keyID *string) (string, error) {
 	return arn, nil
 }
 
-// usable refuses a disabled key. Called with mu held.
+// usable refuses a disabled key and one pending deletion. Called with mu
+// held.
 func (f *FakeAWSKMSAPI) usable(arn string) error {
 	if f.disabled[arn] {
 		return &types.DisabledException{Message: aws.String("fake kms: key disabled")}
+	}
+	if f.pending[arn] {
+		return &types.KMSInvalidStateException{Message: aws.String("fake kms: key pending deletion")}
 	}
 	return nil
 }
@@ -176,6 +190,9 @@ func (f *FakeAWSKMSAPI) DescribeKey(_ context.Context, in *kms.DescribeKeyInput,
 	state := types.KeyStateEnabled
 	if f.disabled[arn] {
 		state = types.KeyStateDisabled
+	}
+	if f.pending[arn] {
+		state = types.KeyStatePendingDeletion
 	}
 	return &kms.DescribeKeyOutput{KeyMetadata: &types.KeyMetadata{Arn: aws.String(arn), KeyId: aws.String(arn[strings.LastIndex(arn, "/")+1:]), KeyState: state}}, nil
 }

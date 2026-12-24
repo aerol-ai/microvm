@@ -111,8 +111,9 @@ type DataRingSpec struct {
 	// now (plans/managed-sandbox-plane.md 4a.1). A move to another AWS KMS
 	// key lists both keys in keyStoreSecret's
 	// SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS before it names the new one, and
-	// the old key is disabled only once aerolvm_key_rows_stale is 0 on
-	// every gateway and worker and every pod has the new file.
+	// the old key is disabled only once every pod has the new file and,
+	// one hourly sweep after the last pod moved to the new key,
+	// aerolvm_key_rows_stale is 0 on every gateway and worker.
 	// The operator runs one Job, under the workers' service account and
 	// with no Kubernetes API rights, that hands back the new file; the
 	// operator checks it is the same ring and writes it to

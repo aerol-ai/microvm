@@ -124,22 +124,32 @@ func TestAWSKMSOpensWithItsListedKeys(t *testing.T) {
 		disable string
 		want    error
 		calls   int
+		// pending is a key pending deletion: KMS answers with
+		// KMSInvalidStateException, and only the state of the key the
+		// failed call used tells a revoke from an outage.
+		pending string
 	}{
-		{"the sealing key's own row", "key-b", nil, "key-b", "", nil, 1},
-		{"the old key, listed (the move)", "key-b", []string{"key-a"}, "key-a", "", nil, 2},
-		{"the next key, listed (before the move)", "key-a", []string{"key-b"}, "key-b", "", nil, 2},
-		{"listed by key ARN", "key-b", []string{FakeAWSKeyARN("key-a")}, "key-a", "", nil, 2},
-		{"sealing through an alias", "alias/cell", []string{"key-a"}, "key-a", "", nil, 2},
-		{"the old key, not listed", "key-b", nil, "key-a", "", ErrKeyVersionRetired, 1},
-		{"under none of the listed keys", "key-b", []string{"key-a"}, "key-c", "", ErrKeyVersionRetired, 2},
-		{"the listed key disabled is a revoke", "key-b", []string{"key-a"}, "key-a", "key-a", ErrKeyRevoked, 2},
-		{"the sealing key disabled is a revoke", "key-b", []string{"key-a"}, "key-b", "key-b", ErrKeyRevoked, 1},
+		{"the sealing key's own row", "key-b", nil, "key-b", "", nil, 1, ""},
+		{"the old key, listed (the move)", "key-b", []string{"key-a"}, "key-a", "", nil, 2, ""},
+		{"the next key, listed (before the move)", "key-a", []string{"key-b"}, "key-b", "", nil, 2, ""},
+		{"listed by key ARN", "key-b", []string{FakeAWSKeyARN("key-a")}, "key-a", "", nil, 2, ""},
+		{"sealing through an alias", "alias/cell", []string{"key-a"}, "key-a", "", nil, 2, ""},
+		{"the old key, not listed", "key-b", nil, "key-a", "", ErrKeyVersionRetired, 1, ""},
+		{"under none of the listed keys", "key-b", []string{"key-a"}, "key-c", "", ErrKeyVersionRetired, 2, ""},
+		{"the listed key disabled is a revoke", "key-b", []string{"key-a"}, "key-a", "key-a", ErrKeyRevoked, 2, ""},
+		{"the sealing key disabled is a revoke", "key-b", []string{"key-a"}, "key-b", "key-b", ErrKeyRevoked, 1, ""},
+		{"the listed key pending deletion is a revoke", "key-b", []string{"key-a"}, "key-a", "", ErrKeyRevoked, 2, "key-a"},
+		{"the sealing key pending deletion is a revoke", "key-b", []string{"key-a"}, "key-b", "", ErrKeyRevoked, 1, "key-b"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.disable != "" {
 				api.Disable(tc.disable, true)
 				defer api.Disable(tc.disable, false)
+			}
+			if tc.pending != "" {
+				api.PendDeletion(tc.pending, true)
+				defer api.PendDeletion(tc.pending, false)
 			}
 			before := api.Decrypts
 			got, err := NewAWSKMSWithClient(api, tc.seal, tc.decrypt...).Unwrap(ctx, under[tc.row], encCtx)

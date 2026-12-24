@@ -143,10 +143,11 @@ func TestSweepMovesRowsToAnotherAWSKey(t *testing.T) {
 	rows := len(h.refs)
 
 	// One key: AWS KMS rotates in place, nothing moves, no row is
-	// rewritten, and the file is left alone.
+	// rewritten, and the file is left alone. The row named for key-c does
+	// not open with key-a alone: it counts as retired, which alerts.
 	before := keyRowsRewrapped.Value()
-	if stale := h.sweep(t); stale != 0 || keyRowsRewrapped.Value() != before {
-		t.Fatalf("one key: stale %d, rewrapped %d", stale, keyRowsRewrapped.Value()-before)
+	if stale := h.sweep(t); stale != 0 || keyRowsRewrapped.Value() != before || keyRowsRetired.Value() != 1 {
+		t.Fatalf("one key: stale %d, rewrapped %d, retired %d", stale, keyRowsRewrapped.Value()-before, keyRowsRetired.Value())
 	}
 
 	// Step 1: every node lists B. The row from before the names moves
@@ -208,8 +209,8 @@ func TestSweepMovesRowsToAnotherAWSKey(t *testing.T) {
 	if _, err := secrets.UnwrapServerKey(ctx, onB, keyFile(t, h.svc)); err != nil {
 		t.Fatalf("the server-key file after the move: %v", err)
 	}
-	if stale := h.sweep(t); stale != 0 {
-		t.Fatalf("after the move: stale %d", stale)
+	if stale := h.sweep(t); stale != 0 || keyRowsRetired.Value() != 0 {
+		t.Fatalf("after the move: stale %d, retired %d", stale, keyRowsRetired.Value())
 	}
 }
 

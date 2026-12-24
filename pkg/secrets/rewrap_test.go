@@ -104,6 +104,11 @@ func TestClassifyRow(t *testing.T) {
 	if _, err := ClassifyRow([]byte("junk"), cipher, "vault", ""); err == nil {
 		t.Fatal("junk classified")
 	}
+	for row, want := range map[string]string{string(underA): "awskms:key-a", string(kmsRow): "", string(v1): "", "junk": ""} {
+		if got := RowKeyName([]byte(row)); got != want {
+			t.Fatalf("RowKeyName = %q, want %q", got, want)
+		}
+	}
 }
 
 func TestRewrapEnvelope(t *testing.T) {

@@ -195,6 +195,18 @@ func ClassifyRow(sealed []byte, local *Cipher, provider, current string) (RowSta
 	return RowStale, nil
 }
 
+// RowKeyName is the key an AWS KMS row names (#1994), "awskms:<key id>",
+// or "" for a row with no name or that does not parse. The sweep reads it
+// on a node with one key, where ClassifyRow counts every row current: a
+// row named for another key does not open there.
+func RowKeyName(sealed []byte) string {
+	env, err := parseEnvelope(sealed)
+	if err != nil {
+		return ""
+	}
+	return env.WrappedUnder
+}
+
 func vaultVersionNumber(v string) int {
 	n, _ := strconv.Atoi(strings.TrimPrefix(v, tagVault+"v"))
 	return n

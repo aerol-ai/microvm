@@ -1002,26 +1002,37 @@ with the `aerolvm.io/accept-data-ring` annotation the condition gives.
      restart the gateway and worker pods (a pod reads the Secret only when
      it starts; an alias needs no restart), and raise
      `orchestrator.remote.dataRing.rewrapGeneration`.
-  3. Wait until `aerolvm_key_rows_stale` is 0 and
+  3. Wait until
      `aerolvm_key_current{key="awskms",key2="awskms:<B's key id>"}` shows on
-     every member. On Kubernetes, also wait until `status.dataRing.rewrap`
-     shows `podsUpdated` equal to `podsTotal`.
+     every member. Then wait one more sweep interval (1 hour) after the
+     last member moved to B, and check that `aerolvm_key_rows_stale` is 0
+     on every member. Until the last member moved, the others still sealed
+     with A, and their rows reach members that already swept: a member
+     counts such a row in the gauge as soon as it arrives, and its next
+     pass moves it. On Kubernetes, also wait until
+     `status.dataRing.rewrap` shows `podsUpdated` equal to `podsTotal`.
   4. Empty `SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS` and restart node by node,
      then disable A. If `aerolvm_key_rows_retired` is above 0 before that,
      some rows are under a key no node lists (an older move): add that key
      to the list, and wait for the next sweep.
 
-  A node that seals with B and does not list A cannot open A's rows: with
+  A node that seals with B and does not list A cannot open A's rows. With
   `SB_CREDENTIAL_KEY_CUSTODY=wrapped` it does not start, and the log names
-  `SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS`.
+  `SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS`. In file custody it starts; when
+  `SB_SECRET_AWS_KMS_KEY_ID` is a key id or key ARN, each sweep counts A's
+  rows in `aerolvm_key_rows_retired` (`SandboxdKeyVersionRetiredInUse`
+  alerts) and logs the key they are under. With an alias it cannot tell
+  without a call to AWS, so only the opens fail.
 - **PKCS#11:** labels are per-node settings, so it takes four steps:
   1. Create label B. Add B to `SB_SECRET_PKCS11_DECRYPT_KEY_LABELS` on every
      node and restart node by node.
   2. When `aerolvm_key_decryptable{key="pkcs11",key2="p11:B"}` shows on every
      member, set `SB_SECRET_PKCS11_KEY_LABEL=B` and move A into the decrypt
      labels, node by node.
-  3. Wait until `aerolvm_key_rows_stale` is 0 and
-     `aerolvm_key_current{key="pkcs11",key2="p11:B"}` shows on every member.
+  3. Wait until `aerolvm_key_current{key="pkcs11",key2="p11:B"}` shows on
+     every member. Then wait one more sweep interval (1 hour) after the
+     last member moved to B, and check that `aerolvm_key_rows_stale` is 0
+     on every member, as for AWS KMS above.
   4. Remove A from the decrypt labels, then destroy A.
 
 ### Rotate the server key

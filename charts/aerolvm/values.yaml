@@ -885,7 +885,9 @@ cluster:
         # worker pods; then name the new key in SB_SECRET_AWS_KMS_KEY_ID,
         # restart them again (a running pod reads the key-store Secret only
         # when it starts) and raise this. Disable the old key only when the
-        # two conditions above hold (podsUpdated, aerolvm_key_rows_stale);
+        # two conditions above hold (podsUpdated, aerolvm_key_rows_stale),
+        # checked one hourly sweep after the last pod moved to the new key:
+        # until then, pods still on the old key seal rows under it;
         # setup/runbooks/secrets-and-audit.md has the steps. If your GitOps
         # tool owns wrappedKeySecret, put the operator's new file into Git
         # too: a Secret put back to the old wrapping is refused, and the
