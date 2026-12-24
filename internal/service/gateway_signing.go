@@ -603,6 +603,14 @@ func (m *gatewayKeyMirror) offerLocked(entries [][]byte) uint64 {
 			gatewayKeysRefused.Add("conflict", 1)
 			continue
 		}
+		// The signer publishes every live key of one state together
+		// (gatewaysigner Signer.Entries), and a state always holds a
+		// current sandbox-token key. A newer generation with none is not
+		// a state's: taking it would replace every token key with none,
+		// and every sandbox token would fail.
+		if gen > m.gen && !hasSandboxTokenKey(byGen[gen]) {
+			continue
+		}
 		top = max(top, gen)
 	}
 	switch {
@@ -621,6 +629,17 @@ func (m *gatewayKeyMirror) offerLocked(entries [][]byte) uint64 {
 	return top
 }
 
+func hasSandboxTokenKey(set map[gatewayKeyRef]signedkey.Entry) bool {
+	for ref := range set {
+		if ref.use == signedkey.UseSandboxToken {
+			return true
+		}
+	}
+	return false
+}
+
+// samePublic compares two entries' keys. Both uses carry Ed25519 keys
+// (signedkey.Entry.Public), so this is the whole comparison.
 func samePublic(a, b signedkey.Entry) bool {
 	pa, ok1 := a.Public.(ed25519.PublicKey)
 	pb, ok2 := b.Public.(ed25519.PublicKey)

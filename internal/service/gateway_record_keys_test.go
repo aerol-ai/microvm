@@ -74,6 +74,19 @@ func TestGatewayMirrorApprovalKeys(t *testing.T) {
 	if pub, ok := m.key(tok.kid); !ok || !pub.Equal(tok.priv.Public()) {
 		t.Fatal("the token key is not the sandbox-token key")
 	}
+	// The same approval entry again (from the cell and from a gateway) is
+	// no conflict: both uses carry Ed25519 keys, compared whole.
+	offer(approvalEntryFor(t, ring, ap, 2, now.Add(time.Hour)))
+	if refusedCount("conflict") != conflicts {
+		t.Fatal("the same approval entry offered twice was counted as a conflict")
+	}
+	// A key id held only as an approval key is no sandbox-token key: a
+	// sandbox token under it is refused, whoever signed it.
+	onlyAp := newOtherKey(signedkey.GatewayKeyIDBit | 7)
+	offer(approvalEntryFor(t, ring, onlyAp, 2, time.Time{}))
+	if _, ok := m.key(onlyAp.kid); ok {
+		t.Fatal("an approval key answered as a sandbox-token key")
+	}
 	ks, g1, ok := m.approvalKeys()
 	if !ok || !checksUnder(t, ks, ap.priv) || checksUnder(t, ks, tok.priv) {
 		t.Fatalf("the approval set: ok %v", ok)
@@ -102,6 +115,15 @@ func TestGatewayMirrorApprovalKeys(t *testing.T) {
 	ks, g3, ok := m.approvalKeys()
 	if g3 == g2 || !ok || checksUnder(t, ks, ap.priv) || !checksUnder(t, ks, ap2.priv) {
 		t.Fatalf("a key that ended: generation %d then %d", g2, g3)
+	}
+	// A newer generation with approval keys only is no state's (a state
+	// always holds a current sandbox-token key): not taken, so the token
+	// keys stay.
+	if got := offer(approvalEntryFor(t, ring, ap2, 3, time.Time{})); got != 0 {
+		t.Fatalf("a generation with approval keys only = %d, want not taken", got)
+	}
+	if _, ok := m.key(tok.kid); !ok {
+		t.Fatal("a generation with approval keys only dropped the token keys")
 	}
 	// A generation with no approval key: the set is empty.
 	offer(entryFor(t, ring, tok, 3))
