@@ -150,6 +150,12 @@ func cutAtRune(message string, max int) string {
 // orchestrator_unreachable answer, shared with the router's lookup refusal.
 const OrchestratorUnreachableMessage = "cluster: this call needs the control cell, which cannot be reached right now; retry shortly"
 
+// orchestratorUnreachablePortKeptMessage is that answer for an unexpose
+// in a cut (service.ErrPortRecordUnavailable around the cut). The client
+// still needs to know what the answer outside a cut tells it: the port is
+// still exposed.
+const orchestratorUnreachablePortKeptMessage = "cluster: this call needs the control cell, which cannot be reached right now; the port is still exposed, retry shortly"
+
 // Classify maps a service-layer error to its HTTP rendering. The mapping is
 // the one that used to live inline in WriteStoreAwareError; it now has one
 // home so v1, Daytona, E2B and Runloop cannot drift (plan D1).
@@ -174,7 +180,11 @@ func Classify(err error) Classification {
 	// the link coming back. Above the transport cases too: the error wraps
 	// the dial failure that proved it, and that one's answer has no code.
 	case errors.Is(err, cluster.ErrOrchestratorUnreachable):
-		return Classification{Status: http.StatusServiceUnavailable, Code: models.ErrorCodeOrchestratorUnreachable, RetryAfter: cluster.OrchestratorUnreachableRetryAfterSeconds, Message: OrchestratorUnreachableMessage, LogLevel: slog.LevelWarn, Log: true}
+		msg := OrchestratorUnreachableMessage
+		if errors.Is(err, service.ErrPortRecordUnavailable) {
+			msg = orchestratorUnreachablePortKeptMessage
+		}
+		return Classification{Status: http.StatusServiceUnavailable, Code: models.ErrorCodeOrchestratorUnreachable, RetryAfter: cluster.OrchestratorUnreachableRetryAfterSeconds, Message: msg, LogLevel: slog.LevelWarn, Log: true}
 	case errors.Is(err, store.ErrNotFound):
 		return Classification{Status: http.StatusNotFound, Message: "sandbox not found", Kind: ErrKindNotFound}
 	// A keyed create whose Idempotency-Key was used with a different request.

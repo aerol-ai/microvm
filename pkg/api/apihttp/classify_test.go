@@ -497,6 +497,30 @@ func TestClassifyOrchestratorUnreachable(t *testing.T) {
 	if c := Classify(refused); c.Code != "" || c.RetryAfter != cluster.LeaderChangeRetryAfterSeconds {
 		t.Fatalf("a plain peer failure = %+v, want its own answer", c)
 	}
+
+	// An unexpose in a cut, as service.UnexposePort wraps it: the cut's
+	// status, code and Retry-After, and the fact the answer outside a cut
+	// gives, that the port is still exposed.
+	unexpose := fmt.Errorf("%w: %w", service.ErrPortRecordUnavailable,
+		fmt.Errorf("cluster: remove exposed port: %w", fmt.Errorf("%w: %w", cluster.ErrOrchestratorUnreachable, refused)))
+	c := Classify(unexpose)
+	if c.Status != http.StatusServiceUnavailable || c.Code != models.ErrorCodeOrchestratorUnreachable ||
+		c.RetryAfter != cluster.OrchestratorUnreachableRetryAfterSeconds || !strings.Contains(c.Message, "the port is still exposed") ||
+		!strings.Contains(c.Message, "control cell") {
+		t.Fatalf("an unexpose in a cut = %+v, want 503 orchestrator_unreachable saying the port is still exposed", c)
+	}
+	rec := httptest.NewRecorder()
+	WriteStoreAwareError(nil, rec, unexpose)
+	var body models.ErrorResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	if rec.Code != http.StatusServiceUnavailable || body.Code != models.ErrorCodeOrchestratorUnreachable || body.Error != c.Message {
+		t.Fatalf("an unexpose in a cut, written = %d %+v", rec.Code, body)
+	}
+	// Outside a cut the port's own answer stays.
+	if c := Classify(fmt.Errorf("%w: cluster: remove exposed port: no leader", service.ErrPortRecordUnavailable)); c.Code != "" ||
+		c.Message != service.ErrPortRecordUnavailable.Error() {
+		t.Fatalf("an unexpose with no leader = %+v, want the port's own answer", c)
+	}
 }
 
 // A network policy the node's firewall can't enforce reaches the client as
