@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -458,6 +459,54 @@ func TestWorkerMayNotDeleteAnotherTenantsOrphan(t *testing.T) {
 	flat.remote = false
 	if peerMayPropose(JoinRoleWorker, "wkr-evil", cmd, flat) || peerMayPropose(JoinRoleIngress, "gw-1", cmd, flat) {
 		t.Fatal("a flat leader takes it")
+	}
+}
+
+// Route-wall review round 5 R5-2: a mass delete after a big node is
+// deleted. The N gateway deletes that arrive while a barrier runs share the
+// next barrier, and every one is taken and applies.
+func TestConcurrentAbandonedDeletesShareOneBarrier(t *testing.T) {
+	g := newGatedBarrier()
+	c := &Cluster{fsm: newPlacementFSM(), barrierHook: g.hook}
+	c.cfg.ClusterLinkListenAddr = "0.0.0.0:7443"
+	const n = 40
+	for i := range n {
+		applyFSMCommand(t, c.fsm, uint64(i+1), command{Op: opPlace, SandboxID: fmt.Sprintf("sb-%d", i), OwnerNodeID: "wkr-deleted",
+			OwnerAPIURL: "http://wkr-deleted", IncarnationID: fmt.Sprintf("inc-%d", i), Spec: &models.CreateSandboxRequest{Image: "alpine"}})
+	}
+	set := map[string]bool{"wkr-deleted": true}
+	c.fsm.deniedSet.Store(&set)
+	ctx := context.Background()
+
+	blocker := c.joinBarrierRound() // a barrier already running, as under load
+	<-g.started
+	taken := make(chan bool, n)
+	for i := range n {
+		cmd := command{Op: opDelete, SandboxID: fmt.Sprintf("sb-%d", i), ExpectedOwnerNodeID: "wkr-deleted",
+			ExpectedOwnerNodeIDSet: true, ExpectedIncarnationID: fmt.Sprintf("inc-%d", i)}
+		go func() {
+			taken <- peerMayPropose(JoinRoleIngress, "gw-1", cmd, leaderProposalState{placementFSM: c.fsm, c: c, now: time.Now(), ctx: ctx})
+		}()
+	}
+	waitJoined(t, c, n)
+	g.release <- nil
+	<-blocker.done
+	<-g.started
+	g.release <- nil
+	for range n {
+		if !<-taken {
+			t.Fatal("a delete was not taken")
+		}
+	}
+	if got := g.calls.Load(); got != 2 {
+		t.Fatalf("barriers = %d for %d deletes behind one running barrier, want 2 (one each)", got, n)
+	}
+	for i := range n {
+		applyFSMCommand(t, c.fsm, uint64(n+i+1), command{Op: opDelete, SandboxID: fmt.Sprintf("sb-%d", i), ExpectedOwnerNodeID: "wkr-deleted",
+			ExpectedOwnerNodeIDSet: true, ExpectedIncarnationID: fmt.Sprintf("inc-%d", i)})
+		if _, ok := c.fsm.get(fmt.Sprintf("sb-%d", i)); ok {
+			t.Fatalf("sb-%d is still placed", i)
+		}
 	}
 }
 
