@@ -203,6 +203,9 @@ var newerSchemaMigrations = []schemaMigration{
 		}
 		return nil
 	}},
+	// 21 is the cut-off journal (BYOC cut-off PR A), built at the same
+	// time; numbers need only grow.
+	{number: 22, name: "cell_generation", n1Safe: true, applyTx: createCellGenerationTable},
 }
 
 // ErrSchemaFromNewerRelease is Open's error for a database on which a newer
