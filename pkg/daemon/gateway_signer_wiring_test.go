@@ -64,7 +64,9 @@ func TestWireGatewaySigner(t *testing.T) {
 			}
 		}
 		podNamespaceFile = path
-		if err := wireGatewaySigner(cfg, newSvc()); err == nil || !strings.Contains(err.Error(), "namespace") {
+		// The error names the file to fix, not only the store's refusal
+		// of an empty namespace.
+		if err := wireGatewaySigner(cfg, newSvc()); err == nil || !strings.Contains(err.Error(), path) {
 			t.Fatalf("%s namespace file: %v", name, err)
 		}
 	}
