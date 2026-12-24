@@ -152,13 +152,13 @@ func isAny(err error, targets ...error) bool {
 	return false
 }
 
-// contractKinds is one row per kind. No kind has a caller yet, and the
-// plan leaves their names to the PRs that add them, so these test kinds
-// cover the edges of the name rules. Each real kind adds its row here.
+// contractKinds is one row per kind: three test kinds at the edges of the
+// name rules, then each real kind. Each real kind adds its row here.
 var contractKinds = []string{
 	"a",                                // the shortest name
 	"test-kind",                        // a usual name
 	"k0123456789-abcdefghijklmnopqrst", // the longest name (MaxKindLen)
+	KindFleetTicket,
 }
 
 // TestContract is the one contract every kind and every key type keeps

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/routetable"
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/identitywire"
@@ -139,7 +140,7 @@ func (h *handlers) enrollOwnNodeWrite(r *http.Request, _ controlplane.Access) ap
 // their gateways, their workers, and their own users' calls those
 // forward. A server token for any of them would put the customer's
 // machine in the cell's Raft. On a node that takes links, a direct call
-// gets one only with Aerol's own fleet credential (linkCellServerTokenCaller).
+// gets one only with Aerol's own fleet credentials (linkCellServerTokenCaller).
 // It reports whether it answered.
 func (h *handlers) refuseServerJoinTokenCaller(w http.ResponseWriter, r *http.Request) bool {
 	access, _ := controlplane.AccessFromContext(r.Context())
@@ -150,7 +151,7 @@ func (h *handlers) refuseServerJoinTokenCaller(w http.ResponseWriter, r *http.Re
 	case cluster.ArrivedOverLink(r):
 		why = "a call that came over the link never gets a server join token"
 	case h.servesLink() && !linkCellServerTokenCaller(access):
-		why = "this cell takes links, so a server join token needs the admin token, a server's certificate or the operator's own token"
+		why = "this cell takes links, so a server join token needs the admin token, a server's certificate, the operator's own token or a fleet ticket"
 	default:
 		return false
 	}
@@ -174,16 +175,21 @@ func (h *handlers) servesLink() bool {
 // linkCellServerTokenCaller is who may make a server join token on a cell
 // that takes links: Aerol's own fleet credentials. That is the admin
 // token (PAT), a server's certificate (refuseNonServerNode checks it
-// again), and the Kubernetes operator's own API token, which mints server
-// pods' tokens (identitywire.OperatorTokenPrefix names it). Only the PAT
-// or an operator token may make a token with that name
-// (service.mayCreateOperatorToken), there is no rename, and only a server
-// takes it (pkg/api operatorTokenPlace). Any other API token for team * is
-// refused: every admin may make one (token.write), so a refused sign-in
-// would be one call away from a token that passes. Every sign-in (SSO, an
-// IdP), a Kubernetes user and the managed provider are refused: each may
-// stand for a customer's person, and a server token puts a machine in the
-// cell's Raft. A kind added later is refused until it is named here.
+// again), the Kubernetes operator's own API token, which mints server
+// pods' tokens (identitywire.OperatorTokenPrefix names it), and a fleet
+// ticket for a server join token. Only the PAT or an operator token may
+// make a token with the operator's name (service.mayCreateOperatorToken),
+// there is no rename, and only a server takes it (pkg/api
+// operatorTokenPlace). A ticket is signed by Aerol's region key for this
+// exact request, and the edge took it on this route only for
+// routetable.ServerJoinTokenAction; the action is checked here again, so
+// a change to the row alone cannot hand a server token to a ticket for
+// something else. Any other API token for team * is refused: every admin
+// may make one (token.write), so a refused sign-in would be one call away
+// from a token that passes. Every sign-in (SSO, an IdP), a Kubernetes user
+// and the managed provider are refused: each may stand for a customer's
+// person, and a server token puts a machine in the cell's Raft. A kind
+// added later is refused until it is named here.
 func linkCellServerTokenCaller(a controlplane.Access) bool {
 	switch a.Principal.Kind {
 	case controlplane.PrincipalOperator:
@@ -192,6 +198,27 @@ func linkCellServerTokenCaller(a controlplane.Access) bool {
 		return a.NodeRole == controlplane.NodeRoleServer
 	case controlplane.PrincipalToken:
 		return a.Fleet && identitywire.IsOperatorTokenName(a.Principal.Name)
+	case controlplane.PrincipalFleetTicket:
+		return a.FleetTicket != nil && a.FleetTicket.Action == routetable.ServerJoinTokenAction
 	}
 	return false
+}
+
+// refuseTicketJoinTokenRole: a fleet ticket on the join-token route makes
+// a server join token and nothing else. Its action says "server join
+// token", and the audit record and Aerol's action log name that action, so
+// a ticket for a worker or gateway token would make them say what did not
+// happen. The ticket names the exact body, so this is a fleet manager's
+// mistake; the ticket is spent and the fleet manager signs a new one. It
+// reports whether it answered.
+func (h *handlers) refuseTicketJoinTokenRole(w http.ResponseWriter, r *http.Request, role string) bool {
+	access, _ := controlplane.AccessFromContext(r.Context())
+	if access.Principal.Kind != controlplane.PrincipalFleetTicket || strings.EqualFold(strings.TrimSpace(role), cluster.JoinRoleServer) {
+		return false
+	}
+	if h.deps.Logger != nil {
+		h.deps.Logger.Warn("cluster: refused a join token for a fleet ticket", "principal", access.Principal.ID, "role", role)
+	}
+	apihttp.WriteError(w, http.StatusForbidden, "cluster: a fleet ticket makes a server join token only (action "+routetable.ServerJoinTokenAction+"); worker and gateway join tokens are made with the cell's own credentials")
+	return true
 }

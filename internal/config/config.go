@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -2257,6 +2258,11 @@ type Config struct {
 	// how many link sessions one gateway may hold to it (1 to
 	// MaxLinkLanes); 0 means the cluster package's default, 4.
 	ClusterLinkLanes int
+	// FleetCellID (SB_FLEET_CELL_ID) and FleetTicketKeys
+	// (SB_FLEET_TICKET_KEY, then SB_FLEET_TICKET_KEY_NEXT) are a remote
+	// cell's fleet ticket settings (fleet_ticket.go). No key: tickets off.
+	FleetCellID     string
+	FleetTicketKeys []ed25519.PublicKey
 	// ClusterNoSandboxRoutes is SB_CLUSTER_SERVE_SANDBOX_ROUTES=false: an
 	// orchestrator node that serves no sandbox route (D5). Stored the
 	// other way round so a Config built in code serves them, as before.
@@ -3930,6 +3936,9 @@ func load(keyTool bool) (Config, error) {
 	// The link's listeners first: the admin token listener's port check
 	// (loadPATScopeConfig) must see them.
 	if err := cfg.loadLinkConfig(); err != nil {
+		return Config{}, err
+	}
+	if err := cfg.loadFleetTicketConfig(); err != nil {
 		return Config{}, err
 	}
 	// After the link settings, which decide the ring (key_rings.go). Not
