@@ -164,6 +164,7 @@ func TestFleetTicketTaken(t *testing.T) {
 	h, calls := cell.handlers["s-1"], cell.ran["s-1"]
 	targets := map[string]struct{ target, body string }{
 		"POST /v1/cluster/brake/release":              {"/v1/cluster/brake/release", `{"reason":"the cell lost its link; every worker is back"}`},
+		"PUT /v1/cluster/create-control":              {"/v1/cluster/create-control", `{"version":12,"grant":{"data_plane":"dp-eu-1","sandboxes":20,"vcpu":40,"memory_mb":81920,"life_seconds":86400}}`},
 		"POST /v1/cluster/nodes/{id}/cordon":          {"/v1/cluster/nodes/w-1/cordon", ""},
 		"POST /v1/cluster/nodes/{id}/drain":           {"/v1/cluster/nodes/w-1/drain", ""},
 		"POST /v1/cluster/nodes/{id}/evacuate":        {"/v1/cluster/nodes/w-1/evacuate?dry_run=true", ""},

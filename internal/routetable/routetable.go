@@ -395,6 +395,7 @@ var apiRows = map[string]Row{
 
 	// Fleet admin: reads.
 	"GET /v1/cluster/brake":                         call,
+	"GET /v1/cluster/create-control":                call,
 	"GET /v1/cluster/leader":                        call,
 	"GET /v1/cluster/members":                       enrolled(call),
 	"GET /v1/cluster/join-tokens":                   call,
@@ -470,6 +471,11 @@ var apiRows = map[string]Row{
 	// with a ticket for cluster.brake-release. It frees only the nodes held
 	// at that moment, by ID, and is audited with its caller.
 	"POST /v1/cluster/brake/release": fleet("cluster.brake-release"),
+	// The create control: pause or resume every new create, and set the
+	// cut-off grant. On a remote cell it is Aerol's, since the grant is
+	// Aerol's to give; on a flat cluster the customer's admin pauses for
+	// maintenance. Audited with its caller.
+	"PUT /v1/cluster/create-control": aerol("cluster.create-control"),
 
 	// Fleet admin: writes that need the customer's admin. Placement
 	// deletes, token admin (except a server join token) and the deletes of

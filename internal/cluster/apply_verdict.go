@@ -44,6 +44,11 @@ func ApplyErrorStatus(err error) int {
 		return http.StatusTooManyRequests
 	case errors.Is(err, ErrCapacityExceeded), errors.Is(err, ErrNoPlacementTarget):
 		return http.StatusServiceUnavailable
+	case errors.Is(err, ErrCreatesPaused):
+		// An admin's pause (fsm_create_control.go): forwardApplyStatus and
+		// the agent restore it from the message, so the create path answers
+		// its own 503 and Retry-After on any node.
+		return http.StatusServiceUnavailable
 	case errors.Is(err, ErrArtifactCatalogSuperseded):
 		// Conflict, not a server error: the state the caller asked for lost
 		// to a newer one, and re-sending the same request cannot succeed.
@@ -102,6 +107,8 @@ func ApplyErrorRetryAfterSeconds(err error) int {
 		return CreateBackpressureRetryAfterSeconds
 	case errors.Is(err, ErrCapacityExceeded), errors.Is(err, ErrNoPlacementTarget):
 		return CapacityRetryAfterSeconds
+	case errors.Is(err, ErrCreatesPaused):
+		return CreatesPausedRetryAfterSeconds
 	default:
 		return 0
 	}
@@ -184,6 +191,8 @@ func forwardApplyStatus(status int, message string) error {
 			return fmt.Errorf("%w: %s", ErrNoPlacementTarget, afterSentinel(message, ErrNoPlacementTarget))
 		case strings.Contains(message, ErrCreateBackpressure.Error()):
 			return fmt.Errorf("%w: %s", ErrCreateBackpressure, afterSentinel(message, ErrCreateBackpressure))
+		case strings.Contains(message, ErrCreatesPaused.Error()):
+			return ErrCreatesPaused
 		}
 		return ErrNotLeader
 	}

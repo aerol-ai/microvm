@@ -1839,6 +1839,12 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 		// free it with no reason, or as a node.
 		return errBrakeOpNotForwardable
 	}
+	if cmd.Op == opSetCreateControl {
+		// Only the leader's SetCreateControl proposes it, after the admin
+		// route's person check and the link rule; a raw forward could pause
+		// a cell's creates, or grant cut-off budget, as a node.
+		return errCreateControlOpNotForwardable
+	}
 	// What no peer may forward is refused above; what only a server may
 	// propose is refused here, by the sender's admitted role.
 	sender, role, err := c.checkPeerProposal(ctx, cmd)

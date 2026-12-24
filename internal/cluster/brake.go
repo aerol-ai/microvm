@@ -780,7 +780,7 @@ func (c *Cluster) writeBrake(ctx context.Context, v BrakeView, rec BrakeRecord, 
 	switch replicated := c.brakeReplicated(); {
 	case replicated && held != rec.Held:
 		change := BrakeChange{Held: held, Reason: reason, At: at, Dead: v.Dead, Workers: v.Workers}
-		if _, err := c.applyBrakeOp(ctx, command{Op: opSetBrake, Brake: &change}); err != nil {
+		if _, err := c.applyLeaderOnlyOp(ctx, command{Op: opSetBrake, Brake: &change}); err != nil {
 			c.logger.Warn("cluster: could not write the brake change; it holds in memory and retries next tick",
 				"held", held, "err", err)
 			return
@@ -809,7 +809,7 @@ func (c *Cluster) endSpentReleases(ctx context.Context, spent map[string]time.Ti
 		return
 	}
 	change := BrakeChange{At: now.UTC(), Heard: spent}
-	if _, err := c.applyBrakeOp(ctx, command{Op: opSetBrake, Brake: &change}); err != nil {
+	if _, err := c.applyLeaderOnlyOp(ctx, command{Op: opSetBrake, Brake: &change}); err != nil {
 		c.logger.Warn("cluster: could not end the releases of nodes heard again; they are held again and the write retries next tick",
 			"nodes", len(spent), "err", err)
 	}
@@ -880,10 +880,11 @@ func (c *Cluster) brakeReplicated() bool {
 	return c.raftServersSupport(brakeFSMOpsVersion, "the mass-death brake") == nil
 }
 
-// applyBrakeOp proposes a brake op on this server, never forwarded: only
-// the leader's brake code writes the brake. A leader that lost the lead
+// applyLeaderOnlyOp proposes an op on this server, never forwarded: only
+// the leader's own code writes the brake and the create control
+// (fsm_create_control.go), after its checks. A leader that lost the lead
 // gets ErrNotLeader, so the caller can retry on the new one.
-func (c *Cluster) applyBrakeOp(ctx context.Context, cmd command) (any, error) {
+func (c *Cluster) applyLeaderOnlyOp(ctx context.Context, cmd command) (any, error) {
 	if !c.IsLeader() {
 		return nil, ErrNotLeader
 	}
@@ -930,7 +931,7 @@ func (c *Cluster) ReleaseBrake(ctx context.Context, by BrakeActor, reason string
 	now := time.Now().UTC()
 	rel := BrakeRelease{By: label, ByKind: by.Kind, ByID: by.ID, Reason: reason, At: now,
 		Until: now.Add(c.brake.releaseSpan()), Nodes: nodes}
-	res, err := c.applyBrakeOp(ctx, command{Op: opReleaseBrake, BrakeRelease: &rel})
+	res, err := c.applyLeaderOnlyOp(ctx, command{Op: opReleaseBrake, BrakeRelease: &rel})
 	if err != nil {
 		return BrakeStatus{}, err
 	}

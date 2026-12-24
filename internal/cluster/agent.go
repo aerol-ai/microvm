@@ -2110,6 +2110,11 @@ func (a *Agent) doHTTPRequest(ctx context.Context, client *http.Client, endpoint
 		if resp.StatusCode == http.StatusServiceUnavailable && strings.Contains(message, ErrCapacityExceeded.Error()) {
 			return fmt.Errorf("%w: %s", ErrCapacityExceeded, afterSentinel(message, ErrCapacityExceeded))
 		}
+		if resp.StatusCode == http.StatusServiceUnavailable && strings.Contains(message, ErrCreatesPaused.Error()) {
+			// An admin's pause, for a create entering on a worker or a
+			// gateway: the create path answers it, not a reserve failure.
+			return ErrCreatesPaused
+		}
 		if resp.StatusCode == http.StatusServiceUnavailable && strings.Contains(message, ErrNoPlacementTarget.Error()) {
 			return fmt.Errorf("%w: %s", ErrNoPlacementTarget, afterSentinel(message, ErrNoPlacementTarget))
 		}

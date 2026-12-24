@@ -412,8 +412,8 @@ func TestBrakeOperatorEvidencePassesAHeldBrake(t *testing.T) {
 // forward's refusal, which it mapped to 500.
 func TestApplyBrakeOpNeverForwards(t *testing.T) {
 	c := &Cluster{}
-	if _, err := c.applyBrakeOp(context.Background(), setBrakeCmd(true, BrakeReasonShare, brakeT0)); !errors.Is(err, ErrNotLeader) {
-		t.Fatalf("applyBrakeOp off the leader = %v", err)
+	if _, err := c.applyLeaderOnlyOp(context.Background(), setBrakeCmd(true, BrakeReasonShare, brakeT0)); !errors.Is(err, ErrNotLeader) {
+		t.Fatalf("applyLeaderOnlyOp off the leader = %v", err)
 	}
 }
 
