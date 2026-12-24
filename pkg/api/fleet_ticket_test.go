@@ -22,6 +22,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/internal/identity"
 	"github.com/aerol-ai/microvm/internal/routetable"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/internal/store"
@@ -29,6 +30,7 @@ import (
 	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/fleetticket"
+	"github.com/aerol-ai/microvm/pkg/identitywire"
 	"github.com/aerol-ai/microvm/pkg/signing"
 )
 
@@ -543,26 +545,43 @@ func TestFleetTicketOffChangesNothing(t *testing.T) {
 
 // On a remote cell, rollouts and the leader are Aerol's: a ticket, the
 // cell's PAT, a server of the cell, and the operator's own token pass; the
-// customer's admin tokens, and any other node, get a 403 counted as
-// aerol_only. Node care stays open to the customer's admin. On a flat
+// customer's admin tokens, the customer's admins who sign in through
+// their IdP (OIDC, the usual case on a BYOC cell; also one whose name
+// looks like the operator token's), and any other node get a 403 counted
+// as aerol_only. Node care stays open to the customer's admin. On a flat
 // server nothing is Aerol's.
 func TestAerolOnlyOnARemoteCell(t *testing.T) {
 	key := ticketKey(1)
 	set, operator, ordinary := opTokens(t)
-	cell := opNode(set, remoteCellConfig(key), nil)
-	flat := opNode(set, config.Config{EnableCluster: true, NodeRole: config.NodeRoleServer}, nil)
+	opNamed := oidcAccess(controlplane.FleetTeam, controlplane.RoleAdmin)
+	opNamed.Principal.Name = identitywire.OperatorTokenPrefix + "1766534400000000000"
+	oidc := stubCredential{prefix: "eyJ", kind: controlplane.PrincipalOIDC, accept: map[string]controlplane.Access{
+		"eyJadmin":   oidcAccess(controlplane.FleetTeam, controlplane.RoleAdmin),
+		"eyJopnamed": opNamed,
+	}}
+	node := func(cfg config.Config) *Server {
+		cfg.IdentityEnabled, cfg.MCPEnabled = true, true
+		return NewServer(discardLogger(), nil, nil, nil, cfg, "pat-token", nil,
+			WithCredentialAuthenticator(controlplane.PrincipalToken, identity.NewTokenAuthenticator(set, discardLogger())),
+			WithCredentialAuthenticator(controlplane.PrincipalOIDC, oidc))
+	}
+	cell := node(remoteCellConfig(key))
+	flat := node(config.Config{EnableCluster: true, NodeRole: config.NodeRoleServer})
 	type caller struct {
-		name   string
-		bearer string
-		peer   *tls.ConnectionState
+		name     string
+		bearer   string
+		peer     *tls.ConnectionState
+		customer bool
 	}
 	callers := []caller{
-		{"PAT", "pat-token", nil},
-		{"PAT from a server", "pat-token", peerTLSRole("s-2", controlplane.NodeRoleServer)},
-		{"PAT from a worker", "pat-token", peerTLSRole("w-1", controlplane.NodeRoleWorker)},
-		{"operator token", operator, nil},
-		{"customer admin token", ordinary, nil},
-		{"ticket", "", nil},
+		{"PAT", "pat-token", nil, false},
+		{"PAT from a server", "pat-token", peerTLSRole("s-2", controlplane.NodeRoleServer), false},
+		{"PAT from a worker", "pat-token", peerTLSRole("w-1", controlplane.NodeRoleWorker), true},
+		{"operator token", operator, nil, false},
+		{"customer admin token", ordinary, nil, true},
+		{"customer admin signed in (OIDC)", "eyJadmin", nil, true},
+		{"customer admin signed in with the operator's name", "eyJopnamed", nil, true},
+		{"ticket", "", nil, false},
 	}
 	for pattern, action := range fleetTicketRoutes {
 		row, _ := routetable.Lookup(routetable.API, pattern)
@@ -586,12 +605,12 @@ func TestAerolOnlyOnARemoteCell(t *testing.T) {
 				}
 				req.Header.Set("Authorization", "Bearer "+bearer)
 				req.TLS = c.peer
-				refused := srv == cell && row.AerolOnRemoteCell && (c.name == "customer admin token" || c.name == "PAT from a worker")
-				before := authCounter(authFailures, "token", "aerol_only") + authCounter(authFailures, "operator", "aerol_only")
+				refused := srv == cell && row.AerolOnRemoteCell && c.customer
+				before := authCounter(authFailures, "token", "aerol_only") + authCounter(authFailures, "operator", "aerol_only") + authCounter(authFailures, "oidc", "aerol_only")
 				rec := serveReq(h, req)
 				switch {
 				case refused:
-					after := authCounter(authFailures, "token", "aerol_only") + authCounter(authFailures, "operator", "aerol_only")
+					after := authCounter(authFailures, "token", "aerol_only") + authCounter(authFailures, "operator", "aerol_only") + authCounter(authFailures, "oidc", "aerol_only")
 					if rec.Code != http.StatusForbidden || after-before != 1 || !strings.Contains(rec.Body.String(), "Aerol") {
 						t.Errorf("%s by %s on the cell: %d %s, want 403 aerol_only", pattern, c.name, rec.Code, rec.Body.String())
 					}
@@ -1240,23 +1259,31 @@ func TestAerolOnlyRuleIsExactlyTheLinkListener(t *testing.T) {
 	}
 }
 
-// A server join token with a fleet ticket, end to end on a cell's server:
-// the edge's ticket check, the route table, and the real join-token handler
-// with its server token wall. On a cell that takes links, a ticket for
-// cluster.server-join-token makes a server token for exactly the request
-// it names. A ticket for another action, a ticket asking for a worker or
-// gateway token, and a ticket over the link are refused, and no token is
-// made. On a cell that takes no links (a flat cluster's server, even one
-// given a region key), tickets are off: the bearer is no credential there.
+// A server join token on a cell's server, end to end through the merged
+// code: the edge's ticket check, the route table, and the real join-token
+// handler with #1965's server token wall. On a cell that takes links:
+//   - a ticket for cluster.server-join-token makes a server token for
+//     exactly the request it names, and the token is the ticket's;
+//   - a ticket for another action, a ticket asking for a worker or gateway
+//     token, and a ticket over the link are refused, and no token is made;
+//   - the customer's admins (an admin token for team *, an OIDC sign-in)
+//     are refused a server token but still make worker and gateway ones.
+//     So a customer admin cannot seat a server, whose certificate would
+//     pass the Aerol-only rule: rollouts and the leader stay Aerol's.
+//
+// On a cell that takes no links (a flat cluster's server, even one given
+// a region key), tickets are off and the customer's admin makes server
+// tokens as before.
 func TestFleetTicketServerJoinToken(t *testing.T) {
 	key := ticketKey(1)
 	flat := config.Config{EnableCluster: true, NodeRole: config.NodeRoleServer, FleetCellID: ticketCell,
 		FleetTicketKeys: []ed25519.PublicKey{key.Public().(ed25519.PublicKey)}}
-	const server = `{"role":"server","ttl":"10m0s"}`
+	const server, worker = `{"role":"server","ttl":"10m0s"}`, `{"role":"worker","ttl":"10m0s"}`
 	for _, tc := range []struct {
 		name         string
 		cfg          config.Config
 		links        bool
+		bearer       string // "" is a ticket for action
 		action, body string
 		overLink     bool
 		want         int
@@ -1264,11 +1291,17 @@ func TestFleetTicketServerJoinToken(t *testing.T) {
 	}{
 		{name: "a ticket for a server join token", cfg: remoteCellConfig(key), links: true, action: routetable.ServerJoinTokenAction, body: server, want: http.StatusCreated},
 		{name: "a ticket for another action", cfg: remoteCellConfig(key), links: true, action: "node.drain", body: server, want: http.StatusForbidden, why: "action is not this route's"},
-		{name: "a ticket for a worker token", cfg: remoteCellConfig(key), links: true, action: routetable.ServerJoinTokenAction, body: `{"role":"worker"}`, want: http.StatusForbidden, why: "makes a server join token only"},
+		{name: "a ticket for a worker token", cfg: remoteCellConfig(key), links: true, action: routetable.ServerJoinTokenAction, body: worker, want: http.StatusForbidden, why: "makes a server join token only"},
 		{name: "a ticket for a gateway token", cfg: remoteCellConfig(key), links: true, action: routetable.ServerJoinTokenAction, body: `{"role":"ingress"}`, want: http.StatusForbidden, why: "makes a server join token only"},
 		{name: "a ticket for a token of no role (a worker's)", cfg: remoteCellConfig(key), links: true, action: routetable.ServerJoinTokenAction, body: `{}`, want: http.StatusForbidden, why: "makes a server join token only"},
 		{name: "a ticket over the link", cfg: remoteCellConfig(key), links: true, action: routetable.ServerJoinTokenAction, body: server, overLink: true, want: http.StatusForbidden, why: "came over the link"},
 		{name: "a ticket on a cell that takes no links", cfg: flat, action: routetable.ServerJoinTokenAction, body: server, want: http.StatusUnauthorized},
+		{name: "customer admin token, server token, link cell", cfg: remoteCellConfig(key), links: true, bearer: "avm_admin_all", body: server, want: http.StatusForbidden, why: "takes links"},
+		{name: "customer admin signed in (OIDC), server token, link cell", cfg: remoteCellConfig(key), links: true, bearer: "eyJadmin", body: server, want: http.StatusForbidden, why: "takes links"},
+		{name: "customer admin token, worker token, link cell", cfg: remoteCellConfig(key), links: true, bearer: "avm_admin_all", body: worker, want: http.StatusCreated},
+		{name: "customer admin signed in (OIDC), worker token, link cell", cfg: remoteCellConfig(key), links: true, bearer: "eyJadmin", body: worker, want: http.StatusCreated},
+		{name: "PAT, server token, link cell", cfg: remoteCellConfig(key), links: true, bearer: "pat-token", body: server, want: http.StatusCreated},
+		{name: "customer admin token, server token, no links", cfg: flat, bearer: "avm_admin_all", body: server, want: http.StatusCreated},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
@@ -1276,11 +1309,19 @@ func TestFleetTicketServerJoinToken(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = st.Close() })
-			tc.cfg.PATToken = "pat-token"
+			tc.cfg.PATToken, tc.cfg.IdentityEnabled = "pat-token", true
 			svc := service.New(tc.cfg, discardLogger(), st, nil, nil, nil, nil, nil, nil)
 			c := &joinScopeCluster{enrollmentScopeCluster: &enrollmentScopeCluster{&nodeRoleCluster{Noop: cluster.NewNoop("srv-1", "http://srv-1", "")}}, links: tc.links}
 			svc.AttachCluster(c)
-			s := NewServer(discardLogger(), svc, nil, nil, tc.cfg, "pat-token", nil)
+			tokens := stubCredential{prefix: "avm_", kind: controlplane.PrincipalToken, accept: map[string]controlplane.Access{
+				"avm_admin_all": tokenAccess(controlplane.FleetTeam, controlplane.RoleAdmin),
+			}}
+			oidc := stubCredential{prefix: "eyJ", kind: controlplane.PrincipalOIDC, accept: map[string]controlplane.Access{
+				"eyJadmin": oidcAccess(controlplane.FleetTeam, controlplane.RoleAdmin),
+			}}
+			s := NewServer(discardLogger(), svc, nil, nil, tc.cfg, "pat-token", nil,
+				WithCredentialAuthenticator(controlplane.PrincipalToken, tokens),
+				WithCredentialAuthenticator(controlplane.PrincipalOIDC, oidc))
 			if s.remoteCell != tc.links || hasTicketLink(s) != tc.links {
 				t.Fatalf("remote cell %v, takes tickets %v; want both %v", s.remoteCell, hasTicketLink(s), tc.links)
 			}
@@ -1288,18 +1329,24 @@ func TestFleetTicketServerJoinToken(t *testing.T) {
 				leaderSinceLongAgo(t, s)
 			}
 			req := newTicketRequest(http.MethodPost, cluster.PublicJoinTokensPath, tc.body)
-			tk := ticketFor(t, req, tc.body, tc.action)
-			req.Header.Set("Authorization", "Bearer "+bearerOf(t, key, tk))
+			wantBy := ""
+			if tc.bearer == "" {
+				tk := ticketFor(t, req, tc.body, tc.action)
+				req.Header.Set("Authorization", "Bearer "+bearerOf(t, key, tk))
+				wantBy = "fleet_ticket:" + tk.IDString()
+			} else {
+				req.Header.Set("Authorization", "Bearer "+tc.bearer)
+			}
 			if tc.overLink {
 				req = req.WithContext(cluster.ContextArrivedOverLink(req.Context()))
 			}
 			rec := serveReq(s.Handler(), req)
-			made := len(c.asked) == 1 && c.asked[0] == cluster.JoinRoleServer
+			made := len(c.asked) == 1
 			if rec.Code != tc.want || made != (tc.want == http.StatusCreated) || len(c.asked) > 1 {
 				t.Fatalf("%d %s (cluster asked for %v)", rec.Code, rec.Body.String(), c.asked)
 			}
-			if made && c.by[0] != "fleet_ticket:"+tk.IDString() {
-				t.Fatalf("the token is made by %q, want the ticket", c.by[0])
+			if made && wantBy != "" && (c.asked[0] != cluster.JoinRoleServer || c.by[0] != wantBy) {
+				t.Fatalf("the ticket made a %q token by %q, want a server token by %q", c.asked[0], c.by[0], wantBy)
 			}
 			if tc.why != "" && !strings.Contains(rec.Body.String(), tc.why) {
 				t.Fatalf("refusal %s, want it to say %q", rec.Body.String(), tc.why)
