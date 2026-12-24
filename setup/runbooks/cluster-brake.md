@@ -220,8 +220,10 @@ reports. If it becomes leader, it holds every node behind the link as
 unheard (the safe side), so no remote worker fails over. The leader
 counts such servers in `aerolvm_cluster_link_servers_missing`.
 
-Fix: set `SB_CLUSTER_LINK_LISTEN` on every server of the cell and restart
-them one at a time.
+Fix: set `SB_CLUSTER_LINK_LISTEN` on every server of the cell, with
+`SB_CLUSTER_SERVE_SANDBOX_ROUTES=false` (a server that serves the link
+runs no sandboxes; boot refuses the pair otherwise), and restart them
+one at a time.
 
 ## Failover time on a remote cell
 

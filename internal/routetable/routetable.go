@@ -301,6 +301,7 @@ var apiRows = map[string]Row{
 	"POST /v1/identity/keys/rotate":   admin,
 
 	// Fleet admin: reads.
+	"GET /v1/cluster/brake":                         call,
 	"GET /v1/cluster/leader":                        call,
 	"GET /v1/cluster/members":                       call,
 	"GET /v1/cluster/join-tokens":                   call,
@@ -351,6 +352,7 @@ var apiRows = map[string]Row{
 	// side by Phase 5 item 6's rule.
 	"DELETE /v1/cluster/nodes/{id}":                   admin,
 	"POST /v1/cluster/nodes/{id}/gone":                admin,
+	"POST /v1/cluster/brake/release":                  admin, // moves an unheard node's sandboxes, like a node delete
 	"DELETE /v1/cluster/members/{id}":                 admin, // deny list
 	"DELETE /v1/cluster/orphans/{id}":                 admin, // placement delete
 	"POST /v1/cluster/orphans/{id}/reclaim-local":     admin,

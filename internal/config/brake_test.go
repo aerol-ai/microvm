@@ -32,15 +32,18 @@ func TestBrakeDefaults(t *testing.T) {
 		{name: "remote cell server", env: func(t *testing.T) {
 			setJoinClusterEnv(t, NodeRoleServer)
 			t.Setenv("SB_CLUSTER_LINK_LISTEN", "0.0.0.0:7443")
+			t.Setenv("SB_CLUSTER_SERVE_SANDBOX_ROUTES", "false") // a link server runs no sandboxes (D5)
 		}, brake: true, grace: 120 * time.Second, window: 5 * time.Minute, shareWant: 0.5},
 		{name: "remote cell server, brake turned off", env: func(t *testing.T) {
 			setJoinClusterEnv(t, NodeRoleServer)
 			t.Setenv("SB_CLUSTER_LINK_LISTEN", "0.0.0.0:7443")
+			t.Setenv("SB_CLUSTER_SERVE_SANDBOX_ROUTES", "false") // a link server runs no sandboxes (D5)
 			t.Setenv("SB_CLUSTER_BRAKE", "false")
 		}, grace: 120 * time.Second, window: 5 * time.Minute, shareWant: 0.5},
 		{name: "remote cell server, grace set", env: func(t *testing.T) {
 			setJoinClusterEnv(t, NodeRoleServer)
 			t.Setenv("SB_CLUSTER_LINK_LISTEN", "0.0.0.0:7443")
+			t.Setenv("SB_CLUSTER_SERVE_SANDBOX_ROUTES", "false") // a link server runs no sandboxes (D5)
 			t.Setenv("SB_DEAD_OWNER_GRACE", "45s")
 		}, brake: true, grace: 45 * time.Second, window: 5 * time.Minute, shareWant: 0.5},
 		{name: "remote worker", env: func(t *testing.T) {
