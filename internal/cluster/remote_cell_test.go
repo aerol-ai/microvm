@@ -305,8 +305,10 @@ func TestRemoteGatewayDeletesAbandonedSandboxThroughTheCell(t *testing.T) {
 		t.Fatalf("the gateway's own check of a live sandbox = %v, want ErrPlacementNotAbandoned", err)
 	}
 	// A gateway whose deny view is wrong, or that lies, sends it anyway.
-	if err := rc.gw.DeletePlacementExact(ctx, "sb-live", "w-1", live.IncarnationID); !errors.Is(err, ErrPeerProposalRefused) {
-		t.Fatalf("the cell took the delete of a sandbox on a live node: %v", err)
+	// Round 5 R5-1: the cell says why, and it is not a role refusal.
+	if err := rc.gw.DeletePlacementExact(ctx, "sb-live", "w-1", live.IncarnationID); !errors.Is(err, ErrAbandonedDeleteNotTaken) ||
+		errors.Is(err, ErrPeerProposalRefused) || !strings.Contains(err.Error(), notTakenNodeNotDeleted) {
+		t.Fatalf("the cell took the delete of a sandbox on a live node, or called it a role refusal: %v", err)
 	}
 	if _, found := rc.orch.fsm.get("sb-live"); !found {
 		t.Fatal("the cell deleted a sandbox on a live node")

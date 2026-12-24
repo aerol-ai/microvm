@@ -554,6 +554,7 @@ func (c *refusingCellClient) AuthoritativePlacementsByIDs(context.Context, []str
 // more round.
 func TestDeleteAbandonedPlacementReadsARefusal(t *testing.T) {
 	refused := fmt.Errorf("%w: refused", ErrPeerProposalRefused)
+	notTaken := fmt.Errorf("%w: placement_gone", ErrAbandonedDeleteNotTaken)
 	linkDown := errors.New("link down")
 	noLeader := errors.New("no leader")
 	onDeleted := Placement{SandboxID: "sb", IncarnationID: "inc", OwnerNodeID: "wkr-deleted"}
@@ -567,6 +568,9 @@ func TestDeleteAbandonedPlacementReadsARefusal(t *testing.T) {
 		deletes   int
 	}{
 		{"refused, then gone: a retry of a delete that landed", refused, []map[string]Placement{{}}, nil, nil, 1},
+		// Round 5 R5-1: a leader now names this answer; it reads the same.
+		{"not taken, then gone", notTaken, []map[string]Placement{{}}, nil, nil, 1},
+		{"not taken, and the same placement", notTaken, []map[string]Placement{{"sb": onDeleted}}, nil, ErrAbandonedDeleteNotTaken, 1},
 		{"refused, then another lifetime", refused, []map[string]Placement{{"sb": {SandboxID: "sb", IncarnationID: "inc-2", OwnerNodeID: "wkr-live"}}}, nil, nil, 1},
 		{"refused, and the same placement", refused, []map[string]Placement{{"sb": onDeleted}}, nil, ErrPeerProposalRefused, 1},
 		{"refused, and the read fails", refused, nil, errors.New("no leader"), ErrPeerProposalRefused, 1},
