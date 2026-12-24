@@ -68,6 +68,10 @@ func fakeServer(t *testing.T) (*Client, *[]string) {
 			_, _ = w.Write([]byte(`{}`))
 		case r.URL.Path == upgradewire.ClusterUpgradeSigningPath && r.Method == http.MethodGet:
 			_, _ = w.Write([]byte(`{"on":false,"active_fsm_ops_version":31,"needs_fsm_ops_version":19}`))
+		case r.URL.Path == upgradewire.ClusterUpgradeOperatorPath && r.Method == http.MethodPost:
+			var req upgradewire.OperatorVersionReport
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.NewEncoder(w).Encode(upgradewire.OperatorVersionReport{Version: req.Version, Changed: true})
 		default:
 			w.WriteHeader(http.StatusNoContent)
 		}
@@ -130,6 +134,12 @@ func TestClient(t *testing.T) {
 	}
 	if _, err := New(c.BaseURL, "wrong").ActiveFSMOpsVersion(ctx); !IsStatus(err, http.StatusUnauthorized) {
 		t.Fatalf("a refused read = %v", err)
+	}
+	if rep, err := c.ReportOperatorVersion(ctx, "v0.8.0"); err != nil || rep.Version != "v0.8.0" || !rep.Changed {
+		t.Fatalf("operator version report = %+v %v", rep, err)
+	}
+	if _, err := New(c.BaseURL, "wrong").ReportOperatorVersion(ctx, "v0.8.0"); !IsStatus(err, http.StatusUnauthorized) {
+		t.Fatalf("a refused report = %v", err)
 	}
 	ro, err := c.ApplyImages(ctx, "v0.7.2", upgradewire.ApplyRequest{Files: map[string]string{"x": "y"}})
 	if err != nil || ro.TargetVersion != "v0.7.2" || ro.Source != upgradewire.SourceImages {

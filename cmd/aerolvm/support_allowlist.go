@@ -432,7 +432,7 @@ var supportEventReasons = supportWords(
 	"DataRingKeyRetired", "DataRingOverride", "DataRingRecordRebuilt", "DataRingRefused",
 	"DataRingReplaced", "DataRingRewrapFailed", "DataRingRewrapStarted", "DataRingRewrapped",
 	"DataRingRotated", "SecretNotOurs", "GatewayLeaving",
-	"ImagesNotPinned", "ImagesPinned", "ImagesUnchecked", "NodeAdded", "PodEnded",
+	"ImagesNotPinned", "ImagesPinned", "ImagesUnchecked", "NodeAdded", "OperatorVersionNotReported", "PodEnded",
 	// The chart's CRD upgrade hook (aerolvm-operator --apply-crds): it kept a
 	// CRD from a newer release.
 	"CRDKept",
