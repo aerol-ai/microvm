@@ -219,7 +219,7 @@ edge:
 
 A fixed record turns the condition `True` as soon as the DNS the operator asks gets it. A DNS that answered "no such name" keeps that answer for the zone's negative-cache time, often 5 to 60 minutes. To skip that wait, list your zone's own name servers first in `nameservers`, then a resolver that answers for any zone: the zone's servers cache nothing, but they refuse the load balancer's name, which is in another zone, and the check then asks the next server.
 
-**The certificate.** Once a minute, sandboxd asks its own edge for the certificate it serves, with a TLS handshake, and reads it. So the numbers are what clients get, even when a new Secret did not load. It publishes:
+**The certificate.** Once a minute, sandboxd asks its own edge for the certificate it serves, with a TLS handshake through the edge's `:443` listener, as clients connect, and reads it. So the numbers are what clients get, even when a new Secret did not load, or when the edge lost its listener. It publishes:
 
 | Metric | What it is |
 |---|---|
@@ -228,6 +228,7 @@ A fixed record turns the condition `True` as soon as the DNS the operator asks g
 | `aerolvm_edge_cert_names_missing` | How many of `<domain>` and `*.<domain>` the served certificate does not name: 0, 1 or 2. 0 while the handshake fails. |
 | `aerolvm_edge_cert_reload_failures_total` | How often the edge refused a changed certificate, most often a key that does not match. |
 | `aerolvm_edge_cert_read_failures_total` | How many handshakes failed. |
+| `aerolvm_edge_config_repairs_total` | How often the edge had lost its `:443` listener or sandbox routes, most often after it restarted alone, and sandboxd put them back. sandboxd checks once a minute. |
 
 A refused certificate needs fixing within the hour. In the Caddy that AerolVM ships, it can stop the edge from serving TLS at all about an hour later, until the edge restarts. `aerolvm_edge_tls_ok` shows that, and the runbook entry for `AerolVMEdgeTLSDown` has the fix. In cluster mode the workers run an edge too. Deleting a worker's pod ends its sandboxes, so the runbook restarts only its edge and its sandboxd.
 
