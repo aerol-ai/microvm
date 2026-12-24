@@ -17,6 +17,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -343,8 +344,9 @@ func TestWatchTLSCertificateReadsWhileReloadHangs(t *testing.T) {
 // #1967 kind lab: the :443 listener is sandboxd's own, put in by boot's
 // EnsureLayer4Ready, so read before that every boot counted a read failure
 // and warned. The reader waits for servedFrom, and so does the reload loop's
-// look at the edge after a reload. A ctx that ends first ends the watch
-// with no read.
+// look at the edge after a reload
+// (TestEdgeCertReloaderLooksOnceTheListenerIsUp). A ctx that ends first
+// ends the watch with no read.
 func TestWatchTLSCertificateReadsServedFromBoot(t *testing.T) {
 	fastWatch(t)
 	cert := filepath.Join(t.TempDir(), "tls.crt")
@@ -556,51 +558,176 @@ func TestWatchTLSCertificateWaitsForTheEdgesCopy(t *testing.T) {
 	<-done
 }
 
-// A handshake that fails right after a reload says nothing about the files:
-// the file is not recorded, the next check reloads again, and no reload
-// failure is counted (the reader counts the failed handshake).
-func TestWatchTLSCertificateRetriesWhenTheHandshakeFails(t *testing.T) {
-	fastWatch(t)
+// A handshake that fails right after a reload says nothing about the files.
+// The listener is gone (an edge that restarted alone, until the edge audit
+// puts it back) or not up yet, and a reload cannot bring it back: the
+// checks after look at the edge again, with no reload, and count no reload
+// failure (the reader counts the failed handshakes). Once the edge answers
+// with the file, it is loaded: one reload in all.
+func TestEdgeCertReloaderLooksAgainWhenTheHandshakeFails(t *testing.T) {
 	cert := filepath.Join(t.TempDir(), "tls.crt")
 	leaf, pemText, _ := testCert(t, time.Now().Add(80*24*time.Hour))
 	if err := os.WriteFile(cert, []byte(pemText), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	var reloads atomic.Int32
-	reload := func(context.Context) (bool, error) { reloads.Add(1); return true, nil }
-	served := func(context.Context) (*x509.Certificate, error) {
-		if reloads.Load() < 3 {
-			return nil, errors.New("connection refused")
-		}
-		return leaf, nil
+	var reloads, reads atomic.Int32
+	r := &edgeCertReloader{
+		path:   cert,
+		reload: func(context.Context) (bool, error) { reloads.Add(1); return true, nil },
+		served: func(context.Context) (*x509.Certificate, error) {
+			if reads.Add(1) <= 3 {
+				return nil, errors.New("connection refused")
+			}
+			return leaf, nil
+		},
+		logger: slog.New(slog.NewTextHandler(&syncBuf{}, nil)),
 	}
 	failuresBefore := edgeCertReloadFailures.Value()
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		watchTLSCertificate(ctx, cert, testEdgeDomain, reload, served, nil, slog.New(slog.NewTextHandler(&syncBuf{}, nil)))
-		close(done)
-	}()
-	waitUntil(t, func() bool { return reloads.Load() >= 3 })
-	time.Sleep(20 * time.Millisecond)
-	n := reloads.Load()
-	time.Sleep(50 * time.Millisecond)
-	if got := reloads.Load(); got != n {
-		t.Fatalf("%d more reloads once the edge serves the file, want none", got-n)
+	for range 8 {
+		r.check(context.Background())
+	}
+	if got := reloads.Load(); got != 1 {
+		t.Fatalf("%d reloads, want 1: a failed handshake is looked at again, not reloaded", got)
+	}
+	if n := reads.Load(); n != 4 {
+		t.Fatalf("%d handshakes, want 4 (3 failed, then the file, then none)", n)
+	}
+	if r.loaded == ([32]byte{}) {
+		t.Fatal("the file the edge serves is not loaded")
 	}
 	if got := edgeCertReloadFailures.Value() - failuresBefore; got != 0 {
 		t.Fatalf("%d reload failures counted for failed handshakes, want 0", got)
 	}
-	cancel()
-	<-done
 
 	// A file whose leaf does not parse cannot be compared: it counts as
-	// loaded, as before the check.
+	// served, as before the check.
 	if err := os.WriteFile(cert, []byte("not a certificate"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if !edgeServesFile(context.Background(), served, nil, cert, slog.New(slog.NewTextHandler(&syncBuf{}, nil))) {
-		t.Fatal("a file with no leaf to compare was not recorded")
+	if held, _, _ := r.edgeHolds(context.Background()); held != edgeHasFile {
+		t.Fatalf("a file with no leaf to compare: %d, want edgeHasFile", held)
+	}
+}
+
+// At boot the reload loop reloads at once, but the edge's :443 listener is
+// sandboxd's own, up only after boot's EnsureLayer4Ready. The look after
+// the reload waits for servedFrom, so boot costs one reload, not one more
+// a minute later, and no failed handshake. A ctx that ends first ends the
+// wait, and nothing is loaded.
+func TestEdgeCertReloaderLooksOnceTheListenerIsUp(t *testing.T) {
+	cert := filepath.Join(t.TempDir(), "tls.crt")
+	leaf, pemText, _ := testCert(t, time.Now().Add(80*24*time.Hour))
+	if err := os.WriteFile(cert, []byte(pemText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var reloads, reads atomic.Int32
+	booted := make(chan struct{})
+	r := &edgeCertReloader{
+		path:       cert,
+		reload:     func(context.Context) (bool, error) { reloads.Add(1); return true, nil },
+		served:     func(context.Context) (*x509.Certificate, error) { reads.Add(1); return leaf, nil },
+		servedFrom: booted,
+		logger:     slog.New(slog.NewTextHandler(&syncBuf{}, nil)),
+	}
+	checked := make(chan struct{})
+	go func() { r.check(context.Background()); close(checked) }()
+	waitUntil(t, func() bool { return reloads.Load() == 1 })
+	time.Sleep(30 * time.Millisecond)
+	if n := reads.Load(); n != 0 {
+		t.Fatalf("%d handshakes before the listener booted, want 0", n)
+	}
+	close(booted)
+	<-checked
+	for range 5 {
+		r.check(context.Background())
+	}
+	if got, n := reloads.Load(), reads.Load(); got != 1 || n != 1 {
+		t.Fatalf("%d reloads and %d handshakes for the boot, want 1 and 1", got, n)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r = &edgeCertReloader{path: cert, reload: r.reload, served: r.served, servedFrom: make(chan struct{}), logger: r.logger}
+	r.check(ctx)
+	if r.loaded != ([32]byte{}) || reads.Load() != 1 {
+		t.Fatalf("a check whose ctx ended before the listener booted: loaded %x, %d handshakes", r.loaded, reads.Load())
+	}
+}
+
+// The edge keeps serving another certificate than the file (its copy of the
+// Secret never updates, or the watched file is not the one the edge loads).
+// Every reload ends the edge's upgraded streams 10 minutes later, so the
+// reloads come later each time: 1, 2, 4, 8, then 15 checks after a miss.
+// Each check counts one failure, so the alert fires as before. A change of
+// the file, or the edge serving it, starts over.
+func TestEdgeCertReloaderWaitsLongerAfterEachMiss(t *testing.T) {
+	dir := t.TempDir()
+	cert := filepath.Join(dir, "tls.crt")
+	write := func(c *x509.Certificate) {
+		replaceFile(t, cert, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})))
+	}
+	file, _, _ := testCert(t, time.Now().Add(80*24*time.Hour))
+	other, _, _ := testCert(t, time.Now().Add(20*24*time.Hour))
+	write(file)
+	var serving atomic.Pointer[x509.Certificate]
+	serving.Store(other)
+	var reloadedAt []int
+	check := 0
+	var logs syncBuf
+	r := &edgeCertReloader{
+		path:   cert,
+		reload: func(context.Context) (bool, error) { reloadedAt = append(reloadedAt, check); return true, nil },
+		served: func(context.Context) (*x509.Certificate, error) { return serving.Load(), nil },
+		logger: slog.New(slog.NewTextHandler(&logs, nil)),
+	}
+	run := func(n int) {
+		for range n {
+			r.check(context.Background())
+			check++
+		}
+	}
+	failuresBefore := edgeCertReloadFailures.Value()
+	run(50)
+	if want := []int{0, 1, 3, 7, 15, 30, 45}; !slices.Equal(reloadedAt, want) {
+		t.Fatalf("reloads at checks %v, want %v", reloadedAt, want)
+	}
+	if got := edgeCertReloadFailures.Value() - failuresBefore; got != 50 {
+		t.Fatalf("%d reload failures in 50 checks with the edge on another certificate, want one a check", got)
+	}
+	if !strings.Contains(logs.String(), "the edge serves another one than the file") ||
+		!strings.Contains(logs.String(), "waiting before the next reload") {
+		t.Fatalf("the misses and the waits are not logged: %s", logs.String())
+	}
+
+	// A new file is reloaded at once, and its misses start over.
+	renewed, _, _ := testCert(t, time.Now().Add(90*24*time.Hour))
+	write(renewed)
+	reloadedAt = nil
+	run(4)
+	if want := []int{50, 51, 53}; !slices.Equal(reloadedAt, want) {
+		t.Fatalf("after the file changed, reloads at checks %v, want %v", reloadedAt, want)
+	}
+
+	// The edge serves the file while a reload waits (it restarted and read
+	// its files): loaded, with no reload, and nothing counted after.
+	serving.Store(renewed)
+	reloadedAt = nil
+	failuresBefore = edgeCertReloadFailures.Value()
+	run(20)
+	if len(reloadedAt) != 0 || edgeCertReloadFailures.Value() != failuresBefore {
+		t.Fatalf("edge serving the file: reloads at %v, %d failures, want none",
+			reloadedAt, edgeCertReloadFailures.Value()-failuresBefore)
+	}
+	if !strings.Contains(logs.String(), "the edge serves the changed certificate now") {
+		t.Fatalf("taking the file without a reload is not logged: %s", logs.String())
+	}
+
+	// Loaded: the next change is reloaded at once again.
+	write(file)
+	serving.Store(file)
+	run(3)
+	if want := []int{74}; !slices.Equal(reloadedAt, want) {
+		t.Fatalf("after the edge served the file and it changed again, reloads at %v, want %v", reloadedAt, want)
 	}
 }
 

@@ -37,7 +37,9 @@ var (
 	// again after a handshake that failed.
 	edgeCertNotAfterUnix = expvar.NewInt("aerolvm_edge_cert_not_after_unix")
 	// edgeCertReloadFailures counts reloads of a changed certificate that
-	// Caddy refused: until one succeeds, the edge serves the old one.
+	// Caddy refused: until one succeeds, the edge serves the old one. It
+	// also counts each check, after a reload Caddy took, at which the edge
+	// still serves another certificate than the file (edgeCertReloader).
 	edgeCertReloadFailures = expvar.NewInt("aerolvm_edge_cert_reload_failures_total")
 	// edgeCertNamesMissing is how many of the domain and its wildcard the
 	// served certificate does not name (review of #1940, P3-4): a
@@ -89,9 +91,10 @@ type servedCert func(context.Context) (*x509.Certificate, error)
 // reloads once at start too: the edge container outlives a sandboxd
 // restart, and a renewal that landed while sandboxd was down would
 // otherwise never be served. A failed reload is counted and tried again at
-// the next check. The certificate is compared by content, since the
-// kubelet replaces a Secret's files by swapping a link, not by writing
-// them.
+// the next check; a reload the edge does not show yet is looked at again,
+// and done again later (edgeCertReloader). The certificate is compared by
+// content, since the kubelet replaces a Secret's files by swapping a link,
+// not by writing them.
 //
 // At the same pace, and on its own, it reads what the edge serves (served,
 // a TLS handshake) and sets aerolvm_edge_tls_ok,
@@ -126,69 +129,155 @@ func watchTLSCertificate(ctx context.Context, path, domain string, reload func(c
 		// The reader writes the metrics; it is done before this returns.
 		defer func() { <-readerDone }()
 	}
-	var loaded [32]byte // the file Caddy last took; zero = none yet
-	everyWatchInterval(ctx, func() {
-		cur, err := fileDigest(path)
-		if err != nil {
-			logger.Warn("tls certificate watch: cannot read the certificate", "path", path, "error", err)
-		} else if cur != loaded {
-			reloaded, err := reload(ctx)
-			switch {
-			case err != nil:
-				edgeCertReloadFailures.Add(1)
-				logger.Warn("tls certificate changed but caddy did not reload it; the edge serves the one before; trying again", "path", path, "error", err)
-			case reloaded && served != nil && !edgeServesFile(ctx, served, servedFrom, path, logger):
-				// Not recorded: the next check reloads again.
-			default:
-				loaded = cur
-				logger.Info("tls certificate changed; caddy reloaded its certificates", "path", path, "reloaded", reloaded)
-				if served == nil {
-					recordEdgeCertExpiry(path, logger)
-				}
-			}
-		}
-	})
+	r := &edgeCertReloader{path: path, reload: reload, served: served, servedFrom: servedFrom, logger: logger}
+	everyWatchInterval(ctx, func() { r.check(ctx) })
 }
 
-// edgeServesFile reports whether the edge, right after a reload, serves the
-// leaf in path. sandboxd and the edge read the Secret from two volumes,
-// which the kubelet updates each on its own (review of #1981, P3-3). When
-// sandboxd's copy changes first, the reload makes the edge read its old
-// files again, and it succeeds. Recording the new file as loaded then would
-// stop the reloads for good, and the edge would serve the old certificate
-// until it expired. So the file counts as loaded only once the edge serves
-// it. Caddy has put the new certificates in place when the reload returns,
-// so one handshake is enough.
+// maxReloadWaitChecks caps the checks a reload waits after the edge kept
+// serving another certificate: about 15 minutes at the 1 minute check.
+const maxReloadWaitChecks = 15
+
+// edgeCertReloader is the reload half of watchTLSCertificate, one check at a
+// time.
 //
-// A handshake that fails says nothing either way: the next check reloads
-// again, and the reader counts the failure. A file whose leaf does not
-// parse cannot be compared, so it counts as loaded, as before this check.
-func edgeServesFile(ctx context.Context, served servedCert, servedFrom <-chan struct{}, path string, logger *slog.Logger) bool {
-	want, err := fileLeaf(path)
+// A file counts as loaded once the edge is seen serving it, not when Caddy
+// takes it (edgeHolds says why). Until then the file is pending, and each
+// check looks at the edge before it reloads again:
+//   - The edge serves the file: loaded.
+//   - The handshake fails: no reload. The edge's :443 listener is gone
+//     (an edge that restarted alone, until the edge audit puts it back) or
+//     not up yet; a reload cannot fix that, and the next check looks
+//     again. The reader counts the failed handshake.
+//   - The edge serves another certificate: reload again, but later each
+//     time it happens in a row: 1, 2, 4, 8, then 15 checks after the
+//     miss. Every reload ends the edge's upgraded streams 10 minutes
+//     later (the edge's stream_close_delay), so a reload each minute for
+//     as long as it lasted capped every WebSocket and terminal through the
+//     edge at about 11 minutes (review of #1981, round 2). The first
+//     reload after a miss is still one check later, so the usual lag
+//     between the kubelet's two copies of the Secret costs what it did.
+//
+// Each check that ends with the edge on another certificate counts one
+// reload failure, whether it reloaded or waited, so the alert on the
+// counter fires as soon as it did before the wait.
+type edgeCertReloader struct {
+	path   string
+	reload func(context.Context) (bool, error)
+	served servedCert // nil: the edge is not read
+	// servedFrom: closed once boot has tried to put in the edge's :443
+	// listener (nil: at once). A handshake before that fails for sure.
+	servedFrom <-chan struct{}
+	logger     *slog.Logger
+
+	loaded  [32]byte // the file the edge serves (with no served, Caddy last took); zero = none yet
+	pending [32]byte // a file Caddy took that the edge was not seen serving yet
+	misses  int      // reloads of pending in a row that the edge answered with another certificate
+	wait    int      // checks to let pass before pending is reloaded again
+}
+
+// edgeHolding is what the edge serves, next to the file.
+type edgeHolding int
+
+const (
+	edgeHasFile  edgeHolding = iota // the file's leaf, or a file with no leaf to compare
+	edgeHasOther                    // another certificate
+	edgeUnread                      // nothing known: the handshake failed
+)
+
+func (r *edgeCertReloader) check(ctx context.Context) {
+	cur, err := fileDigest(r.path)
 	if err != nil {
-		return true
+		r.logger.Warn("tls certificate watch: cannot read the certificate", "path", r.path, "error", err)
+		return
 	}
-	// The handshake goes through the :443 listener boot puts in, as the
-	// reader's does: before it, the handshake fails for sure, and the next
-	// check would reload again.
-	if servedFrom != nil {
-		select {
-		case <-servedFrom:
-		case <-ctx.Done():
-			return false
+	if cur == r.loaded {
+		return
+	}
+	if cur != r.pending {
+		// A file not taken yet, or changed again since: reload now.
+		r.pending, r.misses, r.wait = [32]byte{}, 0, 0
+	} else {
+		// Caddy took this file at an earlier check: look before reloading.
+		switch held, got, want := r.edgeHolds(ctx); held {
+		case edgeHasFile:
+			r.taken(cur)
+			r.logger.Info("tls certificate watch: the edge serves the changed certificate now", "path", r.path)
+			return
+		case edgeUnread:
+			return
+		default:
+			if r.wait > 0 {
+				r.wait--
+				edgeCertReloadFailures.Add(1)
+				r.logger.Warn("tls certificate watch: the edge still serves another one than the file; waiting before the next reload",
+					"path", r.path, "checks_left", r.wait+1, "served_not_after", got.NotAfter, "file_not_after", want.NotAfter)
+				return
+			}
 		}
 	}
-	got, err := served(ctx)
+	reloaded, err := r.reload(ctx)
+	switch {
+	case err != nil:
+		edgeCertReloadFailures.Add(1)
+		r.logger.Warn("tls certificate changed but caddy did not reload it; the edge serves the one before; trying again", "path", r.path, "error", err)
+		return
+	case !reloaded || r.served == nil:
+		r.taken(cur)
+		r.logger.Info("tls certificate changed; caddy reloaded its certificates", "path", r.path, "reloaded", reloaded)
+		if r.served == nil {
+			recordEdgeCertExpiry(r.path, r.logger)
+		}
+		return
+	}
+	r.pending = cur
+	switch held, got, want := r.edgeHolds(ctx); held {
+	case edgeHasFile:
+		r.taken(cur)
+		r.logger.Info("tls certificate changed; caddy reloaded its certificates", "path", r.path, "reloaded", reloaded)
+	case edgeUnread:
+		// The next check looks again, without a reload.
+	default:
+		edgeCertReloadFailures.Add(1)
+		r.misses++
+		r.wait = min(1<<min(r.misses-1, 4), maxReloadWaitChecks) - 1
+		r.logger.Warn("tls certificate watch: caddy reloaded its certificates, but the edge serves another one than the file (its copy of the Secret may not have changed yet); trying again",
+			"path", r.path, "next_reload_in_checks", r.wait+1, "served_not_after", got.NotAfter, "file_not_after", want.NotAfter)
+	}
+}
+
+// taken records cur as the file the edge serves.
+func (r *edgeCertReloader) taken(cur [32]byte) {
+	r.loaded, r.pending, r.misses, r.wait = cur, [32]byte{}, 0, 0
+}
+
+// edgeHolds reads what the edge serves now, next to the leaf in the file.
+// sandboxd and the edge read the Secret from two volumes, which the kubelet
+// updates each on its own (review of #1981, P3-3). When sandboxd's copy
+// changes first, a reload makes the edge read its old files again, and it
+// succeeds; taking the file as loaded then would stop the reloads for
+// good. Caddy has its new certificates in place when a reload returns, so
+// one handshake is enough. A file whose leaf does not parse cannot be
+// compared, so it counts as served, as before this check.
+func (r *edgeCertReloader) edgeHolds(ctx context.Context) (edgeHolding, *x509.Certificate, *x509.Certificate) {
+	want, err := fileLeaf(r.path)
 	if err != nil {
-		return false
+		return edgeHasFile, nil, nil
+	}
+	if r.servedFrom != nil {
+		select {
+		case <-r.servedFrom:
+		case <-ctx.Done():
+			return edgeUnread, nil, want
+		}
+	}
+	got, err := r.served(ctx)
+	if err != nil {
+		return edgeUnread, nil, want
 	}
 	if bytes.Equal(got.Raw, want.Raw) {
-		return true
+		return edgeHasFile, got, want
 	}
-	edgeCertReloadFailures.Add(1)
-	logger.Warn("tls certificate watch: caddy reloaded its certificates, but the edge serves another one than the file (its copy of the Secret may not have changed yet); trying again",
-		"path", path, "served_not_after", got.NotAfter, "file_not_after", want.NotAfter)
-	return false
+	return edgeHasOther, got, want
 }
 
 // everyWatchInterval runs f now and then each tlsCertWatchInterval until

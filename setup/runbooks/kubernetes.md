@@ -844,8 +844,16 @@ updates each on its own. If sandboxd's copy changes first, the reload
 loads the edge's old files. sandboxd then logs "caddy reloaded its
 certificates, but the edge serves another one than the file", counts a
 failure, and reloads again at the next check. One such line during a
-renewal is normal. Lines that go on mean the edge's copy of the Secret
-does not change.
+renewal is normal. If the edge still serves the other certificate, the
+next reloads come later each time: 2, 4, 8, then 15 minutes after the
+miss, because each reload closes WebSocket and terminal sessions through
+the edge 10 minutes later. In between, sandboxd logs "the edge still
+serves another one than the file; waiting before the next reload" and
+counts a failure each minute, so the alert fires as before. Lines that go
+on mean the edge's copy of the Secret does not change. A reload whose
+handshake fails (the edge lost its `:443` listener) is not sent again:
+sandboxd looks again each minute, and the edge audit puts the listener
+back.
 
 **Check.** The pod's sandboxd log has the reason:
 `kubectl -n <namespace> logs <pod> -c agent | grep -e "did not reload" -e "serves another one"`.
