@@ -88,6 +88,7 @@ func TestLinkStreamDeadlineKeepsTLS(t *testing.T) {
 
 	tlsByID := linkTestTLS(t, map[string]string{"orch-1": JoinRoleServer, "gw-1": JoinRoleIngress})
 	served := make(chan error, 1)
+	cleared := make(chan struct{}) // the read at the passed deadline failed
 	srv, addr := startLinkServer(t, tlsByID["orch-1"], LinkServerConfig{Handlers: map[string]LinkStreamHandler{
 		LinkStreamCall: func(context.Context, string, string) (func(net.Conn), error) {
 			return func(c net.Conn) {
@@ -104,6 +105,7 @@ func TestLinkStreamDeadlineKeepsTLS(t *testing.T) {
 					return
 				}
 				_ = conn.SetReadDeadline(time.Time{})
+				close(cleared)
 				if _, err := io.ReadFull(conn, buf); err != nil {
 					served <- err
 					return
@@ -114,7 +116,13 @@ func TestLinkStreamDeadlineKeepsTLS(t *testing.T) {
 		},
 	}})
 	gw := startLinkClient(t, tlsByID["gw-1"], LinkClientConfig{Endpoints: []string{addr}})
-	linkWait(t, "linked", func() bool { return srv.IsLinked("gw-1") })
+	// Each end registers the session after its own handshake, so the
+	// server can list it before the gateway does, and Open reads the
+	// gateway's end: wait for both.
+	linkWait(t, "linked", func() bool {
+		_, ok := gw.reg.get("orch-1")
+		return ok && srv.IsLinked("gw-1")
+	})
 	raw, err := gw.Open(context.Background(), "orch-1", LinkStreamCall, "")
 	if err != nil {
 		t.Fatal(err)
@@ -124,7 +132,17 @@ func TestLinkStreamDeadlineKeepsTLS(t *testing.T) {
 	if _, err := conn.Write([]byte("one.")); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(50 * time.Millisecond)
+	// The second only once the server's read at the passed deadline has
+	// failed. Sent sooner, both can reach the server in one read of the
+	// stream; that read then returns the second from its own buffer
+	// without reaching the stream's deadline, and the test fails. A
+	// sleep here was too short when the server ran late, as it does on a
+	// loaded machine.
+	select {
+	case <-cleared:
+	case err := <-served:
+		t.Fatalf("the TLS connection died at the passed deadline: %v", err)
+	}
 	if _, err := conn.Write([]byte("two.")); err != nil {
 		t.Fatal(err)
 	}

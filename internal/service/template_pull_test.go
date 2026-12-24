@@ -69,7 +69,10 @@ func (f *fakeTemplatePullDocker) RemoveImage(_ context.Context, _ string) error 
 // artifact tar. The artifact tar itself is exactly what
 // writeTemplateArtifactTar produces, so any drift between push and pull
 // surfaces here.
-func buildArtifactSaveBytes(t *testing.T, manifest TemplateArtifactManifest, rootfs, mem, state []byte) []byte {
+//
+// diskRecord, when given, is written next to the disk as its record
+// (template_recreate.go) before the push reads it.
+func buildArtifactSaveBytes(t *testing.T, manifest TemplateArtifactManifest, rootfs, mem, state []byte, diskRecord ...string) []byte {
 	t.Helper()
 
 	// Build the producer-side artifact tar in-memory by writing the
@@ -88,6 +91,11 @@ func buildArtifactSaveBytes(t *testing.T, manifest TemplateArtifactManifest, roo
 	}
 	if err := os.WriteFile(statePath, state, 0o644); err != nil {
 		t.Fatalf("write state: %v", err)
+	}
+	for _, rec := range diskRecord {
+		if err := os.WriteFile(filepath.Join(dir, templateDiskRecordFilename), []byte(rec), 0o644); err != nil {
+			t.Fatalf("write disk record: %v", err)
+		}
 	}
 	pr, pw := io.Pipe()
 	errCh := make(chan error, 1)
