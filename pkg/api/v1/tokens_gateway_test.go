@@ -89,9 +89,12 @@ func TestTokenWriteFromAGateway(t *testing.T) {
 		{"a gateway, created_by with an escape", "gw-1", cluster.JoinRoleIngress, false, func(r *cluster.APITokenWriteRequest) {
 			r.Token.CreatedBy = "alice\x1b[2J"
 		}, false, "created_by is not printable text by this build"},
-		{"a gateway, created_by outside the apply's fixed text", "gw-1", cluster.JoinRoleIngress, false, func(r *cluster.APITokenWriteRequest) {
-			r.Token.CreatedBy = "alice \U0001F600"
-		}, false, "invalid token record: created_by is not printable text"},
+		{"a gateway, created_by with a variation selector", "gw-1", cluster.JoinRoleIngress, false, func(r *cluster.APITokenWriteRequest) {
+			r.Token.CreatedBy = "alice\ufe0f"
+		}, false, "created_by is not printable text by this build"},
+		{"a gateway, a Vietnamese created_by with an emoji", "gw-1", cluster.JoinRoleIngress, false, func(r *cluster.APITokenWriteRequest) {
+			r.Token.CreatedBy = "oidc:corp:Nguyễn Văn An \U0001F600"
+		}, true, ""},
 		{"a server, a long created_by (the apply judges a signed one)", "srv-1", cluster.JoinRoleServer, false, func(r *cluster.APITokenWriteRequest) {
 			r.Token.CreatedBy = strings.Repeat("a", cluster.MaxSignedCreatedByLen+1)
 		}, true, ""},
