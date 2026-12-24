@@ -383,6 +383,7 @@ func TestRemoteCellHardCut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	reads := rc.st.reads()
 	for name, raw := range map[string]string{"data ring": ringToken, "server key": serverToken} {
 		if _, err := rc.worker.VerifySandboxToken(raw); !errors.Is(err, sandboxtoken.ErrInvalidSignature) {
 			t.Fatalf("a %s token: %v", name, err)
@@ -390,6 +391,11 @@ func TestRemoteCellHardCut(t *testing.T) {
 	}
 	if k, ok := (gatewayTokenKeys{m: rc.worker.gatewayMirror()}).SandboxTokenVerifyKey(secrets.ServerKeyIDBit | signedkey.GatewayKeyIDBit | 1); ok || k != nil {
 		t.Fatal("a kid with both bits")
+	}
+	// Each is refused by its kid, before the mirror is asked: no entry can
+	// hold such a kid, so a lookup would only read the cell for nothing.
+	if got := rc.st.reads(); got != reads {
+		t.Fatalf("a kid outside the gateways' range read the cell (%d reads)", got-reads)
 	}
 	// With no gateway, the worker signs nothing, not even with its ring.
 	if _, err := rc.issue(); !errors.Is(err, ErrSandboxTokensUnavailable) || !errors.Is(err, cluster.ErrNoGateway) {
