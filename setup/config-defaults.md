@@ -96,6 +96,7 @@ feature is still mid-rollout.
 |---|---|---|
 | `SB_SECRET_PROVIDER` | `local` | `local` \| `awskms` \| `vault` \| `pkcs11`. Off-state is `local` — never contacts a key store unless explicitly set. See `docs/.../cluster-secrets.mdx` and `docs/.../enterprise/key-custody.mdx`. |
 | `SB_SECRET_AWS_KMS_KEY_ID` | (empty) | Required when `SB_SECRET_PROVIDER=awskms`. Set with another provider, the node still opens AWS KMS rows (step 1 of a provider switch). |
+| `SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS` | (empty) | Comma-separated AWS KMS keys the node opens rows with but never seals with, while a cell moves to another key. Key ids or key ARNs only: an alias is refused, since it can point at another key later. Needs `SB_SECRET_AWS_KMS_KEY_ID`. While it is set, the hourly sweep moves every row and the server-key file onto the key `SB_SECRET_AWS_KMS_KEY_ID` names. See "Rotate the key-store key" in `setup/runbooks/secrets-and-audit.md`. |
 | `SB_SECRET_VAULT_ADDR` | (empty) | Vault or OpenBao URL. Required when `SB_SECRET_PROVIDER=vault`. `https`, or `http` only to loopback (a local `vault proxy`). Set with another provider, the node already opens vault rows. |
 | `SB_SECRET_VAULT_KEY_NAME` | (empty) | Transit key name. Required with `SB_SECRET_VAULT_ADDR`. |
 | `SB_SECRET_VAULT_TRANSIT_MOUNT` | `transit` | Transit mount path. |

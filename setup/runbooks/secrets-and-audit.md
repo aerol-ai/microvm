@@ -935,12 +935,14 @@ nodes would hold different files.
      hourly sweep moves those rows, not the Job, and until it has, a
      retired version leaves them unreadable.
 
-AWS KMS rotates a key in place: there is no old version to retire. Do not
-move a cell to another AWS KMS key. A row's wrapped key does not name its
-KMS key, so the sweep cannot find the rows under the old key, and they need
-it for as long as they exist: it must stay enabled. A change to the
-key-store Secret (such as `SB_SECRET_AWS_KMS_KEY_ID`) also reaches a
-running gateway or worker only when its pod starts again.
+AWS KMS rotates a key in place: there is no old version to retire. To move
+a cell to another AWS KMS key, follow
+[Rotate the key-store key](#rotate-the-key-store-key): list both keys in
+`SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS` first, and this Job is part of step 2.
+Disable the old key only when `aerolvm_key_rows_stale` is 0 on every
+gateway and worker and `podsUpdated` equals `podsTotal`. A change to the
+key-store Secret (such as `SB_SECRET_AWS_KMS_KEY_ID`) reaches a running
+gateway or worker only when its pod starts again.
 
 If the Job fails, the Secret is not touched: `status.dataRing.rewrap.message`
 and the Job's log say why. A ring with too many retired keys for a
@@ -964,7 +966,12 @@ log names the key and version it needs.
 1. Read the node's log (`data ring: the operator's copy was not taken`).
 2. Another ring or an older state: put back your Secret's ring at the state
    the cluster's `status.dataRing` records (its `fingerprint` and `keys`).
-   The operator raises the `DataRing` condition, False, for this too.
+   The operator raises the `DataRing` condition, False, for this too. It
+   also refuses the same keys wrapped another way (`WrappingChanged`),
+   unless it wrote that file itself (`rewrapGeneration`) or the file is a
+   Vault rotation step: a key staged after a transit rotate, under a newer
+   version of the same transit key, with every other key on the version the
+   record names. That step goes through with no annotation.
 3. Cannot open: give the worker identity decrypt rights on the key named,
    or put back a wrapping it can open.
 
@@ -979,7 +986,34 @@ with the `aerolvm.io/accept-data-ring` annotation the condition gives.
 - **Vault / OpenBao:** `vault write -f transit/keys/<key>/rotate`. The hourly
   sweep rewraps rows and the server-key file. When `aerolvm_key_rows_stale`
   is 0 on every member, raise `min_decryption_version`.
-- **AWS KMS:** rotates in place; nothing to do.
+- **AWS KMS:** AWS rotates a key in place, so a rotation needs nothing. To
+  move a cell to another key (B in place of A), keys are per-node settings,
+  so it takes four steps, as for PKCS#11:
+  1. Give the nodes' AWS identity `kms:Encrypt` and `kms:Decrypt` on B. Put
+     the key ids (or key ARNs) of A and B in
+     `SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS` on every node and restart node by
+     node. An alias is refused in this list: it can point at another key
+     later. While the list is set, every row names the key it is under, so
+     the sweep rewraps the rows sealed before this release once, under A.
+  2. When `aerolvm_key_decryptable{key="awskms",key2="awskms:<B's key id>"}`
+     shows on every member, make B the sealing key: set
+     `SB_SECRET_AWS_KMS_KEY_ID` to B node by node, or, if it names an alias,
+     point the alias at B. On Kubernetes, change the key-store Secret,
+     restart the gateway and worker pods (a pod reads the Secret only when
+     it starts; an alias needs no restart), and raise
+     `orchestrator.remote.dataRing.rewrapGeneration`.
+  3. Wait until `aerolvm_key_rows_stale` is 0 and
+     `aerolvm_key_current{key="awskms",key2="awskms:<B's key id>"}` shows on
+     every member. On Kubernetes, also wait until `status.dataRing.rewrap`
+     shows `podsUpdated` equal to `podsTotal`.
+  4. Empty `SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS` and restart node by node,
+     then disable A. If `aerolvm_key_rows_retired` is above 0 before that,
+     some rows are under a key no node lists (an older move): add that key
+     to the list, and wait for the next sweep.
+
+  A node that seals with B and does not list A cannot open A's rows: with
+  `SB_CREDENTIAL_KEY_CUSTODY=wrapped` it does not start, and the log names
+  `SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS`.
 - **PKCS#11:** labels are per-node settings, so it takes four steps:
   1. Create label B. Add B to `SB_SECRET_PKCS11_DECRYPT_KEY_LABELS` on every
      node and restart node by node.
