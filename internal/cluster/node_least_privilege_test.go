@@ -202,6 +202,7 @@ func TestPeerMayPropose(t *testing.T) {
 		opOrphanOwner, opPruneAuditACL, opReserveBatch, opAllocateArtifactEpoch, opDenyNode,
 		opPutJoinToken, opDeleteJoinToken, opAdmitNode, opAdoptNodes, opRekeyNode, opAdmitNodeByCert,
 		opSetActiveVersion, opRolloutCommand, opRolloutNode, opPutServerSigning, opPutGatewayKeys,
+		opSignInProposal, opApproveSignIn,
 	}
 	var none fakeProposalState
 	for _, op := range serverOnly {
