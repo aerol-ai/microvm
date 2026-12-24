@@ -127,6 +127,14 @@ kubectl get pods -n <namespace> -l app.kubernetes.io/component=gateway   # the o
 aerolvm delete node <old gateway>
 ```
 
+Run `aerolvm delete node` against the control cell's API, not this
+cell's: with no gateway, this cell has no API. The control cell's address
+is `cluster.orchestrator.remote.apiURL`; point `SB_API_URL` or your login
+at it. The delete needs `fleet.admin` there. When Aerol runs the control
+cell, that means Aerol's fleet manager (as for a
+[brake release](cluster-brake.md)): send Aerol the old gateway names and
+ask for the delete.
+
 The plain delete is enough, because a gateway owns no sandboxes. Do not add
 `--force`: if the delete says the node still serves sandboxes, it is not a
 gateway, so stop. After the delete, the operator marks the old gateway

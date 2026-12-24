@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -191,5 +192,69 @@ func TestOneGatewayLostWhileAnotherLives(t *testing.T) {
 	}
 	if b.c.fsm.brakeRecord().Held || len(heldNodes(b.c.BrakeStatus())) != 0 {
 		t.Fatalf("brake %+v, held %v", b.c.fsm.brakeRecord(), heldNodes(b.c.BrakeStatus()))
+	}
+}
+
+// TestDeleteAliveGatewaysAfterACut is the servers' half of the operator's
+// fence. Every gateway went at once and the cell went quiet, so the leader
+// still reads both gateways alive (as of the last report). The operator's
+// lost() then deletes each one without force. That delete must write the
+// deny record, not answer "not found" or "still serving": the record is
+// what refuses the old identity before a new gateway is made. The
+// gateways leave the members and the ingress route owners; the workers and
+// their sandboxes stay; no gateway is marked dead. A retry, as the
+// operator makes after a lost answer, only reports the record is there.
+func TestDeleteAliveGatewaysAfterACut(t *testing.T) {
+	b := gatewayCell(t)
+	gws, workers := []string{"gw-1", "gw-2"}, []string{"w-1", "w-2"}
+	settled(b, gws, workers)
+	b.ticks()
+	for elapsed := time.Duration(0); elapsed < 6*time.Minute; elapsed += 30 * time.Second {
+		b.at.Add(int64(30 * time.Second))
+		b.c.gossip.refreshMemberIndex()
+		b.ticks()
+	}
+	if got := aliveIDs(b.c, gws...); !slices.Equal(got, gws) {
+		t.Fatalf("before the delete: gateways alive %v, want both (the #2029 state)", got)
+	}
+
+	for _, gw := range gws {
+		res, err := b.c.DeleteNode(t.Context(), gw, false)
+		if err != nil {
+			t.Fatalf("DeleteNode(%s): %v", gw, err)
+		}
+		if !res.Denied || res.AlreadyDeleted || !b.c.fsm.isNodeDenied(gw) {
+			t.Fatalf("DeleteNode(%s) = %+v, denied in the FSM %v; want a new deny record", gw, res, b.c.fsm.isNodeDenied(gw))
+		}
+	}
+	b.c.gossip.refreshMemberIndex()
+	b.ticks()
+	if got := aliveIDs(b.c, gws...); len(got) != 0 {
+		t.Fatalf("after the delete: gateways still alive %v", got)
+	}
+	for _, m := range b.c.Members() {
+		if slices.Contains(gws, m.NodeID) {
+			t.Fatalf("after the delete: %s still a member: %+v", m.NodeID, m)
+		}
+	}
+	if got := ownerGateways(ingressRouteOwners(b.c.Members())); len(got) != 0 {
+		t.Fatalf("after the delete: gateways still ingress route owners %v", got)
+	}
+	if got := aliveIDs(b.c, workers...); !slices.Equal(got, workers) {
+		t.Fatalf("after the delete: workers alive %v, want both as of the last report", got)
+	}
+	for i, w := range workers {
+		b.wantOwner(fmt.Sprintf("sb-%d", i+1), w)
+	}
+	for _, gw := range gws {
+		if _, marked := b.c.deadOwners.snapshot()[gw]; marked {
+			t.Fatalf("%s marked dead", gw)
+		}
+		if _, err := b.c.NodeDetail(t.Context(), gw, 0); !errors.Is(err, ErrNodeDeleted) {
+			t.Fatalf("NodeDetail(%s) error = %v, want ErrNodeDeleted", gw, err)
+		}
+	}
+	if res, err := b.c.DeleteNode(t.Context(), "gw-1", false); err != nil || !res.AlreadyDeleted {
+		t.Fatalf("retry: %+v, %v; want AlreadyDeleted", res, err)
 	}
 }
