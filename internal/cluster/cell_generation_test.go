@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -116,5 +117,64 @@ func TestCellGenerationLoopMarker(t *testing.T) {
 	pass(stuck)
 	if again := c.fsm.cellGenerationHistory(); c.cellGenerationMarkerPending() || again[len(again)-1].ID != stuckHist[len(stuckHist)-1].ID {
 		t.Fatalf("after the removal: pending %v, history %+v", c.cellGenerationMarkerPending(), again)
+	}
+}
+
+// TestCellGenerationLeaderWakeAndHistory, on real Raft with two voters
+// (review P3-7 on #2079, plants r and y):
+//   - cellGenerationLeaderHistory is ErrNotLeader on a follower, refuses
+//     a leader whose barrier has not returned, and gives the history
+//     after it;
+//   - a server that wins leadership proposes its pending marker on the
+//     leadership event, not on the 5 s tick (here an hour).
+func TestCellGenerationLeaderWakeAndHistory(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft/memberlist sockets")
+	}
+	old := cellGenerationTick
+	cellGenerationTick = time.Hour
+	t.Cleanup(func() { cellGenerationTick = old })
+
+	leader, cleanupLeader := newTestCluster(t, "ldr-gen-wake", true, nil)
+	defer cleanupLeader()
+	waitForLeader(t, leader, 10*time.Second)
+	first := waitCellGeneration(t, leader, 10*time.Second)
+	follower, cleanupFollower := newTestCluster(t, "fol-gen-wake", false, []string{leader.gossip.ml.LocalNode().Address()})
+	defer cleanupFollower()
+	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
+	waitCellGeneration(t, follower, 10*time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := follower.cellGenerationLeaderHistory(ctx); !errors.Is(err, ErrNotLeader) || errors.Is(err, ErrLeaderReadNotReady) {
+		t.Fatalf("follower history: %v, want ErrNotLeader", err)
+	}
+	// A leader whose term's barrier has not returned: refused, not served.
+	leader.leaderReadTerm.Store(0)
+	done, stop := context.WithCancel(ctx)
+	stop()
+	if _, err := leader.cellGenerationLeaderHistory(done); !errors.Is(err, ErrLeaderReadNotReady) {
+		t.Fatalf("leader history before its barrier: %v, want ErrLeaderReadNotReady", err)
+	}
+	hist, err := leader.cellGenerationLeaderHistory(ctx)
+	if err != nil || len(hist) != 1 || hist[0].ID != first.ID {
+		t.Fatalf("leader history: %+v, %v", hist, err)
+	}
+
+	// The follower holds a marker, then wins leadership. Its loop wakes on
+	// the leadership event and names the history.
+	follower.cellGen.marker.Store(&cellGenerationMarker{Nonce: genID('w'), CutIndex: follower.fsm.currentVersion(), Reason: CellGenerationRestore})
+	if err := leader.raft.raft.LeadershipTransfer().Error(); err != nil {
+		t.Fatalf("leadership transfer: %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for follower.cellGenerationMarkerPending() && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if follower.cellGenerationMarkerPending() {
+		t.Fatal("the new leader did not propose its marker on the leadership event")
+	}
+	if h := follower.fsm.cellGenerationHistory(); len(h) != 2 || h[1].From != first.ID || h[1].Nonce != genID('w') {
+		t.Fatalf("history after the marker: %+v", h)
 	}
 }

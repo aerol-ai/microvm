@@ -44,6 +44,44 @@ func (g *fakeGenGate) cellGenerationLeaderHistory(context.Context) ([]CellGenera
 	return g.hist, nil
 }
 
+// TestInternalServerOuterStamp: a refusal before the rules (here the peer
+// check, before membership is known) carries the id of a ready server,
+// and none from a server that is not ready (review P3-6 on #2079).
+func TestInternalServerOuterStamp(t *testing.T) {
+	pool, tlsCert, err := generateTestCertForNode("node-outer-stamp")
+	if err != nil {
+		t.Fatalf("cert gen: %v", err)
+	}
+	ct := &ClusterTLS{nodeCert: tlsCert, caPool: pool}
+	srv, err := startInternalServer("127.0.0.1:0", ct, func(context.Context, []byte) error { return nil }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer srv.Close()
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: ct.clientConfig()}}
+	stamp := func() (int, string) {
+		t.Helper()
+		resp, err := client.Get("https://" + srv.Addr() + InternalReadIndexPath)
+		if err != nil {
+			t.Fatalf("get: %v", err)
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode, resp.Header.Get(HeaderCellGeneration)
+	}
+	a := genID('a')
+	hist := []CellGeneration{{ID: a, Reason: CellGenerationBootstrap, Index: 5}}
+
+	srv.SetCellGenerationGate(&fakeGenGate{hist: hist, ready: true})
+	if code, got := stamp(); code != http.StatusServiceUnavailable || got != a {
+		t.Fatalf("ready server, peer refusal: status %d stamp %q, want 503 stamped %s", code, got, a)
+	}
+	srv.SetCellGenerationGate(&fakeGenGate{hist: hist, ready: false})
+	if code, got := stamp(); code != http.StatusServiceUnavailable || got != "" {
+		t.Fatalf("server not ready, peer refusal: status %d stamp %q, want 503 with no stamp", code, got)
+	}
+}
+
 // TestAdmitCellGeneration pins rules 0 to 5 (design note 2.2): which
 // requests reach the handler, and that every mismatch, none included, is a
 // stamped 503 that ran nothing (P2-1).

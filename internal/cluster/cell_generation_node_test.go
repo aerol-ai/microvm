@@ -79,6 +79,13 @@ func TestNodeCellGenerationCheckAnswer(t *testing.T) {
 		{"none held, unstamped 503", CellGenerationRecord{}, "-", 503, "", "", false, false},
 		{"held, unstamped 2xx: an obsolete server", held, "-", 200, "", "nottaken", false, false},
 		{"held, unstamped 503: the next server", held, "-", 503, "", "", false, false},
+		// Review P3-2 on #2079: a refusal with no header from an obsolete or
+		// split-off server is no answer about this cell.
+		{"held, unstamped 304: not taken", held, "-", 304, "", "nottaken", false, false},
+		{"held, unstamped 404: not taken", held, "-", 404, "", "nottaken", false, false},
+		{"held, unstamped 409: not taken", held, "-", 409, "", "nottaken", false, false},
+		{"held, unstamped 410: not taken", held, "-", 410, "", "nottaken", false, false},
+		{"none held, unstamped 404 keeps its meaning", CellGenerationRecord{}, "-", 404, "", "", false, false},
 		{"an old id's 2xx", held, "-", 200, w, "nottaken", false, true},
 		{"an old id's 503: the next server", held, "-", 503, w, "", false, true},
 		{"another id's 503", held, "-", 503, b, "mismatch", true, false},
@@ -227,6 +234,34 @@ func TestNodeCellGenerationResolve(t *testing.T) {
 	st.confirmErr = nil
 	if _, err := g.resolve(ctx, c, answer(probeVerdict{id: c, kind: verdictAdopt, rootCut: "none"}, nil)); err == nil {
 		t.Fatal("adopt taken by a node holding an id")
+	}
+}
+
+// TestNodeCellGenerationLastKindAfterReset (review P3-3 on #2079): a later
+// probe that only matches does not turn the reset into a match, so a call
+// sent under the old id that lands after it still gets the reset and is
+// not sent again before the node reloads.
+func TestNodeCellGenerationLastKindAfterReset(t *testing.T) {
+	ctx := context.Background()
+	a, b := genID('a'), genID('b')
+	g := &nodeCellGeneration{rec: CellGenerationRecord{ID: a}}
+	answer := func(v probeVerdict) func(context.Context, string) (probeVerdict, error) {
+		return func(context.Context, string) (probeVerdict, error) { return v, nil }
+	}
+	if k, err := g.resolve(ctx, b, answer(probeVerdict{id: b, kind: verdictReset, cut: "9", rootCut: "9"})); err != nil || k != verdictReset {
+		t.Fatalf("reset probe = %v, %v", k, err)
+	}
+	// A stale answer's background probe (kickStale) finds the cell on b.
+	if k, err := g.resolve(ctx, "", answer(probeVerdict{id: b, kind: verdictMatch, rootCut: "9"})); err != nil || k != verdictMatch {
+		t.Fatalf("match probe = %v, %v", k, err)
+	}
+	// A call sent under a before the reset lands now: a 503 stamped b.
+	k, err := g.resolve(ctx, b, func(context.Context, string) (probeVerdict, error) {
+		t.Fatal("the probe ran again for an id already confirmed")
+		return probeVerdict{}, nil
+	})
+	if err != nil || k != verdictReset {
+		t.Fatalf("a call sent before the reset reads %v, %v; want the reset", k, err)
 	}
 }
 
@@ -815,6 +850,81 @@ func TestCellGenerationProbeRoundEndsAtTheLeader(t *testing.T) {
 	}
 }
 
+// TestAgentMemberLoopStopsAtTheFirstMismatch (review P3-7 on #2079, plant
+// jj): a stamped 503 with another id is the cell's, so the member loop
+// asks no other server; the node goes to the probe. At 2,000 nodes a
+// reset would otherwise send each call to every server.
+func TestAgentMemberLoopStopsAtTheFirstMismatch(t *testing.T) {
+	a, b := genID('a'), genID('b')
+	restored := []CellGeneration{{ID: a, Reason: CellGenerationBootstrap, Index: 5}, {ID: b, From: a, CutIndex: 9, Reason: CellGenerationRestore, Index: 12}}
+	ids := []string{"srv-a", "srv-b", "srv-c"}
+	dirs := writeTestClusterTLSDirs(t, append([]string{"worker-self"}, ids...)...)
+	var calls, probes atomic.Int32
+	index := newGossipMemberIndex()
+	var client *http.Client
+	for _, id := range ids {
+		gate := &fakeGenGate{hist: restored, ready: true, leaderErr: ErrNotLeader}
+		if id == "srv-c" {
+			gate = &fakeGenGate{hist: restored, ready: true}
+		}
+		srv, c := newNodeBoundForwardServerWithDirs(t, dirs, "worker-self", id, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			probe := r.URL.Path == InternalCellGenerationPath
+			if probe {
+				probes.Add(1)
+			} else {
+				calls.Add(1)
+			}
+			if _, ok := admitCellGeneration(gate, w, r, probe); ok {
+				w.WriteHeader(http.StatusOK)
+			}
+		}))
+		client = c
+		index.upsert(Member{NodeID: id, APIURL: srv.URL, InternalURL: srv.URL, Alive: true, Role: config.NodeRoleServer})
+	}
+	agent := &Agent{nodeID: "worker-self", internalClient: client, gossip: &gossipNode{memberIndex: index}, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	agent.cellGen, _ = loadNodeCellGeneration(context.Background(), &fakeGenStore{rec: CellGenerationRecord{ID: a}, ok: true})
+	err := agent.ReserveOnTarget(context.Background(), "sb-loop", PlacementTarget{NodeID: "node2", APIURL: "http://node2"}, nil, PlacementSecrets{IncarnationID: "inc"}, time.Minute)
+	if !errors.Is(err, ErrCellGenerationUnconfirmed) {
+		t.Fatalf("reserve = %v, want ErrCellGenerationUnconfirmed after the reset", err)
+	}
+	if calls.Load() != 1 || probes.Load() == 0 {
+		t.Fatalf("%d servers got the call and %d probes ran; want 1 call, then the probe", calls.Load(), probes.Load())
+	}
+	if agent.CellGeneration() != b {
+		t.Fatalf("id %q after the probe, want %s", agent.CellGeneration(), b)
+	}
+}
+
+// TestAgentStaleAnswerStartsTheProbe (review P3-7 on #2079, plant aa): an
+// answer stamped with an id this node held before starts one background
+// probe from the agent's own request path, so a whole cell gone back is
+// found even when no caller asks.
+func TestAgentStaleAnswerStartsTheProbe(t *testing.T) {
+	a, b := genID('a'), genID('b')
+	restored := []CellGeneration{{ID: a, Reason: CellGenerationBootstrap, Index: 5}, {ID: b, From: a, CutIndex: 9, Reason: CellGenerationRestore, Index: 12}}
+	lagging := &fakeGenGate{hist: restored[:1], ready: true, leaderErr: ErrNotLeader}
+	leader := &fakeGenGate{hist: restored, ready: true}
+	var probes atomic.Int32
+	agent := newAgentControlPlaneHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == InternalCellGenerationPath {
+			probes.Add(1)
+			admitCellGeneration(leader, w, r, true)
+			return
+		}
+		// A follower still on a: a 503 stamped with the old id.
+		admitCellGeneration(lagging, w, r, false)
+	}))
+	agent.cellGen, _ = loadNodeCellGeneration(context.Background(), &fakeGenStore{rec: CellGenerationRecord{ID: b, Recent: []string{a}}, ok: true})
+	_ = agent.ReserveOnTarget(context.Background(), "sb-stale", PlacementTarget{NodeID: "node2", APIURL: "http://node2"}, nil, PlacementSecrets{IncarnationID: "inc"}, time.Minute)
+	deadline := time.Now().Add(5 * time.Second)
+	for probes.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if probes.Load() == 0 {
+		t.Fatal("a stale answer started no probe")
+	}
+}
+
 // TestCellGenerationStartWait (P3-5): the start probe's wait doubles from
 // the first value to the cap, and is spread over 80 to 120 % of it.
 func TestCellGenerationStartWait(t *testing.T) {
@@ -943,6 +1053,60 @@ func TestClusterSelfConfirmLoop(t *testing.T) {
 	}
 	if c.CellGeneration() != a {
 		t.Fatal("the loop did not confirm on the FSM change")
+	}
+}
+
+// TestClusterPublishesItsHold (review P3-8 on #2079): a server's hold sets
+// aerolvm_cluster_generation_unconfirmed too, from its self-confirm loop,
+// so SandboxdCellGenerationUnconfirmed can fire on a server.
+func TestClusterPublishesItsHold(t *testing.T) {
+	t.Cleanup(func() { cellGenerationUnconfirmedGauge.Set(0) })
+	ctx := context.Background()
+	a := genID('a')
+	c := &Cluster{fsm: newPlacementFSM()}
+	c.cellNode, _ = loadNodeCellGeneration(ctx, &fakeGenStore{})
+	steps := []struct {
+		name string
+		do   func()
+		want int64
+	}{
+		{"no id in the cell", func() {}, 0},
+		{"the cell took an id", func() { applyDenyLogAt(t, c.fsm, 5, genChangeCmd(genBoot(a))) }, 1},
+		{"confirmed", func() {
+			if err := c.selfConfirmCellGeneration(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}, 0},
+		{"a marker pending", func() {
+			c.cellGen.marker.Store(&cellGenerationMarker{Nonce: "n", Reason: CellGenerationRestore})
+		}, 1},
+		{"the marker gone", func() { c.cellGen.marker.Store(nil) }, 0},
+	}
+	for _, st := range steps {
+		st.do()
+		c.publishCellGenerationHold()
+		if got := cellGenerationUnconfirmedGauge.Value(); got != st.want {
+			t.Fatalf("%s: gauge %d, want %d", st.name, got, st.want)
+		}
+	}
+
+	// The loop publishes it: a self-confirm that keeps failing holds the
+	// gauge at 1.
+	old := cellGenerationSelfConfirmTick
+	cellGenerationSelfConfirmTick = time.Hour
+	t.Cleanup(func() { cellGenerationSelfConfirmTick = old })
+	cellGenerationUnconfirmedGauge.Set(0)
+	failing := &Cluster{fsm: newPlacementFSM(), logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	failing.cellNode, _ = loadNodeCellGeneration(ctx, &fakeGenStore{confirmErr: errors.New("disk full")})
+	failing.startCellGenerationSelfConfirm()
+	defer failing.cellGenSelfStop()
+	applyDenyLogAt(t, failing.fsm, 5, genChangeCmd(genBoot(a)))
+	deadline := time.Now().Add(5 * time.Second)
+	for cellGenerationUnconfirmedGauge.Value() != 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if cellGenerationUnconfirmedGauge.Value() != 1 {
+		t.Fatal("the self-confirm loop did not publish the server's hold")
 	}
 }
 

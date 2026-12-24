@@ -224,6 +224,7 @@ func (c *Cluster) startCellGenerationSelfConfirm() {
 			if err := c.selfConfirmCellGeneration(ctx); err != nil && ctx.Err() == nil {
 				c.logger.Warn("cell generation: self-confirm failed; trying again", "err", err)
 			}
+			c.publishCellGenerationHold()
 			select {
 			case <-ctx.Done():
 				return
@@ -262,6 +263,20 @@ func (c *Cluster) selfConfirmCellGeneration(ctx context.Context) error {
 	default:
 		return c.cellNode.confirm(ctx, cur.ID, v.RootCut.headerValue(), true, v.Cut.headerValue())
 	}
+}
+
+// publishCellGenerationHold sets aerolvm_cluster_generation_unconfirmed
+// from this server's hold, as an agent's arm and disarm do. Without it the
+// gauge followed only agents, and SandboxdCellGenerationUnconfirmed never
+// fired on a server whose self-confirm keeps failing (review P3-8 on
+// #2079). The alert leaves out a server with a pending marker, which has
+// its own (SandboxdCellGenerationPending).
+func (c *Cluster) publishCellGenerationHold() {
+	if c.CellGenerationUnconfirmed() {
+		cellGenerationUnconfirmedGauge.Set(1)
+		return
+	}
+	cellGenerationUnconfirmedGauge.Set(0)
 }
 
 // CellGenerationUnconfirmed is the server's node-wide hold: a marker is

@@ -30,12 +30,14 @@ import (
 // ErrNotLeader to callers: a 503, asked again with backoff, never fatal.
 var ErrCellGenerationUnconfirmed = fmt.Errorf("%w: this node has not confirmed the cell's generation id", ErrNotLeader)
 
-// errCellGenerationAnswerNotTaken is a 2xx the node does not take, from a
-// server outside the cell's current history: no header while the node
-// holds an id (an obsolete server, out of Raft since the cell took its
-// first id), or an id the node held before (P3-10). Nothing such a server
-// runs commits in this cell, so the call moves to the next server, as on
-// a 503 (design note 2.3).
+// errCellGenerationAnswerNotTaken is an answer the node does not take,
+// from a server outside the cell's current history: a 2xx with no header
+// while the node holds an id (an obsolete server, out of Raft since the
+// cell took its first id), a 2xx with an id the node held before (P3-10),
+// or a refusal other than a 503 with no header while the node holds an id
+// (review P3-2 on #2079). Nothing such a server runs commits in this
+// cell, so the call moves to the next server, as on a 503 (design note
+// 2.3).
 var errCellGenerationAnswerNotTaken = fmt.Errorf("%w: answer not taken: it carries no or an old cell generation id", ErrNotLeader)
 
 // errCellGenerationAnswerRefused is a 2xx with an id the node has never
@@ -234,6 +236,14 @@ func (g *nodeCellGeneration) checkAnswer(status int, sent, got string) (stale bo
 			g.arm()
 			return false, &cellGenerationMismatchError{got: got}
 		}
+		if got == "" && sent != "" && status != http.StatusServiceUnavailable {
+			// No header to a node that holds an id: an obsolete or
+			// split-off server. A 304 ("unchanged") or a 404 ("gone") from
+			// its frozen copy is no answer about this cell. An unstamped
+			// 503 (rule 0, rule 2) already sends the call on.
+			cellGenerationNodeRefused.Add("no_header", 1)
+			return false, errCellGenerationAnswerNotTaken
+		}
 		// Any other refusal keeps its own meaning.
 		return false, nil
 	}
@@ -391,13 +401,18 @@ func (g *nodeCellGeneration) resolve(ctx context.Context, seenGot string, ask fu
 			return verdictReset, err
 		}
 		cellGenerationNodeConfirms.Add("adopt", 1)
+		g.lastKind = v.kind
 	default:
 		if err := g.confirm(ctx, v.id, v.rootCut, true, v.cut); err != nil {
 			return verdictReset, err
 		}
 		cellGenerationNodeConfirms.Add("reset", 1)
+		g.lastKind = v.kind
 	}
-	g.lastKind = v.kind
+	// lastKind is set only when the id changed (review P3-3 on #2079): a
+	// later probe that only matches (kickStale, another caller) must not
+	// turn the reset into a match for a call sent under the old id, which
+	// would then go again before the node reloads.
 	g.disarm()
 	return v.kind, nil
 }

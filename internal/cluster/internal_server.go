@@ -145,11 +145,16 @@ func (s *internalServer) registerRoutes(mux routeMux, applyHandler func(context.
 	route := func(pattern string, serve func(w http.ResponseWriter, r *http.Request, peerID string)) {
 		mux.Handle(pattern, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// The cell generation (cell_generation_wire.go) is outermost:
-			// every answer, a refusal included, carries the id.
+			// every answer, a refusal included, carries the id. Not from
+			// a server that is not ready (rule 0): its id may be the
+			// history being put back, or behind, and a node that read it
+			// on a peer-check refusal would arm its hold and probe for
+			// nothing (review P3-6 on #2079).
 			gate := s.cellGenerationGate()
 			if gate != nil {
-				cur, _, _ := gate.CellGenerationServing()
-				stampCellGeneration(w, cur.ID)
+				if cur, _, ready := gate.CellGenerationServing(); ready {
+					stampCellGeneration(w, cur.ID)
+				}
 			}
 			peerID, ok := s.authorizePeerRequest(w, r)
 			if !ok || s.walls(w, r, pattern) {
