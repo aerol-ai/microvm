@@ -84,10 +84,13 @@ It can:
 
 - make worker and ingress join tokens, for the nodes your cluster adds;
 - read the cluster's members, and the upgrade in progress (the version to run);
-- read, cordon, evacuate, mark as gone, prepare for an upgrade, and delete your own gateways and workers;
+- read your own gateways and workers;
+- cordon, evacuate, mark as gone, prepare for an upgrade, and delete your own gateways and workers, once they have joined;
 - say who it is (`aerolvm whoami`).
 
-It cannot do anything else. It cannot make a server join token, start or roll back an upgrade, move a sandbox, make an API token, or read a sandbox or a secret. It cannot act on the orchestrator's servers. Any other call gets `403`, and so does any new call a later release adds, until that release allows it.
+It cannot do anything else. It cannot make a server join token, start or roll back an upgrade, move one sandbox by hand, make an API token, or read a sandbox or a secret. It cannot act on the orchestrator's servers. Any other call gets `403`, and so does any new call a later release adds, until that release allows it. A change to a node the orchestrator does not know yet gets `404`.
+
+Evacuate, mark as gone and delete do move or stop the sandboxes on that node. So if the credential leaks, the holder can take all your gateways and workers out of service. They cannot reach another customer's nodes: each customer has an orchestrator of their own. Keep the Secret as you keep any admin secret, and replace the token if it may have leaked.
 
 Make one on the orchestrator with the admin token, one for each remote install:
 
@@ -97,7 +100,7 @@ aerolvm token create --name cell-1-enrollment --role enrollment --team '*' --exp
 
 Put the token in a Secret in your cluster, under the key `token`. Name that Secret in `cluster.orchestrator.remote.enrollmentSecret`. The token works only on the orchestrator that made it. To replace it, make a new one, update the Secret, then cancel the old one with `aerolvm token revoke`.
 
-The orchestrator makes an enrollment token only once every server runs this release.
+The orchestrator makes an enrollment token only once every server runs this release. Until then, `aerolvm token create --role enrollment` gets an error and nothing is made, whichever server takes the call.
 
 An orchestrator node that takes links from gateways (`SB_CLUSTER_LINK_LISTEN`) also refuses a server join token to every call that comes in over a link, whatever token it carries, the admin token included. Make server join tokens on the orchestrator itself.
 

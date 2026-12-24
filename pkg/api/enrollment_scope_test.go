@@ -277,12 +277,18 @@ var enrollmentScopeRows = map[string]string{
 var enrollmentScopeCallers = []string{"E", "W", "G", "C", "F"}
 
 // enrollmentScopeCluster is the cell's server for the table: srv-1 (this
-// node) and srv-2 are servers, every other node a gateway or a worker.
+// node) and srv-2 are servers, wkr-* and gw-* its workers and gateways, and
+// any other ID a node it does not know.
 type enrollmentScopeCluster struct{ *nodeRoleCluster }
 
 func (c *enrollmentScopeCluster) NodeMayBeServer(id string) bool {
 	id = strings.TrimSpace(id)
 	return id == "" || strings.HasPrefix(id, "srv-")
+}
+
+func (c *enrollmentScopeCluster) NodeIsWorkerOrGateway(id string) bool {
+	id = strings.TrimSpace(id)
+	return strings.HasPrefix(id, "wkr-") || strings.HasPrefix(id, "gw-")
 }
 
 // enrollmentScopeServer is a cell's server API with a store, the scope
