@@ -54,8 +54,9 @@ import (
 // a clock, so a replay ends the same.
 //
 // The manual release (ER3, D23) is a named person's: the customer's admin
-// or the fleet manager (fleet.admin), never a node, a background loop or
-// the shared operator token. It needs a reason, and writes one action-log
+// (fleet.admin) or Aerol's fleet manager (a fleet ticket for
+// cluster.brake-release), never a node, a background loop or the shared
+// operator token. It needs a reason, and writes one action-log
 // event through ActionLog, the seam Phase 4g fills.
 
 const (
@@ -178,10 +179,12 @@ type BrakeRelease struct {
 }
 
 // BrakeActor is the person behind a manual release: their credential's
-// kind (a controlplane.PrincipalKind: an API token, single sign-on,
-// Kubernetes, or the managed control plane, which is how the fleet
-// manager acts) and ID, and their name. The kind is what tells a release
-// by the fleet manager from one by the customer's admin (D23).
+// kind (a controlplane.PrincipalKind) and ID, and their name. The
+// customer's people come as an API token, single sign-on, Kubernetes or
+// the managed control plane (a customer's user through the managed
+// provider); Aerol's fleet manager comes only as fleet_ticket. The kind is
+// what tells a release by the fleet manager from one by the customer's
+// admin (D23).
 type BrakeActor struct {
 	Kind string `json:"kind"`
 	ID   string `json:"id"`
@@ -219,8 +222,9 @@ type ActionLogEvent struct {
 	At     time.Time `json:"at"`
 	Action string    `json:"action"`
 	Actor  string    `json:"actor"`
-	// ActorKind is the actor's credential kind (BrakeActor.Kind): the
-	// customer's admin or the fleet manager.
+	// ActorKind is the actor's credential kind (BrakeActor.Kind):
+	// fleet_ticket for the fleet manager, any other kind for the
+	// customer's people.
 	ActorKind string   `json:"actor_kind,omitempty"`
 	Target    string   `json:"target,omitempty"`
 	Reason    string   `json:"reason,omitempty"`

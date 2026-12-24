@@ -151,7 +151,7 @@ func TestClusterBrakeReleaseNeedsAPerson(t *testing.T) {
 		{"a name with a control character", &controlplane.Principal{Kind: controlplane.PrincipalToken, ID: "tok_2", Name: "Bo\x1b[31mb"}, "token|tok_2|Bo[31mb"},
 		{"sso", &controlplane.Principal{Kind: controlplane.PrincipalOIDC, ID: "oidc:idp:42", Name: "oidc:idp:42"}, "oidc|oidc:idp:42|oidc:idp:42"},
 		{"kubernetes", &controlplane.Principal{Kind: controlplane.PrincipalKubernetes, ID: "kubernetes:ana"}, "kubernetes|kubernetes:ana|"},
-		{"control plane", &controlplane.Principal{Kind: controlplane.PrincipalControlPlane, ID: "controlplane:ops", Name: "Fleet ops"}, "controlplane|controlplane:ops|Fleet ops"},
+		{"control plane (a customer's user)", &controlplane.Principal{Kind: controlplane.PrincipalControlPlane, ID: "controlplane:ana", Name: "Ana Admin"}, "controlplane|controlplane:ana|Ana Admin"},
 		{"fleet ticket", &controlplane.Principal{Kind: controlplane.PrincipalFleetTicket, ID: "fleet_ticket:0a1b", Name: "Ravi at Aerol"}, "fleet_ticket|fleet_ticket:0a1b|Ravi at Aerol"},
 		{"fleet ticket with no id", &controlplane.Principal{Kind: controlplane.PrincipalFleetTicket, Name: "Ravi at Aerol"}, ""},
 	} {

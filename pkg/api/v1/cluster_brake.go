@@ -18,9 +18,9 @@ import (
 //
 // Both are fleet.admin and refuse node certificates (op in routes.go). A
 // release moves sandboxes off nodes the cluster cannot confirm dead, so it
-// takes a named person: the customer's admin or the fleet manager, with an
-// API token (avm_), single sign-on, Kubernetes or the managed control
-// plane. Never a node, a server, a background loop, a sandbox credential,
+// takes a named person: the customer's admin, with an API token (avm_),
+// single sign-on, Kubernetes or the managed control plane, or Aerol's
+// fleet manager, with a fleet ticket for cluster.brake-release (D23). Never a node, a server, a background loop, a sandbox credential,
 // or the shared operator token, which names no one (brakeReleaseActor).
 // The leader acts; any other server forwards the call to it once, and the
 // forwarded call keeps its caller.

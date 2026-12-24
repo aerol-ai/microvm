@@ -74,8 +74,8 @@ func (s *Service) RecordBrake(ev cluster.BrakeEvent) {
 
 // brakeCaller is a brake record's structured caller: the person who
 // released it, by their credential's kind and ID (so a release by the
-// fleet manager's credential is told apart from one by the customer's
-// admin, D23), or the brake subsystem for a hold or a clear.
+// fleet manager, kind fleet_ticket, is told apart from one by the
+// customer's admin, D23), or the brake subsystem for a hold or a clear.
 func brakeCaller(by cluster.BrakeActor) *auditlog.Caller {
 	if by.ID == "" || by.Kind == "" {
 		return AuditCallerFromContext(controlplane.ContextWithSystemCaller(context.Background(), auditSubsystemBrake))

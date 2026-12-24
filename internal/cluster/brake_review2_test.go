@@ -492,15 +492,16 @@ func TestBrakeReleaseKeepsItsActor(t *testing.T) {
 	if got := heldNodes(b.c.BrakeStatus()); !slices.Equal(got, []string{"w-1 unheard"}) {
 		t.Fatalf("precondition: held %v", got)
 	}
-	if _, err := b.c.ReleaseBrake(ctx, BrakeActor{ID: "cp:ops"}, "why"); !errors.Is(err, ErrBrakeActorRequired) {
+	if _, err := b.c.ReleaseBrake(ctx, BrakeActor{ID: "fleet_ticket:0a1b"}, "why"); !errors.Is(err, ErrBrakeActorRequired) {
 		t.Fatalf("an actor with no kind = %v", err)
 	}
-	fleet := BrakeActor{Kind: "controlplane", ID: "cp:ops", Name: "Fleet ops"}
-	if _, err := b.c.ReleaseBrake(ctx, fleet, "zone lost, ticket 42"); err != nil {
+	// The fleet manager comes only with a fleet ticket (D23).
+	fleet := BrakeActor{Kind: "fleet_ticket", ID: "fleet_ticket:0a1b", Name: "Ravi at Aerol"}
+	if _, err := b.c.ReleaseBrake(ctx, fleet, "zone lost, case 42"); err != nil {
 		t.Fatal(err)
 	}
 	rel := b.c.fsm.brakeRecord().Release
-	if rel == nil || rel.By != "Fleet ops (cp:ops)" || rel.ByKind != "controlplane" || rel.ByID != "cp:ops" {
+	if rel == nil || rel.By != "Ravi at Aerol (fleet_ticket:0a1b)" || rel.ByKind != "fleet_ticket" || rel.ByID != "fleet_ticket:0a1b" {
 		t.Fatalf("release = %+v", rel)
 	}
 	_, events := log.snapshot()
@@ -508,14 +509,14 @@ func TestBrakeReleaseKeepsItsActor(t *testing.T) {
 		t.Fatalf("events = %+v", events)
 	}
 	for _, ev := range events {
-		if ev.Actor != "Fleet ops (cp:ops)" || ev.ActorKind != "controlplane" {
+		if ev.Actor != "Ravi at Aerol (fleet_ticket:0a1b)" || ev.ActorKind != "fleet_ticket" {
 			t.Fatalf("action log event = %+v", ev)
 		}
 	}
 	b.rec.mu.Lock()
 	last := b.rec.events[len(b.rec.events)-1]
 	b.rec.mu.Unlock()
-	if last.Kind != "released" || last.Actor != fleet || last.By != "Fleet ops (cp:ops)" {
+	if last.Kind != "released" || last.Actor != fleet || last.By != "Ravi at Aerol (fleet_ticket:0a1b)" {
 		t.Fatalf("audit event = %+v", last)
 	}
 }
