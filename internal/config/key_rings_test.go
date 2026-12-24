@@ -195,9 +195,11 @@ func setControlNodeEnv(t *testing.T, role string) {
 // TestLoadControlRing: a server with a link listener is a control node
 // whatever else it sets (fail closed: nothing is inferred from routes or
 // roles). It refuses to start when it would hold the data plane's data
-// or a plain key handed in past the key checks; only the lab opt-out
-// keeps one shared ring, and that is loud.
+// or a plain key handed in past the key checks. Sandbox routes are
+// refused by one check only, validateLinkConfig's, with no opt-out; the
+// lab opt-out keeps one shared ring, and that is loud.
 func TestLoadControlRing(t *testing.T) {
+	routesOff := "SB_CLUSTER_SERVE_SANDBOX_ROUTES"
 	for _, tc := range []struct {
 		name, role string
 		env        map[string]string
@@ -205,21 +207,24 @@ func TestLoadControlRing(t *testing.T) {
 		ring       KeyRing
 	}{
 		{name: "server-only, routes off, ring from its own cell", role: NodeRoleServer,
-			env: map[string]string{"SB_CLUSTER_SERVE_SANDBOX_ROUTES": "false"}, ring: KeyRingControl},
+			env: map[string]string{routesOff: "false"}, ring: KeyRingControl},
 		{name: "ring only in the key file", role: NodeRoleServer,
-			env: map[string]string{"SB_CLUSTER_SERVE_SANDBOX_ROUTES": "false", "SB_CREDENTIAL_ENCRYPTION_KEY": ""}, ring: KeyRingControl},
+			env: map[string]string{routesOff: "false", "SB_CREDENTIAL_ENCRYPTION_KEY": ""}, ring: KeyRingControl},
 		{name: "routes on", role: NodeRoleServer,
-			want: "set SB_CLUSTER_SERVE_SANDBOX_ROUTES=false"},
+			want: "SB_CLUSTER_LINK_LISTEN needs SB_CLUSTER_SERVE_SANDBOX_ROUTES=false"},
 		{name: "routes on, a mixed node", role: NodeRoleMixed,
-			want: "set SB_CLUSTER_SERVE_SANDBOX_ROUTES=false"},
+			want: "SB_CLUSTER_LINK_LISTEN needs SB_CLUSTER_SERVE_SANDBOX_ROUTES=false"},
+		{name: "routes on: the lab opt-out does not lift it", role: NodeRoleServer,
+			env:  map[string]string{"SB_CLUSTER_INSECURE_SHARED_RING": "true"},
+			want: "SB_CLUSTER_LINK_LISTEN needs SB_CLUSTER_SERVE_SANDBOX_ROUTES=false"},
 		{name: "a plain key handed in past the key checks", role: NodeRoleServer,
-			env:  map[string]string{"SB_CLUSTER_SERVE_SANDBOX_ROUTES": "false", "SB_CLUSTER_INSECURE_CREDENTIALS": "true"},
+			env:  map[string]string{routesOff: "false", "SB_CLUSTER_INSECURE_CREDENTIALS": "true"},
 			want: "refuses SB_CLUSTER_INSECURE_CREDENTIALS=true"},
-		{name: "lab opt-out: routes on and a plain key past the checks", role: NodeRoleMixed,
-			env:  map[string]string{"SB_CLUSTER_INSECURE_SHARED_RING": "true", "SB_CLUSTER_INSECURE_CREDENTIALS": "true"},
+		{name: "lab opt-out: a plain key past the checks", role: NodeRoleServer,
+			env:  map[string]string{routesOff: "false", "SB_CLUSTER_INSECURE_SHARED_RING": "true", "SB_CLUSTER_INSECURE_CREDENTIALS": "true"},
 			ring: KeyRingShared},
 		{name: "opt-out typo", role: NodeRoleServer,
-			env: map[string]string{"SB_CLUSTER_INSECURE_SHARED_RING": "yes"}, want: "must be true or false"},
+			env: map[string]string{routesOff: "false", "SB_CLUSTER_INSECURE_SHARED_RING": "yes"}, want: "must be true or false"},
 		{name: "opt-out with no link listener", role: NodeRoleServer,
 			env: map[string]string{"SB_CLUSTER_LINK_LISTEN": "", "SB_CLUSTER_INSECURE_SHARED_RING": "true"}, want: "needs SB_CLUSTER_LINK_LISTEN"},
 	} {
@@ -253,10 +258,15 @@ func TestLoadControlRing(t *testing.T) {
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SB_CLUSTER_ORCHESTRATOR=remote refuses SB_NODE_ROLE") {
 		t.Fatalf("a link-listener server with a wrapped data ring = %v", err)
 	}
-	// `sandboxd key` still loads on a misconfigured control node: it is
-	// how the key is put right.
+	// `sandboxd key` still loads on a control node whose ring check fails:
+	// it is how the key is put right.
 	setControlNodeEnv(t, NodeRoleServer)
 	t.Setenv("SB_CLUSTER_ORCHESTRATOR", "")
+	t.Setenv(routesOff, "false")
+	t.Setenv("SB_CLUSTER_INSECURE_CREDENTIALS", "true")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "refuses SB_CLUSTER_INSECURE_CREDENTIALS=true") {
+		t.Fatalf("a control node with a plain key past the checks = %v", err)
+	}
 	if _, err := LoadForKeyTool(); err != nil {
 		t.Fatalf("key tool on a control node = %v", err)
 	}
@@ -278,6 +288,8 @@ func TestSharedRingLabNotInEnterprise(t *testing.T) {
 		"SB_MCP_RATE_LIMIT":                   "20",
 		"SB_SECRET_RECIPIENT_BACKUP_COUNT":    "2",
 		"SB_CLUSTER_LINK_LISTEN":              "0.0.0.0:7443",
+		"SB_CLUSTER_SERVE_SANDBOX_ROUTES":     "false",
+		"SB_NODE_ROLE":                        NodeRoleServer,
 		"SB_CLUSTER_INSECURE_SHARED_RING":     "true",
 	} {
 		t.Setenv(k, v)

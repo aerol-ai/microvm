@@ -472,6 +472,9 @@ func (s *Service) ImportMove(ctx context.Context, id, source string, rc *cluster
 	}
 	s.movesIn.set(id, time.Now().Add(s.moveTimings.inFence()), "")
 	placed := false
+	// The lifetime of the row this import wrote: its failure removes only
+	// that row, never a later lifetime of the id (#1954).
+	placedLifetime := ""
 	var mover snapshotMover
 	defer func() {
 		if err == nil {
@@ -482,7 +485,7 @@ func (s *Service) ImportMove(ctx context.Context, id, source string, rc *cluster
 			return
 		}
 		if placed {
-			_ = s.store.Delete(context.Background(), id)
+			_, _, _ = s.deleteRowOfLifetime(context.Background(), &models.Sandbox{ID: id, AuditIncarnationID: placedLifetime})
 		}
 		if mover != nil {
 			_ = mover.DropImportedSnapshot(context.Background(), id)
@@ -558,6 +561,7 @@ func (s *Service) ImportMove(ctx context.Context, id, source string, rc *cluster
 		return fmt.Errorf("import %s: %w", id, err)
 	}
 	placed = true
+	placedLifetime = sb.AuditIncarnationID
 	if err := s.keepMovedIdentity(ctx, &sb); err != nil {
 		return fmt.Errorf("import %s: its identity: %w", id, err)
 	}
@@ -717,7 +721,7 @@ func (s *Service) dropImportLocked(ctx context.Context, id, lifetime string) err
 	if err := mover.DropImportedSnapshot(ctx, id); err != nil {
 		return err
 	}
-	if err := s.store.Delete(ctx, id); err != nil && !errors.Is(err, store.ErrNotFound) {
+	if _, _, err := s.deleteRowOfLifetime(ctx, sb); err != nil {
 		return err
 	}
 	return nil

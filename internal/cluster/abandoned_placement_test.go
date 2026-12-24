@@ -473,6 +473,122 @@ func TestDeleteAbandonedPlacementConcurrentDuplicates(t *testing.T) {
 	}
 }
 
+// Route-wall review round 3 N2: who deletes a sandbox left on a deleted
+// node itself. A server, and a node in remote mode (through the cell). A
+// flat cluster's agent, and any other client, has no deleter and sends the
+// DELETE to a server, as before; asked anyway, an agent not in remote mode
+// refuses before it sends anything.
+func TestAbandonedDeleter(t *testing.T) {
+	ctx := context.Background()
+	srv := &Cluster{}
+	if d, ok := AbandonedDeleter(srv); !ok || d != AbandonedPlacementDeleter(srv) {
+		t.Fatalf("a server = %v, %v; want itself", d, ok)
+	}
+	if _, ok := AbandonedDeleter(NewNoop("n-1", "", "")); ok {
+		t.Fatal("a client with no cluster has a deleter")
+	}
+	flat := &Agent{nodeID: "gw-1", cfg: config.Config{EnableCluster: true, NodeRole: config.NodeRoleIngress}}
+	if _, ok := AbandonedDeleter(flat); ok {
+		t.Fatal("a flat cluster's gateway has a deleter")
+	}
+	if err := flat.DeleteAbandonedPlacementViaCell(ctx, Placement{SandboxID: "sb", IncarnationID: "inc"}); !errors.Is(err, ErrPeerProposalRefused) {
+		t.Fatalf("a flat gateway's delete = %v, want ErrPeerProposalRefused", err)
+	}
+	remote := &Agent{nodeID: "gw-1", cfg: config.Config{EnableCluster: true, NodeRole: config.NodeRoleIngress, ClusterOrchestratorRemote: true}}
+	d, ok := AbandonedDeleter(remote)
+	if !ok {
+		t.Fatal("a gateway in remote mode has no deleter")
+	}
+	// It runs the server's rounds: a placement that names no lifetime is
+	// refused before anything is sent.
+	if err := d.DeleteAbandonedPlacement(ctx, Placement{SandboxID: "sb"}); !errors.Is(err, ErrIncarnationConflict) {
+		t.Fatalf("no lifetime = %v, want ErrIncarnationConflict", err)
+	}
+	// Round 4 R4-1: a node whose certificate says worker has none, a
+	// gateway that also runs sandboxes included (joinRoleForNodeRole).
+	for _, role := range []string{config.NodeRoleWorker, "ingress,worker"} {
+		w := &Agent{nodeID: "w-1", cfg: config.Config{EnableCluster: true, NodeRole: role, ClusterOrchestratorRemote: true}}
+		if _, ok := AbandonedDeleter(w); ok {
+			t.Fatalf("a remote %q node has a deleter", role)
+		}
+		if err := w.DeleteAbandonedPlacementViaCell(ctx, Placement{SandboxID: "sb", IncarnationID: "inc"}); !errors.Is(err, ErrPeerProposalRefused) {
+			t.Fatalf("a remote %q node's delete = %v, want ErrPeerProposalRefused", role, err)
+		}
+	}
+}
+
+// refusingCellClient is a remote gateway's view of a cell whose leader
+// refuses its delete (abandonedDeleteBound): deleteErr is the answer, and
+// reads are the placements it reads back, one per round.
+type refusingCellClient struct {
+	*Noop
+	deleteErr error
+	reads     []map[string]Placement
+	readErr   error
+	deletes   int
+}
+
+func (c *refusingCellClient) IsNodeDenied(id string) bool { return id == "wkr-deleted" }
+
+func (c *refusingCellClient) DeletePlacementExact(context.Context, string, string, string) error {
+	c.deletes++
+	return c.deleteErr
+}
+
+func (c *refusingCellClient) AuthoritativePlacementsByIDs(context.Context, []string) (map[string]Placement, error) {
+	if c.readErr != nil {
+		return nil, c.readErr
+	}
+	r := c.reads[0]
+	if len(c.reads) > 1 {
+		c.reads = c.reads[1:]
+	}
+	return r, nil
+}
+
+// Round 4 R4-2: the cell's leader refuses a gateway's delete of a
+// placement it does not hold, or not under that fence, where a server's
+// own delete is a no-op. The gateway reads the refusal back: gone or
+// another lifetime is the delete done (a retry after one that landed);
+// the same placement keeps the refusal; an owner value that moved is one
+// more round.
+func TestDeleteAbandonedPlacementReadsARefusal(t *testing.T) {
+	refused := fmt.Errorf("%w: refused", ErrPeerProposalRefused)
+	linkDown := errors.New("link down")
+	noLeader := errors.New("no leader")
+	onDeleted := Placement{SandboxID: "sb", IncarnationID: "inc", OwnerNodeID: "wkr-deleted"}
+	orphaned := Placement{SandboxID: "sb", IncarnationID: "inc", OwnerState: PlacementOwnerStateOrphaned, OrphanedOwnerNodeID: "wkr-deleted"}
+	for _, tc := range []struct {
+		name      string
+		deleteErr error
+		reads     []map[string]Placement
+		readErr   error
+		want      error
+		deletes   int
+	}{
+		{"refused, then gone: a retry of a delete that landed", refused, []map[string]Placement{{}}, nil, nil, 1},
+		{"refused, then another lifetime", refused, []map[string]Placement{{"sb": {SandboxID: "sb", IncarnationID: "inc-2", OwnerNodeID: "wkr-live"}}}, nil, nil, 1},
+		{"refused, and the same placement", refused, []map[string]Placement{{"sb": onDeleted}}, nil, ErrPeerProposalRefused, 1},
+		{"refused, and the read fails", refused, nil, errors.New("no leader"), ErrPeerProposalRefused, 1},
+		{"refused, the owner moved, then refused again", refused, []map[string]Placement{{"sb": orphaned}, {"sb": orphaned}}, nil, ErrPeerProposalRefused, 2},
+		{"another error is not read back", linkDown, nil, errors.New("not read"), linkDown, 1},
+		// Not refused: the read decides, as on a server.
+		{"sent, and the read fails", nil, nil, noLeader, noLeader, 1},
+		{"sent, and the owner value keeps moving", nil, []map[string]Placement{{"sb": orphaned}}, nil, ErrPlacementNotAbandoned, abandonedDeleteAttempts},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &refusingCellClient{Noop: NewNoop("gw-1", "", ""), deleteErr: tc.deleteErr, reads: tc.reads, readErr: tc.readErr}
+			err := deleteAbandonedPlacement(context.Background(), c, onDeleted)
+			if (tc.want == nil && err != nil) || (tc.want != nil && !errors.Is(err, tc.want)) {
+				t.Fatalf("= %v, want %v", err, tc.want)
+			}
+			if c.deletes != tc.deletes {
+				t.Fatalf("deletes sent = %d, want %d", c.deletes, tc.deletes)
+			}
+		})
+	}
+}
+
 func TestPlacementAbandonedNeedsADenySet(t *testing.T) {
 	// Noop has no deny set: single-node mode never sees an abandoned
 	// placement, and never asks a server to delete one.

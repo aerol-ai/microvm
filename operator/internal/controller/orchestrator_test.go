@@ -870,6 +870,35 @@ func TestOrchestratorPodSettings(t *testing.T) {
 	if m := mounts(vw, vw.Spec.Containers, AgentContainer); m != nil {
 		t.Fatal("a vault worker's sandboxd container mounts the token")
 	}
+	// Route-wall review round 2 P3: a remote cell's gateway and worker take
+	// the admin token on a loopback listener of their own, never the API
+	// port (a mesh sidecar delivers outside callers there from loopback);
+	// a local cell's pod is as it was.
+	for name, p := range map[string]*corev1.Pod{"gateway": gw, "worker": wk} {
+		socket := publicAPISocketDir + "/api/api.sock"
+		if !has(p, "SB_PAT_SCOPE", "host") || !has(p, "SB_PAT_LOCAL_LISTEN", RemotePATLocalListen) ||
+			!has(p, "SB_PUBLIC_API_SOCKET", socket) || !has(p, "SB_PUBLIC_API_SOCKET_GROUP", "65532") {
+			t.Fatalf("remote %s PAT env = %+v", name, p.Spec.Containers[containerIndex(p.Spec.Containers, AgentContainer)].Env)
+		}
+		if v := volumeNamed(p.Spec.Volumes, PublicAPIVolume); v == nil || v.EmptyDir == nil {
+			t.Fatalf("remote %s public socket volume = %+v", name, v)
+		}
+		mounted := false
+		for _, m := range p.Spec.Containers[containerIndex(p.Spec.Containers, AgentContainer)].VolumeMounts {
+			mounted = mounted || (m.Name == PublicAPIVolume && m.MountPath == publicAPISocketDir)
+		}
+		if !mounted {
+			t.Fatalf("remote %s: the public socket's folder is not mounted", name)
+		}
+	}
+	for _, key := range []string{"SB_PAT_SCOPE", "SB_PAT_LOCAL_LISTEN", "SB_PUBLIC_API_SOCKET"} {
+		if _, ok := env(local, AgentContainer, key); ok {
+			t.Fatalf("a local cell's gateway got %s", key)
+		}
+	}
+	if volumeNamed(local.Spec.Volumes, PublicAPIVolume) != nil {
+		t.Fatal("a local cell's gateway got the public socket volume")
+	}
 }
 
 // A lab remote cell's plain data ring is made once, kept, and copied to
@@ -1013,6 +1042,23 @@ func TestReadDataRing(t *testing.T) {
 				t.Fatalf("err = %v, want a refusal with %q", err, tc.want)
 			}
 		})
+	}
+}
+
+// A template with a listener of its own (enterprise mode) keeps it, and one
+// that names its own public socket keeps that; neither gets a second volume.
+func TestRemotePATListenerKeepsTheTemplates(t *testing.T) {
+	spec := func(env ...corev1.EnvVar) *corev1.PodSpec {
+		return &corev1.PodSpec{Containers: []corev1.Container{{Name: AgentContainer, Env: env}}}
+	}
+	enterprise := spec(corev1.EnvVar{Name: "SB_PAT_SCOPE", Value: "host"}, corev1.EnvVar{Name: "SB_PAT_LOCAL_LISTEN", Value: "127.0.0.1:21300"})
+	if got := remotePATListener(enterprise); got != nil || len(enterprise.Volumes) != 0 {
+		t.Fatalf("enterprise template: env %+v, volumes %+v", got, enterprise.Volumes)
+	}
+	own := spec(corev1.EnvVar{Name: "SB_PUBLIC_API_SOCKET", Value: "/srv/edge/api.sock"})
+	got := remotePATListener(own)
+	if len(got) != 2 || got[0].Name != "SB_PAT_SCOPE" || got[1].Value != RemotePATLocalListen || len(own.Volumes) != 0 {
+		t.Fatalf("own socket: env %+v, volumes %+v", got, own.Volumes)
 	}
 }
 

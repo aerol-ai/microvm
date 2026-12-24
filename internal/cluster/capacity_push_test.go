@@ -575,6 +575,101 @@ func TestCapacityPusherRound(t *testing.T) {
 	}
 }
 
+// A node pushes at once when its view names a new leader, not a round
+// later: the new leader may hold no lease for it yet (route-wall review
+// P3). The same leader, or none, starts no extra round.
+func TestCapacityPusherPushesOnANewLeader(t *testing.T) {
+	defer func(d time.Duration) { capacityPushLeaderCheck = d }(capacityPushLeaderCheck)
+	capacityPushLeaderCheck = 5 * time.Millisecond
+	var (
+		leader atomic.Value
+		rounds atomic.Int32
+	)
+	leader.Store("orch-1")
+	p := &capacityPusher{
+		servers: func() []Member { return []Member{{NodeID: "orch-1"}, {NodeID: "orch-2"}} },
+		leader:  func() string { return leader.Load().(string) },
+		send: func(_ context.Context, s Member, _ CapacityPush) (CapacityPushMark, error) {
+			if s.NodeID == "orch-1" {
+				rounds.Add(1)
+			}
+			return CapacityPushMark{}, nil
+		},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	p.source.Store(new(func() capacity.Snapshot))
+	*p.source.Load() = func() capacity.Snapshot { return pushTestSnap(4) }
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { p.run(ctx, time.Hour); close(done) }()
+	defer func() { cancel(); <-done }()
+	waitRounds := func(want int32) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for rounds.Load() < want && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if got := rounds.Load(); got != want {
+			t.Fatalf("%d rounds, want %d", got, want)
+		}
+	}
+	waitRounds(1)
+	// Many leader checks pass with the same leader, then with none.
+	time.Sleep(20 * capacityPushLeaderCheck)
+	leader.Store("")
+	time.Sleep(20 * capacityPushLeaderCheck)
+	waitRounds(1)
+	leader.Store("orch-2")
+	waitRounds(2)
+	time.Sleep(20 * capacityPushLeaderCheck)
+	waitRounds(2)
+
+	// A pusher that reads no leader runs on the interval alone.
+	if (&capacityPusher{}).currentLeader() != "" {
+		t.Fatal("no leader func, but a leader")
+	}
+}
+
+// Route-wall review round 2 P3: the view is the cell's, and a cell whose
+// LeaderID flaps on every leader check gets one early round per interval,
+// not one per check.
+func TestCapacityPusherFlappingLeaderPushesOnceAnInterval(t *testing.T) {
+	defer func(d time.Duration) { capacityPushLeaderCheck = d }(capacityPushLeaderCheck)
+	capacityPushLeaderCheck = time.Millisecond
+	var (
+		reads  atomic.Int64
+		rounds atomic.Int32
+	)
+	p := &capacityPusher{
+		servers: func() []Member { return []Member{{NodeID: "orch-1"}} },
+		// A different leader at every read.
+		leader: func() string { return fmt.Sprintf("orch-%d", reads.Add(1)) },
+		send: func(context.Context, Member, CapacityPush) (CapacityPushMark, error) {
+			rounds.Add(1)
+			return CapacityPushMark{}, nil
+		},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	p.source.Store(new(func() capacity.Snapshot))
+	*p.source.Load() = func() capacity.Snapshot { return pushTestSnap(4) }
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { p.run(ctx, time.Hour); close(done) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for reads.Load() < 200 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	<-done
+	if n := reads.Load(); n < 200 {
+		t.Fatalf("only %d leader checks ran", n)
+	}
+	// The first round, and one early round for the first change.
+	if got := rounds.Load(); got != 2 {
+		t.Fatalf("%d rounds over %d leader changes in one interval, want 2", got, reads.Load())
+	}
+}
+
 // SetCapacityPushSource is a no-op on a node that pushes nothing.
 func TestSetCapacityPushSourceNoPusher(t *testing.T) {
 	var nilAgent *Agent

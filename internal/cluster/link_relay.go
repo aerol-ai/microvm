@@ -108,18 +108,9 @@ func (p *linkRelayPolicy) target(nodeID string) (string, error) {
 	if nodeID == p.selfID {
 		return p.selfAddr, nil
 	}
-	m, ok := p.lookup(nodeID)
-	if !ok {
-		return "", &linkRelayError{linkRelayUnknown, fmt.Errorf("node %s is not in this gateway's data plane", nodeID)}
-	}
-	if strings.TrimSpace(m.Role) != config.NodeRoleWorker {
-		return "", &linkRelayError{linkRelayRole, fmt.Errorf("node %s has role %q; a relay reaches only workers", nodeID, m.Role)}
-	}
-	if !m.Alive {
-		return "", &linkRelayError{linkRelayDead, fmt.Errorf("worker %s is not alive", nodeID)}
-	}
-	if validatePeerInternalURL(m.InternalURL) != nil {
-		return "", &linkRelayError{linkRelayAddress, fmt.Errorf("worker %s has no usable internal address", nodeID)}
+	m, err := dataPlaneWorker(p.lookup, nodeID)
+	if err != nil {
+		return "", err
 	}
 	u, _ := url.Parse(strings.TrimSpace(m.InternalURL))
 	port := u.Port()
@@ -130,6 +121,31 @@ func (p *linkRelayPolicy) target(nodeID string) (string, error) {
 		return "", &linkRelayError{linkRelayPort, fmt.Errorf("worker %s listens on port %s; a relay reaches only port %s", nodeID, port, p.port)}
 	}
 	return net.JoinHostPort(u.Hostname(), port), nil
+}
+
+// dataPlaneWorker is nodeID's entry in this node's own data-plane gossip
+// (lookup), if it is a worker seen alive at a usable internal address that
+// is not a link address. It is the one rule a relay and a remote-mode
+// node's own calls (remote_forward.go) keep: the orchestrator may name a
+// node, never where the bytes go. Any other node is refused, with the
+// reason counted by the caller.
+func dataPlaneWorker(lookup func(string) (Member, bool), nodeID string) (Member, error) {
+	m, ok := lookup(nodeID)
+	if !ok || nodeID == "" {
+		return Member{}, &linkRelayError{linkRelayUnknown, fmt.Errorf("node %s is not in this node's data plane", nodeID)}
+	}
+	if strings.TrimSpace(m.Role) != config.NodeRoleWorker {
+		return Member{}, &linkRelayError{linkRelayRole, fmt.Errorf("node %s has role %q; only a worker is reached", nodeID, m.Role)}
+	}
+	if !m.Alive {
+		return Member{}, &linkRelayError{linkRelayDead, fmt.Errorf("worker %s is not alive", nodeID)}
+	}
+	// A link address in this network's own gossip is a misconfigured
+	// worker: dialing it would go back over the link, to the cell.
+	if validatePeerInternalURL(m.InternalURL) != nil || isLinkInternalURL(strings.TrimSpace(m.InternalURL)) {
+		return Member{}, &linkRelayError{linkRelayAddress, fmt.Errorf("worker %s has no usable internal address", nodeID)}
+	}
+	return m, nil
 }
 
 // handler serves relay streams on the gateway.

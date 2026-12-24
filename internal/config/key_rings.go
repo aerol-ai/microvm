@@ -33,9 +33,11 @@ import (
 //
 // A control node never infers it may hold more: the link listener alone
 // makes it one, and it refuses to start with anything that would make it
-// a holder of the data plane's data (checkControlRing). The one way out is
-// SB_CLUSTER_INSECURE_SHARED_RING=true, for a lab, which keeps one shared
-// ring, logs a warning at start and shows on /health.
+// a holder of the data plane's data: sandbox routes (validateLinkConfig)
+// or a plain key past the key checks (checkControlRing). The one way out
+// of the second is SB_CLUSTER_INSECURE_SHARED_RING=true, for a lab, which
+// keeps one shared ring, logs a warning at start and shows on /health;
+// sandbox routes stay off even then.
 
 // KeyRing is the ring a node holds.
 type KeyRing int
@@ -86,35 +88,25 @@ func (c Config) SharedRingLab() bool {
 	return c.EnableCluster && c.ClusterLinkListenAddr != "" && c.ClusterInsecureSharedRing
 }
 
-// checkControlRing refuses a control node anything that would make it hold
-// the data plane's data:
+// checkControlRing refuses a control node SB_CLUSTER_INSECURE_CREDENTIALS.
+// That switch skips the cluster's key checks so a node runs on a plain key
+// handed in from outside its cell, which is how a lab gives nodes a plain
+// data ring. A control node's ring comes only from its own cell: init on
+// the first server writes it, a server join copies it. That plain key in
+// sandboxd.env is the control ring itself, so it is not refused.
 //
-//   - Sandbox routes. It holds no data ring, so it can seal no sandbox's
-//     data (its roles follow: SB_CLUSTER_SERVE_SANDBOX_ROUTES=false is for
-//     server-only nodes).
-//   - SB_CLUSTER_INSECURE_CREDENTIALS. That switch skips the cluster's
-//     key checks so a node runs on a plain key handed in from outside its
-//     cell, which is how a lab gives nodes a plain data ring. A control
-//     node's ring comes only from its own cell: init on the first server
-//     writes it, a server join copies it. That plain key in sandboxd.env
-//     is the control ring itself, so it is not refused.
-//
-// A data ring by its other name, SB_CLUSTER_ORCHESTRATOR=remote, is
-// already refused with a link listener: the listener needs the server role
-// and remote mode refuses it (validateLinkConfig). A wrapped file
-// cannot be told apart from a data ring by its bytes; the guard there is
-// that nothing sends the data ring to this side (no join answer carries
-// it, and the operator gives one only to a remote cell's nodes).
+// The rest is validateLinkConfig's, for every link listener and with no
+// opt-out, so it is said in one place only: sandbox routes off (a control
+// node holds no data ring to seal a sandbox's data with, and runs no
+// sandboxes) and the server role alone. A data ring by its other name,
+// SB_CLUSTER_ORCHESTRATOR=remote, is refused there too: the listener needs
+// the server role and remote mode refuses it. A wrapped file cannot be
+// told apart from a data ring by its bytes; the guard there is that
+// nothing sends the data ring to this side (no join answer carries it, and
+// the operator gives one only to a remote cell's nodes).
 func checkControlRing(cfg Config) error {
-	if cfg.KeyRing() != KeyRingControl {
-		return nil
-	}
-	const optOut = " (SB_CLUSTER_INSECURE_SHARED_RING=true keeps one shared ring, for a lab only)"
-	if !cfg.ClusterNoSandboxRoutes {
-		return errors.New("SB_CLUSTER_LINK_LISTEN makes this node an orchestrator node that holds only the control ring, so it can seal no sandbox's data: set SB_CLUSTER_SERVE_SANDBOX_ROUTES=false and give it only the server role" + optOut)
-	}
-	if cfg.ClusterInsecureCredentials {
-		return errors.New("SB_CLUSTER_LINK_LISTEN refuses SB_CLUSTER_INSECURE_CREDENTIALS=true: an orchestrator node's ring comes only from its own cell (init on the first server, a server join after), never from a plain key handed in past the key checks, which could be the data plane's" + optOut)
+	if cfg.KeyRing() == KeyRingControl && cfg.ClusterInsecureCredentials {
+		return errors.New("SB_CLUSTER_LINK_LISTEN refuses SB_CLUSTER_INSECURE_CREDENTIALS=true: an orchestrator node's ring comes only from its own cell (init on the first server, a server join after), never from a plain key handed in past the key checks, which could be the data plane's (SB_CLUSTER_INSECURE_SHARED_RING=true keeps one shared ring, for a lab only)")
 	}
 	return nil
 }

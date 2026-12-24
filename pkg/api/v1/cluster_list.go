@@ -268,7 +268,7 @@ func clusterRuntimePeers(c cluster.Client, runtimeName string, index clusterArti
 		return nil
 	}
 	out := make([]cluster.Member, 0)
-	for _, m := range c.Members() {
+	for _, m := range clusterSweepMembers(c) {
 		if !clusterRuntimeMemberEligible(c, m, runtimeName) || !m.Alive || strings.TrimSpace(m.InternalURL) == "" {
 			continue
 		}
@@ -299,7 +299,7 @@ func clusterRuntimeUnavailablePeerCount(c cluster.Client, runtimeName string, in
 		return 0
 	}
 	count := 0
-	for _, m := range c.Members() {
+	for _, m := range clusterSweepMembers(c) {
 		if !clusterRuntimeMemberEligible(c, m, runtimeName) {
 			continue
 		}
@@ -498,8 +498,12 @@ func clusterListSweep[T any](r *http.Request, c cluster.Client, runtimeName, for
 
 // forwardListToLeader sends an ingress list to the Raft leader, marking it
 // with routedHeader so the leader aggregates instead of forwarding again.
-// Returns false when self is the leader (aggregate here).
+// Returns false when self is the leader, or in remote mode, where the
+// leader is the cell's (cluster_remote.go): aggregate here.
 func (h *handlers) forwardListToLeader(w http.ResponseWriter, r *http.Request, c cluster.Client, routedHeader string) bool {
+	if clusterRemoteMode(c) {
+		return false
+	}
 	return h.forwardTemplateToLeader(w, r, c, routedHeader)
 }
 

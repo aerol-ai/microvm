@@ -75,6 +75,14 @@ const (
 	orchestratorDir = "/etc/aerolvm/orchestrator"
 	// OrchestratorFileKey is the ConfigMap key and the file's name.
 	OrchestratorFileKey = "orchestrator.json"
+	// RemotePATLocalListen is the admin token's own loopback listener on a
+	// remote cell's nodes, and PublicAPIVolume and publicAPISocketDir the
+	// folder of the public socket that SB_PAT_SCOPE=host, which it needs,
+	// opens. All three as the chart's enterprise mode has them
+	// (charts/aerolvm/templates/_helpers.tpl), so the two never disagree.
+	RemotePATLocalListen = "127.0.0.1:21219"
+	PublicAPIVolume      = "public-api"
+	publicAPISocketDir   = "/run/sandboxd-public"
 	// GossipKeyKey is the key of the data plane's gossip key Secret.
 	GossipKeyKey = "key"
 	// EnrollmentTokenKey and CABundleKey are the keys of the Secrets
@@ -550,6 +558,7 @@ func addOrchestrator(spec *corev1.PodSpec, in StampInput) {
 			spec.Containers[i].VolumeMounts = append(spec.Containers[i].VolumeMounts,
 				corev1.VolumeMount{Name: OrchestratorVolume, MountPath: orchestratorDir, ReadOnly: true})
 		}
+		env = append(env, remotePATListener(spec)...)
 		setEnv(spec, AgentContainer, append(env, addDataRing(spec, c)...))
 	}
 }
@@ -607,6 +616,37 @@ func addDataRing(spec *corev1.PodSpec, c *v1.AerolCluster) []corev1.EnvVar {
 		DefaultMode: ptr(readMode(spec, setupSecurity(agent.SecurityContext), 0o400)),
 	}}})
 	return env
+}
+
+// remotePATListener gives a remote cell's node the admin token's own
+// loopback listener (SB_PAT_LOCAL_LISTEN). In remote mode a node takes the
+// admin token only from a tool on the node (pkg/api remoteAccess), and on
+// the API port a loopback caller is not always one: a mesh sidecar
+// delivers outside callers there from loopback, so the cell's token would
+// pass. With the listener the API port takes it from no one. A template
+// that already has one (enterprise mode) is left as it is. The listener
+// needs SB_PAT_SCOPE=host, which opens the public socket: unless the
+// template names its own, the pod gets the chart's, its folder on a volume
+// of its own (the root filesystem is read-only) and a numeric group (the
+// image names none).
+func remotePATListener(spec *corev1.PodSpec) []corev1.EnvVar {
+	if strings.TrimSpace(agentEnvValue(spec, "SB_PAT_LOCAL_LISTEN")) != "" {
+		return nil
+	}
+	env := []corev1.EnvVar{
+		{Name: "SB_PAT_SCOPE", Value: "host"},
+		{Name: "SB_PAT_LOCAL_LISTEN", Value: RemotePATLocalListen},
+	}
+	if strings.TrimSpace(agentEnvValue(spec, "SB_PUBLIC_API_SOCKET")) != "" {
+		return env
+	}
+	spec.Volumes = append(spec.Volumes, corev1.Volume{Name: PublicAPIVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
+	i := containerIndex(spec.Containers, AgentContainer)
+	spec.Containers[i].VolumeMounts = append(spec.Containers[i].VolumeMounts,
+		corev1.VolumeMount{Name: PublicAPIVolume, MountPath: publicAPISocketDir})
+	return append(env,
+		corev1.EnvVar{Name: "SB_PUBLIC_API_SOCKET", Value: publicAPISocketDir + "/api/api.sock"},
+		corev1.EnvVar{Name: "SB_PUBLIC_API_SOCKET_GROUP", Value: "65532"})
 }
 
 // warnRemoteVersion says once, where kubectl describe shows it, that a

@@ -142,17 +142,23 @@ func startJoinServerMode(addr string, ct *ClusterTLS, svc joinService, audit fun
 	return s, nil
 }
 
-// handler is the whole surface: three paths, everything else 404.
+// handler is the whole surface: four paths, everything else 404.
 func (s *joinServer) handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET "+JoinClusterInfoPath, s.limited(s.clusterInfo))
-	mux.HandleFunc("POST "+JoinPath, s.limited(s.join))
-	mux.HandleFunc("POST "+JoinPreflightPath, s.limited(s.preflight))
-	mux.HandleFunc("POST "+JoinByCertPath, s.limited(s.joinByCert))
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		writeJoinJSON(w, http.StatusNotFound, joinErrorBody{Reason: "not_found", Error: "not found: the join port serves only " + JoinClusterInfoPath + ", " + JoinPath + ", " + JoinPreflightPath + " and " + JoinByCertPath})
-	})
+	s.registerRoutes(mux)
 	return mux
+}
+
+// registerRoutes mounts the join paths on mux; the route-table test lists
+// them through here (route_wall.go).
+func (s *joinServer) registerRoutes(mux routeMux) {
+	mux.Handle("GET "+JoinClusterInfoPath, s.limited(s.clusterInfo))
+	mux.Handle("POST "+JoinPath, s.limited(s.join))
+	mux.Handle("POST "+JoinPreflightPath, s.limited(s.preflight))
+	mux.Handle("POST "+JoinByCertPath, s.limited(s.joinByCert))
+	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJoinJSON(w, http.StatusNotFound, joinErrorBody{Reason: "not_found", Error: "not found: the join port serves only " + JoinClusterInfoPath + ", " + JoinPath + ", " + JoinPreflightPath + " and " + JoinByCertPath})
+	}))
 }
 
 func (s *joinServer) Addr() string { return s.listener.Addr().String() }

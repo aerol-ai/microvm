@@ -1,0 +1,451 @@
+// Package routetable is the one route table of the managed sandbox plane
+// (plans/managed-sandbox-plane.md Phase 4 d, "One route table", ER8, D28):
+// one row for every route an admin or a cluster peer can reach, saying who
+// may call it, whether it writes an action-log event, and whether it is a
+// sandbox data route.
+//
+// Three checks read it, so there is one list to keep, not three:
+//
+//	check                  plan             built  column
+//	the data-route wall    Phase 4 d        yes    Callers: Orchestrator
+//	the action-log check   Phase 4 g        no     ActionLog
+//	the fleet-ticket check Phase 5 item 6   no     Callers: FleetTicket
+//
+// The wall. In remote mode (SB_CLUSTER_ORCHESTRATOR=remote) a gateway or
+// worker sits in the customer's network and the orchestrator cell sits at
+// Aerol. Orchestrator nodes are cluster servers, and a server is the
+// operator's equal on every node it can reach (G10), so without a wall
+// Aerol could run exec on a customer's sandbox with its own certificate,
+// or with any token it sends. So in remote mode a node serves a call from
+// an orchestrator node only on a route whose row names Orchestrator: the
+// routes behind 5.3's cell-to-node rows. It is an allow-list because a
+// new route must be refused until someone decides otherwise. pkg/api
+// (route_gate.go) applies it on the API handler, and internal/cluster
+// (route_wall.go) on the internal listener's own routes.
+//
+// The route test (pkg/api route_table_test.go) walks every mux below and
+// fails on a route with no row, and on a row with no route. It also holds
+// the rules the columns must keep, so a new route has to pick a side.
+//
+// What the table does not list, and why it need not:
+//
+//   - The ingress proxy (pkg/api/ingressproxy): a loopback listener that
+//     is Caddy's upstream for preview traffic. It carries no admin or peer
+//     route and no peer certificate reaches it.
+//   - Local sockets: liveness (pkg/daemon/liveness.go), the audit ingest
+//     (internal/service/audit_ingest.go, loopback, a per-sandbox capability),
+//     the isolate bundle socket (pkg/isolate/host.go). Only this host
+//     reaches them.
+//   - The link's streams (internal/cluster/link*.go): "call" and "sync" go
+//     from a node to the cell; "relay" lets the cell reach a node's internal
+//     listener (ER11: only live workers' internal port, or the gateway's
+//     own), where the Internal and API rows apply. The link adds no route.
+package routetable
+
+import "sort"
+
+// Listener is one HTTP surface that serves rows.
+type Listener string
+
+const (
+	// API is pkg/api's handler: the public API listener, and every call
+	// the internal listener's catch-all hands on (internal_server.go).
+	API Listener = "api"
+	// Internal is the cluster's internal mTLS listener's own routes.
+	Internal Listener = "internal"
+	// Join is the join listener, on servers only (join_server.go): TLS,
+	// no client certificate, a join token or a signed certificate in the
+	// body.
+	Join Listener = "join"
+)
+
+// Caller is a set of the kinds of caller a route serves.
+type Caller uint8
+
+const (
+	// Anyone is a public route: no credential, or one the handler checks
+	// itself (an envd token, a join token).
+	Anyone Caller = 1 << iota
+	// Customer is the customer's own callers holding the route's
+	// permission: people, API tokens, sandbox tokens. On an admin route
+	// this is the plan's "customer admin".
+	Customer
+	// FleetTicket is Aerol's fleet manager with a five-minute ticket for
+	// one cell and one action (Phase 5 item 6). Not checked yet: the rows
+	// say which admin routes the ticket check will take one on.
+	FleetTicket
+	// Peer is a cluster node calling as itself over mTLS: node to node in
+	// a flat cluster, and the customer's gateways and workers to each
+	// other or to the cell in remote mode.
+	Peer
+	// Orchestrator is an orchestrator node calling a remote-mode node:
+	// the 4 d allow-list.
+	Orchestrator
+)
+
+// Row is one route's entry.
+type Row struct {
+	Callers Caller
+	// ActionLog: on a remote-mode cell the call writes one event to the
+	// log the customer reads (Phase 4 g). Every admin write does.
+	ActionLog bool
+	// SandboxData: the call carries a sandbox's own data, or a way in to
+	// it: exec, file, session and code-interpreter bytes, env values and
+	// sealed secrets, the create body (env in plain text), snapshot and
+	// WASM checkpoint bytes, uploaded code, audit events, and the tokens
+	// that open any of these. 5.3 keeps all of it off the link.
+	SandboxData bool
+	// Why says, for an Orchestrator row, which 5.3 cell-to-node row the
+	// route serves.
+	Why string
+}
+
+// Allows reports whether c may call the route.
+func (r Row) Allows(c Caller) bool { return r.Callers&c != 0 }
+
+// Lookup returns pattern's row on l. A pattern with no row is not allowed
+// to anyone the wall checks: callers treat !ok as a refusal.
+func Lookup(l Listener, pattern string) (Row, bool) {
+	row, ok := tables[l][pattern]
+	return row, ok
+}
+
+// Patterns lists l's rows, sorted, for the route test.
+func Patterns(l Listener) []string {
+	out := make([]string, 0, len(tables[l]))
+	for p := range tables[l] {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Listeners lists every listener with rows.
+func Listeners() []Listener { return []Listener{API, Internal, Join} }
+
+// The kinds of row the tables use. Admin writes carry ActionLog; reads do
+// not (4 g covers actions, not lookups).
+var (
+	public     = Row{Callers: Anyone}
+	publicData = Row{Callers: Anyone, SandboxData: true}
+	call       = Row{Callers: Customer}
+	data       = Row{Callers: Customer, SandboxData: true}
+	admin      = Row{Callers: Customer, ActionLog: true}
+	adminData  = Row{Callers: Customer, ActionLog: true, SandboxData: true}
+	fleet      = Row{Callers: Customer | FleetTicket, ActionLog: true}
+	peer       = Row{Callers: Peer}
+	peerData   = Row{Callers: Peer, SandboxData: true}
+	joinLog    = Row{Callers: Anyone, ActionLog: true}
+)
+
+// command is a cell-to-node command (5.3): the leader calls it on a node,
+// so in remote mode the orchestrator does.
+func command(why string) Row { return Row{Callers: Peer | Orchestrator, Why: why} }
+
+var tables = map[Listener]map[string]Row{
+	API:      apiRows,
+	Internal: internalRows,
+	Join:     joinRows,
+}
+
+// internalRows are internal_server.go's own routes.
+var internalRows = map[string]Row{
+	"POST /internal/apply":     peer, // a Raft apply a node forwards to the leader
+	"GET /internal/read-index": peer, // a restarted follower asks the leader
+	"POST /internal/capacity":  peer, // a node behind the link pushes its capacity to the cell
+	"/": {
+		Callers: Peer | Orchestrator,
+		Why:     "hands every other call to the API handler, where the call's own API row decides",
+	},
+}
+
+// joinRows are join_server.go's routes. Servers only, so the wall never
+// meets them; 4 g logs node admissions.
+var joinRows = map[string]Row{
+	"GET /v1/join/cluster-info":    public,
+	"POST /v1/join":                joinLog,
+	"POST /v1/join/preflight":      public,
+	"POST /v1/join/by-certificate": joinLog,
+	"/":                            public, // 404 for every other path
+}
+
+// apiRows are pkg/api's routes: v1, the SDK facades, /mcp, the dashboard,
+// sign-in discovery and pprof.
+var apiRows = map[string]Row{
+	// Public by design (route_registry_test.go publicRoutes).
+	"GET /health":                                   public,
+	"GET /ready":                                    public,
+	"GET /ui":                                       public,
+	"GET /ui/":                                      public,
+	"GET /.well-known/aerolvm-auth":                 public,
+	"GET /.well-known/openid-configuration":         public,
+	"GET /.well-known/jwks.json":                    public,
+	"GET /.well-known/oauth-protected-resource":     public,
+	"GET /.well-known/oauth-protected-resource/mcp": public,
+	"/e2b/runtime":                                  publicData, // envd proxy: exec and files, guarded by the envd token
+	"/e2b/runtime/":                                 publicData,
+
+	// Who is calling, and the MCP surface (every tool runs in a sandbox).
+	"GET /v1/whoami": call,
+	"/mcp":           data,
+
+	// Sandbox data: exec, files, sessions, the toolbox.
+	"/v1/sandboxes/{id}/toolbox":                          data,
+	"/v1/sandboxes/{id}/toolbox/{path...}":                data,
+	"/v1/sandboxes/{id}/sessions":                         data,
+	"/v1/sandboxes/{id}/sessions/{path...}":               data,
+	"POST /v1/sandboxes/{id}/tokens":                      data, // mints an exec credential
+	"POST /v1/sandboxes/{id}/tokens/revoke":               data,
+	"GET /v1/sandboxes/{id}/audit":                        data, // the customer's audit events
+	"POST /v1/audit/verify":                               data, // reads the audit events to check them
+	"POST /v1/sandboxes":                                  data, // the create body holds env in plain text
+	"GET /v1/sandboxes":                                   data, // env with include_env
+	"GET /v1/sandboxes/{id}":                              data, // env with include_env
+	"POST /v1/images/build":                               data, // the build context
+	"POST /v1/wasm-modules":                               data, // the customer's code
+	"POST /v1/wasm-modules/push":                          data,
+	"POST /v1/js-bundles":                                 data,
+	"DELETE /v1/sandboxes/{id}":                           call,
+	"POST /v1/sandboxes/{id}/start":                       call,
+	"POST /v1/sandboxes/{id}/stop":                        call,
+	"POST /v1/sandboxes/{id}/resize":                      call,
+	"POST /v1/sandboxes/{id}/snapshot":                    call, // the bytes stay on the node
+	"PUT /v1/sandboxes/{id}/lifecycle":                    call,
+	"POST /v1/sandboxes/{id}/ports/{port}":                call,
+	"DELETE /v1/sandboxes/{id}/ports/{port}":              call,
+	"GET /v1/sandboxes/{id}/custom-domains":               call,
+	"POST /v1/sandboxes/{id}/custom-domains":              call,
+	"GET /v1/sandboxes/{id}/custom-domains/dns":           call,
+	"DELETE /v1/sandboxes/{id}/custom-domains/{hostname}": call,
+	"GET /v1/sandboxes/{id}/mounts":                       call,
+	"GET /v1/sandboxes/{id}/network/learned":              call,
+	"GET /v1/sandboxes/{id}/network/usage":                call,
+	"PATCH /v1/sandboxes/{id}/network/limits":             call,
+	"PUT /v1/sandboxes/{id}/network/policy":               call,
+	"POST /v1/network/policy/check":                       call,
+	"GET /v1/snapshots":                                   call,
+	"POST /v1/snapshots":                                  call,
+	"GET /v1/snapshots/{id}":                              call,
+	"DELETE /v1/snapshots/{id}":                           call,
+	"GET /v1/wasm-modules":                                call,
+	"GET /v1/wasm-modules/{id}":                           call,
+	"DELETE /v1/wasm-modules/{id}":                        call,
+	"GET /v1/js-bundles":                                  call,
+	"GET /v1/js-bundles/{id}":                             call,
+	"DELETE /v1/js-bundles/{id}":                          call,
+	"GET /v1/egress-profiles":                             call,
+	"GET /v1/egress-profiles/{name}":                      call,
+	"PUT /v1/egress-profiles/{name}":                      call,
+	"DELETE /v1/egress-profiles/{name}":                   call,
+	"GET /v1/runtimes":                                    call,
+	"GET /v1/capacity":                                    call,
+	"GET /v1/confidential":                                call,
+	"GET /v1/metrics":                                     call,
+
+	// Daytona facade.
+	"/daytona/toolbox/{id}":                                    data,
+	"/daytona/toolbox/{id}/{path...}":                          data,
+	"POST /daytona/sandbox":                                    data, // create: env in plain text
+	"GET /daytona/sandbox/{idOrName}":                          data, // env with include_env
+	"GET /daytona/sandbox":                                     call,
+	"GET /daytona/sandbox/paginated":                           call,
+	"DELETE /daytona/sandbox/{idOrName}":                       call,
+	"GET /daytona/sandbox/{idOrName}/ports/{port}/preview-url": call, // a URL; the token is empty
+	"GET /daytona/sandbox/{id}/toolbox-proxy-url":              call,
+	"POST /daytona/sandbox/{idOrName}/autoarchive/{interval}":  call,
+	"POST /daytona/sandbox/{idOrName}/autodelete/{interval}":   call,
+	"POST /daytona/sandbox/{idOrName}/autostop/{interval}":     call,
+	"POST /daytona/sandbox/{idOrName}/resize":                  call,
+	"POST /daytona/sandbox/{idOrName}/snapshot":                call,
+	"POST /daytona/sandbox/{idOrName}/start":                   call,
+	"POST /daytona/sandbox/{idOrName}/stop":                    call,
+	"PUT /daytona/sandbox/{idOrName}/labels":                   call,
+	"GET /daytona/snapshots":                                   call,
+	"POST /daytona/snapshots":                                  call,
+	"GET /daytona/snapshots/{id}":                              call,
+	"DELETE /daytona/snapshots/{id}":                           call,
+	"GET /daytona/volumes":                                     call,
+	"POST /daytona/volumes":                                    call,
+	"GET /daytona/volumes/by-name/{name}":                      call,
+	"GET /daytona/volumes/{volumeId}":                          call,
+	"DELETE /daytona/volumes/{volumeId}":                       call,
+
+	// E2B facade.
+	"POST /e2b/sandboxes":                 data, // create: env in plain text
+	"POST /e2b/v2/sandboxes":              data,
+	"POST /e2b/sandboxes/{id}/connect":    data, // hands out the envd token
+	"POST /e2b/v2/sandboxes/{id}/connect": data,
+	"GET /e2b/sandboxes":                  call,
+	"GET /e2b/v2/sandboxes":               call,
+	"GET /e2b/sandboxes/{id}":             call,
+	"DELETE /e2b/sandboxes/{id}":          call,
+	"POST /e2b/sandboxes/{id}/pause":      call,
+	"POST /e2b/sandboxes/{id}/snapshots":  call,
+	"POST /e2b/sandboxes/{id}/timeout":    call,
+	"PUT /e2b/sandboxes/{id}/network":     call,
+	"GET /e2b/snapshots":                  call,
+	"DELETE /e2b/templates/{id}":          call,
+
+	// Runloop facade: one pattern each, dispatched by hand (create, exec
+	// and files among them).
+	"/runloop/v1/devboxes":  data,
+	"/runloop/v1/devboxes/": data,
+
+	// Tokens and identity (customer admin; 4 g logs every change).
+	"GET /v1/tokens":                  call,
+	"POST /v1/tokens":                 admin,
+	"DELETE /v1/tokens/{id}":          admin,
+	"GET /v1/identity/roles":          call,
+	"PUT /v1/identity/roles/{tag}":    admin,
+	"DELETE /v1/identity/roles/{tag}": admin,
+	"POST /v1/identity/keys/rotate":   admin,
+
+	// Fleet admin: reads.
+	"GET /v1/cluster/leader":                        call,
+	"GET /v1/cluster/members":                       call,
+	"GET /v1/cluster/join-tokens":                   call,
+	"GET /v1/cluster/nodes/{id}":                    call,
+	"GET /v1/cluster/nodes/{id}/audit-export":       call,
+	"GET /v1/cluster/nodes/{id}/upgrade-prepare":    call,
+	"GET /v1/cluster/placements/{id}":               call,
+	"GET /v1/cluster/sandbox-index":                 call,
+	"GET /v1/cluster/sandboxes/{id}/secret-holders": call,
+	"GET /v1/cluster/storage-retirements":           call,
+	"GET /v1/cluster/ingress-route/{id}":            call,
+	"GET /v1/cluster/upgrade":                       call,
+	"GET /v1/cluster/upgrade/signing":               call,
+	"HEAD /v1/cluster/upgrade/files/{sha256}":       call,
+	"GET /v1/node/upgrade":                          call,
+	"GET /v1/node/upgrade-prepare":                  call,
+	"HEAD /v1/node/upgrade/files/{sha256}":          call,
+	"GET /v1/ingress/dns":                           call,
+	"GET /v1/teams/{team}/quota":                    call,
+	"GET /v1/templates":                             call,
+	"GET /v1/templates/{id}":                        call,
+	"GET /v1/warm-pools":                            call,
+	"GET /v1/warm-pools/{image...}":                 call,
+	"GET /debug/vars":                               call,
+	"GET /debug/pprof/":                             call,
+	"GET /debug/pprof/cmdline":                      call,
+	"GET /debug/pprof/profile":                      call,
+	"GET /debug/pprof/symbol":                       call,
+	"POST /debug/pprof/symbol":                      call, // a read sent as POST
+	"GET /debug/pprof/trace":                        call,
+
+	// Fleet admin: writes the fleet manager may make with a ticket
+	// (Phase 5 item 6: the version pin and rollout steps, drain, cordon,
+	// evacuate). Uncordon undoes a cordon, so it goes with it.
+	"POST /v1/cluster/upgrade":                    fleet,
+	"POST /v1/cluster/upgrade/stop":               fleet,
+	"POST /v1/cluster/upgrade/resume":             fleet,
+	"POST /v1/cluster/upgrade/finalize":           fleet,
+	"POST /v1/cluster/upgrade/rollback":           fleet,
+	"POST /v1/cluster/nodes/{id}/upgrade-prepare": fleet,
+	"POST /v1/cluster/nodes/{id}/drain":           fleet,
+	"POST /v1/cluster/nodes/{id}/cordon":          fleet,
+	"POST /v1/cluster/nodes/{id}/uncordon":        fleet,
+	"POST /v1/cluster/nodes/{id}/evacuate":        fleet,
+
+	// Fleet admin: writes that need the customer's admin. Placement
+	// deletes, node deletes, token admin and the deny list are on this
+	// side by Phase 5 item 6's rule.
+	"DELETE /v1/cluster/nodes/{id}":                   admin,
+	"POST /v1/cluster/nodes/{id}/gone":                admin,
+	"DELETE /v1/cluster/members/{id}":                 admin, // deny list
+	"DELETE /v1/cluster/orphans/{id}":                 admin, // placement delete
+	"POST /v1/cluster/orphans/{id}/reclaim-local":     admin,
+	"POST /v1/cluster/join-tokens":                    admin,
+	"DELETE /v1/cluster/join-tokens/{id}":             admin,
+	"POST /v1/cluster/adopt":                          admin, // node admissions
+	"POST /v1/cluster/leader/transfer":                admin,
+	"POST /v1/cluster/nodes/{id}/storage-retired":     admin,
+	"DELETE /v1/cluster/nodes/{id}/storage-retired":   admin,
+	"POST /v1/cluster/upgrade/signing/start":          admin,
+	"POST /v1/cluster/upgrade/signing/end-old-tokens": admin,
+	"PUT /v1/cluster/upgrade/files/{sha256}":          admin,
+	"POST /v1/cluster/wasm-migrate":                   adminData, // the checkpoint passes through the server
+	"POST /v1/node/upgrade":                           admin,
+	"POST /v1/node/upgrade-prepare":                   admin,
+	"PUT /v1/node/upgrade/files/{sha256}":             admin,
+	"PUT /v1/teams/{team}/quota":                      admin,
+	"DELETE /v1/teams/{team}/quota":                   admin,
+	"POST /v1/templates":                              admin,
+	"POST /v1/templates/{id}/rebuild":                 admin,
+	"DELETE /v1/templates/{id}":                       admin,
+	"PUT /v1/warm-pools/{image...}":                   admin,
+	"DELETE /v1/warm-pools/{image...}":                admin,
+	"POST /v1/admin/reconcile":                        admin,
+
+	// Cell-to-node commands (5.3): the only routes an orchestrator node
+	// may call on a remote-mode node. Each handler also checks that the
+	// caller is a server (and, for move, the leader).
+	//
+	// The two upgrade writes run what the leader names: today only the
+	// root helper's signature is checked, and sandboxd and release.json
+	// by the hashes the leader sends, so the cell could install a sandboxd
+	// of its own. Phase 0 item 1 (PR #1934, signed checksums) closes that;
+	// the wall's exit (4d) depends on it.
+	"POST /v1/cluster/nodes/{id}/upgrade":       command("rollout steps: the leader tells this node to upgrade; safe from the cell only with signed checksums (PR #1934)"),
+	"GET /v1/cluster/nodes/{id}/upgrade":        command("rollout steps: the leader reads this node's upgrade state"),
+	"POST /v1/cluster/nodes/{id}/move":          command("evacuate: the leader's move actions on this node; the sandbox bytes go worker to worker"),
+	"POST /v1/cluster/internal/upgrade-prepare": command("upgrade prepare: the leader asks this node to fetch the new version; checked by signed checksums only with PR #1934"),
+	"GET /v1/cluster/internal/upgrade-prepare":  command("upgrade prepare: the leader reads this node's prepare state"),
+	"GET /v1/cluster/internal/audit-export":     command("export status: how far this node's audit export has got, counts only"),
+
+	// Node-to-node and node-to-cell calls. Servers answer most; on a
+	// remote-mode node the cell never needs them.
+	"POST /v1/cluster/internal/apply":                     peer,
+	"GET /v1/cluster/internal/active-version":             peer,
+	"GET /v1/cluster/internal/audit-acl/{id}":             peer,
+	"GET /v1/cluster/internal/denied-nodes":               peer,
+	"GET /v1/cluster/internal/drain/{id}":                 peer,
+	"GET /v1/cluster/internal/drained-nodes":              peer,
+	"GET /v1/cluster/internal/node-storage-retirements":   peer,
+	"GET /v1/cluster/internal/placement-by-name/{name}":   peer,
+	"GET /v1/cluster/internal/placement/{id}":             peer,
+	"GET /v1/cluster/internal/placements":                 peer,
+	"GET /v1/cluster/internal/placements/changes":         peer,
+	"GET /v1/cluster/internal/signing-keys":               peer,
+	"GET /v1/cluster/internal/snapshot-index":             peer,
+	"GET /v1/cluster/internal/snapshot-node":              peer,
+	"GET /v1/cluster/internal/storage-obligations":        peer,
+	"GET /v1/cluster/internal/tokens":                     peer,
+	"GET /v1/cluster/internal/tokens/page":                peer,
+	"GET /v1/cluster/internal/upgrade/fence":              peer,
+	"GET /v1/cluster/internal/upgrade/files/{sha256}":     peer,
+	"GET /v1/cluster/internal/volume":                     peer,
+	"POST /v1/cluster/internal/artifact-catalog":          peer,
+	"POST /v1/cluster/internal/artifact-catalog/epoch":    peer,
+	"POST /v1/cluster/internal/ca-key":                    peer,
+	"POST /v1/cluster/internal/egress-profiles/read":      peer,
+	"POST /v1/cluster/internal/egress-profiles/write":     peer,
+	"POST /v1/cluster/internal/identity/read":             peer,
+	"POST /v1/cluster/internal/identity/write":            peer,
+	"POST /v1/cluster/internal/join/write":                peer,
+	"POST /v1/cluster/internal/placements-by-ids":         peer,
+	"POST /v1/cluster/internal/placements/owned-recovery": peer,
+	"POST /v1/cluster/internal/placements/page":           peer,
+	"POST /v1/cluster/internal/placements/query":          peer,
+	"POST /v1/cluster/internal/placements/reassign-stuck": peer,
+	"POST /v1/cluster/internal/placements/spec-summaries": peer,
+	"POST /v1/cluster/internal/renew-cert":                peer,
+	"POST /v1/cluster/internal/run-states":                peer,
+	"POST /v1/cluster/internal/select-placement":          peer,
+	"POST /v1/cluster/internal/team-quotas/read":          peer,
+	"POST /v1/cluster/internal/team-quotas/write":         peer,
+	"POST /v1/cluster/internal/tokens/write":              peer,
+	"POST /v1/cluster/internal/warm-pools/read":           peer,
+	"POST /v1/cluster/internal/warm-pools/write":          peer,
+	"POST /v1/cluster/internal/secrets":                   peerData, // sealed env
+	"HEAD /v1/cluster/internal/secrets/{sandboxID}":       peerData,
+	"DELETE /v1/cluster/internal/secrets/{sandboxID}":     peerData,
+	"GET /v1/cluster/internal/move/{id}/bundle":           peerData, // snapshot bytes, worker to worker
+	"GET /v1/cluster/internal/recovery/{ref}":             peerData, // a spec and its secret reference
+	"GET /v1/cluster/internal/sandboxes/{id}/audit":       peerData,
+	"GET /v1/cluster/internal/wasm-migrate/{id}/export":   peerData, // a WASM checkpoint
+	"PUT /v1/cluster/internal/wasm-migrate/{id}/import":   peerData,
+	"POST /v1/cluster/internal/sandbox-tokens/sign":       peerData, // signs exec credentials
+	"POST /v1/cluster/internal/identity/sign":             peerData, // a sandbox's cloud credentials
+	"POST /v1/cluster/internal/identity/release":          peerData,
+	"POST /v1/cluster/internal/identity/release-nonce":    peerData,
+}
