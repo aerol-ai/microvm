@@ -1497,11 +1497,21 @@ func (a *Agent) PlacementViewForShards(filter PlacementShardFilter) ([]Placement
 	return out, v
 }
 
-// maxPlacementPages bounds the page walk. At MaxPlacementPageLimit rows per
-// page this covers far more than the 100k-sandbox target; it exists so a
-// control plane that keeps emitting cursors cannot spin a reconcile tick
-// forever.
+// maxPlacementPages bounds the page walk. At agentPlacementPageLimit rows
+// per page it covers 1,024,000 rows, ten times the 100k-sandbox target; it
+// exists so a control plane that keeps emitting cursors cannot spin a
+// reconcile tick forever.
 const maxPlacementPages = 1024
+
+// agentPlacementPageLimit is the page size of the agent's walk. The server
+// builds each page under its FSM read lock, and Raft applies wait for that
+// lock: about 2.5 us a row (clone plus the byte-budget marshal), so the
+// server's 5000-row maximum held it about 12 ms a page (20 ms at worst) on
+// 100k wide rows, and 1000 rows about 2.6 ms. The server's work for the
+// whole walk is the same at any page size (about 250 ms at 100k); the
+// price is one round trip a page, 100 instead of 20 at 100k, and a full
+// walk runs only at a feed's start and after a resnapshot.
+const agentPlacementPageLimit = DefaultPlacementPageLimit
 
 // fetchPlacementPages walks the paged endpoint until the cursor is exhausted.
 // Every response stays inside the JSON size ceiling, which one unbounded read
@@ -1512,7 +1522,7 @@ const maxPlacementPages = 1024
 // the walk rather than looping.
 func (a *Agent) fetchPlacementPages(filter PlacementShardFilter) ([]Placement, error) {
 	var out []Placement
-	req := PlacementPageRequest{Limit: MaxPlacementPageLimit, ShardFilter: filter}
+	req := PlacementPageRequest{Limit: agentPlacementPageLimit, ShardFilter: filter}
 	for page := 0; page < maxPlacementPages; page++ {
 		ctx, cancel := context.WithTimeout(context.Background(), controlPlanePlacementRequestTimeout)
 		var resp PlacementPageResponse
