@@ -579,3 +579,32 @@ func TestReapSkipsOnlyBehindItsOwnTeardown(t *testing.T) {
 		})
 	}
 }
+
+// TestReapKeepsTheRowWhenItsRuntimeIsMissing: a gone Firecracker sandbox
+// still gets its runtime's destroy (its TAP, VMM slot and run dir). With no
+// Firecracker driver registered there is none to call, so the reap returns
+// the error and keeps the row for a later pass, and its destroy lock goes.
+func TestReapKeepsTheRowWhenItsRuntimeIsMissing(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _ := newSlotLifeHarness(t)
+	svc.SetFirecrackerRuntime(nil)
+	const id = "sb-row-life-vm"
+	if err := svc.store.Create(ctx, &models.Sandbox{ID: id, Name: id, Image: "alpine", Runtime: models.RuntimeFirecracker,
+		Status: models.SandboxStatusStarted, ContainerID: "vm", AuditIncarnationID: "inc-1"}); err != nil {
+		t.Fatal(err)
+	}
+	listed, err := svc.store.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = within(t, "reapGoneSandbox", func() error { return svc.reapGoneSandbox(ctx, listed) })
+	if !errors.Is(err, models.ErrRuntimeNotImplemented) {
+		t.Fatalf("reap = %v, want the missing driver's error", err)
+	}
+	if _, err := svc.store.Get(ctx, id); err != nil {
+		t.Fatalf("the row after the failed reap: %v, want it kept for a later pass", err)
+	}
+	if n := svc.destroyLocks.keys(); n != 0 {
+		t.Fatalf("destroy locks left behind: %d", n)
+	}
+}

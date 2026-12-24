@@ -80,8 +80,20 @@ func TestKeyedLocksTryLock(t *testing.T) {
 		}
 		unlock()
 	}
-	if _, ok := l.tryLock("a"); ok {
-		t.Fatal("a try took a held lock")
+	// A try never waits. One that blocked on the held lock fails here in
+	// seconds, not at the test binary's timeout.
+	tried := make(chan bool, 1)
+	go func() {
+		_, ok := l.tryLock("a")
+		tried <- ok
+	}()
+	select {
+	case ok := <-tried:
+		if ok {
+			t.Fatal("a try took a held lock")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a try of a held lock waited for it")
 	}
 	if n, k := l.refs("a"), l.keys(); n != 1 || k != 1 {
 		t.Fatalf("after failed tries: refs(a) = %d, keys = %d, want 1 and 1", n, k)
