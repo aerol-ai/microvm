@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
@@ -125,7 +126,36 @@ func (s *Service) RecordAPICall(ctx context.Context, call APICall) {
 	}
 	ev := s.apiEvent(ctx, call)
 	ev.Caller = AuditCallerFromContext(ctx)
+	ev.Reason = fleetTicketReason(ctx)
 	s.emitAPIEvent(ev, call.Durable && s.cfg.AuditAPIDurable)
+}
+
+// fleetTicketReason is a fleet ticket call's record reason: the ticket's
+// action and why, as Aerol's fleet manager signed them. The caller already
+// holds the ticket id (fleet_ticket:<id>) and the person (Name), and the
+// request the route and target, so the one record has the five things a
+// ticket call is audited by. Reason is an existing field, so every build
+// re-marshals the record byte for byte. Empty for any other caller.
+func fleetTicketReason(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	a, ok := controlplane.AccessFromContext(ctx)
+	if !ok || a.FleetTicket == nil {
+		return ""
+	}
+	// The ticket's format already refuses control characters; this keeps
+	// them out of the record whatever built the Access. No length cut: the
+	// format caps the reason at 1024 bytes, and the record keeps all of it.
+	noControl := func(s string) string {
+		return strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) {
+				return -1
+			}
+			return r
+		}, s)
+	}
+	return "fleet_ticket action=" + noControl(a.FleetTicket.Action) + ": " + noControl(a.FleetTicket.Reason)
 }
 
 // KindAPITokenPeerWrite is the record of one API token write a cluster

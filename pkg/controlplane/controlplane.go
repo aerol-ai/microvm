@@ -108,6 +108,11 @@ type Access struct {
 	// receiving node could not read it. Only a server's holds a role
 	// (NodeAccess). Empty for every other credential.
 	NodeRole string
+	// FleetTicket is the ticket of a fleet ticket caller
+	// (PrincipalFleetTicket). The API edge took it only on the one route
+	// and request it names, and Can grants it fleet.admin only. nil for
+	// every other credential.
+	FleetTicket *FleetTicketCall
 }
 
 type accessCtxKey struct{}

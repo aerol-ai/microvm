@@ -122,6 +122,35 @@ func TestRecordAPICall(t *testing.T) {
 	}
 }
 
+// A fleet ticket call's record carries the five things a ticket call is
+// audited by: the ticket id and the person in the caller, the route and
+// target in the request, and the action and why in Reason. Any other
+// caller's record has no reason, as before.
+func TestRecordAPICallFleetTicket(t *testing.T) {
+	s, sink := apiAuditService(t, config.Config{})
+	ticket := controlplane.FleetTicketAccess(controlplane.FleetTicketCall{
+		ID: "00112233445566778899aabbccddeeff", Action: "node.drain", Actor: "Ana Lima", Reason: "kernel patch\x1b[31m CHG-42",
+	}, time.Now().Add(time.Minute))
+	ctx := controlplane.ContextWithAccess(context.Background(), ticket)
+	s.RecordAPICall(ctx, APICall{Method: "POST", Route: "/v1/cluster/nodes/{id}/drain", Status: 200, Target: "w-1"})
+	s.RecordAPICall(tokenCtx(), APICall{Method: "POST", Route: "/v1/cluster/nodes/{id}/drain", Status: 200, Target: "w-1"})
+	s.RecordAPICall(nil, APICall{Method: "POST", Route: "/v1/x", Status: 200}) // the daemon's own call may carry no context
+	evs := sink.Events()
+	if len(evs) != 3 {
+		t.Fatalf("records = %d, want 3", len(evs))
+	}
+	ev := evs[0]
+	if ev.Caller == nil || ev.Caller.Kind != "fleet_ticket" || ev.Caller.ID != "fleet_ticket:00112233445566778899aabbccddeeff" || ev.Caller.Name != "Ana Lima" {
+		t.Fatalf("caller = %+v", ev.Caller)
+	}
+	if ev.Request.Route != "/v1/cluster/nodes/{id}/drain" || ev.Request.Target != "w-1" || ev.Reason != "fleet_ticket action=node.drain: kernel patch[31m CHG-42" {
+		t.Fatalf("record = %+v, reason %q", ev.Request, ev.Reason)
+	}
+	if evs[1].Reason != "" || evs[2].Reason != "" {
+		t.Fatalf("another caller's record has a reason: %q, %q", evs[1].Reason, evs[2].Reason)
+	}
+}
+
 func expvarMapInt(t *testing.T, name, key string) int64 {
 	t.Helper()
 	m, ok := expvar.Get(name).(*expvar.Map)
