@@ -13,7 +13,7 @@ var full = NodeMeta{
 	NodeID: "w1", NodeName: "w1-display", APIURL: "http://w1.w.ns.svc:21212", DataPlaneHost: "w1.w.ns.svc",
 	RaftAddr: "w1.w.ns.svc:7000", InternalURL: "https://10.244.3.4:7002", Role: "worker",
 	PublicHost: "sandboxes.example.com", FSMOpsVersion: 23, PATScope: "host", BuildVersion: "v0.7.8",
-	Arch: "amd64", Restarting: true, CellLinked: true,
+	Arch: "amd64", Restarting: true, CellLinked: true, LinkServer: true,
 }
 
 // TestFitCutsInOrder pins the order fields go in, which peers depend on:
@@ -29,15 +29,15 @@ func TestFitCutsInOrder(t *testing.T) {
 		{name: "display fields", limit: len(whole) - 1, dropped: []string{"node_name", "public_host"}},
 		{name: "internal URL", limit: len(Encode(cutDowns(full)[0])) - 1, dropped: []string{"node_name", "internal_url", "public_host"}},
 		{name: "data plane and extras", limit: len(Encode(cutDowns(full)[1])) - 1,
-			dropped: []string{"node_name", "data_plane_host", "internal_url", "public_host", "ps", "bv", "ar", "rs", "cl"}},
+			dropped: []string{"node_name", "data_plane_host", "internal_url", "public_host", "ps", "bv", "ar", "rs", "cl", "lk"}},
 		{name: "API URL", limit: len(Encode(cutDowns(full)[2])) - 1,
-			dropped: []string{"node_name", "api_url", "data_plane_host", "internal_url", "public_host", "ps", "bv", "ar", "rs", "cl"}},
+			dropped: []string{"node_name", "api_url", "data_plane_host", "internal_url", "public_host", "ps", "bv", "ar", "rs", "cl", "lk"}},
 		{name: "role", limit: len(Encode(cutDowns(full)[3])) - 1,
-			dropped: []string{"node_name", "api_url", "data_plane_host", "internal_url", "role", "public_host", "ps", "bv", "ar", "rs", "cl"}},
+			dropped: []string{"node_name", "api_url", "data_plane_host", "internal_url", "role", "public_host", "ps", "bv", "ar", "rs", "cl", "lk"}},
 		{name: "Raft identity", limit: len(Encode(cutDowns(full)[4])) - 1,
-			dropped: []string{"node_name", "api_url", "data_plane_host", "raft_addr", "internal_url", "role", "public_host", "fv", "ps", "bv", "ar", "rs", "cl"}},
+			dropped: []string{"node_name", "api_url", "data_plane_host", "raft_addr", "internal_url", "role", "public_host", "fv", "ps", "bv", "ar", "rs", "cl", "lk"}},
 		{name: "nothing fits", limit: len(Encode(cutDowns(full)[5])) - 1,
-			dropped: []string{"node_id", "node_name", "api_url", "data_plane_host", "raft_addr", "internal_url", "role", "public_host", "fv", "ps", "bv", "ar", "rs", "cl"}},
+			dropped: []string{"node_id", "node_name", "api_url", "data_plane_host", "raft_addr", "internal_url", "role", "public_host", "fv", "ps", "bv", "ar", "rs", "cl", "lk"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
