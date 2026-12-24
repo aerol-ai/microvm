@@ -1178,7 +1178,7 @@ func (s *Service) ConfigureSecretProvider(ctx context.Context) error {
 		wrapper = w
 	}
 	p, wrapper, err := secrets.NewProvider(ctx, secrets.ProviderOptions{
-		Name: name, Cipher: s.dataRing(), Store: newSecretBlobStore(s.store), Prebuilt: wrapper,
+		Name: name, Cipher: s.dataRing(), Store: s.secretRowStore(), Prebuilt: wrapper,
 	})
 	if err != nil {
 		return err

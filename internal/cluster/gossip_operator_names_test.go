@@ -49,8 +49,9 @@ func chartNames(t *testing.T) (cluster, workerNS, pool string) {
 // for its internal URL (only gossip carries that, refreshed at each start),
 // and, as every Agent does, no Raft address. The extras are the worst a
 // node sends: a long public host, host PAT scope, a long pre-release
-// version and the restart notice. With the chart's own names nothing is
-// cut; with longer ones the cut-down copy still keeps the two fields
+// version, the restart notice and, on a gateway, "cl" (a remote cell's
+// gateway sends it while it holds the link). With the chart's own names
+// nothing is cut; with longer ones the cut-down copy still keeps the two fields
 // forwarding and links need. The operator refuses names past the limit
 // (operator/internal/controller RefuseLongNames).
 func TestNodeMetaFitsOperatorNodeNames(t *testing.T) {
@@ -74,6 +75,7 @@ func TestNodeMetaFitsOperatorNodeNames(t *testing.T) {
 			d.buildVersion = "v10.20.30-rc.10"
 			d.patScope = "host"
 			d.restarting = true
+			d.cellLinked = tc.role == config.NodeRoleIngress
 			d.refreshMeta()
 			enc := d.NodeMeta(memberlist.MetaMaxSize)
 			t.Logf("%s: full meta %d bytes, gossiped %d bytes", host, len(d.encoded), len(enc))

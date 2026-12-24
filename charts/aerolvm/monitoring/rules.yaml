@@ -723,9 +723,11 @@ groups:
   # A copy of SandboxdClockSkew in setup/prometheus/sandboxd-alerts.yml's
   # sandboxd.fleet-tickets group. That group's two node_exporter alerts
   # stay out of the chart: they have no selector, so on a shared cluster
-  # they would fire for every node_exporter, twice over with
-  # kube-prometheus-stack's NodeClockSkewDetected and
-  # NodeClockNotSynchronising, which watch the node clocks there.
+  # they would fire for every node_exporter. kube-prometheus-stack's
+  # NodeClockNotSynchronising is the same check as the not-synced alert.
+  # Its NodeClockSkewDetected sees only a clock the time daemon is still
+  # slewing (under half a second), so for skew on sandboxd's nodes the
+  # chart relies on SandboxdClockSkew.
   - name: aerolvm.kubernetes.fleet-tickets
     rules:
       - alert: SandboxdClockSkew

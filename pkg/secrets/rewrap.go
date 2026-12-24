@@ -20,18 +20,20 @@ import (
 
 // WrappedKeyVersion names the key a wrapped key is under: "vault:v3" for
 // Vault Transit, "p11:<label>" for PKCS#11, "" for an untagged key (local or
-// AWS KMS, which rotates in place and has no version to retire).
+// AWS KMS, whose bytes do not name the key: its rows carry the name beside
+// them, WrappedUnder).
 func WrappedKeyVersion(w []byte) string { return ringwire.KeyVersion(w) }
 
 // KeyVersioner is a key store that names its current key in the form
-// WrappedKeyVersion uses. AWS KMS does not implement it.
+// WrappedKeyVersion uses. AWS KMS names one only while a move to another
+// key is under way (AWSKMS.CurrentKeyVersion).
 type KeyVersioner interface {
 	CurrentKeyVersion(ctx context.Context) (string, error)
 }
 
 // CurrentKeyVersion asks w (through the limiter and the router) for the
 // sealing provider's current key. ok is false when the provider has no
-// versions to move between (AWS KMS).
+// versions to move between (AWS KMS with one key).
 func CurrentKeyVersion(ctx context.Context, w DataKeyWrapper) (version string, ok bool, err error) {
 	v, isVersioner := w.(KeyVersioner)
 	if !isVersioner {
@@ -47,6 +49,65 @@ func CurrentKeyVersion(ctx context.Context, w DataKeyWrapper) (version string, o
 // errNoKeyVersions is what a wrapper in the chain returns when the backend
 // behind it has no key versions.
 var errNoKeyVersions = errors.New("the key store has no key versions")
+
+// NamedWrapper is a key store whose wrapped bytes do not name the key they
+// are under (AWS KMS, #1994): WrapNamed also returns that name, in the form
+// WrappedKeyVersion gives a tagged backend's, "" when it cannot tell.
+type NamedWrapper interface {
+	WrapNamed(ctx context.Context, dek []byte, encCtx map[string]string) (wrapped []byte, under string, err error)
+}
+
+// wrapNamed wraps dek with w and names the key it went under when w can
+// say; a tagged backend's bytes name it themselves, so under is "".
+func wrapNamed(ctx context.Context, w DataKeyWrapper, dek []byte, encCtx map[string]string) ([]byte, string, error) {
+	if nw, ok := w.(NamedWrapper); ok {
+		return nw.WrapNamed(ctx, dek, encCtx)
+	}
+	wrapped, err := w.Wrap(ctx, dek, encCtx)
+	return wrapped, "", err
+}
+
+// WrapNamed implements NamedWrapper for the router: the sealing provider's
+// name for the key, when it gives one.
+func (r *Router) WrapNamed(ctx context.Context, dek []byte, encCtx map[string]string) ([]byte, string, error) {
+	nw, ok := r.namedSeal()
+	if !ok {
+		wrapped, err := r.Wrap(ctx, dek, encCtx)
+		return wrapped, "", err
+	}
+	var under string
+	wrapped, err := r.do(ctx, r.sealName, "wrap", func(ctx context.Context) ([]byte, error) {
+		w, u, err := nw.WrapNamed(ctx, dek, encCtx)
+		under = u
+		return w, err
+	})
+	return wrapped, under, err
+}
+
+func (r *Router) namedSeal() (NamedWrapper, bool) {
+	if r == nil {
+		return nil, false
+	}
+	nw, ok := r.seal.(NamedWrapper)
+	return nw, ok
+}
+
+// WrapNamed implements NamedWrapper for the limiter, in the same slot as
+// Wrap.
+func (l *limitedWrapper) WrapNamed(ctx context.Context, dek []byte, encCtx map[string]string) ([]byte, string, error) {
+	nw, ok := l.inner.(NamedWrapper)
+	if !ok {
+		wrapped, err := l.Wrap(ctx, dek, encCtx)
+		return wrapped, "", err
+	}
+	var under string
+	wrapped, err := l.call(ctx, func(ctx context.Context) ([]byte, error) {
+		w, u, err := nw.WrapNamed(ctx, dek, encCtx)
+		under = u
+		return w, err
+	})
+	return wrapped, under, err
+}
 
 // CurrentKeyVersion implements KeyVersioner for the router: the sealing
 // provider's current key.
@@ -91,8 +152,8 @@ const (
 )
 
 // ClassifyRow places sealed relative to the sealing provider's current key
-// version (current is "" for AWS KMS). local is the server key: an untagged
-// row it opens is a local row.
+// version (current is "" for AWS KMS with one key). local is the server
+// key: an untagged row it opens is a local row.
 func ClassifyRow(sealed []byte, local *Cipher, provider, current string) (RowState, error) {
 	env, err := parseEnvelope(sealed)
 	if err != nil {
@@ -104,8 +165,19 @@ func ClassifyRow(sealed []byte, local *Cipher, provider, current string) (RowSta
 		if provider != ProviderLocal && opensLocally(env, local) {
 			return RowStale, nil
 		}
-		if provider == ProviderAWSKMS || provider == ProviderLocal {
+		switch provider {
+		case ProviderLocal:
 			return RowCurrent, nil
+		case ProviderAWSKMS:
+			// AWS KMS names a version only while a move to another key is
+			// under way (AWSKMS.CurrentKeyVersion). Then a row not named
+			// for the current key is stale: one under the other key, and
+			// one from before the names, which could be under either
+			// (#1994).
+			if current == "" || env.WrappedUnder == current {
+				return RowCurrent, nil
+			}
+			return RowStale, nil
 		}
 		return RowForeign, nil
 	}
@@ -121,6 +193,18 @@ func ClassifyRow(sealed []byte, local *Cipher, provider, current string) (RowSta
 		return RowCurrent, nil
 	}
 	return RowStale, nil
+}
+
+// RowKeyName is the key an AWS KMS row names (#1994), "awskms:<key id>",
+// or "" for a row with no name or that does not parse. The sweep reads it
+// on a node with one key, where ClassifyRow counts every row current: a
+// row named for another key does not open there.
+func RowKeyName(sealed []byte) string {
+	env, err := parseEnvelope(sealed)
+	if err != nil {
+		return ""
+	}
+	return env.WrappedUnder
 }
 
 func vaultVersionNumber(v string) int {
@@ -172,11 +256,11 @@ func RewrapEnvelope(ctx context.Context, sealed []byte, local *Cipher, w DataKey
 	if _, err := OpenEnvelopePayloadBound(dek, env.Payload, recipients, binding); err != nil {
 		return nil, fmt.Errorf("rewrap: data key does not open the payload: %w", err)
 	}
-	wrapped, err := w.Wrap(ctx, dek, encCtx)
+	wrapped, under, err := wrapNamed(ctx, w, dek, encCtx)
 	if err != nil {
 		return nil, fmt.Errorf("rewrap: wrap data key: %w", err)
 	}
-	env.WrappedKey = wrapped
+	env.WrappedKey, env.WrappedUnder = wrapped, under
 	out, err := json.Marshal(env)
 	if err != nil {
 		return nil, fmt.Errorf("rewrap: marshal envelope: %w", err)
@@ -185,8 +269,9 @@ func RewrapEnvelope(ctx context.Context, sealed []byte, local *Cipher, w DataKey
 }
 
 // SameEnvelopeContent reports whether a and b are the same sealed secret
-// apart from WrappedKey (eng D3): after a rewrap two holders of one
-// generation hold different bytes for the same content.
+// apart from WrappedKey and the name of the key it is under (eng D3): after
+// a rewrap two holders of one generation hold different bytes for the same
+// content.
 func SameEnvelopeContent(a, b []byte) bool {
 	if bytes.Equal(a, b) {
 		return true
@@ -200,6 +285,7 @@ func SameEnvelopeContent(a, b []byte) bool {
 		return false
 	}
 	ea.WrappedKey, eb.WrappedKey = nil, nil
+	ea.WrappedUnder, eb.WrappedUnder = "", ""
 	ea.Recipients, eb.Recipients = NormalizeRecipients(ea.Recipients), NormalizeRecipients(eb.Recipients)
 	ja, _ := json.Marshal(ea)
 	jb, _ := json.Marshal(eb)
