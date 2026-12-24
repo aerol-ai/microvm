@@ -49,6 +49,8 @@ type fakeRolloutHost struct {
 	beforeDrain func(id string, drained bool)
 	// log holds every entry applied, in order, for a replay.
 	log [][]byte
+	// finalFV is the version finalizeTarget answers; 0 is 13.
+	finalFV int
 }
 
 func newFakeRolloutHost(fsm *placementFSM, self string) *fakeRolloutHost {
@@ -175,6 +177,9 @@ func (h *fakeRolloutHost) event(_ context.Context, rc RolloutCommand) (rolloutAp
 }
 func (h *fakeRolloutHost) operatorStepsAllowed() bool { return !h.oldServer }
 func (h *fakeRolloutHost) finalizeTarget(r *RolloutRecord) (ActiveVersion, error) {
+	if h.finalFV > 0 {
+		return ActiveVersion{FV: h.finalFV, Release: r.TargetVersion}, nil
+	}
 	return ActiveVersion{FV: 13, Release: r.TargetVersion}, nil
 }
 func (h *fakeRolloutHost) now() time.Time {
@@ -373,18 +378,20 @@ func (g *rolloutRig) start(edit func(r *RolloutRecord)) *RolloutRecord {
 		edit(r)
 	}
 	// As buildRollout does (TestBuildRolloutTakesEveryRaftServerButDeletedOnes
-	// pins it): a deleted node is left out, and every Raft server gossip no
-	// longer lists is added, as a server it knows nothing more of.
+	// and TestBuildRolloutTakesTheScopesHalf pin it): a deleted node is
+	// left out, so is a node outside the scope, and every Raft server
+	// gossip no longer lists is added, as a server it knows nothing more
+	// of.
 	denied := g.fsm.deniedNodeSet()
 	var members []rolloutMember
 	for _, id := range sortedMemberIDs(g.host.memberM) {
 		m := g.host.memberM[id]
-		if !denied[id] {
-			members = append(members, rolloutMember{Member: m, tier: rolloutTierOf(m, g.host.servers[id])})
+		if tier := rolloutTierOf(m, g.host.servers[id]); !denied[id] && scopeHoldsTier(r.Scope, tier) {
+			members = append(members, rolloutMember{Member: m, tier: tier})
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(g.host.servers)) {
-		if _, ok := g.host.memberM[id]; !ok && !denied[id] {
+		if _, ok := g.host.memberM[id]; !ok && !denied[id] && scopeHoldsTier(r.Scope, rolloutTierServer) {
 			m := Member{NodeID: id, Role: "server"}
 			members = append(members, rolloutMember{Member: m, tier: rolloutTierOf(m, true)})
 		}
@@ -518,6 +525,71 @@ func TestRolloutDriverAutoFinalize(t *testing.T) {
 	// One voter: ingress and workers first, the server last (eng D8).
 	if got := g.nodes.applyOrder(); got[len(got)-1] != "upgrade:s1" {
 		t.Fatalf("one-voter order = %v", got)
+	}
+}
+
+// A managed cell in two halves on the leader's walk
+// (rolloutScopeFSMOpsVersion): the servers-only rollout restarts no
+// worker, adopts no worker that joins meanwhile, and its finalize leaves
+// the active version alone; then the data plane's rollout to the same
+// target walks the workers only, adopts no server, and its finalize
+// commits the version.
+func TestRolloutDriverWalksOneHalf(t *testing.T) {
+	g := newRolloutRig(t, 1, 1, 2)
+	g.host.setActive(t, rolloutScopeFSMOpsVersion)
+	g.host.finalFV = rolloutScopeFSMOpsVersion + 1
+	join := func(id, role string, server bool) {
+		g.host.memberM[id] = Member{NodeID: id, Role: role, Alive: true, Version: "v1", Arch: "amd64", InternalURL: "https://" + id}
+		g.nodes.nodes[id] = &fakeNode{version: "v1"}
+		if server {
+			g.host.servers[id] = true
+		}
+	}
+	g.start(func(r *RolloutRecord) { r.Scope, r.AllowDowntime = upgradewire.ScopeServers, true })
+	join("w9", "worker", false)
+	r := g.run(upgradewire.StateFinalized)
+	if got := describeNodes(r); r.Nodes["w9"] != nil || len(r.Nodes) != 1 {
+		t.Fatalf("servers-only rollout holds %s", got)
+	}
+	// The leader never offers the worker at all: the FSM would refuse it,
+	// but each offer is a Raft entry, one per tick for as long as the
+	// rollout runs.
+	for _, raw := range g.host.log {
+		if cmd, err := decodeCommand(raw); err == nil && cmd.RolloutNode != nil && cmd.RolloutNode.Add != nil && cmd.RolloutNode.NodeID == "w9" {
+			t.Fatalf("the leader offered the worker to a servers-only rollout: %+v", cmd.RolloutNode)
+		}
+	}
+	for _, id := range []string{"i1", "w1", "w2", "w9"} {
+		if n := g.nodes.nodes[id]; n.applies != 0 || n.version != "v1" {
+			t.Fatalf("%s was moved by a servers-only rollout: %+v", id, n)
+		}
+	}
+	if a, _ := g.fsm.activeVersionView(); a.FV != rolloutScopeFSMOpsVersion || a.RolloutID != "" {
+		t.Fatalf("a servers-only finalize moved the active version: %+v", a)
+	}
+
+	// The data plane's half, to the target the servers already run.
+	res, err := g.host.event(context.Background(), RolloutCommand{Event: evApply, Target: "v2", New: &RolloutRecord{
+		ID: "r2", TargetVersion: "v2", PreviousVersion: "v1", Source: upgradewire.SourceUpload, Caller: "pat:op", Batch: "100%",
+		NodeTimeoutNanos: int64(10 * time.Minute), AllowUnversioned: true, Scope: upgradewire.ScopeDataPlane, Files: r.Files,
+		Nodes: map[string]*RolloutNodeRecord{
+			"i1": {NodeID: "i1", Tier: rolloutTierIngress, Arch: "amd64", State: upgradewire.NodePending, Order: 1},
+			"w1": {NodeID: "w1", Tier: rolloutTierWorker, Arch: "amd64", State: upgradewire.NodePending, Order: 2, Batch: 1},
+		},
+	}})
+	if err != nil || res.Verdict.Outcome != outcomeNew {
+		t.Fatalf("data-plane apply = %+v %v", res, err)
+	}
+	join("s9", "server", true)
+	r = g.run(upgradewire.StateFinalized)
+	if r.ID != "r2" || r.Nodes["s9"] != nil || r.Nodes["w9"] == nil || r.Nodes["w2"] == nil {
+		t.Fatalf("data-plane rollout holds %s", describeNodes(r))
+	}
+	if n := g.nodes.nodes["s9"]; n.applies != 0 {
+		t.Fatalf("a data-plane rollout moved a server: %+v", n)
+	}
+	if a, _ := g.fsm.activeVersionView(); a.FV != rolloutScopeFSMOpsVersion+1 || a.RolloutID != "r2" {
+		t.Fatalf("the data plane's finalize did not commit the version: %+v", a)
 	}
 }
 
