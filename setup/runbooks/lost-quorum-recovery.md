@@ -207,6 +207,42 @@ fleet is all-WAL.
    - data-loss risk assessment
    - exact recovery timestamps
 
+## A remote install (BYOC)
+
+A remote install (`cluster.orchestrator.remote`) runs gateways and workers
+only. It has no servers of its own (its `servers.count` is 0), so it has
+no quorum to recover. The quorum that can be lost is the control cell's.
+
+When the control cell loses quorum:
+
+- The data plane sees a link that is down. A gateway counts its link as
+  up only while it holds a session to the cell and knows the cell's
+  leader, so [AerolVMCellUnreachable](kubernetes.md#aerolvmcellunreachable)
+  fires. Follow it for what keeps working: running sandboxes keep running.
+- Whoever runs the cell recovers it: Aerol for a managed cell, or you for
+  a control cell you run with the chart. On Kubernetes, follow
+  [Recover from lost servers](kubernetes.md#recover-from-lost-servers),
+  with this runbook for which server to pick. Inside a pod, run
+  `sandboxd recover-quorum` without `--start`: the pod stops and starts
+  through maintenance mode instead. With `--start` it writes `peers.json`
+  and only then fails, without the next steps (issue #2055). Without
+  `--start`, it prints the steps for each other server that is left, one
+  at a time and only once the recovered server leads:
+
+  ```bash
+  kubectl annotate aerolnode <server> aerolvm.io/maintenance=true
+  kubectl exec <server pod> -- sandboxd recover-quorum --rejoin
+  kubectl annotate aerolnode <server> aerolvm.io/maintenance-
+  ```
+
+- Once the cell has a leader, the gateways link again on their own. Check
+  that `aerolvm_cluster_cell_link_up` is 1 on every gateway and worker, or
+  that `GET /health` on a gateway shows `cluster_link.state` `up`.
+- Not built yet: an operator that runs `recover-quorum` by itself, a
+  scripted start of a cell from a backup, and a generation id that tells
+  the data plane the cell was rebuilt (plans/managed-sandbox-plane.md
+  Phase 3 item 7). Until then, use the steps above.
+
 ## Rollback
 
 There is no clean in-place rollback once `RecoverCluster` has rewritten Raft
