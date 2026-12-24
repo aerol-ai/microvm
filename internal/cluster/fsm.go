@@ -270,6 +270,8 @@ type command struct {
 	KubeWarm []KubeWarmDepth `json:"kube_warm,omitempty"`
 	// ServerSigning carries opPutServerSigning (fsm_server_signing.go).
 	ServerSigning *ServerSigningWrite `json:"server_signing,omitempty"`
+	// GatewayKeys carries opPutGatewayKeys (fsm_gateway_keys.go).
+	GatewayKeys *GatewayKeys `json:"gateway_keys,omitempty"`
 	// RunStates carries opSetRunStates' batch (fsm_run_state.go).
 	RunStates []RunStateReport `json:"run_states,omitempty"`
 	// IdentityKeys carries opPutIdentityKeys; IdentityRole carries
@@ -721,6 +723,9 @@ type placementFSM struct {
 	// serverSigning is the servers' signing seed, sealed
 	// (fsm_server_signing.go, snapshotted). nil until the first write.
 	serverSigning *ServerSigning
+	// gatewayKeys is a remote cell's gateways' signed key entries
+	// (fsm_gateway_keys.go, snapshotted). nil until the first write.
+	gatewayKeys *GatewayKeys
 	// identity is the cloud-identity signing keys and role allow lists
 	// (fsm_identity.go, snapshotted). nil until the first write.
 	identity *identityState
@@ -2208,6 +2213,12 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 		return f.applyRecordMoveAuditLocked(cmd, log.Index)
 	case opPutServerSigning:
 		result, err := f.applyPutServerSigningLocked(cmd)
+		if err != nil {
+			return err
+		}
+		return result
+	case opPutGatewayKeys:
+		result, err := f.applyPutGatewayKeysLocked(cmd)
 		if err != nil {
 			return err
 		}
@@ -4365,6 +4376,11 @@ type fsmSnapshotPayload struct {
 	// ignores it, which is safe because none is written until the active
 	// cluster version reaches serverSigningFSMOpsVersion.
 	ServerSigning *ServerSigning
+	// GatewayKeys is a remote cell's gateways' signed key entries.
+	// Optional; an older snapshot decodes it as nil, "none yet", and an
+	// older build ignores it, which is safe because none is written until
+	// every Raft server applies opPutGatewayKeys (gatewayKeysFSMOpsVersion).
+	GatewayKeys *GatewayKeys
 	// IdentityKeys and IdentityRoles are the cloud-identity signing keys
 	// (sealed) and role allow lists. Optional; an older snapshot decodes
 	// them as nil, which reads as "no keys, no roles".
@@ -4486,6 +4502,7 @@ func (f *placementFSM) Snapshot() (raft.FSMSnapshot, error) {
 		kubeWarm:           f.kubeWarmSnapshotLocked(),
 		moveHandoffs:       f.moveHandoffsSnapshotLocked(),
 		serverSigning:      f.serverSigningSnapshotLocked(),
+		gatewayKeys:        f.gatewayKeysSnapshotLocked(),
 		identityKeys:       identityKeys,
 		identityRoles:      identityRoles,
 		deniedNodes:        f.deniedNodesSnapshotLocked(),
@@ -4703,6 +4720,7 @@ func (f *placementFSM) restoreSnapshot(raw []byte) error {
 	// After the rows: a handoff of a placement the snapshot lacks is dropped.
 	f.restoreMoveHandoffsLocked(payload.MoveHandoffs)
 	f.restoreServerSigningLocked(payload.ServerSigning)
+	f.restoreGatewayKeysLocked(payload.GatewayKeys)
 	// Pre-drain snapshots have a nil DrainedNodes — initialize empty so the
 	// add path can write without a nil-map panic. Active drains carried in
 	// the envelope are copied across verbatim; raft will apply any
@@ -4777,6 +4795,7 @@ type fsmSnapshot struct {
 	kubeWarm           []KubeWarmDepth
 	moveHandoffs       map[string]string
 	serverSigning      *ServerSigning
+	gatewayKeys        *GatewayKeys
 	identityKeys       *cloudidentity.KeySet
 	identityRoles      []IdentityRoleRecord
 	teamQuotas         []TeamQuotaRecord
@@ -4829,6 +4848,7 @@ func (s *fsmSnapshot) Persist(sink raft.SnapshotSink) (err error) {
 		KubeWarm:           s.kubeWarm,
 		MoveHandoffs:       s.moveHandoffs,
 		ServerSigning:      s.serverSigning,
+		GatewayKeys:        s.gatewayKeys,
 		IdentityKeys:       s.identityKeys,
 		IdentityRoles:      s.identityRoles,
 		TeamQuotas:         s.teamQuotas,

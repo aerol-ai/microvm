@@ -1816,6 +1816,12 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 		// tables; a raw forward could move a rollout past both.
 		return errRolloutOpNotForwardable
 	}
+	if cmd.Op == opPutGatewayKeys {
+		// Proposed only by this leader's gateway-keys route, after it
+		// checked the caller is a gateway and the cell serves the link; a
+		// raw forward, even a server's, would skip both.
+		return errGatewayKeysNotForwardable
+	}
 	// What no peer may forward is refused above; what only a server may
 	// propose is refused here, by the sender's admitted role.
 	sender, role, err := c.checkPeerProposal(ctx, cmd)

@@ -1,0 +1,92 @@
+package v1
+
+import (
+	"context"
+	"errors"
+	"net/http"
+
+	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/pkg/api/apihttp"
+)
+
+// The routes of a remote cell's gateways' signed key entries
+// (internal/cluster fsm_gateway_keys.go). A gateway publishes them after it
+// writes its signing Secret; every node reads them. Both answer on the
+// cell's servers.
+
+// gatewayKeysCell is what the routes need of this node's cluster: a
+// server's (*cluster.Cluster).
+type gatewayKeysCell interface {
+	GatewayKeys() (cluster.GatewayKeys, bool)
+	WriteGatewayKeys(context.Context, cluster.GatewayKeys) (cluster.GatewayKeys, error)
+}
+
+// clusterInternalGatewayKeys is the feed: the entries this server holds,
+// generation 0 while no gateway has published. A server cut off from the
+// leader answers 503, so the node reads the next. A worker checks every
+// entry itself, so this route trusts nothing it serves.
+func (h *handlers) clusterInternalGatewayKeys(w http.ResponseWriter, r *http.Request) {
+	cell, ok := h.deps.Service.Cluster().(gatewayKeysCell)
+	if !ok {
+		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: node holds no placement state")
+		return
+	}
+	if !cluster.PlacementViewFresh(h.deps.Service.Cluster()) {
+		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: this server lost contact with the leader")
+		return
+	}
+	rec, _ := cell.GatewayKeys()
+	apihttp.WriteJSON(w, http.StatusOK, rec)
+}
+
+// clusterInternalGatewayKeysWrite takes a gateway's entries. Only a
+// gateway (an ingress certificate) may publish, never a worker or a
+// server (condition 1 of the plan's 4b decision): a server writes the
+// FSM anyway, but this keeps the route from being the way it does. On
+// the leader only; another server answers 503 and the gateway tries the
+// next (doServerJSON).
+func (h *handlers) clusterInternalGatewayKeysWrite(w http.ResponseWriter, r *http.Request) {
+	cell, ok := h.deps.Service.Cluster().(gatewayKeysCell)
+	if !ok {
+		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: node holds no placement state")
+		return
+	}
+	peerID, leaf := internalPeer(r)
+	if role := cluster.PeerRole(h.deps.Service.Cluster(), peerID, leaf); role != cluster.JoinRoleIngress {
+		apihttp.WriteError(w, http.StatusForbidden, "only a gateway publishes gateway key entries")
+		return
+	}
+	// A flat cluster's gateways hold no signing keys. WriteGatewayKeys
+	// refuses too; this keeps the write from reaching it at all.
+	if !h.servesLink() {
+		apihttp.WriteError(w, http.StatusNotFound, cluster.ErrGatewayKeysOff.Error())
+		return
+	}
+	var req cluster.GatewayKeys
+	if err := apihttp.DecodeJSON(w, r, &req); err != nil {
+		apihttp.WriteError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	rec, err := cell.WriteGatewayKeys(r.Context(), req)
+	if err != nil {
+		apihttp.WriteError(w, gatewayKeysWriteStatus(err), err.Error())
+		return
+	}
+	apihttp.WriteJSON(w, http.StatusOK, rec)
+}
+
+// gatewayKeysWriteStatus maps a refused write: 404 on a cell with no
+// link, 400 for entries of the wrong shape, 409 when a newer generation
+// stands (the gateway reads its Secret again), and 503 for what a retry,
+// here or on another server, may fix.
+func gatewayKeysWriteStatus(err error) int {
+	switch {
+	case errors.Is(err, cluster.ErrGatewayKeysOff):
+		return http.StatusNotFound
+	case errors.Is(err, cluster.ErrGatewayKeysInvalid):
+		return http.StatusBadRequest
+	case errors.Is(err, cluster.ErrGatewayKeysStale):
+		return http.StatusConflict
+	}
+	return http.StatusServiceUnavailable
+}
