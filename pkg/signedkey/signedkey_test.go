@@ -142,6 +142,9 @@ func TestEncodeRefuses(t *testing.T) {
 		{"token kid a server's", tok(func(e *Entry) { e.KeyID = strconv.FormatUint(uint64(secrets.ServerKeyIDBit|1), 10) })},
 		{"token kid a server's with the gateway bit", tok(func(e *Entry) { e.KeyID = "3221225473" })},
 		{"token kid the largest uint32", tok(func(e *Entry) { e.KeyID = "4294967295" })},
+		// 2^32 + 2^30 + 1: a 64-bit parse would wrap it to 1073741825, so
+		// two kid strings would name one key.
+		{"token kid over uint32 that wraps into the range", tok(func(e *Entry) { e.KeyID = "5368709121" })},
 		{"token key is RSA", tok(func(e *Entry) { e.Public = &identityKey(t).PublicKey })},
 		{"token key is ECDSA", tok(func(e *Entry) { e.Public = &p256.PublicKey })},
 		{"token key is nil", tok(func(e *Entry) { e.Public = nil })},

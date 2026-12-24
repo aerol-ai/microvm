@@ -110,9 +110,11 @@ const (
 // GatewayKeyIDBit marks a sandbox-token kid as a gateway's: bit 30 set,
 // bit 31 clear, and the low 30 bits the gateways' key counter, 1 or more.
 // A verifier holds three kinds of token key, and each has its own range:
-// ring-derived kids are the ring's small key ids, and server kids carry
-// bit 31 (secrets.ServerKeyIDBit). So an entry can never shadow a key of
-// another kind, and the codec, not each reader, holds that rule.
+// ring-derived kids are the ring's key ids, which stay far below bit 30 by
+// construction (secrets.NextRingID adds one per rotation, from 0), and
+// server kids carry bit 31 (secrets.ServerKeyIDBit). So an entry can never
+// shadow a key of another kind, and the codec, not each reader, holds that
+// rule.
 const GatewayKeyIDBit uint32 = 1 << 30
 
 const (
