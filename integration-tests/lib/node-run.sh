@@ -178,7 +178,10 @@ vals=$(sudo bash -c 'for f in /etc/sandboxd/sandboxd.env /etc/sandboxd/cluster.e
 echo "configured=${vals%% *}"
 m=$(sudo cat "$(dirname "${vals#* }")/ingress_proxy_routing_last_enabled" 2>/dev/null | tr -d '[:space:]')
 echo "marker=${m:-none}"
-if cfg=$(curl -fsS -m 5 http://127.0.0.1:2019/config/ 2>/dev/null); then
+# Caddy's admin API: the socket install.sh puts it on, else the TCP port a
+# node not yet re-installed still uses.
+if cfg=$(sudo curl -fsS -m 5 --unix-socket /run/aerolvm-caddy/admin.sock http://localhost/config/ 2>/dev/null ||
+  curl -fsS -m 5 http://127.0.0.1:2019/config/ 2>/dev/null); then
   case "$cfg" in *'"sandbox-ingress-proxy"'*) echo static_route=yes ;; *) echo static_route=no ;; esac
 else
   echo static_route=unknown

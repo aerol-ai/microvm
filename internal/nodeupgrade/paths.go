@@ -99,6 +99,11 @@ type Paths struct {
 	Firecracker string
 	Jailer      string
 	Kernel      string
+	// Caddyfile is the file Caddy starts from; CaddyAdminSocket is the
+	// admin socket sandboxd's env files name (SB_CADDY_ADMIN_URL), empty
+	// when they name a TCP address. Both are empty on a node without Caddy.
+	Caddyfile        string
+	CaddyAdminSocket string
 }
 
 // StateDirFor is the upgrade state directory for a database path: the
@@ -235,6 +240,10 @@ func ResolvePaths(envFile string, getenv func(string) string, lookCaddy func() (
 				p.Caddy = c
 			}
 		}
+		p.Caddyfile = defaultCaddyfile
+		// From the env files alone, never this process's environment: the
+		// question is what systemd hands sandboxd.
+		p.CaddyAdminSocket = adminSocketOf(env["SB_CADDY_ADMIN_URL"])
 	}
 	return p, nil
 }
