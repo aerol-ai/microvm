@@ -418,7 +418,8 @@ func Classify(err error) Classification {
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Log: true, LogLevel: slog.LevelWarn,
 			Message: "warm pools are unavailable right now (no cluster leader, a rolling upgrade in progress, or the server tier out of reach); retry shortly"}
 	// Cloud identity per sandbox (plans/sandbox-cloud-identity.md): a tag
-	// not on the allow list, or a caller below its role, is 403 (D1.5);
+	// not on the allow list, or a caller below its role, is 403 (D1.5), and
+	// so is a key call to a remote cell's node that keeps no keys;
 	// too many rotations inside the JWKS window is 409, and so is a rotation
 	// before the next key has been in the JWKS for the lead time (the active
 	// key did not change, though one that found no usable next key wrote a
@@ -429,6 +430,8 @@ func Classify(err error) Classification {
 	// store, so they keep the 200-byte cut.
 	case errors.Is(err, service.ErrIdentityRoleDenied):
 		return Classification{Status: http.StatusForbidden, Message: refusalMessage(err.Error())}
+	case errors.Is(err, service.ErrIdentityAtGateways):
+		return Classification{Status: http.StatusForbidden, Message: service.ErrIdentityAtGateways.Error()}
 	case errors.Is(err, cloudidentity.ErrTooManyKeys):
 		return Classification{Status: http.StatusConflict, Message: cloudidentity.ErrTooManyKeys.Error()}
 	case errors.Is(err, cloudidentity.ErrNextKeyNotReady):

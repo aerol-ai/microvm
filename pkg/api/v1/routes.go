@@ -245,11 +245,13 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	// Cloud identity (plans/sandbox-cloud-identity.md): each team's
 	// role-tag allow list is admin only (D1.5), key rotation is the
 	// operator's. Not sandbox-scoped, so no owner forwarding; in a cluster
-	// the service writes them through Raft. No route returns a token.
+	// the service writes them through Raft. No route returns a token. In a
+	// remote cell the gateways keep the keys, so a rotation is served
+	// where it lands: a gateway rotates, any other node refuses (403).
 	mux.Handle("PUT "+PathPrefix+"/identity/roles/{tag}", d.Route(permFleet, h.viaServers(nil, http.HandlerFunc(h.putIdentityRole))))
 	mux.Handle("DELETE "+PathPrefix+"/identity/roles/{tag}", d.Route(permFleet, h.viaServers(nil, http.HandlerFunc(h.deleteIdentityRole))))
 	mux.Handle("GET "+PathPrefix+"/identity/roles", d.Route(permFleet, http.HandlerFunc(h.listIdentityRoles)))
-	mux.Handle("POST "+PathPrefix+"/identity/keys/rotate", d.Route(permFleet, h.viaServers(nil, http.HandlerFunc(h.rotateIdentityKey))))
+	mux.Handle("POST "+PathPrefix+"/identity/keys/rotate", d.Route(permFleet, h.viaServers(h.identityKeysOnServers, http.HandlerFunc(h.rotateIdentityKey))))
 	// Pure policy evaluation: no sandbox, no state change, so a read.
 	mux.Handle("POST "+PathPrefix+"/network/policy/check", d.Route(permRead, http.HandlerFunc(h.checkNetworkPolicy)))
 	// Warm pools (plans/agent-sandbox-feature-parity.md W1): fleet-wide

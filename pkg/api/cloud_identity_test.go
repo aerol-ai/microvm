@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -113,5 +114,35 @@ func TestIssuerDocumentsOffAndUnavailable(t *testing.T) {
 	}
 	if err := service.ErrIdentityDisabled; err == nil {
 		t.Fatal("sentinel missing")
+	}
+}
+
+// In a remote cell only a signer gateway is the issuer (its URL is the
+// gateways'): a worker and a server answer both documents 404, as a node
+// that is no issuer, and log nothing for it.
+func TestIssuerDocumentsInARemoteCell(t *testing.T) {
+	cipher, err := secrets.NewCipherRing([]secrets.RingKey{{ID: 0, Key: bytes.Repeat([]byte{3}, 32), Current: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, cfg := range map[string]config.Config{
+		"worker": {EnableCluster: true, NodeRole: config.NodeRoleWorker, ClusterOrchestratorRemote: true},
+		"server": {EnableCluster: true, NodeRole: config.NodeRoleServer, ClusterLinkListenAddr: "127.0.0.1:7443"},
+	} {
+		cfg.IdentityIssuerURL = "https://edge.example.com"
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logs, nil))
+		svc := service.New(cfg, logger, nil, nil, nil, nil, cipher, nil, nil)
+		h := NewServer(logger, svc, nil, nil, cfg, "pat-token", nil).Handler()
+		for _, path := range []string{cloudidentity.DiscoveryPath, cloudidentity.JWKSPath} {
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
+			if rr.Code != http.StatusNotFound {
+				t.Errorf("%s %s = %d %s", name, path, rr.Code, rr.Body.String())
+			}
+		}
+		if strings.Contains(logs.String(), "JWKS unavailable") {
+			t.Errorf("%s logged a JWKS fetch: %s", name, logs.String())
+		}
 	}
 }

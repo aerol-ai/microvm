@@ -34,6 +34,10 @@ func gatewayPeer(t *testing.T, ca *ClusterCA, nodeID, role string, status int, c
 			_ = json.NewEncoder(w).Encode(out)
 		case PublicInternalSandboxTokenSignPath:
 			_ = json.NewEncoder(w).Encode(SandboxTokenSignResponse{Token: "avmst_" + nodeID, KeyID: 1<<30 | 3})
+		case PublicInternalIdentityTokenSignPath:
+			var req IdentityTokenSignRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.NewEncoder(w).Encode(IdentityTokenSignResponse{Token: "jwt." + nodeID + "." + req.SandboxID, KeyID: "kid-1", KeyEntry: []byte("entry")})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -115,6 +119,45 @@ func TestGatewayCallsPassOverAGatewayWithNoState(t *testing.T) {
 	_, err = signingAgent(base, gw("gw-no", forbiddenURL)).SignSandboxTokenAtGateway(ctx, SandboxTokenSignRequest{Claims: json.RawMessage(`{}`)})
 	if !isStatus(err, http.StatusForbidden) || calls.Load() != before+1 {
 		t.Fatalf("a refusal: %v (%d calls)", err, calls.Load()-before)
+	}
+}
+
+// A cloud-identity token is signed by a gateway, never by a peer that
+// only gossips the role, with the sandbox id trimmed and the key entry
+// passed on. A gateway with no state (503) is passed over, and a 410 is a
+// role taken off the allow list, as from a server.
+func TestSignIdentityTokenAtGateway(t *testing.T) {
+	ca, base := tokenForwardCA(t)
+	var other, calls atomic.Int32
+	serverURL := gatewayPeer(t, ca, "srv-1", JoinRoleServer, 0, &other)
+	busyURL := gatewayPeer(t, ca, "gw-busy", JoinRoleIngress, http.StatusServiceUnavailable, &calls)
+	goodURL := gatewayPeer(t, ca, "gw-1", JoinRoleIngress, 0, &calls)
+	goneURL := gatewayPeer(t, ca, "gw-gone", JoinRoleIngress, http.StatusGone, &calls)
+	ctx := context.Background()
+	req := IdentityTokenSignRequest{SandboxID: " sb-1 ", IncarnationID: "inc-1"}
+
+	if _, err := signingAgent(base, gw("srv-1", serverURL)).SignIdentityTokenAtGateway(ctx, req); !errors.Is(err, ErrPeerCertNotGateway) {
+		t.Fatalf("a server's certificate signed: %v", err)
+	}
+	a := signingAgent(base, gw("srv-1", serverURL), gw("gw-busy", busyURL), gw("gw-1", goodURL))
+	for range 10 {
+		resp, err := a.SignIdentityTokenAtGateway(ctx, req)
+		if err != nil || resp.Token != "jwt.gw-1.sb-1" || resp.KeyID != "kid-1" || string(resp.KeyEntry) != "entry" {
+			t.Fatalf("sign = %+v, %v", resp, err)
+		}
+	}
+	if n := other.Load(); n != 0 {
+		t.Fatalf("%d calls reached a server's certificate", n)
+	}
+	_, err := signingAgent(base, gw("gw-gone", goneURL)).SignIdentityTokenAtGateway(ctx, req)
+	if !errors.Is(err, ErrIdentityRoleGone) {
+		t.Fatalf("a role off the allow list: %v", err)
+	}
+	if _, err := signingAgent(base, gw("gw-busy", busyURL)).SignIdentityTokenAtGateway(ctx, req); errors.Is(err, ErrIdentityRoleGone) || !isStatus(err, http.StatusServiceUnavailable) {
+		t.Fatalf("only a gateway with no state: %v", err)
+	}
+	if _, err := signingAgent(base).SignIdentityTokenAtGateway(ctx, req); !errors.Is(err, ErrNoGateway) {
+		t.Fatalf("no gateway: %v", err)
 	}
 }
 

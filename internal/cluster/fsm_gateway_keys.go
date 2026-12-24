@@ -67,6 +67,11 @@ const gatewayKeysFSMOpsVersion = 33
 // 80 KB.
 const maxGatewayKeyEntries = 16
 
+// MaxGatewayKeyEntries is maxGatewayKeyEntries for the gateway signer's
+// tests: a full signer state must publish no more entries than the cell
+// takes in one generation.
+const MaxGatewayKeyEntries = maxGatewayKeyEntries
+
 // maxGatewayKeyEntrySize bounds one entry: pkg/signing's MaxSignedSize when
 // op 59 was added. It is the apply's own number, not that constant, so a
 // later change to pkg/signing cannot change what replay accepts: lowering

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/cloudidentity"
 	"github.com/aerol-ai/microvm/pkg/sandboxtoken"
 	"github.com/aerol-ai/microvm/pkg/signedkey"
 )
@@ -36,6 +38,10 @@ import (
 //	sealed by an old      a rotation: a new token key, the state sealed
 //	ring key              again by the ring's new current key
 //	otherwise             sign with what was read
+//
+// A gateway that keeps the cloud-identity keys also takes their step in
+// each of these writes, and writes a state sealed by the current ring key
+// for that step alone (identity.go).
 //
 // A read that shows an empty or older Secret takes effect at once: the
 // gateway stops signing with the state it held before, and signs again
@@ -82,6 +88,16 @@ const syncTries = 3
 
 // ErrNotSigning is a sign call on a gateway with no state to sign with.
 var ErrNotSigning = errors.New("gateway signer: this gateway holds no signing state it may use")
+
+// The cloud-identity refusals.
+var (
+	// ErrIdentityOff: an identity rotation on a gateway that does not keep
+	// the cloud-identity keys (EnableIdentity was not called).
+	ErrIdentityOff = errors.New("gateway signer: this gateway does not keep cloud-identity keys")
+	// ErrNoIdentityKey: the state holds no cloud-identity key yet. A
+	// gateway that keeps them makes the first one at its next pass.
+	ErrNoIdentityKey = errors.New("gateway signer: the signing state holds no cloud-identity key yet")
+)
 
 // Phase is a gateway's signing state, as /health and the metric name it.
 type Phase string
@@ -130,8 +146,9 @@ type Signer struct {
 	store  *Store
 	maxTTL time.Duration
 	// Seams; nil in production.
-	now  func() time.Time
-	rand io.Reader
+	now    func() time.Time
+	rand   io.Reader
+	newRSA func() (*rsa.PrivateKey, error)
 
 	mu      sync.Mutex
 	loaded  Loaded
@@ -140,6 +157,17 @@ type Signer struct {
 	status  Status
 	entries entryCache
 	revoked revokedCache
+	// identityLead is the next identity key's lead; 0 while the gateway
+	// does not keep the identity keys (EnableIdentity).
+	identityLead time.Duration
+	// published is the last pass's published generation: a rotation
+	// leaves a Secret below it to the pass, which replaces it.
+	published uint64
+	// identityKey is the active identity key, parsed once.
+	identityKey struct {
+		kid string
+		key *rsa.PrivateKey
+	}
 }
 
 type entryCache struct {
@@ -157,6 +185,22 @@ func NewSigner(store *Store, maxTTL time.Duration) (*Signer, error) {
 		return nil, errors.New("gateway signer: a signer needs a store and the token max lifetime")
 	}
 	return &Signer{store: store, maxTTL: maxTTL, status: Status{Phase: PhaseStarting}}, nil
+}
+
+// EnableIdentity has this gateway keep the cell's cloud-identity keys from
+// its next pass on: it makes the first key, keeps a next key in the JWKS
+// ahead of every rotation, and replaces the keys after a ring promote.
+// lead is the next key's lead (SB_IDENTITY_KEY_LEAD), within
+// cloudidentity's bounds. A gateway without it makes no identity key and
+// carries the ones a state holds as they are.
+func (g *Signer) EnableIdentity(lead time.Duration) error {
+	if lead < cloudidentity.MinNextKeyLead || lead > cloudidentity.MaxNextKeyLead {
+		return fmt.Errorf("gateway signer: identity key lead %s is outside %s to %s", lead, cloudidentity.MinNextKeyLead, cloudidentity.MaxNextKeyLead)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.identityLead = lead
+	return nil
 }
 
 func (g *Signer) clock() time.Time {
@@ -215,6 +259,7 @@ func (g *Signer) syncLocked(ctx context.Context, published uint64, known bool) (
 		return false, err
 	}
 	now := g.clock()
+	g.published = published
 	switch {
 	case l.Empty:
 		g.drop()
@@ -224,6 +269,9 @@ func (g *Signer) syncLocked(ctx context.Context, published uint64, known bool) (
 			return false, nil
 		}
 		next, err := firstState(published+1, now, g.random())
+		if err == nil {
+			next, _, err = g.upkeepIdentity(next, now)
+		}
 		if err != nil {
 			return false, g.failWrite(err)
 		}
@@ -234,7 +282,7 @@ func (g *Signer) syncLocked(ctx context.Context, published uint64, known bool) (
 		return g.write(ctx, l, next, reset)
 	case l.State.Generation < published:
 		g.drop()
-		next, err := rotate(l.State, published+1, now, g.maxTTL, g.random())
+		next, err := g.rotate(l.State, published+1, now)
 		if err != nil {
 			return false, g.failWrite(err)
 		}
@@ -244,6 +292,34 @@ func (g *Signer) syncLocked(ctx context.Context, published uint64, known bool) (
 	// below is written.
 	g.take(l, now)
 	cur := g.store.ring.CurrentKeyID()
+	if l.RingKeyID == cur && l.State.Version <= StateVersion {
+		if _, ok := l.State.CurrentApproval(); ok {
+			// Sealed under this gateway's current key: nothing to rotate.
+			// The identity keys may need a step, written as the next
+			// generation with the same token keys.
+			next, changed, err := g.upkeepIdentity(l.State.clone(), now)
+			if err != nil {
+				return false, g.failWrite(err)
+			}
+			if !changed {
+				return false, nil
+			}
+			next.Version, next.Generation = StateVersion, l.State.Generation+1
+			return g.write(ctx, l, next, "")
+		}
+		// A state with no approval key (a build before Phase 4i wrote it)
+		// gets one by a rotation, the Secret first, as a ring promote
+		// does. The ring key is the same, so no earlier ring key opens the
+		// identity keys: they take their usual step, not a rekey.
+		next, err := rotate(l.State, l.State.Generation+1, now, g.maxTTL, g.random())
+		if err == nil {
+			next, _, err = g.upkeepIdentity(next, now)
+		}
+		if err != nil {
+			return false, g.failWrite(err)
+		}
+		return g.write(ctx, l, next, "")
+	}
 	if l.State.Version > StateVersion || l.RingKeyID > cur {
 		// A newer build's state is that build's to rotate (Store.Save
 		// refuses to write over it). A Secret sealed under a later ring
@@ -256,17 +332,21 @@ func (g *Signer) syncLocked(ctx context.Context, published uint64, known bool) (
 		// later seal is the one to keep.
 		return false, nil
 	}
-	// Sealed under this gateway's current key: nothing to promote. A state
-	// with no approval key (a version 1 build wrote it) still gets one by a
-	// rotation, the Secret first, as a ring promote does.
-	if _, ok := l.State.CurrentApproval(); ok && l.RingKeyID == cur {
-		return false, nil
-	}
-	next, err := rotate(l.State, l.State.Generation+1, now, g.maxTTL, g.random())
+	next, err := g.rotate(l.State, l.State.Generation+1, now)
 	if err != nil {
 		return false, g.failWrite(err)
 	}
 	return g.write(ctx, l, next, "")
+}
+
+// rotate is rotate with the identity keys' part of a ring promote or a
+// rolled-back Secret (rekeyIdentity).
+func (g *Signer) rotate(st State, gen uint64, now time.Time) (State, error) {
+	next, err := rotate(st, gen, now, g.maxTTL, g.random())
+	if err != nil {
+		return State{}, err
+	}
+	return g.rekeyIdentity(next, now)
 }
 
 // write saves next over l and signs with it once it is stored, never
@@ -306,6 +386,7 @@ func (g *Signer) take(l Loaded, now time.Time) {
 func (g *Signer) drop() {
 	g.loaded, g.have = Loaded{}, false
 	g.entries = entryCache{}
+	g.identityKey.kid, g.identityKey.key = "", nil
 }
 
 // SealedWith is the data ring key that sealed the Secret's state at this
@@ -404,9 +485,9 @@ func (g *Signer) Sign(c sandboxtoken.Claims) (string, sandboxtoken.Claims, error
 
 // Entries returns the generation this gateway signs with and one entry per
 // key of it that has not ended, token keys first, then approval keys
-// (Phase 4i), each signed by the data ring's current signing key
-// (pkg/signedkey) under its own use. They are public. ErrNotSigning while
-// the gateway holds no state.
+// (Phase 4i), then one per identity key the JWKS lists, each signed by the
+// data ring's current signing key (pkg/signedkey) under its own use. They
+// are public. ErrNotSigning while the gateway holds no state.
 func (g *Signer) Entries() (uint64, [][]byte, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -430,8 +511,13 @@ func (g *Signer) Entries() (uint64, [][]byte, error) {
 			}
 		}
 	}
+	var identity []cloudidentity.KeyRecord
+	if st.IdentityKeys != nil {
+		identity = st.IdentityKeys.Published(now)
+	}
 	ringKey := g.store.ring.CurrentKeyID()
-	if c := g.entries; c.signed != nil && c.gen == st.Generation && c.ringKey == ringKey && c.live == len(live) {
+	// Within one generation keys only leave, so the count names the set.
+	if c := g.entries; c.signed != nil && c.gen == st.Generation && c.ringKey == ringKey && c.live == len(live)+len(identity) {
 		return st.Generation, cloneEntries(c.signed), nil
 	}
 	root, err := g.store.ring.RingSigningKey()
@@ -456,7 +542,26 @@ func (g *Signer) Entries() (uint64, [][]byte, error) {
 		}
 		out = append(out, signed)
 	}
-	g.entries = entryCache{gen: st.Generation, ringKey: ringKey, live: len(live), signed: out}
+	// The identity keys the JWKS lists: a retired key's entry ends with
+	// its JWKS window, when every token it signed has expired. The next
+	// key's entry has no start (pkg/signedkey has none): only gateways
+	// sign, and they sign with the active key.
+	for _, k := range identity {
+		pub, err := k.PublicKey()
+		if err != nil {
+			return 0, nil, err
+		}
+		e := signedkey.Entry{Use: signedkey.UseCloudIdentity, KeyID: k.ID, Generation: st.Generation, Public: pub}
+		if k.RetiredUnixNano != 0 {
+			e.NotAfter = time.Unix(0, k.RetiredUnixNano).Add(cloudidentity.RetiredKeyPublishedFor)
+		}
+		signed, err := signedkey.Sign(root, e)
+		if err != nil {
+			return 0, nil, err
+		}
+		out = append(out, signed)
+	}
+	g.entries = entryCache{gen: st.Generation, ringKey: ringKey, live: len(out), signed: out}
 	return st.Generation, cloneEntries(out), nil
 }
 
@@ -511,9 +616,10 @@ func firstState(gen uint64, now time.Time, r io.Reader) (State, error) {
 //
 // Everything else in st is the customer's, not the ring's, and goes
 // forward as it was: the approval keys (records and approvals they signed
-// must keep checking), the identity floor and the revoked-token list. A
-// state with no current approval key (one a version 1 build wrote) gets
-// one here, under the same id rule as the token key.
+// must keep checking), the identity floor, the revoked-token list and the
+// identity keys (Signer.rotate rekeys those after it). A state with no
+// current approval key (a build before Phase 4i wrote it) gets one here,
+// under the same id rule as the token key.
 func rotate(st State, gen uint64, now time.Time, maxTTL time.Duration, r io.Reader) (State, error) {
 	k, err := newKey(gen, now, r)
 	if err != nil {

@@ -89,6 +89,10 @@ type cellState struct {
 	cellReads int
 	// gatewayReads is each gateway read's revoked_after.
 	gatewayReads []uint64
+	// tamper, when set, changes the claims a worker sent before a gateway
+	// signs them: a gateway that answers with a good token for other
+	// claims.
+	tamper func(*sandboxtoken.Claims)
 }
 
 func (st *cellState) setRecord(k cluster.GatewayKeys) {
@@ -181,12 +185,24 @@ func (c *cellView) PublishGatewayKeys(_ context.Context, k cluster.GatewayKeys) 
 
 func (c *cellView) SignSandboxTokenAtGateway(ctx context.Context, req cluster.SandboxTokenSignRequest) (cluster.SandboxTokenSignResponse, error) {
 	c.st.mu.Lock()
-	gs := c.st.gateways
+	gs, tamper := c.st.gateways, c.st.tamper
 	c.st.mu.Unlock()
+	raw := req.Claims
+	if tamper != nil {
+		var claims sandboxtoken.Claims
+		if err := json.Unmarshal(raw, &claims); err != nil {
+			return cluster.SandboxTokenSignResponse{}, err
+		}
+		tamper(&claims)
+		var err error
+		if raw, err = json.Marshal(claims); err != nil {
+			return cluster.SandboxTokenSignResponse{}, err
+		}
+	}
 	err := error(cluster.ErrNoGateway)
 	for _, g := range gs {
 		var resp cluster.SandboxTokenSignResponse
-		if resp, err = g.SignSandboxTokenAtGatewayFor(ctx, c.SelfNodeID(), cluster.JoinRoleWorker, req.Claims); err == nil {
+		if resp, err = g.SignSandboxTokenAtGatewayFor(ctx, c.SelfNodeID(), cluster.JoinRoleWorker, raw); err == nil {
 			return resp, nil
 		}
 	}
@@ -810,6 +826,31 @@ func TestSignAtGatewayChecksTheAnswer(t *testing.T) {
 	other.AttachCluster(cluster.NewNoop("wkr-9", "http://wkr-9", ""))
 	if _, _, err := other.signSandboxTokenAtGateway(context.Background(), tokenClaims()); !errors.Is(err, ErrGatewaySigningOff) {
 		t.Fatalf("no gateway calls: %v", err)
+	}
+	// A gateway that answers with a good token, signed by a key this
+	// worker holds, for other claims than the worker asked for: another
+	// token id, or another sandbox this worker also owns. The worker
+	// refuses it and hands out no token (review S08).
+	rc.st.mu.Lock()
+	rc.st.placements["sb-2"] = cluster.Placement{SandboxID: "sb-2", OwnerNodeID: "wkr-1", OwnerRef: "team:payments"}
+	rc.st.mu.Unlock()
+	seedTokenSandbox(t, rc.wstore, "sb-2", "team:payments", models.SandboxStatusStarted)
+	for name, change := range map[string]func(*sandboxtoken.Claims){
+		"another token id": func(c *sandboxtoken.Claims) { c.TokenID, _ = sandboxtoken.NewTokenID() },
+		"another sandbox":  func(c *sandboxtoken.Claims) { c.SandboxID = "sb-2" },
+	} {
+		rc.st.mu.Lock()
+		rc.st.tamper = change
+		rc.st.mu.Unlock()
+		if tok, err := rc.issue(); err == nil || !strings.Contains(err.Error(), "does not take") || tok.Token != "" {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	rc.st.mu.Lock()
+	rc.st.tamper = nil
+	rc.st.mu.Unlock()
+	if _, err := rc.issue(); err != nil {
+		t.Fatalf("the same gateway, untampered: %v", err)
 	}
 	// A gateway whose Secret this worker's ring did not seal: its keys
 	// carry no entry the worker verifies.

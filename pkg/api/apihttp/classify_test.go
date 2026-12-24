@@ -1067,6 +1067,7 @@ func TestClassifyMoreRefusals(t *testing.T) {
 		{fmt.Errorf("pool: %w", service.ErrWarmPoolLimit), http.StatusConflict, 0, service.ErrWarmPoolLimit.Error()},
 		{fmt.Errorf("rotate: %w", cloudidentity.ErrNextKeyNotReady), http.StatusConflict, 0, "rotate: " + cloudidentity.ErrNextKeyNotReady.Error()},
 		{service.ErrIdentityRoleNotFound, http.StatusNotFound, 0, "identity role tag not found"},
+		{fmt.Errorf("rotate: %w", service.ErrIdentityAtGateways), http.StatusForbidden, 0, service.ErrIdentityAtGateways.Error()},
 		{models.ErrCustomDomainProofUnavailable, http.StatusServiceUnavailable, customDomainProofRetryAfterSeconds, models.ErrCustomDomainProofUnavailable.Error()},
 	} {
 		c := Classify(tc.err)
