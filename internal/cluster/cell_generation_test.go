@@ -8,7 +8,7 @@ import (
 
 // TestCellGenerationLoopMarker drives the leader's loop pass by hand on a
 // one-server cell that already has its first id:
-//   - with an older server in the cell (active version below 32) a pending
+//   - with an older server in the cell (active version below the gate) a pending
 //     marker stays pending and nothing is proposed: no replica may skip the
 //     op (mixed versions);
 //   - once the gate opens, the marker's op commits with the marker's nonce

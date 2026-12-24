@@ -75,9 +75,10 @@ note" below is that lane's design note, which goes with its own PRs.
   together, under `f.mu`.
 - New op `opSetCellGeneration{ID, From, CutIndex, Nonce, Reason}`, gated
   with `raftServersSupport(cellGenerationFSMOpsVersion, ...)` at the next
-  free version. Implementation: PR A uses version 32 and opcode 62. Open
-  PRs also claim 32 to 35, so whichever merges later moves to the next
-  free number. "The gate version" below means that number.
+  free version. Implementation: PR A uses opcode 65 and the next free
+  version on main; both are placeholders, because other PRs in flight
+  hold opcodes 59 to 64 and nearby versions, and the numbers are checked
+  again at each rebase. "The gate version" below means that version.
 - **Apply is a compare-and-set (P2-2).** If `current.ID != From`, nothing
   changes. Otherwise set `current`, with `Index` from the log, and push it
   on `history` (oldest dropped past 8). Apply reads only the command and
