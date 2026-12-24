@@ -790,6 +790,9 @@ type LinkServerConfig struct {
 	// in the sync answer (LinkInfo.Lanes). 0 means DefaultLinkLanes; 1
 	// is one session per gateway, as before lanes.
 	Lanes int
+	// OnLink runs when a gateway opens a session, after it is registered
+	// and before any of its streams is served.
+	OnLink func(gatewayID string, lane int)
 	// OnUnlink runs when a gateway's last session ends and no newer
 	// session replaced it: its cached clients and reports go with it.
 	OnUnlink func(gatewayID string)
@@ -968,7 +971,9 @@ func (s *LinkServer) Serve(ln net.Listener) {
 func (s *LinkServer) accept(raw net.Conn) {
 	_ = raw.SetDeadline(time.Now().Add(internalTLSHandshakeTimeout))
 	lane := 0
-	conn := tls.Server(raw, s.tlsConfig(&lane))
+	// Tracked by the role pins (ca_pins.go): a pins change that refuses
+	// the gateway closes the session.
+	conn := s.cfg.TLS.serverConn(raw, s.tlsConfig(&lane))
 	if err := conn.HandshakeContext(s.ctx); err != nil {
 		if errors.Is(err, errLinkAimMissed) {
 			linkSessionRefusals.Add("aimed_elsewhere", 1)
@@ -977,7 +982,7 @@ func (s *LinkServer) accept(raw net.Conn) {
 		} else {
 			linkSessionRefusals.Add("handshake", 1)
 		}
-		_ = raw.Close()
+		_ = conn.Close()
 		return
 	}
 	_ = raw.SetDeadline(time.Time{})
@@ -1004,6 +1009,9 @@ func (s *LinkServer) accept(raw net.Conn) {
 	}
 	sess := &linkSession{peerID: peerID, lane: lane, mux: mux, started: time.Now(), leaf: leaf}
 	s.reg.put(sess)
+	if s.cfg.OnLink != nil {
+		s.cfg.OnLink(peerID, lane)
+	}
 	if s.cfg.Logger != nil {
 		s.cfg.Logger.Info("cluster link: gateway linked", "peer", peerID, "lane", lane, "remote", raw.RemoteAddr().String())
 	}
@@ -1566,7 +1574,15 @@ func (c *LinkClient) dial(ctx context.Context, endpoint string, target linkTarge
 		if target.lane > 0 {
 			tlsCfg.NextProtos = append(tlsCfg.NextProtos, linkLaneALPN(target.lane))
 		}
+		// The base check first: with role pins, clientConfig's own
+		// VerifyConnection is the pin check, and an aimed dial keeps it.
+		base := tlsCfg.VerifyConnection
 		tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			if base != nil {
+				if err := base(cs); err != nil {
+					return err
+				}
+			}
 			if len(cs.PeerCertificates) == 0 {
 				return errors.New("no orchestrator certificate")
 			}
@@ -1583,9 +1599,15 @@ func (c *LinkClient) dial(ctx context.Context, endpoint string, target linkTarge
 		_ = raw.Close()
 		return nil, fmt.Errorf("cluster link: lane %d needs an aim, and %q cannot be aimed at", target.lane, target.id)
 	}
-	conn := tls.Client(raw, tlsCfg)
+	conn := c.cfg.TLS.clientConn(raw, tlsCfg)
 	if err := conn.HandshakeContext(dialCtx); err != nil {
-		_ = raw.Close()
+		_ = conn.Close()
+		// A pin refusal is no aim miss: the node is who it says, and its
+		// CA may not sign its role. The redial backs off as for any
+		// failure.
+		if errors.Is(err, ErrCAPinRefused) {
+			return nil, fmt.Errorf("tls handshake: %w", err)
+		}
 		if errors.Is(err, errLinkLaneUnconfirmed) {
 			linkLanesUnconfirmed.Add(1)
 			c.infos.endLanes(target.id)
@@ -1648,27 +1670,19 @@ func (c *LinkClient) Info() LinkInfo { return c.infos.view() }
 func (c *LinkClient) syncLoop(ctx context.Context, sess *linkSession) {
 	t := time.NewTicker(linkSyncEvery)
 	defer t.Stop()
-	// held is the report hash the node's last answer says it holds;
-	// fullAt is when the last full report went (linkReportToSend).
-	var held string
-	var fullAt time.Time
+	// sender picks each report's form from the node's last answer: the
+	// hash only, the changes, or the full list (linkReportSender).
+	var sender linkReportSender
 	for {
 		var report LinkReport
 		if c.cfg.Report != nil {
 			report = c.cfg.Report()
 		}
 		now := time.Now()
-		send := linkReportToSend(report, held, now.Sub(fullAt))
+		send := sender.next(report, now)
 		info, err := linkSyncOnce(ctx, sess, send)
-		held = ""
+		sender.answered(info, err, send, report.Members, now)
 		if err == nil {
-			held = info.ReportHash
-			if send.Same {
-				linkReportsSent.Add("same", 1)
-			} else {
-				fullAt = now
-				linkReportsSent.Add("full", 1)
-			}
 			c.infos.put(info, time.Now())
 			c.noteUnlinked()
 			// The answer may name a node no loop can cover yet.

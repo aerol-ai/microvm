@@ -293,3 +293,36 @@ func TestClusterLeaderReadWithNoLeader(t *testing.T) {
 		t.Fatalf("LeaderAPIURL = %q, want empty", got)
 	}
 }
+
+// The leader's own-copy owner reads wait for its term's barrier
+// (LeaderReadReady): right after an election its copy can name the owner
+// from before a failover, and the router would route to it or answer 404.
+// A refused barrier is an error the router answers 503, never the copy.
+func TestClusterLeaderOwnerReadsWaitForTheTermBarrier(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name       string
+		barrierErr error
+		want       error
+	}{
+		{name: "ready", want: nil},
+		{name: "not ready", barrierErr: errors.New("quorum lost"), want: ErrLeaderReadNotReady},
+	} {
+		h := newHookLeader(4)
+		h.barrierErr = tc.barrierErr
+		h.fsm.placements["sb-1"] = Placement{SandboxID: "sb-1", OwnerNodeID: "worker-b", OwnerRef: "acct-a", Name: "box", OwnerEpoch: 2}
+		h.fsm.nameIndex[QualifiedSandboxName("acct-a", "box")] = "sb-1"
+
+		_, owner, err := h.LeaderOwnerOf(ctx, "sb-1")
+		if tc.want == nil && (err != nil || owner.NodeID != "worker-b") || tc.want != nil && (!errors.Is(err, tc.want) || owner.NodeID != "") {
+			t.Errorf("%s: LeaderOwnerOf = %+v, %v; want %v", tc.name, owner, err, tc.want)
+		}
+		id, owner, err := h.LeaderOwnerOfName(ctx, "acct-a", "box")
+		if tc.want == nil && (err != nil || id != "sb-1" || owner.NodeID != "worker-b") || tc.want != nil && (!errors.Is(err, tc.want) || id != "") {
+			t.Errorf("%s: LeaderOwnerOfName = %q, %+v, %v; want %v", tc.name, id, owner, err, tc.want)
+		}
+		if got := h.barriers.Load(); tc.want == nil && got != 1 || tc.want != nil && got != 2 {
+			t.Errorf("%s: %d barriers; a ready term runs one, a refused term one per read", tc.name, got)
+		}
+	}
+}

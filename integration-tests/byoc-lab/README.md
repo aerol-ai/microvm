@@ -49,8 +49,9 @@ step fails.
 | `members` | A lists every B gateway and worker as alive. |
 | `create-exec` | A sandbox made through a B gateway runs a command. |
 | `failover` | A create works after A's Raft leader pod is deleted, and again after a B gateway pod is deleted. |
-| `drain` | A worker holding a sandbox is decommissioned through the link. It leaves, B is Ready again, and a create works. |
+| `drain` | A worker holding a sandbox is decommissioned through the link. It leaves, B has its minimum of Serving workers again besides the drained one (B's phase counts only gateways and servers), and a create works. |
 | `previews` | B's gateways run the chart's edge (`edge.enabled`, domain `byoc.test`, a self-signed issuer). A server in a sandbox on port 8080 gets a URL, and the URL answers through the edge. |
+| `abandoned` | The worker holding a sandbox is deleted on A with force while its pod still runs, so the sandbox is left on a deleted node. A DELETE through a B gateway answers 204: the gateway runs it and sends it to A as its own proposal, and its log has the audit line naming the caller. Then a GET and a second DELETE answer 404, the sandbox's preview URL (a port exposed before the delete) first answers the 503 "in flux" route the orphaned placement gets, then ends in the edge's own 404 "Sandbox not found", the worker's AerolNode and pod go, and a new worker serves: B has its minimum of Serving workers besides the deleted one. The report notes how long the sandbox's container still ran after the 204: sandboxd does not act on its own node's deletion, so it runs until the operator retires the pod. |
 | `upgrade` | A second build. Only A's `spec.version` is raised. A's servers and B's nodes both move to it. B, still asking for the old version, rolls nothing back. |
 
 `check` runs every step but `upgrade`, which builds a second set of
@@ -88,3 +89,9 @@ BYOC_LAB_NETEM= integration-tests/byoc-lab/lab.sh /tmp/byoc-lab netem
   `dataRing.wrappedKeySecret` and `dataRing.keyStoreSecret`. A's servers
   are not a stand-in: they hold the control ring alone, as a real cell's
   do, and the lab leaves `controlOnly.insecureSharedRing` off.
+- **Role pins.** The lab has one CA, A's own, which signs every role, so
+  B's install sets `insecureNoRolePins: true` and its nodes join with
+  tokens. A real install sets `cluster.externalCA` with `rolePins`: the
+  customer's root signs one CA for the orchestrator and one for the
+  gateways and workers, and every node checks which may sign which role.
+  Only a lab runs a remote cell without pins.

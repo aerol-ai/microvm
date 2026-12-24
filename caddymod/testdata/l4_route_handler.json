@@ -1,0 +1,7 @@
+{
+  "handler": "aerolvm_route",
+  "name": "{l4.tls.server_name}.rt.internal.",
+  "port": "443",
+  "refresh": "1s",
+  "resolver": "127.0.0.1:53053"
+}

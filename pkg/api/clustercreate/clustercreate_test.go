@@ -581,6 +581,7 @@ func TestPrepare_ForwardedHeaderValidation(t *testing.T) {
 	t.Run("wrong_target_rejected", func(t *testing.T) {
 		r := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil)
 		r.Header.Set(HeaderTarget, "node-b")
+		r.Header.Set(cluster.HeaderForwarded, "1")
 		w := httptest.NewRecorder()
 		var status int
 		_, ok := Prepare(w, r, svc, baseReq, func(_ http.ResponseWriter, code int, _, _ string) {
@@ -597,6 +598,7 @@ func TestPrepare_ForwardedHeaderValidation(t *testing.T) {
 	t.Run("forwarded_missing_id_rejected", func(t *testing.T) {
 		r := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil)
 		r.Header.Set(HeaderTarget, "node-a")
+		r.Header.Set(cluster.HeaderForwarded, "1")
 		w := httptest.NewRecorder()
 		var status int
 		_, ok := Prepare(w, r, svc, baseReq, func(_ http.ResponseWriter, code int, _, _ string) {
@@ -613,6 +615,7 @@ func TestPrepare_ForwardedHeaderValidation(t *testing.T) {
 	t.Run("forwarded_self_with_id_accepted", func(t *testing.T) {
 		r := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil)
 		r.Header.Set(HeaderTarget, "node-a")
+		r.Header.Set(cluster.HeaderForwarded, "1")
 		r.Header.Set(HeaderID, "sb-fixed")
 		w := httptest.NewRecorder()
 		decision, ok := Prepare(w, r, svc, baseReq, nil, PrepareOptions{})
@@ -721,6 +724,11 @@ func TestPrepare_GuardsAndPlacementBranches(t *testing.T) {
 			// with a machine-readable code and no Retry-After (re-create, do
 			// not wait); it bypasses the caller's writeError.
 			{name: "artifact_node_unavailable", err: cluster.ErrArtifactNodeUnavailable, wantStatus: http.StatusServiceUnavailable, wantCode: models.ErrorCodeArtifactNodeUnavailable},
+			// Phase 3 item 4: a remote-mode node whose cell is cut off
+			// answers 503 orchestrator_unreachable with Retry-After, not
+			// the generic 500. Nothing was reserved: a retry is safe.
+			{name: "orchestrator_unreachable", err: fmt.Errorf("%w: no cell node in view", cluster.ErrOrchestratorUnreachable),
+				wantStatus: http.StatusServiceUnavailable, wantRetryAfter: strconv.Itoa(cluster.OrchestratorUnreachableRetryAfterSeconds), wantCode: models.ErrorCodeOrchestratorUnreachable},
 		}
 
 		for _, tc := range tests {
@@ -805,6 +813,7 @@ func TestPrepareLocalImageCoverageBranches(t *testing.T) {
 		svc := testServiceWithCluster(stub)
 		r := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil)
 		r.Header.Set(HeaderTarget, "worker-b")
+		r.Header.Set(cluster.HeaderForwarded, "1")
 		decision, ok := Prepare(httptest.NewRecorder(), r, svc, models.CreateSandboxRequest{
 			Image: docker.BuiltImageNamespace + "/abc:latest",
 		}, nil, PrepareOptions{})
@@ -1080,6 +1089,11 @@ func TestPrepare_ReservePaths(t *testing.T) {
 				wantStatus: http.StatusServiceUnavailable, wantRetryAfter: strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds), wantNot: []string{"127.0.0.1", "deadline", "timed out"}, wantMessage: "cluster: reserve placement failed: a call between cluster nodes failed; retry shortly"},
 			{name: "reserve_deadline_on_this_node", err: fmt.Errorf("raft apply: %w", context.DeadlineExceeded),
 				wantStatus: http.StatusServiceUnavailable, wantRetryAfter: strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds), wantNot: []string{"deadline"}, wantMessage: "cluster: reserve placement failed: a call between cluster nodes failed; retry shortly"},
+			// A remote-mode node whose cell is cut off: the agent wraps the
+			// refused dial, and the answer is the cut's, not the peer-call
+			// one (Phase 3 item 4).
+			{name: "orchestrator_unreachable", err: fmt.Errorf("%w: %w", cluster.ErrOrchestratorUnreachable, peer.refused),
+				wantStatus: http.StatusServiceUnavailable, wantRetryAfter: strconv.Itoa(cluster.OrchestratorUnreachableRetryAfterSeconds), wantNot: []string{"127.0.0.1", "refused"}, wantMessage: apihttp.OrchestratorUnreachableMessage},
 		}
 
 		for _, tc := range tests {

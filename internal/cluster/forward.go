@@ -3,9 +3,11 @@ package cluster
 import (
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -116,23 +118,34 @@ func (pc *proxyCache) getForPeer(nodeID, baseURL string, rt http.RoundTripper) (
 // it stamps the forward markers and records a failed forward at the edge.
 // pc, when set, logs a failed forward (its own may be nil: a caller that
 // sets its own ErrorHandler logs for itself).
+//
+// It uses Rewrite, never a Director. The proxy removes every header the
+// client's Connection header names, and it does that after a Director but
+// before Rewrite. So with a Director a client could remove what the
+// Director had just set, such as the forward marker. Here the markers are
+// set after that step, and a client can remove only its own headers.
 func newPeerReverseProxy(baseURL string, rt http.RoundTripper, pc *proxyCache) (*httputil.ReverseProxy, error) {
 	target, err := url.Parse(baseURL)
 	if err != nil {
 		return nil, err
 	}
 	return &httputil.ReverseProxy{
-		Director: func(req *http.Request) {
-			req.URL.Scheme = target.Scheme
-			req.URL.Host = target.Host
-			req.Host = target.Host
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.Out.URL.Scheme = target.Scheme
+			pr.Out.URL.Host = target.Host
+			pr.Out.Host = target.Host
+			// The query goes on as the client sent it, as it did with a
+			// Director: Rewrite would drop the parameters Go cannot parse.
+			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
+			keepClusterHeaders(pr)
+			keepForwardedHeaders(pr)
 			// Mark forwarded so the receiving node can detect a forwarding
 			// loop (would happen if its placement view is stale and it
 			// thinks the request belongs back at us). Receiver returns 421
 			// if it sees the header AND would forward again. StampForward
 			// also carries the selected team and the correlation id, the
 			// same markers every other forward path sets.
-			stampForwardFromContext(req)
+			stampForwardFromContext(pr.Out)
 		},
 		Transport: rt,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -148,9 +161,67 @@ func newPeerReverseProxy(baseURL string, rt http.RoundTripper, pc *proxyCache) (
 	}, nil
 }
 
+// keepClusterHeaders puts back the X-Cluster-* headers the edge set on the
+// inbound request before it forwarded it (the create target pair, the
+// template and list markers, this node's id) when the client named them in
+// Connection. The edge set them, or a live peer did: pkg/api refuses an
+// X-Cluster-* header from anyone else before any handler runs.
+func keepClusterHeaders(pr *httputil.ProxyRequest) {
+	for name, values := range pr.In.Header {
+		if strings.HasPrefix(name, clusterHeaderPrefix) {
+			pr.Out.Header[name] = slices.Clone(values)
+		}
+	}
+}
+
+// clusterHeaderPrefix starts every cluster control header, in Go's
+// canonical form (the form http.Header keys take).
+const clusterHeaderPrefix = "X-Cluster-"
+
+// keepForwardedHeaders sends X-Forwarded-For, X-Forwarded-Host,
+// X-Forwarded-Proto and Forwarded as a Director-mode proxy did: Rewrite
+// removes them all, and the peer reads them (Daytona's base URL takes
+// X-Forwarded-Host and X-Forwarded-Proto). A header the client named in
+// Connection stays removed, as before; X-Forwarded-For gains this hop's
+// client address.
+func keepForwardedHeaders(pr *httputil.ProxyRequest) {
+	for _, name := range []string{"Forwarded", "X-Forwarded-Host", "X-Forwarded-Proto"} {
+		if v, ok := pr.In.Header[name]; ok && !namedInConnection(pr.In.Header, name) {
+			pr.Out.Header[name] = slices.Clone(v)
+		}
+	}
+	var prior []string
+	if !namedInConnection(pr.In.Header, "X-Forwarded-For") {
+		prior = pr.In.Header["X-Forwarded-For"]
+	}
+	clientIP, _, err := net.SplitHostPort(pr.In.RemoteAddr)
+	switch {
+	case err == nil && len(prior) > 0:
+		pr.Out.Header.Set("X-Forwarded-For", strings.Join(prior, ", ")+", "+clientIP)
+	case err == nil:
+		pr.Out.Header.Set("X-Forwarded-For", clientIP)
+	case len(prior) > 0:
+		pr.Out.Header["X-Forwarded-For"] = slices.Clone(prior)
+	}
+}
+
+// namedInConnection reports whether h's Connection header names the header
+// name: a comma-separated token list, compared without case.
+func namedInConnection(h http.Header, name string) bool {
+	for _, v := range h["Connection"] {
+		for _, token := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ForwardHTTP reverse-proxies r to target and writes the response into w. The
-// PAT bearer header is preserved (httputil.ReverseProxy passes through
-// headers by default; we only strip hop-by-hop ones).
+// caller's credential goes on as it came (httputil.ReverseProxy passes
+// headers through; it removes only hop-by-hop ones, and those the client
+// named in Connection, which pkg/api refuses for a credential).
 //
 // NodeID and InternalURL are required. The proxy transport is taken from the
 // per-peer client cache, which pins the TLS leaf to node:<NodeID>.
@@ -167,6 +238,18 @@ func newPeerReverseProxy(baseURL string, rt http.RoundTripper, pc *proxyCache) (
 func (c *Cluster) ForwardHTTP(target Endpoint, w http.ResponseWriter, r *http.Request) {
 	SetPeerNodeIDHeader(r, c.nodeID)
 	forwardHTTPWithMetrics(c.mtlsProxies, c.ClientForPeer, target, w, r)
+}
+
+// NewPeerForwarder returns the forward ForwardHTTP runs, for node selfNodeID
+// over peerClient's node-pinned clients, with a proxy cache of its own. It
+// is for code that holds peer clients but no Cluster: pkg/api's tests send
+// a request through the real peer proxy with it.
+func NewPeerForwarder(selfNodeID string, peerClient func(nodeID string) *http.Client) func(Endpoint, http.ResponseWriter, *http.Request) {
+	proxies := newProxyCache(nil)
+	return func(target Endpoint, w http.ResponseWriter, r *http.Request) {
+		SetPeerNodeIDHeader(r, selfNodeID)
+		forwardHTTPWithMetrics(proxies, peerClient, target, w, r)
+	}
 }
 
 func forwardHTTPWithMetrics(mtlsProxies *proxyCache, peerClient func(string) *http.Client, target Endpoint, w http.ResponseWriter, r *http.Request) {

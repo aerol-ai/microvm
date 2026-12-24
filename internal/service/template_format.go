@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"errors"
-	"slices"
 	"time"
 
 	"github.com/aerol-ai/microvm/pkg/firecracker"
@@ -92,20 +91,38 @@ func (s *Service) claimTemplateResave(templateID string) bool {
 	return !held
 }
 
-// templateResavesPending lists the templates whose snapshot a re-save is
-// queued for or saving now, with when each was queued. A template held off
-// after a failed save is not pending: its snapshot stays as it is.
-func (s *Service) templateResavesPending() map[string]time.Time {
+// templateResaveWait is the re-saves as a count sees them: the templates a
+// re-save is queued for or saving now, the one being saved, and when the
+// worker took it (zero between saves). A template held off after a failed
+// save is not pending: its snapshot stays as it is.
+type templateResaveWait struct {
+	pending     map[string]struct{}
+	saving      string
+	savingSince time.Time
+}
+
+func (s *Service) templateResavesPending() templateResaveWait {
 	s.templateResaveMu.Lock()
 	defer s.templateResaveMu.Unlock()
-	pending := make(map[string]time.Time, len(s.templateResaveQueue)+1)
+	wait := templateResaveWait{pending: make(map[string]struct{}, len(s.templateResaveQueue)+1)}
 	for _, id := range s.templateResaveQueue {
-		pending[id] = s.templateResaveSince[id]
+		wait.pending[id] = struct{}{}
 	}
 	if s.templateResaveSaving != "" {
-		pending[s.templateResaveSaving] = s.templateResaveSince[s.templateResaveSaving]
+		wait.pending[s.templateResaveSaving] = struct{}{}
+		wait.saving, wait.savingSince = s.templateResaveSaving, s.templateResaveSavingSince
 	}
-	return pending
+	return wait
+}
+
+// stuck reports whether the save running now has had longer than limit.
+// Every pending template waits on that one save (one worker saves them in
+// turn), so it is the only clock: a long queue that keeps moving is never
+// stuck, and a save that hangs makes the whole queue stuck after one limit.
+// The time counts from when the worker took the template, so a wait for
+// the template's snapshot lock counts too.
+func (w templateResaveWait) stuck(now time.Time, limit time.Duration) bool {
+	return !w.savingSince.IsZero() && now.Sub(w.savingSince) >= limit
 }
 
 // releaseTemplateResave lets go of the flag: at once when the save worked
@@ -147,10 +164,6 @@ func (s *Service) queueTemplateResave(templateID string) {
 	s.templateResaveMu.Lock()
 	defer s.templateResaveMu.Unlock()
 	s.templateResaveQueue = append(s.templateResaveQueue, templateID)
-	if s.templateResaveSince == nil {
-		s.templateResaveSince = map[string]time.Time{}
-	}
-	s.templateResaveSince[templateID] = time.Now()
 	if s.templateResaveRunning {
 		return
 	}
@@ -167,16 +180,14 @@ func (s *Service) queueTemplateResave(templateID string) {
 // (#1792) once more. That count left out the templates queued here, as a
 // re-save can give a template a writable-root snapshot and so settle it
 // (countTemplatesNeedingRecreate); now their new snapshots are known.
+//
+// Each save also arms a timer for its time limit. A save still running
+// then is stuck (flagStuckTemplateResave), and the node says so at once,
+// not only when someone lists templates.
 func (s *Service) drainTemplateResaves() {
 	defer s.templateRebuildWG.Done()
 	for {
 		s.templateResaveMu.Lock()
-		// The template saved last is no longer pending: its row holds its
-		// new snapshot, or its old one after a failed save. Unless a create
-		// queued it again once its flag was let go: that is a new wait.
-		if !slices.Contains(s.templateResaveQueue, s.templateResaveSaving) {
-			delete(s.templateResaveSince, s.templateResaveSaving)
-		}
 		if len(s.templateResaveQueue) == 0 {
 			s.templateResaveQueue = nil
 			s.templateResaveSaving = ""
@@ -188,15 +199,59 @@ func (s *Service) drainTemplateResaves() {
 		templateID := s.templateResaveQueue[0]
 		s.templateResaveQueue = s.templateResaveQueue[1:]
 		s.templateResaveSaving = templateID
+		s.templateResaveSavingSince = time.Now()
+		s.templateResaveSaveSeq++
+		seq := s.templateResaveSaveSeq
 		s.templateResaveMu.Unlock()
 
-		err := s.withTemplateSnapshotLock(templateID, s.templateSaveTimeout(), func(ctx context.Context) error {
+		limit := s.templateSaveTimeout()
+		stuckTimer := time.AfterFunc(limit, func() { s.flagStuckTemplateResave(templateID, seq, limit) })
+		err := s.withTemplateSnapshotLock(templateID, limit, func(ctx context.Context) error {
 			return s.resaveTemplateSnapshotLocked(ctx, templateID)
 		})
+		stuckTimer.Stop()
+		s.endTemplateResave(templateID)
 		s.releaseTemplateResave(templateID, err)
 		if err != nil && !errors.Is(err, errTemplateMovedOn) {
 			s.logger.Warn("template snapshot not saved again; it keeps its old snapshot until a create or the next start asks again",
 				"template_id", templateID, "error", err)
 		}
+	}
+}
+
+// flagStuckTemplateResave runs when save seq has had its whole time limit.
+// If it still runs (a save that does not stop at its deadline, or a long
+// wait for the template's snapshot lock), it says so: a warning that names
+// the template, even one that needs no recreate, the stuck gauge, and a
+// count, so the templates that wait behind it are counted now. The gauge
+// is set under the queue's lock, as endTemplateResave clears it, so a
+// timer that fires as the save ends cannot leave it set.
+func (s *Service) flagStuckTemplateResave(templateID string, seq uint64, limit time.Duration) {
+	s.templateResaveMu.Lock()
+	stuck := s.templateResaveSaveSeq == seq && !s.templateResaveSavingSince.IsZero()
+	waiting := len(s.templateResaveQueue)
+	if stuck {
+		s.templateResaveStuck = true
+		templateResavesStuckGauge.Set(1)
+	}
+	s.templateResaveMu.Unlock()
+	if !stuck {
+		return
+	}
+	s.logger.Warn("template snapshot re-save has run past its time limit; the re-saves queued behind it wait for it",
+		"template_id", templateID, "limit", limit.String(), "queued_behind_it", waiting)
+	s.flagTemplatesNeedingRecreateFromStore(context.Background(), "a template re-save ran past its time limit")
+}
+
+// endTemplateResave marks the save running now as ended, and clears the
+// stuck gauge if that save had set it.
+func (s *Service) endTemplateResave(templateID string) {
+	s.templateResaveMu.Lock()
+	defer s.templateResaveMu.Unlock()
+	s.templateResaveSavingSince = time.Time{}
+	if s.templateResaveStuck {
+		s.templateResaveStuck = false
+		templateResavesStuckGauge.Set(0)
+		s.logger.Info("the template snapshot re-save that ran past its time limit has ended", "template_id", templateID)
 	}
 }

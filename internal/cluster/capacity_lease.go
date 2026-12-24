@@ -380,7 +380,8 @@ func (c *capacityLeaseCache) putReported(nodeID string, snap capacity.Snapshot, 
 		c.leases[nodeID] = capacityLease{snapshot: snap, updated: updated, mark: mark}
 	}
 	c.mu.Unlock()
-	c.zones.recordFact(nodeID, nodeFact{zone: memberZone(Member{Capacity: snap}), leaseFile: snap.OwnershipLeaseFile})
+	c.zones.recordFact(nodeID, nodeFact{zone: memberZone(Member{Capacity: snap}), leaseFile: snap.OwnershipLeaseFile,
+		lease: reportedOwnershipLease(snap.OwnershipLeaseMS)})
 	if marked {
 		c.unreported.reported(nodeID, mark)
 	}
@@ -412,6 +413,41 @@ func (c *capacityLeaseCache) lastKnownLeaseFile(nodeID string) bool {
 		return false
 	}
 	return c.zones.leaseFileOf(nodeID)
+}
+
+// maxReportedOwnershipLease bounds the ownership lease a node may report:
+// the leader waits twice the longest one, so a broken or hostile node must
+// not stop every failover in the cell for longer than this.
+const maxReportedOwnershipLease = time.Hour
+
+// reportedOwnershipLease is a reported lease in milliseconds as a duration,
+// within 0 and maxReportedOwnershipLease.
+func reportedOwnershipLease(ms int64) time.Duration {
+	if ms <= 0 {
+		return 0
+	}
+	if ms >= maxReportedOwnershipLease.Milliseconds() {
+		return maxReportedOwnershipLease
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+// ownershipLeaseOf is nodeID's own ownership lease, as its last heartbeat
+// to this server said, or 0 when it never said.
+func (c *capacityLeaseCache) ownershipLeaseOf(nodeID string) time.Duration {
+	if c == nil {
+		return 0
+	}
+	return c.zones.leaseOf(nodeID)
+}
+
+// longestRecentOwnershipLease is the longest ownership lease a node told
+// this server at or after since, leaving out the nodes skip names, or 0.
+func (c *capacityLeaseCache) longestRecentOwnershipLease(since time.Time, skip func(string) bool) time.Duration {
+	if c == nil {
+		return 0
+	}
+	return c.zones.longestLeaseSince(since, skip)
 }
 
 // lastHeard is when nodeID's last heartbeat reached this server (C19).
@@ -542,6 +578,19 @@ func (c *capacityLeaseCache) hasLease(nodeID string) bool {
 	defer c.mu.RUnlock()
 	_, ok := c.leases[nodeID]
 	return ok
+}
+
+// heardWithin reports whether nodeID's capacity reached this server inside
+// its lease TTL: for a node behind the link, its own link to the cell
+// (liveness.go).
+func (c *capacityLeaseCache) heardWithin(nodeID string, now time.Time) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	lease, ok := c.leases[nodeID]
+	return ok && now.Sub(lease.updated) <= c.ttl
 }
 
 // staleness orders the fetch queue: the peer closest to losing its lease goes

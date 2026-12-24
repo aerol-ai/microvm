@@ -84,6 +84,11 @@ type handlers struct {
 	// the first read of its state. Tests only: it lets one put the watcher
 	// ahead of that read without relying on scheduling. Nil in production.
 	testAfterSubmit func(devboxID string, ref execRef)
+	// testBeforeStatusSleep, when set, runs in waitForDevboxStatus after a
+	// read that found the devbox still changing, just before the wait
+	// sleeps. Tests only: a client can leave at that point, not on a timer
+	// that may end during the read. Nil in production.
+	testBeforeStatusSleep func(id string)
 	// legacyDevboxIDsUntil ends the window in which a create still looks
 	// for a devbox under the unkeyed id older servers derived
 	// (legacyDevboxIDWindow).

@@ -315,3 +315,30 @@ func TestRepairLayer4ReadyKeepsAConcurrentlyInsertedSNIRoute(t *testing.T) {
 		t.Fatal("a successful repair keeps the ready latch true")
 	}
 }
+
+// The edge audit (#1967) repairs layer4 through RepairLayer4Ready, not by
+// clearing the latch: after the edge restarts alone, tls-mux comes back with
+// its fallback while the latch stays set, and the expose path's
+// EnsureLayer4Ready stays one atomic load that never reaches Caddy.
+func TestEdgeAuditRepairsLayer4WithTheLatchSet(t *testing.T) {
+	e, url := newRestartingEdge(t)
+	svc := edgeAuditService(t, e, url, false, false)
+	ctx := context.Background()
+	e.restart()
+	if err := svc.AuditEdge(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if cfg := e.config(t); !strings.Contains(cfg, `"tls-mux"`) || !strings.Contains(cfg, "127.0.0.1:8443") {
+		t.Fatalf("tls-mux and its fallback not put back:\n%s", cfg)
+	}
+	if !svc.l4Ready.Load() {
+		t.Fatal("the audit cleared the latch")
+	}
+	e.take()
+	if err := svc.EnsureLayer4Ready(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if writes, gets := e.take(); len(writes)+len(gets) != 0 {
+		t.Fatalf("the latched fast path reached Caddy: writes %v, gets %v", writes, gets)
+	}
+}
