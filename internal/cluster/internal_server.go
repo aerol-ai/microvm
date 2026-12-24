@@ -148,7 +148,7 @@ func (s *internalServer) registerRoutes(mux routeMux, applyHandler func(context.
 			// every answer, a refusal included, carries the id.
 			gate := s.cellGenerationGate()
 			if gate != nil {
-				cur, _, _ := gate.cellGenerationServing()
+				cur, _, _ := gate.CellGenerationServing()
 				stampCellGeneration(w, cur.ID)
 			}
 			peerID, ok := s.authorizePeerRequest(w, r)
@@ -171,7 +171,7 @@ func (s *internalServer) registerRoutes(mux routeMux, applyHandler func(context.
 				serve(w, r, peerID)
 				return
 			}
-			serve(w, r.WithContext(contextWithCellGenerationStart(r.Context(), startID)), peerID)
+			serve(w, r.WithContext(ContextWithCellGenerationStart(r.Context(), startID)), peerID)
 			checkCellGenerationStraddle(gate, startID, s.logError)
 		}))
 	}

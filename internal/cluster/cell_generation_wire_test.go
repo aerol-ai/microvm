@@ -20,7 +20,7 @@ type fakeGenGate struct {
 	leaderHist []CellGeneration
 }
 
-func (g *fakeGenGate) cellGenerationServing() (CellGeneration, bool, bool) {
+func (g *fakeGenGate) CellGenerationServing() (CellGeneration, bool, bool) {
 	if len(g.hist) == 0 {
 		return CellGeneration{}, false, g.ready
 	}
@@ -166,11 +166,11 @@ func TestCellGenerationMovedAndStraddle(t *testing.T) {
 	a, b := genID('a'), genID('b')
 	g := &fakeGenGate{hist: []CellGeneration{{ID: a, Reason: CellGenerationBootstrap}}, ready: true}
 	c := &genGateClient{Noop: &Noop{}, fakeGenGate: g}
-	ctx := contextWithCellGenerationStart(context.Background(), a)
+	ctx := ContextWithCellGenerationStart(context.Background(), a)
 	if CellGenerationMoved(ctx, c) || CellGenerationMoved(context.Background(), c) || CellGenerationMoved(ctx, &Noop{}) {
 		t.Fatal("moved with no move")
 	}
-	if CellGenerationMoved(contextWithCellGenerationStart(context.Background(), ""), c) {
+	if CellGenerationMoved(ContextWithCellGenerationStart(context.Background(), ""), c) {
 		t.Fatal("a first id under a none request counted as a move")
 	}
 	before := expvarMapValue(cellGenerationMismatch, "straddle")

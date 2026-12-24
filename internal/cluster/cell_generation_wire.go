@@ -52,16 +52,18 @@ var cellGenerationMismatch = expvar.NewMap("aerolvm_cluster_generation_mismatch_
 
 // cellGenerationGate is what the wrapper reads; *Cluster implements it.
 type cellGenerationGate interface {
-	// cellGenerationServing is the current id, whether there is one, and
+	// CellGenerationServing is the current id, whether there is one, and
 	// whether this server may answer agents at all (no marker pending and
 	// caught up after its restart).
-	cellGenerationServing() (cur CellGeneration, hasID, ready bool)
+	CellGenerationServing() (cur CellGeneration, hasID, ready bool)
 	// cellGenerationLeaderHistory is the history once this server has
 	// passed its term's barrier as leader; ErrNotLeader on a follower.
 	cellGenerationLeaderHistory(ctx context.Context) ([]CellGeneration, error)
 }
 
-func (c *Cluster) cellGenerationServing() (CellGeneration, bool, bool) {
+// CellGenerationServing is the id this server serves nodes under: the
+// current id, whether there is one, and whether it may answer nodes at all.
+func (c *Cluster) CellGenerationServing() (CellGeneration, bool, bool) {
 	cur, ok := c.fsm.cellGenerationCurrent()
 	return cur, ok, !c.cellGenerationMarkerPending() && c.PlacementViewCaughtUp()
 }
@@ -107,7 +109,7 @@ func stampCellGeneration(w http.ResponseWriter, id string) {
 // when it has answered. The probe route is answered here, never by a
 // handler.
 func admitCellGeneration(gate cellGenerationGate, w http.ResponseWriter, r *http.Request, probe bool) (string, bool) {
-	cur, hasID, ready := gate.cellGenerationServing()
+	cur, hasID, ready := gate.CellGenerationServing()
 	stampCellGeneration(w, cur.ID)
 	raw := r.Header.Get(HeaderCellGenerationSeen)
 	if raw == "" {
@@ -225,9 +227,9 @@ func answerCellGenerationProbe(gate cellGenerationGate, w http.ResponseWriter, r
 
 type cellGenerationStartKey struct{}
 
-// contextWithCellGenerationStart carries the id a node's request was
+// ContextWithCellGenerationStart carries the id a node's request was
 // admitted under to the handler.
-func contextWithCellGenerationStart(ctx context.Context, id string) context.Context {
+func ContextWithCellGenerationStart(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, cellGenerationStartKey{}, id)
 }
 
@@ -242,11 +244,13 @@ func CellGenerationMoved(ctx context.Context, c Client) bool {
 	if !ok || start == "" {
 		return false
 	}
-	gate, ok := c.(cellGenerationGate)
+	gate, ok := c.(interface {
+		CellGenerationServing() (CellGeneration, bool, bool)
+	})
 	if !ok {
 		return false
 	}
-	cur, _, _ := gate.cellGenerationServing()
+	cur, _, _ := gate.CellGenerationServing()
 	return cur.ID != start
 }
 
@@ -262,7 +266,7 @@ func RefuseCellGenerationMoved(w http.ResponseWriter) {
 // see mid-request is the first id; anything else means a membership or
 // marker rule was bypassed.
 func checkCellGenerationStraddle(gate cellGenerationGate, startID string, logf func(msg string, args ...any)) {
-	cur, _, _ := gate.cellGenerationServing()
+	cur, _, _ := gate.CellGenerationServing()
 	if cur.ID == startID || startID == "" {
 		return
 	}
