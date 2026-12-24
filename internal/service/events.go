@@ -450,7 +450,7 @@ func (s *Service) destroyEventTeardown(ctx context.Context, sandbox *models.Sand
 		// The runtime is already gone, but failover/reassignment preserved the
 		// sandbox lifecycle elsewhere. Remove only this node's stale row and
 		// local tracking; never fan out secret or external-checkpoint deletion.
-		return true, s.finalizeStaleLocalSandbox(ctx, sandbox, placement, true)
+		return s.finalizeStaleLocalSandboxRemoved(ctx, sandbox, placement, true)
 	}
 	// Retain authorization before committing delete intent. If the node fails
 	// after the Raft fence, leader-side expiry may remove the placement; the

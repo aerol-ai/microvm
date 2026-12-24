@@ -224,9 +224,12 @@ metadata:
   name: {{ .Values.cluster.name }}
   labels:
     {{- include "aerolvm.labels" . | nindent 4 }}
-  {{- if or (and $isRemote (or $remote.insecureAPI $remote.insecureDataRing)) $sharedRing }}
+  {{- $dnsCheck := .Values.edge.dnsCheck | default dict }}
+  {{- $dnsCheckOff := eq (toString (dig "enabled" true $dnsCheck)) "false" }}
+  {{- $insecureOrchestrator := and $isRemote $remote.insecureAPI }}
+  {{- if or $insecureOrchestrator (and $isRemote $remote.insecureDataRing) $sharedRing (include "aerolvm.edgeACMEDNS" .) $dnsCheckOff $dnsCheck.nameservers $dnsCheck.alsoAccept $dnsCheck.nat64Prefixes }}
   annotations:
-    {{- if and $isRemote $remote.insecureAPI }}
+    {{- if $insecureOrchestrator }}
     aerolvm.io/insecure-orchestrator-api: "true"
     {{- end }}
     {{- if and $isRemote $remote.insecureDataRing }}
@@ -234,6 +237,30 @@ metadata:
     {{- end }}
     {{- if $sharedRing }}
     aerolvm.io/insecure-shared-ring: "true"
+    {{- end }}
+    {{- if include "aerolvm.edgeACMEDNS" . }}
+    # The acme-dns login (edge.acmeDNS): the operator writes cert-manager's
+    # account Secret from it, and only for an https:// server unless
+    # allowInsecureHTTP says so.
+    aerolvm.io/edge-acme-dns-login: {{ .Values.edge.acmeDNS.loginSecret | quote }}
+    aerolvm.io/edge-acme-dns-host: {{ .Values.edge.acmeDNS.host | quote }}
+    {{- if .Values.edge.acmeDNS.allowInsecureHTTP }}
+    aerolvm.io/edge-acme-dns-insecure: "true"
+    {{- end }}
+    {{- end }}
+    {{- /* edge.dnsCheck: the operator's DNS check and aerolvm k8s verify
+    read these (pkg/edgedns SettingsFrom). */}}
+    {{- if $dnsCheckOff }}
+    aerolvm.io/edge-dns-check: "off"
+    {{- end }}
+    {{- with $dnsCheck.nameservers }}
+    aerolvm.io/edge-dns-nameservers: {{ join "," . | quote }}
+    {{- end }}
+    {{- with $dnsCheck.alsoAccept }}
+    aerolvm.io/edge-dns-also-accept: {{ join "," . | quote }}
+    {{- end }}
+    {{- with $dnsCheck.nat64Prefixes }}
+    aerolvm.io/edge-dns-nat64-prefixes: {{ join "," . | quote }}
     {{- end }}
   {{- end }}
 spec:
@@ -286,7 +313,14 @@ spec:
       {{- toYaml .Values.cluster.gateways.resources | nindent 6 }}
     service:
       type: {{ .Values.cluster.gateways.service.type }}
-      {{- with .Values.cluster.gateways.service.annotations }}
+      {{- /* edge.records: externalDNS adds ExternalDNS's hostname annotation;
+      one set in cluster.gateways.service.annotations wins. Behind the
+      bank's Gateway, ExternalDNS reads the routes' hostnames instead. */}}
+      {{- $annotations := deepCopy (.Values.cluster.gateways.service.annotations | default dict) }}
+      {{- if not .Values.cluster.gateways.gatewayRef }}
+      {{- $annotations = merge $annotations (include "aerolvm.edgeExternalDNS" . | fromJson) }}
+      {{- end }}
+      {{- with $annotations }}
       annotations:
         {{- toYaml . | nindent 8 }}
       {{- end }}

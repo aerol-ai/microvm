@@ -1806,7 +1806,8 @@ type ErrorResponse struct {
 // (plans/identity-and-access.md §5.2). It only ever describes the caller.
 type WhoAmI struct {
 	Principal WhoAmIPrincipal `json:"principal"`
-	// Role is viewer, runner, auditor or admin.
+	// Role is viewer, runner, auditor, admin, or enrollment (a remote
+	// cell's enrollment credential).
 	Role string `json:"role"`
 	// Team is "*" for a caller that acts on every team, the team name for a
 	// team-bound credential, and absent for a managed account.

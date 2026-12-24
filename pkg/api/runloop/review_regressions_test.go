@@ -313,14 +313,18 @@ func TestSessionCleanupIsRetriedAndRecovered(t *testing.T) {
 	shorten(t, &watchMaxBackoff, 20*time.Millisecond)
 	devbox := env.mustCreate(t, "")
 
-	env.toolbox.failAlways("DELETE /process/session/"+plainSession(devbox.ID, "cleanup"), http.StatusServiceUnavailable)
+	deletes := "DELETE /process/session/" + plainSession(devbox.ID, "cleanup")
+	env.toolbox.failAlways(deletes, http.StatusServiceUnavailable)
 	var done executionView
 	expectStatus(t, env.do(t, http.MethodPost, "/"+devbox.ID+"/execute", `{"command":"echo done","command_id":"cleanup"}`, &done), http.StatusOK)
 	if done.Status != execStatusCompleted {
 		t.Fatalf("execution = %+v", done)
 	}
 	ref := mustRef(t, done.ExecutionID)
-	time.Sleep(100 * time.Millisecond) // several failed deletes
+	// Several failed deletes, counted rather than slept for: the watcher
+	// stores the outcome before its first delete, and a fixed sleep let a
+	// busy host check before it had.
+	waitFor(t, "three refused session deletes", func() bool { return env.toolbox.faultHitCount(deletes) >= 3 })
 	if env.toolbox.sessionCount() != 1 {
 		t.Fatal("the session went away while its delete was failing")
 	}

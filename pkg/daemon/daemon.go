@@ -275,7 +275,7 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 
 	caddyClient := caddy.New(cfg)
 	if cfg.EnableCaddy && cfg.TLSCertWatchFile != "" {
-		go watchTLSCertificate(ctx, cfg.TLSCertWatchFile, caddyClient.ReloadCertificates, logger)
+		go watchTLSCertificate(ctx, cfg.TLSCertWatchFile, cfg.Domain, caddyClient.ReloadCertificates, edgeCertSource(cfg), logger)
 	}
 
 	// Mount helpers start where the sandboxes sandboxd runs itself do (in a

@@ -1245,6 +1245,90 @@ groups:
           description: "{{ $labels.instance }}: the root helper refused {{ $labels.key }} ({{ $labels.key2 }}) in the last 5 minutes. sandboxd only sends what its own code built, so this is drift between sandboxd and the helper, or a compromised sandboxd. The create failed with a 500. Treat it as a security incident until drift is ruled out."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#root-helper-refusal-sandboxdroothelperrefusal"
 
+  # The edge certificate, for <domain> and *.<domain>: the API host and
+  # every sandbox link (plans/managed-sandbox-plane.md ER15). Where its
+  # certificate watch is on (SB_TLS_CERT_WATCH_FILE; the Helm chart sets it
+  # with edge.enabled), sandboxd reloads Caddy when the file changes and
+  # reads, once a minute, the certificate its edge serves, by a TLS
+  # handshake. The metrics are what clients get, not what the file holds: a
+  # renewal Caddy refused leaves the old certificate served (review of
+  # #1940, P2-1). Nothing in AerolVM renews a certificate someone brought,
+  # and an ACME renewal can fail with no other sign, so these are the
+  # guard. The Helm chart has per-cluster versions (AerolVMEdgeCert*).
+  - name: sandboxd.edge
+    rules:
+      # cert-manager renews a 90-day certificate with 30 days left, so 14
+      # days left means renewals have failed for two weeks. Unlike
+      # SandboxdClusterCertExpiring it keeps firing once the certificate
+      # has expired: that is when it matters most. 0 is "not read yet".
+      - alert: SandboxdEdgeCertExpiring
+        expr: aerolvm_edge_cert_not_after_unix > 0 and (aerolvm_edge_cert_not_after_unix - time()) < 1209600
+        for: 10m
+        labels:
+          severity: warning
+          component: edge
+        annotations:
+          summary: "the edge certificate expires within 14 days"
+          description: "{{ $labels.instance }} serves an edge certificate that expires at {{ $value | humanizeTimestamp }}. Once it expires, the API host and every sandbox link fail TLS. A cert-manager certificate should have renewed by now: read its events and the issuer's. A certificate you brought (edge.existingTLSSecret) is yours to renew."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertexpiring"
+      # sandboxd tries a refused reload again once a minute, so 10 refusals
+      # in 15 minutes is a certificate Caddy will not take, not a busy
+      # moment. The edge still serves the one before.
+      - alert: SandboxdEdgeCertReloadFailing
+        expr: sum by (instance) (increase(aerolvm_edge_cert_reload_failures_total[15m])) >= 10
+        for: 0m
+        labels:
+          severity: warning
+          component: edge
+        annotations:
+          summary: "the edge does not take the new certificate"
+          description: "{{ $labels.instance }}: Caddy refused the changed edge certificate {{ $value | humanize }} times in 15 minutes, so the edge still serves the one before. Most often tls.key does not match tls.crt. sandboxd's log has Caddy's reason."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertreloadfailing"
+      # A certificate for other names is served without an error, and
+      # every client then fails TLS, with no expiry near. 0 is also "not
+      # read yet".
+      - alert: SandboxdEdgeCertWrongNames
+        expr: max by (instance) (aerolvm_edge_cert_names_missing) > 0
+        for: 10m
+        labels:
+          severity: warning
+          component: edge
+        annotations:
+          summary: "the edge certificate does not name the domain"
+          description: "{{ $labels.instance }} serves an edge certificate that lacks {{ $value }} of the two names it needs: the domain and *.<domain>. Clients fail TLS on the names it lacks."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertwrongnames"
+      # The handshake sandboxd makes with its own edge each minute has
+      # failed for 10 minutes: the edge serves no TLS. The other edge
+      # metrics read 0, "not known", meanwhile, so this is the alert that
+      # fires. Seen in a lab: Caddy wedged by a certificate it refused
+      # about an hour before (an upstream lock bug), every handshake
+      # hanging and no recovery without a restart. The series is absent
+      # where sandboxd makes no handshake.
+      - alert: SandboxdEdgeTLSDown
+        expr: aerolvm_edge_tls_ok == 0
+        for: 10m
+        labels:
+          severity: critical
+          component: edge
+        annotations:
+          summary: "the edge serves no TLS"
+          description: "{{ $labels.instance }}: sandboxd's TLS handshake with its own edge has failed for 10 minutes, so the API host and every sandbox link fail there. If the edge refused a certificate about an hour before (SandboxdEdgeCertReloadFailing), Caddy is wedged: correct the certificate, then restart Caddy, then sandboxd, as the runbook shows. Sandboxes keep running."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgetlsdown"
+      # The edge is on the same machine and answers every handshake when
+      # it is well, so 3 failures out of 15 in 15 minutes is not noise. It
+      # also fires first when the edge stops answering, before
+      # SandboxdEdgeTLSDown.
+      - alert: SandboxdEdgeCertReadFailing
+        expr: sum by (instance) (increase(aerolvm_edge_cert_read_failures_total[15m])) >= 3
+        for: 0m
+        labels:
+          severity: warning
+          component: edge
+        annotations:
+          summary: "TLS handshakes with the edge fail"
+          description: "{{ $labels.instance }}: {{ $value | humanize }} of sandboxd's once-a-minute TLS handshakes with its own edge failed in 15 minutes. Clients get the same failures. sandboxd's log says why (\"cannot read the certificate the edge serves\")."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdedgecertreadfailing"
+
   # BYOC remote mode (plans/managed-sandbox-plane.md Phase 4 d): the
   # customer's gateways and workers refuse the orchestrator cell's calls to
   # sandbox data, and send user calls only to their own workers. These

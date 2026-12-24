@@ -1,17 +1,19 @@
 //go:build e2e
 
-// Package caddyfx is the test-side helper that builds a Caddy binary with the
-// certmagic-s3 storage plugin (required to exercise the shared-storage cert
-// reuse guarantee) and renders the boot JSON the e2e test feeds to it.
+// Package caddyfx is the test-side helper that builds the release Caddy
+// (it carries the certmagic-s3 storage plugin, required to exercise the
+// shared-storage cert reuse guarantee) and renders the boot JSON the e2e
+// test feeds to it.
 //
-// We rebuild xcaddy lazily into $TMPDIR/aerolvm-e2e-caddy/caddy and reuse
-// the binary across runs: the first invocation pays the ~30s build cost,
-// every subsequent invocation reuses the cached artifact.
+// We build it lazily into $TMPDIR and reuse the binary across runs: the
+// first invocation pays the build cost, every later one reuses it.
 package caddyfx
 
 import (
 	"bytes"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
@@ -22,15 +24,11 @@ import (
 	"text/template"
 )
 
-// certmagicS3Module is the storage plugin we link into Caddy. ss098's fork
-// is the path Caddy's official JSON-config docs link to; the JSON shape
-// (host/bucket/access_id/secret_key/prefix/insecure) is fixed here too.
-const certmagicS3Module = "github.com/ss098/certmagic-s3@v0.0.0-20250922022452-8af482af5f39"
-
 // caddyVersion is the Caddy core the fixture builds: the one scripts/install.sh
 // pins for custom builds (CADDY_BUILD_VERSION), so the e2e tests run the
-// Caddy a release ships.
-// integration-tests/safety/caddy_version_test.go keeps the two in step.
+// Caddy a release ships. It names the cached binary; the build itself reads
+// the pin. integration-tests/safety/caddy_version_test.go keeps the two in
+// step.
 const caddyVersion = "v2.11.8-0.20261106223313-31f9f0cb9949"
 
 //go:embed config.json.tmpl
@@ -59,21 +57,25 @@ func Render(t testing.TB, cfg Config) []byte {
 	return buf.Bytes()
 }
 
-// xcaddyModule is the xcaddy the fixture builds Caddy with, as release.yml.
-const xcaddyModule = "github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.6"
-
-// Build returns a path to a Linux Caddy binary linked with certmagic-s3, for
+// Build returns a path to a Linux release Caddy (scripts/build-caddy.sh:
+// install.sh's pins, certmagic-s3 among them, and caddymod/patches), for
 // HostMount: it always runs inside a Linux container, so it is built for
 // linux whatever the host is, on the host's CPU (Docker on a Mac runs a Linux
-// VM of the same architecture). It used to be built for the host, so on a Mac
-// the container could not start it. The binary is cached in
-// $TMPDIR/aerolvm-e2e-caddy-<version>-linux-<arch>/caddy and only rebuilt on
-// absence; the version in the path means a bump never reuses an old build.
-// On any toolchain / network failure the test is skipped — this is an
-// operator-runnable path, not a CI gate.
+// VM of the same architecture). The binary is cached in
+// $TMPDIR/aerolvm-e2e-caddy-<version>-<patches>-linux-<arch>/caddy and only
+// rebuilt on absence; the version and the patch manifest's hash in the path
+// mean a bump or a patch change never reuses an old build. On any toolchain /
+// network failure the test is skipped — this is an operator-runnable path,
+// not a CI gate.
 func Build(t testing.TB) string {
 	t.Helper()
-	cacheDir := filepath.Join(os.TempDir(), "aerolvm-e2e-caddy-"+caddyVersion+"-linux-"+runtime.GOARCH)
+	root := repoRoot(t)
+	manifest, err := os.ReadFile(filepath.Join(root, "caddymod", "patches", "manifest.txt"))
+	if err != nil {
+		t.Fatalf("caddyfx: %v", err)
+	}
+	sum := sha256.Sum256(manifest)
+	cacheDir := filepath.Join(os.TempDir(), "aerolvm-e2e-caddy-"+caddyVersion+"-"+hex.EncodeToString(sum[:6])+"-linux-"+runtime.GOARCH)
 	binPath := filepath.Join(cacheDir, "caddy")
 	if _, err := os.Stat(binPath); err == nil {
 		return binPath
@@ -81,30 +83,30 @@ func Build(t testing.TB) string {
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		t.Fatalf("caddyfx: mkdir cache: %v", err)
 	}
-	// xcaddy runs on this host, so it is installed for the host. `go run`
-	// with GOOS=linux would build a Linux xcaddy that a Mac cannot start.
-	gobin := filepath.Join(cacheDir, "bin")
-	install := exec.Command("go", "install", xcaddyModule)
-	install.Env = append(hostEnv(), "GOBIN="+gobin)
-	if out, err := install.CombinedOutput(); err != nil {
-		t.Skipf("caddyfx: go install %s failed (%v); needs Go toolchain + network\n%s", xcaddyModule, err, out)
-	}
-	cmd := exec.Command(filepath.Join(gobin, "xcaddy"), "build", caddyVersion, "--output", binPath, "--with", certmagicS3Module)
+	cmd := exec.Command("bash", filepath.Join(root, "scripts", "build-caddy.sh"), "build", "--output", binPath)
 	cmd.Env = append(hostEnv(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+runtime.GOARCH)
-	cmd.Dir = cacheDir
+	cmd.Dir = root
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Skipf("caddyfx: xcaddy build failed (%v); needs Go toolchain + network\n%s", err, out)
+		t.Skipf("caddyfx: scripts/build-caddy.sh failed (%v); needs Go toolchain + network\n%s", err, out)
 	}
 	if _, err := os.Stat(binPath); err != nil {
-		t.Skipf("caddyfx: xcaddy produced no binary at %s: %v\n%s", binPath, err, out)
+		t.Skipf("caddyfx: scripts/build-caddy.sh produced no binary at %s: %v\n%s", binPath, err, out)
 	}
 	return binPath
 }
 
+// repoRoot is the checkout this file is in.
+func repoRoot(t testing.TB) string {
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("caddyfx: cannot find its own source file")
+	}
+	return filepath.Join(filepath.Dir(file), "..", "..", "..", "..")
+}
+
 // hostEnv is this process's environment without GOOS and GOARCH, so a
-// caller's cross-compile settings reach neither the xcaddy install nor
-// override the target set above.
+// caller's cross-compile settings cannot override the target set above.
 func hostEnv() []string {
 	var env []string
 	for _, kv := range os.Environ() {

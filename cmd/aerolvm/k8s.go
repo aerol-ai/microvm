@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/agenttools"
 	"github.com/aerol-ai/microvm/pkg/confidential"
+	"github.com/aerol-ai/microvm/pkg/edgedns"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/release"
 	"github.com/aerol-ai/microvm/pkg/runtimeoffer"
@@ -98,7 +100,7 @@ var k8sVerifyRules = []string{
 	k8sRuleFound, k8sRuleSigned, k8sRuleNoHostMounts, k8sRuleNoAPI, k8sRuleNoDNSToken, k8sRulePrivileged, k8sRulePrivilegeMode, k8sRuleRuntimes,
 	k8sRuleWorkerNS, k8sRulePodWorkerNS, k8sRuleReleaseNS, k8sRuleEgress, k8sRuleSandboxNS, k8sRulePodRights, k8sRuleSandboxPolicy,
 	k8sRuleGatewayPolicy, k8sRuleCrossGateway, k8sRuleRuntimeClasses, k8sRuleIngress, k8sRuleServerIngress, k8sRuleIMDS, k8sRoutesAccepted,
-	k8sLinksPassthrough, k8sRuleProbe,
+	k8sLinksPassthrough, k8sRuleEdgeDNS, k8sRuleEdgeCert, k8sRuleEdgeChallenge, k8sRuleProbe,
 }
 
 // k8sPrivilegedContainers are the worker pod's containers that run
@@ -153,6 +155,12 @@ type k8sEnv struct {
 	// through the toolbox port proxy, and deletes it (k8sRunSealedProbe),
 	// keeping its name in probes as hold does.
 	sealedProbe func(ctx context.Context, spec k8sSealedSpec) (k8sSealedRun, error)
+	// resolver answers the edge DNS check (k8s_edge.go); nil is
+	// --dns-server's, else this machine's own.
+	resolver edgedns.Resolver
+	// servedCert reads the leaf certificate a TLS server at addr serves
+	// for sni (edgedns.ServedCert); nil compares nothing with the edge.
+	servedCert func(ctx context.Context, addr, sni string) (*x509.Certificate, error)
 }
 
 // k8sHeld is a probe sandbox verify holds (k8sEnv.hold).
@@ -296,6 +304,9 @@ type k8sVerifyOptions struct {
 	// sealedProbeRegistryAuthFile names the credential of a private
 	// registry that holds sealedProbeImage (k8sReadRegistryAuth).
 	sealedProbeRegistryAuthFile string
+	// dnsServers are the DNS servers the edge checks ask (--dns-server,
+	// edgedns.NewResolver's forms); none is this machine's resolver.
+	dnsServers []string
 }
 
 // k8sPodList is the part of `kubectl get pods -o json` verify reads.
@@ -636,6 +647,7 @@ func k8sVerify(ctx context.Context, env k8sEnv, o k8sVerifyOptions) []k8sCheck {
 	}
 	checks = append(checks, k8sIMDS(ctx, env, pods))
 	checks = append(checks, k8sGatewayRoutes(ctx, env, o)...)
+	checks = append(checks, k8sEdgeChecks(ctx, env, pods, o)...)
 	checks = append(checks, k8sProbe(ctx, env, pods, o)...)
 	return checks
 }
@@ -1820,9 +1832,10 @@ var k8sEnvFor = func(a *app, c *commonFlags, kubeContext string) k8sEnv {
 	probes := &k8sProbeSet{}
 	hold := k8sHoldFor(a, c, probes)
 	return k8sEnv{
-		hold:    hold,
-		probes:  probes,
-		kubectl: kubectlRunner(kubeContext),
+		hold:       hold,
+		probes:     probes,
+		servedCert: edgedns.ServedCert,
+		kubectl:    kubectlRunner(kubeContext),
 		cosign: func(ctx context.Context, image string) error {
 			cmd := exec.CommandContext(ctx, "cosign", "verify", image,
 				"--certificate-identity-regexp", k8sSignerIdentity,
@@ -1901,12 +1914,17 @@ func runK8s(ctx context.Context, a *app, args []string) int {
 	fs.StringVar(&o.sealedProbeRoleTag, "role-tag", "", "")
 	fs.StringVar(&o.sealedProbeRoleARN, "aws-role-arn", "", "")
 	fs.StringVar(&o.sealedProbeRegistryAuthFile, "sealed-probe-registry-auth-file", "", "")
+	var dnsServers string
+	fs.StringVar(&dnsServers, "dns-server", "", "")
 	pos, _, err := parseArgs(fs, args[1:])
 	if err != nil {
 		return a.flagError(c, "k8s", err)
 	}
 	if len(pos) > 0 {
 		return a.usageError(c, "k8s", "unexpected argument %q", pos[0])
+	}
+	if o.dnsServers, err = k8sDNSServers(dnsServers); err != nil {
+		return a.usageError(c, "k8s", "--dns-server: %v", err)
 	}
 	if msg := k8sSealedFlagsError(o); msg != "" {
 		return a.usageError(c, "k8s", "%s", msg)
@@ -2005,6 +2023,7 @@ Usage: aerolvm k8s verify [--namespace aerolvm] [--worker-namespace <ns>]
                            [--role-tag <tag> --aws-role-arn <arn>]
                            [--sealed-probe-control <host:port>]
                            [--sealed-probe-registry-auth-file <file>]]
+                          [--dns-server <host[:port]>,...]
                           [--json]
 
 Checks, and exits 1 if any fails:
@@ -2025,6 +2044,14 @@ Checks, and exits 1 if any fails:
   - with gateways.gatewayRef, your Gateway accepted the HTTPRoute
     <cluster>-api, the TLSRoute <cluster>-links and the TCPRoute
     <cluster>-ssh, and the listener for sandbox links passes TLS through;
+  - with the edge on, <domain> and a random name under it resolve, from
+    this machine, to the edge Service's load balancer (a proxy in front
+    fails), and the certificate in the edge's Secret names <domain> and
+    *.<domain> with 14 days or more left; when <domain>:443 answers from
+    this machine, the certificate it serves is the Secret's;
+  - with the edge's certificate from acme-dns (edge.acmeDNS),
+    _acme-challenge.<domain> is a CNAME to the acme-dns account's
+    fulldomain;
   - a sandbox of each probe runtime cannot reach the AerolVM pods' own
     ports, a cluster DNS pod's address, or the Kubernetes API at its
     Service address and its own addresses.
@@ -2074,6 +2101,14 @@ idle-destroy timer, so the server deletes one verify could not. It reads
 the IMDS settings with your aws
 CLI and your own AWS credentials (AWS_PROFILE and the rest work as usual);
 it never stores them. It needs ec2:DescribeInstances.
+
+The edge checks ask this machine's DNS resolver, or the servers in
+--dns-server (host, host:port, or tcp://host:port for a resolver reached
+through kubectl port-forward). In cluster mode they also take the
+AerolCluster's edge.dnsCheck.alsoAccept and nat64Prefixes. They read a
+Secret with kubectl, which receives the whole Secret, key or password
+included; verify itself reads only tls.crt from the edge's Secret and
+only fulldomain from the acme-dns login.
 
 A check that cannot run is reported as SKIP, with a warning, and does not
 fail the run: the IMDS check when there is no aws CLI, no AWS credentials,

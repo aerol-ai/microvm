@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/aerol-ai/microvm/pkg/firecracker"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -93,54 +94,91 @@ func templateNeedsRecreate(tpl *models.Template) bool {
 	return !templateDiskHasResolvConf(tpl.RootfsPath)
 }
 
-// FlagTemplatesNeedingRecreate counts the templates that need creating
-// again (templateNeedsRecreate) into the
+// countTemplatesNeedingRecreate lists this node's templates and counts the
+// ones that need creating again (templateNeedsRecreate) into the
 // aerolvm_firecracker_templates_needing_recreate gauge, and logs one
 // warning per template per start, with what to do. It changes no template.
-// templates must be all of this node's templates, as the gauge is set, not
-// added to: the start scan's list and GET /v1/templates' local list are.
+// It returns the list, for GET /v1/templates.
+//
+// It is the only code that sets the gauge, and it runs one count at a time
+// (templateRecreateCountMu), with the list read inside: the count that sets
+// the gauge last is the one that read the newest list. A count that took a
+// list from its caller could read it before a re-save ended and set the
+// gauge after the count that ran when it ended, from the old snapshot.
 //
 // A template whose snapshot a re-save is queued for or saving now is left
 // out, counted and warned about by the count that runs when the re-saves
 // end (drainTemplateResaves): a re-save of a disk whose guest gets a
 // writable root gives it a writable-root snapshot, which settles it, so
-// counting it before would be a false alarm.
+// counting it before would be a false alarm. The pending re-saves are read
+// before the list: a re-save that ends between the two reads is still left
+// out, and the count when the re-saves end takes it in. Read the other way,
+// the list could hold the old snapshot and the pending set no longer the
+// template, and the count would warn about a template its re-save settled.
+//
+// A template stays out for at most one save's time limit
+// (templateSaveTimeout) from when it was queued. A re-save waits for the
+// ones queued before it and for the template's snapshot lock, so it can
+// take longer; past the limit the template is counted, and its warning
+// says its re-save is still pending. That fails toward a false alarm,
+// which the count when the re-saves end takes off the gauge, never toward
+// a template left out for as long as a re-save hangs.
 //
 // It reads one small file per template whose snapshot does not settle the
 // question, so it runs at start, when the re-saves end and when an
 // operator lists templates, never on a create or a warm-pool refill.
-func (s *Service) FlagTemplatesNeedingRecreate(templates []*models.Template) {
-	var count int64
+func (s *Service) countTemplatesNeedingRecreate(ctx context.Context) ([]*models.Template, error) {
+	s.templateRecreateCountMu.Lock()
+	defer s.templateRecreateCountMu.Unlock()
 	pending := s.templateResavesPending()
+	if s.testAfterRecreateCountPending != nil {
+		s.testAfterRecreateCountPending()
+	}
+	templates, err := s.store.ListTemplates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var count int64
+	now, limit := time.Now(), s.templateSaveTimeout()
 	for _, tpl := range templates {
-		if tpl == nil || pending[tpl.ID] || !templateNeedsRecreate(tpl) {
+		since, isPending := pending[tpl.ID]
+		overdue := isPending && now.Sub(since) >= limit
+		if (isPending && !overdue) || !templateNeedsRecreate(tpl) {
 			continue
 		}
 		count++
 		if _, warned := s.templateRecreateWarned.LoadOrStore(tpl.ID, struct{}{}); warned {
 			continue
 		}
-		s.logger.Warn("template must be created again: its sandboxes may have no DNS",
-			"template_id", tpl.ID, "image", tpl.Image, "status", tpl.Status,
+		attrs := []any{"template_id", tpl.ID, "image", tpl.Image, "status", tpl.Status,
 			"why", "an older release built its disk without /etc/resolv.conf, so name lookups can fail with \"bad address\" (musl) or \"Temporary failure in name resolution\" (glibc)",
-			"fix", "create a new template from the same image under a new name, move new sandboxes to it, then delete this one; sandboxd never rebuilds a template by itself")
+			"fix", "create a new template from the same image under a new name, move new sandboxes to it, then delete this one; sandboxd never rebuilds a template by itself"}
+		if overdue {
+			attrs = append(attrs, "resave_pending_for", now.Sub(since).Round(time.Second).String(),
+				"note", "a re-save of its snapshot is still pending, longer than one save may take; it is counted now, and the count when the re-saves end drops it from the gauge if the new snapshot settles it")
+		}
+		s.logger.Warn("template must be created again: its sandboxes may have no DNS", attrs...)
 	}
 	templatesNeedingRecreateGauge.Set(count)
+	return templates, nil
 }
 
-// FlagTemplatesNeedingRecreateAtStart runs FlagTemplatesNeedingRecreate over
-// every template on this node, once per start, after the start has queued
-// its re-saves. A list failure is only logged: the next list or start
-// counts again.
+// ListTemplatesCountingRecreate is GET /v1/templates' local list: this
+// node's templates, counted as countTemplatesNeedingRecreate counts them.
+// The warm pool's refill lists with ListTemplates, which does not count.
+func (s *Service) ListTemplatesCountingRecreate(ctx context.Context) ([]*models.Template, error) {
+	return s.countTemplatesNeedingRecreate(ctx)
+}
+
+// FlagTemplatesNeedingRecreateAtStart counts the templates needing
+// recreate once per start, after the start has queued its re-saves. A list
+// failure is only logged: the next list or start counts again.
 func (s *Service) FlagTemplatesNeedingRecreateAtStart(ctx context.Context) {
 	s.flagTemplatesNeedingRecreateFromStore(ctx, "at start")
 }
 
 func (s *Service) flagTemplatesNeedingRecreateFromStore(ctx context.Context, when string) {
-	templates, err := s.store.ListTemplates(ctx)
-	if err != nil {
+	if _, err := s.countTemplatesNeedingRecreate(ctx); err != nil {
 		s.logger.Warn("flag templates needing recreate: list failed", "when", when, "error", err)
-		return
 	}
-	s.FlagTemplatesNeedingRecreate(templates)
 }
