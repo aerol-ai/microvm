@@ -760,8 +760,9 @@ check_previews() {
 # still runs, as `aerolvm delete node --force` does: the sandbox (no
 # recreate policy) is orphaned from it, and nothing may forward to it.
 #
-# After the 204 the step checks what goes with the sandbox: its preview
-# route, then the worker's AerolNode and pod (the pod holds the sandbox's
+# Before the DELETE the step checks that the preview route turned to "in
+# flux". After the 204 it checks what goes with the sandbox: that route,
+# then the worker's AerolNode and pod (the pod holds the sandbox's
 # container and the worker's own rows, on emptyDir volumes), and that a new
 # worker serves. sandboxd does not act on its own node's deletion, so the
 # sandbox's container runs until the operator retires the pod: the step
@@ -791,14 +792,13 @@ check_abandoned() {
     return 0
   fi
   # The orphaned placement's route answers 503 "in flux" until the
-  # placement goes; seeing it shows the orphaning reached the edge, so the
-  # 404 after the DELETE is the delete's doing.
+  # placement goes. Without that sighting the 404 checked after the DELETE
+  # proves nothing: a route that never left "answers" for some other reason
+  # (or one gone before the DELETE) would give the same 404.
   t0=$SECONDS
-  if out="$(preview_wait "$host" influx 60)"; then
-    note "abandoned: the preview URL answered \"in flux\" $((SECONDS - t0)) s after the node delete"
-  else
-    note "abandoned: the preview URL did not answer \"in flux\" within 60 s of the node delete: $(cut -c1-120 <<<"$out")"
-  fi
+  rc=0
+  out="$(preview_wait "$host" influx 60)" || rc=1
+  step "$rc" "abandoned: the preview URL answers \"in flux\" after the node delete" "$((SECONDS - t0)) s: $(cut -c1-120 <<<"$out")"
   # Until a gateway has copied A's deny set (it asks every 5 s), it cannot
   # tell a deleted node from one that died: it answers 410 for the orphan
   # and sends nothing on. 503 comes from a leader change, or from a server
