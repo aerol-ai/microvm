@@ -158,6 +158,14 @@ func setBaseRunEnv(t *testing.T) runTestPaths {
 	t.Setenv("SB_INTERNAL_L4_WAKE_DIR", paths.internalL4WakeDir)
 	t.Setenv("SB_SSH_LISTEN_ADDR", "127.0.0.1:0")
 	t.Setenv("SB_SSH_HOST_KEY_PATH", paths.sshKeyPath)
+	// The cluster's internal listener, which every cluster-mode Run here
+	// starts (the cluster TLS above is loaded). Its default is the fixed
+	// 0.0.0.0:7002: two Runs at once, from parallel test processes or a
+	// second package's tests, could not both bind it, and the loser's Run
+	// failed at cluster start (#1940's 12-copy load: 476 of 504 runs).
+	// Port 0 lets the kernel pick a free one in the same bind, so there is
+	// no window between choosing a port and binding it.
+	t.Setenv("SB_CLUSTER_INTERNAL_LISTEN", "127.0.0.1:0")
 
 	return paths
 }
@@ -484,10 +492,7 @@ func TestRun_GracefulShutdownClusterServerIngress(t *testing.T) {
 	t.Setenv("SB_GOSSIP_BIND_ADDR", "127.0.0.1:0")
 	t.Setenv("SB_RAFT_ADVERTISE_ADDR", "127.0.0.1:0")
 	t.Setenv("SB_GOSSIP_ADVERTISE_ADDR", "127.0.0.1:0")
-	// Let the kernel allocate the internal-listener port atomically. Picking a
-	// free port and closing the probe socket creates a TOCTOU race with other CI
-	// jobs and was intermittently colliding before Run could bind it.
-	t.Setenv("SB_CLUSTER_INTERNAL_LISTEN", "127.0.0.1:0")
+	// setBaseRunEnv binds the internal listener on a port the kernel picks.
 	t.Setenv("SB_CLUSTER_INTERNAL_ADVERTISE", "https://127.0.0.1:21443")
 
 	if err := runWithAutoCancel(t, 200*time.Millisecond, nil); err != nil {
