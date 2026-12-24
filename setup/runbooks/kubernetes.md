@@ -446,6 +446,42 @@ server while any server is in maintenance.
 - When the work is done, remove the annotation:
   `kubectl annotate aerolnode <server> aerolvm.io/maintenance-`.
 
+## AerolVMCRDsBehind
+
+*Cluster mode.*
+
+**What it means.** One of AerolVM's two CRDs on the cluster comes from an
+older release than the operator, or names no release. The Kubernetes API
+server drops the fields a CRD lacks, so the status fields this operator
+writes and the CRD does not know are lost. Each CRD names its release in
+the annotation `aerolvm.io/release`. Releases from the one with this alert
+on write it. A CRD without it counts as the oldest.
+
+With `cluster.operator.upgradeCRDs: true` (the default), the chart's
+pre-upgrade hook updates the CRDs before the new operator starts. So this
+fires when someone else applies the CRDs (`upgradeCRDs: false`, Argo CD)
+and missed them for this release.
+
+**Check.**
+
+- Which release each CRD names:
+  `kubectl get crd aerolclusters.aerolvm.io aerolnodes.aerolvm.io -o custom-columns=NAME:.metadata.name,RELEASE:.metadata.annotations.aerolvm\.io/release`
+- Which release the operator runs: the image tag of the operator pods.
+
+**Fix.**
+
+- Apply this release's CRDs, as in
+  [If someone else manages your CRDs](https://microvm.aerol.ai/kubernetes/operations/#upgrade):
+  `helm show crds oci://ghcr.io/aerol-ai/charts/aerolvm --version <version> | kubectl apply --server-side --force-conflicts -f -`.
+  The operator reads them again within 10 minutes.
+
+**The other way round.** The CRDs are cluster-wide, so another AerolVM
+install in the same cluster may have newer ones. The chart's hook keeps a
+CRD from a newer release: it writes a `CRDKept` Warning event in the
+release's namespace and lets the upgrade go on. That is safe: an older
+operator never writes the newer fields. `kubectl get events -n
+aerolvm-system --field-selector reason=CRDKept` lists them.
+
 ## AerolVMHeadroomLow
 
 **What it means.** In one zone (or the whole install, when pods carry no
