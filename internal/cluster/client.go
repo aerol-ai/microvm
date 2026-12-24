@@ -182,6 +182,9 @@ type Cluster struct {
 	// barrierHook stands in for verifyLeaderAndBarrier in tests. Always nil
 	// in production.
 	barrierHook func(timeout time.Duration) error
+	// leaderReadTerm is the leader term whose barrier has returned, so this
+	// server's copy may answer leader reads in it (LeaderReadReady).
+	leaderReadTerm atomic.Uint64
 
 	// recreator is the service-layer hook the owner watcher uses to bring up
 	// a sandbox the FSM says we own but the local store doesn't have. Set via
@@ -2366,6 +2369,11 @@ func (c *Cluster) AuthoritativePlacementsByIDs(ctx context.Context, ids []string
 		return nil, errors.New("cluster: authoritative placement read unavailable")
 	}
 	if c.raft.raft.State() == raft.Leader {
+		// A new leader's copy can still name the owner from before a
+		// failover, and the reconciler destroys a local copy on that answer.
+		if err := c.LeaderReadReady(ctx); err != nil {
+			return nil, err
+		}
 		return c.fsm.placementsByIDs(ids), nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, controlPlanePlacementRequestTimeout)

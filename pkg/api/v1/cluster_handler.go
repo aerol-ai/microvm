@@ -1451,9 +1451,27 @@ func refuseLeaderReadOnFollower(w http.ResponseWriter, r *http.Request, c cluste
 		return false
 	}
 	if leader := c.Leader(); leader != "" && leader == c.SelfNodeID() {
-		return false
+		return refuseUnreadyLeaderRead(w, r, c)
 	}
 	apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: not leader")
+	return true
+}
+
+// refuseUnreadyLeaderRead answers 503 with Retry-After, and reports true,
+// on a leader whose copy is not yet known to hold everything an earlier
+// leader committed (cluster.LeaderReadReady): right after an election it
+// can name a sandbox's owner from before a failover, and the reconciler
+// that asked destroys the new owner's copy on that answer. Every leader
+// read calls it once it knows this server leads. The asker reads the 503
+// as "ask again", never as an answer.
+func refuseUnreadyLeaderRead(w http.ResponseWriter, r *http.Request, c cluster.Client) bool {
+	err := cluster.LeaderReadReady(r.Context(), c)
+	if err == nil {
+		return false
+	}
+	cls := apihttp.Classify(err)
+	cls.SetRetryAfter(w)
+	apihttp.WriteError(w, cls.Status, cls.Message)
 	return true
 }
 

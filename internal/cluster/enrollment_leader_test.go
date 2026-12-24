@@ -202,3 +202,19 @@ func TestLeaderReadsCarryTheNodeIDExactly(t *testing.T) {
 		}
 	}
 }
+
+// The leader's own-copy enrollment read waits for its term's barrier: a
+// new leader's copy may not yet hold a worker the old leader admitted, and
+// its "unknown" reaches the operator as a 404 it takes as done.
+func TestLeaderEnrollmentNodeWaitsForTheTermBarrier(t *testing.T) {
+	ctx := context.Background()
+	ready := newHookLeader(9)
+	if view, err := ready.LeaderEnrollmentNode(ctx, "pod-9"); err != nil || view != ready.EnrollmentNode("pod-9") || ready.barriers.Load() != 1 {
+		t.Fatalf("ready: %+v, %v after %d barriers", view, err, ready.barriers.Load())
+	}
+	unready := newHookLeader(9)
+	unready.barrierErr = errors.New("quorum lost")
+	if _, err := unready.LeaderEnrollmentNode(ctx, "pod-9"); !errors.Is(err, ErrLeaderReadNotReady) {
+		t.Fatalf("not ready: %v, want ErrLeaderReadNotReady", err)
+	}
+}
