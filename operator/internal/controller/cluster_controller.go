@@ -198,6 +198,10 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err := r.syncCreatePolicy(ctx, &c); err != nil {
 		return ctrl.Result{}, err
 	}
+	// Before any node: a pinned pod waits for its pins file.
+	if err := r.syncCAPins(ctx, &c); err != nil {
+		return ctrl.Result{}, err
+	}
 	if err := r.syncFederationKey(ctx, &c); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -342,6 +346,9 @@ func refuseSpec(c *v1.AerolCluster) string {
 	}
 	if ca := c.Spec.Security.ExternalCA; ca != nil && ca.IssuerRef.Name == "" {
 		return "security.externalCA.issuerRef.name is empty"
+	}
+	if why := checkRolePins(rolePins(c)); why != "" {
+		return why
 	}
 	if len(c.Spec.Zones) == 0 {
 		return "zones is empty"

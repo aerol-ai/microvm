@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -265,6 +266,82 @@ func TestJoinByCertificateStops(t *testing.T) {
 	if _, err := r.run(t, JoinOptions{ByCertificate: true, FilesOnly: true}); err == nil || !strings.Contains(r.out.String(), "fix dial-back") {
 		t.Fatalf("dial-back = %v; output %s", err, r.out.String())
 	}
+}
+
+// The join port is checked before anything is sent (4h review J1): it must
+// show a server's certificate, and with a pins file (in sandboxd.env, or
+// in the setup container's environment) one a CA on the orchestrator list
+// signed.
+func TestJoinByCertificateChecksTheJoinPort(t *testing.T) {
+	const other = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const data = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	pinsFile := func(t *testing.T, orch string) string {
+		path := filepath.Join(t.TempDir(), "pins.json")
+		mustWrite(t, path, `{"orchestrator":["`+orch+`"],"data_plane":["`+data+`"]}`)
+		return path
+	}
+	inEnvFile := func(t *testing.T, r *joinRig, path string) {
+		mustWrite(t, r.paths.EnvFile, readFile(t, r.paths.EnvFile)+caPinsEnv+"="+path+"\n")
+	}
+	for name, tc := range map[string]struct {
+		set  func(t *testing.T, r *joinRig)
+		want string // "" for a join that goes through
+	}{
+		"a server, no pins": {func(*testing.T, *joinRig) {}, ""},
+		"a worker answers": {func(t *testing.T, r *joinRig) {
+			r.srv.serveAs(t, cluster.JoinRoleWorker)
+		}, "not a server's"},
+		"pins name the port's CA": {func(t *testing.T, r *joinRig) {
+			inEnvFile(t, r, pinsFile(t, cluster.CACertHash(r.srv.ca.Certificate())))
+		}, ""},
+		"pins name another CA": {func(t *testing.T, r *joinRig) {
+			inEnvFile(t, r, pinsFile(t, other))
+		}, "orchestrator list"},
+		"pins in the environment": {func(t *testing.T, r *joinRig) {
+			t.Setenv(caPinsEnv, pinsFile(t, other))
+		}, "orchestrator list"},
+		"a pins file that is not there": {func(t *testing.T, r *joinRig) {
+			inEnvFile(t, r, filepath.Join(t.TempDir(), "missing.json"))
+		}, caPinsEnv},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newJoinRig(t)
+			r.host.notRoot = true
+			writeExternalCATLS(t, r, "pod-w1", cluster.JoinRoleWorker)
+			tc.set(t, r)
+			_, err := r.run(t, JoinOptions{ByCertificate: true, FilesOnly: true})
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("join: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+			if exists(r.paths.ClusterEnv) {
+				t.Fatal("a refused join wrote cluster.env")
+			}
+		})
+	}
+}
+
+// serveAs makes the join port show a certificate for role.
+func (f *fakeJoinServer) serveAs(t *testing.T, role string) {
+	t.Helper()
+	key, keyPEM, err := cluster.NewNodeKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, _, err := f.ca.SignNodeCert(cluster.NodeCertRequest{PublicKey: key.Public(), NodeID: "srv-1", Role: role})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.srv.TLS.Certificates = []tls.Certificate{pair}
 }
 
 // The TLS dir is checked before anything is sent: a CA that is not one, a

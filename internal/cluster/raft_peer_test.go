@@ -687,7 +687,7 @@ func TestRaftStreamLayerChecksBothEnds(t *testing.T) {
 	ca := newRaftTestCA(t)
 	local := &net.TCPAddr{IP: net.ParseIP("127.0.0.1")}
 	srv := loadTestTLS(t, ca.dir("sl-b", JoinRoleServer))
-	listener, err := newRaftStreamLayer("127.0.0.1:0", local, srv.serverConfig(), srv.clientConfig(), newRaftPeerPolicy(false, nil, nil))
+	listener, err := newRaftStreamLayer(nil, "127.0.0.1:0", local, srv.serverConfig(), srv.clientConfig(), newRaftPeerPolicy(false, nil, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -721,7 +721,7 @@ func TestRaftStreamLayerChecksBothEnds(t *testing.T) {
 
 	cli := loadTestTLS(t, ca.dir("sl-a", JoinRoleServer))
 	policy := newRaftPeerPolicy(false, nil, nil)
-	dialer, err := newRaftStreamLayer("127.0.0.1:0", local, cli.serverConfig(), cli.clientConfig(), policy)
+	dialer, err := newRaftStreamLayer(nil, "127.0.0.1:0", local, cli.serverConfig(), cli.clientConfig(), policy)
 	if err != nil {
 		t.Fatal(err)
 	}
