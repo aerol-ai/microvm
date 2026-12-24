@@ -44,7 +44,7 @@ nothing else.
 | Pod | Runs as | Rights | Kubernetes API |
 |---|---|---|---|
 | Server | user 65532, not root | No capabilities, no privilege escalation, read-only root disk, `RuntimeDefault` seccomp | None: no service account token for the API is mounted. Its `setup` container alone gets a 10-minute token for the operator's audience, which the API refuses (section 3) |
-| Gateway | user 65532, not root | Same as a server. With the edge on, its Caddy container is also user 65532 with no capabilities; port 443 opens through the namespaced `ip_unprivileged_port_start` sysctl, which `restricted` allows | None |
+| Gateway | user 65532, not root | Same as a server. With the edge on, its Caddy container is also user 65532 with no capabilities; port 443 opens through the namespaced `ip_unprivileged_port_start` sysctl, which `restricted` allows | None. In a remote cell (`cluster.orchestrator.remote`), its `agent` container alone gets a token that may only get and update one Secret by name, `<cluster>-gateway-signer`, where the gateways keep the keys that sign sandbox tokens (`templates/gateway-signer.yaml`). Workers never get it |
 | Operator | user 65532, not root | No capabilities, no privilege escalation, read-only root disk, `RuntimeDefault` seccomp | See below |
 | CRD upgrade Job (during a `helm upgrade` only) | user 65532, not root | Same as the operator | Get and update two CustomResourceDefinitions, by name: `aerolclusters.aerolvm.io` and `aerolnodes.aerolvm.io`. Nothing else, and it cannot create one. Its ClusterRole, binding and service account are Helm hooks, deleted when it succeeds (`templates/crd-upgrade.yaml`). Off with `cluster.operator.upgradeCRDs: false` |
 
@@ -905,6 +905,7 @@ pods.
 - images signed by the AerolVM release workflow
 - no folders mounted from the machine, except a split agent's read-only cgroup tree
 - no Kubernetes API credential in the pods
+- a remote cell's gateways may only read and update their signing Secret
 - no DNS provider token in the pods
 - privileged containers only in the worker pods' runtime and agent
 - each worker pool's privilege mode

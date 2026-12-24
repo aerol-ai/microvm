@@ -27,7 +27,36 @@ node alike. */ -}}
 {{- $gateway := eq $role "gateway" -}}
 {{- $edge := and $gateway $root.Values.edge.enabled -}}
 {{- $kubeAPI := $root.Values.cluster.agentSandboxAPI.enabled -}}
-{{- if and $gateway $kubeAPI }}
+{{- $signer := and $gateway (include "aerolvm.remoteCell" $root) -}}
+{{- if $signer }}
+# A remote cell's gateway keeps its token signing state in one Secret
+# (gateway-signer.yaml), through its own service account. The account's
+# token reaches the agent container only (the gateway-api-token volume),
+# not the edge or setup containers, which have no use for it.
+serviceAccountName: {{ $root.Values.cluster.name }}-gateway
+automountServiceAccountToken: false
+{{- $anti := $root.Values.cluster.gateways.workerAntiAffinity | default "preferred" }}
+{{- if not (has $anti (list "preferred" "required" "none")) }}
+{{- fail (printf "cluster.gateways.workerAntiAffinity is preferred, required or none, got %q" $anti) }}
+{{- end }}
+{{- if ne $anti "none" }}
+{{- $term := dict "topologyKey" "kubernetes.io/hostname" "namespaces" (uniq (list $root.Release.Namespace $root.Values.cluster.workerNamespace)) "labelSelector" (dict "matchLabels" (dict "aerolvm.io/cluster" $root.Values.cluster.name "app.kubernetes.io/component" "worker")) }}
+# Not on a worker's machine: a worker runs sandboxes, and the account's
+# token on this machine reaches the signing keys. Separate node pools for
+# gateways and workers make it certain (cluster.gateways.nodeSelector).
+affinity:
+  podAntiAffinity:
+    {{- if eq $anti "required" }}
+    requiredDuringSchedulingIgnoredDuringExecution:
+      - {{- toYaml $term | nindent 8 }}
+    {{- else }}
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          {{- toYaml $term | nindent 10 }}
+    {{- end }}
+{{- end }}
+{{- else if and $gateway $kubeAPI }}
 # The agent-sandbox API (C17) asks Kubernetes who may do what
 # (SubjectAccessReview) and reads the front-proxy CA: the one Kubernetes
 # right a gateway holds, through its own service account.
@@ -123,6 +152,9 @@ containers:
       - { name: SB_INGRESS_PROXY_ROUTING, value: "true" }
       - { name: SB_ENABLE_SSH_GATEWAY, value: "true" }
       {{- end }}
+      {{- if $signer }}
+      - { name: SB_CLUSTER_GATEWAY_SIGNER_SECRET, value: {{ include "aerolvm.gatewaySignerSecret" $root | quote }} }
+      {{- end }}
       {{- if $edge }}
       - { name: SB_ENABLE_CADDY, value: "true" }
       - { name: SB_DOMAIN, value: {{ $root.Values.edge.domain | quote }} }
@@ -196,6 +228,9 @@ containers:
       {{- if and $gateway $kubeAPI }}
       - { name: agent-sandbox-tls, mountPath: /etc/aerolvm/agent-sandbox-api, readOnly: true }
       {{- end }}
+      {{- if $signer }}
+      - { name: gateway-api-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
+      {{- end }}
       {{- with include "aerolvm.identityFileMount" $root }}{{ . | nindent 6 }}{{ end }}
       {{- with include "aerolvm.auditMount" $root }}{{ . | nindent 6 }}{{ end }}
   {{- if $edge }}
@@ -232,6 +267,17 @@ volumes:
       items:
         - { key: tls.crt, path: tls.crt }
         - { key: tls.key, path: tls.key }
+  {{- end }}
+  {{- if $signer }}
+  # What automountServiceAccountToken would give every container, given to
+  # the agent alone: a token the kubelet renews, the cluster CA and the
+  # namespace.
+  - name: gateway-api-token
+    projected:
+      sources:
+        - serviceAccountToken: { path: token, expirationSeconds: 3607 }
+        - configMap: { name: kube-root-ca.crt, items: [{ key: ca.crt, path: ca.crt }] }
+        - downwardAPI: { items: [{ path: namespace, fieldRef: { apiVersion: v1, fieldPath: metadata.namespace } }] }
   {{- end }}
   {{- if $edge }}
   - name: edge-config
