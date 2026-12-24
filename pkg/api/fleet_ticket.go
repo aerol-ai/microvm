@@ -74,6 +74,13 @@ import (
 // could still take. The cost: no ticket for about a minute after each
 // election; the fleet manager signs a new one after Retry-After.
 //
+// A second run is not harmless, so the fence must hold across leaders. The
+// routes come in pairs that undo each other: an old uncordon copy, run
+// after a later cordon, undoes the cordon, and an old resume undoes a
+// later stop. A leader-transfer copy is worse without the fence: each new
+// leader's record is empty, so one copy could move the leader from server
+// to server until it reached one that had taken it.
+//
 // Why not record ticket ids in Raft: every ticket call would wait for a
 // Raft write before it runs, the FSM and its snapshots would carry a
 // table of short-lived ids with its own expiry sweep, and a new FSM

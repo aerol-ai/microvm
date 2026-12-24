@@ -6,9 +6,10 @@
 // signs a ticket with its AWS region's Ed25519 KMS key, and the key never
 // leaves KMS. A ticket lives at most five minutes and names one cell, one
 // action and the exact request: its method, its path with the query, and
-// the SHA-256 of its body. So a ticket that leaks can only repeat the one
-// call it was made for, on the one cell, before it expires; each server's
-// replay cache then refuses it (pkg/api fleet_ticket.go).
+// the SHA-256 of its body. So a ticket that leaks is good only for the one
+// call it was made for, on the one cell, before it expires, and only
+// once: the cell's leader refuses a copy it took, and a new leader every
+// ticket signed before it took over (pkg/api fleet_ticket.go).
 //
 // This package is the format: make, sign and read a ticket, and check its
 // times. The cell's check (the route, the request, the replay cache) is in

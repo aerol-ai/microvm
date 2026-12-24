@@ -114,6 +114,12 @@ before that, so it cannot run again. A leader that lost its place stops
 leading within half a second (Raft's leader lease), so it cannot take a
 new ticket either.
 
+Why a second run matters: running a ticket call twice is not harmless.
+The routes come in pairs that undo each other. An old uncordon copy, run
+after a later cordon, undoes the cordon, and an old resume undoes a later
+stop. Without the fence, one leader-transfer copy could move the leader
+from server to server, because each new leader's record starts empty.
+
 The cost: for about a minute after each election (up to 67 seconds after
 a restart), every ticket gets `503` (`new_leader`) with `Retry-After`. The
 fleet manager waits, signs a new ticket, and sends it. A ticket signed

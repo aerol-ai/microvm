@@ -187,7 +187,7 @@ Aerol's fleet manager keeps no standing token for your cell. Each call it makes 
 - It lives five minutes at most.
 - The cell takes it once: every ticket call goes to the cell's leader, which refuses a copy sent again. A new leader, or a restarted one, takes only tickets signed about a minute after it took over, so an old ticket can't run again after an election.
 
-So a ticket that leaks can only repeat the one call it names, on your cell, before it expires.
+So a ticket that leaks is good only for the one call it names, on your cell, before it expires, and only if that call has not run yet.
 
 A ticket works only for node care and for the servers Aerol runs:
 
