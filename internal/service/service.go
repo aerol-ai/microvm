@@ -102,9 +102,14 @@ const clusterIngressReconcileInterval = 5 * time.Second
 const clusterIngressTransientRetryDelay = 500 * time.Millisecond
 
 type Service struct {
-	cfg    config.Config
-	logger *slog.Logger
-	store  *store.Store
+	cfg config.Config
+	// remoteCell is cfg.RemoteCell(), taken once in New, as pkg/api's
+	// server does. Config.RemoteCell has a value receiver, so each call
+	// copies the whole Config, and identity calls ask it from background
+	// goroutines (an identity push after a create or start).
+	remoteCell bool
+	logger     *slog.Logger
+	store      *store.Store
 	// docker holds the dockerd lifecycle driver. The field name stays
 	// "docker" because every existing call site is shaped around it;
 	// the type is runtime.Runtime so a non-Docker driver can be slotted in
@@ -1112,16 +1117,17 @@ func New(cfg config.Config, logger *slog.Logger, db *store.Store, runtimeDriver 
 		db.SetSecretCipher(DataRingFor(cfg, cipher))
 	}
 	s := &Service{
-		cfg:      cfg,
-		logger:   logger,
-		store:    db,
-		docker:   runtimeDriver,
-		events:   eventsClient,
-		caddy:    caddyClient,
-		cipher:   cipher,
-		mounts:   mountManager,
-		admitter: admitter,
-		images:   newDefaultImageDistributionProvider(cfg.ImageDistributionAOCRHost),
+		cfg:        cfg,
+		remoteCell: cfg.RemoteCell(),
+		logger:     logger,
+		store:      db,
+		docker:     runtimeDriver,
+		events:     eventsClient,
+		caddy:      caddyClient,
+		cipher:     cipher,
+		mounts:     mountManager,
+		admitter:   admitter,
+		images:     newDefaultImageDistributionProvider(cfg.ImageDistributionAOCRHost),
 		// Default to Noop so callers don't have to nil-check the cluster
 		// reference. AttachCluster swaps in the real implementation when
 		// cluster mode is enabled at boot. EffectivePublicHost() feeds the

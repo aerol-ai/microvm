@@ -61,6 +61,12 @@ func (v *identityView) SignIdentityTokenAtGateway(ctx context.Context, req clust
 	return cluster.IdentityTokenSignResponse{}, err
 }
 
+// useConfig replaces a test service's config after New, and what New
+// took from it (remoteCell).
+func (s *Service) useConfig(c config.Config) {
+	s.cfg, s.remoteCell = c, c.RemoteCell()
+}
+
 // identityCell is a remote cell whose gateways keep the cloud-identity
 // keys. The worker owns sb-1, which has the identity "deploy", a tag on
 // its team's allow list.
@@ -221,7 +227,7 @@ func TestRemoteServerKeepsNoIdentityKey(t *testing.T) {
 	h := newIdentityHarness(t)
 	srv := newSigningServer("srv-1")
 	h.svc.AttachCluster(srv)
-	h.svc.cfg = controlRingCfg()
+	h.svc.useConfig(controlRingCfg())
 	h.svc.cfg.IdentityIssuerURL = testIssuer
 	h.svc.identity.backend = h.st
 	turnOnServerSigning(t, h.svc, time.Now())
@@ -538,7 +544,8 @@ func TestSignIdentityTokenAtGatewayRefusals(t *testing.T) {
 		t.Fatalf("no cluster: %v", err)
 	}
 	gw.cfg.IdentityIssuerURL = ""
-	if _, err := gw.SignIdentityTokenAtGatewayFor(ctx, "wkr-1", cluster.JoinRoleWorker, req("sb-1")); !errors.Is(err, ErrIdentityDisabled) {
+	// 503, not 404: the worker tries the next gateway, which may sign.
+	if _, err := gw.SignIdentityTokenAtGatewayFor(ctx, "wkr-1", cluster.JoinRoleWorker, req("sb-1")); !errors.Is(err, errGatewayIdentityOff) || errors.Is(err, ErrIdentityDisabled) {
 		t.Fatalf("identity off: %v", err)
 	}
 	gw.cfg.IdentityIssuerURL = testIssuer
@@ -640,6 +647,18 @@ func TestIdentityRekeyOwedByAnIdentityOffGateway(t *testing.T) {
 	}
 	if _, err := c.sign(); err != nil {
 		t.Fatalf("a token while the rekey is owed: %v", err)
+	}
+	// The gateway with identity off now holds the identity keys too (its
+	// signer read the Secret), yet it is no issuer: no JWKS, no rotation,
+	// and a sign call sends the worker on to another gateway.
+	if _, err := off.IdentityJWKS(ctx); !errors.Is(err, ErrIdentityDisabled) {
+		t.Fatalf("the JWKS at a gateway with identity off: %v", err)
+	}
+	if _, err := off.RotateIdentityKey(ctx, ""); !errors.Is(err, ErrIdentityDisabled) {
+		t.Fatalf("a rotation at a gateway with identity off: %v", err)
+	}
+	if _, err := off.SignIdentityTokenAtGatewayFor(ctx, "wkr-1", cluster.JoinRoleWorker, cluster.IdentityTokenSignRequest{SandboxID: "sb-1"}); !errors.Is(err, errGatewayIdentityOff) {
+		t.Fatalf("a sign call at a gateway with identity off: %v", err)
 	}
 	if _, err := on.RotateIdentityKey(ctx, ""); !errors.Is(err, ErrIdentityUnavailable) {
 		t.Fatalf("a rotation while the rekey is owed: %v", err)
