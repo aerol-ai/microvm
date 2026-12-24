@@ -69,6 +69,7 @@ func TestClassifyRow(t *testing.T) {
 	v1 := sealWith(t, &prefixed{tag: "vault:v1:", inner: fake}, b)
 	v3 := sealWith(t, &prefixed{tag: "vault:v3:", inner: fake}, b)
 	labelA := sealWith(t, &prefixed{tag: "p11:1:\x05kek-a", inner: fake}, b)
+	underA := sealNamed(t, NewAWSKMSWithClient(awsKeys(t), "key-a"), b)
 	cases := []struct {
 		name     string
 		row      []byte
@@ -80,6 +81,13 @@ func TestClassifyRow(t *testing.T) {
 		{"local row under a key store", localRow, "awskms", "", RowStale},
 		{"local row under vault", localRow, "vault", "vault:v2", RowStale},
 		{"aws kms row", kmsRow, "awskms", "", RowCurrent},
+		// #1994: AWS KMS names a current key only during a move to
+		// another key; then a row not named for it is stale.
+		{"aws kms row named for its key, one key", underA, "awskms", "", RowCurrent},
+		{"aws kms row named for the current key", underA, "awskms", "awskms:key-a", RowCurrent},
+		{"aws kms row named for the old key", underA, "awskms", "awskms:key-b", RowStale},
+		{"aws kms row with no name, during a move", kmsRow, "awskms", "awskms:key-a", RowStale},
+		{"named aws kms row under vault", underA, "vault", "vault:v2", RowForeign},
 		{"aws kms row under vault (unsupported switch)", kmsRow, "vault", "vault:v2", RowForeign},
 		{"older vault version", v1, "vault", "vault:v2", RowStale},
 		{"newer than the current read", v3, "vault", "vault:v2", RowCurrent},

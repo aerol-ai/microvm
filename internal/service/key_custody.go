@@ -31,13 +31,14 @@ func KeyStoreOptions(cfg config.Config, nodeID string, pkcs11 secrets.DataKeyWra
 	vault := cfg.SecretVaultOptions()
 	vault.NodeID = nodeID
 	return secrets.ProviderOptions{
-		Name:        secrets.NormalizeProviderName(cfg.SecretProvider),
-		AWSKMSKeyID: cfg.SecretAWSkmsKeyID,
-		Vault:       vault,
-		PKCS11:      pkcs11,
-		MaxInFlight: cfg.SecretProviderMaxInFlight,
-		Observer:    recordKeyStoreLimiterWait,
-		Calls:       recordKeyStoreCall,
+		Name:                secrets.NormalizeProviderName(cfg.SecretProvider),
+		AWSKMSKeyID:         cfg.SecretAWSkmsKeyID,
+		AWSKMSDecryptKeyIDs: cfg.SecretAWSkmsDecryptKeyIDs,
+		Vault:               vault,
+		PKCS11:              pkcs11,
+		MaxInFlight:         cfg.SecretProviderMaxInFlight,
+		Observer:            recordKeyStoreLimiterWait,
+		Calls:               recordKeyStoreCall,
 	}
 }
 
@@ -833,6 +834,9 @@ func (s *Service) rewrapServerKeyFile(ctx context.Context, current string) (int,
 	if err != nil {
 		return 1, err
 	}
+	// The file names the key it is under now, as `sandboxd key rewrap`
+	// writes it: after a move to another AWS KMS key that is a new key id.
+	nf.Provider, nf.KeyRef = secrets.NormalizeProviderName(s.cfg.SecretProvider), KeyStoreRef(s.cfg)
 	if err := secrets.ReplaceWrappedKeyFile(path, f, nf); err != nil {
 		// ErrKeyFileChanged: `sandboxd key rotate` edited it meanwhile; the
 		// next pass rewraps what it wrote.
@@ -860,9 +864,20 @@ func (s *Service) publishKeyVersions(current string) {
 	if current != "" {
 		setInfo(keyCurrentGauge, []string{current})
 	}
-	if d, ok := s.pkcs11Helper.(decryptableKeys); ok {
+	switch d, ok := s.pkcs11Helper.(decryptableKeys); {
+	case ok:
 		setInfo(keyDecryptableMap, d.DecryptableKeyVersions())
-	} else if current != "" {
+	case current != "" && backend == secrets.ProviderAWSKMS:
+		// A move to another AWS KMS key waits on this (#1994): the new key
+		// shows on every member before any of them seals with it.
+		versions := []string{current}
+		for _, id := range s.cfg.SecretAWSkmsDecryptKeyIDs {
+			if v, ok := secrets.AWSKeyVersion(id); ok {
+				versions = append(versions, v)
+			}
+		}
+		setInfo(keyDecryptableMap, versions)
+	case current != "":
 		setInfo(keyDecryptableMap, []string{current})
 	}
 }
