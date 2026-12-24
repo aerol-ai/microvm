@@ -96,9 +96,10 @@ const (
 // fsm_rollout.go); 29 is a rollout that keeps a cordon the operator adds
 // while it runs (rolloutCordonFSMOpsVersion in fsm_rollout.go); 30 is an
 // API token with role enrollment, which an older apply refuses
-// (enrollmentTokenFSMOpsVersion in enrollment.go, no new op); 32 is
-// opPutGatewayKeys, a remote cell's gateways' signed key entries
-// (gatewayKeysFSMOpsVersion in fsm_gateway_keys.go).
+// (enrollmentTokenFSMOpsVersion in enrollment.go, no new op); 31 is the
+// mass-death brake, opSetBrake and opReleaseBrake (brakeFSMOpsVersion in
+// brake.go); 32 is opPutGatewayKeys, a remote cell's gateways' signed key
+// entries (gatewayKeysFSMOpsVersion in fsm_gateway_keys.go).
 // Versions
 // 6 to 8 are the gates in the block above.
 

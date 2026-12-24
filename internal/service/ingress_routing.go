@@ -239,6 +239,9 @@ func (s *Service) CommitIngressProxyRouting(ctx context.Context, r *IngressRouti
 	if err != nil {
 		return fmt.Errorf("ingress proxy routing: static install + prune: %w", err)
 	}
+	// The edge keeps these routes only in memory: the edge audit puts them
+	// back if it restarts alone (#1967).
+	s.setEdgeStatic(&edgeStaticRoutes{spec: static, ingress: r.Ingress != nil && s.caddy.L4TLSListen() != ""})
 	if ownerReasserted && ingressReasserted {
 		if err := r.opts.Forwarder.PruneUnasserted(); err != nil {
 			return fmt.Errorf("ingress proxy routing: prune host-port rules: %w", err)
@@ -270,6 +273,9 @@ func (s *Service) RollbackIngressProxyRouting(ctx context.Context, fwd HostPortF
 	// Back to Caddy route writes first, so the re-assert below (and any
 	// concurrent lifecycle write) lands in the batch.
 	s.setRouteWriter(nil)
+	// Before the removal below, so the edge audit never puts a static route
+	// back after it.
+	s.setEdgeStatic(nil)
 	if s.caddy == nil || !s.caddy.Enabled() {
 		return nil
 	}
