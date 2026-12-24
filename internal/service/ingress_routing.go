@@ -135,6 +135,11 @@ func (s *Service) StartIngressProxyRouting(ctx context.Context, opts IngressRout
 		Owner:       r.Owner,
 		Ingress:     r.Ingress,
 	}
+	if s.cfg.OrchestratorRemote() {
+		// The cell writes the placements; the owner's host comes from this
+		// node's own gossip (ingress_remote.go).
+		responder.OwnerHost = s.localWorkerHost
+	}
 	if r.Ingress != nil {
 		responder.Miss = s.ingressMissLookup()
 	}

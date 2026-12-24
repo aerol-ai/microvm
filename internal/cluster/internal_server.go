@@ -71,6 +71,9 @@ type internalServer struct {
 	// Installed by New on an orchestrator node with the link; nil
 	// elsewhere, which answers 404.
 	capacityPush atomic.Pointer[capacityPushFunc]
+	// orchestratorWall is the data-route wall on this listener's own
+	// routes (route_wall.go): set on a remote-mode agent only.
+	orchestratorWall atomic.Bool
 	// tlsCfg is the listener's mTLS config, reused for calls that arrive
 	// over the link (link_entry.go): the same checks on the same server.
 	tlsCfg   *tls.Config
@@ -93,76 +96,7 @@ func startInternalServer(bindAddr string, ct *ClusterTLS, applyHandler func(cont
 	}
 	is := &internalServer{logger: logger}
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST "+InternalAPIPath, func(w http.ResponseWriter, r *http.Request) {
-		peerID, ok := is.authorizePeerRequest(w, r)
-		if !ok {
-			return
-		}
-		// The TLS handshake verifies the chain and authorizePeerRequest binds
-		// the leaf to a node identity/membership entry. Cap the body as well.
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			http.Error(w, "read body: "+err.Error(), http.StatusBadRequest)
-			return
-		}
-		// The apply side checks what this peer's role may propose
-		// (peer_proposals.go), so it needs the peer and its certificate.
-		ctx := ContextWithApplyPeer(r.Context(), peerID, r.TLS.PeerCertificates[0])
-		if applyErr := applyHandler(ctx, body); applyErr != nil {
-			// 503 on ErrNotLeader mirrors the public-API leader-forward
-			// semantics: the forwarder retries against a refreshed leader
-			// URL. The rest of the mapping is shared with the v1 apply
-			// handler so a verdict means the same thing on both listeners.
-			if retryAfter := ApplyErrorRetryAfterSeconds(applyErr); retryAfter > 0 {
-				w.Header().Set("Retry-After", fmt.Sprint(retryAfter))
-			}
-			http.Error(w, applyErr.Error(), ApplyErrorStatus(applyErr))
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	})
-	mux.HandleFunc("GET "+InternalReadIndexPath, func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := is.authorizePeerRequest(w, r); !ok {
-			return
-		}
-		var fn readIndexFunc
-		if p := is.readIndex.Load(); p != nil {
-			fn = *p
-		}
-		serveReadIndex(w, r, fn)
-	})
-	mux.HandleFunc("POST "+InternalCapacityPushPath, func(w http.ResponseWriter, r *http.Request) {
-		peerID, ok := is.authorizePeerRequest(w, r)
-		if !ok {
-			return
-		}
-		is.serveCapacityPush(w, r, peerID)
-	})
-	// Catch-all delegate: anything that isn't the raft-apply endpoint runs
-	// through the registered extra handler. We register on "/" so the ServeMux
-	// "longest prefix wins" rule still routes POST /internal/apply to the
-	// dedicated handler above.
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		// The internal listener is a node-to-node trust boundary, regardless of
-		// which public-API-shaped route is delegated below. Authorize the mTLS
-		// identity before examining headers; otherwise a removed node can omit
-		// X-Cluster-* markers and exercise operator routes with the shared PAT.
-		peerID, ok := is.authorizePeerRequest(w, r)
-		if !ok {
-			return
-		}
-		hp := is.extra.Load()
-		if hp == nil || *hp == nil {
-			// Boot-window: peer forwarded to us before AttachInternalHandler
-			// fired. Same 503 semantics the public path uses for "not ready".
-			http.Error(w, "cluster: internal API not yet attached", http.StatusServiceUnavailable)
-			return
-		}
-		// The mark lets a peer with no PAT call as itself (peer_cert_auth.go):
-		// it is set only here, after every peer check passed.
-		(*hp).ServeHTTP(w, r.WithContext(ContextWithInternalPeer(r.Context(), peerID)))
-	})
+	is.registerRoutes(mux, applyHandler)
 
 	is.tlsCfg = ct.serverConfig()
 	tlsListener, err := tls.Listen("tcp", bindAddr, is.tlsCfg)
@@ -194,6 +128,78 @@ func startInternalServer(bindAddr string, ct *ClusterTLS, applyHandler func(cont
 		logger.Info("cluster internal mTLS server listening", "addr", tlsListener.Addr().String())
 	}
 	return is, nil
+}
+
+// registerRoutes mounts the listener's routes on mux. Every route runs the
+// peer checks first, then the data-route wall (route_wall.go) when it is on.
+// The route-table test lists the patterns through here, with a nil
+// applyHandler that it never calls.
+func (s *internalServer) registerRoutes(mux routeMux, applyHandler func(context.Context, []byte) error) {
+	route := func(pattern string, serve func(w http.ResponseWriter, r *http.Request, peerID string)) {
+		mux.Handle(pattern, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			peerID, ok := s.authorizePeerRequest(w, r)
+			if !ok || s.walls(w, r, pattern) {
+				return
+			}
+			serve(w, r, peerID)
+		}))
+	}
+	route("POST "+InternalAPIPath, func(w http.ResponseWriter, r *http.Request, peerID string) {
+		// The TLS handshake verifies the chain and authorizePeerRequest binds
+		// the leaf to a node identity/membership entry. Cap the body as well.
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "read body: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		// The apply side checks what this peer's role may propose
+		// (peer_proposals.go), so it needs the peer and its certificate.
+		ctx := ContextWithApplyPeer(r.Context(), peerID, r.TLS.PeerCertificates[0])
+		if applyErr := applyHandler(ctx, body); applyErr != nil {
+			// 503 on ErrNotLeader mirrors the public-API leader-forward
+			// semantics: the forwarder retries against a refreshed leader
+			// URL. The rest of the mapping is shared with the v1 apply
+			// handler so a verdict means the same thing on both listeners.
+			if retryAfter := ApplyErrorRetryAfterSeconds(applyErr); retryAfter > 0 {
+				w.Header().Set("Retry-After", fmt.Sprint(retryAfter))
+			}
+			http.Error(w, applyErr.Error(), ApplyErrorStatus(applyErr))
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	route("GET "+InternalReadIndexPath, func(w http.ResponseWriter, r *http.Request, _ string) {
+		var fn readIndexFunc
+		if p := s.readIndex.Load(); p != nil {
+			fn = *p
+		}
+		serveReadIndex(w, r, fn)
+	})
+	route("POST "+InternalCapacityPushPath, s.serveCapacityPush)
+	// Catch-all delegate: anything that isn't one of the routes above runs
+	// through the registered extra handler. We register on "/" so the
+	// ServeMux "longest prefix wins" rule still routes them to their own
+	// handlers.
+	//
+	// The internal listener is a node-to-node trust boundary, regardless of
+	// which public-API-shaped route is delegated below. The peer is
+	// authorized before any header is read; otherwise a removed node can
+	// omit X-Cluster-* markers and exercise operator routes with the shared
+	// PAT. Its routetable row lets an orchestrator node through: the API
+	// handler walls each delegated route on its own row.
+	route("/", func(w http.ResponseWriter, r *http.Request, peerID string) {
+		hp := s.extra.Load()
+		if hp == nil || *hp == nil {
+			// Boot-window: peer forwarded to us before AttachInternalHandler
+			// fired. Same 503 semantics the public path uses for "not ready".
+			http.Error(w, "cluster: internal API not yet attached", http.StatusServiceUnavailable)
+			return
+		}
+		// The mark lets a peer with no PAT call as itself (peer_cert_auth.go):
+		// it is set only here, after every peer check passed.
+		(*hp).ServeHTTP(w, r.WithContext(ContextWithInternalPeer(r.Context(), peerID)))
+	})
 }
 
 // authorizePeerRequest answers a refusal and reports false unless the

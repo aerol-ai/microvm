@@ -33,9 +33,10 @@ import (
 // one, in the caller's namespace (the one the router resolved it in).
 //
 // store.ErrNotFound means no such sandbox for this caller, and the facade
-// answers 404 as before: no cluster, a node that is not a server (only a
-// server may delete another node's placement, and the router sends these
-// deletes to one, so a worker never gets here with one), no placement, a
+// answers 404 as before: no cluster, a node that may not delete another
+// node's placement (a flat cluster's worker or gateway: the router sends
+// these deletes to a server, so it never gets here with one; a node in
+// remote mode may, through the cell, cluster.AbandonedDeleter), no placement, a
 // placement on a live node, or another tenant's sandbox (enforceOwner: the
 // same answer as for an id that does not exist, before any leader read).
 //
@@ -50,7 +51,10 @@ func (s *Service) DestroyAbandonedSandbox(ctx context.Context, ref string, byNam
 		return nil, nil, store.ErrNotFound
 	}
 	c := s.Cluster()
-	if _, server := c.(cluster.AbandonedPlacementDeleter); c == nil || !server {
+	if c == nil {
+		return nil, nil, store.ErrNotFound
+	}
+	if _, deletes := cluster.AbandonedDeleter(c); !deletes {
 		return nil, nil, store.ErrNotFound
 	}
 	p, ok := abandonedPlacementFor(ctx, c, strings.TrimSpace(ref), byName)

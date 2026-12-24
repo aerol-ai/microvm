@@ -132,12 +132,31 @@ forward() {
   return 1
 }
 
-# auth: the cell's admin token, which every node of it takes, B's gateways
-# too (the PAT hashes come with the remote join). printf is a builtin, so
-# the token is on no command line.
+# auth <a|b>: the header file for a call to cell A or to B, made once.
+# A's servers take the cell's admin token. B's gateways and workers take it
+# only from a tool on the node, never from the network (the route wall), so
+# the lab calls B as a customer does: with an admin API token made on A,
+# which B's token mirror copies through the link within a sync or two.
+# printf is a builtin, so no token is on a command line.
 auth() {
-  [[ -s "$sd/auth" ]] && return 0
-  (umask 077; printf 'Authorization: Bearer %s\n' "$(ka -n "$NS" get secret aerolvm-admin -o jsonpath='{.data.token}' | base64 -d)" >"$sd/auth")
+  local f="$sd/auth-$1" out tok i code
+  [[ -s "$f" ]] && return 0
+  if [[ "$1" == a ]]; then
+    (umask 077; printf 'Authorization: Bearer %s\n' "$(ka -n "$NS" get secret aerolvm-admin -o jsonpath='{.data.token}' | base64 -d)" >"$f")
+    return 0
+  fi
+  out="$(api a POST /tokens '{"name":"byoc-lab-client","role":"admin","team":"*","expires_in":"720h"}')"
+  tok="$(j "d['token']" <<<"$out" 2>/dev/null)" || { echo "lab.sh: no client token from cell A: $(cut -c1-200 <<<"$out")" >&2; return 1; }
+  (umask 077; printf 'Authorization: Bearer %s\n' "$tok" >"$f.new")
+  curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$port_b/ready" || forward b aerolvm-gateways 21212 "$port_b" || return 1
+  # B's mirror syncs every 5 s: wait until a gateway takes the new token.
+  for i in $(seq 1 30); do
+    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H "@$f.new" "http://127.0.0.1:$port_b/v1/cluster/members" || true)"
+    [[ "$code" == 200 ]] && break
+    sleep 2
+  done
+  [[ "$code" == 200 ]] || { echo "lab.sh: B never took the client token (last answer $code)" >&2; return 1; }
+  mv "$f.new" "$f"
 }
 
 # api <a|b> <method> <path> [<body>]: a call to A's API or a B gateway. A
@@ -151,8 +170,8 @@ api() {
   if ! curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$port/ready"; then
     forward "$1" "$svc" 21212 "$port" || return 1
   fi
-  auth
-  curl -s --max-time 120 -H "@$sd/auth" -H 'Content-Type: application/json' -X "$2" "http://127.0.0.1:$port/v1$3" ${4:+-d "$4"}
+  auth "$1" || return 1
+  curl -s --max-time 120 -H "@$sd/auth-$1" -H 'Content-Type: application/json' -X "$2" "http://127.0.0.1:$port/v1$3" ${4:+-d "$4"}
 }
 
 build_images() {
@@ -361,6 +380,11 @@ install_b() {
   # edge: the previews step's. Its certificate comes from a self-signed
   # issuer, as scripts/k8s-dev.sh makes; cert-manager's webhook answers a
   # little after it reports Available.
+  # worker.diskFloorRatio 0: every kind node's sandbox volume is the one
+  # Docker disk this machine's other clusters and images fill too. With
+  # the default 20% floor every create failed "at capacity" on a laptop
+  # with 9% of it free. The floor guards a worker's own disk, which this
+  # lab does not test.
   for _ in $(seq 1 30); do
     printf 'apiVersion: cert-manager.io/v1\nkind: ClusterIssuer\nmetadata: {name: byoc-lab}\nspec: {selfSigned: {}}\n' |
       kb apply -f - >/dev/null 2>&1 && break
@@ -370,6 +394,7 @@ install_b() {
 mode: cluster
 privilegeMode: single
 identity: { enabled: true }
+worker: { diskFloorRatio: "0" }
 networkPolicy:
   extraEgressCIDRs: ["$join/32"]
 edge:
@@ -410,8 +435,9 @@ up() {
   need docker; need kind; need kubectl; need curl; need python3; need "$helm"
   "$helm" version --template '{{.Version}}' | grep -Eq '^v3\.([89]|[1-9][0-9])\.' || die "needs Helm 3.8 or later (HELM=...)"
   : >"$report"
-  # A new cell A has a new admin token: never use the last run's.
-  rm -f "$sd/auth"
+  # A new cell A has a new admin token and token list: never use the last
+  # run's tokens.
+  rm -f "$sd/auth-a" "$sd/auth-b" "$sd/auth-b.new"
   build_images "$tag"
   make_cluster "$A" 0
   make_cluster "$B" 2 "$b_pods" "$b_services"
@@ -634,16 +660,18 @@ netem() {
 }
 
 # vars <a|b> <pod>: the pod's expvar JSON, through a port-forward of its own.
+# A B pod takes the same API token as its gateways' API: its own mirror has
+# it.
 vars() {
   local k="k$1" pid out i
+  auth "$1" || return 0
   "$k" -n "$NS" port-forward "pod/$2" "$port_vars:21212" >/dev/null 2>&1 &
   pid=$!
   for i in $(seq 1 20); do
     curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$port_vars/ready" && break
     sleep 0.5
   done
-  auth
-  out="$(curl -s --max-time 10 -H "@$sd/auth" "http://127.0.0.1:$port_vars/debug/vars" || true)"
+  out="$(curl -s --max-time 10 -H "@$sd/auth-$1" "http://127.0.0.1:$port_vars/debug/vars" || true)"
   kill "$pid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
   printf '%s' "$out"
@@ -654,8 +682,8 @@ vars() {
 timed() {
   local out
   curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$port_b/ready" || forward b aerolvm-gateways 21212 "$port_b" || return 1
-  auth
-  out="$(curl -s --max-time 120 -H "@$sd/auth" -H 'Content-Type: application/json' -X "$1" -w '\n%{time_total}' \
+  auth b || return 1
+  out="$(curl -s --max-time 120 -H "@$sd/auth-b" -H 'Content-Type: application/json' -X "$1" -w '\n%{time_total}' \
     "http://127.0.0.1:$port_b/v1$2" ${3:+-d "$3"})"
   printf '%s\n' "${out%$'\n'*}"
   python3 -c 'import sys; print(round(float(sys.argv[1]) * 1000))' "${out##*$'\n'}" >"$sd/last-ms"
@@ -756,7 +784,7 @@ check_upgrade() {
 down() {
   local c n
   for n in link join api; do docker rm -f "byoc-edge-$n" >/dev/null 2>&1 || true; done
-  rm -f "$sd/auth"
+  rm -f "$sd/auth-a" "$sd/auth-b" "$sd/auth-b.new"
   for c in "$A" "$B"; do
     kind get clusters 2>/dev/null | grep -qx "$c" && kind delete cluster --name "$c"
   done

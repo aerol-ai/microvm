@@ -977,6 +977,10 @@ type Service struct {
 	// the row removal, which is the window a concurrent audit resolve lands
 	// in. See deleteSandboxRowAndFenceAudit.
 	testDuringSandboxRowDelete func()
+	// testBeforeSandboxRowDelete runs in deleteRowOfLifetime just before
+	// the lifetime-scoped row delete, on every row-delete path. Nil in
+	// production.
+	testBeforeSandboxRowDelete func(id string)
 	// testAfterSandboxRowDelete runs once a path has deleted a sandbox's
 	// row, before the rest of its cleanup: the window a create of the same
 	// id lands in (forgetRunStartOf). Nil in production.
@@ -1786,11 +1790,37 @@ func (s *Service) reconcileStaleOwnership(ctx context.Context) {
 		}
 		s.logger.Warn("cluster: destroying stale local sandbox; ownership reassigned",
 			"sandbox_id", sb.ID, "current_owner", placement.OwnerNodeID)
-		if err := s.destroyStaleLocalSandbox(ctx, sb, placement); err != nil {
+		if err := s.reapStaleLocalSandbox(ctx, sb, placement); err != nil {
 			s.logger.Warn("cluster: stale-destroy failed; will retry next reconcile",
 				"sandbox_id", sb.ID, "err", err)
 		}
 	}
+}
+
+// reapStaleLocalSandbox is reconcileStaleOwnership's destroyStaleLocalSandbox.
+// The row came from the pass's List, read long before. Like the reconcile
+// reap (reapGoneSandbox), this teardown holds the id's destroy lock, so it
+// never overlaps an API destroy or a destroy event of the same lifetime, and
+// it skips a sandbox whose destroy is under way. It reads the row again
+// under the lock and finalizes only the lifetime the List showed: a row
+// that is gone, or a later lifetime's, is not this pass's (#1954).
+//
+// The lock is taken here, not in destroyStaleLocalSandbox: an API destroy
+// already holds it when it finds the placement moved and calls that.
+func (s *Service) reapStaleLocalSandbox(ctx context.Context, sandbox *models.Sandbox, placement cluster.Placement) error {
+	unlock, ok := s.destroyLocks.tryLock(sandbox.ID)
+	if !ok {
+		return nil
+	}
+	defer unlock()
+	current, err := s.store.Get(ctx, sandbox.ID)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && otherLifetime(current, sandbox)) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return s.destroyStaleLocalSandbox(ctx, current, placement)
 }
 
 // destroyStaleLocalSandbox removes only this node's obsolete materialization.
@@ -1798,7 +1828,8 @@ func (s *Service) reconcileStaleOwnership(ctx context.Context) {
 // replicated volume attachments, peer secrets, and external WASM checkpoints
 // must remain intact for that owner. The local row is removed before runtime
 // Destroy so the resulting Docker event cannot enter the normal lifecycle-wide
-// destroy finalizer and fan out credential deletion.
+// destroy finalizer and fan out credential deletion. The caller holds the
+// id's destroy lock.
 func (s *Service) destroyStaleLocalSandbox(ctx context.Context, sandbox *models.Sandbox, placement cluster.Placement) error {
 	return s.finalizeStaleLocalSandbox(ctx, sandbox, placement, false)
 }
@@ -1859,9 +1890,16 @@ func (s *Service) finalizeStaleLocalSandbox(ctx context.Context, sandbox *models
 			return err
 		}
 	}
-	runStart := s.runStartOfRow(sandbox.ID)
-	if err := s.deleteSandboxRowAndFenceAudit(ctx, sandbox.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
+	removed, runStart, err := s.deleteSandboxRowAndFenceAudit(ctx, sandbox)
+	if err != nil {
 		return err
+	}
+	if !removed {
+		// Another path removed this lifetime's row and tore it down, or the
+		// id holds a later lifetime now. The runtime destroy is skipped too:
+		// a cold containerd container or a pod is named after the id, so it
+		// could be the later lifetime's (#1954).
+		return nil
 	}
 	if !runtimeAlreadyGone {
 		// The gateway lets go once the workload is gone and before the
@@ -5122,21 +5160,24 @@ func (s *Service) destroySandboxLocked(ctx context.Context, id string) error {
 	if err := s.deleteSelfOwnedClusterPlacementStrict(ctx, sandbox); err != nil {
 		return err
 	}
-	// ErrNotFound is benign here and must not fail the destroy: rt.Destroy above
-	// makes Docker emit die+destroy, and handleDestroyEvent removes the row for
-	// the same sandbox concurrently (events.go, which tolerates the mirror-image
-	// race for exactly this reason). Everything between the two — secret tomb,
-	// wasm cleanup, placement delete — widened that window enough that the event
-	// watcher wins essentially every time, so an unguarded error here turned
-	// every successful DELETE /v1/sandboxes/{id} into a 404 while the sandbox
-	// was in fact fully deleted (observed 3/3 on single-node, 2026-09-23).
-	//
-	// The helper keeps returning the error on purpose — audit_ownership_lease_test
-	// asserts that, and the fence must still run — so tolerance belongs at the
-	// call site, matching the other callers of this helper.
-	runStart := s.runStartOfRow(id)
-	if err := s.deleteSandboxRowAndFenceAudit(ctx, id); err != nil && !errors.Is(err, store.ErrNotFound) {
+	// A row already gone is not an error: an unguarded not-found here once
+	// turned every successful DELETE /v1/sandboxes/{id} into a 404 while the
+	// sandbox was fully deleted (observed 3/3 on single-node, 2026-09-23).
+	// The destroy event now waits for this destroy (destroyLocks) and the
+	// reconcile passes skip a sandbox whose destroy is under way, so the row
+	// should still be here; if another path removed it anyway, the delete
+	// reports so and removes nothing of a later lifetime (#1954).
+	removed, runStart, err := s.deleteSandboxRowAndFenceAudit(ctx, sandbox)
+	if err != nil {
 		return err
+	}
+	if !removed {
+		// Another path deleted this lifetime's row first, and did its
+		// teardown; a create of the id may have written the next lifetime
+		// since. The per-lifetime state below is that path's, or the new
+		// lifetime's, so none of it is touched again (#1954). The sandbox
+		// is gone, so the destroy succeeded.
+		return nil
 	}
 	s.finishSandboxVolumeDeletes(ctx, id, dwsVolumes)
 	if s.testAfterStoreDeleteOnDestroy != nil {
@@ -5175,24 +5216,28 @@ func (s *Service) destroySandboxLocked(ctx context.Context, id string) error {
 //
 // Every path that removes the row goes through here so the ordering cannot
 // drift apart again.
-func (s *Service) deleteSandboxRowAndFenceAudit(ctx context.Context, sandboxID string) error {
-	s.invalidateAuditIdentity(sandboxID)
-	s.invalidateAuditOwnershipLease(sandboxID)
+//
+// The delete is sb's lifetime's only (deleteRowOfLifetime), and removed says
+// whether this call removed it. Only then is the lifetime's teardown this
+// caller's: with false, another path removed the row first, or the row is
+// a later lifetime's, and the caller leaves the per-lifetime state (run
+// start, usage cursor, slot, quota, caches) alone (#1954).
+func (s *Service) deleteSandboxRowAndFenceAudit(ctx context.Context, sb *models.Sandbox) (removed bool, runStart time.Time, err error) {
+	s.invalidateAuditIdentity(sb.ID)
+	s.invalidateAuditOwnershipLease(sb.ID)
 	if s.testDuringSandboxRowDelete != nil {
 		s.testDuringSandboxRowDelete()
 	}
-	err := s.store.Delete(ctx, sandboxID)
+	removed, runStart, err = s.deleteRowOfLifetime(ctx, sb)
 	// Fence after the transition whatever the outcome: a delete that failed
 	// part way must not leave a lease minted from the window either.
-	s.invalidateAuditIdentity(sandboxID)
-	s.invalidateAuditOwnershipLease(sandboxID)
-	if err == nil || errors.Is(err, store.ErrNotFound) {
-		s.closeUsageMetrics(sandboxID)
+	s.invalidateAuditIdentity(sb.ID)
+	s.invalidateAuditOwnershipLease(sb.ID)
+	if removed {
+		s.closeUsageMetrics(sb.ID)
+		s.afterSandboxRowDelete(sb.ID)
 	}
-	if err == nil {
-		s.afterSandboxRowDelete(sandboxID)
-	}
-	return err
+	return removed, runStart, err
 }
 
 func (s *Service) deleteSelfOwnedClusterPlacement(ctx context.Context, placement cluster.Placement, reason string) {
@@ -7981,146 +8026,9 @@ func (s *Service) Reconcile(ctx context.Context) error {
 			if !s.reconcileGoneContainerConfirmed(ctx, sandbox) {
 				continue
 			}
-			// The row was read before the runtimes were listed. A destroy
-			// since then has done this teardown itself, and a create of the
-			// same id since then made a sandbox whose container the listing
-			// could not show: the steps below go by id, so they tore down
-			// its routes and mounts, and its slot (its lifetime's) was left
-			// with no destroy to come. Only this row's lifetime is reaped.
-			// One primary-key read, for a row about to be reaped.
-			if current, err := s.store.Get(ctx, sandbox.ID); errors.Is(err, store.ErrNotFound) || (err == nil && otherLifetime(current, sandbox)) {
-				continue
-			}
-			// Definitively gone: its toolbox requests will never be
-			// answered. (An unknown answer above ends nothing.)
-			s.endToolboxCalls(sandbox.ID, toolboxEndGone, "runtime gone")
-			// The reap's record (caller system:reconcile) is written once the
-			// row is gone; the identity is resolved now, while it exists.
-			reaped := s.beginSystemAction(ctx, sandbox.ID, systemActionReap)
-			// Container is gone (manual `docker rm`, OOM kill, host reboot,
-			// previous reconcile pass already destroyed it via events). Tear
-			// down all our state and delete the row outright. Cascades through
-			// exposed_ports, immediately freeing any reserved host_port back
-			// to the L4 allocator pool — the partial unique index on
-			// host_port doesn't filter by sandbox status, so a destroyed-but-
-			// retained row would otherwise hold its host_port slot forever.
-			//
-			// Docker Destroy is intentionally skipped: the container is the
-			// reason we're in this branch. Firecracker still gets Destroy so
-			// driver-owned bookkeeping (TAP/VMM slot/run dir) is reconciled
-			// before the store row disappears. Caddy / mounts / admitter /
-			// image cleanup is best-effort and mirrors DestroySandbox's
-			// order; failures here are picked up by gcZombieCaddyEntries on
-			// a later pass and by the mounts.Sweep at the end of Reconcile.
-			if s.caddy != nil {
-				_ = s.publicRoutes().DeleteSandboxRoute(ctx, sandbox.ID)
-			}
-			for _, port := range sandbox.ExposedPorts {
-				_ = s.deleteExposedPortRoute(ctx, sandbox, port)
-			}
-			if s.isFirecrackerSandbox(sandbox) || s.isWasmSandbox(sandbox) || s.isIsolateSandbox(sandbox) {
-				rt, err := s.runtimeForSandbox(sandbox)
-				if err != nil {
-					return err
-				}
-				if err := rt.Destroy(s.gatewayReleaserCtx(ctx, sandbox, false), sandbox); err != nil {
-					// One sandbox's failed teardown keeps its own row for the
-					// next pass and ends nothing else: returning here ended
-					// the pass, so the later rows, every runtime's orphan
-					// sweep and the mount sweep never ran while it failed (a
-					// Firecracker VM that will not stop fails every Destroy
-					// until it is gone).
-					if ctx.Err() != nil {
-						return err
-					}
-					s.logger.Warn("reconcile: teardown of a gone sandbox failed; row kept for the next pass",
-						"sandbox_id", sandbox.ID, "error", err)
-					continue
-				}
-			}
-			if s.mounts != nil {
-				err := s.mounts.UnmountAll(sandbox.ID)
-				if s.testForceUnmountErr != nil {
-					err = s.testForceUnmountErr
-				}
-				if err != nil {
-					s.logger.Warn("reconcile destroyed unmount failed", "sandbox_id", sandbox.ID, "error", err)
-				}
-			} else if s.testForceUnmountErr != nil {
-				s.logger.Warn("reconcile destroyed unmount failed", "sandbox_id", sandbox.ID, "error", s.testForceUnmountErr)
-			}
-			// The runtime is gone, so its egress enforcement on this node goes
-			// now, before the row and its installed record do; it is local
-			// whoever owns the sandbox (review 5 finding 5). The row stays
-			// for the next pass until the rules are recorded (review 6
-			// finding 3).
-			if err := s.teardownSandboxEgress(ctx, sandbox, sandbox.ContainerIP); err != nil {
-				s.logger.Warn("reconcile: egress rules of a gone sandbox not recorded; row kept", "sandbox_id", sandbox.ID, "error", err)
-				continue
-			}
-			// Runtime confirmation and teardown can overlap failover. An
-			// authoritative recheck prevents this former owner from deleting the
-			// active lifecycle's replicated secrets, volume attachments, or
-			// external WASM checkpoints after ownership moved elsewhere.
-			if placement, obsolete, err := s.obsoleteLocalPlacement(ctx, sandbox); err != nil {
-				return err
-			} else if obsolete {
-				if err := s.finalizeStaleLocalSandbox(ctx, sandbox, placement, true); err != nil {
-					return err
-				}
-				continue
-			}
-			// Persist retained authorization before the distributed delete lease.
-			// An owner crash after the fence can otherwise let leader expiry remove
-			// the last authoritative ownership record before audit ACL retention.
-			if err := s.retainSandboxAuditACL(ctx, sandbox); err != nil {
+			if err := s.reapGoneSandbox(ctx, sandbox); err != nil {
 				return err
 			}
-			if err := s.beginSelfOwnedClusterPlacementDeleteStrict(ctx, sandbox); err != nil {
-				return err
-			}
-			dwsVolumes := s.recordSandboxVolumeDeletes(ctx, sandbox)
-			// Secret tomb/outbox before store/placement delete (no FK on
-			// cluster_secrets). Same finalizer as DestroySandbox / docker events.
-			if err := s.DeleteClusterSecrets(ctx, sandbox.ID, sandbox.AuditIncarnationID); err != nil {
-				return err
-			}
-			if err := s.cleanupWasmSandboxArtifacts(ctx, sandbox); err != nil {
-				return err
-			}
-			if err := s.deleteSelfOwnedClusterPlacementStrict(ctx, sandbox); err != nil {
-				return err
-			}
-			// store.Delete must happen BEFORE schedulePendingImageGC. The
-			// pending-image janitor uses HasActiveImageRef to decide whether
-			// to actually call docker.RemoveImage at sweep time; a stale row
-			// with status "started" sitting in sandboxes would make every
-			// sweep skip this image, leaking layers across reconcile cycles
-			// until something else changed.
-			runStart := s.runStartOfRow(sandbox.ID)
-			if err := s.deleteSandboxRowAndFenceAudit(ctx, sandbox.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
-				return err
-			}
-			s.finishSandboxVolumeDeletes(ctx, sandbox.ID, dwsVolumes)
-			s.forgetWakeFlight(sandbox.ID)
-			s.invalidateWarm(sandbox.ID)
-			s.forgetNetstatsActivity(sandbox.ID)
-			s.forgetRunStartOf(sandbox.ID, runStart)
-			s.conversions.forget(sandbox.ID)
-			// Again for a request that read the row before it went.
-			s.endToolboxCalls(sandbox.ID, toolboxEndGone, "runtime gone")
-			s.releaseSlot(sandbox)
-			if !s.isWasmSandbox(sandbox) {
-				s.schedulePendingImageGC(ctx, models.SandboxEngine(sandbox), sandbox.Image)
-			}
-			if s.logger != nil {
-				s.logger.Info("audit reconcile destroyed",
-					"sandbox_id", sandbox.ID,
-					"image", sandbox.Image,
-				)
-			}
-			reaped(nil)
-			s.NoteLocalOwnersChanged()
 			continue
 		}
 
@@ -9087,7 +8995,7 @@ func (s *Service) addClusterIngressExpectedRoutes(expectedHTTP, expectedTCPServe
 		return
 	}
 	self := c.SelfNodeID()
-	for _, p := range c.PlacementsForShards(s.clusterIngressShardFilter(c, self)) {
+	for _, p := range s.withLocalOwnerHosts(c.PlacementsForShards(s.clusterIngressShardFilter(c, self))) {
 		if p.SandboxID == "" || p.OwnerNodeID == self {
 			continue
 		}
@@ -9438,6 +9346,10 @@ func (s *Service) ReconcileClusterIngress(ctx context.Context) error {
 	// the view came from an older cache. Either would claim a route that
 	// was never installed (node_installed_version, the lag).
 	placements, seen := c.PlacementViewForShards(shardFilter)
+	// In remote mode the owners' hosts come from this node's own gossip, never
+	// the cell (ingress_remote.go), and the hash sees them, so a worker
+	// that joins gossip after its placement gets its live routes next tick.
+	placements = s.withLocalOwnerHosts(placements)
 
 	// Idle-skip: hash the relevant slice of the placement view. If nothing
 	// changed since the last successful reconcile, return without touching

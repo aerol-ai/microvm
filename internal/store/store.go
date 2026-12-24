@@ -3914,12 +3914,46 @@ func (s *Store) ListRollbackPendingIDs(ctx context.Context) ([]string, error) {
 // deletes its row and then its bytes. A volume another sandbox still holds
 // is left to that sandbox's delete.
 func (s *Store) Delete(ctx context.Context, id string) error {
+	removed, err := s.deleteSandboxRow(ctx, id, "", false)
+	if err == nil && !removed {
+		return ErrNotFound
+	}
+	return err
+}
+
+// DeleteLifetime is Delete for one lifetime of id: it removes the row only
+// while it is still the lifetime the caller read (its audit_incarnation_id),
+// and reports whether it removed it. A sandbox id is used again after a
+// delete (an Idempotency-Key retry, a failover recreate), and two paths can
+// tear down the same lifetime (an API destroy and a reconcile reap). The
+// one that comes second finds no row, or a later lifetime's row under the
+// same id: it removes nothing and gets false, so it leaves that lifetime's
+// row, and its attachments and ports with it, alone (#1954).
+//
+// A row written before lifetimes were recorded (empty
+// audit_incarnation_id) names none, and any caller removes it, as before. A
+// caller that read such a row (empty incarnationID) removes only such a
+// row: never one that names a lifetime, which is a later create's.
+func (s *Store) DeleteLifetime(ctx context.Context, id, incarnationID string) (bool, error) {
+	return s.deleteSandboxRow(ctx, id, strings.TrimSpace(incarnationID), true)
+}
+
+func (s *Store) deleteSandboxRow(ctx context.Context, id, incarnationID string, scoped bool) (bool, error) {
+	// The lifetime test, as SQL: the whole delete (and the volume ledger
+	// below) applies only to a row it matches.
+	match, args := `id = ?`, []any{id}
+	if scoped {
+		match, args = `id = ? AND (audit_incarnation_id = ? OR audit_incarnation_id = '')`, []any{id, incarnationID}
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("begin delete sandbox: %w", err)
+		return false, fmt.Errorf("begin delete sandbox: %w", err)
 	}
 	defer tx.Rollback()
 	// WHERE is required before the upsert clause of an INSERT ... SELECT.
+	// The EXISTS keeps a delete that will not match from writing ledger
+	// rows for another lifetime's attachments.
+	ledgerArgs := append([]any{time.Now().UTC(), id, id}, args...)
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO pending_volume_deletions (volume_id, tenant, name, backend, source, created_at)
 		SELECT DISTINCT v.id, v.tenant, v.name, v.backend, v.source, ?
@@ -3930,27 +3964,28 @@ func (s *Store) Delete(ctx context.Context, id string) error {
 				SELECT 1 FROM volume_attachments o
 				WHERE o.tenant = v.tenant AND o.volume_id = v.id AND o.sandbox_id <> ?
 			)
+			AND EXISTS (SELECT 1 FROM sandboxes WHERE `+match+`)
 		ON CONFLICT(volume_id) DO UPDATE SET
 			tenant = excluded.tenant,
 			name = excluded.name,
 			backend = excluded.backend,
 			source = excluded.source,
 			created_at = excluded.created_at
-	`, time.Now().UTC(), id, id); err != nil {
-		return fmt.Errorf("record delete_with_sandbox volumes: %w", err)
+	`, ledgerArgs...); err != nil {
+		return false, fmt.Errorf("record delete_with_sandbox volumes: %w", err)
 	}
-	result, err := tx.ExecContext(ctx, `DELETE FROM sandboxes WHERE id = ?`, id)
+	result, err := tx.ExecContext(ctx, `DELETE FROM sandboxes WHERE `+match, args...)
 	if err != nil {
-		return fmt.Errorf("delete sandbox: %w", err)
+		return false, fmt.Errorf("delete sandbox: %w", err)
 	}
 	affected, err := result.RowsAffected()
 	if err == nil && affected == 0 {
-		return ErrNotFound
+		return false, nil
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit delete sandbox: %w", err)
+		return false, fmt.Errorf("commit delete sandbox: %w", err)
 	}
-	return nil
+	return true, nil
 }
 
 // RollbackSandboxCreate removes a sandbox that never completed its create
@@ -3970,7 +4005,11 @@ func (s *Store) RollbackSandboxCreate(ctx context.Context, id, incarnationID str
 		return fmt.Errorf("begin sandbox create rollback: %w", err)
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM sandboxes WHERE id = ?`, id); err != nil {
+	// Only the row this create wrote (#1954): the id's create lease keeps
+	// other creates out, but not a destroy, and after one a later lifetime
+	// of the id is not this rollback's. An empty incarnationID matches only
+	// a row that names no lifetime either.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sandboxes WHERE id = ? AND (audit_incarnation_id = ? OR audit_incarnation_id = '')`, id, incarnationID); err != nil {
 		return fmt.Errorf("delete sandbox during create rollback: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM sandbox_audit_acl WHERE sandbox_id = ? AND incarnation_id = ?`, id, incarnationID); err != nil {
