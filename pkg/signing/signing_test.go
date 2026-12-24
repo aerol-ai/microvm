@@ -159,6 +159,7 @@ var contractKinds = []string{
 	"test-kind",                        // a usual name
 	"k0123456789-abcdefghijklmnopqrst", // the longest name (MaxKindLen)
 	KindFleetTicket,
+	KindSigningKey,
 }
 
 // TestContract is the one contract every kind and every key type keeps
