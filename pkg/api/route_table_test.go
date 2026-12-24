@@ -106,7 +106,10 @@ var orchestratorRoutes = map[routetable.Listener][]string{
 // fleetTicketRoutes are the admin routes the fleet manager's ticket will
 // open (Phase 5 item 6). Placement deletes, node deletes, token admin and
 // the deny list stay with the customer's admin, so none of them is here.
+// The brake release is open to the customer's admin today (D23); a
+// fleet ticket may release too once that check lands.
 var fleetTicketRoutes = []string{
+	"POST /v1/cluster/brake/release",
 	"POST /v1/cluster/nodes/{id}/cordon",
 	"POST /v1/cluster/nodes/{id}/drain",
 	"POST /v1/cluster/nodes/{id}/evacuate",

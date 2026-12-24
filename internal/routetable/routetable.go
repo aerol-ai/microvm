@@ -346,13 +346,16 @@ var apiRows = map[string]Row{
 	"POST /v1/cluster/nodes/{id}/cordon":          fleet,
 	"POST /v1/cluster/nodes/{id}/uncordon":        fleet,
 	"POST /v1/cluster/nodes/{id}/evacuate":        fleet,
+	// The brake release (D23): the customer's admin today; a fleet ticket
+	// may release too once Phase 5 item 6 lands. It moves only the nodes
+	// held at that moment, by ID, and is audited with its caller.
+	"POST /v1/cluster/brake/release": fleet,
 
 	// Fleet admin: writes that need the customer's admin. Placement
 	// deletes, node deletes, token admin and the deny list are on this
 	// side by Phase 5 item 6's rule.
 	"DELETE /v1/cluster/nodes/{id}":                   admin,
 	"POST /v1/cluster/nodes/{id}/gone":                admin,
-	"POST /v1/cluster/brake/release":                  admin, // moves an unheard node's sandboxes, like a node delete
 	"DELETE /v1/cluster/members/{id}":                 admin, // deny list
 	"DELETE /v1/cluster/orphans/{id}":                 admin, // placement delete
 	"POST /v1/cluster/orphans/{id}/reclaim-local":     admin,
