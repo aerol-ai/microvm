@@ -13,7 +13,7 @@ import (
 // clusterScoped are the resources the operator reads that live outside any
 // namespace: the chart must grant them in its ClusterRole. A new one in a
 // +kubebuilder:rbac marker goes here too.
-var clusterScoped = []string{"nodes", "nodeclaims", "servicecidrs", "tokenreviews"}
+var clusterScoped = []string{"nodes", "nodeclaims", "servicecidrs", "tokenreviews", "customresourcedefinitions"}
 
 // releaseOnly are rights the operator uses only in its own namespace, where
 // the servers run: the chart grants them there and not in the worker
@@ -79,8 +79,8 @@ func checkChartGrants(t *testing.T, path string, podMode bool) {
 					return
 				}
 				if slices.Contains(clusterScoped, strings.Split(res, "/")[0]) {
-					if !grants(chart.clusterRoles, group, res, verb, nil) {
-						t.Errorf("the chart's ClusterRole lacks %s %s/%s", verb, group, res)
+					if !grants(chart.clusterRoles, group, res, verb, rule.ResourceNames) {
+						t.Errorf("the chart's ClusterRole lacks %s %s/%s %v", verb, group, res, rule.ResourceNames)
 					}
 					return
 				}
