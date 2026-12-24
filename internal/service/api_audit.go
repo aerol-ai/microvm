@@ -97,9 +97,38 @@ func (s *Service) APIAuditPolicy() APIAuditPolicy {
 	}
 }
 
-// APIRecordsConfigured reports whether api records can ever be written on
-// this node (SB_AUDIT_API_RECORDS is not off). The edge installs its hook
-// only then, so "off" costs nothing per request.
+// APIAuditPolicyFor is APIAuditPolicy for the caller in ctx. A fleet ticket
+// call is Aerol acting on the customer's cell, and its record is the
+// customer's account of what Aerol did, so SB_AUDIT_API_RECORDS=off, the
+// customer's switch for their own calls, does not hide it. The cluster
+// audit gate still holds: while a live member is too old to read caller
+// records, nobody's are written.
+func (s *Service) APIAuditPolicyFor(ctx context.Context) APIAuditPolicy {
+	p := s.APIAuditPolicy()
+	if s == nil || p.Enabled || !isFleetTicketCall(ctx) {
+		return p
+	}
+	return APIAuditPolicy{
+		Enabled:  s.auditCallerWritesAllowed(),
+		ExecArgv: strings.TrimSpace(s.cfg.AuditExecCommand) == config.AuditExecCommandFull,
+		Durable:  s.cfg.AuditAPIDurable,
+	}
+}
+
+// isFleetTicketCall reports whether ctx's caller is a fleet ticket.
+func isFleetTicketCall(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	a, ok := controlplane.AccessFromContext(ctx)
+	return ok && a.FleetTicket != nil
+}
+
+// APIRecordsConfigured reports whether the customer's own api records can
+// ever be written on this node (SB_AUDIT_API_RECORDS is not off). The edge
+// installs its hook only then, or where fleet tickets are on (their calls
+// are recorded anyway, APIAuditPolicyFor), so "off" costs nothing per
+// request anywhere else.
 func (s *Service) APIRecordsConfigured() bool {
 	return s != nil && s.apiRecordsMode() != config.AuditAPIRecordsOff
 }
@@ -121,7 +150,7 @@ var auditAPIRecordsTotal = expvar.NewMap("aerolvm_audit_api_records_total")
 // caller in ctx. It never blocks on disk unless call.Durable is set and
 // durable records are configured.
 func (s *Service) RecordAPICall(ctx context.Context, call APICall) {
-	if s == nil || s.apiRecordsMode() == config.AuditAPIRecordsOff || !s.auditCallerWritesAllowed() {
+	if s == nil || !s.auditCallerWritesAllowed() || s.apiRecordsMode() == config.AuditAPIRecordsOff && !isFleetTicketCall(ctx) {
 		return
 	}
 	ev := s.apiEvent(ctx, call)
