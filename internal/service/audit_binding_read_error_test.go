@@ -364,6 +364,23 @@ func TestEgressAuditBindingDoesNotRememberTheCallersOwnEnd(t *testing.T) {
 		}
 	})
 
+	// A sandbox made while cut off (#2078) is bound by its open journal
+	// row, read before the placement and apart from the request too.
+	t.Run("cluster, held", func(t *testing.T) {
+		svc, st, _ := newServiceRuntimeHarness(t, &recordingRuntime{})
+		svc.cfg.EnableCluster = true
+		cl := newLookupCluster("node-a")
+		cl.set(cluster.ErrOrchestratorUnreachable)
+		svc.AttachCluster(cl)
+		holdID(t, st, "sb-cut", "inc-cut")
+		if err := svc.validateEgressAuditBinding(gone, "sb-cut", "inc-cut"); err != nil {
+			t.Fatalf("hung-up sender: %v, want accepted (the journal read is not tied to the request)", err)
+		}
+		if lookups, _ := cl.counts(); lookups != 0 {
+			t.Fatalf("lookups = %d, want 0: the journal row answers before the placement read", lookups)
+		}
+	})
+
 	t.Run("standalone", func(t *testing.T) {
 		dbPath := filepath.Join(t.TempDir(), "state.db")
 		st, err := store.Open(dbPath)
