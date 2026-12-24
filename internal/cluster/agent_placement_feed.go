@@ -4,6 +4,7 @@ import (
 	"context"
 	"expvar"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"sync"
 	"time"
@@ -72,6 +73,10 @@ type agentPlacementFeed struct {
 	transitionMu sync.Mutex
 	// clock is time.Now except in tests.
 	clock func() time.Time
+	// rand and sleep are the resnapshot wait's random source and timer
+	// (resnapshotDelay); nil means math/rand/v2 and a real timer.
+	rand  func() float64
+	sleep func(ctx context.Context, d time.Duration) bool
 
 	subMu       sync.Mutex
 	subs        []chan struct{}
@@ -93,6 +98,48 @@ var (
 	feedBackoffMin = 500 * time.Millisecond
 	feedBackoffMax = 30 * time.Second
 )
+
+// feedResnapshotSpreadMax caps the random wait before the page walk a
+// resnapshot answer asks for (resnapshotDelay): the token mirror's 30 s
+// (identity.DefaultResnapshotSpread). A var so tests can shrink it.
+var feedResnapshotSpreadMax = 30 * time.Second
+
+// resnapshotDelay is how long a feed the server told to resnapshot waits
+// before its page walk: uniform over [0, spread), like the token mirror's
+// (identity.TokenMirror.ResnapshotDelay). One event can take away every
+// gateway's cursor at once: a cell node restored from a snapshot newer
+// than the cursors, or more than 65,536 changes during a long link cut.
+// Without the wait every gateway walks every page at the same moment (62
+// MiB each at 100k placements, and a read-lock hold per page). The spread
+// is at most half the age limit, so the wait alone never puts the rows
+// past it; the first load at start does not wait.
+func (f *agentPlacementFeed) resnapshotDelay() time.Duration {
+	spread := feedResnapshotSpreadMax
+	if f.maxStale > 0 {
+		spread = min(spread, f.maxStale/2)
+	}
+	r := rand.Float64
+	if f.rand != nil {
+		r = f.rand
+	}
+	return time.Duration(r() * float64(spread))
+}
+
+// waitBeforeResnapshot sleeps resnapshotDelay; false means ctx ended.
+func (f *agentPlacementFeed) waitBeforeResnapshot(ctx context.Context) bool {
+	d := f.resnapshotDelay()
+	if f.sleep != nil {
+		return f.sleep(ctx, d)
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
 
 // placementFeedWanted: the feed runs for proxy routing (which needs Caddy
 // and a domain, IngressProxyRoutingApplies) and for the agent-sandbox API
@@ -190,6 +237,9 @@ func (a *Agent) runPlacementFeed(ctx context.Context, f *agentPlacementFeed) {
 			f.mu.Lock()
 			f.synced = false
 			f.mu.Unlock()
+			if !f.waitBeforeResnapshot(ctx) {
+				return
+			}
 			continue
 		}
 		f.transitionMu.Lock()
