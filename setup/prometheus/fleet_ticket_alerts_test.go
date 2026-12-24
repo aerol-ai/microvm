@@ -88,40 +88,19 @@ func TestFleetTicketAlertRules(t *testing.T) {
 // TestFleetTicketClockAlertsFire runs promtool's unit tests for the clock
 // alerts: a clock 7 s ahead or behind the scrape fires each skew alert and
 // 4 s does not, and a host that stopped syncing fires the not-synced alert
-// before it drifts. Both files run on the setup rules. The Helm chart
-// carries SandboxdClockSkew only, so its copy runs again under
-// testdata/sandboxd-clock-skew.test.yaml, in a group with no 30s interval
-// of its own. It needs promtool on PATH (or PROMTOOL), and skips without
-// it unless AEROLVM_CHART_TOOLS=require.
+// before it drifts. The skew file runs on the setup rules and again on the
+// chart's (promtoolSetupAndChart): the Helm chart carries SandboxdClockSkew
+// only, in a group with no 30s interval of its own. The not-synced file
+// runs on the setup rules alone. It needs promtool on PATH (or PROMTOOL),
+// and skips without it unless AEROLVM_CHART_TOOLS=require.
 func TestFleetTicketClockAlertsFire(t *testing.T) {
+	promtoolSetupAndChart(t, "sandboxd-clock-skew.test.yaml")
 	root := repoRoot(t)
 	promtool := chartTool(t, "PROMTOOL", "promtool")
-	dir := filepath.Join(root, "setup", "prometheus", "testdata")
-	skew := filepath.Join(dir, "sandboxd-clock-skew.test.yaml")
-	node := filepath.Join(dir, "sandboxd-fleet-ticket-clock.test.yaml")
-	t.Run("setup", func(t *testing.T) {
-		if _, err := runTool(t, root, promtool, "test", "rules", skew, node); err != nil {
-			t.Fatal(err)
-		}
-	})
-	t.Run("chart", func(t *testing.T) {
-		raw, err := os.ReadFile(skew)
-		if err != nil {
-			t.Fatal(err)
-		}
-		const setupRules = "  - ../sandboxd-alerts.yml\n"
-		if n := strings.Count(string(raw), setupRules); n != 1 {
-			t.Fatalf("%s names ../sandboxd-alerts.yml %d times in rule_files, want 1", skew, n)
-		}
-		chartTests := filepath.Join(t.TempDir(), "chart-clock-skew.test.yaml")
-		swapped := strings.Replace(string(raw), setupRules, "  - "+chartRulesPath(root)+"\n", 1)
-		if err := os.WriteFile(chartTests, []byte(swapped), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := runTool(t, root, promtool, "test", "rules", chartTests); err != nil {
-			t.Fatal(err)
-		}
-	})
+	node := filepath.Join(root, "setup", "prometheus", "testdata", "sandboxd-fleet-ticket-clock.test.yaml")
+	if _, err := runTool(t, root, promtool, "test", "rules", node); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // TestChartLeavesOutNodeClockAlerts pins what the chart carries of the
