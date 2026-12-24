@@ -205,32 +205,43 @@ func TestGatewayReconnectSettlesAgain(t *testing.T) {
 }
 
 // P3-A. A report that names nothing, or leaves out the gateway after its
-// run named it, starts the run again: its gossip may be filling in.
+// run named it, starts the run again: its gossip may be filling in. A
+// gateway whose lists never named itself starts again on an empty one.
 func TestLinkWitnessShortListStartsTheRunAgain(t *testing.T) {
-	for _, short := range []LinkReport{{}, reportOf("w-2")} {
-		w := newLinkWitness()
-		at := brakeT0
-		w.now = func() time.Time { return at }
-		for range int((linkEvidenceWindow+linkConfirmAfter)/linkSyncEvery) + 1 {
-			at = at.Add(linkSyncEvery)
-			w.record("gw-1", reportOf("gw-1", "w-1", "w-2"))
-		}
-		at = at.Add(linkSyncEvery)
-		w.record("gw-1", short)
-		for range 4 {
-			at = at.Add(linkSyncEvery)
-			w.record("gw-1", reportOf("gw-1", "w-2"))
-		}
-		if v := w.verdict("w-1"); v != witnessUnheard {
-			t.Fatalf("after %d members: verdict %d, want unheard until the gateway settles again", len(short.Members), v)
-		}
-		for range int(linkConfirmAfter / linkSyncEvery) {
-			at = at.Add(linkSyncEvery)
-			w.record("gw-1", reportOf("gw-1", "w-2"))
-		}
-		if v := w.verdict("w-1"); v != witnessLost {
-			t.Fatalf("after %d members: verdict %d once settled, want lost", len(short.Members), v)
-		}
+	for _, tc := range []struct {
+		name          string
+		before, after []string // the lists before and after the short one
+		short         LinkReport
+	}{
+		{"empty", []string{"gw-1", "w-1", "w-2"}, []string{"gw-1", "w-2"}, LinkReport{}},
+		{"leaves itself out", []string{"gw-1", "w-1", "w-2"}, []string{"gw-1", "w-2"}, reportOf("w-2")},
+		{"empty, never named itself", []string{"w-1", "w-2"}, []string{"w-2"}, LinkReport{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newLinkWitness()
+			at := brakeT0
+			w.now = func() time.Time { return at }
+			send := func(r LinkReport) {
+				at = at.Add(linkSyncEvery)
+				w.record("gw-1", r)
+			}
+			for range int((linkEvidenceWindow+linkConfirmAfter)/linkSyncEvery) + 1 {
+				send(reportOf(tc.before...))
+			}
+			send(tc.short)
+			for range 4 {
+				send(reportOf(tc.after...))
+			}
+			if v := w.verdict("w-1"); v != witnessUnheard {
+				t.Fatalf("verdict %d, want unheard until the gateway settles again", v)
+			}
+			for range int(linkConfirmAfter / linkSyncEvery) {
+				send(reportOf(tc.after...))
+			}
+			if v := w.verdict("w-1"); v != witnessLost {
+				t.Fatalf("verdict %d once settled, want lost", v)
+			}
+		})
 	}
 }
 
@@ -273,6 +284,46 @@ func TestBrakeReleaseFreesOnlyItsCut(t *testing.T) {
 	}
 	b.c.reconcileDeadOwners(ctx)
 	time.Sleep(3200 * time.Millisecond)
+	b.c.reconcileDeadOwners(ctx)
+	b.wantOwner("sb-1", "w-1")
+	if got := heldNodes(b.c.BrakeStatus()); !slices.Equal(got, []string{"w-1 unheard"}) {
+		t.Fatalf("the second cut: held %v", got)
+	}
+}
+
+// P3-B. Until the write that ends a healed node's release lands (it failed,
+// or the leader changed first), the leader holds the node from its own
+// note of the heal: the release still in Raft does not cover a new cut.
+func TestBrakeHoldsAHealedNodeBeforeItsReleaseEnds(t *testing.T) {
+	b := newBrakeCell(t, 3, true, func(cfg *config.Config) {
+		cfg.ClusterDeadOwnerGrace = 3 * time.Second
+		cfg.ClusterBrakeWindow = time.Minute
+	})
+	ctx := context.Background()
+	reports := map[string][]string{"gw-1": {"gw-1", "w-1"}, "gw-2": {"gw-2", "w-2", "w-3"}}
+	b.settle(reports)
+	b.c.reconcileDeadOwners(ctx)
+	for range 4 {
+		b.round(reports, "gw-2") // site 1 cut
+	}
+	b.c.reconcileDeadOwners(ctx)
+	if _, err := b.c.ReleaseBrake(ctx, brakeAdmin("alice"), "site 1 is gone; move w-1"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		b.round(reports, "gw-1", "gw-2") // the cut heals
+	}
+	// Noted, as every server notes it, but not yet written to Raft.
+	b.c.brake.noteHeard(b.c.newLivenessJudge(time.Now(), nil, false), b.c.fsm.brakeRecord())
+	for range 4 {
+		b.round(reports, "gw-2") // a second cut
+	}
+	if _, released := b.c.fsm.brakeRecord().ReleasedNodes["w-1"]; !released {
+		t.Fatal("precondition: w-1's release already ended in Raft")
+	}
+	b.c.deadOwners.mu.Lock()
+	b.c.deadOwners.firstSeen["w-1"] = time.Now().Add(-time.Minute) // past its grace
+	b.c.deadOwners.mu.Unlock()
 	b.c.reconcileDeadOwners(ctx)
 	b.wantOwner("sb-1", "w-1")
 	if got := heldNodes(b.c.BrakeStatus()); !slices.Equal(got, []string{"w-1 unheard"}) {
