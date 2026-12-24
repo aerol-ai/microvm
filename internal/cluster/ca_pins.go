@@ -60,6 +60,10 @@ import (
 // names (SB_CLUSTER_CA_PINS_FILE).
 var ErrCAPinRefused = errors.New("cluster: this certificate's CA may not sign the role it names (SB_CLUSTER_CA_PINS_FILE)")
 
+// errTrackedNoTLSConfig is a tracked transport's dial with no TLS config,
+// which would skip the pins check (dialTransport).
+var errTrackedNoTLSConfig = errors.New("cluster: a tracked transport has no TLS config")
+
 var (
 	// caPinRefusals counts refused peers by the role their certificate
 	// names ("none" for no single role).
@@ -601,6 +605,15 @@ func trackClone(tr, clone *http.Transport) {
 // dialTransport is a tracked transport's TLS dial: its own raw dial (the
 // link hook included) and TLS config, its handshake timeout.
 func (t *ClusterTLS) dialTransport(ctx context.Context, tr *http.Transport, network, addr string) (net.Conn, error) {
+	// The pins check is the cluster client config's VerifyConnection. Every
+	// transport this package tracks carries that config
+	// (newInternalTransport, peerTransport); one with none would check the
+	// peer against the system roots and no pins, so it is refused, not
+	// dialed.
+	cfg := tr.TLSClientConfig
+	if cfg == nil {
+		return nil, errTrackedNoTLSConfig
+	}
 	dial := tr.DialContext
 	if dial == nil {
 		dial = (&net.Dialer{}).DialContext
@@ -608,10 +621,6 @@ func (t *ClusterTLS) dialTransport(ctx context.Context, tr *http.Transport, netw
 	raw, err := dial(ctx, network, addr)
 	if err != nil {
 		return nil, err
-	}
-	cfg := tr.TLSClientConfig
-	if cfg == nil {
-		cfg = &tls.Config{}
 	}
 	hctx := ctx
 	if tr.TLSHandshakeTimeout > 0 {

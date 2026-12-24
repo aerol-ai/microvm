@@ -787,13 +787,22 @@ func TestCAPinsDialEdges(t *testing.T) {
 	if _, err := node.dial(&net.Dialer{}, "tcp", closed, node.clientConfig()); err == nil {
 		t.Fatal("a dial to a closed port worked")
 	}
-	tr := &http.Transport{}
+	tr := &http.Transport{TLSClientConfig: node.clientConfig()}
 	node.trackTransport(tr)
 	if _, err := tr.DialTLSContext(context.Background(), "tcp", closed); err == nil {
 		t.Fatal("a transport dial to a closed port worked")
 	}
-	// No TLS config: a stdlib default, which does not trust the cluster's
-	// root, so the handshake fails and nothing stays tracked.
+	// No TLS config would skip the pins check: refused before any dial (the
+	// port is closed, so a dial would fail with another error).
+	bare := &http.Transport{}
+	node.trackTransport(bare)
+	if _, err := bare.DialTLSContext(context.Background(), "tcp", closed); !errors.Is(err, errTrackedNoTLSConfig) {
+		t.Fatalf("a tracked transport with no TLS config: %v", err)
+	}
+	// A config that does not trust the cluster's root: the handshake fails
+	// and nothing stays tracked.
+	tr = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: x509.NewCertPool(), MinVersion: tls.VersionTLS12}}
+	node.trackTransport(tr)
 	srv := w.load(t, w.aerol, "orch-1", JoinRoleServer)
 	sln, err := srv.listen("tcp", "127.0.0.1:0", srv.serverConfig())
 	if err != nil {
