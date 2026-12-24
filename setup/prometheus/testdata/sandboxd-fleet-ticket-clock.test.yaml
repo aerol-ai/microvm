@@ -9,7 +9,9 @@
 # SandboxdServerClockNotSynced: a host that stopped syncing fires before it
 # has drifted far enough for a skew alert; a synced host, and an unsynced
 # one whose kernel error bound is still under its 16 s cap, do not.
-# fleet_ticket_alerts_test.go runs them when promtool is on PATH.
+# fleet_ticket_alerts_test.go runs them when promtool is on PATH, on this
+# file's rules and on the Helm chart's copies
+# (charts/aerolvm/monitoring/rules.yaml).
 # promtool's clock starts at 0.
 rule_files:
   - ../sandboxd-alerts.yml

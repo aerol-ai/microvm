@@ -1576,11 +1576,11 @@ groups:
       # The ticket term fence holds while the servers' clocks are within
       # 10 s of each other; 5 s leaves time to fix the clock first. Each
       # skew alert reads a host's clock against the Prometheus server's: a
-      # clock value read during the scrape, less the scrape's timestamp
-      # (node-mixin's NodeClockSkewDetected does the same), so the
-      # Prometheus host must keep good time too. Not
-      # node_timex_offset_seconds: the Linux kernel holds that within
-      # 0.5 s, and chrony leaves it at 0, so it never shows a clock 7 s off.
+      # clock value read during the scrape, less the scrape's timestamp, so
+      # the Prometheus host must keep good time too. Not
+      # node_timex_offset_seconds, which node-mixin's NodeClockSkewDetected
+      # reads: the Linux kernel holds that within 0.5 s, and chrony leaves
+      # it at 0, so it never shows a clock 7 s off.
       #
       # sandboxd's own clock (aerolvm_time_seconds): every install that
       # scrapes sandboxd has this check.

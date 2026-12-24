@@ -88,14 +88,35 @@ func TestFleetTicketAlertRules(t *testing.T) {
 // TestFleetTicketClockAlertsFire runs promtool's unit tests for the clock
 // alerts (testdata/sandboxd-fleet-ticket-clock.test.yaml): a clock 7 s
 // ahead or behind the scrape fires each skew alert and 4 s does not, and a
-// host that stopped syncing fires the not-synced alert before it drifts. It needs
-// promtool on PATH (or PROMTOOL), and skips without it unless
-// AEROLVM_CHART_TOOLS=require.
+// host that stopped syncing fires the not-synced alert before it drifts.
+// It runs them on the setup file and again on the Helm chart's copies,
+// whose group has no 30s interval of its own. It needs promtool on PATH
+// (or PROMTOOL), and skips without it unless AEROLVM_CHART_TOOLS=require.
 func TestFleetTicketClockAlertsFire(t *testing.T) {
 	root := repoRoot(t)
 	promtool := chartTool(t, "PROMTOOL", "promtool")
 	tests := filepath.Join(root, "setup", "prometheus", "testdata", "sandboxd-fleet-ticket-clock.test.yaml")
-	if _, err := runTool(t, root, promtool, "test", "rules", tests); err != nil {
-		t.Fatal(err)
-	}
+	t.Run("setup", func(t *testing.T) {
+		if _, err := runTool(t, root, promtool, "test", "rules", tests); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("chart", func(t *testing.T) {
+		raw, err := os.ReadFile(tests)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const setupRules = "  - ../sandboxd-alerts.yml\n"
+		if n := strings.Count(string(raw), setupRules); n != 1 {
+			t.Fatalf("%s names ../sandboxd-alerts.yml %d times in rule_files, want 1", tests, n)
+		}
+		chartTests := filepath.Join(t.TempDir(), "chart-fleet-ticket-clock.test.yaml")
+		swapped := strings.Replace(string(raw), setupRules, "  - "+chartRulesPath(root)+"\n", 1)
+		if err := os.WriteFile(chartTests, []byte(swapped), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runTool(t, root, promtool, "test", "rules", chartTests); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

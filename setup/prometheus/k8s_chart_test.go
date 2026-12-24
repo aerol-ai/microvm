@@ -83,6 +83,9 @@ var chartSetupAlerts = map[string]bool{
 	"SandboxdClusterLivenessReportsRefused": true,
 	"SandboxdClusterGraceBelowWorkerLease":  true,
 	"SandboxdClusterLinkServersMissing":     true,
+	"SandboxdClockSkew":                     true,
+	"SandboxdServerClockOffset":             true,
+	"SandboxdServerClockNotSynced":          true,
 }
 
 // operatorMetrics are the operator's (P2) series, registered in its own Go
