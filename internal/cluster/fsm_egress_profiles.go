@@ -31,7 +31,7 @@ const (
 // it once per release that adds such a feature, and give the feature its
 // own constant naming the version that introduced it.
 const (
-	fsmOpsVersion              = 34
+	fsmOpsVersion              = 35
 	egressProfileFSMOpsVersion = 1 // opPutEgressProfile, opDeleteEgressProfile
 	// auditCallerFSMOpsVersion: audit records carry a hash-covered caller
 	// field (AuditCallerWritesAllowed).
@@ -104,7 +104,9 @@ const (
 // gateways' signed key entries (gatewayKeysFSMOpsVersion in
 // fsm_gateway_keys.go); 34 is a customer-signed API token record, which an
 // older build would store with its signature dropped
-// (signedTokensFSMOpsVersion in fsm_tokens.go, no new op).
+// (signedTokensFSMOpsVersion in fsm_tokens.go, no new op); 35 is
+// opSignInProposal and opApproveSignIn, a split cell's sign-in proposals
+// and approved identity file (signInFSMOpsVersion in fsm_signin.go).
 // Versions
 // 6 to 8 are the gates in the block above.
 

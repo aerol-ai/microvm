@@ -208,9 +208,13 @@ func TestCheckSignedCreatedBy(t *testing.T) {
 	}
 }
 
-// applyTextRoots are the applies that judge text a client sent, and the
+// applyTextRoots are the applies that judge text a client sent, the
+// sign-in restore, which runs the sign-in apply's check again, and the
 // rule they share.
-var applyTextRoots = []string{"applyPutAPITokenLocked", "CheckSignedCreatedBy"}
+var applyTextRoots = []string{
+	"applyPutAPITokenLocked", "CheckSignedCreatedBy",
+	"applySignInProposalLocked", "applyApproveSignInLocked", "restoreSignInLocked",
+}
 
 // None of applyTextRoots, nor any function of this package they call,
 // reads a Unicode table or calls SafeToPrint: Go's tables move with its
@@ -274,7 +278,7 @@ func TestApplyTextRuleReadsNoTables(t *testing.T) {
 			return true
 		})
 	}
-	for _, must := range []string{"fixedPrintable", "fixedDenied"} {
+	for _, must := range []string{"fixedPrintable", "fixedDenied", "checkSignInProposal"} {
 		if !seen[must] {
 			t.Errorf("the walk never reached %s: it no longer follows the apply's text rule", must)
 		}
