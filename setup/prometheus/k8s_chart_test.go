@@ -69,6 +69,7 @@ var k8sAlerts = map[string]string{
 	"AerolVMEdgeCertReadFailing":          "warning",
 	"AerolVMCellUnreachable":              "critical",
 	"AerolVMGatewayCellLinkDown":          "critical",
+	"AerolVMSubCAExpiresSoon":             "warning",
 }
 
 // chartSetupAlerts are the alerts the chart carries as copies of
@@ -103,6 +104,7 @@ var operatorMetrics = []string{
 	"aerolvm_operator_node_certificates_pending",
 	"aerolvm_operator_cert_renewal_failures_total",
 	"aerolvm_edge_dns_ok",
+	"aerolvm_sub_ca_not_after_seconds",
 }
 
 // operatorHistograms are operator histograms: their _bucket, _count and
@@ -779,7 +781,8 @@ func helmAtLeast(v string, major, minor int) bool {
 // The operator's metrics the chart's alerts and dashboards read are the
 // ones its code registers: the operator is its own module, outside the
 // cmd/internal/pkg scan that checks sandboxd's. Most are aerolvm_operator_*;
-// aerolvm_edge_dns_ok keeps the name the managed-plane plan gives it.
+// aerolvm_edge_dns_ok keeps the name the managed-plane plan gives it, and
+// aerolvm_sub_ca_not_after_seconds (the customer-CA expiry) is named beside it.
 func TestKubernetesChartOperatorMetricsRegistered(t *testing.T) {
 	root := repoRoot(t)
 	literal := regexp.MustCompile(`"(aerolvm_[a-z0-9_]+)"`)

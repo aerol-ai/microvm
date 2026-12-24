@@ -429,6 +429,24 @@ groups:
           summary: "Gateway {{ $labels.pod }} of {{ $labels.aerolvm_cluster }} has not reached control cell {{ $labels.cell }} for over 5 minutes, while other gateways have"
           description: "This gateway lost its link to the control cell on its own and stays ready, so clients whose connection lands on it get 503 orchestrator_unreachable for every call that needs the cell. Delete the pod: its replacement is not ready until it reaches the cell, so it stays out of the load balancer while the fault lasts."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmgatewaycelllinkdown"
+      # The sub-CA a customer's root signed for the orchestrator (ER20). The
+      # cell asks to renew it 60 days before it runs out, so 30 days left
+      # is a month with no new certificate in place: an approval, a person
+      # or a refusal holds it. The operator sets the series on the cell (the
+      # certificate its CA issuer signs with) and on the customer's side
+      # once a renewal is open (the one it replaces, then the new one). 0
+      # or absent: not read. Fires on both sides, since either can be the
+      # one that must act.
+      - alert: AerolVMSubCAExpiresSoon
+        expr: min by (namespace, aerolcluster_namespace, aerolcluster) (aerolvm_sub_ca_not_after_seconds > 0) - time() < 2592000
+        for: 1h
+        labels:
+          severity: warning
+          component: byoc
+        annotations:
+          summary: "{{ $labels.aerolcluster }}'s orchestrator sub-CA runs out within 30 days"
+          description: "The CA your root signed for the orchestrator of AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} runs out in {{ $value | humanizeDuration }} (a negative time has run out). When it does, every node refuses the orchestrator's servers, and the gateways and workers lose the cell. The AerolCluster's events say where the renewal stands: SubCARenewalWaits (an approval), SubCARenewalNeedsSigning (a person must sign), SubCARenewalRefused or SubCARenewalByHand (why the operator cannot finish it)."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmsubcaexpiressoon"
 
   # Per-team usage (C20).
   - name: aerolvm.kubernetes.usage

@@ -64,7 +64,8 @@ The chart's `templates/operator.yaml` names every one:
 - **Cluster-wide, read only:** Nodes, ServiceCIDRs, Karpenter NodeClaims (and delete one, to hand back a machine it emptied).
 - **Cluster-wide:** create TokenReviews, to check which pod is asking to join.
 - **In `default`:** read the `kubernetes` Service and its EndpointSlice, to keep sandboxes away from the API server.
-- **In external-CA mode only:** create and delete cert-manager `Certificate` objects in its two namespaces, one per node.
+- **In external-CA mode only:** create and delete cert-manager `Certificate` objects in its two namespaces, one per node. Read its node `Issuer`, and update a `Certificate`'s status to have it signed again once the orchestrator's sub-CA is renewed ([below](#renew-the-orchestrators-sub-ca)).
+- **With `cluster.orchestrator.remote.subCAIssuerRef` only:** list and create cert-manager `CertificateRequest` objects, one per sub-CA renewal.
 - **In enterprise mode only:** open a port-forward to a pod in its own namespace, to make its own API token on a server ([below](#turn-on-enterprise-mode)).
 - **In [pod mode](/kubernetes/pod-mode/) only, in the sandbox namespace:** get, list and delete pods (to remove a lost worker's sandbox pods); create ConfigMaps, and get and update the one that holds the cell's CA; with NetworkPolicy on, manage NetworkPolicies (one gateway policy per worker).
 - **Not:** `pods/exec`, any other namespace, or any RBAC object.
@@ -205,6 +206,40 @@ Set `rolePins` before you install. Added to a running cell, they reach only the 
 :::caution[Upgrading a remote cell that has no role pins]
 A remote cell made before role pins joins its nodes with tokens. After you upgrade the operator to this release, the operator refuses that cell: its `AerolCluster` shows phase `Refused`, and the operator makes and changes no pods for it until you fix it. Pods that run keep running. You cannot move a running cell to `externalCA`, so a lab cell sets the lab switch: `cluster.orchestrator.remote.insecureNoRolePins: true` in the chart, or the annotation `aerolvm.io/insecure-no-role-pins: "true"` on the `AerolCluster`. Any other remote cell is made again, with `externalCA` and `rolePins`.
 :::
+
+### Renew the orchestrator's sub-CA
+
+Your root signs one CA for the orchestrator: the sub-CA. The orchestrator's cell signs its servers' certificates with it. Plan for it to last a year. Before it runs out, it must be renewed **on the same key**, so the role pins and the cluster ID stay the same. The two operators do this together:
+
+1. **60 days before the end,** the operator of the orchestrator's cell asks for a new certificate. The request (a CSR) is on the sub-CA's key, with the same name and limits.
+2. **Your operator** (on the remote cell) reads it. It checks that the key is on `rolePins.orchestrator`. Then:
+   - With `cluster.orchestrator.remote.subCAIssuerRef` set, it makes one cert-manager `CertificateRequest` for that issuer. Your approver, such as approver-policy, or a person must approve it.
+   - Otherwise, or if the issuer refuses, or its certificate is wider than the old one, a person signs. The request waits in the Secret `<cluster>-sub-ca-renewal`, and a Warning event on the `AerolCluster` says what to sign and where to put it.
+3. **Your operator checks the new certificate** before it hands it in. It must be on the same key, a CA that may sign certificates, from the same issuer, with the same name limits, a path length no looser, and a later end date.
+4. **The orchestrator's operator checks it again** and puts it in its CA Issuer's Secret. Then it asks cert-manager to sign each server's certificate again, on the same key, so no server still sends the old copy when it runs out.
+
+```yaml title="aerolvm-cluster.yaml"
+cluster:
+  orchestrator:
+    remote:
+      subCAIssuerRef: { kind: ClusterIssuer, name: bank-root }
+```
+
+To sign by hand, read the request from the Secret, sign it with your root as a CA certificate for at most a year, and put the signed PEM certificate back under the key `signed.pem`:
+
+```bash
+kubectl -n aerolvm-system get secret <cluster>-sub-ca-renewal -o jsonpath='{.data.csr\.pem}' | base64 -d > sub-ca.csr
+kubectl -n aerolvm-system patch secret <cluster>-sub-ca-renewal --type merge \
+  -p "{\"data\":{\"signed.pem\":\"$(base64 < sub-ca.crt | tr -d '\n')\"}}"
+```
+
+The operator runs the same checks on it. If one fails, a `SubCARenewalRefused` event names it, and nothing is handed in.
+
+**Path length.** cert-manager's CA issuer cannot set a path length on a CA it signs. So a sub-CA with path length 0, renewed through it, comes back with none. That is wider than before, and the operator does not use it: a person signs instead. If you decide to run a sub-CA with no path length, it can sign a CA below it, and two limits still hold. The role pins: a node checks every CA in a peer's chain against the lists, so a CA below the orchestrator's sub-CA can sign servers only, never a gateway or a worker. And the name limits, which bind every CA below. A root with a path length of 1 or less stops any CA below the sub-CA.
+
+**On the orchestrator's side,** the operator renews only a CA it can reach: the cell's node issuer must be a cert-manager CA `Issuer` in the cell's namespace. With a `ClusterIssuer`, its Secret is in cert-manager's own namespace, so a `SubCARenewalByHand` event asks a person to renew it.
+
+Both operators show the end date as `aerolvm_sub_ca_not_after_seconds`. The chart's alert `AerolVMSubCAExpiresSoon` fires at 30 days left; [its runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmsubcaexpiressoon) lists each event and what to do.
 
 ## Signed images
 

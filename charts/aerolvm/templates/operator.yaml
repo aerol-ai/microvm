@@ -128,6 +128,24 @@ rules:
   - apiGroups: [cert-manager.io]
     resources: [certificates]
     verbs: [get, list, watch, create, delete]
+  # The orchestrator sub-CA's renewal (ER20): a control-only cell reads
+  # its node Issuer for the CA Secret it signs with, and once that CA is
+  # renewed asks cert-manager to sign its servers' certificates again
+  # (the Issuing condition, as cmctl renew sets it).
+  - apiGroups: [cert-manager.io]
+    resources: [issuers]
+    verbs: [get]
+  - apiGroups: [cert-manager.io]
+    resources: [certificates/status]
+    verbs: [update]
+  {{- end }}
+  {{- if (($.Values.cluster.orchestrator.remote | default dict).subCAIssuerRef | default dict).name }}
+  # A remote cell asks its sub-CA issuer for one CA certificate per
+  # renewal and finds it again by its label. Only when you name that
+  # issuer: a CertificateRequest can ask any issuer to sign a CA.
+  - apiGroups: [cert-manager.io]
+    resources: [certificaterequests]
+    verbs: [list, create]
   {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

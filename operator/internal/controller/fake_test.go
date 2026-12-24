@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/record"
@@ -28,6 +29,7 @@ import (
 	"github.com/aerol-ai/microvm/operator/internal/aerolapi"
 	"github.com/aerol-ai/microvm/pkg/identitywire"
 	"github.com/aerol-ai/microvm/pkg/models"
+	"github.com/aerol-ai/microvm/pkg/subcawire"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
 
@@ -63,6 +65,13 @@ type fakeAPI struct {
 	// opReportErr refuses them.
 	opReports   []string
 	opReportErr error
+
+	// subCA is the cell's sub-CA renewal record, which the calls move as
+	// the leader does; subCAErr refuses every call, and subCACalls names
+	// each call in order.
+	subCA      *subcawire.Renewal
+	subCAErr   error
+	subCACalls []string
 
 	// auditExport answers AuditExport by node; auditExportErr answers a
 	// node it lacks (nil: a 404).
@@ -372,6 +381,53 @@ func (f *fakeAPI) ReportOperatorVersion(_ context.Context, v string) (upgradewir
 	}
 	return upgradewire.OperatorVersionReport{Version: v, Changed: true}, nil
 }
+func (f *fakeAPI) SubCARenewal(context.Context) (*subcawire.Renewal, error) {
+	f.subCACalls = append(f.subCACalls, "read")
+	if f.subCAErr != nil {
+		return nil, f.subCAErr
+	}
+	if f.subCA == nil {
+		return nil, nil
+	}
+	cp := *f.subCA
+	return &cp, nil
+}
+func (f *fakeAPI) RequestSubCARenewal(_ context.Context, req subcawire.RequestBody) (subcawire.Renewal, error) {
+	f.subCACalls = append(f.subCACalls, "request")
+	if f.subCAErr != nil {
+		return subcawire.Renewal{}, f.subCAErr
+	}
+	if f.subCA == nil || f.subCA.State() == subcawire.StateInstalled {
+		csr, err := subcawire.ParseCSR(req.CSR)
+		if err != nil {
+			return subcawire.Renewal{}, err
+		}
+		f.subCA = &subcawire.Renewal{ID: subcawire.RenewalID(csr), CSR: req.CSR, Current: req.Current, RequestedAt: 1}
+	}
+	return *f.subCA, nil
+}
+func (f *fakeAPI) SignSubCARenewal(_ context.Context, req subcawire.CertificateBody) (subcawire.Renewal, error) {
+	f.subCACalls = append(f.subCACalls, "sign")
+	if f.subCAErr != nil {
+		return subcawire.Renewal{}, f.subCAErr
+	}
+	if f.subCA == nil || f.subCA.ID != req.ID {
+		return subcawire.Renewal{}, &aerolapi.Error{Status: http.StatusNotFound}
+	}
+	f.subCA.Certificate, f.subCA.SignedAt = req.Certificate, 2
+	return *f.subCA, nil
+}
+func (f *fakeAPI) SubCARenewalInstalled(_ context.Context, id string) (subcawire.Renewal, error) {
+	f.subCACalls = append(f.subCACalls, "installed")
+	if f.subCAErr != nil {
+		return subcawire.Renewal{}, f.subCAErr
+	}
+	if f.subCA == nil || f.subCA.ID != id {
+		return subcawire.Renewal{}, &aerolapi.Error{Status: http.StatusNotFound}
+	}
+	f.subCA.InstalledAt = 3
+	return *f.subCA, nil
+}
 func (f *fakeAPI) Rollback(context.Context) error {
 	f.rolledBack++
 	return nil
@@ -386,6 +442,11 @@ func testScheme(t *testing.T) *runtime.Scheme {
 	// unstructured (external-CA mode, C23).
 	s.AddKnownTypeWithName(certificateGVK, &unstructured.Unstructured{})
 	s.AddKnownTypeWithName(certificateGVK.GroupVersion().WithKind("CertificateList"), &unstructured.UnstructuredList{})
+	// The sub-CA renewal's (subca_renewal.go).
+	for _, gvk := range []schema.GroupVersionKind{issuerGVK, certificateRequestGVK} {
+		s.AddKnownTypeWithName(gvk, &unstructured.Unstructured{})
+		s.AddKnownTypeWithName(gvk.GroupVersion().WithKind(gvk.Kind+"List"), &unstructured.UnstructuredList{})
+	}
 	return s
 }
 

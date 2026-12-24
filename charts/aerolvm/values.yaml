@@ -914,6 +914,19 @@ cluster:
       # lab on one machine runs without them, with this set to true; its
       # nodes then join with tokens from the orchestrator.
       insecureNoRolePins: false
+      # A cert-manager issuer your root signs CA certificates with, such as
+      # { kind: ClusterIssuer, name: bank-root }. Once a year the cell asks
+      # to renew the sub-CA your root signed for its orchestrator: 60 days
+      # before it runs out, on the same key. With this set, the operator
+      # asks this issuer for the new certificate (one CertificateRequest,
+      # which your approver, such as approver-policy, must approve) and
+      # hands it in only if it is no wider than the one it replaces: the
+      # same name limits and path length. cert-manager's CA issuer cannot
+      # set a path length on a CA it signs, so with that issuer a person
+      # signs. Empty: a person always signs. The request then waits in the
+      # Secret <cluster.name>-sub-ca-renewal, and a Warning event on the
+      # AerolCluster says what to sign and where to put it.
+      subCAIssuerRef: {}
     # This install runs only the orchestrator, for gateways and workers in
     # another cluster: no gateways or worker pools are made, whatever
     # gateways and workerPools say. Its servers listen for links on 7443,

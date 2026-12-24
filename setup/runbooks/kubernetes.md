@@ -1255,6 +1255,87 @@ gateway only, follow
 on workers only, their gateways are the place to look: a worker reaches
 the cell through them.
 
+## AerolVMSubCAExpiresSoon
+
+*BYOC with an external CA (`cluster.orchestrator.remote` or
+`cluster.orchestrator.controlOnly`, with `cluster.externalCA`).*
+
+**What it means.** The customer's root signed a CA for the orchestrator
+(the sub-CA). The orchestrator's CA issuer signs every server certificate
+with it. It has 30 days or less left. When it runs out, every node refuses
+the servers' certificates, and the gateways and workers lose the cell.
+
+The renewal keeps the same key, so the role pins and the cluster ID do not
+change. It goes like this:
+
+1. 60 days before the end, the control-only cell's operator asks the cell
+   to renew. It sends a request (a CSR) on the sub-CA's key, with the same
+   name and limits.
+2. The customer's operator (on the remote cell) reads it. It checks that
+   the key is on `rolePins.orchestrator`. With
+   `cluster.orchestrator.remote.subCAIssuerRef` set, it makes one
+   CertificateRequest for that issuer. Your approver, such as
+   approver-policy, or a person must approve it. Otherwise a person
+   signs: the request waits in the Secret `<cluster>-sub-ca-renewal`.
+3. It checks the new certificate against the old one before it hands it
+   in: the same key, still a CA that may sign, the same issuer, the same
+   name limits, a path length no looser, and a later end date.
+4. The cell's operator checks it again and puts it in its CA Issuer's
+   Secret, in place of the first certificate of `tls.crt`. The key and
+   the rest of the chain stay.
+
+The alert fires on whichever side the operator sees the date: on the
+cell, from the Issuer's Secret; on the customer's side, once a renewal is
+open.
+
+**Check.** The AerolCluster's events say where it stands:
+`kubectl -n <namespace> get events --field-selector involvedObject.name=<cluster>`.
+The alert's `aerolcluster_namespace` and `aerolcluster` name the cluster.
+
+| Event | Where | What it means |
+|---|---|---|
+| `SubCARenewalRequested`, then `SubCARenewalWaits` | cell | The cell asked; the customer's side has not handed in a certificate yet. Look at the customer's side. |
+| `SubCARenewalWaits` naming a CertificateRequest | customer | Your approver has not approved it yet. |
+| `SubCARenewalNeedsSigning` | customer | A person must sign. The event says why: no `subCAIssuerRef`, the request was denied or failed, or the issuer's certificate is wider than the old one. |
+| `SubCARenewalRefused` | either | A check failed. The event names it. Nothing was handed in or installed. |
+| `SubCARenewalByHand` | cell | The operator cannot renew this cell's CA: the node issuer is a ClusterIssuer (its Secret is in cert-manager's namespace), or not a CA issuer. |
+| `SubCARenewalSigned`, then `SubCARenewed` | customer, then cell | Done. The alert clears within the hour. |
+| `SubCARenewalOvertaken` | cell | A newer certificate was already in the CA Secret (someone renewed it by hand), so the operator closed the renewal without installing it. Nothing to do. |
+
+**Fix.**
+
+- **An approval.** Approve the CertificateRequest the event names, or let
+  your approver-policy approve it:
+  `cmctl approve -n <namespace> <name>`.
+- **A person signs.** The Secret `<cluster>-sub-ca-renewal` holds the
+  request (`csr.pem`) and the certificate it replaces (`current.pem`).
+  Have your root sign `csr.pem` as a CA certificate for at most a year,
+  with the same name limits and path length as `current.pem`. Put the
+  signed PEM certificate in the same Secret, under the key `signed.pem`.
+  The operator checks it and hands it in at its next pass. If a check
+  fails, a `SubCARenewalRefused` event says which; put a fixed one there.
+- **A path length.** cert-manager's CA issuer cannot set a path length on
+  a CA it signs. A sub-CA with path length 0 renewed through it comes back
+  with none, which is wider, so the operator does not use it and a person
+  signs instead. If you choose to use a sub-CA with no path length, it
+  can sign a CA below it, and two limits still hold. The role pins: a
+  node checks every CA in a peer's chain against the lists, so a CA below
+  the orchestrator's sub-CA can sign servers only, never a gateway or a
+  worker. And the name limits, which bind every CA below. A root with a
+  path length of 1 or less stops any CA below the sub-CA.
+- **On the cell, `SubCARenewalByHand`.** Renew the sub-CA by hand: put the
+  new certificate in the CA Secret's `tls.crt`, on the same key. To have
+  the operator do it next year, use a namespaced cert-manager CA Issuer in
+  the cell's namespace.
+
+A sandbox does not notice. A server sends its certificate with the copy
+of the sub-CA that signed it, and the nodes check that copy too. So once
+the new certificate is in the Issuer's Secret, the operator asks
+cert-manager to sign each server's certificate again, on the same key (a
+`SubCANodeCertsReissued` event names them). Before the old copy runs out,
+check that each server's certificate Secret holds the new one; to move one
+by hand: `cmctl renew -n <namespace> <server>-cert`.
+
 ## SandboxdEdgeCertExpiring
 
 The per-instance version of

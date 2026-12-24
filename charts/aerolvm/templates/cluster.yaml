@@ -407,6 +407,13 @@ spec:
         rewrapGeneration: {{ int64 . }}
         {{- end }}
       {{- end }}
+      {{- with $remote.subCAIssuerRef }}
+      {{- if .name }}
+      subCAIssuerRef:
+        kind: {{ .kind | default "ClusterIssuer" }}
+        name: {{ .name | quote }}
+      {{- end }}
+      {{- end }}
   {{- else if $controlOnly }}
   orchestrator:
     controlOnly:
