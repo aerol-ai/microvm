@@ -831,8 +831,24 @@ later ([below](#the-edge-stops-serving-tls-about-an-hour-after-a-refused-certifi
 An edge image from before this check has no check, so Caddy refuses the
 reload itself.
 
+The check guards only sandboxd's reload. Caddy reads the files again on
+any change to the edge's config: a `tls` port exposure, the layer4 setup,
+and on a node without proxy routing every sandbox route. Until the Secret
+is fixed, those changes fail too, and their error says "the edge refused
+this config change: Caddy loads its certificate files again on every
+change, and they do not load".
+
+A reload counts as done only once the edge serves the new certificate.
+sandboxd and the edge read the Secret from two volumes, and the kubelet
+updates each on its own. If sandboxd's copy changes first, the reload
+loads the edge's old files. sandboxd then logs "caddy reloaded its
+certificates, but the edge serves another one than the file", counts a
+failure, and reloads again at the next check. One such line during a
+renewal is normal. Lines that go on mean the edge's copy of the Secret
+does not change.
+
 **Check.** The pod's sandboxd log has the reason:
-`kubectl -n <namespace> logs <pod> -c agent | grep "did not reload"`.
+`kubectl -n <namespace> logs <pod> -c agent | grep -e "did not reload" -e "serves another one"`.
 Most often `tls.key` does not match `tls.crt`: compare their public keys,
 `openssl x509 -noout -pubkey -in tls.crt` and
 `openssl pkey -pubout -in tls.key`.
@@ -921,8 +937,11 @@ Two changes guard against it. An edge image built with
 `caddymod/patches` has the bug fixed
 ([edge-certificate-reload.md](edge-certificate-reload.md) shows how to
 check a Caddy binary). And sandboxd now asks the edge to check a changed
-pair before it sends the reload, so Caddy does not get a pair it would
-refuse ([AerolVMEdgeCertReloadFailing](#aerolvmedgecertreloadfailing)).
+pair before it sends the reload, so its reload never sends a pair Caddy
+would refuse ([AerolVMEdgeCertReloadFailing](#aerolvmedgecertreloadfailing)).
+Other changes to the edge's config still make Caddy read the files, and
+Caddy still refuses those while the pair is bad. With the patched Caddy
+that no longer hangs the edge.
 An older edge image has neither, so the steps below are still for it.
 
 **Fix.** First correct the Secret: a matching `tls.crt` and `tls.key`
