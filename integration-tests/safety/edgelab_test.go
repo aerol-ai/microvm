@@ -121,6 +121,9 @@ func TestEdgelabWorkersFloor0(t *testing.T) {
 		{"one fewer than before", "w-c 0 true\n", 2, false, nil},
 		{"all replaced and Ready", "w-c 0 true\nw-d 0 true\n", 2, true, nil},
 		{"a pod with no floor set", "w-a  true\nw-c 0 true\n", 1, false, []string{"w-a"}},
+		// The operator starts the new pod before the old one leaves: enough
+		// Ready floor-0 workers, but a stale one is still there.
+		{"old pod still there", "w-a 0.20 true\nw-c 0 true\nw-d 0 true\n", 2, false, []string{"w-a"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
