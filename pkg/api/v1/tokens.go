@@ -173,8 +173,9 @@ func (h *handlers) clusterInternalAPITokenWrite(w http.ResponseWriter, r *http.R
 //     token named as the Kubernetes operator's, which the servers take on
 //     routes that are Aerol's on a remote cell (pkg/api fleet_ticket.go
 //     aerolOnly). The customer's gateway must not mint those.
-//   - created_by bounded and printable (cluster.CheckSignedCreatedBy), so
-//     it fails here rather than in the apply.
+//   - created_by bounded and printable: the apply's fixed rule
+//     (cluster.CheckSignedCreatedBy), so it fails here rather than in the
+//     apply, and this build's Unicode tables (cluster.SafeToPrint).
 //
 // The gateway's role comes from its verified certificate and admitted
 // record (cluster.PeerRole), never from the request. A worker gets
@@ -197,6 +198,9 @@ func (h *handlers) tokenWriteRefusal(peerID string, leaf *x509.Certificate, req 
 		return fmt.Sprintf("gateway %q: enrollment tokens are made on the cell only", peerID)
 	case identitywire.IsOperatorTokenName(req.Token.Name):
 		return fmt.Sprintf("gateway %q: the %s* names are the cell's operator tokens", peerID, identitywire.OperatorTokenPrefix)
+	}
+	if !cluster.SafeToPrint(req.Token.CreatedBy) {
+		return fmt.Sprintf("gateway %q: created_by is not printable text by this build's Unicode tables", peerID)
 	}
 	if err := cluster.CheckSignedCreatedBy(req.Token.CreatedBy); err != nil {
 		return fmt.Sprintf("gateway %q: %v", peerID, err)
