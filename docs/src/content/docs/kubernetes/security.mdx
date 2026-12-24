@@ -173,6 +173,39 @@ A certificate from your issuer that names a node and a role is a pass into the c
 1. **RBAC.** Only the operator may create `Certificate` objects in `aerolvm-system` and `aerolvm-workers`. The chart grants it that right in external-CA mode only. Grant it to no one else.
 2. **Your issuer.** Sign these names only for those two namespaces. With cert-manager's [approver-policy](https://cert-manager.io/docs/policy/approval/approver-policy/), apply the chart's `examples/approver-policy-external-ca.yaml` ([unpack the chart](/kubernetes/#get-the-chart) to get it). Turn off cert-manager's own approval first (`disableAutoApproval: true` in its Helm values), or it approves every request before the policy is read.
 
+### Pin which CA signs which role
+
+When the orchestrator runs somewhere else (`cluster.orchestrator.remote`), you do not hold its CA. Your root CA signs two CAs below it: one you keep for your gateways and workers, and one for the orchestrator's servers. Every node trusts the root, so on its own the root lets either CA sign any role. **Role pins** say which CA may sign which role. The operator writes them to every node, and every node checks them on every cluster connection and every join ([how the check works](/cluster/security/#pin-which-ca-signs-which-role)).
+
+```yaml title="aerolvm-cluster.yaml"
+cluster:
+  externalCA:
+    issuerRef: { kind: ClusterIssuer, name: data-plane-ca }
+    rolePins:
+      orchestrator: ["sha256:<hash of the orchestrator's CA>"]
+      dataPlane: ["sha256:<hash of your data-plane CA>"]
+```
+
+- `issuerRef` is your data-plane CA's issuer: it signs your gateways and workers.
+- `ca.crt` must be the root, not the data-plane CA. cert-manager's CA issuer writes the root as `ca.crt` when its Secret's `tls.crt` holds the data-plane CA followed by the root. A node refuses to start when a pin is the root in `ca.crt`.
+- Each list names at least one CA, and no CA is on both. To get a hash:
+
+```bash
+openssl x509 -in data-plane-ca.crt -pubkey -noout | openssl pkey -pubin -outform der | sha256sum
+```
+
+**A remote install needs role pins.** Without them the orchestrator's CA could sign a gateway or a worker that your nodes trust and send sandboxes to. The chart and the operator refuse `cluster.orchestrator.remote` without `externalCA` and `rolePins`. Only a lab on one machine runs a remote cell without pins: it sets `cluster.orchestrator.remote.insecureNoRolePins: true`, and its nodes then join with tokens from the orchestrator.
+
+**Role pins are only for a cell with one side:** a remote cell (gateways and workers), or a control-only cell (`cluster.orchestrator.controlOnly`, servers only). One issuer signs every node of a cell, and no CA may be on both lists. So in a cell with servers and gateways or workers, either the servers or the others would refuse to start. The chart and the operator refuse `rolePins` on such a cell.
+
+The pins reach the nodes as the ConfigMap `<cluster>-ca-pins`, in `aerolvm-system` and `aerolvm-workers`. **A change to a list reaches every running node within about a minute, with no restart**, and each node closes the connections it now refuses. To take the orchestrator back, add the CA that signs your own servers to `orchestrator`. Once your own servers run the cluster, remove the old one. The cluster ID does not change.
+
+Set `rolePins` before you install. Added to a running cell, they reach only the nodes made after; the others get them when they are made again, such as at an upgrade.
+
+:::caution[Upgrading a remote cell that has no role pins]
+A remote cell made before role pins joins its nodes with tokens. After you upgrade the operator to this release, the operator refuses that cell: its `AerolCluster` shows phase `Refused`, and the operator makes and changes no pods for it until you fix it. Pods that run keep running. You cannot move a running cell to `externalCA`, so a lab cell sets the lab switch: `cluster.orchestrator.remote.insecureNoRolePins: true` in the chart, or the annotation `aerolvm.io/insecure-no-role-pins: "true"` on the `AerolCluster`. Any other remote cell is made again, with `externalCA` and `rolePins`.
+:::
+
 ## Signed images
 
 All five images and the chart itself are signed keyless by AerolVM's release workflow, with build provenance; the images also carry an SBOM. [`RELEASE-VERIFICATION.md`](https://github.com/aerol-ai/microvm/blob/main/RELEASE-VERIFICATION.md) shows the `cosign verify` command and the identity to expect. In production, run images by digest.

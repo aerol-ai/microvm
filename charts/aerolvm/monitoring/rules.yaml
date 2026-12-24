@@ -371,6 +371,47 @@ groups:
           description: "New features of the new version stay off, and rollback stays possible, until the upgrade is finalized. Finalize it, or upgrade or delete the node it waits for."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmfinalizepending"
 
+  # BYOC (cluster.orchestrator.remote): the link from this install's gateways to
+  # the control cell (plans/managed-sandbox-plane.md Phase 3 item 4). Each
+  # gateway reports aerolvm_cluster_cell_link_up{key=<SB_CELL_ID>}: 1 while
+  # it holds a session to the cell and knows its leader. The first rule
+  # fires when no gateway of an install has the link, the second when one
+  # gateway lost it while another keeps it; the cell label names the cell.
+  - name: aerolvm.kubernetes.byoc
+    rules:
+      - alert: AerolVMCellUnreachable
+        expr: label_replace(max by (aerolvm_cluster, key) (aerolvm_cluster_cell_link_up{aerolvm_component="gateway"}), "cell", "$1", "key", "(.*)") == 0
+        for: 5m
+        labels:
+          severity: critical
+          component: byoc
+        annotations:
+          summary: "No gateway of {{ $labels.aerolvm_cluster }} has reached control cell {{ $labels.cell }} for over 5 minutes"
+          description: "Every gateway lost its link to the control cell. Sandboxes keep running, but calls that need the cell answer 503 orchestrator_unreachable with Retry-After until the link is back. API tokens keep working up to SB_IDENTITY_MAX_STALE (6 hours by default) into the cut."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcellunreachable"
+      # One gateway lost its link to the control cell while another gateway
+      # of the same install keeps it (a partial cut: its node's outbound
+      # path, its own dial). It stays ready (a remote node stays ready once
+      # it has reached the cell), so the clients whose connection lands on
+      # it get 503 orchestrator_unreachable for every call that needs the
+      # cell. AerolVMCellUnreachable covers the case where every gateway
+      # lost it, and this rule goes quiet then.
+      - alert: AerolVMGatewayCellLinkDown
+        expr: |
+          label_replace(
+            (aerolvm_cluster_cell_link_up{aerolvm_component="gateway"} == 0)
+            and on (aerolvm_cluster, key)
+            (max by (aerolvm_cluster, key) (aerolvm_cluster_cell_link_up{aerolvm_component="gateway"}) == 1),
+            "cell", "$1", "key", "(.*)")
+        for: 5m
+        labels:
+          severity: critical
+          component: byoc
+        annotations:
+          summary: "Gateway {{ $labels.pod }} of {{ $labels.aerolvm_cluster }} has not reached control cell {{ $labels.cell }} for over 5 minutes, while other gateways have"
+          description: "This gateway lost its link to the control cell on its own and stays ready, so clients whose connection lands on it get 503 orchestrator_unreachable for every call that needs the cell. Delete the pod: its replacement is not ready until it reaches the cell, so it stays out of the load balancer while the fault lasts."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmgatewaycelllinkdown"
+
   # Per-team usage (C20).
   - name: aerolvm.kubernetes.usage
     rules:
@@ -715,6 +756,32 @@ groups:
           summary: "Servers in a remote cell do not serve the link"
           description: "{{ $labels.aerolvm_cluster }}: {{ $value }} server(s) in a cell with remote workers do not set SB_CLUSTER_LINK_LISTEN. While one of them leads, no worker behind the link fails over. Set SB_CLUSTER_LINK_LISTEN on every server."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclusterlinkserversmissing"
+
+  # Clock skew (BYOC fleet tickets). The cell's servers must keep their
+  # clocks within 10 s of each other for the fleet ticket replay fence to
+  # hold; this alerts at 5 s. It reads sandboxd's own clock against the
+  # Prometheus server's (a clock value read during the scrape, less the
+  # scrape's timestamp), so the Prometheus host must keep good time too.
+  # A copy of SandboxdClockSkew in setup/prometheus/sandboxd-alerts.yml's
+  # sandboxd.fleet-tickets group. That group's two node_exporter alerts
+  # stay out of the chart: they have no selector, so on a shared cluster
+  # they would fire for every node_exporter. kube-prometheus-stack's
+  # NodeClockNotSynchronising is the same check as the not-synced alert.
+  # Its NodeClockSkewDetected sees only a clock the time daemon is still
+  # slewing (under half a second), so for skew on sandboxd's nodes the
+  # chart relies on SandboxdClockSkew.
+  - name: aerolvm.kubernetes.fleet-tickets
+    rules:
+      - alert: SandboxdClockSkew
+        expr: abs(aerolvm_time_seconds - timestamp(aerolvm_time_seconds)) > 5
+        for: 2m
+        labels:
+          severity: warning
+          component: fleet-tickets
+        annotations:
+          summary: "a host's clock is more than 5 seconds off"
+          description: "{{ $labels.instance }}'s clock has been {{ $value }} s from the Prometheus server's clock for 2 minutes. On a cell server this matters for fleet tickets: the replay fence holds while the servers' clocks are within 10 seconds of each other. Fix the time source. If the skew passed 10 seconds, treat tickets taken around a leader election in that time as possibly run twice."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md#clock-skew-sandboxdclockskew"
 
   # Per-team usage sums (C20), as in the "Usage per team" docs. Each adds
   # one counter across every worker and every incarnation, so a worker

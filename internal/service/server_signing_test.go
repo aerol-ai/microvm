@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -514,5 +515,38 @@ func TestOwnerRefusesATokenForOtherClaims(t *testing.T) {
 	wk.signErr = errors.New("no server answered")
 	if _, err := worker.IssueSandboxToken(teamCtx("payments"), "sb-1", models.CreateSandboxTokenRequest{ExpiresIn: "30m"}); err == nil {
 		t.Fatal("issued with no server to sign")
+	}
+}
+
+// A sandbox token minted in a link cut (POST /v1/sandboxes/{id}/tokens on
+// a remote-mode node): the cluster's ErrOrchestratorUnreachable stays in
+// the error the service returns, so the API answers 503
+// orchestrator_unreachable with Retry-After (apihttp.Classify), not the
+// catch-all's 400 (review of #1980, P3-1). A server that was reached and
+// failed keeps its own error.
+func TestSandboxTokenMintInACut(t *testing.T) {
+	server, worker, srv, wk, st := signingPair(t)
+	seedTokenSandbox(t, st, "sb-1", "team:payments", models.SandboxStatusStarted)
+	srv.placements["sb-1"] = cluster.Placement{SandboxID: "sb-1", OwnerNodeID: "wkr-1", OwnerRef: "team:payments"}
+	base := time.Unix(1_800_000_000, 0)
+	setSandboxTokenClock(t, base)
+	turnOnServerSigning(t, server, base.Add(time.Minute))
+	for _, tc := range []struct {
+		name            string
+		signErr         error
+		wantUnreachable bool
+	}{
+		{"no cell node in view", fmt.Errorf("%w: no cell node in view", cluster.ErrOrchestratorUnreachable), true},
+		{"every dial refused", fmt.Errorf("%w: %w", cluster.ErrOrchestratorUnreachable, cluster.ErrPeerUnavailable), true},
+		{"a server answered 503", fmt.Errorf("%w: busy", cluster.ErrPeerUnavailable), false},
+	} {
+		wk.signErr = tc.signErr
+		_, err := worker.IssueSandboxToken(teamCtx("payments"), "sb-1", models.CreateSandboxTokenRequest{ExpiresIn: "30m"})
+		if err == nil {
+			t.Fatalf("%s: issued with no server to sign", tc.name)
+		}
+		if got := errors.Is(err, cluster.ErrOrchestratorUnreachable); got != tc.wantUnreachable {
+			t.Errorf("%s: errors.Is(%v, ErrOrchestratorUnreachable) = %v, want %v", tc.name, err, got, tc.wantUnreachable)
+		}
 	}
 }

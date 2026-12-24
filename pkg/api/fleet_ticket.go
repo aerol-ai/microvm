@@ -68,11 +68,13 @@ import (
 // refuses the second copy. The record is the leader's memory, so a new
 // leader, or the same server after a restart, knows nothing of what was
 // taken before; the term fence covers that. A new leader takes no ticket
-// signed before its term start plus MaxSkew (the fleet manager's clock may
-// run up to a minute ahead), so no ticket an old leader took can run
-// again, and none that a deposed leader (out within Raft's 500 ms lease)
-// could still take. The cost: no ticket for about a minute after each
-// election; the fleet manager signs a new one after Retry-After.
+// signed before its term start plus MaxSkew plus termFenceSlack, so no
+// ticket an old leader took can run again, and none that a deposed
+// leader (out within Raft's 500 ms lease) could still take. That holds
+// while the cell's servers' clocks agree within maxServerClockOffset;
+// the fleet manager's clock plays no part in it. The cost: no ticket for
+// about 72 s after each election; the fleet manager signs a new one
+// after Retry-After.
 //
 // A second run is not harmless, so the fence must hold across leaders. The
 // routes come in pairs that undo each other: an old uncordon copy, run
@@ -117,10 +119,28 @@ const maxReplayEntries = 100_000
 // ticket new again.
 const replayHold = time.Minute
 
-// termFenceSlack is added to the term fence past fleetticket.MaxSkew: the
-// old leader may take a ticket until Raft's leader lease (500 ms) runs out
-// after the election, and the term start is read in whole seconds.
-const termFenceSlack = 2 * time.Second
+// maxServerClockOffset is how far apart the cell's servers' clocks may be
+// for the term fence to hold. An old leader takes a ticket signed up to
+// MaxSkew past its own clock; the new leader's fence is MaxSkew plus
+// termFenceSlack past its term start, on its own clock. So a copy the
+// old leader took is refused while the old leader's clock is less than
+// this ahead of the new one's. The servers run NTP, which keeps them far
+// under a second apart, so 10 s still holds for a server that lost its
+// time source for days, or that boots with its clock a few seconds off
+// until NTP steps it.
+//
+// Why a wider slack and not a clock alert alone: an alert fires after a
+// copy could already have run twice, and needs a clock metric from every
+// server, which the shipped Prometheus setup does not scrape. The wider
+// slack stops the copy, and costs 10 s more of 503 new_leader after an
+// election, which is rare. (Review of #1979, round 2, F2-1.)
+const maxServerClockOffset = 10 * time.Second
+
+// termFenceSlack is added to the term fence past fleetticket.MaxSkew:
+// maxServerClockOffset, plus 2 s because the old leader may take a
+// ticket until Raft's leader lease (500 ms) runs out after the election,
+// and the term start is read in whole seconds.
+const termFenceSlack = maxServerClockOffset + 2*time.Second
 
 // termStartUnknownRetry is the Retry-After while a new leader's term start
 // is not recorded yet: one 5 s dead-owner tick, then the fence.
@@ -174,12 +194,24 @@ func (e *fleetTicketRefusal) message() string {
 		return "fleet ticket refused: the leader changed while the call was forwarded; retry with the same ticket"
 	case "new_leader":
 		return "fleet ticket refused: the cell has a new leader, which takes only tickets signed after it took over; sign a new ticket after Retry-After"
+	case "not_server":
+		return "fleet ticket refused: on this route a ticket acts on one of the cell's servers only, and this node is not one"
+	case "role_unavailable":
+		return "fleet ticket refused: the leader could not read whether this node is one of the cell's servers; retry with the same ticket"
 	}
 	return "fleet ticket refused"
 }
 
 func refuseTicket(status int, reason string, caller *controlplane.Access) error {
 	return &fleetTicketRefusal{status: status, reason: reason, caller: caller}
+}
+
+// wholeSecondUp is t rounded up to a whole second.
+func wholeSecondUp(t time.Time) time.Time {
+	if down := t.Truncate(time.Second); down.Before(t) {
+		return down.Add(time.Second)
+	}
+	return t
 }
 
 // refuseTicketAfter is a 503 that says when to send a new ticket: wait,
@@ -197,7 +229,7 @@ func mapTicketRefusal(linkKind string, e *fleetTicketRefusal) *authFailure {
 		f.retryAfter = e.retryAfter
 	case e.reason == "replay_cache_full":
 		f.retryAfter = 60
-	case e.reason == "no_leader" || e.reason == "not_leader":
+	case e.reason == "no_leader" || e.reason == "not_leader" || e.reason == "role_unavailable":
 		// About one election.
 		f.retryAfter = 1
 	}
@@ -225,7 +257,11 @@ type fleetTicketAuthenticator struct {
 	// termStart is when this server, the leader, started leading in its
 	// current term; ok is false while that is not recorded yet.
 	termStart func() (start time.Time, ok bool)
-	logger    *slog.Logger
+	// serverNode reports, on the leader, whether a node is one of the
+	// cell's servers (Server.serverNodeAtLeader): a ticket on an
+	// AerolOnServerNode row acts on a server only.
+	serverNode func(ctx context.Context, id string) (bool, error)
+	logger     *slog.Logger
 }
 
 // errTicketToLeader: a good ticket on a server that does not lead the
@@ -302,15 +338,30 @@ func (f fleetTicketAuthenticator) Authenticate(r *http.Request, bearer string) (
 	// The term fence. The replay record is this leader's memory, so it
 	// knows nothing of what an old leader, or itself before a restart,
 	// took. So it takes only tickets signed after it began to lead: from
-	// its term start, plus MaxSkew for a fleet manager clock up to a
-	// minute ahead, plus termFenceSlack. Any ticket an old leader took was
-	// signed before that, as the old leader stopped leading within Raft's
-	// 500 ms lease. This holds while the fleet manager's clock is within
-	// MaxSkew of this server's, which the time check above needs too.
+	// its term start, plus MaxSkew (an old leader took tickets signed up to
+	// a minute past its own clock), plus termFenceSlack. Any ticket an old
+	// leader took was signed before that, as the old leader stopped leading
+	// within Raft's 500 ms lease, while the servers' clocks agree within
+	// maxServerClockOffset. The wait is to the fence rounded up to a whole
+	// second: a ticket's time is whole seconds, so a ticket signed after a
+	// shorter wait would still be under the fence.
 	if start, ok := f.termStart(); !ok {
 		return controlplane.Access{}, true, refuseTicketAfter("new_leader", &access, termStartUnknownRetry)
 	} else if fence := start.Add(fleetticket.MaxSkew + termFenceSlack); t.IssuedAt.Before(fence) {
-		return controlplane.Access{}, true, refuseTicketAfter("new_leader", &access, fence.Sub(now))
+		return controlplane.Access{}, true, refuseTicketAfter("new_leader", &access, wholeSecondUp(fence).Sub(now))
+	}
+	// A ticket on a server-node row acts on a server only: the customer's
+	// admin keeps those routes for their gateways and workers. Asked at
+	// the leader, after the fence, from the cell's records.
+	if row.AerolOnServerNode {
+		switch server, err := f.serverNode(r.Context(), r.PathValue("id")); {
+		case errors.Is(err, cluster.ErrNotLeader):
+			return controlplane.Access{}, true, refuseTicket(http.StatusServiceUnavailable, "not_leader", &access)
+		case err != nil:
+			return controlplane.Access{}, true, refuseTicket(http.StatusServiceUnavailable, "role_unavailable", &access)
+		case !server:
+			return controlplane.Access{}, true, refuseTicket(http.StatusForbidden, "not_server", &access)
+		}
 	}
 	// Last, so a ticket refused above is not spent: the fleet manager may
 	// fix the call and send the same ticket again.
@@ -369,14 +420,23 @@ func checkTicketBody(r *http.Request, row routetable.Row, want [sha256.Size]byte
 
 // ticketReplayCache is one server's taken tickets, by id, until they
 // expire (plus replayHold).
-type ticketReplayCache struct {
+type ticketReplayCache = heldTickets[[fleetticket.IDSize]byte]
+
+// heldTickets holds keys of live tickets until the ticket expires (plus
+// replayHold), up to max at once: the replay record, and the record of
+// refusals already written (ticket_denials.go).
+type heldTickets[K comparable] struct {
 	mu   sync.Mutex
-	held map[[fleetticket.IDSize]byte]time.Time
+	held map[K]time.Time
 	max  int
 }
 
 func newTicketReplayCache(max int) *ticketReplayCache {
-	return &ticketReplayCache{held: map[[fleetticket.IDSize]byte]time.Time{}, max: max}
+	return newHeldTickets[[fleetticket.IDSize]byte](max)
+}
+
+func newHeldTickets[K comparable](max int) *heldTickets[K] {
+	return &heldTickets[K]{held: map[K]time.Time{}, max: max}
 }
 
 type replayResult int
@@ -390,7 +450,7 @@ const (
 // take records id, live until expires, unless it is held already. When
 // the cache is full it first lets go of the ids past their hold; it stays
 // full only while that many tickets are live.
-func (c *ticketReplayCache) take(id [fleetticket.IDSize]byte, expires, now time.Time) replayResult {
+func (c *heldTickets[K]) take(id K, expires, now time.Time) replayResult {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if until, ok := c.held[id]; ok && now.Before(until) {
@@ -423,11 +483,15 @@ var errAerolOnly = errors.New("on this cell, this route is for Aerol's fleet man
 // credential of Aerol's, not a fleet manager's standing token, and
 // refusing it would stop driver=operator rollouts. Anywhere but a remote
 // cell, and on every other route, nothing changes.
+//
+// A row with AerolOnServerNode is Aerol's only when its {id} names one of
+// the cell's servers, which the leader decides (server_node.go).
 func (s *Server) aerolOnly(r *http.Request, a controlplane.Access) error {
 	if !s.remoteCell {
 		return nil
 	}
-	if row, ok := routetable.Lookup(routetable.API, r.Pattern); !ok || !row.AerolOnRemoteCell {
+	row, ok := routetable.Lookup(routetable.API, r.Pattern)
+	if !ok || !row.AerolOnRemoteCell && !row.AerolOnServerNode {
 		return nil
 	}
 	switch a.Principal.Kind {
@@ -441,6 +505,9 @@ func (s *Server) aerolOnly(r *http.Request, a controlplane.Access) error {
 		if identitywire.IsOperatorTokenName(a.Principal.Name) {
 			return nil
 		}
+	}
+	if !row.AerolOnRemoteCell {
+		return s.serverNodeRule(r, a)
 	}
 	return errAerolOnly
 }
@@ -520,10 +587,10 @@ func (s *Server) withFleetTickets(cfg config.Config, chain []authLink) []authLin
 			peer, ok := mtlsPeer(r)
 			return ok && s.nodeRole(r, peer) == controlplane.NodeRoleServer
 		},
-		leader: s.leadsCell, termStart: s.leaderTermStart,
+		leader: s.leadsCell, termStart: s.leaderTermStart, serverNode: s.serverNodeAtLeader,
 		logger: s.logger,
 	}}
-	s.ticketToLeader, s.ticketsSince = s.forwardTicketToLeader, time.Now()
+	s.ticketToLeader, s.ticketsSince, s.ticketDenials = s.forwardTicketToLeader, time.Now(), newTicketDenials()
 	at := 1
 	for at < len(chain) && chain[at].kind == string(controlplane.PrincipalSandboxToken) {
 		at++
@@ -574,15 +641,21 @@ func (s *Server) leaderTermStart() (time.Time, bool) {
 // This server writes no record and counts nothing for it: the leader does,
 // once.
 func (s *Server) forwardTicketToLeader(w http.ResponseWriter, r *http.Request) {
+	s.forwardToLeader(w, r, writeTicketNoLeader)
+}
+
+// forwardToLeader sends r to the leader over the cluster's node-pinned
+// mTLS, or answers with noLeader when it cannot.
+func (s *Server) forwardToLeader(w http.ResponseWriter, r *http.Request, noLeader func(http.ResponseWriter)) {
 	c := s.cell()
 	if c == nil {
-		writeTicketNoLeader(w)
+		noLeader(w)
 		return
 	}
 	leaderID := strings.TrimSpace(c.Leader())
 	member, ok := memberByID(c, leaderID)
 	if leaderID == "" || !ok || !member.Alive || strings.TrimSpace(member.InternalURL) == "" {
-		writeTicketNoLeader(w)
+		noLeader(w)
 		return
 	}
 	c.ForwardHTTP(cluster.Endpoint{NodeID: member.NodeID, InternalURL: member.InternalURL, APIURL: member.APIURL}, w, r)

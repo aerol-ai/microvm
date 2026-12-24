@@ -1706,6 +1706,11 @@ type HealthStatus struct {
 	// the server key and the node has stopped processing their data;
 	// otherwise empty (plans/customer-key-custody.md §10).
 	KeyCustody string `json:"key_custody,omitempty"`
+	// ClusterLink is a remote-mode node's link to its control cell
+	// (SB_CLUSTER_ORCHESTRATOR=remote); nil on every other node. A down
+	// link never changes Status, so liveness passes through a cut
+	// (plans/managed-sandbox-plane.md §5.5).
+	ClusterLink *ClusterLinkStatus `json:"cluster_link,omitempty"`
 	// KeyRing is "insecure-shared" on an orchestrator node that listens
 	// for links but keeps one shared key ring on the lab opt-out
 	// (SB_CLUSTER_INSECURE_SHARED_RING), so it could open the data plane's
@@ -1723,6 +1728,17 @@ type HealthStatus struct {
 	// alert report it (plans/managed-sandbox-plane.md 4b).
 	GatewaySigner string `json:"gateway_signer,omitempty"`
 	Version       string `json:"version"`
+}
+
+// ClusterLinkStatus is HealthStatus.ClusterLink. /health needs no token,
+// so it says only whether the link is up: no node, no session count, and
+// no time of the last contact, which would tell anyone when a cut began
+// (the window in which a token revoked during it still works). The detail
+// is on /v1/metrics, which needs metrics.read:
+// aerolvm_cluster_cell_link_up and aerolvm_cluster_link_sessions_open.
+type ClusterLinkStatus struct {
+	// State is "up" or "down".
+	State string `json:"state"`
 }
 
 type ExecRequest struct {
@@ -1958,6 +1974,13 @@ const ErrorCodeFailoverRecreateUnavailable = "failover_recreate_unavailable"
 // serve: such a node never sends a user's call, body or credential to it.
 // Retrying won't help: make the call on the orchestrator's own API.
 const ErrorCodeRemoteModeUnsupported = "remote_mode_unsupported"
+
+// ErrorCodeOrchestratorUnreachable is returned (503, Retry-After) by a
+// gateway or worker whose control cell (SB_CLUSTER_ORCHESTRATOR=remote)
+// cannot be reached over the link, for a call that needs the cell: a
+// create, a delete, a change the cell records, or a lookup only the cell
+// can answer. Nothing ran in the cell; retry after the hint.
+const ErrorCodeOrchestratorUnreachable = "orchestrator_unreachable"
 
 // Key-store error codes, each returned with 503 when the key store that wraps
 // sandbox secrets (SB_SECRET_PROVIDER) answers with one of its five error

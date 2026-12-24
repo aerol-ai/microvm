@@ -148,6 +148,11 @@ func TestLinkAnyReportMakesTheCellHeard(t *testing.T) {
 	if w.heard() {
 		t.Fatal("still heard after linkReportAlive with no report")
 	}
+	// A cell that was heard once stays so for everHeard: the active
+	// version step waits only for the first report after a start.
+	if !w.everHeard() || newLinkWitness().everHeard() {
+		t.Fatal("everHeard")
+	}
 }
 
 // TestLinkCoverLoopMovesOnAfterAFailedDial: a cover loop whose endpoint

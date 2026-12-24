@@ -46,6 +46,60 @@ func TestHasLocalSandbox(t *testing.T) {
 	}
 }
 
+// LocalSandboxInACut is the owner's own answer to a call forwarded in a cut
+// (cluster/cut_routing.go): serve only a held row the cell does not recreate; a
+// missing or destroyed row is a 404; a recreate row, a row released for a
+// move (fence lapsed or not) and a store error keep the cut's 503.
+func TestLocalSandboxInACut(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _ := newServiceRuntimeHarnessAllowStoreClose(t, &recordingRuntime{})
+	now := time.Now().UTC()
+	for _, sb := range []*models.Sandbox{
+		{ID: "sb-stays", Status: models.SandboxStatusStarted},
+		{ID: "sb-stopped", Status: models.SandboxStatusStopped},
+		{ID: "sb-recreate", Status: models.SandboxStatusStarted, Failover: &models.Failover{Policy: models.FailoverPolicyRecreate}},
+		{ID: "sb-none-policy", Status: models.SandboxStatusStarted, Failover: &models.Failover{Policy: models.FailoverPolicyNone}},
+		{ID: "sb-destroyed", Status: models.SandboxStatusDestroyed},
+		{ID: "sb-moving", Status: models.SandboxStatusStopped, StatusReason: statusReasonMoveReleased},
+		{ID: "sb-moved-lapsed", Status: models.SandboxStatusStopped, StatusReason: statusReasonMoveReleasedStopped, UpdatedAt: now.Add(-time.Hour)},
+	} {
+		sb.Image, sb.CreatedAt, sb.LastActiveAt = "alpine", now, now
+		if sb.UpdatedAt.IsZero() {
+			sb.UpdatedAt = now
+		}
+		if err := st.Create(ctx, sb); err != nil {
+			t.Fatalf("Create %s: %v", sb.ID, err)
+		}
+	}
+	for _, tc := range []struct {
+		id                     string
+		wantHeld, wantServable bool
+	}{
+		{id: "sb-stays", wantHeld: true, wantServable: true},
+		{id: "sb-stopped", wantHeld: true, wantServable: true},
+		{id: "sb-none-policy", wantHeld: true, wantServable: true},
+		{id: "sb-recreate", wantHeld: true},
+		{id: "sb-moving", wantHeld: true},
+		{id: "sb-moved-lapsed", wantHeld: true},
+		{id: "sb-destroyed"},
+		{id: "sb-elsewhere"},
+		{id: "  "},
+	} {
+		held, servable := svc.LocalSandboxInACut(ctx, tc.id)
+		if held != tc.wantHeld || servable != tc.wantServable {
+			t.Errorf("%q: held %v servable %v, want %v %v", tc.id, held, servable, tc.wantHeld, tc.wantServable)
+		}
+	}
+	var nilSvc *Service
+	if held, servable := nilSvc.LocalSandboxInACut(ctx, "sb-stays"); held || servable {
+		t.Fatal("a nil service holds nothing")
+	}
+	_ = st.Close()
+	if held, servable := svc.LocalSandboxInACut(ctx, "sb-stays"); !held || servable {
+		t.Fatalf("a store error: held %v servable %v, want true false (never a 404)", held, servable)
+	}
+}
+
 // RouteRecheck is the router's F7 switch (SB_CLUSTER_ROUTE_RECHECK): on
 // unless turned off, and a nil service routes nothing again.
 func TestRouteRecheck(t *testing.T) {
