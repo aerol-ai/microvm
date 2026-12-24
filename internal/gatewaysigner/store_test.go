@@ -24,6 +24,7 @@ type fakeAPI struct {
 	exists  bool
 	version int
 	code    int // when set, every call answers it
+	putCode int // when set, every PUT answers it
 	onPut   func()
 }
 
@@ -51,6 +52,8 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
 	case r.Method == http.MethodGet:
 		_ = json.NewEncoder(w).Encode(f.object())
+	case r.Method == http.MethodPut && f.putCode != 0:
+		http.Error(w, "status", f.putCode)
 	case r.Method == http.MethodPut:
 		if f.onPut != nil {
 			f.onPut()

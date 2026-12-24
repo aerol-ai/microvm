@@ -26,8 +26,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	"github.com/aerol-ai/microvm/pkg/secrets"
+	"github.com/aerol-ai/microvm/pkg/signedkey"
 )
 
 // StateVersion is the state layout this build writes. A newer build may
@@ -36,10 +38,10 @@ import (
 // what it does not know.
 const StateVersion = 1
 
-// TokenKeyIDBit marks a gateway's sandbox-token key id. The token keys a
-// data ring derives use the ring's own small ids, and the server keys set
-// bit 31 (pkg/secrets ServerKeyIDBit), so the three never share a kid.
-const TokenKeyIDBit uint32 = 1 << 30
+// TokenKeyIDBit marks a gateway's sandbox-token key id. It is the entry
+// codec's rule (pkg/signedkey GatewayKeyIDBit), so a state never holds a
+// key its own entries could not carry.
+const TokenKeyIDBit = signedkey.GatewayKeyIDBit
 
 // MaxTokenKeys bounds the token keys a state holds: the current one and
 // the ones on their way out, which live until the tokens they signed
@@ -96,6 +98,33 @@ type State struct {
 	// TokenKeys holds exactly one current key (NotAfter 0) and the keys on
 	// their way out.
 	TokenKeys []TokenKey `json:"token_keys"`
+}
+
+// A token key's Seed is its private key. fmt and log/slog print these
+// types without it, so no log line or error can carry one: fmt calls
+// String or GoString on a TokenKey even inside a State or a slice, and
+// slog calls LogValue.
+
+// String is the key without its seed.
+func (k TokenKey) String() string {
+	return fmt.Sprintf("{id:%d created:%d not_after:%d}", k.ID, k.Created, k.NotAfter)
+}
+
+// GoString is String, for %#v.
+func (k TokenKey) GoString() string { return k.String() }
+
+// LogValue is the key without its seed.
+func (k TokenKey) LogValue() slog.Value {
+	return slog.GroupValue(slog.Any("id", k.ID), slog.Int64("created", k.Created), slog.Int64("not_after", k.NotAfter))
+}
+
+// LogValue is the state without its seeds.
+func (s State) LogValue() slog.Value {
+	ids := make([]uint32, len(s.TokenKeys))
+	for i, k := range s.TokenKeys {
+		ids[i] = k.ID
+	}
+	return slog.GroupValue(slog.Int("version", s.Version), slog.Any("generation", s.Generation), slog.Any("token_key_ids", ids))
 }
 
 // Current is the key that signs now.

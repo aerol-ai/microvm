@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 
 	"github.com/aerol-ai/microvm/internal/kubeapi"
@@ -64,6 +65,11 @@ type Loaded struct {
 	// ring's current key, a write seals it again.
 	RingKeyID uint32
 	secret    *kubeapi.Secret
+}
+
+// LogValue is the read without the state's seeds.
+func (l Loaded) LogValue() slog.Value {
+	return slog.GroupValue(slog.Bool("empty", l.Empty), slog.Any("state", l.State), slog.Any("ring_key_id", l.RingKeyID))
 }
 
 // Load reads the state. It never reads a state it cannot open as Empty

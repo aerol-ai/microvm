@@ -2,8 +2,14 @@ package gatewaysigner
 
 import (
 	"bytes"
+	"encoding/base64"
 	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/aerol-ai/microvm/pkg/secrets"
@@ -67,10 +73,18 @@ func TestSealOpenRoundTrip(t *testing.T) {
 func TestValidateRefuses(t *testing.T) {
 	with := func(f func(*State)) State { s := goodState(); f(&s); return s }
 	cases := map[string]State{
-		"version 0":             with(func(s *State) { s.Version = 0 }),
-		"generation 0":          with(func(s *State) { s.Generation = 0 }),
-		"no token keys":         with(func(s *State) { s.TokenKeys = nil }),
-		"too many token keys":   with(func(s *State) { s.TokenKeys = append(s.TokenKeys, s.TokenKeys[0], s.TokenKeys[0], s.TokenKeys[0]) }),
+		"version 0":           with(func(s *State) { s.Version = 0 }),
+		"generation 0":        with(func(s *State) { s.Generation = 0 }),
+		"no token keys":       with(func(s *State) { s.TokenKeys = nil }),
+		"too many token keys": with(func(s *State) { s.TokenKeys = append(s.TokenKeys, s.TokenKeys[0], s.TokenKeys[0], s.TokenKeys[0]) }),
+		// Five keys, every one valid alone: only the count is wrong.
+		"five distinct keys": with(func(s *State) {
+			for i := uint32(3); i <= 5; i++ {
+				s.TokenKeys = append(s.TokenKeys, TokenKey{ID: TokenKeyIDBit | i, Seed: key(byte(i)), Created: 1_800_000_000, NotAfter: 1_800_090_000})
+			}
+		}),
+		// A long seed would make ed25519.NewKeyFromSeed panic in the signer.
+		"a long seed":           with(func(s *State) { s.TokenKeys[1].Seed = append(s.TokenKeys[1].Seed, 0) }),
 		"an id without the bit": with(func(s *State) { s.TokenKeys[1].ID = 2 }),
 		"a server key id":       with(func(s *State) { s.TokenKeys[1].ID = 1<<31 | TokenKeyIDBit | 2 }),
 		"the bare bit":          with(func(s *State) { s.TokenKeys[1].ID = TokenKeyIDBit }),
@@ -193,5 +207,55 @@ func TestStateFollowsTheRingRotation(t *testing.T) {
 	}
 	if _, _, err := Open(ring, testWhere, resealed); err != nil {
 		t.Fatalf("after retire: the resealed state = %v", err)
+	}
+}
+
+// A state an earlier build sealed still opens. testdata/state-v1.sealed.b64
+// is goodState sealed for testWhere by dataRing's key; it pins every byte
+// the AAD and the layout hold. A change to the label, its NUL, the Secret's
+// name in it, or a field name would make every stored state unreadable
+// after an upgrade, and fails here.
+func TestOpenKnownAnswer(t *testing.T) {
+	if got := string(stateAAD("ns/name")); got != "aerolvm-gateway-signer-state/v1\x00ns/name" {
+		t.Fatalf("stateAAD = %q", got)
+	}
+	raw, err := os.ReadFile(filepath.Join("testdata", "state-v1.sealed.b64"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, keyID, err := Open(dataRing(t), testWhere, sealed)
+	if err != nil || keyID != 0 || !reflect.DeepEqual(got, goodState()) {
+		t.Fatalf("Open(known answer) = %+v, %d, %v", got, keyID, err)
+	}
+}
+
+// No print or log of a key, a state or a read shows a seed, in any form.
+func TestSeedsNeverPrinted(t *testing.T) {
+	st := goodState()
+	l := Loaded{State: st, RingKeyID: 2}
+	var logged bytes.Buffer
+	slog.New(slog.NewJSONHandler(&logged, nil)).Info("x", "state", st, "loaded", l, "key", st.TokenKeys[0])
+	slog.New(slog.NewTextHandler(&logged, nil)).Info("x", "state", st, "loaded", l, "key", st.TokenKeys[0])
+	out := fmt.Sprintf("%v %+v %#v %s %v %+v %#v", st, st, st, st.TokenKeys, l, l, l) + logged.String()
+	for _, k := range st.TokenKeys {
+		for _, form := range []string{
+			fmt.Sprint(k.Seed[:4])[1:8], // "7 7 7 7"
+			fmt.Sprintf("%#v", k.Seed[:4])[7:],
+			base64.StdEncoding.EncodeToString(k.Seed)[:8],
+			fmt.Sprintf("%x", k.Seed[:4]),
+		} {
+			if strings.Contains(out, form) {
+				t.Fatalf("a seed shows as %q in:\n%s", form, out)
+			}
+		}
+	}
+	for _, want := range []string{"1073741825", "token_key_ids", "generation"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("the output lost %q:\n%s", want, out)
+		}
 	}
 }
