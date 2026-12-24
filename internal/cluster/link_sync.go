@@ -10,13 +10,15 @@ package cluster
 //	gateway ── sync ──► {"members": [{node_id, role, api_url, data_plane_host}, ...]}
 //	        ◄── OK ──── {"node_id", "leader_id", "servers": [...]}
 //
-// The report is a full-list form of the witness report (Phase 3 item 2).
-// While the list is unchanged a gateway sends only its hash, and the full
-// list at least every 60 s (LinkReport); reports of changes only are task
-// E37 (M2). The orchestrator keeps, for each data-plane
-// node, when a linked gateway last named it. A node counts as alive while a
-// gateway named it recently, which is how a worker, which holds no link of
+// The report is the gateway's liveness report (Phase 3 item 2). While the
+// list is unchanged a gateway sends only its hash; when it changes, only
+// the changes, against the list the node holds; and the full list at least
+// every 60 s (LinkReport, ER20). The orchestrator keeps, for each data-plane
+// node, when each linked gateway last named it. A node counts as alive while
+// a gateway named it recently, which is how a worker, which holds no link of
 // its own, gets past the peer authorizer (ER12) and into the member list.
+// The dead-owner loop reads the same record to tell a death the gateways
+// confirm from one it cannot hear (liveness.go, D8).
 
 import (
 	"bufio"
@@ -167,11 +169,20 @@ func cleanLinkText(s string) string {
 // answer named that hash (LinkInfo.ReportHash), and sends the full list
 // at least every linkFullReportEvery. At 2,000 workers a full report is
 // about 410 KB, every 2 s on every session's sync; the hash is 32 bytes
-// (BYOC M1 review P2-2). Reports of changes only are task E37 (M2).
+// (BYOC M1 review P2-2).
+//
+// A report with Base carries only changes (E37, ER20): Members are the
+// members added or changed since the report the node holds under Base,
+// Gone the ids no longer seen alive, and Hash the full list's hash after
+// them. A gateway sends one only to a node whose last answer said it takes
+// them (LinkInfo.Changes) and named Base: a node from before them would
+// read Members as the whole list.
 type LinkReport struct {
 	Members []LinkMember `json:"members"`
 	Hash    string       `json:"hash,omitempty"`
 	Same    bool         `json:"same,omitempty"`
+	Base    string       `json:"base,omitempty"`
+	Gone    []string     `json:"gone,omitempty"`
 }
 
 // LinkInfo is what an orchestrator node answers.
@@ -187,15 +198,118 @@ type LinkInfo struct {
 	// after this sync, or none. A node that does not know hash-only
 	// reports never sends one, so it always gets full reports.
 	ReportHash string `json:"report_hash,omitempty"`
+	// Changes says the node takes change-only reports (LinkReport.Base).
+	// A node from before them leaves it out and keeps getting full ones.
+	Changes bool `json:"changes,omitempty"`
 }
 
 // linkFullReportEvery is the longest a gateway sends a node only its
 // report's hash: a full report at least this often, changed or not.
 const linkFullReportEvery = 60 * time.Second
 
-// linkReportsSent counts a gateway's reports by form: "full" or "same"
-// (the hash only).
+// linkReportsSent counts a gateway's reports by form: "full", "same" (the
+// hash only) or "changes".
 var linkReportsSent = expvar.NewMap("aerolvm_cluster_link_reports_sent_total")
+
+// livenessReportsTaken counts the reports an orchestrator node took, by
+// form ("full", "same", "changes"), and "refused": a hash-only or
+// change-only report it could not stand on the list it holds. A refused
+// report changes nothing; the gateway sends the full list next.
+var livenessReportsTaken = expvar.NewMap("aerolvm_cluster_liveness_reports_total")
+
+// linkChangeReport is full as changes against base, the list the node
+// holds under baseHash: the members added or changed, and the ids gone.
+// full carries its own Hash.
+func linkChangeReport(base []LinkMember, baseHash string, full LinkReport) LinkReport {
+	prev := make(map[string]LinkMember, len(base))
+	for _, m := range base {
+		prev[m.NodeID] = m
+	}
+	out := LinkReport{Hash: full.Hash, Base: baseHash, Members: []LinkMember{}}
+	cur := make(map[string]bool, len(full.Members))
+	for _, m := range full.Members {
+		cur[m.NodeID] = true
+		if p, ok := prev[m.NodeID]; !ok || p != m {
+			out.Members = append(out.Members, m)
+		}
+	}
+	for id := range prev {
+		if !cur[id] {
+			out.Gone = append(out.Gone, id)
+		}
+	}
+	slices.Sort(out.Gone)
+	return out
+}
+
+// applyLinkChanges is held with r's changes made: r's members put in by
+// id, r's gone ids taken out, sorted by id.
+func applyLinkChanges(held []LinkMember, r LinkReport) []LinkMember {
+	byID := make(map[string]LinkMember, len(held)+len(r.Members))
+	for _, m := range held {
+		byID[m.NodeID] = m
+	}
+	for _, m := range r.Members {
+		byID[m.NodeID] = m
+	}
+	for _, id := range r.Gone {
+		delete(byID, id)
+	}
+	out := make([]LinkMember, 0, len(byID))
+	for _, m := range byID {
+		out = append(out, m)
+	}
+	slices.SortFunc(out, func(a, b LinkMember) int { return strings.Compare(a.NodeID, b.NodeID) })
+	return out
+}
+
+// linkReportSender is one session's report state on a gateway: the list
+// the node holds, by its own last answer, and when the last full list
+// went. It picks each report's form: the hash only while nothing changed,
+// the changes while the node takes them and holds a list this gateway
+// knows, and the full list otherwise and at least every
+// linkFullReportEvery.
+type linkReportSender struct {
+	held        string       // the hash the node's last answer named
+	heldMembers []LinkMember // the list under held; nil when not known
+	changes     bool         // the node's last answer took change-only reports
+	fullAt      time.Time
+}
+
+// next is the report to send for report, the gateway's current list.
+func (s *linkReportSender) next(report LinkReport, now time.Time) LinkReport {
+	send := linkReportToSend(report, s.held, now.Sub(s.fullAt))
+	if !send.Same && s.changes && s.held != "" && s.heldMembers != nil && now.Sub(s.fullAt) < linkFullReportEvery {
+		return linkChangeReport(s.heldMembers, s.held, send)
+	}
+	return send
+}
+
+// answered takes the node's answer to sent, which stood for full, the
+// gateway's list then. err is the exchange's error: with one, the node
+// holds nothing this gateway knows of.
+func (s *linkReportSender) answered(info LinkInfo, err error, sent LinkReport, full []LinkMember, now time.Time) {
+	s.held, s.heldMembers, s.changes = "", nil, false
+	if err != nil {
+		return
+	}
+	s.held, s.changes = info.ReportHash, info.Changes
+	// Changes go only against the list this sender just sent; a node that
+	// holds any other list gets the hash or the full list next.
+	if s.held != "" && s.held == sent.Hash {
+		s.heldMembers = full
+	}
+	form := "full"
+	switch {
+	case sent.Same:
+		form = "same"
+	case sent.Base != "":
+		form = "changes"
+	default:
+		s.fullAt = now
+	}
+	linkReportsSent.Add(form, 1)
+}
 
 // linkReportHash names members' content, whatever their order.
 func linkReportHash(members []LinkMember) string {
@@ -254,21 +368,49 @@ func (b *linkReportBook) take(gw string, r LinkReport) (full LinkReport, held st
 			delete(b.byGW, id)
 		}
 	}
+	if r.Base != "" {
+		return b.takeChangesLocked(gw, r, now)
+	}
 	if !r.Same {
 		if r.Hash == "" {
 			delete(b.byGW, gw) // an older gateway: it never sends the hash only
 		} else {
 			b.byGW[gw] = linkHeldReport{hash: r.Hash, members: r.Members, at: now}
 		}
+		livenessReportsTaken.Add("full", 1)
 		return LinkReport{Members: r.Members}, r.Hash, true
 	}
 	h, found := b.byGW[gw]
 	if !found || h.hash != r.Hash {
+		livenessReportsTaken.Add("refused", 1)
 		return LinkReport{}, h.hash, false
 	}
 	h.at = now
 	b.byGW[gw] = h
+	livenessReportsTaken.Add("same", 1)
 	return LinkReport{Members: slices.Clone(h.members)}, h.hash, true
+}
+
+// takeChangesLocked takes a change-only report: r's changes made to the
+// list held under r.Base. It is refused when this node holds another list
+// (it restarted, say), and when the changes do not come out at r.Hash; a
+// list that came out wrong is dropped, so the gateway sends the full list
+// next. Either way the held copy is never left half changed.
+func (b *linkReportBook) takeChangesLocked(gw string, r LinkReport, now time.Time) (LinkReport, string, bool) {
+	h, found := b.byGW[gw]
+	if r.Same || r.Hash == "" || !found || h.hash != r.Base {
+		livenessReportsTaken.Add("refused", 1)
+		return LinkReport{}, h.hash, false
+	}
+	list := applyLinkChanges(h.members, r)
+	if linkReportHash(list) != r.Hash {
+		delete(b.byGW, gw)
+		livenessReportsTaken.Add("refused", 1)
+		return LinkReport{}, "", false
+	}
+	b.byGW[gw] = linkHeldReport{hash: r.Hash, members: list, at: now}
+	livenessReportsTaken.Add("changes", 1)
+	return LinkReport{Members: slices.Clone(list)}, r.Hash, true
 }
 
 func writeLinkJSON(w io.Writer, v any) error {
@@ -294,35 +436,202 @@ func readLinkJSON(r io.Reader, v any) error {
 	return json.Unmarshal(line, v)
 }
 
-// linkWitness is the orchestrator's record of the gateways' reports: when
-// each data-plane node was last named by any linked gateway.
+// linkWitness is the orchestrator's record of the gateways' liveness
+// reports: when each data-plane node was last named, by each linked
+// gateway.
 //
-// A lost link is not a dead fleet (D8). Every worker of a cell is reported
-// by every gateway, so when no gateway has reported for linkReportAlive the
-// cell is unheard, not dead: the witness answers as of the last report it
-// had, and the dead-owner loop leaves owners it cannot see alone
-// (dead_owner.go). Phase 3 replaces this with the full brake.
+// A lost link is not a dead fleet (D8). When no gateway has reported for
+// linkReportAlive the cell is unheard, not dead: the member list answers
+// as of the last report it had. The dead-owner loop asks verdict instead,
+// which says a node is lost only on positive evidence: every gateway that
+// named it lately has reported without it since (liveness.go).
 type linkWitness struct {
 	now func() time.Time
+	// evidence is the evidence window: which gateways' sightings of a node
+	// count, and how long this server must have heard the cell before it
+	// confirms any death. Zero (every server today) is linkEvidenceWindow,
+	// the brake's default window; only tests set it.
+	evidence time.Duration
+	// removed reports a gateway the operator deleted or called gone: it
+	// never reports again, so it is no namer (verdict). nil removes none.
+	// It runs outside the witness's lock.
+	removed func(gatewayID string) bool
 
-	mu    sync.RWMutex
-	nodes map[string]linkWitnessed
-	last  time.Time // when any gateway last reported
+	mu       sync.RWMutex
+	nodes    map[string]linkWitnessed
+	last     time.Time // when any gateway last reported
+	gateways map[string]linkGatewayRun
+	// heardSince starts this server's current run of reports with no gap
+	// longer than linkReportAlive: a restart, or a cut of this server from
+	// every gateway, starts it again.
+	heardSince time.Time
 }
 
 type linkWitnessed struct {
 	m    LinkMember
 	seen time.Time
 	by   string // the gateway whose report named it last
+	// seenBy is when each gateway last named it. A gateway's sighting of
+	// itself is not in it: a gateway that dies cannot report itself gone,
+	// so its own sightings would make its death unconfirmable.
+	seenBy map[string]time.Time
+}
+
+// linkGatewayRun is one gateway's reports: the last, and the first of its
+// current run. A run starts again after a gap longer than
+// linkReportAlive, on a new session from the gateway (newRun), and on a
+// report that names nothing or leaves out the gateway after its run named
+// it: each may be a gateway whose gossip is filling in again.
+type linkGatewayRun struct {
+	since, last time.Time
+	// self: a report of this run named the gateway itself.
+	self bool
+}
+
+// linkConfirmAfter is how long a gateway must have reported without a gap
+// before a node missing from its reports counts as lost. A gateway that
+// just linked (it restarted, or a cut ended) may send a list its gossip
+// has not filled in yet, and the dead-owner grace may have run out while
+// the cell could not hear: without the wait, one short list would move
+// sandboxes of live workers.
+const linkConfirmAfter = 30 * time.Second
+
+// witnessVerdict is what the gateways' reports say of one node.
+type witnessVerdict int
+
+const (
+	// witnessAlive: a gateway named it in the last linkReportAlive.
+	witnessAlive witnessVerdict = iota
+	// witnessLost: positive evidence of death. Every gateway that named it
+	// in its last evidence window has reported since without it, after
+	// reporting for linkConfirmAfter, and this server has heard the cell
+	// for a whole evidence window. The data plane lost it.
+	witnessLost
+	// witnessUnheard: anything else. A gateway that named it went quiet,
+	// or no gateway this server heard ever named it, or this server forgot
+	// it, or it has not heard the cell for a whole window yet.
+	witnessUnheard
+)
+
+// linkEvidenceWindow is the evidence window when none is set: the brake's
+// default window.
+const linkEvidenceWindow = 5 * time.Minute
+
+func (w *linkWitness) evidenceWindow() time.Duration {
+	if w.evidence > 0 {
+		return w.evidence
+	}
+	return linkEvidenceWindow
+}
+
+// verdict is what the gateways' reports say of nodeID. The default is
+// unheard (D8: never run a sandbox twice): lost needs positive evidence.
+//
+// The gateways that count are those that named the node in the evidence
+// window before its last sighting. That set is fixed once no gateway
+// names it, so time passing never turns a silent gateway's sighting into
+// "lost": one site cut off while a second site's gateway, settled, stops
+// naming it (an AZ partition) stays unheard for good, until the silent
+// gateway reports again or an operator acts.
+//
+// Memory never confirms either. A node this server never heard named, or
+// forgot (linkForgetAfter), is unheard, and so is every node while this
+// server has heard the cell for less than one evidence window: a server
+// that restarted after a gateway went quiet never saw that gateway's
+// sightings.
+//
+// A gateway the operator deleted or called gone (removed) is no namer: it
+// never reports again, and the operator's word is the evidence for it. A
+// node only it named is unheard (no namer is left).
+//
+// A namer's last report is not checked to come after its sighting: a
+// namer that reported in the last linkReportAlive and whose last report
+// named the node makes that sighting that recent, so the node is alive.
+func (w *linkWitness) verdict(nodeID string) witnessVerdict {
+	now := w.now()
+	w.mu.RLock()
+	n, ok := w.nodes[nodeID]
+	if !ok {
+		w.mu.RUnlock()
+		return witnessUnheard
+	}
+	if now.Sub(n.seen) <= linkReportAlive {
+		w.mu.RUnlock()
+		return witnessAlive
+	}
+	window := w.evidenceWindow()
+	if w.heardSince.IsZero() || now.Sub(w.heardSince) < window {
+		w.mu.RUnlock()
+		return witnessUnheard
+	}
+	from := n.seen.Add(-window)
+	named := 0
+	var quiet []string // namers that did not report, settled, since
+	for gw, at := range n.seenBy {
+		if at.Before(from) {
+			continue
+		}
+		g, ok := w.gateways[gw]
+		if !ok || now.Sub(g.last) > linkReportAlive || g.last.Sub(g.since) < linkConfirmAfter {
+			quiet = append(quiet, gw)
+			continue
+		}
+		named++
+	}
+	w.mu.RUnlock()
+	for _, gw := range quiet {
+		if w.removed == nil || !w.removed(gw) {
+			return witnessUnheard
+		}
+	}
+	if named == 0 {
+		return witnessUnheard
+	}
+	return witnessLost
+}
+
+// newRun starts gw's run again: a new session from it. A gateway that
+// restarted, or whose session dropped, may send lists its gossip has not
+// filled in yet, so its reports count as evidence of a death only once it
+// has reported for linkConfirmAfter again, however short the gap was.
+func (w *linkWitness) newRun(gw string) {
+	now := w.now()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	run := w.gateways[gw]
+	run.since, run.self = now, false
+	w.gateways[gw] = run
+}
+
+// holds reports whether a gateway named nodeID within linkForgetAfter.
+func (w *linkWitness) holds(nodeID string) bool {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	_, ok := w.nodes[nodeID]
+	return ok
+}
+
+// reporting is how many gateways reported in the last linkReportAlive.
+func (w *linkWitness) reporting() int {
+	now := w.now()
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	n := 0
+	for _, g := range w.gateways {
+		if now.Sub(g.last) <= linkReportAlive {
+			n++
+		}
+	}
+	return n
 }
 
 // linkForgetAfter drops a node no gateway has named for this long while
 // the cell is heard. Until then it stays in the member list as not alive,
-// as a node that left gossip does.
+// as a node that left gossip does. Once dropped it is unheard, never lost.
 const linkForgetAfter = time.Hour
 
 func newLinkWitness() *linkWitness {
-	return &linkWitness{now: time.Now, nodes: map[string]linkWitnessed{}}
+	return &linkWitness{now: time.Now, nodes: map[string]linkWitnessed{}, gateways: map[string]linkGatewayRun{}}
 }
 
 // asOfLocked is the time liveness is judged at: now while the cell is
@@ -345,6 +654,7 @@ func (w *linkWitness) record(gw string, r LinkReport) []LinkMember {
 	defer w.mu.Unlock()
 	asOf := w.asOfLocked(now)
 	var changed []LinkMember
+	self := false
 	for _, m := range r.Members {
 		m.NodeID = strings.TrimSpace(m.NodeID)
 		if m.NodeID == "" || !CanServeDataPlaneOnly(m.Role) {
@@ -355,24 +665,55 @@ func (w *linkWitness) record(gw string, r LinkReport) []LinkMember {
 		if !ok || prev.m != m || asOf.Sub(prev.seen) > linkReportAlive {
 			changed = append(changed, m)
 		}
-		w.nodes[m.NodeID] = linkWitnessed{m: m, seen: now, by: gw}
+		seenBy := prev.seenBy
+		if seenBy == nil {
+			seenBy = map[string]time.Time{}
+		}
+		if m.NodeID == gw {
+			// Alive now (it reports), but no namer of itself (seenBy).
+			self = true
+		} else {
+			seenBy[gw] = now
+		}
+		w.nodes[m.NodeID] = linkWitnessed{m: m, seen: now, by: gw, seenBy: seenBy}
+	}
+	if w.last.IsZero() || now.Sub(w.last) > linkReportAlive {
+		w.heardSince = now
 	}
 	w.last = now
+	run := w.gateways[gw]
+	if now.Sub(run.last) > linkReportAlive || len(r.Members) == 0 || (run.self && !self) {
+		run.since = now
+	}
+	run.last, run.self = now, self
+	w.gateways[gw] = run
+	window := w.evidenceWindow()
 	for id, n := range w.nodes {
 		if now.Sub(n.seen) > linkForgetAfter {
 			delete(w.nodes, id)
+			continue
+		}
+		// A sighting before the node's evidence window never counts
+		// again (n.seen only moves forward), so it can go.
+		for g, at := range n.seenBy {
+			if at.Before(n.seen.Add(-window)) {
+				delete(n.seenBy, g)
+			}
+		}
+	}
+	for g, run := range w.gateways {
+		if now.Sub(run.last) > linkForgetAfter {
+			delete(w.gateways, g)
 		}
 	}
 	return changed
 }
 
 // heard reports whether a gateway reported in the last linkReportAlive.
-// Any report makes the cell heard, even one that names no worker: the
-// witness has one clock for the whole cell, not one per worker. So a
-// gateway that reports while it cannot see some workers (its own gossip
-// split from them) lifts the D8 pause for them too, and the dead-owner
-// loop may mark them. Phase 3's per-node brake closes this known gap;
-// TestLinkAnyReportMakesTheCellHeard pins it until then.
+// Any report makes the cell heard, even one that names no worker: it is
+// one clock for the whole cell, which the member list uses. The dead-owner
+// loop does not judge a node by it: verdict asks whether a gateway that saw
+// that node lost it (TestLinkAnyReportMakesTheCellHeard).
 func (w *linkWitness) heard() bool {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
@@ -446,6 +787,7 @@ func linkSyncHandler(onReport func(gw string, r LinkReport), info func() LinkInf
 			}
 			answer := info()
 			answer.ReportHash = held
+			answer.Changes = true
 			_ = writeLinkJSON(c, answer)
 		}, nil
 	}

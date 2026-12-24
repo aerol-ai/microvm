@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/aerol-ai/microvm/pkg/firecracker"
@@ -116,21 +117,32 @@ func templateNeedsRecreate(tpl *models.Template) bool {
 // the list could hold the old snapshot and the pending set no longer the
 // template, and the count would warn about a template its re-save settled.
 //
-// A template stays out for at most one save's time limit
-// (templateSaveTimeout) from when it was queued. A re-save waits for the
-// ones queued before it and for the template's snapshot lock, so it can
-// take longer; past the limit the template is counted, and its warning
-// says its re-save is still pending. That fails toward a false alarm,
-// which the count when the re-saves end takes off the gauge, never toward
-// a template left out for as long as a re-save hangs.
+// A template stays out only while the re-saves move. When the save running
+// now has had one save's time limit (templateSaveTimeout) the queue is
+// stuck (templateResaveWait.stuck), and every pending template is counted,
+// with a warning that says which re-save it waits for. That fails toward a
+// false alarm, which the count when the re-saves end takes off the gauge,
+// never toward a template left out for as long as a re-save hangs. A long
+// queue that keeps moving is never stuck, however long it is.
 //
 // It reads one small file per template whose snapshot does not settle the
-// question, so it runs at start, when the re-saves end and when an
-// operator lists templates, never on a create or a warm-pool refill.
+// question, so it runs at start, when the re-saves end, when a re-save is
+// stuck and when an operator lists templates, never on a create or a
+// warm-pool refill.
 func (s *Service) countTemplatesNeedingRecreate(ctx context.Context) ([]*models.Template, error) {
+	return s.countTemplatesNeedingRecreateThen(ctx, nil)
+}
+
+// countTemplatesNeedingRecreateThen is countTemplatesNeedingRecreate that
+// calls started, when not nil, once it holds the count lock and before it
+// reads anything.
+func (s *Service) countTemplatesNeedingRecreateThen(ctx context.Context, started func()) ([]*models.Template, error) {
 	s.templateRecreateCountMu.Lock()
 	defer s.templateRecreateCountMu.Unlock()
-	pending := s.templateResavesPending()
+	if started != nil {
+		started()
+	}
+	wait := s.templateResavesPending()
 	if s.testAfterRecreateCountPending != nil {
 		s.testAfterRecreateCountPending()
 	}
@@ -139,10 +151,11 @@ func (s *Service) countTemplatesNeedingRecreate(ctx context.Context) ([]*models.
 		return nil, err
 	}
 	var count int64
-	now, limit := time.Now(), s.templateSaveTimeout()
+	now := time.Now()
+	stuck := wait.stuck(now, s.templateSaveTimeout())
 	for _, tpl := range templates {
-		since, isPending := pending[tpl.ID]
-		overdue := isPending && now.Sub(since) >= limit
+		_, isPending := wait.pending[tpl.ID]
+		overdue := isPending && stuck
 		if (isPending && !overdue) || !templateNeedsRecreate(tpl) {
 			continue
 		}
@@ -154,8 +167,8 @@ func (s *Service) countTemplatesNeedingRecreate(ctx context.Context) ([]*models.
 			"why", "an older release built its disk without /etc/resolv.conf, so name lookups can fail with \"bad address\" (musl) or \"Temporary failure in name resolution\" (glibc)",
 			"fix", "create a new template from the same image under a new name, move new sandboxes to it, then delete this one; sandboxd never rebuilds a template by itself"}
 		if overdue {
-			attrs = append(attrs, "resave_pending_for", now.Sub(since).Round(time.Second).String(),
-				"note", "a re-save of its snapshot is still pending, longer than one save may take; it is counted now, and the count when the re-saves end drops it from the gauge if the new snapshot settles it")
+			attrs = append(attrs, "stuck_resave", wait.saving, "stuck_resave_running_for", now.Sub(wait.savingSince).Round(time.Second).String(),
+				"note", "a re-save of its snapshot is pending behind a re-save that has run longer than one save may take; it is counted now, and the count when the re-saves end drops it from the gauge if the new snapshot settles it")
 		}
 		s.logger.Warn("template must be created again: its sandboxes may have no DNS", attrs...)
 	}
@@ -163,11 +176,62 @@ func (s *Service) countTemplatesNeedingRecreate(ctx context.Context) ([]*models.
 	return templates, nil
 }
 
+// templateRecreateList is one count that GET /v1/templates calls share.
+// templates and err are set before done closes.
+type templateRecreateList struct {
+	done      chan struct{}
+	templates []*models.Template
+	err       error
+}
+
 // ListTemplatesCountingRecreate is GET /v1/templates' local list: this
 // node's templates, counted as countTemplatesNeedingRecreate counts them.
 // The warm pool's refill lists with ListTemplates, which does not count.
+//
+// Calls share counts. A call joins the count that has not started yet, or
+// starts one. A count stops taking calls as it starts, once it holds the
+// count lock and before it reads anything, so every call it answers came
+// before its reads: no call gets a list older than itself. Calls at once
+// then cost at most two counts, the one running and the one waiting.
+// Before, each call ran its own count behind the count lock, and 16 calls
+// at once on 10 000 templates took 3.3 s for the last one.
+//
+// The count runs apart from its callers' contexts: a caller that leaves
+// stops waiting, and the count still ends and sets the gauge for the rest.
+// Each caller gets its own slice; the templates in it are shared, and the
+// v1 handler only reads them.
 func (s *Service) ListTemplatesCountingRecreate(ctx context.Context) ([]*models.Template, error) {
-	return s.countTemplatesNeedingRecreate(ctx)
+	s.templateRecreateListMu.Lock()
+	list := s.templateRecreateListNext
+	if list == nil {
+		list = &templateRecreateList{done: make(chan struct{})}
+		s.templateRecreateListNext = list
+		go s.runTemplateRecreateList(context.WithoutCancel(ctx), list)
+	}
+	s.templateRecreateListMu.Unlock()
+	if s.testOnRecreateListJoin != nil {
+		s.testOnRecreateListJoin()
+	}
+	select {
+	case <-list.done:
+		if list.err != nil {
+			return nil, list.err
+		}
+		return slices.Clone(list.templates), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *Service) runTemplateRecreateList(ctx context.Context, list *templateRecreateList) {
+	defer close(list.done)
+	list.templates, list.err = s.countTemplatesNeedingRecreateThen(ctx, func() {
+		s.templateRecreateListMu.Lock()
+		if s.templateRecreateListNext == list {
+			s.templateRecreateListNext = nil
+		}
+		s.templateRecreateListMu.Unlock()
+	})
 }
 
 // FlagTemplatesNeedingRecreateAtStart counts the templates needing

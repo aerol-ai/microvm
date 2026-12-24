@@ -304,6 +304,15 @@ func TestMarkNodeGoneOnLeader(t *testing.T) {
 	if err != nil || !res.Early || res.NodeID != "w" {
 		t.Fatalf("MarkNodeGone = %+v %v", res, err)
 	}
+	// A node that reports a longer lease than this server's setting (its
+	// own SB_DEAD_OWNER_GRACE is longer) keeps running its sandboxes that
+	// long, so the early failover waits for its lease, not this server's.
+	first := res.NotBefore
+	c.capacityLeases.set("w", capacity.Snapshot{HostCPUCores: 1, OwnershipLeaseFile: true, OwnershipLeaseMS: (10 * time.Minute).Milliseconds()}, time.Now())
+	res, err = c.MarkNodeGone("w")
+	if err != nil || !res.Early || res.NotBefore.Sub(first) < 9*time.Minute || c.goneFailoverDue("w", first.Add(time.Second)) {
+		t.Fatalf("a node with a 10m lease: %+v (with this server's lease %v) %v", res, first, err)
+	}
 	// A rejoin clears it: the machine was not gone.
 	c.cancelDeadOwnerWatch("w")
 	if c.gone.isGone("w") {

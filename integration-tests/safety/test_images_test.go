@@ -26,12 +26,14 @@
 //     image:, a flow map or a JSON object, its key quoted or not;
 //   - YAML blocks, in .yaml and .yml files, .sh heredocs, .tftpl files and
 //     Go raw strings: the items and map values of images:, an item's
-//     repository, newName or image, and the repository or name under
-//     image:, also as a block scalar (image: >-);
+//     repository, newName or image, and the repository under image:, or
+//     its name when it has no repository; also as a block scalar (image:
+//     >-), after an anchor (image: &img x), or as a helm template's
+//     default (image: {{ .Values.image | default "x" }});
 //   - a program's default for an environment variable named for an image,
 //     or right after an image key: os.environ.get("CI_IMAGE", "x"),
-//     process.env.CI_IMAGE || "x" (?? too), cmp.Or(os.Getenv("CI_IMAGE"),
-//     "x");
+//     os.environ.get("CI_IMAGE") or "x", process.env.CI_IMAGE || "x" (??
+//     too), cmp.Or(os.Getenv("CI_IMAGE"), "x");
 //   - each string of a Go list named for images, on the list's line;
 //   - in a Dockerfile or Containerfile: FROM, COPY --from= and RUN
 //     --mount=...,from=, unless they name a stage;
@@ -41,7 +43,14 @@
 //     $CONTAINER_CLI), ctr and crictl pull, crane, kind load docker-image
 //     and kubectl set image: in a script line, or as an exec call's list of
 //     strings on one line (exec.Command("docker", "pull", "x"),
-//     subprocess.run(["docker", ...]), execFileSync("docker", [...])).
+//     subprocess.run(["docker", ...]), execFileSync("docker", [...]));
+//   - the same commands where a script runs them from inside a word:
+//     $(docker pull x) and `docker pull x` (also as cid=$(...)), sh -c
+//     "docker pull x", and SSM's commands="docker pull x"; and in a
+//     program's string on a line that runs it through a shell
+//     (subprocess.run("docker pull x", shell=True), os.system(...),
+//     execSync("docker pull x"), spawn(..., {shell: true})). A message
+//     that only names a command (echo "docker pull failed") is not read.
 //
 // Anywhere else it catches a Docker Hub host, a quoted ref with a path and
 // a tag (alpine/git:latest), and a listed official image or organisation
@@ -65,7 +74,18 @@
 //     look like an image (podman run --hooks-dir /etc/hooks busybox reads
 //     /etc/hooks as the image; a value that does look like one is a false
 //     alarm instead);
-//   - as a Dockerfile ARG's default: ARG BASE=busybox, then FROM $BASE.
+//   - as a build argument: a Dockerfile ARG's default (ARG BASE=busybox,
+//     then FROM $BASE), or docker build --build-arg BASE=busybox;
+//   - fed to a command by another one: echo busybox | xargs docker pull;
+//   - in a string a program runs through a shell, when the line that runs
+//     it is not the line that holds it (cmd = "docker pull busybox", then
+//     subprocess.run(cmd, shell=True)), or in a Python f-string
+//     (f"docker pull busybox");
+//   - in SSM commands written as JSON (--parameters '{"commands": [...]}');
+//   - as a GitHub Actions container: or an Ansible docker_image: name:
+//     (no live-run folder has either).
+//
+// docker tag pulls nothing, so the guard does not read it.
 //
 // Runs in the normal `go test ./...` / `make test` flow (no build tag).
 package safety
@@ -145,11 +165,13 @@ var (
 	// AEROL_TEST_IMAGE, IMAGE_REF. Group 1 is "s" for images.
 	imageVarName = regexp.MustCompile(`(?i)image(s?)` + imageKeyTail + `$`)
 	// envDefault is a program's default for an environment variable:
-	// os.environ.get("CI_IMAGE", "x") or os.getenv(...) in Python,
-	// process.env.CI_IMAGE || "x" (?? too, or process.env["CI_IMAGE"]) in
-	// JavaScript. Groups 1, 3 or 4 are the variable, 2 or 5 the default.
+	// os.environ.get("CI_IMAGE", "x"), os.getenv(...) and
+	// os.environ.get("CI_IMAGE") or "x" in Python, process.env.CI_IMAGE ||
+	// "x" (?? too, or process.env["CI_IMAGE"]) in JavaScript. Groups 1, 3, 4
+	// or 6 are the variable, 2, 5 or 7 the default.
 	envDefault = regexp.MustCompile(`(?:os\.environ\.get|os\.getenv)\([ \t]*["']([A-Za-z0-9_]+)["'][ \t]*,[ \t]*["']([^"']*)["']|` +
-		`process\.env(?:\.([A-Za-z0-9_]+)|\[[ \t]*["']([A-Za-z0-9_]+)["'][ \t]*\])[ \t]*(?:\|\||\?\?)[ \t]*["'` + "`" + `]([^"'` + "`" + `]*)["'` + "`" + `]`)
+		`process\.env(?:\.([A-Za-z0-9_]+)|\[[ \t]*["']([A-Za-z0-9_]+)["'][ \t]*\])[ \t]*(?:\|\||\?\?)[ \t]*["'` + "`" + `]([^"'` + "`" + `]*)["'` + "`" + `]|` +
+		`(?:os\.environ\.get|os\.getenv)\([ \t]*["']([A-Za-z0-9_]+)["'][ \t]*\)[ \t]+or[ \t]+["']([^"']*)["']`)
 	// goEnvDefaultEnd is Go source that ends in a default for an
 	// environment variable: cmp.Or(os.Getenv("CI_IMAGE"), . Group 1 is the
 	// variable.
@@ -202,6 +224,28 @@ var (
 // notImage are the values an image key can hold that name no image.
 var notImage = map[string]bool{"true": true, "false": true, "null": true, "nil": true, "none": true, "yes": true, "no": true}
 
+var (
+	// fileName is a value that ends in a file's extension: a key named for
+	// images can hold a file's name (ImagesName = "release-images.json").
+	fileName = regexp.MustCompile(`(?i)\.(?:json|ya?ml|txt|tar|tgz|gz|zip|sh|py|go|md|toml|lock|sum|csv|log)$`)
+	// helmDefault is a helm template's default: | default "busybox".
+	helmDefault = regexp.MustCompile(`\|[ \t]*default[ \t]+["']([^"']+)["']`)
+	// yamlAnchor is a YAML anchor or tag before a value: &img, !!str.
+	yamlAnchor = regexp.MustCompile(`^[&!][^ \t]*[ \t]+`)
+)
+
+// stripYAMLAnchor takes a YAML anchor or tag off the front of a value
+// (image: &img busybox): the value is what follows it.
+func stripYAMLAnchor(v string) string {
+	for {
+		m := yamlAnchor.FindString(v)
+		if m == "" {
+			return v
+		}
+		v = v[len(m):]
+	}
+}
+
 // isDockerHub reports whether ref, as written, is pulled from Docker Hub:
 // a name with no registry in front (alpine:3.20, moby/buildkit:v0.22.0)
 // or a Docker Hub host. A variable ($IMAGE, ${X}) is not judged.
@@ -228,7 +272,9 @@ func hubImage(v string) bool {
 		v = m[1]
 	}
 	v = strings.TrimPrefix(v, "docker://")
-	if notImage[strings.ToLower(v)] || strings.Trim(v, "0123456789") == "" {
+	// A digest alone (an operator test's fake "sha256:a") is not an image.
+	if notImage[strings.ToLower(v)] || strings.Trim(v, "0123456789") == "" || fileName.MatchString(v) ||
+		strings.HasPrefix(strings.ToLower(v), "sha256:") {
 		return false
 	}
 	return refShape.MatchString(v) && isDockerHub(v)
@@ -247,7 +293,16 @@ func hubListItem(v string) bool {
 // (a b)) each item. In code (code is true), a bare word is an expression,
 // not a name. list says the values are a list's items.
 func keyedValues(rest string, plural, code bool) (values []string, list bool) {
+	rest = stripYAMLAnchor(rest)
 	if rest == "" {
+		return nil, false
+	}
+	// A helm template: its default is the image when the value is unset
+	// (image: {{ .Values.image | default "busybox" }}).
+	if t := strings.TrimLeft(rest, `"'`); strings.HasPrefix(t, "{{") {
+		if m := helmDefault.FindStringSubmatch(t); m != nil {
+			return []string{m[1]}, false
+		}
 		return nil, false
 	}
 	body, list := "", plural
@@ -340,7 +395,12 @@ func shellWords(text string) []string {
 			if end < 0 {
 				end = len(text) - i - 1
 			}
-			cur.WriteString(text[i+1 : i+1+end])
+			if c == '`' {
+				// `cmd` is $(cmd), the old way to write it.
+				cur.WriteString("$(" + text[i+1:i+1+end] + ")")
+			} else {
+				cur.WriteString(text[i+1 : i+1+end])
+			}
 			i += end + 1
 			started = true
 		case c == '$' && i+1 < len(text) && (text[i+1] == '(' || text[i+1] == '{'):
@@ -398,9 +458,76 @@ func positionals(args []string, valueFlags map[string]bool, n int) []string {
 // name images: docker, nerdctl and podman run|create|pull (also as image
 // pull and container run|create), ctr and crictl pull, ctr run, crane,
 // kind load docker-image, and kubectl set image. A variable named for the
-// engine ("$DOCKER", $ENGINE) counts as the engine.
+// engine ("$DOCKER", $ENGINE) counts as the engine. So do the commands a
+// word runs (innerShell): cid=$(docker run -d busybox), `docker create
+// busybox`, sh -c "docker pull busybox" and SSM's commands="docker pull
+// busybox".
 func commandImages(text string) []string {
-	return wordImages(shellWords(text))
+	return shellImages(shellWords(text), 0)
+}
+
+// shellImages is wordImages, plus the images of the commands the words
+// run, three levels deep at most.
+func shellImages(words []string, depth int) []string {
+	refs := wordImages(words)
+	if depth >= 3 {
+		return refs
+	}
+	for i, w := range words {
+		if inner, ok := innerShell(w, i > 0 && shellCFlag.MatchString(words[i-1])); ok {
+			refs = append(refs, shellImages(shellWords(inner), depth+1)...)
+		}
+	}
+	return refs
+}
+
+var (
+	// shellName is a shell variable's or a parameter's name.
+	shellName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	// shellCFlag is a shell's flag that takes a command: sh -c, bash -lc.
+	shellCFlag = regexp.MustCompile(`^-[a-z]*c$`)
+	// codeShell is a program's line that runs a string through a shell:
+	// subprocess.run("docker pull x", shell=True), execSync("docker pull
+	// x"), os.system(...), spawn(..., {shell: true}).
+	codeShell = regexp.MustCompile(`shell[ \t]*=[ \t]*True|shell:[ \t]*true|(?:^|[^A-Za-z0-9_.])(?:execSync|exec|execaCommand|execaCommandSync)\(|os\.(?:system|popen)\(|subprocess\.(?:getoutput|getstatusoutput)\(`)
+	// ssmCommandsSep turns SSM's commands=["a", "b"] into "a ; b".
+	ssmCommandsSep = strings.NewReplacer(`"`, " ", `[`, " ", `]`, " ", ",", " ; ")
+)
+
+// innerShell is the shell text a word runs, if it runs one: a command
+// substitution ($(...), and `...`, which shellWords writes the same way),
+// also as a variable's value (cid=$(docker run ...)); the word after a
+// shell's -c; and SSM's commands= parameter. A quoted message (echo
+// "docker pull failed") runs nothing, so it is not read.
+func innerShell(w string, afterC bool) (string, bool) {
+	if afterC {
+		return w, true
+	}
+	if k, v, ok := strings.Cut(w, "="); ok && shellName.MatchString(k) {
+		if k == "commands" {
+			return ssmCommandsSep.Replace(v), true
+		}
+		w = v
+	}
+	if strings.HasPrefix(w, "$(") && strings.HasSuffix(w, ")") {
+		return w[2 : len(w)-1], true
+	}
+	return "", false
+}
+
+// codeShellImages lists the images of the commands in the strings of a
+// program's line that runs them through a shell (codeShell).
+func codeShellImages(line string) []string {
+	if !codeShell.MatchString(line) {
+		return nil
+	}
+	var refs []string
+	for _, w := range shellWords(line) {
+		if w = strings.TrimRight(w, ","); strings.ContainsAny(w, " \t") {
+			refs = append(refs, shellImages(shellWords(w), 1)...)
+		}
+	}
+	return refs
 }
 
 // execArgs turns the argument lists of a program's exec calls on one line
@@ -520,14 +647,16 @@ func wordImages(words []string) []string {
 // Under images, an item or a map value counts as hubListItem judges it (a
 // kit's own build names pass), and the image keys of an item (repository,
 // newName, image) are denied by default; kustomize's name (the image it
-// replaces), tags and digests are not images. Under image, repository and
-// name are denied by default.
+// replaces), tags and digests are not images. Under image, repository is
+// denied by default, and name too when the block has no repository: then
+// it is GitLab CI's image: name:. Next to a repository, name is something
+// else (helm values: image: {repository: x, name: sandbox}).
 func yamlBlockRefs(lines []string) map[int][]string {
 	refs := map[int][]string{}
 	indent := func(s string) int { return len(s) - len(strings.TrimLeft(s, " \t")) }
 	clean := func(v string) string {
 		v, _, _ = strings.Cut(v, " #")
-		return strings.Trim(strings.TrimSpace(v), `"'`)
+		return strings.Trim(stripYAMLAnchor(strings.TrimSpace(v)), `"'`)
 	}
 	for i, line := range lines {
 		m := yamlBlockKey.FindStringSubmatch(line)
@@ -542,15 +671,28 @@ func yamlBlockRefs(lines []string) map[int][]string {
 		// items: the block is a list, so a key: value line belongs to an
 		// item; with none, it is a map of names to images.
 		at, scalar, items := len(m[1]), m[3] != "", false
-		for j := i + 1; j < len(lines); j++ {
-			t := strings.TrimSpace(lines[j])
+		// The block's lines: they end at a line left of the key, or level
+		// with it unless it is one of the key's own list items.
+		end := i + 1
+		for ; end < len(lines); end++ {
+			t := strings.TrimSpace(lines[end])
 			if t == "" || strings.HasPrefix(t, "#") {
 				continue
 			}
-			// The block ends at a line left of the key, or level with it
-			// unless it is one of the key's own list items.
-			if in := indent(lines[j]); in < at || (in == at && !(list && strings.HasPrefix(t, "- "))) {
+			if in := indent(lines[end]); in < at || (in == at && !(list && strings.HasPrefix(t, "- "))) {
 				break
+			}
+		}
+		hasRepository := false
+		for _, l := range lines[i+1 : end] {
+			if c := yamlChild.FindStringSubmatch(strings.TrimSpace(l)); c != nil && strings.EqualFold(c[1], "repository") {
+				hasRepository = true
+			}
+		}
+		for j := i + 1; j < end; j++ {
+			t := strings.TrimSpace(lines[j])
+			if t == "" || strings.HasPrefix(t, "#") {
+				continue
 			}
 			if scalar {
 				// A block scalar: its text is the value.
@@ -569,7 +711,7 @@ func yamlBlockRefs(lines []string) map[int][]string {
 			}
 			v = clean(v)
 			switch {
-			case k == "repository" || (block && k == "name") || (list && (k == "newname" || k == "image")):
+			case k == "repository" || (block && k == "name" && !hasRepository) || (list && (k == "newname" || k == "image")):
 				if hubImage(v) {
 					refs[j+1] = append(refs[j+1], v)
 				}
@@ -690,12 +832,12 @@ func dockerHubRefs(text string, code bool) []string {
 	// key ({"image": process.env.X || "busybox"}).
 	for _, m := range envDefault.FindAllStringSubmatchIndex(text, -1) {
 		name, def := "", ""
-		for _, g := range []int{1, 3, 4} {
+		for _, g := range []int{1, 3, 4, 6} {
 			if m[2*g] >= 0 {
 				name = text[m[2*g]:m[2*g+1]]
 			}
 		}
-		for _, g := range []int{2, 5} {
+		for _, g := range []int{2, 5, 7} {
 			if m[2*g] >= 0 {
 				def = text[m[2*g]:m[2*g+1]]
 			}
@@ -713,11 +855,16 @@ func dockerHubRefs(text string, code bool) []string {
 			values = append(values, def)
 		}
 	}
-	values = append(values, commandImages(text)...)
 	if code {
+		// In a program, `...` is a JavaScript string, not a command, and a
+		// string runs only through a shell.
+		values = append(values, wordImages(shellWords(text))...)
+		values = append(values, codeShellImages(text)...)
 		for _, words := range execArgs(text) {
 			values = append(values, wordImages(words)...)
 		}
+	} else {
+		values = append(values, commandImages(text)...)
 	}
 	for _, v := range values {
 		if hubImage(v) && !hubHostRef.MatchString(v) {
@@ -1125,6 +1272,17 @@ func TestDockerHubGuardCatchesEveryForm(t *testing.T) {
 		`python:latest`,
 		`image="${3:-alpine:3.20}"`,
 		`go_image="${AEROL_K8S_GO_IMAGE:-golang:1.26}"`,
+		// The commands a word runs, a YAML anchor and a helm default.
+		`cid=$(docker run -d busybox sleep 1)`,
+		`id=$(docker pull -q busybox)`,
+		"cid=`docker create busybox`",
+		`if [ -n "$(docker image pull busybox 2>&1)" ]; then :; fi`,
+		`sh -c "docker pull busybox"`,
+		`kubectl exec pod -- bash -lc "docker run --rm busybox true"`,
+		`aws ssm send-command --parameters commands="docker pull busybox"`,
+		`aws ssm send-command --parameters 'commands=["set -e", "docker pull busybox"]'`,
+		`image: &img busybox`,
+		`image: {{ .Values.image | default "busybox" }}`,
 	} {
 		t.Run("caught "+line, func(t *testing.T) {
 			sh, goStr := check(t, line)
@@ -1159,6 +1317,13 @@ func TestDockerHubGuardCatchesEveryForm(t *testing.T) {
 		`DNS:node:aerolvm-itest-1-node1`,
 		`ALPINE="${ALPINE:-3.20}"`,
 		`wasm_ref="python"`,
+		// A message about a command runs nothing; a file's name and a
+		// digest alone are not images.
+		`echo "docker pull failed for $IMAGE"`,
+		`msg="docker run failed"`,
+		`log "see docker run --help"`,
+		`ImagesName = "release-images.json"`,
+		`images=(sha256:a sha256:b)`,
 		`# a comment about alpine:3.20 on Docker Hub`,
 		// Image positions that hold no Docker Hub name.
 		`image: $python_image`,
@@ -1267,6 +1432,19 @@ func TestDockerHubGuardCatchesEveryForm(t *testing.T) {
 		{"kit.mjs", "spawn(\"docker\", [\"run\", \"--rm\", image, \"true\"]);\n", 0},
 		{"kit.mjs", "const opts = { image: process.env[\"CI_IMAGE\"] ?? \"busybox\" };\n", 1},
 		{"kit.ts", "execFileSync('podman', ['run', '--rm', 'someorg/tool:1'])\n", 1},
+		// A string a shell runs, and Python's "or" default.
+		{"kit.py", "subprocess.run(\"docker pull busybox\", shell=True, check=True)\n", 1},
+		{"kit.py", "subprocess.run(\"docker pull \" + image, shell=True)\n", 0},
+		{"kit.py", "os.system(\"docker run --rm busybox true\")\n", 1},
+		{"kit.py", "print(\"docker pull failed for busybox\")\n", 0},
+		{"kit.py", "img = os.environ.get(\"CI_IMAGE\") or \"busybox\"\n", 1},
+		{"kit.py", "port = os.environ.get(\"PORT\") or \"8080\"\n", 0},
+		{"kit.py", "tag = os.getenv(\"CI_TAG\") or \"busybox\"\n", 0},
+		{"kit.mjs", "execSync(\"docker pull busybox\");\n", 1},
+		{"kit.mjs", "execSync(`docker run --rm busybox true`);\n", 1},
+		{"kit.mjs", "execSync(`docker run --rm ${image} true`);\n", 0},
+		{"kit.mjs", "spawn(\"docker pull busybox\", { shell: true });\n", 1},
+		{"kit.mjs", "console.log(`docker pull failed for ${image}`);\n", 0},
 	} {
 		if got := scan(t, tc.name, tc.src); len(got) != tc.want {
 			t.Errorf("%s %q: %v, want %d refs", tc.name, tc.src, got, tc.want)
@@ -1291,6 +1469,12 @@ func TestDockerHubGuardCatchesEveryForm(t *testing.T) {
 		"images:\n  sandbox: busybox\n  builder: aerolvm-build\n":                          {"kit.yaml:2: busybox"},
 		"image: >-\n  busybox\n":                     {"kit.yaml:2: busybox"},
 		"sandboxImage:\n  repository: \"busybox\"\n": {"kit.yaml:2: busybox"},
+		// Next to a repository, name is not the image; an anchor is not
+		// part of the value.
+		"image:\n  repository: public.ecr.aws/docker/library/busybox\n  name: sandbox\n": nil,
+		"image:\n  name: sandbox\n  repository: busybox\n":                               {"kit.yaml:3: busybox"},
+		"image:\n  repository: &repo busybox\n":                                          {"kit.yaml:2: busybox"},
+		"images:\n  - &a busybox\n":                                                      {"kit.yaml:2: busybox"},
 	} {
 		if got := scan(t, "kit.yaml", src); !slices.Equal(got, want) {
 			t.Errorf("YAML %q: %v, want %v", src, got, want)
@@ -1317,6 +1501,12 @@ func TestDockerHubGuardCatchesEveryForm(t *testing.T) {
 		{"Makefile", "run:\n\tdocker run --rm busybox true\n", []string{"Makefile:2: busybox"}},
 		{"kit.bash", "docker pull busybox\n", []string{"kit.bash:1: busybox"}},
 		{"box.pkr.hcl", "source \"docker\" \"x\" {\n  image = \"busybox\"\n}\n", []string{"box.pkr.hcl:2: busybox"}},
+		{"tpl.yaml", "image: {{ .Values.image | default \"busybox\" }}\npull: {{ .Values.image }}\n", []string{"tpl.yaml:1: busybox"}},
+		// A Go name for images that holds a file's name, and fake digests in
+		// a list named for images (operator/api/v1alpha1/types_test.go).
+		{"case_test.go", "package suite\n\nconst ImagesName = \"release-images.json\"\n", nil},
+		{"case_test.go", "package suite\n\nvar s = Status{ReleaseImages: []ReleaseImages{{Version: \"v1.0.0\", Registry: \"r\", " +
+			"Digests: map[string]string{\"aerolvm\": \"sha256:a\"}}}}\n", nil},
 	} {
 		if got := scan(t, tc.name, tc.src); !slices.Equal(got, tc.want) {
 			t.Errorf("%s %q: %v, want %v", tc.name, tc.src, got, tc.want)

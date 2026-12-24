@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -147,5 +148,57 @@ func TestEnrollmentNodeLeaderReadWithNoLeader(t *testing.T) {
 	solo := &Cluster{nodeID: "solo", fsm: newPlacementFSM()}
 	if got, err := solo.LeaderEnrollmentNode(context.Background(), "pod-9"); err != nil || got != solo.EnrollmentNode("pod-9") {
 		t.Fatalf("no raft: %+v, %v; want its own copy %+v", got, err, solo.EnrollmentNode("pod-9"))
+	}
+}
+
+// Both leader reads put the node ID in the leader's path, escaped: an ID
+// holding ?, #, / or % would otherwise reach the leader as another ID (or
+// as no route, which reads as an older leader). The leader here routes as
+// the server does, with a {id} pattern, and hands back the ID it read.
+// (Round 4 of the #1965 review: nothing pinned the escape.)
+func TestLeaderReadsCarryTheNodeIDExactly(t *testing.T) {
+	follower, leaderID := newEgressInmemFollower(t)
+	var (
+		mu   sync.Mutex
+		seen []string
+	)
+	saw := func(r *http.Request) string {
+		id := r.PathValue("id")
+		mu.Lock()
+		defer mu.Unlock()
+		seen = append(seen, id)
+		return id
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+PublicInternalEnrollmentNodePath+"{id}", func(w http.ResponseWriter, r *http.Request) {
+		saw(r)
+		_, _ = io.WriteString(w, `{"worker_or_gateway":true}`)
+	})
+	mux.HandleFunc("GET "+PublicInternalNodeDetailPath+"{id}", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(LeaderNodeDetailAnswer{Known: true, Detail: NodeDetail{Member: Member{NodeID: saw(r)}}})
+	})
+	hs := httptest.NewServer(mux)
+	t.Cleanup(hs.Close)
+	index := newGossipMemberIndex()
+	index.upsert(Member{NodeID: leaderID, InternalURL: hs.URL, Alive: true})
+	c := &Cluster{nodeID: "eg-raft-follower", patToken: "pat", fsm: newPlacementFSM(), raft: &raftNode{raft: follower}, gossip: &gossipNode{memberIndex: index}}
+	c.setInternalClient(hs.Client())
+	ctx := context.Background()
+	for _, id := range []string{"a?b", "a#b", "a/b", "a%2Fb", "50%", "a b"} {
+		mu.Lock()
+		seen = nil
+		mu.Unlock()
+		if v, err := c.LeaderEnrollmentNode(ctx, id); err != nil || !v.WorkerOrGateway {
+			t.Errorf("%q: LeaderEnrollmentNode = %+v, %v", id, v, err)
+		}
+		if d, err := c.NodeDetail(ctx, id, 0); err != nil || d.NodeID != id {
+			t.Errorf("%q: NodeDetail = %+v, %v", id, d, err)
+		}
+		mu.Lock()
+		got := append([]string(nil), seen...)
+		mu.Unlock()
+		if len(got) != 2 || got[0] != id || got[1] != id {
+			t.Errorf("%q: the leader read the IDs %q", id, got)
+		}
 	}
 }

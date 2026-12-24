@@ -202,6 +202,11 @@ func TestIngressProxyRoutingOwnerCycle(t *testing.T) {
 	if fwd.prunes != 1 {
 		t.Fatalf("host-port prunes = %d, want 1 after a complete re-assert", fwd.prunes)
 	}
+	// The edge audit puts back what the commit installed (#1967): the owner
+	// route alone on an owner.
+	if st := svc.edgeStatic; st == nil || st.ingress || st.spec.RouterAddr != opts.Static.RouterAddr {
+		t.Fatalf("edge audit routes after commit = %+v, want the owner route", st)
+	}
 
 	if _, err := svc.ExposePort(ctx, resp.ID, 8080, "http"); err != nil {
 		t.Fatal(err)
@@ -231,6 +236,9 @@ func TestIngressProxyRoutingOwnerCycle(t *testing.T) {
 	}
 	if _, isCaddy := svc.publicRoutes().(*caddy.Client); !isCaddy {
 		t.Fatal("after rollback route writes must go to Caddy again")
+	}
+	if svc.edgeStatic != nil {
+		t.Fatal("after rollback the edge audit would put the static route back")
 	}
 }
 
@@ -419,6 +427,10 @@ func TestIngressProxyRoutingIngressNode(t *testing.T) {
 		if !strings.Contains(cfg, want) {
 			t.Fatalf("static route %s missing:\n%s", want, cfg)
 		}
+	}
+	// The edge audit (#1967) puts the tls-mux routes back too.
+	if st := svc.edgeStatic; st == nil || !st.ingress {
+		t.Fatalf("edge audit routes after an ingress commit = %+v, want the tls-mux routes too", st)
 	}
 	if strings.Contains(cfg, "sandbox-old-ingress-sni") {
 		t.Fatal("the ingress-sni passthrough survived the commit")

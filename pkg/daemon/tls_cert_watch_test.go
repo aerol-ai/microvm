@@ -14,8 +14,10 @@ import (
 	"expvar"
 	"log/slog"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -70,7 +72,7 @@ func TestWatchTLSCertificate(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		watchTLSCertificate(ctx, cert, testEdgeDomain, reload, nil, slog.New(slog.NewTextHandler(&logs, nil)))
+		watchTLSCertificate(ctx, cert, testEdgeDomain, reload, nil, nil, slog.New(slog.NewTextHandler(&logs, nil)))
 		close(done)
 	}()
 	count := func() int { mu.Lock(); defer mu.Unlock(); return calls }
@@ -167,7 +169,7 @@ func TestWatchTLSCertificateRecordsExpiry(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		watchTLSCertificate(ctx, cert, "", reload, nil, slog.New(slog.NewTextHandler(&logs, nil)))
+		watchTLSCertificate(ctx, cert, "", reload, nil, nil, slog.New(slog.NewTextHandler(&logs, nil)))
 		close(done)
 	}()
 	waitUntil(t, func() bool { return edgeCertNotAfterUnix.Value() == first.Unix() })
@@ -232,7 +234,7 @@ func TestWatchTLSCertificateReportsWhatIsServed(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		watchTLSCertificate(ctx, cert, testEdgeDomain, reload, served, slog.New(slog.NewTextHandler(&logs, nil)))
+		watchTLSCertificate(ctx, cert, testEdgeDomain, reload, served, nil, slog.New(slog.NewTextHandler(&logs, nil)))
 		close(done)
 	}()
 	waitUntil(t, func() bool { return edgeCertNotAfterUnix.Value() == servedLeaf.NotAfter.Unix() })
@@ -322,7 +324,7 @@ func TestWatchTLSCertificateReadsWhileReloadHangs(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		watchTLSCertificate(ctx, cert, testEdgeDomain, reload, served, slog.New(slog.NewTextHandler(&syncBuf{}, nil)))
+		watchTLSCertificate(ctx, cert, testEdgeDomain, reload, served, nil, slog.New(slog.NewTextHandler(&syncBuf{}, nil)))
 		close(done)
 	}()
 	waitUntil(t, func() bool { return reloads.Load() == 2 && edgeTLSOKString() == "1" })
@@ -337,6 +339,56 @@ func TestWatchTLSCertificateReadsWhileReloadHangs(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+// #1967 kind lab: the :443 listener is sandboxd's own, put in by boot's
+// EnsureLayer4Ready, so read before that every boot counted a read failure
+// and warned. The reader waits for servedFrom, and so does the reload loop's
+// look at the edge after a reload
+// (TestEdgeCertReloaderLooksOnceTheListenerIsUp). A ctx that ends first
+// ends the watch with no read.
+func TestWatchTLSCertificateReadsServedFromBoot(t *testing.T) {
+	fastWatch(t)
+	cert := filepath.Join(t.TempDir(), "tls.crt")
+	if err := os.WriteFile(cert, []byte(testCertPEM(t, time.Now().Add(80*24*time.Hour))), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	leaf, _, _ := testCert(t, time.Now().Add(20*24*time.Hour))
+	var reads, reloads atomic.Int32
+	served := func(context.Context) (*x509.Certificate, error) { reads.Add(1); return leaf, nil }
+	reload := func(context.Context) (bool, error) { reloads.Add(1); return true, nil }
+	readsBefore := edgeCertReadFailures.Value()
+	booted := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		watchTLSCertificate(ctx, cert, testEdgeDomain, reload, served, booted, slog.New(slog.NewTextHandler(&syncBuf{}, nil)))
+		close(done)
+	}()
+	waitUntil(t, func() bool { return reloads.Load() == 1 })
+	time.Sleep(50 * time.Millisecond) // five watch intervals
+	if n := reads.Load(); n != 0 {
+		t.Fatalf("%d reads of the served certificate before the listener booted, want 0", n)
+	}
+	if got := edgeTLSOKString(); got != "null" {
+		t.Fatalf("aerolvm_edge_tls_ok = %s before the listener booted, want no value", got)
+	}
+	close(booted)
+	waitUntil(t, func() bool { return reads.Load() >= 1 && edgeTLSOKString() == "1" })
+	if got := edgeCertReadFailures.Value() - readsBefore; got != 0 {
+		t.Fatalf("%d read failures, want 0", got)
+	}
+	cancel()
+	<-done
+
+	// The daemon stops before boot put in the listener.
+	ctx, cancel = context.WithCancel(context.Background())
+	cancel()
+	reads.Store(0)
+	watchTLSCertificate(ctx, cert, testEdgeDomain, reload, served, make(chan struct{}), slog.New(slog.NewTextHandler(&syncBuf{}, nil)))
+	if n := reads.Load(); n != 0 {
+		t.Fatalf("%d reads after the watch ended before the listener booted", n)
+	}
 }
 
 // edgeTLSOKString is aerolvm_edge_tls_ok as the metrics exporter reads it.
@@ -357,7 +409,7 @@ func TestEdgeTLSOKAbsentUntilAHandshake(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	watchTLSCertificate(ctx, cert, "", func(context.Context) (bool, error) { return true, nil }, nil,
+	watchTLSCertificate(ctx, cert, "", func(context.Context) (bool, error) { return true, nil }, nil, nil,
 		slog.New(slog.NewTextHandler(&syncBuf{}, nil)))
 	if got := edgeTLSOKString(); got != "null" {
 		t.Fatalf("aerolvm_edge_tls_ok = %s with no handshake to make", got)
@@ -399,7 +451,7 @@ func TestWatchTLSCertificateReloadsAtStart(t *testing.T) {
 	var reloads atomic.Int32
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	watchTLSCertificate(ctx, cert, testEdgeDomain, func(context.Context) (bool, error) { reloads.Add(1); return true, nil }, nil,
+	watchTLSCertificate(ctx, cert, testEdgeDomain, func(context.Context) (bool, error) { reloads.Add(1); return true, nil }, nil, nil,
 		slog.New(slog.NewTextHandler(&syncBuf{}, nil)))
 	if reloads.Load() != 1 {
 		t.Fatalf("%d reloads at start, want 1", reloads.Load())
@@ -414,7 +466,7 @@ func TestWatchTLSCertificateStartsWithoutTheFile(t *testing.T) {
 	watchTLSCertificate(ctx, filepath.Join(t.TempDir(), "missing.crt"), testEdgeDomain, func(context.Context) (bool, error) {
 		t.Fatal("reloaded with no certificate")
 		return false, nil
-	}, nil, slog.New(slog.NewTextHandler(&logs, nil)))
+	}, nil, nil, slog.New(slog.NewTextHandler(&logs, nil)))
 	if !strings.Contains(logs.String(), "cannot read the certificate") {
 		t.Fatalf("logs: %s", logs.String())
 	}
@@ -474,7 +526,7 @@ func TestWatchTLSCertificateWaitsForTheEdgesCopy(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		watchTLSCertificate(ctx, mine, testEdgeDomain, reload, served, slog.New(slog.NewTextHandler(&logs, nil)))
+		watchTLSCertificate(ctx, mine, testEdgeDomain, reload, served, nil, slog.New(slog.NewTextHandler(&logs, nil)))
 		close(done)
 	}()
 	waitUntil(t, func() bool { return reloads.Load() == 1 })
@@ -506,51 +558,176 @@ func TestWatchTLSCertificateWaitsForTheEdgesCopy(t *testing.T) {
 	<-done
 }
 
-// A handshake that fails right after a reload says nothing about the files:
-// the file is not recorded, the next check reloads again, and no reload
-// failure is counted (the reader counts the failed handshake).
-func TestWatchTLSCertificateRetriesWhenTheHandshakeFails(t *testing.T) {
-	fastWatch(t)
+// A handshake that fails right after a reload says nothing about the files.
+// The listener is gone (an edge that restarted alone, until the edge audit
+// puts it back) or not up yet, and a reload cannot bring it back: the
+// checks after look at the edge again, with no reload, and count no reload
+// failure (the reader counts the failed handshakes). Once the edge answers
+// with the file, it is loaded: one reload in all.
+func TestEdgeCertReloaderLooksAgainWhenTheHandshakeFails(t *testing.T) {
 	cert := filepath.Join(t.TempDir(), "tls.crt")
 	leaf, pemText, _ := testCert(t, time.Now().Add(80*24*time.Hour))
 	if err := os.WriteFile(cert, []byte(pemText), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	var reloads atomic.Int32
-	reload := func(context.Context) (bool, error) { reloads.Add(1); return true, nil }
-	served := func(context.Context) (*x509.Certificate, error) {
-		if reloads.Load() < 3 {
-			return nil, errors.New("connection refused")
-		}
-		return leaf, nil
+	var reloads, reads atomic.Int32
+	r := &edgeCertReloader{
+		path:   cert,
+		reload: func(context.Context) (bool, error) { reloads.Add(1); return true, nil },
+		served: func(context.Context) (*x509.Certificate, error) {
+			if reads.Add(1) <= 3 {
+				return nil, errors.New("connection refused")
+			}
+			return leaf, nil
+		},
+		logger: slog.New(slog.NewTextHandler(&syncBuf{}, nil)),
 	}
 	failuresBefore := edgeCertReloadFailures.Value()
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		watchTLSCertificate(ctx, cert, testEdgeDomain, reload, served, slog.New(slog.NewTextHandler(&syncBuf{}, nil)))
-		close(done)
-	}()
-	waitUntil(t, func() bool { return reloads.Load() >= 3 })
-	time.Sleep(20 * time.Millisecond)
-	n := reloads.Load()
-	time.Sleep(50 * time.Millisecond)
-	if got := reloads.Load(); got != n {
-		t.Fatalf("%d more reloads once the edge serves the file, want none", got-n)
+	for range 8 {
+		r.check(context.Background())
+	}
+	if got := reloads.Load(); got != 1 {
+		t.Fatalf("%d reloads, want 1: a failed handshake is looked at again, not reloaded", got)
+	}
+	if n := reads.Load(); n != 4 {
+		t.Fatalf("%d handshakes, want 4 (3 failed, then the file, then none)", n)
+	}
+	if r.loaded == ([32]byte{}) {
+		t.Fatal("the file the edge serves is not loaded")
 	}
 	if got := edgeCertReloadFailures.Value() - failuresBefore; got != 0 {
 		t.Fatalf("%d reload failures counted for failed handshakes, want 0", got)
 	}
-	cancel()
-	<-done
 
 	// A file whose leaf does not parse cannot be compared: it counts as
-	// loaded, as before the check.
+	// served, as before the check.
 	if err := os.WriteFile(cert, []byte("not a certificate"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if !edgeServesFile(context.Background(), served, cert, slog.New(slog.NewTextHandler(&syncBuf{}, nil))) {
-		t.Fatal("a file with no leaf to compare was not recorded")
+	if held, _, _ := r.edgeHolds(context.Background()); held != edgeHasFile {
+		t.Fatalf("a file with no leaf to compare: %d, want edgeHasFile", held)
+	}
+}
+
+// At boot the reload loop reloads at once, but the edge's :443 listener is
+// sandboxd's own, up only after boot's EnsureLayer4Ready. The look after
+// the reload waits for servedFrom, so boot costs one reload, not one more
+// a minute later, and no failed handshake. A ctx that ends first ends the
+// wait, and nothing is loaded.
+func TestEdgeCertReloaderLooksOnceTheListenerIsUp(t *testing.T) {
+	cert := filepath.Join(t.TempDir(), "tls.crt")
+	leaf, pemText, _ := testCert(t, time.Now().Add(80*24*time.Hour))
+	if err := os.WriteFile(cert, []byte(pemText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var reloads, reads atomic.Int32
+	booted := make(chan struct{})
+	r := &edgeCertReloader{
+		path:       cert,
+		reload:     func(context.Context) (bool, error) { reloads.Add(1); return true, nil },
+		served:     func(context.Context) (*x509.Certificate, error) { reads.Add(1); return leaf, nil },
+		servedFrom: booted,
+		logger:     slog.New(slog.NewTextHandler(&syncBuf{}, nil)),
+	}
+	checked := make(chan struct{})
+	go func() { r.check(context.Background()); close(checked) }()
+	waitUntil(t, func() bool { return reloads.Load() == 1 })
+	time.Sleep(30 * time.Millisecond)
+	if n := reads.Load(); n != 0 {
+		t.Fatalf("%d handshakes before the listener booted, want 0", n)
+	}
+	close(booted)
+	<-checked
+	for range 5 {
+		r.check(context.Background())
+	}
+	if got, n := reloads.Load(), reads.Load(); got != 1 || n != 1 {
+		t.Fatalf("%d reloads and %d handshakes for the boot, want 1 and 1", got, n)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r = &edgeCertReloader{path: cert, reload: r.reload, served: r.served, servedFrom: make(chan struct{}), logger: r.logger}
+	r.check(ctx)
+	if r.loaded != ([32]byte{}) || reads.Load() != 1 {
+		t.Fatalf("a check whose ctx ended before the listener booted: loaded %x, %d handshakes", r.loaded, reads.Load())
+	}
+}
+
+// The edge keeps serving another certificate than the file (its copy of the
+// Secret never updates, or the watched file is not the one the edge loads).
+// Every reload ends the edge's upgraded streams 10 minutes later, so the
+// reloads come later each time: 1, 2, 4, 8, then 15 checks after a miss.
+// Each check counts one failure, so the alert fires as before. A change of
+// the file, or the edge serving it, starts over.
+func TestEdgeCertReloaderWaitsLongerAfterEachMiss(t *testing.T) {
+	dir := t.TempDir()
+	cert := filepath.Join(dir, "tls.crt")
+	write := func(c *x509.Certificate) {
+		replaceFile(t, cert, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})))
+	}
+	file, _, _ := testCert(t, time.Now().Add(80*24*time.Hour))
+	other, _, _ := testCert(t, time.Now().Add(20*24*time.Hour))
+	write(file)
+	var serving atomic.Pointer[x509.Certificate]
+	serving.Store(other)
+	var reloadedAt []int
+	check := 0
+	var logs syncBuf
+	r := &edgeCertReloader{
+		path:   cert,
+		reload: func(context.Context) (bool, error) { reloadedAt = append(reloadedAt, check); return true, nil },
+		served: func(context.Context) (*x509.Certificate, error) { return serving.Load(), nil },
+		logger: slog.New(slog.NewTextHandler(&logs, nil)),
+	}
+	run := func(n int) {
+		for range n {
+			r.check(context.Background())
+			check++
+		}
+	}
+	failuresBefore := edgeCertReloadFailures.Value()
+	run(50)
+	if want := []int{0, 1, 3, 7, 15, 30, 45}; !slices.Equal(reloadedAt, want) {
+		t.Fatalf("reloads at checks %v, want %v", reloadedAt, want)
+	}
+	if got := edgeCertReloadFailures.Value() - failuresBefore; got != 50 {
+		t.Fatalf("%d reload failures in 50 checks with the edge on another certificate, want one a check", got)
+	}
+	if !strings.Contains(logs.String(), "the edge serves another one than the file") ||
+		!strings.Contains(logs.String(), "waiting before the next reload") {
+		t.Fatalf("the misses and the waits are not logged: %s", logs.String())
+	}
+
+	// A new file is reloaded at once, and its misses start over.
+	renewed, _, _ := testCert(t, time.Now().Add(90*24*time.Hour))
+	write(renewed)
+	reloadedAt = nil
+	run(4)
+	if want := []int{50, 51, 53}; !slices.Equal(reloadedAt, want) {
+		t.Fatalf("after the file changed, reloads at checks %v, want %v", reloadedAt, want)
+	}
+
+	// The edge serves the file while a reload waits (it restarted and read
+	// its files): loaded, with no reload, and nothing counted after.
+	serving.Store(renewed)
+	reloadedAt = nil
+	failuresBefore = edgeCertReloadFailures.Value()
+	run(20)
+	if len(reloadedAt) != 0 || edgeCertReloadFailures.Value() != failuresBefore {
+		t.Fatalf("edge serving the file: reloads at %v, %d failures, want none",
+			reloadedAt, edgeCertReloadFailures.Value()-failuresBefore)
+	}
+	if !strings.Contains(logs.String(), "the edge serves the changed certificate now") {
+		t.Fatalf("taking the file without a reload is not logged: %s", logs.String())
+	}
+
+	// Loaded: the next change is reloaded at once again.
+	write(file)
+	serving.Store(file)
+	run(3)
+	if want := []int{74}; !slices.Equal(reloadedAt, want) {
+		t.Fatalf("after the edge served the file and it changed again, reloads at %v, want %v", reloadedAt, want)
 	}
 }
 
@@ -562,9 +739,11 @@ func TestLeafNotAfterMissingFile(t *testing.T) {
 	}
 }
 
-// The edge's local TLS site: caddy-l4's fallback when caddy-l4 owns :443
-// (the chart), else :443; nothing without a domain. The reader asks that
-// site for the domain and returns its leaf.
+// Through the edge's :443 listener (caddy-l4's when it owns :443, as the
+// chart sets it up; on loopback when it listens on every address), never
+// its fallback; nothing without a domain. The reader asks for the domain
+// and returns the leaf. An edge that lost its listener reads as down even
+// while its fallback answers (#1967).
 func TestEdgeCertSource(t *testing.T) {
 	if edgeCertSource(config.Config{L4TLSListen: ":443", L4TLSFallback: "127.0.0.1:8443"}) != nil {
 		t.Fatal("a reader with no domain to ask for")
@@ -573,7 +752,11 @@ func TestEdgeCertSource(t *testing.T) {
 		cfg  config.Config
 		addr string
 	}{
-		{config.Config{Domain: testEdgeDomain, L4TLSListen: ":443", L4TLSFallback: "127.0.0.1:8443"}, "127.0.0.1:8443"},
+		{config.Config{Domain: testEdgeDomain, L4TLSListen: ":443", L4TLSFallback: "127.0.0.1:8443"}, "127.0.0.1:443"},
+		{config.Config{Domain: testEdgeDomain, L4TLSListen: "0.0.0.0:9443", L4TLSFallback: "127.0.0.1:8443"}, "127.0.0.1:9443"},
+		{config.Config{Domain: testEdgeDomain, L4TLSListen: "[::]:443", L4TLSFallback: "127.0.0.1:8443"}, "127.0.0.1:443"},
+		{config.Config{Domain: testEdgeDomain, L4TLSListen: "10.0.0.5:443", L4TLSFallback: "127.0.0.1:8443"}, "10.0.0.5:443"},
+		{config.Config{Domain: testEdgeDomain, L4TLSListen: "443", L4TLSFallback: "127.0.0.1:8443"}, "127.0.0.1:443"},
 		{config.Config{Domain: testEdgeDomain, L4TLSFallback: "127.0.0.1:8443"}, "127.0.0.1:443"},
 		{config.Config{Domain: testEdgeDomain, L4TLSListen: ":443"}, "127.0.0.1:443"},
 	} {
@@ -610,10 +793,23 @@ func TestEdgeCertSource(t *testing.T) {
 			c.Close()
 		}
 	}()
-	src := edgeCertSource(config.Config{Domain: testEdgeDomain, L4TLSListen: ":443", L4TLSFallback: l.Addr().String()})
+	src := edgeCertSource(config.Config{Domain: testEdgeDomain, L4TLSListen: l.Addr().String(), L4TLSFallback: "127.0.0.1:8443"})
 	got, err := src(context.Background())
 	if err != nil || !got.Equal(leaf) || sni.Load() != testEdgeDomain {
 		t.Fatalf("the reader got %v, %v (SNI %v)", got, err, sni.Load())
+	}
+
+	// The edge restarted alone: its local site (the fallback) answers, its
+	// :443 listener is gone. The reader must fail.
+	gone, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	goneAddr := gone.Addr().String()
+	gone.Close()
+	src = edgeCertSource(config.Config{Domain: testEdgeDomain, L4TLSListen: goneAddr, L4TLSFallback: l.Addr().String()})
+	if got, err := src(context.Background()); err == nil {
+		t.Fatalf("an edge without its :443 listener read as up (%v)", got.Subject)
 	}
 }
 

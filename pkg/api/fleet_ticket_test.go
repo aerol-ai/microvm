@@ -163,6 +163,7 @@ func TestFleetTicketTaken(t *testing.T) {
 	cell := newTestCell(remoteCellConfig(current, next), "s-1", "s-1", "s-2")
 	h, calls := cell.handlers["s-1"], cell.ran["s-1"]
 	targets := map[string]struct{ target, body string }{
+		"POST /v1/cluster/brake/release":              {"/v1/cluster/brake/release", `{"reason":"the cell lost its link; every worker is back"}`},
 		"POST /v1/cluster/nodes/{id}/cordon":          {"/v1/cluster/nodes/w-1/cordon", ""},
 		"POST /v1/cluster/nodes/{id}/drain":           {"/v1/cluster/nodes/w-1/drain", ""},
 		"POST /v1/cluster/nodes/{id}/evacuate":        {"/v1/cluster/nodes/w-1/evacuate?dry_run=true", ""},

@@ -57,6 +57,9 @@ type gossipDelegate struct {
 	arch         string
 	// restarting is gossiped as "rs" once announceRestart runs.
 	restarting bool
+	// linkServer is gossiped as "lk": this server serves the BYOC link. Set
+	// once, before the first refreshMeta peers can read.
+	linkServer bool
 	// logger, when set, warns when the record outgrows memberlist's limit;
 	// warnedCut is the dropped-field list it last warned about.
 	logger    *slog.Logger
@@ -96,12 +99,14 @@ func (d *gossipDelegate) refreshMeta() {
 	d.mu.RLock()
 	patScope := d.patScope
 	restarting := d.restarting
+	linkServer := d.linkServer
 	d.mu.RUnlock()
 	meta := nodeMeta{
 		NodeID: d.nodeID, NodeName: d.nodeName, APIURL: d.apiURL, DataPlaneHost: d.dataPlaneHost,
 		RaftAddr: d.raftAddr, InternalURL: d.internalURL, Role: d.role, PublicHost: d.publicHost,
 		FSMOpsVersion: fsmOpsVersion, PATScope: patScope, BuildVersion: d.buildVersion, Arch: d.arch,
 		Restarting: restarting,
+		LinkServer: linkServer,
 	}
 	enc := gossipwire.Encode(meta)
 	var dropped []string
@@ -655,6 +660,7 @@ func setupGossip(cfg gossipSetupConfig, admitter *capacity.Admitter, logger *slo
 	delegate := newGossipDelegate(cfg.NodeID, cfg.NodeName, cfg.APIURL, cfg.DataPlaneHost, cfg.RaftAddr, cfg.InternalURL, cfg.Role, cfg.PublicHost, admitter)
 	// Set before setPATScope, whose rebuild warns if the record is cut.
 	delegate.logger = logger
+	delegate.linkServer = cfg.LinkMembers != nil
 	delegate.setPATScope(cfg.PATScope)
 	memberIndex := newGossipMemberIndex()
 	memberIndex.selfPATScope = GossipPATScope(cfg.PATScope)
@@ -1069,6 +1075,7 @@ func memberFromMemberlistNode(n *memberlist.Node) Member {
 			m.Version = meta.BuildVersion
 			m.Arch = meta.Arch
 			m.Restarting = meta.Restarting
+			m.LinkServer = meta.LinkServer
 			// m.Capacity stays zero here — capacity no longer travels in
 			// nodeMeta (see the type comment). Cluster.Members and
 			// SelectPlacement overlay fresh capacity leases later.
@@ -1107,6 +1114,7 @@ func (g *gossipNode) selfMember() Member {
 		Version:       meta.BuildVersion,
 		Arch:          meta.Arch,
 		Restarting:    meta.Restarting,
+		LinkServer:    meta.LinkServer,
 		Alive:         true,
 		Capacity:      snap,
 	}

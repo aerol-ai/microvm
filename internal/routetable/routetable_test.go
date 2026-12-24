@@ -107,6 +107,8 @@ func TestTicketRows(t *testing.T) {
 		// A server join token: the customer's admin keeps worker and gateway
 		// tokens, so the row is not Aerol's (the handler limits a ticket).
 		{"POST /v1/cluster/join-tokens", ServerJoinTokenAction, false, false, false},
+		// The brake release (D23): the customer's admin, or a ticket.
+		{"POST /v1/cluster/brake/release", "cluster.brake-release", false, false, false},
 		{"PUT /v1/cluster/upgrade/files/{sha256}", "rollout.upload-file", true, false, true},
 		// Aerol's for a server, the customer's admin's for the rest.
 		{"DELETE /v1/cluster/nodes/{id}", "server.delete", false, true, false},
