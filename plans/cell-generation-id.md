@@ -265,8 +265,20 @@ One wrapper around every agent route. In order:
    reads and the cut-off register batch. Without the last one, the
    leader's `restore_hold` backstop would see the backup's own id as
    current and register old-generation rows into the rewound cell.
+   Implementation: a server catching up reads the leader's index, and
+   the leader's read-index answer carries `cell_generation_pending` while
+   it holds a marker. A server catching up does not latch on that answer,
+   so a non-voter (which `onlyVoterIs` does not count, so it holds no
+   marker of its own) stays at rule 0 until the marker's op commits.
+   The flag rides a 200, not a 503: an upgrade fence reads the same
+   index, and a rollout that upgrades an older server (to open the gate
+   that clears the marker) must not wait on the marker.
 1. No `Seen` header at all (an old build): answer as today. A new build
    always sends one (2.1), so this rule is for old builds only (P1-1).
+   Implementation: rule 1 runs before rule 0. A server calling a server
+   sends no `Seen` header, and it is answered as before even while this
+   server is not ready; the read index above is the one such call that
+   needs to know about the marker, and it carries the flag.
 2. A seen id or `none`, and no id in this FSM: as today for `none` (the
    cell has no id yet, and neither has the node). For a seen id: 503. The
    cell went back to before its first id, or its gate is closed (1.2).
@@ -471,7 +483,16 @@ copy.
     tells a client that nothing ran (the SDKs send even a non-idempotent
     call such as exec again after a 503, never after a 502).
   - A node with no id asks the probe at start, again with backoff (250 ms
-    up to 30 s) until a server answers, and stops at `Close`.
+    doubling up to 30 s, each wait spread over 80 to 120 %) until a
+    server answers, and stops at `Close`. The spread keeps nodes that
+    started together from asking in step.
+  - A probe round ends at the leader's answer. Every rules 503 carries
+    its key in `X-Aerolvm-Cell-Generation-Refused`; `no_server_id` and
+    `barrier_failed` on the probe come only from the leader, so the node
+    asks no other server that round (followers answer `follower_503` to
+    the probe). Without it, a cell with no id yet (a long mixed-version
+    rollout) would get one probe per server per node per round: about
+    333 a second from 2,000 nodes and 5 servers at the 30 s cap.
 - **Callers retry, never fail hard (P3-4).** A 503 from the rule
   is only correct if the caller retries it. Every startup path (the first
   feed polls, the first ownership read, joining as a worker or gateway)
@@ -638,6 +659,7 @@ what it does.
 |---|---|
 | A lagging follower | It has the same id, or it answers 503 (rule 4). |
 | A follower that has not caught up after a restart or rejoin | 503 (rule 0). |
+| A non-voter that restarts while the one voter holds a marker | 503 (rule 0): the leader's read index carries `cell_generation_pending`, and it does not latch until the op commits (`TestNonVoterWaitsForTheLeadersMarker`). |
 | Leader change | The new leader waits for its read barrier (rule 5). |
 | Server restart, snapshot install | The snapshot carries the id. |
 | A server restored into a live cell | No marker (1.3). |
@@ -708,7 +730,11 @@ add the rest:
     the joins go through (C3-1).
 - **Startup (P3-4):** a new pod starts cleanly against a cell
   with an id: its startup calls retry 503 and
-  `ErrCellGenerationUnconfirmed` with backoff, and it probes first.
+  `ErrCellGenerationUnconfirmed` with backoff, and it probes first. The
+  start waits double to the cap and stay within 80 to 120 %
+  (`TestCellGenerationStartWait`); a probe round ends at the leader's
+  answer and goes on past a follower or a server not ready
+  (`TestCellGenerationProbeRoundEndsAtTheLeader`).
 - **Root cut (P3-1):** a cell restored from a backup taken before
   its first id: an `A` holder gets the cut of `R`, not `unknown`; the root
   cut is stored with the id; the minimum of two root cuts is never above
