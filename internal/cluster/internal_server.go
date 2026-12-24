@@ -207,7 +207,7 @@ func (s *internalServer) registerRoutes(mux routeMux, applyHandler func(context.
 		if p := s.readIndex.Load(); p != nil {
 			fn = *p
 		}
-		serveReadIndex(w, r, fn)
+		serveReadIndex(w, r, fn, s.cellGenerationMarkerPending)
 	})
 	route("POST "+InternalCapacityPushPath, s.serveCapacityPush)
 	// Catch-all delegate: anything that isn't one of the routes above runs
@@ -310,7 +310,6 @@ func (s *internalServer) SetExtraHandler(h http.Handler) {
 	s.extra.Store(&h)
 }
 
-// SetReadIndexHandler installs the InternalReadIndexPath handler.
 // cellGenerationProbePattern is the probe's route on this listener.
 const cellGenerationProbePattern = "GET " + InternalCellGenerationPath
 
@@ -335,12 +334,20 @@ func (s *internalServer) cellGenerationGate() cellGenerationGate {
 	return nil
 }
 
+// cellGenerationMarkerPending reports a marker held by the server behind
+// the gate (the read index's flag). A gate with no marker, or none, is false.
+func (s *internalServer) cellGenerationMarkerPending() bool {
+	m, ok := s.cellGenerationGate().(interface{ cellGenerationMarkerPending() bool })
+	return ok && m.cellGenerationMarkerPending()
+}
+
 func (s *internalServer) logError(msg string, args ...any) {
 	if s.logger != nil {
 		s.logger.Error(msg, args...)
 	}
 }
 
+// SetReadIndexHandler installs the InternalReadIndexPath handler.
 func (s *internalServer) SetReadIndexHandler(fn readIndexFunc) {
 	if s == nil {
 		return

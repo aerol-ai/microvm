@@ -77,9 +77,23 @@ const catchUpStillWaitingLogEvery = 30 * time.Second
 // endpoint (a rolling upgrade). See watchCatchUp for what that means.
 var errReadIndexUnsupported = errors.New("cluster: leader does not serve the read index")
 
+// errLeaderCellGenerationPending: the leader answered the read index, but
+// it holds a cell generation marker. A server catching up waits; see
+// ReadIndexResponse.CellGenerationPending.
+var errLeaderCellGenerationPending = errors.New("cluster: the leader is still naming a restored history")
+
 // ReadIndexResponse is the body of InternalReadIndexPath.
 type ReadIndexResponse struct {
 	ReadIndex uint64 `json:"read_index"`
+	// CellGenerationPending: the leader holds a marker, so its copy is a
+	// put-back history the cell has not named yet. A server catching up does
+	// not latch on it. Otherwise a server with no marker (a non-voter, which
+	// onlyVoterIs does not count) would latch, and then serve nodes that
+	// history under rule 3 before the restore id exists. A flag in a 200,
+	// not a 503: a fence (serverFence) needs only the index, and a rollout
+	// that upgrades an older server to open the gate (and so clear the
+	// marker) must not wait on the marker. Older builds ignore the field.
+	CellGenerationPending bool `json:"cell_generation_pending,omitempty"`
 }
 
 // CatchUpReporter is implemented by clients that answer placement reads from
@@ -134,11 +148,15 @@ func (c *Cluster) watchCatchUp(ctx context.Context, interval time.Duration) {
 	)
 	for {
 		if !haveTarget {
-			idx, err := c.readIndex(ctx)
+			ans, err := c.readIndexAnswer(ctx)
 			lastErr = err
 			switch {
+			case err == nil && ans.CellGenerationPending:
+				// Ask again: the history this index points into is not the
+				// cell's until the leader's marker op commits.
+				lastErr = errLeaderCellGenerationPending
 			case err == nil:
-				target, haveTarget = idx, true
+				target, haveTarget = ans.ReadIndex, true
 			case errors.Is(err, errReadIndexUnsupported):
 				// A leader on the previous build cannot give a read index.
 				// Latch now: this node then behaves exactly as that build
@@ -189,15 +207,24 @@ func (c *Cluster) markCaughtUp(start time.Time, readIndex uint64, reason string)
 
 // readIndex returns the index this node must apply before it is caught up.
 func (c *Cluster) readIndex(ctx context.Context) (uint64, error) {
+	ans, err := c.readIndexAnswer(ctx)
+	return ans.ReadIndex, err
+}
+
+// readIndexAnswer is readIndex with the leader's marker flag. A leader
+// reads its own marker where it needs to, so its answer here never sets it.
+func (c *Cluster) readIndexAnswer(ctx context.Context) (ReadIndexResponse, error) {
 	if c.readIndexHook != nil {
-		return c.readIndexHook(ctx)
+		idx, err := c.readIndexHook(ctx)
+		return ReadIndexResponse{ReadIndex: idx}, err
 	}
 	if c.raft == nil || c.raft.raft == nil {
 		// A single-process FSM is the whole truth.
-		return c.fsm.currentVersion(), nil
+		return ReadIndexResponse{ReadIndex: c.fsm.currentVersion()}, nil
 	}
 	if c.raft.raft.State() == raft.Leader {
-		return c.LeaderReadIndex(ctx)
+		idx, err := c.LeaderReadIndex(ctx)
+		return ReadIndexResponse{ReadIndex: idx}, err
 	}
 	return c.fetchLeaderReadIndex(ctx)
 }
@@ -218,28 +245,28 @@ func (c *Cluster) LeaderReadIndex(ctx context.Context) (uint64, error) {
 }
 
 // fetchLeaderReadIndex asks the leader over the node-pinned mTLS channel.
-func (c *Cluster) fetchLeaderReadIndex(ctx context.Context) (uint64, error) {
+func (c *Cluster) fetchLeaderReadIndex(ctx context.Context) (ReadIndexResponse, error) {
 	leader := c.Leader()
 	if leader == "" {
-		return 0, ErrNoLeader
+		return ReadIndexResponse{}, ErrNoLeader
 	}
 	if c.currentInternalClient() == nil || c.gossip == nil {
-		return 0, ErrPeerInternalURLRequired
+		return ReadIndexResponse{}, ErrPeerInternalURLRequired
 	}
 	peerInternal := c.gossip.peerInternalURL(leader)
 	if peerInternal == "" {
-		return 0, ErrPeerInternalURLRequired
+		return ReadIndexResponse{}, ErrPeerInternalURLRequired
 	}
 	return c.requestReadIndex(ctx, c.ClientForPeer(leader), strings.TrimRight(peerInternal, "/")+InternalReadIndexPath, leader)
 }
 
 // requestReadIndex is the HTTP half of fetchLeaderReadIndex.
-func (c *Cluster) requestReadIndex(ctx context.Context, client *http.Client, endpoint, leader string) (uint64, error) {
+func (c *Cluster) requestReadIndex(ctx context.Context, client *http.Client, endpoint, leader string) (ReadIndexResponse, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, controlPlaneRequestTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return 0, fmt.Errorf("cluster: build read-index request: %w", err)
+		return ReadIndexResponse{}, fmt.Errorf("cluster: build read-index request: %w", err)
 	}
 	SetPeerNodeIDHeader(req, c.nodeID)
 	if c.patToken != "" {
@@ -247,31 +274,35 @@ func (c *Cluster) requestReadIndex(ctx context.Context, client *http.Client, end
 	}
 	resp, err := DoPeer(client, req)
 	if err != nil {
-		return 0, fmt.Errorf("cluster: read index from leader %s: %w", leader, err)
+		return ReadIndexResponse{}, fmt.Errorf("cluster: read index from leader %s: %w", leader, err)
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusNotFound:
-		return 0, errReadIndexUnsupported
+		return ReadIndexResponse{}, errReadIndexUnsupported
 	default:
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return 0, fmt.Errorf("cluster: read index from leader %s: status %d: %s", leader, resp.StatusCode, strings.TrimSpace(string(msg)))
+		return ReadIndexResponse{}, fmt.Errorf("cluster: read index from leader %s: status %d: %s", leader, resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 	var out ReadIndexResponse
 	if err := decodeControlPlaneJSON(resp.Body, &out); err != nil {
-		return 0, fmt.Errorf("cluster: decode read index from leader %s: %w", leader, err)
+		return ReadIndexResponse{}, fmt.Errorf("cluster: decode read index from leader %s: %w", leader, err)
 	}
-	return out.ReadIndex, nil
+	return out, nil
 }
 
 // serveReadIndex is the InternalReadIndexPath handler. Every failure is a 503:
-// a 404 would tell the follower this leader predates the endpoint.
-func serveReadIndex(w http.ResponseWriter, r *http.Request, fn func(context.Context) (uint64, error)) {
+// a 404 would tell the follower this leader predates the endpoint. pending
+// reports this leader's marker; it is read before the index, so a marker
+// that clears in between gives an index at or past the marker's op (the
+// marker clears only once that op is applied here).
+func serveReadIndex(w http.ResponseWriter, r *http.Request, fn func(context.Context) (uint64, error), pending func() bool) {
 	if fn == nil {
 		http.Error(w, "cluster: read index not available yet", http.StatusServiceUnavailable)
 		return
 	}
+	marked := pending != nil && pending()
 	idx, err := fn(r.Context())
 	if err != nil {
 		w.Header().Set("Retry-After", fmt.Sprint(LeaderChangeRetryAfterSeconds))
@@ -279,7 +310,7 @@ func serveReadIndex(w http.ResponseWriter, r *http.Request, fn func(context.Cont
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(ReadIndexResponse{ReadIndex: idx})
+	_ = json.NewEncoder(w).Encode(ReadIndexResponse{ReadIndex: idx, CellGenerationPending: marked})
 }
 
 // RecordNotCaughtUpReject counts one request answered 503 because this node's
