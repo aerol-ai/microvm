@@ -137,7 +137,9 @@ are far under a second apart; 10 seconds also covers a server that
 lost its time source for a while, or that boots with its clock a few
 seconds off. Keep NTP on, and after a server's clock has been far off
 (more than 10 seconds), treat tickets taken around an election as
-possibly run twice: read the cell's state.
+possibly run twice: read the cell's state. The `SandboxdServerClockOffset`
+alert tells you when a server's clock is more than 5 seconds off; see
+[Server clock far off](#server-clock-far-off-sandboxdserverclockoffset).
 
 Why a second run matters: running a ticket call twice is not harmless.
 The routes come in pairs that undo each other. An old uncordon copy, run
@@ -158,6 +160,22 @@ write before it runs; the state machine and its snapshots would carry a
 table of short-lived ids with its own expiry sweep; and a new Raft command
 is a change that every server's log replay must understand forever. The
 fence needs no new state, and elections are rare.
+
+## Server clock far off (SandboxdServerClockOffset)
+
+The alert reads node_exporter's `node_timex_offset_seconds`, so run
+node_exporter on the cell's servers (its timex collector is on by
+default). It fires when a host's clock has been more than 5 seconds off
+for 2 minutes. 5 seconds leaves time to fix the clock before the 10
+second limit above.
+
+1. Fix the time source on that host. Check that NTP (chrony or
+   systemd-timesyncd) runs and reaches its servers. Wait until the
+   offset is back under a second.
+2. If the offset passed 10 seconds while that host was a server, read
+   the cell's state for every ticket call taken around a leader election
+   in that time (see [Replays and the leader](#replays-and-the-leader)).
+   One of them may have run twice.
 
 ## Audit
 

@@ -1421,3 +1421,21 @@ groups:
           summary: "clients keep sending sandbox calls to an orchestrator node"
           description: "{{ $labels.instance }} serves no sandbox routes (SB_CLUSTER_SERVE_SANDBOX_ROUTES=false) and has answered sandbox calls with 421 for 10 minutes. A load balancer or DNS name points clients at the orchestrator instead of a gateway."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#sandbox-route-refused-sandboxdsandboxrouterefused"
+
+  - name: sandboxd.fleet-tickets
+    interval: 30s
+    rules:
+      # node_exporter's timex collector (on by default), not sandboxd: run
+      # node_exporter on the cell's servers. The ticket term fence holds
+      # while the servers' clocks are within 10 s of each other; 5 s leaves
+      # time to fix the clock first.
+      - alert: SandboxdServerClockOffset
+        expr: abs(node_timex_offset_seconds) > 5
+        for: 2m
+        labels:
+          severity: warning
+          component: fleet-tickets
+        annotations:
+          summary: "a host's clock is more than 5 seconds off"
+          description: "{{ $labels.instance }} reports a clock offset of {{ $value }} s for 2 minutes. On a cell server this matters for fleet tickets: the replay fence holds while the servers' clocks are within 10 seconds of each other. Fix the time source. If the offset passed 10 seconds, treat tickets taken around a leader election in that time as possibly run twice."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md#server-clock-far-off-sandboxdserverclockoffset"
