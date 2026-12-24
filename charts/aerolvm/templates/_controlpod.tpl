@@ -118,9 +118,14 @@ containers:
       # servers by traffic; the cache costs them by sandbox (E3).
       - { name: SB_CLUSTER_OWNER_CACHE, value: "true" }
       {{- if $gateway }}
-      # The gateway serves sandbox links by SNI with no per-sandbox Caddy
-      # writes (C11, plans/ingress-proxy-routing.md), and SSH.
-      - { name: SB_INGRESS_PROXY_ROUTING, value: "true" }
+      # The gateway serves sandbox links by SNI, and SSH. Ingress proxy
+      # routing (C11, plans/ingress-proxy-routing.md) stays off here for now:
+      # its Caddy route looks up *.rt.internal through the pod's DNS, which
+      # never reaches sandboxd's route responder in a pod. Its boot probe
+      # then failed on every Kubernetes after 60 seconds, and the gateway
+      # went on with per-sandbox Caddy routes (#1997). Off, it routes the
+      # same way without the wait.
+      - { name: SB_INGRESS_PROXY_ROUTING, value: "false" }
       - { name: SB_ENABLE_SSH_GATEWAY, value: "true" }
       {{- end }}
       {{- if $edge }}
