@@ -764,6 +764,34 @@ func TestFleetTicketActionLogHook(t *testing.T) {
 	if flat := NewServer(discardLogger(), nil, nil, nil, config.Config{EnableCluster: true, NodeRole: config.NodeRoleServer}, "pat-token", nil, hook); flat.audit != nil {
 		t.Fatal("the action log hook is installed where tickets are off")
 	}
+
+	// A real server has a service, so the action log wraps the api record
+	// hook: the call must reach both, once each, with the handler's status.
+	mu.Lock()
+	got = nil
+	mu.Unlock()
+	svc := service.New(config.Config{}, discardLogger(), storeWith(t, "ft-actionlog"), nil, nil, nil, nil, nil, nil)
+	sink := &recSink{}
+	svc.UseAuditSinkForTest(sink)
+	withRecords := NewServer(discardLogger(), svc, nil, nil, remoteCellConfig(key), "pat-token", nil, hook)
+	leaderSinceLongAgo(t, withRecords)
+	h, _ = ticketProbe(withRecords)
+	req = newTicketRequest(http.MethodPost, "/v1/cluster/upgrade?driver=fleet", "")
+	tk = ticketFor(t, req, "", "rollout.start")
+	req.Header.Set("Authorization", "Bearer "+bearerOf(t, key, tk))
+	if rec := serveReq(h, req); rec.Code != http.StatusAccepted {
+		t.Fatalf("start with records: %d %s", rec.Code, rec.Body.String())
+	}
+	recs := sink.waitRecords(t, 1)
+	if len(recs) != 1 || recs[0].Caller == nil || recs[0].Caller.ID != "fleet_ticket:"+tk.IDString() ||
+		recs[0].Request == nil || recs[0].Request.Status != http.StatusAccepted {
+		t.Fatalf("api records with the action log = %+v", recs)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 1 || got[0].Ticket.ID != tk.IDString() || got[0].Status != http.StatusAccepted {
+		t.Fatalf("action log with api records = %+v", got)
+	}
 }
 
 // A region key set the server cannot use (config checks each key, so only

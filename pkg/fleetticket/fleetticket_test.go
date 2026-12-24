@@ -221,6 +221,12 @@ func TestSignAndParse(t *testing.T) {
 	flipped := bytes.Clone(raw)
 	flipped[len(flipped)-1] ^= 1
 	otherKey, _ := Sign(stranger, tk)
+	// A good signature over bytes that are no ticket: only a bug in the
+	// signer makes one, and the format check still refuses it.
+	notTicket, err := signing.Sign(current, signing.KindFleetTicket, []byte("not a ticket"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name   string
 		bearer string
@@ -235,6 +241,7 @@ func TestSignAndParse(t *testing.T) {
 		{"longer than any signed message", Prefix + strings.Repeat("A", base64.RawURLEncoding.EncodedLen(signing.MaxSignedSize)+4), ErrMalformed},
 		{"a changed signature", Prefix + base64.RawURLEncoding.EncodeToString(flipped), signing.ErrBadSignature},
 		{"a key the cell does not hold", otherKey, signing.ErrUnknownKey},
+		{"a signed payload that is no ticket", Prefix + base64.RawURLEncoding.EncodeToString(notTicket), ErrMalformed},
 	} {
 		if _, _, err := Parse(keys, tc.bearer); !errors.Is(err, tc.want) {
 			t.Errorf("%s: Parse = %v, want %v", tc.name, err, tc.want)
