@@ -137,11 +137,20 @@ func (s *Service) UseGatewaySignerSecret(api gatewaysigner.SecretAPI, namespace,
 }
 
 // SetGatewaySigner makes this gateway a signer (pkg/daemon, before Start).
+// A mirror made before it reads the signer's own entries from now on.
 func (s *Service) SetGatewaySigner(g *gatewaysigner.Signer) {
 	st := &s.gatewaySigning
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.signer = g
+	if m := st.mirror; m != nil {
+		m.mu.Lock()
+		m.own = nil
+		if g != nil {
+			m.own = g.Entries
+		}
+		m.mu.Unlock()
+	}
 }
 
 func (s *Service) gatewaySigner() *gatewaysigner.Signer {
@@ -561,10 +570,11 @@ func (m *gatewayKeyMirror) readLocked() {
 	}
 	ch := make(chan struct{})
 	m.inflight, m.triedAt = ch, m.clock()
+	ownFn, cellFn, gatewaysFn := m.own, m.cell, m.gateways
 	m.mu.Unlock()
 	var own [][]byte
-	if m.own != nil {
-		if _, entries, err := m.own(); err == nil {
+	if ownFn != nil {
+		if _, entries, err := ownFn(); err == nil {
 			own = entries
 		}
 	}
@@ -585,8 +595,8 @@ func (m *gatewayKeyMirror) readLocked() {
 	var cell, gw answer
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go fetch(m.cell, &cell, &wg)
-	go fetch(m.gateways, &gw, &wg)
+	go fetch(cellFn, &cell, &wg)
+	go fetch(gatewaysFn, &gw, &wg)
 	wg.Wait()
 	m.mu.Lock()
 	m.offerLocked(own)
@@ -610,10 +620,13 @@ func (m *gatewayKeyMirror) refresh() {
 
 // offerOwn takes the signer's own entries, with no read.
 func (m *gatewayKeyMirror) offerOwn() {
-	if m.own == nil {
+	m.mu.Lock()
+	own := m.own
+	m.mu.Unlock()
+	if own == nil {
 		return
 	}
-	_, entries, err := m.own()
+	_, entries, err := own()
 	if err != nil {
 		return
 	}

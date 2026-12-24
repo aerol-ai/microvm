@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"expvar"
 	"io"
 	"log/slog"
 	"net/http"
@@ -78,8 +79,11 @@ type cellState struct {
 	linkDown   bool
 	// publishErr fails a publish while reads work: a leader that refuses.
 	publishErr error
-	publishes  int
-	cellReads  int
+	// racer, when set, is another gateway's publish that lands just before
+	// the next one: that one is then refused as stale.
+	racer     *cluster.GatewayKeys
+	publishes int
+	cellReads int
 }
 
 func (st *cellState) setRecord(k cluster.GatewayKeys) {
@@ -113,6 +117,21 @@ type cellView struct {
 	st *cellState
 }
 
+// The server signing feed: in a remote cell the record is on (it still
+// gates identity) and old tokens have ended, so the legacy rule alone would
+// refuse every token but a server's. The servers sign none here.
+func (c *cellView) FetchSigningKeys(context.Context) (cluster.SigningKeys, error) {
+	return cluster.SigningKeys{SinceUnixNano: 1, OldTokensEndUnixNano: 1}, nil
+}
+
+func (c *cellView) SignSandboxToken(context.Context, cluster.SandboxTokenSignRequest) (cluster.SandboxTokenSignResponse, error) {
+	return cluster.SandboxTokenSignResponse{}, errors.New("a remote cell's server signs no sandbox token")
+}
+
+func (c *cellView) SignIdentityToken(context.Context, cluster.IdentityTokenSignRequest) (cluster.IdentityTokenSignResponse, error) {
+	return cluster.IdentityTokenSignResponse{}, errors.New("not in this test")
+}
+
 func (c *cellView) FetchGatewayKeys(context.Context) (cluster.GatewayKeys, error) {
 	c.st.mu.Lock()
 	defer c.st.mu.Unlock()
@@ -143,6 +162,9 @@ func (c *cellView) PublishGatewayKeys(_ context.Context, k cluster.GatewayKeys) 
 		return cluster.GatewayKeys{}, errLinkDown
 	case c.st.publishErr != nil:
 		return cluster.GatewayKeys{}, c.st.publishErr
+	case c.st.racer != nil:
+		c.st.record, c.st.racer = *c.st.racer, nil
+		return cluster.GatewayKeys{}, cluster.ErrGatewayKeysStale
 	case k.Generation < c.st.record.Generation:
 		return cluster.GatewayKeys{}, cluster.ErrGatewayKeysStale
 	}
@@ -300,8 +322,12 @@ func entryFor(t *testing.T, ring *secrets.Cipher, k otherKey, gen uint64) []byte
 	return raw
 }
 
-func refusedCount(reason string) int64 {
-	if v, ok := gatewayKeysRefused.Get(reason).(interface{ Value() int64 }); ok {
+func refusedCount(reason string) int64 { return mapCount(gatewayKeysRefused, reason) }
+
+// mapCount is the value under key in an expvar map of counters, 0 when
+// the key is not there yet.
+func mapCount(m interface{ Get(string) expvar.Var }, key string) int64 {
+	if v, ok := m.Get(key).(interface{ Value() int64 }); ok {
 		return v.Value()
 	}
 	return 0
@@ -580,16 +606,21 @@ func TestGatewayPassResets(t *testing.T) {
 	rc.st.setGateways(gw)
 	ctx := context.Background()
 	gw.gatewaySigningPass(ctx) // generation 1
+	// The worker reads the entries now, so its next lookup falls inside
+	// gatewayKeysRetryWait: the issue below reads again itself.
+	rc.mustIssue()
 
-	before := gatewaySignerResets.Get(string(gatewaysigner.ResetWiped))
+	before := mapCount(gatewaySignerResets, string(gatewaysigner.ResetWiped))
 	rc.secret.set(func(f *signerSecret) { f.data = nil })
 	gw.gatewaySigningPass(ctx)
 	if rec := rc.st.published(); rec.Generation != 2 {
 		t.Fatalf("after the wipe the cell holds %d", rec.Generation)
 	}
-	if after := gatewaySignerResets.Get(string(gatewaysigner.ResetWiped)); after == nil || after == before && before != nil {
-		t.Fatal("the reset was not counted")
+	if after := mapCount(gatewaySignerResets, string(gatewaysigner.ResetWiped)); after != before+1 {
+		t.Fatalf("resets %d -> %d", before, after)
 	}
+	// A state written over a wiped Secret has no previous key, so its new
+	// key signs at once.
 	tok := rc.mustIssue()
 	if c, _ := rc.worker.VerifySandboxToken(tok.Token); c.KeyID != signedkey.GatewayKeyIDBit|2 {
 		t.Fatalf("after the wipe: key %d", c.KeyID)
@@ -804,5 +835,124 @@ func TestRingRetireWaitsForTheSignerSecret(t *testing.T) {
 	}
 	if counts, err := eg.ResealServerKeyRows(ctx); err != nil || counts["0"] != 0 {
 		t.Fatalf("an empty Secret: %v %v", counts, err)
+	}
+}
+
+// A mirror made before the signer is set takes the signer's own entries
+// once it is: here the only source, since the leader refuses the publish.
+func TestMirrorMadeBeforeTheSigner(t *testing.T) {
+	rc := newRemoteCell(t)
+	gw := rc.gateway("gw-1")
+	g := gw.gatewaySigner()
+	gw.SetGatewaySigner(nil)
+	m := gw.gatewayMirror()
+	gw.SetGatewaySigner(nil) // a mirror with no signer stays without one
+	gw.SetGatewaySigner(g)
+	rc.st.setPublishErr(errors.New("the leader refused"))
+	gw.gatewaySigningPass(context.Background())
+	if gen, _ := m.highest(); gen != 1 || rc.st.published().Generation != 0 {
+		t.Fatalf("the mirror holds %d, the cell %d", gen, rc.st.published().Generation)
+	}
+}
+
+// Another gateway publishes a newer generation between this one's read and
+// its publish: the publish is refused as stale, the pass reads the cell
+// again, writes above it, and publishes that.
+func TestGatewayPassAfterAStalePublish(t *testing.T) {
+	rc := newRemoteCell(t)
+	gw := rc.gateway("gw-1")
+	rc.st.setGateways(gw)
+	ctx := context.Background()
+	gw.gatewaySigningPass(ctx) // generation 1
+	k := newOtherKey(signedkey.GatewayKeyIDBit | 5)
+	rc.st.mu.Lock()
+	rc.st.record = cluster.GatewayKeys{}
+	rc.st.racer = &cluster.GatewayKeys{Generation: 5, Entries: [][]byte{entryFor(t, rc.ring, k, 5)}}
+	rc.st.mu.Unlock()
+	gw.gatewaySigningPass(ctx)
+	if rec := rc.st.published(); rec.Generation != 6 {
+		t.Fatalf("after the stale publish the cell holds %d", rec.Generation)
+	}
+}
+
+// Outside a remote cell a signer does nothing: no entries, no phase, no
+// signing for a worker, nothing to count; with no cluster a gateway signs
+// nothing for a worker; a gateway that also owns sandboxes signs its own.
+func TestGatewaySigningOffAndLocal(t *testing.T) {
+	rc := newRemoteCell(t)
+	gw := rc.gateway("gw-1")
+	gw.gatewaySigningPass(context.Background())
+	g := gw.gatewaySigner()
+	tok, c, err := gw.signSandboxTokenAtGateway(context.Background(), tokenClaims())
+	if err != nil || c.KeyID != signedkey.GatewayKeyIDBit|1 || tok == "" {
+		t.Fatalf("a gateway signing its own: %+v %v", c, err)
+	}
+
+	flat, _, _ := testTokenService(t, time.Hour)
+	flat.cfg.EnableCluster = true
+	flat.SetGatewaySigner(g)
+	if _, signer, _ := flat.GatewayKeysFromSigner(); signer || flat.GatewaySignerPhase() != "" {
+		t.Fatal("a flat node answered as a signer")
+	}
+	body, _ := json.Marshal(tokenClaims())
+	if _, err := flat.SignSandboxTokenAtGatewayFor(context.Background(), "wkr-1", cluster.JoinRoleWorker, body); !errors.Is(err, ErrGatewaySigningOff) {
+		t.Fatalf("a flat node signed: %v", err)
+	}
+	if err := flat.resealGatewaySigner(func(uint32, bool) { t.Fatal("a flat node counted the Secret") }); err != nil {
+		t.Fatal(err)
+	}
+	alone, _, _ := testTokenService(t, time.Hour)
+	alone.cfg = dataRingCfg()
+	alone.SetGatewaySigner(g)
+	if _, err := alone.SignSandboxTokenAtGatewayFor(context.Background(), "wkr-1", cluster.JoinRoleWorker, body); !errors.Is(err, ErrGatewaySigningOff) {
+		t.Fatalf("a gateway with no cluster signed: %v", err)
+	}
+}
+
+// UseGatewaySignerSecret builds the signer on the data ring; it reads
+// nothing, so the phase is starting; a missing API is refused.
+func TestUseGatewaySignerSecret(t *testing.T) {
+	rc := newRemoteCell(t)
+	if err := rc.worker.UseGatewaySignerSecret(rc.kube, "aerolvm", "c-gateway-signer"); err != nil {
+		t.Fatal(err)
+	}
+	if rc.worker.GatewaySignerPhase() != string(gatewaysigner.PhaseStarting) || rc.secret.version != 0 {
+		t.Fatalf("phase %q, writes %d", rc.worker.GatewaySignerPhase(), rc.secret.version)
+	}
+	if err := rc.worker.UseGatewaySignerSecret(nil, "aerolvm", "c-gateway-signer"); err == nil {
+		t.Fatal("a signer with no API")
+	}
+}
+
+// Two reads at once share one: the second waits for the first.
+func TestGatewayMirrorSharesARead(t *testing.T) {
+	ring := newTestCipher(t)
+	started, release := make(chan struct{}), make(chan struct{})
+	var mu sync.Mutex
+	reads := 0
+	m := &gatewayKeyMirror{ring: func() *secrets.Cipher { return ring }, cell: func(context.Context) (cluster.GatewayKeys, error) {
+		mu.Lock()
+		reads++
+		first := reads == 1
+		mu.Unlock()
+		if first {
+			close(started)
+			<-release
+		}
+		return cluster.GatewayKeys{}, nil
+	}}
+	done := make(chan struct{})
+	go func() { m.refresh(); close(done) }()
+	<-started
+	second := make(chan struct{})
+	go func() { m.refresh(); close(second) }()
+	time.Sleep(50 * time.Millisecond) // the second is waiting on the first
+	close(release)
+	<-done
+	<-second
+	mu.Lock()
+	defer mu.Unlock()
+	if reads != 1 {
+		t.Fatalf("%d reads", reads)
 	}
 }
