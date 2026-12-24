@@ -66,6 +66,8 @@ func fakeServer(t *testing.T) (*Client, *[]string) {
 			_ = json.NewEncoder(w).Encode(upgradewire.Rollout{TargetVersion: req.Version, Source: req.Source})
 		case r.URL.Path == upgradewire.ClusterUpgradeRollbackPath:
 			_, _ = w.Write([]byte(`{}`))
+		case r.URL.Path == upgradewire.ClusterUpgradeSigningPath && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(`{"on":false,"active_fsm_ops_version":31,"needs_fsm_ops_version":19}`))
 		default:
 			w.WriteHeader(http.StatusNoContent)
 		}
@@ -122,6 +124,12 @@ func TestClient(t *testing.T) {
 	}
 	if ro, err := c.Rollout(ctx); err != nil || ro != nil {
 		t.Fatalf("no rollout = %v %v", ro, err)
+	}
+	if fv, err := c.ActiveFSMOpsVersion(ctx); err != nil || fv != 31 {
+		t.Fatalf("active version = %d %v", fv, err)
+	}
+	if _, err := New(c.BaseURL, "wrong").ActiveFSMOpsVersion(ctx); !IsStatus(err, http.StatusUnauthorized) {
+		t.Fatalf("a refused read = %v", err)
 	}
 	ro, err := c.ApplyImages(ctx, "v0.7.2", upgradewire.ApplyRequest{Files: map[string]string{"x": "y"}})
 	if err != nil || ro.TargetVersion != "v0.7.2" || ro.Source != upgradewire.SourceImages {

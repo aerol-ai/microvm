@@ -235,7 +235,7 @@ func TestFSMSignedTokenOlderBuildDropsTheField(t *testing.T) {
 	if !bytes.Contains(data, []byte(`"signed":`)) {
 		t.Fatalf("the command does not carry the signature: %s", data)
 	}
-	type olderRecord struct { // TokenRecord as builds before 33 know it
+	type olderRecord struct { // TokenRecord as builds before signedTokensFSMOpsVersion know it
 		ID         string `json:"id"`
 		SecretHash []byte `json:"secret_hash"`
 	}

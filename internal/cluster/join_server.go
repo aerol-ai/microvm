@@ -87,6 +87,10 @@ type joinServer struct {
 	limiter  *joinRateLimiter
 	audit    func(JoinAuditEvent)
 	logger   *slog.Logger
+	// pins is the role-pins check on a by-certificate caller's chains
+	// (ca_pins.go). The join port asks for no client certificate, so its
+	// TLS config cannot refuse one; the handler does, before admitting.
+	pins func([][]*x509.Certificate) error
 }
 
 // joinTLSConfig serves this node's cert and asks for no client cert. In
@@ -117,7 +121,7 @@ func startJoinServerMode(addr string, ct *ClusterTLS, svc joinService, audit fun
 	if ct == nil {
 		return nil, errors.New("cluster join server: TLS material required")
 	}
-	s := &joinServer{svc: svc, limiter: newJoinRateLimiter(), audit: audit, logger: logger}
+	s := &joinServer{svc: svc, limiter: newJoinRateLimiter(), audit: audit, logger: logger, pins: ct.checkPeerChains}
 	ln, err := tls.Listen("tcp", addr, joinTLSConfig(ct, externalCA))
 	if err != nil {
 		return nil, fmt.Errorf("cluster join server: listen on %q: %w", addr, err)
@@ -251,6 +255,12 @@ func (s *joinServer) joinByCert(w http.ResponseWriter, r *http.Request, src neti
 	}
 	leaf := r.TLS.PeerCertificates[0]
 	ev.NodeID = ExtractPeerNodeID(leaf)
+	if s.pins != nil {
+		if err := s.pins(r.TLS.VerifiedChains); err != nil {
+			s.fail(w, ev, err, nil)
+			return
+		}
+	}
 	var req JoinByCertRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		s.fail(w, ev, fmt.Errorf("%w: invalid JSON body", ErrJoinBadRequest), nil)
@@ -356,7 +366,8 @@ func JoinErrorStatus(err error) int {
 		return http.StatusBadRequest
 	case errors.Is(err, ErrJoinTokenInvalid), errors.Is(err, ErrJoinTokenExpired), errors.Is(err, ErrJoinTokenUsed),
 		errors.Is(err, ErrJoinRoleMismatch), errors.Is(err, ErrJoinKeyRevoked), errors.Is(err, ErrJoinTTLNeedsWrappedCustody),
-		errors.Is(err, ErrPeerNotServer), errors.Is(err, ErrJoinRemoteRole), errors.Is(err, ErrJoinFlatOnControlOnly):
+		errors.Is(err, ErrPeerNotServer), errors.Is(err, ErrJoinRemoteRole), errors.Is(err, ErrJoinFlatOnControlOnly),
+		errors.Is(err, ErrCAPinRefused):
 		return http.StatusForbidden
 	case errors.Is(err, ErrNodeIDInUse), errors.Is(err, ErrJoinKeyInUse), errors.Is(err, ErrClusterVersion),
 		errors.Is(err, ErrRekeyConflict), errors.Is(err, ErrJoinTokenIDTaken):

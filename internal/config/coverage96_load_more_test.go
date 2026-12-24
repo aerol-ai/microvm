@@ -29,6 +29,10 @@ func TestCov96LoadRejectsSecretProviderAndAuditBounds(t *testing.T) {
 		{name: "unknown key custody", env: map[string]string{"SB_CREDENTIAL_KEY_CUSTODY": "hsm"}, want: "SB_CREDENTIAL_KEY_CUSTODY must be file or wrapped"},
 		{name: "wrapped custody with local provider", env: map[string]string{"SB_CREDENTIAL_KEY_CUSTODY": "wrapped"}, want: "needs an external SB_SECRET_PROVIDER"},
 		{name: "awskms without key", env: map[string]string{"SB_SECRET_PROVIDER": "awskms"}, want: "SB_SECRET_AWS_KMS_KEY_ID"},
+		{name: "aws decrypt keys without an aws key", env: map[string]string{"SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS": "key-a"}, want: "SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS needs SB_SECRET_AWS_KMS_KEY_ID"},
+		// An alias can point at another key later; the sweep names keys by id.
+		{name: "aws decrypt key by alias", env: map[string]string{"SB_SECRET_PROVIDER": "awskms", "SB_SECRET_AWS_KMS_KEY_ID": "alias/aerolvm", "SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS": "key-a,alias/old"}, want: `"alias/old" is not a key id or key ARN`},
+		{name: "aws decrypt key by alias ARN", env: map[string]string{"SB_SECRET_PROVIDER": "awskms", "SB_SECRET_AWS_KMS_KEY_ID": "key-b", "SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS": "arn:aws:kms:test-region:test-account:alias/old"}, want: "not a key id or key ARN"},
 		{name: "negative audit retention", env: map[string]string{"SB_SECRET_AUDIT_RETENTION_DAYS": "-1"}, want: "SB_SECRET_AUDIT_RETENTION_DAYS"},
 		{name: "deleted grace over a day", env: map[string]string{"SB_AUDIT_DELETED_GRACE": "25h"}, want: "SB_AUDIT_DELETED_GRACE must be <= 24h"},
 	}

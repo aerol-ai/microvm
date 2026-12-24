@@ -5,6 +5,7 @@ import (
 	"encoding/gob"
 	"io"
 	"reflect"
+	"strconv"
 	"testing"
 	"time"
 
@@ -26,7 +27,10 @@ import (
 // other since it has not expired. A rename of any name these use fails a
 // replay, or leaves another state than the one checked below.
 var storedNamesLog = []string{
-	`{"op":48,"active_version":{"fv":34,"expect_fv":0}}`,
+	// The active version is this build's, so every gate the entries below
+	// need is open. It moves with the build: a gate renumbered at a merge
+	// needs no edit here.
+	`{"op":48,"active_version":{"fv":` + strconv.Itoa(fsmOpsVersion) + `,"expect_fv":0}}`,
 	`{"op":31,"api_token":{"id":"tok_aaaaaaaaaaaa","name":"ci","role":"runner","owner_ref":"team:payments",` +
 		`"created_by":"oidc:corp:alice","created_at":"2026-01-01T00:00:00Z","expires_at":"2026-03-01T00:00:00Z",` +
 		`"secret_hash":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","signed":"Y3VzdG9tZXIgc2lnbmF0dXJl"}}`,

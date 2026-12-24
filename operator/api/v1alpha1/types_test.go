@@ -29,7 +29,7 @@ func TestDeepCopies(t *testing.T) {
 			Orchestrator: &OrchestratorSpec{
 				Remote: &RemoteOrchestratorSpec{Endpoints: []string{"link:443"}, CABundleSecret: &corev1.LocalObjectReference{Name: "ca"},
 					DataRing: &DataRingSpec{WrappedKeySecret: corev1.LocalObjectReference{Name: "w"}, KeyStoreSecret: corev1.LocalObjectReference{Name: "k"}, Provider: "vault", VaultTokenSecret: &corev1.LocalObjectReference{Name: "t"}}},
-				ControlOnly: &ControlOnlySpec{LinkEndpoints: []string{"link:443"}, LinkService: GatewayServiceSpec{Annotations: map[string]string{"a": "b"}}},
+				ControlOnly: &ControlOnlySpec{LinkEndpoints: []string{"link:443"}, LinkService: GatewayServiceSpec{Annotations: map[string]string{"a": "b"}}, UpgradeFromMin: "v0.9.0"},
 			},
 		},
 		Status: AerolClusterStatus{Rollout: &RolloutStatus{ID: "r"}, DataRing: &DataRingStatus{Kind: "Wrapped", Fingerprint: "f", Keys: []DataRingKey{{ID: 0, State: "current", Check: "c"}}, Rewrap: &DataRingRewrapStatus{Generation: 1, Phase: "Succeeded", PodsUpdated: 2, PodsTotal: 3}}, Conditions: []metav1.Condition{{Type: "Ready"}},

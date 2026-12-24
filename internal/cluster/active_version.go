@@ -168,8 +168,31 @@ func (c *Cluster) reconcileActiveVersion(ctx context.Context) {
 	cur := c.fsm.activeFVValue()
 	target, release := floor.fv, floor.release
 	if cur > 0 {
-		r, _ := c.fsm.rolloutView()
+		r, active := c.fsm.rolloutView()
 		if !rolloutTerminal(r) {
+			return
+		}
+		if active.Scoped {
+			// The version floor (ActiveVersion.Scoped): the FSM would
+			// apply this write as a no-op, so do not propose it. The live
+			// floor below is no stand-in for a data plane held on an older
+			// build: one that is down, restarting or unheard for one pass
+			// is not in it.
+			c.activeHold.hold(c.logger, fmt.Sprintf("scoped at %d", cur),
+				"cluster: "+activeVersionWaitsLog+" for a rollout's finalize: a rollout moved one half of the cluster, so only the finalize of a data-plane rollout, or of a rollout of every node, moves the version",
+				"active_fv", cur, "release", active.Release)
+			return
+		}
+		if c.link != nil && !c.link.witness.everHeard() {
+			// A remote data plane is in the member list only once a
+			// gateway reports it (link_sync.go). A leader that just
+			// started has no report yet, so its live floor holds only the
+			// servers, which may run a newer build (a servers-only
+			// rollout): moving to it would leave the whole data plane
+			// below the active version, with no placements.
+			c.activeHold.hold(c.logger, fmt.Sprintf("no gateway report at %d", cur),
+				"cluster: "+activeVersionWaitsLog+" for the first gateway report: until one comes, this leader does not know which build the data plane runs",
+				"active_fv", cur)
 			return
 		}
 		live, liveRelease := c.lowestLiveMemberFV()
@@ -357,6 +380,17 @@ func (c *Cluster) lowestLiveMemberFV() (int, string) {
 		}
 		if m.FSMOpsVersion < low {
 			low, release = m.FSMOpsVersion, m.Version
+		}
+	}
+	if c.link != nil {
+		// The witness too, not only the member list: a gateway's report
+		// lands in the witness first and in the member list a moment
+		// later (recordLinkReport), and the step must never see the
+		// report without its nodes (everHeard in reconcileActiveVersion).
+		for _, m := range c.link.witness.members(linkInternalURL) {
+			if m.Alive && m.FSMOpsVersion < low {
+				low, release = m.FSMOpsVersion, m.Version
+			}
 		}
 	}
 	return low, release

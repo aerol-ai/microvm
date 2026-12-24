@@ -65,6 +65,16 @@ type ActiveVersion struct {
 	// which counts only the servers (active_version.go). A finalize
 	// (RolloutID) or a later move counted every member.
 	FromFV int `json:"from_fv,omitempty"`
+	// Scoped is set by the finalize of a rollout of one half of the
+	// cluster (servers-only or data-plane) and cleared by the finalize of
+	// a rollout of every node. While it is set, the servers may run a
+	// newer build than the data plane, so only a rollout's finalize moves
+	// the version: an opSetActiveVersion changes nothing. The leader's
+	// step for that op weighs live members only, and a data plane that is
+	// down, restarting or unheard for one pass is not among them, on a
+	// cell with a link or without; the version would pass its build, and
+	// the version never goes down (rolloutScopeFSMOpsVersion).
+	Scoped bool `json:"scoped,omitempty"`
 }
 
 // ActiveVersionCommand is opSetActiveVersion: move the active version from
@@ -110,6 +120,10 @@ type RolloutRecord struct {
 	// retried node step never reuses a finished op.
 	Attempt int                           `json:"attempt,omitempty"`
 	Nodes   map[string]*RolloutNodeRecord `json:"nodes"`
+	// Scope is the half of the cluster the rollout moves
+	// (upgradewire.ScopeServers, ScopeDataPlane; empty is every node).
+	// Set only from rolloutScopeFSMOpsVersion.
+	Scope string `json:"scope,omitempty"`
 }
 
 // RolloutNodeRecord is one node's progress.
@@ -213,6 +227,56 @@ const rolloutForwardFSMOpsVersion = 28
 // version is kept out of Raft (removeObsoleteServers), so no replica that
 // would drop the mark applies an entry once the version is on.
 const rolloutCordonFSMOpsVersion = 29
+
+// rolloutScopeFSMOpsVersion: a rollout may move one half of the cluster
+// (RolloutRecord.Scope; plans/managed-sandbox-plane.md Phase 7 item 1, R1).
+// No new op, but four changes to how the rollout ops apply, so old and
+// new replicas must switch together:
+//
+//   - The finalize of a servers-only rollout leaves the active cluster
+//     version where it is, whatever version the entry carries: the data
+//     plane still runs the older build, and a member below the active
+//     version gets no placements. This is the version floor.
+//   - The finalize of a rollout of one half sets ActiveVersion.Scoped,
+//     and an opSetActiveVersion changes nothing until a finalize of
+//     every node clears it: the floor holds while the data plane is down.
+//   - An apply of the whole cluster or the data plane to the target a
+//     servers-only rollout has finalized starts a new rollout; an apply
+//     whose scope differs from the rollout in flight is refused
+//     (decideRollout).
+//   - A node a join adds goes into the rollout only if the scope holds
+//     its tier.
+//
+// An older build drops the field, so it would apply each of these the old
+// way. The leader writes a scope only once the active version is this one
+// (ApplyRollout), and the FSM reads it only from then on
+// (rolloutScopeLocked), so a log written below the version replays as it
+// first applied. A server below the active version is kept out of Raft
+// (removeObsoleteServers). The cost: a cluster's first rollout to a
+// build with scopes moves every node, and only its finalize turns
+// scopes on (one full wave first).
+const rolloutScopeFSMOpsVersion = 32
+
+// rolloutScopeLocked is the scope an apply entry carries, read only from
+// rolloutScopeFSMOpsVersion: below it, every replica applies the entry as
+// one for the whole cluster, as an older build does. Caller holds f.mu.
+func (f *placementFSM) rolloutScopeLocked(rec *RolloutRecord) string {
+	if rec == nil || f.activeFVValue() < rolloutScopeFSMOpsVersion {
+		return upgradewire.ScopeAll
+	}
+	return rec.Scope
+}
+
+// scopeHoldsTier reports whether a rollout of scope moves a node of tier.
+func scopeHoldsTier(scope, tier string) bool {
+	switch scope {
+	case upgradewire.ScopeServers:
+		return tier == rolloutTierServer
+	case upgradewire.ScopeDataPlane:
+		return tier != rolloutTierServer
+	}
+	return true
+}
 
 // rolloutDrainAppliesLocked is opSetNodeDrainState's part in the rollout
 // record (rolloutCordonFSMOpsVersion). It reports false for a drain write
@@ -338,7 +402,7 @@ func (f *placementFSM) applySetActiveVersionLocked(cmd command) (any, error) {
 	if cur != nil {
 		curFV = cur.FV
 	}
-	if in.ExpectFV != curFV || in.FV < curFV {
+	if in.ExpectFV != curFV || in.FV < curFV || (cur != nil && cur.Scoped) {
 		return activeVersionApplyResult{Active: derefActive(cur)}, nil
 	}
 	if cur != nil && in.FV == curFV && in.Release == cur.Release {
@@ -395,11 +459,11 @@ func (f *placementFSM) applyRolloutCommandLocked(cmd command) (any, error) {
 		// refused, nothing changes.
 		return rolloutApplyResult{Verdict: refusedIn(stateOf(cur), "the rollout changed; read it again", ""), Rollout: cloneRollout(cur)}, nil
 	}
-	target := in.Target
+	target, scope := in.Target, upgradewire.ScopeAll
 	if in.Event == evApply && in.New != nil {
-		target = in.New.TargetVersion
+		target, scope = in.New.TargetVersion, f.rolloutScopeLocked(in.New)
 	}
-	v := decideRollout(cur, rolloutEvent{Kind: in.Event, Target: target})
+	v := decideRollout(cur, rolloutEvent{Kind: in.Event, Target: target, Scope: scope})
 	stamp := cmd.StampUnixNano
 	switch v.Outcome {
 	case outcomeRefused, outcomeExisting, outcomeNoop:
@@ -409,6 +473,7 @@ func (f *placementFSM) applyRolloutCommandLocked(cmd command) (any, error) {
 			return nil, fmt.Errorf("placementFSM: a new rollout needs its record")
 		}
 		next := cloneRollout(in.New)
+		next.Scope = scope
 		next.State = upgradewire.StateStaging
 		next.Direction = upgradewire.DirectionUpgrade
 		next.CreatedUnixNano, next.UpdatedUnixNano, next.StateUnixNano = stamp, stamp, stamp
@@ -470,16 +535,25 @@ func (f *placementFSM) applyRolloutCommandLocked(cmd command) (any, error) {
 		case evResume, evStop:
 			next.Error = in.Error
 		case evFinalize:
-			if in.Active != nil && in.Active.FV > 0 {
+			// The version floor (rolloutScopeFSMOpsVersion): the servers
+			// run ahead, the data plane holds the version.
+			if in.Active != nil && in.Active.FV > 0 && next.Scope != upgradewire.ScopeServers {
 				curFV := f.activeFVValue()
 				if in.Active.FV >= curFV {
 					a := *in.Active
 					a.RolloutID = next.ID
 					a.SetUnixNano = stamp
 					a.FromFV = curFV
+					a.Scoped = false
 					f.activeVersion = &a
 					f.publishActiveLocked()
 				}
+			}
+			if next.Scope != upgradewire.ScopeAll && f.activeVersion != nil {
+				// Only a finalize of every node levels the halves.
+				a := *f.activeVersion
+				a.Scoped = true
+				f.activeVersion = &a
 			}
 		}
 		f.rollout = next
@@ -530,6 +604,9 @@ func (f *placementFSM) applyRolloutNodeLocked(cmd command) (any, error) {
 		}
 		if f.isDeniedLocked(in.NodeID) {
 			return rolloutApplyResult{Verdict: refusedIn(next.State, fmt.Sprintf("node %s was deleted", in.NodeID), ""), Rollout: cloneRollout(cur)}, nil
+		}
+		if !scopeHoldsTier(next.Scope, in.Add.Tier) {
+			return rolloutApplyResult{Verdict: refusedIn(next.State, fmt.Sprintf("node %s is a %s node, outside the %s rollout", in.NodeID, in.Add.Tier, next.Scope), ""), Rollout: cloneRollout(cur)}, nil
 		}
 		add := *in.Add
 		add.NodeID = in.NodeID
@@ -712,6 +789,7 @@ func RolloutAPIView(r *RolloutRecord, active ActiveVersion) *upgradewire.Rollout
 		UpdatedAt: time.Unix(0, r.UpdatedUnixNano).UTC(), Error: r.Error,
 		ActiveVersion: active.Release, ActiveFSMOpsVersion: active.FV,
 		KeepsOperatorCordons: active.FV >= rolloutCordonFSMOpsVersion,
+		Scope:                r.Scope,
 		Nodes:                []upgradewire.RolloutNode{},
 	}
 	for _, n := range r.sortedNodes() {

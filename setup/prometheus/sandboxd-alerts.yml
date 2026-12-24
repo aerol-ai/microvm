@@ -758,6 +758,38 @@ groups:
           description: "{{ $labels.instance }} refused every join for 15 minutes. aerolvm_join_attempts_total{key=\"failure\"} carries the reason in key2 (token_invalid, token_expired, dial_back, version, rate_limited, ...); the audit log names each caller's address and token id."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md"
 
+      # The Raft transport requires a server certificate
+      # (internal/cluster/raft_peer.go). A certificate that names no role
+      # (cluster-sign-node.sh) is still taken while the cluster holds no
+      # record of the node, and counted: this alert says the cluster can
+      # not yet turn on SB_CLUSTER_RAFT_REQUIRE_ROLE. It clears once every
+      # server's certificate names its role.
+      - alert: SandboxdClusterRaftLegacyCertificates
+        expr: sum by (instance) (increase(aerolvm_cluster_raft_legacy_cert_handshakes_total[1h])) > 0
+        for: 1h
+        labels:
+          severity: warning
+          component: cluster-mtls
+        annotations:
+          summary: "A Raft peer's certificate names no role"
+          description: "{{ $labels.instance }} took a Raft connection from a certificate with no role in the last hour (its log names the peer). Run `sandboxd adopt` on the servers so their certificates renew with a role, then set SB_CLUSTER_RAFT_REQUIRE_ROLE=true."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#raft-peer-certificates"
+
+      # Refused Raft connections, by reason in key: not_server,
+      # record_not_server, no_role, tombstoned, wrong_node, no_node_id. A
+      # healthy cluster refuses none; a removed server that still runs is
+      # the usual cause.
+      - alert: SandboxdClusterRaftPeerRefused
+        expr: sum by (instance, key) (increase(aerolvm_cluster_raft_peer_refusals_total[15m])) > 0
+        for: 15m
+        labels:
+          severity: warning
+          component: cluster-mtls
+        annotations:
+          summary: "sandboxd is refusing Raft connections"
+          description: "{{ $labels.instance }} refused Raft connections ({{ $labels.key }}) for 15 minutes. Its log names the peer and the reason."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#raft-peer-certificates"
+
       # Provider boot/runtime canary (local always ok; awskms wrap/unwrap).
       - alert: SandboxdSecretProviderCanaryFailing
         expr: aerolvm_secret_provider_canary_ok == 0
@@ -1192,8 +1224,9 @@ groups:
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/identity-and-access.md#patscopedrift"
 
       # The token mirror on a worker or ingress node has not synced from
-      # the server tier. Past SB_IDENTITY_MAX_STALE (60s) the node refuses
-      # API tokens with 503; metrics.read scrapes keep working (D16).
+      # the server tier. Past SB_IDENTITY_MAX_STALE (60s; 6h on a
+      # remote-mode node) the node refuses API tokens with 503;
+      # metrics.read scrapes keep working (D16).
       - alert: SandboxdIdentityMirrorStale
         expr: max by (instance) (aerolvm_identity_mirror_age_seconds) > 30
         for: 2m
@@ -1202,11 +1235,14 @@ groups:
           component: identity
         annotations:
           summary: "API token mirror is falling behind"
-          description: "The token mirror on {{ $labels.instance }} is {{ $value }}s old (it polls every 5s). At 60s the node refuses API tokens with 503."
+          description: "The token mirror on {{ $labels.instance }} is {{ $value }}s old (it polls every 5s). Past SB_IDENTITY_MAX_STALE (60s, or 6h on a node whose control cell is remote) the node refuses API tokens with 503."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/identity-and-access.md#mirrorstale"
 
+      # Past the node's own limit (aerolvm_identity_mirror_max_stale_seconds),
+      # not a fixed 60s: a remote-mode node keeps tokens working 6h into a
+      # cut. A node too old to publish the limit is held to 60s.
       - alert: SandboxdIdentityMirrorRefusingTokens
-        expr: max by (instance) (aerolvm_identity_mirror_age_seconds) > 60
+        expr: max by (instance) (aerolvm_identity_mirror_age_seconds) > max by (instance) (aerolvm_identity_mirror_max_stale_seconds or aerolvm_identity_mirror_age_seconds * 0 + 60)
         for: 1m
         labels:
           severity: critical
@@ -1537,3 +1573,56 @@ groups:
           summary: "clients keep sending sandbox calls to an orchestrator node"
           description: "{{ $labels.instance }} serves no sandbox routes (SB_CLUSTER_SERVE_SANDBOX_ROUTES=false) and has answered sandbox calls with 421 for 10 minutes. A load balancer or DNS name points clients at the orchestrator instead of a gateway."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#sandbox-route-refused-sandboxdsandboxrouterefused"
+
+  - name: sandboxd.fleet-tickets
+    interval: 30s
+    rules:
+      # The ticket term fence holds while the servers' clocks are within
+      # 10 s of each other; 5 s leaves time to fix the clock first. Each
+      # skew alert reads a host's clock against the Prometheus server's: a
+      # clock value read during the scrape, less the scrape's timestamp, so
+      # the Prometheus host must keep good time too. Not
+      # node_timex_offset_seconds, which node-mixin's NodeClockSkewDetected
+      # reads: the Linux kernel holds that within 0.5 s, and chrony leaves
+      # it at 0, so it never shows a clock 7 s off.
+      #
+      # sandboxd's own clock (aerolvm_time_seconds): every install that
+      # scrapes sandboxd has this check.
+      - alert: SandboxdClockSkew
+        expr: abs(aerolvm_time_seconds - timestamp(aerolvm_time_seconds)) > 5
+        for: 2m
+        labels:
+          severity: warning
+          component: fleet-tickets
+        annotations:
+          summary: "a host's clock is more than 5 seconds off"
+          description: "{{ $labels.instance }}'s clock has been {{ $value }} s from the Prometheus server's clock for 2 minutes. On a cell server this matters for fleet tickets: the replay fence holds while the servers' clocks are within 10 seconds of each other. Fix the time source. If the skew passed 10 seconds, treat tickets taken around a leader election in that time as possibly run twice."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md#clock-skew-sandboxdclockskew"
+      # The same check on node_exporter's clock (node_time_seconds), for
+      # hosts that run it.
+      - alert: SandboxdServerClockOffset
+        expr: abs(node_time_seconds - timestamp(node_time_seconds)) > 5
+        for: 2m
+        labels:
+          severity: warning
+          component: fleet-tickets
+        annotations:
+          summary: "a host's clock is more than 5 seconds off"
+          description: "{{ $labels.instance }}'s clock has been {{ $value }} s from the Prometheus server's clock for 2 minutes. On a cell server this matters for fleet tickets: the replay fence holds while the servers' clocks are within 10 seconds of each other. Fix the time source. If the skew passed 10 seconds, treat tickets taken around a leader election in that time as possibly run twice."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md#server-clock-far-off-sandboxdserverclockoffset"
+      # A host that stops syncing drifts slowly, so the skew alerts fire
+      # only once it is 5 s off. This one says sooner that the sync
+      # stopped: the kernel says unsynced, and its error bound has reached
+      # its 16 s cap. The bound grows 0.5 ms a second while unsynced, so it
+      # gets there about 9 hours after the last sync. node-mixin's
+      # NodeClockNotSynchronising check.
+      - alert: SandboxdServerClockNotSynced
+        expr: min_over_time(node_timex_sync_status[5m]) == 0 and node_timex_maxerror_seconds >= 16
+        for: 10m
+        labels:
+          severity: warning
+          component: fleet-tickets
+        annotations:
+          summary: "a host's clock stopped syncing to a time source"
+          description: "{{ $labels.instance }} stopped syncing its clock to a time source some time ago: the kernel says it is not synced, and its error bound has reached its 16 s cap, which takes about 9 hours from the last sync. The clock drifts meanwhile. On a cell server this matters for fleet tickets: the replay fence holds while the servers' clocks are within 10 seconds of each other. Fix the time source, then check how far the clock drifted."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md#server-clock-not-synced-sandboxdserverclocknotsynced"

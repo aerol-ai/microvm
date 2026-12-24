@@ -7,6 +7,7 @@ import (
 	"errors"
 	"expvar"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -125,23 +126,41 @@ type ClusterTLS struct {
 	// nodeID is extracted from the local node cert's required DNS/URI SAN of
 	// the form node:<id>.
 	nodeID string
+
+	// Role pins (ca_pins.go), all unset without SB_CLUSTER_CA_PINS_FILE.
+	// pinsPath is the file; pinsMark the stat of the one in use and
+	// pinsBadMark of the last refused one; pins what is in force; conns
+	// the live connections a change re-checks.
+	pinsPath    string
+	pinsMu      sync.RWMutex
+	pinsMark    string
+	pinsBadMark string
+	pins        atomic.Pointer[caPins]
+	conns       *pinnedConns
+	logger      *slog.Logger
 }
 
 // SelfRole is the role this node's own certificate names
 // (ExtractPeerRole), "" when it names none or cannot be read.
 func (t *ClusterTLS) SelfRole() string {
+	return ExtractPeerRole(t.selfLeaf())
+}
+
+// selfLeaf is this node's own certificate as the next handshake shows it;
+// nil when it cannot be read.
+func (t *ClusterTLS) selfLeaf() *x509.Certificate {
 	if t == nil {
-		return ""
+		return nil
 	}
 	cert, err := t.certificateForHandshake()
 	if err != nil {
-		return ""
+		return nil
 	}
 	leaf, err := leafCertificate(cert)
 	if err != nil {
-		return ""
+		return nil
 	}
-	return ExtractPeerRole(leaf)
+	return leaf
 }
 
 // NodeID returns the node-bound identity extracted from the local node cert.
@@ -191,39 +210,46 @@ func loadClusterTLS(dir string) (*ClusterTLS, error) {
 }
 
 func validateClusterNodeCertificate(cert *tls.Certificate, pool *x509.CertPool) (string, time.Time, error) {
+	nodeID, notAfter, _, err := verifyClusterNodeCertificate(cert, pool)
+	return nodeID, notAfter, err
+}
+
+// verifyClusterNodeCertificate is validateClusterNodeCertificate that also
+// returns the certificate's verified chains, which the role pins check.
+func verifyClusterNodeCertificate(cert *tls.Certificate, pool *x509.CertPool) (string, time.Time, [][]*x509.Certificate, error) {
 	leaf, err := leafCertificate(cert)
 	if err != nil {
-		return "", time.Time{}, err
+		return "", time.Time{}, nil, err
 	}
 	intermediates := x509.NewCertPool()
 	for _, raw := range cert.Certificate[1:] {
 		intermediate, err := x509.ParseCertificate(raw)
 		if err != nil {
-			return "", time.Time{}, fmt.Errorf("cluster tls: parse node certificate chain: %w", err)
+			return "", time.Time{}, nil, fmt.Errorf("cluster tls: parse node certificate chain: %w", err)
 		}
 		intermediates.AddCert(intermediate)
 	}
-	verify := func(usage x509.ExtKeyUsage) error {
-		_, err := leaf.Verify(x509.VerifyOptions{
+	verify := func(usage x509.ExtKeyUsage) ([][]*x509.Certificate, error) {
+		return leaf.Verify(x509.VerifyOptions{
 			Roots:         pool,
 			Intermediates: intermediates,
 			DNSName:       clusterServerName,
 			CurrentTime:   time.Now(),
 			KeyUsages:     []x509.ExtKeyUsage{usage},
 		})
-		return err
 	}
-	if err := verify(x509.ExtKeyUsageServerAuth); err != nil {
-		return "", time.Time{}, fmt.Errorf("cluster tls: verify node certificate for server authentication: %w", err)
+	chains, err := verify(x509.ExtKeyUsageServerAuth)
+	if err != nil {
+		return "", time.Time{}, nil, fmt.Errorf("cluster tls: verify node certificate for server authentication: %w", err)
 	}
-	if err := verify(x509.ExtKeyUsageClientAuth); err != nil {
-		return "", time.Time{}, fmt.Errorf("cluster tls: verify node certificate for client authentication: %w", err)
+	if _, err := verify(x509.ExtKeyUsageClientAuth); err != nil {
+		return "", time.Time{}, nil, fmt.Errorf("cluster tls: verify node certificate for client authentication: %w", err)
 	}
 	nodeID := ExtractPeerNodeID(leaf)
 	if nodeID == "" {
-		return "", time.Time{}, errors.New("cluster tls: node certificate requires a node:<id> SAN")
+		return "", time.Time{}, nil, errors.New("cluster tls: node certificate requires a node:<id> SAN")
 	}
-	return nodeID, leaf.NotAfter, nil
+	return nodeID, leaf.NotAfter, chains, nil
 }
 
 func earliestPEMCertificateExpiry(raw []byte) (time.Time, error) {
@@ -356,12 +382,21 @@ func (t *ClusterTLS) serverConfig() *tls.Config {
 		ClientAuth: tls.RequireAndVerifyClientCert,
 		ClientCAs:  t.caPool,
 		MinVersion: tls.VersionTLS12,
+		// With role pins, no session tickets: a resumed session would carry
+		// the chains checked when it began. Go runs VerifyConnection on a
+		// resumption too, so the pins would still apply, but this way every
+		// connection shows its chain afresh. Our clients keep no session
+		// cache, so nothing is lost.
+		SessionTicketsDisabled: t.pinned(),
 		// Apply to both HTTP and Raft listeners: a CA-valid generic client
 		// certificate is not a node credential. Higher HTTP layers additionally
 		// bind this identity to live membership in enterprise mode.
 		VerifyConnection: func(cs tls.ConnectionState) error {
 			if len(cs.PeerCertificates) == 0 || ExtractPeerNodeID(cs.PeerCertificates[0]) == "" {
 				return errors.New("cluster tls: peer certificate requires a node:<id> SAN")
+			}
+			if t.pinned() {
+				return t.checkPeerChains(cs.VerifiedChains)
 			}
 			return nil
 		},
@@ -374,7 +409,7 @@ func (t *ClusterTLS) serverConfig() *tls.Config {
 // peer's cert must chain to the cluster CA — public CAs are never trusted on
 // these channels.
 func (t *ClusterTLS) clientConfig() *tls.Config {
-	return &tls.Config{
+	cfg := &tls.Config{
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 			return t.certificateForHandshake()
 		},
@@ -386,6 +421,14 @@ func (t *ClusterTLS) clientConfig() *tls.Config {
 		// binding is added by ClientForPeer when dialing a known member.
 		ServerName: clusterServerName,
 	}
+	if t.pinned() {
+		// The dialed node's role must come from a CA its pins allow: a
+		// gateway never forwards to a worker Aerol's sub-CA signed.
+		cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			return t.checkPeerChains(cs.VerifiedChains)
+		}
+	}
+	return cfg
 }
 
 // certificateForHandshake reloads an atomically replaced node.crt/node.key on
@@ -424,9 +467,17 @@ func (t *ClusterTLS) certificateForHandshake() (*tls.Certificate, error) {
 	if err != nil {
 		return t.lastGoodCertificate(fmt.Errorf("cluster tls: reload node keypair: %w", err))
 	}
-	nodeID, expiry, err := validateClusterNodeCertificate(&cert, t.caPool)
+	nodeID, expiry, chains, err := verifyClusterNodeCertificate(&cert, t.caPool)
 	if err != nil {
 		return t.lastGoodCertificate(err)
+	}
+	// A renewed certificate the pins refuse would be refused by every
+	// peer: keep the last good one, which still works until it expires,
+	// and let the reload counter page.
+	if p := t.pins.Load(); p != nil {
+		if err := p.check(chains); err != nil {
+			return t.lastGoodCertificate(fmt.Errorf("cluster tls: rotated certificate fails the ca pins file: %w", err))
+		}
 	}
 	if nodeID != t.nodeID {
 		return t.lastGoodCertificate(fmt.Errorf("cluster tls: rotated certificate identity %q does not match node id %q", nodeID, t.nodeID))
@@ -485,12 +536,23 @@ func ClientForPeer(base *http.Client, expectedNodeID string) *http.Client {
 		}
 		return fmt.Errorf("cluster tls: peer node id mismatch: want node:%s", want)
 	}
-	cloned := tr.Clone()
-	cloned.TLSClientConfig = tlsCfg
 	return &http.Client{
-		Transport:     cloned,
+		Transport:     peerTransport(tr, tlsCfg),
 		CheckRedirect: base.CheckRedirect,
 		Jar:           base.Jar,
 		Timeout:       base.Timeout,
 	}
+}
+
+// peerTransport is tr cloned with cfg as its TLS config. Every clone of a
+// peer transport goes through here: a tracked transport (role pins) dials
+// TLS itself with its own config, so a clone that kept the copied dial
+// would dial with tr's config and skip cfg's checks (4h review F1).
+func peerTransport(tr *http.Transport, cfg *tls.Config) *http.Transport {
+	cloned := tr.Clone()
+	cloned.TLSClientConfig = cfg
+	if tr.DialTLSContext != nil {
+		trackClone(tr, cloned)
+	}
+	return cloned
 }

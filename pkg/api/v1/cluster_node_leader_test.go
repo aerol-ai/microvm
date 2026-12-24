@@ -22,7 +22,9 @@ type leaderView struct {
 	localLimit int
 	view       cluster.NodeDetail
 	err        error
-	asked      []string
+	// readyErr is the leader read gate's answer (cluster.LeaderReadGate).
+	readyErr error
+	asked    []string
 }
 
 func (v *leaderView) LocalNodeDetail(_ context.Context, _ string, limit int) (cluster.NodeDetail, error) {
@@ -34,6 +36,8 @@ func (v *leaderView) LeaderNodeDetail(_ context.Context, id string, _ int) (clus
 	v.asked = append(v.asked, id)
 	return v.view, v.err
 }
+
+func (v *leaderView) LeaderReadReady(context.Context) error { return v.readyErr }
 
 // leaderNodeStub is a server that can read its own copy and ask the
 // leader's; leader names the raft leader, self this server.
@@ -85,6 +89,8 @@ func TestInternalNodeDetailAnswersOnlyOnTheLeader(t *testing.T) {
 	}
 	follower := &leaderNodeStub{nodeStubCluster: newNodeStub(), leaderView: &leaderView{local: known}, leader: "srv-1", self: "srv-2"}
 	noLeader := &leaderNodeStub{nodeStubCluster: newNodeStub(), leaderView: &leaderView{local: known}, self: "srv-2"}
+	notReady := onLeader(cluster.NodeDetail{}, cluster.ErrUnknownNode)
+	notReady.readyErr = cluster.ErrLeaderReadNotReady
 	for _, tc := range []struct {
 		name string
 		c    cluster.Client
@@ -95,11 +101,15 @@ func TestInternalNodeDetailAnswersOnlyOnTheLeader(t *testing.T) {
 		{"a follower", follower, at("wkr-1", "", "srv-3", "server"), http.StatusServiceUnavailable, "not leader"},
 		{"no leader", noLeader, at("wkr-1", "", "srv-3", "server"), http.StatusServiceUnavailable, "not leader"},
 		{"a worker asks", onLeader(known, nil), at("wkr-1", "", "wkr-2", "worker"), http.StatusForbidden, "only a server"},
+		{"a gateway asks", onLeader(known, nil), at("wkr-1", "", "gw-2", cluster.JoinRoleIngress), http.StatusForbidden, "only a server"},
 		{"a peer with no role", onLeader(known, nil), at("wkr-1", "", "wkr-2", ""), http.StatusForbidden, "only a server"},
 		{"a node with no copy to read", newNodeStub(), at("wkr-1", "", "srv-2", "server"), http.StatusServiceUnavailable, "not a cluster server"},
 		{"an empty id", onLeader(known, nil), at(" ", "", "srv-2", "server"), http.StatusBadRequest, "invalid node id"},
 		{"an id longer than any node", onLeader(known, nil), at(strings.Repeat("a", enrollNodeIDMaxBytes+1), "", "srv-2", "server"), http.StatusBadRequest, "invalid node id"},
 		{"the leader not caught up", onLeader(cluster.NodeDetail{}, cluster.ErrNotCaughtUp), at("wkr-1", "", "srv-2", "server"), http.StatusServiceUnavailable, "catching up"},
+		// Right after an election, before its term's barrier returned: its
+		// copy may not hold a node an earlier leader admitted.
+		{"the leader not ready", notReady, at("wkr-1", "", "srv-2", "server"), http.StatusServiceUnavailable, "election"},
 		{"the read failed", onLeader(cluster.NodeDetail{}, errors.New("boom")), at("wkr-1", "", "srv-2", "server"), http.StatusInternalServerError, "node read failed"},
 	} {
 		if rr := read(tc.c, tc.req); rr.Code != tc.code || !strings.Contains(rr.Body.String(), tc.text) {
