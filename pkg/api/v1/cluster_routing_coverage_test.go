@@ -489,6 +489,7 @@ func TestClusterCreateWrapLocalImageCoverageBranches(t *testing.T) {
 		h, _ := newClusterCreateHarness(t, rt, fake)
 		req := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", strings.NewReader(builtBody))
 		req.Header.Set(clusterCreateTargetHeader, "worker-b")
+		req.Header.Set(cluster.HeaderForwarded, "1")
 		rr := httptest.NewRecorder()
 		h.clusterCreateWrap(rr, req)
 		if rr.Code == http.StatusBadRequest && strings.Contains(rr.Body.String(), clusterCreateIDHeader) {

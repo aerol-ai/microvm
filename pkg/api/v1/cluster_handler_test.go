@@ -605,6 +605,7 @@ func TestClusterCreateWrapForwardedRequiresCreateIDHeader(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", strings.NewReader(`{"image":"alpine"}`))
 	req.Header.Set(clusterCreateTargetHeader, "node-a")
+	req.Header.Set(cluster.HeaderForwarded, "1")
 	// no clusterCreateIDHeader
 	rr := httptest.NewRecorder()
 	h.clusterCreateWrap(rr, req)
@@ -632,6 +633,7 @@ func TestClusterCreateWrapRejectsCreateForwardedToWrongNode(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", strings.NewReader(`{"image":"alpine"}`))
 	req.Header.Set(clusterCreateTargetHeader, "node-b")
+	req.Header.Set(cluster.HeaderForwarded, "1")
 	rr := httptest.NewRecorder()
 	h.clusterCreateWrap(rr, req)
 

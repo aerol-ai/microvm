@@ -109,6 +109,7 @@ func TestPrepareSendsVolumeCreatesToServers(t *testing.T) {
 	run(r, models.CreateSandboxRequest{Image: "alpine:3.20"})
 	r = teamRequest(`{}`)
 	r.Header.Set(HeaderTarget, "wkr-1")
+	r.Header.Set(cluster.HeaderForwarded, "1")
 	r.Header.Set(HeaderID, "sb-1")
 	run(r, volumeCreate)
 	if len(stub.sent) != 2 {
