@@ -1068,10 +1068,10 @@ func TestServeAuditWithoutHook(t *testing.T) {
 }
 
 // testCell is a cell's servers in one process: who leads, each server's
-// term start as leader, the gossip index, and a forward served on the
-// target's handler as the cluster's node-pinned mTLS forward delivers it
-// (the sender's server certificate, the forward marker, Authorization and
-// the body as sent).
+// term start as leader, the gossip index, and a forward through the real
+// peer proxy (cluster.NewPeerForwarder), served on the target's handler as
+// its internal listener delivers it (from the sender's server certificate,
+// as a live peer).
 type testCell struct {
 	cfg      config.Config
 	leader   string
@@ -1119,11 +1119,29 @@ func (c *testCell) start(id string) {
 
 func (c *testCell) forward(self string, target cluster.Endpoint, w http.ResponseWriter, r *http.Request) {
 	c.forwards = append(c.forwards, self+">"+target.NodeID)
-	fwd := r.Clone(r.Context())
-	fwd.TLS = peerTLSRole(self, controlplane.NodeRoleServer)
-	fwd.Header.Set(cluster.HeaderForwarded, "1")
-	fwd.RemoteAddr = "10.0.0.2:7001"
-	c.handlers[target.NodeID].ServeHTTP(w, fwd)
+	deliver := cellTransport{h: c.handlers[target.NodeID], self: self}
+	cluster.NewPeerForwarder(self, func(string) *http.Client { return &http.Client{Transport: deliver} })(target, w, r)
+}
+
+// cellTransport hands the peer proxy's request to the target's handler
+// in process, as the target's internal listener would.
+type cellTransport struct {
+	h    http.Handler
+	self string
+}
+
+func (t cellTransport) RoundTrip(out *http.Request) (*http.Response, error) {
+	in := out.Clone(cluster.ContextWithInternalPeer(out.Context(), t.self))
+	in.TLS = peerTLSRole(t.self, controlplane.NodeRoleServer)
+	in.RemoteAddr = "10.0.0.2:7001"
+	in.RequestURI = out.URL.RequestURI()
+	if in.Body == nil {
+		// A server always hands its handler a body.
+		in.Body = http.NoBody
+	}
+	rec := httptest.NewRecorder()
+	t.h.ServeHTTP(rec, in)
+	return rec.Result(), nil
 }
 
 // leaderSinceLongAgo puts s's term start an hour back, for a test about

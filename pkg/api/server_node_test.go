@@ -372,3 +372,38 @@ func TestServerNodeFailureMapping(t *testing.T) {
 		t.Errorf("role_unavailable: Retry-After %d", f.retryAfter)
 	}
 }
+
+// A follower forwards a server-node call or a ticket to the leader through
+// the real peer proxy, which keeps its forward marker whatever the client's
+// Connection header names. A call that drops its own credential that way
+// reaches the leader as a forward with no credential: 401, and nothing
+// runs. The control shows the leader would run a call from s-2's
+// certificate alone as the server it is.
+func TestServerNodeForwardKeepsItsMarker(t *testing.T) {
+	callers := newServerNodeCallers(t)
+	cell := newServerNodeCell(remoteCellConfig(ticketKey(1)), callers)
+	control := newTicketRequest(http.MethodDelete, "/v1/cluster/nodes/s-3", "")
+	control.TLS = peerTLSRole("s-2", controlplane.NodeRoleServer)
+	control = control.WithContext(cluster.ContextWithInternalPeer(control.Context(), "s-2"))
+	if rec := serveReq(cell.handlers["s-1"], control); rec.Code != http.StatusAccepted {
+		t.Fatalf("control: a certificate-only call from s-2: %d %s, want 202", rec.Code, rec.Body.String())
+	}
+	ran := len(cell.ran["s-1"]())
+	ticket := bearerOf(t, ticketKey(1), ticketFor(t, newTicketRequest(http.MethodDelete, "/v1/cluster/nodes/s-3", ""), "", "server.delete"))
+	for _, bearer := range []string{callers.admin, ticket} {
+		for _, conn := range []string{"Authorization, X-Cluster-Forwarded", "authorization, x-cluster-forwarded, " + cluster.PeerNodeIDHeader} {
+			req := newTicketRequest(http.MethodDelete, "/v1/cluster/nodes/s-3", "")
+			req.Header.Set("Authorization", "Bearer "+bearer)
+			req.Header.Set("Connection", conn)
+			if rec := serveReq(cell.handlers["s-2"], req); rec.Code != http.StatusUnauthorized {
+				t.Errorf("Connection %q: %d %s, want 401 at the leader", conn, rec.Code, rec.Body.String())
+			}
+		}
+	}
+	if len(cell.ran["s-1"]()) != ran || len(cell.ran["s-2"]()) != 0 {
+		t.Fatalf("a call ran: leader %d, follower %d", len(cell.ran["s-1"]())-ran, len(cell.ran["s-2"]()))
+	}
+	if len(cell.forwards) == 0 {
+		t.Fatal("nothing went through the peer proxy")
+	}
+}
