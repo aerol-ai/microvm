@@ -307,7 +307,10 @@ func TestFSMSignInRefusesShapes(t *testing.T) {
 		{"a proposer with a line separator", putProposal("p", 0, "f", "console:\u2028x")},
 		{"a proposer with a bidi override", putProposal("p", 0, "f", "console:\u202ex")},
 		{"a proposer with a zero-width space", putProposal("p", 0, "f", "console:\u200bx")},
-		{"a proposer outside the apply's fixed text", putProposal("p", 0, "f", "console:\U0001F600")},
+		{"a proposer with a variation selector", putProposal("p", 0, "f", "console:x\ufe0f")},
+		{"a proposer with a tag character", putProposal("p", 0, "f", "console:\U000E0041")},
+		{"a proposer in private use", putProposal("p", 0, "f", "console:\ue000")},
+		{"a proposer with a noncharacter", putProposal("p", 0, "f", "console:\uffff")},
 		{"no approval", command{Op: opApproveSignIn}},
 		{"neither a proposal nor a file", command{Op: opApproveSignIn, SignInApprove: &SignInApproveWrite{Version: 1, ContentSHA256: hash, Approval: []byte("s")}}},
 		{"both a proposal and a file", command{Op: opApproveSignIn, SignInApprove: &SignInApproveWrite{ProposalID: "p", Content: []byte("f"), Version: 1, ContentSHA256: hash, Approval: []byte("s")}}},
@@ -325,6 +328,14 @@ func TestFSMSignInRefusesShapes(t *testing.T) {
 		}
 		if f.signInSnapshotLocked() != nil {
 			t.Errorf("%s: a refused write changed the state", tc.name)
+		}
+	}
+	// Names in any script are taken (P3-30): the rule refuses only what
+	// prints wrong or not at all.
+	for script, name := range realNames {
+		f := newPlacementFSM()
+		if err, _ := applySignInAt(t, f, 1, t0, putProposal("p", 0, "f", "console:"+name)).(error); err != nil {
+			t.Errorf("a proposer named in %s = %v", script, err)
 		}
 	}
 	// A lone 0x9B (a terminal's CSI) is invalid UTF-8. JSON carries it to
@@ -567,12 +578,13 @@ func TestWriteSignIn(t *testing.T) {
 		t.Fatalf("a bad id = %v", err)
 	}
 	// The proposer by both rules (P3-29): this build's tables before the
-	// log, and the apply's fixed rule, which reads none.
+	// log, which refuse all the apply's fixed rule refuses, then the
+	// apply's own check, here for its bound.
 	if _, err := c.ProposeSignIn(ctx, SignInProposalWrite{ID: "p9", Content: []byte("f"), Proposer: "console:\u202eexe"}); !errors.Is(err, ErrSignInInvalid) || !strings.Contains(err.Error(), "Unicode tables") {
 		t.Fatalf("a bidi override in the proposer = %v", err)
 	}
-	if _, err := c.ProposeSignIn(ctx, SignInProposalWrite{ID: "p9", Content: []byte("f"), Proposer: "console:\U0001F600"}); !errors.Is(err, ErrSignInInvalid) || strings.Contains(err.Error(), "Unicode tables") {
-		t.Fatalf("a proposer outside the fixed text = %v", err)
+	if _, err := c.ProposeSignIn(ctx, SignInProposalWrite{ID: "p9", Content: []byte("f"), Proposer: strings.Repeat("p", maxSignInProposerLen+1)}); !errors.Is(err, ErrSignInInvalid) || strings.Contains(err.Error(), "Unicode tables") {
+		t.Fatalf("a proposer over the bound = %v", err)
 	}
 	if _, err := c.ProposeSignIn(ctx, SignInProposalWrite{ID: "gone", Withdraw: true}); err != nil {
 		t.Fatalf("a withdraw of none = %v", err)

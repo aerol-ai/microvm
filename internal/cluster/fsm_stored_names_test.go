@@ -19,8 +19,12 @@ import (
 // current sign-in file, without a word. Each test below holds the names
 // as this build writes them; a rename fails here.
 
-// storedNamesLog is a signed token, a proposal and an approval, as a
-// server of this build writes them to the log.
+// storedNamesLog is a signed token, then each kind of sign-in entry, as a
+// server of this build writes them to the log: a proposal and its
+// approval, a Helm approval (with the base's hash), two proposals and the
+// approval of one, and the sweep's withdraw (if_expired), which keeps the
+// other since it has not expired. A rename of any name these use fails a
+// replay, or leaves another state than the one checked below.
 var storedNamesLog = []string{
 	`{"op":48,"active_version":{"fv":34,"expect_fv":0}}`,
 	`{"op":31,"api_token":{"id":"tok_aaaaaaaaaaaa","name":"ci","role":"runner","owner_ref":"team:payments",` +
@@ -30,7 +34,19 @@ var storedNamesLog = []string{
 	// content_sha256 is SHA-256 of "file-p1".
 	`{"op":61,"stamp_unix_nano":3600000000000001,"signin_approve":{"proposal_id":"p1","version":1,` +
 		`"content_sha256":"M9a7wnJDWIn4j3XKjAq57fu7afFwjL4MUbNKnnBv/s0=","approval":"c2lnLTE="}}`,
-	`{"op":60,"stamp_unix_nano":3600000000000002,"signin_proposal":{"id":"p2","base_version":1,"content":"ZmlsZS1wMg==","proposer":"console:bob"}}`,
+	// A Helm approval of "file-h2" on top of "file-p1": base_sha256 is
+	// SHA-256 of "file-p1", content_sha256 of "file-h2".
+	`{"op":61,"stamp_unix_nano":3600000000000002,"signin_approve":{"version":2,"content":"ZmlsZS1oMg==",` +
+		`"base_sha256":"M9a7wnJDWIn4j3XKjAq57fu7afFwjL4MUbNKnnBv/s0=",` +
+		`"content_sha256":"YDTELLkz35A5ccQ5v6qCM9UBwsloZ6HA+H6GAQynqeM=","approval":"c2lnLWgy"}}`,
+	`{"op":60,"stamp_unix_nano":3600000000000003,"signin_proposal":{"id":"p2","base_version":2,"content":"ZmlsZS1wMg==","proposer":"console:bob"}}`,
+	`{"op":60,"stamp_unix_nano":3600000000000004,"signin_proposal":{"id":"p3","base_version":2,"content":"ZmlsZS1wMw==","proposer":"console:carol"}}`,
+	// base_sha256 is SHA-256 of "file-h2", content_sha256 of "file-p3".
+	`{"op":61,"stamp_unix_nano":3600000000000005,"signin_approve":{"proposal_id":"p3","version":3,` +
+		`"base_sha256":"YDTELLkz35A5ccQ5v6qCM9UBwsloZ6HA+H6GAQynqeM=",` +
+		`"content_sha256":"CACgnXJsfCXFHbLWH0XKfKKrykoAHQTW3zr5bAC7v0E=","approval":"c2lnLTM="}}`,
+	// The sweep's withdraw: it drops only expired proposals, so p2 stays.
+	`{"op":60,"stamp_unix_nano":3600000000000006,"signin_proposal":{"id":"p2","withdraw":true,"if_expired":true}}`,
 }
 
 // storedNamesFSM replays storedNamesLog into a new FSM.
@@ -55,15 +71,16 @@ func TestStoredNamesInTheLog(t *testing.T) {
 	}
 	st := f.signInView()
 	cur := st.Current
-	if cur == nil || cur.Version != 1 || string(cur.Content) != "file-p1" || string(cur.Approval) != "sig-1" ||
-		cur.ProposalID != "p1" || cur.AppliedUnixNano != 3600000000000001 || !bytes.Equal(cur.ContentSHA256, sha([]byte("file-p1"))) {
+	if cur == nil || cur.Version != 3 || string(cur.Content) != "file-p3" || string(cur.Approval) != "sig-3" ||
+		cur.ProposalID != "p3" || cur.AppliedUnixNano != 3600000000000005 || !bytes.Equal(cur.ContentSHA256, sha([]byte("file-p3"))) {
 		t.Fatalf("the current file after a replay = %+v", cur)
 	}
 	if len(st.Proposals) != 1 {
 		t.Fatalf("proposals after a replay = %+v", st.Proposals)
 	}
-	if p := st.Proposals[0]; p.ID != "p2" || p.BaseVersion != 1 || string(p.Content) != "file-p2" || p.Proposer != "console:bob" ||
-		p.CreatedUnixNano != 3600000000000002 || p.ExpiresUnixNano != 3600000000000002+int64(SignInProposalTTL) {
+	if p := st.Proposals[0]; p.ID != "p2" || p.BaseVersion != 2 || string(p.Content) != "file-p2" || p.Proposer != "console:bob" ||
+		p.CreatedUnixNano != 3600000000000003 || p.ExpiresUnixNano != 3600000000000003+int64(SignInProposalTTL) ||
+		!bytes.Equal(p.ContentSHA256, sha([]byte("file-p2"))) {
 		t.Fatalf("the proposal after a replay = %+v", p)
 	}
 }
@@ -107,7 +124,7 @@ func TestStoredNamesInASnapshot(t *testing.T) {
 	if len(held.APITokens) != 1 || string(held.APITokens[0].Signed) != "customer signature" || held.APITokens[0].Role != "runner" {
 		t.Fatalf("the snapshot's tokens under these names = %+v", held.APITokens)
 	}
-	if held.SignIn == nil || held.SignIn.Current == nil || string(held.SignIn.Current.Approval) != "sig-1" ||
+	if held.SignIn == nil || held.SignIn.Current == nil || string(held.SignIn.Current.Approval) != "sig-3" ||
 		len(held.SignIn.Proposals) != 1 || held.SignIn.Proposals[0].Proposer != "console:bob" {
 		t.Fatalf("the snapshot's sign-in state under these names = %+v", held.SignIn)
 	}
