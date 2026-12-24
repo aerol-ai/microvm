@@ -395,6 +395,20 @@ func extractTemplateArtifactsFromLayer(body io.Reader, outDir string) (TemplateA
 				return manifest, fmt.Errorf("write the overlay image: %w", err)
 			}
 			overlayExtracted = true
+		case templateDiskRecordFilename:
+			// The disk's record (template_recreate.go), written again from
+			// what it decodes to, so only a record lands next to the disk.
+			// One that does not decode is left out: the template then looks
+			// old, a false alarm, never a missed one.
+			data, err := io.ReadAll(io.LimitReader(tr, maxTemplateDiskRecordBytes+1))
+			if err != nil {
+				return manifest, fmt.Errorf("read %s: %w", name, err)
+			}
+			if rec, ok := decodeTemplateDiskRecord(data); ok {
+				if err := writeTemplateDiskRecord(outDir, rec); err != nil {
+					return manifest, fmt.Errorf("write %s: %w", name, err)
+				}
+			}
 		default:
 			// Ignore anything else (future-compat: producer may add files).
 		}
