@@ -82,3 +82,9 @@ BYOC_LAB_NETEM= integration-tests/byoc-lab/lab.sh /tmp/byoc-lab netem
   and renew it.
 - **TLS on the API.** The lab's API forwarder passes plain HTTP, so B's
   install sets `insecureAPI: true`. Aerol's real API entry serves HTTPS.
+- **A wrapped data ring.** B holds its own key ring, apart from A's, but
+  the lab has no key store, so B's install sets `insecureDataRing: true`
+  and the operator makes a plain ring. A real install sets
+  `dataRing.wrappedKeySecret` and `dataRing.keyStoreSecret`. A's servers
+  are not a stand-in: they hold the control ring alone, as a real cell's
+  do, and the lab leaves `controlOnly.insecureSharedRing` off.

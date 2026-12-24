@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/observability"
+	"github.com/aerol-ai/microvm/pkg/ringwire"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -17,8 +18,8 @@ import (
 // node name the backend that wrapped a row before calling out, instead of
 // failing with a bare decrypt error after a provider switch.
 const (
-	tagVault  = "vault:"
-	tagPKCS11 = "p11:"
+	tagVault  = ringwire.TagVault
+	tagPKCS11 = ringwire.TagPKCS11
 )
 
 // WrappedKeyBackend names the backend that wrapped w by its tag:

@@ -23,7 +23,11 @@ func TestKubernetesChartRemoteCellMonitoring(t *testing.T) {
 		"cluster.orchestrator.remote.apiURL=https://orchestrator.example",
 		"cluster.orchestrator.remote.joinURL=https://join.orchestrator.example:443",
 		"cluster.orchestrator.remote.endpoints={link.orchestrator.example:443}",
-		"cluster.orchestrator.remote.enrollmentSecret=enrollment")
+		"cluster.orchestrator.remote.enrollmentSecret=enrollment",
+		// A remote cell needs its data ring (Phase 4a); monitoring does
+		// not depend on it.
+		"cluster.orchestrator.remote.dataRing.wrappedKeySecret=data-ring-wrapped",
+		"cluster.orchestrator.remote.dataRing.keyStoreSecret=key-store")
 	with := func(base []string, sets ...string) []string { return append(append([]string{}, base...), sets...) }
 
 	for _, tc := range []struct {

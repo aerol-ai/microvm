@@ -259,6 +259,9 @@ cluster:
     storage: { size: 1Gi }
     resources: { requests: { cpu: 100m, memory: 256Mi }, limits: { cpu: "1", memory: 1Gi } }
   orchestrator:
+    # A's servers hold the control ring alone, as a real cell's do: the
+    # lab leaves insecureSharedRing off, since nothing here needs A to
+    # hold B's data ring, so the lab runs the real rule.
     controlOnly:
       enabled: true
       linkService: { type: NodePort }
@@ -423,6 +426,9 @@ cluster:
       joinURL: https://$join:443
       endpoints: ["$link:443"]
       enrollmentSecret: byoc-enrollment
+      # B's own data ring (Phase 4a): a remote join sends none. The lab
+      # has no key store, so the operator makes a plain one.
+      insecureDataRing: true
   operator:
     replicas: 1
 VALUES

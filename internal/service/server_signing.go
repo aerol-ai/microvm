@@ -121,17 +121,20 @@ func (s *Service) openServerKeys() (*serverKeys, error) {
 	if !have {
 		return nil, nil
 	}
-	if s.cipher == nil {
+	// Only servers open the seed: in a split cell it is sealed with the
+	// control ring, which no gateway or worker holds (key_rings.go).
+	ring := s.controlRing()
+	if ring == nil {
 		return nil, fmt.Errorf("%w: no server key to open the signing seed with", ErrSandboxTokensUnavailable)
 	}
-	ids := s.cipher.KeyIDs()
+	ids := ring.KeyIDs()
 	st := &s.serverSigning
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if k := st.keys; k != nil && bytes.Equal(k.sealed, rec.Sealed) && slices.Equal(k.ringIDs, ids) {
 		return k, nil
 	}
-	seed, err := s.cipher.DecryptWithAAD(rec.Sealed, serverSigningAAD)
+	seed, err := ring.DecryptWithAAD(rec.Sealed, serverSigningAAD)
 	if err != nil {
 		return nil, fmt.Errorf("%w: open the signing seed: %v", ErrSandboxTokensUnavailable, err)
 	}
@@ -146,7 +149,7 @@ func (s *Service) openServerKeys() (*serverKeys, error) {
 		}
 		k.tokens[kid] = key
 	}
-	if k.current, err = secrets.ServerTokenKeyID(s.cipher.CurrentKeyID()); err != nil {
+	if k.current, err = secrets.ServerTokenKeyID(ring.CurrentKeyID()); err != nil {
 		return nil, err
 	}
 	st.keys = k
@@ -278,7 +281,8 @@ func (s *Service) signingViewFresh() error {
 // the ring's current key after a rotation. Every other node returns at once.
 func (s *Service) UpkeepServerSigning(ctx context.Context) error {
 	c, ok := s.Cluster().(serverSigningCluster)
-	if !ok || !c.IsLeader() || s.cipher == nil {
+	ring := s.controlRing()
+	if !ok || !c.IsLeader() || ring == nil {
 		return nil
 	}
 	rec, have := c.ServerSigningRecord()
@@ -291,7 +295,7 @@ func (s *Service) UpkeepServerSigning(ctx context.Context) error {
 		_, err := s.writeServerSigningRecord(ctx, c, false)
 		return err
 	}
-	resealed, _, changed, err := s.cipher.Reseal(rec.Sealed, serverSigningAAD)
+	resealed, _, changed, err := ring.Reseal(rec.Sealed, serverSigningAAD)
 	if err != nil || !changed {
 		return err
 	}
@@ -335,7 +339,7 @@ func (s *Service) writeServerSigningRecord(ctx context.Context, c serverSigningC
 	if _, err := io.ReadFull(r, seed); err != nil {
 		return cluster.ServerSigning{}, err
 	}
-	sealed, err := s.cipher.EncryptWithAAD(seed, serverSigningAAD)
+	sealed, err := s.controlRing().EncryptWithAAD(seed, serverSigningAAD)
 	clear(seed)
 	if err != nil {
 		return cluster.ServerSigning{}, err
@@ -363,7 +367,7 @@ func (s *Service) StartServerSigning(ctx context.Context) (cluster.ServerSigning
 	if !ok || !c.IsLeader() {
 		return cluster.ServerSigning{}, ErrServerSigningNotLeader
 	}
-	if s.cipher == nil {
+	if s.controlRing() == nil {
 		return cluster.ServerSigning{}, ErrSandboxTokensUnavailable
 	}
 	if rec, have := c.ServerSigningRecord(); have {
@@ -458,8 +462,9 @@ func (s *Service) StartServerSigningUpkeep(ctx context.Context) {
 // the first token that names a server key it does not know.
 func (s *Service) sandboxTokenKeys() sandboxtoken.KeySource {
 	src := tokenKeySource{}
-	if s.cipher != nil {
-		src.ring = s.cipher
+	// Ring-signed tokens are the data side's (signSandboxToken).
+	if ring := s.dataRing(); ring != nil {
+		src.ring = ring
 	}
 	switch c := s.Cluster().(type) {
 	case serverSigningCluster:

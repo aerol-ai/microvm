@@ -101,10 +101,10 @@ func (c *Cluster) JoinByCert(ctx context.Context, leaf *x509.Certificate, req Jo
 	}
 	out := JoinResponse{
 		NodeID: nodeID, Role: admitted.Node.Role, ClusterID: c.externalCAClusterID(),
-		GossipKey: c.cfg.ClusterGossipSecretKey, BootstrapPeers: c.bootstrapPeers(), JoinURLs: c.joinURLs(),
-		Credentials: c.credentialBundle(), NotAfter: leaf.NotAfter.UTC(), Version: c.joinVersion(),
+		JoinURLs: c.joinURLs(), NotAfter: leaf.NotAfter.UTC(), Version: c.joinVersion(),
 		Replay: admitted.Replay, DialBack: results,
 	}
+	c.addServerSecrets(&out, admitted.Node.IsServer())
 	if req.Remote {
 		c.remoteJoinAnswer(&out)
 	}

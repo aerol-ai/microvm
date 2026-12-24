@@ -150,13 +150,14 @@ func movedInAAD(id string) []byte { return []byte("aerolvm-moved-in-v1|" + id) }
 
 // putMovedIn stores id's record, sealed: the row holds the toolbox token.
 func (s *Service) putMovedIn(ctx context.Context, id string, rec movedInRecord) error {
-	if s.cipher == nil {
+	ring := s.dataRing()
+	if ring == nil {
 		return errors.New("no cluster key to seal the moved row with")
 	}
 	raw, err := json.Marshal(rec)
 	var sealed []byte
 	if err == nil {
-		sealed, err = s.cipher.EncryptWithAAD(raw, movedInAAD(id))
+		sealed, err = ring.EncryptWithAAD(raw, movedInAAD(id))
 	}
 	if err == nil {
 		err = s.store.PutMovedInRow(ctx, id, sealed, time.Now())
@@ -174,10 +175,11 @@ func (s *Service) loadMovedIn(ctx context.Context, id string) (rec movedInRecord
 	if err != nil {
 		return movedInRecord{}, time.Time{}, false, err
 	}
-	if s.cipher == nil {
+	ring := s.dataRing()
+	if ring == nil {
 		return movedInRecord{}, stored.ImportedAt, true, errors.New("no cluster key to open the moved row with")
 	}
-	raw, err := s.cipher.DecryptWithAAD(stored.Sealed, movedInAAD(id))
+	raw, err := ring.DecryptWithAAD(stored.Sealed, movedInAAD(id))
 	if err == nil {
 		err = json.Unmarshal(raw, &rec)
 	}
@@ -353,7 +355,9 @@ func (s *Service) ExportMove(ctx context.Context, id, peer string, w io.Writer) 
 		// release, not what an earlier export of the sandbox handed off.
 		s.moveAudits.handed(id, moveAuditEntry{peer: target, incarnation: inc})
 	}
-	sw, err := secrets.NewSealWriter(w, s.cipher, cluster.MoveBundleAAD(id, inc, target))
+	// A move bundle carries a sandbox's disk and secrets from one worker to
+	// another: both hold the data ring, and nothing between them opens it.
+	sw, err := secrets.NewSealWriter(w, s.dataRing(), cluster.MoveBundleAAD(id, inc, target))
 	if err != nil {
 		return err
 	}
@@ -495,7 +499,7 @@ func (s *Service) ImportMove(ctx context.Context, id, source string, rc *cluster
 	pr, pw := io.Pipe()
 	defer pr.Close()
 	go func() { pw.CloseWithError(cluster.FetchMoveBundle(ctx, c, source, id, pw)) }()
-	or, err := secrets.NewOpenReader(pr, s.cipher, cluster.MoveBundleAAD(id, strings.TrimSpace(p.IncarnationID), c.SelfNodeID()))
+	or, err := secrets.NewOpenReader(pr, s.dataRing(), cluster.MoveBundleAAD(id, strings.TrimSpace(p.IncarnationID), c.SelfNodeID()))
 	if err != nil {
 		return err
 	}

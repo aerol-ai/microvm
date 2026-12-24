@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/aerol-ai/microvm/pkg/ringwire"
 )
 
 // The rewrap sweep (plans/customer-key-custody.md §11, §12). Rotating a key
@@ -19,21 +21,7 @@ import (
 // WrappedKeyVersion names the key a wrapped key is under: "vault:v3" for
 // Vault Transit, "p11:<label>" for PKCS#11, "" for an untagged key (local or
 // AWS KMS, which rotates in place and has no version to retire).
-func WrappedKeyVersion(w []byte) string {
-	s := string(w)
-	switch {
-	case strings.HasPrefix(s, tagVault):
-		if i := strings.Index(s[len(tagVault):], ":"); i > 0 {
-			return s[:len(tagVault)+i]
-		}
-	case strings.HasPrefix(s, tagPKCS11+"1:") && len(s) > len(tagPKCS11)+3:
-		n := int(s[len(tagPKCS11)+2])
-		if start := len(tagPKCS11) + 3; n > 0 && len(s) >= start+n {
-			return tagPKCS11 + s[start:start+n]
-		}
-	}
-	return ""
-}
+func WrappedKeyVersion(w []byte) string { return ringwire.KeyVersion(w) }
 
 // KeyVersioner is a key store that names its current key in the form
 // WrappedKeyVersion uses. AWS KMS does not implement it.
