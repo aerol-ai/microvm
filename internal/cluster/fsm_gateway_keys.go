@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"slices"
 	"time"
-
-	"github.com/aerol-ai/microvm/pkg/signing"
 )
 
 // The gateways' signed key entries (plans/managed-sandbox-plane.md Phase
@@ -33,7 +31,7 @@ import (
 // entries' contents inside the apply would also bind every later build to
 // replay old log entries under it. So the apply checks only their shape:
 // 1 to maxGatewayKeyEntries entries, none empty, none longer than
-// signing.MaxSignedSize, no two the same. Raising a bound later is safe for
+// maxGatewayKeyEntrySize, no two the same. Raising a bound later is safe for
 // replay; lowering one is not. It stores the entries sorted, so two
 // gateways that publish one generation agree byte for byte, whatever
 // order they sent.
@@ -65,9 +63,17 @@ const gatewayKeysFSMOpsVersion = 32
 
 // maxGatewayKeyEntries bounds one generation's entries. A cell has a few
 // live keys per use (the current one, the next, one retiring), so 16 is
-// room to spare; at signing.MaxSignedSize each, the record stays under
+// room to spare; at maxGatewayKeyEntrySize each, the record stays under
 // 80 KB.
 const maxGatewayKeyEntries = 16
+
+// maxGatewayKeyEntrySize bounds one entry: pkg/signing's MaxSignedSize when
+// op 59 was added. It is the apply's own number, not that constant, so a
+// later change to pkg/signing cannot change what replay accepts: lowering
+// it would refuse log entries an older build took. TestGatewayKeyEntrySize
+// fails if pkg/signing ever makes a signed object longer than this, so
+// the bound is raised (safe for replay), never lowered.
+const maxGatewayKeyEntrySize = 4189
 
 // GatewayKeys is the record, opPutGatewayKeys' payload, and the feed's
 // answer. Generation 0 with no entries is "none yet".
@@ -130,8 +136,8 @@ func sortedGatewayKeys(k *GatewayKeys) (GatewayKeys, error) {
 		switch {
 		case len(e) == 0:
 			return GatewayKeys{}, fmt.Errorf("%w: an empty entry", ErrGatewayKeysInvalid)
-		case len(e) > signing.MaxSignedSize:
-			return GatewayKeys{}, fmt.Errorf("%w: an entry of %d bytes, at most %d", ErrGatewayKeysInvalid, len(e), signing.MaxSignedSize)
+		case len(e) > maxGatewayKeyEntrySize:
+			return GatewayKeys{}, fmt.Errorf("%w: an entry of %d bytes, at most %d", ErrGatewayKeysInvalid, len(e), maxGatewayKeyEntrySize)
 		case i > 0 && bytes.Equal(e, out.Entries[i-1]):
 			return GatewayKeys{}, fmt.Errorf("%w: the same entry twice", ErrGatewayKeysInvalid)
 		}

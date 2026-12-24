@@ -107,8 +107,8 @@ func TestFSMGatewayKeysRefusesShapes(t *testing.T) {
 		{"too many", many, false},
 		{"the most", full, true},
 		{"an empty entry", gwKeys(1, "a", ""), false},
-		{"an entry too long", &GatewayKeys{Generation: 1, Entries: [][]byte{make([]byte, signing.MaxSignedSize+1)}}, false},
-		{"the longest entry", &GatewayKeys{Generation: 1, Entries: [][]byte{make([]byte, signing.MaxSignedSize)}}, true},
+		{"an entry too long", &GatewayKeys{Generation: 1, Entries: [][]byte{make([]byte, maxGatewayKeyEntrySize+1)}}, false},
+		{"the longest entry", &GatewayKeys{Generation: 1, Entries: [][]byte{make([]byte, maxGatewayKeyEntrySize)}}, true},
 		{"the same entry twice", gwKeys(1, "a", "b", "a"), false},
 	} {
 		res := applyGatewayKeys(t, newPlacementFSM(), 1, tc.k)
@@ -176,7 +176,7 @@ func TestFSMGatewayKeysSnapshotRestore(t *testing.T) {
 		"generation 0":     gwKeys(0, "a"),
 		"no entries":       gwKeys(2),
 		"an entry twice":   gwKeys(2, "a", "a"),
-		"an entry too big": {Generation: 2, Entries: [][]byte{make([]byte, signing.MaxSignedSize+1)}},
+		"an entry too big": {Generation: 2, Entries: [][]byte{make([]byte, maxGatewayKeyEntrySize+1)}},
 	} {
 		restored.restoreGatewayKeysLocked(bad)
 		if _, ok := restored.gatewayKeysRecord(); ok {
@@ -387,5 +387,14 @@ func TestWriteGatewayKeysOffTheLeader(t *testing.T) {
 		if rec, err := follower.WriteGatewayKeys(ctx, *k); !errors.Is(err, ErrNotLeader) {
 			t.Fatalf("a follower, generation %d = %+v, %v; want ErrNotLeader", k.Generation, rec, err)
 		}
+	}
+}
+
+// Op 59's entry bound is its own number, so replay never follows a change
+// to pkg/signing. A signed object pkg/signing makes must still fit, or a
+// gateway's entries would be refused: raise the bound then, never lower it.
+func TestGatewayKeyEntrySize(t *testing.T) {
+	if signing.MaxSignedSize > maxGatewayKeyEntrySize {
+		t.Fatalf("pkg/signing makes signed objects of up to %d bytes; op 59 takes %d. Raise maxGatewayKeyEntrySize (safe for replay)", signing.MaxSignedSize, maxGatewayKeyEntrySize)
 	}
 }

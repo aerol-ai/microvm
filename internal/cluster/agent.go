@@ -268,6 +268,10 @@ type Agent struct {
 	// the peer's certificate (ServerClientForPeer): for the calls only a
 	// server may answer, never one a member merely claims in gossip.
 	serverClients peerClientCache
+	// gatewayClients are peerClients that require the ingress role in the
+	// peer's certificate (IngressClientForPeer): the calls only a remote
+	// cell's gateways answer (gateway_calls.go).
+	gatewayClients peerClientCache
 	// serverProven is set once a server has proven its role to this node:
 	// from then on, servers whose certificates name no role never stand
 	// for the whole server tier (FetchSigningKeys).
@@ -515,6 +519,7 @@ func (a *Agent) invalidatePeerClient(nodeID string) {
 	}
 	a.peerClients.invalidate(nodeID)
 	a.serverClients.invalidate(nodeID)
+	a.gatewayClients.invalidate(nodeID)
 	a.mtlsProxies.invalidate(nodeID)
 }
 

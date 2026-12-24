@@ -37,6 +37,13 @@ var ErrPeerCertNamesNoRole = errors.New("cluster tls: the peer's certificate nam
 // to one that merely says so in gossip. A certificate signed before roles
 // were (cluster-sign-node.sh) names none and is refused.
 func ServerClientForPeer(base *http.Client, nodeID string) *http.Client {
+	return roleClientForPeer(base, nodeID, JoinRoleServer, ErrPeerCertNotServer)
+}
+
+// roleClientForPeer is ClientForPeer that also requires the peer's
+// certificate to name role; a certificate that does not fails the
+// handshake with notRole.
+func roleClientForPeer(base *http.Client, nodeID, role string, notRole error) *http.Client {
 	client := ClientForPeer(base, nodeID)
 	if client == nil || client == base {
 		return nil
@@ -57,11 +64,11 @@ func ServerClientForPeer(base *http.Client, nodeID string) *http.Client {
 		if err != nil {
 			return fmt.Errorf("cluster tls: parse peer certificate: %w", err)
 		}
-		if role := ExtractPeerRole(cert); role != JoinRoleServer {
+		if got := ExtractPeerRole(cert); got != role {
 			if certNamesNoRole(cert) {
-				return fmt.Errorf("%w: %w: node:%s", ErrPeerCertNotServer, ErrPeerCertNamesNoRole, strings.TrimSpace(nodeID))
+				return fmt.Errorf("%w: %w: node:%s", notRole, ErrPeerCertNamesNoRole, strings.TrimSpace(nodeID))
 			}
-			return fmt.Errorf("%w: node:%s holds a %q certificate", ErrPeerCertNotServer, strings.TrimSpace(nodeID), role)
+			return fmt.Errorf("%w: node:%s holds a %q certificate", notRole, strings.TrimSpace(nodeID), got)
 		}
 		return nil
 	}
