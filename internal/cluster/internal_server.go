@@ -207,6 +207,8 @@ func (s *internalServer) registerRoutes(mux routeMux, applyHandler func(context.
 		if p := s.readIndex.Load(); p != nil {
 			fn = *p
 		}
+		// A marker rides as a flag in the 200, never a 503: fences read
+		// this index too (see serveReadIndex).
 		serveReadIndex(w, r, fn, s.cellGenerationMarkerPending)
 	})
 	route("POST "+InternalCapacityPushPath, s.serveCapacityPush)

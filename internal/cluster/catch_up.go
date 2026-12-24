@@ -297,6 +297,15 @@ func (c *Cluster) requestReadIndex(ctx context.Context, client *http.Client, end
 // reports this leader's marker; it is read before the index, so a marker
 // that clears in between gives an index at or past the marker's op (the
 // marker clears only once that op is applied here).
+//
+// A marker is a flag in the 200, never a 503. Do not turn it into one:
+// serverFence reads this index too. A marker waits while the gate is
+// closed, that is while an older server is in the configuration, and
+// only that server's upgrade opens the gate. Its upgrade step checks its
+// fence first, through this handler. A 503 here would fail that fence,
+// so the server would never upgrade, the gate would never open, and the
+// marker would never clear: the rollout would deadlock
+// (TestUpgradeFencePassesWhileAMarkerWaitsOnAClosedGate).
 func serveReadIndex(w http.ResponseWriter, r *http.Request, fn func(context.Context) (uint64, error), pending func() bool) {
 	if fn == nil {
 		http.Error(w, "cluster: read index not available yet", http.StatusServiceUnavailable)

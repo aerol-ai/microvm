@@ -381,6 +381,62 @@ func TestNonVoterWaitsForTheLeadersMarker(t *testing.T) {
 	waitPlacementCaughtUp(t, follower, 10*time.Second)
 }
 
+// TestUpgradeFencePassesWhileAMarkerWaitsOnAClosedGate pins why the read
+// index flags a marker in a 200 and never answers 503 for it. A marker
+// waits while the gate is closed (an older server in the configuration),
+// and only that server's upgrade opens the gate. Its upgrade step checks
+// its fence first, and the fence reads the leader's index. With a 503 the
+// fence would fail, the server would never upgrade, and the marker would
+// never clear.
+func TestUpgradeFencePassesWhileAMarkerWaitsOnAClosedGate(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft/memberlist sockets")
+	}
+	leader, cleanupLeader := newTestClusterWithCfg(t, "ldr-fence-marker", true, nil, maxAutoVoters(1))
+	defer cleanupLeader()
+	waitForLeader(t, leader, 10*time.Second)
+	waitCellGeneration(t, leader, 10*time.Second)
+
+	follower, cleanupFollower := newTestCluster(t, "fol-fence-marker", false, []string{leader.gossip.ml.LocalNode().Address()})
+	defer cleanupFollower()
+	waitForServerSuffrage(t, leader, follower.nodeID, raft.Nonvoter, 20*time.Second)
+	waitPlacementCaughtUp(t, follower, 20*time.Second)
+
+	// The gate is closed: the cell's active version is below the one that
+	// applies the op, as while an older server is still in it.
+	active := leader.fsm.activeFVValue()
+	leader.fsm.activeFV.Store(int64(cellGenerationFSMOpsVersion - 1))
+	defer leader.fsm.activeFV.Store(int64(active))
+	if leader.cellGenerationReplicated() {
+		t.Fatal("the gate is open; the test proves nothing")
+	}
+	leader.cellGen.marker.Store(&cellGenerationMarker{Nonce: genID('g'), CutIndex: 1, Reason: CellGenerationRecoverQuorum})
+	defer leader.cellGen.marker.Store(nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	// A server's own upgrade step, a worker's fence served by a follower,
+	// and the leader's own fence all pass.
+	if _, err := follower.serverFence(ctx, "r-fence", follower.nodeID); err != nil {
+		t.Fatalf("follower fence while a marker waits on a closed gate: %v", err)
+	}
+	if _, err := follower.UpgradeFenceFor(ctx, "r-fence", "worker-1"); err != nil {
+		t.Fatalf("worker fence served by the follower: %v", err)
+	}
+	if _, err := leader.serverFence(ctx, "r-fence", leader.nodeID); err != nil {
+		t.Fatalf("leader fence: %v", err)
+	}
+	// And the flag still holds a server catching up.
+	follower.startCatchUpWatch()
+	until := time.Now().Add(time.Second)
+	for time.Now().Before(until) {
+		if follower.PlacementViewCaughtUp() {
+			t.Fatal("the follower caught up while the leader holds a marker")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 func waitPlacementCaughtUp(t *testing.T, c *Cluster, max time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(max)
