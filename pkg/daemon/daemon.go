@@ -271,8 +271,12 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	configureAOCRPullAuth(logger, cfg, models.ContainerEngineDocker, dockerClient)
 
 	caddyClient := caddy.New(cfg)
+	// Closed once boot has tried to put in the edge's :443 listener (the
+	// EnsureLayer4Ready below); the watch reads the served certificate
+	// through it only from then on.
+	edgeListenerBooted := make(chan struct{})
 	if cfg.EnableCaddy && cfg.TLSCertWatchFile != "" {
-		go watchTLSCertificate(ctx, cfg.TLSCertWatchFile, cfg.Domain, caddyClient.ReloadCertificates, edgeCertSource(cfg), logger)
+		go watchTLSCertificate(ctx, cfg.TLSCertWatchFile, cfg.Domain, caddyClient.ReloadCertificates, edgeCertSource(cfg), edgeListenerBooted, logger)
 	}
 
 	// Mount helpers start where the sandboxes sandboxd runs itself do (in a
@@ -954,6 +958,9 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		// alone (#1967): the latch above stays set, and nothing else would.
 		svc.StartEdgeAudit(ctx)
 	}
+	// Also when the boot attempt failed: an edge with no listener then is
+	// down, and the watch must say so.
+	close(edgeListenerBooted)
 
 	// Ingress proxy routing (plans/ingress-proxy-routing.md §5): engage (or
 	// roll back) BEFORE the boot reconciles below, so they fill the

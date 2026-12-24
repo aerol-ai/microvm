@@ -14,6 +14,7 @@ import (
 	"expvar"
 	"log/slog"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -70,7 +71,7 @@ func TestWatchTLSCertificate(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		watchTLSCertificate(ctx, cert, testEdgeDomain, reload, nil, slog.New(slog.NewTextHandler(&logs, nil)))
+		watchTLSCertificate(ctx, cert, testEdgeDomain, reload, nil, nil, slog.New(slog.NewTextHandler(&logs, nil)))
 		close(done)
 	}()
 	count := func() int { mu.Lock(); defer mu.Unlock(); return calls }
@@ -167,7 +168,7 @@ func TestWatchTLSCertificateRecordsExpiry(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		watchTLSCertificate(ctx, cert, "", reload, nil, slog.New(slog.NewTextHandler(&logs, nil)))
+		watchTLSCertificate(ctx, cert, "", reload, nil, nil, slog.New(slog.NewTextHandler(&logs, nil)))
 		close(done)
 	}()
 	waitUntil(t, func() bool { return edgeCertNotAfterUnix.Value() == first.Unix() })
@@ -232,7 +233,7 @@ func TestWatchTLSCertificateReportsWhatIsServed(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		watchTLSCertificate(ctx, cert, testEdgeDomain, reload, served, slog.New(slog.NewTextHandler(&logs, nil)))
+		watchTLSCertificate(ctx, cert, testEdgeDomain, reload, served, nil, slog.New(slog.NewTextHandler(&logs, nil)))
 		close(done)
 	}()
 	waitUntil(t, func() bool { return edgeCertNotAfterUnix.Value() == servedLeaf.NotAfter.Unix() })
@@ -322,7 +323,7 @@ func TestWatchTLSCertificateReadsWhileReloadHangs(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		watchTLSCertificate(ctx, cert, testEdgeDomain, reload, served, slog.New(slog.NewTextHandler(&syncBuf{}, nil)))
+		watchTLSCertificate(ctx, cert, testEdgeDomain, reload, served, nil, slog.New(slog.NewTextHandler(&syncBuf{}, nil)))
 		close(done)
 	}()
 	waitUntil(t, func() bool { return reloads.Load() == 2 && edgeTLSOKString() == "1" })
@@ -337,6 +338,54 @@ func TestWatchTLSCertificateReadsWhileReloadHangs(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+// #1967 kind lab: the :443 listener is sandboxd's own, put in by boot's
+// EnsureLayer4Ready, so read before that every boot counted a read failure
+// and warned. The reader waits for servedFrom; the reload loop does not.
+// A ctx that ends first ends the watch with no read.
+func TestWatchTLSCertificateReadsServedFromBoot(t *testing.T) {
+	fastWatch(t)
+	cert := filepath.Join(t.TempDir(), "tls.crt")
+	if err := os.WriteFile(cert, []byte(testCertPEM(t, time.Now().Add(80*24*time.Hour))), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	leaf, _, _ := testCert(t, time.Now().Add(20*24*time.Hour))
+	var reads, reloads atomic.Int32
+	served := func(context.Context) (*x509.Certificate, error) { reads.Add(1); return leaf, nil }
+	reload := func(context.Context) (bool, error) { reloads.Add(1); return true, nil }
+	readsBefore := edgeCertReadFailures.Value()
+	booted := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		watchTLSCertificate(ctx, cert, testEdgeDomain, reload, served, booted, slog.New(slog.NewTextHandler(&syncBuf{}, nil)))
+		close(done)
+	}()
+	waitUntil(t, func() bool { return reloads.Load() == 1 })
+	time.Sleep(50 * time.Millisecond) // five watch intervals
+	if n := reads.Load(); n != 0 {
+		t.Fatalf("%d reads of the served certificate before the listener booted, want 0", n)
+	}
+	if got := edgeTLSOKString(); got != "null" {
+		t.Fatalf("aerolvm_edge_tls_ok = %s before the listener booted, want no value", got)
+	}
+	close(booted)
+	waitUntil(t, func() bool { return reads.Load() >= 1 && edgeTLSOKString() == "1" })
+	if got := edgeCertReadFailures.Value() - readsBefore; got != 0 {
+		t.Fatalf("%d read failures, want 0", got)
+	}
+	cancel()
+	<-done
+
+	// The daemon stops before boot put in the listener.
+	ctx, cancel = context.WithCancel(context.Background())
+	cancel()
+	reads.Store(0)
+	watchTLSCertificate(ctx, cert, testEdgeDomain, reload, served, make(chan struct{}), slog.New(slog.NewTextHandler(&syncBuf{}, nil)))
+	if n := reads.Load(); n != 0 {
+		t.Fatalf("%d reads after the watch ended before the listener booted", n)
+	}
 }
 
 // edgeTLSOKString is aerolvm_edge_tls_ok as the metrics exporter reads it.
@@ -357,7 +406,7 @@ func TestEdgeTLSOKAbsentUntilAHandshake(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	watchTLSCertificate(ctx, cert, "", func(context.Context) (bool, error) { return true, nil }, nil,
+	watchTLSCertificate(ctx, cert, "", func(context.Context) (bool, error) { return true, nil }, nil, nil,
 		slog.New(slog.NewTextHandler(&syncBuf{}, nil)))
 	if got := edgeTLSOKString(); got != "null" {
 		t.Fatalf("aerolvm_edge_tls_ok = %s with no handshake to make", got)
@@ -399,7 +448,7 @@ func TestWatchTLSCertificateReloadsAtStart(t *testing.T) {
 	var reloads atomic.Int32
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	watchTLSCertificate(ctx, cert, testEdgeDomain, func(context.Context) (bool, error) { reloads.Add(1); return true, nil }, nil,
+	watchTLSCertificate(ctx, cert, testEdgeDomain, func(context.Context) (bool, error) { reloads.Add(1); return true, nil }, nil, nil,
 		slog.New(slog.NewTextHandler(&syncBuf{}, nil)))
 	if reloads.Load() != 1 {
 		t.Fatalf("%d reloads at start, want 1", reloads.Load())
@@ -414,7 +463,7 @@ func TestWatchTLSCertificateStartsWithoutTheFile(t *testing.T) {
 	watchTLSCertificate(ctx, filepath.Join(t.TempDir(), "missing.crt"), testEdgeDomain, func(context.Context) (bool, error) {
 		t.Fatal("reloaded with no certificate")
 		return false, nil
-	}, nil, slog.New(slog.NewTextHandler(&logs, nil)))
+	}, nil, nil, slog.New(slog.NewTextHandler(&logs, nil)))
 	if !strings.Contains(logs.String(), "cannot read the certificate") {
 		t.Fatalf("logs: %s", logs.String())
 	}
@@ -428,9 +477,11 @@ func TestLeafNotAfterMissingFile(t *testing.T) {
 	}
 }
 
-// The edge's local TLS site: caddy-l4's fallback when caddy-l4 owns :443
-// (the chart), else :443; nothing without a domain. The reader asks that
-// site for the domain and returns its leaf.
+// Through the edge's :443 listener (caddy-l4's when it owns :443, as the
+// chart sets it up; on loopback when it listens on every address), never
+// its fallback; nothing without a domain. The reader asks for the domain
+// and returns the leaf. An edge that lost its listener reads as down even
+// while its fallback answers (#1967).
 func TestEdgeCertSource(t *testing.T) {
 	if edgeCertSource(config.Config{L4TLSListen: ":443", L4TLSFallback: "127.0.0.1:8443"}) != nil {
 		t.Fatal("a reader with no domain to ask for")
@@ -439,7 +490,11 @@ func TestEdgeCertSource(t *testing.T) {
 		cfg  config.Config
 		addr string
 	}{
-		{config.Config{Domain: testEdgeDomain, L4TLSListen: ":443", L4TLSFallback: "127.0.0.1:8443"}, "127.0.0.1:8443"},
+		{config.Config{Domain: testEdgeDomain, L4TLSListen: ":443", L4TLSFallback: "127.0.0.1:8443"}, "127.0.0.1:443"},
+		{config.Config{Domain: testEdgeDomain, L4TLSListen: "0.0.0.0:9443", L4TLSFallback: "127.0.0.1:8443"}, "127.0.0.1:9443"},
+		{config.Config{Domain: testEdgeDomain, L4TLSListen: "[::]:443", L4TLSFallback: "127.0.0.1:8443"}, "127.0.0.1:443"},
+		{config.Config{Domain: testEdgeDomain, L4TLSListen: "10.0.0.5:443", L4TLSFallback: "127.0.0.1:8443"}, "10.0.0.5:443"},
+		{config.Config{Domain: testEdgeDomain, L4TLSListen: "443", L4TLSFallback: "127.0.0.1:8443"}, "127.0.0.1:443"},
 		{config.Config{Domain: testEdgeDomain, L4TLSFallback: "127.0.0.1:8443"}, "127.0.0.1:443"},
 		{config.Config{Domain: testEdgeDomain, L4TLSListen: ":443"}, "127.0.0.1:443"},
 	} {
@@ -476,10 +531,23 @@ func TestEdgeCertSource(t *testing.T) {
 			c.Close()
 		}
 	}()
-	src := edgeCertSource(config.Config{Domain: testEdgeDomain, L4TLSListen: ":443", L4TLSFallback: l.Addr().String()})
+	src := edgeCertSource(config.Config{Domain: testEdgeDomain, L4TLSListen: l.Addr().String(), L4TLSFallback: "127.0.0.1:8443"})
 	got, err := src(context.Background())
 	if err != nil || !got.Equal(leaf) || sni.Load() != testEdgeDomain {
 		t.Fatalf("the reader got %v, %v (SNI %v)", got, err, sni.Load())
+	}
+
+	// The edge restarted alone: its local site (the fallback) answers, its
+	// :443 listener is gone. The reader must fail.
+	gone, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	goneAddr := gone.Addr().String()
+	gone.Close()
+	src = edgeCertSource(config.Config{Domain: testEdgeDomain, L4TLSListen: goneAddr, L4TLSFallback: l.Addr().String()})
+	if got, err := src(context.Background()); err == nil {
+		t.Fatalf("an edge without its :443 listener read as up (%v)", got.Subject)
 	}
 }
 

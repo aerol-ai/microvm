@@ -9,6 +9,7 @@ import (
 	"expvar"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"sync/atomic"
 	"time"
@@ -102,11 +103,23 @@ type servedCert func(context.Context) (*x509.Certificate, error)
 // With no served (no domain to ask for), the expiry follows the file
 // Caddy last loaded without an error: closer to the truth than the file
 // alone, but blind to a restart of the edge container itself.
-func watchTLSCertificate(ctx context.Context, path, domain string, reload func(context.Context) (bool, error), served servedCert, logger *slog.Logger) {
+//
+// The reader starts once servedFrom is closed (nil: at once). The :443
+// listener it reads through is sandboxd's own (the layer4 app), there only
+// after boot's EnsureLayer4Ready: read before that, every boot counted a
+// read failure and warned that the edge served nothing (#1967 kind lab).
+func watchTLSCertificate(ctx context.Context, path, domain string, reload func(context.Context) (bool, error), served servedCert, servedFrom <-chan struct{}, logger *slog.Logger) {
 	if served != nil {
 		readerDone := make(chan struct{})
 		go func() {
 			defer close(readerDone)
+			if servedFrom != nil {
+				select {
+				case <-servedFrom:
+				case <-ctx.Done():
+					return
+				}
+			}
 			everyWatchInterval(ctx, func() { recordServedCert(ctx, served, domain, logger) })
 		}()
 		// The reader writes the metrics; it is done before this returns.
@@ -176,8 +189,7 @@ func recordServedCert(ctx context.Context, served servedCert, domain string, log
 }
 
 // edgeCertSource is how this sandboxd reads the certificate its edge
-// serves: from the edge's local TLS site for SB_DOMAIN (caddy-l4's
-// fallback when caddy-l4 owns :443, as the chart sets it up, else :443).
+// serves: through the edge's :443 listener, as clients do, for SB_DOMAIN.
 // nil without a domain to ask for.
 func edgeCertSource(cfg config.Config) servedCert {
 	if cfg.Domain == "" {
@@ -187,12 +199,25 @@ func edgeCertSource(cfg config.Config) servedCert {
 	return func(ctx context.Context) (*x509.Certificate, error) { return edgedns.ServedCert(ctx, addr, cfg.Domain) }
 }
 
-// edgeCertAddr is the edge's local TLS site.
+// edgeCertAddr is where the handshake goes: caddy-l4's listener when it
+// owns :443 (the chart sets it up so), on loopback when it listens on every
+// address; else :443. Not caddy-l4's fallback, the local site the listener
+// hands the domain to: an edge that restarted alone answers there but has
+// lost the listener, which sandboxd installs (#1967). Read on the fallback,
+// aerolvm_edge_tls_ok stayed 1 while every link through the edge failed.
 func edgeCertAddr(cfg config.Config) string {
-	if cfg.L4TLSListen != "" && cfg.L4TLSFallback != "" {
-		return cfg.L4TLSFallback
+	if cfg.L4TLSListen == "" {
+		return "127.0.0.1:443"
 	}
-	return "127.0.0.1:443"
+	host, port, err := net.SplitHostPort(cfg.L4TLSListen)
+	if err != nil {
+		// Caddy takes host:port too; whatever this is, :443 is the guess.
+		return "127.0.0.1:443"
+	}
+	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port)
 }
 
 // recordEdgeCertExpiry sets aerolvm_edge_cert_not_after_unix from the
