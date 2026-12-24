@@ -191,6 +191,36 @@ func IngressInstalledVersion() uint64 {
 	return uint64(v)
 }
 
+// placementViewResetter is the cluster client whose placement view a cell
+// generation reset (a restore) can move back: the Agent.
+type placementViewResetter interface {
+	PlacementViewResets() uint64
+}
+
+// placementViewResetsOf is c's view reset count; 0 for a client whose view
+// never moves back (a server reads its own FSM, which the restore replaced
+// with the process).
+func placementViewResetsOf(c cluster.Client) uint64 {
+	if r, ok := c.(placementViewResetter); ok {
+		return r.PlacementViewResets()
+	}
+	return 0
+}
+
+// noteIngressViewResets is called before a pass records what it installed,
+// with the view reset count read before its view. When the count moved
+// since the last record, the view is of a restored cell's history, whose
+// versions may all be below the installed version: it is set back to 0,
+// so the record that follows sets it from this view instead of leaving it
+// at the old history's high. Without this IngressInstalledVersion would
+// claim routes the new history has not installed, and the lag would read
+// 0, until the new history passed the old high (P3-6).
+func (s *Service) noteIngressViewResets(n uint64) {
+	if s.ingressViewResets.Swap(n) != n {
+		ingressPlacementVersionMax.Set(0)
+	}
+}
+
 // SetIngressRouteLag is the post-tick hook the reconciler calls with the
 // FSM's current PlacementVersion. Lag is computed as
 // max(0, fsmVersion - ingressPlacementVersionMax). Computed here (not at

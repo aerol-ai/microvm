@@ -1,0 +1,478 @@
+package cluster
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"expvar"
+	"net/http"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/pkg/models"
+)
+
+// The cell generation followers (cell_generation_followers.go): what each
+// agent-side copy of cell state does when the node confirms a new id with
+// a restore between it and the old one.
+
+// The deny mirror after a reset: the restored cell's set is taken although
+// its version is lower; the key tombstones held before the reset still
+// refuse until they expire (the carry, Q4); a plain deny id is not
+// carried; an answer to a poll sent before the reset is dropped.
+func TestDenyMirrorResetTakesALowerSetAndCarriesKeys(t *testing.T) {
+	now := time.Now().UnixNano()
+	hour := int64(time.Hour)
+	old := DeniedNodesResponse{
+		Version: 90,
+		Nodes:   []NodeDenyRecord{{NodeID: "wkr-gone"}},
+		RevokedKeys: []RevokedKey{
+			{KeyHash: "k-live", ExpiresUnixNano: now + hour},
+			{KeyHash: "k-short", ExpiresUnixNano: now + 10},
+			{KeyHash: nodeCertsTombstoneKey("wkr-gone"), NodeID: "wkr-gone", IssuedBeforeUnixNano: now - hour, ExpiresUnixNano: now + hour},
+		},
+	}
+	var m agentDenyMirror
+	if _, taken := m.mergePolled(old, now, 0); !taken {
+		t.Fatal("the first set was not taken")
+	}
+	_, staleEpoch := m.pollState()
+
+	m.beginReset(now)
+	if since, _ := m.pollState(); since != 0 || !m.resetting() {
+		t.Fatalf("after the reset: since %d, resetting %v", since, m.resetting())
+	}
+	// A poll of the old history answers after the reset: dropped.
+	if _, taken := m.mergePolled(DeniedNodesResponse{Version: 95, Nodes: []NodeDenyRecord{{NodeID: "x"}}}, now, staleEpoch); taken || m.has("x") || !m.resetting() {
+		t.Fatal("an answer to a poll sent before the reset was merged")
+	}
+	_, epoch := m.pollState()
+	restored := DeniedNodesResponse{Version: 4, Nodes: []NodeDenyRecord{{NodeID: "wkr-new"}}}
+	added, taken := m.mergePolled(restored, now+20, epoch)
+	if !taken || len(added) != 1 || added[0] != "wkr-new" || m.cursor() != 4 || m.resetting() {
+		t.Fatalf("the restored set: taken %v, added %v, cursor %d", taken, added, m.cursor())
+	}
+	if m.has("wkr-gone") {
+		t.Fatal("a plain deny id was carried (Q4 carries only the keys)")
+	}
+	if !m.revokedKey("k-live", now+20) {
+		t.Fatal("a key revoked before the reset no longer refuses after it")
+	}
+	if m.revokedKey("k-short", now+20) {
+		t.Fatal("an expired carried key still refuses")
+	}
+	if !m.oldCert("wkr-gone", time.Unix(0, now-2*hour), now+20) || m.oldCert("wkr-gone", time.Unix(0, now), now+20) {
+		t.Fatal("the carried by-identity cutoff does not refuse the old cert only")
+	}
+	// Back to the plain rule: an equal or lower version is dropped again.
+	if _, taken := m.mergePolled(DeniedNodesResponse{Version: 3}, now+30, epoch); taken {
+		t.Fatal("a lower version was taken outside a reset")
+	}
+	// The carry lives until it expires: a later merge prunes it.
+	if _, taken := m.mergePolled(DeniedNodesResponse{Version: 5}, now+2*hour, epoch); !taken || m.revokedKey("k-live", now+2*hour) {
+		t.Fatal("an expired carried key was not pruned")
+	}
+	m.mu.RLock()
+	left := len(m.carriedRevoked) + len(m.carriedCutoffs)
+	m.mu.RUnlock()
+	if left != 0 {
+		t.Fatalf("%d carried entries left after they expired", left)
+	}
+}
+
+// Two resets before an answer keep the later expiry and the later cutoff.
+func TestDenyMirrorRepeatedResetsKeepTheWidestCarry(t *testing.T) {
+	now := time.Now().UnixNano()
+	var m agentDenyMirror
+	m.mergeAt(DeniedNodesResponse{Version: 9, RevokedKeys: []RevokedKey{
+		{KeyHash: "k", ExpiresUnixNano: now + 100},
+		{KeyHash: nodeCertsTombstoneKey("n"), NodeID: "n", IssuedBeforeUnixNano: 50, ExpiresUnixNano: now + 100},
+	}}, now)
+	m.beginReset(now)
+	_, epoch := m.pollState()
+	m.mergePolled(DeniedNodesResponse{Version: 2, RevokedKeys: []RevokedKey{
+		{KeyHash: "k", ExpiresUnixNano: now + 50},
+		{KeyHash: nodeCertsTombstoneKey("n"), NodeID: "n", IssuedBeforeUnixNano: 10, ExpiresUnixNano: now + 50},
+	}}, now, epoch)
+	m.beginReset(now)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.carriedRevoked["k"] != now+100 || m.carriedCutoffs["n"].before != 50 {
+		t.Fatalf("carry = %v %v, want the later expiry and cutoff", m.carriedRevoked, m.carriedCutoffs)
+	}
+}
+
+// The poll after a reset sends since=0 at once (no tick wait), and takes
+// the restored cell's lower set; a 304 to it means the cell holds no
+// record, which is taken too.
+func TestAgentDenyMirrorResetPollsAtOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		answer   func(w http.ResponseWriter)
+		wantDeny bool
+	}{
+		{"a lower set", func(w http.ResponseWriter) {
+			_ = json.NewEncoder(w).Encode(DeniedNodesResponse{Version: 2, Nodes: []NodeDenyRecord{{NodeID: "wkr-b"}}})
+		}, true},
+		{"no record (304)", func(w http.ResponseWriter) { w.WriteHeader(http.StatusNotModified) }, false},
+		{"an older server (404)", func(w http.ResponseWriter) { http.NotFound(w, nil) }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var restored atomic.Bool
+			var mu sync.Mutex
+			var sinces []string
+			capture := &agentControlPlaneCapture{}
+			agent := newAgentControlPlaneHarness(t, capture.handler(t, func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path != PublicInternalDeniedNodesPath {
+					return false
+				}
+				mu.Lock()
+				sinces = append(sinces, r.URL.Query().Get("since"))
+				mu.Unlock()
+				if restored.Load() {
+					tc.answer(w)
+					return true
+				}
+				_ = json.NewEncoder(w).Encode(DeniedNodesResponse{Version: 40, Nodes: []NodeDenyRecord{{NodeID: "wkr-a"}}})
+				return true
+			}))
+			agent.cellGen, _ = loadNodeCellGeneration(context.Background(), nil)
+			agent.startDenyMirror(time.Hour)
+			defer agent.Close()
+			waitForFeed(t, "the first poll", func() bool { return agent.IsNodeDenied("wkr-a") })
+			restored.Store(true)
+			agent.resetCellGenerationFollowers(CellGenerationEvent{ID: genID('b'), Previous: genID('a'), Reset: true, Cut: "7"})
+			waitForFeed(t, "the poll after the reset", func() bool { return !agent.deny.resetting() })
+			if agent.IsNodeDenied("wkr-a") || agent.IsNodeDenied("wkr-b") != tc.wantDeny {
+				t.Fatalf("after the reset: wkr-a %v, wkr-b %v", agent.IsNodeDenied("wkr-a"), agent.IsNodeDenied("wkr-b"))
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(sinces) != 2 || sinces[1] != "0" {
+				t.Fatalf("polls sent since=%v, want 0 then 0 after the reset", sinces)
+			}
+		})
+	}
+}
+
+// placementHistory is one history of a fake control plane's placement
+// state: its rows and its change log position.
+type placementHistory struct {
+	rows []Placement
+	head uint64
+}
+
+// restoreControlPlane serves a placement feed from one history, then from
+// another (the restore). A poll at or past the head parks until the
+// request ends, as a parked long-poll does: only the agent can end it.
+type restoreControlPlane struct {
+	mu      sync.Mutex
+	cur     placementHistory
+	walkHit func()
+	parked  atomic.Int32
+}
+
+func (cp *restoreControlPlane) set(h placementHistory) {
+	cp.mu.Lock()
+	cp.cur = h
+	cp.mu.Unlock()
+}
+
+func (cp *restoreControlPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	cp.mu.Lock()
+	h, hit := cp.cur, cp.walkHit
+	cp.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	switch r.URL.Path {
+	case PublicInternalPlacementsPagePath:
+		if hit != nil {
+			hit()
+		}
+		_ = json.NewEncoder(w).Encode(PlacementPageResponse{Placements: h.rows, Authoritative: true})
+	case PublicInternalPlacementChangesPath:
+		since, _ := strconv.ParseUint(r.URL.Query().Get("since"), 10, 64)
+		wait, _ := time.ParseDuration(r.URL.Query().Get("wait"))
+		if since == 0 || wait == 0 || since < h.head {
+			_ = json.NewEncoder(w).Encode(PlacementChangesResponse{Next: max(h.head, since)})
+			return
+		}
+		cp.parked.Add(1)
+		<-r.Context().Done()
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func recreateRow(id, owner string, version uint64) Placement {
+	return Placement{
+		SandboxID: id, OwnerNodeID: owner, Version: version,
+		OwnerAPIURL: "http://" + owner, OwnerDataPlaneHost: owner,
+		Spec: &models.CreateSandboxRequest{Failover: &models.Failover{Policy: models.FailoverPolicyRecreate}},
+	}
+}
+
+func keepRow(id, owner string, version uint64) Placement {
+	return Placement{SandboxID: id, OwnerNodeID: owner, Version: version, OwnerAPIURL: "http://" + owner, OwnerDataPlaneHost: owner}
+}
+
+// The placement feed after a reset: a parked poll of the old history is
+// ended at once; until the walk lands the rows go out in the stale view
+// (recreate rows in flux, the rest keep their routes) and the high-water
+// marks read 0; the walk lands after its spread with the restored rows and
+// position, below the old one, and the watchers get that view marked
+// Reset. Without the reset the poll stayed parked on the restored cell
+// (its head is below the cursor) and the gateway routed by the old owners.
+func TestAgentPlacementFeedResetsOnARestore(t *testing.T) {
+	cp := &restoreControlPlane{}
+	cp.set(placementHistory{rows: []Placement{recreateRow("sb-r", "w1", 40), keepRow("sb-k", "w1", 45)}, head: 50})
+	agent := newAgentControlPlaneHarness(t, cp, Member{NodeID: "worker-self", Alive: true, Role: config.NodeRoleWorker})
+	release := make(chan bool, 1)
+	var waits atomic.Int32
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := &agentPlacementFeed{
+		rows: make(map[string]Placement), maxStale: time.Hour, stop: cancel, done: make(chan struct{}),
+		sleep: func(ctx context.Context, _ time.Duration) bool {
+			waits.Add(1)
+			select {
+			case ok := <-release:
+				return ok
+			case <-ctx.Done():
+				return false
+			}
+		},
+	}
+	agent.feed = f
+	var evMu sync.Mutex
+	var events []PlacementFeedEvent
+	agent.WatchPlacementFeed(runCtx, func(ev PlacementFeedEvent) {
+		evMu.Lock()
+		events = append(events, ev)
+		evMu.Unlock()
+	})
+	go agent.runPlacementFeed(runCtx, f)
+	waitForFeed(t, "the first load and a parked poll", func() bool { return cp.parked.Load() == 1 })
+	if v := agent.PlacementVersion(); v != 45 {
+		t.Fatalf("PlacementVersion before the restore = %d", v)
+	}
+
+	cp.set(placementHistory{rows: []Placement{recreateRow("sb-r", "w2", 20), keepRow("sb-new", "w2", 25)}, head: 30})
+	agent.resetCellGenerationFollowers(CellGenerationEvent{ID: genID('b'), Previous: genID('a'), Reset: true, Cut: "18"})
+	waitForFeed(t, "the wait before the walk", func() bool { return waits.Load() == 1 })
+
+	// Until the walk lands: the stale view, the marks at 0, the gauge at 1.
+	rows, _, ok := agent.feedView(PlacementShardFilter{})
+	if !ok || len(rows) != 2 {
+		t.Fatalf("the view while resetting = %v %v", rows, ok)
+	}
+	for _, p := range rows {
+		inFlux := p.OwnerAPIURL == ""
+		if inFlux != (p.SandboxID == "sb-r") {
+			t.Fatalf("while resetting %s in flux = %v; want only the recreate row", p.SandboxID, inFlux)
+		}
+	}
+	if agent.PlacementVersion() != 0 || agent.walkVersion.Load() != 0 || cellGenerationResettingPlacements.Value() != 1 {
+		t.Fatalf("while resetting: PlacementVersion %d, walkVersion %d, resetting %d",
+			agent.PlacementVersion(), agent.walkVersion.Load(), cellGenerationResettingPlacements.Value())
+	}
+	if agent.PlacementViewResets() != 0 {
+		t.Fatal("the view reset was counted before the walk landed")
+	}
+
+	release <- true
+	waitForFeed(t, "the walk after the reset", func() bool { return agent.PlacementViewResets() == 1 })
+	rows, cursor, ok := agent.feedView(PlacementShardFilter{})
+	byID := map[string]Placement{}
+	for _, p := range rows {
+		byID[p.SandboxID] = p
+	}
+	if !ok || cursor != 30 || len(rows) != 2 || byID["sb-r"].OwnerNodeID != "w2" || byID["sb-r"].OwnerAPIURL == "" || byID["sb-new"].Version != 25 {
+		t.Fatalf("after the walk: %v at %d (%v)", rows, cursor, ok)
+	}
+	if agent.PlacementVersion() != 25 || cellGenerationResettingPlacements.Value() != 0 {
+		t.Fatalf("after the walk: PlacementVersion %d, resetting %d", agent.PlacementVersion(), cellGenerationResettingPlacements.Value())
+	}
+	evMu.Lock()
+	defer evMu.Unlock()
+	var sawInFlux, sawReset bool
+	for _, ev := range events {
+		switch {
+		case ev.View && ev.InFlux:
+			sawInFlux = true
+		case ev.View && ev.Reset:
+			sawReset = sawInFlux && ev.Next == 30
+		}
+	}
+	if !sawInFlux || !sawReset {
+		t.Fatalf("watcher events = %+v; want the in-flux view, then the restored view marked Reset at 30", events)
+	}
+}
+
+// A poll answer of the old history that arrives just before a reset is
+// dropped, never applied after it: applied, it would put an old row back
+// and raise the marks to the old history after they were reset.
+func TestAgentPlacementFeedDropsAnAnswerFromBeforeAReset(t *testing.T) {
+	var resetOnce sync.Once
+	var agent *Agent
+	answered := make(chan struct{})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case PublicInternalPlacementsPagePath:
+			_ = json.NewEncoder(w).Encode(PlacementPageResponse{Placements: []Placement{keepRow("sb1", "w1", 10)}, Authoritative: true})
+		case PublicInternalPlacementChangesPath:
+			since, _ := strconv.ParseUint(r.URL.Query().Get("since"), 10, 64)
+			if since == 0 {
+				_ = json.NewEncoder(w).Encode(PlacementChangesResponse{Next: 10})
+				return
+			}
+			// An old-history change, answered before the reset is seen.
+			old := keepRow("sb-old", "w1", 99)
+			_ = json.NewEncoder(w).Encode(PlacementChangesResponse{Next: 99, Changes: []PlacementChange{{Index: 99, SandboxID: "sb-old", Placement: &old}}})
+		}
+	})
+	agent = newAgentControlPlaneHarness(t, handler, Member{NodeID: "worker-self", Alive: true, Role: config.NodeRoleWorker})
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := &agentPlacementFeed{
+		rows: make(map[string]Placement), stop: cancel, done: make(chan struct{}),
+		sleep: func(ctx context.Context, _ time.Duration) bool { <-ctx.Done(); return false },
+	}
+	f.beforeApply = func() {
+		resetOnce.Do(func() {
+			agent.resetCellGenerationFollowers(CellGenerationEvent{ID: genID('b'), Previous: genID('a'), Reset: true, Cut: "5"})
+			close(answered)
+		})
+	}
+	agent.feed = f
+	go agent.runPlacementFeed(runCtx, f)
+	<-answered
+	// The loop is now waiting its spread (sleep blocks until cancel).
+	waitForFeed(t, "the loop to pass the answer", func() bool {
+		f.mu.RLock()
+		defer f.mu.RUnlock()
+		return !f.resetPending
+	})
+	f.mu.RLock()
+	_, put := f.rows["sb-old"]
+	f.mu.RUnlock()
+	if put || agent.PlacementVersion() != 0 {
+		t.Fatalf("the old answer was applied after the reset: row %v, PlacementVersion %d", put, agent.PlacementVersion())
+	}
+}
+
+// A resync walk that a reset overtakes is discarded: its rows are of the
+// history the reset left.
+func TestAgentPlacementFeedResyncOvertakenByAReset(t *testing.T) {
+	cp := &restoreControlPlane{}
+	cp.set(placementHistory{rows: []Placement{keepRow("sb1", "w1", 40)}, head: 50})
+	agent := newAgentControlPlaneHarness(t, cp, Member{NodeID: "worker-self", Alive: true, Role: config.NodeRoleWorker})
+	f := &agentPlacementFeed{rows: map[string]Placement{"sb0": keepRow("sb0", "w1", 5)}, loadedOnce: true}
+	agent.feed = f
+	cp.walkHit = func() { agent.resetPlacementFeed(f) }
+	if err := agent.resyncPlacementFeed(context.Background(), f); !errors.Is(err, errPlacementFeedReset) {
+		t.Fatalf("resync = %v, want errPlacementFeedReset", err)
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if _, ok := f.rows["sb1"]; ok || f.synced || !f.resetting {
+		t.Fatalf("the overtaken walk landed: rows %v, synced %v, resetting %v", f.rows, f.synced, f.resetting)
+	}
+}
+
+// A reset before the feed's first load leaves the view to the page walk,
+// as before any load: there are no rows to hold out as stale.
+func TestAgentPlacementFeedResetBeforeTheFirstLoad(t *testing.T) {
+	agent := newAgentControlPlaneHarness(t, http.NotFoundHandler())
+	f := &agentPlacementFeed{rows: map[string]Placement{}}
+	agent.feed = f
+	agent.resetPlacementFeed(f)
+	if _, _, ok := agent.feedView(PlacementShardFilter{}); ok {
+		t.Fatal("a feed with no rows served a view while resetting")
+	}
+}
+
+// A page walk that began before a reset does not raise walkVersion after
+// it: the walk read the history the reset left.
+func TestPlacementWalkStartedBeforeAResetDoesNotRaiseTheMark(t *testing.T) {
+	var agent *Agent
+	agent = newAgentControlPlaneHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != PublicInternalPlacementsPagePath {
+			http.NotFound(w, r)
+			return
+		}
+		agent.resetCellGenerationFollowers(CellGenerationEvent{ID: genID('b'), Previous: genID('a'), Reset: true, Cut: "5"})
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(PlacementPageResponse{Placements: []Placement{keepRow("sb1", "w1", 40)}, Authoritative: true})
+	}))
+	agent.walkVersion.Store(30)
+	if _, v := agent.PlacementViewForShards(PlacementShardFilter{}); v != 40 {
+		t.Fatalf("the walk's own version = %d", v)
+	}
+	if got := agent.walkVersion.Load(); got != 0 {
+		t.Fatalf("walkVersion = %d after a walk the reset overtook, want 0", got)
+	}
+	if agent.PlacementViewResets() != 1 {
+		t.Fatal("a node without the feed did not count the view reset at the event")
+	}
+	// A walk that begins after the reset raises it.
+	agent.raiseWalkVersion(12, agent.placementMarksEpoch())
+	if agent.walkVersion.Load() != 12 {
+		t.Fatal("a walk after the reset did not raise the mark")
+	}
+}
+
+// The follower loop: a reset and an overflow reset the followers; an adopt
+// (no restore between the ids) does not; Close ends the loop.
+func TestCellGenerationFollowersRunOnResetAndOverflowOnly(t *testing.T) {
+	ctx := context.Background()
+	agent := newAgentControlPlaneHarness(t, http.NotFoundHandler())
+	agent.cellGen, _ = loadNodeCellGeneration(ctx, nil)
+	agent.deny.version = 7
+	events, unsubscribe := agent.cellGen.subscribe()
+	agent.startCellGenerationFollowers(events, unsubscribe)
+	before := cellGenerationResets.Get("denied")
+	count := func() int64 {
+		if v := cellGenerationResets.Get("denied"); v != nil {
+			return v.(*expvar.Int).Value()
+		}
+		return 0
+	}
+	start := int64(0)
+	if before != nil {
+		start = before.(*expvar.Int).Value()
+	}
+	if err := agent.cellGen.confirm(ctx, genID('a'), "none", false, ""); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if count() != start || agent.deny.cursor() != 7 {
+		t.Fatal("an adopt reset the followers")
+	}
+	if err := agent.cellGen.confirm(ctx, genID('b'), "none", true, "12"); err != nil {
+		t.Fatal(err)
+	}
+	waitForFeed(t, "the reset", func() bool { return count() == start+1 })
+	if agent.deny.cursor() != 0 || !agent.deny.resetting() {
+		t.Fatal("the deny mirror was not reset")
+	}
+	if agent.PlacementViewResets() != 1 {
+		t.Fatal("the view reset was not counted on a node without the feed")
+	}
+	agent.resetCellGenerationFollowers(CellGenerationEvent{ID: genID('c'), Previous: genID('b'), Overflow: true})
+	if count() != start+2 {
+		t.Fatal("an overflow did not reset the followers")
+	}
+	agent.followersStop()
+	if err := agent.cellGen.confirm(ctx, genID('d'), "none", true, "3"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if count() != start+2 {
+		t.Fatal("the follower loop ran after it was stopped")
+	}
+}

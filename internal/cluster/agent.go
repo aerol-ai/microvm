@@ -207,6 +207,16 @@ type Agent struct {
 	// start probe.
 	cellGen     *nodeCellGeneration
 	cellGenStop context.CancelFunc
+	// followersStop ends the cell generation follower loop
+	// (cell_generation_followers.go).
+	followersStop func()
+	// marksMu orders the placement high-water mark resets against page
+	// walks that began before one; marksEpoch counts the resets.
+	marksMu    sync.Mutex
+	marksEpoch uint64
+	// placementViewResets counts resets the placement view has finished
+	// (PlacementViewResets).
+	placementViewResets atomic.Uint64
 	// drained caches the control plane's drained set (drained_nodes.go).
 	drained drainedNodesCache
 	// activeVersion caches the control plane's active cluster version
@@ -461,6 +471,9 @@ func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitte
 	if a.internalServer != nil {
 		a.internalServer.SetPeerAuthorizer(a.peerAuthorizer(gn))
 	}
+	// Subscribed before anything can confirm an id, so no reset is missed;
+	// handled once the followers below exist.
+	genEvents, genUnsubscribe := a.cellGen.subscribe()
 	// A node with no id asks the leader for one before its loops' first
 	// calls do (design note 2.3, P3-4).
 	a.startCellGenerationProbe()
@@ -471,6 +484,7 @@ func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitte
 	a.startOwnerWatcher()
 	a.startPlacementFeed()
 	a.startDenyMirror(denyMirrorInterval)
+	a.startCellGenerationFollowers(genEvents, genUnsubscribe)
 	// In external-CA mode cert-manager renews the certificate (C23).
 	if clusterTLS != nil && !cfg.ClusterExternalCA {
 		a.certRenewStop = startCertRenewer(&certRenewer{tls: clusterTLS, nodeID: nodeID, logger: logger, renew: a.renewViaServers})
@@ -1507,6 +1521,7 @@ func (a *Agent) PlacementViewForShards(filter PlacementShardFilter) ([]Placement
 	// Read before the walk starts: only walks that finished by now are
 	// older server state than this one. One that finishes while this walk
 	// runs may have seen rows this view holds no trace of.
+	epoch := a.placementMarksEpoch()
 	priorWalks := a.walkVersion.Load()
 	out, err := a.fetchPlacementPages(filter)
 	if err != nil {
@@ -1552,7 +1567,7 @@ func (a *Agent) PlacementViewForShards(filter PlacementShardFilter) ([]Placement
 	// Its own rows count no delete; the walks before it count the deletes
 	// of rows they saw (walkVersion).
 	v := max(priorWalks, maxPlacementVersion(out))
-	raiseVersion(&a.walkVersion, v)
+	a.raiseWalkVersion(v, epoch)
 	return out, v
 }
 
@@ -1809,6 +1824,9 @@ func (a *Agent) Close() error {
 	}
 	if a.cellGenStop != nil {
 		a.cellGenStop()
+	}
+	if a.followersStop != nil {
+		a.followersStop()
 	}
 	a.stopOwnerWatcher()
 	a.stopPlacementFeed()

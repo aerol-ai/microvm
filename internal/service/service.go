@@ -965,6 +965,10 @@ type Service struct {
 	// path that keeps a 10K-placement steady state from hammering Caddy's
 	// admin API every 5 seconds. Set to 0 on error so the next tick retries.
 	ingressLastHash atomic.Uint64
+	// ingressViewResets is the cluster's placement view reset count
+	// (cluster.Agent.PlacementViewResets) the installed version was last
+	// recorded under (noteIngressViewResets).
+	ingressViewResets atomic.Uint64
 	// ingressRouteCache is the last route-intent set successfully applied to
 	// local Caddy by ReconcileClusterIngress. The reconciler diffs against it
 	// so a one-sandbox placement mutation does not rewrite the full shard.
@@ -9535,6 +9539,9 @@ func (s *Service) ReconcileClusterIngress(ctx context.Context) error {
 	// view could belong to a feed that stopped answering mid-failover while
 	// the view came from an older cache. Either would claim a route that
 	// was never installed (node_installed_version, the lag).
+	// Read before the view: a reset counted by now is one the view below
+	// is already of (noteIngressViewResets).
+	viewResets := placementViewResetsOf(c)
 	placements, seen := c.PlacementViewForShards(shardFilter)
 	// In remote mode the owners' hosts come from this node's own gossip, never
 	// the cell (ingress_remote.go), and the hash sees them, so a worker
@@ -9554,6 +9561,7 @@ func (s *Service) ReconcileClusterIngress(ctx context.Context) error {
 	viewHash, routeCounts, maxVersion := hashPlacementView(self, placements)
 	audit := s.shouldRunClusterIngressFullGC()
 	if viewHash == s.ingressLastHash.Load() && viewHash != 0 && !audit {
+		s.noteIngressViewResets(viewResets)
 		recordIngressReconcile(reconcileSkipped, time.Since(start), routeCounts, max(maxVersion, seen))
 		SetIngressRouteLag(c.PlacementVersion())
 		return nil
@@ -9584,6 +9592,7 @@ func (s *Service) ReconcileClusterIngress(ctx context.Context) error {
 	// minute.
 	if firstErr == nil {
 		s.ingressLastHash.Store(viewHash)
+		s.noteIngressViewResets(viewResets)
 		recordIngressReconcile(reconcileApplied, time.Since(start), routeCounts, max(maxVersion, seen))
 	} else {
 		s.ingressLastHash.Store(0)
