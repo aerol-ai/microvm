@@ -385,10 +385,18 @@ func TestLinkWitnessVerdict(t *testing.T) {
 
 	// A cut of this server from every gateway starts its heard run again:
 	// for one window after it hears the cell again it confirms nothing.
+	// The gateways settle again after 30 s; this server waits the window.
 	now = now.Add(linkReportAlive + time.Second)
-	report("gw-1", "w-2")
-	also("gw-2", "w-3")
+	for range 7 {
+		report("gw-1", "w-2")
+		also("gw-2", "w-3")
+	}
 	want("heard again", map[string]witnessVerdict{"w-4": witnessUnheard, "w-5": witnessUnheard})
+	for range 6 {
+		report("gw-1", "w-2")
+		also("gw-2", "w-3")
+	}
+	want("heard a window again", map[string]witnessVerdict{"w-4": witnessLost, "w-5": witnessLost})
 
 	// An hour on, a node no gateway named is forgotten, and a forgotten
 	// node is unheard, never lost (P1).

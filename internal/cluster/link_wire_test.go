@@ -427,6 +427,11 @@ func TestLinkRemoteCell(t *testing.T) {
 	orch, closeOrch := newTestClusterFromConfig(t, ocfg)
 	defer closeOrch()
 	linkWaitLong(t, "orchestrator leader", func() bool { return orch.Leader() == "orch-1" })
+	// It serves the link, so it gossips lk: a peer server without the link
+	// knows the cell is remote.
+	if !orch.gossip.selfMember().LinkServer {
+		t.Fatal("the orchestrator node does not gossip that it serves the link")
+	}
 	orchSeen := make(chan string, 16)
 	orch.internalServer.SetExtraHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		peer, _ := InternalPeerFromContext(r.Context())

@@ -638,10 +638,11 @@ func (c *Cluster) evaluateBrake(ctx context.Context, j *livenessJudge, live map[
 	span := c.brake.releaseSpan()
 
 	// The nodes it cannot hear that still own something to move. A node
-	// with nothing left is not held: there is nothing to run twice.
+	// with nothing left is not held: there is nothing to run twice. A
+	// deleted node's verdict is confirmed, so it is never unheard or held.
 	unheard := map[string]bool{}
 	for id := range marks {
-		if live[id] || c.fsm.isNodeDenied(id) || c.gone.isGone(id) {
+		if live[id] || c.gone.isGone(id) {
 			continue
 		}
 		if j.verdict(id) == deathUnheard && (c.fsm.ownedCount(id) > 0 || j.serverSet()[id]) {
@@ -660,7 +661,7 @@ func (c *Cluster) evaluateBrake(ctx context.Context, j *livenessJudge, live map[
 
 	holds := map[string]string{}
 	for id := range marks {
-		if live[id] || c.fsm.isNodeDenied(id) || c.gone.isGone(id) || rec.releasedAt(id, now, span) {
+		if live[id] || c.gone.isGone(id) || rec.releasedAt(id, now, span) {
 			continue
 		}
 		switch {

@@ -101,7 +101,10 @@ func TestLivenessEvidenceTable(t *testing.T) {
 									node.seen = at
 								}
 							}
-							if len(node.seenBy) > 0 && !forgotten {
+							// A known node with no sighting by either gateway (never+never)
+							// cannot come from record, which always keeps the last one;
+							// it is held all the same.
+							if !forgotten {
 								w.nodes["w-1"] = node
 							}
 							w.last = now.Add(-time.Second)

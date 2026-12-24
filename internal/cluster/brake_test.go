@@ -499,6 +499,9 @@ func TestBrakeIsOffOnAFlatClusterByDefault(t *testing.T) {
 	if b.c.brakeActive(b.c.fsm.brakeRecord(), false) || brakeHeldGauge.Value() != 0 || b.c.BrakeStatus().Workers != 0 {
 		t.Fatal("the brake judged a flat cluster with it off")
 	}
+	if b.c.gossip.selfMember().LinkServer {
+		t.Fatal("a server without the link gossips that it serves it")
+	}
 	if _, err := b.c.ReleaseBrake(context.Background(), "alice", "why"); !errors.Is(err, ErrBrakeNotHeld) {
 		t.Fatalf("release = %v", err)
 	}

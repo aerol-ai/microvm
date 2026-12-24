@@ -406,3 +406,66 @@ func TestApplyBrakeOpNeverForwards(t *testing.T) {
 		t.Fatalf("applyBrakeOp off the leader = %v", err)
 	}
 }
+
+// TestBrakeIgnoresAnUnheardNodeWithNothingToMove: an unheard node holds
+// the brake only while it owns something to move. Its sandboxes leave it
+// (here orphaned by hand) while its site is cut off: nothing could run
+// twice, so the brake frees once the view is clear.
+func TestBrakeIgnoresAnUnheardNodeWithNothingToMove(t *testing.T) {
+	b := newBrakeCell(t, 4, true, nil)
+	reports := map[string][]string{"gw-1": {"gw-1", "w-1", "w-2"}, "gw-2": {"gw-2", "w-3", "w-4"}}
+	b.settle(reports)
+	b.ticks()
+	for range 4 {
+		b.round(reports, "gw-2") // gw-1's site is cut off
+	}
+	b.ticks()
+	if st := b.c.BrakeStatus(); !st.Held || st.Unheard != 2 {
+		t.Fatalf("precondition: status %+v", st)
+	}
+	for _, id := range []string{"w-1", "w-2"} {
+		applyRaftCommand(t, b.c, command{Op: opOrphanOwner, NodeID: id}) // their owners gave them up
+	}
+	b.round(reports, "gw-2")
+	b.ticks()
+	aged(b.c)
+	clearedFor30s(b.c)
+	b.ticks()
+	if st := b.c.BrakeStatus(); st.Held || st.Unheard != 0 || len(st.HeldNodes) != 0 {
+		t.Fatalf("unheard nodes that own nothing hold the brake: %+v", st)
+	}
+}
+
+// TestUnheardTimeIsNotGraceTime: the time a node was unheard is not time it
+// was known dead. A node unheard for an hour whose death the gateways then
+// confirm waits its whole grace from that moment.
+func TestUnheardTimeIsNotGraceTime(t *testing.T) {
+	b := newBrakeCell(t, 4, true, nil)
+	reports := map[string][]string{"gw-1": {"gw-1", "w-1"}, "gw-2": {"gw-2", "w-2", "w-3", "w-4"}}
+	b.settle(reports)
+	b.ticks()
+	for range 4 {
+		b.round(reports, "gw-2") // gw-1 goes quiet
+	}
+	b.ticks()
+	if !b.c.deadOwners.isUnheard("w-1") {
+		t.Fatal("precondition: w-1 is not unheard")
+	}
+	b.c.deadOwners.mu.Lock()
+	b.c.deadOwners.firstSeen["w-1"] = time.Now().Add(-time.Hour)
+	b.c.deadOwners.mu.Unlock()
+	// gw-1 is back without w-1, and settles: every gateway that named it
+	// lost it. The first tick that sees the proof marks it dead now.
+	reports["gw-1"] = []string{"gw-1"}
+	for range int(linkConfirmAfter/linkSyncEvery) + 1 {
+		b.round(reports, "gw-1", "gw-2")
+	}
+	if v := b.c.ownerVerdict("w-1"); v != deathConfirmed {
+		t.Fatalf("precondition: verdict %d, want confirmed", v)
+	}
+	b.c.reconcileDeadOwners(context.Background())
+	b.wantOwner("sb-1", "w-1")
+	time.Sleep(2 * brakeTestGrace)
+	b.c.reconcileDeadOwners(context.Background())
+	b.wantMoved("sb-1")
+}
