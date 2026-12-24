@@ -111,7 +111,7 @@ func authResultFor(status int) string {
 	switch status {
 	case http.StatusForbidden:
 		return authResultForbidden
-	case http.StatusBadRequest:
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge:
 		return authResultBadRequest
 	case http.StatusServiceUnavailable:
 		return authResultUnavailable
