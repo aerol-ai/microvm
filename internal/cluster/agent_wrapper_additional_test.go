@@ -389,6 +389,10 @@ func TestAgentPlacementCollectionsUseControlPlaneAndFallbackCache(t *testing.T) 
 	pagePlacements := []Placement{{SandboxID: "sb-page", Version: 23}}
 	failAllReads := false
 	failShardQuery := false
+	// directPage marks the one direct PlacementPage call. A walk and that
+	// call send the same request now that the walk asks for the default
+	// page size, so the request cannot tell them apart.
+	directPage := false
 	agent := newAgentControlPlaneHarness(t, capture.handler(t, func(w http.ResponseWriter, r *http.Request) bool {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == PublicInternalPlacementsPath:
@@ -401,9 +405,13 @@ func TestAgentPlacementCollectionsUseControlPlaneAndFallbackCache(t *testing.T) 
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				t.Fatalf("decode placement page request: %v", err)
 			}
-			// PlacementsForShards walks this endpoint at the max page size;
-			// a direct PlacementPage call uses the default limit.
-			if req.Limit == MaxPlacementPageLimit {
+			// Placements and PlacementsForShards walk this endpoint at
+			// agentPlacementPageLimit rows a page; a direct PlacementPage
+			// call uses the default limit.
+			if !directPage {
+				if req.Limit != agentPlacementPageLimit {
+					t.Errorf("walk asked for %d rows a page, want %d", req.Limit, agentPlacementPageLimit)
+				}
 				capture.appendShardFilter(req.ShardFilter)
 				if failShardQuery && !req.ShardFilter.allShards() {
 					http.Error(w, "boom", http.StatusInternalServerError)
@@ -449,6 +457,7 @@ func TestAgentPlacementCollectionsUseControlPlaneAndFallbackCache(t *testing.T) 
 	if got := agent.Placements(); len(got) != 2 || got[0].SandboxID != "sb-a" {
 		t.Fatalf("Placements() fallback = %+v, want cached full placement view", got)
 	}
+	directPage = true
 	page := agent.PlacementPage(PlacementPageRequest{})
 	if !page.Authoritative || len(page.Placements) != 1 || page.Placements[0].SandboxID != "sb-page" || page.NextPageToken != "next-page" {
 		t.Fatalf("PlacementPage() = %+v, want authoritative paged response", page)
