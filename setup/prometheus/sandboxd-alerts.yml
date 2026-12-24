@@ -832,6 +832,37 @@ groups:
           description: "More than 5% of {{ $labels.key }} calls from {{ $labels.instance }} were throttled for 15 minutes. Raise the key store's rate limit or lower SB_SECRET_PROVIDER_MAX_INFLIGHT across the fleet."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#key-store-throttling"
 
+      # A remote node on Kubernetes starts its data ring from the operator's
+      # Secret, which is wrapped under an old key version. sandboxd never
+      # rewraps that copy itself (it would last only until the pod is made
+      # again); the operator's rewrap Job does (plans/managed-sandbox-plane.md
+      # 4a.1).
+      - alert: SandboxdDataRingRewrapNeeded
+        expr: aerolvm_data_ring_rewrap_needed == 1
+        for: 1h
+        labels:
+          severity: warning
+          component: key-custody
+        annotations:
+          summary: "the operator's copy of the data ring is wrapped under an old key version"
+          description: "{{ $labels.instance }} starts its data ring from the operator's Secret, which is wrapped under a key version that is not the key store's current one. Bump the AerolCluster's orchestrator.remote.dataRing.rewrapGeneration. Retire the old version only when the cluster's status says every pod runs on the new wrapping and aerolvm_key_rows_stale is 0 on every gateway and worker (the sweep moves the cluster secret rows, not the Job)."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#data-ring-rewrap-needed"
+
+      # The operator's Secret holds a data ring wrapping this node does not
+      # take: another ring, an older state of it, or one its key store
+      # identity cannot open. The node runs on, but its next start may
+      # not: paged.
+      - alert: SandboxdDataRingCopyRefused
+        expr: aerolvm_data_ring_copy_refused == 1
+        for: 15m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "sandboxd does not take the data ring in the operator's Secret"
+          description: "{{ $labels.instance }} refused the operator's data ring file: it holds another ring, an older state of this one, or a wrapping this node's key store identity cannot open. The node keeps its own copy while it runs; after a restart it opens the Secret's file, or the wrapping before it only when that holds the same keys, and does not start if neither opens."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#data-ring-copy-refused"
+
   - name: sandboxd.cluster-topology
     interval: 30s
     rules:

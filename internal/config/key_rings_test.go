@@ -298,3 +298,42 @@ func TestSharedRingLabNotInEnterprise(t *testing.T) {
 		t.Fatalf("enterprise lab ring = %v", err)
 	}
 }
+
+// TestCheckManagedRing: the operator's copy of the data ring (Phase 4a.1)
+// is a wrapped ring apart from the key file sandboxd writes.
+func TestCheckManagedRing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+		want string
+	}{
+		{"not set", Config{}, ""},
+		{"wrapped", Config{CredentialKeyWrappedSource: "/etc/aerolvm/data-ring-live/wrapped", CredentialKeyCustody: "wrapped", CredentialKeyWrappedPath: "/etc/sandboxd/data-ring.wrapped"}, ""},
+		{"file custody", Config{CredentialKeyWrappedSource: "/etc/aerolvm/data-ring-live/wrapped", CredentialKeyCustody: "file"}, "needs SB_CREDENTIAL_KEY_CUSTODY=wrapped"},
+		{"the key file itself", Config{CredentialKeyWrappedSource: "/etc/sandboxd/./data-ring.wrapped", CredentialKeyCustody: "wrapped", CredentialKeyWrappedPath: "/etc/sandboxd/data-ring.wrapped"}, "is the key file itself"},
+	} {
+		err := checkManagedRing(tc.cfg)
+		if (tc.want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("%s: %v, want %q", tc.name, err, tc.want)
+		}
+	}
+	// The operator's rewrap Job runs `sandboxd key` with the key store's
+	// settings alone: no PAT. The daemon still needs one.
+	t.Setenv("SB_PAT_TOKEN", "")
+	t.Setenv("SB_CREDENTIAL_KEY_CUSTODY", "wrapped")
+	t.Setenv("SB_SECRET_PROVIDER", "awskms")
+	t.Setenv("SB_SECRET_AWS_KMS_KEY_ID", "alias/data-ring")
+	if _, err := LoadForKeyTool(); err != nil {
+		t.Fatalf("key tool with no PAT = %v", err)
+	}
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SB_PAT_TOKEN") {
+		t.Fatalf("daemon with no PAT = %v", err)
+	}
+	// Load runs it.
+	t.Setenv("SB_PAT_TOKEN", "pat")
+	t.Setenv("SB_CREDENTIAL_KEY_WRAPPED_SOURCE", "/etc/aerolvm/data-ring-live/wrapped")
+	t.Setenv("SB_CREDENTIAL_KEY_CUSTODY", "file")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SB_CREDENTIAL_KEY_WRAPPED_SOURCE") {
+		t.Fatalf("Load = %v", err)
+	}
+}
