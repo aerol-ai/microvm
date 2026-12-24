@@ -387,6 +387,20 @@ func TestRootHelperRefusalAlertFires(t *testing.T) {
 	})
 }
 
+// TestOperatorTooOldAlertsOnTheFirstRefusal runs promtool's unit tests for
+// SandboxdRolloutOperatorTooOld (testdata/sandboxd-operator-skew.test.yaml):
+// a leader's first refusal fires, because sandboxd seeds both series at 0,
+// and no refusal does not. Like TestRootHelperRefusalAlertFires it needs
+// promtool, and go-tests CI requires it.
+func TestOperatorTooOldAlertsOnTheFirstRefusal(t *testing.T) {
+	root := repoRoot(t)
+	promtool := chartTool(t, "PROMTOOL", "promtool")
+	tests := filepath.Join(root, "setup", "prometheus", "testdata", "sandboxd-operator-skew.test.yaml")
+	if _, err := runTool(t, root, promtool, "test", "rules", tests); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestIdentityMirrorAlertFollowsTheNodeLimit runs promtool's unit tests for
 // SandboxdIdentityMirrorRefusingTokens
 // (testdata/sandboxd-identity-mirror.test.yaml): it fires past the node's

@@ -72,6 +72,14 @@ const (
 // fires on it: a fleet manager's data-plane wave waits on the customer.
 var operatorSkewRefusals = expvar.NewMap("aerolvm_rollout_operator_skew_refusals_total")
 
+func init() {
+	// Both series exist from the start, at 0. A key first made by a
+	// refusal would be born at 1, and increase() sees no rise in a series
+	// that starts there, so a leader's first refusal would never alert.
+	operatorSkewRefusals.Add(operatorSkewBehind, 0)
+	operatorSkewRefusals.Add(operatorSkewUnknown, 0)
+}
+
 // OperatorVersionRecord is the release the customer's operator last
 // reported. SetUnixNano is the leader's stamp of the entry that set it.
 type OperatorVersionRecord struct {

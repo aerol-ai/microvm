@@ -23,6 +23,17 @@ func operatorSkewCount(reason string) int64 {
 	return 0
 }
 
+// Both refusal series exist before any refusal, so Prometheus sees the
+// first one as a rise from 0 (SandboxdRolloutOperatorTooOld; promtool case
+// in setup/prometheus/testdata/sandboxd-operator-skew.test.yaml).
+func TestOperatorSkewRefusalsSeeded(t *testing.T) {
+	for _, reason := range []string{operatorSkewBehind, operatorSkewUnknown} {
+		if _, ok := operatorSkewRefusals.Get(reason).(*expvar.Int); !ok {
+			t.Errorf("no %q series before a refusal", reason)
+		}
+	}
+}
+
 // The line: a target may lead the operator by one minor release. A newer
 // major is always too far; an operator ahead of the target is fine.
 func TestOperatorSkewVerdict(t *testing.T) {
