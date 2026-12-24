@@ -5,6 +5,7 @@ import (
 	"errors"
 	"expvar"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
@@ -45,6 +46,45 @@ type CellLink struct {
 	// LastContact is this node's last successful call to the cell. Zero:
 	// none since it started.
 	LastContact time.Time
+	// DownSince is when this node first saw its link down since it was
+	// last up. Zero while up. Each look at the link notes it (the watcher
+	// every cellLinkEvery, /ready, /health), so it is at most
+	// cellLinkEvery late.
+	DownSince time.Time
+	// LinkedPeers is, on a gateway whose link is down, how many other live
+	// gateways in its gossip view say "cl": they hold their link. Counted
+	// only then, the one time the ready rule reads it (service.Ready);
+	// 0 while up and on a worker.
+	LinkedPeers int
+}
+
+// LostAlone is the one link rule that takes a remote gateway out of its
+// load balancer (service.Ready): its own link has been down for more than
+// grace while another live gateway gossips that it holds its link. Then
+// the cut is this gateway's alone, and it would answer 503 to calls its
+// peers can serve. When every gateway loses the link at once, each drops
+// "cl" within cellLinkEvery and a gossip round, before any grace ends, so
+// none of them is alone.
+func (l CellLink) LostAlone(grace time.Duration, now time.Time) bool {
+	return !l.Up && l.LinkedPeers > 0 && !l.DownSince.IsZero() && now.Sub(l.DownSince) > grace
+}
+
+// cellLinkDown is when this node first saw its link down; zero while up.
+type cellLinkDown struct {
+	mu    sync.Mutex
+	since time.Time
+}
+
+// note records one look at the link and returns DownSince.
+func (d *cellLinkDown) note(up bool, now time.Time) time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if up {
+		d.since = time.Time{}
+	} else if d.since.IsZero() {
+		d.since = now
+	}
+	return d.since
 }
 
 // CellLinkReporter is the Cluster side of CellLink: ok is false on a node
@@ -72,13 +112,17 @@ func (a *Agent) cellLinkOf(l *agentLink) CellLink {
 	if l.client != nil {
 		st.LinkedCellNodes = len(l.client.Linked())
 		st.Up = st.LinkedCellNodes > 0 && info.LeaderID != ""
-		return st
+	} else {
+		grace := a.cfg.ReadyLeaderGrace
+		if grace <= 0 {
+			grace = config.DefaultReadyLeaderGrace
+		}
+		st.Up = !last.IsZero() && time.Since(last) <= grace
 	}
-	grace := a.cfg.ReadyLeaderGrace
-	if grace <= 0 {
-		grace = config.DefaultReadyLeaderGrace
+	st.DownSince = a.cellDown.note(st.Up, time.Now())
+	if !st.Up && l.client != nil {
+		st.LinkedPeers = a.gossip.linkedPeers(a.nodeID)
 	}
-	st.Up = !last.IsZero() && time.Since(last) <= grace
 	return st
 }
 
@@ -107,10 +151,15 @@ func (a *Agent) PlacementFeedState() (running, loaded bool) {
 // the link for 5 minutes.
 var cellLinkUp = expvar.NewMap("aerolvm_cluster_cell_link_up")
 
-// cellLinkEvery is how often the gauge is refreshed.
-var cellLinkEvery = 5 * time.Second
+// cellLinkEvery is how often the gauge and a gateway's "cl" are refreshed.
+// It is short next to SB_READY_LEADER_GRACE (10 s): when every gateway
+// loses its link at once, each drops "cl" within this plus a gossip round,
+// well before any of them applies the "a peer is linked" rule, so none of
+// them goes not ready.
+var cellLinkEvery = 2 * time.Second
 
-// watchCellLink keeps the gauge current until ctx ends.
+// watchCellLink keeps the gauge current until ctx ends, and on a gateway
+// gossips "cl" while the link is up.
 func (a *Agent) watchCellLink(ctx context.Context, l *agentLink) {
 	key := strconv.Itoa(a.cfg.CellID)
 	if a.cfg.CellID <= 0 {
@@ -121,10 +170,16 @@ func (a *Agent) watchCellLink(ctx context.Context, l *agentLink) {
 	t := time.NewTicker(cellLinkEvery)
 	defer t.Stop()
 	for {
-		if a.cellLinkOf(l).Up {
+		up := a.cellLinkOf(l).Up
+		if up {
 			gauge.Set(1)
 		} else {
 			gauge.Set(0)
+		}
+		if l.client != nil {
+			if err := a.gossip.setCellLinked(up); err != nil {
+				a.logger.Debug("cluster agent: the cell link flag update is still going out", "linked", up, "err", err)
+			}
 		}
 		select {
 		case <-ctx.Done():

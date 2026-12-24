@@ -658,6 +658,10 @@ type Member struct {
 	// placement sends it nothing new, and the leader waits the restart
 	// window, not only the grace, before moving its sandboxes.
 	Restarting bool `json:"restarting,omitempty"`
+	// CellLinked says the node is a remote-mode gateway that holds a link
+	// to its control cell ("cl"). False on every other node, and on a
+	// peer on a build that predates the field.
+	CellLinked bool `json:"cell_linked,omitempty"`
 	// Voter and Leader come from the Raft configuration and leadership, not
 	// gossip, so only a Raft server can fill them in (AnnotateRaftRoles).
 	// Both stay false for workers, ingress nodes and any member listed

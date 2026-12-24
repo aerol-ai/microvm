@@ -143,7 +143,11 @@ func TestCellLinkReportsTheLink(t *testing.T) {
 			if ok != tc.wantOK {
 				t.Fatalf("CellLink ok = %v, want %v", ok, tc.wantOK)
 			}
-			got.LastContact = time.Time{}
+			// A link seen down notes when; an up one, or none, has no time.
+			if down := ok && !got.Up; got.DownSince.IsZero() == down {
+				t.Fatalf("CellLink DownSince = %v with up %v", got.DownSince, got.Up)
+			}
+			got.LastContact, got.DownSince = time.Time{}, time.Time{}
 			if got != tc.want {
 				t.Fatalf("CellLink = %+v, want %+v", got, tc.want)
 			}

@@ -57,6 +57,9 @@ type gossipDelegate struct {
 	arch         string
 	// restarting is gossiped as "rs" once announceRestart runs.
 	restarting bool
+	// cellLinked is gossiped as "cl" while a remote-mode gateway holds its
+	// cell link (setCellLinked).
+	cellLinked bool
 	// logger, when set, warns when the record outgrows memberlist's limit;
 	// warnedCut is the dropped-field list it last warned about.
 	logger    *slog.Logger
@@ -96,12 +99,13 @@ func (d *gossipDelegate) refreshMeta() {
 	d.mu.RLock()
 	patScope := d.patScope
 	restarting := d.restarting
+	cellLinked := d.cellLinked
 	d.mu.RUnlock()
 	meta := nodeMeta{
 		NodeID: d.nodeID, NodeName: d.nodeName, APIURL: d.apiURL, DataPlaneHost: d.dataPlaneHost,
 		RaftAddr: d.raftAddr, InternalURL: d.internalURL, Role: d.role, PublicHost: d.publicHost,
 		FSMOpsVersion: fsmOpsVersion, PATScope: patScope, BuildVersion: d.buildVersion, Arch: d.arch,
-		Restarting: restarting,
+		Restarting: restarting, CellLinked: cellLinked,
 	}
 	enc := gossipwire.Encode(meta)
 	var dropped []string
@@ -421,6 +425,23 @@ func (i *gossipMemberIndex) get(id string) (Member, bool) {
 	defer i.mu.RUnlock()
 	m, ok := i.members[id]
 	return m, ok
+}
+
+// count is how many indexed members keep accepts, read under the read
+// lock with no copy.
+func (i *gossipMemberIndex) count(keep func(Member) bool) int {
+	if i == nil {
+		return 0
+	}
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	n := 0
+	for _, m := range i.members {
+		if keep(m) {
+			n++
+		}
+	}
+	return n
 }
 
 func (i *gossipMemberIndex) snapshot() []Member {
@@ -1069,6 +1090,7 @@ func memberFromMemberlistNode(n *memberlist.Node) Member {
 			m.Version = meta.BuildVersion
 			m.Arch = meta.Arch
 			m.Restarting = meta.Restarting
+			m.CellLinked = meta.CellLinked
 			// m.Capacity stays zero here — capacity no longer travels in
 			// nodeMeta (see the type comment). Cluster.Members and
 			// SelectPlacement overlay fresh capacity leases later.
@@ -1107,6 +1129,7 @@ func (g *gossipNode) selfMember() Member {
 		Version:       meta.BuildVersion,
 		Arch:          meta.Arch,
 		Restarting:    meta.Restarting,
+		CellLinked:    meta.CellLinked,
 		Alive:         true,
 		Capacity:      snap,
 	}
@@ -1176,6 +1199,53 @@ func (g *gossipNode) announceRestart(timeout time.Duration) error {
 		return nil
 	}
 	return g.ml.UpdateNode(timeout)
+}
+
+// cellLinkedAnnounceTimeout bounds how long setCellLinked waits for the
+// "cl" update to go out. A timeout loses nothing: the record is already
+// changed here, and the next push-pull carries it.
+const cellLinkedAnnounceTimeout = time.Second
+
+// setCellLinked gossips "cl" while linked is true (a remote-mode gateway
+// holding its cell link) and drops it while false. It sends an update
+// only on a change, so the watcher may call it on every tick.
+func (g *gossipNode) setCellLinked(linked bool) error {
+	if g == nil || g.delegate == nil {
+		return nil
+	}
+	g.delegate.mu.Lock()
+	changed := g.delegate.cellLinked != linked
+	g.delegate.cellLinked = linked
+	g.delegate.mu.Unlock()
+	if !changed {
+		return nil
+	}
+	g.delegate.refreshMeta()
+	if g.ml == nil {
+		return nil
+	}
+	return g.ml.UpdateNode(cellLinkedAnnounceTimeout)
+}
+
+// linkedPeers counts the live members other than self that gossip "cl":
+// the other gateways that hold their cell link. It walks the index in
+// place, without a copy of the membership; it runs only while this
+// gateway's own link is down.
+func (g *gossipNode) linkedPeers(self string) int {
+	if g == nil {
+		return 0
+	}
+	count := func(m Member) bool { return m.NodeID != self && m.Alive && m.CellLinked }
+	if index := g.currentMemberIndex(); index != nil {
+		return index.count(count)
+	}
+	n := 0
+	for _, m := range g.scanMembers() {
+		if count(m) {
+			n++
+		}
+	}
+	return n
 }
 
 func (g *gossipNode) Close() error {

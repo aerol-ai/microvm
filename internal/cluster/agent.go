@@ -298,6 +298,9 @@ type Agent struct {
 	// contact is the last successful control-plane exchange, for /ready
 	// (readiness.go).
 	contact agentContact
+	// cellDown is when this remote-mode node first saw its cell link
+	// down (CellLink.DownSince).
+	cellDown cellLinkDown
 	// leaderProbeHook stands in for Leader in readiness tests. Always nil
 	// in production.
 	leaderProbeHook func() string

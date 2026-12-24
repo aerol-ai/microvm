@@ -69,24 +69,39 @@ func (s *Service) Ready(ctx context.Context) error {
 // placement feed, once the feed has loaded. A node that starts during a
 // cut stays not ready until the cell answers: it has nothing to route
 // from yet.
+//
+// One rule does take a gateway out (cluster.CellLink.LostAlone): its own
+// link has been down for more than SB_READY_LEADER_GRACE while another
+// live gateway gossips that it holds its link ("cl"). Then the cut is
+// this gateway's alone, and behind a load balancer it would answer 503 to
+// every call its peers can serve. When every gateway loses the link at
+// once, none of them goes out. A peer on an older build never says "cl"
+// and never counts.
 func (s *Service) readyRemote(ctx context.Context, r cluster.ControlPlaneContactReporter) error {
 	c := s.Cluster()
-	reached := false
+	var st cluster.CellLink
+	known := false
 	if l, ok := c.(cluster.CellLinkReporter); ok {
-		if st, ok := l.CellLink(); ok && !st.LastContact.IsZero() {
-			reached = true
-		}
+		st, known = l.CellLink()
 	}
 	// No call has reached the cell yet: ask once (ControlPlaneContact
 	// sends at most one probe at a time). Past the first contact no probe
 	// is needed, so a cut costs /ready nothing.
-	if !reached && r.ControlPlaneContact(ctx).Last.IsZero() {
+	if (!known || st.LastContact.IsZero()) && r.ControlPlaneContact(ctx).Last.IsZero() {
 		return fmt.Errorf("%w: this node has not reached its control cell since it started", ErrNotReady)
 	}
 	if f, ok := c.(cluster.PlacementFeedReporter); ok && s.cfg.IsIngress() {
 		if running, loaded := f.PlacementFeedState(); running && !loaded {
 			return fmt.Errorf("%w: the placement feed has not loaded yet", ErrNotReady)
 		}
+	}
+	grace := s.cfg.ReadyLeaderGrace
+	if grace <= 0 {
+		grace = config.DefaultReadyLeaderGrace
+	}
+	if now := time.Now(); known && st.LostAlone(grace, now) {
+		return fmt.Errorf("%w: this gateway lost its control cell link %s ago (more than %s) while %d other gateway(s) hold theirs",
+			ErrNotReady, now.Sub(st.DownSince).Round(time.Second), grace, st.LinkedPeers)
 	}
 	return nil
 }

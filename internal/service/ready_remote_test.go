@@ -47,6 +47,7 @@ func TestServiceReadyRemote(t *testing.T) {
 		flat       bool
 		role       string
 		build      func(now time.Time) remoteLinkCluster
+		grace      time.Duration
 		wantErr    string
 		wantProbes int32
 	}{
@@ -86,12 +87,57 @@ func TestServiceReadyRemote(t *testing.T) {
 					link: cluster.CellLink{LastContact: now.Add(-time.Hour)}, linkOK: true, feedRunning: true, feedLoaded: true}
 			},
 			wantErr: "no contact with the control plane for 1h0m0s"},
+		// The gossiped link state (PR B): a gateway alone without its link
+		// leaves the load balancer once the grace ends.
+		{name: "gateway alone without its link past the grace", role: config.NodeRoleIngress,
+			build: func(now time.Time) remoteLinkCluster {
+				return remoteLinkCluster{link: cluster.CellLink{LastContact: now.Add(-11 * time.Second),
+					DownSince: now.Add(-11 * time.Second), LinkedPeers: 2}, linkOK: true, feedRunning: true, feedLoaded: true}
+			},
+			wantErr: "lost its control cell link 11s ago (more than 10s) while 2 other gateway(s) hold theirs"},
+		{name: "gateway alone without its link inside the grace", role: config.NodeRoleIngress,
+			build: func(now time.Time) remoteLinkCluster {
+				return remoteLinkCluster{link: cluster.CellLink{LastContact: now.Add(-9 * time.Second),
+					DownSince: now.Add(-9 * time.Second), LinkedPeers: 2}, linkOK: true, feedRunning: true, feedLoaded: true}
+			}},
+		{name: "gateway alone, inside a set grace", role: config.NodeRoleIngress, grace: 30 * time.Second,
+			build: func(now time.Time) remoteLinkCluster {
+				return remoteLinkCluster{link: cluster.CellLink{LastContact: now.Add(-20 * time.Second),
+					DownSince: now.Add(-20 * time.Second), LinkedPeers: 1}, linkOK: true, feedRunning: true, feedLoaded: true}
+			}},
+		{name: "gateway alone, past a set grace", role: config.NodeRoleIngress, grace: 3 * time.Second,
+			build: func(now time.Time) remoteLinkCluster {
+				return remoteLinkCluster{link: cluster.CellLink{LastContact: now.Add(-5 * time.Second),
+					DownSince: now.Add(-5 * time.Second), LinkedPeers: 1}, linkOK: true, feedRunning: true, feedLoaded: true}
+			},
+			wantErr: "(more than 3s) while 1 other gateway(s) hold theirs"},
+		{name: "every gateway without its link", role: config.NodeRoleIngress,
+			build: func(now time.Time) remoteLinkCluster {
+				return remoteLinkCluster{link: cluster.CellLink{LastContact: now.Add(-time.Hour),
+					DownSince: now.Add(-time.Hour)}, linkOK: true, feedRunning: true, feedLoaded: true}
+			}},
+		{name: "link back, a stale peer count", role: config.NodeRoleIngress,
+			build: func(now time.Time) remoteLinkCluster {
+				return remoteLinkCluster{link: cluster.CellLink{Up: true, LastContact: now,
+					DownSince: now.Add(-time.Hour), LinkedPeers: 1}, linkOK: true, feedRunning: true, feedLoaded: true}
+			}},
+		{name: "a peer is linked, no down time noted", role: config.NodeRoleIngress,
+			build: func(now time.Time) remoteLinkCluster {
+				return remoteLinkCluster{link: cluster.CellLink{LastContact: now.Add(-time.Hour), LinkedPeers: 1},
+					linkOK: true, feedRunning: true, feedLoaded: true}
+			}},
+		{name: "flat gateway with a lone lost link", flat: true, role: config.NodeRoleIngress, wantProbes: 1,
+			build: func(now time.Time) remoteLinkCluster {
+				return remoteLinkCluster{contact: cluster.ControlPlaneContact{Member: true, Last: now},
+					link: cluster.CellLink{DownSince: now.Add(-time.Hour), LinkedPeers: 3}, linkOK: true}
+			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc, _, _ := newServiceRuntimeHarness(t, &recordingRuntime{managed: map[string]*models.SandboxRuntimeState{}})
 			svc.cfg.EnableCluster = true
 			svc.cfg.ClusterOrchestratorRemote = !tc.flat
 			svc.cfg.NodeRole = tc.role
+			svc.cfg.ReadyLeaderGrace = tc.grace
 			c := tc.build(time.Now())
 			c.Noop = noop()
 			c.probes = new(atomic.Int32)
