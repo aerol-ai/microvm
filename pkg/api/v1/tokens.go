@@ -238,6 +238,10 @@ func (h *handlers) clusterInternalAPITokenWrite(w http.ResponseWriter, r *http.R
 //     the apply: this build's Unicode tables (cluster.SafeToPrint), which
 //     refuse all that the apply's fixed rule refuses, then the apply's
 //     own check (cluster.CheckSignedCreatedBy) for the bound.
+//   - never an uncarry, whatever else the write names: lifting a
+//     restore's carry is the admin's call, made on a server
+//     (/v1/cluster/tokens/uncarry), and the checks below are a create's
+//     and a revoke's.
 //
 // The gateway's role comes from its verified certificate and admitted
 // record (cluster.PeerRole), never from the request. A worker gets
@@ -250,6 +254,8 @@ func (h *handlers) tokenWriteRefusal(peerID string, leaf *x509.Certificate, req 
 		return fmt.Sprintf("node %q is not a server", peerID)
 	}
 	switch {
+	case req.Uncarry != nil:
+		return fmt.Sprintf("gateway %q: the token uncarry is a server's write", peerID)
 	case !h.servesLink():
 		return fmt.Sprintf("gateway %q: only a cell that serves the link takes tokens from its gateways", peerID)
 	case req.Delete:

@@ -16,6 +16,28 @@ import (
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 )
 
+// TestUncarryShape: an uncarry is the admin's write alone. One that also
+// names a create or a revoke is refused before anything is read or sent,
+// so no checks a create or a revoke passes can carry an uncarry through.
+func TestUncarryShape(t *testing.T) {
+	lift := &TokenUncarryRequest{All: true}
+	for name, tc := range map[string]struct {
+		req  APITokenWriteRequest
+		want error
+	}{
+		"the admin's uncarry (service.UncarryAPITokens)": {APITokenWriteRequest{Uncarry: &TokenUncarryRequest{IDs: []string{"tok_1"}}}, nil},
+		"with a revoke":    {APITokenWriteRequest{Uncarry: lift, Delete: true, ID: "tok_1"}, identity.ErrTokenUncarryInvalid},
+		"with signed-only": {APITokenWriteRequest{Uncarry: lift, SignedOnly: true}, identity.ErrTokenUncarryInvalid},
+		"with an id":       {APITokenWriteRequest{Uncarry: lift, ID: "tok_1"}, identity.ErrTokenUncarryInvalid},
+		"with a token":     {APITokenWriteRequest{Uncarry: lift, Token: identity.TokenRecord{ID: "tok_1"}}, identity.ErrTokenUncarryInvalid},
+		"with a signature": {APITokenWriteRequest{Uncarry: lift, Token: identity.TokenRecord{Signed: []byte("sig")}}, identity.ErrTokenUncarryInvalid},
+	} {
+		if err := uncarryShape(tc.req); !errors.Is(err, tc.want) || (tc.want == nil) != (err == nil) {
+			t.Errorf("%s: %v, want %v", name, err, tc.want)
+		}
+	}
+}
+
 func uncarryCmd(gen string, all bool, ids ...string) command {
 	return command{Op: opUncarryAPITokens, TokenUncarry: &identity.TokenUncarry{GenerationID: gen, All: all, IDs: ids}}
 }
@@ -173,6 +195,11 @@ func TestTokenUncarryWrite(t *testing.T) {
 	}
 	if _, err := c.WriteAPIToken(ctx, APITokenWriteRequest{Uncarry: &TokenUncarryRequest{}}); !errors.Is(err, identity.ErrTokenUncarryInvalid) {
 		t.Fatalf("an empty uncarry: %v", err)
+	}
+	// An uncarry that also names a revoke is refused whole: the record
+	// keeps its ids, and the revoke does not run either.
+	if _, err := c.WriteAPIToken(ctx, APITokenWriteRequest{Uncarry: &TokenUncarryRequest{All: true}, Delete: true, ID: "tok_1"}); !errors.Is(err, identity.ErrTokenUncarryInvalid) {
+		t.Fatalf("an uncarry with a revoke: %v", err)
 	}
 	if ch, _ := c.APITokenChanges(0); ch.Uncarry == nil || ch.Uncarry.Index != resp.Uncarry.Index {
 		t.Fatalf("the feed: %+v", ch.Uncarry)

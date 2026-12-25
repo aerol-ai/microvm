@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -176,6 +177,9 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 		return APITokenWriteResponse{}, err
 	}
 	if req.Uncarry != nil {
+		if err := uncarryShape(req); err != nil {
+			return APITokenWriteResponse{}, err
+		}
 		// Before the forward too: an older leader would read the request
 		// as a create with no token.
 		if err := c.raftServersSupport(tokenUncarryFSMOpsVersion, "the token uncarry"); err != nil {
@@ -248,6 +252,18 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 		return APITokenWriteResponse{Token: applied.Token}, nil
 	}
 	return APITokenWriteResponse{}, nil
+}
+
+// uncarryShape refuses an uncarry that also carries a create or a revoke.
+// The uncarry runs before either would, so a write that names both would
+// be read as the admin's uncarry whatever else it says; and the checks a
+// gateway's writes pass (pkg/api/v1 tokenWriteRefusal) are a create's and
+// a revoke's, not an uncarry's.
+func uncarryShape(req APITokenWriteRequest) error {
+	if req.Delete || req.SignedOnly || req.ID != "" || !reflect.ValueOf(req.Token).IsZero() {
+		return fmt.Errorf("%w: an uncarry carries no token create or revoke", identity.ErrTokenUncarryInvalid)
+	}
+	return nil
 }
 
 // signedTokenWriteAllowed holds back a signed token create until the
