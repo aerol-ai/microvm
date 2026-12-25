@@ -370,7 +370,14 @@ func TestValidateRefusesVersion2(t *testing.T) {
 			s.Made = map[string]int64{"tok_0000000000aa": 1_900_000_000}
 		}),
 		// A version 3 build never writes it.
-		"version 3 with made tokens": with(func(s *State) { s.Version, s.Made = 3, map[string]int64{"tok_0000000000aa": 1_900_000_000} }),
+		"version 3 with made tokens":     with(func(s *State) { s.Version, s.Made = 3, map[string]int64{"tok_0000000000aa": 1_900_000_000} }),
+		"version 3 with a reset pending": with(func(s *State) { s.Version, s.ResetPending = 3, 4 }),
+		"version 3 with a rotation":      with(func(s *State) { s.Version, s.ApprovalRotated = 3, &ApprovalRotated{Generation: 4, At: 1} }),
+		// A reset or a rotation a later write made.
+		"a reset pending above the generation": with(func(s *State) { s.ResetPending = s.Generation + 1 }),
+		"a rotation above the generation":      with(func(s *State) { s.ApprovalRotated = &ApprovalRotated{Generation: s.Generation + 1, At: 1} }),
+		"a rotation at generation 0":           with(func(s *State) { s.ApprovalRotated = &ApprovalRotated{At: 1} }),
+		"a rotation with no time":              with(func(s *State) { s.ApprovalRotated = &ApprovalRotated{Generation: s.Generation} }),
 		// A version 1 build never writes these.
 		"version 1 with approval keys": with(func(s *State) { s.Version, s.Identity, s.Revoked = 1, nil, nil }),
 		"version 1 with a floor":       with(func(s *State) { s.Version, s.ApprovalKeys, s.Revoked = 1, nil, nil }),
@@ -392,9 +399,13 @@ func TestValidateRefusesVersion2(t *testing.T) {
 		full[fmt.Sprintf("tok_%012d", i)] = 1_900_000_000
 	}
 	for name, s := range map[string]State{
-		"no approval key":     with(func(s *State) { s.ApprovalKeys, s.Identity = nil, nil }),
-		"one approval key":    with(func(s *State) { s.ApprovalKeys = s.ApprovalKeys[1:] }),
-		"no helm file yet":    with(func(s *State) { s.Identity.HelmSHA256 = nil }),
+		"no approval key":                   with(func(s *State) { s.ApprovalKeys, s.Identity = nil, nil }),
+		"one approval key":                  with(func(s *State) { s.ApprovalKeys = s.ApprovalKeys[1:] }),
+		"no helm file yet":                  with(func(s *State) { s.Identity.HelmSHA256 = nil }),
+		"a reset pending at the generation": with(func(s *State) { s.ResetPending = s.Generation }),
+		"a rotation at the generation": with(func(s *State) {
+			s.ApprovalRotated = &ApprovalRotated{Generation: s.Generation, At: 1}
+		}),
 		"a full revoked list": with(func(s *State) { s.Revoked = full }),
 		"full made and revoked lists": with(func(s *State) {
 			s.Revoked, s.Made = map[string]int64{}, map[string]int64{}
@@ -495,6 +506,8 @@ func TestLargestStateFitsTheSecret(t *testing.T) {
 	if n := loggedIDs(s.RevokedLog); n < MaxRevokedLogIDs-MaxRevokedLog {
 		t.Fatalf("the log holds %d ids", n)
 	}
+	s.ResetPending = s.Generation
+	s.ApprovalRotated = &ApprovalRotated{Generation: s.Generation, At: MaxRevokedExpiry, Revoked: s.RevokedHead()}
 	ring := dataRing(t)
 	sealed, _, err := Seal(ring, testWhere, s)
 	if err != nil {
@@ -532,10 +545,12 @@ func TestOpenGoldenJSON(t *testing.T) {
 	wantV1.Version = 1
 	wantV2 := goodStateV2()
 	wantV2.Version = 2
-	// Version 4 adds the revoked list's log and the made list; v3's
-	// fields have their own literal (identity_test.go).
+	// Version 4 adds the revoked list's log, the made list, a rolled-back
+	// Secret's reset and the last approval-key rotation; v3's fields have
+	// their own literal (identity_test.go).
 	log := `"revoked_log":[{"version":7,"tag":77},{"version":8,"tag":88,"ids":["tok_ba9876543210"]}],` +
-		`"made":{"tok_00000000000a":1830000000}`
+		`"made":{"tok_00000000000a":1830000000},"reset_pending":4,` +
+		`"approval_rotated":{"generation":3,"at":1800050000,"revoked":{"version":7,"tag":77}}`
 	v4 := `{"version":4,` + strings.TrimSuffix(strings.TrimPrefix(v2, `{"version":2,`), `}`) + `,` + log + `}`
 	wantV4 := goodStateV2()
 	wantV4.Version = 4
@@ -544,6 +559,8 @@ func TestOpenGoldenJSON(t *testing.T) {
 		{RevokedMark: RevokedMark{Version: 8, Tag: 88}, IDs: []string{"tok_ba9876543210"}},
 	}
 	wantV4.Made = map[string]int64{"tok_00000000000a": 1_830_000_000}
+	wantV4.ResetPending = 4
+	wantV4.ApprovalRotated = &ApprovalRotated{Generation: 3, At: 1_800_050_000, Revoked: RevokedMark{Version: 7, Tag: 77}}
 	ring := dataRing(t)
 	for name, tc := range map[string]struct {
 		plain string

@@ -34,7 +34,9 @@ import (
 //	empty                 a first state above the published generation
 //	                      (a reset when that generation is above 0)
 //	older than published  a rotation above it (a reset): the Secret was
-//	                      rolled back, and workers keep the newer set
+//	                      rolled back, and workers keep the newer set.
+//	                      What this gateway read or wrote counts as
+//	                      published here (floorLocked)
 //	sealed by an old      a rotation: a new token key, the state sealed
 //	ring key              again by the ring's new current key
 //	otherwise             sign with what was read
@@ -137,6 +139,9 @@ type Status struct {
 	// Reset is the last reset this gateway wrote, and when.
 	Reset   Reset
 	ResetAt time.Time
+	// ResetPending is the state's State.ResetPending: creates stop while
+	// it is not 0.
+	ResetPending uint64
 	// Err says why the phase is not ready.
 	Err string
 }
@@ -167,6 +172,14 @@ type Signer struct {
 	// generation. Until then published is 0 and says nothing, so a write
 	// between passes (changeLocked) waits for one.
 	cellKnown bool
+	// high is the highest generation this gateway read from the Secret or
+	// wrote to it since it started. The Secret must stay above it as well
+	// as above published (floorLocked): this gateway's own write since the
+	// last pass is above published, so a Secret restored to the generation
+	// that pass read would otherwise look current, and a second write
+	// would make that generation again with another key (#2119 review
+	// P3-52).
+	high uint64
 	// identityKey is the active identity key, parsed once.
 	identityKey struct {
 		kid string
@@ -255,6 +268,13 @@ func (g *Signer) Sync(ctx context.Context, published uint64, known bool) (Status
 	return g.statusLocked(), err
 }
 
+// floorLocked is the generation the Secret must not be below: the
+// highest the cell or another gateway published, or this gateway read or
+// wrote.
+func (g *Signer) floorLocked() uint64 {
+	return max(g.published, g.high)
+}
+
 // syncLocked reads once and writes at most once. retry is a lost race.
 func (g *Signer) syncLocked(ctx context.Context, published uint64, known bool) (retry bool, err error) {
 	l, err := g.store.Load(ctx)
@@ -264,6 +284,7 @@ func (g *Signer) syncLocked(ctx context.Context, published uint64, known bool) (
 	}
 	now := g.clock()
 	g.published, g.cellKnown = published, known
+	floor := g.floorLocked()
 	switch {
 	case l.Empty:
 		g.drop()
@@ -272,7 +293,7 @@ func (g *Signer) syncLocked(ctx context.Context, published uint64, known bool) (
 			g.status.Err = "the signer Secret is empty and the cell has not said which generation it holds"
 			return false, nil
 		}
-		next, err := firstState(published+1, now, g.random())
+		next, err := firstState(floor+1, now, g.random())
 		if err == nil {
 			next, _, err = g.upkeepIdentity(next, now)
 		}
@@ -280,16 +301,20 @@ func (g *Signer) syncLocked(ctx context.Context, published uint64, known bool) (
 			return false, g.failWrite(err)
 		}
 		reset := Reset("")
-		if published > 0 {
+		if floor > 0 {
 			reset = ResetWiped
 		}
 		return g.write(ctx, l, next, reset)
-	case l.State.Generation < published:
+	case l.State.Generation < floor:
 		g.drop()
-		next, err := g.rotate(l.State, published+1, now)
+		next, err := g.rotate(l.State, floor+1, now)
 		if err != nil {
 			return false, g.failWrite(err)
 		}
+		// The approval key goes forward, so the tokens made after the
+		// backup still work and neither list counts them: creates wait for
+		// the operator (State.ResetPending).
+		next.ResetPending = next.Generation
 		return g.write(ctx, l, next, ResetRolledBack)
 	}
 	// The Secret's own state: sign with it now, even before a rotation
@@ -305,7 +330,8 @@ func (g *Signer) syncLocked(ctx context.Context, published uint64, known bool) (
 			if err != nil {
 				return false, g.failWrite(err)
 			}
-			if !changed {
+			next, dropped := next.droppedRetired(now)
+			if !changed && !dropped {
 				return false, nil
 			}
 			next.Version, next.Generation = StateVersion, l.State.Generation+1
@@ -382,7 +408,9 @@ func (g *Signer) failWrite(err error) error {
 // take signs with l from now on.
 func (g *Signer) take(l Loaded, now time.Time) {
 	g.loaded, g.have, g.readAt = l, true, now
+	g.high = max(g.high, l.State.Generation)
 	g.status.Phase, g.status.Err, g.status.Generation = PhaseReady, "", l.State.Generation
+	g.status.ResetPending = l.State.ResetPending
 }
 
 // drop stops signing with what this gateway held: the Secret no longer
@@ -495,6 +523,29 @@ func (g *Signer) Sign(c sandboxtoken.Claims) (string, sandboxtoken.Claims, error
 func (g *Signer) Entries() (uint64, [][]byte, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	return g.entriesLocked()
+}
+
+// Feed is this gateway's whole answer to a reader that holds the revoked
+// list's version after: Entries and RevokedSince, both from the one state
+// it holds, read under one lock. A pass between two separate calls could
+// pair one state's keys with another's list: an approval key a rotation
+// ended with a list that, PruneGrace after the rotation, no longer names
+// the tokens it made (droppedRetired). ErrNotSigning while the gateway
+// holds no state.
+func (g *Signer) Feed(after *RevokedMark) (gen uint64, entries [][]byte, l RevokedList, err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if gen, entries, err = g.entriesLocked(); err != nil {
+		return 0, nil, RevokedList{}, err
+	}
+	if l, err = g.revokedSinceLocked(after); err != nil {
+		return 0, nil, RevokedList{}, err
+	}
+	return gen, entries, l, nil
+}
+
+func (g *Signer) entriesLocked() (uint64, [][]byte, error) {
 	if !g.have {
 		return 0, nil, ErrNotSigning
 	}
