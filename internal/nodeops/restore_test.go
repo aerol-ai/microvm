@@ -23,6 +23,11 @@ func restore(t *testing.T, o RestoreOptions) (RestoreResult, string, error) {
 	if o.now == nil {
 		o.now = func() time.Time { return time.Date(2026, 11, 7, 10, 0, 0, 0, time.UTC) }
 	}
+	if o.getenv == nil {
+		// Not the test process's environment: a restore into the live
+		// root compares it (runningPlaces).
+		o.getenv = func(string) string { return "" }
+	}
 	res, err := Restore(context.Background(), o)
 	return res, out.String() + errOut.String(), err
 }

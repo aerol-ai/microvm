@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -46,7 +47,11 @@ type RestoreOptions struct {
 	chown func(path string, uid, gid int) error
 	// chmod sets the config folder's mode (os.Chmod); tests make it fail
 	// as a folder this user does not own would.
-	chmod      func(path string, mode fs.FileMode) error
+	chmod func(path string, mode fs.FileMode) error
+	// getenv reads this process's environment (os.Getenv): on a restore
+	// into the live root it is the environment sandboxd starts with
+	// (runningPlaces).
+	getenv     func(string) string
 	healthPoll time.Duration
 	// liveRoot is the root that is this node itself: "/". Tests point it
 	// at a temporary directory.
@@ -109,13 +114,19 @@ func Restore(ctx context.Context, o RestoreOptions) (RestoreResult, error) {
 		// restore replaces it.
 		return res, err
 	}
-	backedUp, err := idx.node()
+	env, err := idx.envValues()
 	if err != nil {
 		return res, fmt.Errorf("%s: %w", o.Input, err)
 	}
+	backedUp := nodeFromEnv(DefaultConfigDir, env)
 	db, raft, err := places(idx, backedUp)
 	if err != nil {
 		return res, fmt.Errorf("%s: %w", o.Input, err)
+	}
+	if live {
+		if err := idx.runningPlaces(env, o.getenv, db, raft); err != nil {
+			return res, fmt.Errorf("%s: %w", o.Input, err)
+		}
 	}
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return res, err
@@ -238,6 +249,9 @@ func (o *RestoreOptions) defaults() {
 	if o.chmod == nil {
 		o.chmod = os.Chmod
 	}
+	if o.getenv == nil {
+		o.getenv = os.Getenv
+	}
 	if o.HealthTimeout <= 0 {
 		o.HealthTimeout = 2 * time.Minute
 	}
@@ -294,9 +308,10 @@ type archiveIndex struct {
 // few KiB.
 const maxEnvBytes = 1 << 20
 
-// node is the backed-up node's settings, read from the env files the
-// archive carries as ReadNode reads them on a node.
-func (x *archiveIndex) node() (Node, error) {
+// envValues is the backed-up node's settings: the env files the archive
+// carries, merged as ReadNode merges them on a node (cluster.env over
+// sandboxd.env). nodeFromEnv makes them a Node.
+func (x *archiveIndex) envValues() (map[string]string, error) {
 	merged := map[string]string{}
 	for _, name := range []string{"sandboxd.env", "cluster.env"} {
 		raw, ok := x.env[name]
@@ -305,13 +320,50 @@ func (x *archiveIndex) node() (Node, error) {
 		}
 		vals, err := nodeupgrade.ParseEnv(raw)
 		if err != nil {
-			return Node{}, fmt.Errorf("%s/%s: %w", archiveConfig, name, err)
+			return nil, fmt.Errorf("%s/%s: %w", archiveConfig, name, err)
 		}
 		for k, v := range vals {
 			merged[k] = v
 		}
 	}
-	return nodeFromEnv(DefaultConfigDir, merged), nil
+	return merged, nil
+}
+
+// runningPlaces refuses a restore into this node when the sandboxd that
+// starts on it reads its database or Raft log from other places than the
+// backup's (places). sandboxd's own environment wins over the env files:
+// a Kubernetes pod sets SB_DB_PATH, and its start script applies the pod's
+// environment after it reads sandboxd.env
+// (charts/aerolvm/templates/_controlpod.tpl). A backup of another layout,
+// a machine's /var/lib/sandboxd/state.db restored into a server pod that
+// opens /var/lib/sandboxd/db/state.db, would land where this sandboxd never
+// looks, and it would start on its old files with the restore reported
+// done. The restore runs in that environment (kubectl exec into the pod),
+// so its own is the one compared: the archive's env files (env, from
+// envValues) with this process's SB_DB_PATH and SB_RAFT_DATA_DIR over them.
+func (x *archiveIndex) runningPlaces(archived map[string]string, getenv func(string) string, db, raft string) error {
+	env := maps.Clone(archived)
+	set := false
+	for _, k := range []string{"SB_DB_PATH", "SB_RAFT_DATA_DIR"} {
+		if v := strings.TrimSpace(getenv(k)); v != "" {
+			env[k], set = v, true
+		}
+	}
+	if !set {
+		return nil
+	}
+	n := nodeFromEnv(DefaultConfigDir, env)
+	other := func(what, opens, place string) error {
+		return fmt.Errorf("this node's sandboxd opens its %s at %s (from SB_DB_PATH or SB_RAFT_DATA_DIR in this environment, which win over the env files), but the backup's %s goes to /%s: restored there, sandboxd would start on its old %s; restore a backup of a node with the same layout, or restore this one by hand",
+			what, opens, what, place, what)
+	}
+	if x.has(archiveDB) && filepath.Clean(n.StateDB) != "/"+db {
+		return other("database", n.StateDB, db)
+	}
+	if x.hasTree(archiveRaft) && filepath.Clean(n.RaftDir) != "/"+raft {
+		return other("Raft log", n.RaftDir, raft)
+	}
+	return nil
 }
 
 func (x *archiveIndex) has(name string) bool { return x.names[name] }

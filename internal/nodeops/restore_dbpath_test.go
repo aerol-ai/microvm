@@ -210,6 +210,77 @@ func TestRestoreRefusesAnUnsafePlace(t *testing.T) {
 	}
 }
 
+// On a Kubernetes pod the pod's own SB_DB_PATH and SB_RAFT_DATA_DIR win
+// over the restored env files (the start script applies them last). A
+// backup of another layout restored into the pod would land where its
+// sandboxd never looks, and it would start on its old files with the
+// restore reported done. So a restore into this node compares the places
+// with this environment's, and refuses a difference before any write.
+func TestRestoreRefusesAnotherLayout(t *testing.T) {
+	const pod = "/var/lib/sandboxd/db/state.db"
+	for _, tc := range []struct {
+		name      string
+		archive   string            // the archive's env lines
+		env       map[string]string // this process's environment
+		elsewhere bool              // a restore onto another root
+		want      string            // a refusal naming this, or "" to restore
+		lands     string            // with want "", where the database lands
+	}{
+		{name: "a machine's backup into a server pod", env: map[string]string{"SB_DB_PATH": pod},
+			want: "opens its database at " + pod + " (from SB_DB_PATH or SB_RAFT_DATA_DIR in this environment, which win over the env files), but the backup's database goes to /var/lib/sandboxd/state.db"},
+		{name: "a pod-mode backup into a server pod", archive: "SB_DB_PATH=/var/lib/sandboxd/state/state.db\n", env: map[string]string{"SB_DB_PATH": pod},
+			want: "but the backup's database goes to /var/lib/sandboxd/state/state.db"},
+		{name: "a server pod's backup onto a machine with SB_DB_PATH set", archive: "SB_DB_PATH=" + pod + "\n", env: map[string]string{"SB_DB_PATH": "/var/lib/sandboxd/state.db"},
+			want: "opens its database at /var/lib/sandboxd/state.db"},
+		{name: "the same database, another Raft folder", archive: "SB_DB_PATH=" + pod + "\n", env: map[string]string{"SB_RAFT_DATA_DIR": "/var/lib/sandboxd/raft"},
+			want: "opens its Raft log at /var/lib/sandboxd/raft (from SB_DB_PATH or SB_RAFT_DATA_DIR in this environment, which win over the env files), but the backup's Raft log goes to /var/lib/sandboxd/db/raft"},
+		{name: "the same database, the Raft folder its env file names", archive: "SB_DB_PATH=" + pod + "\nSB_RAFT_DATA_DIR=/var/lib/sandboxd/log\n", env: map[string]string{"SB_DB_PATH": pod},
+			lands: "var/lib/sandboxd/db/state.db"},
+		{name: "a server pod's backup into a server pod", archive: "SB_DB_PATH=" + pod + "\n", env: map[string]string{"SB_DB_PATH": pod},
+			lands: "var/lib/sandboxd/db/state.db"},
+		{name: "the same place, written another way", archive: "SB_DB_PATH=" + pod + "\n", env: map[string]string{"SB_DB_PATH": "/var/lib/sandboxd/./db/state.db"},
+			lands: "var/lib/sandboxd/db/state.db"},
+		{name: "a machine: nothing in its environment", lands: "var/lib/sandboxd/state.db"},
+		{name: "onto another disk: this environment is not its", env: map[string]string{"SB_DB_PATH": pod}, elsewhere: true,
+			lands: "var/lib/sandboxd/state.db"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := t.TempDir()
+			lib := filepath.Join(dst, "var", "lib", "sandboxd")
+			write(t, filepath.Join(lib, "db", "state.db"), "live")
+			write(t, filepath.Join(lib, "db", "raft", "raft-stable.bolt"), "live")
+			before := files(t, dst)
+			live := dst
+			if tc.elsewhere {
+				live = t.TempDir()
+			}
+			_, out, err := restore(t, RestoreOptions{Input: envArchive(t, tc.archive), TargetRoot: dst, liveRoot: live,
+				getenv: func(k string) string { return tc.env[k] }})
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("restore: %v\n%s", err, out)
+				}
+				if got := read(t, filepath.Join(dst, filepath.FromSlash(tc.lands))); got != "restored" {
+					t.Errorf("%s = %q, want the restored database", tc.lands, got)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "restore a backup of a node with the same layout") {
+				t.Fatalf("err = %v, want %q\n%s", err, tc.want, out)
+			}
+			after := files(t, dst)
+			if len(after) != len(before) {
+				t.Errorf("the node changed: %v, was %v", after, before)
+			}
+			for p, v := range before {
+				if after[p] != v {
+					t.Errorf("%s = %q, was %q", p, after[p], v)
+				}
+			}
+		})
+	}
+}
+
 // A refused path is refused only when the archive carries a database: a
 // backup that holds none writes no database, wherever SB_DB_PATH points.
 func TestRestoreWithNoDatabaseIgnoresSBDBPath(t *testing.T) {

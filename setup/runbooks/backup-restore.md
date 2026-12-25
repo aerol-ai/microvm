@@ -129,7 +129,35 @@ Set `SB_RAFT_WAL_DIR` to the log's folder if they refuse yours.
    `/var/lib/sandboxd`, not over a server key file, and not one inside the
    other. If the backup names any other place, the restore refuses before
    it changes anything, and the error names the path and the rule it
-   breaks. Restore such a backup by hand.
+   breaks.
+
+   Restore a backup only onto a node with the same layout. On Kubernetes
+   the pod's own `SB_DB_PATH` and `SB_RAFT_DATA_DIR` win over the env
+   files. So a machine's backup (`/var/lib/sandboxd/state.db`) restored
+   into a server pod (`/var/lib/sandboxd/db/state.db`) would land where
+   that sandboxd never looks. When the restore runs on the node itself
+   (`--target-root /`) and its own environment sets either variable, it
+   compares the places. If they differ, it refuses before it changes
+   anything, and the error names both paths.
+
+   To restore a backup the command refuses, do it by hand, with sandboxd
+   stopped:
+
+   1. Unpack the archive into an empty folder:
+      `mkdir /tmp/r && tar -xzf <archive> -C /tmp/r`.
+   2. Move this node's database (with its `-wal` and `-shm` files) and its
+      Raft folder aside.
+   3. Move `/tmp/r/var/lib/sandboxd/state.db` to the path this node's
+      sandboxd opens (its `SB_DB_PATH`), and
+      `/tmp/r/var/lib/sandboxd/raft` to its Raft folder. In the Raft
+      folder, write a file named `cell-generation.restored` (any content).
+      It tells the next start to check whether the cell needs a new
+      generation id, as the command does.
+   4. Copy the key files from `/tmp/r/var/lib/sandboxd` and the env files
+      from `/tmp/r/etc/sandboxd`, keeping this node's own `SB_DB_PATH` and
+      `SB_RAFT_DATA_DIR` lines.
+   5. Give the files to sandboxd's user, as the rest of
+      `/var/lib/sandboxd` is.
 
    Run as a user other than root (a Kubernetes pod), the restore cannot
    change the mode of `/etc/sandboxd` when it is the pod volume's mount
