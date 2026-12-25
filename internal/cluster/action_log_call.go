@@ -1,0 +1,106 @@
+package cluster
+
+import "context"
+
+// ActionLogCall is one admin call on a remote cell, as the API edge saw it
+// (Phase 4g, part A2): who made it, on which route, and why. The edge puts
+// it in the request context; every event the call writes carries its ID,
+// so a reader sees one action with its steps.
+//
+// An InApply call's raft writes carry its stamp (markActionLogCall), so the
+// apply that makes the change writes the event, in the same entry. Any
+// other call writes its own intent and outcome events instead: a route
+// that makes many writes (evacuate's moves) is one action, not one event
+// per write.
+type ActionLogCall struct {
+	ID         string
+	Route      string // the route's pattern: "POST /v1/cluster/nodes/{id}/drain"
+	Action     string // what the call does: the row's ticket action, or Route
+	Target     string // the request's path
+	Actor      string
+	ActorKind  string
+	AssertedBy string
+	Reason     string
+	InApply    bool
+}
+
+type actionLogCallKey struct{}
+
+// ContextWithActionLogCall returns a child context carrying call.
+func ContextWithActionLogCall(ctx context.Context, call *ActionLogCall) context.Context {
+	return context.WithValue(ctx, actionLogCallKey{}, call)
+}
+
+// ActionLogCallFrom returns the call ctx carries, or nil.
+func ActionLogCallFrom(ctx context.Context) *ActionLogCall {
+	call, _ := ctx.Value(actionLogCallKey{}).(*ActionLogCall)
+	return call
+}
+
+// Event is the call's event for phase; the leader sets its time.
+func (c *ActionLogCall) Event(phase string) ActionLogEvent {
+	return ActionLogEvent{Phase: phase, Action: c.Action, Actor: c.Actor, ActorKind: c.ActorKind,
+		AssertedBy: c.AssertedBy, Target: c.Target, Reason: c.Reason, Route: c.Route, CallID: c.ID}
+}
+
+// markActionLogCall puts an InApply call's stamp on cmd, as markQuotaAdmit
+// puts its mark: before the command is encoded, so it rides every forward
+// to the leader. A stamp the command already has (the brake's own) keeps
+// its words and takes the call's id and route. The leader drops the stamp
+// where the cell writes no events (admitActionLog), so a flat cluster, or
+// one before the gate, gets the command it always got.
+func markActionLogCall(ctx context.Context, cmd command) command {
+	call := ActionLogCallFrom(ctx)
+	if call == nil || !call.InApply || cmd.Op == opActionLog {
+		return cmd
+	}
+	if call.Action == "" || call.Actor == "" {
+		// Nothing to write: the edge always names both, so this is a bug
+		// there, and it must not cost the admin call (admitActionLog would
+		// refuse a stamp with no actor).
+		return cmd
+	}
+	if cmd.ActionLogStamp != nil {
+		stamp := *cmd.ActionLogStamp
+		if stamp.CallID == "" {
+			stamp.CallID = call.ID
+		}
+		if stamp.Route == "" {
+			stamp.Route = call.Route
+		}
+		if stamp.AssertedBy == "" {
+			stamp.AssertedBy = call.AssertedBy
+		}
+		cmd.ActionLogStamp = &stamp
+		return cmd
+	}
+	stamp := call.Event("")
+	cmd.ActionLogStamp = &stamp
+	return cmd
+}
+
+// stampActionLogCall puts ctx's InApply call on a command this leader
+// applies itself. Most admin writes reach raft here and not through
+// applyCommand: tokens, identity, the rollout, quotas, warm pools, signing,
+// node deletes and the brake each encode their own command. So this is the
+// one place that covers them all, and only for a call: a write with no call
+// in its context (every sandbox write) is not decoded again.
+//
+// A command applyCommand already marked and admitted for this call is left
+// as it is. A stamp the leader may not write is dropped, never the
+// command: logging never refuses an admin call (decision 4).
+func (c *Cluster) stampActionLogCall(ctx context.Context, payload []byte) []byte {
+	call := ActionLogCallFrom(ctx)
+	if call == nil || !call.InApply {
+		return payload
+	}
+	cmd, err := decodeCommand(payload)
+	if err != nil || cmd.Op == opActionLog || (cmd.ActionLogStamp != nil && cmd.ActionLogStamp.CallID == call.ID) {
+		return payload
+	}
+	out, _, err := c.admitActionLog(payload, markActionLogCall(ctx, cmd), true)
+	if err != nil {
+		return payload
+	}
+	return out
+}
