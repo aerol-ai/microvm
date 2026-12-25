@@ -253,7 +253,7 @@ func TestChartGatewaySignerIdentityConfigMap(t *testing.T) {
 		flags []string
 		cm    string
 	}{
-		{"the chart's own file", []string{"--set", "identity.file.content=version: 1"}, "aerolvm-identity"},
+		{"the chart's own file", []string{"--set", "identity.file.content=version: 1"}, "t-identity"},
 		{"an existing ConfigMap", []string{"--set", "identity.file.existingConfigMap=corp-identity", "--set", "identity.file.key=sso.yaml"}, "corp-identity"},
 		{"no file", nil, ""},
 	} {
@@ -286,6 +286,15 @@ func TestChartGatewaySignerIdentityConfigMap(t *testing.T) {
 			if hasEnv(podTemplate(t, out, "worker"), cmEnv) {
 				t.Fatalf("a worker has %s", cmEnv)
 			}
+			// What the operator adds on a remote cell's gateway, as in
+			// TestChartGatewaySignerReachesSandboxd.
+			orch := filepath.Join(t.TempDir(), "orchestrator.json")
+			if err := os.WriteFile(orch, []byte(`{"endpoints":["link.orchestrator.example:443"]}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("SB_CLUSTER_ORCHESTRATOR", "remote")
+			t.Setenv("SB_CLUSTER_ORCHESTRATOR_FILE", orch)
+			t.Setenv("SB_CLUSTER_INSECURE_CREDENTIALS", "true")
 			cfg, err := controlEnvLoad(t, out, "gateway")
 			if err != nil {
 				t.Fatalf("sandboxd refuses the gateway's settings: %v", err)
