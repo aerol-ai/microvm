@@ -238,9 +238,9 @@ func (s *Service) shipSecretAuditHeadNow(ctx context.Context) error {
 		was := time.Duration(s.moveAuditPinHold.Load())
 		if est := lowerPinHold(was, time.Since(start), calls); est < was {
 			s.moveAuditPinHold.Store(int64(est))
-			// The witness answers fast again: slow pins before this ship
+			// The witness answers fast again: stalled pins before this ship
 			// say nothing about the next one (smoothPinHold).
-			s.moveAuditPinSlowRecent.Store(0)
+			s.moveAuditPinStallRecent.Store(0)
 		}
 	}
 	return err
@@ -252,6 +252,13 @@ func (s *Service) shipSecretAuditHeadNow(ctx context.Context) error {
 // read, then a 10 s write) a witness that hung held each pin for 20 s, one
 // after another. A ship that uses its whole budget is a witness failure.
 const moveAuditPinBudget = 2500 * time.Millisecond
+
+// moveAuditPinStallHold is the shortest hold that marks a stall for the
+// hold estimate (smoothPinHold): half the budget. Normal tail latency on a
+// healthy witness stays under it, so it cannot make the next stall count
+// in full. A witness that slow on every pin still marks each one, so
+// bursts give up after two.
+const moveAuditPinStallHold = moveAuditPinBudget / 2
 
 // The wait for the ship lock, apart from the budget, by the kind of move.
 // A burst of moves queues its pins behind each other on a healthy witness,
@@ -398,46 +405,56 @@ func (s *Service) appendPinnedSecretAuditRecord(ctx context.Context, ev SecretAu
 // the wait behind other pins says how many were queued, not how long a pin
 // holds the lock.
 func (s *Service) releasePinLock(held time.Time) {
-	recent := s.moveAuditPinSlowRecent.Load()
-	est, slow := smoothPinHold(time.Duration(s.moveAuditPinHold.Load()), time.Since(held), recent != 0)
+	recent := s.moveAuditPinStallRecent.Load()
+	est, stalled := smoothPinHold(time.Duration(s.moveAuditPinHold.Load()), time.Since(held), recent != 0)
 	s.moveAuditPinHold.Store(int64(est))
-	s.moveAuditPinSlowRecent.Store(nextPinSlowRecent(recent, slow))
+	s.moveAuditPinStallRecent.Store(nextPinStallRecent(recent, stalled))
 	s.auditWitnessShipMu.Unlock()
 }
 
 // smoothPinHold folds one pin's hold into the running average est (0: none
-// yet), and reports whether the hold was slow: above twice est, the
-// estimate in force when it ended. A pin's ship is cut at
+// yet), and reports whether the hold stalled. A pin's ship is cut at
 // moveAuditPinBudget, so a longer hold is a stalled fsync, not the witness,
 // and counts as the budget. Each hold moves the average a quarter of the
 // way.
 //
-// A slow hold counts in full only when one of the two pins before it was
-// slow too (slowBefore), so that two of the last three were. Otherwise it
-// counts as twice est: one stalled pin lifts the average by at most a
-// quarter. At the budget's full weight it would lift a healthy average by
-// about 600 ms, past the line where 64 KVM moves give up at once (63 ahead
-// × 595 ms is the 37.5 s line). So after pins on a healthy witness, at most
-// 300 ms each, one stalled pin cannot make the next burst give up: not 8
-// gVisor moves, and not 64 KVM moves. A witness slow for two pins in three
-// lifts it as before.
-func smoothPinHold(est, hold time.Duration, slowBefore bool) (next time.Duration, slow bool) {
+// A hold above twice est, the estimate in force when it ended, counts in
+// full only when one of the two pins before it stalled (stallBefore).
+// Otherwise it counts as twice est, so it lifts the average by at most a
+// quarter. At the budget's full weight one stalled pin would lift a
+// healthy average by about 600 ms, past the line where 64 KVM moves give
+// up at once (63 ahead × 595 ms is the 37.5 s line). A hold stalled when
+// it was above twice est and at least moveAuditPinStallHold: a healthy
+// witness's tail latency stays under that, so it cannot make the next
+// stall count in full. So after pins on a healthy witness, at most 300 ms
+// each, one stalled pin cannot make the next burst give up: not 8 gVisor
+// moves, and not 64 KVM moves. Two stalls in three pins lift it in full.
+//
+// With no estimate yet, after a restart or a latch clear, there is nothing
+// to cut against. A first hold that stalled leaves the estimate unknown,
+// so no pin gives up at once on it; the next hold sets it, in full.
+func smoothPinHold(est, hold time.Duration, stallBefore bool) (next time.Duration, stalled bool) {
 	hold = min(hold, moveAuditPinBudget)
 	if est <= 0 {
-		return hold, false
+		stalled = hold >= moveAuditPinStallHold
+		if stalled && !stallBefore {
+			return 0, true
+		}
+		return hold, stalled
 	}
-	slow = hold > 2*est
-	if slow && !slowBefore {
+	long := hold > 2*est
+	stalled = long && hold >= moveAuditPinStallHold
+	if long && !stallBefore {
 		hold = 2 * est
 	}
-	return est + (hold-est)/4, slow
+	return est + (hold-est)/4, stalled
 }
 
-// nextPinSlowRecent is moveAuditPinSlowRecent after a pin whose hold was
-// slow or not: bit 0 the pin that just let go, bit 1 the one before it.
-func nextPinSlowRecent(recent uint32, slow bool) uint32 {
+// nextPinStallRecent is moveAuditPinStallRecent after a pin whose hold
+// stalled or not: bit 0 the pin that just let go, bit 1 the one before it.
+func nextPinStallRecent(recent uint32, stalled bool) uint32 {
 	recent = (recent << 1) & 0b10
-	if slow {
+	if stalled {
 		recent |= 1
 	}
 	return recent
@@ -517,7 +534,7 @@ func lockWithin(ctx context.Context, mu *sync.Mutex, wake <-chan struct{}) (lock
 // Tripping the latch closes the channel pins waiting for the lock watch
 // (witnessTrippedChan), so they skip at once; clearing it starts a new one,
 // since a closed channel cannot be closed again on the next trip. Clearing
-// it also forgets moveAuditPinHold and which recent pins were slow: the
+// it also forgets moveAuditPinHold and which recent pins stalled: the
 // holds were taken on a witness that then failed, and the one that works
 // now may answer at once. Callers hold the ship lock.
 func (s *Service) markWitnessShip(ok bool) {
@@ -535,7 +552,7 @@ func (s *Service) markWitnessShip(ok bool) {
 	case ok && was:
 		s.witnessTripped = nil
 		s.moveAuditPinHold.Store(0)
-		s.moveAuditPinSlowRecent.Store(0)
+		s.moveAuditPinStallRecent.Store(0)
 	}
 }
 
