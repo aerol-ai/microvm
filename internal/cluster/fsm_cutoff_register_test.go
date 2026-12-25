@@ -430,6 +430,22 @@ func TestCutoffRegisterSettles(t *testing.T) {
 		if s := h.ledger().unknown[h.seq]; s.Amount != csAmount(3, 0, 0) {
 			t.Fatalf("unknown after a large record = %+v", s)
 		}
+		// An expired share names its holder and its gateway: a record with
+		// its seq under another holder, or from another gateway, was never
+		// spent from it, and takes nothing from it.
+		for name, edit := range map[string]func(*CutoffRegisterRow){
+			"another holder":  func(r *CutoffRegisterRow) { r.HolderID = csHolder(3) },
+			"another gateway": func(r *CutoffRegisterRow) { r.GatewayID = "gw-2" },
+		} {
+			r := h.row("sb-" + strings.ReplaceAll(name, " ", "-"))
+			edit(&r)
+			if o := h.one(r); o.Outcome != CutoffOutcomeNotIssued {
+				t.Fatalf("a record of the expired share under %s = %+v", name, o)
+			}
+			if s := h.ledger().unknown[h.seq]; s.Amount != csAmount(3, 0, 0) {
+				t.Fatalf("a record under %s lowered the share: %+v", name, s)
+			}
+		}
 	})
 }
 
@@ -814,6 +830,15 @@ func TestCutoffRegisterRefusesMalformed(t *testing.T) {
 		edit(&k)
 		return &CutoffRegisterCommand{Keep: &k}
 	}
+	// A well-formed keep, so a case built on it fails for its own reason.
+	if err := keep(func(*CutoffKeep) {}).validate(); err != nil {
+		t.Fatalf("the well-formed keep was refused: %v", err)
+	}
+	keepWith := func(edit func(c *CutoffRegisterCommand)) *CutoffRegisterCommand {
+		c := keep(func(*CutoffKeep) {})
+		edit(c)
+		return c
+	}
 	many := make([]CutoffRegisterRow, maxCutoffRegisterRows+1)
 	manyClosed := make([]CutoffRecordRef, maxCutoffRegisterRows+1)
 	for i := range many {
@@ -823,8 +848,8 @@ func TestCutoffRegisterRefusesMalformed(t *testing.T) {
 	}
 	cases := map[string]*CutoffRegisterCommand{
 		"none":            nil,
-		"keep and rows":   {Keep: &CutoffKeep{}, Rows: []CutoffRegisterRow{ok}},
-		"keep and closed": {Keep: &CutoffKeep{}, Closed: []CutoffRecordRef{{SandboxID: "a", IncarnationID: "b"}}},
+		"keep and rows":   keepWith(func(c *CutoffRegisterCommand) { c.Rows = []CutoffRegisterRow{ok} }),
+		"keep and closed": keepWith(func(c *CutoffRegisterCommand) { c.Closed = []CutoffRecordRef{{SandboxID: "a", IncarnationID: "b"}} }),
 		"no generation":   {Rows: []CutoffRegisterRow{ok}},
 		"empty batch":     {Generation: h.gen},
 		"too many rows":   {Generation: h.gen, Rows: many},
@@ -837,6 +862,11 @@ func TestCutoffRegisterRefusesMalformed(t *testing.T) {
 		}),
 		"a name with the prefix that is no key": rows(func(r *CutoffRegisterRow) {
 			r.View.Spec = &models.CreateSandboxRequest{Image: "alpine", Name: models.SandboxNameOwnerPrefix + "zz"}
+		}),
+		// No key decodes to the empty owner, so an operator's row is the
+		// one place where only "is it a key" refuses such a name.
+		"an operator's row with the prefix that is no key": rows(func(r *CutoffRegisterRow) {
+			r.View.OwnerRef, r.View.Spec = "", &models.CreateSandboxRequest{Image: "alpine", Name: models.SandboxNameOwnerPrefix + "zz"}
 		}),
 		"a keep's name keyed for another owner": keep(func(k *CutoffKeep) {
 			k.View.Spec = &models.CreateSandboxRequest{Image: "alpine", Name: QualifiedSandboxName("team:b", "x")}
@@ -1101,16 +1131,34 @@ func TestCutoffRegisterOnALeader(t *testing.T) {
 		return r
 	}
 
+	// The worker sends the user's name; the leader writes it as the
+	// owner's key, as every proposer does. (A plain name would still
+	// resolve for its owner through the legacy fallback, so the row's
+	// stored name is checked, not a lookup.)
+	plainName := func(r CutoffRegisterRow) CutoffRegisterRow {
+		spec := *r.View.Spec
+		spec.Name = "n-" + r.SandboxID
+		r.View.Spec = &spec
+		return r
+	}
+	keyed := func(id string) bool {
+		p, ok := c.fsm.get(id)
+		return ok && p.Name == QualifiedSandboxName("team:risk", "n-"+id)
+	}
+
 	// A worker's batch: one row of the current id, one signed under
 	// another, which is answered restore_hold without an op.
 	old := row("sb-old")
 	old.Generation = genID('e')
-	res, err := c.RegisterCutoffRows(ctx, self, CutoffRegisterCommand{Generation: cur.ID, Rows: []CutoffRegisterRow{row("sb-a"), old}})
+	res, err := c.RegisterCutoffRows(ctx, self, CutoffRegisterCommand{Generation: cur.ID, Rows: []CutoffRegisterRow{plainName(row("sb-a")), old}})
 	if err != nil || len(res.Rows) != 2 || res.Rows[0].Outcome != CutoffOutcomeRegistered || res.Rows[1].Outcome != CutoffOutcomeRestoreHold {
 		t.Fatalf("batch = %+v, %v", res, err)
 	}
 	if p, err := c.OwnerOf("sb-a"); err != nil || p.NodeID != self {
 		t.Fatalf("registered row = %+v, %v", p, err)
+	}
+	if !keyed("sb-a") {
+		t.Fatal("a registered row's plain name was not written as its owner's key")
 	}
 	if evs := rec.cutoffEvents(); len(evs) != 1 || evs[0].SandboxID != "sb-a" || evs[0].Outcome != CutoffOutcomeRegistered ||
 		evs[0].Source != CutoffSourceRegister || evs[0].DecidedUnix == 0 || evs[0].OwnerRef != "team:risk" || evs[0].NodeID != self {
@@ -1132,7 +1180,7 @@ func TestCutoffRegisterOnALeader(t *testing.T) {
 	}
 
 	// A raw forward of either form is refused and proposes nothing.
-	keep := CutoffKeep{SandboxID: "sb-old", NodeID: self, IncarnationID: "cinc-sb-old", View: old.View, Expect: CutoffKeepExpect{Generation: cur.ID}}
+	keep := CutoffKeep{SandboxID: "sb-old", NodeID: self, IncarnationID: "cinc-sb-old", View: plainName(old).View, Expect: CutoffKeepExpect{Generation: cur.ID}}
 	before = c.raft.raft.LastIndex()
 	for _, rc := range []CutoffRegisterCommand{{Keep: &keep}, {Generation: cur.ID, Rows: []CutoffRegisterRow{old}}} {
 		payload, err := encodeCommand(command{Op: opRegisterCutoff, CutoffRegister: &rc})
@@ -1163,6 +1211,9 @@ func TestCutoffRegisterOnALeader(t *testing.T) {
 	}
 	if p, ok := c.fsm.get("sb-old"); !ok || p.OwnerNodeID != self || p.IncarnationID != "cinc-sb-old" {
 		t.Fatalf("kept row = %+v, %v", p, err)
+	}
+	if !keyed("sb-old") {
+		t.Fatal("a kept row's plain name was not written as its owner's key")
 	}
 	evs := rec.cutoffEvents()
 	if last := evs[len(evs)-1]; last.Source != CutoffSourceAdminKeep || last.Actor.ID != "alice" || last.Outcome != CutoffKeepKept ||
@@ -1202,9 +1253,15 @@ func TestCutoffRegisterOnALeader(t *testing.T) {
 	if _, err := c.RegisterCutoffRows(ctx, self, CutoffRegisterCommand{Generation: cur.ID}); !errors.Is(err, errCutoffRegisterInvalid) {
 		t.Fatalf("an empty batch = %v", err)
 	}
-	// Another id, or a pending marker: the whole batch waits.
+	// Another id, or a pending marker: the whole batch waits, refused on
+	// the leader before it is proposed (apply would refuse it too, but
+	// only after it took a log entry).
+	before = c.raft.raft.LastIndex()
 	if _, err := c.RegisterCutoffRows(ctx, self, CutoffRegisterCommand{Generation: genID('e'), Rows: []CutoffRegisterRow{row("sb-b")}}); !errors.Is(err, ErrCutoffGenerationPending) {
 		t.Fatalf("a batch of another id = %v", err)
+	}
+	if after := c.raft.raft.LastIndex(); after != before {
+		t.Fatalf("a batch of another id was proposed: %d -> %d", before, after)
 	}
 	c.cellGen.marker.Store(&cellGenerationMarker{Nonce: genID('n'), CutIndex: 1, Reason: CellGenerationRestore})
 	if _, err := c.RegisterCutoffRows(ctx, self, CutoffRegisterCommand{Generation: cur.ID, Rows: []CutoffRegisterRow{row("sb-b")}}); !errors.Is(err, ErrCutoffGenerationPending) {
