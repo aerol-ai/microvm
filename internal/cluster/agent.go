@@ -2308,6 +2308,15 @@ func (a *Agent) doHTTPRequest(ctx context.Context, client *http.Client, endpoint
 			// path answers it as team_quota_exceeded.
 			return fmt.Errorf("%w: %s", ErrTeamQuotaExceeded, afterSentinel(message, ErrTeamQuotaExceeded))
 		}
+		if resp.StatusCode == http.StatusTooManyRequests && strings.Contains(message, ErrCellSandboxLimit.Error()) {
+			// The cell's sandbox cap, the same verdict over the same hop.
+			return fmt.Errorf("%w: %s", ErrCellSandboxLimit, afterSentinel(message, ErrCellSandboxLimit))
+		}
+		if resp.StatusCode == http.StatusBadRequest && strings.Contains(message, ErrTrialRecreateUnavailable.Error()) {
+			// A trial cell's refusal of a recreate create: the create path
+			// answers it as failover_recreate_unavailable.
+			return fmt.Errorf("%w: %s", ErrTrialRecreateUnavailable, afterSentinel(message, ErrTrialRecreateUnavailable))
+		}
 		if resp.StatusCode == http.StatusConflict && strings.Contains(message, ErrPlacementUnsatisfiable.Error()) {
 			// The leader refused a reservation outside the sandbox's
 			// placement rule (admitReservationCommands): a 409 the create

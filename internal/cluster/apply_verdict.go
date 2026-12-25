@@ -42,6 +42,14 @@ func ApplyErrorStatus(err error) int {
 		// A team at its quota. 429 like the API answer; the message names
 		// the sentinel so forwardApplyStatus restores it, not backpressure.
 		return http.StatusTooManyRequests
+	case errors.Is(err, ErrCellSandboxLimit):
+		// The cell at its sandbox cap: a 429 like a team quota, restored by
+		// its sentinel's words, not read as backpressure.
+		return http.StatusTooManyRequests
+	case errors.Is(err, ErrTrialRecreateUnavailable):
+		// A create field a trial cell refuses: the API's 400. As a 500 the
+		// router would answer a retryable 503 for a create no retry fixes.
+		return http.StatusBadRequest
 	case errors.Is(err, ErrCapacityExceeded), errors.Is(err, ErrNoPlacementTarget):
 		return http.StatusServiceUnavailable
 	case errors.Is(err, ErrCreatesPaused):
@@ -141,7 +149,14 @@ func forwardApplyStatus(status int, message string) error {
 		if strings.Contains(message, ErrTeamQuotaExceeded.Error()) {
 			return fmt.Errorf("%w: %s", ErrTeamQuotaExceeded, afterSentinel(message, ErrTeamQuotaExceeded))
 		}
+		if strings.Contains(message, ErrCellSandboxLimit.Error()) {
+			return fmt.Errorf("%w: %s", ErrCellSandboxLimit, afterSentinel(message, ErrCellSandboxLimit))
+		}
 		return fmt.Errorf("%w: %s", ErrCreateBackpressure, afterSentinel(message, ErrCreateBackpressure))
+	case http.StatusBadRequest:
+		if strings.Contains(message, ErrTrialRecreateUnavailable.Error()) {
+			return fmt.Errorf("%w: %s", ErrTrialRecreateUnavailable, afterSentinel(message, ErrTrialRecreateUnavailable))
+		}
 	case http.StatusConflict:
 		// Restore whichever conflict sentinel the leader answered 409 with.
 		// The messages are disjoint prefixes (each is the sentinel's own

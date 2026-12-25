@@ -53,10 +53,10 @@ func (l *ledgerLeader) admit(cmd command) (uint64, error) {
 func (l *ledgerLeader) admitNotEnqueued(cmd command) (uint64, func(), error) {
 	return l.c.admitHold(cmd, func() error {
 		l.events = append(l.events, "check")
-		if err := l.c.admitReservationCommand(cmd); err != nil {
-			return err
+		if cmd.Op == opReserve || cmd.Op == opReserveBatch {
+			return l.c.admitReservation(cmd)
 		}
-		return l.c.admitTeamQuotaCommand(cmd)
+		return l.c.admitQuotaWrite(cmd)
 	})
 }
 

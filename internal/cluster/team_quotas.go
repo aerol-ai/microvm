@@ -120,12 +120,22 @@ func (c *Cluster) admitTeamQuotaCommand(cmd command) error {
 }
 
 // applyQuotaAdmittedEncodedLocal is applyReservationEncodedLocal for a
-// promote or spec write that can grow a team: the same admission lock and
-// ledger, the quota check, then the append.
+// promote or spec write that can grow a team, a create's promote on a cell
+// with limits, or any place on a cell with a sandbox cap (cell_limits.go):
+// the same admission lock and ledger, the checks, then the append.
 func (c *Cluster) applyQuotaAdmittedEncodedLocal(ctx context.Context, payload []byte, cmd command) error {
 	return c.applyAdmittedEncodedLocal(ctx, payload, cmd, func() error {
-		return c.admitTeamQuotaCommand(cmd)
+		return c.admitQuotaWrite(cmd)
 	})
+}
+
+// admitQuotaWrite is the admission check of a promote or spec write, run
+// under the admission lock: the cell limits, then team quotas.
+func (c *Cluster) admitQuotaWrite(cmd command) error {
+	if err := c.admitCellLimits(cmd); err != nil {
+		return err
+	}
+	return c.admitTeamQuotaCommand(cmd)
 }
 
 // teamQuotaWritesAllowed is the rolling-upgrade gate for quota ops. Every

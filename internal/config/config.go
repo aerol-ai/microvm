@@ -1772,6 +1772,12 @@ type Config struct {
 	// unbounded image-pull/docker-create storm. 0 disables the cap.
 	// SB_CLUSTER_CREATE_MAX_PENDING_PER_WORKER.
 	ClusterCreateMaxPendingPerWorker int
+	// ClusterMaxSandboxes, ClusterMaxWorkers and ClusterTrial are the cell
+	// limits (cell_limits.go): SB_CLUSTER_MAX_SANDBOXES,
+	// SB_CLUSTER_MAX_WORKERS and SB_CLUSTER_TRIAL. 0 and false are off.
+	ClusterMaxSandboxes int
+	ClusterMaxWorkers   int
+	ClusterTrial        bool
 	// ClusterReserveApplyLimit bounds the create reservations the leader
 	// applies at once (F28). Past it a create is turned away at once with
 	// create backpressure (429, Retry-After) instead of queueing behind Raft
@@ -4030,6 +4036,9 @@ func load(keyTool bool) (Config, error) {
 		return Config{}, err
 	}
 	if err := cfg.loadFleetTicketConfig(); err != nil {
+		return Config{}, err
+	}
+	if err := cfg.loadCellLimits(); err != nil {
 		return Config{}, err
 	}
 	// After the link settings, which decide the ring (key_rings.go). Not

@@ -174,6 +174,12 @@ func TestClassify(t *testing.T) {
 		// a raised quota frees room); a missing quota is 404; an unreachable
 		// quota store is a retryable 503.
 		{"team quota exceeded", models.CheckTeamQuota("risk", models.TeamQuotaRequest{MaxSandboxes: 1}, models.TeamQuotaUsage{Sandboxes: 1}, models.TeamQuotaUsage{Sandboxes: 1}), http.StatusTooManyRequests, 0, models.ErrorCodeTeamQuotaExceeded, ErrKindOther},
+		// The cell's sandbox cap: the team quota's status and shape, its
+		// own code, and no Retry-After.
+		{"cell sandbox limit", models.CellSandboxLimitError(10, 1, 10), http.StatusTooManyRequests, 0, models.ErrorCodeCellSandboxLimit, ErrKindOther},
+		// A trial cell's refusal of a recreate create: the code clients
+		// already handle for failover.policy=recreate.
+		{"trial recreate", fmt.Errorf("cluster: %w", models.TrialRecreateError()), http.StatusBadRequest, 0, models.ErrorCodeFailoverRecreateUnavailable, ErrKindOther},
 		{"team quota not found", models.ErrTeamQuotaNotFound, http.StatusNotFound, 0, "", ErrKindOther},
 		{"team quota unavailable", service.ErrTeamQuotaUnavailable, http.StatusServiceUnavailable, 5, "", ErrKindOther},
 		{"backpressure", cluster.ErrCreateBackpressure, http.StatusTooManyRequests, cluster.CreateBackpressureRetryAfterSeconds, "", ErrKindOther},
@@ -646,6 +652,8 @@ func TestClassifySendsProductRefusalsWhole(t *testing.T) {
 		{"identity role denied", func(m string) error { return fmt.Errorf("%w: %s", service.ErrIdentityRoleDenied, m) }},
 		{"identity next key too new", func(m string) error { return fmt.Errorf("%w: %s", cloudidentity.ErrNextKeyNotReady, m) }},
 		{"team quota exceeded", func(m string) error { return fmt.Errorf("%w: %s", models.ErrTeamQuotaExceeded, m) }},
+		{"cell sandbox limit", func(m string) error { return fmt.Errorf("%w: %s", models.ErrCellSandboxLimit, m) }},
+		{"trial recreate", func(m string) error { return fmt.Errorf("%w: %s", models.ErrTrialRecreateUnavailable, m) }},
 		{"placement unsatisfiable", func(m string) error { return fmt.Errorf("%w: %s", models.ErrPlacementUnsatisfiable, m) }},
 		{"container command unsupported", func(m string) error { return fmt.Errorf("%w: %s", models.ErrContainerCommandUnsupported, m) }},
 		{"default runtime too weak", func(m string) error { return fmt.Errorf("%w: %s", models.ErrDefaultRuntimeTooWeak, m) }},
