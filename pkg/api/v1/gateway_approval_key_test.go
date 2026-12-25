@@ -29,7 +29,7 @@ func TestGatewayApprovalKeyRoutes(t *testing.T) {
 			})
 		}
 	}
-	const key, rotate = "/v1/cluster/gateway-signer/approval-key", "/v1/cluster/gateway-signer/approval-key/rotate"
+	const key, rotate, ack = "/v1/cluster/gateway-signer/approval-key", "/v1/cluster/gateway-signer/approval-key/rotate", "/v1/cluster/gateway-signer/reset/ack"
 	for _, tc := range []struct {
 		name         string
 		access       controlplane.Access
@@ -44,6 +44,10 @@ func TestGatewayApprovalKeyRoutes(t *testing.T) {
 		{"the operator off a gateway, read", controlplane.OperatorAccess(), http.MethodGet, key, "", http.StatusConflict},
 		{"the operator off a gateway, rotate", controlplane.OperatorAccess(), http.MethodPost, rotate, `{"if_current":"1"}`, http.StatusConflict},
 		{"the operator, not JSON", controlplane.OperatorAccess(), http.MethodPost, rotate, `{`, http.StatusBadRequest},
+		{"a customer, ack", controlplane.Access{Identity: controlplane.Identity{OwnerRef: "acme"}}, http.MethodPost, ack, `{"generation":8}`, http.StatusForbidden},
+		{"a fleet admin, ack", controlplane.Access{Fleet: true, Role: controlplane.RoleAdmin}, http.MethodPost, ack, `{"generation":8}`, http.StatusForbidden},
+		{"the operator off a gateway, ack", controlplane.OperatorAccess(), http.MethodPost, ack, `{"generation":8}`, http.StatusConflict},
+		{"the operator, ack not JSON", controlplane.OperatorAccess(), http.MethodPost, ack, `{`, http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mux := http.NewServeMux()
@@ -75,5 +79,35 @@ func TestGatewayApprovalKeyAtASignerGateway(t *testing.T) {
 	var out models.GatewayApprovalKey
 	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &out) != nil || !out.Rotated || out.PreviousKeyID != cur.KeyID || out.KeyID == cur.KeyID {
 		t.Fatalf("the rotate: %d %s", rr.Code, rr.Body.String())
+	}
+}
+
+// On a signer gateway with no reset pending, the read shows none, an ack
+// that names no reset is a 400, and an ack that names one clears nothing
+// (200, not acked): a retry after the reset was cleared is not an error.
+// (The service test covers a pending reset.)
+func TestGatewaySignerResetAckAtASignerGateway(t *testing.T) {
+	h := signerGatewayHandlers(t, true)
+	op := func(r *http.Request) *http.Request {
+		return r.WithContext(controlplane.ContextWithAccess(r.Context(), controlplane.OperatorAccess()))
+	}
+	rr := httptest.NewRecorder()
+	h.gatewayApprovalKey(rr, op(httptest.NewRequest(http.MethodGet, "/v1/cluster/gateway-signer/approval-key", nil)))
+	if rr.Code != http.StatusOK || strings.Contains(rr.Body.String(), "reset_pending") {
+		t.Fatalf("the read: %d %s", rr.Code, rr.Body.String())
+	}
+	for _, tc := range []struct {
+		body string
+		code int
+		want string
+	}{
+		{`{}`, http.StatusBadRequest, "generation must name the reset"},
+		{`{"generation":8}`, http.StatusOK, `"acked":false,"reset_pending":0`},
+	} {
+		rr := httptest.NewRecorder()
+		h.ackGatewaySignerReset(rr, op(httptest.NewRequest(http.MethodPost, "/v1/cluster/gateway-signer/reset/ack", strings.NewReader(tc.body))))
+		if rr.Code != tc.code || !strings.Contains(rr.Body.String(), tc.want) {
+			t.Errorf("%s: %d %s", tc.body, rr.Code, rr.Body.String())
+		}
 	}
 }

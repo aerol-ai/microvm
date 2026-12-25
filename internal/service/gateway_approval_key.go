@@ -29,7 +29,7 @@ import (
 var (
 	// ErrApprovalKeyOperatorOnly is an approval key call by anyone but this
 	// node's operator (403).
-	ErrApprovalKeyOperatorOnly = errors.New("only this node's operator rotates the approval key: run `sandboxd gateway-signer` in a gateway's pod")
+	ErrApprovalKeyOperatorOnly = errors.New("only this node's operator rotates the approval key or acknowledges a reset: run `sandboxd gateway-signer` in a gateway's pod")
 	// ErrApprovalKeyAtGateway is an approval key call on a node that is not
 	// a remote cell's signer gateway (409).
 	ErrApprovalKeyAtGateway = errors.New("only a remote cell's gateways keep the approval key: run this on a gateway")
@@ -42,6 +42,15 @@ var (
 	// ErrApprovalKeyIdentityApproved is a rotate while the signing state
 	// holds an approved identity file the key signed (409).
 	ErrApprovalKeyIdentityApproved = errors.New("the approval key signed the approved identity file, and this build cannot sign it again: the approval key is not rotated")
+	// ErrGatewayResetInvalid is an acknowledgement that names no reset
+	// (400).
+	ErrGatewayResetInvalid = errors.New("generation must name the reset to acknowledge, as GET /v1/cluster/gateway-signer/approval-key gives it in reset_pending")
+	// ErrGatewayResetOther is an acknowledgement of a reset that is not
+	// the one pending (409): a later reset overtook it. Nothing changed.
+	ErrGatewayResetOther = errors.New("another reset is pending: read it with `sandboxd gateway-signer approval-key` and find what changed the signer Secret before you acknowledge it; nothing was acknowledged")
+	// ErrGatewayResetUnavailable is an acknowledgement on a gateway that
+	// cannot use its signer Secret now (503): nothing was acknowledged.
+	ErrGatewayResetUnavailable = errors.New("this gateway cannot use its signer Secret now; nothing was acknowledged: retry in a minute, or use another gateway")
 )
 
 // approvalKeySigner is this node's signer, for its operator.
@@ -69,7 +78,41 @@ func (s *Service) GatewayApprovalKey(ctx context.Context) (models.GatewayApprova
 	if err != nil {
 		return models.GatewayApprovalKey{}, fmt.Errorf("%w: %v", ErrApprovalKeyUnavailable, err)
 	}
-	return models.GatewayApprovalKey{KeyID: keyIDText(id), Generation: gen}, nil
+	pending, err := g.ResetPending()
+	if err != nil {
+		return models.GatewayApprovalKey{}, fmt.Errorf("%w: %v", ErrApprovalKeyUnavailable, err)
+	}
+	return models.GatewayApprovalKey{KeyID: keyIDText(id), Generation: gen, ResetPending: pending}, nil
+}
+
+// AckGatewaySignerReset acknowledges the rolled-back Secret's reset of
+// generation gen (gatewaysigner reset.go): the operator knows which API
+// tokens were made after the backup, and API token creates start again.
+// Only the reset named is cleared, so a retry, or a reset that came after
+// the operator read this one, clears nothing it did not name.
+func (s *Service) AckGatewaySignerReset(ctx context.Context, gen uint64) (models.GatewaySignerResetAck, error) {
+	g, err := s.approvalKeySigner(ctx)
+	if err != nil {
+		return models.GatewaySignerResetAck{}, err
+	}
+	if gen == 0 {
+		return models.GatewaySignerResetAck{}, ErrGatewayResetInvalid
+	}
+	out, err := g.AckReset(ctx, gen)
+	if err != nil {
+		return models.GatewaySignerResetAck{}, fmt.Errorf("%w: %v", ErrGatewayResetUnavailable, err)
+	}
+	if out.Pending != 0 && !out.Acked {
+		return models.GatewaySignerResetAck{}, fmt.Errorf("%w (generation %d is pending, not %d)", ErrGatewayResetOther, out.Pending, gen)
+	}
+	if out.Acked {
+		gatewaySignerResetPending.Set(0)
+	}
+	if out.Acked && s.logger != nil {
+		s.logger.Warn("gateway signer reset acknowledged: API token creates start again; tokens made after the restored backup still work, and the gateways do not count them",
+			"reset_generation", gen, "generation", out.Generation)
+	}
+	return models.GatewaySignerResetAck{Acked: out.Acked, ResetPending: out.Pending, Generation: out.Generation}, nil
 }
 
 // RotateGatewayApprovalKey replaces the approval key ifCurrent. Every API
@@ -93,6 +136,9 @@ func (s *Service) RotateGatewayApprovalKey(ctx context.Context, ifCurrent string
 	}
 	view := models.GatewayApprovalKey{KeyID: keyIDText(out.KeyID), Generation: out.Generation, Rotated: out.Rotated}
 	if out.Rotated {
+		// A rotation ends a pending reset: the alert clears now, not at
+		// the next pass.
+		gatewaySignerResetPending.Set(0)
 		view.PreviousKeyID = keyIDText(out.Previous)
 		if s.logger != nil {
 			s.logger.Warn("gateway approval key rotated: every API token the gateways made before stops working",

@@ -292,28 +292,28 @@ func TestGatewayMirrorRevokedUnion(t *testing.T) {
 	// the node holds, and nothing to check at its head.
 	own := map[string]int64{e: exp(time.Hour)}
 	var asked []string
-	m.ownRevoked = func(after *gatewaysigner.RevokedMark) (gatewaysigner.RevokedList, error) {
+	m.own = func(after *gatewaysigner.RevokedMark) (uint64, [][]byte, gatewaysigner.RevokedList, error) {
 		asked = append(asked, revokedParam(after))
 		if after != nil && *after == mark(7, 77) {
-			return gatewaysigner.RevokedList{}, nil
+			return 0, nil, gatewaysigner.RevokedList{}, nil
 		}
-		return gatewaysigner.RevokedList{RevokedAnswer: changes(mark(6, 6), mark(7, 77)), Revoked: own,
+		return 0, nil, gatewaysigner.RevokedList{RevokedAnswer: changes(mark(6, 6), mark(7, 77)), Revoked: own,
 			Signed: signRevoked(t, ring, changes(mark(6, 6), mark(7, 77)), own)}, nil
 	}
 	m.refresh()
 	if !revokedIn(m, e) || !slices.Equal(asked, []string{"6.6"}) {
 		t.Fatalf("the signer's own list: e %v, asked %q", revokedIn(m, e), asked)
 	}
-	m.offerOwn() // no own entries: nothing is read
-	m.own = func() (uint64, [][]byte, error) { return 0, nil, nil }
 	m.offerOwn()
 	if refusedCount("unverified") != unverified || !slices.Equal(asked, []string{"6.6", "7.77"}) {
 		t.Fatalf("at the own head: refused %d, asked %q", refusedCount("unverified")-unverified, asked)
 	}
-	m.ownRevoked = func(*gatewaysigner.RevokedMark) (gatewaysigner.RevokedList, error) {
-		return gatewaysigner.RevokedList{}, gatewaysigner.ErrNotSigning
+	m.own = func(*gatewaysigner.RevokedMark) (uint64, [][]byte, gatewaysigner.RevokedList, error) {
+		return 0, nil, gatewaysigner.RevokedList{}, gatewaysigner.ErrNotSigning
 	}
 	m.offerOwn()
+	m.own = nil
+	m.offerOwn() // no signer: nothing is read
 
 	// A token's revocation ends with the token.
 	now = now.Add(time.Hour)
@@ -553,4 +553,185 @@ func revokedIn(m *gatewayKeyMirror, id string) bool {
 func revokedBy(k identity.RecordKeys, id string) bool {
 	r, _ := k.Revoked(id)
 	return r
+}
+
+// The old approval key's drop, on the nodes (part 3b-4b). A node takes the
+// rotation's key set in place of the one it held, so the old key's tokens
+// get unknown_key there. A node cut off from before the rotation to after
+// the drop keeps the old key and its own list: a revoked token of the old
+// key never passes on it. Its first read after the cut is one answer with
+// the new key and the list since its mark, which has no old-key token in
+// it, so it drops the old key and keeps its revocations. A node that
+// starts after the drop gets the short list, and the old key's tokens get
+// unknown_key there too.
+func TestGatewayOldKeyDropOnTheNodes(t *testing.T) {
+	rc := newRemoteCell(t)
+	gw, _ := tokenGateway(t, rc, "gw-1", "cell-a")
+	ctx := context.Background()
+	op := nodeOperatorCtx()
+	var cutOff bool
+	var mu sync.Mutex
+	var got []cluster.GatewayKeysAnswer // the cut node's answers
+	fetch := func(cut bool) func(context.Context, string) (cluster.GatewayKeysAnswer, error) {
+		return func(_ context.Context, after string) (cluster.GatewayKeysAnswer, error) {
+			mu.Lock()
+			down := cut && cutOff
+			mu.Unlock()
+			if down {
+				return cluster.GatewayKeysAnswer{}, errLinkDown
+			}
+			var mark *gatewaysigner.RevokedMark
+			if after != "" {
+				m, err := gatewaysigner.ParseRevokedMark(after)
+				if err != nil {
+					return cluster.GatewayKeysAnswer{}, err
+				}
+				mark = &m
+			}
+			a, _, err := gw.GatewayKeysFromSigner(mark)
+			if cut {
+				mu.Lock()
+				got = append(got, a)
+				mu.Unlock()
+			}
+			return a, err
+		}
+	}
+	node := func(cut bool) *gatewayKeyMirror {
+		return &gatewayKeyMirror{ring: func() *secrets.Cipher { return rc.ring }, now: time.Now, gateways: fetch(cut)}
+	}
+	type token struct {
+		rec    identity.TokenRecord
+		signed []byte
+	}
+	exp := time.Now().Add(time.Hour).Truncate(time.Second)
+	mint := func(n int) token {
+		t.Helper()
+		_, priv, err := gw.gatewaySigner().ApprovalSigner()
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := identity.TokenRecord{ID: testTokenID(n), Name: "ci", Role: controlplane.RoleRunner, CreatedBy: "operator",
+			CreatedAt: exp.Add(-time.Hour), ExpiresAt: exp, SecretHash: make([]byte, 32)}
+		signed, err := identity.SignTokenRecord(priv, "cell-a", rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token{rec, signed}
+	}
+	revoke := func(tok token) {
+		t.Helper()
+		if changed, err := gw.gatewaySigner().Revoke(ctx, map[string]int64{tok.rec.ID: exp.Unix()}); err != nil || !changed {
+			t.Fatalf("Revoke(%s) = %v, %v", tok.rec.ID, changed, err)
+		}
+		gw.gatewaySigningPass(ctx)
+	}
+	// verdict is what the node's record gate decides: a revoked record is
+	// refused whatever else is wrong with it.
+	verdict := func(m *gatewayKeyMirror, tok token) string {
+		if r, _ := m.isRevoked(tok.rec.ID); r {
+			return identity.RecordRefusedRevoked
+		}
+		ks, _, ok := m.approvalKeys()
+		if !ok {
+			return identity.RecordRefusedNoKeys
+		}
+		if _, err := identity.VerifyTokenRecord(ks, "cell-a", tok.rec, tok.signed); errors.Is(err, signing.ErrUnknownKey) {
+			return identity.RecordRefusedUnknownKey
+		} else if err != nil {
+			return err.Error()
+		}
+		return ""
+	}
+	want := func(step string, m *gatewayKeyMirror, verdicts map[*token]string) {
+		t.Helper()
+		for tok, v := range verdicts {
+			if got := verdict(m, *tok); got != v {
+				t.Errorf("%s: %s gets %q, want %q", step, tok.rec.ID, got, v)
+			}
+		}
+	}
+
+	// Two tokens of the old key, one revoked; both nodes read it all.
+	oldRevoked, oldLive := mint(1), mint(2)
+	revoke(oldRevoked)
+	live, cut := node(false), node(true)
+	live.refresh()
+	cut.refresh()
+	for name, m := range map[string]*gatewayKeyMirror{"live": live, "cut": cut} {
+		want("before the rotation, "+name, m, map[*token]string{&oldRevoked: identity.RecordRefusedRevoked, &oldLive: ""})
+	}
+	mu.Lock()
+	cutOff = true
+	mu.Unlock()
+
+	// The rotation, and a token of the new key revoked after it.
+	cur, err := gw.GatewayApprovalKey(op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := gw.RotateGatewayApprovalKey(op, cur.KeyID); err != nil || !out.Rotated {
+		t.Fatalf("the rotation: %+v, %v", out, err)
+	}
+	newRevoked, newLive := mint(3), mint(4)
+	revoke(newRevoked)
+	live.refresh()
+	want("the live node after the rotation", live, map[*token]string{&oldRevoked: identity.RecordRefusedRevoked,
+		&oldLive: identity.RecordRefusedUnknownKey, &newRevoked: identity.RecordRefusedRevoked, &newLive: ""})
+	want("the cut node, cut off", cut, map[*token]string{&oldRevoked: identity.RecordRefusedRevoked, &oldLive: ""})
+
+	// PruneGrace on (the rotation's time moved back), a pass drops the old
+	// key's tokens from the Secret's list.
+	store, err := gatewaysigner.NewStore(rc.kube, "aerolvm", "c-gateway-signer", rc.ring)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := l.State
+	next.Generation++
+	aged := *next.ApprovalRotated
+	aged.At -= int64((gatewaysigner.PruneGrace + time.Second) / time.Second)
+	next.ApprovalRotated = &aged
+	if _, err := store.Save(ctx, l, next); err != nil {
+		t.Fatal(err)
+	}
+	gw.gatewaySigningPass(ctx)
+	st := rc.secretState()
+	if _, listed := st.Revoked[oldRevoked.rec.ID]; listed || st.ApprovalRotated != nil {
+		t.Fatalf("no drop: revoked %v, rotation %+v", st.Revoked, st.ApprovalRotated)
+	}
+	if _, listed := st.Revoked[newRevoked.rec.ID]; !listed {
+		t.Fatalf("the drop took a token revoked after the rotation: %v", st.Revoked)
+	}
+	want("the cut node, still cut off", cut, map[*token]string{&oldRevoked: identity.RecordRefusedRevoked, &oldLive: ""})
+
+	// The cut node reconnects: one answer brings the new key and the list.
+	mu.Lock()
+	cutOff, got = false, nil
+	mu.Unlock()
+	cut.refresh()
+	mu.Lock()
+	answers := got
+	mu.Unlock()
+	if len(answers) != 1 {
+		t.Fatalf("the cut node read %d answers, want 1", len(answers))
+	}
+	a := answers[0]
+	if _, has := a.Revoked[newRevoked.rec.ID]; !has || a.Generation != st.Generation {
+		t.Fatalf("the answer at the reconnect: generation %d (want %d), revoked %v", a.Generation, st.Generation, a.Revoked)
+	}
+	if _, has := a.Revoked[oldRevoked.rec.ID]; has {
+		t.Fatalf("the answer at the reconnect still lists the old key's token: %v", a.Revoked)
+	}
+	want("the cut node after the reconnect", cut, map[*token]string{&oldRevoked: identity.RecordRefusedRevoked,
+		&oldLive: identity.RecordRefusedUnknownKey, &newRevoked: identity.RecordRefusedRevoked, &newLive: ""})
+
+	// A node that starts now gets the short list and the new key alone.
+	fresh := node(false)
+	fresh.refresh()
+	want("a node started after the drop", fresh, map[*token]string{&oldRevoked: identity.RecordRefusedUnknownKey,
+		&oldLive: identity.RecordRefusedUnknownKey, &newRevoked: identity.RecordRefusedRevoked, &newLive: ""})
 }

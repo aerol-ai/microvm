@@ -336,6 +336,7 @@ wrk-2        worker   Ready,SchedulingDisabled   v0.7.0    9
 | One node in detail | `aerolvm describe node wrk-1` |
 | CPU and memory each node has handed out | `aerolvm top nodes` |
 | The leader, the members and the cluster version | `aerolvm cluster-info` |
+| Check a Kubernetes cluster before you install, with the values you will install with. It needs helm and kubectl, and only reads | `aerolvm k8s preflight -f values.yaml` |
 | Check a [Kubernetes](/kubernetes/security/#check-a-live-install) install against its security rules | `aerolvm k8s verify` |
 | Make one file with no secrets in it for a support ticket: see [Support bundle](/support-bundle/) | `aerolvm support bundle` |
 
@@ -785,7 +786,7 @@ Every command is an ordinary API call, so the SDKs do the same. This is [Your fi
 
 `aerolvm whoami` and `aerolvm token` are `whoami()` and `tokens` in every SDK. See [SSO](/enterprise/sso/). `aerolvm token uncarry` is CLI and API only: no SDK has a method for it, as for the other `/v1/cluster` admin calls.
 
-One cluster step has no SDK method and no `aerolvm` command: a remote cell's approval key rotation. You run `sandboxd gateway-signer rotate-approval-key` inside a gateway pod, and it works only there. See [Rotate the approval key](/kubernetes/remote-cell-keys/#rotate-the-approval-key).
+Two cluster steps have no SDK method and no `aerolvm` command: a remote cell's approval key rotation, and the step that starts API token creates again after its signer Secret was restored. You run `sandboxd gateway-signer rotate-approval-key` or `sandboxd gateway-signer ack-reset` inside a gateway pod, and they work only there. See [Rotate the approval key](/kubernetes/remote-cell-keys/#rotate-the-approval-key) and [Start API token creates again](/kubernetes/remote-cell-keys/#start-api-token-creates-again).
 
 ## Next steps
 

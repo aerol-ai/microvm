@@ -174,6 +174,12 @@ func TestClassify(t *testing.T) {
 		// a raised quota frees room); a missing quota is 404; an unreachable
 		// quota store is a retryable 503.
 		{"team quota exceeded", models.CheckTeamQuota("risk", models.TeamQuotaRequest{MaxSandboxes: 1}, models.TeamQuotaUsage{Sandboxes: 1}, models.TeamQuotaUsage{Sandboxes: 1}), http.StatusTooManyRequests, 0, models.ErrorCodeTeamQuotaExceeded, ErrKindOther},
+		// The cell's sandbox cap: the team quota's status and shape, its
+		// own code, and no Retry-After.
+		{"cell sandbox limit", models.CellSandboxLimitError(10, 1, 10), http.StatusTooManyRequests, 0, models.ErrorCodeCellSandboxLimit, ErrKindOther},
+		// A trial cell's refusal of a recreate create: the code clients
+		// already handle for failover.policy=recreate.
+		{"trial recreate", fmt.Errorf("cluster: %w", models.TrialRecreateError()), http.StatusBadRequest, 0, models.ErrorCodeFailoverRecreateUnavailable, ErrKindOther},
 		{"team quota not found", models.ErrTeamQuotaNotFound, http.StatusNotFound, 0, "", ErrKindOther},
 		{"team quota unavailable", service.ErrTeamQuotaUnavailable, http.StatusServiceUnavailable, 5, "", ErrKindOther},
 		{"backpressure", cluster.ErrCreateBackpressure, http.StatusTooManyRequests, cluster.CreateBackpressureRetryAfterSeconds, "", ErrKindOther},
@@ -225,6 +231,10 @@ func TestClassify(t *testing.T) {
 		{"an approval key rotate over an approved file", service.ErrApprovalKeyIdentityApproved, http.StatusConflict, 0, "", ErrKindOther},
 		{"an approval key rotate naming no key", service.ErrApprovalKeyInvalid, http.StatusBadRequest, 0, "", ErrKindOther},
 		{"an approval key call with the Secret down", fmt.Errorf("%w: Secret down", service.ErrApprovalKeyUnavailable), http.StatusServiceUnavailable, 5, "", ErrKindOther},
+		{"a gateway create after a Secret restore", fmt.Errorf("%w: reset at 8", service.ErrAPITokenResetPending), http.StatusServiceUnavailable, 0, models.ErrorCodeResetPending, ErrKindOther},
+		{"a reset ack naming no reset", service.ErrGatewayResetInvalid, http.StatusBadRequest, 0, "", ErrKindOther},
+		{"a reset ack of another reset", fmt.Errorf("%w (generation 9 is pending, not 8)", service.ErrGatewayResetOther), http.StatusConflict, 0, "", ErrKindOther},
+		{"a reset ack with the Secret down", fmt.Errorf("%w: Secret down", service.ErrGatewayResetUnavailable), http.StatusServiceUnavailable, 5, "", ErrKindOther},
 		{"key revoked", secrets.ErrKeyRevoked, http.StatusServiceUnavailable, 0, models.ErrorCodeKeyRevoked, ErrKindOther},
 		{"key version retired", secrets.ErrKeyVersionRetired, http.StatusServiceUnavailable, 0, models.ErrorCodeKeyVersionRetired, ErrKindOther},
 		{"key store denied", secrets.ErrProviderDenied, http.StatusServiceUnavailable, 0, models.ErrorCodeKeyStoreDenied, ErrKindOther},
@@ -646,6 +656,8 @@ func TestClassifySendsProductRefusalsWhole(t *testing.T) {
 		{"identity role denied", func(m string) error { return fmt.Errorf("%w: %s", service.ErrIdentityRoleDenied, m) }},
 		{"identity next key too new", func(m string) error { return fmt.Errorf("%w: %s", cloudidentity.ErrNextKeyNotReady, m) }},
 		{"team quota exceeded", func(m string) error { return fmt.Errorf("%w: %s", models.ErrTeamQuotaExceeded, m) }},
+		{"cell sandbox limit", func(m string) error { return fmt.Errorf("%w: %s", models.ErrCellSandboxLimit, m) }},
+		{"trial recreate", func(m string) error { return fmt.Errorf("%w: %s", models.ErrTrialRecreateUnavailable, m) }},
 		{"placement unsatisfiable", func(m string) error { return fmt.Errorf("%w: %s", models.ErrPlacementUnsatisfiable, m) }},
 		{"container command unsupported", func(m string) error { return fmt.Errorf("%w: %s", models.ErrContainerCommandUnsupported, m) }},
 		{"default runtime too weak", func(m string) error { return fmt.Errorf("%w: %s", models.ErrDefaultRuntimeTooWeak, m) }},

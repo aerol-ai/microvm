@@ -24,6 +24,17 @@ func (s cellGenerationStore) ConfirmCellGeneration(ctx context.Context, id, root
 	return cluster.CellGenerationRecord{ID: g.ID, Recent: g.Recent, RootCut: g.RootCut}, err
 }
 
+// ConfirmCellGenerationReset is the confirm of a reset: the restore holds
+// (store migration 24) and the carry base, with the id, in one transaction.
+func (s cellGenerationStore) ConfirmCellGenerationReset(ctx context.Context, id, rootCut string, now time.Time, w cluster.CellGenerationResetWrite) (cluster.CellGenerationRecord, error) {
+	r := store.CellGenerationReset{Hold: w.Hold}
+	if b := w.CarryBase; b != nil {
+		r.CarryBase = &store.CellGenerationCarryBase{Cursor: b.Cursor, Cut: b.Cut, TokenIDs: b.TokenIDs, CutOnly: b.CutOnly, CopyGeneration: b.Generation}
+	}
+	g, err := s.db.ConfirmCellGenerationReset(ctx, id, rootCut, now, r)
+	return cluster.CellGenerationRecord{ID: g.ID, Recent: g.Recent, RootCut: g.RootCut}, err
+}
+
 // ConfirmCellGenerationWithCarryBase is the confirm of a reset that also
 // stores the token carry base in the same transaction (store migration 23).
 func (s cellGenerationStore) ConfirmCellGenerationWithCarryBase(ctx context.Context, id, rootCut string, now time.Time, base cluster.CellGenerationCarryBase) (cluster.CellGenerationRecord, error) {

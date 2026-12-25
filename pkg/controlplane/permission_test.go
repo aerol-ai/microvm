@@ -285,8 +285,9 @@ func TestSandboxTokenCanOnlyExec(t *testing.T) {
 	}
 }
 
-// A fleet ticket holds fleet.admin and nothing else, even though its Access
-// is a fleet-wide admin: the edge took it for one call. Without its ticket
+// A fleet ticket holds one verb, even though its Access is a fleet-wide
+// admin: the edge took it for one call. That is fleet.admin, or
+// token.write for the enrollment credential's actions, never both. Without its ticket
 // it holds nothing. It is never host-capable and never gets a deny hint.
 func TestFleetTicketCanOnlyFleetAdmin(t *testing.T) {
 	call := FleetTicketCall{ID: "0a1b", Action: "node.drain", Actor: "Ana\x1b[31m", Reason: "patch"}
@@ -296,9 +297,26 @@ func TestFleetTicketCanOnlyFleetAdmin(t *testing.T) {
 		!a.Fleet || a.Role != RoleAdmin || !a.ExpiresAt.Equal(exp) || a.FleetTicket == nil || *a.FleetTicket != call {
 		t.Fatalf("FleetTicketAccess = %+v", a)
 	}
-	for _, p := range allPermissions {
-		if got, want := a.Can(p), p == PermFleetAdmin; got != want {
-			t.Fatalf("Can(%s) = %v, want %v", p, got, want)
+	// The one verb each action holds: token.write for the enrollment
+	// credential's two actions, fleet.admin for every other.
+	for _, tc := range []struct {
+		action string
+		want   Permission
+	}{
+		{"node.drain", PermFleetAdmin},
+		{"cluster.server-join-token", PermFleetAdmin},
+		{"", PermFleetAdmin},
+		{TicketMakeEnrollmentCredential, PermTokenWrite},
+		{TicketRevokeEnrollmentCredential, PermTokenWrite},
+		{"cluster.enrollment-credential.other", PermFleetAdmin},
+	} {
+		withAction := call
+		withAction.Action = tc.action
+		b := FleetTicketAccess(withAction, exp)
+		for _, p := range allPermissions {
+			if got, want := b.Can(p), p == tc.want; got != want {
+				t.Fatalf("%q: Can(%s) = %v, want %v", tc.action, p, got, want)
+			}
 		}
 	}
 	if a.Can(PermAuthenticated) || a.Can(PermClusterInternal) || a.HostCapable() {

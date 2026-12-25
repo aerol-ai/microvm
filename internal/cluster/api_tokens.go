@@ -49,11 +49,23 @@ const (
 	apiTokenCodeTTL            = "ttl"
 	apiTokenCodeWriterRefused  = "writer_refused"
 	apiTokenCodeCellOwn        = "cell_own"
+	apiTokenCodeSignedLimit    = "signed_limit"
 	// The uncarry (fsm_token_uncarry.go): no current generation, or a
 	// record that names no ids or too many.
 	apiTokenCodeUncarryGeneration = "uncarry_generation"
 	apiTokenCodeUncarryInvalid    = "uncarry_invalid"
 )
+
+// MaxLiveSignedTokens is the leader's cap on the live API token records a
+// remote cell's gateways signed (#2099 review P3-19). The gateways count
+// their own creates in their signer Secret and stop at 20,000 made and
+// revoked (gatewaysigner MaxRevoked). But a Secret put back from a backup
+// forgets the tokens made since, so after the operator acknowledges that
+// reset the gateways could make up to that many again. The cell checks
+// what it holds, so its token store stays bounded either way. It is a
+// soft cap: the leader counts what it has applied, so creates in flight
+// across a leader change can pass it by a few.
+const MaxLiveSignedTokens = 20_000
 
 var (
 	// ErrAPITokenTTL is a token create the leader refused because the token
@@ -63,6 +75,9 @@ var (
 	// ErrAPITokenWriterRefused is a token write sent by a node that may not
 	// send one: anything but a server.
 	ErrAPITokenWriterRefused = errors.New("cluster: only servers write API tokens")
+	// ErrAPITokenSignedLimit is a signed token create the leader refused:
+	// the cell holds MaxLiveSignedTokens live records its gateways signed.
+	ErrAPITokenSignedLimit = errors.New("cluster: the cell holds the most live API token records its gateways may sign")
 	// ErrAPITokenCellOwn is a revoke a gateway sent as itself of a record
 	// with no customer signature: one of the cell's own tokens, which the
 	// customer's gateway does not remove (signedOnlyDelete).
@@ -125,6 +140,8 @@ func APITokenWriteOutcome(err error) APITokenWriteResponse {
 		return APITokenWriteResponse{Code: apiTokenCodeWriterRefused, Message: err.Error()}
 	case errors.Is(err, ErrAPITokenCellOwn):
 		return APITokenWriteResponse{Code: apiTokenCodeCellOwn, Message: err.Error()}
+	case errors.Is(err, ErrAPITokenSignedLimit):
+		return APITokenWriteResponse{Code: apiTokenCodeSignedLimit, Message: err.Error()}
 	case errors.Is(err, ErrTokenUncarryGeneration):
 		return APITokenWriteResponse{Code: apiTokenCodeUncarryGeneration, Message: err.Error()}
 	case errors.Is(err, identity.ErrTokenUncarryInvalid):
@@ -150,6 +167,8 @@ func (r APITokenWriteResponse) err() error {
 		sentinel = ErrAPITokenWriterRefused
 	case apiTokenCodeCellOwn:
 		sentinel = ErrAPITokenCellOwn
+	case apiTokenCodeSignedLimit:
+		sentinel = ErrAPITokenSignedLimit
 	case apiTokenCodeUncarryGeneration:
 		sentinel = ErrTokenUncarryGeneration
 	case apiTokenCodeUncarryInvalid:
@@ -230,6 +249,9 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 	now := time.Now()
 	if !req.Delete {
 		if err := c.checkAPITokenTTL(req.Token, now); err != nil {
+			return APITokenWriteResponse{}, err
+		}
+		if err := c.checkSignedTokenCap(req.Token, now); err != nil {
 			return APITokenWriteResponse{}, err
 		}
 	}
@@ -343,6 +365,25 @@ func (c *Cluster) checkAPITokenTTL(rec identity.TokenRecord, now time.Time) erro
 	return nil
 }
 
+// checkSignedTokenCap refuses a new signed record while the cell holds
+// MaxLiveSignedTokens live ones. Like checkAPITokenTTL it runs on the
+// leader before the proposal, never in the apply: the log replays the same
+// on every build, and needs no version gate. A retry of a create that
+// landed is not refused: the apply answers it with the stored record.
+func (c *Cluster) checkSignedTokenCap(rec identity.TokenRecord, now time.Time) error {
+	if len(rec.Signed) == 0 {
+		return nil
+	}
+	tokens := c.fsm.apiTokens()
+	if _, ok := tokens.lookup(rec.ID); ok {
+		return nil
+	}
+	if n := tokens.countLiveSigned(now); n >= MaxLiveSignedTokens {
+		return fmt.Errorf("%w: %d live, the cap is %d", ErrAPITokenSignedLimit, n, MaxLiveSignedTokens)
+	}
+	return nil
+}
+
 // IsTokenWritePeer reports whether peerID may write API tokens: a server
 // (peerIsServer: its admitted role, and Raft membership). Node
 // certificates get only what their role needs, and a token record carries
@@ -365,6 +406,24 @@ func (c *Cluster) LookupToken(id string) (identity.TokenRecord, bool, bool) {
 	}
 	rec, ok := c.fsm.apiTokens().lookup(id)
 	return rec, ok, true
+}
+
+// LookupTokenAuthoritative is LookupToken read after awaitAuthoritativeFSM:
+// this server is still the leader, and every entry committed before the
+// call is applied. LookupToken alone can miss a token whose create is
+// committed but not yet applied here, as on a leader just after an
+// election. A check that lets a write through because a token is absent
+// (a fleet ticket's revoke, pkg/api/v1) reads here. A barrier that does
+// not complete is an error, never "absent".
+func (c *Cluster) LookupTokenAuthoritative(ctx context.Context, id string) (identity.TokenRecord, bool, error) {
+	if c == nil || c.fsm == nil {
+		return identity.TokenRecord{}, false, fmt.Errorf("cluster: node holds no placement state")
+	}
+	if err := c.awaitAuthoritativeFSM(ctx); err != nil {
+		return identity.TokenRecord{}, false, err
+	}
+	rec, ok := c.fsm.apiTokens().lookup(id)
+	return rec, ok, nil
 }
 
 // CountAPITokens counts this server's unexpired tokens by role, for the
@@ -411,12 +470,19 @@ var apiTokenPageBusy = expvar.NewInt("aerolvm_cluster_token_page_busy_total")
 // false: the server is at apiTokenPageReadsMax and the caller answers 503.
 // done gives the slot back; a second call does nothing.
 func (c *Cluster) BeginAPITokenPageRead() (done func(), ok bool) {
+	return c.beginWalkRead(apiTokenPageBusy)
+}
+
+// beginWalkRead takes one of the slots the reads of a reset share: token
+// pages and restore release reads (restore_holds.go). busy counts a
+// refusal, by kind.
+func (c *Cluster) beginWalkRead(busy *expvar.Int) (done func(), ok bool) {
 	if c == nil {
 		return func() {}, true
 	}
 	if c.tokenPageReads.Add(1) > apiTokenPageReadsMax {
 		c.tokenPageReads.Add(-1)
-		apiTokenPageBusy.Add(1)
+		busy.Add(1)
 		return func() {}, false
 	}
 	var once sync.Once

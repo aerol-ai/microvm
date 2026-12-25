@@ -230,9 +230,11 @@ func TestKeyCustodyAlertRules(t *testing.T) {
 		"SandboxdDataRingCopyRefused":    "critical",
 		"SandboxdGatewaySignerNotReady":  "warning",
 		"SandboxdGatewaySignerReset":     "critical",
-		"SandboxdGatewayKeysRefused":     "critical",
-		"SandboxdTokenRecordRefused":     "critical",
-		"SandboxdTokenRecordsUnchecked":  "critical",
+		// A rollback's reset that waits for the operator (part 3b-4b).
+		"SandboxdGatewaySignerResetPending": "warning",
+		"SandboxdGatewayKeysRefused":        "critical",
+		"SandboxdTokenRecordRefused":        "critical",
+		"SandboxdTokenRecordsUnchecked":     "critical",
 		// Tokens made at a gateway (Phase 4i part 3b).
 		"SandboxdGatewayTokenCreateLimit": "warning",
 		"SandboxdGatewayRevokedListFull":  "critical",
@@ -388,7 +390,8 @@ func TestKeyRevokedAlertFires(t *testing.T) {
 // counter alerts of the gateway signer
 // (testdata/sandboxd-gateway-signer.test.yaml): a node's first reset or
 // refusal fires through the "unless ... offset 15m" branch, a later one
-// through increase(), and a flat counter does not. Same tools rule as
+// through increase(), and a flat counter does not. A pending reset fires
+// while its gauge is above 0. Same tools rule as
 // TestRootHelperRefusalAlertFires.
 func TestGatewaySignerAlertsFire(t *testing.T) {
 	promtoolOnSetupAndChart(t, "sandboxd-gateway-signer.test.yaml")

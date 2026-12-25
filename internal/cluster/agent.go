@@ -1759,6 +1759,9 @@ const (
 	placementReadAny    placementRead = iota // any server's copy
 	placementReadLeader                      // the leader's copy
 	placementReadStrict                      // the leader's copy, after the read's own barrier
+	// The leader's copy, for a restore release pass: counted in the
+	// leader's walk slots (restore_holds.go).
+	placementReadRestoreRelease
 )
 
 func (a *Agent) fetchPlacementsByIDs(ctx context.Context, ids []string, read placementRead) (map[string]Placement, error) {
@@ -1782,6 +1785,8 @@ func (a *Agent) fetchPlacementsByIDs(ctx context.Context, ids []string, read pla
 	switch read {
 	case placementReadLeader:
 		path += "?" + LeaderReadQuery
+	case placementReadRestoreRelease:
+		path += "?" + LeaderReadQuery + "&" + RestoreReleaseQuery
 	case placementReadStrict:
 		path = strictPlacementsByIDsPath
 	}
@@ -2307,6 +2312,15 @@ func (a *Agent) doHTTPRequest(ctx context.Context, client *http.Client, endpoint
 			// A team at its quota is a verdict, not backpressure: the create
 			// path answers it as team_quota_exceeded.
 			return fmt.Errorf("%w: %s", ErrTeamQuotaExceeded, afterSentinel(message, ErrTeamQuotaExceeded))
+		}
+		if resp.StatusCode == http.StatusTooManyRequests && strings.Contains(message, ErrCellSandboxLimit.Error()) {
+			// The cell's sandbox cap, the same verdict over the same hop.
+			return fmt.Errorf("%w: %s", ErrCellSandboxLimit, afterSentinel(message, ErrCellSandboxLimit))
+		}
+		if resp.StatusCode == http.StatusBadRequest && strings.Contains(message, ErrTrialRecreateUnavailable.Error()) {
+			// A trial cell's refusal of a recreate create: the create path
+			// answers it as failover_recreate_unavailable.
+			return fmt.Errorf("%w: %s", ErrTrialRecreateUnavailable, afterSentinel(message, ErrTrialRecreateUnavailable))
 		}
 		if resp.StatusCode == http.StatusConflict && strings.Contains(message, ErrPlacementUnsatisfiable.Error()) {
 			// The leader refused a reservation outside the sandbox's

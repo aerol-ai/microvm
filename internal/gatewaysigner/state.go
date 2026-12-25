@@ -39,7 +39,11 @@
 // Secret write that revokes nothing sends nothing (revoked.go). It also
 // adds the API tokens the gateways made, so the gateways count them
 // themselves and stop creates while the list could not take a revoke of
-// each (made.go).
+// each (made.go). And two marks no release has written yet (part 3b-4b):
+// a rolled-back Secret's reset, which stops creates until the operator
+// rotates the approval key or acknowledges it (reset.go), and the last
+// approval key rotation, so the old key's tokens leave the revoked list
+// once no gateway serves that key (approval.go droppedRetired).
 package gatewaysigner
 
 import (
@@ -266,6 +270,34 @@ type State struct {
 	// creates go on, then bring them back past the revoked list's bound.
 	// No token is in both Made and Revoked. Version 4.
 	Made map[string]int64 `json:"made,omitempty"`
+	// ResetPending is the generation of the write that replaced a Secret
+	// rolled back below the generation the cell published (signer.go), 0
+	// for none. The rolled-back state keeps its approval key, so the API
+	// tokens made after the backup still work, yet neither list holds
+	// them: the count creates stop at is short. So creates stop
+	// (ErrResetPending) until an operator rotates the approval key, which
+	// ends those tokens, or acknowledges this reset (AckReset). A wiped
+	// Secret sets none: its first state has a new approval key, so every
+	// earlier token ended and the lists start right. Version 4.
+	ResetPending uint64 `json:"reset_pending,omitempty"`
+	// ApprovalRotated is the last approval-key rotation, until the revoked
+	// tokens listed before it leave the list (droppedRetired). Version 4.
+	ApprovalRotated *ApprovalRotated `json:"approval_rotated,omitempty"`
+}
+
+// ApprovalRotated marks an approval-key rotation (approval.go). Every
+// token the revoked list held then was made under a key the rotation
+// ended, so no node takes its record once it holds the new key. Its
+// entries leave the list PruneGrace after the rotation, and only from a
+// state that holds no approval key made before it.
+type ApprovalRotated struct {
+	// Generation is the rotation's write.
+	Generation uint64 `json:"generation"`
+	// At is when, Unix seconds.
+	At int64 `json:"at"`
+	// Revoked is the revoked list's version just before the rotation:
+	// the tokens the changes after it added are the ones that stay.
+	Revoked RevokedMark `json:"revoked"`
 }
 
 // RevokedMark names one version of the revoked list: its number, and the
@@ -347,6 +379,10 @@ func (s State) clone() State {
 	out.Revoked = maps.Clone(s.Revoked)
 	out.RevokedLog = slices.Clone(s.RevokedLog)
 	out.Made = maps.Clone(s.Made)
+	if s.ApprovalRotated != nil {
+		r := *s.ApprovalRotated
+		out.ApprovalRotated = &r
+	}
 	if s.Identity != nil {
 		f := *s.Identity
 		out.Identity = &f
@@ -394,7 +430,7 @@ func (s State) Validate() error {
 	if s.Version < 3 && (s.IdentityKeys != nil || s.IdentityAutoPromote != "") {
 		return fmt.Errorf("%w: a version %d state holds version 3 fields", ErrInvalid, s.Version)
 	}
-	if s.Version < 4 && (len(s.RevokedLog) > 0 || len(s.Made) > 0) {
+	if s.Version < 4 && (len(s.RevokedLog) > 0 || len(s.Made) > 0 || s.ResetPending != 0 || s.ApprovalRotated != nil) {
 		return fmt.Errorf("%w: a version %d state holds version 4 fields", ErrInvalid, s.Version)
 	}
 	if err := s.validateIdentity(); err != nil {
@@ -448,6 +484,12 @@ func (s State) Validate() error {
 	}
 	if err := s.validateMade(); err != nil {
 		return err
+	}
+	if s.ResetPending > s.Generation {
+		return fmt.Errorf("%w: a reset pending at generation %d, above the state's %d", ErrInvalid, s.ResetPending, s.Generation)
+	}
+	if r := s.ApprovalRotated; r != nil && (r.Generation == 0 || r.Generation > s.Generation || r.At <= 0) {
+		return fmt.Errorf("%w: an approval-key rotation at generation %d, time %d, in a state at %d", ErrInvalid, r.Generation, r.At, s.Generation)
 	}
 	return validateRevokedLog(s.RevokedLog)
 }

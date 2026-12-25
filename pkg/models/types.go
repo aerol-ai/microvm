@@ -2003,6 +2003,15 @@ const ErrorCodeCreateAtGateway = "create_at_gateway"
 // operator gets an alert (SandboxdGatewayTokenCreateLimit).
 const ErrorCodeTokenCreateLimit = "token_create_limit"
 
+// ErrorCodeResetPending is returned (503, no Retry-After) by a remote
+// cell's gateway for an API token create after the gateways' signer Secret
+// was put back from an older backup: the tokens made since still work,
+// and the gateways cannot count them. Creates start again once the
+// operator rotates the approval key or acknowledges the reset; the
+// operator gets an alert (SandboxdGatewaySignerResetPending). Revokes
+// still work.
+const ErrorCodeResetPending = "reset_pending"
+
 // ErrorCodeRevokeAtGateway is returned (409) for an API token revoke on a
 // remote cell's worker (plans/managed-sandbox-plane.md Phase 4i): there
 // a gateway lists each revoked token in its signer Secret, so every node

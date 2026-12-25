@@ -405,15 +405,24 @@ func TestStartEdgeAuditLogsOncePerRun(t *testing.T) {
 		t.Fatal("no failure logged")
 	}
 	time.Sleep(30 * time.Millisecond) // several more failed passes
-	e.setDown(false)
+	// The edge restarts while it is down and comes back with its base
+	// config. Restart first: up first, a pass between the two would find
+	// the old config whole, log the recovery with no repair, and leave the
+	// repair to a later pass (#2148).
 	e.restart()
+	e.setDown(false)
 	if !waitFor(5*time.Second, func() bool { return count("holds what sandboxd installs again") == 1 }) {
 		t.Fatal("no recovery logged")
 	}
 	if got := count("edge audit failed"); got != 1 {
 		t.Fatalf("logged %d failures, want 1:\n%s", got, logs.String())
 	}
+	// The pass that logs the recovery is the one that repaired: AuditEdge
+	// logs the repair and writes before it returns nil.
 	if got := count("lost what sandboxd installed"); got != 1 {
 		t.Fatalf("logged %d repairs, want 1:\n%s", got, logs.String())
+	}
+	if cfg := e.config(t); !strings.Contains(cfg, `"tls-mux"`) || !strings.Contains(cfg, caddy.StaticSandboxRouteID) {
+		t.Fatalf("the recovery was logged, but the edge lacks tls-mux or the owner route:\n%s", cfg)
 	}
 }

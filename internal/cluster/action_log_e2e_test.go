@@ -45,10 +45,12 @@ type actionLogE2ECase struct {
 // calls each one to prove the refusal, so a row that starts to work on a
 // server must move into the cases.
 var actionLogNotOnAServer = map[string]string{
-	// Both change keys that only the customer's gateways keep. The edge
-	// runs on servers only, and the leader drops a gateway's stamp; B logs
-	// them under the gateway operator's name.
+	// The two key rotations change keys only the customer's gateways keep,
+	// and the reset ack answers the signer there. The edge runs on servers
+	// only, and the leader drops a gateway's stamp; B logs them under the
+	// gateway operator's name.
 	"POST /v1/cluster/gateway-signer/approval-key/rotate": "a signer gateway (#2119)",
+	"POST /v1/cluster/gateway-signer/reset/ack":           "a signer gateway (#2140)",
 	"POST /v1/identity/keys/rotate":                       "the customer's gateways, which keep the cloud-identity keys",
 }
 

@@ -1344,9 +1344,10 @@ The alert's `aerolcluster_namespace` and `aerolcluster` name the cluster.
 | `SubCARenewalWaits` naming `ca.crt` | customer | No node certificate Secret of this cluster holds `ca.crt` yet, so the operator cannot check the cell's certificate against your root. It signs nothing until one does. |
 | `SubCARenewalNeedsSigning` | customer | A person must sign. The event says why: no `subCAIssuerRef`, the request was denied or failed, or the issuer's certificate is wider than the old one. |
 | `SubCARenewalRefused` | either | A check failed. The event names it. Nothing was handed in or installed. On the customer's side, "does not chain to your root" means the cell sent, as the certificate to renew, one your root did not sign: find out why before anyone signs by hand. |
-| `SubCARenewalByHand` | cell | The operator cannot renew this cell's CA: the node issuer is a ClusterIssuer (its Secret is in cert-manager's namespace), or not a CA issuer. |
+| `SubCARenewalByHand` | cell | The operator cannot renew this cell's CA: the node issuer is a ClusterIssuer (its Secret is in cert-manager's namespace), or not a CA issuer. Or the open renewal cannot be installed over the certificate now in the CA Secret (another key, name or CA, or narrower limits), and a server of the cell is on a version that cannot replace it: upgrade the servers. |
 | `SubCARenewalSigned`, then `SubCARenewed` | customer, then cell | Done. The alert clears within the hour. |
 | `SubCARenewalOvertaken` | cell | A newer certificate was already in the CA Secret (someone renewed it by hand), so the operator closed the renewal without installing it. Nothing to do. |
+| `SubCARenewalMoved` | cell | The open renewal cannot be installed over the certificate now in the CA Secret: someone put in one on another key, under another name, from another CA, or with narrower limits. (One made by hand on the same key that ends sooner moves nothing: the renewal is installed over it.) Nothing to do: within 60 days of the new certificate's end, the operator asks again and the cell replaces the old renewal (`SubCARenewalRequested`). |
 
 **Fix.**
 
@@ -1518,6 +1519,20 @@ runbook: [Gateway signer reset](secrets-and-audit.md#gateway-signer-reset).
 **Check.** Read the API server's audit log for writes to the Secret by
 anyone but the gateway signer's service account.
 
+## SandboxdGatewaySignerResetPending
+
+**What it means.** A gateway pod of a remote cell holds a signer Secret
+that was put back from an older backup, and nobody has chosen what happens
+to the API tokens made after the backup. Those tokens still work, and
+API token creates get 503 `reset_pending` until the approval key is
+rotated or the reset acknowledged. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook:
+[Gateway signer reset pending](secrets-and-audit.md#gateway-signer-reset-pending).
+
+**Check.** Run `sandboxd gateway-signer approval-key` in a gateway pod
+(container `agent`): it prints the pending reset's generation.
+
 ## SandboxdGatewayKeysRefused
 
 **What it means.** A gateway or worker refused signed key entries or a
@@ -1565,8 +1580,9 @@ keeps that name and its runbook:
 [Gateway token create limit](secrets-and-audit.md#gateway-token-create-limit).
 
 **Check.** Read `aerolvm_gateway_token_creates_refused_total` on the
-gateway pods, and ask the customer how many tokens their jobs make and
-revoke.
+gateway pods (`create_limit`: the gateways' lists; `cell_limit`: the
+cell's count of live tokens), and ask the customer how many tokens their
+jobs make and revoke.
 
 ## SandboxdGatewayRevokedListFull
 

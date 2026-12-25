@@ -77,7 +77,7 @@ func ticketProbe(s *Server) (http.Handler, func() []probeCall) {
 	})
 	mux := http.NewServeMux()
 	for pattern := range fleetTicketRoutes {
-		mux.Handle(pattern, s.route(controlplane.PermFleetAdmin, probe))
+		mux.Handle(pattern, s.route(ticketRoutePermission(pattern), probe))
 	}
 	for _, pattern := range []string{"DELETE /v1/cluster/orphans/{id}", "DELETE /v1/cluster/join-tokens/{id}", "POST /v1/cluster/tokens/uncarry"} {
 		mux.Handle(pattern, s.route(controlplane.PermFleetAdmin, probe))
@@ -87,6 +87,15 @@ func ticketProbe(s *Server) (http.Handler, func() []probeCall) {
 		defer mu.Unlock()
 		return append([]probeCall(nil), calls...)
 	}
+}
+
+// ticketRoutePermission is the permission pkg/api/v1 gives a ticket
+// route: token.write on the token routes, fleet.admin on the rest.
+func ticketRoutePermission(pattern string) controlplane.Permission {
+	if strings.HasSuffix(pattern, " /v1/tokens") || strings.HasSuffix(pattern, " /v1/tokens/{id}") {
+		return controlplane.PermTokenWrite
+	}
+	return controlplane.PermFleetAdmin
 }
 
 // ticketFor is a good ticket for req with body, naming action.
@@ -177,6 +186,8 @@ func TestFleetTicketTaken(t *testing.T) {
 		"POST /v1/cluster/upgrade/stop":               {"/v1/cluster/upgrade/stop", ""},
 		"POST /v1/cluster/leader/transfer":            {"/v1/cluster/leader/transfer", `{"to":"s-2"}`},
 		"POST /v1/cluster/join-tokens":                {"/v1/cluster/join-tokens", `{"role":"server","ttl":"10m0s"}`},
+		"POST /v1/tokens":                             {"/v1/tokens", `{"name":"enroll-acme","role":"enrollment","team":"*","expires_in":"720h"}`},
+		"DELETE /v1/tokens/{id}":                      {"/v1/tokens/tok_aaaaaaaaaaaa", ""},
 		"DELETE /v1/cluster/nodes/{id}":               {"/v1/cluster/nodes/s-2", ""},
 		"POST /v1/cluster/nodes/{id}/gone":            {"/v1/cluster/nodes/s-2/gone", ""},
 		"DELETE /v1/cluster/members/{id}":             {"/v1/cluster/members/s-2", ""},

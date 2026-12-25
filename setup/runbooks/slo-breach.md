@@ -238,13 +238,14 @@ connections that were already open stop reaching the old destination. Here
 the rules are gone but the flush failed. The ports wait in
 `hostport_owed_flushes`, next to the state database (sandboxd writes a port
 there before it deletes the rules, so a crash in between does not lose it),
-and sandboxd flushes them again on the next removal of the port and on every
-boot. Until then
-the node does not turn ingress proxy routing on or off (the rollback
-marker stays set).
+and sandboxd flushes them again while it runs: every 30 seconds at first,
+then less often (up to every 10 minutes) while the flush keeps failing. It
+also flushes them on the next removal of the port and on every boot. A
+rollback of ingress proxy routing that failed on this is tried again only
+at the next boot (the rollback marker stays set until then).
 
 ```bash
-sudo journalctl -u sandboxd --since "1 hour ago" --no-pager | grep -E 'conntrack flush failed|owed conntrack'
+sudo journalctl -u sandboxd --since "1 hour ago" --no-pager | grep -E 'conntrack flush failed|owed conntrack|will retry next boot'
 ```
 
 The error says why the flush failed:
@@ -256,8 +257,11 @@ The error says why the flush failed:
   On a host that locks module loading, list `nf_conntrack_netlink` in a file
   under `/etc/modules-load.d/` and reboot.
 
-Fix the cause, then restart sandboxd: the boot flushes the owed ports, the
-file goes away, and the gauge drops to 0. A host where conntrack is off
+Fix the cause. Within 10 minutes sandboxd flushes the owed ports on its own,
+the file goes away, and the gauge drops to 0. If the log also shows a routing
+rollback that failed with `will retry next boot`, restart sandboxd after
+that, so the rollback runs again. A restart also flushes the
+owed ports at once. A host where conntrack is off
 (no `/proc/sys/net/netfilter/nf_conntrack_count`) has nothing to flush and
 does not raise this alert. Do not delete the file by hand while the cause is
 still there.

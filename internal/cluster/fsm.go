@@ -75,7 +75,9 @@ const (
 	// (fsm_cell_generation.go); 66-68 are the cut-off share ops
 	// (fsm_cutoff_shares.go) and 69 opCutoffWindow (fsm_cutoff_window.go);
 	// 70 is opActionLog (fsm_action_log.go); 71 is opUncarryAPITokens
-	// (fsm_token_uncarry.go).
+	// (fsm_token_uncarry.go); 72 is opConfirmRestoredPlacements
+	// (restore_holds.go); 73 is opRegisterCutoff (fsm_cutoff_register.go;
+	// a placeholder).
 	opRegisterSnapshotNode opCode = 29 // record which node holds a snapshot's image (name → node, cluster-wide)
 	opForgetSnapshotNode   opCode = 30 // drop a snapshot's name → node entry (on delete / node death)
 )
@@ -356,6 +358,10 @@ type command struct {
 	CutoffWindow *CutoffWindowCommand `json:"cutoff_window,omitempty"`
 	// TokenUncarry carries opUncarryAPITokens (fsm_token_uncarry.go).
 	TokenUncarry *identity.TokenUncarry `json:"token_uncarry,omitempty"`
+	// RestoredConfirm carries opConfirmRestoredPlacements (restore_holds.go).
+	RestoredConfirm *RestoredPlacementsConfirm `json:"restored_confirm,omitempty"`
+	// CutoffRegister carries opRegisterCutoff (fsm_cutoff_register.go).
+	CutoffRegister *CutoffRegisterCommand `json:"cutoff_register,omitempty"`
 }
 
 type reservationCommand struct {
@@ -518,6 +524,8 @@ func validateCommandLifecycle(c command) error {
 		return validateSecret(c)
 	case opDelete, opBeginDelete, opCancelReserve, opReassign, opAddExposedPort, opRemoveExposedPort, opAddCustomDomain, opRemoveCustomDomain:
 		return requireIncarnation(c.SandboxID, c.ExpectedIncarnationID, "placement mutation")
+	case opConfirmRestoredPlacements:
+		return c.RestoredConfirm.validate()
 	case opPutVolumeAttach:
 		for _, attachment := range c.VolumeAttachments {
 			if err := requireIncarnation(attachment.SandboxID, attachment.IncarnationID, "volume attachment write"); err != nil {
@@ -1290,7 +1298,6 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 	// same log position. Reads used to prune with the reading server's clock,
 	// which made servers disagree once apply stopped reading the clock (C1).
 	f.pruneExpiredPendingReservationsLocked(now)
-
 	f.applyUnchanged = false
 	res := f.applyOpLocked(cmd, log, now)
 	f.recordStampedActionLocked(cmd, log.Index, res)
@@ -1298,7 +1305,9 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 }
 
 // applyOpLocked applies one decoded entry; apply holds the lock, and writes
-// the entry's action-log stamp after it.
+// the entry's action-log stamp after it. The cut-off register op also runs
+// opPlace's and opCancelReserve's applies through it, under the same lock
+// and index, instead of copying them; only the outer entry is stamped.
 func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) interface{} {
 	switch cmd.Op {
 	case opPlace:
@@ -2324,6 +2333,8 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		return f.applyCutoffShareOpLocked(cmd, log.Index)
 	case opCutoffWindow:
 		return f.applyCutoffWindowLocked(cmd, log.Index)
+	case opRegisterCutoff:
+		return f.applyCutoffRegisterLocked(cmd, log, now)
 	case opSetOperatorVersion:
 		result, err := f.applySetOperatorVersionLocked(cmd)
 		if err != nil {
@@ -2340,6 +2351,8 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		return f.applySetCellGenerationLocked(cmd, log.Index)
 	case opUncarryAPITokens:
 		return f.applyUncarryAPITokensLocked(cmd, log.Index)
+	case opConfirmRestoredPlacements:
+		return f.applyConfirmRestoredPlacementsLocked(cmd, now)
 	case opPutServerSigning:
 		result, err := f.applyPutServerSigningLocked(cmd)
 		if err != nil {

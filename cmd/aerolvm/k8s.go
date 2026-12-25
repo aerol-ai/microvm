@@ -166,6 +166,9 @@ type k8sEnv struct {
 	// roots are the CAs the edge chain rule trusts (k8sEdgeChain); nil is
 	// this machine's.
 	roots *x509.CertPool
+	// helm runs helm with args; preflight renders the chart with it
+	// (k8s_preflight.go).
+	helm func(ctx context.Context, args ...string) ([]byte, error)
 }
 
 // k8sHeld is a probe sandbox verify holds (k8sEnv.hold).
@@ -1863,6 +1866,7 @@ var k8sEnvFor = func(a *app, c *commonFlags, kubeContext string) k8sEnv {
 		probes:     probes,
 		servedCert: edgedns.ServedCert,
 		kubectl:    kubectlRunner(kubeContext),
+		helm:       helmRunner,
 		cosign: func(ctx context.Context, image string) error {
 			cmd := exec.CommandContext(ctx, "cosign", "verify", image,
 				"--certificate-identity-regexp", k8sSignerIdentity,
@@ -1920,9 +1924,12 @@ var k8sEnvFor = func(a *app, c *commonFlags, kubeContext string) k8sEnv {
 }
 
 func runK8s(ctx context.Context, a *app, args []string) int {
+	if len(args) > 0 && args[0] == "preflight" {
+		return runK8sPreflight(ctx, a, args[1:])
+	}
 	if len(args) == 0 || args[0] != "verify" {
 		_, c := a.newFlagSet("k8s")
-		return a.usageError(c, "k8s", "expected: aerolvm k8s verify")
+		return a.usageError(c, "k8s", "expected: aerolvm k8s verify, or aerolvm k8s preflight")
 	}
 	fs, c := a.newFlagSet("k8s verify")
 	var o k8sVerifyOptions
@@ -2042,7 +2049,44 @@ func runK8s(ctx context.Context, a *app, args []string) int {
 	return exitOK
 }
 
-const k8sHelp = `Check a Kubernetes install of AerolVM against its security rules.
+const k8sHelp = `Check a Kubernetes cluster before you install AerolVM in it, and an install
+against its security rules.
+
+Usage: aerolvm k8s preflight [-f values.yaml ...] [--chart <ref>] [--version <v>]
+                             [--namespace aerolvm] [--release aerolvm]
+                             [--kube-context <name>] [--root-ca <file>] [--json]
+
+preflight renders the chart with your values, as helm install would, and
+checks the cluster for what it needs. Pass the same -f files you will
+install with. It needs helm and kubectl; it only reads. --chart is
+oci://ghcr.io/aerol-ai/charts/aerolvm by default, and --version the newest.
+
+Checks, and exits 1 if any fails:
+  - Kubernetes is 1.30 or later;
+  - the chart renders: a guard in the chart that refuses your values fails
+    here with its own message. It runs the chart's checks of the API the
+    cluster serves too;
+  - in cluster mode, cert-manager serves its API and its webhook has a
+    ready endpoint;
+  - in pod mode, each RuntimeClass podMode.runtimeClasses names exists;
+  - on a remote cell, the Secrets the values name exist with their keys:
+    the enrollment credential, the CA bundle, and the data ring's wrapped
+    key and key store settings (which must hold no credential);
+  - the edge certificate's issuer is Ready, the acme-dns login Secret has
+    its keys, or the certificate you bring covers <domain> and *.<domain>
+    for 14 days or more (it warns under 30);
+  - cluster.externalCA's issuer is Ready;
+  - the issuer that signs the orchestrator's sub-CA (subCAIssuerRef) can
+    sign a CA under your root that keeps the request's name limits. It
+    warns when the sub-CA gets no path length 0 (cert-manager's CA issuer
+    drops it), unless --root-ca gives the certificate of the CA that signs
+    the sub-CA (your root, or the intermediate the issuer signs with), with
+    path length 1. It never asks the issuer to sign. It also warns unless only
+    the operator's ServiceAccount can have a CA request to that issuer
+    approved (cert-manager's own approval off, approver-policy on);
+  - the servers' StorageClass exists, and warns unless it binds
+    WaitForFirstConsumer.
+INFO rows say what pod mode leaves out and what is not there yet.
 
 Usage: aerolvm k8s verify [--namespace aerolvm] [--worker-namespace <ns>]
                           [--release aerolvm] [--cluster <name>]

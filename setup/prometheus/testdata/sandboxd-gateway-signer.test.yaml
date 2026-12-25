@@ -4,7 +4,8 @@
 # SandboxdGatewayRevokedListFull (Phase 4i): the first reset or refusal
 # on a node fires within 15 minutes, though its series is born at 1 where
 # increase() sees no rise; a later one fires through increase(); a flat
-# counter does not. alerts_test.go runs them when promtool is on PATH.
+# counter does not. And the gauge alert SandboxdGatewaySignerResetPending
+# (Phase 4i part 3b-4b). alerts_test.go runs them when promtool is on PATH.
 rule_files:
   - ../sandboxd-alerts.yml
 
@@ -229,6 +230,9 @@ tests:
         values: '_x9 1x30'
       - series: 'aerolvm_gateway_token_creates_refused_total{instance="gw5:8080",job="sandboxd",key="caller"}'
         values: '_x9 1x20 7x30'
+      # The cell's cap on live signed records (cell_limit) fires it too.
+      - series: 'aerolvm_gateway_token_creates_refused_total{instance="gw11:8080",job="sandboxd",key="cell_limit"}'
+        values: '_x9 1x30'
     alert_rule_test:
       - eval_time: 8m
         alertname: SandboxdGatewayTokenCreateLimit
@@ -242,7 +246,15 @@ tests:
               instance: "gw3:8080"
             exp_annotations:
               summary: "a gateway refuses API token creates: the token lists are full"
-              description: "gw3:8080 refused API token creates: the gateways' lists of revoked tokens and of live tokens they made are full. Callers get 503 token_create_limit. Revokes still work, and creates start again as listed tokens expire."
+              description: "gw3:8080 refused API token creates: the gateways' lists of revoked tokens and of live tokens they made are full, or the cell holds 20,000 live tokens they made. Callers get 503 token_create_limit. Revokes still work, and creates start again as tokens expire."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-token-create-limit"
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "gw11:8080"
+            exp_annotations:
+              summary: "a gateway refuses API token creates: the token lists are full"
+              description: "gw11:8080 refused API token creates: the gateways' lists of revoked tokens and of live tokens they made are full, or the cell holds 20,000 live tokens they made. Callers get 503 token_create_limit. Revokes still work, and creates start again as tokens expire."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-token-create-limit"
       - eval_time: 33m
         alertname: SandboxdGatewayTokenCreateLimit
@@ -267,7 +279,7 @@ tests:
               instance: "gw4:8080"
             exp_annotations:
               summary: "a gateway refuses API token creates: the token lists are full"
-              description: "gw4:8080 refused API token creates: the gateways' lists of revoked tokens and of live tokens they made are full. Callers get 503 token_create_limit. Revokes still work, and creates start again as listed tokens expire."
+              description: "gw4:8080 refused API token creates: the gateways' lists of revoked tokens and of live tokens they made are full, or the cell holds 20,000 live tokens they made. Callers get 503 token_create_limit. Revokes still work, and creates start again as tokens expire."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-token-create-limit"
 
   # The first revoke past the full list on a gateway fires, and clears
@@ -318,3 +330,42 @@ tests:
               summary: "a gateway could not list a revoked API token: the revoked list is full"
               description: "gw8:8080 revoked API tokens it could not list: the gateways' revoked list is full. The tokens' records were removed from the cell, but they are not listed. Callers got 503 revoked_list_full. Find out why the gateways' signer Secret was restored."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-revoked-list-full"
+
+  # SandboxdGatewaySignerResetPending: on while the gauge names a reset,
+  # off once the operator rotates or acknowledges it (back to 0). A gateway
+  # with no reset (0) never fires.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_gateway_signer_reset_pending{instance="gw9:8080",job="sandboxd"}'
+        values: '0x9 12x20 0x10'
+      - series: 'aerolvm_gateway_signer_reset_pending{instance="gw10:8080",job="sandboxd"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SandboxdGatewaySignerResetPending
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: SandboxdGatewaySignerResetPending
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "gw9:8080"
+            exp_annotations:
+              summary: "a gateway refuses API token creates until the operator acts on a reset"
+              description: "gw9:8080 holds a signer Secret that was put back from an older backup. API tokens made after that backup still work, and the gateways do not count them, so API token creates get 503 reset_pending. Revokes still work. Rotate the approval key, or acknowledge the reset with sandboxd gateway-signer ack-reset."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset-pending"
+      - eval_time: 29m
+        alertname: SandboxdGatewaySignerResetPending
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "gw9:8080"
+            exp_annotations:
+              summary: "a gateway refuses API token creates until the operator acts on a reset"
+              description: "gw9:8080 holds a signer Secret that was put back from an older backup. API tokens made after that backup still work, and the gateways do not count them, so API token creates get 503 reset_pending. Revokes still work. Rotate the approval key, or acknowledge the reset with sandboxd gateway-signer ack-reset."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset-pending"
+      - eval_time: 31m
+        alertname: SandboxdGatewaySignerResetPending
+        exp_alerts: []

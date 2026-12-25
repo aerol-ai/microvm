@@ -709,6 +709,17 @@ groups:
           description: "{{ $labels.instance }} found the gateways' signer Secret {{ $labels.key }}: it held less than the keys the cell published. The gateway wrote new keys above them, so sandbox tokens signed before stop working. Only the gateways write that Secret: find who changed it."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset"
 
+      - alert: SandboxdGatewaySignerResetPending
+        expr: max by (instance) (aerolvm_gateway_signer_reset_pending) > 0
+        for: 0m
+        labels:
+          severity: warning
+          component: key-custody
+        annotations:
+          summary: "a gateway refuses API token creates until the operator acts on a reset"
+          description: "{{ $labels.instance }} holds a signer Secret that was put back from an older backup. API tokens made after that backup still work, and the gateways do not count them, so API token creates get 503 reset_pending. Revokes still work. Rotate the approval key, or acknowledge the reset with sandboxd gateway-signer ack-reset."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset-pending"
+
       - alert: SandboxdGatewayKeysRefused
         expr: |
           sum by (instance, key) (increase(aerolvm_gateway_keys_refused_total[15m])) > 0
@@ -750,16 +761,16 @@ groups:
 
       - alert: SandboxdGatewayTokenCreateLimit
         expr: |
-          sum by (instance) (increase(aerolvm_gateway_token_creates_refused_total{key="create_limit"}[15m])) > 0
+          sum by (instance) (increase(aerolvm_gateway_token_creates_refused_total{key=~"create_limit|cell_limit"}[15m])) > 0
           or
-          count by (instance) (aerolvm_gateway_token_creates_refused_total{key="create_limit"} unless aerolvm_gateway_token_creates_refused_total{key="create_limit"} offset 15m)
+          count by (instance) (aerolvm_gateway_token_creates_refused_total{key=~"create_limit|cell_limit"} unless aerolvm_gateway_token_creates_refused_total{key=~"create_limit|cell_limit"} offset 15m)
         for: 0m
         labels:
           severity: warning
           component: key-custody
         annotations:
           summary: "a gateway refuses API token creates: the token lists are full"
-          description: "{{ $labels.instance }} refused API token creates: the gateways' lists of revoked tokens and of live tokens they made are full. Callers get 503 token_create_limit. Revokes still work, and creates start again as listed tokens expire."
+          description: "{{ $labels.instance }} refused API token creates: the gateways' lists of revoked tokens and of live tokens they made are full, or the cell holds 20,000 live tokens they made. Callers get 503 token_create_limit. Revokes still work, and creates start again as tokens expire."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-token-create-limit"
 
       - alert: SandboxdGatewayRevokedListFull

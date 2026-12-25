@@ -156,6 +156,9 @@ var supportSettings = map[string]settingRule{
 	"SB_WAKE_START_CONCURRENCY":                isCount,
 	"SB_CLUSTER_CREATE_MAX_PENDING_PER_WORKER": isCount,
 	"SB_CLUSTER_MAX_AUTO_VOTERS":               isCount,
+	"SB_CLUSTER_MAX_SANDBOXES":                 isCount,
+	"SB_CLUSTER_MAX_WORKERS":                   isCount,
+	"SB_CLUSTER_TRIAL":                         isBool,
 
 	// Warm pools.
 	"SB_DOCKER_POOL_ENABLED":                  isBool,
@@ -442,7 +445,7 @@ var supportEventReasons = supportWords(
 	"UpgradeIsRemote", "UpgradeNotStarted", "UpgradePrepare", "UpgradePrepared", "UpgradePrepareSkipped",
 	"Upgrading", "VersionBehind", "VersionWaits",
 	// The orchestrator sub-CA's renewal (subca_renewal.go).
-	"SubCANodeCertsReissued", "SubCARenewalByHand", "SubCARenewalNeedsSigning", "SubCARenewalOvertaken",
+	"SubCANodeCertsReissued", "SubCARenewalByHand", "SubCARenewalMoved", "SubCARenewalNeedsSigning", "SubCARenewalOvertaken",
 	"SubCARenewalRefused", "SubCARenewalRequested", "SubCARenewalSigned", "SubCARenewalWaits", "SubCARenewed",
 	"Pending", "Joining", "Serving", "Restarting", "Draining", "Decommissioning", "Removed",
 	"Suspect", "Dead", "Maintenance",

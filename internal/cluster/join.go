@@ -374,6 +374,7 @@ var joinWriteCodes = []struct {
 	{"rekey_conflict", ErrRekeyConflict},
 	{"cluster_version", ErrClusterVersion},
 	{"bad_request", ErrJoinBadRequest},
+	{"worker_limit", ErrCellWorkerLimit},
 }
 
 // JoinWriteOutcome turns a write error into the body a peer gets.
@@ -495,7 +496,16 @@ func (c *Cluster) WriteJoin(ctx context.Context, req JoinWriteRequest) (JoinWrit
 	if err != nil {
 		return JoinWriteResponse{}, fmt.Errorf("cluster: encode command: %w", err)
 	}
-	result, err := c.applyEncodedLocalResult(ctx, payload)
+	applyCtx := ctx
+	if cmd.Op == opAdmitNode || cmd.Op == opAdmitNodeByCert {
+		var release func()
+		applyCtx, release, err = c.admitWorkerLimit(ctx, req)
+		if err != nil {
+			return JoinWriteResponse{}, err
+		}
+		defer release()
+	}
+	result, err := c.applyEncodedLocalResult(applyCtx, payload)
 	if err != nil {
 		return JoinWriteResponse{}, err
 	}

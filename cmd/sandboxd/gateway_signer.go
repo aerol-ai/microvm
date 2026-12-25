@@ -41,6 +41,13 @@ commands:
                                   every node: make new ones after.
       [--if-current ID]           rotate only while key ID is current
                                   (default: the key it reads first)
+  ack-reset --yes                 after the signer Secret was put back from
+                                  a backup, start API token creates again
+                                  and keep the tokens made since the backup
+                                  working, uncounted. To end those tokens,
+                                  rotate the approval key instead.
+      [--generation G]            acknowledge only the reset of generation
+                                  G (default: the one it reads first)
 `
 
 // gatewaySignerTries bounds a rotate's sends when no answer comes back:
@@ -54,6 +61,7 @@ var gatewaySignerGetenv = os.Getenv
 const (
 	gatewaySignerKeyPath    = "/v1/cluster/gateway-signer/approval-key"
 	gatewaySignerRotatePath = "/v1/cluster/gateway-signer/approval-key/rotate"
+	gatewaySignerAckPath    = "/v1/cluster/gateway-signer/reset/ack"
 )
 
 // runGatewaySignerCLI runs one command and returns the exit code: 0 done,
@@ -72,6 +80,7 @@ func runGatewaySignerCLI(args []string, stdout, stderr io.Writer) int {
 	envFile := fs.String("env-file", nodeupgrade.DefaultEnvFile, "the node's env file")
 	yes := fs.Bool("yes", false, "confirm the rotation")
 	ifCurrent := fs.String("if-current", "", "the approval key to replace")
+	generation := fs.Uint64("generation", 0, "the reset to acknowledge")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
@@ -89,6 +98,19 @@ func runGatewaySignerCLI(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		fmt.Fprintf(stdout, "approval key %s (signing state generation %d)\n", key.KeyID, key.Generation)
+		if key.ResetPending != 0 {
+			fmt.Fprintf(stdout, "reset pending at generation %d: the signer Secret was put back from a backup, and API token creates stop until you rotate the approval key or run ack-reset\n", key.ResetPending)
+		}
+		return 0
+	case "ack-reset":
+		if !*yes {
+			fmt.Fprintf(stderr, "sandboxd gateway-signer ack-reset: the API tokens made after the restored backup keep working, and the gateways do not count them; add --yes to acknowledge\n")
+			return 2
+		}
+		if err := ackReset(ctx, api, *generation, stdout); err != nil {
+			fmt.Fprintf(stderr, "sandboxd gateway-signer ack-reset: %v\n", err)
+			return 1
+		}
 		return 0
 	case "rotate-approval-key":
 		if !*yes {
@@ -163,4 +185,42 @@ func gatewaySignerAPI(envFile string) *localAPI {
 		return env[k]
 	}
 	return &localAPI{base: config.LocalAdminURLFromEnv(get), pat: strings.TrimSpace(get("SB_PAT_TOKEN")), http: &http.Client{Timeout: stopGuardTimeout}}
+}
+
+// ackReset acknowledges the reset of generation gen, or the one it reads
+// first when gen is 0, and says what changed. Like a rotation it sends
+// again when no answer comes: each send names the same reset, so a send
+// that did land makes the next one change nothing.
+func ackReset(ctx context.Context, api *localAPI, gen uint64, out io.Writer) error {
+	if gen == 0 {
+		var cur models.GatewayApprovalKey
+		if err := api.do(ctx, http.MethodGet, gatewaySignerKeyPath, nil, &cur); err != nil {
+			return err
+		}
+		if cur.ResetPending == 0 {
+			fmt.Fprintln(out, "no reset is pending: API token creates are not stopped by one")
+			return nil
+		}
+		gen = cur.ResetPending
+	}
+	fmt.Fprintf(out, "acknowledging the reset of generation %d\n", gen)
+	var got models.GatewaySignerResetAck
+	var err error
+	for range gatewaySignerTries {
+		err = api.do(ctx, http.MethodPost, gatewaySignerAckPath, models.AckGatewaySignerResetRequest{Generation: gen}, &got)
+		var refused *localAPIError
+		if err == nil || errors.As(err, &refused) {
+			break
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("%w (the reset of generation %d may have been acknowledged: run sandboxd gateway-signer approval-key; if it still shows it pending, run this again with --generation %d)", err, gen, gen)
+	}
+	if !got.Acked {
+		// A try before this one, or a rotation, may have cleared it.
+		fmt.Fprintf(out, "no reset is pending (generation %d). This call wrote nothing: an earlier try, or an approval-key rotation, cleared it.\n", got.Generation)
+		return nil
+	}
+	fmt.Fprintf(out, "reset of generation %d acknowledged (generation %d): API token creates work again.\n", gen, got.Generation)
+	return nil
 }
