@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"errors"
+	"io"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -217,6 +219,28 @@ func TestRemoteCellIdentity(t *testing.T) {
 	}
 	if !c.worker.IdentityKeysAtGateways() || !gw.IdentityKeysAtGateways() || (*Service)(nil).IdentityKeysAtGateways() {
 		t.Fatal("IdentityKeysAtGateways")
+	}
+}
+
+// An identity push asks identityKeysAtGateways in the background, after a
+// create or start returned. It must read no copy of the whole Config: a
+// test that sets any other field meanwhile then races (review round 1,
+// F1). Under -race this fails if the call copies the Config again.
+func TestIdentityKeysAtGatewaysWhileTheConfigChanges(t *testing.T) {
+	svc := New(controlRingCfg(), slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil, nil, nil, nil, nil, nil)
+	done := make(chan bool)
+	go func() {
+		at := true
+		for range 2000 {
+			at = at && svc.identityKeysAtGateways()
+		}
+		done <- at
+	}()
+	for i := range 2000 {
+		svc.cfg.IdleTimeoutMinutes = i
+	}
+	if !<-done {
+		t.Fatal("a remote cell's server stopped keeping its keys at the gateways")
 	}
 }
 
