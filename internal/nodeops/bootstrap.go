@@ -32,6 +32,33 @@ import (
 // the next run knows the disk is its own unfinished work.
 const BootstrapMarker = "restore-in-progress"
 
+// The marker's lines after its time. The archive's SHA-256 tells a run
+// again that it is the same run; the folder the Raft log moves into tells
+// it which files there are its own (moveWAL).
+const (
+	markSHAKey = "sha256="
+	markWALKey = "wal_dir="
+)
+
+// unfinished is what the marker of a run that did not finish says.
+type unfinished struct{ sha, walDir string }
+
+func readMarker(p string) (unfinished, error) {
+	raw, err := readBounded(p, 4096)
+	if err != nil {
+		return unfinished{}, err
+	}
+	var m unfinished
+	for _, line := range strings.Split(string(raw), "\n") {
+		if v, ok := strings.CutPrefix(line, markSHAKey); ok {
+			m.sha = v
+		} else if v, ok := strings.CutPrefix(line, markWALKey); ok {
+			m.walDir = v
+		}
+	}
+	return m, nil
+}
+
 // The refusal codes of BootstrapFromBackup. A refusal leaves the target as
 // it was: every check runs before the first write. The operator reads the
 // code from the restore pod's last line (RefusalError), so these names are
@@ -58,13 +85,17 @@ const (
 	// RefusedWALDirNotEmpty: that folder holds something this bootstrap did
 	// not write. The fix is to empty it.
 	RefusedWALDirNotEmpty = "WALDirNotEmpty"
+	// RefusedArchiveChanged: a run that did not finish on this disk restored
+	// another archive, or its marker names none. The fix is that archive, or
+	// a new disk.
+	RefusedArchiveChanged = "ArchiveChanged"
 )
 
 // refusalCodes are every code above, which the runbook lists with its fix
 // (TestRunbookListsEveryRefusal).
 var refusalCodes = []string{RefusedChecksum, RefusedTargetNotEmpty, RefusedBadArchive, RefusedNoClusterID,
 	RefusedClusterID, RefusedNodeID, RefusedNotAServer, RefusedBackupTooNew, RefusedNoNodeTLS,
-	RefusedNodeTLSMismatch, RefusedLayout, RefusedWALDirUnusable, RefusedWALDirNotEmpty}
+	RefusedNodeTLSMismatch, RefusedLayout, RefusedWALDirUnusable, RefusedWALDirNotEmpty, RefusedArchiveChanged}
 
 // RefusalError is a refusal with its code. Its message names the fix and
 // never holds key bytes: the operator copies it into the AerolCluster's
@@ -155,7 +186,7 @@ var sha256Hex = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 //     database, this node's, this cell's, not newer than this binary, its
 //     database and Raft log in places a restore writes (places), and its
 //     node-tls/ the given Secret's, 3. an empty target there (or this
-//     command's own unfinished run), and the folder this environment's
+//     command's own unfinished run, of this archive), and the folder this environment's
 //     SB_RAFT_WAL_DIR names, if any, empty too (walMove.check). None of
 //     these writes.
 //  4. BootstrapMarker, 5. the restore, 5b. the log moved into
@@ -168,7 +199,8 @@ var sha256Hex = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 // pod are /var/lib/sandboxd/db and /var/lib/sandboxd/db/raft.
 //
 // A run stopped after step 4 runs again from the top with the same inputs:
-// the restore moves its own partial files aside, as any restore does.
+// the restore moves its own partial files aside, as any restore does. With
+// another archive it is refused (RefusedArchiveChanged).
 func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResult, error) {
 	o.defaults()
 	var res BootstrapResult
@@ -211,11 +243,23 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 	state := filepath.Join(root, filepath.FromSlash(path.Dir(a.db)))
 	raftDir := filepath.Join(root, filepath.FromSlash(a.raft))
 	marker := filepath.Join(state, BootstrapMarker)
-	rerun := exists(marker)
-	if !rerun {
-		if used := targetInUse(root, a); used != "" {
-			return res, refuse(RefusedTargetNotEmpty, "%s exists: a bootstrap restores only onto an empty disk; use a new disk, or `sandboxd restore` to restore a node in place", used)
+	var before unfinished
+	if exists(marker) {
+		// Another archive over the stopped run's partial files would work
+		// (the restore sets them aside), but nothing would tell the operator
+		// that two backups met on this disk. A marker that names no archive
+		// proves nothing, so it is refused too: no release wrote one.
+		if before, err = readMarker(marker); err != nil {
+			return res, fmt.Errorf("read the marker of the run that did not finish: %w", err)
 		}
+		switch {
+		case before.sha == "":
+			return res, refuse(RefusedArchiveChanged, "%s names no archive, so the bootstrap that did not finish on this disk may have restored another one; this one's SHA-256 is %s: clear the half-done bootstrap first (runbook: Start over with another backup)", marker, sum)
+		case before.sha != sum:
+			return res, refuse(RefusedArchiveChanged, "the bootstrap that did not finish on this disk restored the archive with SHA-256 %s; this one's is %s: run again with that archive, or clear the half-done bootstrap first (runbook: Start over with another backup)", before.sha, sum)
+		}
+	} else if used := targetInUse(root, a); used != "" {
+		return res, refuse(RefusedTargetNotEmpty, "%s exists: a bootstrap restores only onto an empty disk; use a new disk, or `sandboxd restore` to restore a node in place", used)
 	}
 	// The log's own volume, checked here too. The marker names it, so a
 	// run after a crash knows which files there are its own (moveWAL).
@@ -224,16 +268,20 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 		return res, err
 	}
 	if wal.dir != "" {
-		before := ""
-		if rerun {
-			before = markedWALDir(marker)
-		}
-		if err := wal.check(root, before == wal.dir); err != nil {
+		if err := wal.check(root, before.walDir == wal.dir); err != nil {
 			return res, err
 		}
-		if before != "" && before != wal.dir {
-			fmt.Fprintf(o.Err, "WARNING: the run that did not finish copied the Raft log into %s; SB_RAFT_WAL_DIR is now %s, so that copy is not used: empty %s by hand\n", before, wal.dir, before)
+	}
+	// A copy the stopped run made where this run does not move the log is
+	// never opened (raftlogdir.Resolve opens the recorded folder, or the
+	// Raft folder's own), but it holds the cell's log, so the operator hears
+	// of it whatever the reason: another SB_RAFT_WAL_DIR, or none.
+	if before.walDir != "" && before.walDir != wal.dir {
+		now := "SB_RAFT_WAL_DIR is now " + wal.dir
+		if wal.dir == "" {
+			now = "this run leaves the log in " + filepath.Join(raftDir, raftlogdir.DefaultName)
 		}
+		fmt.Fprintf(o.Err, "WARNING: the run that did not finish copied the Raft log into %s; %s, so that copy is not used: empty %s by hand\n", before.walDir, now, before.walDir)
 	}
 	if err := o.stop("checked"); err != nil {
 		return res, err
@@ -248,7 +296,7 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 		return res, err
 	}
 	_ = unix.Close(dir)
-	mark := o.now().UTC().Format(time.RFC3339) + "\n"
+	mark := o.now().UTC().Format(time.RFC3339) + "\n" + markSHAKey + sum + "\n"
 	if wal.dir != "" {
 		mark += markWALKey + wal.dir + "\n"
 	}

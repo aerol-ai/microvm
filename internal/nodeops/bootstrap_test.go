@@ -2,6 +2,7 @@ package nodeops
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -11,6 +12,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
 	"io/fs"
 	"math/big"
 	"os"
@@ -584,6 +586,133 @@ func TestBootstrapRunsAgainAfterACrash(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A run again is the stopped run only with its archive: another one, or a
+// marker that names none, is refused before any write, with both SHA-256s
+// named. The same archive, its SHA-256 given in capitals, still finishes.
+func TestBootstrapRefusesAnotherArchive(t *testing.T) {
+	b := newCellBackup(t, cellOpts{})
+	other := b.repacked(t)
+	if other.sum == b.sum {
+		t.Fatal("the repacked archive has the first one's SHA-256")
+	}
+	for _, tc := range []struct {
+		name   string
+		b      cellBackup
+		mark   string // the marker's body after the crash; "" keeps it
+		upper  bool   // --sha256 in capitals
+		want   string // "" is success
+		msg    string
+		folder bool // the marker is a folder: no code, a plain error
+	}{
+		{name: "another archive", b: other, want: RefusedArchiveChanged,
+			msg: "restored the archive with SHA-256 " + b.sum + "; this one's is " + other.sum + ": run again with that archive, or clear the half-done bootstrap first"},
+		{name: "a marker that names no archive", b: b, mark: "2026-12-25T10:00:00Z\n", want: RefusedArchiveChanged,
+			msg: BootstrapMarker + " names no archive, so the bootstrap that did not finish on this disk may have restored another one; this one's SHA-256 is " + b.sum},
+		{name: "a marker that names another archive", b: b, mark: "2026-12-25T10:00:00Z\n" + markSHAKey + other.sum + "\n", want: RefusedArchiveChanged,
+			msg: "restored the archive with SHA-256 " + other.sum + "; this one's is " + b.sum},
+		{name: "a marker it cannot read", b: b, folder: true, msg: "read the marker of the run that did not finish"},
+		{name: "the same archive", b: b, upper: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := t.TempDir()
+			o := b.opts(t)
+			o.TargetRoot = dst
+			crash := errors.New("killed")
+			o.stop = func(s string) error {
+				if s == "restored" {
+					return crash
+				}
+				return nil
+			}
+			if _, _, err := bootstrap(t, o); !errors.Is(err, crash) {
+				t.Fatalf("err = %v, want the crash", err)
+			}
+			lib := filepath.Join(dst, "var", "lib", "sandboxd")
+			marker := filepath.Join(lib, BootstrapMarker)
+			if !strings.Contains(read(t, marker), markSHAKey+b.sum+"\n") {
+				t.Fatalf("the marker does not name the archive:\n%s", read(t, marker))
+			}
+			switch {
+			case tc.folder:
+				if err := os.Remove(marker); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(marker, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			case tc.mark != "":
+				write(t, marker, tc.mark)
+			}
+			before := tree(t, dst)
+			o = tc.b.opts(t)
+			o.TargetRoot = dst
+			if tc.upper {
+				o.SHA256 = strings.ToUpper(o.SHA256)
+			}
+			_, out, err := bootstrap(t, o)
+			if tc.want == "" && tc.msg == "" {
+				if err != nil {
+					t.Fatalf("second run: %v\n%s", err, out)
+				}
+				if err := BootstrapInProgress(lib); err != nil {
+					t.Error(err)
+				}
+				return
+			}
+			var refused *RefusalError
+			switch {
+			case tc.want == "" && (err == nil || errors.As(err, &refused) || !strings.Contains(err.Error(), tc.msg)):
+				t.Fatalf("err = %v, want a plain error saying %q\n%s", err, tc.msg, out)
+			case tc.want != "" && (!errors.As(err, &refused) || refused.Code != tc.want || !strings.Contains(refused.Msg, tc.msg)):
+				t.Fatalf("err = %v, want %s saying %q\n%s", err, tc.want, tc.msg, out)
+			}
+			if after := tree(t, dst); strings.Join(after, "\n") != strings.Join(before, "\n") {
+				t.Errorf("the refusal changed the disk:\n%s\nwas:\n%s", strings.Join(after, "\n"), strings.Join(before, "\n"))
+			}
+			if BootstrapInProgress(lib) == nil {
+				t.Error("the marker is gone: sandboxd would start on half a restore")
+			}
+		})
+	}
+}
+
+// repacked is the same backup in another archive, as another day's backup
+// of a server that wrote nothing since looks: other bytes, other SHA-256.
+func (b cellBackup) repacked(t *testing.T) cellBackup {
+	t.Helper()
+	f, err := os.Open(b.archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	zr, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw.Comment = "another day"
+	if _, err := zw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b.archive = filepath.Join(t.TempDir(), "repacked.tar.gz")
+	write(t, b.archive, buf.String())
+	if b.sum, err = fileSHA256(b.archive); err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 // settled is what a node starts from: the files sandboxd reads, without the

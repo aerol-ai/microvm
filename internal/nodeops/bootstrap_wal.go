@@ -36,9 +36,6 @@ type walMove struct {
 // the record cannot take the folder's name while the folder has it.
 const walAside = raftlogdir.DefaultName + ".moving"
 
-// markWALKey starts the marker line that names the log's folder.
-const markWALKey = "wal_dir="
-
 // walTmp is the name a log file is copied under before its rename. A rerun
 // removes these and the archive's own names, nothing else: the folder is
 // the operator's choice, and may hold anything.
@@ -100,21 +97,6 @@ func (x *archiveIndex) walFiles() ([]string, error) {
 	}
 	slices.Sort(files)
 	return files, nil
-}
-
-// markedWALDir is the log folder the marker of an unfinished run names, ""
-// when it names none.
-func markedWALDir(marker string) string {
-	raw, err := readBounded(marker, 4096)
-	if err != nil {
-		return ""
-	}
-	for _, line := range strings.Split(string(raw), "\n") {
-		if v, ok := strings.CutPrefix(line, markWALKey); ok {
-			return v
-		}
-	}
-	return ""
 }
 
 // known reports a name this bootstrap writes in the log's folder.
