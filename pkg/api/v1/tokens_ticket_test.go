@@ -267,6 +267,9 @@ func TestFleetTicketTokenRevokeReadsAfterABarrier(t *testing.T) {
 			if rr.Code != tc.want || !strings.Contains(rr.Body.String(), tc.body) || feed.writes != tc.writes {
 				t.Fatalf("%d %s, %d writes", rr.Code, rr.Body.String(), feed.writes)
 			}
+			if tc.want == http.StatusServiceUnavailable && rr.Header().Get("Retry-After") != "5" {
+				t.Fatalf("Retry-After %q, want 5", rr.Header().Get("Retry-After"))
+			}
 			if !tc.noBarrier && stub.barriers != 1 {
 				t.Fatalf("%d barrier reads, want 1", stub.barriers)
 			}
