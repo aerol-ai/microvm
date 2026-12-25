@@ -136,10 +136,11 @@ type Forwarder struct {
 	log        *slog.Logger
 	owedLogged time.Time // the last failed-retry line
 	now        func() time.Time
+	after      func(time.Duration) <-chan time.Time // RetryOwedFlushes's clock
 }
 
 func New(b Backend, flush ConntrackFlusher) *Forwarder {
-	return &Forwarder{b: b, flush: flush, rules: map[int]Target{}, owed: map[int]bool{}, now: time.Now}
+	return &Forwarder{b: b, flush: flush, rules: map[int]Target{}, owed: map[int]bool{}, now: time.Now, after: time.After}
 }
 
 func comment(hp int) []string {

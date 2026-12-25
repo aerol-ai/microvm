@@ -173,7 +173,7 @@ func TestIngressRoutingMarkerWriteFailureIsLoggedNotFatal(t *testing.T) {
 }
 
 func TestNewHostPortForwarderIsNeverATypedNil(t *testing.T) {
-	fwd := newHostPortForwarder(config.Config{DBPath: filepath.Join(t.TempDir(), "state.db")}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	fwd := newHostPortForwarder(t.Context(), config.Config{DBPath: filepath.Join(t.TempDir(), "state.db")}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	// On a host without iptables (macOS CI, containers) it's a true nil
 	// interface; with iptables it's a forwarder. Never a typed nil.
 	if fwd != nil {
