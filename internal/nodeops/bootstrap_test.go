@@ -533,6 +533,47 @@ func TestBootstrapRefusals(t *testing.T) {
 	}
 }
 
+// A running sandboxd on this machine stops a bootstrap before the copy,
+// onto its own root or onto another disk: the last step (peers.json, by
+// RecoverQuorum) needs it stopped, and a run that began would stop there
+// half done. With it stopped, the same run finishes.
+func TestBootstrapUnderARunningSandboxd(t *testing.T) {
+	b := newCellBackup(t, cellOpts{})
+	for _, tc := range []struct {
+		name string
+		live bool // the target is this machine's root
+	}{
+		{name: "onto this machine's root", live: true},
+		{name: "onto another disk", live: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := b.opts(t)
+			h := &fakeHost{active: true}
+			o.TargetRoot, o.liveRoot, o.Host = t.TempDir(), t.TempDir(), h
+			if tc.live {
+				o.liveRoot = o.TargetRoot
+			}
+			// A copy before the check would refuse NoSpace instead.
+			o.freeSpace = func(string) (uint64, error) { return 0, nil }
+			_, out, err := bootstrap(t, o)
+			var refused *RefusalError
+			if err == nil || errors.As(err, &refused) || !strings.Contains(err.Error(), "sandboxd is running on this machine; stop it first (sudo systemctl stop sandboxd)") {
+				t.Fatalf("err = %v, want the running sandboxd\n%s", err, out)
+			}
+			if got := tree(t, o.TargetRoot); len(got) != 1 {
+				t.Fatalf("wrote %v under a running sandboxd", got)
+			}
+			h.active, o.freeSpace = false, nil
+			if _, out, err := bootstrap(t, o); err != nil {
+				t.Fatalf("with sandboxd stopped: %v\n%s", err, out)
+			}
+			if err := BootstrapInProgress(filepath.Join(o.TargetRoot, "var", "lib", "sandboxd")); err != nil {
+				t.Fatalf("the bootstrap did not finish: %v", err)
+			}
+		})
+	}
+}
+
 // --advertise stays optional off the operator's pods (#2202): on a machine,
 // and in a pod made by hand, where KUBERNETES_SERVICE_HOST is set but the
 // restored env files are what sandboxd reads.

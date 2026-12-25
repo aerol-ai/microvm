@@ -208,13 +208,15 @@ var sha256Hex = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 // makes it the only voter: `sandboxd restore` and `sandboxd recover-quorum`
 // in one step, for a cell that starts again from its backup. In order:
 //
-//  1. the archive's SHA-256, 2. the archive: readable, a server's with its
+//  0. no sandboxd running on this machine (step 8 needs it stopped too),
+//  1. the archive copied once onto the target disk (copyArchive), and
+//     the copy's SHA-256, 2. the copy: readable, a server's with its
 //     database, this node's, this cell's, not newer than this binary, its
 //     database and Raft log in places a restore writes (places), and its
 //     node-tls/ the given Secret's, 3. an empty target there (or this
 //     command's own unfinished run, of this archive), and the folder this environment's
 //     SB_RAFT_WAL_DIR names, if any, empty too (walMove.check). None of
-//     these writes.
+//     these writes but the copy, which goes when the run ends.
 //  4. BootstrapMarker, 5. the restore, 5b. the log moved into
 //     SB_RAFT_WAL_DIR (moveWAL), 6. the address lines, 7. a wrapped key
 //     opened through the key store, 8. peers.json with this node alone,
@@ -250,6 +252,16 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 		return res, err
 	}
 	lib := filepath.Join(root, filepath.FromSlash(archiveLib))
+
+	// 0. Step 8 (RecoverQuorum) refuses while sandboxd runs on this
+	// machine, whatever the target, so a run now would write everything
+	// and then stop half done. It is refused here, before the copy, which
+	// could also take a running node's disk to its last free byte. A plain
+	// error, as the plain restore's (Restore): the operator's restore pod
+	// never runs the daemon, so no code is needed for it.
+	if o.Host != nil && o.Host.UnitActive(ctx, sandboxdUnit) {
+		return res, fmt.Errorf("sandboxd is running on this machine; stop it first (%s): a bootstrap writes the Raft configuration that sandboxd reads when it starts", stopHint(o.Host))
+	}
 
 	// 1-3: read only, but for the archive's one copy, which goes when the
 	// run ends, whatever the end (copyArchive). Everything below reads the
