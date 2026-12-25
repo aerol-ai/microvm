@@ -131,6 +131,13 @@ Set `SB_RAFT_WAL_DIR` to the log's folder if they refuse yours.
    afterwards and wait for `/health` (skip it with wrapped custody until
    `sandboxd key verify` passes).
 
+   It reads the archive once, into a private copy in `/var/lib/sandboxd`,
+   and checks and restores only that copy. The copy goes when the restore
+   ends. **The disk needs room for one copy of the archive**, besides what
+   the restore writes; with less, the restore stops before it writes
+   anything, and the error says how many bytes are free and how many it
+   needs.
+
    The database and the Raft log go where the restored env files tell
    sandboxd to open them. The database goes to `SB_DB_PATH`. The Raft log
    goes to `SB_RAFT_DATA_DIR`, or, when that is not set, to the `raft`
@@ -293,10 +300,17 @@ sudo sandboxd restore --bootstrap \
   --advertise <server 0's new address>
 ```
 
+It reads the archive once, into a private copy in `/var/lib/sandboxd` on
+the new disk, and checks and restores only that copy, so the SHA-256 it
+checks is the SHA-256 of what it restores. The copy goes when the run ends.
+**The disk needs room for one copy of the archive**, besides what the
+restore writes.
+
 It checks the archive first, and writes nothing until every check passes:
 
 | Refusal | Cause |
 |---|---|
+| `NoSpace` | The disk has no room for the copy of the archive. The message says how many bytes are free and how many the copy needs. Free space there, or use a bigger disk. |
 | `ChecksumMismatch` | The file's SHA-256 is not `--sha256`: a damaged or wrong file. |
 | `TargetNotEmpty` | The disk already holds a `cluster.env`, a database or Raft files, at the default places or where the backup's node keeps them. |
 | `ArchiveChanged` | A bootstrap that did not finish on this disk used another archive, or its marker names none. The message names both SHA-256 values: the first run's, then this one's. Run again with the first run's archive, or clear the half-done bootstrap first ([Start over with another backup](#start-over-with-another-backup)). |
@@ -379,21 +393,48 @@ Then the operator:
 2. Runs `sandboxd restore --bootstrap` in the pod `<cell>-restore-<id>`,
    with the flags above. The pod mounts the claims as server 0's pod does
    and sets `SB_RAFT_WAL_DIR` the same way, so the log lands on its own
-   volume.
+   volume. The restore copies the backup file once onto server 0's data
+   claim and reads only that copy, so **the data claim
+   (`spec.servers.storage.size`) needs room for one copy of the backup
+   file**, besides what the restore writes. With less, the restore is
+   refused with `NoSpace`.
 3. With an external CA, writes `<cell>-server-0-cert` from
    `nodeCertSecret`. cert-manager then signs that key again for server 0's
-   Certificate.
+   Certificate. Once `<cell>-server-0-cert` exists (phase `SecretWritten`
+   or later), the operator does not read `nodeCertSecret` again. Delete
+   it then: it holds server 0's private key.
 4. Starts server 0. It leads alone with the backup's records: condition
-   `Bootstrapped`, reason `Restored`.
+   `Bootstrapped`, reason `Restored`. The `Restored` event names the
+   backup file and its SHA-256.
 5. Deletes the records of the backup's other servers, then makes the
    other servers, with new disks. A record of an old server that still
    answers is not deleted: the old cell still runs. Stop it first.
+
+Until the restore is `Done`, each server's pod is made only on a
+certificate whose CA is the backup's: the first certificate in the
+`ca.crt` of the server's signed Secret must hash to `clusterID`. The
+issuer may sign server 0's certificate again before its first start (a
+backup certificate that expired or is near renewal, or new DNS names). An
+issuer that signs with another CA would start the cell under another
+cluster ID, and the backup's records would no longer match it. Then the
+operator holds the pod and fails the restore with `ClusterIDMismatch` and
+the event `RestoreClusterIDMismatch`. Point the issuer at the backup's CA,
+delete the AerolCluster and server 0's claims, then make the AerolCluster
+again.
+
+A restore changes who leads the cell, so keep a record of who ran it. The
+AerolCluster's events name each step, but Kubernetes keeps events for an
+hour by default. Ship them to your log store, and keep the Kubernetes API
+audit log, which says who made the AerolCluster and the `nodeCertSecret`.
 
 Follow it in `status.restore` (phase `Restoring`, `SecretWritten`,
 `Restored`, `Growing`, then `Done`), in the condition `Restore`, and in
 the AerolCluster's events. A refusal sets the phase to `Failed`. The
 condition's reason is the refusal code above, or the operator's own:
 `ClaimExists`, `NodeCertExists`, `NodeCertInvalid`, `RestorePodNotOurs`.
+`NodeCertExists` also shows, without failing the restore, when a
+`<cell>-server-0-cert` the operator did not write holds another key than
+`nodeCertSecret`: delete that Secret, and the operator writes its own.
 A code this operator does not know shows as `UnknownRefusal`, with the
 code in the message. The message says what to do. Nothing was written.
 Fix the input, delete the AerolCluster and server 0's claims, then make

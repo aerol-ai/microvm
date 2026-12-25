@@ -44,7 +44,7 @@ func TestCodesReadBack(t *testing.T) {
 			t.Errorf("%s reads back as %q (%v)", c, got, ok)
 		}
 	}
-	if len(Codes) != 14 {
+	if len(Codes) != 15 {
 		t.Errorf("%d codes; a new one needs the operator's text and a runbook row (then change this count)", len(Codes))
 	}
 }

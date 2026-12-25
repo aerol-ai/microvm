@@ -14,12 +14,14 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/aerol-ai/microvm/pkg/restorewire"
 
@@ -96,6 +98,7 @@ var restoreRefusals = map[string]restoreHelp{
 	restorewire.WALDirUnusable:  {"server 0's Raft log volume is not where the restore pod looks for it", runbookLogVolume},
 	restorewire.WALDirNotEmpty:  {"server 0's Raft log volume holds files this restore did not write. Delete the AerolCluster and server 0's claims, then make it again", runbookLogVolume},
 	restorewire.ArchiveChanged:  {"a restore that did not finish on server 0's disk used another backup. Use that backup, or clear the half-done restore", runbookStartOver},
+	restorewire.NoSpace:         {"server 0's data disk has no room for the restore's one copy of the backup file. Delete the AerolCluster and server 0's claims, then make it again with a larger servers.storage.size", runbookBootstrap},
 }
 
 // maxRefusalWhy caps what the operator copies from the restore pod's
@@ -267,7 +270,8 @@ func (r *ClusterReconciler) restoredBootstrap(c *v1.AerolCluster) (reason, msg s
 		return "FirstServerUp", server0 + " started the cluster"
 	}
 	st.Phase = v1.RestorePhaseRestored
-	msg = fmt.Sprintf("%s leads with the records of backup %s (restore %s)", server0, c.Spec.Servers.RestoreFrom.File, st.ID)
+	rf := c.Spec.Servers.RestoreFrom
+	msg = fmt.Sprintf("%s leads with the records of backup %s, sha256 %s (restore %s)", server0, rf.File, strings.ToLower(rf.SHA256), st.ID)
 	r.setCondition(c, CondRestore, metav1.ConditionUnknown, ReasonRestoring, msg+"; the other servers come next")
 	return eventRestored, msg
 }
@@ -352,19 +356,71 @@ func (r *ClusterReconciler) restoreOldServers(ctx context.Context, c *v1.AerolCl
 // again. A cluster ID that is not this cell's has an event of its own: it
 // is the one refusal that may mean another customer's backup.
 func (r *ClusterReconciler) failRestore(c *v1.AerolCluster, reason, msg string) {
-	now := metav1.NewTime(r.now())
+	restoreFailed(c, r.now(), reason, msg)
+	event := eventRestoreRefused
+	if reason == restorewire.ClusterID {
+		event = eventRestoreClusterID
+	}
+	r.event(c, corev1.EventTypeWarning, event, reason+": "+msg)
+}
+
+// restoreFailed writes the end of a failed restore into c's status. The
+// node controller fails a restore too (restoreCAHolds), so the status
+// write and the event are the caller's.
+func restoreFailed(c *v1.AerolCluster, at time.Time, reason, msg string) {
+	now := metav1.NewTime(at)
 	st := c.Status.Restore
 	if st == nil {
 		st = &v1.RestoreStatus{ID: c.Spec.Servers.RestoreFrom.ID}
 		c.Status.Restore = st
 	}
 	st.Phase, st.Reason, st.Message, st.FinishedAt = v1.RestorePhaseFailed, reason, msg, &now
-	r.setCondition(c, CondRestore, metav1.ConditionFalse, reason, msg)
-	event := eventRestoreRefused
-	if reason == restorewire.ClusterID {
-		event = eventRestoreClusterID
+	meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
+		Type: CondRestore, Status: metav1.ConditionFalse, Reason: reason, Message: msg, ObservedGeneration: c.Generation,
+	})
+}
+
+// restoreCAHolds is the node controller's check of a server's signed
+// certificate Secret s while a restore runs: the first CA in its ca.crt
+// must be the backup's (restoreFrom.clusterID). The issuer writes that
+// ca.crt, and the server trusts it as the cell's root. An issuer that
+// signs with another CA (one swapped, or re-signing server 0's
+// certificate before its first start) would start the restored cell
+// under another cluster ID, and the backup's records bound to the old
+// one would stop checking. So the pod is held, and the restore fails
+// once, with ClusterIDMismatch and its event. It says why the pod waits,
+// "" when it may be made.
+//
+// The check holds until the restore is Done, Failed included: a failed
+// restore makes no new server, and its servers' pods are not made on the
+// wrong CA either. The status write is a patch on the resourceVersion
+// read, so a write of the cluster controller's in between is never lost:
+// the patch fails, and the next pass reads again.
+func (r *NodeReconciler) restoreCAHolds(ctx context.Context, c *v1.AerolCluster, n *v1.AerolNode, s *corev1.Secret) (string, error) {
+	rf, st := c.Spec.Servers.RestoreFrom, c.Status.Restore
+	if rf == nil || n.Spec.Role != v1.RoleServer || (st != nil && st.Phase == v1.RestorePhaseDone) {
+		return "", nil
 	}
-	r.event(c, corev1.EventTypeWarning, event, reason+": "+msg)
+	got := "none"
+	if roots := certsOf(s.Data["ca.crt"]); len(roots) > 0 {
+		got = caHash(roots[0])
+	}
+	if got == rf.ClusterID {
+		return "", nil
+	}
+	msg := fmt.Sprintf("the issuer signed %s's certificate (Secret %s) with a CA of cluster %s, not the backup's restoreFrom.clusterID %s: %s would start the restored cell under another cluster ID. Point the issuer at the backup's CA. %s",
+		n.Name, s.Name, got, rf.ClusterID, n.Name, runbook(runbookBootstrap))
+	if st == nil || st.Phase != v1.RestorePhaseFailed {
+		patch := client.MergeFromWithOptions(c.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		restoreFailed(c, r.now(), restorewire.ClusterID, msg)
+		if err := r.Status().Patch(ctx, c, patch); err != nil {
+			return "", err
+		}
+		if r.Recorder != nil {
+			r.Recorder.Event(c, corev1.EventTypeWarning, eventRestoreClusterID, restorewire.ClusterID+": "+msg)
+		}
+	}
+	return "held by the restore: " + msg, nil
 }
 
 // checkRestoreInputs is the operator's own check of what the restore
@@ -470,9 +526,26 @@ func isNodeCert(cert *x509.Certificate, node string) bool {
 
 // keyMatches says whether the PEM private key is cert's.
 func keyMatches(raw []byte, cert *x509.Certificate) bool {
+	pub, ok := publicKeyOf(raw)
+	return ok && pub.Equal(cert.PublicKey)
+}
+
+// sameKey says whether two PEM private keys are one key, whatever the
+// encoding of each (SEC 1, PKCS #1 or PKCS #8).
+func sameKey(a, b []byte) bool {
+	pa, ok := publicKeyOf(a)
+	if !ok {
+		return false
+	}
+	pb, ok := publicKeyOf(b)
+	return ok && pa.Equal(pb)
+}
+
+// publicKeyOf is the public half of a PEM private key.
+func publicKeyOf(raw []byte) (interface{ Equal(crypto.PublicKey) bool }, bool) {
 	b, _ := pem.Decode(raw)
 	if b == nil {
-		return false
+		return nil, false
 	}
 	var key any
 	var err error
@@ -485,12 +558,12 @@ func keyMatches(raw []byte, cert *x509.Certificate) bool {
 		key, err = x509.ParsePKCS8PrivateKey(b.Bytes)
 	}
 	if err != nil {
-		return false
+		return nil, false
 	}
 	signer, ok := key.(crypto.Signer)
 	if !ok {
-		return false
+		return nil, false
 	}
 	pub, ok := signer.Public().(interface{ Equal(crypto.PublicKey) bool })
-	return ok && pub.Equal(cert.PublicKey)
+	return pub, ok
 }

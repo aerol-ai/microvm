@@ -51,11 +51,14 @@ const (
 	// ArchiveChanged: a run that did not finish on this disk restored
 	// another archive, or its marker names none.
 	ArchiveChanged = "ArchiveChanged"
+	// NoSpace: the target disk has no room for the one copy of the archive
+	// the command reads.
+	NoSpace = "NoSpace"
 )
 
 // Codes are every code above.
 var Codes = []string{Checksum, TargetNotEmpty, BadArchive, NoClusterID, ClusterID, NodeID, NotAServer,
-	BackupTooNew, NoNodeTLS, NodeTLSMismatch, Layout, WALDirUnusable, WALDirNotEmpty, ArchiveChanged}
+	BackupTooNew, NoNodeTLS, NodeTLSMismatch, Layout, WALDirUnusable, WALDirNotEmpty, ArchiveChanged, NoSpace}
 
 const linePrefix = "sandboxd restore: refused ("
 

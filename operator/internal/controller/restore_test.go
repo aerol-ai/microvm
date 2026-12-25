@@ -79,6 +79,7 @@ func TestRestoreRefusal(t *testing.T) {
 		{name: "WALDirUnusable", exit: 3, out: line(restorewire.WALDirUnusable), reason: "WALDirUnusable", has: []string{"Raft log volume", logVolume}},
 		{name: "WALDirNotEmpty", exit: 3, out: line(restorewire.WALDirNotEmpty), reason: "WALDirNotEmpty", has: []string{"files this restore did not write", logVolume}},
 		{name: "ArchiveChanged", exit: 3, out: line(restorewire.ArchiveChanged), reason: "ArchiveChanged", has: []string{"used another backup", startOver}},
+		{name: "NoSpace", exit: 3, out: line(restorewire.NoSpace), reason: "NoSpace", has: []string{"servers.storage.size", bootstrap}},
 		// A newer sandboxd: still a refusal, its code shown as it came.
 		{name: "a code this operator does not know", exit: 3, out: line("DiskOnFire"), reason: ReasonUnknownRefusal,
 			has: []string{"code DiskOnFire", "does not know", "the why from sandboxd", bootstrap}},
@@ -254,10 +255,16 @@ func newCertKit(t *testing.T) *certKit {
 	return &certKit{t: t, ca: ca, caKey: key, caPEM: caPEM, hash: hash, server: ServerName("prod", 0)}
 }
 
-// leaf is a node certificate for node, signed by k's CA, and its key.
+// leaf is a node certificate for node, signed by signer, and its key.
 func (k *certKit) leaf(node string, signer *x509.Certificate, signerKey *ecdsa.PrivateKey) (certPEM, keyPEM []byte) {
 	k.t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	return k.leafOn(elliptic.P256(), node, signer, signerKey)
+}
+
+// leafOn is leaf on a key of curve.
+func (k *certKit) leafOn(curve elliptic.Curve, node string, signer *x509.Certificate, signerKey *ecdsa.PrivateKey) (certPEM, keyPEM []byte) {
+	k.t.Helper()
+	key, err := ecdsa.GenerateKey(curve, rand.Reader)
 	if err != nil {
 		k.t.Fatal(err)
 	}
@@ -348,6 +355,7 @@ func TestRestoreChecksTheNodeCert(t *testing.T) {
 	mid, midKey, midPEM := k.intermediate()
 	viaMid, viaMidKey := k.leaf(k.server, mid, midKey)
 	rsaCert, rsaKey := k.rsaLeaf(k.server)
+	p384Cert, p384Key := k.leafOn(elliptic.P384(), k.server, k.ca, k.caKey)
 	good := map[string][]byte{"ca.crt": k.caPEM, "tls.crt": certPEM, "tls.key": keyPEM}
 	with := func(key string, v []byte) map[string][]byte {
 		d := map[string][]byte{}
@@ -368,6 +376,7 @@ func TestRestoreChecksTheNodeCert(t *testing.T) {
 		phase  string
 		reason string
 		event  string
+		msg    string // a part of the condition's message, when set
 	}{
 		{name: "good", secret: k.secret(good), phase: v1.RestorePhaseRestoring, reason: ReasonRestoring, event: "Normal RestoreStarted"},
 		{name: "a CA bundle after the CA", secret: k.secret(with("ca.crt", append(append([]byte{}, k.caPEM...), other.caPEM...))), phase: v1.RestorePhaseRestoring, reason: ReasonRestoring},
@@ -381,6 +390,11 @@ func TestRestoreChecksTheNodeCert(t *testing.T) {
 		{name: "signed by the bundle's second CA", secret: k.secret(map[string][]byte{"ca.crt": append(append([]byte{}, k.caPEM...), other.caPEM...), "tls.crt": otherCert, "tls.key": otherKey}),
 			phase: v1.RestorePhaseFailed, reason: ReasonNodeCertInvalid},
 		{name: "an RSA key", secret: k.secret(with2(good, "tls.crt", rsaCert, "tls.key", rsaKey)), phase: v1.RestorePhaseFailed, reason: ReasonNodeCertInvalid},
+		// Valid in every other way: only the curve is wrong.
+		{name: "a P-384 key", secret: k.secret(with2(good, "tls.crt", p384Cert, "tls.key", p384Key)), phase: v1.RestorePhaseFailed, reason: ReasonNodeCertInvalid, msg: "not ECDSA P-256"},
+		// Another node's certificate on its own key, signed by the cell's
+		// CA: only the node is wrong.
+		{name: "another node's certificate and key", secret: k.secret(with2(good, "tls.crt", gwCert, "tls.key", gwKey)), phase: v1.RestorePhaseFailed, reason: ReasonNodeCertInvalid, msg: "is not prod-server-0's"},
 		{name: "not there yet", reason: ReasonWaitingForInput},
 		{name: "another cell's CA", secret: k.secret(good), id: other.hash, phase: v1.RestorePhaseFailed, reason: restorewire.ClusterID, event: "Warning RestoreClusterIDMismatch ClusterIDMismatch: "},
 		{name: "no ca.crt", secret: k.secret(with("ca.crt", nil)), phase: v1.RestorePhaseFailed, reason: ReasonNodeCertInvalid, event: "Warning RestoreRefused NodeCertInvalid: "},
@@ -407,8 +421,8 @@ func TestRestoreChecksTheNodeCert(t *testing.T) {
 			r, _, cl := clusterRig(t, c, objs...)
 			c = reconcileCluster(t, r)
 			cond := meta.FindStatusCondition(c.Status.Conditions, CondRestore)
-			if cond == nil || cond.Reason != tc.reason {
-				t.Fatalf("condition = %+v, want reason %s", cond, tc.reason)
+			if cond == nil || cond.Reason != tc.reason || !strings.Contains(cond.Message, tc.msg) {
+				t.Fatalf("condition = %+v, want reason %s saying %q", cond, tc.reason, tc.msg)
 			}
 			if tc.phase == "" {
 				if c.Status.Restore != nil || cond.Status != metav1.ConditionUnknown {

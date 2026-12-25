@@ -301,6 +301,66 @@ func certManagerAnnotations(c *v1.AerolCluster, certificate string) map[string]s
 	}
 }
 
+// writeServer0Cert puts server 0's certificate Secret in place from
+// restoreFrom.nodeCertSecret, and says whether it is there.
+//
+// A Secret this restore wrote (owned by this AerolCluster) is the one:
+// the source is not read again, so a person may delete it once this one
+// is written (the runbook says when), and the pass that finds it after a
+// lost status write goes on. A Secret someone else wrote is compared with
+// the source by its public key, never by its bytes: the same key in
+// another PEM encoding is the same key. Another key here would lock
+// server 0 out, so that is said and waited on: deleting a key is a
+// person's call.
+func (r *ClusterReconciler) writeServer0Cert(ctx context.Context, c *v1.AerolCluster) (bool, error) {
+	rf, server0 := c.Spec.Servers.RestoreFrom, ServerName(c.Name, 0)
+	name := types.NamespacedName{Namespace: c.Namespace, Name: NodeCert(server0)}
+	var have corev1.Secret
+	err := r.apiReader().Get(ctx, name, &have)
+	switch {
+	case err == nil && ownedBy(&have, c):
+		return true, nil
+	case err != nil && !apierrors.IsNotFound(err):
+		return false, err
+	}
+	exists := err == nil
+	var src corev1.Secret
+	if err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: rf.NodeCertSecret}, &src); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.setCondition(c, CondRestore, metav1.ConditionUnknown, ReasonWaitingForInput, "Secret "+rf.NodeCertSecret+" (servers.restoreFrom.nodeCertSecret) is gone; server 0 needs it once more, to write its certificate Secret")
+			return false, nil
+		}
+		return false, err
+	}
+	if exists {
+		if !sameKey(have.Data["tls.key"], src.Data["tls.key"]) {
+			r.setCondition(c, CondRestore, metav1.ConditionFalse, ReasonNodeCertExists, fmt.Sprintf("Secret %s, which this restore did not write, holds another key than %s: delete it, and server 0 starts with the backup's", name.Name, rf.NodeCertSecret))
+			return false, nil
+		}
+		return true, nil
+	}
+	dst := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: name.Name, Namespace: c.Namespace,
+			// As nodeCertificate's secretTemplate has them: the operator
+			// deletes only a Secret with them (removeNodeCert).
+			Labels:      map[string]string{LabelName: "aerolvm", LabelCluster: c.Name, LabelNode: server0, LabelManagedBy: "aerolvm-operator"},
+			Annotations: certManagerAnnotations(c, name.Name)},
+		Type: corev1.SecretTypeTLS,
+		Data: map[string][]byte{"ca.crt": src.Data["ca.crt"], "tls.crt": src.Data["tls.crt"], "tls.key": src.Data["tls.key"]},
+	}
+	// Not the controller: ensureNodeCert adds server 0's Certificate as an
+	// owner. With this one, a cell deleted before that leaves no key
+	// behind, and the next pass knows the Secret is this restore's.
+	if err := controllerutil.SetOwnerReference(c, dst, r.Scheme); err != nil {
+		return false, err
+	}
+	// Made between the read and here: the next pass judges it.
+	if err := r.Create(ctx, dst); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // restoreEnd is the restore container's exit status and the end of its
 // output.
 func restoreEnd(pod *corev1.Pod) (int32, string) {
@@ -340,46 +400,8 @@ func lastLine(s string) string {
 // Secrets do.
 func (r *ClusterReconciler) finishRestorePod(ctx context.Context, c *v1.AerolCluster) (bool, error) {
 	rf := c.Spec.Servers.RestoreFrom
-	server0 := ServerName(c.Name, 0)
 	if externalCA(c) {
-		var src corev1.Secret
-		if err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: rf.NodeCertSecret}, &src); err != nil {
-			if apierrors.IsNotFound(err) {
-				r.setCondition(c, CondRestore, metav1.ConditionUnknown, ReasonWaitingForInput, "Secret "+rf.NodeCertSecret+" (servers.restoreFrom.nodeCertSecret) is gone; server 0 needs it once more, to write its certificate Secret")
-				return false, nil
-			}
-			return false, err
-		}
-		dst := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: NodeCert(server0), Namespace: c.Namespace,
-				// As nodeCertificate's secretTemplate has them: the
-				// operator deletes only a Secret with them (removeNodeCert).
-				Labels:      map[string]string{LabelName: "aerolvm", LabelCluster: c.Name, LabelNode: server0, LabelManagedBy: "aerolvm-operator"},
-				Annotations: certManagerAnnotations(c, NodeCert(server0))},
-			Type: corev1.SecretTypeTLS,
-			Data: map[string][]byte{"ca.crt": src.Data["ca.crt"], "tls.crt": src.Data["tls.crt"], "tls.key": src.Data["tls.key"]},
-		}
-		// Not the controller: ensureNodeCert adds server 0's Certificate
-		// as an owner. With this one, a cell deleted before that leaves
-		// no key behind.
-		if err := controllerutil.SetOwnerReference(c, dst, r.Scheme); err != nil {
-			return false, err
-		}
-		err := r.Create(ctx, dst)
-		switch {
-		case apierrors.IsAlreadyExists(err):
-			var have corev1.Secret
-			if err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: dst.Name}, &have); err != nil {
-				return false, err
-			}
-			if !bytes.Equal(have.Data["tls.key"], src.Data["tls.key"]) {
-				// Restoring made the disk; another key here would lock
-				// server 0 out. Say so and wait: deleting a key is a
-				// person's call.
-				r.setCondition(c, CondRestore, metav1.ConditionFalse, ReasonNodeCertExists, fmt.Sprintf("Secret %s holds another key than %s: delete it, and server 0 starts with the backup's", dst.Name, rf.NodeCertSecret))
-				return false, nil
-			}
-		case err != nil:
+		if ok, err := r.writeServer0Cert(ctx, c); !ok || err != nil {
 			return false, err
 		}
 	}

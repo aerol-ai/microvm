@@ -7,8 +7,10 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -182,6 +184,15 @@ func (b cellBackup) secretDir(t *testing.T) string {
 func (b cellBackup) opts(t *testing.T) BootstrapOptions {
 	return BootstrapOptions{Input: b.archive, SHA256: b.sum, ClusterID: b.clusterID, NodeID: "cell-a-server-0",
 		Advertise: "cell-a-server-0.cell-a.new.svc", NodeTLS: b.secretDir(t), Version: "v0.8.1"}
+}
+
+func fileSHA256(p string) (string, error) {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return "", err
+	}
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:]), nil
 }
 
 func bootstrap(t *testing.T, o BootstrapOptions) (BootstrapResult, string, error) {

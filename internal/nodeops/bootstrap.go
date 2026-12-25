@@ -3,8 +3,6 @@ package nodeops
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -90,6 +88,9 @@ const (
 	// another archive, or its marker names none. The fix is that archive, or
 	// a new disk.
 	RefusedArchiveChanged = restorewire.ArchiveChanged
+	// RefusedNoSpace: the target disk has no room for the one copy of the
+	// archive the bootstrap reads (copyArchive). The fix is room.
+	RefusedNoSpace = restorewire.NoSpace
 )
 
 // refusalCodes are every code above, which the runbook lists with its fix
@@ -154,6 +155,9 @@ type BootstrapOptions struct {
 	// in order: a test checks that nothing is relied on before it is on the
 	// disk.
 	note func(op, path string)
+	// freeSpace is the bytes free for this user in the file system of dir
+	// (statfs); tests replace it.
+	freeSpace func(dir string) (uint64, error)
 }
 
 // BootstrapResult says what a bootstrap wrote.
@@ -221,15 +225,27 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 	}
 	lib := filepath.Join(root, filepath.FromSlash(archiveLib))
 
-	// 1-3: read only.
-	sum, err := fileSHA256(o.Input)
+	// 1-3: read only, but for the archive's one copy, which goes when the
+	// run ends, whatever the end (copyArchive). Everything below reads the
+	// copy, never o.Input again: the SHA-256 checked is the SHA-256 of the
+	// bytes scanned and restored.
+	in, err := copyArchive(o.Input, lib, o.freeSpace)
+	var full *errNoSpace
+	if errors.As(err, &full) {
+		return res, refuse(RefusedNoSpace, "%v", full)
+	}
 	if err != nil {
 		return res, fmt.Errorf("backup archive: %w", err)
 	}
+	defer in.close()
+	sum := in.sum
 	if !strings.EqualFold(sum, o.SHA256) {
 		return res, refuse(RefusedChecksum, "the archive's SHA-256 is %s, not %s: a damaged or wrong file; fetch the backup again", sum, strings.ToLower(o.SHA256))
 	}
-	idx, err := scanArchive(o.Input)
+	if err := o.stop("copied"); err != nil {
+		return res, err
+	}
+	idx, err := scanArchive(in.reader())
 	if err != nil {
 		return res, refuse(RefusedBadArchive, "%s is not a usable backup: %v", filepath.Base(o.Input), err)
 	}
@@ -308,7 +324,7 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 
 	// 5. The Raft configuration the restore reports on is the backup's,
 	// which peers.json replaces below, so its report would mislead.
-	if _, err := Restore(ctx, RestoreOptions{Input: o.Input, TargetRoot: root, Force: true, Host: o.Host,
+	if _, err := Restore(ctx, RestoreOptions{Input: o.Input, archive: in, TargetRoot: root, Force: true, Host: o.Host,
 		Out: o.Out, Err: o.Err, now: o.now, liveRoot: o.liveRoot, getenv: o.getenv, noGenerationReport: true,
 		walMoved: wal.dir != ""}); err != nil {
 		return res, err
@@ -414,6 +430,9 @@ func (o *BootstrapOptions) defaults() {
 	}
 	if o.note == nil {
 		o.note = func(string, string) {}
+	}
+	if o.freeSpace == nil {
+		o.freeSpace = freeBytes
 	}
 }
 
@@ -523,19 +542,6 @@ func targetInUse(root string, a archived) string {
 		}
 	}
 	return ""
-}
-
-func fileSHA256(p string) (string, error) {
-	f, err := os.Open(p)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // advertiseHost reports a bare host: a DNS name or an IP address.

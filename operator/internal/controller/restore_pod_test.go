@@ -2,6 +2,9 @@ package controller
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/x509"
+	"encoding/pem"
 	"slices"
 	"strings"
 	"testing"
@@ -299,7 +302,8 @@ func TestRestoreFlow(t *testing.T) {
 		t.Fatalf("bootstrapped = %+v, restore %+v", b, c.Status.Restore)
 	}
 	if got := drain(r); !slices.ContainsFunc(got, func(e string) bool {
-		return strings.HasPrefix(e, "Normal Restored prod-server-0 leads with the records")
+		// The backup's SHA-256 says which file it was, for the record.
+		return e == "Normal Restored prod-server-0 leads with the records of backup backups/server-0.tar.gz, sha256 "+strings.Repeat("ab", 32)+" (restore r1)"
 	}) {
 		t.Fatalf("events = %q", got)
 	}
@@ -506,14 +510,59 @@ func TestRestoreWritesTheNodeCert(t *testing.T) {
 	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: "prod-server-0-cert"}, &s); err != nil || string(s.Data["tls.crt"]) != "signed again" {
 		t.Fatalf("written over: %q %v", s.Data["tls.crt"], err)
 	}
-	// Another key there: said, never written over.
-	s.Data["tls.key"] = []byte("another")
+	// Once it is written, the source is not read again: deleting it (it
+	// holds server 0's key) does not stop the restore.
+	if err := cl.Delete(context.Background(), k.secret(nil)); err != nil {
+		t.Fatal(err)
+	}
+	c = reconcileCluster(t, r)
+	if cond := restoreCond(c); cond.Reason != ReasonRestoring || c.Status.Restore.Phase != v1.RestorePhaseSecretWritten {
+		t.Fatalf("source deleted after the write: %+v, %+v", cond, c.Status.Restore)
+	}
+
+	// A Secret this restore did not write is judged against the source,
+	// which it then needs.
+	s.OwnerReferences = nil
 	if err := cl.Update(context.Background(), &s); err != nil {
 		t.Fatal(err)
 	}
 	c = reconcileCluster(t, r)
-	if cond := restoreCond(c); cond.Reason != ReasonNodeCertExists || cond.Status != metav1.ConditionFalse {
+	if cond := restoreCond(c); cond.Reason != ReasonWaitingForInput {
+		t.Fatalf("not ours, no source: %+v", cond)
+	}
+	if err := cl.Create(context.Background(), k.secret(src.Data)); err != nil {
+		t.Fatal(err)
+	}
+	// The same key in another encoding is the same key.
+	block, _ := pem.Decode(keyPEM)
+	key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sec1, err := x509.MarshalECPrivateKey(key.(*ecdsa.PrivateKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Data["tls.key"] = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: sec1})
+	if err := cl.Update(context.Background(), &s); err != nil {
+		t.Fatal(err)
+	}
+	c = reconcileCluster(t, r)
+	if cond := restoreCond(c); cond.Reason != ReasonRestoring {
+		t.Fatalf("the same key re-encoded: %+v", cond)
+	}
+	// Another key there: said, never written over.
+	_, otherKey := k.leaf(k.server, k.ca, k.caKey)
+	s.Data["tls.key"] = otherKey
+	if err := cl.Update(context.Background(), &s); err != nil {
+		t.Fatal(err)
+	}
+	c = reconcileCluster(t, r)
+	if cond := restoreCond(c); cond.Reason != ReasonNodeCertExists || cond.Status != metav1.ConditionFalse || !strings.Contains(cond.Message, "which this restore did not write") {
 		t.Fatalf("another key: %+v", cond)
+	}
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: "prod-server-0-cert"}, &s); err != nil || string(s.Data["tls.key"]) != string(otherKey) {
+		t.Fatalf("written over: %v", err)
 	}
 }
 
