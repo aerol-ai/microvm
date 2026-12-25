@@ -36,12 +36,14 @@ package hostport
 
 import (
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 const (
@@ -123,10 +125,21 @@ type Forwarder struct {
 	// read once by the first Set (foreignRead); Reconcile settles them all.
 	foreign     map[int][]foreignRule
 	foreignRead bool
+
+	// owed are the host ports whose rules are gone and whose tracked
+	// connections still wait for a flush (owed.go).
+	owed       map[int]bool
+	owedPath   string // PersistOwed's file, "" to keep the set in memory only
+	owedSaved  bool   // the file holds a set (so an empty set removes it)
+	owedOnDisk string // what the file holds, so an unchanged set is not written again
+	owedNoted  int    // this forwarder's share of the gauge
+	log        *slog.Logger
+	owedLogged time.Time // the last failed-retry line
+	now        func() time.Time
 }
 
 func New(b Backend, flush ConntrackFlusher) *Forwarder {
-	return &Forwarder{b: b, flush: flush, rules: map[int]Target{}}
+	return &Forwarder{b: b, flush: flush, rules: map[int]Target{}, owed: map[int]bool{}, now: time.Now}
 }
 
 func comment(hp int) []string {
@@ -246,6 +259,7 @@ func (f *Forwarder) Ensure(hp int, t Target) error {
 		return err
 	}
 	f.rules[hp] = t
+	f.unoweLocked(hp)
 	return nil
 }
 
@@ -338,6 +352,9 @@ func (f *Forwarder) Set(hp int, t *Target) error {
 		f.mu.Unlock()
 		return err
 	}
+	if t == nil {
+		f.oweAheadLocked(hp)
+	}
 	// Each rule is forgotten as it goes, so a delete that fails half way
 	// leaves only the rules still there for the retry to delete.
 	for rules := f.foreign[hp]; len(rules) > 0; rules = rules[1:] {
@@ -364,17 +381,16 @@ func (f *Forwarder) Set(hp int, t *Target) error {
 		err := f.ensureRulesLocked(hp, *t)
 		if err == nil {
 			f.rules[hp] = *t
+			f.unoweLocked(hp)
 		}
 		f.mu.Unlock()
 		return err
 	}
 	f.mu.Unlock()
-	if f.flush != nil {
-		if err := f.flush(hp); err != nil {
-			return fmt.Errorf("hostport: flush conntrack hp=%d: %w", hp, err)
-		}
+	if f.flush == nil {
+		return nil
 	}
-	return nil
+	return f.flushPort(hp)
 }
 
 // foreignRule is one rule of ours (by its comment) in the kernel that this
@@ -409,29 +425,30 @@ func (f *Forwarder) readForeignLocked() error {
 }
 
 // Remove stops forwarding hp and flushes its tracked connections, so an
-// unexpose actually cuts access. It is idempotent.
+// unexpose actually cuts access. It is idempotent, and a call after a
+// failed flush flushes again.
 func (f *Forwarder) Remove(hp int) error {
 	f.mu.Lock()
 	cur, ok := f.rules[hp]
 	if ok {
+		f.oweAheadLocked(hp)
 		if err := f.deleteRulesLocked(hp, cur); err != nil {
+			// Still owed: some rules may be gone, and the retry deletes
+			// the rest and flushes.
 			f.mu.Unlock()
 			return err
 		}
 		delete(f.rules, hp)
 	}
+	owed := f.owed[hp]
 	f.mu.Unlock()
-	if !ok {
-		// Not ours in memory. After a restart a stale rule may still exist
-		// in the kernel; Reconcile is the authority for those.
+	if !owed {
+		// Not ours in memory, and no flush owed. After a restart a stale
+		// rule may still exist in the kernel; Reconcile is the authority
+		// for those.
 		return nil
 	}
-	if f.flush != nil {
-		if err := f.flush(hp); err != nil {
-			return fmt.Errorf("hostport: flush conntrack hp=%d: %w", hp, err)
-		}
-	}
-	return nil
+	return f.flushPort(hp)
 }
 
 // Reconcile makes the kernel match desired exactly. Rules this forwarder owns
@@ -486,44 +503,52 @@ func (f *Forwarder) PruneUnasserted() error {
 func (f *Forwarder) Clear() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	stale, err := f.deleteUndesiredLocked(nil, true)
-	if err != nil {
+	if err := f.deleteUndesiredLocked(nil, true); err != nil {
 		return err
 	}
 	f.rules = map[int]Target{}
 	f.foreign, f.foreignRead = nil, true
-	return f.flushLocked(stale)
+	return f.flushOwedLocked()
 }
 
 func (f *Forwarder) reconcileLocked(desired map[int]Target) error {
-	stale, err := f.deleteUndesiredLocked(desired, false)
-	if err != nil {
+	if err := f.deleteUndesiredLocked(desired, false); err != nil {
 		return err
 	}
 	next := make(map[int]Target, len(desired))
 	for hp, t := range desired {
 		if err := f.ensureRulesLocked(hp, t); err != nil {
+			f.settleOwedLocked()
 			return err
 		}
 		next[hp] = t
+		// Wanted again: never flushed (owed.go says why).
+		delete(f.owed, hp)
 	}
 	f.rules = next
 	// The kernel now holds exactly desired: nothing foreign is left.
 	f.foreign, f.foreignRead = nil, true
-	return f.flushLocked(stale)
+	return f.flushOwedLocked()
 }
 
 // deleteUndesiredLocked deletes every rule of ours that desired does not
-// hold, and returns the host ports that lost all their rules. With
+// hold. It lists the three chains first, owes a flush to every host port
+// that is not desired and has rules to go (write-ahead, so a delete that
+// fails half way or a crash still leaves them owed), then deletes. With
 // skipMissing, a chain that does not exist is skipped (Clear); otherwise
 // the chains were just ensured, and listing one that is gone fails.
-func (f *Forwarder) deleteUndesiredLocked(desired map[int]Target, skipMissing bool) (map[int]bool, error) {
-	stale := map[int]bool{}
+func (f *Forwarder) deleteUndesiredLocked(desired map[int]Target, skipMissing bool) error {
+	type stale struct {
+		table, chain, rule string
+		spec               []string
+	}
+	var dels []stale
+	var gone []int
 	for _, c := range []struct{ table, chain string }{{"nat", ChainNAT}, {"nat", ChainPost}, {"filter", ChainFwd}} {
 		if skipMissing {
 			ok, err := f.b.ChainExists(c.table, c.chain)
 			if err != nil {
-				return nil, fmt.Errorf("hostport: check chain %s/%s: %w", c.table, c.chain, err)
+				return fmt.Errorf("hostport: check chain %s/%s: %w", c.table, c.chain, err)
 			}
 			if !ok {
 				continue
@@ -531,7 +556,7 @@ func (f *Forwarder) deleteUndesiredLocked(desired map[int]Target, skipMissing bo
 		}
 		rules, err := f.b.List(c.table, c.chain)
 		if err != nil {
-			return nil, fmt.Errorf("hostport: list %s/%s: %w", c.table, c.chain, err)
+			return fmt.Errorf("hostport: list %s/%s: %w", c.table, c.chain, err)
 		}
 		for _, r := range rules {
 			spec, hp, ours := parseRule(r, c.chain)
@@ -545,31 +570,16 @@ func (f *Forwarder) deleteUndesiredLocked(desired map[int]Target, skipMissing bo
 			if t, ok := desired[hp]; ok && ruleMatches(c.chain, spec, hp, t) {
 				continue
 			}
-			if err := f.b.Delete(c.table, c.chain, spec...); err != nil {
-				return nil, fmt.Errorf("hostport: delete stale %s/%s %q: %w", c.table, c.chain, r, err)
-			}
+			dels = append(dels, stale{c.table, c.chain, r, spec})
 			if _, keep := desired[hp]; !keep {
-				stale[hp] = true
+				gone = append(gone, hp)
 			}
 		}
 	}
-	return stale, nil
-}
-
-// flushLocked drops the tracked connections of the host ports that lost
-// their rules, so an open flow does not keep its old destination.
-func (f *Forwarder) flushLocked(stale map[int]bool) error {
-	if f.flush == nil {
-		return nil
-	}
-	ports := make([]int, 0, len(stale))
-	for hp := range stale {
-		ports = append(ports, hp)
-	}
-	sort.Ints(ports)
-	for _, hp := range ports {
-		if err := f.flush(hp); err != nil {
-			return fmt.Errorf("hostport: flush conntrack hp=%d: %w", hp, err)
+	f.oweAheadLocked(gone...)
+	for _, d := range dels {
+		if err := f.b.Delete(d.table, d.chain, d.spec...); err != nil {
+			return fmt.Errorf("hostport: delete stale %s/%s %q: %w", d.table, d.chain, d.rule, err)
 		}
 	}
 	return nil
