@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"expvar"
 	"fmt"
 	"math/rand/v2"
@@ -78,6 +79,23 @@ type agentPlacementFeed struct {
 	// (resnapshotDelay); nil means math/rand/v2 and a real timer.
 	rand  func() float64
 	sleep func(ctx context.Context, d time.Duration) bool
+	// beforeApply and beforePoll are nil except in tests: they run between
+	// a poll's answer and its apply, and between the loop's read of the
+	// cursor and the poll.
+	beforeApply func()
+	beforePoll  func()
+
+	// A cell generation reset (a restore; cell_generation_followers.go)
+	// leaves these rows and the cursor in a history the cell no longer
+	// has. resets counts them: a poll answer or a page walk that began
+	// before one is dropped, never merged. resetting holds the rows in the
+	// stale view (recreate rows in flux) until the resync after the reset
+	// lands; resetPending has the loop wait its spread before that resync.
+	// pollCancel ends a parked poll when a reset comes. Guarded by mu.
+	resets       uint64
+	resetting    bool
+	resetPending bool
+	pollCancel   context.CancelFunc
 
 	subMu       sync.Mutex
 	subs        []chan struct{}
@@ -140,6 +158,110 @@ func (f *agentPlacementFeed) waitBeforeResnapshot(ctx context.Context) bool {
 	case <-t.C:
 		return true
 	}
+}
+
+// errPlacementFeedReset: a cell generation reset came while a resync
+// walked, so the walk read the history the reset left. The loop walks
+// again.
+var errPlacementFeedReset = errors.New("cluster: placement feed reset during its walk")
+
+// resetPlacementFeed starts a cell generation reset of the feed: the rows
+// go out in the stale view (recreate rows in flux, the rest keep their
+// routes) until the resync after the reset lands, the cursor is dropped as
+// on a resnapshot, and a parked poll is ended. The view is handed to
+// watchers here, under transitionMu, so no later event of the old history
+// can follow it.
+func (a *Agent) resetPlacementFeed(f *agentPlacementFeed) {
+	f.transitionMu.Lock()
+	defer f.transitionMu.Unlock()
+	f.mu.Lock()
+	f.resets++
+	f.synced = false
+	f.resetPending = true
+	f.resetting = true
+	cancel := f.pollCancel
+	var full []Placement
+	send := f.loadedOnce && !f.inFluxSent
+	if send {
+		f.inFluxSent = true
+		full = make([]Placement, 0, len(f.rows))
+		for _, p := range f.rows {
+			full = append(full, staleViewPlacement(p))
+		}
+	}
+	next := f.cursor
+	f.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	// Under transitionMu, which every apply and the resync's landing hold:
+	// an answer of the old history either raised the marks before this or
+	// is dropped after it (resetSince), and the landing's own raise comes
+	// after this, never before.
+	a.resetPlacementMarks()
+	cellGenerationResettingPlacements.Set(1)
+	if send {
+		f.notifyWatchers(PlacementFeedEvent{View: true, Full: clonePlacements(full), Next: next, InFlux: true}, nil)
+		f.signal()
+	}
+}
+
+// running reports whether the feed's loop still runs. It returns for good
+// when the server has no change feed (an older build); the view is then the
+// page walk's.
+func (f *agentPlacementFeed) running() bool {
+	select {
+	case <-f.done:
+		return false
+	default:
+		return true
+	}
+}
+
+// takeResetPending reports and clears a reset the loop has not yet waited
+// its spread for.
+func (f *agentPlacementFeed) takeResetPending() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p := f.resetPending
+	f.resetPending = false
+	return p
+}
+
+// startPoll is ctx for one poll, which a reset cancels. epoch is the reset
+// count the loop read with the poll's cursor, under the same lock: a reset
+// since then makes the cursor one of the old history, so the poll starts
+// cancelled, and its answer, if one came, would be dropped at the apply
+// (resetSince). Read here instead, the count would be the new one, and an
+// old-cursor answer would pass as of the new history (review P3-2 on
+// #2094).
+func (f *agentPlacementFeed) startPoll(ctx context.Context, epoch uint64) context.Context {
+	pctx, cancel := context.WithCancel(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pollCancel = cancel
+	if f.resets != epoch {
+		cancel()
+	}
+	return pctx
+}
+
+// endPoll releases the poll's ctx.
+func (f *agentPlacementFeed) endPoll() {
+	f.mu.Lock()
+	cancel := f.pollCancel
+	f.pollCancel = nil
+	f.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// resetSince reports whether a reset came after the read at epoch.
+func (f *agentPlacementFeed) resetSince(epoch uint64) bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.resets != epoch
 }
 
 // placementFeedWanted: the feed runs for proxy routing (which needs Caddy
@@ -210,11 +332,22 @@ func (a *Agent) runPlacementFeed(ctx context.Context, f *agentPlacementFeed) {
 		return true
 	}
 	for ctx.Err() == nil {
+		if f.takeResetPending() {
+			// Every node resets at about the same moment; spread the walks
+			// as a resnapshot does. The rows meanwhile go out in the stale
+			// view (staleLocked).
+			if !f.waitBeforeResnapshot(ctx) {
+				return
+			}
+		}
 		f.mu.RLock()
-		synced, cursor := f.synced, f.cursor
+		synced, cursor, epoch := f.synced, f.cursor, f.resets
 		f.mu.RUnlock()
 		if !synced {
 			if err := a.resyncPlacementFeed(ctx, f); err != nil {
+				if errors.Is(err, errPlacementFeedReset) {
+					continue
+				}
 				if isStatus(err, http.StatusNotFound) || isStatus(err, http.StatusMethodNotAllowed) {
 					a.logger.Warn("cluster agent: control plane has no placement change feed; staying on the page walk", "err", err)
 					return
@@ -233,14 +366,23 @@ func (a *Agent) runPlacementFeed(ctx context.Context, f *agentPlacementFeed) {
 		// keep every route at 503 for up to one more wait.
 		var resp PlacementChangesResponse
 		var err error
-		if f.isStale() {
-			resp, err = a.fetchPlacementChanges(ctx, cursor, 0)
-		} else {
-			resp, err = a.pollPlacementChanges(ctx, cursor)
+		if f.beforePoll != nil {
+			f.beforePoll()
 		}
+		pctx := f.startPoll(ctx, epoch)
+		if f.isStale() {
+			resp, err = a.fetchPlacementChanges(pctx, cursor, 0)
+		} else {
+			resp, err = a.pollPlacementChanges(pctx, cursor)
+		}
+		f.endPoll()
 		if err != nil {
 			if ctx.Err() != nil {
 				return
+			}
+			if f.resetSince(epoch) {
+				// The reset ended this poll; it is no failure to back off from.
+				continue
 			}
 			a.logger.Warn("cluster agent: placement feed poll failed", "err", err, "since", cursor)
 			if !sleep() {
@@ -258,7 +400,18 @@ func (a *Agent) runPlacementFeed(ctx context.Context, f *agentPlacementFeed) {
 			}
 			continue
 		}
+		if f.beforeApply != nil {
+			f.beforeApply()
+		}
 		f.transitionMu.Lock()
+		if f.resetSince(epoch) {
+			// An answer of the history the reset left. The reset holds
+			// transitionMu while it hands watchers the stale view and drops
+			// the marks, so past this check no reset can come between this
+			// apply and its watchers.
+			f.transitionMu.Unlock()
+			continue
+		}
 		before := f.position()
 		applied := a.applyPlacementChanges(f, resp)
 		next := f.position()
@@ -284,6 +437,9 @@ func (a *Agent) runPlacementFeed(ctx context.Context, f *agentPlacementFeed) {
 // walk every page, then resume the feed from V0. Rows changed during the
 // walk are replayed by the feed and merged by Version.
 func (a *Agent) resyncPlacementFeed(ctx context.Context, f *agentPlacementFeed) error {
+	f.mu.RLock()
+	epoch := f.resets
+	f.mu.RUnlock()
 	head, err := a.fetchPlacementChanges(ctx, 0, 0)
 	if err != nil {
 		return err
@@ -296,6 +452,16 @@ func (a *Agent) resyncPlacementFeed(ctx context.Context, f *agentPlacementFeed) 
 	f.transitionMu.Lock()
 	defer f.transitionMu.Unlock()
 	f.mu.Lock()
+	if f.resets != epoch {
+		f.mu.Unlock()
+		return errPlacementFeedReset
+	}
+	reset := f.resetting
+	f.resetting = false
+	// This walk began after every reset so far, so none still waits for
+	// one (a reset during a resnapshot's wait would otherwise hold the
+	// next poll back by another spread).
+	f.resetPending = false
 	next := make(map[string]Placement, len(walked))
 	for _, p := range walked {
 		if cur, ok := next[p.SandboxID]; !ok || placementAtLeast(p, cur) {
@@ -317,8 +483,15 @@ func (a *Agent) resyncPlacementFeed(ctx context.Context, f *agentPlacementFeed) 
 		full = append(full, p)
 	}
 	f.mu.Unlock()
-	a.observePlacementVersions(walked)
-	f.notifyWatchers(PlacementFeedEvent{View: true, Full: full, Next: v0}, nil)
+	// Under transitionMu, as every marks reset is: no reset comes between
+	// the epoch check above and this raise.
+	a.observePlacementVersions(walked, a.placementMarksEpoch())
+	if reset {
+		// Counted before the signal: the reconcile it wakes must see it.
+		a.placementViewResets.Add(1)
+		cellGenerationResettingPlacements.Set(0)
+	}
+	f.notifyWatchers(PlacementFeedEvent{View: true, Full: full, Next: v0, Reset: reset}, nil)
 	f.signal()
 	return nil
 }
@@ -385,7 +558,8 @@ func (a *Agent) applyPlacementChanges(f *agentPlacementFeed, resp PlacementChang
 		f.cursor = resp.Next
 	}
 	f.mu.Unlock()
-	a.observePlacementVersions(seen)
+	// The apply holds transitionMu, as every marks reset does.
+	a.observePlacementVersions(seen, a.placementMarksEpoch())
 	return applied
 }
 
@@ -468,6 +642,12 @@ func (f *agentPlacementFeed) now() time.Time {
 // last rows and ages like any other, since the page-walk cache it would fall
 // back to is older still. The caller holds mu.
 func (f *agentPlacementFeed) staleLocked(now time.Time) bool {
+	// A reset makes the rows a history the cell no longer has: they go out
+	// as a stale view until the walk after it lands (2.4). A feed with no
+	// rows yet leaves the view to the page walk, as before its first load.
+	if f.resetting && f.loadedOnce {
+		return true
+	}
 	return f.maxStale > 0 && !f.lastAnswered.IsZero() && now.Sub(f.lastAnswered) > f.maxStale
 }
 
@@ -674,6 +854,10 @@ type PlacementFeedEvent struct {
 	Changes []PlacementChange
 	Next    uint64
 	InFlux  bool
+	// Reset marks the first real view after a cell generation reset (a
+	// restore): Next may be below every position sent before it, and
+	// positions sent before it name another history.
+	Reset bool
 }
 
 // PlacementFeedHandler receives feed events in order, one at a time.

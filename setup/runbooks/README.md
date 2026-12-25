@@ -10,6 +10,7 @@ Use them during incidents and during scheduled drills:
 |---|---|
 | [backup-restore.md](backup-restore.md) | You need to restore a node or prove backups are usable. |
 | [lost-quorum-recovery.md](lost-quorum-recovery.md) | Raft has no leader because too many voter nodes are gone. |
+| [cell-generation.md](cell-generation.md) | A `SandboxdCellGeneration*` alert fires: after a restore or a quorum recovery the cell has not written its new generation id, a node cannot confirm it, or the cell answered with an id a node held before. |
 | [image-pull-storm.md](image-pull-storm.md) | Image pulls are queued, failing, rate-limited, or suppressed by backoff. |
 | [firecracker-template-health.md](firecracker-template-health.md) | Firecracker template push, pull, or rebuild metrics fire. |
 | [firecracker-stuck-vms.md](firecracker-stuck-vms.md) | `SandboxdFirecrackerStuckVMs` or `SandboxdNitroParkedVMsStuck` fires: a microVM will not stop, and its address is held out of use. |

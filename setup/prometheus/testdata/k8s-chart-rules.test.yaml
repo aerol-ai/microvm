@@ -328,6 +328,37 @@ tests:
           - labels: 'owner:aerolvm_usage_reserved_cpu_seconds:rate5m{aerolvm_cluster="c1",owner="team-b"}'
             value: 0.5
 
+  # The orchestrator sub-CA (ER20): 25 days left fires after an hour, once
+  # per cluster though two operator pods report it; 40 days left and 0
+  # (not read) do not.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_sub_ca_not_after_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="prod",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '2160000x70'
+      - series: 'aerolvm_sub_ca_not_after_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="prod",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-1"}'
+        values: '2160000x70'
+      - series: 'aerolvm_sub_ca_not_after_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="later",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '3456000x70'
+      - series: 'aerolvm_sub_ca_not_after_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="unread",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '0x70'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: AerolVMSubCAExpiresSoon
+        exp_alerts: []
+      - eval_time: 61m
+        alertname: AerolVMSubCAExpiresSoon
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: byoc
+              namespace: aerolvm
+              aerolcluster_namespace: cells
+              aerolcluster: prod
+            exp_annotations:
+              summary: "prod's orchestrator sub-CA runs out within 30 days"
+              description: "The CA your root signed for the orchestrator of AerolCluster cells/prod runs out in 24d 22h 59m 0s (a negative time has run out). When it does, every node refuses the orchestrator's servers, and the gateways and workers lose the cell. The AerolCluster's events say where the renewal stands: SubCARenewalWaits (an approval), SubCARenewalNeedsSigning (a person must sign), SubCARenewalRefused or SubCARenewalByHand (why the operator cannot finish it)."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmsubcaexpiressoon"
+
   # The edge's records (ER15): 0 for 15 minutes fires; a record fixed in
   # time (back to 1) and a check that cannot tell (the series gone) do not.
   # Two cells of one name in two namespaces are two alerts (review of

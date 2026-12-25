@@ -68,6 +68,14 @@ func (c *Cluster) handleMemberJoin(nodeID string) {
 	if c.raft == nil || c.raft.raft.State() != raft.Leader {
 		return
 	}
+	if c.cellGenerationMarkerPending() {
+		// This server is the only one holding a history put back, and it
+		// has no new id yet. A server added now would serve that history
+		// under the backup's id, which nodes from before the loss still
+		// hold (cell_generation_marker.go). The reconcile loop adds it once
+		// the id commits.
+		return
+	}
 	if c.admittedNonServer(nodeID) {
 		// Admitted as a worker or ingress node: never a Raft replica,
 		// whatever role it gossips (Codex eng finding 1).
@@ -492,6 +500,11 @@ func (c *Cluster) startVoterReconcileLoop() {
 // the leader.
 func (c *Cluster) reconcileVoters() {
 	if c.raft == nil || c.raft.raft.State() != raft.Leader {
+		return
+	}
+	if c.cellGenerationMarkerPending() {
+		// No membership change at all until the put-back history is named
+		// (handleMemberJoin).
 		return
 	}
 	c.removeObsoleteServers()

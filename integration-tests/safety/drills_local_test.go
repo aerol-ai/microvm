@@ -94,9 +94,9 @@ func TestDrillsLocalExitPutsBackWhatAStepBroke(t *testing.T) {
 		"/mode/clear",
 		"exec drills-client -- sh -c kill $(cat /work/hot-1.pid)",
 		"exec drills-client -- sh -c kill $(cat /work/cold-1.pid)",
-		"port-forward pod/aerolvm-gateway-x 12019:2020",
-		`/config/admin/listen`,
-		`"localhost:2019"`,
+		// Through the socket it moved to, from inside that gateway pod.
+		"exec aerolvm-gateway-x -c agent -- perl -MIO::Socket::UNIX -e ",
+		` /run/aerolvm-caddy/moved.sock /config/admin/listen "unix//run/aerolvm-caddy/admin.sock|0220"`,
 	} {
 		if !strings.Contains(calls, want) {
 			t.Errorf("the exit trap did not run %q; calls:\n%s", want, calls)

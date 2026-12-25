@@ -11,6 +11,7 @@ import (
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
+	"github.com/aerol-ai/microvm/pkg/subcawire"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
 
@@ -413,6 +414,13 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	mux.Handle("GET "+upgradewire.ClusterUpgradePath, enrollOp(enrollAny, http.HandlerFunc(h.clusterGetUpgrade)))
 	mux.Handle("POST "+upgradewire.ClusterUpgradePath, op(http.HandlerFunc(h.clusterApplyUpgrade)))
 	mux.Handle("POST "+upgradewire.ClusterUpgradeOperatorPath, enrollOp(enrollAny, http.HandlerFunc(h.clusterReportOperatorVersion)))
+	// The orchestrator sub-CA's renewal (subca_renewal.go): the cell's own
+	// operator opens and closes it; the customer's operator reads it and
+	// hands in the certificate its root signed.
+	mux.Handle("GET "+subcawire.SubCARenewalPath, enrollOp(enrollAny, http.HandlerFunc(h.clusterGetSubCARenewal)))
+	mux.Handle("POST "+subcawire.SubCARenewalPath, op(h.clusterRequestSubCARenewal()))
+	mux.Handle("POST "+subcawire.SubCARenewalCertificatePath, enrollOp(enrollAny, h.clusterSignSubCARenewal()))
+	mux.Handle("POST "+subcawire.SubCARenewalInstalledPath, op(h.clusterSubCARenewalInstalled()))
 	mux.Handle("POST "+upgradewire.ClusterUpgradeStopPath, op(h.clusterUpgradeCommand(cluster.RolloutStop)))
 	mux.Handle("POST "+upgradewire.ClusterUpgradeResumePath, op(h.clusterUpgradeCommand(cluster.RolloutResume)))
 	mux.Handle("POST "+upgradewire.ClusterUpgradeFinalizePath, op(h.clusterUpgradeCommand(cluster.RolloutFinalize)))

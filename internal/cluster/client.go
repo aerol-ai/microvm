@@ -78,6 +78,9 @@ type Cluster struct {
 	tls *ClusterTLS
 	// selfCertRole replaces tls.SelfRole in tests; nil in production.
 	selfCertRole func() string
+	// subCATrustHook replaces what a sub-CA renewal is checked against
+	// (subca_renewal.go) in tests; nil in production.
+	subCATrustHook func() subCATrust
 	// peerCertRoleHook replaces the handshake that reads a Raft server's
 	// certificate role in tests; nil in production.
 	peerCertRoleHook func(Member) (string, error)
@@ -110,6 +113,14 @@ type Cluster struct {
 
 	// voterReconcileStop cancels the auto-voter reconcile goroutine on Close.
 	voterReconcileStop context.CancelFunc
+
+	// cellGen is the generation loop and this server's pending marker
+	// (cell_generation.go).
+	cellGen cellGenerationLoop
+	// cellNode is the id this server's database holds, kept by the
+	// self-confirm, and cellGenSelfStop stops that loop.
+	cellNode        *nodeCellGeneration
+	cellGenSelfStop context.CancelFunc
 
 	// deadOwners tracks per-node "first observed dead" timestamps for the
 	// dead-owner reconciler. Lives on the cluster (not in dead_owner.go) so
@@ -268,7 +279,7 @@ type Cluster struct {
 // New constructs the server-role Cluster for cfg.EnableCluster=true. Caller
 // takes ownership of Close. For worker/ingress-only roles call NewAgent; for
 // cfg.EnableCluster=false call NewNoop.
-func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter) (*Cluster, error) {
+func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter, opts ...Option) (*Cluster, error) {
 	if !cfg.EnableCluster {
 		return nil, errors.New("cluster.New: cfg.EnableCluster is false; use NewNoop")
 	}
@@ -351,6 +362,17 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter) (*
 	// Not caught up from the first instant anything can read the FSM; the
 	// loop that clears it starts at the end of New (startCatchUpWatch).
 	c.catchingUp.Store(true)
+	// The marker setupRaft may have written, before any listener or
+	// gossip: from the first request this server refuses agents and joins
+	// until the put-back history has its new id.
+	if err := c.loadCellGenerationMarker(); err != nil {
+		_ = rn.Close()
+		return nil, fmt.Errorf("cluster.New: %w", err)
+	}
+	if c.cellNode, err = loadNodeCellGeneration(context.Background(), buildOptions(opts).genStore); err != nil {
+		_ = rn.Close()
+		return nil, fmt.Errorf("cluster.New: %w", err)
+	}
 	fsm.recoveryResolver = c.fetchRecoveryBlob
 
 	// Build the cluster-internal HTTPS client + listener when TLS is loaded.
@@ -371,6 +393,7 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter) (*
 			return nil, fmt.Errorf("cluster.New: internal server: %w", err)
 		}
 		is.SetReadIndexHandler(c.LeaderReadIndex)
+		is.SetCellGenerationGate(c)
 		// The FSM exists before the listener, so a deleted node is refused
 		// from the first request, boot window included.
 		is.SetPeerDenyCheck(c.refuseDeniedPeer)
@@ -496,6 +519,8 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter) (*
 
 	c.startJoinService()
 	c.startRollouts()
+	c.startCellGenerationLoop()
+	c.startCellGenerationSelfConfirm()
 
 	// Last: a gateway's first sync reads gossip, Raft and the witness.
 	if err := c.listenLink(cfg.ClusterLinkListenAddr); err != nil {
@@ -1839,6 +1864,18 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 		// free it with no reason, or as a node.
 		return errBrakeOpNotForwardable
 	}
+	if cmd.Op == opSubCARenewal {
+		// Only the leader's renewal code proposes it, after it checks each
+		// certificate against the root and the pins (subca_renewal.go); a
+		// raw forward would skip those checks.
+		return errSubCARenewalNotForwardable
+	}
+	if cmd.Op == opSetCellGeneration {
+		// Only a server's own generation loop proposes a new id, on its own
+		// Raft (cell_generation.go); a forwarded one could force every node
+		// in the cell into a reset.
+		return errCellGenerationOpNotForwardable
+	}
 	if cmd.Op == opPutGatewayKeys {
 		// Proposed only by this leader's gateway-keys route, after it
 		// checked the caller is a gateway and the cell serves the link; a
@@ -2536,6 +2573,12 @@ func (c *Cluster) Close() error {
 	}
 	if c.voterReconcileStop != nil {
 		c.voterReconcileStop()
+	}
+	if c.cellGen.stop != nil {
+		c.cellGen.stop()
+	}
+	if c.cellGenSelfStop != nil {
+		c.cellGenSelfStop()
 	}
 	if c.deadOwnerLoopStop != nil {
 		c.deadOwnerLoopStop()

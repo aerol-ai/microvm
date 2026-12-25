@@ -418,6 +418,20 @@ func TestChartSplitWasmGroupIsTheAgentsAlone(t *testing.T) {
 	}
 }
 
+// The split agent joins the edge's group, 65532, the same way: from the
+// image, not the pod (TestChartSplitWasmGroupIsTheAgentsAlone checks the
+// pod gives no container groups). Caddy, 65532:65532, makes its admin
+// socket with mode 0220 in a folder of 65532's, mode 0750
+// (TestChartCaddyAdminSocket), so the agent needs the group to open it. A
+// runtime that ignores the image's groups (supplementalGroupsPolicy:
+// Strict) leaves it out; such a cluster needs 65532 in the pod's
+// supplementalGroups instead.
+func TestChartSplitAgentJoinsTheEdgeGroupFromTheImage(t *testing.T) {
+	if g := agentImageGroups(t, 65531); !slices.Contains(g, 65532) {
+		t.Fatalf("the agent image lists uid 65531 in groups %v, want the edge's 65532 (Caddy's admin socket)", g)
+	}
+}
+
 // gVisor moves in split (M1 PR 13): the helper reads the switch from its own
 // environment, off by default in split as before and on when set, and its
 // moves folder is a folder of containerd's volume, which split-folders makes

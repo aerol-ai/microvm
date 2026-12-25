@@ -43,6 +43,11 @@ const (
 	// stableFile is the Raft stable store internal/cluster keeps beside the
 	// log. A node that has one has run.
 	stableFile = "raft-stable.bolt"
+	// RestoreRequestName, in the Raft data directory, is how `sandboxd
+	// restore` tells the next boot that the Raft files came from a backup.
+	// That boot decides whether the cell gets a new generation id
+	// (internal/cluster/cell_generation_marker.go) and removes it.
+	RestoreRequestName = "cell-generation.restored"
 )
 
 // Recorded is the log directory dataDir's LocationFile names, or "" when
