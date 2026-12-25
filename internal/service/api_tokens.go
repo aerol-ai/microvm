@@ -105,12 +105,19 @@ func (s *Service) apiTokenNow() time.Time {
 // ErrAPITokenNameTaken, so the secret of the first create was shown once
 // and is never shown again.
 func (s *Service) CreateAPIToken(ctx context.Context, req models.CreateAPITokenRequest) (models.CreatedAPIToken, error) {
+	if s.remoteDataNode() {
+		return s.createAPITokenAtGateway(ctx, req)
+	}
 	if err := s.takesAPITokenWrites(); err != nil {
 		return models.CreatedAPIToken{}, err
 	}
 	rec, err := s.apiTokenRecordFor(ctx, req)
 	if err != nil {
 		return models.CreatedAPIToken{}, err
+	}
+	if s.remoteCell && !madeOnTheCell(rec.Name, rec.Role) {
+		// No data node would take it: a record no gateway signed.
+		return models.CreatedAPIToken{}, ErrAPITokenCreateAtGateway
 	}
 	backend := s.apiTokenBackend()
 	for attempt := 0; ; attempt++ {

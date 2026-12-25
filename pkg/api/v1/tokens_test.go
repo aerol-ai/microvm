@@ -295,3 +295,29 @@ func TestV1TokenWritesForwardFromAWorker(t *testing.T) {
 		}
 	}
 }
+
+// On a remote cell, a gateway makes the customer's tokens. A worker of the
+// cell (no signer of its own) and a server of the cell answer a create with
+// 409 create_at_gateway and send nothing on: a server would write a record
+// no data node takes, and a remote node never sends a caller's credential
+// to the cell.
+func TestV1TokenCreatesOnARemoteCell(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	for name, cfg := range map[string]config.Config{
+		"a remote worker":        {EnableCluster: true, NodeRole: "worker", ClusterOrchestratorRemote: true},
+		"a remote cell's server": {EnableCluster: true, NodeRole: "server", ClusterLinkListenAddr: "127.0.0.1:7443"},
+	} {
+		svc := service.New(cfg, logger, nil, nil, nil, nil, nil, nil, nil)
+		stub := &forwardingCluster{Noop: cluster.NewNoop("n-1", "http://n-1", "")}
+		svc.AttachCluster(stub)
+		h := &handlers{deps: Deps{Service: svc, Logger: logger}}
+		req := httptest.NewRequest(http.MethodPost, "/v1/tokens", strings.NewReader(`{"name":"ci","role":"runner","team":"payments","expires_in":"30d"}`))
+		req.Header.Set("Authorization", "Bearer avm_caller")
+		req = req.WithContext(controlplane.ContextWithAccess(req.Context(), controlplane.OperatorAccess()))
+		rr := httptest.NewRecorder()
+		h.createToken(rr, req)
+		if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), `"code":"`+models.ErrorCodeCreateAtGateway+`"`) || len(stub.forwarded) != 0 {
+			t.Errorf("%s: %d %s, forwarded %v", name, rr.Code, rr.Body.String(), stub.forwarded)
+		}
+	}
+}

@@ -21,13 +21,22 @@ import (
 // so never owner-forwarded: in a cluster the service writes through Raft
 // from whichever node took the request.
 //
-//	POST   /v1/tokens       token.write  201 {token once, id, …}; name taken → 409
+//	POST   /v1/tokens       token.write  201 {token once, id, …}; name taken → 409;
+//	                                     on a remote cell a gateway makes it,
+//	                                     and any other node there answers 409
+//	                                     create_at_gateway
 //	GET    /v1/tokens       token.read   200 {tokens: […]}, never a hash
 //	DELETE /v1/tokens/{id}  token.write  204, also when already gone
 
-// createToken mints a token. The plaintext is in this response only.
+// createToken mints a token. The plaintext is in this response only. On a
+// remote cell's gateway or worker the service takes it here: a gateway
+// makes the token, and no node there sends a caller's call to the cell.
 func (h *handlers) createToken(w http.ResponseWriter, r *http.Request) {
-	if h.refuseNodeTokenWrite(w, r, "an API token create") || h.forwardTokenWrite(w, r) {
+	if h.refuseNodeTokenWrite(w, r, "an API token create") {
+		return
+	}
+	if h.deps.Service.SendsAPITokenCreatesToServers() {
+		h.sendToServer(w, r, "token writes")
 		return
 	}
 	var req models.CreateAPITokenRequest

@@ -1982,6 +1982,20 @@ const ErrorCodeRemoteModeUnsupported = "remote_mode_unsupported"
 // can answer. Nothing ran in the cell; retry after the hint.
 const ErrorCodeOrchestratorUnreachable = "orchestrator_unreachable"
 
+// ErrorCodeCreateAtGateway is returned (409) for an API token create on a
+// remote cell's server or worker (plans/managed-sandbox-plane.md Phase
+// 4i): there the cell's gateways make each token and sign its record, and
+// every gateway and worker refuses a record no gateway signed. Retrying
+// won't help: send the create to one of the cell's gateways.
+const ErrorCodeCreateAtGateway = "create_at_gateway"
+
+// ErrorCodeTokenCreateLimit is returned (503, no Retry-After) by a remote
+// cell's gateway for an API token create while the gateways' lists of
+// revoked and live tokens are full, so every live token stays revocable.
+// Creates start again as listed tokens expire, which can take days; the
+// operator gets an alert (SandboxdGatewayTokenCreateLimit).
+const ErrorCodeTokenCreateLimit = "token_create_limit"
+
 // Key-store error codes, each returned with 503 when the key store that wraps
 // sandbox secrets (SB_SECRET_PROVIDER) answers with one of its five error
 // classes (plans/customer-key-custody.md, eng review Section 2). The response
