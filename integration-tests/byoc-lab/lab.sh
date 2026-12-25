@@ -72,8 +72,8 @@
 # aerolvm-byoc-a and aerolvm-byoc-b, the byoc-edge-* containers and
 # <state-dir>, which holds each cluster's own kubeconfig (never
 # ~/.kube/config). About 4 CPUs and 8 GiB of Docker's memory. The images
-# come from ECR Public, not Docker Hub, but for Dex's: it is on Docker Hub
-# and ghcr.io only, so the lab pulls it from Docker Hub by digest.
+# come from ECR Public, not Docker Hub, but for Dex's: it comes from
+# Google's Docker Hub mirror, mirror.gcr.io, pinned by digest.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -106,7 +106,7 @@ port_dex="${BYOC_LAB_PORT_DEX:-31525}"
 # B's own identity provider (dex_up), in a namespace of its own on B. Its
 # issuer URL is https, as the identity file requires, but nothing fetches
 # it: no node ever reaches Dex (see identity_file).
-dex_image=docker.io/dexidp/dex:v2.46.0
+dex_image=mirror.gcr.io/dexidp/dex:v2.46.0
 dex_digest=sha256:933fcd3f523338c847b88ef84a7145fb2fcb7b9917f08418612afeaaa2001777
 DEXNS=byoc-lab-dex
 dex_issuer=https://dex.byoc.test/dex

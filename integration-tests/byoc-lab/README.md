@@ -33,7 +33,7 @@ servers x3, :7443 link  <- NodePort <- byoc-edge-link :443 <- gateways (link)
 
 You need Docker, kind, kubectl, curl, python3, htpasswd and Helm 3.8 or
 later. Give Docker about 4 CPUs and 8 GiB of memory. The images come from
-ECR Public, but for Dex's, which the lab pulls from Docker Hub by digest.
+ECR Public, but for Dex's, which the lab pulls from mirror.gcr.io by digest.
 
 ```
 HELM=/path/to/helm integration-tests/byoc-lab/lab.sh /tmp/byoc-lab up check
