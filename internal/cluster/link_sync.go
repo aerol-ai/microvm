@@ -854,6 +854,14 @@ func linkSyncExchange(ctx context.Context, sess *linkSession, report LinkReport)
 type linkInfoBook struct {
 	mu   sync.RWMutex
 	byID map[string]linkInfoEntry
+	// known is the servers of the last view that named any (view), with
+	// their versions: the agent's version gates read it
+	// (agentLink.serverVersions). An answer leaves the view when its node
+	// holds no session, so a link outage empties the view. known keeps the
+	// last servers instead: a gate that chose a new path must not flip back
+	// to the old one mid-stream because the link dropped. The next answer
+	// replaces them.
+	known []LinkMember
 }
 
 type linkInfoEntry struct {
@@ -866,12 +874,14 @@ func newLinkInfoBook() *linkInfoBook { return &linkInfoBook{byID: map[string]lin
 func (b *linkInfoBook) put(info LinkInfo, at time.Time) {
 	b.mu.Lock()
 	b.byID[info.NodeID] = linkInfoEntry{info, at}
+	b.keepKnownLocked()
 	b.mu.Unlock()
 }
 
 func (b *linkInfoBook) drop(serverID string) {
 	b.mu.Lock()
 	delete(b.byID, serverID)
+	b.keepKnownLocked()
 	b.mu.Unlock()
 }
 
@@ -893,12 +903,33 @@ func (b *linkInfoBook) endLanes(serverID string) {
 	}
 }
 
+// keepKnownLocked takes the view's servers into known, unless the view
+// names none. The caller holds the write lock.
+func (b *linkInfoBook) keepKnownLocked() {
+	if v := b.viewLocked(); len(v.Servers) > 0 {
+		b.known = v.Servers
+	}
+}
+
+// knownServers is known: the servers the last view named, kept through an
+// outage; none before the first answer.
+func (b *linkInfoBook) knownServers() []LinkMember {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return slices.Clone(b.known)
+}
+
 // view merges the answers: every orchestrator node any answer names (the
 // freshest answer's entry wins), and the leader from the freshest answer
 // that names one.
 func (b *linkInfoBook) view() LinkInfo {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
+	return b.viewLocked()
+}
+
+// viewLocked is view; the caller holds the lock.
+func (b *linkInfoBook) viewLocked() LinkInfo {
 	var out LinkInfo
 	var leaderAt time.Time
 	type seen struct {

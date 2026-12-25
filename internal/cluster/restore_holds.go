@@ -178,7 +178,7 @@ func (a *Agent) RestoredConfirmSupported() bool {
 	if a == nil {
 		return false
 	}
-	return a.gossip.controlPlaneAtLeast(restoreHoldFSMOpsVersion)
+	return a.controlPlaneAtLeast(restoreHoldFSMOpsVersion)
 }
 
 // RestoreReleasePlacementsByIDs is the release pass's read: the leader's

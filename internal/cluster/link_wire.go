@@ -212,11 +212,14 @@ func (c *Cluster) recordLinkReport(gw string, r LinkReport) {
 }
 
 // linkInfo is the sync answer: this node, the leader and the orchestrator
-// nodes.
+// nodes. Each node carries its FSM ops version: a remote cell has no
+// orchestrator node in its gossip, so its version gates read them here
+// (Agent.controlPlaneAtLeast). A node from before this sent none, which
+// reads as 0 and holds every gate.
 func (c *Cluster) linkInfo() LinkInfo {
 	info := LinkInfo{NodeID: c.nodeID, LeaderID: c.Leader(), Lanes: c.link.server.Lanes()}
 	for _, m := range c.gossip.currentMemberIndex().controlPlaneSnapshot() {
-		info.Servers = append(info.Servers, LinkMember{NodeID: m.NodeID, Role: m.Role})
+		info.Servers = append(info.Servers, LinkMember{NodeID: m.NodeID, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion})
 	}
 	return info
 }
@@ -500,10 +503,26 @@ func (l *agentLink) servers() []Member {
 	info := l.view()
 	out := make([]Member, 0, len(info.Servers))
 	for _, s := range info.Servers {
-		out = append(out, Member{NodeID: s.NodeID, Role: s.Role, InternalURL: linkInternalURL(s.NodeID), Alive: true})
+		out = append(out, Member{NodeID: s.NodeID, Role: s.Role, InternalURL: linkInternalURL(s.NodeID), Alive: true, FSMOpsVersion: s.FSMOpsVersion})
 	}
 	rand.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
 	return out
+}
+
+// serverVersions is the orchestrator nodes for the agent's version gates
+// (Agent.controlPlaneAtLeast), with the version each advertises: the last
+// sync answer that named any, kept through a link outage. A gateway reads
+// its own record (linkInfoBook.knownServers); a worker, the last good
+// answer from an entry, which refreshInfo never clears. None before the
+// first answer.
+func (l *agentLink) serverVersions() []LinkMember {
+	if l.client != nil {
+		return l.client.infos.knownServers()
+	}
+	if p := l.info.Load(); p != nil {
+		return p.Servers
+	}
+	return nil
 }
 
 // isServer reports whether nodeID is an orchestrator node in the current

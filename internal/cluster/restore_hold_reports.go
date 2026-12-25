@@ -239,7 +239,7 @@ func (a *Agent) RestoreHoldReportSupported() bool {
 	if a == nil {
 		return false
 	}
-	return a.gossip.controlPlaneAtLeast(restoreHoldReportFSMOpsVersion)
+	return a.controlPlaneAtLeast(restoreHoldReportFSMOpsVersion)
 }
 
 func restoreHoldReportCommand(nodeID string, r RestoreHoldReport) command {

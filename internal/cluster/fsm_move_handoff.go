@@ -177,7 +177,7 @@ func (a *Agent) moveHandoffReplicated() bool {
 	if a == nil {
 		return false
 	}
-	return a.gossip.controlPlaneAtLeast(moveHandoffFSMOpsVersion)
+	return a.controlPlaneAtLeast(moveHandoffFSMOpsVersion)
 }
 
 // controlPlaneAtLeast reports whether every live control-plane member

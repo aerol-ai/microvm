@@ -34,5 +34,5 @@ func (a *Agent) DestroyAtAllowed() bool {
 	if a == nil {
 		return false
 	}
-	return a.gossip.liveMembersAtLeast(destroyAtFSMOpsVersion)
+	return a.liveMembersAtLeast(destroyAtFSMOpsVersion)
 }

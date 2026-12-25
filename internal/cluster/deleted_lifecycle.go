@@ -44,7 +44,7 @@ func (a *Agent) deletedLifecycleFenceReplicated() bool {
 	if a == nil {
 		return false
 	}
-	return a.gossip.liveMembersAtLeast(deletedLifecycleFenceFSMOpsVersion)
+	return a.liveMembersAtLeast(deletedLifecycleFenceFSMOpsVersion)
 }
 
 // placeUnplacedRow is AssertOwnership's step for a local row with no
