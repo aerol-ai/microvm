@@ -60,7 +60,7 @@ const edgeTestBody = `{"domain":"Acme.Aerol.Cloud.","addresses":["lb.example.net
 // cluster (nil: a Noop that keeps nothing), and a log to read.
 func edgeHandlers(t *testing.T, domain string, c cluster.Client) (*handlers, *bytes.Buffer) {
 	t.Helper()
-	cfg := config.Config{EnableCluster: true, NodeRole: config.NodeRoleServer, ClusterLinkListenAddr: "0.0.0.0:7443", ClusterEdgeDomain: domain}
+	cfg := config.Config{EnableCluster: true, NodeRole: config.NodeRoleServer, ClusterLinkListenAddr: "0.0.0.0:7443", ClusterEdgeDomain: domain, ClusterEdgeHostZones: []string{"example.net"}}
 	var err error
 	if cfg.ClusterEdgeDenied, err = edgedns.ParseDenied("SB_CLUSTER_EDGE_DENY", "44.200.0.0/16"); err != nil {
 		t.Fatal(err)
@@ -123,6 +123,7 @@ func TestPostEdgeState(t *testing.T) {
 		{name: "no caller", body: edgeTestBody, code: http.StatusForbidden, want: edgedns.ErrCodeNotOperator},
 		{name: "a broken body", body: "{", access: edgeEnrollment(), code: http.StatusBadRequest, want: "invalid JSON body"},
 		{name: "an Aerol range", body: strings.Replace(edgeTestBody, "34.120.7.10", "44.200.0.9", 1), access: edgeEnrollment(), code: http.StatusBadRequest, want: "in a range no edge may use"},
+		{name: "a host name under no listed zone", body: strings.Replace(edgeTestBody, "lb.example.net", "lb.example.org", 1), access: edgeEnrollment(), code: http.StatusBadRequest, want: "is not under a load balancer zone this cell takes"},
 		{name: "rate limited", body: edgeTestBody, access: edgeEnrollment(), putErr: cluster.ErrEdgeStateRateLimited, code: http.StatusTooManyRequests, want: edgedns.ErrCodeRateLimited, retryAfter: "10"},
 		{name: "the leader changed", body: edgeTestBody, access: edgeEnrollment(), putErr: cluster.ErrNotLeader, code: http.StatusServiceUnavailable, want: edgedns.ErrCodeNotLeader, retryAfter: "1"},
 		{name: "a store error", body: edgeTestBody, access: edgeEnrollment(), putErr: errors.New("boom"), code: http.StatusInternalServerError, want: "boom"},

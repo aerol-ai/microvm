@@ -22,9 +22,11 @@ import (
 // Aerol writes public records from what the report says, so the cell
 // checks every report before it keeps it (Report.Check). The domain must
 // be the one recorded for the cell. Each address must be one Aerol may
-// point a public name at: a public IP address, or a host name outside D,
-// outside the special-use names, and outside Aerol's own (Denied). A
-// report is small and capped, so a bad one costs the cell nothing.
+// point a public name at: a public IP address outside Aerol's own ranges
+// (Denied), or a host name under a load balancer zone the cell takes
+// (Rules.HostZones), outside D, the special-use names and Aerol's own
+// zones. A report is small and capped, so a bad one costs the cell
+// nothing.
 
 // ReportPath is the cell's route for the report: the operator posts it,
 // the fleet manager and the cell's admins read it.
@@ -109,7 +111,9 @@ type ReportState struct {
 // Denied is what no report may name: Aerol's own address ranges, and its
 // own DNS zones (a host name in one, or under one). The fleet manager sets
 // them on the cell (SB_CLUSTER_EDGE_DENY), so a customer cannot have Aerol
-// point a name at Aerol's own machines.
+// point a name at Aerol's own machines. That holds for an address; a host
+// name's DNS can change after the check, so a host name is taken only
+// under a zone the cloud answers for (ParseHostZones).
 type Denied struct {
 	Prefixes []netip.Prefix
 	Zones    []string
@@ -158,6 +162,35 @@ func ParseDenied(name, raw string) (Denied, error) {
 	return d, nil
 }
 
+// ParseHostZones reads a comma-separated list of the DNS zones a report's
+// host name must be under (SB_CLUSTER_EDGE_HOST_ZONES). Aerol points D at
+// a host name with a CNAME. The deny list sees the name, not where its DNS
+// points, so a name whose DNS the customer runs could point at Aerol's own
+// machines after the check. Under a cloud's load balancer zone
+// (elb.us-east-1.amazonaws.com) the cloud answers, not the customer. Each
+// zone has two labels at least, so none takes a whole top-level domain.
+// name is the setting, for the error.
+func ParseHostZones(name, raw string) ([]string, error) {
+	var zones []string
+	for _, f := range strings.Split(raw, ",") {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		z := canonName(f)
+		switch {
+		case !validDNSName(z):
+			return nil, fmt.Errorf("%s: %q is not a DNS zone", name, f)
+		case !strings.Contains(z, "."):
+			return nil, fmt.Errorf("%s: %q is a single label: it would take every name under a top-level domain", name, f)
+		case specialUse(z):
+			return nil, fmt.Errorf("%s: %q is a special-use name, never public", name, f)
+		}
+		zones = append(zones, z)
+	}
+	return zones, nil
+}
+
 // ValidDomain reports whether d is a DNS name an edge may use as D: lower
 // case once canonical, at least two labels, and not a special-use name.
 func ValidDomain(d string) error {
@@ -173,14 +206,26 @@ func ValidDomain(d string) error {
 	return nil
 }
 
-// Check checks r against the domain recorded for the cell and what is
-// denied, and returns it in its canonical form: names in lower case with
-// no trailing dot, addresses in their plain form, sorted, each once.
-func (r Report) Check(recorded string, denied Denied) (Report, error) {
+// Rules are what a cell checks a report against (internal/config
+// edge_state.go reads them).
+type Rules struct {
+	// Domain is the domain recorded for the cell (SB_CLUSTER_EDGE_DOMAIN).
+	Domain string
+	// Denied is what no report may name (SB_CLUSTER_EDGE_DENY).
+	Denied Denied
+	// HostZones are the zones a host name must be under
+	// (SB_CLUSTER_EDGE_HOST_ZONES). None: IP addresses only.
+	HostZones []string
+}
+
+// Check checks r against rules and returns it in its canonical form:
+// names in lower case with no trailing dot, addresses in their plain form,
+// sorted, each once.
+func (r Report) Check(rules Rules) (Report, error) {
 	refuse := func(format string, a ...any) (Report, error) {
 		return Report{}, fmt.Errorf("%w: "+format, append([]any{ErrReportInvalid}, a...)...)
 	}
-	recorded = canonName(recorded)
+	recorded, denied, hostZones := canonName(rules.Domain), rules.Denied, rules.HostZones
 	out := Report{Domain: canonName(r.Domain), DNS: r.DNS, CertNotAfterUnix: r.CertNotAfterUnix}
 	if out.Domain != recorded {
 		return refuse("domain %q is not this cell's domain %q", out.Domain, recorded)
@@ -190,7 +235,7 @@ func (r Report) Check(recorded string, denied Denied) (Report, error) {
 	}
 	out.Addresses = []string{}
 	for _, raw := range r.Addresses {
-		a, err := checkReportAddress(raw, recorded, denied)
+		a, err := checkReportAddress(raw, recorded, denied, hostZones)
 		if err != nil {
 			return refuse("%v", err)
 		}
@@ -217,7 +262,7 @@ func (r Report) Check(recorded string, denied Denied) (Report, error) {
 
 // checkReportAddress checks one load balancer address and returns its
 // canonical form.
-func checkReportAddress(raw, domain string, denied Denied) (string, error) {
+func checkReportAddress(raw, domain string, denied Denied, hostZones []string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if a, err := netip.ParseAddr(s); err == nil {
 		if a.Zone() != "" {
@@ -249,7 +294,16 @@ func checkReportAddress(raw, domain string, denied Denied) (string, error) {
 			return "", fmt.Errorf("host name %s is in a zone no edge may use", h)
 		}
 	}
-	return h, nil
+	// Strictly under a zone: the zone's own name is no load balancer.
+	if len(hostZones) == 0 {
+		return "", fmt.Errorf("host name %s: this cell takes IP addresses only", h)
+	}
+	for _, z := range hostZones {
+		if strings.HasSuffix(h, "."+z) {
+			return h, nil
+		}
+	}
+	return "", fmt.Errorf("host name %s is not under a load balancer zone this cell takes", h)
 }
 
 // nonPublic are the ranges netip's own tests do not cover that are never

@@ -105,32 +105,37 @@ func TestEdgeStateIsACopy(t *testing.T) {
 }
 
 // One cell takes 6 posts at once, then one every 10 seconds. A refused
-// post keeps nothing.
+// post keeps nothing. The numbers are written out, not read from the
+// constants, so a change to the limit fails here: the runbook and the
+// operator's retry timing promise them.
 func TestEdgeStateRateLimit(t *testing.T) {
 	var b edgeStateBox
 	now := time.Unix(1_800_000_000, 0)
-	for i := range edgeStateBurst {
+	for i := range 6 {
 		if _, err := b.put(true, 1, now, edgeReport("34.120.7.10")); err != nil {
 			t.Fatalf("post %d of the burst: %v", i+1, err)
 		}
 	}
 	if _, err := b.put(true, 1, now, edgeReport("34.120.7.99")); !errors.Is(err, ErrEdgeStateRateLimited) {
-		t.Fatalf("post past the burst: err = %v, want ErrEdgeStateRateLimited", err)
+		t.Fatalf("post 7, past the burst: err = %v, want ErrEdgeStateRateLimited", err)
 	}
 	if st, _ := b.get(true, 1); !slices.Equal(st.Report.Addresses, []string{"34.120.7.10"}) {
 		t.Fatalf("a refused post was kept: %q", st.Report.Addresses)
 	}
-	if _, err := b.put(true, 1, now.Add(edgeStateEvery-time.Second), edgeReport("34.120.7.10")); !errors.Is(err, ErrEdgeStateRateLimited) {
+	if _, err := b.put(true, 1, now.Add(9*time.Second), edgeReport("34.120.7.10")); !errors.Is(err, ErrEdgeStateRateLimited) {
 		t.Fatalf("post 9 s later: err = %v, want ErrEdgeStateRateLimited", err)
 	}
-	if _, err := b.put(true, 1, now.Add(edgeStateEvery), edgeReport("34.120.7.10")); err != nil {
+	if _, err := b.put(true, 1, now.Add(10*time.Second), edgeReport("34.120.7.10")); err != nil {
 		t.Fatalf("post 10 s later: %v", err)
 	}
+	if _, err := b.put(true, 1, now.Add(10*time.Second), edgeReport("34.120.7.10")); !errors.Is(err, ErrEdgeStateRateLimited) {
+		t.Fatalf("a second post 10 s later: err = %v, want ErrEdgeStateRateLimited", err)
+	}
 	// A follower's refusal does not spend the cell's limit.
-	if _, err := b.put(false, 1, now.Add(2*edgeStateEvery), edgeReport("34.120.7.10")); !errors.Is(err, ErrNotLeader) {
+	if _, err := b.put(false, 1, now.Add(20*time.Second), edgeReport("34.120.7.10")); !errors.Is(err, ErrNotLeader) {
 		t.Fatalf("post on a follower: %v", err)
 	}
-	if _, err := b.put(true, 1, now.Add(2*edgeStateEvery), edgeReport("34.120.7.10")); err != nil {
+	if _, err := b.put(true, 1, now.Add(20*time.Second), edgeReport("34.120.7.10")); err != nil {
 		t.Fatalf("post 20 s later: %v", err)
 	}
 }

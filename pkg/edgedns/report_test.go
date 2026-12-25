@@ -22,10 +22,13 @@ func goodReport() Report {
 // may point a public name at, a DNS state it can read, and nothing past
 // the caps. Each refusal says why.
 func TestReportCheck(t *testing.T) {
-	denied, err := ParseDenied("SB_CLUSTER_EDGE_DENY", "44.200.0.0/16, 2600:1f18::/32, 3.4.5.6, ::ffff:52.94.0.0/112, aerol.cloud")
+	// The last entry is Aerol's own load balancer, in a zone the cell takes.
+	denied, err := ParseDenied("SB_CLUSTER_EDGE_DENY", "44.200.0.0/16, 2600:1f18::/32, 3.4.5.6, ::ffff:52.94.0.0/112, aerol.cloud, k8s-aerol-edge-9z.elb.us-east-1.amazonaws.com")
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The load balancer zones this cell takes host names under.
+	hostZones := []string{"elb.us-east-1.amazonaws.com", "example.net", "notaerol.cloud"}
 	const recorded = "sandboxes.bank.example.com"
 	for _, tc := range []struct {
 		name   string
@@ -85,6 +88,14 @@ func TestReportCheck(t *testing.T) {
 		{name: "a name in an Aerol zone", change: func(r *Report) { r.Addresses = []string{"api.aerol.cloud"} }, err: "api.aerol.cloud is in a zone no edge may use"},
 		{name: "an Aerol zone itself", change: func(r *Report) { r.Addresses = []string{"Aerol.Cloud."} }, err: "aerol.cloud is in a zone no edge may use"},
 		{name: "a name that only ends like an Aerol zone", change: func(r *Report) { r.Addresses = []string{"lb.notaerol.cloud"} }, want: []string{"lb.notaerol.cloud"}},
+		// A host name only under a load balancer zone the cell takes: the
+		// customer runs no DNS there, so the name cannot move to Aerol's
+		// machines after the check.
+		{name: "Aerol's own load balancer in a listed zone", change: func(r *Report) { r.Addresses = []string{"K8s-Aerol-Edge-9z.elb.us-east-1.amazonaws.com."} }, err: "k8s-aerol-edge-9z.elb.us-east-1.amazonaws.com is in a zone no edge may use"},
+		{name: "a name under no listed zone", change: func(r *Report) { r.Addresses = []string{"44-200-1-1.sslip.io"} }, err: "host name 44-200-1-1.sslip.io is not under a load balancer zone this cell takes"},
+		{name: "a listed zone itself", change: func(r *Report) { r.Addresses = []string{"Example.net."} }, err: "host name example.net is not under a load balancer zone"},
+		{name: "a name that only ends like a listed zone", change: func(r *Report) { r.Addresses = []string{"lb.notexample.net"} }, err: "is not under a load balancer zone"},
+		{name: "a load balancer in another region", change: func(r *Report) { r.Addresses = []string{"k8s-edge-1a2b.elb.eu-west-1.amazonaws.com"} }, err: "is not under a load balancer zone"},
 		{name: "the domain itself", change: func(r *Report) { r.Addresses = []string{recorded} }, err: "is under the edge's own domain"},
 		{name: "a name under the domain", change: func(r *Report) { r.Addresses = []string{"lb.sandboxes.bank.example.com"} }, err: "is under the edge's own domain"},
 		{name: "a special-use name", change: func(r *Report) { r.Addresses = []string{"gw.svc.cluster.local"} }, err: "special-use"},
@@ -119,7 +130,7 @@ func TestReportCheck(t *testing.T) {
 			if tc.change != nil {
 				tc.change(&r)
 			}
-			got, err := r.Check(recorded, denied)
+			got, err := r.Check(Rules{Domain: recorded, Denied: denied, HostZones: hostZones})
 			if tc.err != "" {
 				if !errors.Is(err, ErrReportInvalid) || !strings.Contains(err.Error(), tc.err) {
 					t.Fatalf("err = %v, want ErrReportInvalid with %q", err, tc.err)
@@ -136,12 +147,56 @@ func TestReportCheck(t *testing.T) {
 	}
 }
 
+// A cell with no host zones takes IP addresses only.
+func TestReportCheckIPAddressesOnly(t *testing.T) {
+	r := goodReport()
+	r.Addresses = []string{"34.120.7.10", "2600:1f14::5"}
+	ipOnly := Rules{Domain: "sandboxes.bank.example.com"}
+	if got, err := r.Check(ipOnly); err != nil || !slices.Equal(got.Addresses, []string{"2600:1f14::5", "34.120.7.10"}) {
+		t.Fatalf("Check = %+v, %v; want the two addresses", got, err)
+	}
+	r.Addresses = append(r.Addresses, "k8s-aerolvm-edge-1a2b.elb.us-east-1.amazonaws.com")
+	if _, err := r.Check(ipOnly); !errors.Is(err, ErrReportInvalid) || !strings.Contains(err.Error(), "this cell takes IP addresses only") {
+		t.Fatalf("a host name on a cell with no host zones: %v", err)
+	}
+}
+
+// The host zones the fleet manager sets: DNS zones of two labels at least,
+// in canonical form, and an entry that is not one is refused by name.
+func TestParseHostZones(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw string
+		want      []string
+		err       string
+	}{
+		{name: "empty", raw: " , "},
+		{name: "made canonical", raw: "ELB.us-east-1.AmazonAWS.com., example.net", want: []string{"elb.us-east-1.amazonaws.com", "example.net"}},
+		{name: "a top-level domain", raw: "elb.us-east-1.amazonaws.com,com", err: `SB_X: "com" is a single label`},
+		{name: "a special-use zone", raw: "svc.cluster.local", err: `SB_X: "svc.cluster.local" is a special-use name`},
+		{name: "not a zone", raw: "elb amazonaws.com", err: `SB_X: "elb amazonaws.com" is not a DNS zone`},
+		{name: "an address", raw: "10.0.0.5", err: `SB_X: "10.0.0.5" is not a DNS zone`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseHostZones("SB_X", tc.raw)
+			if tc.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Fatalf("err = %v, want %q", err, tc.err)
+				}
+				return
+			}
+			if err != nil || !slices.Equal(got, tc.want) {
+				t.Fatalf("ParseHostZones = %q, %v; want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
 // Check leaves the report it was called on as it was: the handler keeps
 // only what Check returns.
 func TestReportCheckCopies(t *testing.T) {
 	r := goodReport()
 	r.Addresses = []string{"LB.example.net", "34.120.7.10"}
-	if _, err := r.Check("sandboxes.bank.example.com", Denied{}); err != nil {
+	if _, err := r.Check(Rules{Domain: "sandboxes.bank.example.com", HostZones: []string{"example.net"}}); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(r.Addresses, []string{"LB.example.net", "34.120.7.10"}) {

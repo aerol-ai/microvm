@@ -22,6 +22,19 @@ import (
 //	                        comma separated (CIDRs, addresses, zones): no
 //	                        report may name one, so a customer cannot have
 //	                        Aerol point a public name at Aerol's machines.
+//	SB_CLUSTER_EDGE_HOST_ZONES
+//	                        the DNS zones a report's host name must be
+//	                        under, comma separated: load balancer zones
+//	                        where the cloud answers the DNS, not the
+//	                        customer, so the name cannot move to Aerol's
+//	                        machines after the check. Empty, the cell
+//	                        takes IP addresses only. There is no built-in
+//	                        list. An AWS load balancer has a host name and
+//	                        no fixed address, so a cell serving AWS lists
+//	                        each region's zone: a network load balancer is
+//	                        <name>.elb.<region>.amazonaws.com, so
+//	                        elb.us-east-1.amazonaws.com; an application or
+//	                        classic one is under elb.amazonaws.com.
 //
 // They are for the servers of a remote cell (RemoteCell): only there does
 // a customer's operator report. Set anywhere else, the node refuses to
@@ -31,12 +44,13 @@ import (
 func (cfg *Config) loadEdgeStateConfig() error {
 	domain := strings.TrimSpace(os.Getenv("SB_CLUSTER_EDGE_DOMAIN"))
 	deny := strings.TrimSpace(os.Getenv("SB_CLUSTER_EDGE_DENY"))
-	cfg.ClusterEdgeDomain, cfg.ClusterEdgeDenied = "", edgedns.Denied{}
-	if domain == "" && deny == "" {
+	hostZones := strings.TrimSpace(os.Getenv("SB_CLUSTER_EDGE_HOST_ZONES"))
+	cfg.ClusterEdgeDomain, cfg.ClusterEdgeDenied, cfg.ClusterEdgeHostZones = "", edgedns.Denied{}, nil
+	if domain == "" && deny == "" && hostZones == "" {
 		return nil
 	}
 	if !cfg.RemoteCell() {
-		return errors.New("SB_CLUSTER_EDGE_DOMAIN and SB_CLUSTER_EDGE_DENY are for the servers of a remote cell: they need SB_CLUSTER_LINK_LISTEN")
+		return errors.New("SB_CLUSTER_EDGE_DOMAIN, SB_CLUSTER_EDGE_DENY and SB_CLUSTER_EDGE_HOST_ZONES are for the servers of a remote cell: they need SB_CLUSTER_LINK_LISTEN")
 	}
 	if domain != "" {
 		if err := edgedns.ValidDomain(domain); err != nil {
@@ -49,5 +63,10 @@ func (cfg *Config) loadEdgeStateConfig() error {
 		return err
 	}
 	cfg.ClusterEdgeDenied = denied
+	zones, err := edgedns.ParseHostZones("SB_CLUSTER_EDGE_HOST_ZONES", hostZones)
+	if err != nil {
+		return err
+	}
+	cfg.ClusterEdgeHostZones = zones
 	return nil
 }

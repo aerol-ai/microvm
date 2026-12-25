@@ -35,6 +35,31 @@ and prints its `SB_FLEET_TICKET_KEY` value, and the same tool signs a
 ticket for one call. A lab key is a file: never use one on a customer's
 cell.
 
+### Edge state settings
+
+The customer's operator reports its edge to the cell
+(`POST /v1/cluster/edge-state`). The cell checks each report against
+these settings (`internal/config/edge_state.go`):
+
+| Setting | What it is |
+|---|---|
+| `SB_CLUSTER_EDGE_DOMAIN` | The domain Aerol recorded for this cell. Without it, the cell takes no report (`409`, `no_recorded_domain`). |
+| `SB_CLUSTER_EDGE_DENY` | Aerol's own address ranges and DNS zones, comma separated. No report may name one. |
+| `SB_CLUSTER_EDGE_HOST_ZONES` | The DNS zones a host name in a report must be under, comma separated. Empty: the cell takes IP addresses only. There is no built-in list. |
+
+A host name in a report is taken only under a listed zone, because Aerol
+points the domain at it and a name's DNS can change after the check. In
+a load balancer zone the cloud runs the DNS, not the customer. An AWS
+load balancer has a host name and no fixed address, so a cell serving
+AWS must list the AWS zones: `elb.<region>.amazonaws.com` for each
+region with a network load balancer (for example
+`elb.us-east-1.amazonaws.com`), and `elb.amazonaws.com` for application
+and classic load balancers. Without them, every report from an AWS
+customer gets `400` (`invalid_report`).
+
+Like the ticket settings, these are for the cell's servers only: a node
+without `SB_CLUSTER_LINK_LISTEN` refuses to start with any of them set.
+
 ## Who may call what on a remote cell
 
 | Routes | Taken from |

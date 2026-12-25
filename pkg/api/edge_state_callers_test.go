@@ -95,7 +95,7 @@ func edgeStateServer(t *testing.T, cfg config.Config, self, domain string, opts 
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	cfg.IdentityEnabled = true
-	cfg.ClusterEdgeDomain = domain
+	cfg.ClusterEdgeDomain, cfg.ClusterEdgeHostZones = domain, []string{"example.net"}
 	cfg.ClusterEdgeDenied, err = edgedns.ParseDenied("SB_CLUSTER_EDGE_DENY", "44.200.0.0/16, aerol.cloud")
 	if err != nil {
 		t.Fatal(err)
@@ -305,6 +305,8 @@ func TestEdgeStateAnswers(t *testing.T) {
 		{"a private address", strings.Replace(edgeTestBody, "34.120.7.10", "10.0.0.5", 1), "10.0.0.5 is not a public address"},
 		{"an Aerol range", strings.Replace(edgeTestBody, "34.120.7.10", "44.200.1.1", 1), "in a range no edge may use"},
 		{"an Aerol zone", strings.Replace(edgeTestBody, "lb.example.net", "edge.aerol.cloud", 1), "in a zone no edge may use"},
+		// SB_CLUSTER_EDGE_HOST_ZONES reaches the check: example.net only.
+		{"a host name under no listed zone", strings.Replace(edgeTestBody, "lb.example.net", "lb.example.org", 1), "host name lb.example.org is not under a load balancer zone this cell takes"},
 		{"not JSON", "{", "invalid JSON body"},
 		{"too big", `{"domain":"` + strings.Repeat("a", 20<<10) + `"}`, "invalid JSON body"},
 	} {

@@ -47,12 +47,12 @@ func writeEdgeStateError(w http.ResponseWriter, status int, code, reason string)
 // edgeStateLeader answers for a cell with no recorded domain, forwards the
 // call to the leader from any other server, and returns the leader's
 // report store when this server leads.
-func (h *handlers) edgeStateLeader(w http.ResponseWriter, r *http.Request) (cluster.EdgeStates, string, edgedns.Denied, bool) {
-	domain, denied := h.deps.Service.EdgeStateSettings()
-	if domain == "" {
+func (h *handlers) edgeStateLeader(w http.ResponseWriter, r *http.Request) (cluster.EdgeStates, edgedns.Rules, bool) {
+	rules := h.deps.Service.EdgeStateRules()
+	if rules.Domain == "" {
 		writeEdgeStateError(w, http.StatusConflict, edgedns.ErrCodeNoRecordedDomain,
 			"this cell has no edge domain recorded (SB_CLUSTER_EDGE_DOMAIN), so it takes no edge state report")
-		return nil, "", edgedns.Denied{}, false
+		return nil, edgedns.Rules{}, false
 	}
 	// A domain is set only on a remote cell's server (internal/config
 	// edge_state.go), whose cluster client is a *cluster.Cluster.
@@ -60,18 +60,18 @@ func (h *handlers) edgeStateLeader(w http.ResponseWriter, r *http.Request) (clus
 	es, ok := c.(cluster.EdgeStates)
 	if !ok {
 		writeEdgeStateError(w, http.StatusConflict, edgedns.ErrCodeNoRecordedDomain, "this node keeps no edge state")
-		return nil, "", edgedns.Denied{}, false
+		return nil, edgedns.Rules{}, false
 	}
 	if c.Leader() == c.SelfNodeID() {
-		return es, domain, denied, true
+		return es, rules, true
 	}
 	if r.Header.Get(edgeStateLeaderHeader) == "1" {
 		w.Header().Set("Retry-After", "1")
 		writeEdgeStateError(w, http.StatusServiceUnavailable, edgedns.ErrCodeNotLeader, "the leader changed while this call was forwarded; retry")
-		return nil, "", edgedns.Denied{}, false
+		return nil, edgedns.Rules{}, false
 	}
 	h.forwardTemplateToLeader(w, r, c, edgeStateLeaderHeader)
-	return nil, "", edgedns.Denied{}, false
+	return nil, edgedns.Rules{}, false
 }
 
 // writeEdgeStateStoreError maps the leader's refusals.
@@ -97,7 +97,7 @@ func (h *handlers) postEdgeState(w http.ResponseWriter, r *http.Request) {
 			"only this cell's operator, with its enrollment credential, reports the edge state")
 		return
 	}
-	es, domain, denied, ok := h.edgeStateLeader(w, r)
+	es, rules, ok := h.edgeStateLeader(w, r)
 	if !ok {
 		return
 	}
@@ -106,7 +106,7 @@ func (h *handlers) postEdgeState(w http.ResponseWriter, r *http.Request) {
 		writeEdgeStateError(w, http.StatusBadRequest, edgedns.ErrCodeInvalidReport, "invalid JSON body")
 		return
 	}
-	rep, err := rep.Check(domain, denied)
+	rep, err := rep.Check(rules)
 	if err != nil {
 		writeEdgeStateError(w, http.StatusBadRequest, edgedns.ErrCodeInvalidReport, err.Error())
 		return
@@ -130,7 +130,7 @@ func (h *handlers) postEdgeState(w http.ResponseWriter, r *http.Request) {
 
 // getEdgeState answers the last report this leader took, or none.
 func (h *handlers) getEdgeState(w http.ResponseWriter, r *http.Request) {
-	es, _, _, ok := h.edgeStateLeader(w, r)
+	es, _, ok := h.edgeStateLeader(w, r)
 	if !ok {
 		return
 	}
