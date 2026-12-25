@@ -316,6 +316,26 @@ func TestRestoreHoldReleaseStoreWriteFailure(t *testing.T) {
 	}
 }
 
+// TestRestoreHoldReleaseWithNothingToConfirm: a batch that proves no row
+// placed here with the same incarnation sends no confirm. It still ends
+// the holds a delete record proves and gives the rest their reasons.
+func TestRestoreHoldReleaseWithNothingToConfirm(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _ := newServiceRuntimeHarness(t, &recordingRuntime{})
+	holdAfterReset(t, st, map[string]string{"sb-else": "inc-else", "sb-gone": "inc-gone"})
+	c := newReleaseCluster(genB)
+	c.placed = map[string]cluster.Placement{"sb-else": {SandboxID: "sb-else", OwnerNodeID: "node-b", IncarnationID: "inc-else", Version: 5}}
+	c.deleted = map[string]string{"sb-gone": "inc-gone"}
+	if svc.restoreHoldReleasePass(ctx, c) {
+		t.Fatal("a pass that decided every row asked to go again")
+	}
+	if len(c.confirms) != 0 {
+		t.Fatalf("confirms = %v, want none", c.confirms)
+	}
+	requireHold(t, st, "sb-else", store.RestoreHoldOpen, store.RestoreHoldPlacedElsewhere)
+	requireHold(t, st, "sb-gone", store.RestoreHoldReleased, store.RestoreHoldReleasedDeleteRecord)
+}
+
 // TestStartRestoreHoldRelease: off outside cluster mode and on a client
 // with no release; on a node that holds sandboxes it runs a pass at start,
 // again after a reset, again after a pass that left rows pending, and stops
