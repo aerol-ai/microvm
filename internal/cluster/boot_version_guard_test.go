@@ -44,6 +44,9 @@ type bootDisk struct {
 	// bolt keeps the log in raft-log.bolt, as a node set up before
 	// raft-wal does, instead of raft-wal.
 	bolt bool
+	// servers is the configuration the snapshots hold; empty is this
+	// server alone.
+	servers []raft.Server
 }
 
 func cmdEntry(t *testing.T, c command) raft.Log {
@@ -105,6 +108,9 @@ func writeBootDisk(t *testing.T, dir string, d bootDisk) {
 	addr, trans := raft.NewInmemTransport("127.0.0.1:1")
 	defer trans.Close()
 	conf := raft.Configuration{Servers: []raft.Server{{ID: bootTestNode, Address: addr}}}
+	if len(d.servers) > 0 {
+		conf.Servers = d.servers
+	}
 	fsm := newPlacementFSM()
 	fsm.rollout = cloneRollout(d.rollout)
 	for i := range d.log {

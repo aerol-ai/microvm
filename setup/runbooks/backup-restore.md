@@ -46,7 +46,18 @@ The helper includes:
   with wrapped custody; otherwise `credential_encryption.key` and, after a
   server-key rotation, `credential_encryption.key.ring` (both plaintext, so
   store the archive as a secret, or use wrapped custody)
-- a manifest with host, source path, and creation time
+- a manifest with host, source path, and creation time. On a node with a
+  cluster CA it also has a `cluster_id=` line: the cell's cluster id, the
+  `sha256:...` that `sandboxd init` prints and a join checks with
+  `--ca-cert-hash`. A restore that starts a new cell
+  (`--bootstrap`, below) checks it.
+- with `--with-node-tls` only: the node's certificate and private key from
+  `SB_CLUSTER_TLS_DIR`, under `node-tls/`. Use it on a node whose
+  certificate lives outside `/etc/sandboxd`, as on Kubernetes with an
+  external CA, where it is the node's cert Secret. **The archive then holds
+  the node's private key.** Keep it encrypted, and let only the people who
+  may restore the cell read the bucket. A plain restore never writes these
+  files to disk.
 
 The archive does **not** contain Docker image layers, running containers, or
 external mounted storage. Recovered sandboxes must still be recreated from
@@ -254,6 +265,58 @@ it across a restart (issue #2081;
 Do not start every survivor. Follow
 [lost-quorum-recovery.md](lost-quorum-recovery.md) after restoring the chosen
 survivor or replacement node.
+
+## Start a New Cell From Server 0's Backup
+
+`sandboxd restore --bootstrap` starts a new cell from the backup of one
+server (server 0) of a cell whose servers are all gone. It runs on server
+0's new, empty disk, with sandboxd stopped:
+
+```bash
+sudo sandboxd restore --bootstrap \
+  --input /secure/backups/sandboxd-server-0-YYYY-MM-DD.tar.gz \
+  --sha256 <the archive's SHA-256> \
+  --cluster-id sha256:<the cell's cluster ID> \
+  --node-id <server 0's node ID> \
+  --advertise <server 0's new address>
+```
+
+It checks the archive first, and writes nothing until every check passes:
+
+| Refusal | Cause |
+|---|---|
+| `ChecksumMismatch` | The file's SHA-256 is not `--sha256`: a damaged or wrong file. |
+| `TargetNotEmpty` | The disk already holds a `cluster.env`, a database or Raft files. |
+| `BadArchive` | Not a backup, or its config has no `SB_RAFT_ADVERTISE_ADDR`. |
+| `NotAServer` | The backup is of a worker: it has no Raft log. |
+| `NodeIDMismatch` | The backup is of another node than `--node-id`. |
+| `NoClusterID` | The backup has no `cluster_id=` line: take a new backup with this release. |
+| `ClusterIDMismatch` | The backup is of another cell than `--cluster-id`. |
+| `BackupTooNew` | A newer sandboxd took the backup. Restore it with that release or later. |
+| `NoNodeTLS` | `--node-tls` was given, but the backup was taken without `--with-node-tls`. |
+| `NodeTLSMismatch` | The files in `--node-tls` are not the backup's `node-tls/` files. |
+
+A refusal exits with status 3, and its last line is
+`sandboxd restore: refused (<Refusal>): <why>`. The disk is left as it was.
+
+Then it restores the files and changes the address lines in the env files
+from the old address to `--advertise`. It removes `SB_BOOTSTRAP_PEERS`,
+which names the old cell's servers. It checks that the key store opens a
+wrapped server key. Last, it writes a `peers.json` that makes this server
+the only voter. When sandboxd starts, this server leads alone, and the cell
+gets a new generation ID ([cell-generation.md](cell-generation.md)),
+because what the other servers wrote after the backup is gone. Add the
+other servers again as new nodes.
+
+`--node-tls <dir>` is for a node whose certificate lives outside
+`/etc/sandboxd` (on Kubernetes, the node's cert Secret, mounted at
+`<dir>`). Its `ca.crt`, `node.crt` and `node.key` must be the same as the
+backup's `node-tls/` files. The restore never writes these files to disk:
+the Secret is their only place.
+
+If the run stops part way (the pod or the machine died), sandboxd refuses
+to start on this disk, and says so. Run the same command again. It starts
+over and ends the same as one clean run.
 
 ## After a Control Cell Restore: Re-apply Revocations
 

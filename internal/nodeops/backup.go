@@ -6,6 +6,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -62,8 +66,15 @@ type BackupOptions struct {
 	Stop bool
 	// Version is the running sandboxd's, for the manifest.
 	Version string
-	Host    Host
-	Out     io.Writer
+	// WithNodeTLS adds this node's certificate folder (SB_CLUSTER_TLS_DIR:
+	// ca.crt, node.crt and node.key) as node-tls/. On Kubernetes with an
+	// external CA that folder is the node's cert Secret, outside etc, and
+	// a restore of a new cell needs its key back (BootstrapFromBackup). It
+	// puts a node private key in the archive, so it is asked for, never
+	// the default.
+	WithNodeTLS bool
+	Host        Host
+	Out         io.Writer
 
 	now      func() time.Time
 	hostname func() (string, error)
@@ -112,6 +123,9 @@ func Backup(ctx context.Context, o BackupOptions) (res BackupResult, err error) 
 		return res, err
 	}
 	o.ConfigDir = node.ConfigDir
+	if o.WithNodeTLS && node.ClusterTLSDir == "" {
+		return res, usageErr("--with-node-tls needs SB_CLUSTER_TLS_DIR: this node keeps its certificate in %s, which the backup carries anyway", node.ConfigDir)
+	}
 	fill(&o.StateDB, node.StateDB)
 	fill(&o.RaftDir, node.RaftDir)
 	fill(&o.KeyFile, node.KeyFile)
@@ -222,6 +236,17 @@ func Backup(ctx context.Context, o BackupOptions) (res BackupResult, err error) 
 		srcs = m.file(srcs, archiveLib+"/"+ringName, o.KeyRing, false)
 	}
 	m.add("sandboxd_version", o.Version)
+	// The cluster id names the cell this backup may start again
+	// (BootstrapFromBackup). On Kubernetes the CA bundle it hashes is
+	// mounted outside etc, so the archive would not hold it otherwise.
+	if id := clusterIDOf(node); id != "" {
+		m.add("cluster_id", id)
+	}
+	if o.WithNodeTLS {
+		if srcs, err = nodeTLSSources(srcs, &m, node.ClusterTLSDir, work); err != nil {
+			return res, err
+		}
+	}
 	if res.DBBytes > 0 {
 		m.add("state_db_copy", "vacuum_into")
 		m.add("state_db_bytes", fmt.Sprint(res.DBBytes))
@@ -250,6 +275,97 @@ func (o *BackupOptions) defaults() {
 	}
 	if o.hostname == nil {
 		o.hostname = os.Hostname
+	}
+}
+
+// The node-tls/ folder of an archive taken with WithNodeTLS: the files
+// the operator mounts from the node's cert Secret (useNodeCert), under the
+// names sandboxd reads.
+const archiveNodeTLS = "node-tls"
+
+var nodeTLSFiles = []string{"ca.crt", "node.crt", "node.key"}
+
+// maxNodeTLSBytes bounds one node-tls file, read into memory on both
+// sides; a PEM certificate chain or key is a few KiB.
+const maxNodeTLSBytes = 64 << 10
+
+// nodeTLSSources copies the node's certificate files into work and adds
+// the copies. A Secret volume's files are links into a hidden folder the
+// kubelet swaps on update: copying through the link takes one version of
+// each, and the archive holds plain files.
+func nodeTLSSources(srcs []source, m *manifest, dir, work string) ([]source, error) {
+	for _, f := range nodeTLSFiles {
+		p := filepath.Join(dir, f)
+		raw, err := readBounded(p, maxNodeTLSBytes)
+		if err != nil {
+			return srcs, fmt.Errorf("--with-node-tls: %w", err)
+		}
+		cp := filepath.Join(work, "node-tls-"+f)
+		if err := os.WriteFile(cp, raw, 0o600); err != nil {
+			return srcs, err
+		}
+		m.add("included", p)
+		srcs = append(srcs, source{name: archiveNodeTLS + "/" + f, path: cp, content: cp})
+	}
+	return srcs, nil
+}
+
+// readBounded reads a file of at most limit bytes.
+func readBounded(p string, limit int64) ([]byte, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit {
+		return nil, fmt.Errorf("%s is larger than %d bytes", p, limit)
+	}
+	return raw, nil
+}
+
+// clusterIDOf is the cluster id of the node's cell: the hash of the first
+// certificate in its CA bundle (cluster.CACertHash, the same bundle the
+// cluster loads: the TLS folder's ca.crt, else the CA folder's). "" when
+// the node has no readable bundle (a single node).
+func clusterIDOf(node Node) string {
+	for _, dir := range []string{node.ClusterTLSDir, node.ClusterCADir} {
+		if dir == "" {
+			continue
+		}
+		raw, err := readBounded(filepath.Join(dir, "ca.crt"), maxNodeTLSBytes)
+		if err != nil {
+			continue
+		}
+		if id := caHashPEM(raw); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+// caHashPEM is cluster.CACertHash of the first certificate in a PEM
+// bundle: "sha256:<hex>" over its SubjectPublicKeyInfo. nodeops does not
+// import internal/cluster (TestClusterIDMatchesTheCluster pins the two).
+func caHashPEM(raw []byte) string {
+	for {
+		var block *pem.Block
+		block, raw = pem.Decode(raw)
+		if block == nil {
+			return ""
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return ""
+		}
+		sum := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+		return "sha256:" + hex.EncodeToString(sum[:])
 	}
 }
 
