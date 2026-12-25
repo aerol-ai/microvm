@@ -357,6 +357,39 @@ func TestHostPortForwardingOffRetriesAFailedFlush(t *testing.T) {
 	}
 }
 
+// The kernel forwarder takes the flushes an earlier boot could not finish,
+// and says so. A bad owed file never stops the boot: its bad lines are
+// logged and dropped. Once the flush works the file is gone.
+func TestKernelForwarderTakesOwedFlushes(t *testing.T) {
+	cfg := config.Config{DBPath: filepath.Join(t.TempDir(), "state.db")}
+	if err := os.WriteFile(hostPortOwedPath(cfg), []byte("22000\nnot-a-port\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var log []string
+	flagOffNode(t, true, newKernelRules(t, &log), nil)
+	rec := &levelRecorder{}
+	f, ok := newHostPortForwarder(cfg, slog.New(rec)).(*hostport.Forwarder)
+	if !ok {
+		t.Fatal("no kernel forwarder")
+	}
+	if got := f.Owed(); !slices.Equal(got, []int{22000}) {
+		t.Fatalf("owed %v, want [22000]", got)
+	}
+	warns := strings.Join(recordsWithAttrs(rec, slog.LevelWarn), "\n")
+	if !strings.Contains(warns, "not-a-port") || !strings.Contains(warns, "flushing them again") {
+		t.Fatalf("warnings %q, want the bad line and the owed ports named", warns)
+	}
+	if err := f.Clear(); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(log, ","); got != "flush 22000" {
+		t.Fatalf("order %s, want flush 22000", got)
+	}
+	if _, err := os.Stat(hostPortOwedPath(cfg)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the owed file stayed: %v", err)
+	}
+}
+
 // recordsWithAttrs is levelRecorder.at with each record's attributes.
 func recordsWithAttrs(r *levelRecorder, min slog.Level) []string {
 	r.mu.Lock()

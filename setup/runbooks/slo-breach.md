@@ -229,6 +229,28 @@ less often and honour `Retry-After`. Raise its share only for a legitimate
 bursty client; `SB_API_LIST_MAX_INFLIGHT_PER_TENANT=0` turns the per-tenant
 share off (one tenant may then take every slot again).
 
+### Owed conntrack flushes
+
+`SandboxdHostPortFlushOwed` means `aerolvm_hostport_flush_owed` has been above
+0 for 30 minutes. When sandboxd removes a raw-TCP host port's forwarding
+rules, it also flushes the kernel's tracked connections for that port, so
+connections that were already open stop reaching the old destination. Here
+the rules are gone but the flush failed. The ports wait in
+`hostport_owed_flushes`, next to the state database, and sandboxd flushes
+them again on the next removal of the port and on every boot. Until then
+the node does not turn ingress proxy routing on or off (the rollback
+marker stays set).
+
+```bash
+sudo journalctl -u sandboxd --since "1 hour ago" --no-pager | grep -E 'conntrack flush failed|owed conntrack'
+```
+
+A flush needs `CAP_NET_ADMIN`; the error says why it failed, for example
+`operation not permitted`. Fix the cause, then restart sandboxd: the boot
+flushes the owed ports, the file goes away, and the gauge drops to 0. A
+host with no conntrack at all has nothing to flush and does not raise this
+alert. Do not delete the file by hand while the cause is still there.
+
 ## Secret Failure Checks
 
 ```bash

@@ -240,6 +240,17 @@ groups:
           description: "Requests are reaching nodes that cannot resolve a usable owner URL. Check gossip convergence and advertise URLs."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/slo-breach.md"
 
+      - alert: SandboxdHostPortFlushOwed
+        expr: max by (instance) (aerolvm_hostport_flush_owed) > 0
+        for: 30m
+        labels:
+          severity: warning
+          component: ingress
+        annotations:
+          summary: "sandboxd owes conntrack flushes for removed host ports"
+          description: "{{ $labels.instance }}: some raw-TCP host ports lost their forwarding rules, but the kernel's tracked connections for them could not be flushed, so connections that were open then may still reach their old destination. sandboxd tries again on the next removal of the port and on every boot, and does not turn ingress proxy routing on or off until the flush works. Look for 'conntrack flush failed' in the sandboxd log."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/slo-breach.md#owed-conntrack-flushes"
+
       - alert: SandboxdOwnerForwardErrors
         expr: sum(rate(aerolvm_owner_forward_errors_total[5m])) > 0
         for: 5m
