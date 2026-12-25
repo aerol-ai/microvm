@@ -353,8 +353,32 @@ func TestCheckRenewal(t *testing.T) {
 	// No key usage extension allows every use: wider than any list.
 	// CheckRenewal stops such a CA earlier (it may not sign), so NoWider
 	// is asked alone.
-	if err := NoWider(p.renew(t, &p.subKey.PublicKey, func(c *x509.Certificate) { c.KeyUsage = 0 }), p.sub); err == nil || !strings.Contains(err.Error(), "key usages") {
+	if err := NoWider(p.renew(t, &p.subKey.PublicKey, func(c *x509.Certificate) { c.KeyUsage = 0 }), p.sub); err == nil ||
+		!strings.Contains(err.Error(), "allows key usages the current one does not: every key usage (it has no key usage extension)") {
 		t.Fatalf("no key usage: %v", err)
+	}
+}
+
+// TestKeyUsageNames: a refusal names the usages, not "KeyUsage(97)",
+// which is what x509.KeyUsage's own String gives a set of them.
+func TestKeyUsageNames(t *testing.T) {
+	for _, tc := range []struct {
+		ku   x509.KeyUsage
+		want string
+	}{
+		{0, "none"},
+		{x509.KeyUsageCertSign, "keyCertSign"},
+		{x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign | x509.KeyUsageCRLSign, "digitalSignature, keyCertSign, cRLSign"},
+		{x509.KeyUsageDecipherOnly | x509.KeyUsageKeyEncipherment, "keyEncipherment, decipherOnly"},
+	} {
+		if got := keyUsageNames(tc.ku); got != tc.want {
+			t.Errorf("keyUsageNames(%d) = %q; want %q", tc.ku, got, tc.want)
+		}
+	}
+	old := &x509.Certificate{KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign}
+	err := NoWider(&x509.Certificate{KeyUsage: old.KeyUsage | x509.KeyUsageDigitalSignature}, old)
+	if err == nil || err.Error() != "the signed certificate allows key usages the current one does not: digitalSignature (the current one allows keyCertSign, cRLSign)" {
+		t.Fatalf("NoWider = %v", err)
 	}
 }
 
