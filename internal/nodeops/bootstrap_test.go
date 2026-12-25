@@ -66,6 +66,9 @@ type cellOpts struct {
 	version     string
 	clusterEnv  string
 	nodeKeyLink bool // node.key as a Secret volume has it: a link into ..data
+	// peersFolder makes raft/gossip-peers.json a folder with a file in it,
+	// which the bootstrap cannot remove.
+	peersFolder bool
 }
 
 func newCellBackup(t *testing.T, c cellOpts) cellBackup {
@@ -101,6 +104,13 @@ func newCellBackup(t *testing.T, c cellOpts) cellBackup {
 	makeDB(t, filepath.Join(src.lib, "state.db"), "sandbox-1", "sandbox-2")
 	write(t, filepath.Join(src.lib, "raft", "raft-stable.bolt"), "stable")
 	write(t, filepath.Join(src.lib, "raft", "snapshots", "1-2-3", "state.bin"), "snap")
+	// The old cell's members, as a running server remembers them.
+	if c.peersFolder {
+		write(t, filepath.Join(src.lib, "raft", "gossip-peers.json", "x"), "x")
+	} else {
+		write(t, filepath.Join(src.lib, "raft", "gossip-peers.json"), `["10.0.0.6:7001"]`)
+	}
+	write(t, filepath.Join(src.lib, "raft", "gossip-members.json"), `["10.0.0.9:7001"]`)
 	o := BackupOptions{WithNodeTLS: !c.noCA && !c.noNodeTLS, Version: c.version}
 	if o.Version == "" {
 		o.Version = "v0.8.0"
@@ -230,6 +240,16 @@ func TestBootstrapFromBackup(t *testing.T) {
 	}
 	if got := strings.Join(res.Rehomed, ","); got != "SB_API_ADVERTISE_URL,SB_RAFT_ADVERTISE_ADDR,SB_GOSSIP_ADVERTISE_ADDR,SB_BOOTSTRAP_PEERS,SB_CLUSTER_INTERNAL_ADVERTISE" {
 		t.Errorf("rehomed = %s", got)
+	}
+	// From the old cell's gossip addresses, the new server would join the
+	// old cell's gossip when both run in one network (a drill).
+	if got := strings.Join(res.Forgot, ","); got != "gossip-peers.json,gossip-members.json" {
+		t.Errorf("forgot = %s", got)
+	}
+	for _, f := range oldGossipCaches {
+		if exists(filepath.Join(lib, "raft", f)) {
+			t.Errorf("raft/%s survived: the server would dial the old cell", f)
+		}
 	}
 	if exists(filepath.Join(lib, BootstrapMarker)) {
 		t.Error("the in-progress marker is still there: sandboxd would not start")
@@ -471,6 +491,22 @@ func TestBootstrapVerifiesAWrappedKey(t *testing.T) {
 	o.VerifyKey = func(context.Context, string) error { t.Error("verified a file-custody key"); return nil }
 	if _, out, err := bootstrap(t, o); err != nil {
 		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
+// A gossip cache it cannot remove stops the run with the disk marked: the
+// server must not start with the old cell's addresses.
+func TestBootstrapStopsWhenAGossipCacheStays(t *testing.T) {
+	b := newCellBackup(t, cellOpts{peersFolder: true})
+	dst := t.TempDir()
+	o := b.opts(t)
+	o.TargetRoot = dst
+	_, out, err := bootstrap(t, o)
+	if err == nil || !strings.Contains(err.Error(), "forget the old cell's gossip peers") {
+		t.Fatalf("err = %v\n%s", err, out)
+	}
+	if BootstrapInProgress(filepath.Join(dst, "var", "lib", "sandboxd")) == nil {
+		t.Fatal("the disk is not marked")
 	}
 }
 

@@ -101,7 +101,14 @@ type BootstrapResult struct {
 	// Rehomed lists the env keys written again for Advertise, and
 	// SB_BOOTSTRAP_PEERS when it was dropped.
 	Rehomed []string
+	// Forgot lists the gossip caches removed from the Raft folder.
+	Forgot []string
 }
+
+// oldGossipCaches are the files in the Raft folder where a server
+// remembers other members' gossip addresses (internal/cluster
+// gossipPeerCacheFile and gossipMemberCacheFile).
+var oldGossipCaches = []string{"gossip-peers.json", "gossip-members.json"}
 
 var sha256Hex = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 
@@ -195,6 +202,23 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 	}
 	if len(res.Rehomed) > 0 {
 		fmt.Fprintf(o.Out, "rehomed to %s: %s\n", o.Advertise, strings.Join(res.Rehomed, ", "))
+	}
+	// The gossip caches name the old cell's members by address. A drill
+	// restores beside the live cell, in the same network and with the
+	// same gossip key: from these files the new server would join the old
+	// cell's gossip, and its leader would see the old servers. They are
+	// caches (internal/cluster gossip_peer_cache.go), so dropping them
+	// loses nothing the new cell needs.
+	for _, f := range oldGossipCaches {
+		p := filepath.Join(state, "raft", f)
+		if err := os.Remove(p); err == nil {
+			res.Forgot = append(res.Forgot, f)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return res, fmt.Errorf("forget the old cell's gossip peers: %w", err)
+		}
+	}
+	if len(res.Forgot) > 0 {
+		fmt.Fprintf(o.Out, "forgot the old cell's gossip peers: %s\n", strings.Join(res.Forgot, ", "))
 	}
 	if err := o.stop("rehomed"); err != nil {
 		return res, err

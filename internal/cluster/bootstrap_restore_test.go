@@ -13,6 +13,16 @@ import (
 	"github.com/aerol-ai/microvm/internal/raftlogdir"
 )
 
+// TestBootstrapForgetsTheseGossipCaches: `sandboxd restore --bootstrap`
+// removes the gossip caches by name (nodeops oldGossipCaches), so a server
+// restored beside the old cell does not join its gossip. A rename here
+// must be made there too.
+func TestBootstrapForgetsTheseGossipCaches(t *testing.T) {
+	if gossipPeerCacheFile != "gossip-peers.json" || gossipMemberCacheFile != "gossip-members.json" {
+		t.Fatalf("the gossip caches are now %s and %s: update oldGossipCaches in internal/nodeops/bootstrap.go", gossipPeerCacheFile, gossipMemberCacheFile)
+	}
+}
+
 // TestBootstrapFromBackupLeadsAlone pins what `sandboxd restore
 // --bootstrap` (internal/nodeops/bootstrap.go) leaves on a new cell's
 // server 0, against real Raft: the old cell's Raft files, whose
