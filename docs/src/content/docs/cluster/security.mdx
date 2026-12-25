@@ -98,7 +98,7 @@ Make one on the orchestrator with the admin token, one for each remote install:
 aerolvm token create --name cell-1-enrollment --role enrollment --team '*' --expires-in 30d
 ```
 
-Put the token in a Secret in your cluster, under the key `token`. Name that Secret in `cluster.orchestrator.remote.enrollmentSecret`. The token works only on the orchestrator that made it. To replace it, make a new one, update the Secret, then cancel the old one with `aerolvm token revoke`.
+Put the token in a Secret in your cluster, under the key `token`. Name that Secret in `cluster.orchestrator.remote.enrollmentSecret`. A cell made from Aerol's console gets its credential another way: the operator [trades a one-time token](/kubernetes/security/#enroll-a-cell-from-aerols-console) for it. The token works only on the orchestrator that made it. To replace it, make a new one, update the Secret, then cancel the old one with `aerolvm token revoke`.
 
 The orchestrator makes an enrollment token only once every server runs this release. Until then, `aerolvm token create --role enrollment` gets an error and nothing is made, whichever server takes the call.
 

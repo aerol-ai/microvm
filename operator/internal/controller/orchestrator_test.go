@@ -186,7 +186,7 @@ func TestRefuseOrchestrator(t *testing.T) {
 		{"remote endpoint twice", remoteCluster, func(c *v1.AerolCluster) {
 			c.Spec.Orchestrator.Remote.Endpoints = []string{"link.cell-1.example:443", " link.cell-1.example:443"}
 		}, "is listed twice"},
-		{"remote no enrollment", remoteCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.Remote.EnrollmentSecret.Name = "" }, "enrollmentSecret.name is empty"},
+		{"remote no enrollment", remoteCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.Remote.EnrollmentSecret.Name = "" }, "needs enrollmentTokenSecret (the one-time token from Aerol's console) or enrollmentSecret"},
 		{"remote empty CA name", remoteCluster, func(c *v1.AerolCluster) {
 			c.Spec.Orchestrator.Remote.CABundleSecret = &corev1.LocalObjectReference{}
 		}, "caBundleSecret.name is empty"},
@@ -1386,11 +1386,12 @@ func hasEnv(env []corev1.EnvVar, name string) bool {
 }
 
 // The chart renders each BYOC shape as an AerolCluster the operator
-// takes: CI renders both, and a trial control-only cell (test.yml), and
-// this runs the operator's checks on them.
+// takes: CI renders them, and a trial control-only cell (test.yml), and
+// this runs the operator's checks on them. The remote shape twice: with a
+// credential, and with an enrollment token from Aerol's console.
 func TestChartRendersBothShapes(t *testing.T) {
-	for env, want := range map[string]string{"AEROLVM_CHART_CLUSTER_REMOTE": shapeRemote, "AEROLVM_CHART_CLUSTER_CONTROLONLY": shapeControlOnly,
-		"AEROLVM_CHART_CLUSTER_TRIAL": shapeControlOnly} {
+	for env, want := range map[string]string{"AEROLVM_CHART_CLUSTER_REMOTE": shapeRemote, "AEROLVM_CHART_CLUSTER_REMOTE_TOKEN": shapeRemote,
+		"AEROLVM_CHART_CLUSTER_CONTROLONLY": shapeControlOnly, "AEROLVM_CHART_CLUSTER_TRIAL": shapeControlOnly} {
 		path := os.Getenv(env)
 		if path == "" {
 			t.Logf("%s not set: no rendered chart to check", env)
@@ -1429,6 +1430,11 @@ func TestChartRendersBothShapes(t *testing.T) {
 				t.Fatalf("%s: subCAIssuerRef = %+v", env, ref)
 			}
 			remoteGatewayKeepsItsToken(t, string(raw), c)
+			ro := c.Spec.Orchestrator.Remote
+			if token := env == "AEROLVM_CHART_CLUSTER_REMOTE_TOKEN"; token != enrollmentMode(c) ||
+				token && (ro.EnrollURL != "https://enroll.aerol.example" || ro.DataPlaneCASecret == nil || len(rolePins(c).Orchestrator) != 0) {
+				t.Fatalf("%s: enrollment = %v, %+v, pins %+v", env, enrollmentMode(c), ro, rolePins(c))
+			}
 		}
 	}
 }

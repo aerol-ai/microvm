@@ -256,8 +256,8 @@ func refuseOrchestrator(c *v1.AerolCluster) string {
 		if why := checkLinkEndpoints("orchestrator.remote.endpoints", r.Endpoints, true); why != "" {
 			return why
 		}
-		if r.EnrollmentSecret.Name == "" {
-			return "orchestrator.remote.enrollmentSecret.name is empty"
+		if why := checkEnrollment(c, r); why != "" {
+			return why
 		}
 		if r.CABundleSecret != nil && r.CABundleSecret.Name == "" {
 			return "orchestrator.remote.caBundleSecret.name is empty"
@@ -403,17 +403,32 @@ func (r *ClusterReconciler) recordShape(c *v1.AerolCluster) {
 
 // remoteCredentials is the operator's enrollment credential on the remote
 // cell, and the CA bundle it trusts the cell's API by.
+//
+// A cell that traded an enrollment token reads both from the Secret the
+// trade wrote (EnrollmentCredentialSecret); a caBundleSecret given in the
+// spec still wins for the bundle.
 func remoteCredentials(ctx context.Context, rd client.Reader, c *v1.AerolCluster) (Credentials, error) {
 	ro := remoteOrchestrator(c)
+	name := ro.EnrollmentSecret.Name
+	if enrollmentMode(c) {
+		name = EnrollmentCredentialSecret(c.Name)
+	}
 	var s corev1.Secret
-	if err := rd.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: ro.EnrollmentSecret.Name}, &s); err != nil {
+	if err := rd.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: name}, &s); err != nil {
 		return Credentials{}, fmt.Errorf("the enrollment credential: %w", err)
 	}
 	tok := strings.TrimSpace(string(s.Data[EnrollmentTokenKey]))
 	if tok == "" {
-		return Credentials{}, fmt.Errorf("secret %s has no %q", ro.EnrollmentSecret.Name, EnrollmentTokenKey)
+		return Credentials{}, fmt.Errorf("secret %s has no %q", name, EnrollmentTokenKey)
 	}
 	cred := Credentials{Token: tok}
+	if enrollmentMode(c) && ro.CABundleSecret == nil && len(s.Data[CABundleKey]) > 0 {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(s.Data[CABundleKey]) {
+			return Credentials{}, fmt.Errorf("secret %s holds no PEM certificate under %q", name, CABundleKey)
+		}
+		cred.CABundle = string(s.Data[CABundleKey])
+	}
 	if ref := ro.CABundleSecret; ref != nil {
 		var ca corev1.Secret
 		if err := rd.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: ref.Name}, &ca); err != nil {

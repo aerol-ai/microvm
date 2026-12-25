@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -48,11 +49,20 @@ func CAPinsConfigMap(cluster string) string { return cluster + "-ca-pins" }
 
 var pinPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
+// rolePins is the cell's role pins: the spec's, and on a remote cell that
+// traded an enrollment token, the sub-CA the operator had signed added to
+// orchestrator (enroll.go). The spec is never changed.
 func rolePins(c *v1.AerolCluster) *v1.RolePinsSpec {
-	if ca := c.Spec.Security.ExternalCA; ca != nil {
-		return ca.RolePins
+	ca := c.Spec.Security.ExternalCA
+	if ca == nil || ca.RolePins == nil {
+		return nil
 	}
-	return nil
+	if pin := enrolledPin(c); pin != "" && !slices.Contains(ca.RolePins.Orchestrator, pin) {
+		p := *ca.RolePins
+		p.Orchestrator = append(slices.Clone(p.Orchestrator), pin)
+		return &p
+	}
+	return ca.RolePins
 }
 
 // insecureNoRolePins: a lab remote cell, which runs with no role pins.
@@ -64,7 +74,11 @@ func insecureNoRolePins(c *v1.AerolCluster) bool {
 // (internal/config/ca_pins.go), so a cell the nodes would refuse at start
 // is refused before any pod. The CRD checks the form too; this also holds
 // for a CRD older than the operator.
-func checkRolePins(p *v1.RolePinsSpec) string {
+//
+// awaitsEnrollment lets orchestrator be empty: a cell that trades an
+// enrollment token pins the sub-CA it has signed, which it has only once
+// the trade gets that far.
+func checkRolePins(p *v1.RolePinsSpec, awaitsEnrollment bool) string {
 	if p == nil {
 		return ""
 	}
@@ -73,7 +87,7 @@ func checkRolePins(p *v1.RolePinsSpec) string {
 		name string
 		pins []string
 	}{{"orchestrator", p.Orchestrator}, {"dataPlane", p.DataPlane}} {
-		if len(l.pins) == 0 {
+		if len(l.pins) == 0 && !(awaitsEnrollment && l.name == "orchestrator") {
 			return "security.externalCA.rolePins." + l.name + " is empty: list at least one CA"
 		}
 		for _, pin := range l.pins {
@@ -128,7 +142,9 @@ func caPinsFile(p *v1.RolePinsSpec) (string, error) {
 // until they are replaced.
 func (r *ClusterReconciler) syncCAPins(ctx context.Context, c *v1.AerolCluster) error {
 	p := rolePins(c)
-	if p == nil {
+	if p == nil || len(p.Orchestrator) == 0 {
+		// No pins, or an enrollment that has not signed the sub-CA yet:
+		// sandboxd refuses an empty list, and no node runs before it.
 		return nil
 	}
 	body, err := caPinsFile(p)

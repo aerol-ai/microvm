@@ -55,8 +55,27 @@ start, so every pod would crash-loop: refused here instead. */}}
 {{- if not $remote.endpoints }}
 {{- fail "cluster.orchestrator.remote needs endpoints, the orchestrator's link addresses (host:port)" }}
 {{- end }}
-{{- if not $remote.enrollmentSecret }}
-{{- fail "cluster.orchestrator.remote needs enrollmentSecret, the Secret holding this install's enrollment credential" }}
+{{- /* Phase 5: a cell made from Aerol's console starts with a one-time
+token the operator trades for its credential; one made by hand starts
+with the credential. */}}
+{{- if and $remote.enrollmentSecret $remote.enrollmentTokenSecret }}
+{{- fail "cluster.orchestrator.remote.enrollmentSecret and enrollmentTokenSecret are both set: use the token from Aerol's console, or a credential, not both" }}
+{{- end }}
+{{- if not (or $remote.enrollmentSecret $remote.enrollmentTokenSecret) }}
+{{- fail "cluster.orchestrator.remote needs enrollmentTokenSecret (the Secret holding the one-time token from Aerol's console) or enrollmentSecret (the Secret holding this install's enrollment credential)" }}
+{{- end }}
+{{- if $remote.enrollmentTokenSecret }}
+{{- if not (regexMatch "^https://[^\\s/]+(/.*)?$" ($remote.enrollURL | default "")) }}
+{{- fail "cluster.orchestrator.remote.enrollmentTokenSecret needs enrollURL, the https:// enrollment service the token is traded at (Aerol's console gives it)" }}
+{{- end }}
+{{- if not $remote.dataPlaneCASecret }}
+{{- fail "cluster.orchestrator.remote.enrollmentTokenSecret needs dataPlaneCASecret: a Secret whose ca.crt is your data-plane CA, then any CA above it, your root last. The operator sends them with the signed sub-CA" }}
+{{- end }}
+{{- if $remote.insecureNoRolePins }}
+{{- fail "cluster.orchestrator.remote.insecureNoRolePins cannot go with enrollmentTokenSecret: the enrollment pins the orchestrator's sub-CA, and your data-plane CA must be on cluster.externalCA.rolePins.dataPlane" }}
+{{- end }}
+{{- else if or $remote.enrollURL $remote.dataPlaneCASecret }}
+{{- fail "cluster.orchestrator.remote.enrollURL and dataPlaneCASecret are for enrollmentTokenSecret only" }}
 {{- end }}
 {{- if and (hasPrefix "http://" $remote.apiURL) (not $remote.insecureAPI) }}
 {{- fail "cluster.orchestrator.remote.apiURL is http://: the enrollment credential would cross the network in the clear; use https://, or insecureAPI: true for a lab on one machine" }}
@@ -80,7 +99,10 @@ start, so every pod would crash-loop: refused here instead. */}}
 {{- end }}
 {{- /* Phase 4h: the orchestrator's CA is not the customer's, so a remote
 cell pins which CA signs which role; only a lab runs without. */}}
-{{- $pinned := and .Values.cluster.externalCA.issuerRef.name (.Values.cluster.externalCA.rolePins | default dict).orchestrator }}
+{{- /* With an enrollment token the operator pins the sub-CA it has signed,
+so the orchestrator list may be empty; the data-plane one may not. */}}
+{{- $pins := .Values.cluster.externalCA.rolePins | default dict }}
+{{- $pinned := and .Values.cluster.externalCA.issuerRef.name (ternary $pins.dataPlane $pins.orchestrator (not (empty $remote.enrollmentTokenSecret))) }}
 {{- if and $pinned $remote.insecureNoRolePins }}
 {{- fail "cluster.externalCA.rolePins and cluster.orchestrator.remote.insecureNoRolePins are both set: use one" }}
 {{- end }}
@@ -99,11 +121,11 @@ to start: only a remote or a control-only cell has one side. */}}
 {{- if not (or $isRemote $controlOnly) }}
 {{- fail "cluster.externalCA.rolePins is for a remote cell (cluster.orchestrator.remote) or a control-only one (cluster.orchestrator.controlOnly): this cell's servers, gateways and workers all get their certificates from the one issuer, and no CA may be on both lists" }}
 {{- end }}
-{{- if not (and .orchestrator .dataPlane) }}
-{{- fail "cluster.externalCA.rolePins needs both orchestrator and dataPlane, each with at least one CA" }}
+{{- if not (and (or .orchestrator (and $isRemote $remote.enrollmentTokenSecret)) .dataPlane) }}
+{{- fail "cluster.externalCA.rolePins needs both orchestrator and dataPlane, each with at least one CA (orchestrator may be empty with cluster.orchestrator.remote.enrollmentTokenSecret)" }}
 {{- end }}
 {{- $seen := dict }}
-{{- range concat .orchestrator .dataPlane }}
+{{- range concat (.orchestrator | default list) .dataPlane }}
 {{- if not (regexMatch "^sha256:[0-9a-f]{64}$" .) }}
 {{- fail (printf "cluster.externalCA.rolePins: %q is not sha256: and 64 lower-case hex digits" .) }}
 {{- end }}
@@ -405,8 +427,17 @@ spec:
         {{- range $remote.endpoints }}
         - {{ . | quote }}
         {{- end }}
+      {{- with $remote.enrollmentSecret }}
       enrollmentSecret:
-        name: {{ $remote.enrollmentSecret | quote }}
+        name: {{ . | quote }}
+      {{- end }}
+      {{- with $remote.enrollmentTokenSecret }}
+      enrollmentTokenSecret:
+        name: {{ . | quote }}
+      enrollURL: {{ $remote.enrollURL | quote }}
+      dataPlaneCASecret:
+        name: {{ $remote.dataPlaneCASecret | quote }}
+      {{- end }}
       {{- with $remote.caBundleSecret }}
       caBundleSecret:
         name: {{ . | quote }}
@@ -485,12 +516,14 @@ spec:
         kind: {{ .kind | default "ClusterIssuer" }}
         name: {{ .name | quote }}
       {{- with ($.Values.cluster.externalCA.rolePins | default dict) }}
-      {{- if .orchestrator }}
+      {{- if or .orchestrator .dataPlane }}
       rolePins:
+        {{- with .orchestrator }}
         orchestrator:
-          {{- range .orchestrator }}
+          {{- range . }}
           - {{ . | quote }}
           {{- end }}
+        {{- end }}
         dataPlane:
           {{- range .dataPlane }}
           - {{ . | quote }}

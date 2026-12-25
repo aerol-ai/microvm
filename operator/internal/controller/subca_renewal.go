@@ -739,7 +739,7 @@ func (r *ClusterReconciler) signRemoteSubCA(ctx context.Context, c *v1.AerolClus
 	}
 	why := "spec.orchestrator.remote.subCAIssuerRef is not set"
 	if ref := remoteOrchestrator(c).SubCAIssuerRef; ref != nil && ref.Name != "" {
-		issued, reason, err := r.subCAFromIssuer(ctx, c, *ref, rec, current[0], check)
+		issued, reason, err := r.subCAFromIssuer(ctx, c, *ref, renewalRequest(c, rec, current[0]), check)
 		if err != nil {
 			return err
 		}
@@ -839,16 +839,43 @@ func pinned(list []string, hash string) bool {
 	return false
 }
 
-// subCAFromIssuer asks the sub-CA issuer for the renewal: one
-// CertificateRequest per renewal, found by its label. It answers the
-// signed certificate once it is ready and passes check; a reason when the
-// person must sign instead; neither while it waits.
-func (r *ClusterReconciler) subCAFromIssuer(ctx context.Context, c *v1.AerolCluster, ref v1.IssuerRef, rec *subcawire.Renewal, current *x509.Certificate, check func([]*x509.Certificate) error) (string, string, error) {
+// subCARequest is one sub-CA CertificateRequest the operator asks the
+// sub-CA issuer for: a renewal's, or the first signing's at enrollment.
+type subCARequest struct {
+	// id names it: the renewal ID, or a hash of the enrollment's CSR. The
+	// request carries it whole in annotation, and its first 32 digits in
+	// label (a label holds 63).
+	id, csr           string
+	label, annotation string
+	// name is the CertificateRequest's name.
+	name string
+	// usages is spec.usages: exactly the CSR's, or cert-manager refuses.
+	usages []any
+	// what names it in events: "the orchestrator sub-CA's renewal".
+	what string
+	// waits is the reason of the event sent while it waits for approval.
+	waits string
+}
+
+// renewalRequest is rec's request, with current's usages.
+func renewalRequest(c *v1.AerolCluster, rec *subcawire.Renewal, current *x509.Certificate) subCARequest {
+	return subCARequest{
+		id: rec.ID, csr: rec.CSR, label: LabelSubCARenewal, annotation: annotationSubCARenewal,
+		name: fmt.Sprintf("%s-sub-ca-%s", c.Name, rec.ID[:12]), usages: subCAUsages(current),
+		what: "the orchestrator sub-CA's renewal", waits: "SubCARenewalWaits",
+	}
+}
+
+// subCAFromIssuer asks the sub-CA issuer for req: one CertificateRequest,
+// found by its label. It answers the signed certificate once it is ready
+// and passes check; a reason when the person must sign instead; neither
+// while it waits.
+func (r *ClusterReconciler) subCAFromIssuer(ctx context.Context, c *v1.AerolCluster, ref v1.IssuerRef, req subCARequest, check func([]*x509.Certificate) error) (string, string, error) {
 	list := &unstructured.UnstructuredList{}
 	list.SetGroupVersionKind(certificateRequestGVK.GroupVersion().WithKind("CertificateRequestList"))
 	// Past the cache: the namespace holds every node certificate's
-	// requests too, and this one is looked for only while a renewal is open.
-	if err := r.apiReader().List(ctx, list, client.InNamespace(c.Namespace), client.MatchingLabels{LabelSubCARenewal: rec.ID[:32]}); err != nil {
+	// requests too, and this one is looked for only while it is open.
+	if err := r.apiReader().List(ctx, list, client.InNamespace(c.Namespace), client.MatchingLabels{req.label: req.id[:32]}); err != nil {
 		if meta.IsNoMatchError(err) {
 			return "", "cert-manager is not installed (no CertificateRequest kind)", nil
 		}
@@ -859,12 +886,12 @@ func (r *ClusterReconciler) subCAFromIssuer(ctx context.Context, c *v1.AerolClus
 	}
 	var cr *unstructured.Unstructured
 	for i := range list.Items {
-		if list.Items[i].GetAnnotations()[annotationSubCARenewal] == rec.ID {
+		if list.Items[i].GetAnnotations()[req.annotation] == req.id {
 			cr = &list.Items[i]
 		}
 	}
 	if cr == nil {
-		want := subCACertificateRequest(c, ref, rec, current)
+		want := subCACertificateRequest(c, ref, req)
 		if err := controllerutil.SetOwnerReference(c, want, r.Scheme); err != nil {
 			return "", "", err
 		}
@@ -884,8 +911,8 @@ func (r *ClusterReconciler) subCAFromIssuer(ctx context.Context, c *v1.AerolClus
 		return "", "CertificateRequest " + name + " is invalid: " + msg, nil
 	}
 	if st, _, _ := crCondition(cr, "Approved"); st != "True" {
-		r.subCAEvent(c, "waits-approval/"+rec.ID, corev1.EventTypeNormal, "SubCARenewalWaits", fmt.Sprintf(
-			"CertificateRequest %s (the orchestrator sub-CA's renewal) waits for approval by your cert-manager approver, such as approver-policy, or by a person: cmctl approve -n %s %s", name, cr.GetNamespace(), cr.GetName()))
+		r.subCAEvent(c, "waits-approval/"+req.id, corev1.EventTypeNormal, req.waits, fmt.Sprintf(
+			"CertificateRequest %s (%s) waits for approval by your cert-manager approver, such as approver-policy, or by a person: cmctl approve -n %s %s", name, req.what, cr.GetNamespace(), cr.GetName()))
 		return "", "", nil
 	}
 	if st, _, _ := crCondition(cr, "Ready"); st != "True" {
@@ -906,23 +933,23 @@ func (r *ClusterReconciler) subCAFromIssuer(ctx context.Context, c *v1.AerolClus
 	return string(pemBytes), "", nil
 }
 
-// subCACertificateRequest asks ref for a CA certificate on the renewal's
-// CSR, for subCALifetime, with current's usages.
-func subCACertificateRequest(c *v1.AerolCluster, ref v1.IssuerRef, rec *subcawire.Renewal, current *x509.Certificate) *unstructured.Unstructured {
+// subCACertificateRequest asks ref for a CA certificate on req's CSR, for
+// subCALifetime, with req's usages.
+func subCACertificateRequest(c *v1.AerolCluster, ref v1.IssuerRef, req subCARequest) *unstructured.Unstructured {
 	u := &unstructured.Unstructured{Object: map[string]any{
 		"spec": map[string]any{
-			"request":   base64.StdEncoding.EncodeToString([]byte(rec.CSR)),
+			"request":   base64.StdEncoding.EncodeToString([]byte(req.csr)),
 			"isCA":      true,
 			"duration":  subCALifetime.String(),
-			"usages":    subCAUsages(current),
+			"usages":    req.usages,
 			"issuerRef": map[string]any{"group": "cert-manager.io", "kind": ref.Kind, "name": ref.Name},
 		},
 	}}
 	u.SetGroupVersionKind(certificateRequestGVK)
 	u.SetNamespace(c.Namespace)
-	u.SetName(fmt.Sprintf("%s-sub-ca-%s", c.Name, rec.ID[:12]))
-	u.SetLabels(map[string]string{LabelName: "aerolvm", LabelCluster: c.Name, LabelManagedBy: "aerolvm-operator", LabelSubCARenewal: rec.ID[:32]})
-	u.SetAnnotations(map[string]string{annotationSubCARenewal: rec.ID})
+	u.SetName(req.name)
+	u.SetLabels(map[string]string{LabelName: "aerolvm", LabelCluster: c.Name, LabelManagedBy: "aerolvm-operator", req.label: req.id[:32]})
+	u.SetAnnotations(map[string]string{req.annotation: req.id})
 	return u
 }
 

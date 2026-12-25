@@ -432,6 +432,28 @@ spec:
                             type: string
                         type: object
                         x-kubernetes-map-type: atomic
+                      dataPlaneCASecret:
+                        description: |-
+                          DataPlaneCASecret names a Secret in this namespace whose key
+                          "ca.crt" is PEM: the CA that signs this cell's gateways and workers
+                          (security.externalCA.issuerRef's CA) first, then every CA above it,
+                          your root last. Public certificates only. The operator sends them
+                          with the signed sub-CA: the root becomes the cell's trust anchor
+                          and the first CA its dataPlane role pin, which must be in
+                          security.externalCA.rolePins.dataPlane. Required with
+                          enrollmentTokenSecret.
+                        properties:
+                          name:
+                            default: ""
+                            description: |-
+                              Name of the referent.
+                              This field is effectively required, but due to backwards compatibility is
+                              allowed to be empty. Instances of this type with an empty value here are
+                              almost certainly wrong.
+                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                            type: string
+                        type: object
+                        x-kubernetes-map-type: atomic
                       dataRing:
                         description: |-
                           DataRing is the data plane's key ring (plans/managed-sandbox-plane.md
@@ -546,10 +568,43 @@ spec:
                           type: string
                         minItems: 1
                         type: array
+                      enrollURL:
+                        description: |-
+                          EnrollURL is the enrollment service the token is traded at,
+                          https:// only, checked against the operator's system roots.
+                          Required with enrollmentTokenSecret.
+                        pattern: ^https://[^\s/]+(/.*)?$
+                        type: string
                       enrollmentSecret:
                         description: |-
                           EnrollmentSecret names a Secret in this namespace whose key "token"
-                          is the operator's credential on the remote cell.
+                          is the operator's credential on the remote cell: the lab's and the
+                          manual path. Set it, or enrollmentTokenSecret, not both.
+                        properties:
+                          name:
+                            default: ""
+                            description: |-
+                              Name of the referent.
+                              This field is effectively required, but due to backwards compatibility is
+                              allowed to be empty. Instances of this type with an empty value here are
+                              almost certainly wrong.
+                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                            type: string
+                        type: object
+                        x-kubernetes-map-type: atomic
+                      enrollmentTokenSecret:
+                        description: |-
+                          EnrollmentTokenSecret names a Secret in this namespace whose key
+                          "token" is the one-time enrollment token from Aerol's console. The
+                          operator trades it at enrollURL (pkg/enrollwire): it has your root
+                          sign the orchestrator's sub-CA (through subCAIssuerRef, or a
+                          person), hands it back, and gets the enrollment credential, which
+                          it keeps in the Secret <cluster>-enrollment. The token is spent at
+                          the cell's first link; after that the operator never reads this
+                          Secret again, and it may be deleted. With it,
+                          security.externalCA.rolePins.orchestrator may be empty: the
+                          operator pins the sub-CA it had signed (Secret
+                          <cluster>-orchestrator-sub-ca).
                         properties:
                           name:
                             default: ""
@@ -597,7 +652,6 @@ spec:
                     required:
                     - apiURL
                     - endpoints
-                    - enrollmentSecret
                     - joinURL
                     type: object
                 type: object
@@ -665,17 +719,18 @@ spec:
                             type: array
                             x-kubernetes-list-type: set
                           orchestrator:
-                            description: Orchestrator lists the CAs that may sign
-                              a server.
+                            description: |-
+                              Orchestrator lists the CAs that may sign a server. Empty only on a
+                              remote cell that trades an enrollment token
+                              (orchestrator.remote.enrollmentTokenSecret): the operator adds the
+                              sub-CA it had signed (status.enrollment.orchestratorPin).
                             items:
                               pattern: ^sha256:[0-9a-f]{64}$
                               type: string
-                            minItems: 1
                             type: array
                             x-kubernetes-list-type: set
                         required:
                         - dataPlane
-                        - orchestrator
                         type: object
                     required:
                     - issuerRef
@@ -1292,6 +1347,24 @@ spec:
                 required:
                 - fingerprint
                 - kind
+                type: object
+              enrollment:
+                description: |-
+                  Enrollment is where a remote cell's enrollment token trade stands
+                  (orchestrator.remote.enrollmentTokenSecret).
+                properties:
+                  orchestratorPin:
+                    description: |-
+                      OrchestratorPin is the role pin of the sub-CA the operator had your
+                      root sign: the key hash of the certificate in the Secret
+                      <cluster>-orchestrator-sub-ca. The operator adds it to
+                      security.externalCA.rolePins.orchestrator on every node.
+                    type: string
+                  state:
+                    description: |-
+                      State is the enrollment's state: Reserved, CSRHandedOut,
+                      SignedSubCABack, CellStarting or Linked.
+                    type: string
                 type: object
               gateways:
                 description: TierStatus counts one tier's nodes.
