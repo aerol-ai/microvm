@@ -27,6 +27,9 @@ type proofLog struct {
 	t *testing.T
 	f *placementFSM
 	i uint64
+	// awaitMax is the cap the leader stamps on a flagged delete (0: none,
+	// the default applies).
+	awaitMax int64
 }
 
 // newProofLog is an FSM whose active version is fv (none for 0).
@@ -62,8 +65,12 @@ func (l *proofLog) place(id, owner string) {
 // del deletes id's lifetime as proposer, its record expiring at 100.
 func (l *proofLog) del(id, proposer string, await bool, indexMax int64) {
 	l.t.Helper()
-	l.must(command{Op: opDelete, SandboxID: id, ExpectedIncarnationID: "inc-" + id, ExpiresUnix: 100,
-		AuditIndexMax: indexMax, Proposer: proposer, AwaitOwnerConfirm: await})
+	cmd := command{Op: opDelete, SandboxID: id, ExpectedIncarnationID: "inc-" + id, ExpiresUnix: 100,
+		AuditIndexMax: indexMax, Proposer: proposer, AwaitOwnerConfirm: await}
+	if await {
+		cmd.AuditAwaitMax = l.awaitMax
+	}
+	l.must(cmd)
 }
 
 func (l *proofLog) record(id string) (AuditACL, bool) {
@@ -317,17 +324,16 @@ func TestDenyReleasesDeleteProofs(t *testing.T) {
 	}
 }
 
-// TestDeleteProofSafetyCap: past maxAwaitingDeleteProofs a delete keeps an
-// ordinary record; a record kept again for a lifetime keeps the nodes the
-// first one waits for; the gauges read the server's FSM.
+// TestDeleteProofSafetyCap: past the cap the leader stamped
+// (SB_AUDIT_DELETED_AWAIT_MAX) a delete keeps an ordinary record; a record
+// kept again for a lifetime keeps the nodes the first one waits for, at
+// the cap too; the gauges read the server's FSM and its setting.
 func TestDeleteProofSafetyCap(t *testing.T) {
-	old := maxAwaitingDeleteProofs
-	maxAwaitingDeleteProofs = 2
-	t.Cleanup(func() { maxAwaitingDeleteProofs = old })
-	oldSource := rolloutMetricsSource.Load()
-	t.Cleanup(func() { rolloutMetricsSource.Store(oldSource) })
+	oldSource, oldCap := rolloutMetricsSource.Load(), deleteProofAwaitCap.Load()
+	t.Cleanup(func() { rolloutMetricsSource.Store(oldSource); deleteProofAwaitCap.Store(oldCap) })
 
 	l := newProofLog(t, deleteProofAwaitFSMOpsVersion)
+	l.awaitMax = 2
 	for _, id := range []string{"sb-1", "sb-2", "sb-3"} {
 		l.place(id, "w-a")
 		l.del(id, ServerProposer("s-1"), true, 0)
@@ -336,6 +342,7 @@ func TestDeleteProofSafetyCap(t *testing.T) {
 		t.Fatalf("past the cap a record waits for %v", acl.AwaitNodes)
 	}
 	rolloutMetricsSource.Store(l.f)
+	deleteProofAwaitCap.Store(2)
 	if got := expvar.Get("aerolvm_cluster_delete_proofs_awaiting").String(); got != "2" {
 		t.Fatalf("awaiting gauge %s", got)
 	}
@@ -351,8 +358,8 @@ func TestDeleteProofSafetyCap(t *testing.T) {
 	// the nodes it waited for stay, with the new ones, and at the cap it
 	// still counts once.
 	l.f.mu.Lock()
-	l.f.retainAuditACLLocked(AuditACL{SandboxID: "sb-1", IncarnationID: "inc-sb-1", ExpiresUnix: 200, AwaitNodes: []string{"w-b"}}, 0)
-	l.f.retainAuditACLLocked(AuditACL{SandboxID: "sb-2", IncarnationID: "inc-sb-2", ExpiresUnix: 200}, 0)
+	l.f.putAuditACLLocked(AuditACL{SandboxID: "sb-1", IncarnationID: "inc-sb-1", ExpiresUnix: 200, AwaitNodes: []string{"w-b"}}, 0, 2)
+	l.f.putAuditACLLocked(AuditACL{SandboxID: "sb-2", IncarnationID: "inc-sb-2", ExpiresUnix: 200}, 0, 2)
 	l.f.mu.Unlock()
 	if acl, _ := l.record("sb-1"); !slices.Equal(acl.AwaitNodes, []string{"w-a", "w-b"}) || acl.ExpiresUnix != 200 {
 		t.Fatalf("sb-1 kept again: %+v", acl)
@@ -366,11 +373,21 @@ func TestDeleteProofSafetyCap(t *testing.T) {
 	if (*placementFSM)(nil).deleteProofsAwaitingCount() != 0 {
 		t.Fatal("a nil FSM counts records")
 	}
+	// An entry flagged with no cap (none is written so) takes the default.
+	if awaitMaxOf(command{AuditAwaitMax: 7}) != 7 || awaitMaxOf(command{}) != defaultAwaitMax {
+		t.Fatal("the cap of an entry")
+	}
+	for set, want := range map[int]int64{0: defaultAwaitMax, 5: 5} {
+		if got := (&Cluster{cfg: config.Config{AuditDeletedAwaitMax: set}}).awaitMax(); got != want {
+			t.Errorf("SB_AUDIT_DELETED_AWAIT_MAX=%d: cap %d, want %d", set, got, want)
+		}
+	}
 }
 
 // TestDeleteProofSnapshotRestore: a snapshot brings the waiting records
-// back as they were, outside the orderings and past a safety cap lowered
-// since, and the indexes are derived again from the map alone.
+// back as they were, outside the orderings and with no cap (a cap would
+// let the map's order pick which records wait), and the indexes are
+// derived again from the map alone.
 func TestDeleteProofSnapshotRestore(t *testing.T) {
 	l := newProofLog(t, deleteProofAwaitFSMOpsVersion)
 	for _, id := range []string{"sb-1", "sb-2"} {
@@ -388,9 +405,6 @@ func TestDeleteProofSnapshotRestore(t *testing.T) {
 	if err := snap.Persist(sink); err != nil {
 		t.Fatal(err)
 	}
-	old := maxAwaitingDeleteProofs
-	maxAwaitingDeleteProofs = 1
-	t.Cleanup(func() { maxAwaitingDeleteProofs = old })
 	restored := &proofLog{t: t, f: newPlacementFSM(), i: l.i}
 	if err := restored.f.Restore(io.NopCloser(sink.Buffer)); err != nil {
 		t.Fatal(err)
@@ -468,21 +482,28 @@ func TestDeleteProofsAwaitingPages(t *testing.T) {
 // else, whatever the sender wrote; the admin route's op keeps its own.
 func TestStampProposalAwaitOwnerConfirm(t *testing.T) {
 	gate := deleteProofAwaitFSMOpsVersion
-	remote := config.Config{ClusterLinkListenAddr: "127.0.0.1:7443"}
+	remote := config.Config{ClusterLinkListenAddr: "127.0.0.1:7443", AuditDeletedAwaitMax: 300}
+	unset := config.Config{ClusterLinkListenAddr: "127.0.0.1:7443"}
 	for _, tc := range []struct {
-		name  string
-		cfg   config.Config
-		fv    int
-		cmd   command
-		want  bool
-		reenc bool
+		name    string
+		cfg     config.Config
+		fv      int
+		cmd     command
+		want    bool
+		wantMax int64
+		reenc   bool
 	}{
-		{name: "a remote cell's delete", cfg: remote, fv: gate, cmd: command{Op: opDelete, SandboxID: "sb"}, want: true, reenc: true},
-		{name: "already set", cfg: remote, fv: gate, cmd: command{Op: opDelete, SandboxID: "sb", AwaitOwnerConfirm: true, Proposer: NodeProposer("w-1")}, want: true},
-		{name: "below the gate a sent flag is cleared", cfg: remote, fv: gate - 1, cmd: command{Op: opDelete, SandboxID: "sb", AwaitOwnerConfirm: true}, reenc: true},
+		{name: "a remote cell's delete", cfg: remote, fv: gate, cmd: command{Op: opDelete, SandboxID: "sb"}, want: true, wantMax: 300, reenc: true},
+		{name: "the default cap", cfg: unset, fv: gate, cmd: command{Op: opDelete, SandboxID: "sb"}, want: true, wantMax: defaultAwaitMax, reenc: true},
+		{name: "already set", cfg: remote, fv: gate, cmd: command{Op: opDelete, SandboxID: "sb", AwaitOwnerConfirm: true, AuditAwaitMax: 300, Proposer: NodeProposer("w-1")},
+			want: true, wantMax: 300},
+		{name: "the sender's cap is replaced", cfg: remote, fv: gate, cmd: command{Op: opDelete, SandboxID: "sb", AwaitOwnerConfirm: true, AuditAwaitMax: 1 << 40},
+			want: true, wantMax: 300, reenc: true},
+		{name: "below the gate a sent flag is cleared", cfg: remote, fv: gate - 1, cmd: command{Op: opDelete, SandboxID: "sb", AwaitOwnerConfirm: true, AuditAwaitMax: 5}, reenc: true},
 		{name: "a flat cluster clears it", fv: gate, cmd: command{Op: opDelete, SandboxID: "sb", AwaitOwnerConfirm: true}, reenc: true},
 		{name: "another op's is cleared", cfg: remote, fv: gate, cmd: command{Op: opCancelReserve, SandboxID: "sb", AwaitOwnerConfirm: true}, reenc: true},
-		{name: "the admin route's own op keeps it", cfg: remote, fv: gate, cmd: command{Op: opAdminEndFreeze, AwaitOwnerConfirm: true}, want: true},
+		{name: "the admin route's own op keeps it", cfg: remote, fv: gate, cmd: command{Op: opAdminEndFreeze, AwaitOwnerConfirm: true, AuditAwaitMax: 9},
+			want: true, wantMax: 9},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &Cluster{nodeID: "s-1", fsm: activeAt(t, tc.fv), cfg: tc.cfg}
@@ -491,11 +512,12 @@ func TestStampProposalAwaitOwnerConfirm(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if cmd.AwaitOwnerConfirm != tc.want || bytes.Equal(out, payload) == tc.reenc {
-				t.Fatalf("flag %v (want %v), re-encoded %v (want %v)", cmd.AwaitOwnerConfirm, tc.want, !bytes.Equal(out, payload), tc.reenc)
+			if cmd.AwaitOwnerConfirm != tc.want || cmd.AuditAwaitMax != tc.wantMax || bytes.Equal(out, payload) == tc.reenc {
+				t.Fatalf("flag %v cap %d (want %v %d), re-encoded %v (want %v)", cmd.AwaitOwnerConfirm, cmd.AuditAwaitMax, tc.want, tc.wantMax,
+					!bytes.Equal(out, payload), tc.reenc)
 			}
-			if decoded, err := decodeCommand(out); err != nil || decoded.AwaitOwnerConfirm != tc.want {
-				t.Fatalf("the entry says %v, %v", decoded.AwaitOwnerConfirm, err)
+			if decoded, err := decodeCommand(out); err != nil || decoded.AwaitOwnerConfirm != tc.want || decoded.AuditAwaitMax != tc.wantMax {
+				t.Fatalf("the entry says %v %d, %v", decoded.AwaitOwnerConfirm, decoded.AuditAwaitMax, err)
 			}
 		})
 	}
@@ -566,24 +588,31 @@ func TestDestroyedConfirmRules(t *testing.T) {
 // row destroyed no copy, so its record waits for the row's owner when the
 // leader set the flag.
 func TestAdminEndFreezeDeleteWaitsForTheOwner(t *testing.T) {
-	for _, await := range []bool{false, true} {
+	for _, tc := range []struct {
+		name  string
+		await bool
+		max   int64
+		want  []string
+	}{
+		{name: "no flag"},
+		{name: "the flag", await: true, max: 5, want: []string{"wkr-dead"}},
+		// One record already waits: at a cap of 1 this one is ordinary.
+		{name: "the leader's cap reaches the inner delete", await: true, max: 1},
+	} {
 		f := unplacedCellAt(t, time.Now()).fsm
 		applyLogAppendedAt(t, f, 1000, activeCmd(deleteProofAwaitFSMOpsVersion, 0, "v1", 1), time.Now())
+		f.mu.Lock()
+		f.putAuditACLLocked(AuditACL{SandboxID: "sb-old", IncarnationID: "inc-old", ExpiresUnix: 100, AwaitNodes: []string{"wkr-1"}}, 0, 0)
+		f.mu.Unlock()
 		p := f.placements["sb-dead"]
 		p.SandboxID = "sb-dead"
 		cmd := endFreezeCmd(genID('b'), p, true)
-		cmd.AwaitOwnerConfirm = await
+		cmd.AwaitOwnerConfirm, cmd.AuditAwaitMax = tc.await, tc.max
 		if res := applyLogAppendedAt(t, f, 1001, cmd, time.Now()); res != (AdminEndFreezeResult{Outcome: UnplacedDeleted}) {
-			t.Fatalf("the delete answered %+v", res)
+			t.Fatalf("%s: the delete answered %+v", tc.name, res)
 		}
-		acl := f.auditACLs[auditACLKey("sb-dead", "inc-sb-dead")]
-		if want := []string(nil); await {
-			want = []string{"wkr-dead"}
-			if !slices.Equal(acl.AwaitNodes, want) {
-				t.Fatalf("the record waits for %v, want %v", acl.AwaitNodes, want)
-			}
-		} else if acl.AwaitNodes != nil {
-			t.Fatalf("with no flag the record waits for %v", acl.AwaitNodes)
+		if acl := f.auditACLs[auditACLKey("sb-dead", "inc-sb-dead")]; !slices.Equal(acl.AwaitNodes, tc.want) {
+			t.Fatalf("%s: the record waits for %v, want %v", tc.name, acl.AwaitNodes, tc.want)
 		}
 	}
 }

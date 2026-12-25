@@ -385,6 +385,9 @@ type command struct {
 	// (awaitsDeleteConfirmStamp); the apply honors it only at
 	// deleteProofAwaitFSMOpsVersion.
 	AwaitOwnerConfirm bool `json:"await_owner_confirm,omitempty"`
+	// AuditAwaitMax is the leader's SB_AUDIT_DELETED_AWAIT_MAX, stamped
+	// with AwaitOwnerConfirm: past it a delete keeps an ordinary record.
+	AuditAwaitMax int64 `json:"audit_await_max,omitempty"`
 	// DestroyedConfirm carries opConfirmDestroyed (delete_proof_await.go).
 	DestroyedConfirm *DestroyedConfirm `json:"destroyed_confirm,omitempty"`
 }
@@ -1129,15 +1132,15 @@ func (f *placementFSM) ensureAuditACLIndexesLocked() {
 // evicted. A record kept again for the same lifetime keeps the nodes the
 // first one waits for, so a later write never shortens the proof.
 func (f *placementFSM) retainAuditACLLocked(acl AuditACL, cap int64) {
-	f.putAuditACLLocked(acl, cap, true)
+	f.putAuditACLLocked(acl, cap, defaultAwaitMax)
 }
 
-// putAuditACLLocked is retainAuditACLLocked. awaitCap applies the safety
-// cap on waiting records (maxAwaitingDeleteProofs): past it a new record
-// waits for no one. Restore passes false: a snapshot holds only what its
-// applies let in, and with the cap a map's order would pick which records
-// wait.
-func (f *placementFSM) putAuditACLLocked(acl AuditACL, cap int64, awaitCap bool) {
+// putAuditACLLocked is retainAuditACLLocked. awaitMax is the safety cap on
+// waiting records (the leader's SB_AUDIT_DELETED_AWAIT_MAX, from the
+// entry): past it a new record waits for no one. Restore passes 0, no cap:
+// a snapshot holds only what its applies let in, and with a cap a map's
+// order would pick which records wait.
+func (f *placementFSM) putAuditACLLocked(acl AuditACL, cap, awaitMax int64) {
 	acl.SandboxID = strings.TrimSpace(acl.SandboxID)
 	acl.IncarnationID = strings.TrimSpace(acl.IncarnationID)
 	if acl.SandboxID == "" || acl.IncarnationID == "" {
@@ -1149,7 +1152,7 @@ func (f *placementFSM) putAuditACLLocked(acl AuditACL, cap int64, awaitCap bool)
 	switch {
 	case had && len(old.AwaitNodes) > 0:
 		acl.AwaitNodes = mergeAwaitNodes(old.AwaitNodes, acl.AwaitNodes)
-	case len(acl.AwaitNodes) > 0 && awaitCap && f.auditACLAwaiting >= maxAwaitingDeleteProofs:
+	case len(acl.AwaitNodes) > 0 && awaitMax > 0 && int64(f.auditACLAwaiting) >= awaitMax:
 		acl.AwaitNodes = nil
 	}
 	if acl.ExpiresUnix <= 0 && len(acl.AwaitNodes) == 0 {
@@ -1697,7 +1700,7 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 			recordPlacementAuditNode(&existing, existing.OwnerNodeID)
 			recordPlacementAuditNode(&existing, existing.OrphanedOwnerNodeID)
 			if incarnationID := strings.TrimSpace(existing.IncarnationID); incarnationID != "" {
-				f.retainAuditACLLocked(AuditACL{
+				f.putAuditACLLocked(AuditACL{
 					SandboxID:           cmd.SandboxID,
 					IncarnationID:       incarnationID,
 					OwnerRef:            strings.TrimSpace(existing.OwnerRef),
@@ -1707,7 +1710,7 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 					ExpiresUnix:         cmd.ExpiresUnix,
 					RetainedVersion:     log.Index,
 					AwaitNodes:          f.deleteAwaitNodesLocked(cmd, existing),
-				}, cmd.AuditIndexMax)
+				}, cmd.AuditIndexMax, awaitMaxOf(cmd))
 			}
 			// A reservation never became a sandbox: deleting one, fenced or
 			// not, is a failed create's rollback, which writes no tombstone.
@@ -4975,7 +4978,7 @@ func (f *placementFSM) restoreSnapshot(raw []byte) error {
 	// The records that wait for their nodes come back as they were: the
 	// applies that wrote the snapshot already held them to their cap.
 	for _, acl := range payload.AuditACLs {
-		f.putAuditACLLocked(cloneAuditACL(acl), maxRetainedAuditACLs, false)
+		f.putAuditACLLocked(cloneAuditACL(acl), maxRetainedAuditACLs, 0)
 	}
 	// Rebuild the replicated volume table + name index from the snapshot.
 	f.volumes = make(map[string]models.Volume, len(payload.Volumes))

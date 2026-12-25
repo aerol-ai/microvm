@@ -268,8 +268,8 @@ func (c *Cluster) stampProposal(payload []byte, cmd command, sender string, serv
 	// opDelete reads it here; opAdminEndFreeze is never forwarded, and the
 	// leader's unplaced route sets it there itself (endFrozenRow).
 	if cmd.Op != opAdminEndFreeze {
-		if v := cmd.Op == opDelete && c.awaitsDeleteConfirmStamp(); v != cmd.AwaitOwnerConfirm {
-			cmd.AwaitOwnerConfirm, changed = v, true
+		if v, max := c.awaitStamp(cmd.Op == opDelete); v != cmd.AwaitOwnerConfirm || max != cmd.AuditAwaitMax {
+			cmd.AwaitOwnerConfirm, cmd.AuditAwaitMax, changed = v, max, true
 		}
 	}
 	if !changed {

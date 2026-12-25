@@ -579,6 +579,8 @@ func (c *Cluster) startRollouts() {
 	c.rolloutWake = make(chan struct{}, 1)
 	rolloutMetricsSource.Store(c.fsm)
 	activeVersionSource.Store(c)
+	// The cap gauge is this server's setting (delete_proof_await.go).
+	deleteProofAwaitCap.Store(c.awaitMax())
 	c.startRolloutLoop()
 }
 

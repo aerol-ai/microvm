@@ -10,6 +10,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
+
+	"github.com/aerol-ai/microvm/internal/config"
 )
 
 // Delete proofs that wait for their nodes (BYOC Phase 3 item 7, ER20;
@@ -40,7 +43,7 @@ import (
 // and the eviction never see it, and a lookup finds it past its expiry.
 // When its last node leaves it becomes an ordinary record again, with its
 // first expiry, so the next prune takes it once that has passed. At most
-// maxAwaitingDeleteProofs wait at once; past that a delete keeps an
+// SB_AUDIT_DELETED_AWAIT_MAX wait at once; past that a delete keeps an
 // ordinary record, and SandboxdDeleteProofsAtCap fires.
 //
 // Flat clusters keep today's rule (D11): only a leader that serves remote
@@ -67,11 +70,27 @@ const (
 	PublicInternalDeleteProofsPath = "/v1/cluster/internal/delete-proofs"
 )
 
-// maxAwaitingDeleteProofs is the safety cap on records that wait for a
-// node (plan: 1,000,000, estimated). There are about as many as the
-// sandboxes deleted while their node was away, so reaching it means nodes
-// left without `aerolvm delete node`. A var only so tests can lower it.
-var maxAwaitingDeleteProofs = 1_000_000
+// deleteProofAwaitCap is this server's SB_AUDIT_DELETED_AWAIT_MAX, for
+// the cap gauge; New sets it. The cap that counts is the one the leader
+// stamps into each delete (command.AuditAwaitMax), so every server
+// applies the same one. There are about as many waiting records as the
+// sandboxes deleted while their node was away, so reaching the cap means
+// nodes left without `aerolvm delete node`.
+var deleteProofAwaitCap atomic.Int64
+
+// defaultAwaitMax is the cap of an entry that carries none.
+const defaultAwaitMax = config.DefaultAuditDeletedAwaitMax
+
+func init() { deleteProofAwaitCap.Store(defaultAwaitMax) }
+
+// awaitMaxOf is the cap an entry applies: the one the leader stamped, or
+// the default for an entry that set the flag with none.
+func awaitMaxOf(cmd command) int64 {
+	if cmd.AuditAwaitMax > 0 {
+		return cmd.AuditAwaitMax
+	}
+	return defaultAwaitMax
+}
 
 // ErrDestroyedConfirmInvalid is a confirm with a bad shape.
 var ErrDestroyedConfirmInvalid = errors.New("cluster: invalid destroyed confirm")
@@ -343,7 +362,7 @@ func init() {
 	expvar.Publish("aerolvm_cluster_delete_proofs_awaiting", expvar.Func(func() any {
 		return rolloutMetricsSource.Load().deleteProofsAwaitingCount()
 	}))
-	expvar.Publish("aerolvm_cluster_delete_proofs_awaiting_cap", expvar.Func(func() any { return maxAwaitingDeleteProofs }))
+	expvar.Publish("aerolvm_cluster_delete_proofs_awaiting_cap", expvar.Func(func() any { return deleteProofAwaitCap.Load() }))
 }
 
 // awaitsDeleteConfirmStamp is the flag this leader writes on a delete:
@@ -353,6 +372,24 @@ func init() {
 func (c *Cluster) awaitsDeleteConfirmStamp() bool {
 	return c != nil && c.fsm != nil && strings.TrimSpace(c.cfg.ClusterLinkListenAddr) != "" &&
 		c.fsm.activeFVValue() >= deleteProofAwaitFSMOpsVersion
+}
+
+// awaitStamp is the flag and the cap this leader writes on a delete: the
+// cap only with the flag, so an entry without it reads the same as before.
+func (c *Cluster) awaitStamp(del bool) (bool, int64) {
+	if !del || !c.awaitsDeleteConfirmStamp() {
+		return false, 0
+	}
+	return true, c.awaitMax()
+}
+
+// awaitMax is this server's SB_AUDIT_DELETED_AWAIT_MAX; 0 is the default,
+// as SB_AUDIT_DELETED_INDEX_MAX's 0 is.
+func (c *Cluster) awaitMax() int64 {
+	if c.cfg.AuditDeletedAwaitMax > 0 {
+		return int64(c.cfg.AuditDeletedAwaitMax)
+	}
+	return defaultAwaitMax
 }
 
 // admitDestroyedConfirm refuses the confirm on the leader until the cell's
