@@ -40,6 +40,16 @@ func without(ext []pkix.Extension, id asn1.ObjectIdentifier) []pkix.Extension {
 
 // csrWith is a CSR named as every sub-CA's is, asking for the contract's
 // limits after edit.
+// extension is an extension whose value is v in DER.
+func extension(t *testing.T, id asn1.ObjectIdentifier, v any) pkix.Extension {
+	t.Helper()
+	der, err := asn1.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pkix.Extension{Id: id, Value: der}
+}
+
 func csrWith(t *testing.T, edit func(*x509.Certificate)) string {
 	t.Helper()
 	return enrolltest.CSR(t, enrolltest.Key(t), enrolltest.SubCAName, limits(edit))
@@ -89,6 +99,11 @@ func TestCheckCSR(t *testing.T) {
 		{"code signing too", csrWith(t, func(l *x509.Certificate) { l.ExtKeyUsage = append(l.ExtKeyUsage, x509.ExtKeyUsageCodeSigning) }), "not exactly server and client"},
 		{"an unknown usage too", csrWith(t, func(l *x509.Certificate) { l.UnknownExtKeyUsage = []asn1.ObjectIdentifier{{1, 2, 3}} }), "not exactly server and client"},
 		{"key usages without signing", csrWith(t, func(l *x509.Certificate) { l.KeyUsage = x509.KeyUsageDigitalSignature }), "leave out certificate signing"},
+		{"a subject key identifier too", enrolltest.RawCSR(t, enrolltest.Key(t), enrolltest.SubCAName, append(good, extension(t, asn1.ObjectIdentifier{2, 5, 29, 14}, []byte{1, 2, 3}))...), ""},
+		{"a subject alternative name too", enrolltest.RawCSR(t, enrolltest.Key(t), enrolltest.SubCAName, append(good, extension(t, asn1.ObjectIdentifier{2, 5, 29, 17},
+			[]asn1.RawValue{{Tag: 2, Class: asn1.ClassContextSpecific, Bytes: []byte("cell.example")}}))...), "asks for extension 2.5.29.17, which nothing here checks"},
+		{"certificate policies too", enrolltest.RawCSR(t, enrolltest.Key(t), enrolltest.SubCAName, append(good, extension(t, asn1.ObjectIdentifier{2, 5, 29, 32},
+			[]struct{ ID asn1.ObjectIdentifier }{{asn1.ObjectIdentifier{2, 5, 29, 32, 0}}}))...), "asks for extension 2.5.29.32"},
 		{"the same extension twice", enrolltest.RawCSR(t, enrolltest.Key(t), enrolltest.SubCAName, append(good, good[0])...), "duplicate requested extensions"},
 		{"basic constraints that do not parse", enrolltest.RawCSR(t, enrolltest.Key(t), enrolltest.SubCAName,
 			append(without(good, idBasicConstraints), pkix.Extension{Id: idBasicConstraints, Critical: true, Value: []byte{1, 2}})...), "the CSR's extensions"},
@@ -279,8 +294,14 @@ func TestCheckSubCA(t *testing.T) {
 		{name: "an intermediate with name limits", back: with(func(b *enrollwire.SignBack) { b.Chain = enrolltest.PEM(limitedInter, p.Root) }), want: `sub-CA: chain: "CN=limited intermediate" carries name limits`},
 		{name: "a data-plane CA with name limits", back: with(func(b *enrollwire.SignBack) { b.DataPlaneCA = enrolltest.PEM(limitedDP) }), want: `sub-CA: dataPlaneCA: "CN=limited data plane" carries name limits`},
 		{name: "a key usage the CSR did not ask", back: p.SignBack(t, func(c *x509.Certificate) {
-			c.KeyUsage = x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature
-		}), want: "allows key usages"},
+			c.KeyUsage = enrollwire.SubCAKeyUsage | x509.KeyUsageKeyEncipherment
+		}), want: "allows key usages the current one does not: keyEncipherment (the current one allows digitalSignature, keyCertSign, cRLSign)"},
+		// AWS Private CA's sub-CA templates set these three whatever the
+		// CSR asks, and override the CSR's own.
+		{name: "signed with AWS Private CA's key usages", back: p.SignBack(t, func(c *x509.Certificate) {
+			c.KeyUsage = x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign | x509.KeyUsageCRLSign
+		})},
+		{name: "signed with certificate signing alone", back: p.SignBack(t, func(c *x509.Certificate) { c.KeyUsage = x509.KeyUsageCertSign })},
 		{name: "no extended key usage", back: p.SignBack(t, func(c *x509.Certificate) { c.ExtKeyUsage = nil }), want: "allows every use"},
 		{name: "code signing too", back: p.SignBack(t, func(c *x509.Certificate) { c.ExtKeyUsage = append(c.ExtKeyUsage, x509.ExtKeyUsageCodeSigning) }), want: "allows extended key usage"},
 		{name: "starts an hour ahead", back: p.SignBack(t, func(c *x509.Certificate) { c.NotBefore = now.Add(time.Hour) }), want: "valid only from"},

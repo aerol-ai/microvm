@@ -13,13 +13,15 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 )
 
 // Handler serves svc on TradePath and SubCAPath. It reads the token from
 // the Authorization header and refuses a missing or malformed one before
-// svc sees it. An *Error from svc goes out as its status and JSON body;
+// svc sees it, with bad_request, not token_invalid: Client never sends
+// one, so something between removed or changed the header, and the
+// operator should try again rather than end the enrollment as if the
+// token were dead. An *Error from svc goes out as its status and JSON body;
 // any other error, and an answer that fails Check, as a bare 500, so
 // nothing a Service did not mean to say reaches the operator.
 func Handler(svc Service) http.Handler {
@@ -27,7 +29,7 @@ func Handler(svc Service) http.Handler {
 	mux.HandleFunc("POST "+TradePath, func(w http.ResponseWriter, r *http.Request) {
 		tok, ok := bearer(r)
 		if !ok {
-			writeError(w, Errorf(CodeTokenInvalid, "send the enrollment token as \"Authorization: Bearer <token>\""))
+			writeError(w, errNoBearer)
 			return
 		}
 		writeAnswer(w, r.Context(), func(ctx context.Context) (TradeAnswer, error) { return svc.Trade(ctx, tok) })
@@ -35,7 +37,7 @@ func Handler(svc Service) http.Handler {
 	mux.HandleFunc("POST "+SubCAPath, func(w http.ResponseWriter, r *http.Request) {
 		tok, ok := bearer(r)
 		if !ok {
-			writeError(w, Errorf(CodeTokenInvalid, "send the enrollment token as \"Authorization: Bearer <token>\""))
+			writeError(w, errNoBearer)
 			return
 		}
 		var back SignBack
@@ -51,6 +53,8 @@ func Handler(svc Service) http.Handler {
 	})
 	return mux
 }
+
+var errNoBearer = Errorf(CodeBadRequest, "no enrollment token as \"Authorization: Bearer <token>\" reached the service; if one was sent, something between removed or changed it")
 
 func bearer(r *http.Request) (string, bool) {
 	scheme, tok, ok := strings.Cut(r.Header.Get("Authorization"), " ")
@@ -78,7 +82,7 @@ func writeAnswer(w http.ResponseWriter, ctx context.Context, call func(context.C
 
 func writeError(w http.ResponseWriter, e *Error) {
 	if e.RetryAfter > 0 {
-		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(e.RetryAfter.Seconds()))))
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(min(e.RetryAfter, MaxRetryAfter).Seconds()))))
 	}
 	writeJSON(w, e.Code.Status(), e)
 }
@@ -198,7 +202,12 @@ func readError(resp *http.Response, raw []byte) error {
 		}
 	}
 	if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && s > 0 {
-		e.RetryAfter = time.Duration(s) * time.Second
+		// Compared in seconds first: time.Duration(s) * time.Second
+		// overflows to a negative wait past about 292 years.
+		e.RetryAfter = MaxRetryAfter
+		if s < int(MaxRetryAfter/time.Second) {
+			e.RetryAfter = time.Duration(s) * time.Second
+		}
 	}
 	return e
 }
@@ -208,7 +217,7 @@ func readError(resp *http.Response, raw []byte) error {
 // bytes, cut on a character boundary.
 func cleanText(s string) string {
 	s = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
+		if unprintable(r) {
 			return -1
 		}
 		return r

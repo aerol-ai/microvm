@@ -46,7 +46,25 @@ var (
 	oidNameConstraints  = asn1.ObjectIdentifier{2, 5, 29, 30}
 	oidKeyUsage         = asn1.ObjectIdentifier{2, 5, 29, 15}
 	oidExtKeyUsage      = asn1.ObjectIdentifier{2, 5, 29, 37}
+	oidSubjectKeyID     = asn1.ObjectIdentifier{2, 5, 29, 14}
 )
+
+// csrExtensions are the only extensions a sub-CA's CSR may ask for. An
+// issuer that copies the CSR's extensions (AWS Private CA's
+// _CSRPassthrough templates do) would put any other one on the sub-CA
+// with nothing here to check it: certificate policies, CRL or OCSP
+// locations, names. Name limits are on the list only so CheckCSR can
+// refuse them with errNameLimits, which says why.
+var csrExtensions = []asn1.ObjectIdentifier{oidBasicConstraints, oidKeyUsage, oidExtKeyUsage, oidSubjectKeyID, oidNameConstraints}
+
+// SubCAKeyUsage is the key usages every orchestrator sub-CA's CSR asks
+// for: digital signature, certificate signing and CRL signing. That is
+// what AWS Private CA's sub-CA templates set whatever the CSR asks
+// (SubordinateCACertificate_PathLen0/V1 and its _CSRPassthrough form; a
+// template's extensions override the CSR's), and a signed sub-CA may not
+// allow more than its CSR asked. An issuer that signs a narrower set
+// (certificate signing alone, say) still passes.
+const SubCAKeyUsage = x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign | x509.KeyUsageCRLSign
 
 // SubCAExtKeyUsage is the extended key usage every orchestrator sub-CA's
 // CSR asks for, no more and no less: what the cell's node certificates
@@ -61,8 +79,11 @@ var SubCAExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKe
 //   - organization SubCAOrganization and a common name;
 //   - a CA with path length 0;
 //   - extended key usage exactly SubCAExtKeyUsage;
-//   - if it names key usages, certificate signing among them;
-//   - no name limits of any kind (errNameLimits says why).
+//   - if it names key usages, certificate signing among them (it should
+//     name SubCAKeyUsage, or AWS Private CA's sub-CA will be refused);
+//   - no name limits of any kind (errNameLimits says why);
+//   - no extension but basic constraints, key usage, extended key usage
+//     and a subject key identifier (csrExtensions says why).
 //
 // What keeps the sub-CA to its cell is not a name limit. Every node checks
 // which CA signed a peer against the role pins (the sub-CA's key may sign
@@ -93,6 +114,11 @@ func checkCSR(raw string) (*x509.CertificateRequest, *x509.Certificate, error) {
 	}
 	if !slices.Equal(csr.Subject.Organization, []string{SubCAOrganization}) || csr.Subject.CommonName == "" {
 		return nil, nil, fmt.Errorf("the CSR names %q; a sub-CA's CSR names organization %q and a common name", csr.Subject, SubCAOrganization)
+	}
+	for _, e := range csr.Extensions {
+		if !slices.ContainsFunc(csrExtensions, e.Id.Equal) {
+			return nil, nil, fmt.Errorf("the CSR asks for extension %s, which nothing here checks; a sub-CA's CSR asks only for basic constraints, key usage, extended key usage and a subject key identifier", e.Id)
+		}
 	}
 	want, err := asked(csr)
 	if err != nil {

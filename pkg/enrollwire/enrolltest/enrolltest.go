@@ -237,14 +237,14 @@ func NewPKI(tb testing.TB) *PKI {
 }
 
 // Limits is a certificate template that holds what CheckCSR wants a
-// sub-CA to be limited to: a CA with path length 0 that may sign
-// certificates and CRLs, with extended key usage
+// sub-CA to be limited to: a CA with path length 0 and key usages
+// enrollwire.SubCAKeyUsage, with extended key usage
 // enrollwire.SubCAExtKeyUsage and no name limits. A test edits a copy to
 // make a CSR or a signed certificate that is off in one way.
 func Limits() *x509.Certificate {
 	return &x509.Certificate{
 		IsCA: true, BasicConstraintsValid: true, MaxPathLenZero: true,
-		KeyUsage:    x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		KeyUsage:    enrollwire.SubCAKeyUsage,
 		ExtKeyUsage: slices.Clone(enrollwire.SubCAExtKeyUsage),
 	}
 }

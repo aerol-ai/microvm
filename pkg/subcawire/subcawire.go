@@ -327,12 +327,33 @@ func NoWider(issued, old *x509.Certificate) error {
 	// No key usage extension allows every use, so a certificate without
 	// one is wider than any certificate with one.
 	if old.KeyUsage != 0 && (issued.KeyUsage == 0 || issued.KeyUsage&^old.KeyUsage != 0) {
-		return fmt.Errorf("the signed certificate allows key usages (%#x) the current one does not (%#x)", issued.KeyUsage, old.KeyUsage)
+		extra := "every key usage (it has no key usage extension)"
+		if issued.KeyUsage != 0 {
+			extra = keyUsageNames(issued.KeyUsage &^ old.KeyUsage)
+		}
+		return fmt.Errorf("the signed certificate allows key usages the current one does not: %s (the current one allows %s)", extra, keyUsageNames(old.KeyUsage))
 	}
 	if diff := extKeyUsageWider(issued, old); diff != "" {
 		return fmt.Errorf("the signed certificate allows %s, which the current one's extended key usages do not", diff)
 	}
 	return nil
+}
+
+// keyUsageNames names each key usage in ku, as RFC 5280 does
+// ("digitalSignature, keyCertSign"). x509.KeyUsage's own String (Go 1.26)
+// names only a single usage; a set of them prints as "KeyUsage(97)",
+// which no one reading a refusal can use.
+func keyUsageNames(ku x509.KeyUsage) string {
+	var names []string
+	for bit := x509.KeyUsage(1); bit != 0 && bit <= ku; bit <<= 1 {
+		if ku&bit != 0 {
+			names = append(names, bit.String())
+		}
+	}
+	if len(names) == 0 {
+		return "none"
+	}
+	return strings.Join(names, ", ")
 }
 
 // extKeyUsageWider names what issued's extended key usages allow beyond

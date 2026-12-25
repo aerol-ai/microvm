@@ -63,6 +63,13 @@ const MaxTokenLen = 512
 // MaxFailureLen bounds TradeAnswer.Failure and Error.Message.
 const MaxFailureLen = 1024
 
+// MaxRetryAfter bounds every wait the wire asks for: an answer's
+// RetryAfterSeconds (Check refuses more) and a refusal's Retry-After
+// (Client takes at most this). The operator waits that long before it
+// asks again, so one wrong number must not park an enrollment for days,
+// and a huge one must not overflow a time.Duration into a negative wait.
+const MaxRetryAfter = time.Hour
+
 // State is where an enrollment is. The states only move forward, in this
 // order.
 type State string
@@ -133,8 +140,9 @@ type TradeAnswer struct {
 	// do. The state stays where it was.
 	Failure string `json:"failure,omitempty"`
 	// CSR is the PEM request for the cell's orchestrator sub-CA: a CA with
-	// path length 0, server and client authentication only, and no name
-	// limits (CheckCSR). Always set in CSRHandedOut.
+	// path length 0, key usages SubCAKeyUsage, server and client
+	// authentication only, and no name limits (CheckCSR). Always set in
+	// CSRHandedOut.
 	CSR string `json:"csr,omitempty"`
 	// Credential is the enrollment credential: an API token of role
 	// enrollment on the cell. Set in CellStarting, and only then.
@@ -164,8 +172,8 @@ func (a TradeAnswer) Check() error {
 	if err := checkText("failure", a.Failure); err != nil {
 		return err
 	}
-	if a.RetryAfterSeconds < 0 {
-		return errors.New("enrollment answer: a negative retryAfterSeconds")
+	if a.RetryAfterSeconds < 0 || a.RetryAfterSeconds > int(MaxRetryAfter/time.Second) {
+		return fmt.Errorf("enrollment answer: retryAfterSeconds %d is not 0 to %d", a.RetryAfterSeconds, int(MaxRetryAfter/time.Second))
 	}
 	if a.CSR != "" {
 		if _, err := CheckCSR(a.CSR); err != nil {
@@ -338,11 +346,17 @@ func token(s string) bool {
 
 // checkText: UTF-8, no control character, at most MaxFailureLen bytes.
 func checkText(field, s string) error {
-	if len(s) > MaxFailureLen || !utf8.ValidString(s) || strings.IndexFunc(s, unicode.IsControl) >= 0 {
+	if len(s) > MaxFailureLen || !utf8.ValidString(s) || strings.IndexFunc(s, unprintable) >= 0 {
 		return fmt.Errorf("enrollment answer: %s is not printable text of at most %d bytes", field, MaxFailureLen)
 	}
 	return nil
 }
+
+// unprintable: a control character, or a format character (Unicode Cf,
+// such as U+202E, which turns the text after it around where kubectl
+// shows an event). Text from the wire ends up in the operator's events
+// and conditions.
+func unprintable(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) }
 
 // dnsName: lower-case labels of a-z, 0-9 and '-', each 1 to 63 bytes, not
 // starting or ending with '-', 253 bytes at most.

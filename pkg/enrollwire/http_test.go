@@ -116,6 +116,15 @@ func TestRefusalsOverHTTP(t *testing.T) {
 			t.Fatalf("err = %#v; want unavailable after 2s (rounded up)", err)
 		}
 	})
+	t.Run("a service's Retry-After is at most an hour", func(t *testing.T) {
+		fake := &enrolltest.Fake{Err: &enrollwire.Error{Code: enrollwire.CodeRateLimited, Message: "slow down", RetryAfter: 48 * time.Hour}}
+		_, c := enrolltest.Serve(t, fake)
+		_, err := c.Trade(ctx, tok)
+		var e *enrollwire.Error
+		if !errors.As(err, &e) || e.RetryAfter != enrollwire.MaxRetryAfter {
+			t.Fatalf("err = %#v; want rate_limited after an hour", err)
+		}
+	})
 	t.Run("any other service error is a bare 500", func(t *testing.T) {
 		fake := &enrolltest.Fake{Err: errors.New("db at /var/lib/x is locked")}
 		_, c := enrolltest.Serve(t, fake)
@@ -157,10 +166,13 @@ func TestHandlerRefusesBeforeTheService(t *testing.T) {
 		status                         int
 		code                           enrollwire.Code
 	}{
-		{"no Authorization", http.MethodPost, enrollwire.TradePath, "", "", http.StatusUnauthorized, enrollwire.CodeTokenInvalid},
-		{"Basic", http.MethodPost, enrollwire.TradePath, "Basic " + tok, "", http.StatusUnauthorized, enrollwire.CodeTokenInvalid},
-		{"a bearer with a space", http.MethodPost, enrollwire.TradePath, "Bearer a b", "", http.StatusUnauthorized, enrollwire.CodeTokenInvalid},
-		{"sign-back without a token", http.MethodPost, enrollwire.SubCAPath, "", "{}", http.StatusUnauthorized, enrollwire.CodeTokenInvalid},
+		// Client never sends these, so something between changed the
+		// header: bad_request, which the operator retries, never
+		// token_invalid, which ends the enrollment.
+		{"no Authorization", http.MethodPost, enrollwire.TradePath, "", "", http.StatusBadRequest, enrollwire.CodeBadRequest},
+		{"Basic", http.MethodPost, enrollwire.TradePath, "Basic " + tok, "", http.StatusBadRequest, enrollwire.CodeBadRequest},
+		{"a bearer with a space", http.MethodPost, enrollwire.TradePath, "Bearer a b", "", http.StatusBadRequest, enrollwire.CodeBadRequest},
+		{"sign-back without a token", http.MethodPost, enrollwire.SubCAPath, "", "{}", http.StatusBadRequest, enrollwire.CodeBadRequest},
 		{"sign-back not JSON", http.MethodPost, enrollwire.SubCAPath, "Bearer " + tok, "certificate", http.StatusBadRequest, enrollwire.CodeBadRequest},
 		{"sign-back too large", http.MethodPost, enrollwire.SubCAPath, "Bearer " + tok, `{"chain":"` + strings.Repeat("a", enrollwire.MaxBodyBytes) + `"}`, http.StatusBadRequest, enrollwire.CodeBadRequest},
 		{"GET", http.MethodGet, enrollwire.TradePath, "Bearer " + tok, "", http.StatusMethodNotAllowed, ""},
@@ -217,6 +229,8 @@ func TestClientReadsWhatComesBack(t *testing.T) {
 		{name: "a proxy's 502 page", status: http.StatusBadGateway, body: "<html>bad gateway</html>", code: enrollwire.CodeUnavailable, text: "HTTP 502"},
 		{name: "a 504 with Retry-After", status: http.StatusGatewayTimeout, header: map[string]string{"Retry-After": "9"}, code: enrollwire.CodeUnavailable, retry: 9 * time.Second},
 		{name: "a Retry-After date is ignored", status: http.StatusServiceUnavailable, header: map[string]string{"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}, code: enrollwire.CodeUnavailable},
+		{name: "a Retry-After of a day waits an hour", status: http.StatusServiceUnavailable, header: map[string]string{"Retry-After": "86400"}, code: enrollwire.CodeUnavailable, retry: enrollwire.MaxRetryAfter},
+		{name: "a Retry-After that would overflow waits an hour", status: http.StatusTooManyRequests, header: map[string]string{"Retry-After": "9300000000"}, code: enrollwire.CodeRateLimited, retry: enrollwire.MaxRetryAfter},
 		// Only the service's own JSON may end an enrollment; anything
 		// else is "wait and try again".
 		{name: "the service's 401", status: http.StatusUnauthorized, body: `{"code":"token_invalid","message":"no such token"}`, code: enrollwire.CodeTokenInvalid, text: "no such token"},
@@ -235,6 +249,7 @@ func TestClientReadsWhatComesBack(t *testing.T) {
 		// cut on a character.
 		{name: "a long message is cut", status: http.StatusConflict, body: `{"code":"wrong_state","message":"` + strings.Repeat("m", 2*enrollwire.MaxFailureLen) + `"}`, code: enrollwire.CodeWrongState, text: strings.Repeat("m", enrollwire.MaxFailureLen)},
 		{name: "control characters go", status: http.StatusConflict, body: `{"code":"wrong_state","message":"a\nb\u001b[31mc\td"}`, code: enrollwire.CodeWrongState, text: "ab[31mcd"},
+		{name: "format characters go", status: http.StatusConflict, body: `{"code":"wrong_state","message":"ok\u202Edenied\u200B!\ufeff"}`, code: enrollwire.CodeWrongState, text: "okdenied!"},
 		{name: "invalid UTF-8 is replaced", status: http.StatusConflict, body: "{\"code\":\"wrong_state\",\"message\":\"a\xffb\"}", code: enrollwire.CodeWrongState, text: "a\uFFFDb"},
 		{name: "a cut never splits a character", status: http.StatusConflict, body: `{"code":"wrong_state","message":"` + strings.Repeat("a", enrollwire.MaxFailureLen-1) + `é"}`, code: enrollwire.CodeWrongState, text: strings.Repeat("a", enrollwire.MaxFailureLen-1)},
 		{name: "200 not JSON", status: http.StatusOK, body: `{"state":"` + secretCredential, text: "the answer is not JSON"},
