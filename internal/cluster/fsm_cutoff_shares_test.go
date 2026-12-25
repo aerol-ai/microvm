@@ -347,6 +347,38 @@ func TestCutoffShareOpsRefuseMalformed(t *testing.T) {
 	}
 }
 
+// TestCutoffShareIDLimitsAreFixed pins each id limit at both edges with a
+// literal. The apply checks these limits, so a node that took a longer id
+// would keep an entry that an older node refuses: changing one needs an
+// FSM ops version gate, not only a new constant.
+func TestCutoffShareIDLimitsAreFixed(t *testing.T) {
+	good := csAmount(1, 1000, 1024)
+	issue := func(gateway string) error {
+		cmd := &CutoffShareCommand{HolderID: csHolder(1), GatewayID: gateway, GrantID: 1, Amount: good}
+		return cmd.validate(opIssueCutoffShare)
+	}
+	record := func(sandbox, incarnation, worker string) error {
+		return CutoffShareRecord{SandboxID: sandbox, IncarnationID: incarnation, WorkerID: worker, Amount: csAmount(1, 1, 1)}.validate()
+	}
+	for _, tc := range []struct {
+		name  string
+		limit int
+		check func(id string) error
+	}{
+		{"gateway", 128, issue},
+		{"sandbox", 128, func(id string) error { return record(id, "i", "w") }},
+		{"incarnation", 64, func(id string) error { return record("sb", id, "w") }},
+		{"worker", 128, func(id string) error { return record("sb", "i", id) }},
+	} {
+		if err := tc.check(strings.Repeat("x", tc.limit)); err != nil {
+			t.Fatalf("%s id of %d bytes refused: %v", tc.name, tc.limit, err)
+		}
+		if err := tc.check(strings.Repeat("x", tc.limit+1)); !errors.Is(err, ErrCutoffShareInvalid) {
+			t.Fatalf("%s id of %d bytes answered %v", tc.name, tc.limit+1, err)
+		}
+	}
+}
+
 // TestCutoffWindowApply: open, mark and close, in log order.
 func TestCutoffWindowApply(t *testing.T) {
 	h := newCSFSM(t)
