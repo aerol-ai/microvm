@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -319,6 +320,96 @@ done
 	}
 	if strings.Contains(calls, "port-forward") {
 		t.Errorf("a read used a port-forward; calls:\n%s", calls)
+	}
+}
+
+// drills-lib.sh's caddy_admin, run for real against a socket per gateway
+// (kubectl exec stubbed to run the command here): it POSTs the JSON body to
+// the path on the gateway it names and prints Caddy's HTTP code, and prints
+// 000 for no answer at all, never a code it did not get. The slo-breach
+// step records what it prints as the move of Caddy's admin API, so a 200
+// without a Caddy would record a move that never happened.
+func TestCaddyAdminPostsThroughItsGatewaysSocket(t *testing.T) {
+	needTools(t, "perl")
+	dir := t.TempDir()
+	// Short: a unix socket path has at most 104 bytes on macOS.
+	socks, err := os.MkdirTemp("", "ca")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(socks) })
+	const body = `"unix//run/aerolvm-caddy/moved.sock|0220"`
+	listen := func(pod string) net.Listener {
+		l, err := net.Listen("unix", filepath.Join(socks, pod+".sock"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	serve := func(pod string, code int) {
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			got, _ := io.ReadAll(r.Body)
+			if r.Method != http.MethodPost || r.URL.Path != "/config/admin/listen" || r.Header.Get("Content-Type") != "application/json" || string(got) != body {
+				t.Errorf("%s got %s %s (%s) %q", pod, r.Method, r.URL.Path, r.Header.Get("Content-Type"), got)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(code)
+		})}
+		l := listen(pod)
+		go srv.Serve(l)
+		t.Cleanup(func() { srv.Close() })
+	}
+	serve("aerolvm-gateway-a", http.StatusOK)
+	serve("aerolvm-gateway-e", http.StatusInternalServerError)
+	// aerolvm-gateway-c has no socket. aerolvm-gateway-s has the socket a
+	// killed Caddy left: a file, no listener. aerolvm-gateway-h takes the
+	// call and closes it without an answer.
+	stale := listen("aerolvm-gateway-s").(*net.UnixListener)
+	stale.SetUnlinkOnClose(false)
+	stale.Close()
+	hang := listen("aerolvm-gateway-h")
+	t.Cleanup(func() { hang.Close() })
+	go func() {
+		for {
+			c, err := hang.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	bin := t.TempDir()
+	for name, stub := range map[string]string{
+		"kubectl": caddyGetKubectl,
+		// caddy_admin waits up to 20 s for a socket; the test needs none.
+		"sleep": "#!/bin/sh\nexit 0\n",
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gws := []string{"aerolvm-gateway-a", "aerolvm-gateway-e", "aerolvm-gateway-c", "aerolvm-gateway-s", "aerolvm-gateway-h"}
+	script := `set -euo pipefail
+ns=aerolvm-system; ctx=none
+kc() { kubectl --context "$ctx" "$@"; }
+` + shellFunc(t, "drills-lib.sh", "caddy_admin") + `
+for gw in ` + strings.Join(gws, " ") + `; do
+  echo "$gw $(caddy_admin "$gw" /run/aerolvm-caddy/admin.sock /config/admin/listen '` + body + `')" >> "$OUT/codes"
+done
+`
+	if out, err := runBash(t, script, "OUT="+dir, "SOCKS="+socks, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH")); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	want := "aerolvm-gateway-a 200\naerolvm-gateway-e 500\naerolvm-gateway-c 000\naerolvm-gateway-s 000\naerolvm-gateway-h 000\n"
+	if got := readLog(t, filepath.Join(dir, "codes")); got != want {
+		t.Errorf("caddy_admin printed\n%s\nwant\n%s", got, want)
+	}
+	calls := readLog(t, filepath.Join(dir, "calls"))
+	for _, gw := range gws {
+		if !strings.Contains(calls, "kubectl --context none -n aerolvm-system exec "+gw+" -c agent -- perl -MIO::Socket::UNIX -e ") {
+			t.Errorf("no in-pod call on %s; calls:\n%s", gw, calls)
+		}
 	}
 }
 

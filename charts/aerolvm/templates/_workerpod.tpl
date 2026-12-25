@@ -537,7 +537,7 @@ containers:
         # install that exposes only HTTP ports would never serve :443
         # (finding F15).
         for _ in $(seq 1 60); do
-          [ -S {{ include "aerolvm.caddyAdminSocket" $root }} ] && break
+          {{ include "aerolvm.caddyAdminUp" $root }} && break
           sleep 1
         done
         {{- end }}
@@ -845,6 +845,9 @@ containers:
     # own container, so a sandboxd restart never cuts an open
     # connection. Non-root, no rights, read-only root disk.
     args: ["run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+    # The Caddyfile takes its admin address from this (edge-config.yaml).
+    env:
+      - { name: AEROL_CADDY_ADMIN, value: {{ include "aerolvm.caddyAdminListen" $root | quote }} }
     securityContext:
       runAsUser: 65532
       runAsGroup: 65532

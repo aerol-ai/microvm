@@ -2,7 +2,9 @@ package daemon
 
 import (
 	"fmt"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -16,7 +18,113 @@ import (
 const (
 	caddyAdminDir    = "/run/aerolvm-caddy"
 	caddyAdminSocket = caddyAdminDir + "/admin.sock"
+	// caddyAdminProbe is the agent's wait (aerolvm.caddyAdminUp).
+	caddyAdminProbe = `perl -MIO::Socket::UNIX -e 'IO::Socket::UNIX->new(Peer => shift) or exit 1' ` + caddyAdminSocket + ` 2>/dev/null`
+	// caddyAdminBefore is the admin address the edge's Caddyfile named
+	// before the socket: where a pod an older chart made keeps it.
+	caddyAdminBefore = "localhost:2019"
 )
+
+// containerEnv is a container's env, by name.
+func containerEnv(c map[string]any) map[string]string {
+	out := map[string]string{}
+	env, _ := c["env"].([]any)
+	for _, e := range env {
+		if kv, _ := e.(map[string]any); kv != nil {
+			out[fmt.Sprint(kv["name"])] = fmt.Sprint(kv["value"])
+		}
+	}
+	return out
+}
+
+// caddyEnvPlaceholder is a Caddyfile env placeholder: {$NAME} or {$NAME:default}.
+var caddyEnvPlaceholder = regexp.MustCompile(`\{\$([A-Za-z0-9_]+)(?::([^}]*))?\}`)
+
+// caddyAdminFor is the admin address Caddy takes from the Caddyfile's
+// global admin line with env as its environment: Caddy replaces {$NAME}
+// and {$NAME:default} when it reads the Caddyfile.
+func caddyAdminFor(t *testing.T, caddyfile string, env map[string]string) string {
+	t.Helper()
+	line := regexp.MustCompile(`(?m)^\tadmin (\S+)$`).FindStringSubmatch(caddyfile)
+	if line == nil {
+		t.Fatalf("the edge's Caddyfile has no admin line:\n%s", caddyfile)
+	}
+	return caddyEnvPlaceholder.ReplaceAllStringFunc(line[1], func(m string) string {
+		p := caddyEnvPlaceholder.FindStringSubmatch(m)
+		if v, ok := env[p[1]]; ok && v != "" {
+			return v
+		}
+		return p[2]
+	})
+}
+
+// The edge's Caddyfile is one ConfigMap, and the kubelet writes a new one
+// into pods that are already running. An upgrade never makes those pods
+// again (single mode's StatefulSet updates OnDelete; in cluster mode the
+// operator swaps images in place), so a pod an older chart made has no
+// socket folder and no AEROL_CADDY_ADMIN. Its Caddy must keep the address
+// it had, or it fails to start at its next restart. So the Caddyfile never
+// names the socket itself: only the new pod spec moves Caddy there.
+func TestChartCaddyAdminKeepsOlderPodsOnTCP(t *testing.T) {
+	helm := chartHelm(t)
+	for name, flags := range map[string][]string{
+		"single":  chartEdgeFlags,
+		"cluster": slices.Concat(chartClusterFlags, chartEdgeFlags),
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := renderChart(helm, flags...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cf := edgeCaddyfile(t, out)
+			if strings.Contains(cf, caddyAdminDir) {
+				t.Errorf("the Caddyfile names the socket's folder; a pod without it would fail to start:\n%s", cf)
+			}
+			if got := caddyAdminFor(t, cf, nil); got != caddyAdminBefore {
+				t.Errorf("an older pod's Caddy takes admin address %q, want %q, as before", got, caddyAdminBefore)
+			}
+		})
+	}
+}
+
+// The agent's wait answers only while a Caddy listens on the socket: a
+// socket file with no listener behind it (a killed Caddy leaves it in the
+// emptyDir) does not end the wait, so sandboxd never starts before Caddy
+// (finding F15). Runs the rendered probe, with perl.
+func TestChartCaddyAdminProbeNeedsAListener(t *testing.T) {
+	if _, err := exec.LookPath("perl"); err != nil {
+		t.Skip("no perl")
+	}
+	// A short path: a unix socket path is limited to about 100 bytes.
+	dir, err := os.MkdirTemp("", "cadm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "admin.sock")
+	probe := func() error {
+		return exec.Command("sh", "-c", strings.Replace(caddyAdminProbe, caddyAdminSocket, sock, 1)).Run()
+	}
+	if probe() == nil {
+		t.Fatal("the probe passed with no socket")
+	}
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := probe(); err != nil {
+		t.Fatalf("the probe failed with a listener: %v", err)
+	}
+	// Close the listener but keep the file, as a killed Caddy does.
+	ln.(*net.UnixListener).SetUnlinkOnClose(false)
+	_ = ln.Close()
+	if st, err := os.Stat(sock); err != nil || st.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("the stale socket file is gone (%v); the test proves nothing", err)
+	}
+	if probe() == nil {
+		t.Fatal("the probe passed on a socket file with no listener")
+	}
+}
 
 // podTemplate is the spec of the pod the chart renders for role: "worker"
 // (the StatefulSet in single mode, the operator's template in cluster
@@ -97,10 +205,6 @@ func TestChartCaddyAdminSocket(t *testing.T) {
 				t.Fatal(err)
 			}
 			cf := edgeCaddyfile(t, out)
-			listen := regexp.MustCompile(`(?m)^\tadmin (\S+)$`).FindStringSubmatch(cf)
-			if listen == nil || listen[1] != "unix/"+caddyAdminSocket+"|0220" {
-				t.Fatalf("the edge's admin line is %v, want unix/%s|0220:\n%s", listen, caddyAdminSocket, cf)
-			}
 			for _, role := range tc.roles {
 				spec := podTemplate(t, out, role)
 				cs := podContainers(spec)
@@ -108,7 +212,12 @@ func TestChartCaddyAdminSocket(t *testing.T) {
 					t.Fatalf("the %s pod has no edge", role)
 				}
 
-				// sandboxd reads the socket the Caddyfile names.
+				// The edge's Caddy listens where its own env says.
+				if got := caddyAdminFor(t, cf, containerEnv(cs["edge"])); got != "unix/"+caddyAdminSocket+"|0220" {
+					t.Errorf("the %s pod's Caddy takes admin address %q, want unix/%s|0220", role, got, caddyAdminSocket)
+				}
+
+				// sandboxd reads that socket.
 				url := ""
 				env, _ := cs["agent"]["env"].([]any)
 				for _, e := range env {
@@ -162,10 +271,11 @@ func TestChartCaddyAdminSocket(t *testing.T) {
 					t.Errorf("the %s pod mounts caddy-admin in %v, want %v", role, mounted, want)
 				}
 
-				// The agent waits for the socket, not a port.
+				// The agent waits until Caddy answers on the socket, not for
+				// a port, nor for a socket file a killed Caddy left behind.
 				args := fmt.Sprint(cs["agent"]["args"])
-				if !strings.Contains(args, "[ -S "+caddyAdminSocket+" ] && break") || strings.Contains(args, "2019") {
-					t.Errorf("the %s agent does not wait for the admin socket:\n%s", role, args)
+				if !strings.Contains(args, caddyAdminProbe+" && break") || strings.Contains(args, "2019") || strings.Contains(args, "[ -S "+caddyAdminSocket) {
+					t.Errorf("the %s agent does not wait for Caddy on the admin socket:\n%s", role, args)
 				}
 
 				if role != "worker" {

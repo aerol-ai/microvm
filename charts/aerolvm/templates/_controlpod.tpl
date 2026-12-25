@@ -81,7 +81,7 @@ containers:
         {{- if $edge }}
         # Caddy's admin API first, as on the worker (finding F15).
         for _ in $(seq 1 60); do
-          [ -S {{ include "aerolvm.caddyAdminSocket" $root }} ] && break
+          {{ include "aerolvm.caddyAdminUp" $root }} && break
           sleep 1
         done
         {{- end }}
@@ -212,6 +212,9 @@ containers:
     image: {{ include "aerolvm.image" (dict "root" $root "name" "aerolvm-edge") }}
     imagePullPolicy: {{ $root.Values.image.pullPolicy }}
     args: ["run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+    # The Caddyfile takes its admin address from this (edge-config.yaml).
+    env:
+      - { name: AEROL_CADDY_ADMIN, value: {{ include "aerolvm.caddyAdminListen" $root | quote }} }
     securityContext:
       allowPrivilegeEscalation: false
       readOnlyRootFilesystem: true
