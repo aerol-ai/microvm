@@ -101,7 +101,14 @@ func cellLimitsEnv(c *v1.AerolCluster) []corev1.EnvVar {
 // signs with the new key. The roll compares them as one digest, never as
 // text, so the condition, the events and status.cellLimitsRoll carry no
 // ticket key and no deny list.
+//
+// The link endpoints (#2199) are read only at start too: a server hands
+// them to each remote gateway in its join answer, so a change would
+// otherwise reach no running server. They are only addresses, so a
+// server restarted with the new list is safe while the others still hand
+// out the old one.
 const (
+	envLinkEndpoints      = "SB_CLUSTER_LINK_ENDPOINTS"
 	envEdgeDomain         = "SB_CLUSTER_EDGE_DOMAIN"
 	envEdgeDeny           = "SB_CLUSTER_EDGE_DENY"
 	envEdgeHostZones      = "SB_CLUSTER_EDGE_HOST_ZONES"
@@ -111,13 +118,16 @@ const (
 )
 
 // serverSettingEnvNames are those settings, in the one order the digest
-// reads them.
-var serverSettingEnvNames = []string{envEdgeDomain, envEdgeDeny, envEdgeHostZones, envFleetCellID, envFleetTicketKey, envFleetTicketKeyNext}
+// reads them. A name is only ever added at the end: a setting with no
+// value is not read, so a cell without the new one keeps its digest, and
+// an operator upgrade restarts nothing.
+var serverSettingEnvNames = []string{envEdgeDomain, envEdgeDeny, envEdgeHostZones, envFleetCellID, envFleetTicketKey, envFleetTicketKeyNext, envLinkEndpoints}
 
-// serverSettingsEnv is a control-only server's edge and fleet settings.
-// Each is set only when it has a value, so a cell without them renders as
-// before. The pod's env (addOrchestrator) and the roll's want both come
-// from here, so the two cannot drift apart.
+// serverSettingsEnv is a control-only server's link endpoints, edge and
+// fleet settings. Each is set only when it has a value, so a cell without
+// them renders as before. The pod's env (addOrchestrator) and the roll's
+// want both come from here, so the two cannot drift apart. The link
+// endpoints come first, where the pod has always listed them.
 func serverSettingsEnv(c *v1.AerolCluster) []corev1.EnvVar {
 	if !controlOnly(c) {
 		return nil
@@ -129,6 +139,7 @@ func serverSettingsEnv(c *v1.AerolCluster) []corev1.EnvVar {
 			env = append(env, corev1.EnvVar{Name: name, Value: value})
 		}
 	}
+	add(envLinkEndpoints, strings.Join(co.LinkEndpoints, ","))
 	add(envEdgeDomain, co.EdgeDomain)
 	add(envEdgeDeny, strings.Join(co.EdgeDeny, ","))
 	add(envEdgeHostZones, strings.Join(co.EdgeHostZones, ","))

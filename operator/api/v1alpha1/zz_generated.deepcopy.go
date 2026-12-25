@@ -146,6 +146,11 @@ func (in *AerolClusterStatus) DeepCopyInto(out *AerolClusterStatus) {
 		*out = new(DataRingStatus)
 		(*in).DeepCopyInto(*out)
 	}
+	if in.InsecureSharedRing != nil {
+		in, out := &in.InsecureSharedRing, &out.InsecureSharedRing
+		*out = new(bool)
+		**out = **in
+	}
 	if in.CellLimitsRoll != nil {
 		in, out := &in.CellLimitsRoll, &out.CellLimitsRoll
 		*out = new(CellLimitsRollStatus)

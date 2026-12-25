@@ -418,6 +418,9 @@ spec:
                           dial to reach the link Service (a load balancer's name, a
                           port-forward). The servers send them in a remote join's answer.
                           Empty: remote gateways get them from their own orchestrator file.
+                          A server reads them only at start, so a change restarts the servers
+                          one at a time, the leader last (status.cellLimitsRoll and the
+                          CellLimitsInSync condition).
                         items:
                           type: string
                         type: array
@@ -1538,6 +1541,15 @@ spec:
                 - desired
                 - ready
                 type: object
+              insecureSharedRing:
+                description: |-
+                  InsecureSharedRing is whether a control-only cell's servers keep one
+                  shared key ring (the lab annotation aerolvm.io/insecure-shared-ring).
+                  It follows the annotation until the cell starts and is kept after:
+                  a later change of the annotation is refused, since the servers,
+                  restarted one at a time, would hold different key rings. A server
+                  pod is made with the ring recorded here.
+                type: boolean
               observedGeneration:
                 format: int64
                 type: integer

@@ -24,8 +24,18 @@ import (
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
 
-func trialCluster() *v1.AerolCluster {
+// limitsCell is a control-only cell with no link endpoints, so its
+// servers' want is the cell limits alone, which the tests here read. The
+// link endpoints join the want through the settings digest (#2199), and
+// server_settings_roll_test.go covers that restart.
+func limitsCell() *v1.AerolCluster {
 	c := controlOnlyCluster()
+	c.Spec.Orchestrator.ControlOnly.LinkEndpoints = nil
+	return c
+}
+
+func trialCluster() *v1.AerolCluster {
+	c := limitsCell()
 	c.Spec.Servers.Count = 1
 	c.Spec.Orchestrator.ControlOnly.Trial = &v1.TrialSpec{MaxSandboxes: 50, MaxWorkers: 2}
 	return c
@@ -160,10 +170,17 @@ func TestTrialServerSettings(t *testing.T) {
 	if got, want := podCellLimits(stamp(trialCluster())), "SB_CLUSTER_TRIAL=true,SB_CLUSTER_MAX_SANDBOXES=50,SB_CLUSTER_MAX_WORKERS=2"; got != want || wantCellLimits(trialCluster()) != want {
 		t.Fatalf("trial server = %q (want %q from the spec %q)", got, want, wantCellLimits(trialCluster()))
 	}
-	for name, c := range map[string]*v1.AerolCluster{"paid control-only": controlOnlyCluster(), "a cell of its own": testCluster()} {
+	for name, c := range map[string]*v1.AerolCluster{"paid control-only": limitsCell(), "a cell of its own": testCluster()} {
 		if got := podCellLimits(stamp(c)); got != "" || wantCellLimits(c) != "" {
 			t.Errorf("%s server = %q, want no cell limits", name, got)
 		}
+	}
+	// A server stamped with link endpoints runs the want the spec asks
+	// for: an operator upgrade that adds them to the want (#2199) restarts
+	// no server that already has them.
+	links := controlOnlyCluster()
+	if got, want := podCellLimits(stamp(links)), wantCellLimits(links); got != want || !strings.HasPrefix(want, "settings=sha256:") {
+		t.Errorf("a server with link endpoints = %q, want %q", got, want)
 	}
 	// A setting the operator never writes, from a reference, differs from
 	// any value.
@@ -520,7 +537,7 @@ func TestCellLimitsReconcileErrors(t *testing.T) {
 // What holds the restart back, each on its own; the condition says which.
 func TestCellLimitsRollWaits(t *testing.T) {
 	paid := func() *v1.AerolCluster {
-		c := controlOnlyCluster()
+		c := limitsCell()
 		c.Status.Version = c.Spec.Version
 		return c
 	}
@@ -594,7 +611,7 @@ func setNode(t *testing.T, g *cellRig, name string, edit func(n *v1.AerolNode)) 
 // another voter, then restarts. A follower that differs goes before the
 // leader, with no transfer.
 func TestCellLimitsRollThreeServers(t *testing.T) {
-	c := controlOnlyCluster()
+	c := limitsCell()
 	c.Status.Version = c.Spec.Version
 	g := newCellRig(t, c,
 		server("prod-server-0", v1.StateServing), server("prod-server-1", v1.StateServing), server("prod-server-2", v1.StateServing),
@@ -622,7 +639,7 @@ func TestCellLimitsRollThreeServers(t *testing.T) {
 	}
 
 	// The leader and a follower both differ: the follower first.
-	c = controlOnlyCluster()
+	c = limitsCell()
 	c.Status.Version = c.Spec.Version
 	g = newCellRig(t, c,
 		server("prod-server-0", v1.StateServing), server("prod-server-1", v1.StateServing), server("prod-server-2", v1.StateServing),
@@ -650,7 +667,7 @@ func TestCellLimitsRollLeaderStaysLeader(t *testing.T) {
 		"no leader":       {},
 	} {
 		t.Run(name, func(t *testing.T) {
-			c := controlOnlyCluster()
+			c := limitsCell()
 			c.Status.Version = c.Spec.Version
 			g := newCellRig(t, c,
 				server("prod-server-0", v1.StateServing), server("prod-server-1", v1.StateServing), server("prod-server-2", v1.StateServing),
@@ -697,7 +714,7 @@ func TestCellLimitsRollNoOp(t *testing.T) {
 	if st, _ := g.cond(t); st != "" || g.podUID(t, "prod-server-0") != "pod-0" {
 		t.Fatalf("a cell of its own: condition %q, pod %q", st, g.podUID(t, "prod-server-0"))
 	}
-	c := controlOnlyCluster()
+	c := limitsCell()
 	meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{Type: CondCellLimitsInSync, Status: metav1.ConditionTrue, Reason: "InSync", Message: "old"})
 	c.Status.CellLimitsRoll = &v1.CellLimitsRollStatus{Node: "prod-server-0", PodUID: "old"}
 	g = newCellRig(t, c, server("prod-server-0", v1.StateServing), limitsPod("prod-server-0", "pod-0"))
@@ -717,7 +734,7 @@ func TestCellLimitsRollNoOp(t *testing.T) {
 		t.Fatalf("no pod yet: condition %s %q", st, msg)
 	}
 	// A paid cell with no condition says nothing while a pod is made.
-	g = newCellRig(t, controlOnlyCluster(), server("prod-server-0", v1.StatePending))
+	g = newCellRig(t, limitsCell(), server("prod-server-0", v1.StatePending))
 	if err := g.sync(t); err != nil {
 		t.Fatal(err)
 	}

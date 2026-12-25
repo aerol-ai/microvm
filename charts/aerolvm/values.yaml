@@ -967,6 +967,7 @@ cluster:
       # answer. Empty: the gateways' own orchestrator file names it. A
       # gateway sends the host name as SNI, so one TLS passthrough router
       # can front the link Services of many cells; an IP sends no cell name.
+      # A change restarts the servers one at a time, the leader last.
       linkEndpoints: []
       linkService:
         type: LoadBalancer
@@ -975,7 +976,10 @@ cluster:
       # ring, and refuse to start with anything that would give them one.
       # true keeps one shared key ring on them instead: a lab only. Each
       # server warns at start and shows key_ring "insecure-shared" on
-      # /health.
+      # /health. Set it before the cell first starts: once it has, the
+      # operator refuses a change (reason SharedRingChanged) and restarts
+      # nothing, since servers restarted one at a time would hold
+      # different key rings.
       insecureSharedRing: false
       # The version's upgrade_from_min, from its release.json: the oldest
       # release its servers run beside. An upgrade here moves the servers
