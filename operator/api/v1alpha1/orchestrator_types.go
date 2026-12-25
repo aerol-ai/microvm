@@ -252,4 +252,30 @@ type ControlOnlySpec struct {
 	// +kubebuilder:validation:Pattern=`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`
 	// +optional
 	UpgradeFromMin string `json:"upgradeFromMin,omitempty"`
+	// Trial makes this a trial cell: one server (servers.count 1, no
+	// servers.logStorage), capped by the limits below. The server gets
+	// them as SB_CLUSTER_TRIAL, SB_CLUSTER_MAX_SANDBOXES and
+	// SB_CLUSTER_MAX_WORKERS. A change to the limits restarts the server
+	// (its pod is made again from its volume), so creates get 503 for a
+	// few seconds. To make the cell a paid one, drop trial and set
+	// servers.count to 3 in the same update: servers 1 and 2 join, and
+	// once both serve, server 0 restarts without the limits. A cell with
+	// more than one server cannot become a trial: servers are never
+	// removed.
+	// +optional
+	Trial *TrialSpec `json:"trial,omitempty"`
+}
+
+// TrialSpec is a trial cell's limits. Both are required, so a trial is
+// never left without a cap.
+type TrialSpec struct {
+	// MaxSandboxes is the most sandboxes the cell holds, stopped ones
+	// included. A create past it gets 429 with the code
+	// cell_sandbox_limit.
+	// +kubebuilder:validation:Minimum=1
+	MaxSandboxes int32 `json:"maxSandboxes"`
+	// MaxWorkers is the most worker nodes the cell admits. A worker that
+	// joins past it is refused with the reason worker_limit.
+	// +kubebuilder:validation:Minimum=1
+	MaxWorkers int32 `json:"maxWorkers"`
 }

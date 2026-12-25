@@ -173,6 +173,14 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return ctrl.Result{}, err
 		}
 	}
+	if why == "" && trialOf(&c) != nil {
+		// servers.count 3 to 1: a trial on a cell with more servers.
+		nodes, err := listNodes(ctx, r.Client, &c)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		why = refuseTrialServers(&c, nodes)
+	}
 	if why == "" && !meta.IsStatusConditionTrue(c.Status.Conditions, CondBootstrapped) {
 		// The webhook refuses these names at create; this holds when it
 		// could not: on a first install the operator is not up to answer
@@ -348,9 +356,14 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	r.syncSandboxNamespace(ctx, &c, nodes)
 	// The running version first: the upgrade decision reads it.
 	r.updateStatus(ctx, &c, nodes)
-	if err := r.reconcileUpgrade(ctx, &c, api, nodes); err != nil {
-		logger.Info("upgrade step failed; retrying", "err", err)
+	upErr := r.reconcileUpgrade(ctx, &c, api, nodes)
+	if upErr != nil {
+		logger.Info("upgrade step failed; retrying", "err", upErr)
 		upgradeStepFailures.Inc()
+	}
+	// After the upgrade step: it reads the rollout this one waits for.
+	if err := r.syncCellLimits(ctx, &c, api, nodes, members, merr == nil, upErr == nil); err != nil {
+		logger.Info("keeping the servers' cell limits failed; retrying", "err", err)
 	}
 	r.reconcileSubCARenewal(ctx, &c, api)
 	r.updateStatus(ctx, &c, nodes)

@@ -275,8 +275,14 @@ func refuseOrchestrator(c *v1.AerolCluster) string {
 		if why := checkLinkEndpoints("orchestrator.controlOnly.linkEndpoints", o.ControlOnly.LinkEndpoints, false); why != "" {
 			return why
 		}
+		if why := refuseTrial(c); why != "" {
+			return why
+		}
 	}
-	if orchestratorShape(c) != shapeRemote && s.Servers.Count != 3 && s.Servers.Count != 5 {
+	if orchestratorShape(c) != shapeRemote && s.Servers.Count != 3 && s.Servers.Count != 5 && (s.Servers.Count != 1 || trialOf(c) == nil) {
+		if s.Servers.Count == 1 {
+			return "servers.count 1 is only for orchestrator.controlOnly.trial: a cell of one server stops at any restart of it"
+		}
 		return "servers.count must be 3 or 5"
 	}
 	if s.Servers.Count > 0 && s.Servers.Storage.Size.IsZero() {
@@ -545,6 +551,9 @@ func addOrchestrator(spec *corev1.PodSpec, in StampInput) {
 		if insecureSharedRing(c) {
 			env = append(env, corev1.EnvVar{Name: "SB_CLUSTER_INSECURE_SHARED_RING", Value: "true"})
 		}
+		// A trial's limits (cell_limits.go); syncCellLimits keeps running
+		// servers in line when they change.
+		env = append(env, cellLimitsEnv(c)...)
 		setEnv(spec, AgentContainer, env)
 	case remoteOrchestrator(c) != nil && role != v1.RoleServer:
 		env := []corev1.EnvVar{

@@ -1679,6 +1679,7 @@ The other alerts the plan names wait on work still being built: see
 | The cell lost quorum (`recover-quorum`) | [lost-quorum-recovery.md](lost-quorum-recovery.md#a-remote-install-byoc) |
 | The cell was restored from a backup | [backup-restore.md](backup-restore.md#after-a-control-cell-restore-re-apply-revocations) |
 | A trial becomes paid | [Trial to paid](#trial-to-paid) |
+| A trial's caps change, or its restart waits | [Change a trial's caps](#change-a-trials-caps) |
 | A trial ends | [Trial end](#trial-end) |
 | The edge certificate hits the CA's limit | [The certificate limit](#the-certificate-limit) |
 | A zone is lost | [A lost zone on a remote install](#a-lost-zone-on-a-remote-install) |
@@ -1688,24 +1689,60 @@ The other alerts the plan names wait on work still being built: see
 
 ### Trial to paid
 
-The plan runs a trial's control cell as one pod in a Kubernetes cluster
-kept for trials. When the trial becomes paid, Aerol moves the cell to a
-paid cluster and grows it to 3 pods. The data plane changes nothing; new
-sandboxes get `503` for those minutes, and running ones keep running.
+A trial's control cell runs one server, with caps on its sandboxes and
+workers: `spec.orchestrator.controlOnly.trial` on its `AerolCluster`
+(`cluster.orchestrator.controlOnly.trial` in the chart). When the trial
+becomes paid, Aerol grows the cell to 3 servers where it is. On the data
+plane, nothing changes: no new values, no new enrollment credential.
 
-Not built yet: the one-pod trial cell, the cell-wide pause of new
-sandboxes, and the move by backup and restore
-(plans/managed-sandbox-plane.md Phase 6 item 6, Phase 5 items 2 and 5).
-Until then, there is nothing to move:
+On the cell, in one update, remove `trial` and set `servers.count` to 3:
 
-- A control-only cell runs 3 or 5 servers from the start. The operator
-  refuses any other `servers.count`. So a trial cell is already at its
-  paid size, and a trial that becomes paid keeps its cell where it is.
-- A cell cannot be moved to another Kubernetes cluster today: a backup
-  restores only on the node it came from
-  ([backup docs](../../docs/src/content/docs/cluster/backup.mdx)).
-- On the data plane, nothing changes: no new values, no new enrollment
-  credential.
+1. The operator makes servers 1 and 2. They join server 0.
+2. Server 0 still runs with the trial's caps. Once servers 1 and 2 serve
+   and vote, the operator hands Raft leadership to one of them. Then it
+   restarts server 0 without the caps. Its pod is made again from its
+   own disk.
+3. While this runs, the `AerolCluster` shows the condition
+   `CellLimitsInSync` as `False`: `Waiting`, then `Rolling`. When server
+   0 is back, the condition goes away. A paid cell has none.
+
+New sandboxes may fail for a moment while leadership moves, as at any
+leader change. Running sandboxes keep running.
+
+Not built yet: the cell-wide pause of new sandboxes, and moving a cell
+to another Kubernetes cluster (plans/managed-sandbox-plane.md Phase 5
+items 2 and 5). A backup restores only on the node it came from
+([backup docs](../../docs/src/content/docs/cluster/backup.mdx)). The
+operator refuses to make a cell with more than one server a trial again.
+
+### Change a trial's caps
+
+Edit `maxSandboxes` or `maxWorkers` under
+`spec.orchestrator.controlOnly.trial`. A server reads its caps only when
+it starts. So the operator restarts the trial's one server with the new
+caps. **New sandboxes get `503` for a few seconds while it restarts.**
+One server survives nothing, and this is the cost. Running sandboxes
+keep running. The `AerolCluster` gets a `CellLimitsRestart` Warning event
+that says so. An upgrade of a trial restarts its server the same way.
+
+At a cap, the cell refuses a new sandbox with `429 cell_sandbox_limit`,
+and a new worker's join with `403 worker_limit`. Every sandbox the cell
+has placed counts, stopped ones too.
+
+The restart waits, with `CellLimitsInSync` `False` and reason `Waiting`,
+while any of these is true. The condition's message says which.
+
+- An upgrade's rollout runs, or the cell does not yet run `spec.version`.
+- A server is held for maintenance.
+- The operator cannot read the leader's rollout, or the cell's members.
+
+Reason `Stuck`, with a `CellLimitsStuck` Warning event: the operator
+restarted the server, and its new pod still runs the old caps. Something
+else sets the pod's settings, such as a mutating admission webhook. The
+operator does not restart it again. Look at the pod's `SB_CLUSTER_`
+settings with `kubectl get pod <cluster>-server-0 -o yaml`. Fix what
+sets them, then delete the pod. The operator makes it again with the
+spec's caps.
 
 ### Trial end
 

@@ -132,6 +132,13 @@ func (r *ClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1.AerolClu
 		// fleet manager starts the data-plane rollout (plan Phase 7 item
 		// 1, R1).
 		req.Scope = upgradewire.ScopeServers
+		// A trial runs one server: no majority stays up while it restarts,
+		// and the leader refuses a rollout of one voter without
+		// allow_downtime (buildRollout's needs_allow_downtime), so a trial
+		// would never upgrade. The trial took that downtime when it chose
+		// one server: creates get 503 while it restarts, and running
+		// sandboxes keep running. A paid cell never sends it.
+		req.AllowDowntime = trialOf(c) != nil
 		// The leader holds no release.json for an images rollout, so this
 		// is the only floor it checks the data plane against, and it
 		// refuses a servers-only rollout without one. The field is named

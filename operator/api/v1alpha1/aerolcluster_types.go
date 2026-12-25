@@ -101,8 +101,10 @@ type ImageSpec struct {
 // ServerSpec is the Raft server tier.
 type ServerSpec struct {
 	// Count is 3 or 5. Three survive any one zone; five survive any one
-	// zone or any two servers (§11). 0 only with orchestrator.remote.
-	// +kubebuilder:validation:Enum=0;3;5
+	// zone or any two servers (§11). 0 only with orchestrator.remote; 1
+	// only with orchestrator.controlOnly.trial, and it survives nothing:
+	// a restart of the one server stops creates until it is back.
+	// +kubebuilder:validation:Enum=0;1;3;5
 	// +kubebuilder:default=3
 	Count int32 `json:"count"`
 	// Storage is each server's disk. It cannot move between zones, so each
@@ -429,8 +431,26 @@ type AerolClusterStatus struct {
 	// started, the operator gives the nodes no other ring.
 	// +optional
 	DataRing *DataRingStatus `json:"dataRing,omitempty"`
+	// CellLimitsRoll is the last server pod the operator ended because its
+	// cell limits (orchestrator.controlOnly.trial) differed from the
+	// spec. A pod made again that still differs is not ended again for
+	// the same limits: the cell says Stuck instead.
+	// +optional
+	CellLimitsRoll *CellLimitsRollStatus `json:"cellLimitsRoll,omitempty"`
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// CellLimitsRollStatus is one server pod ended for its cell limits.
+type CellLimitsRollStatus struct {
+	// Node is the server.
+	Node string `json:"node"`
+	// PodUID is the pod that was ended.
+	PodUID string `json:"podUID"`
+	// Want is the limits it was ended for, as NAME=value pairs.
+	Want string `json:"want"`
+	// At is when.
+	At metav1.Time `json:"at"`
 }
 
 // PoolDecommission is one worker pool's decommission settings.

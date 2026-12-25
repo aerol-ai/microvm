@@ -430,7 +430,7 @@ var supportEventReasons = supportWords(
 	"WaitForPodScheduled", "FailedBinding", "Resizing", "FileSystemResizeRequired", "ExternalExpanding",
 	// AerolVM's operator (operator/internal/controller): its event reasons,
 	// and the AerolNode states it names an event after.
-	"AuditExportBehind", "Bootstrapped", "Decommission", "EvacuateRefused", "FailoverIncomplete",
+	"AuditExportBehind", "Bootstrapped", "CellLimitsRestart", "CellLimitsStuck", "Decommission", "EvacuateRefused", "FailoverIncomplete",
 	"DataRingKeyRetired", "DataRingOverride", "DataRingRecordRebuilt", "DataRingRefused",
 	"DataRingReplaced", "DataRingRewrapFailed", "DataRingRewrapStarted", "DataRingRewrapped",
 	"DataRingRotated", "SecretNotOurs", "GatewayLeaving",
