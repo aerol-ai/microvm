@@ -1814,6 +1814,9 @@ func (c *Cluster) applyCommand(ctx context.Context, cmd command) error {
 		if err := c.admitMoveAudit(cmd); err != nil {
 			return err
 		}
+		if err := c.refuseUnreservedPromoteWhilePaused(cmd); err != nil {
+			return err
+		}
 		if cmd.Op == opReserve || cmd.Op == opReserveBatch {
 			return c.applyReservationEncodedLocal(ctx, payload, cmd)
 		}
@@ -1867,6 +1870,18 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 		// free it with no reason, or as a node.
 		return errBrakeOpNotForwardable
 	}
+	if cmd.Op == opSetCreateControl {
+		// Only the leader's SetCreateControl proposes it, after the admin
+		// route's person check and the link rule; a raw forward could pause
+		// a cell's creates, or grant cut-off budget, as a node.
+		return errCreateControlOpNotForwardable
+	}
+	if isCutoffShareOp(cmd.Op) {
+		// Only the leader's share code proposes these, after its own
+		// checks (the grant, the version floor, the holder's session); a
+		// raw forward could hand budget to any holder key.
+		return errCutoffShareOpNotForwardable
+	}
 	if cmd.Op == opSubCARenewal {
 		// Only the leader's renewal code proposes it, after it checks each
 		// certificate against the root and the pins (subca_renewal.go); a
@@ -1917,6 +1932,9 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 		return err
 	}
 	if err := c.admitMoveAudit(cmd); err != nil {
+		return err
+	}
+	if err := c.refuseUnreservedPromoteWhilePaused(cmd); err != nil {
 		return err
 	}
 	if cmd.Op == opReserve || cmd.Op == opReserveBatch {

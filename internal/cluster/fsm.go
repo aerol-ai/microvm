@@ -66,7 +66,15 @@ const (
 	// rollout ops (fsm_rollout.go); 51 is opSetRunStates (fsm_run_state.go);
 	// 52 is opAdmitNodeByCert (fsm_join.go); 53 is opSetKubeWarmDepths
 	// (fsm_kube_warm.go); 54 is opMoveHandoff (fsm_move_handoff.go); 55 is
-	// opPutServerSigning (fsm_server_signing.go). The next free code is 56.
+	// opPutServerSigning (fsm_server_signing.go); 56 is opRecordMoveAudit
+	// (fsm_move_audit.go); 57/58 are the brake ops (brake.go); 59 is
+	// opPutGatewayKeys (fsm_gateway_keys.go); 60/61 are the sign-in ops
+	// (fsm_signin.go); 62 is opSetOperatorVersion (operator_skew.go); 63 is
+	// opSubCARenewal (fsm_subca_renewal.go); 64 is opSetCreateControl
+	// (fsm_create_control.go); 65 is opSetCellGeneration
+	// (fsm_cell_generation.go); 66-68 are the cut-off share ops
+	// (fsm_cutoff_shares.go) and 69 opCutoffWindow (fsm_cutoff_window.go);
+	// 70 is opUncarryAPITokens (fsm_token_uncarry.go).
 	opRegisterSnapshotNode opCode = 29 // record which node holds a snapshot's image (name → node, cluster-wide)
 	opForgetSnapshotNode   opCode = 30 // drop a snapshot's name → node entry (on delete / node death)
 )
@@ -326,12 +334,19 @@ type command struct {
 	// Brake carries opSetBrake and BrakeRelease opReleaseBrake (brake.go).
 	Brake        *BrakeChange  `json:"brake,omitempty"`
 	BrakeRelease *BrakeRelease `json:"brake_release,omitempty"`
+	// CreateControl carries opSetCreateControl (fsm_create_control.go).
+	CreateControl *CreateControlChange `json:"create_control,omitempty"`
 	// OperatorVersion carries opSetOperatorVersion (operator_skew.go).
 	OperatorVersion *OperatorVersionRecord `json:"operator_version,omitempty"`
 	// SubCARenewal carries opSubCARenewal (fsm_subca_renewal.go).
 	SubCARenewal *SubCARenewalStep `json:"sub_ca_renewal,omitempty"`
 	// CellGeneration carries opSetCellGeneration (fsm_cell_generation.go).
 	CellGeneration *CellGenerationChange `json:"cell_generation,omitempty"`
+	// CutoffShare carries opIssueCutoffShare, opAckCutoffShare and
+	// opExpireCutoffShare; CutoffWindow carries opCutoffWindow
+	// (fsm_cutoff_shares.go, fsm_cutoff_window.go).
+	CutoffShare  *CutoffShareCommand  `json:"cutoff_share,omitempty"`
+	CutoffWindow *CutoffWindowCommand `json:"cutoff_window,omitempty"`
 	// TokenUncarry carries opUncarryAPITokens (fsm_token_uncarry.go).
 	TokenUncarry *identity.TokenUncarry `json:"token_uncarry,omitempty"`
 }
@@ -779,6 +794,13 @@ type placementFSM struct {
 	// this server's, not replicated state, and nil writes nothing.
 	brake     BrakeRecord
 	actionLog ActionLog
+	// createControl is the pause and the cut-off grant
+	// (fsm_create_control.go, snapshotted).
+	createControl CreateControl
+	// createsPausedNow mirrors createControl.Paused for the leader's early
+	// refusals, which run on every create: a read with no lock, so it never
+	// waits behind an apply. Set wherever createControl is.
+	createsPausedNow atomic.Bool
 	// operatorVersion is the release the customer's operator last
 	// reported (operator_skew.go, snapshotted); nil when none did.
 	operatorVersion *OperatorVersionRecord
@@ -788,6 +810,9 @@ type placementFSM struct {
 	// cellGen is the cell generation id and its recent history
 	// (fsm_cell_generation.go, snapshotted).
 	cellGen CellGenerationState
+	// cutoff is the cut-off share ledger and window (fsm_cutoff_shares.go,
+	// fsm_cutoff_window.go, snapshotted).
+	cutoff cutoffLedger
 
 	// subMu guards subscribers. Separate from mu so a slow subscriber accept
 	// can't block FSM reads — Apply takes mu briefly to write, releases it,
@@ -1278,6 +1303,9 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 		if !exists && cmd.RefuseDeletedLifecycle && f.deletedLifecycleRetainedLocked(cmd.SandboxID, cmd.IncarnationID) {
 			return fmt.Errorf("%w: %s incarnation %q", ErrPlacementDeleted, cmd.SandboxID, strings.TrimSpace(cmd.IncarnationID))
 		}
+		if err := f.checkUnreservedPromotePausedLocked(cmd, exists); err != nil {
+			return err
+		}
 		if exists && existing.OwnerNodeID == cmd.OwnerNodeID && cmd.Spec == nil && !cmd.hasSecretUpdate() && !existing.IsReserved() {
 			return nil
 		}
@@ -1521,6 +1549,7 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 		if existing.IsReserved() {
 			f.releasePendingReservationLocked(cmd.SandboxID)
 			f.releasePendingReservationOwnerLocked(cmd.SandboxID, existing.OwnerNodeID)
+			existing.ReservedWhenFenced = f.cutoff.window.open
 		}
 		existing.State = PlacementStateDeleting
 		existing.ExpiresUnix = cmd.ExpiresUnix
@@ -1559,6 +1588,11 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 					ExpiresUnix:         cmd.ExpiresUnix,
 					RetainedVersion:     log.Index,
 				}, cmd.AuditIndexMax)
+			}
+			// A reservation never became a sandbox: deleting one, fenced or
+			// not, is a failed create's rollback, which writes no tombstone.
+			if !existing.IsReserved() && !existing.ReservedWhenFenced {
+				f.recordCutoffTombstoneLocked(cmd.SandboxID, existing.OwnerRef, log.Index)
 			}
 			f.releaseNameLocked(cmd.SandboxID, placementName(existing))
 			f.releaseShardLocked(cmd.SandboxID)
@@ -2248,6 +2282,12 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 		return f.applySetBrakeLocked(cmd)
 	case opReleaseBrake:
 		return f.applyReleaseBrakeLocked(cmd, log.Index)
+	case opSetCreateControl:
+		return f.applySetCreateControlLocked(cmd, log.Index)
+	case opIssueCutoffShare, opAckCutoffShare, opExpireCutoffShare:
+		return f.applyCutoffShareOpLocked(cmd, log.Index)
+	case opCutoffWindow:
+		return f.applyCutoffWindowLocked(cmd, log.Index)
 	case opSetOperatorVersion:
 		result, err := f.applySetOperatorVersionLocked(cmd)
 		if err != nil {
@@ -2716,6 +2756,15 @@ func (f *placementFSM) checkReservationLocked(cmd command, existing Placement, e
 		// Expired: the write path releases the old row's indexes and
 		// overwrites it. The old row's own name maps to this same sandbox
 		// id, so it never blocks the check below.
+	}
+	// An admin's pause (fsm_create_control.go) refuses a new create here,
+	// after the branches above: a keyed retry of a create that landed
+	// still gets its conflict and replays the sandbox, and a retry of a
+	// reservation made before the pause still refreshes its TTL, so a
+	// create already on its way finishes. In this list, so a batch fails
+	// before its first write.
+	if err := f.checkCreatesPausedLocked(); err != nil {
+		return err
 	}
 	return f.validateNameUniqueLocked(cmd.SandboxID, specName(cmd.Spec))
 }
@@ -4494,6 +4543,10 @@ type fsmSnapshotPayload struct {
 	// snapshot decodes it as nil, a brake that never held. Nothing writes
 	// it until every server applies the brake ops (brakeFSMOpsVersion).
 	Brake *BrakeRecord
+	// CreateControl is the pause and the cut-off grant
+	// (fsm_create_control.go). Optional, like Brake: nil is one never
+	// written, and nothing writes it before createControlFSMOpsVersion.
+	CreateControl *CreateControl
 	// OperatorVersion is the release the customer's operator last
 	// reported (operator_skew.go). Optional: an older snapshot decodes it
 	// as nil, none reported. Nothing writes it until every server applies
@@ -4509,6 +4562,10 @@ type fsmSnapshotPayload struct {
 	// nil, a cell with no id yet. Nothing writes it until every server
 	// applies the op (cellGenerationFSMOpsVersion).
 	CellGeneration *CellGenerationState
+	// Cutoff is the cut-off share ledger and window (fsm_cutoff_shares.go).
+	// Optional: nil is one never used, and nothing writes it before
+	// cutoffSharesFSMOpsVersion.
+	Cutoff *cutoffLedgerSnapshot
 }
 
 type placementSnapshotRow struct {
@@ -4610,9 +4667,11 @@ func (f *placementFSM) Snapshot() (raft.FSMSnapshot, error) {
 		activeVersion:      activeVersion,
 		rollout:            rollout,
 		brake:              brake,
+		createControl:      f.createControl.clone(),
 		operatorVersion:    cloneOperatorVersion(f.operatorVersion),
 		subCARenewal:       cloneSubCARenewal(f.subCARenewal),
 		cellGen:            cellGen,
+		cutoff:             f.cutoffSnapshotLocked(),
 		recoveryStore:      f.recoveryStore,
 		recoveryRefs:       recoveryRefs,
 		guard:              beginRecoverySnapshot(f.recoveryStore),
@@ -4736,9 +4795,11 @@ func (f *placementFSM) restoreSnapshot(raw []byte) error {
 	f.restoreDeniedNodesLocked(payload.DeniedNodes, payload.Version, len(payload.RevokedKeys) > 0)
 	f.restoreRolloutLocked(payload.ActiveVersion, payload.Rollout)
 	f.restoreBrakeLocked(payload.Brake)
+	f.restoreCreateControlLocked(payload.CreateControl)
 	f.restoreOperatorVersionLocked(payload.OperatorVersion)
 	f.restoreSubCARenewalLocked(payload.SubCARenewal)
 	f.restoreCellGenerationLocked(payload.CellGeneration)
+	f.restoreCutoffLocked(payload.Cutoff)
 	f.auditACLs = make(map[string]AuditACL, len(payload.AuditACLs))
 	f.auditACLLatest = make(map[string]string)
 	f.auditACLBySandbox = make(map[string]map[string]struct{})
@@ -4916,9 +4977,11 @@ type fsmSnapshot struct {
 	activeVersion      *ActiveVersion
 	rollout            *RolloutRecord
 	brake              BrakeRecord
+	createControl      CreateControl
 	operatorVersion    *OperatorVersionRecord
 	subCARenewal       *subcawire.Renewal
 	cellGen            *CellGenerationState
+	cutoff             *cutoffLedgerSnapshot
 	recoveryStore      placementRecoveryStore
 	recoveryRefs       []string
 	// guard is the store's Put tracking this snapshot began; Release ends
@@ -4975,9 +5038,11 @@ func (s *fsmSnapshot) Persist(sink raft.SnapshotSink) (err error) {
 		ActiveVersion:      s.activeVersion,
 		Rollout:            s.rollout,
 		Brake:              s.brakePayload(),
+		CreateControl:      s.createControlPayload(),
 		OperatorVersion:    s.operatorVersion,
 		SubCARenewal:       s.subCARenewal,
 		CellGeneration:     s.cellGen,
+		Cutoff:             s.cutoff,
 	}); err != nil {
 		_ = sink.Cancel()
 		return fmt.Errorf("fsmSnapshot: encode: %w", err)

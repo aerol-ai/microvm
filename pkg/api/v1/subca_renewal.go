@@ -64,7 +64,11 @@ func subCARenewalWrite[B any](h *handlers, route string, call func(cluster.SubCA
 		defer cancel()
 		out, changed, err := call(sr, ctx, upgradeCaller(r), req)
 		if err != nil || changed {
-			h.auditUpgrade(r, route, out.ID, err)
+			id := out.ID
+			if id == "" {
+				id = subCARenewalAuditID(req)
+			}
+			h.auditUpgrade(r, route, id, err)
 		}
 		if err != nil {
 			writeRolloutError(w, err)
@@ -72,6 +76,47 @@ func subCARenewalWrite[B any](h *handlers, route string, call func(cluster.SubCA
 		}
 		apihttp.WriteJSON(w, http.StatusOK, out)
 	}
+}
+
+// subCARenewalAuditID names the renewal a refused write was about: the
+// leader answers no record then, and an audit entry with no ID cannot be
+// matched to the renewal it refused. A certificate or installed body
+// names its renewal; the ID is logged only when it has a renewal ID's
+// form, since a refused body is whatever the caller sent. A request names
+// none, so its entry takes the ID the request would open, when its CSR
+// and current certificate parse.
+func subCARenewalAuditID(body any) string {
+	switch b := body.(type) {
+	case subcawire.CertificateBody:
+		return renewalIDForm(b.ID)
+	case subcawire.InstalledBody:
+		return renewalIDForm(b.ID)
+	case subcawire.RequestBody:
+		csr, err := subcawire.ParseCSR(b.CSR)
+		if err != nil {
+			return ""
+		}
+		chain, err := subcawire.ParseChain(b.Current)
+		if err != nil {
+			return ""
+		}
+		return subcawire.RenewalID(csr, chain[0])
+	}
+	return ""
+}
+
+// renewalIDForm is id if it is 64 lowercase hex digits (RenewalID's
+// form), else "".
+func renewalIDForm(id string) string {
+	if len(id) != 64 {
+		return ""
+	}
+	for _, c := range id {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return ""
+		}
+	}
+	return id
 }
 
 func (h *handlers) clusterRequestSubCARenewal() http.HandlerFunc {

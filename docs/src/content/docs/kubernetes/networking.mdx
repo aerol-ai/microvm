@@ -87,6 +87,8 @@ Then set `SB_API_URL=https://sandboxes.example.com` in your apps.
 
 cert-manager renews the certificate, and the edge serves the new one within about two minutes, with no restart. [Custom domains](/custom-domains/) work as on a server: their certificates are issued the first time they are needed, kept in the pod, and issued again after the pod is replaced.
 
+To test a sandbox link, call it through the Service address or from a pod in the cluster. A `kubectl port-forward` to a gateway does not work for links in cluster mode: it reaches the gateway on its own loopback address, and the gateway answers such calls itself (`421`) instead of passing them to the sandbox's worker. A port-forward still works for the API.
+
 ### Behind your own Gateway (cluster mode)
 
 If your cluster already has a [Gateway API](https://gateway-api.sigs.k8s.io/) Gateway in front of everything, put the AerolVM gateways behind it instead of a load balancer:

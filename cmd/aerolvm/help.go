@@ -585,6 +585,36 @@ fleet ticket. The operator token is refused. Exit 1 when the brake holds
 nothing to release.
 `
 
+const createControlHelp = `Show, pause or resume new creates on the whole cluster.
+
+Usage: aerolvm create-control [show]
+       aerolvm create-control pause --reason "<why>"
+       aerolvm create-control resume
+
+pause stops every new create on every node, for maintenance or an
+incident: a create is refused with 503 and a Retry-After, and the caller
+does not see your reason. Sandboxes that run keep running, and a create
+already on its way finishes. resume lets new creates in again. --reason
+is required for pause; it goes in the audit log with your name.
+
+show (the default) prints whether new creates are paused and why, the
+cut-off grant (the budget a remote cell's gateways may spend while cut off
+from it, set by Aerol's fleet manager), and who made the last change.
+
+pause and resume read the record, then write it back at the version they
+read. If someone changed it in between, the command stops and says so;
+run show, then run it again. Running the same pause or resume twice
+changes nothing.
+
+This is not the create policy file (SB_CREATE_POLICY_FILE), which limits
+what one create may ask for, and not the brake, which holds moves when
+many nodes die.
+
+Needs an admin who is a named person: an API token (avm_) or single
+sign-on. On a remote cell only Aerol's fleet manager may change it, with a
+fleet ticket. The operator token is refused.
+`
+
 const drainHelp = `Cordon a node, then wait until it runs no sandboxes.
 
 Usage: aerolvm drain <name> [--timeout 10m] [--delete-sandboxes] [--migrate] [--evacuate]

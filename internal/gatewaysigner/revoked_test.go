@@ -170,7 +170,7 @@ func TestVerifyRevokedRefuses(t *testing.T) {
 func TestSignRevokedRefuses(t *testing.T) {
 	root, _ := revokedRing(t, 1)
 	big := map[string]int64{}
-	for i := range MaxRevoked + 1 {
+	for i := range MaxListed + 1 {
 		big[fmt.Sprintf("tok_%012x", i)] = 1_810_000_000
 	}
 	m := func(v, tag uint64) RevokedMark { return RevokedMark{Version: v, Tag: tag} }
@@ -186,7 +186,7 @@ func TestSignRevokedRefuses(t *testing.T) {
 		"not a token id":              {testFull, map[string]int64{"nope": 1_810_000_000}},
 		"no expiry":                   {testFull, map[string]int64{"tok_0123456789ab": 0}},
 		"past the bound":              {testFull, map[string]int64{"tok_0123456789ab": MaxRevokedExpiry}},
-		"over MaxRevoked":             {testFull, big},
+		"over MaxListed":              {testFull, big},
 	} {
 		if _, err := SignRevoked(root, tc.a, tc.list); !errors.Is(err, ErrInvalid) {
 			t.Errorf("%s: %v", name, err)
@@ -414,21 +414,27 @@ func TestValidateRevokedLog(t *testing.T) {
 	}
 }
 
-// A token leaves the list PruneGrace after its expiry, not before. A list
-// with nothing to drop is the same map, not a copy.
+// A token leaves both lists PruneGrace after its expiry, not before. A
+// list with nothing to drop is the same map, not a copy.
 func TestPruned(t *testing.T) {
 	now := time.Unix(1_900_000_000, 0)
 	cut := now.Add(-PruneGrace).Unix()
 	st := goodState()
 	st.Revoked = map[string]int64{testID(0): cut, testID(1): cut + 1}
+	st.Made = map[string]int64{testID(2): cut, testID(3): cut + 1}
 	got := st.pruned(now)
-	if !reflect.DeepEqual(got.Revoked, map[string]int64{testID(1): cut + 1}) || len(st.Revoked) != 2 {
-		t.Fatalf("pruned = %v, from %v", got.Revoked, st.Revoked)
+	if !reflect.DeepEqual(got.Revoked, map[string]int64{testID(1): cut + 1}) || !reflect.DeepEqual(got.Made, map[string]int64{testID(3): cut + 1}) {
+		t.Fatalf("pruned = %v, %v", got.Revoked, got.Made)
 	}
-	if kept := got.pruned(now); reflect.ValueOf(kept.Revoked).UnsafePointer() != reflect.ValueOf(got.Revoked).UnsafePointer() {
+	if len(st.Revoked) != 2 || len(st.Made) != 2 {
+		t.Fatalf("the state it came from changed: %v, %v", st.Revoked, st.Made)
+	}
+	kept := got.pruned(now)
+	if reflect.ValueOf(kept.Revoked).UnsafePointer() != reflect.ValueOf(got.Revoked).UnsafePointer() ||
+		reflect.ValueOf(kept.Made).UnsafePointer() != reflect.ValueOf(got.Made).UnsafePointer() {
 		t.Fatal("a list with nothing to drop was copied")
 	}
-	if empty := goodState().pruned(now); empty.Revoked != nil {
-		t.Fatalf("no list = %v", empty.Revoked)
+	if empty := goodState().pruned(now); empty.Revoked != nil || empty.Made != nil {
+		t.Fatalf("no lists = %v, %v", empty.Revoked, empty.Made)
 	}
 }

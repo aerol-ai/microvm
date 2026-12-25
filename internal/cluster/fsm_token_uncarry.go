@@ -20,15 +20,15 @@ import (
 //	admin ─► POST /v1/cluster/tokens/uncarry ─► server ─► leader: gate, id ─► opUncarryAPITokens
 //	mirror (worker, gateway) ◄─ changes / first page carry the record ─► release ids of its generation
 const (
-	// opUncarryAPITokens writes the uncarry record. 66 is a placeholder:
+	// opUncarryAPITokens writes the uncarry record. 70 is a placeholder:
 	// another PR in flight uses it too, so whichever merges first keeps it
-	// and the other takes the next free opcode at its rebase.
-	opUncarryAPITokens opCode = 66
+	// and the other takes the next free opcode at its turn.
+	opUncarryAPITokens opCode = 70
 
 	// tokenUncarryFSMOpsVersion is the build that applies
 	// opUncarryAPITokens and snapshots the record. A placeholder like the
 	// opcode: the next free version on this branch, set when this lands.
-	tokenUncarryFSMOpsVersion = 39
+	tokenUncarryFSMOpsVersion = 41
 )
 
 // ErrTokenUncarryGeneration is an uncarry the leader cannot pin to a cell

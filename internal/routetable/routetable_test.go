@@ -109,6 +109,8 @@ func TestTicketRows(t *testing.T) {
 		{"POST /v1/cluster/join-tokens", ServerJoinTokenAction, false, false, false},
 		// The brake release (D23): the customer's admin, or a ticket.
 		{"POST /v1/cluster/brake/release", "cluster.brake-release", false, false, false},
+		// The create control: Aerol's on a remote cell (the cut-off grant).
+		{"PUT /v1/cluster/create-control", "cluster.create-control", true, false, false},
 		{"PUT /v1/cluster/upgrade/files/{sha256}", "rollout.upload-file", true, false, true},
 		// Aerol's for a server, the customer's admin's for the rest.
 		{"DELETE /v1/cluster/nodes/{id}", "server.delete", false, true, false},

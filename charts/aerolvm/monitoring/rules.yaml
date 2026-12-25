@@ -748,6 +748,34 @@ groups:
           description: "{{ $labels.instance }} refused API token records it could not check ({{ $labels.key }}): it has read no approval key, or no signed revoked-token list, from the gateways since it started. It fails closed, so callers with API tokens get 401 on this node until a gateway answers it. This is an outage, not a security incident."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
 
+      - alert: SandboxdGatewayTokenCreateLimit
+        expr: |
+          sum by (instance) (increase(aerolvm_gateway_token_creates_refused_total{key="create_limit"}[15m])) > 0
+          or
+          count by (instance) (aerolvm_gateway_token_creates_refused_total{key="create_limit"} unless aerolvm_gateway_token_creates_refused_total{key="create_limit"} offset 15m)
+        for: 0m
+        labels:
+          severity: warning
+          component: key-custody
+        annotations:
+          summary: "a gateway refuses API token creates: the token lists are full"
+          description: "{{ $labels.instance }} refused API token creates: the gateways' lists of revoked tokens and of live tokens they made are full. Callers get 503 token_create_limit. Revokes still work, and creates start again as listed tokens expire."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-token-create-limit"
+
+      - alert: SandboxdGatewayRevokedListFull
+        expr: |
+          sum by (instance) (increase(aerolvm_gateway_token_revokes_refused_total{key="list_full"}[15m])) > 0
+          or
+          count by (instance) (aerolvm_gateway_token_revokes_refused_total{key="list_full"} unless aerolvm_gateway_token_revokes_refused_total{key="list_full"} offset 15m)
+        for: 0m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a gateway could not list a revoked API token: the revoked list is full"
+          description: "{{ $labels.instance }} revoked API tokens it could not list: the gateways' revoked list is full. The tokens' records were removed from the cell, but they are not listed. Callers got 503 revoked_list_full. Find out why the gateways' signer Secret was restored."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-revoked-list-full"
+
   # The mass-death brake and the gateways' liveness reports
   # (internal/cluster/brake.go, liveness.go): copies of the
   # sandboxd.cluster-brake group in setup/prometheus/sandboxd-alerts.yml,

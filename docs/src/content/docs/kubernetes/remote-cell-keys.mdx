@@ -21,7 +21,7 @@ Only the gateways serve the public keys now. So `cloudIdentity.issuerURL` must b
 
 - **The sandbox token keys.** The key that signs now, a new key that waits its turn, and old keys that stay until every token they signed has expired. At most four.
 - **The cloud identity keys,** when `cloudIdentity.issuerURL` is set. Your cloud trusts them through the public key list (the JWKS) that the gateways serve.
-- **The approval key and the revoked list,** for API tokens. Signing API tokens in a remote cell is still being built.
+- **The approval key and two lists,** for API tokens. The gateways sign each API token they make with the approval key, and a node takes an API token only with that signature. The revoked list names the API tokens you revoked, so the orchestrator cannot bring one back. The made list counts the live API tokens the gateways made.
 - **A generation number.** Every write raises it. The orchestrator keeps the newest generation your gateways sent. Workers remember the highest generation they have seen and never take a lower one.
 
 The keys are sealed with your data ring. To open them, a reader needs the data ring, and so your key store too. The seal also names the Secret's namespace and name, so a copy under another name or in another namespace does not open.
@@ -59,6 +59,10 @@ After the restore:
 - Sandbox tokens signed with the keys it kept still work.
 - Sandbox tokens signed with keys made after the backup stop working. They get `401` with the reason `invalid_signature`. Clients must ask for new ones (see [Make new tokens after a reset](#make-new-tokens-after-a-reset)).
 - The backup's active cloud identity key signs until a new key has been in the JWKS for the lead time (`SB_IDENTITY_KEY_LEAD`, 15 minutes by default). Then the new key takes over on its own. Your cloud refuses identity tokens signed with keys made after the backup.
+- API tokens keep working: a restore keeps the approval key.
+- API tokens you revoked after the backup leave the revoked list. A revoke that answered `204` removed the token's record from the orchestrator's token list, and the gateways and workers that were running keep the revocations they read until the tokens expire. A gateway or worker that starts after the restore does not know them: it refuses them only because their records are gone. So ask Aerol whether the orchestrator's token list was also put back from a backup. If it was, make new API tokens and revoke all the older ones.
+- Run again every API token revoke that did not answer `204` since the backup. It may have left the token's record, and the restored list no longer names the token, so that token may work again.
+- API tokens made after the backup keep working, but the made list no longer counts them. A revoke of one still lists it as revoked.
 
 A backup at the newest generation is not a reset: nothing changes.
 
@@ -209,6 +213,7 @@ Each alert has a runbook section with the steps to take.
 | [`SandboxdGatewaySignerNotReady`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-not-ready) | A gateway has not been ready for 10 minutes. Its `/health` shows why, in `gateway_signer`. Workers ask another gateway. If every gateway shows it, no new token can be made in the cell. |
 | [`SandboxdGatewaySignerReset`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset) | A gateway found the Secret `wiped` or `rolled-back`, and wrote new keys above the orchestrator's generation. |
 | [`SandboxdGatewayKeysRefused`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-keys-refused) | A gateway or worker refused key entries: `unverified` (your data ring did not sign them) or `conflict` (two keys share one key id). |
+| [`SandboxdGatewayRevokedListFull`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-revoked-list-full) | A gateway revoked API tokens it could not add to the revoked list, because the list was full. Their records were removed, but they are not listed. Only API tokens made after the backup of a restored Secret fill the list that far. |
 
 ## Next steps
 

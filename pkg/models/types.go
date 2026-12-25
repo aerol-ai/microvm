@@ -1989,6 +1989,36 @@ const ErrorCodeRemoteModeUnsupported = "remote_mode_unsupported"
 // can answer. Nothing ran in the cell; retry after the hint.
 const ErrorCodeOrchestratorUnreachable = "orchestrator_unreachable"
 
+// ErrorCodeCreateAtGateway is returned (409) for an API token create on a
+// remote cell's server or worker (plans/managed-sandbox-plane.md Phase
+// 4i): there the cell's gateways make each token and sign its record, and
+// every gateway and worker refuses a record no gateway signed. Retrying
+// won't help: send the create to one of the cell's gateways.
+const ErrorCodeCreateAtGateway = "create_at_gateway"
+
+// ErrorCodeTokenCreateLimit is returned (503, no Retry-After) by a remote
+// cell's gateway for an API token create while the gateways' lists of
+// revoked and live tokens are full, so every live token stays revocable.
+// Creates start again as listed tokens expire, which can take days; the
+// operator gets an alert (SandboxdGatewayTokenCreateLimit).
+const ErrorCodeTokenCreateLimit = "token_create_limit"
+
+// ErrorCodeRevokeAtGateway is returned (409) for an API token revoke on a
+// remote cell's worker (plans/managed-sandbox-plane.md Phase 4i): there
+// a gateway lists each revoked token in its signer Secret, so every node
+// refuses it, before the cell removes the record. Retrying won't help:
+// send the revoke to one of the cell's gateways.
+const ErrorCodeRevokeAtGateway = "revoke_at_gateway"
+
+// ErrorCodeRevokedListFull is returned (503, no Retry-After) by a remote
+// cell's gateway for an API token revoke whose revoked list is full: the
+// token's record was removed from the cell, but the gateways could not
+// list it. Only tokens that a Secret restore left out of the gateways'
+// count fill the list. The operator gets an alert
+// (SandboxdGatewayRevokedListFull) and finds why the gateways' signer
+// Secret was restored.
+const ErrorCodeRevokedListFull = "revoked_list_full"
+
 // Key-store error codes, each returned with 503 when the key store that wraps
 // sandbox secrets (SB_SECRET_PROVIDER) answers with one of its five error
 // classes (plans/customer-key-custody.md, eng review Section 2). The response

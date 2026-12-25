@@ -460,11 +460,37 @@ func Classify(err error) Classification {
 		return Classification{Status: http.StatusConflict, Message: service.ErrAPITokenClusterVersion.Error()}
 	case errors.Is(err, service.ErrAPITokenUncarryGeneration):
 		return Classification{Status: http.StatusConflict, Message: err.Error()}
+	// A remote cell's tokens are made at its gateways (Phase 4i part 3b).
+	case errors.Is(err, service.ErrAPITokenCreateAtGateway):
+		return Classification{Status: http.StatusConflict, Code: models.ErrorCodeCreateAtGateway, Message: service.ErrAPITokenCreateAtGateway.Error()}
+	case errors.Is(err, service.ErrAPITokenGatewayCaller):
+		return Classification{Status: http.StatusForbidden, Message: service.ErrAPITokenGatewayCaller.Error()}
+	case errors.Is(err, service.ErrAPITokenCellOnly):
+		return Classification{Status: http.StatusForbidden, Message: service.ErrAPITokenCellOnly.Error()}
+	case errors.Is(err, service.ErrAPITokenCreateLimit):
+		// No Retry-After: creates start again as tokens expire, in days.
+		return Classification{Status: http.StatusServiceUnavailable, Code: models.ErrorCodeTokenCreateLimit, Log: true, LogLevel: slog.LevelWarn,
+			Message: service.ErrAPITokenCreateLimit.Error()}
+	case errors.Is(err, service.ErrAPITokenSigningUnavailable):
+		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Log: true, LogLevel: slog.LevelWarn,
+			Message: service.ErrAPITokenSigningUnavailable.Error()}
+	// A remote cell's tokens are revoked at its gateways (Phase 4i part 3b-3).
+	case errors.Is(err, service.ErrAPITokenRevokeAtGateway):
+		return Classification{Status: http.StatusConflict, Code: models.ErrorCodeRevokeAtGateway, Message: service.ErrAPITokenRevokeAtGateway.Error()}
+	case errors.Is(err, service.ErrAPITokenRevokeCellOnly):
+		return Classification{Status: http.StatusForbidden, Message: service.ErrAPITokenRevokeCellOnly.Error()}
+	case errors.Is(err, service.ErrAPITokenRevokedListFull):
+		// No Retry-After: a retry finds the list as full.
+		return Classification{Status: http.StatusServiceUnavailable, Code: models.ErrorCodeRevokedListFull, Log: true, LogLevel: slog.LevelError,
+			Message: service.ErrAPITokenRevokedListFull.Error()}
+	case errors.Is(err, service.ErrAPITokenRevokeUnavailable):
+		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Log: true, LogLevel: slog.LevelWarn,
+			Message: service.ErrAPITokenRevokeUnavailable.Error()}
 	case errors.Is(err, service.ErrAPITokensUnavailable):
 		// The write may have committed (a leader change mid-apply): say how
 		// to recover, never the raw cluster error.
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Log: true, LogLevel: slog.LevelWarn,
-			Message: "the token store did not confirm the write; after a create the token may exist: list tokens, revoke it by id, then create it again"}
+			Message: "the token store did not confirm the write: retry a revoke; after a create the token may exist: list tokens, revoke it by id, then create it again"}
 
 	// Token-gated ports (A2).
 	case errors.Is(err, service.ErrTokenVisibilityInvalid), errors.Is(err, service.ErrTokenVisibilityUnavailable):
@@ -587,6 +613,11 @@ func Classify(err error) Classification {
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: cluster.CapacityRetryAfterSeconds, Message: truncate(err.Error()), LogLevel: slog.LevelInfo, Log: true}
 	case errors.Is(err, cluster.ErrCreateBackpressure):
 		return Classification{Status: http.StatusTooManyRequests, RetryAfter: cluster.CreateBackpressureRetryAfterSeconds, Message: err.Error()}
+	// An admin paused new creates (internal/cluster/fsm_create_control.go).
+	// The sentinel's fixed words only: the pause's reason is for the
+	// cell's admins, and the caller may be any tenant.
+	case errors.Is(err, cluster.ErrCreatesPaused):
+		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: cluster.CreatesPausedRetryAfterSeconds, Message: cluster.ErrCreatesPaused.Error()}
 	case errors.Is(err, cluster.ErrInvalidTopology):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: cluster.InvalidTopologyRetryAfterSeconds, Message: err.Error()}
 	case errors.Is(err, cluster.ErrNoPlacementTarget):

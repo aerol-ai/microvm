@@ -156,15 +156,17 @@ containers:
       # As on the workers (edge.exposeTCP).
       - { name: SB_EXPOSE_TCP, value: {{ ternary "true" "false" (and $root.Values.edge.enabled $root.Values.edge.exposeTCP) | quote }} }
       {{- if $gateway }}
-      # The gateway serves sandbox links by SNI, and SSH. Ingress proxy
-      # routing (C11, plans/ingress-proxy-routing.md) stays off here for now:
-      # its Caddy route looks up *.rt.internal through the pod's DNS, which
-      # never reaches sandboxd's route responder in a pod. Its boot probe
-      # then failed on every Kubernetes after 60 seconds, and the gateway
-      # went on with per-sandbox Caddy routes (#1997). Off, it starts
-      # without that wait and keeps those routes; the placement feed that
-      # keeps them current still runs (it follows the edge, not this flag).
-      - { name: SB_INGRESS_PROXY_ROUTING, value: "false" }
+      # The gateway serves sandbox links by SNI with no per-sandbox Caddy
+      # writes (C11, plans/ingress-proxy-routing.md), and SSH. Its SNI route
+      # asks the route responder through the edge's aerolvm_route layer4
+      # handler: a pod has no resolver route for *.rt.internal, so routing
+      # turns on only when the edge has the handler, and is refused at once
+      # otherwise (the gateway then keeps per-sandbox Caddy routes, #1997).
+      # The pod runs without root, so it writes no kernel host-port rules;
+      # no Service publishes the host-port range anyway.
+      - { name: SB_INGRESS_PROXY_ROUTING, value: "true" }
+      - { name: SB_INGRESS_DIAL, value: aerolvm_route }
+      - { name: SB_HOSTPORT_FORWARDING, value: "false" }
       - { name: SB_ENABLE_SSH_GATEWAY, value: "true" }
       {{- end }}
       {{- if $signer }}

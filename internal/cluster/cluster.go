@@ -570,6 +570,14 @@ type Placement struct {
 	// cancels expired reservations and completes abandoned exact-lifecycle
 	// deletes after their finalization lease expires.
 	ExpiresUnix int64 `json:"expires_unix,omitempty"`
+	// ReservedWhenFenced marks a reservation that opBeginDelete fenced while
+	// the cut-off window was open: a failed reserved create rolling back. Its
+	// opDelete then writes no cut-off tombstone, like a cancelled reservation
+	// (recordCutoffTombstoneLocked). Set only while the window is open, so a
+	// cell that never opens it keeps the same rows and snapshots, and every
+	// replica sets it alike: the window opens only once every server's build
+	// knows this field (cutoffSharesFSMOpsVersion).
+	ReservedWhenFenced bool `json:"reserved_when_fenced,omitempty"`
 	// ReservedBy is the node that sent a reservation, as the leader saw it
 	// (stampProposal); with the reservation's target, the only worker or
 	// gateway that may cancel it (peer_proposals.go). Empty on a placed row
