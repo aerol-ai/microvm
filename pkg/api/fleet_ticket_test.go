@@ -79,7 +79,7 @@ func ticketProbe(s *Server) (http.Handler, func() []probeCall) {
 	for pattern := range fleetTicketRoutes {
 		mux.Handle(pattern, s.route(controlplane.PermFleetAdmin, probe))
 	}
-	for _, pattern := range []string{"DELETE /v1/cluster/orphans/{id}", "DELETE /v1/cluster/join-tokens/{id}"} {
+	for _, pattern := range []string{"DELETE /v1/cluster/orphans/{id}", "DELETE /v1/cluster/join-tokens/{id}", "POST /v1/cluster/tokens/uncarry"} {
 		mux.Handle(pattern, s.route(controlplane.PermFleetAdmin, probe))
 	}
 	return mux, func() []probeCall {
@@ -287,6 +287,7 @@ func TestFleetTicketRefusals(t *testing.T) {
 		{name: "an upload path that is not a hash", method: http.MethodPut, target: "/v1/cluster/upgrade/files/not-hex", body: string(file), action: "rollout.upload-file", want: 403, reason: "wrong_body"},
 		{name: "a route only the customer's admin may call", method: http.MethodDelete, target: "/v1/cluster/orphans/sb-1", want: 403, reason: "wrong_route"},
 		{name: "another customer-admin route, for its own request", method: http.MethodDelete, target: "/v1/cluster/join-tokens/jt-1", want: 403, reason: "wrong_route"},
+		{name: "the token uncarry, which lets revoked tokens work again", target: "/v1/cluster/tokens/uncarry", body: `{"all":true}`, want: 403, reason: "wrong_route"},
 		{name: "a ticket for another action on the join-token route", target: "/v1/cluster/join-tokens", body: `{"role":"server"}`, want: 403, reason: "wrong_action"},
 		{name: "over the link, from a gateway", peer: peerTLSRole("gw-1", controlplane.NodeRoleIngress), want: 401, reason: "not_direct"},
 		{name: "forwarded by a gateway", peer: peerTLSRole("gw-1", controlplane.NodeRoleIngress), forwarded: true, want: 401, reason: "not_direct"},

@@ -260,6 +260,10 @@ func TestAgentAPITokenFeed(t *testing.T) {
 		case PublicInternalAPITokenPagePath:
 			var limit int
 			fmt.Sscan(r.URL.Query().Get("limit"), &limit)
+			if limit == 0 {
+				// One token a page, so the list below walks more than one.
+				limit = 1
+			}
 			_ = json.NewEncoder(w).Encode(server.APITokenPage(r.URL.Query().Get("after"), limit))
 		case PublicInternalAPITokenWritePath:
 			var req APITokenWriteRequest

@@ -189,6 +189,8 @@ type cellGenerationProbeAnswer struct {
 	Verdict string `json:"verdict"`
 	Cut     string `json:"cut,omitempty"`
 	RootCut string `json:"root_cut"`
+	// SpreadSeconds is a reset's token walk window (HeaderCellGenerationSpread).
+	SpreadSeconds int64 `json:"spread_seconds,omitempty"`
 }
 
 // answerCellGenerationProbe is the probe: on the leader, after its barrier,
@@ -223,6 +225,9 @@ func answerCellGenerationProbe(gate cellGenerationGate, w http.ResponseWriter, r
 		ans.Verdict = "reset"
 		ans.Cut = v.Cut.headerValue()
 		w.Header().Set(HeaderCellGenerationCut, ans.Cut)
+		if sp, ok := gate.(cellGenerationSpreader); ok {
+			ans.SpreadSeconds = setCellGenerationSpread(w, sp.cellGenerationTokenWalkSpread())
+		}
 		cellGenerationMismatch.Add("leader_reset", 1)
 	}
 	w.Header().Set("Content-Type", "application/json")

@@ -380,6 +380,7 @@ const tokenHelp = `Create, list and revoke scoped API tokens (avm_...) for servi
 Usage: aerolvm token create --name N --role R --team T --expires-in D
        aerolvm token list
        aerolvm token revoke <token-id>
+       aerolvm token uncarry <token-id>... | --all
 
 A token acts with one role (viewer, runner, auditor or admin) on one team,
 or on every team with --team '*'. auditor and admin need --team '*'.
@@ -400,7 +401,13 @@ revoke takes the token id (tok_...) or the token itself. It succeeds also
 when the token is already gone. Other nodes stop accepting it within
 seconds.
 
-create and revoke need an admin; list needs an auditor or admin.
+uncarry is for a cluster restored from a backup. After the restore, every
+worker and gateway keeps refusing the tokens it saw revoked after the
+backup, even if the restored list holds them again. uncarry names the ones
+to allow again (or --all). A token works again only if the restored list
+holds it. Running it twice is safe.
+
+create, revoke and uncarry need an admin; list needs an auditor or admin.
 
 Flags (create):
   --name N         1 to 64 characters of A-Z, a-z, 0-9, '.', '_' and '-'
@@ -408,7 +415,11 @@ Flags (create):
   --team T         a team name (a-z, 0-9, '-'), or '*' for every team
   --expires-in D   lifetime, e.g. 90d
   --json           print the created token object, token included
-                   (list: {"tokens":[...]}; revoke: {"revoked":"tok_..."})
+                   (list: {"tokens":[...]}; revoke: {"revoked":"tok_..."};
+                   uncarry: {"generation_id","all","ids"})
+
+Flags (uncarry):
+  --all            lift every carried token instead of named ids
 
 Examples:
   aerolvm token create --name ci-deploy --role runner --team payments --expires-in 90d
@@ -416,6 +427,7 @@ Examples:
   aerolvm token create --name cell-1-enrollment --role enrollment --team '*' --expires-in 30d
   aerolvm token list
   aerolvm token revoke tok_7Hq2aBcDeFgH
+  aerolvm token uncarry tok_7Hq2aBcDeFgH
 `
 
 const accessHelp = `Review who holds access and what they did with it: the evidence for a

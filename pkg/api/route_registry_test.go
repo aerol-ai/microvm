@@ -270,6 +270,7 @@ var routePermissions = map[string]string{
 	"POST /v1/cluster/internal/secrets":                       "cluster.internal",
 	"POST /v1/cluster/internal/select-placement":              "cluster.internal",
 	"POST /v1/cluster/brake/release":                          "fleet.admin",
+	"POST /v1/cluster/tokens/uncarry":                         "fleet.admin",
 	"POST /v1/cluster/gateway-signer/approval-key/rotate":     "fleet.admin",
 	"POST /v1/cluster/nodes/{id}/drain":                       "fleet.admin",
 	"POST /v1/cluster/nodes/{id}/evacuate":                    "fleet.admin",

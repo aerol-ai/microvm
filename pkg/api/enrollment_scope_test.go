@@ -201,6 +201,7 @@ var enrollmentScopeRows = map[string]string{
 	"POST /v1/audit/verify":                                    "---YY",
 	"POST /v1/cluster/adopt":                                   "---YY",
 	"POST /v1/cluster/brake/release":                           "---YY",
+	"POST /v1/cluster/tokens/uncarry":                          "---YY",
 	"POST /v1/cluster/gateway-signer/approval-key/rotate":      "---YY",
 	"POST /v1/cluster/internal/apply":                          "-YY--",
 	"POST /v1/cluster/internal/artifact-catalog":               "-YY--",
