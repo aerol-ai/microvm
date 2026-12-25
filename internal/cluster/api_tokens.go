@@ -46,7 +46,19 @@ const (
 	apiTokenCodeTTL            = "ttl"
 	apiTokenCodeWriterRefused  = "writer_refused"
 	apiTokenCodeCellOwn        = "cell_own"
+	apiTokenCodeSignedLimit    = "signed_limit"
 )
+
+// MaxLiveSignedTokens is the leader's cap on the live API token records a
+// remote cell's gateways signed (#2099 review P3-19). The gateways count
+// their own creates in their signer Secret and stop at 20,000 made and
+// revoked (gatewaysigner MaxRevoked). But a Secret put back from a backup
+// forgets the tokens made since, so after the operator acknowledges that
+// reset the gateways could make up to that many again. The cell checks
+// what it holds, so its token store stays bounded either way. It is a
+// soft cap: the leader counts what it has applied, so creates in flight
+// across a leader change can pass it by a few.
+const MaxLiveSignedTokens = 20_000
 
 var (
 	// ErrAPITokenTTL is a token create the leader refused because the token
@@ -56,6 +68,9 @@ var (
 	// ErrAPITokenWriterRefused is a token write sent by a node that may not
 	// send one: anything but a server.
 	ErrAPITokenWriterRefused = errors.New("cluster: only servers write API tokens")
+	// ErrAPITokenSignedLimit is a signed token create the leader refused:
+	// the cell holds MaxLiveSignedTokens live records its gateways signed.
+	ErrAPITokenSignedLimit = errors.New("cluster: the cell holds the most live API token records its gateways may sign")
 	// ErrAPITokenCellOwn is a revoke a gateway sent as itself of a record
 	// with no customer signature: one of the cell's own tokens, which the
 	// customer's gateway does not remove (signedOnlyDelete).
@@ -105,6 +120,8 @@ func APITokenWriteOutcome(err error) APITokenWriteResponse {
 		return APITokenWriteResponse{Code: apiTokenCodeWriterRefused, Message: err.Error()}
 	case errors.Is(err, ErrAPITokenCellOwn):
 		return APITokenWriteResponse{Code: apiTokenCodeCellOwn, Message: err.Error()}
+	case errors.Is(err, ErrAPITokenSignedLimit):
+		return APITokenWriteResponse{Code: apiTokenCodeSignedLimit, Message: err.Error()}
 	}
 	return APITokenWriteResponse{}
 }
@@ -126,6 +143,8 @@ func (r APITokenWriteResponse) err() error {
 		sentinel = ErrAPITokenWriterRefused
 	case apiTokenCodeCellOwn:
 		sentinel = ErrAPITokenCellOwn
+	case apiTokenCodeSignedLimit:
+		sentinel = ErrAPITokenSignedLimit
 	default:
 		return fmt.Errorf("cluster: API token write: %s: %s", r.Code, r.Message)
 	}
@@ -189,6 +208,9 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 	now := time.Now()
 	if !req.Delete {
 		if err := c.checkAPITokenTTL(req.Token, now); err != nil {
+			return APITokenWriteResponse{}, err
+		}
+		if err := c.checkSignedTokenCap(req.Token, now); err != nil {
 			return APITokenWriteResponse{}, err
 		}
 	}
@@ -286,6 +308,25 @@ func (c *Cluster) checkAPITokenTTL(rec identity.TokenRecord, now time.Time) erro
 	}
 	if latest := now.Add(limit + apiTokenTTLSkew); rec.ExpiresAt.After(latest) {
 		return fmt.Errorf("%w: it expires %s, after %s", ErrAPITokenTTL, rec.ExpiresAt.UTC().Format(time.RFC3339), latest.UTC().Format(time.RFC3339))
+	}
+	return nil
+}
+
+// checkSignedTokenCap refuses a new signed record while the cell holds
+// MaxLiveSignedTokens live ones. Like checkAPITokenTTL it runs on the
+// leader before the proposal, never in the apply: the log replays the same
+// on every build, and needs no version gate. A retry of a create that
+// landed is not refused: the apply answers it with the stored record.
+func (c *Cluster) checkSignedTokenCap(rec identity.TokenRecord, now time.Time) error {
+	if len(rec.Signed) == 0 {
+		return nil
+	}
+	tokens := c.fsm.apiTokens()
+	if _, ok := tokens.lookup(rec.ID); ok {
+		return nil
+	}
+	if n := tokens.countLiveSigned(now); n >= MaxLiveSignedTokens {
+		return fmt.Errorf("%w: %d live, the cap is %d", ErrAPITokenSignedLimit, n, MaxLiveSignedTokens)
 	}
 	return nil
 }
