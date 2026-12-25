@@ -196,6 +196,7 @@ var actionLogOpAnswers = map[string][]any{
 	"opSetCreateControl":      {createControlApplyResult{}},
 	"opIssueCutoffShare":      {cutoffShareApplyResult{}}, "opAckCutoffShare": {cutoffShareApplyResult{}},
 	"opExpireCutoffShare": {cutoffShareApplyResult{}}, "opCutoffWindow": {cutoffWindowApplyResult{}},
+	"opRegisterCutoff": {CutoffRegisterResult{}},
 
 	// The token uncarry answers nil or an error (fsm_token_uncarry.go).
 	"opUncarryAPITokens": nil,

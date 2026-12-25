@@ -1320,6 +1320,11 @@ func dedupeSecretAuditEvents(events []SecretAuditEvent) []SecretAuditEvent {
 	out := make([]SecretAuditEvent, 0, len(events))
 	for _, ev := range events {
 		k := ev.Time.UTC().Format(time.RFC3339Nano) + secretAuditCursorSep + secretAuditEventCursorKey(ev)
+		if ev.Kind == auditKindCutoffOutcome {
+			// A re-sent row's outcome is written again, maybe by another
+			// leader: the same time and id, so one record (RecordCutoffOutcome).
+			k = ev.Time.UTC().Format(time.RFC3339Nano) + secretAuditCursorSep + ev.Kind + secretAuditCursorSep + ev.EventID
+		}
 		if _, ok := seen[k]; ok {
 			continue
 		}

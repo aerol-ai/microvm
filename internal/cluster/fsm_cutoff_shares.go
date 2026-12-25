@@ -42,8 +42,7 @@ const (
 	opCutoffWindow      opCode = 69 // open, mark or close the cut-off window (fsm_cutoff_window.go)
 
 	// cutoffSharesFSMOpsVersion is the build that applies the share and
-	// window ops. A placeholder: the next free number on main when it was
-	// last merged in; it moves to the next free one when this merges.
+	// window ops.
 	cutoffSharesFSMOpsVersion = 40
 
 	// cutoffHolderIDLen is a holder id's length: the first 16 bytes of
@@ -76,23 +75,28 @@ var (
 	errCutoffShareOpNotForwardable = errors.New("cluster: cut-off shares are written only by the leader")
 
 	// cutoffSharesGauge is aerolvm_cutoff_shares{key=state}: the sandboxes
-	// counted as issued, unknown and unsettled. Every server applies the
-	// same log, so any server answers.
+	// counted as issued, unknown and unsettled, and the register op's
+	// stored outcomes. Every server applies the same log, so any server
+	// answers.
 	cutoffSharesGauge     = expvar.NewMap("aerolvm_cutoff_shares")
 	cutoffSharesIssued    = new(expvar.Int)
 	cutoffSharesUnknown   = new(expvar.Int)
 	cutoffSharesUnsettled = new(expvar.Int)
+	cutoffSharesOutcomes  = new(expvar.Int)
 )
 
 func init() {
 	cutoffSharesGauge.Set("issued", cutoffSharesIssued)
 	cutoffSharesGauge.Set("unknown", cutoffSharesUnknown)
 	cutoffSharesGauge.Set("unsettled", cutoffSharesUnsettled)
+	cutoffSharesGauge.Set("outcomes", cutoffSharesOutcomes)
 }
 
+// isCutoffShareOp names the cut-off ops: only the leader proposes them, and
+// the forward path refuses them all (client.go).
 func isCutoffShareOp(op opCode) bool {
 	switch op {
-	case opIssueCutoffShare, opAckCutoffShare, opExpireCutoffShare, opCutoffWindow:
+	case opIssueCutoffShare, opAckCutoffShare, opExpireCutoffShare, opCutoffWindow, opRegisterCutoff:
 		return true
 	}
 	return false
@@ -241,6 +245,9 @@ type cutoffLedger struct {
 	unsettled   map[string]CutoffUnsettledRecord // by cutoffRecordKey
 	outstanding CutoffAmount                     // U
 	window      cutoffWindow
+	// outcomes are the register op's stored answers, by cutoffRecordKey
+	// (fsm_cutoff_register.go).
+	outcomes map[string]CutoffStoredOutcome
 }
 
 func validCutoffHolderID(id string) bool {
@@ -371,7 +378,11 @@ func (f *placementFSM) ackCutoffShareLocked(c CutoffShareCommand, index uint64) 
 	if !ok || share.ShareSeq != c.ShareSeq {
 		return cutoffShareApplyResult{Refused: cutoffRefusedNoShare}
 	}
-	var spent CutoffAmount
+	// spent is every record, for the over-share check; open is what stays
+	// unsettled. A record a worker registered before this ack already has
+	// its outcome (16.1, P3-1), so it is settled and never re-enters
+	// unsettled.
+	var spent, open CutoffAmount
 	seen := make(map[string]struct{}, len(c.Records))
 	for _, r := range c.Records {
 		key := cutoffRecordKey(r.SandboxID, r.IncarnationID)
@@ -383,18 +394,24 @@ func (f *placementFSM) ackCutoffShareLocked(c CutoffShareCommand, index uint64) 
 		}
 		seen[key] = struct{}{}
 		spent = spent.add(r.Amount)
+		if _, decided := l.outcomes[key]; !decided {
+			open = open.add(r.Amount)
+		}
 	}
 	if !spent.within(share.Amount) {
 		return cutoffShareApplyResult{Refused: cutoffRefusedOverShare, Share: share}
 	}
 	delete(l.issued, c.HolderID)
-	l.outstanding = l.outstanding.sub(share.Amount).add(spent)
+	l.outstanding = l.outstanding.sub(share.Amount).add(open)
 	if len(c.Records) > 0 {
-		if l.unsettled == nil {
-			l.unsettled = make(map[string]CutoffUnsettledRecord, len(c.Records))
-		}
 		ids := make(map[string]string)
 		for _, r := range c.Records {
+			if _, decided := l.outcomes[cutoffRecordKey(r.SandboxID, r.IncarnationID)]; decided {
+				continue
+			}
+			if l.unsettled == nil {
+				l.unsettled = make(map[string]CutoffUnsettledRecord, len(c.Records))
+			}
 			key, u := cutoffUnsettledEntry(r, share.HolderID, share.ShareSeq, ids)
 			l.unsettled[key] = u
 		}
@@ -434,6 +451,7 @@ func (f *placementFSM) setCutoffSharesGaugesLocked() {
 	cutoffSharesIssued.Set(issued)
 	cutoffSharesUnknown.Set(unknown)
 	cutoffSharesUnsettled.Set(int64(len(f.cutoff.unsettled)))
+	cutoffSharesOutcomes.Set(int64(len(f.cutoff.outcomes)))
 }
 
 // CutoffSharesStatus is the ledger as GET /v1/cluster/create-control shows
@@ -506,7 +524,11 @@ func (c *Cluster) proposeCutoffOp(ctx context.Context, cmd command) (any, error)
 	if !c.IsLeader() {
 		return nil, ErrNotLeader
 	}
-	if err := c.raftServersSupport(cutoffSharesFSMOpsVersion, "cut-off shares"); err != nil {
+	gate, what := cutoffSharesFSMOpsVersion, "cut-off shares"
+	if cmd.Op == opRegisterCutoff {
+		gate, what = cutoffRegisterFSMOpsVersion, "cut-off registration"
+	}
+	if err := c.raftServersSupport(gate, what); err != nil {
 		return nil, err
 	}
 	return c.applyLeaderOnlyOp(ctx, cmd)
@@ -531,6 +553,9 @@ type cutoffLedgerSnapshot struct {
 	Unknown   []CutoffShare
 	Unsettled []CutoffUnsettledRecord
 	Window    cutoffWindowSnapshot
+	// Outcomes is written only once a register op has stored one, so a
+	// snapshot before it keeps its bytes.
+	Outcomes []CutoffStoredOutcome `json:",omitempty"`
 }
 
 // cutoffSnapshotLocked is the ledger for a snapshot: nil for one never
@@ -539,10 +564,10 @@ type cutoffLedgerSnapshot struct {
 func (f *placementFSM) cutoffSnapshotLocked() *cutoffLedgerSnapshot {
 	l := &f.cutoff
 	w, used := f.cutoffWindowSnapshotLocked()
-	if len(l.issued) == 0 && len(l.unknown) == 0 && len(l.unsettled) == 0 && !used {
+	if len(l.issued) == 0 && len(l.unknown) == 0 && len(l.unsettled) == 0 && len(l.outcomes) == 0 && !used {
 		return nil
 	}
-	s := &cutoffLedgerSnapshot{Window: w}
+	s := &cutoffLedgerSnapshot{Window: w, Outcomes: f.cutoffOutcomesSnapshotLocked()}
 	for _, sh := range l.issued {
 		s.Issued = append(s.Issued, sh)
 	}
@@ -593,6 +618,7 @@ func (f *placementFSM) restoreCutoffLocked(s *cutoffLedgerSnapshot) {
 			l.outstanding = l.outstanding.add(r.Amount)
 		}
 		f.restoreCutoffWindowLocked(s.Window)
+		f.restoreCutoffOutcomesLocked(s.Outcomes)
 	}
 	f.setCutoffSharesGaugesLocked()
 	f.setCutoffWindowGaugesLocked()
