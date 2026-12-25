@@ -69,6 +69,15 @@ var managedParts = map[string]struct {
 				t.Errorf("DataRingRole must not have %s: the data ring's key policy is its only right", k)
 			}
 		}
+		// ${Issuer} is the issuer without https://, as IAM names its keys.
+		const issuer = `!Select [1, !Split ["//", !GetAtt Cluster.OpenIdConnectIssuerUrl]]`
+		var got *yaml.Node
+		if doc := node(r, "Properties", "AssumeRolePolicyDocument"); doc != nil && len(doc.Content) == 2 {
+			got = node(doc.Content[1], "Issuer")
+		}
+		if shown(got) != issuer {
+			t.Errorf("DataRingRole's Issuer must be %s, not %s", issuer, shown(got))
+		}
 		trust := subJSON(t, node(r, "Properties", "AssumeRolePolicyDocument"))
 		sts, _ := trust["Statement"].([]any)
 		if len(sts) != 1 {
@@ -104,6 +113,8 @@ var managedParts = map[string]struct {
 			"TheAccountManagesTheKey":        {accountRoot, nil},
 			"OnlyTheGatewaysAndWorkersUseIt": {"${DataRingRole.Arn}", []string{"kms:Decrypt", "kms:DescribeKey", "kms:Encrypt"}},
 		})
+		// KMS refuses a key policy that names a role IAM has not spread yet.
+		dependsOn(t, "DataRingKey", r, "SystemNodes")
 	}},
 }
 
@@ -191,14 +202,17 @@ func checkManagedKey(t *testing.T, name string, r *yaml.Node, want map[string]ke
 // kmsActionUsesTheKey: an action, or a wildcard, that encrypts, decrypts or
 // hands the key's use to someone else.
 func kmsActionUsesTheKey(a string) bool {
+	// IAM matches action names in any case, with * and ? wildcards.
+	a = strings.ToLower(a)
 	if a == "*" || a == "kms:*" {
 		return true
 	}
+	wild := strings.NewReplacer(`\*`, ".*", `\?`, ".")
 	for _, use := range []string{"kms:Encrypt", "kms:Decrypt", "kms:ReEncryptFrom", "kms:ReEncryptTo",
 		"kms:GenerateDataKey", "kms:GenerateDataKeyWithoutPlaintext", "kms:GenerateDataKeyPair",
 		"kms:CreateGrant", "kms:Sign", "kms:GenerateMac"} {
-		pattern := "^" + strings.ReplaceAll(regexp.QuoteMeta(a), `\*`, ".*") + "$"
-		if regexp.MustCompile(pattern).MatchString(use) {
+		pattern := "^" + wild.Replace(regexp.QuoteMeta(a)) + "$"
+		if regexp.MustCompile(pattern).MatchString(strings.ToLower(use)) {
 			return true
 		}
 	}
@@ -207,8 +221,16 @@ func kmsActionUsesTheKey(a string) bool {
 
 func TestEKSStackManagedPartsOnlyInManagedMode(t *testing.T) {
 	stack := eksStack(t)
-	if c := node(stack, "Conditions", "Managed"); c == nil || c.Tag != "!Not" {
-		t.Fatal(`the Managed condition must be !Not [!Equals [!Ref ApiUrl, ""]]`)
+	// Managed mode is on exactly when ApiUrl is set: a looser Managed makes
+	// every default stack's managed parts and EncryptionConfig. The input
+	// check hears "set" exactly when the token is.
+	for c, want := range map[string]string{
+		"Managed":            `!Not [!Equals [!Ref ApiUrl, ""]]`,
+		"HasEnrollmentToken": `!Not [!Equals [!Ref EnrollmentToken, ""]]`,
+	} {
+		if got := shown(node(stack, "Conditions", c)); got != want {
+			t.Errorf("the %s condition is %s, want %s", c, got, want)
+		}
 	}
 	res := node(stack, "Resources")
 	for _, name := range mappingKeys(res) {
@@ -285,10 +307,23 @@ func TestEKSStackManagedModeLeavesADefaultStackAsItWas(t *testing.T) {
 		}
 		var walk func(n *yaml.Node)
 		walk = func(n *yaml.Node) {
-			if n.Tag == "!If" && len(n.Content) == 3 && conds[n.Content[0].Value] {
-				if e := n.Content[2]; e.Tag != "!Ref" || e.Value != "AWS::NoValue" {
-					t.Errorf("%s has !If [%s, ..., %s]; without managed mode it must be !Ref AWS::NoValue, so %s renders as before",
-						name, n.Content[0].Value, shown(e), name)
+			// !If [c, x, y], or its long form {Fn::If: [c, x, y]}. Only Managed
+			// is known to be false on a default stack (pinned above); a
+			// condition that is true there, such as one on ApiUrl being
+			// empty, would render x.
+			args := n
+			if n.Kind == yaml.MappingNode && len(n.Content) == 2 && n.Content[0].Value == "Fn::If" {
+				args = n.Content[1]
+			} else if n.Tag != "!If" {
+				args = nil
+			}
+			if args != nil && len(args.Content) == 3 && conds[args.Content[0].Value] {
+				c, e := args.Content[0].Value, args.Content[2]
+				noValue := (e.Tag == "!Ref" && e.Value == "AWS::NoValue") ||
+					(e.Kind == yaml.MappingNode && len(e.Content) == 2 && e.Content[0].Value == "Ref" && e.Content[1].Value == "AWS::NoValue")
+				if c != "Managed" || !noValue {
+					t.Errorf("%s has an If on %s with %s for the other case; outside managed mode's own parts it must be !If [Managed, ..., !Ref AWS::NoValue], so %s renders as before",
+						name, c, shown(e), name)
 				}
 			}
 			for _, c := range n.Content {
@@ -352,6 +387,18 @@ func TestEKSStackEnrollmentTokenStaysInItsSecret(t *testing.T) {
 	if v := node(params, "EnrollmentToken", "NoEcho"); v == nil || v.Value != "true" {
 		t.Error("EnrollmentToken must be NoEcho")
 	}
+	// Nor may the token come back out of its secret. A dynamic reference
+	// resolves the value into the property that holds it: a CodeBuild
+	// PLAINTEXT variable then shows it in codebuild:BatchGetProjects. Install
+	// gets only the secret's ARN.
+	if strings.Contains(readRepoFile(t, "packaging", "eks", "aerolvm-eks.yaml"), "{{resolve:") {
+		t.Error("the template has a dynamic reference ({{resolve:...}}); never read the token's secret back into a property")
+	}
+	for _, at := range refsTo(stack, "EnrollmentTokenSecret") {
+		if at != "Resources.Install.Properties.ENROLLMENT_TOKEN_SECRET_ARN.[1]" {
+			t.Errorf("EnrollmentTokenSecret is read at %s; only Install's ENROLLMENT_TOKEN_SECRET_ARN may name it", at)
+		}
+	}
 	// The input check learns only whether the token is set.
 	in := node(stack, "Resources", "InputCheck", "Properties", "EnrollmentToken")
 	if in == nil || in.Tag != "!If" || len(in.Content) != 3 || in.Content[0].Value != "HasEnrollmentToken" ||
@@ -408,6 +455,14 @@ func TestEKSStackManagedInputsAgree(t *testing.T) {
 	}
 	if !slices.Contains(refNames(node(rule, "RuleCondition")), "ApiUrl") {
 		t.Error("rule ManagedModeHasAllItsInputs must apply when ApiUrl is set: ApiUrl is what turns managed mode on")
+	}
+	// With ApiUrl set, any one of the other four empty refuses the stack.
+	var asserts []string
+	for _, a := range node(rule, "Assertions").Content {
+		asserts = append(asserts, shown(node(a, "Assert")))
+	}
+	if want := `!Not [!Or [!Equals [!Ref JoinUrl, ""], !Equals [!Ref LinkEndpoints, ""], !Equals [!Ref EnrollUrl, ""], !Equals [!Ref EnrollmentToken, ""]]]`; !slices.Equal(asserts, []string{want}) {
+		t.Errorf("rule ManagedModeHasAllItsInputs asserts %v, want [%s]", asserts, want)
 	}
 }
 
@@ -468,20 +523,67 @@ func chartNodeAccounts(t *testing.T, stack *yaml.Node) []string {
 		t.Fatal(err)
 	}
 	// The chart names the accounts so; a rename there must change the trust.
+	// A remote cell's gateway is a signer, so its account is the one in the
+	// {{- if $signer }} branch. The agent-sandbox API branch sets the same
+	// line, so a match anywhere in the file would miss a rename here.
 	pod := readRepoFile(t, "charts", "aerolvm", "templates", "_controlpod.tpl")
-	if !strings.Contains(pod, "{{- $signer := and $gateway (include \"aerolvm.remoteCell\" $root) -}}") ||
-		!strings.Contains(pod, "serviceAccountName: {{ $root.Values.cluster.name }}-gateway") {
-		t.Fatal("_controlpod.tpl no longer runs a remote cell's gateways as <cluster.name>-gateway; trust what it runs them as")
+	const signer = "{{- $signer := and $gateway (include \"aerolvm.remoteCell\" $root) -}}\n{{- if $signer }}\n"
+	if strings.Count(pod, signer) != 1 {
+		t.Fatal("_controlpod.tpl no longer picks a remote cell's gateway account in {{- if $signer }} right after $signer; trust what it runs them as")
+	}
+	branch := tplBranch(t, pod[strings.Index(pod, signer)+len(signer):])
+	if got := regexp.MustCompile(`(?m)^\s*serviceAccountName:.*$`).FindAllString(branch, -1); len(got) != 1 ||
+		strings.TrimSpace(got[0]) != "serviceAccountName: {{ $root.Values.cluster.name }}-gateway" {
+		t.Fatalf("_controlpod.tpl's {{- if $signer }} branch sets %q, want only serviceAccountName: {{ $root.Values.cluster.name }}-gateway; trust what it runs a remote cell's gateways as", got)
+	}
+	// The workers take the node account (aerolvm.nodeServiceAccountName),
+	// <aerolvm.name>-node, and aerolvm.name is the release name cut to 50.
+	helpers := readRepoFile(t, "charts", "aerolvm", "templates", "_helpers.tpl")
+	if !strings.Contains(helpers, "{{- define \"aerolvm.nodeServiceAccount\" -}}\n{{- printf \"%s-node\" (include \"aerolvm.name\" .) -}}\n{{- end -}}") ||
+		!strings.Contains(helpers, "{{- define \"aerolvm.name\" -}}\n{{- .Release.Name | trunc 50 | trimSuffix \"-\" -}}\n{{- end -}}") ||
+		!strings.Contains(helpers, "{{- if $sa.create }}{{ include \"aerolvm.nodeServiceAccount\" . }}{{ end }}") ||
+		!regexp.MustCompile(`\{\{- with include "aerolvm.nodeServiceAccountName" \$root \}\}\n(#.*\n)*serviceAccountName: \{\{ \. \}\}\n`).
+			MatchString(readRepoFile(t, "charts", "aerolvm", "templates", "_workerpod.tpl")) {
+		t.Fatal("the chart no longer runs the workers as <release>-node (aerolvm.nodeServiceAccount in _helpers.tpl, used by _workerpod.tpl); trust what it runs them as")
 	}
 	if rewrap := readRepoFile(t, "operator", "internal", "controller", "rewrap.go"); !strings.Contains(rewrap, "ServiceAccountName:           tpl.Spec.ServiceAccountName,") ||
 		!strings.Contains(rewrap, "ns := r.workerNamespace(c)") {
 		t.Fatal("rewrap.go no longer runs the rewrap Job as the worker template's account in the worker namespace; trust what it runs as")
 	}
+	chartName := release
+	if len(chartName) > 50 {
+		chartName = chartName[:50]
+	}
+	chartName = strings.TrimSuffix(chartName, "-")
 	sa := func(ns, name string) string { return "system:serviceaccount:" + ns + ":" + name }
 	return []string{
-		sa(values.Cluster.WorkerNamespace, release+"-node"),
+		sa(values.Cluster.WorkerNamespace, chartName+"-node"),
 		sa(ns, values.Cluster.Name+"-gateway"),
 	}
+}
+
+// tplBranch is the body of the Go template branch that s starts inside:
+// everything up to the else or end at the branch's own depth.
+func tplBranch(t *testing.T, s string) string {
+	t.Helper()
+	depth := 0
+	for _, m := range regexp.MustCompile(`\{\{-?\s*(if|with|range|block|define|else|end)\b`).FindAllStringSubmatchIndex(s, -1) {
+		switch s[m[2]:m[3]] {
+		case "else":
+			if depth == 0 {
+				return s[:m[0]]
+			}
+		case "end":
+			if depth == 0 {
+				return s[:m[0]]
+			}
+			depth--
+		default:
+			depth++
+		}
+	}
+	t.Fatal("the template branch never ends")
+	return ""
 }
 
 // refsTo lists where the template reads a parameter, as dotted paths:

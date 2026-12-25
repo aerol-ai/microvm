@@ -1003,12 +1003,12 @@ Resources:
           ]
         }
 
-  # The token from the launch link, and the only place the EnrollmentToken
-  # parameter goes. The installer reads it and hands it to the chart as a
-  # Kubernetes Secret (cluster.orchestrator.remote.enrollmentTokenSecret);
-  # the operator trades it. It is spent at the first link, so this copy is
-  # useless after that. It waits for the input check: a refused stack never
-  # stores the token.
+  # The token the customer pasted from the Aerol console (never in the
+  # launch link), and the only place the EnrollmentToken parameter goes.
+  # The installer reads it and hands it to the chart as a Kubernetes Secret
+  # (cluster.orchestrator.remote.enrollmentTokenSecret); the operator trades
+  # it. It is spent at the first link, so this copy is useless after that. It
+  # waits for the input check: a refused stack never stores the token.
   EnrollmentTokenSecret:
     Type: AWS::SecretsManager::Secret
     Condition: Managed
@@ -1019,7 +1019,7 @@ Resources:
     Metadata:
       cfn-lint: { config: { ignore_checks: [W1030] } }
     Properties:
-      Description: !Sub AerolVM ${AWS::StackName} - the one-time enrollment token from the launch link. Useless once the cell has linked.
+      Description: !Sub AerolVM ${AWS::StackName} - the one-time enrollment token, pasted from the Aerol console. Useless once the cell has linked.
       KmsKeyId: !GetAtt SecretsKey.Arn
       SecretString: !Ref EnrollmentToken
 
