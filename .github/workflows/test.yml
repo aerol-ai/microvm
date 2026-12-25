@@ -1176,6 +1176,16 @@ jobs:
       - name: Run the Go SDK test suite
         run: go test -count=1 ./sdk/go/...
 
+      # The parser behind the docs Changelog page and CHANGELOG.md. Its test
+      # needs no packages, and this job runs on docs-only pull requests too.
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+
+      - name: Run the release-notes parser tests
+        run: node --test docs/src/utils/release-notes.test.mjs
+
   # The installer, the integration harness and Terraform. go-tests runs none
   # of this: its filter (go_main) is the daemon's code, so a pull request that
   # changed only install.sh, the harness or Terraform ran none of their
