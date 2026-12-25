@@ -67,7 +67,9 @@ func TestActionLogOneCallAcrossServers(t *testing.T) {
 		// has its in-apply event.
 		applies bool
 	}{
-		{"POST /v1/tokens", "/v1/tokens", `{"name":"ci","role":"viewer","team":"payments","expires_in":"24h"}`, true},
+		// On a remote cell a server makes only an enrollment token (or the
+		// operator's); a customer's token is made at a gateway (#2110).
+		{"POST /v1/tokens", "/v1/tokens", `{"name":"join","role":"enrollment","team":"*","expires_in":"1d"}`, true},
 		{"PUT /v1/identity/roles/{tag}", "/v1/identity/roles/dev?team=payments", `{"min_role":"runner"}`, true},
 		{"PUT /v1/teams/{team}/quota", "/v1/teams/payments/quota", `{"max_sandboxes":5}`, true},
 		{"PUT /v1/warm-pools/{image...}", "/v1/warm-pools/docker.io/library/alpine:3.20", `{"depth":1}`, true},
