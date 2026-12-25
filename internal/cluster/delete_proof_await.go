@@ -496,10 +496,14 @@ func (c *Cluster) ConfirmDestroyed(ctx context.Context, rows []DestroyedRow) err
 }
 
 // deniedReleaseMaxPages bounds one ReleaseDeniedDeleteProofs call, over
-// all deleted nodes: 200 pages of MaxDestroyedConfirmRows is 100,000
+// all deleted nodes: 200 pages of deniedReleasePageRows is 100,000
 // records, the default cap, so one maintenance tick drains a node at the
-// default cap; a larger backlog goes on at the next tick.
-const deniedReleaseMaxPages = 200
+// default cap; a larger backlog goes on at the next tick. Both are vars
+// only so tests can lower them.
+var (
+	deniedReleaseMaxPages = 200
+	deniedReleasePageRows = MaxDestroyedConfirmRows
+)
 
 // DeniedDeleteProofReleaser is a server whose leader ends the waits of
 // deleted nodes (the service's maintenance tick).
@@ -526,7 +530,7 @@ func (c *Cluster) ReleaseDeniedDeleteProofs(ctx context.Context) (int, error) {
 	released, pages := 0, 0
 	for _, node := range c.fsm.deniedNodesAwaited() {
 		for pages < deniedReleaseMaxPages {
-			page := c.fsm.deleteProofsAwaiting(node, DestroyedRow{}, MaxDestroyedConfirmRows)
+			page := c.fsm.deleteProofsAwaiting(node, DestroyedRow{}, deniedReleasePageRows)
 			if len(page.Rows) == 0 {
 				break
 			}

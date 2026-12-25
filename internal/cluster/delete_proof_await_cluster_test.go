@@ -82,9 +82,11 @@ func TestDeleteProofThroughTheLink(t *testing.T) {
 // node's name through Raft, and stops on a page it cannot change. A server
 // that does not lead sends nothing.
 func TestReleaseDeniedDeleteProofs(t *testing.T) {
-	old := denyReleaseBatch
-	t.Cleanup(func() { denyReleaseBatch = old })
-	denyReleaseBatch = 1
+	old, oldPages, oldRows := denyReleaseBatch, deniedReleaseMaxPages, deniedReleasePageRows
+	t.Cleanup(func() { denyReleaseBatch, deniedReleaseMaxPages, deniedReleasePageRows = old, oldPages, oldRows })
+	// One record a page, two pages a call: three records left after the
+	// deny take two calls.
+	denyReleaseBatch, deniedReleaseMaxPages, deniedReleasePageRows = 1, 2, 1
 
 	c, cleanup := newTestCluster(t, "s-1", true, nil)
 	defer cleanup()
@@ -118,9 +120,14 @@ func TestReleaseDeniedDeleteProofs(t *testing.T) {
 	if _, err := c.ReleaseDeniedDeleteProofs(canceled); err == nil {
 		t.Fatal("a release whose write failed reported no error")
 	}
-	n, err := c.ReleaseDeniedDeleteProofs(ctx)
-	if err != nil || n != 3 {
-		t.Fatalf("the leader released %d, %v; want 3", n, err)
+	if n, err := c.ReleaseDeniedDeleteProofs(ctx); err != nil || n != 2 {
+		t.Fatalf("the leader's first call released %d, %v; want 2 (its page budget)", n, err)
+	}
+	if n := c.fsm.deleteProofsAwaitingCount(); n != 2 {
+		t.Fatalf("after one call %d records wait, want 2 (sb-4 and w-b's)", n)
+	}
+	if n, err := c.ReleaseDeniedDeleteProofs(ctx); err != nil || n != 1 {
+		t.Fatalf("the next call released %d, %v; want the last 1", n, err)
 	}
 	if got := c.fsm.deniedNodesAwaited(); len(got) != 0 {
 		t.Fatalf("deleted nodes still waited for: %v", got)
