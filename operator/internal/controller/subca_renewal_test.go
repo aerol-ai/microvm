@@ -378,46 +378,64 @@ func TestCellInstallChecks(t *testing.T) {
 
 // An open renewal and the certificate in the Issuer's Secret. The record's
 // own current: installed. Its signed certificate (put in at an earlier
-// pass): "installed" is said, nothing is asked. Neither (the CA moved): a
-// new request, which replaces the record, once the sub-CA nears its end.
+// pass): "installed" is said, nothing is asked. One a person made by hand
+// on the same key, ending before the signed one: the signed one still goes
+// in over it, near its end or far (ac1591b's probe on #2135), and a
+// pending one waits for its signature. One on another key or from another
+// CA (the CA moved): a new request, which replaces the record, once the
+// sub-CA nears its end.
 func TestCellRenewalForAnotherCertificate(t *testing.T) {
 	ctx := context.Background()
 	newKey := newECKey(t)
+	type secretFn = func(p *subCAPKI, issued *x509.Certificate) (*x509.Certificate, *ecdsa.PrivateKey)
+	onKey := func(life time.Duration) secretFn {
+		return func(p *subCAPKI, _ *x509.Certificate) (*x509.Certificate, *ecdsa.PrivateKey) {
+			return signCert(t, subCATmpl(5, life, nil), p.root, &p.subKey.PublicKey, p.rootKey), nil
+		}
+	}
+	otherKey := func(life time.Duration) secretFn {
+		return func(p *subCAPKI, _ *x509.Certificate) (*x509.Certificate, *ecdsa.PrivateKey) {
+			return signCert(t, subCATmpl(5, life, nil), p.root, &newKey.PublicKey, p.rootKey), newKey
+		}
+	}
+	// Another root with the same name: only its key (the authority key
+	// ID) tells it apart.
+	otherCA := func(p *subCAPKI, _ *x509.Certificate) (*x509.Certificate, *ecdsa.PrivateKey) {
+		other := newSubCAPKI(t, time.Hour)
+		return signCert(t, subCATmpl(5, 20*24*time.Hour, nil), other.root, &p.subKey.PublicKey, other.rootKey), nil
+	}
 	for _, tc := range []struct {
-		name    string
-		signed  bool
-		secret  func(p *subCAPKI, issued *x509.Certificate) (*x509.Certificate, *ecdsa.PrivateKey)
-		keeps   bool
-		calls   string
-		state   string
-		renewed bool // the record is a new one, for the Secret's certificate
-		event   string
+		name     string
+		signed   bool
+		secret   secretFn
+		keeps    bool
+		calls    string
+		state    string
+		renewed  bool // the record is a new one, for the Secret's certificate
+		installs bool // the signed certificate is in the Secret after
+		event    string
 	}{
 		{name: "the record's current: installed", signed: true,
-			calls: "read,installed", state: subcawire.StateInstalled, event: "SubCARenewed"},
+			calls: "read,installed", state: subcawire.StateInstalled, installs: true, event: "SubCARenewed"},
 		{name: "its signed certificate: installed said, nothing asked", signed: true,
 			secret: func(p *subCAPKI, issued *x509.Certificate) (*x509.Certificate, *ecdsa.PrivateKey) { return issued, nil },
-			calls:  "read,installed", state: subcawire.StateInstalled},
-		{name: "another certificate on the key: asked again", signed: true,
-			secret: func(p *subCAPKI, _ *x509.Certificate) (*x509.Certificate, *ecdsa.PrivateKey) {
-				return signCert(t, subCATmpl(5, 20*24*time.Hour, nil), p.root, &p.subKey.PublicKey, p.rootKey), nil
-			}, calls: "read,request", state: subcawire.StatePending, renewed: true, event: "SubCARenewalRequested"},
-		{name: "another key: asked again, on that key", signed: true,
-			secret: func(p *subCAPKI, _ *x509.Certificate) (*x509.Certificate, *ecdsa.PrivateKey) {
-				return signCert(t, subCATmpl(5, 20*24*time.Hour, nil), p.root, &newKey.PublicKey, p.rootKey), newKey
-			}, calls: "read,request", state: subcawire.StatePending, renewed: true, event: "SubCARenewalRequested"},
-		{name: "another certificate while pending: asked again",
-			secret: func(p *subCAPKI, _ *x509.Certificate) (*x509.Certificate, *ecdsa.PrivateKey) {
-				return signCert(t, subCATmpl(5, 20*24*time.Hour, nil), p.root, &p.subKey.PublicKey, p.rootKey), nil
-			}, calls: "read,request", state: subcawire.StatePending, renewed: true, event: "SubCARenewalRequested"},
-		{name: "another certificate far from its end: told, not asked", signed: true,
-			secret: func(p *subCAPKI, _ *x509.Certificate) (*x509.Certificate, *ecdsa.PrivateKey) {
-				return signCert(t, subCATmpl(5, 200*24*time.Hour, nil), p.root, &p.subKey.PublicKey, p.rootKey), nil
-			}, calls: "read", state: subcawire.StateSigned, event: "SubCARenewalMoved"},
-		{name: "another certificate, a server on an older build: kept", signed: true, keeps: true,
-			secret: func(p *subCAPKI, _ *x509.Certificate) (*x509.Certificate, *ecdsa.PrivateKey) {
-				return signCert(t, subCATmpl(5, 20*24*time.Hour, nil), p.root, &p.subKey.PublicKey, p.rootKey), nil
-			}, calls: "read,request", state: subcawire.StateSigned, event: "SubCARenewalByHand"},
+			calls:  "read,installed", state: subcawire.StateInstalled, installs: true},
+		{name: "made by hand on the key, near its end: the signed one goes in", signed: true, secret: onKey(20 * 24 * time.Hour),
+			calls: "read,installed", state: subcawire.StateInstalled, installs: true, event: "SubCARenewed"},
+		{name: "made by hand on the key, far from its end: the signed one goes in", signed: true, secret: onKey(200 * 24 * time.Hour),
+			calls: "read,installed", state: subcawire.StateInstalled, installs: true, event: "SubCARenewed"},
+		{name: "made by hand on the key while pending: waits", secret: onKey(20 * 24 * time.Hour),
+			calls: "read", state: subcawire.StatePending, event: "SubCARenewalWaits"},
+		{name: "another key: asked again, on that key", signed: true, secret: otherKey(20 * 24 * time.Hour),
+			calls: "read,request", state: subcawire.StatePending, renewed: true, event: "SubCARenewalRequested"},
+		{name: "another key while pending: asked again", secret: otherKey(20 * 24 * time.Hour),
+			calls: "read,request", state: subcawire.StatePending, renewed: true, event: "SubCARenewalRequested"},
+		{name: "another CA on the key: asked again", signed: true, secret: otherCA,
+			calls: "read,request", state: subcawire.StatePending, renewed: true, event: "SubCARenewalRequested"},
+		{name: "another key far from its end: told, not asked", signed: true, secret: otherKey(200 * 24 * time.Hour),
+			calls: "read", state: subcawire.StateSigned, event: "SubCARenewalMoved"},
+		{name: "another key, a server on an older build: kept", signed: true, keeps: true, secret: otherKey(20 * 24 * time.Hour),
+			calls: "read,request", state: subcawire.StateSigned, event: "SubCARenewalByHand"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newSubCAPKI(t, 30*24*time.Hour)
@@ -456,10 +474,15 @@ func TestCellRenewalForAnotherCertificate(t *testing.T) {
 					t.Fatalf("the CSR is not on the Secret's key: %v", err)
 				}
 			}
-			if tc.state != subcawire.StateInstalled {
-				if got := readSecret(t, cl, subCASecretName).Data[corev1.TLSCertKey]; string(got) != string(s.Data[corev1.TLSCertKey]) {
-					t.Fatal("the Secret changed")
+			after := readSecret(t, cl, subCASecretName).Data[corev1.TLSCertKey]
+			if tc.installs {
+				// The signed certificate first, the rest of the chain kept.
+				got, err := subcawire.ParseChain(string(after))
+				if err != nil || len(got) != 2 || !got[0].Equal(issued) || !got[1].Equal(p.root) {
+					t.Fatalf("the Secret does not hold the signed certificate and the root (%v)", err)
 				}
+			} else if string(after) != string(s.Data[corev1.TLSCertKey]) {
+				t.Fatal("the Secret changed")
 			}
 			ev := subCAEvents(r)
 			if tc.event == "" && len(ev) != 0 || tc.event != "" && (len(ev) != 1 || !strings.Contains(ev[0], tc.event)) {

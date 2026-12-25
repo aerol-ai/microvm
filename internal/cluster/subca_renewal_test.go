@@ -473,42 +473,73 @@ func TestSubCARenewalWaitsForLeaderReadReady(t *testing.T) {
 	}
 }
 
-// An open renewal made for another certificate than the one a request
-// names (the CA moved) is replaced, pending or signed, once that
-// certificate passes checkCurrent. A request for the record's own current,
-// or for its signed certificate (the cell put it in and has not said
-// "installed"), answers the record and writes nothing.
-func TestSubCARenewalReplacesARenewalForAnotherCertificate(t *testing.T) {
+// moveTo is the cell's CA moving to key k, as a person would do it: a new
+// certificate on k from the root, and this server's own certificate
+// signed again by it (checkCurrent asks that the current CA signed it).
+func (p *subCAPKI) moveTo(t *testing.T, c *Cluster, k *ecdsa.PrivateKey, serial int64) *x509.Certificate {
+	t.Helper()
+	cur := subCASign(t, subCATemplate(serial, 20*24*time.Hour, nil), p.root, &k.PublicKey, p.rootKey)
+	serverKey := subCAKey(t)
+	self := subCASign(t, &x509.Certificate{
+		SerialNumber: big.NewInt(serial + 100), Subject: pkix.Name{CommonName: "srv-1"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		DNSNames: []string{"aerolvm-cluster-node"}, KeyUsage: x509.KeyUsageDigitalSignature,
+	}, cur, &serverKey.PublicKey, k)
+	roots := x509.NewCertPool()
+	roots.AddCert(p.root)
+	c.subCATrustHook = func() subCATrust { return subCATrust{roots: roots, self: self} }
+	return cur
+}
+
+// An open renewal that cannot be installed over the certificate a
+// request names (the CA moved to another key) is replaced, pending or
+// signed, once that certificate passes checkCurrent. A request for the
+// record's own current, for its signed certificate (the cell put it in and
+// has not said "installed"), or for one a person made by hand on the same
+// key that ends sooner (ac1591b's probe on #2135: the signed one still
+// installs over it) answers the record and writes nothing.
+func TestSubCARenewalReplacesAStrandedRenewal(t *testing.T) {
 	c, cleanup := rolloutTestCluster(t)
 	defer cleanup()
 	p := newSubCAPKI(t)
 	c.subCATrustHook = p.trust(nil)
 	ctx := context.Background()
 	index := func() uint64 { return c.raft.raft.LastIndex() }
-	// Other certificates on the sub-CA's key, as a person would put in.
-	moved := func(serial int64) string {
-		return subCAPEM(subCASign(t, subCATemplate(serial, 20*24*time.Hour, nil), p.root, &p.subKey.PublicKey, p.rootKey), p.root)
+	// A certificate on key k that a person made by hand, from the root.
+	byHand := func(k *ecdsa.PrivateKey, serial int64) string {
+		return subCAPEM(subCASign(t, subCATemplate(serial, 20*24*time.Hour, nil), p.root, &k.PublicKey, p.rootKey), p.root)
 	}
-	request := func(current string) (subcawire.Renewal, bool, error) {
-		return c.RequestSubCARenewal(ctx, "pat:op", subcawire.RequestBody{CSR: p.csr(t, p.subKey), Current: current})
+	request := func(k *ecdsa.PrivateKey, current string) (subcawire.Renewal, bool, error) {
+		return c.RequestSubCARenewal(ctx, "pat:op", subcawire.RequestBody{CSR: p.csr(t, k), Current: current})
+	}
+	answers := func(what string, rec subcawire.Renewal, k *ecdsa.PrivateKey, current string) {
+		t.Helper()
+		last := index()
+		if got, changed, err := request(k, current); err != nil || changed || got != rec {
+			t.Fatalf("%s = %+v %v %v", what, got, changed, err)
+		}
+		if index() != last {
+			t.Fatalf("%s wrote a log entry", what)
+		}
 	}
 
-	a, changed, err := request(subCAPEM(p.sub, p.root))
+	a, changed, err := request(p.subKey, subCAPEM(p.sub, p.root))
 	if err != nil || !changed {
 		t.Fatalf("a = %+v %v %v", a, changed, err)
 	}
-	// Pending a, replaced by b for another certificate.
-	movedB := moved(5)
-	b, changed, err := request(movedB)
+	answers("one made by hand on a's key while a is pending", a, p.subKey, byHand(p.subKey, 5))
+
+	// The CA moves to another key: b replaces pending a.
+	kb := subCAKey(t)
+	movedB := subCAPEM(p.moveTo(t, c, kb, 6), p.root)
+	b, changed, err := request(kb, movedB)
 	if err != nil || !changed || b.ID == a.ID || b.Current != movedB || b.State() != subcawire.StatePending {
 		t.Fatalf("b = %+v %v %v", b, changed, err)
 	}
-	last := index()
-	if got, changed, err := request(movedB); err != nil || changed || got != b {
-		t.Fatalf("b's certificate again = %+v %v %v", got, changed, err)
-	}
+	answers("b's certificate again", b, kb, movedB)
 	// Another root's certificate fails checkCurrent: nothing replaced.
 	other := newSubCAPKI(t)
+	last := index()
 	if _, _, err := c.RequestSubCARenewal(ctx, "pat:op", subcawire.RequestBody{CSR: other.csr(t, other.subKey), Current: subCAPEM(other.sub, other.root)}); func() bool { s, _ := subCAErr(err); return s != http.StatusUnprocessableEntity }() {
 		t.Fatalf("another root's certificate = %v", err)
 	}
@@ -516,22 +547,18 @@ func TestSubCARenewalReplacesARenewalForAnotherCertificate(t *testing.T) {
 		t.Fatal("a request that replaces nothing wrote a log entry")
 	}
 
-	// Signed b: its own signed certificate answers b; another certificate
-	// replaces it.
-	signed := p.renew(t, nil)
+	// Signed b: its own signed certificate, and one made by hand on its key
+	// that ends sooner, answer b; the CA moving to another key replaces it.
+	signed := subCAPEM(subCASign(t, subCATemplate(7, 365*24*time.Hour, nil), p.root, &kb.PublicKey, p.rootKey))
 	b, changed, err = c.SignSubCARenewal(ctx, "token:enroll", subcawire.CertificateBody{ID: b.ID, Certificate: signed})
 	if err != nil || !changed {
 		t.Fatalf("sign b = %+v %v %v", b, changed, err)
 	}
-	last = index()
-	if got, changed, err := request(signed + subCAPEM(p.root)); err != nil || changed || got != b {
-		t.Fatalf("b's signed certificate = %+v %v %v", got, changed, err)
-	}
-	if index() != last {
-		t.Fatal("the signed certificate wrote a log entry")
-	}
-	movedD := moved(6)
-	d, changed, err := request(movedD)
+	answers("b's signed certificate", b, kb, signed+subCAPEM(p.root))
+	answers("one made by hand on b's key, ending before b's signed one", b, kb, byHand(kb, 8))
+	kd := subCAKey(t)
+	movedD := subCAPEM(p.moveTo(t, c, kd, 9), p.root)
+	d, changed, err := request(kd, movedD)
 	if err != nil || !changed || d.ID == b.ID || d.Current != movedD || d.State() != subcawire.StatePending {
 		t.Fatalf("d = %+v %v %v", d, changed, err)
 	}
@@ -543,8 +570,8 @@ func TestSubCARenewalReplacesARenewalForAnotherCertificate(t *testing.T) {
 	}
 }
 
-// Until every server can replace a renewal, a request for another
-// certificate answers the open one as before: a server on an older build
+// Until every server can replace a renewal, a request for a certificate on
+// another key answers the open one as before: a server on an older build
 // would keep it while the rest replace it.
 func TestSubCARenewalReplaceWaitsForEveryServer(t *testing.T) {
 	c, cleanup := rolloutTestCluster(t)
@@ -562,37 +589,45 @@ func TestSubCARenewalReplaceWaitsForEveryServer(t *testing.T) {
 	stopGossipRefresh(t, c)
 	c.gossip.currentMemberIndex().upsert(Member{NodeID: "sca-old", Alive: true, FSMOpsVersion: subCARenewalReplaceFSMOpsVersion - 1})
 	last := c.raft.raft.LastIndex()
-	moved := subCAPEM(subCASign(t, subCATemplate(5, 20*24*time.Hour, nil), p.root, &p.subKey.PublicKey, p.rootKey))
-	got, changed, err := c.RequestSubCARenewal(ctx, "pat:op", subcawire.RequestBody{CSR: p.csr(t, p.subKey), Current: moved})
+	k := subCAKey(t)
+	moved := subCAPEM(p.moveTo(t, c, k, 5))
+	got, changed, err := c.RequestSubCARenewal(ctx, "pat:op", subcawire.RequestBody{CSR: p.csr(t, k), Current: moved})
 	if err != nil || changed || got != a || c.raft.raft.LastIndex() != last {
 		t.Fatalf("with an older server = %+v %v %v", got, changed, err)
 	}
 	c.gossip.currentMemberIndex().upsert(Member{NodeID: "sca-old", Alive: true, FSMOpsVersion: subCARenewalReplaceFSMOpsVersion})
-	if got, changed, err := c.RequestSubCARenewal(ctx, "pat:op", subcawire.RequestBody{CSR: p.csr(t, p.subKey), Current: moved}); err != nil || !changed || got.ID == a.ID {
+	if got, changed, err := c.RequestSubCARenewal(ctx, "pat:op", subcawire.RequestBody{CSR: p.csr(t, k), Current: moved}); err != nil || !changed || got.ID == a.ID {
 		t.Fatalf("once every server can = %+v %v %v", got, changed, err)
 	}
 }
 
-// subCARenewalReplaceable on records a request cannot replace.
+// subCARenewalReplaceable is subcawire.Stranded (TestStranded has its
+// whole table) for a request with another ID.
 func TestSubCARenewalReplaceable(t *testing.T) {
 	p := newSubCAPKI(t)
 	current := subCAPEM(p.sub)
-	another := subCASign(t, subCATemplate(5, 20*24*time.Hour, nil), p.root, &p.subKey.PublicKey, p.rootKey)
+	csr := p.csr(t, p.subKey)
+	signed := p.renew(t, nil)
+	byHand := subCASign(t, subCATemplate(5, 20*24*time.Hour, nil), p.root, &p.subKey.PublicKey, p.rootKey)
+	onAnotherKey := subCASign(t, subCATemplate(6, 20*24*time.Hour, nil), p.root, &subCAKey(t).PublicKey, p.rootKey)
 	for _, tc := range []struct {
-		name string
-		rec  subcawire.Renewal
-		id   string
-		want bool
+		name    string
+		rec     subcawire.Renewal
+		id      string
+		current *x509.Certificate
+		want    bool
 	}{
-		{"pending, for another certificate", subcawire.Renewal{ID: "a", Current: current}, "b", true},
-		{"signed, for another certificate", subcawire.Renewal{ID: "a", Current: current, Certificate: p.renew(t, nil)}, "b", true},
-		{"the same renewal", subcawire.Renewal{ID: "a", Current: current}, "a", false},
-		{"installed", subcawire.Renewal{ID: "a", Current: current, Certificate: p.renew(t, nil), InstalledAt: 1}, "b", false},
-		{"its own current", subcawire.Renewal{ID: "a", Current: subCAPEM(another)}, "b", false},
-		{"its own signed certificate", subcawire.Renewal{ID: "a", Current: current, Certificate: subCAPEM(another)}, "b", false},
-		{"a current that does not parse", subcawire.Renewal{ID: "a", Current: "x"}, "b", false},
+		{"pending, another key", subcawire.Renewal{ID: "a", CSR: csr, Current: current}, "b", onAnotherKey, true},
+		{"signed, another key", subcawire.Renewal{ID: "a", CSR: csr, Current: current, Certificate: signed}, "b", onAnotherKey, true},
+		{"pending, made by hand on its key", subcawire.Renewal{ID: "a", CSR: csr, Current: current}, "b", byHand, false},
+		{"signed, made by hand on its key, ending sooner", subcawire.Renewal{ID: "a", CSR: csr, Current: current, Certificate: signed}, "b", byHand, false},
+		{"the same renewal", subcawire.Renewal{ID: "a", CSR: csr, Current: current}, "a", onAnotherKey, false},
+		{"installed", subcawire.Renewal{ID: "a", CSR: csr, Current: current, Certificate: signed, InstalledAt: 1}, "b", onAnotherKey, false},
+		{"its own current", subcawire.Renewal{ID: "a", CSR: csr, Current: subCAPEM(byHand)}, "b", byHand, false},
+		{"its own signed certificate", subcawire.Renewal{ID: "a", CSR: csr, Current: current, Certificate: subCAPEM(byHand)}, "b", byHand, false},
+		{"a current that does not parse", subcawire.Renewal{ID: "a", CSR: csr, Current: "x"}, "b", onAnotherKey, false},
 	} {
-		if got := subCARenewalReplaceable(tc.rec, tc.id, another); got != tc.want {
+		if got := subCARenewalReplaceable(tc.rec, tc.id, tc.current); got != tc.want {
 			t.Errorf("%s = %v", tc.name, got)
 		}
 	}

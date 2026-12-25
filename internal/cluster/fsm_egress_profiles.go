@@ -119,9 +119,9 @@ const (
 // is the action log, opActionLog and the stamp on any command
 // (actionLogFSMOpsVersion in fsm_action_log.go); 42 is the token uncarry,
 // opUncarryAPITokens (tokenUncarryFSMOpsVersion in fsm_token_uncarry.go);
-// 43 is a sub-CA renewal request that replaces an open renewal that can
-// never be installed (Replaces, subCARenewalReplaceFSMOpsVersion in
-// fsm_subca_renewal.go).
+// 43 is a sub-CA renewal request that replaces an open renewal that
+// cannot be installed over the certificate now in the cell's CA Secret
+// (Replaces, subCARenewalReplaceFSMOpsVersion in fsm_subca_renewal.go).
 // Versions
 // 6 to 8 are the gates in the block above.
 

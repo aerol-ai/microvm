@@ -129,8 +129,8 @@ func (c *Cluster) SubCARenewal(ctx context.Context) (*subcawire.Renewal, error) 
 // RequestSubCARenewal opens a renewal: req.CSR on the key of req.Current,
 // the CA that signs this cell's servers. While one is open, it answers
 // that one and writes nothing; the caller follows it. The one exception is
-// an open renewal made for another certificate (subCARenewalReplaceable):
-// the request replaces it.
+// an open renewal that cannot be installed over req.Current
+// (subCARenewalReplaceable): the request replaces it.
 func (c *Cluster) RequestSubCARenewal(ctx context.Context, caller string, req subcawire.RequestBody) (subcawire.Renewal, bool, error) {
 	if err := c.subCALeaderReady(ctx); err != nil {
 		return subcawire.Renewal{}, false, err
@@ -171,28 +171,22 @@ func (c *Cluster) RequestSubCARenewal(ctx context.Context, caller string, req su
 	return c.proposeSubCARenewal(ctx, caller, step)
 }
 
-// subCARenewalReplaceable: the open renewal cur was made for another
-// certificate than current, the one the cell's CA Secret holds now (the
-// CA moved: a person put in another one), so it can never be installed. A
+// subCARenewalReplaceable: the open renewal cur cannot be installed over
+// current, the certificate the cell's CA Secret holds now (the CA moved:
+// a person put in another one on another key, name or CA), so a
 // request for current, which checkCurrent has passed, replaces it.
 //
-// It is not replaced when current is its own signed certificate: the
-// cell's operator put that in and has not said "installed" yet (it may
-// have stopped between the two); the installed step is next.
+// The rule is subcawire.Stranded, the one the cell's operator asks before
+// it sends such a request. The leader asks it again, so an operator that
+// asks anyway (an older one, or one that read the Secret mid-change) never
+// drops a renewal that still installs: a certificate a person made by hand
+// on the same key, ending before the signed one, takes the signed one,
+// and that request is answered with the open record.
 func subCARenewalReplaceable(cur subcawire.Renewal, id string, current *x509.Certificate) bool {
-	if cur.State() == subcawire.StateInstalled || cur.ID == id {
+	if cur.ID == id {
 		return false
 	}
-	for _, pemText := range []string{cur.Current, cur.Certificate} {
-		if pemText == "" {
-			continue
-		}
-		chain, err := subcawire.ParseChain(pemText)
-		if err != nil || chain[0].Equal(current) {
-			return false
-		}
-	}
-	return true
+	return subcawire.Stranded(cur, current)
 }
 
 // SignSubCARenewal takes the certificate the customer's root signed for

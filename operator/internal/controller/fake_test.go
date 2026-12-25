@@ -2,7 +2,6 @@ package controller
 
 import (
 	"context"
-	"crypto/x509"
 	"errors"
 	"net/http"
 	"sort"
@@ -414,28 +413,17 @@ func (f *fakeAPI) RequestSubCARenewal(_ context.Context, req subcawire.RequestBo
 	}
 	// As the leader: an open renewal, or the installed one's own request
 	// again, is answered as it is; anything else opens a new one. An open
-	// one asked for another certificate than this current one (and not
-	// signed with it) is replaced, unless subCAKeeps (a server on an
+	// one that cannot be installed over this current one
+	// (subcawire.Stranded) is replaced, unless subCAKeeps (a server on an
 	// older build).
 	id := subcawire.RenewalID(csr, current[0])
 	if f.subCA == nil || f.subCA.State() == subcawire.StateInstalled && f.subCA.ID != id ||
-		f.subCA.State() != subcawire.StateInstalled && !f.subCAKeeps && fakeReplaceable(f.subCA, current[0]) {
+		f.subCA.ID != id && !f.subCAKeeps && subcawire.Stranded(*f.subCA, current[0]) {
 		f.subCA = &subcawire.Renewal{ID: id, CSR: req.CSR, Current: req.Current, RequestedAt: 1}
 	}
 	return *f.subCA, nil
 }
 
-func fakeReplaceable(rec *subcawire.Renewal, current *x509.Certificate) bool {
-	for _, p := range []string{rec.Current, rec.Certificate} {
-		if p == "" {
-			continue
-		}
-		if chain, err := subcawire.ParseChain(p); err != nil || chain[0].Equal(current) {
-			return false
-		}
-	}
-	return true
-}
 func (f *fakeAPI) SignSubCARenewal(_ context.Context, req subcawire.CertificateBody) (subcawire.Renewal, error) {
 	f.subCACalls = append(f.subCACalls, "sign")
 	if f.subCAErr != nil {
