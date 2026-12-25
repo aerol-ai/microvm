@@ -58,6 +58,7 @@ func TestRaftAdvertiseAddr(t *testing.T) {
 // localhost:<port>, a name, as a Kubernetes server pod would be.
 func raftNodeNamed(t *testing.T, id string, bootstrap, withTLS bool) (*raftNode, string) {
 	t.Helper()
+	skipRealRaftUnderSkew(t)
 	port := testport.Reserve(t, false)
 	name := fmt.Sprintf("localhost:%d", port)
 	cfg := raftSetupConfig{
@@ -134,6 +135,7 @@ func TestRaftOverDNSNames(t *testing.T) {
 
 // A name with no fixed port, and a bind that fails, are refused.
 func TestSetupRaftNamedAdvertiseErrors(t *testing.T) {
+	skipRealRaftUnderSkew(t)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	if _, err := setupRaft(raftSetupConfig{NodeID: "n", DataDir: t.TempDir(), BindAddr: "127.0.0.1:0", AdvertiseAddr: "server-0.svc:0"}, newPlacementFSM(), logger); err == nil || !strings.Contains(err.Error(), "fixed port") {
 		t.Fatalf("err = %v, want the fixed-port refusal", err)

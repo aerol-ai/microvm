@@ -381,6 +381,7 @@ func TestAwaitRaftShutdown(t *testing.T) {
 // setupRaft hands raft the guard, wrapped around the transport raftNode
 // closes, so every pipeline the leader opens is watched.
 func TestSetupRaftUsesThePipelineGuard(t *testing.T) {
+	skipRealRaftUnderSkew(t)
 	rn, err := setupRaft(raftSetupConfig{
 		NodeID: "n1", BindAddr: "127.0.0.1:0", DataDir: t.TempDir(), BootstrapCluster: true,
 	}, newPlacementFSM(), slog.New(slog.NewTextHandler(io.Discard, nil)))

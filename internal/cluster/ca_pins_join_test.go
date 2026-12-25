@@ -154,6 +154,7 @@ func joinAttemptCount(result, reason string) int64 {
 // that refuses the node's own certificate, before any listener opens; a
 // pinned agent starts, watches the file, and stops the watch on Close.
 func TestPinsRefuseTheStart(t *testing.T) {
+	skipRealRaftUnderSkew(t)
 	if testing.Short() {
 		t.Skip("starts a cluster node")
 	}

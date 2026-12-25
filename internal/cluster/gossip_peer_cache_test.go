@@ -198,6 +198,7 @@ func TestMaybeRejoinUsesRememberedPeersWithoutConfiguredOnes(t *testing.T) {
 // again and be re-admitted as a voter. Without the peer cache the seed stays a
 // gossip island and a lone raft candidate forever.
 func TestRestartedSeedRejoinsAfterEviction(t *testing.T) {
+	skipRealRaftUnderSkew(t)
 	if testing.Short() {
 		t.Skip("multi-node raft election test")
 	}

@@ -684,6 +684,7 @@ func newTestClusterWithTLSDir(t *testing.T, nodeID string, bootstrap bool, gossi
 // changed by mutate before New, and New's error returned.
 func newTestClusterWithTLSDirCfg(t *testing.T, nodeID string, bootstrap bool, gossipPeers []string, tlsDir string, mutate func(*config.Config)) (*Cluster, func(), error) {
 	t.Helper()
+	skipRealRaftUnderSkew(t)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	cfg := config.Config{
 		EnableCluster:                 true,
@@ -1081,6 +1082,7 @@ func TestClusterRefreshCapacityLeases(t *testing.T) {
 }
 
 func TestNewClusterRejectsInvalidTLSMaterial(t *testing.T) {
+	skipRealRaftUnderSkew(t)
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, tlsCAFile), []byte("not-a-pem"), 0o644); err != nil {
 		t.Fatalf("write bad ca: %v", err)

@@ -41,6 +41,7 @@ type ciJob struct {
 
 type ciStep struct {
 	Name string         `yaml:"name"`
+	If   string         `yaml:"if"`
 	Uses string         `yaml:"uses"`
 	With map[string]any `yaml:"with"`
 	Run  string         `yaml:"run"`
@@ -210,12 +211,68 @@ func yamlScalar(v any) string {
 	return string(b)
 }
 
+// stepGroup is a step condition that is one matrix-group test and nothing
+// else: matrix.group == 'x' or matrix.group != 'x'.
+var stepGroup = regexp.MustCompile(`^matrix\.group\s*(==|!=)\s*'([^']*)'$`)
+
+// stepRunsForGroup reports whether a step whose condition is cond runs in
+// matrix group group. Only a condition that is exactly one group test, bare
+// or in ${{ }}, can leave a group out (the cluster package's fsmskew step
+// runs only in cluster-service). It fails safe: any other condition (&&,
+// ||, a function, another context) counts as running in every group, so
+// the checks above still read the step, and a complex condition cannot
+// hide one from them.
+func stepRunsForGroup(cond, group string) bool {
+	c := strings.TrimSpace(cond)
+	if inner, ok := strings.CutPrefix(c, "${{"); ok {
+		if inner, ok = strings.CutSuffix(inner, "}}"); !ok {
+			return true
+		}
+		c = strings.TrimSpace(inner)
+	}
+	m := stepGroup.FindStringSubmatch(c)
+	if m == nil {
+		return true
+	}
+	return (m[2] == group) == (m[1] == "==")
+}
+
 // splitAsGoTest is the go test a go-test-split.sh step runs for one matrix
 // entry: the script passes its own flags to go test, and PACKAGES is the
 // entry's packages.
 func splitAsGoTest(run, packages string) string {
 	run = strings.ReplaceAll(run, "scripts/go-test-split.sh", "go test")
 	return strings.ReplaceAll(run, " -- $PACKAGES", " "+packages)
+}
+
+func TestStepRunsForGroup(t *testing.T) {
+	for _, tc := range []struct {
+		cond, group string
+		want        bool
+	}{
+		// No condition, or one that is not a group test: every group.
+		{"", "rest", true},
+		{"${{ !cancelled() }}", "rest", true},
+		// Exactly one group test, in ${{ }} or bare.
+		{"${{ matrix.group == 'cluster-service' }}", "rest", false},
+		{"${{ matrix.group == 'cluster-service' }}", "cluster-service", true},
+		{"matrix.group=='rest'", "rest", true},
+		{"matrix.group == 'rest'", "cluster-service", false},
+		{"${{ matrix.group != 'rest' }}", "rest", false},
+		{"${{ matrix.group != 'rest' }}", "cluster-service", true},
+		// Anything more fails safe: the step counts in every group.
+		{"${{ !cancelled() && matrix.group == 'cluster-service' }}", "rest", true},
+		{"${{ matrix.group == 'cluster-service' || matrix.group == 'x' }}", "rest", true},
+		{"${{ matrix.group == 'cluster-service' && github.event_name == 'push' }}", "rest", true},
+		{"${{ contains(matrix.group, 'cluster') }}", "rest", true},
+		{"${{ github.event_name == 'cluster-service' }}", "rest", true},
+		{"${{ matrix.group == 'cluster-service'", "rest", true},
+		{"${{ matrix.group == 'cluster-service' }} extra", "rest", true},
+	} {
+		if got := stepRunsForGroup(tc.cond, tc.group); got != tc.want {
+			t.Errorf("stepRunsForGroup(%q, %q) = %t, want %t", tc.cond, tc.group, got, tc.want)
+		}
+	}
 }
 
 func TestHarnessGoTestCheck(t *testing.T) {
@@ -336,8 +393,12 @@ func TestSuiteHarnessTestsRunOnPullRequests(t *testing.T) {
 				t.Errorf("%s (%v) lists the harness in packages, and a skip entry takes it out again: %q", name, inc["group"], skip)
 			}
 			split := false
+			group, _ := inc["group"].(string)
 			for _, s := range job.Steps {
 				if !strings.Contains(s.Run, "go-test-split.sh") {
+					continue
+				}
+				if !stepRunsForGroup(s.If, group) {
 					continue
 				}
 				split = true

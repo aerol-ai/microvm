@@ -44,6 +44,7 @@ func sendHeartbeat(t *testing.T, target raft.ServerAddress, timeout time.Duratio
 // processHeartbeat after its one shutdown check: once let go, it writes
 // the stable store, as raft's setCurrentTerm does. Close must wait for it.
 func TestRaftNodeCloseWaitsForHeartbeatInFlight(t *testing.T) {
+	skipRealRaftUnderSkew(t)
 	// A fixed port: with :0 the transport advertises port 0.
 	addr := fmt.Sprintf("127.0.0.1:%d", pickFreeTCPPort(t))
 	rn, err := setupRaft(raftSetupConfig{

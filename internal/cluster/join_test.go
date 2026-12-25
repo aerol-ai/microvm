@@ -68,6 +68,7 @@ type joinClusterOpts struct {
 // and a test internal handler standing in for pkg/api/v1's join routes.
 func newJoinTestCluster(t *testing.T, nodeID string, bootstrap bool, peers []string, o joinClusterOpts) (*Cluster, func()) {
 	t.Helper()
+	skipRealRaftUnderSkew(t)
 	testClusterMu.Lock()
 	dir := t.TempDir()
 	cfg := config.Config{

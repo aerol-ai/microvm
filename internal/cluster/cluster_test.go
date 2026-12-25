@@ -383,6 +383,7 @@ func newTestClusterFromConfig(t *testing.T, cfg config.Config) (*Cluster, func()
 // logger, which Raft's log goes to as well.
 func newTestClusterWithLogger(t *testing.T, cfg config.Config, logger *slog.Logger) (*Cluster, func()) {
 	t.Helper()
+	skipRealRaftUnderSkew(t)
 	nodeID := cfg.NodeID
 	testClusterMu.Lock()
 	c, err := New(cfg, logger, nil)

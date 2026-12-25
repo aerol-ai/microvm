@@ -35,6 +35,7 @@ func newTestClusterWithRoleCfg(t *testing.T, nodeID, role string, bootstrap bool
 // does not race on c.logger.
 func newTestClusterLogged(t *testing.T, nodeID, role string, bootstrap bool, gossipPeers []string, edit func(*config.Config), logs io.Writer) (*Cluster, func()) {
 	t.Helper()
+	skipRealRaftUnderSkew(t)
 	testClusterMu.Lock()
 	dir := t.TempDir()
 	apiURL := fmt.Sprintf("http://127.0.0.1:%d", pickFreeTCPPort(t))

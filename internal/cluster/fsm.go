@@ -583,6 +583,13 @@ func applyCommandSecretUpdate(existing Placement, exists bool, cmd command) Plac
 // clone specs or secret handles for every sandbox.
 type placementFSM struct {
 	mu sync.RWMutex
+	// localClockSkew moves this FSM's local-clock fallback (applyNow) for
+	// an entry with no AppendedAt. It is 0 except in -tags fsmskew test
+	// builds (fsm_clock_skew.go), where each new FSM gets its own, so a
+	// test that compares two runs of hand-built entries fails at once
+	// instead of only across a second boundary. A real entry always has
+	// AppendedAt, so it never reads this.
+	localClockSkew int64
 	// changes is the node-local placement change log behind the delta feed
 	// (placement_changelog.go). Guarded by mu; never snapshotted.
 	changes *placementChangeLog
@@ -937,6 +944,7 @@ func newPlacementFSM() *placementFSM {
 
 func newPlacementFSMWithRecoveryStore(store placementRecoveryStore) *placementFSM {
 	return &placementFSM{
+		localClockSkew:               newFSMClockSkew(),
 		placements:                   make(map[string]Placement),
 		recovery:                     make(map[string]placementRecovery),
 		recoveryStore:                store,
@@ -1239,12 +1247,14 @@ func (f *placementFSM) Apply(log *raft.Log) interface{} {
 // sandbox's owner and incarnation. raft sets AppendedAt once on the leader,
 // the transport sends it with the entry, and both log stores (raft-boltdb
 // and raft-wal) persist it. An entry without one (built by hand in tests)
-// falls back to the local clock.
-func applyNow(log *raft.Log) int64 {
+// falls back to the local clock, moved by skew (the FSM's localClockSkew,
+// 0 outside -tags fsmskew builds). Apply reads the clock only here
+// (TestFSMApplyReadsNoClock).
+func applyNow(log *raft.Log, skew int64) int64 {
 	if log != nil && !log.AppendedAt.IsZero() {
 		return log.AppendedAt.Unix()
 	}
-	return time.Now().Unix()
+	return time.Now().Unix() + skew
 }
 
 // ownerSinceAfter is the OwnerSinceUnixNano a placement carries once the
@@ -1321,7 +1331,7 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 	// and reset to 0 on every cold restart, which broke watchers that
 	// expected a monotonic revision across restores (B9).
 	f.version = log.Index
-	now := applyNow(log)
+	now := applyNow(log, f.localClockSkew)
 	// The pending-load index is replicated state, so only apply prunes it,
 	// and by the entry's time: every server then drops the same claims at the
 	// same log position. Reads used to prune with the reading server's clock,

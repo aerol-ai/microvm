@@ -74,14 +74,23 @@ func TestFSMApplyDecidesByTheEntryTimeNotTheClock(t *testing.T) {
 
 func TestApplyNowFallsBackForAnEntryWithoutATime(t *testing.T) {
 	stamped := time.Unix(1_700_000_000, 0)
-	if got := applyNow(&raft.Log{AppendedAt: stamped}); got != stamped.Unix() {
+	if got := applyNow(&raft.Log{AppendedAt: stamped}, 0); got != stamped.Unix() {
 		t.Fatalf("applyNow(stamped) = %d, want %d", got, stamped.Unix())
 	}
 	before := time.Now().Unix()
-	if got := applyNow(&raft.Log{}); got < before || got > time.Now().Unix() {
+	if got := applyNow(&raft.Log{}, 0); got < before || got > time.Now().Unix() {
 		t.Fatalf("applyNow(unstamped) = %d, want the local clock", got)
 	}
-	if got := applyNow(nil); got < before {
+	if got := applyNow(nil, 0); got < before {
 		t.Fatalf("applyNow(nil) = %d, want the local clock", got)
+	}
+	// The skew (-tags fsmskew) moves only the fallback: a stamped entry
+	// applies at its own time whatever the skew.
+	if got := applyNow(&raft.Log{AppendedAt: stamped}, 3); got != stamped.Unix() {
+		t.Fatalf("applyNow(stamped, skew 3) = %d, want %d", got, stamped.Unix())
+	}
+	before = time.Now().Unix()
+	if got := applyNow(&raft.Log{}, 3); got < before+3 || got > time.Now().Unix()+3 {
+		t.Fatalf("applyNow(unstamped, skew 3) = %d, want the local clock + 3", got)
 	}
 }

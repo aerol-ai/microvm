@@ -746,6 +746,7 @@ func waitForInmemLeader(t *testing.T, nodes []*raft.Raft, not int) int {
 // client's reserve is the same no-op it always was, and New refuses to build
 // a Cluster.
 func TestAdmissionLedgerSingleNodeIsUnaffected(t *testing.T) {
+	skipRealRaftUnderSkew(t)
 	if err := NewNoop("", "", "").ReserveOnTarget(context.Background(), "sb-1", PlacementTarget{}, nil, PlacementSecrets{}, time.Minute); err != nil {
 		t.Fatalf("Noop reserve = %v, want nil", err)
 	}

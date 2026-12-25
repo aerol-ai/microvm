@@ -515,6 +515,7 @@ func TestHandleMemberJoinEarlyReturns(t *testing.T) {
 }
 
 func TestNewAgentAndClusterValidationErrors(t *testing.T) {
+	skipRealRaftUnderSkew(t)
 	logger := slog.Default()
 	admitter := capacity.New(capacity.HostInfo{CPUCores: 1}, capacity.Limits{}, nil)
 
