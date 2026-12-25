@@ -370,6 +370,10 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	// release, which needs a reason. Never a node's to call.
 	mux.Handle("GET "+PathPrefix+"/cluster/brake", op(http.HandlerFunc(h.clusterBrake)))
 	mux.Handle("POST "+PathPrefix+"/cluster/brake/release", op(http.HandlerFunc(h.clusterBrakeRelease)))
+	// The create control (cluster_create_control.go): the pause of every
+	// new create and the cut-off grant. A change needs a named person.
+	mux.Handle("GET "+PathPrefix+"/cluster/create-control", op(http.HandlerFunc(h.clusterCreateControl)))
+	mux.Handle("PUT "+PathPrefix+"/cluster/create-control", op(http.HandlerFunc(h.clusterPutCreateControl)))
 	// One decommission pass over a cordoned node (C9): moves its
 	// recreate-policy sandboxes, tells the owners of the rest, and at the
 	// deadline stops them. The operator calls it until done.

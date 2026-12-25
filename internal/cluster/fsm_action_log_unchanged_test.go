@@ -73,6 +73,8 @@ func TestActionLogNoChangeWritesNoEvent(t *testing.T) {
 			first: command{Op: opRekeyNode, StampUnixNano: stamp + 1, JoinRekey: &JoinRekeyCommand{NodeID: "wkr-1", OldKeyHash: testKey("k1"), NewKeyHash: testKey("k1b"), NotAfterUnixNano: stamp + 100}}},
 		{name: "artifact epoch", first: command{Op: opAllocateArtifactEpoch, ArtifactKind: "template", NodeID: "w1", ArtifactHolder: "h"}},
 		{name: "brake release", setup: []command{setBrakeCmd(true, BrakeReasonShare, alT0)}, first: releaseBrakeCmd("ravi", "zone lost", alT0)},
+		{name: "create control", first: ccCmd(0, true, "db migration", nil)},
+		{name: "create control conflict", first: ccCmd(0, true, "db migration", nil), retry: ptrCmd(ccCmd(0, true, "another reason", nil))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := newALApplier(t)
@@ -166,6 +168,7 @@ var actionLogOpAnswers = map[string][]any{
 	"opSetOperatorVersion":    {operatorVersionApplyResult{}},
 	"opSubCARenewal":          {subCARenewalApplyResult{}},
 	"opSetCellGeneration":     {cellGenerationApplyResult{}},
+	"opSetCreateControl":      {createControlApplyResult{}},
 
 	// A stamp on opActionLog is never read (recordStampedActionLocked):
 	// the entry is the event.

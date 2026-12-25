@@ -66,7 +66,13 @@ const (
 	// rollout ops (fsm_rollout.go); 51 is opSetRunStates (fsm_run_state.go);
 	// 52 is opAdmitNodeByCert (fsm_join.go); 53 is opSetKubeWarmDepths
 	// (fsm_kube_warm.go); 54 is opMoveHandoff (fsm_move_handoff.go); 55 is
-	// opPutServerSigning (fsm_server_signing.go). The next free code is 56.
+	// opPutServerSigning (fsm_server_signing.go); 56 is opRecordMoveAudit
+	// (fsm_move_audit.go); 57/58 are the brake ops (brake.go); 59 is
+	// opPutGatewayKeys (fsm_gateway_keys.go); 60/61 are the sign-in ops
+	// (fsm_signin.go); 62 is opSetOperatorVersion (operator_skew.go); 63 is
+	// opSubCARenewal (fsm_subca_renewal.go); 64 is opSetCreateControl
+	// (fsm_create_control.go); 65 is opSetCellGeneration
+	// (fsm_cell_generation.go).
 	opRegisterSnapshotNode opCode = 29 // record which node holds a snapshot's image (name → node, cluster-wide)
 	opForgetSnapshotNode   opCode = 30 // drop a snapshot's name → node entry (on delete / node death)
 )
@@ -326,6 +332,8 @@ type command struct {
 	// Brake carries opSetBrake and BrakeRelease opReleaseBrake (brake.go).
 	Brake        *BrakeChange  `json:"brake,omitempty"`
 	BrakeRelease *BrakeRelease `json:"brake_release,omitempty"`
+	// CreateControl carries opSetCreateControl (fsm_create_control.go).
+	CreateControl *CreateControlChange `json:"create_control,omitempty"`
 	// OperatorVersion carries opSetOperatorVersion (operator_skew.go).
 	OperatorVersion *OperatorVersionRecord `json:"operator_version,omitempty"`
 	// SubCARenewal carries opSubCARenewal (fsm_subca_renewal.go).
@@ -787,6 +795,13 @@ type placementFSM struct {
 	// byte cap, worked out again on a restore.
 	actionLog      ActionLogOutbox
 	actionLogBytes int
+	// createControl is the pause and the cut-off grant
+	// (fsm_create_control.go, snapshotted).
+	createControl CreateControl
+	// createsPausedNow mirrors createControl.Paused for the leader's early
+	// refusals, which run on every create: a read with no lock, so it never
+	// waits behind an apply. Set wherever createControl is.
+	createsPausedNow atomic.Bool
 	// operatorVersion is the release the customer's operator last
 	// reported (operator_skew.go, snapshotted); nil when none did.
 	operatorVersion *OperatorVersionRecord
@@ -1293,6 +1308,9 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		// incarnation here. Without this the placement came back (C2).
 		if !exists && cmd.RefuseDeletedLifecycle && f.deletedLifecycleRetainedLocked(cmd.SandboxID, cmd.IncarnationID) {
 			return fmt.Errorf("%w: %s incarnation %q", ErrPlacementDeleted, cmd.SandboxID, strings.TrimSpace(cmd.IncarnationID))
+		}
+		if err := f.checkUnreservedPromotePausedLocked(cmd, exists); err != nil {
+			return err
 		}
 		if exists && existing.OwnerNodeID == cmd.OwnerNodeID && cmd.Spec == nil && !cmd.hasSecretUpdate() && !existing.IsReserved() {
 			return nil
@@ -2266,6 +2284,8 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		return f.applyReleaseBrakeLocked(cmd, log.Index)
 	case opActionLog:
 		return f.applyActionLogLocked(cmd, log.Index)
+	case opSetCreateControl:
+		return f.applySetCreateControlLocked(cmd, log.Index)
 	case opSetOperatorVersion:
 		result, err := f.applySetOperatorVersionLocked(cmd)
 		if err != nil {
@@ -2732,6 +2752,15 @@ func (f *placementFSM) checkReservationLocked(cmd command, existing Placement, e
 		// Expired: the write path releases the old row's indexes and
 		// overwrites it. The old row's own name maps to this same sandbox
 		// id, so it never blocks the check below.
+	}
+	// An admin's pause (fsm_create_control.go) refuses a new create here,
+	// after the branches above: a keyed retry of a create that landed
+	// still gets its conflict and replays the sandbox, and a retry of a
+	// reservation made before the pause still refreshes its TTL, so a
+	// create already on its way finishes. In this list, so a batch fails
+	// before its first write.
+	if err := f.checkCreatesPausedLocked(); err != nil {
+		return err
 	}
 	return f.validateNameUniqueLocked(cmd.SandboxID, specName(cmd.Spec))
 }
@@ -4505,6 +4534,10 @@ type fsmSnapshotPayload struct {
 	// snapshot decodes it as nil, a brake that never held. Nothing writes
 	// it until every server applies the brake ops (brakeFSMOpsVersion).
 	Brake *BrakeRecord
+	// CreateControl is the pause and the cut-off grant
+	// (fsm_create_control.go). Optional, like Brake: nil is one never
+	// written, and nothing writes it before createControlFSMOpsVersion.
+	CreateControl *CreateControl
 	// OperatorVersion is the release the customer's operator last
 	// reported (operator_skew.go). Optional: an older snapshot decodes it
 	// as nil, none reported. Nothing writes it until every server applies
@@ -4625,6 +4658,7 @@ func (f *placementFSM) Snapshot() (raft.FSMSnapshot, error) {
 		activeVersion:      activeVersion,
 		rollout:            rollout,
 		brake:              brake,
+		createControl:      f.createControl.clone(),
 		operatorVersion:    cloneOperatorVersion(f.operatorVersion),
 		subCARenewal:       cloneSubCARenewal(f.subCARenewal),
 		cellGen:            cellGen,
@@ -4751,6 +4785,7 @@ func (f *placementFSM) restoreSnapshot(raw []byte) error {
 	f.restoreDeniedNodesLocked(payload.DeniedNodes, payload.Version, len(payload.RevokedKeys) > 0)
 	f.restoreRolloutLocked(payload.ActiveVersion, payload.Rollout)
 	f.restoreBrakeLocked(payload.Brake)
+	f.restoreCreateControlLocked(payload.CreateControl)
 	f.restoreOperatorVersionLocked(payload.OperatorVersion)
 	f.restoreSubCARenewalLocked(payload.SubCARenewal)
 	f.restoreCellGenerationLocked(payload.CellGeneration)
@@ -4931,6 +4966,7 @@ type fsmSnapshot struct {
 	activeVersion      *ActiveVersion
 	rollout            *RolloutRecord
 	brake              BrakeRecord
+	createControl      CreateControl
 	operatorVersion    *OperatorVersionRecord
 	subCARenewal       *subcawire.Renewal
 	cellGen            *CellGenerationState
@@ -4990,6 +5026,7 @@ func (s *fsmSnapshot) Persist(sink raft.SnapshotSink) (err error) {
 		ActiveVersion:      s.activeVersion,
 		Rollout:            s.rollout,
 		Brake:              s.brakePayload(),
+		CreateControl:      s.createControlPayload(),
 		OperatorVersion:    s.operatorVersion,
 		SubCARenewal:       s.subCARenewal,
 		CellGeneration:     s.cellGen,

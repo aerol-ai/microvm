@@ -2,6 +2,10 @@ package cluster
 
 import (
 	"fmt"
+	"log/slog"
+	"maps"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -22,12 +26,66 @@ import (
 // receives the full log and FSM (the thing the budget exists to bound) but
 // does not change quorum, so unreachable test endpoints cannot depose the
 // leader mid-test.
+//
+// Its log, Raft's included, goes to a buffer that the test prints only if
+// it fails: the other test clusters log nothing, and #2096 failed once in
+// CI with no way to tell why the node was not the leader.
 func newReplicaBudgetCluster(t *testing.T, nodeID string) (*Cluster, func()) {
 	t.Helper()
-	c, cleanup := newTestClusterWithCfg(t, nodeID, true, nil, maxAutoVoters(1))
+	logs := &logTail{max: 400}
+	cfg := testClusterConfig(t, nodeID, true, nil, fmt.Sprintf("http://127.0.0.1:%d", pickFreeTCPPort(t)), t.TempDir())
+	maxAutoVoters(1)(&cfg)
+	c, cleanup := newTestClusterWithLogger(t, cfg, slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("the last %d log lines of cluster %q, Raft's included:\n%s", logs.len(), nodeID, logs.String())
+		}
+	})
 	waitForLeader(t, c, 10*time.Second)
 	waitForSelfLeader(t, c, 10*time.Second)
 	return c, cleanup
+}
+
+// logTail is an io.Writer that keeps the last max lines written to it.
+type logTail struct {
+	mu    sync.Mutex
+	max   int
+	lines []string
+}
+
+func (l *logTail) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, strings.Split(strings.TrimRight(string(p), "\n"), "\n")...)
+	if over := len(l.lines) - l.max; over > 0 {
+		l.lines = append([]string(nil), l.lines[over:]...)
+	}
+	return len(p), nil
+}
+
+func (l *logTail) len() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.lines)
+}
+
+func (l *logTail) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Join(l.lines, "\n")
+}
+
+// logRaftState logs c's Raft stats while c still runs, for a failure that
+// must say why c is not the leader or did not admit: its state, term, last
+// contact, log and commit indexes, and latest configuration (entries not yet
+// committed included). Stats reads only stored values, never Raft's main
+// loop, so it cannot hang on a stuck node.
+func logRaftState(t *testing.T, c *Cluster) {
+	t.Helper()
+	stats := c.raft.raft.Stats()
+	for _, k := range slices.Sorted(maps.Keys(stats)) {
+		t.Logf("raft %s: %s", k, stats[k])
+	}
 }
 
 // waitForSelfLeader waits until c itself is the Raft leader. waitForLeader
@@ -39,6 +97,7 @@ func waitForSelfLeader(t *testing.T, c *Cluster, max time.Duration) {
 	deadline := time.Now().Add(max)
 	for c.raft.raft.State() != raft.Leader {
 		if time.Now().After(deadline) {
+			logRaftState(t, c)
 			t.Fatalf("cluster %q is not the Raft leader after %s (state %v)", c.SelfNodeID(), max, c.raft.raft.State())
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -73,6 +132,7 @@ func joinAsLeader(t *testing.T, c *Cluster, nodeID string) {
 			}
 		}
 		if time.Now().After(deadline) {
+			logRaftState(t, c)
 			t.Fatalf("cluster %q kept losing the Raft lead while it admitted %q", c.SelfNodeID(), nodeID)
 		}
 	}
@@ -452,6 +512,7 @@ func TestMemberJoinSettledMatchesLockedDecision(t *testing.T) {
 	}
 	joinAsLeader(t, c, "srv-peer")
 	if !c.memberJoinSettled("srv-peer", srvPeer) {
+		logRaftState(t, c)
 		t.Fatal("a member configured exactly as the policy wants is still re-offered on every 5s sweep")
 	}
 	if c.memberJoinSettled("srv-peer", movedPeer) {

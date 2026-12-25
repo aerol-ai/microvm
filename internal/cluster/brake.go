@@ -753,7 +753,7 @@ func (c *Cluster) writeBrake(ctx context.Context, v BrakeView, rec BrakeRecord, 
 	switch replicated := c.brakeReplicated(); {
 	case replicated && held != rec.Held:
 		change := BrakeChange{Held: held, Reason: reason, At: at, Dead: v.Dead, Workers: v.Workers}
-		if _, err := c.applyBrakeOp(ctx, command{Op: opSetBrake, Brake: &change}); err != nil {
+		if _, err := c.applyLeaderOnlyOp(ctx, command{Op: opSetBrake, Brake: &change}); err != nil {
 			c.logger.Warn("cluster: could not write the brake change; it holds in memory and retries next tick",
 				"held", held, "err", err)
 			return
@@ -782,7 +782,7 @@ func (c *Cluster) endSpentReleases(ctx context.Context, spent map[string]time.Ti
 		return
 	}
 	change := BrakeChange{At: now.UTC(), Heard: spent}
-	if _, err := c.applyBrakeOp(ctx, command{Op: opSetBrake, Brake: &change}); err != nil {
+	if _, err := c.applyLeaderOnlyOp(ctx, command{Op: opSetBrake, Brake: &change}); err != nil {
 		c.logger.Warn("cluster: could not end the releases of nodes heard again; they are held again and the write retries next tick",
 			"nodes", len(spent), "err", err)
 	}
@@ -853,10 +853,11 @@ func (c *Cluster) brakeReplicated() bool {
 	return c.raftServersSupport(brakeFSMOpsVersion, "the mass-death brake") == nil
 }
 
-// applyBrakeOp proposes a brake op on this server, never forwarded: only
-// the leader's brake code writes the brake. A leader that lost the lead
+// applyLeaderOnlyOp proposes an op on this server, never forwarded: only
+// the leader's own code writes the brake and the create control
+// (fsm_create_control.go), after its checks. A leader that lost the lead
 // gets ErrNotLeader, so the caller can retry on the new one.
-func (c *Cluster) applyBrakeOp(ctx context.Context, cmd command) (any, error) {
+func (c *Cluster) applyLeaderOnlyOp(ctx context.Context, cmd command) (any, error) {
 	if !c.IsLeader() {
 		return nil, ErrNotLeader
 	}
@@ -867,7 +868,8 @@ func (c *Cluster) applyBrakeOp(ctx context.Context, cmd command) (any, error) {
 	// The leader's admission, as on the other ways in: it bounds a release's
 	// stamp, drops it if the gate closed since actionLogStamp, and sets its
 	// time. The brake's stamp always names its action and actor, so this
-	// never refuses a brake op.
+	// never refuses a brake op; a command with no stamp passes at its first
+	// check.
 	if payload, _, err = c.admitActionLog(payload, cmd, true); err != nil {
 		return nil, err
 	}
@@ -912,7 +914,7 @@ func (c *Cluster) ReleaseBrake(ctx context.Context, by BrakeActor, reason string
 		Until: now.Add(c.brake.releaseSpan()), Nodes: nodes}
 	stamp := c.actionLogStamp(ActionLogEvent{Action: ActionLogBrakeRelease, Actor: label, ActorKind: by.Kind,
 		Target: "cluster", Reason: reason, Nodes: nodes}, now)
-	res, err := c.applyBrakeOp(ctx, command{Op: opReleaseBrake, BrakeRelease: &rel, ActionLogStamp: stamp})
+	res, err := c.applyLeaderOnlyOp(ctx, command{Op: opReleaseBrake, BrakeRelease: &rel, ActionLogStamp: stamp})
 	if err != nil {
 		return BrakeStatus{}, err
 	}

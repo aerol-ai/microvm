@@ -859,7 +859,7 @@ func TestActionLogBoundIsStable(t *testing.T) {
 // TestActionLogLeaderBoundsTheEntry: the leader bounds an event before it
 // proposes, on every way in, so the Raft entry every server stores is no
 // bigger than what the apply keeps: an append, a stamped command, and the
-// brake's release, which reaches Raft through applyBrakeOp.
+// brake's release, which reaches Raft through applyLeaderOnlyOp.
 func TestActionLogLeaderBoundsTheEntry(t *testing.T) {
 	b := newBrakeCell(t, 0, true, nil)
 	c, ctx := b.c, context.Background()

@@ -1146,6 +1146,18 @@ func (c *Cluster) admitReservationCommand(cmd command) error {
 	if len(reservations) == 0 {
 		return nil
 	}
+	// An admin's pause, before the entry is proposed: a paused cell under
+	// create load writes no log entry per refused create. Only a sandbox
+	// with no row at all: one with a row gets the apply's verdict, so a
+	// keyed retry of a create that landed still replays it
+	// (checkReservationLocked).
+	if c.fsm.createsPaused() {
+		for _, r := range reservations {
+			if _, ok := c.fsm.get(r.SandboxID); !ok {
+				return ErrCreatesPaused
+			}
+		}
+	}
 	// A router with a stale view may still pick a node deleted since; the
 	// leader refuses it here, so the create retries elsewhere.
 	if denied := c.fsm.deniedNodeSet(); len(denied) > 0 {

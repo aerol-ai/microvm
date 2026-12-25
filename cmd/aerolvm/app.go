@@ -117,6 +117,7 @@ func (a *app) verbGroups() []verbGroup {
 			{"uncordon", "Let new sandboxes land on a node again", uncordonHelp, runUncordon},
 			{"drain", "Cordon a node and wait until it runs no sandboxes", drainHelp, runDrain},
 			{"brake", "Show or release the brake that holds moves when many nodes die at once", brakeHelp, runBrake},
+			{"create-control", "Show, pause or resume new creates on the whole cluster", createControlHelp, runCreateControl},
 			{"delete", "Delete sandboxes, snapshots, tokens or nodes", deleteHelp, runDelete},
 			{"cluster-info", "Show the leader, members and cluster version", clusterInfoHelp, runClusterInfo},
 			{"upgrade", "Plan, run and follow an upgrade of every node", upgradeHelp, runUpgrade},

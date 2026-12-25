@@ -72,7 +72,7 @@ const (
 
 	// actionLogFSMOpsVersion is the build that applies opActionLog and the
 	// stamp on any command.
-	actionLogFSMOpsVersion = 39
+	actionLogFSMOpsVersion = 40
 
 	// actionLogMaxEvents and actionLogMaxBytes cap the outbox (plan
 	// section 10 row 10: 10,000 events, about 3 MiB at the event sizes the
@@ -285,7 +285,8 @@ type actionLogUnchanged interface {
 }
 
 // The answers that can say "nothing changed". A rollout's refused, noop
-// or existing verdict has Changed false. brakeReleaseApplyResult's is in
+// or existing verdict has Changed false. A create-control change that read an
+// old version (Conflict) has Changed false too. brakeReleaseApplyResult's is in
 // brake.go.
 func (r reassignApplyResult) unchangedForActionLog() bool        { return !r.Changed }
 func (r cellGenerationApplyResult) unchangedForActionLog() bool  { return !r.Changed }
@@ -302,6 +303,7 @@ func (r subCARenewalApplyResult) unchangedForActionLog() bool    { return !r.Cha
 func (r teamQuotaApplyResult) unchangedForActionLog() bool       { return !r.Changed }
 func (r warmPoolApplyResult) unchangedForActionLog() bool        { return !r.Changed }
 func (r operatorVersionApplyResult) unchangedForActionLog() bool { return !r.Changed }
+func (r createControlApplyResult) unchangedForActionLog() bool   { return !r.Changed }
 func (r apiTokenApplyResult) unchangedForActionLog() bool        { return r.Retry }
 func (r joinTokenApplyResult) unchangedForActionLog() bool       { return r.Retry }
 func (r rekeyApplyResult) unchangedForActionLog() bool           { return r.Retry }
@@ -473,7 +475,23 @@ func (f *placementFSM) recordStampedActionLocked(cmd command, index uint64, res 
 	}
 	ev := *cmd.ActionLogStamp
 	ev.Phase = ActionLogPhaseInApply
+	if r, ok := res.(actionLogReasoner); ok {
+		ev.Reason = r.actionLogReason()
+	}
 	f.appendActionLogLocked(ev, index)
+}
+
+// actionLogReasoner is an apply result that words its own change, from the
+// state before and after the apply: its stamp's event takes that as its
+// reason. Like actionLogUnchanged, it reads only the result, so every
+// server and every replay writes the same words; the event is bounded as
+// it is pushed.
+type actionLogReasoner interface {
+	actionLogReason() string
+}
+
+func (r createControlApplyResult) actionLogReason() string {
+	return describeCreateControlChange(r.Previous, r.Control)
 }
 
 // appendActionLogLocked writes ev as the next event, the started event
@@ -689,8 +707,9 @@ func (c *Cluster) AppendActionLog(ctx context.Context, ev ActionLogEvent) error 
 
 // admitActionLog is the leader's check of a proposal's action-log parts,
 // on every way in (applyCommand on the leader, ApplyEncoded from a peer,
-// and applyBrakeOp, the brake's own), after the role check, which already
-// refused opActionLog from a node that is not a server (peerMayPropose).
+// and applyLeaderOnlyOp, the brake's and the create control's), after the
+// role check, which already refused opActionLog from a node that is not a
+// server (peerMayPropose).
 // It drops the stamp from such a node's proposals, and from every
 // proposal while this leader writes no events; refuses opActionLog then;
 // refuses a stamp that names no action or actor; and bounds the events it

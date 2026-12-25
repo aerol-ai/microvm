@@ -585,6 +585,11 @@ func Classify(err error) Classification {
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: cluster.CapacityRetryAfterSeconds, Message: truncate(err.Error()), LogLevel: slog.LevelInfo, Log: true}
 	case errors.Is(err, cluster.ErrCreateBackpressure):
 		return Classification{Status: http.StatusTooManyRequests, RetryAfter: cluster.CreateBackpressureRetryAfterSeconds, Message: err.Error()}
+	// An admin paused new creates (internal/cluster/fsm_create_control.go).
+	// The sentinel's fixed words only: the pause's reason is for the
+	// cell's admins, and the caller may be any tenant.
+	case errors.Is(err, cluster.ErrCreatesPaused):
+		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: cluster.CreatesPausedRetryAfterSeconds, Message: cluster.ErrCreatesPaused.Error()}
 	case errors.Is(err, cluster.ErrInvalidTopology):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: cluster.InvalidTopologyRetryAfterSeconds, Message: err.Error()}
 	case errors.Is(err, cluster.ErrNoPlacementTarget):
