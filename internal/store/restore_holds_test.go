@@ -171,6 +171,38 @@ func TestDeleteLifetimeClosesARestoreHold(t *testing.T) {
 	}
 }
 
+// A restore hold alone (no cut-off journal row) stops the secrets steps,
+// which run before the row delete, and they leave the hold open for it.
+func TestClusterSecretDeletesRefuseARestoreHeldID(t *testing.T) {
+	ctx := context.Background()
+	st := restoreHoldStore(t)
+	if _, err := st.ConfirmCellGenerationReset(ctx, "gen-b", "7", time.Now(), CellGenerationReset{Hold: true}); err != nil {
+		t.Fatal(err)
+	}
+	steps := map[string]func(context.Context) error{
+		"DeleteClusterSecretRowsForIncarnation": func(ctx context.Context) error {
+			return st.DeleteClusterSecretRowsForIncarnation(ctx, "sb-live", "inc-sb-live")
+		},
+		"DeleteClusterSecretsOriginatorWithOutbox": func(ctx context.Context) error {
+			_, err := st.DeleteClusterSecretsOriginatorWithOutbox(ctx, "sb-live", "inc-sb-live", nil)
+			return err
+		},
+	}
+	for name, step := range steps {
+		t.Run(name, func(t *testing.T) {
+			if err := step(ctx); !errors.Is(err, ErrCellHeld) {
+				t.Fatalf("without the token: %v, want ErrCellHeld", err)
+			}
+			if err := step(WithCellLocalDecision(ctx, "timer")); err != nil {
+				t.Fatalf("with the token: %v", err)
+			}
+			if h, _, _ := st.RestoreHoldFor(ctx, "sb-live"); h.State != RestoreHoldOpen || !st.CellHeld("sb-live") {
+				t.Fatalf("a secrets step closed the hold (%+v); only the row delete may", h)
+			}
+		})
+	}
+}
+
 // The holds and the id are one transaction: a holds write that fails
 // leaves the old id, so the node sees the mismatch and confirms again.
 func TestRestoreHoldsAndIDCommitTogether(t *testing.T) {
