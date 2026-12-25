@@ -580,6 +580,10 @@ func (a *Agent) startCellGenerationProbe() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cellGenStop = cancel
+	// Read once, here: the goroutine outlives the stop (the stop cancels,
+	// it does not wait), so it must not read the package value a test
+	// puts back when it ends (review P2-1 on #2094).
+	backoff := cellGenerationStartBackoff
 	go func() {
 		defer cancel()
 		for round := 0; a.cellGen.current().ID == ""; round++ {
@@ -592,7 +596,7 @@ func (a *Agent) startCellGenerationProbe() {
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(cellGenerationStartWait(round, rand.Int64N)):
+			case <-time.After(cellGenerationStartWait(backoff, round, rand.Int64N)):
 			}
 		}
 	}()
@@ -602,10 +606,10 @@ func (a *Agent) startCellGenerationProbe() {
 // the backoff's first value doubling to its cap, spread over 80 to 120 %.
 // The spread keeps 2,000 nodes that started together from asking in step.
 // jitter(n) returns a value in [0, n).
-func cellGenerationStartWait(round int, jitter func(int64) int64) time.Duration {
-	base := cellGenerationStartBackoff[1]
+func cellGenerationStartWait(backoff [2]time.Duration, round int, jitter func(int64) int64) time.Duration {
+	base := backoff[1]
 	if round < 30 { // the cap is reached long before; this keeps the shift in range
-		base = min(cellGenerationStartBackoff[0]<<round, base)
+		base = min(backoff[0]<<round, base)
 	}
 	spread := int64(base) * 2 / 5
 	if spread <= 0 {

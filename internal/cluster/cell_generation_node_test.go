@@ -957,22 +957,22 @@ func TestCellGenerationStartWait(t *testing.T) {
 	want := []time.Duration{250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second,
 		4 * time.Second, 8 * time.Second, 16 * time.Second, 30 * time.Second, 30 * time.Second}
 	for round, w := range want {
-		if got := cellGenerationStartWait(round, mid); got != w {
+		if got := cellGenerationStartWait(cellGenerationStartBackoff, round, mid); got != w {
 			t.Fatalf("round %d: %v, want %v", round, got, w)
 		}
-		if got := cellGenerationStartWait(round, low); got != w*4/5 {
+		if got := cellGenerationStartWait(cellGenerationStartBackoff, round, low); got != w*4/5 {
 			t.Fatalf("round %d low: %v, want %v", round, got, w*4/5)
 		}
-		if got := cellGenerationStartWait(round, high); got != w*6/5 {
+		if got := cellGenerationStartWait(cellGenerationStartBackoff, round, high); got != w*6/5 {
 			t.Fatalf("round %d high: %v, want %v", round, got, w*6/5)
 		}
 	}
-	if got := cellGenerationStartWait(1000, mid); got != 30*time.Second {
+	if got := cellGenerationStartWait(cellGenerationStartBackoff, 1000, mid); got != 30*time.Second {
 		t.Fatalf("round 1000: %v, want the cap", got)
 	}
 	// The real jitter stays in the band.
 	for range 200 {
-		if got := cellGenerationStartWait(7, rand.Int64N); got < 24*time.Second || got > 36*time.Second {
+		if got := cellGenerationStartWait(cellGenerationStartBackoff, 7, rand.Int64N); got < 24*time.Second || got > 36*time.Second {
 			t.Fatalf("jittered wait %v outside 24-36 s", got)
 		}
 	}
@@ -1324,10 +1324,7 @@ func TestCellGenerationNodeEdges(t *testing.T) {
 	}
 
 	// A backoff too small to spread waits exactly its base.
-	old := cellGenerationStartBackoff
-	cellGenerationStartBackoff = [2]time.Duration{time.Nanosecond, time.Nanosecond}
-	t.Cleanup(func() { cellGenerationStartBackoff = old })
-	if got := cellGenerationStartWait(0, func(int64) int64 { t.Fatal("jitter asked for no spread"); return 0 }); got != time.Nanosecond {
+	if got := cellGenerationStartWait([2]time.Duration{time.Nanosecond, time.Nanosecond}, 0, func(int64) int64 { t.Fatal("jitter asked for no spread"); return 0 }); got != time.Nanosecond {
 		t.Fatalf("wait %v, want 1ns", got)
 	}
 }
