@@ -87,10 +87,14 @@ func (k *kernelRules) Delete(table, chain string, spec ...string) error {
 	return errors.New("no such rule")
 }
 
-// flushConntrack logs the flush into the same list as the deletes.
+// flushConntrack logs the flush into the same list as the deletes. With
+// failOn "Flush" it fails and logs nothing.
 func (k *kernelRules) flushConntrack(hp int) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if err := k.fail("Flush"); err != nil {
+		return err
+	}
 	*k.log = append(*k.log, fmt.Sprintf("flush %d", hp))
 	return nil
 }
@@ -290,6 +294,66 @@ func TestHostPortForwardingOffRemovesAnEarlierBootsRules(t *testing.T) {
 	cfg := config.Config{DBPath: filepath.Join(t.TempDir(), "state.db"), IngressProxyRouting: true, HostPortForwardingOff: true}
 	if fwd := hostPortForwarderFor(context.Background(), cfg, nil, slog.New(&levelRecorder{})); fwd != nil || *built != 0 {
 		t.Fatalf("no marker: forwarder %T, iptables built %d times", fwd, *built)
+	}
+}
+
+// A conntrack flush that fails is not lost (#2116). The rules are gone by
+// then, so the next attempt finds nothing to remove. The marker stays, and
+// the next boot flushes the same host ports before routing engages (or
+// before the rollback clears the marker).
+func TestHostPortForwardingOffRetriesAFailedFlush(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		routing    bool
+		secondBoot string // the second boot's order
+		marker     bool   // after the second boot
+	}{
+		{"routing on", true, "flush 22000,flush 22001,start,commit", true},
+		{"routing off", false, "rollback,flush 22000,flush 22001", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var log []string
+			kernel := newKernelRules(t, &log, 22000, 22001)
+			cfg := config.Config{
+				DBPath: filepath.Join(t.TempDir(), "state.db"), NodeRole: "ingress",
+				IngressProxyRouting: tc.routing, HostPortForwardingOff: true,
+			}
+			marker := ingressRoutingMarkerPath(cfg)
+			if err := os.WriteFile(marker, []byte("true\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			boot := func() string {
+				log = log[:0]
+				flagOffNode(t, true, kernel, nil)
+				logger := slog.New(&levelRecorder{})
+				svc := &orderService{log: &log}
+				b := startIngressRouting(context.Background(), cfg, svc, hostPortForwarderFor(context.Background(), cfg, nil, logger), logger)
+				if b.engaged() {
+					b.commit(context.Background(), svc, true)
+				}
+				return strings.Join(log, ",")
+			}
+
+			kernel.failOn = "Flush"
+			first := boot()
+			if kernel.ours() != 0 {
+				t.Fatalf("first boot (%s): %d rules of ours left, want them removed", first, kernel.ours())
+			}
+			if strings.Contains(first, "start") || !readBypassMarker(marker) {
+				t.Fatalf("first boot (%s): marker %v; want routing not engaged and the marker kept while a flush is owed", first, readBypassMarker(marker))
+			}
+
+			kernel.failOn = ""
+			if got := boot(); got != tc.secondBoot {
+				t.Errorf("second boot: order %s, want %s", got, tc.secondBoot)
+			}
+			if got := readBypassMarker(marker); got != tc.marker {
+				t.Errorf("second boot: marker %v, want %v", got, tc.marker)
+			}
+			if got := boot(); strings.Contains(got, "flush") {
+				t.Errorf("third boot: order %s, want nothing owed", got)
+			}
+		})
 	}
 }
 
