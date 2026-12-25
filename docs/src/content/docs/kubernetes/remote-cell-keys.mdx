@@ -21,7 +21,7 @@ Only the gateways serve the public keys now. So `cloudIdentity.issuerURL` must b
 
 - **The sandbox token keys.** The key that signs now, a new key that waits its turn, and old keys that stay until every token they signed has expired. At most four.
 - **The cloud identity keys,** when `cloudIdentity.issuerURL` is set. Your cloud trusts them through the public key list (the JWKS) that the gateways serve.
-- **The approval key and the revoked list.** The gateways sign each API token they make with the approval key, and a node takes an API token only with that signature. The list names the API tokens you revoked, so the orchestrator cannot bring one back.
+- **The approval key and the revoked list,** for API tokens. Signing API tokens in a remote cell is still being built.
 - **A generation number.** Every write raises it. The orchestrator keeps the newest generation your gateways sent. Workers remember the highest generation they have seen and never take a lower one.
 
 The keys are sealed with your data ring. To open them, a reader needs the data ring, and so your key store too. The seal also names the Secret's namespace and name, so a copy under another name or in another namespace does not open.
@@ -57,7 +57,6 @@ A backup opens only while your data ring still holds the key that sealed it. Aft
 After the restore:
 
 - Sandbox tokens signed with the keys it kept still work.
-- API tokens keep working: a restore keeps the approval key.
 - Sandbox tokens signed with keys made after the backup stop working. They get `401` with the reason `invalid_signature`. Clients must ask for new ones (see [Make new tokens after a reset](#make-new-tokens-after-a-reset)).
 - The backup's active cloud identity key signs until a new key has been in the JWKS for the lead time (`SB_IDENTITY_KEY_LEAD`, 15 minutes by default). Then the new key takes over on its own. Your cloud refuses identity tokens signed with keys made after the backup.
 

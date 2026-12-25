@@ -1126,12 +1126,11 @@ signed before stops working, and so does every API token: the old approval
 key signed its record, so nodes refuse it (`SandboxdTokenRecordRefused`
 with `unknown_key`). After `rolled-back`, sandbox tokens signed with the
 keys the Secret still holds keep working, and only sandbox tokens signed
-with keys made after it stop; API tokens keep working, since a restore
-keeps the approval key. Clients must ask for new ones. Only the gateways write
-that Secret, so find who changed it: the API server's audit log names the
-user, if audit logging is on (on EKS you turn it on yourself). A backup put
-back on purpose is the common cause; any change you cannot explain is a
-security incident.
+with keys made after it stop. Clients must ask for new ones. Only the
+gateways write that Secret, so find who changed it: the API server's audit
+log names the user, if audit logging is on (on EKS you turn it on
+yourself). A backup put back on purpose is the common cause; any change
+you cannot explain is a security incident.
 
 A `rolled-back` reset with no change to the Secret in the audit log has
 three causes: the audit log was off, the cluster's etcd was restored (that
@@ -1156,8 +1155,8 @@ token with a refused key, so tokens keep working.
    list to what the node reads. Tell Aerol support at once. If the gateways
    also log `the cell did not take the signed key entries` with the error
    `a newer generation of gateway key entries is in place`, the cell's copy
-   is at a generation above theirs, and nothing in the cell can lower it:
-   see "If the generation jumps too high" in
+   of the key entries is at a generation above theirs, and nothing in the
+   cell can lower it: see "If the generation jumps too high" in
    `docs/src/content/docs/kubernetes/remote-cell-keys.mdx`.
 
 `revoked_overflow` means the node's list of revoked API tokens was full
