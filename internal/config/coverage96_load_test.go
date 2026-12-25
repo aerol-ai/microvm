@@ -37,6 +37,8 @@ func TestCov96LoadRejectsRemainingBounds(t *testing.T) {
 		{name: "overflow", env: map[string]string{"SB_AUDIT_OVERFLOW_POLICY": "drop"}, want: "SB_AUDIT_OVERFLOW_POLICY"},
 		{name: "deleted grace", env: map[string]string{"SB_AUDIT_DELETED_GRACE": "-1s"}, want: "SB_AUDIT_DELETED_GRACE"},
 		{name: "deleted index", env: map[string]string{"SB_AUDIT_DELETED_INDEX_MAX": "-1"}, want: "SB_AUDIT_DELETED_INDEX_MAX"},
+		{name: "await max below 0", env: map[string]string{"SB_AUDIT_DELETED_AWAIT_MAX": "-1"}, want: "SB_AUDIT_DELETED_AWAIT_MAX"},
+		{name: "await max past its bound", env: map[string]string{"SB_AUDIT_DELETED_AWAIT_MAX": "1000001"}, want: "SB_AUDIT_DELETED_AWAIT_MAX"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

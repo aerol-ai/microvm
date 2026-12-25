@@ -40,7 +40,9 @@ import (
 //	                            minus nodes the cell has deleted
 //	a node's Reconcile pass ─► DeleteProofsAwaiting (its own) ─► no copy of that lifetime here
 //	    └─► opConfirmDestroyed ─► the node leaves AwaitNodes
-//	opDenyNode(n) ─► n leaves every record's AwaitNodes
+//	opDenyNode(n) ─► n leaves its first denyReleaseBatch records' AwaitNodes
+//	    └─► the leader's tick: opConfirmDestroyed for n, ForDenied, a page a write
+//	        (the apply takes it only while n is denied)
 //
 // A record with AwaitNodes sits outside the grace and the cap: the prune
 // and the eviction never see it, and a lookup finds it past its expiry.
@@ -81,10 +83,12 @@ const (
 // nodes left without `aerolvm delete node`.
 var deleteProofAwaitCap atomic.Int64
 
-// defaultAwaitMax is the cap of an entry that carries none.
-const defaultAwaitMax = config.DefaultAuditDeletedAwaitMax
+// defaultAwaitMax is the cap of an entry that carries none. It is part of
+// the apply, so it is frozen: every build applies such an entry the same.
+// Do not follow config.DefaultAuditDeletedAwaitMax if that ever moves.
+const defaultAwaitMax = 100_000
 
-func init() { deleteProofAwaitCap.Store(defaultAwaitMax) }
+func init() { deleteProofAwaitCap.Store(config.DefaultAuditDeletedAwaitMax) }
 
 // awaitMaxOf is the cap an entry applies: the one the leader stamped, or
 // the default for an entry that set the flag with none.
@@ -419,12 +423,14 @@ func (c *Cluster) awaitStamp(del bool) (bool, int64) {
 }
 
 // awaitMax is this server's SB_AUDIT_DELETED_AWAIT_MAX; 0 is the default,
-// as SB_AUDIT_DELETED_INDEX_MAX's 0 is.
+// as SB_AUDIT_DELETED_INDEX_MAX's 0 is. The leader stamps it, so it is
+// bounded here too, not only by the config check: no entry carries more
+// than config.MaxAuditDeletedAwaitMax.
 func (c *Cluster) awaitMax() int64 {
 	if c.cfg.AuditDeletedAwaitMax > 0 {
-		return int64(c.cfg.AuditDeletedAwaitMax)
+		return int64(min(c.cfg.AuditDeletedAwaitMax, config.MaxAuditDeletedAwaitMax))
 	}
-	return defaultAwaitMax
+	return config.DefaultAuditDeletedAwaitMax
 }
 
 // admitDestroyedConfirm refuses the confirm on the leader until the cell's

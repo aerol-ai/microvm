@@ -61,10 +61,15 @@ const DefaultRootdSocket = "/run/aerolvm-rootd/sock/root.sock"
 
 // DefaultAuditDeletedAwaitMax is SB_AUDIT_DELETED_AWAIT_MAX's default: the
 // most delete records a remote cell keeps for nodes that have not
-// confirmed their destroy. Sized so the worst case stays under about
-// 128 MiB of memory on each server (measured in temp-benchmark/
-// delete-proof-mem; the PR that added it has the numbers).
-const DefaultAuditDeletedAwaitMax = 1_000_000
+// confirmed their destroy. Sized so the worst case, the records plus the
+// copy a snapshot takes of them, stays under about 128 MiB of memory on
+// each server (measured in temp-benchmark/delete-proof-mem; the PR that
+// added it has the numbers).
+const DefaultAuditDeletedAwaitMax = 100_000
+
+// MaxAuditDeletedAwaitMax bounds SB_AUDIT_DELETED_AWAIT_MAX: ten times the
+// default, over 1 GiB of memory on each server at the cap.
+const MaxAuditDeletedAwaitMax = 1_000_000
 
 // Build-context unpackers (internal/runtime/containerd, plans/
 // security-gaps-m1-m4.md §3.4 Q3) each run as their own uid and gid, the
@@ -4044,8 +4049,8 @@ func load(keyTool bool) (Config, error) {
 	if cfg.AuditDeletedIndexMax < 0 {
 		return Config{}, errors.New("SB_AUDIT_DELETED_INDEX_MAX must be >= 0")
 	}
-	if cfg.AuditDeletedAwaitMax < 0 {
-		return Config{}, errors.New("SB_AUDIT_DELETED_AWAIT_MAX must be >= 0")
+	if cfg.AuditDeletedAwaitMax < 0 || cfg.AuditDeletedAwaitMax > MaxAuditDeletedAwaitMax {
+		return Config{}, fmt.Errorf("SB_AUDIT_DELETED_AWAIT_MAX must be between 0 and %d", MaxAuditDeletedAwaitMax)
 	}
 	if raw := strings.TrimSpace(os.Getenv("SB_TOKEN_MAX_TTL")); raw != "" {
 		// Parsed strictly (and with days, "90d"): a cap that silently fell

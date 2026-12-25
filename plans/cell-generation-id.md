@@ -1791,10 +1791,14 @@ acts. Built in `internal/cluster/delete_proof_await.go` (the cell) and
   of. The pass never destroys anything: the replay does that, on the
   record. When the last node leaves, the record is ordinary again with
   its first expiry.
-- **A node that never comes back.** `aerolvm delete node` denies it, and
-  `opDenyNode` takes it off every record in the same write.
-- **Safety cap.** 1,000,000 waiting records (estimated, from the plan).
-  Past it a delete keeps an ordinary record, and
+- **A node that never comes back.** `aerolvm delete node` denies it.
+  `opDenyNode` takes it off its first 1,000 records; the leader releases
+  the rest in its name (op 76 marked for a denied node, which the apply
+  takes only while the node is denied), a page per write, at most 200
+  pages per maintenance tick. A deny that records wait for is not pruned.
+- **Safety cap.** `SB_AUDIT_DELETED_AWAIT_MAX`, 100,000 by default, at most
+  1,000,000; measured at about 0.9 KiB of memory each, plus the copy a
+  snapshot takes. Past it a delete keeps an ordinary record, and
   `SandboxdDeleteProofsAtCap` fires. A warning fires at half.
 - **Gates.** `fsmOpsVersion` 50. The leader sets the flag and takes the
   confirm only at that active version; Apply ignores both below it.

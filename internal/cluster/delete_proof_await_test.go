@@ -497,11 +497,15 @@ func TestDeleteProofSafetyCap(t *testing.T) {
 	if (*placementFSM)(nil).deleteProofsAwaitingCount() != 0 {
 		t.Fatal("a nil FSM counts records")
 	}
-	// An entry flagged with no cap (none is written so) takes the default.
+	// An entry flagged with no cap (none is written so) takes the frozen
+	// default, whatever the setting's default is in this build.
 	if awaitMaxOf(command{AuditAwaitMax: 7}) != 7 || awaitMaxOf(command{}) != defaultAwaitMax {
 		t.Fatal("the cap of an entry")
 	}
-	for set, want := range map[int]int64{0: defaultAwaitMax, 5: 5} {
+	// The leader's stamp: its setting, the setting's default for 0, and
+	// never past the bound, whatever the config check let through.
+	for set, want := range map[int]int64{0: config.DefaultAuditDeletedAwaitMax, 5: 5,
+		config.MaxAuditDeletedAwaitMax + 1: config.MaxAuditDeletedAwaitMax} {
 		if got := (&Cluster{cfg: config.Config{AuditDeletedAwaitMax: set}}).awaitMax(); got != want {
 			t.Errorf("SB_AUDIT_DELETED_AWAIT_MAX=%d: cap %d, want %d", set, got, want)
 		}

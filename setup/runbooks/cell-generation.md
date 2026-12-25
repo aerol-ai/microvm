@@ -401,8 +401,10 @@ has no copy of. So while the nodes are up, the count
 (`aerolvm_cluster_delete_proofs_awaiting`) stays near 0. It grows when a
 node is away and does not come back.
 
-The cell keeps at most 1,000,000 such records
-(`aerolvm_cluster_delete_proofs_awaiting_cap`). Past that, a new delete
+The cell keeps at most `SB_AUDIT_DELETED_AWAIT_MAX` such records (100,000
+by default, at most 1,000,000; `aerolvm_cluster_delete_proofs_awaiting_cap`).
+Each one costs a server about 1 KiB of memory, and a snapshot copies them
+while it runs, so raise it only on servers with memory to spare. Past that, a new delete
 keeps an ordinary record, which the grace and the index cap remove. A node
 that is away then can put that sandbox back when it returns. The warning
 fires at half the cap, the critical alert at the cap.
@@ -420,8 +422,9 @@ fires at half the cap, the critical alert at the cap.
    ```
 
    The cell then denies the node, so the node can never come back with a
-   copy. Its records stop waiting for it right away, in the same Raft
-   write.
+   copy. Its first 1,000 records stop waiting for it in the same Raft
+   write. The leader releases the rest at its next maintenance pass (at
+   most 10 minutes later), up to 100,000 a pass.
 
 3. A node that is only down for a while needs nothing: when it comes back,
    it destroys its deleted sandboxes and confirms. Check that the count
@@ -434,7 +437,7 @@ failing: see the next section.
 
 A node has failed to read or confirm its delete records for over an hour.
 Nothing is lost. The records keep waiting, and the node still destroys the
-sandboxes they name. But they keep counting toward the cap of 1,000,000.
+sandboxes they name. But they keep counting toward the cap (`SB_AUDIT_DELETED_AWAIT_MAX`).
 
 1. Read the node's log for
    `cluster: could not tell the cell which deleted sandboxes this node no longer holds`.
