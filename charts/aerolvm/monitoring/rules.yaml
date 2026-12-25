@@ -744,6 +744,20 @@ groups:
           description: "{{ $labels.instance }} refused API token creates: the gateways' lists of revoked tokens and of live tokens they made are full. Callers get 503 token_create_limit. Revokes still work, and creates start again as listed tokens expire."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-token-create-limit"
 
+      - alert: SandboxdGatewayRevokedListFull
+        expr: |
+          sum by (instance) (increase(aerolvm_gateway_token_revokes_refused_total{key="list_full"}[15m])) > 0
+          or
+          count by (instance) (aerolvm_gateway_token_revokes_refused_total{key="list_full"} unless aerolvm_gateway_token_revokes_refused_total{key="list_full"} offset 15m)
+        for: 0m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a gateway could not list a revoked API token: the revoked list is full"
+          description: "{{ $labels.instance }} revoked API tokens it could not list: the gateways' revoked list is full. The tokens' records were removed from the cell, but they are not listed. Callers got 503 revoked_list_full. Rotate the approval key, as after a Secret restore."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-revoked-list-full"
+
   # The mass-death brake and the gateways' liveness reports
   # (internal/cluster/brake.go, liveness.go): copies of the
   # sandboxd.cluster-brake group in setup/prometheus/sandboxd-alerts.yml,

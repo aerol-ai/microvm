@@ -1038,6 +1038,28 @@ groups:
           description: "{{ $labels.instance }} refused API token creates: the gateways' lists of revoked tokens and of live tokens they made are full. Callers get 503 token_create_limit. Revokes still work, and creates start again as listed tokens expire."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-token-create-limit"
 
+      # A revoke at a gateway found the gateways' revoked list full. The
+      # token's record was removed from the cell, but the token is not
+      # listed, so a node that reads the record again from a cell that
+      # serves it again would take it. Only tokens a Secret restore left
+      # out of the gateways' count fill the list past the create bound,
+      # so a run of restores with no approval-key rotation is behind it.
+      # Paged at once. A series is born at 1, where increase() sees no
+      # rise, so the second clause fires on a new series.
+      - alert: SandboxdGatewayRevokedListFull
+        expr: |
+          sum by (instance) (increase(aerolvm_gateway_token_revokes_refused_total{key="list_full"}[15m])) > 0
+          or
+          count by (instance) (aerolvm_gateway_token_revokes_refused_total{key="list_full"} unless aerolvm_gateway_token_revokes_refused_total{key="list_full"} offset 15m)
+        for: 0m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a gateway could not list a revoked API token: the revoked list is full"
+          description: "{{ $labels.instance }} revoked API tokens it could not list: the gateways' revoked list is full. The tokens' records were removed from the cell, but they are not listed. Callers got 503 revoked_list_full. Rotate the approval key, as after a Secret restore."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-revoked-list-full"
+
   - name: sandboxd.cluster-topology
     interval: 30s
     rules:

@@ -1141,7 +1141,7 @@ token with a refused key, so tokens keep working.
    list to what the node reads. Tell Aerol support at once.
 
 `revoked_overflow` means the node's list of revoked API tokens was full
-(40,000), so it dropped the revocations that expire soonest, and those
+(46,000), so it dropped the revocations that expire soonest, and those
 tokens work on that node again. Only many Secret wipes or restores within
 the tokens' lifetimes fill it. Find out why the Secret was wiped or
 restored ([Gateway signer reset](#gateway-signer-reset)). Then rotate the
@@ -1214,6 +1214,12 @@ the two lists hold 20,000 tokens together. That keeps room to revoke every
 live token, so a "revoke all" after a leak always works. Nothing is lost:
 tokens already made keep working, and revokes still work.
 
+One exception: after the signer Secret is restored from a backup, the
+tokens made after the backup still work, but neither list holds them. A
+revoke of one still lists it, past 20,000 if it must, up to 23,000
+([Gateway revoked list full](#gateway-revoked-list-full)). Rotate the
+approval key after every restore.
+
 A token leaves its list 10 minutes after it expires, so creates start
 again by themselves. That can take days: a token made at a gateway lives
 up to a year.
@@ -1225,6 +1231,26 @@ up to a year.
    to reuse a token rather than make one per job.
 3. A revoke frees no room: it moves a token from the live list to the
    revoked list, where it stays until it expires.
+
+### Gateway revoked list full
+
+`SandboxdGatewayRevokedListFull`: a gateway of a remote cell revoked API
+tokens it could not add to the gateways' revoked list, because the list
+was full. Callers got 503 `revoked_list_full`. The gateway still removed
+each token's record from the cell, so the tokens stop working. But they
+are not on the list that every gateway and worker checks, so a cell that
+served those records again would not be caught.
+
+Creates stop at 20,000 listed tokens, so the list fills past that only
+with tokens the gateways did not count: tokens made after the backup that
+a restored Secret came from. The list takes 3,000 of those. So this alert
+means the Secret was restored, more than once or long after its backup,
+and the approval key was not rotated.
+
+1. Find out why the Secret was restored
+   ([Gateway signer reset](#gateway-signer-reset)).
+2. Rotate the approval key at once, as after a Secret restore: that ends
+   every token the old key signed, so callers make new tokens.
 
 ### Rotate the key-store key
 

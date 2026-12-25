@@ -1,10 +1,10 @@
 # promtool unit tests for SandboxdGatewaySignerReset,
 # SandboxdGatewayKeysRefused (sandboxd-alerts.yml, BYOC Phase 4b),
-# SandboxdTokenRecordRefused and SandboxdGatewayTokenCreateLimit (Phase
-# 4i): the first reset or refusal on a node fires within 15 minutes,
-# though its series is born at 1 where increase() sees no rise; a later
-# one fires through increase(); a flat counter does not. alerts_test.go
-# runs them when promtool is on PATH.
+# SandboxdTokenRecordRefused, SandboxdGatewayTokenCreateLimit and
+# SandboxdGatewayRevokedListFull (Phase 4i): the first reset or refusal
+# on a node fires within 15 minutes, though its series is born at 1 where
+# increase() sees no rise; a later one fires through increase(); a flat
+# counter does not. alerts_test.go runs them when promtool is on PATH.
 rule_files:
   - ../sandboxd-alerts.yml
 
@@ -269,3 +269,52 @@ tests:
               summary: "a gateway refuses API token creates: the token lists are full"
               description: "gw4:8080 refused API token creates: the gateways' lists of revoked tokens and of live tokens they made are full. Callers get 503 token_create_limit. Revokes still work, and creates start again as listed tokens expire."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-token-create-limit"
+
+  # The first revoke past the full list on a gateway fires, and clears
+  # once its series is 15 minutes old; another refusal key does not.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_gateway_token_revokes_refused_total{instance="gw6:8080",job="sandboxd",key="list_full"}'
+        values: '_x9 1x30'
+      - series: 'aerolvm_gateway_token_revokes_refused_total{instance="gw7:8080",job="sandboxd",key="cell_only"}'
+        values: '_x9 1x20 7x30'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SandboxdGatewayRevokedListFull
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SandboxdGatewayRevokedListFull
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "gw6:8080"
+            exp_annotations:
+              summary: "a gateway could not list a revoked API token: the revoked list is full"
+              description: "gw6:8080 revoked API tokens it could not list: the gateways' revoked list is full. The tokens' records were removed from the cell, but they are not listed. Callers got 503 revoked_list_full. Rotate the approval key, as after a Secret restore."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-revoked-list-full"
+      - eval_time: 33m
+        alertname: SandboxdGatewayRevokedListFull
+        exp_alerts: []
+
+  # A later one fires through increase(); the flat counter before it
+  # does not.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_gateway_token_revokes_refused_total{instance="gw8:8080",job="sandboxd",key="list_full"}'
+        values: '1x30 2x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: SandboxdGatewayRevokedListFull
+        exp_alerts: []
+      - eval_time: 33m
+        alertname: SandboxdGatewayRevokedListFull
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "gw8:8080"
+            exp_annotations:
+              summary: "a gateway could not list a revoked API token: the revoked list is full"
+              description: "gw8:8080 revoked API tokens it could not list: the gateways' revoked list is full. The tokens' records were removed from the cell, but they are not listed. Callers got 503 revoked_list_full. Rotate the approval key, as after a Secret restore."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-revoked-list-full"

@@ -1476,6 +1476,21 @@ keeps that name and its runbook:
 gateway pods, and ask the customer how many tokens their jobs make and
 revoke.
 
+## SandboxdGatewayRevokedListFull
+
+**What it means.** A gateway pod of a remote cell revoked API tokens it
+could not list: the gateways' revoked list is full. The tokens' records
+were removed from the cell, so they stop working, but they are not on the
+list that every gateway and worker checks. Callers got 503
+`revoked_list_full`. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook:
+[Gateway revoked list full](secrets-and-audit.md#gateway-revoked-list-full).
+
+**Check.** Read `aerolvm_gateway_token_revokes_refused_total{key="list_full"}`
+on the gateway pods, and the `kubectl` audit log for changes to the
+gateways' signer Secret.
+
 ## SandboxdClusterBrakeHeld
 
 **What it means.** The leader is holding the failover of nodes it may not
