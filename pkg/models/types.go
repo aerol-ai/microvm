@@ -2015,7 +2015,8 @@ const ErrorCodeRevokeAtGateway = "revoke_at_gateway"
 // token's record was removed from the cell, but the gateways could not
 // list it. Only tokens that a Secret restore left out of the gateways'
 // count fill the list. The operator gets an alert
-// (SandboxdGatewayRevokedListFull) and rotates the approval key.
+// (SandboxdGatewayRevokedListFull) and finds why the gateways' signer
+// Secret was restored.
 const ErrorCodeRevokedListFull = "revoked_list_full"
 
 // Key-store error codes, each returned with 503 when the key store that wraps

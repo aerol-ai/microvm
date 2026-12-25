@@ -291,7 +291,7 @@ tests:
               instance: "gw6:8080"
             exp_annotations:
               summary: "a gateway could not list a revoked API token: the revoked list is full"
-              description: "gw6:8080 revoked API tokens it could not list: the gateways' revoked list is full. The tokens' records were removed from the cell, but they are not listed. Callers got 503 revoked_list_full. Rotate the approval key, as after a Secret restore."
+              description: "gw6:8080 revoked API tokens it could not list: the gateways' revoked list is full. The tokens' records were removed from the cell, but they are not listed. Callers got 503 revoked_list_full. Find out why the gateways' signer Secret was restored."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-revoked-list-full"
       - eval_time: 33m
         alertname: SandboxdGatewayRevokedListFull
@@ -316,5 +316,5 @@ tests:
               instance: "gw8:8080"
             exp_annotations:
               summary: "a gateway could not list a revoked API token: the revoked list is full"
-              description: "gw8:8080 revoked API tokens it could not list: the gateways' revoked list is full. The tokens' records were removed from the cell, but they are not listed. Callers got 503 revoked_list_full. Rotate the approval key, as after a Secret restore."
+              description: "gw8:8080 revoked API tokens it could not list: the gateways' revoked list is full. The tokens' records were removed from the cell, but they are not listed. Callers got 503 revoked_list_full. Find out why the gateways' signer Secret was restored."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-revoked-list-full"

@@ -1141,12 +1141,17 @@ token with a refused key, so tokens keep working.
    list to what the node reads. Tell Aerol support at once.
 
 `revoked_overflow` means the node's list of revoked API tokens was full
-(46,000), so it dropped the revocations that expire soonest, and those
-tokens work on that node again. Only many Secret wipes or restores within
-the tokens' lifetimes fill it. Find out why the Secret was wiped or
-restored ([Gateway signer reset](#gateway-signer-reset)). Then rotate the
-approval key at once, as after a Secret restore: that ends every token the
-old key signed, the dropped ones too.
+(46,000), so it dropped the revocations that expire soonest. Only many
+Secret wipes or restores within the tokens' lifetimes fill it. A revoke
+also removed each of those tokens' records from the cell, so the node
+takes them again only if the cell serves those records again.
+
+1. Find out why the Secret was wiped or restored
+   ([Gateway signer reset](#gateway-signer-reset)).
+2. Ask Aerol whether the cell's token list was put back from a backup in
+   that time: that is the only way a removed record comes back.
+3. If it was, ask the customer to make new API tokens and revoke all the
+   older ones. Each revoke removes the token's record again.
 
 ### Token record refused
 
@@ -1215,10 +1220,8 @@ live token, so a "revoke all" after a leak always works. Nothing is lost:
 tokens already made keep working, and revokes still work.
 
 One exception: after the signer Secret is restored from a backup, the
-tokens made after the backup still work, but neither list holds them. A
-revoke of one still lists it, past 20,000 if it must, up to 23,000
-([Gateway revoked list full](#gateway-revoked-list-full)). Rotate the
-approval key after every restore.
+tokens made after the backup still work, but neither list holds them
+([API tokens after a Secret restore](#api-tokens-after-a-secret-restore)).
 
 A token leaves its list 10 minutes after it expires, so creates start
 again by themselves. That can take days: a token made at a gateway lives
@@ -1244,13 +1247,44 @@ served those records again would not be caught.
 Creates stop at 20,000 listed tokens, so the list fills past that only
 with tokens the gateways did not count: tokens made after the backup that
 a restored Secret came from. The list takes 3,000 of those. So this alert
-means the Secret was restored, more than once or long after its backup,
-and the approval key was not rotated.
+means the Secret was restored, more than once or long after its backup.
 
 1. Find out why the Secret was restored
    ([Gateway signer reset](#gateway-signer-reset)).
-2. Rotate the approval key at once, as after a Secret restore: that ends
-   every token the old key signed, so callers make new tokens.
+2. Ask the customer to make new API tokens and revoke the ones made before
+   the restore. A revoke removes the token's record from the cell even
+   while the list is full, and a revoke of a token the gateways made fits
+   in the list: it only moves the token from one list to the other.
+3. Ask Aerol to confirm the cell's token list was not put back from a
+   backup: that is the only way a removed record comes back.
+
+### API tokens after a Secret restore
+
+A restore of the gateways' signer Secret from a backup keeps the approval
+key, so every API token keeps working: the ones made before the backup and
+the ones made after it. The gateways' two token lists go back to the
+backup's:
+
+- **Tokens revoked after the backup** leave the revoked list. They stay
+  refused: each revoke removed the token's record from the cell, and every
+  gateway and worker that was running keeps the revocations it read until
+  the tokens expire. A node that starts or restarts after the restore does
+  not know them, so it relies on the cell alone: it takes such a token
+  only if the cell's token list was also put back from a backup.
+- **Tokens made after the backup** leave the made list, so the gateways do
+  not count them, and the cell may hold that many live tokens past the
+  create limit. They keep working. A revoke of one still lists it, at the
+  expiry of its record, past 20,000 if it must, up to 23,000
+  ([Gateway revoked list full](#gateway-revoked-list-full)).
+
+After a restore:
+
+1. Find out why the Secret was restored
+   ([Gateway signer reset](#gateway-signer-reset)).
+2. Ask Aerol whether the cell's token list was put back from a backup at
+   the same time. If it was, ask the customer to make new API tokens and
+   revoke all the older ones: each revoke removes the token's record
+   again.
 
 ### Rotate the key-store key
 

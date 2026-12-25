@@ -41,7 +41,7 @@ var (
 	ErrTokenIDTaken = errors.New("gateway signer: the API token id is already listed")
 	// ErrListFull: a revoke that would take the two lists past MaxListed.
 	// Only tokens the made list lost add to them (RevokeToken), so only a
-	// run of Secret restores with no approval-key rotation gets here.
+	// run of Secret restores gets here.
 	ErrListFull = errors.New("gateway signer: the revoked list is full")
 )
 

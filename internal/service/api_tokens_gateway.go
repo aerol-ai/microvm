@@ -88,7 +88,7 @@ var (
 	// list is full (503 revoked_list_full): the record was removed, but
 	// not listed. Only tokens a Secret restore left out of the made list
 	// fill it.
-	ErrAPITokenRevokedListFull = errors.New("the token's record was removed from the cell, but the gateways' revoked list is full, so it is not listed: rotate the approval key, as after a Secret restore")
+	ErrAPITokenRevokedListFull = errors.New("the token's record was removed from the cell, but the gateways' revoked list is full, so it is not listed: tell the operator, who finds why the gateways' signer Secret was restored")
 	// ErrAPITokenRevokeUnavailable is a revoke at a gateway that cannot
 	// write its signer Secret now (503): nothing was revoked.
 	ErrAPITokenRevokeUnavailable = errors.New("this gateway cannot revoke API tokens now: it cannot use its signer Secret; nothing was revoked: retry, or use another gateway")
@@ -258,7 +258,7 @@ func (s *Service) revokeAPITokenAtGateway(ctx context.Context, id string) error 
 		// its word, so send the delete, and say the list is full.
 		gatewayTokenRevokesRefused.Add("list_full", 1)
 		if s.logger != nil {
-			s.logger.Error("gateway API token revoke: the revoked list is full; the token is removed from the cell but not listed: rotate the approval key", "token_id", id, "err", err)
+			s.logger.Error("gateway API token revoke: the revoked list is full; the token is removed from the cell but not listed: find why the signer Secret was restored", "token_id", id, "err", err)
 		}
 	case err != nil:
 		gatewayTokenRevokesRefused.Add("signer", 1)
