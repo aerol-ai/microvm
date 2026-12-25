@@ -88,6 +88,7 @@ func (f *placementFSM) applyDeleteWarmPoolLocked(cmd command) error {
 	}
 	if _, ok := f.warmPools[in.Image]; !ok {
 		// Idempotent, and not a change: a worker's cursor stays current.
+		f.applyUnchanged = true
 		return nil
 	}
 	delete(f.warmPools, in.Image)

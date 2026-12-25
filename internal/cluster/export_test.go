@@ -8,6 +8,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
+	"github.com/hashicorp/raft"
 )
 
 // WallRefusalsForTest is wallRefusals, and WallRefusalsOfForTest is
@@ -180,4 +181,19 @@ func SubCARenewalForTest(t *testing.T, c *Cluster) (csr, current, signed string)
 	p := newSubCAPKI(t)
 	c.subCATrustHook = p.trust(map[string]bool{CACertHash(p.sub): true})
 	return p.csr(t, p.subKey), subCAPEM(p.sub, p.root), p.renew(t, nil)
+}
+
+// OpAtForTest is the op code of the Raft log entry at index, for a test's
+// failure message: which op wrote an event.
+func OpAtForTest(t *testing.T, c *Cluster, index uint64) int {
+	t.Helper()
+	var entry raft.Log
+	if err := c.raft.logStore.GetLog(index, &entry); err != nil {
+		t.Fatalf("log %d: %v", index, err)
+	}
+	cmd, err := decodeCommand(entry.Data)
+	if err != nil {
+		t.Fatalf("log %d: %v", index, err)
+	}
+	return int(cmd.Op)
 }

@@ -274,6 +274,8 @@ type actionLogClearResult struct {
 // actionLogUnchanged is an apply result that may report a change to
 // nothing: a retry, a second admin a moment later, or a refusal the apply
 // answers in its result rather than as an error. Its stamp writes no event.
+// An op that answers only nil or an error says the same with the FSM's
+// applyUnchanged mark instead (a delete of an entry that is not there).
 //
 // The replay rule: whether an op's answer writes its stamp's event is part
 // of the FSM, like the op itself. Each method reads only its apply result,
@@ -282,8 +284,9 @@ type actionLogClearResult struct {
 // actionLogFSMOpsVersion, the version from which a stamp can ride any op:
 // every server past that gate decides every op the same way. Changing an
 // op's answer later (a new method, a new meaning of Changed, a nil answer
-// that becomes a result) needs a new FSM gate, or two builds past this
-// one would write different outboxes and their chains would split.
+// that becomes a result, or a new applyUnchanged mark) needs a new FSM
+// gate, or two builds past this one would write different outboxes and
+// their chains would split.
 // TestActionLogNoChangeRuleCoversEveryOp lists every op's answers and
 // fails on an op or a result type it does not know.
 type actionLogUnchanged interface {
@@ -481,6 +484,9 @@ func (f *placementFSM) recordStampedActionLocked(cmd command, index uint64, res 
 		return
 	}
 	if u, ok := res.(actionLogUnchanged); ok && u.unchangedForActionLog() {
+		return
+	}
+	if f.applyUnchanged {
 		return
 	}
 	ev := *cmd.ActionLogStamp

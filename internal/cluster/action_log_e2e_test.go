@@ -35,6 +35,9 @@ type actionLogE2ECase struct {
 	path    func(prev map[string]any) string
 	body    func(prev map[string]any) string
 	bearer  *string
+	// repeatIsNew: the same call again makes a new thing (another
+	// token), so it writes a second in-apply event.
+	repeatIsNew bool
 }
 
 // actionLogNotOnAServer are InApply rows a remote cell's server refuses,
@@ -169,9 +172,11 @@ func TestActionLogEveryInApplyRouteLogsInItsApply(t *testing.T) {
 		{pattern: "DELETE /v1/tokens/{id}", path: idOf("/v1/tokens/")},
 		{pattern: "PUT /v1/identity/roles/{tag}", path: fixed("/v1/identity/roles/dev?team=payments"), body: fixed(`{"min_role":"runner"}`)},
 		{pattern: "DELETE /v1/identity/roles/{tag}", path: fixed("/v1/identity/roles/dev?team=payments")},
-		{pattern: "POST /v1/cluster/join-tokens", path: fixed("/v1/cluster/join-tokens"), body: fixed(`{"role":"worker","ttl":"1h"}`)},
+		// Each call makes another token.
+		{pattern: "POST /v1/cluster/join-tokens", path: fixed("/v1/cluster/join-tokens"), body: fixed(`{"role":"worker","ttl":"1h"}`), repeatIsNew: true},
 		{pattern: "DELETE /v1/cluster/join-tokens/{id}", path: idOf("/v1/cluster/join-tokens/")},
-		{pattern: "POST /v1/cluster/nodes/{id}/storage-retired", path: fixed("/v1/cluster/nodes/w-gone/storage-retired"), body: fixed(`{"reason":"disk gone"}`)},
+		// A re-attest moves the node's fence forward: a change.
+		{pattern: "POST /v1/cluster/nodes/{id}/storage-retired", path: fixed("/v1/cluster/nodes/w-gone/storage-retired"), body: fixed(`{"reason":"disk gone"}`), repeatIsNew: true},
 		{pattern: "DELETE /v1/cluster/nodes/{id}/storage-retired", path: fixed("/v1/cluster/nodes/w-gone/storage-retired")},
 		{pattern: "POST /v1/cluster/brake/release", setup: func(t *testing.T) { mintPerson(t); cluster.HoldBrakeForTest(t, orch, "w-1") },
 			path: fixed("/v1/cluster/brake/release"), body: fixed(`{"reason":"zone lost"}`), bearer: &person},
@@ -238,12 +243,12 @@ func TestActionLogEveryInApplyRouteLogsInItsApply(t *testing.T) {
 			c.setup(t)
 		}
 		method, _, _ := strings.Cut(c.pattern, " ")
-		body := ""
+		path, body := c.path(prev), ""
 		if c.body != nil {
 			body = c.body(prev)
 		}
 		before := orch.ActionLogSince(0, 0).Last
-		code, out, raw := call(method, c.path(prev), body, c.bearer)
+		code, out, raw := call(method, path, body, c.bearer)
 		if code/100 != 2 {
 			t.Errorf("%s: answered %d: %s", c.pattern, code, raw)
 			continue
@@ -265,6 +270,25 @@ func TestActionLogEveryInApplyRouteLogsInItsApply(t *testing.T) {
 		}
 		if want := []string{cluster.ActionLogPhaseInApply, cluster.ActionLogPhaseOutcome}; !slices.Equal(phases, want) {
 			t.Errorf("%s: events %v, want %v", c.pattern, phases, want)
+		}
+
+		// The same call again, as a retry sends it. Unless it makes a new
+		// thing, it changes nothing, so it writes its outcome and no
+		// in-apply event: the log holds what changed (#2098 R3-2).
+		before = orch.ActionLogSince(0, 0).Last
+		code, _, raw = call(method, path, body, c.bearer)
+		var inApply []int
+		for _, e := range orch.ActionLogSince(before, 0).Events {
+			if e.Phase == cluster.ActionLogPhaseInApply {
+				inApply = append(inApply, cluster.OpAtForTest(t, orch, e.RaftIndex))
+			}
+		}
+		want := 0
+		if c.repeatIsNew {
+			want = 1
+		}
+		if len(inApply) != want {
+			t.Errorf("%s: a repeat (answered %d: %.120s) wrote %d in-apply events (ops %v), want %d", c.pattern, code, raw, len(inApply), inApply, want)
 		}
 	}
 }
