@@ -1568,6 +1568,33 @@ cell brake" decision.
   sends reassign-stuck. A test pins it.
 - The admin starts it again or deletes it (`aerolvm unplaced keep|delete`).
 
+*Implementation note (PR C2).*
+
+- The predicate is `restoredFrozen` in `restored_frozen.go`. The Apply
+  check is the command field `CheckRestoredFrozen`, behind gate 45 (a
+  placeholder set at the PR's merge turn; no new op). The leader sets it
+  in `stampProposal`, on its own proposals and forwarded ones, so a
+  worker's proposal is covered too.
+- **The owned-recovery answer leaves frozen rows out** instead of
+  carrying `restored_frozen: true`: an older worker ignores a field it
+  does not know and would start the row. The report (C3) lists those
+  rows as `not_held` from the FSM.
+- **The worker sends its cell id** with the owned-recovery read. A
+  server whose FSM is on another id answers not authoritative, so a
+  server still behind the restore never hands out a row it froze.
+- **Decommission** lists frozen rows ("not moved: …") and returns at
+  once, as above. Its `Done` stays false while one is left, because
+  `Done` means "nothing is placed on the node, delete it".
+- **Counted, not gauged here.** `aerolvm_cluster_restored_frozen_skips_total{key=owner_gone|frozen}`
+  and one log line a minute per path. The gauge of frozen rows comes
+  with C3's report, which already scans every row.
+- **Mixed versions.** Until every server has the gate the leader marks
+  nothing. Its own checks still leave frozen rows, but an unmarked
+  `opOrphanOwner` orphans a frozen recreate-policy row as before, which
+  ends its freeze. That closes when the rollout finalizes.
+- **A user move through a follower or a worker** answers 409 too: both
+  forward clients restore `ErrRestoredRowFrozen`.
+
 ### 11.7 Tests (PR C)
 
 - A cell restored from a backup an hour old, with sandboxes made after
