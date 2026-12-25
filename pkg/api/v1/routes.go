@@ -376,6 +376,10 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}/storage-retired", op(h.viaServers(nil, http.HandlerFunc(h.clusterRetireNodeStorage))))
 	mux.Handle("DELETE "+PathPrefix+"/cluster/nodes/{id}/storage-retired", op(h.viaServers(nil, http.HandlerFunc(h.clusterRevokeNodeStorageRetirement))))
 	mux.Handle("GET "+PathPrefix+"/cluster/storage-retirements", op(http.HandlerFunc(h.clusterListNodeStorageRetirements)))
+	// A remote cell's approval key (gateway_approval_key.go): only the
+	// node's own operator, on a signer gateway, which keeps the key.
+	mux.Handle("GET "+PathPrefix+"/cluster/gateway-signer/approval-key", op(http.HandlerFunc(h.gatewayApprovalKey)))
+	mux.Handle("POST "+PathPrefix+"/cluster/gateway-signer/approval-key/rotate", op(http.HandlerFunc(h.rotateGatewayApprovalKey)))
 	// Single-node upgrade (plans/kubectl-style-cluster-ops.md §6.1): upload
 	// release files, start `sandboxd upgrade node`, read its progress. 409
 	// cluster_mode on a cluster; the rollout routes own upgrades there.

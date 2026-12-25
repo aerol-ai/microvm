@@ -496,6 +496,12 @@ var apiRows = map[string]Row{
 	"DELETE /v1/warm-pools/{image...}":                admin,
 	"POST /v1/admin/reconcile":                        admin,
 
+	// The approval key's rotation ends every API token a remote cell's
+	// gateways made: the gateway's own operator only, never a ticket
+	// (internal/service gateway_approval_key.go).
+	"GET /v1/cluster/gateway-signer/approval-key":         call,
+	"POST /v1/cluster/gateway-signer/approval-key/rotate": admin,
+
 	// Cell-to-node commands (5.3): the only routes an orchestrator node
 	// may call on a remote-mode node. Each handler also checks that the
 	// caller is a server (and, for move, the leader).
