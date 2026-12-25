@@ -19,8 +19,9 @@
 #   up         builds the images (scripts/k8s-dev.sh with AEROL_K8S_BUILD_ONLY),
 #              makes both kind clusters and cert-manager in each, installs A,
 #              the forwarders, an enrollment token on A (role enrollment) as
-#              B's enrollment credential, then B, and waits until both cells
-#              are Ready
+#              B's enrollment credential, B's own identity provider (Dex,
+#              in cell B) and B's identity file naming it, then B, and
+#              waits until both cells are Ready
 #   check      only443, members, create-exec, tokens, failover, drain, previews
 #              and abandoned
 #   only443    a pod in B reaches A through the forwarders on 443, and none
@@ -66,11 +67,13 @@
 #              of one push per worker per 5 s, refused none and nothing
 #              failed over
 #
-# Needs Docker, kind, kubectl, curl, python3 and Helm 3.8 or later (HELM).
-# It touches only what it makes: the kind clusters aerolvm-byoc-a and
-# aerolvm-byoc-b, the byoc-edge-* containers and <state-dir>, which holds
-# each cluster's own kubeconfig (never ~/.kube/config). About 4 CPUs and
-# 8 GiB of Docker's memory. The images come from ECR Public, not Docker Hub.
+# Needs Docker, kind, kubectl, curl, python3, htpasswd and Helm 3.8 or
+# later (HELM). It touches only what it makes: the kind clusters
+# aerolvm-byoc-a and aerolvm-byoc-b, the byoc-edge-* containers and
+# <state-dir>, which holds each cluster's own kubeconfig (never
+# ~/.kube/config). About 4 CPUs and 8 GiB of Docker's memory. The images
+# come from ECR Public, not Docker Hub, but for Dex's: it is on Docker Hub
+# and ghcr.io only, so the lab pulls it from Docker Hub by digest.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -99,6 +102,14 @@ port_a="${BYOC_LAB_PORT_A:-31521}"
 port_b="${BYOC_LAB_PORT_B:-31522}"
 port_edge="${BYOC_LAB_PORT_EDGE:-31523}"
 port_vars="${BYOC_LAB_PORT_VARS:-31524}"
+port_dex="${BYOC_LAB_PORT_DEX:-31525}"
+# B's own identity provider (dex_up), in a namespace of its own on B. Its
+# issuer URL is https, as the identity file requires, but nothing fetches
+# it: no node ever reaches Dex (see identity_file).
+dex_image=docker.io/dexidp/dex:v2.46.0
+dex_digest=sha256:933fcd3f523338c847b88ef84a7145fb2fcb7b9917f08418612afeaaa2001777
+DEXNS=byoc-lab-dex
+dex_issuer=https://dex.byoc.test/dex
 # B's edge domain: a name nothing resolves, reached through a port-forward.
 domain=byoc.test
 b_pods=10.245.0.0/16
@@ -140,12 +151,13 @@ stop_forwards() {
 }
 trap stop_forwards EXIT
 
-# forward <a|b> <svc> <remote port> <local port>: a port-forward from this
-# machine, waited for until /ready answers. Only the lab's own client uses
+# forward <a|b> <svc> <remote port> <local port> [<namespace>]: a
+# port-forward from this machine to a Service in $NS (or <namespace>),
+# waited for until the port answers HTTP. Only the lab's own client uses
 # it: B's pods never reach A this way.
 forward() {
   local k="k$1" i
-  "$k" -n "$NS" port-forward "svc/$2" "$4:$3" >"$sd/pf-$1-$2.log" 2>&1 &
+  "$k" -n "${5:-$NS}" port-forward "svc/$2" "$4:$3" >"$sd/pf-$1-$2.log" 2>&1 &
   echo $! >>"$sd/pf.pids"
   for i in $(seq 1 30); do
     curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$4/ready" && return 0
@@ -156,22 +168,35 @@ forward() {
 
 # auth <a|b>: the header file for a call to cell A or to B, made once.
 # A's servers take the cell's admin token. B's gateways and workers take it
-# only from a tool on the node, never from the network (the route wall), so
-# the lab calls B as the operator does: with an admin API token made on A,
-# which B's token mirror copies through the link within a sync or two.
+# only from a tool on the node, never from the network (the route wall),
+# and a remote cell's servers make no client token (create_at_gateway). So
+# the lab calls B as the customer does: B's admin signs in with B's own
+# identity provider (dex_login) and makes the first API token at a B
+# gateway, which signs it with the cell's signer Secret.
 # printf is a builtin, so no token is on a command line.
 auth() {
-  local f="$sd/auth-$1" out tok i code
+  local f="$sd/auth-$1" out tok i code=""
   [[ -s "$f" ]] && return 0
   if [[ "$1" == a ]]; then
     (umask 077; printf 'Authorization: Bearer %s\n' "$(ka -n "$NS" get secret aerolvm-admin -o jsonpath='{.data.token}' | base64 -d)" >"$f")
     return 0
   fi
-  out="$(api a POST /tokens '{"name":"byoc-lab-client","role":"admin","team":"*","expires_in":"720h"}')"
-  tok="$(j "d['token']" <<<"$out" 2>/dev/null)" || { echo "lab.sh: no client token from cell A: $(cut -c1-200 <<<"$out")" >&2; return 1; }
-  (umask 077; printf 'Authorization: Bearer %s\n' "$tok" >"$f.new")
+  dex_login || return 1
   curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$port_b/ready" || forward b aerolvm-gateways 21212 "$port_b" || return 1
-  # B's mirror syncs every 5 s: wait until a gateway takes the new token.
+  # A gateway answers 503 until it can use its signer Secret: try again
+  # until a 201.
+  for i in $(seq 1 30); do
+    out="$(curl -s -w '\n%{http_code}' --max-time 30 -H "@$sd/auth-dex" -H 'Content-Type: application/json' \
+      -X POST "http://127.0.0.1:$port_b/v1/tokens" -d '{"name":"byoc-lab-client","role":"admin","team":"*","expires_in":"720h"}' || true)"
+    code="${out##*$'\n'}" out="${out%$'\n'*}"
+    [[ "$code" == 201 ]] && break
+    sleep 2
+  done
+  rm -f "$sd/auth-dex"
+  tok="$(j "d['token']" <<<"$out" 2>/dev/null)" || { echo "lab.sh: no client token from a B gateway ($code): $(cut -c1-200 <<<"$out")" >&2; return 1; }
+  (umask 077; printf 'Authorization: Bearer %s\n' "$tok" >"$f.new")
+  # The gateways share the signer Secret, so each takes the token at once;
+  # wait anyway, in case a gateway is still reading it.
   for i in $(seq 1 30); do
     code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H "@$f.new" "http://127.0.0.1:$port_b/v1/cluster/members" || true)"
     [[ "$code" == 200 ]] && break
@@ -408,11 +433,148 @@ enroll() {
   rm -f "$sd/enrollment-token"
 }
 
+# dex_up: B's own identity provider, as a customer runs one: Dex in its own
+# namespace on B, with one user (admin@byoc.test, in the group
+# byoc-lab-admins) and one client, byoc-lab, that may use the password
+# grant. The password and the client's secret are random, made once per
+# state dir, and never on a command line. Dex keeps its signing keys in
+# memory and rotates none within 720h, so the key set read here stays
+# right while the pod lives.
+dex_up() {
+  local hash
+  if ! docker image inspect -f '{{join .RepoDigests " "}}' "$dex_image" 2>/dev/null | grep -q "$dex_digest"; then
+    docker pull -q "${dex_image%:*}@$dex_digest" >/dev/null || die "pulling $dex_image"
+    docker tag "${dex_image%:*}@$dex_digest" "$dex_image"
+  fi
+  kind load docker-image --name "$B" "$dex_image" >/dev/null
+  if [[ ! -s "$sd/dex-config.yaml" ]]; then
+    (
+      umask 077
+      python3 -c 'import secrets; print(secrets.token_hex(24))' >"$sd/dex-password"
+      python3 -c 'import secrets; print(secrets.token_hex(24))' >"$sd/dex-client-secret"
+      hash="$(htpasswd -inBC 10 admin <"$sd/dex-password" | cut -d: -f2-)"
+      [[ "$hash" == \$2* ]] || die "htpasswd made no bcrypt hash"
+      cat >"$sd/dex-config.yaml.new" <<DEX
+issuer: $dex_issuer
+storage: { type: memory }
+web: { http: 0.0.0.0:5556 }
+signer: { type: local, config: { keysRotationPeriod: 720h } }
+expiry: { idTokens: 1h }
+oauth2: { passwordConnector: local, skipApprovalScreen: true }
+enablePasswordDB: true
+staticClients:
+  - id: byoc-lab
+    name: BYOC lab
+    secret: $(<"$sd/dex-client-secret")
+    redirectURIs: ["http://127.0.0.1:5555/callback"]
+staticPasswords:
+  - email: admin@byoc.test
+    hash: "$hash"
+    username: admin
+    userID: byoc-lab-admin
+    groups: [byoc-lab-admins]
+DEX
+      mv "$sd/dex-config.yaml.new" "$sd/dex-config.yaml"
+    )
+  fi
+  kb create namespace "$DEXNS" --dry-run=client -o yaml | kb apply -f - >/dev/null
+  kb label namespace "$DEXNS" pod-security.kubernetes.io/enforce=restricted --overwrite >/dev/null
+  kb -n "$DEXNS" create secret generic dex --from-file=config.yaml="$sd/dex-config.yaml" --dry-run=client -o yaml |
+    kb apply -f - >/dev/null
+  # The config's hash on the pod: a new config makes a new pod.
+  kb -n "$DEXNS" apply -f - >/dev/null <<YAML
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: dex }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: dex } }
+  template:
+    metadata:
+      labels: { app: dex }
+      annotations: { byoc-lab/config: "$(shasum -a 256 <"$sd/dex-config.yaml" | cut -c1-16)" }
+    spec:
+      securityContext: { runAsNonRoot: true, runAsUser: 65534, runAsGroup: 65534, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: dex
+          image: $dex_image
+          imagePullPolicy: Never
+          command: [/usr/local/bin/dex, serve, /etc/dex/config.yaml]
+          ports: [{ containerPort: 5556 }]
+          readinessProbe: { httpGet: { path: /dex/.well-known/openid-configuration, port: 5556 } }
+          securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+          volumeMounts: [{ name: config, mountPath: /etc/dex, readOnly: true }]
+      volumes: [{ name: config, secret: { secretName: dex } }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: dex }
+spec:
+  selector: { app: dex }
+  ports: [{ port: 5556, targetPort: 5556 }]
+YAML
+  kb -n "$DEXNS" rollout status deployment/dex --timeout=5m >/dev/null || die "Dex on cell B is not ready"
+}
+
+# dex_reach: a port-forward to Dex, made again when it stopped answering.
+dex_reach() {
+  curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$port_dex/dex/keys" || forward b dex 5556 "$port_dex" "$DEXNS"
+}
+
+# identity_file <namespace>: B's identity file, in the ConfigMap
+# byoc-lab-identity that B's install names (identity.file.existingConfigMap;
+# the chart mounts every key of it in /etc/aerolvm/identity). It names Dex
+# as the issuer and binds Dex's group byoc-lab-admins to admin. The issuer's
+# keys are Dex's key set, read here from the running Dex into the key
+# jwks.json (jwks_file): no node fetches the issuer's https URL, so none
+# needs to trust a certificate for it, and no B node needs a path to Dex.
+# TODO(#2168): B's identity file comes from B's own Helm values only until
+# Phase 4i lands. Then the lab takes the console path instead: the file is
+# proposed on A, and B's admin approves it at a B gateway.
+identity_file() {
+  dex_reach || die "no port-forward to Dex"
+  curl -sf --max-time 30 "http://127.0.0.1:$port_dex/dex/keys" >"$sd/dex-jwks.json" || die "no key set from Dex"
+  [[ "$(j "len(d['keys'])" <"$sd/dex-jwks.json")" -gt 0 ]] || die "Dex's key set holds no key"
+  cat >"$sd/identity.yaml" <<IDENTITY
+version: 1
+issuers:
+  - name: byoc-lab-dex
+    display_name: BYOC lab Dex
+    url: $dex_issuer
+    jwks_file: /etc/aerolvm/identity/jwks.json
+    audiences: [byoc-lab]
+    claims: { username: email }
+bindings:
+  - issuer: byoc-lab-dex
+    group: byoc-lab-admins
+    role: admin
+    team: "*"
+IDENTITY
+  kb -n "$1" create configmap byoc-lab-identity --from-file=identity.yaml="$sd/identity.yaml" \
+    --from-file=jwks.json="$sd/dex-jwks.json" --dry-run=client -o yaml | kb apply -f - >/dev/null
+}
+
+# dex_login: an ID token for admin@byoc.test from Dex's password grant, as
+# the header file auth-dex. The form is a file, so no secret is on a
+# command line.
+dex_login() {
+  local out tok
+  dex_reach || { echo "lab.sh: no port-forward to Dex" >&2; return 1; }
+  (umask 077; printf 'grant_type=password&scope=openid+email+profile+groups&client_id=byoc-lab&client_secret=%s&username=admin%%40byoc.test&password=%s' \
+    "$(<"$sd/dex-client-secret")" "$(<"$sd/dex-password")" >"$sd/dex-form")
+  out="$(curl -s --max-time 30 -d "@$sd/dex-form" "http://127.0.0.1:$port_dex/dex/token" || true)"
+  rm -f "$sd/dex-form"
+  tok="$(j "d['id_token']" <<<"$out" 2>/dev/null)" || { echo "lab.sh: no ID token from Dex: $(cut -c1-200 <<<"$out")" >&2; return 1; }
+  (umask 077; printf 'Authorization: Bearer %s\n' "$tok" >"$sd/auth-dex")
+}
+
 install_b() {
   local api join link
   api="$(node_ip byoc-edge-api)" join="$(node_ip byoc-edge-join)" link="$(node_ip byoc-edge-link)"
-  # identity: B's gateways take the API tokens made on A (their token
-  # mirror reads A's through the link). machine: the size scripts/k8s-dev.sh
+  # identity: B's gateways take B's own sign-ins (identity_file) and the API
+  # tokens they make. The worker namespace's copy of the identity file is
+  # made once the chart has made that namespace; a worker pod made before
+  # it waits for it to mount. machine: the size scripts/k8s-dev.sh
   # uses; a smaller one leaves a worker's runtime container under 1 GiB.
   # extraEgressCIDRs: workers join through the join forwarder, which here
   # has a private address; the chart's worker policy shuts those (as for a
@@ -430,10 +592,12 @@ install_b() {
       kb apply -f - >/dev/null 2>&1 && break
     sleep 2
   done
+  dex_up
+  identity_file "$NS"
   cat >"$sd/values-b.yaml" <<VALUES
 mode: cluster
 privilegeMode: single
-identity: { enabled: true }
+identity: { enabled: true, file: { existingConfigMap: byoc-lab-identity } }
 worker: { diskFloorRatio: "0" }
 networkPolicy:
   extraEgressCIDRs: ["$join/32"]
@@ -474,17 +638,18 @@ cluster:
     replicas: 1
 VALUES
   helm_install b
+  identity_file "$WNS"
   wait_phase b 1200
 }
 
 up() {
-  local c
-  need docker; need kind; need kubectl; need curl; need python3; need "$helm"
+  local c rc=0
+  need docker; need kind; need kubectl; need curl; need python3; need htpasswd; need "$helm"
   "$helm" version --template '{{.Version}}' | grep -Eq '^v3\.([89]|[1-9][0-9])\.' || die "needs Helm 3.8 or later (HELM=...)"
   : >"$report"
-  # A new cell A has a new admin token and token list: never use the last
-  # run's tokens.
-  rm -f "$sd/auth-a" "$sd/auth-b" "$sd/auth-b.new"
+  # A new cell A has a new admin token, and a new cell B a new signer
+  # Secret: never use the last run's tokens.
+  rm -f "$sd/auth-a" "$sd/auth-b" "$sd/auth-b.new" "$sd/auth-dex"
   build_images "$tag"
   make_cluster "$A" 0
   make_cluster "$B" 2 "$b_pods" "$b_services"
@@ -497,6 +662,8 @@ up() {
   enroll
   install_b
   step 0 "up: cell A (controlOnly) and cell B (remote) are Ready"
+  auth b || rc=1
+  step "$rc" "up: B's admin signed in through Dex and made B's first API token at a B gateway"
 }
 
 # probe <host> <port>...: from a pod in B (behind B's firewall, as every

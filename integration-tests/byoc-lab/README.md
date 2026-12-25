@@ -15,6 +15,11 @@ clusters on Docker. It costs nothing and touches no cloud.
   the customer's firewall. Out of B go only replies, DNS and TCP 443.
   Nothing goes to A's nodes at all. So the only way from B to A is 443
   through the forwarders.
+- **Dex in cell B** stands in for the customer's own identity provider.
+  B's identity file names it as the issuer and makes its group
+  `byoc-lab-admins` an admin. The lab signs in as Dex's one user and
+  makes B's first API token at a B gateway, as a customer does: a remote
+  cell's servers make no client tokens.
 
 ```
 kind cluster A                     kind Docker network          kind cluster B
@@ -26,8 +31,9 @@ servers x3, :7443 link  <- NodePort <- byoc-edge-link :443 <- gateways (link)
 
 ## Run it
 
-You need Docker, kind, kubectl, curl, python3 and Helm 3.8 or later.
-Give Docker about 4 CPUs and 8 GiB of memory.
+You need Docker, kind, kubectl, curl, python3, htpasswd and Helm 3.8 or
+later. Give Docker about 4 CPUs and 8 GiB of memory. The images come from
+ECR Public, but for Dex's, which the lab pulls from Docker Hub by digest.
 
 ```
 HELM=/path/to/helm integration-tests/byoc-lab/lab.sh /tmp/byoc-lab up check
@@ -36,15 +42,15 @@ integration-tests/byoc-lab/lab.sh /tmp/byoc-lab down
 ```
 
 The first argument is a state folder. It holds each cluster's own
-kubeconfig (never `~/.kube/config`), the Go build cache and `lab.txt`,
-which lists each step as PASS or FAIL. The script exits non-zero when any
-step fails.
+kubeconfig (never `~/.kube/config`), the Go build cache, Dex's config
+with its random password and client secret, and `lab.txt`, which lists
+each step as PASS or FAIL. The script exits non-zero when any step fails.
 
 ## What each step checks
 
 | Step | Passes when |
 |---|---|
-| `up` | Both cells say Ready. B's operator reached A only through the API forwarder, with a token made on A. |
+| `up` | Both cells say Ready. B's operator reached A only through the API forwarder, with an enrollment token made on A. B's nodes run with B's identity file, which names Dex. |
 | `only443` | A pod in B reaches A's link, join and API through the forwarders on 443, and reaches none of A's own ports. The link forwarder logged the gateways' connections. |
 | `members` | A lists every B gateway and worker as alive. |
 | `create-exec` | A sandbox made through a B gateway runs a command. |
@@ -81,6 +87,15 @@ BYOC_LAB_NETEM= integration-tests/byoc-lab/lab.sh /tmp/byoc-lab netem
   with role `enrollment`, which calls only what a remote cell's operator
   needs. The lab makes it by hand; Phase 5's enrollment service will make
   and renew it.
+- **The approved identity file (Phase 4i).** B's identity file comes from
+  B's own Helm values (`identity.file.existingConfigMap`). In the design,
+  Aerol's console proposes it on A and B's admin approves it at a B
+  gateway. That path is not built yet (#2168); the lab moves to it when it
+  lands.
+- **Fetching the issuer's keys.** The identity file gives Dex's keys in a
+  `jwks_file`, read from Dex once when B is installed. So no B node
+  fetches them from Dex's `https` URL, and the lab needs no certificate
+  for Dex. A real issuer is fetched over HTTPS.
 - **TLS on the API.** The lab's API forwarder passes plain HTTP, so B's
   install sets `insecureAPI: true`. Aerol's real API entry serves HTTPS.
 - **A wrapped data ring.** B holds its own key ring, apart from A's, but
