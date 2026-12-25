@@ -1308,10 +1308,20 @@ reasons:
 
 1. Right after a `wiped` reset ([Gateway signer reset](#gateway-signer-reset)),
    `unknown_key` on the cell's current version is that reset, not a new
-   incident: a lost key approved it. Nodes that use it keep it, and a node
-   that restarts waits ([Identity waiting](#identity-waiting)). Tell Aerol
-   support: the step that approves it again under the new key is not
-   built yet.
+   incident: a lost key approved it. Nodes that use it keep it.
+   - A gateway that uses that version and was up through the wipe
+     approves the same file again under the new key, as the next
+     version, within a minute. Its audit chain gets an
+     `identity_approval` record with the reason `approved:rekey after
+     wipe`, the version, and the old and new key ids. The nodes take the
+     new version, and the alert ends.
+   - If every gateway restarted after the wipe, none can check that
+     version, so none approves anything by itself, and the nodes wait
+     ([Identity waiting](#identity-waiting)). The customer's admin
+     approves a file:
+     [Identity file after a wiped Secret](#identity-file-after-a-wiped-secret).
+     Aerol support cannot do it for them: Aerol holds none of the
+     customer's keys.
 2. `older` after a restore of the cell (Aerol restored the orchestrator
    from a backup, so its state went back) is the cell serving a version
    below the one the nodes use. That is the check working: the nodes
@@ -1330,6 +1340,15 @@ A refusal the node could not check yet (`no_keys`, `no_cell`, `no_floor`)
 and a cell that has not taken the gateways' newest approval yet
 (`below_floor`) are counted but not paged. A node that waits for a file
 because of them shows in [Identity waiting](#identity-waiting).
+
+A node that uses an approved version never goes back to the Helm file
+when a source answers that the cell holds no approved file. That answer
+is not signed. The node keeps its version, counts the answer in
+`aerolvm_identity_none_while_held_total` (not paged), and logs "it keeps
+it" at most once a minute, with the version and the source. A few counts
+right after a new version are a gateway that has not read the cell since.
+A count that keeps rising means the cell, or a gateway, went back: treat
+it as `older` in step 2.
 
 ### Identity waiting
 
@@ -1363,10 +1382,93 @@ with `source` (what it asks) and `last_error` (why the last ask failed).
    since that file is not what the customer approved. Tell Aerol support
    if it lasts.
 4. If the node logs refusals, see
-   [Identity approval refused](#identity-approval-refused).
+   [Identity approval refused](#identity-approval-refused). After a
+   wiped signer Secret, with every gateway restarted, the gateways refuse
+   the cell's version with `unknown_key` and wait until the customer's
+   admin approves a file:
+   [Identity file after a wiped Secret](#identity-file-after-a-wiped-secret).
 
 No restart is needed: the node asks every 5 s and stops waiting on the
 first answer.
+
+### Identity file after a Secret restore
+
+A signer Secret put back from a backup can hold an older approved
+version than the one the gateways use. On its next pass, a gateway that
+uses the newer version lifts the Secret to that version. It signs
+nothing new, and it logs "raised it". The Helm file of now counts as
+signed. So the backup's older Helm file is never signed over a later
+console change.
+
+If the gateway cannot read the Helm ConfigMap at that time, it still
+lifts the Secret. The first Helm file it reads later counts as signed,
+and the gateway logs "it counts as signed and was not signed". If the
+customer changed the ConfigMap in that time, they edit it again to sign
+the change.
+
+### Identity file after a wiped Secret
+
+The gateways' signer Secret was wiped, and every gateway restarted after
+it. A key the Secret no longer holds approved the cell's identity file,
+so no gateway can check it. The gateways do not go back to the Helm file
+by themselves: that could undo a change approved since, such as a
+removed identity provider or tighter claims. So they wait
+(`SandboxdIdentityWaiting`): sign-in through an identity provider gets
+503, and API tokens and the operator token still work. It ends when the
+customer's admin approves a file. Each step below is a call to a gateway
+as the customer's admin (an identity-provider sign-in, or an API token
+with admin on every team); the cell's own operator token is refused.
+
+1. Read the state: `GET /v1/identity/signin/file`. Its `recovery` shows
+   the cell's version and that file's SHA-256. It is there only while the
+   Secret holds no approved version, the gateway uses none, and the
+   cell's version fails its check on `unknown_key` alone.
+2. Choose the file to approve on that version:
+   - The Helm file: `GET /v1/identity/signin/helm` shows it, its SHA-256
+     and the checks. Approve it with `POST
+     /v1/identity/signin/helm/approve`, naming `base_version` and
+     `base_sha256` (the cell's version and hash from step 1) and
+     `content_sha256` (the Helm file's).
+   - Or a file the console proposes again on the cell's version: approve
+     that proposal as any other
+     (`POST /v1/identity/signin/proposals/{id}/approve`).
+3. The gateway signs it as the cell's version + 1 and sends it to the
+   cell. Its audit chain gets an `identity_approval` record with the
+   reason `approved:recovery` and the admin's name. The nodes take the
+   new version and stop waiting.
+
+A 409 that says the admin approves the Helm file only after a wiped
+signer Secret means the Secret holds an approved version, or the cell's
+version fails for another reason: see
+[Identity approval refused](#identity-approval-refused). A Secret put
+back from a backup taken before the last approval key rotation holds an
+older approved version and lost the newer key: this step does not cover
+that case yet.
+
+### Identity approval unpublished
+
+`SandboxdIdentityApprovalUnpublished`: a signer gateway of a remote cell
+holds an identity-file approval the cell has not taken for over 15
+minutes. The gateways write each approval to their signer Secret first,
+then send it to the cell, and every pass sends it again until the cell
+takes it. The gauge `aerolvm_identity_approval_unpublished_seconds` is
+the time since the approval. Nodes keep the file they use. A node that
+restarts meanwhile waits for the approved one
+([Identity waiting](#identity-waiting)).
+
+1. Check the cell link (`SandboxdCellLinkDown`). Most waits are a link
+   cut: the alert ends on the first send that lands.
+2. Read the gateway's log. "the cell has not taken the gateways' approved
+   identity file yet" names the version and the error.
+3. The cell refuses an expired or withdrawn proposal for good. The
+   gateway that sent it takes the approval back, and the alert ends. If
+   it logs that the gateways could not take it back, the customer's
+   admin approves a new proposal.
+4. "holds no copy" on every gateway: the approval was a Helm change, the
+   gateway that signed it restarted, and the Helm file changed again
+   since. Put the Helm file back to the approved one (its SHA-256 is in
+   the `identity_approval` record), wait until the cell takes it, then
+   make the change again.
 
 ### Gateway token create limit
 
@@ -1506,6 +1608,32 @@ ends every API token the gateways made. Rotate it:
 4. Within about two minutes every gateway and worker refuses the old
    tokens. `SandboxdTokenRecordRefused` fires with `unknown_key` while
    clients still send them: that is the rotation, not a new incident.
+
+The old key also approved the cell's identity file. The rotation
+approves the file this gateway uses again under the new key, as the next
+version, in the same write, and sends it to the cell: the rotate prints
+`approved again under the new key as version <N>`. Sign-in keeps working.
+The gateway's audit chain gets an `identity_approval` record with the
+reason `approved:rekey`. After a Secret restore, the Secret can hold an
+older version than the gateways use. The rotation still approves the
+version the gateway uses, never the Secret's older one, and the record
+adds `floor_was=v<M>`.
+
+A gateway that has not checked the Secret's version refuses the rotation
+with a 409, and nothing is rotated. This is a gateway that still waits
+for its first answer, or one that uses an older version than the
+Secret's. The message names both versions. The gateway's audit chain
+gets an `identity_approval` record with the result `failure` and the
+reason `refused:rotation not checked`. Run the rotate again after 30
+seconds (one pass), or in another gateway's pod. If every gateway still
+waits, fix the wait first
+([Identity waiting](#identity-waiting)).
+
+A message like `it uses version N, and the Secret holds version N+1`
+means an approval of version N+1 is waiting for the cell to take it.
+Wait until the cell takes N+1, then run the rotate again. If the cell
+does not take it, fix the link first
+(`SandboxdCellLinkDown`, [its runbook](kubernetes.md#sandboxdcelllinkdown)).
 
 The rotation empties the made list. The revoked list keeps the old key's
 tokens for 10 minutes after the rotation: a node that still holds the old

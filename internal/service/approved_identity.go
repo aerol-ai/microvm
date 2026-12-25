@@ -4,8 +4,11 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"expvar"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
@@ -76,6 +79,25 @@ type approvedIdentity struct {
 	waitLogged time.Time
 	// floorLogged throttles the line for a "none" a gateway cannot take.
 	floorLogged time.Time
+	// noneLogged throttles the line for a "none" heard while the node
+	// uses an approved version.
+	noneLogged time.Time
+
+	// A gateway's side of the approvals (identity_approval.go). cell is
+	// the cell's current file at the last read that answered, nil before
+	// one did; signed is the last approval this gateway signed that
+	// carries a file (Helm, rekey), kept to send again. Atomic, so an
+	// approval call never waits on a pass's read of the cell.
+	cell   atomic.Pointer[cellSeen]
+	signed atomic.Pointer[cluster.SignInApproveWrite]
+	// logged throttles the approvals' log lines, by line.
+	logMu  sync.Mutex
+	logged map[string]time.Time
+}
+
+// cellSeen is one answer of the cell: its current file, nil for none.
+type cellSeen struct {
+	file *cluster.SignInFile
 }
 
 // TakesApprovedIdentityFiles reports whether this node uses only identity
@@ -171,19 +193,23 @@ func (s *Service) approvedIdentityPass(ctx context.Context, a *approvedIdentity)
 	defer a.mu.Unlock()
 	var (
 		files []*cluster.SignInFile
-		none  bool
-		errs  []string
+		// noneFrom names the sources that answered "the cell holds none".
+		noneFrom []string
+		errs     []string
 	)
 	if a.floor != nil {
 		if cl, ok := s.Cluster().(signInCurrentCluster); ok {
 			fctx, cancel := context.WithTimeout(ctx, gatewayKeysFetchTimeout)
 			cur, err := cl.FetchSignInCurrent(fctx)
 			cancel()
+			if err == nil {
+				a.cell.Store(&cellSeen{file: cur})
+			}
 			switch {
 			case err != nil:
 				errs = append(errs, "cell: "+err.Error())
 			case cur == nil:
-				none = true
+				noneFrom = append(noneFrom, "the cell")
 			default:
 				files = append(files, cur)
 			}
@@ -193,7 +219,7 @@ func (s *Service) approvedIdentityPass(ctx context.Context, a *approvedIdentity)
 	case f == nil:
 		errs = append(errs, "gateways: no answer from a gateway that knows")
 	case f.Version == 0:
-		none = true
+		noneFrom = append(noneFrom, "a gateway")
 	case len(f.Approval) > 0:
 		files = append(files, f)
 	}
@@ -214,9 +240,40 @@ func (s *Service) approvedIdentityPass(ctx context.Context, a *approvedIdentity)
 			a.sink.UseApproved(cfg, ap.Version)
 		}
 	}
-	if none && a.sink.Waiting() && a.files.HeldVersion() == 0 && s.mayUsePathFile(a) {
+	// "None" is not signed, so it never takes a node back from an approved
+	// version to the Helm file: only a node that waits and holds no
+	// version takes it.
+	if len(noneFrom) == 0 {
+		return
+	}
+	if held := a.files.HeldVersion(); held > 0 {
+		s.noneWhileHeld(a, held, noneFrom)
+		return
+	}
+	if a.sink.Waiting() && s.mayUsePathFile(a) {
 		a.sink.UsePathFile()
 	}
+}
+
+// identityNoneWhileHeld counts the answers "the cell holds no approved
+// file" that a node ignored because it uses an approved version. A
+// gateway that has not read the cell since that version came answers so
+// for a pass or two, so it pages nothing; a count that keeps rising means
+// a source went back (runbook: Identity approval refused).
+var identityNoneWhileHeld = expvar.NewInt("aerolvm_identity_none_while_held_total")
+
+// noneWhileHeld counts and logs a "none" the node ignores; the line at
+// most once a minute.
+func (s *Service) noneWhileHeld(a *approvedIdentity, held uint64, from []string) {
+	identityNoneWhileHeld.Add(1)
+	now := s.gatewayMirror().clock()
+	if s.logger == nil || (!a.noneLogged.IsZero() && now.Sub(a.noneLogged) < approvedWaitLogEvery) {
+		return
+	}
+	a.noneLogged = now
+	s.logger.Warn("identity: a source answered that the cell holds no approved identity file, but this node uses an approved version; it keeps it",
+		"version", held, "source", strings.Join(from, " and "),
+		"hint", "a gateway that has not read the cell since this version came answers so for a pass; if aerolvm_identity_none_while_held_total keeps rising, see the Identity approval refused runbook")
 }
 
 // mayUsePathFile reports whether "the cell holds no approved file" ends
@@ -275,9 +332,11 @@ func (s *Service) approvedForFeed(above uint64) *cluster.SignInFile {
 }
 
 // passApprovedIdentity is the signing pass's part, after the mirror's
-// read.
+// read: the sources, then on a signer gateway its approvals
+// (identity_approval.go).
 func (s *Service) passApprovedIdentity(ctx context.Context) {
 	if a := s.gatewaySigning.approved.Load(); a != nil {
 		s.approvedIdentityPass(ctx, a)
+		s.gatewayIdentityPass(ctx, a)
 	}
 }

@@ -115,6 +115,8 @@ type approvedHeld struct {
 	sha      [32]byte
 	cfg      *Config
 	approval SignInApproval
+	// keyID is the approval key that signed it.
+	keyID string
 }
 
 // NewApprovedFiles is the check on a remote data node. floor is nil on a
@@ -174,7 +176,7 @@ func (a *ApprovedFiles) Offer(f ApprovedFile, base *Config) (*Config, SignInAppr
 	if held != nil && f.Version == held.file.Version && sum == held.sha {
 		return nil, SignInApproval{}, nil
 	}
-	ap, cfg, reason, err := a.check(f, sum, held, base)
+	c, reason, err := a.check(f, sum, held, base)
 	if reason != "" {
 		a.refuse(f.Version, sum, reason, err)
 		return nil, SignInApproval{}, err
@@ -188,42 +190,82 @@ func (a *ApprovedFiles) Offer(f ApprovedFile, base *Config) (*Config, SignInAppr
 	a.held = &approvedHeld{
 		file:     ApprovedFile{Version: f.Version, Content: bytes.Clone(f.Content), Approval: bytes.Clone(f.Approval)},
 		sha:      sum,
-		cfg:      cfg,
-		approval: ap,
+		cfg:      c.cfg,
+		approval: c.ap,
+		keyID:    c.keyID,
 	}
-	return cfg, ap, nil
+	return c.cfg, c.ap, nil
+}
+
+// HeldKeyID is the approval key (pkg/signing KeyID) that signed the
+// version this node uses, "" before any. A gateway compares it with the
+// keys its Secret holds: a version a key the Secret no longer holds
+// signed is one to approve again under the current key (a wiped Secret).
+func (a *ApprovedFiles) HeldKeyID() string {
+	if a == nil {
+		return ""
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.held == nil {
+		return ""
+	}
+	return a.held.keyID
+}
+
+// Refusal is the reason this node would refuse f now, "" when it would
+// take it or f carries no approval. It checks as Offer does, against the
+// version held, but holds, counts and logs nothing. A gateway asks it
+// before an admin's approval that only a refused version allows.
+func (a *ApprovedFiles) Refusal(f ApprovedFile, base *Config) string {
+	if a == nil || f.Version == 0 || len(f.Approval) == 0 {
+		return ""
+	}
+	a.mu.Lock()
+	held := a.held
+	a.mu.Unlock()
+	_, reason, _ := a.check(f, sha256.Sum256(f.Content), held, base)
+	return reason
+}
+
+// checked is a version that passed check.
+type checked struct {
+	ap  SignInApproval
+	cfg *Config
+	// keyID is the approval key that signed it (pkg/signing KeyID).
+	keyID string
 }
 
 // check runs the rules in order and names the first that f breaks.
-func (a *ApprovedFiles) check(f ApprovedFile, sum [32]byte, held *approvedHeld, base *Config) (SignInApproval, *Config, string, error) {
+func (a *ApprovedFiles) check(f ApprovedFile, sum [32]byte, held *approvedHeld, base *Config) (checked, string, error) {
 	if held != nil && f.Version <= held.file.Version {
-		return SignInApproval{}, nil, ApprovalRefusedOlder,
+		return checked{}, ApprovalRefusedOlder,
 			fmt.Errorf("identity: approved version %d is not above version %d, which this node uses", f.Version, held.file.Version)
 	}
-	ap, reason, err := a.verify(f.Approval)
+	ap, keyID, reason, err := a.verify(f.Approval)
 	if reason != "" {
-		return SignInApproval{}, nil, reason, err
+		return checked{}, reason, err
 	}
 	if ap.Version != f.Version {
-		return SignInApproval{}, nil, ApprovalRefusedVersion,
+		return checked{}, ApprovalRefusedVersion,
 			fmt.Errorf("identity: the approval is of version %d, served as version %d", ap.Version, f.Version)
 	}
 	if ap.ContentSHA256 != sum {
-		return SignInApproval{}, nil, ApprovalRefusedHash,
+		return checked{}, ApprovalRefusedHash,
 			fmt.Errorf("identity: version %d's bytes are not the ones approved", f.Version)
 	}
 	if a.floor != nil {
 		fl, ok := a.floor()
 		if !ok {
-			return SignInApproval{}, nil, ApprovalRefusedNoFloor,
+			return checked{}, ApprovalRefusedNoFloor,
 				errors.New("identity: this gateway has not read its signing Secret, which holds the approved floor, since it started")
 		}
 		switch {
 		case f.Version < fl.Version:
-			return SignInApproval{}, nil, ApprovalRefusedBelowFloor,
+			return checked{}, ApprovalRefusedBelowFloor,
 				fmt.Errorf("identity: version %d is below version %d, which the gateways' Secret holds as approved", f.Version, fl.Version)
 		case f.Version == fl.Version && !bytes.Equal(fl.ContentSHA256, sum[:]):
-			return SignInApproval{}, nil, ApprovalRefusedFloorHash,
+			return checked{}, ApprovalRefusedFloorHash,
 				fmt.Errorf("identity: version %d is not the file the gateways' Secret holds at that version", f.Version)
 		}
 	}
@@ -233,7 +275,7 @@ func (a *ApprovedFiles) check(f ApprovedFile, sum [32]byte, held *approvedHeld, 
 	switch {
 	case held != nil && ap.BaseVersion == held.file.Version:
 		if ap.BaseSHA256 != held.sha {
-			return SignInApproval{}, nil, ApprovalRefusedBase,
+			return checked{}, ApprovalRefusedBase,
 				fmt.Errorf("identity: version %d was made against another version %d than the one this node uses", f.Version, ap.BaseVersion)
 		}
 		prev, knowBase = held.cfg, true
@@ -242,63 +284,65 @@ func (a *ApprovedFiles) check(f ApprovedFile, sum [32]byte, held *approvedHeld, 
 	}
 	cfg, err := Parse(f.Content)
 	if err != nil {
-		return SignInApproval{}, nil, ApprovalRefusedParse, fmt.Errorf("identity: approved version %d: %w", f.Version, err)
+		return checked{}, ApprovalRefusedParse, fmt.Errorf("identity: approved version %d: %w", f.Version, err)
 	}
 	if ap.Source == SignInFromConsole && knowBase {
 		if names := JWKSFileChanges(prev, cfg); len(names) > 0 {
-			return SignInApproval{}, nil, ApprovalRefusedJWKSFile,
+			return checked{}, ApprovalRefusedJWKSFile,
 				fmt.Errorf("identity: console version %d adds or changes the jwks_file of issuer %v", f.Version, names)
 		}
 	}
-	return ap, cfg, "", nil
+	return checked{ap: ap, cfg: cfg, keyID: keyID}, "", nil
 }
 
 // verify checks the approval's signature for one of this node's cells,
 // reading the key feed once when it names a key the node does not hold.
-func (a *ApprovedFiles) verify(signed []byte) (SignInApproval, string, error) {
+// keyID is the key that signed it.
+func (a *ApprovedFiles) verify(signed []byte) (ap SignInApproval, keyID, reason string, err error) {
 	set, _, ok := a.keys.ApprovalKeys()
 	if !ok {
 		a.keys.RefreshApprovalKeys()
 		if set, _, ok = a.keys.ApprovalKeys(); !ok {
-			return SignInApproval{}, ApprovalRefusedNoKeys, errNoApprovalKeys
+			return SignInApproval{}, "", ApprovalRefusedNoKeys, errNoApprovalKeys
 		}
 	}
 	cells := a.keys.Cells()
 	if len(cells) == 0 {
-		return SignInApproval{}, ApprovalRefusedNoCell, errors.New("identity: this node has no cell id (no cluster CA)")
+		return SignInApproval{}, "", ApprovalRefusedNoCell, errors.New("identity: this node has no cell id (no cluster CA)")
 	}
-	ap, err := verifyForCells(set, cells, signed)
+	ap, keyID, err = verifyForCells(set, cells, signed)
 	if errors.Is(err, signing.ErrUnknownKey) {
 		a.keys.RefreshApprovalKeys()
 		if set, _, ok = a.keys.ApprovalKeys(); ok {
-			ap, err = verifyForCells(set, cells, signed)
+			ap, keyID, err = verifyForCells(set, cells, signed)
 		}
 	}
 	switch {
 	case err == nil:
-		return ap, "", nil
+		return ap, keyID, "", nil
 	case errors.Is(err, ErrApprovalOtherCell):
-		return SignInApproval{}, ApprovalRefusedOtherCell, err
+		return SignInApproval{}, "", ApprovalRefusedOtherCell, err
 	case errors.Is(err, signing.ErrUnknownKey):
-		return SignInApproval{}, ApprovalRefusedUnknownKey, err
+		return SignInApproval{}, "", ApprovalRefusedUnknownKey, err
 	}
-	return SignInApproval{}, ApprovalRefusedSignature, err
+	return SignInApproval{}, "", ApprovalRefusedSignature, err
 }
 
 // verifyForCells is VerifySignInApproval for any of cells: one, or two
 // during a CA rotation.
-func verifyForCells(set signing.KeySet, cells []string, signed []byte) (SignInApproval, error) {
+func verifyForCells(set signing.KeySet, cells []string, signed []byte) (SignInApproval, string, error) {
 	var err error
 	for _, cell := range cells {
 		var ap SignInApproval
-		if ap, _, err = VerifySignInApproval(set, cell, signed); err == nil {
-			return ap, nil
+		var keyID string
+		if ap, keyID, err = VerifySignInApproval(set, cell, signed); err == nil {
+			return ap, keyID, nil
 		}
 		if !errors.Is(err, ErrApprovalOtherCell) {
-			return SignInApproval{}, err
+			return SignInApproval{}, "", err
 		}
 	}
-	return SignInApproval{}, err
+	return SignInApproval{}, "", err
 }
 
 // JWKSFileChanges names the issuers of next whose jwks_file prev does not

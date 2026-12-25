@@ -255,6 +255,15 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	mux.Handle("DELETE "+PathPrefix+"/identity/roles/{tag}", d.Route(permFleet, h.viaServers(nil, http.HandlerFunc(h.deleteIdentityRole))))
 	mux.Handle("GET "+PathPrefix+"/identity/roles", d.Route(permFleet, http.HandlerFunc(h.listIdentityRoles)))
 	mux.Handle("POST "+PathPrefix+"/identity/keys/rotate", d.Route(permFleet, h.viaServers(h.identityKeysOnServers, http.HandlerFunc(h.rotateIdentityKey))))
+	// The customer's approval of a remote cell's identity file
+	// (signin_approvals.go): served on the signer gateway it lands on,
+	// never sent on to a server, since the gateway keeps the approval key.
+	mux.Handle("GET "+PathPrefix+"/identity/signin/proposals", d.Route(permFleet, http.HandlerFunc(h.listSignInProposals)))
+	mux.Handle("GET "+PathPrefix+"/identity/signin/proposals/{id}", d.Route(permFleet, http.HandlerFunc(h.getSignInProposal)))
+	mux.Handle("POST "+PathPrefix+"/identity/signin/proposals/{id}/approve", d.Route(permFleet, http.HandlerFunc(h.approveSignInProposal)))
+	mux.Handle("GET "+PathPrefix+"/identity/signin/file", d.Route(permFleet, http.HandlerFunc(h.signInFile)))
+	mux.Handle("GET "+PathPrefix+"/identity/signin/helm", d.Route(permFleet, http.HandlerFunc(h.signInHelm)))
+	mux.Handle("POST "+PathPrefix+"/identity/signin/helm/approve", d.Route(permFleet, http.HandlerFunc(h.approveSignInHelm)))
 	// Pure policy evaluation: no sandbox, no state change, so a read.
 	mux.Handle("POST "+PathPrefix+"/network/policy/check", d.Route(permRead, http.HandlerFunc(h.checkNetworkPolicy)))
 	// Warm pools (plans/agent-sandbox-feature-parity.md W1): fleet-wide

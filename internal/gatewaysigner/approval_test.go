@@ -46,7 +46,7 @@ func TestWithNewApproval(t *testing.T) {
 		"made tokens at the list's cap": {madeState(MaxRevoked-1, 1, exp), nil},
 	} {
 		before := tc.st.clone()
-		next, err := tc.st.withNewApproval(5, now, bytes.NewReader(key(42)))
+		next, err := tc.st.withNewApproval(5, now, bytes.NewReader(key(42)), IdentityRekey{})
 		if !errors.Is(err, tc.want) {
 			t.Errorf("%s: %v, want %v", name, err, tc.want)
 			continue
@@ -69,7 +69,7 @@ func TestWithNewApproval(t *testing.T) {
 			t.Errorf("%s: Validate = %v", name, err)
 		}
 	}
-	if _, err := madeState(0, 0, exp).withNewApproval(5, now, bytes.NewReader(nil)); err == nil {
+	if _, err := madeState(0, 0, exp).withNewApproval(5, now, bytes.NewReader(nil), IdentityRekey{}); err == nil {
 		t.Fatal("a key from no randomness")
 	}
 }
@@ -87,7 +87,7 @@ func TestSignerRotateApprovalKey(t *testing.T) {
 	if _, _, err := g.ApprovalKey(); !errors.Is(err, ErrNotSigning) {
 		t.Fatalf("ApprovalKey before a read: %v", err)
 	}
-	if _, err := g.RotateApprovalKey(ctx, TokenKeyIDBit|1); !errors.Is(err, ErrNotSigning) || f.writes() != 0 {
+	if _, err := g.RotateApprovalKey(ctx, TokenKeyIDBit|1, IdentityRekey{}); !errors.Is(err, ErrNotSigning) || f.writes() != 0 {
 		t.Fatalf("an empty Secret: %v, %d writes", err, f.writes())
 	}
 	mustSync(t, g, 0, true)
@@ -110,12 +110,12 @@ func TestSignerRotateApprovalKey(t *testing.T) {
 	if _, err := g.RevokeToken(ctx, testID(0), 0, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := g.RotateApprovalKey(ctx, 0); !errors.Is(err, ErrInvalid) {
+	if _, err := g.RotateApprovalKey(ctx, 0, IdentityRekey{}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("no key named: %v", err)
 	}
 	before := stored(t, f, ring)
 	w := f.writes()
-	out, err := g.RotateApprovalKey(ctx, old)
+	out, err := g.RotateApprovalKey(ctx, old, IdentityRekey{})
 	if err != nil || !out.Rotated || out.Previous != old || out.KeyID == old || out.Generation != before.Generation+1 || f.writes() != w+1 {
 		t.Fatalf("a rotation: %+v, %v, %d writes", out, err, f.writes()-w)
 	}
@@ -140,12 +140,12 @@ func TestSignerRotateApprovalKey(t *testing.T) {
 	}
 	// A retry, and a second gateway, name the old key: nothing to do.
 	w = f.writes()
-	if again, err := g.RotateApprovalKey(ctx, old); err != nil || again.Rotated || again.KeyID != out.KeyID || again.Previous != 0 || f.writes() != w {
+	if again, err := g.RotateApprovalKey(ctx, old, IdentityRekey{}); err != nil || again.Rotated || again.KeyID != out.KeyID || again.Previous != 0 || f.writes() != w {
 		t.Fatalf("a retry: %+v, %v, %d writes", again, err, f.writes()-w)
 	}
 	other := signerOn(t, f, ring, clock)
 	mustSync(t, other, 0, true)
-	if again, err := other.RotateApprovalKey(ctx, old); err != nil || again.Rotated || again.KeyID != out.KeyID || f.writes() != w {
+	if again, err := other.RotateApprovalKey(ctx, old, IdentityRekey{}); err != nil || again.Rotated || again.KeyID != out.KeyID || f.writes() != w {
 		t.Fatalf("a second gateway: %+v, %v, %d writes", again, err, f.writes()-w)
 	}
 	// Below the published generation the pass must rotate first.
@@ -154,7 +154,7 @@ func TestSignerRotateApprovalKey(t *testing.T) {
 	}
 	put(t, f, ring, after)
 	w = f.writes()
-	if _, err := g.RotateApprovalKey(ctx, out.KeyID); !errors.Is(err, ErrNotSigning) || f.writes() != w {
+	if _, err := g.RotateApprovalKey(ctx, out.KeyID, IdentityRekey{}); !errors.Is(err, ErrNotSigning) || f.writes() != w {
 		t.Fatalf("a rolled-back Secret: %v, %d writes", err, f.writes()-w)
 	}
 	// An approved identity file stops it.
@@ -163,14 +163,14 @@ func TestSignerRotateApprovalKey(t *testing.T) {
 	approved.Identity = &IdentityFloor{Version: 1, ContentSHA256: key(3), Approval: []byte("signed approval")}
 	put(t, f, ring, approved)
 	w = f.writes()
-	if _, err := g.RotateApprovalKey(ctx, out.KeyID); !errors.Is(err, ErrIdentityApproved) || f.writes() != w {
+	if _, err := g.RotateApprovalKey(ctx, out.KeyID, IdentityRekey{}); !errors.Is(err, ErrIdentityApproved) || f.writes() != w {
 		t.Fatalf("an approved identity file: %v, %d writes", err, f.writes()-w)
 	}
 	// A state with no approval key yet waits for the pass.
 	none := after.clone()
 	none.Generation, none.ApprovalKeys = after.Generation+11, nil
 	put(t, f, ring, none)
-	if _, err := g.RotateApprovalKey(ctx, out.KeyID); !errors.Is(err, ErrNotSigning) || f.writes() != w+1 {
+	if _, err := g.RotateApprovalKey(ctx, out.KeyID, IdentityRekey{}); !errors.Is(err, ErrNotSigning) || f.writes() != w+1 {
 		t.Fatalf("no approval key: %v, %d writes", err, f.writes()-w)
 	}
 }
@@ -186,7 +186,7 @@ func TestSignerRotateApprovalKey(t *testing.T) {
 func TestChangeWaitsForAPassThatKnowsTheCell(t *testing.T) {
 	writes := map[string]func(context.Context, *Signer, uint32, int64) error{
 		"a rotation": func(ctx context.Context, g *Signer, key uint32, _ int64) error {
-			_, err := g.RotateApprovalKey(ctx, key)
+			_, err := g.RotateApprovalKey(ctx, key, IdentityRekey{})
 			return err
 		},
 		"a create": func(ctx context.Context, g *Signer, _ uint32, exp int64) error {
@@ -237,11 +237,11 @@ func TestChangeWaitsForAPassThatKnowsTheCell(t *testing.T) {
 				// its next pass.
 				clock.add(FreshFor + time.Second)
 				w = f.writes()
-				if _, err := h.RotateApprovalKey(ctx, old.ID); !errors.Is(err, ErrNotSigning) || f.writes() != w {
+				if _, err := h.RotateApprovalKey(ctx, old.ID, IdentityRekey{}); !errors.Is(err, ErrNotSigning) || f.writes() != w {
 					t.Fatalf("a stale read: %v, %d writes", err, f.writes()-w)
 				}
 				mustSync(t, h, cellGen, true)
-				out, err := h.RotateApprovalKey(ctx, old.ID)
+				out, err := h.RotateApprovalKey(ctx, old.ID, IdentityRekey{})
 				if err != nil || !out.Rotated || out.Generation <= cellGen+1 {
 					t.Fatalf("the rotation after it: %+v, %v", out, err)
 				}
@@ -294,7 +294,7 @@ func TestSignerRotateLosesTheRace(t *testing.T) {
 	mustSync(t, g, 0, true)
 	st := stored(t, f, ring)
 	old, _ := st.CurrentApproval()
-	winner, err := st.withNewApproval(st.Generation+1, clock.now(), rand.Reader)
+	winner, err := st.withNewApproval(st.Generation+1, clock.now(), rand.Reader, IdentityRekey{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,7 +322,7 @@ func TestSignerRotateLosesTheRace(t *testing.T) {
 		}
 	})
 	w := f.writes()
-	out, err := g.RotateApprovalKey(ctx, old.ID)
+	out, err := g.RotateApprovalKey(ctx, old.ID, IdentityRekey{})
 	f.set(func(f *fakeAPI) { f.onPut = nil })
 	if err != nil || !raced || out.Rotated || out.KeyID != won.ID || out.Previous != 0 || out.Generation != winner.Generation || f.writes() != w+1 {
 		t.Fatalf("after a lost race: %+v, %v, raced %v, %d writes", out, err, raced, f.writes()-w)

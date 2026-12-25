@@ -236,8 +236,9 @@ func TestKeyCustodyAlertRules(t *testing.T) {
 		"SandboxdTokenRecordRefused":        "critical",
 		"SandboxdTokenRecordsUnchecked":     "critical",
 		// The approved identity file on a remote cell's data nodes (#2168).
-		"SandboxdIdentityApprovalRefused": "critical",
-		"SandboxdIdentityWaiting":         "warning",
+		"SandboxdIdentityApprovalRefused":     "critical",
+		"SandboxdIdentityWaiting":             "warning",
+		"SandboxdIdentityApprovalUnpublished": "warning",
 		// Tokens made at a gateway (Phase 4i part 3b).
 		"SandboxdGatewayTokenCreateLimit": "warning",
 		"SandboxdGatewayRevokedListFull":  "critical",

@@ -104,9 +104,16 @@ func TestGatewayApprovalKeyRotation(t *testing.T) {
 	if _, err := store.Save(context.Background(), l, next); err != nil {
 		t.Fatal(err)
 	}
-	writes = rc.secretWrites()
-	if _, err := gw.RotateGatewayApprovalKey(op, out.KeyID); !errors.Is(err, ErrApprovalKeyIdentityApproved) || rc.secretWrites() != writes {
-		t.Fatalf("an approved identity file: %v, %d writes", err, rc.secretWrites()-writes)
+	// The rotation approves that file again under the new key only when
+	// its approval checks under the key going out; this one is not an
+	// approval at all, so the rotation runs and drops it rather than sign
+	// it (identity_approval_helm_test.go has the rekey of a real one).
+	rot, err := gw.RotateGatewayApprovalKey(op, out.KeyID)
+	if err != nil || !rot.Rotated || rot.IdentityVersion != 0 {
+		t.Fatalf("an unchecked identity floor: %+v, %v", rot, err)
+	}
+	if st := rc.secretState(); st.Identity != nil {
+		t.Fatalf("the rotation kept a floor no key approved: %+v", st.Identity)
 	}
 }
 

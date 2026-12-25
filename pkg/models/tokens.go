@@ -67,6 +67,10 @@ type GatewayApprovalKey struct {
 	// API token creates stop until the approval key is rotated or the
 	// reset acknowledged. 0 (left out) when none waits.
 	ResetPending uint64 `json:"reset_pending,omitempty"`
+	// IdentityVersion is a rotate's: the version that approves the
+	// customer's identity file again under the new key, the same bytes
+	// (rekey). 0 (left out) when the gateways held no approved file.
+	IdentityVersion uint64 `json:"identity_version,omitempty"`
 }
 
 // AckGatewaySignerResetRequest is the body of POST

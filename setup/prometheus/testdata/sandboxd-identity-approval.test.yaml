@@ -1,10 +1,12 @@
-# promtool unit tests for SandboxdIdentityApprovalRefused and
-# SandboxdIdentityWaiting (sandboxd-alerts.yml, #2168): a node's first
-# refusal of an identity file fires within 15 minutes, though its series is
-# born at 1 where increase() sees no rise; a later one fires through
-# increase(); what the node could not check yet, and the cell not having
-# the newest approval yet, never page; a node waiting for its first answer
-# warns after 10 minutes. alerts_test.go runs them when promtool is on PATH.
+# promtool unit tests for SandboxdIdentityApprovalRefused,
+# SandboxdIdentityWaiting and SandboxdIdentityApprovalUnpublished
+# (sandboxd-alerts.yml, #2168): a node's first refusal of an identity file
+# fires within 15 minutes, though its series is born at 1 where increase()
+# sees no rise; a later one fires through increase(); what the node could
+# not check yet, and the cell not having the newest approval yet, never
+# page; a node waiting for its first answer warns after 10 minutes; an
+# approval the cell has not taken warns after 20. alerts_test.go runs them
+# when promtool is on PATH.
 rule_files:
   - ../sandboxd-alerts.yml
 
@@ -104,4 +106,32 @@ tests:
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-waiting"
       - eval_time: 25m
         alertname: SandboxdIdentityWaiting
+        exp_alerts: []
+
+  # An approval the cell has not taken: the gauge counts the seconds since
+  # it. Over 15 minutes for 5 more, it warns; it clears once the cell
+  # takes it (the gauge goes to 0). A shorter wait never warns.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_identity_approval_unpublished_seconds{instance="gw1:8080",job="sandboxd"}'
+        values: '0x4 60+60x24 0x10'
+      - series: 'aerolvm_identity_approval_unpublished_seconds{instance="gw2:8080",job="sandboxd"}'
+        values: '0x4 60+60x10 0x24'
+    alert_rule_test:
+      - eval_time: 22m
+        alertname: SandboxdIdentityApprovalUnpublished
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: SandboxdIdentityApprovalUnpublished
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "gw1:8080"
+            exp_annotations:
+              summary: "an approved identity file has not reached the cell for 15 minutes"
+              description: "gw1:8080 holds an identity-file approval the cell has not taken for over 15 minutes. Nodes keep the file they use; a node that restarts waits for the approved one. The gateways send it again every pass."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-approval-unpublished"
+      - eval_time: 35m
+        alertname: SandboxdIdentityApprovalUnpublished
         exp_alerts: []

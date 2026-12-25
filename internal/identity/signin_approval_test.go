@@ -34,6 +34,14 @@ func helmApproval() SignInApproval {
 	return a
 }
 
+// rekeyApproval approves version 6's bytes again as version 7.
+func rekeyApproval() SignInApproval {
+	a := consoleApproval()
+	a.Source, a.ProposalID, a.Approver = SignInFromRekey, "", "node:gw-0"
+	a.ContentSHA256 = a.BaseSHA256
+	return a
+}
+
 func equalApproval(a, b SignInApproval) bool {
 	return a.Source == b.Source && a.Cell == b.Cell && a.ProposalID == b.ProposalID && a.BaseVersion == b.BaseVersion &&
 		a.BaseSHA256 == b.BaseSHA256 && a.Version == b.Version && a.ContentSHA256 == b.ContentSHA256 &&
@@ -53,7 +61,7 @@ func TestSignInApprovalRoundTrip(t *testing.T) {
 	// A name in any script prints safely.
 	named := consoleApproval()
 	named.Approver = "oidc:corp:José Müller 王"
-	for _, a := range []SignInApproval{consoleApproval(), helmApproval(), longest, named} {
+	for _, a := range []SignInApproval{consoleApproval(), helmApproval(), rekeyApproval(), longest, named} {
 		signed, err := SignSignInApproval(key, a)
 		if err != nil {
 			t.Fatalf("SignSignInApproval(%s): %v", a.Source, err)
@@ -75,10 +83,11 @@ func TestSignInApprovalRoundTrip(t *testing.T) {
 func TestSignInApprovalEncodeRefuses(t *testing.T) {
 	with := func(f func(*SignInApproval)) SignInApproval { a := consoleApproval(); f(&a); return a }
 	helm := func(f func(*SignInApproval)) SignInApproval { a := helmApproval(); f(&a); return a }
+	rekey := func(f func(*SignInApproval)) SignInApproval { a := rekeyApproval(); f(&a); return a }
 	west := time.FixedZone("west", -3600)
 	cases := map[string]SignInApproval{
 		"source 0":                 with(func(a *SignInApproval) { a.Source = 0 }),
-		"source 3":                 with(func(a *SignInApproval) { a.Source = 3 }),
+		"source 4":                 with(func(a *SignInApproval) { a.Source = 4 }),
 		"no cell":                  with(func(a *SignInApproval) { a.Cell = "" }),
 		"a long cell":              with(func(a *SignInApproval) { a.Cell = strings.Repeat("c", MaxCellLen+1) }),
 		"a cell with a space":      with(func(a *SignInApproval) { a.Cell = "sha256: x" }),
@@ -89,10 +98,15 @@ func TestSignInApprovalEncodeRefuses(t *testing.T) {
 		// A Helm change answers no proposal, so it cannot pose as the
 		// approval of one.
 		"helm naming a proposal": helm(func(a *SignInApproval) { a.ProposalID = "sip_1" }),
-		"version not base + 1":   with(func(a *SignInApproval) { a.Version = 9 }),
-		"version equal to base":  with(func(a *SignInApproval) { a.Version = a.BaseVersion }),
-		"version below base":     with(func(a *SignInApproval) { a.Version = a.BaseVersion - 1 }),
-		"base at the top":        with(func(a *SignInApproval) { a.BaseVersion, a.Version = math.MaxUint64, 0 }),
+		// A rekey changes nothing in force: no proposal, a version as its
+		// base, and that version's bytes.
+		"rekey naming a proposal": rekey(func(a *SignInApproval) { a.ProposalID = "sip_1" }),
+		"rekey of version 0":      rekey(func(a *SignInApproval) { a.BaseVersion, a.BaseSHA256, a.Version = 0, [32]byte{}, 1 }),
+		"rekey of other bytes":    rekey(func(a *SignInApproval) { a.ContentSHA256 = sha256.Sum256([]byte("version: 2\n")) }),
+		"version not base + 1":    with(func(a *SignInApproval) { a.Version = 9 }),
+		"version equal to base":   with(func(a *SignInApproval) { a.Version = a.BaseVersion }),
+		"version below base":      with(func(a *SignInApproval) { a.Version = a.BaseVersion - 1 }),
+		"base at the top":         with(func(a *SignInApproval) { a.BaseVersion, a.Version = math.MaxUint64, 0 }),
 		// The chain: every base but the installed Helm file is named by
 		// its hash, and that file by none.
 		"a base with no hash":    with(func(a *SignInApproval) { a.BaseSHA256 = [32]byte{} }),
@@ -266,7 +280,7 @@ func TestSignInApprovalLayout(t *testing.T) {
 	if got, err := encodeSignInApproval(a); err != nil || !bytes.Equal(got, want) {
 		t.Fatalf("payload = %x, %v\nwant      %x", got, err, want)
 	}
-	for s, name := range map[SignInSource]string{SignInFromConsole: "console", SignInFromHelm: "helm", 7: "source-7"} {
+	for s, name := range map[SignInSource]string{SignInFromConsole: "console", SignInFromHelm: "helm", SignInFromRekey: "rekey", 7: "source-7"} {
 		if s.String() != name {
 			t.Errorf("SignInSource(%d) = %q, want %q", s, s.String(), name)
 		}

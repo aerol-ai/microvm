@@ -499,11 +499,31 @@ func Classify(err error) Classification {
 		return Classification{Status: http.StatusConflict, Message: service.ErrApprovalKeyAtGateway.Error()}
 	case errors.Is(err, service.ErrApprovalKeyIdentityApproved):
 		return Classification{Status: http.StatusConflict, Message: service.ErrApprovalKeyIdentityApproved.Error()}
+	case errors.Is(err, service.ErrApprovalKeyIdentityUnchecked):
+		// The text names the version the gateway uses and the Secret's.
+		return Classification{Status: http.StatusConflict, Message: err.Error()}
 	case errors.Is(err, service.ErrApprovalKeyInvalid):
 		return Classification{Status: http.StatusBadRequest, Message: service.ErrApprovalKeyInvalid.Error()}
 	case errors.Is(err, service.ErrApprovalKeyUnavailable):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Log: true, LogLevel: slog.LevelWarn,
 			Message: service.ErrApprovalKeyUnavailable.Error()}
+	// The customer's approval of a remote cell's identity file (Phase 4i
+	// part 2, #2168). The texts carry what to do next, never a file.
+	case errors.Is(err, service.ErrSignInApprovalsOff):
+		return Classification{Status: http.StatusNotFound, Message: service.ErrSignInApprovalsOff.Error()}
+	case errors.Is(err, service.ErrSignInApproverCaller):
+		return Classification{Status: http.StatusForbidden, Message: service.ErrSignInApproverCaller.Error()}
+	case errors.Is(err, service.ErrSignInProposalNotFound):
+		return Classification{Status: http.StatusNotFound, Message: service.ErrSignInProposalNotFound.Error()}
+	case errors.Is(err, service.ErrSignInApprovalInvalid):
+		return Classification{Status: http.StatusBadRequest, Message: err.Error()}
+	case errors.Is(err, service.ErrSignInApprovalStale), errors.Is(err, service.ErrSignInApprovalRefused),
+		errors.Is(err, service.ErrSignInRecoveryOnly), errors.Is(err, service.ErrSignInApprovalChecks):
+		return Classification{Status: http.StatusConflict, Message: err.Error()}
+	case errors.Is(err, service.ErrSignInApprovalExpired):
+		return Classification{Status: http.StatusGone, Message: err.Error()}
+	case errors.Is(err, service.ErrSignInApprovalUnavailable):
+		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 30, Log: true, LogLevel: slog.LevelWarn, Message: err.Error()}
 	// A rolled-back signer Secret's reset, acknowledged (part 3b-4b).
 	case errors.Is(err, service.ErrGatewayResetInvalid):
 		return Classification{Status: http.StatusBadRequest, Message: service.ErrGatewayResetInvalid.Error()}

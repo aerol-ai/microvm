@@ -88,7 +88,7 @@ func (d *gatewayDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = conn.Close()
 			return
 		}
-		_ = json.NewEncoder(w).Encode(models.GatewayApprovalKey{KeyID: d.key, Generation: 8, Rotated: true, PreviousKeyID: prev})
+		_ = json.NewEncoder(w).Encode(models.GatewayApprovalKey{KeyID: d.key, Generation: 8, Rotated: true, PreviousKeyID: prev, IdentityVersion: 4})
 	default:
 		http.NotFound(w, r)
 	}
@@ -175,6 +175,7 @@ func TestGatewaySignerCLI(t *testing.T) {
 	d.set(func(d *gatewayDaemon) { d.drop = 2 })
 	code, out, errOut := run("rotate-approval-key", "--yes")
 	if code != 0 || !strings.HasPrefix(out, "rotating approval key 1073741825 (generation 7)\n") || !strings.Contains(out, "approval key rotated: 1073741832 replaced 1073741825 (generation 8)") ||
+		!strings.Contains(out, "approved again under the new key as version 4") ||
 		strings.Join(d.sent(), ",") != "1073741825,1073741825,1073741825" {
 		t.Fatalf("a rotate: %d %q %q, sent %v", code, out, errOut, d.sent())
 	}

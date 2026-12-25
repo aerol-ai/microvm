@@ -34,7 +34,7 @@ import (
 // may hold MaxFileBytes. It names its cell, as a token record does.
 //
 //	format          1 byte: 1
-//	source          1 byte: 1 console, 2 helm
+//	source          1 byte: 1 console, 2 helm, 3 rekey
 //	base            8 bytes: the version it was made against, big-endian
 //	base sha256     32 bytes: SHA-256 of the base version's file; all zero
 //	                for base 0, the Helm file before any approval
@@ -82,6 +82,13 @@ const (
 	// SignInFromHelm: a change to the customer's own Helm ConfigMap, which
 	// a gateway signed as the next version.
 	SignInFromHelm SignInSource = 2
+	// SignInFromRekey: the version before it, the same bytes, approved
+	// again under a new approval key. A gateway makes it when the old key
+	// goes: in the same write as an approval-key rotation, or after a
+	// wiped Secret lost the key, for a version that gateway had checked
+	// under it. It changes nothing in force; it moves the file to a key
+	// the nodes still hold.
+	SignInFromRekey SignInSource = 3
 )
 
 func (s SignInSource) String() string {
@@ -90,6 +97,8 @@ func (s SignInSource) String() string {
 		return "console"
 	case SignInFromHelm:
 		return "helm"
+	case SignInFromRekey:
+		return "rekey"
 	}
 	return "source-" + strconv.Itoa(int(s))
 }
@@ -216,6 +225,17 @@ func (a SignInApproval) check() error {
 		// A Helm change answers no proposal: an id would claim one.
 		if a.ProposalID != "" {
 			return fmt.Errorf("%w: a helm approval names proposal %q", ErrMalformedApproval, a.ProposalID)
+		}
+	case SignInFromRekey:
+		// A rekey approves the bytes already approved, so it can carry no
+		// change: the same hash as its base, which must be a version.
+		switch {
+		case a.ProposalID != "":
+			return fmt.Errorf("%w: a rekey names proposal %q", ErrMalformedApproval, a.ProposalID)
+		case a.BaseVersion == 0:
+			return fmt.Errorf("%w: a rekey of version 0, which no approval covers", ErrMalformedApproval)
+		case a.ContentSHA256 != a.BaseSHA256:
+			return fmt.Errorf("%w: a rekey whose content hash is not its base's", ErrMalformedApproval)
 		}
 	default:
 		return fmt.Errorf("%w: unknown %s", ErrMalformedApproval, a.Source)

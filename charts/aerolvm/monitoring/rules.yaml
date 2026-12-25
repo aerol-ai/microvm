@@ -784,6 +784,17 @@ groups:
           description: "{{ $labels.instance }} has had no answer on the approved identity file for 10 minutes, so it uses no identity file: sign-in through an identity provider gets 503 on it. API tokens and the operator token still work. It ends on the first answer from the cell or a gateway that knows."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-waiting"
 
+      - alert: SandboxdIdentityApprovalUnpublished
+        expr: max by (instance) (aerolvm_identity_approval_unpublished_seconds) > 900
+        for: 5m
+        labels:
+          severity: warning
+          component: key-custody
+        annotations:
+          summary: "an approved identity file has not reached the cell for 15 minutes"
+          description: "{{ $labels.instance }} holds an identity-file approval the cell has not taken for over 15 minutes. Nodes keep the file they use; a node that restarts waits for the approved one. The gateways send it again every pass."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-approval-unpublished"
+
       - alert: SandboxdGatewayTokenCreateLimit
         expr: |
           sum by (instance) (increase(aerolvm_gateway_token_creates_refused_total{key=~"create_limit|cell_limit"}[15m])) > 0

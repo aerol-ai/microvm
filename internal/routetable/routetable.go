@@ -465,6 +465,15 @@ var apiRows = map[string]Row{
 	"PUT /v1/identity/roles/{tag}":    admin,
 	"DELETE /v1/identity/roles/{tag}": admin,
 	"POST /v1/identity/keys/rotate":   admin,
+	// The customer's approval of a remote cell's identity file, at the
+	// signer gateway that keeps the approval key: never a ticket, never
+	// the cell (internal/service identity_approval.go).
+	"GET /v1/identity/signin/proposals":               call,
+	"GET /v1/identity/signin/proposals/{id}":          call,
+	"POST /v1/identity/signin/proposals/{id}/approve": admin,
+	"GET /v1/identity/signin/file":                    call,
+	"GET /v1/identity/signin/helm":                    call,
+	"POST /v1/identity/signin/helm/approve":           admin,
 
 	// Fleet admin: reads.
 	"GET /v1/cluster/brake":    call,
