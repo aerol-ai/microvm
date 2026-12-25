@@ -26,11 +26,12 @@ func TestUncarryShape(t *testing.T) {
 		want error
 	}{
 		"the admin's uncarry (service.UncarryAPITokens)": {APITokenWriteRequest{Uncarry: &TokenUncarryRequest{IDs: []string{"tok_1"}}}, nil},
-		"with a revoke":    {APITokenWriteRequest{Uncarry: lift, Delete: true, ID: "tok_1"}, identity.ErrTokenUncarryInvalid},
-		"with signed-only": {APITokenWriteRequest{Uncarry: lift, SignedOnly: true}, identity.ErrTokenUncarryInvalid},
-		"with an id":       {APITokenWriteRequest{Uncarry: lift, ID: "tok_1"}, identity.ErrTokenUncarryInvalid},
-		"with a token":     {APITokenWriteRequest{Uncarry: lift, Token: identity.TokenRecord{ID: "tok_1"}}, identity.ErrTokenUncarryInvalid},
-		"with a signature": {APITokenWriteRequest{Uncarry: lift, Token: identity.TokenRecord{Signed: []byte("sig")}}, identity.ErrTokenUncarryInvalid},
+		"with a revoke":      {APITokenWriteRequest{Uncarry: lift, Delete: true, ID: "tok_1"}, identity.ErrTokenUncarryInvalid},
+		"with a bare delete": {APITokenWriteRequest{Uncarry: lift, Delete: true}, identity.ErrTokenUncarryInvalid},
+		"with signed-only":   {APITokenWriteRequest{Uncarry: lift, SignedOnly: true}, identity.ErrTokenUncarryInvalid},
+		"with an id":         {APITokenWriteRequest{Uncarry: lift, ID: "tok_1"}, identity.ErrTokenUncarryInvalid},
+		"with a token":       {APITokenWriteRequest{Uncarry: lift, Token: identity.TokenRecord{ID: "tok_1"}}, identity.ErrTokenUncarryInvalid},
+		"with a signature":   {APITokenWriteRequest{Uncarry: lift, Token: identity.TokenRecord{Signed: []byte("sig")}}, identity.ErrTokenUncarryInvalid},
 	} {
 		if err := uncarryShape(tc.req); !errors.Is(err, tc.want) || (tc.want == nil) != (err == nil) {
 			t.Errorf("%s: %v, want %v", name, err, tc.want)
