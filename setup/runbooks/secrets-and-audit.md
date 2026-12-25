@@ -1341,6 +1341,15 @@ and a cell that has not taken the gateways' newest approval yet
 (`below_floor`) are counted but not paged. A node that waits for a file
 because of them shows in [Identity waiting](#identity-waiting).
 
+A node that uses an approved version never goes back to the Helm file
+when a source answers that the cell holds no approved file. That answer
+is not signed. The node keeps its version, counts the answer in
+`aerolvm_identity_none_while_held_total` (not paged), and logs "it keeps
+it" at most once a minute, with the version and the source. A few counts
+right after a new version are a gateway that has not read the cell since.
+A count that keeps rising means the cell, or a gateway, went back: treat
+it as `older` in step 2.
+
 ### Identity waiting
 
 `SandboxdIdentityWaiting`: a gateway or worker of a remote cell has waited
