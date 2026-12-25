@@ -186,6 +186,111 @@ func TestOwedRetrySkipsAPortTakenAgain(t *testing.T) {
 	}
 }
 
+// The wait goes back to owedRetryMin after a tick that finds nothing
+// owed, even while retries were backing off: the next port to become
+// owed is retried within owedRetryMin, not after the long wait.
+func TestOwedRetryWaitResetsWhenNothingIsOwed(t *testing.T) {
+	fl := &flakyFlush{fail: true}
+	f := New(newMem(), fl.flush)
+	if err := f.Ensure(22000, dnat("10.0.0.5:5432", true)); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Remove(22000)
+	clk, _ := startRetries(t, f)
+	clk.next(t)
+	for _, want := range []time.Duration{time.Minute, 2 * time.Minute} {
+		if d := clk.tick(t); d != want {
+			t.Fatalf("wait after a failed retry = %v, want %v", d, want)
+		}
+	}
+	// Ensure takes the only owed port back, so nothing is owed.
+	if err := f.Ensure(22000, dnat("10.0.0.9:5432", true)); err != nil {
+		t.Fatal(err)
+	}
+	if d := clk.tick(t); d != owedRetryMin {
+		t.Fatalf("wait after a tick with nothing owed = %v, want %v", d, owedRetryMin)
+	}
+	if got := fl.flushed(); len(got) != 0 {
+		t.Fatalf("flushed %v, want nothing", got)
+	}
+}
+
+// A tick takes the forwarder's lock once per owed port, not once for them
+// all: each flush dumps the whole conntrack table, so an Ensure that
+// waited for every owed port's flush would wait for many dumps. Here an
+// Ensure of the last owed port comes during the first port's flush. It
+// gets the lock between two ports, and the tick then skips that port,
+// which has a target again.
+func TestOwedRetryLetsEnsureInBetweenPorts(t *testing.T) {
+	ports := []int{22000, 22001, 22002, 22003, 22004}
+	last := ports[len(ports)-1]
+	failing := true
+	started, release := make(chan int, len(ports)), make(chan struct{})
+	f := New(newMem(), func(hp int) error {
+		if failing {
+			return errors.New("operation not permitted")
+		}
+		started <- hp
+		<-release
+		return nil
+	})
+	for _, hp := range ports {
+		if err := f.Ensure(hp, dnat("10.0.0.5:5432", true)); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Remove(hp)
+	}
+	failing = false // set before the loop starts, so the loop reads it after
+	clk, _ := startRetries(t, f)
+	clk.next(t)
+	select {
+	case clk.fire <- time.Time{}:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the retry loop is not waiting")
+	}
+	var flushed []int
+	select {
+	case hp := <-started:
+		flushed = append(flushed, hp)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the retry did not flush")
+	}
+	ensured := make(chan error, 1)
+	go func() { ensured <- f.Ensure(last, dnat("10.0.0.9:5432", true)) }()
+	// Exactly one flush waits for release at the top of each pass. Each is
+	// held long enough that the waiting Ensure passes sync.Mutex's 1 ms
+	// starvation bound, so it gets the lock at the next release at the
+	// latest.
+	for done := false; !done; {
+		time.Sleep(20 * time.Millisecond)
+		release <- struct{}{}
+		select {
+		case err := <-ensured:
+			if err != nil {
+				t.Fatal(err)
+			}
+			done = true
+		case hp := <-started:
+			flushed = append(flushed, hp)
+		case <-time.After(5 * time.Second):
+			t.Fatal("neither Ensure returned nor the next port was flushed")
+		}
+	}
+	close(release)
+	if d := clk.next(t); d != owedRetryMin {
+		t.Fatalf("wait after the tick = %v, want %v", d, owedRetryMin)
+	}
+	for len(started) > 0 {
+		flushed = append(flushed, <-started)
+	}
+	if slices.Contains(flushed, last) {
+		t.Fatalf("flushed %v: %d was flushed after Ensure waited for it, so Ensure waited for the whole tick", flushed, last)
+	}
+	if got := f.Owed(); len(got) != 0 {
+		t.Fatalf("still owed %v", got)
+	}
+}
+
 // A retry holds the forwarder's lock while it flushes, as Reconcile does:
 // an Ensure that comes during the flush waits for it. Without the lock, a
 // retry that read the owed set could flush a port that Ensure gives a new

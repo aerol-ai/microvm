@@ -9,15 +9,18 @@ package hostport
 //
 // RetryOwedFlushes is a slow loop beside the forwarder. While nothing is
 // owed, a tick only reads the size of the set. While something is, a tick
-// flushes it the way Reconcile does: under f.mu, so a port that gets a
-// target again between ticks is never flushed by a retry (owed.go says
-// why). An Ensure that comes during that flush waits for it, as it waits
-// for Reconcile's. This happens only while something is owed and at most
-// once per wait, and a flush that keeps failing usually fails at once
-// (the kernel refuses the request). A retry that fails doubles the wait,
-// up to owedRetryMax. One that works, or that finds nothing owed, goes
-// back to owedRetryMin. The gauge, the file and the rate-limited log line
-// move as they do for any other flush.
+// flushes each owed port under f.mu, checking first that it is still
+// owed, so a port that gets a target again is never flushed by a retry
+// (owed.go says why). The tick takes f.mu once per port, not once for
+// them all: each flush dumps the whole conntrack table, and with many
+// ports owed one hold for all of them would keep every Ensure and Remove
+// on the node waiting for every dump. This way an Ensure waits for at
+// most about one port's flush. A flush that keeps failing usually fails
+// at once (the kernel refuses the request), and a tick stops at the first
+// port that fails. A retry that fails doubles the wait, up to
+// owedRetryMax. One that works, or that finds nothing owed, goes back to
+// owedRetryMin. The gauge, the file and the rate-limited log line move as
+// they do for any other flush.
 
 import (
 	"context"
@@ -47,15 +50,32 @@ func (f *Forwarder) RetryOwedFlushes(ctx context.Context) {
 	}
 }
 
-// retryOwed is one tick: it flushes what is owed and returns the next wait.
+// retryOwed is one tick: it flushes what was owed when it began, one port
+// at a time, and returns the next wait. A port owed after that waits for
+// the next tick.
 func (f *Forwarder) retryOwed(wait time.Duration) time.Duration {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	if len(f.owed) == 0 {
-		return owedRetryMin
-	}
-	if f.flushOwedLocked() != nil {
-		return min(2*wait, owedRetryMax)
+	ports := f.owedLocked()
+	f.mu.Unlock()
+	for _, hp := range ports {
+		if f.retryOwedPort(hp) != nil {
+			return min(2*wait, owedRetryMax)
+		}
 	}
 	return owedRetryMin
+}
+
+// retryOwedPort flushes hp under f.mu if it is still owed.
+func (f *Forwarder) retryOwedPort(hp int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.owed[hp] {
+		return nil
+	}
+	defer f.settleOwedLocked()
+	if err := f.flush(hp); err != nil {
+		return f.flushFailedLocked(hp, err)
+	}
+	delete(f.owed, hp)
+	return nil
 }
