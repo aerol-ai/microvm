@@ -454,6 +454,19 @@ func TestLargestStateFitsTheSecret(t *testing.T) {
 	}
 	next, _ := identity.Pending()
 	s.IdentityKeys, s.IdentityAutoPromote = &identity, next.ID
+	// A full revoked log: every change it keeps, with every id it keeps,
+	// at the largest numbers.
+	s.RevokedLog = []RevokedChange{{RevokedMark: RevokedMark{Version: ^uint64(0) - MaxRevokedLog + 1, Tag: ^uint64(0)}}}
+	for i := 1; i < MaxRevokedLog; i++ {
+		c := RevokedChange{RevokedMark: RevokedMark{Version: s.RevokedLog[i-1].Version + 1, Tag: ^uint64(0)}}
+		for j := range MaxRevokedLogIDs / (MaxRevokedLog - 1) {
+			c.IDs = append(c.IDs, fmt.Sprintf("tok_%012d", (i-1)*(MaxRevokedLogIDs/(MaxRevokedLog-1))+j))
+		}
+		s.RevokedLog = append(s.RevokedLog, c)
+	}
+	if n := loggedIDs(s.RevokedLog); n < MaxRevokedLogIDs-MaxRevokedLog {
+		t.Fatalf("the log holds %d ids", n)
+	}
 	ring := dataRing(t)
 	sealed, _, err := Seal(ring, testWhere, s)
 	if err != nil {
@@ -464,6 +477,7 @@ func TestLargestStateFitsTheSecret(t *testing.T) {
 	if limit := kubeMaxSecretBytes * 3 / 4; len(sealed) > limit {
 		t.Fatalf("the largest state seals to %d bytes, over %d (a Secret holds %d)", len(sealed), limit, kubeMaxSecretBytes)
 	}
+	t.Logf("the largest state seals to %d bytes (a Secret holds %d)", len(sealed), kubeMaxSecretBytes)
 	if got, _, err := Open(ring, testWhere, sealed); err != nil || len(got.Revoked) != MaxRevoked {
 		t.Fatalf("Open of the largest state = %d revoked, %v", len(got.Revoked), err)
 	}
@@ -490,11 +504,21 @@ func TestOpenGoldenJSON(t *testing.T) {
 	wantV1.Version = 1
 	wantV2 := goodStateV2()
 	wantV2.Version = 2
+	// Version 4 adds the revoked list's log; v3's fields have their own
+	// literal (identity_test.go).
+	log := `"revoked_log":[{"version":7,"tag":77},{"version":8,"tag":88,"ids":["tok_ba9876543210"]}]`
+	v4 := `{"version":4,` + strings.TrimSuffix(strings.TrimPrefix(v2, `{"version":2,`), `}`) + `,` + log + `}`
+	wantV4 := goodStateV2()
+	wantV4.Version = 4
+	wantV4.RevokedLog = []RevokedChange{
+		{RevokedMark: RevokedMark{Version: 7, Tag: 77}},
+		{RevokedMark: RevokedMark{Version: 8, Tag: 88}, IDs: []string{"tok_ba9876543210"}},
+	}
 	ring := dataRing(t)
 	for name, tc := range map[string]struct {
 		plain string
 		want  State
-	}{"version 1": {v1, wantV1}, "version 2": {v2, wantV2}} {
+	}{"version 1": {v1, wantV1}, "version 2": {v2, wantV2}, "version 4": {v4, wantV4}} {
 		sealed, err := ring.EncryptWithAAD([]byte(tc.plain), stateAAD(testWhere))
 		if err != nil {
 			t.Fatal(err)
@@ -515,5 +539,12 @@ func TestOpenGoldenJSON(t *testing.T) {
 	plain, _, err := ring.OpenWithKeyID(sealed, stateAAD(testWhere))
 	if err != nil || string(plain) != want {
 		t.Fatalf("Seal wrote:\n%s\nwant:\n%s\n(%v)", plain, want, err)
+	}
+	// The log, written: the version 4 literal.
+	if sealed, _, err = Seal(ring, testWhere, wantV4); err != nil {
+		t.Fatal(err)
+	}
+	if plain, _, err = ring.OpenWithKeyID(sealed, stateAAD(testWhere)); err != nil || string(plain) != v4 {
+		t.Fatalf("Seal wrote:\n%s\nwant:\n%s\n(%v)", plain, v4, err)
 	}
 }

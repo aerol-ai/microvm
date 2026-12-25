@@ -5,9 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/gatewaysigner"
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 )
 
@@ -110,16 +110,16 @@ func gatewayKeysWriteStatus(err error) int {
 	return http.StatusServiceUnavailable
 }
 
-// revokedAfter reads cluster.RevokedAfterParam: the Secret generation
-// whose revoked list the reader holds, 0 when it holds none.
-func revokedAfter(r *http.Request) (uint64, error) {
-	v := r.URL.Query().Get(cluster.RevokedAfterParam)
-	if v == "" {
-		return 0, nil
+// revokedAfter reads cluster.RevokedAfterParam: the revoked list's
+// version the reader holds, nil when it holds none.
+func revokedAfter(r *http.Request) (*gatewaysigner.RevokedMark, error) {
+	q := r.URL.Query()
+	if !q.Has(cluster.RevokedAfterParam) {
+		return nil, nil
 	}
-	n, err := strconv.ParseUint(v, 10, 64)
+	m, err := gatewaysigner.ParseRevokedMark(q.Get(cluster.RevokedAfterParam))
 	if err != nil {
-		return 0, fmt.Errorf("%s must be a whole number", cluster.RevokedAfterParam)
+		return nil, fmt.Errorf("%s must be <version>.<tag>", cluster.RevokedAfterParam)
 	}
-	return n, nil
+	return &m, nil
 }

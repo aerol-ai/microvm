@@ -118,9 +118,9 @@ const (
 	// version on a split cell (internal/identity SignInApproval; Phase 4i).
 	KindSignInApproval = "signin-approval"
 	// KindRevokedTokens is a split cell's list of API tokens the customer's
-	// gateways revoked, as one gateway Secret generation holds it, signed by
-	// the data ring so a worker takes it from no one else
-	// (internal/gatewaysigner SignRevoked; Phase 4i).
+	// gateways revoked, whole or as the changes between two of its
+	// versions, signed by the data ring so a worker takes it from no one
+	// else (internal/gatewaysigner SignRevoked; Phase 4i).
 	KindRevokedTokens = "revoked-tokens"
 )
 

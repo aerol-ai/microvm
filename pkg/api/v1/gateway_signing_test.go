@@ -154,7 +154,7 @@ func TestGatewayKeysReadAtAGateway(t *testing.T) {
 	}
 	h := signerGatewayHandlers(t, true)
 	// A sandbox-token entry and an approval entry, and the Secret's
-	// revoked list (none yet) signed at its generation, for a reader that
+	// revoked list (none yet) signed at its version, for a reader that
 	// holds no list.
 	rr := read(h, "")
 	var got cluster.GatewayKeysAnswer
@@ -162,13 +162,16 @@ func TestGatewayKeysReadAtAGateway(t *testing.T) {
 		len(got.Revoked) != 0 || len(got.RevokedSigned) == 0 {
 		t.Fatalf("a signer gateway = %d %s", rr.Code, rr.Body.String())
 	}
-	// A reader that holds generation 1's list gets the entries alone.
-	rr = read(h, "?"+cluster.RevokedAfterParam+"=1")
-	got = cluster.GatewayKeysAnswer{}
-	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &got) != nil || len(got.Entries) != 2 || got.RevokedSigned != nil {
-		t.Fatalf("revoked_after=1 = %d %s", rr.Code, rr.Body.String())
+	// A reader that holds the list's version (0.0: no revoke yet) gets the
+	// entries alone; one that holds another gets the list again.
+	for q, list := range map[string]bool{"0.0": false, "1.1": true} {
+		rr = read(h, "?"+cluster.RevokedAfterParam+"="+q)
+		got = cluster.GatewayKeysAnswer{}
+		if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &got) != nil || len(got.Entries) != 2 || (got.RevokedSigned != nil) != list {
+			t.Fatalf("revoked_after=%s = %d %s", q, rr.Code, rr.Body.String())
+		}
 	}
-	for _, bad := range []string{"-1", "x", "1.5", "18446744073709551616"} {
+	for _, bad := range []string{"", "1", "x.1", "-1.2", "1.2.3", "18446744073709551616.1"} {
 		if rr := read(h, "?"+cluster.RevokedAfterParam+"="+bad); rr.Code != http.StatusBadRequest {
 			t.Fatalf("revoked_after=%s = %d %s", bad, rr.Code, rr.Body.String())
 		}

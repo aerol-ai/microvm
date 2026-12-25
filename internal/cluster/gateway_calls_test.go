@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"strconv"
 	"sync/atomic"
 	"testing"
 
@@ -25,10 +24,16 @@ func gatewayPeer(t *testing.T, ca *ClusterCA, nodeID, role string, status int, c
 		}
 		switch r.URL.Path {
 		case PublicInternalGatewayKeysPath:
-			// A signer gateway at generation 3 sends its revoked list to a
-			// reader that holds an older one.
+			// A signer gateway whose revoked list is at version 3.33 sends
+			// the list to a reader that names another version, or none. An
+			// empty one is refused, as the route does.
+			q := r.URL.Query()
+			if q.Has(RevokedAfterParam) && q.Get(RevokedAfterParam) == "" {
+				http.Error(w, "bad revoked_after", http.StatusBadRequest)
+				return
+			}
 			out := GatewayKeysAnswer{GatewayKeys: GatewayKeys{Generation: 3, Entries: [][]byte{[]byte(nodeID)}}}
-			if after, err := strconv.ParseUint(r.URL.Query().Get(RevokedAfterParam), 10, 64); err == nil && after < 3 {
+			if q.Get(RevokedAfterParam) != "3.33" {
 				out.Revoked = map[string]int64{"tok_0123456789ab": 2_000_000_000}
 			}
 			_ = json.NewEncoder(w).Encode(out)
@@ -60,7 +65,7 @@ func TestGatewayCallsGoOnlyToProvenGateways(t *testing.T) {
 	ctx := context.Background()
 
 	alone := signingAgent(base, gw("wkr-other", workerURL), gw("srv-1", serverURL))
-	if got, err := alone.FetchGatewayKeysFromGateways(ctx, 0); !errors.Is(err, ErrPeerCertNotGateway) || got.Generation != 0 {
+	if got, err := alone.FetchGatewayKeysFromGateways(ctx, ""); !errors.Is(err, ErrPeerCertNotGateway) || got.Generation != 0 {
 		t.Fatalf("a non-gateway answered the feed: %+v, %v", got, err)
 	}
 	if _, err := alone.SignSandboxTokenAtGateway(ctx, SandboxTokenSignRequest{Claims: json.RawMessage(`{}`)}); !errors.Is(err, ErrPeerCertNotGateway) {
@@ -69,12 +74,12 @@ func TestGatewayCallsGoOnlyToProvenGateways(t *testing.T) {
 
 	both := signingAgent(base, gw("wkr-other", workerURL), gw("srv-1", serverURL), gw("gw-1", gatewayURL))
 	for i := range 20 {
-		// The reader names the generation of the revoked list it holds;
-		// the list comes only while that is below the gateway's.
-		after := uint64(i % 4)
+		// The reader names the version of the revoked list it holds, or
+		// none; the list comes unless that is the gateway's.
+		after := []string{"", "1.11", "3.33", "3.34"}[i%4]
 		got, err := both.FetchGatewayKeysFromGateways(ctx, after)
-		if err != nil || got.Generation != 3 || string(got.Entries[0]) != "gw-1" || (len(got.Revoked) == 1) != (after < 3) {
-			t.Fatalf("feed after %d = %+v, %v", after, got, err)
+		if err != nil || got.Generation != 3 || string(got.Entries[0]) != "gw-1" || (len(got.Revoked) == 1) != (after != "3.33") {
+			t.Fatalf("feed after %q = %+v, %v", after, got, err)
 		}
 		resp, err := both.SignSandboxTokenAtGateway(ctx, SandboxTokenSignRequest{Claims: json.RawMessage(`{}`)})
 		if err != nil || resp.Token != "avmst_gw-1" {
@@ -106,11 +111,11 @@ func TestGatewayCallsPassOverAGatewayWithNoState(t *testing.T) {
 
 	a := signingAgent(base, gw("gw-busy", busyURL), gw("gw-gone", goneURL), gw("gw-good", goodURL))
 	for range 10 {
-		if got, err := a.FetchGatewayKeysFromGateways(ctx, 0); err != nil || string(got.Entries[0]) != "gw-good" {
+		if got, err := a.FetchGatewayKeysFromGateways(ctx, ""); err != nil || string(got.Entries[0]) != "gw-good" {
 			t.Fatalf("feed = %+v, %v", got, err)
 		}
 	}
-	if _, err := signingAgent(base, gw("gw-busy", busyURL)).FetchGatewayKeysFromGateways(ctx, 0); !isStatus(err, http.StatusServiceUnavailable) {
+	if _, err := signingAgent(base, gw("gw-busy", busyURL)).FetchGatewayKeysFromGateways(ctx, ""); !isStatus(err, http.StatusServiceUnavailable) {
 		t.Fatalf("only a busy gateway: %v", err)
 	}
 
@@ -186,10 +191,10 @@ func TestGatewayMembers(t *testing.T) {
 	if len(got) != 2 || !got["gw-1"] || !got["mixed-1"] {
 		t.Fatalf("gateway members = %v", got)
 	}
-	if _, err := signingAgent(base, members[:6]...).FetchGatewayKeysFromGateways(ctx, 0); !errors.Is(err, ErrNoGateway) {
+	if _, err := signingAgent(base, members[:6]...).FetchGatewayKeysFromGateways(ctx, ""); !errors.Is(err, ErrNoGateway) {
 		t.Fatalf("no gateway: %v", err)
 	}
-	if _, err := signingAgent(nil, gw("gw-1", url)).FetchGatewayKeysFromGateways(ctx, 0); !errors.Is(err, ErrPeerCertNotGateway) {
+	if _, err := signingAgent(nil, gw("gw-1", url)).FetchGatewayKeysFromGateways(ctx, ""); !errors.Is(err, ErrPeerCertNotGateway) {
 		t.Fatalf("no internal client: %v", err)
 	}
 	if err := signingAgent(base, gw("gw-1", url)).doGatewayJSON(ctx, http.MethodPost, PublicInternalSandboxTokenSignPath, make(chan int), nil); err == nil {
