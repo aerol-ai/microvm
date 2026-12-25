@@ -64,7 +64,7 @@ func TestEnsurePVCLaysOutTheRaftLogOnce(t *testing.T) {
 			c := testCluster()
 			c.Spec.Servers.LogStorage = tc.logStorage
 			r, _, cl := clusterRig(t, c, tc.have...)
-			err := r.ensurePVC(context.Background(), c, node)
+			err := r.ensurePVC(context.Background(), c, node, nil)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("ensurePVC = %v; want %q", err, tc.wantErr)
@@ -97,7 +97,7 @@ func TestEnsurePVCLaysOutTheRaftLogOnce(t *testing.T) {
 				}
 			}
 			// Again: nothing changes.
-			if err := r.ensurePVC(context.Background(), c, node); err != nil {
+			if err := r.ensurePVC(context.Background(), c, node, nil); err != nil {
 				t.Fatalf("second ensurePVC: %v", err)
 			}
 		})

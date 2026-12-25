@@ -341,6 +341,66 @@ If the run stops part way (the pod or the machine died), sandboxd refuses
 to start on this disk, and says so. Run the same command again. It starts
 over and ends the same as one clean run.
 
+### On Kubernetes: servers.restoreFrom
+
+On Kubernetes the operator runs the restore. Make the new AerolCluster with
+the old cell's name, in the old cell's namespace, and with
+`spec.servers.restoreFrom` (the chart's `cluster.servers.restoreFrom`):
+
+```yaml
+spec:
+  servers:
+    restoreFrom:
+      id: r1                        # names this restore
+      volume:                       # any pod volume that holds the file
+        persistentVolumeClaim: { claimName: backups }
+      file: sandboxd-server-0.tar.gz  # its path in the volume
+      sha256: <the archive's SHA-256>
+      clusterID: sha256:<the cell's cluster ID>
+      nodeCertSecret: server-0-tls  # with spec.security.externalCA only
+```
+
+Set it only when you make the AerolCluster. The API server refuses it on
+an AerolCluster that exists, and refuses any change to it.
+
+With `spec.security.externalCA`, first make the Secret `nodeCertSecret`
+names from the backup's `node-tls/` files: `ca.crt`, `node.crt` as
+`tls.crt`, and `node.key` as `tls.key`. The operator checks it before it
+writes anything: the first certificate in `ca.crt` must hash to
+`clusterID`, and `tls.crt` must be server 0's certificate, signed by that
+CA, on the key in `tls.key`, an ECDSA P-256 key.
+
+Then the operator:
+
+1. Makes server 0's new data claim (and log claim, with
+   `spec.servers.logStorage`). It refuses a claim it did not make, and
+   with an external CA an existing `<cell>-server-0-cert` Secret: either
+   may hold another node. The operator never deletes a disk.
+2. Runs `sandboxd restore --bootstrap` in the pod `<cell>-restore-<id>`,
+   with the flags above. The pod mounts the claims as server 0's pod does
+   and sets `SB_RAFT_WAL_DIR` the same way, so the log lands on its own
+   volume.
+3. With an external CA, writes `<cell>-server-0-cert` from
+   `nodeCertSecret`. cert-manager then signs that key again for server 0's
+   Certificate.
+4. Starts server 0. It leads alone with the backup's records: condition
+   `Bootstrapped`, reason `Restored`.
+5. Deletes the records of the backup's other servers, then makes the
+   other servers, with new disks. A record of an old server that still
+   answers is not deleted: the old cell still runs. Stop it first.
+
+Follow it in `status.restore` (phase `Restoring`, `SecretWritten`,
+`Restored`, `Growing`, then `Done`), in the condition `Restore`, and in
+the AerolCluster's events. A refusal sets the phase to `Failed`. The
+condition's reason is the refusal code above, or the operator's own:
+`ClaimExists`, `NodeCertExists`, `NodeCertInvalid`, `RestorePodNotOurs`.
+A code this operator does not know shows as `UnknownRefusal`, with the
+code in the message. The message says what to do. Nothing was written.
+Fix the input, delete the AerolCluster and server 0's claims, then make
+the AerolCluster again. A restore pod that fails without a refusal
+(killed, out of disk) is made again after 30 seconds. The new pod starts
+the restore over, as a run again by hand does.
+
 ### Start over with another backup
 
 The in-progress marker records the archive's SHA-256. A run again with

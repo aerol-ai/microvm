@@ -455,7 +455,8 @@ var supportEventReasons = supportWords(
 	"EdgeStateRefused",
 	// A new cell from server 0's backup (restore.go). The refusal code is
 	// in the message, not the reason.
-	"RestoreStarted", "RestoreRefused", "RestoreClusterIDMismatch",
+	"RestoreStarted", "RestoreRefused", "RestoreClusterIDMismatch", "RestorePodFailed", "Restored",
+	"RestoreOldServerDeleted",
 	"Pending", "Joining", "Serving", "Restarting", "Draining", "Decommissioning", "Removed",
 	"Suspect", "Dead", "Maintenance",
 )

@@ -24,6 +24,7 @@ import (
 	"github.com/aerol-ai/microvm/pkg/restorewire"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
+	"github.com/aerol-ai/microvm/operator/internal/aerolapi"
 )
 
 // A new cell from its server 0's backup (servers.restoreFrom; plan Phase 7
@@ -58,9 +59,14 @@ const (
 	// Event reasons. One fixed reason per kind of event: a support bundle
 	// copies only the reasons it lists (cmd/aerolvm supportEventReasons),
 	// and the code is in the message and on CondRestore.
-	eventRestoreStarted   = "RestoreStarted"
-	eventRestoreRefused   = "RestoreRefused"
-	eventRestoreClusterID = "RestoreClusterIDMismatch"
+	eventRestoreStarted          = "RestoreStarted"
+	eventRestoreRefused          = "RestoreRefused"
+	eventRestoreClusterID        = "RestoreClusterIDMismatch"
+	eventRestored                = "Restored"
+	eventRestoreOldServerDeleted = "RestoreOldServerDeleted"
+
+	// ReasonOldServerNotDeleted: an old server's record is not deleted yet.
+	ReasonOldServerNotDeleted = "OldServerNotDeleted"
 
 	// The runbook's sections.
 	runbookBootstrap = "Start a New Cell From Server 0's Backup"
@@ -186,9 +192,10 @@ func volumeSources(v corev1.VolumeSource) int {
 }
 
 // reconcileRestore runs the restore from servers.restoreFrom up to server
-// 0's pod. It says whether the servers wait: no server is made while the
-// restore has not filled server 0's disk, and none ever after it failed.
-func (r *ClusterReconciler) reconcileRestore(ctx context.Context, c *v1.AerolCluster) (hold bool, err error) {
+// 0's pod. It says whether the pass stops here: no server is made while
+// the restore has not filled server 0's disk, and none ever after it
+// failed. Past that, restoreHolds keeps the other servers waiting.
+func (r *ClusterReconciler) reconcileRestore(ctx context.Context, c *v1.AerolCluster) (stop bool, err error) {
 	rf := c.Spec.Servers.RestoreFrom
 	if rf == nil {
 		return false, nil
@@ -213,10 +220,132 @@ func (r *ClusterReconciler) reconcileRestore(ctx context.Context, c *v1.AerolClu
 		return true, nil
 	}
 	switch st.Phase {
-	case v1.RestorePhaseFailed, v1.RestorePhaseRestoring:
+	case v1.RestorePhaseFailed:
 		return true, nil
+	case v1.RestorePhaseRestoring:
+		return true, r.runRestorePod(ctx, c)
+	case v1.RestorePhaseSecretWritten:
+		ok, err := r.finishRestorePod(ctx, c)
+		return !ok, err
 	}
 	return false, nil
+}
+
+// restoreHolds says the servers past server 0 wait: until server 0 leads
+// with the backup's records, then until the old servers' records are
+// deleted (G1). A new server may take an old one's ID, so it is made only
+// after that ID's record is gone.
+func restoreHolds(c *v1.AerolCluster) bool {
+	st := c.Status.Restore
+	if c.Spec.Servers.RestoreFrom == nil || st == nil {
+		return false
+	}
+	switch st.Phase {
+	case v1.RestorePhaseSecretWritten, v1.RestorePhaseRestored:
+		return true
+	case v1.RestorePhaseGrowing:
+		return !oldServersGone(st)
+	}
+	return false
+}
+
+func oldServersGone(st *v1.RestoreStatus) bool {
+	for _, id := range st.OldServers {
+		if !slices.Contains(st.Deleted, id) {
+			return false
+		}
+	}
+	return true
+}
+
+// restoredBootstrap is how Bootstrapped reads when server 0 first leads:
+// from the backup's records after a restore. It moves the restore on.
+func (r *ClusterReconciler) restoredBootstrap(c *v1.AerolCluster) (reason, msg string) {
+	server0 := ServerName(c.Name, 0)
+	st := c.Status.Restore
+	if c.Spec.Servers.RestoreFrom == nil || st == nil || st.Phase != v1.RestorePhaseSecretWritten {
+		return "FirstServerUp", server0 + " started the cluster"
+	}
+	st.Phase = v1.RestorePhaseRestored
+	msg = fmt.Sprintf("%s leads with the records of backup %s (restore %s)", server0, c.Spec.Servers.RestoreFrom.File, st.ID)
+	r.setCondition(c, CondRestore, metav1.ConditionUnknown, ReasonRestoring, msg+"; the other servers come next")
+	return eventRestored, msg
+}
+
+// restoreOldServers deletes the records of the backup's other servers
+// (G1), then says when the cell is whole. The list is read from the cell
+// once, when server 0 first leads and no other server is made yet, so a
+// server made after the restore is never on it. A record whose node is
+// alive is not deleted: an old server that answers means the old cell
+// still runs, which the person must stop first.
+//
+// Reconcile calls this after ensureServers, which reads the stored status
+// (restoreHolds). So a new server that takes an old ID is made only after
+// a stored `deleted` holds that ID: if the status write after a delete is
+// lost, the next pass deletes again before any new server exists, and
+// finds the old record or nothing.
+func (r *ClusterReconciler) restoreOldServers(ctx context.Context, c *v1.AerolCluster, api AerolAPI, nodes []v1.AerolNode, members []aerolapi.Node, merr error) {
+	st := c.Status.Restore
+	if c.Spec.Servers.RestoreFrom == nil || st == nil {
+		return
+	}
+	server0 := ServerName(c.Name, 0)
+	switch st.Phase {
+	case v1.RestorePhaseRestored:
+		if merr != nil {
+			return
+		}
+		old := []string{}
+		for _, m := range members {
+			if m.Role == v1.RoleServer && m.NodeID != server0 {
+				old = append(old, m.NodeID)
+			}
+		}
+		slices.Sort(old)
+		// Saved before the first delete: this pass's status write.
+		st.OldServers, st.Phase = old, v1.RestorePhaseGrowing
+		r.setCondition(c, CondRestore, metav1.ConditionUnknown, ReasonRestoring, fmt.Sprintf("the backup names %d other servers; their records go before the new servers come", len(old)))
+		return
+	case v1.RestorePhaseGrowing:
+	default:
+		return
+	}
+	alive := map[string]bool{}
+	for _, m := range members {
+		alive[m.NodeID] = m.Alive
+	}
+	for _, id := range st.OldServers {
+		if slices.Contains(st.Deleted, id) {
+			continue
+		}
+		if merr != nil {
+			return
+		}
+		if alive[id] {
+			r.setCondition(c, CondRestore, metav1.ConditionUnknown, ReasonOldServerNotDeleted,
+				fmt.Sprintf("old server %s answers: the old cell still runs. Stop it; its record is deleted then. %s", id, runbook(runbookBootstrap)))
+			return
+		}
+		if err := api.DeleteNode(ctx, id, true); err != nil {
+			r.setCondition(c, CondRestore, metav1.ConditionUnknown, ReasonOldServerNotDeleted, fmt.Sprintf("deleting old server %s's record: %v", id, err))
+			return
+		}
+		st.Deleted = append(st.Deleted, id)
+		r.event(c, corev1.EventTypeNormal, eventRestoreOldServerDeleted, fmt.Sprintf("restore %s: deleted old server %s's record", st.ID, id))
+	}
+	serving := 0
+	for _, n := range nodes {
+		if n.Spec.Role == v1.RoleServer && n.Status.State == v1.StateServing {
+			serving++
+		}
+	}
+	if serving < int(c.Spec.Servers.Count) {
+		r.setCondition(c, CondRestore, metav1.ConditionUnknown, ReasonRestoring, fmt.Sprintf("%d of %d servers serve", serving, c.Spec.Servers.Count))
+		return
+	}
+	now := metav1.NewTime(r.now())
+	st.Phase, st.FinishedAt = v1.RestorePhaseDone, &now
+	r.setCondition(c, CondRestore, metav1.ConditionTrue, eventRestored, fmt.Sprintf("restore %s is done: %d servers serve", st.ID, serving))
 }
 
 // failRestore ends the restore: nothing was written, and it does not run
