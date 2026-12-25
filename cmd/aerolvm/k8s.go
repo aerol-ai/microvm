@@ -2079,8 +2079,9 @@ Checks, and exits 1 if any fails:
   - the issuer that signs the orchestrator's sub-CA (subCAIssuerRef) can
     sign a CA under your root that keeps the request's name limits. It
     warns when the sub-CA gets no path length 0 (cert-manager's CA issuer
-    drops it), unless --root-ca gives your root's own certificate with path
-    length 1. It never asks the issuer to sign. It also warns unless only
+    drops it), unless --root-ca gives the certificate of the CA that signs
+    the sub-CA (your root, or the intermediate the issuer signs with), with
+    path length 1. It never asks the issuer to sign. It also warns unless only
     the operator's ServiceAccount can have a CA request to that issuer
     approved (cert-manager's own approval off, approver-policy on);
   - the servers' StorageClass exists, and warns unless it binds

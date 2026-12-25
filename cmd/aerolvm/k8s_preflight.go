@@ -94,8 +94,9 @@ type k8sPreflightOptions struct {
 	namespace, release string
 	chart, version     string
 	values             []string
-	// rootCA is --root-ca, your root's own certificate: it settles the
-	// sub-CA issuer's path length. Nil when not given.
+	// rootCA is --root-ca, the certificate of the CA that signs the sub-CA
+	// (your root, or the intermediate under it that the issuer signs
+	// with): it settles the sub-CA's path length. Nil when not given.
 	rootCA *x509.Certificate
 }
 
@@ -756,16 +757,18 @@ func k8sSubCAIssuerRule(kind, name string, spec map[string]any, root *x509.Certi
 	who := kind + " " + name
 	rootLen, rootSet := k8sRootPathLen(root)
 	if rootSet && rootLen == 0 {
-		return k8sCheck{Name: rule, Result: k8sFail, Detail: "your root's path length is 0 (--root-ca): it can sign no CA, so it cannot sign the orchestrator's sub-CA"}
+		return k8sCheck{Name: rule, Result: k8sFail, Detail: "the CA that signs the sub-CA has path length 0 (--root-ca): it can sign no CA, so it cannot sign the orchestrator's sub-CA"}
 	}
-	// A root with path length 1 lets no CA sit below the sub-CA, whatever
-	// the issuer wrote: every node's verifier refuses the deeper chain.
+	// A signing CA with path length 1 lets no CA sit below the sub-CA,
+	// whatever the issuer wrote: every node's verifier refuses the deeper
+	// chain. It need not be the root: under a root of path length 1, an
+	// intermediate has path length 0 and fails above.
 	pathLen := func(why string) k8sCheck {
 		if rootSet && rootLen == 1 {
-			return k8sCheck{Name: rule, Result: k8sPass, Detail: who + ": " + why + "; your root's path length is 1 (--root-ca), so no CA can sit below the sub-CA"}
+			return k8sCheck{Name: rule, Result: k8sPass, Detail: who + ": " + why + "; the CA that signs the sub-CA has path length 1 (--root-ca), so no CA can sit below the sub-CA"}
 		}
 		return k8sCheck{Name: rule, Result: k8sWarn, Detail: who + ": " + why +
-			". The name limits and role pins still hold. To close it, use a root with path length 1 or an issuer that sets path length 0; --root-ca <your root's certificate> checks your root"}
+			". The name limits and role pins still hold. To close it, sign the sub-CA with a CA of path length 1, or use an issuer that sets path length 0; --root-ca <that CA's certificate> checks it"}
 	}
 	switch {
 	case strings.HasPrefix(kind, "AWSPCA"):
@@ -866,7 +869,10 @@ func k8sCertManagerApprovesAll(ctx context.Context, env k8sEnv) (bool, error) {
 	for _, d := range list.Items {
 		for _, c := range d.Spec.Template.Spec.Containers {
 			for _, a := range c.Args {
-				if strings.HasPrefix(a, "--controllers=") && strings.Contains(a, "-certificaterequests-approver") {
+				// One item of the list, by its whole name: turning off
+				// another controller leaves the approver on.
+				list, ok := strings.CutPrefix(a, "--controllers=")
+				if ok && slices.Contains(strings.Split(list, ","), "-certificaterequests-approver") {
 					return false, nil
 				}
 			}

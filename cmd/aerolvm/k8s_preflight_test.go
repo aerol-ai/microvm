@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"text/template"
 	"time"
 )
 
@@ -38,6 +40,26 @@ func (f preflightKube) run(_ context.Context, args ...string) ([]byte, error) {
 
 func pfSecret(name string) string {
 	return "get secret " + name + " -n aerolvm -o " + k8sSecretKeysTemplate
+}
+
+// kubectl's go-template output is Go's text/template, so the template
+// runs here on a Secret: it prints the key names and never a value. The
+// fake kubectl above answers by the template's text, so only this test
+// would see a template that printed a value.
+func TestK8sSecretKeysTemplatePrintsOnlyNames(t *testing.T) {
+	const value = "c2VjcmV0LXZhbHVl"
+	tmpl, ok := strings.CutPrefix(k8sSecretKeysTemplate, "go-template=")
+	if !ok {
+		t.Fatalf("k8sSecretKeysTemplate %q is not a go-template", k8sSecretKeysTemplate)
+	}
+	var out bytes.Buffer
+	secret := map[string]any{"data": map[string]any{"VAULT_TOKEN": value, "SB_SECRET_PROVIDER": value}}
+	if err := template.Must(template.New("k").Parse(tmpl)).Execute(&out, secret); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); strings.Contains(got, value) || got != "SB_SECRET_PROVIDER\nVAULT_TOKEN\n" {
+		t.Fatalf("the template printed %q, want the key names only", got)
+	}
 }
 
 func pfClusterIssuer(name string) string {
@@ -318,10 +340,10 @@ func TestK8sPreflightRows(t *testing.T) {
 		{"data plane CA missing", set(pfClusterIssuer("data-plane-ca"), "!Error from server (NotFound): x"), k8sPreDataPlaneCA, k8sFail,
 			"ClusterIssuer data-plane-ca not found: the operator gets each gateway's and worker's certificate from it"},
 		{"sub-CA issuer not ready", set(pfClusterIssuer("bank-root"), pfIssuer(`{"ca":{}}`, false)), k8sPreSubCA, k8sFail, "ClusterIssuer bank-root is not Ready"},
-		{"CA issuer and a root with path length 1", ca(1), k8sPreSubCA, k8sPass, "your root's path length is 1 (--root-ca), so no CA can sit below the sub-CA"},
+		{"CA issuer and a root with path length 1", ca(1), k8sPreSubCA, k8sPass, "the CA that signs the sub-CA has path length 1 (--root-ca), so no CA can sit below the sub-CA"},
 		{"CA issuer and a root with path length 0", ca(0), k8sPreSubCA, k8sFail, "it can sign no CA"},
 		{"CA issuer and a root with no path length", ca(-1), k8sPreSubCA, k8sWarn, "drops its path length 0"},
-		{"CA issuer and a root with path length 2", ca(2), k8sPreSubCA, k8sWarn, "--root-ca <your root's certificate> checks your root"},
+		{"CA issuer and a root with path length 2", ca(2), k8sPreSubCA, k8sWarn, "--root-ca <that CA's certificate> checks it"},
 		{"self-signed sub-CA issuer", set(pfClusterIssuer("bank-root"), pfIssuer(`{"selfSigned":{}}`, true)), k8sPreSubCA, k8sFail, "would not be under your root"},
 		{"ACME sub-CA issuer", set(pfClusterIssuer("bank-root"), pfIssuer(`{"acme":{}}`, true)), k8sPreSubCA, k8sFail, "cannot sign a CA"},
 		{"Vault sub-CA issuer", set(pfClusterIssuer("bank-root"), pfIssuer(`{"vault":{}}`, true)), k8sPreSubCA, k8sWarn, "Vault decides the sub-CA's path length"},
@@ -345,6 +367,10 @@ func TestK8sPreflightRows(t *testing.T) {
 		{"cert-manager approves everything", set("get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json",
 			`{"items":[{"spec":{"template":{"spec":{"containers":[{"args":["--v=2"]}]}}}}]}`),
 			k8sPreSubCAUse, k8sWarn, "cert-manager approves every CertificateRequest itself, so anyone who may create one for ClusterIssuer bank-root gets a CA under your root. Turn off cert-manager's own approval (disableAutoApproval: true"},
+		// Another controller turned off is not the approver turned off.
+		{"--controllers turns off another controller", set("get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json",
+			`{"items":[{"spec":{"template":{"spec":{"containers":[{"args":["--controllers=*,-certificatesigningrequests-issuer-ca,-certificaterequests-approver-x"]}]}}}}]}`),
+			k8sPreSubCAUse, k8sWarn, "cert-manager approves every CertificateRequest itself"},
 		{"no cert-manager controller found", set("get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json", `{"items":[]}`),
 			k8sPreSubCAUse, k8sWarn, "found no cert-manager controller Deployment"},
 		{"no approver-policy", set("get certificaterequestpolicies.policy.cert-manager.io -o json", "!error: the server doesn't have a resource type \"certificaterequestpolicies\""),
@@ -482,6 +508,9 @@ metadata: {name: cell-b-edge}
 		{"brought, wrong names", brought, tlsKey, "names:other.example", k8sFail, "does not cover byoc.example and *.byoc.example; it names other.example"},
 		{"brought, apex only", brought, tlsKey, "names:byoc.example", k8sFail, "does not cover *.byoc.example"},
 		{"brought, ending soon", brought, tlsKey, "days:20", k8sWarn, "nothing renews a certificate you bring"},
+		// The 30-day line: under it warns, over it passes.
+		{"brought, 25 days", brought, tlsKey, "days:25", k8sWarn, "nothing renews a certificate you bring"},
+		{"brought, 35 days", brought, tlsKey, "days:35", k8sPass, "covers byoc.example and *.byoc.example"},
 		{"brought, ending now", brought, tlsKey, "days:5", k8sFail, "put a new certificate in it first"},
 	}
 	for _, tc := range cases {
