@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
 
 // WallRefusalsForTest is wallRefusals, and WallRefusalsOfForTest is
@@ -78,4 +79,105 @@ func TwoServersOfARemoteCellForTest(t *testing.T) (leader, follower *Cluster, le
 		return leader.actionLogOn() == nil && follower.actionLogOn() == nil && follower.Leader() == "s-1" && ok
 	})
 	return leader, follower, leader.cfg, follower.cfg
+}
+
+// RemoteCellServerForTest starts the BYOC lab (startRemoteCell) and
+// returns its orchestrator node, a real remote cell's leader, with the
+// config it runs, for action_log_e2e_test.go (pkg/api imports this
+// package).
+func RemoteCellServerForTest(t *testing.T) (*Cluster, config.Config) {
+	rc := startRemoteCell(t, http.NotFoundHandler())
+	return rc.orch, rc.orch.cfg
+}
+
+// The full-stack action-log test (action_log_e2e_test.go) needs each
+// InApply route's state set up first, so its call makes a raft write. The
+// helpers below write that state straight into the lab's Raft log; none
+// of them is a call, so none writes an action-log event.
+
+// HoldBrakeForTest holds the brake on node, as the leader's tick does when
+// a share of the cell's workers goes dead. Stop the dead-owner loop first
+// (StopLeaderLoopsForTest): its next tick would let go of the node.
+func HoldBrakeForTest(t *testing.T, c *Cluster, node string) {
+	t.Helper()
+	applyRaftCommand(t, c, setBrakeCmd(true, BrakeReasonShare, time.Now().UTC()))
+	c.brake.setHolding(map[string]string{node: BrakeReasonShare}, time.Now())
+}
+
+// OrphanForTest places sandbox id on owner and orphans it, as a dead
+// owner's placements are.
+func OrphanForTest(t *testing.T, c *Cluster, id, owner string) {
+	t.Helper()
+	applyRaftCommand(t, c, command{Op: opPlace, SandboxID: id, OwnerNodeID: owner, IncarnationID: "inc-" + id})
+	applyRaftCommand(t, c, command{Op: opOrphanOwner, NodeID: owner})
+}
+
+// StopLeaderLoopsForTest stops the leader's rollout driver and its
+// dead-owner loop, so only the test moves the rollout (RolloutToForTest)
+// and the brake (HoldBrakeForTest). Call it long before either: a tick
+// already running when it is called still ends as it would.
+func StopLeaderLoopsForTest(c *Cluster) {
+	if c.rolloutStop != nil {
+		c.rolloutStop()
+	}
+	if c.deadOwnerLoopStop != nil {
+		c.deadOwnerLoopStop()
+	}
+}
+
+// RolloutToForTest moves the current rollout by its progress events, as
+// the driver would: "paused" (every node staged, the pause_after workers
+// done, then the pause), "rolled-back" (every node done, then the end of
+// the rollback), or "done" (every node done, then all staged and all done).
+func RolloutToForTest(t *testing.T, c *Cluster, to string) {
+	t.Helper()
+	cur, _ := c.fsm.rolloutView()
+	if cur == nil {
+		t.Fatal("no rollout")
+	}
+	now := time.Now().UnixNano()
+	move := func(n *RolloutNodeRecord, state string) {
+		applyRaftCommand(t, c, nodeCmd(RolloutNodeUpdate{RolloutID: cur.ID, NodeID: n.NodeID, State: state, Version: cur.TargetVersion}, now))
+	}
+	switch to {
+	case "paused":
+		for _, n := range cur.sortedNodes() {
+			move(n, upgradewire.NodeStaged)
+		}
+		applyRaftCommand(t, c, eventCmd(cur.ID, evAllStaged, now))
+		done := 0
+		for _, n := range cur.sortedNodes() {
+			if n.Tier == rolloutTierWorker && done < cur.PauseAfter {
+				move(n, upgradewire.NodeDone)
+				done++
+			}
+		}
+		applyRaftCommand(t, c, eventCmd(cur.ID, evPause, now))
+	case "rolled-back":
+		for _, n := range cur.sortedNodes() {
+			move(n, upgradewire.NodeDone)
+		}
+		applyRaftCommand(t, c, eventCmd(cur.ID, evRolledBack, now))
+	case "done":
+		for _, n := range cur.sortedNodes() {
+			move(n, upgradewire.NodeDone)
+		}
+		applyRaftCommand(t, c, eventCmd(cur.ID, evAllStaged, now))
+		applyRaftCommand(t, c, eventCmd(cur.ID, evAllDone, now))
+	default:
+		t.Fatalf("no rollout step %q", to)
+	}
+	if got, _ := c.fsm.rolloutView(); got.State != to {
+		t.Fatalf("rollout is %s, want %s: %+v", got.State, to, got.Nodes)
+	}
+}
+
+// SubCARenewalForTest makes the leader trust a test PKI's sub-CA, and
+// answers the PEMs a renewal of it needs: the request's CSR and current
+// certificate, and the certificate the root signs for it.
+func SubCARenewalForTest(t *testing.T, c *Cluster) (csr, current, signed string) {
+	t.Helper()
+	p := newSubCAPKI(t)
+	c.subCATrustHook = p.trust(map[string]bool{CACertHash(p.sub): true})
+	return p.csr(t, p.subKey), subCAPEM(p.sub, p.root), p.renew(t, nil)
 }
