@@ -92,6 +92,19 @@ spec:
                     - kind
                     - name
                     type: object
+                  records:
+                    description: |-
+                      Records says who writes <domain> and *.<domain>, as the chart's
+                      edge.records: manual (the default) or externalDNS, which the
+                      operator only checks, or aerol, a name under an Aerol zone. With
+                      aerol, in a remote cell (orchestrator.remote), the operator reports
+                      its edge to the orchestrator, for Aerol's fleet manager to write the
+                      records from.
+                    enum:
+                    - manual
+                    - externalDNS
+                    - aerol
+                    type: string
                   tlsSecret:
                     description: |-
                       TLSSecret holds the wildcard certificate in the AerolCluster's
@@ -331,6 +344,74 @@ spec:
                       no sandbox route; gateways.minReplicas must be 0 and workerPools
                       empty.
                     properties:
+                      edgeDeny:
+                        description: |-
+                          EdgeDeny are the ranges (CIDRs or addresses) and DNS zones that no
+                          edge state report may name, such as Aerol's own
+                          (SB_CLUSTER_EDGE_DENY). Used only with EdgeDomain.
+                        items:
+                          type: string
+                        maxItems: 64
+                        type: array
+                      edgeDomain:
+                        description: |-
+                          EdgeDomain is the edge domain Aerol gave the data plane this cell
+                          serves (an Aerol name). The servers take an edge state report from
+                          the data plane's operator only for this domain
+                          (SB_CLUSTER_EDGE_DOMAIN). Empty: the cell takes no report.
+                        maxLength: 253
+                        type: string
+                      edgeHostZones:
+                        description: |-
+                          EdgeHostZones are the DNS zones a host name in an edge state report
+                          must be under (SB_CLUSTER_EDGE_HOST_ZONES): load balancer zones,
+                          where the cloud runs the DNS. Empty: the servers take IP addresses
+                          only. There is no built-in list; a cell serving AWS lists
+                          elb.<region>.amazonaws.com for each region and elb.amazonaws.com.
+                          Used only with EdgeDomain.
+                        items:
+                          type: string
+                        maxItems: 64
+                        type: array
+                      fleet:
+                        description: |-
+                          Fleet is how Aerol's fleet manager calls the servers: with a fleet
+                          ticket, not a standing token. Unset: the servers take no ticket.
+
+                          A server reads the edge settings above and these only when it
+                          starts. So when any of them changes, the operator restarts the
+                          servers one at a time, the leader last, as it does for a trial's
+                          caps (status.cellLimitsRoll and the CellLimitsInSync condition).
+                        properties:
+                          cellID:
+                            description: |-
+                              CellID is the cell's name in the fleet: the cell a ticket must name.
+                              a-z, 0-9 and '-', up to 63. Not cells.id, which numbers one
+                              customer's cells only.
+                            maxLength: 63
+                            minLength: 1
+                            pattern: ^[a-z0-9-]+$
+                            type: string
+                          ticketKey:
+                            description: |-
+                              TicketKey is the AWS region's Ed25519 public key, as AWS KMS
+                              GetPublicKey gives it: base64 of the DER. A public key, so a plain
+                              value and not a Secret.
+                            maxLength: 1024
+                            type: string
+                          ticketKeyNext:
+                            description: |-
+                              TicketKeyNext is the key a KMS rotation moves to. The servers take
+                              both while both are set: add it, wait until CellLimitsInSync is
+                              True with its observedGeneration equal to metadata.generation
+                              (every server restarted with it; right after the edit it can still
+                              say True for the old spec), move the fleet manager to it, then make
+                              it TicketKey. One of the two keys is needed.
+                            maxLength: 1024
+                            type: string
+                        required:
+                        - cellID
+                        type: object
                       linkEndpoints:
                         description: |-
                           LinkEndpoints are the addresses, host:port, that remote gateways
@@ -1147,9 +1228,10 @@ spec:
               cellLimitsRoll:
                 description: |-
                   CellLimitsRoll is the last server pod the operator ended because its
-                  cell limits (orchestrator.controlOnly.trial) differed from the
-                  spec. A pod made again that still differs is not ended again for
-                  the same limits: the cell says Stuck instead.
+                  cell limits (orchestrator.controlOnly.trial), or its edge or fleet
+                  settings, differed from the spec. A pod made again that still
+                  differs is not ended again for the same want: the cell says Stuck
+                  instead.
                 properties:
                   at:
                     description: At is when.
@@ -1162,8 +1244,10 @@ spec:
                     description: PodUID is the pod that was ended.
                     type: string
                   want:
-                    description: Want is the limits it was ended for, as NAME=value
-                      pairs.
+                    description: |-
+                      Want is what it was ended for: the limits as NAME=value pairs, then
+                      a digest of the edge and fleet settings (settings=sha256:...), never
+                      their values.
                     type: string
                 required:
                 - at

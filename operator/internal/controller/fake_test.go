@@ -28,6 +28,7 @@ import (
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
 	"github.com/aerol-ai/microvm/operator/internal/aerolapi"
+	"github.com/aerol-ai/microvm/pkg/edgedns"
 	"github.com/aerol-ai/microvm/pkg/identitywire"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/subcawire"
@@ -71,6 +72,10 @@ type fakeAPI struct {
 	// opReportErr refuses them.
 	opReports   []string
 	opReportErr error
+	// edgeReports is each PostEdgeState call's report, in order;
+	// edgeReportErr refuses them.
+	edgeReports   []edgedns.Report
+	edgeReportErr error
 
 	// subCA is the cell's sub-CA renewal record, which the calls move as
 	// the leader does; subCAErr refuses every call, and subCACalls names
@@ -392,6 +397,13 @@ func (f *fakeAPI) ReportOperatorVersion(_ context.Context, v string) (upgradewir
 		return upgradewire.OperatorVersionReport{}, f.opReportErr
 	}
 	return upgradewire.OperatorVersionReport{Version: v, Changed: true}, nil
+}
+func (f *fakeAPI) PostEdgeState(_ context.Context, r edgedns.Report) (edgedns.ReportState, error) {
+	f.edgeReports = append(f.edgeReports, r)
+	if f.edgeReportErr != nil {
+		return edgedns.ReportState{}, f.edgeReportErr
+	}
+	return edgedns.ReportState{Report: &r}, nil
 }
 func (f *fakeAPI) SubCARenewal(context.Context) (*subcawire.Renewal, error) {
 	f.subCACalls = append(f.subCACalls, "read")

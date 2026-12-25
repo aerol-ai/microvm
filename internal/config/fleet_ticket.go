@@ -1,16 +1,12 @@
 package config
 
 import (
-	"crypto/ed25519"
-	"crypto/x509"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
 	"strings"
 
 	"github.com/aerol-ai/microvm/pkg/fleetticket"
-	"github.com/aerol-ai/microvm/pkg/signing"
 )
 
 // Fleet tickets (plans/managed-sandbox-plane.md Phase 5 item 6): the
@@ -44,7 +40,7 @@ func (cfg *Config) loadFleetTicketConfig() error {
 		if raw == "" {
 			continue
 		}
-		key, err := ParseFleetTicketKey(raw)
+		key, err := fleetticket.ParseKey(raw)
 		if err != nil {
 			return fmt.Errorf("%s: %w", env, err)
 		}
@@ -67,31 +63,6 @@ func (cfg *Config) validateFleetTicketConfig() error {
 		return errors.New("SB_FLEET_CELL_ID needs SB_FLEET_TICKET_KEY: with no key, no ticket can be checked")
 	}
 	return nil
-}
-
-// ParseFleetTicketKey reads a region key: base64 of a PKIX DER Ed25519
-// public key, which is what AWS KMS GetPublicKey returns for an
-// ECC_NIST_EDWARDS25519 key. Any other key type is refused: the plan's
-// tickets are Ed25519 (ER9).
-func ParseFleetTicketKey(raw string) (ed25519.PublicKey, error) {
-	der, err := base64.StdEncoding.DecodeString(raw)
-	if err != nil {
-		return nil, errors.New("not base64 (give the key as AWS KMS GetPublicKey returns it: base64 of the DER)")
-	}
-	pub, err := x509.ParsePKIXPublicKey(der)
-	if err != nil {
-		return nil, errors.New("not a public key in DER (give the key as AWS KMS GetPublicKey returns it)")
-	}
-	key, ok := pub.(ed25519.PublicKey)
-	if !ok {
-		return nil, fmt.Errorf("a %T key; fleet tickets need an Ed25519 key (KMS key spec ECC_NIST_EDWARDS25519)", pub)
-	}
-	// The checker's own key check: a point of small order would let a
-	// signature verify without the private key.
-	if _, err := signing.NewKeySet(key); err != nil {
-		return nil, err
-	}
-	return key, nil
 }
 
 // FleetTicketsOn reports whether this node takes fleet tickets: a server

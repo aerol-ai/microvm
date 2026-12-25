@@ -647,7 +647,10 @@ edge:
   #                gateways' Service).
   #   aerol        a name under an Aerol zone, for the managed plane: Aerol's
   #                fleet manager writes them once it ships; until then,
-  #                add them by hand.
+  #                add them by hand. In a remote cell
+  #                (cluster.orchestrator.remote), the operator reports the
+  #                edge to the orchestrator: its addresses, DNS state and
+  #                certificate expiry.
   records: manual
   # Cluster mode: the operator's check that <domain> and *.<domain> point
   # at the gateways' load balancer (the EdgeDNS condition and
@@ -990,6 +993,43 @@ cluster:
       #     maxSandboxes: 50
       #     maxWorkers: 2
       trial: {}
+      # The edge domain Aerol gave the data plane this cell serves (an
+      # Aerol name). The servers then take that data plane's edge state
+      # report (its load balancer addresses, DNS state and certificate
+      # expiry) for this domain only. Empty: the cell takes no report.
+      edgeDomain: ""
+      # Ranges (CIDRs or addresses), DNS zones and exact host names that no
+      # edge state report may name, such as Aerol's own. With a cloud zone
+      # in edgeHostZones, list here the host name of each Aerol load
+      # balancer in that zone: the zone is shared. Used only with
+      # edgeDomain.
+      edgeDeny: []
+      # DNS zones a host name in an edge state report must be under: load
+      # balancer zones, where the cloud runs the DNS. Empty: the servers
+      # take IP addresses only. There is no built-in list. A cell serving
+      # AWS lists elb.<region>.amazonaws.com for each region (network load
+      # balancers) and elb.amazonaws.com (application and classic ones).
+      # Used only with edgeDomain.
+      edgeHostZones: []
+      # Fleet tickets: how Aerol's fleet manager calls the servers, with a
+      # signed ticket for each call and no standing token. Empty: the
+      # servers take no ticket. A server reads these and the edge settings
+      # above only when it starts: when one changes, the operator restarts
+      # the servers one at a time, the leader last.
+      fleet:
+        # The cell's name in the fleet, the cell a ticket must name: 1 to
+        # 63 of a-z, 0-9 and '-'.
+        cellID: ""
+        # The AWS region's Ed25519 public key, as AWS KMS GetPublicKey
+        # gives it: base64 of the DER. A public key, so a plain value.
+        ticketKey: ""
+        # The key a KMS rotation moves to. The servers take both while
+        # both are set: add it, wait until the AerolCluster's
+        # CellLimitsInSync is True with its observedGeneration equal to
+        # the AerolCluster's metadata.generation (right after the edit it
+        # can still say True for the old spec), move the fleet manager to
+        # it, then make it ticketKey.
+        ticketKeyNext: ""
   # The Kubernetes agent-sandbox API (C17; docs: Kubernetes API): the
   # gateways serve agents.x-k8s.io/v1beta1 Sandbox, so `kubectl get
   # sandboxes` and agent-sandbox clients work against AerolVM. Namespace N

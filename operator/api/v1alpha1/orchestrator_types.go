@@ -312,6 +312,66 @@ type ControlOnlySpec struct {
 	// removed.
 	// +optional
 	Trial *TrialSpec `json:"trial,omitempty"`
+	// EdgeDomain is the edge domain Aerol gave the data plane this cell
+	// serves (an Aerol name). The servers take an edge state report from
+	// the data plane's operator only for this domain
+	// (SB_CLUSTER_EDGE_DOMAIN). Empty: the cell takes no report.
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	EdgeDomain string `json:"edgeDomain,omitempty"`
+	// EdgeDeny are the ranges (CIDRs or addresses) and DNS zones that no
+	// edge state report may name, such as Aerol's own
+	// (SB_CLUSTER_EDGE_DENY). Used only with EdgeDomain.
+	// +kubebuilder:validation:MaxItems=64
+	// +optional
+	EdgeDeny []string `json:"edgeDeny,omitempty"`
+	// EdgeHostZones are the DNS zones a host name in an edge state report
+	// must be under (SB_CLUSTER_EDGE_HOST_ZONES): load balancer zones,
+	// where the cloud runs the DNS. Empty: the servers take IP addresses
+	// only. There is no built-in list; a cell serving AWS lists
+	// elb.<region>.amazonaws.com for each region and elb.amazonaws.com.
+	// Used only with EdgeDomain.
+	// +kubebuilder:validation:MaxItems=64
+	// +optional
+	EdgeHostZones []string `json:"edgeHostZones,omitempty"`
+	// Fleet is how Aerol's fleet manager calls the servers: with a fleet
+	// ticket, not a standing token. Unset: the servers take no ticket.
+	//
+	// A server reads the edge settings above and these only when it
+	// starts. So when any of them changes, the operator restarts the
+	// servers one at a time, the leader last, as it does for a trial's
+	// caps (status.cellLimitsRoll and the CellLimitsInSync condition).
+	// +optional
+	Fleet *FleetTicketSpec `json:"fleet,omitempty"`
+}
+
+// FleetTicketSpec is a control-only cell's fleet ticket settings. The
+// operator sets them on the servers as SB_FLEET_CELL_ID,
+// SB_FLEET_TICKET_KEY and SB_FLEET_TICKET_KEY_NEXT, after the same checks
+// the servers make.
+type FleetTicketSpec struct {
+	// CellID is the cell's name in the fleet: the cell a ticket must name.
+	// a-z, 0-9 and '-', up to 63. Not cells.id, which numbers one
+	// customer's cells only.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9-]+$`
+	CellID string `json:"cellID"`
+	// TicketKey is the AWS region's Ed25519 public key, as AWS KMS
+	// GetPublicKey gives it: base64 of the DER. A public key, so a plain
+	// value and not a Secret.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	TicketKey string `json:"ticketKey,omitempty"`
+	// TicketKeyNext is the key a KMS rotation moves to. The servers take
+	// both while both are set: add it, wait until CellLimitsInSync is
+	// True with its observedGeneration equal to metadata.generation
+	// (every server restarted with it; right after the edit it can still
+	// say True for the old spec), move the fleet manager to it, then make
+	// it TicketKey. One of the two keys is needed.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	TicketKeyNext string `json:"ticketKeyNext,omitempty"`
 }
 
 // TrialSpec is a trial cell's limits. Both are required, so a trial is

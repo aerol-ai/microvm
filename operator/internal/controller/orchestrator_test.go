@@ -212,6 +212,21 @@ func TestRefuseOrchestrator(t *testing.T) {
 		{"control-only gateways", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Gateways.MinReplicas = 1 }, "runs no gateways or workers"},
 		{"control-only pools", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.WorkerPools = testCluster().Spec.WorkerPools }, "runs no gateways or workers"},
 		{"control-only bad endpoint", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.ControlOnly.LinkEndpoints = []string{":443"} }, "linkEndpoints"},
+		// The edge state report's settings: sandboxd refuses these at start.
+		{"control-only edge domain one label", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.ControlOnly.EdgeDomain = "acme" }, "edgeDomain: \"acme\" is a single label"},
+		{"control-only edge domain special-use", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.ControlOnly.EdgeDomain = "acme.internal" }, "edgeDomain: \"acme.internal\" is a special-use name"},
+		{"control-only edge deny everything", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.ControlOnly.EdgeDeny = []string{"0.0.0.0/0"} }, "would deny every address"},
+		{"control-only edge deny not a zone", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.ControlOnly.EdgeDeny = []string{"not a zone"} }, "is not a CIDR, an address or a DNS zone"},
+		{"control-only edge deny with a comma", controlOnlyCluster, func(c *v1.AerolCluster) {
+			c.Spec.Orchestrator.ControlOnly.EdgeDeny = []string{"44.200.0.0/16,aerol.cloud"}
+		}, "is not one range, address or zone"},
+		{"control-only edge deny empty", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.ControlOnly.EdgeDeny = []string{" "} }, "is not one range, address or zone"},
+		{"control-only edge host zone a top-level domain", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.ControlOnly.EdgeHostZones = []string{"com"} }, "edgeHostZones: \"com\" is a single label"},
+		{"control-only edge host zone not a zone", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.ControlOnly.EdgeHostZones = []string{"10.0.0.5"} }, "edgeHostZones: \"10.0.0.5\" is not a DNS zone"},
+		{"control-only edge host zones with a comma", controlOnlyCluster, func(c *v1.AerolCluster) {
+			c.Spec.Orchestrator.ControlOnly.EdgeHostZones = []string{"elb.us-east-1.amazonaws.com,elb.amazonaws.com"}
+		}, "is not one DNS zone"},
+		{"control-only edge host zone empty", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.ControlOnly.EdgeHostZones = []string{""} }, "is not one DNS zone"},
 		{"control-only no servers", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Servers.Count = 0 }, "3 or 5"},
 		{"control-only no disk", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Servers.Storage = v1.StorageSpec{} }, "storage.size is empty"},
 		// Each lab key switch on its own shape only.
@@ -514,6 +529,21 @@ func TestRemoteCellReconcile(t *testing.T) {
 		t.Fatalf("members answer: %+v", got.Status.Conditions)
 	}
 
+	// No Aerol name: no edge state report. With one, each pass sends it
+	// when due (edge_state_report.go).
+	if len(api.edgeReports) != 0 {
+		t.Fatalf("an edge state report with no Aerol name: %+v", api.edgeReports)
+	}
+	got.Spec.Edge.Domain = "acme.aerol.cloud"
+	got.Spec.Edge.Records = v1.EdgeRecordsAerol
+	if err := cl.Update(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	got = reconcileCluster(t, r)
+	if len(api.edgeReports) != 1 || api.edgeReports[0].Domain != "acme.aerol.cloud" {
+		t.Fatalf("edge state reports = %+v, want one for acme.aerol.cloud", api.edgeReports)
+	}
+
 	// New endpoints reach the file; a deleted key is not made again under
 	// a cell whose secret lost it.
 	got.Spec.Orchestrator.Remote.Endpoints = []string{"link-c.cell-1.example:443"}
@@ -706,6 +736,25 @@ func TestOrchestratorPodSettings(t *testing.T) {
 	bare.Spec.Orchestrator.ControlOnly.LinkEndpoints = nil
 	if _, ok := env(stamp(bare, node("prod-server-1", v1.RoleServer, "", "z-b"), TemplateServer), AgentContainer, "SB_CLUSTER_LINK_ENDPOINTS"); ok {
 		t.Fatal("link endpoints set with none given")
+	}
+	// The edge state settings: set only for an Aerol name, so a cell
+	// without one renders as before.
+	for _, name := range []string{"SB_CLUSTER_EDGE_DOMAIN", "SB_CLUSTER_EDGE_DENY", "SB_CLUSTER_EDGE_HOST_ZONES"} {
+		if _, ok := env(srv, AgentContainer, name); ok {
+			t.Fatalf("%s set with no edge domain", name)
+		}
+	}
+	aerolName := controlOnlyCluster()
+	aerolName.Spec.Orchestrator.ControlOnly.EdgeDomain = "acme.aerol.cloud"
+	aerolName.Spec.Orchestrator.ControlOnly.EdgeDeny = []string{"44.200.0.0/16", "aerol.cloud"}
+	aerolName.Spec.Orchestrator.ControlOnly.EdgeHostZones = []string{"elb.us-east-1.amazonaws.com", "elb.amazonaws.com"}
+	edgeSrv := stamp(aerolName, node("prod-server-1", v1.RoleServer, "", "z-b"), TemplateServer)
+	if !has(edgeSrv, "SB_CLUSTER_EDGE_DOMAIN", "acme.aerol.cloud") || !has(edgeSrv, "SB_CLUSTER_EDGE_DENY", "44.200.0.0/16,aerol.cloud") ||
+		!has(edgeSrv, "SB_CLUSTER_EDGE_HOST_ZONES", "elb.us-east-1.amazonaws.com,elb.amazonaws.com") {
+		t.Fatalf("control-only server env with an Aerol name = %+v", edgeSrv.Spec.Containers[containerIndex(edgeSrv.Spec.Containers, AgentContainer)].Env)
+	}
+	if why := refuseSpec(aerolName); why != "" {
+		t.Fatalf("an Aerol name refused: %s", why)
 	}
 	// A control-only server holds the control ring alone unless the lab
 	// annotation asks for one shared ring.

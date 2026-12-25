@@ -29,7 +29,9 @@ func TestDeepCopies(t *testing.T) {
 			Orchestrator: &OrchestratorSpec{
 				Remote: &RemoteOrchestratorSpec{Endpoints: []string{"link:443"}, CABundleSecret: &corev1.LocalObjectReference{Name: "ca"},
 					DataRing: &DataRingSpec{WrappedKeySecret: corev1.LocalObjectReference{Name: "w"}, KeyStoreSecret: corev1.LocalObjectReference{Name: "k"}, Provider: "vault", VaultTokenSecret: &corev1.LocalObjectReference{Name: "t"}}},
-				ControlOnly: &ControlOnlySpec{LinkEndpoints: []string{"link:443"}, LinkService: GatewayServiceSpec{Annotations: map[string]string{"a": "b"}}, UpgradeFromMin: "v0.9.0"},
+				ControlOnly: &ControlOnlySpec{LinkEndpoints: []string{"link:443"}, LinkService: GatewayServiceSpec{Annotations: map[string]string{"a": "b"}}, UpgradeFromMin: "v0.9.0",
+					EdgeDomain: "acme.aerol.cloud", EdgeDeny: []string{"44.200.0.0/16"}, EdgeHostZones: []string{"elb.amazonaws.com"},
+					Fleet: &FleetTicketSpec{CellID: "use1-acme-7", TicketKey: "k", TicketKeyNext: "n"}},
 			},
 		},
 		Status: AerolClusterStatus{Rollout: &RolloutStatus{ID: "r"}, DataRing: &DataRingStatus{Kind: "Wrapped", Fingerprint: "f", Keys: []DataRingKey{{ID: 0, State: "current", Check: "c"}}, Rewrap: &DataRingRewrapStatus{Generation: 1, Phase: "Succeeded", PodsUpdated: 2, PodsTotal: 3}}, Conditions: []metav1.Condition{{Type: "Ready"}},
@@ -60,8 +62,12 @@ func TestDeepCopies(t *testing.T) {
 	cp.Spec.Orchestrator.Remote.Endpoints[0] = "changed"
 	cp.Spec.Orchestrator.Remote.CABundleSecret.Name = "changed"
 	cp.Spec.Orchestrator.ControlOnly.LinkEndpoints[0] = "changed"
+	cp.Spec.Orchestrator.ControlOnly.EdgeDeny[0] = "changed"
+	cp.Spec.Orchestrator.ControlOnly.EdgeHostZones[0] = "changed"
+	cp.Spec.Orchestrator.ControlOnly.Fleet.CellID = "changed"
 	if o := c.Spec.Orchestrator; o.Remote.DataRing.WrappedKeySecret.Name != "w" || o.Remote.DataRing.VaultTokenSecret.Name != "t" || c.Status.DataRing.Fingerprint != "f" || c.Status.DataRing.Rewrap.PodsUpdated != 2 || o.Remote.Endpoints[0] != "link:443" ||
-		o.Remote.CABundleSecret.Name != "ca" || o.ControlOnly.LinkEndpoints[0] != "link:443" {
+		o.Remote.CABundleSecret.Name != "ca" || o.ControlOnly.LinkEndpoints[0] != "link:443" ||
+		o.ControlOnly.EdgeDeny[0] != "44.200.0.0/16" || o.ControlOnly.EdgeHostZones[0] != "elb.amazonaws.com" || o.ControlOnly.Fleet.CellID != "use1-acme-7" {
 		t.Fatal("the orchestrator copy shares memory with the original")
 	}
 	// The data ring types on their own, nil included.
@@ -74,7 +80,7 @@ func TestDeepCopies(t *testing.T) {
 	if got := c.Spec.Orchestrator.Remote.DataRing.DeepCopy(); got.VaultTokenSecret == c.Spec.Orchestrator.Remote.DataRing.VaultTokenSecret || !reflect.DeepEqual(got, c.Spec.Orchestrator.Remote.DataRing) {
 		t.Fatal("data ring spec copy")
 	}
-	if (*DataRingRewrapStatus)(nil).DeepCopy() != nil || (*DataRingStatus)(nil).DeepCopy() != nil || (*DataRingSpec)(nil).DeepCopy() != nil {
+	if (*DataRingRewrapStatus)(nil).DeepCopy() != nil || (*DataRingStatus)(nil).DeepCopy() != nil || (*DataRingSpec)(nil).DeepCopy() != nil || (*FleetTicketSpec)(nil).DeepCopy() != nil {
 		t.Fatal("a nil copy is not nil")
 	}
 	n := &AerolNode{Status: AerolNodeStatus{Decommission: &DecommissionStatus{Moved: 1}, Conditions: []metav1.Condition{{Type: "X"}}}}

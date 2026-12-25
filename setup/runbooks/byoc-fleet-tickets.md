@@ -30,6 +30,37 @@ refuses to start with any of them set. A cell id without a key, or a key
 without a cell id, also stops the start. With none of them set, the cell
 takes no ticket, and a flat cluster or a single node runs as before.
 
+On Kubernetes, set them on the AerolCluster of the control-only cell:
+`spec.orchestrator.controlOnly.fleet` with `cellID`, `ticketKey` and
+`ticketKeyNext` (chart: `cluster.orchestrator.controlOnly.fleet`). The
+operator checks them as the servers do, so a bad value marks the
+AerolCluster `Refused` instead of stopping a server. The chart refuses
+`fleet` on a cell that is not control-only. A server reads the values
+only when it starts. So when they change, the operator restarts the
+servers one at a time, the leader last, as it does for a trial's caps.
+The AerolCluster's `CellLimitsInSync` condition is `False` while the
+restart runs, and `True` once every server runs the new values. The
+events name the settings that differ, never their values. During a key
+change:
+
+1. Add `ticketKeyNext`.
+2. Wait until `CellLimitsInSync` is `True` for your edit: its
+   `observedGeneration` must equal the AerolCluster's
+   `metadata.generation`. Right after the edit, the condition can still
+   say `True` for the old spec, until the operator reads the edit. This
+   prints the three values. The first two must match, and the last must
+   be `True`:
+
+   ```bash
+   kubectl -n <namespace> get aerolcluster <name> -o jsonpath='{.metadata.generation} {.status.conditions[?(@.type=="CellLimitsInSync")].observedGeneration} {.status.conditions[?(@.type=="CellLimitsInSync")].status}{"\n"}'
+   ```
+3. Move the fleet manager to the new key.
+4. Make it `ticketKey`, and clear `ticketKeyNext`. That restarts the
+   servers once more.
+
+A ticket signed with the new key before step 2 ends is refused by any
+server that has not restarted yet.
+
 For a lab, `go run ./cmd/aerolvm-fleet-ticket -genkey <file>` makes a key
 and prints its `SB_FLEET_TICKET_KEY` value, and the same tool signs a
 ticket for one call. A lab key is a file: never use one on a customer's
@@ -44,7 +75,7 @@ these settings (`internal/config/edge_state.go`):
 | Setting | What it is |
 |---|---|
 | `SB_CLUSTER_EDGE_DOMAIN` | The domain Aerol recorded for this cell. Without it, the cell takes no report (`409`, `no_recorded_domain`). |
-| `SB_CLUSTER_EDGE_DENY` | Aerol's own address ranges and DNS zones, comma separated. No report may name one. |
+| `SB_CLUSTER_EDGE_DENY` | Aerol's own address ranges, DNS zones and load balancer host names, comma separated. No report may name one. A host name here matches that exact name. |
 | `SB_CLUSTER_EDGE_HOST_ZONES` | The DNS zones a host name in a report must be under, comma separated. Empty: the cell takes IP addresses only. There is no built-in list. |
 
 A host name in a report is taken only under a listed zone, because Aerol
@@ -56,6 +87,20 @@ region with a network load balancer (for example
 `elb.us-east-1.amazonaws.com`), and `elb.amazonaws.com` for application
 and classic load balancers. Without them, every report from an AWS
 customer gets `400` (`invalid_report`).
+
+A cloud zone is shared. Every load balancer in it has a name under it,
+and that includes Aerol's own, such as the control cell's link load
+balancer. So when you list a cloud zone:
+
+- Put the exact host name of each Aerol load balancer in that zone into
+  `SB_CLUSTER_EDGE_DENY`. The deny check runs first, so an exact name
+  there wins over the zone.
+- When Aerol replaces one of those load balancers, its name changes.
+  Update the list then.
+- Never list a parent zone such as `amazonaws.com` or
+  `compute-1.amazonaws.com`. An EC2 public DNS name, for example
+  `ec2-44-200-1-1.compute-1.amazonaws.com`, points at whatever address
+  it spells, Aerol's included.
 
 Like the ticket settings, these are for the cell's servers only: a node
 without `SB_CLUSTER_LINK_LISTEN` refuses to start with any of them set.

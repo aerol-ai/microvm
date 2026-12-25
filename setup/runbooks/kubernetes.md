@@ -1697,6 +1697,7 @@ The other alerts the plan names wait on work still being built: see
 | The cell was restored from a backup | [backup-restore.md](backup-restore.md#after-a-control-cell-restore-re-apply-revocations) |
 | A trial becomes paid | [Trial to paid](#trial-to-paid) |
 | A trial's caps change, or its restart waits | [Change a trial's caps](#change-a-trials-caps) |
+| The cell's edge or fleet settings change | [Change the edge or fleet settings](#change-the-edge-or-fleet-settings) |
 | A trial ends | [Trial end](#trial-end) |
 | The edge certificate hits the CA's limit | [The certificate limit](#the-certificate-limit) |
 | A zone is lost | [A lost zone on a remote install](#a-lost-zone-on-a-remote-install) |
@@ -1760,6 +1761,37 @@ operator does not restart it again. Look at the pod's `SB_CLUSTER_`
 settings with `kubectl get pod <cluster>-server-0 -o yaml`. Fix what
 sets them, then delete the pod. The operator makes it again with the
 spec's caps.
+
+### Change the edge or fleet settings
+
+A control cell's servers also read these settings only when they start:
+
+- the edge settings: `edgeDomain`, `edgeDeny` and `edgeHostZones`;
+- the fleet ticket settings: `fleet.cellID`, `fleet.ticketKey` and
+  `fleet.ticketKeyNext`.
+
+All of them are under `spec.orchestrator.controlOnly`. When one changes,
+the operator restarts the servers the same way as for a trial's caps:
+
+- one server at a time;
+- the leader last, after it hands its leadership to another server;
+- only when no upgrade runs and every other server serves.
+
+It uses the same `CellLimitsInSync` condition and the same
+`CellLimitsRestart` and `CellLimitsStuck` events. The events name the
+settings that differ, such as `SB_FLEET_TICKET_KEY_NEXT`, and never
+their values. The condition and `status.cellLimitsRoll` show a digest of
+the settings (`settings=sha256:…`), not the settings.
+
+An edit that changes nothing a server reads restarts nothing. An empty
+list counts the same as no list, and an empty key the same as no key.
+
+For a fleet key change, wait until `CellLimitsInSync` is `True`, with
+its `observedGeneration` equal to the AerolCluster's
+`metadata.generation`, before the fleet manager moves to the new key.
+Right after the edit, the condition can still say `True` for the old
+spec. See
+[byoc-fleet-tickets.md](byoc-fleet-tickets.md).
 
 ### Trial end
 

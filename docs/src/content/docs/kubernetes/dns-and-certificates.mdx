@@ -76,7 +76,7 @@ ExternalDNS then writes both records with its own credentials, at any provider i
 
 ### Aerol writes them
 
-For a name under an Aerol zone (the managed sandbox plane), Aerol's fleet manager writes both records and keeps them pointing at your edge, once it ships. Until then, add the two records by hand, as in [You write them](#you-write-them-the-default). The chart adds nothing for this value yet.
+For a name under an Aerol zone (the managed sandbox plane), Aerol's fleet manager writes both records and keeps them pointing at your edge, once it ships. Until then, add the two records by hand, as in [You write them](#you-write-them-the-default).
 
 ```yaml title="values.yaml"
 edge:
@@ -84,6 +84,14 @@ edge:
   domain: <your org>.<region>.<aerol domain>
   records: aerol
 ```
+
+In a remote cell (`cluster.orchestrator.remote`), the operator tells the orchestrator what your edge is. That is where the fleet manager reads it. The operator sends:
+
+- the addresses of the gateways' load balancer (none when the gateways are behind your own Gateway),
+- the `EdgeDNS` condition (see [How AerolVM checks](#how-aerolvm-checks)),
+- when the edge certificate expires.
+
+It sends them when they change, and again every 5 minutes. The orchestrator takes them only for the name Aerol gave your cell, and refuses private addresses and Aerol's own. A load balancer with a host name instead of an address, as on AWS, is taken only when its zone is on the orchestrator's list (such as `elb.us-east-1.amazonaws.com`), where the cloud runs the DNS. When it refuses a report, the operator records a Warning event, `EdgeStateRefused`, that says why. AerolVM still calls no DNS provider: only Aerol's fleet manager writes the records. With `manual` or `externalDNS`, the operator sends nothing.
 
 ## Choose where the certificate comes from
 
