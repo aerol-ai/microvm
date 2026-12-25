@@ -128,11 +128,14 @@ func (a Access) Can(p Permission) bool {
 		return p == PermSandboxExec && a.SandboxToken != nil
 	}
 	if a.Principal.Kind == PrincipalFleetTicket {
-		// fleet.admin alone, and only with its ticket: the edge took the
-		// ticket on the one route it names, so a handler that asks for any
-		// other verb (an in-process call, a check inside the handler) gets
-		// no. Not even whoami: a ticket is one call, not a session.
-		return p == PermFleetAdmin && a.FleetTicket != nil
+		// One verb, and only with its ticket: the edge took the ticket on
+		// the one route it names, so a handler that asks for any other
+		// verb (an in-process call, a check inside the handler) gets no.
+		// Not even whoami: a ticket is one call, not a session.
+		if a.FleetTicket == nil {
+			return false
+		}
+		return p == a.FleetTicket.permission()
 	}
 	if a.Enrollment() {
 		// The enrollment credential holds no verb, "authenticated"

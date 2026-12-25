@@ -38,3 +38,28 @@ func (a Access) Enrollment() bool { return a.Role == RoleEnrollment }
 func enrollmentHint(p Permission) string {
 	return "role enrollment cannot " + string(p) + ": an enrollment credential calls only the join-token, rollout-read and own-node routes a remote cell's operator needs; ask an admin to make this call"
 }
+
+// The fleet ticket actions that make and revoke the enrollment credential
+// (plans/managed-sandbox-plane.md Phase 5, N8). On a remote cell Aerol makes
+// the customer's operator its enrollment credential, and Aerol's fleet
+// manager holds no standing token for the cell to make it with. So it sends
+// a ticket to the token routes (internal/routetable), and the token
+// handlers let such a ticket make or revoke an enrollment token and no
+// other (pkg/api/v1 tokens.go).
+const (
+	TicketMakeEnrollmentCredential   = "cluster.enrollment-credential"
+	TicketRevokeEnrollmentCredential = "cluster.enrollment-credential-revoke"
+)
+
+// permission is the one verb a ticket for this call holds: token.write for
+// the enrollment credential's actions, whose routes ask for it, and
+// fleet.admin for every other action. A ticket never holds both, so a
+// ticket for the credential reaches no fleet.admin check, and no other
+// ticket reaches a token write.
+func (t FleetTicketCall) permission() Permission {
+	switch t.Action {
+	case TicketMakeEnrollmentCredential, TicketRevokeEnrollmentCredential:
+		return PermTokenWrite
+	}
+	return PermFleetAdmin
+}
