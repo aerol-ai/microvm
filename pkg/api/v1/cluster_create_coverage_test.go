@@ -141,6 +141,7 @@ type promoteStubCluster struct {
 	*cluster.Noop
 	recordCalls   []string
 	recordSpecs   []*models.CreateSandboxRequest
+	recordMarks   []bool // each promote carried WithTeamQuotaAdmission's mark
 	recordErr     error
 	recordDelay   time.Duration
 	cancelCalls   []string
@@ -181,7 +182,7 @@ func (c *promoteStubCluster) SelfNodeID() string {
 	return c.Noop.SelfNodeID()
 }
 
-func (c *promoteStubCluster) RecordPlacement(_ context.Context, id string, spec *models.CreateSandboxRequest, placementSecrets cluster.PlacementSecrets) error {
+func (c *promoteStubCluster) RecordPlacement(ctx context.Context, id string, spec *models.CreateSandboxRequest, placementSecrets cluster.PlacementSecrets) error {
 	if c.recordDelay > 0 {
 		time.Sleep(c.recordDelay)
 	}
@@ -189,6 +190,7 @@ func (c *promoteStubCluster) RecordPlacement(_ context.Context, id string, spec 
 	// default stub behavior — a client-side Raft error after FSM apply.
 	c.recordCalls = append(c.recordCalls, id)
 	c.recordSpecs = append(c.recordSpecs, spec)
+	c.recordMarks = append(c.recordMarks, cluster.TeamQuotaAdmissionMarked(ctx))
 	if incarnationID := strings.TrimSpace(placementSecrets.IncarnationID); incarnationID != "" {
 		c.placementInc = incarnationID
 	}
@@ -561,6 +563,11 @@ func TestCreateSandboxOnSelectedNode_LocalCreateWhilePaused(t *testing.T) {
 	}
 	if len(stub.recordCalls) != 1 || len(rt.destroyIDs) != 1 {
 		t.Fatalf("promotes %+v, destroys %+v; want one promote and the local create rolled back", stub.recordCalls, rt.destroyIDs)
+	}
+	// The mark is what makes the leader check the pause (and the team
+	// quota) on a promote with no reservation; the stub refuses whatever.
+	if !stub.recordMarks[0] {
+		t.Fatal("the local-only create's promote carries no WithTeamQuotaAdmission mark")
 	}
 }
 
