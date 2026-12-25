@@ -1002,6 +1002,17 @@ func k8sPreflightSubCA(ctx context.Context, env k8sEnv, o k8sPreflightOptions, r
 		return use(k8sCheck{Name: k8sPreSubCA, Result: k8sFail, Detail: fmt.Sprintf("subCAIssuerRef is %s %s, which %s: %s", kind, iname, same, k8sSubCAUnderDataPlane)})
 	}
 	ch := cas.chain(kind, iname, spec)
+	// The rule the pins enforce: no CA above the orchestrator's sub-CA
+	// may be one the data plane's roles are pinned to.
+	pins := k8sDataPlanePins(r)
+	for _, c := range ch.certs {
+		if pin := subcawire.KeyHash(c.RawSubjectPublicKeyInfo); slices.Contains(pins, pin) {
+			return use(k8sCheck{Name: k8sPreSubCA, Result: k8sFail, Detail: fmt.Sprintf("subCAIssuerRef is %s %s, whose chain holds %q (%s), a CA on security.externalCA.rolePins.dataPlane (%s): %s", kind, iname, c.Subject.String(), ch.where, pin, k8sSubCAUnderDataPlane)})
+		}
+	}
+	if o.rootCA != nil && slices.Contains(pins, subcawire.KeyHash(o.rootCA.RawSubjectPublicKeyInfo)) {
+		return use(k8sCheck{Name: k8sPreSubCA, Result: k8sFail, Detail: fmt.Sprintf("the CA that signs the sub-CA (--root-ca, %q) is on security.externalCA.rolePins.dataPlane: %s", o.rootCA.Subject.String(), k8sSubCAUnderDataPlane)})
+	}
 	limits := k8sCANameLimits(k8sPreSubCA, kind+" "+iname, ch)
 	if limits != nil && limits.Result == k8sFail {
 		return use(*limits)
@@ -1054,10 +1065,20 @@ func k8sSameCA(ctx context.Context, env k8sEnv, ns string, cas *k8sCAReader, dp 
 		return fmt.Sprintf("signs with Secret %s/%s, the CA of the data plane's issuer %s %s (security.externalCA.issuerRef)", sns, ssecret, dkind, dname)
 	}
 	sub, data := cas.chain(kind, name, spec), cas.chain(dkind, dname, dspec)
-	if sub.err == nil && data.err == nil && len(sub.certs) > 0 && len(data.certs) > 0 &&
-		bytes.Equal(sub.certs[0].RawSubjectPublicKeyInfo, data.certs[0].RawSubjectPublicKeyInfo) {
-		return fmt.Sprintf("signs with %q in %s, which has the key of %q in %s, the CA of the data plane's issuer %s %s (security.externalCA.issuerRef)",
-			sub.certs[0].Subject.String(), sub.where, data.certs[0].Subject.String(), data.where, dkind, dname)
+	if sub.err != nil || data.err != nil || len(sub.certs) == 0 || len(data.certs) == 0 {
+		return ""
+	}
+	signer, dpCA := sub.certs[0], data.certs[0]
+	dpIssuer := fmt.Sprintf("%q in %s, the CA of the data plane's issuer %s %s (security.externalCA.issuerRef)", dpCA.Subject.String(), data.where, dkind, dname)
+	if bytes.Equal(signer.RawSubjectPublicKeyInfo, dpCA.RawSubjectPublicKeyInfo) {
+		return fmt.Sprintf("signs with %q in %s, which has the key of %s", signer.Subject.String(), sub.where, dpIssuer)
+	}
+	// Under the data plane's CA is as bad as the CA itself: the pins look
+	// at every CA above a node's leaf.
+	for _, c := range sub.certs {
+		if c.CheckSignatureFrom(dpCA) == nil {
+			return fmt.Sprintf("signs with %q in %s, which sits under %s", signer.Subject.String(), sub.where, dpIssuer)
+		}
 	}
 	return ""
 }

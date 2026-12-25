@@ -176,6 +176,16 @@ func pfGood() preflightKube {
 	}
 }
 
+// pfPinDataPlane puts the CAs' keys on security.externalCA.rolePins.dataPlane.
+func pfPinDataPlane(f *pfFixture, cas ...*pfKeyedCA) {
+	var pins []string
+	for _, c := range cas {
+		pins = append(pins, `"`+subcawire.KeyHash(c.cert.RawSubjectPublicKeyInfo)+`"`)
+	}
+	const ref = "      issuerRef: {kind: ClusterIssuer, name: data-plane-ca}\n"
+	f.render = strings.Replace(f.render, ref, ref+"      rolePins: {dataPlane: ["+strings.Join(pins, ", ")+"]}\n", 1)
+}
+
 // pfSubCAOn makes subCAIssuerRef ClusterIssuer other-root, a CA issuer on
 // Secret secret.
 func pfSubCAOn(secret string) func(*testing.T, *pfFixture) {
@@ -728,6 +738,42 @@ func TestK8sPreflightIssuerChains(t *testing.T) {
 			f.kube[pfCASecret("dp-copy", "tls")], f.kube[pfCASecret("dp-copy", "ca")] = f.kube[pfCASecret("dp", "tls")], f.kube[pfCASecret("dp", "ca")]
 		}, k8sPreSubCA, k8sFail,
 			`subCAIssuerRef is ClusterIssuer other-root, which signs with "CN=data plane" in Secret cert-manager/dp-copy, which has the key of "CN=data plane" in Secret cert-manager/dp, the CA of the data plane's issuer ClusterIssuer data-plane-ca`},
+		// A CA under the data plane's CA, directly or one more down.
+		{"the sub-CA issuer's CA is under the data plane's", func(t *testing.T, f *pfFixture) {
+			dp := pfCA("data plane", nil, false)
+			f.kube[pfCASecret("dp", "tls")] = pfB64(dp)
+			pfSubCAOn("under")(t, f)
+			f.kube[pfCASecret("under", "tls")], f.kube[pfCASecret("under", "ca")] = pfB64(pfCA("orchestrator ca", dp, false)), ""
+		}, k8sPreSubCA, k8sFail,
+			`subCAIssuerRef is ClusterIssuer other-root, which signs with "CN=orchestrator ca" in Secret cert-manager/under, which sits under "CN=data plane" in Secret cert-manager/dp, the CA of the data plane's issuer ClusterIssuer data-plane-ca (security.externalCA.issuerRef): the orchestrator's sub-CA would sit under your data-plane CA`},
+		{"the sub-CA issuer's CA is two under the data plane's", func(t *testing.T, f *pfFixture) {
+			dp := pfCA("data plane", nil, false)
+			mid := pfCA("mid", dp, false)
+			f.kube[pfCASecret("dp", "tls")] = pfB64(dp)
+			pfSubCAOn("under")(t, f)
+			f.kube[pfCASecret("under", "tls")], f.kube[pfCASecret("under", "ca")] = pfB64(pfCA("orchestrator ca", mid, false)), pfB64(mid)
+		}, k8sPreSubCA, k8sFail, `which signs with "CN=orchestrator ca" in Secret cert-manager/under, which sits under "CN=data plane"`},
+		// A CA the data plane's roles are pinned to, in the sub-CA issuer's
+		// chain or as --root-ca, whatever issuer brought it.
+		{"the sub-CA issuer's chain holds a data-plane pin", func(t *testing.T, f *pfFixture) {
+			pinned := pfCA("bank pinned", nil, false)
+			f.kube[pfCASecret("root", "tls")], f.kube[pfCASecret("root", "ca")] = pfB64(pfCA("orchestrator ca", pinned, false)), pfB64(pinned)
+			pfPinDataPlane(f, pinned)
+		}, k8sPreSubCA, k8sFail, `subCAIssuerRef is ClusterIssuer bank-root, whose chain holds "CN=bank pinned" (Secret cert-manager/root), a CA on security.externalCA.rolePins.dataPlane (sha256:`},
+		{"--root-ca is a data-plane pin", func(t *testing.T, f *pfFixture) {
+			pinned := pfCA("bank pinned", nil, false)
+			f.o.rootCA = pinned.cert
+			pfPinDataPlane(f, pinned)
+		}, k8sPreSubCA, k8sFail, `the CA that signs the sub-CA (--root-ca, "CN=bank pinned") is on security.externalCA.rolePins.dataPlane: the orchestrator's sub-CA would sit under your data-plane CA`},
+		{"a data-plane pin elsewhere", func(t *testing.T, f *pfFixture) { pfPinDataPlane(f, pfCA("bank pinned", nil, false)) },
+			k8sPreSubCA, k8sWarn, "ClusterIssuer bank-root: cert-manager's CA issuer drops"},
+		// Beside it under one root, as the docs ask, is no finding.
+		{"the sub-CA issuer's CA beside the data plane's", func(t *testing.T, f *pfFixture) {
+			root := pfCA("bank root", nil, false)
+			f.kube[pfCASecret("dp", "tls")], f.kube[pfCASecret("dp", "ca")] = pfB64(pfCA("data plane", root, false)), pfB64(root)
+			pfSubCAOn("beside")(t, f)
+			f.kube[pfCASecret("beside", "tls")], f.kube[pfCASecret("beside", "ca")] = pfB64(pfCA("orchestrator ca", root, false)), pfB64(root)
+		}, k8sPreSubCA, k8sWarn, "ClusterIssuer other-root: cert-manager's CA issuer drops"},
 		{"the data plane's Secret name in another namespace", func(_ *testing.T, f *pfFixture) {
 			f.render = strings.Replace(f.render, "subCAIssuerRef: {kind: ClusterIssuer, name: bank-root}", "subCAIssuerRef: {kind: Issuer, name: ns-root}", 1)
 			f.kube["get issuers.cert-manager.io ns-root -o json -n aerolvm"] = pfIssuer(`{"ca":{"secretName":"dp"}}`, true)
