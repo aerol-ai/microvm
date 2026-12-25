@@ -287,8 +287,10 @@ It checks the archive first, and writes nothing until every check passes:
 |---|---|
 | `ChecksumMismatch` | The file's SHA-256 is not `--sha256`: a damaged or wrong file. |
 | `TargetNotEmpty` | The disk already holds a `cluster.env`, a database or Raft files, at the default places or where the backup's node keeps them. |
-| `BadArchive` | Not a backup, its config has no `SB_RAFT_ADVERTISE_ADDR`, it holds no database, or its `SB_DB_PATH` or Raft folder is a place a restore does not write ([Restore Procedure](#restore-procedure), step 3). |
+| `BadArchive` | Not a backup, its config has no `SB_RAFT_ADVERTISE_ADDR`, it holds no database, its `SB_DB_PATH` or Raft folder is a place a restore does not write ([Restore Procedure](#restore-procedure), step 3), or its Raft log (`raft/raft-wal`) is not a folder of files. Take a new backup of server 0. |
 | `LayoutMismatch` | Run on the node itself, this environment's `SB_DB_PATH` or `SB_RAFT_DATA_DIR` names another place than the backup's: a machine cell's backup into a server pod, or the other way round. |
+| `WALDirUnusable` | This environment's `SB_RAFT_WAL_DIR` cannot take the Raft log: it is not an absolute path, it is in `/var/lib/sandboxd` or holds it, it is a link or a file, or its parent folder is missing (the log volume is not mounted where the restore runs). Fix the setting or the mount. |
+| `WALDirNotEmpty` | The folder `SB_RAFT_WAL_DIR` names holds something this restore did not write: another node's log, an old one, or any other file. The message names the first one. Empty the folder. |
 | `NotAServer` | The backup is of a worker: it has no Raft log. |
 | `NodeIDMismatch` | The backup is of another node than `--node-id`. |
 | `NoClusterID` | The backup has no `cluster_id=` line: take a new backup with this release. |
@@ -332,9 +334,20 @@ With an AerolCluster's `spec.servers.logStorage`, the pod sets `SB_RAFT_WAL_DIR`
 itself, and its setup container writes it into `sandboxd.env` again on
 each start. So you cannot remove that line, as the restore's warning says
 for a machine. The restored log is in `<Raft folder>/raft-wal`, and
-sandboxd refuses to start while a log there would be left behind. Before
-sandboxd's first start, in a pod that mounts both the data volume and the
-log volume:
+sandboxd refuses to start while a log there would be left behind.
+
+`sandboxd restore --bootstrap` moves the log itself when this environment
+sets `SB_RAFT_WAL_DIR`. Run it in a pod that mounts both the data volume
+and the log volume. Before it writes anything, it checks that folder: it
+must be empty or not there yet, with its parent there (`WALDirUnusable` and
+`WALDirNotEmpty` above). Then, while the in-progress marker keeps sandboxd
+from starting, it copies the log there, records the folder in
+`<Raft folder>/raft-wal`, and removes the old copy. The marker names the
+folder. If the run stops part way, run it again: it removes from that folder
+only the files it wrote, and refuses if anything else is there.
+
+A plain `sandboxd restore` only warns. Before sandboxd's first start, in a
+pod that mounts both the data volume and the log volume:
 
 1. Check that the folder `SB_RAFT_WAL_DIR` names holds no log (no
    `wal-meta.db`, no `*.wal`). If it does, it is another node's or an old

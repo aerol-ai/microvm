@@ -22,6 +22,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/aerol-ai/microvm/internal/raftlogdir"
 	"github.com/aerol-ai/microvm/pkg/release"
 )
 
@@ -49,7 +50,21 @@ const (
 	// RefusedLayout: this node's sandboxd opens its database or Raft log
 	// somewhere else than the backup's node did (runningPlaces).
 	RefusedLayout = "LayoutMismatch"
+	// RefusedWALDirUnusable: this environment's SB_RAFT_WAL_DIR cannot take
+	// the log: not an absolute path, in /var/lib/sandboxd or holding it, a
+	// link, not a folder, or a folder whose parent is missing (the log
+	// volume is not mounted here). The fix is the setting or the mount.
+	RefusedWALDirUnusable = "WALDirUnusable"
+	// RefusedWALDirNotEmpty: that folder holds something this bootstrap did
+	// not write. The fix is to empty it.
+	RefusedWALDirNotEmpty = "WALDirNotEmpty"
 )
+
+// refusalCodes are every code above, which the runbook lists with its fix
+// (TestRunbookListsEveryRefusal).
+var refusalCodes = []string{RefusedChecksum, RefusedTargetNotEmpty, RefusedBadArchive, RefusedNoClusterID,
+	RefusedClusterID, RefusedNodeID, RefusedNotAServer, RefusedBackupTooNew, RefusedNoNodeTLS,
+	RefusedNodeTLSMismatch, RefusedLayout, RefusedWALDirUnusable, RefusedWALDirNotEmpty}
 
 // RefusalError is a refusal with its code. Its message names the fix and
 // never holds key bytes: the operator copies it into the AerolCluster's
@@ -101,6 +116,14 @@ type BootstrapOptions struct {
 	// stop, when set, runs after each step with its name; an error ends
 	// the run there, as a crash would (tests).
 	stop func(step string) error
+	// euid and chown are RestoreOptions': as root, the log's copy and its
+	// record get the owner of what they replace.
+	euid  func() int
+	chown func(path string, uid, gid int) error
+	// note, when set, sees each sync, rename and remove of the log's move,
+	// in order: a test checks that nothing is relied on before it is on the
+	// disk.
+	note func(op, path string)
 }
 
 // BootstrapResult says what a bootstrap wrote.
@@ -112,6 +135,9 @@ type BootstrapResult struct {
 	Rehomed []string
 	// Forgot lists the gossip caches removed from the Raft folder.
 	Forgot []string
+	// RaftWALDir is the folder the log was moved to (SB_RAFT_WAL_DIR), ""
+	// when it stayed in the Raft folder.
+	RaftWALDir string
 }
 
 // oldGossipCaches are the files in the Raft folder where a server
@@ -129,10 +155,13 @@ var sha256Hex = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 //     database, this node's, this cell's, not newer than this binary, its
 //     database and Raft log in places a restore writes (places), and its
 //     node-tls/ the given Secret's, 3. an empty target there (or this
-//     command's own unfinished run). None of these writes.
-//  4. BootstrapMarker, 5. the restore, 6. the address lines, 7. a wrapped
-//     key opened through the key store, 8. peers.json with this node
-//     alone, 9. the marker removed.
+//     command's own unfinished run), and the folder this environment's
+//     SB_RAFT_WAL_DIR names, if any, empty too (walMove.check). None of
+//     these writes.
+//  4. BootstrapMarker, 5. the restore, 5b. the log moved into
+//     SB_RAFT_WAL_DIR (moveWAL), 6. the address lines, 7. a wrapped key
+//     opened through the key store, 8. peers.json with this node alone,
+//     and 9. the marker removed.
 //
 // The marker, the Raft folder and peers.json are where the restored node
 // reads them: the backed-up node's own places, which on a Kubernetes server
@@ -182,9 +211,28 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 	state := filepath.Join(root, filepath.FromSlash(path.Dir(a.db)))
 	raftDir := filepath.Join(root, filepath.FromSlash(a.raft))
 	marker := filepath.Join(state, BootstrapMarker)
-	if !exists(marker) {
+	rerun := exists(marker)
+	if !rerun {
 		if used := targetInUse(root, a); used != "" {
 			return res, refuse(RefusedTargetNotEmpty, "%s exists: a bootstrap restores only onto an empty disk; use a new disk, or `sandboxd restore` to restore a node in place", used)
+		}
+	}
+	// The log's own volume, checked here too. The marker names it, so a
+	// run after a crash knows which files there are its own (moveWAL).
+	wal, err := o.walTarget(idx, a, root == o.liveRoot)
+	if err != nil {
+		return res, err
+	}
+	if wal.dir != "" {
+		before := ""
+		if rerun {
+			before = markedWALDir(marker)
+		}
+		if err := wal.check(root, before == wal.dir); err != nil {
+			return res, err
+		}
+		if before != "" && before != wal.dir {
+			fmt.Fprintf(o.Err, "WARNING: the run that did not finish copied the Raft log into %s; SB_RAFT_WAL_DIR is now %s, so that copy is not used: empty %s by hand\n", before, wal.dir, before)
 		}
 	}
 	if err := o.stop("checked"); err != nil {
@@ -200,7 +248,11 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 		return res, err
 	}
 	_ = unix.Close(dir)
-	if err := writeFileAtomic(marker, []byte(o.now().UTC().Format(time.RFC3339)+"\n"), 0o600); err != nil {
+	mark := o.now().UTC().Format(time.RFC3339) + "\n"
+	if wal.dir != "" {
+		mark += markWALKey + wal.dir + "\n"
+	}
+	if err := writeFileAtomic(marker, []byte(mark), 0o600); err != nil {
 		return res, err
 	}
 	if err := o.stop("marked"); err != nil {
@@ -210,11 +262,22 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 	// 5. The Raft configuration the restore reports on is the backup's,
 	// which peers.json replaces below, so its report would mislead.
 	if _, err := Restore(ctx, RestoreOptions{Input: o.Input, TargetRoot: root, Force: true, Host: o.Host,
-		Out: o.Out, Err: o.Err, now: o.now, liveRoot: o.liveRoot, getenv: o.getenv, noGenerationReport: true}); err != nil {
+		Out: o.Out, Err: o.Err, now: o.now, liveRoot: o.liveRoot, getenv: o.getenv, noGenerationReport: true,
+		walMoved: wal.dir != ""}); err != nil {
 		return res, err
 	}
 	if err := o.stop("restored"); err != nil {
 		return res, err
+	}
+
+	// 5b. The marker stays through all of it: until the record is written,
+	// the log has no name sandboxd would open.
+	if wal.dir != "" {
+		if err := o.moveWAL(root, raftDir, wal); err != nil {
+			return res, fmt.Errorf("move the Raft log to SB_RAFT_WAL_DIR=%s: %w; run the restore again", wal.dir, err)
+		}
+		res.RaftWALDir = wal.dir
+		fmt.Fprintf(o.Out, "moved the Raft log to %s (SB_RAFT_WAL_DIR) and recorded it in %s\n", wal.dir, filepath.Join(raftDir, raftlogdir.LocationFile))
 	}
 
 	// 6.
@@ -298,6 +361,12 @@ func (o *BootstrapOptions) defaults() {
 	}
 	if o.getenv == nil {
 		o.getenv = os.Getenv
+	}
+	if o.euid == nil {
+		o.euid = os.Geteuid
+	}
+	if o.note == nil {
+		o.note = func(string, string) {}
 	}
 }
 

@@ -438,10 +438,13 @@ func TestBackupTakesALogOnItsOwnDisk(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		live bool
-		want string
+		env  string // this environment's SB_RAFT_WAL_DIR
+		want string // "" is no warning
 	}{
-		{name: "a pod", live: true, want: "this environment sets SB_RAFT_WAL_DIR=/var/lib/sandboxd-wal"},
-		{name: "another root", want: "remove that line"},
+		{name: "a pod", live: true, env: "/var/lib/sandboxd-wal", want: "this environment sets SB_RAFT_WAL_DIR=/var/lib/sandboxd-wal"},
+		{name: "another root", env: "/var/lib/sandboxd-wal", want: "remove that line"},
+		// sandboxd opens the log where the restore put it (raftlogdir.Resolve).
+		{name: "a pod set to the default place", live: true, env: "/var/lib/sandboxd/raft/raft-wal/"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dst := t.TempDir()
@@ -451,13 +454,14 @@ func TestBackupTakesALogOnItsOwnDisk(t *testing.T) {
 			}
 			_, out, err := restore(t, RestoreOptions{Input: res.Output, TargetRoot: dst, liveRoot: live,
 				getenv: func(k string) string {
-					return map[string]string{"SB_RAFT_WAL_DIR": "/var/lib/sandboxd-wal"}[k]
+					return map[string]string{"SB_RAFT_WAL_DIR": tc.env}[k]
 				}})
 			if err != nil {
 				t.Fatalf("restore: %v\n%s", err, out)
 			}
-			if !strings.Contains(out, tc.want) || strings.Count(out, "WARNING: the restored Raft log") != 1 {
-				t.Fatalf("want one warning saying %q:\n%s", tc.want, out)
+			n := strings.Count(out, "WARNING: the restored Raft log")
+			if tc.want == "" && n != 0 || tc.want != "" && (!strings.Contains(out, tc.want) || n != 1) {
+				t.Fatalf("want %q (one warning, or none for \"\"):\n%s", tc.want, out)
 			}
 		})
 	}
