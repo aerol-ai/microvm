@@ -425,6 +425,17 @@ func TestSetCreateControlOnALeader(t *testing.T) {
 	if err := c.ApplyEncoded(ctx, payload); !errors.Is(err, errCreateControlOpNotForwardable) {
 		t.Fatalf("a forwarded create-control op = %v", err)
 	}
+
+	// A cluster whose active version predates the op: refused before it
+	// is proposed, so no replica that would skip it ever sees it.
+	prevFV := c.fsm.activeFV.Swap(int64(createControlFSMOpsVersion - 1))
+	defer c.fsm.activeFV.Store(prevFV)
+	if _, err := c.SetCreateControl(ctx, by, CreateControlChange{Version: st2.Version, Paused: true, PauseReason: "late"}); !errors.Is(err, ErrClusterVersion) {
+		t.Fatalf("a change below the op's version = %v, want ErrClusterVersion", err)
+	}
+	if got := c.CreateControlStatus(); got.Version != st2.Version || got.Paused || len(rec.events()) != 2 {
+		t.Fatalf("a refused change wrote: %+v, %d events", got, len(rec.events()))
+	}
 }
 
 // TestCreateControlPauseOnTheReservePath: on a leader with a worker that
