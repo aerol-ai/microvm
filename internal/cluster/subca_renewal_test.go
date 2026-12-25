@@ -424,6 +424,55 @@ func TestSubCARenewalWaitsForEveryServer(t *testing.T) {
 	}
 }
 
+// A leader whose term barrier has not returned (LeaderReadReady) answers
+// no sub-CA call and writes nothing: its copy may not hold what an earlier
+// leader committed, so it would check a step against an older record. Once
+// the barrier returns, the same calls go through.
+func TestSubCARenewalWaitsForLeaderReadReady(t *testing.T) {
+	c, cleanup := rolloutTestCluster(t)
+	defer cleanup()
+	p := newSubCAPKI(t)
+	c.subCATrustHook = p.trust(nil)
+	ctx := context.Background()
+	req := subcawire.RequestBody{CSR: p.csr(t, p.subKey), Current: subCAPEM(p.sub)}
+	open, _, err := c.RequestSubCARenewal(ctx, "pat:op", req)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A new term whose barrier fails.
+	c.leaderReadTerm.Store(0)
+	c.barrierHook = func(time.Duration) error { return errors.New("quorum lost") }
+	last := c.raft.raft.LastIndex()
+	for name, call := range map[string]func() error{
+		"read":    func() error { _, err := c.SubCARenewal(ctx); return err },
+		"request": func() error { _, _, err := c.RequestSubCARenewal(ctx, "pat:op", req); return err },
+		"sign": func() error {
+			_, _, err := c.SignSubCARenewal(ctx, "token:enroll", subcawire.CertificateBody{ID: open.ID, Certificate: p.renew(t, nil)})
+			return err
+		},
+		"installed": func() error {
+			_, _, err := c.SubCARenewalInstalled(ctx, "pat:op", subcawire.InstalledBody{ID: open.ID})
+			return err
+		},
+	} {
+		if err := call(); !errors.Is(err, ErrLeaderReadNotReady) {
+			t.Fatalf("%s before the barrier = %v", name, err)
+		}
+	}
+	if c.raft.raft.LastIndex() != last {
+		t.Fatal("a call before the barrier wrote a log entry")
+	}
+	if got := c.fsm.subCARenewalView(); got == nil || *got != open {
+		t.Fatalf("the record moved: %+v", got)
+	}
+
+	c.barrierHook = nil
+	if got, err := c.SubCARenewal(ctx); err != nil || got == nil || *got != open {
+		t.Fatalf("after the barrier = %+v %v", got, err)
+	}
+}
+
 // No peer can move the renewal through the raw apply route, a server
 // included: only the leader's checks above propose it.
 func TestSubCARenewalIsNotForwardable(t *testing.T) {

@@ -3,13 +3,22 @@ package v1
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
 	"io"
 	"log/slog"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
@@ -64,11 +73,68 @@ func subCAHandlers(t *testing.T, c cluster.Client) (*handlers, *bytes.Buffer) {
 	return &handlers{deps: Deps{Service: svc, Logger: slog.New(slog.NewTextHandler(&logs, nil))}}, &logs
 }
 
+// subCARequest is a request body with a real CSR and current
+// certificate, and the ID it would open.
+func subCARequest(t *testing.T) (subcawire.RequestBody, string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "sub"}, NotBefore: time.Now(), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: tmpl.Subject}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, _ := x509.ParseCertificate(der)
+	csr, _ := x509.ParseCertificateRequest(csrDER)
+	body := subcawire.RequestBody{
+		CSR:     string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})),
+		Current: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
+	}
+	return body, subcawire.RenewalID(csr, cert)
+}
+
+func TestSubCARenewalAuditID(t *testing.T) {
+	req, reqID := subCARequest(t)
+	id := strings.Repeat("0123456789abcdef", 4)
+	for _, tc := range []struct {
+		name string
+		body any
+		want string
+	}{
+		{"a certificate", subcawire.CertificateBody{ID: id}, id},
+		{"installed", subcawire.InstalledBody{ID: id}, id},
+		{"a request", req, reqID},
+		{"an ID in capitals", subcawire.InstalledBody{ID: strings.ToUpper(id)}, ""},
+		{"an ID too short", subcawire.CertificateBody{ID: id[1:]}, ""},
+		{"an ID with a space", subcawire.CertificateBody{ID: " " + id[1:]}, ""},
+		{"a request with no CSR", subcawire.RequestBody{Current: req.Current}, ""},
+		{"a request with no current certificate", subcawire.RequestBody{CSR: req.CSR}, ""},
+		{"another body", struct{}{}, ""},
+	} {
+		if got := subCARenewalAuditID(tc.body); got != tc.want {
+			t.Errorf("%s = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
 // Each write: the body reaches the leader, a write that moved the renewal
-// or failed is audited, and a repeat is not.
+// or failed is audited, and a repeat is not. A refused write's entry names
+// the renewal the body was about.
 func TestSubCARenewalRoutes(t *testing.T) {
 	stub := &subCAStub{upgradeStub: newUpgradeStub(), renewal: &subcawire.Renewal{ID: "abc", CSR: "csr", Current: "cur"}}
 	h, logs := subCAHandlers(t, stub)
+	id := strings.Repeat("0123456789abcdef", 4)
+	req, reqID := subCARequest(t)
+	reqJSON, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name    string
 		handler http.HandlerFunc
@@ -82,7 +148,7 @@ func TestSubCARenewalRoutes(t *testing.T) {
 		audited string
 	}{
 		{name: "request", handler: h.clusterRequestSubCARenewal(), path: subcawire.SubCARenewalPath, body: `{"csr":"c","current":"k"}`, changed: true,
-			code: http.StatusOK, want: `"id":"abc"`, got: subcawire.RequestBody{CSR: "c", Current: "k"}, audited: "route=sub-ca-renewal-request"},
+			code: http.StatusOK, want: `"id":"abc"`, got: subcawire.RequestBody{CSR: "c", Current: "k"}, audited: "route=sub-ca-renewal-request rollout_id=abc"},
 		{name: "request again", handler: h.clusterRequestSubCARenewal(), path: subcawire.SubCARenewalPath, body: `{"csr":"c","current":"k"}`,
 			code: http.StatusOK, want: `"id":"abc"`, got: subcawire.RequestBody{CSR: "c", Current: "k"}},
 		{name: "certificate", handler: h.clusterSignSubCARenewal(), path: subcawire.SubCARenewalCertificatePath, body: `{"id":"abc","certificate":"x"}`, changed: true,
@@ -94,9 +160,15 @@ func TestSubCARenewalRoutes(t *testing.T) {
 		{name: "a body too large", handler: h.clusterSignSubCARenewal(), path: subcawire.SubCARenewalCertificatePath, body: `{"certificate":"` + strings.Repeat("x", 4*subcawire.MaxPEMBytes) + `"}`,
 			code: http.StatusBadRequest, want: "bad_request"},
 		{name: "below the cluster version", handler: h.clusterSignSubCARenewal(), path: subcawire.SubCARenewalCertificatePath, body: `{"id":"abc","certificate":"x"}`, err: cluster.ErrClusterVersion,
-			code: http.StatusConflict, want: "cluster_version", got: subcawire.CertificateBody{ID: "abc", Certificate: "x"}, audited: "route=sub-ca-renewal-certificate"},
+			code: http.StatusConflict, want: "cluster_version", got: subcawire.CertificateBody{ID: "abc", Certificate: "x"}, audited: `route=sub-ca-renewal-certificate rollout_id=""`},
 		{name: "a leader change", handler: h.clusterRequestSubCARenewal(), path: subcawire.SubCARenewalPath, body: `{}`, err: cluster.ErrNotLeader,
-			code: http.StatusServiceUnavailable, want: "not_leader", got: subcawire.RequestBody{}, audited: "route=sub-ca-renewal-request"},
+			code: http.StatusServiceUnavailable, want: "not_leader", got: subcawire.RequestBody{}, audited: `route=sub-ca-renewal-request rollout_id=""`},
+		{name: "a refused certificate", handler: h.clusterSignSubCARenewal(), path: subcawire.SubCARenewalCertificatePath, body: `{"id":"` + id + `","certificate":"x"}`, err: cluster.ErrNotLeader,
+			code: http.StatusServiceUnavailable, want: "not_leader", got: subcawire.CertificateBody{ID: id, Certificate: "x"}, audited: "route=sub-ca-renewal-certificate rollout_id=" + id},
+		{name: "a refused installed", handler: h.clusterSubCARenewalInstalled(), path: subcawire.SubCARenewalInstalledPath, body: `{"id":"` + id + `"}`, err: cluster.ErrClusterVersion,
+			code: http.StatusConflict, want: "cluster_version", got: subcawire.InstalledBody{ID: id}, audited: "route=sub-ca-renewal-installed rollout_id=" + id},
+		{name: "a refused request", handler: h.clusterRequestSubCARenewal(), path: subcawire.SubCARenewalPath, body: string(reqJSON), err: cluster.ErrNotLeader,
+			code: http.StatusServiceUnavailable, want: "not_leader", got: req, audited: "route=sub-ca-renewal-request rollout_id=" + reqID},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs.Reset()
