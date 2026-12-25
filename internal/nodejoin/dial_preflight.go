@@ -239,6 +239,10 @@ func (d Dialer) onlyProxy(ctx context.Context, target string, timeout time.Durat
 		c.Detail += "; through the proxy " + proxyName + " it gets through, but AerolVM dials direct TCP, not through a proxy"
 		host, port, _ := net.SplitHostPort(target)
 		c.Fix = "allow direct TCP " + port + " out to " + host + " from this node: the proxy " + proxyName + " is not used"
+		if c.Stage == DialStageDNS {
+			// Only the proxy resolved the name: the node needs both.
+			c.Fix = "make " + host + " resolve on this node, and allow direct TCP " + port + " out to it: the proxy " + proxyName + " is not used"
+		}
 	default:
 		c.Detail += "; the proxy " + proxyName + " does not get through either: " + why
 	}
