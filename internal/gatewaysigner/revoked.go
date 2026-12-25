@@ -348,8 +348,9 @@ func (g *Signer) RevokedSince(after *RevokedMark) (RevokedList, error) {
 // A Secret the next pass must change first is refused with ErrNotSigning,
 // to be tried after it: an empty one (the pass writes the first state and
 // its reset); one below the generation the cell published (rolled back:
-// the pass writes a rotation above it, and a write here would have this
-// gateway sign with keys no worker takes until then); and one sealed
+// the pass must write a rotation above it, and a write here raises the
+// generation: once that reaches the cell's, the pass no longer sees the
+// rollback and skips the rotation); and one sealed
 // under another ring key than this gateway's current one. Writing that one
 // would seal it under this key with no rotation, and the pass, finding it
 // sealed under the current key, would then skip the token keys' rotation
