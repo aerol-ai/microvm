@@ -150,6 +150,26 @@ func subCAEvents(r *ClusterReconciler) []string {
 	return nil
 }
 
+// dropSubCAFetch forgets the renewals r read, so its next pass reads again.
+func dropSubCAFetch(r *ClusterReconciler) {
+	r.subCAMu.Lock()
+	defer r.subCAMu.Unlock()
+	for _, m := range r.subCAMem {
+		m.fetched = nil
+	}
+}
+
+// reissuedCount is how many node Certificates r remembers asking.
+func reissuedCount(r *ClusterReconciler) int {
+	r.subCAMu.Lock()
+	defer r.subCAMu.Unlock()
+	n := 0
+	for _, m := range r.subCAMem {
+		n += len(m.reissued)
+	}
+	return n
+}
+
 func gaugeValue(t *testing.T, c *v1.AerolCluster) float64 {
 	t.Helper()
 	var m dto.Metric
@@ -459,6 +479,71 @@ func TestSubCAGaugeGoesWithTheCluster(t *testing.T) {
 	}
 }
 
+// The renewal's memory of a cluster goes with it, a cluster made again
+// under the same name starts with none, and a node Certificate asked more
+// than subCAReissue ago is dropped at the next pass.
+func TestSubCAMemoryGoesWithTheCluster(t *testing.T) {
+	ctx := context.Background()
+	prodName := types.NamespacedName{Namespace: testNS, Name: "prod"}
+	fill := func(r *ClusterReconciler, c *v1.AerolCluster) {
+		r.subCAEvent(c, "k", corev1.EventTypeNormal, "R", "m")
+		r.rememberSubCA(c, &subcawire.Renewal{ID: "a"})
+		r.subCAMu.Lock()
+		r.subCAMemoryLocked(c).reissued = map[string]time.Time{"prod-server-0": r.now()}
+		r.subCAMu.Unlock()
+	}
+
+	// Deleted: Reconcile sees it gone, or being deleted.
+	c := cellCluster()
+	r, _, _ := clusterRig(t, c)
+	fill(r, c)
+	if err := r.Client.Delete(ctx, cellCluster()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: prodName}); err != nil || len(r.subCAMem) != 0 {
+		t.Fatalf("a deleted cluster kept its memory: %v %v", r.subCAMem, err)
+	}
+	now := metav1.Now()
+	dying := bootstrapped(cellCluster())
+	dying.DeletionTimestamp, dying.Finalizers = &now, []string{"test"}
+	r, _, _ = clusterRig(t, dying)
+	fill(r, dying)
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: prodName}); err != nil || len(r.subCAMem) != 0 {
+		t.Fatalf("a cluster being deleted kept its memory: %v %v", r.subCAMem, err)
+	}
+
+	// Made again under the same name: the old memory does not count.
+	r, _, _ = clusterRig(t, c)
+	fill(r, c)
+	again := c.DeepCopy()
+	again.UID = c.UID + "-again"
+	r.subCAEvent(again, "k", corev1.EventTypeNormal, "R", "m")
+	if ev := subCAEvents(r); len(ev) != 2 {
+		t.Fatalf("the cluster made again was not told: %v", ev)
+	}
+	r.subCAMu.Lock()
+	m := r.subCAMem[prodName]
+	r.subCAMu.Unlock()
+	if m.uid != again.UID || m.fetched != nil || m.reissued != nil {
+		t.Fatalf("the cluster made again got the old memory: %+v", m)
+	}
+
+	// A node asked long ago (it left) is dropped at the next pass; one
+	// asked within subCAReissue stays.
+	p := newSubCAPKI(t, 30*24*time.Hour)
+	r, _, _ = clusterRig(t, c)
+	r.subCAMu.Lock()
+	r.subCAMemoryLocked(c).reissued = map[string]time.Time{"gone": r.now().Add(-subCAReissue), "recent": r.now().Add(-time.Minute)}
+	r.subCAMu.Unlock()
+	r.reissueNodeCerts(ctx, c, p.sub)
+	r.subCAMu.Lock()
+	left := r.subCAMemoryLocked(c).reissued
+	r.subCAMu.Unlock()
+	if _, ok := left["gone"]; ok || len(left) != 1 {
+		t.Fatalf("after a pass the memory holds %v", left)
+	}
+}
+
 // nodeCertSecret is node's certificate Secret as cert-manager's CA issuer
 // writes it: the leaf, then the CA that signed it.
 func nodeCertSecret(t *testing.T, node string, ca *x509.Certificate, caKey crypto.Signer) *corev1.Secret {
@@ -585,7 +670,7 @@ func TestReissueFailures(t *testing.T) {
 	}, nodeCertSecret(t, "prod-server-0", p.sub, p.subKey), nodeCertObject("prod-server-0"))
 	r = &ClusterReconciler{Client: cl, Recorder: record.NewFakeRecorder(10), Now: time.Now}
 	r.reissueNodeCerts(ctx, c, issued)
-	if len(subCAEvents(r)) != 0 || r.subCAReissued != nil {
+	if len(subCAEvents(r)) != 0 || reissuedCount(r) != 0 {
 		t.Fatal("a refused status update counted as asked")
 	}
 	getErr := newFakeClientWith(t, interceptor.Funcs{
@@ -594,7 +679,7 @@ func TestReissueFailures(t *testing.T) {
 		},
 	})
 	r = &ClusterReconciler{Client: getErr, Now: time.Now}
-	if ok, err := r.reissue(ctx, testNS, "x"); ok || err == nil {
+	if ok, err := r.reissue(ctx, c, "x"); ok || err == nil {
 		t.Fatal("a refused read")
 	}
 }
@@ -720,7 +805,7 @@ func TestCustomerSignsByHand(t *testing.T) {
 	next.rootKey, next.root, next.subKey = p.rootKey, p.root, p.subKey
 	next.sub = signCert(t, subCATmpl(8, 20*24*time.Hour, nil), p.root, &p.subKey.PublicKey, p.rootKey)
 	api.subCA = next.pending()
-	r.subCAFetched = nil
+	dropSubCAFetch(r)
 	r.reconcileSubCARenewal(ctx, c, api)
 	s = readSecret(t, cl, SubCARenewalSecret(c.Name))
 	if string(s.Data[subCAKeyID]) != api.subCA.ID || len(s.Data[subCAKeySigned]) != 0 {
@@ -997,6 +1082,28 @@ func TestCustomerChecksTheCurrentAgainstItsRoot(t *testing.T) {
 			}, nodes: func(p *subCAPKI, c *v1.AerolCluster) []client.Object {
 				return []client.Object{customerNode(t, p, c, p.sub)}
 			}, event: "chains only to a CA on its own key"},
+			// Two steps up to a CA on its own key: a sub-CA with no path
+			// length (cert-manager's CA issuer sets none) signs a CA on
+			// another key, and that signs a wide certificate on the sub-CA
+			// key. The CA right above is on another key; only the one
+			// above it is on the sub-CA's, so a check of the next CA alone
+			// would let it through.
+			{name: "two steps up to a CA on its own key", rec: func(p *subCAPKI) *subcawire.Renewal {
+				p.sub = signCert(t, subCATmpl(2, 30*24*time.Hour, func(c *x509.Certificate) { c.MaxPathLenZero = false }), p.root, &p.subKey.PublicKey, p.rootKey)
+				k2 := newECKey(t)
+				between := signCert(t, &x509.Certificate{
+					SerialNumber: big.NewInt(77), Subject: pkix.Name{CommonName: "between"},
+					NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(20 * 24 * time.Hour),
+					IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+				}, p.sub, &k2.PublicKey, p.subKey)
+				self := signCert(t, subCATmpl(9, 20*24*time.Hour, func(c *x509.Certificate) {
+					wide(c)
+					c.Subject.CommonName = "self-made"
+				}), between, &p.subKey.PublicKey, k2)
+				rec := renewalOf(t, self, p.subKey)
+				rec.Current = certPEM(self, between, p.sub)
+				return rec
+			}, event: "chains only to a CA on its own key"},
 			{name: "a current that has run out", rec: func(p *subCAPKI) *subcawire.Renewal {
 				return renewalOf(t, signCert(t, subCATmpl(9, -time.Minute, nil), p.root, &p.subKey.PublicKey, p.rootKey), p.subKey)
 			}, event: "does not chain to your root"},
@@ -1082,6 +1189,22 @@ func (p *subCAPKI) lookAlike() string {
 // from the customer's own root, and valid now.
 func TestCustomerChecksTheSignedCertificate(t *testing.T) {
 	ctx := context.Background()
+	// handedIn: why is "" for a certificate the customer's side hands in.
+	handedIn := func(t *testing.T, api *fakeAPI, ev []string, why, refusal string) {
+		t.Helper()
+		if why == "" {
+			if len(ev) != 1 || !strings.Contains(ev[0], "SubCARenewalSigned") || api.subCA.State() != subcawire.StateSigned {
+				t.Fatalf("not handed in: %s, events %v", api.subCA.State(), ev)
+			}
+			return
+		}
+		if len(ev) != 1 || !strings.Contains(ev[0], refusal) || !strings.Contains(ev[0], why) {
+			t.Fatalf("events = %v, want %q", ev, why)
+		}
+		if api.subCA.State() != subcawire.StatePending {
+			t.Fatal("handed in")
+		}
+	}
 	for _, tc := range []struct {
 		name string
 		cert func(p *subCAPKI) string
@@ -1094,6 +1217,15 @@ func TestCustomerChecksTheSignedCertificate(t *testing.T) {
 		{"another name", func(p *subCAPKI) string {
 			return certPEM(p.renew(func(c *x509.Certificate) { c.Subject.CommonName = "another orchestrator" }))
 		}, "names"},
+		// A CA whose clock runs a little fast: within ClockSkew the chain is
+		// checked as of the certificate's start, so it is handed in (the
+		// cell installs it once it has started); past it, it is refused.
+		{"one minute ahead", func(p *subCAPKI) string {
+			return certPEM(p.renew(func(c *x509.Certificate) { c.NotBefore = time.Now().Add(time.Minute) }))
+		}, ""},
+		{"ten minutes ahead", func(p *subCAPKI) string {
+			return certPEM(p.renew(func(c *x509.Certificate) { c.NotBefore = time.Now().Add(10 * time.Minute) }))
+		}, "valid only from"},
 	} {
 		t.Run("by-hand/"+tc.name, func(t *testing.T) {
 			p := newSubCAPKI(t, 30*24*time.Hour)
@@ -1108,12 +1240,7 @@ func TestCustomerChecksTheSignedCertificate(t *testing.T) {
 				t.Fatal(err)
 			}
 			r.reconcileSubCARenewal(ctx, c, api)
-			if ev := subCAEvents(r); len(ev) != 1 || !strings.Contains(ev[0], "SubCARenewalRefused") || !strings.Contains(ev[0], tc.why) {
-				t.Fatalf("events = %v, want %q", ev, tc.why)
-			}
-			if api.subCA.State() != subcawire.StatePending {
-				t.Fatal("handed in")
-			}
+			handedIn(t, api, subCAEvents(r), tc.why, "SubCARenewalRefused")
 		})
 		t.Run("issuer/"+tc.name, func(t *testing.T) {
 			p := newSubCAPKI(t, 30*24*time.Hour)
@@ -1125,12 +1252,7 @@ func TestCustomerChecksTheSignedCertificate(t *testing.T) {
 			subCAEvents(r)
 			setCR(t, cl, &certificateRequests(t, cl)[0], []any{cond("Approved", "True", "policy"), cond("Ready", "True", "Issued")}, tc.cert(p))
 			r.reconcileSubCARenewal(ctx, c, api)
-			if ev := subCAEvents(r); len(ev) != 1 || !strings.Contains(ev[0], "SubCARenewalNeedsSigning") || !strings.Contains(ev[0], tc.why) {
-				t.Fatalf("events = %v, want %q", ev, tc.why)
-			}
-			if api.subCA.State() != subcawire.StatePending {
-				t.Fatal("handed in")
-			}
+			handedIn(t, api, subCAEvents(r), tc.why, "SubCARenewalNeedsSigning")
 		})
 	}
 }
@@ -1241,7 +1363,7 @@ func TestSubCATwoYearsInARow(t *testing.T) {
 			for year, now := range []time.Time{time.Now(), time.Now().Add(320 * 24 * time.Hour)} {
 				cellR.Now = func() time.Time { return now }
 				custR.Now = cellR.Now
-				custR.subCAFetched = nil
+				dropSubCAFetch(custR)
 				cellR.reconcileSubCARenewal(ctx, cell, api)
 				if api.subCA == nil || api.subCA.State() != subcawire.StatePending {
 					t.Fatalf("year %d: no renewal opened: calls %v, events %v", year, api.subCACalls, subCAEvents(cellR))
