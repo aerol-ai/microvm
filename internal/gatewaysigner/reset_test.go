@@ -201,7 +201,7 @@ func TestDroppedRetired(t *testing.T) {
 // behind.
 func TestSignerFloorHoldsItsOwnWrites(t *testing.T) {
 	ring, f, clock := dataRing(t), emptySecret(), newClock()
-	g := signerOn(t, f, ring, clock)
+	g := identityOn(t, signerOn(t, f, ring, clock))
 	ctx := context.Background()
 	exp := clock.now().Unix() + 3600
 	mustSync(t, g, 0, true)
@@ -213,16 +213,29 @@ func TestSignerFloorHoldsItsOwnWrites(t *testing.T) {
 		t.Fatalf("the first rotation: %+v, %v", first, err)
 	}
 	put(t, f, ring, backup)
+	// Past the identity lead, so an identity rotation would land if
+	// nothing stopped it.
+	clock.add(testLead + time.Minute)
 	w := f.writes()
 	for name, write := range map[string]func() error{
 		"a rotation naming the restored key": func() error { _, err := g.RotateApprovalKey(ctx, k1.ID); return err },
-		"a create":                           func() error { return g.AddMade(ctx, testID(1), exp) },
-		"a revoke":                           func() error { _, err := g.Revoke(ctx, map[string]int64{testID(2): exp}); return err },
-		"an acknowledgement":                 func() error { _, err := g.AckReset(ctx, 1); return err },
+		"an identity rotation":               func() error { _, _, err := g.RotateIdentity(ctx, ""); return err },
+		"an identity call naming another key": func() error {
+			_, _, err := g.RotateIdentity(ctx, "not-the-active-key")
+			return err
+		},
+		"a create":           func() error { return g.AddMade(ctx, testID(1), exp) },
+		"a revoke":           func() error { _, err := g.Revoke(ctx, map[string]int64{testID(2): exp}); return err },
+		"an acknowledgement": func() error { _, err := g.AckReset(ctx, 1); return err },
 	} {
 		if err := write(); !errors.Is(err, ErrNotSigning) || f.writes() != w {
 			t.Errorf("%s over the restored Secret: %v, %d writes", name, err, f.writes()-w)
 		}
+	}
+	// None of them took the restored state: the gateway still serves its
+	// own write.
+	if gen, _, err := g.Entries(); err != nil || gen != first.Generation {
+		t.Fatalf("the gateway serves generation %d (%v), want its own %d", gen, err, first.Generation)
 	}
 	// The cell has not heard of generation 2 yet: the pass still resets.
 	st := mustSync(t, g, 1, true)
