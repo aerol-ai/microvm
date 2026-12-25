@@ -71,7 +71,7 @@ func TestClusterUnplacedDecideRoutes(t *testing.T) {
 		{"no access", stub(nil), "delete", body, nil, http.StatusForbidden},
 		{"a bad call", stub(fmt.Errorf("%w: no rows", cluster.ErrUnplacedDecisionInvalid)), "keep", body, ana, http.StatusBadRequest},
 		{"no person", stub(cluster.ErrCreateControlActorRequired), "keep", body, ana, http.StatusBadRequest},
-		{"an older cluster", stub(fmt.Errorf("%w: 47", cluster.ErrClusterVersion)), "keep", body, ana, http.StatusConflict},
+		{"an older cluster", stub(fmt.Errorf("%w: 49", cluster.ErrClusterVersion)), "keep", body, ana, http.StatusConflict},
 		{"a marker pending", stub(cluster.ErrCutoffGenerationPending), "keep", body, ana, http.StatusServiceUnavailable},
 		{"no barrier yet", stub(fmt.Errorf("%w: x", cluster.ErrLeaderReadNotReady)), "keep", body, ana, http.StatusServiceUnavailable},
 		{"lost the lead", stub(cluster.ErrNotLeader), "delete", body, ana, http.StatusServiceUnavailable},

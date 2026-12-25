@@ -37,7 +37,7 @@ const (
 	// opAdminEndFreeze and serves the holder's restore-hold route. Its own
 	// constant, so the held list (restoreHoldReportFSMOpsVersion) can land
 	// without it. A placeholder like the opcode.
-	adminEndFreezeFSMOpsVersion = 48
+	adminEndFreezeFSMOpsVersion = 49
 
 	// RestoreHoldActionSuffix is the holder's internal route: POST
 	// /v1/cluster/nodes/{id}/restore-holds. Only the leader may call it.
