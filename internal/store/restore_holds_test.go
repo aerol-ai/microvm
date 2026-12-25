@@ -1,0 +1,275 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/aerol-ai/microvm/pkg/models"
+)
+
+// Restore holds (plans/cell-generation-id.md, section 11): a reset's
+// confirm holds every live local row in the id's own transaction, and the
+// holds go through the same set, guard and act token as the cut-off
+// journal's.
+
+func restoreHoldStore(t *testing.T) *Store {
+	t.Helper()
+	ctx := context.Background()
+	st := newTestStore(t)
+	for _, id := range []string{"sb-live", "sb-gone", "sb-undo"} {
+		sb := sampleSandbox(id)
+		sb.AuditIncarnationID = "inc-" + id
+		if id == "sb-gone" {
+			sb.Status = models.SandboxStatusDestroyed
+		}
+		if err := st.Create(ctx, sb); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.MarkSandboxRollbackPending(ctx, "sb-undo"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ConfirmCellGeneration(ctx, "gen-a", "none", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func TestConfirmCellGenerationResetHoldsLiveRows(t *testing.T) {
+	ctx := context.Background()
+	st := restoreHoldStore(t)
+
+	// An adopt holds nothing.
+	if _, err := st.ConfirmCellGenerationReset(ctx, "gen-a2", "none", time.Now(), CellGenerationReset{}); err != nil {
+		t.Fatal(err)
+	}
+	if st.CellHeld("sb-live") {
+		t.Fatal("a confirm with no hold held a row")
+	}
+
+	g, err := st.ConfirmCellGenerationReset(ctx, "gen-b", "7", time.Now(), CellGenerationReset{Hold: true})
+	if err != nil || g.ID != "gen-b" {
+		t.Fatalf("reset confirm = %+v, %v", g, err)
+	}
+	if !st.CellHeld("sb-live") {
+		t.Fatal("a live row is not held after the reset")
+	}
+	if st.CellHeld("sb-gone") || st.CellHeld("sb-undo") {
+		t.Fatal("a destroyed or rollback-pending row was held")
+	}
+	h, ok, err := st.RestoreHoldFor(ctx, "sb-live")
+	if err != nil || !ok {
+		t.Fatalf("hold row: %v %v", ok, err)
+	}
+	if h.GenerationFrom != "gen-a2" || h.GenerationTo != "gen-b" || h.IncarnationID != "inc-sb-live" || h.Reason != RestoreHoldPending || h.State != RestoreHoldOpen {
+		t.Fatalf("hold = %+v", h)
+	}
+	if got := st.holds.maybe.Load(); got != 1 {
+		t.Fatalf("open-row counter = %d, want 1", got)
+	}
+	// The same confirm again (a retry after a crash): one hold, one count.
+	if _, err := st.ConfirmCellGenerationReset(ctx, "gen-b", "7", time.Now(), CellGenerationReset{Hold: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.holds.maybe.Load(); got != 1 {
+		t.Fatalf("open-row counter after a repeated confirm = %d, want 1", got)
+	}
+}
+
+func TestRestoreHoldsAcrossTwoResets(t *testing.T) {
+	ctx := context.Background()
+	st := restoreHoldStore(t)
+	first := time.Now().Add(-time.Hour)
+	if _, err := st.ConfirmCellGenerationReset(ctx, "gen-b", "7", first, CellGenerationReset{Hold: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetRestoreHoldReasons(ctx, "gen-b", map[string]string{"sb-live": RestoreHoldUnplaced}); err != nil {
+		t.Fatal(err)
+	}
+	// A second reset before the first hold ended: the hold keeps its first
+	// generation and time, and must be proved again under the new id.
+	if _, err := st.ConfirmCellGenerationReset(ctx, "gen-c", "9", time.Now(), CellGenerationReset{Hold: true}); err != nil {
+		t.Fatal(err)
+	}
+	h, _, _ := st.RestoreHoldFor(ctx, "sb-live")
+	if h.GenerationFrom != "gen-a" || h.GenerationTo != "gen-c" || h.Reason != RestoreHoldPending || !h.HeldAt.Equal(first.UTC()) {
+		t.Fatalf("hold after a second reset = %+v", h)
+	}
+	// A proof read under the old id releases nothing.
+	if n, err := st.ReleaseRestoreHolds(ctx, "gen-b", map[string]string{"sb-live": RestoreHoldReleasedPlaced}); err != nil || n != 0 {
+		t.Fatalf("release under the old id = %d, %v", n, err)
+	}
+	if n, err := st.ReleaseRestoreHolds(ctx, "gen-c", map[string]string{"sb-live": RestoreHoldReleasedPlaced, "sb-none": RestoreHoldReleasedPlaced}); err != nil || n != 1 {
+		t.Fatalf("release = %d, %v", n, err)
+	}
+	if st.CellHeld("sb-live") || st.holds.maybe.Load() != 0 {
+		t.Fatalf("after the release: held=%v counter=%d", st.CellHeld("sb-live"), st.holds.maybe.Load())
+	}
+	h, _, _ = st.RestoreHoldFor(ctx, "sb-live")
+	if h.State != RestoreHoldReleased || h.CloseReason != RestoreHoldReleasedPlaced || h.ClosedAt.IsZero() {
+		t.Fatalf("released hold = %+v", h)
+	}
+	// A third reset holds the released row again, from the new history.
+	if _, err := st.ConfirmCellGenerationReset(ctx, "gen-d", "11", time.Now(), CellGenerationReset{Hold: true}); err != nil {
+		t.Fatal(err)
+	}
+	h, _, _ = st.RestoreHoldFor(ctx, "sb-live")
+	if h.State != RestoreHoldOpen || h.GenerationFrom != "gen-c" || h.CloseReason != "" || !h.ClosedAt.IsZero() || !st.CellHeld("sb-live") {
+		t.Fatalf("hold opened again = %+v", h)
+	}
+	counts, err := st.RestoreHoldCounts(ctx)
+	if err != nil || counts[RestoreHoldPending] != 1 || len(counts) != 1 {
+		t.Fatalf("counts = %v, %v", counts, err)
+	}
+	open, err := st.OpenRestoreHolds(ctx)
+	if err != nil || len(open) != 1 || open[0].SandboxID != "sb-live" {
+		t.Fatalf("open holds = %+v, %v", open, err)
+	}
+	for _, f := range []func() error{
+		func() error { _, err := st.ReleaseRestoreHolds(ctx, "gen-d", nil); return err },
+		func() error { return st.SetRestoreHoldReasons(ctx, "gen-d", nil) },
+	} {
+		if err := f(); err != nil {
+			t.Fatalf("an empty call: %v", err)
+		}
+	}
+	if _, ok, err := st.RestoreHoldFor(ctx, "sb-none"); ok || err != nil {
+		t.Fatalf("a row never held: %v, %v", ok, err)
+	}
+}
+
+// The guard covers restore holds as it covers journal rows: refused without
+// the act token, closed with its reason with it, in the row delete's own
+// transaction. Both sources on one id close together.
+func TestDeleteLifetimeClosesARestoreHold(t *testing.T) {
+	ctx := context.Background()
+	st := restoreHoldStore(t)
+	if _, err := st.ConfirmCellGenerationReset(ctx, "gen-b", "7", time.Now(), CellGenerationReset{Hold: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertCutoffJournalRow(ctx, CutoffJournalRow{SandboxID: "sb-live", IncarnationID: "inc-sb-live", State: CutoffJournalPending}); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := st.DeleteLifetime(ctx, "sb-live", "inc-sb-live"); !errors.Is(err, ErrCellHeld) || removed {
+		t.Fatalf("delete without the token = %v, %v", removed, err)
+	}
+	if err := st.DeleteClusterSecretRowsForIncarnation(ctx, "sb-live", "inc-sb-live"); !errors.Is(err, ErrCellHeld) {
+		t.Fatalf("secrets delete without the token: %v", err)
+	}
+	if removed, err := st.DeleteLifetime(WithCellLocalDecision(ctx, "timer"), "sb-live", "inc-sb-live"); err != nil || !removed {
+		t.Fatalf("delete with the token = %v, %v", removed, err)
+	}
+	h, _, _ := st.RestoreHoldFor(ctx, "sb-live")
+	if h.State != RestoreHoldClosed || h.CloseReason != "timer" {
+		t.Fatalf("hold after the local delete = %+v", h)
+	}
+	if st.CellHeld("sb-live") || st.holds.maybe.Load() != 0 {
+		t.Fatalf("after the delete: held=%v counter=%d", st.CellHeld("sb-live"), st.holds.maybe.Load())
+	}
+}
+
+// The holds and the id are one transaction: a holds write that fails
+// leaves the old id, so the node sees the mismatch and confirms again.
+func TestRestoreHoldsAndIDCommitTogether(t *testing.T) {
+	ctx := context.Background()
+	st := restoreHoldStore(t)
+	if _, err := st.db.ExecContext(ctx, `DROP TABLE restore_holds`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ConfirmCellGenerationReset(ctx, "gen-b", "7", time.Now(), CellGenerationReset{Hold: true}); err == nil {
+		t.Fatal("a confirm whose holds failed went ahead")
+	}
+	if g, _, _ := st.CellGeneration(ctx); g.ID != "gen-a" {
+		t.Fatalf("the id moved without its holds: %q", g.ID)
+	}
+	if got := st.holds.maybe.Load(); got != 0 {
+		t.Fatalf("a failed confirm left the counter at %d", got)
+	}
+	if _, err := st.ConfirmCellGenerationReset(ctx, "gen-b", "7", time.Now(), CellGenerationReset{Hold: true, CarryBase: &CellGenerationCarryBase{}}); err == nil {
+		t.Fatal("a carry base with no cut was stored")
+	}
+}
+
+func TestRestoreHoldsSurviveAReopen(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "state.db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb := sampleSandbox("sb-boot")
+	sb.AuditIncarnationID = "inc-1"
+	if err := st.Create(ctx, sb); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ConfirmCellGenerationReset(ctx, "gen-b", "7", time.Now(), CellGenerationReset{Hold: true, CarryBase: &CellGenerationCarryBase{Cut: "7"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := st.CellGenerationCarryBase(ctx, "gen-b"); err != nil || !ok {
+		t.Fatalf("the carry base did not commit with the holds: %v %v", ok, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if !st.CellHeld("sb-boot") {
+		t.Fatal("a restore hold did not survive a reopen")
+	}
+	if _, err := st.DeleteLifetime(ctx, "sb-boot", "inc-1"); !errors.Is(err, ErrCellHeld) {
+		t.Fatalf("delete after reopen: %v, want ErrCellHeld", err)
+	}
+}
+
+// A store opened with a migration list that stops before 24 (only tests do
+// that) has no holds and never probes the missing table.
+func TestRestoreHoldsWithoutTheTable(t *testing.T) {
+	ctx := context.Background()
+	st := restoreHoldStore(t)
+	st.restoreHoldsTable = false
+	if open, err := st.OpenRestoreHolds(ctx); err != nil || open != nil {
+		t.Fatalf("open holds = %v, %v", open, err)
+	}
+	if counts, err := st.RestoreHoldCounts(ctx); err != nil || len(counts) != 0 {
+		t.Fatalf("counts = %v, %v", counts, err)
+	}
+	if _, ok, err := st.RestoreHoldFor(ctx, "sb-live"); ok || err != nil {
+		t.Fatalf("hold row = %v, %v", ok, err)
+	}
+	if err := st.InsertCutoffJournalRow(ctx, CutoffJournalRow{SandboxID: "sb-live", IncarnationID: "inc-sb-live", State: CutoffJournalPending}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DeleteLifetime(ctx, "sb-live", "inc-sb-live"); !errors.Is(err, ErrCellHeld) {
+		t.Fatalf("the journal hold still refuses: %v", err)
+	}
+}
+
+func TestRestoreHoldReadErrors(t *testing.T) {
+	ctx := context.Background()
+	st := restoreHoldStore(t)
+	_ = st.Close()
+	if _, err := st.OpenRestoreHolds(ctx); err == nil {
+		t.Fatal("a closed store listed holds")
+	}
+	if _, err := st.RestoreHoldCounts(ctx); err == nil {
+		t.Fatal("a closed store counted holds")
+	}
+	if _, _, err := st.RestoreHoldFor(ctx, "sb-live"); err == nil {
+		t.Fatal("a closed store read a hold")
+	}
+	if _, err := st.ReleaseRestoreHolds(ctx, "gen-b", map[string]string{"sb-live": RestoreHoldReleasedPlaced}); err == nil {
+		t.Fatal("a closed store released a hold")
+	}
+	if err := st.SetRestoreHoldReasons(ctx, "gen-b", map[string]string{"sb-live": RestoreHoldUnplaced}); err == nil {
+		t.Fatal("a closed store set a reason")
+	}
+	if err := st.loadRestoreHolds(ctx); err == nil {
+		t.Fatal("a closed store loaded holds")
+	}
+}

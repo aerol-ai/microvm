@@ -55,6 +55,9 @@ type Store struct {
 	// yet (cell_holds.go): what cellHeld reads, and what makes the store
 	// guard free while no id is held.
 	holds cellHolds
+	// restoreHoldsTable is set at open when migration 24 has run. Only a
+	// test that opens with its own migration list lacks the table.
+	restoreHoldsTable bool
 }
 
 // SetSecretCipher configures at-rest toolbox-token sealing. Production wiring

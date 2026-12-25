@@ -72,7 +72,7 @@ func (s *Store) ConfirmCellGeneration(ctx context.Context, id, rootCut string, n
 
 // confirmCellGeneration is ConfirmCellGeneration; also, when set, runs in
 // the same transaction before the commit (the carry base).
-func (s *Store) confirmCellGeneration(ctx context.Context, id, rootCut string, now time.Time, also func(*sql.Tx) error) (CellGeneration, error) {
+func (s *Store) confirmCellGeneration(ctx context.Context, id, rootCut string, now time.Time, also func(tx *sql.Tx, prev string) error) (CellGeneration, error) {
 	id, rootCut = strings.TrimSpace(id), strings.TrimSpace(rootCut)
 	if id == "" || rootCut == "" {
 		return CellGeneration{}, errors.New("confirm cell generation: id and root cut are required")
@@ -107,7 +107,7 @@ func (s *Store) confirmCellGeneration(ctx context.Context, id, rootCut string, n
 		return CellGeneration{}, fmt.Errorf("confirm cell generation: %w", err)
 	}
 	if also != nil {
-		if err := also(tx); err != nil {
+		if err := also(tx, cur.ID); err != nil {
 			return CellGeneration{}, err
 		}
 	}
