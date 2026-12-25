@@ -72,7 +72,7 @@ const (
 
 	// actionLogFSMOpsVersion is the build that applies opActionLog and the
 	// stamp on any command.
-	actionLogFSMOpsVersion = 38
+	actionLogFSMOpsVersion = 39
 
 	// actionLogMaxEvents and actionLogMaxBytes cap the outbox (plan
 	// section 10 row 10: 10,000 events, about 3 MiB at the event sizes the
