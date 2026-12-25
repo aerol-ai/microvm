@@ -2328,6 +2328,11 @@ func (a *Agent) doHTTPRequest(ctx context.Context, client *http.Client, endpoint
 			// path answers as placement_unsatisfiable, not a reserve failure.
 			return fmt.Errorf("%w: %s", ErrPlacementUnsatisfiable, afterSentinel(message, ErrPlacementUnsatisfiable))
 		}
+		if resp.StatusCode == http.StatusConflict && strings.Contains(message, ErrRestoredRowFrozen.Error()) {
+			// A move of a row a restore froze (restored_frozen.go): the
+			// API answers it 409, not as a fault to retry.
+			return fmt.Errorf("%w: %s", ErrRestoredRowFrozen, message)
+		}
 		if resp.StatusCode == http.StatusConflict && strings.Contains(message, ErrMemberStillAlive.Error()) {
 			return ErrMemberStillAlive
 		}

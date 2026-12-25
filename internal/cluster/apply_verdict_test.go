@@ -64,6 +64,13 @@ func TestApplyVerdictCarriesReservationAndNameConflicts(t *testing.T) {
 			sentinel: ErrSpecVersionConflict,
 		},
 		{
+			// A move of a row a restore froze (restored_frozen.go).
+			name:     "restored row frozen",
+			err:      fmt.Errorf("cluster: fsm apply: %w: sb-x", ErrRestoredRowFrozen),
+			wantCode: http.StatusConflict,
+			sentinel: ErrRestoredRowFrozen,
+		},
+		{
 			name:     "superseded still carried",
 			err:      fmt.Errorf("%w: template/worker-a", ErrArtifactCatalogSuperseded),
 			wantCode: http.StatusConflict,
@@ -125,6 +132,8 @@ func TestAgentControlPlaneCarriesReservationAndNameConflicts(t *testing.T) {
 		{"deleted lifecycle", "cluster: fsm apply: " + ErrPlacementDeleted.Error() + ": sb-x incarnation \"inc\"", ErrPlacementDeleted},
 		// A worker's spec write based on a copy a follower served late.
 		{"spec version", "cluster: fsm apply: " + ErrSpecVersionConflict.Error() + ": sb-x is at version 12, the write was based on 9", ErrSpecVersionConflict},
+		// A worker's forward of a move of a row a restore froze.
+		{"restored row frozen", "cluster: fsm apply: " + ErrRestoredRowFrozen.Error() + ": sb-x", ErrRestoredRowFrozen},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
