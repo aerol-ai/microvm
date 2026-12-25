@@ -499,7 +499,10 @@ func TestDeleteProofSafetyCap(t *testing.T) {
 	}
 	// An entry flagged with no cap (none is written so) takes the frozen
 	// default, whatever the setting's default is in this build.
-	if awaitMaxOf(command{AuditAwaitMax: 7}) != 7 || awaitMaxOf(command{}) != defaultAwaitMax {
+	// The value is written out: it is part of the apply, so a change to it
+	// (or to what awaitMaxOf falls back to) must fail here, not move with
+	// the constant.
+	if awaitMaxOf(command{AuditAwaitMax: 7}) != 7 || awaitMaxOf(command{}) != 100_000 || defaultAwaitMax != 100_000 {
 		t.Fatal("the cap of an entry")
 	}
 	// The leader's stamp: its setting, the setting's default for 0, and
