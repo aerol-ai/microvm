@@ -488,6 +488,13 @@ func TestBootstrapRefusals(t *testing.T) {
 					return map[string]string{"SB_DB_PATH": "/var/lib/sandboxd/state.db"}[k]
 				}
 			}},
+		// #2202: in a pod the operator made, peers.json is the only place
+		// the new address lands. Refused before anything is read.
+		{name: "an operator's pod with no --advertise", want: RefusedNoAdvertise, empty: true, msg: "give --advertise <node-id>.<cluster>-servers.<namespace>.svc",
+			edit: func(o *BootstrapOptions, _ string) {
+				o.Advertise, o.SHA256 = "", strings.Repeat("0", 64) // the checksum would refuse next
+				o.getenv = func(k string) string { return map[string]string{"SB_UPGRADE_DRIVER": " operator "}[k] }
+			}},
 		{name: "a pod disk with a database", want: RefusedTargetNotEmpty, msg: "db/state.db exists",
 			edit: func(o *BootstrapOptions, dst string) {
 				asPod(o)
@@ -521,6 +528,39 @@ func TestBootstrapRefusals(t *testing.T) {
 			}
 			if after := tree(t, dst); strings.Join(after, "\n") != strings.Join(before, "\n") {
 				t.Errorf("target changed:\nbefore %v\nafter  %v", before, after)
+			}
+		})
+	}
+}
+
+// --advertise stays optional off the operator's pods (#2202): on a machine,
+// and in a pod made by hand, where KUBERNETES_SERVICE_HOST is set but the
+// restored env files are what sandboxd reads.
+func TestBootstrapAdvertiseOffTheOperator(t *testing.T) {
+	good := newCellBackup(t, cellOpts{})
+	for _, tc := range []struct {
+		name      string
+		advertise string
+		env       map[string]string
+		peer      string // the voter's address in peers.json
+	}{
+		{name: "a machine, no --advertise", peer: "cell-a-server-0.cell-a.old.svc:7000"},
+		{name: "a pod made by hand, no --advertise", env: map[string]string{"KUBERNETES_SERVICE_HOST": "10.96.0.1", "KUBERNETES_SERVICE_PORT": "443"},
+			peer: "cell-a-server-0.cell-a.old.svc:7000"},
+		{name: "SB_UPGRADE_DRIVER empty", env: map[string]string{"SB_UPGRADE_DRIVER": ""}, peer: "cell-a-server-0.cell-a.old.svc:7000"},
+		{name: "an operator's pod with --advertise", advertise: "cell-a-server-0.cell-a-servers.new.svc",
+			env: map[string]string{"SB_UPGRADE_DRIVER": "operator"}, peer: "cell-a-server-0.cell-a-servers.new.svc:7000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := good.opts(t)
+			o.Advertise = tc.advertise
+			o.getenv = func(k string) string { return tc.env[k] }
+			res, out, err := bootstrap(t, o)
+			if err != nil {
+				t.Fatalf("bootstrap: %v\n%s", err, out)
+			}
+			if res.RaftAddress != tc.peer {
+				t.Errorf("Raft address = %q, want %q", res.RaftAddress, tc.peer)
 			}
 		})
 	}

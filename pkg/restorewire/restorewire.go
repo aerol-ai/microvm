@@ -54,11 +54,15 @@ const (
 	// NoSpace: the target disk has no room for the one copy of the archive
 	// the command reads.
 	NoSpace = "NoSpace"
+	// NoAdvertise: a run in a pod the Kubernetes operator made
+	// (SB_UPGRADE_DRIVER=operator) had no --advertise.
+	NoAdvertise = "NoAdvertise"
 )
 
 // Codes are every code above.
 var Codes = []string{Checksum, TargetNotEmpty, BadArchive, NoClusterID, ClusterID, NodeID, NotAServer,
-	BackupTooNew, NoNodeTLS, NodeTLSMismatch, Layout, WALDirUnusable, WALDirNotEmpty, ArchiveChanged, NoSpace}
+	BackupTooNew, NoNodeTLS, NodeTLSMismatch, Layout, WALDirUnusable, WALDirNotEmpty, ArchiveChanged, NoSpace,
+	NoAdvertise}
 
 const linePrefix = "sandboxd restore: refused ("
 

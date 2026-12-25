@@ -112,6 +112,12 @@ func TestRestorePod(t *testing.T) {
 			if _, ok := env["SB_PAT_TOKEN"]; ok || env["SB_CELL_ID_KEY"].Name != "" || env["SB_DB_PATH"].Value != "/var/lib/sandboxd/db/state.db" {
 				t.Fatalf("env = %v", ctr.Env)
 			}
+			// From Stamp (nodeEnv), never set here: sandboxd refuses a
+			// restore with no --advertise only where it is set (#2202),
+			// so a Stamp that dropped it would lose that refusal quietly.
+			if got := env["SB_UPGRADE_DRIVER"].Value; got != "operator" {
+				t.Fatalf("SB_UPGRADE_DRIVER = %q, want operator", got)
+			}
 			if len(ctr.EnvFrom) != 1 || ctr.EnvFrom[0].ConfigMapRef == nil {
 				t.Fatalf("envFrom = %+v", ctr.EnvFrom)
 			}

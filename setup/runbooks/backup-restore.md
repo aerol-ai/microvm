@@ -306,11 +306,21 @@ checks is the SHA-256 of what it restores. The copy goes when the run ends.
 **The disk needs room for one copy of the archive**, besides what the
 restore writes.
 
+`--advertise` is server 0's address in the new cell: a host name or an IP,
+with no port. On a machine it is optional; without it, the address lines
+keep the backup's address. In a pod the Kubernetes operator made, it is
+required, and it is server 0's DNS name,
+`<node-id>.<cluster>-servers.<namespace>.svc`. There the pod writes its
+own env files at each start, so `peers.json` is the one place the new
+address lands. The operator's restore pod passes it for you
+([On Kubernetes: servers.restoreFrom](#on-kubernetes-serversrestorefrom)).
+
 It checks the archive first, and writes nothing until every check passes:
 
 | Refusal | Cause |
 |---|---|
 | `NoSpace` | The disk has no room for the copy of the archive. The message says how many bytes are free and how many the copy needs. Free space there, or use a bigger disk. |
+| `NoAdvertise` | No `--advertise`, in a pod the Kubernetes operator made (it sets `SB_UPGRADE_DRIVER=operator`). Give server 0's DNS name, `<node-id>.<cluster>-servers.<namespace>.svc`. |
 | `ChecksumMismatch` | The file's SHA-256 is not `--sha256`: a damaged or wrong file. |
 | `TargetNotEmpty` | The disk already holds a `cluster.env`, a database or Raft files, at the default places or where the backup's node keeps them. |
 | `ArchiveChanged` | A bootstrap that did not finish on this disk used another archive, or its marker names none. The message names both SHA-256 values: the first run's, then this one's. Run again with the first run's archive, or clear the half-done bootstrap first ([Start over with another backup](#start-over-with-another-backup)). |

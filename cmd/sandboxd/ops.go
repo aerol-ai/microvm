@@ -79,7 +79,9 @@ write. Until it ends, sandboxd refuses to start on this disk.
   --cluster-id <id>     the cell's cluster id, sha256:<hex> (required); a
                         backup of another cell is refused
   --node-id <id>        this server's ID (required); the backup must be its own
-  --advertise <host>    this server's address in the new cell
+  --advertise <host>    this server's address in the new cell; required in a
+                        pod the Kubernetes operator made, as
+                        <node-id>.<cluster>-servers.<namespace>.svc
   --node-tls <dir>      the node's cert Secret (ca.crt, node.crt, node.key);
                         the backup's node-tls/ must hold the same files
 

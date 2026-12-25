@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/raftlogdir"
 	"github.com/aerol-ai/microvm/pkg/release"
 	"github.com/aerol-ai/microvm/pkg/restorewire"
@@ -91,6 +92,9 @@ const (
 	// RefusedNoSpace: the target disk has no room for the one copy of the
 	// archive the bootstrap reads (copyArchive). The fix is room.
 	RefusedNoSpace = restorewire.NoSpace
+	// RefusedNoAdvertise: a run in a pod the Kubernetes operator made had
+	// no --advertise (noAdvertiseInPod). The fix is the flag.
+	RefusedNoAdvertise = restorewire.NoAdvertise
 )
 
 // refusalCodes are every code above, which the runbook lists with its fix
@@ -106,6 +110,25 @@ func (e *RefusalError) Error() string { return e.Msg }
 
 func refuse(code, format string, args ...any) error {
 	return &RefusalError{Code: code, Msg: fmt.Sprintf(format, args...)}
+}
+
+// noAdvertiseInPod refuses a run with no --advertise in a pod the
+// Kubernetes operator made. There the setup container writes a new
+// /etc/sandboxd for each pod, so the restored env files never reach
+// sandboxd, and peers.json is the one place the new address lands: without
+// the flag it keeps the old cell's server 0 address. The leader skips
+// itself when it reconciles voters, so that entry stays wrong until the
+// first leadership move (#2202).
+//
+// The key is SB_UPGRADE_DRIVER=operator, which the operator sets on every
+// pod it makes, the restore pod too. KUBERNETES_SERVICE_HOST is not: it is
+// in every pod, and a run in a pod made by hand, or on a machine, keeps
+// its env files and may keep the old address on purpose.
+func noAdvertiseInPod(o BootstrapOptions) error {
+	if o.Advertise != "" || strings.TrimSpace(o.getenv("SB_UPGRADE_DRIVER")) != config.UpgradeDriverOperator {
+		return nil
+	}
+	return refuse(RefusedNoAdvertise, "this pod was made by the Kubernetes operator (SB_UPGRADE_DRIVER=%s), and its sandboxd reads the new address only from peers.json: give --advertise <node-id>.<cluster>-servers.<namespace>.svc, server 0's DNS name in the new cell", config.UpgradeDriverOperator)
 }
 
 // BootstrapOptions is one `sandboxd restore --bootstrap`: server 0 of a new
@@ -218,6 +241,9 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 		return res, usageErr("--node-id %q is not a node ID", o.NodeID)
 	case o.Advertise != "" && !advertiseHost(o.Advertise):
 		return res, usageErr("--advertise %q must be a host name or an IP address, with no port", o.Advertise)
+	}
+	if err := noAdvertiseInPod(o); err != nil {
+		return res, err
 	}
 	root, err := filepath.Abs(o.TargetRoot)
 	if err != nil {
