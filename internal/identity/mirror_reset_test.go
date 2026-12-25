@@ -6,6 +6,7 @@ import (
 	"expvar"
 	"fmt"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -31,9 +32,10 @@ type memCarry struct {
 	// CellGeneration): confirmBase sets it with the base, as the confirm
 	// does.
 	gen string
-	// onBase runs before each base read, and onCommit after each commit:
-	// pause points in the walk's landing.
-	onBase, onCommit func()
+	// onBase runs before each base read, and onCarried before each read of
+	// the carried set (the walk reads it back after its commit): pause
+	// points in the walk's landing.
+	onBase, onCarried func()
 }
 
 // generation is the mirror's CellGeneration.
@@ -58,15 +60,7 @@ func (c *memCarry) CarryBase(_ context.Context, gen string) (CarryBase, bool, er
 	return *c.base, true, nil
 }
 
-func (c *memCarry) CommitCarry(ctx context.Context, gen string, ids []string) (int, error) {
-	n, err := c.commit(gen, ids)
-	if c.onCommit != nil {
-		c.onCommit()
-	}
-	return n, err
-}
-
-func (c *memCarry) commit(gen string, ids []string) (int, error) {
+func (c *memCarry) CommitCarry(_ context.Context, gen string, ids []string) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.commitErr != nil {
@@ -104,6 +98,9 @@ func (c *memCarry) DropCarryBase(_ context.Context, gen string) error {
 }
 
 func (c *memCarry) Carried(context.Context) ([]string, error) {
+	if c.onCarried != nil {
+		c.onCarried()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.readErr != nil {
@@ -129,7 +126,8 @@ func (c *memCarry) ReleaseCarry(_ context.Context, ids []string, all bool) error
 
 // confirmBase plays the cluster's confirm of a reset: it stores the
 // mirror's copy as the base, with the carry cut, as
-// ConfirmCellGenerationWithCarryBase does (keeping an older base's copy).
+// ConfirmCellGenerationWithCarryBase does (keeping an older base's copy
+// and the smaller cut, unknown winning).
 func (c *memCarry) confirmBase(t *testing.T, m *TokenMirror, gen, cut string) {
 	t.Helper()
 	cursor, ids, ok := m.CellGenerationCopy()
@@ -140,6 +138,14 @@ func (c *memCarry) confirmBase(t *testing.T, m *TokenMirror, gen, cut string) {
 	defer c.mu.Unlock()
 	c.gen = gen
 	if c.base != nil {
+		old, errOld := strconv.ParseUint(c.base.Cut, 10, 64)
+		next, errNext := strconv.ParseUint(cut, 10, 64)
+		switch {
+		case errOld != nil || errNext != nil:
+			cut = "unknown"
+		case old < next:
+			cut = c.base.Cut
+		}
 		c.base.GenerationID, c.base.Cut = gen, cut
 		return
 	}
@@ -671,12 +677,15 @@ func TestTokenMirrorWalkOvertakenByASecondReset(t *testing.T) {
 		carry.confirmBase(t, m, "gen-b", "3")
 		m.feed = h.b
 		m.ResetForCellGeneration(0)
-		carry.onCommit = func() {
-			carry.onCommit = nil
+		carry.onCarried = func() {
+			carry.onCarried = nil
 			// gen-c's confirm finds gen-b's base still stored (it goes only
-			// once a walk lands), so it keeps the older copy and its cut
-			// covers both resets; then its event moves the epoch.
-			carry.confirmBase(t, m, "gen-c", "2")
+			// once a walk lands), so it keeps the older copy, and the
+			// smaller cut covers both resets; then its event moves the
+			// epoch. Had gen-b's commit dropped its base, gen-c's base
+			// would take cut 4 alone, and its walk would carry tok_fresh
+			// (made at 4 after gen-b's cut): a valid token refused.
+			carry.confirmBase(t, m, "gen-c", "4")
 			m.ResetForCellGeneration(0)
 		}
 		if err := m.Sync(t.Context()); !errors.Is(err, errResetDuringWalk) {
@@ -685,12 +694,15 @@ func TestTokenMirrorWalkOvertakenByASecondReset(t *testing.T) {
 		carry.mu.Lock()
 		base := carry.base
 		carry.mu.Unlock()
-		if base == nil || base.GenerationID != "gen-c" || base.Cut != "2" {
-			t.Fatalf("gen-b's walk dropped gen-c's base: %+v", base)
+		if base == nil || base.GenerationID != "gen-c" || base.Cut != "3" {
+			t.Fatalf("gen-b's walk dropped gen-c's base, or its cut: %+v", base)
 		}
 		mustSync(t, m)
 		if found, fresh := lookupState(m, h.rev.ID); found || !fresh || carry.base != nil || carry.commits != 2 {
 			t.Fatalf("gen-c's walk: revoked token found %v fresh %v, base %+v, commits %d", found, fresh, carry.base, carry.commits)
+		}
+		if found, _ := lookupState(m, h.fresh.ID); !found {
+			t.Fatal("gen-c's walk carried a token made after gen-b's cut")
 		}
 	})
 
@@ -719,7 +731,7 @@ func TestTokenMirrorWalkOvertakenByASecondReset(t *testing.T) {
 // applied for the generation before.
 func TestTokenMirrorUncarryIndexPerGeneration(t *testing.T) {
 	gen := "gen-b"
-	carry := &memCarry{carried: []string{"tok_aaaaaaaaaaaa", "tok_bbbbbbbbbbbb"}}
+	carry := &memCarry{carried: []string{"tok_aaaaaaaaaaaa", "tok_bbbbbbbbbbbb", "tok_cccccccccccc"}}
 	m := NewTokenMirror(newFakeFeed(), MirrorConfig{Now: func() time.Time { return testNow }, Carry: carry,
 		CellGeneration: func() string { return gen }})
 	if err := m.loadCarry(t.Context()); err != nil {
@@ -733,12 +745,16 @@ func TestTokenMirrorUncarryIndexPerGeneration(t *testing.T) {
 	if err := m.applyUncarry(t.Context(), &TokenUncarry{GenerationID: "gen-c", IDs: []string{"tok_bbbbbbbbbbbb"}, Index: 1200}); err != nil {
 		t.Fatal(err)
 	}
-	if m.CarriedLen() != 0 || slices.Contains(carry.carried, "tok_bbbbbbbbbbbb") {
+	if m.CarriedLen() != 1 || slices.Contains(carry.carried, "tok_bbbbbbbbbbbb") {
 		t.Fatalf("gen-c's uncarry at index 1200 was skipped after gen-b's at 5000: carried %d, store %v", m.CarriedLen(), carry.carried)
 	}
-	// Within gen-c the index still applies each record once.
+	// Within gen-c the index applies each record once, counted from
+	// gen-c's own records: an older one is skipped, a newer one applied.
 	calls := len(carry.released)
 	if err := m.applyUncarry(t.Context(), &TokenUncarry{GenerationID: "gen-c", All: true, Index: 1100}); err != nil || len(carry.released) != calls {
 		t.Fatalf("an older gen-c record was applied: %v, releases %d", err, len(carry.released)-calls)
+	}
+	if err := m.applyUncarry(t.Context(), &TokenUncarry{GenerationID: "gen-c", IDs: []string{"tok_cccccccccccc"}, Index: 1300}); err != nil || m.CarriedLen() != 0 {
+		t.Fatalf("a newer gen-c record was skipped: %v, carried %d", err, m.CarriedLen())
 	}
 }
