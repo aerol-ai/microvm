@@ -1224,6 +1224,15 @@ jobs:
           go install github.com/mikefarah/yq/v4@v4.53.3
           sudo install -m 0755 "$(go env GOPATH)/bin/yq" /usr/local/bin/yq
 
+      # TestEKSStackPassesCfnLint lints the one-click EKS stack. The lock
+      # file pins cfn-lint and every package it needs by hash; a venv keeps
+      # them away from the python3 the stack's Lambda tests run under.
+      - name: Install cfn-lint
+        run: |
+          python3 -m venv "$RUNNER_TEMP/cfn-lint"
+          "$RUNNER_TEMP/cfn-lint/bin/python" -m pip install --require-hashes -r packaging/eks/requirements-cfn-lint.txt
+          echo "$RUNNER_TEMP/cfn-lint/bin" >> "$GITHUB_PATH"
+
       # The safety package runs every kit against fakes, one after another:
       # 418-474 s on ubuntu-latest in early December 2026, and each new kit
       # adds more. Go's default 10-minute limit would soon fail it at random,
@@ -1234,6 +1243,9 @@ jobs:
       # go-tests runs them too, for a change to the daemon's code; this job
       # covers a change under integration-tests alone.
       - name: Run the harness safety tests, the suite harness tests and Terraform's validate tests
+        env:
+          # Here cfn-lint must run: a missing one fails, not skips.
+          AEROLVM_REQUIRE_CFN_LINT: "1"
         run: go test -count=1 -timeout 25m ./integration-tests/safety/ ./integration-tests/suite/harness/ ./Terraform/validate/
 
       # The live suite (build tag integration) only runs against a real

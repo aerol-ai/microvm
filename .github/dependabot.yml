@@ -52,6 +52,12 @@ updates:
     schedule:
       interval: "weekly"
 
+  # cfn-lint for the one-click EKS stack's test (requirements-cfn-lint.txt).
+  - package-ecosystem: "pip"
+    directory: "/packaging/eks"
+    schedule:
+      interval: "weekly"
+
   - package-ecosystem: "maven"
     directory: "/sdk/java"
     schedule:

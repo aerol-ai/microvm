@@ -98,6 +98,12 @@ cases=(
   "long-name|$long|-|Cluster/Properties/Name;;expected maxLength: 100^^Input check: The stack name is 101 characters|"
   "leading-zero|-|MaxWorkers=010|Input check: MaxWorkers must be a whole number;;not 010|"
   "several|-|Zones=$z1 ApiAccessCidr=10.1.2.3/16|Input check: ;;1 picked;;use 10.1.0.0/16|"
+  # Managed mode. The rule refuses a missing token at submit; the input
+  # check refuses a token alone, and managed mode itself until the
+  # installer installs a remote cell. The token is a stand-in.
+  "managed-no-token|-|ApiUrl=https://api.cell-1.example JoinUrl=https://join.cell-1.example:443 LinkEndpoints=link.cell-1.example:443 EnrollUrl=https://enroll.link.example|Managed mode (ApiUrl set) needs JoinUrl, LinkEndpoints, EnrollUrl and EnrollmentToken too|"
+  "token-alone|-|EnrollmentToken=aerol-stand-in-token|Input check: Managed mode needs ApiUrl, JoinUrl, LinkEndpoints, EnrollUrl and EnrollmentToken together;;ApiUrl, JoinUrl, LinkEndpoints, EnrollUrl are empty|"
+  "managed-not-ready|-|ApiUrl=https://api.cell-1.example JoinUrl=https://join.cell-1.example:443 LinkEndpoints=link.cell-1.example:443 EnrollUrl=https://enroll.link.example EnrollmentToken=aerol-stand-in-token|Input check: This template cannot install managed mode yet|"
 )
 if [ -n "$noeks" ]; then
   cases+=("zone-eks-refuses|-|Zones=$z1,$z2,$noeks|Input check: EKS does not run in $noeks|")

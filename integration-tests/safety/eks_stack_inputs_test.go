@@ -323,6 +323,51 @@ func TestEKSStackInputCheck(t *testing.T) {
 			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}, "stack_status": "UPDATE_ROLLBACK_IN_PROGRESS"}},
 		{name: "an update when the stack's state cannot be read: go on", request: "Update", props: map[string]string{"Zones": "us-east-1a,us-east-1b,us-east-1d"},
 			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}, "stack_status": "error"}},
+
+		// Managed mode (ApiUrl, JoinUrl, LinkEndpoints and EnrollUrl from the
+		// Aerol console's launch link; the EnrollmentToken the customer
+		// pastes). The check gets "set" for the token, never the token.
+		{name: "managed mode is refused until the installer installs a remote cell", props: managedInputs(nil),
+			want: []string{"cannot install managed mode yet"}},
+		{name: "managed mode without a token", props: managedInputs(map[string]string{"EnrollmentToken": ""}),
+			want: []string{"needs ApiUrl, JoinUrl, LinkEndpoints, EnrollUrl and EnrollmentToken together; EnrollmentToken is empty"}, refuse: []string{"cannot install"}},
+		{name: "a token without managed mode", props: map[string]string{"EnrollmentToken": "set"},
+			want: []string{"ApiUrl, JoinUrl, LinkEndpoints, EnrollUrl are empty", "launch link fills in the four addresses, and you paste the enrollment token"}},
+		{name: "a join address alone", props: map[string]string{"JoinUrl": "https://join.cell-1.example:443"},
+			want: []string{"ApiUrl, LinkEndpoints, EnrollUrl, EnrollmentToken are empty"}},
+		{name: "managed mode without an enrollment address", props: managedInputs(map[string]string{"EnrollUrl": ""}),
+			want: []string{"together; EnrollUrl is empty"}, refuse: []string{"cannot install"}},
+		{name: "an enrollment address alone", props: map[string]string{"EnrollUrl": "https://enroll.link.example"},
+			want: []string{"ApiUrl, JoinUrl, LinkEndpoints, EnrollmentToken are empty"}},
+		{name: "managed mode with a path in the enrollment address", props: managedInputs(map[string]string{"EnrollUrl": "https://enroll.link.example/v1/enroll"}),
+			want: []string{"EnrollUrl must be an https address", "not https://enroll.link.example/v1/enroll"}},
+		{name: "managed mode with an http address", props: managedInputs(map[string]string{"ApiUrl": "http://api.cell-1.example"}),
+			want: []string{"ApiUrl must be an https address", "not http://api.cell-1.example"}},
+		{name: "managed mode with a path in the join address", props: managedInputs(map[string]string{"JoinUrl": "https://join.cell-1.example:443/v1"}),
+			want: []string{"JoinUrl must be an https address"}},
+		{name: "managed mode with a bad port in the join address", props: managedInputs(map[string]string{"JoinUrl": "https://join.cell-1.example:70000"}),
+			want: []string{"JoinUrl must be an https address"}},
+		{name: "managed mode with link addresses that are not host:port", props: managedInputs(map[string]string{"LinkEndpoints": "link-a.cell-1.example,link-b.cell-1.example:0,link-c.cell-1.example:70000"}),
+			want: []string{"link-a.cell-1.example is not one", "link-b.cell-1.example:0 is not one", "link-c.cell-1.example:70000 is not one"}},
+		{name: "managed mode with several link addresses", props: managedInputs(map[string]string{"LinkEndpoints": "link-a.cell-1.example:443,[2001:db8::1]:8443"}),
+			want: []string{"cannot install managed mode yet"}, refuse: []string{"is not one"}},
+		// A cell keeps the shape it started in, and EKS sets the cluster's
+		// Secrets key only when it makes the cluster.
+		{name: "an update that turns managed mode on", request: "Update", props: managedInputs(nil),
+			old:  map[string]string{"ApiUrl": "", "JoinUrl": "", "LinkEndpoints": "", "EnrollUrl": "", "EnrollmentToken": ""},
+			aws:  map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
+			want: []string{"cannot be turned on later", "make a new stack"}},
+		{name: "the first update from an older template turns managed mode on", request: "Create", props: managedInputs(nil),
+			aws:  map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}, "clusters": map[string]string{"aerolvm": "1.36"}},
+			want: []string{"cannot be turned on later"}},
+		{name: "an update that turns managed mode off", request: "Update", old: managedInputs(nil),
+			aws:  map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
+			want: []string{"cannot be turned off later"}},
+		{name: "an update of a managed stack that keeps it", request: "Update",
+			props: managedInputs(map[string]string{"MaxWorkers": "9"}), old: managedInputs(map[string]string{"MaxWorkers": "6"}),
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}},
+		{name: "an update that keeps managed mode off", request: "Update", props: map[string]string{"MaxWorkers": "9"}, old: map[string]string{"MaxWorkers": "6"},
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}},
 	}
 	stack := eksStack(t)
 	var got [][][]string
@@ -506,6 +551,20 @@ func TestEKSStackOnlyInstallAndNetworkCleanupUseTheHelper(t *testing.T) {
 	}
 }
 
+// managedInputs is a managed stack's five inputs as the input check gets
+// them (the token as "set"), with changes.
+func managedInputs(changes map[string]string) map[string]string {
+	out := map[string]string{
+		"ApiUrl": "https://api.cell-1.example", "JoinUrl": "https://join.cell-1.example:443",
+		"LinkEndpoints": "link.cell-1.example:443", "EnrollUrl": "https://enroll.link.example",
+		"EnrollmentToken": "set",
+	}
+	for k, v := range changes {
+		out[k] = v
+	}
+	return out
+}
+
 // runInputCheck runs InputCheckFunction's code with a fake AWS and GHCR,
 // in mode "keys" (what INPUT_CHECKS names) or "cases".
 func runInputCheck(t *testing.T, stack *yaml.Node, mode string, cases []inputCase, out any) {
@@ -643,6 +702,9 @@ func inputCheckDefaults(t *testing.T, stack *yaml.Node) map[string]string {
 				t.Fatalf("InputCheck's %s refers to %s, which has no Default; give the test a value for it", k, v.Value)
 			}
 			out[k] = d.Value
+		// !If [Condition, then, else]: a default stack takes the else.
+		case v.Tag == "!If" && len(v.Content) == 3 && v.Content[2].Kind == yaml.ScalarNode:
+			out[k] = v.Content[2].Value
 		case v.Tag == "!FindInMap" && len(v.Content) == 3:
 			typ := node(stack, "Parameters", v.Content[1].Value, "Default").Value
 			out[k] = node(stack, "Mappings", v.Content[0].Value, typ, v.Content[2].Value).Value
@@ -782,7 +844,9 @@ import index
 
 if sys.argv[2] == "keys":
     print(json.dumps({"checked": sorted(index.INPUT_CHECKS),
-                      "submit_only": sorted(k for k, v in index.INPUT_CHECKS.items() if v is None)}))
+                      "submit_only": sorted(k for k, v in index.INPUT_CHECKS.items() if v is None),
+                      "managed": list(index.MANAGED_INPUTS),
+                      "managed_checked": sorted(k for k, v in index.INPUT_CHECKS.items() if v is index.check_managed)}))
     sys.exit(0)
 
 # The code logs with print; keep stdout for the answers.
