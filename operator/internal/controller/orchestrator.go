@@ -630,28 +630,11 @@ func addOrchestrator(spec *corev1.PodSpec, in StampInput) {
 		if eps := c.Spec.Orchestrator.ControlOnly.LinkEndpoints; len(eps) > 0 {
 			env = append(env, corev1.EnvVar{Name: "SB_CLUSTER_LINK_ENDPOINTS", Value: strings.Join(eps, ",")})
 		}
-		// The edge state report (Phase 6 item 2, errata E-3): set only for
-		// an Aerol name, so a cell without one renders as before.
-		if d := c.Spec.Orchestrator.ControlOnly.EdgeDomain; d != "" {
-			env = append(env, corev1.EnvVar{Name: "SB_CLUSTER_EDGE_DOMAIN", Value: d})
-		}
-		if deny := c.Spec.Orchestrator.ControlOnly.EdgeDeny; len(deny) > 0 {
-			env = append(env, corev1.EnvVar{Name: "SB_CLUSTER_EDGE_DENY", Value: strings.Join(deny, ",")})
-		}
-		if zones := c.Spec.Orchestrator.ControlOnly.EdgeHostZones; len(zones) > 0 {
-			env = append(env, corev1.EnvVar{Name: "SB_CLUSTER_EDGE_HOST_ZONES", Value: strings.Join(zones, ",")})
-		}
-		// Fleet tickets (setup/runbooks/byoc-fleet-tickets.md): set only
-		// when given, so a cell without them renders as before.
-		if f := c.Spec.Orchestrator.ControlOnly.Fleet; f != nil {
-			env = append(env, corev1.EnvVar{Name: "SB_FLEET_CELL_ID", Value: f.CellID})
-			if f.TicketKey != "" {
-				env = append(env, corev1.EnvVar{Name: "SB_FLEET_TICKET_KEY", Value: f.TicketKey})
-			}
-			if f.TicketKeyNext != "" {
-				env = append(env, corev1.EnvVar{Name: "SB_FLEET_TICKET_KEY_NEXT", Value: f.TicketKeyNext})
-			}
-		}
+		// The edge state report (Phase 6 item 2, errata E-3) and the fleet
+		// tickets (setup/runbooks/byoc-fleet-tickets.md), each only when
+		// set; syncCellLimits keeps running servers in line when they
+		// change (cell_limits.go).
+		env = append(env, serverSettingsEnv(c)...)
 		// Only from the lab annotation: a server with a link listener
 		// otherwise holds the control ring alone (config.KeyRing).
 		if insecureSharedRing(c) {

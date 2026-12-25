@@ -448,9 +448,10 @@ type AerolClusterStatus struct {
 	// +optional
 	DataRing *DataRingStatus `json:"dataRing,omitempty"`
 	// CellLimitsRoll is the last server pod the operator ended because its
-	// cell limits (orchestrator.controlOnly.trial) differed from the
-	// spec. A pod made again that still differs is not ended again for
-	// the same limits: the cell says Stuck instead.
+	// cell limits (orchestrator.controlOnly.trial), or its edge or fleet
+	// settings, differed from the spec. A pod made again that still
+	// differs is not ended again for the same want: the cell says Stuck
+	// instead.
 	// +optional
 	CellLimitsRoll *CellLimitsRollStatus `json:"cellLimitsRoll,omitempty"`
 	// Enrollment is where a remote cell's enrollment token trade stands
@@ -467,7 +468,9 @@ type CellLimitsRollStatus struct {
 	Node string `json:"node"`
 	// PodUID is the pod that was ended.
 	PodUID string `json:"podUID"`
-	// Want is the limits it was ended for, as NAME=value pairs.
+	// Want is what it was ended for: the limits as NAME=value pairs, then
+	// a digest of the edge and fleet settings (settings=sha256:...), never
+	// their values.
 	Want string `json:"want"`
 	// At is when.
 	At metav1.Time `json:"at"`

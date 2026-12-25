@@ -377,6 +377,11 @@ spec:
                         description: |-
                           Fleet is how Aerol's fleet manager calls the servers: with a fleet
                           ticket, not a standing token. Unset: the servers take no ticket.
+
+                          A server reads the edge settings above and these only when it
+                          starts. So when any of them changes, the operator restarts the
+                          servers one at a time, the leader last, as it does for a trial's
+                          caps (status.cellLimitsRoll and the CellLimitsInSync condition).
                         properties:
                           cellID:
                             description: |-
@@ -397,8 +402,9 @@ spec:
                           ticketKeyNext:
                             description: |-
                               TicketKeyNext is the key a KMS rotation moves to. The servers take
-                              both while both are set: add it, move the fleet manager to it, then
-                              make it TicketKey. One of the two keys is needed.
+                              both while both are set: add it, wait until CellLimitsInSync is
+                              True (every server restarted with it), move the fleet manager to
+                              it, then make it TicketKey. One of the two keys is needed.
                             maxLength: 1024
                             type: string
                         required:
@@ -1220,9 +1226,10 @@ spec:
               cellLimitsRoll:
                 description: |-
                   CellLimitsRoll is the last server pod the operator ended because its
-                  cell limits (orchestrator.controlOnly.trial) differed from the
-                  spec. A pod made again that still differs is not ended again for
-                  the same limits: the cell says Stuck instead.
+                  cell limits (orchestrator.controlOnly.trial), or its edge or fleet
+                  settings, differed from the spec. A pod made again that still
+                  differs is not ended again for the same want: the cell says Stuck
+                  instead.
                 properties:
                   at:
                     description: At is when.
@@ -1235,8 +1242,10 @@ spec:
                     description: PodUID is the pod that was ended.
                     type: string
                   want:
-                    description: Want is the limits it was ended for, as NAME=value
-                      pairs.
+                    description: |-
+                      Want is what it was ended for: the limits as NAME=value pairs, then
+                      a digest of the edge and fleet settings (settings=sha256:...), never
+                      their values.
                     type: string
                 required:
                 - at

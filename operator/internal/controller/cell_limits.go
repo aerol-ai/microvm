@@ -2,7 +2,10 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -91,39 +94,151 @@ func cellLimitsEnv(c *v1.AerolCluster) []corev1.EnvVar {
 	}
 }
 
-// wantCellLimits is the cell limits the spec asks every server for, as
-// NAME=value pairs; "" for none.
-func wantCellLimits(c *v1.AerolCluster) string {
-	m := map[string]string{}
-	for _, e := range cellLimitsEnv(c) {
-		m[e.Name] = e.Value
+// A control-only server also reads its edge state settings (Phase 6 item
+// 2) and its fleet ticket settings only when it starts. So a change of any
+// of them reaches a running server only through this same roll (#2166):
+// a fleet key rotation must reach every server before the fleet manager
+// signs with the new key. The roll compares them as one digest, never as
+// text, so the condition, the events and status.cellLimitsRoll carry no
+// ticket key and no deny list.
+const (
+	envEdgeDomain         = "SB_CLUSTER_EDGE_DOMAIN"
+	envEdgeDeny           = "SB_CLUSTER_EDGE_DENY"
+	envEdgeHostZones      = "SB_CLUSTER_EDGE_HOST_ZONES"
+	envFleetCellID        = "SB_FLEET_CELL_ID"
+	envFleetTicketKey     = "SB_FLEET_TICKET_KEY"
+	envFleetTicketKeyNext = "SB_FLEET_TICKET_KEY_NEXT"
+)
+
+// serverSettingEnvNames are those settings, in the one order the digest
+// reads them.
+var serverSettingEnvNames = []string{envEdgeDomain, envEdgeDeny, envEdgeHostZones, envFleetCellID, envFleetTicketKey, envFleetTicketKeyNext}
+
+// serverSettingsEnv is a control-only server's edge and fleet settings.
+// Each is set only when it has a value, so a cell without them renders as
+// before. The pod's env (addOrchestrator) and the roll's want both come
+// from here, so the two cannot drift apart.
+func serverSettingsEnv(c *v1.AerolCluster) []corev1.EnvVar {
+	if !controlOnly(c) {
+		return nil
 	}
-	return cellLimitsString(m)
+	co := c.Spec.Orchestrator.ControlOnly
+	var env []corev1.EnvVar
+	add := func(name, value string) {
+		if value != "" {
+			env = append(env, corev1.EnvVar{Name: name, Value: value})
+		}
+	}
+	add(envEdgeDomain, co.EdgeDomain)
+	add(envEdgeDeny, strings.Join(co.EdgeDeny, ","))
+	add(envEdgeHostZones, strings.Join(co.EdgeHostZones, ","))
+	if f := co.Fleet; f != nil {
+		add(envFleetCellID, f.CellID)
+		add(envFleetTicketKey, f.TicketKey)
+		add(envFleetTicketKeyNext, f.TicketKeyNext)
+	}
+	return env
 }
 
-// podCellLimits is the cell limits a server pod was made with, in the same
-// form. A setting from a source the operator never writes (valueFrom)
-// reads as "(from a reference)", so it differs from any value the spec
-// gives, and the roll replaces it.
+// settingValue is a setting as sandboxd reads it: an empty or blank
+// variable is unset (internal/config trims each one).
+func settingValue(v string) string {
+	if strings.TrimSpace(v) == "" {
+		return ""
+	}
+	return v
+}
+
+// settingsDigest is one digest of the settings in m. It reads them in
+// serverSettingEnvNames order, so the order a pod lists them in does not
+// matter. A setting with no value counts as unset, so an edit that only
+// empties a list, or clears a key that was never set, changes nothing.
+// Each value goes in with its name and length, so text can never move
+// from one setting into the next. "" when none is set: a cell without
+// them keeps the want it had before them, and an operator upgrade rolls
+// nothing.
+func settingsDigest(m map[string]string) string {
+	h := sha256.New()
+	set := false
+	for _, name := range serverSettingEnvNames {
+		v := settingValue(m[name])
+		if v == "" {
+			continue
+		}
+		fmt.Fprintf(h, "%s=%d:%s\n", name, len(v), v)
+		set = true
+	}
+	if !set {
+		return ""
+	}
+	return "settings=sha256:" + hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// changedSettings names the settings whose value differs between a pod and
+// the spec, for the restart's event; names only, never a value.
+func changedSettings(pod *corev1.Pod, c *v1.AerolCluster) []string {
+	have, want := podEnv(pod, serverSettingEnvNames), envMap(serverSettingsEnv(c))
+	var out []string
+	for _, name := range serverSettingEnvNames {
+		if settingValue(have[name]) != settingValue(want[name]) {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+func envMap(env []corev1.EnvVar) map[string]string {
+	m := map[string]string{}
+	for _, e := range env {
+		m[e.Name] = e.Value
+	}
+	return m
+}
+
+// joinWant puts the limits and the settings digest in one want, each
+// only when set.
+func joinWant(limits, settings string) string {
+	switch {
+	case limits == "":
+		return settings
+	case settings == "":
+		return limits
+	}
+	return limits + "," + settings
+}
+
+// wantCellLimits is what the spec asks every server for: the cell limits
+// as NAME=value pairs, then the settings digest; "" for neither.
+func wantCellLimits(c *v1.AerolCluster) string {
+	return joinWant(cellLimitsString(envMap(cellLimitsEnv(c))), settingsDigest(envMap(serverSettingsEnv(c))))
+}
+
+// podCellLimits is what a server pod was made with, in the same form.
 func podCellLimits(pod *corev1.Pod) string {
+	return joinWant(cellLimitsString(podEnv(pod, cellLimitEnvNames)), settingsDigest(podEnv(pod, serverSettingEnvNames)))
+}
+
+// podEnv is the agent's value of each of names it sets. A value from a
+// source the operator never writes (valueFrom) reads as "(from a
+// reference)", so it differs from any value the spec gives, and the roll
+// replaces it.
+func podEnv(pod *corev1.Pod, names []string) map[string]string {
 	m := map[string]string{}
 	i := containerIndex(pod.Spec.Containers, AgentContainer)
 	if i < 0 {
-		return ""
+		return m
 	}
 	for _, e := range pod.Spec.Containers[i].Env {
-		for _, name := range cellLimitEnvNames {
-			if e.Name != name {
-				continue
-			}
-			v := e.Value
-			if e.ValueFrom != nil {
-				v = "(from a reference)"
-			}
-			m[name] = v
+		if !slices.Contains(names, e.Name) {
+			continue
 		}
+		v := e.Value
+		if e.ValueFrom != nil {
+			v = "(from a reference)"
+		}
+		m[e.Name] = v
 	}
-	return cellLimitsString(m)
+	return m
 }
 
 func cellLimitsString(m map[string]string) string {
@@ -155,11 +270,14 @@ func liveServers(nodes []v1.AerolNode) []v1.AerolNode {
 	return out
 }
 
-// syncCellLimits keeps every server's cell limits the same as the spec's.
+// syncCellLimits keeps every server's cell limits, and its edge and fleet
+// settings (serverSettingsEnv), the same as the spec's.
 // A pod's environment is set when the pod is made and never after (an
 // upgrade swaps only its image, swapAgent). So a limit changed on a
 // running trial would never reach its server, and a trial made a paid
 // cell would keep server 0 enforcing the trial's caps whenever it leads.
+// In the same way, a fleet key added for a rotation would never reach a
+// running server, and a ticket signed with it would be refused there.
 // A server whose pod differs is ended, and the node controller makes it
 // again from its volume (createPod; setup finds its cluster files there
 // and joins nothing), with the spec's limits.
@@ -326,7 +444,11 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 	if err := r.Delete(ctx, target.pod, client.Preconditions{UID: &uid}); err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
-	msg := fmt.Sprintf("restarting %s: it runs %s and the spec asks for %s; its pod is made again from its volume", target.node.Name, limitsWords(target.have), limitsWords(want))
+	differ := ""
+	if names := changedSettings(target.pod, c); len(names) > 0 {
+		differ = " (settings that differ: " + strings.Join(names, ", ") + ")"
+	}
+	msg := fmt.Sprintf("restarting %s: it runs %s and the spec asks for %s%s; its pod is made again from its volume", target.node.Name, limitsWords(target.have), limitsWords(want), differ)
 	if len(servers) == 1 {
 		msg += ". It is the cell's only server, so creates get 503 until it is back"
 	}

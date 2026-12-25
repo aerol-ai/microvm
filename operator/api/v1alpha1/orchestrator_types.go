@@ -336,6 +336,11 @@ type ControlOnlySpec struct {
 	EdgeHostZones []string `json:"edgeHostZones,omitempty"`
 	// Fleet is how Aerol's fleet manager calls the servers: with a fleet
 	// ticket, not a standing token. Unset: the servers take no ticket.
+	//
+	// A server reads the edge settings above and these only when it
+	// starts. So when any of them changes, the operator restarts the
+	// servers one at a time, the leader last, as it does for a trial's
+	// caps (status.cellLimitsRoll and the CellLimitsInSync condition).
 	// +optional
 	Fleet *FleetTicketSpec `json:"fleet,omitempty"`
 }
@@ -359,8 +364,9 @@ type FleetTicketSpec struct {
 	// +optional
 	TicketKey string `json:"ticketKey,omitempty"`
 	// TicketKeyNext is the key a KMS rotation moves to. The servers take
-	// both while both are set: add it, move the fleet manager to it, then
-	// make it TicketKey. One of the two keys is needed.
+	// both while both are set: add it, wait until CellLimitsInSync is
+	// True (every server restarted with it), move the fleet manager to
+	// it, then make it TicketKey. One of the two keys is needed.
 	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	TicketKeyNext string `json:"ticketKeyNext,omitempty"`

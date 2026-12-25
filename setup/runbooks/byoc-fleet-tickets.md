@@ -35,12 +35,22 @@ On Kubernetes, set them on the AerolCluster of the control-only cell:
 `ticketKeyNext` (chart: `cluster.orchestrator.controlOnly.fleet`). The
 operator checks them as the servers do, so a bad value marks the
 AerolCluster `Refused` instead of stopping a server. The chart refuses
-`fleet` on a cell that is not control-only. The operator sets the values
-when it makes a server pod: a server pod already running keeps the values
-it started with until the operator makes its pod again. During a key
-change, make sure every server's pod has `ticketKeyNext` before the fleet
-manager moves to the new key. Issue #2166 makes the operator roll the
-servers on such a change.
+`fleet` on a cell that is not control-only. A server reads the values
+only when it starts. So when they change, the operator restarts the
+servers one at a time, the leader last, as it does for a trial's caps.
+The AerolCluster's `CellLimitsInSync` condition is `False` while the
+restart runs, and `True` once every server runs the new values. The
+events name the settings that differ, never their values. During a key
+change:
+
+1. Add `ticketKeyNext`.
+2. Wait until `CellLimitsInSync` is `True`.
+3. Move the fleet manager to the new key.
+4. Make it `ticketKey`, and clear `ticketKeyNext`. That restarts the
+   servers once more.
+
+A ticket signed with the new key before step 2 ends is refused by any
+server that has not restarted yet.
 
 For a lab, `go run ./cmd/aerolvm-fleet-ticket -genkey <file>` makes a key
 and prints its `SB_FLEET_TICKET_KEY` value, and the same tool signs a
