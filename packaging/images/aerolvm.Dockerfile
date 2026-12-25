@@ -190,9 +190,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # runtime gives a container the groups its image lists for its user, so
 # naming 65531 here and listing it in aerolvm-wasm gives that group to the
 # agent alone; no other container in the pod runs as 65531. The home folder
-# is /, as it is for a uid with no entry: HOME does not change.
+# is /, as it is for a uid with no entry: HOME does not change. The same way
+# the agent joins the edge's group, 65532 (Caddy runs as 65532:65532): Caddy
+# makes its admin socket (charts/aerolvm aerolvm.caddyAdminSocket) with mode
+# 0220 in a folder of 65532's, mode 0750. A runtime that ignores the image's
+# groups (supplementalGroupsPolicy: Strict) would need 65532 in the pod's
+# supplementalGroups instead.
 RUN printf '%s\n' 'sandboxd:x:65531:65531:AerolVM agent:/:/usr/sbin/nologin' >> /etc/passwd \
-    && printf '%s\n' 'sandboxd:x:65531:' 'aerolvm-wasm:x:61000:sandboxd' >> /etc/group
+    && printf '%s\n' 'sandboxd:x:65531:' 'aerolvm-wasm:x:61000:sandboxd' 'aerolvm-edge:x:65532:sandboxd' >> /etc/group
 COPY --from=fetch /out/cni /opt/aerolvm/cni
 COPY --from=fetch /out/workerd /usr/local/bin/workerd
 COPY --from=fetch /out/fc/firecracker /out/fc/jailer /out/runsc /usr/local/bin/

@@ -227,3 +227,81 @@ func TestReconcileClusterIngressNeverRecordsAPointReadVersion(t *testing.T) {
 		t.Fatalf("after sb-b reached the view: installed %d, lag %d; want 11 and 0", got, lag)
 	}
 }
+
+// restoringCluster is a gateway's view that a cell restore moves back: the
+// Agent counts the view resets it has finished (PlacementViewResets).
+type restoringCluster struct {
+	lagCluster
+	resets atomic.Uint64
+}
+
+func (c *restoringCluster) PlacementViewResets() uint64 { return c.resets.Load() }
+
+// After a cell restore the new history's versions are below the installed
+// version. The first pass over the restored view sets it from that view;
+// a raise would keep the old history's high, so the placements endpoint
+// would say routes are in place here that the new history never installed
+// (node_installed_version), and the lag would read 0, until the new history
+// passed the old high (P3-6). A pass before the view reset lands still
+// only raises; a server (no view resets) is unchanged.
+func TestReconcileClusterIngressInstalledVersionFollowsARestore(t *testing.T) {
+	prevInstalled, prevLag := ingressPlacementVersionMax.Value(), ingressRouteLagVersions.Value()
+	t.Cleanup(func() {
+		ingressPlacementVersionMax.Set(prevInstalled)
+		ingressRouteLagVersions.Set(prevLag)
+	})
+	ingressPlacementVersionMax.Set(0)
+
+	fake := newCountingCaddyFake(0)
+	server := httptest.NewServer(fake.handler())
+	t.Cleanup(server.Close)
+	st, err := store.Open(t.TempDir() + "/state.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	svc := &Service{
+		cfg:    config.Config{EnableCluster: true, Domain: "aerolvm.test"},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		store:  st,
+		caddy: caddy.New(config.Config{CaddyAdminURL: server.URL, CaddyServerID: "srv0", EnableCaddy: true,
+			HTTPClientTimeout: 5 * time.Second}),
+	}
+	cl := &restoringCluster{lagCluster: lagCluster{Noop: cluster.NewNoop("self", "http://self", "")}}
+	svc.AttachCluster(cl)
+	ctx := context.Background()
+
+	cl.set(90, publicPlacement("sb-a", 80), publicPlacement("sb-b", 90))
+	if err := svc.ReconcileClusterIngress(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := IngressInstalledVersion(); got != 90 {
+		t.Fatalf("before the restore: installed %d", got)
+	}
+	// The restored cell is at 30. The view has not reset yet: a pass over
+	// a lower view without a counted reset never lowers it.
+	cl.set(30, publicPlacement("sb-a", 20))
+	if err := svc.ReconcileClusterIngress(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := IngressInstalledVersion(); got != 90 {
+		t.Fatalf("a lower view with no reset: installed %d, want 90 kept", got)
+	}
+	// The view reset lands: the next pass sets it from the restored view.
+	cl.resets.Add(1)
+	cl.set(30, publicPlacement("sb-a", 20), publicPlacement("sb-c", 30))
+	if err := svc.ReconcileClusterIngress(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, lag := IngressInstalledVersion(), ingressRouteLagVersions.Value(); got != 30 || lag != 0 {
+		t.Fatalf("after the restore: installed %d, lag %d; want 30 and 0", got, lag)
+	}
+	// A placement of the new history at 35 not yet in the view: lag again.
+	cl.pointRead(35)
+	if err := svc.ReconcileClusterIngress(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, lag := IngressInstalledVersion(), ingressRouteLagVersions.Value(); got != 30 || lag != 5 {
+		t.Fatalf("a new-history placement not installed: installed %d, lag %d; want 30 and 5", got, lag)
+	}
+}

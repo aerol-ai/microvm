@@ -21,14 +21,18 @@
 #              the forwarders, an enrollment token on A (role enrollment) as
 #              B's enrollment credential, then B, and waits until both cells
 #              are Ready
-#   check      only443, members, create-exec, failover, drain, previews and
-#              abandoned
+#   check      only443, members, create-exec, tokens, failover, drain, previews
+#              and abandoned
 #   only443    a pod in B reaches A through the forwarders on 443, and none
 #              of A's own ports: B's nodes carry a firewall (chain BYOC-LAB,
 #              the customer's) that lets out only 443 and DNS, and nothing
 #              at all to A
 #   members    A lists every B gateway and worker alive
 #   create-exec a sandbox made through a B gateway runs a command
+#   tokens     a sandbox token minted through a B gateway runs a command
+#              alone; every B gateway pod is deleted at once; the old
+#              token still works, a new one mints, and both carry the same
+#              key id (the gateways keep their keys in the signer Secret)
 #   failover   A's Raft leader pod deleted, then a B gateway pod: a create
 #              works after each
 #   drain      the worker holding a sandbox is decommissioned through the
@@ -590,6 +594,134 @@ check_create_exec() {
   api b DELETE "/sandboxes/$id" >/dev/null || true
 }
 
+# token_file <name> <token>: a header file for a sandbox token. printf is
+# a builtin, so the token is on no command line, and the report names only
+# its key id.
+token_file() { (umask 077; printf 'Authorization: Bearer %s\n' "$2" >"$sd/$1"); }
+kid_of() { sed -n 's/^Authorization: Bearer avmst_\([0-9]*\)\..*/\1/p' "$sd/$1"; }
+
+# mint_within <seconds> <sandbox> <name>: a sandbox token minted through a
+# B gateway into header file <name>, retried while new gateways come up.
+mint_within() {
+  local end=$((SECONDS + $1)) tok
+  while ((SECONDS < end)); do
+    tok="$(api b POST "/sandboxes/$2/tokens" '{"expires_in":"30m"}' | j "d['token']" 2>/dev/null || true)"
+    if [[ "$tok" == avmst_* ]]; then
+      token_file "$3" "$tok"
+      return 0
+    fi
+    sleep 3
+  done
+  return 1
+}
+
+# run_as <name> <sandbox> <command>: a command run through a B gateway with
+# the sandbox token in header file <name> alone, no API token.
+run_as() {
+  local port body
+  port="$(reach b)" || return 1
+  body="$(python3 -c 'import json,sys; print(json.dumps({"command": sys.argv[1]}))' "$3")"
+  curl -s --max-time 60 -H "@$sd/$1" -H 'Content-Type: application/json' -X POST \
+    "http://127.0.0.1:$port/v1/sandboxes/$2/toolbox/process/execute" -d "$body" |
+    j "d.get('result','')+d.get('stdout','')+d.get('stderr','')+('error: '+str(d['error']) if d.get('error') else '')" 2>/dev/null || true
+}
+
+# run_as_within <seconds> <name> <sandbox> <word>: run_as retried until the
+# sandbox's shell prints <word>-<n>, which it works out, so the answer is
+# not the command.
+run_as_within() {
+  local end=$((SECONDS + $1)) out=""
+  while ((SECONDS < end)); do
+    # shellcheck disable=SC2016
+    out="$(run_as "$2" "$3" "echo $4-\$((40+2))")"
+    grep -q "$4-42" <<<"$out" && { echo "$out"; return 0; }
+    sleep 3
+  done
+  echo "$out"
+  return 1
+}
+
+gateway_pods() { kb -n "$NS" get pods -l app.kubernetes.io/component=gateway -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true; }
+
+# signer_phases: each B gateway's gateway_signer in /health, read through
+# the API server's pod proxy, so every gateway answers, not only the one a
+# forward reaches.
+signer_phases() {
+  local p
+  for p in $(gateway_pods); do
+    printf '%s=%s ' "$p" "$(kb get --raw "/api/v1/namespaces/$NS/pods/$p:21212/proxy/health" 2>/dev/null |
+      j "d.get('gateway_signer','')" 2>/dev/null || echo '?')"
+  done
+}
+
+# all_ready <phases>: every gateway in signer_phases' list is ready.
+all_ready() {
+  local p
+  [[ -n "${1// /}" ]] || return 1
+  for p in $1; do [[ "$p" == *=ready ]] || return 1; done
+}
+
+# any_of <names> <names>: a name of the first list is in the second.
+any_of() {
+  local n
+  for n in $1; do [[ " $2 " == *" $n "* ]] && return 0; done
+  return 1
+}
+
+# tokens (BYOC 4b): the gateways sign sandbox tokens with keys in their
+# signer Secret. A token minted through a B gateway runs a command with no
+# other credential; then every B gateway pod is deleted at once. The new
+# gateways read the same Secret, so the old token still works, a new one
+# mints and works, and both carry the same key id: no gateway wrote new
+# keys. (The identity JWKS moves to the gateways with cloud identity, in
+# 4b's next part; this step checks the token key instead.)
+check_tokens() {
+  local id rc out old t0 end left phases kid1 kid2
+  id="$(create)" || { step 1 "tokens: a sandbox for the tokens" "$id"; return; }
+  rc=0
+  mint_within 60 "$id" token-old || rc=1
+  kid1="$(kid_of token-old 2>/dev/null || true)"
+  step "$rc" "tokens: a sandbox token minted through a B gateway" "key id ${kid1:-none}"
+  rc=0
+  out="$(run_as_within 60 token-old "$id" before)" || rc=1
+  step "$rc" "tokens: the token alone runs a command in its sandbox" "$out"
+  phases="$(signer_phases)"
+  rc=0
+  all_ready "$phases" || rc=1
+  step "$rc" "tokens: every B gateway's signer is ready" "$phases"
+
+  old="$(gateway_pods)"
+  kb -n "$NS" delete pod -l app.kubernetes.io/component=gateway --wait=false >/dev/null
+  t0=$SECONDS
+  end=$((SECONDS + 300))
+  while ((SECONDS < end)); do
+    left="$(gateway_pods)"
+    if [[ -n "$left" ]] && ! any_of "$old" "$left" &&
+      kb -n "$NS" wait --for=condition=Ready pod -l app.kubernetes.io/component=gateway --timeout=10s >/dev/null 2>&1; then
+      break
+    fi
+    sleep 5
+  done
+  rc=0
+  [[ -n "$left" ]] && ! any_of "$old" "$left" || rc=1
+  step "$rc" "tokens: every B gateway pod deleted at once and made again" "$((SECONDS - t0)) s; was: $old; now: $left"
+
+  rc=0
+  out="$(run_as_within 180 token-old "$id" after)" || rc=1
+  step "$rc" "tokens: the token minted before still runs a command" "$((SECONDS - t0)) s after the delete: $out"
+  rc=0
+  mint_within 120 "$id" token-new || rc=1
+  kid2="$(kid_of token-new 2>/dev/null || true)"
+  out="$(run_as_within 60 token-new "$id" new)" || rc=1
+  step "$rc" "tokens: a token minted by the new gateways runs a command" "key id ${kid2:-none}: $out"
+  rc=0
+  [[ -n "$kid1" && "$kid1" == "$kid2" ]] || rc=1
+  step "$rc" "tokens: both tokens carry the same key id: the new gateways wrote no new keys" "${kid1:-none} and ${kid2:-none}"
+  phases="$(signer_phases)"
+  note "tokens: the new gateways' signers: $phases"
+  api b DELETE "/sandboxes/$id" >/dev/null || true
+}
+
 # create_within <seconds> <what>: a create retried until one works.
 create_within() {
   local end=$((SECONDS + $1)) id t0=$SECONDS
@@ -1014,10 +1146,11 @@ down() {
 for s in "$@"; do
   case "$s" in
     up) up ;;
-    check) check_only443; check_members; check_create_exec; check_failover; check_drain; check_previews; check_abandoned ;;
+    check) check_only443; check_members; check_create_exec; check_tokens; check_failover; check_drain; check_previews; check_abandoned ;;
     only443) check_only443 ;;
     members) check_members ;;
     create-exec) check_create_exec ;;
+    tokens) check_tokens ;;
     failover) check_failover ;;
     drain) check_drain ;;
     previews) check_previews ;;

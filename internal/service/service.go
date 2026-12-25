@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	mathrand "math/rand"
 	"net"
 	"net/http"
@@ -102,9 +103,14 @@ const clusterIngressReconcileInterval = 5 * time.Second
 const clusterIngressTransientRetryDelay = 500 * time.Millisecond
 
 type Service struct {
-	cfg    config.Config
-	logger *slog.Logger
-	store  *store.Store
+	cfg config.Config
+	// remoteCell is cfg.RemoteCell(), taken once in New, as pkg/api's
+	// server does. Config.RemoteCell has a value receiver, so each call
+	// copies the whole Config, and identity calls ask it from background
+	// goroutines (an identity push after a create or start).
+	remoteCell bool
+	logger     *slog.Logger
+	store      *store.Store
 	// docker holds the dockerd lifecycle driver. The field name stays
 	// "docker" because every existing call site is shaped around it;
 	// the type is runtime.Runtime so a non-Docker driver can be slotted in
@@ -700,6 +706,10 @@ type Service struct {
 	// a server's opened seed and keys, a worker's mirror of the public
 	// keys (server_signing.go).
 	serverSigning serverSigningState
+	// gatewaySigning is a remote cell's data node's side of sandbox
+	// tokens: the gateway signer and the mirror of its entries
+	// (gateway_signing.go).
+	gatewaySigning gatewaySigningState
 
 	// Warm-pool entries (warm_pools.go). warmPoolStore replaces the backend
 	// in tests; nil picks the store or the cluster. warmPoolTargets are this
@@ -965,6 +975,10 @@ type Service struct {
 	// path that keeps a 10K-placement steady state from hammering Caddy's
 	// admin API every 5 seconds. Set to 0 on error so the next tick retries.
 	ingressLastHash atomic.Uint64
+	// ingressViewResets is the cluster's placement view reset count
+	// (cluster.Agent.PlacementViewResets) the installed version was last
+	// recorded under (noteIngressViewResets).
+	ingressViewResets atomic.Uint64
 	// ingressRouteCache is the last route-intent set successfully applied to
 	// local Caddy by ReconcileClusterIngress. The reconciler diffs against it
 	// so a one-sandbox placement mutation does not rewrite the full shard.
@@ -1108,16 +1122,17 @@ func New(cfg config.Config, logger *slog.Logger, db *store.Store, runtimeDriver 
 		db.SetSecretCipher(DataRingFor(cfg, cipher))
 	}
 	s := &Service{
-		cfg:      cfg,
-		logger:   logger,
-		store:    db,
-		docker:   runtimeDriver,
-		events:   eventsClient,
-		caddy:    caddyClient,
-		cipher:   cipher,
-		mounts:   mountManager,
-		admitter: admitter,
-		images:   newDefaultImageDistributionProvider(cfg.ImageDistributionAOCRHost),
+		cfg:        cfg,
+		remoteCell: cfg.RemoteCell(),
+		logger:     logger,
+		store:      db,
+		docker:     runtimeDriver,
+		events:     eventsClient,
+		caddy:      caddyClient,
+		cipher:     cipher,
+		mounts:     mountManager,
+		admitter:   admitter,
+		images:     newDefaultImageDistributionProvider(cfg.ImageDistributionAOCRHost),
 		// Default to Noop so callers don't have to nil-check the cluster
 		// reference. AttachCluster swaps in the real implementation when
 		// cluster mode is enabled at boot. EffectivePublicHost() feeds the
@@ -1781,9 +1796,10 @@ func (s *Service) CreateSandboxWithID(ctx context.Context, req models.CreateSand
 }
 
 // reconcileStaleOwnership destroys local materializations whose authoritative
-// cluster placement no longer points to self. Reads are batched so a worker
-// with thousands of local rows makes O(pages), not O(sandboxes), control-plane
-// calls. Errors are logged and swallowed; the next reconcile tick retries.
+// cluster placement no longer points to self, once a strict read agrees
+// (reapStaleCandidates). Reads are batched so a worker with thousands of
+// local rows makes O(pages), not O(sandboxes), control-plane calls. Errors
+// are logged and swallowed; the next reconcile tick retries.
 func (s *Service) reconcileStaleOwnership(ctx context.Context) {
 	c := s.Cluster()
 	if c == nil {
@@ -1805,18 +1821,12 @@ func (s *Service) reconcileStaleOwnership(ctx context.Context) {
 		}
 		ids = append(ids, sb.ID)
 	}
-	placements := make(map[string]cluster.Placement, len(ids))
-	for start := 0; start < len(ids); start += cluster.MaxPlacementPageLimit {
-		end := min(start+cluster.MaxPlacementPageLimit, len(ids))
-		batch, err := c.AuthoritativePlacementsByIDs(ctx, ids[start:end])
-		if err != nil {
-			s.logger.Warn("cluster: stale-ownership authoritative read failed", "err", err)
-			return
-		}
-		for id, placement := range batch {
-			placements[id] = placement
-		}
+	placements, err := placementPages(ctx, ids, c.AuthoritativePlacementsByIDs)
+	if err != nil {
+		s.logger.Warn("cluster: stale-ownership authoritative read failed", "err", err)
+		return
 	}
+	var candidates []*models.Sandbox
 	for _, sb := range known {
 		if sb == nil || sb.ID == "" {
 			continue
@@ -1839,12 +1849,49 @@ func (s *Service) reconcileStaleOwnership(ctx context.Context) {
 		// node's runtime is stale. A row with no placement is the ownership
 		// replay's to settle (settleUnplacedRow): it destroys a deleted or
 		// unproven one after an authoritative read.
-		if !ok || placement.IsOrphaned() || strings.TrimSpace(placement.OwnerNodeID) == self {
+		if !namesAnotherOwner(placement, ok, self) {
 			continue
 		}
 		if strings.TrimSpace(placement.IncarnationID) == "" {
 			s.logger.Warn("cluster: stale-ownership placement missing lifecycle; refusing local teardown",
 				"sandbox_id", sb.ID, "current_owner", placement.OwnerNodeID)
+			continue
+		}
+		candidates = append(candidates, sb)
+	}
+	s.reapStaleCandidates(ctx, c, self, candidates)
+}
+
+// reapStaleCandidates destroys the rows the stale-ownership pass's first
+// read says another node owns, once a strict read
+// (cluster.StrictPlacementsByIDs) says so too. The first read is a leader
+// read with no barrier of its own, and its leader may answer from before a
+// failover's move: its apply loop stalled (R1), or another server replaced
+// it during a pause (R2). Then the "other owner" is the old one, and the
+// row is the new owner's running copy. The strict read's barrier closes
+// both, and only these rows pay for it. A strict read that fails destroys
+// nothing; the next pass asks again.
+func (s *Service) reapStaleCandidates(ctx context.Context, c cluster.Client, self string, candidates []*models.Sandbox) {
+	if len(candidates) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(candidates))
+	for _, sb := range candidates {
+		ids = append(ids, sb.ID)
+	}
+	strict, err := placementPages(ctx, ids, func(ctx context.Context, ids []string) (map[string]cluster.Placement, error) {
+		return cluster.StrictPlacementsByIDs(ctx, c, ids)
+	})
+	if err != nil {
+		s.logger.Warn("cluster: stale-ownership strict read failed; destroying nothing this pass",
+			"candidates", len(candidates), "err", err)
+		return
+	}
+	for _, sb := range candidates {
+		placement, ok := strict[sb.ID]
+		if !namesAnotherOwner(placement, ok, self) || strings.TrimSpace(placement.IncarnationID) == "" {
+			s.logger.Warn("cluster: stale-ownership strict read keeps local sandbox; the first read was older",
+				"sandbox_id", sb.ID, "strict_owner", placement.OwnerNodeID, "found", ok)
 			continue
 		}
 		s.logger.Warn("cluster: destroying stale local sandbox; ownership reassigned",
@@ -1854,6 +1901,29 @@ func (s *Service) reconcileStaleOwnership(ctx context.Context) {
 				"sandbox_id", sb.ID, "err", err)
 		}
 	}
+}
+
+// namesAnotherOwner reports whether placement (ok: the read found one)
+// gives the id to another live owner. A missing or orphaned placement is
+// not that proof, and neither is one this node owns.
+func namesAnotherOwner(placement cluster.Placement, ok bool, self string) bool {
+	return ok && !placement.IsOrphaned() && strings.TrimSpace(placement.OwnerNodeID) != self
+}
+
+// placementPages reads ids with read in pages of
+// cluster.MaxPlacementPageLimit, the most one by-ids call takes, and
+// merges the answers. The first failed page fails the read.
+func placementPages(ctx context.Context, ids []string, read func(context.Context, []string) (map[string]cluster.Placement, error)) (map[string]cluster.Placement, error) {
+	out := make(map[string]cluster.Placement, len(ids))
+	for start := 0; start < len(ids); start += cluster.MaxPlacementPageLimit {
+		end := min(start+cluster.MaxPlacementPageLimit, len(ids))
+		batch, err := read(ctx, ids[start:end])
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(out, batch)
+	}
+	return out, nil
 }
 
 // reapStaleLocalSandbox is reconcileStaleOwnership's destroyStaleLocalSandbox.
@@ -2011,6 +2081,14 @@ func (s *Service) finalizeStaleLocalSandboxRemoved(ctx context.Context, sandbox 
 // obsoleteLocalPlacement returns an authoritative proof that sandbox is only
 // an obsolete local materialization. Missing placements are not proof: a
 // freshly-created local row may still be awaiting ownership replay.
+//
+// Its callers tear down only this node's copy on "obsolete" and keep the
+// placement, so a wrong "obsolete" ends a running copy that the cluster
+// still places here. A leader read can say that from before a failover
+// (reapStaleCandidates has why), so "obsolete" stands only once a strict
+// read agrees. "Not obsolete" needs no second read: the lifetime-wide
+// delete that follows is a raft write that checks owner and lifetime when
+// it applies (BeginDeletePlacementExact).
 func (s *Service) obsoleteLocalPlacement(ctx context.Context, sandbox *models.Sandbox) (cluster.Placement, bool, error) {
 	if s == nil || sandbox == nil || !s.cfg.EnableCluster {
 		return cluster.Placement{}, false, nil
@@ -2025,10 +2103,24 @@ func (s *Service) obsoleteLocalPlacement(ctx context.Context, sandbox *models.Sa
 	if c == nil {
 		return cluster.Placement{}, false, fmt.Errorf("%w: placement client unavailable", ErrClusterFinalizationUnavailable)
 	}
-	placements, err := c.AuthoritativePlacementsByIDs(ctx, []string{sandbox.ID})
+	ids := []string{sandbox.ID}
+	placements, err := c.AuthoritativePlacementsByIDs(ctx, ids)
 	if err != nil {
 		return cluster.Placement{}, false, fmt.Errorf("%w: resolve authoritative placement: %v", ErrClusterFinalizationUnavailable, err)
 	}
+	placement, obsolete, err := obsoleteBy(c, sandbox, placements)
+	if err != nil || !obsolete {
+		return placement, obsolete, err
+	}
+	placements, err = cluster.StrictPlacementsByIDs(ctx, c, ids)
+	if err != nil {
+		return cluster.Placement{}, false, fmt.Errorf("%w: confirm obsolete placement: %v", ErrClusterFinalizationUnavailable, err)
+	}
+	return obsoleteBy(c, sandbox, placements)
+}
+
+// obsoleteBy is obsoleteLocalPlacement's verdict on one read's answer.
+func obsoleteBy(c cluster.Client, sandbox *models.Sandbox, placements map[string]cluster.Placement) (cluster.Placement, bool, error) {
 	placement, ok := placements[sandbox.ID]
 	if !ok {
 		return cluster.Placement{}, false, nil
@@ -5435,6 +5527,15 @@ func (s *Service) beginSelfOwnedClusterPlacementDeleteStrict(ctx context.Context
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	placements, err := c.AuthoritativePlacementsByIDs(lookupCtx, []string{sandbox.ID})
+	if err == nil {
+		if _, ok := placements[sandbox.ID]; !ok {
+			// "No placement" skips the fence, the one step here that raft
+			// checks when it applies. A leader read can say it from before
+			// the create's placement (reapStaleCandidates has why), so it
+			// stands only once a strict read agrees.
+			placements, err = cluster.StrictPlacementsByIDs(lookupCtx, c, []string{sandbox.ID})
+		}
+	}
 	cancel()
 	if err != nil {
 		return fmt.Errorf("%w: resolve authoritative placement before delete fence: %v", ErrClusterFinalizationUnavailable, err)
@@ -7765,6 +7866,7 @@ func (s *Service) Health(ctx context.Context) (models.HealthStatus, error) {
 		ClusterLink:      clusterLink,
 		KeyRing:          keyRing,
 		DataRingWrapping: s.DataRingWrapping(),
+		GatewaySigner:    s.GatewaySignerPhase(),
 		Version:          version.Version,
 	}, nil
 }
@@ -9535,6 +9637,9 @@ func (s *Service) ReconcileClusterIngress(ctx context.Context) error {
 	// view could belong to a feed that stopped answering mid-failover while
 	// the view came from an older cache. Either would claim a route that
 	// was never installed (node_installed_version, the lag).
+	// Read before the view: a reset counted by now is one the view below
+	// is already of (noteIngressViewResets).
+	viewResets := placementViewResetsOf(c)
 	placements, seen := c.PlacementViewForShards(shardFilter)
 	// In remote mode the owners' hosts come from this node's own gossip, never
 	// the cell (ingress_remote.go), and the hash sees them, so a worker
@@ -9554,6 +9659,7 @@ func (s *Service) ReconcileClusterIngress(ctx context.Context) error {
 	viewHash, routeCounts, maxVersion := hashPlacementView(self, placements)
 	audit := s.shouldRunClusterIngressFullGC()
 	if viewHash == s.ingressLastHash.Load() && viewHash != 0 && !audit {
+		s.noteIngressViewResets(viewResets)
 		recordIngressReconcile(reconcileSkipped, time.Since(start), routeCounts, max(maxVersion, seen))
 		SetIngressRouteLag(c.PlacementVersion())
 		return nil
@@ -9584,6 +9690,7 @@ func (s *Service) ReconcileClusterIngress(ctx context.Context) error {
 	// minute.
 	if firstErr == nil {
 		s.ingressLastHash.Store(viewHash)
+		s.noteIngressViewResets(viewResets)
 		recordIngressReconcile(reconcileApplied, time.Since(start), routeCounts, max(maxVersion, seen))
 	} else {
 		s.ingressLastHash.Store(0)

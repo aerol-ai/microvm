@@ -18,6 +18,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/identity"
 	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/models"
+	"github.com/aerol-ai/microvm/pkg/subcawire"
 	"github.com/google/btree"
 	"github.com/hashicorp/raft"
 )
@@ -66,9 +67,12 @@ const (
 	// 52 is opAdmitNodeByCert (fsm_join.go); 53 is opSetKubeWarmDepths
 	// (fsm_kube_warm.go); 54 is opMoveHandoff (fsm_move_handoff.go); 55 is
 	// opPutServerSigning (fsm_server_signing.go); 56 is opRecordMoveAudit
-	// (fsm_move_audit.go); 57/58 are the brake ops (brake.go); 62 is
-	// opSetOperatorVersion (operator_skew.go); 64 is opSetCreateControl
-	// (fsm_create_control.go).
+	// (fsm_move_audit.go); 57/58 are the brake ops (brake.go); 59 is
+	// opPutGatewayKeys (fsm_gateway_keys.go); 60/61 are the sign-in ops
+	// (fsm_signin.go); 62 is opSetOperatorVersion (operator_skew.go); 63 is
+	// opSubCARenewal (fsm_subca_renewal.go); 64 is opSetCreateControl
+	// (fsm_create_control.go); 65 is opSetCellGeneration
+	// (fsm_cell_generation.go).
 	opRegisterSnapshotNode opCode = 29 // record which node holds a snapshot's image (name → node, cluster-wide)
 	opForgetSnapshotNode   opCode = 30 // drop a snapshot's name → node entry (on delete / node death)
 )
@@ -273,6 +277,12 @@ type command struct {
 	KubeWarm []KubeWarmDepth `json:"kube_warm,omitempty"`
 	// ServerSigning carries opPutServerSigning (fsm_server_signing.go).
 	ServerSigning *ServerSigningWrite `json:"server_signing,omitempty"`
+	// GatewayKeys carries opPutGatewayKeys (fsm_gateway_keys.go).
+	GatewayKeys *GatewayKeys `json:"gateway_keys,omitempty"`
+	// SignInProposal carries opSignInProposal, SignInApprove
+	// opApproveSignIn (fsm_signin.go).
+	SignInProposal *SignInProposalWrite `json:"signin_proposal,omitempty"`
+	SignInApprove  *SignInApproveWrite  `json:"signin_approve,omitempty"`
 	// RunStates carries opSetRunStates' batch (fsm_run_state.go).
 	RunStates []RunStateReport `json:"run_states,omitempty"`
 	// IdentityKeys carries opPutIdentityKeys; IdentityRole carries
@@ -326,6 +336,10 @@ type command struct {
 	CreateControl *CreateControlChange `json:"create_control,omitempty"`
 	// OperatorVersion carries opSetOperatorVersion (operator_skew.go).
 	OperatorVersion *OperatorVersionRecord `json:"operator_version,omitempty"`
+	// SubCARenewal carries opSubCARenewal (fsm_subca_renewal.go).
+	SubCARenewal *SubCARenewalStep `json:"sub_ca_renewal,omitempty"`
+	// CellGeneration carries opSetCellGeneration (fsm_cell_generation.go).
+	CellGeneration *CellGenerationChange `json:"cell_generation,omitempty"`
 }
 
 type reservationCommand struct {
@@ -731,6 +745,12 @@ type placementFSM struct {
 	// serverSigning is the servers' signing seed, sealed
 	// (fsm_server_signing.go, snapshotted). nil until the first write.
 	serverSigning *ServerSigning
+	// gatewayKeys is a remote cell's gateways' signed key entries
+	// (fsm_gateway_keys.go, snapshotted). nil until the first write.
+	gatewayKeys *GatewayKeys
+	// signIn is a split cell's current identity file and its waiting
+	// proposals (fsm_signin.go, snapshotted). nil until the first write.
+	signIn *signInState
 	// identity is the cloud-identity signing keys and role allow lists
 	// (fsm_identity.go, snapshotted). nil until the first write.
 	identity *identityState
@@ -775,6 +795,12 @@ type placementFSM struct {
 	// operatorVersion is the release the customer's operator last
 	// reported (operator_skew.go, snapshotted); nil when none did.
 	operatorVersion *OperatorVersionRecord
+	// subCARenewal is the orchestrator sub-CA's renewal, the open one or the
+	// last (fsm_subca_renewal.go, snapshotted); nil when there never was one.
+	subCARenewal *subcawire.Renewal
+	// cellGen is the cell generation id and its recent history
+	// (fsm_cell_generation.go, snapshotted).
+	cellGen CellGenerationState
 
 	// subMu guards subscribers. Separate from mu so a slow subscriber accept
 	// can't block FSM reads — Apply takes mu briefly to write, releases it,
@@ -2246,8 +2272,34 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 			return err
 		}
 		return result
+	case opSubCARenewal:
+		result, err := f.applySubCARenewalLocked(cmd)
+		if err != nil {
+			return err
+		}
+		return result
+	case opSetCellGeneration:
+		return f.applySetCellGenerationLocked(cmd, log.Index)
 	case opPutServerSigning:
 		result, err := f.applyPutServerSigningLocked(cmd)
+		if err != nil {
+			return err
+		}
+		return result
+	case opPutGatewayKeys:
+		result, err := f.applyPutGatewayKeysLocked(cmd)
+		if err != nil {
+			return err
+		}
+		return result
+	case opSignInProposal:
+		result, err := f.applySignInProposalLocked(cmd)
+		if err != nil {
+			return err
+		}
+		return result
+	case opApproveSignIn:
+		result, err := f.applyApproveSignInLocked(cmd)
 		if err != nil {
 			return err
 		}
@@ -4414,6 +4466,16 @@ type fsmSnapshotPayload struct {
 	// ignores it, which is safe because none is written until the active
 	// cluster version reaches serverSigningFSMOpsVersion.
 	ServerSigning *ServerSigning
+	// GatewayKeys is a remote cell's gateways' signed key entries.
+	// Optional; an older snapshot decodes it as nil, "none yet", and an
+	// older build ignores it, which is safe because none is written until
+	// every Raft server applies opPutGatewayKeys (gatewayKeysFSMOpsVersion).
+	GatewayKeys *GatewayKeys
+	// SignIn is a split cell's current identity file and waiting
+	// proposals. Optional; an older snapshot decodes it as nil, "none yet",
+	// and an older build ignores it, which is safe because none is written
+	// until every Raft server applies the ops (signInFSMOpsVersion).
+	SignIn *SignInState
 	// IdentityKeys and IdentityRoles are the cloud-identity signing keys
 	// (sealed) and role allow lists. Optional; an older snapshot decodes
 	// them as nil, which reads as "no keys, no roles".
@@ -4461,6 +4523,16 @@ type fsmSnapshotPayload struct {
 	// as nil, none reported. Nothing writes it until every server applies
 	// opSetOperatorVersion (operatorSkewFSMOpsVersion).
 	OperatorVersion *OperatorVersionRecord
+	// SubCARenewal is the orchestrator sub-CA's renewal
+	// (fsm_subca_renewal.go). Optional: an older snapshot decodes it as nil,
+	// none. Nothing writes it until every server applies opSubCARenewal
+	// (subCARenewalFSMOpsVersion).
+	SubCARenewal *subcawire.Renewal
+	// CellGeneration is the cell generation id and its history
+	// (fsm_cell_generation.go). Optional: an older snapshot decodes it as
+	// nil, a cell with no id yet. Nothing writes it until every server
+	// applies the op (cellGenerationFSMOpsVersion).
+	CellGeneration *CellGenerationState
 }
 
 type placementSnapshotRow struct {
@@ -4529,6 +4601,7 @@ func (f *placementFSM) Snapshot() (raft.FSMSnapshot, error) {
 	identityKeys, identityRoles := f.identitySnapshotLocked()
 	activeVersion, rollout := f.rolloutSnapshotLocked()
 	brake := f.brakeSnapshotLocked()
+	cellGen := f.cellGenerationSnapshotLocked()
 	return &fsmSnapshot{
 		version:            version,
 		rows:               rows,
@@ -4549,6 +4622,8 @@ func (f *placementFSM) Snapshot() (raft.FSMSnapshot, error) {
 		kubeWarm:           f.kubeWarmSnapshotLocked(),
 		moveHandoffs:       f.moveHandoffsSnapshotLocked(),
 		serverSigning:      f.serverSigningSnapshotLocked(),
+		gatewayKeys:        f.gatewayKeysSnapshotLocked(),
+		signIn:             f.signInSnapshotLocked(),
 		identityKeys:       identityKeys,
 		identityRoles:      identityRoles,
 		deniedNodes:        f.deniedNodesSnapshotLocked(),
@@ -4560,6 +4635,8 @@ func (f *placementFSM) Snapshot() (raft.FSMSnapshot, error) {
 		brake:              brake,
 		createControl:      f.createControl.clone(),
 		operatorVersion:    cloneOperatorVersion(f.operatorVersion),
+		subCARenewal:       cloneSubCARenewal(f.subCARenewal),
+		cellGen:            cellGen,
 		recoveryStore:      f.recoveryStore,
 		recoveryRefs:       recoveryRefs,
 		guard:              beginRecoverySnapshot(f.recoveryStore),
@@ -4684,6 +4761,8 @@ func (f *placementFSM) restoreSnapshot(raw []byte) error {
 	f.restoreBrakeLocked(payload.Brake)
 	f.restoreCreateControlLocked(payload.CreateControl)
 	f.restoreOperatorVersionLocked(payload.OperatorVersion)
+	f.restoreSubCARenewalLocked(payload.SubCARenewal)
+	f.restoreCellGenerationLocked(payload.CellGeneration)
 	f.auditACLs = make(map[string]AuditACL, len(payload.AuditACLs))
 	f.auditACLLatest = make(map[string]string)
 	f.auditACLBySandbox = make(map[string]map[string]struct{})
@@ -4772,6 +4851,8 @@ func (f *placementFSM) restoreSnapshot(raw []byte) error {
 	// After the rows: a handoff of a placement the snapshot lacks is dropped.
 	f.restoreMoveHandoffsLocked(payload.MoveHandoffs)
 	f.restoreServerSigningLocked(payload.ServerSigning)
+	f.restoreGatewayKeysLocked(payload.GatewayKeys)
+	f.restoreSignInLocked(payload.SignIn)
 	// Pre-drain snapshots have a nil DrainedNodes — initialize empty so the
 	// add path can write without a nil-map panic. Active drains carried in
 	// the envelope are copied across verbatim; raft will apply any
@@ -4846,6 +4927,8 @@ type fsmSnapshot struct {
 	kubeWarm           []KubeWarmDepth
 	moveHandoffs       map[string]string
 	serverSigning      *ServerSigning
+	gatewayKeys        *GatewayKeys
+	signIn             *SignInState
 	identityKeys       *cloudidentity.KeySet
 	identityRoles      []IdentityRoleRecord
 	teamQuotas         []TeamQuotaRecord
@@ -4858,6 +4941,8 @@ type fsmSnapshot struct {
 	brake              BrakeRecord
 	createControl      CreateControl
 	operatorVersion    *OperatorVersionRecord
+	subCARenewal       *subcawire.Renewal
+	cellGen            *CellGenerationState
 	recoveryStore      placementRecoveryStore
 	recoveryRefs       []string
 	// guard is the store's Put tracking this snapshot began; Release ends
@@ -4901,6 +4986,8 @@ func (s *fsmSnapshot) Persist(sink raft.SnapshotSink) (err error) {
 		KubeWarm:           s.kubeWarm,
 		MoveHandoffs:       s.moveHandoffs,
 		ServerSigning:      s.serverSigning,
+		GatewayKeys:        s.gatewayKeys,
+		SignIn:             s.signIn,
 		IdentityKeys:       s.identityKeys,
 		IdentityRoles:      s.identityRoles,
 		TeamQuotas:         s.teamQuotas,
@@ -4913,6 +5000,8 @@ func (s *fsmSnapshot) Persist(sink raft.SnapshotSink) (err error) {
 		Brake:              s.brakePayload(),
 		CreateControl:      s.createControlPayload(),
 		OperatorVersion:    s.operatorVersion,
+		SubCARenewal:       s.subCARenewal,
+		CellGeneration:     s.cellGen,
 	}); err != nil {
 		_ = sink.Cancel()
 		return fmt.Errorf("fsmSnapshot: encode: %w", err)

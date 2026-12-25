@@ -392,12 +392,12 @@ func TestAgentControlPlaneMembersAndPlacementCacheHelpers(t *testing.T) {
 		t.Fatalf("controlPlaneMembers=%+v", members)
 	}
 
-	a.observePlacementVersion(5)
-	a.observePlacementVersion(3)
+	a.observePlacementVersion(5, 0)
+	a.observePlacementVersion(3, 0)
 	if got := a.PlacementVersion(); got != 5 {
 		t.Fatalf("PlacementVersion=%d", got)
 	}
-	a.observePlacementVersions([]Placement{{Version: 7}, {Version: 6}})
+	a.observePlacementVersions([]Placement{{Version: 7}, {Version: 6}}, 0)
 	if got := a.PlacementVersion(); got != 7 {
 		t.Fatalf("PlacementVersion after list=%d", got)
 	}

@@ -44,9 +44,8 @@ const (
 	opSetCreateControl opCode = 64 // an admin's pause, resume or cut-off grant, compare-and-set
 
 	// createControlFSMOpsVersion is the build that applies
-	// opSetCreateControl. A placeholder: the next free number on main when
-	// the change was written; it moves at rebase to the next free one.
-	createControlFSMOpsVersion = 34
+	// opSetCreateControl.
+	createControlFSMOpsVersion = 39
 
 	// ActionLogCreateControlSet is the action-log name of a change.
 	ActionLogCreateControlSet = "cluster.create-control.set"

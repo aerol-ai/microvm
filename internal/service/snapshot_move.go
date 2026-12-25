@@ -631,16 +631,29 @@ func (s *Service) DropMove(ctx context.Context, id, lifetime string) error {
 	if err != nil || !here {
 		return err
 	}
+	movedHere := func(got map[string]cluster.Placement) bool {
+		p, ok := got[id]
+		return ok && !p.IsDeleting() && strings.TrimSpace(p.OwnerNodeID) == c.SelfNodeID() && sameIncarnation(local, p.IncarnationID)
+	}
 	got, err := c.AuthoritativePlacementsByIDs(ctx, []string{id})
 	if err != nil {
 		return fmt.Errorf("drop %s: read its placement: %w", id, err)
 	}
-	if p, ok := got[id]; ok && !p.IsDeleting() && strings.TrimSpace(p.OwnerNodeID) == c.SelfNodeID() && sameIncarnation(local, p.IncarnationID) {
+	if movedHere(got) {
 		return fmt.Errorf("drop %s: it moved here", id)
 	}
 	if lifetime = strings.TrimSpace(lifetime); lifetime != "" && !sameIncarnation(lifetime, local) {
 		// The import that drop names is not here any more.
 		return nil
+	}
+	// The drop destroys the import, so "it did not move here" is confirmed
+	// with a strict read: a leader replaced while paused still answers
+	// from before the swap.
+	if got, err = cluster.StrictPlacementsByIDs(ctx, c, []string{id}); err != nil {
+		return fmt.Errorf("drop %s: confirm its placement: %w", id, err)
+	}
+	if movedHere(got) {
+		return fmt.Errorf("drop %s: it moved here", id)
 	}
 	return s.dropImportLocked(ctx, id, local)
 }
@@ -1079,6 +1092,20 @@ func (s *Service) checkMovedIn(ctx context.Context, ck moveInCheck) {
 	s.moveInChecks.done(ck.id, ck.gen)
 }
 
+// confirmOtherLifetimeHere returns nil when a strict read still says id is
+// this node's under a lifetime other than the import's; an error (the check
+// looks again) when it cannot read or says anything else.
+func (s *Service) confirmOtherLifetimeHere(ctx context.Context, c cluster.Client, id, lifetime string) error {
+	got, err := cluster.StrictPlacementsByIDs(ctx, c, []string{id})
+	if err != nil {
+		return fmt.Errorf("confirm its placement: %w", err)
+	}
+	if p, ok := got[id]; !ok || strings.TrimSpace(p.OwnerNodeID) != c.SelfNodeID() || sameIncarnation(lifetime, p.IncarnationID) {
+		return errors.New("a strict read does not confirm another lifetime here")
+	}
+	return nil
+}
+
 // errMoveInWaiting: the placement still names the source, within the
 // move's time.
 var errMoveInWaiting = errors.New("the placement still names the move's source")
@@ -1112,6 +1139,11 @@ func (s *Service) checkMovedInOnce(ctx context.Context, ck *moveInCheck) error {
 	switch {
 	case ok && strings.TrimSpace(p.OwnerNodeID) == c.SelfNodeID() && !sameIncarnation(st.lifetime, p.IncarnationID):
 		// Another lifetime with this id: never start this import as it.
+		// The drop destroys the import, so a strict read confirms the
+		// answer first (a stale leader can show an older lifetime).
+		if err := s.confirmOtherLifetimeHere(ctx, c, id, st.lifetime); err != nil {
+			return err
+		}
 		err = s.dropImport(ctx, id, st.lifetime)
 	case ok && strings.TrimSpace(p.OwnerNodeID) == c.SelfNodeID():
 		if err := s.StartMoved(ctx, id, st.lifetime, nil); err != nil {

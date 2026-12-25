@@ -42,8 +42,10 @@ source "$HERE/helm-fetch.sh"
 # for until it forwards, on a local port nothing else answers on.
 # shellcheck source=port-forward.sh
 source "$HERE/port-forward.sh"
-# caddy_admin's local port.
-caddy_admin_lport=12019
+# Caddy's admin API in a gateway pod: its socket (charts/aerolvm
+# aerolvm.caddyAdminSocket), and the one step_slo_breach moves it to.
+caddy_admin_sock=/run/aerolvm-caddy/admin.sock
+caddy_admin_moved=/run/aerolvm-caddy/moved.sock
 # kube-prometheus-stack, pinned (2026-10-31).
 kps_version="${DRILL_KPS_VERSION:-92.17.0}"
 prom_port="${DRILL_PROM_PORT:-19090}"
@@ -125,7 +127,7 @@ cleanup() {
     storm_stop "$s" >/dev/null 2>&1 || true
   done
   if [[ -n "$caddy_moved_on" ]]; then
-    caddy_admin "$caddy_moved_on" 2020 /config/admin/listen '"localhost:2019"' >/dev/null 2>&1 || true
+    caddy_admin "$caddy_moved_on" "$caddy_admin_moved" /config/admin/listen "\"unix/$caddy_admin_sock|0220\"" >/dev/null 2>&1 || true
   fi
   release_workers >/dev/null 2>&1 || true
   [[ -z "$watcher" ]] || kill -KILL "$watcher" 2>/dev/null || true
@@ -641,27 +643,22 @@ release_workers() {
     say "maxWorkers could not be put back to $max; $sd/workers-held keeps it"
   fi
 }
-# caddy_admin <gateway pod> <admin port> <path> [json body]: one call to
-# Caddy's admin API inside the pod, over a port-forward; prints the HTTP
-# code. A fixed 3 s was too short once on a new gateway pod: the call got no
-# answer (000) and Caddy was never moved. pf_start waits until the forward
-# listens, and refuses a port another forward holds (a call through it
-# would move another gateway's Caddy); then the answer is 000.
+# caddy_admin <gateway pod> <admin socket> <path> [json body]: one POST to
+# Caddy's admin API inside the pod, through its socket, from the agent
+# container (uid 65532 on a gateway, the socket's owner); prints the HTTP
+# code, 000 without an answer. The agent image has no curl: the client is
+# perl-base's IO::Socket::UNIX. A fixed 3 s was too short once on a new
+# gateway pod (the call got no answer and Caddy was never moved), so it
+# first waits up to 20 s for the socket.
 caddy_admin() {
-  local pod="$1" from="$2" path="$3" body="${4:-}" fwd
-  if ! pf_start fwd "$caddy_admin_lport" --context "$ctx" -n "$ns" port-forward "pod/$pod" "$caddy_admin_lport:$from"; then
-    echo 000
-    return 0
-  fi
-  # And Caddy's admin API itself answers (the pod may be new).
-  local _
+  local pod="$1" sock="$2" path="$3" body="${4:-}" code _
+  local pl='my ($sock, $path, $body) = @ARGV; alarm 10; my $s = IO::Socket::UNIX->new(Peer => $sock) or do { print "000\n"; exit 0 }; print $s "POST $path HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " . length($body) . "\r\n\r\n$body"; my $l = <$s>; print defined $l && $l =~ m{^HTTP/1\.\d (\d{3})} ? "$1\n" : "000\n";'
   for _ in $(seq 1 20); do
-    curl -s -m 2 -o /dev/null -H "Host: localhost:$from" "http://127.0.0.1:$caddy_admin_lport/config/admin" && break
+    kc -n "$ns" exec "$pod" -c agent -- test -S "$sock" 2>/dev/null && break
     sleep 1
   done
-  curl -sS --max-time 10 -o /dev/null -w '%{http_code}' -X POST -H "Host: localhost:$from" -H 'Content-Type: application/json' \
-    ${body:+-d "$body"} "http://127.0.0.1:$caddy_admin_lport$path" 2>/dev/null || true
-  pf_stop "$fwd"
+  code="$(kc -n "$ns" exec "$pod" -c agent -- perl -MIO::Socket::UNIX -e "$pl" "$sock" "$path" "$body" 2>/dev/null)" || code=""
+  echo "${code:-000}"
 }
 step_slo_breach() {
   keep_forward monitoring svc/kube-prometheus-stack-prometheus "$prom_port" 9090 /-/healthy
@@ -679,14 +676,14 @@ step_slo_breach() {
   # A. Backlog, errors and route lag together.
   gw="$(kc -n "$ns" get pods -l app.kubernetes.io/component=gateway -o jsonpath='{.items[0].metadata.name}')"
   echo "$gw" > "$out/gateway"
-  say "slo A: 130 creates on a crawling registry, 6 on a 429 image, Caddy's admin moved off :2019 on $gw, public sandboxes churning"
+  say "slo A: 130 creates on a crawling registry, 6 on a 429 image, Caddy's admin API moved to another socket on $gw, public sandboxes churning"
   # The registry answers at once, then sends 2 kB/s: a 4 MB layer outlasts
   # the create's 600 s, so the creates stay in flight. (A registry that
   # answers nothing fails each pull after containerd's 30 s.)
   proxy "mode?name=slow&delay=1&bps=2000&repo=drill/hang"
   proxy "mode?name=ratelimit&repo=drill/hot"
   caddy_moved_on="$gw"
-  echo "move admin: $(caddy_admin "$gw" 2019 /config/admin/listen '"localhost:2020"')" > "$out/caddy-admin.txt"
+  echo "move admin: $(caddy_admin "$gw" "$caddy_admin_sock" /config/admin/listen "\"unix/$caddy_admin_moved|0220\"")" > "$out/caddy-admin.txt"
   storm_start "hang-$run" --images "$drill_reg/drill/hang:$run" --runtime gvisor --cpu 0.05 --memory-mb 64 \
     --concurrency 130 --pause 1 --delete --client-timeout 700 --duration $(( minutes * 60 ))
   storm_start "err-$run" --images "$drill_reg/drill/hot:$run" --runtime gvisor --concurrency 6 --pause 1 --delete --duration $(( minutes * 60 ))

@@ -68,7 +68,9 @@ hostname() { [[ "${1:-}" == -I ]] && echo '10.0.0.7'; }
 systemctl() {
 	echo "systemctl $*" >>"$LOG"
 	case "$*" in
-	"is-active --quiet sandboxd") [[ "${SANDBOXD_ACTIVE:-true}" == true ]] ;;
+	# Their answer is the stub's: the return after the case would hide it.
+	"is-active --quiet sandboxd") [[ "${SANDBOXD_ACTIVE:-true}" == true ]]; return ;;
+	"is-active --quiet caddy") [[ "${CADDY_ACTIVE:-false}" == true ]]; return ;;
 	"is-active --quiet "*) return 0 ;;
 	esac
 	return 0
@@ -79,7 +81,12 @@ id() { echo 990; }
 getent() { return 0; }
 resolvectl() { echo "Current Scopes: DNS"; }
 sleep() { :; }
-curl() { echo "curl $*" >>"$LOG"; command curl "$@"; }
+curl() {
+	echo "curl $*" >>"$LOG"
+	# Caddy's admin API: never a real Caddy on the machine running the test.
+	case "$*" in *localhost:2019*) return "${ADMIN_CURL_RC:-7}" ;; esac
+	command curl "$@"
+}
 install() { echo "install $*" >>"$LOG"; command install "$@"; }
 `
 	// After every function definition, before the main flow: the steps
@@ -89,6 +96,7 @@ install_mount_tools() { echo "install_mount_tools" >>"$LOG"; }
 install_caddy_package() { echo "install_caddy_package" >>"$LOG"; }
 drop_caddy_apt_source() { :; }
 verify_custom_caddy_binary() { echo "verify_custom_caddy_binary $2" >>"$LOG"; }
+prepare_caddy_admin_socket_dir() { echo "prepare_caddy_admin_socket_dir" >>"$LOG"; }
 `
 	mainFlow := "\nif [[ \"$CONFIG_ONLY\" == \"true\" ]]; then\n\tif [[ $FAKE_EUID -ne 0 ]]; then\n"
 	if strings.Count(src, mainFlow) != 1 {

@@ -446,6 +446,44 @@ server while any server is in maintenance.
 - When the work is done, remove the annotation:
   `kubectl annotate aerolnode <server> aerolvm.io/maintenance-`.
 
+## AerolVMCRDsBehind
+
+*Cluster mode.*
+
+**What it means.** One of AerolVM's two CRDs on the cluster comes from an
+older release than the operator, or names no release. The Kubernetes API
+server drops the fields a CRD lacks, so the status fields this operator
+writes and the CRD does not know are lost. Each CRD names its release in
+the annotation `aerolvm.io/release`. Releases from the one with this alert
+on write it. A CRD without it counts as the oldest.
+
+With `cluster.operator.upgradeCRDs: true` (the default), the chart's
+pre-upgrade hook updates the CRDs before the new operator starts. So this
+fires when someone else applies the CRDs (`upgradeCRDs: false`, Argo CD)
+and missed them for this release.
+
+**Check.**
+
+- Which release each CRD names:
+  `kubectl get crd aerolclusters.aerolvm.io aerolnodes.aerolvm.io -o custom-columns=NAME:.metadata.name,RELEASE:.metadata.annotations.aerolvm\.io/release`
+- Which release the operator runs: the image tag of the operator pods.
+
+**Fix.**
+
+- Apply this release's CRDs, as in
+  [If someone else manages your CRDs](https://microvm.aerol.ai/kubernetes/operations/#upgrade):
+  `helm show crds oci://ghcr.io/aerol-ai/charts/aerolvm --version <version> | kubectl apply --server-side --force-conflicts -f -`.
+  The operator reads them again within 10 minutes.
+
+**The other way round.** The CRDs are cluster-wide, so another AerolVM
+install in the same cluster may have newer ones. The chart's hook keeps a
+CRD from a newer release: it writes a `CRDKept` Warning event about the
+CRD and lets the upgrade go on. That is safe: an older operator never
+writes the newer fields. The events are in the `default` namespace (the
+only one Kubernetes takes an event about a CRD in), and last about an hour:
+`kubectl get events -n default --field-selector reason=CRDKept`, or
+`kubectl describe crd aerolnodes.aerolvm.io`.
+
 ## AerolVMHeadroomLow
 
 **What it means.** In one zone (or the whole install, when pods carry no
@@ -1255,6 +1293,98 @@ gateway only, follow
 on workers only, their gateways are the place to look: a worker reaches
 the cell through them.
 
+## AerolVMSubCAExpiresSoon
+
+*BYOC with an external CA (`cluster.orchestrator.remote` or
+`cluster.orchestrator.controlOnly`, with `cluster.externalCA`).*
+
+**What it means.** The customer's root signed a CA for the orchestrator
+(the sub-CA). The orchestrator's CA issuer signs every server certificate
+with it. It has 30 days or less left. When it runs out, every node refuses
+the servers' certificates, and the gateways and workers lose the cell.
+
+The renewal keeps the same key, so the role pins and the cluster ID do not
+change. It goes like this:
+
+1. 60 days before the end, the control-only cell's operator asks the cell
+   to renew. It sends a request (a CSR) on the sub-CA's key, with the same
+   name and limits.
+2. The customer's operator (on the remote cell) reads it. First it checks
+   that the sub-CA being renewed is one your root signed: it must chain to
+   the root in the `ca.crt` of your own nodes' certificate Secrets, never
+   to anything the cell sends. Then it checks that the key is on
+   `rolePins.orchestrator`. With
+   `cluster.orchestrator.remote.subCAIssuerRef` set, it makes one
+   CertificateRequest for that issuer. Your approver, such as
+   approver-policy, or a person must approve it. Otherwise a person
+   signs: the request waits in the Secret `<cluster>-sub-ca-renewal`.
+3. It checks the new certificate against the old one before it hands it
+   in: the same key and name, still a CA that may sign, signed by your
+   root, valid now, the same name limits, a path length no looser, no key
+   usage or extended key usage the old one lacks, and a later end date.
+4. The cell's operator checks it again and puts it in its CA Issuer's
+   Secret, in place of the first certificate of `tls.crt`. The key and
+   the rest of the chain stay.
+
+The alert fires on whichever side the operator sees the date. On the
+cell, it reads the copy each server sends (in its certificate Secret) and
+the Issuer's Secret, and shows the earlier date, so the alert fires even
+when the operator cannot renew (a ClusterIssuer, for one). On the
+customer's side, it shows once a renewal is open and its current
+certificate chains to your root.
+
+**Check.** The AerolCluster's events say where it stands:
+`kubectl -n <namespace> get events --field-selector involvedObject.name=<cluster>`.
+The alert's `aerolcluster_namespace` and `aerolcluster` name the cluster.
+
+| Event | Where | What it means |
+|---|---|---|
+| `SubCARenewalRequested`, then `SubCARenewalWaits` | cell | The cell asked; the customer's side has not handed in a certificate yet. Look at the customer's side. |
+| `SubCARenewalWaits` naming a CertificateRequest | customer | Your approver has not approved it yet. |
+| `SubCARenewalWaits` naming `ca.crt` | customer | No node certificate Secret of this cluster holds `ca.crt` yet, so the operator cannot check the cell's certificate against your root. It signs nothing until one does. |
+| `SubCARenewalNeedsSigning` | customer | A person must sign. The event says why: no `subCAIssuerRef`, the request was denied or failed, or the issuer's certificate is wider than the old one. |
+| `SubCARenewalRefused` | either | A check failed. The event names it. Nothing was handed in or installed. On the customer's side, "does not chain to your root" means the cell sent, as the certificate to renew, one your root did not sign: find out why before anyone signs by hand. |
+| `SubCARenewalByHand` | cell | The operator cannot renew this cell's CA: the node issuer is a ClusterIssuer (its Secret is in cert-manager's namespace), or not a CA issuer. |
+| `SubCARenewalSigned`, then `SubCARenewed` | customer, then cell | Done. The alert clears within the hour. |
+| `SubCARenewalOvertaken` | cell | A newer certificate was already in the CA Secret (someone renewed it by hand), so the operator closed the renewal without installing it. Nothing to do. |
+
+**Fix.**
+
+- **An approval.** Approve the CertificateRequest the event names, or let
+  your approver-policy approve it:
+  `cmctl approve -n <namespace> <name>`.
+- **A person signs.** The Secret `<cluster>-sub-ca-renewal` holds the
+  request (`csr.pem`) and the certificate it replaces (`current.pem`).
+  Have your root sign `csr.pem` as a CA certificate for at most a year,
+  with the same name, name limits, path length, key usages and extended
+  key usages as `current.pem`. Check first that `current.pem` is one your
+  root signed: the operator does, and a `SubCARenewalRefused` event says
+  so if not. Put the
+  signed PEM certificate in the same Secret, under the key `signed.pem`.
+  The operator checks it and hands it in at its next pass. If a check
+  fails, a `SubCARenewalRefused` event says which; put a fixed one there.
+- **A path length.** cert-manager's CA issuer cannot set a path length on
+  a CA it signs. A sub-CA with path length 0 renewed through it comes back
+  with none, which is wider, so the operator does not use it and a person
+  signs instead. If you choose to use a sub-CA with no path length, it
+  can sign a CA below it, and two limits still hold. The role pins: a
+  node checks every CA in a peer's chain against the lists, so a CA below
+  the orchestrator's sub-CA can sign servers only, never a gateway or a
+  worker. And the name limits, which bind every CA below. A root with a
+  path length of 1 or less stops any CA below the sub-CA.
+- **On the cell, `SubCARenewalByHand`.** Renew the sub-CA by hand: put the
+  new certificate in the CA Secret's `tls.crt`, on the same key. To have
+  the operator do it next year, use a namespaced cert-manager CA Issuer in
+  the cell's namespace.
+
+A sandbox does not notice. A server sends its certificate with the copy
+of the sub-CA that signed it, and the nodes check that copy too. So once
+the new certificate is in the Issuer's Secret, the operator asks
+cert-manager to sign each server's certificate again, on the same key (a
+`SubCANodeCertsReissued` event names them). Before the old copy runs out,
+check that each server's certificate Secret holds the new one; to move one
+by hand: `cmctl renew -n <namespace> <server>-cert`.
+
 ## SandboxdEdgeCertExpiring
 
 The per-instance version of
@@ -1310,6 +1440,21 @@ It never fires in privilege mode `single`, which has no root helper.
 pod from it: `kubectl get pods -A -o wide | grep <address without the port>`.
 Then follow the runbook above.
 
+## SandboxdAuditEgressRecordsLost
+
+**What it means.** A worker in privilege mode `split` could not read a
+WASM sandbox's placement to check its egress audit records. The WASM
+worker has no spill folder in this mode, so it dropped those records. This
+alert is the same rule as in `setup/prometheus/sandboxd-alerts.yml`, so it
+keeps that name and its runbook:
+[Egress records lost in split mode](secrets-and-audit.md#egress-records-lost-in-split-mode-sandboxdauditegressrecordslost).
+It never fires in privilege mode `single`, where those records are spilled
+and kept.
+
+**Check.** The alert's `instance` is the worker pod's address. Find the
+pod from it: `kubectl get pods -A -o wide | grep <address without the port>`.
+Then check that pod's link to the cell, and follow the runbook above.
+
 ## SandboxdDataRingRewrapNeeded
 
 **What it means.** A gateway or worker of a remote cell starts its data
@@ -1348,6 +1493,66 @@ does not hold that ring and keeps working.
 it: `kubectl get pods -A -o wide | grep <address without the port>`.
 `GET /health` on it shows `"key_custody": "revoked"`. Then follow the
 runbook above.
+
+## SandboxdGatewaySignerNotReady
+
+**What it means.** A remote cell's gateway has not signed sandbox tokens
+for 10 minutes: it cannot read or write the `<cluster name>-gateway-signer`
+Secret, or the cell has not said which keys it published. This alert is
+the same rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps
+that name and its runbook:
+[Gateway signer not ready](secrets-and-audit.md#gateway-signer-not-ready).
+
+**Check.** Read `gateway_signer` in the gateway's `/health`, then
+`kubectl auth can-i get secret/<cluster name>-gateway-signer` as the
+gateway signer's service account.
+
+## SandboxdGatewaySignerReset
+
+**What it means.** A gateway found the signer Secret wiped or older than
+the keys the cell published, and wrote new keys; tokens signed before stop
+working. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Gateway signer reset](secrets-and-audit.md#gateway-signer-reset).
+
+**Check.** Read the API server's audit log for writes to the Secret by
+anyone but the gateway signer's service account.
+
+## SandboxdGatewayKeysRefused
+
+**What it means.** A gateway or worker refused signed key entries or a
+revoked-token list the data ring did not sign, two keys under one key id,
+or dropped revocations from a full list. This alert is the same rule as
+in `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Gateway keys refused](secrets-and-audit.md#gateway-keys-refused).
+
+**Check.** Read the node's ring with `sandboxd key status` and compare it
+with the gateways'.
+
+## SandboxdTokenRecordRefused
+
+**What it means.** A gateway or worker of a remote cell refused API token
+records the cell served: no gateway signed them as they stand, or they
+were signed for another cell. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Token record refused](secrets-and-audit.md#token-record-refused).
+
+**Check.** Read the pod's log for "refused an API token record": each line
+names the token id and the reason.
+
+## SandboxdTokenRecordsUnchecked
+
+**What it means.** A gateway or worker of a remote cell has refused API
+token records for five minutes because it could not check them: it has
+read no approval key, or no signed revoked-token list, from the gateways
+since it started. It fails closed, so API tokens get 401 on that pod. This
+is an outage of the gateways' key feed, not a security incident. This
+alert is the same rule as in `setup/prometheus/sandboxd-alerts.yml`, so it
+keeps that name and its runbook:
+[Token records unchecked](secrets-and-audit.md#token-records-unchecked).
+
+**Check.** Check that a gateway pod's signer is ready
+(`SandboxdGatewaySignerNotReady`) and that the pod reaches the gateway pods.
 
 ## SandboxdClusterBrakeHeld
 

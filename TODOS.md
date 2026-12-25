@@ -1406,6 +1406,11 @@ the skip.
   for a next key to be added and then made active, and a cloud whose
   JWKS fetch reaches that node (behind the same load balancer as the
   others). The next key closed the common gap; this one was there before.
+- **Remote cells are not affected** (managed sandbox plane, Phase 4b
+  part 5): there the gateways are the issuer, and a gateway serves the
+  JWKS only from a read of its signer Secret at most 2 minutes old
+  (`gatewaysigner.FreshFor`, `Service.gatewayIdentityJWKS`), link or no
+  link. This item is about self-hosted clusters only.
 - **Fix ideas:** the JWKS route answers 503 once its set is older than the
   lead time minus 330 s (the 30 s re-read plus the 300 s cache), so a
   cloud or proxy tries another node, and token signing keeps its own

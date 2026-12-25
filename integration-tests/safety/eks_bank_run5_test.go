@@ -3,7 +3,10 @@ package safety
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -217,57 +220,196 @@ kr() { case "$*" in *secret*) printf 'YWRtaW4=' ;; *gateway*) echo aerolvm-gatew
 	}
 }
 
-// (2) caddy_get reads the gateway it names and nothing else: its kubectl
-// ends with the read (it held the port in the fifth run, and every later
-// read got its gateway's config), and a local port another process holds
-// is a failed read, never a read through that process.
-func TestCaddyGetReadsOnlyItsOwnGateway(t *testing.T) {
-	dir := t.TempDir()
-	path := fakeKubectl(t, dir)
-	port := freePort(t)
-	script := `set -euo pipefail
-ns=aerolvm-system; ctx=none; sd="$OUT"; caddy_lport="$PORT"
-kc() { kubectl --context "$ctx" "$@"; }
-[[ ! -f "$K8S/port-forward.sh" ]] || source "$K8S/port-forward.sh"
-` + shellFunc(t, "drills-eks.sh", "caddy_get") + `
-for gw in $GWS; do
-  caddy_get "$gw" > "$OUT/caddy-$gw.json" 2>> "$OUT/errors" || echo "$gw" >> "$OUT/unread"
+// caddyGetKubectl stands in for `kubectl … exec <pod> -c agent -- <cmd>`:
+// it logs the call, then runs <cmd> here with the pod's admin socket
+// mapped to $SOCKS/<pod>.sock, so caddy_get's perl client runs for real.
+const caddyGetKubectl = `#!/usr/bin/env bash
+echo "kubectl $*" >>"$OUT/calls"
+pod=""
+prev=""
+while [[ $# -gt 0 ]]; do
+	[[ "$prev" == exec ]] && pod="$1"
+	if [[ "$1" == "--" ]]; then
+		shift
+		break
+	fi
+	prev="$1"
+	shift
 done
+args=()
+for a in "$@"; do
+	[[ "$a" == /run/aerolvm-caddy/admin.sock ]] && a="$SOCKS/$pod.sock"
+	args+=("$a")
+done
+exec "${args[@]}"
 `
-	env := []string{"OUT=" + dir, "PORT=" + strconv.Itoa(port), "K8S=" + filepath.Dir(k8sFile(t, "drills-eks.sh")), path}
-	if out, err := runBash(t, script, append(env, "GWS=aerolvm-gateway-a aerolvm-gateway-b")...); err != nil {
-		t.Fatalf("%v\n%s", err, out)
-	}
-	for _, gw := range []string{"aerolvm-gateway-a", "aerolvm-gateway-b"} {
-		if got := readLog(t, filepath.Join(dir, "caddy-"+gw+".json")); !strings.Contains(got, `"pod": "`+gw+`"`) {
-			t.Errorf("the read of %s got %q", gw, got)
-		}
-	}
-	if live := liveForwards(t, dir); len(live) > 0 {
-		t.Errorf("port-forwards still running after the reads: %v", live)
-	}
-	killForwards(t, dir)
 
-	// The port held by another process: a failed read, with the reason,
-	// and no port-forward started.
-	l, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port))
+// (2) caddy_get reads the gateway it names and nothing else: through that
+// pod's own admin socket, in the pod (kubectl exec), so no local port is
+// shared between reads (the fifth run's port-forward outlived its read, and
+// every later read got its gateway's config). A gateway whose Caddy does
+// not answer, or answers with an error, is a failed read with the reason,
+// never another gateway's config.
+func TestCaddyGetReadsOnlyItsOwnGateway(t *testing.T) {
+	needTools(t, "perl")
+	dir := t.TempDir()
+	// Short: a unix socket path has at most 104 bytes on macOS.
+	socks, err := os.MkdirTemp("", "cg")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
-	busy := t.TempDir()
-	t.Cleanup(func() { killForwards(t, busy) })
-	env[0] = "OUT=" + busy
-	if out, err := runBash(t, script, append(env, "GWS=aerolvm-gateway-c")...); err != nil {
+	t.Cleanup(func() { os.RemoveAll(socks) })
+	serve := func(pod string, code int) {
+		l, err := net.Listen("unix", filepath.Join(socks, pod+".sock"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.Path != "/config/" {
+				http.NotFound(w, r)
+				return
+			}
+			w.WriteHeader(code)
+			fmt.Fprintf(w, `{"pod": %q}`, pod)
+		})}
+		go srv.Serve(l)
+		t.Cleanup(func() { srv.Close() })
+	}
+	serve("aerolvm-gateway-a", http.StatusOK)
+	serve("aerolvm-gateway-b", http.StatusOK)
+	serve("aerolvm-gateway-e", http.StatusInternalServerError)
+	// aerolvm-gateway-c has no socket: its Caddy is not running.
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "kubectl"), []byte(caddyGetKubectl), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := `set -euo pipefail
+ns=aerolvm-system; ctx=none
+` + shellFunc(t, "drills-eks.sh", "caddy_get") + `
+for gw in aerolvm-gateway-a aerolvm-gateway-b aerolvm-gateway-c aerolvm-gateway-e; do
+  caddy_get "$gw" > "$OUT/caddy-$gw.json" 2>> "$OUT/errors" || echo "$gw" >> "$OUT/unread"
+done
+`
+	if out, err := runBash(t, script, "OUT="+dir, "SOCKS="+socks, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH")); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	if readLog(t, filepath.Join(busy, "unread")) != "aerolvm-gateway-c\n" || readLog(t, filepath.Join(busy, "caddy-aerolvm-gateway-c.json")) != "" ||
-		!strings.Contains(readLog(t, filepath.Join(busy, "errors")), "already answers on 127.0.0.1") {
-		t.Errorf("a read through a port in use: unread %q, config %q, errors %q", readLog(t, filepath.Join(busy, "unread")),
-			readLog(t, filepath.Join(busy, "caddy-aerolvm-gateway-c.json")), readLog(t, filepath.Join(busy, "errors")))
+	for _, gw := range []string{"aerolvm-gateway-a", "aerolvm-gateway-b"} {
+		if got := readLog(t, filepath.Join(dir, "caddy-"+gw+".json")); got != `{"pod": "`+gw+`"}` {
+			t.Errorf("the read of %s got %q", gw, got)
+		}
 	}
-	if readLog(t, filepath.Join(busy, "forwards")) != "" {
-		t.Error("a port-forward was started on a port in use")
+	for _, gw := range []string{"aerolvm-gateway-c", "aerolvm-gateway-e"} {
+		if got := readLog(t, filepath.Join(dir, "caddy-"+gw+".json")); got != "" {
+			t.Errorf("the failed read of %s got %q", gw, got)
+		}
+	}
+	if got := readLog(t, filepath.Join(dir, "unread")); got != "aerolvm-gateway-c\naerolvm-gateway-e\n" {
+		t.Errorf("unread %q", got)
+	}
+	errs := readLog(t, filepath.Join(dir, "errors"))
+	for _, want := range []string{"caddy admin /run/aerolvm-caddy/admin.sock: ", "caddy admin: no 200 answer"} {
+		if !strings.Contains(strings.ReplaceAll(errs, socks+"/aerolvm-gateway-c.sock", "/run/aerolvm-caddy/admin.sock"), want) {
+			t.Errorf("errors %q, want %q", errs, want)
+		}
+	}
+	calls := readLog(t, filepath.Join(dir, "calls"))
+	for _, gw := range []string{"aerolvm-gateway-a", "aerolvm-gateway-b", "aerolvm-gateway-c", "aerolvm-gateway-e"} {
+		if !strings.Contains(calls, "kubectl --context none -n aerolvm-system exec "+gw+" -c agent -- perl -MIO::Socket::UNIX -e ") {
+			t.Errorf("no in-pod read of %s; calls:\n%s", gw, calls)
+		}
+	}
+	if strings.Contains(calls, "port-forward") {
+		t.Errorf("a read used a port-forward; calls:\n%s", calls)
+	}
+}
+
+// drills-lib.sh's caddy_admin, run for real against a socket per gateway
+// (kubectl exec stubbed to run the command here): it POSTs the JSON body to
+// the path on the gateway it names and prints Caddy's HTTP code, and prints
+// 000 for no answer at all, never a code it did not get. The slo-breach
+// step records what it prints as the move of Caddy's admin API, so a 200
+// without a Caddy would record a move that never happened.
+func TestCaddyAdminPostsThroughItsGatewaysSocket(t *testing.T) {
+	needTools(t, "perl")
+	dir := t.TempDir()
+	// Short: a unix socket path has at most 104 bytes on macOS.
+	socks, err := os.MkdirTemp("", "ca")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(socks) })
+	const body = `"unix//run/aerolvm-caddy/moved.sock|0220"`
+	listen := func(pod string) net.Listener {
+		l, err := net.Listen("unix", filepath.Join(socks, pod+".sock"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	serve := func(pod string, code int) {
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			got, _ := io.ReadAll(r.Body)
+			if r.Method != http.MethodPost || r.URL.Path != "/config/admin/listen" || r.Header.Get("Content-Type") != "application/json" || string(got) != body {
+				t.Errorf("%s got %s %s (%s) %q", pod, r.Method, r.URL.Path, r.Header.Get("Content-Type"), got)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(code)
+		})}
+		l := listen(pod)
+		go srv.Serve(l)
+		t.Cleanup(func() { srv.Close() })
+	}
+	serve("aerolvm-gateway-a", http.StatusOK)
+	serve("aerolvm-gateway-e", http.StatusInternalServerError)
+	// aerolvm-gateway-c has no socket. aerolvm-gateway-s has the socket a
+	// killed Caddy left: a file, no listener. aerolvm-gateway-h takes the
+	// call and closes it without an answer.
+	stale := listen("aerolvm-gateway-s").(*net.UnixListener)
+	stale.SetUnlinkOnClose(false)
+	stale.Close()
+	hang := listen("aerolvm-gateway-h")
+	t.Cleanup(func() { hang.Close() })
+	go func() {
+		for {
+			c, err := hang.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	bin := t.TempDir()
+	for name, stub := range map[string]string{
+		"kubectl": caddyGetKubectl,
+		// caddy_admin waits up to 20 s for a socket; the test needs none.
+		"sleep": "#!/bin/sh\nexit 0\n",
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gws := []string{"aerolvm-gateway-a", "aerolvm-gateway-e", "aerolvm-gateway-c", "aerolvm-gateway-s", "aerolvm-gateway-h"}
+	script := `set -euo pipefail
+ns=aerolvm-system; ctx=none
+kc() { kubectl --context "$ctx" "$@"; }
+` + shellFunc(t, "drills-lib.sh", "caddy_admin") + `
+for gw in ` + strings.Join(gws, " ") + `; do
+  echo "$gw $(caddy_admin "$gw" /run/aerolvm-caddy/admin.sock /config/admin/listen '` + body + `')" >> "$OUT/codes"
+done
+`
+	if out, err := runBash(t, script, "OUT="+dir, "SOCKS="+socks, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH")); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	want := "aerolvm-gateway-a 200\naerolvm-gateway-e 500\naerolvm-gateway-c 000\naerolvm-gateway-s 000\naerolvm-gateway-h 000\n"
+	if got := readLog(t, filepath.Join(dir, "codes")); got != want {
+		t.Errorf("caddy_admin printed\n%s\nwant\n%s", got, want)
+	}
+	calls := readLog(t, filepath.Join(dir, "calls"))
+	for _, gw := range gws {
+		if !strings.Contains(calls, "kubectl --context none -n aerolvm-system exec "+gw+" -c agent -- perl -MIO::Socket::UNIX -e ") {
+			t.Errorf("no in-pod call on %s; calls:\n%s", gw, calls)
+		}
 	}
 }
 

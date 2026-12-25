@@ -86,10 +86,14 @@ type State struct {
 	HostSetupSHA256 string `json:"host_setup_sha256,omitempty"`
 	// Services the swap restarts: Caddy when its file changed, the egress
 	// gateway when the target sandboxd no longer speaks its protocol.
-	CaddyRestart     bool `json:"caddy_restart,omitempty"`
-	CaddyRestarted   bool `json:"caddy_restarted,omitempty"`
-	GatewayRestart   bool `json:"gateway_restart,omitempty"`
-	GatewayRestarted bool `json:"gateway_restarted,omitempty"`
+	// CaddyAdmin is to-tcp when the op moves Caddy's admin API from its
+	// socket back to TCP before it starts the sandboxd it installs (one that
+	// cannot reach the socket), then moving and moved (moveCaddyAdminToTCP).
+	CaddyAdmin       string `json:"caddy_admin,omitempty"`
+	CaddyRestart     bool   `json:"caddy_restart,omitempty"`
+	CaddyRestarted   bool   `json:"caddy_restarted,omitempty"`
+	GatewayRestart   bool   `json:"gateway_restart,omitempty"`
+	GatewayRestarted bool   `json:"gateway_restarted,omitempty"`
 	// RootdRestart is set when the swap installs a new root helper while
 	// aerolvm-rootd.service runs (privilege mode split, rootd.go); the
 	// restart leaves every sandbox running.

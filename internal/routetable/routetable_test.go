@@ -66,7 +66,7 @@ func TestPatternsAndListeners(t *testing.T) {
 			}
 		}
 	}
-	if got := Patterns(Internal); !slices.Equal(got, []string{"/", "GET /internal/read-index", "POST /internal/apply", "POST /internal/capacity"}) {
+	if got := Patterns(Internal); !slices.Equal(got, []string{"/", "GET /internal/cell-generation", "GET /internal/read-index", "POST /internal/apply", "POST /internal/capacity"}) {
 		t.Fatalf("Patterns(internal) = %v", got)
 	}
 	if got := Patterns("other"); len(got) != 0 {

@@ -8,7 +8,8 @@
 # namespace (pods, Services, volume claims), Nodes and Karpenter NodeClaims
 # (read; a NodeClaim deleted to return an emptied machine), the API
 # server's Service and EndpointSlice in default and the ServiceCIDRs (read,
-# C24), TokenReview (a joining pod's identity, §15.2), and its own objects.
+# C24), TokenReview (a joining pod's identity, §15.2), its own two CRDs
+# (read, by name: the release they came from), and its own objects.
 # No other pod of AerolVM has any.
 apiVersion: v1
 kind: ServiceAccount
@@ -39,6 +40,13 @@ rules:
   - apiGroups: [authentication.k8s.io]
     resources: [tokenreviews]
     verbs: [create]
+  # The release AerolVM's two CRDs came from (aerolvm.io/release): the
+  # operator reports a CRD older than itself (aerolvm_operator_crd_behind).
+  # Read only, by name.
+  - apiGroups: [apiextensions.k8s.io]
+    resources: [customresourcedefinitions]
+    resourceNames: [aerolclusters.aerolvm.io, aerolnodes.aerolvm.io]
+    verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -128,6 +136,27 @@ rules:
   - apiGroups: [cert-manager.io]
     resources: [certificates]
     verbs: [get, list, watch, create, delete]
+  {{- if (($.Values.cluster.orchestrator.controlOnly | default dict).enabled) }}
+  # The orchestrator sub-CA's renewal (ER20): a control-only cell reads
+  # its node Issuer for the CA Secret it signs with, and once that CA is
+  # renewed asks cert-manager to sign its servers' certificates again
+  # (the Issuing condition, as cmctl renew sets it). Only there: no other
+  # shape renews a CA of its own.
+  - apiGroups: [cert-manager.io]
+    resources: [issuers]
+    verbs: [get]
+  - apiGroups: [cert-manager.io]
+    resources: [certificates/status]
+    verbs: [update]
+  {{- end }}
+  {{- end }}
+  {{- if (($.Values.cluster.orchestrator.remote | default dict).subCAIssuerRef | default dict).name }}
+  # A remote cell asks its sub-CA issuer for one CA certificate per
+  # renewal and finds it again by its label. Only when you name that
+  # issuer: a CertificateRequest can ask any issuer to sign a CA.
+  - apiGroups: [cert-manager.io]
+    resources: [certificaterequests]
+    verbs: [list, create]
   {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
