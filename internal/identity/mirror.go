@@ -251,11 +251,15 @@ type TokenMirror struct {
 	// the tokens refused after a restore whatever the list says;
 	// resetEpoch counts resets, so a walk begun before one is dropped;
 	// everSynced and copyCursor are the copy a reset's confirm stores as
-	// the carry base (cursor drops to 0 at a reset; copyCursor does not).
-	carried    map[string]struct{}
-	resetEpoch uint64
-	everSynced bool
-	copyCursor uint64
+	// the carry base (cursor drops to 0 at a reset; copyCursor does not);
+	// copyGeneration is the cell generation the walk that made the copy
+	// started under, which tells the store that a base of that id is one
+	// whose walk landed (review P2-C on #2117).
+	carried        map[string]struct{}
+	resetEpoch     uint64
+	everSynced     bool
+	copyCursor     uint64
+	copyGeneration string
 	// uncarryIndex is the highest uncarry record applied (applyUncarry),
 	// for uncarryGeneration: an index of one generation says nothing of
 	// another's.
@@ -265,6 +269,8 @@ type TokenMirror struct {
 	// none); resetting is true from a reset until its walk lands.
 	resetWindow atomic.Int64
 	resetting   atomic.Bool
+	// resettingMu orders the gauge's updates (publishResetting).
+	resettingMu sync.Mutex
 
 	// gate checks each record a lookup returns; nil off a split cell.
 	gate *recordGate
@@ -731,6 +737,7 @@ func (m *TokenMirror) resync(ctx context.Context) error {
 	m.rows = rows
 	m.cursor = cursor
 	m.copyCursor = cursor
+	m.copyGeneration = gen
 	m.synced = true
 	m.everSynced = true
 	// Under mu: a poll may change the rows once they are the copy. The
@@ -749,7 +756,7 @@ func (m *TokenMirror) resync(ctx context.Context) error {
 	}
 	m.pruneCarried(ctx, gone)
 	if endReset {
-		m.notifyResetting(false)
+		m.publishResetting()
 	}
 	// After the carry, so an uncarry of this generation lifts what the
 	// walk just carried. A failure leaves the ids refused, the safe side,

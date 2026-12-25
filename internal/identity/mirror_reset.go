@@ -131,7 +131,7 @@ func (m *TokenMirror) ResetForCellGeneration(window time.Duration) {
 	}
 	m.resetWindow.Store(int64(max(window, 0)))
 	if !m.resetting.Swap(true) {
-		m.notifyResetting(true)
+		m.publishResetting()
 	}
 	m.needResync.Store(true)
 	m.forced.Store(true)
@@ -142,20 +142,30 @@ func (m *TokenMirror) ResetForCellGeneration(window time.Duration) {
 // Resetting reports whether a reset waits for its walk.
 func (m *TokenMirror) Resetting() bool { return m.resetting.Load() }
 
+// TokenCopy is the copy a reset's confirm stores as the carry base.
+type TokenCopy struct {
+	// Cursor is H, the index the ids are current to.
+	Cursor   uint64
+	TokenIDs []string
+	// Generation is the cell generation the walk that made the copy
+	// started under.
+	Generation string
+}
+
 // CellGenerationCopy is the copy a reset's confirm stores as the carry
-// base: the token ids and the cursor H they are current to. ok is false
-// for a mirror that never held a copy.
-func (m *TokenMirror) CellGenerationCopy() (cursor uint64, ids []string, ok bool) {
+// base, read under one lock with the generation of the walk that made it.
+// ok is false for a mirror that never held a copy.
+func (m *TokenMirror) CellGenerationCopy() (TokenCopy, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if !m.everSynced {
-		return 0, nil, false
+		return TokenCopy{}, false
 	}
-	ids = make([]string, 0, len(m.rows))
+	ids := make([]string, 0, len(m.rows))
 	for id := range m.rows {
 		ids = append(ids, id)
 	}
-	return m.copyCursor, ids, true
+	return TokenCopy{Cursor: m.copyCursor, TokenIDs: ids, Generation: m.copyGeneration}, true
 }
 
 // CarriedLen is the number of carried tokens.
@@ -193,7 +203,7 @@ func (m *TokenMirror) loadCarry(ctx context.Context) error {
 	m.mu.Unlock()
 	if pending {
 		m.resetting.Store(true)
-		m.notifyResetting(true)
+		m.publishResetting()
 	}
 	return nil
 }
@@ -269,9 +279,11 @@ func (m *TokenMirror) carryAfterWalk(ctx context.Context, gen string, rows map[s
 	return all, true, nil
 }
 
-// dropCarryBase drops the base of gen once its walk landed. A failure
-// keeps the base: the next start walks and commits the same carry again,
-// which changes nothing.
+// dropCarryBase drops the base of gen once its walk landed. It is cleanup
+// only. A failure keeps the base: the next start walks and commits the
+// same carry again, which changes nothing, and a reset before that gets a
+// copy made under gen, so its confirm replaces the base rather than keep
+// the older copy (review P2-C on #2117).
 func (m *TokenMirror) dropCarryBase(ctx context.Context, gen string) {
 	if err := m.cfg.Carry.DropCarryBase(ctx, gen); err != nil {
 		m.logWarn("identity: could not drop the token carry base; the next start computes the same carry again", "generation", gen, "err", err)
@@ -290,9 +302,16 @@ func (m *TokenMirror) pruneCarried(ctx context.Context, gone []string) {
 	}
 }
 
-// notifyResetting tells the caller's gauge (cluster resetting{key=tokens}).
-func (m *TokenMirror) notifyResetting(on bool) {
-	if m.cfg.OnResetting != nil {
-		m.cfg.OnResetting(on)
+// publishResetting tells the caller's gauge (cluster resetting{key=tokens})
+// the current state, read under resettingMu. Every change of resetting is
+// followed by a call, so the last call reads the last change: a walk that
+// ends one reset as the next begins can never leave the gauge at 0 while
+// that reset waits (review P3 on #2117, round 2).
+func (m *TokenMirror) publishResetting() {
+	if m.cfg.OnResetting == nil {
+		return
 	}
+	m.resettingMu.Lock()
+	defer m.resettingMu.Unlock()
+	m.cfg.OnResetting(m.resetting.Load())
 }

@@ -108,6 +108,10 @@ func parseCellGenerationSpread(h http.Header) time.Duration {
 type CellGenerationTokenCopy struct {
 	Cursor   uint64
 	TokenIDs []string
+	// Generation is the cell generation id of the walk that made the copy.
+	// The store replaces a base of that id instead of keeping its older
+	// copy: that base's walk landed (store.CellGenerationCarryBase).
+	Generation string
 }
 
 // CellGenerationCarryBase is the carry base the confirm transaction stores:

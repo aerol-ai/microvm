@@ -98,8 +98,8 @@ func (s *Service) followCellGenerationForTokens(ctx context.Context, m *identity
 		return
 	}
 	hooks.SetCellGenerationTokenCopy(func() (cluster.CellGenerationTokenCopy, bool) {
-		cursor, ids, ok := m.CellGenerationCopy()
-		return cluster.CellGenerationTokenCopy{Cursor: cursor, TokenIDs: ids}, ok
+		cp, ok := m.CellGenerationCopy()
+		return cluster.CellGenerationTokenCopy{Cursor: cp.Cursor, TokenIDs: cp.TokenIDs, Generation: cp.Generation}, ok
 	})
 	events, unsubscribe := hooks.SubscribeCellGeneration()
 	go func() {

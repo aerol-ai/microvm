@@ -144,8 +144,10 @@ func TestStartAPITokensFollowsTheCellGeneration(t *testing.T) {
 	if m == nil || src == nil {
 		t.Fatal("the worker did not hand the cluster client its copy")
 	}
-	waitTokenCarry(t, "the first sync", func() bool { _, _, ok := m.CellGenerationCopy(); return ok })
-	if cp, ok := src(); !ok || cp.Cursor != 1 {
+	waitTokenCarry(t, "the first sync", func() bool { _, ok := m.CellGenerationCopy(); return ok })
+	// The copy names the generation its walk started under, which the
+	// store compares with a stored base's (review P2-C on #2117).
+	if cp, ok := src(); !ok || cp.Cursor != 1 || cp.Generation != "gen-b" {
 		t.Fatalf("copy = %+v, %v", cp, ok)
 	}
 

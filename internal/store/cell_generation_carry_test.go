@@ -118,6 +118,34 @@ func TestConfirmCellGenerationWithCarryBase(t *testing.T) {
 	if got, _, _ := st.CellGenerationCarryBase(ctx, "d"); got.Cut != "20" || got.GenerationID != "d" {
 		t.Fatalf("a larger cut: %+v", got)
 	}
+	// A copy made under another id than the stored base's (a walk of an
+	// older history) does not replace it, whatever its cut.
+	if _, err := st.ConfirmCellGenerationWithCarryBase(ctx, "d2", "none", now, &CellGenerationCarryBase{
+		Cursor: 300, Cut: "80", TokenIDs: []string{"tok_y"}, CopyGeneration: "c2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, _ := st.CellGenerationCarryBase(ctx, "d2"); got.Cut != "20" || got.Cursor != 90 || !reflect.DeepEqual(got.TokenIDs, want.TokenIDs) {
+		t.Fatalf("a copy of another history replaced the base: %+v", got)
+	}
+	// A copy made under the stored base's own id: that base's walk landed
+	// and its drop failed. The newer copy and the new cut replace it, with
+	// no smaller cut kept (review P2-C on #2117).
+	if _, err := st.ConfirmCellGenerationWithCarryBase(ctx, "d3", "none", now, &CellGenerationCarryBase{
+		Cursor: 300, Cut: "80", TokenIDs: []string{"tok_y"}, CopyGeneration: "d2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, _ := st.CellGenerationCarryBase(ctx, "d3"); got.Cut != "80" || got.Cursor != 300 || !reflect.DeepEqual(got.TokenIDs, []string{"tok_y"}) {
+		t.Fatalf("a landed base was kept: %+v", got)
+	}
+	// A cut-only reset names no copy, so it never counts a base as landed.
+	if _, err := st.ConfirmCellGenerationWithCarryBase(ctx, "d4", "none", now, &CellGenerationCarryBase{Cut: "90", CutOnly: true, CopyGeneration: "d3"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, _ := st.CellGenerationCarryBase(ctx, "d4"); got.Cut != "80" || got.Cursor != 300 {
+		t.Fatalf("a cut-only reset: %+v", got)
+	}
 	if _, err := st.ConfirmCellGenerationWithCarryBase(ctx, "e", "none", now, &CellGenerationCarryBase{Cut: CarryCutUnknown}); err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +160,7 @@ func TestConfirmCellGenerationWithCarryBase(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if got, ok, _ := readCarryBase(ctx, st.rdb, ""); !ok || got.Cut != CarryCutUnknown || got.GenerationID != "e" || got.Cursor != 90 {
+	if got, ok, _ := readCarryBase(ctx, st.rdb, ""); !ok || got.Cut != CarryCutUnknown || got.GenerationID != "e" || got.Cursor != 300 {
 		t.Fatalf("after a reopen: %+v, %v", got, ok)
 	}
 }

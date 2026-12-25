@@ -127,17 +127,18 @@ func (c *memCarry) ReleaseCarry(_ context.Context, ids []string, all bool) error
 // confirmBase plays the cluster's confirm of a reset: it stores the
 // mirror's copy as the base, with the carry cut, as
 // ConfirmCellGenerationWithCarryBase does (keeping an older base's copy
-// and the smaller cut, unknown winning).
+// and the smaller cut, unknown winning, unless the copy was made under the
+// stored base's id: that base's walk landed, and it is replaced).
 func (c *memCarry) confirmBase(t *testing.T, m *TokenMirror, gen, cut string) {
 	t.Helper()
-	cursor, ids, ok := m.CellGenerationCopy()
+	cp, ok := m.CellGenerationCopy()
 	if !ok {
 		t.Fatal("the mirror holds no copy to store")
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.gen = gen
-	if c.base != nil {
+	if c.base != nil && (cp.Generation == "" || cp.Generation != c.base.GenerationID) {
 		old, errOld := strconv.ParseUint(c.base.Cut, 10, 64)
 		next, errNext := strconv.ParseUint(cut, 10, 64)
 		switch {
@@ -149,7 +150,7 @@ func (c *memCarry) confirmBase(t *testing.T, m *TokenMirror, gen, cut string) {
 		c.base.GenerationID, c.base.Cut = gen, cut
 		return
 	}
-	c.base = &CarryBase{GenerationID: gen, Cursor: cursor, Cut: cut, TokenIDs: ids}
+	c.base = &CarryBase{GenerationID: gen, Cursor: cp.Cursor, Cut: cut, TokenIDs: cp.TokenIDs}
 }
 
 // TestCarriedTokens (plans/cell-generation-id.md, section 2.4, P2-1): a
@@ -227,8 +228,8 @@ func TestTokenMirrorResetCarriesRevokedTokens(t *testing.T) {
 	if !m.Resetting() || m.Cursor() != 0 {
 		t.Fatalf("resetting %v, cursor %d", m.Resetting(), m.Cursor())
 	}
-	if cursor, _, ok := m.CellGenerationCopy(); !ok || cursor != 5 {
-		t.Fatalf("the copy for a second reset: cursor %d, %v", cursor, ok)
+	if cp, ok := m.CellGenerationCopy(); !ok || cp.Cursor != 5 {
+		t.Fatalf("the copy for a second reset: cursor %d, %v", cp.Cursor, ok)
 	}
 	mustSync(t, m)
 	for _, tc := range []struct {
@@ -317,7 +318,7 @@ func TestTokenMirrorResetEdges(t *testing.T) {
 
 	t.Run("no copy: walk at once, no base", func(t *testing.T) {
 		m, _ := newTestMirror(newFakeFeed())
-		if _, _, ok := m.CellGenerationCopy(); ok {
+		if _, ok := m.CellGenerationCopy(); ok {
 			t.Fatal("a mirror that never synced has a copy")
 		}
 		m.ResetForCellGeneration(time.Minute)
@@ -756,5 +757,205 @@ func TestTokenMirrorUncarryIndexPerGeneration(t *testing.T) {
 	}
 	if err := m.applyUncarry(t.Context(), &TokenUncarry{GenerationID: "gen-c", IDs: []string{"tok_cccccccccccc"}, Index: 1300}); err != nil || m.CarriedLen() != 0 {
 		t.Fatalf("a newer gen-c record was skipped: %v, carried %d", err, m.CarriedLen())
+	}
+}
+
+// TestTokenMirrorLandedBaseIsReplacedAfterAFailedDrop (review P2-C on
+// #2117, round 2): the walk of gen-b lands but cannot drop its base. The
+// node runs on, t2 is revoked in gen-b's life, and the cell is restored
+// again (gen-c) to a backup from before that revoke. The copy gen-c's
+// confirm gets was made under gen-b, so the store replaces gen-b's base
+// with it: t2 is carried. Keeping the stored base would carry from the
+// copy from before gen-b, where t2 still lives, and t2 would work again.
+func TestTokenMirrorLandedBaseIsReplacedAfterAFailedDrop(t *testing.T) {
+	h := newRestoreHarness(t)
+	carry := &memCarry{}
+	m := NewTokenMirror(h.a, MirrorConfig{Now: func() time.Time { return testNow }, Carry: carry, CellGeneration: carry.generation})
+	mustSync(t, m)
+	carry.confirmBase(t, m, "gen-b", "3")
+	m.feed = h.b
+	m.ResetForCellGeneration(0)
+	carry.dropErr = errors.New("disk")
+	mustSync(t, m)
+	if carry.base == nil {
+		t.Fatal("setup: the failed drop should leave gen-b's base")
+	}
+	carry.dropErr = nil
+	if cp, _ := m.CellGenerationCopy(); cp.Generation != "gen-b" {
+		t.Fatalf("the landed walk's copy names %q, want gen-b", cp.Generation)
+	}
+
+	// gen-b's life: t2 is revoked, and the mirror's poll applies it.
+	h.b.del(h.t2.ID)
+	mustSync(t, m)
+	if found, fresh := lookupState(m, h.t2.ID); found || !fresh {
+		t.Fatalf("setup: t2 after its revoke: found %v fresh %v", found, fresh)
+	}
+
+	// gen-c: restored to a backup of gen-b's history from before t2's
+	// revoke (cut 4), so t2 is in the restored list again.
+	c := newFakeFeed()
+	c.put(h.t1)
+	c.put(h.t2)
+	c.put(h.rev)
+	c.put(h.fresh)
+	carry.confirmBase(t, m, "gen-c", "4")
+	if carry.base.Cut != "4" {
+		t.Fatalf("the landed base's smaller cut was kept: %+v", carry.base)
+	}
+	m.feed = c
+	m.ResetForCellGeneration(0)
+	mustSync(t, m)
+	if found, _ := lookupState(m, h.t2.ID); found {
+		t.Fatalf("t2, revoked in gen-b's life, works again after gen-c (base %+v)", carry.base)
+	}
+	if found, _ := lookupState(m, h.t1.ID); !found {
+		t.Fatal("t1, never revoked, is refused after gen-c")
+	}
+}
+
+// commitHookCarry is memCarry with a pause point right before the commit.
+type commitHookCarry struct {
+	*memCarry
+	before func()
+}
+
+func (c commitHookCarry) CommitCarry(ctx context.Context, gen string, ids []string) (int, error) {
+	if c.before != nil {
+		c.before()
+	}
+	return c.memCarry.CommitCarry(ctx, gen, ids)
+}
+
+// TestTokenMirrorConfirmBetweenBaseReadAndCommit (review P2-D on #2117,
+// round 2, by the reviewer): gen-c is confirmed after the walk of gen-b
+// read its base and before the commit. The commit refuses (the base
+// moved), and the walk does not land.
+func TestTokenMirrorConfirmBetweenBaseReadAndCommit(t *testing.T) {
+	h := newRestoreHarness(t)
+	mc := &memCarry{}
+	fired := false
+	var m *TokenMirror
+	carry := commitHookCarry{memCarry: mc, before: func() {
+		if fired {
+			return
+		}
+		fired = true
+		mc.confirmBase(t, m, "gen-c", "2")
+	}}
+	m = NewTokenMirror(h.a, MirrorConfig{Now: func() time.Time { return testNow }, Carry: carry, CellGeneration: mc.generation})
+	mustSync(t, m)
+	fired = true // the first sync has no base, so no commit; arm it now
+	mc.confirmBase(t, m, "gen-b", "3")
+	m.feed = h.b
+	m.ResetForCellGeneration(0)
+	fired = false
+	if err := m.Sync(t.Context()); !errors.Is(err, errResetDuringWalk) {
+		t.Fatalf("the walk whose base moved before its commit = %v, want it dropped", err)
+	}
+	if _, fresh := lookupState(m, h.t1.ID); fresh {
+		t.Fatal("the walk whose base moved before its commit landed")
+	}
+	mc.mu.Lock()
+	base, commits := mc.base, mc.commits
+	mc.mu.Unlock()
+	if base == nil || base.GenerationID != "gen-c" || commits != 0 {
+		t.Fatalf("base %+v, commits %d", base, commits)
+	}
+}
+
+// TestTokenMirrorConfirmDuringThePageWalk (review P2-D on #2117, round 2,
+// by the reviewer): gen-c is confirmed while the walk of gen-b reads its
+// pages, and its event has not moved the epoch when the walk lands. The
+// walk stops on its own generation id (taken at its start), and leaves
+// gen-c's base for gen-c's walk.
+func TestTokenMirrorConfirmDuringThePageWalk(t *testing.T) {
+	h := newRestoreHarness(t)
+	carry := &memCarry{}
+	m := NewTokenMirror(h.a, MirrorConfig{Now: func() time.Time { return testNow }, Carry: carry, CellGeneration: carry.generation})
+	mustSync(t, m)
+	carry.confirmBase(t, m, "gen-b", "3")
+	m.feed = h.b
+	m.ResetForCellGeneration(0)
+	h.b.beforePage = func(n int) {
+		if n == 0 {
+			carry.confirmBase(t, m, "gen-c", "2")
+		}
+	}
+	err := m.Sync(t.Context())
+	h.b.beforePage = nil
+	if !errors.Is(err, errResetDuringWalk) {
+		t.Fatalf("the walk of gen-b after gen-c's confirm = %v, want it dropped", err)
+	}
+	carry.mu.Lock()
+	base, commits := carry.base, carry.commits
+	carry.mu.Unlock()
+	if base == nil || base.GenerationID != "gen-c" || commits != 0 {
+		t.Fatalf("the walk of gen-b used or dropped gen-c's base: base %+v, commits %d", base, commits)
+	}
+}
+
+// dropHookCarry is memCarry with a pause point at the walk's drop: after
+// the walk swapped its copy in, before it tells the gauge its reset ended.
+type dropHookCarry struct {
+	*memCarry
+	before func()
+}
+
+func (c dropHookCarry) DropCarryBase(ctx context.Context, gen string) error {
+	if c.before != nil {
+		c.before()
+	}
+	return c.memCarry.DropCarryBase(ctx, gen)
+}
+
+// TestTokenMirrorResettingGaugeStaysOnWhileAResetWaits (review P3 on
+// #2117, round 2): a reset that begins as a walk ends the one before it
+// keeps the gauge at 1, so SandboxdCellGenerationResetStuck can still fire
+// for it; the walk that ends it brings the gauge to 0.
+func TestTokenMirrorResettingGaugeStaysOnWhileAResetWaits(t *testing.T) {
+	h := newRestoreHarness(t)
+	mc := &memCarry{}
+	var mu sync.Mutex
+	var gauge []bool
+	last := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(gauge) > 0 && gauge[len(gauge)-1]
+	}
+	var m *TokenMirror
+	fire := false
+	carry := dropHookCarry{memCarry: mc, before: func() {
+		if fire {
+			fire = false
+			m.ResetForCellGeneration(time.Hour)
+		}
+	}}
+	m = NewTokenMirror(h.a, MirrorConfig{
+		Now: func() time.Time { return testNow }, Carry: carry, CellGeneration: mc.generation,
+		OnResetting: func(on bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			gauge = append(gauge, on)
+		},
+	})
+	mustSync(t, m)
+	mc.confirmBase(t, m, "gen-b", "3")
+	m.feed = h.b
+	m.ResetForCellGeneration(0)
+	if !last() {
+		t.Fatal("the gauge is 0 after a reset")
+	}
+	fire = true
+	mustSync(t, m)
+	if fire {
+		t.Fatal("setup: the walk did not reach its drop")
+	}
+	if !m.Resetting() || !last() {
+		t.Fatalf("a reset waits (%v) but the gauge ends at %v: %v", m.Resetting(), last(), gauge)
+	}
+	mustSync(t, m)
+	if m.Resetting() || last() {
+		t.Fatalf("the walk that ends the reset left the gauge at %v: %v", last(), gauge)
 	}
 }

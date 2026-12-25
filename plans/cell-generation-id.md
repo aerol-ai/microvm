@@ -629,6 +629,13 @@ copy.
       stops. A reset on a node with no copy (it restarted before its walk
       landed) stores the cut alone, which moves a stored base to the new
       id with the smaller cut.
+    - The drop after the walk is cleanup only (review P2-C on #2117). The
+      mirror's copy names the generation id its walk started under, and
+      the confirm passes it with the copy. A stored base of that same id is
+      one whose walk landed (its drop failed, or had not run yet): its
+      carry is committed and the copy is newer, so the confirm replaces the
+      base, copy and cut. Otherwise the stored base is still the older
+      copy, and it is kept with the smaller cut as above.
     - A node keeps the uncarry index per generation id (review P2-B):
       after a second restore the new history's indexes can be below an
       uncarry of the one before.

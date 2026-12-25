@@ -77,4 +77,15 @@ func TestCellGenerationStoreAdapterCarryBase(t *testing.T) {
 	if base, ok, _ := st.CellGenerationCarryBase(ctx, c); !ok || base.Cut != "30" || base.Cursor != 90 {
 		t.Fatalf("a cut-only reset: %+v, %v", base, ok)
 	}
+	// A copy made under the stored base's id replaces it: that base's walk
+	// landed (review P2-C on #2117).
+	d := strings.Repeat("d", 32)
+	if _, err := s.ConfirmCellGenerationWithCarryBase(ctx, d, "60", time.Now(), cluster.CellGenerationCarryBase{
+		CellGenerationTokenCopy: cluster.CellGenerationTokenCopy{Cursor: 200, TokenIDs: []string{"tok_9"}, Generation: c}, Cut: "60",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if base, ok, _ := st.CellGenerationCarryBase(ctx, d); !ok || base.Cut != "60" || base.Cursor != 200 {
+		t.Fatalf("a landed base was kept: %+v, %v", base, ok)
+	}
 }

@@ -184,7 +184,7 @@ func TestNodeCellGenerationCarryBase(t *testing.T) {
 	defer unsubscribe()
 	have := true
 	src := func() (CellGenerationTokenCopy, bool) {
-		return CellGenerationTokenCopy{Cursor: 90, TokenIDs: []string{"tok_1", "tok_2"}}, have
+		return CellGenerationTokenCopy{Cursor: 90, TokenIDs: []string{"tok_1", "tok_2"}, Generation: a}, have
 	}
 	g.tokenCopy.Store(&src)
 
@@ -198,7 +198,8 @@ func TestNodeCellGenerationCarryBase(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := CellGenerationCarryBase{CellGenerationTokenCopy: CellGenerationTokenCopy{Cursor: 90, TokenIDs: []string{"tok_1", "tok_2"}}, Cut: "40"}
-	if len(st.bases) != 1 || st.bases[0].Cut != want.Cut || st.bases[0].Cursor != 90 || !slices.Equal(st.bases[0].TokenIDs, want.TokenIDs) {
+	if len(st.bases) != 1 || st.bases[0].Cut != want.Cut || st.bases[0].Cursor != 90 || !slices.Equal(st.bases[0].TokenIDs, want.TokenIDs) ||
+		st.bases[0].Generation != a {
 		t.Fatalf("base %+v, want %+v", st.bases, want)
 	}
 	if ev := <-events; !ev.Reset || ev.Spread != 2*time.Minute || ev.ID != b {

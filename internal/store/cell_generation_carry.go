@@ -28,6 +28,12 @@ import (
 // reset's confirm moves it to its own id in the confirm's transaction, so
 // a walk of the older generation finds none, commits nothing and drops
 // nothing (review P2-A on #2117).
+//
+// The drop after the walk is cleanup only. The confirm knows from the copy
+// it is given whether a stored base's walk landed: the copy names the
+// generation of the walk that made it, and a copy made under the stored
+// base's own id is newer than that base. A base whose drop failed is then
+// replaced, never kept (review P2-C on #2117).
 
 // MaxCellGenerationCarry bounds the carried ids (section 2.4: at most
 // 100,000 [estimated]). Past it the first ones are kept and the rest
@@ -59,6 +65,11 @@ type CellGenerationCarryBase struct {
 	// stored. Without it the stored base would stay under the old id,
 	// which no walk reads any more.
 	CutOnly bool
+	// CopyGeneration is the cell generation id of the walk that made the
+	// copy given to a confirm (not stored). When it is the stored base's
+	// id, that base's walk landed: its carry is committed and the given
+	// copy is newer, so the confirm replaces the base, cut and all.
+	CopyGeneration string
 }
 
 // ErrCarryBaseGone is a carry commit for a generation whose base is no
@@ -67,10 +78,11 @@ var ErrCarryBaseGone = errors.New("store: the carry base of this cell generation
 
 // ConfirmCellGenerationWithCarryBase is ConfirmCellGeneration that also
 // stores base in the same transaction (nil stores none). A base already
-// stored is a reset whose walk has not landed: its copy is the older one
-// and still the node's copy, so it keeps its ids and cursor, and takes the
-// smaller cut of the two (unknown wins). That carries no less than either
-// reset alone would.
+// stored is a reset whose walk has not landed, unless the given copy was
+// made under its id (CopyGeneration): its copy is the older one and still
+// the node's copy, so it keeps its ids and cursor, and takes the smaller
+// cut of the two (unknown wins). That carries no less than either reset
+// alone would. A stored base whose walk landed is replaced.
 func (s *Store) ConfirmCellGenerationWithCarryBase(ctx context.Context, id, rootCut string, now time.Time, base *CellGenerationCarryBase) (CellGeneration, error) {
 	if base != nil && strings.TrimSpace(base.Cut) == "" {
 		return CellGeneration{}, errors.New("confirm cell generation: a carry base needs a cut")
@@ -87,6 +99,11 @@ func writeCarryBase(ctx context.Context, tx *sql.Tx, id string, base CellGenerat
 	cur, ok, err := readCarryBase(ctx, tx, "")
 	if err != nil {
 		return err
+	}
+	// The walk of the stored base landed (its drop failed, or has not run
+	// yet): the given copy is newer, and the base is replaced.
+	if ok && !base.CutOnly && base.CopyGeneration != "" && base.CopyGeneration == cur.GenerationID {
+		ok = false
 	}
 	if base.CutOnly && !ok {
 		return nil
