@@ -60,9 +60,9 @@ After the restore:
 - Sandbox tokens signed with keys made after the backup stop working. They get `401` with the reason `invalid_signature`. Clients must ask for new ones (see [Make new tokens after a reset](#make-new-tokens-after-a-reset)).
 - The backup's active cloud identity key signs until a new key has been in the JWKS for the lead time (`SB_IDENTITY_KEY_LEAD`, 15 minutes by default). Then the new key takes over on its own. Your cloud refuses identity tokens signed with keys made after the backup.
 - API tokens keep working: a restore keeps the approval key.
-- API tokens you revoked after the backup leave the revoked list. A revoke that answered `204` removed the token's record from the orchestrator's token list, and the gateways and workers that were running keep the revocations they read until the tokens expire. A gateway or worker that starts after the restore does not know them: it refuses them only because their records are gone. So ask Aerol whether the orchestrator's token list was also put back from a backup. If it was, make new API tokens and revoke all the older ones.
+- API tokens you revoked after the backup leave the revoked list. A revoke that answered `204` removed the token's record from the orchestrator's token list, and the gateways and workers that were running keep the revocations they read until the tokens expire. A gateway or worker that starts after the restore does not know them: it refuses them only because their records are gone. So ask Aerol whether the orchestrator's token list was also put back from a backup. If it was, [rotate the approval key](#rotate-the-approval-key).
 - Run again every API token revoke that did not answer `204` since the backup. It may have left the token's record, and the restored list no longer names the token, so that token may work again.
-- API tokens made after the backup keep working, but the made list no longer counts them. A revoke of one still lists it as revoked.
+- API tokens made after the backup keep working, but the made list no longer counts them. A revoke of one still lists it as revoked. To stop them all, [rotate the approval key](#rotate-the-approval-key).
 
 A backup at the newest generation is not a reset: nothing changes.
 
@@ -74,6 +74,31 @@ A gateway may find the Secret empty while the orchestrator holds a generation. T
 - Every API token made before stops working too, with `401`: the old approval key signed it, and that key is gone. `SandboxdTokenRecordRefused` fires with the reason `unknown_key`. Make new API tokens.
 - The cloud identity key is new, and it signs at once. Your cloud refuses identity tokens signed before. A cloud that cached the JWKS can also refuse the new key's tokens for up to about 5 minutes, until it reads the JWKS again. If you copy the issuer documents to a host of your own, copy the JWKS again right away.
 - Find who emptied the Secret. The Kubernetes API server's audit log names the user, if audit logging is on (on EKS you turn it on yourself). Only the gateways write this Secret, so treat any change you cannot explain as a security incident.
+
+## Rotate the approval key
+
+The approval key signs every API token your gateways make. A gateway never rotates it on its own, because the tokens it signed must keep working. Rotate it yourself to end all of those tokens at once:
+
+- after a restore, when the API tokens made after the backup must stop, or when the orchestrator's token list was also put back from a backup;
+- when `SandboxdGatewayRevokedListFull` fires;
+- when you think the approval key leaked.
+
+Run it in one gateway pod:
+
+```bash
+kubectl -n <namespace> get pods -l app.kubernetes.io/component=gateway
+kubectl -n <namespace> exec <gateway pod> -c agent -- sandboxd gateway-signer rotate-approval-key --yes
+```
+
+It prints the new key id and the one it replaced. Then:
+
+- Every API token your gateways made before stops working on every gateway and worker within about two minutes, with `401`. `SandboxdTokenRecordRefused` fires with the reason `unknown_key` while clients still send them. Make new API tokens. You do not need to revoke the old ones.
+- Sandbox tokens and cloud identity tokens keep working: other keys sign them.
+- The made list starts again from zero. The revoked list stays, and empties as its tokens expire. While it holds 10,000 tokens or more, the gateways refuse new API tokens with `503` (`token_create_limit`).
+
+If the command prints no answer, run `sandboxd gateway-signer approval-key` the same way to see the current key. Then run the rotate again with `--if-current <old key id>`. It rotates only while that key is the current one, so it never rotates twice.
+
+Only someone who can run commands in a gateway pod can rotate the key. The orchestrator cannot. There is no SDK method for it.
 
 ## If the generation jumps too high
 
