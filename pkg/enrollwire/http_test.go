@@ -332,4 +332,31 @@ func TestNewClient(t *testing.T) {
 	if _, err := c.Trade(ctx, tok); !errors.Is(err, context.Canceled) {
 		t.Fatalf("a cancelled call: %v", err)
 	}
+	var none context.Context // a caller's mistake: no request is made
+	if _, err := c.Trade(none, tok); err == nil {
+		t.Fatal("a call with no context worked")
+	}
+}
+
+// TestClientCutOffAnswer: an answer that stops partway is an error that
+// quotes none of it.
+func TestClientCutOffAnswer(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1000")
+		_, _ = w.Write([]byte(`{"state":"Reserved","credential":"` + secretCredential))
+		// Hijack and close: the client sees fewer bytes than promised.
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	}))
+	defer srv.Close()
+	c, err := enrollwire.NewClient(srv.URL, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.Trade(context.Background(), tok)
+	if err == nil || !strings.Contains(err.Error(), "read the answer") || strings.Contains(err.Error(), secretCredential) {
+		t.Fatalf("a cut-off answer: %v", err)
+	}
 }

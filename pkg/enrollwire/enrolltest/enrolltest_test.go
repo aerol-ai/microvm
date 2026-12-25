@@ -2,9 +2,13 @@ package enrolltest
 
 import (
 	"context"
+	"crypto"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"io"
+	"math/big"
+	"runtime"
 	"testing"
 	"time"
 
@@ -114,5 +118,96 @@ func TestPKI(t *testing.T) {
 	_, c := Serve(t, &Fake{})
 	if _, err := c.Trade(context.Background(), "t"); enrollwire.CodeOf(err) != enrollwire.CodeTokenInvalid {
 		t.Fatalf("Serve: %v", err)
+	}
+}
+
+// TestFakeAnswers: what each state hands out, and when to come back.
+func TestFakeAnswers(t *testing.T) {
+	ctx := context.Background()
+	f := &Fake{}
+	for tok, e := range map[string]Enrollment{
+		"reserved":  {State: enrollwire.StateReserved},
+		"handed":    {State: enrollwire.StateCSRHandedOut, CSR: "csr"},
+		"signed":    {State: enrollwire.StateSignedSubCABack, CSR: "csr"},
+		"starting":  {State: enrollwire.StateCellStarting, CSR: "csr", Credential: "cred", CABundle: "bundle"},
+		"linked":    {State: enrollwire.StateLinked, CSR: "csr", Credential: "cred"},
+		"withLogin": {State: enrollwire.StateReserved, Domain: "edge.example"},
+	} {
+		f.Add(tok, e)
+	}
+	for _, tc := range []struct {
+		tok  string
+		want enrollwire.TradeAnswer
+	}{
+		{"reserved", enrollwire.TradeAnswer{State: enrollwire.StateReserved, RetryAfterSeconds: 5}},
+		{"handed", enrollwire.TradeAnswer{State: enrollwire.StateCSRHandedOut, CSR: "csr"}},
+		{"signed", enrollwire.TradeAnswer{State: enrollwire.StateSignedSubCABack, CSR: "csr", RetryAfterSeconds: 5}},
+		{"starting", enrollwire.TradeAnswer{State: enrollwire.StateCellStarting, CSR: "csr", Credential: "cred", CABundle: "bundle", RetryAfterSeconds: 5}},
+		{"linked", enrollwire.TradeAnswer{State: enrollwire.StateLinked}},
+		{"withLogin", enrollwire.TradeAnswer{State: enrollwire.StateReserved, Domain: "edge.example", RetryAfterSeconds: 5}},
+	} {
+		if got, err := f.Trade(ctx, tc.tok); err != nil || got != tc.want {
+			t.Errorf("%s: %+v, %v; want %+v", tc.tok, got, err, tc.want)
+		}
+	}
+}
+
+// fatalTB stands in for a test, to see the helpers stop it on a failure.
+// Fatal ends the goroutine, as testing.T's does.
+type fatalTB struct {
+	testing.TB
+	failed bool
+}
+
+func (f *fatalTB) Helper() {}
+func (f *fatalTB) Fatal(...any) {
+	f.failed = true
+	runtime.Goexit()
+}
+
+// fails runs f against a fatalTB and reports whether it called Fatal.
+func fails(f func(tb testing.TB)) bool {
+	tb := &fatalTB{}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f(tb)
+	}()
+	<-done
+	return tb.failed
+}
+
+// failingSigner refuses to sign.
+type failingSigner struct{ crypto.Signer }
+
+func (failingSigner) Sign(io.Reader, []byte, crypto.SignerOpts) ([]byte, error) {
+	return nil, errors.New("no")
+}
+
+// TestHelpersFailTheTest: a helper that cannot do its job stops the test
+// instead of handing back something half made.
+func TestHelpersFailTheTest(t *testing.T) {
+	p := NewPKI(t)
+	for name, f := range map[string]func(tb testing.TB){
+		"Sign with a signer that fails": func(tb testing.TB) {
+			Sign(tb, &x509.Certificate{SerialNumber: big.NewInt(1)}, nil, p.RootKey.Public(), failingSigner{p.RootKey})
+		},
+		"RawCSR with a signer that fails": func(tb testing.TB) {
+			RawCSR(tb, failingSigner{p.SubKey}, SubCAName)
+		},
+		"SignBack of a CSR CheckCSR refuses": func(tb testing.TB) {
+			bad := *p
+			bad.CSR = "nope"
+			bad.SignBack(tb, nil)
+		},
+	} {
+		if !fails(f) {
+			t.Errorf("%s: the helper did not fail the test", name)
+		}
+	}
+	if fails(func(tb testing.TB) {
+		Sign(tb, &x509.Certificate{SerialNumber: big.NewInt(1)}, nil, p.RootKey.Public(), p.RootKey)
+	}) {
+		t.Fatal("a good Sign failed the test")
 	}
 }
