@@ -240,3 +240,21 @@ func writeActiveVersionForTest(t *testing.T, leader *Cluster) {
 		t.Fatalf("active version %d after the write (%v), want %d", got, res, fsmOpsVersion)
 	}
 }
+
+// AgentVersionGatesForTest points the gate expvars at a remote worker
+// whose servers all run this build (every gate on), or at no agent, until
+// t ends. It returns every gate's name.
+func AgentVersionGatesForTest(t testing.TB, withAgent bool) []string {
+	prev := agentGateSource.Load()
+	t.Cleanup(func() { useAgentGateSource(prev) })
+	var a *Agent
+	if withAgent {
+		a = gateAgent(fsmOpsVersion, true, linkServers(fsmOpsVersion, fsmOpsVersion))
+	}
+	useAgentGateSource(a)
+	names := make([]string, 0, len(agentVersionGates))
+	for _, g := range agentVersionGates {
+		names = append(names, g.name)
+	}
+	return names
+}

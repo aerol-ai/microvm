@@ -521,6 +521,7 @@ func TestAgentVersionGatesListEveryGate(t *testing.T) {
 // gateReport is the JSON of aerolvm_agent_version_gates. The link fields
 // are pointers so a test can tell "absent" from "empty".
 type gateReport struct {
+	Agent       *bool              `json:"agent"`
 	Gates       map[string]int     `json:"gates"`
 	LinkServers *[]agentGateServer `json:"link_servers"`
 	LinkUpdated *int64             `json:"link_view_updated_unix"`
@@ -532,8 +533,9 @@ type gateReport struct {
 // a as its source.
 func readGateExpvar(t *testing.T, a *Agent) gateReport {
 	t.Helper()
-	prev := agentGateSource.Swap(a)
-	defer agentGateSource.Store(prev)
+	prev := agentGateSource.Load()
+	useAgentGateSource(a)
+	defer useAgentGateSource(prev)
 	v := expvar.Get("aerolvm_agent_version_gates")
 	if v == nil {
 		t.Fatal("aerolvm_agent_version_gates is not published")
@@ -587,6 +589,16 @@ func TestAgentVersionGatesExpvar(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := readGateExpvar(t, tc.a)
+			if tc.a == nil {
+				// No agent: nothing but "agent": false, so no gate reads as off.
+				if r.Agent == nil || *r.Agent || r.Gates != nil || r.LinkServers != nil || r.LinkUpdated != nil {
+					t.Fatalf("no agent: %s, want {\"agent\":false}", r.raw)
+				}
+				return
+			}
+			if r.Agent == nil || !*r.Agent {
+				t.Errorf("an agent: %s, want \"agent\": true", r.raw)
+			}
 			if len(r.Gates) != len(agentVersionGates) {
 				t.Errorf("%d gates, want the %d in agentVersionGates: %v", len(r.Gates), len(agentVersionGates), r.Gates)
 			}
@@ -619,5 +631,71 @@ func TestAgentVersionGatesExpvar(t *testing.T) {
 				t.Errorf("link_view_updated_unix = %d, want %d", *r.LinkUpdated, tc.at)
 			}
 		})
+	}
+}
+
+// gaugeValues reads aerolvm_agent_version_gate: gate name -> value.
+func gaugeValues(t *testing.T) map[string]string {
+	t.Helper()
+	m, ok := expvar.Get("aerolvm_agent_version_gate").(*expvar.Map)
+	if !ok {
+		t.Fatal("aerolvm_agent_version_gate is not an *expvar.Map, so no exporter reads it")
+	}
+	out := map[string]string{}
+	m.Do(func(kv expvar.KeyValue) { out[kv.Key] = kv.Value.String() })
+	return out
+}
+
+// The numeric gauge holds one key per gate in agentVersionGates, each the
+// gate's own value, and none with no agent. Close empties it only when its
+// agent is still the source.
+func TestAgentVersionGateGauge(t *testing.T) {
+	fv, low := fsmOpsVersion, lowestAgentGate()
+	prev := agentGateSource.Load()
+	t.Cleanup(func() { useAgentGateSource(prev) })
+	for _, tc := range []struct {
+		name string
+		a    *Agent
+	}{
+		{"no agent (a server)", nil},
+		{"flat: every server new", gateAgent(fv, false, linkServers(fv, fv))},
+		{"flat: one server below every gate", gateAgent(fv, false, linkServers(fv, low-1))},
+		{"remote: every server new", gateAgent(fv, true, linkServers(fv, fv))},
+		{"remote: no answer yet", gateAgent(fv, true, nil)},
+		{"remote: a control-plane gate on, the rest off", gateAgent(low-1, true, linkServers(fv))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useAgentGateSource(tc.a)
+			got := gaugeValues(t)
+			if tc.a == nil {
+				if len(got) != 0 {
+					t.Fatalf("no agent: gauge %v, want empty", got)
+				}
+				return
+			}
+			if len(got) != len(agentVersionGates) {
+				t.Errorf("%d keys, want the %d gates in agentVersionGates: %v", len(got), len(agentVersionGates), got)
+			}
+			for _, g := range agentVersionGates {
+				want := "0"
+				if g.allowed(tc.a) {
+					want = "1"
+				}
+				if got[g.name] != want {
+					t.Errorf("%s = %q, want %q", g.name, got[g.name], want)
+				}
+			}
+		})
+	}
+
+	a, b := gateAgent(fv, false, linkServers(fv)), gateAgent(fv, false, linkServers(fv))
+	useAgentGateSource(b)
+	dropAgentGateSource(a)
+	if agentGateSource.Load() != b || len(gaugeValues(t)) != len(agentVersionGates) {
+		t.Fatal("closing an older agent cleared the newer one's gauge")
+	}
+	dropAgentGateSource(b)
+	if agentGateSource.Load() != nil || len(gaugeValues(t)) != 0 {
+		t.Fatalf("closing the source agent left %v", gaugeValues(t))
 	}
 }
