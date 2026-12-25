@@ -386,8 +386,6 @@ func TestBrakeManualRelease(t *testing.T) {
 		t.Fatal("the brake does not hold an unheard cell")
 	}
 
-	log := &brakeTestLog{}
-	b.c.SetActionLog(log)
 	for _, reason := range []string{"", "   "} {
 		if _, err := b.c.ReleaseBrake(ctx, brakeAdmin("alice"), reason); !errors.Is(err, ErrBrakeReasonRequired) {
 			t.Fatalf("release with reason %q = %v", reason, err)
@@ -404,14 +402,14 @@ func TestBrakeManualRelease(t *testing.T) {
 	if _, err := b.c.ReleaseBrake(ctx, brakeAdmin("bob"), "again"); err != nil {
 		t.Fatal(err)
 	}
-	calls, events := log.snapshot()
-	if calls != 1 || len(events) != 1 {
-		t.Fatalf("action log: %d calls %+v, want one event", calls, events)
+	// The cell's log starts with the release: its started event, then one
+	// event for alice's release and none for bob's retry.
+	page := b.c.ActionLogSince(0, 0)
+	if len(page.Events) != 2 || page.Events[0].Action != ActionLogStarted || page.Last != 2 {
+		t.Fatalf("action log = %+v, want started + one release", page)
 	}
-	for seq, ev := range events {
-		if seq == 0 || ev.Seq != seq || ev.Actor != "alice" || ev.Action != ActionLogBrakeRelease {
-			t.Fatalf("event = %+v", ev)
-		}
+	if ev := page.Events[1]; ev.Seq != 2 || ev.Actor != "alice" || ev.Action != ActionLogBrakeRelease || ev.Phase != ActionLogPhaseInApply {
+		t.Fatalf("event = %+v", ev)
 	}
 	if brakeReleases.Value()-releasesBefore != 1 || b.c.fsm.brakeRecord().Release.By != "alice" {
 		t.Fatal("the retry counted as a second release")
@@ -436,8 +434,8 @@ func TestBrakeManualRelease(t *testing.T) {
 	if _, err := b.c.ReleaseBrake(ctx, brakeAdmin(long), "zone eu-1b too"); err != nil {
 		t.Fatal(err)
 	}
-	if calls, events := log.snapshot(); calls != 2 || len(events) != 2 {
-		t.Fatalf("action log after a second release: %d calls, %d events", calls, len(events))
+	if got := brakeReleaseEvents(b.c.fsm); len(got) != 2 || len(got[1].Actor) != maxActionLogLine {
+		t.Fatalf("action log after a second release: %+v", got)
 	}
 	if by := b.c.fsm.brakeRecord().Release.By; len(by) != maxBrakeByLen {
 		t.Fatalf("the actor kept %d bytes, want %d", len(by), maxBrakeByLen)

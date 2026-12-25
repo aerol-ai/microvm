@@ -1,21 +1,53 @@
 package caddymod
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 // Tests never depend on the machine they run on: its interface addresses are
-// a documentation address, unless a test sets its own.
+// a documentation address, unless a test sets its own, and an owner's name
+// is never sent to the system resolver (fakeOwnerNames answers it).
 func TestMain(m *testing.M) {
 	nodeAddrs = &addrSet{now: time.Now, list: func() ([]net.Addr, error) {
 		return []net.Addr{&net.IPNet{IP: net.ParseIP("192.0.2.1"), Mask: net.CIDRMask(24, 32)}}, nil
 	}}
+	lookupOwnerName = func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		return nil, fmt.Errorf("test resolved %s without fakeOwnerNames", host)
+	}
 	os.Exit(m.Run())
+}
+
+// fakeOwnerNames answers owner names from zone for the test (a name not in
+// it is not found) and counts the lookups.
+func fakeOwnerNames(t testing.TB, zone map[string][]string) *atomic.Int64 {
+	t.Helper()
+	n := new(atomic.Int64)
+	prev := lookupOwnerName
+	lookupOwnerName = func(_ context.Context, network, host string) ([]netip.Addr, error) {
+		n.Add(1)
+		if network != "ip" {
+			return nil, fmt.Errorf("network %q, want ip (both families, in the resolver's order)", network)
+		}
+		ips, ok := zone[host]
+		if !ok {
+			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		}
+		out := make([]netip.Addr, 0, len(ips))
+		for _, ip := range ips {
+			out = append(out, netip.MustParseAddr(ip))
+		}
+		return out, nil
+	}
+	t.Cleanup(func() { lookupOwnerName = prev })
+	return n
 }
 
 // allowLoopbackSandbox lets a test's stand-in sandbox, which can only listen

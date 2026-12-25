@@ -129,6 +129,7 @@ func TestDataPlaneDashboardMetricsAreRegistered(t *testing.T) {
 		"Certificates",
 		"Edge",
 		"Failover brake (control cell)",
+		"Cell generation (after a restore)",
 	} {
 		t.Run(row, func(t *testing.T) {
 			rowMetricsRegistered(t, "d12-data-plane.json", row)

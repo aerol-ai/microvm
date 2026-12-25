@@ -477,7 +477,9 @@ type status struct {
 	// Refused counts answers the module would not dial: for the upstream
 	// source, not a sandbox's address (sandboxAddress), served the fallback
 	// instead; for the layer4 handler, this node's own non-loopback address
-	// (l4Dialable), closed.
+	// (l4Dialable), or an owner name with only such addresses (one per
+	// connection), closed. The handler's Errors also count an owner name
+	// the system resolver could not resolve.
 	Refused int64 `json:"refused"`
 }
 

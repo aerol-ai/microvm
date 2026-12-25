@@ -56,8 +56,8 @@ import (
 // The manual release (ER3, D23) is a named person's: the customer's admin
 // (fleet.admin) or Aerol's fleet manager (a fleet ticket for
 // cluster.brake-release), never a node, a background loop or the shared
-// operator token. It needs a reason, and writes one action-log
-// event through ActionLog, the seam Phase 4g fills.
+// operator token. It needs a reason. On a remote cell it writes one
+// action-log event, in the apply that frees the nodes (fsm_action_log.go).
 
 const (
 	opSetBrake     opCode = 57 // the leader holds or frees the mass-death brake
@@ -215,34 +215,7 @@ type brakeReleaseApplyResult struct {
 	Changed bool
 }
 
-// ActionLogEvent is one admin action on the cell, for the customer's
-// action log (Phase 4g).
-type ActionLogEvent struct {
-	Seq    uint64    `json:"seq"`
-	At     time.Time `json:"at"`
-	Action string    `json:"action"`
-	Actor  string    `json:"actor"`
-	// ActorKind is the actor's credential kind (BrakeActor.Kind):
-	// fleet_ticket for the fleet manager, any other kind for the
-	// customer's people.
-	ActorKind string   `json:"actor_kind,omitempty"`
-	Target    string   `json:"target,omitempty"`
-	Reason    string   `json:"reason,omitempty"`
-	Nodes     []string `json:"nodes,omitempty"`
-}
-
-// ActionLogBrakeRelease is the manual release's action name.
-const ActionLogBrakeRelease = "cluster.brake.release"
-
-// ActionLog is the seam Phase 4g fills with its Raft-ordered outbox. The FSM
-// calls Record inside the apply that carries the action, on every server,
-// and again with the same Seq when a server replays its log, so an
-// implementation keeps one event per Seq. Record runs under the FSM lock:
-// it must not block or call into the cluster. Until 4g lands no log is
-// set; the release stays in BrakeRecord.Release and in the audit log.
-type ActionLog interface {
-	Record(ActionLogEvent)
-}
+func (r brakeReleaseApplyResult) unchangedForActionLog() bool { return !r.Changed }
 
 // BrakeEvent is a brake change for the audit log: "held", "cleared" or
 // "released".
@@ -892,6 +865,14 @@ func (c *Cluster) applyLeaderOnlyOp(ctx context.Context, cmd command) (any, erro
 	if err != nil {
 		return nil, fmt.Errorf("cluster: encode command: %w", err)
 	}
+	// The leader's admission, as on the other ways in: it bounds a release's
+	// stamp, drops it if the gate closed since actionLogStamp, and sets its
+	// time. The brake's stamp always names its action and actor, so this
+	// never refuses a brake op; a command with no stamp passes at its first
+	// check.
+	if payload, _, err = c.admitActionLog(payload, cmd, true); err != nil {
+		return nil, err
+	}
 	return c.applyEncodedLocalResult(ctx, payload)
 }
 
@@ -931,7 +912,9 @@ func (c *Cluster) ReleaseBrake(ctx context.Context, by BrakeActor, reason string
 	now := time.Now().UTC()
 	rel := BrakeRelease{By: label, ByKind: by.Kind, ByID: by.ID, Reason: reason, At: now,
 		Until: now.Add(c.brake.releaseSpan()), Nodes: nodes}
-	res, err := c.applyLeaderOnlyOp(ctx, command{Op: opReleaseBrake, BrakeRelease: &rel})
+	stamp := c.actionLogStamp(ActionLogEvent{Action: ActionLogBrakeRelease, Actor: label, ActorKind: by.Kind,
+		Target: "cluster", Reason: reason, Nodes: nodes}, now)
+	res, err := c.applyLeaderOnlyOp(ctx, command{Op: opReleaseBrake, BrakeRelease: &rel, ActionLogStamp: stamp})
 	if err != nil {
 		return BrakeStatus{}, err
 	}
@@ -972,9 +955,6 @@ func (c *Cluster) BrakeStatus() BrakeStatus {
 	slices.SortFunc(st.HeldNodes, func(a, b BrakeHeldNode) int { return strings.Compare(a.NodeID, b.NodeID) })
 	return st
 }
-
-// SetActionLog sets the seam the brake release writes its event to.
-func (c *Cluster) SetActionLog(l ActionLog) { c.fsm.setActionLog(l) }
 
 // applySetBrakeLocked holds or frees the brake. A change to the state it
 // already has is a no-op, so a leader that retries after a commit it did
@@ -1046,10 +1026,6 @@ func (f *placementFSM) applyReleaseBrakeLocked(cmd command, index uint64) any {
 	r.Seq = index
 	r.Nodes = slices.Clone(rel.Nodes)
 	f.brake.ReleasedUntil, f.brake.Release = r.Until, &r
-	if f.actionLog != nil {
-		f.actionLog.Record(ActionLogEvent{Seq: index, At: r.At, Action: ActionLogBrakeRelease, Actor: r.By, ActorKind: r.ByKind,
-			Target: "cluster", Reason: r.Reason, Nodes: slices.Clone(r.Nodes)})
-	}
 	return brakeReleaseApplyResult{Changed: true}
 }
 
@@ -1086,10 +1062,4 @@ func (f *placementFSM) restoreBrakeLocked(rec *BrakeRecord) {
 	if rec != nil {
 		f.brake = *rec
 	}
-}
-
-func (f *placementFSM) setActionLog(l ActionLog) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.actionLog = l
 }
