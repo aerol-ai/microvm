@@ -96,7 +96,8 @@ var orchestratorRoutes = map[routetable.Listener][]string{
 		"GET /v1/cluster/internal/upgrade-prepare", // upgrade prepare
 		"GET /v1/cluster/nodes/{id}/upgrade",       // rollout steps
 		"POST /v1/cluster/internal/upgrade-prepare",
-		"POST /v1/cluster/nodes/{id}/move", // evacuate
+		"POST /v1/cluster/nodes/{id}/move",          // evacuate
+		"POST /v1/cluster/nodes/{id}/restore-holds", // unplaced keep and delete
 		"POST /v1/cluster/nodes/{id}/upgrade",
 	},
 	// The catch-all hands the call to the API handler, which walls it on
@@ -418,8 +419,8 @@ func TestOrchestratorWallOverEveryRoute(t *testing.T) {
 				walled++
 			}
 		}
-		if walled < 200 || allowed != 6 {
-			t.Fatalf("%s node: %d calls walled, %d allowed; want every route walled but the 6 commands", role, walled, allowed)
+		if walled < 200 || allowed != 7 {
+			t.Fatalf("%s node: %d calls walled, %d allowed; want every route walled but the 7 commands", role, walled, allowed)
 		}
 	}
 }

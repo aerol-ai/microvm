@@ -881,6 +881,14 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		if withMoves, ok := clusterClient.(interface{ AttachMoveHandler(cluster.MoveHandler) }); ok {
 			withMoves.AttachMoveHandler(svc)
 		}
+		// The same for the admin's keep and delete of a copy a mixed-role
+		// server holds after a restore; a worker serves the leader's
+		// restore-hold route straight from the service.
+		if withHolds, ok := clusterClient.(interface {
+			AttachRestoreHoldHandler(cluster.RestoreHoldHandler)
+		}); ok {
+			withHolds.AttachRestoreHoldHandler(svc)
+		}
 		// Phase 6 PR-D: template-aware placement. The capacity lease
 		// cache asks the service for the local "ready" template
 		// inventory at every heartbeat tick; the result is overlaid

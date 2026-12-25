@@ -162,6 +162,13 @@ type Cluster struct {
 	// restoredFrozenSeen is when this server first counted frozen rows
 	// under the current cell id, for the age gauge.
 	restoredFrozenSeen restoredFrozenSeen
+	// restoreHolds is the holder side of the admin's keep and delete
+	// (unplaced_decide.go), for the rows this server holds itself.
+	restoreHolds atomic.Pointer[RestoreHoldHandler]
+	// unplacedBusy is the sandboxes a keep or delete is deciding on this
+	// leader now. A keep and a delete of one sandbox at once could
+	// otherwise both act: the cell placing a copy its holder destroys.
+	unplacedBusy sync.Map
 	// capacityLeases holds authenticated worker capacity heartbeats used by
 	// SelectPlacement. Gossip carries identity only; placement requires a
 	// fresh lease before a worker can receive new sandboxes.
@@ -1911,6 +1918,12 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 		// route's person check and the link rule; a raw forward could pause
 		// a cell's creates, or grant cut-off budget, as a node.
 		return errCreateControlOpNotForwardable
+	}
+	if cmd.Op == opAdminEndFreeze {
+		// Only the leader's unplaced admin route proposes it, after its
+		// person and version checks (unplaced_decide.go); a raw forward
+		// could end the freeze of, or delete, any restored row.
+		return errAdminEndFreezeNotForwardable
 	}
 	if isCutoffShareOp(cmd.Op) {
 		// Only the leader's share code proposes these, after its own

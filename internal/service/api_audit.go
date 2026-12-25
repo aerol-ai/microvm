@@ -414,6 +414,10 @@ const (
 	// was away, or one nothing proves is still live.
 	systemActionClusterDeleted  = "cluster.deleted_while_away"
 	systemActionClusterUnproven = "cluster.unproven_while_away"
+	// After a restore, the admin kept or deleted this node's held copy
+	// from the unplaced list (restore_hold_decide.go).
+	systemActionUnplacedKeep   = "cluster.unplaced_keep"
+	systemActionUnplacedDelete = "cluster.unplaced_delete"
 	// A sandbox running across a restart whose stored mounts the allow
 	// lists refuse (mount_tool_options.go): its mounts kept as they ran
 	// until its next start, which is refused, or torn down. The reason

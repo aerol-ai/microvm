@@ -265,13 +265,51 @@ the cell (no `instance`) when frozen rows wait. The critical alert
 2. Ask the sandbox's owner (its team) whether they still need it. A
    sandbox made after the backup may hold work that exists nowhere else.
 
-3. End each wait. Any of these ends a hold on a worker:
+3. End each wait. Keep or delete it:
+
+   ```
+   aerolvm unplaced keep <sandbox>...
+   aerolvm unplaced delete <sandbox>...
+   ```
+
+   `--node` and `--reason` in place of names act on every line they
+   match. Both ask first (`--yes` skips the question) and need an admin
+   who is a named person: an API token or single sign-on, not the
+   operator token.
+
+   | Line | `keep` | `delete` |
+   |---|---|---|
+   | `node` | The cell places this copy on that node; the node ends its hold. The sandbox runs on as it was. | The node destroys its copy. A cell row of another copy stays. |
+   | `cell` | The row's freeze ends: the normal failover takes it from here, as for any dead node. | The cell deletes the row and its lifetime. |
+
+   Each line prints its outcome. `kept`, `released`, `deleted`,
+   `destroyed`, `already_gone` and `not_frozen` mean done; running the
+   same command again answers these too. The others:
+
+   | Outcome | What to do |
+   |---|---|
+   | `row_changed`, `generation_changed` | The line changed after the list was read. List again, then decide again. |
+   | `two_copies` | Two nodes hold the sandbox. Delete one copy, then keep the other. |
+   | `pending` | The node has not checked it yet. Wait a few minutes. |
+   | `kept_hold_open` | The cell keeps it, but the node did not end its hold yet. Keep it again. |
+   | `holder_unreachable` | The node did not answer, or runs an older release. Nothing changed on it. Try again when it is back. |
+   | `no_incarnation` | The copy has no lifetime id, so the cell cannot adopt it and no delete can keep its audit record. Ask the owner. |
+   | `lifetime_deleted`, `other_tenant`, `deleting` | The cell refuses the keep: that lifetime was deleted, the id is another tenant's, or a delete is under way. Delete the copy instead. |
+   | `busy` | Another keep or delete of the sandbox is running. List again when it ends. |
+
+   Every line goes in the cluster's action log (`cluster.unplaced.keep`,
+   `cluster.unplaced.delete`) with the sandbox, the node, the outcome and
+   your name, also when nothing changed. The node that holds the copy logs
+   each call too (`cluster: restore hold action asked by the cell`), with
+   the call id, so the node's own logs show what was asked of it.
+
+   These also end a hold on a worker:
    - The owner deletes the sandbox. That is their decision.
    - The sandbox's own lifetime timer ends it.
    - Its runtime is gone on the worker: the hold keeps nothing then.
 
-   A frozen row ends when its node confirms that it runs that copy, or
-   when the owner deletes the sandbox. Deleting a dead node does not end
+   A frozen row also ends when its node confirms that it runs that copy,
+   or when the owner deletes the sandbox. Deleting a dead node does not end
    its rows' freeze: the cell still cannot prove the sandbox is gone.
 
 4. Check that the list is shorter. A worker sends its list within 30

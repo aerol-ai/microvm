@@ -396,8 +396,13 @@ When the cluster's servers are restored from a backup, the backup may not know a
 | See the sandboxes that wait, and why | `aerolvm unplaced list` |
 | See only one node's | `aerolvm unplaced list --node worker-3` |
 | See only one reason | `aerolvm unplaced list --reason unplaced` |
+| Keep a sandbox where it runs | `aerolvm unplaced keep sb-123` |
+| Delete a sandbox that waits | `aerolvm unplaced delete sb-123` |
+| Delete every sandbox one node holds | `aerolvm unplaced delete --node worker-3` |
 
-Each line shows the node that has the sandbox, why it waits, its team, whether it runs and how long it has waited. `--json` prints all of it. The list needs an admin. The [backup and restore runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#restore-holds-waiting-sandboxdrestoreholdswaiting) says what each reason means and how to clear it.
+Each line shows the node that has the sandbox, why it waits, its team, whether it runs and how long it has waited. `--json` prints all of it. The list needs an admin.
+
+`keep` and `delete` read the list first, then act on the sandboxes you name, or on every line `--node` and `--reason` match. They ask before they change anything; `--yes` skips the question. Keep leaves a sandbox running where it is and adds it back to the cluster. Delete destroys that node's copy, or the cluster's record when only the cluster has it. If a line changed after the list was read, it is refused and nothing happens to it: list again and decide again. Each line prints what happened, and goes in the cluster's action log with your name. Both need an admin who is a named person, like a brake release. The [backup and restore runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#restore-holds-waiting-sandboxdrestoreholdswaiting) says what each reason means and how to clear it.
 
 ### Add a node
 

@@ -1449,6 +1449,38 @@ the leader's in-flight limit (section 10, P3-7).
   slots, and the first failure ends the batch (C1 review, P3-2).
 - Keep and delete are C3b: the keep through the cut-off register's keep
   (#2131), and the end of a freeze with no holder through a new admin op.
+- **C3b as built** (`internal/cluster/unplaced_decide.go`, the holder in
+  `internal/service/restore_hold_decide.go`). A cell row's keep or delete
+  is `opAdminEndFreeze` (op 75, its own gate `adminEndFreezeFSMOpsVersion`):
+  a compare-and-set on the list's id, `Version` and incarnation, honored
+  only at that active version, and refused on every forward path. Its
+  delete is `opDelete`'s own apply in the same entry, so no failover moves
+  the row in between. A node row goes to its holder over an internal
+  route: the holder checks its open hold and reads the cell strictly
+  before it acts. Changes from 11.5:
+  - **No cell delete record for a held copy** (coordinator, keep/delete
+    calls). A tombstone for an id the cell never had is state for
+    nothing. The bank's record is the leader's action-log event, one per
+    row: the sandbox, the node, the outcome (`destroyed`, `already_gone`,
+    `holder_unreachable`, ...) and the person. A copy the cell places
+    elsewhere goes as a stale local copy; the cell's row stays.
+  - **A stale row answers per row, not 409.** The call answers 200 with
+    each row's outcome (`row_changed`, `generation_changed`), and the
+    CLI exits 1 while any row is not done.
+  - **One call per sandbox at a time on the leader** (`busy`): a keep and
+    a delete of one sandbox at once could both act.
+  - **`no_incarnation`**: a copy with no lifetime id is neither kept (the
+    cell cannot adopt it) nor deleted (no destroy can keep its audit
+    record).
+  - **The holder's route is a cell-to-node command** (coordinator, B): on
+    a remote cell the leader is an orchestrator node, so a `peer` row
+    would leave node rows there with no way to clear them. The node acts
+    only on its own open hold under the cell's id, reads the cell
+    strictly before a delete, answers only the hold's record and the
+    spec the cell keeps for every placed sandbox, and logs every call
+    with the call id and the admin the cell names. At most, a cell could
+    delete a held copy it claims is not placed: the power move release
+    already has.
 
 ### 11.5 How a hold ends: the admin or a local fact, never the cell or a timeout
 

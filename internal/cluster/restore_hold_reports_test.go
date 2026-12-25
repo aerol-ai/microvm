@@ -7,6 +7,7 @@ import (
 	"expvar"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"reflect"
 	"slices"
@@ -231,7 +232,10 @@ func unplacedCell(t *testing.T) *Cluster {
 		}
 	}
 	apply(genChangeCmd(genBoot(a)))
-	for id, owner := range map[string]string{"sb-held": "wkr-1", "sb-nothere": "wkr-1", "sb-dead": "wkr-dead", "sb-denied": "wkr-denied", "sb-orphan": "wkr-x", "sb-del": "wkr-1"} {
+	owners := map[string]string{"sb-held": "wkr-1", "sb-nothere": "wkr-1", "sb-dead": "wkr-dead", "sb-denied": "wkr-denied", "sb-orphan": "wkr-x", "sb-del": "wkr-1"}
+	// In a fixed order, so two cells built here are the same log.
+	for _, id := range slices.Sorted(maps.Keys(owners)) {
+		owner := owners[id]
 		cmd := command{Op: opPlace, SandboxID: id, OwnerNodeID: owner, IncarnationID: "inc-" + id, OwnerRef: "acct-1"}
 		if id == "sb-orphan" {
 			// A failover sandbox: its orphan waits in the failover backlog.

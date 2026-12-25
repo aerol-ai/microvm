@@ -223,6 +223,39 @@ func TestStartRestoreHoldReport(t *testing.T) {
 	}
 }
 
+// cancelGenCluster ends the tick's context when the tick reads the cell's
+// id: every store read after that fails.
+type cancelGenCluster struct {
+	*reportCluster
+	cancel context.CancelFunc
+}
+
+func (c *cancelGenCluster) CellGeneration() string {
+	c.cancel()
+	return c.reportCluster.CellGeneration()
+}
+
+// TestRestoreHoldReportStoreReads: a store read that fails after the
+// holds are read sends nothing and leaves the digest, so the next tick
+// tries again: with holds (the sandbox list) and without (the ever-held
+// read).
+func TestRestoreHoldReportStoreReads(t *testing.T) {
+	for _, held := range []bool{true, false} {
+		svc, st, _ := newServiceRuntimeHarness(t, &recordingRuntime{})
+		if held {
+			holdAfterReset(t, st, map[string]string{"sb-1": "inc-1"})
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		c := &cancelGenCluster{reportCluster: newReportCluster(genB), cancel: cancel}
+		var rep restoreHoldReporter
+		failed := restoreMetric(restoreHoldReports, "store")
+		svc.restoreHoldReportTick(ctx, c, &rep, time.Now())
+		if len(c.reports()) != 0 || rep.known || restoreMetric(restoreHoldReports, "store") != failed+1 {
+			t.Fatalf("held=%v: sent %v, known %v, store failures %d", held, c.reports(), rep.known, restoreMetric(restoreHoldReports, "store")-failed)
+		}
+	}
+}
+
 // The unknown-incarnation reason (C1 review, P3-3) is set by the release
 // pass for a row placed here with no incarnation to compare.
 func TestRestoreHoldReleaseUnknownIncarnation(t *testing.T) {

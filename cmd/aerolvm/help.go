@@ -585,9 +585,11 @@ fleet ticket. The operator token is refused. Exit 1 when the brake holds
 nothing to release.
 `
 
-const unplacedHelp = `List the sandboxes a restore left for you to decide.
+const unplacedHelp = `List, keep or delete the sandboxes a restore left for you to decide.
 
 Usage: aerolvm unplaced [list] [--node <name>] [--reason <reason>] [--json]
+       aerolvm unplaced keep <sandbox>... [--node <name>] [--reason <reason>] [--yes]
+       aerolvm unplaced delete <sandbox>... [--node <name>] [--reason <reason>] [--yes]
 
 After the cluster's servers are restored from a backup, the backup may
 not know about sandboxes made, moved or deleted after it was taken. The
@@ -607,8 +609,30 @@ FROM is who reported it: "node" (the node has the sandbox) or "cell" (only
 the cell's record has it). --node and --reason narrow the list. Past 1,000
 on one node, the node lists the first 1,000 and the count of the rest.
 
-Read only. Needs an admin. Prints nothing to decide on a cell that was not
-restored.
+keep and delete act on rows of the list: the sandboxes you name, or every
+row --node and --reason match. They read the list first and send each row
+as it showed it, so a row that changed since is refused (row_changed), not
+acted on. They ask first; --yes skips the question, and is needed off a
+terminal.
+
+  keep, node row    the cell places the node's copy on that node, and the
+                    node ends its hold. The sandbox runs on as it was.
+  keep, cell row    the cell's record is let go: the normal failover takes
+                    it from here, as for any dead node.
+  delete, node row  the node destroys its copy. A record the cell has of
+                    another copy stays.
+  delete, cell row  the cell's record and its lifetime are deleted.
+
+Each row prints its outcome. kept, released, deleted, destroyed,
+already_gone and not_frozen are done (a retry answers these too); any
+other outcome exits 1. Two nodes with one sandbox answer two_copies to a
+keep: delete one first. Each row goes in the cluster's action log with
+the sandbox, the node, the outcome and your name.
+
+list is read only. Needs an admin. keep and delete need an admin who is a
+named person: an API token (avm_) or single sign-on. The operator token
+is refused. They need every server on this release (aerolvm upgrade
+finalize).
 `
 
 const createControlHelp = `Show, pause or resume new creates on the whole cluster.
