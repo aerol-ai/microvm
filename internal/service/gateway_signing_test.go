@@ -399,7 +399,7 @@ func TestRemoteCellTokens(t *testing.T) {
 
 	// The orchestrator: it refuses to sign, and holds no key to check with.
 	server, _, _ := testTokenService(t, time.Hour)
-	server.cfg = controlRingCfg()
+	server.useConfig(controlRingCfg())
 	if _, err := server.SignSandboxTokenFor(ctx, "wkr-1", false, []byte(`{}`)); !errors.Is(err, ErrSignedAtGateways) {
 		t.Fatalf("a remote cell's server signed: %v", err)
 	}

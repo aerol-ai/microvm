@@ -522,7 +522,7 @@ func TestControlNodeSealsNoData(t *testing.T) {
 // of the cell (the hard cut, gateway_signing.go).
 func TestSplitCellTokens(t *testing.T) {
 	server, worker, srv, _, st := signingPair(t)
-	server.cfg = controlRingCfg()
+	server.useConfig(controlRingCfg())
 	worker.cfg = dataRingCfg()
 	worker.cipher = newTestCipher(t) // the customer's own ring
 	ctx := teamCtx("payments")

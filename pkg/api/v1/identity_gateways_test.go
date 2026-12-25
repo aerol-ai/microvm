@@ -53,12 +53,19 @@ func (c *identityCellCluster) WriteIdentity(context.Context, cluster.IdentityWri
 // Secret once), or, with role worker or server, a node that keeps none.
 func identityNode(t *testing.T, role string, synced bool) *handlers {
 	t.Helper()
+	return identityNodeWith(t, role, synced, edgeIssuer)
+}
+
+// identityNodeWith is identityNode with its own issuer URL; "" is a node
+// with cloud identity off.
+func identityNodeWith(t *testing.T, role string, synced bool, issuer string) *handlers {
+	t.Helper()
 	ring, err := secrets.NewCipher("", filepath.Join(t.TempDir(), "key"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg := config.Config{EnableCluster: true, NodeRole: role, ClusterOrchestratorRemote: true, SandboxTokenMaxTTL: time.Hour,
-		IdentityIssuerURL: edgeIssuer, IdentityKeyLead: cloudidentity.MinNextKeyLead}
+		IdentityIssuerURL: issuer, IdentityKeyLead: cloudidentity.MinNextKeyLead}
 	if role == config.NodeRoleServer {
 		cfg.ClusterOrchestratorRemote, cfg.ClusterLinkListenAddr = false, "127.0.0.1:7443"
 	}
@@ -120,6 +127,11 @@ func TestIdentitySignRouteAtAGateway(t *testing.T) {
 	}
 	if rr := signIdentityAt(identityNode(t, config.NodeRoleIngress, false), "wkr-1", cluster.JoinRoleWorker); rr.Code != http.StatusServiceUnavailable {
 		t.Fatalf("a gateway with no state = %d %s", rr.Code, rr.Body.String())
+	}
+	// A gateway with identity off, in a cell part-way through turning it
+	// on: 503, so the worker tries the next gateway (a 404 stops it).
+	if rr := signIdentityAt(identityNodeWith(t, config.NodeRoleIngress, true, ""), "wkr-1", cluster.JoinRoleWorker); rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a gateway with identity off = %d %s", rr.Code, rr.Body.String())
 	}
 	if rr := signIdentityAt(identityNode(t, config.NodeRoleServer, false), "wkr-1", cluster.JoinRoleWorker); rr.Code != http.StatusForbidden {
 		t.Fatalf("a remote cell's server = %d %s", rr.Code, rr.Body.String())

@@ -51,15 +51,18 @@ import (
 var ErrIdentityAtGateways = errors.New("in a remote cell the customer's gateways keep the cloud-identity keys, not this node")
 
 // errGatewayIdentityOff is an identity sign call to a remote cell's node
-// that cannot sign one now: not a signer gateway, no key it may use, or
-// the sandbox's owner out of reach. The route answers 503, and the worker
-// tries the next gateway.
+// that cannot sign one now: not a signer gateway, cloud identity off on
+// this gateway (a cell part-way through turning it on), no key it may
+// use, or the sandbox's owner out of reach. The route answers 503, and
+// the worker tries the next gateway.
 var errGatewayIdentityOff = errors.New("this gateway does not sign cloud-identity tokens now")
 
 // identityKeysAtGateways reports whether this node is in a remote cell,
-// where only the gateways keep identity keys.
+// where only the gateways keep identity keys. An identity push asks it in
+// the background, so it reads the remote-cell flag New took, not a copy
+// of the whole Config (remoteCell).
 func (s *Service) identityKeysAtGateways() bool {
-	return s.cfg.RemoteCell() || s.remoteDataNode()
+	return s.remoteCell || s.remoteDataNode()
 }
 
 // IdentityKeysAtGateways is identityKeysAtGateways for pkg/api and
@@ -123,7 +126,9 @@ func (s *Service) rotateIdentityKeyAtGateway(ctx context.Context, ifActive strin
 // data ring signed, which the worker checks the token with.
 func (s *Service) SignIdentityTokenAtGatewayFor(ctx context.Context, peerID, peerRole string, req cluster.IdentityTokenSignRequest) (cluster.IdentityTokenSignResponse, error) {
 	if !s.IdentityEnabled() {
-		return cluster.IdentityTokenSignResponse{}, ErrIdentityDisabled
+		// Not ErrIdentityDisabled (404): the worker would stop at this
+		// gateway, though another one may sign.
+		return cluster.IdentityTokenSignResponse{}, fmt.Errorf("%w: cloud identity is off on this gateway", errGatewayIdentityOff)
 	}
 	g := s.identitySignerGateway()
 	if g == nil {
