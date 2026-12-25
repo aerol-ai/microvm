@@ -300,7 +300,7 @@ func (s *Service) signSandboxToken(ctx context.Context, c sandboxtoken.Claims) (
 // the sandbox's, and that the lifetime and issue time are ones this server
 // would give. It signs with the servers' key, which the owner does not hold.
 func (s *Service) SignSandboxTokenFor(ctx context.Context, peerID string, peerIsServer bool, raw []byte) (cluster.SandboxTokenSignResponse, error) {
-	if s.cfg.RemoteCell() {
+	if s.remoteCell {
 		// The hard cut (gateway_signing.go): no node of the cell takes a
 		// server's token, so a remote cell's server signs none.
 		return cluster.SandboxTokenSignResponse{}, ErrSignedAtGateways
