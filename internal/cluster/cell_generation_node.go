@@ -323,22 +323,25 @@ type carryBaseWrite struct {
 }
 
 // carryBase is the base a reset stores: the token copy, with the carry
-// cut. None for an adopt, a node without a copy, or a store that keeps no
-// bases. Called under g.mu.
+// cut. None for an adopt or a store that keeps no bases. A node without a
+// copy (it restarted before a reset's walk landed) stores the cut alone,
+// which moves a base already stored to the new id: the walk reads only
+// its own generation's base. Called under g.mu.
 func (g *nodeCellGeneration) carryBase(reset bool, cut, prevRootCut, rootCut string) (carryBaseWrite, bool) {
 	if !reset || g.store == nil {
 		return carryBaseWrite{}, false
 	}
 	bs, ok := g.store.(CellGenerationCarryBaseStore)
-	src := g.tokenCopy.Load()
-	if !ok || src == nil {
-		return carryBaseWrite{}, false
-	}
-	cp, ok := (*src)()
 	if !ok {
 		return carryBaseWrite{}, false
 	}
-	return carryBaseWrite{store: bs, base: CellGenerationCarryBase{CellGenerationTokenCopy: cp, Cut: carryCut(cut, prevRootCut, rootCut)}}, true
+	base := CellGenerationCarryBase{Cut: carryCut(cut, prevRootCut, rootCut), CutOnly: true}
+	if src := g.tokenCopy.Load(); src != nil {
+		if cp, ok := (*src)(); ok {
+			base.CellGenerationTokenCopy, base.CutOnly = cp, false
+		}
+	}
+	return carryBaseWrite{store: bs, base: base}, true
 }
 
 func (g *nodeCellGeneration) publish(ev CellGenerationEvent) {

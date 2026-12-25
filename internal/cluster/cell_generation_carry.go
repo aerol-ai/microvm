@@ -115,6 +115,10 @@ type CellGenerationTokenCopy struct {
 type CellGenerationCarryBase struct {
 	CellGenerationTokenCopy
 	Cut string
+	// CutOnly: the node held no copy. The store moves a base already
+	// stored to the new id with the smaller cut, and writes none when none
+	// is stored (store.CellGenerationCarryBase).
+	CutOnly bool
 }
 
 // CellGenerationCarryBaseStore is a CellGenerationStore that also keeps the

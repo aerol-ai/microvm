@@ -41,18 +41,34 @@ type CarryBase struct {
 
 // CarryStore keeps the carry in the node's database, so a node that
 // restarts in the reset window still refuses the carried tokens.
+//
+// The base is keyed by the cell generation it was confirmed with, and a
+// walk reads, commits and drops only the base of the generation it started
+// under. A newer reset's confirm moves the stored base to its own id in
+// the confirm's transaction, so a walk that a second reset overtook finds
+// no base of its generation, commits nothing and stops: it can never use
+// or drop the newer reset's base (review P2-A on #2117).
 type CarryStore interface {
-	// CarryBase returns the base a reset left; ok false with none.
-	CarryBase(ctx context.Context) (CarryBase, bool, error)
-	// CommitCarry adds ids to the carry and drops the base of
-	// generationID, in one transaction; skipped counts the ids past the
-	// carry's bound.
+	// CarryBase returns the base the reset to generationID left; ok false
+	// with none.
+	CarryBase(ctx context.Context, generationID string) (CarryBase, bool, error)
+	// CommitCarry adds ids to the carry while the base of generationID is
+	// still stored, in one transaction, and keeps the base; skipped counts
+	// the ids past the carry's bound. ErrCarryBaseGone: a newer reset
+	// moved the base, and nothing was committed.
 	CommitCarry(ctx context.Context, generationID string, ids []string) (skipped int, err error)
+	// DropCarryBase drops the base of generationID once its walk landed;
+	// a base of another id is kept.
+	DropCarryBase(ctx context.Context, generationID string) error
 	// Carried returns every carried id.
 	Carried(ctx context.Context) ([]string, error)
 	// ReleaseCarry drops ids from the carry, or every id with all.
 	ReleaseCarry(ctx context.Context, ids []string, all bool) error
 }
+
+// ErrCarryBaseGone is a CommitCarry for a generation whose base a newer
+// reset moved: the walk read a history the cell may no longer have.
+var ErrCarryBaseGone = errors.New("identity: the carry base of this cell generation is gone")
 
 var (
 	// carryoverSkipped counts resets whose carry could not be computed (the
@@ -60,7 +76,8 @@ var (
 	// runbook's re-apply step covers it.
 	carryoverSkipped = expvar.NewInt("aerolvm_cluster_generation_carryover_skipped_total")
 	// carryOverflow counts carried ids dropped past the carry's bound
-	// (100,000): the SandboxdTokenCarryOverflow alert reads it.
+	// (100,000): the SandboxdCellGenerationTokenCarryIncomplete alert reads
+	// it.
 	carryOverflow = expvar.NewInt("aerolvm_cluster_generation_carry_overflow_total")
 	// errResetDuringWalk drops a walk the mirror was reset under: it read a
 	// history the cell may no longer have. The loop waits its window and
@@ -165,7 +182,7 @@ func (m *TokenMirror) loadCarry(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	_, pending, err := m.cfg.Carry.CarryBase(ctx)
+	_, pending, err := m.cfg.Carry.CarryBase(ctx, m.cellGeneration())
 	if err != nil {
 		return err
 	}
@@ -190,18 +207,37 @@ func (m *TokenMirror) walkDelay() time.Duration {
 	return m.ResnapshotDelay()
 }
 
+// cellGeneration is the cell generation id the node confirmed; "" with
+// none, or with no cluster client that keeps one.
+func (m *TokenMirror) cellGeneration() string {
+	if m.cfg.CellGeneration == nil {
+		return ""
+	}
+	return m.cfg.CellGeneration()
+}
+
 // carryAfterWalk computes and commits the carry of a pending reset from
-// the walk's rows: the base the reset's confirm stored, read now. Nothing
-// to do without a store or a base. An unknown cut carries nothing and is
-// counted. The commit drops the base, so a crash before it recomputes the
-// carry at restart.
-func (m *TokenMirror) carryAfterWalk(ctx context.Context, rows map[string]TokenRecord) ([]string, bool, error) {
+// the walk's rows: the base the reset to gen (the walk's generation)
+// stored, read now. Nothing to do without a store or a base. An unknown
+// cut carries nothing and is counted. The base stays until the walk lands
+// (dropCarryBase), so a crash or a refused swap recomputes the same carry.
+//
+// A walk that a newer reset overtook is dropped: the newer confirm moved
+// the base to its own id (no base of gen), or the node's id is no longer
+// gen. Either way the walk read a history the cell may no longer have.
+func (m *TokenMirror) carryAfterWalk(ctx context.Context, gen string, rows map[string]TokenRecord) ([]string, bool, error) {
 	if m.cfg.Carry == nil {
 		return nil, false, nil
 	}
-	base, ok, err := m.cfg.Carry.CarryBase(ctx)
-	if err != nil || !ok {
+	base, ok, err := m.cfg.Carry.CarryBase(ctx, gen)
+	if err != nil {
 		return nil, false, err
+	}
+	if !ok {
+		if m.cellGeneration() != gen {
+			return nil, false, errResetDuringWalk
+		}
+		return nil, false, nil
 	}
 	var ids []string
 	if cut, err := strconv.ParseUint(base.Cut, 10, 64); err != nil {
@@ -211,7 +247,10 @@ func (m *TokenMirror) carryAfterWalk(ctx context.Context, rows map[string]TokenR
 	} else {
 		ids = CarriedTokens(rows, base.TokenIDs, base.Cursor, cut)
 	}
-	skipped, err := m.cfg.Carry.CommitCarry(ctx, base.GenerationID, ids)
+	skipped, err := m.cfg.Carry.CommitCarry(ctx, gen, ids)
+	if errors.Is(err, ErrCarryBaseGone) {
+		return nil, false, errResetDuringWalk
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -228,6 +267,15 @@ func (m *TokenMirror) carryAfterWalk(ctx context.Context, rows map[string]TokenR
 	}
 	m.logInfo("identity: token carry computed after a restore", "found", len(ids), "carried", len(all), "cut", base.Cut, "cursor", base.Cursor)
 	return all, true, nil
+}
+
+// dropCarryBase drops the base of gen once its walk landed. A failure
+// keeps the base: the next start walks and commits the same carry again,
+// which changes nothing.
+func (m *TokenMirror) dropCarryBase(ctx context.Context, gen string) {
+	if err := m.cfg.Carry.DropCarryBase(ctx, gen); err != nil {
+		m.logWarn("identity: could not drop the token carry base; the next start computes the same carry again", "generation", gen, "err", err)
+	}
 }
 
 // pruneCarried drops carried ids the new list no longer holds: their

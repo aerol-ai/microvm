@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -35,7 +36,7 @@ func TestCellGenerationCarryMigration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, ok, err := st.CellGenerationCarryBase(ctx); ok || err != nil {
+	if _, ok, err := st.CellGenerationCarryBase(ctx, "a"); ok || err != nil {
 		t.Fatalf("a new database holds a base: %v, %v", ok, err)
 	}
 	if ids, err := st.CellGenerationCarry(ctx); len(ids) != 0 || err != nil {
@@ -66,30 +67,55 @@ func TestConfirmCellGenerationWithCarryBase(t *testing.T) {
 	if _, err := st.ConfirmCellGeneration(ctx, "a", "none", now); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, _ := st.CellGenerationCarryBase(ctx); ok {
+	if _, ok, _ := st.CellGenerationCarryBase(ctx, "a"); ok {
 		t.Fatal("a confirm with no base wrote one")
+	}
+	// A reset on a node with no copy, and no base stored: nothing.
+	if _, err := st.ConfirmCellGenerationWithCarryBase(ctx, "a2", "none", now, &CellGenerationCarryBase{Cut: "45", CutOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := readCarryBase(ctx, st.rdb, ""); ok {
+		t.Fatal("a cut-only confirm with no base stored wrote one")
 	}
 	rec, err := st.ConfirmCellGenerationWithCarryBase(ctx, "b", "40", now, &CellGenerationCarryBase{Cursor: 90, Cut: "50", TokenIDs: []string{"tok_c", "tok_a"}})
 	if err != nil || rec.ID != "b" {
 		t.Fatalf("confirm with a base = %+v, %v", rec, err)
 	}
 	want := CellGenerationCarryBase{GenerationID: "b", Cursor: 90, Cut: "50", TokenIDs: []string{"tok_a", "tok_c"}, CreatedAt: now}
-	if got, ok, err := st.CellGenerationCarryBase(ctx); !ok || err != nil || !reflect.DeepEqual(got, want) {
+	if got, ok, err := st.CellGenerationCarryBase(ctx, "b"); !ok || err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("base = %+v, %v, %v; want %+v", got, ok, err, want)
+	}
+	// The base is keyed: another id, or none, reads nothing.
+	for _, id := range []string{"a", "", " "} {
+		if _, ok, err := st.CellGenerationCarryBase(ctx, id); ok || err != nil {
+			t.Fatalf("base of %q = %v, %v", id, ok, err)
+		}
 	}
 	// A second reset before the walk: the older copy stays, the smaller cut.
 	if _, err := st.ConfirmCellGenerationWithCarryBase(ctx, "c", "30", now, &CellGenerationCarryBase{Cursor: 120, Cut: "30", TokenIDs: []string{"tok_z"}}); err != nil {
 		t.Fatal(err)
 	}
 	want.GenerationID, want.Cut = "c", "30"
-	if got, _, _ := st.CellGenerationCarryBase(ctx); !reflect.DeepEqual(got, want) {
+	if got, _, _ := st.CellGenerationCarryBase(ctx, "c"); !reflect.DeepEqual(got, want) {
 		t.Fatalf("after a second reset: %+v, want %+v", got, want)
 	}
+	if _, ok, _ := st.CellGenerationCarryBase(ctx, "b"); ok {
+		t.Fatal("the overtaken reset's walk still reads a base")
+	}
+	// A reset on a node with no copy (it restarted before the walk) moves
+	// the stored base to the new id, with the smaller cut.
+	if _, err := st.ConfirmCellGenerationWithCarryBase(ctx, "c2", "none", now, &CellGenerationCarryBase{Cut: "20", CutOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, _ := st.CellGenerationCarryBase(ctx, "c2"); !ok || got.Cut != "20" || got.Cursor != 90 || !reflect.DeepEqual(got.TokenIDs, want.TokenIDs) {
+		t.Fatalf("a cut-only reset: %+v, %v", got, ok)
+	}
+	want.Cut = "20"
 	// A larger cut does not raise it; an unknown one wins.
 	if _, err := st.ConfirmCellGenerationWithCarryBase(ctx, "d", "none", now, &CellGenerationCarryBase{Cut: "70"}); err != nil {
 		t.Fatal(err)
 	}
-	if got, _, _ := st.CellGenerationCarryBase(ctx); got.Cut != "30" || got.GenerationID != "d" {
+	if got, _, _ := st.CellGenerationCarryBase(ctx, "d"); got.Cut != "20" || got.GenerationID != "d" {
 		t.Fatalf("a larger cut: %+v", got)
 	}
 	if _, err := st.ConfirmCellGenerationWithCarryBase(ctx, "e", "none", now, &CellGenerationCarryBase{Cut: CarryCutUnknown}); err != nil {
@@ -106,15 +132,17 @@ func TestConfirmCellGenerationWithCarryBase(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if got, ok, _ := st.CellGenerationCarryBase(ctx); !ok || got.Cut != CarryCutUnknown || got.GenerationID != "e" || got.Cursor != 90 {
+	if got, ok, _ := readCarryBase(ctx, st.rdb, ""); !ok || got.Cut != CarryCutUnknown || got.GenerationID != "e" || got.Cursor != 90 {
 		t.Fatalf("after a reopen: %+v, %v", got, ok)
 	}
 }
 
-// TestCommitCellGenerationCarry: the carry is written and the base dropped
-// in one transaction; a base of a newer reset stays for its own walk; an id
-// already carried is not counted twice; past the bound the first ids are
-// kept and the rest counted; the carry and a release survive a reopen.
+// TestCommitCellGenerationCarry: the carry is written only while the
+// walk's base is stored, and the base stays until the walk landed (review
+// P2-A on #2117); a walk whose base a newer reset moved commits nothing
+// and drops nothing; an id already carried is not counted twice; past the
+// bound the first ids are kept and the rest counted; the carry and a
+// release survive a reopen.
 func TestCommitCellGenerationCarry(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "state.db")
@@ -127,11 +155,19 @@ func TestCommitCellGenerationCarry(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A walk of an older reset lands after a newer one was confirmed.
-	if skipped, err := st.CommitCellGenerationCarry(ctx, "a", []string{"tok_1"}, now); err != nil || skipped != 0 {
-		t.Fatalf("commit = %d, %v", skipped, err)
+	for _, gen := range []string{"a", ""} {
+		if _, err := st.CommitCellGenerationCarry(ctx, gen, []string{"tok_1"}, now); !errors.Is(err, ErrCarryBaseGone) {
+			t.Fatalf("commit for %q = %v, want ErrCarryBaseGone", gen, err)
+		}
 	}
-	if _, ok, _ := st.CellGenerationCarryBase(ctx); !ok {
+	if err := st.DropCellGenerationCarryBase(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := st.CellGenerationCarryBase(ctx, "b"); !ok {
 		t.Fatal("an older walk dropped the newer reset's base")
+	}
+	if ids, _ := st.CellGenerationCarry(ctx); len(ids) != 0 {
+		t.Fatalf("an older walk committed %v", ids)
 	}
 	saved := maxCellGenerationCarry
 	maxCellGenerationCarry = 3
@@ -140,7 +176,13 @@ func TestCommitCellGenerationCarry(t *testing.T) {
 	if err != nil || skipped != 1 {
 		t.Fatalf("commit = %d skipped, %v; want 1 past the bound", skipped, err)
 	}
-	if _, ok, _ := st.CellGenerationCarryBase(ctx); ok {
+	if _, ok, _ := st.CellGenerationCarryBase(ctx, "b"); !ok {
+		t.Fatal("the commit dropped the base before its walk landed")
+	}
+	if err := st.DropCellGenerationCarryBase(ctx, "b"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := st.CellGenerationCarryBase(ctx, "b"); ok {
 		t.Fatal("the base of the landed walk is still there")
 	}
 	if ids, _ := st.CellGenerationCarry(ctx); !reflect.DeepEqual(ids, []string{"tok_1", "tok_2", "tok_3"}) {
@@ -200,8 +242,11 @@ func TestCellGenerationCarryErrors(t *testing.T) {
 	if _, err := st.db.ExecContext(ctx, `UPDATE cell_generation_carry_base SET cursor = 'x'`); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.CellGenerationCarryBase(ctx); err == nil {
+	if _, _, err := st.CellGenerationCarryBase(ctx, "a"); err == nil {
 		t.Fatal("a corrupt base read as fine")
+	}
+	if _, err := st.CommitCellGenerationCarry(ctx, "a", []string{"tok_1"}, now); err == nil || errors.Is(err, ErrCarryBaseGone) {
+		t.Fatalf("a commit over a corrupt base = %v", err)
 	}
 	if _, err := st.ConfirmCellGenerationWithCarryBase(ctx, "b", "none", now, &CellGenerationCarryBase{Cut: "3"}); err == nil {
 		t.Fatal("a confirm over a corrupt base went ahead")
@@ -239,8 +284,11 @@ func TestCellGenerationCarryErrors(t *testing.T) {
 		t.Fatalf("a confirm with no base: %+v, %v", g, err)
 	}
 	_ = st.Close()
-	if _, _, err := st.CellGenerationCarryBase(ctx); err == nil {
+	if _, _, err := st.CellGenerationCarryBase(ctx, "a"); err == nil {
 		t.Fatal("a closed store read a base")
+	}
+	if err := st.DropCellGenerationCarryBase(ctx, "a"); err == nil {
+		t.Fatal("a closed store dropped a base")
 	}
 	if _, err := st.CellGenerationCarry(ctx); err == nil {
 		t.Fatal("a closed store read the carry")

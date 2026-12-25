@@ -91,8 +91,11 @@ func (m *TokenMirror) applyUncarry(ctx context.Context, u *TokenUncarry) error {
 	if u == nil || m.cfg.CellGeneration == nil || u.GenerationID != m.cfg.CellGeneration() {
 		return nil
 	}
+	// The index is per generation: after a second restore the new
+	// history's indexes can be below an uncarry of the one before (review
+	// P2-B on #2117).
 	m.mu.RLock()
-	done := u.Index <= m.uncarryIndex
+	done := u.GenerationID == m.uncarryGeneration && u.Index <= m.uncarryIndex
 	m.mu.RUnlock()
 	if done {
 		return nil
@@ -114,6 +117,9 @@ func (m *TokenMirror) applyUncarry(ctx context.Context, u *TokenUncarry) error {
 				released++
 			}
 		}
+	}
+	if m.uncarryGeneration != u.GenerationID {
+		m.uncarryGeneration, m.uncarryIndex = u.GenerationID, 0
 	}
 	m.uncarryIndex = max(m.uncarryIndex, u.Index)
 	m.mu.Unlock()

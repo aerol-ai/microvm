@@ -168,8 +168,9 @@ func (s *fakeCarryStore) ConfirmCellGenerationWithCarryBase(ctx context.Context,
 }
 
 // TestNodeCellGenerationCarryBase (section 2.4, P3-4): a reset stores the
-// token copy and the carry cut in the confirm itself; an adopt, a node
-// with no copy, a node without a mirror and a store without bases store
+// token copy and the carry cut in the confirm itself; a node with no copy,
+// or no mirror, stores the cut alone, which moves a stored base to the new
+// id (review P2-A on #2117); an adopt and a store without bases store
 // none; a failed base write confirms nothing; the event carries the spread.
 func TestNodeCellGenerationCarryBase(t *testing.T) {
 	ctx := context.Background()
@@ -214,16 +215,17 @@ func TestNodeCellGenerationCarryBase(t *testing.T) {
 	default:
 	}
 	st.baseErr = nil
-	// No copy: a plain confirm.
+	// No copy: the cut alone.
 	have = false
-	if err := g.confirmWith(ctx, c, "none", true, "50", 0); err != nil || len(st.bases) != 1 || g.current().ID != c {
-		t.Fatalf("no copy: %v, bases %d", err, len(st.bases))
+	if err := g.confirmWith(ctx, c, "none", true, "50", 0); err != nil || len(st.bases) != 2 || g.current().ID != c ||
+		!st.bases[1].CutOnly || st.bases[1].Cut != "50" || st.bases[1].TokenIDs != nil {
+		t.Fatalf("no copy: %v, bases %+v", err, st.bases)
 	}
 	<-events
-	// No mirror at all: a plain confirm.
+	// No mirror at all: the cut alone.
 	g.tokenCopy.Store(nil)
-	if err := g.confirmWith(ctx, genID('d'), "none", true, "60", 0); err != nil || len(st.bases) != 1 {
-		t.Fatalf("a node without a mirror: %v, bases %d", err, len(st.bases))
+	if err := g.confirmWith(ctx, genID('d'), "none", true, "60", 0); err != nil || len(st.bases) != 3 || !st.bases[2].CutOnly {
+		t.Fatalf("a node without a mirror: %v, bases %+v", err, st.bases)
 	}
 	<-events
 

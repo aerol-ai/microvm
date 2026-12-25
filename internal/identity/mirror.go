@@ -256,8 +256,11 @@ type TokenMirror struct {
 	resetEpoch uint64
 	everSynced bool
 	copyCursor uint64
-	// uncarryIndex is the highest uncarry record applied (applyUncarry).
-	uncarryIndex uint64
+	// uncarryIndex is the highest uncarry record applied (applyUncarry),
+	// for uncarryGeneration: an index of one generation says nothing of
+	// another's.
+	uncarryIndex      uint64
+	uncarryGeneration string
 	// resetWindow is the next walk's wait after a reset (nanos; -1 for
 	// none); resetting is true from a reset until its walk lands.
 	resetWindow atomic.Int64
@@ -629,6 +632,11 @@ func (m *TokenMirror) requestResnapshot(since, floor uint64) {
 // resync page-walks the full list, then replays every change since the
 // lowest version any page was read at, and only then swaps the copy in.
 func (m *TokenMirror) resync(ctx context.Context) error {
+	// The generation the walk reads under, taken before the epoch: a
+	// reset confirms its id before its event moves the epoch, so a walk
+	// whose generation is already old is caught by the carry's key
+	// (carryAfterWalk), and one that started first by the epoch.
+	gen := m.cellGeneration()
 	m.mu.RLock()
 	epoch := m.resetEpoch
 	m.mu.RUnlock()
@@ -697,7 +705,7 @@ func (m *TokenMirror) resync(ctx context.Context) error {
 	if m.epochMoved(epoch) {
 		return errResetDuringWalk
 	}
-	carried, carriedOK, err := m.carryAfterWalk(ctx, rows)
+	carried, carriedOK, err := m.carryAfterWalk(ctx, gen, rows)
 	if err != nil {
 		return err
 	}
@@ -728,12 +736,19 @@ func (m *TokenMirror) resync(ctx context.Context) error {
 	// Under mu: a poll may change the rows once they are the copy. The
 	// gate never takes mu, so the order is safe.
 	m.gate.retain(rows)
-	m.mu.Unlock()
+	// Under mu too: a reset moves the epoch under mu and sets these after,
+	// so one that lands once mu is released is never cleared here (review
+	// P3-1 on #2117).
 	m.needResync.Store(false)
 	m.forced.Store(false)
+	endReset := m.resetting.Swap(false)
+	m.mu.Unlock()
 	m.markSynced()
+	if carriedOK {
+		m.dropCarryBase(ctx, gen)
+	}
 	m.pruneCarried(ctx, gone)
-	if m.resetting.Swap(false) {
+	if endReset {
 		m.notifyResetting(false)
 	}
 	// After the carry, so an uncarry of this generation lifts what the

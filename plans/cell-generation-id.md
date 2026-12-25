@@ -599,9 +599,9 @@ copy.
     So the confirm transaction (2.3) also stores the old copy's token ids
     and `H` (`cell_generation_carry_base`; 16 bytes an id, 1.6 MB at
     100,000 tokens [estimated]). The walk computes the carry from the
-    base, writes it and drops the base in one transaction. A crash in
-    between recomputes it at restart, so a crash never loses a carried
-    revoke.
+    base and writes it while the base is still stored, and drops the base
+    once the walk lands. A crash in between recomputes the same carry at
+    restart, so a crash never loses a carried revoke.
   - **The escape hatch (P2-2, PR B).** A restore that was meant to undo a
     revoke must be able to bring the token back. The admin runs
     `aerolvm token uncarry <tok_id>` or `aerolvm token uncarry --all`
@@ -619,6 +619,19 @@ copy.
     - The mirror counts its resets. A walk that a reset overtakes is
       dropped, checked before the carry and again under the lock where the
       copy is swapped.
+    - The base is keyed by the generation id it was confirmed with
+      (review P2-A on #2117). A second reset confirms its id and moves the
+      base before its event moves the mirror's count, so the count alone
+      does not stop the older walk. The walk takes its generation id when
+      it starts, and reads, commits under and drops only that id's base.
+      The commit checks in its own transaction that the base is still
+      there. A walk whose base a newer reset moved finds nothing and
+      stops. A reset on a node with no copy (it restarted before its walk
+      landed) stores the cut alone, which moves a stored base to the new
+      id with the smaller cut.
+    - A node keeps the uncarry index per generation id (review P2-B):
+      after a second restore the new history's indexes can be below an
+      uncarry of the one before.
     - A carried token that leaves the restored list (its revoke applied
       again) leaves the carry at the next walk.
     - The uncarry is `opUncarryAPITokens`. A second uncarry of the same
@@ -631,7 +644,9 @@ copy.
       index, and releases the ids in its database first.
     - The route is `POST /v1/cluster/tokens/uncarry` (fleet.admin). It is
       not in the SDKs, like the other `/v1/cluster` admin routes. It is
-      recorded like every `/v1` write.
+      recorded like every `/v1` write, and its route row is the customer
+      admin's alone: no fleet ticket opens it, since it lets revoked tokens
+      work again. An uncarry before the cell's id settles is a 409.
     - The opcode and its FSM ops version are placeholders, set when B2
       lands.
 - **Placement feed** (`internal/cluster/agent_placement_feed.go`):
@@ -1093,7 +1108,7 @@ series.
   slow node cannot hold one.
 - Past the bound the node gets `503` with `Retry-After: 2`, and tries the
   next server.
-- The sorted id list is cached per token version, so a page costs a
+- The sorted id list is kept until the next token write, so a page costs a
   binary search and the page itself. Box numbers, median of 5:
   - a 50,000-token walk took 187.9 ms before and 60.5 ms after;
   - a page read near the start took 10.9 ms before and 2.4 ms after.

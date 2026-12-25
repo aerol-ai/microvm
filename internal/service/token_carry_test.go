@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"expvar"
 	"slices"
 	"sync"
@@ -45,15 +46,18 @@ func TestTokenCarryStore(t *testing.T) {
 	st := openSealTestStore(t)
 	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
 	c := tokenCarryStore{db: st, now: func() time.Time { return now }}
-	if _, ok, err := c.CarryBase(ctx); ok || err != nil {
+	if _, ok, err := c.CarryBase(ctx, "gen-b"); ok || err != nil {
 		t.Fatalf("a new database holds a base: %v %v", ok, err)
 	}
 	if _, err := st.ConfirmCellGenerationWithCarryBase(ctx, "gen-b", "none", now, &store.CellGenerationCarryBase{Cursor: 9, Cut: "5", TokenIDs: []string{"tok_1"}}); err != nil {
 		t.Fatal(err)
 	}
-	b, ok, err := c.CarryBase(ctx)
+	b, ok, err := c.CarryBase(ctx, "gen-b")
 	if err != nil || !ok || b.GenerationID != "gen-b" || b.Cursor != 9 || b.Cut != "5" || !slices.Equal(b.TokenIDs, []string{"tok_1"}) {
 		t.Fatalf("base = %+v, %v, %v", b, ok, err)
+	}
+	if _, err := c.CommitCarry(ctx, "gen-a", []string{"tok_2"}); !errors.Is(err, identity.ErrCarryBaseGone) {
+		t.Fatalf("a commit for another generation = %v, want identity.ErrCarryBaseGone", err)
 	}
 	if skipped, err := c.CommitCarry(ctx, "gen-b", []string{"tok_2", "tok_3"}); err != nil || skipped != 0 {
 		t.Fatalf("commit = %d, %v", skipped, err)
@@ -64,8 +68,14 @@ func TestTokenCarryStore(t *testing.T) {
 	if ids, err := c.Carried(ctx); err != nil || !slices.Equal(ids, []string{"tok_3"}) {
 		t.Fatalf("carried = %v, %v", ids, err)
 	}
-	if _, ok, _ := c.CarryBase(ctx); ok {
-		t.Fatal("the commit kept the base")
+	if _, ok, _ := c.CarryBase(ctx, "gen-b"); !ok {
+		t.Fatal("the commit dropped the base before the walk landed")
+	}
+	if err := c.DropCarryBase(ctx, "gen-b"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := c.CarryBase(ctx, "gen-b"); ok {
+		t.Fatal("the drop kept the base")
 	}
 }
 

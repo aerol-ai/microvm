@@ -19,9 +19,15 @@ import (
 //   - the base: the old copy's token ids, its cursor H and the carry cut,
 //     written in the confirm transaction, because the old copy is in
 //     memory and the walk that needs it ends later;
-//   - the carry: the ids the walk found revoked, written with the base's
-//     removal in one transaction, so a crash in between recomputes the
-//     carry at restart and never loses a carried revoke.
+//   - the carry: the ids the walk found revoked, committed only while the
+//     base of the walk's generation is still stored. The base goes once
+//     the walk lands, so a crash in between recomputes the same carry at
+//     restart and never loses a carried revoke.
+//
+// The base is keyed by the cell generation it was confirmed with. A newer
+// reset's confirm moves it to its own id in the confirm's transaction, so
+// a walk of the older generation finds none, commits nothing and drops
+// nothing (review P2-A on #2117).
 
 // MaxCellGenerationCarry bounds the carried ids (section 2.4: at most
 // 100,000 [estimated]). Past it the first ones are kept and the rest
@@ -47,7 +53,17 @@ type CellGenerationCarryBase struct {
 	// TokenIDs are the old copy's token ids.
 	TokenIDs  []string
 	CreatedAt time.Time
+	// CutOnly is a reset on a node that held no copy (it restarted before
+	// its walk landed): the confirm only moves a base already stored to
+	// the new id, with the smaller cut, and writes none when none is
+	// stored. Without it the stored base would stay under the old id,
+	// which no walk reads any more.
+	CutOnly bool
 }
+
+// ErrCarryBaseGone is a carry commit for a generation whose base is no
+// longer stored: a newer reset moved it, or its walk already landed.
+var ErrCarryBaseGone = errors.New("store: the carry base of this cell generation is gone")
 
 // ConfirmCellGenerationWithCarryBase is ConfirmCellGeneration that also
 // stores base in the same transaction (nil stores none). A base already
@@ -68,9 +84,12 @@ func (s *Store) ConfirmCellGenerationWithCarryBase(ctx context.Context, id, root
 }
 
 func writeCarryBase(ctx context.Context, tx *sql.Tx, id string, base CellGenerationCarryBase, now time.Time) error {
-	cur, ok, err := readCarryBase(ctx, tx)
+	cur, ok, err := readCarryBase(ctx, tx, "")
 	if err != nil {
 		return err
+	}
+	if base.CutOnly && !ok {
+		return nil
 	}
 	cut := strings.TrimSpace(base.Cut)
 	if ok {
@@ -101,16 +120,23 @@ func minCarryCut(a, b string) string {
 	return strconv.FormatUint(min(x, y), 10)
 }
 
-// CellGenerationCarryBase returns the stored base; ok is false with none.
-func (s *Store) CellGenerationCarryBase(ctx context.Context) (CellGenerationCarryBase, bool, error) {
-	return readCarryBase(ctx, s.rdb)
+// CellGenerationCarryBase returns the base the reset to generationID
+// stored; ok is false with none, or when the stored base is another id's.
+func (s *Store) CellGenerationCarryBase(ctx context.Context, generationID string) (CellGenerationCarryBase, bool, error) {
+	if strings.TrimSpace(generationID) == "" {
+		return CellGenerationCarryBase{}, false, nil
+	}
+	return readCarryBase(ctx, s.rdb, strings.TrimSpace(generationID))
 }
 
-func readCarryBase(ctx context.Context, q rowQuerier) (CellGenerationCarryBase, bool, error) {
+// readCarryBase reads the stored base: the one of generationID, or any
+// with "".
+func readCarryBase(ctx context.Context, q rowQuerier, generationID string) (CellGenerationCarryBase, bool, error) {
 	var b CellGenerationCarryBase
 	var cursor int64
 	var ids string
-	err := q.QueryRowContext(ctx, `SELECT generation_id, cursor, cut, token_ids, created_at FROM cell_generation_carry_base WHERE singleton = 1`).
+	err := q.QueryRowContext(ctx, `SELECT generation_id, cursor, cut, token_ids, created_at FROM cell_generation_carry_base WHERE singleton = 1 AND (? = '' OR generation_id = ?)`,
+		generationID, generationID).
 		Scan(&b.GenerationID, &cursor, &b.Cut, &ids, &b.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return CellGenerationCarryBase{}, false, nil
@@ -125,17 +151,24 @@ func readCarryBase(ctx context.Context, q rowQuerier) (CellGenerationCarryBase, 
 	return b, true, nil
 }
 
-// CommitCellGenerationCarry adds ids to the carry and drops the base of
-// generationID, in one transaction. A base of another id (a newer reset
-// confirmed while this walk ran) is kept for its own walk. Past
-// MaxCellGenerationCarry the first ids are kept; skipped is how many were
-// not.
+// CommitCellGenerationCarry adds ids to the carry while the base of
+// generationID is still stored, in one transaction, and keeps the base
+// (DropCellGenerationCarryBase drops it once the walk landed). A base of
+// another id (a newer reset confirmed while this walk ran) is
+// ErrCarryBaseGone, and nothing is committed. Past MaxCellGenerationCarry
+// the first ids are kept; skipped is how many were not.
 func (s *Store) CommitCellGenerationCarry(ctx context.Context, generationID string, ids []string, now time.Time) (skipped int, err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, fmt.Errorf("commit cell generation carry: %w", err)
 	}
 	defer tx.Rollback()
+	generationID = strings.TrimSpace(generationID)
+	if _, ok, err := readCarryBase(ctx, tx, generationID); err != nil {
+		return 0, fmt.Errorf("commit cell generation carry: %w", err)
+	} else if !ok || generationID == "" {
+		return 0, ErrCarryBaseGone
+	}
 	var held int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM cell_generation_carry`).Scan(&held); err != nil {
 		return 0, fmt.Errorf("commit cell generation carry: %w", err)
@@ -158,13 +191,19 @@ func (s *Store) CommitCellGenerationCarry(ctx context.Context, generationID stri
 			held++
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM cell_generation_carry_base WHERE singleton = 1 AND generation_id = ?`, generationID); err != nil {
-		return 0, fmt.Errorf("commit cell generation carry: %w", err)
-	}
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("commit cell generation carry: %w", err)
 	}
 	return skipped, nil
+}
+
+// DropCellGenerationCarryBase drops the base of generationID once its walk
+// landed. A base of another id is kept for its own walk.
+func (s *Store) DropCellGenerationCarryBase(ctx context.Context, generationID string) error {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM cell_generation_carry_base WHERE singleton = 1 AND generation_id = ?`, strings.TrimSpace(generationID)); err != nil {
+		return fmt.Errorf("drop cell generation carry base: %w", err)
+	}
+	return nil
 }
 
 // CellGenerationCarry returns every carried token id, in order.

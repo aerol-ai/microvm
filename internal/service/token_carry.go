@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
@@ -44,13 +45,21 @@ type tokenCarryStore struct {
 	now func() time.Time
 }
 
-func (c tokenCarryStore) CarryBase(ctx context.Context) (identity.CarryBase, bool, error) {
-	b, ok, err := c.db.CellGenerationCarryBase(ctx)
+func (c tokenCarryStore) CarryBase(ctx context.Context, generationID string) (identity.CarryBase, bool, error) {
+	b, ok, err := c.db.CellGenerationCarryBase(ctx, generationID)
 	return identity.CarryBase{GenerationID: b.GenerationID, Cursor: b.Cursor, Cut: b.Cut, TokenIDs: b.TokenIDs}, ok, err
 }
 
 func (c tokenCarryStore) CommitCarry(ctx context.Context, generationID string, ids []string) (int, error) {
-	return c.db.CommitCellGenerationCarry(ctx, generationID, ids, c.now())
+	n, err := c.db.CommitCellGenerationCarry(ctx, generationID, ids, c.now())
+	if errors.Is(err, store.ErrCarryBaseGone) {
+		return 0, identity.ErrCarryBaseGone
+	}
+	return n, err
+}
+
+func (c tokenCarryStore) DropCarryBase(ctx context.Context, generationID string) error {
+	return c.db.DropCellGenerationCarryBase(ctx, generationID)
 }
 
 func (c tokenCarryStore) Carried(ctx context.Context) ([]string, error) {

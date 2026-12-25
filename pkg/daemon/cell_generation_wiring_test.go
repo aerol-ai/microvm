@@ -65,8 +65,16 @@ func TestCellGenerationStoreAdapterCarryBase(t *testing.T) {
 	if err != nil || rec.ID != b || rec.RootCut != "40" {
 		t.Fatalf("confirm = %+v, %v", rec, err)
 	}
-	base, ok, err := st.CellGenerationCarryBase(ctx)
+	base, ok, err := st.CellGenerationCarryBase(ctx, b)
 	if err != nil || !ok || base.GenerationID != b || base.Cursor != 90 || base.Cut != "40" || !slices.Equal(base.TokenIDs, []string{"tok_1", "tok_2"}) {
 		t.Fatalf("base = %+v, %v, %v", base, ok, err)
+	}
+	// A reset on a node with no copy moves the base to the new id.
+	c := strings.Repeat("c", 32)
+	if _, err := s.ConfirmCellGenerationWithCarryBase(ctx, c, "30", time.Now(), cluster.CellGenerationCarryBase{Cut: "30", CutOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	if base, ok, _ := st.CellGenerationCarryBase(ctx, c); !ok || base.Cut != "30" || base.Cursor != 90 {
+		t.Fatalf("a cut-only reset: %+v, %v", base, ok)
 	}
 }
