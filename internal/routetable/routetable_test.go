@@ -121,6 +121,7 @@ func TestTicketRows(t *testing.T) {
 		{"DELETE /v1/cluster/join-tokens/{id}", "", false, false, false},
 		{"POST /v1/cluster/nodes/{id}/storage-retired", "", false, false, false},
 		{"POST /v1/cluster/upgrade/signing/start", "", false, false, false},
+		{"POST /v1/cluster/tokens/uncarry", "", false, false, false},
 		{"POST /v1/node/upgrade", "", false, false, false},
 	} {
 		row, ok := Lookup(API, tc.pattern)

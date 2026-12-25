@@ -44,6 +44,9 @@ type Cluster struct {
 	// (cfg.ClusterReserveApplyLimit, F28); made on first use.
 	reserveSlotsOnce sync.Once
 	reserveSlots     chan struct{}
+	// tokenPageReads counts the token page reads this server serves now
+	// (BeginAPITokenPageRead).
+	tokenPageReads atomic.Int64
 
 	// gone is the leader's "machine is gone" state (C19, node_gone.go).
 	gone goneTracker
@@ -1904,6 +1907,12 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 		// Proposed only by this leader's sign-in routes, after they
 		// checked the caller and the link; a raw forward would skip both.
 		return errSignInNotForwardable
+	}
+	if cmd.Op == opUncarryAPITokens {
+		// Only the leader's uncarry path proposes it, after its upgrade
+		// gate and with the current generation (writeTokenUncarry); a raw
+		// forward could skip the gate.
+		return errTokenUncarryOpNotForwardable
 	}
 	// What no peer may forward is refused above; what only a server may
 	// propose is refused here, by the sender's admitted role.

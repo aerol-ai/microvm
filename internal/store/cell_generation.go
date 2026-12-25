@@ -67,6 +67,12 @@ func readCellGeneration(ctx context.Context, q rowQuerier) (CellGeneration, bool
 // the same id only updates the root cut), and an id never sits in Recent
 // beside itself. It returns the record as written.
 func (s *Store) ConfirmCellGeneration(ctx context.Context, id, rootCut string, now time.Time) (CellGeneration, error) {
+	return s.confirmCellGeneration(ctx, id, rootCut, now, nil)
+}
+
+// confirmCellGeneration is ConfirmCellGeneration; also, when set, runs in
+// the same transaction before the commit (the carry base).
+func (s *Store) confirmCellGeneration(ctx context.Context, id, rootCut string, now time.Time, also func(*sql.Tx) error) (CellGeneration, error) {
 	id, rootCut = strings.TrimSpace(id), strings.TrimSpace(rootCut)
 	if id == "" || rootCut == "" {
 		return CellGeneration{}, errors.New("confirm cell generation: id and root cut are required")
@@ -99,6 +105,11 @@ func (s *Store) ConfirmCellGeneration(ctx context.Context, id, rootCut string, n
 			root_cut = excluded.root_cut, updated_at = excluded.updated_at`,
 		next.ID, string(recent), next.RootCut, next.UpdatedAt); err != nil {
 		return CellGeneration{}, fmt.Errorf("confirm cell generation: %w", err)
+	}
+	if also != nil {
+		if err := also(tx); err != nil {
+			return CellGeneration{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return CellGeneration{}, fmt.Errorf("confirm cell generation: %w", err)

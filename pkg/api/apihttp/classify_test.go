@@ -208,6 +208,7 @@ func TestClassify(t *testing.T) {
 		{"token name kept for the operator", service.ErrAPITokenNameReserved, http.StatusForbidden, 0, "", ErrKindOther},
 		{"the operator's token makes only its successor", service.ErrAPITokenOperatorSuccessorOnly, http.StatusForbidden, 0, "", ErrKindOther},
 		{"token ops not on every server", service.ErrAPITokenClusterVersion, http.StatusConflict, 0, "", ErrKindOther},
+		{"token uncarry before the id settles", service.ErrAPITokenUncarryGeneration, http.StatusConflict, 0, "", ErrKindOther},
 		{"token store unavailable", service.ErrAPITokensUnavailable, http.StatusServiceUnavailable, 5, "", ErrKindOther},
 		{"a remote cell's token made at a gateway", service.ErrAPITokenCreateAtGateway, http.StatusConflict, 0, models.ErrorCodeCreateAtGateway, ErrKindOther},
 		{"a gateway token for an Aerol caller", service.ErrAPITokenGatewayCaller, http.StatusForbidden, 0, "", ErrKindOther},

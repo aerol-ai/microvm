@@ -31,7 +31,7 @@ const (
 // it once per release that adds such a feature, and give the feature its
 // own constant naming the version that introduced it.
 const (
-	fsmOpsVersion              = 41
+	fsmOpsVersion              = 42
 	egressProfileFSMOpsVersion = 1 // opPutEgressProfile, opDeleteEgressProfile
 	// auditCallerFSMOpsVersion: audit records carry a hash-covered caller
 	// field (AuditCallerWritesAllowed).
@@ -117,7 +117,9 @@ const (
 // shares, opIssueCutoffShare, opAckCutoffShare, opExpireCutoffShare and
 // opCutoffWindow (cutoffSharesFSMOpsVersion in fsm_cutoff_shares.go); 41
 // is the action log, opActionLog and the stamp on any command
-// (actionLogFSMOpsVersion in fsm_action_log.go).
+// (actionLogFSMOpsVersion in fsm_action_log.go); 42 is the token uncarry,
+// opUncarryAPITokens (tokenUncarryFSMOpsVersion in fsm_token_uncarry.go;
+// a placeholder until it lands).
 // Versions
 // 6 to 8 are the gates in the block above.
 

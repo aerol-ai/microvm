@@ -458,6 +458,8 @@ func Classify(err error) Classification {
 		return Classification{Status: http.StatusForbidden, Message: service.ErrAPITokenOperatorSuccessorOnly.Error()}
 	case errors.Is(err, service.ErrAPITokenClusterVersion):
 		return Classification{Status: http.StatusConflict, Message: service.ErrAPITokenClusterVersion.Error()}
+	case errors.Is(err, service.ErrAPITokenUncarryGeneration):
+		return Classification{Status: http.StatusConflict, Message: err.Error()}
 	// A remote cell's tokens are made at its gateways (Phase 4i part 3b).
 	case errors.Is(err, service.ErrAPITokenCreateAtGateway):
 		return Classification{Status: http.StatusConflict, Code: models.ErrorCodeCreateAtGateway, Message: service.ErrAPITokenCreateAtGateway.Error()}

@@ -183,6 +183,73 @@
       "targets": [{ "expr": "sum by (key) (increase(aerolvm_cluster_brake_refusals_total[1h]))", "legendFormat": "{{key}}", "refId": "A" }],
       "title": "Nodes held, by reason (1 h)",
       "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 36 },
+      "id": 18,
+      "panels": [],
+      "title": "Cell generation (after a restore)",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "description": "Workers and gateways that reset a copy of cell state after a restore and have not reloaded it yet. It is 0 between restores. A worker can take up to 5 minutes; a gateway a few seconds. Alert after 15 minutes: SandboxdCellGenerationResetStuck.",
+      "fieldConfig": { "defaults": { "unit": "short", "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 1 }] } }, "overrides": [] },
+      "gridPos": { "h": 6, "w": 8, "x": 0, "y": 37 },
+      "id": 19,
+      "options": { "colorMode": "value", "graphMode": "area", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto" },
+      "targets": [{ "expr": "count(max by (instance) (aerolvm_cluster_generation_resetting) > 0) or vector(0)", "legendFormat": "nodes reloading", "refId": "A" }],
+      "title": "Nodes reloading after a restore",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "description": "How many nodes are still reloading each copy: tokens (the API token list; API calls through the node get 503 until it lands) or placements (the placement view).",
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 6, "w": 8, "x": 8, "y": 37 },
+      "id": 20,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi", "sort": "none" } },
+      "targets": [{ "expr": "sum by (key) (aerolvm_cluster_generation_resetting)", "legendFormat": "{{key}}", "refId": "A" }],
+      "title": "Nodes reloading, by copy",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "description": "Token list page reads a server refused because 32 were already in flight. The node tries the next server. A burst right after a restore is expected; a steady rate means the reloads are not spread out.",
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "gridPos": { "h": 6, "w": 8, "x": 16, "y": 37 },
+      "id": 21,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi", "sort": "none" } },
+      "targets": [{ "expr": "sum by (instance) (rate(aerolvm_cluster_token_page_busy_total[5m]))", "legendFormat": "{{instance}}", "refId": "A" }],
+      "title": "Token page reads refused (servers)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "description": "Tokens a node keeps refusing because it saw them revoked after the backup, though the restored list holds them again. aerolvm token uncarry lowers it.",
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 6, "w": 12, "x": 0, "y": 43 },
+      "id": 22,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi", "sort": "none" } },
+      "targets": [{ "expr": "aerolvm_cluster_generation_carried_tokens", "legendFormat": "{{instance}}", "refId": "A" }],
+      "title": "Carried tokens per node",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "description": "skipped: a reload that carried nothing (the cut was unknown). overflow: tokens not carried because the carry was full. Either one pages: SandboxdCellGenerationTokenCarryIncomplete. uncarried: tokens let back in by aerolvm token uncarry.",
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 6, "w": 12, "x": 12, "y": 43 },
+      "id": 23,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi", "sort": "none" } },
+      "targets": [
+        { "expr": "sum by (instance) (increase(aerolvm_cluster_generation_carryover_skipped_total[1h]))", "legendFormat": "skipped {{instance}}", "refId": "A" },
+        { "expr": "sum by (instance) (increase(aerolvm_cluster_generation_carry_overflow_total[1h]))", "legendFormat": "overflow {{instance}}", "refId": "B" },
+        { "expr": "sum by (instance) (increase(aerolvm_cluster_generation_uncarried_tokens_total[1h]))", "legendFormat": "uncarried {{instance}}", "refId": "C" }
+      ],
+      "title": "Token carry events (1 h)",
+      "type": "timeseries"
     }
   ],
   "refresh": "30s",

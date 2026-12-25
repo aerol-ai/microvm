@@ -369,6 +369,9 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	// The mass-death brake (cluster_brake.go): its state, and the manual
 	// release, which needs a reason. Never a node's to call.
 	mux.Handle("GET "+PathPrefix+"/cluster/brake", op(http.HandlerFunc(h.clusterBrake)))
+	// The token uncarry after a restore (plans/cell-generation-id.md 2.4);
+	// a worker or gateway sends it on to a server, as any token write.
+	mux.Handle("POST "+PathPrefix+"/cluster/tokens/uncarry", op(http.HandlerFunc(h.clusterUncarryTokens)))
 	mux.Handle("POST "+PathPrefix+"/cluster/brake/release", op(http.HandlerFunc(h.clusterBrakeRelease)))
 	// The create control (cluster_create_control.go): the pause of every
 	// new create and the cut-off grant. A change needs a named person.

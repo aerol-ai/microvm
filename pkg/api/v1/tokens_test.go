@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -106,6 +107,17 @@ type tokenFeedCluster struct {
 	changed  bool
 	writes   int
 	last     cluster.APITokenWriteRequest
+	// busy plays a server at its page-read bound; pageDone counts the
+	// slots given back.
+	busy     bool
+	pageDone int
+}
+
+func (c *tokenFeedCluster) BeginAPITokenPageRead() (func(), bool) {
+	if c.busy {
+		return func() {}, false
+	}
+	return func() { c.pageDone++ }, true
 }
 
 // AuditCallerWritesAllowed: every server runs a build that records callers.
@@ -232,6 +244,16 @@ func TestV1TokensClusterInternal(t *testing.T) {
 	if rr := page("?limit=x"); rr.Code != http.StatusBadRequest {
 		t.Fatalf("bad limit: %d", rr.Code)
 	}
+	if stub.pageDone != 1 {
+		t.Fatalf("page slots given back = %d, want 1 (a bad request takes none)", stub.pageDone)
+	}
+	// At the bound (plans/cell-generation-id.md, section 10 item 2): a 503
+	// with Retry-After, never an empty page.
+	stub.busy = true
+	if rr := page("?after=tok_a"); rr.Code != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") != apiTokenPageRetryAfter {
+		t.Fatalf("a busy server: %d, Retry-After %q", rr.Code, rr.Header().Get("Retry-After"))
+	}
+	stub.busy = false
 
 	// A node without the token FSM (a worker, or single node) serves none.
 	plain := newClusterInternalHandler(t)
@@ -295,6 +317,81 @@ func TestV1TokenWritesForwardFromAWorker(t *testing.T) {
 		if rr := send(h.createToken, http.MethodPost, "/v1/tokens", ""); rr.Code != http.StatusBadRequest || len(stub.forwarded) != 2 {
 			t.Fatalf("%s: a call with no credential of its own: %d, forwarded %v", tc.role, rr.Code, stub.forwarded)
 		}
+	}
+}
+
+// uncarryServer is a server's cluster for the uncarry route: the leader's
+// answer, or a forced error.
+type uncarryServer struct {
+	*cluster.Noop
+	err error
+}
+
+func (c *uncarryServer) WriteAPIToken(_ context.Context, req cluster.APITokenWriteRequest) (cluster.APITokenWriteResponse, error) {
+	if c.err != nil {
+		return cluster.APITokenWriteResponse{}, c.err
+	}
+	rec := &identity.TokenUncarry{GenerationID: "gen-b", All: req.Uncarry.All, IDs: req.Uncarry.IDs, Index: 7}
+	if rec.All {
+		// The leader's record for all names no ids: nil, not empty.
+		rec.IDs = nil
+	}
+	return cluster.APITokenWriteResponse{Uncarry: rec}, nil
+}
+
+func (c *uncarryServer) ListAPITokens(context.Context) ([]identity.TokenRecord, error) {
+	return nil, nil
+}
+
+// TestV1ClusterTokenUncarry (plans/cell-generation-id.md, section 2.4): a
+// server answers the record; a bad body is a 400; the cluster's refusals
+// keep their status; a worker sends the call on with the caller's own
+// credential; the route is a fleet-admin route; a single node refuses it.
+func TestV1ClusterTokenUncarry(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc := service.New(config.Config{EnableCluster: true, IdentityEnabled: true}, logger, nil, nil, nil, nil, nil, nil, nil)
+	stub := &uncarryServer{Noop: cluster.NewNoop("srv", "http://srv", "")}
+	svc.AttachCluster(stub)
+	h := &handlers{deps: Deps{Service: svc, Logger: logger}}
+	send := func(body string) *httptest.ResponseRecorder {
+		rr := httptest.NewRecorder()
+		h.clusterUncarryTokens(rr, httptest.NewRequest(http.MethodPost, "/v1/cluster/tokens/uncarry", strings.NewReader(body)))
+		return rr
+	}
+	rr := send(`{"ids":["tok_aaaaaaaaaaaa"]}`)
+	var out tokenUncarryResponse
+	_ = json.Unmarshal(rr.Body.Bytes(), &out)
+	if rr.Code != http.StatusOK || out.GenerationID != "gen-b" || len(out.IDs) != 1 || out.All {
+		t.Fatalf("uncarry: %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := send(`{"all":true}`); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"ids":[]`) {
+		t.Fatalf("all: %d %s", rr.Code, rr.Body.String())
+	}
+	for body, want := range map[string]int{`{`: http.StatusBadRequest, `{}`: http.StatusBadRequest, `{"ids":["x"]}`: http.StatusBadRequest} {
+		if rr := send(body); rr.Code != want {
+			t.Errorf("%s: %d, want %d", body, rr.Code, want)
+		}
+	}
+	stub.err = fmt.Errorf("%w: a server on fv 34", cluster.ErrClusterVersion)
+	if rr := send(`{"all":true}`); rr.Code != http.StatusConflict {
+		t.Fatalf("an unfinished upgrade: %d %s", rr.Code, rr.Body.String())
+	}
+
+	worker := service.New(config.Config{EnableCluster: true, NodeRole: "worker"}, logger, nil, nil, nil, nil, nil, nil, nil)
+	fwd := &forwardingCluster{Noop: cluster.NewNoop("w-1", "http://w-1", "")}
+	worker.AttachCluster(fwd)
+	wh := &handlers{deps: Deps{Service: worker, Logger: logger}}
+	req := httptest.NewRequest(http.MethodPost, "/v1/cluster/tokens/uncarry", strings.NewReader(`{"all":true}`))
+	req.Header.Set("Authorization", "Bearer avm_caller")
+	wh.clusterUncarryTokens(httptest.NewRecorder(), req)
+	if len(fwd.forwarded) != 1 || fwd.forwarded[0] != "POST Bearer avm_caller" {
+		t.Fatalf("a worker: forwarded %v", fwd.forwarded)
+	}
+
+	// Through the mux: a fleet-admin route; a single node has nothing carried.
+	mux, _ := newTokensV1Mux(t)
+	if rr := do(t, mux, http.MethodPost, "/v1/cluster/tokens/uncarry", map[string]any{"all": true}); rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "single node") {
+		t.Fatalf("a single node: %d %s", rr.Code, rr.Body.String())
 	}
 }
 

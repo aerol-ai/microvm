@@ -42,6 +42,9 @@ type fakeFeed struct {
 	pageErr     error
 	pageBody    []byte // when set, served instead of a real page
 	changesBody []byte // when set, served instead of real changes
+	// uncarry is the cell's uncarry record (token_uncarry.go), served as
+	// the FSM does: past its index on changes, on the first page.
+	uncarry *TokenUncarry
 }
 
 func newFakeFeed() *fakeFeed { return &fakeFeed{rows: map[string]TokenRecord{}} }
@@ -85,6 +88,9 @@ func (f *fakeFeed) FetchTokenChanges(_ context.Context, since uint64) ([]byte, e
 		return nil, ErrTokensUnchanged
 	}
 	resp := TokenChanges{Changes: []TokenChange{}, Floor: f.floor}
+	if f.uncarry != nil && f.uncarry.Index > since {
+		resp.Uncarry = f.uncarry.Clone()
+	}
 	if since < f.floor {
 		resp.Resnapshot, resp.Next = true, f.version
 		return json.Marshal(resp)
@@ -146,6 +152,9 @@ func (f *fakeFeed) FetchTokenPage(_ context.Context, after string, limit int) ([
 	}
 	sort.Strings(ids)
 	page := TokenPage{Tokens: []TokenRecord{}, Version: f.version - f.pageVersionLag[n]}
+	if after == "" {
+		page.Uncarry = f.uncarry.Clone()
+	}
 	for i, id := range ids {
 		if limit > 0 && len(page.Tokens) == limit {
 			page.Next = ids[i-1]
