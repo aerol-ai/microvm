@@ -185,6 +185,12 @@ func (f *Forwarder) ensureChains() error {
 	return nil
 }
 
+// Ready sets up the chains and their jumps (once) and says whether this
+// node can write them. Ingress proxy routing calls it before it engages,
+// so a node without iptables rights (a pod without root) refuses routing at
+// once instead of failing at the commit's prune.
+func (f *Forwarder) Ready() error { return f.ensureChains() }
+
 // enableIPForward is a seam over the platform sysctl write (tests replace it).
 var enableIPForward = platformEnableIPForward
 

@@ -46,6 +46,18 @@ type HostPortForwarder interface {
 
 var _ HostPortForwarder = (*hostport.Forwarder)(nil)
 
+// forwarderProbe is a forwarder that can check, before routing engages,
+// that this node can write its kernel rules (hostport.Forwarder.Ready).
+// The root helper's forwarder has none: the helper was asked at boot.
+type forwarderProbe interface{ Ready() error }
+
+var _ forwarderProbe = (*hostport.Forwarder)(nil)
+
+// errCaddyLacksL4Route ends the ingress probe at once under
+// SB_INGRESS_DIAL=aerolvm_route: Caddy answered without the handler, and no
+// wait changes the binary.
+var errCaddyLacksL4Route = errors.New("Caddy answers without the aerolvm_route layer4 handler, and SB_INGRESS_DIAL=aerolvm_route allows no other dial")
+
 // IngressRoutingOptions wires the routing mode.
 type IngressRoutingOptions struct {
 	Static caddy.StaticRouteSpec
@@ -108,8 +120,18 @@ func (s *Service) StartIngressProxyRouting(ctx context.Context, opts IngressRout
 		// restarts; now the boot reconcile is what rebuilds them.
 		return nil, errors.New("ingress proxy routing needs SB_AUTO_RECONCILE on worker nodes (the boot reconcile rebuilds the in-memory route table)")
 	}
-	if opts.Forwarder == nil {
+	if opts.Forwarder == nil && !s.cfg.HostPortForwardingOff {
 		return nil, errors.New("ingress proxy routing needs kernel host-port forwarding (iptables), unavailable on this host")
+	}
+	// The forwarder's start-up probe: the chains the commit's prune needs,
+	// set up before anything engages. A node that cannot write iptables (a
+	// pod without root) refuses here, at once, instead of failing at the
+	// commit and rolling back. A node that writes no kernel rules says so
+	// with SB_HOSTPORT_FORWARDING=false and has no forwarder to probe.
+	if p, ok := opts.Forwarder.(forwarderProbe); ok {
+		if err := p.Ready(); err != nil {
+			return nil, fmt.Errorf("ingress proxy routing needs kernel host-port forwarding, and this node cannot write it (on a node that writes no host-port rules, such as a Kubernetes gateway, set SB_HOSTPORT_FORWARDING=false): %w", err)
+		}
 	}
 	if opts.ProbeTimeout <= 0 {
 		opts.ProbeTimeout = 60 * time.Second
@@ -179,9 +201,18 @@ func (s *Service) StartIngressProxyRouting(ctx context.Context, opts IngressRout
 		// install.sh sets up: a Kubernetes pod never has it. Caddy is asked
 		// on every try, so one that comes up late still counts.
 		ingressDial := func(ctx context.Context) error {
-			if s.caddy.HasL4Route(ctx) {
+			has, answered := s.caddy.L4RouteAnswer(ctx)
+			if has {
 				r.l4Route = true
 				return nil
+			}
+			if s.cfg.IngressDialL4RouteOnly() {
+				// SB_INGRESS_DIAL=aerolvm_route: no resolver route to try.
+				// Wait only for Caddy to answer.
+				if answered {
+					return errCaddyLacksL4Route
+				}
+				return errors.New("Caddy's admin API does not answer yet")
 			}
 			return checkRouteResolver(ctx, opts.SystemResolver)
 		}
@@ -285,7 +316,10 @@ func (s *Service) CommitIngressProxyRouting(ctx context.Context, r *IngressRouti
 	// The edge keeps these routes only in memory: the edge audit puts them
 	// back if it restarts alone (#1967).
 	s.setEdgeStatic(&edgeStaticRoutes{spec: static, ingress: r.Ingress != nil && s.caddy.L4TLSListen() != ""})
-	if ownerReasserted && ingressReasserted {
+	if r.opts.Forwarder == nil {
+		// SB_HOSTPORT_FORWARDING=false: this node writes no kernel rules,
+		// so there is nothing to prune.
+	} else if ownerReasserted && ingressReasserted {
 		if err := r.opts.Forwarder.PruneUnasserted(); err != nil {
 			return fmt.Errorf("ingress proxy routing: prune host-port rules: %w", err)
 		}
@@ -397,6 +431,9 @@ func waitRouteProbe(ctx context.Context, probe func(context.Context) error, time
 		cancel()
 		if err == nil {
 			return nil
+		}
+		if errors.Is(err, errCaddyLacksL4Route) {
+			return err // no retry changes the Caddy binary
 		}
 		select {
 		case serr := <-served:

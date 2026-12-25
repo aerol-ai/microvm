@@ -205,15 +205,40 @@ func (c *Client) HasRouteUpstream(ctx context.Context) bool {
 // the same way HasRouteUpstream asks for the upstream source. "No" keeps
 // the ingress on the system resolver dial, which the boot probe checks.
 func (c *Client) HasL4Route(ctx context.Context) bool {
-	return c.hasPluginPath(ctx, l4RouteStatusPath)
+	has, _ := c.L4RouteAnswer(ctx)
+	return has
+}
+
+// L4RouteAnswer is HasL4Route with the two kinds of "no" kept apart:
+// answered is false while Caddy's admin API does not answer at all (a Caddy
+// still starting) or answers with an error, and true with has false for a
+// Caddy that answered 404 (it lacks the handler). SB_INGRESS_DIAL=
+// aerolvm_route refuses routing at once on the second and keeps waiting
+// on the first.
+func (c *Client) L4RouteAnswer(ctx context.Context) (has, answered bool) {
+	return c.pluginPathAnswer(ctx, l4RouteStatusPath)
 }
 
 func (c *Client) hasPluginPath(ctx context.Context, path string) bool {
+	has, _ := c.pluginPathAnswer(ctx, path)
+	return has
+}
+
+func (c *Client) pluginPathAnswer(ctx context.Context, path string) (has, answered bool) {
 	if !c.enabled {
-		return false
+		return false, false
 	}
 	status, _, err := c.sendDirect(ctx, http.MethodGet, c.baseURL+path, nil)
-	return err == nil && status == http.StatusOK
+	switch {
+	case err != nil:
+		return false, false
+	case status == http.StatusOK:
+		return true, true
+	case status == http.StatusNotFound:
+		return false, true // the admin API has no such module
+	default:
+		return false, false // an admin error says nothing about the module
+	}
 }
 
 // staticSNIHandle is route 2's handler chain (see the file comment).

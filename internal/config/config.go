@@ -1739,7 +1739,25 @@ type Config struct {
 	// DNAT them straight to the sandbox (stopped serverless sandboxes to
 	// wake, WASM/isolate loopback mediators). Keep it outside the L4 port
 	// pool. SB_HOSTPORT_REDIRECT_PORT.
-	HostPortRedirectPort          int
+	HostPortRedirectPort int
+	// HostPortForwardingOff says this node writes no kernel host-port rules
+	// (SB_HOSTPORT_FORWARDING=false; default on). A Kubernetes gateway pod
+	// runs without root and without NET_ADMIN, so iptables cannot work there
+	// (#1997). With it, ingress proxy routing engages with no forwarder:
+	// iptables is never touched, nothing is pruned, and a rollback has no
+	// kernel step. Only for a cluster node that runs no sandboxes (no
+	// worker role): a node that runs them forwards their raw-TCP host ports
+	// in the kernel.
+	HostPortForwardingOff bool
+	// IngressDial is how an ingress node's SNI route reaches the route
+	// responder under ingress proxy routing (SB_INGRESS_DIAL). "auto"
+	// (default): Caddy's aerolvm_route layer4 handler when Caddy has it,
+	// else the system resolver's ~rt.internal route. "aerolvm_route": the
+	// handler only, for a node with no such resolver route (a Kubernetes
+	// pod). Routing then waits only for Caddy's admin API, and a Caddy that
+	// answers without the handler refuses routing at once, with no 60 s
+	// of resolver probes.
+	IngressDial                   string
 	ClusterRaftCommitTimeout      time.Duration
 	ClusterCapacityGossipInterval time.Duration
 	// ClusterMaxAutoVoters caps gossip-driven Raft voter promotion. Additional
@@ -2968,6 +2986,8 @@ func load(keyTool bool) (Config, error) {
 		RouteDNSAddr:                     getEnv("SB_ROUTE_DNS_ADDR", "127.0.0.1:53053"),
 		RouteDNSLinkAddr:                 getEnv("SB_ROUTE_DNS_LINK_ADDR", ""),
 		HostPortRedirectPort:             getEnvInt("SB_HOSTPORT_REDIRECT_PORT", 21215),
+		HostPortForwardingOff:            !getEnvBool("SB_HOSTPORT_FORWARDING", true),
+		IngressDial:                      getEnv("SB_INGRESS_DIAL", IngressDialAuto),
 		ClusterRaftCommitTimeout:         getEnvDuration("SB_RAFT_COMMIT_TIMEOUT", 5*time.Second),
 		ClusterCapacityGossipInterval:    getEnvDuration("SB_CAPACITY_GOSSIP_INTERVAL", 5*time.Second),
 		ClusterMaxAutoVoters:             getEnvInt("SB_CLUSTER_MAX_AUTO_VOTERS", 5),
@@ -3703,6 +3723,12 @@ func load(keyTool bool) (Config, error) {
 		(cfg.HostPortRedirectPort >= cfg.L4PortRangeStart && cfg.HostPortRedirectPort <= cfg.L4PortRangeEnd)) {
 		return Config{}, fmt.Errorf("invalid SB_HOSTPORT_REDIRECT_PORT %d: require 1-65535 outside SB_L4_PORT_RANGE_START/END (%d-%d)",
 			cfg.HostPortRedirectPort, cfg.L4PortRangeStart, cfg.L4PortRangeEnd)
+	}
+	if cfg.IngressDial != IngressDialAuto && cfg.IngressDial != IngressDialL4Route {
+		return Config{}, fmt.Errorf("invalid SB_INGRESS_DIAL %q: require %q or %q", cfg.IngressDial, IngressDialAuto, IngressDialL4Route)
+	}
+	if cfg.HostPortForwardingOff && cfg.OwnsSandboxes() {
+		return Config{}, errors.New("invalid SB_HOSTPORT_FORWARDING=false on a node that runs sandboxes: it forwards their raw-TCP host ports in the kernel; turn it off only on a cluster node without the worker role, such as a Kubernetes gateway")
 	}
 	if cfg.RouteDNSLinkAddr != "" {
 		host, port, err := net.SplitHostPort(cfg.RouteDNSLinkAddr)
@@ -4442,6 +4468,16 @@ func (c Config) RunsHostProcessSandboxes() bool {
 // remote sandboxes. Pure server/worker nodes return false; mixed and any
 // hybrid that includes "ingress" return true.
 func (c Config) IsIngress() bool { return c.hasRole(NodeRoleIngress) }
+
+// SB_INGRESS_DIAL values (Config.IngressDial).
+const (
+	IngressDialAuto    = "auto"
+	IngressDialL4Route = "aerolvm_route"
+)
+
+// IngressDialL4RouteOnly reports SB_INGRESS_DIAL=aerolvm_route: the SNI route
+// may use only Caddy's layer4 handler, never the system resolver.
+func (c Config) IngressDialL4RouteOnly() bool { return c.IngressDial == IngressDialL4Route }
 
 // IngressProxyRoutingApplies reports whether this node has what
 // SB_INGRESS_PROXY_ROUTING routes: Caddy fronting sandboxes under a domain.

@@ -166,6 +166,14 @@ func (b *ingressRoutingBoot) writeMarker(v bool) {
 // about a feature it is not using. In privilege mode split (helper set)
 // the root helper writes the rules (splitHostPortForwarder).
 func hostPortForwarderFor(ctx context.Context, cfg config.Config, helper *rootclient.Client, logger *slog.Logger) service.HostPortForwarder {
+	if cfg.HostPortForwardingOff {
+		// SB_HOSTPORT_FORWARDING=false (a Kubernetes gateway, no root):
+		// this node never writes kernel rules, so it gets no forwarder.
+		// Routing engages without one, and an earlier boot's marker rolls
+		// back with no kernel step, so it is cleared instead of failing on
+		// every boot.
+		return nil
+	}
 	if !cfg.IngressProxyRouting && !readBypassMarker(ingressRoutingMarkerPath(cfg)) {
 		return nil
 	}
