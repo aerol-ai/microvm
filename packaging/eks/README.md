@@ -15,6 +15,7 @@ and installs AerolVM in cluster mode on it. The customer docs are
 | The server disk classes `aerolvm-gp3` and, with `RaftLogDisk` io2, `aerolvm-io2` | The installer | See "The servers' Raft log disk" below. |
 | A first gVisor sandbox, then `aerolvm k8s verify` | The installer | The verify result is the `InstallCheck` output. It does not fail the stack. |
 | With `NitroSandboxes` Enabled: Nitro worker machines and a first Firecracker VM on Nitro | The installer | See "Firecracker on AWS Nitro" below. |
+| In managed mode only: two KMS keys, the enrollment token's secret, the cluster's IAM OIDC provider and the data ring's role | CloudFormation | Refused by the input check for now. See "Managed mode" below. |
 
 ## Worker size
 
@@ -263,6 +264,45 @@ the same values, and `aerolvm k8s verify` probes from gVisor only.
      a counter that kept counting, as in fckind's move proof.
   4. Delete the stack, and check that nothing tagged with it is left.
 
+## Managed mode (`ApiUrl`, not ready yet)
+
+In managed mode, Aerol runs the orchestrator, and this stack's cluster runs
+only the gateways and workers (`plans/managed-sandbox-plane.md`, Phase 6
+item 1). It takes five inputs, and either all five are set, or none:
+
+- The Aerol console's launch link fills in four addresses: the
+  orchestrator's three (`ApiUrl`, `JoinUrl`, `LinkEndpoints`), and the
+  address where the cell trades its token for its link (`EnrollUrl`).
+- You paste the fifth, the one-time `EnrollmentToken`, from the Aerol
+  console, which shows it once. The launch link never carries the token: a
+  URL lands in browser history, proxy logs and screenshots, and NoEcho does
+  not hide it there.
+
+This release makes managed mode's AWS parts, but its installer does not
+install a remote cell yet. So the input check refuses managed mode for now.
+A stack without the five inputs makes exactly what it made before.
+
+| Part | What it is for |
+|---|---|
+| `SecretsKey` (KMS) | The customer's own key for the cluster's Kubernetes Secrets (EKS `EncryptionConfig`) and for the token's secret. |
+| `EnrollmentTokenSecret` (Secrets Manager) | The one place the token goes. The token is spent at the first link. |
+| `ClusterOidcProvider` (IAM) | The cluster's own issuer, for IRSA. The nodes cannot use EKS Pod Identity: their egress NetworkPolicy keeps them off its agent's address. |
+| `DataRingRole` (IAM) | Only the accounts a remote cell runs its gateways and workers as may take it: `aerolvm-node` in `aerolvm-workers` (the workers, and the data ring's rewrap Job) and `aerolvm-gateway` in `aerolvm-system`. |
+| `DataRingKey` (KMS) | Wraps the data ring. Only `DataRingRole` may use it, and only for `Encrypt`, `Decrypt` and `DescribeKey`. The account can still manage it, so it is never locked out. |
+
+- **Managed mode is chosen when the stack is made.** A cell keeps the shape
+  it started in, and EKS sets a cluster's Secrets key only when it makes
+  the cluster. The input check refuses turning it on or off in an update.
+- **The token never leaves its secret.** The `Install` resource's
+  properties reach CodeBuild as plain environment variables, and a custom
+  resource's Lambda gets its properties unmasked. So `Install` gets only
+  the secret's ARN, and the input check gets only `set` or empty
+  (`TestEKSStackEnrollmentTokenStaysInItsSecret`).
+- **A replaced key is kept**, so a ring it wrapped can still be opened. A
+  stack delete schedules both keys for deletion after 30 days.
+- **Cost:** each KMS key is $1 a month at first, and each yearly rotation
+  adds $1, up to $3. The secret is $0.40 a month (us-east-1 list prices).
+
 ## The input check
 
 CloudFormation checks little when you submit the stack. Its Rules cannot
@@ -344,7 +384,11 @@ input it leaves out goes back to its default).
   `TestChartNitroEKSStackValues` (`pkg/daemon`) renders the chart with the
   stack's values.
 - `eks_stack_inputs_test.go` runs the input check (above).
-- Also run `cfn-lint packaging/eks/aerolvm-eks.yaml`.
+- `eks_stack_managed_test.go` checks managed mode's AWS parts (above) and
+  runs cfn-lint on the template. `requirements-cfn-lint.txt` pins cfn-lint
+  with hashes: `pip install --require-hashes -r
+  packaging/eks/requirements-cfn-lint.txt`. Without cfn-lint the test skips
+  on a laptop; CI installs it, so there it runs.
 - The template is over CloudFormation's 51,200-byte limit for an inline
   body, so test it from S3 (below).
 

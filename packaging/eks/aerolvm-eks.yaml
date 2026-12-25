@@ -37,6 +37,8 @@ Metadata:
         Parameters: [ApiAccessCidr, AdminPrincipalArn]
       - Label: { default: Firecracker VMs with nested virtualization (optional) }
         Parameters: [NestedVirtSandboxes]
+      - Label: { default: Managed by Aerol (only from the Aerol console) }
+        Parameters: [ApiUrl, JoinUrl, LinkEndpoints, EnrollUrl, EnrollmentToken]
     ParameterLabels:
       Zones: { default: Three Availability Zones }
       AerolvmVersion: { default: AerolVM version }
@@ -51,6 +53,11 @@ Metadata:
       ApiAccessCidr: { default: Who may reach the Kubernetes API }
       AdminPrincipalArn: { default: Another cluster admin (optional) }
       NestedVirtSandboxes: { default: Firecracker VMs with nested virtualization }
+      ApiUrl: { default: Orchestrator API address }
+      JoinUrl: { default: Orchestrator join address }
+      LinkEndpoints: { default: Orchestrator link addresses }
+      EnrollUrl: { default: Enrollment address }
+      EnrollmentToken: { default: Enrollment token (paste it from the Aerol console) }
 
 Parameters:
   Zones:
@@ -167,15 +174,82 @@ Parameters:
       next to gVisor sandboxes, with a warm pool for fast starts from a
       template. It needs an AerolVM release newer than 0.7.7. Choose it when
       you create the stack: changing it later replaces every worker machine.
+  # Managed mode (plans/managed-sandbox-plane.md Phase 6 item 1): the
+  # gateways and workers run here, and Aerol runs the orchestrator. On when
+  # ApiUrl is set. The Aerol console's launch link fills in the four
+  # addresses; the customer pastes the token, which the console shows once.
+  # The token never rides in the link: a URL lands in browser history, proxy
+  # logs and screenshots, where NoEcho does not reach. Managed mode is
+  # chosen when the stack is made: a cell keeps the shape it started in, and
+  # the cluster's own key for Kubernetes Secrets (EncryptionConfig) can only
+  # be set when the cluster is made. The plan names one ControlEndpoint; the
+  # chart needs three addresses (cluster.orchestrator.remote apiURL, joinURL
+  # and endpoints), so the stack takes them as they are, and the enrollment
+  # trade stays token in, sub-CA out. EnrollUrl is where that trade happens
+  # (cluster.orchestrator.remote.enrollURL).
+  ApiUrl:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^https://[^/\s?#@]+/?$'
+    Description: >-
+      Managed by Aerol only. The orchestrator's API address, such as
+      https://api.cell-1.example. The Aerol console's launch link fills it in.
+      Leave it empty for a stack that runs its own orchestrator.
+  JoinUrl:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^https://[^/\s?#@]+/?$'
+    Description: >-
+      Managed by Aerol only. The orchestrator's join address, such as
+      https://join.cell-1.example:443. The launch link fills it in.
+  LinkEndpoints:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^[^\s,]+:[0-9]+(,[^\s,]+:[0-9]+)*$'
+    Description: >-
+      Managed by Aerol only. The orchestrator's link addresses, host:port,
+      separated by commas. The launch link fills them in.
+  EnrollUrl:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^https://[^/\s?#@]+/?$'
+    Description: >-
+      Managed by Aerol only. The address where this cell trades its
+      enrollment token for its link, such as https://enroll.link.example.
+      The launch link fills it in.
+  # NoEcho, and only the Secret below reads it: the Install custom
+  # resource's properties reach CodeBuild as plain environment variables,
+  # which anyone who may read the build sees, and the input check gets only
+  # whether it is set (TestEKSStackEnrollmentTokenStaysInItsSecret).
+  EnrollmentToken:
+    Type: String
+    Default: ""
+    NoEcho: true
+    AllowedPattern: '^$|^[!-~]+$'
+    ConstraintDescription: must be the token as the console gave it, with no spaces.
+    Description: >-
+      Managed by Aerol only. The one-time token that links this cell to Aerol.
+      Paste it from the Aerol console, which shows it once. The launch link
+      does not carry it, so it never sits in a URL. It works until the cell
+      first links, and is useless after that.
 
 Rules:
   OneFirecrackerBackend:
     Assertions:
       - Assert: !Not [!And [!Equals [!Ref NitroSandboxes, Enabled], !Equals [!Ref NestedVirtSandboxes, Enabled]]]
         AssertDescription: NitroSandboxes and NestedVirtSandboxes cannot both be Enabled. Each makes the worker pool run Firecracker on a different backend; turn one off.
+  # Refused at submit, before anything is made; the input check says the
+  # same for the other way round (a token or address without ApiUrl).
+  ManagedModeHasAllItsInputs:
+    RuleCondition: !Not [!Equals [!Ref ApiUrl, ""]]
+    Assertions:
+      - Assert: !Not [!Or [!Equals [!Ref JoinUrl, ""], !Equals [!Ref LinkEndpoints, ""], !Equals [!Ref EnrollUrl, ""], !Equals [!Ref EnrollmentToken, ""]]]
+        AssertDescription: Managed mode (ApiUrl set) needs JoinUrl, LinkEndpoints, EnrollUrl and EnrollmentToken too. The Aerol console's launch link fills in the four addresses, and you paste the enrollment token the console showed you; leave all five empty for a stack that runs its own orchestrator.
 
 Conditions:
   HasAdmin: !Not [!Equals [!Ref AdminPrincipalArn, ""]]
+  Managed: !Not [!Equals [!Ref ApiUrl, ""]]
+  HasEnrollmentToken: !Not [!Equals [!Ref EnrollmentToken, ""]]
   NitroPoolForType: !Equals [!Ref NitroMemoryPoolGiB, "0"]
 
 # The worker pod is sized from the machine (operator/internal/controller
@@ -797,6 +871,13 @@ Resources:
         EndpointPublicAccess: true
         EndpointPrivateAccess: true
         PublicAccessCidrs: [!Ref ApiAccessCidr]
+      # Managed mode only: Kubernetes Secrets sealed with the customer's own
+      # key. EKS sets this only when it makes a cluster (a change replaces
+      # it), so the input check refuses turning managed mode on or off.
+      EncryptionConfig: !If
+        - Managed
+        - [{ Resources: [secrets], Provider: { KeyArn: !GetAtt SecretsKey.Arn } }]
+        - !Ref AWS::NoValue
 
   # IMDSv2 only, hop limit 1: no pod can reach the machine's IAM role.
   # (Karpenter's machines get the same from their EC2NodeClass.)
@@ -880,6 +961,159 @@ Resources:
       AccessPolicies:
         - PolicyArn: !Sub arn:${AWS::Partition}:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy
           AccessScope: { Type: cluster }
+
+  # ---------------------------------------------------------- Managed mode
+  # Only with ApiUrl set (Condition Managed); a stack without it makes none
+  # of these. The installer gets their ARNs from the Install resource.
+
+  # The customer's own key for secrets at rest: the cluster's Kubernetes
+  # Secrets (the enrollment token, the data ring's wrapped file and, on a
+  # trial, the root CA's key live there) and the enrollment token's copy in
+  # Secrets Manager. The account's IAM policies decide who uses it, as with
+  # any key. The cluster role may also use it directly, so EKS needs no IAM
+  # policy of the stack's for it.
+  SecretsKey:
+    Type: AWS::KMS::Key
+    Condition: Managed
+    DependsOn: InputCheck
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub AerolVM ${AWS::StackName} - Kubernetes Secrets and the enrollment token
+      EnableKeyRotation: true
+      PendingWindowInDays: 30
+      KeyPolicy: !Sub |
+        {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "TheAccountsIamPolicies",
+              "Effect": "Allow",
+              "Principal": { "AWS": "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" },
+              "Action": "kms:*",
+              "Resource": "*"
+            },
+            {
+              "Sid": "TheClusterSealsItsSecrets",
+              "Effect": "Allow",
+              "Principal": { "AWS": "${ClusterRole.Arn}" },
+              "Action": ["kms:Encrypt", "kms:Decrypt", "kms:DescribeKey", "kms:ListGrants"],
+              "Resource": "*"
+            }
+          ]
+        }
+
+  # The token the customer pasted from the Aerol console (never in the
+  # launch link), and the only place the EnrollmentToken parameter goes.
+  # The installer reads it and hands it to the chart as a Kubernetes Secret
+  # (cluster.orchestrator.remote.enrollmentTokenSecret); the operator trades
+  # it. It is spent at the first link, so this copy is useless after that. It
+  # waits for the input check: a refused stack never stores the token.
+  EnrollmentTokenSecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: Managed
+    DependsOn: InputCheck
+    # cfn-lint W1030: EnrollmentToken may be empty. Not here: the rule
+    # ManagedModeHasAllItsInputs refuses an empty token with ApiUrl set,
+    # and cfn-lint does not read rules.
+    Metadata:
+      cfn-lint: { config: { ignore_checks: [W1030] } }
+    Properties:
+      Description: !Sub AerolVM ${AWS::StackName} - the one-time enrollment token, pasted from the Aerol console. Useless once the cell has linked.
+      KmsKeyId: !GetAtt SecretsKey.Arn
+      SecretString: !Ref EnrollmentToken
+
+  # The nodes reach AWS with IRSA, not EKS Pod Identity: the workers' egress
+  # NetworkPolicy keeps them off the Pod Identity agent's link-local address
+  # (charts/aerolvm/values.yaml, audit.credentials.serviceAccount). IRSA
+  # needs the cluster's own issuer as an IAM OIDC provider. IAM finds the
+  # issuer's certificate itself (no ThumbprintList), as it does for EKS.
+  ClusterOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: Managed
+    Properties:
+      Url: !GetAtt Cluster.OpenIdConnectIssuerUrl
+      ClientIdList: [sts.amazonaws.com]
+
+  # The role of the gateways and workers, the only ones that may open the
+  # data ring (plan D6), and only the accounts a remote cell runs them
+  # under: the workers' account, aerolvm-node in the worker namespace (the
+  # operator's rewrap Job takes the worker template's account there too),
+  # and the gateways' account, aerolvm-gateway (<cluster.name>-gateway).
+  # aerolvm-node in aerolvm-system is the servers', which a remote cell does
+  # not run. Nothing else may take it.
+  DataRingRole:
+    Type: AWS::IAM::Role
+    Condition: Managed
+    Properties:
+      Description: !Sub AerolVM ${AWS::StackName} - the gateways and workers, which open the data ring
+      AssumeRolePolicyDocument: !Sub
+        - |
+          {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Principal": { "Federated": "${ClusterOidcProvider}" },
+                "Action": "sts:AssumeRoleWithWebIdentity",
+                "Condition": {
+                  "StringEquals": {
+                    "${Issuer}:aud": "sts.amazonaws.com",
+                    "${Issuer}:sub": [
+                      "system:serviceaccount:aerolvm-workers:aerolvm-node",
+                      "system:serviceaccount:aerolvm-system:aerolvm-gateway"
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        - Issuer: !Select [1, !Split ["//", !GetAtt Cluster.OpenIdConnectIssuerUrl]]
+
+  # The key that wraps the data ring (plan D6: the customer's key, never
+  # Aerol's). Only DataRingRole may use it, and only for what sandboxd's
+  # awskms provider calls (pkg/secrets/awskms.go: Encrypt, Decrypt,
+  # DescribeKey). The account keeps the rights to manage it, so it can never
+  # be locked out; using it any other way needs a key policy change first,
+  # which CloudTrail records. A replaced key would leave the ring unopenable,
+  # so a replacement keeps the old one. A stack delete schedules it for
+  # deletion after 30 days, the longest KMS allows.
+  # It waits for SystemNodes, minutes after DataRingRole is made: KMS
+  # refuses a key policy that names a role IAM has not spread yet.
+  DataRingKey:
+    Type: AWS::KMS::Key
+    Condition: Managed
+    DependsOn: SystemNodes
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub AerolVM ${AWS::StackName} - wraps the data ring of the gateways and workers
+      EnableKeyRotation: true
+      PendingWindowInDays: 30
+      KeyPolicy: !Sub |
+        {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "TheAccountManagesTheKey",
+              "Effect": "Allow",
+              "Principal": { "AWS": "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" },
+              "Action": [
+                "kms:CreateAlias", "kms:DeleteAlias", "kms:Describe*", "kms:Enable*", "kms:Disable*",
+                "kms:List*", "kms:Get*", "kms:Put*", "kms:Update*", "kms:Revoke*", "kms:TagResource",
+                "kms:UntagResource", "kms:ScheduleKeyDeletion", "kms:CancelKeyDeletion", "kms:RotateKeyOnDemand"
+              ],
+              "Resource": "*"
+            },
+            {
+              "Sid": "OnlyTheGatewaysAndWorkersUseIt",
+              "Effect": "Allow",
+              "Principal": { "AWS": "${DataRingRole.Arn}" },
+              "Action": ["kms:Encrypt", "kms:Decrypt", "kms:DescribeKey"],
+              "Resource": "*"
+            }
+          ]
+        }
 
   # ------------------------------------------------------------- Installer
   InstallerSecurityGroup:
@@ -2038,6 +2272,7 @@ Resources:
           import tarfile
           import time
           import urllib.error
+          import urllib.parse
           import urllib.request
 
           import boto3
@@ -2421,6 +2656,68 @@ Resources:
                       "Settings) before making the stack.")
 
 
+          MANAGED_INPUTS = ("ApiUrl", "JoinUrl", "LinkEndpoints", "EnrollUrl", "EnrollmentToken")
+          # The installer does not install a remote cell yet: until it does,
+          # a managed stack would make its AWS parts and then a cell that runs
+          # its own orchestrator, with the token unused. So it is refused.
+          MANAGED_NOT_READY = ("This template cannot install managed mode yet: it makes managed mode's AWS parts, "
+                               "and the install steps that use them come in a later release. Leave ApiUrl, JoinUrl, "
+                               "LinkEndpoints, EnrollUrl and EnrollmentToken empty.")
+
+
+          def https_address(value):
+              # An https URL with nothing after its host but a port and a
+              # slash, as the chart's remote addresses are.
+              try:
+                  u = urllib.parse.urlsplit(value)
+                  port = u.port
+              except ValueError:
+                  return False
+              return (u.scheme == "https" and bool(u.hostname) and u.username is None and not u.query
+                      and not u.fragment and u.path in ("", "/") and port != 0)
+
+
+          def check_managed(p, old, ctx, bad):
+              # EnrollmentToken arrives as "set" or "", never the token.
+              on = bool(p.get("ApiUrl"))
+              if ctx["running"] is not None and on != bool(old.get("ApiUrl")):
+                  # A cell keeps the shape it started in, and EKS takes the
+                  # cluster's Secrets key only when it makes the cluster. A stack
+                  # made from an older template has no managed mode. When the
+                  # stack's subnets cannot be read, the checks let the update
+                  # through; then CloudFormation itself refuses this one: a new
+                  # or removed EncryptionConfig replaces the cluster, which has
+                  # a fixed name, so the update fails and rolls back.
+                  if on:
+                      bad("Managed mode is chosen when the stack is made and cannot be turned on later; make a new "
+                          "stack from the Aerol console's launch link.")
+                  else:
+                      bad("Managed mode is chosen when the stack is made and cannot be turned off later; set "
+                          "ApiUrl, JoinUrl, LinkEndpoints and EnrollUrl back as they were.")
+                  return
+              if not any(p.get(k) for k in MANAGED_INPUTS):
+                  return
+              missing = [k for k in MANAGED_INPUTS if not p.get(k)]
+              if missing:
+                  bad("Managed mode needs ApiUrl, JoinUrl, LinkEndpoints, EnrollUrl and EnrollmentToken together; %s %s "
+                      "empty. The Aerol console's launch link fills in the four addresses, and you paste the enrollment "
+                      "token the console showed you. Leave all five empty for a stack that "
+                      "runs its own orchestrator." % (", ".join(missing), "is" if len(missing) == 1 else "are"))
+                  return
+              if not unchanged(p, old, ctx, "ApiUrl", "JoinUrl", "LinkEndpoints", "EnrollUrl"):
+                  for name in ("ApiUrl", "JoinUrl", "EnrollUrl"):
+                      if not https_address(p[name]):
+                          bad("%s must be an https address with nothing after the host but a port, like "
+                              "https://api.cell-1.example, not %s." % (name, p[name]))
+                  for ep in p["LinkEndpoints"].split(","):
+                      host, _, port = ep.rpartition(":")
+                      if not host or not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535:
+                          bad("LinkEndpoints must be host:port addresses separated by commas, like "
+                              "link.cell-1.example:443; %s is not one." % ep)
+              if ctx["running"] is None:
+                  bad(MANAGED_NOT_READY)
+
+
           # Every template parameter and what checks it here. A parameter
           # mapped to None is checked whole at submit (AllowedValues), so it
           # needs nothing more. TestEKSStackInputCheckCoversEveryParameter
@@ -2440,6 +2737,11 @@ Resources:
               "ApiAccessCidr": check_api_cidr,
               "AdminPrincipalArn": check_admin,
               "NestedVirtSandboxes": check_release,
+              "ApiUrl": check_managed,
+              "JoinUrl": check_managed,
+              "LinkEndpoints": check_managed,
+              "EnrollUrl": check_managed,
+              "EnrollmentToken": check_managed,
           }
           # Not parameters: the stack name, existing clusters and quotas.
           STACK_CHECKS = [check_cluster_name, check_vcpu_quota, check_public_access]
@@ -2559,6 +2861,13 @@ Resources:
       ApiAccessCidr: !Ref ApiAccessCidr
       AdminPrincipalArn: !Ref AdminPrincipalArn
       NestedVirtSandboxes: !Ref NestedVirtSandboxes
+      ApiUrl: !Ref ApiUrl
+      JoinUrl: !Ref JoinUrl
+      LinkEndpoints: !Ref LinkEndpoints
+      EnrollUrl: !Ref EnrollUrl
+      # Whether it is set, never the token itself: the check needs no more,
+      # and the Lambda's event is not masked as a NoEcho parameter is.
+      EnrollmentToken: !If [HasEnrollmentToken, set, ""]
       WorkerAllocMiB: !FindInMap [WorkerMachine, !Ref WorkerInstanceType, AllocMiB]
       WorkerMemoryGiB: !FindInMap [WorkerMachine, !Ref WorkerInstanceType, MemoryGiB]
 
@@ -2594,6 +2903,12 @@ Resources:
       MAX_WORKERS: !Ref MaxWorkers
       NITRO_SANDBOXES: !Ref NitroSandboxes
       RAFT_LOG_DISK: !Ref RaftLogDisk
+      # Managed mode's AWS parts. ARNs only: never the token, since these
+      # reach CodeBuild as plain environment variables. Left out without
+      # managed mode, so a default stack's Install is as before: a changed
+      # property re-runs the whole installer on the next update.
+      ENROLLMENT_TOKEN_SECRET_ARN: !If [Managed, !Ref EnrollmentTokenSecret, !Ref AWS::NoValue]
+      DATA_RING_KEY_ARN: !If [Managed, !GetAtt DataRingKey.Arn, !Ref AWS::NoValue]
       NITRO_MEMPOOL: !If [NitroPoolForType, !FindInMap [WorkerMachine, !Ref WorkerInstanceType, NitroPool], !Sub "${NitroMemoryPoolGiB}G@0"]
 
 Outputs:
