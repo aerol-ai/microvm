@@ -596,7 +596,8 @@ func (r *ClusterReconciler) reissue(ctx context.Context, c *v1.AerolCluster, nam
 }
 
 // renewalCSR asks for a new certificate on key with the current sub-CA's
-// name and limits.
+// name, path length and key usages. It copies name limits too, should the
+// sub-CA have any: none in BYOC (option A), but the renewal never widens.
 func renewalCSR(sub *x509.Certificate, key crypto.Signer) (string, error) {
 	tmpl := &x509.CertificateRequest{RawSubject: sub.RawSubject}
 	for _, ext := range sub.Extensions {
@@ -972,7 +973,7 @@ func (r *ClusterReconciler) subCAByHand(ctx context.Context, c *v1.AerolCluster,
 	signed := s.Data[subCAKeySigned]
 	if len(bytes.TrimSpace(signed)) == 0 {
 		r.subCAEvent(c, "by-hand/"+rec.ID+"/"+why, corev1.EventTypeWarning, "SubCARenewalNeedsSigning", fmt.Sprintf(
-			"the cell's orchestrator sub-CA runs out %s and must be signed by a person (%s). Have your root sign the CSR in Secret %s/%s, key %s, as a CA certificate for at most a year, with the same name, name limits, path length, key usages and extended key usages as %s; then put the PEM certificate in key %s of the same Secret",
+			"the cell's orchestrator sub-CA runs out %s and must be signed by a person (%s). Have your root sign the CSR in Secret %s/%s, key %s, as a CA certificate for at most a year, with the same name, path length, key usages and extended key usages as %s and no name limits; then put the PEM certificate in key %s of the same Secret",
 			day(current.NotAfter), why, c.Namespace, name, subCAKeyCSR, subCAKeyCurrent, subCAKeySigned))
 		return nil
 	}

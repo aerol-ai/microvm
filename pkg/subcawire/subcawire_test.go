@@ -19,8 +19,11 @@ import (
 	"time"
 )
 
-// pki is a root and an orchestrator sub-CA under it, the way BYOC has
-// them: the sub-CA with path length 0 and a name limit.
+// pki is a root and an orchestrator sub-CA under it: the sub-CA with path
+// length 0 and name limits. BYOC's sub-CA has none, since a node
+// certificate does not verify under any (internal/cluster
+// TestNodeCertUnderSubCANameLimits); these have them so the checks that
+// keep a limit are tested. noLimits below is BYOC's.
 type pki struct {
 	rootKey *ecdsa.PrivateKey
 	root    *x509.Certificate
@@ -265,6 +268,16 @@ func TestCheckRenewal(t *testing.T) {
 		})
 	}
 	noKU := newPKI(t, func(c *x509.Certificate) { c.KeyUsage = 0 })
+	unlimited := func(c *x509.Certificate) { c.PermittedDNSDomains, c.PermittedURIDomains = nil, nil }
+	noLimits := newPKI(t, unlimited)
+	noLimitsRenew := func(edit func(*x509.Certificate)) *x509.Certificate {
+		return noLimits.renew(t, &noLimits.subKey.PublicKey, func(c *x509.Certificate) {
+			unlimited(c)
+			if edit != nil {
+				edit(c)
+			}
+		})
+	}
 	// A current certificate with no authority key ID: only the issuer's
 	// name tells a renewal from another CA apart from it.
 	unkeyedRoot := *p.root
@@ -279,7 +292,7 @@ func TestCheckRenewal(t *testing.T) {
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(10 * 365 * 24 * time.Hour),
 		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
 	}, nil, &elsewhereKey.PublicKey, elsewhereKey)
-	csrs := map[*x509.Certificate]*x509.CertificateRequest{p.sub: p.csr, notCA.sub: notCA.csr, eku.sub: eku.csr, noKU.sub: noKU.csr, noAKID: p.csr}
+	csrs := map[*x509.Certificate]*x509.CertificateRequest{p.sub: p.csr, notCA.sub: notCA.csr, eku.sub: eku.csr, noKU.sub: noKU.csr, noAKID: p.csr, noLimits.sub: noLimits.csr}
 	ipNet := func(s string) []*net.IPNet {
 		_, n, err := net.ParseCIDR(s)
 		if err != nil {
@@ -310,6 +323,9 @@ func TestCheckRenewal(t *testing.T) {
 		{"the current one is not a CA", notCA.sub, notCA.renew(t, &notCA.subKey.PublicKey, nil), "current certificate is not a CA"},
 		{"another name", p.sub, p.renew(t, &p.subKey.PublicKey, func(c *x509.Certificate) { c.Subject.CommonName = "another orchestrator" }), "names"},
 		{"another CA, and no authority key ID to tell", noAKID, sign(t, subTemplate(3, time.Now().Add(365*24*time.Hour), nil), elsewhere, &p.subKey.PublicKey, elsewhereKey), "another CA"},
+		// BYOC's sub-CA, with no name limits: a renewal adds none.
+		{"no name limits, renewed with none", noLimits.sub, noLimitsRenew(nil), ""},
+		{"a name limit added to a sub-CA with none", noLimits.sub, noLimitsRenew(func(c *x509.Certificate) { c.ExcludedDNSDomains = []string{"x.example"} }), "excluded DNS"},
 		// Each name limit, added where the current one has none.
 		{"an excluded DNS name added", p.sub, p.renew(t, &p.subKey.PublicKey, func(c *x509.Certificate) { c.ExcludedDNSDomains = []string{"x.example"} }), "excluded DNS"},
 		{"a permitted IP range added", p.sub, p.renew(t, &p.subKey.PublicKey, func(c *x509.Certificate) { c.PermittedIPRanges = ipNet("10.0.0.0/8") }), "permitted IP"},

@@ -1308,7 +1308,7 @@ change. It goes like this:
 
 1. 60 days before the end, the control-only cell's operator asks the cell
    to renew. It sends a request (a CSR) on the sub-CA's key, with the same
-   name and limits.
+   name, path length and key usages.
 2. The customer's operator (on the remote cell) reads it. First it checks
    that the sub-CA being renewed is one your root signed: it must chain to
    the root in the `ca.crt` of your own nodes' certificate Secrets, never
@@ -1320,7 +1320,7 @@ change. It goes like this:
    signs: the request waits in the Secret `<cluster>-sub-ca-renewal`.
 3. It checks the new certificate against the old one before it hands it
    in: the same key and name, still a CA that may sign, signed by your
-   root, valid now, the same name limits, a path length no looser, no key
+   root, valid now, no name limits, a path length no looser, no key
    usage or extended key usage the old one lacks, and a later end date.
 4. The cell's operator checks it again and puts it in its CA Issuer's
    Secret, in place of the first certificate of `tls.crt`. The key and
@@ -1357,8 +1357,9 @@ The alert's `aerolcluster_namespace` and `aerolcluster` name the cluster.
 - **A person signs.** The Secret `<cluster>-sub-ca-renewal` holds the
   request (`csr.pem`) and the certificate it replaces (`current.pem`).
   Have your root sign `csr.pem` as a CA certificate for at most a year,
-  with the same name, name limits, path length, key usages and extended
-  key usages as `current.pem`. Check first that `current.pem` is one your
+  with the same name, path length, key usages and extended key usages as
+  `current.pem`, and no name limits: a node certificate does not verify
+  under a CA with any name limit. Check first that `current.pem` is one your
   root signed: the operator does, and a `SubCARenewalRefused` event says
   so if not. Put the
   signed PEM certificate in the same Secret, under the key `signed.pem`.
@@ -1368,11 +1369,11 @@ The alert's `aerolcluster_namespace` and `aerolcluster` name the cluster.
   a CA it signs. A sub-CA with path length 0 renewed through it comes back
   with none, which is wider, so the operator does not use it and a person
   signs instead. If you choose to use a sub-CA with no path length, it
-  can sign a CA below it, and two limits still hold. The role pins: a
-  node checks every CA in a peer's chain against the lists, so a CA below
-  the orchestrator's sub-CA can sign servers only, never a gateway or a
-  worker. And the name limits, which bind every CA below. A root with a
-  path length of 1 or less stops any CA below the sub-CA.
+  can sign a CA below it, and the role pins still hold: a node checks
+  every CA in a peer's chain against the lists, so a CA below the
+  orchestrator's sub-CA can sign servers only, never a gateway or a
+  worker. A root with a path length of 1 or less stops any CA below the
+  sub-CA.
 - **On the cell, `SubCARenewalByHand`.** Renew the sub-CA by hand: put the
   new certificate in the CA Secret's `tls.crt`, on the same key. To have
   the operator do it next year, use a namespaced cert-manager CA Issuer in
