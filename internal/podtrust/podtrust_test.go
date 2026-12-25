@@ -10,13 +10,13 @@ import (
 	"crypto/x509/pkix"
 	"errors"
 	"math/big"
-	"net"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/testport"
 )
 
 // cell is a cluster CA made the cluster's own way, so the certificates
@@ -66,9 +66,10 @@ func handshake(t *testing.T, pool *x509.CertPool, worker string, cert *tls.Certi
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, b := net.Pipe()
-	defer a.Close()
-	defer b.Close()
+	// testport.TCPPipe, not net.Pipe: the server refuses the client's
+	// certificate partway through the client's flight, and on a pipe both
+	// sides can block writing (see TCPPipe).
+	a, b := testport.TCPPipe(t, 10*time.Second)
 	srvErr := make(chan error, 1)
 	go func() {
 		s := tls.Server(a, cfg)

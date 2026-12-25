@@ -9,10 +9,11 @@ import (
 	"crypto/x509/pkix"
 	"errors"
 	"math/big"
-	"net"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aerol-ai/microvm/internal/testport"
 )
 
 func TestSNIHost(t *testing.T) {
@@ -64,11 +65,13 @@ func sniLeaf(t *testing.T, ca *pinCA, dns []string, use ...x509.ExtKeyUsage) tls
 	return tls.Certificate{Certificate: append([][]byte{der}, ca.chain()...), PrivateKey: key}
 }
 
-// sniHandshake runs one handshake in memory: client against a server that
-// shows pair. It returns the SNI the server saw.
-func sniHandshake(client *tls.Config, pair tls.Certificate) (string, error) {
-	a, b := net.Pipe()
-	defer a.Close()
+// sniHandshake runs one handshake: client against a server that shows
+// pair. It returns the SNI the server saw. It runs over testport.TCPPipe,
+// not net.Pipe: a client that refuses the certificate mid-flight hung the
+// pipe now and then (see TCPPipe).
+func sniHandshake(t *testing.T, client *tls.Config, pair tls.Certificate) (string, error) {
+	t.Helper()
+	a, b := testport.TCPPipe(t, 10*time.Second)
 	var seen string
 	done := make(chan struct{})
 	go func() {
@@ -179,7 +182,7 @@ func TestEndpointSNI(t *testing.T) {
 			if cfg.ServerName != "" || cfg.InsecureSkipVerify {
 				t.Fatal("EndpointSNI changed the config it was given")
 			}
-			sni, err := sniHandshake(dial, tc.pair)
+			sni, err := sniHandshake(t, dial, tc.pair)
 			if sni != tc.wantSNI {
 				t.Errorf("SNI = %q, want %q", sni, tc.wantSNI)
 			}
