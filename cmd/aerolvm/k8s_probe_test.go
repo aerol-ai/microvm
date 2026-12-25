@@ -933,7 +933,15 @@ func TestK8sProbeEnrollURL(t *testing.T) {
 			f.kube["logs -n "+pfProbeNS+" operator -c enroll"] = pfDial("enroll.aerol.example:443", "ok", "", "TCP and TLS: a certificate for enroll.aerol.example, issued by R11, which checks against the system roots", pfPeer("R11", "Let's Encrypt", "enroll"))
 		}
 	}
-	untrusted := pfDial("api.a.example:443", "fail", "tls", "TCP connects, but the certificate shown is a certificate for api.a.example, issued by Aerol API CA, which does not check against the system roots", pfPeer("Aerol API CA", "Aerol", "api"))
+	// sandboxd's detail ends with Go's own x509 error (internal/nodejoin).
+	shown := func(err string) func(*probeFake) {
+		return func(f *probeFake) {
+			f.kube["logs -n "+pfProbeNS+" operator -c api"] = pfDial("api.a.example:443", "fail", "tls", "TCP connects, but the certificate shown is a certificate for api.a.example, issued by Aerol API CA, which does not check against the system roots for api.a.example: "+err, pfPeer("Aerol API CA", "Aerol", "api"))
+		}
+	}
+	untrusted := shown("x509: certificate signed by unknown authority")
+	const noFix = ". The CA bundle the enrollment trade brings cannot fix this: it changes only which roots the certificate is checked against"
+	bundle := `get secret bundle -n aerolvm -o jsonpath={.data.ca\.crt}`
 	cases := []struct {
 		name   string
 		setup  []func(*probeFake)
@@ -945,12 +953,23 @@ func TestK8sProbeEnrollURL(t *testing.T) {
 		{"the enrollment URL does not check", []func(*probeFake){token(false), func(f *probeFake) {
 			f.kube["logs -n "+pfProbeNS+" operator -c enroll"] = pfDial("enroll.aerol.example:443", "fail", "tls", "TCP connects, but the certificate shown is a certificate for proxy.bank, issued by Bank Proxy CA, which does not check against the system roots", pfPeer("Bank Proxy CA", "Bank", "proxy"))
 		}}, enrollRow, k8sFail, "issued by Bank Proxy CA, which does not check against the system roots"},
-		{"the API URL's CA comes in the trade", []func(*probeFake){token(false), func(f *probeFake) {
-			f.kube["logs -n "+pfProbeNS+" operator -c api"] = untrusted
-		}}, apiRow, k8sWarn, "It was checked against the system roots, as no caBundleSecret is set: the operator checks the API URL against the CA bundle the enrollment trade brings"},
-		{"a caBundleSecret given still fails", []func(*probeFake){token(true), func(f *probeFake) {
-			f.kube["logs -n "+pfProbeNS+" operator -c api"] = untrusted
-		}}, apiRow, k8sFail, "does not check against the system roots"},
+		{"the API URL's CA comes in the trade", []func(*probeFake){token(false), untrusted}, apiRow, k8sWarn,
+			"x509: certificate signed by unknown authority. It was checked against the system roots, as no caBundleSecret is set: the operator checks the API URL against the CA bundle the enrollment trade brings"},
+		// Go checks the name and the dates before it looks for a root,
+		// so the trade's CA bundle cannot fix these.
+		{"the API URL's certificate names another host", []func(*probeFake){token(false), shown("x509: certificate is valid for proxy.bank, not api.a.example")}, apiRow, k8sFail,
+			"x509: certificate is valid for proxy.bank, not api.a.example" + noFix},
+		{"the API URL's certificate is out of date", []func(*probeFake){token(false), shown("x509: certificate has expired or is not yet valid: current time 2026-12-25T00:00:00Z is after 2026-01-01T00:00:00Z")}, apiRow, k8sFail,
+			"is after 2026-01-01T00:00:00Z" + noFix},
+		{"a caBundleSecret given still fails", []func(*probeFake){token(true), untrusted}, apiRow, k8sFail, "does not check against the system roots for api.a.example: x509: certificate signed by unknown authority"},
+		// The values name a caBundleSecret, so the operator takes no CA
+		// from the trade: one that gives no bundle fails, and says why.
+		{"a caBundleSecret with an empty ca.crt", []func(*probeFake){token(true), untrusted, func(f *probeFake) { f.kube[bundle] = "" }}, apiRow, k8sFail,
+			"unknown authority. It was checked against the system roots, as Secret bundle (caBundleSecret) has an empty ca.crt"},
+		{"a caBundleSecret that cannot be read", []func(*probeFake){token(true), untrusted, func(f *probeFake) { f.kube[bundle] = "!forbidden" }}, apiRow, k8sFail,
+			"unknown authority. It was checked against the system roots, as Secret bundle (caBundleSecret) could not be read: forbidden"},
+		{"a caBundleSecret not base64", []func(*probeFake){token(true), untrusted, func(f *probeFake) { f.kube[bundle] = "%%%" }}, apiRow, k8sFail,
+			"as Secret bundle (caBundleSecret) could not be read: illegal base64"},
 		// A Peer comes only at the tls stage today; a later stage that
 		// keeps it failed past the certificate, which the trade can't fix.
 		{"a certificate shown, a later stage fails", []func(*probeFake){token(false), func(f *probeFake) {

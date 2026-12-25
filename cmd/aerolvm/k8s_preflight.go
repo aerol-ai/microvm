@@ -321,11 +321,12 @@ func k8sPreflight(ctx context.Context, env k8sEnv, o k8sPreflightOptions) []k8sC
 	if c, ok := k8sPreflightEdge(ctx, env, o, r); ok {
 		checks = append(checks, c)
 	}
+	cas := newK8sCAReader(ctx, env, o.namespace)
 	if ref, _ := k8sDig(r.cluster, "security", "externalCA", "issuerRef").(map[string]any); ref != nil {
-		checks = append(checks, k8sPreflightDataPlaneCA(ctx, env, o.namespace, ref, k8sCACertsReader(ctx, env, o.namespace)))
+		checks = append(checks, k8sPreflightDataPlaneCA(ctx, env, o.namespace, ref, cas))
 	}
 	if remote != nil {
-		checks = append(checks, k8sPreflightSubCA(ctx, env, o, r, remote)...)
+		checks = append(checks, k8sPreflightSubCA(ctx, env, o, r, remote, cas)...)
 	}
 	if c, ok := k8sPreflightStorage(ctx, env, r); ok {
 		checks = append(checks, c)
@@ -755,61 +756,81 @@ type k8sCAChain struct {
 	err   error
 }
 
-// k8sCACerts reads the certificates of a cert-manager CA issuer (spec.ca):
-// tls.crt and ca.crt of its Secret, never its key.
-type k8sCACerts func(kind, name string, spec map[string]any) k8sCAChain
-
-// k8sCACertsReader reads CA issuers' certificates. A ClusterIssuer's
+// k8sCAReader reads the certificates of cert-manager CA issuers (spec.ca):
+// tls.crt and ca.crt of each one's Secret, never its key. A ClusterIssuer's
 // Secret is in cert-manager's cluster resource namespace
-// (--cluster-resource-namespace on its controller, cert-manager when
-// unset), an Issuer's in its own.
-func k8sCACertsReader(ctx context.Context, env k8sEnv, releaseNS string) k8sCACerts {
-	clusterNS := ""
-	return func(kind, name string, spec map[string]any) k8sCAChain {
-		secret := k8sDigStr(spec, "ca", "secretName")
-		if (kind != "Issuer" && kind != "ClusterIssuer") || secret == "" {
-			return k8sCAChain{}
-		}
-		ns := releaseNS
-		if kind == "ClusterIssuer" {
-			if clusterNS == "" {
-				args, err := k8sCertManagerArgs(ctx, env)
-				if err != nil {
-					return k8sCAChain{where: "Secret " + secret + " in cert-manager's cluster resource namespace", ok: true, err: err}
-				}
-				clusterNS = "cert-manager"
-				for _, a := range args {
-					if v, ok := strings.CutPrefix(a, "--cluster-resource-namespace="); ok && v != "" {
-						clusterNS = v
-					}
-				}
-			}
-			ns = clusterNS
-		}
-		ch := k8sCAChain{where: "Secret " + ns + "/" + secret, ok: true}
-		for _, key := range []string{`tls\.crt`, `ca\.crt`} {
-			raw, err := env.kubectl(ctx, "get", "secret", secret, "-n", ns, "-o", "jsonpath={.data."+key+"}")
-			if err != nil {
-				ch.err = err
-				return ch
-			}
-			pemData, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
-			if err != nil {
-				ch.err = err
-				return ch
-			}
-			if len(pemData) == 0 {
-				continue
-			}
-			got, err := subcawire.ParseChain(string(pemData))
-			if err != nil {
-				ch.err = err
-				return ch
-			}
-			ch.certs = append(ch.certs, got...)
-		}
+// (k8sCertManagerClusterNS), an Issuer's in its own. It reads each chain
+// once: the data-plane row and the sub-CA row share one.
+type k8sCAReader struct {
+	ctx       context.Context
+	env       k8sEnv
+	releaseNS string
+	clusterNS *string
+	nsErr     error
+	chains    map[string]k8sCAChain
+}
+
+func newK8sCAReader(ctx context.Context, env k8sEnv, releaseNS string) *k8sCAReader {
+	return &k8sCAReader{ctx: ctx, env: env, releaseNS: releaseNS, chains: map[string]k8sCAChain{}}
+}
+
+// secretOf is the namespace and name of a CA issuer's Secret; secret is
+// "" for an issuer that is not a CA issuer.
+func (r *k8sCAReader) secretOf(kind string, spec map[string]any) (ns, secret string, err error) {
+	secret = k8sDigStr(spec, "ca", "secretName")
+	if (kind != "Issuer" && kind != "ClusterIssuer") || secret == "" {
+		return "", "", nil
+	}
+	if kind == "Issuer" {
+		return r.releaseNS, secret, nil
+	}
+	if r.clusterNS == nil {
+		ns, err := k8sCertManagerClusterNS(r.ctx, r.env)
+		r.clusterNS, r.nsErr = &ns, err
+	}
+	return *r.clusterNS, secret, r.nsErr
+}
+
+func (r *k8sCAReader) chain(kind, name string, spec map[string]any) k8sCAChain {
+	if ch, ok := r.chains[kind+"/"+name]; ok {
 		return ch
 	}
+	ch := r.read(kind, spec)
+	r.chains[kind+"/"+name] = ch
+	return ch
+}
+
+func (r *k8sCAReader) read(kind string, spec map[string]any) k8sCAChain {
+	ns, secret, err := r.secretOf(kind, spec)
+	switch {
+	case secret == "":
+		return k8sCAChain{}
+	case err != nil:
+		return k8sCAChain{where: "Secret " + secret + " in cert-manager's cluster resource namespace", ok: true, err: err}
+	}
+	ch := k8sCAChain{where: "Secret " + ns + "/" + secret, ok: true}
+	for _, key := range []string{`tls\.crt`, `ca\.crt`} {
+		raw, err := r.env.kubectl(r.ctx, "get", "secret", secret, "-n", ns, "-o", "jsonpath={.data."+key+"}")
+		if err != nil {
+			ch.err = err
+			return ch
+		}
+		pemData, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+		if err != nil {
+			ch.err = err
+			return ch
+		}
+		if len(pemData) == 0 {
+			continue
+		}
+		got, err := subcawire.ParseChain(string(pemData))
+		if err != nil {
+			ch.err = err
+			return ch
+		}
+		ch.certs = append(ch.certs, got...)
+	}
+	return ch
 }
 
 // k8sCANameLimits checks a CA issuer's chain for name limits: a fail row
@@ -938,14 +959,14 @@ func k8sBroughtCert(ctx context.Context, env k8sEnv, ns, secret, domain string) 
 	return k8sCheck{Name: name, Result: k8sPass, Detail: fmt.Sprintf("%s covers %s and *.%s, ends on %s (%d days)", where, domain, domain, ends, days)}
 }
 
-func k8sPreflightDataPlaneCA(ctx context.Context, env k8sEnv, ns string, ref map[string]any, caCerts k8sCACerts) k8sCheck {
+func k8sPreflightDataPlaneCA(ctx context.Context, env k8sEnv, ns string, ref map[string]any, cas *k8sCAReader) k8sCheck {
 	const name = k8sPreDataPlaneCA
 	kind, iname := cmp.Or(k8sDigStr(ref, "kind"), "ClusterIssuer"), k8sDigStr(ref, "name")
 	spec, why := k8sGetIssuer(ctx, env, ns, kind, iname)
 	if why != "" {
 		return k8sCheck{Name: name, Result: k8sFail, Detail: why + ": the operator gets each gateway's and worker's certificate from it"}
 	}
-	if c := k8sCANameLimits(name, kind+" "+iname, caCerts(kind, iname, spec)); c != nil {
+	if c := k8sCANameLimits(name, kind+" "+iname, cas.chain(kind, iname, spec)); c != nil {
 		return *c
 	}
 	return k8sCheck{Name: name, Result: k8sPass, Detail: fmt.Sprintf("%s %s is Ready", kind, iname)}
@@ -957,7 +978,7 @@ func k8sPreflightDataPlaneCA(ctx context.Context, env k8sEnv, ns string, ref map
 // sign: a test certificate would be a real CA in your root's audit log,
 // and AWS Private CA charges for each. The operator checks the
 // certificate it gets, and refuses one wider than the one it renews.
-func k8sPreflightSubCA(ctx context.Context, env k8sEnv, o k8sPreflightOptions, r *k8sRendered, remote map[string]any) []k8sCheck {
+func k8sPreflightSubCA(ctx context.Context, env k8sEnv, o k8sPreflightOptions, r *k8sRendered, remote map[string]any, cas *k8sCAReader) []k8sCheck {
 	ref, _ := remote["subCAIssuerRef"].(map[string]any)
 	kind, iname := cmp.Or(k8sDigStr(ref, "kind"), "ClusterIssuer"), k8sDigStr(ref, "name")
 	if iname == "" {
@@ -970,20 +991,75 @@ func k8sPreflightSubCA(ctx context.Context, env k8sEnv, o k8sPreflightOptions, r
 		// that role's list: under the data plane's CA, every certificate
 		// the orchestrator's sub-CA signs would pass as a gateway's or a
 		// worker's.
-		return []k8sCheck{{Name: k8sPreSubCA, Result: k8sFail, Detail: fmt.Sprintf("subCAIssuerRef is %s %s, the data plane's issuer (security.externalCA.issuerRef): the orchestrator's sub-CA would sit under your data-plane CA, and every node certificate Aerol's orchestrator signs would pass as a gateway's or a worker's. Have your root sign the sub-CA through an issuer of its own, beside the data-plane CA", kind, iname)}}
+		return []k8sCheck{{Name: k8sPreSubCA, Result: k8sFail, Detail: fmt.Sprintf("subCAIssuerRef is %s %s, the data plane's issuer (security.externalCA.issuerRef): %s", kind, iname, k8sSubCAUnderDataPlane)}}
 	}
 	spec, why := k8sGetIssuer(ctx, env, o.namespace, kind, iname)
 	if why != "" {
 		return []k8sCheck{{Name: k8sPreSubCA, Result: k8sFail, Detail: why + " (subCAIssuerRef)"}}
 	}
-	if c := k8sCANameLimits(k8sPreSubCA, kind+" "+iname, k8sCACertsReader(ctx, env, o.namespace)(kind, iname, spec)); c != nil && c.Result == k8sFail {
-		return []k8sCheck{*c, k8sPreflightSubCAUse(ctx, env, o, r, kind, iname)}
+	use := func(c k8sCheck) []k8sCheck { return []k8sCheck{c, k8sPreflightSubCAUse(ctx, env, o, r, kind, iname)} }
+	if same := k8sSameCA(ctx, env, o.namespace, cas, dp, kind, iname, spec); same != "" {
+		return use(k8sCheck{Name: k8sPreSubCA, Result: k8sFail, Detail: fmt.Sprintf("subCAIssuerRef is %s %s, which %s: %s", kind, iname, same, k8sSubCAUnderDataPlane)})
+	}
+	ch := cas.chain(kind, iname, spec)
+	limits := k8sCANameLimits(k8sPreSubCA, kind+" "+iname, ch)
+	if limits != nil && limits.Result == k8sFail {
+		return use(*limits)
 	}
 	if o.rootCA != nil && k8sHasNameLimits(o.rootCA) {
-		return []k8sCheck{{Name: k8sPreSubCA, Result: k8sFail, Detail: fmt.Sprintf("the CA that signs the sub-CA (--root-ca, %q) carries name limits. %s", o.rootCA.Subject.String(), k8sNameLimitsWhy)},
-			k8sPreflightSubCAUse(ctx, env, o, r, kind, iname)}
+		return use(k8sCheck{Name: k8sPreSubCA, Result: k8sFail, Detail: fmt.Sprintf("the CA that signs the sub-CA (--root-ca, %q) carries name limits. %s", o.rootCA.Subject.String(), k8sNameLimitsWhy)})
 	}
-	return []k8sCheck{k8sSubCAIssuerRule(kind, iname, spec, o.rootCA), k8sPreflightSubCAUse(ctx, env, o, r, kind, iname)}
+	rule := k8sSubCAIssuerRule(kind, iname, spec, o.rootCA)
+	// A pass must not stand for name limits nobody read: they stop every
+	// node trusting every other, which no later check here catches.
+	switch {
+	case limits != nil:
+		rule.Detail += ". Its CA's name limits were not checked: " + limits.Detail
+	case !ch.ok && o.rootCA == nil:
+		rule.Detail += ". Its CA's name limits were not checked: preflight reads the certificates of a cert-manager CA issuer's Secret only; --root-ca <the certificate of the CA that signs the sub-CA> checks them"
+	default:
+		return use(rule)
+	}
+	if rule.Result == k8sPass {
+		rule.Result = k8sWarn
+	}
+	return use(rule)
+}
+
+// k8sSubCAUnderDataPlane is why the sub-CA's issuer may not sign with the
+// data plane's CA: the role pins take a node for a role when any CA above
+// its leaf is on that role's list, so under the data plane's CA every
+// certificate the orchestrator's sub-CA signs would pass as a gateway's
+// or a worker's.
+const k8sSubCAUnderDataPlane = "the orchestrator's sub-CA would sit under your data-plane CA, and every node certificate Aerol's orchestrator signs would pass as a gateway's or a worker's. Have your root sign the sub-CA through an issuer with a CA of its own, beside the data-plane CA"
+
+// k8sSameCA says how the sub-CA's issuer signs with the data plane's CA
+// under another name, "" when it does not or that cannot be told: the
+// same CA Secret, or, when both chains are read, a CA with the same key
+// (a copy of the Secret).
+func k8sSameCA(ctx context.Context, env k8sEnv, ns string, cas *k8sCAReader, dp map[string]any, kind, name string, spec map[string]any) string {
+	// Only two CA issuers can share a CA; an unknown namespace proves
+	// nothing either way.
+	sns, ssecret, serr := cas.secretOf(kind, spec)
+	if dp == nil || ssecret == "" || serr != nil {
+		return ""
+	}
+	dkind, dname := cmp.Or(k8sDigStr(dp, "kind"), "ClusterIssuer"), k8sDigStr(dp, "name")
+	dspec, _ := k8sGetIssuer(ctx, env, ns, dkind, dname)
+	dns, dsecret, derr := cas.secretOf(dkind, dspec)
+	if dsecret == "" || derr != nil {
+		return ""
+	}
+	if dns == sns && dsecret == ssecret {
+		return fmt.Sprintf("signs with Secret %s/%s, the CA of the data plane's issuer %s %s (security.externalCA.issuerRef)", sns, ssecret, dkind, dname)
+	}
+	sub, data := cas.chain(kind, name, spec), cas.chain(dkind, dname, dspec)
+	if sub.err == nil && data.err == nil && len(sub.certs) > 0 && len(data.certs) > 0 &&
+		bytes.Equal(sub.certs[0].RawSubjectPublicKeyInfo, data.certs[0].RawSubjectPublicKeyInfo) {
+		return fmt.Sprintf("signs with %q in %s, which has the key of %q in %s, the CA of the data plane's issuer %s %s (security.externalCA.issuerRef)",
+			sub.certs[0].Subject.String(), sub.where, data.certs[0].Subject.String(), data.where, dkind, dname)
+	}
+	return ""
 }
 
 // k8sRootPathLen is a root's path length: -1 for none. set is false
@@ -1107,7 +1183,12 @@ func k8sCertManagerApprovesAll(ctx context.Context, env k8sEnv) (bool, error) {
 }
 
 // k8sCertManagerArgs is the arguments of every container of cert-manager's
-// controller Deployments.
+// controller Deployments, with each $(VAR) expanded as the kubelet does
+// in the container (k8sExpandVars). A Deployment holds its arguments as
+// written, and cert-manager's own chart writes
+// --cluster-resource-namespace=$(POD_NAMESPACE), with POD_NAMESPACE from
+// a fieldRef to metadata.namespace: the Deployment's own namespace, where
+// its pods run. A variable from any other source stays as written.
 func k8sCertManagerArgs(ctx context.Context, env k8sEnv) ([]string, error) {
 	raw, err := env.kubectl(ctx, "get", "deployments", "-A", "-l", "app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller", "-o", "json")
 	if err != nil {
@@ -1115,11 +1196,23 @@ func k8sCertManagerArgs(ctx context.Context, env k8sEnv) ([]string, error) {
 	}
 	var list struct {
 		Items []struct {
+			Metadata struct {
+				Namespace string `json:"namespace"`
+			} `json:"metadata"`
 			Spec struct {
 				Template struct {
 					Spec struct {
 						Containers []struct {
 							Args []string `json:"args"`
+							Env  []struct {
+								Name      string  `json:"name"`
+								Value     *string `json:"value"`
+								ValueFrom *struct {
+									FieldRef *struct {
+										FieldPath string `json:"fieldPath"`
+									} `json:"fieldRef"`
+								} `json:"valueFrom"`
+							} `json:"env"`
 						} `json:"containers"`
 					} `json:"spec"`
 				} `json:"template"`
@@ -1135,10 +1228,97 @@ func k8sCertManagerArgs(ctx context.Context, env k8sEnv) ([]string, error) {
 	var args []string
 	for _, d := range list.Items {
 		for _, c := range d.Spec.Template.Spec.Containers {
-			args = append(args, c.Args...)
+			// The kubelet expands each env value with the variables
+			// defined before it, then the arguments with all of them.
+			vars := map[string]string{}
+			for _, e := range c.Env {
+				switch {
+				case e.Value != nil:
+					vars[e.Name] = k8sExpandVars(*e.Value, vars)
+				case e.ValueFrom != nil && e.ValueFrom.FieldRef != nil && e.ValueFrom.FieldRef.FieldPath == "metadata.namespace":
+					vars[e.Name] = d.Metadata.Namespace
+				default:
+					delete(vars, e.Name)
+				}
+			}
+			for _, a := range c.Args {
+				args = append(args, k8sExpandVars(a, vars))
+			}
 		}
 	}
 	return args, nil
+}
+
+// k8sExpandVars expands $(VAR) in s as the kubelet does in a container's
+// command, args and env: $(VAR) of a variable in vars becomes its value,
+// $$ becomes $, and anything else, an unknown $(VAR) too, stays as
+// written (k8s.io/kubernetes third_party/forked/golang/expansion).
+func k8sExpandVars(s string, vars map[string]string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] != '$' || i+1 == len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+		switch s[i+1] {
+		case '$':
+			b.WriteByte('$')
+			i++
+		case '(':
+			end := strings.IndexByte(s[i+2:], ')')
+			if end < 0 {
+				b.WriteString("$(")
+				i++
+				continue
+			}
+			name := s[i+2 : i+2+end]
+			if v, ok := vars[name]; ok {
+				b.WriteString(v)
+			} else {
+				b.WriteString("$(" + name + ")")
+			}
+			i += 2 + end
+		default:
+			b.WriteByte('$')
+		}
+	}
+	return b.String()
+}
+
+// k8sCertManagerClusterNS is cert-manager's cluster resource namespace,
+// where a ClusterIssuer's Secret is: its controller's
+// --cluster-resource-namespace (the last one given wins, as in pflag), or
+// kube-system, cert-manager's own default, when none is given. It never
+// returns a namespace it could not resolve: a $(VAR) left in the value,
+// or no flag and a config file (--config) that may set it, is an error
+// that quotes the flag as written.
+func k8sCertManagerClusterNS(ctx context.Context, env k8sEnv) (string, error) {
+	args, err := k8sCertManagerArgs(ctx, env)
+	if err != nil {
+		return "", err
+	}
+	ns, set, config := "kube-system", false, ""
+	for i, a := range args {
+		v, ok := strings.CutPrefix(a, "--cluster-resource-namespace=")
+		if !ok && a == "--cluster-resource-namespace" && i+1 < len(args) {
+			v, ok = args[i+1], true
+		}
+		if ok {
+			ns, set = v, true
+		}
+		if a == "--config" || strings.HasPrefix(a, "--config=") {
+			config = a
+		}
+	}
+	switch {
+	case ns == "":
+		return "", errors.New("cert-manager's controller has an empty --cluster-resource-namespace")
+	case strings.Contains(ns, "$("):
+		return "", fmt.Errorf("cert-manager's controller has --cluster-resource-namespace=%s, which preflight cannot resolve: its env sets that variable from neither a value nor metadata.namespace", ns)
+	case !set && config != "":
+		return "", fmt.Errorf("cert-manager's controller has no --cluster-resource-namespace and reads a config file (%s), which may set it and which preflight does not read", config)
+	}
+	return ns, nil
 }
 
 // k8sCAPolicies are approver-policy's CertificateRequestPolicies that let

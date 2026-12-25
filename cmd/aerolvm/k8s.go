@@ -2108,17 +2108,32 @@ Checks, and exits 1 if any fails:
   - in pod mode, each RuntimeClass podMode.runtimeClasses names exists;
   - on a remote cell, the Secrets the values name exist with their keys:
     the enrollment credential, the CA bundle, and the data ring's wrapped
-    key and key store settings (which must hold no credential);
+    key and key store settings (which must hold no credential). On a cell
+    from Aerol's console, the one-time enrollment token in place of the
+    credential (by key name; its value is never read), and the chain in
+    dataPlaneCASecret: your data-plane CA first, on rolePins.dataPlane,
+    your root last, and no CA in it with name limits;
   - the edge certificate's issuer is Ready, the acme-dns login Secret has
     its keys, or the certificate you bring covers <domain> and *.<domain>
     for 14 days or more (it warns under 30);
-  - cluster.externalCA's issuer is Ready;
+  - cluster.externalCA's issuer is Ready, and no CA in its chain carries
+    name limits (a node:<id> name fails under any of them). For a
+    cert-manager CA issuer it reads tls.crt and ca.crt of its Secret,
+    never tls.key; a ClusterIssuer's Secret is in cert-manager's cluster
+    resource namespace (its controller's --cluster-resource-namespace,
+    $(VAR) expanded as the kubelet does, or kube-system). A chain it
+    cannot read warns;
   - the issuer that signs the orchestrator's sub-CA (subCAIssuerRef) can
     sign a CA under your root that keeps the request's extended key usage. It
     warns when the sub-CA gets no path length 0 (cert-manager's CA issuer
     drops it), unless --root-ca gives the certificate of the CA that signs
     the sub-CA (your root, or the intermediate the issuer signs with), with
-    path length 1. It never asks the issuer to sign. It also warns unless only
+    path length 1. It fails when subCAIssuerRef is the data plane's issuer,
+    or signs with its CA (the same Secret, or a CA with the same key), and
+    when a CA in its chain or --root-ca carries name limits. A row that
+    could not check those name limits (a chain it cannot read, or an issuer
+    that is not a CA issuer and no --root-ca) warns, never passes. It
+    never asks the issuer to sign. It also warns unless only
     the operator's ServiceAccount can have a CA request to that issuer
     approved (cert-manager's own approval off, approver-policy on);
   - the servers' StorageClass exists, and warns unless it binds
@@ -2126,7 +2141,12 @@ Checks, and exits 1 if any fails:
   - the probes: the nodes pull the image and take the pods; the gateways
     reach the link endpoints and the join URL, and each worker pool the
     join URL (DNS, TCP and TLS); the operator reaches the API URL, its
-    certificate checked against caBundleSecret or the system roots; each
+    certificate checked against caBundleSecret or the system roots, and,
+    on a cell from Aerol's console, the enrollment URL against the system
+    roots. With an enrollment token and no caBundleSecret, an API URL
+    certificate from a root the system roots lack only warns, as the trade
+    brings the CA bundle; a wrong name or a date out of range still fails;
+    each
     worker pool's machines pass the worker's own preflight and offer the
     pool's runtimes; the worker namespace admits the privileged worker
     pod (a dry run); in pod mode, a pod runs in each RuntimeClass. Before

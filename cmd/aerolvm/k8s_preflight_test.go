@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"text/template"
 	"time"
@@ -155,7 +156,9 @@ func pfGood() preflightKube {
 		pfCASecret("dp", "ca"):           "",
 		pfCASecret("root", "tls"):        pfB64(pfCA("bank root", nil, false)),
 		pfCASecret("root", "ca"):         "",
-		"get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json": `{"items":[{"spec":{"template":{"spec":{"containers":[{"args":["--v=2","--controllers=*,-certificaterequests-approver"]}]}}}}]}`,
+		// As cert-manager's own chart writes it: the cluster resource
+		// namespace is $(POD_NAMESPACE), from a fieldRef.
+		"get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json": pfCertManager,
 		"get certificaterequestpolicies.policy.cert-manager.io -o json": `{"items":[
 			{"metadata":{"name":"sub-ca"},"spec":{"allowed":{"isCA":true},"selector":{"issuerRef":{"name":"bank-root","kind":"ClusterIssuer","group":"cert-manager.io"}}}},
 			{"metadata":{"name":"nodes"},"spec":{"allowed":{"dnsNames":{"values":["*"]}},"selector":{"issuerRef":{"name":"*"}}}},
@@ -172,6 +175,42 @@ func pfGood() preflightKube {
 		"get rolebindings -A -o json": `{"items":[]}`,
 	}
 }
+
+// pfSubCAOn makes subCAIssuerRef ClusterIssuer other-root, a CA issuer on
+// Secret secret.
+func pfSubCAOn(secret string) func(*testing.T, *pfFixture) {
+	return func(_ *testing.T, f *pfFixture) {
+		f.render = strings.Replace(f.render, "subCAIssuerRef: {kind: ClusterIssuer, name: bank-root}", "subCAIssuerRef: {kind: ClusterIssuer, name: other-root}", 1)
+		f.kube[pfClusterIssuer("other-root")] = pfIssuer(`{"ca":{"secretName":"`+secret+`"}}`, true)
+	}
+}
+
+// pfMoveCAs changes old to new in cert-manager's controller Deployment,
+// and moves the CA issuers' Secrets from cert-manager to namespace to
+// (nowhere when to is "").
+func pfMoveCAs(old, new, to string) func(*testing.T, *pfFixture) {
+	return func(t *testing.T, f *pfFixture) {
+		key := "get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json"
+		if !strings.Contains(f.kube[key], old) {
+			t.Fatalf("no %q in the cert-manager fixture", old)
+		}
+		f.kube[key] = strings.Replace(f.kube[key], old, new, 1)
+		for _, n := range []string{"dp", "root"} {
+			for _, k := range []string{"tls", "ca"} {
+				if to != "" {
+					f.kube[strings.Replace(pfCASecret(n, k), "-n cert-manager", "-n "+to, 1)] = f.kube[pfCASecret(n, k)]
+				}
+				delete(f.kube, pfCASecret(n, k))
+			}
+		}
+	}
+}
+
+// pfCertManager is cert-manager's controller Deployment as its v1.21 chart
+// makes it, the part preflight reads.
+const pfCertManager = `{"items":[{"metadata":{"namespace":"cert-manager"},"spec":{"template":{"spec":{"containers":[{
+  "args":["--v=2","--cluster-resource-namespace=$(POD_NAMESPACE)","--leader-election-namespace=kube-system","--controllers=*,-certificaterequests-approver"],
+  "env":[{"name":"POD_NAMESPACE","valueFrom":{"fieldRef":{"apiVersion":"v1","fieldPath":"metadata.namespace"}}}]}]}}}}]}`
 
 // pfCASecret is the kubectl call that reads key (tls or ca) of a CA
 // issuer's Secret in cert-manager's namespace.
@@ -256,6 +295,9 @@ type pfFixture struct {
 	o      k8sPreflightOptions
 	// helmArgs is the last helm call's arguments.
 	helmArgs []string
+	// calls is every kubectl call, its arguments joined by spaces.
+	mu    sync.Mutex
+	calls []string
 }
 
 func newPF() *pfFixture {
@@ -263,7 +305,13 @@ func newPF() *pfFixture {
 }
 
 func (f *pfFixture) env() k8sEnv {
-	return k8sEnv{kubectl: f.kube.run, helm: func(_ context.Context, args ...string) ([]byte, error) {
+	kubectl := func(ctx context.Context, args ...string) ([]byte, error) {
+		f.mu.Lock()
+		f.calls = append(f.calls, strings.Join(args, " "))
+		f.mu.Unlock()
+		return f.kube.run(ctx, args...)
+	}
+	return k8sEnv{kubectl: kubectl, helm: func(_ context.Context, args ...string) ([]byte, error) {
 		f.helmArgs = args
 		if f.helm != nil {
 			return nil, f.helm
@@ -438,8 +486,15 @@ func TestK8sPreflightRows(t *testing.T) {
 		}, k8sPreSubCA, k8sWarn, "StepClusterIssuer step: cannot tell from here"},
 		{"AWS PCA with its default template", pca(""), k8sPreSubCA, k8sFail,
 			"signs a CA with template SubordinateCACertificate_PathLen0/V1, which takes only the subject and names from the request and sets no extended key usage"},
-		{"AWS PCA, passthrough", pca(k8sPCAPassthrough), k8sPreSubCA, k8sPass, "sets key usage digital signature, certificate sign and CRL sign whatever the request asks"},
-		{"AWS PCA, blank passthrough", pca("BlankSubordinateCACertificate_PathLen0_APICSRPassthrough/V1"), k8sPreSubCA, k8sPass, "path length 0"},
+		// Preflight cannot read an AWS PCA's certificate: without --root-ca
+		// its name limits go unchecked, so the row is no pass.
+		{"AWS PCA, passthrough", pca(k8sPCAPassthrough), k8sPreSubCA, k8sWarn,
+			"sets key usage digital signature, certificate sign and CRL sign whatever the request asks, so a renewal of a sub-CA without digital signature comes back wider, and a person signs it. Its CA's name limits were not checked: preflight reads the certificates of a cert-manager CA issuer's Secret only; --root-ca <the certificate of the CA that signs the sub-CA> checks them"},
+		{"AWS PCA, passthrough, --root-ca", func(t *testing.T, f *pfFixture) {
+			pca(k8sPCAPassthrough)(t, f)
+			f.o.rootCA = pfRootCA(t, 1)
+		}, k8sPreSubCA, k8sPass, "^AWSPCAClusterIssuer pca-root: template SubordinateCACertificate_PathLen0_CSRPassthrough/V1 gives path length 0 and keeps the request's extended key usage. It sets key usage digital signature, certificate sign and CRL sign whatever the request asks, so a renewal of a sub-CA without digital signature comes back wider, and a person signs it$"},
+		{"AWS PCA, blank passthrough", pca("BlankSubordinateCACertificate_PathLen0_APICSRPassthrough/V1"), k8sPreSubCA, k8sWarn, "path length 0"},
 		{"AWS PCA, path length 1", pca("SubordinateCACertificate_PathLen1_CSRPassthrough/V1"), k8sPreSubCA, k8sWarn, "gives the sub-CA path length 1"},
 		{"AWS PCA, an end-entity template", pca("EndEntityCertificate/V1"), k8sPreSubCA, k8sFail,
 			"which does not make a CA certificate: set spec.pcaTemplate.defaultTemplateName: SubordinateCACertificate_PathLen0_CSRPassthrough/V1"},
@@ -567,8 +622,22 @@ func TestK8sPreflightTokenSecrets(t *testing.T) {
 			if c.Result != tc.result || !match {
 				t.Fatalf("%s %q, want %s with %q", c.Result, c.Detail, tc.result, tc.detail)
 			}
-			if strings.Contains(strings.Join(f.helmArgs, " "), "enroll ") {
-				t.Fatal("read the credential Secret of a token cell")
+			// A token cell has no credential Secret yet: the trade makes
+			// it. The token's Secret is read for its key names only.
+			var token bool
+			for _, c := range f.calls {
+				if strings.HasPrefix(c, "get secret enroll ") {
+					t.Fatalf("read the credential Secret of a token cell: kubectl %s", c)
+				}
+				if strings.HasPrefix(c, "get secret enroll-token ") {
+					token = true
+					if c != "get secret enroll-token -n aerolvm -o "+k8sSecretKeysTemplate {
+						t.Fatalf("read the token's Secret for more than its key names: kubectl %s", c)
+					}
+				}
+			}
+			if !token {
+				t.Fatalf("never read the token's Secret: %q", f.calls)
 			}
 		})
 	}
@@ -603,16 +672,17 @@ func TestK8sPreflightIssuerChains(t *testing.T) {
 		{"data plane CA not PEM", func(_ *testing.T, f *pfFixture) {
 			f.kube[pfCASecret("dp", "tls")] = base64.StdEncoding.EncodeToString([]byte("junk"))
 		}, k8sPreDataPlaneCA, k8sWarn, "cannot read its CA's certificates"},
-		{"cert-manager's namespace moved", func(_ *testing.T, f *pfFixture) {
-			key := "get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json"
-			f.kube[key] = strings.Replace(f.kube[key], `"--v=2"`, `"--v=2","--cluster-resource-namespace=pki"`, 1)
-			for _, n := range []string{"dp", "root"} {
-				for _, k := range []string{"tls", "ca"} {
-					f.kube[strings.Replace(pfCASecret(n, k), "-n cert-manager", "-n pki", 1)] = f.kube[pfCASecret(n, k)]
-					delete(f.kube, pfCASecret(n, k))
-				}
-			}
-		}, k8sPreDataPlaneCA, k8sPass, "^ClusterIssuer data-plane-ca is Ready$"},
+		// The fixture's own controller is the chart's: $(POD_NAMESPACE)
+		// from a fieldRef, its Deployment's namespace.
+		{"cert-manager's namespace through a fieldRef", func(*testing.T, *pfFixture) {}, k8sPreDataPlaneCA, k8sPass, "^ClusterIssuer data-plane-ca is Ready$"},
+		{"cert-manager's namespace given as a name", pfMoveCAs("--cluster-resource-namespace=$(POD_NAMESPACE)", "--cluster-resource-namespace=pki", "pki"),
+			k8sPreDataPlaneCA, k8sPass, "^ClusterIssuer data-plane-ca is Ready$"},
+		{"cert-manager's namespace not given: its default", pfMoveCAs(`"--cluster-resource-namespace=$(POD_NAMESPACE)",`, "", "kube-system"),
+			k8sPreDataPlaneCA, k8sPass, "^ClusterIssuer data-plane-ca is Ready$"},
+		// Never a namespace named "$(...)": the row says what it could not
+		// resolve, as the flag is written.
+		{"cert-manager's namespace from a variable preflight cannot read", pfMoveCAs("$(POD_NAMESPACE)", "$(CM_NS)", ""),
+			k8sPreDataPlaneCA, k8sWarn, "cannot read its CA's certificates (Secret dp in cert-manager's cluster resource namespace): cert-manager's controller has --cluster-resource-namespace=$(CM_NS), which preflight cannot resolve: its env sets that variable from neither a value nor metadata.namespace. Check that no CA"},
 		{"no cert-manager controller to read", func(_ *testing.T, f *pfFixture) {
 			f.kube["get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json"] = `{"items":[]}`
 		}, k8sPreDataPlaneCA, k8sWarn, "cert-manager's cluster resource namespace): found no cert-manager controller Deployment"},
@@ -642,6 +712,32 @@ func TestK8sPreflightIssuerChains(t *testing.T) {
 			f.kube["get secret other -n aerolvm -o jsonpath={.data.tls\\.crt}"] = pfB64(pfCA("other", nil, false))
 			f.kube["get secret other -n aerolvm -o jsonpath={.data.ca\\.crt}"] = ""
 		}, k8sPreSubCA, k8sWarn, "Issuer data-plane-ca: cert-manager's CA issuer drops"},
+		// No pass stands for name limits nobody read.
+		{"sub-CA issuer unreadable, a root of path length 1", func(t *testing.T, f *pfFixture) {
+			f.kube[pfCASecret("root", "tls")] = "!forbidden"
+			f.o.rootCA = pfRootCA(t, 1)
+		}, k8sPreSubCA, k8sWarn, "so no CA can sit below the sub-CA. Its CA's name limits were not checked: ClusterIssuer bank-root: cannot read its CA's certificates (Secret cert-manager/root): forbidden. Check that no CA"},
+		{"sub-CA issuer from a variable preflight cannot read", pfMoveCAs("$(POD_NAMESPACE)", "$(CM_NS)", ""), k8sPreSubCA, k8sWarn,
+			"Its CA's name limits were not checked: ClusterIssuer bank-root: cannot read its CA's certificates (Secret root in cert-manager's cluster resource namespace): cert-manager's controller has --cluster-resource-namespace=$(CM_NS)"},
+		// Another issuer on the data plane's CA is the data plane's issuer
+		// under another name: by its Secret, or by a copy of it.
+		{"the sub-CA issuer signs with the data plane's CA Secret", pfSubCAOn("dp"), k8sPreSubCA, k8sFail,
+			"subCAIssuerRef is ClusterIssuer other-root, which signs with Secret cert-manager/dp, the CA of the data plane's issuer ClusterIssuer data-plane-ca (security.externalCA.issuerRef): the orchestrator's sub-CA would sit under your data-plane CA"},
+		{"the sub-CA issuer signs with a copy of the data plane's CA", func(t *testing.T, f *pfFixture) {
+			pfSubCAOn("dp-copy")(t, f)
+			f.kube[pfCASecret("dp-copy", "tls")], f.kube[pfCASecret("dp-copy", "ca")] = f.kube[pfCASecret("dp", "tls")], f.kube[pfCASecret("dp", "ca")]
+		}, k8sPreSubCA, k8sFail,
+			`subCAIssuerRef is ClusterIssuer other-root, which signs with "CN=data plane" in Secret cert-manager/dp-copy, which has the key of "CN=data plane" in Secret cert-manager/dp, the CA of the data plane's issuer ClusterIssuer data-plane-ca`},
+		{"the data plane's Secret name in another namespace", func(_ *testing.T, f *pfFixture) {
+			f.render = strings.Replace(f.render, "subCAIssuerRef: {kind: ClusterIssuer, name: bank-root}", "subCAIssuerRef: {kind: Issuer, name: ns-root}", 1)
+			f.kube["get issuers.cert-manager.io ns-root -o json -n aerolvm"] = pfIssuer(`{"ca":{"secretName":"dp"}}`, true)
+			f.kube["get secret dp -n aerolvm -o jsonpath={.data.tls\\.crt}"] = pfB64(pfCA("bank sub-CA signer", nil, false))
+			f.kube["get secret dp -n aerolvm -o jsonpath={.data.ca\\.crt}"] = ""
+		}, k8sPreSubCA, k8sWarn, "^Issuer ns-root: cert-manager's CA issuer drops the request's path length 0, so the sub-CA has no path length. The role pins still hold. To close it, sign the sub-CA with a CA of path length 1, or use an issuer that sets path length 0; --root-ca <that CA's certificate> checks it$"},
+		{"the data plane's issuer is not a CA issuer", func(_ *testing.T, f *pfFixture) {
+			f.kube[pfClusterIssuer("data-plane-ca")] = pfIssuer(`{"vault":{}}`, true)
+			pfSubCAOn("dp")(nil, f)
+		}, k8sPreSubCA, k8sWarn, "ClusterIssuer other-root: cert-manager's CA issuer drops"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -658,6 +754,16 @@ func TestK8sPreflightIssuerChains(t *testing.T) {
 			}
 			if c.Result != tc.result || !match {
 				t.Fatalf("%s: %s %q, want %s with %q", tc.row, c.Result, c.Detail, tc.result, tc.detail)
+			}
+			// Each CA Secret is read once: the rows share one reader.
+			seen := map[string]bool{}
+			for _, c := range f.calls {
+				if strings.HasPrefix(c, "get secret ") && strings.Contains(c, `jsonpath={.data.tls\.crt}`) {
+					if seen[c] {
+						t.Fatalf("read twice: kubectl %s", c)
+					}
+					seen[c] = true
+				}
 			}
 		})
 	}
@@ -1179,4 +1285,70 @@ func preflightChartHelm(t *testing.T) string {
 		fail("helm %q is not 3.8 or later; set HELM", strings.TrimSpace(string(out)))
 	}
 	return path
+}
+
+// cert-manager's cluster resource namespace, as its controller sees it:
+// $(VAR) expanded the kubelet's way, never a namespace named "$(...)".
+func TestK8sCertManagerClusterNS(t *testing.T) {
+	deploy := func(ns, args, env string) string {
+		return `{"items":[{"metadata":{"namespace":"` + ns + `"},"spec":{"template":{"spec":{"containers":[{"args":[` + args + `],"env":[` + env + `]}]}}}}]}`
+	}
+	fieldRef := `{"name":"POD_NAMESPACE","valueFrom":{"fieldRef":{"fieldPath":"metadata.namespace"}}}`
+	for _, tc := range []struct {
+		name, deployments, want, err string
+	}{
+		{"the chart's: $(POD_NAMESPACE) from a fieldRef", pfCertManager, "cert-manager", ""},
+		{"a name", deploy("cm", `"--cluster-resource-namespace=pki"`, ""), "pki", ""},
+		{"a name as the next argument", deploy("cm", `"--cluster-resource-namespace","pki"`, ""), "pki", ""},
+		{"the last one wins", deploy("cm", `"--cluster-resource-namespace=pki","--cluster-resource-namespace=$(POD_NAMESPACE)"`, fieldRef), "cm", ""},
+		{"not given: cert-manager's default", deploy("cm", `"--v=2"`, ""), "kube-system", ""},
+		{"a variable with a value", deploy("cm", `"--cluster-resource-namespace=$(NS)"`, `{"name":"NS","value":"pki"}`), "pki", ""},
+		{"a value made of an earlier variable", deploy("cm", `"--cluster-resource-namespace=$(NS)"`, fieldRef+`,{"name":"NS","value":"$(POD_NAMESPACE)-pki"}`), "cm-pki", ""},
+		{"a variable from elsewhere", deploy("cm", `"--cluster-resource-namespace=$(NS)"`, `{"name":"NS","valueFrom":{"configMapKeyRef":{"name":"x","key":"ns"}}}`), "",
+			"cert-manager's controller has --cluster-resource-namespace=$(NS), which preflight cannot resolve: its env sets that variable from neither a value nor metadata.namespace"},
+		{"a variable set later from elsewhere", deploy("cm", `"--cluster-resource-namespace=$(POD_NAMESPACE)"`, fieldRef+`,{"name":"POD_NAMESPACE","valueFrom":{"fieldRef":{"fieldPath":"metadata.name"}}}`), "",
+			"--cluster-resource-namespace=$(POD_NAMESPACE), which preflight cannot resolve"},
+		{"a variable not set at all", deploy("cm", `"--cluster-resource-namespace=$(POD_NAMESPACE)"`, ""), "", "--cluster-resource-namespace=$(POD_NAMESPACE), which preflight cannot resolve"},
+		// $$ is the kubelet's escape: the namespace is "$(NS)" as written.
+		{"an escaped variable", deploy("cm", `"--cluster-resource-namespace=$$(NS)"`, `{"name":"NS","value":"pki"}`), "", "--cluster-resource-namespace=$(NS), which preflight cannot resolve"},
+		{"empty", deploy("cm", `"--cluster-resource-namespace="`, ""), "", "cert-manager's controller has an empty --cluster-resource-namespace"},
+		{"a config file and no flag", deploy("cm", `"--config=/var/cert-manager/config/config.yaml"`, ""), "",
+			"cert-manager's controller has no --cluster-resource-namespace and reads a config file (--config=/var/cert-manager/config/config.yaml), which may set it and which preflight does not read"},
+		{"a config file and the flag", deploy("cm", `"--config","/c.yaml","--cluster-resource-namespace=pki"`, ""), "pki", ""},
+		{"no controller", `{"items":[]}`, "", "found no cert-manager controller Deployment"},
+		{"not JSON", `{`, "", "kubectl output: unexpected end of JSON input"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kube := preflightKube{"get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json": tc.deployments}
+			got, err := k8sCertManagerClusterNS(context.Background(), k8sEnv{kubectl: kube.run})
+			if got != tc.want || (err == nil) != (tc.err == "") || err != nil && !strings.Contains(err.Error(), tc.err) {
+				t.Fatalf("%q, %v; want %q, %q", got, err, tc.want, tc.err)
+			}
+		})
+	}
+	if _, err := k8sCertManagerClusterNS(context.Background(), k8sEnv{kubectl: preflightKube{}.run}); err == nil {
+		t.Fatal("no error when the Deployments cannot be listed")
+	}
+}
+
+// The kubelet's expansion (k8s.io/kubernetes third_party/forked/golang/expansion).
+func TestK8sExpandVars(t *testing.T) {
+	vars := map[string]string{"A": "x", "EMPTY": ""}
+	for in, want := range map[string]string{
+		"$(A)":       "x",
+		"a$(A)b$(A)": "axbx",
+		"$(EMPTY)-":  "-",
+		"$(B)":       "$(B)",
+		"$$(A)":      "$(A)",
+		"$$":         "$",
+		"$(A":        "$(A",
+		"$x":         "$x",
+		"a$":         "a$",
+		"$":          "$",
+		"":           "",
+	} {
+		if got := k8sExpandVars(in, vars); got != want {
+			t.Errorf("k8sExpandVars(%q) = %q, want %q", in, got, want)
+		}
+	}
 }

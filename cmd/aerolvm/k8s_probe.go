@@ -108,10 +108,20 @@ type k8sProbePod struct {
 	runtimes []string
 	caBundle bool
 	// tradedCA is a cell whose operator takes the API URL's CA bundle
-	// from the trade (an enrollment token and no caBundleSecret): before
-	// the trade, a certificate the system roots do not check only warns.
+	// from the trade (an enrollment token and no caBundleSecret in the
+	// values; orchestrator.go): before the trade, a certificate signed by
+	// a root the system roots lack only warns.
 	tradedCA bool
+	// rootsWhy says why the API URL was checked against the system roots
+	// though the values name a caBundleSecret: it gave no CA bundle.
+	rootsWhy string
 }
+
+// k8sUnknownAuthority is how Go's x509.UnknownAuthorityError starts, in
+// the detail of sandboxd's dial check (internal/nodejoin): the one TLS
+// failure a CA bundle can fix. Go checks the name and the dates first,
+// so a certificate for the wrong name, or out of date, says so instead.
+const k8sUnknownAuthority = "x509: certificate signed by unknown authority"
 
 // k8sProbeReport is sandboxd preflight's JSON (internal/nodejoin Report),
 // the part the probes read.
@@ -305,7 +315,7 @@ func k8sPlanProbes(r *k8sRendered, image string, caBundle bool) []k8sProbePod {
 	}
 	if api != "" || enroll != "" {
 		p := k8sProbePod{name: "operator", what: "the operator", place: r.operatorPlace, caBundle: caBundle && api != "",
-			tradedCA: enroll != "" && !caBundle}
+			tradedCA: enroll != "" && k8sDigStr(remote, "caBundleSecret", "name") == ""}
 		if api != "" {
 			args := k8sDialArgs(false, api)
 			if caBundle {
@@ -411,19 +421,31 @@ func k8sPreflightProbes(ctx context.Context, env k8sEnv, o k8sPreflightOptions, 
 	}
 	remote := r.remote()
 	var caPEM []byte
+	rootsWhy := ""
 	if s := k8sDigStr(remote, "caBundleSecret", "name"); s != "" && k8sURLHostPort(k8sDigStr(remote, "apiURL")) != "" {
 		// ca.crt is a CA bundle, which is public.
 		raw, err := env.kubectl(ctx, "get", "secret", s, "-n", o.namespace, "-o", `jsonpath={.data.ca\.crt}`)
 		if err == nil {
 			caPEM, err = base64.StdEncoding.DecodeString(string(raw))
 		}
-		if err != nil || len(caPEM) == 0 {
-			// The Secrets row already fails on this; the API probe then
-			// checks against the system roots and says so.
+		// The Secrets row already fails on these; the API probe then
+		// checks against the system roots and says why.
+		switch {
+		case err != nil:
+			rootsWhy = fmt.Sprintf("Secret %s (caBundleSecret) could not be read: %v", s, err)
+		case len(caPEM) == 0:
+			rootsWhy = fmt.Sprintf("Secret %s (caBundleSecret) has an empty ca.crt", s)
+		}
+		if rootsWhy != "" {
 			caPEM = nil
 		}
 	}
 	pods := k8sPlanProbes(r, image, caPEM != nil)
+	for i := range pods {
+		if pods[i].name == "operator" {
+			pods[i].rootsWhy = rootsWhy
+		}
+	}
 	dry := !r.podMode && r.workerTemplate != nil
 	// The dry run goes in the worker namespace when it exists. Before the
 	// install it does not, so the probe namespace stands in for it, with
@@ -715,14 +737,23 @@ func k8sProbeRows(ctx context.Context, env k8sEnv, o k8sPreflightOptions, image 
 			case k8sProbeMachine:
 				rows = append(rows, k8sCheck{Name: p.what + ": " + ch.Name, Result: k8sProbeResult(ch.Status), Detail: k8sWithFix(ch.Detail, ch.Fix)})
 			case k8sProbeAPI:
-				row := k8sCheck{Name: "the operator reaches the API URL (" + target + ")", Result: k8sProbeResult(ch.Status), Detail: k8sWithFix(ch.Detail, ch.Fix)}
-				if p.tradedCA && row.Result == k8sFail && ch.Stage == "tls" && ch.Peer != nil {
-					// A certificate was shown, and only the roots it was
-					// checked against may be wrong: the trade brings the
-					// CA bundle the operator checks the API URL with.
+				row := k8sCheck{Name: "the operator reaches the API URL (" + target + ")", Result: k8sProbeResult(ch.Status)}
+				// A certificate was shown and did not check: say what
+				// it was checked against, before the fix.
+				shown, note := row.Result == k8sFail && ch.Stage == "tls" && ch.Peer != nil, ""
+				switch {
+				case shown && p.tradedCA && strings.Contains(ch.Detail, k8sUnknownAuthority):
+					// Only the roots it was checked against may be
+					// wrong: the trade brings the CA bundle the operator
+					// checks the API URL with.
 					row.Result = k8sWarn
-					row.Detail += ". It was checked against the system roots, as no caBundleSecret is set: the operator checks the API URL against the CA bundle the enrollment trade brings, which nothing here holds yet"
+					note = ". It was checked against the system roots, as no caBundleSecret is set: the operator checks the API URL against the CA bundle the enrollment trade brings, which nothing here holds yet"
+				case shown && p.tradedCA:
+					note = ". The CA bundle the enrollment trade brings cannot fix this: it changes only which roots the certificate is checked against"
+				case shown && p.rootsWhy != "":
+					note = ". It was checked against the system roots, as " + p.rootsWhy
 				}
+				row.Detail = k8sWithFix(ch.Detail+note, ch.Fix)
 				rows = append(rows, row)
 				api = ch.Peer
 			case k8sProbeEnroll:
