@@ -213,8 +213,8 @@ func TestCutoffLinkIssueRules(t *testing.T) {
 			cc := r.cs.f.createControlRecord()
 			r.apply(ccCmd(cc.Version, true, "maintenance", cc.Grant))
 		}, false},
-		{"gateway below the floor", func(_ *clRig, rep *LinkCutoffReport) { rep.Build = cutoffDataPlaneFloor - 1 }, false},
-		{"a worker below the floor", func(r *clRig, _ *LinkCutoffReport) { r.members[2].FSMOpsVersion = cutoffDataPlaneFloor - 1 }, false},
+		{"gateway below the floor", func(_ *clRig, rep *LinkCutoffReport) { rep.Build = cutoffSharesFSMOpsVersion - 1 }, false},
+		{"a worker below the floor", func(r *clRig, _ *LinkCutoffReport) { r.members[2].FSMOpsVersion = cutoffSharesFSMOpsVersion - 1 }, false},
 		{"a node with no build", func(r *clRig, _ *LinkCutoffReport) { r.members[1].FSMOpsVersion = 0 }, false},
 		{"a dead node below the floor still counts", func(r *clRig, _ *LinkCutoffReport) {
 			r.members = append(r.members, Member{NodeID: "w9", Role: "worker", FSMOpsVersion: 1, Alive: false})

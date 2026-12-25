@@ -25,15 +25,15 @@ import (
 // clock starts again at the term's start: an expiry comes later, never
 // earlier.
 
-const (
-	// cutoffDataPlaneFloor is the build every data-plane node must report
-	// before the leader issues any share (P2-6, the #2030 floor): with an
-	// older node in the data plane a cut-off create could reach a worker
-	// without the cut-off routes. The ledger's build for now, since nothing
-	// spends a share yet; the worker's and the gateway's cut-off parts
-	// raise it to their own build.
-	cutoffDataPlaneFloor = cutoffSharesFSMOpsVersion
+// The data-plane floor is the build every data-plane node, and the
+// gateway, must report before the leader issues any share (P2-6, the #2030
+// floor): with an older node in the data plane a cut-off create could reach
+// a worker without the cut-off routes. It is the ledger's gate,
+// cutoffSharesFSMOpsVersion, for now, since nothing spends a share yet; the
+// worker's and the gateway's cut-off parts raise it to their own gates. It
+// is named by its gate, not by an alias, so the gate check sees each use.
 
+const (
 	// cutoffExpireSlack is what the leader waits past a share's life
 	// before it expires it: the record's create window (5 min) and clock
 	// skew (2 min).
@@ -313,7 +313,7 @@ func (l *cutoffLinkLeader) planeLocked(now time.Time) cutoffPlane {
 			}
 			// A node with no build reported counts as below the floor:
 			// unknown is never trusted (P2-6).
-			if m.FSMOpsVersion < cutoffDataPlaneFloor {
+			if m.FSMOpsVersion < cutoffSharesFSMOpsVersion {
 				p.atFloor = false
 			}
 			if hasCutoffIngressRole(m.Role) {
@@ -359,7 +359,7 @@ func (l *cutoffLinkLeader) maybeIssueLocked(gw string, r LinkCutoffReport, v cut
 	switch {
 	case v.grant == nil || v.paused || r.OptedOut || v.generation == "",
 		l.inflight[r.HolderID], !l.newestLocked(gw, r.HolderID, now),
-		r.Build < cutoffDataPlaneFloor, !l.planeLocked(now).atFloor:
+		r.Build < cutoffSharesFSMOpsVersion, !l.planeLocked(now).atFloor:
 		return
 	}
 	amount := l.targetLocked(*v.grant, now)

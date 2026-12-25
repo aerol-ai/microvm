@@ -59,7 +59,7 @@ type LinkCutoffReport struct {
 	// holder no share (P3-8).
 	OptedOut bool `json:"opted_out,omitempty"`
 	// Build is the gateway's FSM op version, checked against the
-	// data-plane floor (cutoffDataPlaneFloor).
+	// data-plane floor (cutoffSharesFSMOpsVersion for now).
 	Build int `json:"build,omitempty"`
 	// Held is the share on the gateway's disk, if any.
 	Held *LinkCutoffHeld `json:"held,omitempty"`
