@@ -10,6 +10,10 @@ import (
 	"testing"
 )
 
+// signInCurrentReads counts the feed reads that asked for the current
+// file alone (SignInCurrentParam), across every signInServer.
+var signInCurrentReads atomic.Int32
+
 // signInServer answers the sign-in routes as a server would: the feed
 // with st, and an approval with refusal (nil takes it as version 1).
 func signInServer(t *testing.T, ca *ClusterCA, nodeID, role string, st SignInState, refusal error, writes *atomic.Int32) string {
@@ -17,7 +21,12 @@ func signInServer(t *testing.T, ca *ClusterCA, nodeID, role string, st SignInSta
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == PublicInternalSignInPath:
-			_ = json.NewEncoder(w).Encode(st)
+			out := st
+			if r.URL.Query().Get(SignInCurrentParam) == "1" {
+				signInCurrentReads.Add(1)
+				out.Proposals = []SignInProposal{}
+			}
+			_ = json.NewEncoder(w).Encode(out)
 			return
 		case r.Method != http.MethodPost || r.URL.Path != PublicInternalSignInApprovePath:
 			w.WriteHeader(http.StatusNotFound)
@@ -69,6 +78,17 @@ func TestSignInAgentCalls(t *testing.T) {
 	if err != nil || feed.Current == nil || feed.Current.Version != 3 || len(feed.Proposals) != 1 {
 		t.Fatalf("feed = %+v %v, want a server's", feed, err)
 	}
+	before := signInCurrentReads.Load()
+	if cur, err := a.FetchSignInCurrent(ctx); err != nil || cur == nil || cur.Version != 3 {
+		t.Fatalf("current = %+v %v, want a server's", cur, err)
+	}
+	if n := signInCurrentReads.Load() - before; n != 1 {
+		t.Fatalf("FetchSignInCurrent made %d reads that ask for the current file alone, want 1", n)
+	}
+	none := signInServer(t, ca, "srv-7", JoinRoleServer, SignInState{Proposals: []SignInProposal{{ID: "p1"}}}, nil, new(atomic.Int32))
+	if cur, err := signingAgent(base, Member{NodeID: "srv-7", InternalURL: none, Alive: true, Role: "server"}).FetchSignInCurrent(ctx); err != nil || cur != nil {
+		t.Fatalf("a cell with no approved file = %+v %v", cur, err)
+	}
 
 	for _, want := range []error{ErrSignInOff, ErrSignInInvalid, ErrSignInUnknown, ErrSignInExpired, ErrSignInStale, ErrSignInMismatch} {
 		srv := signInServer(t, ca, "srv-9", JoinRoleServer, st, fmt.Errorf("%w: detail", want), new(atomic.Int32))
@@ -93,6 +113,30 @@ func TestSignInAgentCalls(t *testing.T) {
 	onlyWorker := signingAgent(base, Member{NodeID: "wkr-other", InternalURL: worker, Alive: true, Role: "server"})
 	if feed, err := onlyWorker.FetchSignIn(ctx); err == nil {
 		t.Fatalf("a worker's certificate served the feed: %+v", feed)
+	}
+	if cur, err := onlyWorker.FetchSignInCurrent(ctx); err == nil {
+		t.Fatalf("a worker's certificate served the current file: %+v", cur)
+	}
+}
+
+// A reader asks the gateways' feed for what it lacks: the revoked list
+// after the version it holds, and the approved identity file above the
+// version it uses, 0 included; a reader of a build before #2168 names
+// no version and gets no file.
+func TestGatewayKeysAskQuery(t *testing.T) {
+	for _, tc := range []struct {
+		ask  GatewayKeysAsk
+		want string
+	}{
+		{GatewayKeysAsk{}, ""},
+		{GatewayKeysAsk{RevokedMark: "3.33"}, RevokedMarkParam + "=3.33"},
+		{GatewayKeysAsk{SignIn: true}, SignInVersionParam + "=0"},
+		{GatewayKeysAsk{SignInVersion: 4}, ""},
+		{GatewayKeysAsk{RevokedMark: "1.11", SignIn: true, SignInVersion: 18446744073709551615}, RevokedMarkParam + "=1.11&" + SignInVersionParam + "=18446744073709551615"},
+	} {
+		if got := tc.ask.query(); got != tc.want {
+			t.Errorf("%+v = %q, want %q", tc.ask, got, tc.want)
+		}
 	}
 }
 

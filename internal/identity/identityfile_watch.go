@@ -40,24 +40,38 @@ type Watcher struct {
 	changed chan struct{}
 	// onReload runs after every Reload but the boot load (see OnReload).
 	onReload atomic.Pointer[func()]
+
+	// On a split cell's gateway or worker the file in force is one the
+	// customer approved (ApprovedFiles), never the path's file unchecked.
+	// waiting is set from Hold until the node's source first answers:
+	// nothing is in force meanwhile. approved is set once a version
+	// passed: from then on the path's file is never used.
+	waiting  atomic.Bool
+	approved atomic.Bool
 }
 
 // NewWatcher loads path once. A file that is missing or invalid leaves
-// BootError set; the poll picks up the fix.
+// BootError set; the poll picks up the fix. An empty path (a split cell's
+// data node with no SB_IDENTITY_FILE) loads nothing: such a node uses only
+// an approved file (UseApproved).
 func NewWatcher(path string, log *slog.Logger) *Watcher {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
 	w := &Watcher{path: path, log: log, changed: make(chan struct{}, 1)}
+	if path == "" {
+		return w
+	}
 	if err := w.Reload(); err != nil {
 		w.bootErr = errors.Join(ErrInvalidAtBoot, err)
 	}
 	return w
 }
 
-// Current returns the last good file, or nil when none has loaded yet.
+// Current returns the file in force, or nil when there is none: none has
+// loaded yet, or the node waits for its first approved-file answer.
 func (w *Watcher) Current() *Config {
-	if w == nil {
+	if w == nil || w.waiting.Load() {
 		return nil
 	}
 	return w.cur.Load()
@@ -70,6 +84,95 @@ func (w *Watcher) BootError() error {
 		return nil
 	}
 	return w.bootErr
+}
+
+// Hold puts nothing in force until UseApproved or UsePathFile (pkg/daemon,
+// before the API serves). A split cell's data node cannot tell at boot
+// whether the customer approved a version that replaced the path's file
+// (the Helm file), and using that file even briefly could bring back a
+// binding an approved version removed. So until its source first answers,
+// a token the file would check gets 503 (ErrIdentityUnavailable); API
+// tokens and the operator token never read the file and work throughout.
+func (w *Watcher) Hold() {
+	if w == nil || w.approved.Load() {
+		return
+	}
+	w.waiting.Store(true)
+	identityWaiting.Set(1)
+}
+
+// Waiting reports whether the node waits for its first approved-file
+// answer.
+func (w *Watcher) Waiting() bool { return w != nil && w.waiting.Load() }
+
+// Approved reports whether an approved version is in force.
+func (w *Watcher) Approved() bool { return w != nil && w.approved.Load() }
+
+// LastGood is the last good file whether or not it is in force: during
+// the wait, the path's file. The approved-file check reads it as the base
+// of a first console version (ApprovedFiles.Offer).
+func (w *Watcher) LastGood() *Config {
+	if w == nil {
+		return nil
+	}
+	return w.cur.Load()
+}
+
+// UsePathFile ends the wait with the path's file in force: the node's
+// source answered that the customer approved no version yet. It does
+// nothing once an approved version is in force.
+func (w *Watcher) UsePathFile() {
+	if w == nil || w.approved.Load() || !w.waiting.Swap(false) {
+		return
+	}
+	identityWaiting.Set(0)
+	publishFileSource(FileSourceHelm, 0)
+	if cfg := w.cur.Load(); cfg != nil {
+		w.log.Info("identity: the customer approved no identity file yet; using the installed file", "path", w.path, "hash", cfg.Hash())
+	} else {
+		w.log.Info("identity: the customer approved no identity file yet, and this node has none installed; sign-in through an identity provider stays off", "path", w.path)
+	}
+	w.signalChanged()
+	w.runHook()
+}
+
+// UseApproved puts cfg, version of the approved file, in force from now
+// on, in place of the path's file and any earlier version. Only
+// ApprovedFiles' check hands it one. The reload hook runs, so the issuers'
+// keys are fetched for the new file.
+func (w *Watcher) UseApproved(cfg *Config, version uint64) {
+	if w == nil || cfg == nil {
+		return
+	}
+	w.reloadMu.Lock()
+	prev := w.cur.Load()
+	w.approved.Store(true)
+	w.cur.Store(cfg)
+	wasWaiting := w.waiting.Swap(false)
+	w.reloadMu.Unlock()
+	identityWaiting.Set(0)
+	publishFileHash(cfg.Hash())
+	publishFileSource(FileSourceApproved, version)
+	old := ""
+	if prev != nil {
+		old = prev.Hash()
+	}
+	w.log.Info("identity: using an identity file the customer approved", "version", version, "hash", cfg.Hash(), "old_hash", old, "was_waiting", wasWaiting)
+	w.signalChanged()
+	w.runHook()
+}
+
+func (w *Watcher) signalChanged() {
+	select {
+	case w.changed <- struct{}{}:
+	default:
+	}
+}
+
+func (w *Watcher) runHook() {
+	if fn := w.onReload.Load(); fn != nil {
+		(*fn)()
+	}
 }
 
 // OnReload registers fn to run after every later Reload, a SIGHUP or an
@@ -92,15 +195,18 @@ func (w *Watcher) OnReload(fn func()) {
 // OnReload hook runs afterwards.
 func (w *Watcher) Reload() error {
 	err := w.reload()
-	if fn := w.onReload.Load(); fn != nil {
-		(*fn)()
-	}
+	w.runHook()
 	return err
 }
 
 func (w *Watcher) reload() error {
 	w.reloadMu.Lock()
 	defer w.reloadMu.Unlock()
+	// Once an approved version is in force the path's file is not used:
+	// a SIGHUP still refetches the keys (the hook), and reads nothing.
+	if w.approved.Load() || w.path == "" {
+		return nil
+	}
 	st, err := os.Stat(w.path)
 	if err != nil {
 		w.loadFailed(err)
@@ -117,16 +223,18 @@ func (w *Watcher) reload() error {
 		return nil
 	}
 	w.cur.Store(cfg)
+	if w.waiting.Load() {
+		// Not in force yet: UsePathFile publishes and signals it.
+		w.log.Info("identity file loaded; waiting for the first approved-file answer before using it", "path", w.path, "hash", cfg.Hash())
+		return nil
+	}
 	publishFileHash(cfg.Hash())
 	if prev != nil {
 		w.log.Info("identity file reloaded", "path", w.path, "old_hash", prev.Hash(), "new_hash", cfg.Hash())
 	} else {
 		w.log.Info("identity file loaded", "path", w.path, "hash", cfg.Hash())
 	}
-	select {
-	case w.changed <- struct{}{}:
-	default:
-	}
+	w.signalChanged()
 	return nil
 }
 
@@ -147,6 +255,9 @@ func (w *Watcher) Run(ctx context.Context, interval time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			if w.approved.Load() {
+				return
+			}
 			st, err := os.Stat(w.path)
 			if err != nil || st.ModTime().UnixNano() == w.tried.Load() {
 				continue

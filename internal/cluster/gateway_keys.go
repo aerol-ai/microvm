@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
+	"strconv"
 )
 
 // PublicInternalGatewayKeysPath is the route of a remote cell's gateways'
@@ -24,6 +26,43 @@ type GatewayKeysAnswer struct {
 	GatewayKeys
 	Revoked       map[string]int64 `json:"revoked,omitempty"`
 	RevokedSigned []byte           `json:"revoked_signed,omitempty"`
+	// SignIn is the approved identity file the gateway uses (Phase 4i,
+	// #2168), for a reader that asked (SignInVersionParam): the whole
+	// file when its version is above the reader's, else its version
+	// alone, 0 when the cell holds none. Absent while the gateway has not
+	// had its own first answer since it started, so a reader never takes
+	// "none" from a gateway that does not know yet. A worker reads it only
+	// here, never from the cell, and uses it only once the approval checks
+	// under the customer's keys.
+	SignIn *SignInFile `json:"signin,omitempty"`
+}
+
+// SignInVersionParam is the feed's query parameter for the approved
+// identity file: the version the reader uses, 0 for none. A reader that
+// sends none (a build before #2168) gets no file.
+const SignInVersionParam = "signin_version"
+
+// GatewayKeysAsk is what a reader of the gateways' feed holds, so a
+// gateway sends only what it lacks.
+type GatewayKeysAsk struct {
+	// RevokedMark is the revoked list's version it holds
+	// (RevokedMarkParam), "" for none.
+	RevokedMark string
+	// SignIn asks for the approved identity file above SignInVersion.
+	SignIn        bool
+	SignInVersion uint64
+}
+
+// query is the ask as the feed's query string, "" for none.
+func (q GatewayKeysAsk) query() string {
+	v := url.Values{}
+	if q.RevokedMark != "" {
+		v.Set(RevokedMarkParam, q.RevokedMark)
+	}
+	if q.SignIn {
+		v.Set(SignInVersionParam, strconv.FormatUint(q.SignInVersion, 10))
+	}
+	return v.Encode()
 }
 
 // RevokedMarkParam is the feed's query parameter: the revoked list's

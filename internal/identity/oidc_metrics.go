@@ -17,14 +17,48 @@ import (
 //	aerolvm_identity_jwks_fetch_total{key=<issuer>,key2=<result>}  ok | error | too_large
 //	aerolvm_identity_jwks_last_success_timestamp{key=<issuer>}     unix seconds
 //	aerolvm_identity_oversize_total{key=<input>}                   jwt | identity_file | discovery | jwks
+//
+// On a split cell's gateway or worker (Phase 4i, #2168):
+//
+//	aerolvm_identity_file_source{key=helm|approved}                1 for the source in force
+//	aerolvm_identity_file_approved_version                         the approved version in force, 0 for none
+//	aerolvm_identity_waiting                                       1 while the node waits for its first approved-file answer
+//	aerolvm_identity_approval_refused_total{key=<reason>}          approved_file.go
 var (
-	identityFileInfo       = expvar.NewMap("aerolvm_identity_file_info")
-	identityFileLoadErrors = expvar.NewInt("aerolvm_identity_file_load_errors_total")
-	jwksFetchTotal         = expvar.NewMap("aerolvm_identity_jwks_fetch_total")
-	jwksLastSuccess        = expvar.NewMap("aerolvm_identity_jwks_last_success_timestamp")
-	oversizeTotal          = expvar.NewMap("aerolvm_identity_oversize_total")
-	metricMu               sync.Mutex
+	identityFileInfo        = expvar.NewMap("aerolvm_identity_file_info")
+	identityFileLoadErrors  = expvar.NewInt("aerolvm_identity_file_load_errors_total")
+	jwksFetchTotal          = expvar.NewMap("aerolvm_identity_jwks_fetch_total")
+	jwksLastSuccess         = expvar.NewMap("aerolvm_identity_jwks_last_success_timestamp")
+	oversizeTotal           = expvar.NewMap("aerolvm_identity_oversize_total")
+	identityFileSource      = expvar.NewMap("aerolvm_identity_file_source")
+	identityApprovedVersion = expvar.NewInt("aerolvm_identity_file_approved_version")
+	identityWaiting         = expvar.NewInt("aerolvm_identity_waiting")
+	metricMu                sync.Mutex
 )
+
+// The sources of the file in force on a split cell's data node.
+const (
+	// FileSourceHelm is the file at SB_IDENTITY_FILE, which the chart
+	// mounts: in force only while the customer approved no version.
+	FileSourceHelm = "helm"
+	// FileSourceApproved is a version the customer approved.
+	FileSourceApproved = "approved"
+)
+
+// publishFileSource makes source the only aerolvm_identity_file_source
+// series set to 1.
+func publishFileSource(source string, version uint64) {
+	metricMu.Lock()
+	defer metricMu.Unlock()
+	for _, s := range []string{FileSourceHelm, FileSourceApproved} {
+		v := new(expvar.Int)
+		if s == source {
+			v.Set(1)
+		}
+		identityFileSource.Set(s, v)
+	}
+	identityApprovedVersion.Set(int64(version))
+}
 
 // JWKS fetch results.
 const (

@@ -1281,6 +1281,93 @@ feed does not reach this node.
 3. It clears on the node's next read (every minute, and on a lookup at
    most every 5 s) once a gateway answers. No restart is needed.
 
+### Identity approval refused
+
+`SandboxdIdentityApprovalRefused`: a gateway or worker of a remote cell
+refused an identity file a source served. In a remote cell the customer's
+gateways approve each version of the cell's identity file (the issuers and
+group bindings for sign-in). The cell stores the approved file and serves
+it to the gateways; the gateways serve it to the workers. A node uses a
+version only when a gateway's approval checks for it, for its own cell.
+A refused version is not used: the node keeps the identity file it has.
+It logs each refused version once, with the reason, under "refused an
+identity file the customer's gateways did not approve as it stands". The
+reasons:
+
+- `unknown_key`: a key the gateways do not hold signed the approval.
+- `bad_signature`, `hash` or `version`: the file or the approval was
+  changed after a gateway approved it.
+- `other_cell`: a gateway approved it for another cell.
+- `older`: it is below the version the node uses.
+- `floor_hash`: it has the version the gateways' Secret names, with other
+  content.
+- `base`: it was made from another version than the one the node holds.
+- `parse`: it does not parse as an identity file on this node.
+- `jwks_file`: a version proposed in the console adds or changes a
+  `jwks_file`, which only the cell's own install may do.
+
+1. Right after a `wiped` reset ([Gateway signer reset](#gateway-signer-reset)),
+   `unknown_key` on the cell's current version is that reset, not a new
+   incident: a lost key approved it. Nodes that use it keep it, and a node
+   that restarts waits ([Identity waiting](#identity-waiting)). Tell Aerol
+   support: the step that approves it again under the new key is not
+   built yet.
+2. `older` after a restore of the cell (Aerol restored the orchestrator
+   from a backup, so its state went back) is the cell serving a version
+   below the one the nodes use. That is the check working: the nodes
+   keep their file and do not go back. Ask Aerol support to confirm the
+   restore. With no restore, treat it as in step 4.
+3. `parse` during an upgrade can be a node on the older build that does
+   not know a field the newer one wrote. It ends when the node is
+   upgraded.
+4. Otherwise treat it as a security incident: only the orchestrator, which
+   Aerol runs, serves the approved file to the gateways, and it served a
+   file no gateway approved as it stands. Note the version and reason from
+   the log and tell Aerol support at once. The node keeps its file, so
+   sign-in still works as before.
+
+A refusal the node could not check yet (`no_keys`, `no_cell`, `no_floor`)
+and a cell that has not taken the gateways' newest approval yet
+(`below_floor`) are counted but not paged. A node that waits for a file
+because of them shows in [Identity waiting](#identity-waiting).
+
+### Identity waiting
+
+`SandboxdIdentityWaiting`: a gateway or worker of a remote cell has waited
+10 minutes after it started to learn which identity file the customer
+approved. Until a source answers, it uses no identity file: sign-in
+through an identity provider gets 503 on that node. API tokens and the
+operator token still work. A gateway asks the cell (over the link) and
+the other gateways; a worker asks the gateways. When the cell holds no
+approved file, the node uses the file from its install (Helm). The
+gauge `aerolvm_identity_waiting` is 1 while it waits. Each minute the
+node logs "waiting for the first answer on the approved identity file"
+with `source` (what it asks) and `last_error` (why the last ask failed).
+
+1. Read `last_error` in the node's log.
+   - `cell: ...` on a gateway with `gateways: no answer from a gateway
+     that knows`: the gateway cannot reach the cell, and no other gateway
+     has an answer. This happens when every gateway restarts during a
+     link cut. Fix the link (`SandboxdCellLinkDown`, [its runbook](kubernetes.md#sandboxdcelllinkdown)). It ends
+     on the first answer.
+   - `gateways: no answer from a gateway that knows` on a worker: no
+     gateway answers it, or none has its own answer yet. Check the
+     gateways first.
+2. A gateway that logs "has not read its signing Secret yet" waits for
+   its signer: see `SandboxdGatewaySignerNotReady` and
+   [Gateway signer reset](#gateway-signer-reset).
+3. A gateway that logs "the gateways' Secret names approved version"
+   learned that the cell holds no approved file, but the gateways
+   approved one. The cell went back (a restore), or it has not taken the
+   approval yet. The node does not use its install's file in its place,
+   since that file is not what the customer approved. Tell Aerol support
+   if it lasts.
+4. If the node logs refusals, see
+   [Identity approval refused](#identity-approval-refused).
+
+No restart is needed: the node asks every 5 s and stops waiting on the
+first answer.
+
 ### Gateway token create limit
 
 `SandboxdGatewayTokenCreateLimit`: a gateway of a remote cell refused API

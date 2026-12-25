@@ -169,6 +169,17 @@ func TestSignInFeed(t *testing.T) {
 		out.Current.Version != 3 || string(out.Current.Content) != "f" || len(out.Proposals) != 1 || out.Proposals[0].ID != "p4" {
 		t.Fatalf("feed = %d %s", rr.Code, rr.Body.String())
 	}
+	// A gateway's signing pass asks for the current file alone.
+	rr := httptest.NewRecorder()
+	h.clusterInternalSignIn(rr, asRolePeer(httptest.NewRequest(http.MethodGet, cluster.PublicInternalSignInPath+"?"+cluster.SignInCurrentParam+"=1", nil), "gw-1", cluster.JoinRoleIngress))
+	out = cluster.SignInState{}
+	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &out) != nil || out.Current == nil || out.Current.Version != 3 ||
+		out.Proposals == nil || len(out.Proposals) != 0 {
+		t.Fatalf("current alone = %d %s", rr.Code, rr.Body.String())
+	}
+	if len(stub.st.Proposals) != 1 {
+		t.Fatal("the feed's answer changed the cell's proposals")
+	}
 	stub.stale = true
 	if rr := getSignIn(h, "gw-1", cluster.JoinRoleIngress); rr.Code != http.StatusServiceUnavailable {
 		t.Fatalf("a stale server = %d", rr.Code)

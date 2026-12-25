@@ -39,6 +39,8 @@ type signerSecret struct {
 	data    map[string]any
 	version int
 	down    bool
+	// putDown fails writes only: a read still answers.
+	putDown bool
 }
 
 func (f *signerSecret) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -52,7 +54,7 @@ func (f *signerSecret) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return o
 	}
 	switch {
-	case f.down:
+	case f.down, f.putDown && r.Method != http.MethodGet:
 		http.Error(w, "down", http.StatusServiceUnavailable)
 	case r.Method == http.MethodGet:
 		_ = json.NewEncoder(w).Encode(obj())
@@ -91,6 +93,12 @@ type cellState struct {
 	// gatewayRevoked the number of revoked tokens its answer sent.
 	gatewayReads   []string
 	gatewayRevoked []int
+	// signIn is the cell's current approved identity file, nil for none
+	// (approved_identity_test.go); signInAsks is each gateway read's
+	// signin_version, and signInReads the cell reads of the file.
+	signIn      *cluster.SignInFile
+	signInAsks  []uint64
+	signInReads int
 	// tamper, when set, changes the claims a worker sent before a gateway
 	// signs them: a gateway that answers with a good token for other
 	// claims.
@@ -153,10 +161,14 @@ func (c *cellView) FetchGatewayKeys(context.Context) (cluster.GatewayKeys, error
 	return c.st.record, nil
 }
 
-func (c *cellView) FetchGatewayKeysFromGateways(_ context.Context, revokedAfter string) (cluster.GatewayKeysAnswer, error) {
+func (c *cellView) FetchGatewayKeysFromGateways(_ context.Context, ask cluster.GatewayKeysAsk) (cluster.GatewayKeysAnswer, error) {
+	revokedAfter := ask.RevokedMark
 	c.st.mu.Lock()
 	gs := c.st.gateways
 	c.st.gatewayReads = append(c.st.gatewayReads, revokedAfter)
+	if ask.SignIn {
+		c.st.signInAsks = append(c.st.signInAsks, ask.SignInVersion)
+	}
 	c.st.mu.Unlock()
 	var after *gatewaysigner.RevokedMark
 	if revokedAfter != "" {
@@ -166,8 +178,13 @@ func (c *cellView) FetchGatewayKeysFromGateways(_ context.Context, revokedAfter 
 		}
 		after = &m
 	}
+	var signInAbove *uint64
+	if ask.SignIn {
+		v := ask.SignInVersion
+		signInAbove = &v
+	}
 	for _, g := range gs {
-		if rec, signer, err := g.GatewayKeysFromSigner(after); signer && err == nil {
+		if rec, signer, err := g.GatewayKeysFromSigner(after, signInAbove); signer && err == nil {
 			c.st.mu.Lock()
 			c.st.gatewayRevoked = append(c.st.gatewayRevoked, len(rec.Revoked))
 			c.st.mu.Unlock()
@@ -175,6 +192,20 @@ func (c *cellView) FetchGatewayKeysFromGateways(_ context.Context, revokedAfter 
 		}
 	}
 	return cluster.GatewayKeysAnswer{}, cluster.ErrNoGateway
+}
+
+func (c *cellView) FetchSignInCurrent(context.Context) (*cluster.SignInFile, error) {
+	c.st.mu.Lock()
+	defer c.st.mu.Unlock()
+	c.st.signInReads++
+	if c.st.linkDown {
+		return nil, errLinkDown
+	}
+	if c.st.signIn == nil {
+		return nil, nil
+	}
+	f := *c.st.signIn
+	return &f, nil
 }
 
 func (c *cellView) PublishGatewayKeys(_ context.Context, k cluster.GatewayKeys) (cluster.GatewayKeys, error) {
@@ -719,7 +750,7 @@ func TestAllGatewaysReplaced(t *testing.T) {
 	if fresh.GatewaySignerPhase() != string(gatewaysigner.PhaseWaitingForCell) {
 		t.Fatalf("phase %q", fresh.GatewaySignerPhase())
 	}
-	if _, _, err := fresh.GatewayKeysFromSigner(nil); !errors.Is(err, ErrGatewaySigningOff) {
+	if _, _, err := fresh.GatewayKeysFromSigner(nil, nil); !errors.Is(err, ErrGatewaySigningOff) {
 		t.Fatalf("entries from a gateway that does not sign: %v", err)
 	}
 }
@@ -1044,7 +1075,7 @@ func TestGatewaySigningOffAndLocal(t *testing.T) {
 	flat, _, _ := testTokenService(t, time.Hour)
 	flat.cfg.EnableCluster = true
 	flat.SetGatewaySigner(g)
-	if _, signer, _ := flat.GatewayKeysFromSigner(nil); signer || flat.GatewaySignerPhase() != "" {
+	if _, signer, _ := flat.GatewayKeysFromSigner(nil, nil); signer || flat.GatewaySignerPhase() != "" {
 		t.Fatal("a flat node answered as a signer")
 	}
 	body, _ := json.Marshal(tokenClaims())

@@ -17,6 +17,12 @@ const (
 	PublicInternalSignInApprovePath = "/v1/cluster/internal/signin/approve"
 )
 
+// SignInCurrentParam, set to 1 on the feed, asks for the current file
+// alone. Every gateway reads it each signing pass, and the proposals can
+// hold several files of up to identity.MaxFileBytes each. A server of a
+// build before #2168 ignores it and sends the proposals too.
+const SignInCurrentParam = "current"
+
 // signInRefusals gives each refused write its status. A status alone does
 // not name the sentinel (two share 404, four share 409), so the caller
 // restores it from the message, which carries the sentinel's text
@@ -85,4 +91,14 @@ func (a *Agent) FetchSignIn(ctx context.Context) (SignInState, error) {
 		return SignInState{}, signInRefusal(err)
 	}
 	return out, nil
+}
+
+// FetchSignInCurrent reads the current approved file alone, nil when the
+// cell holds none, from the first server that answers (as FetchSignIn).
+func (a *Agent) FetchSignInCurrent(ctx context.Context) (*SignInFile, error) {
+	var out SignInState
+	if err := a.doServerJSON(ctx, http.MethodGet, PublicInternalSignInPath+"?"+SignInCurrentParam+"=1", nil, &out); err != nil {
+		return nil, signInRefusal(err)
+	}
+	return out.Current, nil
 }
