@@ -1176,6 +1176,16 @@ jobs:
       - name: Run the Go SDK test suite
         run: go test -count=1 ./sdk/go/...
 
+      # The parser behind the docs Changelog page and CHANGELOG.md. Its test
+      # needs no packages, and this job runs on docs-only pull requests too.
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+
+      - name: Run the release-notes parser tests
+        run: node --test docs/src/utils/release-notes.test.mjs
+
   # The installer, the integration harness and Terraform. go-tests runs none
   # of this: its filter (go_main) is the daemon's code, so a pull request that
   # changed only install.sh, the harness or Terraform ran none of their
@@ -1290,12 +1300,17 @@ jobs:
           # Pod mode in a cluster (M4 PR 10): no edge, which pod mode refuses.
           scripts/chart-pod-templates.sh --set edge.enabled=false --set install.mode=pod \
             --set podMode.networkPolicyEnforced=true > "$RUNNER_TEMP/pod-templates-podmode.yaml"
+          # The operator's RBAC with every rule on: an external CA, a
+          # control-only cell (it renews its own sub-CA) and a sub-CA issuer
+          # (a remote cell's, which the chart grants on the name alone).
           helm template t charts/aerolvm --namespace aerolvm-system \
             --set mode=cluster --set 'cluster.zones={z-a,z-b,z-c}' \
             --set 'cluster.workerPools[0].name=general' \
             --set 'cluster.workerPools[0].machine.cpu=8' --set 'cluster.workerPools[0].machine.memoryGiB=32' \
             --set 'cluster.workerPools[0].minWorkers=3' --set 'cluster.workerPools[0].maxWorkers=9' \
             --set cluster.externalCA.issuerRef.name=bank-ca \
+            --set cluster.orchestrator.remote.subCAIssuerRef.name=bank-root \
+            --set cluster.orchestrator.controlOnly.enabled=true \
             --set identity.enabled=true --set enterprise.enabled=true --set audit.witness.bucket=witness \
             --set audit.export.backend=s3 --set audit.export.s3.bucket=audit \
             --show-only templates/operator.yaml > "$RUNNER_TEMP/chart-operator.yaml"
@@ -1306,6 +1321,8 @@ jobs:
             --set 'cluster.workerPools[0].machine.cpu=8' --set 'cluster.workerPools[0].machine.memoryGiB=32' \
             --set 'cluster.workerPools[0].minWorkers=3' --set 'cluster.workerPools[0].maxWorkers=9' \
             --set cluster.externalCA.issuerRef.name=bank-ca \
+            --set cluster.orchestrator.remote.subCAIssuerRef.name=bank-root \
+            --set cluster.orchestrator.controlOnly.enabled=true \
             --set identity.enabled=true --set enterprise.enabled=true --set audit.witness.bucket=witness \
             --set audit.export.backend=s3 --set audit.export.s3.bucket=audit \
             --set edge.enabled=false --set install.mode=pod --set podMode.networkPolicyEnforced=true \
@@ -1330,6 +1347,7 @@ jobs:
             --set cluster.orchestrator.remote.caBundleSecret=cell-ca \
             --set cluster.orchestrator.remote.dataRing.wrappedKeySecret=data-ring-wrapped \
             --set cluster.orchestrator.remote.dataRing.keyStoreSecret=key-store \
+            --set cluster.orchestrator.remote.subCAIssuerRef.name=bank-root \
             --set cluster.externalCA.issuerRef.name=data-plane-ca \
             --set "cluster.externalCA.rolePins.orchestrator={sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}" \
             --set "cluster.externalCA.rolePins.dataPlane={sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd}" \

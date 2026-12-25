@@ -37,29 +37,109 @@ type agentDenyMirror struct {
 	// node ID: every cert for the ID issued before the delete is refused.
 	cutoffs map[string]certCutoff
 	version uint64
+
+	// A cell generation reset (a restore; cell_generation_followers.go)
+	// puts the cell's version below this copy's, so the version rule above
+	// would drop every answer until the new history passed the old one.
+	// beginReset sets version to 0 and resetPending, and the next poll's
+	// answer is taken whatever its version. epoch counts resets: an answer
+	// to a poll sent before one belongs to the old history and is dropped.
+	resetPending bool
+	epoch        uint64
+	// The key tombstones held at a reset are carried until they expire
+	// (plans/cell-generation-id.md 2.4, Q4): a delete the restored history
+	// lost still refuses the deleted node's certificate. Plain deny ids are
+	// not carried; every join path and adopt writes an admitted key, so a
+	// key covers the node.
+	carriedRevoked map[string]int64
+	carriedCutoffs map[string]certCutoff
+	// kick asks the poll loop to poll now (cap 1).
+	kick chan struct{}
 }
 
 // oldCert reports whether a cert for nodeID issued at notBefore predates
-// the node's delete (a live by-identity tombstone).
+// the node's delete (a live by-identity tombstone, held or carried).
 func (m *agentDenyMirror) oldCert(nodeID string, notBefore time.Time, now int64) bool {
 	if m == nil || nodeID == "" {
 		return false
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	c, ok := m.cutoffs[nodeID]
+	if c, ok := m.cutoffs[nodeID]; ok && c.refuses(notBefore, now) {
+		return true
+	}
+	c, ok := m.carriedCutoffs[nodeID]
 	return ok && c.refuses(notBefore, now)
 }
 
-// revokedKey reports whether keyHash is a live tombstone.
+// revokedKey reports whether keyHash is a live tombstone, held or carried.
 func (m *agentDenyMirror) revokedKey(keyHash string, now int64) bool {
 	if m == nil || keyHash == "" {
 		return false
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	exp, ok := m.revoked[keyHash]
+	if exp, ok := m.revoked[keyHash]; ok && now < exp {
+		return true
+	}
+	exp, ok := m.carriedRevoked[keyHash]
 	return ok && now < exp
+}
+
+// beginReset starts a cell generation reset: the live key tombstones are
+// carried, and the next answer is taken whatever its version.
+func (m *agentDenyMirror) beginReset(now int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, exp := range m.revoked {
+		if now < exp && exp > m.carriedRevoked[k] {
+			if m.carriedRevoked == nil {
+				m.carriedRevoked = map[string]int64{}
+			}
+			m.carriedRevoked[k] = exp
+		}
+	}
+	for id, c := range m.cutoffs {
+		// Of two cutoffs for one node, the later delete refuses every cert
+		// the earlier one does.
+		if now < c.expires && c.before >= m.carriedCutoffs[id].before {
+			if m.carriedCutoffs == nil {
+				m.carriedCutoffs = map[string]certCutoff{}
+			}
+			m.carriedCutoffs[id] = c
+		}
+	}
+	m.version = 0
+	m.resetPending = true
+	m.epoch++
+}
+
+// pollState is the cursor to send and the reset epoch it belongs to.
+func (m *agentDenyMirror) pollState() (since, epoch uint64) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.version, m.epoch
+}
+
+// resetting reports whether a reset waits for its first answer.
+func (m *agentDenyMirror) resetting() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.resetPending
+}
+
+// kickPoll asks the poll loop to poll now.
+func (m *agentDenyMirror) kickPoll() {
+	m.mu.RLock()
+	kick := m.kick
+	m.mu.RUnlock()
+	if kick == nil {
+		return
+	}
+	select {
+	case kick <- struct{}{}:
+	default:
+	}
 }
 
 func (m *agentDenyMirror) has(nodeID string) bool {
@@ -85,10 +165,36 @@ func (m *agentDenyMirror) merge(resp DeniedNodesResponse) []string {
 // mergeAt is merge at now: tombstones already past their life are not
 // kept, so the copy holds only what can still refuse a cert (J10).
 func (m *agentDenyMirror) mergeAt(resp DeniedNodesResponse, now int64) []string {
+	m.mu.RLock()
+	epoch := m.epoch
+	m.mu.RUnlock()
+	added, _ := m.mergePolled(resp, now, epoch)
+	return added
+}
+
+// mergePolled is mergeAt for an answer to a poll sent at epoch. It reports
+// whether the answer was taken. An answer from before a reset is dropped;
+// the first answer after one is taken whatever its version, since the
+// restored cell's version may be below this copy's.
+func (m *agentDenyMirror) mergePolled(resp DeniedNodesResponse, now int64, epoch uint64) ([]string, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if resp.Version <= m.version {
-		return nil
+	if epoch != m.epoch {
+		return nil, false
+	}
+	if !m.resetPending && resp.Version <= m.version {
+		return nil, false
+	}
+	m.resetPending = false
+	for k, exp := range m.carriedRevoked {
+		if now >= exp {
+			delete(m.carriedRevoked, k)
+		}
+	}
+	for id, c := range m.carriedCutoffs {
+		if now >= c.expires {
+			delete(m.carriedCutoffs, id)
+		}
 	}
 	set := make(map[string]bool, len(resp.Nodes))
 	var added []string
@@ -113,7 +219,7 @@ func (m *agentDenyMirror) mergeAt(resp DeniedNodesResponse, now int64) []string 
 		}
 	}
 	m.set, m.revoked, m.cutoffs, m.version = set, revoked, cutoffs, resp.Version
-	return added
+	return added, true
 }
 
 // IsNodeDenied reports whether nodeID was deleted, from the mirror.
@@ -136,19 +242,25 @@ func (a *Agent) refuseDeniedPeer(nodeID string) bool {
 // syncDenied runs one poll. A server on a build without the route answers
 // 404: it cannot hold a record either (the write gate), so that is "none".
 func (a *Agent) syncDenied(ctx context.Context) error {
-	path := PublicInternalDeniedNodesPath + "?since=" + strconv.FormatUint(a.deny.cursor(), 10)
+	since, epoch := a.deny.pollState()
+	path := PublicInternalDeniedNodesPath + "?since=" + strconv.FormatUint(since, 10)
 	body, err := a.fetchControlPlaneRaw(ctx, path)
-	if isStatus(err, http.StatusNotModified) || isStatus(err, http.StatusNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
 	var resp DeniedNodesResponse
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return fmt.Errorf("cluster: decode denied nodes: %w", err)
+	switch {
+	case isStatus(err, http.StatusNotModified) || isStatus(err, http.StatusNotFound):
+		// Nothing newer than since. After a reset since is 0, so the cell
+		// holds no record at all: that is the answer to take.
+		if since != 0 || !a.deny.resetting() {
+			return nil
+		}
+	case err != nil:
+		return err
+	default:
+		if err := json.Unmarshal(body, &resp); err != nil {
+			return fmt.Errorf("cluster: decode denied nodes: %w", err)
+		}
 	}
-	added := a.deny.merge(resp)
+	added, _ := a.deny.mergePolled(resp, time.Now().UnixNano(), epoch)
 	if len(added) == 0 {
 		return nil
 	}
@@ -163,10 +275,16 @@ func (a *Agent) syncDenied(ctx context.Context) error {
 	return nil
 }
 
-// startDenyMirror polls until Close.
+// startDenyMirror polls until Close, and at once when a reset asks.
 func (a *Agent) startDenyMirror(every time.Duration) {
 	ctx, cancel := context.WithCancel(context.Background())
 	a.denyMirrorStop = cancel
+	a.deny.mu.Lock()
+	if a.deny.kick == nil {
+		a.deny.kick = make(chan struct{}, 1)
+	}
+	kick := a.deny.kick
+	a.deny.mu.Unlock()
 	go func() {
 		t := time.NewTicker(every)
 		defer t.Stop()
@@ -178,6 +296,7 @@ func (a *Agent) startDenyMirror(every time.Duration) {
 			case <-ctx.Done():
 				return
 			case <-t.C:
+			case <-kick:
 			}
 		}
 	}()

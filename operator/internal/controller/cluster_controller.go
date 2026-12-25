@@ -115,6 +115,16 @@ type ClusterReconciler struct {
 	Resolver edgedns.Resolver
 	DNS      *EdgeDNSChecker
 	dnsOnce  sync.Once
+
+	// The sub-CA renewal (subca_renewal.go): the last event each cluster
+	// got, so a state is told once, and the last renewal read from a
+	// remote cell.
+	subCAMu      sync.Mutex
+	subCAEvents  map[types.UID]string
+	subCAFetched map[types.UID]subCAFetch
+	// When each node Certificate was last asked to be signed again for a
+	// renewed sub-CA (reissueNodeCerts).
+	subCAReissued map[string]time.Time
 }
 
 func (r *ClusterReconciler) now() time.Time {
@@ -136,6 +146,14 @@ func (r *ClusterReconciler) apiReader() client.Reader { return pastCache(r.Reade
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;create;update;delete
 // In enterprise mode only: the operator's first API token (operator_token.go).
 // +kubebuilder:rbac:groups="",resources=pods/portforward,verbs=create
+// The orchestrator sub-CA's renewal (subca_renewal.go): a control-only cell
+// reads its CA Issuer, and once the sub-CA is renewed asks cert-manager to
+// sign its servers' certificates again (the Issuing condition, as cmctl
+// renew sets it); a remote cell asks its sub-CA issuer for one certificate
+// per renewal.
+// +kubebuilder:rbac:groups=cert-manager.io,resources=issuers,verbs=get
+// +kubebuilder:rbac:groups=cert-manager.io,resources=certificates/status,verbs=update
+// +kubebuilder:rbac:groups=cert-manager.io,resources=certificaterequests,verbs=list;create
 
 // Reconcile brings one AerolCluster's objects to its spec.
 func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -144,11 +162,13 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err := r.Get(ctx, req.NamespacedName, &c); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.forgetEdge(req.NamespacedName)
+			forgetSubCA(req.NamespacedName)
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if c.DeletionTimestamp != nil {
 		r.forgetEdge(req.NamespacedName)
+		forgetSubCA(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
 	why, reason := refuseSpec(&c), "Unsupported"
@@ -337,6 +357,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		logger.Info("upgrade step failed; retrying", "err", err)
 		upgradeStepFailures.Inc()
 	}
+	r.reconcileSubCARenewal(ctx, &c, api)
 	r.updateStatus(ctx, &c, nodes)
 	return ctrl.Result{RequeueAfter: 30 * time.Second}, r.Status().Update(ctx, &c)
 }

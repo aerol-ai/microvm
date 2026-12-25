@@ -6,6 +6,7 @@ import (
 	"expvar"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -473,5 +474,74 @@ func TestWithCellLocalDecisionKeepsTheFirstReason(t *testing.T) {
 	var nilSvc *Service
 	if nilSvc.cellHeld("sb") {
 		t.Fatal("a nil service holds an id")
+	}
+}
+
+// unconfirmedCluster is a node that saw another cell generation id and has
+// not confirmed it yet (cluster.Agent.CellGenerationUnconfirmed).
+type unconfirmedCluster struct {
+	*cluster.Noop
+	held atomic.Bool
+}
+
+func (c *unconfirmedCluster) CellGenerationUnconfirmed() bool { return c.held.Load() }
+
+// The node-wide source (plans/cell-generation-id.md 2.3): while the node
+// has not confirmed a cell generation id it saw, every id is held, though
+// no journal row holds it. A cell-side path skips it, counted by path; a
+// teardown without the act token is refused before it touches the runtime;
+// a local decision still acts. Once the node confirms, nothing is held. The
+// skip counter moves for every id a path meets while the node is held.
+func TestCellHeldWhileTheCellGenerationIsUnconfirmed(t *testing.T) {
+	ctx := context.Background()
+	rt := &recordingRuntime{}
+	svc, st, _ := newServiceRuntimeHarness(t, rt)
+	c := &unconfirmedCluster{Noop: cluster.NewNoop("self", "http://self", "")}
+	svc.AttachCluster(c)
+	seedReplayRow(t, st, "sb-any", "inc-any", time.Now().UTC())
+	if svc.cellHeld("sb-any") {
+		t.Fatal("held with the id confirmed")
+	}
+
+	c.held.Store(true)
+	if !svc.cellHeld("sb-any") || !svc.cellHeld("sb-unknown") {
+		t.Fatal("an unconfirmed node did not hold every id")
+	}
+	if st.CellHeld("sb-any") {
+		t.Fatal("the node-wide hold wrote a per-id hold")
+	}
+	before := cellSkipCount(cellPathRollbackPending)
+	if !svc.skipCellHeld("sb-any", cellPathRollbackPending) || cellSkipCount(cellPathRollbackPending)-before != 1 {
+		t.Fatal("a cell-side path did not skip, counted, while the node is held")
+	}
+	if err := svc.destroySandboxLocked(ctx, "sb-any"); !errors.Is(err, store.ErrCellHeld) || len(rt.destroyIDs) != 0 {
+		t.Fatalf("a teardown without the act token = %v (destroys %v), want ErrCellHeld before the runtime", err, rt.destroyIDs)
+	}
+	// A move action (the cell's word) neither stops nor fences a held
+	// sandbox, whatever its purpose; the leader gets an error and asks
+	// again later (review R2-3 on #2079).
+	seedReplayRow(t, st, "sb-move", "inc-move", time.Now().UTC())
+	moveSkips := cellSkipCount(cellPathMoveRelease)
+	for _, purpose := range []stopPurpose{stopAtDeadline, releaseForRecreate, releaseForSnapshot} {
+		got := svc.stopEach(ctx, []string{"sb-move"}, map[string]string{"sb-move": "inc-move"}, purpose)["sb-move"]
+		if !strings.HasPrefix(got, "error: ") || !strings.Contains(got, store.ErrCellHeld.Error()) {
+			t.Fatalf("purpose %d while held: answer %q, want an error naming the hold", purpose, got)
+		}
+	}
+	if len(rt.stopRefs) != 0 || svc.moves.known("sb-move") || cellSkipCount(cellPathMoveRelease)-moveSkips != 3 {
+		t.Fatalf("a held sandbox was stopped %v or fenced %v, or not counted", rt.stopRefs, svc.moves.known("sb-move"))
+	}
+	if err := svc.destroySandboxLocked(withCellLocalDecision(ctx, cellReasonUserDelete), "sb-any"); err != nil {
+		t.Fatalf("a local decision while the node is held: %v", err)
+	}
+
+	c.held.Store(false)
+	if svc.cellHeld("sb-unknown") || svc.skipCellHeld("sb-unknown", cellPathRollbackPending) {
+		t.Fatal("still held after the node confirmed")
+	}
+	// No cluster at all: never held.
+	svc.ClearClusterForTest()
+	if svc.cellHeld("sb-unknown") {
+		t.Fatal("held with no cluster")
 	}
 }

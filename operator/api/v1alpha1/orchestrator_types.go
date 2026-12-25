@@ -68,6 +68,17 @@ type RemoteOrchestratorSpec struct {
 	// then makes a plain key, with no key store).
 	// +optional
 	DataRing *DataRingSpec `json:"dataRing,omitempty"`
+	// SubCAIssuerRef is a cert-manager Issuer in this namespace, or a
+	// ClusterIssuer, that your root signs CA certificates with. When the
+	// remote cell asks to renew the sub-CA your root signed for Aerol's
+	// orchestrator (60 days before it runs out, on the same key), the
+	// operator asks this issuer for the new certificate and hands it in,
+	// if it is no wider than the one it replaces. Empty, or when the
+	// issuer refuses or cannot keep the limits: the operator puts the
+	// request in the Secret <cluster>-sub-ca-renewal and a Warning event
+	// says what to sign.
+	// +optional
+	SubCAIssuerRef *IssuerRef `json:"subCAIssuerRef,omitempty"`
 }
 
 // DataRingSpec is where a remote cell's data ring and its key store

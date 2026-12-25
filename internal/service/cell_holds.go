@@ -26,6 +26,7 @@ const (
 	cellPathSecretPutOutbox   = "secret_put_outbox"
 	cellPathReconcileReap     = "reconcile_reap"
 	cellPathRollbackPending   = "rollback_pending"
+	cellPathMoveRelease       = "move_release"
 )
 
 // Local decisions: the reason a journal row records when the destroy that
@@ -45,11 +46,25 @@ const (
 //   - a cut-off grant: the worker made the sandbox while its cell link was
 //     cut, and its cutoff_journal row is still open (not registered);
 //   - a restore hold: a restored cell has not yet confirmed the sandbox
-//     (the feed-reset lane adds this source).
+//     (the feed-reset lane adds this source);
+//   - node-wide, every id: this node saw another cell generation id and
+//     has not confirmed it (cellGenerationUnconfirmed).
 //
 // Memory only, so a path can ask per row.
 func (s *Service) cellHeld(id string) bool {
-	return s != nil && s.store.CellHeld(id)
+	return s != nil && (s.store.CellHeld(id) || s.cellGenerationUnconfirmed())
+}
+
+// cellGenerationUnconfirmed is the node-wide hold of the cell generation
+// rule (plans/cell-generation-id.md 2.3): an answer named another id, so
+// the cell this node answers to may have been restored to an earlier point
+// and its decisions may come from a history the node never saw. No
+// cell-side path acts on any sandbox until the node confirms the id, which
+// takes one probe of the leader. An atomic load on the cluster client;
+// false with no cluster (cluster.Noop).
+func (s *Service) cellGenerationUnconfirmed() bool {
+	h, ok := s.Cluster().(interface{ CellGenerationUnconfirmed() bool })
+	return ok && h.CellGenerationUnconfirmed()
 }
 
 // withCellLocalDecision marks ctx as a local decision to destroy (a user

@@ -117,7 +117,7 @@ containers:
         {{- if $edge }}
         # Caddy's admin API first, as on the worker (finding F15).
         for _ in $(seq 1 60); do
-          (exec 3<>/dev/tcp/127.0.0.1/2019) 2>/dev/null && break
+          {{ include "aerolvm.caddyAdminUp" $root }} && break
           sleep 1
         done
         {{- end }}
@@ -156,15 +156,17 @@ containers:
       # As on the workers (edge.exposeTCP).
       - { name: SB_EXPOSE_TCP, value: {{ ternary "true" "false" (and $root.Values.edge.enabled $root.Values.edge.exposeTCP) | quote }} }
       {{- if $gateway }}
-      # The gateway serves sandbox links by SNI, and SSH. Ingress proxy
-      # routing (C11, plans/ingress-proxy-routing.md) stays off here for now:
-      # its Caddy route looks up *.rt.internal through the pod's DNS, which
-      # never reaches sandboxd's route responder in a pod. Its boot probe
-      # then failed on every Kubernetes after 60 seconds, and the gateway
-      # went on with per-sandbox Caddy routes (#1997). Off, it starts
-      # without that wait and keeps those routes; the placement feed that
-      # keeps them current still runs (it follows the edge, not this flag).
-      - { name: SB_INGRESS_PROXY_ROUTING, value: "false" }
+      # The gateway serves sandbox links by SNI with no per-sandbox Caddy
+      # writes (C11, plans/ingress-proxy-routing.md), and SSH. Its SNI route
+      # asks the route responder through the edge's aerolvm_route layer4
+      # handler: a pod has no resolver route for *.rt.internal, so routing
+      # turns on only when the edge has the handler, and is refused at once
+      # otherwise (the gateway then keeps per-sandbox Caddy routes, #1997).
+      # The pod runs without root, so it writes no kernel host-port rules;
+      # no Service publishes the host-port range anyway.
+      - { name: SB_INGRESS_PROXY_ROUTING, value: "true" }
+      - { name: SB_INGRESS_DIAL, value: aerolvm_route }
+      - { name: SB_HOSTPORT_FORWARDING, value: "false" }
       - { name: SB_ENABLE_SSH_GATEWAY, value: "true" }
       {{- end }}
       {{- if $signer }}
@@ -175,7 +177,7 @@ containers:
       - { name: SB_DOMAIN, value: {{ $root.Values.edge.domain | quote }} }
       - { name: SB_PUBLIC_HOST, value: {{ $root.Values.edge.domain | quote }} }
       - { name: SB_INGRESS_ADVERTISE_HOST, value: {{ $root.Values.edge.domain | quote }} }
-      - { name: SB_CADDY_ADMIN_URL, value: "http://127.0.0.1:2019" }
+      - { name: SB_CADDY_ADMIN_URL, value: "unix://{{ include "aerolvm.caddyAdminSocket" $root }}" }
       - { name: SB_CADDY_SERVER_ID, value: srv0 }
       - { name: SB_L4_TLS_LISTEN, value: ":443" }
       - { name: SB_L4_TLS_FALLBACK, value: "127.0.0.1:8443" }
@@ -239,6 +241,7 @@ containers:
       - { name: tmp, mountPath: /tmp }
       {{- if $edge }}
       - { name: edge-cert, mountPath: /etc/aerolvm/tls, readOnly: true }
+      - { name: caddy-admin, mountPath: {{ include "aerolvm.caddyAdminDir" $root }} }
       {{- end }}
       {{- if and $gateway $kubeAPI }}
       - { name: agent-sandbox-tls, mountPath: /etc/aerolvm/agent-sandbox-api, readOnly: true }
@@ -253,6 +256,9 @@ containers:
     image: {{ include "aerolvm.image" (dict "root" $root "name" "aerolvm-edge") }}
     imagePullPolicy: {{ $root.Values.image.pullPolicy }}
     args: ["run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+    # The Caddyfile takes its admin address from this (edge-config.yaml).
+    env:
+      - { name: AEROL_CADDY_ADMIN, value: {{ include "aerolvm.caddyAdminListen" $root | quote }} }
     securityContext:
       allowPrivilegeEscalation: false
       readOnlyRootFilesystem: true
@@ -266,6 +272,7 @@ containers:
       - { name: edge-tls, mountPath: /etc/aerolvm/tls, readOnly: true }
       - { name: edge-data, mountPath: /data }
       - { name: edge-state, mountPath: /config }
+      - { name: caddy-admin, mountPath: {{ include "aerolvm.caddyAdminDir" $root }} }
       {{- with include "aerolvm.publicSocketMount" $root }}{{ . | nindent 6 }}{{ end }}
   {{- end }}
 volumes:
@@ -311,5 +318,9 @@ volumes:
         - { key: tls.crt, path: tls.crt }
   - { name: edge-data, emptyDir: {} }
   - { name: edge-state, emptyDir: {} }
+  # Caddy's admin socket (aerolvm.caddyAdminDir): the edge and the agent
+  # mount it, both uid 65532, and this pod runs no sandbox, so the folder
+  # stays as the kubelet makes it.
+  - { name: caddy-admin, emptyDir: {} }
   {{- end }}
 {{- end -}}

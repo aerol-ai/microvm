@@ -42,6 +42,9 @@ type wholeCaddy struct {
 	// onWrite, when set, sees each config write before it is applied
 	// (under mu: set it under mu too).
 	onWrite func(*http.Request)
+	// l4Down: the first l4Down status reads get no answer (the connection
+	// closes), standing in for an edge whose admin API is not up yet.
+	l4Down int
 }
 
 func (f *wholeCaddy) handler() http.Handler {
@@ -59,6 +62,12 @@ func (f *wholeCaddy) handler() http.Handler {
 		}
 		if r.URL.Path == "/aerolvm/l4-route" {
 			f.l4Gets++
+			if f.l4Gets <= f.l4Down {
+				if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+					_ = conn.Close()
+				}
+				return
+			}
 			if !f.l4Plugin || f.l4Gets < f.l4From {
 				http.NotFound(w, r)
 			}
@@ -647,11 +656,17 @@ func TestIngressProxyRoutingClusterChurnMakesNoCaddyWrites(t *testing.T) {
 // route stay as they were.
 func TestIngressProxyRoutingGatewayDial(t *testing.T) {
 	cases := []struct {
-		name         string
-		ingress      bool
-		l4Plugin     bool
-		l4From       int  // the status read Caddy first answers 200 on
-		systemRoute  bool // the system resolver routes rt.internal here
+		name        string
+		ingress     bool
+		l4Plugin    bool
+		l4From      int  // the status read Caddy first answers 200 on
+		systemRoute bool // the system resolver routes rt.internal here
+		// A chart gateway: SB_INGRESS_DIAL=aerolvm_route and
+		// SB_HOSTPORT_FORWARDING=false (no forwarder at all).
+		dialOnly     bool
+		noForwarder  bool
+		l4Down       int
+		wantFast     bool // a refusal well inside the probe timeout
 		wantEngaged  bool
 		wantL4       bool
 		wantL4Asked  bool
@@ -663,12 +678,25 @@ func TestIngressProxyRoutingGatewayDial(t *testing.T) {
 		{name: "a machine install with a Caddy without the handler", ingress: true, systemRoute: true, wantEngaged: true, wantL4Asked: true},
 		{name: "a gateway with a Caddy without the handler", ingress: true, wantL4Asked: true, probeTimeout: 300 * time.Millisecond},
 		{name: "a worker never asks", l4Plugin: true, wantEngaged: true},
+		{name: "a chart gateway: the handler only, no kernel forwarder", ingress: true, l4Plugin: true, dialOnly: true, noForwarder: true, wantEngaged: true, wantL4: true, wantL4Asked: true},
+		{name: "a chart gateway whose edge answers late", ingress: true, l4Plugin: true, l4Down: 3, dialOnly: true, noForwarder: true, wantEngaged: true, wantL4: true, wantL4Asked: true},
+		// The system resolver would pass here: the handler-only dial never
+		// asks it, and the refusal comes at once, not after the timeout.
+		{name: "a chart gateway whose edge lacks the handler", ingress: true, systemRoute: true, dialOnly: true, noForwarder: true, wantL4Asked: true, wantFast: true},
+		{name: "a chart gateway whose edge never answers", ingress: true, l4Plugin: true, l4Down: 1 << 30, dialOnly: true, noForwarder: true, wantL4Asked: true, probeTimeout: 500 * time.Millisecond},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			svc, fc, _, opts := newRoutingHarness(t)
+			svc, fc, fwd, opts := newRoutingHarness(t)
 			ctx := context.Background()
-			fc.l4Plugin, fc.l4From = tc.l4Plugin, tc.l4From
+			fc.l4Plugin, fc.l4From, fc.l4Down = tc.l4Plugin, tc.l4From, tc.l4Down
+			if tc.dialOnly {
+				svc.cfg.IngressDial = config.IngressDialL4Route
+			}
+			if tc.noForwarder {
+				svc.cfg.HostPortForwardingOff = true
+				opts.Forwarder = nil
+			}
 			opts.ProbeTimeout = 30 * time.Second
 			if tc.probeTimeout > 0 {
 				opts.ProbeTimeout = tc.probeTimeout
@@ -709,6 +737,9 @@ func TestIngressProxyRoutingGatewayDial(t *testing.T) {
 					r.Stop()
 					t.Fatal("engaged, want a refusal")
 				}
+				if tc.wantFast && took > 5*time.Second {
+					t.Fatalf("the refusal took %v, want it at once", took)
+				}
 				if !strings.Contains(err.Error(), "release Caddy") {
 					t.Fatalf("refusal %q does not say the release Caddy fixes it", err)
 				}
@@ -730,6 +761,14 @@ func TestIngressProxyRoutingGatewayDial(t *testing.T) {
 			}
 			if err := svc.CommitIngressProxyRouting(ctx, r, true); err != nil {
 				t.Fatal(err)
+			}
+			// No forwarder: the commit prunes nothing (the harness forwarder
+			// was not passed, so it must stay untouched).
+			fwd.mu.Lock()
+			prunes := fwd.prunes
+			fwd.mu.Unlock()
+			if tc.noForwarder != (prunes == 0) {
+				t.Fatalf("prunes = %d with no forwarder %v", prunes, tc.noForwarder)
 			}
 			if !tc.ingress {
 				return

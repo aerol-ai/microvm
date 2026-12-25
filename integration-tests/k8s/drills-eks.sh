@@ -88,9 +88,8 @@ drill_reg=drills-registry.drills.svc
 ctl_port="${DRILL_PROXY_CONTROL_PORT:-15011}"
 ctl_url="http://127.0.0.1:$ctl_port"
 # The local ports of the one-call port-forwards (pf_start, port-forward.sh):
-# server-0's admin port (setup_token), a gateway's Caddy admin (caddy_get).
+# server-0's admin port (setup_token).
 token_lport=19213
-caddy_lport=12020
 ca_issuer="${DRILL_CA_ISSUER:-aerolvm-drills-ca}"
 client_image=public.ecr.aws/docker/library/python:3.12-slim
 client_pull=IfNotPresent
@@ -400,18 +399,16 @@ step_fill() {
   say "fill: $n more sandboxes of $cpu CPU and 2 GiB; every fill create so far: $(sum storm "$out/fill.jsonl")"
 }
 
-# caddy_get <gateway pod>: its edge Caddy's whole config, over a port-forward
-# of its own (pf_start: kubectl itself, so pf_stop ends it; `kc … &` was a
-# subshell, and its kubectl outlived the read and answered every later one).
-# Returns 1, with the reason on stderr, when the forward does not open (the
-# port already in use among them) or Caddy does not answer: never another
-# gateway's config.
+# caddy_get <gateway pod>: its edge Caddy's whole config, read in that pod
+# through Caddy's admin socket (charts/aerolvm aerolvm.caddyAdminSocket),
+# from the agent container: kubectl exec, so no local port is shared between
+# reads (the fifth run's port-forward outlived its read and answered every
+# later one). The agent image has no curl: the client is perl-base's
+# IO::Socket::UNIX. Returns 1, with the reason on stderr, when Caddy does
+# not answer: never another gateway's config.
 caddy_get() {
-  local k rc=0
-  pf_start k "$caddy_lport" --context "$ctx" -n "$ns" port-forward "pod/$1" "$caddy_lport:2019" || return 1
-  curl -fsS -m 30 -H "Host: localhost:2019" "http://127.0.0.1:$caddy_lport/config/" || rc=$?
-  pf_stop "$k"
-  return "$rc"
+  local pl='my ($sock) = @ARGV; alarm 30; my $s = IO::Socket::UNIX->new(Peer => $sock) or die "caddy admin $sock: $!\n"; print $s "GET /config/ HTTP/1.0\r\nHost: localhost\r\n\r\n"; local $/; my $r = <$s>; my ($h, $b) = split /\r\n\r\n/, (defined $r ? $r : ""), 2; die "caddy admin: no 200 answer\n" unless $h =~ m{^HTTP/1\.\d 200 }; print $b;'
+  kubectl --context "$ctx" -n "$ns" exec "$1" -c agent -- perl -MIO::Socket::UNIX -e "$pl" /run/aerolvm-caddy/admin.sock || return 1
 }
 # read_caddy <out dir> <gateway pod>...: each gateway's config into
 # <out>/caddy-<pod>.json; one that could not be read is an empty file, which

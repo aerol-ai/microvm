@@ -281,7 +281,7 @@ func TestNormalizeJoinURL(t *testing.T) {
 
 func TestJoinRefusalFix(t *testing.T) {
 	for _, reason := range []string{"token_invalid", "token_expired", "token_used", "role_mismatch", "node_id_in_use",
-		"key_revoked", "key_in_use", "version", "dial_back", "rate_limited", "no_ca_signer", "not_leader", "cluster_version"} {
+		"key_revoked", "key_in_use", "version", "dial_back", "rate_limited", "no_ca_signer", "not_leader", "cluster_version", "generation_pending"} {
 		r := &JoinRefusal{Status: 403, Reason: reason, Message: "x"}
 		if r.Fix() == "" || !strings.Contains(r.Error(), reason) {
 			t.Fatalf("%s: no fix", reason)

@@ -91,6 +91,13 @@ rules:
 - apiGroups:
   - cert-manager.io
   resources:
+  - certificaterequests
+  verbs:
+  - create
+  - list
+- apiGroups:
+  - cert-manager.io
+  resources:
   - certificates
   verbs:
   - create
@@ -98,6 +105,18 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - cert-manager.io
+  resources:
+  - certificates/status
+  verbs:
+  - update
+- apiGroups:
+  - cert-manager.io
+  resources:
+  - issuers
+  verbs:
+  - get
 - apiGroups:
   - karpenter.sh
   resources:
