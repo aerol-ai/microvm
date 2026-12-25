@@ -74,7 +74,8 @@ func (f *fakeTokenAPI) serve(w http.ResponseWriter, r *http.Request) {
 		var req map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		f.uncarry = append(f.uncarry, req)
-		ids := []string{}
+		// nil for --all, as the server's record for all names no ids.
+		var ids []string
 		if raw, ok := req["ids"].([]any); ok {
 			for _, id := range raw {
 				ids = append(ids, id.(string))

@@ -209,6 +209,35 @@ func TestCellGenerationCarryErrors(t *testing.T) {
 	if g, _, _ := st.CellGeneration(ctx); g.ID != "a" {
 		t.Fatalf("a failed base write still confirmed %q", g.ID)
 	}
+	if _, err := st.ConfirmCellGenerationWithCarryBase(ctx, "b", "none", now, &CellGenerationCarryBase{Cut: " "}); err == nil {
+		t.Fatal("a base with no cut was stored")
+	}
+	// A row the store never writes (no token id) fails the read, not the
+	// node's start with a half carry.
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO cell_generation_carry (token_id, generation_id, added_at) VALUES (NULL, 'a', ?)`, now.UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CellGenerationCarry(ctx); err == nil {
+		t.Fatal("a carry row with no id read as fine")
+	}
+	if _, err := st.db.ExecContext(ctx, `DROP TABLE cell_generation_carry`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ReleaseCellGenerationCarry(ctx, []string{"tok_1"}, false); err == nil {
+		t.Fatal("a release with no carry table went ahead")
+	}
+	tx, err := st.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = tx.Rollback()
+	if err := createCellGenerationCarryTables(ctx, tx); err == nil {
+		t.Fatal("the migration ran on a finished transaction")
+	}
+	// No base (an adopt, or a node with no token copy): the id alone.
+	if g, err := st.ConfirmCellGenerationWithCarryBase(ctx, "c", "none", now, nil); err != nil || g.ID != "c" {
+		t.Fatalf("a confirm with no base: %+v, %v", g, err)
+	}
 	_ = st.Close()
 	if _, _, err := st.CellGenerationCarryBase(ctx); err == nil {
 		t.Fatal("a closed store read a base")

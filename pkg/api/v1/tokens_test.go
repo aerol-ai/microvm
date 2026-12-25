@@ -329,7 +329,12 @@ func (c *uncarryServer) WriteAPIToken(_ context.Context, req cluster.APITokenWri
 	if c.err != nil {
 		return cluster.APITokenWriteResponse{}, c.err
 	}
-	return cluster.APITokenWriteResponse{Uncarry: &identity.TokenUncarry{GenerationID: "gen-b", All: req.Uncarry.All, IDs: req.Uncarry.IDs, Index: 7}}, nil
+	rec := &identity.TokenUncarry{GenerationID: "gen-b", All: req.Uncarry.All, IDs: req.Uncarry.IDs, Index: 7}
+	if rec.All {
+		// The leader's record for all names no ids: nil, not empty.
+		rec.IDs = nil
+	}
+	return cluster.APITokenWriteResponse{Uncarry: rec}, nil
 }
 
 func (c *uncarryServer) ListAPITokens(context.Context) ([]identity.TokenRecord, error) {

@@ -182,10 +182,7 @@ func (s *Store) CellGenerationCarry(ctx context.Context) ([]string, error) {
 		}
 		out = append(out, id)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read cell generation carry: %w", err)
-	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // ReleaseCellGenerationCarry drops ids from the carry; all drops every id.
@@ -212,10 +209,7 @@ func (s *Store) ReleaseCellGenerationCarry(ctx context.Context, ids []string, al
 			return fmt.Errorf("release cell generation carry: %w", err)
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("release cell generation carry: %w", err)
-	}
-	return nil
+	return tx.Commit()
 }
 
 // createCellGenerationCarryTables is migration 23: the carry and its base.
