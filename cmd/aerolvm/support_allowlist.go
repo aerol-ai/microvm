@@ -450,6 +450,9 @@ var supportEventReasons = supportWords(
 	// The enrollment token's trade (enroll.go).
 	"EnrollmentFailing", "EnrollmentRefused", "EnrollmentTokenIgnored", "SubCAEnrollmentNeedsSigning",
 	"SubCAEnrollmentSigned", "SubCAEnrollmentWaits",
+	// The edge state report (edge_state_report.go): Aerol's orchestrator
+	// refused it.
+	"EdgeStateRefused",
 	"Pending", "Joining", "Serving", "Restarting", "Draining", "Decommissioning", "Removed",
 	"Suspect", "Dead", "Maintenance",
 )
