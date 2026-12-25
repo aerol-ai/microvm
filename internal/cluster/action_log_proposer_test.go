@@ -410,6 +410,9 @@ func TestServerDeletesNameTheirProposerOnALeader(t *testing.T) {
 	if leader.deadOwnerLoopStop != nil {
 		leader.deadOwnerLoopStop()
 	}
+	// The action log is on (#2182) and the proposer is not yet: the
+	// active version is one below the origin gate.
+	applyOnLeader(t, leader, activeCmd(actionLogOriginFSMOpsVersion-1, 0, "v0", 1))
 	if err := leader.actionLogOn(); err != nil {
 		t.Fatalf("a remote cell's leader writes no action log: %v", err)
 	}
@@ -450,7 +453,7 @@ func TestServerDeletesNameTheirProposerOnALeader(t *testing.T) {
 		t.Fatalf("a delete before the gate = %+v", ch)
 	}
 
-	applyOnLeader(t, leader, activeCmd(actionLogOriginFSMOpsVersion, 0, "v1", 1))
+	applyOnLeader(t, leader, activeCmd(actionLogOriginFSMOpsVersion, actionLogOriginFSMOpsVersion-1, "v1", 2))
 
 	// A delete fence of an owner that is gone: deleting, and expired when
 	// fenced is true.
