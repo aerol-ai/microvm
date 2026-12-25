@@ -398,6 +398,10 @@ func TestAPITokenClusterBackend(t *testing.T) {
 	if err := svc.RevokeAPIToken(ctx, created.ID); !errors.Is(err, ErrAPITokensUnavailable) {
 		t.Fatalf("revoke without a leader: %v", err)
 	}
+	// The list reads the server tier, so it shows what the cluster holds.
+	if list, err := svc.ListAPITokens(ctx); err != nil || len(list.Tokens) != 2 {
+		t.Fatalf("cluster list = %+v, %v", list, err)
+	}
 	if err := svc.RevokeAPIToken(ctx, created.ID); err != nil {
 		t.Fatalf("revoke: %v", err)
 	}

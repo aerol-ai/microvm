@@ -197,6 +197,13 @@ func TestTokenUncarryWrite(t *testing.T) {
 	if c.raft.raft.State() != raft.Leader {
 		t.Fatal("lost leadership")
 	}
+	// A server whose Raft has stopped answers the error, not a record.
+	if err := c.raft.raft.Shutdown().Error(); err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := c.writeTokenUncarry(ctx, TokenUncarryRequest{All: true}); err == nil || resp.Uncarry != nil {
+		t.Fatalf("an uncarry with Raft stopped = %+v, %v", resp.Uncarry, err)
+	}
 }
 
 // TestAPITokenWriteOutcomeUncarryCodes: the uncarry refusals survive the
