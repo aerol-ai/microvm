@@ -575,6 +575,41 @@ func TestBootstrapMoveKeepsTheOwners(t *testing.T) {
 	}
 }
 
+// walFiles takes only a flat folder of files with plain names; entryName
+// already refuses a ".." part, and walFiles checks the name again before it
+// becomes a path on the log's disk.
+func TestWALFiles(t *testing.T) {
+	dir := archiveRaft + "/" + raftlogdir.DefaultName
+	for _, tc := range []struct {
+		name    string
+		entries []string
+		dirs    []string // entries that are not files
+		want    string   // the files, or the error's text
+	}{
+		{name: "a log", entries: []string{dir, dir + "/wal-meta.db", dir + "/1.wal", archiveRaft + "/raft-stable.bolt"}, dirs: []string{dir}, want: "1.wal,wal-meta.db"},
+		{name: "no log", entries: []string{archiveRaft + "/raft-stable.bolt"}, want: ""},
+		{name: "a folder in it", entries: []string{dir + "/old"}, dirs: []string{dir + "/old"}, want: "which is not a file of the log"},
+		{name: "a file below a folder", entries: []string{dir + "/old/1.wal"}, want: "which is not a file of the log"},
+		{name: "two dots in a name", entries: []string{dir + "/a..wal"}, want: "which is not a log file's name"},
+	} {
+		x := &archiveIndex{names: map[string]bool{}, notFile: map[string]bool{}}
+		for _, e := range tc.entries {
+			x.names[e] = true
+		}
+		for _, d := range tc.dirs {
+			x.notFile[d] = true
+		}
+		files, err := x.walFiles()
+		got := strings.Join(files, ",")
+		if err != nil {
+			got = err.Error()
+		}
+		if !strings.Contains(got, tc.want) || (err == nil && got != tc.want) {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestMarkedWALDir(t *testing.T) {
 	dir := t.TempDir()
 	for _, tc := range []struct{ name, body, want string }{

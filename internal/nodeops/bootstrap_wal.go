@@ -90,7 +90,13 @@ func (x *archiveIndex) walFiles() ([]string, error) {
 		if path.Dir(n) != dir || x.notFile[n] {
 			return nil, fmt.Errorf("the backup's %s holds %s, which is not a file of the log: take a new backup of server 0", dir, n)
 		}
-		files = append(files, path.Base(n))
+		// entryName already refused a ".." part. Checked again here, where
+		// the name becomes a path on the log's own disk (moveWAL).
+		name := path.Base(n)
+		if strings.Contains(name, "..") {
+			return nil, fmt.Errorf("the backup's %s holds %q, which is not a log file's name: take a new backup of server 0", dir, name)
+		}
+		files = append(files, name)
 	}
 	slices.Sort(files)
 	return files, nil
