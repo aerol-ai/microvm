@@ -7,14 +7,17 @@ import (
 	"os"
 	"path/filepath"
 
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
+	"github.com/aerol-ai/microvm/operator/internal/controller"
 )
 
 // applyCRDs brings AerolVM's CustomResourceDefinitions on the cluster up to
@@ -30,6 +33,14 @@ import (
 // makes it, the role cannot create, and Argo CD runs this hook before its
 // first sync has created anything. A rollback runs no pre-upgrade hook, so
 // a newer CRD stays in place; its fields are additive.
+//
+// The CRDs are cluster-wide, and cells on two releases may share them
+// (plans/managed-sandbox-plane.md Phase 5 item 2, ER19 and ER20). So a CRD
+// from a newer release is kept: an older chart's copy, or one that names
+// no release, never replaces it (controller.CRDMayReplace). The hook then
+// writes a Warning event about the CRD (warnKept) and still exits 0, so
+// the older cell's upgrade goes on: the newer CRD's fields are additive,
+// and an older operator never writes them.
 func applyCRDs(ctx context.Context, c client.Client, dir string, out io.Writer) error {
 	files, err := filepath.Glob(filepath.Join(dir, "*.yaml"))
 	if err != nil {
@@ -56,10 +67,16 @@ func applyCRDs(ctx context.Context, c client.Client, dir string, out io.Writer) 
 		want = append(want, crd)
 	}
 	for _, crd := range want {
+		var kept *apiextensionsv1.CustomResourceDefinition
 		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			kept = nil
 			var have apiextensionsv1.CustomResourceDefinition
 			if err := c.Get(ctx, client.ObjectKey{Name: crd.Name}, &have); err != nil {
 				return err
+			}
+			if !controller.CRDMayReplace(have.Annotations, crd.Annotations) {
+				kept = &have
+				return nil
 			}
 			have.Spec = crd.Spec
 			for k, v := range crd.Annotations {
@@ -75,6 +92,10 @@ func applyCRDs(ctx context.Context, c client.Client, dir string, out io.Writer) 
 			fmt.Fprintf(out, "%s is not installed yet; skipped (the install creates it)\n", crd.Name)
 		case err != nil:
 			return fmt.Errorf("update %s: %w", crd.Name, err)
+		case kept != nil:
+			msg := keptMessage(kept, crd)
+			fmt.Fprintln(out, msg)
+			warnKept(ctx, c, kept, msg, out)
 		default:
 			fmt.Fprintf(out, "updated %s\n", crd.Name)
 		}
@@ -82,10 +103,56 @@ func applyCRDs(ctx context.Context, c client.Client, dir string, out io.Writer) 
 	return nil
 }
 
-// crdScheme knows the CustomResourceDefinition type, for applyCRDs' client.
+// crdKeptReason is the reason of the Warning event about a kept CRD.
+const crdKeptReason = "CRDKept"
+
+// keptMessage says why have was kept over this chart's want, and what to do.
+func keptMessage(have *apiextensionsv1.CustomResourceDefinition, want apiextensionsv1.CustomResourceDefinition) string {
+	from := "names no release"
+	if r, ok := controller.CRDRelease(want.Annotations); ok {
+		from = "is from " + r.String() + ", an older release"
+	}
+	return fmt.Sprintf("kept %s from %s: this chart's copy %s, and would drop the newer fields. "+
+		"Another AerolVM install in this cluster runs a newer release; this upgrade goes on with the newer CRD. "+
+		"To replace it anyway, apply this chart's CRDs by hand (helm show crds, then kubectl apply)",
+		have.Name, have.Annotations[v1.AnnotationRelease], from)
+}
+
+// crdEventNamespace is where an event about a CRD goes. The API server
+// takes a core/v1 event about a cluster-scoped object only in "default"
+// (its event validation), and client-go's recorders put such events there
+// too, so `kubectl describe crd` shows it. Any other namespace, such as
+// the release's, is refused.
+const crdEventNamespace = metav1.NamespaceDefault
+
+// warnKept writes a Warning event about the kept CRD. Best effort: the
+// event is a notice (the API server keeps it about an hour), and the
+// hook's output says the same.
+func warnKept(ctx context.Context, c client.Client, crd *apiextensionsv1.CustomResourceDefinition, msg string, out io.Writer) {
+	now := metav1.Now()
+	ev := &corev1.Event{
+		ObjectMeta: metav1.ObjectMeta{GenerateName: crd.Name + ".", Namespace: crdEventNamespace},
+		InvolvedObject: corev1.ObjectReference{
+			APIVersion: apiextensionsv1.SchemeGroupVersion.String(), Kind: "CustomResourceDefinition",
+			Name: crd.Name, UID: crd.UID, ResourceVersion: crd.ResourceVersion,
+		},
+		Reason: crdKeptReason, Message: msg, Type: corev1.EventTypeWarning,
+		Source:         corev1.EventSource{Component: "aerolvm-crd-upgrade"},
+		FirstTimestamp: now, LastTimestamp: now, Count: 1,
+	}
+	if err := c.Create(ctx, ev); err != nil {
+		fmt.Fprintf(out, "could not write the Warning event: %v\n", err)
+	}
+}
+
+// crdScheme knows the CustomResourceDefinition and Event types, for
+// applyCRDs' client.
 func crdScheme() *runtime.Scheme {
 	s := runtime.NewScheme()
 	if err := apiextensionsv1.AddToScheme(s); err != nil {
+		panic(err)
+	}
+	if err := corev1.AddToScheme(s); err != nil {
 		panic(err)
 	}
 	return s

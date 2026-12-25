@@ -195,6 +195,7 @@ func BenchmarkLookup(b *testing.B) {
 // Caddy, backend and responder share one machine, so compare the two
 // sources, not the absolute numbers.
 func BenchmarkThroughCaddy(b *testing.B) {
+	allowLoopbackSandbox(b, "127.0.0.1")
 	_, dnsAddr := startResponder(b, map[string]answer{"*": {ip: "127.0.0.1"}})
 	backend := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok") })}
 	ln := listenLoopback(b)

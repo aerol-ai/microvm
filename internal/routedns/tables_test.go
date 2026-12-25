@@ -89,7 +89,7 @@ func TestResponderMalformedAndNilTables(t *testing.T) {
 		t.Fatalf("two questions: rcode=%v err=%v, want FORMERR", in, err)
 	}
 	// Nil tables answer NXDOMAIN (fall back / close), never panic.
-	if got := query(t, addr, "sb.sandbox.test", dns.TypeA); got.Rcode != dns.RcodeNameError {
+	if got := query(t, addr, "sb.sandbox.test."+OwnerZone, dns.TypeA); got.Rcode != dns.RcodeNameError {
 		t.Fatalf("nil owner table: %s", dns.RcodeToString[got.Rcode])
 	}
 	if got := query(t, addr, "sb.sandbox.test."+IngressZone, dns.TypeA); got.Rcode != dns.RcodeNameError {

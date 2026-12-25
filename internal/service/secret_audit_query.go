@@ -1188,7 +1188,10 @@ func secretAuditEventFromDTO(dto cluster.AuditEventDTO) SecretAuditEvent {
 // secretAuditKindMatches reports whether storedKind satisfies a query filter.
 // Empty filter matches everything. Gap markers always match so kind-filtered
 // pages cannot hide silent drops. Stored rows must carry an explicit kind; the
-// audit format has no compatibility interpretation for missing fields.
+// audit format has no compatibility interpretation for missing fields. An
+// egress filter also matches egress_unverified: the marker says which egress
+// records skipped the binding check, so the egress view (what the docs tell
+// a reader to ask for) must show it next to them.
 func secretAuditKindMatches(storedKind, filter string) bool {
 	filter = strings.TrimSpace(filter)
 	if filter == "" {
@@ -1196,6 +1199,9 @@ func secretAuditKindMatches(storedKind, filter string) bool {
 	}
 	storedKind = strings.TrimSpace(storedKind)
 	if storedKind == secretAuditKindGap {
+		return true
+	}
+	if filter == secretAuditKindEgress && storedKind == secretAuditKindEgressUnverified {
 		return true
 	}
 	return storedKind == filter

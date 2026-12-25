@@ -28,6 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
+	"github.com/aerol-ai/microvm/internal/version"
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
 	"github.com/aerol-ai/microvm/operator/internal/controller"
 	"github.com/aerol-ai/microvm/operator/internal/imagelist"
@@ -243,6 +244,11 @@ func wire(mgr ctrl.Manager, o options, scheme *runtime.Scheme) error {
 		API: controller.DefaultAPIFactory, Namespace: o.namespace, WorkerNamespace: o.workerNamespace,
 		SandboxNamespace: o.sandboxNamespace,
 	})
+	// Whether the shared CRDs are older than this operator (Phase 5 item 2,
+	// ER20): the chart alert AerolVMCRDsBehind reads it.
+	if err := mgr.Add(&controller.CRDReleaseCheck{Reader: mgr.GetAPIReader(), Release: version.Version}); err != nil {
+		return err
+	}
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		return err
 	}

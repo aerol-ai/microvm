@@ -936,7 +936,7 @@ func (s *Service) recordCreateIdentity(ctx context.Context, sb *models.Sandbox, 
 		AWSRoleARN: idr.AWSRoleARN, AzureClientID: idr.AzureClientID, AzureTenantID: idr.AzureTenantID,
 	}
 	if err := s.store.PutSandboxIdentity(ctx, row); err != nil {
-		if derr := s.DestroySandbox(context.WithoutCancel(ctx), sb.ID); derr != nil {
+		if derr := s.DestroySandbox(withCellLocalDecision(context.WithoutCancel(ctx), cellReasonCreateUndo), sb.ID); derr != nil {
 			s.logger.Warn("identity: undo create after the identity write failed", "sandbox_id", sb.ID, "error", derr)
 		}
 		return fmt.Errorf("record sandbox identity: %w", err)
