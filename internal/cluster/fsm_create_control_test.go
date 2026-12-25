@@ -449,6 +449,12 @@ func TestCreateControlPauseOnTheReservePath(t *testing.T) {
 	if err := bc.leader.ReserveOnTarget(ctx, "sb-before", bc.target, spec, PlacementSecrets{IncarnationID: "inc-1"}, time.Minute); err != nil {
 		t.Fatalf("a create before the pause: %v", err)
 	}
+	// A create that landed before the pause: reserved, then placed.
+	if err := bc.leader.ReserveOnTarget(ctx, "sb-landed", bc.target, spec, PlacementSecrets{IncarnationID: "inc-landed"}, time.Minute); err != nil {
+		t.Fatalf("a create that lands before the pause: %v", err)
+	}
+	applyRaftCommand(t, bc.leader, command{Op: opPlace, SandboxID: "sb-landed", OwnerNodeID: bc.target.NodeID,
+		ExpectedIncarnationID: "inc-landed"})
 	if _, err := bc.leader.applyLeaderOnlyOp(ctx, ccCmd(0, true, "maintenance", nil)); err != nil {
 		t.Fatalf("pause: %v", err)
 	}
@@ -461,6 +467,12 @@ func TestCreateControlPauseOnTheReservePath(t *testing.T) {
 	}
 	if err := bc.leader.ReserveOnTarget(ctx, "sb-before", bc.target, spec, PlacementSecrets{IncarnationID: "inc-1"}, 2*time.Minute); err != nil {
 		t.Fatalf("a retry of a create reserved before the pause = %v", err)
+	}
+	// A keyed retry of the create that landed gets the apply's verdict, the
+	// conflict the create path replays the sandbox from, never the pause.
+	err := bc.leader.ReserveOnTarget(ctx, "sb-landed", bc.target, spec, PlacementSecrets{IncarnationID: "inc-landed"}, time.Minute)
+	if !errors.Is(err, ErrReservationConflict) || errors.Is(err, ErrCreatesPaused) {
+		t.Fatalf("a keyed retry of a create that landed = %v, want the reservation conflict", err)
 	}
 	version := bc.leader.fsm.createControlRecord().Version
 	if _, err := bc.leader.applyLeaderOnlyOp(ctx, ccCmd(version, false, "", nil)); err != nil {
