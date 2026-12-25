@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"path/filepath"
 
 	"github.com/aerol-ai/microvm/internal/nodeops"
 	"github.com/aerol-ai/microvm/internal/version"
@@ -25,7 +27,7 @@ const (
 // Each usage starts with "usage: sandboxd <command>": the wrapper scripts
 // look for that text in the installed binary before they run it, because a
 // sandboxd from before the command would boot a second daemon instead.
-const backupUsage = `usage: sandboxd backup --output <file.tar.gz> [--stop]
+const backupUsage = `usage: sandboxd backup --output <file.tar.gz> [--stop] [--with-node-tls]
                        [--config-dir <dir>] [--state-db <path>] [--raft-dir <dir>]
                        [--key-file <path>] [--key-ring <path>] [--wrapped-key <path>]
 
@@ -39,6 +41,10 @@ secret. Every path defaults to what this node's env files say. Run as root.
   --output <file>     the archive to write (required); replaced in one rename
   --stop              stop sandboxd for the copy and start it again after, so
                       the Raft files are copied at rest
+  --with-node-tls     also take this node's certificate and private key from
+                      SB_CLUSTER_TLS_DIR (on Kubernetes, the node's cert
+                      Secret), which a new cell started from this backup
+                      needs; keep the archive encrypted
   --config-dir <dir>  the config directory to read and back up (default /etc/sandboxd)
   --state-db, --raft-dir, --key-file, --key-ring, --wrapped-key
                       override a source path
@@ -47,6 +53,8 @@ Exit status: 0 on success, 1 when the backup failed, 2 for a usage error.
 `
 
 const restoreUsage = `usage: sandboxd restore --input <file.tar.gz> --force [--target-root <dir>] [--start]
+       sandboxd restore --bootstrap --input <file.tar.gz> --sha256 <hex> --cluster-id <id>
+                        --node-id <id> [--advertise <host>] [--node-tls <dir>] [--target-root <dir>]
 
 Restores an archive from sandboxd backup (or sandboxd-backup.sh). The
 database, its WAL, the Raft directory and the server-key files it replaces
@@ -60,7 +68,23 @@ it refuses while sandboxd runs. Run as root.
   --start               start sandboxd afterwards and wait for /health
   --health-timeout <d>  how long --start waits (default 2m)
 
-Exit status: 0 on success, 1 when the restore failed, 2 for a usage error.
+With --bootstrap it starts a new cell from its server's backup, onto an
+empty disk: it checks the archive, restores it, rewrites the address lines
+for --advertise, and makes this server the only voter (peers.json), so the
+cell starts with a new generation id. Every check runs before the first
+write. Until it ends, sandboxd refuses to start on this disk.
+
+  --sha256 <hex>        the archive's SHA-256 (required)
+  --cluster-id <id>     the cell's cluster id, sha256:<hex> (required); a
+                        backup of another cell is refused
+  --node-id <id>        this server's ID (required); the backup must be its own
+  --advertise <host>    this server's address in the new cell
+  --node-tls <dir>      the node's cert Secret (ca.crt, node.crt, node.key);
+                        the backup's node-tls/ must hold the same files
+
+Exit status: 0 on success, 1 when the restore failed, 2 for a usage error,
+3 when --bootstrap refused the input: the last line is then
+"sandboxd restore: refused (<Code>): <why>".
 `
 
 const recoverQuorumUsage = `usage: sandboxd recover-quorum [--node-id <id>] [--raft-address <host:port>] [--start]
@@ -155,6 +179,7 @@ func runBackupCLI(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&o.KeyFile, "key-file", "", "")
 	fs.StringVar(&o.KeyRing, "key-ring", "", "")
 	fs.StringVar(&o.WrappedKey, "wrapped-key", "", "")
+	fs.BoolVar(&o.WithNodeTLS, "with-node-tls", false, "")
 	if code, ok := parseOps(fs, args, backupUsage, stdout, stderr); !ok {
 		return code
 	}
@@ -165,21 +190,58 @@ func runBackupCLI(args []string, stdout, stderr io.Writer) int {
 	return opsExit("sandboxd backup", err, backupUsage, stderr)
 }
 
+// exitRefused is `sandboxd restore --bootstrap` refusing its input: the
+// operator reads the code from the last line (nodeops.RefusalError).
+const exitRefused = 3
+
 func runRestoreCLI(args []string, stdout, stderr io.Writer) int {
 	var o nodeops.RestoreOptions
+	var b nodeops.BootstrapOptions
+	var bootstrap bool
 	fs := opsFlags("sandboxd restore")
 	fs.StringVar(&o.Input, "input", "", "")
 	fs.StringVar(&o.TargetRoot, "target-root", "/", "")
 	fs.BoolVar(&o.Force, "force", false, "")
 	fs.BoolVar(&o.Start, "start", false, "")
 	fs.DurationVar(&o.HealthTimeout, "health-timeout", 0, "")
+	fs.BoolVar(&bootstrap, "bootstrap", false, "")
+	fs.StringVar(&b.SHA256, "sha256", "", "")
+	fs.StringVar(&b.ClusterID, "cluster-id", "", "")
+	fs.StringVar(&b.NodeID, "node-id", "", "")
+	fs.StringVar(&b.Advertise, "advertise", "", "")
+	fs.StringVar(&b.NodeTLS, "node-tls", "", "")
 	if code, ok := parseOps(fs, args, restoreUsage, stdout, stderr); !ok {
 		return code
 	}
-	o.Host, o.Out, o.Err = newOpsHost(), stdout, stderr
 	ctx, cancel := upgradeSignalContext()
 	defer cancel()
-	_, err := nodeops.Restore(ctx, o)
+	if !bootstrap {
+		if b.SHA256 != "" || b.ClusterID != "" || b.NodeID != "" || b.Advertise != "" || b.NodeTLS != "" {
+			fmt.Fprintf(stderr, "sandboxd restore: --sha256, --cluster-id, --node-id, --advertise and --node-tls go with --bootstrap\n%s", restoreUsage)
+			return 2
+		}
+		o.Host, o.Out, o.Err = newOpsHost(), stdout, stderr
+		_, err := nodeops.Restore(ctx, o)
+		return opsExit("sandboxd restore", err, restoreUsage, stderr)
+	}
+	if o.Start || o.HealthTimeout != 0 || o.Force {
+		// A bootstrap's disk is new by its own check, and the pod's next
+		// container starts sandboxd.
+		fmt.Fprintf(stderr, "sandboxd restore: --force, --start and --health-timeout do not go with --bootstrap\n%s", restoreUsage)
+		return 2
+	}
+	b.Input, b.TargetRoot, b.Version = o.Input, o.TargetRoot, version.Version
+	b.Host, b.Out, b.Err = newOpsHost(), stdout, stderr
+	b.VerifyKey = func(_ context.Context, configDir string) error {
+		return runKeyCLI([]string{"verify", "--env-file", filepath.Join(configDir, "sandboxd.env"),
+			"--env-file", filepath.Join(configDir, "cluster.env")}, stdout)
+	}
+	_, err := nodeops.BootstrapFromBackup(ctx, b)
+	var refused *nodeops.RefusalError
+	if errors.As(err, &refused) {
+		fmt.Fprintf(stderr, "sandboxd restore: refused (%s): %s\n", refused.Code, refused.Msg)
+		return exitRefused
+	}
 	return opsExit("sandboxd restore", err, restoreUsage, stderr)
 }
 

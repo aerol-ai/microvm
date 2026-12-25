@@ -56,6 +56,9 @@ type RestoreOptions struct {
 	// liveRoot is the root that is this node itself: "/". Tests point it
 	// at a temporary directory.
 	liveRoot string
+	// noGenerationReport skips the report on the backup's Raft voters:
+	// BootstrapFromBackup writes a peers.json that replaces them.
+	noGenerationReport bool
 }
 
 // RestoreResult lists what a restore moved aside.
@@ -195,8 +198,10 @@ func Restore(ctx context.Context, o RestoreOptions) (RestoreResult, error) {
 			return res, fmt.Errorf("the restore is in place, but %s could not be written (%w): create that file before starting sandboxd, or the cell keeps its generation id",
 				filepath.Join(raftDir, raftlogdir.RestoreRequestName), err)
 		}
-		restored, _ := ReadNode(r.path(archiveConfig))
-		reportRestoredGeneration(o.Out, o.Err, raftDir, restored, readEnvValue(r.path(archiveConfig), "SB_BOOTSTRAP_PEERS"))
+		if !o.noGenerationReport {
+			restored, _ := ReadNode(r.path(archiveConfig))
+			reportRestoredGeneration(o.Out, o.Err, raftDir, restored, readEnvValue(r.path(archiveConfig), "SB_BOOTSTRAP_PEERS"))
+		}
 	}
 	// The wrapped key and the ring were written 0600 (restorer.mode): a
 	// chmod by name here would follow a link put in their place.
@@ -209,11 +214,19 @@ func Restore(ctx context.Context, o RestoreOptions) (RestoreResult, error) {
 	if p := r.path(key(ringName)); exists(p) {
 		fmt.Fprintf(o.Out, "the server key was rotated: the ring at %s holds it; keep it with SB_CREDENTIAL_KEY_RING_PATH unset or pointing there\n", p)
 	}
-	if node, err := ReadNode(r.path(archiveConfig)); err == nil && node.RaftWALDir != "" && idx.hasTree(archiveRaft) {
+	if node, err := ReadNode(r.path(archiveConfig)); err == nil && idx.hasTree(archiveRaft) {
 		// An archive holds the log at raft/raft-wal (Backup), and sandboxd
-		// will not leave a log there behind for SB_RAFT_WAL_DIR.
-		fmt.Fprintf(o.Err, "WARNING: the restored Raft log is in %s; sandboxd refuses to start while SB_RAFT_WAL_DIR=%s is set in %s: remove that line\n",
-			r.path(r.raft+"/"+raftlogdir.DefaultName), node.RaftWALDir, r.path(archiveConfig))
+		// will not leave a log there behind for SB_RAFT_WAL_DIR. A pod's
+		// own SB_RAFT_WAL_DIR (servers.logStorage) wins over the env file,
+		// and its setup container writes it back into that file on each
+		// start: there the line cannot be removed, so the log is moved.
+		wal := r.path(r.raft + "/" + raftlogdir.DefaultName)
+		if v := strings.TrimSpace(o.getenv("SB_RAFT_WAL_DIR")); live && v != "" {
+			fmt.Fprintf(o.Err, "WARNING: the restored Raft log is in %s, but this environment sets SB_RAFT_WAL_DIR=%s, and sandboxd refuses to start until the log is there: before it starts, move the log into that folder and record it (setup/runbooks/backup-restore.md, \"A Raft log on its own volume\")\n", wal, v)
+		} else if node.RaftWALDir != "" {
+			fmt.Fprintf(o.Err, "WARNING: the restored Raft log is in %s; sandboxd refuses to start while SB_RAFT_WAL_DIR=%s is set in %s: remove that line\n",
+				wal, node.RaftWALDir, r.path(archiveConfig))
+		}
 	}
 	if !(o.Start && live) {
 		fmt.Fprintln(o.Out, "verify ownership/modes, then start sandboxd")
@@ -302,6 +315,20 @@ type archiveIndex struct {
 	// env holds the env files the archive carries (sandboxd.env and
 	// cluster.env in the config folder), by name.
 	env map[string][]byte
+	// manifest is MANIFEST.txt; nodeTLS the node-tls/ files, by base name.
+	manifest []byte
+	nodeTLS  map[string][]byte
+}
+
+// manifestValue is the last value of key in MANIFEST.txt, "" when absent.
+func (x *archiveIndex) manifestValue(key string) string {
+	v := ""
+	for _, line := range strings.Split(string(x.manifest), "\n") {
+		if k, val, ok := strings.Cut(line, "="); ok && k == key {
+			v = val
+		}
+	}
+	return v
 }
 
 // maxEnvBytes bounds an env file read from an archive; sandboxd's are a
@@ -393,7 +420,7 @@ func scanArchive(file string) (*archiveIndex, error) {
 	if err != nil {
 		return nil, fmt.Errorf("not a gzipped backup archive: %w", err)
 	}
-	idx := &archiveIndex{names: map[string]bool{}, env: map[string][]byte{}}
+	idx := &archiveIndex{names: map[string]bool{}, env: map[string][]byte{}, nodeTLS: map[string][]byte{}}
 	links := map[string]bool{}
 	tr := tar.NewReader(gz)
 	for {
@@ -439,6 +466,21 @@ func scanArchive(file string) (*archiveIndex, error) {
 					return nil, fmt.Errorf("archive entry %s is larger than %d bytes, which an env file never is", name, maxEnvBytes)
 				}
 				idx.env[base] = raw
+			}
+		}
+		if isReg := h.Typeflag == tar.TypeReg || h.Typeflag == tar.TypeRegA; isReg && //nolint:staticcheck // old tars
+			(name == manifestName || path.Dir(name) == archiveNodeTLS) {
+			raw, err := io.ReadAll(io.LimitReader(tr, maxNodeTLSBytes+1))
+			if err != nil {
+				return nil, fmt.Errorf("read archive: %w", err)
+			}
+			if len(raw) > maxNodeTLSBytes {
+				return nil, fmt.Errorf("archive entry %s is larger than %d bytes", name, maxNodeTLSBytes)
+			}
+			if name == manifestName {
+				idx.manifest = raw
+			} else {
+				idx.nodeTLS[path.Base(name)] = raw
 			}
 		}
 		idx.names[name] = true
@@ -489,8 +531,13 @@ func allowed(name string, h *tar.Header) error {
 		if isDir {
 			return nil
 		}
-	case manifestName, archiveDB, archiveLib + "/" + keyName, archiveLib + "/" + ringName, archiveLib + "/" + wrappedName:
+	case manifestName, archiveDB, archiveLib + "/" + keyName, archiveLib + "/" + ringName, archiveLib + "/" + wrappedName,
+		archiveNodeTLS + "/" + nodeTLSFiles[0], archiveNodeTLS + "/" + nodeTLSFiles[1], archiveNodeTLS + "/" + nodeTLSFiles[2]:
 		if isReg {
+			return nil
+		}
+	case archiveNodeTLS:
+		if isDir {
 			return nil
 		}
 	default:
@@ -757,6 +804,10 @@ func (r *restorer) entry(name string, h *tar.Header, body io.Reader) error {
 	switch name {
 	case manifestName:
 		// The archive's description, not a node file.
+		return nil
+	case archiveNodeTLS, archiveNodeTLS + "/" + nodeTLSFiles[0], archiveNodeTLS + "/" + nodeTLSFiles[1], archiveNodeTLS + "/" + nodeTLSFiles[2]:
+		// The node's cert Secret (BackupOptions.WithNodeTLS). Its one home
+		// is that Secret, which the operator writes back; never the disk.
 		return nil
 	case "", "etc", "var", "var/lib", archiveLib:
 		// Directories the node already has, or the scripts' mkdir -p

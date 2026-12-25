@@ -24,6 +24,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/network/tap"
+	"github.com/aerol-ai/microvm/internal/nodeops"
 	"github.com/aerol-ai/microvm/internal/observability"
 	vmmpool "github.com/aerol-ai/microvm/internal/pool/vmm"
 	"github.com/aerol-ai/microvm/internal/privmode"
@@ -106,6 +107,13 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	// Before anything reads a binary or the database: a node never boots
 	// on a half-swapped set of binaries (upgrade_recovery.go).
 	if err := recoverInterruptedUpgrade(ctx, cfg, logger); err != nil {
+		return err
+	}
+	// Nor on half a restore: `sandboxd restore --bootstrap` holds this
+	// until its last step, and a pod killed part way runs it again. The
+	// bootstrap keeps it in the folder of the backed-up node's SB_DB_PATH,
+	// which is this node's: it refuses a backup of another layout.
+	if err := nodeops.BootstrapInProgress(filepath.Dir(cfg.DBPath)); err != nil {
 		return err
 	}
 

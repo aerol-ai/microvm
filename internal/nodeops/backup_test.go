@@ -431,6 +431,36 @@ func TestBackupTakesALogOnItsOwnDisk(t *testing.T) {
 	if !strings.Contains(out, "WARNING: the restored Raft log is in") || !strings.Contains(out, "SB_RAFT_WAL_DIR="+own) {
 		t.Fatalf("no warning about SB_RAFT_WAL_DIR:\n%s", out)
 	}
+
+	// On a pod with servers.logStorage, SB_RAFT_WAL_DIR is the pod's own,
+	// and its setup container writes it into sandboxd.env again on each
+	// start: removing the line cannot be the advice there.
+	for _, tc := range []struct {
+		name string
+		live bool
+		want string
+	}{
+		{name: "a pod", live: true, want: "this environment sets SB_RAFT_WAL_DIR=/var/lib/sandboxd-wal"},
+		{name: "another root", want: "remove that line"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := t.TempDir()
+			live := t.TempDir()
+			if tc.live {
+				live = dst
+			}
+			_, out, err := restore(t, RestoreOptions{Input: res.Output, TargetRoot: dst, liveRoot: live,
+				getenv: func(k string) string {
+					return map[string]string{"SB_RAFT_WAL_DIR": "/var/lib/sandboxd-wal"}[k]
+				}})
+			if err != nil {
+				t.Fatalf("restore: %v\n%s", err, out)
+			}
+			if !strings.Contains(out, tc.want) || strings.Count(out, "WARNING: the restored Raft log") != 1 {
+				t.Fatalf("want one warning saying %q:\n%s", tc.want, out)
+			}
+		})
+	}
 }
 
 // A node whose Raft directory records an unreadable location is not backed
