@@ -1173,12 +1173,14 @@ func TestControlOnlyCellUpgradesServersOnly(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		local     bool
+		trial     bool
 		noFloor   bool
 		fv        int // the cell's active version; 0 is the scope version
 		fvErr     error
 		applyErr  error
 		wantScope []string
 		wantFloor []string
+		wantDown  []bool // each apply's allow_downtime; nil: false on each
 		wantEvent string
 		wantCond  string // status/reason of CondServersOnlyUpgrade; empty: not set
 		wantErr   bool
@@ -1194,6 +1196,8 @@ func TestControlOnlyCellUpgradesServersOnly(t *testing.T) {
 		{name: "another refusal is not retried", applyErr: &aerolapi.Error{Status: http.StatusConflict, Code: upgradewire.ErrCodeSkew, Reason: "too far ahead"},
 			wantScope: servers, wantFloor: floor, wantEvent: "UpgradeNotStarted", wantCond: "True/Supported", wantErr: true},
 		{name: "a cell of its own moves every node, as before", local: true, wantScope: []string{upgradewire.ScopeAll}, wantFloor: []string{""}, wantEvent: "Normal Upgrade"},
+		{name: "a trial: its one server restarts with allow_downtime", trial: true, wantScope: servers, wantFloor: floor, wantDown: []bool{true},
+			wantEvent: "Normal Upgrade", wantCond: "True/Supported"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := bootstrapped(controlOnlyCluster())
@@ -1202,6 +1206,9 @@ func TestControlOnlyCellUpgradesServersOnly(t *testing.T) {
 			}
 			if tc.noFloor {
 				c.Spec.Orchestrator.ControlOnly.UpgradeFromMin = ""
+			}
+			if tc.trial {
+				c.Spec.Servers.Count, c.Spec.Orchestrator.ControlOnly.Trial = 1, &v1.TrialSpec{MaxSandboxes: 5, MaxWorkers: 1}
 			}
 			c.Spec.Version, c.Status.Version = "v0.8.0", "v0.7.2"
 			r, api, _ := clusterRig(t, c)
@@ -1217,6 +1224,13 @@ func TestControlOnlyCellUpgradesServersOnly(t *testing.T) {
 			}
 			if !reflect.DeepEqual(api.scopes, tc.wantScope) || !reflect.DeepEqual(api.floors, tc.wantFloor) {
 				t.Fatalf("applied scopes %q floors %q, want %q %q", api.scopes, api.floors, tc.wantScope, tc.wantFloor)
+			}
+			wantDown := tc.wantDown
+			if wantDown == nil {
+				wantDown = make([]bool, len(tc.wantScope))
+			}
+			if len(api.downtimes) != len(wantDown) || (len(wantDown) > 0 && !reflect.DeepEqual(api.downtimes, wantDown)) {
+				t.Fatalf("allow_downtime %v, want %v: only a trial restarts its only server", api.downtimes, wantDown)
 			}
 			if ev := <-rec.Events; !strings.Contains(ev, tc.wantEvent) || !strings.Contains(ev, "v0.8.0") {
 				t.Fatalf("first event = %q, want %s", ev, tc.wantEvent)
@@ -1372,10 +1386,11 @@ func hasEnv(env []corev1.EnvVar, name string) bool {
 }
 
 // The chart renders each BYOC shape as an AerolCluster the operator
-// takes: CI renders both (test.yml) and this runs the operator's checks
-// on them.
+// takes: CI renders both, and a trial control-only cell (test.yml), and
+// this runs the operator's checks on them.
 func TestChartRendersBothShapes(t *testing.T) {
-	for env, want := range map[string]string{"AEROLVM_CHART_CLUSTER_REMOTE": shapeRemote, "AEROLVM_CHART_CLUSTER_CONTROLONLY": shapeControlOnly} {
+	for env, want := range map[string]string{"AEROLVM_CHART_CLUSTER_REMOTE": shapeRemote, "AEROLVM_CHART_CLUSTER_CONTROLONLY": shapeControlOnly,
+		"AEROLVM_CHART_CLUSTER_TRIAL": shapeControlOnly} {
 		path := os.Getenv(env)
 		if path == "" {
 			t.Logf("%s not set: no rendered chart to check", env)
@@ -1403,6 +1418,10 @@ func TestChartRendersBothShapes(t *testing.T) {
 		}
 		if why := refuseSpec(c); why != "" {
 			t.Fatalf("%s: the operator refuses the chart's cell: %s", env, why)
+		}
+		// CI renders the trial with caps 50 and 2; the paid cell has none.
+		if tr := trialOf(c); (env == "AEROLVM_CHART_CLUSTER_TRIAL") != (tr != nil) || (tr != nil && (*tr != v1.TrialSpec{MaxSandboxes: 50, MaxWorkers: 2} || c.Spec.Servers.Count != 1)) {
+			t.Fatalf("%s: trial %+v with %d servers", env, tr, c.Spec.Servers.Count)
 		}
 		if want == shapeRemote {
 			// CI sets the sub-CA issuer on the remote shape, with no kind.

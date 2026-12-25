@@ -355,6 +355,38 @@ spec:
                               for a service
                             type: string
                         type: object
+                      trial:
+                        description: |-
+                          Trial makes this a trial cell: one server (servers.count 1, no
+                          servers.logStorage), capped by the limits below. The server gets
+                          them as SB_CLUSTER_TRIAL, SB_CLUSTER_MAX_SANDBOXES and
+                          SB_CLUSTER_MAX_WORKERS. A change to the limits restarts the server
+                          (its pod is made again from its volume), so creates get 503 for a
+                          few seconds. To make the cell a paid one, drop trial and set
+                          servers.count to 3 in the same update: servers 1 and 2 join, and
+                          once both serve, server 0 restarts without the limits. A cell with
+                          more than one server cannot become a trial: servers are never
+                          removed.
+                        properties:
+                          maxSandboxes:
+                            description: |-
+                              MaxSandboxes is the most sandboxes the cell holds, stopped ones
+                              included. A create past it gets 429 with the code
+                              cell_sandbox_limit.
+                            format: int32
+                            minimum: 1
+                            type: integer
+                          maxWorkers:
+                            description: |-
+                              MaxWorkers is the most worker nodes the cell admits. A worker that
+                              joins past it is refused with the reason worker_limit.
+                            format: int32
+                            minimum: 1
+                            type: integer
+                        required:
+                        - maxSandboxes
+                        - maxWorkers
+                        type: object
                       upgradeFromMin:
                         description: |-
                           UpgradeFromMin is spec.version's upgrade_from_min, from its
@@ -658,9 +690,12 @@ spec:
                     default: 3
                     description: |-
                       Count is 3 or 5. Three survive any one zone; five survive any one
-                      zone or any two servers (§11). 0 only with orchestrator.remote.
+                      zone or any two servers (§11). 0 only with orchestrator.remote; 1
+                      only with orchestrator.controlOnly.trial, and it survives nothing:
+                      a restart of the one server stops creates until it is back.
                     enum:
                     - 0
+                    - 1
                     - 3
                     - 5
                     format: int32
@@ -1052,6 +1087,33 @@ spec:
           status:
             description: AerolClusterStatus is what the operator saw last.
             properties:
+              cellLimitsRoll:
+                description: |-
+                  CellLimitsRoll is the last server pod the operator ended because its
+                  cell limits (orchestrator.controlOnly.trial) differed from the
+                  spec. A pod made again that still differs is not ended again for
+                  the same limits: the cell says Stuck instead.
+                properties:
+                  at:
+                    description: At is when.
+                    format: date-time
+                    type: string
+                  node:
+                    description: Node is the server.
+                    type: string
+                  podUID:
+                    description: PodUID is the pod that was ended.
+                    type: string
+                  want:
+                    description: Want is the limits it was ended for, as NAME=value
+                      pairs.
+                    type: string
+                required:
+                - at
+                - node
+                - podUID
+                - want
+                type: object
               conditions:
                 items:
                   description: Condition contains details for one aspect of the current

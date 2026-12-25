@@ -34,6 +34,9 @@ type AerolAPI interface {
 	SubCARenewalInstalled(ctx context.Context, id string) (subcawire.Renewal, error)
 	ApplyImages(ctx context.Context, version string, req upgradewire.ApplyRequest) (*upgradewire.Rollout, error)
 	Rollback(ctx context.Context) error
+	// TransferLeadership moves Raft leadership off the leader before its
+	// pod is ended for its cell limits (cell_limits.go).
+	TransferLeadership(ctx context.Context) (upgradewire.LeaderTransferResponse, error)
 	// The operator's own admin API token (operator_token.go).
 	CreateToken(ctx context.Context, name, role, team, expiresIn string) (aerolapi.CreatedAPIToken, error)
 	ListTokens(ctx context.Context) ([]aerolapi.APIToken, error)

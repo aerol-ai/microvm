@@ -956,6 +956,17 @@ cluster:
       # older release. Set it with each new version: empty, no upgrade
       # starts, and a Warning event says why.
       upgradeFromMin: ""
+      # A trial cell: one server, with caps on the sandbox placements and
+      # the workers the whole cell takes. Set servers.count to 1 and leave
+      # servers.logStorage empty with it. One server survives nothing: a
+      # cap change or an upgrade restarts it, and creates get 503 for those
+      # few seconds (running sandboxes keep running). To go paid, drop
+      # trial and set servers.count to 3 in the same upgrade: servers 1
+      # and 2 join, and server 0 restarts without the caps once both serve.
+      #   trial:
+      #     maxSandboxes: 50
+      #     maxWorkers: 2
+      trial: {}
   # The Kubernetes agent-sandbox API (C17; docs: Kubernetes API): the
   # gateways serve agents.x-k8s.io/v1beta1 Sandbox, so `kubectl get
   # sandboxes` and agent-sandbox clients work against AerolVM. Namespace N

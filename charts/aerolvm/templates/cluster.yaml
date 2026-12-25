@@ -16,6 +16,25 @@ that works is this cell's admin token, which must never leave it. */}}
 {{- if and $controlOnly (not .Values.identity.enabled) }}
 {{- fail "cluster.orchestrator.controlOnly needs identity.enabled=true: each remote cell's operator signs in with an API token made on this cell, and with identity off no node takes one" }}
 {{- end }}
+{{- /* A trial cell (orchestrator.controlOnly.trial): one server with caps.
+The operator refuses the same; refused here at install. */}}
+{{- $trial := .Values.cluster.orchestrator.controlOnly.trial }}
+{{- if $trial }}
+{{- if not $controlOnly }}
+{{- fail "cluster.orchestrator.controlOnly.trial is for a control-only cell: set controlOnly.enabled, or leave trial empty" }}
+{{- end }}
+{{- if or (lt (int64 ($trial.maxSandboxes | default 0)) 1) (lt (int64 ($trial.maxWorkers | default 0)) 1) }}
+{{- fail "cluster.orchestrator.controlOnly.trial needs maxSandboxes and maxWorkers of 1 or more: a trial is never left without a cap" }}
+{{- end }}
+{{- if ne (int64 .Values.cluster.servers.count) 1 }}
+{{- fail "cluster.orchestrator.controlOnly.trial runs one server: set cluster.servers.count to 1" }}
+{{- end }}
+{{- if .Values.cluster.servers.logStorage }}
+{{- fail "cluster.orchestrator.controlOnly.trial takes no cluster.servers.logStorage: its one server keeps its Raft log on its data disk" }}
+{{- end }}
+{{- else if and (not $isRemote) (eq (int64 .Values.cluster.servers.count) 1) }}
+{{- fail "cluster.servers.count 1 is only for cluster.orchestrator.controlOnly.trial: a cell of one server stops at any restart of it" }}
+{{- end }}
 {{- $sharedRing := .Values.cluster.orchestrator.controlOnly.insecureSharedRing }}
 {{- if and $sharedRing (not $controlOnly) }}
 {{- fail "cluster.orchestrator.controlOnly.insecureSharedRing is for a control-only cell: set controlOnly.enabled, or leave it false" }}
@@ -431,6 +450,11 @@ spec:
         {{- end }}
       {{- with .Values.cluster.orchestrator.controlOnly.upgradeFromMin }}
       upgradeFromMin: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.cluster.orchestrator.controlOnly.trial }}
+      trial:
+        maxSandboxes: {{ int64 .maxSandboxes }}
+        maxWorkers: {{ int64 .maxWorkers }}
       {{- end }}
   {{- end }}
   {{- if .Values.edge.enabled }}

@@ -55,11 +55,16 @@ type fakeAPI struct {
 	applyErr   error
 	applied    []string
 	rolledBack int
+	// transfers counts TransferLeadership calls; transferErr refuses them.
+	transfers   int
+	transferErr error
 	// scopes is the scope of each apply, in order, and floors its
-	// upgrade_from_min. activeFV answers ActiveFSMOpsVersion (the scope
-	// version by default), activeFVErr refuses it.
+	// upgrade_from_min, downtimes its allow_downtime. activeFV answers
+	// ActiveFSMOpsVersion (the scope version by default), activeFVErr
+	// refuses it.
 	scopes      []string
 	floors      []string
+	downtimes   []bool
 	activeFV    int
 	activeFVErr error
 	// opReports is each ReportOperatorVersion call's version, in order;
@@ -367,6 +372,7 @@ func (f *fakeAPI) ApplyImages(_ context.Context, v string, req upgradewire.Apply
 	f.applied = append(f.applied, v)
 	f.scopes = append(f.scopes, req.Scope)
 	f.floors = append(f.floors, req.UpgradeFromMin)
+	f.downtimes = append(f.downtimes, req.AllowDowntime)
 	if f.applyErr != nil {
 		return nil, f.applyErr
 	}
@@ -449,6 +455,31 @@ func (f *fakeAPI) SubCARenewalInstalled(_ context.Context, id string) (subcawire
 func (f *fakeAPI) Rollback(context.Context) error {
 	f.rolledBack++
 	return nil
+}
+
+// TransferLeadership moves the members' leader mark to the first other
+// voter, as Raft would to the most up-to-date one.
+func (f *fakeAPI) TransferLeadership(context.Context) (upgradewire.LeaderTransferResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.transfers++
+	if f.transferErr != nil {
+		return upgradewire.LeaderTransferResponse{}, f.transferErr
+	}
+	from, to := -1, -1
+	for i, m := range f.members {
+		switch {
+		case m.Leader:
+			from = i
+		case m.Voter && to < 0:
+			to = i
+		}
+	}
+	if from < 0 || to < 0 {
+		return upgradewire.LeaderTransferResponse{}, &aerolapi.Error{Status: http.StatusConflict, Code: "transfer_failed", Reason: "no other voter"}
+	}
+	f.members[from].Leader, f.members[to].Leader = false, true
+	return upgradewire.LeaderTransferResponse{Leader: f.members[to].NodeID, Term: 2}, nil
 }
 
 func testScheme(t *testing.T) *runtime.Scheme {

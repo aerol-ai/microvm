@@ -298,6 +298,11 @@ What the cell holds to:
   servers back below a release they finalized. Move the data plane first.
 - An apply with another scope than the rollout in flight is refused with
   `rollout_conflict`. Wait until it is finalized.
+- **A trial cell has one server** (`spec.orchestrator.controlOnly.trial`).
+  No majority stays up while it restarts, so the operator applies its
+  rollout with `allow_downtime`. New sandboxes get `503` for the few
+  seconds the server restarts; running sandboxes keep running. A paid
+  cell's rollout never has `allow_downtime`.
 - New nodes keep joining. During a servers-only rollout a new gateway or
   worker joins on any build that supports the active cluster version, as
   when no rollout runs; only a new server must be on the rollout's target

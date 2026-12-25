@@ -67,6 +67,13 @@ func fakeServer(t *testing.T) (*Client, *[]string) {
 			_ = json.NewEncoder(w).Encode(upgradewire.Rollout{TargetVersion: req.Version, Source: req.Source})
 		case r.URL.Path == upgradewire.ClusterUpgradeRollbackPath:
 			_, _ = w.Write([]byte(`{}`))
+		case r.URL.Path == upgradewire.ClusterLeaderTransferPath && r.Method == http.MethodPost:
+			var req upgradewire.LeaderTransferRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.To != "" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte(`{"leader":"s1","term":7}`))
 		case r.URL.Path == upgradewire.ClusterUpgradeSigningPath && r.Method == http.MethodGet:
 			_, _ = w.Write([]byte(`{"on":false,"active_fsm_ops_version":31,"needs_fsm_ops_version":19}`))
 		case r.URL.Path == upgradewire.ClusterUpgradeOperatorPath && r.Method == http.MethodPost:
@@ -148,6 +155,13 @@ func TestClient(t *testing.T) {
 	}
 	if err := c.Rollback(ctx); err != nil {
 		t.Fatal(err)
+	}
+	// No target: Raft picks the most up-to-date other voter.
+	if tr, err := c.TransferLeadership(ctx); err != nil || tr.Leader != "s1" || tr.Term != 7 {
+		t.Fatalf("leader transfer = %+v %v", tr, err)
+	}
+	if _, err := New(c.BaseURL, "wrong").TransferLeadership(ctx); !IsStatus(err, http.StatusUnauthorized) {
+		t.Fatalf("a refused transfer = %v", err)
 	}
 	want := []string{"POST /v1/cluster/nodes/w1/cordon", "POST /v1/cluster/upgrade?driver=operator", "DELETE /v1/cluster/nodes/w1?force=true"}
 	joined := strings.Join(*calls, "\n")

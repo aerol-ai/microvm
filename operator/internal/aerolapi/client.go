@@ -493,6 +493,14 @@ func (c *Client) Rollback(ctx context.Context) error {
 	return c.do(ctx, http.MethodPost, upgradewire.ClusterUpgradeRollbackPath+operatorDriver, nil, nil)
 }
 
+// TransferLeadership asks the leader to hand Raft leadership to the most
+// up-to-date other voter, and returns the leader after it.
+func (c *Client) TransferLeadership(ctx context.Context) (upgradewire.LeaderTransferResponse, error) {
+	var out upgradewire.LeaderTransferResponse
+	err := c.do(ctx, http.MethodPost, upgradewire.ClusterLeaderTransferPath, upgradewire.LeaderTransferRequest{}, &out)
+	return out, err
+}
+
 // APIToken is an API token as the server lists it: never its secret.
 type APIToken struct {
 	ID   string `json:"id"`

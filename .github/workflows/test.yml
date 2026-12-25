@@ -1369,6 +1369,14 @@ jobs:
             --set cluster.orchestrator.controlOnly.enabled=true --set identity.enabled=true \
             --set 'cluster.orchestrator.controlOnly.linkEndpoints={link.cell-1.example:443}' \
             --show-only templates/cluster.yaml > "$RUNNER_TEMP/chart-cluster-controlonly.yaml"
+          # A trial control-only cell: one server, with caps.
+          helm template t charts/aerolvm --namespace aerolvm-system \
+            --set mode=cluster --set 'cluster.zones={z-a,z-b,z-c}' \
+            --set cluster.orchestrator.controlOnly.enabled=true --set identity.enabled=true \
+            --set cluster.servers.count=1 \
+            --set cluster.orchestrator.controlOnly.trial.maxSandboxes=50 \
+            --set cluster.orchestrator.controlOnly.trial.maxWorkers=2 \
+            --show-only templates/cluster.yaml > "$RUNNER_TEMP/chart-cluster-trial.yaml"
 
       # The CRDs, deep copies and RBAC are generated from the Go types and
       # markers; a stale copy fails here, not on a live cluster.
@@ -1393,6 +1401,7 @@ jobs:
           AEROLVM_CHART_CRD_UPGRADE: ${{ runner.temp }}/chart-crd-upgrade.yaml
           AEROLVM_CHART_CLUSTER_REMOTE: ${{ runner.temp }}/chart-cluster-remote.yaml
           AEROLVM_CHART_CLUSTER_CONTROLONLY: ${{ runner.temp }}/chart-cluster-controlonly.yaml
+          AEROLVM_CHART_CLUSTER_TRIAL: ${{ runner.temp }}/chart-cluster-trial.yaml
         run: |
           go vet ./...
           go test -race -count=1 -cover ./...
