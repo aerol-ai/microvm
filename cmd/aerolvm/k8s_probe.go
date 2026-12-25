@@ -458,6 +458,9 @@ func k8sPreflightProbes(ctx context.Context, env k8sEnv, o k8sPreflightOptions, 
 		return nil
 	}
 	raw, _ := json.Marshal(map[string]any{"apiVersion": "v1", "kind": "List", "items": items})
+	if o.probeNSAsked != nil {
+		o.probeNSAsked.Store(true)
+	}
 	if _, err := env.kubectlIn(ctx, raw, "create", "-f", "-"); err != nil {
 		// kubectl makes the List's items one by one, so the namespace may
 		// be there with its ConfigMap refused, or made just before a

@@ -775,50 +775,63 @@ func TestK8sPreflightCommandInterrupt(t *testing.T) {
 	}
 }
 
-// A second Ctrl-C stops preflight at once (k8sExit) and names the probe
-// namespace, which the delete may not have reached.
+// A second Ctrl-C stops preflight at once (k8sExit). Once the probe
+// namespace's create has started, it names the namespace, which the
+// delete may not have reached; before that, there is none to name.
 func TestK8sPreflightCommandInterruptedTwice(t *testing.T) {
 	pfShortWaits(t)
-	h := newHarness(t)
-	f := newProbeFake()
-	for k, v := range newPF().kube {
-		f.kube[k] = v
-	}
-	f.pods["operator"] = pfProbePod{phase: "Running"}
-	origEnv, origNS, exit := k8sEnvFor, k8sProbeNamespace, k8sExit
-	t.Cleanup(func() { k8sEnvFor, k8sProbeNamespace, k8sExit = origEnv, origNS, exit })
-	k8sProbeNamespace = func() string { return pfProbeNS }
-	exited := make(chan int, 1)
-	k8sExit = func(code int) { exited <- code }
-	sent := false
-	k8sEnvFor = func(*app, *commonFlags, string) k8sEnv {
-		env := f.env()
-		env.helm = func(context.Context, ...string) ([]byte, error) { return []byte(pfProbeRender), nil }
-		env.kubectl = func(ctx context.Context, args ...string) ([]byte, error) {
-			if args[0] == "get" && args[1] == "pods" && !sent {
-				sent = true
-				h.interrupt <- os.Interrupt
-				<-ctx.Done()
-				h.interrupt <- os.Interrupt
-				select {
-				case code := <-exited:
-					exited <- code
-				case <-time.After(10 * time.Second):
-				}
+	for _, tc := range []struct {
+		name string
+		at   func(args []string) bool // the kubectl call both Ctrl-Cs come in
+		want string
+	}{
+		{"while the probes run", func(args []string) bool { return args[0] == "get" && args[1] == "pods" },
+			"aerolvm: k8s preflight stopped at once (interrupt); namespace " + pfProbeNS + " may be left: aerolvm k8s preflight --cleanup deletes it"},
+		{"before the probe namespace", func([]string) bool { return true },
+			"aerolvm: k8s preflight stopped at once (interrupt)\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			f := newProbeFake()
+			for k, v := range newPF().kube {
+				f.kube[k] = v
 			}
-			return f.run(ctx, args...)
-		}
-		return env
-	}
-	h.run("k8s", "preflight", "--probe-timeout", "1h")
-	select {
-	case code := <-exited:
-		want := "aerolvm: k8s preflight stopped at once (interrupt); namespace " + pfProbeNS + " may be left: aerolvm k8s preflight --cleanup deletes it"
-		if code != signalExit(os.Interrupt) || !strings.Contains(h.stderr.String(), want) {
-			t.Fatalf("exit %d, stderr %q, want %q", code, h.stderr.String(), want)
-		}
-	default:
-		t.Fatalf("a second Ctrl-C did not stop preflight at once\n%s", h.stderr.String())
+			f.pods["operator"] = pfProbePod{phase: "Running"}
+			origEnv, origNS, exit := k8sEnvFor, k8sProbeNamespace, k8sExit
+			t.Cleanup(func() { k8sEnvFor, k8sProbeNamespace, k8sExit = origEnv, origNS, exit })
+			k8sProbeNamespace = func() string { return pfProbeNS }
+			exited := make(chan int, 1)
+			k8sExit = func(code int) { exited <- code }
+			sent := false
+			k8sEnvFor = func(*app, *commonFlags, string) k8sEnv {
+				env := f.env()
+				env.helm = func(context.Context, ...string) ([]byte, error) { return []byte(pfProbeRender), nil }
+				env.kubectl = func(ctx context.Context, args ...string) ([]byte, error) {
+					if tc.at(args) && !sent {
+						sent = true
+						h.interrupt <- os.Interrupt
+						<-ctx.Done()
+						h.interrupt <- os.Interrupt
+						select {
+						case code := <-exited:
+							exited <- code
+						case <-time.After(10 * time.Second):
+						}
+					}
+					return f.run(ctx, args...)
+				}
+				return env
+			}
+			h.run("k8s", "preflight", "--probe-timeout", "1h")
+			select {
+			case code := <-exited:
+				if code != signalExit(os.Interrupt) || !strings.Contains(h.stderr.String(), tc.want) {
+					t.Fatalf("exit %d, stderr %q, want %q", code, h.stderr.String(), tc.want)
+				}
+			default:
+				t.Fatalf("a second Ctrl-C did not stop preflight at once\n%s", h.stderr.String())
+			}
+		})
 	}
 }
 

@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -109,6 +110,9 @@ type k8sPreflightOptions struct {
 	noProbes     bool
 	probeNS      string
 	probeTimeout time.Duration
+	// probeNSAsked is set once the probe namespace's create starts, so
+	// the second Ctrl-C names it only when it may be there. Nil: not told.
+	probeNSAsked *atomic.Bool
 }
 
 // k8sRendered is what the rows read from the rendered chart.
@@ -1398,13 +1402,17 @@ func runK8sPreflight(ctx context.Context, a *app, args []string) int {
 	o.probeNS = k8sProbeNamespace()
 	// The first Ctrl-C stops the probes and still deletes their namespace
 	// (k8sPreflightProbes); a second ends the process at once, and names
-	// the namespace, which the delete may not have reached.
-	if !o.noProbes {
-		ctx = withSecondInterrupt(ctx, func(sig os.Signal) {
-			a.note("aerolvm: k8s preflight stopped at once (%v); namespace %s may be left: aerolvm k8s preflight --cleanup deletes it", sig, o.probeNS)
-			k8sExit(signalExit(sig))
-		})
-	}
+	// the namespace when its create has started, as the delete may not
+	// have reached it.
+	o.probeNSAsked = new(atomic.Bool)
+	ctx = withSecondInterrupt(ctx, func(sig os.Signal) {
+		left := ""
+		if o.probeNSAsked.Load() {
+			left = "; namespace " + o.probeNS + " may be left: aerolvm k8s preflight --cleanup deletes it"
+		}
+		a.note("aerolvm: k8s preflight stopped at once (%v)%s", sig, left)
+		k8sExit(signalExit(sig))
+	})
 	ctx, received, stop := a.notifySignals(ctx)
 	defer stop()
 	checks := k8sPreflight(ctx, env, o)
