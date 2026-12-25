@@ -998,8 +998,11 @@ cluster:
       # report (its load balancer addresses, DNS state and certificate
       # expiry) for this domain only. Empty: the cell takes no report.
       edgeDomain: ""
-      # Ranges (CIDRs or addresses) and DNS zones that no edge state
-      # report may name, such as Aerol's own. Used only with edgeDomain.
+      # Ranges (CIDRs or addresses), DNS zones and exact host names that no
+      # edge state report may name, such as Aerol's own. With a cloud zone
+      # in edgeHostZones, list here the host name of each Aerol load
+      # balancer in that zone: the zone is shared. Used only with
+      # edgeDomain.
       edgeDeny: []
       # DNS zones a host name in an edge state report must be under: load
       # balancer zones, where the cloud runs the DNS. Empty: the servers

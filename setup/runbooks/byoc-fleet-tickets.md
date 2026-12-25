@@ -44,7 +44,7 @@ these settings (`internal/config/edge_state.go`):
 | Setting | What it is |
 |---|---|
 | `SB_CLUSTER_EDGE_DOMAIN` | The domain Aerol recorded for this cell. Without it, the cell takes no report (`409`, `no_recorded_domain`). |
-| `SB_CLUSTER_EDGE_DENY` | Aerol's own address ranges and DNS zones, comma separated. No report may name one. |
+| `SB_CLUSTER_EDGE_DENY` | Aerol's own address ranges, DNS zones and load balancer host names, comma separated. No report may name one. A host name here matches that exact name. |
 | `SB_CLUSTER_EDGE_HOST_ZONES` | The DNS zones a host name in a report must be under, comma separated. Empty: the cell takes IP addresses only. There is no built-in list. |
 
 A host name in a report is taken only under a listed zone, because Aerol
@@ -56,6 +56,20 @@ region with a network load balancer (for example
 `elb.us-east-1.amazonaws.com`), and `elb.amazonaws.com` for application
 and classic load balancers. Without them, every report from an AWS
 customer gets `400` (`invalid_report`).
+
+A cloud zone is shared. Every load balancer in it has a name under it,
+and that includes Aerol's own, such as the control cell's link load
+balancer. So when you list a cloud zone:
+
+- Put the exact host name of each Aerol load balancer in that zone into
+  `SB_CLUSTER_EDGE_DENY`. The deny check runs first, so an exact name
+  there wins over the zone.
+- When Aerol replaces one of those load balancers, its name changes.
+  Update the list then.
+- Never list a parent zone such as `amazonaws.com` or
+  `compute-1.amazonaws.com`. An EC2 public DNS name, for example
+  `ec2-44-200-1-1.compute-1.amazonaws.com`, points at whatever address
+  it spells, Aerol's included.
 
 Like the ticket settings, these are for the cell's servers only: a node
 without `SB_CLUSTER_LINK_LISTEN` refuses to start with any of them set.
