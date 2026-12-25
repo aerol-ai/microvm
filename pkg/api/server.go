@@ -94,6 +94,12 @@ type Server struct {
 	// remoteCell is a server of a remote cell (SB_CLUSTER_LINK_LISTEN):
 	// some admin routes there are Aerol's (fleet_ticket.go aerolOnly).
 	remoteCell bool
+	// actionLogSink, when set, takes the action-log events this edge
+	// writes instead of the cell (tests).
+	actionLogSink actionLogAppender
+	// actionLogRefused is this server's budget for refused events
+	// (action_log.go); nil writes every one.
+	actionLogRefused *refusedBudget
 	// ticketToLeader sends a follower's ticket call to the leader
 	// (fleet_ticket.go); set only where tickets are on.
 	ticketToLeader func(http.ResponseWriter, *http.Request)
@@ -265,6 +271,13 @@ func NewServer(logger *slog.Logger, service *service.Service, dockerClient *dock
 	}
 	if cfg.FleetTicketsOn() && options.ticketActions != nil {
 		s.audit = s.withTicketActionLog(s.audit, options.ticketActions)
+	}
+	if s.remoteCell {
+		// Outermost, so it sees every call the others serve: the action
+		// log the customer reads (Phase 4g).
+		s.actionLogSink = options.actionLogSink
+		s.actionLogRefused = newRefusedBudget()
+		s.audit = s.withActionLog(s.audit)
 	}
 	// /mcp is a sandbox surface: a node that serves no sandbox route
 	// does not build it (sandbox_routes_off.go).

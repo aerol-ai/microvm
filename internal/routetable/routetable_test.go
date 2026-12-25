@@ -45,8 +45,8 @@ func TestLookup(t *testing.T) {
 				t.Errorf("%s %q: allows caller %d", tc.listener, tc.pattern, c)
 			}
 		}
-		if row.SandboxData != tc.data || row.ActionLog != tc.log {
-			t.Errorf("%s %q: data %v log %v, want %v %v", tc.listener, tc.pattern, row.SandboxData, row.ActionLog, tc.data, tc.log)
+		if row.SandboxData != tc.data || row.ActionLog.Logs() != tc.log {
+			t.Errorf("%s %q: data %v log %v, want %v %v", tc.listener, tc.pattern, row.SandboxData, row.ActionLog.Logs(), tc.data, tc.log)
 		}
 	}
 }
@@ -76,7 +76,7 @@ func TestPatternsAndListeners(t *testing.T) {
 
 func TestCommandRows(t *testing.T) {
 	row := command("rollout steps")
-	if !row.Allows(Orchestrator) || !row.Allows(Peer) || row.Allows(Customer) || row.Why != "rollout steps" || row.SandboxData || row.ActionLog {
+	if !row.Allows(Orchestrator) || !row.Allows(Peer) || row.Allows(Customer) || row.Why != "rollout steps" || row.SandboxData || row.ActionLog.Logs() {
 		t.Fatalf("command() = %+v", row)
 	}
 	// The upgrade writes run what the leader names until signed checksums
@@ -126,14 +126,47 @@ func TestTicketRows(t *testing.T) {
 	} {
 		row, ok := Lookup(API, tc.pattern)
 		if !ok || row.Ticket != tc.ticket || row.AerolOnRemoteCell != tc.aerol || row.AerolOnServerNode != tc.serverNode || row.BodyInPath != tc.bodyInPath ||
-			row.Allows(FleetTicket) != (tc.ticket != "") || !row.Allows(Customer) || !row.ActionLog {
+			row.Allows(FleetTicket) != (tc.ticket != "") || !row.Allows(Customer) || !row.ActionLog.Logs() {
 			t.Errorf("%s = %+v, %v; want ticket %q, Aerol's %v, Aerol's for a server %v, body in path %v", tc.pattern, row, ok, tc.ticket, tc.aerol, tc.serverNode, tc.bodyInPath)
 		}
 	}
-	if r := bodyInPath(aerol("x")); r != (Row{Callers: Customer | FleetTicket, ActionLog: true, Ticket: "x", AerolOnRemoteCell: true, BodyInPath: true}) {
+	if r := bodyInPath(aerol("x")); r != (Row{Callers: Customer | FleetTicket, ActionLog: InApply, Ticket: "x", AerolOnRemoteCell: true, BodyInPath: true}) {
 		t.Fatalf("bodyInPath(aerol) = %+v", r)
 	}
-	if r := aerolServerNode("x"); r != (Row{Callers: Customer | FleetTicket, ActionLog: true, Ticket: "x", AerolOnServerNode: true}) {
+	if r := aerolServerNode("x"); r != (Row{Callers: Customer | FleetTicket, ActionLog: InApply, Ticket: "x", AerolOnServerNode: true}) {
 		t.Fatalf("aerolServerNode = %+v", r)
+	}
+}
+
+// TestActionLogModes: a route with one raft write logs in its apply, a
+// route with none or many logs its intent and outcome, and a read logs
+// nothing.
+func TestActionLogModes(t *testing.T) {
+	for _, tc := range []struct {
+		listener Listener
+		pattern  string
+		want     ActionLogMode
+	}{
+		{API, "POST /v1/cluster/nodes/{id}/drain", InApply},
+		{API, "POST /v1/cluster/brake/release", InApply},
+		{API, "POST /v1/tokens", InApply},
+		{API, "DELETE /v1/cluster/orphans/{id}", InApply},
+		{Join, "POST /v1/join", InApply},
+		{API, "POST /v1/cluster/nodes/{id}/evacuate", IntentOutcome},
+		{API, "DELETE /v1/cluster/nodes/{id}", IntentOutcome},
+		{API, "PUT /v1/cluster/upgrade/files/{sha256}", IntentOutcome},
+		{API, "POST /v1/cluster/leader/transfer", IntentOutcome},
+		{API, "POST /v1/templates", IntentOutcome},
+		{API, "GET /v1/cluster/brake", NoActionLog},
+	} {
+		row, ok := Lookup(tc.listener, tc.pattern)
+		if !ok || row.ActionLog != tc.want || row.ActionLog.Logs() != (tc.want != NoActionLog) {
+			t.Errorf("%s %q: mode %d (found %v), want %d", tc.listener, tc.pattern, row.ActionLog, ok, tc.want)
+		}
+	}
+	// steps keeps everything else a row says.
+	r := steps(enrolled(fleet("node.evacuate")))
+	if r.ActionLog != IntentOutcome || r.Ticket != "node.evacuate" || !r.Allows(Enrollment) || !r.Allows(FleetTicket) {
+		t.Fatalf("steps changed more than the mode: %+v", r)
 	}
 }

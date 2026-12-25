@@ -130,6 +130,10 @@ const (
 	ActionLogExportingCleared = "action_log.exporting.clear"
 	// ActionLogBrakeRelease is the brake's manual release (brake.go).
 	ActionLogBrakeRelease = "cluster.brake.release"
+	// ActionLogRefusedDropped is a server's marker for the refused calls it
+	// did not write, over its budget (pkg/api): Status is how many, Nodes
+	// the server. It goes before the next event that server writes.
+	ActionLogRefusedDropped = "action_log.refused.dropped"
 
 	// ActionLogActorGateway is the one actor kind that may clear Exporting:
 	// the customer's own gateway, sending the clear as a gateway op from
@@ -139,7 +143,9 @@ const (
 	// can mint a scoped token, and no sign-in through the cell is needed.
 	ActionLogActorGateway = "gateway"
 
-	actionLogSystemActor = "system"
+	// ActionLogActorSystem is the actor of the events no caller makes: the
+	// outbox's own, and a server's refused-events marker.
+	ActionLogActorSystem = "system"
 )
 
 var (
@@ -503,7 +509,7 @@ func (r createControlApplyResult) actionLogReason() string {
 func (f *placementFSM) appendActionLogLocked(ev ActionLogEvent, index uint64) {
 	if f.actionLog.Last == 0 {
 		f.pushActionLogLocked(ActionLogEvent{At: ev.At, Phase: ActionLogPhaseSystem, Action: ActionLogStarted,
-			Actor: actionLogSystemActor}, index)
+			Actor: ActionLogActorSystem}, index)
 	}
 	f.pushActionLogLocked(ev, index)
 	f.publishActionLogLocked()
@@ -544,7 +550,7 @@ func (f *placementFSM) dropOldestActionLogLocked() bool {
 	}
 	if first.Phase != ActionLogPhaseGap {
 		marker := ActionLogEvent{Seq: first.Seq, GapTo: first.Seq, RaftIndex: first.RaftIndex, At: first.At,
-			Phase: ActionLogPhaseGap, Action: ActionLogGap, Actor: actionLogSystemActor, V: actionLogEncodingV1, Hash: first.Hash}
+			Phase: ActionLogPhaseGap, Action: ActionLogGap, Actor: ActionLogActorSystem, V: actionLogEncodingV1, Hash: first.Hash}
 		f.actionLogBytes += actionLogSize(marker) - actionLogSize(first)
 		o.Events[0] = marker
 		o.GapEvents++
@@ -706,6 +712,12 @@ func (c *Cluster) actionLogStamp(ev ActionLogEvent, now time.Time) *ActionLogEve
 // stamps the time. ErrActionLogOff, or ErrClusterVersion before every
 // server applies the op, means no event was written, as none should be.
 func (c *Cluster) AppendActionLog(ctx context.Context, ev ActionLogEvent) error {
+	// Checked here too, not only on the leader: a leader on a build from
+	// before the action log would take the op from this server, and the
+	// servers' logs would differ (outgoingActionLogStamp).
+	if err := c.actionLogOn(); err != nil {
+		return err
+	}
 	return c.applyCommand(ctx, command{Op: opActionLog, ActionLog: &actionLogOp{Kind: actionLogKindAppend, Event: &ev}})
 }
 

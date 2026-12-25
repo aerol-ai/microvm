@@ -482,6 +482,9 @@ func (c *Cluster) forwardToLeaderJSON(ctx context.Context, what, path string, in
 	if c.patToken != "" {
 		setPeerPAT(httpReq, c.patToken)
 	}
+	// The admin call this write is part of: the leader stamps the write with
+	// it, under this call's id (HeaderActionLogCall).
+	setActionLogCallHeader(ctx, httpReq.Header)
 	resp, err := DoPeer(c.ClientForPeer(leader), httpReq)
 	if err != nil {
 		return fmt.Errorf("cluster: %s: %w", what, err)

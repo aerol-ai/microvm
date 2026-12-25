@@ -153,6 +153,9 @@ type fleetTicketRefusal struct {
 	status int
 	reason string
 	caller *controlplane.Access
+	// ticket is the refused ticket once its signature verified (Aerol's
+	// call, for the action log), whether or not the refusal names a caller.
+	ticket *controlplane.Access
 	// retryAfter, when set, is the refusal's own Retry-After in seconds.
 	retryAfter int
 }
@@ -236,6 +239,7 @@ func mapTicketRefusal(linkKind string, e *fleetTicketRefusal) *authFailure {
 	if e.caller != nil {
 		f.caller, f.hasCaller = *e.caller, true
 	}
+	f.ticket = e.ticket
 	return f
 }
 
@@ -290,50 +294,64 @@ func (f fleetTicketAuthenticator) Authenticate(r *http.Request, bearer string) (
 		// Malformed, or signed as another kind: not a ticket.
 		return controlplane.Access{}, true, refuseTicket(http.StatusUnauthorized, "malformed", nil)
 	}
-	now := f.now()
-	switch err := t.CheckTime(now); {
-	case errors.Is(err, fleetticket.ErrExpired):
-		return controlplane.Access{}, true, refuseTicket(http.StatusUnauthorized, "expired", nil)
-	case errors.Is(err, fleetticket.ErrNotYetValid):
-		return controlplane.Access{}, true, refuseTicket(http.StatusUnauthorized, "not_yet_valid", nil)
-	case err != nil:
-		return controlplane.Access{}, true, refuseTicket(http.StatusUnauthorized, "too_long", nil)
-	}
-	if t.Cell != f.cell {
-		return controlplane.Access{}, true, refuseTicket(http.StatusUnauthorized, "wrong_cell", nil)
-	}
+	// Signed by a region key this cell holds: whatever refuses it from
+	// here refuses a call Aerol made, which the action log writes
+	// (logRefusedTicket). A refusal before this one may be anyone's bytes.
 	access := controlplane.FleetTicketAccess(controlplane.FleetTicketCall{
 		ID: t.IDString(), Action: t.Action, Actor: t.Actor, Reason: t.Reason, KeyID: keyID,
 	}, t.ExpiresAt)
+	taken, err := f.take(r, t, keyID, access)
+	var refusal *fleetTicketRefusal
+	if errors.As(err, &refusal) {
+		refusal.ticket = &access
+	}
+	return taken, true, err
+}
+
+// take checks a ticket whose signature verified against the call it came
+// with, and takes it: Authenticate's second half.
+func (f fleetTicketAuthenticator) take(r *http.Request, t fleetticket.Ticket, keyID string, access controlplane.Access) (controlplane.Access, error) {
+	now := f.now()
+	switch err := t.CheckTime(now); {
+	case errors.Is(err, fleetticket.ErrExpired):
+		return controlplane.Access{}, refuseTicket(http.StatusUnauthorized, "expired", nil)
+	case errors.Is(err, fleetticket.ErrNotYetValid):
+		return controlplane.Access{}, refuseTicket(http.StatusUnauthorized, "not_yet_valid", nil)
+	case err != nil:
+		return controlplane.Access{}, refuseTicket(http.StatusUnauthorized, "too_long", nil)
+	}
+	if t.Cell != f.cell {
+		return controlplane.Access{}, refuseTicket(http.StatusUnauthorized, "wrong_cell", nil)
+	}
 	row, ok := routetable.Lookup(routetable.API, r.Pattern)
 	if !ok || !row.Allows(routetable.FleetTicket) {
-		return controlplane.Access{}, true, refuseTicket(http.StatusForbidden, "wrong_route", &access)
+		return controlplane.Access{}, refuseTicket(http.StatusForbidden, "wrong_route", &access)
 	}
 	if row.Ticket != t.Action {
-		return controlplane.Access{}, true, refuseTicket(http.StatusForbidden, "wrong_action", &access)
+		return controlplane.Access{}, refuseTicket(http.StatusForbidden, "wrong_action", &access)
 	}
 	if t.Method != r.Method || t.Path != fleetticket.RequestPath(r.URL) {
-		return controlplane.Access{}, true, refuseTicket(http.StatusForbidden, "wrong_request", &access)
+		return controlplane.Access{}, refuseTicket(http.StatusForbidden, "wrong_request", &access)
 	}
 	if err := checkTicketBody(r, row, t.BodySHA256); err != nil {
 		var refusal *fleetTicketRefusal
 		if errors.As(err, &refusal) {
 			refusal.caller = &access
 		}
-		return controlplane.Access{}, true, err
+		return controlplane.Access{}, err
 	}
 	// Only the leader takes a ticket, so two copies on two servers meet in
 	// one record. Read once here, so the decision to forward and the
 	// decision to take cannot disagree.
 	switch self, known := f.leader(); {
 	case !known:
-		return controlplane.Access{}, true, refuseTicket(http.StatusServiceUnavailable, "no_leader", &access)
+		return controlplane.Access{}, refuseTicket(http.StatusServiceUnavailable, "no_leader", &access)
 	case !self && isForwarded(r):
 		// The leader changed while a server forwarded the call: one hop
 		// only, so no call can circle between servers.
-		return controlplane.Access{}, true, refuseTicket(http.StatusServiceUnavailable, "not_leader", &access)
+		return controlplane.Access{}, refuseTicket(http.StatusServiceUnavailable, "not_leader", &access)
 	case !self:
-		return access, true, errTicketToLeader
+		return access, errTicketToLeader
 	}
 	// The term fence. The replay record is this leader's memory, so it
 	// knows nothing of what an old leader, or itself before a restart,
@@ -346,9 +364,9 @@ func (f fleetTicketAuthenticator) Authenticate(r *http.Request, bearer string) (
 	// second: a ticket's time is whole seconds, so a ticket signed after a
 	// shorter wait would still be under the fence.
 	if start, ok := f.termStart(); !ok {
-		return controlplane.Access{}, true, refuseTicketAfter("new_leader", &access, termStartUnknownRetry)
+		return controlplane.Access{}, refuseTicketAfter("new_leader", &access, termStartUnknownRetry)
 	} else if fence := start.Add(fleetticket.MaxSkew + termFenceSlack); t.IssuedAt.Before(fence) {
-		return controlplane.Access{}, true, refuseTicketAfter("new_leader", &access, wholeSecondUp(fence).Sub(now))
+		return controlplane.Access{}, refuseTicketAfter("new_leader", &access, wholeSecondUp(fence).Sub(now))
 	}
 	// A ticket on a server-node row acts on a server only: the customer's
 	// admin keeps those routes for their gateways and workers. Asked at
@@ -356,26 +374,26 @@ func (f fleetTicketAuthenticator) Authenticate(r *http.Request, bearer string) (
 	if row.AerolOnServerNode {
 		switch server, err := f.serverNode(r.Context(), r.PathValue("id")); {
 		case errors.Is(err, cluster.ErrNotLeader):
-			return controlplane.Access{}, true, refuseTicket(http.StatusServiceUnavailable, "not_leader", &access)
+			return controlplane.Access{}, refuseTicket(http.StatusServiceUnavailable, "not_leader", &access)
 		case err != nil:
-			return controlplane.Access{}, true, refuseTicket(http.StatusServiceUnavailable, "role_unavailable", &access)
+			return controlplane.Access{}, refuseTicket(http.StatusServiceUnavailable, "role_unavailable", &access)
 		case !server:
-			return controlplane.Access{}, true, refuseTicket(http.StatusForbidden, "not_server", &access)
+			return controlplane.Access{}, refuseTicket(http.StatusForbidden, "not_server", &access)
 		}
 	}
 	// Last, so a ticket refused above is not spent: the fleet manager may
 	// fix the call and send the same ticket again.
 	switch f.seen.take(t.ID, t.ExpiresAt, now) {
 	case replaySeen:
-		return controlplane.Access{}, true, refuseTicket(http.StatusUnauthorized, "replay", nil)
+		return controlplane.Access{}, refuseTicket(http.StatusUnauthorized, "replay", nil)
 	case replayFull:
-		return controlplane.Access{}, true, refuseTicket(http.StatusServiceUnavailable, "replay_cache_full", &access)
+		return controlplane.Access{}, refuseTicket(http.StatusServiceUnavailable, "replay_cache_full", &access)
 	}
 	if f.logger != nil {
 		f.logger.Info("fleet ticket taken", "ticket_id", t.IDString(), "action", t.Action, "actor", access.Principal.Name,
 			"method", r.Method, "route", r.Pattern, "key_id", keyID, "expires_at", t.ExpiresAt, "via", forwardedBy(r))
 	}
-	return access, true, nil
+	return access, nil
 }
 
 // forwardedBy names the server that forwarded r, or "" for a direct call.

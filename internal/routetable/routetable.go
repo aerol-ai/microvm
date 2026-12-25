@@ -8,7 +8,7 @@
 //
 //	check                  plan             built  column
 //	the data-route wall    Phase 4 d        yes    Callers: Orchestrator
-//	the action-log check   Phase 4 g        no     ActionLog
+//	the action-log check   Phase 4 g        yes    ActionLog
 //	the fleet-ticket check Phase 5 item 6   yes    Callers: FleetTicket,
 //	                                               Ticket, AerolOnRemoteCell,
 //	                                               AerolOnServerNode
@@ -110,12 +110,35 @@ const (
 	Enrollment
 )
 
+// ActionLogMode is how a route's call writes to the action log on a
+// remote cell (Phase 4 g). Every call on a logged row writes its outcome
+// (the status it answered) after the handler; the mode says what else.
+type ActionLogMode uint8
+
+const (
+	// NoActionLog: a read, a sandbox call or a peer route; nothing is
+	// written.
+	NoActionLog ActionLogMode = iota
+	// InApply: the route makes one raft write, and that write carries the
+	// call, so the apply that makes the change writes the event in the
+	// same entry. A leader change cannot lose it.
+	InApply
+	// IntentOutcome: the route makes no raft write (a file, a goroutine, a
+	// raft RPC) or many (evacuate's moves), so the edge writes the call's
+	// intent before the handler. An intent with no outcome reads as
+	// "outcome unknown".
+	IntentOutcome
+)
+
+// Logs reports whether a call on the row writes anything.
+func (m ActionLogMode) Logs() bool { return m != NoActionLog }
+
 // Row is one route's entry.
 type Row struct {
 	Callers Caller
-	// ActionLog: on a remote-mode cell the call writes one event to the
-	// log the customer reads (Phase 4 g). Every admin write does.
-	ActionLog bool
+	// ActionLog: on a remote-mode cell the call writes to the log the
+	// customer reads (Phase 4 g), in this mode. Every admin write does.
+	ActionLog ActionLogMode
 	// SandboxData: the call carries a sandbox's own data, or a way in to
 	// it: exec, file, session and code-interpreter bytes, env values and
 	// sealed secrets, the create body (env in plain text), snapshot and
@@ -183,17 +206,17 @@ var (
 	publicData = Row{Callers: Anyone, SandboxData: true}
 	call       = Row{Callers: Customer}
 	data       = Row{Callers: Customer, SandboxData: true}
-	admin      = Row{Callers: Customer, ActionLog: true}
-	adminData  = Row{Callers: Customer, ActionLog: true, SandboxData: true}
+	admin      = Row{Callers: Customer, ActionLog: InApply}
+	adminData  = Row{Callers: Customer, ActionLog: InApply, SandboxData: true}
 	peer       = Row{Callers: Peer}
 	peerData   = Row{Callers: Peer, SandboxData: true}
-	joinLog    = Row{Callers: Anyone, ActionLog: true}
+	joinLog    = Row{Callers: Anyone, ActionLog: InApply}
 )
 
 // fleet is an admin write the customer's admin and a fleet ticket for
 // action may both make.
 func fleet(action string) Row {
-	return Row{Callers: Customer | FleetTicket, ActionLog: true, Ticket: action}
+	return Row{Callers: Customer | FleetTicket, ActionLog: InApply, Ticket: action}
 }
 
 // aerol is fleet, but on a remote cell the route is Aerol's
@@ -210,6 +233,13 @@ func aerol(action string) Row {
 func aerolServerNode(action string) Row {
 	r := fleet(action)
 	r.AerolOnServerNode = true
+	return r
+}
+
+// steps marks r as a route that logs its intent and its outcome
+// (IntentOutcome): it makes no raft write, or many.
+func steps(r Row) Row {
+	r.ActionLog = IntentOutcome
 	return r
 }
 
@@ -435,11 +465,11 @@ var apiRows = map[string]Row{
 	// (Phase 5 item 6), one action per route. Node care (drain, cordon,
 	// evacuate, fetching a new version ahead) stays the customer's
 	// admin's too. Uncordon undoes a cordon, so it goes with it.
-	"POST /v1/cluster/nodes/{id}/upgrade-prepare": enrolled(fleet("node.upgrade-prepare")),
+	"POST /v1/cluster/nodes/{id}/upgrade-prepare": steps(enrolled(fleet("node.upgrade-prepare"))),
 	"POST /v1/cluster/nodes/{id}/drain":           fleet("node.drain"),
 	"POST /v1/cluster/nodes/{id}/cordon":          enrolled(fleet("node.cordon")),
 	"POST /v1/cluster/nodes/{id}/uncordon":        fleet("node.uncordon"),
-	"POST /v1/cluster/nodes/{id}/evacuate":        enrolled(fleet("node.evacuate")),
+	"POST /v1/cluster/nodes/{id}/evacuate":        steps(enrolled(fleet("node.evacuate"))),
 	// Rollouts and the leader change the servers, which on a remote cell
 	// Aerol runs: there they are Aerol's, with the cell's PAT kept for
 	// break-glass (AerolOnRemoteCell). Anywhere else the customer's admin
@@ -450,8 +480,8 @@ var apiRows = map[string]Row{
 	"POST /v1/cluster/upgrade/resume":        aerol("rollout.resume"),
 	"POST /v1/cluster/upgrade/finalize":      aerol("rollout.finalize"),
 	"POST /v1/cluster/upgrade/rollback":      aerol("rollout.rollback"),
-	"PUT /v1/cluster/upgrade/files/{sha256}": bodyInPath(aerol("rollout.upload-file")),
-	"POST /v1/cluster/leader/transfer":       aerol("cluster.leader-transfer"),
+	"PUT /v1/cluster/upgrade/files/{sha256}": steps(bodyInPath(aerol("rollout.upload-file"))),
+	"POST /v1/cluster/leader/transfer":       steps(aerol("cluster.leader-transfer")),
 	// A server join token makes a machine one of the cell's servers. On a
 	// remote cell Aerol runs the servers, so a ticket may make one
 	// (ServerJoinTokenAction); the join-token handler gives a ticket a
@@ -468,9 +498,9 @@ var apiRows = map[string]Row{
 	// a ticket acts on a server only. Anywhere else the customer's admin
 	// keeps them for every node. The customer's own kill switch is the
 	// link itself (outbound 443), which they always hold.
-	"DELETE /v1/cluster/nodes/{id}":    enrolled(aerolServerNode("server.delete")),
-	"POST /v1/cluster/nodes/{id}/gone": enrolled(aerolServerNode("server.gone")),
-	"DELETE /v1/cluster/members/{id}":  aerolServerNode("server.remove"),
+	"DELETE /v1/cluster/nodes/{id}":    steps(enrolled(aerolServerNode("server.delete"))),
+	"POST /v1/cluster/nodes/{id}/gone": steps(enrolled(aerolServerNode("server.gone"))),
+	"DELETE /v1/cluster/members/{id}":  steps(aerolServerNode("server.remove")),
 	// The brake release (D23): the customer's admin, or the fleet manager
 	// with a ticket for cluster.brake-release. It frees only the nodes held
 	// at that moment, by ID, and is audited with its caller.
@@ -487,7 +517,7 @@ var apiRows = map[string]Row{
 	"DELETE /v1/cluster/orphans/{id}":                 admin, // placement delete
 	"POST /v1/cluster/orphans/{id}/reclaim-local":     admin,
 	"DELETE /v1/cluster/join-tokens/{id}":             admin,
-	"POST /v1/cluster/adopt":                          admin, // node admissions
+	"POST /v1/cluster/adopt":                          steps(admin), // node admissions
 	"POST /v1/cluster/nodes/{id}/storage-retired":     admin,
 	"DELETE /v1/cluster/nodes/{id}/storage-retired":   admin,
 	"POST /v1/cluster/upgrade/signing/start":          admin,
@@ -495,20 +525,20 @@ var apiRows = map[string]Row{
 	"POST /v1/cluster/sub-ca-renewal":                 admin,           // the cell's own operator opens a renewal of its orchestrator sub-CA
 	"POST /v1/cluster/sub-ca-renewal/certificate":     enrolled(admin), // the customer's operator hands in what its root signed (ER20)
 	"POST /v1/cluster/sub-ca-renewal/installed":       admin,
-	"POST /v1/cluster/upgrade/operator":               enrolled(admin), // the customer's operator's own release (operator skew, ER20): no ticket sets it
-	"POST /v1/cluster/tokens/uncarry":                 admin,           // token admin: it lets revoked tokens work again, so no ticket may
-	"POST /v1/cluster/wasm-migrate":                   adminData,       // the checkpoint passes through the server
-	"POST /v1/node/upgrade":                           admin,
-	"POST /v1/node/upgrade-prepare":                   admin,
-	"PUT /v1/node/upgrade/files/{sha256}":             admin,
+	"POST /v1/cluster/upgrade/operator":               enrolled(admin),  // the customer's operator's own release (operator skew, ER20): no ticket sets it
+	"POST /v1/cluster/tokens/uncarry":                 admin,            // token admin: it lets revoked tokens work again, so no ticket may
+	"POST /v1/cluster/wasm-migrate":                   steps(adminData), // the checkpoint passes through the server
+	"POST /v1/node/upgrade":                           steps(admin),
+	"POST /v1/node/upgrade-prepare":                   steps(admin),
+	"PUT /v1/node/upgrade/files/{sha256}":             steps(admin),
 	"PUT /v1/teams/{team}/quota":                      admin,
 	"DELETE /v1/teams/{team}/quota":                   admin,
-	"POST /v1/templates":                              admin,
-	"POST /v1/templates/{id}/rebuild":                 admin,
-	"DELETE /v1/templates/{id}":                       admin,
+	"POST /v1/templates":                              steps(admin),
+	"POST /v1/templates/{id}/rebuild":                 steps(admin),
+	"DELETE /v1/templates/{id}":                       steps(admin),
 	"PUT /v1/warm-pools/{image...}":                   admin,
 	"DELETE /v1/warm-pools/{image...}":                admin,
-	"POST /v1/admin/reconcile":                        admin,
+	"POST /v1/admin/reconcile":                        steps(admin),
 
 	// The approval key's rotation ends every API token a remote cell's
 	// gateways made: the gateway's own operator only, never a ticket

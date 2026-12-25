@@ -1790,6 +1790,7 @@ func (c *Cluster) applyCommand(ctx context.Context, cmd command) error {
 		return err
 	}
 	cmd = markQuotaAdmit(ctx, cmd)
+	cmd = c.outgoingActionLogStamp(ctx, cmd)
 	payload, err := encodeCommand(cmd)
 	if err != nil {
 		return fmt.Errorf("cluster: encode command: %w", err)
@@ -2025,6 +2026,7 @@ func (c *Cluster) applyEncodedLocalResult(ctx context.Context, payload []byte) (
 // wait for its commit. settle, when not nil, gets the outcome once raft
 // answers, even if the wait gave up first (awaitApply).
 func (c *Cluster) applyEncodedLocalOutcome(ctx context.Context, payload []byte, enqueued func(), settle func(admissionOutcome)) (result any, outcome admissionOutcome, err error) {
+	payload = c.stampActionLogCall(ctx, payload)
 	done := beginRaftApply()
 	defer func() { done(err) }()
 	timeout := c.commitTimeout
