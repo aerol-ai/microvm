@@ -12,7 +12,7 @@ import (
 )
 
 // TestCellGenerationAlertRules lints the cell generation group (BYOC Phase
-// 3 item 7): the six alerts exist with their severities, every rule is
+// 3 item 7): the eight alerts exist with their severities, every rule is
 // complete, every metric it reads is registered in the Go tree, it uses
 // only the positional key label an expvar map exports and groups by
 // instance (the marker and the hold are per node), the page-at-once rules
@@ -57,6 +57,10 @@ func TestCellGenerationAlertRules(t *testing.T) {
 		// at 0 at start, so increase() sees their first rise.
 		"SandboxdCellGenerationResetStuck":           {"warning", false},
 		"SandboxdCellGenerationTokenCarryIncomplete": {"critical", false},
+		// C3: holds and frozen rows after a restore that wait for the
+		// admin, at an hour and again at a week (plan 11.5).
+		"SandboxdRestoreHoldsWaiting":     {"warning", false},
+		"SandboxdRestoreHoldsWaitingWeek": {"critical", false},
 	}
 	seen := map[string]bool{}
 	for _, g := range rules.Groups {

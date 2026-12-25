@@ -344,6 +344,37 @@ func TestUnplacedRows(t *testing.T) {
 	if v := restoredFrozenRowsGauge.Get(frozenReasonFrozen).(*expvar.Int).Value(); v != 2 {
 		t.Fatalf("gauge frozen = %d", v)
 	}
+	// The age starts at the first count and keeps going while rows stay.
+	c.restoredFrozenSeen.since = time.Now().Add(-2 * time.Hour)
+	c.publishRestoredFrozenRows()
+	if v := restoredFrozenOldest.Value(); v < 7199 || v > 7300 {
+		t.Fatalf("age = %d, want about 2h", v)
+	}
+}
+
+// TestRestoredFrozenAge: the age starts at the first count, starts again
+// under a new id, and is 0 with no frozen rows.
+func TestRestoredFrozenAge(t *testing.T) {
+	var s restoredFrozenSeen
+	t0 := time.Unix(1_000_000, 0)
+	if got := s.age("gen-b", true, t0); got != 0 {
+		t.Fatalf("first count = %v", got)
+	}
+	if got := s.age("gen-b", true, t0.Add(time.Hour)); got != time.Hour {
+		t.Fatalf("an hour on = %v", got)
+	}
+	if got := s.age("gen-c", true, t0.Add(2*time.Hour)); got != 0 {
+		t.Fatalf("a new id = %v", got)
+	}
+	if got := s.age("gen-c", false, t0.Add(3*time.Hour)); got != 0 {
+		t.Fatalf("none left = %v", got)
+	}
+	if got := s.age("gen-c", true, t0.Add(4*time.Hour)); got != 0 {
+		t.Fatalf("frozen again = %v", got)
+	}
+	// With no cell, nothing to publish and no panic.
+	var c *Cluster
+	c.publishRestoredFrozenRows()
 }
 
 // TestUnplacedRowsWithoutARestore: under a first id nothing is frozen, and

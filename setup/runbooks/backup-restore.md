@@ -260,6 +260,15 @@ restore can miss changes, and a client that saves that value to disk keeps
 it across a restart (issue #2081;
 [cell-generation.md](cell-generation.md) says why and what to clear).
 
+After such a restore, failover is paused for sandboxes from before the
+restore until their workers confirm them, which takes minutes. Sandboxes
+the backup does not match wait for you: list them with
+`aerolvm unplaced list`, and follow
+[Restore holds waiting](cell-generation.md#restore-holds-waiting-sandboxdrestoreholdswaiting)
+to clear them. You may pause new creates while you do
+(`aerolvm create-control pause --reason "<why>"`). Config changed after the
+backup (ports, domains, env) is lost: re-apply it.
+
 ## If This Restore Is Also a Lost-Quorum Recovery
 
 Do not start every survivor. Follow

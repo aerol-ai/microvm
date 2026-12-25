@@ -585,6 +585,32 @@ fleet ticket. The operator token is refused. Exit 1 when the brake holds
 nothing to release.
 `
 
+const unplacedHelp = `List the sandboxes a restore left for you to decide.
+
+Usage: aerolvm unplaced [list] [--node <name>] [--reason <reason>] [--json]
+
+After the cluster's servers are restored from a backup, the backup may
+not know about sandboxes made, moved or deleted after it was taken. The
+cell does not guess: it leaves those sandboxes where they are, and nothing
+starts, moves or deletes them until you or their node decides. This lists
+them, one line each, with the node that has the sandbox and why it waits:
+
+  pending              the node has not checked it against the cell yet
+  unplaced             the node runs it, and the cell has no record of it
+  placed_elsewhere     the node runs it, and the cell places it on another node
+  other_incarnation    the node runs a different copy than the cell names
+  unknown_incarnation  the cell places it on the node, with no copy to compare
+  owner_gone           the cell names a node that is dead, removed or denied
+  not_held             the cell names a live node that does not run it
+
+FROM is who reported it: "node" (the node has the sandbox) or "cell" (only
+the cell's record has it). --node and --reason narrow the list. Past 1,000
+on one node, the node lists the first 1,000 and the count of the rest.
+
+Read only. Needs an admin. Prints nothing to decide on a cell that was not
+restored.
+`
+
 const createControlHelp = `Show, pause or resume new creates on the whole cluster.
 
 Usage: aerolvm create-control [show]

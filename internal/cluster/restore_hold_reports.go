@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -457,9 +458,16 @@ func (f *placementFSM) unplacedView() unplacedView {
 // same rows the list shows from the cell, whether or not their owner
 // lists them.
 func (c *Cluster) restoredFrozenCounts() map[string]int {
+	out, _ := c.restoredFrozenCountsUnder()
+	return out
+}
+
+// restoredFrozenCountsUnder is restoredFrozenCounts and the cell id they
+// are frozen under.
+func (c *Cluster) restoredFrozenCountsUnder() (map[string]int, string) {
 	out := map[string]int{frozenReasonOwnerGone: 0, frozenReasonFrozen: 0}
 	if c == nil || c.fsm == nil {
-		return out
+		return out, ""
 	}
 	view := c.fsm.unplacedView()
 	for _, p := range view.frozen {
@@ -469,7 +477,7 @@ func (c *Cluster) restoredFrozenCounts() map[string]int {
 			out[frozenReasonFrozen]++
 		}
 	}
-	return out
+	return out, view.current.ID
 }
 
 // restoredFrozenGaugeEvery is how often each server counts its frozen rows.
@@ -482,11 +490,47 @@ var restoredFrozenGaugeEvery = time.Minute
 // frozen), from this server's FSM.
 var restoredFrozenRowsGauge = expvar.NewMap("aerolvm_cluster_restored_frozen_rows")
 
+// restoredFrozenOldest is how long this server has counted frozen rows
+// under the cell's current id, in seconds, and 0 with none: the alert's
+// clock. The FSM keeps no wall time, so the age starts when this server
+// first counts them. A restore starts every server again, so that is the
+// restore, within a tick. The alert takes the largest age of all servers,
+// so a restart of one server does not start it again.
+var restoredFrozenOldest = expvar.NewInt("aerolvm_cluster_restored_frozen_oldest_seconds")
+
+// restoredFrozenSeen is the first count of frozen rows under one id.
+type restoredFrozenSeen struct {
+	mu    sync.Mutex
+	gen   string
+	since time.Time
+}
+
+// age moves the first-seen time on: a new id, or no frozen rows, starts
+// it again.
+func (s *restoredFrozenSeen) age(gen string, frozen bool, now time.Time) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !frozen {
+		s.gen, s.since = "", time.Time{}
+		return 0
+	}
+	if s.gen != gen || s.since.IsZero() {
+		s.gen, s.since = gen, now
+	}
+	return now.Sub(s.since)
+}
+
 func (c *Cluster) publishRestoredFrozenRows() {
-	for reason, n := range c.restoredFrozenCounts() {
+	counts, gen := c.restoredFrozenCountsUnder()
+	total := 0
+	for reason, n := range counts {
 		v := new(expvar.Int)
 		v.Set(int64(n))
 		restoredFrozenRowsGauge.Set(reason, v)
+		total += n
+	}
+	if c != nil {
+		restoredFrozenOldest.Set(int64(c.restoredFrozenSeen.age(gen, total > 0, time.Now()) / time.Second))
 	}
 }
 

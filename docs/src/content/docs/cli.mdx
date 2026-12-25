@@ -387,6 +387,18 @@ You can stop every new create on the whole cluster for a while, for maintenance 
 
 This is not the [create policy file](/enterprise/create-policy/), which limits what one create may ask for, and not the brake above, which holds moves when many nodes die. Pause and resume need an admin who is a named person, like a brake release, and go in the audit log with your name. If someone changed the setting while your command ran, it stops and says so: run `aerolvm create-control` to see the new state, then run yours again. Running the same pause or resume twice changes nothing. On a remote cell only Aerol's fleet manager can change it.
 
+### After a restore
+
+When the cluster's servers are restored from a backup, the backup may not know about sandboxes made, moved or deleted after it was taken. The cluster does not guess. Those sandboxes wait where they are until you, or their owner, decide: nothing starts, moves or deletes them on the cluster's word. Most wait only minutes, until their node proves that nothing changed.
+
+| To do this | Run |
+|---|---|
+| See the sandboxes that wait, and why | `aerolvm unplaced list` |
+| See only one node's | `aerolvm unplaced list --node worker-3` |
+| See only one reason | `aerolvm unplaced list --reason unplaced` |
+
+Each line shows the node that has the sandbox, why it waits, its team, whether it runs and how long it has waited. `--json` prints all of it. The list needs an admin. The [backup and restore runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#restore-holds-waiting-sandboxdrestoreholdswaiting) says what each reason means and how to clear it.
+
 ### Add a node
 
 ```bash

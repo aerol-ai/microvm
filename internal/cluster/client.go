@@ -159,6 +159,9 @@ type Cluster struct {
 	obligationBatcherStop context.CancelFunc
 	// restoredFrozenGaugeStop ends the frozen-row count (restore_hold_reports.go).
 	restoredFrozenGaugeStop context.CancelFunc
+	// restoredFrozenSeen is when this server first counted frozen rows
+	// under the current cell id, for the age gauge.
+	restoredFrozenSeen restoredFrozenSeen
 	// capacityLeases holds authenticated worker capacity heartbeats used by
 	// SelectPlacement. Gossip carries identity only; placement requires a
 	// fresh lease before a worker can receive new sandboxes.
