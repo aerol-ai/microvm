@@ -1405,6 +1405,10 @@ func TestChartRendersBothShapes(t *testing.T) {
 			t.Fatalf("%s: the operator refuses the chart's cell: %s", env, why)
 		}
 		if want == shapeRemote {
+			// CI sets the sub-CA issuer on the remote shape, with no kind.
+			if ref := c.Spec.Orchestrator.Remote.SubCAIssuerRef; ref == nil || *ref != (v1.IssuerRef{Kind: "ClusterIssuer", Name: "bank-root"}) {
+				t.Fatalf("%s: subCAIssuerRef = %+v", env, ref)
+			}
 			remoteGatewayKeepsItsToken(t, string(raw), c)
 		}
 	}

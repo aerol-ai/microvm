@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/aerol-ai/microvm/operator/internal/aerolapi"
+	"github.com/aerol-ai/microvm/pkg/subcawire"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
 
@@ -26,6 +27,11 @@ type AerolAPI interface {
 	Rollout(ctx context.Context) (*upgradewire.Rollout, error)
 	ActiveFSMOpsVersion(ctx context.Context) (int, error)
 	ReportOperatorVersion(ctx context.Context, version string) (upgradewire.OperatorVersionReport, error)
+	// The orchestrator sub-CA's renewal (subca_renewal.go).
+	SubCARenewal(ctx context.Context) (*subcawire.Renewal, error)
+	RequestSubCARenewal(ctx context.Context, req subcawire.RequestBody) (subcawire.Renewal, error)
+	SignSubCARenewal(ctx context.Context, req subcawire.CertificateBody) (subcawire.Renewal, error)
+	SubCARenewalInstalled(ctx context.Context, id string) (subcawire.Renewal, error)
 	ApplyImages(ctx context.Context, version string, req upgradewire.ApplyRequest) (*upgradewire.Rollout, error)
 	Rollback(ctx context.Context) error
 	// The operator's own admin API token (operator_token.go).

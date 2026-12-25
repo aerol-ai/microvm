@@ -76,6 +76,13 @@ var (
 		Name: "aerolvm_edge_dns_ok",
 		Help: "1 when the edge domain and its wildcard point at the gateways' load balancer, 0 when they do not; absent while the check cannot tell (ER15).",
 	}, []string{"aerolcluster_namespace", "aerolcluster"})
+	// Without the operator_ prefix and with the same labels as
+	// aerolvm_edge_dns_ok, for the same reasons: Aerol's side alerts on it
+	// for every cell (ER20).
+	subCANotAfter = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "aerolvm_sub_ca_not_after_seconds",
+		Help: "When the orchestrator sub-CA runs out, in Unix seconds: on the cell, the certificate its CA issuer signs with; on the customer's side, the one the open renewal replaces, or the new one once installed (ER20).",
+	}, []string{"aerolcluster_namespace", "aerolcluster"})
 	// One per AerolVM CRD (crd_release.go).
 	crdsBehind = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "aerolvm_operator_crd_behind",
@@ -86,5 +93,5 @@ var (
 func init() {
 	metrics.Registry.MustRegister(reconcileErrors, nodeStates, workerPodsLost, decommissionSeconds,
 		upgradeStepFailures, joinTokenErrors, joinRequests, maintenanceServers, nodeCertsPending, certRenewalFailures, egressFloorReadErrors, sandboxPodsSwept,
-		workerCARestored, gatewayPoliciesRestored, edgeDNSOK, crdsBehind)
+		workerCARestored, gatewayPoliciesRestored, edgeDNSOK, subCANotAfter, crdsBehind)
 }

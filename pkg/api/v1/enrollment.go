@@ -25,6 +25,8 @@ import (
 //	GET    /v1/whoami                               who it is
 //	GET    /v1/cluster/members                      the members, every pass
 //	GET    /v1/cluster/upgrade                      the rollout (the desired version)
+//	GET    /v1/cluster/sub-ca-renewal               the orchestrator sub-CA's renewal
+//	POST   /v1/cluster/sub-ca-renewal/certificate   the certificate the customer's root signed for it
 //	POST   /v1/cluster/upgrade/operator             its own release (internal/cluster operator_skew.go)
 //	POST   /v1/cluster/join-tokens                  worker and gateway tokens only
 //	GET    /v1/cluster/nodes/{id}                   any node but a server (enrollOwnNode), no sandbox IDs
@@ -51,10 +53,11 @@ import (
 // customer has a control cell of their own (plans/managed-sandbox-plane.md
 // D2); the grants check no owner.
 //
-// The sub-CA renewal (the cell sends a new CSR to the customer's operator
-// 60 days before its sub-CA expires) is the enrollment service's other half
-// in Phase 5 item 3 and has no route yet. When it lands, its route takes
-// enrollAny here, like the rollout read.
+// The sub-CA renewal (internal/cluster subca_renewal.go) adds no reach: a
+// certificate is taken only when it is on the key the cell already uses,
+// chains to the cell's root and is no wider than the one it replaces, so a
+// leaked credential can at most hand in a certificate the customer's root
+// signed anyway. Only the cell's own operator opens or closes a renewal.
 
 // enrollAny grants the enrollment credential every request on the route.
 func enrollAny(*http.Request, controlplane.Access) apihttp.EnrollmentVerdict {

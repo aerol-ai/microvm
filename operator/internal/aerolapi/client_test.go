@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/pkg/models"
+	"github.com/aerol-ai/microvm/pkg/subcawire"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
 
@@ -449,5 +450,68 @@ func TestUpgradePrepare(t *testing.T) {
 	}
 	if _, err := c.UpgradePrepareStatus(context.Background(), "a/b"); !IsStatus(err, http.StatusNotFound) || !strings.Contains(got[len(got)-1], "a%2Fb") {
 		t.Fatalf("escaped read = %v %q", err, got[len(got)-1])
+	}
+}
+
+// The sub-CA renewal's four calls: each its route, method and body; a
+// cell with no renewal (404) reads as none; a refusal keeps its code.
+func TestSubCARenewal(t *testing.T) {
+	ctx := context.Background()
+	var got []string
+	none := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		got = append(got, r.Method+" "+r.URL.Path+" "+string(raw))
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && none:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":"no renewal"}`)
+		case r.URL.Path == subcawire.SubCARenewalCertificatePath && strings.Contains(string(raw), "wide"):
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = io.WriteString(w, `{"error":"wider","code":"sub_ca_refused"}`)
+		default:
+			_ = json.NewEncoder(w).Encode(subcawire.Renewal{ID: "abc", CSR: "csr", RequestedAt: 1})
+		}
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "tok")
+	if rec, err := c.SubCARenewal(ctx); rec != nil || err != nil {
+		t.Fatalf("no renewal = %+v %v", rec, err)
+	}
+	none = false
+	if rec, err := c.SubCARenewal(ctx); err != nil || rec == nil || rec.ID != "abc" {
+		t.Fatalf("read = %+v %v", rec, err)
+	}
+	if rec, err := c.RequestSubCARenewal(ctx, subcawire.RequestBody{CSR: "csr", Current: "cur"}); err != nil || rec.ID != "abc" {
+		t.Fatalf("request = %+v %v", rec, err)
+	}
+	if _, err := c.SignSubCARenewal(ctx, subcawire.CertificateBody{ID: "abc", Certificate: "crt"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SignSubCARenewal(ctx, subcawire.CertificateBody{ID: "abc", Certificate: "wide"}); !IsCode(err, subcawire.ErrCodeRefused) {
+		t.Fatalf("refused = %v", err)
+	}
+	if _, err := c.SubCARenewalInstalled(ctx, "abc"); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"GET " + subcawire.SubCARenewalPath + " ",
+		"GET " + subcawire.SubCARenewalPath + " ",
+		"POST " + subcawire.SubCARenewalPath + ` {"csr":"csr","current":"cur"}`,
+		"POST " + subcawire.SubCARenewalCertificatePath + ` {"id":"abc","certificate":"crt"}`,
+		"POST " + subcawire.SubCARenewalCertificatePath + ` {"id":"abc","certificate":"wide"}`,
+		"POST " + subcawire.SubCARenewalInstalledPath + ` {"id":"abc"}`,
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("calls:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	none = true
+	if _, err := New(srv.URL, "tok").SubCARenewal(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	srv.Close()
+	if _, err := c.SubCARenewal(ctx); err == nil {
+		t.Fatal("a closed server answered")
 	}
 }
