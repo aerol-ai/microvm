@@ -1096,7 +1096,9 @@ with the `aerolvm.io/accept-data-ring` annotation the condition gives.
 `SandboxdGatewaySignerNotReady`: in a remote cell, the gateways sign
 sandbox tokens with keys they keep in one Kubernetes Secret,
 `<cluster name>-gateway-signer`. Only the gateways' service account may
-read or change it. This gateway has not signed for 10 minutes. Workers ask
+read or change it. This gateway has not been ready for 10 minutes (a
+gateway that can read the Secret but not write it still signs, yet is not
+ready). Workers ask
 another gateway, and tokens made before keep working. If every gateway
 shows this, no new sandbox token can be made in the cell.
 
@@ -1108,7 +1110,7 @@ The gateway's `/health` shows why in `gateway_signer`:
 | `no-secret` | The Secret is gone | Put it back from a backup, same name and namespace: a copy at the newest generation loses nothing. With no backup, run `helm upgrade`: the chart makes it again, empty, and the gateways write new keys (see Gateway signer reset) |
 | `denied` | The gateway's service account may not read or change it | Check the chart's Role and RoleBinding for the gateway signer |
 | `unreachable` | The Kubernetes API did not answer | Check the API server from the gateway's node |
-| `unreadable` | The Secret holds keys this gateway cannot open: sealed with a data ring key it does not hold, written by a newer sandboxd, or damaged | Put the gateways back on the data ring and sandboxd version the Secret was written with, or put back the Secret from a backup |
+| `unreadable` | The Secret holds keys this gateway cannot open: sealed with a data ring key it does not hold, written by a newer sandboxd, or damaged. Or the cell holds a generation so high that no key id is left above it: the log's error ends in `has no key id` | Put the gateways back on the data ring and sandboxd version the Secret was written with, or put back the Secret from a backup. For `has no key id`, neither helps: see "If the generation jumps too high" in `docs/src/content/docs/kubernetes/remote-cell-keys.mdx` |
 | `waiting-for-cell` | The Secret is empty and the cell has not said which keys it published | Bring back the link to the orchestrator; the gateways then write keys above the cell's |
 
 A gateway keeps signing for 2 minutes after its last good read, so a short
@@ -1124,13 +1126,16 @@ signed before stops working. After `rolled-back`, tokens signed with the
 keys the Secret still holds keep working, and only tokens signed with keys
 made after it stop. Clients must ask for new ones. Only the gateways write
 that Secret, so find who changed it: the API server's audit log names the
-user. A backup put back on purpose is the common cause; anything else is a
+user, if audit logging is on (on EKS you turn it on yourself). A backup put
+back on purpose is the common cause; any change you cannot explain is a
 security incident.
 
-A `rolled-back` reset with no change to the Secret in the audit log means
-the cell's generation jumped, not the Secret. Nothing in the cell can lower
-a generation. See "If the generation jumps too high" on the docs page
-Remote cell signing keys (`docs/src/content/docs/kubernetes/remote-cell-keys.mdx`).
+A `rolled-back` reset with no change to the Secret in the audit log has
+three causes: the audit log was off, the cluster's etcd was restored (that
+leaves no audit entry), or the cell's generation jumped, not the Secret.
+Nothing in the cell can lower a generation. See "If the generation jumps
+too high" on the docs page Remote cell signing keys
+(`docs/src/content/docs/kubernetes/remote-cell-keys.mdx`).
 
 ### Gateway keys refused
 
