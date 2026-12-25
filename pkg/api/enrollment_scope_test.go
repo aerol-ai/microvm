@@ -109,6 +109,7 @@ var enrollmentScopeRows = map[string]string{
 	"GET /v1/cluster/internal/active-version":                  "-YY--",
 	"GET /v1/cluster/internal/audit-acl/{id}":                  "-YY--",
 	"GET /v1/cluster/internal/audit-export":                    "-YY--",
+	"GET /v1/cluster/internal/delete-proofs":                   "-YY--",
 	"GET /v1/cluster/internal/denied-nodes":                    "-YY--",
 	"GET /v1/cluster/internal/drain/{id}":                      "-YY--",
 	"GET /v1/cluster/internal/drained-nodes":                   "-YY--",

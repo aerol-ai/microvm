@@ -609,6 +609,10 @@ type AuditACL struct {
 	// row. It provides a deterministic latest-lifecycle ordering without wall
 	// clocks or a second replicated table.
 	RetainedVersion uint64 `json:"retained_version"`
+	// AwaitNodes are the nodes that may still hold a copy and have not
+	// said it is gone (delete_proof_await.go). While any is left, the
+	// record outlives its expiry and the cap.
+	AwaitNodes []string `json:"await_nodes,omitempty"`
 }
 
 type AuditACLResponse struct {

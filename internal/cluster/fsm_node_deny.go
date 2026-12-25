@@ -101,6 +101,11 @@ func (f *placementFSM) applyDenyNodeLocked(cmd command, index uint64) (any, erro
 	// once every server runs rolloutFSMOpsVersion, so an older build never
 	// sees a record this changes.
 	f.dropDeletedFromRolloutLocked(id, cmd.StampUnixNano)
+	// A deleted node never comes back to say its copies are gone, so no
+	// delete record waits for it any more (delete_proof_await.go). A record
+	// waits only once every server runs deleteProofAwaitFSMOpsVersion, so
+	// an older build never holds one this changes.
+	f.releaseAwaitsOfNodeLocked(id)
 	return nodeDenyApplyResult{Record: rec, Changed: true}, nil
 }
 

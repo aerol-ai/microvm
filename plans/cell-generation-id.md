@@ -7,7 +7,8 @@ its registration; section 6 says how it uses the same id. "The cut-off
 note" below is that lane's design note, which goes with its own PRs.
 
 - **Status.** PR A builds sections 1, 2.1 to 2.3 and 3, and the PR A
-  tests in section 4. PR B builds 2.4, 5 and 10. PR C builds 11.
+  tests in section 4. PR B builds 2.4, 5 and 10. PR C builds 11. N1
+  builds 12.
 - **Where this note and the code differ, the code is right.** The
   differences known when PR A was written are marked "Implementation"
   in place.
@@ -1764,3 +1765,39 @@ cell brake" decision.
   `unplaced`; the owner watcher ignores `restored_frozen`; the dead-owner
   pass skips the frozen check; Apply ignores `CheckRestoredFrozen`; the
   shortcut skips the per-row hold check.
+
+## 12. Delete records that wait for their nodes (N1)
+
+BYOC Phase 3 item 7 asks that a delete keep its proof until the owner
+acts. Built in `internal/cluster/delete_proof_await.go` (the cell) and
+`internal/service/delete_proof_confirm.go` (the node).
+
+- **The gap.** The proof a returning node needs is the delete record
+  (`AuditACL`). It lives `SB_AUDIT_DELETED_GRACE` (1 h), and at most
+  `SB_AUDIT_DELETED_INDEX_MAX` (100,000) are kept. A worker cut off for
+  2 h on a busy cell finds no record. A copy younger than the grace is
+  then placed again: the deleted sandbox comes back.
+- **The rule.** In a remote cell, the leader stamps each `opDelete` with
+  `AwaitOwnerConfirm`. Apply then lists the nodes that may still hold a
+  copy: the owner, the orphaned owner and the owner history
+  (`opReassign` keeps the incarnation, so a node a sandbox moved away
+  from can hold the same lifetime). It leaves out the proposer, which
+  destroyed its own copy first, and nodes the cell denied. The record
+  waits for each of them, outside the grace and the cap.
+- **The confirm.** Each Reconcile pass, after the ownership replay, a
+  node reads the records that wait for it (`GET
+  /v1/cluster/internal/delete-proofs`, its mTLS identity names it) and
+  sends `opConfirmDestroyed` (op 76) for each lifetime it holds no copy
+  of. The pass never destroys anything: the replay does that, on the
+  record. When the last node leaves, the record is ordinary again with
+  its first expiry.
+- **A node that never comes back.** `aerolvm delete node` denies it, and
+  `opDenyNode` takes it off every record in the same write.
+- **Safety cap.** 1,000,000 waiting records (estimated, from the plan).
+  Past it a delete keeps an ordinary record, and
+  `SandboxdDeleteProofsAtCap` fires. A warning fires at half.
+- **Gates.** `fsmOpsVersion` 50. The leader sets the flag and takes the
+  confirm only at that active version; Apply ignores both below it.
+  Flat clusters keep today's rule (D11).
+- **Not changed.** An unplaced copy older than the grace with no record
+  is still destroyed as unproven (11.7, "no generation change").

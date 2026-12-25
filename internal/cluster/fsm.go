@@ -78,7 +78,8 @@ const (
 	// (fsm_token_uncarry.go); 72 is opConfirmRestoredPlacements
 	// (restore_holds.go); 73 is opRegisterCutoff (fsm_cutoff_register.go);
 	// 74 is opReportRestoreHolds (restore_hold_reports.go; a placeholder);
-	// 75 is opAdminEndFreeze (unplaced_decide.go; a placeholder).
+	// 75 is opAdminEndFreeze (unplaced_decide.go; a placeholder); 76 is
+	// opConfirmDestroyed (delete_proof_await.go; a placeholder).
 	opRegisterSnapshotNode opCode = 29 // record which node holds a snapshot's image (name → node, cluster-wide)
 	opForgetSnapshotNode   opCode = 30 // drop a snapshot's name → node entry (on delete / node death)
 )
@@ -378,6 +379,14 @@ type command struct {
 	RestoreHoldReport *RestoreHoldReport `json:"restore_hold_report,omitempty"`
 	// AdminEndFreeze carries opAdminEndFreeze (unplaced_decide.go).
 	AdminEndFreeze *AdminEndFreeze `json:"admin_end_freeze,omitempty"`
+	// AwaitOwnerConfirm, on opDelete and opAdminEndFreeze, keeps the
+	// delete's record until the nodes that may hold a copy say it is gone
+	// (delete_proof_await.go). Only the leader sets it
+	// (awaitsDeleteConfirmStamp); the apply honors it only at
+	// deleteProofAwaitFSMOpsVersion.
+	AwaitOwnerConfirm bool `json:"await_owner_confirm,omitempty"`
+	// DestroyedConfirm carries opConfirmDestroyed (delete_proof_await.go).
+	DestroyedConfirm *DestroyedConfirm `json:"destroyed_confirm,omitempty"`
 }
 
 type reservationCommand struct {
@@ -546,6 +555,8 @@ func validateCommandLifecycle(c command) error {
 		return c.RestoreHoldReport.validate()
 	case opAdminEndFreeze:
 		return c.AdminEndFreeze.validate()
+	case opConfirmDestroyed:
+		return c.DestroyedConfirm.validate()
 	case opPutVolumeAttach:
 		for _, attachment := range c.VolumeAttachments {
 			if err := requireIncarnation(attachment.SandboxID, attachment.IncarnationID, "volume attachment write"); err != nil {
@@ -735,6 +746,12 @@ type placementFSM struct {
 	// carries only the map; both trees are rebuilt on Restore.
 	auditACLByVersion *btree.BTreeG[auditACLOrder]
 	auditACLByExpiry  *btree.BTreeG[auditACLOrder]
+	// auditACLAwaitByNode indexes the records that wait for a node (their
+	// AwaitNodes), and auditACLAwaiting counts those records. A waiting
+	// record is in neither ordering above. Both are derived from auditACLs
+	// on Restore (delete_proof_await.go).
+	auditACLAwaitByNode map[string]map[string]struct{}
+	auditACLAwaiting    int
 
 	// volumes holds replicated platform-volume metadata rows, keyed by
 	// volumeKey(tenant, id). volumeNameIndex maps volumeNameKey(tenant, name) →
@@ -1077,10 +1094,15 @@ func (f *placementFSM) ensureAuditACLIndexesLocked() {
 		// still gets correct eviction, prune, and latest-pointer behaviour.
 		f.auditACLByVersion, f.auditACLByExpiry = newAuditACLIndexes()
 		f.auditACLBySandbox = make(map[string]map[string]struct{})
+		f.auditACLAwaitByNode, f.auditACLAwaiting = nil, 0
 		for key, acl := range f.auditACLs {
-			ord := auditACLOrderOf(key, acl)
-			f.auditACLByVersion.ReplaceOrInsert(ord)
-			f.auditACLByExpiry.ReplaceOrInsert(ord)
+			if len(acl.AwaitNodes) > 0 {
+				f.awaitAuditACLLocked(key, acl)
+			} else {
+				ord := auditACLOrderOf(key, acl)
+				f.auditACLByVersion.ReplaceOrInsert(ord)
+				f.auditACLByExpiry.ReplaceOrInsert(ord)
+			}
 			set := f.auditACLBySandbox[acl.SandboxID]
 			if set == nil {
 				set = make(map[string]struct{}, 1)
@@ -1101,26 +1123,50 @@ func (f *placementFSM) ensureAuditACLIndexesLocked() {
 // SB_AUDIT_DELETED_GRACE=0 (and the old retention=0) now mean instead of
 // "forever". The result is order-independent (a streaming top-k by version),
 // so Restore can feed it from a map.
+//
+// A record that waits for its nodes (AwaitNodes, delete_proof_await.go) is
+// kept whatever its expiry, outside the cap: only the others count and are
+// evicted. A record kept again for the same lifetime keeps the nodes the
+// first one waits for, so a later write never shortens the proof.
 func (f *placementFSM) retainAuditACLLocked(acl AuditACL, cap int64) {
+	f.putAuditACLLocked(acl, cap, true)
+}
+
+// putAuditACLLocked is retainAuditACLLocked. awaitCap applies the safety
+// cap on waiting records (maxAwaitingDeleteProofs): past it a new record
+// waits for no one. Restore passes false: a snapshot holds only what its
+// applies let in, and with the cap a map's order would pick which records
+// wait.
+func (f *placementFSM) putAuditACLLocked(acl AuditACL, cap int64, awaitCap bool) {
 	acl.SandboxID = strings.TrimSpace(acl.SandboxID)
 	acl.IncarnationID = strings.TrimSpace(acl.IncarnationID)
 	if acl.SandboxID == "" || acl.IncarnationID == "" {
 		return
 	}
 	key := auditACLKey(acl.SandboxID, acl.IncarnationID)
-	if acl.ExpiresUnix <= 0 {
+	f.ensureAuditACLIndexesLocked()
+	old, had := f.auditACLs[key]
+	switch {
+	case had && len(old.AwaitNodes) > 0:
+		acl.AwaitNodes = mergeAwaitNodes(old.AwaitNodes, acl.AwaitNodes)
+	case len(acl.AwaitNodes) > 0 && awaitCap && f.auditACLAwaiting >= maxAwaitingDeleteProofs:
+		acl.AwaitNodes = nil
+	}
+	if acl.ExpiresUnix <= 0 && len(acl.AwaitNodes) == 0 {
 		f.removeAuditACLLocked(key)
 		return
 	}
-	f.ensureAuditACLIndexesLocked()
-	if old, ok := f.auditACLs[key]; ok {
-		f.auditACLByVersion.Delete(auditACLOrderOf(key, old))
-		f.auditACLByExpiry.Delete(auditACLOrderOf(key, old))
+	if had {
+		f.unindexAuditACLLocked(key, old)
 	}
 	f.auditACLs[key] = acl
-	ord := auditACLOrderOf(key, acl)
-	f.auditACLByVersion.ReplaceOrInsert(ord)
-	f.auditACLByExpiry.ReplaceOrInsert(ord)
+	if len(acl.AwaitNodes) > 0 {
+		f.awaitAuditACLLocked(key, acl)
+	} else {
+		ord := auditACLOrderOf(key, acl)
+		f.auditACLByVersion.ReplaceOrInsert(ord)
+		f.auditACLByExpiry.ReplaceOrInsert(ord)
+	}
 	set := f.auditACLBySandbox[acl.SandboxID]
 	if set == nil {
 		set = make(map[string]struct{}, 1)
@@ -1131,7 +1177,7 @@ func (f *placementFSM) retainAuditACLLocked(acl AuditACL, cap int64) {
 	if cap <= 0 {
 		cap = maxRetainedAuditACLs
 	}
-	for int64(len(f.auditACLs)) > cap {
+	for int64(len(f.auditACLs)-f.auditACLAwaiting) > cap {
 		oldest, ok := f.auditACLByVersion.Min()
 		if !ok {
 			break
@@ -1168,10 +1214,7 @@ func (f *placementFSM) removeAuditACLLocked(key string) {
 		return
 	}
 	delete(f.auditACLs, key)
-	if f.auditACLByVersion != nil {
-		f.auditACLByVersion.Delete(auditACLOrderOf(key, acl))
-		f.auditACLByExpiry.Delete(auditACLOrderOf(key, acl))
-	}
+	f.unindexAuditACLLocked(key, acl)
 	if set := f.auditACLBySandbox[acl.SandboxID]; set != nil {
 		delete(set, key)
 		if len(set) == 0 {
@@ -1663,6 +1706,7 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 					AuditHandoffs:       append([]AuditHandoff(nil), existing.AuditHandoffs...),
 					ExpiresUnix:         cmd.ExpiresUnix,
 					RetainedVersion:     log.Index,
+					AwaitNodes:          f.deleteAwaitNodesLocked(cmd, existing),
 				}, cmd.AuditIndexMax)
 			}
 			// A reservation never became a sandbox: deleting one, fenced or
@@ -2407,6 +2451,8 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		return f.applyReportRestoreHoldsLocked(cmd)
 	case opAdminEndFreeze:
 		return f.applyAdminEndFreezeLocked(cmd, log, now)
+	case opConfirmDestroyed:
+		return f.applyConfirmDestroyedLocked(cmd)
 	case opPutServerSigning:
 		result, err := f.applyPutServerSigningLocked(cmd)
 		if err != nil {
@@ -4481,9 +4527,11 @@ func auditACLKey(sandboxID, incarnationID string) string {
 	return strings.TrimSpace(sandboxID) + "\x00" + strings.TrimSpace(incarnationID)
 }
 
+// auditACLUsable: a record that waits for its nodes stays the proof of
+// the delete past its expiry (delete_proof_await.go).
 func auditACLUsable(acl AuditACL, nowUnix int64) bool {
 	return strings.TrimSpace(acl.SandboxID) != "" && strings.TrimSpace(acl.IncarnationID) != "" &&
-		(acl.ExpiresUnix <= 0 || acl.ExpiresUnix > nowUnix)
+		(acl.ExpiresUnix <= 0 || acl.ExpiresUnix > nowUnix || len(acl.AwaitNodes) > 0)
 }
 
 func auditACLNewer(candidateKey string, candidate AuditACL, currentKey string, current AuditACL) bool {
@@ -4920,11 +4968,14 @@ func (f *placementFSM) restoreSnapshot(raw []byte) error {
 	f.auditACLLatest = make(map[string]string)
 	f.auditACLBySandbox = make(map[string]map[string]struct{})
 	f.auditACLByVersion, f.auditACLByExpiry = newAuditACLIndexes()
+	f.auditACLAwaitByNode, f.auditACLAwaiting = nil, 0
 	// A snapshot written before the connector split can carry far more than
 	// the cap and "forever" (0) expiries. Feeding it through the same retain
 	// path bounds both, so a rejoining node never inherits unbounded history.
+	// The records that wait for their nodes come back as they were: the
+	// applies that wrote the snapshot already held them to their cap.
 	for _, acl := range payload.AuditACLs {
-		f.retainAuditACLLocked(cloneAuditACL(acl), maxRetainedAuditACLs)
+		f.putAuditACLLocked(cloneAuditACL(acl), maxRetainedAuditACLs, false)
 	}
 	// Rebuild the replicated volume table + name index from the snapshot.
 	f.volumes = make(map[string]models.Volume, len(payload.Volumes))
@@ -5272,6 +5323,9 @@ func cloneAuditACL(acl AuditACL) AuditACL {
 	}
 	if len(acl.AuditHandoffs) > 0 {
 		acl.AuditHandoffs = append([]AuditHandoff(nil), acl.AuditHandoffs...)
+	}
+	if len(acl.AwaitNodes) > 0 {
+		acl.AwaitNodes = append([]string(nil), acl.AwaitNodes...)
 	}
 	return acl
 }

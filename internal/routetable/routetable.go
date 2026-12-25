@@ -632,6 +632,7 @@ var apiRows = map[string]Row{
 	"POST /v1/cluster/internal/apply":                     peer,
 	"GET /v1/cluster/internal/active-version":             peer,
 	"GET /v1/cluster/internal/audit-acl/{id}":             peer,
+	"GET /v1/cluster/internal/delete-proofs":              peer, // a node reads the delete records that wait for it
 	"GET /v1/cluster/internal/denied-nodes":               peer,
 	"GET /v1/cluster/internal/drain/{id}":                 peer,
 	"GET /v1/cluster/internal/drained-nodes":              peer,

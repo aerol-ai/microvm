@@ -1860,6 +1860,9 @@ func (c *Cluster) applyCommand(ctx context.Context, cmd command) error {
 		if err := c.admitRestoreHoldReport(cmd); err != nil {
 			return err
 		}
+		if err := c.admitDestroyedConfirm(cmd); err != nil {
+			return err
+		}
 		if cmd.Op == opReserve || cmd.Op == opReserveBatch {
 			return c.applyReservationEncodedLocal(ctx, payload, cmd)
 		}
@@ -1993,6 +1996,9 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 		return err
 	}
 	if err := c.admitRestoreHoldReport(cmd); err != nil {
+		return err
+	}
+	if err := c.admitDestroyedConfirm(cmd); err != nil {
 		return err
 	}
 	if cmd.Op == opReserve || cmd.Op == opReserveBatch {

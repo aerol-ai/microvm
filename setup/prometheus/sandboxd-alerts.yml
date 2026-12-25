@@ -2082,3 +2082,36 @@ groups:
           summary: "sandboxes from before a restore have waited a week for a decision"
           description: "Sandboxes held or frozen after a restore have waited more than 7 days for an admin to keep or delete them. They still use capacity, and a frozen one does not fail over if its node dies. List them with aerolvm unplaced list and decide."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#restore-holds-waiting-sandboxdrestoreholdswaiting"
+      # N1 (internal/cluster/delete_proof_await.go): in a remote cell a
+      # delete's record waits until the nodes that may hold a copy say it
+      # is gone. Every server reports the same count; agents report 0.
+      - alert: SandboxdDeleteProofsHigh
+        expr: max by (instance) (aerolvm_cluster_delete_proofs_awaiting) > 0.5 * max by (instance) (aerolvm_cluster_delete_proofs_awaiting_cap)
+        for: 30m
+        labels:
+          severity: warning
+          component: cell-generation
+        annotations:
+          summary: "half the delete records a remote cell can keep for its nodes are in use"
+          description: "{{ $labels.instance }} keeps more than half the delete records it can hold until their nodes confirm (1,000,000). Nodes confirm on each reconcile pass, so the count stays near 0 while they are up. It grows when nodes are away and do not come back. Delete the nodes that are gone for good: their records stop waiting for them."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#delete-records-waiting-for-nodes-sandboxddeleteproofshigh"
+      - alert: SandboxdDeleteProofsAtCap
+        expr: max by (instance) (aerolvm_cluster_delete_proofs_awaiting) >= max by (instance) (aerolvm_cluster_delete_proofs_awaiting_cap)
+        for: 1m
+        labels:
+          severity: critical
+          component: cell-generation
+        annotations:
+          summary: "a remote cell keeps no more delete records for its nodes"
+          description: "{{ $labels.instance }} holds 1,000,000 delete records that wait for their nodes, its cap. A new delete now keeps an ordinary record, which SB_AUDIT_DELETED_GRACE and SB_AUDIT_DELETED_INDEX_MAX remove. A node that is away when that happens can put that deleted sandbox back when it returns. Delete the nodes that are gone for good now."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#delete-records-waiting-for-nodes-sandboxddeleteproofshigh"
+      - alert: SandboxdDeleteProofConfirmFailing
+        expr: sum by (instance) (increase(aerolvm_cluster_delete_proof_confirms_total{key="failed"}[30m])) > 0
+        for: 1h
+        labels:
+          severity: warning
+          component: cell-generation
+        annotations:
+          summary: "a node cannot tell the cell which deleted sandboxes it no longer has"
+          description: "{{ $labels.instance }} has failed to read or confirm its delete records for over an hour. Nothing is lost: the records keep waiting and the node destroys deleted sandboxes as before. But they keep counting toward the cap of 1,000,000 until the node confirms. The node's log says why (cluster: could not tell the cell which deleted sandboxes this node no longer holds)."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#delete-confirm-failing-sandboxddeleteproofconfirmfailing"

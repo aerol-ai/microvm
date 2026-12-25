@@ -255,6 +255,9 @@ var actionLogOpAnswers = map[string][]any{
 	"opReportRestoreHolds": {RestoreHoldReportResult{}},
 	// The admin's end of a frozen row's freeze (unplaced_decide.go).
 	"opAdminEndFreeze": {AdminEndFreezeResult{}},
+	// A node's word that its copies of deleted lifetimes are gone
+	// (delete_proof_await.go).
+	"opConfirmDestroyed": {DestroyedConfirmResult{}},
 
 	// A stamp on opActionLog is never read (recordStampedActionLocked):
 	// the entry is the event.

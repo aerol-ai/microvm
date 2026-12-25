@@ -378,3 +378,74 @@ The rows a worker holds are in its database, so they survive a restart, a
 reboot and an upgrade. Config changed after the backup (ports, domains,
 env) is lost for every sandbox the cell keeps: re-apply it.
 
+## Delete records waiting for nodes (`SandboxdDeleteProofsHigh`)
+
+This covers `SandboxdDeleteProofsHigh` (warning) and
+`SandboxdDeleteProofsAtCap` (critical). Both apply only to a remote cell:
+one whose servers serve the link (`SB_CLUSTER_LINK_LISTEN`).
+
+When a sandbox is deleted, the cell keeps a record of the delete. A node
+that was away during the delete needs that record when it comes back. With
+it, the node destroys its copy. Without it, the node could put the deleted
+sandbox back.
+
+In a remote cell, the record waits for each node that may still have a
+copy: the sandbox's owner, a node it moved away from, and a node that lost
+it in a failover. The record stays until each of those nodes says the copy
+is gone. `SB_AUDIT_DELETED_GRACE` and `SB_AUDIT_DELETED_INDEX_MAX` do not
+remove it while it waits. A flat cluster keeps today's rule.
+
+Each node asks for its records on every reconcile pass
+(`SB_RECONCILE_INTERVAL`, 5 minutes by default), and confirms the ones it
+has no copy of. So while the nodes are up, the count
+(`aerolvm_cluster_delete_proofs_awaiting`) stays near 0. It grows when a
+node is away and does not come back.
+
+The cell keeps at most 1,000,000 such records
+(`aerolvm_cluster_delete_proofs_awaiting_cap`). Past that, a new delete
+keeps an ordinary record, which the grace and the index cap remove. A node
+that is away then can put that sandbox back when it returns. The warning
+fires at half the cap, the critical alert at the cap.
+
+1. Find the nodes that are away:
+
+   ```
+   aerolvm get nodes
+   ```
+
+2. Delete each node that is gone for good:
+
+   ```
+   aerolvm delete node <id>
+   ```
+
+   The cell then denies the node, so the node can never come back with a
+   copy. Its records stop waiting for it right away, in the same Raft
+   write.
+
+3. A node that is only down for a while needs nothing: when it comes back,
+   it destroys its deleted sandboxes and confirms. Check that the count
+   falls within one reconcile pass after the node is back.
+
+If the count stays high and no node is away, a node's confirms are
+failing: see the next section.
+
+## Delete confirm failing (`SandboxdDeleteProofConfirmFailing`)
+
+A node has failed to read or confirm its delete records for over an hour.
+Nothing is lost. The records keep waiting, and the node still destroys the
+sandboxes they name. But they keep counting toward the cap of 1,000,000.
+
+1. Read the node's log for
+   `cluster: could not tell the cell which deleted sandboxes this node no longer holds`.
+   The error says which step failed: the read, a local database read, or
+   the confirm.
+2. A failed read or confirm means the node cannot reach a server, or the
+   cell has no leader. Fix that first; the next pass tries again.
+3. A failed local database read means the node's own database has a
+   problem. See [backup-restore.md](backup-restore.md).
+
+`aerolvm_cluster_delete_proof_confirms_total` counts each outcome per node:
+`confirmed`, `copy_here` (the node still has that copy; its replay destroys
+it and the next pass confirms), and `failed`.
+
