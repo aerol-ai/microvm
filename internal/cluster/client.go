@@ -2387,10 +2387,10 @@ func (c *Cluster) PlacementsByIDs(ids []string) map[string]Placement {
 // mTLS channel used for forwarded Raft operations; they never substitute a
 // potentially stale local FSM read.
 func (c *Cluster) AuthoritativePlacementsByIDs(ctx context.Context, ids []string) (map[string]Placement, error) {
-	if c == nil || c.fsm == nil || c.raft == nil || c.raft.raft == nil {
+	if c == nil || c.fsm == nil || (c.leaderTermHook == nil && (c.raft == nil || c.raft.raft == nil)) {
 		return nil, errors.New("cluster: authoritative placement read unavailable")
 	}
-	if c.raft.raft.State() == raft.Leader {
+	if leading, _ := c.leaderTerm(); leading {
 		// A new leader's copy can still name the owner from before a
 		// failover, and the reconciler destroys a local copy on that answer.
 		if err := c.LeaderReadReady(ctx); err != nil {
@@ -2398,26 +2398,44 @@ func (c *Cluster) AuthoritativePlacementsByIDs(ctx context.Context, ids []string
 		}
 		return c.fsm.placementsByIDs(ids), nil
 	}
+	var out map[string]Placement
+	if err := c.askLeaderPlacementsByIDs(ctx, ids, PublicInternalPlacementsByIDsPath+"?"+LeaderReadQuery, "authoritative placement read", &out); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = map[string]Placement{}
+	}
+	return out, nil
+}
+
+// askLeaderPlacementsByIDs posts ids to path, the leader's by-ids route
+// with its query, over the node-pinned mTLS channel, and decodes a 200 into
+// out. A 503 (the server asked no longer leads, or refused the read) is
+// ErrNotLeader. what names the read in errors.
+func (c *Cluster) askLeaderPlacementsByIDs(ctx context.Context, ids []string, path, what string, out any) error {
+	if c.raft == nil || c.raft.raft == nil {
+		return ErrNotLeader
+	}
 	ctx, cancel := context.WithTimeout(ctx, controlPlanePlacementRequestTimeout)
 	defer cancel()
 	leader := c.Leader()
 	if leader == "" {
-		return nil, ErrNotLeader
+		return ErrNotLeader
 	}
 	if c.currentInternalClient() == nil || c.gossip == nil {
-		return nil, ErrPeerInternalURLRequired
+		return ErrPeerInternalURLRequired
 	}
 	peerInternal := c.gossip.peerInternalURL(leader)
 	if peerInternal == "" {
-		return nil, ErrPeerInternalURLRequired
+		return ErrPeerInternalURLRequired
 	}
 	payload, err := json.Marshal(placementsByIDsRequest{IDs: ids})
 	if err != nil {
-		return nil, fmt.Errorf("cluster: encode authoritative placement read: %w", err)
+		return fmt.Errorf("cluster: encode %s: %w", what, err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(peerInternal, "/")+PublicInternalPlacementsByIDsPath+"?authoritative=true", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(peerInternal, "/")+path, bytes.NewReader(payload))
 	if err != nil {
-		return nil, fmt.Errorf("cluster: build authoritative placement read: %w", err)
+		return fmt.Errorf("cluster: build %s: %w", what, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	SetPeerNodeIDHeader(req, c.nodeID)
@@ -2426,24 +2444,20 @@ func (c *Cluster) AuthoritativePlacementsByIDs(ctx context.Context, ids []string
 	}
 	resp, err := DoPeer(c.ClientForPeer(leader), req)
 	if err != nil {
-		return nil, fmt.Errorf("cluster: authoritative placement read: %w", err)
+		return fmt.Errorf("cluster: %s: %w", what, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		if resp.StatusCode == http.StatusServiceUnavailable {
-			return nil, ErrNotLeader
+			return ErrNotLeader
 		}
-		return nil, fmt.Errorf("cluster: authoritative placement read: status %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		return fmt.Errorf("cluster: %s: status %d: %s", what, resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
-	var out map[string]Placement
-	if err := decodeControlPlaneJSON(resp.Body, &out); err != nil {
-		return nil, fmt.Errorf("cluster: decode authoritative placement read: %w", err)
+	if err := decodeControlPlaneJSON(resp.Body, out); err != nil {
+		return fmt.Errorf("cluster: decode %s: %w", what, err)
 	}
-	if out == nil {
-		out = map[string]Placement{}
-	}
-	return out, nil
+	return nil
 }
 
 // PlacementVersion returns the FSM's monotonic apply counter — bumps on
