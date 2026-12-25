@@ -813,7 +813,7 @@ add the rest:
 |---|---|---|---|
 | TokenMirror (`internal/identity/mirror.go`), on every gateway and worker | tokens, `since` cursor | yes: misses new revokes; keeps old revokes by accident | **fix** (2.4) |
 | Deny mirror (`internal/cluster/agent_deny_mirror.go`), on workers and ingress | denied node ids, revoked keys, a version | yes: drops every answer with `Version <= m.version` | **fix** (2.4) |
-| Placement feed (`internal/cluster/agent_placement_feed.go`), on gateways that route | placement rows, `since` cursor | yes: routes by old owners; the server parks its poll | **fix** (2.4) |
+| Placement feed (`internal/cluster/agent_placement_feed.go`), on every node that runs it (`placementFeedWanted`: by default every worker and gateway with a Caddy domain, as `SB_INGRESS_PROXY_ROUTING` is on) | placement rows, `since` cursor | yes: routes by old owners; the server parks its poll | **fix** (2.4) |
 | Ingress high-water marks (`Agent.placementVersion`, `walkVersion`, `ingressPlacementVersionMax`) | the highest version seen | metrics only: route lag reads wrong | **fix** (2.4, P3-6) |
 | Gateway keys feed (#2013, `gateway_keys.go`) | the highest gateway-key generation verified | no: the truth is the customer's Secret, and the gateway publishes again above the restored record (the cell refuses only a lower one) | **leave, and a reset must not clear it** (P3-7). PR B checks that #2031's gatewaysigner publishes again when the cell's record is below its Secret. |
 | Signing key mirror (`internal/service/server_signing.go`) | server token-signing public keys | no cursor: each read replaces the keys | **leave** |
@@ -1244,7 +1244,10 @@ failed, and destroying it is the node's own decision, not the cell's
   `stopOne`, which skips a held id (`move_release` in the skip counter)
   before any fence or stop, and answers an error. The leader tries any
   answer but released, gone or refused again on its next pass, so the
-  move waits for the hold to end (review R2-3 on #2079).
+  move waits for the hold to end (review R2-3 on #2079). Past the move
+  deadline, a last try that meets a hold counts as failed: the sandbox is
+  given up and gets the deadline stop with the rest, and that stop also
+  waits for the hold to end (review of #2094).
 - **The same act-token rule, with no source distinction.** Cell decisions
   are skipped or refused. Local decisions act on a held id with the token
   and close its hold in the same transaction (11.5). No refusal ends a

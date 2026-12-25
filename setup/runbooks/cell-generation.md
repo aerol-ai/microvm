@@ -26,19 +26,28 @@ What happens after a restore of the cell:
      version is lower. It keeps refusing the node certificates it refused
      before the restore, until they expire, so a node delete that the
      backup does not hold still keeps that node out.
-   - **Placements, on a gateway.** It reads every placement page again,
-     after a short random wait (at most 30 seconds) so that all gateways do
-     not read at once. Until then, sandboxes that fail over by recreate
+   - **Placements, on every node that runs the placement feed.** That is
+     every worker and gateway with a Caddy domain, since
+     `SB_INGRESS_PROXY_ROUTING` is on by default, and any gateway that
+     serves the agent-sandbox API or runs in remote mode. It reads every
+     placement page again, after a short random wait (at most 30 seconds)
+     so that all nodes do not read at once. Until then, sandboxes that fail over by recreate
      answer `503` with `Retry-After`; the rest keep their routes.
    - **Route lag.** `aerolvm_ingress_placement_version_max` and the route
      lag start again from the restored history.
 
 **Kubernetes API clients.** After a restore, restart the clients of the
-agent-sandbox API (controllers and anything else that watches sandboxes).
-Each gateway ends every open watch with `410`, so a client lists again. But
-a client that resumes a watch after a network drop, with a
+agent-sandbox API: your own controllers, the customer's controllers, and
+anything else that watches sandboxes. Restart them once
+`aerolvm_cluster_generation_resetting{key="placements"}` is `0` on every
+node that runs the placement feed, so they list the restored view, not the
+old one. Each gateway ends every open watch with `410`, so a client lists
+again. But a client that resumes a watch after a network drop, with a
 `resourceVersion` from before the restore, can miss changes: the restored
-history reuses those numbers. Issue #2081 tracks the fix.
+history reuses those numbers. A restart clears a `resourceVersion` held in
+memory. A client that saves its `resourceVersion` to disk keeps it across a
+restart, so it stays exposed until the fix lands; clear that saved value
+too. Issue #2081 tracks the fix.
 
 A node sends no id when it runs an older build. The servers answer it as
 before, so a cell in the middle of a rollout keeps working.
@@ -54,8 +63,8 @@ The metrics:
 | `aerolvm_cluster_generation_confirms_total{key}` | node | Ids this node confirmed: `adopt` (the first id), `reset` (after a restore), `match`. |
 | `aerolvm_cluster_generation_refused_total{key}` | node | Answers this node did not take; `old_id` means the cell went back. |
 | `aerolvm_cluster_generation_unconfirmed` | node, server | 1 while this node saw an id it has not confirmed; on a server, while its database id is not its Raft copy's, or a marker is pending. |
-| `aerolvm_cluster_generation_resets_total{key}` | node | Copies of cell state this node reset after a restore: `denied` (deleted nodes), `placements` (a gateway's placement view). |
-| `aerolvm_cluster_generation_resetting{key}` | node | 1 from the restore until the gateway's placement read lands (`placements`). |
+| `aerolvm_cluster_generation_resets_total{key}` | node | Copies of cell state this node reset after a restore: `denied` (deleted nodes), `placements` (this node's placement view). |
+| `aerolvm_cluster_generation_resetting{key}` | node | 1 from the restore until this node's placement read lands (`placements`). |
 
 ## Generation pending (`SandboxdCellGenerationPending`)
 

@@ -195,9 +195,12 @@ command prints which case applies. See
 [cell-generation.md](cell-generation.md).
 
 After such a restore, restart the clients of the agent-sandbox (Kubernetes)
-API. A client that resumes a watch with a `resourceVersion` from before the
-restore can miss changes (issue #2081;
-[cell-generation.md](cell-generation.md) says why).
+API, the customer's controllers too, once
+`aerolvm_cluster_generation_resetting{key="placements"}` is `0` on every
+node. A client that resumes a watch with a `resourceVersion` from before the
+restore can miss changes, and a client that saves that value to disk keeps
+it across a restart (issue #2081;
+[cell-generation.md](cell-generation.md) says why and what to clear).
 
 ## If This Restore Is Also a Lost-Quorum Recovery
 
