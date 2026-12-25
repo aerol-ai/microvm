@@ -95,8 +95,8 @@ func TestBootstrapMovesTheLogToItsVolume(t *testing.T) {
 	if res.RaftWALDir != podWAL {
 		t.Errorf("RaftWALDir = %q", res.RaftWALDir)
 	}
-	if !strings.Contains(mark, markWALKey+podWAL+"\n") {
-		t.Errorf("the marker did not name the log's folder while the move ran:\n%s", mark)
+	if !strings.Contains(mark, markWALKey+podWAL+"\n") || !strings.Contains(mark, markSHAKey+b.sum+"\n") {
+		t.Errorf("the marker did not name the archive and the log's folder while the move ran:\n%s", mark)
 	}
 	if !strings.Contains(out, "moved the Raft log to "+podWAL) || strings.Contains(out, "WARNING") {
 		t.Errorf("output:\n%s", out)
@@ -241,44 +241,67 @@ func TestBootstrapLeavesAStrayFileInTheLogFolder(t *testing.T) {
 	}
 }
 
-// SB_RAFT_WAL_DIR changed between two runs: the new folder gets the log,
-// and the old one, which the marker named, is left as it was and named.
+// SB_RAFT_WAL_DIR changed between two runs, or is gone: the log goes where
+// this run's setting says, and the old folder, which the marker named, is
+// left as it was and named.
 func TestBootstrapWarnsWhenTheLogFolderChanged(t *testing.T) {
 	b := newCellBackup(t, cellOpts{dbPath: podDB, wal: true})
-	dst := t.TempDir()
-	o := walRun(t, b, dst)
-	crash := errors.New("killed")
-	o.stop = func(s string) error {
-		if s == "wal-copied" {
-			return crash
-		}
-		return nil
-	}
-	if _, _, err := bootstrap(t, o); !errors.Is(err, crash) {
-		t.Fatalf("err = %v, want the crash", err)
-	}
-	_, raft, old := podPlaces(dst)
-	before := tree(t, old)
-	const moved = "/var/lib/aerolvm-raft-log/raft-wal-2"
-	o.stop = nil
-	o.getenv = func(k string) string {
-		return map[string]string{"SB_DB_PATH": podDB, "SB_RAFT_WAL_DIR": moved}[k]
-	}
-	res, out, err := bootstrap(t, o)
-	if err != nil {
-		t.Fatalf("second run: %v\n%s", err, out)
-	}
-	if res.RaftWALDir != moved || !raftlogdir.HoldsLog(filepath.Join(dst, moved)) {
-		t.Errorf("the log is not in %s: %v", moved, tree(t, dst))
-	}
-	if rec, _ := raftlogdir.Recorded(raft); rec != moved {
-		t.Errorf("the record names %q", rec)
-	}
-	if after := tree(t, old); strings.Join(after, "\n") != strings.Join(before, "\n") {
-		t.Errorf("the old folder changed:\n%s\nwas:\n%s", strings.Join(after, "\n"), strings.Join(before, "\n"))
-	}
-	if !strings.Contains(out, "copied the Raft log into "+podWAL+"; SB_RAFT_WAL_DIR is now "+moved) {
-		t.Errorf("no warning naming the old folder:\n%s", out)
+	for _, tc := range []struct {
+		name string
+		env  string // SB_RAFT_WAL_DIR on the run again
+	}{
+		{name: "another folder", env: "/var/lib/aerolvm-raft-log/raft-wal-2"},
+		{name: "none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := t.TempDir()
+			o := walRun(t, b, dst)
+			crash := errors.New("killed")
+			o.stop = func(s string) error {
+				if s == "wal-copied" {
+					return crash
+				}
+				return nil
+			}
+			if _, _, err := bootstrap(t, o); !errors.Is(err, crash) {
+				t.Fatalf("err = %v, want the crash", err)
+			}
+			_, raft, old := podPlaces(dst)
+			before := tree(t, old)
+			if len(before) == 0 {
+				t.Fatal("the crash left no copy in the old folder")
+			}
+			o.stop = nil
+			o.getenv = func(k string) string {
+				return map[string]string{"SB_DB_PATH": podDB, "SB_RAFT_WAL_DIR": tc.env}[k]
+			}
+			res, out, err := bootstrap(t, o)
+			if err != nil {
+				t.Fatalf("second run: %v\n%s", err, out)
+			}
+			log := filepath.Join(raft, raftlogdir.DefaultName)
+			now := "this run leaves the log in " + log
+			if tc.env != "" {
+				log, now = filepath.Join(dst, tc.env), "SB_RAFT_WAL_DIR is now "+tc.env
+			}
+			if res.RaftWALDir != tc.env || !raftlogdir.HoldsLog(log) {
+				t.Errorf("the log is not in %s (RaftWALDir %q): %v", log, res.RaftWALDir, tree(t, dst))
+			}
+			if rec, _ := raftlogdir.Recorded(raft); rec != tc.env {
+				t.Errorf("the record names %q", rec)
+			}
+			if tc.env == "" {
+				if got, err := raftlogdir.Resolve(raft, ""); err != nil || got != log {
+					t.Errorf("sandboxd opens %q (%v), want %s", got, err, log)
+				}
+			}
+			if after := tree(t, old); strings.Join(after, "\n") != strings.Join(before, "\n") {
+				t.Errorf("the old folder changed:\n%s\nwas:\n%s", strings.Join(after, "\n"), strings.Join(before, "\n"))
+			}
+			if want := "WARNING: the run that did not finish copied the Raft log into " + podWAL + "; " + now + ", so that copy is not used: empty " + podWAL + " by hand"; !strings.Contains(out, want) {
+				t.Errorf("no warning naming the old folder; want %q in:\n%s", want, out)
+			}
+		})
 	}
 }
 
@@ -399,13 +422,23 @@ func TestBootstrapWALRefusals(t *testing.T) {
 	good := newCellBackup(t, cellOpts{dbPath: podDB, wal: true})
 	nested := newCellBackup(t, cellOpts{dbPath: podDB, walNested: true})
 	seg := walNames()[0]
+	// An unfinished run of this archive, which copied seg.
 	marker := func(lines string) func(t *testing.T, dst string) {
 		return func(t *testing.T, dst string) {
 			db, _, disk := podPlaces(dst)
-			write(t, filepath.Join(db, BootstrapMarker), "2026-12-25T09:00:00Z\n"+lines)
+			write(t, filepath.Join(db, BootstrapMarker), "2026-12-25T09:00:00Z\n"+markSHAKey+good.sum+"\n"+lines)
 			write(t, filepath.Join(disk, seg), "half")
 		}
 	}
+	// That run's folder, with one more entry in it.
+	ours := func(stray string) func(t *testing.T, dst string) {
+		return func(t *testing.T, dst string) {
+			marker(markWALKey+podWAL+"\n")(t, dst)
+			_, _, disk := podPlaces(dst)
+			write(t, filepath.Join(disk, stray), "theirs")
+		}
+	}
+	const otherSeg = "00000000000000000003-0000000000000201.wal"
 	for _, tc := range []struct {
 		name    string
 		b       *cellBackup
@@ -439,6 +472,10 @@ func TestBootstrapWALRefusals(t *testing.T) {
 		}},
 		{name: "a marker that names no folder", want: RefusedWALDirNotEmpty, msg: "holds " + seg, setup: marker("")},
 		{name: "a marker that names another folder", want: RefusedWALDirNotEmpty, msg: "holds " + seg, setup: marker(markWALKey + "/var/lib/other-log\n")},
+		// The folder is that run's, and these names look like its own, but
+		// the archive has no such file: they are some other log's.
+		{name: "its folder, with a segment the backup does not have", want: RefusedWALDirNotEmpty, msg: "holds " + otherSeg + ", which this restore did not write", setup: ours(otherSeg)},
+		{name: "its folder, with the temp file of a file the backup does not have", want: RefusedWALDirNotEmpty, msg: "holds " + walTmp("x.wal") + ", which this restore did not write", setup: ours(walTmp("x.wal"))},
 		{name: "one of its names, not a file", want: RefusedWALDirNotEmpty, msg: "holds wal-meta.db, which is not a file", setup: func(t *testing.T, dst string) {
 			marker(markWALKey+podWAL+"\n")(t, dst)
 			_, _, disk := podPlaces(dst)
@@ -610,13 +647,20 @@ func TestWALFiles(t *testing.T) {
 	}
 }
 
-func TestMarkedWALDir(t *testing.T) {
+func TestReadMarker(t *testing.T) {
 	dir := t.TempDir()
-	for _, tc := range []struct{ name, body, want string }{
-		{name: "none"},
-		{name: "a folder"},
-		{name: "no line", body: "2026-12-25T10:00:00Z\n"},
-		{name: "a line", body: "2026-12-25T10:00:00Z\n" + markWALKey + podWAL + "\n", want: podWAL},
+	sha := strings.Repeat("ab", 32)
+	for _, tc := range []struct {
+		name, body string
+		want       unfinished
+		err        bool
+	}{
+		{name: "none", err: true},
+		{name: "a folder", err: true},
+		{name: "too large", body: strings.Repeat("x", 4097), err: true},
+		{name: "no lines", body: "2026-12-25T10:00:00Z\n"},
+		{name: "the archive", body: "2026-12-25T10:00:00Z\n" + markSHAKey + sha + "\n", want: unfinished{sha: sha}},
+		{name: "both", body: "2026-12-25T10:00:00Z\n" + markSHAKey + sha + "\n" + markWALKey + podWAL + "\n", want: unfinished{sha: sha, walDir: podWAL}},
 	} {
 		p := filepath.Join(dir, tc.name)
 		switch {
@@ -627,8 +671,9 @@ func TestMarkedWALDir(t *testing.T) {
 		case tc.body != "":
 			write(t, p, tc.body)
 		}
-		if got := markedWALDir(p); got != tc.want {
-			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		got, err := readMarker(p)
+		if (err != nil) != tc.err || got != tc.want {
+			t.Errorf("%s: %+v (%v), want %+v, an error: %v", tc.name, got, err, tc.want, tc.err)
 		}
 	}
 }

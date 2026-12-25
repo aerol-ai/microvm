@@ -287,6 +287,7 @@ It checks the archive first, and writes nothing until every check passes:
 |---|---|
 | `ChecksumMismatch` | The file's SHA-256 is not `--sha256`: a damaged or wrong file. |
 | `TargetNotEmpty` | The disk already holds a `cluster.env`, a database or Raft files, at the default places or where the backup's node keeps them. |
+| `ArchiveChanged` | A bootstrap that did not finish on this disk used another archive, or its marker names none. The message names both SHA-256 values: the first run's, then this one's. Run again with the first run's archive, or clear the half-done bootstrap first ([Start over with another backup](#start-over-with-another-backup)). |
 | `BadArchive` | Not a backup, its config has no `SB_RAFT_ADVERTISE_ADDR`, it holds no database, its `SB_DB_PATH` or Raft folder is a place a restore does not write ([Restore Procedure](#restore-procedure), step 3), or its Raft log (`raft/raft-wal`) is not a folder of files. Take a new backup of server 0. |
 | `LayoutMismatch` | Run on the node itself, this environment's `SB_DB_PATH` or `SB_RAFT_DATA_DIR` names another place than the backup's: a machine cell's backup into a server pod, or the other way round. |
 | `WALDirUnusable` | This environment's `SB_RAFT_WAL_DIR` cannot take the Raft log: it is not an absolute path, it is in `/var/lib/sandboxd` or holds it, it is a link or a file, or its parent folder is missing (the log volume is not mounted where the restore runs). Fix the setting or the mount. |
@@ -327,6 +328,24 @@ the Secret is their only place.
 If the run stops part way (the pod or the machine died), sandboxd refuses
 to start on this disk, and says so. Run the same command again. It starts
 over and ends the same as one clean run.
+
+### Start over with another backup
+
+The in-progress marker records the archive's SHA-256. A run again with
+another archive is refused with `ArchiveChanged`, before it writes
+anything. The message names the first run's SHA-256 and this one's, so you
+can find the archive the first run used. Run again with that archive.
+
+To use the other backup instead, clear the half-done bootstrap first:
+
+1. Keep sandboxd stopped.
+2. Give server 0 a new, empty disk. On Kubernetes, that is a new data
+   volume, plus a new log volume if the cell sets `spec.servers.logStorage`.
+   On a machine, move `/etc/sandboxd` and `/var/lib/sandboxd` aside (and the
+   backup's database and Raft folders, if its node kept them elsewhere),
+   and empty the folder `SB_RAFT_WAL_DIR` names, if it is set.
+3. Run `sandboxd restore --bootstrap` with the other backup and its
+   SHA-256.
 
 ### A Raft log on its own volume
 
