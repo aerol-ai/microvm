@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -218,5 +219,54 @@ func TestRolloutNodeEventsOnALeader(t *testing.T) {
 	long.Reason = strings.Repeat("r", 4*maxActionLogReason)
 	if got := leader.rolloutCallFrom(ContextWithActionLogCall(bg, &long)); got == nil || len(got.Reason) != maxActionLogReason {
 		t.Fatalf("a long reason is kept as %+v", got)
+	}
+}
+
+// A node's end is stamped only under a call the rollout keeps: none on a
+// node with no FSM, with no rollout, for another rollout, or for one no
+// logged call moved; and a call is kept only where the log is on.
+func TestRolloutNodeStampNeedsAKeptCall(t *testing.T) {
+	call := &RolloutCall{ID: "call_a", Route: "POST /v1/cluster/upgrade", Actor: "Ravi", ActorKind: "fleet_ticket", AssertedBy: "ravi", Reason: "the fix"}
+	pending := func(id string) *RolloutNodeRecord {
+		return &RolloutNodeRecord{NodeID: id, Tier: rolloutTierWorker, State: upgradewire.NodePending, Order: 1}
+	}
+	withCall := func(c command) command {
+		rc := *c.RolloutCmd
+		rc.Call = call
+		c.RolloutCmd = &rc
+		return c
+	}
+	done := RolloutNodeUpdate{RolloutID: "r1", NodeID: "w1", State: upgradewire.NodeDone, ExpectState: upgradewire.NodePending, Version: "v0.7.1"}
+	for _, tc := range []struct {
+		name  string
+		setup []command // nil: a node with no FSM
+		u     RolloutNodeUpdate
+		want  *ActionLogEvent
+	}{
+		{name: "no FSM", u: done},
+		{name: "no rollout", setup: []command{}, u: done},
+		{name: "a rollout no logged call moved", setup: []command{applyCmd("r1", "v0.7.1", pending("w1"))}, u: done},
+		{name: "another rollout", setup: []command{withCall(applyCmd("r2", "v0.7.1", pending("w1")))}, u: done},
+		{name: "the kept call", setup: []command{withCall(applyCmd("r1", "v0.7.1", pending("w1")))}, u: done,
+			want: &ActionLogEvent{Action: ActionLogRolloutNodeUpgraded, Actor: "Ravi", ActorKind: "fleet_ticket", AssertedBy: "ravi",
+				Reason: "the fix", Route: "POST /v1/cluster/upgrade", CallID: "call_a", Target: "w1", Status: "done v0.7.1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Cluster{}
+			if tc.setup != nil {
+				c.fsm = newPlacementFSM()
+				for i, cmd := range tc.setup {
+					applyDenyLogAt(t, c.fsm, uint64(i+1), cmd)
+				}
+			}
+			if got := c.rolloutNodeStamp(tc.u); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("stamp = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+	// A logged call on a node that writes no log (no link) is not kept.
+	logged := &ActionLogCall{ID: "call_a", Action: "rollout.start", Actor: "Ravi", InApply: true}
+	if got := (&Cluster{}).rolloutCallFrom(ContextWithActionLogCall(context.Background(), logged)); got != nil {
+		t.Fatalf("a node with no log kept %+v", got)
 	}
 }
