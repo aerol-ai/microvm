@@ -1,10 +1,15 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -230,36 +235,122 @@ func TestActionLogCallEventsPerCall(t *testing.T) {
 	}
 }
 
-// TestActionLogCallRidesAFollowersForward: a follower's applyCommand marks
-// the command before it encodes it, so the stamp reaches the leader inside
-// the forwarded command and the leader's apply logs the call.
-func TestActionLogCallRidesAFollowersForward(t *testing.T) {
+// sentApplies records the payloads a node sends to the leader's apply
+// route, then sends them on: what an older leader, which has no
+// admitActionLog, would put in the log as it came.
+type sentApplies struct {
+	next http.RoundTripper
+	mu   sync.Mutex
+	sent [][]byte
+}
+
+func (s *sentApplies) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Path == InternalAPIPath && r.Body != nil {
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		r.Body = io.NopCloser(bytes.NewReader(b))
+		s.mu.Lock()
+		s.sent = append(s.sent, b)
+		s.mu.Unlock()
+	}
+	return s.next.RoundTrip(r)
+}
+
+func (s *sentApplies) take(t *testing.T) []command {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []command
+	for _, b := range s.sent {
+		cmd, err := decodeCommand(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, cmd)
+	}
+	s.sent = nil
+	return out
+}
+
+// TestActionLogCallFromAFollower: a follower's applyCommand marks the
+// command before it encodes it, so the stamp reaches the leader inside the
+// forwarded command and the leader's apply logs the call. While not every
+// server applies the action log (a rollout: the followers upgrade first and
+// the leader last), the follower itself sends no stamp and no opActionLog:
+// a leader on an older build would put either in the log as it came, and
+// the servers' logs would differ. The test reads what the follower sends,
+// which is what such a leader would get.
+func TestActionLogCallFromAFollower(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test: requires real raft sockets")
 	}
 	leader, cleanupLeader := newTestCluster(t, "al-leader", true, nil)
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
-	leader.link = &orchestratorLink{server: &LinkServer{reg: newLinkRegistry()}}
-	defer func() { leader.link = nil }()
 	follower, cleanupFollower := newTestCluster(t, "al-follower", false, []string{leader.gossip.ml.LocalNode().Address()})
 	defer cleanupFollower()
+	// Every server of a remote cell serves the link.
+	for _, c := range []*Cluster{leader, follower} {
+		c.link = &orchestratorLink{server: &LinkServer{reg: newLinkRegistry()}}
+	}
+	defer func() { leader.link, follower.link = nil, nil }()
 	waitForVoter(t, leader, "al-follower", 10*time.Second)
 	deadline := time.Now().Add(10 * time.Second)
-	for leader.actionLogOn() != nil {
+	for leader.actionLogOn() != nil || follower.actionLogOn() != nil {
 		if time.Now().After(deadline) {
-			t.Fatalf("the gate never opened: %v", leader.actionLogOn())
+			t.Fatalf("the gate never opened: %v, %v", leader.actionLogOn(), follower.actionLogOn())
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+	waitForLeader(t, follower, 10*time.Second)
+	real := follower.ClientForPeer("al-leader")
+	sent := &sentApplies{next: real.Transport}
+	follower.peerClients.m.Store("al-leader", &http.Client{Transport: sent, Timeout: real.Timeout})
+
 	ctx := ContextWithActionLogCall(context.Background(), alCall(true))
-	if err := writeAfterVoterJoins(t, follower, func() error {
-		return follower.applyCommand(ctx, command{Op: opPlace, SandboxID: "sb-fwd", OwnerNodeID: "al-follower", IncarnationID: "inc-fwd"})
-	}); err != nil {
+	place := func(id string) error {
+		return follower.applyCommand(ctx, command{Op: opPlace, SandboxID: id, OwnerNodeID: "al-follower", IncarnationID: "inc-" + id})
+	}
+	if err := writeAfterVoterJoins(t, follower, func() error { return place("sb-fwd") }); err != nil {
 		t.Fatal(err)
 	}
-	p := leader.ActionLogSince(0, 0)
-	if e := p.Events[len(p.Events)-1]; p.Last != 2 || e.CallID != "call-1" || e.Phase != ActionLogPhaseInApply || e.Action != "node.drain" {
-		t.Fatalf("the leader's log after a follower's write: %+v", p.Events)
+	if err := follower.AppendActionLog(ctx, ctxCall(t, ctx).Event(ActionLogPhaseOutcome)); err != nil {
+		t.Fatal(err)
 	}
+	cmds := sent.take(t)
+	if len(cmds) < 2 || cmds[0].ActionLogStamp == nil || cmds[0].ActionLogStamp.CallID != "call-1" || cmds[len(cmds)-1].Op != opActionLog {
+		t.Fatalf("the follower sent %+v", cmds)
+	}
+	p := leader.ActionLogSince(0, 0)
+	if len(p.Events) != 3 || p.Events[1].CallID != "call-1" || p.Events[1].Phase != ActionLogPhaseInApply ||
+		p.Events[2].Phase != ActionLogPhaseOutcome {
+		t.Fatalf("the leader's log after a follower's call: %+v", p.Events)
+	}
+
+	// One server does not apply the action log yet.
+	follower.fsm.activeFV.Store(actionLogFSMOpsVersion - 1)
+	if err := place("sb-old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := follower.AppendActionLog(ctx, ctxCall(t, ctx).Event(ActionLogPhaseOutcome)); !errors.Is(err, ErrClusterVersion) {
+		t.Fatalf("an append before every server applies it = %v", err)
+	}
+	cmds = sent.take(t)
+	if len(cmds) != 1 || cmds[0].SandboxID != "sb-old" || cmds[0].ActionLogStamp != nil {
+		t.Fatalf("before the gate the follower sent %+v", cmds)
+	}
+	if got := leader.ActionLogSince(0, 0).Last; got != 3 {
+		t.Fatalf("the leader's log grew to %d", got)
+	}
+}
+
+func ctxCall(t *testing.T, ctx context.Context) *ActionLogCall {
+	t.Helper()
+	c := ActionLogCallFrom(ctx)
+	if c == nil {
+		t.Fatal("no call")
+	}
+	return c
 }

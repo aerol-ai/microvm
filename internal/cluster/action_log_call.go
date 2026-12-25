@@ -43,6 +43,26 @@ func (c *ActionLogCall) Event(phase string) ActionLogEvent {
 		AssertedBy: c.AssertedBy, Target: c.Target, Reason: c.Reason, Route: c.Route, CallID: c.ID}
 }
 
+// outgoingActionLogStamp is the action-log stamp a command takes to the
+// leader: the call's (markActionLogCall) while every server applies the
+// stamp, and none before. The sending server checks the gate itself, not
+// only the leader: in a rollout the servers upgrade before the leader, and
+// a leader on a build from before the action log has no admitActionLog, so
+// it would put a stamp in the log as it came; the servers on the new build
+// would write its event and the others would not, and their logs would
+// differ. Only a command with a call or a stamp reads the gate, so a
+// sandbox write pays nothing.
+func (c *Cluster) outgoingActionLogStamp(ctx context.Context, cmd command) command {
+	if cmd.ActionLogStamp == nil && ActionLogCallFrom(ctx) == nil {
+		return cmd
+	}
+	if c.actionLogOn() != nil {
+		cmd.ActionLogStamp = nil
+		return cmd
+	}
+	return markActionLogCall(ctx, cmd)
+}
+
 // markActionLogCall puts an InApply call's stamp on cmd, as markQuotaAdmit
 // puts its mark: before the command is encoded, so it rides every forward
 // to the leader. A stamp the command already has (the brake's own) keeps

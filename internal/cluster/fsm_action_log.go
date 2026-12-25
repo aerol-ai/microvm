@@ -706,6 +706,12 @@ func (c *Cluster) actionLogStamp(ev ActionLogEvent, now time.Time) *ActionLogEve
 // stamps the time. ErrActionLogOff, or ErrClusterVersion before every
 // server applies the op, means no event was written, as none should be.
 func (c *Cluster) AppendActionLog(ctx context.Context, ev ActionLogEvent) error {
+	// Checked here too, not only on the leader: a leader on a build from
+	// before the action log would take the op from this server, and the
+	// servers' logs would differ (outgoingActionLogStamp).
+	if err := c.actionLogOn(); err != nil {
+		return err
+	}
 	return c.applyCommand(ctx, command{Op: opActionLog, ActionLog: &actionLogOp{Kind: actionLogKindAppend, Event: &ev}})
 }
 

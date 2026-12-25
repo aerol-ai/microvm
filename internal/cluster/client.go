@@ -1787,7 +1787,7 @@ func (c *Cluster) applyCommand(ctx context.Context, cmd command) error {
 		return err
 	}
 	cmd = markQuotaAdmit(ctx, cmd)
-	cmd = markActionLogCall(ctx, cmd)
+	cmd = c.outgoingActionLogStamp(ctx, cmd)
 	payload, err := encodeCommand(cmd)
 	if err != nil {
 		return fmt.Errorf("cluster: encode command: %w", err)
