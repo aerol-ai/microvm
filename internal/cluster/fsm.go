@@ -76,7 +76,8 @@ const (
 	// (fsm_cutoff_shares.go) and 69 opCutoffWindow (fsm_cutoff_window.go);
 	// 70 is opActionLog (fsm_action_log.go); 71 is opUncarryAPITokens
 	// (fsm_token_uncarry.go); 72 is opConfirmRestoredPlacements
-	// (restore_holds.go).
+	// (restore_holds.go); 73 is opRegisterCutoff (fsm_cutoff_register.go;
+	// a placeholder).
 	opRegisterSnapshotNode opCode = 29 // record which node holds a snapshot's image (name → node, cluster-wide)
 	opForgetSnapshotNode   opCode = 30 // drop a snapshot's name → node entry (on delete / node death)
 )
@@ -359,6 +360,8 @@ type command struct {
 	TokenUncarry *identity.TokenUncarry `json:"token_uncarry,omitempty"`
 	// RestoredConfirm carries opConfirmRestoredPlacements (restore_holds.go).
 	RestoredConfirm *RestoredPlacementsConfirm `json:"restored_confirm,omitempty"`
+	// CutoffRegister carries opRegisterCutoff (fsm_cutoff_register.go).
+	CutoffRegister *CutoffRegisterCommand `json:"cutoff_register,omitempty"`
 }
 
 type reservationCommand struct {
@@ -1288,14 +1291,15 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 	// same log position. Reads used to prune with the reading server's clock,
 	// which made servers disagree once apply stopped reading the clock (C1).
 	f.pruneExpiredPendingReservationsLocked(now)
-
 	res := f.applyOpLocked(cmd, log, now)
 	f.recordStampedActionLocked(cmd, log.Index, res)
 	return res
 }
 
 // applyOpLocked applies one decoded entry; apply holds the lock, and writes
-// the entry's action-log stamp after it.
+// the entry's action-log stamp after it. The cut-off register op also runs
+// opPlace's and opCancelReserve's applies through it, under the same lock
+// and index, instead of copying them; only the outer entry is stamped.
 func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) interface{} {
 	switch cmd.Op {
 	case opPlace:
@@ -2314,6 +2318,8 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		return f.applyCutoffShareOpLocked(cmd, log.Index)
 	case opCutoffWindow:
 		return f.applyCutoffWindowLocked(cmd, log.Index)
+	case opRegisterCutoff:
+		return f.applyCutoffRegisterLocked(cmd, log, now)
 	case opSetOperatorVersion:
 		result, err := f.applySetOperatorVersionLocked(cmd)
 		if err != nil {
