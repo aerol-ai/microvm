@@ -639,26 +639,41 @@ func TestCellLimitsRollThreeServers(t *testing.T) {
 	}
 }
 
-// A transfer that answers with the same leader is not taken for one.
+// A transfer that answers with the same leader is not taken for one, and
+// neither is one that answers no error and no leader: today's server never
+// does (Cluster.TransferLeadership returns a leader or an error), but an
+// older one or a proxy answering {} must not get the leader's pod ended
+// with the move never confirmed.
 func TestCellLimitsRollLeaderStaysLeader(t *testing.T) {
-	c := controlOnlyCluster()
-	c.Status.Version = c.Spec.Version
-	g := newCellRig(t, c,
-		server("prod-server-0", v1.StateServing), server("prod-server-1", v1.StateServing), server("prod-server-2", v1.StateServing),
-		limitsPod("prod-server-0", "pod-0", trialEnv("50", "2")...), limitsPod("prod-server-1", "pod-1"), limitsPod("prod-server-2", "pod-2"))
-	g.api.members = voters("prod-server-0", "prod-server-0", "prod-server-1", "prod-server-2")
-	if err := g.r.syncCellLimits(context.Background(), g.c, sameLeader{g.api}, liveNodes(t, g), g.api.members, true, true); err != nil {
-		t.Fatal(err)
-	}
-	if st, msg := g.cond(t); st != "False/Waiting" || !strings.Contains(msg, "prod-server-0 still leads after the leadership transfer") || g.podUID(t, "prod-server-0") != "pod-0" {
-		t.Fatalf("condition = %s %q, pod %q", st, msg, g.podUID(t, "prod-server-0"))
+	for name, answer := range map[string]upgradewire.LeaderTransferResponse{
+		"the same leader": {Leader: "prod-server-0", Term: 3},
+		"no leader":       {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := controlOnlyCluster()
+			c.Status.Version = c.Spec.Version
+			g := newCellRig(t, c,
+				server("prod-server-0", v1.StateServing), server("prod-server-1", v1.StateServing), server("prod-server-2", v1.StateServing),
+				limitsPod("prod-server-0", "pod-0", trialEnv("50", "2")...), limitsPod("prod-server-1", "pod-1"), limitsPod("prod-server-2", "pod-2"))
+			g.api.members = voters("prod-server-0", "prod-server-0", "prod-server-1", "prod-server-2")
+			if err := g.r.syncCellLimits(context.Background(), g.c, fixedTransfer{g.api, answer}, liveNodes(t, g), g.api.members, true, true); err != nil {
+				t.Fatal(err)
+			}
+			if st, msg := g.cond(t); st != "False/Waiting" || !strings.Contains(msg, "prod-server-0 still leads after the leadership transfer") || g.podUID(t, "prod-server-0") != "pod-0" {
+				t.Fatalf("condition = %s %q, pod %q", st, msg, g.podUID(t, "prod-server-0"))
+			}
+		})
 	}
 }
 
-type sameLeader struct{ *fakeAPI }
+// fixedTransfer answers every leadership transfer with answer and no error.
+type fixedTransfer struct {
+	*fakeAPI
+	answer upgradewire.LeaderTransferResponse
+}
 
-func (s sameLeader) TransferLeadership(context.Context) (upgradewire.LeaderTransferResponse, error) {
-	return upgradewire.LeaderTransferResponse{Leader: "prod-server-0", Term: 3}, nil
+func (f fixedTransfer) TransferLeadership(context.Context) (upgradewire.LeaderTransferResponse, error) {
+	return f.answer, nil
 }
 
 func liveNodes(t *testing.T, g *cellRig) []v1.AerolNode {
