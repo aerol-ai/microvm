@@ -112,9 +112,9 @@ func (c *Cluster) admitTeamQuotaCommand(cmd command) error {
 }
 
 // applyQuotaAdmittedEncodedLocal is applyReservationEncodedLocal for a
-// promote or spec write that can grow a team, or a create's promote on a
-// cell with limits (cell_limits.go): the same admission lock and ledger,
-// the checks, then the append.
+// promote or spec write that can grow a team, a create's promote on a cell
+// with limits, or any place on a cell with a sandbox cap (cell_limits.go):
+// the same admission lock and ledger, the checks, then the append.
 func (c *Cluster) applyQuotaAdmittedEncodedLocal(ctx context.Context, payload []byte, cmd command) error {
 	return c.applyAdmittedEncodedLocal(ctx, payload, cmd, func() error {
 		return c.admitQuotaWrite(cmd)

@@ -92,8 +92,8 @@ type admissionHold struct {
 	asks         []teamQuotaAsk
 	// promoteID is the sandbox of a place that went through admission: a
 	// create's promote with no reservation before it (opPlace with
-	// QuotaAdmit), or, with a sandbox cap on, an unmarked place of an ID
-	// with no row. The cell's sandbox cap counts it like a held reservation
+	// QuotaAdmit), or, with a sandbox cap on, any place. The cell's sandbox
+	// cap counts it like a held reservation once its ID has no row
 	// (cell_limits.go).
 	promoteID string
 	// unknown: the commit's outcome is unknown, so the hold stays until the

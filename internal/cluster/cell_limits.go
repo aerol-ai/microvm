@@ -26,15 +26,21 @@ import (
 // refused. A cap lowered below the count therefore refuses new creates and
 // nothing else.
 //
-// A place with no create mark is counted only when it would add a row.
-// For a row that exists (a reserved row's promote, a boot replay, a
-// failover move) it adds nothing, and it stays on the plain path. For an
-// ID with no row, the cap counts it, whoever sends it: a worker's own place
-// of a new sandbox, and the reconcile pass placing a create still in
-// flight (assertClusterOwnership) would each add a row past the cap
-// otherwise. The cost: at the cap, a replay of a row the FSM lost (an
-// orphan claim after a restore) is refused until the cap is raised or a
-// sandbox is deleted. Team quotas still pass unmarked places.
+// With a sandbox cap on, every place goes through admission, marked or
+// not, whoever sends it. One for a row that exists (a reserved row's
+// promote, a boot replay, a failover move) adds nothing and passes at any
+// cap. One for an ID with no row (a worker's own place of a new sandbox,
+// the reconcile pass placing a create still in flight in
+// assertClusterOwnership) adds a row, and the cap counts it. The row is
+// looked for only under the admission lock, and the ledger holds the
+// place's ID until its entry settles: if the row's delete commits between
+// the place's admission and its apply, the place re-creates the row, and
+// the held ID keeps that slot from the next create. A row check before the
+// lock would let the place skip the ledger, and the cell end one over.
+// Costs: in a capped cell every promote takes the admission lock (held for
+// the check, not the commit), and at the cap a replay of a row the FSM
+// lost (an orphan claim after a restore) is refused until the cap is
+// raised or a sandbox is deleted. Team quotas still pass unmarked places.
 
 var (
 	// ErrCellSandboxLimit is a create past the cell's sandbox cap.
@@ -84,26 +90,14 @@ func cellSandboxAdds(cmd command) []string {
 
 // takesCellLimitAdmission reports whether a place must go through the
 // leader's admission path for the cell limits. Reservations always do. A
-// marked promote does whenever a cell limit is on. An unmarked place does
-// when a sandbox cap is on and its ID has no row: it would add one. The
-// row check runs before the admission lock only to keep the plain path for
-// rows that exist; under the lock, cellSandboxCount counts by ID again.
+// marked promote does whenever a cell limit is on. With a sandbox cap on,
+// every place does: whether it adds a row is decided under the lock
+// (cellSandboxCount), never before it.
 func (c *Cluster) takesCellLimitAdmission(cmd command) bool {
 	if cmd.Op != opPlace || !c.cellLimitsOn() {
 		return false
 	}
-	if cmd.QuotaAdmit {
-		return true
-	}
-	return c.cfg.ClusterMaxSandboxes > 0 && !c.fsm.hasPlacement(cmd.SandboxID)
-}
-
-// hasPlacement reports whether id has a placement row.
-func (f *placementFSM) hasPlacement(id string) bool {
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	_, ok := f.placements[id]
-	return ok
+	return cmd.QuotaAdmit || c.cfg.ClusterMaxSandboxes > 0
 }
 
 // admitCellLimits is the leader's cell-limit answer for cmd. It runs under

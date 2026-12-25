@@ -91,8 +91,10 @@ func TestTakesCellLimitAdmission(t *testing.T) {
 		// cap counts it, whoever sends it.
 		{"cap on, unmarked place of a new ID", config.Config{ClusterMaxSandboxes: 5}, unmarked("sb-new"), true},
 		// For a row that exists (a promote of a reserved row, a replay, a
-		// move) it adds nothing: the plain path.
-		{"cap on, unmarked place of a row", config.Config{ClusterMaxSandboxes: 5}, unmarked("sb-row"), false},
+		// move) too: whether it adds a row is decided under the lock, so a
+		// delete that commits first cannot slip it past the ledger
+		// (TestCellSandboxCapHeldPlaceOfADeletedRow).
+		{"cap on, unmarked place of a row", config.Config{ClusterMaxSandboxes: 5}, unmarked("sb-row"), true},
 		{"trial alone, unmarked place of a new ID", config.Config{ClusterTrial: true}, unmarked("sb-new"), false},
 		{"off, unmarked place of a new ID", config.Config{}, unmarked("sb-new"), false},
 		// Reservations always take the admission path (applyCommand).
@@ -616,6 +618,107 @@ func TestCellSandboxCapCountsUnmarkedNewRows(t *testing.T) {
 	if n := len(bc.leader.fsm.snapshot()); n != limit {
 		t.Fatalf("the FSM holds %d rows with cap %d", n, limit)
 	}
+}
+
+// Review of #2130 round 2 (R2-P3-1): a place of a row that exists still
+// goes through admission, so the ledger holds its ID until it settles. If
+// the row's delete commits after the place is admitted and before it
+// applies, the place re-creates the row, and the held ID keeps that slot:
+// a create admitted in between is refused. The steps are forced in the
+// order the race needs: the place's admission, the delete, a create, then
+// the place's commit, held behind the leader's log-store gate while one
+// more create tries. Before, the place took the plain path on a row check
+// made before the lock, held nothing, and cap 2 ended with 3 rows.
+func TestCellSandboxCapHeldPlaceOfADeletedRow(t *testing.T) {
+	const limit = 2
+	bc := newReserveTestCluster(t, 0, 64)
+	c := bc.leader
+	c.cfg.ClusterMaxSandboxes = limit
+	ctx := context.Background()
+	spec := &models.CreateSandboxRequest{Image: "alpine", CPU: 0.25, MemoryMB: 64}
+	// The reserves also run the term's first admission barrier, so none
+	// runs while the place below holds its enqueue lock.
+	for i := range limit {
+		if err := c.ReserveOnTarget(ctx, fmt.Sprintf("sb-%d", i), bc.target, spec, PlacementSecrets{}, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inc, err := MintIncarnationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := command{Op: opPlace, SandboxID: "sb-1", OwnerNodeID: bc.target.NodeID, Spec: spec,
+		IncarnationID: inc, StampUnixNano: time.Now().UnixNano()}
+	payload, err := encodeCommand(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refusedAtCap := func(id string) {
+		t.Helper()
+		if err := c.ReserveOnTarget(ctx, id, bc.target, spec, PlacementSecrets{}, time.Minute); !errors.Is(err, ErrCellSandboxLimit) {
+			t.Fatalf("create %s = %v, want the cap", id, err)
+		}
+	}
+
+	// 1. The leader routes the place to admission and admits it, as
+	// applyQuotaAdmittedEncodedLocal does: its row exists, so it adds
+	// nothing at the cap.
+	if !c.takesCellLimitAdmission(cmd) {
+		t.Fatal("a place of an existing row took the plain path: the ledger holds nothing for it")
+	}
+	hold, enqueued, err := c.admitHold(cmd, func() error { return c.admitQuotaWrite(cmd) })
+	if err != nil {
+		t.Fatalf("a place of an existing row at the cap = %v, want admitted", err)
+	}
+	defer enqueued()
+
+	// 2. The row's delete commits before the place reaches raft.
+	if err := c.CancelReservation(ctx, "sb-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.fsm.get("sb-1"); ok {
+		t.Fatal("sb-1 has a row after its cancel")
+	}
+
+	// 3. The slot the delete freed is the held place's.
+	refusedAtCap("sb-new-1")
+
+	// 4. The place is proposed, and its commit stops at the leader's log
+	// store: in flight, its row gone. It still holds the slot.
+	gate := newStoreGate()
+	bc.leaderStore.gate.Store(gate)
+	defer gate.open()
+	placed := make(chan error, 1)
+	go func() {
+		_, _, err := c.applyEncodedLocalOutcome(ctx, payload, enqueued, func(o admissionOutcome) { c.settleHold(hold, o) })
+		placed <- err
+	}()
+	select {
+	case <-gate.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the place never reached the leader's log")
+	}
+	refusedAtCap("sb-new-2")
+	gate.open()
+	if err := <-placed; err != nil {
+		t.Fatalf("the place's commit: %v", err)
+	}
+
+	// The place re-created the row: the cell is at its cap, not over it,
+	// and the hold is gone.
+	if _, ok := c.fsm.get("sb-1"); !ok {
+		t.Fatal("the place did not re-create sb-1")
+	}
+	if n := len(c.fsm.snapshot()); n != limit {
+		t.Fatalf("the FSM holds %d rows with cap %d", n, limit)
+	}
+	c.reservationAdmissionMu.Lock()
+	held := c.admission.heldSandboxes()
+	c.reservationAdmissionMu.Unlock()
+	if len(held) != 0 {
+		t.Fatalf("held %v after the place settled, want none", held)
+	}
+	refusedAtCap("sb-new-3")
 }
 
 // Review of #2130 (P3-1): a join whose caller goes away right after it
