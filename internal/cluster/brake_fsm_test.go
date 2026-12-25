@@ -7,39 +7,21 @@ import (
 	"io"
 	"reflect"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/hashicorp/raft"
 )
 
-// brakeTestLog is an ActionLog that keeps one event per Seq, as the 4g
-// outbox must, and counts every call.
-type brakeTestLog struct {
-	mu     sync.Mutex
-	calls  int
-	events map[uint64]ActionLogEvent
-}
-
-func (l *brakeTestLog) Record(ev ActionLogEvent) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.calls++
-	if l.events == nil {
-		l.events = map[uint64]ActionLogEvent{}
+// brakeReleaseEvents is the brake-release events in f's action log.
+func brakeReleaseEvents(f *placementFSM) []ActionLogEvent {
+	var out []ActionLogEvent
+	for _, e := range f.actionLogSince(0, 0).Events {
+		if e.Action == ActionLogBrakeRelease {
+			out = append(out, e)
+		}
 	}
-	l.events[ev.Seq] = ev
-}
-
-func (l *brakeTestLog) snapshot() (int, map[uint64]ActionLogEvent) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	out := make(map[uint64]ActionLogEvent, len(l.events))
-	for k, v := range l.events {
-		out[k] = v
-	}
-	return l.calls, out
+	return out
 }
 
 var brakeT0 = time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
@@ -48,11 +30,14 @@ func setBrakeCmd(held bool, reason string, at time.Time) command {
 	return command{Op: opSetBrake, Brake: &BrakeChange{Held: held, Reason: reason, At: at, Dead: 3, Workers: 4}}
 }
 
+// releaseBrakeCmd is a release stamped as the leader of a remote cell
+// stamps it (ReleaseBrake).
 func releaseBrakeCmd(by, reason string, at time.Time, nodes ...string) command {
 	if len(nodes) == 0 {
 		nodes = []string{"w-1"}
 	}
-	return command{Op: opReleaseBrake, BrakeRelease: &BrakeRelease{By: by, Reason: reason, At: at, Until: at.Add(5 * time.Minute), Nodes: nodes}}
+	return command{Op: opReleaseBrake, BrakeRelease: &BrakeRelease{By: by, Reason: reason, At: at, Until: at.Add(5 * time.Minute), Nodes: nodes},
+		ActionLogStamp: &ActionLogEvent{Action: ActionLogBrakeRelease, Actor: by, Target: "cluster", Reason: reason, At: at, Nodes: nodes}}
 }
 
 // brakeLogs is one brake history: hold, a refused release with no reason,
@@ -83,11 +68,10 @@ func brakeLogs(t *testing.T) []*raft.Log {
 // TestBrakeFSMOps pins the two ops' apply: a hold and a free change state
 // only when they change it; a release needs a reason and a held brake, is
 // stamped with its Raft index, and is a no-op while one is in force; each
-// release that lands writes one action-log event.
+// release that lands writes one action-log event in its own apply, and a
+// refused release or a retry writes none.
 func TestBrakeFSMOps(t *testing.T) {
 	f := newPlacementFSM()
-	log := &brakeTestLog{}
-	f.setActionLog(log)
 
 	if got := applyDenyLogAt(t, f, 1, releaseBrakeCmd("alice", "why", brakeT0)); !errors.Is(asError(got), ErrBrakeNotHeld) {
 		t.Fatalf("release of a free brake = %v", got)
@@ -127,11 +111,11 @@ func TestBrakeFSMOps(t *testing.T) {
 	if !reflect.DeepEqual(rec.ReleasedNodes, map[string]time.Time{"w-1": brakeT0.Add(16 * time.Minute)}) {
 		t.Fatalf("released nodes = %v", rec.ReleasedNodes)
 	}
-	calls, events := log.snapshot()
-	if calls != 2 || len(events) != 2 {
-		t.Fatalf("action log: %d calls, events %+v", calls, events)
+	events := brakeReleaseEvents(f)
+	if len(events) != 2 {
+		t.Fatalf("action log: events %+v", events)
 	}
-	if ev := events[12]; ev.Actor != "alice" || ev.Action != ActionLogBrakeRelease || ev.Reason != "the cell's AZ is gone" ||
+	if ev := events[0]; ev.RaftIndex != 12 || ev.Phase != ActionLogPhaseInApply || ev.Actor != "alice" || ev.Action != ActionLogBrakeRelease || ev.Reason != "the cell's AZ is gone" ||
 		ev.Target != "cluster" || !ev.At.Equal(brakeT0.Add(time.Minute)) || !reflect.DeepEqual(ev.Nodes, []string{"w-1"}) {
 		t.Fatalf("first event = %+v", ev)
 	}
@@ -153,8 +137,6 @@ func TestBrakeFSMOps(t *testing.T) {
 // refused.
 func TestBrakeFSMReleaseByNode(t *testing.T) {
 	f := newPlacementFSM()
-	log := &brakeTestLog{}
-	f.setActionLog(log)
 	apply := func(i uint64, cmd command) any { return applyDenyLogAt(t, f, i, cmd) }
 	apply(1, setBrakeCmd(true, BrakeReasonUnheard, brakeT0))
 
@@ -222,50 +204,45 @@ func TestBrakeFSMReleaseByNode(t *testing.T) {
 	if got := apply(9, empty); !errors.Is(asError(got), ErrBrakeNotHeld) {
 		t.Fatalf("a release naming no node = %v", got)
 	}
-	if calls, _ := log.snapshot(); calls != 4 {
-		t.Fatalf("action log calls = %d, want one per changed release (4)", calls)
+	if got := len(brakeReleaseEvents(f)); got != 4 {
+		t.Fatalf("action log events = %d, want one per changed release (4)", got)
 	}
 }
 
 // TestBrakeFSMReplayAndSnapshot: a server that replays the log, and one
-// restored from a snapshot, hold the same brake; the replay writes each
-// release's event again under the same Seq, so a log keyed on Seq holds
-// one event each. A snapshot from a cluster that never used the brake
-// carries none, as before it.
+// restored from a snapshot, hold the same brake and the same action log,
+// event for event and hash for hash. A snapshot from a cluster that never
+// used the brake carries none, as before it.
 func TestBrakeFSMReplayAndSnapshot(t *testing.T) {
 	logs := brakeLogs(t)
 	a := newPlacementFSM()
-	aLog := &brakeTestLog{}
-	a.setActionLog(aLog)
 	for _, l := range logs {
 		a.Apply(l)
+	}
+	want := a.actionLogSince(0, 0)
+	if got := brakeReleaseEvents(a); len(got) != 2 {
+		t.Fatalf("release events = %+v, want 2", got)
 	}
 
 	// A server that replays the whole log.
 	replayed := newPlacementFSM()
-	rLog := &brakeTestLog{}
-	replayed.setActionLog(rLog)
 	for _, l := range logs {
 		replayed.Apply(l)
 	}
 	if !reflect.DeepEqual(replayed.brakeRecord(), a.brakeRecord()) {
 		t.Fatalf("replay = %+v, want %+v", replayed.brakeRecord(), a.brakeRecord())
 	}
-	_, aEvents := aLog.snapshot()
-	calls, rEvents := rLog.snapshot()
-	if calls != 2 || !reflect.DeepEqual(rEvents, aEvents) {
-		t.Fatalf("replay events: %d calls %+v, want %+v", calls, rEvents, aEvents)
+	if got := replayed.actionLogSince(0, 0); !reflect.DeepEqual(got, want) {
+		t.Fatalf("replay log = %+v, want %+v", got, want)
 	}
 
 	// A server restored from a snapshot taken after the first release
-	// replays the rest: the same brake, and only the later event.
+	// replays the rest: the same brake, and the same log.
 	mid := newPlacementFSM()
 	for _, l := range logs[:3] {
 		mid.Apply(l)
 	}
 	resumed := newPlacementFSM()
-	mLog := &brakeTestLog{}
-	resumed.setActionLog(mLog)
 	if err := resumed.Restore(io.NopCloser(persistFSM(t, mid))); err != nil {
 		t.Fatal(err)
 	}
@@ -275,8 +252,8 @@ func TestBrakeFSMReplayAndSnapshot(t *testing.T) {
 	if !reflect.DeepEqual(resumed.brakeRecord(), a.brakeRecord()) {
 		t.Fatalf("resumed = %+v, want %+v", resumed.brakeRecord(), a.brakeRecord())
 	}
-	if calls, events := mLog.snapshot(); calls != 1 || !reflect.DeepEqual(events[16], aEvents[16]) {
-		t.Fatalf("resumed events: %d calls %+v", calls, events)
+	if got := resumed.actionLogSince(0, 0); !reflect.DeepEqual(got, want) {
+		t.Fatalf("resumed log = %+v, want %+v", got, want)
 	}
 
 	restored := newPlacementFSM()

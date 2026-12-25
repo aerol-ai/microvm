@@ -321,6 +321,12 @@ type command struct {
 	BrakeRelease *BrakeRelease `json:"brake_release,omitempty"`
 	// OperatorVersion carries opSetOperatorVersion (operator_skew.go).
 	OperatorVersion *OperatorVersionRecord `json:"operator_version,omitempty"`
+	// ActionLog carries opActionLog. ActionLogStamp, on any other op, is the
+	// action-log event its apply writes once it took the change
+	// (fsm_action_log.go); only the leader puts one in an entry
+	// (admitActionLog).
+	ActionLog      *actionLogOp    `json:"action_log,omitempty"`
+	ActionLogStamp *ActionLogEvent `json:"action_log_stamp,omitempty"`
 }
 
 type reservationCommand struct {
@@ -756,10 +762,12 @@ type placementFSM struct {
 	rollout        *RolloutRecord
 	rolloutVersion uint64
 	// brake is the mass-death brake's record (brake.go, snapshotted).
-	// actionLog is the seam the brake release writes its event to; it is
-	// this server's, not replicated state, and nil writes nothing.
-	brake     BrakeRecord
-	actionLog ActionLog
+	brake BrakeRecord
+	// actionLog is the action log's outbox (fsm_action_log.go,
+	// snapshotted); actionLogBytes is what its events count against the
+	// byte cap, worked out again on a restore.
+	actionLog      ActionLogOutbox
+	actionLogBytes int
 	// operatorVersion is the release the customer's operator last
 	// reported (operator_skew.go, snapshotted); nil when none did.
 	operatorVersion *OperatorVersionRecord
@@ -1223,6 +1231,14 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 	// which made servers disagree once apply stopped reading the clock (C1).
 	f.pruneExpiredPendingReservationsLocked(now)
 
+	res := f.applyOpLocked(cmd, log, now)
+	f.recordStampedActionLocked(cmd, log.Index, res)
+	return res
+}
+
+// applyOpLocked applies one decoded entry; apply holds the lock, and writes
+// the entry's action-log stamp after it.
+func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) interface{} {
 	switch cmd.Op {
 	case opPlace:
 		if cmd.hasSecretUpdate() {
@@ -2223,6 +2239,8 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 		return f.applySetBrakeLocked(cmd)
 	case opReleaseBrake:
 		return f.applyReleaseBrakeLocked(cmd, log.Index)
+	case opActionLog:
+		return f.applyActionLogLocked(cmd, log.Index)
 	case opSetOperatorVersion:
 		result, err := f.applySetOperatorVersionLocked(cmd)
 		if err != nil {
@@ -4431,6 +4449,11 @@ type fsmSnapshotPayload struct {
 	// as nil, none reported. Nothing writes it until every server applies
 	// opSetOperatorVersion (operatorSkewFSMOpsVersion).
 	OperatorVersion *OperatorVersionRecord
+	// ActionLog is the action log's outbox (fsm_action_log.go). Optional:
+	// an older snapshot decodes it as nil, a cell that never wrote an
+	// event. Nothing writes it until every server applies opActionLog
+	// (actionLogFSMOpsVersion).
+	ActionLog *ActionLogOutbox
 }
 
 type placementSnapshotRow struct {
@@ -4529,6 +4552,7 @@ func (f *placementFSM) Snapshot() (raft.FSMSnapshot, error) {
 		rollout:            rollout,
 		brake:              brake,
 		operatorVersion:    cloneOperatorVersion(f.operatorVersion),
+		actionLog:          f.actionLogSnapshotLocked(),
 		recoveryStore:      f.recoveryStore,
 		recoveryRefs:       recoveryRefs,
 		guard:              beginRecoverySnapshot(f.recoveryStore),
@@ -4652,6 +4676,7 @@ func (f *placementFSM) restoreSnapshot(raw []byte) error {
 	f.restoreRolloutLocked(payload.ActiveVersion, payload.Rollout)
 	f.restoreBrakeLocked(payload.Brake)
 	f.restoreOperatorVersionLocked(payload.OperatorVersion)
+	f.restoreActionLogLocked(payload.ActionLog)
 	f.auditACLs = make(map[string]AuditACL, len(payload.AuditACLs))
 	f.auditACLLatest = make(map[string]string)
 	f.auditACLBySandbox = make(map[string]map[string]struct{})
@@ -4825,6 +4850,7 @@ type fsmSnapshot struct {
 	rollout            *RolloutRecord
 	brake              BrakeRecord
 	operatorVersion    *OperatorVersionRecord
+	actionLog          *ActionLogOutbox
 	recoveryStore      placementRecoveryStore
 	recoveryRefs       []string
 	// guard is the store's Put tracking this snapshot began; Release ends
@@ -4879,6 +4905,7 @@ func (s *fsmSnapshot) Persist(sink raft.SnapshotSink) (err error) {
 		Rollout:            s.rollout,
 		Brake:              s.brakePayload(),
 		OperatorVersion:    s.operatorVersion,
+		ActionLog:          s.actionLog,
 	}); err != nil {
 		_ = sink.Cancel()
 		return fmt.Errorf("fsmSnapshot: encode: %w", err)
