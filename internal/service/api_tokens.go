@@ -46,6 +46,10 @@ var (
 	// ErrAPITokenClusterVersion is a token write before every Raft server
 	// runs a build that applies token ops (409).
 	ErrAPITokenClusterVersion = errors.New("not every server supports API tokens yet: upgrade every server first")
+	// ErrAPITokenUncarryGeneration is an uncarry the leader could not pin
+	// to the cell's current generation: it has none yet, or it changed
+	// while the call ran (409). Retry once the cell's id is settled.
+	ErrAPITokenUncarryGeneration = errors.New("the cell's generation id is not settled yet: retry the uncarry")
 	// ErrAPITokensUnavailable is a token write whose outcome is unknown or
 	// that could not reach the leader (503). After a create, the token may
 	// exist without its secret: list tokens, find it by name, revoke it by

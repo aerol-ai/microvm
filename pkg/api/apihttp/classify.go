@@ -458,6 +458,8 @@ func Classify(err error) Classification {
 		return Classification{Status: http.StatusForbidden, Message: service.ErrAPITokenOperatorSuccessorOnly.Error()}
 	case errors.Is(err, service.ErrAPITokenClusterVersion):
 		return Classification{Status: http.StatusConflict, Message: service.ErrAPITokenClusterVersion.Error()}
+	case errors.Is(err, service.ErrAPITokenUncarryGeneration):
+		return Classification{Status: http.StatusConflict, Message: err.Error()}
 	case errors.Is(err, service.ErrAPITokensUnavailable):
 		// The write may have committed (a leader change mid-apply): say how
 		// to recover, never the raw cluster error.

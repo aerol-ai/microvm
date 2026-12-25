@@ -96,7 +96,7 @@ func TestUncarryAPITokens(t *testing.T) {
 		err  error
 		want error
 	}{
-		{cluster.ErrTokenUncarryGeneration, ErrAPITokenInvalid},
+		{cluster.ErrTokenUncarryGeneration, ErrAPITokenUncarryGeneration},
 		{identity.ErrTokenUncarryInvalid, ErrAPITokenInvalid},
 		{cluster.ErrClusterVersion, ErrAPITokenClusterVersion},
 		{errors.New("no leader"), ErrAPITokensUnavailable},

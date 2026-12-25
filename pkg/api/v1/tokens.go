@@ -71,7 +71,9 @@ func (h *handlers) revokeToken(w http.ResponseWriter, r *http.Request) {
 }
 
 // tokenUncarryRequest is the body of POST /v1/cluster/tokens/uncarry: the
-// token ids to lift from the carry of the current cell generation, or all.
+// token ids to lift from the carry, or all. The record is written for the
+// current cell generation, but all lifts every carried token on each
+// node, from this restore or an earlier one (review P3-6 on #2117).
 type tokenUncarryRequest struct {
 	IDs []string `json:"ids,omitempty"`
 	All bool     `json:"all,omitempty"`

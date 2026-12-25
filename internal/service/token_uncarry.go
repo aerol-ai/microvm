@@ -53,7 +53,12 @@ func (s *Service) UncarryAPITokens(ctx context.Context, ids []string, all bool) 
 	}
 	resp, err := c.WriteAPIToken(ctx, cluster.APITokenWriteRequest{Uncarry: &cluster.TokenUncarryRequest{IDs: clean, All: all}})
 	if err != nil {
-		if errors.Is(err, cluster.ErrTokenUncarryGeneration) || errors.Is(err, identity.ErrTokenUncarryInvalid) {
+		// The id unsettled is a state that passes, not a bad request
+		// (review P3-4 on #2117).
+		if errors.Is(err, cluster.ErrTokenUncarryGeneration) {
+			return identity.TokenUncarry{}, fmt.Errorf("%w: %v", ErrAPITokenUncarryGeneration, err)
+		}
+		if errors.Is(err, identity.ErrTokenUncarryInvalid) {
 			return identity.TokenUncarry{}, fmt.Errorf("%w: %v", ErrAPITokenInvalid, err)
 		}
 		return identity.TokenUncarry{}, clusterAPITokenError(err)

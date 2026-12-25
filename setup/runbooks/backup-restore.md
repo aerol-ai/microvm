@@ -239,8 +239,9 @@ minutes:
   node's database, so restarting the node keeps it.
 - A node that never saw a revoke (a pod started after it) does not carry
   it. So still follow steps 1 to 4 below.
-- A restart is safe at any time, and steps 5 and 6 are not needed for
-  tokens. Instead, wait until
+- Once a node has confirmed the new id, a restart is safe, and steps 5
+  and 6 are not needed for tokens. A node restarted before its confirm
+  had no copy to carry from, so steps 1 to 4 still cover it. Wait until
   `aerolvm_cluster_generation_resetting{key="tokens"}` is 0 on every
   gateway and worker.
 - To let a carried token work again, run `aerolvm token uncarry <tok_id>`.
