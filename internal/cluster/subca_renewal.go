@@ -66,7 +66,7 @@ func (c *Cluster) subCATrust() (subCATrust, error) {
 // cell does not use.
 func (tr subCATrust) checkCurrent(chain []*x509.Certificate) error {
 	cur := chain[0]
-	if err := verifyCAChain(tr.roots, chain); err != nil {
+	if err := verifyCAChain(tr.roots, chain, time.Now()); err != nil {
 		return fmt.Errorf("the current certificate does not chain to the cluster's root: %w", err)
 	}
 	if tr.self == nil || tr.self.CheckSignatureFrom(cur) != nil {
@@ -78,13 +78,14 @@ func (tr subCATrust) checkCurrent(chain []*x509.Certificate) error {
 	return nil
 }
 
-// verifyCAChain verifies chain[0], a CA, up to roots through the rest.
-func verifyCAChain(roots *x509.CertPool, chain []*x509.Certificate) error {
+// verifyCAChain verifies chain[0], a CA, up to roots through the rest, as
+// of at.
+func verifyCAChain(roots *x509.CertPool, chain []*x509.Certificate, at time.Time) error {
 	inter := x509.NewCertPool()
 	for _, c := range chain[1:] {
 		inter.AddCert(c)
 	}
-	_, err := chain[0].Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}})
+	_, err := chain[0].Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter, CurrentTime: at, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}})
 	return err
 }
 
@@ -193,14 +194,23 @@ func (c *Cluster) SignSubCARenewal(ctx context.Context, caller string, req subca
 	if err := subcawire.CheckRenewal(csr, current[0], issued[0]); err != nil {
 		return subcawire.Renewal{}, false, subCARefused(err)
 	}
-	if err := subcawire.CheckStarted(issued[0], time.Now()); err != nil {
+	now := time.Now()
+	if err := subcawire.CheckStarted(issued[0], now); err != nil {
 		return subcawire.Renewal{}, false, subCARefused(err)
 	}
 	tr, err := c.subCATrust()
 	if err != nil {
 		return subcawire.Renewal{}, false, err
 	}
-	if err := verifyCAChain(tr.roots, issued); err != nil {
+	// A CA whose clock runs a little fast signs a certificate that starts
+	// a little ahead. CheckStarted bounds how far; the chain is checked as
+	// of its start, so the customer's side and the leader take the same
+	// certificates (the cell installs it once it has started).
+	at := now
+	if issued[0].NotBefore.After(at) {
+		at = issued[0].NotBefore
+	}
+	if err := verifyCAChain(tr.roots, issued, at); err != nil {
 		return subcawire.Renewal{}, false, subCARefused(fmt.Errorf("the signed certificate does not chain to the cluster's root: %w", err))
 	}
 	return c.proposeSubCARenewal(ctx, caller, SubCARenewalStep{Step: subCAStepSign, ID: cur.ID, Certificate: cert})

@@ -1287,8 +1287,9 @@ func TestSubCATwoYearsInARow(t *testing.T) {
 func TestCellGaugeFromTheServersCopy(t *testing.T) {
 	ctx := context.Background()
 	p := newSubCAPKI(t, 30*24*time.Hour)
+	renewedCert := p.renew(nil)
 	renewed := p.caSecret()
-	renewed.Data[corev1.TLSCertKey] = []byte(certPEM(p.renew(nil), p.root))
+	renewed.Data[corev1.TLSCertKey] = []byte(certPEM(renewedCert, p.root))
 	forbidden := func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 		if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == issuerGVK {
 			return apierrors.NewForbidden(schema.GroupResource{Group: "cert-manager.io", Resource: "issuers"}, key.Name, errors.New("no"))
@@ -1307,6 +1308,8 @@ func TestCellGaugeFromTheServersCopy(t *testing.T) {
 		{name: "not a CA issuer", objs: []client.Object{caIssuer("")}, want: p.sub.NotAfter},
 		{name: "no Issuer", want: p.sub.NotAfter},
 		{name: "renewed, a server still on the old copy", objs: []client.Object{caIssuer(subCASecretName), renewed}, want: p.sub.NotAfter},
+		// The server on the old copy is the one that stops first.
+		{name: "one server on the renewed copy, one on the old", objs: []client.Object{nodeCertSecret(t, "prod-server-2", renewedCert, p.subKey)}, want: p.sub.NotAfter},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := cellCluster()

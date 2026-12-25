@@ -283,7 +283,9 @@ func TestSubCARenewalOnOneNodeCluster(t *testing.T) {
 		t.Fatalf("installed before signed = %v", err)
 	}
 
-	signed := p.renew(t, nil)
+	// Signed by a CA whose clock runs two minutes fast: within ClockSkew,
+	// so the leader takes it, as the customer's side does.
+	signed := p.renew(t, func(c *x509.Certificate) { c.NotBefore = time.Now().Add(2 * time.Minute) })
 	b, changed, err := c.SignSubCARenewal(ctx, "token:enroll", subcawire.CertificateBody{ID: a.ID, Certificate: signed})
 	if err != nil || !changed || b.State() != subcawire.StateSigned || b.Certificate != signed {
 		t.Fatalf("sign = %+v %v %v", b, changed, err)
