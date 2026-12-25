@@ -120,10 +120,26 @@ Set `SB_RAFT_WAL_DIR` to the log's folder if they refuse yours.
    afterwards and wait for `/health` (skip it with wrapped custody until
    `sandboxd key verify` passes).
 
+   The database and the Raft log go where the restored env files tell
+   sandboxd to open them. The database goes to `SB_DB_PATH`. The Raft log
+   goes to `SB_RAFT_DATA_DIR`, or, when that is not set, to the `raft`
+   folder beside the database. A Kubernetes server pod uses
+   `/var/lib/sandboxd/db/state.db` and `/var/lib/sandboxd/db/raft`. The
+   restore writes each one only to a clean absolute path inside
+   `/var/lib/sandboxd`, not over a server key file, and not one inside the
+   other. If the backup names any other place, the restore refuses before
+   it changes anything, and the error names the path and the rule it
+   breaks. Restore such a backup by hand.
+
+   Run as a user other than root (a Kubernetes pod), the restore cannot
+   change the mode of `/etc/sandboxd` when it is the pod volume's mount
+   point. It leaves that folder's mode alone, says so, and goes on.
+
    A replacement node that already ran a fresh install has a database and a
-   Raft log of its own. The command moves `state.db` (with its `-wal` and
-   `-shm` files) and `raft/` aside as `*.pre-restore-<time>` before it
-   extracts, so the restored ones are never mixed with them. The server key
+   Raft log of its own. The command moves the database (with its `-wal` and
+   `-shm` files) and the Raft folder aside as `*.pre-restore-<time>`, in
+   the places above, before it extracts, so the restored ones are never
+   mixed with them. The server key
    goes with the database: the node comes back with the archive's key files
    and none of its own. A fresh install's `credential_encryption.key`,
    `.ring` or `.wrapped` that the archive replaces, or that does not fit the

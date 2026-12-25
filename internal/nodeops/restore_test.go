@@ -34,7 +34,7 @@ func restore(t *testing.T, o RestoreOptions) (RestoreResult, string, error) {
 // database, and two Raft logs in one directory are not one log. What it
 // replaces is moved aside, not deleted.
 func TestRestoreReplacesTheDatabaseAndRaftLog(t *testing.T) {
-	src := newNode(t, "SB_NODE_ID=node-a\n")
+	src := newDefaultNode(t, "SB_NODE_ID=node-a\n")
 	makeDB(t, filepath.Join(src.lib, "state.db"), "restored")
 	write(t, filepath.Join(src.lib, "raft", "log-old-node"), "old")
 	archive := src.backup(t, BackupOptions{}).Output
@@ -145,7 +145,7 @@ func TestRestoreBringsTheArchivesKeySet(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			src := newNode(t, tc.srcEnv)
+			src := newDefaultNode(t, tc.srcEnv)
 			makeDB(t, filepath.Join(src.lib, "state.db"), "x")
 			for f, body := range tc.srcKeys {
 				write(t, filepath.Join(src.lib, "keys", f), body)
@@ -360,7 +360,7 @@ func TestRestoreNeverWritesThroughANodeLink(t *testing.T) {
 // Into the node itself: refused while sandboxd runs; with --start, sandboxd
 // is started and waited on.
 func TestRestoreIntoTheLiveNode(t *testing.T) {
-	src := newNode(t, "SB_API_PORT=9999\n")
+	src := newDefaultNode(t, "SB_API_PORT=9999\n")
 	makeDB(t, filepath.Join(src.lib, "state.db"), "x")
 	archive := src.backup(t, BackupOptions{}).Output
 
