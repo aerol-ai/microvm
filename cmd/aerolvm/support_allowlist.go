@@ -442,7 +442,7 @@ var supportEventReasons = supportWords(
 	"UpgradeIsRemote", "UpgradeNotStarted", "UpgradePrepare", "UpgradePrepared", "UpgradePrepareSkipped",
 	"Upgrading", "VersionBehind", "VersionWaits",
 	// The orchestrator sub-CA's renewal (subca_renewal.go).
-	"SubCANodeCertsReissued", "SubCARenewalByHand", "SubCARenewalNeedsSigning", "SubCARenewalOvertaken",
+	"SubCANodeCertsReissued", "SubCARenewalByHand", "SubCARenewalMoved", "SubCARenewalNeedsSigning", "SubCARenewalOvertaken",
 	"SubCARenewalRefused", "SubCARenewalRequested", "SubCARenewalSigned", "SubCARenewalWaits", "SubCARenewed",
 	"Pending", "Joining", "Serving", "Restarting", "Draining", "Decommissioning", "Removed",
 	"Suspect", "Dead", "Maintenance",

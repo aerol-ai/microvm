@@ -43,7 +43,9 @@ import (
 const (
 	// SubCARenewalPath: GET answers the renewal (404 when there never was
 	// one). POST (RequestBody) asks for one; while one is open, it answers
-	// that one and starts nothing.
+	// that one and starts nothing. The exception: an open one that cannot
+	// be installed over this request's current one (Stranded); this
+	// request replaces it.
 	SubCARenewalPath = "/v1/cluster/sub-ca-renewal"
 	// SubCARenewalCertificatePath: POST (CertificateBody) hands in the
 	// signed certificate. The same certificate again answers the same.
@@ -237,6 +239,60 @@ func CheckRenewal(csr *x509.CertificateRequest, current, issued *x509.Certificat
 		return fmt.Errorf("the signed certificate ends %s, not after the current one (%s)", issued.NotAfter.UTC().Format("2006-01-02"), current.NotAfter.UTC().Format("2006-01-02"))
 	}
 	return NoWider(issued, current)
+}
+
+// Stranded reports whether the open renewal r cannot be installed over
+// current, the certificate the cell's CA Secret holds now. Only then may a
+// request for current replace r (the cell's operator asks, the leader
+// agrees); otherwise r is still the one to finish, whatever current is.
+// Both sides ask this one function, so they never disagree.
+//
+// A signed renewal is stranded when its certificate fails CheckRenewal
+// against current, the check the cell's operator runs before it installs.
+// So a person who renews by hand on the same key, with a certificate that
+// ends sooner, strands nothing: the signed one still goes in over it. Nor
+// does one that ends as late or later: r's own certificate, put in with
+// "installed" still to come, or a newer one (overtaken: the operator
+// closes r). Nor, ever, does r's own current certificate: the CA did not
+// move, and should the signed one fail the check against it, the operator
+// refuses it and says so for a person to act on; a new request would hide
+// that.
+//
+// A pending renewal is stranded when no certificate the cell would take
+// for it could pass that check. The cell takes one only on r's key, under
+// r's current name and from r's current CA (CheckRenewal against
+// r.Current), so another key, name or CA in current strands it. Whatever
+// else may differ waits for the signed certificate, where the check is
+// exact.
+//
+// A record it cannot read is not stranded: it stays, as every open
+// renewal did before a request could replace one.
+func Stranded(r Renewal, current *x509.Certificate) bool {
+	if current == nil || r.State() == StateInstalled {
+		return false
+	}
+	own, err := ParseChain(r.Current)
+	if err != nil || own[0].Equal(current) {
+		return false
+	}
+	csr, err := ParseCSR(r.CSR)
+	if err != nil {
+		return false
+	}
+	if r.Certificate != "" {
+		issued, err := ParseChain(r.Certificate)
+		if err != nil || !issued[0].NotAfter.After(current.NotAfter) {
+			return false
+		}
+		return CheckRenewal(csr, current, issued[0]) != nil
+	}
+	// The signed one will carry own's authority key ID when own has one;
+	// with none, only the issuer's name is known.
+	otherCAKey := len(own[0].AuthorityKeyId) > 0 && len(current.AuthorityKeyId) > 0 &&
+		!bytes.Equal(own[0].AuthorityKeyId, current.AuthorityKeyId)
+	return CheckRequest(csr, current) != nil ||
+		!bytes.Equal(own[0].RawSubject, current.RawSubject) ||
+		!bytes.Equal(own[0].RawIssuer, current.RawIssuer) || otherCAKey
 }
 
 // ClockSkew is how far ahead of a side's clock a new certificate may

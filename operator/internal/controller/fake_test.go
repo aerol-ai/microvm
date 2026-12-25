@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sort"
 	"strconv"
@@ -72,6 +73,11 @@ type fakeAPI struct {
 	subCA      *subcawire.Renewal
 	subCAErr   error
 	subCACalls []string
+	// subCAKeeps: the leader keeps an open renewal a request would
+	// replace (a server on an older build). subCAInstalledErr refuses
+	// only the installed call (the operator stopped before it).
+	subCAKeeps        bool
+	subCAInstalledErr error
 
 	// auditExport answers AuditExport by node; auditExportErr answers a
 	// node it lacks (nil: a 404).
@@ -406,13 +412,18 @@ func (f *fakeAPI) RequestSubCARenewal(_ context.Context, req subcawire.RequestBo
 		return subcawire.Renewal{}, err
 	}
 	// As the leader: an open renewal, or the installed one's own request
-	// again, is answered as it is; anything else opens a new one.
+	// again, is answered as it is; anything else opens a new one. An open
+	// one that cannot be installed over this current one
+	// (subcawire.Stranded) is replaced, unless subCAKeeps (a server on an
+	// older build).
 	id := subcawire.RenewalID(csr, current[0])
-	if f.subCA == nil || f.subCA.State() == subcawire.StateInstalled && f.subCA.ID != id {
+	if f.subCA == nil || f.subCA.State() == subcawire.StateInstalled && f.subCA.ID != id ||
+		f.subCA.ID != id && !f.subCAKeeps && subcawire.Stranded(*f.subCA, current[0]) {
 		f.subCA = &subcawire.Renewal{ID: id, CSR: req.CSR, Current: req.Current, RequestedAt: 1}
 	}
 	return *f.subCA, nil
 }
+
 func (f *fakeAPI) SignSubCARenewal(_ context.Context, req subcawire.CertificateBody) (subcawire.Renewal, error) {
 	f.subCACalls = append(f.subCACalls, "sign")
 	if f.subCAErr != nil {
@@ -426,8 +437,8 @@ func (f *fakeAPI) SignSubCARenewal(_ context.Context, req subcawire.CertificateB
 }
 func (f *fakeAPI) SubCARenewalInstalled(_ context.Context, id string) (subcawire.Renewal, error) {
 	f.subCACalls = append(f.subCACalls, "installed")
-	if f.subCAErr != nil {
-		return subcawire.Renewal{}, f.subCAErr
+	if f.subCAErr != nil || f.subCAInstalledErr != nil {
+		return subcawire.Renewal{}, errors.Join(f.subCAErr, f.subCAInstalledErr)
 	}
 	if f.subCA == nil || f.subCA.ID != id {
 		return subcawire.Renewal{}, &aerolapi.Error{Status: http.StatusNotFound}
