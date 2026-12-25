@@ -230,6 +230,7 @@ var newerSchemaMigrations = []schemaMigration{
 		}
 		return nil
 	}},
+	{number: 22, name: "cell_generation", n1Safe: true, applyTx: createCellGenerationTable},
 }
 
 // ErrSchemaFromNewerRelease is Open's error for a database on which a newer

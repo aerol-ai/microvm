@@ -14,6 +14,10 @@
 #             the agent cannot write, and the egress container reads
 #             /run/aerolvm only; the pod has no two-way mount and no shared
 #             process namespace; the runtime container runs the signed helper
+#   caddyadmin with the edge: Caddy's admin socket and its folder are
+#             Caddy's (0220, 0750), the agent opens it as uid 65531 through
+#             the edge's group from its image, nothing listens on :2019, and
+#             an ephemeral container without the group is refused
 #   sandboxes a runc and a gVisor sandbox: create, exec, a file copied in and
 #             out, the worker's ports and the Kubernetes API refused (C24)
 #   egress    no network (--block-network) and an allow list (--allow-host)
@@ -56,7 +60,7 @@ fi
 k() { kubectl --context "kind-$cluster" -n "$namespace" "$@"; }
 node="$(k get pod "$pod" -o jsonpath='{.spec.nodeName}')"
 steps=("$@")
-[[ ${#steps[@]} -eq 0 ]] && steps=(shape sandboxes egress hostport mount hosts restarts verify f8)
+[[ ${#steps[@]} -eq 0 ]] && steps=(shape caddyadmin sandboxes egress hostport mount hosts restarts verify f8)
 
 failed=0
 pass() { echo "PASS $*"; }
@@ -172,6 +176,56 @@ step_shape() {
   local hp
   hp="$(helper_pid)"
   check "shape: the runtime container runs the verified helper (pid ${hp:-none})" test -n "$hp"
+}
+
+# Caddy's admin API is on a unix socket (charts/aerolvm
+# aerolvm.caddyAdminSocket). The agent image has no curl, so the client is
+# perl-base's IO::Socket::UNIX: it prints the status line of GET <path>,
+# or why it could not connect.
+admin_get='my ($sock, $path) = @ARGV; my $s = IO::Socket::UNIX->new(Peer => $sock) or do { print "refused: $!\n"; exit 1 }; print $s "GET $path HTTP/1.0\r\nHost: localhost\r\n\r\n"; my $l = <$s>; print defined $l ? $l : "no answer\n";'
+# admin_probe <uid>: an ephemeral container in the worker pod, from the
+# agent's image, run as <uid> and mounting the admin socket's volume where
+# the agent does. Prints what admin_get printed there.
+admin_probe() {
+  local uid="$1" name="admin-probe-$1-$RANDOM" img pull patch
+  img="$(k get pod "$pod" -o jsonpath='{.spec.containers[?(@.name=="agent")].image}')"
+  pull="$(k get pod "$pod" -o jsonpath='{.spec.containers[?(@.name=="agent")].imagePullPolicy}')"
+  patch="$(jq -nc --arg n "$name" --arg i "$img" --arg p "$pull" --arg c "$admin_get" --argjson u "$uid" \
+    '{spec: {ephemeralContainers: [{name: $n, image: $i, imagePullPolicy: $p,
+      command: ["perl", "-MIO::Socket::UNIX", "-e", $c, "/run/aerolvm-caddy/admin.sock", "/config/admin"],
+      securityContext: {runAsUser: $u, runAsGroup: $u, runAsNonRoot: true, allowPrivilegeEscalation: false,
+        readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}, seccompProfile: {type: "RuntimeDefault"}},
+      volumeMounts: [{name: "caddy-admin", mountPath: "/run/aerolvm-caddy"}]}]}}')"
+  if ! k patch pod "$pod" --subresource ephemeralcontainers --type strategic -p "$patch" >/dev/null; then
+    echo "the ephemeral container was not added"
+    return
+  fi
+  for _ in $(seq 1 60); do
+    [[ -n "$(k get pod "$pod" -o jsonpath="{.status.ephemeralContainerStatuses[?(@.name==\"$name\")].state.terminated.exitCode}")" ]] && break
+    sleep 1
+  done
+  k logs "$pod" -c "$name" 2>&1 | tail -1
+}
+step_caddyadmin() {
+  if ! k get svc aerolvm-edge >/dev/null 2>&1; then
+    echo "SKIP caddyadmin: no edge (AEROL_K8S_EDGE=1); Caddy is the edge's"
+    return
+  fi
+  local dir=/run/aerolvm-caddy sock=/run/aerolvm-caddy/admin.sock got
+  got="$(agent stat -c '%a %u:%g' "$dir" 2>&1)"
+  check "caddyadmin: the socket's folder is Caddy's, mode 0750 ($got)" test "$got" = "750 65532:65532"
+  got="$(agent stat -c '%a %u:%g' "$sock" 2>&1)"
+  check "caddyadmin: the socket is Caddy's, mode 0220 ($got)" test "$got" = "220 65532:65532"
+  # From the agent image's /etc/group: the pod gives no container groups.
+  got="$(agent id -G 2>&1)"
+  check "caddyadmin: the agent (uid 65531) is in the edge's group 65532 ($got)" bash -c '[[ " $1 " == *" 65532 "* ]]' _ "$got"
+  got="$(agent perl -MIO::Socket::UNIX -e "$admin_get" "$sock" /config/admin 2>&1 | tr -d '\r')"
+  check "caddyadmin: the agent opens the socket ($got)" bash -c '[[ "$1" == "HTTP/1."?" 200 "* ]]' _ "$got"
+  check "caddyadmin: nothing answers on 127.0.0.1:2019" agent bash -c '! (exec 3<>/dev/tcp/127.0.0.1/2019) 2>/dev/null'
+  got="$(admin_probe 65531 | tr -d '\r')"
+  check "caddyadmin: another container run as 65531 opens it too ($got)" bash -c '[[ "$1" == "HTTP/1."?" 200 "* ]]' _ "$got"
+  got="$(admin_probe 65530 | tr -d '\r')"
+  check "caddyadmin: a container without the group (uid 65530) is refused ($got)" bash -c '[[ "$1" == "refused: Permission denied"* ]]' _ "$got"
 }
 
 step_sandboxes() {

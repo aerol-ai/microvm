@@ -91,11 +91,15 @@ type GuestReleaseResponse struct {
 }
 
 // IdentityTokenSignResponse is the signed token and its claims, which the
-// owner records in its audit log.
+// owner records in its audit log. A remote cell's gateway also sends
+// KeyEntry: the signing key's entry, signed by the data ring
+// (pkg/signedkey), which the worker checks the token with. A server sends
+// none.
 type IdentityTokenSignResponse struct {
-	Token  string               `json:"token"`
-	KeyID  string               `json:"key_id"`
-	Claims cloudidentity.Claims `json:"claims"`
+	Token    string               `json:"token"`
+	KeyID    string               `json:"key_id"`
+	Claims   cloudidentity.Claims `json:"claims"`
+	KeyEntry []byte               `json:"key_entry,omitempty"`
 }
 
 // ServerSigningRecord is this server's copy of the record (fsm_server_signing.go).

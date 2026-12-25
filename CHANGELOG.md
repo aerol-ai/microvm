@@ -15,12 +15,12 @@ timeline
     September 2026 : 3 releases : v0.5.6 to v0.6.0
     October 2026 : 8 releases : v0.6.1 to v0.6.8
     November 2026 : 13 releases : v0.6.9 to v0.7.7
-    December 2026 : 6 releases : v0.7.8 to v0.7.13
+    December 2026 : 7 releases : v0.7.8 to v0.7.14
 ```
 
 | Release line | Releases | Dates | Latest |
 |---|---|---|---|
-| [0.7](#07-release-line) | 14 | Nov 10, 2026 to Dec 19, 2026 | [v0.7.13](#v0713-the-eks-stack-works-again-and-fixes-for-growing-shrinking-and-upgrading-clusters) |
+| [0.7](#07-release-line) | 15 | Nov 10, 2026 to Dec 25, 2026 | [v0.7.14](#v0714-security-release-for-v0713-and-earlier) |
 | [0.6](#06-release-line) | 14 | Sep 28, 2026 to Nov 9, 2026 | [v0.6.13](#v0613-cluster-writes-that-never-hang-creates-right-after-a-leader-change-and-a-mirror-fallback-for-terraform-nodes) |
 | [0.5](#05-release-line) | 7 | Jun 1, 2026 to Sep 28, 2026 | [v0.5.7](#v057-dependency-updates) |
 | [0.4](#04-release-line) | 1 | May 28, 2026 | [v0.4.1](#v041-firecracker-runtime-wiring) |
@@ -30,11 +30,52 @@ timeline
 
 ## 0.7 release line
 
-### v0.7.13: the EKS stack works again, and fixes for growing, shrinking and upgrading clusters
+### v0.7.14: security release for v0.7.13 and earlier
+
+*December 25, 2026* · [Full notes](https://github.com/aerol-ai/microvm/releases/tag/v0.7.14)
+
+> **This is a security release for v0.7.13 and every earlier release. Upgrade every node.** It has four hardening fixes and no new features. Read the upgrade notes first: one kind of request is now refused, and a cluster setting is new.
+
+**Security advisories**
+
+This release fixes the problems in these two advisories:
+
+- [GHSA-x955-w24h-hjw7](https://github.com/aerol-ai/microvm/security/advisories/GHSA-x955-w24h-hjw7): the sandbox catch-all route could be made to connect to loopback and internal cluster addresses (v0.6.0 to v0.7.13).
+- [GHSA-99jw-gq77-qrp8](https://github.com/aerol-ai/microvm/security/advisories/GHSA-99jw-gq77-qrp8): a team user could create a sandbox with a cluster node's host powers (cluster installs, v0.7.0 to v0.7.13).
+
+**Highlights**
+
+- **Cluster nodes check the calls they pass to each other.** A node now checks a call that another node passed on to it before it acts on it, so the call runs only with the rights of the caller who sent it. (#2016)
+- **Only servers take part in Raft.** Raft is how the servers keep the cluster's shared state. A server now takes Raft connections only from servers, both when it accepts a connection and when it opens one. A certificate that names the worker or ingress role, or that belongs to a node the cluster admitted as one, is refused. On a cluster made with `cluster-sign-node.sh`, worker and ingress certificates are refused only after you run `sandboxd adopt`. (#2027)
+- **Sandbox links reach only sandboxes.** With ingress proxy routing (on by default), the Caddy route that takes a sandbox link to its sandbox now goes only to a sandbox's own address, never to a loopback or link-local address. With the Caddy that AerolVM ships, it also never goes to an address of the machine itself. Each node rewrites its routes once, the next time `sandboxd` starts. (#2066)
+- **Caddy's admin API moves to a Unix socket.** On a machine you set up with `install.sh`, running `install.sh` again moves Caddy's admin API from a TCP port to a Unix socket, `/run/aerolvm-caddy/admin.sock`, that only Caddy and `sandboxd` can open. Caddy keeps all of its routes during the move, so sandbox links keep working. (#2077)
+
+**Before you upgrade:**
+
+- **Upgrade every node.** In a cluster you can upgrade nodes in any order: an upgraded node works with nodes that still run v0.7.13.
+- **Requests whose `Connection` header names a kept header are refused.** A request whose `Connection` header names `Authorization`, `X-API-KEY`, `Cookie`, `Sec-WebSocket-Protocol`, or any header that starts with `X-Cluster-` or `X-Aerol` now gets `400`. The AerolVM SDKs and CLI never send such a header. If your own client or proxy sets `Connection`, check that it names only headers such as `keep-alive`, `close` or `Upgrade`. The metric `aerolvm_api_connection_header_refused_total` counts these refusals.
+- **Caddy's admin API, on machines you set up with `install.sh`:**
+  - Running `install.sh` again, with the same command and flags, moves Caddy's admin API to the Unix socket. Until you do, the node keeps the TCP port and works as before. A new install uses the socket from the start.
+  - `install.sh --config-only`, `sandboxd upgrade node` and `aerolvm upgrade` keep the address Caddy has now, except for a move to an older release (below). So a node you upgrade only with `aerolvm upgrade` stays on the TCP port.
+  - When `install.sh` hands the new files to `sandboxd upgrade node`, the node moves to the socket only after that upgrade succeeds. If the upgrade fails, the node stays on the TCP port.
+  - A move back to a release from before the socket, such as `aerolvm upgrade rollback` or `sandboxd upgrade node --rollback`, first moves the admin API back to the TCP port, so the older `sandboxd` can reach Caddy.
+  - The Helm chart keeps Caddy's admin API on a TCP port inside each pod for now.
+- **A new setting for clusters, `SB_CLUSTER_RAFT_REQUIRE_ROLE`, off by default.**
+  - Certificates made with `cluster-sign-node.sh` (Terraform's `one_line_join = false`) name no role. A server still takes them, so these clusters keep working after the upgrade. While the cluster has no record of such a node, each of its connections adds 1 to `aerolvm_cluster_raft_legacy_cert_handshakes_total`, a warning is logged at most once a minute, and after an hour the `SandboxdClusterRaftLegacyCertificates` alert fires.
+  - To fix that, run `sudo sandboxd adopt` on the first server, then on each other server. The warnings stop once the cluster has a record of each node. From then on, each node renews its certificate when two thirds of its life is gone (60 days for a 90-day certificate), and the new certificate names its role.
+  - **Turn `SB_CLUSTER_RAFT_REQUIRE_ROLE=true` on only after every server whose certificate came from `cluster-sign-node.sh` has logged `cluster: node cert renewed` since you ran `sandboxd adopt`.** The warnings stopping is not the signal: they stop as soon as the cluster has a record of each node, long before the certificates are renewed.
+  - **Turning it on too early stops a server from starting.** With it on, a server refuses certificates that name no role, and a server whose own certificate does not name the server role refuses to start, with the reason in its log.
+  - Turn it on one server at a time: set it, restart that server, and check that it is back in the cluster before you go on to the next one.
+  - Refused Raft connections add 1 to `aerolvm_cluster_raft_peer_refusals_total`, whose `key` label gives the reason, and the `SandboxdClusterRaftPeerRefused` alert fires when the count keeps rising.
+  - Certificates from join commands, and every cluster node certificate on Kubernetes, already name their role.
+- **On the EKS stack,** update the stack and set **AerolVM version** to `0.7.14`.
+- **On Kubernetes with the Helm chart,** run `helm upgrade` with `--version 0.7.14`.
+
+### v0.7.13: the EKS stack bug fixes, and fixes for growing, shrinking and upgrading clusters
 
 *December 19, 2026* · [Full notes](https://github.com/aerol-ai/microvm/releases/tag/v0.7.13)
 
-This release makes the one-click EKS stack work again. It fixes how a cluster grows, shrinks and upgrades its workers, mostly on Kubernetes. It also fixes a delete that could answer 404 and leave its sandbox running, and a create that could fail when another sandbox on the same worker was being destroyed.
+This release makes the one-click EKS bug fixes. It fixes how a cluster grows, shrinks and upgrades its workers, mostly on Kubernetes. It also fixes a delete that could answer 404 and leave its sandbox running, and a create that could fail when another sandbox on the same worker was being destroyed.
 
 - **The "Launch Stack" button for EKS works again.** No stack from v0.7.8 to v0.7.12 could be made, even with good inputs: AWS CodeBuild refused the installer because it was too big. The installer now fits. The stack also checks its settings in about a minute, before it makes anything that costs money, and says what is wrong and how to fix it. Before, a bad setting failed 10 to 20 minutes in. A few account problems are still found later. (#1874, #1875)
 - **Each EKS worker holds more sandboxes.** On Kubernetes, a worker counted its CPU in whole cores, so it rounded 2.7 CPUs down to 2. An m7i.xlarge worker now takes 24 default sandboxes, up from 18. (#1879)

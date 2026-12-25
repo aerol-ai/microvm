@@ -2293,6 +2293,11 @@ type Config struct {
 	ClusterOrchestratorFile    string
 	ClusterLinkEntryListenAddr string
 	ClusterLinkEndpoints       []string
+	// ClusterGatewaySignerSecret is the Secret, in the gateway's own
+	// namespace, that a remote cell's gateways keep their token signing
+	// state in (internal/gatewaysigner), SB_CLUSTER_GATEWAY_SIGNER_SECRET.
+	// The chart makes it. Only a remote gateway takes the setting.
+	ClusterGatewaySignerSecret string
 	// ClusterLinkLanes, SB_CLUSTER_LINK_LANES on an orchestrator node, is
 	// how many link sessions one gateway may hold to it (1 to
 	// MaxLinkLanes); 0 means the cluster package's default, 4.

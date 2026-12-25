@@ -183,9 +183,11 @@ audit:
     # namespace a node runs in, with these annotations
     # (eks.amazonaws.com/role-arn), and runs every node under it; the role
     # reaches each pod's agent container only. That account holds no
-    # Kubernetes rights. A gateway with cluster.agentSandboxAPI keeps its
-    # own, <cluster>-gateway, which holds that API's two rights and gets the
-    # same annotations: trust it in the role too. (EKS Pod Identity is not
+    # Kubernetes rights. A gateway with cluster.agentSandboxAPI, or in a
+    # remote cell (cluster.orchestrator.remote), keeps its own,
+    # <cluster>-gateway, which holds that API's two rights or the signing
+    # Secret's, and gets the same annotations: trust it in the role too.
+    # (EKS Pod Identity is not
     # supported: the workers' egress NetworkPolicy keeps them off its agent's
     # link-local address.)
     serviceAccount:
@@ -1002,6 +1004,14 @@ cluster:
     gatewayRef: {}
     nodeSelector: {}
     tolerations: []
+    # A remote cell (orchestrator.remote) only: keep gateways off the
+    # machines that run sandboxes: the workers', and in pod mode
+    # (install.mode: pod) the sandbox pods'. The gateways hold the keys
+    # that sign sandbox tokens (the <cluster>-gateway-signer Secret), and
+    # sandboxes run other people's code. preferred: the scheduler avoids it when it
+    # can; required: never; none: no rule. The sure way is a node pool for
+    # gateways alone, through nodeSelector and tolerations above.
+    workerAntiAffinity: preferred
   # One worker pod per machine, sized to the machine (§8.1). For example:
   #   - name: gvisor-general
   #     runtimes: [gvisor]

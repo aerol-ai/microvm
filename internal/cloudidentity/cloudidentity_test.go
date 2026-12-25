@@ -674,6 +674,24 @@ func TestKeyRecordCheckPrivate(t *testing.T) {
 	if err := broken.CheckPrivate(ks[0]); !errors.Is(err, ErrKeyMismatch) {
 		t.Fatalf("an unreadable public key: %v", err)
 	}
+	if pub, err := rec.PublicKey(); err != nil || !pub.Equal(&ks[0].PublicKey) {
+		t.Fatalf("PublicKey = %v", err)
+	}
+	if _, err := broken.PublicKey(); err == nil {
+		t.Fatal("PublicKey read an unreadable JWK")
+	}
+}
+
+// A rotation that comes too early says which key waits and when to try
+// again, the same words from a server and a gateway.
+func TestKeyRecordNotReady(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	next := KeyRecord{ID: "next-kid", NotBeforeUnixNano: now.Add(90 * time.Second).UnixNano()}
+	err := next.NotReady(now)
+	want := "cloudidentity: the next signing key has not been published long enough to sign: key next-kid is in the JWKS and may sign from 2023-11-14T22:14:50Z (in 1m30s); rotate again then"
+	if !errors.Is(err, ErrNextKeyNotReady) || err.Error() != want {
+		t.Fatalf("NotReady = %q", err)
+	}
 }
 
 // A confidential guest's token carries its sandbox as an AWS session tag

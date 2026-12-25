@@ -1,0 +1,76 @@
+{{- if include "aerolvm.remoteCell" . }}
+{{- $name := .Values.cluster.name }}
+{{- $ns := .Release.Namespace }}
+{{- $secret := include "aerolvm.gatewaySignerSecret" . }}
+# A remote cell's token signing state (plans/managed-sandbox-plane.md
+# Phase 4b): the keys that sign sandbox tokens stay with this install's
+# gateways and never cross to the orchestrator, not even sealed. The
+# gateways keep them in this one Secret, sealed by the data ring, so they
+# outlive every gateway pod and a link cut does not touch them. Workers
+# never read it: they hold the data ring, and with the seed too a worker
+# could sign a token for any sandbox.
+#
+# The chart makes it empty; the first gateway writes the state. Helm never
+# writes its data, so an upgrade keeps what the gateways wrote, and the
+# keep policy leaves it on uninstall. Never `helm upgrade --force`: that
+# remakes the Secret empty, and the gateways would make new keys, ending
+# every sandbox token issued so far.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $secret }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+type: Opaque
+---
+# The gateways' one right on it: read and update this Secret by name. No
+# list, watch, create or delete, and no other Secret. A worker's account is
+# bound to nothing here.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $secret }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: [{{ $secret | quote }}]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $secret }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $secret }}
+subjects:
+  - { kind: ServiceAccount, name: {{ $name }}-gateway, namespace: {{ $ns }} }
+{{- if not .Values.cluster.agentSandboxAPI.enabled }}
+---
+# The gateways' account. With the agent-sandbox API on, that API's
+# template makes it (agent-sandbox-api.yaml).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}-gateway
+  namespace: {{ $ns }}
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+  {{- /* The gateways reach the audit store under this account too. */}}
+  {{- $sa := ((.Values.audit | default dict).credentials | default dict).serviceAccount | default dict }}
+  {{- if and $sa.create $sa.annotations }}
+  annotations:
+    {{- toYaml $sa.annotations | nindent 4 }}
+  {{- end }}
+{{- end }}
+{{- end }}

@@ -111,6 +111,14 @@ type Cluster struct {
 	// voterReconcileStop cancels the auto-voter reconcile goroutine on Close.
 	voterReconcileStop context.CancelFunc
 
+	// cellGen is the generation loop and this server's pending marker
+	// (cell_generation.go).
+	cellGen cellGenerationLoop
+	// cellNode is the id this server's database holds, kept by the
+	// self-confirm, and cellGenSelfStop stops that loop.
+	cellNode        *nodeCellGeneration
+	cellGenSelfStop context.CancelFunc
+
 	// deadOwners tracks per-node "first observed dead" timestamps for the
 	// dead-owner reconciler. Lives on the cluster (not in dead_owner.go) so
 	// Close can stop its loop. See dead_owner.go for the reconciler logic.
@@ -268,7 +276,7 @@ type Cluster struct {
 // New constructs the server-role Cluster for cfg.EnableCluster=true. Caller
 // takes ownership of Close. For worker/ingress-only roles call NewAgent; for
 // cfg.EnableCluster=false call NewNoop.
-func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter) (*Cluster, error) {
+func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter, opts ...Option) (*Cluster, error) {
 	if !cfg.EnableCluster {
 		return nil, errors.New("cluster.New: cfg.EnableCluster is false; use NewNoop")
 	}
@@ -351,6 +359,17 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter) (*
 	// Not caught up from the first instant anything can read the FSM; the
 	// loop that clears it starts at the end of New (startCatchUpWatch).
 	c.catchingUp.Store(true)
+	// The marker setupRaft may have written, before any listener or
+	// gossip: from the first request this server refuses agents and joins
+	// until the put-back history has its new id.
+	if err := c.loadCellGenerationMarker(); err != nil {
+		_ = rn.Close()
+		return nil, fmt.Errorf("cluster.New: %w", err)
+	}
+	if c.cellNode, err = loadNodeCellGeneration(context.Background(), buildOptions(opts).genStore); err != nil {
+		_ = rn.Close()
+		return nil, fmt.Errorf("cluster.New: %w", err)
+	}
 	fsm.recoveryResolver = c.fetchRecoveryBlob
 
 	// Build the cluster-internal HTTPS client + listener when TLS is loaded.
@@ -371,6 +390,7 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter) (*
 			return nil, fmt.Errorf("cluster.New: internal server: %w", err)
 		}
 		is.SetReadIndexHandler(c.LeaderReadIndex)
+		is.SetCellGenerationGate(c)
 		// The FSM exists before the listener, so a deleted node is refused
 		// from the first request, boot window included.
 		is.SetPeerDenyCheck(c.refuseDeniedPeer)
@@ -496,6 +516,8 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter) (*
 
 	c.startJoinService()
 	c.startRollouts()
+	c.startCellGenerationLoop()
+	c.startCellGenerationSelfConfirm()
 
 	// Last: a gateway's first sync reads gossip, Raft and the witness.
 	if err := c.listenLink(cfg.ClusterLinkListenAddr); err != nil {
@@ -1842,6 +1864,23 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 		// free it with no reason, or as a node.
 		return errBrakeOpNotForwardable
 	}
+	if cmd.Op == opSetCellGeneration {
+		// Only a server's own generation loop proposes a new id, on its own
+		// Raft (cell_generation.go); a forwarded one could force every node
+		// in the cell into a reset.
+		return errCellGenerationOpNotForwardable
+	}
+	if cmd.Op == opPutGatewayKeys {
+		// Proposed only by this leader's gateway-keys route, after it
+		// checked the caller is a gateway and the cell serves the link; a
+		// raw forward, even a server's, would skip both.
+		return errGatewayKeysNotForwardable
+	}
+	if cmd.Op == opSignInProposal || cmd.Op == opApproveSignIn {
+		// Proposed only by this leader's sign-in routes, after they
+		// checked the caller and the link; a raw forward would skip both.
+		return errSignInNotForwardable
+	}
 	// What no peer may forward is refused above; what only a server may
 	// propose is refused here, by the sender's admitted role.
 	sender, role, err := c.checkPeerProposal(ctx, cmd)
@@ -2382,10 +2421,10 @@ func (c *Cluster) PlacementsByIDs(ids []string) map[string]Placement {
 // mTLS channel used for forwarded Raft operations; they never substitute a
 // potentially stale local FSM read.
 func (c *Cluster) AuthoritativePlacementsByIDs(ctx context.Context, ids []string) (map[string]Placement, error) {
-	if c == nil || c.fsm == nil || c.raft == nil || c.raft.raft == nil {
+	if c == nil || c.fsm == nil || (c.leaderTermHook == nil && (c.raft == nil || c.raft.raft == nil)) {
 		return nil, errors.New("cluster: authoritative placement read unavailable")
 	}
-	if c.raft.raft.State() == raft.Leader {
+	if leading, _ := c.leaderTerm(); leading {
 		// A new leader's copy can still name the owner from before a
 		// failover, and the reconciler destroys a local copy on that answer.
 		if err := c.LeaderReadReady(ctx); err != nil {
@@ -2393,26 +2432,44 @@ func (c *Cluster) AuthoritativePlacementsByIDs(ctx context.Context, ids []string
 		}
 		return c.fsm.placementsByIDs(ids), nil
 	}
+	var out map[string]Placement
+	if err := c.askLeaderPlacementsByIDs(ctx, ids, PublicInternalPlacementsByIDsPath+"?"+LeaderReadQuery, "authoritative placement read", &out); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = map[string]Placement{}
+	}
+	return out, nil
+}
+
+// askLeaderPlacementsByIDs posts ids to path, the leader's by-ids route
+// with its query, over the node-pinned mTLS channel, and decodes a 200 into
+// out. A 503 (the server asked no longer leads, or refused the read) is
+// ErrNotLeader. what names the read in errors.
+func (c *Cluster) askLeaderPlacementsByIDs(ctx context.Context, ids []string, path, what string, out any) error {
+	if c.raft == nil || c.raft.raft == nil {
+		return ErrNotLeader
+	}
 	ctx, cancel := context.WithTimeout(ctx, controlPlanePlacementRequestTimeout)
 	defer cancel()
 	leader := c.Leader()
 	if leader == "" {
-		return nil, ErrNotLeader
+		return ErrNotLeader
 	}
 	if c.currentInternalClient() == nil || c.gossip == nil {
-		return nil, ErrPeerInternalURLRequired
+		return ErrPeerInternalURLRequired
 	}
 	peerInternal := c.gossip.peerInternalURL(leader)
 	if peerInternal == "" {
-		return nil, ErrPeerInternalURLRequired
+		return ErrPeerInternalURLRequired
 	}
 	payload, err := json.Marshal(placementsByIDsRequest{IDs: ids})
 	if err != nil {
-		return nil, fmt.Errorf("cluster: encode authoritative placement read: %w", err)
+		return fmt.Errorf("cluster: encode %s: %w", what, err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(peerInternal, "/")+PublicInternalPlacementsByIDsPath+"?authoritative=true", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(peerInternal, "/")+path, bytes.NewReader(payload))
 	if err != nil {
-		return nil, fmt.Errorf("cluster: build authoritative placement read: %w", err)
+		return fmt.Errorf("cluster: build %s: %w", what, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	SetPeerNodeIDHeader(req, c.nodeID)
@@ -2421,24 +2478,20 @@ func (c *Cluster) AuthoritativePlacementsByIDs(ctx context.Context, ids []string
 	}
 	resp, err := DoPeer(c.ClientForPeer(leader), req)
 	if err != nil {
-		return nil, fmt.Errorf("cluster: authoritative placement read: %w", err)
+		return fmt.Errorf("cluster: %s: %w", what, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		if resp.StatusCode == http.StatusServiceUnavailable {
-			return nil, ErrNotLeader
+			return ErrNotLeader
 		}
-		return nil, fmt.Errorf("cluster: authoritative placement read: status %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		return fmt.Errorf("cluster: %s: status %d: %s", what, resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
-	var out map[string]Placement
-	if err := decodeControlPlaneJSON(resp.Body, &out); err != nil {
-		return nil, fmt.Errorf("cluster: decode authoritative placement read: %w", err)
+	if err := decodeControlPlaneJSON(resp.Body, out); err != nil {
+		return fmt.Errorf("cluster: decode %s: %w", what, err)
 	}
-	if out == nil {
-		out = map[string]Placement{}
-	}
-	return out, nil
+	return nil
 }
 
 // PlacementVersion returns the FSM's monotonic apply counter — bumps on
@@ -2517,6 +2570,12 @@ func (c *Cluster) Close() error {
 	}
 	if c.voterReconcileStop != nil {
 		c.voterReconcileStop()
+	}
+	if c.cellGen.stop != nil {
+		c.cellGen.stop()
+	}
+	if c.cellGenSelfStop != nil {
+		c.cellGenSelfStop()
 	}
 	if c.deadOwnerLoopStop != nil {
 		c.deadOwnerLoopStop()
