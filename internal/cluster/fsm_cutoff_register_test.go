@@ -889,15 +889,17 @@ func TestCutoffRegisterRefusesMalformed(t *testing.T) {
 			r.View.OwnerRef = strings.Repeat("o", 2*maxCutoffSandboxIDLen+1)
 			r.View.Spec = &models.CreateSandboxRequest{Image: "alpine", Name: QualifiedSandboxName(r.View.OwnerRef, "n")}
 		}),
-		"long URL":                rows(func(r *CutoffRegisterRow) { r.View.OwnerAPIURL = strings.Repeat("u", 2049) }),
-		"long host":               rows(func(r *CutoffRegisterRow) { r.View.OwnerDataPlaneHost = strings.Repeat("h", 2049) }),
-		"keep: no sandbox":        keep(func(k *CutoffKeep) { k.SandboxID = "" }),
-		"keep: no node":           keep(func(k *CutoffKeep) { k.NodeID = "" }),
-		"keep: bad gen":           keep(func(k *CutoffKeep) { k.Expect.Generation = "" }),
-		"keep: half a row":        keep(func(k *CutoffKeep) { k.Expect.Version = 3 }),
-		"keep: half a row 2":      keep(func(k *CutoffKeep) { k.Expect.IncarnationID = "i" }),
-		"keep: no URL":            keep(func(k *CutoffKeep) { k.View.OwnerAPIURL = "" }),
-		"no sender":               {Generation: h.gen, Rows: []CutoffRegisterRow{ok}},
+		"long URL":           rows(func(r *CutoffRegisterRow) { r.View.OwnerAPIURL = strings.Repeat("u", 2049) }),
+		"long host":          rows(func(r *CutoffRegisterRow) { r.View.OwnerDataPlaneHost = strings.Repeat("h", 2049) }),
+		"keep: no sandbox":   keep(func(k *CutoffKeep) { k.SandboxID = "" }),
+		"keep: no node":      keep(func(k *CutoffKeep) { k.NodeID = "" }),
+		"keep: bad gen":      keep(func(k *CutoffKeep) { k.Expect.Generation = "" }),
+		"keep: half a row":   keep(func(k *CutoffKeep) { k.Expect.Version = 3 }),
+		"keep: half a row 2": keep(func(k *CutoffKeep) { k.Expect.IncarnationID = "i" }),
+		"keep: no URL":       keep(func(k *CutoffKeep) { k.View.OwnerAPIURL = "" }),
+		// Closes only: a row would fail on its own WorkerID first, and a
+		// ref to no stored row passes the close check.
+		"no sender":               {Generation: h.gen, Closed: []CutoffRecordRef{{SandboxID: "sb-none", IncarnationID: "i"}}},
 		"a row of another worker": rows(func(r *CutoffRegisterRow) { r.WorkerID = "w2" }),
 	}
 	// Every batch but "no sender" comes from w1, so each case is refused

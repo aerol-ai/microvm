@@ -30,6 +30,15 @@ func TestRecordCutoffOutcome(t *testing.T) {
 		DecidedUnix: decided.Unix()}
 	svc.RecordCutoffOutcome(row)
 	svc.RecordCutoffOutcome(row) // re-sent
+	// Re-sent after a leader change: another server writes the record, so
+	// it differs in the node and only the id and time match.
+	leader2 := &Service{
+		cfg:         config.Config{},
+		logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		cluster:     cluster.NewNoop("srv-2", "", ""),
+		secretAudit: audit,
+	}
+	leader2.RecordCutoffOutcome(row)
 	svc.RecordCutoffOutcome(cluster.CutoffOutcomeEvent{Source: cluster.CutoffSourceAdminKeep,
 		Actor:     cluster.BrakeActor{Kind: "user", ID: "user:alice", Name: "Alice"},
 		SandboxID: "sb-b", IncarnationID: "inc-b", OwnerRef: "team:risk", NodeID: "w2", Outcome: cluster.CutoffKeepKept})
@@ -39,10 +48,10 @@ func TestRecordCutoffOutcome(t *testing.T) {
 			got = append(got, ev)
 		}
 	}
-	if len(got) != 3 {
-		t.Fatalf("records = %d, want 3", len(got))
+	if len(got) != 4 {
+		t.Fatalf("records = %d, want 4", len(got))
 	}
-	first, again, keep := got[0], got[1], got[2]
+	first, again, moved, keep := got[0], got[1], got[2], got[3]
 	if first.EventID != cutoffOutcomeEventID("sb-a", "inc-a", cluster.CutoffOutcomeNameDropped) || !strings.HasPrefix(first.EventID, "co-") ||
 		!first.Time.Equal(decided) || first.Reason != cluster.CutoffOutcomeNameDropped || first.SandboxID != "sb-a" ||
 		first.IncarnationID != "inc-a" || first.OwnerRef != "team:risk" || first.NodeID != "srv-1" ||
@@ -51,6 +60,9 @@ func TestRecordCutoffOutcome(t *testing.T) {
 	}
 	if again.EventID != first.EventID || !again.Time.Equal(first.Time) {
 		t.Fatalf("a re-sent row's record = %+v", again)
+	}
+	if moved.EventID != first.EventID || !moved.Time.Equal(first.Time) || moved.NodeID != "srv-2" {
+		t.Fatalf("a row re-sent to another leader = %+v", moved)
 	}
 	if n := len(dedupeSecretAuditEvents(got)); n != 2 {
 		t.Fatalf("the audit read shows %d records, want 2", n)
