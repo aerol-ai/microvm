@@ -1239,6 +1239,12 @@ failed, and destroying it is the node's own decision, not the cell's
   `Store.DeleteLifetime` and the two secret deletes, and the quiet skip in
   each 9.6 helper. Rows 1 to 7 and 12 hold a restore-held sandbox exactly
   as they hold a journal row.
+- **The leader's move actions ask it too.** Release for a recreate,
+  release for a snapshot and the stop at the deadline all reach
+  `stopOne`, which skips a held id (`move_release` in the skip counter)
+  before any fence or stop, and answers an error. The leader tries any
+  answer but released, gone or refused again on its next pass, so the
+  move waits for the hold to end (review R2-3 on #2079).
 - **The same act-token rule, with no source distinction.** Cell decisions
   are skipped or refused. Local decisions act on a held id with the token
   and close its hold in the same transaction (11.5). No refusal ends a
