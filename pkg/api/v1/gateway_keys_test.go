@@ -154,6 +154,21 @@ func TestGatewayKeysFeed(t *testing.T) {
 	if rr := get(); rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &out) != nil || out.Generation != 3 || string(out.Entries[0]) != "k" {
 		t.Fatalf("feed = %d %s", rr.Code, rr.Body.String())
 	}
+	// The approved file's version a reader names: a number, or a 400.
+	for q, want := range map[string]int{
+		cluster.SignInVersionParam + "=0":   http.StatusOK,
+		cluster.SignInVersionParam + "=7":   http.StatusOK,
+		cluster.SignInVersionParam + "=x":   http.StatusBadRequest,
+		cluster.SignInVersionParam + "=-1":  http.StatusBadRequest,
+		cluster.RevokedMarkParam + "=x.y":   http.StatusBadRequest,
+		cluster.SignInVersionParam + "=1e3": http.StatusBadRequest,
+	} {
+		rr := httptest.NewRecorder()
+		h.clusterInternalGatewayKeys(rr, asRolePeer(httptest.NewRequest(http.MethodGet, cluster.PublicInternalGatewayKeysPath+"?"+q, nil), "wkr-1", cluster.JoinRoleWorker))
+		if rr.Code != want {
+			t.Errorf("%s = %d %s, want %d", q, rr.Code, rr.Body.String(), want)
+		}
+	}
 	stub.stale = true
 	if rr := get(); rr.Code != http.StatusServiceUnavailable {
 		t.Fatalf("a stale server = %d", rr.Code)

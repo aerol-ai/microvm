@@ -72,7 +72,11 @@ func (h *handlers) clusterInternalSignIn(w http.ResponseWriter, r *http.Request)
 		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: this server lost contact with the leader")
 		return
 	}
-	apihttp.WriteJSON(w, http.StatusOK, cell.SignIn())
+	st := cell.SignIn()
+	if r.URL.Query().Get(cluster.SignInCurrentParam) == "1" {
+		st.Proposals = []cluster.SignInProposal{}
+	}
+	apihttp.WriteJSON(w, http.StatusOK, st)
 }
 
 // clusterInternalSignInApprove takes an approval a gateway signed. Only a

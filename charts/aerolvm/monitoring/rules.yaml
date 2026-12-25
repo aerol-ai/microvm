@@ -759,6 +759,31 @@ groups:
           description: "{{ $labels.instance }} refused API token records it could not check ({{ $labels.key }}): it has read no approval key, or no signed revoked-token list, from the gateways since it started. It fails closed, so callers with API tokens get 401 on this node until a gateway answers it. This is an outage, not a security incident."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
 
+      - alert: SandboxdIdentityApprovalRefused
+        expr: |
+          sum by (instance, key) (increase(aerolvm_identity_approval_refused_total{key!~"no_keys|no_cell|no_floor|below_floor"}[15m])) > 0
+          or
+          count by (instance, key) (aerolvm_identity_approval_refused_total{key!~"no_keys|no_cell|no_floor|below_floor"} unless aerolvm_identity_approval_refused_total offset 15m)
+        for: 0m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a node refused an identity file the cell served ({{ $labels.key }})"
+          description: "{{ $labels.instance }} refused an identity file a source served ({{ $labels.key }}): the customer's gateways did not approve it as it stands, or it would take the node back. The node keeps the identity file it uses. Only the orchestrator serves the approved file to the gateways, so treat it as a security incident unless the runbook's known cause applies."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-approval-refused"
+
+      - alert: SandboxdIdentityWaiting
+        expr: max by (instance) (aerolvm_identity_waiting) > 0
+        for: 10m
+        labels:
+          severity: warning
+          component: key-custody
+        annotations:
+          summary: "a node has waited 10 minutes to learn its approved identity file"
+          description: "{{ $labels.instance }} has had no answer on the approved identity file for 10 minutes, so it uses no identity file: sign-in through an identity provider gets 503 on it. API tokens and the operator token still work. It ends on the first answer from the cell or a gateway that knows."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-waiting"
+
       - alert: SandboxdGatewayTokenCreateLimit
         expr: |
           sum by (instance) (increase(aerolvm_gateway_token_creates_refused_total{key=~"create_limit|cell_limit"}[15m])) > 0

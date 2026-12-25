@@ -1,0 +1,107 @@
+# promtool unit tests for SandboxdIdentityApprovalRefused and
+# SandboxdIdentityWaiting (sandboxd-alerts.yml, #2168): a node's first
+# refusal of an identity file fires within 15 minutes, though its series is
+# born at 1 where increase() sees no rise; a later one fires through
+# increase(); what the node could not check yet, and the cell not having
+# the newest approval yet, never page; a node waiting for its first answer
+# warns after 10 minutes. alerts_test.go runs them when promtool is on PATH.
+rule_files:
+  - ../sandboxd-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # The first refusal on a worker fires at once, and clears once the
+  # series is 15 minutes old.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_identity_approval_refused_total{instance="w1:8080",job="sandboxd",key="unknown_key"}'
+        values: '_x9 1x30'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SandboxdIdentityApprovalRefused
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SandboxdIdentityApprovalRefused
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "w1:8080"
+              key: unknown_key
+            exp_annotations:
+              summary: "a node refused an identity file the cell served (unknown_key)"
+              description: "w1:8080 refused an identity file a source served (unknown_key): the customer's gateways did not approve it as it stands, or it would take the node back. The node keeps the identity file it uses. Only the orchestrator serves the approved file to the gateways, so treat it as a security incident unless the runbook's known cause applies."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-approval-refused"
+      - eval_time: 30m
+        alertname: SandboxdIdentityApprovalRefused
+        exp_alerts: []
+
+  # A later refusal fires through increase().
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_identity_approval_refused_total{instance="gw1:8080",job="sandboxd",key="older"}'
+        values: '2x30 3x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: SandboxdIdentityApprovalRefused
+        exp_alerts: []
+      - eval_time: 33m
+        alertname: SandboxdIdentityApprovalRefused
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "gw1:8080"
+              key: older
+            exp_annotations:
+              summary: "a node refused an identity file the cell served (older)"
+              description: "gw1:8080 refused an identity file a source served (older): the customer's gateways did not approve it as it stands, or it would take the node back. The node keeps the identity file it uses. Only the orchestrator serves the approved file to the gateways, so treat it as a security incident unless the runbook's known cause applies."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-approval-refused"
+
+  # What the node could not check yet, and a cell behind the gateways'
+  # floor, are never paged, new or rising.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_identity_approval_refused_total{instance="w2:8080",job="sandboxd",key="no_keys"}'
+        values: '_x9 1x20 2+1x30'
+      - series: 'aerolvm_identity_approval_refused_total{instance="w2:8080",job="sandboxd",key="no_cell"}'
+        values: '_x9 1x20 2+1x30'
+      - series: 'aerolvm_identity_approval_refused_total{instance="gw2:8080",job="sandboxd",key="no_floor"}'
+        values: '_x9 1x20 2+1x30'
+      - series: 'aerolvm_identity_approval_refused_total{instance="gw2:8080",job="sandboxd",key="below_floor"}'
+        values: '_x9 1x20 2+1x30'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: SandboxdIdentityApprovalRefused
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: SandboxdIdentityApprovalRefused
+        exp_alerts: []
+
+  # A node that waits for its first answer warns after 10 minutes, and
+  # clears once an answer comes.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_identity_waiting{instance="w3:8080",job="sandboxd"}'
+        values: '1x20 0x10'
+      - series: 'aerolvm_identity_waiting{instance="w4:8080",job="sandboxd"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SandboxdIdentityWaiting
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: SandboxdIdentityWaiting
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "w3:8080"
+            exp_annotations:
+              summary: "a node has waited 10 minutes to learn its approved identity file"
+              description: "w3:8080 has had no answer on the approved identity file for 10 minutes, so it uses no identity file: sign-in through an identity provider gets 503 on it. API tokens and the operator token still work. It ends on the first answer from the cell or a gateway that knows."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-waiting"
+      - eval_time: 25m
+        alertname: SandboxdIdentityWaiting
+        exp_alerts: []

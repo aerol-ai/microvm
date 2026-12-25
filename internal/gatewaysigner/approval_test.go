@@ -331,3 +331,34 @@ func TestSignerRotateLosesTheRace(t *testing.T) {
 		t.Fatalf("the Secret holds key %d, not the winner's %d", a.ID, won.ID)
 	}
 }
+
+// IdentityFloor is what a gateway's check of an approved identity file
+// bounds from below with (#2168): nothing before the gateway's first pass
+// has read its Secret, a zero floor for a state with no approval yet,
+// then the state's floor, as a copy the caller may change.
+func TestIdentityFloor(t *testing.T) {
+	ring, f, clock := dataRing(t), emptySecret(), newClock()
+	g := signerOn(t, f, ring, clock)
+	if fl, ok := g.IdentityFloor(); ok || fl.Version != 0 {
+		t.Fatalf("before a pass: %+v %v", fl, ok)
+	}
+	mustSync(t, g, 0, true)
+	if fl, ok := g.IdentityFloor(); !ok || fl.Version != 0 || fl.ContentSHA256 != nil {
+		t.Fatalf("a state with no approval: %+v %v", fl, ok)
+	}
+	st := stored(t, f, ring)
+	st.Generation++
+	st.Identity = &IdentityFloor{Version: 2, ContentSHA256: key(3), Approval: []byte("signed approval"), HelmSHA256: key(4)}
+	put(t, f, ring, st)
+	mustSync(t, g, 0, true)
+	fl, ok := g.IdentityFloor()
+	if !ok || fl.Version != 2 || !bytes.Equal(fl.ContentSHA256, key(3)) || string(fl.Approval) != "signed approval" || !bytes.Equal(fl.HelmSHA256, key(4)) {
+		t.Fatalf("an approved state: %+v %v", fl, ok)
+	}
+	fl.ContentSHA256[0] ^= 1
+	fl.Approval[0] ^= 1
+	fl.HelmSHA256[0] ^= 1
+	if again, _ := g.IdentityFloor(); !bytes.Equal(again.ContentSHA256, key(3)) || string(again.Approval) != "signed approval" || !bytes.Equal(again.HelmSHA256, key(4)) {
+		t.Fatalf("the caller's change reached the signer: %+v", again)
+	}
+}

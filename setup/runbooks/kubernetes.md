@@ -1570,6 +1570,33 @@ keeps that name and its runbook:
 **Check.** Check that a gateway pod's signer is ready
 (`SandboxdGatewaySignerNotReady`) and that the pod reaches the gateway pods.
 
+## SandboxdIdentityApprovalRefused
+
+**What it means.** A gateway or worker pod of a remote cell refused an
+identity file a source served: the customer's gateways did not approve it
+as it stands, or it would take the pod back to an older version. The pod
+keeps the identity file it uses, so sign-in works as before. This alert is
+the same rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps
+that name and its runbook:
+[Identity approval refused](secrets-and-audit.md#identity-approval-refused).
+
+**Check.** Read the pod's log for "refused an identity file" and its
+reason. Unless the runbook's known causes apply, tell Aerol support.
+
+## SandboxdIdentityWaiting
+
+**What it means.** A gateway or worker pod of a remote cell has waited 10
+minutes after it started to learn which identity file the customer
+approved. Until then sign-in through an identity provider gets 503 on that
+pod; API tokens and the operator token still work. This alert is the same
+rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name
+and its runbook:
+[Identity waiting](secrets-and-audit.md#identity-waiting).
+
+**Check.** Read `last_error` in the pod's "waiting for the first answer"
+log line. Check the cell link (`SandboxdCellLinkDown`) and that a gateway
+pod's signer is ready (`SandboxdGatewaySignerNotReady`).
+
 ## SandboxdGatewayTokenCreateLimit
 
 **What it means.** A gateway pod of a remote cell refused API token

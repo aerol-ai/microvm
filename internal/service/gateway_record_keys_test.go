@@ -150,7 +150,8 @@ func (f *revokedFeed) set(head gatewaysigner.RevokedMark, list map[string]int64,
 	f.head, f.list, f.signed = head.String(), list, signed
 }
 
-func (f *revokedFeed) fetch(_ context.Context, after string) (cluster.GatewayKeysAnswer, error) {
+func (f *revokedFeed) fetch(_ context.Context, ask cluster.GatewayKeysAsk) (cluster.GatewayKeysAnswer, error) {
+	after := ask.RevokedMark
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.afters = append(f.afters, after)
@@ -572,8 +573,9 @@ func TestGatewayOldKeyDropOnTheNodes(t *testing.T) {
 	var cutOff bool
 	var mu sync.Mutex
 	var got []cluster.GatewayKeysAnswer // the cut node's answers
-	fetch := func(cut bool) func(context.Context, string) (cluster.GatewayKeysAnswer, error) {
-		return func(_ context.Context, after string) (cluster.GatewayKeysAnswer, error) {
+	fetch := func(cut bool) func(context.Context, cluster.GatewayKeysAsk) (cluster.GatewayKeysAnswer, error) {
+		return func(_ context.Context, ask cluster.GatewayKeysAsk) (cluster.GatewayKeysAnswer, error) {
+			after := ask.RevokedMark
 			mu.Lock()
 			down := cut && cutOff
 			mu.Unlock()
@@ -588,7 +590,7 @@ func TestGatewayOldKeyDropOnTheNodes(t *testing.T) {
 				}
 				mark = &m
 			}
-			a, _, err := gw.GatewayKeysFromSigner(mark)
+			a, _, err := gw.GatewayKeysFromSigner(mark, nil)
 			if cut {
 				mu.Lock()
 				got = append(got, a)

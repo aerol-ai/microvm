@@ -89,6 +89,8 @@ var chartSetupAlerts = map[string]bool{
 	"SandboxdGatewayKeysRefused":            true,
 	"SandboxdTokenRecordRefused":            true,
 	"SandboxdTokenRecordsUnchecked":         true,
+	"SandboxdIdentityApprovalRefused":       true,
+	"SandboxdIdentityWaiting":               true,
 	"SandboxdGatewayTokenCreateLimit":       true,
 	"SandboxdGatewayRevokedListFull":        true,
 	"SandboxdClusterBrakeHeld":              true,

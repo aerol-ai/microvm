@@ -1,0 +1,455 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"expvar"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/internal/gatewaysigner"
+	"github.com/aerol-ai/microvm/internal/identity"
+)
+
+const approvedTestCell = "cell-a"
+
+// helmIdentityFile is the file the chart mounts (SB_IDENTITY_FILE).
+const helmIdentityFile = "version: 1\nissuers:\n  - name: corp\n    display_name: Helm\n    url: https://idp.example.com\n    audiences: [cli]\n"
+
+func identityDoc(display string) []byte {
+	return []byte(strings.Replace(helmIdentityFile, "Helm", display, 1))
+}
+
+// workerView is a worker's cluster: it must never read the cell's file.
+type workerView struct {
+	*cellIDView
+	t *testing.T
+}
+
+func (w *workerView) FetchSignInCurrent(context.Context) (*cluster.SignInFile, error) {
+	w.t.Errorf("a worker read the approved identity file from the cell")
+	return nil, errLinkDown
+}
+
+// approvedNode is a gateway or worker that takes approved files, with its
+// watcher held for the first answer, as pkg/daemon wires it.
+type approvedNode struct {
+	svc  *Service
+	w    *identity.Watcher
+	a    *approvedIdentity
+	logs *bytes.Buffer
+}
+
+func (n *approvedNode) pass(ctx context.Context) {
+	n.svc.gatewayMirror().refresh()
+	n.svc.approvedIdentityPass(ctx, n.a)
+}
+
+// helmPath writes the Helm file for one node.
+func helmPath(t *testing.T) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "identity.yaml")
+	if err := os.WriteFile(p, []byte(helmIdentityFile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func (rc *remoteCell) approvedNode(svc *Service, path string) *approvedNode {
+	rc.t.Helper()
+	var logs bytes.Buffer
+	svc.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	svc.cfg.IdentityEnabled = true
+	w := identity.NewWatcher(path, nil)
+	w.Hold()
+	a := svc.useApprovedIdentityFiles(w)
+	if a == nil {
+		rc.t.Fatal("a split cell's data node does not take approved files")
+	}
+	return &approvedNode{svc: svc, w: w, a: a, logs: &logs}
+}
+
+// approvedGateway starts a signer gateway that knows its cell id and
+// takes approved files.
+func (rc *remoteCell) approvedGateway(id string) *approvedNode {
+	rc.t.Helper()
+	g := rc.gateway(id)
+	g.AttachCluster(&cellIDView{cellView: &cellView{Noop: cluster.NewNoop(id, "http://"+id, ""), st: rc.st}, cells: []string{approvedTestCell}})
+	g.gatewaySigningPass(context.Background()) // the signer reads the Secret: approval key and floor
+	return rc.approvedNode(g, helmPath(rc.t))
+}
+
+// approvedWorker is the cell's worker, restarted: a new mirror, held.
+func (rc *remoteCell) approvedWorker() *approvedNode {
+	rc.t.Helper()
+	rc.worker.gatewaySigning = gatewaySigningState{}
+	rc.worker.AttachCluster(&workerView{cellIDView: &cellIDView{cellView: &cellView{Noop: cluster.NewNoop("wkr-1", "http://wkr-1", ""), st: rc.st}, cells: []string{approvedTestCell}}, t: rc.t})
+	return rc.approvedNode(rc.worker, helmPath(rc.t))
+}
+
+// approvedFile is version of content as the cell stores it, approved by
+// key (a gateway's approval key) for cell.
+func approvedFile(t *testing.T, key ed25519.PrivateKey, cell string, base uint64, baseContent []byte, version uint64, content []byte) *cluster.SignInFile {
+	t.Helper()
+	a := identity.SignInApproval{Source: identity.SignInFromConsole, Cell: cell, ProposalID: "sip_1", BaseVersion: base,
+		Version: version, ContentSHA256: sha256.Sum256(content), Approver: "oidc:corp:admin", ApprovedAt: time.Unix(1_800_000_000, 0)}
+	if base > 0 {
+		a.BaseSHA256 = sha256.Sum256(baseContent)
+	}
+	signed, err := identity.SignSignInApproval(key, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := a.ContentSHA256
+	return &cluster.SignInFile{Version: version, Content: content, ContentSHA256: sum[:], Approval: signed}
+}
+
+func approvalKeyOf(t *testing.T, g *Service) ed25519.PrivateKey {
+	t.Helper()
+	_, priv, err := g.gatewaySigner().ApprovalSigner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return priv
+}
+
+func (st *cellState) setSignIn(f *cluster.SignInFile) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.signIn = f
+}
+
+// inForce is the display name of the node's file in force, "" for none.
+func inForce(n *approvedNode) string {
+	c := n.w.Current()
+	if c == nil {
+		return ""
+	}
+	return c.Issuers[0].DisplayName
+}
+
+// A split cell's gateway and worker hold nothing in force until a source
+// first answers. The answer "none" puts the Helm file in force; an
+// approved version that checks is used; anything else keeps them waiting,
+// so the Helm file is never used unchecked. The worker reads only the
+// gateways, never the cell.
+func TestApprovedIdentityFirstAnswer(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		// cell sets what the cell serves, with the gateway's approval key.
+		cell func(t *testing.T, key ed25519.PrivateKey) *cluster.SignInFile
+		// want is the file in force after the passes, on the gateway and
+		// on the worker: "Helm", a version's name, or "" (still waiting).
+		want string
+	}{
+		{name: "the cell holds none", cell: func(*testing.T, ed25519.PrivateKey) *cluster.SignInFile { return nil }, want: "Helm"},
+		{name: "the cell holds an approved version", want: "One", cell: func(t *testing.T, key ed25519.PrivateKey) *cluster.SignInFile {
+			return approvedFile(t, key, approvedTestCell, 0, nil, 1, identityDoc("One"))
+		}},
+		{name: "a version no gateway approved", cell: func(t *testing.T, _ ed25519.PrivateKey) *cluster.SignInFile {
+			_, stranger, _ := ed25519.GenerateKey(nil)
+			return approvedFile(t, stranger, approvedTestCell, 0, nil, 1, identityDoc("Forged"))
+		}},
+		{name: "a version approved for another cell", cell: func(t *testing.T, key ed25519.PrivateKey) *cluster.SignInFile {
+			return approvedFile(t, key, "cell-b", 0, nil, 1, identityDoc("Elsewhere"))
+		}},
+		{name: "bytes other than the ones approved", cell: func(t *testing.T, key ed25519.PrivateKey) *cluster.SignInFile {
+			f := approvedFile(t, key, approvedTestCell, 0, nil, 1, identityDoc("One"))
+			f.Content = identityDoc("Swapped")
+			return f
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rc := newRemoteCell(t)
+			gw := rc.approvedGateway("gw-1")
+			rc.st.setGateways(gw.svc)
+			rc.st.setSignIn(tc.cell(t, approvalKeyOf(t, gw.svc)))
+			wk := rc.approvedWorker()
+			if inForce(gw) != "" || inForce(wk) != "" || !gw.w.Waiting() || !wk.w.Waiting() {
+				t.Fatal("a file is in force before any answer")
+			}
+			// The worker first: its gateway does not know yet, so it waits.
+			wk.pass(ctx)
+			if !wk.w.Waiting() {
+				t.Fatal("the worker took an answer from a gateway that had none")
+			}
+			gw.pass(ctx)
+			wk.pass(ctx)
+			if got := inForce(gw); got != tc.want {
+				t.Fatalf("gateway: %q in force, want %q", got, tc.want)
+			}
+			if got := inForce(wk); got != tc.want {
+				t.Fatalf("worker: %q in force, want %q", got, tc.want)
+			}
+			if tc.want == "" && !strings.Contains(gw.logs.String(), "refused an identity file") {
+				t.Fatalf("the gateway did not log the refusal:\n%s", gw.logs.String())
+			}
+		})
+	}
+}
+
+// The worker asks for the version it uses, and gets the file only when
+// the gateway uses a newer one; a later version, made on the one held,
+// reaches the gateway from the cell and the worker from the gateway.
+func TestApprovedIdentityNextVersion(t *testing.T) {
+	ctx := context.Background()
+	rc := newRemoteCell(t)
+	gw := rc.approvedGateway("gw-1")
+	rc.st.setGateways(gw.svc)
+	key := approvalKeyOf(t, gw.svc)
+	v1, v2 := identityDoc("One"), identityDoc("Two")
+	rc.st.setSignIn(approvedFile(t, key, approvedTestCell, 0, nil, 1, v1))
+	wk := rc.approvedWorker()
+	gw.pass(ctx)
+	wk.pass(ctx)
+	if inForce(wk) != "One" {
+		t.Fatalf("worker: %q", inForce(wk))
+	}
+	if f := gw.svc.approvedForFeed(1); f == nil || f.Version != 1 || len(f.Content) != 0 {
+		t.Fatalf("a reader at version 1 was sent %+v", f)
+	}
+	if f := gw.svc.approvedForFeed(0); f == nil || f.Version != 1 || !bytes.Equal(f.Content, v1) || len(f.Approval) == 0 {
+		t.Fatalf("a reader at version 0 was sent %+v", f)
+	}
+	rc.st.setSignIn(approvedFile(t, key, approvedTestCell, 1, v1, 2, v2))
+	wk.pass(ctx) // the gateway has not read it yet
+	if inForce(wk) != "One" {
+		t.Fatal("the worker moved before its gateway")
+	}
+	gw.svc.gatewaySigningPass(ctx) // the signing pass reads the cell too
+	wk.svc.gatewaySigningPass(ctx)
+	if inForce(gw) != "Two" || inForce(wk) != "Two" {
+		t.Fatalf("after version 2: gateway %q, worker %q", inForce(gw), inForce(wk))
+	}
+	rc.st.mu.Lock()
+	asks := append([]uint64(nil), rc.st.signInAsks...)
+	rc.st.mu.Unlock()
+	if len(asks) == 0 || asks[len(asks)-1] != 1 {
+		t.Fatalf("the worker's asks: %v; its last read should name version 1", asks)
+	}
+	// The cell going back is refused, and the gateway keeps version 2.
+	rc.st.setSignIn(approvedFile(t, key, approvedTestCell, 0, nil, 1, v1))
+	before := mapCount(approvalRefusedMetric(), identity.ApprovalRefusedOlder)
+	gw.pass(ctx)
+	if inForce(gw) != "Two" || mapCount(approvalRefusedMetric(), identity.ApprovalRefusedOlder) != before+1 {
+		t.Fatalf("after the cell went back: %q", inForce(gw))
+	}
+}
+
+// Every gateway restarts during a link cut: none can read the cell, none
+// knows, so every node keeps waiting (OIDC 503; pkg/daemon shows API
+// tokens still pass), and says what it waits on. One gateway that knows
+// is enough for the rest; the link's return is enough for all.
+func TestApprovedIdentityRestartsDuringACut(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		// survivor: one gateway kept running through the cut.
+		survivor bool
+		want     string
+	}{
+		{name: "every gateway restarts", want: ""},
+		{name: "one gateway kept running", survivor: true, want: "One"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rc := newRemoteCell(t)
+			old := rc.approvedGateway("gw-0")
+			rc.st.setGateways(old.svc)
+			rc.st.setSignIn(approvedFile(t, approvalKeyOf(t, old.svc), approvedTestCell, 0, nil, 1, identityDoc("One")))
+			old.pass(ctx)
+			if inForce(old) != "One" {
+				t.Fatalf("before the cut: %q", inForce(old))
+			}
+			rc.st.setLinkDown(true)
+			gw := rc.approvedGateway("gw-1")
+			// The fake reads the first gateway listed; cluster.Agent
+			// shuffles them on every read and skips itself, so a reader
+			// reaches the one that knows within a few reads.
+			gws := []*Service{gw.svc}
+			if tc.survivor {
+				gws = []*Service{old.svc, gw.svc}
+			}
+			rc.st.setGateways(gws...)
+			wk := rc.approvedWorker()
+			for range 3 {
+				gw.pass(ctx)
+				wk.pass(ctx)
+			}
+			if inForce(gw) != tc.want || inForce(wk) != tc.want {
+				t.Fatalf("during the cut: gateway %q, worker %q, want %q", inForce(gw), inForce(wk), tc.want)
+			}
+			if tc.want != "" {
+				return
+			}
+			if !gw.w.Waiting() || !wk.w.Waiting() {
+				t.Fatal("a node stopped waiting with no answer")
+			}
+			gw.svc.logApprovedWait(gw.a)
+			wk.svc.logApprovedWait(wk.a)
+			if !strings.Contains(gw.logs.String(), "source=\"the cell and the other gateways\"") ||
+				!strings.Contains(gw.logs.String(), "the link is down") ||
+				!strings.Contains(wk.logs.String(), "source=\"the gateways\"") {
+				t.Fatalf("the wait's log lines:\ngateway: %s\nworker: %s", gw.logs.String(), wk.logs.String())
+			}
+			rc.st.setLinkDown(false)
+			gw.pass(ctx)
+			wk.pass(ctx)
+			if inForce(gw) != "One" || inForce(wk) != "One" {
+				t.Fatalf("after the cut: gateway %q, worker %q", inForce(gw), inForce(wk))
+			}
+		})
+	}
+}
+
+// A gateway takes "the cell holds none" only while its Secret's floor
+// names no approval either; a floor above what the cell serves is
+// refused, and a version at the floor is used.
+func TestApprovedIdentityFloor(t *testing.T) {
+	ctx := context.Background()
+	rc := newRemoteCell(t)
+	gw := rc.approvedGateway("gw-1")
+	rc.st.setGateways(gw.svc)
+	key := approvalKeyOf(t, gw.svc)
+	v1, v2 := identityDoc("One"), identityDoc("Two")
+	f2 := approvedFile(t, key, approvedTestCell, 1, v1, 2, v2)
+	// The Secret names version 2, as a gateway that approved it writes.
+	store, err := gatewaysigner.NewStore(rc.kube, "aerolvm", "c-gateway-signer", rc.ring)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := l.State
+	next.Generation++
+	next.Identity = &gatewaysigner.IdentityFloor{Version: 2, ContentSHA256: f2.ContentSHA256, Approval: f2.Approval}
+	if _, err := store.Save(ctx, l, next); err != nil {
+		t.Fatal(err)
+	}
+	gw.svc.gatewaySigningPass(ctx) // the signer reads the floor
+	if f, ok := gw.svc.gatewaySigner().IdentityFloor(); !ok || f.Version != 2 {
+		t.Fatalf("floor %+v, %v", f, ok)
+	}
+	gw.pass(ctx) // the cell holds none; the signing pass above saw it too
+	if !gw.w.Waiting() || !strings.Contains(gw.logs.String(), "names approved version") {
+		t.Fatalf("a gateway took none below its floor:\n%s", gw.logs.String())
+	}
+	before := mapCount(approvalRefusedMetric(), identity.ApprovalRefusedBelowFloor)
+	rc.st.setSignIn(approvedFile(t, key, approvedTestCell, 0, nil, 1, v1))
+	gw.pass(ctx)
+	if !gw.w.Waiting() || mapCount(approvalRefusedMetric(), identity.ApprovalRefusedBelowFloor) != before+1 {
+		t.Fatal("a version below the floor was used")
+	}
+	rc.st.setSignIn(f2)
+	gw.pass(ctx)
+	if inForce(gw) != "Two" {
+		t.Fatalf("the floor's version: %q", inForce(gw))
+	}
+}
+
+// Only a split cell's gateway or worker with sign-in identity on takes
+// approved files: every other node, and a second call, changes nothing,
+// and a gateway that takes none sends none on its feed.
+func TestApprovedIdentityOnlyOnASplitCell(t *testing.T) {
+	sink := identity.NewWatcher("", nil)
+	for _, tc := range []struct {
+		name string
+		cfg  config.Config
+	}{
+		{"single node", config.Config{IdentityEnabled: true}},
+		{"flat cluster", config.Config{EnableCluster: true, IdentityEnabled: true}},
+		{"identity off", config.Config{EnableCluster: true, ClusterOrchestratorRemote: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Service{cfg: tc.cfg}
+			if s.TakesApprovedIdentityFiles() || s.UseApprovedIdentityFiles(context.Background(), sink) {
+				t.Fatal("this node takes approved files")
+			}
+			if s.approvedForFeed(0) != nil {
+				t.Fatal("a feed answer from a node that takes none")
+			}
+			s.passApprovedIdentity(context.Background())
+		})
+	}
+	rc := newRemoteCell(t)
+	gw := rc.approvedGateway("gw-1")
+	if gw.svc.useApprovedIdentityFiles(sink) != nil || gw.svc.UseApprovedIdentityFiles(context.Background(), nil) {
+		t.Fatal("a second call took over")
+	}
+	if a, _, _ := gw.svc.GatewayKeysFromSigner(nil, nil); a.SignIn != nil {
+		t.Fatal("a reader that did not ask got the file")
+	}
+	zero := uint64(0)
+	if a, _, _ := gw.svc.GatewayKeysFromSigner(nil, &zero); a.SignIn != nil {
+		t.Fatal("a gateway that does not know yet answered")
+	}
+}
+
+// The wait reads the sources every approvedIdentityRetry until one
+// answers, logs what it waits on, and stops once a file is in force.
+func TestApprovedIdentityWaitLoop(t *testing.T) {
+	old := approvedIdentityRetry
+	approvedIdentityRetry = time.Millisecond
+	t.Cleanup(func() { approvedIdentityRetry = old })
+	rc := newRemoteCell(t)
+	rc.st.setLinkDown(true)
+	gw := rc.gateway("gw-1")
+	gw.AttachCluster(&cellIDView{cellView: &cellView{Noop: cluster.NewNoop("gw-1", "http://gw-1", ""), st: rc.st}, cells: []string{approvedTestCell}})
+	rc.st.setGateways(gw)
+	// The boot's first signing pass: with an empty Secret and the link
+	// down, the signer writes no state, so the floor is not known yet.
+	gw.gatewaySigningPass(context.Background())
+	logs := &lockedLog{}
+	gw.logger = slog.New(slog.NewTextHandler(logs, nil))
+	gw.cfg.IdentityEnabled = true
+	w := identity.NewWatcher(helmPath(t), nil)
+	w.Hold()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if !gw.UseApprovedIdentityFiles(ctx, w) {
+		t.Fatal("not wired")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(logs.String(), "waiting for the first answer") {
+		if time.Now().After(deadline) {
+			t.Fatalf("no wait line:\n%s", logs.String())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	rc.st.setLinkDown(false)
+	// The cell now answers "none", but the floor is still unknown: the
+	// wait goes on until the next signing pass reads the Secret.
+	time.Sleep(20 * time.Millisecond)
+	if !w.Waiting() || !strings.Contains(logs.String(), "has not read its signing Secret yet") {
+		t.Fatalf("a gateway that never read its Secret took none:\n%s", logs.String())
+	}
+	gw.gatewaySigningPass(context.Background())
+	for w.Waiting() {
+		if time.Now().After(deadline) {
+			t.Fatal("the wait did not end once the cell answered")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if w.Current() == nil || w.Current().Issuers[0].DisplayName != "Helm" {
+		t.Fatalf("in force: %v", w.Current())
+	}
+	if n := strings.Count(logs.String(), "waiting for the first answer"); n != 1 {
+		t.Fatalf("the wait was logged %d times in under a minute", n)
+	}
+}
+
+// approvalRefusedMetric is aerolvm_identity_approval_refused_total.
+func approvalRefusedMetric() *expvar.Map {
+	m, _ := expvar.Get("aerolvm_identity_approval_refused_total").(*expvar.Map)
+	return m
+}

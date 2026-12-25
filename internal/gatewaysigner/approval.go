@@ -1,6 +1,7 @@
 package gatewaysigner
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -58,6 +59,25 @@ func (g *Signer) ApprovalKey() (id uint32, generation uint64, err error) {
 		return 0, 0, ErrNotSigning
 	}
 	return k.ID, g.loaded.State.Generation, nil
+}
+
+// IdentityFloor is the identity-file floor of the state this gateway read
+// last, and whether it has read one: a zero floor with ok true is a state
+// that holds no approval yet. A state read a while ago still bounds from
+// below, since the floor only goes up; one never read bounds nothing.
+func (g *Signer) IdentityFloor() (f IdentityFloor, ok bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.have {
+		return IdentityFloor{}, false
+	}
+	if cur := g.loaded.State.Identity; cur != nil {
+		f = *cur
+		f.ContentSHA256 = bytes.Clone(cur.ContentSHA256)
+		f.Approval = bytes.Clone(cur.Approval)
+		f.HelmSHA256 = bytes.Clone(cur.HelmSHA256)
+	}
+	return f, true
 }
 
 // RotateApprovalKey replaces the approval key ifCurrent with a new one,

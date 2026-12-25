@@ -1,0 +1,268 @@
+package service
+
+import (
+	"context"
+	"crypto/sha256"
+	"sync"
+	"time"
+
+	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/identity"
+)
+
+// A split cell's gateways and workers use only an identity file the
+// customer approved (plans/managed-sandbox-plane.md Phase 4i, #2168 part
+// 3). Where each reads it:
+//
+//	gateway  the cell's current file (FetchSignInCurrent) on each signing
+//	         pass, and the other gateways' feed; its Secret's floor bounds
+//	         both from below
+//	worker   the gateways' feed only (cluster.GatewayKeysAnswer.SignIn),
+//	         never the cell, so the cell cannot move a worker on its own
+//
+// Neither source is trusted: identity.ApprovedFiles checks each version
+// under the customer's approval keys before the watcher uses it.
+//
+// After a restart the node does not know whether the customer approved a
+// version that replaced the Helm file (SB_IDENTITY_FILE), so nothing is in
+// force until a source first answers (identity.Watcher.Hold): OIDC sign-in
+// gets 503, and API tokens and the operator token work throughout. The
+// answer "the cell holds no approved file" puts the Helm file in force; a
+// gateway takes that answer only while its Secret's floor holds no
+// approval either.
+
+// ApprovedIdentitySink is the identity file in force on this node
+// (identity.Watcher).
+type ApprovedIdentitySink interface {
+	LastGood() *identity.Config
+	Waiting() bool
+	UsePathFile()
+	UseApproved(*identity.Config, uint64)
+}
+
+// signInCurrentCluster is a gateway's way to the cell's current file
+// (cluster.Agent).
+type signInCurrentCluster interface {
+	FetchSignInCurrent(context.Context) (*cluster.SignInFile, error)
+}
+
+var _ signInCurrentCluster = (*cluster.Agent)(nil)
+
+// approvedIdentityRetry is how often a node that waits for its first
+// answer reads its sources again: OIDC sign-in is down meanwhile, so it
+// does not wait for the next signing pass (30 s on a gateway, 60 s on a
+// worker). A variable for the tests.
+var approvedIdentityRetry = 5 * time.Second
+
+// approvedWaitLogEvery throttles the line that says a node still waits.
+const approvedWaitLogEvery = time.Minute
+
+// approvedIdentity is a remote data node's side of it.
+type approvedIdentity struct {
+	// mu runs one pass at a time.
+	mu    sync.Mutex
+	files *identity.ApprovedFiles
+	sink  ApprovedIdentitySink
+	// floor is a gateway's Secret floor; nil on a worker.
+	floor func() (identity.ApprovedFloor, bool)
+	// source names what the node reads, for the wait's log line.
+	source string
+
+	// lastErr is the last read's failure, for the wait's log line.
+	lastErr    string
+	waitSince  time.Time
+	waitLogged time.Time
+	// floorLogged throttles the line for a "none" a gateway cannot take.
+	floorLogged time.Time
+}
+
+// TakesApprovedIdentityFiles reports whether this node uses only identity
+// files the customer approved: a split cell's gateway or worker with
+// sign-in identity on (SB_IDENTITY_ENABLED; not IdentityEnabled, which is
+// the cloud-identity issuer). Every other node, a single node and a flat
+// cluster's included, uses SB_IDENTITY_FILE as before.
+func (s *Service) TakesApprovedIdentityFiles() bool {
+	return s.remoteDataNode() && s.cfg.IdentityEnabled
+}
+
+// UseApprovedIdentityFiles makes sink take this node's approved identity
+// files from now on (pkg/daemon, once sink holds). It reads the sources
+// at once and every approvedIdentityRetry while sink waits for its first
+// answer, then on every signing pass. It reports false, and does
+// nothing, on any node that does not take approved files, or when called
+// again.
+func (s *Service) UseApprovedIdentityFiles(ctx context.Context, sink ApprovedIdentitySink) bool {
+	a := s.useApprovedIdentityFiles(sink)
+	if a == nil {
+		return false
+	}
+	go s.waitFirstApprovedAnswer(ctx, a)
+	return true
+}
+
+// useApprovedIdentityFiles is UseApprovedIdentityFiles with no reads.
+func (s *Service) useApprovedIdentityFiles(sink ApprovedIdentitySink) *approvedIdentity {
+	if !s.TakesApprovedIdentityFiles() || sink == nil {
+		return nil
+	}
+	a := &approvedIdentity{sink: sink, source: "the gateways"}
+	if g := s.gatewaySigner(); g != nil {
+		a.source = "the cell and the other gateways"
+		a.floor = func() (identity.ApprovedFloor, bool) {
+			f, ok := g.IdentityFloor()
+			return identity.ApprovedFloor{Version: f.Version, ContentSHA256: f.ContentSHA256}, ok
+		}
+	}
+	a.files = identity.NewApprovedFiles(s.tokenRecordKeys(), a.floor, s.logger)
+	if !s.gatewaySigning.approved.CompareAndSwap(nil, a) {
+		return nil
+	}
+	s.gatewayMirror().setSignInMark(a.files.HeldVersion)
+	return a
+}
+
+// waitFirstApprovedAnswer reads the sources until one answers, and says
+// what the node waits on while it does.
+func (s *Service) waitFirstApprovedAnswer(ctx context.Context, a *approvedIdentity) {
+	a.waitSince = s.gatewayMirror().clock()
+	t := time.NewTicker(approvedIdentityRetry)
+	defer t.Stop()
+	for {
+		s.gatewayMirror().refresh()
+		s.approvedIdentityPass(ctx, a)
+		if !a.sink.Waiting() {
+			return
+		}
+		s.logApprovedWait(a)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// logApprovedWait logs the wait at once and then every
+// approvedWaitLogEvery, naming the source, so a long 503 has a reason in
+// the log (and aerolvm_identity_waiting is 1).
+func (s *Service) logApprovedWait(a *approvedIdentity) {
+	a.mu.Lock()
+	now := s.gatewayMirror().clock()
+	due := a.waitLogged.IsZero() || now.Sub(a.waitLogged) >= approvedWaitLogEvery
+	if due {
+		a.waitLogged = now
+	}
+	waited, lastErr := now.Sub(a.waitSince), a.lastErr
+	a.mu.Unlock()
+	if !due || s.logger == nil {
+		return
+	}
+	s.logger.Warn("identity: waiting for the first answer on the approved identity file; sign-in through an identity provider gets 503 until then (API tokens and the operator token still work)",
+		"source", a.source, "waited", waited.Round(time.Second), "last_error", lastErr)
+}
+
+// approvedIdentityPass reads the node's sources once and offers what they
+// serve: a version to check, or the answer that the cell holds none. The
+// mirror's read is the caller's (the signing pass, or the wait).
+func (s *Service) approvedIdentityPass(ctx context.Context, a *approvedIdentity) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var (
+		files []*cluster.SignInFile
+		none  bool
+		errs  []string
+	)
+	if a.floor != nil {
+		if cl, ok := s.Cluster().(signInCurrentCluster); ok {
+			fctx, cancel := context.WithTimeout(ctx, gatewayKeysFetchTimeout)
+			cur, err := cl.FetchSignInCurrent(fctx)
+			cancel()
+			switch {
+			case err != nil:
+				errs = append(errs, "cell: "+err.Error())
+			case cur == nil:
+				none = true
+			default:
+				files = append(files, cur)
+			}
+		}
+	}
+	switch f := s.gatewayMirror().takeSignIn(); {
+	case f == nil:
+		errs = append(errs, "gateways: no answer from a gateway that knows")
+	case f.Version == 0:
+		none = true
+	case len(f.Approval) > 0:
+		files = append(files, f)
+	}
+	a.lastErr = ""
+	if len(errs) > 0 {
+		a.lastErr = errs[0]
+		if len(errs) > 1 {
+			a.lastErr += "; " + errs[1]
+		}
+	}
+	for _, f := range files {
+		cfg, ap, err := a.files.Offer(identity.ApprovedFile{Version: f.Version, Content: f.Content, Approval: f.Approval}, a.sink.LastGood())
+		if err == nil && cfg != nil {
+			a.sink.UseApproved(cfg, ap.Version)
+		}
+	}
+	if none && a.sink.Waiting() && a.files.HeldVersion() == 0 && s.mayUsePathFile(a) {
+		a.sink.UsePathFile()
+	}
+}
+
+// mayUsePathFile reports whether "the cell holds no approved file" ends
+// the wait with the Helm file. A worker takes it from a gateway, which
+// took it only when it could. A gateway takes it only while its Secret
+// holds no approval either: a Secret that names one says the cell went
+// back (a restore) or has not had it yet, and the Helm file is not it.
+func (s *Service) mayUsePathFile(a *approvedIdentity) bool {
+	if a.floor == nil {
+		return true
+	}
+	f, ok := a.floor()
+	if ok && f.Version == 0 {
+		return true
+	}
+	now := s.gatewayMirror().clock()
+	if s.logger != nil && (a.floorLogged.IsZero() || now.Sub(a.floorLogged) >= approvedWaitLogEvery) {
+		a.floorLogged = now
+		if !ok {
+			s.logger.Warn("identity: the cell holds no approved identity file, but this gateway has not read its signing Secret yet; still waiting")
+		} else {
+			s.logger.Warn("identity: the cell holds no approved identity file, but the gateways' Secret names approved version; still waiting for it",
+				"version", f.Version, "hint", "the cell went back, or has not taken the approval yet; see the SandboxdIdentityWaiting runbook")
+		}
+	}
+	return false
+}
+
+// approvedForFeed is what a gateway's feed carries for a reader that uses
+// version above: the whole file when it uses a higher one, else its
+// version alone (0 when the cell holds none), and nothing while it waits
+// for its own first answer.
+func (s *Service) approvedForFeed(above uint64) *cluster.SignInFile {
+	a := s.gatewaySigning.approved.Load()
+	if a == nil || a.sink.Waiting() {
+		return nil
+	}
+	f, _, ok := a.files.Held()
+	if !ok {
+		return &cluster.SignInFile{}
+	}
+	if f.Version <= above {
+		return &cluster.SignInFile{Version: f.Version}
+	}
+	sum := sha256.Sum256(f.Content)
+	return &cluster.SignInFile{Version: f.Version, Content: f.Content, ContentSHA256: sum[:], Approval: f.Approval}
+}
+
+// passApprovedIdentity is the signing pass's part, after the mirror's
+// read.
+func (s *Service) passApprovedIdentity(ctx context.Context) {
+	if a := s.gatewaySigning.approved.Load(); a != nil {
+		s.approvedIdentityPass(ctx, a)
+	}
+}

@@ -3,12 +3,14 @@ package daemon
 import (
 	"context"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/identity"
+	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/pkg/api"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/identitywire"
@@ -19,6 +21,30 @@ import (
 // what it is handed.
 type identityRecorder interface {
 	RecordIdentityConfig(identity.Summary) bool
+}
+
+// approvedIdentitySource is the service's side of a split cell's approved
+// identity files (service approved_identity.go).
+type approvedIdentitySource interface {
+	TakesApprovedIdentityFiles() bool
+	UseApprovedIdentityFiles(context.Context, service.ApprovedIdentitySink) bool
+}
+
+// approvedOnlyAuthenticator is the OIDC verifier on a split cell's data
+// node with no SB_IDENTITY_FILE. While it waits for its first answer a
+// JWT gets 503, as on any node with no file in force; once the answer is
+// that the customer approved no file, sign-in through an identity
+// provider is off as in tokens-only mode, so a JWT is not this link's.
+type approvedOnlyAuthenticator struct {
+	w *identity.Watcher
+	v *identity.Verifier
+}
+
+func (a approvedOnlyAuthenticator) Authenticate(r *http.Request, bearer string) (controlplane.Access, bool, error) {
+	if !a.w.Waiting() && a.w.Current() == nil {
+		return controlplane.Access{}, false, nil
+	}
+	return a.v.Authenticate(r, bearer)
 }
 
 // tokenAuthenticator is the avm_ token check the chain runs first (§5.2).
@@ -36,15 +62,27 @@ func tokenAuthenticator(lookup identity.TokenLookup, logger *slog.Logger) *ident
 // sign-in discovery document. Identity off, or on without a file (tokens-
 // only mode), wires nothing: no watcher, no fetches, no OIDC.
 //
+// A split cell's gateway or worker is the exception (#2168): it uses only
+// a file the customer approved, which the service brings, so its watcher
+// runs with or without a file and holds until the first answer.
+//
 // Nothing here blocks boot. A missing or invalid file at boot leaves OIDC
 // at 503 until the poll or a SIGHUP loads a good one; an unreachable
 // provider leaves its tokens at 503 until a key fetch succeeds. The PAT and
 // avm_ tokens work throughout, since neither reads the file or the network.
 func wireIdentityFile(ctx context.Context, cfg config.Config, rec identityRecorder, logger *slog.Logger) []api.ServerOption {
-	if !cfg.IdentityEnabled || cfg.IdentityFile == "" {
+	src, _ := rec.(approvedIdentitySource)
+	approved := cfg.IdentityEnabled && src != nil && src.TakesApprovedIdentityFiles()
+	if !cfg.IdentityEnabled || (cfg.IdentityFile == "" && !approved) {
 		return nil
 	}
 	w := identity.NewWatcher(cfg.IdentityFile, logger)
+	if approved {
+		// A split cell's gateway or worker: nothing is in force until its
+		// source first answers (service approved_identity.go). Before the
+		// API serves, so no request sees the Helm file unchecked.
+		w.Hold()
+	}
 	if err := w.BootError(); err != nil {
 		logger.Error("identity file invalid; sign-in through an identity provider gets 503 until it is fixed (the operator token and API tokens still work)",
 			"path", cfg.IdentityFile, "error", err)
@@ -52,8 +90,16 @@ func wireIdentityFile(ctx context.Context, cfg config.Config, rec identityRecord
 	v := identity.NewVerifier(w.Current, identity.VerifierOptions{Logger: logger})
 	// Every reload refetches the issuers' keys, so a SIGHUP is enough to
 	// stop trusting a key the provider withdrew. Registered before the poll
-	// and the SIGHUP handler start, so no reload can miss it.
+	// and the SIGHUP handler start, so no reload can miss it. An approved
+	// version, and the end of the wait, run it too.
 	w.OnReload(v.RefetchKeys)
+	if approved {
+		src.UseApprovedIdentityFiles(ctx, w)
+	}
+	var auth api.Authenticator = v
+	if cfg.IdentityFile == "" {
+		auth = approvedOnlyAuthenticator{w: w, v: v}
+	}
 	go w.Run(ctx, identity.FilePollInterval)
 	go reloadIdentityOnSIGHUP(ctx, w, logger)
 	// Keys at start, through the lazy-bootstrap latch: off the boot path,
@@ -62,7 +108,7 @@ func wireIdentityFile(ctx context.Context, cfg config.Config, rec identityRecord
 	go v.Run(ctx, 0)
 	go identity.RecordChanges(ctx, w, rec.RecordIdentityConfig, identity.FilePollInterval)
 	return []api.ServerOption{
-		api.WithCredentialAuthenticator(controlplane.PrincipalOIDC, v),
+		api.WithCredentialAuthenticator(controlplane.PrincipalOIDC, auth),
 		api.WithAuthDiscovery(func() []identitywire.DiscoveryIssuer {
 			if c := w.Current(); c != nil {
 				return c.DiscoveryIssuers()

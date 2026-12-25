@@ -235,6 +235,9 @@ func TestKeyCustodyAlertRules(t *testing.T) {
 		"SandboxdGatewayKeysRefused":        "critical",
 		"SandboxdTokenRecordRefused":        "critical",
 		"SandboxdTokenRecordsUnchecked":     "critical",
+		// The approved identity file on a remote cell's data nodes (#2168).
+		"SandboxdIdentityApprovalRefused": "critical",
+		"SandboxdIdentityWaiting":         "warning",
 		// Tokens made at a gateway (Phase 4i part 3b).
 		"SandboxdGatewayTokenCreateLimit": "warning",
 		"SandboxdGatewayRevokedListFull":  "critical",
@@ -395,6 +398,15 @@ func TestKeyRevokedAlertFires(t *testing.T) {
 // TestRootHelperRefusalAlertFires.
 func TestGatewaySignerAlertsFire(t *testing.T) {
 	promtoolOnSetupAndChart(t, "sandboxd-gateway-signer.test.yaml")
+}
+
+// TestIdentityApprovalAlertsFire runs promtool's unit tests for the
+// approved identity file's alerts (testdata/sandboxd-identity-approval.test.yaml,
+// #2168): a refusal fires through either branch, the reasons that mean
+// "could not check yet" never page, and a long wait for the first answer
+// warns. Same tools rule as TestRootHelperRefusalAlertFires.
+func TestIdentityApprovalAlertsFire(t *testing.T) {
+	promtoolOnSetupAndChart(t, "sandboxd-identity-approval.test.yaml")
 }
 
 // promtoolOnSetupAndChart runs a testdata promtool file written against

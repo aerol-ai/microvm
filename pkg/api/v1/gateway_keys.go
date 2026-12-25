@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/gatewaysigner"
@@ -37,7 +38,12 @@ func (h *handlers) clusterInternalGatewayKeys(w http.ResponseWriter, r *http.Req
 		apihttp.WriteError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if rec, signer, err := h.deps.Service.GatewayKeysFromSigner(after); signer {
+	signInAbove, err := signInVersion(r)
+	if err != nil {
+		apihttp.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if rec, signer, err := h.deps.Service.GatewayKeysFromSigner(after, signInAbove); signer {
 		if err != nil {
 			apihttp.WriteError(w, http.StatusServiceUnavailable, err.Error())
 			return
@@ -108,6 +114,20 @@ func gatewayKeysWriteStatus(err error) int {
 		return http.StatusConflict
 	}
 	return http.StatusServiceUnavailable
+}
+
+// signInVersion reads cluster.SignInVersionParam: the approved identity
+// file's version the reader uses, nil from a reader that does not ask.
+func signInVersion(r *http.Request) (*uint64, error) {
+	q := r.URL.Query()
+	if !q.Has(cluster.SignInVersionParam) {
+		return nil, nil
+	}
+	v, err := strconv.ParseUint(q.Get(cluster.SignInVersionParam), 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("%s must be a version number", cluster.SignInVersionParam)
+	}
+	return &v, nil
 }
 
 // revokedAfter reads cluster.RevokedMarkParam: the revoked list's

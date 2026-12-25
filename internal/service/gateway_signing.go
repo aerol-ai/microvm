@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
@@ -105,7 +106,7 @@ var (
 // gatewayKeysCluster is a remote data node's cluster (cluster.Agent).
 type gatewayKeysCluster interface {
 	FetchGatewayKeys(context.Context) (cluster.GatewayKeys, error)
-	FetchGatewayKeysFromGateways(context.Context, string) (cluster.GatewayKeysAnswer, error)
+	FetchGatewayKeysFromGateways(context.Context, cluster.GatewayKeysAsk) (cluster.GatewayKeysAnswer, error)
 	PublishGatewayKeys(context.Context, cluster.GatewayKeys) (cluster.GatewayKeys, error)
 	SignSandboxTokenAtGateway(context.Context, cluster.SandboxTokenSignRequest) (cluster.SandboxTokenSignResponse, error)
 }
@@ -125,6 +126,9 @@ type gatewaySigningState struct {
 	resetAt       time.Time
 	publishErr    string
 	publishLogged time.Time
+	// approved is the approved identity file's side, nil until
+	// UseApprovedIdentityFiles (approved_identity.go).
+	approved atomic.Pointer[approvedIdentity]
 }
 
 // remoteDataNode reports whether this node is a remote cell's gateway or
@@ -209,9 +213,11 @@ func (s *Service) SignsSandboxTokensAtGateways() bool { return s.remoteDataNode(
 // GatewayKeysFromSigner is a signer gateway's own entries, for the feed
 // route a worker reads during a link cut, with the revoked tokens a reader
 // that holds the list's version after lacks (nil: it holds none;
-// cluster.RevokedMarkParam): none for a reader at the head. ok is false
-// on any other node.
-func (s *Service) GatewayKeysFromSigner(after *gatewaysigner.RevokedMark) (cluster.GatewayKeysAnswer, bool, error) {
+// cluster.RevokedMarkParam): none for a reader at the head. A reader that
+// names the approved identity file's version it uses (signInAbove;
+// cluster.SignInVersionParam) gets the file this gateway uses when it is
+// newer (approvedForFeed). ok is false on any other node.
+func (s *Service) GatewayKeysFromSigner(after *gatewaysigner.RevokedMark, signInAbove *uint64) (cluster.GatewayKeysAnswer, bool, error) {
 	g := s.gatewaySigner()
 	if g == nil || !s.remoteDataNode() {
 		return cluster.GatewayKeysAnswer{}, false, nil
@@ -225,6 +231,9 @@ func (s *Service) GatewayKeysFromSigner(after *gatewaysigner.RevokedMark) (clust
 	}
 	out := cluster.GatewayKeysAnswer{GatewayKeys: cluster.GatewayKeys{Generation: gen, Entries: entries}}
 	out.Revoked, out.RevokedSigned = l.Revoked, l.Signed
+	if signInAbove != nil {
+		out.SignIn = s.approvedForFeed(*signInAbove)
+	}
 	return out, true, nil
 }
 
@@ -374,12 +383,19 @@ func (s *Service) startGatewaySigning(ctx context.Context) {
 	}()
 }
 
-// gatewaySigningPass is one pass. Every node reads the entries. A signer
-// gateway then syncs with its Secret above the highest generation it
-// verified, and publishes when the cell's copy is behind its Secret: also
-// after the cell's copy went back (a restore of an older snapshot), so
-// the cell catches up without a rotation.
+// gatewaySigningPass is one pass: the keys, then the approved identity
+// file, which reads the keys and the floor this pass brought.
 func (s *Service) gatewaySigningPass(ctx context.Context) {
+	s.gatewayKeysPass(ctx)
+	s.passApprovedIdentity(ctx)
+}
+
+// gatewayKeysPass is the keys' part. Every node reads the entries. A
+// signer gateway then syncs with its Secret above the highest generation
+// it verified, and publishes when the cell's copy is behind its Secret:
+// also after the cell's copy went back (a restore of an older snapshot),
+// so the cell catches up without a rotation.
+func (s *Service) gatewayKeysPass(ctx context.Context) {
 	m := s.gatewayMirror()
 	m.refresh()
 	g := s.gatewaySigner()
@@ -502,7 +518,7 @@ type gatewayKeyMirror struct {
 	mu       sync.Mutex
 	ring     func() *secrets.Cipher
 	cell     func(context.Context) (cluster.GatewayKeys, error)
-	gateways func(context.Context, string) (cluster.GatewayKeysAnswer, error)
+	gateways func(context.Context, cluster.GatewayKeysAsk) (cluster.GatewayKeysAnswer, error)
 	// own is this gateway's signer's keys and revoked list, from one
 	// state (gatewaysigner Signer.Feed); nil on every other node.
 	own func(*gatewaysigner.RevokedMark) (uint64, [][]byte, gatewaysigner.RevokedList, error)
@@ -542,6 +558,13 @@ type gatewayKeyMirror struct {
 	revoked     map[string]int64
 	revokedHead gatewaysigner.RevokedMark
 	revokedHeld bool
+
+	// signInMark is the approved identity file's version this node uses,
+	// asked of the gateways (cluster.SignInVersionParam); nil on a node
+	// that takes no approved files. signIn is the last answer, until the
+	// approved-file pass takes it.
+	signInMark func() uint64
+	signIn     *cluster.SignInFile
 }
 
 // gatewayKeyRef names a key in the mirror. A sandbox-token key and an
@@ -767,6 +790,10 @@ func (m *gatewayKeyMirror) readLocked() {
 	ch := make(chan struct{})
 	m.inflight, m.triedAt = ch, m.clock()
 	ownFn, cellFn, gatewaysFn, after := m.own, m.cell, m.gateways, m.revokedAfterLocked()
+	ask := cluster.GatewayKeysAsk{RevokedMark: revokedParam(after)}
+	if mark := m.signInMark; mark != nil {
+		ask.SignIn, ask.SignInVersion = true, mark()
+	}
 	m.mu.Unlock()
 	var own [][]byte
 	var ownList gatewaysigner.RevokedList
@@ -792,7 +819,7 @@ func (m *gatewayKeyMirror) readLocked() {
 	}
 	if gatewaysFn != nil {
 		wg.Add(1)
-		go read(func(ctx context.Context) error { gw, gwErr = gatewaysFn(ctx, revokedParam(after)); return nil })
+		go read(func(ctx context.Context) error { gw, gwErr = gatewaysFn(ctx, ask); return nil })
 	}
 	wg.Wait()
 	m.mu.Lock()
@@ -807,9 +834,33 @@ func (m *gatewayKeyMirror) readLocked() {
 	if gwErr == nil {
 		m.offerLocked(gw.Entries)
 		m.offerRevokedLocked(gw.Revoked, gw.RevokedSigned, after)
+		// Kept for the approved-file pass (approved_identity.go), which
+		// checks it outside this lock. A later answer never replaces a
+		// higher version the pass has not taken yet.
+		if f := gw.SignIn; f != nil && (m.signIn == nil || f.Version >= m.signIn.Version) {
+			m.signIn = f
+		}
 	}
 	m.inflight = nil
 	close(ch)
+}
+
+// setSignInMark makes every gateway read ask for the approved identity
+// file above the version mark names (approved_identity.go).
+func (m *gatewayKeyMirror) setSignInMark(mark func() uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.signInMark = mark
+}
+
+// takeSignIn is the approved-file answer the gateways' feed sent since
+// the last take, nil for none.
+func (m *gatewayKeyMirror) takeSignIn() *cluster.SignInFile {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f := m.signIn
+	m.signIn = nil
+	return f
 }
 
 // readIfDueLocked reads every source when no read ran in the last
