@@ -496,14 +496,16 @@ func (c *Cluster) WriteJoin(ctx context.Context, req JoinWriteRequest) (JoinWrit
 	if err != nil {
 		return JoinWriteResponse{}, fmt.Errorf("cluster: encode command: %w", err)
 	}
+	applyCtx := ctx
 	if cmd.Op == opAdmitNode || cmd.Op == opAdmitNodeByCert {
-		release, err := c.admitWorkerLimit(ctx, req)
+		var release func()
+		applyCtx, release, err = c.admitWorkerLimit(ctx, req)
 		if err != nil {
 			return JoinWriteResponse{}, err
 		}
 		defer release()
 	}
-	result, err := c.applyEncodedLocalResult(ctx, payload)
+	result, err := c.applyEncodedLocalResult(applyCtx, payload)
 	if err != nil {
 		return JoinWriteResponse{}, err
 	}

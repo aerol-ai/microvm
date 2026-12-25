@@ -53,8 +53,9 @@ func TestCellCreates(t *testing.T) {
 		{"reservation", ledgerReserve("sb-r", "w1", "inc-r", 1), []string{"sb-r"}},
 		{"batch", batch, []string{"sb-1", "sb-2"}},
 		{"marked promote", promoteCmd("sb-p", "w1"), []string{"sb-p"}},
-		// A replay, a failover move or an orphan claim: a sandbox that
-		// exists already, never refused.
+		// A replay, a failover move or an orphan claim: a sandbox that runs
+		// already, so the trial check never refuses it. The sandbox cap
+		// counts it only when it adds a row (cellSandboxAdds).
 		{"unmarked promote", unmarked, nil},
 		{"spec write", command{Op: opUpsertSpec, SandboxID: "sb-s", QuotaAdmit: true}, nil},
 		{"delete", command{Op: opDelete, SandboxID: "sb-d"}, nil},
@@ -71,8 +72,11 @@ func TestCellCreates(t *testing.T) {
 }
 
 func TestTakesCellLimitAdmission(t *testing.T) {
-	unmarked := promoteCmd("sb-p", "w1")
-	unmarked.QuotaAdmit = false
+	unmarked := func(id string) command {
+		cmd := promoteCmd(id, "w1")
+		cmd.QuotaAdmit = false
+		return cmd
+	}
 	cases := []struct {
 		name string
 		cfg  config.Config
@@ -82,15 +86,46 @@ func TestTakesCellLimitAdmission(t *testing.T) {
 		{"off", config.Config{}, promoteCmd("sb-p", "w1"), false},
 		{"cap on, marked promote", config.Config{ClusterMaxSandboxes: 5}, promoteCmd("sb-p", "w1"), true},
 		{"trial on, marked promote", config.Config{ClusterTrial: true}, promoteCmd("sb-p", "w1"), true},
-		{"cap on, unmarked promote", config.Config{ClusterMaxSandboxes: 5}, unmarked, false},
+		// A place with no mark for an ID with no row adds one (a worker's
+		// own place, the reconcile pass placing a create in flight): the
+		// cap counts it, whoever sends it.
+		{"cap on, unmarked place of a new ID", config.Config{ClusterMaxSandboxes: 5}, unmarked("sb-new"), true},
+		// For a row that exists (a promote of a reserved row, a replay, a
+		// move) it adds nothing: the plain path.
+		{"cap on, unmarked place of a row", config.Config{ClusterMaxSandboxes: 5}, unmarked("sb-row"), false},
+		{"trial alone, unmarked place of a new ID", config.Config{ClusterTrial: true}, unmarked("sb-new"), false},
+		{"off, unmarked place of a new ID", config.Config{}, unmarked("sb-new"), false},
 		// Reservations always take the admission path (applyCommand).
 		{"cap on, reservation", config.Config{ClusterMaxSandboxes: 5}, ledgerReserve("sb-r", "w1", "inc-r", 1), false},
 		{"worker cap alone", config.Config{ClusterMaxWorkers: 5}, promoteCmd("sb-p", "w1"), false},
 	}
 	for _, tc := range cases {
-		c := &Cluster{cfg: tc.cfg}
+		c := &Cluster{cfg: tc.cfg, fsm: newPlacementFSM()}
+		c.fsm.placements["sb-row"] = Placement{SandboxID: "sb-row", State: PlacementStateReserved}
 		if got := c.takesCellLimitAdmission(tc.cmd); got != tc.want {
 			t.Errorf("%s: takes = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestCellSandboxAdds(t *testing.T) {
+	batch := command{Op: opReserveBatch, Reservations: []reservationCommand{{SandboxID: "sb-1"}, {SandboxID: "sb-2"}}}
+	unmarked := promoteCmd("sb-u", "w1")
+	unmarked.QuotaAdmit = false
+	for _, tc := range []struct {
+		name string
+		cmd  command
+		want []string
+	}{
+		{"reservation", ledgerReserve("sb-r", "w1", "inc-r", 1), []string{"sb-r"}},
+		{"batch", batch, []string{"sb-1", "sb-2"}},
+		{"marked promote", promoteCmd("sb-p", "w1"), []string{"sb-p"}},
+		{"unmarked place", unmarked, []string{"sb-u"}},
+		{"spec write", command{Op: opUpsertSpec, SandboxID: "sb-s", QuotaAdmit: true}, nil},
+		{"delete", command{Op: opDelete, SandboxID: "sb-d"}, nil},
+	} {
+		if got := cellSandboxAdds(tc.cmd); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: adds %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }
@@ -211,6 +246,25 @@ func TestCellSandboxCapCountsHeldPromotes(t *testing.T) {
 	resize := command{Op: opUpsertSpec, SandboxID: "sb-p", Spec: &models.CreateSandboxRequest{Image: "alpine", CPU: 2, MemoryMB: 64}}
 	if _, err := l.admit(resize); err != nil {
 		t.Fatalf("a spec write at the cap = %v, want admitted (it is no create)", err)
+	}
+
+	// An unmarked place of a new ID is held and counted the same way: it
+	// is refused at the cap, and once held under a raised cap it takes a
+	// slot from the next create.
+	u := promoteCmd("sb-u", "w1")
+	u.QuotaAdmit = false
+	if _, err := l.admit(u); !errors.Is(err, ErrCellSandboxLimit) || err.Error() != want {
+		t.Fatalf("an unmarked place of a new sandbox at the cap = %v, want %q", err, want)
+	}
+	l.c.cfg.ClusterMaxSandboxes = 3
+	if _, err := l.admit(u); err != nil {
+		t.Fatalf("an unmarked place into the last slot: %v", err)
+	}
+	if held := l.c.admission.heldSandboxes(); !slices.Contains(held, "sb-u") {
+		t.Fatalf("held %v: the unmarked place holds no slot", held)
+	}
+	if _, err := l.admit(ledgerReserve("sb-c", "w1", "inc-c", 1)); !errors.Is(err, ErrCellSandboxLimit) {
+		t.Fatalf("a create behind a held unmarked place = %v, want the cap", err)
 	}
 }
 
@@ -490,7 +544,7 @@ func TestAdmitWorkerLimitEdges(t *testing.T) {
 	c := &Cluster{fsm: newPlacementFSM(), cfg: config.Config{ClusterMaxWorkers: 1}}
 	c.leaderTermHook = func() (bool, uint64) { return false, 3 }
 	worker := JoinWriteRequest{Kind: joinWriteAdmit, Admit: &JoinAdmitCommand{NodeID: "w", Role: JoinRoleWorker}}
-	if _, err := c.admitWorkerLimit(context.Background(), worker); !errors.Is(err, ErrNotLeader) {
+	if _, _, err := c.admitWorkerLimit(context.Background(), worker); !errors.Is(err, ErrNotLeader) {
 		t.Fatalf("not leading = %v, want ErrNotLeader", err)
 	}
 	if !c.workerAdmitMu.TryLock() {
@@ -506,11 +560,138 @@ func TestAdmitWorkerLimitEdges(t *testing.T) {
 		"no admit set": {config.Config{ClusterMaxWorkers: 1}, JoinWriteRequest{Kind: joinWriteAdmit}},
 	} {
 		c.cfg = tc.cfg
-		release, err := c.admitWorkerLimit(context.Background(), tc.req)
+		gone, cancel := context.WithCancel(context.Background())
+		cancel()
+		applyCtx, release, err := c.admitWorkerLimit(gone, tc.req)
 		if err != nil || !c.workerAdmitMu.TryLock() {
 			t.Fatalf("%s: err %v, or the lock was taken", name, err)
 		}
+		if applyCtx != gone {
+			t.Fatalf("%s: with no lock taken, the admit runs with the caller's own context", name)
+		}
 		c.workerAdmitMu.Unlock()
 		release()
+	}
+}
+
+// Review of #2130 (P2-1): a place with no create mark for an ID that has no
+// row adds a row, and the cap counts it, whoever sends it: this leader's
+// own write (the reconcile pass placing a create still in flight) or a
+// peer's forward (a worker placing a sandbox of its own). Before, cap 2
+// ended with 5 rows. A place of a row that exists still passes at the cap.
+func TestCellSandboxCapCountsUnmarkedNewRows(t *testing.T) {
+	const limit = 2
+	bc := newReserveTestCluster(t, time.Millisecond, 64)
+	bc.leader.cfg.ClusterMaxSandboxes = limit
+	ctx := context.Background()
+	spec := &models.CreateSandboxRequest{Image: "alpine", CPU: 0.25, MemoryMB: 64}
+	for i := range limit {
+		if err := bc.leader.ReserveOnTarget(ctx, fmt.Sprintf("sb-%d", i), bc.target, spec, PlacementSecrets{}, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := bc.leader.RecordPlacement(WithTeamQuotaAdmission(ctx), "sb-marked", spec, PlacementSecrets{}); !errors.Is(err, ErrCellSandboxLimit) {
+		t.Fatalf("a marked promote at the cap = %v, want the cap", err)
+	}
+	for i := range 3 {
+		if err := bc.leader.RecordPlacement(ctx, fmt.Sprintf("sb-unmarked-%d", i), spec, PlacementSecrets{}); !errors.Is(err, ErrCellSandboxLimit) {
+			t.Fatalf("unmarked place %d of a new sandbox at the cap = %v, want the cap", i, err)
+		}
+	}
+	inc, err := MintIncarnationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := encodeCommand(command{Op: opPlace, SandboxID: "sb-forwarded", OwnerNodeID: bc.target.NodeID, Spec: spec,
+		IncarnationID: inc, StampUnixNano: time.Now().UnixNano()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bc.leader.ApplyEncoded(ContextWithApplyPeer(ctx, bc.target.NodeID, nil), payload); !errors.Is(err, ErrCellSandboxLimit) {
+		t.Fatalf("a peer's forwarded place of a new sandbox at the cap = %v, want the cap", err)
+	}
+	if err := bc.leader.RecordPlacement(ctx, "sb-0", spec, PlacementSecrets{}); err != nil {
+		t.Fatalf("an unmarked place of a row at the cap = %v, want it to pass (it adds nothing)", err)
+	}
+	if n := len(bc.leader.fsm.snapshot()); n != limit {
+		t.Fatalf("the FSM holds %d rows with cap %d", n, limit)
+	}
+}
+
+// Review of #2130 (P3-1): a join whose caller goes away right after it
+// asks still holds the cap's lock until its admit commits, so the next
+// join counts it. Before, cap 1 ended with 2 workers in 20 of 20 rounds.
+func TestCellWorkerCapCancelledJoin(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a raft node")
+	}
+	const rounds = 20
+	for r := range rounds {
+		func() {
+			c, cleanup := newTestClusterWithCfg(t, fmt.Sprintf("wcap-cancel-%d", r), true, nil, func(cfg *config.Config) { cfg.ClusterMaxWorkers = 1 })
+			defer cleanup()
+			waitForLeader(t, c, 10*time.Second)
+			if err := c.LeaderReadReady(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			notAfter := time.Now().Add(time.Hour).UnixNano()
+			join := func(ctx context.Context, id string) error {
+				_, err := c.WriteJoin(ctx, JoinWriteRequest{Kind: joinWriteAdmitByCert, Admit: &JoinAdmitCommand{
+					NodeID: id, Role: JoinRoleWorker, KeyHash: testKey(id), NotAfterUnixNano: notAfter,
+				}})
+				return err
+			}
+			gone, cancel := context.WithCancel(context.Background())
+			cancel()
+			errA := join(gone, "wkr-a")
+			errB := join(context.Background(), "wkr-b")
+			if n := c.fsm.admittedWorkersExcept(""); n != 1 {
+				t.Fatalf("round %d: %d workers with cap 1 (A: %v, B: %v)", r, n, errA, errB)
+			}
+		}()
+	}
+}
+
+// Review of #2130 (P3-2): a worker already admitted with the same key
+// joins again at any cap, even one below the count (a cap lowered after
+// the workers joined): it adds no worker. A new worker, or the same ID
+// with another key, is refused.
+func TestCellWorkerCapReadmitUnderALoweredCap(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a raft node")
+	}
+	c, cleanup := newTestClusterWithCfg(t, "wcap-lowered", true, nil, func(cfg *config.Config) { cfg.ClusterMaxWorkers = 2 })
+	defer cleanup()
+	waitForLeader(t, c, 10*time.Second)
+	ctx := context.Background()
+	notAfter := time.Now().Add(time.Hour).UnixNano()
+	// Three workers, past the cap of 2: adopt is not capped, so the cell
+	// is as if the cap was lowered after they joined.
+	adopt := []AdmittedNode{{NodeID: "gw-1", Role: JoinRoleIngress, KeyHash: testKey("gw-1"), NotAfterUnixNano: notAfter}}
+	for _, id := range []string{"wkr-1", "wkr-2", "wkr-3"} {
+		adopt = append(adopt, AdmittedNode{NodeID: id, Role: JoinRoleWorker, KeyHash: testKey(id), NotAfterUnixNano: notAfter})
+	}
+	if _, err := c.WriteJoin(ctx, JoinWriteRequest{Kind: joinWriteAdopt, Adopt: &JoinAdoptCommand{Nodes: adopt}}); err != nil {
+		t.Fatal(err)
+	}
+	byCert := func(id, key string) (JoinWriteResponse, error) {
+		return c.WriteJoin(ctx, JoinWriteRequest{Kind: joinWriteAdmitByCert, Admit: &JoinAdmitCommand{
+			NodeID: id, Role: JoinRoleWorker, KeyHash: key, NotAfterUnixNano: notAfter,
+		}})
+	}
+	if _, err := byCert("wkr-1", testKey("wkr-1")); err != nil {
+		t.Fatalf("an admitted worker's join under a lowered cap = %v, want it admitted", err)
+	}
+	for name, join := range map[string][2]string{
+		"a new worker":                    {"wkr-4", testKey("wkr-4")},
+		"an admitted ID with another key": {"wkr-1", testKey("other")},
+		"a gateway joining as a worker":   {"gw-1", testKey("gw-1")},
+	} {
+		if _, err := byCert(join[0], join[1]); !errors.Is(err, ErrCellWorkerLimit) {
+			t.Fatalf("%s under a lowered cap = %v, want the cap", name, err)
+		}
+	}
+	if n := c.fsm.admittedWorkersExcept(""); n != 3 {
+		t.Fatalf("the FSM holds %d workers, want the 3 it had", n)
 	}
 }

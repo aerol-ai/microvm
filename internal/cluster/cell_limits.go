@@ -26,10 +26,15 @@ import (
 // refused. A cap lowered below the count therefore refuses new creates and
 // nothing else.
 //
-// What it does not count: a worker's promote of a sandbox it already runs
-// with no create mark (boot replay, a failover move, an orphan claim).
-// Refusing those would drop a sandbox that exists; team quotas pass them
-// for the same reason.
+// A place with no create mark is counted only when it would add a row.
+// For a row that exists (a reserved row's promote, a boot replay, a
+// failover move) it adds nothing, and it stays on the plain path. For an
+// ID with no row, the cap counts it, whoever sends it: a worker's own place
+// of a new sandbox, and the reconcile pass placing a create still in
+// flight (assertClusterOwnership) would each add a row past the cap
+// otherwise. The cost: at the cap, a replay of a row the FSM lost (an
+// orphan claim after a restore) is refused until the cap is raised or a
+// sandbox is deleted. Team quotas still pass unmarked places.
 
 var (
 	// ErrCellSandboxLimit is a create past the cell's sandbox cap.
@@ -49,6 +54,7 @@ func (c *Cluster) cellLimitsOn() bool {
 
 // cellCreates lists the creates in cmd: every reservation, and a promote
 // the create path marked (QuotaAdmit) because no reservation came first.
+// The trial check reads it; the sandbox cap reads cellSandboxAdds.
 func cellCreates(cmd command) []reservationCommand {
 	switch {
 	case cmd.Op == opReserve || cmd.Op == opReserveBatch:
@@ -59,10 +65,45 @@ func cellCreates(cmd command) []reservationCommand {
 	return nil
 }
 
-// takesCellLimitAdmission reports whether a promote must go through the
-// leader's admission path for the cell limits. Reservations always do.
+// cellSandboxAdds lists the sandbox IDs cmd could add a row for: every
+// reservation, and any place, marked or not. cellSandboxCount counts only
+// the IDs with no row and no held create.
+func cellSandboxAdds(cmd command) []string {
+	switch cmd.Op {
+	case opReserve, opReserveBatch:
+		var ids []string
+		for _, r := range reservationCommands(cmd) {
+			ids = append(ids, r.SandboxID)
+		}
+		return ids
+	case opPlace:
+		return []string{cmd.SandboxID}
+	}
+	return nil
+}
+
+// takesCellLimitAdmission reports whether a place must go through the
+// leader's admission path for the cell limits. Reservations always do. A
+// marked promote does whenever a cell limit is on. An unmarked place does
+// when a sandbox cap is on and its ID has no row: it would add one. The
+// row check runs before the admission lock only to keep the plain path for
+// rows that exist; under the lock, cellSandboxCount counts by ID again.
 func (c *Cluster) takesCellLimitAdmission(cmd command) bool {
-	return cmd.Op == opPlace && cmd.QuotaAdmit && c.cellLimitsOn()
+	if cmd.Op != opPlace || !c.cellLimitsOn() {
+		return false
+	}
+	if cmd.QuotaAdmit {
+		return true
+	}
+	return c.cfg.ClusterMaxSandboxes > 0 && !c.fsm.hasPlacement(cmd.SandboxID)
+}
+
+// hasPlacement reports whether id has a placement row.
+func (f *placementFSM) hasPlacement(id string) bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	_, ok := f.placements[id]
+	return ok
 }
 
 // admitCellLimits is the leader's cell-limit answer for cmd. It runs under
@@ -73,12 +114,8 @@ func (c *Cluster) admitCellLimits(cmd command) error {
 	if !c.cellLimitsOn() {
 		return nil
 	}
-	creates := cellCreates(cmd)
-	if len(creates) == 0 {
-		return nil
-	}
 	if c.cfg.ClusterTrial {
-		if err := c.refuseTrialRecreate(creates); err != nil {
+		if err := c.refuseTrialRecreate(cellCreates(cmd)); err != nil {
 			return err
 		}
 	}
@@ -86,9 +123,9 @@ func (c *Cluster) admitCellLimits(cmd command) error {
 	if limit <= 0 {
 		return nil
 	}
-	ids := make([]string, 0, len(creates))
-	for _, r := range creates {
-		ids = append(ids, r.SandboxID)
+	ids := cellSandboxAdds(cmd)
+	if len(ids) == 0 {
+		return nil
 	}
 	held, grow := c.fsm.cellSandboxCount(c.admission.heldSandboxes(), ids)
 	if grow > 0 && held+grow > limit {
@@ -102,8 +139,12 @@ func (c *Cluster) admitCellLimits(cmd command) error {
 // ownership lease runs out: its toolboxd ends it, and it starts again with
 // its state lost (ownership_lease_pod.go). A trial cell has one server, so
 // a routine restart of that server (a rollout, a lost machine) can outlast
-// the lease. An owner whose mode is unknown is let through: capacity
-// admission refuses an owner with no heartbeat anyway.
+// the lease. An owner whose mode is unknown (no heartbeat yet) is let
+// through. A reservation for it is refused anyway, by capacity admission.
+// A create's promote with no reservation runs no capacity check, so a
+// self-local create on a pod-mode worker the leader has not heard from yet
+// passes. Refusing it would also refuse, for good, any create on a worker
+// whose first heartbeat is late.
 func (c *Cluster) refuseTrialRecreate(creates []reservationCommand) error {
 	var owners []string
 	for _, r := range creates {
@@ -161,24 +202,34 @@ func (f *placementFSM) cellSandboxCount(held, adds []string) (holds, grow int) {
 // committed, then calls release: two joins for the last slot are decided
 // one after the other, and each counts the other. The count is read only
 // once this leader's copy holds every earlier leader's admits
-// (LeaderReadReady). A node already admitted is not counted, so a retried
-// or replayed join of a worker inside the cap is never refused; nor are
-// servers and gateways, which the cap does not cover.
-func (c *Cluster) admitWorkerLimit(ctx context.Context, req JoinWriteRequest) (release func(), err error) {
+// (LeaderReadReady). A worker already admitted with the same key joins
+// again at any cap (a retry, or a node restarting): it adds no worker, even
+// with the cap lowered below the count. Servers and gateways are not
+// covered by the cap.
+//
+// applyCtx is the context the caller applies the admit with. Under the cap
+// it does not end when ctx does: a caller that goes away must not let go of
+// the lock before its admit commits, or the next join counts without it.
+// The apply still ends if this node loses the leadership (awaitApply).
+func (c *Cluster) admitWorkerLimit(ctx context.Context, req JoinWriteRequest) (applyCtx context.Context, release func(), err error) {
 	limit := c.cfg.ClusterMaxWorkers
 	if limit <= 0 || req.Admit == nil || req.Admit.Role != JoinRoleWorker {
-		return func() {}, nil
+		return ctx, func() {}, nil
 	}
 	c.workerAdmitMu.Lock()
 	if err := c.LeaderReadReady(ctx); err != nil {
 		c.workerAdmitMu.Unlock()
-		return nil, err
+		return nil, nil, err
 	}
-	if n := c.fsm.admittedWorkersExcept(strings.TrimSpace(req.Admit.NodeID)); n >= limit {
+	id := strings.TrimSpace(req.Admit.NodeID)
+	if cur, ok := c.fsm.admittedNode(id); ok && cur.Role == JoinRoleWorker && cur.KeyHash == req.Admit.KeyHash {
+		return context.WithoutCancel(ctx), c.workerAdmitMu.Unlock, nil
+	}
+	if n := c.fsm.admittedWorkersExcept(id); n >= limit {
 		c.workerAdmitMu.Unlock()
-		return nil, fmt.Errorf("%w: this cell admits at most %d workers and has %d; delete a worker node to make room", ErrCellWorkerLimit, limit, n)
+		return nil, nil, fmt.Errorf("%w: this cell admits at most %d workers and has %d; delete a worker node to make room", ErrCellWorkerLimit, limit, n)
 	}
-	return c.workerAdmitMu.Unlock, nil
+	return context.WithoutCancel(ctx), c.workerAdmitMu.Unlock, nil
 }
 
 // admittedWorkersExcept counts the admitted workers other than nodeID. A
