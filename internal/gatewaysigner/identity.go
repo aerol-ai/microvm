@@ -124,13 +124,24 @@ func (g *Signer) RotateIdentity(ctx context.Context, ifActive string) (set cloud
 // rotateIdentityLocked reads once and writes at most once. want is the
 // key to replace; an empty want becomes the active key of the first read,
 // so a retry after a lost race does not rotate twice.
+//
+// It holds to the rule every other write keeps (changeLocked): nothing is
+// written before a pass has read the Secret and had word of the cell's
+// generation, and nothing is read below the floor, the higher of that
+// generation and the highest this gateway read or wrote. Either way it
+// returns before it takes what it read, so a Secret restored behind this
+// gateway's own write is neither written over at a generation the
+// cell's nodes may already hold nor served (#2140 review).
 func (g *Signer) rotateIdentityLocked(ctx context.Context, want *string) (cloudidentity.KeySet, bool, bool, error) {
+	if !g.have || !g.cellKnown {
+		return cloudidentity.KeySet{}, false, false, fmt.Errorf("%w: no pass has read the signer Secret and had word of the generation the cell holds yet", ErrNotSigning)
+	}
 	l, err := g.store.Load(ctx)
 	if err != nil {
 		g.status.Phase, g.status.Err = phaseOf(err), err.Error()
 		return cloudidentity.KeySet{}, false, false, err
 	}
-	if l.Empty || l.State.Generation < g.published || l.State.Version > StateVersion || l.RingKeyID != g.store.ring.CurrentKeyID() {
+	if l.Empty || l.State.Generation < g.floorLocked() || l.State.Version > StateVersion || l.RingKeyID != g.store.ring.CurrentKeyID() {
 		return cloudidentity.KeySet{}, false, false, fmt.Errorf("%w: the signer Secret waits for this gateway's next pass", ErrNotSigning)
 	}
 	now := g.clock()

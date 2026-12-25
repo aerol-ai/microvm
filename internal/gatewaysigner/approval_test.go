@@ -196,13 +196,17 @@ func TestChangeWaitsForAPassThatKnowsTheCell(t *testing.T) {
 			_, err := g.RevokeToken(ctx, testID(1), exp, true)
 			return err
 		},
+		"an identity rotation": func(ctx context.Context, g *Signer, _ uint32, _ int64) error {
+			_, _, err := g.RotateIdentity(ctx, "")
+			return err
+		},
 	}
 	for _, mode := range []string{"no pass yet", "a pass with the cell unknown"} {
 		for name, write := range writes {
 			t.Run(mode+", "+name, func(t *testing.T) {
 				ring, f, clock := dataRing(t), emptySecret(), newClock()
 				ctx := context.Background()
-				g := signerOn(t, f, ring, clock)
+				g := identityOn(t, signerOn(t, f, ring, clock))
 				mustSync(t, g, 0, true)
 				backup := stored(t, f, ring)
 				old, _ := backup.CurrentApproval()
@@ -214,7 +218,10 @@ func TestChangeWaitsForAPassThatKnowsTheCell(t *testing.T) {
 				}
 				cellGen := stored(t, f, ring).Generation
 				put(t, f, ring, backup)
-				h := signerOn(t, f, ring, clock)
+				// Past the identity lead, so an identity rotation would
+				// land if nothing stopped it.
+				clock.add(testLead + time.Minute)
+				h := identityOn(t, signerOn(t, f, ring, clock))
 				if mode != "no pass yet" {
 					mustSync(t, h, 0, false)
 				}

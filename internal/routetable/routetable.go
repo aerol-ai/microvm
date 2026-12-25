@@ -545,6 +545,7 @@ var apiRows = map[string]Row{
 	// (internal/service gateway_approval_key.go).
 	"GET /v1/cluster/gateway-signer/approval-key":         call,
 	"POST /v1/cluster/gateway-signer/approval-key/rotate": admin,
+	"POST /v1/cluster/gateway-signer/reset/ack":           admin,
 
 	// Cell-to-node commands (5.3): the only routes an orchestrator node
 	// may call on a remote-mode node. Each handler also checks that the

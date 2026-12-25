@@ -960,6 +960,23 @@ groups:
           description: "{{ $labels.instance }} found the gateways' signer Secret {{ $labels.key }}: it held less than the keys the cell published. The gateway wrote new keys above them, so sandbox tokens signed before stop working. Only the gateways write that Secret: find who changed it."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset"
 
+      # The reset above was a rollback: the Secret came back from an older
+      # backup with the approval key, so API tokens made after the backup
+      # still work and no list counts them. Creates stop until the operator
+      # rotates the key or acknowledges the reset, so this stays on until
+      # then. A gauge: the generation of the reset, 0 for none. Warning, as
+      # SandboxdGatewaySignerReset has paged already.
+      - alert: SandboxdGatewaySignerResetPending
+        expr: max by (instance) (aerolvm_gateway_signer_reset_pending) > 0
+        for: 0m
+        labels:
+          severity: warning
+          component: key-custody
+        annotations:
+          summary: "a gateway refuses API token creates until the operator acts on a reset"
+          description: "{{ $labels.instance }} holds a signer Secret that was put back from an older backup. API tokens made after that backup still work, and the gateways do not count them, so API token creates get 503 reset_pending. Revokes still work. Rotate the approval key, or acknowledge the reset with sandboxd gateway-signer ack-reset."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset-pending"
+
       # A gateway or worker of a remote cell refused signed key entries or
       # a revoked-token list: one the data ring did not sign (a key added by
       # anyone but the gateways, or one signed by a ring key this node does
@@ -1032,21 +1049,23 @@ groups:
       # the gateways made at 20,000. Creates stop there so a revoke of
       # every live token still fits. Nothing is lost and revokes still
       # work; creates start again as listed tokens expire, which can take
-      # days, so it fires on the first refusal. A series is born at 1,
-      # where increase() sees no rise, so the second clause fires on a new
-      # series.
+      # days, so it fires on the first refusal. cell_limit is the cell's
+      # own cap (internal/cluster MaxLiveSignedTokens): 20,000 live tokens
+      # the gateways signed, which only a Secret restore lets them pass. A
+      # series is born at 1, where increase() sees no rise, so the second
+      # clause fires on a new series.
       - alert: SandboxdGatewayTokenCreateLimit
         expr: |
-          sum by (instance) (increase(aerolvm_gateway_token_creates_refused_total{key="create_limit"}[15m])) > 0
+          sum by (instance) (increase(aerolvm_gateway_token_creates_refused_total{key=~"create_limit|cell_limit"}[15m])) > 0
           or
-          count by (instance) (aerolvm_gateway_token_creates_refused_total{key="create_limit"} unless aerolvm_gateway_token_creates_refused_total{key="create_limit"} offset 15m)
+          count by (instance) (aerolvm_gateway_token_creates_refused_total{key=~"create_limit|cell_limit"} unless aerolvm_gateway_token_creates_refused_total{key=~"create_limit|cell_limit"} offset 15m)
         for: 0m
         labels:
           severity: warning
           component: key-custody
         annotations:
           summary: "a gateway refuses API token creates: the token lists are full"
-          description: "{{ $labels.instance }} refused API token creates: the gateways' lists of revoked tokens and of live tokens they made are full. Callers get 503 token_create_limit. Revokes still work, and creates start again as listed tokens expire."
+          description: "{{ $labels.instance }} refused API token creates: the gateways' lists of revoked tokens and of live tokens they made are full, or the cell holds 20,000 live tokens they made. Callers get 503 token_create_limit. Revokes still work, and creates start again as tokens expire."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-token-create-limit"
 
       # A revoke at a gateway found the gateways' revoked list full. The

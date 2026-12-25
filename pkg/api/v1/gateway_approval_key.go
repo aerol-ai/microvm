@@ -34,3 +34,19 @@ func (h *handlers) rotateGatewayApprovalKey(w http.ResponseWriter, r *http.Reque
 	}
 	apihttp.WriteJSON(w, http.StatusOK, out)
 }
+
+// ackGatewaySignerReset acknowledges a rolled-back signer Secret's reset,
+// named by its generation, so API token creates start again.
+func (h *handlers) ackGatewaySignerReset(w http.ResponseWriter, r *http.Request) {
+	var req models.AckGatewaySignerResetRequest
+	if err := apihttp.DecodeJSON(w, r, &req); err != nil {
+		apihttp.WriteError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	out, err := h.deps.Service.AckGatewaySignerReset(r.Context(), req.Generation)
+	if err != nil {
+		apihttp.WriteStoreAwareError(h.deps.Logger, w, err)
+		return
+	}
+	apihttp.WriteJSON(w, http.StatusOK, out)
+}

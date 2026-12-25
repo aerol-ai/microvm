@@ -24,9 +24,11 @@ import (
 // wiped Secret. That is the point: the lost tokens, and any record a
 // leaked key signed, stop with it. So the made list goes too, since every
 // token in it is dead. The revoked list stays: a node that holds the old
-// key a little longer still refuses a revoked token. It drains as its
-// tokens expire, and until then it still counts against creates
-// (RevokedCreateLimit).
+// key a little longer still refuses a revoked token. PruneGrace after
+// the rotation, the tokens listed before it leave the list
+// (droppedRetired), so creates the list held back start again. A
+// rotation also ends a rolled-back Secret's reset (State.ResetPending):
+// the tokens that reset left uncounted end with the old key.
 
 // ErrIdentityApproved: an approval-key rotation while the state holds an
 // approved identity file. The old key signed that approval, and this build
@@ -116,5 +118,72 @@ func (s State) withNewApproval(gen uint64, now time.Time, r io.Reader) (State, e
 	next := s.clone()
 	next.ApprovalKeys = []ApprovalKey{a}
 	next.Made = nil
+	// The tokens a rolled-back Secret left uncounted end with the old key,
+	// so the count is right again.
+	next.ResetPending = 0
+	next.ApprovalRotated = &ApprovalRotated{Generation: gen, At: now.Unix(), Revoked: s.RevokedHead()}
 	return next, nil
+}
+
+// droppedRetired is s without the revoked tokens listed before the last
+// approval-key rotation, once it is PruneGrace old; changed says whether
+// it dropped them. Those tokens were made under a key the rotation ended,
+// so a node takes none of their records once it holds the new key, and a
+// node checks a record only with the keys of the one answer that also
+// brought its list (Signer.Feed). So an answer never pairs the old key
+// with the shorter list: a state that still holds an approval key made
+// before the rotation drops nothing. PruneGrace is time for every node to
+// read the new key (each reads once a minute); a node cut off from the
+// gateways longer keeps the tokens it read in its own union, which no
+// later list shrinks.
+//
+// The tokens that stay are the ones the changes after the rotation added.
+// A log that no longer reaches back to it cannot tell them apart, so then
+// nothing is dropped and the list drains as its tokens expire.
+func (s State) droppedRetired(now time.Time) (State, bool) {
+	r := s.ApprovalRotated
+	if r == nil || now.Before(time.Unix(r.At, 0).Add(PruneGrace)) {
+		return s, false
+	}
+	for _, a := range s.ApprovalKeys {
+		// A key's id carries the generation that made it (keyIDFor).
+		if uint64(a.ID&^TokenKeyIDBit) < r.Generation {
+			return s, false
+		}
+	}
+	keep, ok := s.revokedAfter(r.Revoked)
+	if !ok {
+		return s, false
+	}
+	next := s.clone()
+	next.Revoked, next.ApprovalRotated = keep, nil
+	return next, true
+}
+
+// revokedAfter is the listed tokens the changes after mark added, and
+// whether the log reaches back to mark. A zero mark is a list with no
+// change logged yet: only a log still empty says nothing was added since,
+// because the first change a log keeps holds no ids.
+func (s State) revokedAfter(mark RevokedMark) (map[string]int64, bool) {
+	if mark == (RevokedMark{}) {
+		return nil, len(s.RevokedLog) == 0
+	}
+	for i, c := range s.RevokedLog {
+		if c.RevokedMark != mark {
+			continue
+		}
+		var keep map[string]int64
+		for _, later := range s.RevokedLog[i+1:] {
+			for _, id := range later.IDs {
+				if exp, ok := s.Revoked[id]; ok {
+					if keep == nil {
+						keep = map[string]int64{}
+					}
+					keep[id] = exp
+				}
+			}
+		}
+		return keep, true
+	}
+	return nil, false
 }
