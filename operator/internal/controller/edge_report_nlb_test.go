@@ -73,6 +73,17 @@ func TestEdgeReportLoadBalancerAddresses(t *testing.T) {
 			ok: true, want: []string{}, why: "edge.dnsCheck.nameservers", asked: true},
 		{name: "an NLB with one private answer", ingress: []corev1.LoadBalancerIngress{{Hostname: reportNLB}}, hosts: map[string][]string{reportNLB: {"3.4.5.6", "10.0.1.5"}},
 			ok: true, want: []string{"3.4.5.6"}, why: "not public, which no report takes: 10.0.1.5", asked: true},
+		// An IPv6 cluster's DNS64 resolver adds NAT64 addresses for an
+		// IPv4-only NLB: left out, with no Warning, beside its own.
+		{name: "NAT64 beside the NLB's addresses", ingress: []corev1.LoadBalancerIngress{{Hostname: reportNLB}}, hosts: map[string][]string{reportNLB: {"3.4.5.6", "64:ff9b::304:506"}},
+			ok: true, want: []string{"3.4.5.6"}, asked: true},
+		{name: "only NAT64", ingress: []corev1.LoadBalancerIngress{{Hostname: reportNLB}}, hosts: map[string][]string{reportNLB: {"64:ff9b::304:506"}},
+			ok: true, want: []string{}, why: "a DNS64 resolver", asked: true},
+		// A dual-stack NLB in 5 zones has 10 addresses; a report takes 8.
+		{name: "more addresses than a report takes", ingress: []corev1.LoadBalancerIngress{{Hostname: reportNLB}},
+			hosts: map[string][]string{reportNLB: {"3.4.5.1", "3.4.5.2", "3.4.5.3", "3.4.5.4", "3.4.5.5", "2600:1f18::1", "2600:1f18::2", "2600:1f18::3", "2600:1f18::4", "2600:1f18::5"}},
+			ok:    true, want: []string{"2600:1f18::1", "2600:1f18::2", "2600:1f18::3", "2600:1f18::4", "2600:1f18::5", "3.4.5.1", "3.4.5.2", "3.4.5.3"},
+			why: "has 10 addresses, and a report takes at most 8: it leaves out 3.4.5.4, 3.4.5.5,", asked: true},
 		// The IP path, for comparison: a private address the Service
 		// publishes goes as it is, as before, and the cell refuses it
 		// (TestReportEdgeStateWhenDue).

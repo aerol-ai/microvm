@@ -28,9 +28,12 @@ func TestAWSLoadBalancerKindOf(t *testing.T) {
 		// Not quite an NLB's: two labels before elb, or no region.
 		{"a.b.elb.us-east-1.amazonaws.com", AWSOtherLoadBalancer},
 		{"k8s-aerolvm-gw-0123.elb.amazonaws.com", AWSOtherLoadBalancer},
+		{"k8s-gw-0123.elb.us-east-1a.amazonaws.com", AWSOtherLoadBalancer},
 		{"ec2-44-200-1-1.compute-1.amazonaws.com", AWSOtherLoadBalancer},
 		// Not AWS.
 		{"lb.example.net", NotAWSLoadBalancer},
+		// The AWS European Sovereign Cloud is not known yet.
+		{"k8s-gw-0123.elb.eusc-de-east-1.amazonaws.eu", NotAWSLoadBalancer},
 		{"k8s-aerolvm-gw-0123.elb.us-east-1.amazonaws.com.evil.example", NotAWSLoadBalancer},
 		{"34.120.7.10", NotAWSLoadBalancer},
 		{"", NotAWSLoadBalancer},
@@ -53,6 +56,7 @@ func TestLoadBalancerAddresses(t *testing.T) {
 		reason string
 		want   []string
 		msg    string // in the message, when set
+		notMsg string // not in the message, when set
 	}{
 		{name: "A and AAAA, sorted and each once", r: fakeResolver{hosts: map[string][]string{
 			a: {"44.200.1.2", "2600:1f18::5", "3.4.5.6", "::ffff:3.4.5.6"},
@@ -69,9 +73,16 @@ func TestLoadBalancerAddresses(t *testing.T) {
 		// internal NLB's, or a DNS firewall's answer for a public name.
 		{name: "an internal NLB", r: fakeResolver{hosts: map[string][]string{a: {"10.0.1.5", "10.0.2.6"}}}, names: []string{a}, known: true, reason: LoadBalancerNotPublic, msg: "not public, which no report takes: 10.0.1.5, 10.0.2.6"},
 		{name: "a sinkhole", r: fakeResolver{hosts: map[string][]string{a: {"0.0.0.0", "::"}}}, names: []string{a}, known: true, reason: LoadBalancerNotPublic, msg: "0.0.0.0"},
-		{name: "public and not", r: fakeResolver{hosts: map[string][]string{a: {"3.4.5.6", "127.0.0.1", "::1", "fe80::1%eth0", "169.254.1.1", "100.64.0.1", "::ffff:10.0.0.1", "192.0.2.7", "10.0.0.1", "2600:1f18::9%eth0"}}},
-			names: []string{a}, known: true, reason: LoadBalancerNotPublic, want: []string{"3.4.5.6"}, msg: "10.0.0.1, 100.64.0.1, 127.0.0.1, 169.254.1.1, 192.0.2.7, 2600:1f18::9%eth0, ::1, ::ffff:10.0.0.1, fe80::1%eth0"},
+		{name: "public and not", r: fakeResolver{hosts: map[string][]string{a: {"3.4.5.6", "127.0.0.1", "::1", "fe80::1%eth0", "169.254.1.1", "100.64.0.1", "::ffff:10.0.0.1", "192.0.2.7", "10.0.0.1", "2600:1f18::9%eth0", "::ffff:100.64.0.1", "::ffff:192.0.2.7"}}},
+			names: []string{a}, known: true, reason: LoadBalancerNotPublic, want: []string{"3.4.5.6"}, msg: "10.0.0.1, 100.64.0.1, 127.0.0.1, 169.254.1.1, 192.0.2.7, 2600:1f18::9%eth0, ::1, ::ffff:10.0.0.1, ::ffff:100.64.0.1, ::ffff:192.0.2.7, fe80::1%eth0"},
 		{name: "not public, and one gone", r: fakeResolver{hosts: map[string][]string{b: {"10.0.0.1"}}}, names: []string{a, b}, known: true, reason: LoadBalancerNotPublic, msg: "; the load balancer name " + a + " does not exist"},
+		// A DNS64 resolver makes up NAT64 addresses for a name with no
+		// IPv6 address: they are not the load balancer's, and no fault.
+		{name: "NAT64 beside the real addresses", r: fakeResolver{hosts: map[string][]string{a: {"3.4.5.6", "64:ff9b::304:506", "64:ff9b:1::a:b"}}},
+			names: []string{a}, known: true, ok: true, reason: LoadBalancerResolved, want: []string{"3.4.5.6"}, notMsg: "64:ff9b"},
+		{name: "only NAT64", r: fakeResolver{hosts: map[string][]string{a: {"64:ff9b::304:506"}}}, names: []string{a}, known: true, reason: LoadBalancerOnlyNAT64, msg: "only to NAT64 addresses, which a DNS64 resolver makes up"},
+		{name: "NAT64 and a private address", r: fakeResolver{hosts: map[string][]string{a: {"10.0.0.1", "64:ff9b::a00:1"}}}, names: []string{a}, known: true, reason: LoadBalancerNotPublic, msg: "takes: 10.0.0.1", notMsg: "64:ff9b"},
+		{name: "one name only NAT64, one public", r: fakeResolver{hosts: map[string][]string{a: {"64:ff9b::304:506"}, b: {"3.4.5.6"}}}, names: []string{a, b}, known: true, reason: LoadBalancerOnlyNAT64, want: []string{"3.4.5.6"}, msg: a},
 		// A lookup that failed tells nothing: the caller keeps what it had.
 		{name: "a timeout", r: fakeResolver{hosts: map[string][]string{a: {"3.4.5.6"}},
 			errs: map[string]error{b: &net.DNSError{Err: "i/o timeout", Name: b, IsTimeout: true}}}, names: []string{a, b}, reason: LookupFailed},
@@ -81,6 +92,9 @@ func TestLoadBalancerAddresses(t *testing.T) {
 			got := LoadBalancerAddresses(ctx, tc.r, tc.names)
 			if got.Known != tc.known || got.OK != tc.ok || got.Reason != tc.reason || !slices.Equal(got.Addresses, tc.want) || got.Message == "" || !strings.Contains(got.Message, tc.msg) {
 				t.Fatalf("LoadBalancerAddresses = %+v, want known %v ok %v %s %q", got, tc.known, tc.ok, tc.reason, tc.want)
+			}
+			if tc.notMsg != "" && strings.Contains(got.Message, tc.notMsg) {
+				t.Fatalf("message %q names %q", got.Message, tc.notMsg)
 			}
 		})
 	}

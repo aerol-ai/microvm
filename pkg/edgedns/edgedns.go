@@ -95,6 +95,9 @@ type Options struct {
 // wellKnownNAT64 is RFC 6052's well-known DNS64 prefix.
 var wellKnownNAT64 = netip.MustParsePrefix("64:ff9b::/96")
 
+// localNAT64 is RFC 8215's prefix for a network's own NAT64.
+var localNAT64 = netip.MustParsePrefix("64:ff9b:1::/48")
+
 // cgnat is RFC 6598's shared address space, private in practice.
 var cgnat = netip.MustParsePrefix("100.64.0.0/10")
 

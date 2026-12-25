@@ -234,9 +234,13 @@ func TestEdgeReportContents(t *testing.T) {
 			svc.Status.LoadBalancer.Ingress = append(svc.Status.LoadBalancer.Ingress, corev1.LoadBalancerIngress{IP: ip})
 		}
 		r, _, _ := clusterRig(t, c, svc, sec)
-		rep, _, _ := r.edgeReport(ctx, c)
+		rep, why, _ := r.edgeReport(ctx, c)
 		if len(rep.Addresses) != edgedns.MaxReportAddresses || rep.Addresses[0] != "34.120.7.10" || !slices.IsSorted(rep.Addresses) {
 			t.Fatalf("addresses = %v, want the first %d in order", rep.Addresses, edgedns.MaxReportAddresses)
+		}
+		// The cut is said, once per change (reportEdgeState).
+		if !strings.Contains(why, "has 10 addresses, and a report takes at most 8: it leaves out 34.120.7.18, 34.120.7.19,") {
+			t.Fatalf("why = %q, want it to name the 2 addresses left out", why)
 		}
 	})
 	t.Run("no DNS check yet", func(t *testing.T) {

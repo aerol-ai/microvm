@@ -34,6 +34,10 @@ const (
 	AWSOtherLoadBalancer
 )
 
+// The AWS European Sovereign Cloud (amazonaws.eu) is not known here yet:
+// its names are NotAWSLoadBalancer, so they go as they are and the cell's
+// host zones decide.
+
 // nlbName is a network load balancer's name: one label, then
 // elb.<region>. A Classic or Application one has <region>.elb. instead.
 var nlbName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*\.elb\.[a-z]{2}(-[a-z]+)+-[0-9]+\.amazonaws\.com(\.cn)?$`)
@@ -60,6 +64,9 @@ const (
 	// LoadBalancerNotPublic: a name gave addresses that are not public
 	// (private, loopback, link-local, unspecified), which are left out.
 	LoadBalancerNotPublic = "LoadBalancerNotPublic"
+	// LoadBalancerOnlyNAT64: a name gave only NAT64 addresses, which a
+	// DNS64 resolver makes up: this DNS hides the load balancer's own.
+	LoadBalancerOnlyNAT64 = "LoadBalancerOnlyNAT64"
 )
 
 // LoadBalancerAddresses looks up load balancer names, A and AAAA, and
@@ -71,7 +78,8 @@ const (
 // it adds no address, so a report made from the result withdraws it.
 // Known is false when a lookup failed (a timeout, SERVFAIL): the caller
 // keeps what it had, so one bad answer does not drop the edge's records.
-// OK is true when Known and every name gave public addresses only.
+// OK is true when Known and every name gave public addresses and no
+// address that is not public (NAT64 ones aside).
 //
 // An address that is not public, by the rule the cell checks a report
 // with (publicAddr), is left out, and the reason is LoadBalancerNotPublic.
@@ -81,12 +89,19 @@ const (
 // edge on the internet, so it never goes into a report, and a name with
 // no other address withdraws, as a gone one does.
 //
+// A NAT64 address (64:ff9b::/96, 64:ff9b:1::/48) is left out without a
+// word: a DNS64 resolver, as an IPv6 EKS cluster's is, makes one up for a
+// load balancer that has no IPv6 address of its own, next to its real
+// IPv4 ones. It is not the load balancer's, so it is not a fault either.
+// Only a name with nothing else is one (LoadBalancerOnlyNAT64): this DNS
+// hides the load balancer's own addresses.
+//
 // An NLB's DNS leaves out the address of an availability zone whose
 // targets are all unhealthy, and puts it back when they recover. That is
 // fine here: the report follows on the next lookup, and the cell checks
 // each address it is given.
 func LoadBalancerAddresses(ctx context.Context, r Resolver, names []string) Result {
-	var addrs, gone, asked, notPublic []string
+	var addrs, gone, asked, notPublic, onlyNAT64 []string
 	for _, n := range names {
 		h := canonName(n)
 		asked = append(asked, h)
@@ -98,15 +113,23 @@ func LoadBalancerAddresses(ctx context.Context, r Resolver, names []string) Resu
 		case err != nil:
 			return Result{Reason: LookupFailed, Message: fmt.Sprintf("looking up the load balancer %s: %v", h, err)}
 		}
+		var own, nat64 int
 		for _, ip := range ips {
 			a, err := netip.ParseAddr(ip)
 			switch {
 			case err != nil:
+			case a.Zone() == "" && (wellKnownNAT64.Contains(a) || localNAT64.Contains(a)):
+				nat64++
 			case a.Zone() != "" || !publicAddr(a.Unmap()):
 				notPublic = append(notPublic, a.String())
+				own++
 			default:
 				addrs = append(addrs, a.Unmap().String())
+				own++
 			}
+		}
+		if own == 0 && nat64 > 0 {
+			onlyNAT64 = append(onlyNAT64, h)
 		}
 	}
 	slices.Sort(addrs)
@@ -116,13 +139,18 @@ func LoadBalancerAddresses(ctx context.Context, r Resolver, names []string) Resu
 		slices.Sort(notPublic)
 		why = append(why, "the load balancer names "+strings.Join(asked, ", ")+" resolve to addresses that are not public, which no report takes: "+strings.Join(slices.Compact(notPublic), ", "))
 	}
+	if len(onlyNAT64) > 0 {
+		why = append(why, "the load balancer name "+strings.Join(onlyNAT64, ", ")+" resolves only to NAT64 addresses, which a DNS64 resolver makes up and which are not the load balancer's")
+	}
 	if len(gone) > 0 {
 		why = append(why, "the load balancer name "+strings.Join(gone, ", ")+" does not exist or has no address: its load balancer is gone")
 	}
+	// The order is what a person has to fix first.
 	switch {
 	case len(notPublic) > 0:
-		// First: it is the one a person has to fix.
 		return Result{Known: true, Reason: LoadBalancerNotPublic, Addresses: addrs, Message: strings.Join(why, "; ")}
+	case len(onlyNAT64) > 0:
+		return Result{Known: true, Reason: LoadBalancerOnlyNAT64, Addresses: addrs, Message: strings.Join(why, "; ")}
 	case len(gone) > 0:
 		return Result{Known: true, Reason: LoadBalancerNotFound, Addresses: addrs, Message: strings.Join(why, "; ")}
 	}

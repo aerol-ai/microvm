@@ -206,15 +206,23 @@ func (r *ClusterReconciler) edgeReport(ctx context.Context, c *v1.AerolCluster) 
 			return edgedns.Report{}, "", false
 		}
 		rep.Addresses = append(rep.Addresses, res.Addresses...)
-		if res.Reason == edgedns.LoadBalancerNotPublic {
+		switch res.Reason {
+		case edgedns.LoadBalancerNotPublic:
 			why = res.Message + ". An internal load balancer cannot serve a public name: give the NLB the scheme internet-facing. If the cluster's DNS answers for public names itself (a DNS firewall), list servers that see the public zone in edge.dnsCheck.nameservers"
+		case edgedns.LoadBalancerOnlyNAT64:
+			why = res.Message + ". The cluster's DNS is a DNS64 resolver that does not pass on the load balancer's IPv4 addresses: list servers that give them in edge.dnsCheck.nameservers"
 		}
 	default:
 		r.dns().drop(key)
 	}
 	slices.Sort(rep.Addresses)
 	rep.Addresses = slices.Compact(rep.Addresses)
-	if len(rep.Addresses) > edgedns.MaxReportAddresses {
+	// The cell refuses a report with more (edgedns.Report.Check). An NLB
+	// in 5 zones with IPv6 has 10. The cut is the same on every pass (the
+	// list is sorted), and the Warning says what it left out.
+	if n := len(rep.Addresses); n > edgedns.MaxReportAddresses {
+		cut := fmt.Sprintf("the gateways' load balancer has %d addresses, and a report takes at most %d: it leaves out %s, so Aerol's records do not point at them", n, edgedns.MaxReportAddresses, strings.Join(rep.Addresses[edgedns.MaxReportAddresses:], ", "))
+		why = strings.Join(slices.DeleteFunc([]string{why, cut}, func(s string) bool { return s == "" }), "; ")
 		rep.Addresses = rep.Addresses[:edgedns.MaxReportAddresses]
 	}
 	if cond := meta.FindStatusCondition(c.Status.Conditions, CondEdgeDNS); cond != nil {
