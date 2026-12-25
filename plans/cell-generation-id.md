@@ -1415,6 +1415,41 @@ the leader's in-flight limit (section 10, P3-7).
   leader exports `aerolvm_cluster_restored_frozen_rows` (a gauge, with
   `key="owner_gone"|"frozen"`).
 
+*Implementation note (PR C3a).*
+
+- The list op is `opReportRestoreHolds`, opcode 74 and gate 48 on the
+  branch, both placeholders set at the PR's merge turn
+  (`restore_hold_reports.go`). The FSM keeps one list per node. A node
+  may propose only its own (`peerMayPropose`). Apply skips a list of
+  another id than the cell's, drops the lists of other ids and of denied
+  nodes, and deletes a node's entry on an empty list.
+- **The cap is 1,000 rows, not 10,000** (section 10 estimated 10,000): the
+  apply listener reads at most 1 MiB a call, and 1,000 rows at their
+  field cap fit with room (`TestRestoreHoldReportFitsTheApplyBody`). Past
+  it the node sends the count (`Total`), and the list says how many it
+  did not show.
+- The node sends its list every 30 s, only when it changed since the cell
+  took it (a digest), and once after a start if it ever held a row under
+  the current id, so a list it sent before a crash cannot outlive its
+  holds.
+- **The leader's part of the list** reads only the FSM: rows a node did
+  not list are `owner_gone` (owner dead, removed, denied, or an orphan) or
+  `not_held` (owner alive). Reservations and deletes in flight are left
+  out: each has its own op that ends it.
+- **The age gauges.** The node exports the age of its oldest hold. The FSM
+  keeps no wall time, so each server exports how long it has counted
+  frozen rows under the current id, and the alert takes the largest.
+- **`unknown_incarnation` (C1 review, P3-3)**: a row the cell places on
+  this node with no incarnation on one side was labeled
+  `other_incarnation`, which says it is another copy.
+- **Review follow-ups.** A WASM move refuses a frozen or held sandbox up
+  front (C2 review, P3-2). The failover backlog's frozen orphans are
+  counted (`aerolvm_cluster_failover_recovery_frozen`, C2 review, P3-4).
+  The release pass's delete-record reads take the server's release
+  slots, and the first failure ends the batch (C1 review, P3-2).
+- Keep and delete are C3b: the keep through the cut-off register's keep
+  (#2131), and the end of a freeze with no holder through a new admin op.
+
 ### 11.5 How a hold ends: the admin or a local fact, never the cell or a timeout
 
 The cell's word never ends a hold. The admin, the owner or a fact on the

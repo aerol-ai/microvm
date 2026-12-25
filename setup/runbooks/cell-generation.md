@@ -89,6 +89,12 @@ The metrics:
 | `aerolvm_cluster_generation_carry_overflow_total` | node | Revoked tokens not carried because the carry was full (100,000). |
 | `aerolvm_cluster_generation_uncarried_tokens_total` | node | Carried tokens this node let work again after `aerolvm token uncarry`. |
 | `aerolvm_cluster_token_page_busy_total` | server | Token list pages refused with `503` because 32 were already being read; the node tries another server. |
+| `aerolvm_cluster_restore_holds{key}` | worker | Sandboxes this worker holds after a restore, by reason. |
+| `aerolvm_cluster_restore_hold_oldest_seconds` | worker | Age of the oldest hold on this worker; 0 with none. |
+| `aerolvm_cluster_restore_hold_reports_total{key}` | worker | Held lists this worker sent to the cell (`sent`), and the ones it did not send: `store` (it could not read its holds), `version` (the cell is too old to keep them), `send` (the send failed; it tries again in 30 seconds). |
+| `aerolvm_cluster_restored_frozen_rows{key}` | server | The cell's rows from before the restore that do not fail over: `owner_gone` (their node is dead, removed or denied) and `frozen` (their node is alive). |
+| `aerolvm_cluster_restored_frozen_oldest_seconds` | server | How long this server has counted frozen rows under the current id; 0 with none. |
+| `aerolvm_cluster_failover_recovery_frozen` | server | Frozen rows in the failover backlog: orphans the backup already had. `aerolvm_cluster_failover_recovery_backlog` and its oldest age count them too, and they do not move until their wait ends. |
 
 The **D12 Data Plane** dashboard (`setup/grafana/d12-data-plane.json`) has
 a **Cell generation (after a restore)** row with the reload, carry and
@@ -211,3 +217,71 @@ A token revoked after the backup can work again on this node if the
 restored list holds it. Revoke those tokens again now: follow "Re-apply
 Revocations" in [backup-restore.md](backup-restore.md). A revoke you make
 now reaches every node within seconds.
+
+## Restore holds waiting (`SandboxdRestoreHoldsWaiting`)
+
+After a restore, the cell may not know about sandboxes made, moved or
+deleted after the backup. It does not guess, so these sandboxes wait for a
+person:
+
+- **Held on a worker.** The worker has the sandbox, and the restored cell
+  does not place it there with the same copy. The sandbox keeps running
+  and keeps its capacity. Nothing starts, stops, moves or deletes it on the
+  cell's word, and a gateway does not route to it unless the cell places
+  it on that worker.
+- **Frozen in the cell.** The cell has a row from before the restore, and
+  its node is dead or has not listed it. The row does not fail over: the
+  sandbox may still run on its node, and a second copy must never start.
+
+Most holds end on their own within minutes, when the worker proves that
+nothing changed since the backup. The rest wait. No timeout ends them,
+because the cell cannot know which choice is safe. The warning fires when
+one has waited an hour, on the worker that holds it (`instance`), or for
+the cell (no `instance`) when frozen rows wait. The critical alert
+(`SandboxdRestoreHoldsWaitingWeek`) fires at seven days.
+
+1. List them:
+
+   ```
+   aerolvm unplaced list
+   ```
+
+   Each line is one sandbox: the node that has it, why it waits, who
+   reported it (`node` or `cell`), where the cell places it, its team,
+   whether it runs, and how long it has waited. `--node` and `--reason`
+   narrow the list, and `--json` prints all of it. A node with more than
+   1,000 holds lists the first 1,000 and says how many more it holds.
+
+   | Reason | What it means |
+   |---|---|
+   | `pending` | The worker has not checked it against the restored cell yet. Wait a few minutes. |
+   | `unplaced` | The worker runs it, and the restored cell has no row for it: it was made after the backup, or deleted after the backup. |
+   | `placed_elsewhere` | The worker runs it, and the cell places it on another node. |
+   | `other_incarnation` | The worker runs a different copy than the one the cell names. |
+   | `unknown_incarnation` | The cell places it on this worker, but one side has no copy id to compare. |
+   | `owner_gone` | Only the cell has it, and its node is dead, removed or denied. |
+   | `not_held` | Only the cell has it, and its node is alive but does not list it. |
+
+2. Ask the sandbox's owner (its team) whether they still need it. A
+   sandbox made after the backup may hold work that exists nowhere else.
+
+3. End each wait. Any of these ends a hold on a worker:
+   - The owner deletes the sandbox. That is their decision.
+   - The sandbox's own lifetime timer ends it.
+   - Its runtime is gone on the worker: the hold keeps nothing then.
+
+   A frozen row ends when its node confirms that it runs that copy, or
+   when the owner deletes the sandbox. Deleting a dead node does not end
+   its rows' freeze: the cell still cannot prove the sandbox is gone.
+
+4. Check that the list is shorter. A worker sends its list within 30
+   seconds of a change. A server counts frozen rows once a minute.
+
+While you clear holds you may pause new creates on the whole cell, so
+nothing new lands while you decide: `aerolvm create-control pause
+--reason "<why>"`, then `aerolvm create-control resume`.
+
+The rows a worker holds are in its database, so they survive a restart, a
+reboot and an upgrade. Config changed after the backup (ports, domains,
+env) is lost for every sandbox the cell keeps: re-apply it.
+

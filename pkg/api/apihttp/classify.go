@@ -653,6 +653,10 @@ func Classify(err error) Classification {
 	// admin confirms it. No Retry-After: waiting alone may never end it.
 	case errors.Is(err, cluster.ErrRestoredRowFrozen):
 		return Classification{Status: http.StatusConflict, Message: err.Error()}
+	// A sandbox this node holds until the cell decides it
+	// (internal/store/cell_holds.go): 409, for the same reason.
+	case errors.Is(err, store.ErrCellHeld):
+		return Classification{Status: http.StatusConflict, Message: err.Error()}
 	case errors.Is(err, cluster.ErrInvalidTopology):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: cluster.InvalidTopologyRetryAfterSeconds, Message: err.Error()}
 	case errors.Is(err, cluster.ErrNoPlacementTarget):

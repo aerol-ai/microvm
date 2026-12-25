@@ -1939,3 +1939,29 @@ groups:
           summary: "a node could not keep refusing every token revoked after the backup"
           description: "{{ $labels.instance }} reloaded its token list after a restore but did not carry every token it saw revoked after the backup: it could not tell where the backup was cut, or the carry was full (100,000 tokens). A token revoked after the backup can work again on this node if the restored list holds it. Revoke those tokens again now."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#token-carry-incomplete-sandboxdcellgenerationtokencarryincomplete"
+      - alert: SandboxdRestoreHoldsWaiting
+        expr: |
+          max by (instance) (aerolvm_cluster_restore_hold_oldest_seconds) > 3600
+          or
+          max(aerolvm_cluster_restored_frozen_oldest_seconds) > 3600
+        for: 5m
+        labels:
+          severity: warning
+          component: cell-generation
+        annotations:
+          summary: "sandboxes from before a restore have waited an hour for a decision"
+          description: "After a restore, some sandboxes wait for an admin to keep or delete them, and they have waited more than an hour. With an instance, that worker holds them: they keep running, but nothing starts, moves or deletes them, and gateways do not route to one the cell does not place there. With no instance, the cell has rows whose node is dead or never confirmed them, and they do not fail over. Nothing ends the wait on its own. List them with aerolvm unplaced list."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#restore-holds-waiting-sandboxdrestoreholdswaiting"
+      - alert: SandboxdRestoreHoldsWaitingWeek
+        expr: |
+          max by (instance) (aerolvm_cluster_restore_hold_oldest_seconds) > 604800
+          or
+          max(aerolvm_cluster_restored_frozen_oldest_seconds) > 604800
+        for: 5m
+        labels:
+          severity: critical
+          component: cell-generation
+        annotations:
+          summary: "sandboxes from before a restore have waited a week for a decision"
+          description: "Sandboxes held or frozen after a restore have waited more than 7 days for an admin to keep or delete them. They still use capacity, and a frozen one does not fail over if its node dies. List them with aerolvm unplaced list and decide."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#restore-holds-waiting-sandboxdrestoreholdswaiting"

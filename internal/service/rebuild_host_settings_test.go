@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -206,6 +207,41 @@ func TestWasmMigrationRefusesHostModule(t *testing.T) {
 	imp.AttachCluster(rebuildCluster{Noop: cluster.NewNoop("wkr-c", "http://wkr-c", ""), p: cluster.Placement{SandboxID: "sb-w", OwnerRef: "team:payments", Spec: &spec}})
 	if err := imp.ensureWasmSandboxRowForImport(context.Background(), "sb-w", wasmengine.SnapshotRestoreInput{}, "/tmp/ck", "g1"); !errors.Is(err, cluster.ErrHostOnlySpec) {
 		t.Fatalf("import = %v", err)
+	}
+}
+
+// frozenRebuildCluster is a server whose FSM copy calls every row frozen.
+type frozenRebuildCluster struct{ rebuildCluster }
+
+func (frozenRebuildCluster) RefuseRestoredFrozen(id string) error {
+	return fmt.Errorf("%w: %s", cluster.ErrRestoredRowFrozen, id)
+}
+
+// A WASM move of a sandbox the cell froze after a restore, or that this
+// node holds, is refused before the checkpoint and the copy, not at the
+// target's reassign after both (C2 review, P3-2).
+func TestWasmMigrationRefusesHeldRowsUpFront(t *testing.T) {
+	ctx := context.Background()
+	spec := models.CreateSandboxRequest{Runtime: models.RuntimeWasm, ModuleRef: "staged.wasm"}
+	p := cluster.Placement{SandboxID: "sb-w", OwnerRef: "team:payments", Spec: &spec}
+	svc := rebuildService(t, p)
+	svc.AttachCluster(frozenRebuildCluster{rebuildCluster{Noop: cluster.NewNoop("wkr-b", "http://wkr-b", ""), p: p}})
+	if _, err := svc.MigrateWasmSandboxToNode(ctx, "sb-w", "wkr-c"); !errors.Is(err, cluster.ErrRestoredRowFrozen) {
+		t.Fatalf("migrate of a frozen row = %v", err)
+	}
+
+	// A worker reads no FSM: it refuses a sandbox of its own it holds.
+	rt := &recordingRuntime{}
+	local, st, _ := newServiceRuntimeHarness(t, rt)
+	local.cfg.EnableCluster = true
+	local.AttachCluster(rebuildCluster{Noop: cluster.NewNoop("wkr-b", "http://wkr-b", ""), p: p})
+	holdID(t, st, "sb-w", "inc-1")
+	skips := cellSkipCount(cellPathWasmMigrate)
+	if _, err := local.MigrateWasmSandboxToNode(ctx, "sb-w", "wkr-c"); !errors.Is(err, storepkg.ErrCellHeld) {
+		t.Fatalf("migrate of a held sandbox = %v", err)
+	}
+	if cellSkipCount(cellPathWasmMigrate)-skips != 1 {
+		t.Fatal("the refusal was not counted")
 	}
 }
 

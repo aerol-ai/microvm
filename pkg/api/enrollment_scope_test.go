@@ -100,6 +100,7 @@ var enrollmentScopeRows = map[string]string{
 	"GET /e2b/v2/sandboxes":                                    "---YY",
 	"GET /v1/capacity":                                         "-YYYY",
 	"GET /v1/cluster/brake":                                    "---YY",
+	"GET /v1/cluster/unplaced":                                 "---YY",
 	"GET /v1/cluster/create-control":                           "---YY",
 	"GET /v1/cluster/gateway-signer/approval-key":              "---YY",
 	"GET /v1/cluster/ingress-route/{id}":                       "---YY",

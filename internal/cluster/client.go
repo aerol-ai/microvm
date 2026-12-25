@@ -157,6 +157,11 @@ type Cluster struct {
 	// obligationBatcherStop ends its loop (storage_obligations.go).
 	obligations           obligationBatcher
 	obligationBatcherStop context.CancelFunc
+	// restoredFrozenGaugeStop ends the frozen-row count (restore_hold_reports.go).
+	restoredFrozenGaugeStop context.CancelFunc
+	// restoredFrozenSeen is when this server first counted frozen rows
+	// under the current cell id, for the age gauge.
+	restoredFrozenSeen restoredFrozenSeen
 	// capacityLeases holds authenticated worker capacity heartbeats used by
 	// SelectPlacement. Gossip carries identity only; placement requires a
 	// fresh lease before a worker can receive new sandboxes.
@@ -520,6 +525,10 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter, op
 	// Storage-obligation batcher: folds owner reports into one raft entry per
 	// window on the leader (UC-160). Followers drop what they queue.
 	c.startObligationBatcher()
+
+	// Frozen rows after a restore, by reason, for the admin's alert
+	// (restore_hold_reports.go). Every server counts from its own FSM.
+	c.startRestoredFrozenGauge()
 
 	// Owner watcher: every node polls the FSM for placements pointing to self
 	// that have no local sandbox row, and re-materializes them via the
@@ -1841,6 +1850,9 @@ func (c *Cluster) applyCommand(ctx context.Context, cmd command) error {
 		if err := c.admitRestoredConfirm(cmd); err != nil {
 			return err
 		}
+		if err := c.admitRestoreHoldReport(cmd); err != nil {
+			return err
+		}
 		if cmd.Op == opReserve || cmd.Op == opReserveBatch {
 			return c.applyReservationEncodedLocal(ctx, payload, cmd)
 		}
@@ -1965,6 +1977,9 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 		return err
 	}
 	if err := c.admitRestoredConfirm(cmd); err != nil {
+		return err
+	}
+	if err := c.admitRestoreHoldReport(cmd); err != nil {
 		return err
 	}
 	if cmd.Op == opReserve || cmd.Op == opReserveBatch {
@@ -2657,6 +2672,9 @@ func (c *Cluster) Close() error {
 	}
 	if c.obligationBatcherStop != nil {
 		c.obligationBatcherStop()
+	}
+	if c.restoredFrozenGaugeStop != nil {
+		c.restoredFrozenGaugeStop()
 	}
 	if c.reservationGCStop != nil {
 		c.reservationGCStop()

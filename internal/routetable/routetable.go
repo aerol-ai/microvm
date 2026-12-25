@@ -468,6 +468,7 @@ var apiRows = map[string]Row{
 
 	// Fleet admin: reads.
 	"GET /v1/cluster/brake":                         call,
+	"GET /v1/cluster/unplaced":                      call,
 	"GET /v1/cluster/create-control":                call,
 	"GET /v1/cluster/edge-state":                    ticketRead(fleetticket.ActionEdgeState), // the fleet manager reads it to point an Aerol name at the edge
 	"GET /v1/cluster/leader":                        call,

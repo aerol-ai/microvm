@@ -27,6 +27,7 @@ const (
 	cellPathReconcileReap     = "reconcile_reap"
 	cellPathRollbackPending   = "rollback_pending"
 	cellPathMoveRelease       = "move_release"
+	cellPathWasmMigrate       = "wasm_migrate"
 )
 
 // Local decisions: the reason a journal row records when the destroy that

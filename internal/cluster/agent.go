@@ -1124,10 +1124,23 @@ func (a *Agent) AuditOwnerRef(ctx context.Context, sandboxID string) (string, bo
 }
 
 func (a *Agent) AuditACLForSandbox(ctx context.Context, sandboxID, incarnationID string) (AuditACL, bool, error) {
+	return a.auditACL(ctx, sandboxID, incarnationID, "")
+}
+
+// auditACL reads one sandbox's ACL from a server; mark is a query the
+// server reads (RestoreReleaseQuery), or empty.
+func (a *Agent) auditACL(ctx context.Context, sandboxID, incarnationID, mark string) (AuditACL, bool, error) {
 	var out AuditACLResponse
 	path := PublicInternalAuditACLPath + url.PathEscape(strings.TrimSpace(sandboxID))
+	var query []string
 	if incarnationID = strings.TrimSpace(incarnationID); incarnationID != "" {
-		path += "?incarnation_id=" + url.QueryEscape(incarnationID)
+		query = append(query, "incarnation_id="+url.QueryEscape(incarnationID))
+	}
+	if mark != "" {
+		query = append(query, mark)
+	}
+	if len(query) > 0 {
+		path += "?" + strings.Join(query, "&")
 	}
 	if err := a.doControlPlaneJSON(ctx, http.MethodGet, path, path, nil, &out); err != nil {
 		return AuditACL{}, false, err

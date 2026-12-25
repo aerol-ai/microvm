@@ -151,3 +151,32 @@ func TestClusterInternalPlacementsByIDsRestoreReleaseBound(t *testing.T) {
 		t.Fatalf("a release read past the bound: %d, Retry-After %q", rr.Code, rr.Header().Get("Retry-After"))
 	}
 }
+
+// The release pass's delete-record read (cluster.Agent.RestoreReleaseAuditACL)
+// takes a slot the same way; a plain ACL read takes none (C1 review, P3-2).
+func TestClusterInternalAuditACLRestoreReleaseBound(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc := service.New(config.Config{}, logger, nil, nil, nil, nil, nil, nil, nil)
+	stub := &limitedLeaderStubCluster{free: 1}
+	stub.leaderStubCluster = leaderStubCluster{Noop: cluster.NewNoop("node-a", "http://node-a", ""), leader: "node-a"}
+	svc.AttachCluster(stub)
+	h := &handlers{deps: Deps{Service: svc, Logger: logger}}
+	read := func(query string) *httptest.ResponseRecorder {
+		rr := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, cluster.PublicInternalAuditACLPath+"sb-x"+query, nil)
+		r.SetPathValue("id", "sb-x")
+		h.clusterInternalAuditACL(rr, r)
+		return rr
+	}
+	release := "?incarnation_id=inc-1&" + cluster.RestoreReleaseQuery
+	if rr := read(release); rr.Code != http.StatusOK || stub.taken != 1 || stub.done != 1 {
+		t.Fatalf("a release read: %d (%s), taken %d, done %d", rr.Code, rr.Body.String(), stub.taken, stub.done)
+	}
+	if rr := read("?incarnation_id=inc-1"); rr.Code != http.StatusOK || stub.taken != 1 {
+		t.Fatalf("a plain read took a release slot: %d, taken %d", rr.Code, stub.taken)
+	}
+	stub.free = 0
+	if rr := read(release); rr.Code != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") == "" {
+		t.Fatalf("a release read past the bound: %d, Retry-After %q", rr.Code, rr.Header().Get("Retry-After"))
+	}
+}

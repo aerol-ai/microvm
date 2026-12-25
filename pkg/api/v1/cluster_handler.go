@@ -2085,6 +2085,17 @@ func (h *handlers) clusterInternalAuditACL(w http.ResponseWriter, r *http.Reques
 		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: not enabled on this node")
 		return
 	}
+	// A restore release pass's delete-record read shares the slots of its
+	// by-ids read (clusterInternalPlacementsByIDs; C1 review, P3-2).
+	if lim, ok := c.(restoreReleaseLimiter); ok && r.URL.Query().Get("restore_release") == "true" {
+		done, ok := lim.BeginRestoreReleaseRead()
+		if !ok {
+			w.Header().Set("Retry-After", apiTokenPageRetryAfter)
+			apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: this server is serving too many restore release reads; try again")
+			return
+		}
+		defer done()
+	}
 	acl, ok, err := c.AuditACLForSandbox(r.Context(), r.PathValue("id"), r.URL.Query().Get("incarnation_id"))
 	if err != nil {
 		apihttp.WriteError(w, http.StatusInternalServerError, err.Error())
