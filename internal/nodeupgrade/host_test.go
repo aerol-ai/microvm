@@ -201,6 +201,7 @@ func TestResolvePaths(t *testing.T) {
 		Sandboxd: "/opt/aerolvm/bin/sandboxd", Toolboxd: "/opt/aerolvm/bin/toolboxd", Caddy: "/opt/caddy",
 		CgroupRoot: "/sys/fs/cgroup", ProcRoot: "/proc", HealthURL: "http://127.0.0.1:21300/health",
 		GatewaySocket: defaultGateway, ReleaseURL: "https://mirror.example/aerolvm",
+		Caddyfile: defaultCaddyfile,
 	}
 	if p != want {
 		t.Fatalf("paths =\n%+v\nwant\n%+v", p, want)

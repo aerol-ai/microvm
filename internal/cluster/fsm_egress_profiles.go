@@ -31,7 +31,7 @@ const (
 // it once per release that adds such a feature, and give the feature its
 // own constant naming the version that introduced it.
 const (
-	fsmOpsVersion              = 33
+	fsmOpsVersion              = 34
 	egressProfileFSMOpsVersion = 1 // opPutEgressProfile, opDeleteEgressProfile
 	// auditCallerFSMOpsVersion: audit records carry a hash-covered caller
 	// field (AuditCallerWritesAllowed).
@@ -100,9 +100,11 @@ const (
 // mass-death brake, opSetBrake and opReleaseBrake (brakeFSMOpsVersion in
 // brake.go); 32 is a rollout's scope, one half of the cluster, and the
 // version floor of a servers-only finalize (rolloutScopeFSMOpsVersion in
-// fsm_rollout.go, no new op); 33 is opPutGatewayKeys, a remote cell's
-// gateways' signed key entries (gatewayKeysFSMOpsVersion in
-// fsm_gateway_keys.go).
+// fsm_rollout.go, no new op); 33 is the customer's operator's reported
+// release, opSetOperatorVersion, and the leader's refusal of a rollout too
+// far past it (operatorSkewFSMOpsVersion in operator_skew.go); 34 is
+// opPutGatewayKeys, a remote cell's gateways' signed key entries
+// (gatewayKeysFSMOpsVersion in fsm_gateway_keys.go).
 // Versions
 // 6 to 8 are the gates in the block above.
 

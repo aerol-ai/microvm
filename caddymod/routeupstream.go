@@ -27,6 +27,11 @@
 // per host is in flight at a time. A host the responder does not answer is
 // cached like any answer and served the fallback upstream (the router)
 // directly, with no error.
+//
+// It dials only a sandbox's own address. An answer that is loopback,
+// link-local, multicast, unspecified or one of this machine's own interface
+// addresses is refused and served the fallback, whatever the responder
+// says: the owner route is for sandboxes only.
 package caddymod
 
 import (
@@ -37,6 +42,7 @@ import (
 	"hash/maphash"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -180,6 +186,10 @@ func (ru *RouteUpstreams) lookup(name, port string) (string, error) {
 	}
 	for _, rr := range resp.Answer {
 		if a, ok := rr.(*dns.A); ok {
+			if !answerAllowed(a.A) {
+				counters.refused.Add(1)
+				return ru.Fallback, nil
+			}
 			return net.JoinHostPort(a.A.String(), port), nil
 		}
 	}
@@ -216,6 +226,65 @@ func exchangeA(ctx context.Context, client *dns.Client, sem chan struct{}, resol
 		ctr.errors.Add(1)
 		return nil, fmt.Errorf("%s: look up %s: %s", SourceName, name, dns.RcodeToString[resp.Rcode])
 	}
+}
+
+// sandboxAddress reports whether ip can be a sandbox's own address: not
+// loopback, link-local, multicast, unspecified, or an address of this
+// machine's own interfaces. A sandbox's address lives in its own network
+// namespace or VM, never on the host's interfaces.
+func sandboxAddress(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		addr.IsInterfaceLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return false
+	}
+	return !nodeAddrs.has(addr)
+}
+
+// answerAllowed is the check lookup applies; tests whose stand-in sandbox
+// listens on loopback widen it for that one address.
+var answerAllowed = sandboxAddress
+
+// nodeAddrs is this machine's interface addresses, read again at most every
+// nodeAddrsTTL, only on a cache miss: a bridge made since is seen within
+// that time.
+var nodeAddrs = &addrSet{list: net.InterfaceAddrs, now: time.Now}
+
+const nodeAddrsTTL = 5 * time.Second
+
+type addrSet struct {
+	mu    sync.Mutex
+	read  time.Time
+	addrs map[netip.Addr]struct{}
+	list  func() ([]net.Addr, error)
+	now   func() time.Time
+}
+
+func (s *addrSet) has(addr netip.Addr) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if now := s.now(); s.addrs == nil || now.Sub(s.read) >= nodeAddrsTTL {
+		// A failed read keeps the last set: an error must not turn the
+		// check off, and the loopback and link-local checks above hold
+		// regardless.
+		if list, err := s.list(); err == nil {
+			addrs := make(map[netip.Addr]struct{}, len(list))
+			for _, a := range list {
+				if n, ok := a.(*net.IPNet); ok {
+					if ip, ok := netip.AddrFromSlice(n.IP); ok {
+						addrs[ip.Unmap()] = struct{}{}
+					}
+				}
+			}
+			s.addrs, s.read = addrs, now
+		}
+	}
+	_, ok := s.addrs[addr]
+	return ok
 }
 
 // routeCache maps "name port" to a dial address.
@@ -338,7 +407,9 @@ func (c *routeCache) len() int {
 // cacheCounters are a module's lookup counters. They are process-wide, like
 // Caddy's own: they survive config reloads.
 type cacheCounters struct {
-	hits, lookups, notFound, errors atomic.Int64
+	// refused: answers the upstream source turned down (sandboxAddress);
+	// the layer4 handler leaves it at zero.
+	hits, lookups, notFound, errors, refused atomic.Int64
 }
 
 // counters are the upstream source's.
@@ -403,6 +474,9 @@ type status struct {
 	Lookups  int64 `json:"lookups"`
 	NotFound int64 `json:"not_found"`
 	Errors   int64 `json:"errors"`
+	// Refused counts answers that were not a sandbox's address
+	// (sandboxAddress), served the fallback instead.
+	Refused int64 `json:"refused"`
 }
 
 // statusHandler serves one module's cache counters.
@@ -418,6 +492,7 @@ func statusHandler(set *cacheSet, ctr *cacheCounters) func(http.ResponseWriter, 
 			Lookups:  ctr.lookups.Load(),
 			NotFound: ctr.notFound.Load(),
 			Errors:   ctr.errors.Load(),
+			Refused:  ctr.refused.Load(),
 		})
 	}
 }

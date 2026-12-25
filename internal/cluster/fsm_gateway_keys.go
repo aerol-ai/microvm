@@ -59,7 +59,7 @@ import (
 const opPutGatewayKeys opCode = 59
 
 // gatewayKeysFSMOpsVersion is the build that applies opPutGatewayKeys.
-const gatewayKeysFSMOpsVersion = 33
+const gatewayKeysFSMOpsVersion = 34
 
 // maxGatewayKeyEntries bounds one generation's entries. A cell has a few
 // live keys per use (the current one, the next, one retiring), so 16 is

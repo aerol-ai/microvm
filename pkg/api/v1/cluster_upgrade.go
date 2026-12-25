@@ -183,6 +183,32 @@ func (h *handlers) clusterApplyUpgrade(w http.ResponseWriter, r *http.Request) {
 	apihttp.WriteJSON(w, status, out)
 }
 
+// clusterReportOperatorVersion records the release the customer's
+// operator runs (internal/cluster operator_skew.go). A report that moves
+// the record is audited; a repeat writes nothing and is not.
+func (h *handlers) clusterReportOperatorVersion(w http.ResponseWriter, r *http.Request) {
+	ro, ok := h.onLeader(w, r)
+	if !ok {
+		return
+	}
+	var req upgradewire.OperatorVersionReport
+	if err := apihttp.DecodeJSON(w, r, &req); err != nil {
+		writeUpgradeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body", "")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), rolloutWriteTimeout)
+	defer cancel()
+	out, err := ro.ReportOperatorVersion(ctx, upgradeCaller(r), req.Version)
+	if err != nil || out.Changed {
+		h.auditUpgrade(r, "operator-version", "", err)
+	}
+	if err != nil {
+		writeRolloutError(w, err)
+		return
+	}
+	apihttp.WriteJSON(w, http.StatusOK, out)
+}
+
 // clusterUpgradeCommand serves stop, resume, finalize and rollback.
 func (h *handlers) clusterUpgradeCommand(command string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

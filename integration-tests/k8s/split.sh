@@ -17,7 +17,8 @@
 #   sandboxes a runc and a gVisor sandbox: create, exec, a file copied in and
 #             out, the worker's ports and the Kubernetes API refused (C24)
 #   egress    no network (--block-network) and an allow list (--allow-host)
-#   hostport  a raw TCP port (expose --tcp) answers from another pod
+#   hostport  a raw TCP port (expose --tcp; the chart's edge.exposeTCP,
+#             which k8s-dev.sh turns on with the edge) answers from another pod
 #   mount     an rclone mount of a MinIO bucket (../minio-store.sh) reaches
 #             the store from a gVisor sandbox
 #   hosts     with WASM and V8 isolates on (AEROL_K8S_WASM_V8=1 for

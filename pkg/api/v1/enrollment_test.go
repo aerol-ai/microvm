@@ -376,6 +376,7 @@ func TestEnrollmentReads(t *testing.T) {
 		{http.MethodGet, "/v1/whoami", true},
 		{http.MethodGet, "/v1/cluster/members", true},
 		{http.MethodGet, "/v1/cluster/upgrade", true},
+		{http.MethodPost, "/v1/cluster/upgrade/operator", true},
 		{http.MethodGet, "/v1/cluster/leader", false},
 		{http.MethodPost, "/v1/cluster/upgrade", false},
 		{http.MethodPost, "/v1/cluster/upgrade/rollback", false},

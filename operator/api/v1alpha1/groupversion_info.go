@@ -25,6 +25,13 @@ var (
 	AddToScheme = SchemeBuilder.AddToScheme
 )
 
+// AnnotationRelease is the AerolVM release a CustomResourceDefinition came
+// from. release.yml writes it into the chart's CRDs when it packages a
+// release. The CRDs are cluster-wide, so cells on two releases share them,
+// and the generator's own annotation names no release. A CRD without it, or
+// with one that is not a release tag, counts as the oldest.
+const AnnotationRelease = "aerolvm.io/release"
+
 func addKnownTypes(s *runtime.Scheme) error {
 	s.AddKnownTypes(GroupVersion, &AerolCluster{}, &AerolClusterList{}, &AerolNode{}, &AerolNodeList{})
 	metav1.AddToGroupVersion(s, GroupVersion)
