@@ -648,6 +648,11 @@ func Classify(err error) Classification {
 	// cell's admins, and the caller may be any tenant.
 	case errors.Is(err, cluster.ErrCreatesPaused):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: cluster.CreatesPausedRetryAfterSeconds, Message: cluster.ErrCreatesPaused.Error()}
+	// A move of a row from before the cell's restore
+	// (internal/cluster/restored_frozen.go): 409 until its owner or an
+	// admin confirms it. No Retry-After: waiting alone may never end it.
+	case errors.Is(err, cluster.ErrRestoredRowFrozen):
+		return Classification{Status: http.StatusConflict, Message: err.Error()}
 	case errors.Is(err, cluster.ErrInvalidTopology):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: cluster.InvalidTopologyRetryAfterSeconds, Message: err.Error()}
 	case errors.Is(err, cluster.ErrNoPlacementTarget):

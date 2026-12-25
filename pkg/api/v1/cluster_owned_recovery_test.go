@@ -143,3 +143,35 @@ func TestClusterInternalReassignStuck(t *testing.T) {
 		t.Fatalf("unauthenticated reassign = %d, want 403", anonRR.Code)
 	}
 }
+
+// ownedRecoveryAtStub answers the fenced read, so the handler must pick it.
+type ownedRecoveryAtStub struct {
+	ownedRecoveryStubCluster
+	askedGeneration string
+}
+
+func (c *ownedRecoveryAtStub) OwnedRecoveryPlacementsAt(ownerID, generation string, limit int, pageToken string) cluster.OwnedRecoveryResponse {
+	c.askedGeneration = generation
+	c.askedOwner, c.askedLimit, c.askedToken = ownerID, limit, pageToken
+	return cluster.OwnedRecoveryResponse{Authoritative: generation == "gen-a"}
+}
+
+// The worker's cell id reaches the fenced read: a server on another id
+// answers not authoritative, so it never hands out a row a restore froze
+// (internal/cluster/restored_frozen.go).
+func TestClusterInternalOwnedRecoveryPassesTheWorkersCellID(t *testing.T) {
+	stub := &ownedRecoveryAtStub{ownedRecoveryStubCluster: ownedRecoveryStubCluster{Noop: cluster.NewNoop("srv", "http://srv", "")}}
+	h := newOwnedRecoveryHandlers(t, stub)
+	for gen, want := range map[string]bool{"gen-a": true, "gen-b": false} {
+		body := `{"limit":8,"page_token":"sb-c","generation":"` + gen + `"}`
+		rr := httptest.NewRecorder()
+		h.clusterInternalOwnedRecovery(rr, withPeer(httptest.NewRequest(http.MethodPost, cluster.PublicInternalOwnedRecoveryPath, strings.NewReader(body)), "wrk-a"))
+		var resp cluster.OwnedRecoveryResponse
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil || rr.Code != http.StatusOK {
+			t.Fatalf("%s: %d %v", gen, rr.Code, err)
+		}
+		if stub.askedGeneration != gen || stub.askedOwner != "wrk-a" || stub.askedLimit != 8 || stub.askedToken != "sb-c" || resp.Authoritative != want {
+			t.Fatalf("%s: asked gen=%q owner=%q limit=%d token=%q, authoritative %v", gen, stub.askedGeneration, stub.askedOwner, stub.askedLimit, stub.askedToken, resp.Authoritative)
+		}
+	}
+}

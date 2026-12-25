@@ -1881,6 +1881,13 @@ func (h *handlers) clusterInternalOwnedRecovery(w http.ResponseWriter, r *http.R
 	if refuseStalePlacementRead(w, c) {
 		return
 	}
+	// The worker's cell id fences the answer (restored_frozen.go).
+	if at, ok := c.(interface {
+		OwnedRecoveryPlacementsAt(string, string, int, string) cluster.OwnedRecoveryResponse
+	}); ok {
+		apihttp.WriteJSON(w, http.StatusOK, at.OwnedRecoveryPlacementsAt(ownerID, req.Generation, req.Limit, req.PageToken))
+		return
+	}
 	apihttp.WriteJSON(w, http.StatusOK, owned.OwnedRecoveryPlacements(ownerID, req.Limit, req.PageToken))
 }
 

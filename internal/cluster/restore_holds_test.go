@@ -286,6 +286,20 @@ func TestConfirmRestoredPlacementsDoesNoRecoveryIO(t *testing.T) {
 			t.Fatalf("%s after the confirm: %+v", id, p)
 		}
 	}
+	// The change feed carries the new version, so agent and gateway views
+	// that follow it do not keep the restored one.
+	ch := f.placementChanges(5)
+	seen := map[string]uint64{}
+	for _, c := range ch.Changes {
+		if c.Placement != nil {
+			seen[c.SandboxID] = c.Placement.Version
+		}
+	}
+	for _, id := range []string{"sb-1", "sb-2", "sb-3"} {
+		if seen[id] != 6 {
+			t.Fatalf("the change feed after the confirm = %+v, want %s at version 6", ch, id)
+		}
+	}
 }
 
 // TestAgentRestoreRelease: a worker's release read asks the leader with the

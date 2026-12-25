@@ -142,6 +142,9 @@ type Cluster struct {
 	// orphanRetry is the leader's place in the orphaned-recovery backlog
 	// (orphan_recovery.go).
 	orphanRetry orphanRetryCursor
+	// frozenSkips spaces out the log of rows the leader's passes leave in
+	// place after a restore (restored_frozen.go).
+	frozenSkips frozenSkipLog
 	// orphanRetryBeforeApply, when set (tests only), runs just before a
 	// retry's move is applied: the window another write can race it in.
 	orphanRetryBeforeApply func(sandboxID string)
@@ -1446,6 +1449,11 @@ func (c *Cluster) ReassignPlacement(ctx context.Context, sandboxID string, targe
 	placement, ok := c.fsm.get(sandboxID)
 	if !ok {
 		return ErrUnknownSandbox
+	}
+	// A user move of a row from before the restore waits for its owner's
+	// confirm or the admin (409, restored_frozen.go).
+	if c.restoredFrozenNow(placement) {
+		return fmt.Errorf("%w: %s", ErrRestoredRowFrozen, sandboxID)
 	}
 	incarnationID := strings.TrimSpace(placement.IncarnationID)
 	if incarnationID == "" {

@@ -235,7 +235,7 @@ func (c *Cluster) finishDeletedNodeDelete(ctx context.Context, nodeID string, p 
 // opOrphanOwner leaves a deleting placement with its owner, so those are not
 // counted: the eviction used to report them as orphaned while they stayed on
 // the node.
-func (f *placementFSM) orphanableCount(nodeID string) int {
+func (f *placementFSM) orphanableCount(nodeID string, keepFrozen bool) int {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	ids := f.ownerIndex[nodeID]
@@ -244,9 +244,15 @@ func (f *placementFSM) orphanableCount(nodeID string) int {
 	}
 	n := 0
 	ids.Ascend(func(id string) bool {
-		if _, deleting := f.deletingIndex[id]; !deleting {
-			n++
+		if _, deleting := f.deletingIndex[id]; deleting {
+			return true
 		}
+		// The hot row carries the failover policy and the version, all
+		// the freeze needs (restored_frozen.go).
+		if p := f.placements[id]; keepFrozen && placementMovableOnFailover(p) && f.restoredFrozenLocked(p) {
+			return true
+		}
+		n++
 		return true
 	})
 	return n

@@ -125,6 +125,10 @@ type command struct {
 	ExpectedOwnerNodeID    string `json:"expected_owner_node_id,omitempty"`
 	ExpectedOwnerNodeIDSet bool   `json:"expected_owner_node_id_set,omitempty"`
 	ExpectedSealGeneration int64  `json:"expected_seal_generation,omitempty"`
+	// CheckRestoredFrozen makes opReassign refuse, and opOrphanOwner keep, a
+	// row from before the cell's restore (restored_frozen.go). Only the
+	// leader sets it, once every Raft server applies it.
+	CheckRestoredFrozen bool `json:"check_restored_frozen,omitempty"`
 	// ExpectedPlacementVersion is opUpsertSpec's compare-and-set: the
 	// Placement.Version of the spec the writer read and patched. Apply
 	// refuses the write (ErrSpecVersionConflict) when the placement has
@@ -1699,6 +1703,13 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		if existing.IsDeleting() {
 			return fmt.Errorf("%w: %s is being deleted", ErrReservationConflict, cmd.SandboxID)
 		}
+		// A row the restored cell cannot prove is not moved by anyone but
+		// its owner's confirm or the admin (restored_frozen.go). The
+		// leader checked before it proposed; this is the backstop for a
+		// proposal that raced the restore's id.
+		if cmd.CheckRestoredFrozen && f.restoredFrozenLocked(existing) {
+			return fmt.Errorf("%w: %s", ErrRestoredRowFrozen, cmd.SandboxID)
+		}
 		// A snapshot move's swap: refused once its source took the
 		// sandbox back (N3, fsm_move_handoff.go).
 		if err := f.moveHandoffRefusesReassign(cmd); err != nil {
@@ -1766,6 +1777,9 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		for _, id := range f.ownedPlacementIDsLocked(cmd.NodeID) {
 			existing, ok := f.fullPlacementLocked(id)
 			if !ok || existing.IsReserved() || existing.IsDeleting() || existing.OwnerNodeID != cmd.NodeID {
+				continue
+			}
+			if f.orphanKeepsFrozenLocked(cmd, existing) {
 				continue
 			}
 			f.releaseOwnerLocked(id, existing)

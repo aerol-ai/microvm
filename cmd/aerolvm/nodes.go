@@ -588,6 +588,9 @@ func runDrain(ctx context.Context, a *app, args []string) int {
 	// failed try in between is a change: the reason is shown again after
 	// it.
 	stays := map[string]string{}
+	// frozen is the count of sandboxes from before the cell's restore the
+	// last pass named, so the line is shown once per change.
+	frozen := 0
 	waitCtx := ctx
 	if timeout > 0 {
 		var cancel context.CancelFunc
@@ -633,10 +636,19 @@ func runDrain(ctx context.Context, a *app, args []string) int {
 				delete(stays, id)
 				a.progress(c, "aerolvm: moving sandbox %s failed (retrying): %s", id, why)
 			}
+			// Sandboxes from before the cell's restore are not moved until
+			// their owner or an admin confirms them. The leader counts
+			// them, and drain says so in one line, again only when the
+			// count changes.
+			if res.Frozen != frozen && res.Frozen > 0 {
+				a.progress(c, "aerolvm: %d sandbox(es) stay on %s: from before the cell's restore and not yet confirmed; they move once their owner or an admin confirms them (aerolvm unplaced keep|delete --node %s)", res.Frozen, name, name)
+			}
+			frozen = res.Frozen
 			// Passes go on while anything can move, or may later: a sandbox
 			// held back because no worker could take it (not moved) moves
-			// once one can, so it is checked again on the next pass.
-			movable = res.RemainingMovable > 0 || len(res.Failed) > 0
+			// once one can, and a frozen one once it is confirmed, so each
+			// is checked again on the next pass.
+			movable = res.RemainingMovable > 0 || len(res.Failed) > 0 || res.Frozen > 0
 		}
 		n, err := a.getNode(waitCtx, c, name, idsIf(deleteSandboxes))
 		if err != nil {
@@ -697,6 +709,7 @@ type evacuateResult struct {
 	Moved            []string          `json:"moved"`
 	Failed           map[string]string `json:"failed"`
 	RemainingMovable int               `json:"remaining_movable"`
+	Frozen           int               `json:"frozen"`
 }
 
 // progress is a note that --json leaves out, so stderr then carries only

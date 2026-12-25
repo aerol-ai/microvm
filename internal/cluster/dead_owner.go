@@ -272,17 +272,30 @@ func (c *Cluster) reconcileDeadOwners(ctx context.Context) {
 	// On a remote cell, an owner the cell cannot hear is unheard, not dead
 	// (D8): its mark is an unheard one, and the brake holds its move until
 	// it is heard, its death is confirmed, or an admin releases it.
+	//
+	// A node whose rows are all frozen and kept on it (restored_frozen.go)
+	// is not marked: its eviction would change nothing, and its mark would
+	// count it dead in the brake for as long as an admin takes to decide
+	// its rows. So a node that only ever owned frozen rows is never marked
+	// here, and one that also owned a row to move is evicted once: that
+	// eviction clears its mark and leaves the frozen rows on it.
+	keep := c.lazyOrphanKeepsFrozen()
 	for _, id := range c.fsm.ownerNodeIDs() {
-		if id != c.nodeID && !live[id] {
-			c.markByVerdict(id, judge.verdict(id), now, alive)
+		if id == c.nodeID || live[id] {
+			continue
 		}
+		v := judge.verdict(id)
+		if v != deathNone && !c.fsm.ownsFailoverWork(id, keep()) {
+			continue
+		}
+		c.markByVerdict(id, v, now, alive)
 	}
 
 	// A deleted node is out of the gossip view, so nothing above marks it.
 	// One that still owns placements (its delete failed after the deny
 	// record landed and was never retried) is evicted like a dead owner.
 	for nodeID := range c.fsm.deniedNodeSet() {
-		if c.fsm.ownedCount(nodeID) > 0 {
+		if c.fsm.ownsFailoverWork(nodeID, keep()) {
 			c.deadOwners.markDead(nodeID, now)
 		}
 	}
@@ -297,6 +310,16 @@ func (c *Cluster) reconcileDeadOwners(ctx context.Context) {
 	// The mass-death brake (brake.go): count the dead, hold or free the
 	// brake, and hold each move below that it cannot confirm.
 	brake := c.evaluateBrake(ctx, judge, live, active, now)
+	// While a restore's marker is pending its cut is not written yet. An
+	// eviction now would orphan the restored rows at an index past the cut:
+	// they would never freeze, and the orphan retry would recreate them
+	// elsewhere. It would also change Raft's membership, which a pending
+	// marker rules out (feed-reset rule 0). The marks keep their grace, and
+	// the evictions run on the first tick after the marker lands.
+	if c.cellGenerationMarkerPending() {
+		deadOwnerMarkerWaits.Add(1)
+		return
+	}
 	for nodeID, since := range c.deadOwners.snapshot() {
 		// The operator said its machine is gone (C19): once the node's own
 		// lease has run out, nothing it runs is live, so the grace is not
@@ -434,6 +457,13 @@ func (c *Cluster) evictOwnerPlacements(ctx context.Context, nodeID string) (reas
 		if !placementWantsFailoverRecreate(p) {
 			continue
 		}
+		// A row from before the restore stays on its owner, dead or not:
+		// the cell cannot prove the sandbox was not deleted or moved after
+		// the backup (restored_frozen.go). opOrphanOwner below keeps it too.
+		if frozen, reason := c.restoredFrozenRow(p); frozen {
+			c.skipFrozen("failover", p, reason)
+			continue
+		}
 		if refusal := hostOnlyRefusal(p); refusal != nil {
 			// Not rebuilt elsewhere (rebuild_refusal.go): orphaned below
 			// like a sandbox without the recreate policy, so its own node
@@ -475,6 +505,12 @@ func (c *Cluster) evictOwnerPlacements(ctx context.Context, nodeID string) (reas
 					"sandbox_id", id, "dead_node", nodeID, "err", err)
 				continue
 			}
+			if errors.Is(err, ErrRestoredRowFrozen) {
+				// A restore landed between the read and the write: the
+				// row stays, as the check above would have left it.
+				c.skipFrozen("failover", p, frozenReasonOwnerGone)
+				continue
+			}
 			c.logger.Warn("cluster: reassign placement failed; will retry next tick",
 				"sandbox_id", id, "dead_node", nodeID, "new_owner", target.NodeID, "err", err)
 			return reassigned, 0, err
@@ -487,7 +523,7 @@ func (c *Cluster) evictOwnerPlacements(ctx context.Context, nodeID string) (reas
 	if c.deadOwnerRejoined(nodeID, reassigned) {
 		return reassigned, 0, errOwnerRejoined
 	}
-	orphaned = c.fsm.orphanableCount(nodeID)
+	orphaned = c.fsm.orphanableCount(nodeID, c.orphanKeepsFrozen())
 	c.runEvictDeadOwnerStepHook(evictStepOrphan, "")
 	if err := c.orphanOwner(ctx, nodeID); err != nil {
 		c.logger.Warn("cluster: orphan dead-owner placements failed; will retry next tick",

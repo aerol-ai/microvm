@@ -102,6 +102,11 @@ func ApplyErrorStatus(err error) int {
 		// moved, or its source took it back. A source must tell "moved"
 		// from a fault, or it would retry a start that is not its own.
 		return http.StatusConflict
+	case errors.Is(err, ErrRestoredRowFrozen):
+		// A verdict: the row is from before the cell's restore and waits
+		// for its owner or the admin (restored_frozen.go). A user move
+		// through a follower or a worker answers 409, as on the leader.
+		return http.StatusConflict
 	default:
 		return http.StatusInternalServerError
 	}
@@ -180,6 +185,8 @@ func forwardApplyStatus(status int, message string) error {
 			return fmt.Errorf("%w: %s", ErrMoveHandoffMoved, message)
 		case strings.Contains(message, ErrMoveHandoffAborted.Error()):
 			return fmt.Errorf("%w: %s", ErrMoveHandoffAborted, message)
+		case strings.Contains(message, ErrRestoredRowFrozen.Error()):
+			return fmt.Errorf("%w: %s", ErrRestoredRowFrozen, message)
 		}
 	case http.StatusForbidden:
 		// The leader's peer check does not see this node alive in gossip

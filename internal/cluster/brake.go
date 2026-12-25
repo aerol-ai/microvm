@@ -699,14 +699,17 @@ func (c *Cluster) evaluateBrake(ctx context.Context, j *livenessJudge, live map[
 	span := c.brake.releaseSpan()
 
 	// The nodes it cannot hear that still own something to move. A node
-	// with nothing left is not held: there is nothing to run twice. A
+	// with nothing left is not held: there is nothing to run twice. Rows
+	// frozen by a restore and kept on it are not something to move: the
+	// leader moves none of them, released or not (ownsFailoverWork). A
 	// deleted node's verdict is confirmed, so it is never unheard or held.
 	unheard := map[string]bool{}
+	keep := c.lazyOrphanKeepsFrozen()
 	for id := range marks {
 		if live[id] || c.gone.isGone(id) {
 			continue
 		}
-		if j.verdict(id) == deathUnheard && (c.fsm.ownedCount(id) > 0 || j.serverSet()[id]) {
+		if j.verdict(id) == deathUnheard && (j.serverSet()[id] || c.fsm.ownsFailoverWork(id, keep())) {
 			unheard[id] = true
 		}
 	}

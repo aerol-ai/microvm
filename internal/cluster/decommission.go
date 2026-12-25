@@ -129,8 +129,14 @@ type EvacuateResult struct {
 	RemainingMovable int `json:"remaining_movable"`
 	// Remaining is how many other sandboxes are still placed on it.
 	Remaining int `json:"remaining"`
-	Noticed   int `json:"noticed,omitempty"`
-	Stopped   int `json:"stopped,omitempty"`
+	// Frozen is how many of its sandboxes are from before the cell's
+	// restore and not yet confirmed (restored_frozen.go). The leader does
+	// not move them, and the deadline does not stop them: the admin keeps
+	// or deletes them (aerolvm unplaced keep|delete --node), or the node's
+	// own confirm ends the freeze. Done waits for them.
+	Frozen  int `json:"frozen,omitempty"`
+	Noticed int `json:"noticed,omitempty"`
+	Stopped int `json:"stopped,omitempty"`
 	// CreatesInFlight is how many creates were on their way to the node
 	// when the pass began: reserved there, not yet placed or released
 	// (createsInFlight). Each becomes a sandbox the node owns or is gone
@@ -625,6 +631,14 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 		if !ok || strings.TrimSpace(p.OwnerNodeID) != nodeID || p.IsDeleting() {
 			continue
 		}
+		// Not moved, not noticed and not stopped: the move would release
+		// the source's copy first, and the cell cannot prove the row. Not
+		// listed one by one either: the pass counts them (Frozen), and the
+		// drain says so in one line.
+		if frozen, reason := c.restoredFrozenRow(p); frozen {
+			c.skipFrozen("decommission", p, reason)
+			continue
+		}
 		kind, why := c.evacuationOf(p, source, restorers)
 		if kind != evacuateStays {
 			// Still movable, and counted so, but left running for now. Past
@@ -792,6 +806,10 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 			continue
 		}
 		owned[id] = true
+		if c.restoredFrozenNow(p) {
+			res.Frozen++
+			continue
+		}
 		if kind, _ := c.evacuationOf(p, source, restorers); kind != evacuateStays {
 			res.RemainingMovable++
 		} else {
@@ -805,9 +823,9 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 		// into a later decommission (forgetUncordoned).
 		c.keepDecommission(nodeID, nil)
 	}
-	res.Done = res.RemainingMovable == 0 && res.Remaining == 0 && res.CreatesInFlight == 0
+	res.Done = res.RemainingMovable == 0 && res.Remaining == 0 && res.Frozen == 0 && res.CreatesInFlight == 0
 	c.logger.Info("cluster: decommission pass", "node_id", nodeID, "moved", len(res.Moved), "failed", len(res.Failed),
-		"remaining_movable", res.RemainingMovable, "remaining", res.Remaining, "stopped", res.Stopped, "creates_in_flight", res.CreatesInFlight)
+		"remaining_movable", res.RemainingMovable, "remaining", res.Remaining, "frozen", res.Frozen, "stopped", res.Stopped, "creates_in_flight", res.CreatesInFlight)
 	return res, nil
 }
 

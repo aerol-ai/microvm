@@ -131,6 +131,13 @@ func (c *Cluster) recreateOwnedSandboxes(ctx context.Context) {
 	}
 	placements := c.fsm.fullPlacementsForOwner(c.nodeID)
 	for id, p := range placements {
+		// Never started, and so never counted as a failure or escalated:
+		// a row from before the restore waits for this node's confirm or
+		// the admin (restored_frozen.go).
+		if frozen, reason := c.restoredFrozenRow(p); frozen {
+			c.skipFrozen("owner_watcher", p, reason)
+			continue
+		}
 		recreateOwnedPlacement(ctx, ownerRecreateDeps{
 			recreator: r,
 			failures:  c.recreateFailures,
@@ -297,6 +304,13 @@ var ErrNoReassignTarget = errors.New("cluster: no alternate node available for s
 func (c *Cluster) tryReassignStuckPlacement(ctx context.Context, id string, p Placement) error {
 	if !placementWantsFailoverRecreate(p) {
 		return ErrNoReassignTarget
+	}
+	// A row from before the restore is not moved, nor handed back: its
+	// owner watcher does not start it, so nothing should escalate it, and
+	// an older worker that does is told no (restored_frozen.go).
+	if frozen, reason := c.restoredFrozenRow(p); frozen {
+		c.skipFrozen("reassign_stuck", p, reason)
+		return ErrRestoredRowFrozen
 	}
 	if refusal := hostOnlyRefusal(p); refusal != nil {
 		// Another node would refuse to rebuild it (rebuild_refusal.go), so

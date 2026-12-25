@@ -95,8 +95,26 @@ func TestAgentOwnerWatcherRecreatesOwnedPlacements(t *testing.T) {
 	if got := rec.recreated(); len(got) != 1 || got[0] != owned {
 		t.Fatalf("worker recreated %v, want [%s]", got, owned)
 	}
-	if len(gotRequests) != 1 || gotRequests[0].Limit != ownedRecoveryPageLimit {
-		t.Fatalf("owned recovery requests = %+v, want one bounded page", gotRequests)
+	if len(gotRequests) != 1 || gotRequests[0].Limit != ownedRecoveryPageLimit || gotRequests[0].Generation != "" {
+		t.Fatalf("owned recovery requests = %+v, want one bounded page with no cell id", gotRequests)
+	}
+
+	// A worker on a cell id sends it, so a server on another id answers
+	// not authoritative (restored_frozen.go). The harness agent has no cell
+	// id state, so the test gives it one.
+	if agent.cellGen == nil {
+		agent.cellGen = &nodeCellGeneration{}
+	}
+	agent.cellGen.mu.Lock()
+	agent.cellGen.rec = CellGenerationRecord{ID: genID('c')}
+	agent.cellGen.mu.Unlock()
+	agent.ownedRecoveryCursor = ""
+	agent.recreateOwnedSandboxes(context.Background())
+	if len(gotRequests) != 2 {
+		t.Fatalf("owned recovery requests after the cell id = %d, want 2", len(gotRequests))
+	}
+	if last := gotRequests[len(gotRequests)-1]; last.Generation != genID('c') {
+		t.Fatalf("the worker sent cell id %q, want %q", last.Generation, genID('c'))
 	}
 }
 
