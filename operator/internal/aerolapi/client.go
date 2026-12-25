@@ -427,6 +427,15 @@ func (c *Client) ActiveFSMOpsVersion(ctx context.Context) (int, error) {
 	return out.ActiveFSMOpsVersion, nil
 }
 
+// ReportOperatorVersion tells a remote cell the release this operator runs
+// (upgradewire.ClusterUpgradeOperatorPath). The cell refuses a data-plane
+// rollout too far past it. A cell from before the route answers 404.
+func (c *Client) ReportOperatorVersion(ctx context.Context, version string) (upgradewire.OperatorVersionReport, error) {
+	var out upgradewire.OperatorVersionReport
+	err := c.do(ctx, http.MethodPost, upgradewire.ClusterUpgradeOperatorPath, upgradewire.OperatorVersionReport{Version: version}, &out)
+	return out, err
+}
+
 // operatorDriver marks a call the Kubernetes-managed leader accepts (C13).
 const operatorDriver = "?driver=operator"
 

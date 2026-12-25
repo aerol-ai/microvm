@@ -88,6 +88,31 @@ func (s *Service) syncSandboxPublicRouteHeld(ctx context.Context, sandbox *model
 // same answer and the sandbox stays as it was.
 var ErrPodLinksUnsupported = fmt.Errorf("expose_port refused: a pod-mode sandbox takes calls only from its own worker, and pod mode runs no HTTPS edge, so no link would reach it; use the toolbox API (/v1/sandboxes/{id}/toolbox) instead: %w", models.ErrRuntimeNotImplemented)
 
+// ErrTCPExposeUnavailable is an expose_port with protocol=tcp on a node set
+// up with SB_EXPOSE_TCP=false (501 tcp_expose_unavailable). A raw-TCP
+// exposure answers with a host port on the ingress, and no ingress of this
+// install publishes that range: the Helm chart's gateway Service publishes
+// 443 and SSH only. Before this refusal the call reserved a host port and
+// answered with a URL that reached nothing. It comes before any change
+// (no public flip, no host-port reservation, no route), so a retry or a
+// concurrent duplicate gets the same answer and reserves nothing.
+var ErrTCPExposeUnavailable = fmt.Errorf("expose_port refused: protocol=tcp answers with a host port on the ingress, and this install publishes no host-port range (on Kubernetes the gateways publish only 443 and SSH), so the link would reach nothing; use protocol=http or protocol=tls, which go through 443: %w", models.ErrRuntimeNotImplemented)
+
+// hideUnservedTCPLinks blanks the public URL of each stored protocol=tcp
+// exposure on a node set up with SB_EXPOSE_TCP=false. The exposure stays
+// listed (it is still stored, and an unexpose still removes it), but its
+// URL is not offered as a live link: nothing publishes its host port.
+func (s *Service) hideUnservedTCPLinks(sb *models.Sandbox) {
+	if sb == nil || !s.cfg.TCPExposeOff {
+		return
+	}
+	for i := range sb.ExposedPorts {
+		if sb.ExposedPorts[i].Protocol == models.ExposedPortProtocolTCP {
+			sb.ExposedPorts[i].PublicURL = ""
+		}
+	}
+}
+
 // writeSandboxPublicRoute writes the root route and the custom-domain routes
 // in the shape the ownership fence asks for: while this node cannot confirm
 // it still owns the sandbox (it is paused), every one of those URLs answers

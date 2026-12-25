@@ -114,6 +114,13 @@ func (s *Service) StartIngressProxyRouting(ctx context.Context, opts IngressRout
 	if opts.ProbeTimeout <= 0 {
 		opts.ProbeTimeout = 60 * time.Second
 	}
+	// Before the responder answers anything: a Caddy that kept running
+	// across this restart may hold the owner route an older sandboxd wrote,
+	// which asks names this responder answers for another route. Commit
+	// would rewrite it only after the probes and the boot reconcile.
+	if _, err := s.caddy.RefreshStaticSandboxRoute(ctx, opts.Static); err != nil {
+		return nil, fmt.Errorf("bring the owner's static route up to date before the route responder starts: %w", err)
+	}
 
 	rctx, cancel := context.WithCancel(ctx)
 	r := &IngressRouting{

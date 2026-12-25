@@ -502,6 +502,22 @@ groups:
           description: "aerolvm_audit_events_dropped_total increased in the last 5 minutes. The local audit stream has gap markers; history on this node is incomplete."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md"
 
+      # Privilege mode split only: WASM workers there have no spill folder
+      # (#2056), so a record the ingest answers 503 (its binding check could
+      # not read the sandbox's placement, #2054) is lost with no gap marker.
+      # Critical, unlike SandboxdAuditEventsDropped: nothing in the chain
+      # shows this hole, so the alert is the only trace.
+      - alert: SandboxdAuditEgressRecordsLost
+        expr: increase(aerolvm_audit_ingest_unverified_lost_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          component: secrets-audit
+        annotations:
+          summary: "WASM egress audit records are being lost on this node"
+          description: "aerolvm_audit_ingest_unverified_lost_total increased in the last 5 minutes. In privilege mode split the node could not read a WASM sandbox's placement to check its egress records, and the worker, which has no spill folder in this mode, dropped them. No gap marker is written. The loss stops when placement reads succeed again: fix the link to the cell or the placement reads (aerolvm_audit_ingest_unverified_total rises with them)."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#egress-records-lost-in-split-mode-sandboxdauditegressrecordslost"
+
       # One sandbox is over its per-sandbox egress evidence budget. Not data
       # loss in the gap sense — the refusals are recorded as that sandbox's own
       # rate_limited record — but sustained firing means a tenant is flooding
@@ -761,9 +777,11 @@ groups:
       # The Raft transport requires a server certificate
       # (internal/cluster/raft_peer.go). A certificate that names no role
       # (cluster-sign-node.sh) is still taken while the cluster holds no
-      # record of the node, and counted: this alert says the cluster can
-      # not yet turn on SB_CLUSTER_RAFT_REQUIRE_ROLE. It clears once every
-      # server's certificate names its role.
+      # record of the node, and counted. sandboxd adopt gives each node a
+      # record, which clears this alert, but the certificates name no role
+      # until each node renews its own. So a cleared alert does not mean
+      # SB_CLUSTER_RAFT_REQUIRE_ROLE can be turned on: wait until every
+      # server has logged "cluster: node cert renewed" since adopt.
       - alert: SandboxdClusterRaftLegacyCertificates
         expr: sum by (instance) (increase(aerolvm_cluster_raft_legacy_cert_handshakes_total[1h])) > 0
         for: 1h
@@ -772,7 +790,7 @@ groups:
           component: cluster-mtls
         annotations:
           summary: "A Raft peer's certificate names no role"
-          description: "{{ $labels.instance }} took a Raft connection from a certificate with no role in the last hour (its log names the peer). Run `sandboxd adopt` on the servers so their certificates renew with a role, then set SB_CLUSTER_RAFT_REQUIRE_ROLE=true."
+          description: "{{ $labels.instance }} took a Raft connection from a certificate with no role in the last hour (its log names the peer). Run `sandboxd adopt` on the servers so their certificates renew with a role. Turn on SB_CLUSTER_RAFT_REQUIRE_ROLE only after every server has logged `cluster: node cert renewed` since then (see the runbook)."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#raft-peer-certificates"
 
       # Refused Raft connections, by reason in key: not_server,
@@ -1087,6 +1105,28 @@ groups:
           summary: "Servers in a remote cell do not serve the link"
           description: "{{ $labels.aerolvm_cluster }}: {{ $value }} server(s) in a cell with remote workers do not set SB_CLUSTER_LINK_LISTEN. While one of them leads, no worker behind the link fails over. Set SB_CLUSTER_LINK_LISTEN on every server."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclusterlinkserversmissing"
+
+  # A remote-mode node's link to its control cell (plans/managed-sandbox-
+  # plane.md Phase 7 item 8). aerolvm_cluster_cell_link_up{key=<cell>} is 1
+  # while the link is up: on a gateway, it holds a session to the cell and
+  # knows its leader; on a worker, the leader answered within
+  # SB_READY_LEADER_GRACE. Flat clusters and the cell's own servers do not
+  # report it, so the rule is quiet there. One alert per node, so a full
+  # cut fires on every node and a partial one names the node that lost it.
+  # The chart has its own two rules, per data plane and per gateway.
+  - name: sandboxd.cell-link
+    interval: 30s
+    rules:
+      - alert: SandboxdCellLinkDown
+        expr: aerolvm_cluster_cell_link_up == 0
+        for: 5m
+        labels:
+          severity: critical
+          component: byoc
+        annotations:
+          summary: "A node has not reached its control cell for 5 minutes"
+          description: "{{ $labels.instance }} has had no link to control cell {{ $labels.key }} for 5 minutes. Sandboxes keep running, but calls that need the cell answer 503 orchestrator_unreachable with Retry-After until the link is back. API tokens keep working up to SB_IDENTITY_MAX_STALE (6 hours by default on a remote-mode node) into the cut."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdcelllinkdown"
 
   - name: sandboxd.remote-mcp
     interval: 30s
@@ -1425,6 +1465,23 @@ groups:
           summary: "servers do not sign sandbox tokens yet, though every server could"
           description: "Nodes still sign sandbox tokens with the shared server key. `aerolvm upgrade signing` names the members that hold it back. Upgrade or delete them, or start server signing anyway (`aerolvm upgrade signing start`)."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#server-signing-held"
+
+      # The leader refused a data-plane rollout, or one of every node, for
+      # the customer's operator (internal/cluster operator_skew.go): it is
+      # more than one minor release behind the target, or on a cell with
+      # an enrollment credential it never reported its version. The wave
+      # waits for the customer's chart upgrade. Only the leader counts, so
+      # sum() over the servers. Servers-only rollouts are never refused.
+      - alert: SandboxdRolloutOperatorTooOld
+        expr: sum(increase(aerolvm_rollout_operator_skew_refusals_total[1h])) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: rollout
+        annotations:
+          summary: "a rollout waits for the customer to upgrade the AerolVM chart"
+          description: "The leader refused a rollout of the data plane because the customer's operator is more than one minor release behind the target, or has not reported its version. The refusal's hint names the chart upgrade the customer runs (or the EKS stack update). The operator reports its new version by itself; then start the rollout again."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#operator-too-old"
 
   # The root helper (aerolvm-rootd, plans/security-gaps-m1-m4.md §3.3, eng
   # review D9). sandboxd counts every call the helper or its containerd

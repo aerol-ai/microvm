@@ -170,10 +170,14 @@ func (h *fakeHost) Run(_ context.Context, name string, args ...string) ([]byte, 
 		if err != nil {
 			return nil, err
 		}
+		info := map[string]any{"version": binaryVersion(string(raw))}
 		if fv := binaryFSMOpsVersion(string(raw)); fv > 0 {
-			return []byte(fmt.Sprintf(`{"version": %q, "fsm_ops_version": %d}`, binaryVersion(string(raw)), fv)), nil
+			info["fsm_ops_version"] = fv
 		}
-		return []byte(fmt.Sprintf(`{"version": %q}`, binaryVersion(string(raw)))), nil
+		if f := binaryFeatures(string(raw)); len(f) > 0 {
+			info["features"] = f
+		}
+		return json.Marshal(info)
 	}
 	if len(args) >= 2 && args[0] == "host" && args[1] == "apply" {
 		if err := h.fail["host apply"]; err != nil {
@@ -243,6 +247,18 @@ func binaryFSMOpsVersion(content string) int {
 		}
 	}
 	return 0
+}
+
+// binaryFeatures are the features a fake binary's `version -o json` lists:
+// its "feature NAME" lines.
+func binaryFeatures(content string) []string {
+	var out []string
+	for line := range strings.SplitSeq(content, "\n") {
+		if f, ok := strings.CutPrefix(line, "feature "); ok {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 func binaryVersion(content string) string {

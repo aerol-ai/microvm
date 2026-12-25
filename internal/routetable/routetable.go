@@ -482,7 +482,8 @@ var apiRows = map[string]Row{
 	"DELETE /v1/cluster/nodes/{id}/storage-retired":   admin,
 	"POST /v1/cluster/upgrade/signing/start":          admin,
 	"POST /v1/cluster/upgrade/signing/end-old-tokens": admin,
-	"POST /v1/cluster/wasm-migrate":                   adminData, // the checkpoint passes through the server
+	"POST /v1/cluster/upgrade/operator":               enrolled(admin), // the customer's operator's own release (operator skew, ER20): no ticket sets it
+	"POST /v1/cluster/wasm-migrate":                   adminData,       // the checkpoint passes through the server
 	"POST /v1/node/upgrade":                           admin,
 	"POST /v1/node/upgrade-prepare":                   admin,
 	"PUT /v1/node/upgrade/files/{sha256}":             admin,

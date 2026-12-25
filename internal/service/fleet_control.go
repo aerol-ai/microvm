@@ -121,6 +121,9 @@ func (s *Service) RestoreByOwner(ctx context.Context, ownerRef string) error {
 // collected and returned so the loop retries the remainder.
 func (s *Service) DeleteByOwner(ctx context.Context, ownerRef string) error {
 	ctx = withAuditSubsystem(ctx, auditSubsystemFleet)
+	// An account-wide delete order is a local decision, like a user's
+	// delete: it takes a held sandbox too, and its journal row says so.
+	ctx = withCellLocalDecision(ctx, cellReasonFleetDelete)
 	sandboxes, err := s.store.ListByOwner(ctx, ownerRef)
 	if err != nil {
 		return err

@@ -50,8 +50,15 @@ type Client struct {
 }
 
 func New(cfg config.Config) *Client {
+	// Load refuses a malformed socket URL, so an error here means a Config
+	// built by hand; it is then dialed as written and fails on first use.
+	socket, _ := config.CaddyAdminSocket(cfg.CaddyAdminURL)
+	baseURL := strings.TrimRight(cfg.CaddyAdminURL, "/")
+	if socket != "" {
+		baseURL = adminSocketBaseURL
+	}
 	return &Client{
-		baseURL:  strings.TrimRight(cfg.CaddyAdminURL, "/"),
+		baseURL:  baseURL,
 		serverID: cfg.CaddyServerID,
 		domain:   cfg.Domain,
 		// In cluster mode an operator points SB_INGRESS_ADVERTISE_HOST at
@@ -72,7 +79,7 @@ func New(cfg config.Config) *Client {
 		// them without per-call-site instrumentation drift.
 		httpClient: &http.Client{
 			Timeout:   cfg.HTTPClientTimeout,
-			Transport: wrapTransport(newAdminTransport()),
+			Transport: wrapTransport(adminTransport(socket)),
 		},
 	}
 }

@@ -1,0 +1,45 @@
+# promtool unit tests for SandboxdRolloutOperatorTooOld (sandboxd-alerts.yml,
+# lane I-2): a leader's first refusal alerts. sandboxd seeds both refusal
+# series at 0 when it starts (internal/cluster operator_skew.go), so the
+# first refusal is a rise increase() can see. alerts_test.go runs them when
+# promtool is on PATH.
+rule_files:
+  - ../sandboxd-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # One refusal on a leader that never refused before: the series was 0
+  # since the leader started, then 1. It fires after its 5 minutes.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_rollout_operator_skew_refusals_total{instance="s1",key="unknown"}'
+        values: '0x10 1x60'
+      - series: 'aerolvm_rollout_operator_skew_refusals_total{instance="s1",key="skew"}'
+        values: '0x70'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: SandboxdRolloutOperatorTooOld
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: SandboxdRolloutOperatorTooOld
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: rollout
+            exp_annotations:
+              summary: "a rollout waits for the customer to upgrade the AerolVM chart"
+              description: "The leader refused a rollout of the data plane because the customer's operator is more than one minor release behind the target, or has not reported its version. The refusal's hint names the chart upgrade the customer runs (or the EKS stack update). The operator reports its new version by itself; then start the rollout again."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#operator-too-old"
+
+  # No refusal: both series stay at 0, and nothing fires.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_rollout_operator_skew_refusals_total{instance="s1",key="unknown"}'
+        values: '0x70'
+      - series: 'aerolvm_rollout_operator_skew_refusals_total{instance="s1",key="skew"}'
+        values: '0x70'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: SandboxdRolloutOperatorTooOld
+        exp_alerts: []

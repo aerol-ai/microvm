@@ -237,6 +237,20 @@ func TestFormatAuditRecordTokenCreate(t *testing.T) {
 	}
 }
 
+// TestFormatAuditRecordEgressUnverified: the marker's count is a count, not
+// a loss (#2073 review P3-2): none of the records it vouches for was
+// dropped.
+func TestFormatAuditRecordEgressUnverified(t *testing.T) {
+	ev := auditlog.Event{
+		Time: time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC), Kind: "egress_unverified", Result: "success",
+		SandboxID: "sb-1", Reason: "binding_not_checked", Dropped: 3,
+	}
+	got := formatAuditRecord("node-a", ev)
+	if !strings.Contains(got, "count=3") || strings.Contains(got, "dropped=") {
+		t.Fatalf("line = %s; want count=3 and no dropped=", got)
+	}
+}
+
 // TestAuditSearchIncompleteAndLocal: a witnessed head newer than the
 // evidence past --max-lag makes the search INCOMPLETE (exit 3), as audit
 // verify does; a local log copy supplies the records not exported yet.
