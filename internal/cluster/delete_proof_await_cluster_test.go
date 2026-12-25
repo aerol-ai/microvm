@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"testing"
@@ -192,5 +193,51 @@ func TestReleaseDeniedDeleteProofs(t *testing.T) {
 	c.fsm.mu.Unlock()
 	if n, err := c.ReleaseDeniedDeleteProofs(ctx); n != 0 || err != nil {
 		t.Fatalf("a page that changes nothing: released %d, %v", n, err)
+	}
+}
+
+// TestReleaseDeniedDeleteProofsBudgetIsPerCall: the page budget is the
+// whole call's, across every deleted node, so a mass deny adds at most
+// deniedReleaseMaxPages Raft entries a tick. The nodes go in id order, and
+// the next call finishes the rest.
+func TestReleaseDeniedDeleteProofsBudgetIsPerCall(t *testing.T) {
+	old, oldPages, oldRows := denyReleaseBatch, deniedReleaseMaxPages, deniedReleasePageRows
+	t.Cleanup(func() { denyReleaseBatch, deniedReleaseMaxPages, deniedReleasePageRows = old, oldPages, oldRows })
+	// One record a page, three pages a call; each node keeps two records
+	// after its deny, four in all.
+	denyReleaseBatch, deniedReleaseMaxPages, deniedReleasePageRows = 1, 3, 1
+
+	c, cleanup := newTestCluster(t, "s-1", true, nil)
+	defer cleanup()
+	waitForLeader(t, c, 10*time.Second)
+	writeActiveVersionForTest(t, c)
+	for _, node := range []string{"w-a", "w-c"} {
+		for i := 1; i <= 3; i++ {
+			id := fmt.Sprintf("sb-%s-%d", node, i)
+			applyRaftCommand(t, c, command{Op: opPlace, SandboxID: id, OwnerNodeID: node, IncarnationID: "inc-" + id})
+			applyRaftCommand(t, c, command{Op: opDelete, SandboxID: id, ExpectedIncarnationID: "inc-" + id,
+				ExpiresUnix: time.Now().Add(time.Hour).Unix(), Proposer: ServerProposer("s-1"), AwaitOwnerConfirm: true})
+		}
+		applyRaftCommand(t, c, denyCmd(node, time.Now().UnixNano()))
+	}
+	waiting := func(node string) int {
+		return len(c.fsm.deleteProofsAwaiting(node, DestroyedRow{}, MaxDestroyedConfirmRows).Rows)
+	}
+	if a, b := waiting("w-a"), waiting("w-c"); a != 2 || b != 2 {
+		t.Fatalf("after the denies w-a waits on %d, w-c on %d; want 2 each", a, b)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if n, err := c.ReleaseDeniedDeleteProofs(ctx); err != nil || n != 3 {
+		t.Fatalf("the first call released %d, %v; want 3, the budget for both nodes together", n, err)
+	}
+	if a, b := waiting("w-a"), waiting("w-c"); a != 0 || b != 1 {
+		t.Fatalf("after one call w-a waits on %d, w-c on %d; want 0 and 1", a, b)
+	}
+	if n, err := c.ReleaseDeniedDeleteProofs(ctx); err != nil || n != 1 {
+		t.Fatalf("the next call released %d, %v; want the last 1", n, err)
+	}
+	if got := c.fsm.deniedNodesAwaited(); len(got) != 0 {
+		t.Fatalf("deleted nodes still waited for: %v", got)
 	}
 }
