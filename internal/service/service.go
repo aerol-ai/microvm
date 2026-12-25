@@ -272,21 +272,27 @@ type Service struct {
 	// (moveAuditPinQueueTooLong). The freshest evidence wins. Every path
 	// that writes it holds the ship lock, so the writes never race:
 	//   - a pin letting go of the lock folds in its own hold, cut at the pin
-	//     budget (releasePinLock, smoothPinHold);
+	//     budget (releasePinLock, smoothPinHold). A hold above twice the
+	//     estimate counts in full only when one of the two pins before it
+	//     was that slow too, which moveAuditPinSlowRecent records: bit 0
+	//     the last pin, bit 1 the one before. It is written with the
+	//     estimate, under the ship lock;
 	//   - a regular ship that lands only lowers it, to its ship's time per
 	//     witness call times a pin's three calls: × 3/2 when it wrote (a
 	//     read and a write), × 3 when it only read its head there
 	//     (lowerPinHold). It never raises it: its calls have 10 s each, a
-	//     pin 2.5 s in all, so a slow one says nothing about a pin;
+	//     pin 2.5 s in all, so a slow one says nothing about a pin. When it
+	//     lowers it, it also forgets which recent pins were slow;
 	//   - a latch trip leaves it alone: pins skip the witness until the
 	//     latch clears, so nothing reads it;
-	//   - a latch clear sets it to 0 (markWitnessShip): the holds were
-	//     taken on a witness that then failed;
+	//   - a latch clear sets it, and the slow bits, to 0 (markWitnessShip):
+	//     the holds were taken on a witness that then failed;
 	//   - a restart starts it at 0: it lives only in memory.
 	// 0 means nothing known: no pin gives up at once on it, and a regular
 	// ship leaves it at 0.
-	moveAuditPinsWaiting atomic.Int64
-	moveAuditPinHold     atomic.Int64
+	moveAuditPinsWaiting   atomic.Int64
+	moveAuditPinHold       atomic.Int64
+	moveAuditPinSlowRecent atomic.Uint32
 	// carriedFrom remembers what AuditCarriedFrom read, per sandbox
 	// lifetime (audit_move_carry.go).
 	carriedFromMu        sync.Mutex

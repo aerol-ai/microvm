@@ -235,7 +235,13 @@ func (s *Service) shipSecretAuditHeadNow(ctx context.Context) error {
 		if wrote {
 			calls = 2
 		}
-		s.moveAuditPinHold.Store(int64(lowerPinHold(time.Duration(s.moveAuditPinHold.Load()), time.Since(start), calls)))
+		was := time.Duration(s.moveAuditPinHold.Load())
+		if est := lowerPinHold(was, time.Since(start), calls); est < was {
+			s.moveAuditPinHold.Store(int64(est))
+			// The witness answers fast again: slow pins before this ship
+			// say nothing about the next one (smoothPinHold).
+			s.moveAuditPinSlowRecent.Store(0)
+		}
 	}
 	return err
 }
@@ -392,21 +398,49 @@ func (s *Service) appendPinnedSecretAuditRecord(ctx context.Context, ev SecretAu
 // the wait behind other pins says how many were queued, not how long a pin
 // holds the lock.
 func (s *Service) releasePinLock(held time.Time) {
-	s.moveAuditPinHold.Store(int64(smoothPinHold(time.Duration(s.moveAuditPinHold.Load()), time.Since(held))))
+	recent := s.moveAuditPinSlowRecent.Load()
+	est, slow := smoothPinHold(time.Duration(s.moveAuditPinHold.Load()), time.Since(held), recent != 0)
+	s.moveAuditPinHold.Store(int64(est))
+	s.moveAuditPinSlowRecent.Store(nextPinSlowRecent(recent, slow))
 	s.auditWitnessShipMu.Unlock()
 }
 
 // smoothPinHold folds one pin's hold into the running average est (0: none
-// yet). A pin's ship is cut at moveAuditPinBudget, so a longer hold is a
-// stalled fsync, not the witness, and counts as the budget. One slow pin
-// moves the average a quarter of the way, so it alone cannot make the next
-// burst give up.
-func smoothPinHold(est, hold time.Duration) time.Duration {
+// yet), and reports whether the hold was slow: above twice est, the
+// estimate in force when it ended. A pin's ship is cut at
+// moveAuditPinBudget, so a longer hold is a stalled fsync, not the witness,
+// and counts as the budget. Each hold moves the average a quarter of the
+// way.
+//
+// A slow hold counts in full only when one of the two pins before it was
+// slow too (slowBefore), so that two of the last three were. Otherwise it
+// counts as twice est: one stalled pin lifts the average by at most a
+// quarter. At the budget's full weight it would lift a healthy average by
+// about 600 ms, past the line where 64 KVM moves give up at once (63 ahead
+// × 595 ms is the 37.5 s line). So after pins on a healthy witness, at most
+// 300 ms each, one stalled pin cannot make the next burst give up: not 8
+// gVisor moves, and not 64 KVM moves. A witness slow for two pins in three
+// lifts it as before.
+func smoothPinHold(est, hold time.Duration, slowBefore bool) (next time.Duration, slow bool) {
 	hold = min(hold, moveAuditPinBudget)
 	if est <= 0 {
-		return hold
+		return hold, false
 	}
-	return est + (hold-est)/4
+	slow = hold > 2*est
+	if slow && !slowBefore {
+		hold = 2 * est
+	}
+	return est + (hold-est)/4, slow
+}
+
+// nextPinSlowRecent is moveAuditPinSlowRecent after a pin whose hold was
+// slow or not: bit 0 the pin that just let go, bit 1 the one before it.
+func nextPinSlowRecent(recent uint32, slow bool) uint32 {
+	recent = (recent << 1) & 0b10
+	if slow {
+		recent |= 1
+	}
+	return recent
 }
 
 // lowerPinHold is the estimate est after a regular ship landed: its calls
@@ -483,9 +517,9 @@ func lockWithin(ctx context.Context, mu *sync.Mutex, wake <-chan struct{}) (lock
 // Tripping the latch closes the channel pins waiting for the lock watch
 // (witnessTrippedChan), so they skip at once; clearing it starts a new one,
 // since a closed channel cannot be closed again on the next trip. Clearing
-// it also forgets moveAuditPinHold: the holds it averaged were taken on a
-// witness that then failed, and the one that works now may answer at once.
-// Callers hold the ship lock.
+// it also forgets moveAuditPinHold and which recent pins were slow: the
+// holds were taken on a witness that then failed, and the one that works
+// now may answer at once. Callers hold the ship lock.
 func (s *Service) markWitnessShip(ok bool) {
 	if ok {
 		secretAuditWitnessHealthy.Set(1)
@@ -501,6 +535,7 @@ func (s *Service) markWitnessShip(ok bool) {
 	case ok && was:
 		s.witnessTripped = nil
 		s.moveAuditPinHold.Store(0)
+		s.moveAuditPinSlowRecent.Store(0)
 	}
 }
 

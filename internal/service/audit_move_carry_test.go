@@ -2592,31 +2592,61 @@ func TestMoveAuditPinWaitsFitTheirMoves(t *testing.T) {
 	}
 }
 
+// foldPinHolds folds holds into the estimate one after another, as
+// releasePinLock does, from est and the slow bits recent.
+func foldPinHolds(est time.Duration, recent uint32, holds ...time.Duration) (time.Duration, uint32) {
+	for _, hold := range holds {
+		var slow bool
+		est, slow = smoothPinHold(est, hold, recent != 0)
+		recent = nextPinSlowRecent(recent, slow)
+	}
+	return est, recent
+}
+
+// repeatHolds is holds repeated n times.
+func repeatHolds(n int, holds ...time.Duration) []time.Duration {
+	var out []time.Duration
+	for range n {
+		out = append(out, holds...)
+	}
+	return out
+}
+
 // The hold estimate is a running average of pins' holds, each cut at the
-// pin budget: one slow pin moves it a quarter of the way, and jitter around
-// a healthy hold keeps 64 KVM moves well inside the give-up line.
+// pin budget: each hold moves it a quarter of the way, and jitter around a
+// healthy hold keeps 64 KVM moves well inside the give-up line.
 func TestMoveAuditPinHoldEstimate(t *testing.T) {
 	ms := func(n int) time.Duration { return time.Duration(n) * time.Millisecond }
-	if got := smoothPinHold(0, ms(400)); got != ms(400) {
-		t.Fatalf("first hold: estimate %s, want 400ms", got)
+	if got, slow := smoothPinHold(0, ms(400), false); got != ms(400) || slow {
+		t.Fatalf("first hold: estimate %s (slow %v), want 400ms", got, slow)
 	}
-	if got := smoothPinHold(0, 20*time.Second); got != moveAuditPinBudget {
+	if got, _ := smoothPinHold(0, 20*time.Second, false); got != moveAuditPinBudget {
 		t.Fatalf("a 20 s hold: estimate %s, want the budget %s", got, moveAuditPinBudget)
 	}
-	// One pin that used its budget after healthy ones: 8 gVisor moves still
-	// wait.
-	if got := smoothPinHold(ms(400), moveAuditPinBudget); got != ms(925) || moveAuditPinQueueTooLong(7, got, moveAuditCheckpointPinLockWait) {
-		t.Fatalf("one slow pin after 400 ms ones: estimate %s", got)
+	// One pin that used its budget after healthy ones counts as twice the
+	// estimate: 8 gVisor moves still wait, and so do 64 KVM moves.
+	if got, slow := smoothPinHold(ms(400), moveAuditPinBudget, false); got != ms(500) || !slow ||
+		moveAuditPinQueueTooLong(7, got, moveAuditCheckpointPinLockWait) || moveAuditPinQueueTooLong(63, got, moveAuditPinLockWait) {
+		t.Fatalf("one slow pin after 400 ms ones: estimate %s (slow %v)", got, slow)
+	}
+	// After a slow pin, the next slow one counts in full.
+	if got, _ := smoothPinHold(ms(400), moveAuditPinBudget, true); got != ms(925) {
+		t.Fatalf("a slow pin after a slow one: estimate %s, want 925ms", got)
 	}
 	// 64 holds jittering ±27% around 410 ms: the estimate stays near the
-	// mean, so the last of 64 KVM moves still waits.
+	// mean, so the last of 64 KVM moves still waits. No hold there is twice
+	// the estimate, so none is cut.
 	var est, top time.Duration
+	var recent uint32
 	for i := range 64 {
 		hold := ms(300)
 		if i%2 == 1 {
 			hold = ms(520)
 		}
-		est = smoothPinHold(est, hold)
+		est, recent = foldPinHolds(est, recent, hold)
+		if recent != 0 {
+			t.Fatalf("jittery healthy hold %d (%s) counted as slow at estimate %s", i, hold, est)
+		}
 		if i > 8 {
 			top = max(top, est)
 		}
@@ -2645,6 +2675,99 @@ func TestMoveAuditPinHoldEstimate(t *testing.T) {
 			t.Errorf("%s: estimate %s after a %s ship of %d calls: %s, want %s", tc.name, tc.est, tc.ship, tc.calls, got, tc.want)
 		}
 	}
+}
+
+// #2113: one stalled pin (a slow fsync) used to count at the budget's full
+// weight and lift a healthy estimate by about 600 ms, past the line where
+// 64 KVM moves give up at once (595 ms with 63 ahead). On the test box a
+// burst then left 658 ms after holds of about 247 ms, and 6 of the next 64
+// moves gave up on a healthy witness. Now a slow hold counts in full only
+// when two of the last three holds were slow.
+func TestMoveAuditPinOneSlowPinCannotTripABurst(t *testing.T) {
+	ms := func(n int) time.Duration { return time.Duration(n) * time.Millisecond }
+	budget := moveAuditPinBudget
+	kvm := func(est time.Duration) bool { return moveAuditPinQueueTooLong(63, est, moveAuditPinLockWait) }
+	gvisor := func(est time.Duration) bool { return moveAuditPinQueueTooLong(7, est, moveAuditCheckpointPinLockWait) }
+	for _, tc := range []struct {
+		name   string
+		holds  []time.Duration
+		giveUp func(time.Duration) bool
+		want   bool
+	}{
+		{"64 KVM moves after 60 ms holds and one stalled pin", append(repeatHolds(10, ms(60)), budget), kvm, false},
+		{"64 KVM moves after 300 ms holds (the healthy bound) and one stalled pin", append(repeatHolds(10, ms(300)), budget), kvm, false},
+		{"64 KVM moves after the box run's 200 ms holds and one 2 s hold", append(repeatHolds(60, ms(200)), 2*time.Second), kvm, false},
+		{"8 gVisor moves after 400 ms holds and one stalled pin", append(repeatHolds(10, ms(400)), budget), gvisor, false},
+		{"64 KVM moves after two stalled pins in a row", append(repeatHolds(10, ms(60)), budget, budget), kvm, true},
+		{"64 KVM moves after a stalled pin every other pin", append(repeatHolds(10, ms(60)), repeatHolds(3, budget, ms(60))...), kvm, true},
+		// Two of every three fast: each stalled pin is cut, so moves do not
+		// give up at once. A late one waits out its 30 s lock wait at most
+		// (errMoveAuditPinBusy), as it would with no estimate at all.
+		{"64 KVM moves after a stalled pin every third pin", append(repeatHolds(10, ms(60)), repeatHolds(10, budget, ms(60), ms(60))...), kvm, false},
+	} {
+		est, _ := foldPinHolds(0, 0, tc.holds...)
+		if got := tc.giveUp(est); got != tc.want {
+			t.Errorf("%s: estimate %s, give up %v, want %v", tc.name, est.Round(time.Millisecond), got, tc.want)
+		}
+	}
+}
+
+// The slow bits follow the estimate on every path that writes it: a pin
+// letting go of the lock, a regular ship that lowers it, and a latch clear.
+func TestMoveAuditPinSlowBitsFollowTheEstimate(t *testing.T) {
+	ms := func(n int) time.Duration { return time.Duration(n) * time.Millisecond }
+	t.Run("pins letting go of the lock", func(t *testing.T) {
+		svc := &Service{}
+		svc.moveAuditPinHold.Store(int64(ms(60)))
+		svc.auditWitnessShipMu.Lock()
+		svc.releasePinLock(time.Now().Add(-moveAuditPinBudget))
+		if est, recent := time.Duration(svc.moveAuditPinHold.Load()), svc.moveAuditPinSlowRecent.Load(); est != ms(75) || recent != 0b01 {
+			t.Fatalf("one stalled pin: estimate %s, slow bits %02b; want 75ms, 01", est, recent)
+		}
+		svc.auditWitnessShipMu.Lock()
+		svc.releasePinLock(time.Now().Add(-moveAuditPinBudget))
+		est, recent := time.Duration(svc.moveAuditPinHold.Load()), svc.moveAuditPinSlowRecent.Load()
+		if recent != 0b11 || !moveAuditPinQueueTooLong(63, est, moveAuditPinLockWait) {
+			t.Fatalf("two stalled pins: estimate %s, slow bits %02b; want 64 KVM moves to give up, 11", est, recent)
+		}
+	})
+	for _, tc := range []struct {
+		name       string
+		per        time.Duration
+		est        time.Duration
+		wantLower  bool
+		wantRecent uint32
+	}{
+		{"a fast regular ship lowers it and forgets the slow pins", ms(20), 2 * time.Second, true, 0},
+		{"a slow regular ship lowers nothing and keeps them", ms(300), ms(60), false, 0b11},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &Service{}
+			withAuditLog(t, svc, false, nil)
+			svc.SetWitness(&slowWitness{per: tc.per})
+			svc.witnessBootPending.Store(false)
+			emitAudit(t, svc, auditRec("rec", "sb", "inc", KindGuestAttestation))
+			svc.moveAuditPinHold.Store(int64(tc.est))
+			svc.moveAuditPinSlowRecent.Store(0b11)
+			if err := svc.shipSecretAuditHead(context.Background()); err != nil || svc.witnessShipFailing.Load() {
+				t.Fatalf("the regular ship: %v (latch %v)", err, svc.witnessShipFailing.Load())
+			}
+			est, recent := time.Duration(svc.moveAuditPinHold.Load()), svc.moveAuditPinSlowRecent.Load()
+			if (est < tc.est) != tc.wantLower || recent != tc.wantRecent {
+				t.Fatalf("estimate %s (from %s), slow bits %02b; want lowered %v, bits %02b", est, tc.est, recent, tc.wantLower, tc.wantRecent)
+			}
+		})
+	}
+	t.Run("a latch clear", func(t *testing.T) {
+		svc := &Service{}
+		svc.witnessShipFailing.Store(true)
+		svc.moveAuditPinHold.Store(int64(moveAuditPinBudget))
+		svc.moveAuditPinSlowRecent.Store(0b11)
+		svc.markWitnessShip(true)
+		if est, recent := svc.moveAuditPinHold.Load(), svc.moveAuditPinSlowRecent.Load(); est != 0 || recent != 0 {
+			t.Fatalf("after the latch cleared: estimate %d, slow bits %02b; want 0, 0", est, recent)
+		}
+	})
 }
 
 // stuckReadWitness never answers a read, and refuses every write at once.
