@@ -66,6 +66,7 @@ jobs:
       installer_harness: ${{ (github.event_name != 'pull_request' || github.base_ref == 'main') && steps.filter.outputs.installer_harness || 'false' }}
       kubernetes: ${{ (github.event_name != 'pull_request' || github.base_ref == 'main') && steps.filter.outputs.kubernetes || 'false' }}
       operator: ${{ (github.event_name != 'pull_request' || github.base_ref == 'main') && steps.filter.outputs.operator || 'false' }}
+      kubeapi_clientgo: ${{ (github.event_name != 'pull_request' || github.base_ref == 'main') && steps.filter.outputs.kubeapi_clientgo || 'false' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -289,6 +290,15 @@ jobs:
               - 'operator/**'
               - 'charts/**'
               - 'pkg/upgradewire/**'
+              - '.github/workflows/test.yml'
+            # The agent-sandbox API against a real client-go informer: its own
+            # Go module (internal/kubeapi/clientgo), which builds on the API,
+            # its hub and the root module's dependencies.
+            kubeapi_clientgo:
+              - 'internal/kubeapi/**'
+              - 'internal/kubeview/**'
+              - 'go.mod'
+              - 'go.sum'
               - '.github/workflows/test.yml'
 
   # go-tests and go-race each run as two jobs. "cluster-service" runs
@@ -927,6 +937,41 @@ jobs:
           "$RUNNER_TEMP/caddy" list-modules | grep -qx 'admin.api.aerolvm_tls_pairs'
           "$RUNNER_TEMP/caddy" version
           go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 -mode=binary -scan module "$RUNNER_TEMP/caddy"
+
+  # The agent-sandbox API (internal/kubeapi) against a real client-go
+  # informer (issue #2081): a cell restore while the informer's watch is
+  # down must end in a 410, a new list and the restored set, with client-go's
+  # watch-list off and on. internal/kubeapi/clientgo is a test-only module of
+  # its own, so client-go enters neither sandboxd's go.mod nor the operator's
+  # dependencies enter it; go-tests from the root never reaches it. -mod=mod:
+  # a root go.mod bump moves this module's dependencies with it (the go
+  # command checks each against the checksum database), so a Dependabot bump
+  # of the root does not need a second go.sum change here.
+  kubeapi-clientgo-tests:
+    needs: paths
+    if: needs.paths.outputs.kubeapi_clientgo == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: internal/kubeapi/clientgo
+    env:
+      GOFLAGS: -mod=mod
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: internal/kubeapi/clientgo/go.sum
+
+      - name: Vet and test the API against client-go
+        run: |
+          go vet ./...
+          go test -race -count=1 -timeout 10m -v ./...
 
   java-sdk-tests:
     needs: paths

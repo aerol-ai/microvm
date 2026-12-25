@@ -55,7 +55,7 @@ func TestHubNotReadyUntilAView(t *testing.T) {
 	if _, _, err := h.Get("team:a", "sb1"); !errors.Is(err, ErrNotReady) {
 		t.Fatalf("Get = %v", err)
 	}
-	if _, err := h.Watch(context.Background(), "team:a", 0); !errors.Is(err, ErrNotReady) {
+	if _, err := h.Watch(context.Background(), "team:a", RV{Index: 0}); !errors.Is(err, ErrNotReady) {
 		t.Fatalf("Watch = %v", err)
 	}
 	if _, err := h.Owners(); !errors.Is(err, ErrNotReady) {
@@ -73,8 +73,8 @@ func TestHubListGetAndOwners(t *testing.T) {
 	reserved.State = cluster.PlacementStateReserved
 	h := readyHub(t, Options{}, row("sb2", "team:a", 4), row("sb1", "team:a", 3), row("sb3", "team:b", 5), reserved, row("sb-op", "", 6))
 	items, rv, more, err := h.List("team:a", "", 0)
-	if err != nil || rv != 10 || more || len(items) != 2 || items[0].Placement.SandboxID != "sb1" || items[1].Placement.SandboxID != "sb2" {
-		t.Fatalf("List = %+v %d %v %v", items, rv, more, err)
+	if err != nil || rv != (RV{Index: 10}) || more || len(items) != 2 || items[0].Placement.SandboxID != "sb1" || items[1].Placement.SandboxID != "sb2" {
+		t.Fatalf("List = %+v %v %v %v", items, rv, more, err)
 	}
 	page, _, more, _ := h.List("team:a", "", 1)
 	if len(page) != 1 || !more {
@@ -84,7 +84,7 @@ func TestHubListGetAndOwners(t *testing.T) {
 	if len(page) != 1 || page[0].Placement.SandboxID != "sb2" || more {
 		t.Fatalf("second page = %+v more=%v", page, more)
 	}
-	if it, ok, err := h.Get("team:a", "sb2"); err != nil || !ok || it.RV != 4 {
+	if it, ok, err := h.Get("team:a", "sb2"); err != nil || !ok || it.RV != (RV{Index: 4}) {
 		t.Fatalf("Get = %+v %v %v", it, ok, err)
 	}
 	if _, ok, _ := h.Get("team:b", "sb2"); ok {
@@ -113,7 +113,7 @@ func TestHubLiveEvents(t *testing.T) {
 	h := readyHub(t, Options{}, row("sb1", "team:a", 3))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	ch, err := h.Watch(ctx, "team:a", 10)
+	ch, err := h.Watch(ctx, "team:a", RV{Index: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,10 +124,10 @@ func TestHubLiveEvents(t *testing.T) {
 		upsert(row("sb9", "team:b", 11), 11), // another owner's
 		upsert(stopped, 12),
 	}, Next: 12})
-	if ev := next(t, ch); ev.Type != Added || ev.Item.Placement.SandboxID != "sb2" || ev.Item.RV != 11 {
+	if ev := next(t, ch); ev.Type != Added || ev.Item.Placement.SandboxID != "sb2" || ev.Item.RV != (RV{Index: 11}) {
 		t.Fatalf("event = %+v", ev)
 	}
-	if ev := next(t, ch); ev.Type != Modified || ev.Item.Placement.RunState != cluster.RunStateSuspended || ev.Item.RV != 12 {
+	if ev := next(t, ch); ev.Type != Modified || ev.Item.Placement.RunState != cluster.RunStateSuspended || ev.Item.RV != (RV{Index: 12}) {
 		t.Fatalf("event = %+v", ev)
 	}
 	// Moving to another owner leaves this namespace.
@@ -137,7 +137,7 @@ func TestHubLiveEvents(t *testing.T) {
 		t.Fatalf("event = %+v", ev)
 	}
 	h.Apply(cluster.PlacementFeedEvent{Changes: []cluster.PlacementChange{del(row("sb1", "team:a", 3), 14)}, Next: 14})
-	if ev := next(t, ch); ev.Type != Deleted || ev.Item.Placement.SandboxID != "sb1" || ev.Item.RV != 14 {
+	if ev := next(t, ch); ev.Type != Deleted || ev.Item.Placement.SandboxID != "sb1" || ev.Item.RV != (RV{Index: 14}) {
 		t.Fatalf("event = %+v", ev)
 	}
 	// A delete of an unknown row, or one turning into a reservation, is ignored or a delete.
@@ -159,14 +159,14 @@ func TestHubResume(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	ch, err := h.Watch(ctx, "team:a", 10)
+	ch, err := h.Watch(ctx, "team:a", RV{Index: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"MODIFIED sb1 11", "ADDED sb3 12", "DELETED sb2 13"} // sb4 came and went: nothing
 	for _, w := range want {
 		ev := next(t, ch)
-		if got := fmt.Sprintf("%s %s %d", ev.Type, ev.Item.Placement.SandboxID, ev.Item.RV); got != w {
+		if got := fmt.Sprintf("%s %s %d", ev.Type, ev.Item.Placement.SandboxID, ev.Item.RV.Index); got != w {
 			t.Fatalf("event = %s, want %s", got, w)
 		}
 	}
@@ -176,7 +176,7 @@ func TestHubResume(t *testing.T) {
 	}
 
 	// From 0: every current sandbox as Added.
-	all, err := h.Watch(ctx, "team:a", 0)
+	all, err := h.Watch(ctx, "team:a", RV{Index: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +186,7 @@ func TestHubResume(t *testing.T) {
 		}
 	}
 	// Then the end of the initial list, at the position it was read at.
-	if ev, pos := next(t, all), h.position; ev.Type != Bookmark || ev.RV != pos {
+	if ev, pos := next(t, all), h.position; ev.Type != Bookmark || ev.RV != (RV{Index: pos}) {
 		t.Fatalf("after the replay = %+v, want a Bookmark at %d", ev, pos)
 	}
 	// A watch from a version replays changes only: no such marker.
@@ -199,17 +199,17 @@ func TestHubResume(t *testing.T) {
 func TestHubExpiredAndTooNew(t *testing.T) {
 	h := readyHub(t, Options{RingSize: 2, TooNewWait: 50 * time.Millisecond}, row("sb1", "team:a", 3))
 	ctx := context.Background()
-	if _, err := h.Watch(ctx, "team:a", 9); !errors.Is(err, ErrExpired) {
+	if _, err := h.Watch(ctx, "team:a", RV{Index: 9}); !errors.Is(err, ErrExpired) {
 		t.Fatalf("before the ring's start: %v", err)
 	}
 	for i := uint64(11); i <= 13; i++ {
 		h.Apply(cluster.PlacementFeedEvent{Changes: []cluster.PlacementChange{upsert(row("sb1", "team:a", i), i)}, Next: i})
 	}
 	// The ring holds 12 and 13 now: 10 is no longer covered.
-	if _, err := h.Watch(ctx, "team:a", 10); !errors.Is(err, ErrExpired) {
+	if _, err := h.Watch(ctx, "team:a", RV{Index: 10}); !errors.Is(err, ErrExpired) {
 		t.Fatalf("past the ring: %v", err)
 	}
-	if _, err := h.Watch(ctx, "team:a", 99); !errors.Is(err, ErrTooNew) {
+	if _, err := h.Watch(ctx, "team:a", RV{Index: 99}); !errors.Is(err, ErrTooNew) {
 		t.Fatalf("ahead of the view: %v", err)
 	}
 	// Ahead, then the view catches up within the wait.
@@ -218,12 +218,12 @@ func TestHubExpiredAndTooNew(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 		h2.Apply(cluster.PlacementFeedEvent{Next: 12})
 	}()
-	if _, err := h2.Watch(ctx, "team:a", 12); err != nil {
+	if _, err := h2.Watch(ctx, "team:a", RV{Index: 12}); err != nil {
 		t.Fatalf("a view that caught up: %v", err)
 	}
 	cctx, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := h2.Watch(cctx, "team:a", 99); !errors.Is(err, context.Canceled) {
+	if _, err := h2.Watch(cctx, "team:a", RV{Index: 99}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("a cancelled wait: %v", err)
 	}
 }
@@ -233,7 +233,7 @@ func TestHubExpiredAndTooNew(t *testing.T) {
 func TestHubResyncAndInFlux(t *testing.T) {
 	h := readyHub(t, Options{}, row("sb1", "team:a", 3))
 	ctx := context.Background()
-	ch, err := h.Watch(ctx, "team:a", 10)
+	ch, err := h.Watch(ctx, "team:a", RV{Index: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,12 +248,12 @@ func TestHubResyncAndInFlux(t *testing.T) {
 	if _, ok := <-ch; ok {
 		t.Fatal("the watch did not end")
 	}
-	if _, err := h.Watch(ctx, "team:a", 20); !errors.Is(err, ErrExpired) {
+	if _, err := h.Watch(ctx, "team:a", RV{Index: 20}); !errors.Is(err, ErrExpired) {
 		t.Fatalf("a position before the resync: %v", err)
 	}
 	items, rv, _, err := h.List("team:a", "", 0)
-	if err != nil || rv != 21 || len(items) != 1 || items[0].Placement.SandboxID != "sb2" {
-		t.Fatalf("after the resync = %+v %d %v", items, rv, err)
+	if err != nil || rv != (RV{Index: 21}) || len(items) != 1 || items[0].Placement.SandboxID != "sb2" {
+		t.Fatalf("after the resync = %+v %v %v", items, rv, err)
 	}
 }
 
@@ -269,19 +269,19 @@ func TestHubRestoreMovesThePositionBack(t *testing.T) {
 	for i := uint64(11); i <= 50; i++ {
 		h.Apply(cluster.PlacementFeedEvent{Changes: []cluster.PlacementChange{upsert(row("sb1", "team:a", i), i)}, Next: i})
 	}
-	ch, err := h.Watch(ctx, "team:a", 50)
+	ch, err := h.Watch(ctx, "team:a", RV{Index: 50})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Neither a lower plain view nor the in-flux view moves it down.
 	h.Apply(cluster.PlacementFeedEvent{View: true, Full: []cluster.Placement{row("sb1", "team:a", 50)}, Next: 40})
-	if rv, _ := h.Position(); rv != 50 {
-		t.Fatalf("a plain view moved the position to %d", rv)
+	if rv, _ := h.Position(); rv != (RV{Index: 50}) {
+		t.Fatalf("a plain view moved the position to %v", rv)
 	}
 	if ev := next(t, ch); ev.Type != Closed || !errors.Is(ev.Err, ErrExpired) {
 		t.Fatalf("after the plain view = %+v", ev)
 	}
-	ch, err = h.Watch(ctx, "team:a", 50)
+	ch, err = h.Watch(ctx, "team:a", RV{Index: 50})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,10 +295,10 @@ func TestHubRestoreMovesThePositionBack(t *testing.T) {
 		t.Fatalf("after the restore = %+v", ev)
 	}
 	items, rv, _, err := h.List("team:a", "", 0)
-	if err != nil || rv != 30 || len(items) != 2 {
-		t.Fatalf("list after the restore = %+v %d %v", items, rv, err)
+	if err != nil || rv != (RV{Index: 30}) || len(items) != 2 {
+		t.Fatalf("list after the restore = %+v %v %v", items, rv, err)
 	}
-	if _, err := h.Watch(ctx, "team:a", 29); !errors.Is(err, ErrExpired) {
+	if _, err := h.Watch(ctx, "team:a", RV{Index: 29}); !errors.Is(err, ErrExpired) {
 		t.Fatalf("below the new floor: %v", err)
 	}
 	ch, err = h.Watch(ctx, "team:a", rv)
@@ -308,7 +308,7 @@ func TestHubRestoreMovesThePositionBack(t *testing.T) {
 	// The new history's next change, at 31, reaches the watch: with the
 	// old position (50) kept, the watch from 50 would never see it.
 	h.Apply(cluster.PlacementFeedEvent{Changes: []cluster.PlacementChange{upsert(row("sb9", "team:a", 31), 31)}, Next: 31})
-	if ev := next(t, ch); ev.Item.RV != 31 || ev.Item.Placement.SandboxID != "sb9" {
+	if ev := next(t, ch); ev.Item.RV != (RV{Index: 31}) || ev.Item.Placement.SandboxID != "sb9" {
 		t.Fatalf("the new history's change = %+v", ev)
 	}
 }
@@ -318,7 +318,7 @@ func TestHubSlowWatcherIsEnded(t *testing.T) {
 	h := readyHub(t, Options{WatchBuffer: 1})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	ch, err := h.Watch(ctx, "team:a", 10)
+	ch, err := h.Watch(ctx, "team:a", RV{Index: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,7 +349,7 @@ func TestHubSlowWatcherIsEnded(t *testing.T) {
 func TestHubWatchCancel(t *testing.T) {
 	h := readyHub(t, Options{})
 	ctx, cancel := context.WithCancel(context.Background())
-	ch, err := h.Watch(ctx, "team:a", 10)
+	ch, err := h.Watch(ctx, "team:a", RV{Index: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,8 +377,8 @@ func TestHubFollow(t *testing.T) {
 	if !h.Follow(context.Background(), &fakeFeed{events: []cluster.PlacementFeedEvent{{View: true, Full: []cluster.Placement{row("sb1", "team:a", 3)}, Next: 7}}}) {
 		t.Fatal("Follow refused")
 	}
-	if rv, err := h.Position(); err != nil || rv != 7 {
-		t.Fatalf("Position = %d %v", rv, err)
+	if rv, err := h.Position(); err != nil || rv != (RV{Index: 7}) {
+		t.Fatalf("Position = %v %v", rv, err)
 	}
 }
 
@@ -386,8 +386,8 @@ func TestHubFollow(t *testing.T) {
 func TestHubReadyOnAnEmptyView(t *testing.T) {
 	h := New(Options{})
 	h.Apply(cluster.PlacementFeedEvent{View: true, Next: 4})
-	if rv, err := h.Position(); err != nil || rv != 4 {
-		t.Fatalf("Position = %d %v", rv, err)
+	if rv, err := h.Position(); err != nil || rv != (RV{Index: 4}) {
+		t.Fatalf("Position = %v %v", rv, err)
 	}
 }
 
@@ -397,7 +397,7 @@ func TestHubWatchAllOwners(t *testing.T) {
 	h := readyHub(t, Options{}, row("sb1", "team:a", 3), row("sb2", "team:b", 4))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	all, err := h.Watch(ctx, AllOwners, 0)
+	all, err := h.Watch(ctx, AllOwners, RV{Index: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -414,11 +414,237 @@ func TestHubWatchAllOwners(t *testing.T) {
 	if ev := next(t, all); ev.Item.Placement.SandboxID != "sb3" {
 		t.Fatalf("live = %+v", ev)
 	}
-	resumed, err := h.Watch(ctx, AllOwners, 10)
+	resumed, err := h.Watch(ctx, AllOwners, RV{Index: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if ev := next(t, resumed); ev.Type != Added || ev.Item.Placement.SandboxID != "sb3" {
 		t.Fatalf("resumed = %+v", ev)
+	}
+}
+
+// The cell generation ids of the tests: an id is 32 hex characters.
+const (
+	genA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	genB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+)
+
+// genHub is a hub whose first view is generation gen at index 10, with
+// one change of sb1 at each index 11..top.
+func genHub(t *testing.T, gen string, top uint64) *Hub {
+	t.Helper()
+	h := New(Options{TooNewWait: 50 * time.Millisecond})
+	h.Apply(cluster.PlacementFeedEvent{View: true, Full: []cluster.Placement{row("sb1", "team:a", 3)}, Next: 10, Generation: gen})
+	for i := uint64(11); i <= top; i++ {
+		h.Apply(cluster.PlacementFeedEvent{Changes: []cluster.PlacementChange{upsert(row("sb1", "team:a", i), i)}, Next: i, Generation: gen})
+	}
+	return h
+}
+
+// restore applies a cell restore to h: the reset's in-flux view, then the
+// restored history's first view at index at, in generation gen.
+func restore(h *Hub, gen string, at uint64, rows ...cluster.Placement) {
+	h.Apply(cluster.PlacementFeedEvent{View: true, InFlux: true})
+	h.Apply(cluster.PlacementFeedEvent{View: true, Full: rows, Next: at, Reset: true, Generation: gen})
+}
+
+func TestRVStringAndParse(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want RV
+		bad  bool
+	}{
+		{in: "12", want: RV{Index: 12}},
+		{in: "0", want: RV{}},
+		{in: genA + ".7", want: RV{Gen: genA, Index: 7}},
+		{in: "ab12.0", want: RV{Gen: "ab12", Index: 0}},
+		{in: "", bad: true},
+		{in: "x", bad: true},
+		{in: "-1", bad: true},
+		{in: ".7", bad: true},
+		{in: genA + ".", bad: true},
+		{in: "ABCD.7", bad: true},
+		{in: "zz.7", bad: true},
+		{in: genA + ".7.8", bad: true},
+		{in: genA + genA + "a.7", bad: true},
+		{in: "18446744073709551616", bad: true},
+	} {
+		got, err := ParseRV(tc.in)
+		if tc.bad {
+			if !errors.Is(err, ErrBadRV) {
+				t.Errorf("ParseRV(%q) = %+v, %v; want ErrBadRV", tc.in, got, err)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("ParseRV(%q) = %+v, %v; want %+v", tc.in, got, err, tc.want)
+		}
+		if back, _ := ParseRV(got.String()); back != got {
+			t.Errorf("%q does not round-trip: %q", tc.in, got.String())
+		}
+	}
+	if got := (RV{Gen: genA, Index: 9}).String(); got != genA+".9" {
+		t.Fatalf("String = %q", got)
+	}
+}
+
+// TestHubRefusesAnRVOfAnotherGeneration is issue #2081: a client resumes a
+// watch with a resourceVersion handed out before a restore, whose index is
+// above the restored history's floor and at or below its position. By
+// number alone it would resume, and miss every change of the new history
+// up to that index. With the generation in it, it is 410 (ErrExpired);
+// the same generation resumes; a list then a watch from its version works;
+// the events, the bookmark and every read carry the new generation.
+func TestHubRefusesAnRVOfAnotherGeneration(t *testing.T) {
+	ctx := context.Background()
+	h := genHub(t, genA, 60)
+	held := RV{Gen: genA, Index: 55}
+	if err := h.Check(held); err != nil {
+		t.Fatalf("before the restore: %v", err)
+	}
+	if rv, _ := h.Position(); rv != (RV{Gen: genA, Index: 60}) {
+		t.Fatalf("Position = %+v", rv)
+	}
+	if it, ok, _ := h.Get("team:a", "sb1"); !ok || it.RV != (RV{Gen: genA, Index: 60}) {
+		t.Fatalf("Get = %+v", it)
+	}
+	// The restore puts the cell back at 30; its history then passes 55.
+	restore(h, genB, 30, row("sb1", "team:a", 25), row("sb9", "team:a", 30))
+	for i := uint64(31); i <= 70; i++ {
+		h.Apply(cluster.PlacementFeedEvent{Changes: []cluster.PlacementChange{upsert(row("sb9", "team:a", i), i)}, Next: i, Generation: genB})
+	}
+	if _, err := h.Watch(ctx, "team:a", held); !errors.Is(err, ErrExpired) {
+		t.Fatalf("the old generation's 55 (inside 30..70): %v, want ErrExpired", err)
+	}
+	if err := h.Check(held); !errors.Is(err, ErrExpired) {
+		t.Fatalf("Check of the old generation: %v", err)
+	}
+	// The same index in the new generation resumes, and gets sb9 at 70.
+	ch, err := h.Watch(ctx, "team:a", RV{Gen: genB, Index: 55})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev := next(t, ch); ev.Type != Modified || ev.Item.RV != (RV{Gen: genB, Index: 70}) {
+		t.Fatalf("resumed in the new generation = %+v", ev)
+	}
+	// A list, then a watch from its version: live events carry genB.
+	items, rv, _, err := h.List("team:a", "", 0)
+	if err != nil || rv != (RV{Gen: genB, Index: 70}) || len(items) != 2 || items[0].RV.Gen != genB {
+		t.Fatalf("List = %+v %+v %v", items, rv, err)
+	}
+	if err := h.Check(rv); err != nil {
+		t.Fatalf("Check of the list's version: %v", err)
+	}
+	live, err := h.Watch(ctx, "team:a", rv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Apply(cluster.PlacementFeedEvent{Changes: []cluster.PlacementChange{del(row("sb1", "team:a", 25), 71)}, Next: 71, Generation: genB})
+	if ev := next(t, live); ev.Type != Deleted || ev.Item.RV != (RV{Gen: genB, Index: 71}) {
+		t.Fatalf("live after the list = %+v", ev)
+	}
+	all, err := h.Watch(ctx, AllOwners, RV{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev := next(t, all); ev.Type != Added || ev.Item.RV.Gen != genB {
+		t.Fatalf("initial event = %+v", ev)
+	}
+	if ev := next(t, all); ev.Type != Bookmark || ev.RV != (RV{Gen: genB, Index: 71}) {
+		t.Fatalf("bookmark = %+v", ev)
+	}
+	// Index 0 of the current generation replays as no version does; of
+	// another, it is refused.
+	if _, err := h.Watch(ctx, "team:a", RV{Gen: genB}); err != nil {
+		t.Fatalf("genB.0: %v", err)
+	}
+	if _, err := h.Watch(ctx, "team:a", RV{Gen: genA}); !errors.Is(err, ErrExpired) {
+		t.Fatalf("genA.0: %v", err)
+	}
+}
+
+// TestHubBareNumbers: a bare resourceVersion (a build before #2081, or a
+// hub of a cell with no id) is taken as this hub's generation only while
+// no view since the start brought another id; never guessed after.
+func TestHubBareNumbers(t *testing.T) {
+	ctx := context.Background()
+	t.Run("no change since the start", func(t *testing.T) {
+		h := genHub(t, genA, 60)
+		if _, err := h.Watch(ctx, "team:a", RV{Index: 55}); err != nil {
+			t.Fatalf("bare 55: %v", err)
+		}
+		// A view of the same id (a resync) is no change.
+		h.Apply(cluster.PlacementFeedEvent{View: true, Full: []cluster.Placement{row("sb1", "team:a", 60)}, Next: 60, Generation: genA})
+		if err := h.Check(RV{Index: 60}); err != nil {
+			t.Fatalf("bare 60 after a resync: %v", err)
+		}
+	})
+	t.Run("after a restore", func(t *testing.T) {
+		h := genHub(t, genA, 60)
+		restore(h, genB, 30, row("sb9", "team:a", 30))
+		h.Apply(cluster.PlacementFeedEvent{Changes: []cluster.PlacementChange{upsert(row("sb9", "team:a", 40), 40)}, Next: 40, Generation: genB})
+		if _, err := h.Watch(ctx, "team:a", RV{Index: 35}); !errors.Is(err, ErrExpired) {
+			t.Fatalf("bare 35 after the restore: %v", err)
+		}
+		if err := h.Check(RV{Index: 35}); !errors.Is(err, ErrExpired) {
+			t.Fatalf("Check bare 35: %v", err)
+		}
+		// No version at all still lists and watches from the start.
+		if err := h.Check(RV{}); err != nil {
+			t.Fatalf("Check of no version: %v", err)
+		}
+		if _, err := h.Watch(ctx, "team:a", RV{}); err != nil {
+			t.Fatalf("watch from no version: %v", err)
+		}
+	})
+	t.Run("a cell with no id that gets one", func(t *testing.T) {
+		h := genHub(t, "", 20)
+		if rv, _ := h.Position(); rv.String() != "20" {
+			t.Fatalf("with no id the version is bare: %q", rv.String())
+		}
+		if _, err := h.Watch(ctx, "team:a", RV{Gen: genA, Index: 15}); !errors.Is(err, ErrExpired) {
+			t.Fatalf("an id this hub has not seen: %v", err)
+		}
+		// The first id (a resync after the cell got one): bare numbers
+		// may now name another history, so they are refused.
+		h.Apply(cluster.PlacementFeedEvent{View: true, Full: []cluster.Placement{row("sb1", "team:a", 20)}, Next: 20, Generation: genA})
+		if _, err := h.Watch(ctx, "team:a", RV{Index: 20}); !errors.Is(err, ErrExpired) {
+			t.Fatalf("bare 20 after the first id: %v", err)
+		}
+		if _, err := h.Watch(ctx, "team:a", RV{Gen: genA, Index: 20}); err != nil {
+			t.Fatalf("genA.20: %v", err)
+		}
+	})
+	t.Run("not ready", func(t *testing.T) {
+		if err := New(Options{}).Check(RV{Index: 1}); !errors.Is(err, ErrNotReady) {
+			t.Fatalf("Check before a view: %v", err)
+		}
+	})
+}
+
+// A watch from ahead of the position waits for it. A restore that lands
+// meanwhile ends the wait with ErrExpired: the version is of a history the
+// hub no longer serves. Asked only before the wait, the new history
+// passing 80 would end the wait instead, and the watch would resume from
+// genB's 80 with nothing of 70..80.
+func TestHubRestoreDuringATooNewWait(t *testing.T) {
+	h := genHub(t, genA, 60)
+	h.opts.TooNewWait = 5 * time.Second
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.Watch(context.Background(), "team:a", RV{Gen: genA, Index: 80})
+		done <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	restore(h, genB, 70, row("sb1", "team:a", 70))
+	time.Sleep(20 * time.Millisecond)
+	h.Apply(cluster.PlacementFeedEvent{Changes: []cluster.PlacementChange{upsert(row("sb1", "team:a", 90), 90)}, Next: 90, Generation: genB})
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrExpired) {
+			t.Fatalf("the waiting watch: %v, want ErrExpired", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the restore did not end the wait")
 	}
 }

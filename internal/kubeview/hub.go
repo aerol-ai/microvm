@@ -27,17 +27,26 @@
 // the Raft log starts again from the backup's index, so the new view's
 // position may be below every one handed out before. The hub then moves
 // its position and floor down to it; positions never move down otherwise.
-// Known gap (issue #2081): a client that resumes a watch with a
-// resourceVersion from before the restore that falls inside the new
-// history's range is not refused, and misses the changes up to it. The
-// restore runbook restarts the API's clients until RVs carry the
-// generation.
+//
+// So a number alone does not name a state: the restored history reuses the
+// numbers. A resourceVersion carries the cell generation id too (RV,
+// "<generation>.<index>"), the id of the history its index belongs to
+// (PlacementFeedEvent.Generation). One from another generation is refused
+// with ErrExpired (410), wherever its index falls (issue #2081), and the
+// client lists again. A bare number is what a build before #2081 handed
+// out, or this hub while the cell has no id: the hub takes it as its own
+// generation's only while no view since the hub started has brought
+// another id, and refuses it after.
+//
+//	Watch(owner, G.X): G is not this hub's generation ──▶ ErrExpired (410)
+//	Watch(owner, X):   a view since the start brought another id ──▶ ErrExpired (410)
 package kubeview
 
 import (
 	"context"
 	"errors"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -55,7 +64,59 @@ var (
 	// ErrTooNew: the resourceVersion is ahead of this gateway's view, which
 	// did not catch up in time. The API answers 504; the client retries.
 	ErrTooNew = errors.New("kubeview: resource version too new")
+	// ErrBadRV: not a resourceVersion this API hands out. The API answers
+	// 400.
+	ErrBadRV = errors.New("kubeview: not a resource version")
 )
+
+// RV is a resourceVersion: Index in the history of cell generation Gen.
+// Gen is "" while the cell has no generation id.
+type RV struct {
+	Gen   string
+	Index uint64
+}
+
+// maxGenLen bounds the generation part ParseRV takes. An id is 32 hex
+// characters (cluster.CellGeneration).
+const maxGenLen = 64
+
+// String is the wire form: "<generation>.<index>", or the bare index when
+// there is no generation (as every build before issue #2081 wrote it).
+// Kubernetes clients treat it as an opaque string.
+func (r RV) String() string {
+	if r.Gen == "" {
+		return strconv.FormatUint(r.Index, 10)
+	}
+	return r.Gen + "." + strconv.FormatUint(r.Index, 10)
+}
+
+// ParseRV reads a resourceVersion in String's form: a bare index, or a
+// lowercase hex generation, a dot and an index.
+func ParseRV(s string) (RV, error) {
+	gen, index, dotted := strings.Cut(s, ".")
+	if !dotted {
+		gen, index = "", s
+	} else if !validGen(gen) {
+		return RV{}, ErrBadRV
+	}
+	n, err := strconv.ParseUint(index, 10, 64)
+	if err != nil {
+		return RV{}, ErrBadRV
+	}
+	return RV{Gen: gen, Index: n}, nil
+}
+
+func validGen(g string) bool {
+	if g == "" || len(g) > maxGenLen {
+		return false
+	}
+	for _, c := range g {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
 
 // EventType is a watch event's type, named as Kubernetes names them.
 type EventType string
@@ -73,14 +134,14 @@ const (
 // Item is one sandbox at one resourceVersion.
 type Item struct {
 	Placement cluster.Placement
-	RV        uint64
+	RV        RV
 }
 
 // Event is one watch event. A Bookmark carries only RV.
 type Event struct {
 	Type EventType
 	Item Item
-	RV   uint64
+	RV   RV
 	Err  error
 }
 
@@ -134,6 +195,12 @@ type Hub struct {
 	n        int
 	watchers map[*watcher]struct{}
 	moved    chan struct{} // closed and replaced whenever position moves
+	// gen is the cell generation id of the rows' history, the last real
+	// view's (it changes only on one); every resourceVersion carries it.
+	// genMoved is set once a view brings an id other than the first
+	// view's: from then on a bare number may name another history.
+	gen      string
+	genMoved bool
 }
 
 // New returns an empty hub; it is not ready until its first full view.
@@ -181,6 +248,10 @@ func (h *Hub) Apply(ev cluster.PlacementFeedEvent) {
 	case ev.View && ev.InFlux:
 		h.inFlux = true
 	case ev.View:
+		if h.ready && ev.Generation != h.gen {
+			h.genMoved = true
+		}
+		h.gen = ev.Generation
 		h.replaceLocked(ev.Full, ev.Next)
 	default:
 		for _, ch := range ev.Changes {
@@ -246,7 +317,7 @@ func (h *Hub) applyChangeLocked(ch cluster.PlacementChange) {
 		h.dropLocked(old)
 		e := ringEntry{rv: max(ch.Index, ItemRV(old)), id: old.SandboxID, owner: old.OwnerRef, deleted: true, gone: old}
 		h.recordLocked(e)
-		h.sendLocked(old.OwnerRef, Event{Type: Deleted, Item: Item{Placement: old, RV: e.rv}})
+		h.sendLocked(old.OwnerRef, Event{Type: Deleted, Item: Item{Placement: old, RV: h.rvLocked(e.rv)}})
 		return
 	}
 	p := *ch.Placement
@@ -255,7 +326,7 @@ func (h *Hub) applyChangeLocked(ch cluster.PlacementChange) {
 		h.dropLocked(old)
 		e := ringEntry{rv: ItemRV(p), id: old.SandboxID, owner: old.OwnerRef, deleted: true, gone: old}
 		h.recordLocked(e)
-		h.sendLocked(old.OwnerRef, Event{Type: Deleted, Item: Item{Placement: old, RV: e.rv}})
+		h.sendLocked(old.OwnerRef, Event{Type: Deleted, Item: Item{Placement: old, RV: h.rvLocked(e.rv)}})
 		had = false
 	}
 	h.putLocked(p)
@@ -265,7 +336,19 @@ func (h *Hub) applyChangeLocked(ch cluster.PlacementChange) {
 	if !had {
 		typ = Added
 	}
-	h.sendLocked(p.OwnerRef, Event{Type: typ, Item: Item{Placement: p, RV: rv}})
+	h.sendLocked(p.OwnerRef, Event{Type: typ, Item: Item{Placement: p, RV: h.rvLocked(rv)}})
+}
+
+// rvLocked is index as a resourceVersion of this hub's history.
+func (h *Hub) rvLocked(index uint64) RV {
+	return RV{Gen: h.gen, Index: index}
+}
+
+// sameHistoryLocked reports whether rv names this hub's history: its
+// generation, or a bare number while no view since the start brought
+// another id. The zero RV (no resourceVersion) is not asked about.
+func (h *Hub) sameHistoryLocked(rv RV) bool {
+	return rv.Gen == h.gen || (rv.Gen == "" && !h.genMoved)
 }
 
 // recordLocked appends to the ring; a full ring drops its oldest entry and
@@ -314,13 +397,28 @@ func (h *Hub) readyLocked() error {
 }
 
 // Position is the resourceVersion a list taken now is current to.
-func (h *Hub) Position() (uint64, error) {
+func (h *Hub) Position() (RV, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if err := h.readyLocked(); err != nil {
-		return 0, err
+		return RV{}, err
 	}
-	return h.position, nil
+	return h.rvLocked(h.position), nil
+}
+
+// Check is nil when rv names this hub's history, ErrExpired when it names
+// another (Watch's rule; a list's resourceVersion and continue token use
+// it), ErrNotReady before a view. The zero RV is always nil once ready.
+func (h *Hub) Check(rv RV) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.readyLocked(); err != nil {
+		return err
+	}
+	if rv != (RV{}) && !h.sameHistoryLocked(rv) {
+		return ErrExpired
+	}
+	return nil
 }
 
 // Get is one sandbox of owner, by ID.
@@ -334,7 +432,7 @@ func (h *Hub) Get(owner, id string) (Item, bool, error) {
 	if !ok || p.OwnerRef != owner {
 		return Item{}, false, nil
 	}
-	return Item{Placement: p, RV: ItemRV(p)}, true, nil
+	return Item{Placement: p, RV: h.rvLocked(ItemRV(p))}, true, nil
 }
 
 // List is up to limit of owner's sandboxes with IDs after `after`, in ID
@@ -342,11 +440,11 @@ func (h *Hub) Get(owner, id string) (Item, bool, error) {
 // follows. A page read later may hold rows newer than the first page's
 // position; a watch from that position sends them again, which informers
 // take as an update.
-func (h *Hub) List(owner, after string, limit int) (items []Item, rv uint64, more bool, err error) {
+func (h *Hub) List(owner, after string, limit int) (items []Item, rv RV, more bool, err error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if err := h.readyLocked(); err != nil {
-		return nil, 0, false, err
+		return nil, RV{}, false, err
 	}
 	ids := make([]string, 0, len(h.byOwner[owner]))
 	for id := range h.byOwner[owner] {
@@ -361,26 +459,35 @@ func (h *Hub) List(owner, after string, limit int) (items []Item, rv uint64, mor
 	items = make([]Item, 0, len(ids))
 	for _, id := range ids {
 		p := h.rows[id]
-		items = append(items, Item{Placement: p, RV: ItemRV(p)})
+		items = append(items, Item{Placement: p, RV: h.rvLocked(ItemRV(p))})
 	}
-	return items, h.position, more, nil
+	return items, h.rvLocked(h.position), more, nil
 }
 
 // AllOwners watches every owner's sandboxes (a watch across namespaces).
 const AllOwners = ""
 
 // Watch streams owner's changes after resourceVersion from (AllOwners: every
-// owner's). From 0 starts with every current sandbox as Added, then a
-// Bookmark at the position they were read at: the exact end of the initial
-// list, which a client asking for sendInitialEvents waits for. Cancel ctx to
-// stop; the channel is closed after the stream ends.
-func (h *Hub) Watch(ctx context.Context, owner string, from uint64) (<-chan Event, error) {
+// owner's). Index 0 (no resourceVersion, or index 0 of this hub's
+// generation) starts with every current sandbox as Added, then a Bookmark
+// at the position they were read at: the exact end of the initial list,
+// which a client asking for sendInitialEvents waits for. A version of
+// another history is ErrExpired (the package comment). Cancel ctx to stop;
+// the channel is closed after the stream ends.
+func (h *Hub) Watch(ctx context.Context, owner string, rv RV) (<-chan Event, error) {
 	deadline := time.Now().Add(h.opts.TooNewWait)
+	from := rv.Index
 	h.mu.Lock()
 	for {
 		if err := h.readyLocked(); err != nil {
 			h.mu.Unlock()
 			return nil, err
+		}
+		// Asked on every pass: a view that lands during the wait may
+		// bring another generation.
+		if rv != (RV{}) && !h.sameHistoryLocked(rv) {
+			h.mu.Unlock()
+			return nil, ErrExpired
 		}
 		if from <= h.position {
 			break
@@ -405,7 +512,7 @@ func (h *Hub) Watch(ctx context.Context, owner string, from uint64) (<-chan Even
 	}
 	backlog := h.backlogLocked(owner, from)
 	if from == 0 {
-		backlog = append(backlog, Event{Type: Bookmark, RV: h.position})
+		backlog = append(backlog, Event{Type: Bookmark, RV: h.rvLocked(h.position)})
 	}
 	w := &watcher{owner: owner, ch: make(chan Event, h.opts.WatchBuffer+len(backlog)), done: make(chan struct{})}
 	for _, ev := range backlog {
@@ -466,7 +573,7 @@ func (h *Hub) backlogLocked(owner string, from uint64) []Event {
 	var out []Event
 	if from == 0 {
 		add := func(p cluster.Placement) {
-			out = append(out, Event{Type: Added, Item: Item{Placement: p, RV: ItemRV(p)}})
+			out = append(out, Event{Type: Added, Item: Item{Placement: p, RV: h.rvLocked(ItemRV(p))}})
 		}
 		if owner == AllOwners {
 			for _, p := range h.rows {
@@ -508,17 +615,17 @@ func (h *Hub) backlogLocked(owner string, from uint64) []Event {
 				if s.created && s.gone == nil {
 					typ = Added
 				}
-				out = append(out, Event{Type: typ, Item: Item{Placement: p, RV: ItemRV(p)}})
+				out = append(out, Event{Type: typ, Item: Item{Placement: p, RV: h.rvLocked(ItemRV(p))}})
 				continue
 			}
 			if s.gone != nil && !s.created {
-				out = append(out, Event{Type: Deleted, Item: Item{Placement: *s.gone, RV: s.goneRV}})
+				out = append(out, Event{Type: Deleted, Item: Item{Placement: *s.gone, RV: h.rvLocked(s.goneRV)}})
 			}
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
-		if out[i].Item.RV != out[j].Item.RV {
-			return out[i].Item.RV < out[j].Item.RV
+		if out[i].Item.RV.Index != out[j].Item.RV.Index {
+			return out[i].Item.RV.Index < out[j].Item.RV.Index
 		}
 		return out[i].Item.Placement.SandboxID < out[j].Item.Placement.SandboxID
 	})

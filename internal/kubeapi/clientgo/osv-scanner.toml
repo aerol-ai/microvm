@@ -1,0 +1,11 @@
+# Scorecard runs osv-scanner on this tree, and so scans this go.mod too. This
+# copy of the root's entry (/osv-scanner.toml) is here in case osv-scanner
+# reads only the config next to each go.mod. This test module builds on the
+# root module (its replace line), so it holds the root's golang.org/x/crypto,
+# and the root's reason applies the same way. GO-2026-5932 marks every version of
+# golang.org/x/crypto because golang.org/x/crypto/openpgp is unmaintained, and
+# the advisory has no fixed release; nothing here or in the root imports
+# openpgp.
+[[IgnoredVulns]]
+id = "GO-2026-5932"
+reason = "No import of golang.org/x/crypto/openpgp. The module comes from the root module this test builds on, where govulncheck reports the advisory as not called."

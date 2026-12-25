@@ -252,13 +252,13 @@ so the servers are not read all at once); a gateway recovers in seconds.
 The restore command prints which case applies. See
 [cell-generation.md](cell-generation.md).
 
-After such a restore, restart the clients of the agent-sandbox (Kubernetes)
-API, the customer's controllers too, once
+After such a restore, the clients of the agent-sandbox (Kubernetes) API need
+no restart: a `resourceVersion` from before the restore names the old cell
+generation, so the gateway answers `410` and the client lists again. Only if
+the restore lands while gateways are still being upgraded from a build
+before this change, restart those clients once
 `aerolvm_cluster_generation_resetting{key="placements"}` is `0` on every
-node. A client that resumes a watch with a `resourceVersion` from before the
-restore can miss changes, and a client that saves that value to disk keeps
-it across a restart (issue #2081;
-[cell-generation.md](cell-generation.md) says why and what to clear).
+node ([cell-generation.md](cell-generation.md) says why).
 
 After such a restore, failover is paused for sandboxes from before the
 restore until their workers confirm them, which takes minutes. Sandboxes

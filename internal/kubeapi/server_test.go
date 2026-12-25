@@ -49,7 +49,9 @@ func (a *fakeAuthz) Authorize(_ context.Context, _ User, at Attributes) (bool, s
 // fakeBackend creates by putting the sandbox into the hub, as the feed
 // would.
 type fakeBackend struct {
-	hub      *kubeview.Hub
+	hub *kubeview.Hub
+	// onSpecs, when set, runs at the start of each Specs call.
+	onSpecs  func()
 	mu       sync.Mutex
 	next     uint64
 	created  []models.CreateSandboxRequest
@@ -108,6 +110,9 @@ func (b *fakeBackend) SetRunning(_ context.Context, _ string, id string, running
 }
 
 func (b *fakeBackend) Specs(_ context.Context, refs []SpecRef) map[string]SpecSummary {
+	if b.onSpecs != nil {
+		b.onSpecs()
+	}
 	out := map[string]SpecSummary{}
 	if b.specless {
 		return out
@@ -136,8 +141,14 @@ type rig struct {
 
 func newRig(t *testing.T, rows ...cluster.Placement) *rig {
 	t.Helper()
+	return newRigAt(t, "", rows...)
+}
+
+// newRigAt is newRig with the hub's first view in cell generation gen.
+func newRigAt(t *testing.T, gen string, rows ...cluster.Placement) *rig {
+	t.Helper()
 	hub := kubeview.New(kubeview.Options{TooNewWait: 50 * time.Millisecond})
-	hub.Apply(cluster.PlacementFeedEvent{View: true, Full: rows, Next: 50})
+	hub.Apply(cluster.PlacementFeedEvent{View: true, Full: rows, Next: 50, Generation: gen})
 	be := &fakeBackend{hub: hub}
 	authz := &fakeAuthz{deny: map[string]bool{}}
 	srv := &Server{Hub: hub, Auth: headerAuth{}, Authz: authz, Backend: be,
@@ -699,3 +710,80 @@ func TestServerWatchInitialEndUnderChurn(t *testing.T) {
 		}
 	}
 }
+
+const (
+	genA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	genB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+)
+
+// TestServerResourceVersionCarriesTheGeneration (issue #2081): every
+// resourceVersion the API hands out names the cell generation; a list, a
+// continue token or a watch from another generation is 410 Expired, so a
+// client lists again; a bare number is taken only while no restore came
+// since the gateway started; a malformed one is 400.
+func TestServerResourceVersionCarriesTheGeneration(t *testing.T) {
+	r := newRigAt(t, genA, p("sb-1", "web", "team:a", 3), p("sb-2", "db", "team:a", 4))
+	list := base + "/namespaces/a/sandboxes"
+	rr, out := r.call(t, http.MethodGet, list, "")
+	md := out["metadata"].(map[string]any)
+	if rr.Code != http.StatusOK || md["resourceVersion"] != genA+".50" {
+		t.Fatalf("list = %d %v", rr.Code, md)
+	}
+	item := out["items"].([]any)[0].(map[string]any)["metadata"].(map[string]any)
+	if item["resourceVersion"] != genA+".4" {
+		t.Fatalf("an item's version = %v", item["resourceVersion"])
+	}
+	_, page := r.call(t, http.MethodGet, list+"?limit=1", "")
+	cont := page["metadata"].(map[string]any)["continue"].(string)
+	if tok, err := decodeContinue(cont); err != nil || tok.Gen != genA || tok.RV != 50 {
+		t.Fatalf("the continue token = %+v %v", tok, err)
+	}
+	legacy := encodeContinue(continueToken{RV: 50, After: "a/db"})
+	for q, code := range map[string]int{
+		"?resourceVersion=" + genA + ".50&resourceVersionMatch=Exact":  http.StatusOK,
+		"?resourceVersion=" + genA + ".40":                             http.StatusOK,
+		"?resourceVersion=" + genB + ".50":                             http.StatusGone,
+		"?resourceVersion=50":                                          http.StatusOK, // bare: no restore since the start
+		"?resourceVersion=ABCD.50":                                     http.StatusBadRequest,
+		"?continue=" + cont:                                            http.StatusOK,
+		"?continue=" + legacy:                                          http.StatusOK,
+		"?watch=true&timeoutSeconds=1&resourceVersion=" + genB + ".50": http.StatusGone,
+		"?watch=true&resourceVersion=" + genA + ".x":                   http.StatusBadRequest,
+	} {
+		if rr, _ := r.call(t, http.MethodGet, list+q, ""); rr.Code != code {
+			t.Errorf("before the restore: %s = %d, want %d", q, rr.Code, code)
+		}
+	}
+
+	// The restore: genB from 30, its history then passes 50.
+	r.hub.Apply(cluster.PlacementFeedEvent{View: true, InFlux: true})
+	r.hub.Apply(cluster.PlacementFeedEvent{View: true, Next: 30, Reset: true, Generation: genB, Full: []cluster.Placement{p("sb-1", "web", "team:a", 25)}})
+	r.hub.Apply(cluster.PlacementFeedEvent{Next: 60, Generation: genB, Changes: []cluster.PlacementChange{{SandboxID: "sb-9", Index: 60, Placement: ptr(p("sb-9", "api", "team:a", 60))}}})
+	for q, code := range map[string]int{
+		"?resourceVersion=" + genA + ".40":                             http.StatusGone,
+		"?resourceVersion=40":                                          http.StatusGone, // bare: a restore came since the start
+		"?resourceVersion=" + genB + ".40":                             http.StatusOK,
+		"?continue=" + cont:                                            http.StatusGone,
+		"?continue=" + legacy:                                          http.StatusGone,
+		"?watch=true&timeoutSeconds=1&resourceVersion=" + genA + ".40": http.StatusGone,
+		"?watch=true&timeoutSeconds=1&resourceVersion=40":              http.StatusGone,
+	} {
+		rr, out := r.call(t, http.MethodGet, list+q, "")
+		if rr.Code != code || (code == http.StatusGone && out["reason"] != "Expired") {
+			t.Errorf("after the restore: %s = %d %v, want %d", q, rr.Code, out["reason"], code)
+		}
+	}
+	// A watch from the new generation resumes; its events and bookmarks
+	// carry it.
+	ch, stop := watchLines(t, r, "/namespaces/a/sandboxes?watch=true&allowWatchBookmarks=true&resourceVersion="+genB+".40")
+	defer stop()
+	ev := nextLine(t, ch)
+	if got := ev["object"].(map[string]any)["metadata"].(map[string]any)["resourceVersion"]; ev["type"] != "ADDED" || got != genB+".60" {
+		t.Fatalf("the resumed watch = %v", ev)
+	}
+	if ev := nextLine(t, ch); ev["type"] != "BOOKMARK" || ev["object"].(map[string]any)["metadata"].(map[string]any)["resourceVersion"] != genB+".60" {
+		t.Fatalf("the bookmark = %v", ev)
+	}
+}
+
+func ptr[T any](v T) *T { return &v }

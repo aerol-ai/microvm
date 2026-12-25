@@ -68,7 +68,7 @@ func TestSecondKubectlApplyOfASandbox(t *testing.T) {
 // Quantities are compared by value, not by spelling.
 func TestMergeSandboxPatchComparesValues(t *testing.T) {
 	spec := &SpecSummary{Image: "python:3.12", Runtime: "gvisor", CPU: 0.5, MemoryMB: 1024, Command: []string{"sleep", "infinity"}}
-	cur := SandboxFrom(kubeview.Item{Placement: p("sb-1", "web", "team:a", 3), RV: 3}, "a", spec)
+	cur := SandboxFrom(kubeview.Item{Placement: p("sb-1", "web", "team:a", 3), RV: kubeview.RV{Index: 3}}, "a", spec)
 	patch := map[string]any{"spec": map[string]any{"podTemplate": map[string]any{"spec": map[string]any{
 		"runtimeClassName": "gvisor",
 		"containers": []any{map[string]any{
@@ -94,7 +94,7 @@ func TestMergeSandboxPatchComparesValues(t *testing.T) {
 // is not a string, and a claim's fields this server does not show.
 func TestMergePatchRefusalsAndWarnings(t *testing.T) {
 	spec := &SpecSummary{Image: "python:3.12", Runtime: "gvisor", CPU: 0.5, MemoryMB: 1024}
-	cur := SandboxFrom(kubeview.Item{Placement: p("sb-1", "web", "team:a", 3), RV: 3}, "a", spec)
+	cur := SandboxFrom(kubeview.Item{Placement: p("sb-1", "web", "team:a", 3), RV: kubeview.RV{Index: 3}}, "a", spec)
 	created := time.Unix(1700000000, 0)
 	mem := map[string]any{"spec": map[string]any{"podTemplate": map[string]any{"spec": map[string]any{
 		"containers": []any{map[string]any{"name": "main", "image": "python:3.12",
@@ -150,7 +150,7 @@ func TestMergeSandboxPatchDefaultRuntime(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			spec := &SpecSummary{Image: "python:3.12", Runtime: tc.specRuntime, CPU: 0.5, MemoryMB: 1024}
-			cur := SandboxFrom(kubeview.Item{Placement: p("sb-1", "web", "team:a", 3), RV: 3}, "a", spec)
+			cur := SandboxFrom(kubeview.Item{Placement: p("sb-1", "web", "team:a", 3), RV: kubeview.RV{Index: 3}}, "a", spec)
 			podSpec := map[string]any{"runtimeClassName": tc.class}
 			if tc.class == "" {
 				podSpec = map[string]any{"runtimeClassName": nil}

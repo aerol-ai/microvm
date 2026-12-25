@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
@@ -396,5 +397,26 @@ func TestClaimListSkipsRowsMarkedNoClaim(t *testing.T) {
 	}
 	if len(r.be.specIDs) != 3 {
 		t.Fatalf("spec reads = %v, want the claim and the two unmarked rows", r.be.specIDs)
+	}
+}
+
+// A claim list across namespaces is current to the position read before
+// any owner's rows (issue #2081 review): one taken after the last owner,
+// as before, was past a change to an owner read earlier, and a watch from
+// it never sent that change.
+func TestClaimListVersionIsTakenBeforeTheRows(t *testing.T) {
+	r := claimRig(t, "Allowed")
+	r.be.tags = map[string]map[string]string{"sb-a": {TagClaim: "true"}, "sb-b": {TagClaim: "true"}}
+	r.hub.Apply(cluster.PlacementFeedEvent{View: true, Next: 50, Full: []cluster.Placement{p("sb-a", "ja", "team:a", 3), p("sb-b", "jb", "team:b", 4)}})
+	var once sync.Once
+	r.be.onSpecs = func() {
+		// While team:a's claims are read, its claim changes at 51.
+		once.Do(func() {
+			r.hub.Apply(cluster.PlacementFeedEvent{Next: 51, Changes: []cluster.PlacementChange{{SandboxID: "sb-a", Index: 51, Placement: ptr(p("sb-a", "ja", "team:a", 51))}}})
+		})
+	}
+	rr, out := r.call(t, http.MethodGet, ext+"/sandboxclaims", "")
+	if rr.Code != http.StatusOK || out["metadata"].(map[string]any)["resourceVersion"] != "50" {
+		t.Fatalf("the claim list = %d %v", rr.Code, out["metadata"])
 	}
 }

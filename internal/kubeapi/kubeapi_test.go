@@ -44,7 +44,7 @@ func TestValidNameAndObjectName(t *testing.T) {
 func TestSandboxFrom(t *testing.T) {
 	p := cluster.Placement{SandboxID: "sb-1", Name: "My App", OwnerRef: "team:a", OwnerNodeID: "w1",
 		IncarnationID: "inc-1", CreatedUnix: now.Unix(), UpdatedUnix: now.Unix() + 5, Version: 7}
-	sb := SandboxFrom(kubeview.Item{Placement: p, RV: 9}, "a", &SpecSummary{Image: "python:3.12", Runtime: "gvisor", CPU: 0.5, MemoryMB: 512, Command: []string{"sleep", "inf"}})
+	sb := SandboxFrom(kubeview.Item{Placement: p, RV: kubeview.RV{Index: 9}}, "a", &SpecSummary{Image: "python:3.12", Runtime: "gvisor", CPU: 0.5, MemoryMB: 512, Command: []string{"sleep", "inf"}})
 	m := sb.Metadata
 	if sb.APIVersion != "agents.x-k8s.io/v1beta1" || sb.Kind != "Sandbox" || m.Name != "sb-1" || m.Namespace != "a" || m.UID != "inc-1" || m.ResourceVersion != "9" {
 		t.Fatalf("metadata = %+v %+v", sb.TypeMeta, m)

@@ -104,7 +104,7 @@ func SandboxFrom(item kubeview.Item, ns string, spec *SpecSummary) Sandbox {
 			Name:              ObjectName(p),
 			Namespace:         ns,
 			UID:               uid(p),
-			ResourceVersion:   strconv.FormatUint(item.RV, 10),
+			ResourceVersion:   item.RV.String(),
 			Generation:        1,
 			CreationTimestamp: created,
 			Labels:            labels,

@@ -324,6 +324,9 @@ func verbOf(method, name, watch string, updatable bool) (string, error) {
 	return "", &StatusError{Code: http.StatusMethodNotAllowed, Reason: "MethodNotAllowed", Message: method + " is not supported here"}
 }
 
+// errBadRV answers a resourceVersion this API never hands out.
+var errBadRV = &StatusError{Code: http.StatusBadRequest, Reason: "BadRequest", Message: "resourceVersion: not one this server issued"}
+
 // hubError turns the hub's errors into Kubernetes answers.
 func hubError(err error) error {
 	switch {
@@ -418,10 +421,17 @@ func (lq listQuery) keep(sb Sandbox) bool {
 }
 
 // continueToken pages a list: the first page's position, and the last
-// (namespace, object) it returned.
+// (namespace, object) it returned. Gen is the position's generation
+// (kubeview.RV); a token from a build before issue #2081 has none, and is
+// taken as a bare resourceVersion is.
 type continueToken struct {
 	RV    uint64 `json:"rv"`
+	Gen   string `json:"gen,omitempty"`
 	After string `json:"after"`
+}
+
+func (t continueToken) rv() kubeview.RV {
+	return kubeview.RV{Gen: t.Gen, Index: t.RV}
 }
 
 func encodeContinue(t continueToken) string {
@@ -505,18 +515,30 @@ func (s *Server) list(w http.ResponseWriter, ctx context.Context, ns string, q m
 		return hubError(err)
 	}
 	if rv := firstOf(q["resourceVersion"]); rv != "" && rv != "0" && tok.RV == 0 {
-		want, err := strconv.ParseUint(rv, 10, 64)
+		want, err := kubeview.ParseRV(rv)
 		if err != nil {
-			return &StatusError{Code: http.StatusBadRequest, Reason: "BadRequest", Message: "resourceVersion: not a number"}
+			return errBadRV
+		}
+		// One of another history (a cell restore since) is 410, so an
+		// informer lists again from no resourceVersion (issue #2081).
+		if err := s.Hub.Check(want); err != nil {
+			return hubError(err)
 		}
 		if firstOf(q["resourceVersionMatch"]) == "Exact" && want != pos {
 			return &StatusError{Code: http.StatusGone, Reason: "Expired", Message: "an exact list at an older resourceVersion is not kept"}
 		}
 	}
-	if tok.RV != 0 && tok.RV > pos {
-		// The first page came from a gateway further ahead: this one's
-		// view could hand back rows older than that page.
-		return &StatusError{Code: http.StatusGatewayTimeout, Reason: "Timeout", Message: "this gateway has not caught up with the first page; retry"}
+	if tok.RV != 0 {
+		// A first page from before a cell restore: its rows are of a
+		// history the cell no longer has. 410, as for an expired token.
+		if err := s.Hub.Check(tok.rv()); err != nil {
+			return hubError(err)
+		}
+		if tok.RV > pos.Index {
+			// The first page came from a gateway further ahead: this one's
+			// view could hand back rows older than that page.
+			return &StatusError{Code: http.StatusGatewayTimeout, Reason: "Timeout", Message: "this gateway has not caught up with the first page; retry"}
+		}
 	}
 	owners, err := s.owned(ns)
 	if err != nil {
@@ -544,9 +566,9 @@ func (s *Server) list(w http.ResponseWriter, ctx context.Context, ns string, q m
 	out := SandboxList{TypeMeta: TypeMeta{APIVersion: GroupVersion(), Kind: SandboxListKind}, Items: []Sandbox{}}
 	listRV := pos
 	if tok.RV != 0 {
-		listRV = tok.RV
+		listRV = tok.rv()
 	}
-	out.Metadata.ResourceVersion = strconv.FormatUint(listRV, 10)
+	out.Metadata.ResourceVersion = listRV.String()
 	// Render in pages so a label filter can still fill a page.
 	for i := 0; i < len(all); i += maxPageLimit {
 		end := min(i+maxPageLimit, len(all))
@@ -561,7 +583,7 @@ func (s *Server) list(w http.ResponseWriter, ctx context.Context, ns string, q m
 			out.Items = append(out.Items, sb)
 			if limit > 0 && len(out.Items) == limit {
 				if i+j+1 < len(all) {
-					out.Metadata.Continue = encodeContinue(continueToken{RV: listRV, After: all[i+j].key})
+					out.Metadata.Continue = encodeContinue(continueToken{RV: listRV.Index, Gen: listRV.Gen, After: all[i+j].key})
 				}
 				writeJSON(w, http.StatusOK, out)
 				return nil
@@ -761,8 +783,8 @@ func (s *Server) watch(w http.ResponseWriter, r *http.Request, ns string, q map[
 			return nil
 		}
 		return sb
-	}, func(rv uint64, end bool) any {
-		obj := Sandbox{TypeMeta: TypeMeta{APIVersion: GroupVersion(), Kind: SandboxKind}, Metadata: ObjectMeta{ResourceVersion: strconv.FormatUint(rv, 10)}}
+	}, func(rv kubeview.RV, end bool) any {
+		obj := Sandbox{TypeMeta: TypeMeta{APIVersion: GroupVersion(), Kind: SandboxKind}, Metadata: ObjectMeta{ResourceVersion: rv.String()}}
 		if end {
 			obj.Metadata.Annotations = map[string]string{initialEventsEnd: "true"}
 		}
@@ -778,13 +800,13 @@ func (s *Server) watch(w http.ResponseWriter, r *http.Request, ns string, q map[
 // for (kubectl wait), sent exactly there, never guessed from a quiet spell
 // that a busy cluster might never leave.
 func (s *Server) streamWatch(w http.ResponseWriter, r *http.Request, owner string, q map[string][]string,
-	object func(ctx context.Context, ev kubeview.Event) any, mark func(rv uint64, end bool) any) error {
+	object func(ctx context.Context, ev kubeview.Event) any, mark func(rv kubeview.RV, end bool) any) error {
 	initial := firstOf(q["sendInitialEvents"]) == "true"
-	var from uint64
+	var from kubeview.RV
 	if rv := firstOf(q["resourceVersion"]); rv != "" && rv != "0" && !initial {
 		var err error
-		if from, err = strconv.ParseUint(rv, 10, 64); err != nil {
-			return &StatusError{Code: http.StatusBadRequest, Reason: "BadRequest", Message: "resourceVersion: not a number"}
+		if from, err = kubeview.ParseRV(rv); err != nil {
+			return errBadRV
 		}
 	}
 	length := defaultWatchLength

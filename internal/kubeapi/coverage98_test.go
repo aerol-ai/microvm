@@ -123,7 +123,7 @@ func TestUnreadyHubAndCreateEdges(t *testing.T) {
 	if _, err := s.owned(""); err == nil || !strings.Contains(err.Error(), "not ready") {
 		t.Fatalf("owned = %v", err)
 	}
-	if _, _, err := s.claims(context.Background(), "team:default", "default", listQuery{}); err == nil || !strings.Contains(err.Error(), "not ready") {
+	if _, err := s.claims(context.Background(), "team:default", "default", listQuery{}); err == nil || !strings.Contains(err.Error(), "not ready") {
 		t.Fatalf("claims = %v", err)
 	}
 	rec := httptest.NewRecorder()
@@ -179,7 +179,7 @@ func TestWatchAndStoredEdges(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/watch", nil).WithContext(ctx)
 	err := s.streamWatch(&failWriter{}, req, "team:a", req.URL.Query(), func(context.Context, kubeview.Event) any {
 		return map[string]any{"k": "v"}
-	}, func(uint64, bool) any { return map[string]any{"rv": "1"} })
+	}, func(kubeview.RV, bool) any { return map[string]any{"rv": "1"} })
 	if err != nil {
 		t.Fatalf("watch = %v", err)
 	}

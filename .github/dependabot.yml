@@ -10,6 +10,28 @@ updates:
       - dependency-name: "github.com/opencontainers/runtime-spec"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
 
+  # client-go and the other Kubernetes libraries: the operator's module and
+  # the test module that runs a client-go informer against the agent-sandbox
+  # API (internal/kubeapi/clientgo) pin the same versions. One group, so each
+  # folder's Kubernetes libraries move in one pull request (client-go, api
+  # and apimachinery must match), on the same weekly run for both folders.
+  # The test module's other dependencies follow the root module through its
+  # replace line.
+  - package-ecosystem: "gomod"
+    directories:
+      - "/operator"
+      - "/internal/kubeapi/clientgo"
+    schedule:
+      interval: "weekly"
+    allow:
+      - dependency-name: "k8s.io/*"
+      - dependency-name: "sigs.k8s.io/*"
+    groups:
+      kubernetes:
+        patterns:
+          - "k8s.io/*"
+          - "sigs.k8s.io/*"
+
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
