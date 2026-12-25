@@ -6,12 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -258,13 +262,14 @@ func TestWorkerCutOffTwoHoursDestroysDeletedSandboxes(t *testing.T) {
 // waits (cluster.DeniedDeleteProofReleaser).
 type deniedReleaseCluster struct {
 	*deletedLifecycleCluster
-	n     int
-	err   error
-	calls int
+	n   int
+	err error
+	// calls is atomic: the maintenance loop's goroutine counts, the test reads.
+	calls atomic.Int32
 }
 
 func (c *deniedReleaseCluster) ReleaseDeniedDeleteProofs(context.Context) (int, error) {
-	c.calls++
+	c.calls.Add(1)
 	return c.n, c.err
 }
 
@@ -281,22 +286,58 @@ func TestReleaseDeniedDeleteProofsTick(t *testing.T) {
 	svc.AttachCluster(c)
 	svc.cfg.EnableCluster = false
 	svc.releaseDeniedDeleteProofs(ctx)
-	if c.calls != 0 {
-		t.Fatalf("cluster mode off: %d calls", c.calls)
+	if c.calls.Load() != 0 {
+		t.Fatalf("cluster mode off: %d calls", c.calls.Load())
 	}
 	svc.cfg.EnableCluster = true
 	svc.releaseDeniedDeleteProofs(ctx)
-	if c.calls != 1 || !strings.Contains(logs.String(), "ended the delete-record waits of deleted nodes") {
-		t.Fatalf("calls %d, logs %q", c.calls, logs.String())
+	if c.calls.Load() != 1 || !strings.Contains(logs.String(), "ended the delete-record waits of deleted nodes") {
+		t.Fatalf("calls %d, logs %q", c.calls.Load(), logs.String())
 	}
 	c.n, c.err = 1, errors.New("no leader")
 	svc.releaseDeniedDeleteProofs(ctx)
-	if c.calls != 2 || !strings.Contains(logs.String(), "could not end the delete-record waits") {
-		t.Fatalf("calls %d, logs %q", c.calls, logs.String())
+	if c.calls.Load() != 2 || !strings.Contains(logs.String(), "could not end the delete-record waits") {
+		t.Fatalf("calls %d, logs %q", c.calls.Load(), logs.String())
 	}
 	// A client that cannot release (a worker's agent) is not asked.
 	svc.AttachCluster(newDeletedLifecycleCluster(nil))
 	svc.releaseDeniedDeleteProofs(ctx)
 	var nilSvc *Service
 	nilSvc.releaseDeniedDeleteProofs(ctx)
+}
+
+// TestMaintenanceLoopReleasesDeniedDeleteProofs: the maintenance loop asks
+// the leader to end deleted nodes' waits once at start and again on each
+// prune tick (secretTombPruneInterval), whatever the grace is. synctest
+// runs the ten minutes on a fake clock.
+func TestMaintenanceLoopReleasesDeniedDeleteProofs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "state.db")
+		st, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		c := &deniedReleaseCluster{deletedLifecycleCluster: newDeletedLifecycleCluster(nil)}
+		svc := &Service{
+			cfg:     config.Config{DBPath: dbPath, EnableCluster: true, SecretTombRetentionDays: 1},
+			store:   st,
+			cluster: c,
+			logger:  slog.New(slog.DiscardHandler),
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		svc.StartSecretDeleteOutboxReconcile(ctx)
+		synctest.Wait()
+		if c.calls.Load() != 1 {
+			t.Fatalf("at start the loop asked %d times, want 1", c.calls.Load())
+		}
+		time.Sleep(secretTombPruneInterval + time.Second)
+		synctest.Wait()
+		if c.calls.Load() != 2 {
+			t.Fatalf("after one prune tick the loop asked %d times, want 2", c.calls.Load())
+		}
+		cancel()
+		synctest.Wait()
+	})
 }
