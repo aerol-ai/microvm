@@ -1104,4 +1104,136 @@ func TestCutoffShutdownReturn(t *testing.T) {
 			t.Fatalf("outcome %q", out)
 		}
 	})
+	t.Run("a return that cannot be written", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root writes through a read-only dir")
+		}
+		h := hold(t)
+		if err := os.Chmod(h.dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(h.dir, 0o700) })
+		// Nothing to send: the leader would read the share as held still.
+		if out := h.shutdownReturn(context.Background(), func(context.Context) bool { t.Error("synced"); return true }); out != "" {
+			t.Fatalf("outcome %q", out)
+		}
+		if st := h.state(); st.Share == nil || st.Returned {
+			t.Fatalf("memory moved past a failed write: %+v", st)
+		}
+		if rep := h.report(true); !rep.OptedOut {
+			t.Fatalf("the holder did not stop: %+v", rep)
+		}
+	})
+}
+
+// TestCutoffHolderShareRules: the holder's rules the S1 table does not
+// reach. A return only ever moves forward; an ack forgets only the
+// returned share it names; and a share with records stays until its ack,
+// whatever share is offered next.
+func TestCutoffHolderShareRules(t *testing.T) {
+	gen := genID('a')
+	leader := func(cut *LinkCutoffAnswer) linkSessionAnswer {
+		return linkSessionAnswer{LinkInfo: LinkInfo{NodeID: "orch-1", LeaderID: "orch-1"}, Cutoff: cut}
+	}
+	offer := func(h *cutoffHolder, seq uint64) {
+		h.take("orch-1", leader(&LinkCutoffAnswer{Share: &LinkCutoffShare{
+			CutoffShare: CutoffShare{HolderID: h.id, GrantID: 2, ShareSeq: seq}, Generation: gen, LifeSeconds: 600}}))
+	}
+	t.Run("a returned share stays returned", func(t *testing.T) {
+		h := newHolder(t, gen)
+		offer(h, 7)
+		ref := CutoffShareRef{HolderID: h.id, ShareSeq: 7}
+		h.take("orch-1", leader(&LinkCutoffAnswer{Return: &ref}))
+		if st := h.state(); !st.Returned || st.Final {
+			t.Fatalf("asked back: %+v", st)
+		}
+		h.mu.Lock()
+		ok := h.returnLocked(ref, true) // the shutdown return makes it final
+		h.mu.Unlock()
+		if st := h.state(); !ok || !st.Returned || !st.Final {
+			t.Fatalf("made final: %v %+v", ok, st)
+		}
+		h.take("orch-1", leader(&LinkCutoffAnswer{Return: &ref})) // asked back again
+		offer(h, 7)                                               // and offered again
+		if st := h.state(); st.Share == nil || st.Share.ShareSeq != 7 || !st.Returned || !st.Final {
+			t.Fatalf("a returned share moved back: %+v", st)
+		}
+	})
+	t.Run("an ack of a share not held, or not returned", func(t *testing.T) {
+		h := newHolder(t, gen)
+		ack := func(holder string, seq uint64) {
+			h.take("orch-1", leader(&LinkCutoffAnswer{Acked: &CutoffShareRef{HolderID: holder, ShareSeq: seq}}))
+		}
+		ack(h.id, 7) // nothing held
+		offer(h, 7)
+		ack(h.id, 7)    // held and spendable
+		ack(h.id, 8)    // another share
+		ack("other", 7) // another holder
+		if st := h.state(); st.Share == nil || st.Share.ShareSeq != 7 || st.Returned {
+			t.Fatalf("an ack took a spendable share: %+v", st)
+		}
+	})
+	t.Run("records hold the share until its ack", func(t *testing.T) {
+		h := newHolder(t, gen)
+		offer(h, 7)
+		h.mu.Lock()
+		st := h.st
+		st.Returned = true
+		st.Records = []CutoffShareRecord{{SandboxID: "sb-1", IncarnationID: "inc-1", WorkerID: "w1", Amount: csAmount(1, 1000, 1024)}}
+		err := h.saveLocked(st)
+		h.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		offer(h, 9)
+		if st := h.state(); st.Share == nil || st.Share.ShareSeq != 7 || len(st.Records) != 1 {
+			t.Fatalf("a new share replaced one with records: %+v", st)
+		}
+	})
+}
+
+// TestCutoffLinkLeaderRules: the leader's rules the other tests do not
+// reach. A holder that made creates from its share is asked for it back,
+// and the leader forgets a holder long silent unless it holds a share.
+func TestCutoffLinkLeaderRules(t *testing.T) {
+	gen := genID('a')
+	t.Run("creates made from a share", func(t *testing.T) {
+		r := newCLRig(t)
+		h := newHolder(t, gen)
+		r.grant(100)
+		r.sync("gw-1", h)
+		r.sync("gw-1", h)
+		s, ok := r.issued(h.id)
+		if !ok {
+			t.Fatal("no share to start")
+		}
+		rep := LinkCutoffReport{HolderID: h.id, Build: fsmOpsVersion, Held: &LinkCutoffHeld{Generation: gen,
+			GrantID: s.GrantID, ShareSeq: s.ShareSeq}}
+		if a := r.answer("gw-1", rep); a == nil || a.Share == nil || a.Return != nil {
+			t.Fatalf("no creates: answer %+v", a)
+		}
+		rep.Held.Made = 1
+		if a := r.answer("gw-1", rep); a == nil || a.Return == nil || a.Return.ShareSeq != s.ShareSeq {
+			t.Fatalf("a share with creates was not asked back: %+v", a)
+		}
+	})
+	t.Run("a holder long silent", func(t *testing.T) {
+		r := newCLRig(t)
+		r.grant(100)
+		held, idle := newHolder(t, gen), newHolder(t, gen)
+		r.sync("gw-1", held)
+		r.sync("gw-1", held)
+		idle.optedOut = true
+		r.sync("gw-2", idle)
+		r.now = r.now.Add(cutoffHolderForget + time.Minute)
+		r.l.tick()
+		r.l.wg.Wait()
+		r.l.mu.Lock()
+		_, keptHeld := r.l.holders[held.id]
+		_, keptIdle := r.l.holders[idle.id]
+		r.l.mu.Unlock()
+		if !keptHeld || keptIdle {
+			t.Fatalf("after %v silent: the holder with a share kept %v, the one without kept %v", cutoffHolderForget, keptHeld, keptIdle)
+		}
+	})
 }
