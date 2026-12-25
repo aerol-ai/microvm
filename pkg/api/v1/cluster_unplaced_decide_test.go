@@ -133,6 +133,8 @@ func TestClusterUnplacedDecideRoutes(t *testing.T) {
 func TestClusterNodeRestoreHolds(t *testing.T) {
 	c := &evacStubCluster{staleReadStubCluster: &staleReadStubCluster{Noop: cluster.NewNoop("wkr", "", "")}, leader: "srv-leader"}
 	h := placementChangesHandlers(t, c)
+	var logs strings.Builder
+	h.deps.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
 	gen := strings.Repeat("b", 32)
 	call := func(id, peer, body string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(http.MethodPost, PathPrefix+"/cluster/nodes/x"+cluster.RestoreHoldActionSuffix, strings.NewReader(body))
@@ -158,6 +160,17 @@ func TestClusterNodeRestoreHolds(t *testing.T) {
 		if rr := call(tc.id, tc.peer, tc.body); rr.Code != tc.want {
 			t.Errorf("%s: %d, want %d; %s", tc.name, rr.Code, tc.want, rr.Body.String())
 		}
+	}
+	// The node logs each call it refuses itself, with the line the service
+	// writes for the rest (#2205 review, P3-1). The unknown action reaches
+	// the service, which logs it there.
+	for _, want := range []string{`"status":421`, `"peer":"wkr-2"`, `"peer":""`, `"error":"invalid JSON body"`} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("no refused line with %s:\n%s", want, logs.String())
+		}
+	}
+	if n := strings.Count(logs.String(), `"msg":"cluster: restore hold action asked by the cell","outcome":"refused"`); n != 4 {
+		t.Errorf("%d refused lines, want 4:\n%s", n, logs.String())
 	}
 	// The leader's call reaches the service, which refuses on a node
 	// whose cluster mode is off.

@@ -122,18 +122,28 @@ func (h *handlers) clusterNodeRestoreHolds(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	c := h.deps.Service.Cluster()
+	peerID, _ := r.Context().Value(clusterPeerNodeIDContextKey{}).(string)
+	// A call refused here never reaches the service, which logs the rest:
+	// the same line, so the customer's record of what the cell asked has
+	// every call (setup/runbooks/byoc-route-wall.md).
+	refuse := func(code int, msg string) {
+		if h.deps.Logger != nil {
+			h.deps.Logger.Warn("cluster: restore hold action asked by the cell",
+				"outcome", "refused", "status", code, "error", msg, "peer", peerID, "path_node", r.PathValue("id"))
+		}
+		apihttp.WriteError(w, code, msg)
+	}
 	if id := strings.TrimSpace(r.PathValue("id")); id != c.SelfNodeID() {
-		apihttp.WriteError(w, http.StatusMisdirectedRequest, "cluster: this is not node "+id)
+		refuse(http.StatusMisdirectedRequest, "cluster: this is not node "+id)
 		return
 	}
-	peerID, _ := r.Context().Value(clusterPeerNodeIDContextKey{}).(string)
 	if strings.TrimSpace(peerID) == "" || peerID != c.Leader() {
-		apihttp.WriteError(w, http.StatusForbidden, "cluster: only the leader acts on this node's restore holds")
+		refuse(http.StatusForbidden, "cluster: only the leader acts on this node's restore holds")
 		return
 	}
 	var a cluster.RestoreHoldAction
 	if err := apihttp.DecodeJSON(w, r, &a); err != nil {
-		apihttp.WriteError(w, http.StatusBadRequest, "invalid JSON body")
+		refuse(http.StatusBadRequest, "invalid JSON body")
 		return
 	}
 	res, err := h.deps.Service.RestoreHoldAction(r.Context(), a)

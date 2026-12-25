@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -469,6 +470,27 @@ func TestDecideUnplaced(t *testing.T) {
 		expect(decide(UnplacedKeep, r), UnplacedHolderUnreachable)
 		expect(decide(UnplacedDelete, r), UnplacedHolderUnreachable)
 		lastEvent(ActionLogUnplacedDelete, "sb-far", node, UnplacedHolderUnreachable)
+	}
+	// A holder below the gate is not called even with an address: it has no
+	// such route, and the row names the version it runs (#2205 review,
+	// P3-3).
+	var oldCalls atomic.Int32
+	oldSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		oldCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer oldSrv.Close()
+	idx.upsert(Member{NodeID: "wkr-old", Alive: true, Role: config.NodeRoleWorker, FSMOpsVersion: adminEndFreezeFSMOpsVersion - 1, APIURL: oldSrv.URL})
+	oldRow := UnplacedRowRef{SandboxID: "sb-far", NodeID: "wkr-old", Source: UnplacedSourceNode, Reason: "unplaced", IncarnationID: "inc-far"}
+	for _, action := range []string{UnplacedKeep, UnplacedDelete} {
+		res, err := c.DecideUnplaced(ctx, by, UnplacedDecision{Action: action, Generation: gen, Rows: []UnplacedRowRef{oldRow}})
+		if err != nil || len(res.Rows) != 1 || res.Rows[0].Outcome != UnplacedHolderUnreachable ||
+			!strings.Contains(res.Rows[0].Error, fmt.Sprintf("version %d", adminEndFreezeFSMOpsVersion-1)) {
+			t.Fatalf("%s on a holder below the gate = %+v, %v", action, res, err)
+		}
+	}
+	if n := oldCalls.Load(); n != 0 {
+		t.Fatalf("a holder below the gate was called %d times", n)
 	}
 	// A holder on another node: the leader calls its internal route, with
 	// its own node id, and takes the owner URLs from the member record.

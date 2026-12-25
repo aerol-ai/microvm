@@ -329,27 +329,78 @@ func (c *onReadCluster) AuthoritativePlacementsByIDs(ctx context.Context, ids []
 
 // TestRestoreHoldDeleteLosesItsRace: another delete (a user's, say) takes
 // the row between the node's read of the cell and its destroy: gone, and
-// nothing is destroyed twice.
+// nothing is destroyed twice. With a cell row of another copy, the
+// teardown removes nothing, and the answer is gone, never destroyed
+// (#2205 review, P3-2).
 func TestRestoreHoldDeleteLosesItsRace(t *testing.T) {
+	for name, cellRow := range map[string]*cluster.Placement{
+		"no cell row":                nil,
+		"a cell row of another copy": {SandboxID: "sb-1", OwnerNodeID: "node-z", IncarnationID: "inc-other", Version: 9},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rt := &recordingRuntime{}
+			svc, st, _ := newServiceRuntimeHarness(t, rt)
+			svc.cfg.EnableCluster = true
+			svc.cfg.AuditDeletedGrace = time.Hour
+			holdAfterReset(t, st, map[string]string{"sb-1": "inc-1"})
+			if err := st.SetRestoreHoldReasons(context.Background(), genB, map[string]string{"sb-1": store.RestoreHoldUnplaced}); err != nil {
+				t.Fatal(err)
+			}
+			c := &onReadCluster{deletedLifecycleCluster: newDeletedLifecycleCluster(nil)}
+			if cellRow != nil {
+				c.placements["sb-1"] = *cellRow
+			}
+			deleted := false
+			c.onRead = func() {
+				if deleted {
+					return
+				}
+				deleted = true
+				if err := st.Delete(withCellLocalDecision(context.Background(), "test"), "sb-1"); err != nil {
+					t.Errorf("the other delete: %v", err)
+				}
+			}
+			svc.AttachCluster(c)
+			res, err := svc.RestoreHoldAction(context.Background(), cluster.RestoreHoldAction{Action: cluster.RestoreHoldActionDelete,
+				SandboxID: "sb-1", IncarnationID: "inc-1", Generation: genB})
+			if err != nil || res.Outcome != cluster.RestoreHoldGone || len(rt.destroyIDs) != 0 {
+				t.Fatalf("a delete that lost its race = %+v, %v; destroyed %v", res, err, rt.destroyIDs)
+			}
+		})
+	}
+}
+
+// TestRestoreHoldDeleteChecksTheRowsCopy: the hold was written before the
+// row had a lifetime id, so it names none; the row has one now, and the
+// cell places that copy here. The delete is placed_here: it starts no
+// teardown and destroys nothing (#2205 review, P3-2).
+func TestRestoreHoldDeleteChecksTheRowsCopy(t *testing.T) {
+	ctx := context.Background()
 	rt := &recordingRuntime{}
 	svc, st, _ := newServiceRuntimeHarness(t, rt)
 	svc.cfg.EnableCluster = true
-	svc.cfg.AuditDeletedGrace = time.Hour
-	holdAfterReset(t, st, map[string]string{"sb-1": "inc-1"})
-	if err := st.SetRestoreHoldReasons(context.Background(), genB, map[string]string{"sb-1": store.RestoreHoldUnplaced}); err != nil {
+	logs := &lockedLog{}
+	svc.logger = slog.New(slog.NewJSONHandler(logs, nil))
+	holdAfterReset(t, st, map[string]string{"sb-1": ""})
+	if err := st.SetRestoreHoldReasons(ctx, genB, map[string]string{"sb-1": store.RestoreHoldUnplaced}); err != nil {
 		t.Fatal(err)
 	}
-	c := &onReadCluster{deletedLifecycleCluster: newDeletedLifecycleCluster(nil)}
-	c.onRead = func() {
-		if err := st.Delete(withCellLocalDecision(context.Background(), "test"), "sb-1"); err != nil {
-			t.Errorf("the other delete: %v", err)
-		}
+	if err := st.UpsertSandboxAuditACL(ctx, "sb-1", "acct-1", "inc-late"); err != nil {
+		t.Fatal(err)
 	}
+	c := newDeletedLifecycleCluster(nil)
 	svc.AttachCluster(c)
-	res, err := svc.RestoreHoldAction(context.Background(), cluster.RestoreHoldAction{Action: cluster.RestoreHoldActionDelete,
-		SandboxID: "sb-1", IncarnationID: "inc-1", Generation: genB})
-	if err != nil || res.Outcome != cluster.RestoreHoldGone || len(rt.destroyIDs) != 0 {
-		t.Fatalf("a delete that lost its race = %+v, %v; destroyed %v", res, err, rt.destroyIDs)
+	c.placements["sb-1"] = cluster.Placement{SandboxID: "sb-1", OwnerNodeID: c.SelfNodeID(), IncarnationID: "inc-late", Version: 9}
+	res, err := svc.RestoreHoldAction(ctx, cluster.RestoreHoldAction{Action: cluster.RestoreHoldActionDelete, SandboxID: "sb-1", Generation: genB})
+	if err != nil || res.Outcome != cluster.RestoreHoldPlacedHere || len(rt.destroyIDs) != 0 {
+		t.Fatalf("a delete of a copy the cell places here = %+v, %v; destroyed %v", res, err, rt.destroyIDs)
+	}
+	if strings.Contains(logs.String(), "destroying a held sandbox") {
+		t.Fatalf("a teardown started:\n%s", logs.String())
+	}
+	requireHold(t, st, "sb-1", store.RestoreHoldOpen, store.RestoreHoldUnplaced)
+	if _, err := st.Get(ctx, "sb-1"); err != nil {
+		t.Fatalf("the row: %v", err)
 	}
 }
 

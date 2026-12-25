@@ -210,12 +210,14 @@ func (s *Service) restoreHoldDelete(ctx context.Context, a cluster.RestoreHoldAc
 	// The cell, read strictly, under the lock: a keep of this copy may have
 	// landed since the list, and then a destroy would end a live, placed
 	// sandbox. A row of this copy here that is reserved or being deleted
-	// is the cell's own work in flight, and not this delete's either.
+	// is the cell's own work in flight, and not this delete's either. The
+	// copy is the row's lifetime id now (inc): a hold written before the
+	// row had one carries none.
 	p, placed, err := s.strictCellRow(ctx, a.SandboxID)
 	if err != nil {
 		return cluster.RestoreHoldActionResult{}, err
 	}
-	if placed && namesCopyHere(p, s.Cluster().SelfNodeID(), h.IncarnationID) {
+	if placed && namesCopyHere(p, s.Cluster().SelfNodeID(), inc) {
 		return cluster.RestoreHoldActionResult{Outcome: cluster.RestoreHoldPlacedHere}, nil
 	}
 	if s.logger != nil {
@@ -224,7 +226,17 @@ func (s *Service) restoreHoldDelete(ctx context.Context, a cluster.RestoreHoldAc
 	}
 	done := s.beginSystemAction(ctx, a.SandboxID, systemActionUnplacedDelete)
 	if placed {
-		err = s.destroyHeldCopyOnly(ctx, current, p)
+		var removed bool
+		removed, err = s.destroyHeldCopyOnly(ctx, current, p)
+		if err == nil && !removed {
+			// The teardown removed nothing, so this call destroyed nothing,
+			// and neither the answer nor the audit record may say so. It
+			// skips a row of this very copy placed here, which was refused
+			// above with the same row and id, so here another path removed
+			// the copy first, or the id holds a later lifetime: gone.
+			done(nil)
+			return cluster.RestoreHoldActionResult{Outcome: cluster.RestoreHoldGone}, nil
+		}
 	} else {
 		err = s.destroySandboxLocked(ctx, a.SandboxID)
 	}
@@ -242,15 +254,13 @@ func (s *Service) restoreHoldDelete(ctx context.Context, a cluster.RestoreHoldAc
 
 // destroyHeldCopyOnly removes this node's copy and leaves the cell's row,
 // which names another copy, as it is. It takes the destroy lock, as an API
-// destroy does before it finds its placement moved. The teardown skips only
-// a row of this very copy here, which restoreHoldDelete refused first
-// (namesCopyHere), so it always runs.
-func (s *Service) destroyHeldCopyOnly(ctx context.Context, sb *models.Sandbox, p cluster.Placement) error {
+// destroy does before it finds its placement moved. removed is false when
+// the teardown left the row.
+func (s *Service) destroyHeldCopyOnly(ctx context.Context, sb *models.Sandbox, p cluster.Placement) (removed bool, err error) {
 	s.cancelRestartTimer(sb.ID)
 	unlock := s.destroyLocks.lock(sb.ID)
 	defer unlock()
-	_, err := s.finalizeStaleLocalSandboxRemoved(ctx, sb, p, false)
-	return err
+	return s.finalizeStaleLocalSandboxRemoved(ctx, sb, p, false)
 }
 
 // placesThisCopyHere reads the cell strictly: does it place h's copy on
