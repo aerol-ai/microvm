@@ -40,7 +40,7 @@ func (a *Agent) AuditCallerWritesAllowed() bool {
 	if a == nil {
 		return false
 	}
-	return a.gossip.liveMembersAtLeast(auditCallerFSMOpsVersion)
+	return a.liveMembersAtLeast(auditCallerFSMOpsVersion)
 }
 
 // liveMembersAtLeast reports whether every alive member advertises fv >= v

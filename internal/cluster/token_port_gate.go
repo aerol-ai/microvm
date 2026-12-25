@@ -32,5 +32,5 @@ func (a *Agent) TokenPortsAllowed() bool {
 	if a == nil {
 		return false
 	}
-	return a.gossip.liveMembersAtLeast(tokenPortFSMOpsVersion)
+	return a.liveMembersAtLeast(tokenPortFSMOpsVersion)
 }

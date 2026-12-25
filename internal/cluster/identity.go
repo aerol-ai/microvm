@@ -127,7 +127,7 @@ func (a *Agent) IdentityAllowed() bool {
 	if a == nil {
 		return false
 	}
-	return a.gossip.liveMembersAtLeast(identityFSMOpsVersion)
+	return a.liveMembersAtLeast(identityFSMOpsVersion)
 }
 
 // IdentityPendingKeyGate is implemented by cluster clients that can tell

@@ -114,7 +114,7 @@ func (a *Agent) VolumeReclaimsReplicated() bool {
 	if a == nil {
 		return false
 	}
-	return a.gossip.liveMembersAtLeast(volumeReclaimFSMOpsVersion)
+	return a.liveMembersAtLeast(volumeReclaimFSMOpsVersion)
 }
 
 // VolumeReclaimsFor asks a server, which answers from its replica.

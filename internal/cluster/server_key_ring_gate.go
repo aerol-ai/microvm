@@ -31,5 +31,5 @@ func (a *Agent) ServerKeyRingAllowed() bool {
 	if a == nil {
 		return false
 	}
-	return a.gossip.liveMembersAtLeast(ServerKeyRingFSMOpsVersion)
+	return a.liveMembersAtLeast(ServerKeyRingFSMOpsVersion)
 }

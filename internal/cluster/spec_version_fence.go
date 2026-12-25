@@ -87,7 +87,7 @@ func (a *Agent) specVersionFenceReplicated() bool {
 	if a == nil {
 		return false
 	}
-	return a.gossip.liveMembersAtLeast(specVersionFenceFSMOpsVersion)
+	return a.liveMembersAtLeast(specVersionFenceFSMOpsVersion)
 }
 
 // SpecAndVersionOf implements VersionedSpecClient from this server's FSM.

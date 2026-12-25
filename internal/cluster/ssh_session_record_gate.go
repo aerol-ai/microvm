@@ -35,5 +35,5 @@ func (a *Agent) SSHSessionOwnerRecordAllowed() bool {
 	if a == nil {
 		return false
 	}
-	return a.gossip.liveMembersAtLeast(sshSessionOwnerRecordFSMOpsVersion)
+	return a.liveMembersAtLeast(sshSessionOwnerRecordFSMOpsVersion)
 }
