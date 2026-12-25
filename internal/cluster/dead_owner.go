@@ -272,17 +272,29 @@ func (c *Cluster) reconcileDeadOwners(ctx context.Context) {
 	// On a remote cell, an owner the cell cannot hear is unheard, not dead
 	// (D8): its mark is an unheard one, and the brake holds its move until
 	// it is heard, its death is confirmed, or an admin releases it.
+	//
+	// A node whose rows are all frozen and kept on it (restored_frozen.go)
+	// is not marked: its eviction would change nothing, and its mark would
+	// count it dead in the brake for as long as an admin takes to decide
+	// its rows. The eviction that left them there cleared its mark, so it
+	// is evicted once.
+	keep := c.lazyOrphanKeepsFrozen()
 	for _, id := range c.fsm.ownerNodeIDs() {
-		if id != c.nodeID && !live[id] {
-			c.markByVerdict(id, judge.verdict(id), now, alive)
+		if id == c.nodeID || live[id] {
+			continue
 		}
+		v := judge.verdict(id)
+		if v != deathNone && !c.fsm.ownsFailoverWork(id, keep()) {
+			continue
+		}
+		c.markByVerdict(id, v, now, alive)
 	}
 
 	// A deleted node is out of the gossip view, so nothing above marks it.
 	// One that still owns placements (its delete failed after the deny
 	// record landed and was never retried) is evicted like a dead owner.
 	for nodeID := range c.fsm.deniedNodeSet() {
-		if c.fsm.ownedCount(nodeID) > 0 {
+		if c.fsm.ownsFailoverWork(nodeID, keep()) {
 			c.deadOwners.markDead(nodeID, now)
 		}
 	}

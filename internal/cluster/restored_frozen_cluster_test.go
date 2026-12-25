@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -90,6 +91,133 @@ func TestEvictDeadOwnerLeavesAFrozenRecreateRow(t *testing.T) {
 	}
 	if p, _ := c.fsm.get("sb-ha"); p.OwnerNodeID != c.nodeID {
 		t.Fatalf("the confirmed row did not fail over: %+v", p)
+	}
+}
+
+// TestDeadOwnerLoopFinishesAFrozenOnlyNode (review of #2160, P2-1): the
+// eviction leaves a dead node's frozen recreate-policy rows on it, and
+// clears its mark. The loop must not mark it again for those rows: each
+// round would be one more orphan write that changes nothing, and the brake
+// would count the node dead for as long as an admin takes to decide them.
+// A node that never owned more than frozen rows is never marked; one with
+// a row to move is evicted once, and the brake forgets it after its window.
+func TestDeadOwnerLoopFinishesAFrozenOnlyNode(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	const window = time.Second
+	for _, tc := range []struct {
+		name      string
+		withNew   bool // a row placed after the restore, which fails over
+		evictions int
+	}{
+		{name: "frozen-only", withNew: false, evictions: 0},
+		{name: "frozen-and-new", withNew: true, evictions: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, cleanup := newEvictFenceClusterCfg(t, "fz-loop-"+tc.name, func(cfg *config.Config) {
+				cfg.ClusterDeadOwnerGrace = 200 * time.Millisecond
+				cfg.ClusterBrake = true
+				cfg.ClusterBrakeShare = 0.99
+				cfg.ClusterBrakeWindow = window
+			})
+			defer cleanup()
+			self, _ := c.gossip.lookupMember(c.nodeID)
+			members := []Member{self}
+			for _, id := range []string{"wkr-1", "wkr-2", "wkr-3", "wkr-4"} {
+				members = append(members, Member{NodeID: id, Alive: true, Role: config.NodeRoleWorker, APIURL: "http://" + id})
+			}
+			seedGossipView(t, c, members)
+			placeOn(t, c, "sb-old", "gone-node", recreateSpec())
+			freezeCellRows(t, c)
+			if tc.withNew {
+				placeOn(t, c, "sb-new", "gone-node", recreateSpec())
+			}
+			var mu sync.Mutex
+			orphans := 0
+			c.evictDeadOwnerStepHook = func(step evictDeadOwnerStep, _ string) {
+				if step == evictStepOrphan {
+					mu.Lock()
+					orphans++
+					mu.Unlock()
+				}
+			}
+			count := func() int {
+				mu.Lock()
+				defer mu.Unlock()
+				return orphans
+			}
+			ctx := context.Background()
+			// Many graces, and past the brake window after the eviction.
+			deadline := time.Now().Add(10 * time.Second)
+			var evictedAt time.Time
+			for start := time.Now(); time.Now().Before(deadline); {
+				c.reconcileDeadOwners(ctx)
+				if evictedAt.IsZero() && count() > 0 {
+					evictedAt = time.Now()
+				}
+				done := time.Since(start) > 2*time.Second && (tc.evictions == 0 || (!evictedAt.IsZero() && time.Since(evictedAt) > window+500*time.Millisecond))
+				if done {
+					break
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			if got := count(); got != tc.evictions {
+				t.Fatalf("orphan writes = %d, want %d", got, tc.evictions)
+			}
+			if _, marked := c.deadOwners.snapshot()["gone-node"]; marked {
+				t.Fatal("the node is marked dead again for its frozen rows")
+			}
+			if p, _ := c.fsm.get("sb-old"); p.OwnerNodeID != "gone-node" || p.IsOrphaned() {
+				t.Fatalf("the frozen row moved: %+v", p)
+			}
+			if tc.withNew {
+				if p, _ := c.fsm.get("sb-new"); p.OwnerNodeID == "gone-node" {
+					t.Fatalf("the row from after the restore stayed on the dead node: %+v", p)
+				}
+			}
+			c.brake.mu.Lock()
+			last := c.brake.last
+			c.brake.mu.Unlock()
+			if last.Dead != 0 || last.RecentDead != 0 || last.Unheard != 0 {
+				t.Fatalf("the brake still counts the node: %+v", last)
+			}
+		})
+	}
+}
+
+// TestBrakeIgnoresAnUnheardNodeWithOnlyFrozenRows (review of #2160,
+// P2-1): an unheard node whose rows are all frozen and kept on it owns
+// nothing the leader would move, released or not, so it does not hold the
+// brake for the cell.
+func TestBrakeIgnoresAnUnheardNodeWithOnlyFrozenRows(t *testing.T) {
+	b := newBrakeCell(t, 4, true, func(cfg *config.Config) {
+		cfg.ClusterBrakeShare = 0.99 // only the unheard rule is under test
+	})
+	for _, id := range []string{"w-1", "w-2"} {
+		applyRaftCommand(t, b.c, command{Op: opOrphanOwner, NodeID: id})
+		placeOn(t, b.c, "sb-ha-"+id, id, recreateSpec())
+	}
+	freezeCellRows(t, b.c)
+	reports := map[string][]string{"gw-1": {"gw-1", "w-1", "w-2"}, "gw-2": {"gw-2", "w-3", "w-4"}}
+	b.settle(reports)
+	b.ticks()
+	for range 4 {
+		b.round(reports, "gw-2") // gw-1's site is cut off
+	}
+	// Marked as a gossip leave would mark them: the dead-owner loop never
+	// marks a node for frozen rows alone.
+	for _, id := range []string{"w-1", "w-2"} {
+		b.c.deadOwners.markUnheard(id, time.Now())
+	}
+	b.ticks()
+	if st := b.c.BrakeStatus(); st.Held || st.Unheard != 0 || len(st.HeldNodes) != 0 {
+		t.Fatalf("unheard nodes with only frozen rows hold the brake: %+v", st)
+	}
+	for _, id := range []string{"w-1", "w-2"} {
+		if p, _ := b.c.fsm.get("sb-ha-" + id); p.OwnerNodeID != id || p.IsOrphaned() {
+			t.Fatalf("a frozen row moved: %+v", p)
+		}
 	}
 }
 
@@ -264,8 +392,12 @@ func TestOwnerWatchersLeaveAFrozenRow(t *testing.T) {
 	if got := c.OwnedRecoveryPlacementsAt("wkr-1", gen, 10, ""); !got.Authoritative || ids(got) != "sb-wkr-young" {
 		t.Fatalf("owned recovery on the worker's id = %+v", got)
 	}
+	fenced := clusterOwnedRecoveryFenced.Value()
 	if got := c.OwnedRecoveryPlacementsAt("wkr-1", genID('9'), 10, ""); got.Authoritative || len(got.Placements) != 0 {
 		t.Fatalf("owned recovery on another id = %+v", got)
+	}
+	if clusterOwnedRecoveryFenced.Value() != fenced+1 {
+		t.Fatal("the fenced answer was not counted")
 	}
 }
 
@@ -301,10 +433,9 @@ func TestEvacuateNodeLeavesFrozenRows(t *testing.T) {
 	if len(res.Moved) != 0 || res.Frozen != 2 || res.Remaining != 0 || res.RemainingMovable != 0 || res.Done {
 		t.Fatalf("pass = %+v", res)
 	}
-	for _, id := range []string{"sb-frozen", "sb-frozen-stay"} {
-		if !strings.Contains(res.Failed[id], "before the cell's restore") {
-			t.Fatalf("%s not listed as frozen: %q", id, res.Failed[id])
-		}
+	// Counted, not listed one by one: the drain shows the count.
+	if len(res.Failed) != 0 {
+		t.Fatalf("frozen rows listed as failed: %v", res.Failed)
 	}
 	if len(moves.released) != 0 || len(moves.noticed) != 0 || len(moves.stopped) != 0 {
 		t.Fatalf("a frozen row was touched: released %v noticed %v stopped %v", moves.released, moves.noticed, moves.stopped)

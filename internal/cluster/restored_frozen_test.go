@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"context"
 	"errors"
 	"go/ast"
 	"go/parser"
@@ -216,6 +217,112 @@ func TestMarkRestoredFrozenCheck(t *testing.T) {
 	if err != nil || !decoded.CheckRestoredFrozen {
 		t.Fatalf("the payload lost the mark: %v %+v", err, decoded)
 	}
+
+	// The leader decides the field alone: a sender's flag on any other op
+	// is cleared, and so is one below the gate, where the older servers
+	// would not read it and the newer ones would.
+	if got, changed := c.markRestoredFrozenCheck(command{Op: opPlace, CheckRestoredFrozen: true}); !changed || got.CheckRestoredFrozen {
+		t.Fatalf("a place kept the sender's flag: %+v", got)
+	}
+	c.fsm.activeFV.Store(restoredFrozenFSMOpsVersion - 1)
+	for _, op := range []opCode{opReassign, opOrphanOwner} {
+		if got, changed := c.markRestoredFrozenCheck(command{Op: op, CheckRestoredFrozen: true}); !changed || got.CheckRestoredFrozen {
+			t.Fatalf("op %d kept the sender's flag below the gate: %+v", op, got)
+		}
+	}
+	sent := command{Op: opReassign, SandboxID: "sb-1", ExpectedIncarnationID: "inc-sb-1", CheckRestoredFrozen: true}
+	payload, err = encodeCommand(sent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, cmd, err = c.stampProposal(payload, sent, "wkr-x", false)
+	if err != nil || cmd.CheckRestoredFrozen {
+		t.Fatalf("a worker's flag below the gate passed stampProposal: %v %+v", err, cmd)
+	}
+	if decoded, err = decodeCommand(out); err != nil || decoded.CheckRestoredFrozen {
+		t.Fatalf("the payload kept the worker's flag: %v %+v", err, decoded)
+	}
+}
+
+// TestOwnsFailoverWork: the dead-owner loop and the brake act on a dead
+// node while it owns a row the eviction would change. A frozen
+// recreate-policy row the orphan keeps is not one; every other row is.
+func TestOwnsFailoverWork(t *testing.T) {
+	a, b := genID('a'), genID('b')
+	f := newPlacementFSM()
+	var idx uint64
+	apply := func(cmd command) {
+		t.Helper()
+		idx++
+		if got := applyDenyLogAt(t, f, idx, cmd); got != nil {
+			if err, ok := got.(error); ok {
+				t.Fatalf("apply %d: %v", cmd.Op, err)
+			}
+		}
+	}
+	place := func(id, owner string, recreate bool) {
+		cmd := command{Op: opPlace, SandboxID: id, OwnerNodeID: owner, IncarnationID: "inc-" + id}
+		if recreate {
+			cmd.Spec = recreateSpec()
+		}
+		apply(cmd)
+	}
+	apply(genChangeCmd(genBoot(a)))
+	place("sb-ha", "n-frozen", true)
+	place("sb-plain", "n-plain", false)
+	place("sb-mixed-old", "n-mixed", true)
+	place("sb-del", "n-del", true)
+	apply(command{Op: opBeginDelete, SandboxID: "sb-del", ExpectedIncarnationID: "inc-sb-del", ExpectedOwnerNodeID: "n-del", ExpectedOwnerNodeIDSet: true})
+	if !f.ownsFailoverWork("n-frozen", true) {
+		t.Fatal("a cell never restored: every owned row is work")
+	}
+	apply(genChangeCmd(genRestore(b, a, idx)))
+	place("sb-mixed-new", "n-mixed", true)
+
+	for _, tc := range []struct {
+		node string
+		keep bool
+		want bool
+	}{
+		{"n-frozen", true, false}, // only a kept frozen row
+		{"n-frozen", false, true}, // below the gate the orphan takes it
+		{"n-plain", true, true},   // a frozen row without the policy is orphaned
+		{"n-mixed", true, true},   // a row from after the restore moves
+		{"n-del", true, true},     // a deleting row waits on its fence, as before
+		{"n-none", true, false},   // owns nothing
+	} {
+		if got := f.ownsFailoverWork(tc.node, tc.keep); got != tc.want {
+			t.Errorf("ownsFailoverWork(%s, keep %v) = %v, want %v", tc.node, tc.keep, got, tc.want)
+		}
+	}
+	if p, _ := f.get("sb-del"); !p.IsDeleting() || !f.restoredFrozen(p) {
+		t.Fatalf("sb-del must be a frozen deleting row for its case: %+v", p)
+	}
+}
+
+// TestRestoredFrozenWhileTheMarkerIsPending: a restored server leads with
+// a marker until its restore's id commits, and its FSM has no cut until
+// then. The proposer side calls every row frozen in that window; Apply
+// still reads only the FSM.
+func TestRestoredFrozenWhileTheMarkerIsPending(t *testing.T) {
+	c := &Cluster{fsm: newPlacementFSM(), nodeID: "srv-1"}
+	p := Placement{SandboxID: "sb-1", OwnerNodeID: "wkr-1", Version: 3}
+	if frozen, _ := c.restoredFrozenRow(p); frozen {
+		t.Fatal("a row frozen with no restore")
+	}
+	c.cellGen.marker.Store(&cellGenerationMarker{})
+	defer c.cellGen.marker.Store(nil)
+	if frozen, reason := c.restoredFrozenRow(p); !frozen || reason != frozenReasonFrozen {
+		t.Fatalf("restoredFrozenRow with a pending marker = %v %q", frozen, reason)
+	}
+	if !c.restoredFrozenNow(p) || c.fsm.restoredFrozen(p) {
+		t.Fatal("the marker must reach the proposer side only")
+	}
+	// A user move asks the same question.
+	applyDenyLogAt(t, c.fsm, 1, command{Op: opPlace, SandboxID: "sb-1", OwnerNodeID: "wkr-1", IncarnationID: "inc-sb-1"})
+	if err := c.ReassignPlacement(context.Background(), "sb-1", PlacementTarget{NodeID: "wkr-2"}); !errors.Is(err, ErrRestoredRowFrozen) {
+		t.Fatalf("a user move with a pending marker = %v, want ErrRestoredRowFrozen", err)
+	}
 }
 
 // TestFrozenSkipLogSpacesLines: one line per path per minute, with the
@@ -258,7 +365,6 @@ var frozenMoveCallers = map[string]string{
 	"Cluster.moveSnapshotOne":           "EvacuateNode leaves frozen rows out of the picks; a raced refusal resumes the source",
 	"Cluster.ReassignPlacement":         "refuses a frozen row (409)",
 	"Agent.ReassignPlacement":           "a worker reads no FSM: the leader's stampProposal marks it and Apply refuses",
-	"Cluster.orphanKeepsFrozen":         "builds one only to ask the gate (markRestoredFrozenCheck); proposes nothing",
 }
 
 // TestEveryFrozenMoveCallerIsListed is the every-caller check: a new

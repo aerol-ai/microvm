@@ -632,10 +632,11 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 			continue
 		}
 		// Not moved, not noticed and not stopped: the move would release
-		// the source's copy first, and the cell cannot prove the row.
+		// the source's copy first, and the cell cannot prove the row. Not
+		// listed one by one either: the pass counts them (Frozen), and the
+		// drain says so in one line.
 		if frozen, reason := c.restoredFrozenRow(p); frozen {
 			c.skipFrozen("decommission", p, reason)
-			notMoved(id, frozenNotMovedReason)
 			continue
 		}
 		kind, why := c.evacuationOf(p, source, restorers)
@@ -805,7 +806,7 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 			continue
 		}
 		owned[id] = true
-		if c.fsm.restoredFrozen(p) {
+		if c.restoredFrozenNow(p) {
 			res.Frozen++
 			continue
 		}

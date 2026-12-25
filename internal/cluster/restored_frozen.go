@@ -39,9 +39,6 @@ const (
 // its owner confirms it; then it moves as any other row.
 var ErrRestoredRowFrozen = errors.New("cluster: the sandbox's placement is from before the cell's restore and is frozen until its owner or an admin confirms it")
 
-// frozenNotMovedReason is a decommission pass's word for a frozen row.
-const frozenNotMovedReason = "from before the cell's restore and not yet confirmed; it is not moved until its owner or an admin confirms it (aerolvm unplaced keep|delete --node)"
-
 // Reasons a leader pass lists a frozen row under (section 11.6).
 const (
 	frozenReasonOwnerGone = "owner_gone"
@@ -54,6 +51,12 @@ const (
 // their rows, and one that keeps rising long after is rows nobody
 // confirmed. The per-row list is the report's (section 11.4).
 var clusterRestoredFrozenSkips = expvar.NewMap("aerolvm_cluster_restored_frozen_skips_total")
+
+// clusterOwnedRecoveryFenced counts the owned-recovery reads this server
+// answered not authoritative because the worker is on another cell id. A
+// worker answered so starts nothing that tick, so one that keeps rising is
+// a worker or a server stuck behind a restore.
+var clusterOwnedRecoveryFenced = expvar.NewInt("aerolvm_cluster_owned_recovery_fenced_total")
 
 // frozenSkipLogEvery spaces out the log of frozen rows a pass leaves: a
 // dead node's rows are met on every dead-owner tick until someone
@@ -113,10 +116,24 @@ func (f *placementFSM) restoredFrozen(p Placement) bool {
 // is owner_gone when the row's owner is dead, deleted or no member, else
 // frozen.
 func (c *Cluster) restoredFrozenRow(p Placement) (frozen bool, reason string) {
-	if c == nil || c.fsm == nil || !c.fsm.restoredFrozen(p) {
+	if !c.restoredFrozenNow(p) {
 		return false, ""
 	}
 	return true, c.frozenReason(p)
+}
+
+// restoredFrozenNow is the proposer side's answer: the FSM's, and every row
+// while this server holds a restore marker. A restored server leads with a
+// marker until its restore's id commits, a barrier or more after it starts
+// (cell_generation.go). Until then the FSM has no cut, so it calls no row
+// frozen, yet every row it holds is from the backup: its own owner watcher
+// would start them, and its failover would move them. Apply is unchanged:
+// it reads only the FSM, so every server decides alike.
+func (c *Cluster) restoredFrozenNow(p Placement) bool {
+	if c == nil || c.fsm == nil {
+		return false
+	}
+	return c.cellGenerationMarkerPending() || c.fsm.restoredFrozen(p)
 }
 
 func (c *Cluster) frozenReason(p Placement) string {
@@ -147,24 +164,44 @@ func (c *Cluster) skipFrozen(path string, p Placement, reason string) {
 	}
 }
 
+// noteOwnedRecoveryFenced counts an owned-recovery read answered not
+// authoritative for the cell id, and logs it, spaced out like the skips.
+func (c *Cluster) noteOwnedRecoveryFenced(worker, theirs, ours string) {
+	clusterOwnedRecoveryFenced.Add(1)
+	n, log := c.frozenSkips.note("owned_recovery_fence", time.Now())
+	if log && c.logger != nil {
+		c.logger.Warn("cluster: owned recovery answered not authoritative: the worker and this server are on different cell ids, so the worker starts nothing until they agree",
+			"fenced", n, "worker", worker, "worker_cell_id", theirs, "cell_id", ours)
+	}
+}
+
 // markRestoredFrozenCheck sets CheckRestoredFrozen on the leader's copy of
-// an opReassign or opOrphanOwner once every Raft server applies it. It
-// runs in stampProposal, so a local proposal, a follower's forward and a
-// worker's proposal all carry it.
+// an opReassign or opOrphanOwner once every Raft server applies it, and
+// clears it on every other command. The leader decides the field alone,
+// as it does ReservedBy and the owner addresses: a sender's flag below the
+// gate would be read by the newer servers and not by the older ones, and
+// the replicas would then disagree on the row. It runs in stampProposal,
+// so a local proposal, a follower's forward and a worker's proposal all
+// carry the leader's value. changed reports whether cmd differs from the
+// sender's.
 func (c *Cluster) markRestoredFrozenCheck(cmd command) (command, bool) {
-	if cmd.CheckRestoredFrozen || (cmd.Op != opReassign && cmd.Op != opOrphanOwner) {
+	want := (cmd.Op == opReassign || cmd.Op == opOrphanOwner) && c.restoredFrozenGateOn()
+	if cmd.CheckRestoredFrozen == want {
 		return cmd, false
 	}
+	cmd.CheckRestoredFrozen = want
+	return cmd, true
+}
+
+// restoredFrozenGateOn reports whether every Raft server applies the
+// freeze check (restoredFrozenFSMOpsVersion).
+func (c *Cluster) restoredFrozenGateOn() bool {
 	// With no active version the gate reads the Raft configuration; a
 	// cluster value built without Raft (tests) has none to read.
 	if c.fsm == nil || (c.fsm.activeFVValue() <= 0 && (c.raft == nil || c.raft.raft == nil)) {
-		return cmd, false
+		return false
 	}
-	if c.raftServersSupport(restoredFrozenFSMOpsVersion, restoredFrozenFeature) != nil {
-		return cmd, false
-	}
-	cmd.CheckRestoredFrozen = true
-	return cmd, true
+	return c.raftServersSupport(restoredFrozenFSMOpsVersion, restoredFrozenFeature) == nil
 }
 
 // orphanKeepsFrozenLocked reports whether opOrphanOwner leaves p with its
@@ -180,6 +217,51 @@ func (f *placementFSM) orphanKeepsFrozenLocked(cmd command, p Placement) bool {
 // carry the freeze check, so its count of the rows it orphans leaves the
 // kept ones out.
 func (c *Cluster) orphanKeepsFrozen() bool {
-	_, marked := c.markRestoredFrozenCheck(command{Op: opOrphanOwner})
-	return marked
+	return c.restoredFrozenGateOn()
+}
+
+// lazyOrphanKeepsFrozen is orphanKeepsFrozen read once, on first use: a
+// pass asks it for each node that is not alive, and most passes meet none.
+// Before the rollout finalizes, a read is a Raft configuration read.
+func (c *Cluster) lazyOrphanKeepsFrozen() func() bool {
+	return sync.OnceValue(c.orphanKeepsFrozen)
+}
+
+// ownsFailoverWork reports whether nodeID owns a row the dead-owner loop
+// still acts on when the node is dead: any row but a frozen
+// recreate-policy one that the orphan write keeps (keepFrozen: the leader
+// marks that write, orphanKeepsFrozen). A deleting row counts, as before
+// the freeze: it waits on its delete fence. A dead node whose rows are
+// all kept frozen is done with. Evicting it again would change nothing,
+// and counting it dead would hold the brake for the whole cell while an
+// admin decides its rows; the freeze is per row (section 11.6). A write
+// that ends a freeze (the owner's confirm, the admin's keep) makes the
+// node one to act on again.
+//
+// A cell never restored has no cut, so the first row answers: the walk
+// is longer only for a dead node's frozen rows, and only those of nodes
+// the caller found not alive.
+func (f *placementFSM) ownsFailoverWork(nodeID string, keepFrozen bool) bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	ids := f.ownerIndex[nodeID]
+	if ids == nil || ids.Len() == 0 {
+		return false
+	}
+	if !keepFrozen {
+		return true
+	}
+	work := false
+	ids.Ascend(func(id string) bool {
+		if _, deleting := f.deletingIndex[id]; !deleting {
+			// The hot row carries the failover policy and the version,
+			// as in orphanableCount.
+			if p := f.placements[id]; placementMovableOnFailover(p) && f.restoredFrozenLocked(p) {
+				return true
+			}
+		}
+		work = true
+		return false
+	})
+	return work
 }

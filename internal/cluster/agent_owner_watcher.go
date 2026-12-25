@@ -233,6 +233,7 @@ func (c *Cluster) OwnedRecoveryPlacementsAt(ownerID, generation string, limit in
 	}
 	if generation = strings.TrimSpace(generation); generation != "" {
 		if cur, ok := c.fsm.cellGenerationCurrent(); !ok || cur.ID != generation {
+			c.noteOwnedRecoveryFenced(ownerID, generation, cur.ID)
 			return OwnedRecoveryResponse{}
 		}
 	}

@@ -48,6 +48,10 @@ type fakeCluster struct {
 	// held is, per node, a sandbox the leader holds back ("not moved") for
 	// this many passes before it moves it: no worker could take it yet.
 	held map[string]map[string]int
+	// frozen is, per node, a sandbox from before the cell's restore the
+	// leader counts as frozen for this many passes; then it is confirmed
+	// and moves.
+	frozen map[string]map[string]int
 	// script is, per node, what each evacuate pass says of the node's one
 	// sandbox, in order: why it failed or is not moved, or "" once it moves.
 	script      map[string][]string
@@ -241,6 +245,23 @@ func (f *fakeCluster) serveNode(w http.ResponseWriter, r *http.Request, rest str
 			} else {
 				res["failed"] = map[string]string{sb: steps[0]}
 			}
+			writeFakeJSON(w, http.StatusOK, res)
+			return
+		}
+		if fz := f.frozen[id]; len(fz) > 0 {
+			var moved []string
+			n := 0
+			for sb, left := range fz {
+				if left > 0 {
+					fz[sb] = left - 1
+					n++
+					continue
+				}
+				delete(fz, sb)
+				f.owned[id] = without(f.owned[id], sb)
+				moved = append(moved, sb)
+			}
+			res["moved"], res["frozen"], res["remaining_movable"] = moved, n, 0
 			writeFakeJSON(w, http.StatusOK, res)
 			return
 		}
@@ -1042,6 +1063,28 @@ func TestDrainEvacuateRechecksAHeldBackSandbox(t *testing.T) {
 	}
 	if f.evacuations != 4 {
 		t.Fatalf("evacuate passes = %d, want 4 (3 held back, then the move)", f.evacuations)
+	}
+}
+
+// Sandboxes from before the cell's restore are counted by the leader, not
+// listed: drain says so in one line, once while the count stays, and keeps
+// asking, so a sandbox moves on the pass after its owner confirms it.
+func TestDrainEvacuateSaysFrozenSandboxesOnce(t *testing.T) {
+	h, f := standardFleet(t)
+	f.owned["wkr-1"] = []string{"sb-f"}
+	f.frozen = map[string]map[string]int{"wkr-1": {"sb-f": 3}}
+	if code := h.run("drain", "wkr-1", "--evacuate", "--timeout", "10s"); code != exitOK {
+		t.Fatalf("drain = %d %q", code, h.stderr.String())
+	}
+	out := h.stderr.String()
+	if n := strings.Count(out, "1 sandbox(es) stay on wkr-1: from before the cell's restore"); n != 1 {
+		t.Fatalf("the frozen line shown %d times, want once: %q", n, out)
+	}
+	if strings.Contains(out, "retrying") || strings.Contains(out, "sandbox sb-f stays") || !strings.Contains(out, "moved sandbox sb-f off wkr-1") {
+		t.Fatalf("output %q", out)
+	}
+	if f.evacuations != 4 {
+		t.Fatalf("evacuate passes = %d, want 4 (3 frozen, then the move)", f.evacuations)
 	}
 }
 

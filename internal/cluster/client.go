@@ -1452,7 +1452,7 @@ func (c *Cluster) ReassignPlacement(ctx context.Context, sandboxID string, targe
 	}
 	// A user move of a row from before the restore waits for its owner's
 	// confirm or the admin (409, restored_frozen.go).
-	if c.fsm.restoredFrozen(placement) {
+	if c.restoredFrozenNow(placement) {
 		return fmt.Errorf("%w: %s", ErrRestoredRowFrozen, sandboxID)
 	}
 	incarnationID := strings.TrimSpace(placement.IncarnationID)
