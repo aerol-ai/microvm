@@ -277,6 +277,23 @@ func TestRevertIdentityKeepsAnotherApproval(t *testing.T) {
 	}
 }
 
+// A state with no approval key checks no floor's approval.
+func TestFloorApprovalWithNoKeys(t *testing.T) {
+	ring, f, clock := dataRing(t), emptySecret(), newClock()
+	g := signerOn(t, f, ring, clock)
+	mustSync(t, g, 0, true)
+	made, err := g.ApproveIdentity(context.Background(), IdentityApproval{Approval: fileApproval(identity.SignInFromConsole, 0, "", 1, "one")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := floorApproval(State{}, made.Floor, approvalCell); ok {
+		t.Fatal("a floor checked under no approval key")
+	}
+	if a, ok := floorApproval(stored(t, f, ring), made.Floor, approvalCell); !ok || a.Version != 1 {
+		t.Fatalf("the floor under the Secret's own keys: %+v, %v", a, ok)
+	}
+}
+
 // The ids and the floor's approval as the gateway read them last.
 func TestSignerApprovalKeyIDsAndFloor(t *testing.T) {
 	ring, f, clock := dataRing(t), emptySecret(), newClock()
