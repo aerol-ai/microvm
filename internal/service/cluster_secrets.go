@@ -2221,6 +2221,13 @@ func (s *Service) reconcileSecretPutOutboxRecord(parent context.Context, rec *st
 		}
 		placement, ok := placements[sandboxID]
 		if !ok || placement.IsDeleting() || strings.TrimSpace(placement.IncarnationID) != strings.TrimSpace(rec.IncarnationID) {
+			// A sandbox the cell has not decided yet has no authoritative
+			// placement to judge by: keep its put for after registration,
+			// as when the placements could not be read at all.
+			if s.skipCellHeld(sandboxID, cellPathSecretPutOutbox) {
+				_ = s.store.TouchSecretPutOutbox(context.Background(), sandboxID, rec.IncarnationID, rec.SealGeneration)
+				return
+			}
 			// The put belongs to a lifecycle that is no longer authoritative.
 			// Atomically turn replication work into exact-incarnation deletion
 			// work so remote ciphertext cannot be stranded after ID reuse.

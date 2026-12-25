@@ -121,6 +121,7 @@ var supportSettings = map[string]settingRule{
 	"SB_UPGRADE_DRIVER":          oneOf("operator"),
 	"SB_REMOTE_UPGRADE":          isBool,
 	"SB_INGRESS_PROXY_ROUTING":   isBool,
+	"SB_EXPOSE_TCP":              isBool,
 	"SB_SANDBOX_INTERCONNECT":    isBool,
 	"SB_OPERATOR_VOLUME_SCOPE":   isSet, // op- and 16 hex of SHA-256(SB_PAT_TOKEN): a fingerprint of the admin token
 	"SB_KUBEPOD_DEFAULT_RUNTIME": isSet, // a key of SB_KUBEPOD_RUNTIME_CLASSES: a name the operator chose
@@ -430,8 +431,11 @@ var supportEventReasons = supportWords(
 	"AuditExportBehind", "Bootstrapped", "Decommission", "EvacuateRefused", "FailoverIncomplete",
 	"DataRingKeyRetired", "DataRingOverride", "DataRingRecordRebuilt", "DataRingRefused",
 	"DataRingReplaced", "DataRingRewrapFailed", "DataRingRewrapStarted", "DataRingRewrapped",
-	"DataRingRotated", "SecretNotOurs",
-	"ImagesNotPinned", "ImagesPinned", "ImagesUnchecked", "NodeAdded", "PodEnded",
+	"DataRingRotated", "SecretNotOurs", "GatewayLeaving",
+	"ImagesNotPinned", "ImagesPinned", "ImagesUnchecked", "NodeAdded", "OperatorVersionNotReported", "PodEnded",
+	// The chart's CRD upgrade hook (aerolvm-operator --apply-crds): it kept a
+	// CRD from a newer release.
+	"CRDKept",
 	"PrePull", "PrePullFailing", "PrePullRefused", "PrePullSkipped", "Rollback", "Upgrade",
 	"UpgradeIsRemote", "UpgradeNotStarted", "UpgradePrepare", "UpgradePrepared", "UpgradePrepareSkipped",
 	"Upgrading", "VersionBehind", "VersionWaits",

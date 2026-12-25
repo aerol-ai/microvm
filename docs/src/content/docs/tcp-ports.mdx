@@ -21,6 +21,10 @@ Not sure which one to pick? See [TCP or TLS?](/tcp-vs-tls-ports/).
 These addresses only work on a server install. TCP ports work with or without a domain. TLS ports need a server with a domain. A local install returns an address, but nothing answers there.
 </Aside>
 
+<Aside type="note" title="On Kubernetes, use TLS ports">
+The Helm chart turns TCP ports off by default. Its Service lets in port 443 (and 2220 for SSH) only, so a `tcp://` address would reach nothing. `exposePort` with `"tcp"` fails with a 501 error, code `tcp_expose_unavailable`, and changes nothing. TLS ports go through port 443, so they work on Kubernetes. Web ports work too. For clients inside the cluster, see [Kubernetes networking](/kubernetes/networking/) to turn TCP ports on.
+</Aside>
+
 ## Connect to a database with a TCP port
 
 ```mermaid
@@ -159,6 +163,12 @@ What to know about TLS ports:
 Each TCP exposure takes one port from a pool on the server: `22000` to `23000` by default, about 1,000 ports. That is also the most TCP exposures one server can have at a time. When it runs out, `exposePort` fails with `L4 port pool exhausted`. The server picks a random free port first, then checks the pool in order. It saves each pick in the database in one step, so two calls never get the same port.
 
 Change the pool with `SB_L4_PORT_RANGE_START` and `SB_L4_PORT_RANGE_END` on `sandboxd`. The start must be at least `1024` and lower than the end, and the end at most `65535`.
+
+If clients cannot reach the pool at all (for example, your load balancer passes only port 443), turn TCP ports off with `SB_EXPOSE_TCP=false` on every `sandboxd`. The Helm chart does this for you. Then:
+
+- `exposePort` with `"tcp"` fails with a 501 error, code `tcp_expose_unavailable`. It takes no host port and changes nothing, so a retry gets the same answer.
+- A TCP port saved before you turned them off stays on the sandbox's list of ports, but its `public_url` is empty, because nothing would answer there. `unexposePort` still removes it. If the sandbox moves to another server, the port is not set up there and leaves the list.
+- Web and TLS ports work as before.
 
 Keep the pool below the Linux ephemeral port range, the range the kernel uses for outgoing connections (usually `32768` to `60999`; check with `cat /proc/sys/net/ipv4/ip_local_port_range`). If they overlap, the kernel can take a pool port, and on busy hosts an exposure fails with `EADDRINUSE`. The host firewall must allow incoming traffic on the whole pool. The installer prints a reminder but does not open it.
 

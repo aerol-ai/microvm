@@ -25,6 +25,7 @@ import (
 //	GET    /v1/whoami                               who it is
 //	GET    /v1/cluster/members                      the members, every pass
 //	GET    /v1/cluster/upgrade                      the rollout (the desired version)
+//	POST   /v1/cluster/upgrade/operator             its own release (internal/cluster operator_skew.go)
 //	POST   /v1/cluster/join-tokens                  worker and gateway tokens only
 //	GET    /v1/cluster/nodes/{id}                   any node but a server (enrollOwnNode), no sandbox IDs
 //	GET    /v1/cluster/nodes/{id}/audit-export      "
@@ -42,7 +43,11 @@ import (
 // What a leaked one can do: take the customer's own gateways and workers
 // out of service (cordon, evacuate, mark as gone, delete). Evacuate moves
 // or stops a node's sandboxes; gone and delete let failover move or stop
-// them. That reach is one customer's data plane only, because each
+// them. It can also report a false operator release: a newer one lets a
+// data-plane rollout past the operator skew line, an older one holds
+// data-plane rollouts until the real operator reports again (it does when
+// the rollout read shows another version). Servers-only rollouts never
+// wait on it. That reach is one customer's data plane only, because each
 // customer has a control cell of their own (plans/managed-sandbox-plane.md
 // D2); the grants check no owner.
 //

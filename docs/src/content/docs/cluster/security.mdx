@@ -160,9 +160,52 @@ Certificates from `cluster-sign-node.sh` (Terraform's `one_line_join = false`) n
 To stop that:
 
 1. Run `sudo sandboxd adopt` on the first server, then on each other server, as in [Let an older cluster use join commands](/cluster/upgrade/#let-an-older-cluster-use-join-commands). From then on, each node renews its certificate when two thirds of its life is gone (60 days for a 90-day certificate), and the new one names its role.
-2. Once the warnings stop, set `SB_CLUSTER_RAFT_REQUIRE_ROLE=true` on every server. Each server then refuses a certificate with no role on port `7000`. A server whose own certificate does not name the server role refuses to start, so set it only after step 1.
+2. Wait until every server has logged `cluster: node cert renewed` since step 1. The warnings stopping is not the signal: they stop as soon as the cluster has a record of each node, long before the certificates renew. Then set `SB_CLUSTER_RAFT_REQUIRE_ROLE=true` on one server at a time: set it, restart that server, and check that it is back in the cluster before you go on to the next. Each server then refuses a certificate with no role on port `7000`. **Turned on too early, it stops a server from starting:** a server whose own certificate does not name the server role refuses to start, and its log says why.
 
 `aerolvm_cluster_raft_peer_refusals_total` counts the refused connections. Its `key` label gives the reason, and the `SandboxdClusterRaftPeerRefused` alert fires when the count keeps rising.
+
+## Pin which CA signs which role
+
+This is for a cluster in [external-CA mode](/kubernetes/security/#keep-the-ca-key-outside-the-cluster) (`SB_CLUSTER_EXTERNAL_CA=true`) whose orchestrator someone else runs. Your root CA signs two CAs below it:
+
+- a **data-plane CA**, which you keep. It signs your gateways and workers.
+- an **orchestrator CA**, which you give to whoever runs the orchestrator. It signs the orchestrator's servers.
+
+Every node trusts your root, so the cluster ID stays the root's hash. On its own, though, the root lets either CA sign any role. A **pins file** says which CA may sign which role:
+
+```json title="/etc/sandboxd/ca-pins.json"
+{
+  "orchestrator": ["sha256:<hash of the orchestrator CA>"],
+  "data_plane": ["sha256:<hash of the data-plane CA>"]
+}
+```
+
+Point every node at it with `SB_CLUSTER_CA_PINS_FILE=/etc/sandboxd/ca-pins.json`. Then:
+
+- A **server** certificate must come from a CA on the `orchestrator` list. A **worker** or **gateway** (`ingress`) certificate must come from a CA on the `data_plane` list. A CA further down counts too.
+- Every node checks this on every connection to another node, in both directions: node to node calls, Raft, the link and its gateways, and joins.
+- A gateway or a worker that calls a worker or a gateway also checks that the certificate names that role. So a server certificate the orchestrator CA signed, with a worker's name in it, is refused too.
+- A server never counts a node as a server, or as any other role, unless the node's certificate names that role.
+- So the orchestrator CA cannot sign a worker or a gateway: no node takes one, no join admits one, and no gateway sends it a sandbox.
+- A join refused this way gets `403` with the reason `role_pin`. A node that joins by its certificate checks the other side too: the join port must show a server certificate, from a CA on the `orchestrator` list when the node has a pins file.
+
+A hash is `sha256:` and the SHA-256 of the CA's public key, the same form as the cluster ID. To get one:
+
+```bash
+openssl x509 -in orchestrator-ca.crt -pubkey -noout | openssl pkey -pubin -outform der | sha256sum
+```
+
+The rules for the file:
+
+- Each list names at least one CA. No CA is on both lists.
+- Never pin the root, or any other self-signed CA in `ca.crt`. Every certificate chains to it, so it would pin nothing. The node refuses such a file.
+- A node does not start with a file that is wrong, or that its own certificate fails.
+
+**Changes take effect without a restart.** Each node checks the file within 5 seconds of a change. It then closes every open connection whose other end the new file refuses. A file that is wrong is refused: the node keeps the pins it had, logs why, and sets `aerolvm_cluster_ca_pins_bad` to 1 until a good file comes. A node also refuses a renewed certificate of its own that the file refuses, and keeps the old one.
+
+**To take the orchestrator back**, add the CA that signs your own servers to the `orchestrator` list. Once your own servers run the cluster, remove the old orchestrator CA from the list, on every node. From then on, your nodes refuse the old servers, and close the connections they still hold to them. The cluster ID does not change. (An old server refuses the new file, because its own certificate fails it. That does not matter: your nodes no longer talk to it.)
+
+The gossip ring (port `7001`) uses its own key, not certificates. In a remote install your side makes the key for your nodes' ring, and no join answer gives it to a gateway or a worker.
 
 ## Change the admin token
 

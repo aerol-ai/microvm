@@ -1048,6 +1048,10 @@ func (a *app) printRollout(ro upgradewire.Rollout) {
 	if ro.AllowDowntime {
 		settings = append(settings, "allow downtime")
 	}
+	if ro.Scope != upgradewire.ScopeAll {
+		// One half of the cluster (a managed cell): say which.
+		settings = append(settings, ro.Scope+" only")
+	}
 	// A rollback keeps the record's target_version and turns only its
 	// direction (fsm_rollout.go, evRollback), so its nodes go to
 	// previous_version.
@@ -1065,6 +1069,11 @@ func (a *app) printRollout(ro upgradewire.Rollout) {
 		{"Active version:", dash(ro.ActiveVersion)},
 		{"Created:", rfcTime(ro.CreatedAt)},
 		{"Updated:", rfcTime(ro.UpdatedAt)},
+	}
+	if ro.OperatorVersion != "" {
+		// The customer's operator's release: a rollout too far past it is
+		// refused with operator_skew.
+		rows = append(rows, [2]string{"Customer operator:", ro.OperatorVersion})
 	}
 	if ro.Error != "" {
 		rows = append(rows, [2]string{"Error:", ro.Error})

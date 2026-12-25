@@ -221,7 +221,9 @@ type Agent struct {
 	denyMirrorStop context.CancelFunc
 	// certRenewStop ends the node cert renewal loop (cert_renew.go).
 	certRenewStop context.CancelFunc
-	denyHits      *denyHitRecorder
+	// caPinsStop ends the role-pins file poll (ca_pins.go), nil without it.
+	caPinsStop context.CancelFunc
+	denyHits   *denyHitRecorder
 	// lastControlPlaneTLSLogUnix is when this agent last logged a
 	// control-plane call that failed in TLS (peer_tls_error.go).
 	lastControlPlaneTLSLogUnix atomic.Int64
@@ -268,6 +270,9 @@ type Agent struct {
 	// the peer's certificate (ServerClientForPeer): for the calls only a
 	// server may answer, never one a member merely claims in gossip.
 	serverClients peerClientCache
+	// dataPlane binds a dial to a worker or a gateway to that role in the
+	// peer's certificate (peer_dial.go); nil without role pins.
+	dataPlane *dataPlanePeers
 	// serverProven is set once a server has proven its role to this node:
 	// from then on, servers whose certificates name no role never stand
 	// for the whole server tier (FetchSigningKeys).
@@ -345,6 +350,10 @@ func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitte
 	if clusterTLS != nil && clusterTLS.NodeID() != nodeID {
 		return nil, fmt.Errorf("cluster.NewAgent: node certificate identity %q does not match node id %q", clusterTLS.NodeID(), nodeID)
 	}
+	// Role pins before any listener or dial (ca_pins.go).
+	if err := clusterTLS.usePins(cfg.ClusterCAPinsFile, logger); err != nil {
+		return nil, fmt.Errorf("cluster.NewAgent: %w", err)
+	}
 
 	commitTimeout := cfg.ClusterRaftCommitTimeout
 	if commitTimeout <= 0 {
@@ -366,11 +375,16 @@ func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitte
 		// Same idle-pool sizing as Cluster.internalClient — workers are the
 		// nodes that forward to the leader, so under-pooling here is what
 		// produced the leader_forward p90 tail.
+		tr := newInternalTransport(clusterTLS.clientConfig())
+		clusterTLS.trackTransport(tr)
 		a.internalClient = &http.Client{
 			Timeout:   commitTimeout + 2*time.Second,
-			Transport: newInternalTransport(clusterTLS.clientConfig()),
+			Transport: tr,
 		}
 		a.mtlsProxies = newProxyCache(logger)
+		if clusterTLS.pinned() {
+			a.dataPlane = newDataPlanePeers(logger)
+		}
 		is, err := startInternalServer(cfg.ClusterInternalListenAddr, clusterTLS, a.ApplyEncoded, logger)
 		if err != nil {
 			return nil, fmt.Errorf("cluster.NewAgent: internal server: %w", err)
@@ -447,6 +461,7 @@ func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitte
 	if clusterTLS != nil && !cfg.ClusterExternalCA {
 		a.certRenewStop = startCertRenewer(&certRenewer{tls: clusterTLS, nodeID: nodeID, logger: logger, renew: a.renewViaServers})
 	}
+	a.caPinsStop = clusterTLS.startPinsWatch()
 	a.startUpgradeNode()
 	return a, nil
 }
@@ -509,7 +524,29 @@ func (a *Agent) PeerDialMember(m Member) (*http.Client, string, error) {
 		}
 		m = own
 	}
+	if p := a.boundPeers(m.NodeID); p != nil {
+		client := p.client(a.internalClient, m.NodeID)
+		if client == nil {
+			return nil, "", ErrPeerInternalURLRequired
+		}
+		return PeerDialCached(m, a.internalClient, client)
+	}
 	return PeerDialCached(m, a.internalClient, a.ClientForPeer(m.NodeID))
+}
+
+// boundPeers is the role-bound set (dataPlanePeers) for a dial to nodeID:
+// by the role this node's own gossip gives it, never one a caller or the
+// cell names. nil without role pins, and for a member the gossip names a
+// server or does not hold, which is dialed as before.
+func (a *Agent) boundPeers(nodeID string) *roleBoundPeers {
+	if a.dataPlane == nil || a.gossip == nil {
+		return nil
+	}
+	m, ok := a.gossip.lookupMember(strings.TrimSpace(nodeID))
+	if !ok {
+		return nil
+	}
+	return a.dataPlane.forRole(m.Role)
 }
 
 func (a *Agent) invalidatePeerClient(nodeID string) {
@@ -518,6 +555,7 @@ func (a *Agent) invalidatePeerClient(nodeID string) {
 	}
 	a.peerClients.invalidate(nodeID)
 	a.serverClients.invalidate(nodeID)
+	a.dataPlane.invalidate(nodeID)
 	a.mtlsProxies.invalidate(nodeID)
 }
 
@@ -1333,6 +1371,10 @@ func (a *Agent) ForwardHTTP(target Endpoint, w http.ResponseWriter, r *http.Requ
 		target = Endpoint{NodeID: m.NodeID, InternalURL: m.InternalURL, APIURL: m.APIURL}
 	}
 	SetPeerNodeIDHeader(r, a.nodeID)
+	if p := a.boundPeers(target.NodeID); p != nil {
+		forwardHTTPWithMetrics(p.proxies, func(id string) *http.Client { return p.client(a.internalClient, id) }, target, w, r)
+		return
+	}
 	forwardHTTPWithMetrics(a.mtlsProxies, a.ClientForPeer, target, w, r)
 }
 
@@ -1631,13 +1673,23 @@ func (a *Agent) fetchPlacementPage(req PlacementPageRequest) PlacementPageRespon
 	return out
 }
 
+// PlacementOf answers a failed read with false, like a missing row. A
+// caller that acts on "no placement" uses LookupPlacement instead.
 func (a *Agent) PlacementOf(sandboxID string) (Placement, bool) {
-	lookup, ok, err := a.lookupPlacement(context.Background(), sandboxID)
+	p, ok, _ := a.LookupPlacement(context.Background(), sandboxID)
+	return p, ok
+}
+
+// LookupPlacement is PlacementOf with a failed read returned as an error:
+// found is false with a nil error only on the control plane's 404. The
+// read is the same one, with the same timeout.
+func (a *Agent) LookupPlacement(ctx context.Context, sandboxID string) (Placement, bool, error) {
+	lookup, ok, err := a.lookupPlacement(ctx, sandboxID)
 	if err != nil || !ok {
-		return Placement{}, false
+		return Placement{}, false, err
 	}
 	a.observePlacementVersion(lookup.Placement.Version)
-	return lookup.Placement, true
+	return lookup.Placement, true, nil
 }
 
 // PlacementsByIDs batch-looks up IDs via a single control-plane POST.
@@ -1773,6 +1825,9 @@ func (a *Agent) Close() error {
 	var firstErr error
 	if a.certRenewStop != nil {
 		a.certRenewStop()
+	}
+	if a.caPinsStop != nil {
+		a.caPinsStop()
 	}
 	if a.denyMirrorStop != nil {
 		a.denyMirrorStop()

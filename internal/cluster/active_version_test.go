@@ -26,7 +26,7 @@ import (
 func TestJoinVersionRuleWithRolloutAndActiveVersion(t *testing.T) {
 	c := gossipCluster(t, Member{NodeID: "srv-a", Alive: true, Role: config.NodeRoleServer, Version: "v1.2.3"})
 	// Before any active version: today's rule.
-	if !c.joinVersionAllowed("v1.2.3", 0) || c.joinVersionAllowed("v9", 13) {
+	if !c.joinVersionAllowed(JoinRoleWorker, "v1.2.3", 0) || c.joinVersionAllowed(JoinRoleWorker, "v9", 13) {
 		t.Fatal("rule before the active version")
 	}
 	if c.joinVersion() != version.Version {
@@ -39,7 +39,7 @@ func TestJoinVersionRuleWithRolloutAndActiveVersion(t *testing.T) {
 		want bool
 	}{{"v9", 13, true}, {"v9", 14, true}, {"v1.2.2", 12, false}, {"v1.2.3", 0, true}, {"v0", 0, false}, {version.Version, 0, true}, {"", 13, false}}
 	for _, tc := range cases {
-		if got := c.joinVersionAllowed(tc.v, tc.fv); got != tc.want {
+		if got := c.joinVersionAllowed(JoinRoleWorker, tc.v, tc.fv); got != tc.want {
 			t.Fatalf("active set: joinVersionAllowed(%s, %d) = %v", tc.v, tc.fv, got)
 		}
 	}
@@ -54,7 +54,7 @@ func TestJoinVersionRuleWithRolloutAndActiveVersion(t *testing.T) {
 		fv   int
 		want bool
 	}{{"v2", 13, true}, {"v1.2.3", 13, true}, {"v3", 14, false}, {version.Version, 13, false}} {
-		if got := c.joinVersionAllowed(tc.v, tc.fv); got != tc.want {
+		if got := c.joinVersionAllowed(JoinRoleWorker, tc.v, tc.fv); got != tc.want {
 			t.Fatalf("rollout: joinVersionAllowed(%s, %d) = %v", tc.v, tc.fv, got)
 		}
 	}
@@ -62,7 +62,7 @@ func TestJoinVersionRuleWithRolloutAndActiveVersion(t *testing.T) {
 		t.Fatalf("join version during a rollout = %s", c.joinVersion())
 	}
 	c.fsm.rollout.State = upgradewire.StateFinalizing
-	if c.joinVersionAllowed("v1.2.3", 13) || !c.joinVersionAllowed("v2", 13) {
+	if c.joinVersionAllowed(JoinRoleWorker, "v1.2.3", 13) || !c.joinVersionAllowed(JoinRoleWorker, "v2", 13) {
 		t.Fatal("finalizing rollout took the previous version")
 	}
 	c.fsm.rollout.State, c.fsm.rollout.Direction = upgradewire.StateRollingBack, upgradewire.DirectionRollback
@@ -467,6 +467,90 @@ func TestReconcileActiveVersionSplitsUnseenFromNoVersion(t *testing.T) {
 	}
 	if fv := c.ActiveFSMOpsVersion(); fv != 0 {
 		t.Fatalf("the first write went ahead at %d while srv-c is unseen", fv)
+	}
+}
+
+// A managed cell after a servers-only rollout: the servers run this build
+// and the data plane, behind the link, an older one (a pin).
+// The no-rollout step must never move the active version past the data
+// plane, or every data-plane node would get no placements. A leader that
+// just started has heard no gateway yet, so it waits for the first report
+// (said once); it reads the data plane's version from the gateway's report
+// itself, before that report reaches the member list; and it moves once
+// the data plane runs the new build.
+func TestReconcileActiveVersionWaitsForTheDataPlaneOverTheLink(t *testing.T) {
+	c, logs := activeVersionCluster(t)
+	oldFV := fsmOpsVersion - 1
+	setActive(t, c, 1, oldFV, 0, "")
+	seedGossipView(t, c, []Member{c.gossip.selfMember()})
+	c.link = &orchestratorLink{witness: newLinkWitness()}
+	defer func() { c.link = nil }() // Close would end a link server this test has none of
+	ctx := context.Background()
+	for range 3 {
+		c.reconcileActiveVersion(ctx)
+	}
+	if got := c.ActiveFSMOpsVersion(); got != oldFV {
+		t.Fatalf("active version %d before any gateway report, want %d", got, oldFV)
+	}
+	if n := strings.Count(logs(), "first gateway report"); n != 1 {
+		t.Fatalf("%d hold lines for the first report, want 1:\n%s", n, logs())
+	}
+	// An older gateway reports its worker on the build before (fv
+	// n-1), straight into the witness: the member list has not caught up.
+	worker := func(fv int) LinkReport {
+		return LinkReport{Members: []LinkMember{{NodeID: "wkr-remote", Role: config.NodeRoleWorker, FSMOpsVersion: fv, Version: fmt.Sprintf("v0.%d.0", fv)}}}
+	}
+	c.link.witness.record("gw-1", worker(oldFV))
+	if _, ok := c.gossip.lookupMember("wkr-remote"); ok {
+		t.Fatal("the member list already holds the worker; this case needs it not to")
+	}
+	c.reconcileActiveVersion(ctx)
+	if got := c.ActiveFSMOpsVersion(); got != oldFV {
+		t.Fatalf("active version %d with a data plane on %d", got, oldFV)
+	}
+	// The data plane's own rollout brought the worker to this build.
+	c.recordLinkReport("gw-1", worker(fsmOpsVersion))
+	c.reconcileActiveVersion(ctx)
+	if got := c.ActiveFSMOpsVersion(); got != fsmOpsVersion {
+		t.Fatalf("active version %d once the data plane runs %d", got, fsmOpsVersion)
+	}
+}
+
+// The review of #2030 (a2aa903): a cell with no link, after a rollout of
+// one half. The no-rollout step weighs live members only, so before the
+// fix one worker's restart (a graceful leave marks it not alive at once)
+// let it move the active version past the data plane's build, and the
+// worker came back with no placements: the version never goes down. With
+// ActiveVersion.Scoped set by that finalize, the step holds the version
+// whether the data plane is live, gone or back, and says so once.
+func TestReconcileActiveVersionHoldsAfterAScopedFinalize(t *testing.T) {
+	c, logs := activeVersionCluster(t)
+	oldFV := fsmOpsVersion - 1
+	c.fsm.mu.Lock()
+	c.fsm.activeVersion = &ActiveVersion{FV: oldFV, RolloutID: "r-servers", SetUnixNano: 1, Scoped: true}
+	c.fsm.publishActiveLocked()
+	c.fsm.mu.Unlock()
+	self := c.gossip.selfMember()
+	ctx := context.Background()
+	for _, step := range []struct {
+		name  string
+		alive bool
+	}{
+		{"the worker on the older build, live", true},
+		{"the worker restarting", false},
+		{"the worker back", true},
+	} {
+		seedGossipView(t, c, []Member{self, avMember("wkr-1", config.NodeRoleWorker, step.alive, oldFV)})
+		c.reconcileActiveVersion(ctx)
+		if got := c.ActiveFSMOpsVersion(); got != oldFV {
+			t.Fatalf("%s: active version %d, want %d", step.name, got, oldFV)
+		}
+		if c.memberObsolete(oldFV) {
+			t.Fatalf("%s: the worker's build is obsolete", step.name)
+		}
+	}
+	if n := strings.Count(logs(), "a rollout moved one half"); n != 1 {
+		t.Fatalf("%d hold lines, want 1:\n%s", n, logs())
 	}
 }
 

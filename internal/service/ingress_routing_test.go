@@ -33,14 +33,33 @@ type wholeCaddy struct {
 	loads  int
 	writes int
 	plugin bool // built with AerolVM's aerolvm_route plugin (caddymod/)
+	// l4Plugin: built with the plugin's layer4 handler too. l4From is the
+	// status read it first answers 200 on (0 or 1: the first), standing in
+	// for a Caddy that comes up after sandboxd.
+	l4Plugin bool
+	l4From   int
+	l4Gets   int
+	// onWrite, when set, sees each config write before it is applied
+	// (under mu: set it under mu too).
+	onWrite func(*http.Request)
 }
 
 func (f *wholeCaddy) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		if f.onWrite != nil && r.Method != http.MethodGet {
+			f.onWrite(r)
+		}
 		if r.URL.Path == "/aerolvm/route-upstream" {
 			if !f.plugin {
+				http.NotFound(w, r)
+			}
+			return
+		}
+		if r.URL.Path == "/aerolvm/l4-route" {
+			f.l4Gets++
+			if !f.l4Plugin || f.l4Gets < f.l4From {
 				http.NotFound(w, r)
 			}
 			return
@@ -184,7 +203,7 @@ func TestIngressProxyRoutingOwnerCycle(t *testing.T) {
 		t.Fatal("the boot reconcile did not fill the owner table")
 	}
 	// The responder answers from it, as Caddy's dynamic upstream asks.
-	addrs, err := directResolver(svc.cfg.RouteDNSAddr).LookupHost(ctx, resp.ID+".sandbox.test.")
+	addrs, err := directResolver(svc.cfg.RouteDNSAddr).LookupHost(ctx, resp.ID+".sandbox.test."+routedns.OwnerZone+".")
 	if err != nil || len(addrs) != 1 || addrs[0] != "10.0.0.2" {
 		t.Fatalf("responder answer = %v, %v", addrs, err)
 	}
@@ -619,6 +638,114 @@ func TestIngressProxyRoutingClusterChurnMakesNoCaddyWrites(t *testing.T) {
 			before = afterDestroy
 		}
 	})
+}
+
+// #1997: a Kubernetes gateway (cluster mode, ingress role) has no system
+// resolver route for rt.internal: its only nameserver is the cluster DNS.
+// With the plugin's layer4 handler it engages anyway, at once, and the SNI
+// route asks the responder itself. Without the handler, the old probe and
+// route stay as they were.
+func TestIngressProxyRoutingGatewayDial(t *testing.T) {
+	cases := []struct {
+		name         string
+		ingress      bool
+		l4Plugin     bool
+		l4From       int  // the status read Caddy first answers 200 on
+		systemRoute  bool // the system resolver routes rt.internal here
+		wantEngaged  bool
+		wantL4       bool
+		wantL4Asked  bool
+		probeTimeout time.Duration
+	}{
+		{name: "a Kubernetes gateway with the release Caddy", ingress: true, l4Plugin: true, wantEngaged: true, wantL4: true, wantL4Asked: true},
+		{name: "a Caddy that comes up after sandboxd", ingress: true, l4Plugin: true, l4From: 3, wantEngaged: true, wantL4: true, wantL4Asked: true},
+		{name: "a machine install with the release Caddy", ingress: true, l4Plugin: true, systemRoute: true, wantEngaged: true, wantL4: true, wantL4Asked: true},
+		{name: "a machine install with a Caddy without the handler", ingress: true, systemRoute: true, wantEngaged: true, wantL4Asked: true},
+		{name: "a gateway with a Caddy without the handler", ingress: true, wantL4Asked: true, probeTimeout: 300 * time.Millisecond},
+		{name: "a worker never asks", l4Plugin: true, wantEngaged: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, fc, _, opts := newRoutingHarness(t)
+			ctx := context.Background()
+			fc.l4Plugin, fc.l4From = tc.l4Plugin, tc.l4From
+			opts.ProbeTimeout = 30 * time.Second
+			if tc.probeTimeout > 0 {
+				opts.ProbeTimeout = tc.probeTimeout
+			}
+			opts.SystemResolver = directResolver("127.0.0.1:1") // the cluster DNS: never the responder
+			if tc.systemRoute {
+				opts.SystemResolver = directResolver(svc.cfg.RouteDNSAddr)
+			}
+			if tc.ingress {
+				svc.cfg.EnableCluster = true
+				svc.cfg.NodeRole = "ingress"
+				svc.cfg.AutoReconcile = false
+				svc.caddy = caddy.New(config.Config{
+					EnableCaddy: true, CaddyAdminURL: svc.cfg.CaddyAdminURL, CaddyServerID: "srv0",
+					Domain: "sandbox.test", L4TLSListen: ":443", L4TLSFallback: "127.0.0.1:8443", HTTPClientTimeout: 5 * time.Second,
+				})
+				var root any
+				_ = json.Unmarshal([]byte(`{"apps":{"http":{"servers":{"srv0":{"routes":[{"handle":[]}]}}},
+				  "layer4":{"servers":{"tls-mux":{"routes":[
+				    {"handle":[{"handler":"proxy","upstreams":[{"dial":["127.0.0.1:8443"]}]}]}]}}}}}`), &root)
+				fc.mu.Lock()
+				fc.emu = caddy.NewConfigEmulator(root)
+				fc.mu.Unlock()
+				svc.AttachCluster(cluster.NewNoop("gw-1", "", ""))
+			}
+
+			start := time.Now()
+			r, err := svc.StartIngressProxyRouting(ctx, opts)
+			took := time.Since(start)
+			fc.mu.Lock()
+			asked := fc.l4Gets
+			fc.mu.Unlock()
+			if (asked > 0) != tc.wantL4Asked {
+				t.Fatalf("Caddy asked for the handler %d times, want asked = %v", asked, tc.wantL4Asked)
+			}
+			if !tc.wantEngaged {
+				if err == nil {
+					r.Stop()
+					t.Fatal("engaged, want a refusal")
+				}
+				if !strings.Contains(err.Error(), "release Caddy") {
+					t.Fatalf("refusal %q does not say the release Caddy fixes it", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("refused: %v", err)
+			}
+			defer r.Stop()
+			// The old wait was the whole probe timeout, 60s by default.
+			if took > 10*time.Second {
+				t.Fatalf("engaging took %v", took)
+			}
+			if tc.l4From > 0 && asked < tc.l4From {
+				t.Fatalf("engaged after %d status reads, before Caddy had the handler", asked)
+			}
+			if r.l4Route != tc.wantL4 {
+				t.Fatalf("l4Route = %v, want %v", r.l4Route, tc.wantL4)
+			}
+			if err := svc.CommitIngressProxyRouting(ctx, r, true); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.ingress {
+				return
+			}
+			cfg := fc.config(t)
+			hasL4 := strings.Contains(cfg, `"handler":"aerolvm_route"`) && strings.Contains(cfg, `{l4.aerolvm_route.upstream}`)
+			hasSystem := strings.Contains(cfg, `{l4.tls.server_name}.rt.internal:443`)
+			if hasL4 != tc.wantL4 || hasSystem == tc.wantL4 || !strings.Contains(cfg, caddy.StaticSNIRouteID) {
+				t.Fatalf("SNI route: handler %v, system dial %v; want handler %v\n%s", hasL4, hasSystem, tc.wantL4, cfg)
+			}
+			// The edge audit (#1967) puts back the same shape.
+			if st := svc.edgeStatic; st == nil || st.spec.L4Route != tc.wantL4 {
+				t.Fatalf("edge audit spec = %+v, want L4Route %v", st, tc.wantL4)
+			}
+		})
+	}
 }
 
 // No change feed (and a first snapshot that never arrives): the index

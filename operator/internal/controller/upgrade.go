@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -48,20 +49,42 @@ func (r *ClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1.AerolClu
 	if err != nil {
 		return err
 	}
-	if ro != nil {
-		c.Status.Rollout = &v1.RolloutStatus{ID: ro.ID, State: ro.State, Target: rolloutVersion(ro)}
+	if controlOnly(c) && ro != nil && ro.ActiveFSMOpsVersion >= upgradewire.ScopeFSMOpsVersion {
+		// The rollout read carries the version too: once the first
+		// rollout of every node is finalized, the condition says so now,
+		// not at the next upgrade.
+		r.scopesSupported(c, ro.ActiveFSMOpsVersion)
 	}
-	want := c.Spec.Version
 	// A remote cell's rollouts are started and rolled back on the cell's
 	// side only; this side follows them whatever spec.version says, or a
 	// customer's operator still on the old version would roll back
 	// Aerol's upgrade (plan Phase 7 item 1, "one rollout driver", ER19).
 	remote := remoteOrchestrator(c) != nil
+	if remote {
+		// Before the servers-only read is dropped below: it carries the
+		// cell's record of this operator's release too.
+		r.reportOperatorVersion(ctx, c, api, ro)
+	}
+	if remote && ro != nil && ro.Scope == upgradewire.ScopeServers {
+		// Aerol's servers-only rollout: no node of this side is in it,
+		// and its target is not this data plane's version. Read as a
+		// rollout, it would become the version a new or replaced node
+		// here takes (newNodeVersion), past the customer's own window.
+		ro = nil
+	}
+	if ro != nil {
+		c.Status.Rollout = &v1.RolloutStatus{ID: ro.ID, State: ro.State, Target: rolloutVersion(ro)}
+	}
+	want := c.Spec.Version
 	if ro != nil && rolloutActive(ro.State) {
 		switch {
 		case rolloutVersion(ro) == want, remote:
 			return r.carryOut(ctx, ro, nodes)
-		case ro.Direction == upgradewire.DirectionUpgrade && ro.PreviousVersion == want:
+		case ro.Direction == upgradewire.DirectionUpgrade && ro.PreviousVersion == want && ro.Scope != upgradewire.ScopeDataPlane:
+			// This operator starts only servers-only or whole rollouts. A
+			// data-plane rollout is the fleet manager's, in the customer's
+			// window; its previous version is the data plane's, not one
+			// spec.version went back to.
 			r.event(c, corev1.EventTypeNormal, "Rollback", fmt.Sprintf("spec.version is back to %s: rolling back", want))
 			return api.Rollback(ctx)
 		default:
@@ -102,7 +125,28 @@ func (r *ClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1.AerolClu
 			return nil
 		}
 	}
-	if _, err = api.ApplyImages(ctx, want, upgradewire.ApplyRequest{Batch: "1", NodeTimeout: "15m"}); err != nil {
+	req := upgradewire.ApplyRequest{Batch: "1", NodeTimeout: "15m"}
+	if controlOnly(c) {
+		// Aerol's side of a managed cell moves its servers only. The
+		// customer's data plane moves in its own window, when Aerol's
+		// fleet manager starts the data-plane rollout (plan Phase 7 item
+		// 1, R1).
+		req.Scope = upgradewire.ScopeServers
+		// The leader holds no release.json for an images rollout, so this
+		// is the only floor it checks the data plane against, and it
+		// refuses a servers-only rollout without one. The field is named
+		// here: the leader's refusal reaches an event as one line, with
+		// no hint. Nothing has moved yet.
+		req.UpgradeFromMin = c.Spec.Orchestrator.ControlOnly.UpgradeFromMin
+		if req.UpgradeFromMin == "" {
+			r.event(c, corev1.EventTypeWarning, "UpgradeNotStarted", fmt.Sprintf("the upgrade from %s to %s waits for spec.orchestrator.controlOnly.upgradeFromMin: %s's upgrade_from_min from its release.json, the oldest release its servers run beside. The leader refuses an upgrade of the servers only without it", running, want, want))
+			return nil
+		}
+		if ok, err := r.serversOnlyReady(ctx, c, api, running, want); !ok {
+			return err
+		}
+	}
+	if _, err := api.ApplyImages(ctx, want, req); err != nil {
 		// Say so where kubectl describe shows it. A leader that refuses (a
 		// v0.7.2 one refused every images rollout) otherwise left only an
 		// info line in this log, beside an "upgrading" event at each retry.
@@ -111,6 +155,44 @@ func (r *ClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1.AerolClu
 	}
 	r.event(c, corev1.EventTypeNormal, "Upgrade", fmt.Sprintf("upgrading from %s to %s", running, want))
 	return nil
+}
+
+// CondServersOnlyUpgrade says whether a control-only cell's orchestrator
+// takes a servers-only rollout: True from upgradewire.ScopeFSMOpsVersion,
+// False below it or while the version cannot be read. While it is False
+// this operator starts no upgrade.
+const CondServersOnlyUpgrade = "ServersOnlyUpgrade"
+
+// serversOnlyReady checks, before a servers-only apply, that the cell's
+// active cluster version has scopes, and sets CondServersOnlyUpgrade. It
+// never falls back to a rollout of every node: that would move the
+// customer's data plane outside its window. A leader with scopes refuses
+// a scope below the version, but one from before scopes drops the field
+// and moves every node, so the version is read first. Below it, the cell
+// takes one rollout of every node in the customer's window, started by
+// Aerol's fleet manager; its finalize turns scopes on. A read that fails
+// is an error: the step retries it.
+func (r *ClusterReconciler) serversOnlyReady(ctx context.Context, c *v1.AerolCluster, api AerolAPI, running, want string) (bool, error) {
+	fv, err := api.ActiveFSMOpsVersion(ctx)
+	var why string
+	switch {
+	case err != nil:
+		why = "reading the cell's cluster version failed: " + err.Error()
+		r.setCondition(c, CondServersOnlyUpgrade, metav1.ConditionFalse, "ClusterVersionUnread", why)
+	case fv < upgradewire.ScopeFSMOpsVersion:
+		why = fmt.Sprintf("the orchestrator is too old for a servers-only rollout: the cell's cluster version is %d and it needs %d. "+
+			"Start one rollout of every node first, in the customer's window (a rollout with no scope); its finalize turns servers-only rollouts on", fv, upgradewire.ScopeFSMOpsVersion)
+		r.setCondition(c, CondServersOnlyUpgrade, metav1.ConditionFalse, "ClusterVersionTooOld", why)
+	default:
+		r.scopesSupported(c, fv)
+		return true, nil
+	}
+	r.event(c, corev1.EventTypeWarning, "UpgradeNotStarted", fmt.Sprintf("the upgrade from %s to %s waits: %s (condition %s)", running, want, why, CondServersOnlyUpgrade))
+	return false, err
+}
+
+func (r *ClusterReconciler) scopesSupported(c *v1.AerolCluster, fv int) {
+	r.setCondition(c, CondServersOnlyUpgrade, metav1.ConditionTrue, "Supported", fmt.Sprintf("the cell's cluster version %d takes servers-only rollouts", fv))
 }
 
 // versionBehindShown caps the nodes a VersionBehind event names: a big

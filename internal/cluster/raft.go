@@ -181,9 +181,10 @@ func setupRaft(cfg raftSetupConfig, fsm *placementFSM, logger *slog.Logger) (*ra
 		// mTLS path: build a TLS StreamLayer ourselves and hand it to
 		// NewNetworkTransport. raft.NewTCPTransport doesn't expose this seam,
 		// which is why we duplicate the binding logic. Every Raft peer must
-		// show a server's certificate (raft_peer.go).
+		// show a server's certificate (raft_peer.go), and cfg.TLS tracks the
+		// connections for the role pins (ca_pins.go).
 		peers = newRaftPeerPolicy(cfg.RequireServerRole, fsm.peerTrustSnapshot, logger)
-		stream, terr := newRaftStreamLayer(cfg.BindAddr, advertise, cfg.TLS.serverConfig(), cfg.TLS.clientConfig(), peers)
+		stream, terr := newRaftStreamLayer(cfg.TLS, cfg.BindAddr, advertise, cfg.TLS.serverConfig(), cfg.TLS.clientConfig(), peers)
 		if terr != nil {
 			_ = logStore.Close()
 			_ = stableStore.Close()

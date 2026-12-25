@@ -54,6 +54,13 @@ func (s *Service) assertClusterOwnership(ctx context.Context, sandboxes []*model
 		if sb == nil || sb.ID == "" || sb.Status == models.SandboxStatusDestroyed {
 			continue
 		}
+		// A row the cell has not decided yet goes through registration, never
+		// here: settleUnplacedRow would destroy it once it is an hour old,
+		// and AssertOwnership would place it by opPlace, outside the
+		// register op's rules.
+		if s.skipCellHeld(sb.ID, cellPathUnplacedRow) {
+			continue
+		}
 		if sb.RollbackPending {
 			// The client was told this create failed. Publishing the row
 			// would promote its reservation or place it afresh: the failed
@@ -248,6 +255,11 @@ func (s *Service) destroyUnplacedLocalSandbox(ctx context.Context, sandboxID, in
 	if err != nil {
 		return err
 	}
+	// Again under the lock: a hold written since the pass skipped held
+	// rows (a restore hold, say) wins over this cell-side destroy.
+	if s.skipCellHeld(sandboxID, cellPathUnplacedRow) {
+		return nil
+	}
 	currentIncarnation, err := s.localSandboxAuditIncarnation(ctx, current)
 	if err != nil {
 		return err
@@ -275,6 +287,13 @@ func (s *Service) destroyUnplacedLocalSandbox(ctx context.Context, sandboxID, in
 	err = s.destroySandboxLocked(ctx, sandboxID)
 	if errors.Is(err, store.ErrNotFound) {
 		err = nil
+	}
+	if errors.Is(err, store.ErrCellHeld) {
+		// Layer 1 caught a hold written after the check above. Nothing
+		// was torn down, so no system-action record (done would write a
+		// delete); a skip, so the replay pass goes on.
+		cellHoldSkips.Add(cellPathUnplacedRow, 1)
+		return nil
 	}
 	done(err)
 	if err == nil {

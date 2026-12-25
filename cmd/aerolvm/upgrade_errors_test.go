@@ -111,9 +111,10 @@ func TestBelowFloorSkipsWhatItCannotJudge(t *testing.T) {
 func TestUpgradePrintersShowEverySetting(t *testing.T) {
 	h := newHarness(t)
 	h.app.printRollout(upgradewire.Rollout{ID: "ro-1", State: upgradewire.StateRunning, TargetVersion: "v0.6.13",
-		Batch: "10%", PauseAfter: 2, NodeTimeout: "10m0s", Hold: true, AllowDowntime: true, Error: "the leader changed"})
+		Batch: "10%", PauseAfter: 2, NodeTimeout: "10m0s", Hold: true, AllowDowntime: true, Scope: upgradewire.ScopeServers, Error: "the leader changed",
+		OperatorVersion: "v0.6.12"})
 	out := h.stdout.String()
-	for _, want := range []string{"batch 10%, pause after 2, node timeout 10m0s, hold, allow downtime", "Error:", "the leader changed"} {
+	for _, want := range []string{"batch 10%, pause after 2, node timeout 10m0s, hold, allow downtime, servers only", "Error:", "the leader changed", "Customer operator:  v0.6.12"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("rollout summary lacks %q:\n%s", want, out)
 		}

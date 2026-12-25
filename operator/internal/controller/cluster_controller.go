@@ -104,6 +104,11 @@ type ClusterReconciler struct {
 	lagMu     sync.Mutex
 	lagWarned map[types.UID]string
 
+	// The release each remote cell last got from this operator, and when
+	// (reportOperatorVersion).
+	opReportMu sync.Mutex
+	opReported map[types.UID]operatorReport
+
 	// Resolver answers the edge DNS check (edge_dns.go); nil is the pod's
 	// own DNS. DNS runs the edge's lookups off this worker; nil makes
 	// one, which SetupWithManager starts.
@@ -196,6 +201,10 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	r.syncEdgeACMEDNS(ctx, &c)
 	r.checkEdgeDNS(ctx, &c)
 	if err := r.syncCreatePolicy(ctx, &c); err != nil {
+		return ctrl.Result{}, err
+	}
+	// Before any node: a pinned pod waits for its pins file.
+	if err := r.syncCAPins(ctx, &c); err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := r.syncFederationKey(ctx, &c); err != nil {
@@ -342,6 +351,9 @@ func refuseSpec(c *v1.AerolCluster) string {
 	}
 	if ca := c.Spec.Security.ExternalCA; ca != nil && ca.IssuerRef.Name == "" {
 		return "security.externalCA.issuerRef.name is empty"
+	}
+	if why := checkRolePins(rolePins(c)); why != "" {
+		return why
 	}
 	if len(c.Spec.Zones) == 0 {
 		return "zones is empty"

@@ -248,6 +248,13 @@ type Config struct {
 	// leaves the pod; a direct path would skip the private-range block when
 	// that Service is internal (C24).
 	SandboxNodeIngressClosed bool
+	// TCPExposeOff refuses expose_port protocol=tcp (SB_EXPOSE_TCP=false;
+	// default on). A raw-TCP exposure answers with a host port on the
+	// ingress, so it needs an ingress that publishes the host-port range.
+	// The Helm chart's gateway Service publishes 443 and SSH only, so there
+	// the URL reached nothing. protocol=tls rides the SNI route on 443 and
+	// keeps working.
+	TCPExposeOff bool
 	// DiskLimitCheckInterval is how often the disk watchdog checks each
 	// container sandbox's writable layer against its DiskGB
 	// (SB_DISK_LIMIT_CHECK_INTERVAL, default 15s; 0 turns it off). The
@@ -1834,6 +1841,13 @@ type Config struct {
 	// a provider switch, plans/customer-key-custody.md §12).
 	// SB_SECRET_AWS_KMS_KEY_ID.
 	SecretAWSkmsKeyID string
+	// SecretAWSkmsDecryptKeyIDs are other AWS KMS keys this node opens rows
+	// with and never seals with, by key id or key ARN (an alias can point
+	// elsewhere later): the new key, then the old one, while a cell moves
+	// to another key. While one is set, rows name their key and the sweep
+	// moves every row onto SecretAWSkmsKeyID (#1994).
+	// SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS (comma-separated).
+	SecretAWSkmsDecryptKeyIDs []string
 	// Vault Transit / OpenBao settings for SecretProvider=vault
 	// (plans/customer-key-custody.md §1). Set with another provider, the node
 	// already opens vault rows. No Vault login code: TokenFile is written by
@@ -2245,6 +2259,10 @@ type Config struct {
 	// node joins by its certificate and cert-manager renews it.
 	// SB_CLUSTER_EXTERNAL_CA.
 	ClusterExternalCA bool
+	// ClusterCAPinsFile is the pins file (ca_pins.go): which sub-CA of the
+	// external CA may sign which role. Empty: the CA signs every role, as
+	// before. SB_CLUSTER_CA_PINS_FILE.
+	ClusterCAPinsFile string
 	// ClusterRaftRequireRole makes the Raft transport refuse a certificate
 	// that names no role (a legacy one: cluster-sign-node.sh signs none),
 	// and this node refuse to start unless its own certificate names
@@ -2761,6 +2779,7 @@ func load(keyTool bool) (Config, error) {
 		SandboxPidsLimit:                  getEnvInt("SB_SANDBOX_PIDS_LIMIT", 4096),
 		SandboxInterconnect:               getEnvBool("SB_SANDBOX_INTERCONNECT", false),
 		SandboxNodeIngressClosed:          !getEnvBool("SB_SANDBOX_NODE_INGRESS", true),
+		TCPExposeOff:                      !getEnvBool("SB_EXPOSE_TCP", true),
 		DiskLimitCheckInterval:            getEnvDuration("SB_DISK_LIMIT_CHECK_INTERVAL", 15*time.Second),
 		Runtime:                           offer.DefaultRuntime,
 		ContainerEngine:                   getEnv("SB_CONTAINER_ENGINE", models.ContainerEngineDocker),
@@ -2967,6 +2986,7 @@ func load(keyTool bool) (Config, error) {
 		SecretRecipientBackupCount:    getEnvInt("SB_SECRET_RECIPIENT_BACKUP_COUNT", 2),
 		SecretProvider:                strings.ToLower(strings.TrimSpace(getEnv("SB_SECRET_PROVIDER", "local"))),
 		SecretAWSkmsKeyID:             strings.TrimSpace(os.Getenv("SB_SECRET_AWS_KMS_KEY_ID")),
+		SecretAWSkmsDecryptKeyIDs:     splitEnvList("SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS"),
 		SecretVaultAddr:               strings.TrimSpace(os.Getenv("SB_SECRET_VAULT_ADDR")),
 		SecretVaultMount:              getEnv("SB_SECRET_VAULT_TRANSIT_MOUNT", "transit"),
 		SecretVaultKeyName:            strings.TrimSpace(os.Getenv("SB_SECRET_VAULT_KEY_NAME")),
@@ -3848,6 +3868,18 @@ func load(keyTool bool) (Config, error) {
 	default:
 		return Config{}, fmt.Errorf("SB_SECRET_PROVIDER must be local, awskms, vault, or pkcs11 (got %q)", cfg.SecretProvider)
 	}
+	if len(cfg.SecretAWSkmsDecryptKeyIDs) > 0 {
+		if cfg.SecretAWSkmsKeyID == "" {
+			return Config{}, errors.New("SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS needs SB_SECRET_AWS_KMS_KEY_ID: a node with no AWS KMS key opens no AWS KMS rows")
+		}
+		for _, id := range cfg.SecretAWSkmsDecryptKeyIDs {
+			// A decrypt-only key is one fixed key: an alias could point at
+			// another one later, and the sweep names keys by key id.
+			if _, ok := secrets.AWSKeyVersion(id); !ok {
+				return Config{}, fmt.Errorf("SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS: %q is not a key id or key ARN; name the key itself, not an alias", id)
+			}
+		}
+	}
 	if vault := cfg.SecretVaultOptions(); cfg.SecretProvider == "vault" || vault.Configured() {
 		// The daemon's own validator: address scheme, key and mount names,
 		// CA bundle. It makes no call to Vault.
@@ -3999,6 +4031,14 @@ func load(keyTool bool) (Config, error) {
 	}
 	if err := cfg.loadCellRouting(); err != nil {
 		return Config{}, err
+	}
+	// Not for `sandboxd key`: it never opens a cluster connection, and
+	// init runs it where the pins file may not be (a pod's setup
+	// container), so a node's key can be put right even with a bad file.
+	if !keyTool {
+		if err := cfg.loadCAPinsConfig(); err != nil {
+			return Config{}, err
+		}
 	}
 	if err := cfg.loadAgentSandboxAPINamespaces(); err != nil {
 		return Config{}, err
@@ -4174,6 +4214,9 @@ func load(keyTool bool) (Config, error) {
 	}
 
 	if err := validateTLSIssuer(cfg); err != nil {
+		return Config{}, err
+	}
+	if _, err := CaddyAdminSocket(cfg.CaddyAdminURL); err != nil {
 		return Config{}, err
 	}
 

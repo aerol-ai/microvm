@@ -25,6 +25,9 @@ type ProviderOptions struct {
 	// AWSKMSKeyID is required when Name=awskms. Set with another provider, it
 	// lets the node still open AWS KMS rows during a switch.
 	AWSKMSKeyID string
+	// AWSKMSDecryptKeyIDs are other AWS KMS keys the node opens rows with
+	// and never seals with, while a cell moves to another key.
+	AWSKMSDecryptKeyIDs []string
 	// Vault is required when Name=vault. Set with another provider, it lets
 	// the node already open vault rows during a switch.
 	Vault VaultOptions
@@ -129,7 +132,7 @@ func keyStoreOpeners(ctx context.Context, opts ProviderOptions, name string) (ma
 	openers := map[string]DataKeyWrapper{}
 	if name == ProviderAWSKMS || strings.TrimSpace(opts.AWSKMSKeyID) != "" {
 		if name != ProviderAWSKMS || opts.Wrapper == nil {
-			w, err := NewAWSKMS(ctx, opts.AWSKMSKeyID)
+			w, err := NewAWSKMS(ctx, opts.AWSKMSKeyID, opts.AWSKMSDecryptKeyIDs...)
 			if err != nil {
 				return nil, err
 			}

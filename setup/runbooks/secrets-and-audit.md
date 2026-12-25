@@ -112,10 +112,14 @@ minute per peer. To clear it:
 1. Run `sudo sandboxd adopt` on the seed, then on every other server. Each
    node then renews at two thirds of its certificate's life, and the new
    certificate names its role.
-2. When the alert has cleared on every server, set
-   `SB_CLUSTER_RAFT_REQUIRE_ROLE=true` on every server and restart them one
-   at a time. A server whose own certificate does not name `server` then
-   refuses to start; its log says why.
+2. Wait until every server has logged `cluster: node cert renewed` since
+   you ran `sandboxd adopt`. The alert clearing is not the signal: it
+   clears as soon as the cluster has a record of each node, long before
+   the certificates renew. Then set `SB_CLUSTER_RAFT_REQUIRE_ROLE=true` on
+   one server at a time: set it, restart that server, and check that it is
+   back in the cluster before you go on to the next. Turned on too early,
+   it stops a server from starting: a server whose own certificate does
+   not name `server` refuses to start, and its log says why.
 
 **`SandboxdClusterRaftPeerRefused`.** `aerolvm_cluster_raft_peer_refusals_total`
 counts refusals by reason (`key`); the server's log names the peer:
@@ -745,6 +749,64 @@ burst — the cost is file growth on that node and export volume. Do not set the
 rate to `0` on a shared node: that is the unbounded state the budget replaces,
 and enterprise mode refuses it.
 
+## Egress records with no binding check (`egress_unverified`)
+
+Before the ingest writes a WASM worker's egress record, it checks the
+record's binding: does this node still own the sandbox, under the
+incarnation the record names? On a cluster agent node that check reads the
+sandbox's placement from the cell. When the read fails (a timeout, a 5xx,
+no cell node in view, or the cell link is cut), the ingest answers `503`
+and counts `aerolvm_audit_ingest_unverified_total`. A failed read is never
+kept as a "not owned" answer. The node remembers the failure for 2 seconds
+per sandbox, and the records in that window get the same `503` without a
+read of their own. So while reads fail, each sandbox costs the cell one
+read per 2 seconds, not one per record. The first record after the window
+reads again. A server that restarted and has not caught up answers the
+same way.
+
+What happens to the record next depends on the privilege mode:
+
+- **Single mode.** The worker writes the record to its spill folder, and
+  the daemon's drain adds it to the chain. The drain checks the record's
+  capability (this node's key, one sandbox and incarnation, not expired),
+  but not its binding. So with each batch it writes, the drain also writes
+  one `egress_unverified` record per sandbox and incarnation, with
+  `reason: binding_not_checked` and `dropped: n`, where n is the number of
+  egress records in that batch that skipped the binding check. **Nothing
+  was dropped.** The field only carries the count.
+  `aerolvm_audit_spill_egress_unverified_total` adds up those counts. The
+  record is indexed under the sandbox, so
+  `GET /v1/sandboxes/{id}/audit` shows it to whoever reads that sandbox's
+  history, with no kind filter or with `kind=egress` (the egress view
+  shows it next to the records it counts). `aerolvm audit search` prints
+  its count as `count=n`.
+- **Split mode.** The records are lost. See the next section.
+
+Each spilled record is a dial that really happened on this node, under its
+own incarnation, so it never mixes into a later lifetime's history. The
+`egress_unverified` record tells an auditor which records skipped the
+owner check. It uses only existing fields, so the chain format and older
+verifiers are unchanged.
+
+## Egress records lost in split mode (`SandboxdAuditEgressRecordsLost`)
+
+In privilege mode `split` (the chart default), the root helper starts WASM
+workers without a spill folder ([#2056](https://github.com/aerol-ai/microvm/issues/2056)).
+A record the ingest answers `503` cannot be spilled, so the worker drops
+it. No gap marker is written, so the chain does not show the hole. The
+ingest knows the node's mode, and counts these records on
+`aerolvm_audit_ingest_unverified_lost_total`. This alert reads that
+counter. It never fires in single mode.
+
+1. The loss stops when placement reads work again. Find out why they fail:
+   is the link to the cell down? Is `aerolvm_audit_ingest_unverified_total`
+   rising on other nodes too?
+2. Record the window, from the alert's start and end, as an evidence gap
+   for the WASM sandboxes on that node. The audit log cannot show it.
+3. #2056 tracks a spill folder for split-mode workers. Until it lands, a
+   sandboxd restart while WASM workers run also loses their records in
+   split mode, and this counter does not see that loss.
+
 ## Fan-out failures / `failover_ready` false
 
 Peer obligations (the put and delete outboxes) retry on a schedule, not every
@@ -910,6 +972,16 @@ The node resumes on its own within one re-check of the key coming back
 (`key_recovered` record); no restart. A `403`, an outage or a retired version
 never counts toward a revoke.
 
+**On a remote install (BYOC).** The key is the customer's: the gateways and
+workers keep the data ring wrapped by the customer's key store, and the
+chart carries this alert for them. When the customer disables the AWS KMS
+key or schedules its deletion, every gateway and worker that uses it stops
+its sealed work as above. The control cell does not hold the data ring and
+keeps working. To undo it, the customer runs `aws kms enable-key` (and
+`aws kms cancel-key-deletion`) on that same key. Do not point the install
+at a new key to get going again: the rows already wrapped under the old
+key still need it (see [Data ring rewrap needed](#data-ring-rewrap-needed)).
+
 ### Revoke on purpose
 
 | Backend | Revoke | Undo |
@@ -971,12 +1043,14 @@ nodes would hold different files.
      hourly sweep moves those rows, not the Job, and until it has, a
      retired version leaves them unreadable.
 
-AWS KMS rotates a key in place: there is no old version to retire. Do not
-move a cell to another AWS KMS key. A row's wrapped key does not name its
-KMS key, so the sweep cannot find the rows under the old key, and they need
-it for as long as they exist: it must stay enabled. A change to the
-key-store Secret (such as `SB_SECRET_AWS_KMS_KEY_ID`) also reaches a
-running gateway or worker only when its pod starts again.
+AWS KMS rotates a key in place: there is no old version to retire. To move
+a cell to another AWS KMS key, follow
+[Rotate the key-store key](#rotate-the-key-store-key): list both keys in
+`SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS` first, and this Job is part of step 2.
+Disable the old key only when `aerolvm_key_rows_stale` is 0 on every
+gateway and worker and `podsUpdated` equals `podsTotal`. A change to the
+key-store Secret (such as `SB_SECRET_AWS_KMS_KEY_ID`) reaches a running
+gateway or worker only when its pod starts again.
 
 If the Job fails, the Secret is not touched: `status.dataRing.rewrap.message`
 and the Job's log say why. A ring with too many retired keys for a
@@ -1000,7 +1074,12 @@ log names the key and version it needs.
 1. Read the node's log (`data ring: the operator's copy was not taken`).
 2. Another ring or an older state: put back your Secret's ring at the state
    the cluster's `status.dataRing` records (its `fingerprint` and `keys`).
-   The operator raises the `DataRing` condition, False, for this too.
+   The operator raises the `DataRing` condition, False, for this too. It
+   also refuses the same keys wrapped another way (`WrappingChanged`),
+   unless it wrote that file itself (`rewrapGeneration`) or the file is a
+   Vault rotation step: a key staged after a transit rotate, under a newer
+   version of the same transit key, with every other key on the version the
+   record names. That step goes through with no annotation.
 3. Cannot open: give the worker identity decrypt rights on the key named,
    or put back a wrapping it can open.
 
@@ -1015,15 +1094,53 @@ with the `aerolvm.io/accept-data-ring` annotation the condition gives.
 - **Vault / OpenBao:** `vault write -f transit/keys/<key>/rotate`. The hourly
   sweep rewraps rows and the server-key file. When `aerolvm_key_rows_stale`
   is 0 on every member, raise `min_decryption_version`.
-- **AWS KMS:** rotates in place; nothing to do.
+- **AWS KMS:** AWS rotates a key in place, so a rotation needs nothing. To
+  move a cell to another key (B in place of A), keys are per-node settings,
+  so it takes four steps, as for PKCS#11:
+  1. Give the nodes' AWS identity `kms:Encrypt` and `kms:Decrypt` on B. Put
+     the key ids (or key ARNs) of A and B in
+     `SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS` on every node and restart node by
+     node. An alias is refused in this list: it can point at another key
+     later. While the list is set, every row names the key it is under, so
+     the sweep rewraps the rows sealed before this release once, under A.
+  2. When `aerolvm_key_decryptable{key="awskms",key2="awskms:<B's key id>"}`
+     shows on every member, make B the sealing key: set
+     `SB_SECRET_AWS_KMS_KEY_ID` to B node by node, or, if it names an alias,
+     point the alias at B. On Kubernetes, change the key-store Secret,
+     restart the gateway and worker pods (a pod reads the Secret only when
+     it starts; an alias needs no restart), and raise
+     `orchestrator.remote.dataRing.rewrapGeneration`.
+  3. Wait until
+     `aerolvm_key_current{key="awskms",key2="awskms:<B's key id>"}` shows on
+     every member. Then wait one more sweep interval (1 hour) after the
+     last member moved to B, and check that `aerolvm_key_rows_stale` is 0
+     on every member. Until the last member moved, the others still sealed
+     with A, and their rows reach members that already swept: a member
+     counts such a row in the gauge as soon as it arrives, and its next
+     pass moves it. On Kubernetes, also wait until
+     `status.dataRing.rewrap` shows `podsUpdated` equal to `podsTotal`.
+  4. Empty `SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS` and restart node by node,
+     then disable A. If `aerolvm_key_rows_retired` is above 0 before that,
+     some rows are under a key no node lists (an older move): add that key
+     to the list, and wait for the next sweep.
+
+  A node that seals with B and does not list A cannot open A's rows. With
+  `SB_CREDENTIAL_KEY_CUSTODY=wrapped` it does not start, and the log names
+  `SB_SECRET_AWS_KMS_DECRYPT_KEY_IDS`. In file custody it starts; when
+  `SB_SECRET_AWS_KMS_KEY_ID` is a key id or key ARN, each sweep counts A's
+  rows in `aerolvm_key_rows_retired` (`SandboxdKeyVersionRetiredInUse`
+  alerts) and logs the key they are under. With an alias it cannot tell
+  without a call to AWS, so only the opens fail.
 - **PKCS#11:** labels are per-node settings, so it takes four steps:
   1. Create label B. Add B to `SB_SECRET_PKCS11_DECRYPT_KEY_LABELS` on every
      node and restart node by node.
   2. When `aerolvm_key_decryptable{key="pkcs11",key2="p11:B"}` shows on every
      member, set `SB_SECRET_PKCS11_KEY_LABEL=B` and move A into the decrypt
      labels, node by node.
-  3. Wait until `aerolvm_key_rows_stale` is 0 and
-     `aerolvm_key_current{key="pkcs11",key2="p11:B"}` shows on every member.
+  3. Wait until `aerolvm_key_current{key="pkcs11",key2="p11:B"}` shows on
+     every member. Then wait one more sweep interval (1 hour) after the
+     last member moved to B, and check that `aerolvm_key_rows_stale` is 0
+     on every member, as for AWS KMS above.
   4. Remove A from the decrypt labels, then destroy A.
 
 ### Rotate the server key

@@ -89,3 +89,9 @@ BYOC_LAB_NETEM= integration-tests/byoc-lab/lab.sh /tmp/byoc-lab netem
   `dataRing.wrappedKeySecret` and `dataRing.keyStoreSecret`. A's servers
   are not a stand-in: they hold the control ring alone, as a real cell's
   do, and the lab leaves `controlOnly.insecureSharedRing` off.
+- **Role pins.** The lab has one CA, A's own, which signs every role, so
+  B's install sets `insecureNoRolePins: true` and its nodes join with
+  tokens. A real install sets `cluster.externalCA` with `rolePins`: the
+  customer's root signs one CA for the orchestrator and one for the
+  gateways and workers, and every node checks which may sign which role.
+  Only a lab runs a remote cell without pins.

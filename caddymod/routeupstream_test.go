@@ -26,6 +26,7 @@ import (
 // answer is how the stub responder answers one name.
 type answer struct {
 	ip    string        // the A record; empty (and no rcode) is NODATA
+	cname string        // a CNAME record instead (an owner known by name)
 	rcode int           // an error rcode instead of an answer
 	delay time.Duration // before answering
 	drop  bool          // never answer
@@ -82,6 +83,11 @@ func (s *stubResponder) serve(w dns.ResponseWriter, req *dns.Msg) {
 		m.Rcode = dns.RcodeNameError
 	case a.rcode != 0:
 		m.Rcode = a.rcode
+	case a.cname != "":
+		m.Answer = append(m.Answer, &dns.CNAME{
+			Hdr:    dns.RR_Header{Name: q.Name, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 1},
+			Target: dns.Fqdn(a.cname),
+		})
 	case a.ip != "" && q.Qtype == dns.TypeA:
 		m.Answer = append(m.Answer, &dns.A{
 			Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 1},
@@ -431,10 +437,10 @@ func readStatus(t *testing.T) status {
 }
 
 func TestAdminStatus(t *testing.T) {
-	_, addr := startResponder(t, map[string]answer{"sb1.example.test.": {ip: "10.0.0.7"}})
+	_, addr := startResponder(t, map[string]answer{"sb1.example.test.": {ip: "10.0.0.7"}, "lo.example.test.": {ip: "127.0.0.5"}})
 	ru := newSource(t, addr, 0)
 	before := readStatus(t)
-	for _, host := range []string{"sb1.example.test", "sb1.example.test", "wasm.example.test"} {
+	for _, host := range []string{"sb1.example.test", "sb1.example.test", "wasm.example.test", "lo.example.test"} {
 		if _, err := dialOf(ru, host); err != nil {
 			t.Fatal(err)
 		}
@@ -446,8 +452,9 @@ func TestAdminStatus(t *testing.T) {
 		Lookups:  after.Lookups - before.Lookups,
 		NotFound: after.NotFound - before.NotFound,
 		Errors:   after.Errors - before.Errors,
+		Refused:  after.Refused - before.Refused,
 	}
-	if want := (status{Entries: 2, Hits: 1, Lookups: 2, NotFound: 1}); got != want {
+	if want := (status{Entries: 3, Hits: 1, Lookups: 3, NotFound: 1, Refused: 1}); got != want {
 		t.Fatalf("status %+v, want %+v", got, want)
 	}
 	_ = ru.Cleanup()
@@ -532,9 +539,13 @@ func TestThroughCaddy(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	sandbox := textServer(t, "sandbox")
 	router := textServer(t, "router")
+	// The stand-in sandbox listens on loopback, which the source never dials
+	// for a real one: allow that one address. Another loopback answer still
+	// takes the router.
+	allowLoopbackSandbox(t, "127.0.0.1")
 	sandboxURL, _ := url.Parse(sandbox.URL)
 	routerAddr := strings.TrimPrefix(router.URL, "http://")
-	_, dnsAddr := startResponder(t, map[string]answer{"sb1.example.test.": {ip: "127.0.0.1"}})
+	_, dnsAddr := startResponder(t, map[string]answer{"sb1.example.test.": {ip: "127.0.0.1"}, "lo.example.test.": {ip: "127.0.0.5"}})
 	adminAddr, httpAddr := freeAddr(t), freeAddr(t)
 	logFile := filepath.Join(t.TempDir(), "caddy.log")
 
@@ -597,6 +608,7 @@ func TestThroughCaddy(t *testing.T) {
 	for host, want := range map[string]string{
 		"sb1.example.test":   "sandbox",
 		"wasm.example.test":  "router",
+		"lo.example.test":    "router",
 		"stock.example.test": "router",
 	} {
 		for range 3 {

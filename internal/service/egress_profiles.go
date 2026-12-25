@@ -494,7 +494,7 @@ func (s *Service) recordCreateEgressState(ctx context.Context, sb *models.Sandbo
 		}
 	}
 	if err != nil {
-		if derr := s.DestroySandbox(context.WithoutCancel(ctx), sb.ID); derr != nil {
+		if derr := s.DestroySandbox(withCellLocalDecision(context.WithoutCancel(ctx), cellReasonCreateUndo), sb.ID); derr != nil {
 			s.logger.Warn("egress: undo create after a profile write failed", "sandbox_id", sb.ID, "error", derr)
 		}
 		return fmt.Errorf("record egress profiles: %w", err)

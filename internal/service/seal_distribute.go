@@ -971,8 +971,20 @@ func (s *Service) standaloneLiveIncarnations(ctx context.Context, rows []store.C
 // the peer deletes it implies. The same transaction serves both modes; only
 // the authority that declared the row stale differs.
 func (s *Service) retireStaleSecretRow(ctx context.Context, rec store.ClusterSecretRecord, incarnationID string) error {
+	// A sandbox the cell has not decided has no placement yet (or shares
+	// its id with another copy's): that is no proof its lifecycle is gone.
+	// The scan, the boot re-fanout and a rejoin all reach here, so one skip
+	// keeps its [self] seal for every one of them.
+	if s.skipCellHeld(rec.SandboxID, cellPathSecretRetire) {
+		return nil
+	}
 	peers := nonSelfRecipients(rec.Recipients, s.selfNodeID())
 	if _, err := s.store.DeleteClusterSecretsOriginatorWithOutbox(ctx, rec.SandboxID, incarnationID, peers); err != nil {
+		if errors.Is(err, store.ErrCellHeld) {
+			// The store guard caught a hold written since the check.
+			cellHoldSkips.Add(cellPathSecretRetire, 1)
+			return nil
+		}
 		return fmt.Errorf("retire stale cluster secret %q: %w", rec.Ref, err)
 	}
 	clearSecretFanoutHoldersForIncarnation(rec.SandboxID, incarnationID)
@@ -1253,7 +1265,7 @@ func (s *Service) UpsertClusterSecretBlob(ctx context.Context, blob secrets.Secr
 	if err := validatePeerSecretBlob(ctx, s, blob, originatorNodeID); err != nil {
 		return err
 	}
-	if err := newSecretBlobStore(s.store).Put(ctx, blob); err != nil {
+	if err := s.secretRowStore().Put(ctx, blob); err != nil {
 		if errors.Is(err, store.ErrClusterSecretTombBlocksPut) {
 			return fmt.Errorf("%w: %v", ErrInvalidClusterSecretBlob, err)
 		}

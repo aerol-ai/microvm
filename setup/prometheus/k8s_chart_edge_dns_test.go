@@ -291,7 +291,10 @@ func TestKubernetesChartEdgeRecordsAndCertificates(t *testing.T) {
 	t.Run("the edge's annotations next to the remote orchestrator's", func(t *testing.T) {
 		remote := []string{"cluster.orchestrator.remote.joinURL=https://join.example",
 			"cluster.orchestrator.remote.endpoints={10.0.0.1:7946}", "cluster.orchestrator.remote.enrollmentSecret=enroll",
-			"cluster.orchestrator.remote.dataRing.wrappedKeySecret=data-ring-wrapped", "cluster.orchestrator.remote.dataRing.keyStoreSecret=key-store"}
+			"cluster.orchestrator.remote.dataRing.wrappedKeySecret=data-ring-wrapped", "cluster.orchestrator.remote.dataRing.keyStoreSecret=key-store",
+			// A remote cell needs role pins (Phase 4h); the annotations do not depend on them.
+			"cluster.externalCA.issuerRef.name=data-plane-ca", "cluster.externalCA.rolePins.orchestrator={sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}",
+			"cluster.externalCA.rolePins.dataPlane={sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd}"}
 		insecure := []string{"cluster.orchestrator.remote.apiURL=http://orch.example:8080", "cluster.orchestrator.remote.insecureAPI=true"}
 		secure := []string{"cluster.orchestrator.remote.apiURL=https://orch.example"}
 		dnsCheck := []string{"edge.dnsCheck.nameservers={10.0.0.2}"}

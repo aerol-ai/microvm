@@ -340,6 +340,7 @@ func TestRefreshSecretHolderPossessionSkipsFreshACK(t *testing.T) {
 }
 
 func TestRefreshSecretHolderPossessionBatchIsFair(t *testing.T) {
+	isolateSecretHolders(t)
 	pusher := &fakePeerPusher{}
 	svc := &Service{
 		cluster:              cluster.NewNoop("node-a", "http://a", ""),
@@ -392,6 +393,25 @@ func TestRefreshSecretHolderPossessionBatchIsFair(t *testing.T) {
 	if lastExpandSecond.IsZero() {
 		t.Fatal("deferred reseal candidate starved behind the first bounded batch")
 	}
+}
+
+// isolateSecretHolders sets aside the holder sets other tests left in the
+// process-wide map and puts them back when t ends. A test that pages
+// through every holder then sees only its own: one left behind whose id
+// sorts first would take a slot in the page.
+func isolateSecretHolders(t *testing.T) {
+	t.Helper()
+	saved := map[any]any{}
+	secretFanoutHolders.Range(func(k, v any) bool {
+		saved[k] = v
+		secretFanoutHolders.Delete(k)
+		return true
+	})
+	t.Cleanup(func() {
+		for k, v := range saved {
+			secretFanoutHolders.LoadOrStore(k, v)
+		}
+	})
 }
 
 func openSealTestStore(t *testing.T) *storepkg.Store {
