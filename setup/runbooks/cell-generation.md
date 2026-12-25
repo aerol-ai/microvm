@@ -64,13 +64,25 @@ a network drop, or from a value saved to disk, so the client lists again
 and gets the restored view. The restored history reuses the old numbers,
 and the generation is what tells them apart.
 
-One case still needs a restart: a client that holds a bare number, from a
-gateway on a build before this change, while a restore lands during the
-upgrade to it. A gateway takes a bare number as its own generation's until
-it sees another id, so restart such clients once
-`aerolvm_cluster_generation_resetting{key="placements"}` is `0` on every
-node that runs the placement feed. After every gateway runs this build, no
-client holds a bare number.
+Two cases still need a restart:
+
+- **A bare number after a restore.** A gateway on a build before this
+  change wrote bare numbers (`<index>`, no generation). A gateway takes a
+  bare number as its own generation's until it sees another id, and it
+  keeps that fact in memory only: a gateway that restarted after the
+  restore takes a bare number from before it. So after a restore, if any
+  gateway restarted since the restore, restart the clients that may still
+  hold a bare number: one that was offline since the upgrade to this
+  build, or one that saves its `resourceVersion` to disk. Restart them
+  once `aerolvm_cluster_generation_resetting{key="placements"}` is `0` on
+  every node that runs the placement feed.
+- **After a rollback to a build before this change.** An older gateway
+  reads only bare numbers, and answers `400` to `<generation>.<index>`.
+  client-go keeps its last `resourceVersion` on a `400` (it drops it only
+  on `410`), so a client that lists and then watches retries the same
+  value until it restarts. Restart those clients after the rollback. A
+  client on client-go's watch-list (on by default since client-go 1.35)
+  recovers alone, because the older build ignores the value on that call.
 
 A node sends no id when it runs an older build. The servers answer it as
 before, so a cell in the middle of a rollout keeps working.

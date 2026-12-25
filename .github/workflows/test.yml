@@ -297,6 +297,7 @@ jobs:
             kubeapi_clientgo:
               - 'internal/kubeapi/**'
               - 'internal/kubeview/**'
+              - 'internal/cluster/agent_placement_feed*.go'
               - 'go.mod'
               - 'go.sum'
               - '.github/workflows/test.yml'
@@ -938,8 +939,9 @@ jobs:
           "$RUNNER_TEMP/caddy" version
           go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 -mode=binary -scan module "$RUNNER_TEMP/caddy"
 
-  # The agent-sandbox API (internal/kubeapi) against a real client-go
-  # informer (issue #2081): a cell restore while the informer's watch is
+  # The agent-sandbox API (internal/kubeapi), its hub (internal/kubeview)
+  # and the placement feed that labels its events with the cell generation,
+  # against a real client-go informer (issue #2081): a cell restore while the informer's watch is
   # down must end in a 410, a new list and the restored set, with client-go's
   # watch-list off and on. internal/kubeapi/clientgo is a test-only module of
   # its own, so client-go enters neither sandboxd's go.mod nor the operator's
@@ -964,7 +966,8 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version-file: go.mod
+          # A `uses:` step does not take defaults.run.working-directory.
+          go-version-file: internal/kubeapi/clientgo/go.mod
           cache: true
           cache-dependency-path: internal/kubeapi/clientgo/go.sum
 
