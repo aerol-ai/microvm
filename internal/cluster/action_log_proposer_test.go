@@ -202,10 +202,13 @@ func TestChangeFeedsServeTheProposer(t *testing.T) {
 				{Op: opDeleteAPIToken, APITokenID: tok1.ID, StampUnixNano: 2, Proposer: "server:s1", ActionLogStamp: stamp("call_t")},
 				{Op: opDeleteAPIToken, APITokenID: tok2.ID, StampUnixNano: 2},
 			}
+			// Both runs apply at one time, as every server applies an entry
+			// at the leader's AppendedAt.
+			appended := time.Now()
 			run := func() *placementFSM {
 				f := newPlacementFSM()
 				for i, cmd := range entries {
-					if err, ok := applyDenyLogAt(t, f, uint64(i+1), cmd).(error); ok && err != nil {
+					if err, ok := applyLogAppendedAt(t, f, uint64(i+1), cmd, appended).(error); ok && err != nil {
 						t.Fatalf("entry %d (op %d): %v", i+1, cmd.Op, err)
 					}
 				}
