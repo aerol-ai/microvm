@@ -48,11 +48,21 @@ func TestActionLogNoChangeWritesNoEvent(t *testing.T) {
 	window := func(action, reason string) command {
 		return command{Op: opCutoffWindow, CutoffWindow: &CutoffWindowCommand{Action: action, Reason: reason}}
 	}
+	quotaPut := command{Op: opPutTeamQuota, StampUnixNano: 10, TeamQuota: &TeamQuotaRecord{Team: "risk", MaxSandboxes: 2}}
+	poolPut := command{Op: opPutWarmPool, StampUnixNano: 1000, WarmPool: &WarmPoolRecord{Image: "python:3.12", Depth: 2}}
+	tokenPut := command{Op: opPutAPIToken, StampUnixNano: 1, APIToken: &apiTok}
+	rolePut := command{Op: opPutIdentityRole, StampUnixNano: 1, IdentityRole: &IdentityRoleRecord{Owner: "team:payments", Tag: "deploy", MinRole: "runner"}}
+	drain := func(drained, byRollout bool) command {
+		return command{Op: opSetNodeDrainState, NodeID: "w1", Drained: drained, RolloutDrain: byRollout, StampUnixNano: 5}
+	}
 	for _, tc := range []struct {
 		name  string
 		setup []command
 		first command
 		retry *command // nil: first again
+		// nilAnswer: the op answers only nil, and the FSM's applyUnchanged
+		// mark, not the answer, says the retry changed nothing.
+		nilAnswer bool
 	}{
 		{name: "team quota", first: command{Op: opPutTeamQuota, StampUnixNano: 10, TeamQuota: &TeamQuotaRecord{Team: "risk", MaxSandboxes: 2}}},
 		{name: "egress profile", first: command{Op: opPutEgressProfile, StampUnixNano: 1,
@@ -100,6 +110,34 @@ func TestActionLogNoChangeWritesNoEvent(t *testing.T) {
 			first: restoredConfirmCmd("w1", genID('b'), RestoredPlacementRow{SandboxID: "sb-a", IncarnationID: "inc-a", Version: 1})},
 		{name: "cut-off window close refused", setup: []command{grant, cutoff(opIssueCutoffShare, 1, 0), cutoff(opExpireCutoffShare, 1, 2)},
 			first: cutoff(opIssueCutoffShare, 2, 0), retry: ptrCmd(window(cutoffWindowClose, ""))},
+		// Ops that answer only nil: the apply's applyUnchanged mark is the
+		// "nothing changed" (#2098 R3-2). Each is a route's whole write.
+		{name: "team quota delete", setup: []command{quotaPut}, first: command{Op: opDeleteTeamQuota, TeamQuota: &TeamQuotaRecord{Team: "risk"}}, nilAnswer: true},
+		{name: "warm pool delete", setup: []command{poolPut}, first: command{Op: opDeleteWarmPool, WarmPool: &WarmPoolRecord{Image: "python:3.12"}}, nilAnswer: true},
+		{name: "API token delete", setup: []command{tokenPut}, first: command{Op: opDeleteAPIToken, APITokenID: apiTok.ID}, nilAnswer: true},
+		{name: "identity role delete", setup: []command{rolePut}, first: command{Op: opDeleteIdentityRole, IdentityRole: &IdentityRoleRecord{Owner: "team:payments", Tag: "deploy"}}, nilAnswer: true},
+		{name: "join token delete", setup: []command{putTokenCmd(joinTok, stamp)}, first: command{Op: opDeleteJoinToken, JoinTokenID: joinTok.ID}, nilAnswer: true},
+		{name: "drain", first: drain(true, false), nilAnswer: true},
+		{name: "uncordon", setup: []command{drain(true, false)}, first: drain(false, false), nilAnswer: true},
+		// The rollout's uncordon of a deleted node it found cordoned: the
+		// cordon stays, so the write changes nothing.
+		{name: "rollout uncordon of a deleted node", setup: []command{activeCmd(rolloutCordonFSMOpsVersion, 0, "v0.7.0", 1), denyCmd("w1", 2)},
+			first: drain(true, false), retry: ptrCmd(drain(false, true)), nilAnswer: true},
+		// The operator's cordon of a node only the rollout drained: the
+		// drain mark stays, but the node now stays cordoned after its step
+		// (WasCordoned), so the cordon is logged once (#2149 review P3-1).
+		{name: "operator cordon of a node the rollout drained", setup: []command{activeCmd(rolloutCordonFSMOpsVersion, 0, "v0.7.0", 1),
+			applyCmd("r1", "v0.7.1", &RolloutNodeRecord{NodeID: "w1", Tier: rolloutTierWorker, State: upgradewire.NodePending, Order: 1}), drain(true, true)},
+			first: drain(true, false), nilAnswer: true},
+		// The token uncarry: a retry, or ids already lifted, lifts nothing;
+		// the first lift in a new cell generation is a new record.
+		{name: "token uncarry", setup: []command{genChangeCmd(genBoot(genID('a')))}, first: uncarryCmd(genID('a'), false, "tok_1"), nilAnswer: true},
+		{name: "token uncarry of ids already lifted", setup: []command{genChangeCmd(genBoot(genID('a'))), uncarryCmd(genID('a'), false, "tok_1")},
+			first: uncarryCmd(genID('a'), false, "tok_2"), retry: ptrCmd(uncarryCmd(genID('a'), false, "tok_2", "tok_1")), nilAnswer: true},
+		{name: "token uncarry all after ids", setup: []command{genChangeCmd(genBoot(genID('a'))), uncarryCmd(genID('a'), false, "tok_1")},
+			first: uncarryCmd(genID('a'), true), retry: ptrCmd(uncarryCmd(genID('a'), false, "tok_1")), nilAnswer: true},
+		{name: "token uncarry in a new cell generation", setup: []command{genChangeCmd(genBoot(genID('a'))), uncarryCmd(genID('a'), false, "tok_1"),
+			genChangeCmd(genRestore(genID('b'), genID('a'), 1))}, first: uncarryCmd(genID('b'), false, "tok_1"), nilAnswer: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := newALApplier(t)
@@ -128,7 +166,11 @@ func TestActionLogNoChangeWritesNoEvent(t *testing.T) {
 			if err := asApplyErr(res); err != nil {
 				t.Fatalf("retry failed (%v): the row must test a no-change answer", err)
 			}
-			if u, ok := res.(actionLogUnchanged); !ok || !u.unchangedForActionLog() {
+			if tc.nilAnswer {
+				if res != nil {
+					t.Fatalf("retry answered %T %+v, want nil", res, res)
+				}
+			} else if u, ok := res.(actionLogUnchanged); !ok || !u.unchangedForActionLog() {
 				t.Fatalf("retry answered %T %+v, want a no-change answer", res, res)
 			}
 			if n := alActionCount(a, "retry"); n != 0 {
@@ -152,8 +194,11 @@ func alActionCount(a *alApplier, action string) int {
 
 // actionLogOpAnswers is, for every op, a value of each type its apply can
 // answer besides nil and an error. An op listed with none answers only nil
-// or an error, so every apply of it that does not fail writes its stamp's
-// event; a delete of an entry that is not there is such an apply, and logs.
+// or an error; an apply of it that changed nothing it names (a delete of an
+// entry that is not there) sets the FSM's applyUnchanged mark and writes no
+// event, and every other apply of it that does not fail writes its stamp's
+// event. TestActionLogNoChangeWritesNoEvent has a nilAnswer row for each op
+// a route's call writes alone.
 // TestActionLogNoChangeRuleCoversEveryOp fails on an op not listed here.
 var actionLogOpAnswers = map[string][]any{
 	"opPlace": nil, "opDelete": nil, "opUpsertSpec": nil, "opAddExposedPort": nil, "opRemoveExposedPort": nil,

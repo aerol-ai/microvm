@@ -162,6 +162,8 @@ func (f *placementFSM) applyDeleteTeamQuotaLocked(cmd command) error {
 	if in == nil || strings.TrimSpace(in.Team) == "" {
 		return fmt.Errorf("placementFSM: opDeleteTeamQuota requires a team")
 	}
+	_, had := f.teamQuotas[in.Team]
+	f.applyUnchanged = !had
 	delete(f.teamQuotas, in.Team)
 	return nil
 }

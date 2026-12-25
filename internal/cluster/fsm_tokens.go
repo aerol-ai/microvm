@@ -173,6 +173,7 @@ func (f *placementFSM) applyDeleteAPITokenLocked(cmd command) error {
 	if !ok {
 		// Revoke is idempotent: a token already gone is not a change, so
 		// no mirror is woken for it.
+		f.applyUnchanged = true
 		return nil
 	}
 	delete(s.byID, id)

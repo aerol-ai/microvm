@@ -129,6 +129,25 @@ func TestActionLogOneCallAcrossServers(t *testing.T) {
 		})
 	}
 
+	// A join on the follower's join port (A2b): no edge runs there, so the
+	// join makes its own call (join_action_log_test.go), and the follower's
+	// JSON write to the leader carries it. The leader's admit logs it: one
+	// in-apply event.
+	t.Run("a join on the follower", func(t *testing.T) {
+		before := leader.ActionLogSince(0, 0).Last
+		tok := cluster.JoinAdmitForTest(t, follower, "w-joined")
+		var got []cluster.ActionLogEvent
+		for _, e := range leader.ActionLogSince(before, 0).Events {
+			if e.Action != cluster.ActionLogStarted {
+				got = append(got, e)
+			}
+		}
+		if len(got) != 1 || got[0].Phase != cluster.ActionLogPhaseInApply || got[0].Route != "POST "+cluster.JoinPath ||
+			got[0].Actor != tok || got[0].ActorKind != cluster.ActionLogActorJoinToken || got[0].Target != "w-joined" {
+			t.Fatalf("events %+v, want one in-apply event of the join with token %s", got, tok)
+		}
+	})
+
 	// What one event write costs, for the PR: the edge's own writes hold
 	// the call's answer (pkg/api actionLogAppendTimeout).
 	for _, c := range []*cluster.Cluster{leader, follower} {

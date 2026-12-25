@@ -813,6 +813,13 @@ type placementFSM struct {
 	// byte cap, worked out again on a restore.
 	actionLog      ActionLogOutbox
 	actionLogBytes int
+	// applyUnchanged marks an apply that answers only nil or an error and
+	// changed nothing the op names: a delete of an entry that is not there,
+	// a drain of a drained node, a token uncarry of ids already lifted.
+	// The entry's stamp then writes no event (recordStampedActionLocked),
+	// as a result that says "unchanged" does.
+	// apply clears it before each entry; never snapshotted.
+	applyUnchanged bool
 	// createControl is the pause and the cut-off grant
 	// (fsm_create_control.go, snapshotted).
 	createControl CreateControl
@@ -1291,6 +1298,7 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 	// same log position. Reads used to prune with the reading server's clock,
 	// which made servers disagree once apply stopped reading the clock (C1).
 	f.pruneExpiredPendingReservationsLocked(now)
+	f.applyUnchanged = false
 	res := f.applyOpLocked(cmd, log, now)
 	f.recordStampedActionLocked(cmd, log.Index, res)
 	return res
@@ -2123,11 +2131,18 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		if cmd.NodeID == "" {
 			return fmt.Errorf("placementFSM: opSetNodeDrainState requires node_id")
 		}
-		if !f.rolloutDrainAppliesLocked(cmd) {
+		applies, flipped := f.rolloutDrainAppliesLocked(cmd)
+		if !applies {
 			// The rollout's uncordon of a node the operator cordoned: the
 			// cordon and its wipe job stay (fsm_rollout.go).
+			f.applyUnchanged = true
 			return nil
 		}
+		// The drain mark and the operator's cordon mark in the rollout
+		// record are the op's own changes. The obligation below follows
+		// them, so a repeat that only touches the obligation logs nothing
+		// (#2098 R3-1; #2149 review P3-1).
+		f.applyUnchanged = !flipped && f.drainedNodes[cmd.NodeID] == cmd.Drained
 		if cmd.Drained {
 			if f.drainedNodes == nil {
 				f.drainedNodes = make(map[string]bool)

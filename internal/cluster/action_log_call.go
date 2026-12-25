@@ -2,7 +2,9 @@ package cluster
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -189,4 +191,34 @@ func ActionLogCallFromHeader(h http.Header) *ActionLogCall {
 		return nil
 	}
 	return &call
+}
+
+// NewActionLogCallID is a fresh call id.
+func NewActionLogCallID() string {
+	var b [12]byte
+	_, _ = rand.Read(b[:])
+	return "call_" + hex.EncodeToString(b[:])
+}
+
+// The actor kinds of a join's call (withJoinActionLogCall).
+const (
+	// ActionLogActorJoinToken: the node joined with a join token; Actor is
+	// the token's id. The token's create is its own event, with its maker.
+	ActionLogActorJoinToken = "join_token"
+	// ActionLogActorNodeCertificate: the node joined with a certificate
+	// from the customer's CA (external-CA mode); Actor is the node and the
+	// certificate's serial.
+	ActionLogActorNodeCertificate = "node_certificate"
+)
+
+// withJoinActionLogCall is a join's call for the action log (Phase 4g,
+// A2b). The join port runs no API edge, so a join makes its own call, once
+// it knows the credential is good. The call is InApply and writes no
+// intent and no outcome: only the admit's raft write logs it. So only a
+// join that changes the cell writes an event. A replay, a refusal and a
+// failed join write none, and the join port, which anyone can reach,
+// cannot fill the log.
+func withJoinActionLogCall(ctx context.Context, route, actor, actorKind, nodeID string) context.Context {
+	return ContextWithActionLogCall(ctx, &ActionLogCall{ID: NewActionLogCallID(), Route: route, Action: route,
+		Target: nodeID, Actor: actor, ActorKind: actorKind, InApply: true})
 }

@@ -92,6 +92,9 @@ func (c *Cluster) JoinByCert(ctx context.Context, leaf *x509.Certificate, req Jo
 	if !ok {
 		return JoinResponse{}, &JoinDialBackError{Results: results}
 	}
+	// The handshake chained the certificate to the customer's CA: the
+	// admit's event names the node and the certificate.
+	ctx = withJoinActionLogCall(ctx, "POST "+JoinByCertPath, nodeID+" (certificate "+leaf.SerialNumber.Text(16)+")", ActionLogActorNodeCertificate, nodeID)
 	written, err := c.WriteJoin(ctx, JoinWriteRequest{Kind: joinWriteAdmitByCert, Admit: &JoinAdmitCommand{
 		NodeID: nodeID, Role: role, KeyHash: keyHash, NotAfterUnixNano: leaf.NotAfter.UnixNano(),
 	}})

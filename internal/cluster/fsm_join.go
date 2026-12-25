@@ -373,6 +373,8 @@ func (f *placementFSM) applyDeleteJoinTokenLocked(cmd command) error {
 	if id == "" {
 		return errors.New("placementFSM: opDeleteJoinToken requires a token id")
 	}
+	_, had := f.joinTokens[id]
+	f.applyUnchanged = !had
 	if f.joinTokens != nil {
 		delete(f.joinTokens, id)
 	}

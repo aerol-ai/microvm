@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -391,11 +392,21 @@ func TestActionLogCallHeader(t *testing.T) {
 		t.Fatalf("a bounded call took %d bytes", n)
 	}
 
+	// A call that is good in every way but its size, so only the bound
+	// refuses it (#2114 round 2, R2-P3-1).
+	big, err := json.Marshal(ActionLogCall{ID: "call-big", Action: "node.drain", Reason: strings.Repeat("r", maxActionLogCallHeader)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tooLong := base64.RawURLEncoding.EncodeToString(big)
+	if len(tooLong) <= maxActionLogCallHeader {
+		t.Fatalf("the big call is only %d bytes", len(tooLong))
+	}
 	for _, tc := range []struct {
 		name, value string
 	}{
 		{"none", ""},
-		{"too long", strings.Repeat("A", maxActionLogCallHeader+1)},
+		{"too long", tooLong},
 		{"not base64", "%%%"},
 		{"not JSON", base64.RawURLEncoding.EncodeToString([]byte("{"))},
 		{"no id", base64.RawURLEncoding.EncodeToString([]byte(`{"id":"  ","action":"node.drain"}`))},

@@ -1131,6 +1131,9 @@ func (c *Cluster) Join(ctx context.Context, req JoinRequest, source netip.Addr) 
 	}
 	lifetime := c.nodeCertTTL()
 	now := time.Now()
+	// The token is good: the admit is the join's change, and its event
+	// names the token (a remote cell's action log; elsewhere no stamp).
+	ctx = withJoinActionLogCall(ctx, "POST "+JoinPath, tok.ID, ActionLogActorJoinToken, nodeID)
 	written, err := c.WriteJoin(ctx, JoinWriteRequest{Kind: joinWriteAdmit, Admit: &JoinAdmitCommand{
 		TokenID: tok.ID, NodeID: nodeID, Role: role, KeyHash: keyHash, NotAfterUnixNano: now.Add(lifetime).UnixNano(),
 	}})

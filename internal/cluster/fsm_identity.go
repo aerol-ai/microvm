@@ -154,7 +154,10 @@ func (f *placementFSM) applyDeleteIdentityRoleLocked(cmd command) error {
 	if in == nil || strings.TrimSpace(in.Tag) == "" {
 		return fmt.Errorf("%w: opDeleteIdentityRole requires a tag", ErrIdentityInvalid)
 	}
-	delete(f.identityLocked().roles, in.key())
+	roles := f.identityLocked().roles
+	_, had := roles[in.key()]
+	f.applyUnchanged = !had
+	delete(roles, in.key())
 	return nil
 }
 

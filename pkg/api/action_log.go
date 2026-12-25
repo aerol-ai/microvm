@@ -2,8 +2,6 @@ package api
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"expvar"
 	"fmt"
@@ -158,7 +156,10 @@ func (s *Server) forwardedActionLogCall(r *http.Request) *cluster.ActionLogCall 
 // the person it names) and the route it was sent to; Status is the answer
 // and why, such as "403 wrong_action".
 func (s *Server) logRefusedTicket(r *http.Request, f *authFailure) {
-	if !s.remoteCell || f.ticket == nil || f.ticket.FleetTicket == nil || f.status == http.StatusServiceUnavailable {
+	// Only a remote cell takes tickets (config FleetTicketsOn), so f.ticket
+	// is nil anywhere else: no check of the cell kind here (#2114 round 2,
+	// R2-P3-2).
+	if f.ticket == nil || f.ticket.FleetTicket == nil || f.status == http.StatusServiceUnavailable {
 		return
 	}
 	row, _ := routetable.Lookup(routetable.API, r.Pattern)
@@ -172,7 +173,7 @@ func (s *Server) logRefusedTicket(r *http.Request, f *authFailure) {
 // newActionLogCall is r's call as the log names it.
 func newActionLogCall(r *http.Request, row routetable.Row, a controlplane.Access) *cluster.ActionLogCall {
 	call := &cluster.ActionLogCall{
-		ID: newActionLogCallID(), Route: r.Pattern, Action: r.Pattern, Target: r.URL.Path,
+		ID: cluster.NewActionLogCallID(), Route: r.Pattern, Action: r.Pattern, Target: r.URL.Path,
 		Actor: actionLogActor(a.Principal), ActorKind: string(a.Principal.Kind),
 		Reason:  strings.TrimSpace(r.Header.Get(ActionLogReasonHeader)),
 		InApply: row.ActionLog == routetable.InApply,
@@ -199,13 +200,6 @@ func actionLogActor(p controlplane.Principal) string {
 		return id
 	}
 	return name + " (" + id + ")"
-}
-
-// newActionLogCallID is a fresh call id.
-func newActionLogCallID() string {
-	var b [12]byte
-	_, _ = rand.Read(b[:])
-	return "call_" + hex.EncodeToString(b[:])
 }
 
 // appendActionLog writes one event, after the marker for any refused
