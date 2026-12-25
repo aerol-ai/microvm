@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -51,6 +52,62 @@ func TestCutoffShareOverALink(t *testing.T) {
 		t.Fatalf("the share outlived its return: holder %+v", h.state())
 	}
 	r.checkLedger()
+}
+
+// TestCutoffRecordsGoOnlyToTheLeader: the sync loop puts a returned
+// share's records in its report only on the session to the node its view
+// names leader. A follower never reads them, so sending them there only
+// costs bytes on every sync.
+func TestCutoffRecordsGoOnlyToTheLeader(t *testing.T) {
+	gen := genID('a')
+	for _, tc := range []struct {
+		name, node string
+		records    bool
+	}{
+		{"a follower", "orch-2", false},
+		{"the leader", "orch-1", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHolder(t, gen)
+			h.take("orch-1", linkSessionAnswer{LinkInfo: LinkInfo{NodeID: "orch-1", LeaderID: "orch-1"},
+				Cutoff: &LinkCutoffAnswer{Share: &LinkCutoffShare{CutoffShare: CutoffShare{HolderID: h.id, GrantID: 2, ShareSeq: 7}, Generation: gen, LifeSeconds: 600}}})
+			h.mu.Lock()
+			st := h.st
+			st.Returned = true
+			st.Records = []CutoffShareRecord{{SandboxID: "sb-1", IncarnationID: "inc-1", WorkerID: "w1", Amount: csAmount(1, 1000, 1024)}}
+			err := h.saveLocked(st)
+			h.mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			tlsByID := linkTestTLS(t, map[string]string{tc.node: JoinRoleServer, "gw-1": JoinRoleIngress})
+			info := LinkInfo{NodeID: tc.node, LeaderID: "orch-1", Servers: []LinkMember{{NodeID: tc.node, Role: JoinRoleServer}}}
+			var mu sync.Mutex
+			var reports []LinkCutoffReport
+			_, addr := startLinkServer(t, tlsByID[tc.node], LinkServerConfig{Handlers: map[string]LinkStreamHandler{
+				LinkStreamSync: linkSyncHandlerCutoff(func(string, LinkReport) {}, func() LinkInfo { return info },
+					func(_ string, rep *LinkCutoffReport) *LinkCutoffAnswer {
+						mu.Lock()
+						reports = append(reports, *rep)
+						mu.Unlock()
+						return nil
+					}),
+			}})
+			startLinkClient(t, tlsByID["gw-1"], LinkClientConfig{Endpoints: []string{addr}, cutoff: h})
+			// The first report goes before any answer names a leader; the
+			// second is sent with the view the first answer gave.
+			linkWaitLong(t, "two reports", func() bool { mu.Lock(); defer mu.Unlock(); return len(reports) >= 2 })
+			mu.Lock()
+			defer mu.Unlock()
+			last := reports[len(reports)-1]
+			if last.Held == nil || last.Held.Made != 1 || !last.Held.Returned {
+				t.Fatalf("the report does not name the returned share: %+v", last.Held)
+			}
+			if got := len(last.Held.Records) == 1; got != tc.records {
+				t.Fatalf("records sent to %s: %v, want %v", tc.node, last.Held.Records, tc.records)
+			}
+		})
+	}
 }
 
 // TestCutoffAgentShutdownReturn: an agent's PrepareShutdown returns its
