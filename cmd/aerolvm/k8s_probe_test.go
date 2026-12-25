@@ -969,7 +969,7 @@ func TestK8sProbeEnrollURL(t *testing.T) {
 		{"a caBundleSecret that cannot be read", []func(*probeFake){token(true), untrusted, func(f *probeFake) { f.kube[bundle] = "!forbidden" }}, apiRow, k8sFail,
 			"unknown authority. It was checked against the system roots, as Secret bundle (caBundleSecret) could not be read: forbidden"},
 		{"a caBundleSecret not base64", []func(*probeFake){token(true), untrusted, func(f *probeFake) { f.kube[bundle] = "%%%" }}, apiRow, k8sFail,
-			"as Secret bundle (caBundleSecret) could not be read: illegal base64"},
+			"unknown authority. It was checked against the system roots, as Secret bundle (caBundleSecret) could not be read: illegal base64"},
 		// A Peer comes only at the tls stage today; a later stage that
 		// keeps it failed past the certificate, which the trade can't fix.
 		{"a certificate shown, a later stage fails", []func(*probeFake){token(false), func(f *probeFake) {
@@ -992,6 +992,15 @@ func TestK8sProbeEnrollURL(t *testing.T) {
 			}
 			if c.Result != tc.result || !strings.Contains(c.Detail, tc.detail) {
 				t.Fatalf("%s %q, want %s with %q", c.Result, c.Detail, tc.result, tc.detail)
+			}
+			// A row that wants no note gets none: with no certificate
+			// shown, or a failure past it, the roots are not the cause.
+			if !strings.Contains(tc.detail, ". It was checked against") && !strings.Contains(tc.detail, noFix) {
+				for _, n := range []string{". It was checked against", ". The CA bundle the enrollment trade brings"} {
+					if strings.Contains(c.Detail, n) {
+						t.Fatalf("%q has a note %q", c.Detail, n)
+					}
+				}
 			}
 		})
 	}

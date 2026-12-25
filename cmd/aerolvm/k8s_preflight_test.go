@@ -195,6 +195,16 @@ func pfSubCAOn(secret string) func(*testing.T, *pfFixture) {
 	}
 }
 
+// pfSwap changes old to new in the rendered values. It fails when old is
+// not there, so a fixture that moved cannot turn a row into a no-op.
+func pfSwap(t *testing.T, f *pfFixture, old, new string) {
+	t.Helper()
+	if !strings.Contains(f.render, old) {
+		t.Fatalf("no %q in the rendered values", old)
+	}
+	f.render = strings.Replace(f.render, old, new, 1)
+}
+
 // pfMoveCAs changes old to new in cert-manager's controller Deployment,
 // and moves the CA issuers' Secrets from cert-manager to namespace to
 // (nowhere when to is "").
@@ -769,6 +779,18 @@ func TestK8sPreflightIssuerChains(t *testing.T) {
 			f.kube["get secret other -n aerolvm -o jsonpath={.data.tls\\.crt}"] = pfB64(pfCA("other", nil, false))
 			f.kube["get secret other -n aerolvm -o jsonpath={.data.ca\\.crt}"] = ""
 		}, k8sPreSubCA, k8sWarn, "Issuer data-plane-ca: cert-manager's CA issuer drops"},
+		// A ref with no kind is a ClusterIssuer, on either side.
+		{"the data plane's issuer has no kind", func(t *testing.T, f *pfFixture) {
+			pfSwap(t, f, "issuerRef: {kind: ClusterIssuer, name: data-plane-ca}", "issuerRef: {name: data-plane-ca}")
+			pfSwap(t, f, "subCAIssuerRef: {kind: ClusterIssuer, name: bank-root}", "subCAIssuerRef: {kind: ClusterIssuer, name: data-plane-ca}")
+		}, k8sPreSubCA, k8sFail, "subCAIssuerRef is ClusterIssuer data-plane-ca, the data plane's issuer (security.externalCA.issuerRef)"},
+		{"the sub-CA issuer has no kind", func(t *testing.T, f *pfFixture) {
+			pfSwap(t, f, "subCAIssuerRef: {kind: ClusterIssuer, name: bank-root}", "subCAIssuerRef: {name: data-plane-ca}")
+		}, k8sPreSubCA, k8sFail, "subCAIssuerRef is ClusterIssuer data-plane-ca, the data plane's issuer (security.externalCA.issuerRef)"},
+		{"the data plane's issuer has no kind, the sub-CA on its Secret", func(t *testing.T, f *pfFixture) {
+			pfSwap(t, f, "issuerRef: {kind: ClusterIssuer, name: data-plane-ca}", "issuerRef: {name: data-plane-ca}")
+			pfSubCAOn("dp")(t, f)
+		}, k8sPreSubCA, k8sFail, "which signs with Secret cert-manager/dp, the CA of the data plane's issuer ClusterIssuer data-plane-ca"},
 		// No pass stands for name limits nobody read.
 		{"sub-CA issuer unreadable, a root of path length 1", func(t *testing.T, f *pfFixture) {
 			f.kube[pfCASecret("root", "tls")] = "!forbidden"

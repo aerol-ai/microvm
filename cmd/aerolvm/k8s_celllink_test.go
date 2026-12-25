@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -105,6 +106,16 @@ func TestK8sVerifyCellLinkReads(t *testing.T) {
 	k8sVerify(context.Background(), f.env(), k8sClusterOpts)
 	if !strings.Contains(strings.Join(f.kubectlCalls, "\n"), "get --raw /api/v1/namespaces/aerolvm-system/pods/prod-gateway-abc:8080/proxy/health") {
 		t.Fatalf("calls:\n%s", strings.Join(f.kubectlCalls, "\n"))
+	}
+
+	// A link down reads the agent container's log, its last
+	// k8sCellLinkLogTail lines: another container's log holds no failed
+	// dial, and the whole log can be large.
+	f = remoteCellK8s()
+	f.health["prod-gateway-abc"] = `{"status":"ok","cluster_link":{"state":"down"}}`
+	k8sVerify(context.Background(), f.env(), k8sClusterOpts)
+	if want := "logs -n aerolvm-system prod-gateway-abc -c agent --tail=500"; !slices.Contains(f.kubectlCalls, want) {
+		t.Fatalf("no call %q in:\n%s", want, strings.Join(f.kubectlCalls, "\n"))
 	}
 
 	// No port named: sandboxd's API port.
