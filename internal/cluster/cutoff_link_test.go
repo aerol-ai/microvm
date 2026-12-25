@@ -200,6 +200,89 @@ func TestCutoffLinkIssueAndReturn(t *testing.T) {
 	r.checkLedger()
 }
 
+// TestCutoffLinkHolderStops: a holder that opts out while it holds a
+// share is asked for it back; one that ran its shutdown return gets no new
+// share after the ack, though its sync loop runs on through the drain;
+// and a holder id whose share is another gateway's gets nothing on this
+// gateway's session, so it can neither take nor return that share.
+func TestCutoffLinkHolderStops(t *testing.T) {
+	gen := genID('a')
+	t.Run("an opt-out while holding a share", func(t *testing.T) {
+		r := newCLRig(t)
+		h := newHolder(t, gen)
+		r.grant(100)
+		r.sync("gw-1", h)
+		r.sync("gw-1", h)
+		s, ok := r.issued(h.id)
+		if !ok || h.state().Share == nil {
+			t.Fatalf("no share to start: %+v %v", s, ok)
+		}
+		h.optedOut = true
+		if a := r.sync("gw-1", h); a == nil || a.Return == nil || a.Return.ShareSeq != s.ShareSeq || !h.state().Returned {
+			t.Fatalf("an opted-out holder was not asked back: answer %+v, holder %+v", a, h.state())
+		}
+		r.sync("gw-1", h) // the ack is proposed
+		r.sync("gw-1", h) // and answered
+		for i := 0; i < 3; i++ {
+			r.sync("gw-1", h)
+		}
+		if _, ok := r.issued(h.id); ok || h.state().Share != nil {
+			t.Fatalf("an opted-out holder holds a share: %+v", h.state())
+		}
+		r.checkLedger()
+	})
+	t.Run("no share after the shutdown return", func(t *testing.T) {
+		r := newCLRig(t)
+		h := newHolder(t, gen)
+		r.grant(100)
+		r.sync("gw-1", h)
+		r.sync("gw-1", h)
+		if out := h.shutdownReturn(context.Background(), func(context.Context) bool { r.sync("gw-1", h); return true }); out != "acked" {
+			t.Fatalf("shutdown return = %q", out)
+		}
+		// The sync loop runs on through the drain.
+		for i := 0; i < 4; i++ {
+			r.sync("gw-1", h)
+		}
+		if s, ok := r.issued(h.id); ok || h.state().Share != nil {
+			t.Fatalf("a share was issued after the shutdown return: %+v, holder %+v", s, h.state())
+		}
+		r.checkLedger()
+	})
+	t.Run("a holder id under another gateway", func(t *testing.T) {
+		r := newCLRig(t)
+		h := newHolder(t, gen)
+		r.grant(100)
+		r.sync("gw-1", h)
+		r.sync("gw-1", h)
+		s, ok := r.issued(h.id)
+		if !ok {
+			t.Fatal("no share to start")
+		}
+		before := cutoffProposalCount("gateway_mismatch")
+		// The same holder id on gw-2's session, holding nothing, and then
+		// claiming to return the share with no records.
+		if a := r.answer("gw-2", LinkCutoffReport{HolderID: h.id, Build: fsmOpsVersion}); a != nil {
+			t.Fatalf("gw-2 got gw-1's share: %+v", a)
+		}
+		ret := LinkCutoffReport{HolderID: h.id, Build: fsmOpsVersion, Held: &LinkCutoffHeld{Generation: gen,
+			GrantID: s.GrantID, ShareSeq: s.ShareSeq, Returned: true}}
+		if a := r.answer("gw-2", ret); a != nil {
+			t.Fatalf("gw-2's return was answered: %+v", a)
+		}
+		if got, ok := r.issued(h.id); !ok || got != s {
+			t.Fatalf("gw-2's return moved gw-1's share: %+v %v", got, ok)
+		}
+		if got := cutoffProposalCount("gateway_mismatch") - before; got != 2 {
+			t.Fatalf("gateway_mismatch counted %d, want 2", got)
+		}
+		// gw-1's own session still gets its share.
+		if a := r.sync("gw-1", h); a == nil || a.Share == nil || a.Share.ShareSeq != s.ShareSeq {
+			t.Fatalf("gw-1 lost its share: %+v", a)
+		}
+	})
+}
+
 // TestCutoffLinkIssueRules: no share without each of 2.2's conditions.
 func TestCutoffLinkIssueRules(t *testing.T) {
 	cases := []struct {
@@ -922,10 +1005,60 @@ func TestCutoffShutdownReturn(t *testing.T) {
 		}
 		return 0
 	}
+	offer := func(h *cutoffHolder, seq uint64) {
+		h.take("orch-1", linkSessionAnswer{LinkInfo: LinkInfo{NodeID: "orch-1", LeaderID: "orch-1"},
+			Cutoff: &LinkCutoffAnswer{Share: &LinkCutoffShare{CutoffShare: CutoffShare{HolderID: h.id, GrantID: 2, ShareSeq: seq}, Generation: gen}}})
+	}
+	ack := func(h *cutoffHolder, seq uint64) {
+		h.take("orch-1", linkSessionAnswer{LinkInfo: LinkInfo{NodeID: "orch-1", LeaderID: "orch-1"},
+			Cutoff: &LinkCutoffAnswer{Acked: &CutoffShareRef{HolderID: h.id, ShareSeq: seq}}})
+	}
+	// stopped: the holder asks for no share, and one that still comes is
+	// taken only to be handed back.
+	stopped := func(t *testing.T, h *cutoffHolder, seq uint64) {
+		t.Helper()
+		if rep := h.report(true); !rep.OptedOut {
+			t.Fatalf("a stopping holder asked for a share: %+v", rep)
+		}
+		offer(h, seq)
+		if st := h.state(); st.Share == nil || st.Share.ShareSeq != seq || !st.Returned || !st.Final {
+			t.Fatalf("a share offered after the stop is spendable: %+v", st)
+		}
+	}
 	t.Run("nothing held", func(t *testing.T) {
 		h := newHolder(t, gen)
-		if out := h.shutdownReturn(context.Background(), func(context.Context) bool { t.Fatal("synced"); return false }); out != "" {
-			t.Fatalf("outcome %q", out)
+		calls := 0
+		out := h.shutdownReturn(context.Background(), func(context.Context) bool {
+			calls++
+			if rep := h.report(true); !rep.OptedOut {
+				t.Errorf("the stop was not reported: %+v", rep)
+			}
+			return true
+		})
+		if out != "" || calls != 1 {
+			t.Fatalf("outcome %q after %d syncs, want \"\" after 1", out, calls)
+		}
+		stopped(t, h, 9)
+	})
+	t.Run("an issue in flight", func(t *testing.T) {
+		h := newHolder(t, gen)
+		before := count("acked")
+		calls := 0
+		out := h.shutdownReturn(context.Background(), func(context.Context) bool {
+			calls++
+			switch calls {
+			case 1:
+				offer(h, 7) // the issue lands after the stop
+			case 2:
+				if rep := h.report(true); rep.Held == nil || !rep.Held.Returned || rep.Held.ShareSeq != 7 {
+					t.Errorf("the share that came was not returned: %+v", rep.Held)
+				}
+				ack(h, 7)
+			}
+			return true
+		})
+		if out != "acked" || count("acked")-before != 1 || h.state().Share != nil {
+			t.Fatalf("outcome %q, state %+v", out, h.state())
 		}
 	})
 	t.Run("acked", func(t *testing.T) {
@@ -939,14 +1072,16 @@ func TestCutoffShutdownReturn(t *testing.T) {
 				t.Errorf("synced before the return was written: %+v", rep.Held)
 			}
 			if calls == 2 {
-				h.take("orch-1", linkSessionAnswer{LinkInfo: LinkInfo{NodeID: "orch-1", LeaderID: "orch-1"},
-					Cutoff: &LinkCutoffAnswer{Acked: &CutoffShareRef{HolderID: h.id, ShareSeq: 7}}})
+				ack(h, 7)
 			}
 			return true
 		})
 		if out != "acked" || count("acked")-before != 1 || h.state().Share != nil {
 			t.Fatalf("outcome %q, state %+v", out, h.state())
 		}
+		// The sync loop runs on through the drain: after the ack the
+		// holder takes no share it could exit holding.
+		stopped(t, h, 8)
 	})
 	t.Run("timeout", func(t *testing.T) {
 		h := hold(t)

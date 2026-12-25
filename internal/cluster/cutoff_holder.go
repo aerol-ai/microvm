@@ -98,6 +98,12 @@ type cutoffHolder struct {
 
 	mu sync.Mutex
 	st cutoffShareState
+	// stopping is set when the shutdown return starts, and never cleared:
+	// the sync loop runs on through the daemon's drain, so from then on the
+	// report asks for no share, and a share that still arrives (an issue
+	// that was in flight) is taken already returned. Memory only: a new
+	// process is a new pod.
+	stopping bool
 	// acked is closed when a returned share's ack lands; a new channel
 	// takes its place.
 	acked chan struct{}
@@ -210,7 +216,9 @@ func (h *cutoffHolder) saveLocked(st cutoffShareState) error {
 func (h *cutoffHolder) report(toLeader bool) *LinkCutoffReport {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	r := &LinkCutoffReport{HolderID: h.id, OptedOut: h.optedOut, Build: h.build}
+	// A stopping holder asks for no share as an opted-out one does, and
+	// the leader asks back any share it still holds.
+	r := &LinkCutoffReport{HolderID: h.id, OptedOut: h.optedOut || h.stopping, Build: h.build}
 	if s := h.st.Share; s != nil {
 		r.Held = &LinkCutoffHeld{Generation: s.Generation, GrantID: s.GrantID, ShareSeq: s.ShareSeq,
 			Returned: h.st.Returned, Final: h.st.Final, Made: len(h.st.Records)}
@@ -295,6 +303,12 @@ func (h *cutoffHolder) takeShareLocked(s LinkCutoffShare) {
 	}
 	cp := s
 	st := cutoffShareState{HolderID: h.id, Share: &cp, Last: &mark}
+	if h.stopping {
+		// An issue that was in flight when the shutdown return began: taken
+		// only to be handed back, so the cell stops counting it before
+		// this pod exits.
+		st.Returned, st.Final = true, true
+	}
 	if err := h.saveLocked(st); err != nil {
 		h.warn("cut-off holder: share not taken", "error", err)
 	}
@@ -355,19 +369,25 @@ func (h *cutoffHolder) ackedLocked(a CutoffShareRef) {
 // sync runs one exchange with the leader and reports whether it reached
 // one; the answer goes through take as any sync answer does. It answers
 // how the return ended, or "" when there was nothing to return.
+//
+// The holder stops first, held share or not: the sync loop runs on
+// through the daemon's drain, and without the stop it would take a new
+// share after the ack and exit holding it. With nothing held, one
+// exchange still runs: it tells the leader the holder stops, and a share
+// an issue in flight hands over is taken returned and waited on as a
+// held one is.
 func (h *cutoffHolder) shutdownReturn(ctx context.Context, sync func(ctx context.Context) bool) string {
 	h.mu.Lock()
-	cur := h.st.Share
-	if cur == nil {
-		h.mu.Unlock()
-		return ""
+	h.stopping = true
+	if cur := h.st.Share; cur != nil {
+		// Written before anything is sent: from here this gateway never
+		// spends from the share, even if it does not exit.
+		if !h.returnLocked(CutoffShareRef{HolderID: h.id, ShareSeq: cur.ShareSeq}, true) {
+			h.mu.Unlock()
+			return ""
+		}
 	}
-	// Written before anything is sent: from here this gateway never
-	// spends from the share, even if it does not exit.
-	if !h.returnLocked(CutoffShareRef{HolderID: h.id, ShareSeq: cur.ShareSeq}, true) {
-		h.mu.Unlock()
-		return ""
-	}
+	held := h.st.Share != nil
 	acked := h.acked
 	h.mu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, CutoffShutdownReturnWait)
@@ -384,6 +404,14 @@ func (h *cutoffHolder) shutdownReturn(ctx context.Context, sync func(ctx context
 			cutoffShutdownReturns.Add("acked", 1)
 			return "acked"
 		default:
+		}
+		if !held {
+			h.mu.Lock()
+			held = h.st.Share != nil
+			h.mu.Unlock()
+			if !held {
+				return ""
+			}
 		}
 		select {
 		case <-acked:

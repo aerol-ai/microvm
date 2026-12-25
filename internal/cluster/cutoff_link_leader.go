@@ -64,7 +64,10 @@ var (
 	cutoffSharesSilent = new(expvar.Int)
 	// cutoffLinkProposals is aerolvm_cutoff_share_proposals_total{key}:
 	// the share ops this leader proposed from the link, by op and result
-	// ("issue", "ack", "expire", and "<op>_refused" or "<op>_failed").
+	// ("issue", "ack", "expire", and "<op>_refused" or "<op>_failed"), and
+	// the reports it answered with nothing: "report_refused" (malformed)
+	// and "gateway_mismatch" (a holder id whose share is another
+	// gateway's).
 	cutoffLinkProposals = expvar.NewMap("aerolvm_cutoff_share_proposals_total")
 )
 
@@ -209,6 +212,16 @@ func (l *cutoffLinkLeader) answer(gw string, r LinkCutoffReport) *LinkCutoffAnsw
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.newTermLocked(term, now)
+	if v.share != nil && v.share.GatewayID != gw {
+		// The share was issued to this holder id under another gateway. A
+		// holder id is only a claim, so this session neither gets the share
+		// nor returns it (an ack here could drop the other gateway's records
+		// from U), and leaves that holder's sync times alone. The share
+		// stays counted until it is returned on its own gateway's session,
+		// or expires.
+		cutoffLinkProposals.Add("gateway_mismatch", 1)
+		return nil
+	}
 	seen := l.holders[r.HolderID]
 	if seen == nil || seen.gatewayID != gw {
 		seen = &cutoffHolderSeen{gatewayID: gw, firstSeen: now}
@@ -261,14 +274,17 @@ func (l *cutoffLinkLeader) answer(gw string, r LinkCutoffReport) *LinkCutoffAnsw
 }
 
 // returnWantedLocked reports whether the holder should return the share
-// it holds (2.2, "Return by ack"): the grant was deleted or changed, the
-// holder made creates from it (a cut happened), its share is above the
-// target now (a gateway was admitted), or a newer pod holds its gateway
-// id (two pods under one node id, round 4 P3-5). The FSM's ack takes the
-// records whenever it comes, so asking early is only churn, never a loss.
+// it holds (2.2, "Return by ack"): the holder opted out or is stopping,
+// the grant was deleted or changed, the holder made creates from it (a cut
+// happened), its share is above the target now (a gateway was admitted),
+// or a newer pod holds its gateway id (two pods under one node id, round 4
+// P3-5). The FSM's ack takes the records whenever it comes, so asking
+// early is only churn, never a loss.
 func (l *cutoffLinkLeader) returnWantedLocked(gw string, r LinkCutoffReport, v cutoffLinkView, now time.Time) bool {
 	s := v.share
 	switch {
+	case r.OptedOut:
+		return true
 	case v.grant == nil || s.GrantID != v.grantID:
 		return true
 	case r.Held != nil && r.Held.ShareSeq == s.ShareSeq && r.Held.Made > 0:
