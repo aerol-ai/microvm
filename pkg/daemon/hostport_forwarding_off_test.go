@@ -20,6 +20,8 @@ import (
 
 // kernelRules is an iptables stand-in holding the rules an earlier boot
 // wrote. Clear only reads and deletes, so any other write fails the test.
+// It stands in for conntrack too (flushConntrack): the real flush needs
+// CAP_NET_ADMIN, which a CI runner's test process does not have.
 type kernelRules struct {
 	t      *testing.T
 	mu     sync.Mutex
@@ -85,6 +87,14 @@ func (k *kernelRules) Delete(table, chain string, spec ...string) error {
 	return errors.New("no such rule")
 }
 
+// flushConntrack logs the flush into the same list as the deletes.
+func (k *kernelRules) flushConntrack(hp int) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	*k.log = append(*k.log, fmt.Sprintf("flush %d", hp))
+	return nil
+}
+
 func (k *kernelRules) write(op string) error {
 	k.t.Errorf("a node with SB_HOSTPORT_FORWARDING=false called %s", op)
 	return errors.New(op)
@@ -138,14 +148,22 @@ func (s *orderService) RollbackIngressProxyRouting(_ context.Context, fwd servic
 	return nil
 }
 
-// flagOffNode sets this process's CAP_NET_ADMIN and iptables for a test.
+// flagOffNode sets this process's CAP_NET_ADMIN, iptables and conntrack for
+// a test, so it never touches the host's.
 func flagOffNode(t *testing.T, netAdmin bool, backend hostport.Backend, backendErr error) *int {
 	t.Helper()
 	built := 0
-	oldCap, oldBackend := processHasNetAdmin, newIPTablesBackend
+	oldCap, oldBackend, oldFlush := processHasNetAdmin, newIPTablesBackend, flushConntrack
 	processHasNetAdmin = func() bool { return netAdmin }
 	newIPTablesBackend = func() (hostport.Backend, error) { built++; return backend, backendErr }
-	t.Cleanup(func() { processHasNetAdmin, newIPTablesBackend = oldCap, oldBackend })
+	flushConntrack = func(hp int) error {
+		t.Errorf("flushed conntrack for %d with no kernel stand-in", hp)
+		return errors.New("no conntrack stand-in")
+	}
+	if k, ok := backend.(*kernelRules); ok {
+		flushConntrack = k.flushConntrack
+	}
+	t.Cleanup(func() { processHasNetAdmin, newIPTablesBackend, flushConntrack = oldCap, oldBackend, oldFlush })
 	return &built
 }
 
@@ -209,9 +227,9 @@ func TestHostPortForwardingOffRemovesAnEarlierBootsRules(t *testing.T) {
 		wantError  string
 	}{
 		{name: "routing on: removed, then engaged", routing: true,
-			wantLog: "delete,delete,delete,delete,delete,delete,start,commit", wantMarker: true},
+			wantLog: "delete,delete,delete,delete,delete,delete,flush 22000,flush 22001,start,commit", wantMarker: true},
 		{name: "routing off: the rollback removes them", routing: false,
-			wantLog: "rollback,delete,delete,delete,delete,delete,delete", wantMarker: false},
+			wantLog: "rollback,delete,delete,delete,delete,delete,delete,flush 22000,flush 22001", wantMarker: false},
 		{name: "routing on, a delete fails: not engaged, marker kept", routing: true, failOn: "Delete",
 			wantLog: "rollback", wantMarker: true, wantLeft: 6, wantError: "could not be removed"},
 		{name: "routing off, a delete fails: marker kept", routing: false, failOn: "Delete",

@@ -269,7 +269,7 @@ func staleHostPortRules(ctx context.Context, cfg config.Config, helper *rootclie
 			return fmt.Errorf("iptables is unavailable: %w", err)
 		}}
 	}
-	return staleRulesForwarder{clear: hostport.New(backend, hostport.FlushConntrack).Clear}
+	return staleRulesForwarder{clear: hostport.New(backend, flushConntrack).Clear}
 }
 
 // staleRulesForwarder removes the host-port rules an earlier boot wrote,
@@ -294,6 +294,11 @@ func (s staleRulesForwarder) Reconcile(desired map[int]hostport.Target) error {
 // newIPTablesBackend is a seam over hostport.NewIPTablesBackend (tests
 // replace it with an in-memory table).
 var newIPTablesBackend = hostport.NewIPTablesBackend
+
+// flushConntrack is a seam over hostport.FlushConntrack. On Linux it is a
+// real netlink call that needs CAP_NET_ADMIN, so tests replace it along
+// with the iptables backend.
+var flushConntrack = hostport.FlushConntrack
 
 // processHasNetAdmin says whether this process holds CAP_NET_ADMIN, which
 // writing iptables rules needs. False where /proc cannot say (not Linux).
