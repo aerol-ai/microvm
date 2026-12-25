@@ -216,6 +216,7 @@ func TestClassify(t *testing.T) {
 		{"a gateway revoke of the cell's own", fmt.Errorf("%w: unsigned", service.ErrAPITokenRevokeCellOnly), http.StatusForbidden, 0, "", ErrKindOther},
 		{"gateway cannot list a revoke", fmt.Errorf("%w: Secret down", service.ErrAPITokenRevokeUnavailable), http.StatusServiceUnavailable, 5, "", ErrKindOther},
 		{"a gateway revoke past the full list", service.ErrAPITokenRevokedListFull, http.StatusServiceUnavailable, 0, models.ErrorCodeRevokedListFull, ErrKindOther},
+		{"a gateway revoke it cannot check yet", service.ErrAPITokenRevokeUnchecked, http.StatusServiceUnavailable, 5, "", ErrKindOther},
 		{"key revoked", secrets.ErrKeyRevoked, http.StatusServiceUnavailable, 0, models.ErrorCodeKeyRevoked, ErrKindOther},
 		{"key version retired", secrets.ErrKeyVersionRetired, http.StatusServiceUnavailable, 0, models.ErrorCodeKeyVersionRetired, ErrKindOther},
 		{"key store denied", secrets.ErrProviderDenied, http.StatusServiceUnavailable, 0, models.ErrorCodeKeyStoreDenied, ErrKindOther},

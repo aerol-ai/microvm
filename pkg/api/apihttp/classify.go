@@ -484,6 +484,8 @@ func Classify(err error) Classification {
 	case errors.Is(err, service.ErrAPITokenRevokeUnavailable):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Log: true, LogLevel: slog.LevelWarn,
 			Message: service.ErrAPITokenRevokeUnavailable.Error()}
+	case errors.Is(err, service.ErrAPITokenRevokeUnchecked):
+		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Message: service.ErrAPITokenRevokeUnchecked.Error()}
 	case errors.Is(err, service.ErrAPITokensUnavailable):
 		// The write may have committed (a leader change mid-apply): say how
 		// to recover, never the raw cluster error.

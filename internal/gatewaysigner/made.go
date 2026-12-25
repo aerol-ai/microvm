@@ -43,6 +43,10 @@ var (
 	// Only tokens the made list lost add to them (RevokeToken), so only a
 	// run of Secret restores gets here.
 	ErrListFull = errors.New("gateway signer: the revoked list is full")
+	// ErrTokenUnchecked: a revoke of an id neither list holds, while the
+	// gateway could not read the cell's record of it (RevokeToken). Try
+	// again once it can.
+	ErrTokenUnchecked = errors.New("gateway signer: the API token is in neither list, and this gateway has not read the cell's token list to check it")
 )
 
 // AddMade adds the API token id, which expires at expires (Unix seconds),
@@ -84,10 +88,21 @@ func (g *Signer) ForgetMade(ctx context.Context, id string) error {
 // MaxListed (ErrListFull past it). Anything else writes nothing (listed
 // false): a token listed already, or an id with no such record, so no
 // caller can fill the list with ids that were never tokens.
-func (g *Signer) RevokeToken(ctx context.Context, id string, known int64) (listed bool, err error) {
+//
+// checked says the gateway's read could see such a record: its token list
+// was current and it could check the record's signature. A gateway that
+// just started may not have read either yet, and then known 0 says
+// nothing: a lost token would not be listed, while the delete removes its
+// record and the caller hears it is gone. So an id in neither list with
+// known 0 and no check is ErrTokenUnchecked, and nothing is written.
+func (g *Signer) RevokeToken(ctx context.Context, id string, known int64, checked bool) (listed bool, err error) {
 	return g.change(ctx, func(st State, _ time.Time) (State, bool, error) {
 		exp, ok := st.Made[id]
-		if _, revoked := st.Revoked[id]; !ok && (revoked || known <= 0) {
+		_, revoked := st.Revoked[id]
+		if !ok && !revoked && known <= 0 && !checked {
+			return st, false, ErrTokenUnchecked
+		}
+		if !ok && (revoked || known <= 0) {
 			return st, false, nil
 		}
 		if !ok {
