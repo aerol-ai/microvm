@@ -193,7 +193,7 @@ cluster:
 
 - `issuerRef` is your data-plane CA's issuer: it signs your gateways and workers.
 - `ca.crt` must be the root, not the data-plane CA. cert-manager's CA issuer writes the root as `ca.crt` when its Secret's `tls.crt` holds the data-plane CA followed by the root. A node refuses to start when a pin is the root in `ca.crt`.
-- Each list names at least one CA, and no CA is on both. To get a hash:
+- Each list names at least one CA, and no CA is on both. The one exception: a cell [enrolled from Aerol's console](#enroll-a-cell-from-aerols-console) may leave `orchestrator` empty. To get a hash:
 
 ```bash
 openssl x509 -in data-plane-ca.crt -pubkey -noout | openssl pkey -pubin -outform der | sha256sum
@@ -210,6 +210,52 @@ Set `rolePins` before you install. Added to a running cell, they reach only the 
 :::caution[Upgrading a remote cell that has no role pins]
 A remote cell made before role pins joins its nodes with tokens. After you upgrade the operator to this release, the operator refuses that cell: its `AerolCluster` shows phase `Refused`, and the operator makes and changes no pods for it until you fix it. Pods that run keep running. You cannot move a running cell to `externalCA`, so a lab cell sets the lab switch: `cluster.orchestrator.remote.insecureNoRolePins: true` in the chart, or the annotation `aerolvm.io/insecure-no-role-pins: "true"` on the `AerolCluster`. Any other remote cell is made again, with `externalCA` and `rolePins`.
 :::
+
+### Enroll a cell from Aerol's console
+
+When Aerol runs the orchestrator, Aerol's console gives you a one-time **enrollment token**, not a credential. The operator trades the token for the credential. On the way, your root signs the orchestrator's sub-CA, and the operator pins it. So you do not need the orchestrator's hash before you install.
+
+```yaml title="aerolvm-cluster.yaml"
+cluster:
+  externalCA:
+    issuerRef: { kind: ClusterIssuer, name: data-plane-ca }
+    rolePins:
+      dataPlane: ["sha256:<hash of your data-plane CA>"]
+  orchestrator:
+    remote:
+      # apiURL, joinURL and endpoints: as the console gives them.
+      enrollmentTokenSecret: aerolvm-enrollment-token
+      enrollURL: https://<the enrollment URL the console gives>
+      dataPlaneCASecret: data-plane-ca-chain
+      subCAIssuerRef: { kind: ClusterIssuer, name: bank-root }
+```
+
+- `enrollmentTokenSecret` is a Secret whose key `token` is the token. Use it in place of `enrollmentSecret`, never with it.
+- `enrollURL` is where the operator trades the token. The operator trusts it by the system roots.
+- `dataPlaneCASecret` is a Secret whose key `ca.crt` holds your data-plane CA first, then any CA above it, and your root last. The first one must be on `rolePins.dataPlane`. The operator sends them to the cell, so the cell trusts your gateways and workers.
+- `rolePins.orchestrator` may be empty. The operator adds the sub-CA your root signed. `rolePins.dataPlane` is still required.
+
+The `Enrolled` condition on the `AerolCluster` shows how far the trade got:
+
+1. **`Reserved`**: Aerol is still setting up. The operator asks again later.
+2. **`CSRHandedOut`**: the cell has made the sub-CA's key, and its request (a CSR) is here. The operator checks that the CSR asks only for what an orchestrator sub-CA needs: a CA with path length 0, key usage digital signature, certificate sign and CRL sign, server and client authentication only, and no name limits. Then your root signs it:
+   - With `subCAIssuerRef` set, through one cert-manager `CertificateRequest`. Your approver, such as approver-policy, or a person must approve it.
+   - Otherwise, or if the issuer refuses, a person signs. The CSR waits in the Secret `<cluster>-sub-ca-enrollment` under `csr.pem`, and a `SubCAEnrollmentNeedsSigning` Warning event says what to sign. Put the signed PEM certificate there under `signed.pem`, followed by any CA between it and your root.
+
+   The operator checks the certificate the way the cell will. It keeps it, with no key, in the Secret `<cluster>-orchestrator-sub-ca`, pins its key, and hands it back.
+3. **`SignedSubCABack`**: the cell is starting.
+4. **`CellStarting`**: the operator has the credential, in the Secret `<cluster>-enrollment`. From here the cell runs as one made with `enrollmentSecret`. If the cell's edge domain is not your `edge.domain`, the operator refuses it and keeps nothing.
+5. **`Linked`**: a gateway has linked. `Enrolled` is `True`, the token is spent, and you may delete its Secret.
+
+The operator makes no gateway or worker until it has the credential and the pin. The token works until the first link, so a trade that stops anywhere simply runs again.
+
+**Keep the Secrets `<cluster>-enrollment` and `<cluster>-orchestrator-sub-ca`** with your other Secrets and backups. The token cannot be traded twice. If the credential is lost after the first link, the `OrchestratorReachable` condition says `NoEnrollmentCredential`: restore the Secret from your backup, or ask Aerol for a new enrollment credential and put it there under the key `token`. If the sub-CA's Secret is lost, `Enrolled` says `NoOrchestratorPin` and no new gateway or worker starts: restore it, or put the sub-CA's hash in `rolePins.orchestrator`. To replace the token before then, put the new one in the Secret; Aerol stops the old one. After the first link the operator trades no token: a new one gets one `EnrollmentTokenIgnored` event and changes nothing.
+
+If the service refuses the token (it is wrong, replaced, or the reservation ran out), the condition says so, and an `EnrollmentRefused` event asks for a new token from the console.
+
+cert-manager's CA issuer cannot set a path length. The operator takes a sub-CA with none, with a Warning event and a note on the condition: the role pins still keep it from signing a gateway or a worker.
+
+If the trade carries an acme-dns login for your edge name, the operator writes it to the Secret `edge.acmeDNS.loginSecret` names, or to `aerolvm-acme-dns-login` when it names none. The edge uses the login only with `edge.acmeDNS` on, from the Secret its `loginSecret` names. The operator never overwrites a Secret of that name, or `<cluster>-enrollment`, that it did not make. The token, the credential and the login never show in the status or in an event.
 
 ### Renew the orchestrator's sub-CA
 

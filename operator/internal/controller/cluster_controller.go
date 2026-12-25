@@ -93,6 +93,14 @@ type ClusterReconciler struct {
 	Pins *ImagePins
 	// Now is the clock; tests replace it.
 	Now func() time.Time
+	// Enroll makes the enrollment service client (enroll.go); nil calls
+	// it over HTTPS. Tests replace it.
+	Enroll EnrollFactory
+
+	// Each cluster's enrollment memory (enroll.go): when it may trade
+	// next, and the last event it told.
+	enrollMu  sync.Mutex
+	enrollMem map[types.NamespacedName]*enrollMemory
 
 	// When each cluster's operator tokens were last swept
 	// (sweepOperatorTokens).
@@ -158,12 +166,14 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		if apierrors.IsNotFound(err) {
 			r.forgetEdge(req.NamespacedName)
 			r.forgetSubCA(req.NamespacedName)
+			r.forgetEnrollment(req.NamespacedName)
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if c.DeletionTimestamp != nil {
 		r.forgetEdge(req.NamespacedName)
 		r.forgetSubCA(req.NamespacedName)
+		r.forgetEnrollment(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
 	why, reason := refuseSpec(&c), "Unsupported"
@@ -248,6 +258,23 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		logger.Info("pinning release images by digest failed; retrying", "err", err.Error())
 	}
 	var cred Credentials
+	if remote && enrollmentMode(&c) {
+		// The token trade comes first: until it gives the credential,
+		// nothing below can run.
+		pin := enrolledPin(&c)
+		ready, after := r.reconcileEnrollment(ctx, &c)
+		if enrolledPin(&c) != pin {
+			// The sub-CA just signed is the orchestrator's pin from now
+			// on: write the pins file now, not a pass later.
+			if err := r.syncCAPins(ctx, &c); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		if !ready {
+			r.updateStatus(ctx, &c, nodes)
+			return ctrl.Result{RequeueAfter: max(after, time.Second)}, r.Status().Update(ctx, &c)
+		}
+	}
 	if remote {
 		if cred, err = remoteCredentials(ctx, r.Client, &c); err != nil {
 			// Not there yet, most likely: the enrollment Secret comes with
@@ -381,7 +408,7 @@ func refuseSpec(c *v1.AerolCluster) string {
 	if ca := c.Spec.Security.ExternalCA; ca != nil && ca.IssuerRef.Name == "" {
 		return "security.externalCA.issuerRef.name is empty"
 	}
-	if why := checkRolePins(rolePins(c)); why != "" {
+	if why := checkRolePins(rolePins(c), enrollmentMode(c)); why != "" {
 		return why
 	}
 	if len(c.Spec.Zones) == 0 {

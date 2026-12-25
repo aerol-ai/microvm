@@ -49,9 +49,17 @@ func TestCheckRolePins(t *testing.T) {
 		{"twice", &v1.RolePinsSpec{Orchestrator: []string{pinAerol}, DataPlane: []string{pinData, pinData}}, "rolePins.dataPlane lists " + pinData + " twice"},
 		{"both sides", &v1.RolePinsSpec{Orchestrator: []string{pinAerol}, DataPlane: []string{pinData, pinAerol}}, "is in both orchestrator and dataPlane"},
 	} {
-		if got := checkRolePins(tc.p); (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
+		if got := checkRolePins(tc.p, false); (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
 			t.Errorf("%s: checkRolePins = %q, want %q", tc.name, got, tc.want)
 		}
+	}
+	// A token cell pins its sub-CA once the trade has it signed: its own
+	// orchestrator list may be empty, its data-plane list may not.
+	if got := checkRolePins(&v1.RolePinsSpec{DataPlane: []string{pinData}}, true); got != "" {
+		t.Errorf("no orchestrator, awaiting enrollment: checkRolePins = %q, want none", got)
+	}
+	if got := checkRolePins(&v1.RolePinsSpec{}, true); !strings.Contains(got, "rolePins.dataPlane is empty") {
+		t.Errorf("no data plane, awaiting enrollment: checkRolePins = %q", got)
 	}
 	// refuseSpec runs it on any cell with an external CA, remote or not.
 	c := externalCACluster()

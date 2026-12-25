@@ -58,8 +58,41 @@ type RemoteOrchestratorSpec struct {
 	// +optional
 	CABundleSecret *corev1.LocalObjectReference `json:"caBundleSecret,omitempty"`
 	// EnrollmentSecret names a Secret in this namespace whose key "token"
-	// is the operator's credential on the remote cell.
-	EnrollmentSecret corev1.LocalObjectReference `json:"enrollmentSecret"`
+	// is the operator's credential on the remote cell: the lab's and the
+	// manual path. Set it, or enrollmentTokenSecret, not both.
+	// +optional
+	EnrollmentSecret corev1.LocalObjectReference `json:"enrollmentSecret,omitempty"`
+	// EnrollmentTokenSecret names a Secret in this namespace whose key
+	// "token" is the one-time enrollment token from Aerol's console. The
+	// operator trades it at enrollURL (pkg/enrollwire): it has your root
+	// sign the orchestrator's sub-CA (through subCAIssuerRef, or a
+	// person), hands it back, and gets the enrollment credential, which
+	// it keeps in the Secret <cluster>-enrollment: keep that Secret, as
+	// the token cannot be traded twice. The token is spent at the cell's
+	// first link; after that the operator trades no token, reads this
+	// Secret only to say once that a new token there changes nothing,
+	// and the Secret may be deleted. With it,
+	// security.externalCA.rolePins.orchestrator may be empty: the
+	// operator pins the sub-CA it had signed (Secret
+	// <cluster>-orchestrator-sub-ca).
+	// +optional
+	EnrollmentTokenSecret *corev1.LocalObjectReference `json:"enrollmentTokenSecret,omitempty"`
+	// EnrollURL is the enrollment service the token is traded at,
+	// https:// only, checked against the operator's system roots.
+	// Required with enrollmentTokenSecret.
+	// +kubebuilder:validation:Pattern=`^https://[^\s/]+(/.*)?$`
+	// +optional
+	EnrollURL string `json:"enrollURL,omitempty"`
+	// DataPlaneCASecret names a Secret in this namespace whose key
+	// "ca.crt" is PEM: the CA that signs this cell's gateways and workers
+	// (security.externalCA.issuerRef's CA) first, then every CA above it,
+	// your root last. Public certificates only. The operator sends them
+	// with the signed sub-CA: the root becomes the cell's trust anchor
+	// and the first CA its dataPlane role pin, which must be in
+	// security.externalCA.rolePins.dataPlane. Required with
+	// enrollmentTokenSecret.
+	// +optional
+	DataPlaneCASecret *corev1.LocalObjectReference `json:"dataPlaneCASecret,omitempty"`
 	// DataRing is the data plane's key ring (plans/managed-sandbox-plane.md
 	// Phase 4a): it seals the customer's data on the gateways and workers,
 	// and the orchestrator never holds it, so a remote join's answer
@@ -139,6 +172,21 @@ type DataRingSpec struct {
 	// +optional
 	// +kubebuilder:validation:Minimum=0
 	RewrapGeneration int64 `json:"rewrapGeneration,omitempty"`
+}
+
+// EnrollmentStatus is where a remote cell's enrollment stands, as the
+// enrollment service last answered (pkg/enrollwire).
+type EnrollmentStatus struct {
+	// State is the enrollment's state: Reserved, CSRHandedOut,
+	// SignedSubCABack, CellStarting or Linked.
+	// +optional
+	State string `json:"state,omitempty"`
+	// OrchestratorPin is the role pin of the sub-CA the operator had your
+	// root sign: the key hash of the certificate in the Secret
+	// <cluster>-orchestrator-sub-ca. The operator adds it to
+	// security.externalCA.rolePins.orchestrator on every node.
+	// +optional
+	OrchestratorPin string `json:"orchestratorPin,omitempty"`
 }
 
 // DataRingStatus names the data ring a remote cell started with, and the

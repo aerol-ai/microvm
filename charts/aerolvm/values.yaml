@@ -838,8 +838,29 @@ cluster:
       # and gateway join tokens, read the members and the rollout, and run
       # node steps on this install's own nodes.
       enrollmentSecret: ""
+      # In place of enrollmentSecret, for a cell made from Aerol's console:
+      # a Secret in this namespace whose key "token" is the one-time
+      # enrollment token the console gave. The operator trades it at
+      # enrollURL for the credential (kept in Secret
+      # <cluster.name>-enrollment). On the way it has your root sign the
+      # orchestrator's sub-CA, through subCAIssuerRef or a person, and pins
+      # that sub-CA itself, so cluster.externalCA.rolePins.orchestrator may
+      # be empty. The token works until the first gateway links; then the
+      # Secret may be deleted.
+      enrollmentTokenSecret: ""
+      # With enrollmentTokenSecret: the enrollment service the token is
+      # traded at, https://. The console gives it. The operator trusts it
+      # by the system roots.
+      enrollURL: ""
+      # With enrollmentTokenSecret: a Secret in this namespace whose key
+      # "ca.crt" is your data-plane CA (the one
+      # cluster.externalCA.rolePins.dataPlane pins), then any CA above it,
+      # your root last. The operator sends them with the signed sub-CA, so
+      # the cell trusts your gateways and workers.
+      dataPlaneCASecret: ""
       # A Secret in this namespace whose key "ca.crt" is the CA bundle the
-      # operator trusts apiURL by. Empty: the system roots.
+      # operator trusts apiURL by. Empty: the system roots, or with
+      # enrollmentTokenSecret the bundle the trade gave.
       caBundleSecret: ""
       # The data plane's own key ring. It seals what the gateways and
       # workers keep (sandbox env, registry and mount credentials, cluster

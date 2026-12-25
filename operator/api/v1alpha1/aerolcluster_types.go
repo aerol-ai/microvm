@@ -369,11 +369,14 @@ type ExternalCASpec struct {
 // "sha256:<hex>", as `openssl x509 -pubkey -noout | openssl pkey -pubin
 // -outform der | sha256sum` gives it.
 type RolePinsSpec struct {
-	// Orchestrator lists the CAs that may sign a server.
-	// +kubebuilder:validation:MinItems=1
+	// Orchestrator lists the CAs that may sign a server. Empty only on a
+	// remote cell that trades an enrollment token
+	// (orchestrator.remote.enrollmentTokenSecret): the operator adds the
+	// sub-CA it had signed (status.enrollment.orchestratorPin).
 	// +kubebuilder:validation:items:Pattern=`^sha256:[0-9a-f]{64}$`
 	// +listType=set
-	Orchestrator []string `json:"orchestrator"`
+	// +optional
+	Orchestrator []string `json:"orchestrator,omitempty"`
 	// DataPlane lists the CAs that may sign a gateway or a worker.
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:items:Pattern=`^sha256:[0-9a-f]{64}$`
@@ -437,6 +440,10 @@ type AerolClusterStatus struct {
 	// the same limits: the cell says Stuck instead.
 	// +optional
 	CellLimitsRoll *CellLimitsRollStatus `json:"cellLimitsRoll,omitempty"`
+	// Enrollment is where a remote cell's enrollment token trade stands
+	// (orchestrator.remote.enrollmentTokenSecret).
+	// +optional
+	Enrollment *EnrollmentStatus `json:"enrollment,omitempty"`
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
