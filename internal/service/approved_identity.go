@@ -1,8 +1,10 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
+	"slices"
 	"sync"
 	"time"
 
@@ -202,6 +204,10 @@ func (s *Service) approvedIdentityPass(ctx context.Context, a *approvedIdentity)
 			a.lastErr += "; " + errs[1]
 		}
 	}
+	// Lowest first: the cell may be a version ahead of the gateway that
+	// answered, and the newer one offered first would make the older one
+	// a refusal (older), which pages as if a source served a bad file.
+	slices.SortStableFunc(files, func(x, y *cluster.SignInFile) int { return cmp.Compare(x.Version, y.Version) })
 	for _, f := range files {
 		cfg, ap, err := a.files.Offer(identity.ApprovedFile{Version: f.Version, Content: f.Content, Approval: f.Approval}, a.sink.LastGood())
 		if err == nil && cfg != nil {
@@ -241,14 +247,23 @@ func (s *Service) mayUsePathFile(a *approvedIdentity) bool {
 
 // approvedForFeed is what a gateway's feed carries for a reader that uses
 // version above: the whole file when it uses a higher one, else its
-// version alone (0 when the cell holds none), and nothing while it waits
-// for its own first answer.
+// version alone (0 when the cell holds none). It carries nothing while
+// this gateway waits for its own first answer, and nothing while it uses
+// a version below its Secret's floor: a worker has no floor of its own,
+// so a gateway that lags behind an approval would hand a restarted worker
+// the Helm file ("none") or an older version.
 func (s *Service) approvedForFeed(above uint64) *cluster.SignInFile {
 	a := s.gatewaySigning.approved.Load()
 	if a == nil || a.sink.Waiting() {
 		return nil
 	}
 	f, _, ok := a.files.Held()
+	if a.floor != nil {
+		// f.Version is 0 when ok is false: the Helm file.
+		if fl, read := a.floor(); !read || f.Version < fl.Version {
+			return nil
+		}
+	}
 	if !ok {
 		return &cluster.SignInFile{}
 	}

@@ -1312,10 +1312,15 @@ reasons:
    that restarts waits ([Identity waiting](#identity-waiting)). Tell Aerol
    support: the step that approves it again under the new key is not
    built yet.
-2. `parse` during an upgrade can be a node on the older build that does
+2. `older` after a restore of the cell (Aerol restored the orchestrator
+   from a backup, so its state went back) is the cell serving a version
+   below the one the nodes use. That is the check working: the nodes
+   keep their file and do not go back. Ask Aerol support to confirm the
+   restore. With no restore, treat it as in step 4.
+3. `parse` during an upgrade can be a node on the older build that does
    not know a field the newer one wrote. It ends when the node is
    upgraded.
-3. Otherwise treat it as a security incident: only the orchestrator, which
+4. Otherwise treat it as a security incident: only the orchestrator, which
    Aerol runs, serves the approved file to the gateways, and it served a
    file no gateway approved as it stands. Note the version and reason from
    the log and tell Aerol support at once. The node keeps its file, so

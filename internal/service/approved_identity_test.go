@@ -480,3 +480,110 @@ func approvalRefusedMetric() *expvar.Map {
 	m, _ := expvar.Get("aerolvm_identity_approval_refused_total").(*expvar.Map)
 	return m
 }
+
+// setSecretFloor writes version's floor into the gateways' Secret, as the
+// gateway that approved it writes it, and has gw's signer read it.
+func (rc *remoteCell) setSecretFloor(gw *approvedNode, f *cluster.SignInFile) {
+	rc.t.Helper()
+	ctx := context.Background()
+	store, err := gatewaysigner.NewStore(rc.kube, "aerolvm", "c-gateway-signer", rc.ring)
+	if err != nil {
+		rc.t.Fatal(err)
+	}
+	l, err := store.Load(ctx)
+	if err != nil {
+		rc.t.Fatal(err)
+	}
+	next := l.State
+	next.Generation++
+	next.Identity = &gatewaysigner.IdentityFloor{Version: f.Version, ContentSHA256: f.ContentSHA256, Approval: f.Approval}
+	if _, err := store.Save(ctx, l, next); err != nil {
+		rc.t.Fatal(err)
+	}
+	gw.svc.gatewaySigningPass(ctx)
+	if got, ok := gw.svc.gatewaySigner().IdentityFloor(); !ok || got.Version != f.Version {
+		rc.t.Fatalf("the gateway read floor %+v, %v; want version %d", got, ok, f.Version)
+	}
+}
+
+// A gateway answers a worker only once it uses the version its Secret's
+// floor names, or a later one. A worker has no floor, so a gateway that
+// lags behind an approval (it took "none" or version 1 before version 2
+// was approved, and the cell has not served 2 yet, or went back) would
+// otherwise hand a restarted worker the Helm file or version 1.
+func TestApprovedForFeedFollowsTheFloor(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		// cellV1: the cell served version 1 before the floor moved;
+		// cellV2: it serves version 2 after.
+		cellV1, cellV2 bool
+		want           string
+	}{
+		{name: "lagging, holding the Helm file"},
+		{name: "lagging, holding version 1", cellV1: true},
+		{name: "holding the floor", cellV1: true, cellV2: true, want: "Two"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rc := newRemoteCell(t)
+			gw := rc.approvedGateway("gw-1")
+			rc.st.setGateways(gw.svc)
+			key := approvalKeyOf(t, gw.svc)
+			v1, v2 := identityDoc("One"), identityDoc("Two")
+			if tc.cellV1 {
+				rc.st.setSignIn(approvedFile(t, key, approvedTestCell, 0, nil, 1, v1))
+			}
+			gw.pass(ctx)
+			if gw.w.Waiting() {
+				t.Fatal("the gateway waits before the approval")
+			}
+			f2 := approvedFile(t, key, approvedTestCell, 1, v1, 2, v2)
+			rc.setSecretFloor(gw, f2)
+			if tc.cellV2 {
+				rc.st.setSignIn(f2)
+			}
+			gw.pass(ctx)
+			got := gw.svc.approvedForFeed(0)
+			switch {
+			case tc.want == "" && got != nil:
+				t.Fatalf("a gateway below its floor answered %+v", got)
+			case tc.want != "" && (got == nil || got.Version != 2 || len(got.Approval) == 0):
+				t.Fatalf("a gateway at its floor answered %+v, want version 2", got)
+			}
+			wk := rc.approvedWorker()
+			wk.pass(ctx)
+			if inForce(wk) != tc.want || wk.w.Waiting() != (tc.want == "") {
+				t.Fatalf("a restarted worker: %q, waiting %v; want %q", inForce(wk), wk.w.Waiting(), tc.want)
+			}
+		})
+	}
+}
+
+// In one pass a gateway can read the cell's version 4 and another
+// gateway's version 3 (that one has not taken 4 yet). Both are approved:
+// it takes 3, then 4, and counts no refusal, which would page as a
+// critical alert.
+func TestApprovedIdentityOffersLowestFirst(t *testing.T) {
+	ctx := context.Background()
+	rc := newRemoteCell(t)
+	g0 := rc.approvedGateway("gw-0")
+	rc.st.setGateways(g0.svc)
+	key := approvalKeyOf(t, g0.svc)
+	v3, v4 := identityDoc("Three"), identityDoc("Four")
+	rc.st.setSignIn(approvedFile(t, key, approvedTestCell, 2, identityDoc("Two"), 3, v3))
+	g0.pass(ctx)
+	if inForce(g0) != "Three" {
+		t.Fatalf("gw-0: %q", inForce(g0))
+	}
+	g1 := rc.approvedGateway("gw-1")
+	rc.st.setGateways(g0.svc, g1.svc)
+	rc.st.setSignIn(approvedFile(t, key, approvedTestCell, 3, v3, 4, v4))
+	before := mapCount(approvalRefusedMetric(), identity.ApprovalRefusedOlder)
+	g1.pass(ctx)
+	if inForce(g1) != "Four" {
+		t.Fatalf("gw-1: %q, want Four", inForce(g1))
+	}
+	if got := mapCount(approvalRefusedMetric(), identity.ApprovalRefusedOlder); got != before {
+		t.Fatalf("a lagging gateway's version counted %d refusal(s) as older", got-before)
+	}
+}
