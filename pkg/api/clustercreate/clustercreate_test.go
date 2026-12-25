@@ -1588,6 +1588,39 @@ func TestCreateOnSelectedNode_SelfWinsPromoteFailure(t *testing.T) {
 	}
 }
 
+// A local-only create on a paused cell (the facades' path): the promote is
+// its only Raft write and is refused with the pause. The local sandbox is
+// gone, and the API table answers the pause's 503 with its Retry-After.
+func TestCreateOnSelectedNode_LocalCreateWhilePaused(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	stub := &clusterStub{
+		Noop:      cluster.NewNoop("node-a", "http://node-a", ""),
+		recordErr: fmt.Errorf("cluster: fsm apply: %w", cluster.ErrCreatesPaused),
+	}
+	svc, st := newCreateService(t, stub, true)
+	req := models.CreateSandboxRequest{Image: "alpine:3.20", ImageDistributionMode: models.ImageDistributionLocalOnly}
+	_, err := CreateOnSelectedNode(context.Background(), svc, logger, req, "", CreateOptions{})
+	if !errors.Is(err, cluster.ErrCreatesPaused) {
+		t.Fatalf("error = %v, want ErrCreatesPaused", err)
+	}
+	if len(stub.recordCalls) != 1 {
+		t.Fatalf("promotes = %d, want 1", len(stub.recordCalls))
+	}
+	if _, gerr := st.Get(context.Background(), stub.recordCalls[0].sandboxID); !errors.Is(gerr, store.ErrNotFound) {
+		t.Fatalf("the local sandbox after a refused promote: %v, want it rolled back", gerr)
+	}
+	rr := httptest.NewRecorder()
+	if !WriteClassifiedError(rr, err, func(w http.ResponseWriter, status int, _ string, msg string) {
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(msg))
+	}, logger) {
+		t.Fatal("the pause is not in the API table")
+	}
+	if rr.Code != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") != strconv.Itoa(cluster.CreatesPausedRetryAfterSeconds) {
+		t.Fatalf("answer = %d, Retry-After %q; want 503 and %d", rr.Code, rr.Header().Get("Retry-After"), cluster.CreatesPausedRetryAfterSeconds)
+	}
+}
+
 // promoteRetractCount reads one key of aerolvm_cluster_promote_retract_total
 // through the public expvar registry — the map itself is unexported in
 // internal/service, which is the point: retract shapes in this package must

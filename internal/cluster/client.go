@@ -1786,6 +1786,9 @@ func (c *Cluster) applyCommand(ctx context.Context, cmd command) error {
 		if err := c.admitMoveAudit(cmd); err != nil {
 			return err
 		}
+		if err := c.refuseUnreservedPromoteWhilePaused(cmd); err != nil {
+			return err
+		}
 		if cmd.Op == opReserve || cmd.Op == opReserveBatch {
 			return c.applyReservationEncodedLocal(ctx, payload, cmd)
 		}
@@ -1866,6 +1869,9 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 		return err
 	}
 	if err := c.admitMoveAudit(cmd); err != nil {
+		return err
+	}
+	if err := c.refuseUnreservedPromoteWhilePaused(cmd); err != nil {
 		return err
 	}
 	if cmd.Op == opReserve || cmd.Op == opReserveBatch {

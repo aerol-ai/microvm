@@ -536,6 +536,34 @@ func TestCreateSandboxOnSelectedNode_RecordPlacementNameConflict(t *testing.T) {
 	}
 }
 
+// A local-only create on a paused cell: its promote, the only Raft write
+// it makes, is refused with the pause. The local sandbox is rolled back and
+// the caller gets the pause's 503 with its Retry-After, not a 500.
+func TestCreateSandboxOnSelectedNode_LocalCreateWhilePaused(t *testing.T) {
+	rt := &apiRecordingRuntime{}
+	stub := &promoteStubCluster{
+		Noop:      cluster.NewNoop("node-a", "http://node-a", ""),
+		recordErr: fmt.Errorf("cluster: fsm apply: %w", cluster.ErrCreatesPaused),
+	}
+	h, _ := newClusterCreateHarness(t, rt, stub)
+
+	req := models.CreateSandboxRequest{Image: "alpine:3.20", ImageDistributionMode: models.ImageDistributionLocalOnly}
+	rr := httptest.NewRecorder()
+	httpReq := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil)
+	h.createSandboxOnSelectedNode(rr, httpReq, req, "")
+
+	if rr.Code != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") != strconv.Itoa(cluster.CreatesPausedRetryAfterSeconds) {
+		t.Fatalf("status = %d, Retry-After %q; want 503 and %d; body=%s", rr.Code, rr.Header().Get("Retry-After"),
+			cluster.CreatesPausedRetryAfterSeconds, rr.Body.String())
+	}
+	if !strings.Contains(rr.Body.String(), cluster.ErrCreatesPaused.Error()) || strings.Contains(rr.Body.String(), "fsm apply") {
+		t.Fatalf("body = %s, want the pause's fixed words only", rr.Body.String())
+	}
+	if len(stub.recordCalls) != 1 || len(rt.destroyIDs) != 1 {
+		t.Fatalf("promotes %+v, destroys %+v; want one promote and the local create rolled back", stub.recordCalls, rt.destroyIDs)
+	}
+}
+
 func TestClusterCreateWrap_NilClusterUsesCreateSandbox(t *testing.T) {
 	rt := &apiRecordingRuntime{}
 	h, _ := newClusterCreateHarness(t, rt, cluster.NewNoop("node-a", "http://node-a", ""))

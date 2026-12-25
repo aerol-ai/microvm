@@ -266,6 +266,55 @@ func TestCreateControlPauseRefusesNewReservations(t *testing.T) {
 	}
 }
 
+// TestCreateControlPauseRefusesAnUnreservedPromote: a create that made no
+// reservation (a local-only create) writes one entry, its promote, marked
+// QuotaAdmit. While paused that promote is refused for a sandbox with no
+// row, and nothing is written. A reserved create's promote (its row
+// exists), an unmarked promote (boot replay, a failover move) and a re-place
+// of a sandbox that landed before the pause are not refused.
+func TestCreateControlPauseRefusesAnUnreservedPromote(t *testing.T) {
+	f := newPlacementFSM()
+	spec := func(name string) *models.CreateSandboxRequest {
+		return &models.CreateSandboxRequest{Image: "alpine:3.20", Name: name}
+	}
+	promote := func(id string, admit bool) command {
+		return command{Op: opPlace, SandboxID: id, OwnerNodeID: "node-a", IncarnationID: "inc-" + id, Spec: spec(id), QuotaAdmit: admit}
+	}
+	exp := time.Now().Add(time.Hour).Unix()
+	if got := applyDenyLogAt(t, f, 1, command{Op: opReserve, SandboxID: "sb-reserved", OwnerNodeID: "node-a",
+		IncarnationID: "inc-sb-reserved", ExpiresUnix: exp, Spec: spec("sb-reserved")}); got != nil {
+		t.Fatalf("reserve before the pause: %v", got)
+	}
+	if got := applyDenyLogAt(t, f, 2, promote("sb-landed", true)); got != nil {
+		t.Fatalf("a local-only create before the pause: %v", got)
+	}
+	applyDenyLogAt(t, f, 3, ccCmd(0, true, "maintenance", nil))
+
+	if got := applyDenyLogAt(t, f, 4, promote("sb-local", true)); !errors.Is(asError(got), ErrCreatesPaused) {
+		t.Fatalf("a local-only create's promote while paused = %v, want ErrCreatesPaused", got)
+	}
+	if _, ok := f.get("sb-local"); ok {
+		t.Fatal("a refused promote wrote its row")
+	}
+	reservedPromote := command{Op: opPlace, SandboxID: "sb-reserved", OwnerNodeID: "node-a", ExpectedIncarnationID: "inc-sb-reserved", QuotaAdmit: true}
+	if got := applyDenyLogAt(t, f, 5, reservedPromote); got != nil {
+		t.Fatalf("the promote of a create reserved before the pause = %v", got)
+	}
+	if got := applyDenyLogAt(t, f, 6, promote("sb-moved", false)); got != nil {
+		t.Fatalf("an unmarked promote (replay, move) while paused = %v", got)
+	}
+	again := promote("sb-landed", true)
+	again.ExpectedIncarnationID = "inc-sb-landed"
+	if got := applyDenyLogAt(t, f, 7, again); got != nil {
+		t.Fatalf("a re-place of a sandbox that landed before the pause = %v", got)
+	}
+
+	applyDenyLogAt(t, f, 8, ccCmd(3, false, "", nil))
+	if got := applyDenyLogAt(t, f, 9, promote("sb-local", true)); got != nil {
+		t.Fatalf("a local-only create after the resume: %v", got)
+	}
+}
+
 // TestCreateControlReplayAndSnapshot: a replay and a restore give the same
 // record; a snapshot of a cell that never used it carries none, so it
 // writes the snapshot it wrote before, and restoring one clears a record
@@ -401,6 +450,33 @@ func TestSetCreateControlOnALeader(t *testing.T) {
 	if ApplyErrorStatus(err) != http.StatusServiceUnavailable || ApplyErrorRetryAfterSeconds(err) != CreatesPausedRetryAfterSeconds {
 		t.Fatalf("the pause's apply status = %d, Retry-After %d", ApplyErrorStatus(err), ApplyErrorRetryAfterSeconds(err))
 	}
+	// A create that made no reservation (local-only) writes only its
+	// promote; the leader refuses that too, before it proposes it.
+	localSpec := &models.CreateSandboxRequest{Image: "alpine:3.20", ImageDistributionMode: models.ImageDistributionLocalOnly}
+	before := c.raft.raft.LastIndex()
+	err = c.RecordPlacement(WithTeamQuotaAdmission(ctx), "sb-local-only", localSpec, PlacementSecrets{IncarnationID: "inc-local"})
+	if !errors.Is(err, ErrCreatesPaused) {
+		t.Fatalf("a local-only create's promote while paused = %v, want ErrCreatesPaused", err)
+	}
+	if _, ok := c.fsm.get("sb-local-only"); ok {
+		t.Fatal("a local-only create was placed while paused")
+	}
+	if after := c.raft.raft.LastIndex(); after != before {
+		t.Fatalf("a refused promote was proposed: last index %d -> %d", before, after)
+	}
+	// The same promote forwarded to the leader, as another node's create
+	// sends it.
+	fwd, err := encodeCommand(markQuotaAdmit(WithTeamQuotaAdmission(ctx), command{Op: opPlace, SandboxID: "sb-local-fwd",
+		OwnerNodeID: c.SelfNodeID(), IncarnationID: "inc-fwd", Spec: localSpec}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ApplyEncoded(ContextWithApplyPeer(ctx, c.SelfNodeID(), nil), fwd); !errors.Is(err, ErrCreatesPaused) {
+		t.Fatalf("a forwarded local-only promote while paused = %v, want ErrCreatesPaused", err)
+	}
+	if after := c.raft.raft.LastIndex(); after != before {
+		t.Fatalf("a refused forwarded promote was proposed: last index %d -> %d", before, after)
+	}
 
 	// A grant needs a link.
 	grant := ccGrant(20)
@@ -415,6 +491,10 @@ func TestSetCreateControlOnALeader(t *testing.T) {
 	}
 	if evs := rec.events(); len(evs) != 2 || evs[1].Previous.Grant != nil || evs[1].Next.Grant == nil {
 		t.Fatalf("audit events = %+v", evs)
+	}
+	// Resumed: the local-only create goes in.
+	if err := c.RecordPlacement(WithTeamQuotaAdmission(ctx), "sb-local-only", localSpec, PlacementSecrets{IncarnationID: "inc-local"}); err != nil {
+		t.Fatalf("a local-only create after the resume: %v", err)
 	}
 
 	// No peer may forward the op.

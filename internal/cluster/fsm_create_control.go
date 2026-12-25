@@ -306,6 +306,7 @@ func (f *placementFSM) applySetCreateControlLocked(cmd command, index uint64) an
 		}
 	}
 	f.createControl = next
+	f.createsPausedNow.Store(next.Paused)
 	setCreatesPausedGauge(next.Paused)
 	if f.actionLog != nil {
 		f.actionLog.Record(ActionLogEvent{Seq: index, At: next.At, Action: ActionLogCreateControlSet, Actor: next.By,
@@ -334,7 +335,9 @@ func describeCreateControlChange(prev, next CreateControl) string {
 	return strings.Join(parts, "; ")
 }
 
-// checkCreatesPausedLocked is the pause's one read, from the reserve apply.
+// checkCreatesPausedLocked is the pause's binding read, from the apply: the
+// reserve of a new create, and the promote of a create that made no
+// reservation (checkUnreservedPromotePausedLocked).
 func (f *placementFSM) checkCreatesPausedLocked() error {
 	if f.createControl.Paused {
 		return ErrCreatesPaused
@@ -342,10 +345,38 @@ func (f *placementFSM) checkCreatesPausedLocked() error {
 	return nil
 }
 
+// checkUnreservedPromotePausedLocked refuses, while paused, a create that
+// made no reservation. A local-only create (an image or snapshot only this
+// node has, a built image, local_only distribution) boots first and writes
+// one Raft entry, its promote: an opPlace the create marked QuotaAdmit, for
+// a sandbox with no row. Without this read the pause never saw it. Only a
+// marked promote with no row: a reserved create's promote has its row, and
+// boot replay, orphan claims and failover moves are unmarked. The create
+// path rolls the local sandbox back on the error.
+func (f *placementFSM) checkUnreservedPromotePausedLocked(cmd command, exists bool) error {
+	if exists || !cmd.QuotaAdmit {
+		return nil
+	}
+	return f.checkCreatesPausedLocked()
+}
+
+// createsPaused is the pause for the leader's early refusals: no lock (see
+// createsPausedNow). The apply's read is the binding one.
 func (f *placementFSM) createsPaused() bool {
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	return f.createControl.Paused
+	return f.createsPausedNow.Load()
+}
+
+// refuseUnreservedPromoteWhilePaused is the leader's early answer for a
+// create that made no reservation, as admitReservationCommand's is for one
+// that did: a refused create proposes no log entry. Free while not paused.
+func (c *Cluster) refuseUnreservedPromoteWhilePaused(cmd command) error {
+	if cmd.Op != opPlace || !cmd.QuotaAdmit || c.fsm == nil || !c.fsm.createsPaused() {
+		return nil
+	}
+	if _, ok := c.fsm.get(cmd.SandboxID); ok {
+		return nil
+	}
+	return ErrCreatesPaused
 }
 
 func (f *placementFSM) createControlRecord() CreateControl {
@@ -370,6 +401,7 @@ func (f *placementFSM) restoreCreateControlLocked(rec *CreateControl) {
 	if rec != nil {
 		f.createControl = rec.clone()
 	}
+	f.createsPausedNow.Store(f.createControl.Paused)
 	setCreatesPausedGauge(f.createControl.Paused)
 }
 

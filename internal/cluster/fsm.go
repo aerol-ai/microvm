@@ -768,6 +768,10 @@ type placementFSM struct {
 	// createControl is the pause and the cut-off grant
 	// (fsm_create_control.go, snapshotted).
 	createControl CreateControl
+	// createsPausedNow mirrors createControl.Paused for the leader's early
+	// refusals, which run on every create: a read with no lock, so it never
+	// waits behind an apply. Set wherever createControl is.
+	createsPausedNow atomic.Bool
 	// operatorVersion is the release the customer's operator last
 	// reported (operator_skew.go, snapshotted); nil when none did.
 	operatorVersion *OperatorVersionRecord
@@ -1260,6 +1264,9 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 		// incarnation here. Without this the placement came back (C2).
 		if !exists && cmd.RefuseDeletedLifecycle && f.deletedLifecycleRetainedLocked(cmd.SandboxID, cmd.IncarnationID) {
 			return fmt.Errorf("%w: %s incarnation %q", ErrPlacementDeleted, cmd.SandboxID, strings.TrimSpace(cmd.IncarnationID))
+		}
+		if err := f.checkUnreservedPromotePausedLocked(cmd, exists); err != nil {
+			return err
 		}
 		if exists && existing.OwnerNodeID == cmd.OwnerNodeID && cmd.Spec == nil && !cmd.hasSecretUpdate() && !existing.IsReserved() {
 			return nil
