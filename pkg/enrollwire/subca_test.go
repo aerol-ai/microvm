@@ -236,6 +236,13 @@ func TestCheckSubCA(t *testing.T) {
 		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(day),
 	}, p.Root, enrolltest.Key(t).Public(), p.RootKey)
 
+	// A data-plane CA that is a CA but may not sign certificates.
+	dpNoSign := enrolltest.Sign(t, &x509.Certificate{
+		SerialNumber: big.NewInt(17), Subject: pkix.Name{CommonName: "a data plane that may not sign"},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(day),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature,
+	}, p.Root, enrolltest.Key(t).Public(), p.RootKey)
+
 	// CAs with name limits, anywhere in a sign-back.
 	limitedCA := func(cn string, serial int64, parent *x509.Certificate, edit func(*x509.Certificate)) *x509.Certificate {
 		c := &x509.Certificate{
@@ -312,6 +319,7 @@ func TestCheckSubCA(t *testing.T) {
 		{name: "an anchor that is not a CA", back: with(func(b *enrollwire.SignBack) { b.Chain = enrolltest.PEM(leaf) }), want: "the anchor every node trusts, is not a CA"},
 		{name: "an anchor on the sub-CA's own key", back: enrollwire.SignBack{Certificate: enrolltest.PEM(selfSub), Chain: enrolltest.PEM(selfAnchor), DataPlaneCA: enrolltest.PEM(p.DataPlane)}, want: "only through a CA on its own key"},
 		{name: "data-plane CA not a CA", back: with(func(b *enrollwire.SignBack) { b.DataPlaneCA = enrolltest.PEM(leaf) }), want: "dataPlaneCA: its first certificate is not a CA"},
+		{name: "data-plane CA that may not sign certificates", back: with(func(b *enrollwire.SignBack) { b.DataPlaneCA = enrolltest.PEM(dpNoSign) }), want: "dataPlaneCA: its first certificate is not a CA that may sign certificates"},
 		{name: "data-plane CA under another root", back: with(func(b *enrollwire.SignBack) { b.DataPlaneCA = enrolltest.PEM(other.DataPlane) }), want: "dataPlaneCA does not chain to the anchor"},
 		{name: "data-plane CA is the anchor", back: with(func(b *enrollwire.SignBack) { b.DataPlaneCA = enrolltest.PEM(p.Root) }), want: "is the orchestrator sub-CA or a CA above it"},
 		{name: "data-plane CA is an intermediate above the sub-CA", back: enrollwire.SignBack{Certificate: enrolltest.PEM(viaInter), Chain: enrolltest.PEM(inter, p.Root), DataPlaneCA: enrolltest.PEM(inter)}, want: "is the orchestrator sub-CA or a CA above it"},
