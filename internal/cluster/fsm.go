@@ -1309,7 +1309,7 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 	// which made servers disagree once apply stopped reading the clock (C1).
 	f.pruneExpiredPendingReservationsLocked(now)
 	f.applyUnchanged = false
-	f.applyOrigin = changeOriginOf(cmd)
+	f.applyOrigin = changeOriginOf(cmd, f.activeFVValue())
 	res := f.applyOpLocked(cmd, log, now)
 	f.recordStampedActionLocked(cmd, log.Index, res)
 	return res

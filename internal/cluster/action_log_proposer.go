@@ -3,6 +3,8 @@ package cluster
 import (
 	"context"
 	"strings"
+
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // Who proposed a delete the change feeds serve (Phase 4g A2c, decision
@@ -44,10 +46,16 @@ func proposerOp(op opCode) bool {
 	return op == opDelete || op == opBeginDelete || op == opDeleteAPIToken
 }
 
-// changeOriginOf is the origin the change rings keep for cmd, or nil. It
-// reads only the entry, so every server and every replay keeps the same.
-func changeOriginOf(cmd command) *changeOrigin {
-	if cmd.Proposer == "" || !proposerOp(cmd.Op) {
+// changeOriginOf is the origin the change rings keep for cmd, applied at
+// the active version active, or nil. It reads only the entry and the
+// active version at its index, replicated state that never lowers, so
+// every server and every replay keeps the same. Below the gate it is nil
+// whatever the entry says: a leader on an older build commits a forwarded
+// delete as the sender wrote it, so a worker's own "server:<id>" would
+// survive (#2171 review). At the gate every server runs this build, and
+// its leader replaces the value (proposerFor).
+func changeOriginOf(cmd command, active int) *changeOrigin {
+	if cmd.Proposer == "" || !proposerOp(cmd.Op) || active < actionLogOriginFSMOpsVersion {
 		return nil
 	}
 	o := &changeOrigin{proposer: cmd.Proposer}
@@ -88,15 +96,17 @@ func NodeProposer(id string) string { return "node:" + id }
 // mTLS peer of a gateway and which a server sets for its own revoke
 // before it forwards (APITokenWriteRequest.ProposedBy). A customer's
 // revoke at their gateway is "node:<gateway>", so it is not read as the
-// cell's own (#2171 review P2-1). With none, or a value of neither form,
-// the delete is this leader's. Below the gate it is "".
+// cell's own (#2171 review P2-1). With none, or a value of neither form
+// or whose id is not a node id (models.ValidClusterNodeID, which also
+// keeps it free of JSON escapes for the feed's page budget), the delete
+// is this leader's. Below the gate it is "".
 func (c *Cluster) tokenDeleteProposer(cmd command, proposedBy string) string {
 	self := c.proposerFor(cmd, c.nodeID, true)
 	if self == "" {
 		return ""
 	}
 	for _, form := range []func(string) string{ServerProposer, NodeProposer} {
-		if id, ok := strings.CutPrefix(proposedBy, form("")); ok && id != "" {
+		if id, ok := strings.CutPrefix(proposedBy, form("")); ok && models.ValidClusterNodeID(id) {
 			return form(id)
 		}
 	}

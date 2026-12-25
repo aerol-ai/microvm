@@ -270,6 +270,14 @@ func apiTokenEncodedSize(rec *identity.TokenRecord) int {
 	return size
 }
 
+// apiTokenOriginEncodedSize is what a delete's proposer and call id add to
+// its JSON: both keys and both values. Neither needs escaping: the node id
+// in a proposer keeps to models.ValidClusterNodeID (tokenDeleteProposer,
+// proposerFor's certificate names), and the call id is ours.
+func apiTokenOriginEncodedSize(o *changeOrigin) int {
+	return len(`,"proposer":""`) + len(o.proposer) + len(`,"call_id":""`) + len(o.callID)
+}
+
 // page returns up to limit records with id > after, in id order, within the
 // byte budget, plus this server's token version at the time of the read.
 func (s *apiTokenState) page(after string, limit int) identity.TokenPage {
@@ -356,6 +364,10 @@ func (s *apiTokenState) changesSince(since uint64) (identity.TokenChanges, bool)
 			ch.Deleted = true
 			if e.origin != nil {
 				ch.Proposer, ch.CallID = e.origin.proposer, e.origin.callID
+				// Both values and their keys: 65,536 deletes named by a
+				// long node id would pass the mirror's page cap
+				// (identity.MaxMirrorPageBytes) counted at 64 bytes each.
+				size += apiTokenOriginEncodedSize(e.origin)
 			}
 		}
 		if size > budget && len(resp.Changes) > 0 {

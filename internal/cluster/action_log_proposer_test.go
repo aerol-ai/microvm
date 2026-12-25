@@ -76,6 +76,10 @@ func TestTokenDeleteProposer(t *testing.T) {
 		{"a node with no id", gate, opDeleteAPIToken, "node:", "server:lead"},
 		{"a server with no id", gate, opDeleteAPIToken, "server:", "server:lead"},
 		{"neither form", gate, opDeleteAPIToken, "gw1", "server:lead"},
+		{"a node id the grammar refuses", gate, opDeleteAPIToken, "node:gw 1", "server:lead"},
+		{"a node id with a JSON escape", gate, opDeleteAPIToken, "node:gw\"1", "server:lead"},
+		{"the longest node id", gate, opDeleteAPIToken, "node:" + strings.Repeat("g", 128), "node:" + strings.Repeat("g", 128)},
+		{"a node id one byte too long", gate, opDeleteAPIToken, "node:" + strings.Repeat("g", 129), "server:lead"},
 		{"a token write", gate, opPutAPIToken, "node:gw1", ""},
 		{"below the gate, a gateway's revoke", gate - 1, opDeleteAPIToken, "node:gw1", ""},
 	} {
@@ -91,19 +95,24 @@ func TestTokenDeleteProposer(t *testing.T) {
 // The rings keep only what the entry says, and only on a delete they serve.
 func TestChangeOriginOf(t *testing.T) {
 	stamp := &ActionLogEvent{Action: "sandbox.delete", Actor: "ops", CallID: "call_1"}
+	gate := actionLogOriginFSMOpsVersion
 	for _, tc := range []struct {
-		name string
-		cmd  command
-		want *changeOrigin
+		name   string
+		cmd    command
+		active int
+		want   *changeOrigin
 	}{
-		{name: "a stamped delete", cmd: command{Op: opDelete, Proposer: "server:s1", ActionLogStamp: stamp}, want: &changeOrigin{proposer: "server:s1", callID: "call_1"}},
-		{name: "a begin-delete", cmd: command{Op: opBeginDelete, Proposer: "node:w1"}, want: &changeOrigin{proposer: "node:w1"}},
-		{name: "a token delete", cmd: command{Op: opDeleteAPIToken, Proposer: "server:s1", ActionLogStamp: stamp}, want: &changeOrigin{proposer: "server:s1", callID: "call_1"}},
-		{name: "a delete with no proposer", cmd: command{Op: opDelete, ActionLogStamp: stamp}},
-		{name: "a proposer on another op", cmd: command{Op: opPlace, Proposer: "server:s1"}},
+		{name: "a stamped delete", cmd: command{Op: opDelete, Proposer: "server:s1", ActionLogStamp: stamp}, active: gate, want: &changeOrigin{proposer: "server:s1", callID: "call_1"}},
+		{name: "a begin-delete", cmd: command{Op: opBeginDelete, Proposer: "node:w1"}, active: gate, want: &changeOrigin{proposer: "node:w1"}},
+		{name: "a token delete", cmd: command{Op: opDeleteAPIToken, Proposer: "server:s1", ActionLogStamp: stamp}, active: gate + 1, want: &changeOrigin{proposer: "server:s1", callID: "call_1"}},
+		{name: "a delete with no proposer", cmd: command{Op: opDelete, ActionLogStamp: stamp}, active: gate},
+		{name: "a proposer on another op", cmd: command{Op: opPlace, Proposer: "server:s1"}, active: gate},
+		// An older leader commits a sender's value as it came (#2171 review).
+		{name: "below the gate", cmd: command{Op: opDelete, Proposer: "server:s1", ActionLogStamp: stamp}, active: gate - 1},
+		{name: "no active version", cmd: command{Op: opDeleteAPIToken, Proposer: "node:w1"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := changeOriginOf(tc.cmd); !reflect.DeepEqual(got, tc.want) {
+			if got := changeOriginOf(tc.cmd, tc.active); !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("changeOriginOf = %+v, want %+v", got, tc.want)
 			}
 		})
@@ -155,7 +164,9 @@ func TestStampProposalSetsProposer(t *testing.T) {
 
 // The FSM keeps each delete's proposer and call id in its change ring and
 // serves them on the change, only on a change of the same kind; a replay
-// of the same entries serves the same feeds.
+// of the same entries serves the same feeds. Below the gate it serves no
+// proposer, even one the entry carries: a leader on an older build commits
+// a forwarded delete as the sender wrote it (#2171 review).
 func TestChangeFeedsServeTheProposer(t *testing.T) {
 	stamp := func(id string) *ActionLogEvent {
 		return &ActionLogEvent{Action: "sandbox.delete", Actor: "ops", ActorKind: "token", CallID: id}
@@ -166,80 +177,111 @@ func TestChangeFeedsServeTheProposer(t *testing.T) {
 	put := func(rec identity.TokenRecord) command {
 		return command{Op: opPutAPIToken, APIToken: &rec, StampUnixNano: 1}
 	}
-	entries := []command{
-		activeCmd(actionLogOriginFSMOpsVersion, 0, "v1", 1),
-		place("sb1", "w1"), place("sb2", "w1"), place("sb3", "w1"),
-		{Op: opBeginDelete, SandboxID: "sb1", ExpectedOwnerNodeID: "w1", ExpectedOwnerNodeIDSet: true, ExpectedIncarnationID: "inc-sb1",
-			ExpiresUnix: time.Now().Add(time.Hour).Unix(), Proposer: "server:s1", ActionLogStamp: stamp("call_1")},
-		{Op: opDelete, SandboxID: "sb2", ExpectedIncarnationID: "inc-sb2", Proposer: "node:w1"},
-		{Op: opDelete, SandboxID: "sb3", ExpectedIncarnationID: "inc-sb3"},
-		put(tok1), put(tok2), put(tok3),
-		{Op: opDeleteAPIToken, APITokenID: tok1.ID, StampUnixNano: 2, Proposer: "server:s1", ActionLogStamp: stamp("call_t")},
-		{Op: opDeleteAPIToken, APITokenID: tok2.ID, StampUnixNano: 2},
-	}
-	run := func() *placementFSM {
-		f := newPlacementFSM()
-		for i, cmd := range entries {
-			if err, ok := applyDenyLogAt(t, f, uint64(i+1), cmd).(error); ok && err != nil {
-				t.Fatalf("entry %d (op %d): %v", i+1, cmd.Op, err)
+	gate := actionLogOriginFSMOpsVersion
+	for _, at := range []struct {
+		name   string
+		active int // 0: never written
+	}{
+		{"at the gate", gate},
+		{"below the gate", gate - 1},
+		{"no active version", 0},
+	} {
+		t.Run(at.name, func(t *testing.T) {
+			first := place("sb0", "w1")
+			if at.active > 0 {
+				first = activeCmd(at.active, 0, "v1", 1)
 			}
-		}
-		return f
-	}
-	f := run()
+			entries := []command{
+				first,
+				place("sb1", "w1"), place("sb2", "w1"), place("sb3", "w1"),
+				{Op: opBeginDelete, SandboxID: "sb1", ExpectedOwnerNodeID: "w1", ExpectedOwnerNodeIDSet: true, ExpectedIncarnationID: "inc-sb1",
+					ExpiresUnix: time.Now().Add(time.Hour).Unix(), Proposer: "server:s1", ActionLogStamp: stamp("call_1")},
+				{Op: opDelete, SandboxID: "sb2", ExpectedIncarnationID: "inc-sb2", Proposer: "node:w1"},
+				{Op: opDelete, SandboxID: "sb3", ExpectedIncarnationID: "inc-sb3"},
+				put(tok1), put(tok2), put(tok3),
+				{Op: opDeleteAPIToken, APITokenID: tok1.ID, StampUnixNano: 2, Proposer: "server:s1", ActionLogStamp: stamp("call_t")},
+				{Op: opDeleteAPIToken, APITokenID: tok2.ID, StampUnixNano: 2},
+			}
+			run := func() *placementFSM {
+				f := newPlacementFSM()
+				for i, cmd := range entries {
+					if err, ok := applyDenyLogAt(t, f, uint64(i+1), cmd).(error); ok && err != nil {
+						t.Fatalf("entry %d (op %d): %v", i+1, cmd.Op, err)
+					}
+				}
+				return f
+			}
+			f := run()
+			if got := f.activeFVValue(); got != at.active {
+				t.Fatalf("active version %d, want %d", got, at.active)
+			}
+			// named is what the feeds serve for an entry that carries
+			// proposer and call: both at the gate, nothing below it.
+			named := func(proposer, callID string) (string, string) {
+				if at.active < gate {
+					return "", ""
+				}
+				return proposer, callID
+			}
 
-	byID := map[string]PlacementChange{}
-	for _, ch := range f.placementChanges(0).Changes {
-		byID[ch.SandboxID] = ch
-	}
-	for _, tc := range []struct {
-		id               string
-		deleted          bool
-		proposer, callID string
-	}{
-		{id: "sb1", proposer: "server:s1", callID: "call_1"}, // begin-delete: the row stays, deleting
-		{id: "sb2", deleted: true, proposer: "node:w1"},
-		{id: "sb3", deleted: true}, // no proposer: unknown
-	} {
-		ch := byID[tc.id]
-		if ch.Deleted != tc.deleted || ch.Proposer != tc.proposer || ch.CallID != tc.callID {
-			t.Fatalf("%s = %+v, want deleted=%v proposer=%q call=%q", tc.id, ch, tc.deleted, tc.proposer, tc.callID)
-		}
-	}
-	if p := byID["sb1"].Placement; p == nil || !p.IsDeleting() {
-		t.Fatalf("sb1 should be served deleting: %+v", byID["sb1"])
-	}
+			byID := map[string]PlacementChange{}
+			for _, ch := range f.placementChanges(0).Changes {
+				byID[ch.SandboxID] = ch
+			}
+			p1, c1 := named("server:s1", "call_1")
+			p2, _ := named("node:w1", "")
+			for _, tc := range []struct {
+				id               string
+				deleted          bool
+				proposer, callID string
+			}{
+				{id: "sb1", proposer: p1, callID: c1}, // begin-delete: the row stays, deleting
+				{id: "sb2", deleted: true, proposer: p2},
+				{id: "sb3", deleted: true}, // no proposer: unknown
+			} {
+				ch := byID[tc.id]
+				if ch.Deleted != tc.deleted || ch.Proposer != tc.proposer || ch.CallID != tc.callID {
+					t.Fatalf("%s = %+v, want deleted=%v proposer=%q call=%q", tc.id, ch, tc.deleted, tc.proposer, tc.callID)
+				}
+			}
+			if p := byID["sb1"].Placement; p == nil || !p.IsDeleting() {
+				t.Fatalf("sb1 should be served deleting: %+v", byID["sb1"])
+			}
 
-	tokens, _ := f.apiTokens().changesSince(0)
-	toks := map[string]identity.TokenChange{}
-	for _, ch := range tokens.Changes {
-		toks[ch.ID] = ch
-	}
-	for _, tc := range []struct {
-		id               string
-		deleted          bool
-		proposer, callID string
-	}{
-		{id: tok1.ID, deleted: true, proposer: "server:s1", callID: "call_t"},
-		{id: tok2.ID, deleted: true},
-		{id: tok3.ID}, // a write names no proposer
-	} {
-		ch := toks[tc.id]
-		if ch.Deleted != tc.deleted || ch.Proposer != tc.proposer || ch.CallID != tc.callID {
-			t.Fatalf("token %s = %+v, want deleted=%v proposer=%q call=%q", tc.id, ch, tc.deleted, tc.proposer, tc.callID)
-		}
-	}
+			tokens, _ := f.apiTokens().changesSince(0)
+			toks := map[string]identity.TokenChange{}
+			for _, ch := range tokens.Changes {
+				toks[ch.ID] = ch
+			}
+			pt, ct := named("server:s1", "call_t")
+			for _, tc := range []struct {
+				id               string
+				deleted          bool
+				proposer, callID string
+			}{
+				{id: tok1.ID, deleted: true, proposer: pt, callID: ct},
+				{id: tok2.ID, deleted: true},
+				{id: tok3.ID}, // a write names no proposer
+			} {
+				ch := toks[tc.id]
+				if ch.Deleted != tc.deleted || ch.Proposer != tc.proposer || ch.CallID != tc.callID {
+					t.Fatalf("token %s = %+v, want deleted=%v proposer=%q call=%q", tc.id, ch, tc.deleted, tc.proposer, tc.callID)
+				}
+			}
 
-	// Replay: the origin is read from the entry alone, so every server
-	// and every replay serves the same.
-	g := run()
-	if a, b := f.placementChanges(0), g.placementChanges(0); !reflect.DeepEqual(a, b) {
-		t.Fatalf("a replay serves other placement changes:\n%+v\n%+v", a, b)
-	}
-	ta, _ := f.apiTokens().changesSince(0)
-	tb, _ := g.apiTokens().changesSince(0)
-	if !reflect.DeepEqual(ta, tb) {
-		t.Fatalf("a replay serves other token changes:\n%+v\n%+v", ta, tb)
+			// Replay: the origin is read from the entry and the active
+			// version at its index alone, so every server and every replay
+			// serves the same.
+			g := run()
+			if a, b := f.placementChanges(0), g.placementChanges(0); !reflect.DeepEqual(a, b) {
+				t.Fatalf("a replay serves other placement changes:\n%+v\n%+v", a, b)
+			}
+			ta, _ := f.apiTokens().changesSince(0)
+			tb, _ := g.apiTokens().changesSince(0)
+			if !reflect.DeepEqual(ta, tb) {
+				t.Fatalf("a replay serves other token changes:\n%+v\n%+v", ta, tb)
+			}
+		})
 	}
 }
 

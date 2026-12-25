@@ -10,6 +10,7 @@ import (
 	"io"
 	"reflect"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -430,6 +431,50 @@ func TestAPITokenPage(t *testing.T) {
 	}
 	if got := s.expiredBefore(tokenTestEpoch); len(got) != 0 {
 		t.Fatalf("nothing expired yet: %v", got)
+	}
+}
+
+// TestAPITokenFeedPageFitsTheMirrorCap (#2171 review): a full ring of
+// deletes, each named by a node id of the longest length a cluster node id
+// may have (models.ValidClusterNodeID) and carrying a call id, pages under
+// the mirror's cap. Counted at 64 bytes each, all 65,536 went in one page
+// of about 15 MiB, and the mirror refuses a page over 12 MiB.
+func TestAPITokenFeedPageFitsTheMirrorCap(t *testing.T) {
+	s := newAPITokenState()
+	origin := &changeOrigin{proposer: NodeProposer(strings.Repeat("g", 128)), callID: NewActionLogCallID()}
+	for i := 1; i <= apiTokenRingMax; i++ {
+		s.ring.record(uint64(i), fmt.Sprintf("tok_%012x", i), true, 0, origin)
+	}
+	s.last = apiTokenRingMax
+	var cursor uint64
+	seen, pages := 0, 0
+	for {
+		resp, changed := s.changesSince(cursor)
+		if !changed {
+			break
+		}
+		if resp.Resnapshot {
+			t.Fatalf("page %d asks for a resnapshot", pages)
+		}
+		body, err := json.Marshal(resp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(body) > identity.MaxMirrorPageBytes {
+			t.Fatalf("page %d is %d bytes with %d deletes, over the mirror's %d", pages, len(body), len(resp.Changes), identity.MaxMirrorPageBytes)
+		}
+		if len(resp.Changes) > 0 && resp.Changes[0].Proposer != origin.proposer {
+			t.Fatalf("page %d serves proposer %q", pages, resp.Changes[0].Proposer)
+		}
+		seen += len(resp.Changes)
+		pages++
+		cursor = resp.Next
+		if !resp.More {
+			break
+		}
+	}
+	if seen != apiTokenRingMax || cursor != apiTokenRingMax {
+		t.Fatalf("walked %d deletes to %d in %d pages, want %d", seen, cursor, pages, apiTokenRingMax)
 	}
 }
 
