@@ -2717,6 +2717,11 @@ func TestMoveAuditPinOneSlowPinCannotTripABurst(t *testing.T) {
 		{"64 KVM moves after 60 ms holds and one stalled pin", append(repeatHolds(10, ms(60)), budget), kvm, false},
 		{"64 KVM moves after 300 ms holds (the healthy bound) and one stalled pin", append(repeatHolds(10, ms(300)), budget), kvm, false},
 		{"64 KVM moves after the box run's 200 ms holds and one 2 s hold", append(repeatHolds(60, ms(200)), 2*time.Second), kvm, false},
+		// #2113's box hold twice in a row. 2 s is under the budget, so this
+		// row holds moveAuditPinStallHold down from above: each hold is a
+		// stall, and the second counts in full (687.5 ms). With the line at
+		// the budget, neither would be a stall; both would be cut (312.5 ms).
+		{"64 KVM moves after the box run's 200 ms holds and two 2 s holds in a row", append(repeatHolds(60, ms(200)), 2*time.Second, 2*time.Second), kvm, true},
 		{"8 gVisor moves after 400 ms holds and one stalled pin", append(repeatHolds(10, ms(400)), budget), gvisor, false},
 		{"64 KVM moves after two stalled pins in a row", append(repeatHolds(10, ms(60)), budget, budget), kvm, true},
 		{"64 KVM moves after a stalled pin every other pin", append(repeatHolds(10, ms(60)), repeatHolds(3, budget, ms(60))...), kvm, true},
