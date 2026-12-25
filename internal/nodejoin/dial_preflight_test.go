@@ -309,6 +309,11 @@ func TestDialPreflight(t *testing.T) {
 	if r.Checks[0].Peer != nil || r.Checks[2].Peer != nil {
 		t.Fatal("a dial that never reached TLS names a peer")
 	}
+	// The address the TCP dial reached, and none for a dial that reached
+	// none.
+	if host, _, err := net.SplitHostPort(r.Checks[1].Addr); err != nil || host != "127.0.0.1" || r.Checks[0].Addr != "" || r.Checks[2].Addr != "" {
+		t.Fatalf("addrs = %q %q %q", r.Checks[0].Addr, r.Checks[1].Addr, r.Checks[2].Addr)
+	}
 	if p := r.Checks[1].Peer; p.IssuerDN != "CN=cell sub-CA" || len(p.IssuerOrg) != 0 {
 		t.Fatalf("peer issuer = %q %v", p.IssuerDN, p.IssuerOrg)
 	}
@@ -334,12 +339,15 @@ func TestDialPreflight(t *testing.T) {
 		if c.Stage != s.stage || (c.Peer != nil) != s.peer {
 			t.Errorf("%s: stage %q peer %v, want %q %v (%s)", s.target, c.Stage, c.Peer != nil, s.stage, s.peer, c.Detail)
 		}
+		if reached := s.stage == "" || s.stage == DialStageTLS; (c.Addr != "") != reached {
+			t.Errorf("%s: addr %q, TCP reached %v", s.target, c.Addr, reached)
+		}
 	}
 
 	// The real resolver and dialer, on this machine only: localhost and
 	// an IP literal.
 	r = DialPreflight(context.Background(), Dialer{}, DialOptions{Targets: []string{"localhost:" + cellPort, cell}, Insecure: true})
-	if !r.OK() {
+	if !r.OK() || r.Checks[1].Addr != cell {
 		t.Fatalf("the real dialer to loopback = %+v", r.Checks)
 	}
 }

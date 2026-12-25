@@ -48,6 +48,10 @@ type Check struct {
 	// Peer is who answered a dial's TLS handshake (preflight --dial), so
 	// a caller can compare the answers of several addresses.
 	Peer *PeerCert `json:"peer,omitempty"`
+	// Addr is the IP and port a dial's TCP connection reached, so a
+	// caller can hold it against an egress rule this node does not have
+	// yet (aerolvm k8s preflight and the chart's NetworkPolicy).
+	Addr string `json:"addr,omitempty"`
 }
 
 // PeerCert names the certificate a dial was answered with.

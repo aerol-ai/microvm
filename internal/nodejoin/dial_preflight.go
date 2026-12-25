@@ -145,6 +145,7 @@ func (d Dialer) dial(ctx context.Context, target string, o DialOptions) Check {
 		return c
 	}
 	defer conn.Close()
+	c.Addr = conn.RemoteAddr().String()
 	return tlsCheck(ctx, conn, target, host, o, c)
 }
 
