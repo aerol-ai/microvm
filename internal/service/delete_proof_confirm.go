@@ -94,6 +94,27 @@ func (s *Service) confirmDeleteProofsOnce(ctx context.Context) error {
 	return nil
 }
 
+// releaseDeniedDeleteProofs asks this server, when it leads, to end the
+// waits of deleted nodes that the deny's own apply left (it takes only a
+// first batch). The maintenance tick runs it with the record prune, but
+// whatever SB_AUDIT_DELETED_GRACE is: a waiting record outlives the grace.
+func (s *Service) releaseDeniedDeleteProofs(ctx context.Context) {
+	if s == nil || !s.cfg.EnableCluster {
+		return
+	}
+	r, ok := s.Cluster().(cluster.DeniedDeleteProofReleaser)
+	if !ok {
+		return
+	}
+	n, err := r.ReleaseDeniedDeleteProofs(ctx)
+	if err != nil && s.logger != nil {
+		s.logger.Warn("cluster: could not end the delete-record waits of deleted nodes; will retry", "released", n, "error", err)
+	}
+	if n > 0 && s.logger != nil {
+		s.logger.Info("cluster: ended the delete-record waits of deleted nodes", "released", n)
+	}
+}
+
 // holdsLifetime reports whether this node still has a copy of row's
 // lifetime: a local row of that sandbox, not destroyed, whose incarnation
 // is row's or cannot be read. A row with no incarnation could be any

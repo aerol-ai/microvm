@@ -1027,6 +1027,7 @@ func (s *Service) StartSecretDeleteOutboxReconcile(ctx context.Context) {
 		if err := s.pruneClusterAuditACL(ctx); err != nil && s.logger != nil {
 			s.logger.Warn("cluster: retained audit ACL prune failed", "err", err)
 		}
+		s.releaseDeniedDeleteProofs(ctx)
 		s.refreshSecretLifecycleMetrics(ctx)
 		// Publish this node's artifact inventory once at boot: a publish that
 		// failed before the process died has no other retry, and a node whose
@@ -1098,6 +1099,7 @@ func (s *Service) StartSecretDeleteOutboxReconcile(ctx context.Context) {
 				if err := s.pruneClusterAuditACL(ctx); err != nil && s.logger != nil {
 					s.logger.Warn("cluster: retained audit ACL prune failed", "err", err)
 				}
+				s.releaseDeniedDeleteProofs(ctx)
 				// Reconcile ciphertext whose lifecycle placement disappeared after
 				// an owner crashed mid-delete. This periodic pass retires only stale
 				// rows; active ciphertext is re-fanned out by boot/rejoin and holder

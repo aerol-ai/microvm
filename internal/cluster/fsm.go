@@ -750,10 +750,12 @@ type placementFSM struct {
 	auditACLByVersion *btree.BTreeG[auditACLOrder]
 	auditACLByExpiry  *btree.BTreeG[auditACLOrder]
 	// auditACLAwaitByNode indexes the records that wait for a node (their
-	// AwaitNodes), and auditACLAwaiting counts those records. A waiting
-	// record is in neither ordering above. Both are derived from auditACLs
-	// on Restore (delete_proof_await.go).
-	auditACLAwaitByNode map[string]map[string]struct{}
+	// AwaitNodes), in row order, and auditACLAwaiting counts those records.
+	// A waiting record is in neither ordering above. Both are derived from
+	// auditACLs on Restore (delete_proof_await.go). Ordered, so a page read
+	// and a deny's batch walk only the rows they take, not the node's whole
+	// set (100,000 rows took 25-31 ms a page as a set).
+	auditACLAwaitByNode map[string]*btree.BTreeG[DestroyedRow]
 	auditACLAwaiting    int
 
 	// volumes holds replicated platform-volume metadata rows, keyed by
@@ -1100,7 +1102,7 @@ func (f *placementFSM) ensureAuditACLIndexesLocked() {
 		f.auditACLAwaitByNode, f.auditACLAwaiting = nil, 0
 		for key, acl := range f.auditACLs {
 			if len(acl.AwaitNodes) > 0 {
-				f.awaitAuditACLLocked(key, acl)
+				f.awaitAuditACLLocked(acl)
 			} else {
 				ord := auditACLOrderOf(key, acl)
 				f.auditACLByVersion.ReplaceOrInsert(ord)
@@ -1164,7 +1166,7 @@ func (f *placementFSM) putAuditACLLocked(acl AuditACL, cap, awaitMax int64) {
 	}
 	f.auditACLs[key] = acl
 	if len(acl.AwaitNodes) > 0 {
-		f.awaitAuditACLLocked(key, acl)
+		f.awaitAuditACLLocked(acl)
 	} else {
 		ord := auditACLOrderOf(key, acl)
 		f.auditACLByVersion.ReplaceOrInsert(ord)

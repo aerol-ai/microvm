@@ -324,6 +324,130 @@ func TestDenyReleasesDeleteProofs(t *testing.T) {
 	}
 }
 
+// TestDenyReleasesInBatches: a deny takes the node off its first
+// denyReleaseBatch records, in row order, and no more: the rest wait for
+// the leader's confirms in its name (ReleaseDeniedDeleteProofs). A page
+// read after it starts at the first record left.
+func TestDenyReleasesInBatches(t *testing.T) {
+	old := denyReleaseBatch
+	t.Cleanup(func() { denyReleaseBatch = old })
+	denyReleaseBatch = 2
+
+	l := newProofLog(t, deleteProofAwaitFSMOpsVersion)
+	ids := []string{"sb-5", "sb-1", "sb-4", "sb-2", "sb-3"}
+	for _, id := range ids {
+		l.place(id, "w-a")
+		l.del(id, ServerProposer("s-1"), true, 0)
+	}
+	l.must(denyCmd("w-a", 1))
+	for _, id := range ids {
+		acl, _ := l.record(id)
+		wantWait := id != "sb-1" && id != "sb-2"
+		if (acl.AwaitNodes != nil) != wantWait {
+			t.Fatalf("%s waits for %v after the deny; want waiting %v", id, acl.AwaitNodes, wantWait)
+		}
+	}
+	if all, waiting, byVersion, _, nodes := l.indexes(); all != 5 || waiting != 3 || byVersion != 2 || !slices.Equal(nodes, []string{"w-a"}) {
+		t.Fatalf("indexes: all %d waiting %d version %d nodes %v", all, waiting, byVersion, nodes)
+	}
+	if got := l.f.deniedNodesAwaited(); !slices.Equal(got, []string{"w-a"}) {
+		t.Fatalf("denied nodes still waited for: %v", got)
+	}
+	page := l.f.deleteProofsAwaiting("w-a", DestroyedRow{}, 2)
+	if !slices.Equal(page.Rows, []DestroyedRow{rowOf("sb-3"), rowOf("sb-4")}) || !page.More {
+		t.Fatalf("first page after the deny: %+v", page)
+	}
+	// A second deny takes the next batch.
+	l.must(denyCmd("w-a", 2))
+	if _, waiting, _, _, _ := l.indexes(); waiting != 3 {
+		t.Fatalf("a second deny changed the records: waiting %d", waiting)
+	}
+}
+
+// TestReleaseForDeniedNeedsADeny: the leader's release in a node's name
+// (ForDenied) applies only while the FSM holds that node denied at the
+// entry. For a live node it is refused and changes nothing, on every
+// replica and on replay. A deny that records still wait for is not
+// pruned, so the release can always finish.
+func TestReleaseForDeniedNeedsADeny(t *testing.T) {
+	old := denyReleaseBatch
+	t.Cleanup(func() { denyReleaseBatch = old })
+	denyReleaseBatch = 1
+
+	l := newProofLog(t, deleteProofAwaitFSMOpsVersion)
+	for _, id := range []string{"sb-a1", "sb-a2", "sb-a3"} {
+		l.place(id, "w-a")
+		l.del(id, ServerProposer("s-1"), true, 0)
+	}
+	l.place("sb-b", "w-b")
+	l.del("sb-b", ServerProposer("s-1"), true, 0)
+	l.must(denyCmd("w-a", 1))
+	release := func(node string, ids ...string) command {
+		rows := make([]DestroyedRow, 0, len(ids))
+		for _, id := range ids {
+			rows = append(rows, rowOf(id))
+		}
+		cmd := destroyedConfirmCommand(node, rows)
+		cmd.DestroyedConfirm.ForDenied = true
+		return cmd
+	}
+	start := l.i
+	if err, _ := l.apply(release("w-b", "sb-b")).(error); !errors.Is(err, ErrDestroyedConfirmNotDenied) {
+		t.Fatalf("a release for a live node: %v", err)
+	}
+	if acl, _ := l.record("sb-b"); !slices.Equal(acl.AwaitNodes, []string{"w-b"}) {
+		t.Fatalf("a refused release changed sb-b: waits for %v", acl.AwaitNodes)
+	}
+
+	// The deny's batch released sb-a1; two wait. The prune keeps the deny
+	// while they do, even past its expiry.
+	never := int64(1) << 62
+	prune := func() bool {
+		l.f.mu.Lock()
+		defer l.f.mu.Unlock()
+		l.f.pruneDeniedNodesLocked(never)
+		_, denied := l.f.deniedNodes["w-a"]
+		return denied
+	}
+	if !prune() {
+		t.Fatal("the prune dropped a deny that records still wait for")
+	}
+	if res, _ := l.apply(release("w-a", "sb-a2", "sb-a3")).(DestroyedConfirmResult); res.Confirmed != 2 {
+		t.Fatalf("the release for the denied node: %+v", res)
+	}
+	if _, waiting, _, _, nodes := l.indexes(); waiting != 1 || !slices.Equal(nodes, []string{"w-b"}) {
+		t.Fatalf("after the release: waiting %d nodes %v", waiting, nodes)
+	}
+	if prune() {
+		t.Fatal("the prune kept a deny that nothing waits for past its expiry")
+	}
+
+	// Replay from the first release: the same answers on a second replica.
+	replica := newProofLog(t, deleteProofAwaitFSMOpsVersion)
+	replica.awaitMax = l.awaitMax
+	for _, id := range []string{"sb-a1", "sb-a2", "sb-a3"} {
+		replica.place(id, "w-a")
+		replica.del(id, ServerProposer("s-1"), true, 0)
+	}
+	replica.place("sb-b", "w-b")
+	replica.del("sb-b", ServerProposer("s-1"), true, 0)
+	replica.must(denyCmd("w-a", 1))
+	if replica.i != start {
+		t.Fatalf("the replica is at %d, the log at %d", replica.i, start)
+	}
+	if err, _ := replica.apply(release("w-b", "sb-b")).(error); !errors.Is(err, ErrDestroyedConfirmNotDenied) {
+		t.Fatalf("the replica took the release for a live node: %v", err)
+	}
+	replica.apply(release("w-a", "sb-a2", "sb-a3"))
+	for _, id := range []string{"sb-a1", "sb-a2", "sb-a3", "sb-b"} {
+		a, _ := l.record(id)
+		b, _ := replica.record(id)
+		if !slices.Equal(a.AwaitNodes, b.AwaitNodes) {
+			t.Fatalf("%s: %v on the first, %v on the replica", id, a.AwaitNodes, b.AwaitNodes)
+		}
+	}
+}
+
 // TestDeleteProofSafetyCap: past the cap the leader stamped
 // (SB_AUDIT_DELETED_AWAIT_MAX) a delete keeps an ordinary record; a record
 // kept again for a lifetime keeps the nodes the first one waits for, at
@@ -564,6 +688,11 @@ func TestDestroyedConfirmRules(t *testing.T) {
 	}
 	if !peerMayPropose(JoinRoleServer, "s-1", own, st) {
 		t.Fatal("a server may not send a confirm")
+	}
+	forDenied := destroyedConfirmCommand("w-1", []DestroyedRow{rowOf("sb")})
+	forDenied.DestroyedConfirm.ForDenied = true
+	if peerMayPropose(JoinRoleWorker, "w-1", forDenied, st) {
+		t.Fatal("a peer sent the leader's release of a deleted node's records")
 	}
 
 	below := &Cluster{fsm: activeAt(t, deleteProofAwaitFSMOpsVersion-1)}

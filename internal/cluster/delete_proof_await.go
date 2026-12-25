@@ -12,6 +12,9 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/google/btree"
+	"github.com/hashicorp/raft"
+
 	"github.com/aerol-ai/microvm/internal/config"
 )
 
@@ -95,11 +98,21 @@ func awaitMaxOf(cmd command) int64 {
 // ErrDestroyedConfirmInvalid is a confirm with a bad shape.
 var ErrDestroyedConfirmInvalid = errors.New("cluster: invalid destroyed confirm")
 
+// ErrDestroyedConfirmNotDenied refuses a release for a node the cell has
+// not deleted (DestroyedConfirm.ForDenied).
+var ErrDestroyedConfirmNotDenied = errors.New("cluster: a release of a deleted node's delete records names a node that is not deleted")
+
 // DestroyedConfirm carries opConfirmDestroyed: NodeID holds no copy of
 // any of these lifetimes.
 type DestroyedConfirm struct {
 	NodeID string         `json:"node_id"`
 	Rows   []DestroyedRow `json:"rows"`
+	// ForDenied marks the leader's release of a deleted node's records,
+	// in that node's name (ReleaseDeniedDeleteProofs). The apply takes it
+	// only while NodeID is denied in the FSM at that entry, so every
+	// replica and every replay agrees; for a live node it is refused and
+	// changes nothing. A peer cannot send it (peerMayPropose).
+	ForDenied bool `json:"for_denied,omitempty"`
 }
 
 // DestroyedRow is one deleted lifetime.
@@ -187,27 +200,36 @@ func proposerNodeID(p string) string {
 
 // awaitAuditACLLocked indexes a record that waits for its nodes, in place
 // of the two orderings: the cap and the prune never see it.
-func (f *placementFSM) awaitAuditACLLocked(key string, acl AuditACL) {
+func (f *placementFSM) awaitAuditACLLocked(acl AuditACL) {
 	if f.auditACLAwaitByNode == nil {
-		f.auditACLAwaitByNode = make(map[string]map[string]struct{})
+		f.auditACLAwaitByNode = make(map[string]*btree.BTreeG[DestroyedRow])
 	}
+	row := awaitRowOf(acl)
 	for _, node := range acl.AwaitNodes {
 		set := f.auditACLAwaitByNode[node]
 		if set == nil {
-			set = make(map[string]struct{}, 1)
+			set = btree.NewG[DestroyedRow](32, destroyedRowLess)
 			f.auditACLAwaitByNode[node] = set
 		}
-		set[key] = struct{}{}
+		set.ReplaceOrInsert(row)
 	}
 	f.auditACLAwaiting++
 }
+
+// awaitRowOf is a record's row in the node index. Its auditACLKey is the
+// record's key in auditACLs, as for a confirm's rows.
+func awaitRowOf(acl AuditACL) DestroyedRow {
+	return DestroyedRow{SandboxID: strings.TrimSpace(acl.SandboxID), IncarnationID: strings.TrimSpace(acl.IncarnationID)}
+}
+
+func destroyedRowLess(a, b DestroyedRow) bool { return compareDestroyedRows(a, b) < 0 }
 
 // unindexAuditACLLocked drops a record from the index it is in: the node
 // index while it waits, else the two orderings.
 func (f *placementFSM) unindexAuditACLLocked(key string, acl AuditACL) {
 	if len(acl.AwaitNodes) > 0 {
 		for _, node := range acl.AwaitNodes {
-			f.dropAwaitKeyLocked(node, key)
+			f.dropAwaitRowLocked(node, awaitRowOf(acl))
 		}
 		f.auditACLAwaiting--
 		return
@@ -229,10 +251,10 @@ func mergeAwaitNodes(a, b []string) []string {
 	return out
 }
 
-func (f *placementFSM) dropAwaitKeyLocked(node, key string) {
+func (f *placementFSM) dropAwaitRowLocked(node string, row DestroyedRow) {
 	if set := f.auditACLAwaitByNode[node]; set != nil {
-		delete(set, key)
-		if len(set) == 0 {
+		set.Delete(row)
+		if set.Len() == 0 {
 			delete(f.auditACLAwaitByNode, node)
 		}
 	}
@@ -250,7 +272,7 @@ func (f *placementFSM) releaseAwaitNodeLocked(key, node string) bool {
 	if !ok || !slices.Contains(acl.AwaitNodes, node) {
 		return false
 	}
-	f.dropAwaitKeyLocked(node, key)
+	f.dropAwaitRowLocked(node, awaitRowOf(acl))
 	acl.AwaitNodes = slices.DeleteFunc(slices.Clone(acl.AwaitNodes), func(n string) bool { return n == node })
 	if len(acl.AwaitNodes) > 0 {
 		f.auditACLs[key] = acl
@@ -269,20 +291,28 @@ func (f *placementFSM) releaseAwaitNodeLocked(key, node string) bool {
 	return true
 }
 
-// releaseAwaitsOfNodeLocked takes a deleted node off every record: it
-// never comes back to confirm. opDenyNode calls it.
+// denyReleaseBatch bounds how many records one apply takes a deleted node
+// off. All of a node's 100,000 records in the deny's own apply held the
+// FSM lock for about 100 ms; the leader confirms the rest in the node's
+// name, a page per write (ReleaseDeniedDeleteProofs).
+var denyReleaseBatch = 1000 // a var only so tests can lower it
+
+// releaseAwaitsOfNodeLocked takes a deleted node off its first records, in
+// row order, at most denyReleaseBatch: it never comes back to confirm.
+// opDenyNode calls it.
 func (f *placementFSM) releaseAwaitsOfNodeLocked(node string) {
 	set := f.auditACLAwaitByNode[node]
-	if len(set) == 0 {
+	if set == nil {
 		return
 	}
 	f.ensureAuditACLIndexesLocked()
-	keys := make([]string, 0, len(set))
-	for key := range set {
-		keys = append(keys, key)
-	}
-	for _, key := range keys {
-		f.releaseAwaitNodeLocked(key, node)
+	rows := make([]DestroyedRow, 0, min(set.Len(), denyReleaseBatch))
+	set.Ascend(func(r DestroyedRow) bool {
+		rows = append(rows, r)
+		return len(rows) < denyReleaseBatch
+	})
+	for _, r := range rows {
+		f.releaseAwaitNodeLocked(auditACLKey(r.SandboxID, r.IncarnationID), node)
 	}
 }
 
@@ -302,6 +332,11 @@ func (f *placementFSM) applyConfirmDestroyedLocked(cmd command) any {
 	}
 	f.ensureAuditACLIndexesLocked()
 	node := strings.TrimSpace(d.NodeID)
+	if d.ForDenied {
+		if _, denied := f.deniedNodes[node]; !denied {
+			return fmt.Errorf("%w: %s", ErrDestroyedConfirmNotDenied, node)
+		}
+	}
 	for _, row := range d.Rows {
 		if f.releaseAwaitNodeLocked(auditACLKey(row.SandboxID, row.IncarnationID), node) {
 			out.Confirmed++
@@ -319,17 +354,17 @@ func (f *placementFSM) deleteProofsAwaiting(node string, after DestroyedRow, lim
 		limit = MaxDestroyedConfirmRows
 	}
 	f.mu.RLock()
-	set := f.auditACLAwaitByNode[strings.TrimSpace(node)]
-	rows := make([]DestroyedRow, 0, min(len(set), limit+1))
-	for key := range set {
-		acl := f.auditACLs[key]
-		row := DestroyedRow{SandboxID: acl.SandboxID, IncarnationID: acl.IncarnationID}
-		if after.SandboxID == "" || compareDestroyedRows(row, after) > 0 {
-			rows = append(rows, row)
-		}
+	rows := []DestroyedRow{}
+	if set := f.auditACLAwaitByNode[strings.TrimSpace(node)]; set != nil {
+		rows = make([]DestroyedRow, 0, min(set.Len(), limit+1))
+		set.AscendGreaterOrEqual(after, func(r DestroyedRow) bool {
+			if compareDestroyedRows(r, after) > 0 {
+				rows = append(rows, r)
+			}
+			return len(rows) <= limit
+		})
 	}
 	f.mu.RUnlock()
-	slices.SortFunc(rows, compareDestroyedRows)
 	page := DeleteProofsPage{Rows: rows}
 	if len(rows) > limit {
 		page.Rows, page.More = rows[:limit], true
@@ -427,7 +462,7 @@ func (c *Cluster) AwaitsDeleteConfirms() bool {
 	}
 	c.fsm.mu.RLock()
 	defer c.fsm.mu.RUnlock()
-	return len(c.fsm.auditACLAwaitByNode[c.nodeID]) > 0
+	return c.fsm.auditACLAwaitByNode[c.nodeID] != nil
 }
 
 // DeleteProofsAwaiting reads this server's own copy.
@@ -452,6 +487,75 @@ func (c *Cluster) ConfirmDestroyed(ctx context.Context, rows []DestroyedRow) err
 		return fmt.Errorf("cluster: node holds no placement state")
 	}
 	return c.applyCommand(ctx, destroyedConfirmCommand(c.nodeID, rows))
+}
+
+// deniedReleaseMaxPages bounds one ReleaseDeniedDeleteProofs call, over
+// all deleted nodes: 200 pages of MaxDestroyedConfirmRows is 100,000
+// records, the default cap, so one maintenance tick drains a node at the
+// default cap; a larger backlog goes on at the next tick.
+const deniedReleaseMaxPages = 200
+
+// DeniedDeleteProofReleaser is a server whose leader ends the waits of
+// deleted nodes (the service's maintenance tick).
+type DeniedDeleteProofReleaser interface {
+	ReleaseDeniedDeleteProofs(ctx context.Context) (int, error)
+}
+
+// ReleaseDeniedDeleteProofs takes each deleted node off the records that
+// still wait for it, a page per Raft write, until none wait or the call has
+// written deniedReleaseMaxPages pages; it reports how many rows it took the
+// nodes off. The deny's own apply takes only the first denyReleaseBatch,
+// so its lock stays short. The leader releases in the node's name, marked
+// ForDenied: a deleted node never comes back to confirm. Only the leader
+// sends it, as for the prune: one writer, not one per server. It keeps no
+// state of its own: what is left is in the FSM, so after a leader change
+// the next leader's tick goes on from there. A page that takes no record
+// (below the gate, or an index row the apply would not change) moves to
+// the next node, so it cannot loop; so does a node that is no longer
+// denied when the entry applies (a fresh join replaced the deny).
+func (c *Cluster) ReleaseDeniedDeleteProofs(ctx context.Context) (int, error) {
+	if c == nil || c.fsm == nil || c.raft == nil || c.raft.raft == nil || c.raft.raft.State() != raft.Leader {
+		return 0, nil
+	}
+	released, pages := 0, 0
+	for _, node := range c.fsm.deniedNodesAwaited() {
+		for pages < deniedReleaseMaxPages {
+			page := c.fsm.deleteProofsAwaiting(node, DestroyedRow{}, MaxDestroyedConfirmRows)
+			if len(page.Rows) == 0 {
+				break
+			}
+			pages++
+			cmd := destroyedConfirmCommand(node, page.Rows)
+			cmd.DestroyedConfirm.ForDenied = true
+			err := c.applyCommand(ctx, cmd)
+			if errors.Is(err, ErrDestroyedConfirmNotDenied) {
+				break
+			}
+			if err != nil {
+				return released, err
+			}
+			if next := c.fsm.deleteProofsAwaiting(node, DestroyedRow{}, 1); len(next.Rows) > 0 && next.Rows[0] == page.Rows[0] {
+				break
+			}
+			released += len(page.Rows)
+		}
+	}
+	return released, nil
+}
+
+// deniedNodesAwaited are the deleted nodes some record still waits for, in
+// order.
+func (f *placementFSM) deniedNodesAwaited() []string {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	var out []string
+	for node := range f.auditACLAwaitByNode {
+		if _, denied := f.deniedNodes[node]; denied {
+			out = append(out, node)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 func destroyedConfirmCommand(nodeID string, rows []DestroyedRow) command {

@@ -3,10 +3,13 @@ package cluster
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/google/btree"
 )
 
 // TestDeleteProofThroughTheLink: on a real remote cell (Raft, the link,
@@ -71,5 +74,81 @@ func TestDeleteProofThroughTheLink(t *testing.T) {
 	}
 	if got := waits(); got != nil {
 		t.Fatalf("after the worker's confirm the record waits for %v", got)
+	}
+}
+
+// TestReleaseDeniedDeleteProofs: the deny's apply takes a deleted node off
+// only its first records; the leader's release confirms the rest in the
+// node's name through Raft, and stops on a page it cannot change. A server
+// that does not lead sends nothing.
+func TestReleaseDeniedDeleteProofs(t *testing.T) {
+	old := denyReleaseBatch
+	t.Cleanup(func() { denyReleaseBatch = old })
+	denyReleaseBatch = 1
+
+	c, cleanup := newTestCluster(t, "s-1", true, nil)
+	defer cleanup()
+	waitForLeader(t, c, 10*time.Second)
+	writeActiveVersionForTest(t, c)
+	ids := []string{"sb-1", "sb-2", "sb-3", "sb-4"}
+	for _, id := range ids {
+		applyRaftCommand(t, c, command{Op: opPlace, SandboxID: id, OwnerNodeID: "w-a", IncarnationID: "inc-" + id})
+		applyRaftCommand(t, c, command{Op: opDelete, SandboxID: id, ExpectedIncarnationID: "inc-" + id,
+			ExpiresUnix: time.Now().Add(time.Hour).Unix(), Proposer: ServerProposer("s-1"), AwaitOwnerConfirm: true})
+	}
+	// w-b is waited for and not deleted: the release leaves it alone.
+	applyRaftCommand(t, c, command{Op: opPlace, SandboxID: "sb-b", OwnerNodeID: "w-b", IncarnationID: "inc-sb-b"})
+	applyRaftCommand(t, c, command{Op: opDelete, SandboxID: "sb-b", ExpectedIncarnationID: "inc-sb-b",
+		ExpiresUnix: time.Now().Add(time.Hour).Unix(), Proposer: ServerProposer("s-1"), AwaitOwnerConfirm: true})
+	if n := c.fsm.deleteProofsAwaitingCount(); n != 5 {
+		t.Fatalf("%d records wait, want 5", n)
+	}
+	applyRaftCommand(t, c, denyCmd("w-a", time.Now().UnixNano()))
+	if n := c.fsm.deleteProofsAwaitingCount(); n != 4 {
+		t.Fatalf("after the deny %d records wait, want 4 (the batch is 1)", n)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if n, err := (&Cluster{}).ReleaseDeniedDeleteProofs(ctx); n != 0 || err != nil {
+		t.Fatalf("a server with no Raft released %d, %v", n, err)
+	}
+	canceled, stop := context.WithCancel(ctx)
+	stop()
+	if _, err := c.ReleaseDeniedDeleteProofs(canceled); err == nil {
+		t.Fatal("a release whose write failed reported no error")
+	}
+	n, err := c.ReleaseDeniedDeleteProofs(ctx)
+	if err != nil || n != 3 {
+		t.Fatalf("the leader released %d, %v; want 3", n, err)
+	}
+	if got := c.fsm.deniedNodesAwaited(); len(got) != 0 {
+		t.Fatalf("deleted nodes still waited for: %v", got)
+	}
+	if page := c.fsm.deleteProofsAwaiting("w-b", DestroyedRow{}, MaxDestroyedConfirmRows); !slices.Equal(page.Rows, []DestroyedRow{rowOf("sb-b")}) {
+		t.Fatalf("w-b's records: %+v", page)
+	}
+	if n, err := c.ReleaseDeniedDeleteProofs(ctx); n != 0 || err != nil {
+		t.Fatalf("a second release took %d, %v", n, err)
+	}
+	// The leader's own write in a live node's name is refused by the apply.
+	live := destroyedConfirmCommand("w-b", []DestroyedRow{rowOf("sb-b")})
+	live.DestroyedConfirm.ForDenied = true
+	if err := c.applyCommand(ctx, live); !errors.Is(err, ErrDestroyedConfirmNotDenied) {
+		t.Fatalf("a release for a live node: %v", err)
+	}
+	if page := c.fsm.deleteProofsAwaiting("w-b", DestroyedRow{}, MaxDestroyedConfirmRows); len(page.Rows) != 1 {
+		t.Fatalf("the refused release changed w-b's records: %+v", page)
+	}
+
+	// An index row the apply cannot change (no record behind it) stops the
+	// call after one write instead of looping.
+	c.fsm.mu.Lock()
+	ghost := btree.NewG[DestroyedRow](32, destroyedRowLess)
+	ghost.ReplaceOrInsert(rowOf("sb-ghost"))
+	c.fsm.auditACLAwaitByNode["w-a"] = ghost
+	c.fsm.mu.Unlock()
+	if n, err := c.ReleaseDeniedDeleteProofs(ctx); n != 0 || err != nil {
+		t.Fatalf("a page that changes nothing: released %d, %v", n, err)
 	}
 }

@@ -570,7 +570,9 @@ func peerMayPropose(role, sender string, cmd command, st proposalState) bool {
 		// A node speaks only for its own copies: a confirm in another
 		// node's name would end the proof that node needs to destroy a
 		// deleted sandbox it still runs.
-		return cmd.DestroyedConfirm != nil && is(cmd.DestroyedConfirm.NodeID)
+		// ForDenied is the leader's release of a deleted node's records,
+		// never a peer's.
+		return cmd.DestroyedConfirm != nil && is(cmd.DestroyedConfirm.NodeID) && !cmd.DestroyedConfirm.ForDenied
 	case opClaimVolumeReclaim:
 		if !is(cmd.NodeID) || cmd.VolumeReclaim == nil {
 			return false
