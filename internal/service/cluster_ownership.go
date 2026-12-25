@@ -61,6 +61,13 @@ func (s *Service) assertClusterOwnership(ctx context.Context, sandboxes []*model
 		if s.skipCellHeld(sb.ID, cellPathUnplacedRow) {
 			continue
 		}
+		// A create still running places its own sandbox. One that made no
+		// reservation stays marked through its seal and promote (CreateHold):
+		// placed here instead, it would skip the team quota and a create
+		// pause, which only its marked promote is checked against.
+		if s.createsInFlight.running(sb.ID) {
+			continue
+		}
 		if sb.RollbackPending {
 			// The client was told this create failed. Publishing the row
 			// would promote its reservation or place it afresh: the failed

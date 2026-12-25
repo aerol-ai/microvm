@@ -309,6 +309,15 @@ func (h *handlers) createSandboxOnSelectedNode(w http.ResponseWriter, r *http.Re
 		return
 	}
 	defer release()
+	// The create stays marked as running through the seal and promote, so
+	// the reconcile pass cannot place it unmarked in between (CreateHold).
+	createCtx, hold := service.WithCreateHold(createCtx)
+	defer hold.Release()
+	if err := h.deps.Service.RefuseLocalOnlyCreateWhilePaused(createCtx, preferredID); err != nil {
+		setCreateServerTiming(w, createStart, createTiming, h.deps.ContainerEngine)
+		apihttp.WriteStoreAwareError(h.deps.Logger, w, err)
+		return
+	}
 	var resp *models.CreateSandboxResponse
 	if preferredID != "" {
 		resp, err = h.deps.Service.CreateSandboxWithID(createCtx, req, preferredID)

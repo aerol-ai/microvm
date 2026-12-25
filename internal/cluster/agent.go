@@ -228,6 +228,9 @@ type Agent struct {
 	// profiles caches the egress profiles this worker's sandboxes use
 	// (egress_profiles.go): a worker holds no FSM.
 	profiles egressProfileCache
+	// createsPaused remembers a server's pause answer for a while, so a
+	// local-only create is refused before it boots (creates_paused_early.go).
+	createsPaused createsPausedLatch
 	// teamQuotas caches team-quota reads for the start check (team_quotas.go).
 	teamQuotas teamQuotaCache
 	// identityRoles caches the role tags this worker's creates and token
@@ -2309,6 +2312,8 @@ func (a *Agent) doPeerHTTP(ctx context.Context, client *http.Client, endpoint, m
 		if resp.StatusCode == http.StatusServiceUnavailable && strings.Contains(message, ErrCreatesPaused.Error()) {
 			// An admin's pause, for a create entering on a worker or a
 			// gateway: the create path answers it, not a reserve failure.
+			// The worker remembers it for a while (CreatesPausedHint).
+			a.createsPaused.note(time.Now())
 			return ErrCreatesPaused
 		}
 		if resp.StatusCode == http.StatusServiceUnavailable && strings.Contains(message, ErrNoPlacementTarget.Error()) {

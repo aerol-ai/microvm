@@ -3392,7 +3392,7 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 	// address: settleEnforcedEgress checks for a clear in between.
 	// The runtime instance exists before the row: reconcile's orphan sweep
 	// must not take it for a leak until this create has returned.
-	defer s.createsInFlight.begin(sandboxID)()
+	defer s.beginCreate(ctx, sandboxID)()
 	// Settles the early attach on every exit, before the in-flight mark
 	// goes: once the row is stored with the attach joined it owns the
 	// attach; any other exit undoes it (a no-op once a rollback has).
@@ -3852,7 +3852,7 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 	committed := false
 	// The runtime instance exists before the row: reconcile's orphan sweep
 	// must not take it for a leak until this create has returned.
-	defer s.createsInFlight.begin(sandboxID)()
+	defer s.beginCreate(ctx, sandboxID)()
 	// Settles the early attach on every exit, before the in-flight mark
 	// goes (see the container path).
 	defer func() { early.end(committed) }()

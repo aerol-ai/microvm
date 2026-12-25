@@ -150,7 +150,13 @@ type promoteStubCluster struct {
 	deleteErr     error
 	selfNodePanic bool
 	placementInc  string
+	// onRecord runs inside RecordPlacement with the promoted id.
+	onRecord func(string)
+	// pausedHint is what CreatesPausedHint answers (cluster.CreatesPausedHinter).
+	pausedHint bool
 }
+
+func (c *promoteStubCluster) CreatesPausedHint() bool { return c.pausedHint }
 
 func (c *promoteStubCluster) PlacementOf(id string) (cluster.Placement, bool) {
 	if strings.TrimSpace(c.placementInc) == "" {
@@ -191,6 +197,9 @@ func (c *promoteStubCluster) RecordPlacement(ctx context.Context, id string, spe
 	c.recordCalls = append(c.recordCalls, id)
 	c.recordSpecs = append(c.recordSpecs, spec)
 	c.recordMarks = append(c.recordMarks, cluster.TeamQuotaAdmissionMarked(ctx))
+	if c.onRecord != nil {
+		c.onRecord(id)
+	}
 	if incarnationID := strings.TrimSpace(placementSecrets.IncarnationID); incarnationID != "" {
 		c.placementInc = incarnationID
 	}
@@ -568,6 +577,67 @@ func TestCreateSandboxOnSelectedNode_LocalCreateWhilePaused(t *testing.T) {
 	// quota) on a promote with no reservation; the stub refuses whatever.
 	if !stub.recordMarks[0] {
 		t.Fatal("the local-only create's promote carries no WithTeamQuotaAdmission mark")
+	}
+	if h.deps.Service.CreateInFlightForTest(stub.recordCalls[0]) {
+		t.Fatal("the refused create stayed marked as running")
+	}
+}
+
+// A local-only create on a node that can tell creates are paused gets the
+// pause's 503 before it boots: no runtime create, no promote.
+func TestCreateSandboxOnSelectedNode_PausedEarlyBootsNothing(t *testing.T) {
+	rt := &apiRecordingRuntime{}
+	stub := &promoteStubCluster{Noop: cluster.NewNoop("node-a", "http://node-a", ""), pausedHint: true}
+	h, _ := newClusterCreateHarness(t, rt, stub)
+
+	req := models.CreateSandboxRequest{Image: "alpine:3.20", ImageDistributionMode: models.ImageDistributionLocalOnly}
+	rr := httptest.NewRecorder()
+	h.createSandboxOnSelectedNode(rr, httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil), req, "")
+
+	if rr.Code != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") != strconv.Itoa(cluster.CreatesPausedRetryAfterSeconds) {
+		t.Fatalf("status = %d, Retry-After %q; want 503 and %d; body=%s", rr.Code, rr.Header().Get("Retry-After"),
+			cluster.CreatesPausedRetryAfterSeconds, rr.Body.String())
+	}
+	if rt.createCalls != 0 || len(stub.recordCalls) != 0 {
+		t.Fatalf("runtime creates %d, promotes %v; want none", rt.createCalls, stub.recordCalls)
+	}
+}
+
+// The create stays marked as running through its seal and promote, so the
+// reconcile pass cannot place it, unmarked, in between.
+func TestCreateSandboxOnSelectedNode_LocalCreateHeldThroughPromote(t *testing.T) {
+	rt := &apiRecordingRuntime{}
+	stub := &promoteStubCluster{Noop: cluster.NewNoop("node-a", "http://node-a", "")}
+	// With a delete-record grace, a young row with no placement is placed
+	// by the reconcile pass (unplacedRowPlaceable).
+	h, _ := newClusterCreateHarnessWithConfig(t, rt, stub, func(cfg *config.Config) { cfg.AuditDeletedGrace = time.Hour })
+	var heldAtPromote []bool
+	var replayed []int
+	stub.onRecord = func(id string) {
+		heldAtPromote = append(heldAtPromote, h.deps.Service.CreateInFlightForTest(id))
+		// A reconcile pass after the seal, before the promote lands.
+		n, err := h.deps.Service.ReplayClusterOwnership(context.Background())
+		if err != nil {
+			t.Errorf("a reconcile pass during the promote: %v", err)
+		}
+		replayed = append(replayed, n)
+	}
+
+	req := models.CreateSandboxRequest{Image: "alpine:3.20", ImageDistributionMode: models.ImageDistributionLocalOnly}
+	rr := httptest.NewRecorder()
+	h.createSandboxOnSelectedNode(rr, httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil), req, "")
+
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("status = %d; body=%s", rr.Code, rr.Body.String())
+	}
+	if len(heldAtPromote) != 1 || !heldAtPromote[0] {
+		t.Fatalf("marked as running at the promote: %v, want [true]", heldAtPromote)
+	}
+	if len(replayed) != 1 || replayed[0] != 0 {
+		t.Fatalf("a reconcile pass during the promote placed %v sandboxes, want [0]", replayed)
+	}
+	if h.deps.Service.CreateInFlightForTest(stub.recordCalls[0]) {
+		t.Fatal("the mark outlived the create path")
 	}
 }
 

@@ -200,6 +200,7 @@ func TestReplayClusterOwnershipUnplacedRowOutcomes(t *testing.T) {
 		authErr       error
 		remote        bool
 		gen           string
+		inFlight      bool // the create is still running (its seal and promote)
 		want          string
 		wantRecord    string
 		wantErr       bool
@@ -210,6 +211,8 @@ func TestReplayClusterOwnershipUnplacedRowOutcomes(t *testing.T) {
 			want: destroyed, wantRecord: "SYSTEM cluster.unproven_while_away"},
 		{name: "older than the grace on the sole Raft server: placed", grace: time.Hour, createdAt: old, incarnation: "inc-row", sole: true,
 			want: placed},
+		{name: "younger than the grace, its create still running: kept for the create's own promote", grace: time.Hour, createdAt: young,
+			incarnation: "inc-row", inFlight: true, want: kept},
 		{name: "younger than the grace: placed", grace: time.Hour, createdAt: young, incarnation: "inc-row",
 			want: placed},
 		{name: "grace 0 keeps no record, so nothing is destroyed", grace: 0, createdAt: old, incarnation: "inc-row",
@@ -269,6 +272,11 @@ func TestReplayClusterOwnershipUnplacedRowOutcomes(t *testing.T) {
 			// own change. Only a hold that opened counts held_unproven.
 			heldBefore := expvarMapValue(clusterUnplacedRows, unplacedHeldUnproven)
 			heldCounted := func() int64 { return expvarMapValue(clusterUnplacedRows, unplacedHeldUnproven) - heldBefore }
+			if tc.inFlight {
+				hctx, hold := WithCreateHold(ctx)
+				svc.beginCreate(hctx, "sb-row")()
+				defer hold.Release()
+			}
 
 			_, err := svc.ReplayClusterOwnership(ctx)
 			if tc.wantErr != (err != nil) {

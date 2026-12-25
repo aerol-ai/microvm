@@ -214,6 +214,42 @@ func TestCreatesInFlightCountsAndMatchesRoutes(t *testing.T) {
 	}
 }
 
+// TestCreateHoldKeepsTheCreateInFlight: with a hold in ctx, a create's mark
+// outlives the create and ends with the hold, so a cluster create that made
+// no reservation stays marked through its seal and promote; without one,
+// the mark ends with the create, as before.
+func TestCreateHoldKeepsTheCreateInFlight(t *testing.T) {
+	svc := &Service{}
+	ctx := context.Background()
+
+	done := svc.beginCreate(ctx, "plain")
+	if !svc.CreateInFlightForTest("plain") {
+		t.Fatal("a create is not marked while it runs")
+	}
+	done()
+	if svc.CreateInFlightForTest("plain") {
+		t.Fatal("with no hold, the mark outlived the create")
+	}
+
+	held, hold := WithCreateHold(ctx)
+	svc.beginCreate(held, "held")()
+	svc.beginCreate(held, "held")() // a retry inside the same create
+	if !svc.CreateInFlightForTest("held") {
+		t.Fatal("the hold did not keep the create marked after it returned")
+	}
+	hold.Release()
+	if svc.CreateInFlightForTest("held") {
+		t.Fatal("the mark outlived the hold")
+	}
+	hold.Release() // a second release is a no-op
+
+	// A create that begins after the hold was released holds nothing.
+	svc.beginCreate(held, "late")()
+	if svc.CreateInFlightForTest("late") {
+		t.Fatal("a create after Release stayed marked")
+	}
+}
+
 // TestZombieRouteSweepKeepsNewRoutes: the route sweep keeps a route whose
 // sandbox's row was written after the caller read its rows, and one a create
 // in flight installed before its row; a real zombie still goes.
