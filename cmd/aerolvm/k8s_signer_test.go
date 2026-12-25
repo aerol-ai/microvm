@@ -36,6 +36,8 @@ func remoteCellK8s() *fakeK8s {
 	f.pods = strings.Replace(f.pods, k8sPlainGatewaySpec, k8sSignerGatewaySpec, 1)
 	f.roleBindings, f.clusterRoleBindings = k8sSignerBindings, k8sSignerClusterBindings
 	f.roles = map[string]string{"aerolvm-system/prod-gateway-signer": k8sSignerRole}
+	f.health = map[string]string{"prod-gateway-abc": `{"status":"ok","cluster_link":{"state":"up"}}`}
+	f.aerolClusterJSON = map[string]string{"aerolvm-system/prod": `{"spec":{"orchestrator":{"remote":{"enrollmentSecret":{"name":"enroll"}}}}}`}
 	return f
 }
 

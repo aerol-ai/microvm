@@ -907,12 +907,21 @@ workers, the second probe sandbox's worker and those whose AerolNodes
 report the most sandboxes first, and reads only those workers' sandbox
 pods.
 
+On a remote cell, the link rule reads each gateway's `/health` through
+the API server's pod proxy (`pods/proxy`), on the agent container's port,
+and its `cluster_link` state. For a gateway whose link is down, it reads
+the last 500 lines of that gateway's agent log (`pods/log`) for its last
+failed dial. On a cell made from Aerol's console, it reads the
+`AerolCluster`'s `Enrolled` condition, which must be `True` with reason
+`Linked`. A `/health` it cannot read is "not proven", never a pass.
+
 <!-- verify-rules:start -->
 - AerolVM pods found
 - images signed by the AerolVM release workflow
 - no folders mounted from the machine, except a split agent's read-only cgroup tree
 - no Kubernetes API credential in the pods
 - a remote cell's gateways may only read and update their signing Secret
+- a remote cell's gateways hold the link to the control cell
 - no DNS provider token in the pods
 - privileged containers only in the worker pods' runtime and agent
 - each worker pool's privilege mode

@@ -26,7 +26,9 @@ import (
 //
 //   - the gateways dial the link endpoints and the join URL;
 //   - the operator dials the API URL, checked against caBundleSecret or
-//     the system roots, as the operator checks it;
+//     the system roots, as the operator checks it; and, on a cell
+//     installed from Aerol's console, the enrollment URL, against the
+//     system roots, as the operator's trade does (pkg/enrollwire);
 //   - each worker pool runs the worker pod's own preflight container (in
 //     default mode: cgroup v2, the kernel, br_netfilter, KVM or Nitro, and
 //     the runtimes it offers) and dials the join URL;
@@ -91,6 +93,7 @@ const (
 	k8sProbeLink    = "link"
 	k8sProbeJoin    = "join"
 	k8sProbeAPI     = "api"
+	k8sProbeEnroll  = "enroll"
 	k8sProbeClass   = "class"
 )
 
@@ -104,7 +107,21 @@ type k8sProbePod struct {
 	// runtimes is a worker pool's runtimes, for its offers row.
 	runtimes []string
 	caBundle bool
+	// tradedCA is a cell whose operator takes the API URL's CA bundle
+	// from the trade (an enrollment token and no caBundleSecret in the
+	// values; orchestrator.go): before the trade, a certificate signed by
+	// a root the system roots lack only warns.
+	tradedCA bool
+	// rootsWhy says why the API URL was checked against the system roots
+	// though the values name a caBundleSecret: it gave no CA bundle.
+	rootsWhy string
 }
+
+// k8sUnknownAuthority is how Go's x509.UnknownAuthorityError starts, in
+// the detail of sandboxd's dial check (internal/nodejoin): the one TLS
+// failure a CA bundle can fix. Go checks the name and the dates first,
+// so a certificate for the wrong name, or out of date, says so instead.
+const k8sUnknownAuthority = "x509: certificate signed by unknown authority"
 
 // k8sProbeReport is sandboxd preflight's JSON (internal/nodejoin Report),
 // the part the probes read.
@@ -274,6 +291,10 @@ func k8sPlanProbes(r *k8sRendered, image string, caBundle bool) []k8sProbePod {
 	remote := r.remote()
 	join := k8sURLHostPort(k8sDigStr(remote, "joinURL"))
 	api := k8sURLHostPort(k8sDigStr(remote, "apiURL"))
+	enroll := ""
+	if k8sDigStr(remote, "enrollmentTokenSecret", "name") != "" {
+		enroll = k8sURLHostPort(k8sDigStr(remote, "enrollURL"))
+	}
 	var link []string
 	eps, _ := k8sDig(remote, "endpoints").([]any)
 	for _, e := range eps {
@@ -292,17 +313,25 @@ func k8sPlanProbes(r *k8sRendered, image string, caBundle bool) []k8sProbePod {
 		}
 		pods = append(pods, p)
 	}
-	if api != "" {
-		args := k8sDialArgs(false, api)
-		if caBundle {
-			args = append(args, "--ca-file", k8sProbeCAPath+"/ca.crt")
+	if api != "" || enroll != "" {
+		p := k8sProbePod{name: "operator", what: "the operator", place: r.operatorPlace, caBundle: caBundle && api != "",
+			tradedCA: enroll != "" && k8sDigStr(remote, "caBundleSecret", "name") == ""}
+		if api != "" {
+			args := k8sDialArgs(false, api)
+			if caBundle {
+				args = append(args, "--ca-file", k8sProbeCAPath+"/ca.crt")
+			}
+			c := k8sProbeContainer(k8sProbeAPI, image, args...)
+			if caBundle {
+				c["volumeMounts"] = []any{map[string]any{"name": k8sProbeCABundle, "mountPath": k8sProbeCAPath, "readOnly": true}}
+			}
+			p.containers = append(p.containers, c)
 		}
-		c := k8sProbeContainer(k8sProbeAPI, image, args...)
-		if caBundle {
-			c["volumeMounts"] = []any{map[string]any{"name": k8sProbeCABundle, "mountPath": k8sProbeCAPath, "readOnly": true}}
+		if enroll != "" {
+			// The system roots, as the trade checks them: no --ca-file.
+			p.containers = append(p.containers, k8sProbeContainer(k8sProbeEnroll, image, k8sDialArgs(false, enroll)...))
 		}
-		pods = append(pods, k8sProbePod{name: "operator", what: "the operator", place: r.operatorPlace,
-			containers: []map[string]any{c}, caBundle: caBundle})
+		pods = append(pods, p)
 	}
 	pre := k8sTemplateContainer(r.workerTemplate, "initContainers", "preflight")
 	pools, _ := k8sDig(r.cluster, "workerPools").([]any)
@@ -392,19 +421,31 @@ func k8sPreflightProbes(ctx context.Context, env k8sEnv, o k8sPreflightOptions, 
 	}
 	remote := r.remote()
 	var caPEM []byte
+	rootsWhy := ""
 	if s := k8sDigStr(remote, "caBundleSecret", "name"); s != "" && k8sURLHostPort(k8sDigStr(remote, "apiURL")) != "" {
 		// ca.crt is a CA bundle, which is public.
 		raw, err := env.kubectl(ctx, "get", "secret", s, "-n", o.namespace, "-o", `jsonpath={.data.ca\.crt}`)
 		if err == nil {
 			caPEM, err = base64.StdEncoding.DecodeString(string(raw))
 		}
-		if err != nil || len(caPEM) == 0 {
-			// The Secrets row already fails on this; the API probe then
-			// checks against the system roots and says so.
+		// The Secrets row already fails on these; the API probe then
+		// checks against the system roots and says why.
+		switch {
+		case err != nil:
+			rootsWhy = fmt.Sprintf("Secret %s (caBundleSecret) could not be read: %v", s, err)
+		case len(caPEM) == 0:
+			rootsWhy = fmt.Sprintf("Secret %s (caBundleSecret) has an empty ca.crt", s)
+		}
+		if rootsWhy != "" {
 			caPEM = nil
 		}
 	}
 	pods := k8sPlanProbes(r, image, caPEM != nil)
+	for i := range pods {
+		if pods[i].name == "operator" {
+			pods[i].rootsWhy = rootsWhy
+		}
+	}
 	dry := !r.podMode && r.workerTemplate != nil
 	// The dry run goes in the worker namespace when it exists. Before the
 	// install it does not, so the probe namespace stands in for it, with
@@ -439,6 +480,9 @@ func k8sPreflightProbes(ctx context.Context, env k8sEnv, o k8sPreflightOptions, 
 		return nil
 	}
 	raw, _ := json.Marshal(map[string]any{"apiVersion": "v1", "kind": "List", "items": items})
+	if o.probeNSAsked != nil {
+		o.probeNSAsked.Store(true)
+	}
 	if _, err := env.kubectlIn(ctx, raw, "create", "-f", "-"); err != nil {
 		// kubectl makes the List's items one by one, so the namespace may
 		// be there with its ConfigMap refused, or made just before a
@@ -693,8 +737,28 @@ func k8sProbeRows(ctx context.Context, env k8sEnv, o k8sPreflightOptions, image 
 			case k8sProbeMachine:
 				rows = append(rows, k8sCheck{Name: p.what + ": " + ch.Name, Result: k8sProbeResult(ch.Status), Detail: k8sWithFix(ch.Detail, ch.Fix)})
 			case k8sProbeAPI:
-				rows = append(rows, k8sCheck{Name: "the operator reaches the API URL (" + target + ")", Result: k8sProbeResult(ch.Status), Detail: k8sWithFix(ch.Detail, ch.Fix)})
+				row := k8sCheck{Name: "the operator reaches the API URL (" + target + ")", Result: k8sProbeResult(ch.Status)}
+				// A certificate was shown and did not check: say what
+				// it was checked against, before the fix.
+				shown, note := row.Result == k8sFail && ch.Stage == "tls" && ch.Peer != nil, ""
+				switch {
+				case shown && p.tradedCA && strings.Contains(ch.Detail, k8sUnknownAuthority):
+					// Only the roots it was checked against may be
+					// wrong: the trade brings the CA bundle the operator
+					// checks the API URL with.
+					row.Result = k8sWarn
+					note = ". It was checked against the system roots, as no caBundleSecret is set: the operator checks the API URL against the CA bundle the enrollment trade brings, which nothing here holds yet"
+				case shown && p.tradedCA:
+					note = ". The CA bundle the enrollment trade brings cannot fix this: it changes only which roots the certificate is checked against"
+				case shown && p.rootsWhy != "":
+					note = ". It was checked against the system roots, as " + p.rootsWhy
+				}
+				row.Detail = k8sWithFix(ch.Detail+note, ch.Fix)
+				rows = append(rows, row)
 				api = ch.Peer
+			case k8sProbeEnroll:
+				rows = append(rows, k8sCheck{Name: "the operator reaches the enrollment URL (" + target + ")", Result: k8sProbeResult(ch.Status),
+					Detail: k8sWithFix(ch.Detail, ch.Fix)})
 			case k8sProbeLink:
 				cells = append(cells, k8sCellDial{row: "the gateways reach the link endpoint " + target, what: "link",
 					status: ch.Status, stage: ch.Stage, detail: ch.Detail, fix: ch.Fix, peer: ch.Peer})
@@ -752,7 +816,7 @@ func k8sCellCheck(c k8sCellDial, api *k8sProbePeer, egress *k8sEgress) k8sCheck 
 				" is neither. Add it to networkPolicy.extraEgressCIDRs, as " + netip.PrefixFrom(ap.Addr(), ap.Addr().BitLen()).String() + " or the range it is in"}
 		}
 	}
-	after := "After the trade, each gateway checks the cell's real chain on every link dial, and the AerolCluster's Enrolled condition (reason Linked) shows the link holds"
+	after := "After the trade, each gateway checks the cell's real chain on every link dial, and the AerolCluster's Enrolled condition (reason Linked) shows the link holds: `aerolvm k8s verify` checks both"
 	if c.what == "join" {
 		after = "When a node joins, it checks the join port's certificate against the cell's CA"
 	}

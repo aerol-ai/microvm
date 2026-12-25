@@ -99,7 +99,7 @@ const (
 // pod-mode rules (k8s_podmode.go) take the place of the worker namespace's
 // privileged label and the worker egress policy in a pod-mode install.
 var k8sVerifyRules = []string{
-	k8sRuleFound, k8sRuleSigned, k8sRuleNoHostMounts, k8sRuleNoAPI, k8sRuleSignerRights, k8sRuleNoDNSToken, k8sRulePrivileged, k8sRulePrivilegeMode, k8sRuleRuntimes,
+	k8sRuleFound, k8sRuleSigned, k8sRuleNoHostMounts, k8sRuleNoAPI, k8sRuleSignerRights, k8sRuleCellLink, k8sRuleNoDNSToken, k8sRulePrivileged, k8sRulePrivilegeMode, k8sRuleRuntimes,
 	k8sRuleWorkerNS, k8sRulePodWorkerNS, k8sRuleReleaseNS, k8sRuleEgress, k8sRuleSandboxNS, k8sRulePodRights, k8sRuleSandboxPolicy,
 	k8sRuleGatewayPolicy, k8sRuleCrossGateway, k8sRuleRuntimeClasses, k8sRuleIngress, k8sRuleServerIngress, k8sRuleIMDS, k8sRoutesAccepted,
 	k8sLinksPassthrough, k8sRuleEdgeDNS, k8sRuleEdgeCert, k8sRuleEdgeChain, k8sRuleEdgeChallenge, k8sRuleProbe,
@@ -648,6 +648,7 @@ func k8sVerify(ctx context.Context, env k8sEnv, o k8sVerifyOptions) []k8sCheck {
 	checks = append(checks, k8sImagesSigned(ctx, env, pods, o.skipSignatures))
 	checks = append(checks, k8sNoHostMounts(pods), k8sNoAPIRights(pods, o.namespace))
 	checks = append(checks, k8sSignerRights(ctx, env, pods)...)
+	checks = append(checks, k8sCellLink(ctx, env, pods, o)...)
 	checks = append(checks, k8sNoDNSToken(pods))
 	checks = append(checks, k8sPrivileged(pods, o.workerNamespace), k8sPrivilegeModes(pods), k8sPoolRuntimes(pods))
 	checks = append(checks, k8sPodSecurity(ctx, env, o, pm)...)
@@ -2107,17 +2108,32 @@ Checks, and exits 1 if any fails:
   - in pod mode, each RuntimeClass podMode.runtimeClasses names exists;
   - on a remote cell, the Secrets the values name exist with their keys:
     the enrollment credential, the CA bundle, and the data ring's wrapped
-    key and key store settings (which must hold no credential);
+    key and key store settings (which must hold no credential). On a cell
+    from Aerol's console, the one-time enrollment token in place of the
+    credential (by key name; its value is never read), and the chain in
+    dataPlaneCASecret: your data-plane CA first, on rolePins.dataPlane,
+    your root last, and no CA in it with name limits;
   - the edge certificate's issuer is Ready, the acme-dns login Secret has
     its keys, or the certificate you bring covers <domain> and *.<domain>
     for 14 days or more (it warns under 30);
-  - cluster.externalCA's issuer is Ready;
+  - cluster.externalCA's issuer is Ready, and no CA in its chain carries
+    name limits (a node:<id> name fails under any of them). For a
+    cert-manager CA issuer it reads tls.crt and ca.crt of its Secret,
+    never tls.key; a ClusterIssuer's Secret is in cert-manager's cluster
+    resource namespace (its controller's --cluster-resource-namespace,
+    $(VAR) expanded as the kubelet does, or kube-system). A chain it
+    cannot read warns;
   - the issuer that signs the orchestrator's sub-CA (subCAIssuerRef) can
     sign a CA under your root that keeps the request's extended key usage. It
     warns when the sub-CA gets no path length 0 (cert-manager's CA issuer
     drops it), unless --root-ca gives the certificate of the CA that signs
     the sub-CA (your root, or the intermediate the issuer signs with), with
-    path length 1. It never asks the issuer to sign. It also warns unless only
+    path length 1. It fails when subCAIssuerRef is the data plane's issuer,
+    or signs with its CA (the same Secret, or a CA with the same key), and
+    when a CA in its chain or --root-ca carries name limits. A row that
+    could not check those name limits (a chain it cannot read, or an issuer
+    that is not a CA issuer and no --root-ca) warns, never passes. It
+    never asks the issuer to sign. It also warns unless only
     the operator's ServiceAccount can have a CA request to that issuer
     approved (cert-manager's own approval off, approver-policy on);
   - the servers' StorageClass exists, and warns unless it binds
@@ -2125,7 +2141,12 @@ Checks, and exits 1 if any fails:
   - the probes: the nodes pull the image and take the pods; the gateways
     reach the link endpoints and the join URL, and each worker pool the
     join URL (DNS, TCP and TLS); the operator reaches the API URL, its
-    certificate checked against caBundleSecret or the system roots; each
+    certificate checked against caBundleSecret or the system roots, and,
+    on a cell from Aerol's console, the enrollment URL against the system
+    roots. With an enrollment token and no caBundleSecret, an API URL
+    certificate from a root the system roots lack only warns, as the trade
+    brings the CA bundle; a wrong name or a date out of range still fails;
+    each
     worker pool's machines pass the worker's own preflight and offer the
     pool's runtimes; the worker namespace admits the privileged worker
     pod (a dry run); in pod mode, a pod runs in each RuntimeClass. Before
@@ -2150,6 +2171,12 @@ Checks, and exits 1 if any fails:
   - every image is signed by the AerolVM release workflow (needs cosign);
   - no pod mounts a folder from the machine;
   - no pod but the operator holds a Kubernetes API credential;
+  - on a remote cell, each gateway holds its link to the control cell
+    (cluster_link on its /health, read through the API server's pod
+    proxy; for a gateway whose link is down, the last failed dial in its
+    log), and a cell installed from Aerol's console is Enrolled (Linked).
+    A /health it cannot read is "not proven" (a skip). It needs get on
+    pods/proxy and pods/log in the release namespace;
   - no pod holds a DNS provider token (Secret volumes may mount only
     tls.crt, tls.key and ca.crt, by name);
   - only the worker pods' runtime and agent containers are privileged, and

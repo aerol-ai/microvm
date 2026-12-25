@@ -775,50 +775,63 @@ func TestK8sPreflightCommandInterrupt(t *testing.T) {
 	}
 }
 
-// A second Ctrl-C stops preflight at once (k8sExit) and names the probe
-// namespace, which the delete may not have reached.
+// A second Ctrl-C stops preflight at once (k8sExit). Once the probe
+// namespace's create has started, it names the namespace, which the
+// delete may not have reached; before that, there is none to name.
 func TestK8sPreflightCommandInterruptedTwice(t *testing.T) {
 	pfShortWaits(t)
-	h := newHarness(t)
-	f := newProbeFake()
-	for k, v := range newPF().kube {
-		f.kube[k] = v
-	}
-	f.pods["operator"] = pfProbePod{phase: "Running"}
-	origEnv, origNS, exit := k8sEnvFor, k8sProbeNamespace, k8sExit
-	t.Cleanup(func() { k8sEnvFor, k8sProbeNamespace, k8sExit = origEnv, origNS, exit })
-	k8sProbeNamespace = func() string { return pfProbeNS }
-	exited := make(chan int, 1)
-	k8sExit = func(code int) { exited <- code }
-	sent := false
-	k8sEnvFor = func(*app, *commonFlags, string) k8sEnv {
-		env := f.env()
-		env.helm = func(context.Context, ...string) ([]byte, error) { return []byte(pfProbeRender), nil }
-		env.kubectl = func(ctx context.Context, args ...string) ([]byte, error) {
-			if args[0] == "get" && args[1] == "pods" && !sent {
-				sent = true
-				h.interrupt <- os.Interrupt
-				<-ctx.Done()
-				h.interrupt <- os.Interrupt
-				select {
-				case code := <-exited:
-					exited <- code
-				case <-time.After(10 * time.Second):
-				}
+	for _, tc := range []struct {
+		name string
+		at   func(args []string) bool // the kubectl call both Ctrl-Cs come in
+		want string
+	}{
+		{"while the probes run", func(args []string) bool { return args[0] == "get" && args[1] == "pods" },
+			"aerolvm: k8s preflight stopped at once (interrupt); namespace " + pfProbeNS + " may be left: aerolvm k8s preflight --cleanup deletes it"},
+		{"before the probe namespace", func([]string) bool { return true },
+			"aerolvm: k8s preflight stopped at once (interrupt)\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			f := newProbeFake()
+			for k, v := range newPF().kube {
+				f.kube[k] = v
 			}
-			return f.run(ctx, args...)
-		}
-		return env
-	}
-	h.run("k8s", "preflight", "--probe-timeout", "1h")
-	select {
-	case code := <-exited:
-		want := "aerolvm: k8s preflight stopped at once (interrupt); namespace " + pfProbeNS + " may be left: aerolvm k8s preflight --cleanup deletes it"
-		if code != signalExit(os.Interrupt) || !strings.Contains(h.stderr.String(), want) {
-			t.Fatalf("exit %d, stderr %q, want %q", code, h.stderr.String(), want)
-		}
-	default:
-		t.Fatalf("a second Ctrl-C did not stop preflight at once\n%s", h.stderr.String())
+			f.pods["operator"] = pfProbePod{phase: "Running"}
+			origEnv, origNS, exit := k8sEnvFor, k8sProbeNamespace, k8sExit
+			t.Cleanup(func() { k8sEnvFor, k8sProbeNamespace, k8sExit = origEnv, origNS, exit })
+			k8sProbeNamespace = func() string { return pfProbeNS }
+			exited := make(chan int, 1)
+			k8sExit = func(code int) { exited <- code }
+			sent := false
+			k8sEnvFor = func(*app, *commonFlags, string) k8sEnv {
+				env := f.env()
+				env.helm = func(context.Context, ...string) ([]byte, error) { return []byte(pfProbeRender), nil }
+				env.kubectl = func(ctx context.Context, args ...string) ([]byte, error) {
+					if tc.at(args) && !sent {
+						sent = true
+						h.interrupt <- os.Interrupt
+						<-ctx.Done()
+						h.interrupt <- os.Interrupt
+						select {
+						case code := <-exited:
+							exited <- code
+						case <-time.After(10 * time.Second):
+						}
+					}
+					return f.run(ctx, args...)
+				}
+				return env
+			}
+			h.run("k8s", "preflight", "--probe-timeout", "1h")
+			select {
+			case code := <-exited:
+				if code != signalExit(os.Interrupt) || !strings.Contains(h.stderr.String(), tc.want) {
+					t.Fatalf("exit %d, stderr %q, want %q", code, h.stderr.String(), tc.want)
+				}
+			default:
+				t.Fatalf("a second Ctrl-C did not stop preflight at once\n%s", h.stderr.String())
+			}
+		})
 	}
 }
 
@@ -896,6 +909,133 @@ func TestKubectlInRunner(t *testing.T) {
 	}
 	if _, err := kubectlInRunner("")(context.Background(), []byte("{}"), "create", "x", "fail"); err == nil || !strings.Contains(err.Error(), "kubectl create x fail: no access") {
 		t.Fatalf("failure = %v", err)
+	}
+}
+
+// A cell installed from Aerol's console: the operator's probe also dials
+// the enrollment URL, against the system roots as the trade does; and
+// with no caBundleSecret, an API URL certificate the system roots do not
+// check only warns, as the trade brings the CA bundle the operator uses.
+func TestK8sProbeEnrollURL(t *testing.T) {
+	pfShortWaits(t)
+	const (
+		apiRow    = "the operator reaches the API URL (api.a.example:443)"
+		enrollRow = "the operator reaches the enrollment URL (enroll.aerol.example:443)"
+	)
+	token := func(bundle bool) func(*probeFake) {
+		return func(f *probeFake) {
+			repl := "enrollmentTokenSecret: {name: enroll-token}\n      enrollURL: https://enroll.aerol.example/v1\n      dataPlaneCASecret: {name: data-plane-chain}"
+			f.render = strings.Replace(f.render, "enrollmentSecret: {name: enroll}", repl, 1)
+			if !bundle {
+				f.render = strings.Replace(f.render, "      caBundleSecret: {name: bundle}\n", "", 1)
+			}
+			f.pods["operator"] = pfProbePod{phase: "Succeeded", exit: map[string]int{"api": 0, "enroll": 0}}
+			f.kube["logs -n "+pfProbeNS+" operator -c enroll"] = pfDial("enroll.aerol.example:443", "ok", "", "TCP and TLS: a certificate for enroll.aerol.example, issued by R11, which checks against the system roots", pfPeer("R11", "Let's Encrypt", "enroll"))
+		}
+	}
+	// sandboxd's detail ends with Go's own x509 error (internal/nodejoin).
+	shown := func(err string) func(*probeFake) {
+		return func(f *probeFake) {
+			f.kube["logs -n "+pfProbeNS+" operator -c api"] = pfDial("api.a.example:443", "fail", "tls", "TCP connects, but the certificate shown is a certificate for api.a.example, issued by Aerol API CA, which does not check against the system roots for api.a.example: "+err, pfPeer("Aerol API CA", "Aerol", "api"))
+		}
+	}
+	untrusted := shown("x509: certificate signed by unknown authority")
+	const noFix = ". The CA bundle the enrollment trade brings cannot fix this: it changes only which roots the certificate is checked against"
+	bundle := `get secret bundle -n aerolvm -o jsonpath={.data.ca\.crt}`
+	cases := []struct {
+		name   string
+		setup  []func(*probeFake)
+		row    string
+		result string
+		detail string
+	}{
+		{"the enrollment URL answers", []func(*probeFake){token(false)}, enrollRow, k8sPass, "checks against the system roots"},
+		{"the enrollment URL does not check", []func(*probeFake){token(false), func(f *probeFake) {
+			f.kube["logs -n "+pfProbeNS+" operator -c enroll"] = pfDial("enroll.aerol.example:443", "fail", "tls", "TCP connects, but the certificate shown is a certificate for proxy.bank, issued by Bank Proxy CA, which does not check against the system roots", pfPeer("Bank Proxy CA", "Bank", "proxy"))
+		}}, enrollRow, k8sFail, "issued by Bank Proxy CA, which does not check against the system roots"},
+		{"the API URL's CA comes in the trade", []func(*probeFake){token(false), untrusted}, apiRow, k8sWarn,
+			"x509: certificate signed by unknown authority. It was checked against the system roots, as no caBundleSecret is set: the operator checks the API URL against the CA bundle the enrollment trade brings"},
+		// Go checks the name and the dates before it looks for a root,
+		// so the trade's CA bundle cannot fix these.
+		{"the API URL's certificate names another host", []func(*probeFake){token(false), shown("x509: certificate is valid for proxy.bank, not api.a.example")}, apiRow, k8sFail,
+			"x509: certificate is valid for proxy.bank, not api.a.example" + noFix},
+		{"the API URL's certificate is out of date", []func(*probeFake){token(false), shown("x509: certificate has expired or is not yet valid: current time 2026-12-25T00:00:00Z is after 2026-01-01T00:00:00Z")}, apiRow, k8sFail,
+			"is after 2026-01-01T00:00:00Z" + noFix},
+		{"a caBundleSecret given still fails", []func(*probeFake){token(true), untrusted}, apiRow, k8sFail, "does not check against the system roots for api.a.example: x509: certificate signed by unknown authority"},
+		// The values name a caBundleSecret, so the operator takes no CA
+		// from the trade: one that gives no bundle fails, and says why.
+		{"a caBundleSecret with an empty ca.crt", []func(*probeFake){token(true), untrusted, func(f *probeFake) { f.kube[bundle] = "" }}, apiRow, k8sFail,
+			"unknown authority. It was checked against the system roots, as Secret bundle (caBundleSecret) has an empty ca.crt"},
+		{"a caBundleSecret that cannot be read", []func(*probeFake){token(true), untrusted, func(f *probeFake) { f.kube[bundle] = "!forbidden" }}, apiRow, k8sFail,
+			"unknown authority. It was checked against the system roots, as Secret bundle (caBundleSecret) could not be read: forbidden"},
+		{"a caBundleSecret not base64", []func(*probeFake){token(true), untrusted, func(f *probeFake) { f.kube[bundle] = "%%%" }}, apiRow, k8sFail,
+			"unknown authority. It was checked against the system roots, as Secret bundle (caBundleSecret) could not be read: illegal base64"},
+		// A Peer comes only at the tls stage today; a later stage that
+		// keeps it failed past the certificate, which the trade can't fix.
+		{"a certificate shown, a later stage fails", []func(*probeFake){token(false), func(f *probeFake) {
+			f.kube["logs -n "+pfProbeNS+" operator -c api"] = pfDial("api.a.example:443", "fail", "http", "TLS checks, but the API answers 502", pfPeer("Aerol API CA", "Aerol", "api"))
+		}}, apiRow, k8sFail, "TLS checks, but the API answers 502"},
+		{"no TLS answer at the API URL still fails", []func(*probeFake){token(false), func(f *probeFake) {
+			f.kube["logs -n "+pfProbeNS+" operator -c api"] = pfDial("api.a.example:443", "fail", "tls", "TCP to api.a.example:443 connects, but TLS fails before a certificate: EOF", "")
+		}}, apiRow, k8sFail, "TLS fails before a certificate"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newProbeFake()
+			for _, s := range tc.setup {
+				s(f)
+			}
+			checks := f.probe(t)
+			c := pfRow(checks, tc.row)
+			if c == nil {
+				t.Fatalf("no row %q in:\n%s", tc.row, pfRowsText(checks))
+			}
+			if c.Result != tc.result || !strings.Contains(c.Detail, tc.detail) {
+				t.Fatalf("%s %q, want %s with %q", c.Result, c.Detail, tc.result, tc.detail)
+			}
+			// A row that wants no note gets none: with no certificate
+			// shown, or a failure past it, the roots are not the cause.
+			if !strings.Contains(tc.detail, ". It was checked against") && !strings.Contains(tc.detail, noFix) {
+				for _, n := range []string{". It was checked against", ". The CA bundle the enrollment trade brings"} {
+					if strings.Contains(c.Detail, n) {
+						t.Fatalf("%q has a note %q", c.Detail, n)
+					}
+				}
+			}
+		})
+	}
+
+	// The plan: the enrollment dial has no --ca-file, even with a bundle;
+	// a cell with no token dials no enrollment URL.
+	for _, tc := range []struct {
+		bundle bool
+		want   string
+	}{
+		{false, `api=["sandboxd","preflight","--dial","api.a.example:443","-o","json"] enroll=["sandboxd","preflight","--dial","enroll.aerol.example:443","-o","json"]`},
+		{true, `api=["sandboxd","preflight","--dial","api.a.example:443","-o","json","--ca-file","/ca/ca.crt"] enroll=["sandboxd","preflight","--dial","enroll.aerol.example:443","-o","json"]`},
+	} {
+		f := newProbeFake()
+		token(tc.bundle)(f)
+		r, err := k8sParseRendered([]byte(f.render))
+		if err != nil {
+			t.Fatal(err)
+		}
+		op := k8sPlanProbes(r, "img", tc.bundle)[1]
+		var cs []string
+		for _, c := range op.containers {
+			cmd, _ := json.Marshal(c["command"])
+			cs = append(cs, c["name"].(string)+"="+string(cmd))
+		}
+		if got := strings.Join(cs, " "); op.name != "operator" || got != tc.want || op.tradedCA == tc.bundle {
+			t.Fatalf("bundle %v: %s %s (tradedCA %v), want %s", tc.bundle, op.name, got, op.tradedCA, tc.want)
+		}
+	}
+	r, err := k8sParseRendered([]byte(strings.Replace(pfProbeRender, "enrollmentSecret: {name: enroll}", "enrollmentSecret: {name: enroll}\n      enrollURL: https://enroll.aerol.example", 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if op := k8sPlanProbes(r, "img", true)[1]; len(op.containers) != 1 || op.tradedCA {
+		t.Fatalf("no token: %+v", op)
 	}
 }
 
