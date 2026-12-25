@@ -3,6 +3,7 @@ package v1alpha1
 import (
 	"reflect"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -82,6 +83,24 @@ func TestDeepCopies(t *testing.T) {
 	}
 	if (*DataRingRewrapStatus)(nil).DeepCopy() != nil || (*DataRingStatus)(nil).DeepCopy() != nil || (*DataRingSpec)(nil).DeepCopy() != nil || (*FleetTicketSpec)(nil).DeepCopy() != nil {
 		t.Fatal("a nil copy is not nil")
+	}
+	// The restore's: the volume and the old-server lists are the copy's own.
+	c.Spec.Servers.RestoreFrom = &RestoreSpec{ID: "r1", File: "f", Volume: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "b"}}}
+	now := metav1.Now()
+	c.Status.Restore = &RestoreStatus{ID: "r1", OldServers: []string{"s1"}, Deleted: []string{"s1"}, StartedAt: &now, FinishedAt: &now}
+	cp = c.DeepCopy()
+	if !reflect.DeepEqual(c, cp) {
+		t.Fatal("restore copy differs")
+	}
+	cp.Spec.Servers.RestoreFrom.Volume.PersistentVolumeClaim.ClaimName = "changed"
+	cp.Status.Restore.OldServers[0], cp.Status.Restore.Deleted[0] = "changed", "changed"
+	cp.Status.Restore.StartedAt.Time = now.Add(time.Hour)
+	if c.Spec.Servers.RestoreFrom.Volume.PersistentVolumeClaim.ClaimName != "b" || c.Status.Restore.OldServers[0] != "s1" ||
+		c.Status.Restore.Deleted[0] != "s1" || !c.Status.Restore.StartedAt.Equal(&now) {
+		t.Fatal("the restore copy shares memory with the original")
+	}
+	if (*RestoreSpec)(nil).DeepCopy() != nil || (*RestoreStatus)(nil).DeepCopy() != nil {
+		t.Fatal("a nil restore copy is not nil")
 	}
 	n := &AerolNode{Status: AerolNodeStatus{Decommission: &DecommissionStatus{Moved: 1}, Conditions: []metav1.Condition{{Type: "X"}}}}
 	if !reflect.DeepEqual(n, n.DeepCopy()) {

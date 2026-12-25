@@ -162,6 +162,9 @@ func (r *NodeReconciler) ensureNodeCert(ctx context.Context, c *v1.AerolCluster,
 			return "Secret " + NodeCert(n.Name) + " has no " + k + " (the issuer must return its CA as ca.crt)", nil
 		}
 	}
+	if why, err := r.restoreCAHolds(ctx, c, n, &s); why != "" || err != nil {
+		return why, err
+	}
 	// The Secret goes with its Certificate. cert-manager leaves it behind
 	// unless it runs with --enable-certificate-owner-ref, and a node's
 	// private key must not outlive the node.

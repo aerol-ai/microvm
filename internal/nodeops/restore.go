@@ -62,6 +62,12 @@ type RestoreOptions struct {
 	// walMoved: BootstrapFromBackup moves the log into SB_RAFT_WAL_DIR
 	// itself (moveWAL), so the warning to do it by hand would mislead.
 	walMoved bool
+	// archive is BootstrapFromBackup's copy of Input, which it hashed:
+	// the restore reads that, never Input, and makes no copy of its own.
+	archive *archiveCopy
+	// freeSpace is the bytes free for this user in the file system of dir
+	// (statfs); tests replace it.
+	freeSpace func(dir string) (uint64, error)
 }
 
 // RestoreResult lists what a restore moved aside.
@@ -84,7 +90,9 @@ const restoreStamp = "20060102T150405Z"
 //
 // The whole archive is read and checked before anything on disk changes:
 // a truncated or foreign archive is refused with the node untouched. If
-// writing fails part way, what was moved aside is moved back.
+// writing fails part way, what was moved aside is moved back. The archive
+// checked is the archive restored: both read one copy (copyArchive), which
+// needs room for the archive's size on the target disk.
 func Restore(ctx context.Context, o RestoreOptions) (RestoreResult, error) {
 	o.defaults()
 	var res RestoreResult
@@ -94,9 +102,11 @@ func Restore(ctx context.Context, o RestoreOptions) (RestoreResult, error) {
 	if !o.Force {
 		return res, usageErr("refusing to restore without --force; stop sandboxd and confirm this is the intended target")
 	}
-	st, err := os.Stat(o.Input)
-	if err != nil || !st.Mode().IsRegular() {
-		return res, fmt.Errorf("backup archive not found: %s", o.Input)
+	if o.archive == nil {
+		st, err := os.Stat(o.Input)
+		if err != nil || !st.Mode().IsRegular() {
+			return res, fmt.Errorf("backup archive not found: %s", o.Input)
+		}
 	}
 	root, err := filepath.Abs(o.TargetRoot)
 	if err != nil {
@@ -106,7 +116,17 @@ func Restore(ctx context.Context, o RestoreOptions) (RestoreResult, error) {
 	if live && o.Host.UnitActive(ctx, sandboxdUnit) {
 		return res, fmt.Errorf("sandboxd is running; stop it first (%s): a restore under a running sandboxd mixes two databases", stopHint(o.Host))
 	}
-	idx, err := scanArchive(o.Input)
+	in := o.archive
+	if in == nil {
+		if in, err = copyArchive(o.Input, filepath.Join(root, filepath.FromSlash(archiveLib)), o.freeSpace); err != nil {
+			return res, fmt.Errorf("backup archive: %w", err)
+		}
+		defer in.close()
+		if testHookRestore != nil {
+			testHookRestore("copied", o.Input)
+		}
+	}
+	idx, err := scanArchive(in.reader())
 	if err != nil {
 		return res, fmt.Errorf("%s: %w", o.Input, err)
 	}
@@ -153,7 +173,10 @@ func Restore(ctx context.Context, o RestoreOptions) (RestoreResult, error) {
 		}
 	}
 	if r.err == nil {
-		r.err = r.extract(o.Input)
+		if testHookRestore != nil {
+			testHookRestore("scanned", o.Input)
+		}
+		r.err = r.extract(in.reader())
 	}
 	if r.err != nil {
 		r.putBack()
@@ -272,6 +295,9 @@ func (o *RestoreOptions) defaults() {
 	}
 	if o.getenv == nil {
 		o.getenv = os.Getenv
+	}
+	if o.freeSpace == nil {
+		o.freeSpace = freeBytes
 	}
 	if o.HealthTimeout <= 0 {
 		o.HealthTimeout = 2 * time.Minute
@@ -421,13 +447,9 @@ func (x *archiveIndex) hasTree(name string) bool {
 
 // scanArchive reads the whole archive once, checking every entry, so a bad
 // archive is refused before anything changes. Reading to the end of the
-// gzip stream checks its CRC.
-func scanArchive(file string) (*archiveIndex, error) {
-	f, err := os.Open(file)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
+// gzip stream checks its CRC. It reads the restore's copy (archiveCopy),
+// as extract does.
+func scanArchive(f io.Reader) (*archiveIndex, error) {
 	gz, err := gzip.NewReader(f)
 	if err != nil {
 		return nil, fmt.Errorf("not a gzipped backup archive: %w", err)
@@ -765,12 +787,7 @@ func removeAt(dir int, base string) error {
 	return unix.Unlinkat(dir, base, unix.AT_REMOVEDIR)
 }
 
-func (r *restorer) extract(file string) error {
-	f, err := os.Open(file)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
+func (r *restorer) extract(f io.Reader) error {
 	gz, err := gzip.NewReader(f)
 	if err != nil {
 		return err
@@ -802,7 +819,9 @@ func (r *restorer) extract(file string) error {
 // holds it is open; "folder" with a folder entry's path, once the folder
 // itself is open and before its mode is set; "temp" with a regular file's
 // temporary name, once its content is written; "keys" with the data
-// folder, after the archive is written. Tests swap files there.
+// folder, after the archive is written; "copied" and "scanned" with the
+// archive given, once it is copied and once it is checked, before it is
+// written. Tests swap files there.
 var testHookRestore func(stage, path string)
 
 // Every entry below the config folder or the data folder is written

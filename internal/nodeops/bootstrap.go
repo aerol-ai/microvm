@@ -3,8 +3,6 @@ package nodeops
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -22,8 +20,10 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/raftlogdir"
 	"github.com/aerol-ai/microvm/pkg/release"
+	"github.com/aerol-ai/microvm/pkg/restorewire"
 )
 
 // BootstrapMarker is the file `sandboxd restore --bootstrap` keeps in the
@@ -61,41 +61,45 @@ func readMarker(p string) (unfinished, error) {
 
 // The refusal codes of BootstrapFromBackup. A refusal leaves the target as
 // it was: every check runs before the first write. The operator reads the
-// code from the restore pod's last line (RefusalError), so these names are
-// a contract with it.
+// code from the restore pod's last line (RefusalError), so the names live
+// in pkg/restorewire, the contract with it.
 const (
-	RefusedChecksum        = "ChecksumMismatch"
-	RefusedTargetNotEmpty  = "TargetNotEmpty"
-	RefusedBadArchive      = "BadArchive"
-	RefusedNoClusterID     = "NoClusterID"
-	RefusedClusterID       = "ClusterIDMismatch"
-	RefusedNodeID          = "NodeIDMismatch"
-	RefusedNotAServer      = "NotAServer"
-	RefusedBackupTooNew    = "BackupTooNew"
-	RefusedNoNodeTLS       = "NoNodeTLS"
-	RefusedNodeTLSMismatch = "NodeTLSMismatch"
+	RefusedChecksum        = restorewire.Checksum
+	RefusedTargetNotEmpty  = restorewire.TargetNotEmpty
+	RefusedBadArchive      = restorewire.BadArchive
+	RefusedNoClusterID     = restorewire.NoClusterID
+	RefusedClusterID       = restorewire.ClusterID
+	RefusedNodeID          = restorewire.NodeID
+	RefusedNotAServer      = restorewire.NotAServer
+	RefusedBackupTooNew    = restorewire.BackupTooNew
+	RefusedNoNodeTLS       = restorewire.NoNodeTLS
+	RefusedNodeTLSMismatch = restorewire.NodeTLSMismatch
 	// RefusedLayout: this node's sandboxd opens its database or Raft log
 	// somewhere else than the backup's node did (runningPlaces).
-	RefusedLayout = "LayoutMismatch"
+	RefusedLayout = restorewire.Layout
 	// RefusedWALDirUnusable: this environment's SB_RAFT_WAL_DIR cannot take
 	// the log: not an absolute path, in /var/lib/sandboxd or holding it, a
 	// link, not a folder, or a folder whose parent is missing (the log
 	// volume is not mounted here). The fix is the setting or the mount.
-	RefusedWALDirUnusable = "WALDirUnusable"
+	RefusedWALDirUnusable = restorewire.WALDirUnusable
 	// RefusedWALDirNotEmpty: that folder holds something this bootstrap did
 	// not write. The fix is to empty it.
-	RefusedWALDirNotEmpty = "WALDirNotEmpty"
+	RefusedWALDirNotEmpty = restorewire.WALDirNotEmpty
 	// RefusedArchiveChanged: a run that did not finish on this disk restored
 	// another archive, or its marker names none. The fix is that archive, or
 	// a new disk.
-	RefusedArchiveChanged = "ArchiveChanged"
+	RefusedArchiveChanged = restorewire.ArchiveChanged
+	// RefusedNoSpace: the target disk has no room for the one copy of the
+	// archive the bootstrap reads (copyArchive). The fix is room.
+	RefusedNoSpace = restorewire.NoSpace
+	// RefusedNoAdvertise: a run in a pod the Kubernetes operator made had
+	// no --advertise (noAdvertiseInPod). The fix is the flag.
+	RefusedNoAdvertise = restorewire.NoAdvertise
 )
 
 // refusalCodes are every code above, which the runbook lists with its fix
 // (TestRunbookListsEveryRefusal).
-var refusalCodes = []string{RefusedChecksum, RefusedTargetNotEmpty, RefusedBadArchive, RefusedNoClusterID,
-	RefusedClusterID, RefusedNodeID, RefusedNotAServer, RefusedBackupTooNew, RefusedNoNodeTLS,
-	RefusedNodeTLSMismatch, RefusedLayout, RefusedWALDirUnusable, RefusedWALDirNotEmpty, RefusedArchiveChanged}
+var refusalCodes = restorewire.Codes
 
 // RefusalError is a refusal with its code. Its message names the fix and
 // never holds key bytes: the operator copies it into the AerolCluster's
@@ -106,6 +110,25 @@ func (e *RefusalError) Error() string { return e.Msg }
 
 func refuse(code, format string, args ...any) error {
 	return &RefusalError{Code: code, Msg: fmt.Sprintf(format, args...)}
+}
+
+// noAdvertiseInPod refuses a run with no --advertise in a pod the
+// Kubernetes operator made. There the setup container writes a new
+// /etc/sandboxd for each pod, so the restored env files never reach
+// sandboxd, and peers.json is the one place the new address lands: without
+// the flag it keeps the old cell's server 0 address. The leader skips
+// itself when it reconciles voters, so that entry stays wrong until the
+// first leadership move (#2202).
+//
+// The key is SB_UPGRADE_DRIVER=operator, which the operator sets on every
+// pod it makes, the restore pod too. KUBERNETES_SERVICE_HOST is not: it is
+// in every pod, and a run in a pod made by hand, or on a machine, keeps
+// its env files and may keep the old address on purpose.
+func noAdvertiseInPod(o BootstrapOptions) error {
+	if o.Advertise != "" || strings.TrimSpace(o.getenv("SB_UPGRADE_DRIVER")) != config.UpgradeDriverOperator {
+		return nil
+	}
+	return refuse(RefusedNoAdvertise, "this pod was made by the Kubernetes operator (SB_UPGRADE_DRIVER=%s), and its sandboxd reads the new address only from peers.json: give --advertise <node-id>.<cluster>-servers.<namespace>.svc, server 0's DNS name in the new cell", config.UpgradeDriverOperator)
 }
 
 // BootstrapOptions is one `sandboxd restore --bootstrap`: server 0 of a new
@@ -155,6 +178,9 @@ type BootstrapOptions struct {
 	// in order: a test checks that nothing is relied on before it is on the
 	// disk.
 	note func(op, path string)
+	// freeSpace is the bytes free for this user in the file system of dir
+	// (statfs); tests replace it.
+	freeSpace func(dir string) (uint64, error)
 }
 
 // BootstrapResult says what a bootstrap wrote.
@@ -216,21 +242,36 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 	case o.Advertise != "" && !advertiseHost(o.Advertise):
 		return res, usageErr("--advertise %q must be a host name or an IP address, with no port", o.Advertise)
 	}
+	if err := noAdvertiseInPod(o); err != nil {
+		return res, err
+	}
 	root, err := filepath.Abs(o.TargetRoot)
 	if err != nil {
 		return res, err
 	}
 	lib := filepath.Join(root, filepath.FromSlash(archiveLib))
 
-	// 1-3: read only.
-	sum, err := fileSHA256(o.Input)
+	// 1-3: read only, but for the archive's one copy, which goes when the
+	// run ends, whatever the end (copyArchive). Everything below reads the
+	// copy, never o.Input again: the SHA-256 checked is the SHA-256 of the
+	// bytes scanned and restored.
+	in, err := copyArchive(o.Input, lib, o.freeSpace)
+	var full *errNoSpace
+	if errors.As(err, &full) {
+		return res, refuse(RefusedNoSpace, "%v", full)
+	}
 	if err != nil {
 		return res, fmt.Errorf("backup archive: %w", err)
 	}
+	defer in.close()
+	sum := in.sum
 	if !strings.EqualFold(sum, o.SHA256) {
 		return res, refuse(RefusedChecksum, "the archive's SHA-256 is %s, not %s: a damaged or wrong file; fetch the backup again", sum, strings.ToLower(o.SHA256))
 	}
-	idx, err := scanArchive(o.Input)
+	if err := o.stop("copied"); err != nil {
+		return res, err
+	}
+	idx, err := scanArchive(in.reader())
 	if err != nil {
 		return res, refuse(RefusedBadArchive, "%s is not a usable backup: %v", filepath.Base(o.Input), err)
 	}
@@ -309,7 +350,7 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 
 	// 5. The Raft configuration the restore reports on is the backup's,
 	// which peers.json replaces below, so its report would mislead.
-	if _, err := Restore(ctx, RestoreOptions{Input: o.Input, TargetRoot: root, Force: true, Host: o.Host,
+	if _, err := Restore(ctx, RestoreOptions{Input: o.Input, archive: in, TargetRoot: root, Force: true, Host: o.Host,
 		Out: o.Out, Err: o.Err, now: o.now, liveRoot: o.liveRoot, getenv: o.getenv, noGenerationReport: true,
 		walMoved: wal.dir != ""}); err != nil {
 		return res, err
@@ -415,6 +456,9 @@ func (o *BootstrapOptions) defaults() {
 	}
 	if o.note == nil {
 		o.note = func(string, string) {}
+	}
+	if o.freeSpace == nil {
+		o.freeSpace = freeBytes
 	}
 }
 
@@ -524,19 +568,6 @@ func targetInUse(root string, a archived) string {
 		}
 	}
 	return ""
-}
-
-func fileSHA256(p string) (string, error) {
-	f, err := os.Open(p)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // advertiseHost reports a bare host: a DNS name or an IP address.

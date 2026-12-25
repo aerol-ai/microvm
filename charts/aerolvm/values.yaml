@@ -1064,6 +1064,23 @@ cluster:
     #     size: 20Gi
     #     storageClassName: ""
     logStorage: {}
+    # Start this new cell from a backup of its server 0 (`sandboxd backup`
+    # in the old cell), not from an empty one. Set it only at install: the
+    # AerolCluster refuses it later, and refuses any change to it. Server
+    # 0 restores the backup in a pod of its own, leads alone with the
+    # backup's records, and then the other servers join with new disks.
+    # The cell keeps the old cell's name and namespace. See
+    # setup/runbooks/backup-restore.md, "Start a New Cell From Server 0's
+    # Backup".
+    #   restoreFrom:
+    #     id: r1                      # names this restore
+    #     volume:                     # any pod volume that holds the file
+    #       persistentVolumeClaim: { claimName: backups }
+    #     file: server-0.tar.gz       # its path in the volume
+    #     sha256: <64 hex>            # the file's SHA-256
+    #     clusterID: sha256:<64 hex>  # the old cell's cluster ID
+    #     nodeCertSecret: ""          # with cluster.externalCA only
+    restoreFrom: {}
     # Enough for a small cell. A cell near G3 (500 workers, 1,000 creates a
     # second) needs 4 CPUs on its servers: the Raft leader used 2 to 3 cores
     # at 900 to 1,200 creates a second (plans/kubernetes-v2-architecture.md,

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base32"
 	"fmt"
+	"maps"
 	"net/url"
 	"sort"
 	"strconv"
@@ -316,6 +317,15 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			r.setCondition(&c, CondDataRing, metav1.ConditionTrue, c.Status.DataRing.Kind, "the gateways and workers hold the data plane's own key ring "+c.Status.DataRing.Fingerprint)
 		}
 	} else {
+		// A restore fills server 0's disk before any server is made.
+		stop, err := r.reconcileRestore(ctx, &c)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if stop {
+			r.updateStatus(ctx, &c, nodes)
+			return ctrl.Result{RequeueAfter: 10 * time.Second}, r.Status().Update(ctx, &c)
+		}
 		if err := r.ensureServers(ctx, &c, nodes); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -353,10 +363,15 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				logger.Info("adopt on the first server failed; retrying", "err", err)
 				return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 			}
-			r.setCondition(&c, CondBootstrapped, metav1.ConditionTrue, "FirstServerUp", ServerName(c.Name, 0)+" started the cluster")
+			reason, msg := r.restoredBootstrap(&c)
+			r.setCondition(&c, CondBootstrapped, metav1.ConditionTrue, reason, msg)
 			r.recordMode(&c)
 			r.recordShape(&c)
-			r.event(&c, corev1.EventTypeNormal, "Bootstrapped", ServerName(c.Name, 0)+" started the cluster")
+			if reason == eventRestored {
+				r.event(&c, corev1.EventTypeNormal, eventRestored, msg)
+			} else {
+				r.event(&c, corev1.EventTypeNormal, "Bootstrapped", msg)
+			}
 		}
 		r.updateStatus(ctx, &c, nodes)
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, r.Status().Update(ctx, &c)
@@ -368,6 +383,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if merr != nil {
 		logger.Info("reading members failed; scaling waits", "err", merr)
 	}
+	r.restoreOldServers(ctx, &c, api, nodes, members, merr)
 	if remote {
 		// Every pass reads the members: that read says whether the remote
 		// orchestrator answers, with no call of its own.
@@ -420,6 +436,9 @@ func refuseSpec(c *v1.AerolCluster) string {
 		return "zones is empty"
 	}
 	if why := refuseOrchestrator(c); why != "" {
+		return why
+	}
+	if why := refuseRestore(c); why != "" {
 		return why
 	}
 	if g := c.Spec.Gateways; g.MaxReplicas > 0 && int(g.MaxReplicas) < wantedGateways(c) {
@@ -668,7 +687,7 @@ func (r *ClusterReconciler) ensureServers(ctx context.Context, c *v1.AerolCluste
 		}
 	}
 	count := int(c.Spec.Servers.Count)
-	if !meta.IsStatusConditionTrue(c.Status.Conditions, CondBootstrapped) {
+	if !meta.IsStatusConditionTrue(c.Status.Conditions, CondBootstrapped) || restoreHolds(c) {
 		count = 1
 	}
 	// A lost server is not replaced while any server is in maintenance:
@@ -682,7 +701,7 @@ func (r *ClusterReconciler) ensureServers(ctx context.Context, c *v1.AerolCluste
 			continue
 		}
 		zone := c.Spec.Zones[i%len(c.Spec.Zones)]
-		if err := r.ensurePVC(ctx, c, name); err != nil {
+		if err := r.ensurePVC(ctx, c, name, nil); err != nil {
 			return err
 		}
 		if err := r.createNode(ctx, c, name, v1.RoleServer, "", zone); err != nil {
@@ -727,7 +746,9 @@ const AnnotationLogClaim = "aerolvm.io/raft-log-claim"
 // afresh. A new server must not take it, and the operator never deletes a
 // disk, so that is refused. A data claim whose log claim was not made yet
 // (the operator stopped in between) gets it on the next pass.
-func (r *ClusterReconciler) ensurePVC(ctx context.Context, c *v1.AerolCluster, node string) error {
+//
+// A new data claim gets the annotations given (AnnotationRestoreID).
+func (r *ClusterReconciler) ensurePVC(ctx context.Context, c *v1.AerolCluster, node string, annotations map[string]string) error {
 	ls := c.Spec.Servers.LogStorage
 	var pvc corev1.PersistentVolumeClaim
 	err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: PVCName(node)}, &pvc)
@@ -742,6 +763,7 @@ func (r *ClusterReconciler) ensurePVC(ctx context.Context, c *v1.AerolCluster, n
 		return err
 	}
 	pvc = serverClaim(c, PVCName(node), c.Spec.Servers.Storage)
+	pvc.Annotations = maps.Clone(annotations)
 	if ls != nil {
 		var old corev1.PersistentVolumeClaim
 		err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: LogPVCName(node)}, &old)
@@ -751,7 +773,10 @@ func (r *ClusterReconciler) ensurePVC(ctx context.Context, c *v1.AerolCluster, n
 		if !apierrors.IsNotFound(err) {
 			return err
 		}
-		pvc.Annotations = map[string]string{AnnotationLogClaim: LogPVCName(node)}
+		if pvc.Annotations == nil {
+			pvc.Annotations = map[string]string{}
+		}
+		pvc.Annotations[AnnotationLogClaim] = LogPVCName(node)
 	}
 	if err := r.Create(ctx, &pvc); err != nil {
 		return err

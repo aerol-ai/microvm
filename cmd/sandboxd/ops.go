@@ -10,6 +10,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/nodeops"
 	"github.com/aerol-ai/microvm/internal/version"
+	"github.com/aerol-ai/microvm/pkg/restorewire"
 )
 
 // `sandboxd backup`, `restore` and `recover-quorum` are the node's day-2
@@ -78,7 +79,9 @@ write. Until it ends, sandboxd refuses to start on this disk.
   --cluster-id <id>     the cell's cluster id, sha256:<hex> (required); a
                         backup of another cell is refused
   --node-id <id>        this server's ID (required); the backup must be its own
-  --advertise <host>    this server's address in the new cell
+  --advertise <host>    this server's address in the new cell; required in a
+                        pod the Kubernetes operator made, as
+                        <node-id>.<cluster>-servers.<namespace>.svc
   --node-tls <dir>      the node's cert Secret (ca.crt, node.crt, node.key);
                         the backup's node-tls/ must hold the same files
 
@@ -191,8 +194,8 @@ func runBackupCLI(args []string, stdout, stderr io.Writer) int {
 }
 
 // exitRefused is `sandboxd restore --bootstrap` refusing its input: the
-// operator reads the code from the last line (nodeops.RefusalError).
-const exitRefused = 3
+// operator reads the code from the last line (pkg/restorewire).
+const exitRefused = restorewire.ExitRefused
 
 func runRestoreCLI(args []string, stdout, stderr io.Writer) int {
 	var o nodeops.RestoreOptions
@@ -239,7 +242,7 @@ func runRestoreCLI(args []string, stdout, stderr io.Writer) int {
 	_, err := nodeops.BootstrapFromBackup(ctx, b)
 	var refused *nodeops.RefusalError
 	if errors.As(err, &refused) {
-		fmt.Fprintf(stderr, "sandboxd restore: refused (%s): %s\n", refused.Code, refused.Msg)
+		fmt.Fprintln(stderr, restorewire.Line(refused.Code, refused.Msg))
 		return exitRefused
 	}
 	return opsExit("sandboxd restore", err, restoreUsage, stderr)

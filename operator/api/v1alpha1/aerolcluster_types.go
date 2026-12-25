@@ -99,6 +99,7 @@ type ImageSpec struct {
 }
 
 // ServerSpec is the Raft server tier.
+// +kubebuilder:validation:XValidation:rule="has(self.restoreFrom) == has(oldSelf.restoreFrom)",message="servers.restoreFrom is set only when the AerolCluster is made, and stays: a new restore uses a new AerolCluster"
 type ServerSpec struct {
 	// Count is 3 or 5. Three survive any one zone; five survive any one
 	// zone or any two servers (§11). 0 only with orchestrator.remote; 1
@@ -121,12 +122,63 @@ type ServerSpec struct {
 	// after it, because a new disk laid over a log would hide it.
 	// +optional
 	LogStorage *StorageSpec `json:"logStorage,omitempty"`
+	// RestoreFrom starts this new cell from a backup of its server 0, as
+	// `sandboxd backup` took it: server 0 runs `sandboxd restore
+	// --bootstrap` in a restore pod instead of `sandboxd init`, and leads
+	// alone with the backup's records; the other servers then join as new
+	// ones. Only a new AerolCluster takes it, and it cannot change.
+	// +optional
+	RestoreFrom *RestoreSpec `json:"restoreFrom,omitempty"`
 	// +optional
 	Resources corev1.ResourceRequirements `json:"resources,omitempty"`
 	// +optional
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
 	// +optional
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
+}
+
+// RestoreSpec is the backup a new cell starts from. The SHA-256 pins the
+// file's bytes, so the volume it is in may change; nothing else may.
+// +kubebuilder:validation:XValidation:rule="self.id == oldSelf.id && self.file == oldSelf.file && self.sha256 == oldSelf.sha256 && self.clusterID == oldSelf.clusterID && has(self.nodeCertSecret) == has(oldSelf.nodeCertSecret) && (!has(self.nodeCertSecret) || self.nodeCertSecret == oldSelf.nodeCertSecret)",message="servers.restoreFrom cannot change: a new restore uses a new AerolCluster"
+type RestoreSpec struct {
+	// ID names this restore: server 0's data claim and status.restore keep
+	// it.
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +kubebuilder:validation:MaxLength=40
+	ID string `json:"id"`
+	// Volume holds the backup file: a claim a job filled from the bucket,
+	// a CSI volume, or any other volume source a pod takes. Only the
+	// restore pod mounts it, read only. Its schema is left out of the CRD:
+	// a volume source's is about 150 KB, which would take the CRD past what
+	// a client-side `kubectl apply` stores (256 KB). The API server checks
+	// it when the operator makes the restore pod, and the operator checks
+	// that it names one source (refuseRestore).
+	// +kubebuilder:validation:Schemaless
+	// +kubebuilder:pruning:PreserveUnknownFields
+	// +kubebuilder:validation:Type=object
+	Volume corev1.VolumeSource `json:"volume"`
+	// File is the backup's path in Volume, relative, with no "..".
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=1024
+	File string `json:"file"`
+	// SHA256 is the file's SHA-256 in hex, as the fleet manager recorded
+	// it. A file with other bytes is refused before anything is written.
+	// +kubebuilder:validation:Pattern=`^[0-9a-fA-F]{64}$`
+	SHA256 string `json:"sha256"`
+	// ClusterID is this cell's cluster ID, sha256:<64 hex> (the hash of
+	// its CA's public key). The backup must be of this cluster: another
+	// customer's backup never lands in this cell.
+	// +kubebuilder:validation:Pattern=`^sha256:[0-9a-f]{64}$`
+	ClusterID string `json:"clusterID"`
+	// NodeCertSecret names a Secret in this namespace that holds server
+	// 0's certificate and key as the backup's node-tls/ has them (ca.crt,
+	// tls.crt, tls.key). Required with security.externalCA: the restored
+	// cluster records only that key for server 0, so the operator writes
+	// this Secret as server 0's certificate Secret after the restore. Not
+	// allowed without an external CA, where the key is in the backup.
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	NodeCertSecret string `json:"nodeCertSecret,omitempty"`
 }
 
 // StorageSpec is one persistent volume.
@@ -458,8 +510,67 @@ type AerolClusterStatus struct {
 	// (orchestrator.remote.enrollmentTokenSecret).
 	// +optional
 	Enrollment *EnrollmentStatus `json:"enrollment,omitempty"`
+	// Restore is how the restore from servers.restoreFrom goes.
+	// +optional
+	Restore *RestoreStatus `json:"restore,omitempty"`
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// The phases of a restore (RestoreStatus.Phase). Each is written before
+// the step that acts on it, so a pass that stops picks up where the last
+// one did.
+const (
+	// RestorePhaseRestoring: the operator's checks passed; the restore pod
+	// fills server 0's new disk.
+	RestorePhaseRestoring = "Restoring"
+	// RestorePhaseSecretWritten: the restore pod finished. Server 0's
+	// certificate Secret is written (external CA), then its pod made.
+	RestorePhaseSecretWritten = "SecretWritten"
+	// RestorePhaseRestored: server 0 leads alone with the backup's
+	// records. The old servers' records are listed (OldServers).
+	RestorePhaseRestored = "Restored"
+	// RestorePhaseGrowing: the old servers' records are deleted, then the
+	// other servers made, with new disks and keys.
+	RestorePhaseGrowing = "Growing"
+	// RestorePhaseDone: the cell has all its servers.
+	RestorePhaseDone = "Done"
+	// RestorePhaseFailed: refused before anything was written. Fix the
+	// input and make a new AerolCluster.
+	RestorePhaseFailed = "Failed"
+)
+
+// RestoreStatus is the restore from servers.restoreFrom.
+type RestoreStatus struct {
+	// ID is restoreFrom.id.
+	ID string `json:"id"`
+	// Phase is where the restore is (RestorePhase*).
+	Phase string `json:"phase"`
+	// Reason is why it failed: a refusal code of `sandboxd restore
+	// --bootstrap`, or one of the operator's own checks.
+	// +optional
+	Reason string `json:"reason,omitempty"`
+	// Message says what to do.
+	// +optional
+	Message string `json:"message,omitempty"`
+	// OldServers are the servers other than server 0 that the restored
+	// records name: the backup's cell had them. Read once from the cell
+	// when server 0 leads, and never again, so a server made after the
+	// restore is never on it.
+	// +listType=set
+	// +optional
+	OldServers []string `json:"oldServers,omitempty"`
+	// Deleted are the old servers whose records the operator deleted. One
+	// on it is never deleted again.
+	// +listType=set
+	// +optional
+	Deleted []string `json:"deleted,omitempty"`
+	// StartedAt is when the operator's checks passed.
+	// +optional
+	StartedAt *metav1.Time `json:"startedAt,omitempty"`
+	// FinishedAt is when it failed, or when the cell had all its servers.
+	// +optional
+	FinishedAt *metav1.Time `json:"finishedAt,omitempty"`
 }
 
 // CellLimitsRollStatus is one server pod ended for its cell limits.

@@ -13,6 +13,9 @@ settings; refusing them here says so at install. */}}
 {{- /* A remote cell's operator signs in with an API token (avm_) made on
 this cell. With identity off no node takes one, and the only credential
 that works is this cell's admin token, which must never leave it. */}}
+{{- if and $isRemote .Values.cluster.servers.restoreFrom }}
+{{- fail "cluster.servers.restoreFrom is for a cell that runs its servers: a remote cell's run elsewhere, so restore them there" }}
+{{- end }}
 {{- if and $controlOnly (not .Values.identity.enabled) }}
 {{- fail "cluster.orchestrator.controlOnly needs identity.enabled=true: each remote cell's operator signs in with an API token made on this cell, and with identity off no node takes one" }}
 {{- end }}
@@ -381,6 +384,10 @@ spec:
       {{- with .storageClassName }}
       storageClassName: {{ . }}
       {{- end }}
+    {{- end }}
+    {{- with .Values.cluster.servers.restoreFrom }}
+    restoreFrom:
+      {{- toYaml . | nindent 6 }}
     {{- end }}
     resources:
       {{- toYaml .Values.cluster.servers.resources | nindent 6 }}
