@@ -32,8 +32,14 @@ servers x3, :7443 link  <- NodePort <- byoc-edge-link :443 <- gateways (link)
 ## Run it
 
 You need Docker, kind, kubectl, curl, python3, htpasswd and Helm 3.8 or
-later. Give Docker about 4 CPUs and 8 GiB of memory. The images come from
-ECR Public, but for Dex's, which the lab pulls from mirror.gcr.io by digest.
+later, and perl. Give Docker about 4 CPUs and 8 GiB of memory. The images
+come from ECR Public, but for Dex's and kind's node image, which the lab
+pulls from mirror.gcr.io by digest. The build's debian base must already be
+in Docker, by the digest packaging/images pins: the lab pulls it from
+mirror.gcr.io when it can use that copy, and stops before the build when it
+cannot, so the build never pulls it from Docker Hub. The Dockerfiles'
+`# syntax` line still has Docker's build tool fetch its frontend from
+Docker Hub.
 
 ```
 HELM=/path/to/helm integration-tests/byoc-lab/lab.sh /tmp/byoc-lab up check logs
