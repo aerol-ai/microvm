@@ -115,6 +115,9 @@ func rotateApprovalKey(ctx context.Context, api *localAPI, want string, out io.W
 		}
 		want = cur.KeyID
 	}
+	// The key this call replaces, printed before anything is sent: if no
+	// answer comes, it is the one to check, and to name in a re-run.
+	fmt.Fprintf(out, "rotating approval key %s\n", want)
 	var got models.GatewayApprovalKey
 	var err error
 	for range gatewaySignerTries {
@@ -127,7 +130,7 @@ func rotateApprovalKey(ctx context.Context, api *localAPI, want string, out io.W
 		}
 	}
 	if err != nil {
-		return fmt.Errorf("%w (to see whether it rotated, run: sandboxd gateway-signer approval-key)", err)
+		return fmt.Errorf("%w (approval key %s may have been rotated: run sandboxd gateway-signer approval-key; if it still shows %s, run this again with --if-current %s)", err, want, want, want)
 	}
 	if !got.Rotated {
 		// A try before this one may have rotated it, its answer lost.

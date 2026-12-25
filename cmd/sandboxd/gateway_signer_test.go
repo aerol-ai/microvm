@@ -152,7 +152,7 @@ func TestGatewaySignerCLI(t *testing.T) {
 	// key read first.
 	d.set(func(d *gatewayDaemon) { d.drop = 2 })
 	code, out, errOut := run("rotate-approval-key", "--yes")
-	if code != 0 || !strings.Contains(out, "approval key rotated: 1073741832 replaced 1073741825 (generation 8)") ||
+	if code != 0 || !strings.HasPrefix(out, "rotating approval key 1073741825\n") || !strings.Contains(out, "approval key rotated: 1073741832 replaced 1073741825 (generation 8)") ||
 		strings.Join(d.sent(), ",") != "1073741825,1073741825,1073741825" {
 		t.Fatalf("a rotate: %d %q %q, sent %v", code, out, errOut, d.sent())
 	}
@@ -176,7 +176,8 @@ func TestGatewaySignerCLI(t *testing.T) {
 	}
 	// No answer at all: it says how to see whether it rotated.
 	d.set(func(d *gatewayDaemon) { d.rotates, d.refuse, d.drop = nil, 0, gatewaySignerTries })
-	if code, _, errOut := run("rotate-approval-key", "--yes"); code != 1 || !strings.Contains(errOut, "sandboxd gateway-signer approval-key") || len(d.sent()) != gatewaySignerTries {
+	if code, out, errOut := run("rotate-approval-key", "--yes"); code != 1 || out != "rotating approval key 1073741832\n" ||
+		!strings.Contains(errOut, "approval key 1073741832 may have been rotated: run sandboxd gateway-signer approval-key; if it still shows 1073741832, run this again with --if-current 1073741832") || len(d.sent()) != gatewaySignerTries {
 		t.Fatalf("no answer: %d %q, sent %v", code, errOut, d.sent())
 	}
 	// The daemon down.

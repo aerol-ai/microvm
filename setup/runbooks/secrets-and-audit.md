@@ -1342,10 +1342,14 @@ ends every API token the gateways made. Rotate it:
 2. In one gateway pod (`kubectl -n <namespace> get pods -l
    app.kubernetes.io/component=gateway`):
    `kubectl -n <namespace> exec <gateway pod> -c agent -- sandboxd gateway-signer rotate-approval-key --yes`.
-   It prints the new key id and the one it replaced.
-3. If it printed no answer, run `sandboxd gateway-signer approval-key` the
-   same way, and run the rotate again with `--if-current <old key id>`: it
-   rotates only while that key is current, so it never rotates twice.
+   It first prints `rotating approval key <K>`, then the new key id and
+   the one it replaced.
+3. If it printed no answer after `rotating approval key <K>`, run
+   `sandboxd gateway-signer approval-key` the same way. If that shows a
+   key other than K, the rotation happened. If it still shows K, run the
+   rotate again with `--if-current <K>`: it rotates only while K is
+   current, so it never rotates twice. Never name the key `approval-key`
+   shows after the rotation: that would rotate again.
 4. Within about two minutes every gateway and worker refuses the old
    tokens. `SandboxdTokenRecordRefused` fires with `unknown_key` while
    clients still send them: that is the rotation, not a new incident.

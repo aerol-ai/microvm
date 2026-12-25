@@ -90,13 +90,13 @@ kubectl -n <namespace> get pods -l app.kubernetes.io/component=gateway
 kubectl -n <namespace> exec <gateway pod> -c agent -- sandboxd gateway-signer rotate-approval-key --yes
 ```
 
-It prints the new key id and the one it replaced. Then:
+It first prints `rotating approval key <K>`, then the new key id and the one it replaced. Then:
 
 - Every API token your gateways made before stops working on every gateway and worker within about two minutes, with `401`. `SandboxdTokenRecordRefused` fires with the reason `unknown_key` while clients still send them. Make new API tokens. You do not need to revoke the old ones.
 - Sandbox tokens and cloud identity tokens keep working: other keys sign them.
 - The made list starts again from zero. The revoked list stays, and empties as its tokens expire. While it holds 10,000 tokens or more, the gateways refuse new API tokens with `503` (`token_create_limit`).
 
-If the command prints no answer, run `sandboxd gateway-signer approval-key` the same way to see the current key. Then run the rotate again with `--if-current <old key id>`. It rotates only while that key is the current one, so it never rotates twice.
+If the command prints no answer after `rotating approval key <K>`, run `sandboxd gateway-signer approval-key` the same way. If it shows a key other than K, the rotation happened. If it still shows K, run the rotate again with `--if-current <K>`. It rotates only while K is the current key, so it never rotates twice. Never name the key that `approval-key` shows after a rotation: that would rotate again.
 
 Only someone who can run commands in a gateway pod can rotate the key. The orchestrator cannot. There is no SDK method for it.
 
