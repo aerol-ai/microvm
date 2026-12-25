@@ -1,0 +1,287 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/store"
+	"github.com/aerol-ai/microvm/pkg/models"
+)
+
+// The holder's side of the admin's keep and delete (C3b, plan 11.5): the
+// node answers from its own hold and a strict read of the cell, whatever
+// the leader asked.
+
+var _ cluster.RestoreHoldHandler = (*Service)(nil)
+
+// has reports whether a JSON line carries every field of want.
+func logHas(t *testing.T, l *lockedLog, want map[string]string) bool {
+	t.Helper()
+	for _, line := range strings.Split(strings.TrimSpace(l.String()), "\n") {
+		var got map[string]any
+		if json.Unmarshal([]byte(line), &got) != nil {
+			continue
+		}
+		match := true
+		for k, v := range want {
+			if s, _ := got[k].(string); s != v {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func rewrite(t *testing.T, st *store.Store, id string, edit func(*models.Sandbox)) {
+	t.Helper()
+	sb, err := st.Get(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edit(sb)
+	if err := st.Upsert(context.Background(), sb); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRestoreHoldAction(t *testing.T) {
+	ctx := context.Background()
+	rt := &recordingRuntime{}
+	svc, st, _ := newServiceRuntimeHarness(t, rt)
+	svc.cfg.EnableCluster = true
+	svc.cfg.AuditDeletedGrace = time.Hour
+	c := newDeletedLifecycleCluster(nil)
+	svc.AttachCluster(c)
+	holdAfterReset(t, st, map[string]string{
+		"sb-pend": "inc-pend", "sb-view": "inc-view", "sb-kept": "inc-kept", "sb-notkept": "inc-notkept",
+		"sb-del": "inc-del", "sb-placed": "inc-placed", "sb-noinc": "", "sb-swap": "inc-swap",
+	})
+	if err := st.SetRestoreHoldReasons(ctx, genB, map[string]string{
+		"sb-view": store.RestoreHoldUnplaced, "sb-kept": store.RestoreHoldOtherIncarnation, "sb-notkept": store.RestoreHoldUnplaced,
+		"sb-del": store.RestoreHoldPlacedElsewhere, "sb-placed": store.RestoreHoldUnplaced, "sb-noinc": store.RestoreHoldUnplaced,
+		"sb-swap": store.RestoreHoldUnplaced,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A registry password the view must not carry.
+	if svc.cipher == nil {
+		svc.cipher = newTestCipher(t)
+	}
+	sealed, err := svc.sealRegistry(&models.RegistryAuth{Server: "ghcr.io", Username: "alice", Password: "secret-pw"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewrite(t, st, "sb-view", func(sb *models.Sandbox) {
+		sb.OwnerRef = "acct-1"
+		sb.RegistryAuthSealed = sealed
+	})
+	logs := &lockedLog{}
+	svc.logger = slog.New(slog.NewJSONHandler(logs, nil))
+	self := c.SelfNodeID()
+	c.placements = map[string]cluster.Placement{
+		"sb-kept":   {SandboxID: "sb-kept", OwnerNodeID: self, IncarnationID: "inc-kept", Version: 9},
+		"sb-placed": {SandboxID: "sb-placed", OwnerNodeID: self, IncarnationID: "inc-placed", Version: 9},
+		// The cell places the copy, but elsewhere: not this node's to end.
+		"sb-notkept": {SandboxID: "sb-notkept", OwnerNodeID: "node-z", IncarnationID: "inc-notkept", Version: 9},
+		// The cell places another lifetime here: the held one may go.
+		"sb-del": {SandboxID: "sb-del", OwnerNodeID: self, IncarnationID: "inc-other", Version: 9},
+	}
+	asked := func(action, id, inc, gen string) cluster.RestoreHoldAction {
+		return cluster.RestoreHoldAction{Action: action, SandboxID: id, IncarnationID: inc, Generation: gen,
+			CallID: "call-" + action + "-" + id, Actor: "Ana (tok_1)", ActorKind: "token"}
+	}
+	act := func(action, id, inc string) cluster.RestoreHoldActionResult {
+		t.Helper()
+		res, err := svc.RestoreHoldAction(ctx, asked(action, id, inc, genB))
+		if err != nil {
+			t.Fatalf("%s %s: %v", action, id, err)
+		}
+		return res
+	}
+	for _, tc := range []struct {
+		action, id, inc, want string
+	}{
+		{cluster.RestoreHoldActionView, "sb-none", "inc-none", cluster.RestoreHoldNotHeld},
+		{cluster.RestoreHoldActionView, "sb-view", "inc-other", cluster.RestoreHoldNotHeld},
+		{cluster.RestoreHoldActionView, "sb-pend", "inc-pend", cluster.RestoreHoldPendingAnswer},
+		{cluster.RestoreHoldActionKept, "sb-pend", "inc-pend", cluster.RestoreHoldNotPlaced},
+		{cluster.RestoreHoldActionDelete, "sb-pend", "inc-pend", cluster.RestoreHoldPendingAnswer},
+		{cluster.RestoreHoldActionKept, "sb-notkept", "inc-notkept", cluster.RestoreHoldNotPlaced},
+		{cluster.RestoreHoldActionKept, "sb-noinc", "", cluster.RestoreHoldNotPlaced},
+		{cluster.RestoreHoldActionKept, "sb-none", "inc-none", cluster.RestoreHoldNotHeld},
+		{cluster.RestoreHoldActionDelete, "sb-placed", "inc-placed", cluster.RestoreHoldPlacedHere},
+		{cluster.RestoreHoldActionDelete, "sb-view", "inc-other", cluster.RestoreHoldNotHeld},
+	} {
+		if got := act(tc.action, tc.id, tc.inc); got.Outcome != tc.want || got.View != nil {
+			t.Errorf("%s %s (%s) = %+v, want %s", tc.action, tc.id, tc.inc, got, tc.want)
+		}
+	}
+	// A list under another cell id: no action acts on this one's hold.
+	for _, action := range []string{cluster.RestoreHoldActionView, cluster.RestoreHoldActionKept, cluster.RestoreHoldActionDelete} {
+		res, err := svc.RestoreHoldAction(ctx, asked(action, "sb-kept", "inc-kept", genA))
+		if err != nil || res.Outcome != cluster.RestoreHoldNotHeld || res.View != nil || res.Hold != nil {
+			t.Fatalf("%s under another cell id = %+v, %v", action, res, err)
+		}
+	}
+	requireHold(t, st, "sb-kept", store.RestoreHoldOpen, store.RestoreHoldOtherIncarnation)
+	if len(rt.destroyIDs) != 0 {
+		t.Fatalf("a refused action destroyed %v", rt.destroyIDs)
+	}
+
+	// The view: the hold, the tenant, and the spec exactly as the cell
+	// keeps it for a placed sandbox. Its JSON has only the pinned fields.
+	view := act(cluster.RestoreHoldActionView, "sb-view", "inc-view")
+	if view.Outcome != cluster.RestoreHoldHeld || view.View == nil || view.View.OwnerRef != "acct-1" || view.View.Spec == nil ||
+		view.View.Spec.Image != "alpine" || len(view.View.Spec.Env) != 0 || view.View.OwnerAPIURL != "" {
+		t.Fatalf("view = %+v", view)
+	}
+	sb, err := st.Get(ctx, "sb-view")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := svc.specFromSandbox(ctx, sb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Compared on the wire: what the cell would get either way.
+	gotSpec, _ := json.Marshal(view.View.Spec)
+	cellSpec, _ := json.Marshal(RedactClusterSecrets(*spec))
+	if string(gotSpec) != string(cellSpec) || spec.Registry == nil || spec.Registry.Password != "secret-pw" || view.View.Spec.Registry == nil ||
+		view.View.Spec.Registry.Username != "alice" || RedactClusterSecrets(models.CreateSandboxRequest{Env: map[string]string{"K": "v"}}).Env != nil {
+		t.Fatalf("the view's spec is not the cell's copy:\n%s\n%s", gotSpec, cellSpec)
+	}
+	if h := view.Hold; h == nil || *h != (cluster.RestoreHoldSummary{State: store.RestoreHoldOpen, Generation: genB, IncarnationID: "inc-view",
+		Reason: store.RestoreHoldUnplaced, HeldUnix: h.HeldUnix}) || h.HeldUnix == 0 {
+		t.Fatalf("view's hold = %+v", view.Hold)
+	}
+	raw, err := json.Marshal(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "secret-pw") {
+		t.Fatalf("the view carries the registry password: %s", raw)
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		t.Fatal(err)
+	}
+	for k := range top {
+		if k != "outcome" && k != "hold" && k != "view" {
+			t.Fatalf("the answer has a field %q", k)
+		}
+	}
+
+	// Kept: the hold ends once the cell places this copy here; a retry
+	// answers closed again; the copy stays.
+	released := restoreMetric(restoreHoldsReleased, store.RestoreHoldReleasedAdminKeep)
+	for range 2 {
+		if got := act(cluster.RestoreHoldActionKept, "sb-kept", "inc-kept"); got.Outcome != cluster.RestoreHoldClosed {
+			t.Fatalf("kept = %+v", got)
+		}
+	}
+	requireHold(t, st, "sb-kept", store.RestoreHoldReleased, store.RestoreHoldReleasedAdminKeep)
+	if restoreMetric(restoreHoldsReleased, store.RestoreHoldReleasedAdminKeep)-released != 1 || st.CellHeld("sb-kept") {
+		t.Fatal("the kept hold was not counted once, or still holds")
+	}
+	if got := act(cluster.RestoreHoldActionKept, "sb-kept", "inc-other"); got.Outcome != cluster.RestoreHoldNotHeld {
+		t.Fatalf("kept of another copy = %+v", got)
+	}
+
+	// Delete: the copy is destroyed with the act token, which closes its
+	// hold; a retry answers gone.
+	if got := act(cluster.RestoreHoldActionDelete, "sb-del", "inc-del"); got.Outcome != cluster.RestoreHoldDestroyed {
+		t.Fatalf("delete = %+v", got)
+	}
+	if !slices.Contains(rt.destroyIDs, "ctr-sb-del") && !slices.Contains(rt.destroyIDs, "sb-del") {
+		t.Fatalf("runtime destroys = %v", rt.destroyIDs)
+	}
+	if _, err := st.Get(ctx, "sb-del"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("the deleted row: %v", err)
+	}
+	requireHold(t, st, "sb-del", store.RestoreHoldClosed, cellReasonAdminDelete)
+	if got := act(cluster.RestoreHoldActionDelete, "sb-del", "inc-del"); got.Outcome != cluster.RestoreHoldGone {
+		t.Fatalf("a retried delete = %+v", got)
+	}
+	// A kept copy's hold is not open: a delete leaves the live row alone.
+	if got := act(cluster.RestoreHoldActionDelete, "sb-kept", "inc-kept"); got.Outcome != cluster.RestoreHoldNotHeld {
+		t.Fatalf("delete of a kept copy = %+v", got)
+	}
+
+	// A copy with no lifetime id cannot keep an audit record: not destroyed.
+	if got := act(cluster.RestoreHoldActionDelete, "sb-noinc", ""); got.Outcome != cluster.RestoreHoldNoIncarnation {
+		t.Fatalf("delete of a copy with no incarnation = %+v", got)
+	}
+	// A copy the cell has no row for goes as a user delete does.
+	if got := act(cluster.RestoreHoldActionDelete, "sb-swap", "inc-swap"); got.Outcome != cluster.RestoreHoldDestroyed {
+		t.Fatalf("delete of an unplaced copy = %+v", got)
+	}
+	requireHold(t, st, "sb-swap", store.RestoreHoldClosed, cellReasonAdminDelete)
+	if _, ok := c.placements["sb-del"]; !ok {
+		t.Fatal("the cell row of another lifetime went with the held copy")
+	}
+
+	// The node's own line for each call, refused ones too: the call, the
+	// cell id, the copy, the outcome and the admin the cell names.
+	for _, want := range []map[string]string{
+		{"action": "delete", "sandbox_id": "sb-del", "cell_generation": genB, "incarnation_id": "inc-del", "outcome": "destroyed"},
+		{"action": "delete", "sandbox_id": "sb-placed", "cell_generation": genB, "incarnation_id": "inc-placed", "outcome": "placed_here"},
+		{"action": "kept", "sandbox_id": "sb-kept", "cell_generation": genA, "incarnation_id": "inc-kept", "outcome": "not_held"},
+	} {
+		if !logHas(t, logs, map[string]string{"msg": "cluster: restore hold action asked by the cell", "call_id": "call-" + want["action"] + "-" + want["sandbox_id"],
+			"actor": "Ana (tok_1)", "actor_kind": "token", "action": want["action"], "sandbox_id": want["sandbox_id"],
+			"cell_generation": want["cell_generation"], "incarnation_id": want["incarnation_id"], "outcome": want["outcome"]}) {
+			t.Fatalf("no line for %v in\n%s", want, logs.String())
+		}
+	}
+
+	// Errors: a bad body, no cluster, a strict read that fails.
+	if _, err := svc.RestoreHoldAction(ctx, cluster.RestoreHoldAction{Action: "stop", SandboxID: "sb-view", CallID: "call-bad"}); !errors.Is(err, cluster.ErrUnplacedDecisionInvalid) {
+		t.Fatalf("a bad action = %v", err)
+	}
+	if !logHas(t, logs, map[string]string{"call_id": "call-bad", "action": "stop", "outcome": "error"}) {
+		t.Fatalf("a refused body was not logged:\n%s", logs.String())
+	}
+	c.authErr = errors.New("no quorum")
+	for _, action := range []string{cluster.RestoreHoldActionKept, cluster.RestoreHoldActionDelete} {
+		if _, err := svc.RestoreHoldAction(ctx, cluster.RestoreHoldAction{Action: action, SandboxID: "sb-view", IncarnationID: "inc-view", Generation: genB}); err == nil {
+			t.Fatalf("%s with no strict read answered", action)
+		}
+	}
+	c.authErr = nil
+	svc.cfg.EnableCluster = false
+	if _, err := svc.RestoreHoldAction(ctx, cluster.RestoreHoldAction{Action: cluster.RestoreHoldActionView, SandboxID: "sb-view", Generation: genB}); !errors.Is(err, ErrClusterFinalizationUnavailable) {
+		t.Fatalf("no cluster = %v", err)
+	}
+}
+
+// TestRestoreHoldActionStoreFailure: a store that fails answers an error
+// for every action, and acts on nothing.
+func TestRestoreHoldActionStoreFailure(t *testing.T) {
+	rt := &recordingRuntime{}
+	svc, st, _ := newServiceRuntimeHarnessAllowStoreClose(t, rt)
+	svc.cfg.EnableCluster = true
+	svc.AttachCluster(newDeletedLifecycleCluster(nil))
+	holdAfterReset(t, st, map[string]string{"sb-1": "inc-1"})
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{cluster.RestoreHoldActionView, cluster.RestoreHoldActionKept, cluster.RestoreHoldActionDelete} {
+		if res, err := svc.RestoreHoldAction(context.Background(), cluster.RestoreHoldAction{Action: action, SandboxID: "sb-1", IncarnationID: "inc-1", Generation: genB}); err == nil {
+			t.Fatalf("%s on a closed store = %+v", action, res)
+		}
+	}
+	if len(rt.destroyIDs) != 0 {
+		t.Fatalf("destroyed %v", rt.destroyIDs)
+	}
+}

@@ -39,6 +39,9 @@ const (
 	cellReasonRuntimeRemoved = "runtime_removed"
 	cellReasonFleetDelete    = "fleet_delete"
 	cellReasonCreateUndo     = "create_undo"
+	// cellReasonAdminDelete: the admin deleted a held copy from the
+	// unplaced list (restore_hold_decide.go).
+	cellReasonAdminDelete = "admin_delete"
 )
 
 // cellHeld reports whether the cell has not decided id yet, so no

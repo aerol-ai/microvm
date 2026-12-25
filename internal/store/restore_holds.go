@@ -43,6 +43,9 @@ const (
 const (
 	RestoreHoldReleasedPlaced       = "placed_same_incarnation"
 	RestoreHoldReleasedDeleteRecord = "delete_record"
+	// RestoreHoldReleasedAdminKeep: the admin kept this copy, and a strict
+	// read showed the cell places it here (11.5).
+	RestoreHoldReleasedAdminKeep = "admin_keep"
 )
 
 // RestoreHoldClosedCreateUndo closes the hold of a row whose create failed
