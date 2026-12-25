@@ -1,0 +1,218 @@
+---
+title: Remote cell signing keys
+description: In a remote cell, your gateways keep the keys that sign sandbox tokens and cloud identity tokens in one Kubernetes Secret. How to keep that Secret safe, and what happens when it is deleted, wiped or restored.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+A **remote cell** runs only gateways and workers in your Kubernetes cluster. The orchestrator runs in another cluster (`cluster.orchestrator.remote` in the [Helm values](/kubernetes/values/), a preview). In a remote cell, the keys that sign [sandbox tokens](/sandbox-tokens/) stay in your cluster. So do the keys that sign each sandbox's [cloud identity](/sandbox-cloud-identity/) token, when `cloudIdentity.issuerURL` is set.
+
+Your gateways make these keys and keep them in one Kubernetes Secret, `<cluster>-gateway-signer`, where `<cluster>` is your `cluster.name`. The orchestrator gets only the public halves, each one signed by your data ring. A worker trusts no key that your data ring did not sign, so the orchestrator cannot add a key of its own.
+
+This page shows how to keep that Secret safe, and what happens when it is deleted, wiped or restored from a backup.
+
+:::caution[A remote cell made before this release must be made again]
+There is no migration. Before this release, a remote cell's servers kept its cloud identity keys. From this release on, they keep none: they sign no identity token and serve no public keys. The gateways make new keys instead, so every public key your cloud trusts for that cell changes. Make the cell again on this release.
+
+Only the gateways serve the public keys now. So `cloudIdentity.issuerURL` must be an address that reaches your gateways: the cell's other nodes answer `404` for `/.well-known/jwks.json`. If you copy the issuer documents to a host of your own, copy them again.
+:::
+
+## What the Secret holds
+
+- **The sandbox token keys.** The key that signs now, a new key that waits its turn, and old keys that stay until every token they signed has expired. At most four.
+- **The cloud identity keys,** when `cloudIdentity.issuerURL` is set. Your cloud trusts them through the public key list (the JWKS) that the gateways serve.
+- **The approval key and the revoked list,** for API tokens. Signing API tokens in a remote cell is still being built.
+- **A generation number.** Every write raises it. The orchestrator keeps the newest generation your gateways sent. Workers remember the highest generation they have seen and never take a lower one.
+
+The keys are sealed with your data ring. To open them, a reader needs the data ring, and so your key store too. The seal also names the Secret's namespace and name, so a copy under another name or in another namespace does not open.
+
+Only the gateways' service account, `<cluster>-gateway`, may use the Secret. It may read it and update it (`get` and `update`), and nothing else: it cannot list, watch, create or delete it. Workers have no rights on it. [`aerolvm k8s verify`](/kubernetes/security/#check-a-live-install) checks this.
+
+The chart makes the Secret empty. The first gateway that reaches the orchestrator writes the keys. Helm never writes the Secret's data, so `helm upgrade` keeps the keys. `helm uninstall` leaves the Secret in place: the chart marks it `helm.sh/resource-policy: keep`.
+
+The gateways make a new sandbox token key when your data ring gets a new current key, and after a reset: a [restore](#back-up-the-secret-and-restore-it) or a [wipe](#if-the-secret-is-wiped). They never make one on a timer.
+
+## Never use `--force` with Helm
+
+Do not run `helm upgrade --force` or `helm rollback --force` on a remote cell. With `--force`, Helm replaces each object with the chart's copy. The chart's copy of this Secret is empty, so the keys are gone. `kubectl replace` with the chart's copy does the same.
+
+The gateways then make new keys, and every sandbox token made before stops working. See [If the Secret is wiped](#if-the-secret-is-wiped).
+
+## Never delete the Secret
+
+The gateways may not create the Secret, so they cannot make it again. Each gateway reads it every 30 seconds. After the Secret is gone, a gateway keeps signing for 2 minutes after its last good read, and then stops. From then on, nobody can make a new sandbox token or cloud identity token in the cell. Sandbox tokens made before keep working, because workers check them with the public keys they already hold. But the gateways also stop serving the JWKS (`/.well-known/jwks.json` answers `503`), so your cloud may refuse identity tokens once its own copy of the JWKS runs out.
+
+Deleting the namespace deletes the Secret too.
+
+**If you deleted it by mistake,** put it back from a backup first, with the same name in the same namespace. A copy at the newest generation brings every key back, and no token made before stops working. If you have no copy, run `helm upgrade`. The chart makes the Secret again, empty, and the gateways write new keys: a wipe.
+
+## Back up the Secret, and restore it
+
+A backup of the Secret (with Velero, for example) is still sealed. But anyone who can also use your key store can open it and sign tokens with its keys, for as long as the cell trusts them. Keep backups where only your key store admins can reach them.
+
+A backup opens only while your data ring still holds the key that sealed it. After you retire a data ring key, backups sealed with it no longer open.
+
+**A restore always ends in a rotation.** Workers never take a generation lower than the highest one they have seen. So keys from an older generation would sign tokens that no worker accepts. When a gateway reads a Secret older than the generation the orchestrator holds, it does not sign with it as it is. It writes a new generation above the orchestrator's, with a new key. It keeps the backup's keys that are still live, at most three: the ones that last longest. This is a reset (`rolled-back`), and the `SandboxdGatewaySignerReset` alert fires.
+
+After the restore:
+
+- Sandbox tokens signed with the keys it kept still work.
+- Sandbox tokens signed with keys made after the backup stop working. They get `401` with the reason `invalid_signature`. Clients must ask for new ones (see [Make new tokens after a reset](#make-new-tokens-after-a-reset)).
+- The backup's active cloud identity key signs until a new key has been in the JWKS for the lead time (`SB_IDENTITY_KEY_LEAD`, 15 minutes by default). Then the new key takes over on its own. Your cloud refuses identity tokens signed with keys made after the backup.
+
+A backup at the newest generation is not a reset: nothing changes.
+
+## If the Secret is wiped
+
+A gateway may find the Secret empty while the orchestrator holds a generation. That happens after `helm upgrade --force`, or after the Secret was deleted and then made again. The gateway then writes a first state above the orchestrator's generation, with new keys only. This is a reset (`wiped`), and the `SandboxdGatewaySignerReset` alert fires.
+
+- Every sandbox token made before stops working. Clients must ask for new ones.
+- Every API token made before stops working too, with `401`: the old approval key signed it, and that key is gone. `SandboxdTokenRecordRefused` fires with the reason `unknown_key`. Make new API tokens.
+- The cloud identity key is new, and it signs at once. Your cloud refuses identity tokens signed before. A cloud that cached the JWKS can also refuse the new key's tokens for up to about 5 minutes, until it reads the JWKS again. If you copy the issuer documents to a host of your own, copy the JWKS again right away.
+- Find who emptied the Secret. The Kubernetes API server's audit log names the user, if audit logging is on (on EKS you turn it on yourself). Only the gateways write this Secret, so treat any change you cannot explain as a security incident.
+
+## If the generation jumps too high
+
+The generation only goes up. The orchestrator refuses a generation lower than the one it holds, and each new key's id includes its generation. So if the orchestrator ever holds a generation far above your Secret's (written by a bug, or by a node that should not write it), nothing in the cell can lower it. There is no command for it. What you see depends on the keys in that generation:
+
+| The keys in the high generation | What happens | What to do |
+|---|---|---|
+| Your data ring signed them | The gateways act as after a restore. They write a new generation above the high one and keep their own keys. `SandboxdGatewaySignerReset` fires with `rolled-back`, though nobody changed the Secret. Tokens keep working once the new generation reaches the workers, within about a minute. | Check the API server's audit log (it must be on; on EKS you turn it on yourself). If nobody changed the Secret, and you did not restore the cluster's etcd (an etcd restore leaves no audit entry), the orchestrator's generation jumped. Only a node that holds your data ring can sign keys that verify, so treat it as a security incident, and tell Aerol support at once. |
+| Your data ring signed them, at generation 1,073,741,823 or higher | Key ids run out there, so the gateways cannot write above it. They stop signing: `/health` shows the phase `unreadable`, the gateway's log says `has no key id`, and `SandboxdGatewaySignerNotReady` fires. No new token can be made in the cell. | Treat it as a security incident, tell Aerol support at once, and make the cell again. |
+| Your data ring did not sign them | Every node refuses them (`SandboxdGatewayKeysRefused` with `unverified`) and reads the keys from the gateways instead. Tokens keep working. But the orchestrator refuses every write from your gateways. Their log says `the cell did not take the signed key entries`, with the error `a newer generation of gateway key entries is in place`. A data ring key retire cannot finish, because it waits for the orchestrator to hold the Secret's generation. | Treat it as a security incident, and tell Aerol support at once. To clear it, make the cell again. |
+
+## Make new tokens after a reset
+
+After a reset, a sandbox token signed with a lost key gets `401`. The SDKs raise their [auth error](/sdk-setup/#catch-one-kind-of-error) for it. If your app hands sandbox tokens to users, make a new token when a user's token stops working, and give them the new one. A `401` also comes for a token that expired or was [revoked](/sandbox-tokens/#revoke-tokens). If you revoked a sandbox's tokens on purpose, do not make new ones for it.
+
+<Tabs syncKey="lang">
+  <TabItem label="TypeScript">
+    ```ts
+    import { MicroVM, MicroVMAuthError } from "@aerol-ai/aerolvm-sdk";
+
+    const client = new MicroVM(); // your API key, on your server only
+    const sandbox = await client.get("sb-1a2b3c4d5e6f7a8b");
+    let tok = await sandbox.createToken({ expiresIn: "15m", pathPrefix: "/sessions" });
+
+    try {
+      const user = new MicroVM({ patToken: tok.token });
+      await user.listSessions(sandbox.id);
+    } catch (err) {
+      if (!(err instanceof MicroVMAuthError)) throw err;
+      // Expired, or signed with a key that is gone: make a new one,
+      // unless you revoked this sandbox's tokens on purpose.
+      tok = await sandbox.createToken({ expiresIn: "15m", pathPrefix: "/sessions" });
+    }
+    // Hand tok.token to the user. Never log it.
+    ```
+  </TabItem>
+  <TabItem label="Python">
+    ```python
+    from microvm import MicroVM, MicroVMAuthError
+
+    client = MicroVM()  # your API key, on your server only
+    sandbox = client.get("sb-1a2b3c4d5e6f7a8b")
+    tok = sandbox.create_token(expires_in="15m", path_prefix="/sessions")
+
+    try:
+        user = MicroVM(pat_token=tok["token"])
+        user.list_sessions(sandbox.id)
+    except MicroVMAuthError:
+        # Expired, or signed with a key that is gone: make a new one,
+        # unless you revoked this sandbox's tokens on purpose.
+        tok = sandbox.create_token(expires_in="15m", path_prefix="/sessions")
+    # Hand tok["token"] to the user. Never log it.
+    ```
+  </TabItem>
+  <TabItem label="Go">
+    ```go
+    sandbox, err := client.Get(ctx, "sb-1a2b3c4d5e6f7a8b")
+    if err != nil {
+        log.Fatal(err)
+    }
+    opts := sdktypes.CreateSandboxTokenOptions{ExpiresIn: "15m", PathPrefix: "/sessions"}
+    tok, err := sandbox.CreateToken(ctx, opts)
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    user, err := microvm.NewClientWithConfig(&sdktypes.MicroVMConfig{PATToken: tok.Token})
+    if err != nil {
+        log.Fatal(err)
+    }
+    _, err = user.ListSessions(ctx, sandbox.ID)
+    switch {
+    case errors.Is(err, microvm.ErrAuth):
+        // Expired, or signed with a key that is gone: make a new one,
+        // unless you revoked this sandbox's tokens on purpose.
+        if tok, err = sandbox.CreateToken(ctx, opts); err != nil {
+            log.Fatal(err)
+        }
+    case err != nil:
+        log.Fatal(err)
+    }
+    // Hand tok.Token to the user. Never log it.
+    ```
+  </TabItem>
+  <TabItem label="Rust">
+    ```rust
+    use aerolvm_sdk::{Client, CreateSandboxTokenOptions};
+
+    let client = Client::new(None, None)?; // your API key, on your server only
+    let sandbox = client.get("sb-1a2b3c4d5e6f7a8b")?;
+    let opts = || CreateSandboxTokenOptions {
+        expires_in: "15m".into(),
+        path_prefix: Some("/sessions".into()),
+        ..Default::default()
+    };
+    let mut tok = sandbox.create_token(opts())?;
+
+    let user = Client::new(None, Some(&tok.token))?;
+    if let Err(err) = user.list_sessions(&sandbox.data.id) {
+        if !err.is_auth() {
+            return Err(err.into());
+        }
+        // Expired, or signed with a key that is gone: make a new one,
+        // unless you revoked this sandbox's tokens on purpose.
+        tok = sandbox.create_token(opts())?;
+    }
+    // Hand tok.token to the user. Never log it.
+    ```
+  </TabItem>
+  <TabItem label="Java">
+    ```java
+    MicroVMClient client = new MicroVMClient(); // your API key, on your server only
+    Sandbox sandbox = client.get("sb-1a2b3c4d5e6f7a8b");
+    CreateSandboxTokenOptions opts =
+        new CreateSandboxTokenOptions().setExpiresIn("15m").setPathPrefix("/sessions");
+    SandboxToken tok = sandbox.createToken(opts);
+
+    try {
+        MicroVMClient user = new MicroVMClient(new MicroVMConfig().setPatToken(tok.token));
+        user.listSessions(sandbox.id);
+    } catch (MicroVMAuthException e) {
+        // Expired, or signed with a key that is gone: make a new one,
+        // unless you revoked this sandbox's tokens on purpose.
+        tok = sandbox.createToken(opts);
+    }
+    // Hand tok.token to the user. Never log it.
+    ```
+  </TabItem>
+</Tabs>
+
+## Alerts
+
+Each alert has a runbook section with the steps to take.
+
+| Alert | What it means |
+|---|---|
+| [`SandboxdGatewaySignerNotReady`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-not-ready) | A gateway has not been ready for 10 minutes. Its `/health` shows why, in `gateway_signer`. Workers ask another gateway. If every gateway shows it, no new token can be made in the cell. |
+| [`SandboxdGatewaySignerReset`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset) | A gateway found the Secret `wiped` or `rolled-back`, and wrote new keys above the orchestrator's generation. |
+| [`SandboxdGatewayKeysRefused`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-keys-refused) | A gateway or worker refused key entries: `unverified` (your data ring did not sign them) or `conflict` (two keys share one key id). |
+
+## Next steps
+
+- [Security](/kubernetes/security/): role pins, which a remote cell needs.
+- [Sandbox tokens](/sandbox-tokens/): what a token can do, and how to revoke it.
+- [Sandbox cloud identity](/sandbox-cloud-identity/): how your cloud trusts the JWKS.
+- [Helm values](/kubernetes/values/): `cluster.orchestrator.remote` and every other setting.
