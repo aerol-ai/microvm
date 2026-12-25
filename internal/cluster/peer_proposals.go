@@ -130,6 +130,8 @@ var agentProposableOps = map[opCode]bool{
 	opClaimVolumeReclaim:       true,
 	opAckVolumeReclaim:         true,
 	opMoveHandoff:              true,
+	// The owner's confirm of its restored rows (restore_holds.go).
+	opConfirmRestoredPlacements: true,
 }
 
 type applyPeerCtxKey struct{}
@@ -534,6 +536,10 @@ func peerMayPropose(role, sender string, cmd command, st proposalState) bool {
 		return strings.TrimSpace(cmd.MoveToken) == "" && fencedOnSender
 	case opSetNodeDrainState, opRegisterSnapshotNode, opPublishArtifactCatalog:
 		return is(cmd.NodeID)
+	case opConfirmRestoredPlacements:
+		// A node confirms only its own rows: the apply also checks each
+		// row's owner, but a confirm in another node's name is refused here.
+		return cmd.RestoredConfirm != nil && is(cmd.RestoredConfirm.NodeID)
 	case opClaimVolumeReclaim:
 		if !is(cmd.NodeID) || cmd.VolumeReclaim == nil {
 			return false

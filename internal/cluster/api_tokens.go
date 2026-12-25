@@ -411,12 +411,19 @@ var apiTokenPageBusy = expvar.NewInt("aerolvm_cluster_token_page_busy_total")
 // false: the server is at apiTokenPageReadsMax and the caller answers 503.
 // done gives the slot back; a second call does nothing.
 func (c *Cluster) BeginAPITokenPageRead() (done func(), ok bool) {
+	return c.beginWalkRead(apiTokenPageBusy)
+}
+
+// beginWalkRead takes one of the slots the reads of a reset share: token
+// pages and restore release reads (restore_holds.go). busy counts a
+// refusal, by kind.
+func (c *Cluster) beginWalkRead(busy *expvar.Int) (done func(), ok bool) {
 	if c == nil {
 		return func() {}, true
 	}
 	if c.tokenPageReads.Add(1) > apiTokenPageReadsMax {
 		c.tokenPageReads.Add(-1)
-		apiTokenPageBusy.Add(1)
+		busy.Add(1)
 		return func() {}, false
 	}
 	var once sync.Once

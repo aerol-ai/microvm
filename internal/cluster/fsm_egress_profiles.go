@@ -31,7 +31,7 @@ const (
 // it once per release that adds such a feature, and give the feature its
 // own constant naming the version that introduced it.
 const (
-	fsmOpsVersion              = 43
+	fsmOpsVersion              = 44
 	egressProfileFSMOpsVersion = 1 // opPutEgressProfile, opDeleteEgressProfile
 	// auditCallerFSMOpsVersion: audit records carry a hash-covered caller
 	// field (AuditCallerWritesAllowed).
@@ -121,7 +121,10 @@ const (
 // opUncarryAPITokens (tokenUncarryFSMOpsVersion in fsm_token_uncarry.go);
 // 43 is a sub-CA renewal request that replaces an open renewal that
 // cannot be installed over the certificate now in the cell's CA Secret
-// (Replaces, subCARenewalReplaceFSMOpsVersion in fsm_subca_renewal.go).
+// (Replaces, subCARenewalReplaceFSMOpsVersion in fsm_subca_renewal.go);
+// 44 is the owner's confirm of its restored rows,
+// opConfirmRestoredPlacements (restoreHoldFSMOpsVersion in
+// restore_holds.go; a placeholder until it lands).
 // Versions
 // 6 to 8 are the gates in the block above.
 

@@ -195,6 +195,8 @@ var actionLogOpAnswers = map[string][]any{
 
 	// The token uncarry answers nil or an error (fsm_token_uncarry.go).
 	"opUncarryAPITokens": nil,
+	// The owner's confirm of its restored rows (restore_holds.go).
+	"opConfirmRestoredPlacements": {RestoredConfirmResult{}},
 
 	// A stamp on opActionLog is never read (recordStampedActionLocked):
 	// the entry is the event.
