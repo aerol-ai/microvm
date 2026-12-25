@@ -503,6 +503,10 @@ func (c *Cluster) ConfirmDestroyed(ctx context.Context, rows []DestroyedRow) err
 var (
 	deniedReleaseMaxPages = 200
 	deniedReleasePageRows = MaxDestroyedConfirmRows
+	// releaseDeniedBeforeWrite, set only by tests, runs between the
+	// leader's read of a page and its write: where a fresh join can
+	// replace the deny, and only the apply's check stops the release.
+	releaseDeniedBeforeWrite func(node string)
 )
 
 // DeniedDeleteProofReleaser is a server whose leader ends the waits of
@@ -537,6 +541,9 @@ func (c *Cluster) ReleaseDeniedDeleteProofs(ctx context.Context) (int, error) {
 			pages++
 			cmd := destroyedConfirmCommand(node, page.Rows)
 			cmd.DestroyedConfirm.ForDenied = true
+			if releaseDeniedBeforeWrite != nil {
+				releaseDeniedBeforeWrite(node)
+			}
 			err := c.applyCommand(ctx, cmd)
 			if errors.Is(err, ErrDestroyedConfirmNotDenied) {
 				break

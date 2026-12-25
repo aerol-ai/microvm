@@ -122,6 +122,31 @@ func TestReleaseDeniedDeleteProofs(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	// A fresh join replaces the deny between the leader's read and its
+	// write (one replica here, so its FSM is the cell's). The release is
+	// marked ForDenied, so the apply refuses it and nothing changes; an
+	// unmarked one would be an ordinary confirm, and release a live
+	// node's records. The call moves on and reports no error.
+	c.fsm.mu.RLock()
+	deny := c.fsm.deniedNodes["w-a"]
+	c.fsm.mu.RUnlock()
+	t.Cleanup(func() { releaseDeniedBeforeWrite = nil })
+	releaseDeniedBeforeWrite = func(node string) {
+		releaseDeniedBeforeWrite = nil
+		c.fsm.mu.Lock()
+		delete(c.fsm.deniedNodes, node)
+		c.fsm.mu.Unlock()
+	}
+	if n, err := c.ReleaseDeniedDeleteProofs(ctx); n != 0 || err != nil {
+		t.Fatalf("a release raced by a join released %d, %v", n, err)
+	}
+	if n := c.fsm.deleteProofsAwaitingCount(); n != 4 {
+		t.Fatalf("after the refused release %d records wait, want 4", n)
+	}
+	c.fsm.mu.Lock()
+	c.fsm.deniedNodes["w-a"] = deny
+	c.fsm.mu.Unlock()
+
 	if n, err := (&Cluster{}).ReleaseDeniedDeleteProofs(ctx); n != 0 || err != nil {
 		t.Fatalf("a server with no Raft released %d, %v", n, err)
 	}
