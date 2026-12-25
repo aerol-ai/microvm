@@ -124,6 +124,15 @@ func TestRefusalsOverHTTP(t *testing.T) {
 		if !errors.As(err, &e) || e.RetryAfter != enrollwire.MaxRetryAfter {
 			t.Fatalf("err = %#v; want rate_limited after an hour", err)
 		}
+		// The server's own header, read directly: Client's cap would hide
+		// a Handler that sends 172800.
+		req := httptest.NewRequest(http.MethodPost, enrollwire.TradePath, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		enrollwire.Handler(fake).ServeHTTP(rec, req)
+		if got := rec.Header().Get("Retry-After"); rec.Code != http.StatusTooManyRequests || got != "3600" {
+			t.Fatalf("status %d, Retry-After %q; want 429, 3600", rec.Code, got)
+		}
 	})
 	t.Run("any other service error is a bare 500", func(t *testing.T) {
 		fake := &enrolltest.Fake{Err: errors.New("db at /var/lib/x is locked")}
@@ -225,6 +234,7 @@ func TestClientReadsWhatComesBack(t *testing.T) {
 		code   enrollwire.Code // "" = a plain error
 		text   string
 		retry  time.Duration
+		hidden string // text of the body the error must not quote
 	}{
 		{name: "a proxy's 502 page", status: http.StatusBadGateway, body: "<html>bad gateway</html>", code: enrollwire.CodeUnavailable, text: "HTTP 502"},
 		{name: "a 504 with Retry-After", status: http.StatusGatewayTimeout, header: map[string]string{"Retry-After": "9"}, code: enrollwire.CodeUnavailable, retry: 9 * time.Second},
@@ -245,6 +255,9 @@ func TestClientReadsWhatComesBack(t *testing.T) {
 		{name: "a bare 418", status: http.StatusTeapot, code: enrollwire.CodeUnavailable},
 		{name: "a redirect is not followed", status: http.StatusTemporaryRedirect, header: map[string]string{"Location": "/elsewhere"}, code: enrollwire.CodeUnavailable, text: "HTTP 307"},
 		{name: "a code from a newer service", status: http.StatusConflict, body: `{"code":"paused","message":"later"}`, code: enrollwire.CodeUnavailable, text: `HTTP 409, code "paused": later`},
+		// An unknown code's Status() is 500, so with a 500 only the
+		// "known code" check stops it.
+		{name: "a code from a newer service, with a 500", status: http.StatusInternalServerError, body: `{"code":"paused","message":"later"}`, code: enrollwire.CodeUnavailable, text: `HTTP 500, code "paused": later`},
 		// The message goes into the operator's events: printable, valid,
 		// cut on a character.
 		{name: "a long message is cut", status: http.StatusConflict, body: `{"code":"wrong_state","message":"` + strings.Repeat("m", 2*enrollwire.MaxFailureLen) + `"}`, code: enrollwire.CodeWrongState, text: strings.Repeat("m", enrollwire.MaxFailureLen)},
@@ -253,6 +266,8 @@ func TestClientReadsWhatComesBack(t *testing.T) {
 		{name: "invalid UTF-8 is replaced", status: http.StatusConflict, body: "{\"code\":\"wrong_state\",\"message\":\"a\xffb\"}", code: enrollwire.CodeWrongState, text: "a\uFFFDb"},
 		{name: "a cut never splits a character", status: http.StatusConflict, body: `{"code":"wrong_state","message":"` + strings.Repeat("a", enrollwire.MaxFailureLen-1) + `é"}`, code: enrollwire.CodeWrongState, text: strings.Repeat("a", enrollwire.MaxFailureLen-1)},
 		{name: "200 not JSON", status: http.StatusOK, body: `{"state":"` + secretCredential, text: "the answer is not JSON"},
+		// The decoder's own error would quote the number.
+		{name: "200 with a number JSON cannot hold", status: http.StatusOK, body: `{"state":"Reserved","retryAfterSeconds":1e400}`, text: "the answer is not JSON", hidden: "1e400"},
 		{name: "200 that fails Check", status: http.StatusOK, body: `{"state":"Reserved","credential":"` + secretCredential + `"}`, text: "a credential in state Reserved"},
 		{name: "an answer too large", status: http.StatusOK, body: `{"state":"Reserved","failure":"` + strings.Repeat("x", enrollwire.MaxBodyBytes) + `"}`, text: "larger than"},
 	} {
@@ -279,6 +294,9 @@ func TestClientReadsWhatComesBack(t *testing.T) {
 			}
 			if strings.Contains(err.Error(), secretCredential) || strings.Contains(err.Error(), tok) {
 				t.Fatalf("the error %q holds a secret", err)
+			}
+			if tc.hidden != "" && strings.Contains(err.Error(), tc.hidden) {
+				t.Fatalf("the error %q quotes the body", err)
 			}
 			if got := enrollwire.CodeOf(err); got != tc.code {
 				t.Fatalf("code = %q; want %q (%v)", got, tc.code, err)
