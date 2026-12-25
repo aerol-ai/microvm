@@ -50,3 +50,24 @@ type CreatedAPIToken struct {
 type APITokenList struct {
 	Tokens []APIToken `json:"tokens"`
 }
+
+// GatewayApprovalKey is the body of GET
+// /v1/cluster/gateway-signer/approval-key and of its rotate: the key a
+// remote cell's gateways sign API token records with, by id, and the
+// generation of the signing state that holds it. Never key material.
+type GatewayApprovalKey struct {
+	KeyID      string `json:"key_id"`
+	Generation uint64 `json:"generation"`
+	// Rotated and PreviousKeyID are a rotate's: whether this call put
+	// KeyID in, and the key it replaced.
+	Rotated       bool   `json:"rotated,omitempty"`
+	PreviousKeyID string `json:"previous_key_id,omitempty"`
+}
+
+// RotateGatewayApprovalKeyRequest is the body of POST
+// /v1/cluster/gateway-signer/approval-key/rotate. IfCurrent names the key
+// to replace, so a retry rotates once: a call that finds another key
+// current changes nothing.
+type RotateGatewayApprovalKeyRequest struct {
+	IfCurrent string `json:"if_current"`
+}

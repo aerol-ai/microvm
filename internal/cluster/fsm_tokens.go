@@ -5,9 +5,11 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/identity"
@@ -59,6 +61,9 @@ const signedTokensFSMOpsVersion = 35
 // apiTokenApplyResult is the leader FSM's answer to opPutAPIToken.
 type apiTokenApplyResult struct {
 	Token identity.TokenRecord
+	// Retry: a retried proposal of the same create, answered with the row
+	// it made.
+	Retry bool
 }
 
 // apiTokenState is the replicated token table plus its change ring. It has
@@ -74,6 +79,27 @@ type apiTokenState struct {
 	// snapshot this state was restored from. A cursor at or past it is
 	// current: the 304 answer, one compare under a read lock.
 	last uint64
+	// sorted is every id in order, built for the token version it names
+	// and reused by each page read at that version (plans/cell-generation-
+	// id.md, section 10 item 1). A page then costs a binary search and the
+	// page itself, not a sort of every id after the cursor, which made a
+	// 50,000-token walk sort the list 25 times. Each write drops it, so the
+	// next read sorts once: one sort per write, not per read.
+	sorted atomic.Pointer[sortedTokenIDs]
+	// bytes is the encoded size of every token (apiTokenEncodedSize), kept
+	// as tokens come and go: the leader's reset answer reads it for the
+	// token walk's spread (cellGenerationTokenWalkSpread) without a pass
+	// over the table.
+	bytes int64
+	// uncarry is the token uncarry record of the current cell generation
+	// (fsm_token_uncarry.go); nil when none was written.
+	uncarry *identity.TokenUncarry
+}
+
+// sortedTokenIDs is apiTokenState.sorted: read-only once stored, since
+// every page read until the next write shares it.
+type sortedTokenIDs struct {
+	ids []string
 }
 
 func newAPITokenState() *apiTokenState {
@@ -117,7 +143,7 @@ func (f *placementFSM) applyPutAPITokenLocked(cmd command) (any, error) {
 		// overwrites one. A different signature is a different write,
 		// so it gets the id error, never the stored row.
 		if old.NameKey() == in.NameKey() && bytes.Equal(old.SecretHash, in.SecretHash) && bytes.Equal(old.Signed, in.Signed) {
-			return apiTokenApplyResult{Token: old.Clone()}, nil
+			return apiTokenApplyResult{Token: old.Clone(), Retry: true}, nil
 		}
 		return nil, fmt.Errorf("%w: %s", ErrAPITokenIDTaken, in.ID)
 	}
@@ -128,8 +154,10 @@ func (f *placementFSM) applyPutAPITokenLocked(cmd command) (any, error) {
 	rec.Version = f.version
 	s.byID[rec.ID] = &rec
 	s.byName[rec.NameKey()] = rec.ID
+	s.bytes += int64(apiTokenEncodedSize(&rec))
 	s.ring.record(f.version, rec.ID, false, cmd.StampUnixNano)
 	s.last = f.version
+	s.sorted.Store(nil)
 	return apiTokenApplyResult{Token: rec.Clone()}, nil
 }
 
@@ -151,8 +179,10 @@ func (f *placementFSM) applyDeleteAPITokenLocked(cmd command) error {
 	if s.byName[rec.NameKey()] == id {
 		delete(s.byName, rec.NameKey())
 	}
+	s.bytes -= int64(apiTokenEncodedSize(rec))
 	s.ring.record(f.version, id, true, cmd.StampUnixNano)
 	s.last = f.version
+	s.sorted.Store(nil)
 	return nil
 }
 
@@ -230,17 +260,19 @@ func apiTokenEncodedSize(rec *identity.TokenRecord) int {
 func (s *apiTokenState) page(after string, limit int) identity.TokenPage {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	ids := make([]string, 0, len(s.byID))
-	for id := range s.byID {
-		if id > after {
-			ids = append(ids, id)
-		}
+	ids := s.sortedIDsLocked()
+	start, found := slices.BinarySearch(ids, after)
+	if found {
+		start++
 	}
-	sort.Strings(ids)
 	out := identity.TokenPage{Tokens: []identity.TokenRecord{}, Version: s.last}
+	if after == "" {
+		// Every walk starts here: the uncarry rides its first page.
+		out.Uncarry = s.uncarry.Clone()
+	}
 	budget := apiTokenPageByteBudget
-	for i, id := range ids {
-		rec := s.byID[id]
+	for i := start; i < len(ids); i++ {
+		rec := s.byID[ids[i]]
 		size := apiTokenEncodedSize(rec)
 		if (limit > 0 && len(out.Tokens) >= limit) || (size > budget && len(out.Tokens) > 0) {
 			out.Next = ids[i-1]
@@ -250,6 +282,32 @@ func (s *apiTokenState) page(after string, limit int) identity.TokenPage {
 		out.Tokens = append(out.Tokens, rec.Clone())
 	}
 	return out
+}
+
+// encodedBytes is the encoded size of every token, for the spread.
+func (s *apiTokenState) encodedBytes() int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.bytes
+}
+
+// sortedIDsLocked returns every id in order, sorting only when no read
+// has since the last write. The caller holds mu (a read lock is enough:
+// two readers that both miss sort the same ids, and either result is
+// right). Every write that changes the ids drops the list under the write
+// lock, so no reader can store a list from before it; an uncarry moves the
+// version but not the ids, and keeps the list.
+func (s *apiTokenState) sortedIDsLocked() []string {
+	if c := s.sorted.Load(); c != nil {
+		return c.ids
+	}
+	ids := make([]string, 0, len(s.byID))
+	for id := range s.byID {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	s.sorted.Store(&sortedTokenIDs{ids: ids})
+	return ids
 }
 
 // changesSince serves the ring: unchanged (the caller answers 304), a delta
@@ -262,7 +320,7 @@ func (s *apiTokenState) changesSince(since uint64) (identity.TokenChanges, bool)
 	if since >= s.last {
 		return identity.TokenChanges{Changes: []identity.TokenChange{}, Next: since, Floor: s.ring.floor}, false
 	}
-	resp := identity.TokenChanges{Changes: []identity.TokenChange{}, Floor: s.ring.floor}
+	resp := identity.TokenChanges{Changes: []identity.TokenChange{}, Floor: s.ring.floor, Uncarry: s.uncarrySinceLocked(since)}
 	if since < s.ring.floor {
 		resp.Resnapshot = true
 		resp.Next = s.last
@@ -329,8 +387,15 @@ func (s *apiTokenState) restore(records []identity.TokenRecord, version uint64) 
 		s.byID[rec.ID] = &rec
 		s.byName[rec.NameKey()] = rec.ID
 	}
+	s.bytes = 0
+	for _, rec := range s.byID {
+		s.bytes += int64(apiTokenEncodedSize(rec))
+	}
 	s.ring.reset(version)
 	s.last = version
+	// A restore can land at the version the list was sorted for, with
+	// other tokens: never reuse it.
+	s.sorted.Store(nil)
 }
 
 // The change ring (finding 7.3). It keeps the last ten minutes of token

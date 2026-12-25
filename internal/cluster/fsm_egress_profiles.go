@@ -31,7 +31,7 @@ const (
 // it once per release that adds such a feature, and give the feature its
 // own constant naming the version that introduced it.
 const (
-	fsmOpsVersion              = 41
+	fsmOpsVersion              = 43
 	egressProfileFSMOpsVersion = 1 // opPutEgressProfile, opDeleteEgressProfile
 	// auditCallerFSMOpsVersion: audit records carry a hash-covered caller
 	// field (AuditCallerWritesAllowed).
@@ -114,12 +114,14 @@ const (
 // orchestrator sub-CA's renewal, opSubCARenewal (subCARenewalFSMOpsVersion
 // in fsm_subca_renewal.go); 39 is the create control, opSetCreateControl
 // (createControlFSMOpsVersion in fsm_create_control.go); 40 is the cut-off
-// share ledger and window, ops 66-69 (cutoffSharesFSMOpsVersion in
-// fsm_cutoff_shares.go; a placeholder that moves to the next free version
-// when it merges); 41 is a sub-CA renewal request that replaces an open
-// renewal made for another certificate (Replaces,
-// subCARenewalReplaceFSMOpsVersion in fsm_subca_renewal.go; a placeholder
-// that moves to its place in the merge order).
+// shares, opIssueCutoffShare, opAckCutoffShare, opExpireCutoffShare and
+// opCutoffWindow (cutoffSharesFSMOpsVersion in fsm_cutoff_shares.go); 41
+// is the action log, opActionLog and the stamp on any command
+// (actionLogFSMOpsVersion in fsm_action_log.go); 42 is the token uncarry,
+// opUncarryAPITokens (tokenUncarryFSMOpsVersion in fsm_token_uncarry.go);
+// 43 is a sub-CA renewal request that replaces an open renewal that can
+// never be installed (Replaces, subCARenewalReplaceFSMOpsVersion in
+// fsm_subca_renewal.go).
 // Versions
 // 6 to 8 are the gates in the block above.
 

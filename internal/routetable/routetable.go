@@ -496,6 +496,7 @@ var apiRows = map[string]Row{
 	"POST /v1/cluster/sub-ca-renewal/certificate":     enrolled(admin), // the customer's operator hands in what its root signed (ER20)
 	"POST /v1/cluster/sub-ca-renewal/installed":       admin,
 	"POST /v1/cluster/upgrade/operator":               enrolled(admin), // the customer's operator's own release (operator skew, ER20): no ticket sets it
+	"POST /v1/cluster/tokens/uncarry":                 admin,           // token admin: it lets revoked tokens work again, so no ticket may
 	"POST /v1/cluster/wasm-migrate":                   adminData,       // the checkpoint passes through the server
 	"POST /v1/node/upgrade":                           admin,
 	"POST /v1/node/upgrade-prepare":                   admin,
@@ -508,6 +509,12 @@ var apiRows = map[string]Row{
 	"PUT /v1/warm-pools/{image...}":                   admin,
 	"DELETE /v1/warm-pools/{image...}":                admin,
 	"POST /v1/admin/reconcile":                        admin,
+
+	// The approval key's rotation ends every API token a remote cell's
+	// gateways made: the gateway's own operator only, never a ticket
+	// (internal/service gateway_approval_key.go).
+	"GET /v1/cluster/gateway-signer/approval-key":         call,
+	"POST /v1/cluster/gateway-signer/approval-key/rotate": admin,
 
 	// Cell-to-node commands (5.3): the only routes an orchestrator node
 	// may call on a remote-mode node. Each handler also checks that the

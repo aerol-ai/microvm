@@ -35,6 +35,25 @@ What happens after a restore of the cell:
      answer `503` with `Retry-After`; the rest keep their routes.
    - **Route lag.** `aerolvm_ingress_placement_version_max` and the route
      lag start again from the restored history.
+   - **API tokens.** It reads the whole token list again. A gateway waits
+     at most 3 seconds first. A worker waits a random part of a window the
+     leader sends: 30 seconds to 5 minutes, longer for more workers and
+     more tokens, so the servers are not read by every worker at once. A
+     node that held no list yet (a new pod) reads at once. Until the list
+     lands, the node answers API calls with `503`, never from the old list.
+     Metrics reads are the one exception, as in any outage of the token
+     list: they are served from the old list. When the list lands:
+     - Tokens made after the backup are gone, so they are refused.
+     - Tokens this node saw revoked after the backup stay refused, even
+       though the restored list holds them again. This is the **carry**.
+       It lives in the node's database, so it survives a restart. A token
+       the node never saw revoked (a pod started after the revoke) is not
+       carried: revoke such tokens again, as
+       [backup-restore.md](backup-restore.md) says.
+     - To let a carried token work again, run
+       `aerolvm token uncarry <tok_id>` (or `--all`). Every node of this
+       generation lifts it within seconds. It works only if the restored
+       list holds it.
 
 **Kubernetes API clients.** After a restore, restart the clients of the
 agent-sandbox API: your own controllers, the customer's controllers, and
@@ -63,8 +82,17 @@ The metrics:
 | `aerolvm_cluster_generation_confirms_total{key}` | node | Ids this node confirmed: `adopt` (the first id), `reset` (after a restore), `match`. |
 | `aerolvm_cluster_generation_refused_total{key}` | node | Answers this node did not take; `old_id` means the cell went back. |
 | `aerolvm_cluster_generation_unconfirmed` | node, server | 1 while this node saw an id it has not confirmed; on a server, while its database id is not its Raft copy's, or a marker is pending. |
-| `aerolvm_cluster_generation_resets_total{key}` | node | Copies of cell state this node reset after a restore: `denied` (deleted nodes), `placements` (this node's placement view). |
-| `aerolvm_cluster_generation_resetting{key}` | node | 1 from the restore until this node's placement read lands (`placements`). |
+| `aerolvm_cluster_generation_resets_total{key}` | node | Copies of cell state this node reset after a restore: `denied` (deleted nodes), `placements` (this node's placement view), `tokens` (this node's token list). |
+| `aerolvm_cluster_generation_resetting{key}` | node | 1 from the restore until this node's read lands: `placements`, `tokens`. |
+| `aerolvm_cluster_generation_carried_tokens` | node | Tokens this node refuses because it saw them revoked after the backup. |
+| `aerolvm_cluster_generation_carryover_skipped_total` | node | Token reloads that carried nothing, because the node could not tell where the backup was cut. |
+| `aerolvm_cluster_generation_carry_overflow_total` | node | Revoked tokens not carried because the carry was full (100,000). |
+| `aerolvm_cluster_generation_uncarried_tokens_total` | node | Carried tokens this node let work again after `aerolvm token uncarry`. |
+| `aerolvm_cluster_token_page_busy_total` | server | Token list pages refused with `503` because 32 were already being read; the node tries another server. |
+
+The **D12 Data Plane** dashboard (`setup/grafana/d12-data-plane.json`) has
+a **Cell generation (after a restore)** row with the reload, carry and
+page-read metrics.
 
 ## Generation pending (`SandboxdCellGenerationPending`)
 
@@ -143,3 +171,43 @@ generation id.
 If the restore stands as it is, restart the gateways and then the workers
 after you re-apply any revocations made after the backup, as the restore
 steps for older builds say.
+
+## Reset stuck (`SandboxdCellGenerationResetStuck`)
+
+A worker or gateway reset a copy of cell state after a restore and has not
+reloaded it for 15 minutes. `key` says which copy:
+
+- `tokens`: the node answers API calls with `503` (metrics reads
+  excepted) until its token list lands.
+- `placements`: sandboxes that fail over by recreate answer `503` through
+  this node; the rest keep their routes.
+
+The wait before the reload is at most 5 minutes, so the reload itself keeps
+failing. Check, on that node:
+
+1. Its log for "token mirror sync failed" or "placement feed resync
+   failed", and the error they name.
+2. That it reaches a server: the `SandboxdCellGenerationUnconfirmed` alert
+   fires for a node whose calls to the servers keep failing.
+3. On the servers, `aerolvm_cluster_token_page_busy_total`. If it climbs
+   fast, many nodes read the token list at once; each tries another server
+   and gets through.
+
+Restarting the node is safe: a token carry it already wrote is kept in its
+database, and the reload starts again.
+
+## Token carry incomplete (`SandboxdCellGenerationTokenCarryIncomplete`)
+
+A node reloaded its token list after a restore but did not keep refusing
+every token it saw revoked after the backup:
+
+- `aerolvm_cluster_generation_carryover_skipped_total` rose: the node could
+  not tell where the backup was cut (the cell no longer knows the id the
+  node held before), so it carried nothing.
+- `aerolvm_cluster_generation_carry_overflow_total` rose: the carry was full
+  (100,000 tokens), and the rest were not carried.
+
+A token revoked after the backup can work again on this node if the
+restored list holds it. Revoke those tokens again now: follow "Re-apply
+Revocations" in [backup-restore.md](backup-restore.md). A revoke you make
+now reaches every node within seconds.

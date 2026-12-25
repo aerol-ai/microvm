@@ -212,7 +212,7 @@ func TestSignerRevokeToken(t *testing.T) {
 		return l.State
 	}
 	w, head := f.writes(), load().RevokedHead()
-	if listed, err := g.RevokeToken(ctx, testID(1), exp+999); err != nil || !listed || f.writes() != w+1 {
+	if listed, err := g.RevokeToken(ctx, testID(1), exp+999, true); err != nil || !listed || f.writes() != w+1 {
 		t.Fatalf("a made token: %v, %v, %d writes", listed, err, f.writes()-w)
 	}
 	got := load()
@@ -225,37 +225,52 @@ func TestSignerRevokeToken(t *testing.T) {
 	// A token the made list lost (a Secret restore) is listed at its
 	// record's expiry.
 	lost := testID(7)
-	if listed, err := g.RevokeToken(ctx, lost, exp+60); err != nil || !listed || load().Revoked[lost] != exp+60 {
+	if listed, err := g.RevokeToken(ctx, lost, exp+60, true); err != nil || !listed || load().Revoked[lost] != exp+60 {
 		t.Fatalf("a lost token: %v, %v, revoked %v", listed, err, load().Revoked)
 	}
 	clock.add(time.Minute + PruneGrace)
+	// A gateway that could not check (its token list not read yet) has
+	// no word on an id in neither list: that one is refused, never taken
+	// as "no record". A listed one needs no check.
 	for name, tc := range map[string]struct {
-		id    string
-		known int64
+		id      string
+		known   int64
+		checked bool
+		want    error
 	}{
-		"listed already":            {testID(1), exp + 500},
-		"a lost token again":        {lost, exp + 60},
-		"no made entry, no record":  {testID(9), 0},
-		"past its expiry":           {testID(3), 0},
-		"a malformed id, no record": {"tok_", 0},
+		"listed already":                      {testID(1), exp + 500, true, nil},
+		"a lost token again":                  {lost, exp + 60, true, nil},
+		"no made entry, no record":            {testID(9), 0, true, nil},
+		"past its expiry":                     {testID(3), 0, true, nil},
+		"a malformed id, no record":           {"tok_", 0, true, nil},
+		"listed already, not checked":         {testID(1), 0, false, nil},
+		"no made entry, not checked":          {testID(9), 0, false, ErrTokenUnchecked},
+		"past its expiry, not checked":        {testID(3), 0, false, ErrTokenUnchecked},
+		"a record read, the list stale since": {lost, exp + 60, false, nil},
 	} {
 		w := f.writes()
-		if listed, err := g.RevokeToken(ctx, tc.id, tc.known); err != nil || listed || f.writes() != w {
+		if listed, err := g.RevokeToken(ctx, tc.id, tc.known, tc.checked); !errors.Is(err, tc.want) || listed || f.writes() != w {
 			t.Errorf("%s: %v, %v, %d writes", name, listed, err, f.writes()-w)
 		}
 	}
+	// A record read while the list was stale is still a record: a lost
+	// token is listed at its expiry, checked or not.
+	if listed, err := g.RevokeToken(ctx, testID(8), exp+60, false); err != nil || !listed || load().Revoked[testID(8)] != exp+60 {
+		t.Fatalf("a lost token, not checked: %v, %v", listed, err)
+	}
 	g.rand = bytes.NewReader(nil)
 	w = f.writes()
-	if listed, err := g.RevokeToken(ctx, testID(2), 0); err == nil || listed || f.writes() != w || load().Made[testID(2)] != exp {
+	if listed, err := g.RevokeToken(ctx, testID(2), 0, true); err == nil || listed || f.writes() != w || load().Made[testID(2)] != exp {
 		t.Fatalf("no entropy: %v, %v, %d writes", listed, err, f.writes()-w)
 	}
 	g.rand = nil
 	f.set(func(f *fakeAPI) { f.code = http.StatusForbidden })
-	if _, err := g.RevokeToken(ctx, testID(2), 0); !errors.Is(err, ErrDenied) {
+	if _, err := g.RevokeToken(ctx, testID(2), 0, true); !errors.Is(err, ErrDenied) {
 		t.Fatalf("a failed read: %v", err)
 	}
 	f.set(func(f *fakeAPI) { f.code = 0 })
-	if listed, err := g.RevokeToken(ctx, testID(2), 0); err != nil || !listed || load().Revoked[testID(2)] != exp {
+	// A made token is listed with no check: the made list holds it.
+	if listed, err := g.RevokeToken(ctx, testID(2), 0, false); err != nil || !listed || load().Revoked[testID(2)] != exp {
 		t.Fatalf("after the read works again: %v, %v", listed, err)
 	}
 }
@@ -297,7 +312,7 @@ func TestSignerRevokeAfterARestore(t *testing.T) {
 	if err := g.AddMade(ctx, testID(30_103), exp); !errors.Is(err, ErrCreateLimit) {
 		t.Fatalf("creates past the bound after the restore: %v", err)
 	}
-	if listed, err := g.RevokeToken(ctx, lost[0], exp); err != nil || !listed {
+	if listed, err := g.RevokeToken(ctx, lost[0], exp, true); err != nil || !listed {
 		t.Fatalf("a revoke of a lost token at the bound: %v, %v", listed, err)
 	}
 	g.mu.Lock()

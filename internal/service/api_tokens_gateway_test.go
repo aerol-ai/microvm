@@ -29,6 +29,7 @@ type tokenCell struct {
 	fail    []error
 	onWrite func()
 	records map[string]identity.TokenRecord // what the node's gated lookup finds
+	stale   bool                            // the mirror's copy is not current
 }
 
 // LookupToken plays the node's token mirror behind its record gate.
@@ -36,7 +37,7 @@ func (c *tokenCell) LookupToken(id string) (identity.TokenRecord, bool, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	rec, ok := c.records[id]
-	return rec, ok, true
+	return rec, ok, !c.stale
 }
 
 func (c *tokenCell) WriteAPIToken(_ context.Context, req cluster.APITokenWriteRequest) (cluster.APITokenWriteResponse, error) {
@@ -645,5 +646,68 @@ func TestGatewayRevokesALostToken(t *testing.T) {
 	}
 	if _, listed := rc.secretState().Revoked[another]; listed {
 		t.Fatal("listed past MaxListed")
+	}
+}
+
+// A gateway that cannot tell "no record" from "not read yet" refuses a
+// revoke of a token the gateways never listed (503, counted unchecked):
+// it writes nothing and sends no delete, so a lost token's record is not
+// removed unlisted (#2110 review P3-48). It cannot tell while its token
+// list is stale, or before its signer's first read, when the record gate
+// has no keys. A made token, or a record it did read, needs no check.
+func TestGatewayRevokeBeforeItCanCheck(t *testing.T) {
+	rc := newRemoteCell(t)
+	gw, cell := tokenGateway(t, rc, "gw-1", "cell-a")
+	customer := oidcCtx("oidc:corp:alice")
+	req := gatewayTokenRequest()
+	made, err := gw.CreateAPIToken(customer, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp := time.Now().Add(time.Hour).Truncate(time.Second)
+	lost := testTokenID(1)
+	cell.records = map[string]identity.TokenRecord{lost: {ID: lost, Signed: []byte("sig"), ExpiresAt: exp}}
+	// A gateway whose signer has not read the Secret yet.
+	cold := rc.gateway("gw-2")
+	coldCell := newTokenCell("gw-2", rc.st, "cell-a")
+	cold.AttachCluster(coldCell)
+	refused := func(name string, g *Service, c *tokenCell, id string) {
+		t.Helper()
+		writes, n, count := rc.secretWrites(), len(c.sent()), mapCount(gatewayTokenRevokesRefused, "unchecked")
+		if err := g.RevokeAPIToken(customer, id); !errors.Is(err, ErrAPITokenRevokeUnchecked) ||
+			rc.secretWrites() != writes || len(c.sent()) != n || mapCount(gatewayTokenRevokesRefused, "unchecked") != count+1 {
+			t.Errorf("%s: %v, %d Secret writes, %d sent", name, err, rc.secretWrites()-writes, len(c.sent())-n)
+		}
+	}
+	cell.stale = true
+	refused("a stale token list", gw, cell, testTokenID(2))
+	// A gateway whose signer has not read the Secret: its gate has no keys,
+	// so its read is not checked, though its token list is current. Its
+	// signer writes nothing before a pass that knows the cell either, so
+	// the revoke stops there, also with nothing written or sent.
+	if _, checked := cold.liveSignedTokenExpiry(cold.gatewaySigner(), testTokenID(2)); checked {
+		t.Error("a read before the signer's first read counts as checked")
+	}
+	writes, n := rc.secretWrites(), len(coldCell.sent())
+	if err := cold.RevokeAPIToken(customer, testTokenID(2)); !errors.Is(err, ErrAPITokenRevokeUnavailable) || rc.secretWrites() != writes || len(coldCell.sent()) != n {
+		t.Errorf("before the signer's first read: %v, %d Secret writes, %d sent", err, rc.secretWrites()-writes, len(coldCell.sent())-n)
+	}
+	// A record it read stale is still listed at its expiry.
+	if err := gw.RevokeAPIToken(customer, lost); err != nil || rc.secretState().Revoked[lost] != exp.Unix() {
+		t.Fatalf("a record read from a stale list: %v", err)
+	}
+	// A made token needs no record.
+	n = len(cell.sent())
+	if err := gw.RevokeAPIToken(customer, made.ID); err != nil || len(cell.sent()) != n+1 {
+		t.Fatalf("a made token: %v", err)
+	}
+	if _, listed := rc.secretState().Revoked[made.ID]; !listed {
+		t.Fatal("the made token is not listed")
+	}
+	// Current again: an id with no record is sent on, as before.
+	cell.stale = false
+	n = len(cell.sent())
+	if err := gw.RevokeAPIToken(customer, testTokenID(2)); err != nil || len(cell.sent()) != n+1 {
+		t.Fatalf("a current list: %v", err)
 	}
 }

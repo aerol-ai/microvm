@@ -44,6 +44,9 @@ type Cluster struct {
 	// (cfg.ClusterReserveApplyLimit, F28); made on first use.
 	reserveSlotsOnce sync.Once
 	reserveSlots     chan struct{}
+	// tokenPageReads counts the token page reads this server serves now
+	// (BeginAPITokenPageRead).
+	tokenPageReads atomic.Int64
 
 	// gone is the leader's "machine is gone" state (C19, node_gone.go).
 	gone goneTracker
@@ -1795,6 +1798,9 @@ func (c *Cluster) applyCommand(ctx context.Context, cmd command) error {
 		if payload, cmd, err = c.stampProposal(payload, cmd, c.nodeID, true); err != nil {
 			return err
 		}
+		if payload, cmd, err = c.admitActionLog(payload, cmd, true); err != nil {
+			return err
+		}
 		c.forgetUncordoned(cmd)
 		if isRawObligationReport(cmd) {
 			// Queued, not applied: the batcher folds every owner's report
@@ -1902,6 +1908,12 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 		// checked the caller and the link; a raw forward would skip both.
 		return errSignInNotForwardable
 	}
+	if cmd.Op == opUncarryAPITokens {
+		// Only the leader's uncarry path proposes it, after its upgrade
+		// gate and with the current generation (writeTokenUncarry); a raw
+		// forward could skip the gate.
+		return errTokenUncarryOpNotForwardable
+	}
 	// What no peer may forward is refused above; what only a server may
 	// propose is refused here, by the sender's admitted role.
 	sender, role, err := c.checkPeerProposal(ctx, cmd)
@@ -1909,6 +1921,9 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 		return err
 	}
 	if payload, cmd, err = c.stampProposal(payload, cmd, sender, role == JoinRoleServer); err != nil {
+		return err
+	}
+	if payload, cmd, err = c.admitActionLog(payload, cmd, role == JoinRoleServer); err != nil {
 		return err
 	}
 	c.forgetUncordoned(cmd)

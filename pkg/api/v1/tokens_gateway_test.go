@@ -1,7 +1,10 @@
 package v1
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -54,6 +57,10 @@ func tokenWriteBody(t *testing.T, change func(*cluster.APITokenWriteRequest)) st
 func TestTokenWriteFromAGateway(t *testing.T) {
 	unsigned := func(r *cluster.APITokenWriteRequest) { r.Token.Signed = nil }
 	revoke := func(r *cluster.APITokenWriteRequest) { r.Delete, r.ID = true, "tok_aaaaaaaaaaaa" }
+	// uncarry is the write service.UncarryAPITokens sends: no token, no id.
+	uncarry := func(r *cluster.APITokenWriteRequest) {
+		*r = cluster.APITokenWriteRequest{Uncarry: &cluster.TokenUncarryRequest{All: true}}
+	}
 	for _, tc := range []struct {
 		name     string
 		id, role string
@@ -106,6 +113,19 @@ func TestTokenWriteFromAGateway(t *testing.T) {
 		{"a server, a long created_by (the apply judges a signed one)", "srv-1", cluster.JoinRoleServer, false, func(r *cluster.APITokenWriteRequest) {
 			r.Token.CreatedBy = strings.Repeat("a", cluster.MaxSignedCreatedByLen+1)
 		}, true, ""},
+		// The uncarry is the admin's, sent on by a server; a gateway's write
+		// never carries one, alone or with a revoke or a signed create.
+		{"a server, an uncarry", "srv-1", cluster.JoinRoleServer, false, uncarry, true, ""},
+		{"a server of a flat cluster, an uncarry", "srv-1", cluster.JoinRoleServer, true, uncarry, true, ""},
+		{"a gateway, an uncarry", "gw-1", cluster.JoinRoleIngress, false, uncarry, false, "token uncarry"},
+		{"a gateway, a revoke with an uncarry", "gw-1", cluster.JoinRoleIngress, false, func(r *cluster.APITokenWriteRequest) {
+			revoke(r)
+			r.Uncarry = &cluster.TokenUncarryRequest{All: true}
+		}, false, "token uncarry"},
+		{"a gateway, signed, with an uncarry", "gw-1", cluster.JoinRoleIngress, false, func(r *cluster.APITokenWriteRequest) {
+			r.Uncarry = &cluster.TokenUncarryRequest{IDs: []string{"tok_bbbbbbbbbbbb"}}
+		}, false, "token uncarry"},
+		{"a worker, an uncarry", "wkr-1", cluster.JoinRoleWorker, false, uncarry, false, "is not a server"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -130,6 +150,9 @@ func TestTokenWriteFromAGateway(t *testing.T) {
 				marked := stub.last.Delete && (tc.role == cluster.JoinRoleIngress || strings.Contains(tc.name, "forwards"))
 				if stub.last.SignedOnly != marked {
 					t.Fatalf("the write reached the cluster marked signed-only %v, want %v", stub.last.SignedOnly, marked)
+				}
+				if wantUncarry := strings.Contains(tc.name, "uncarry"); (stub.last.Uncarry != nil) != wantUncarry {
+					t.Fatalf("the write reached the cluster with uncarry %+v, want one: %v", stub.last.Uncarry, wantUncarry)
 				}
 				return
 			}
@@ -184,6 +207,92 @@ func TestTokenWriteRoleFromTheAdmittedRecord(t *testing.T) {
 			h.clusterInternalAPITokenWrite(rr, asRolePeer(req, "node-1", tc.cert))
 			if got := stub.writes == 1; rr.Code != http.StatusOK || got != tc.taken {
 				t.Fatalf("status %d, written %v, body %s; want written %v", rr.Code, got, rr.Body.String(), tc.taken)
+			}
+		})
+	}
+}
+
+// uncarryLeader is the leader for the uncarry hop: the internal handler's
+// cluster, answering an uncarry with its record.
+type uncarryLeader struct {
+	*signedTokenCell
+}
+
+func (c *uncarryLeader) WriteAPIToken(ctx context.Context, req cluster.APITokenWriteRequest) (cluster.APITokenWriteResponse, error) {
+	if _, err := c.signedTokenCell.WriteAPIToken(ctx, req); err != nil || req.Uncarry == nil {
+		return cluster.APITokenWriteResponse{}, err
+	}
+	return cluster.APITokenWriteResponse{Uncarry: &identity.TokenUncarry{GenerationID: "gen-b", All: req.Uncarry.All, IDs: req.Uncarry.IDs, Index: 9}}, nil
+}
+
+// uncarryHop is a follower server for the uncarry route: it sends the write
+// on to the leader's internal handler with its own server certificate, as
+// the cluster's forward does.
+type uncarryHop struct {
+	*cluster.Noop
+	t      *testing.T
+	leader *handlers
+	as     string
+}
+
+func (c *uncarryHop) WriteAPIToken(_ context.Context, req cluster.APITokenWriteRequest) (cluster.APITokenWriteResponse, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, cluster.PublicInternalAPITokenWritePath, bytes.NewReader(body))
+	rr := httptest.NewRecorder()
+	role := cluster.JoinRoleServer
+	if !strings.HasPrefix(c.as, "srv-") {
+		role = cluster.JoinRoleIngress
+	}
+	c.leader.clusterInternalAPITokenWrite(rr, asRolePeer(r, c.as, role))
+	var out cluster.APITokenWriteResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &out); err != nil {
+		c.t.Fatalf("leader answer %d %s", rr.Code, rr.Body.String())
+	}
+	if out.Code != "" {
+		return cluster.APITokenWriteResponse{}, errors.New(out.Code + ": " + out.Message)
+	}
+	return out, nil
+}
+
+func (c *uncarryHop) ListAPITokens(context.Context) ([]identity.TokenRecord, error) { return nil, nil }
+
+// The admin's uncarry still reaches the leader through a server: the
+// refusal of an uncarry in a gateway's write leaves the route alone. The
+// same write from a gateway's certificate is refused, and the leader's
+// cluster never sees it.
+func TestV1ClusterTokenUncarryThroughAServer(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	for _, tc := range []struct {
+		as   string
+		want int
+	}{{"srv-2", http.StatusOK}, {"gw-1", http.StatusServiceUnavailable}} {
+		t.Run(tc.as, func(t *testing.T) {
+			leaderSvc := service.New(config.Config{EnableCluster: true}, logger, nil, nil, nil, nil, nil, nil, nil)
+			leaderCell := &uncarryLeader{&signedTokenCell{tokenFeedCluster: &tokenFeedCluster{Noop: cluster.NewNoop("srv-1", "http://srv-1", "")}}}
+			leaderSvc.AttachCluster(leaderCell)
+			leader := &handlers{deps: Deps{Service: leaderSvc, Logger: logger}}
+
+			svc := service.New(config.Config{EnableCluster: true, IdentityEnabled: true}, logger, nil, nil, nil, nil, nil, nil, nil)
+			svc.AttachCluster(&uncarryHop{Noop: cluster.NewNoop("srv-2", "http://srv-2", ""), t: t, leader: leader, as: tc.as})
+			h := &handlers{deps: Deps{Service: svc, Logger: logger}}
+			rr := httptest.NewRecorder()
+			h.clusterUncarryTokens(rr, httptest.NewRequest(http.MethodPost, "/v1/cluster/tokens/uncarry", strings.NewReader(`{"ids":["tok_aaaaaaaaaaaa"]}`)))
+			if rr.Code != tc.want {
+				t.Fatalf("uncarry from %s: %d %s, want %d", tc.as, rr.Code, rr.Body.String(), tc.want)
+			}
+			if tc.want != http.StatusOK {
+				if leaderCell.writes != 0 {
+					t.Fatalf("a gateway's uncarry reached the leader's cluster: %+v", leaderCell.last)
+				}
+				return
+			}
+			var out tokenUncarryResponse
+			_ = json.Unmarshal(rr.Body.Bytes(), &out)
+			if out.GenerationID != "gen-b" || len(out.IDs) != 1 || leaderCell.writes != 1 || leaderCell.last.Uncarry == nil || leaderCell.last.Delete {
+				t.Fatalf("answer %+v; the leader saw %d writes, last %+v", out, leaderCell.writes, leaderCell.last)
 			}
 		})
 	}

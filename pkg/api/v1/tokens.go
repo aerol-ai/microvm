@@ -79,6 +79,48 @@ func (h *handlers) revokeToken(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// tokenUncarryRequest is the body of POST /v1/cluster/tokens/uncarry: the
+// token ids to lift from the carry, or all. The record is written for the
+// current cell generation, but all lifts every carried token on each
+// node, from this restore or an earlier one (review P3-6 on #2117).
+type tokenUncarryRequest struct {
+	IDs []string `json:"ids,omitempty"`
+	All bool     `json:"all,omitempty"`
+}
+
+// tokenUncarryResponse is the cell's uncarry record after the call: every
+// id lifted in this cell generation so far, or all.
+type tokenUncarryResponse struct {
+	GenerationID string   `json:"generation_id"`
+	All          bool     `json:"all"`
+	IDs          []string `json:"ids"`
+}
+
+// clusterUncarryTokens lifts tokens from the carry a restore left on every
+// worker and gateway (service.UncarryAPITokens). A cluster admin route,
+// not in the SDKs, like the other /v1/cluster admin routes: the CLI calls
+// it (aerolvm token uncarry). Sent on to a server like any token write.
+func (h *handlers) clusterUncarryTokens(w http.ResponseWriter, r *http.Request) {
+	if h.refuseNodeTokenWrite(w, r, "a token uncarry") || h.forwardTokenWrite(w, r) {
+		return
+	}
+	var req tokenUncarryRequest
+	if err := apihttp.DecodeJSON(w, r, &req); err != nil {
+		apihttp.WriteError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	rec, err := h.deps.Service.UncarryAPITokens(r.Context(), req.IDs, req.All)
+	if err != nil {
+		apihttp.WriteStoreAwareError(h.deps.Logger, w, err)
+		return
+	}
+	out := tokenUncarryResponse{GenerationID: rec.GenerationID, All: rec.All, IDs: rec.IDs}
+	if out.IDs == nil {
+		out.IDs = []string{}
+	}
+	apihttp.WriteJSON(w, http.StatusOK, out)
+}
+
 // tokenWritePeerChecker is the role binding for token writes
 // (Cluster.IsTokenWritePeer): servers.
 type tokenWritePeerChecker interface {
@@ -196,6 +238,10 @@ func (h *handlers) clusterInternalAPITokenWrite(w http.ResponseWriter, r *http.R
 //     the apply: this build's Unicode tables (cluster.SafeToPrint), which
 //     refuse all that the apply's fixed rule refuses, then the apply's
 //     own check (cluster.CheckSignedCreatedBy) for the bound.
+//   - never an uncarry, whatever else the write names: lifting a
+//     restore's carry is the admin's call, made on a server
+//     (/v1/cluster/tokens/uncarry), and the checks below are a create's
+//     and a revoke's.
 //
 // The gateway's role comes from its verified certificate and admitted
 // record (cluster.PeerRole), never from the request. A worker gets
@@ -208,6 +254,8 @@ func (h *handlers) tokenWriteRefusal(peerID string, leaf *x509.Certificate, req 
 		return fmt.Sprintf("node %q is not a server", peerID)
 	}
 	switch {
+	case req.Uncarry != nil:
+		return fmt.Sprintf("gateway %q: the token uncarry is a server's write", peerID)
 	case !h.servesLink():
 		return fmt.Sprintf("gateway %q: only a cell that serves the link takes tokens from its gateways", peerID)
 	case req.Delete:
@@ -249,6 +297,16 @@ type apiTokenFeed interface {
 	APITokenChanges(since uint64) (identity.TokenChanges, bool)
 	APITokenPage(after string, limit int) identity.TokenPage
 }
+
+// apiTokenPageLimiter is a server's bound on token page reads in flight
+// (Cluster.BeginAPITokenPageRead).
+type apiTokenPageLimiter interface {
+	BeginAPITokenPageRead() (done func(), ok bool)
+}
+
+// apiTokenPageRetryAfter is the Retry-After on a page read refused at the
+// bound: short, since the agent tries the next server first anyway.
+const apiTokenPageRetryAfter = "2"
 
 // servesTokenState reports whether this node holds the token FSM (a Raft
 // server). A worker answering the feed would hand out its own empty view.
@@ -299,6 +357,16 @@ func (h *handlers) clusterInternalAPITokenPage(w http.ResponseWriter, r *http.Re
 			return
 		}
 		limit = v
+	}
+	// The slot is held through the encode: that is the cost it bounds.
+	if lim, ok := feed.(apiTokenPageLimiter); ok {
+		done, ok := lim.BeginAPITokenPageRead()
+		if !ok {
+			w.Header().Set("Retry-After", apiTokenPageRetryAfter)
+			apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: this server is serving too many token page reads; try again")
+			return
+		}
+		defer done()
 	}
 	apihttp.WriteJSON(w, http.StatusOK, feed.APITokenPage(strings.TrimSpace(q.Get("after")), limit))
 }

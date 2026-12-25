@@ -52,7 +52,7 @@ func TestJoinTokenPruneAndLiteralFSM(t *testing.T) {
 	// A literal FSM grows its maps on the first join op.
 	lit := &placementFSM{}
 	_, rec := testJoinToken(t, JoinRoleWorker, 1, time.Hour, false)
-	if _, ok := applyDenyLogAt(t, lit, 1, putTokenCmd(rec, 1)).(JoinTokenRecord); !ok {
+	if _, ok := applyDenyLogAt(t, lit, 1, putTokenCmd(rec, 1)).(joinTokenApplyResult); !ok {
 		t.Fatal("literal FSM refused a token")
 	}
 	lit2 := &placementFSM{}

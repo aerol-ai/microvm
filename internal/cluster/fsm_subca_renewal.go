@@ -34,7 +34,7 @@ const (
 	// request's Replaces. An older build reads past the field and keeps
 	// the open record, so its copy would split from the rest: the leader
 	// sends Replaces only once every server is on this build.
-	subCARenewalReplaceFSMOpsVersion = 41
+	subCARenewalReplaceFSMOpsVersion = 43
 )
 
 // Steps of opSubCARenewal.

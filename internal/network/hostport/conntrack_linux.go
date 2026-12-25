@@ -9,7 +9,8 @@ import (
 
 // FlushConntrack drops tracked TCP connections whose ORIGINAL destination
 // port is hostPort. Without this, DNAT'd sessions outlive their rule and an
-// unexpose would not cut access.
+// unexpose would not cut access. A host with no conntrack at all has
+// nothing to flush (conntrackFlushResult).
 func FlushConntrack(hostPort int) error {
 	filter := &netlink.ConntrackFilter{}
 	if err := filter.AddProtocol(unix.IPPROTO_TCP); err != nil {
@@ -19,5 +20,5 @@ func FlushConntrack(hostPort int) error {
 		return err
 	}
 	_, err := netlink.ConntrackDeleteFilters(netlink.ConntrackTable, unix.AF_INET, filter)
-	return err
+	return conntrackFlushResult(err)
 }

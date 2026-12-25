@@ -99,7 +99,7 @@ func cover96_ptr_multiEventsSource(recv *multiEventsSource) {
 
 func cover96_funcs() {
 	cover96Call(func() { Run(cover96Ctx(), zero96[*slog.Logger](), zero96[ProviderFactory]()) }) // daemon.go:80
-	cover96Call(func() { newHostPortForwarder(zero96[*slog.Logger]()) })                         // ingress_routing_wiring.go:150
+	cover96Call(func() { newHostPortForwarder(config.Config{}, zero96[*slog.Logger]()) })        // ingress_routing_wiring.go:150
 	cover96Call(func() {
 		startAutoImportReconciler(cover96Ctx(), zero96[*slog.Logger](), zero96[config.Config](), zero96[*store.Store](), zero96[*service.Service]())
 	}) // daemon.go:1306
