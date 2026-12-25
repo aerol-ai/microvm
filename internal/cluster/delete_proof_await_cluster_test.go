@@ -241,3 +241,33 @@ func TestReleaseDeniedDeleteProofsBudgetIsPerCall(t *testing.T) {
 		t.Fatalf("deleted nodes still waited for: %v", got)
 	}
 }
+
+// TestServerConfirmDestroyedNeedsTheGate: a server's own confirm and a
+// forwarded one reach the leader's admit rule, which refuses op 76 until
+// the cell's active version is the feature's; at the gate the server's
+// confirm applies.
+func TestServerConfirmDestroyedNeedsTheGate(t *testing.T) {
+	c, cleanup := newTestCluster(t, "s-1", true, nil)
+	defer cleanup()
+	waitForLeader(t, c, 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	rows := []DestroyedRow{rowOf("sb-1")}
+	if err := c.ConfirmDestroyed(ctx, rows); !errors.Is(err, ErrClusterVersion) {
+		t.Fatalf("a server's confirm below the gate: %v", err)
+	}
+	payload, err := encodeCommand(destroyedConfirmCommand("s-1", rows))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ApplyEncoded(ContextWithApplyPeer(ctx, c.nodeID, nil), payload); !errors.Is(err, ErrClusterVersion) {
+		t.Fatalf("a forwarded confirm below the gate: %v", err)
+	}
+	if err := (&Cluster{}).ConfirmDestroyed(ctx, rows); err == nil {
+		t.Fatal("a server with no Raft confirmed")
+	}
+	writeActiveVersionForTest(t, c)
+	if err := c.ConfirmDestroyed(ctx, rows); err != nil {
+		t.Fatalf("a server's confirm at the gate: %v", err)
+	}
+}
