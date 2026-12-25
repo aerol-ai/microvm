@@ -320,11 +320,12 @@ func (s *Store) RestoreHoldsUnder(ctx context.Context, generation string) (bool,
 	if !s.restoreHoldsTable {
 		return false, nil
 	}
-	var n int
-	if err := s.rdb.QueryRowContext(ctx, `SELECT COUNT(1) FROM restore_holds WHERE generation_to = ? LIMIT 1`, generation).Scan(&n); err != nil {
+	// EXISTS stops at the first row; a COUNT would read every hold.
+	var ever bool
+	if err := s.rdb.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM restore_holds WHERE generation_to = ?)`, generation).Scan(&ever); err != nil {
 		return false, fmt.Errorf("read restore holds: %w", err)
 	}
-	return n > 0, nil
+	return ever, nil
 }
 
 // RestoreHoldCounts counts the open holds by reason.

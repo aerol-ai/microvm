@@ -154,7 +154,13 @@ func (c *Cluster) RefuseRestoredFrozen(sandboxID string) error {
 }
 
 func (c *Cluster) frozenReason(p Placement) string {
-	owner := strings.TrimSpace(p.OwnerNodeID)
+	return c.frozenOwnerReason(p.OwnerNodeID)
+}
+
+// frozenOwnerReason is frozenReason for a row of this owner: the list and
+// the gauge ask once per owner, not per row.
+func (c *Cluster) frozenOwnerReason(owner string) string {
+	owner = strings.TrimSpace(owner)
 	if owner == "" || c.fsm.isNodeDenied(owner) {
 		return frozenReasonOwnerGone
 	}

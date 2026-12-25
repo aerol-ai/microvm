@@ -9,9 +9,11 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/hashicorp/raft"
 
@@ -42,19 +44,21 @@ func TestRestoreHoldReportValidate(t *testing.T) {
 		r  *RestoreHoldReport
 		ok bool
 	}{
-		"nil":                   {nil, false},
-		"no node":               {holdReport(" ", b), false},
-		"a bad id":              {holdReport("wkr-1", "short"), false},
-		"past the cap":          {&RestoreHoldReport{NodeID: "wkr-1", Generation: b, Total: len(many), Rows: many}, false},
-		"fewer than its rows":   {&RestoreHoldReport{NodeID: "wkr-1", Generation: b, Total: 0, Rows: []RestoreHoldRow{heldRow("sb-1", "unplaced")}}, false},
-		"a count and no rows":   {&RestoreHoldReport{NodeID: "wkr-1", Generation: b, Total: 3}, false},
-		"no sandbox id":         {holdReport("wkr-1", b, heldRow(" ", "unplaced")), false},
-		"no reason":             {holdReport("wkr-1", b, heldRow("sb-1", "")), false},
-		"a long field":          {holdReport("wkr-1", b, RestoreHoldRow{SandboxID: "sb-1", Reason: "unplaced", OwnerRef: long}), false},
-		"twice":                 {holdReport("wkr-1", b, heldRow("sb-1", "unplaced"), heldRow("sb-1", "pending")), false},
-		"empty":                 {holdReport("wkr-1", b), true},
-		"one row":               {holdReport("wkr-1", b, heldRow("sb-1", "unplaced")), true},
-		"past the cap, counted": {&RestoreHoldReport{NodeID: "wkr-1", Generation: b, Total: 5000, Rows: many[:MaxRestoreHoldReportRows]}, true},
+		"nil":                       {nil, false},
+		"no node":                   {holdReport(" ", b), false},
+		"a node id with a space":    {holdReport("wkr-1 ", b), false},
+		"a sandbox id with a space": {holdReport("wkr-1", b, heldRow(" sb-1", "unplaced")), false},
+		"a bad id":                  {holdReport("wkr-1", "short"), false},
+		"past the cap":              {&RestoreHoldReport{NodeID: "wkr-1", Generation: b, Total: len(many), Rows: many}, false},
+		"fewer than its rows":       {&RestoreHoldReport{NodeID: "wkr-1", Generation: b, Total: 0, Rows: []RestoreHoldRow{heldRow("sb-1", "unplaced")}}, false},
+		"a count and no rows":       {&RestoreHoldReport{NodeID: "wkr-1", Generation: b, Total: 3}, false},
+		"no sandbox id":             {holdReport("wkr-1", b, heldRow(" ", "unplaced")), false},
+		"no reason":                 {holdReport("wkr-1", b, heldRow("sb-1", "")), false},
+		"a long field":              {holdReport("wkr-1", b, RestoreHoldRow{SandboxID: "sb-1", Reason: "unplaced", OwnerRef: long}), false},
+		"twice":                     {holdReport("wkr-1", b, heldRow("sb-1", "unplaced"), heldRow("sb-1", "pending")), false},
+		"empty":                     {holdReport("wkr-1", b), true},
+		"one row":                   {holdReport("wkr-1", b, heldRow("sb-1", "unplaced")), true},
+		"past the cap, counted":     {&RestoreHoldReport{NodeID: "wkr-1", Generation: b, Total: 5000, Rows: many[:MaxRestoreHoldReportRows]}, true},
 	} {
 		err := tc.r.validate()
 		if (err == nil) != tc.ok {
@@ -360,6 +364,58 @@ func TestUnplacedRows(t *testing.T) {
 	c.publishRestoredFrozenRows()
 	if v := restoredFrozenOldest.Value(); v < 7199 || v > 7300 {
 		t.Fatalf("age = %d, want about 2h", v)
+	}
+
+	// One sandbox on two nodes is two rows: wkr-1's copy of sb-dead does
+	// not hide the cell's frozen row on wkr-dead (#2189 review, C1).
+	applyDenyLogAt(t, c.fsm, 1000, holdReportCmd(holdReport("wkr-1", genID('b'), heldRow("sb-dead", "unplaced"))))
+	both, err := c.UnplacedRows(ctx, UnplacedFilter{})
+	if ids := unplacedIDs(both.Rows); err != nil || !slices.Contains(ids, "sb-dead@wkr-1:unplaced/node") || !slices.Contains(ids, "sb-dead@wkr-dead:owner_gone/cell") {
+		t.Fatalf("one sandbox on two nodes: %v %v", ids, err)
+	}
+}
+
+// frozenCellOf is a cell restored after n rows, owned half by wkr-0 and
+// half by wkr-1: every row is frozen.
+func frozenCellOf(t *testing.T, n int) *placementFSM {
+	t.Helper()
+	a, b := genID('a'), genID('b')
+	f := newPlacementFSM()
+	i := uint64(1)
+	applyDenyLogAt(t, f, i, genChangeCmd(genBoot(a)))
+	for k := 0; k < n; k++ {
+		i++
+		applyDenyLogAt(t, f, i, command{Op: opPlace, SandboxID: fmt.Sprintf("sb-%05d", k), OwnerNodeID: fmt.Sprintf("wkr-%d", k%2), IncarnationID: "inc"})
+	}
+	applyDenyLogAt(t, f, i+1, genChangeCmd(genRestore(b, a, i)))
+	return f
+}
+
+// TestUnplacedViewCopiesNarrowRows: the gauge counts the frozen rows under
+// the FSM's read lock and copies none of them, and a page copies only the
+// fields the list shows, of the asked node's rows only (#2189 review,
+// P3-2). Both run while Apply waits for the lock.
+func TestUnplacedViewCopiesNarrowRows(t *testing.T) {
+	small, large := frozenCellOf(t, 100), frozenCellOf(t, 2000)
+	count := func(f *placementFSM) float64 {
+		return testing.AllocsPerRun(10, func() { _ = f.restoredFrozenCount() })
+	}
+	if s, l := count(small), count(large); l > s {
+		t.Fatalf("the count allocates %v times at 2000 rows and %v at 100: it copies rows", l, s)
+	}
+	if n := large.restoredFrozenCount(); n.byOwner["wkr-0"] != 1000 || n.byOwner["wkr-1"] != 1000 || n.generation != genID('b') {
+		t.Fatalf("count = %+v", n)
+	}
+	if v := large.unplacedView("wkr-0"); len(v.frozen) != 1000 || v.frozen[0].OwnerNodeID != "wkr-0" {
+		t.Fatalf("a page for wkr-0 copied %d rows", len(v.frozen))
+	}
+	if v := large.unplacedView(""); len(v.frozen) != 2000 {
+		t.Fatalf("a page for every node copied %d rows", len(v.frozen))
+	}
+	narrow, whole := unsafe.Sizeof(unplacedCellRow{}), unsafe.Sizeof(Placement{})
+	t.Logf("a row the view copies: %d bytes; a Placement: %d bytes", narrow, whole)
+	if narrow*3 > whole {
+		t.Fatalf("the view's row is %d bytes of a Placement's %d", narrow, whole)
 	}
 }
 

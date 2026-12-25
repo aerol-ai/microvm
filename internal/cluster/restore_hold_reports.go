@@ -112,7 +112,11 @@ type RestoreHoldReportResult struct {
 func (r RestoreHoldReportResult) unchangedForActionLog() bool { return !r.Changed }
 
 func (r *RestoreHoldReport) validate() error {
-	if r == nil || strings.TrimSpace(r.NodeID) == "" || !validCellGenerationID(r.Generation) {
+	// An id with a space around it is refused, not trimmed: peerMayPropose
+	// trims, but the map is keyed by the id as sent, so "wkr-1 " would be a
+	// second list that the node's own empty list, the deny prune and the
+	// admin's node filter never match.
+	if r == nil || !trimmedID(r.NodeID) || !validCellGenerationID(r.Generation) {
 		return ErrRestoreHoldReportInvalid
 	}
 	if len(r.Rows) > MaxRestoreHoldReportRows || r.Total < len(r.Rows) {
@@ -123,7 +127,7 @@ func (r *RestoreHoldReport) validate() error {
 	}
 	seen := make(map[string]struct{}, len(r.Rows))
 	for _, row := range r.Rows {
-		if strings.TrimSpace(row.SandboxID) == "" || strings.TrimSpace(row.Reason) == "" {
+		if !trimmedID(row.SandboxID) || strings.TrimSpace(row.Reason) == "" {
 			return fmt.Errorf("%w: row %q", ErrRestoreHoldReportInvalid, row.SandboxID)
 		}
 		for _, s := range []string{row.SandboxID, row.IncarnationID, row.OwnerRef, row.Reason, row.GenerationFrom} {
@@ -138,6 +142,9 @@ func (r *RestoreHoldReport) validate() error {
 	}
 	return nil
 }
+
+// trimmedID is a non-empty id with no space around it.
+func trimmedID(id string) bool { return id != "" && id == strings.TrimSpace(id) }
 
 func cloneRestoreHoldReport(r RestoreHoldReport) RestoreHoldReport {
 	r.Rows = append([]RestoreHoldRow(nil), r.Rows...)
@@ -340,11 +347,14 @@ func (c *Cluster) UnplacedRows(_ context.Context, filter UnplacedFilter) (Unplac
 	}
 	limit = min(limit, MaxUnplacedPage)
 
-	view := c.fsm.unplacedView()
+	view := c.fsm.unplacedView(filter.NodeID)
 	out := UnplacedList{Generation: view.current.ID, Restored: view.restored, Rows: []UnplacedRow{}}
 	var rows []UnplacedRow
+	// Rows up to the cursor are left out before the sort, so a later page
+	// sorts only what is after it.
 	keep := func(r UnplacedRow) {
-		if (filter.NodeID == "" || r.NodeID == filter.NodeID) && (filter.Reason == "" || r.Reason == filter.Reason) {
+		if (filter.NodeID == "" || r.NodeID == filter.NodeID) && (filter.Reason == "" || r.Reason == filter.Reason) &&
+			unplacedKey(r) > after {
 			rows = append(rows, r)
 		}
 	}
@@ -373,14 +383,21 @@ func (c *Cluster) UnplacedRows(_ context.Context, filter UnplacedFilter) (Unplac
 			keep(r)
 		}
 	}
+	// One reason per owner: the rows of one node share it, and each
+	// lookup takes the gossip index's lock.
+	reasons := make(map[string]string)
 	for _, p := range view.frozen {
-		node := frozenRowNode(p)
+		node := frozenRowNode(p.OwnerNodeID, p.OrphanedOwnerNodeID)
 		if _, held := listed[p.SandboxID+"\x00"+node]; held {
 			continue
 		}
-		reason := c.frozenReason(p)
-		if reason != frozenReasonOwnerGone {
-			reason = UnplacedReasonNotHeld
+		reason, ok := reasons[p.OwnerNodeID]
+		if !ok {
+			reason = c.frozenOwnerReason(p.OwnerNodeID)
+			if reason != frozenReasonOwnerGone {
+				reason = UnplacedReasonNotHeld
+			}
+			reasons[p.OwnerNodeID] = reason
 		}
 		keep(UnplacedRow{
 			SandboxID: p.SandboxID, IncarnationID: p.IncarnationID, NodeID: node,
@@ -391,9 +408,8 @@ func (c *Cluster) UnplacedRows(_ context.Context, filter UnplacedFilter) (Unplac
 		})
 	}
 	sort.Slice(rows, func(i, j int) bool { return unplacedKey(rows[i]) < unplacedKey(rows[j]) })
-	start := sort.Search(len(rows), func(i int) bool { return unplacedKey(rows[i]) > after })
-	end := min(start+limit, len(rows))
-	out.Rows = append(out.Rows, rows[start:end]...)
+	end := min(limit, len(rows))
+	out.Rows = append(out.Rows, rows[:end]...)
 	if end < len(rows) {
 		out.Next = base64.RawURLEncoding.EncodeToString([]byte(unplacedKey(rows[end-1])))
 	}
@@ -402,11 +418,31 @@ func (c *Cluster) UnplacedRows(_ context.Context, filter UnplacedFilter) (Unplac
 
 // frozenRowNode is the node a frozen row names: its owner, or the owner an
 // orphan had.
-func frozenRowNode(p Placement) string {
-	if p.OwnerNodeID != "" {
-		return p.OwnerNodeID
+func frozenRowNode(owner, orphanedOwner string) string {
+	if owner != "" {
+		return owner
 	}
-	return p.OrphanedOwnerNodeID
+	return orphanedOwner
+}
+
+// unplacedCellRow is what the list shows of a cell row. The view copies
+// this much of a Placement, never the whole row: it is read under the
+// FSM's read lock, and a restored cell can hold 100k frozen rows (#2189
+// review, P3-2).
+type unplacedCellRow struct {
+	SandboxID           string
+	IncarnationID       string
+	OwnerNodeID         string
+	OrphanedOwnerNodeID string
+	OwnerRef            string
+	Version             uint64
+}
+
+func newUnplacedCellRow(p Placement) unplacedCellRow {
+	return unplacedCellRow{
+		SandboxID: p.SandboxID, IncarnationID: p.IncarnationID, OwnerNodeID: p.OwnerNodeID,
+		OrphanedOwnerNodeID: p.OrphanedOwnerNodeID, OwnerRef: p.OwnerRef, Version: p.Version,
+	}
 }
 
 // unplacedView is the FSM's part of the list, read under one lock.
@@ -415,15 +451,21 @@ type unplacedView struct {
 	restored bool
 	reports  []RestoreHoldReport
 	// placed is the cell's row for each reported sandbox.
-	placed map[string]Placement
+	placed map[string]unplacedCellRow
 	// frozen is every frozen row that is not a reservation or a delete in
-	// flight: each has its own op that ends it.
-	frozen []Placement
-	// frozenOrphans is how many of frozen are in the failover backlog.
-	frozenOrphans int
+	// flight (each has its own op that ends it), on the node asked for.
+	frozen []unplacedCellRow
 }
 
-func (f *placementFSM) unplacedView() unplacedView {
+// frozenListedLocked reports whether the list shows p from the cell: a
+// frozen row that is not a reservation or a delete in flight.
+func (f *placementFSM) frozenListedLocked(p Placement) bool {
+	return !p.IsReserved() && !p.IsDeleting() && f.restoredFrozenLocked(p)
+}
+
+// unplacedView reads the lists and the frozen rows for one page. With a
+// node, it copies only that node's.
+func (f *placementFSM) unplacedView(node string) unplacedView {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	var v unplacedView
@@ -432,31 +474,61 @@ func (f *placementFSM) unplacedView() unplacedView {
 		return v
 	}
 	v.current, v.restored = cur, cur.cuts()
-	v.placed = make(map[string]Placement)
-	for _, r := range f.restoreHoldReports {
-		if r.Generation != cur.ID {
+	v.placed = make(map[string]unplacedCellRow)
+	for id, r := range f.restoreHoldReports {
+		if r.Generation != cur.ID || (node != "" && id != node) {
 			continue
 		}
 		v.reports = append(v.reports, cloneRestoreHoldReport(r))
 		for _, h := range r.Rows {
 			if p, ok := f.placements[h.SandboxID]; ok {
-				v.placed[h.SandboxID] = p
+				v.placed[h.SandboxID] = newUnplacedCellRow(p)
 			}
 		}
 	}
 	if !v.restored {
 		return v
 	}
-	for id, p := range f.placements {
-		if p.IsReserved() || p.IsDeleting() || !f.restoredFrozenLocked(p) {
+	for _, p := range f.placements {
+		if !f.frozenListedLocked(p) || (node != "" && frozenRowNode(p.OwnerNodeID, p.OrphanedOwnerNodeID) != node) {
 			continue
 		}
-		v.frozen = append(v.frozen, p)
-		if _, ok := f.orphanedRecoveryKeys[id]; ok {
-			v.frozenOrphans++
-		}
+		v.frozen = append(v.frozen, newUnplacedCellRow(p))
 	}
 	return v
+}
+
+// frozenCount is the gauge's read: the frozen rows counted by owner under
+// the lock, so it copies nothing per row and holds Apply up for one pass.
+type frozenCount struct {
+	generation string
+	byOwner    map[string]int
+	// orphans is how many are in the failover backlog.
+	orphans int
+}
+
+func (f *placementFSM) restoredFrozenCount() frozenCount {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	var n frozenCount
+	cur, ok := f.cellGenerationCurrentLocked()
+	if !ok || !cur.cuts() {
+		return n
+	}
+	n.generation = cur.ID
+	for id, p := range f.placements {
+		if !f.frozenListedLocked(p) {
+			continue
+		}
+		if n.byOwner == nil {
+			n.byOwner = make(map[string]int)
+		}
+		n.byOwner[p.OwnerNodeID]++
+		if _, ok := f.orphanedRecoveryKeys[id]; ok {
+			n.orphans++
+		}
+	}
+	return n
 }
 
 // restoredFrozenCounts is the frozen rows by reason, for the gauge: the
@@ -468,22 +540,22 @@ func (c *Cluster) restoredFrozenCounts() map[string]int {
 }
 
 // restoredFrozenCountsUnder is restoredFrozenCounts and the cell id they
-// are frozen under.
+// are frozen under. The reason is found per owner, after the lock.
 func (c *Cluster) restoredFrozenCountsUnder() (map[string]int, string) {
 	out := map[string]int{frozenReasonOwnerGone: 0, frozenReasonFrozen: 0}
 	if c == nil || c.fsm == nil {
 		return out, ""
 	}
-	view := c.fsm.unplacedView()
-	failoverRecoveryFrozen.Set(int64(view.frozenOrphans))
-	for _, p := range view.frozen {
-		if c.frozenReason(p) == frozenReasonOwnerGone {
-			out[frozenReasonOwnerGone]++
+	n := c.fsm.restoredFrozenCount()
+	failoverRecoveryFrozen.Set(int64(n.orphans))
+	for owner, k := range n.byOwner {
+		if c.frozenOwnerReason(owner) == frozenReasonOwnerGone {
+			out[frozenReasonOwnerGone] += k
 		} else {
-			out[frozenReasonFrozen]++
+			out[frozenReasonFrozen] += k
 		}
 	}
-	return out, view.current.ID
+	return out, n.generation
 }
 
 // restoredFrozenGaugeEvery is how often each server counts its frozen rows.

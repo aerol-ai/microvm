@@ -4,11 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/internal/service"
+	"github.com/aerol-ai/microvm/pkg/controlplane"
 )
 
 // unplacedStubCluster is a server that lists what a restore left.
@@ -64,6 +69,30 @@ func TestClusterUnplacedRoute(t *testing.T) {
 				t.Fatalf("filter = %+v", tc.c.filter)
 			}
 		})
+	}
+
+	// A worker or gateway holds no placement state: the route sends the
+	// call to a server, never answers an empty list itself (#2189 review,
+	// C13). A server answers.
+	for role, wantSent := range map[string]bool{config.NodeRoleWorker: true, config.NodeRoleIngress: true, config.NodeRoleServer: false} {
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		svc := service.New(config.Config{EnableCluster: true, NodeRole: role}, logger, nil, nil, nil, nil, nil, nil, nil)
+		rec := &forwardRecorder{Noop: cluster.NewNoop("self-1", "http://self-1", "")}
+		svc.AttachCluster(rec)
+		mux := http.NewServeMux()
+		RegisterRoutes(mux, Deps{Service: svc, Logger: logger, Auth: func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				next.ServeHTTP(w, r.WithContext(controlplane.ContextWithAccess(r.Context(), controlplane.OperatorAccess())))
+			})
+		}})
+		req := httptest.NewRequest(http.MethodGet, PathPrefix+"/cluster/unplaced?node=wkr-1", nil)
+		req.Header.Set("Authorization", "Bearer operator")
+		rr := httptest.NewRecorder()
+		mux.ServeHTTP(rr, req)
+		sent := len(rec.sent) == 1 && rec.sent[0] == "GET "+PathPrefix+"/cluster/unplaced"
+		if sent != wantSent || (wantSent && rr.Code != http.StatusTeapot) || (!wantSent && rr.Code != http.StatusOK) {
+			t.Errorf("%s: %d sent=%v %v", role, rr.Code, sent, rec.sent)
+		}
 	}
 
 	// Outside cluster mode there is nothing a restore left.

@@ -94,6 +94,16 @@ func TestRestoreHoldReportTick(t *testing.T) {
 		t.Fatal("an unchanged list was sent again")
 	}
 
+	// The cell moved on to a newer restore this node has not confirmed:
+	// its holds are under the older id, so they are not this id's list,
+	// and the node never held a row under it (#2189 review, C8).
+	newer := newReportCluster(genC)
+	var other restoreHoldReporter
+	svc.restoreHoldReportTick(ctx, newer, &other, now)
+	if got := newer.reports(); len(got) != 0 {
+		t.Fatalf("holds of an older id went out under the newer one: %+v", got)
+	}
+
 	// A new reason is a new list. A failed send retries on the next tick.
 	if err := st.SetRestoreHoldReasons(ctx, genB, map[string]string{"sb-1": store.RestoreHoldUnplaced}); err != nil {
 		t.Fatal(err)
