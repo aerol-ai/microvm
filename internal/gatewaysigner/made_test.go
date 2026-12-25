@@ -217,4 +217,14 @@ func TestSignerRevokeAllAtTheBound(t *testing.T) {
 	if err := g.AddMade(ctx, testID(MaxRevoked), exp); !errors.Is(err, ErrCreateLimit) {
 		t.Fatalf("a create after revoke all: %v", err)
 	}
+	// With no revoke since, a create drops the dead entries before it
+	// checks the limit (#2088 review): once they are PruneGrace past their
+	// expiry, creates start again.
+	clock.add(time.Hour + PruneGrace)
+	if err := g.AddMade(ctx, testID(MaxRevoked), clock.now().Unix()+3600); err != nil {
+		t.Fatalf("a create once the listed tokens expired: %v", err)
+	}
+	if l, err := gateway(t, f, ring).Load(ctx); err != nil || len(l.State.Revoked) != 0 || len(l.State.Made) != 1 {
+		t.Fatalf("after the create: %d revoked, %d made, %v", len(l.State.Revoked), len(l.State.Made), err)
+	}
 }
