@@ -32,6 +32,20 @@ func applyDenyLogAt(t *testing.T, f *placementFSM, index uint64, cmd command) an
 	return f.Apply(&raft.Log{Index: index, Data: data})
 }
 
+// applyLogAppendedAt is applyDenyLogAt with the entry's AppendedAt set, as
+// the leader sets it on a real entry. An entry without one applies at the
+// local clock (applyNow), so a test that applies the same entries twice and
+// compares the two runs needs one time for both: runs a second apart would
+// otherwise stamp placements differently.
+func applyLogAppendedAt(t *testing.T, f *placementFSM, index uint64, cmd command, at time.Time) any {
+	t.Helper()
+	data, err := encodeCommand(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f.Apply(&raft.Log{Index: index, Data: data, AppendedAt: at})
+}
+
 func TestFSMDenyNodeApplyIsIdempotent(t *testing.T) {
 	f := newPlacementFSM()
 	res, ok := applyDenyLogAt(t, f, 5, denyCmd(" wkr-1 ", 100)).(nodeDenyApplyResult)

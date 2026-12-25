@@ -85,11 +85,15 @@ func TestAdminEndFreezeApply(t *testing.T) {
 		}, UnplacedRowChanged},
 		{"delete an orphan", func(f *placementFSM) command { return endFreezeCmd(b, at(f, "sb-orphan"), true) }, UnplacedDeleted},
 	}
+	// Both cells and both runs apply at one time, as every server applies
+	// an entry at the leader's AppendedAt: placements carry the apply
+	// time, and the replay below compares them.
+	appended := time.Now()
 	run := func(f *placementFSM) []string {
 		var got []string
 		for i, s := range steps {
 			cmd := s.cmd(f)
-			res := applyDenyLogAt(t, f, uint64(1000+i), cmd)
+			res := applyLogAppendedAt(t, f, uint64(1000+i), cmd, appended)
 			out := ""
 			switch r := res.(type) {
 			case AdminEndFreezeResult:
@@ -102,7 +106,7 @@ func TestAdminEndFreezeApply(t *testing.T) {
 		return got
 	}
 
-	c := unplacedCell(t)
+	c := unplacedCellAt(t, appended)
 	f := c.fsm
 	deadVersion := f.placements["sb-dead"].Version
 	got := run(f)
@@ -131,7 +135,7 @@ func TestAdminEndFreezeApply(t *testing.T) {
 	}
 
 	// Replay: the same log on a second copy ends the same.
-	c2 := unplacedCell(t)
+	c2 := unplacedCellAt(t, appended)
 	if got2 := run(c2.fsm); !reflect.DeepEqual(got2, got) {
 		t.Fatalf("a replay answered %v, want %v", got2, got)
 	}

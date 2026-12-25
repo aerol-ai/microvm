@@ -556,13 +556,20 @@ func TestCutoffCloseIsTheSendersOwn(t *testing.T) {
 func TestCutoffRegisterSnapshotAndReplay(t *testing.T) {
 	h := &crFSM{csFSM: newCSFSM(t), gen: genID('a')}
 	var logs []*raft.Log
+	// The first run and the replay apply the same entries, each with one
+	// AppendedAt as the leader sets it: an entry without one applies at
+	// the local clock (applyNow), and an outcome's DecidedUnix is the
+	// apply time, so runs a second apart would decide differently.
+	appended := time.Now()
 	rec := func(cmd command) {
 		payload, err := encodeCommand(cmd)
 		if err != nil {
 			t.Fatal(err)
 		}
-		logs = append(logs, &raft.Log{Index: h.index + 1, Data: payload})
-		h.apply(cmd)
+		h.index++
+		lg := &raft.Log{Index: h.index, Data: payload, AppendedAt: appended}
+		logs = append(logs, lg)
+		h.f.Apply(lg)
 	}
 	rec(genChangeCmd(genBoot(h.gen)))
 	rec(ccCmd(0, false, "", ccGrant(20)))

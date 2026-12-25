@@ -221,13 +221,21 @@ func TestPeerMayProposeRestoreHoldReport(t *testing.T) {
 // past its cap. wkr-denied's list is not shown.
 func unplacedCell(t *testing.T) *Cluster {
 	t.Helper()
+	return unplacedCellAt(t, time.Time{})
+}
+
+// unplacedCellAt is unplacedCell with every entry applied at at, as the
+// leader's AppendedAt (the zero time: the local clock, applyNow). Two cells
+// built at one time end the same, which a replay test compares.
+func unplacedCellAt(t *testing.T, at time.Time) *Cluster {
+	t.Helper()
 	a, b := genID('a'), genID('b')
 	f := newPlacementFSM()
 	i := uint64(0)
 	apply := func(cmd command) {
 		t.Helper()
 		i++
-		if err, ok := applyDenyLogAt(t, f, i, cmd).(error); ok {
+		if err, ok := applyLogAppendedAt(t, f, i, cmd, at).(error); ok {
 			t.Fatalf("entry %d (%v): %v", i, cmd.Op, err)
 		}
 	}
