@@ -240,8 +240,10 @@ func TestTokenMirrorResetCarriesRevokedTokens(t *testing.T) {
 func TestTokenMirrorResetEdges(t *testing.T) {
 	t.Run("a reset during the walk drops it", func(t *testing.T) {
 		h := newRestoreHarness(t)
-		m, _ := newTestMirror(h.a)
+		carry := &memCarry{}
+		m := NewTokenMirror(h.a, MirrorConfig{Now: func() time.Time { return testNow }, Carry: carry})
 		mustSync(t, m)
+		carry.confirmBase(t, m, "gen-b", "3")
 		h.b.pageLimit = 1
 		h.b.beforePage = func(n int) {
 			if n == 1 {
@@ -256,10 +258,21 @@ func TestTokenMirrorResetEdges(t *testing.T) {
 		if found, fresh := lookupState(m, h.fresh.ID); found || fresh {
 			t.Fatal("the dropped walk landed")
 		}
+		// The dropped walk read a history a later reset replaced: it must
+		// not commit a carry from it, nor drop the base the next walk needs.
+		carry.mu.Lock()
+		commits, based := carry.commits, carry.base != nil
+		carry.mu.Unlock()
+		if commits != 0 || !based {
+			t.Fatalf("the dropped walk: %d carry commits, base kept %v", commits, based)
+		}
 		h.b.beforePage = nil
 		mustSync(t, m)
 		if found, fresh := lookupState(m, h.fresh.ID); !found || !fresh {
 			t.Fatal("the next walk did not land")
+		}
+		if found, fresh := lookupState(m, h.rev.ID); found || !fresh || carry.commits != 1 {
+			t.Fatalf("the next walk: revoked token found %v fresh %v, %d commits", found, fresh, carry.commits)
 		}
 	})
 
@@ -418,6 +431,28 @@ func TestTokenMirrorCarryStoreErrors(t *testing.T) {
 	}
 	if _, fresh := lookupState(m3, h.t1.ID); fresh {
 		t.Fatal("a mirror whose carry never loaded answered fresh")
+	}
+}
+
+// TestNewerUncarry: a walk or a poll that sees more than one record keeps
+// the one with the higher index, whichever came first.
+func TestNewerUncarry(t *testing.T) {
+	older := &TokenUncarry{GenerationID: "gen-b", IDs: []string{"tok_aaaaaaaaaaaa"}, Index: 5}
+	newer := &TokenUncarry{GenerationID: "gen-b", All: true, Index: 7}
+	for _, tc := range []struct {
+		name      string
+		cur, next *TokenUncarry
+		want      *TokenUncarry
+	}{
+		{"none yet", nil, older, older},
+		{"none on this answer", older, nil, older},
+		{"a later one", older, newer, newer},
+		{"an earlier one", newer, older, newer},
+		{"the same one again", older, older, older},
+	} {
+		if got := newerUncarry(tc.cur, tc.next); got != tc.want {
+			t.Errorf("%s: got %+v, want %+v", tc.name, got, tc.want)
+		}
 	}
 }
 

@@ -20,17 +20,20 @@ import (
 // 30 s floor.
 func TestTokenResetWindow(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		gateway bool
-		spread  time.Duration
-		want    time.Duration
+		name   string
+		role   string
+		spread time.Duration
+		want   time.Duration
 	}{
-		{"gateway", true, 4 * time.Minute, gatewayTokenResetWindow},
-		{"worker, no spread (an older leader)", false, 0, cluster.TokenWalkSpreadFloor},
-		{"worker, under the floor", false, 10 * time.Second, cluster.TokenWalkSpreadFloor},
-		{"worker, the leader's spread", false, 3 * time.Minute, 3 * time.Minute},
+		{"gateway", config.NodeRoleIngress, 4 * time.Minute, gatewayTokenResetWindow},
+		{"worker, no spread (an older leader)", config.NodeRoleWorker, 0, cluster.TokenWalkSpreadFloor},
+		{"worker, under the floor", config.NodeRoleWorker, 10 * time.Second, cluster.TokenWalkSpreadFloor},
+		{"worker, the leader's spread", config.NodeRoleWorker, 3 * time.Minute, 3 * time.Minute},
+		{"gateway and worker: the worker's", "ingress,worker", 3 * time.Minute, 3 * time.Minute},
+		{"mixed: the worker's", config.NodeRoleMixed, 3 * time.Minute, 3 * time.Minute},
 	} {
-		if got := tokenResetWindow(tc.gateway, tc.spread); got != tc.want {
+		cfg := config.Config{EnableCluster: true, NodeRole: tc.role}
+		if got := tokenResetWindow(cfg, tc.spread); got != tc.want {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
 		}
 	}

@@ -58,17 +58,23 @@ func tokenWalkSpread(walkers int, tokenBytes int64) time.Duration {
 // One pass over the local gossip view and one read of the token bytes,
 // which apiTokenState keeps as it goes.
 func (c *Cluster) cellGenerationTokenWalkSpread() time.Duration {
-	walkers := 0
-	for _, m := range c.LocalMembers() {
-		if m.Alive && m.Role != config.NodeRoleServer {
-			walkers++
-		}
-	}
 	var bytes int64
 	if c != nil && c.fsm != nil {
 		bytes = c.fsm.apiTokens().encodedBytes()
 	}
-	return tokenWalkSpread(walkers, bytes)
+	return tokenWalkSpread(tokenWalkers(c.LocalMembers()), bytes)
+}
+
+// tokenWalkers counts the members that walk the token list after a reset:
+// every live one that is not a server.
+func tokenWalkers(members []Member) int {
+	walkers := 0
+	for _, m := range members {
+		if m.Alive && m.Role != config.NodeRoleServer {
+			walkers++
+		}
+	}
+	return walkers
 }
 
 // cellGenerationSpreader is a gate whose leader can judge the spread

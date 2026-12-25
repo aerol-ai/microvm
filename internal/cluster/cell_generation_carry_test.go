@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/identity"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 )
@@ -38,6 +39,20 @@ func TestTokenWalkSpread(t *testing.T) {
 		if got := tokenWalkSpread(tc.walkers, tc.bytes); got != tc.want {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
 		}
+	}
+	// Servers and dead members do not walk; workers, gateways, the legacy
+	// mixed role and an older build that gossips no role do (the longer
+	// spread is the safe side).
+	members := []Member{
+		{NodeID: "s1", Alive: true, Role: config.NodeRoleServer},
+		{NodeID: "w1", Alive: true, Role: config.NodeRoleWorker},
+		{NodeID: "w2", Alive: false, Role: config.NodeRoleWorker},
+		{NodeID: "g1", Alive: true, Role: config.NodeRoleIngress},
+		{NodeID: "m1", Alive: true, Role: config.NodeRoleMixed},
+		{NodeID: "old", Alive: true},
+	}
+	if got := tokenWalkers(members); got != 4 {
+		t.Fatalf("walkers = %d, want 4", got)
 	}
 	// A cluster with no gossip view counts no walkers: the floor.
 	c := &Cluster{fsm: newPlacementFSM()}

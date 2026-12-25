@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/identity"
 	"github.com/aerol-ai/microvm/internal/store"
 )
@@ -26,9 +27,11 @@ const gatewayTokenResetWindow = 3 * time.Second
 
 // tokenResetWindow is the spread before the token walk after a reset: a
 // gateway's few seconds, or the leader's spread for a worker, never under
-// the 30 s floor (a leader of an older build sends none).
-func tokenResetWindow(gateway bool, spread time.Duration) time.Duration {
-	if gateway {
+// the 30 s floor (a leader of an older build sends none). A node that is
+// both a gateway and a worker takes the worker's: the leader counted it
+// as a walker.
+func tokenResetWindow(cfg config.Config, spread time.Duration) time.Duration {
+	if cfg.IsIngress() && !cfg.IsWorker() {
 		return gatewayTokenResetWindow
 	}
 	return max(spread, cluster.TokenWalkSpreadFloor)
@@ -90,7 +93,6 @@ func (s *Service) followCellGenerationForTokens(ctx context.Context, m *identity
 		return cluster.CellGenerationTokenCopy{Cursor: cursor, TokenIDs: ids}, ok
 	})
 	events, unsubscribe := hooks.SubscribeCellGeneration()
-	gateway := s.cfg.IsIngress() && !s.cfg.IsWorker()
 	go func() {
 		defer unsubscribe()
 		for {
@@ -108,7 +110,7 @@ func (s *Service) followCellGenerationForTokens(ctx context.Context, m *identity
 					continue
 				}
 				cluster.NoteCellGenerationTokenReset()
-				m.ResetForCellGeneration(tokenResetWindow(gateway, ev.Spread))
+				m.ResetForCellGeneration(tokenResetWindow(s.cfg, ev.Spread))
 			}
 		}
 	}()

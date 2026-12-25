@@ -94,10 +94,9 @@ type apiTokenState struct {
 }
 
 // sortedTokenIDs is apiTokenState.sorted: read-only once stored, since
-// every page read at version shares it.
+// every page read until the next write shares it.
 type sortedTokenIDs struct {
-	version uint64
-	ids     []string
+	ids []string
 }
 
 func newAPITokenState() *apiTokenState {
@@ -289,12 +288,14 @@ func (s *apiTokenState) encodedBytes() int64 {
 	return s.bytes
 }
 
-// sortedIDsLocked returns every id in order for the current version,
-// sorting only when no read has yet at this version. The caller holds mu
-// (a read lock is enough: two readers that both miss sort the same ids,
-// and either result is right).
+// sortedIDsLocked returns every id in order, sorting only when no read
+// has since the last write. The caller holds mu (a read lock is enough:
+// two readers that both miss sort the same ids, and either result is
+// right). Every write that changes the ids drops the list under the write
+// lock, so no reader can store a list from before it; an uncarry moves the
+// version but not the ids, and keeps the list.
 func (s *apiTokenState) sortedIDsLocked() []string {
-	if c := s.sorted.Load(); c != nil && c.version == s.last {
+	if c := s.sorted.Load(); c != nil {
 		return c.ids
 	}
 	ids := make([]string, 0, len(s.byID))
@@ -302,7 +303,7 @@ func (s *apiTokenState) sortedIDsLocked() []string {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
-	s.sorted.Store(&sortedTokenIDs{version: s.last, ids: ids})
+	s.sorted.Store(&sortedTokenIDs{ids: ids})
 	return ids
 }
 

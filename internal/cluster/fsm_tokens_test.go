@@ -473,7 +473,7 @@ func TestAPITokenPageWalkAt50000Tokens(t *testing.T) {
 }
 
 // TestAPITokenPageReusesTheSortedList (section 10 item 1): every page read
-// at one token version shares one sorted list, so a read past the cursor
+// between two writes shares one sorted list, so a read past the cursor
 // costs no sort; a put, a delete or a restore makes the next read sort
 // again, and a restore at the same version never reuses the old list.
 func TestAPITokenPageReusesTheSortedList(t *testing.T) {
@@ -487,13 +487,13 @@ func TestAPITokenPageReusesTheSortedList(t *testing.T) {
 	s := l.fsm.apiTokens()
 	first := s.page("", 1)
 	list := s.sorted.Load()
-	if list == nil || list.version != s.last || len(list.ids) != 4 {
+	if list == nil || len(list.ids) != 4 {
 		t.Fatalf("no sorted list kept after a read: %+v", list)
 	}
 	for after := first.Next; after != ""; {
 		page := s.page(after, 1)
 		if s.sorted.Load() != list {
-			t.Fatal("a read at the same version sorted again")
+			t.Fatal("a read with no write between sorted again")
 		}
 		after = page.Next
 	}
