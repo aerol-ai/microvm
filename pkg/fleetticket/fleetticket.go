@@ -104,6 +104,18 @@ const (
 	MaxReasonLen = 1024
 )
 
+// The read actions: the few routes a ticket may read with. Every other
+// action names a write, which the cell logs (internal/routetable
+// ticketRead, and the list of ticket reads in pkg/api route_table_test.go).
+const (
+	// ActionEdgeState reads a remote cell's edge state report: GET
+	// /v1/cluster/edge-state (pkg/edgedns ReportPath).
+	ActionEdgeState = "cluster.edge-state"
+	// ActionLinkStatus reads a remote cell's own view of its link: GET
+	// /v1/cluster/link-status (pkg/linkwire StatusPath).
+	ActionLinkStatus = "cluster.link-status"
+)
+
 // maxPayloadSize is the longest payload Encode makes.
 const maxPayloadSize = 1 + IDSize + 8 + 8 + 1 + MaxCellLen + 1 + MaxActionLen + 1 + MaxMethodLen +
 	2 + MaxPathLen + sha256.Size + 1 + MaxActorLen + 2 + MaxReasonLen

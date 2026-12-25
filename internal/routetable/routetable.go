@@ -66,6 +66,7 @@ import (
 	"sort"
 
 	"github.com/aerol-ai/microvm/pkg/controlplane"
+	"github.com/aerol-ai/microvm/pkg/fleetticket"
 )
 
 // Listener is one HTTP surface that serves rows.
@@ -221,6 +222,14 @@ var (
 // action may both make.
 func fleet(action string) Row {
 	return Row{Callers: Customer | FleetTicket, ActionLog: InApply, Ticket: action}
+}
+
+// ticketRead is a read the customer's admin and a fleet ticket for action
+// may both make. A read logs no action, so a ticket read is the one ticket
+// row with no action log; the route test keeps a list of them, and takes
+// only a GET on it.
+func ticketRead(action string) Row {
+	return Row{Callers: Customer | FleetTicket, Ticket: action}
 }
 
 // aerol is fleet, but on a remote cell the route is Aerol's
@@ -448,7 +457,9 @@ var apiRows = map[string]Row{
 	// Fleet admin: reads.
 	"GET /v1/cluster/brake":                         call,
 	"GET /v1/cluster/create-control":                call,
+	"GET /v1/cluster/edge-state":                    ticketRead(fleetticket.ActionEdgeState), // the fleet manager reads it to point an Aerol name at the edge
 	"GET /v1/cluster/leader":                        call,
+	"GET /v1/cluster/link-status":                   ticketRead(fleetticket.ActionLinkStatus), // the enrollment service reads that the new data plane linked (Phase 5 Q7)
 	"GET /v1/cluster/members":                       enrolled(call),
 	"GET /v1/cluster/join-tokens":                   call,
 	"GET /v1/cluster/nodes/{id}":                    enrolled(call),
@@ -546,6 +557,7 @@ var apiRows = map[string]Row{
 	"POST /v1/cluster/sub-ca-renewal/installed":       admin,
 	"POST /v1/cluster/upgrade/operator":               enrolled(admin),  // the customer's operator's own release (operator skew, ER20): no ticket sets it
 	"POST /v1/cluster/tokens/uncarry":                 admin,            // token admin: it lets revoked tokens work again, so no ticket may
+	"POST /v1/cluster/edge-state":                     enrolled(admin),  // the customer's operator's edge state (Phase 6 item 2, errata E-3); the handler takes the enrollment credential only. No raft write, so it logs its outcome only
 	"POST /v1/cluster/wasm-migrate":                   steps(adminData), // the checkpoint passes through the server
 	"POST /v1/node/upgrade":                           steps(admin),
 	"POST /v1/node/upgrade-prepare":                   steps(admin),

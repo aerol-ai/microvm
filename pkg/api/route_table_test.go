@@ -111,8 +111,11 @@ var orchestratorRoutes = map[routetable.Listener][]string{
 // gateways and workers stay with the customer's admin, so none of them
 // is here: the three server-node rows take a ticket for a server only
 // (serverNodeRoutes). A new entry gives Aerol a power on every
-// customer's cell: a reviewer must see it here.
+// customer's cell: a reviewer must see it here. The ticket reads
+// (ticketReadRoutes) are here too.
 var fleetTicketRoutes = map[string]string{
+	"GET /v1/cluster/edge-state":                  "cluster.edge-state",
+	"GET /v1/cluster/link-status":                 "cluster.link-status",
 	"POST /v1/cluster/brake/release":              "cluster.brake-release",
 	"PUT /v1/cluster/create-control":              "cluster.create-control",
 	"POST /v1/cluster/nodes/{id}/cordon":          "node.cordon",
@@ -161,6 +164,17 @@ var serverNodeRoutes = []string{
 	"POST /v1/cluster/nodes/{id}/gone",
 }
 
+// ticketReadRoutes are the reads a fleet ticket opens. Every other ticket
+// route is a write, and a write logs its action (Phase 4 g); a read logs
+// none, as no read does. Only a GET may be here, and only a route whose
+// answer Aerol needs and the customer may let it see: a new entry lets
+// Aerol read something on every customer's cell, a decision a reviewer
+// must see here.
+var ticketReadRoutes = []string{
+	"GET /v1/cluster/edge-state",  // what Aerol needs to point an Aerol name at the edge (errata E-3)
+	"GET /v1/cluster/link-status", // the cell's own witness that a new data plane linked (Phase 5 design Q7)
+}
+
 // enrollmentRoutes are the routes a remote cell's operator calls with the
 // enrollment credential (Phase 5 item 3). Adding to it lets a credential
 // kept in the customer's cluster call a route on Aerol's cell, a decision
@@ -175,6 +189,7 @@ var enrollmentRoutes = []string{
 	"GET /v1/cluster/sub-ca-renewal",
 	"GET /v1/cluster/upgrade",
 	"GET /v1/whoami",
+	"POST /v1/cluster/edge-state",
 	"POST /v1/cluster/join-tokens",
 	"POST /v1/cluster/nodes/{id}/cordon",
 	"POST /v1/cluster/nodes/{id}/evacuate",
@@ -221,8 +236,18 @@ func TestRouteTableRules(t *testing.T) {
 					t.Errorf("%s %q: a ticket is taken on the API listener only", l, p)
 				}
 				gotTicket[p] = row.Ticket
-				if !row.ActionLog.Logs() || row.SandboxData {
-					t.Errorf("%s %q: a fleet-ticket route logs its action and moves no sandbox data", l, p)
+				if row.SandboxData {
+					t.Errorf("%s %q: a fleet-ticket route moves no sandbox data", l, p)
+				}
+				switch method, _, _ := strings.Cut(p, " "); {
+				case slices.Contains(ticketReadRoutes, p):
+					if row.ActionLog.Logs() {
+						t.Errorf("%s %q: a ticket read logs no action", l, p)
+					}
+				case method == http.MethodGet || method == http.MethodHead:
+					t.Errorf("%s %q: a ticket read must be on ticketReadRoutes", l, p)
+				case !row.ActionLog.Logs():
+					t.Errorf("%s %q: a fleet-ticket write logs its action", l, p)
 				}
 				if !fleetticket.ValidAction(row.Ticket) {
 					t.Errorf("%s %q: action %q is not one a ticket can name", l, p, row.Ticket)
@@ -270,6 +295,15 @@ func TestRouteTableRules(t *testing.T) {
 	}
 	if !maps.Equal(gotTicket, fleetTicketRoutes) {
 		t.Errorf("fleet-ticket routes = %v, want %v", gotTicket, fleetTicketRoutes)
+	}
+	// The ticket reads are GETs that take a ticket.
+	for _, p := range ticketReadRoutes {
+		if !strings.HasPrefix(p, http.MethodGet+" ") {
+			t.Errorf("ticket read %q: the list holds only GETs", p)
+		}
+		if _, ok := gotTicket[p]; !ok {
+			t.Errorf("ticket read %q takes no ticket: give its row one, or drop it from the list", p)
+		}
 	}
 	// One action, one route: a ticket for one route never fits another.
 	if actions := slices.Collect(maps.Values(gotTicket)); len(slices.Compact(slices.Sorted(slices.Values(actions)))) != len(actions) {

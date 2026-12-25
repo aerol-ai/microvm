@@ -50,6 +50,8 @@ type Cluster struct {
 
 	// gone is the leader's "machine is gone" state (C19, node_gone.go).
 	gone goneTracker
+	// edge is the leader's last edge state report (edge_state.go).
+	edge edgeStateBox
 	// moves is the decommission's worker-side hook and notice memory (C9,
 	// decommission.go).
 	moves moveHandlerHolder
