@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -335,4 +336,40 @@ func TestWipeRecoveryOnlyForAnUnknownKey(t *testing.T) {
 		t.Fatal("something was signed")
 	}
 	_ = identity.ApprovalRefusedOtherCell
+}
+
+// The known gap, pinned (plant P5): a Secret put back from a backup taken
+// before the last rotation holds an older floor, and the cell's version
+// is signed by a key that Secret no longer holds. With every gateway
+// restarted, each waits on unknown_key. The admin's recovery is refused
+// while the Secret holds a floor (decision b allows it only with none),
+// and the file view offers none: nothing is signed over the floor.
+func TestWipeRecoveryRefusedOverAFloor(t *testing.T) {
+	rc := newRemoteCell(t)
+	helm := &helmFile{raw: []byte(helmIdentityFile)}
+	g := rc.approver("gw-1", helm)
+	one := identityDoc("One")
+	rc.setSecretFloor(g.approvedNode, approvedFile(t, approvalKeyOf(t, g.svc), approvedTestCell, 0, nil, 1, one))
+	_, lost, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	two := identityDoc("Two")
+	rc.st.setSignIn(approvedFile(t, lost, approvedTestCell, 1, one, 2, two))
+	rc.st.setGateways(g.svc)
+	g.pass(context.Background())
+	if !g.w.Waiting() {
+		t.Fatal("a gateway took a version no key it knows signed")
+	}
+	ctx := oidcCtx("oidc:corp:alice")
+	if file, _ := g.svc.SignInFile(ctx); file.Recovery != nil {
+		t.Fatalf("the file view offers a recovery over the floor: %+v", file.Recovery)
+	}
+	req := models.SignInApproveRequest{BaseVersion: 2, BaseSHA256: sumHex(two), ContentSHA256: sumHex([]byte(helmIdentityFile))}
+	if _, err := g.svc.ApproveSignInHelm(ctx, req); !errors.Is(err, ErrSignInRecoveryOnly) {
+		t.Fatalf("recovery over a floor: %v", err)
+	}
+	if rc.st.current().Version != 2 || g.floor(t).Version != 1 || len(g.sink.approvals()) != 0 {
+		t.Fatalf("something was signed: cell %d, floor %d, %d records", rc.st.current().Version, g.floor(t).Version, len(g.sink.approvals()))
+	}
 }

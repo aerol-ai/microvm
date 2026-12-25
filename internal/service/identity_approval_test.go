@@ -598,6 +598,11 @@ func TestSignInApprovalTakenBack(t *testing.T) {
 			if tc.back && !bytes.Equal(gw.floor(t).ContentSHA256, sum256(one)) {
 				t.Fatal("the floor went back to another file")
 			}
+			// A cell on another version is not asked to take anything back:
+			// the floor stays on its own, not because a take-back failed.
+			if !tc.back && strings.Contains(gw.logs.String(), "could not take it back") {
+				t.Fatalf("the gateway tried to take back an approval the cell moved past:\n%s", gw.logs.String())
+			}
 			recs := gw.sink.approvals()
 			if last := recs[len(recs)-1]; last.Result != secretAuditResultFailure || !strings.HasPrefix(last.Reason, "refused:") || !strings.Contains(last.Ref, "identity-file/v2") {
 				t.Fatalf("last record %+v", last)

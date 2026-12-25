@@ -1620,6 +1620,12 @@ seconds (one pass), or in another gateway's pod. If every gateway still
 waits, fix the wait first
 ([Identity waiting](#identity-waiting)).
 
+A message like `it uses version N, and the Secret holds version N+1`
+means an approval of version N+1 is waiting for the cell to take it.
+Wait until the cell takes N+1, then run the rotate again. If the cell
+does not take it, fix the link first
+(`SandboxdCellLinkDown`, [its runbook](kubernetes.md#sandboxdcelllinkdown)).
+
 The rotation empties the made list. The revoked list keeps the old key's
 tokens for 10 minutes after the rotation: a node that still holds the old
 key refuses a revoked token. Then a gateway pass drops them: no gateway
