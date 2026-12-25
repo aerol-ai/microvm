@@ -82,6 +82,16 @@ func TestTokenWriteFromAGateway(t *testing.T) {
 		{"a server, a gateway's revoke it forwards", "srv-1", cluster.JoinRoleServer, false, func(r *cluster.APITokenWriteRequest) {
 			revoke(r)
 			r.SignedOnly = true
+			r.ProposedBy = cluster.NodeProposer("gw-1")
+		}, true, ""},
+		// A gateway is named from its mTLS peer, never from its body
+		// (#2171 review P2-1).
+		{"a gateway, a revoke naming a server as its proposer", "gw-1", cluster.JoinRoleIngress, false, func(r *cluster.APITokenWriteRequest) {
+			revoke(r)
+			r.ProposedBy = cluster.ServerProposer("srv-1")
+		}, true, ""},
+		{"a gateway, signed, naming a proposer", "gw-1", cluster.JoinRoleIngress, false, func(r *cluster.APITokenWriteRequest) {
+			r.ProposedBy = cluster.ServerProposer("srv-1")
 		}, true, ""},
 		{"a gateway of a flat cluster, a revoke", "gw-1", cluster.JoinRoleIngress, true, revoke, false, "serves the link"},
 		{"a worker, a revoke", "wkr-1", cluster.JoinRoleWorker, false, revoke, false, "is not a server"},
@@ -150,6 +160,22 @@ func TestTokenWriteFromAGateway(t *testing.T) {
 				marked := stub.last.Delete && (tc.role == cluster.JoinRoleIngress || strings.Contains(tc.name, "forwards"))
 				if stub.last.SignedOnly != marked {
 					t.Fatalf("the write reached the cluster marked signed-only %v, want %v", stub.last.SignedOnly, marked)
+				}
+				// A gateway's revoke names the gateway, and its create names
+				// nobody, whatever its body says; a server's value is kept.
+				var sent cluster.APITokenWriteRequest
+				if err := json.Unmarshal([]byte(tokenWriteBody(t, tc.change)), &sent); err != nil {
+					t.Fatal(err)
+				}
+				wantBy := sent.ProposedBy
+				if tc.role == cluster.JoinRoleIngress {
+					wantBy = ""
+					if stub.last.Delete {
+						wantBy = cluster.NodeProposer(tc.id)
+					}
+				}
+				if stub.last.ProposedBy != wantBy {
+					t.Fatalf("the write reached the cluster proposed by %q, want %q", stub.last.ProposedBy, wantBy)
 				}
 				if wantUncarry := strings.Contains(tc.name, "uncarry"); (stub.last.Uncarry != nil) != wantUncarry {
 					t.Fatalf("the write reached the cluster with uncarry %+v, want one: %v", stub.last.Uncarry, wantUncarry)

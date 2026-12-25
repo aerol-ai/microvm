@@ -42,6 +42,9 @@ type placementChangeEntry struct {
 	index   uint64
 	id      string
 	deleted bool
+	// origin is who proposed a delete (action_log_proposer.go); nil for
+	// every other change, so the ring pays one pointer an entry.
+	origin *changeOrigin
 }
 
 // placementChangeLog is a bounded ring of changes, guarded by the FSM lock.
@@ -76,7 +79,7 @@ func (l *placementChangeLog) reset(floor uint64) {
 // (tests applying raft.Log{Index: 0}, or a log that restarted) cannot be
 // ordered against what is retained, so the log resets and older cursors
 // get resnapshot.
-func (l *placementChangeLog) record(index uint64, id string, deleted bool) {
+func (l *placementChangeLog) record(index uint64, id string, deleted bool, origin *changeOrigin) {
 	if index < l.last {
 		var floor uint64
 		if index > 0 {
@@ -92,7 +95,7 @@ func (l *placementChangeLog) record(index uint64, id string, deleted bool) {
 			l.floor = evicted.index
 		}
 	}
-	l.buf[(l.start+l.n)%len(l.buf)] = placementChangeEntry{index: index, id: id, deleted: deleted}
+	l.buf[(l.start+l.n)%len(l.buf)] = placementChangeEntry{index: index, id: id, deleted: deleted, origin: origin}
 	l.n++
 	l.last = index
 }
@@ -129,6 +132,12 @@ type PlacementChange struct {
 	SandboxID string     `json:"sandbox_id"`
 	Deleted   bool       `json:"deleted,omitempty"`
 	Placement *Placement `json:"placement,omitempty"`
+	// Proposer and CallID, on a delete from actionLogOriginFSMOpsVersion,
+	// say who proposed it ("node:<id>" or "server:<id>") and the call
+	// whose action-log event logs it (action_log_proposer.go). Empty is
+	// unknown: from before the gate, or from a server on an older build.
+	Proposer string `json:"proposer,omitempty"`
+	CallID   string `json:"call_id,omitempty"`
 }
 
 // PlacementChangesResponse answers GET /v1/cluster/internal/placements/changes.
@@ -192,6 +201,12 @@ func (f *placementFSM) changesSinceLocked(since uint64) PlacementChangesResponse
 			} else {
 				ch.Deleted = true
 			}
+			// The proposer belongs to the change at e.index: a delete's is
+			// not served on a row made again since, nor a begin-delete's on
+			// a row since deleted (that delete's own entry carries its own).
+			if e.origin != nil && e.deleted == ch.Deleted {
+				ch.Proposer, ch.CallID = e.origin.proposer, e.origin.callID
+			}
 			if k, seen := pos[e.id]; seen {
 				resp.Changes[k] = ch // latest wins
 				continue
@@ -231,7 +246,7 @@ func (f *placementFSM) recordPlacementChangeLocked(id string, deleted bool) {
 	if f.changes == nil {
 		f.changes = newPlacementChangeLog(0)
 	}
-	f.changes.record(f.version, id, deleted)
+	f.changes.record(f.version, id, deleted, f.applyOrigin)
 }
 
 func (f *placementFSM) resetPlacementChangesLocked(floor uint64) {

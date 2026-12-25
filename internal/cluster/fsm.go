@@ -351,6 +351,12 @@ type command struct {
 	// (admitActionLog).
 	ActionLog      *actionLogOp    `json:"action_log,omitempty"`
 	ActionLogStamp *ActionLogEvent `json:"action_log_stamp,omitempty"`
+	// Proposer, on a delete the change feeds serve (opDelete, opBeginDelete,
+	// opDeleteAPIToken), is who proposed it: "node:<id>" for a worker or
+	// gateway, from its certificate, or "server:<id>". Only the leader sets
+	// it (stampProposal, WriteAPIToken), from
+	// actionLogOriginFSMOpsVersion (action_log_proposer.go).
+	Proposer string `json:"proposer,omitempty"`
 	// CutoffShare carries opIssueCutoffShare, opAckCutoffShare and
 	// opExpireCutoffShare; CutoffWindow carries opCutoffWindow
 	// (fsm_cutoff_shares.go, fsm_cutoff_window.go).
@@ -820,6 +826,10 @@ type placementFSM struct {
 	// as a result that says "unchanged" does.
 	// apply clears it before each entry; never snapshotted.
 	applyUnchanged bool
+	// applyOrigin is the proposer and call of the entry being applied, for
+	// the change rings (action_log_proposer.go): set by apply for a delete
+	// that names a proposer, nil otherwise; never snapshotted.
+	applyOrigin *changeOrigin
 	// createControl is the pause and the cut-off grant
 	// (fsm_create_control.go, snapshotted).
 	createControl CreateControl
@@ -1299,6 +1309,7 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 	// which made servers disagree once apply stopped reading the clock (C1).
 	f.pruneExpiredPendingReservationsLocked(now)
 	f.applyUnchanged = false
+	f.applyOrigin = changeOriginOf(cmd, f.activeFVValue())
 	res := f.applyOpLocked(cmd, log, now)
 	f.recordStampedActionLocked(cmd, log.Index, res)
 	return res

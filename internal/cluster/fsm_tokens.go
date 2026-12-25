@@ -155,7 +155,7 @@ func (f *placementFSM) applyPutAPITokenLocked(cmd command) (any, error) {
 	s.byID[rec.ID] = &rec
 	s.byName[rec.NameKey()] = rec.ID
 	s.bytes += int64(apiTokenEncodedSize(&rec))
-	s.ring.record(f.version, rec.ID, false, cmd.StampUnixNano)
+	s.ring.record(f.version, rec.ID, false, cmd.StampUnixNano, nil)
 	s.last = f.version
 	s.sorted.Store(nil)
 	return apiTokenApplyResult{Token: rec.Clone()}, nil
@@ -181,7 +181,7 @@ func (f *placementFSM) applyDeleteAPITokenLocked(cmd command) error {
 		delete(s.byName, rec.NameKey())
 	}
 	s.bytes -= int64(apiTokenEncodedSize(rec))
-	s.ring.record(f.version, id, true, cmd.StampUnixNano)
+	s.ring.record(f.version, id, true, cmd.StampUnixNano, f.applyOrigin)
 	s.last = f.version
 	s.sorted.Store(nil)
 	return nil
@@ -270,6 +270,14 @@ func apiTokenEncodedSize(rec *identity.TokenRecord) int {
 	return size
 }
 
+// apiTokenOriginEncodedSize is what a delete's proposer and call id add to
+// its JSON: both keys and both values. Neither needs escaping: the node id
+// in a proposer keeps to models.ValidClusterNodeID (tokenDeleteProposer,
+// proposerFor's certificate names), and the call id is ours.
+func apiTokenOriginEncodedSize(o *changeOrigin) int {
+	return len(`,"proposer":""`) + len(o.proposer) + len(`,"call_id":""`) + len(o.callID)
+}
+
 // page returns up to limit records with id > after, in id order, within the
 // byte budget, plus this server's token version at the time of the read.
 func (s *apiTokenState) page(after string, limit int) identity.TokenPage {
@@ -354,6 +362,13 @@ func (s *apiTokenState) changesSince(since uint64) (identity.TokenChanges, bool)
 			size = apiTokenEncodedSize(rec)
 		} else {
 			ch.Deleted = true
+			if e.origin != nil {
+				ch.Proposer, ch.CallID = e.origin.proposer, e.origin.callID
+				// Both values and their keys: 65,536 deletes named by a
+				// long node id would pass the mirror's page cap
+				// (identity.MaxMirrorPageBytes) counted at 64 bytes each.
+				size += apiTokenOriginEncodedSize(e.origin)
+			}
 		}
 		if size > budget && len(resp.Changes) > 0 {
 			resp.More = true
@@ -431,6 +446,9 @@ type apiTokenRingEntry struct {
 	id      string
 	deleted bool
 	stamp   int64 // proposer's clock (command.StampUnixNano), 0 if unknown
+	// origin is who proposed a delete (action_log_proposer.go), nil
+	// otherwise.
+	origin *changeOrigin
 }
 
 // apiTokenRing is a deque of changes in index order. floor: every change
@@ -465,7 +483,7 @@ func (r *apiTokenRing) reset(floor uint64) {
 // record appends one change. An index that goes backwards (a test applying
 // raft.Log{Index: 0}, or a restarted log) cannot be ordered against what is
 // kept, so the ring resets and older cursors resnapshot.
-func (r *apiTokenRing) record(index uint64, id string, deleted bool, stamp int64) {
+func (r *apiTokenRing) record(index uint64, id string, deleted bool, stamp int64, origin *changeOrigin) {
 	if index < r.last {
 		var floor uint64
 		if index > 0 {
@@ -473,7 +491,7 @@ func (r *apiTokenRing) record(index uint64, id string, deleted bool, stamp int64
 		}
 		r.reset(floor)
 	}
-	r.entries = append(r.entries, apiTokenRingEntry{index: index, id: id, deleted: deleted, stamp: stamp})
+	r.entries = append(r.entries, apiTokenRingEntry{index: index, id: id, deleted: deleted, stamp: stamp, origin: origin})
 	r.last = index
 	for r.len() > r.max {
 		r.evict()

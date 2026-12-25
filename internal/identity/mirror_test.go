@@ -696,3 +696,28 @@ func TestMergeTokenChange(t *testing.T) {
 		t.Fatal("a change with no token and no delete is ignored")
 	}
 }
+
+// A copy counts a token delete it applied that names no proposer, so the
+// unknown case stays visible (Phase 4g A2c, D2); a named delete, or one
+// that removed nothing, is not counted.
+func TestMergeTokenChangeCountsUnknownDeletes(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		ch    TokenChange
+		count int64
+	}{
+		{name: "a named delete", ch: TokenChange{Index: 9, ID: "tok_x", Deleted: true, Proposer: "server:s1", CallID: "call_1"}},
+		{name: "an unknown delete", ch: TokenChange{Index: 9, ID: "tok_x", Deleted: true}, count: 1},
+		{name: "a delete of no row", ch: TokenChange{Index: 9, ID: "tok_none", Deleted: true}},
+		{name: "a delete older than the row", ch: TokenChange{Index: 3, ID: "tok_x", Deleted: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := map[string]TokenRecord{"tok_x": {ID: "tok_x", Version: 5}}
+			before := mirrorUnknownDeletes.Value()
+			mergeTokenChange(rows, tc.ch)
+			if n := mirrorUnknownDeletes.Value() - before; n != tc.count {
+				t.Fatalf("counted %d unknown deletes, want %d", n, tc.count)
+			}
+		})
+	}
+}

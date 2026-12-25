@@ -219,6 +219,9 @@ func sameAbandonedOwner(a, b Placement) bool {
 // node is refused as a peer from its deny commit, so it can finish nothing.
 func (c *Cluster) finishDeletedNodeDelete(ctx context.Context, nodeID string, p Placement) error {
 	c.runEvictDeadOwnerStepHook(evictStepFinishDelete, p.SandboxID)
+	// Inside the node delete's own call the change is that call's; the
+	// dead-owner loop's later try has a call of its own.
+	ctx = c.systemActionLogCall(ctx, ActionLogPlacementDeleteFinished, p.SandboxID, "its node "+nodeID+" was deleted")
 	if err := c.DeletePlacementExact(ctx, p.SandboxID, nodeID, p.IncarnationID); err != nil {
 		c.logger.Warn("cluster: finishing a deleted node's delete failed; will retry",
 			"sandbox_id", p.SandboxID, "node_id", nodeID, "err", err)

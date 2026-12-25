@@ -53,7 +53,7 @@ func TestChangeLogFirstAfterMatchesTheWalk(t *testing.T) {
 	wrapped := newPlacementChangeLog(8)
 	// Indexes 3 3 4 5 5 5 6 7 after eviction: 13 records into 8 slots.
 	for _, rec := range []uint64{1, 1, 2, 2, 2, 3, 3, 4, 5, 5, 5, 6, 7} {
-		wrapped.record(rec, fmt.Sprintf("sb-%d", rec), false)
+		wrapped.record(rec, fmt.Sprintf("sb-%d", rec), false, nil)
 	}
 	if wrapped.start == 0 || wrapped.n != 8 {
 		t.Fatalf("setup: start=%d n=%d, want a full ring that wrapped", wrapped.start, wrapped.n)

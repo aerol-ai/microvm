@@ -175,13 +175,13 @@ func TestPlacementChangesNeverSplitAnIndexGroup(t *testing.T) {
 // resets the log instead of mis-ordering what it retains.
 func TestPlacementChangeLogResetsOnBackwardsIndex(t *testing.T) {
 	l := newPlacementChangeLog(8)
-	l.record(10, "a", false)
-	l.record(11, "b", false)
-	l.record(4, "c", false)
+	l.record(10, "a", false, nil)
+	l.record(11, "b", false, nil)
+	l.record(4, "c", false, nil)
 	if l.floor != 3 || l.n != 1 || l.at(0).id != "c" {
 		t.Fatalf("after a backwards index: floor=%d n=%d, want floor 3 with only c retained", l.floor, l.n)
 	}
-	l.record(0, "d", false)
+	l.record(0, "d", false, nil)
 	if l.floor != 0 || l.n != 1 {
 		t.Fatalf("after index 0: floor=%d n=%d, want a full reset to floor 0", l.floor, l.n)
 	}

@@ -322,3 +322,16 @@ while a live member runs a build too old to read caller records. The
 Aerol's own action log (managed plane Phase 4 g) is not built yet. It
 plugs in through `api.WithFleetTicketActionLog`, which gets each ticket
 call once, after the handler, with its status.
+
+Each sandbox delete and API token delete now says who proposed it: one
+of your nodes, or one of the cell's servers. A token you revoke at your
+gateway names that gateway. The log will use this to
+tell your own deletes from the cell's. Two counters on your nodes count
+the deletes that name no one:
+`aerolvm_cluster_placement_feed_unknown_deletes_total` (sandboxes) and
+`aerolvm_identity_mirror_unknown_deletes_total` (API tokens). They count
+up on every delete until the cell's servers all run this build and its
+active version moves past the gate. After that they should stay still.
+They raise no alert. A known limit: the name comes from the cell's
+leader, so a cell could name one of your nodes for a delete it made
+itself.

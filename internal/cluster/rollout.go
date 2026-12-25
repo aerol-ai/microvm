@@ -294,8 +294,13 @@ func finalizeActive(r *RolloutRecord, target func(*RolloutRecord) (ActiveVersion
 	return &a, nil
 }
 
-// proposeRolloutCommand writes one opRolloutCommand on this leader.
+// proposeRolloutCommand writes one opRolloutCommand on this leader. A
+// command an admin call made keeps that call in the rollout record
+// (rolloutCallFrom), for its nodes' end events.
 func (c *Cluster) proposeRolloutCommand(ctx context.Context, rc RolloutCommand) (rolloutApplyResult, error) {
+	if rc.Call == nil {
+		rc.Call = c.rolloutCallFrom(ctx)
+	}
 	payload, err := encodeCommand(command{Op: opRolloutCommand, StampUnixNano: time.Now().UnixNano(), RolloutCmd: &rc})
 	if err != nil {
 		return rolloutApplyResult{}, err
@@ -308,11 +313,20 @@ func (c *Cluster) proposeRolloutCommand(ctx context.Context, rc RolloutCommand) 
 	return res, nil
 }
 
-// proposeRolloutNode writes one opRolloutNode on this leader.
+// proposeRolloutNode writes one opRolloutNode on this leader. A move that
+// ends the node carries its end event's stamp (rolloutNodeStamp); a stamp
+// the leader cannot admit is dropped, never the move.
 func (c *Cluster) proposeRolloutNode(ctx context.Context, u RolloutNodeUpdate) (rolloutApplyResult, error) {
-	payload, err := encodeCommand(command{Op: opRolloutNode, StampUnixNano: time.Now().UnixNano(), RolloutNode: &u})
+	cmd := command{Op: opRolloutNode, StampUnixNano: time.Now().UnixNano(), RolloutNode: &u}
+	payload, err := encodeCommand(cmd)
 	if err != nil {
 		return rolloutApplyResult{}, err
+	}
+	if stamp := c.rolloutNodeStamp(u); stamp != nil {
+		cmd.ActionLogStamp = stamp
+		if out, _, err := c.admitActionLog(payload, cmd, true); err == nil {
+			payload = out
+		}
 	}
 	result, err := c.applyEncodedLocalResult(ctx, payload)
 	if err != nil {

@@ -124,6 +124,10 @@ type RolloutRecord struct {
 	// (upgradewire.ScopeServers, ScopeDataPlane; empty is every node).
 	// Set only from rolloutScopeFSMOpsVersion.
 	Scope string `json:"scope,omitempty"`
+	// Call is the admin call that last moved the rollout by hand; each
+	// node's end event names it (rollout_action_log.go). Set only from
+	// actionLogOriginFSMOpsVersion.
+	Call *RolloutCall `json:"call,omitempty"`
 }
 
 // RolloutNodeRecord is one node's progress.
@@ -183,6 +187,12 @@ type RolloutCommand struct {
 	// version is taken out of Raft (removeObsoleteServers), and a rollback
 	// goes back to a build every server ran when that version was set.
 	Forward bool `json:"forward,omitempty"`
+	// Call, on a command an admin call made, becomes the rollout's Call
+	// when the command changes the rollout. The leader writes it only once
+	// every Raft server reports actionLogOriginFSMOpsVersion
+	// (rolloutCallFrom); the walk's own events carry none and keep the
+	// call that is there.
+	Call *RolloutCall `json:"call,omitempty"`
 }
 
 // rolloutForwardFSMOpsVersion: opRolloutCommand's Forward. An older server
@@ -385,6 +395,7 @@ func cloneRollout(r *RolloutRecord) *RolloutRecord {
 	out := *r
 	out.Files = cloneStringMap(r.Files)
 	out.PrevFiles = cloneStringMap(r.PrevFiles)
+	out.Call = r.Call.clone()
 	out.Nodes = make(map[string]*RolloutNodeRecord, len(r.Nodes))
 	for id, n := range r.Nodes {
 		if n == nil {
@@ -478,6 +489,7 @@ func (f *placementFSM) applyRolloutCommandLocked(cmd command) (any, error) {
 		}
 		next := cloneRollout(in.New)
 		next.Scope = scope
+		next.Call = nil // only the command's own Call, below
 		next.State = upgradewire.StateStaging
 		next.Direction = upgradewire.DirectionUpgrade
 		next.CreatedUnixNano, next.UpdatedUnixNano, next.StateUnixNano = stamp, stamp, stamp
@@ -561,6 +573,10 @@ func (f *placementFSM) applyRolloutCommandLocked(cmd command) (any, error) {
 			}
 		}
 		f.rollout = next
+	}
+	if in.Call != nil {
+		// f.rollout is this entry's fresh copy in every case above.
+		f.rollout.Call = in.Call.clone()
 	}
 	f.rolloutVersion++
 	return rolloutApplyResult{Verdict: v, Rollout: cloneRollout(f.rollout), Changed: true}, nil

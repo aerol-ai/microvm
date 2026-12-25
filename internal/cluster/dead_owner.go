@@ -619,7 +619,9 @@ func (c *Cluster) reconcileReservations(ctx context.Context) {
 		if !c.deleteFenceOwnerUnavailable(p.OwnerNodeID) {
 			continue
 		}
-		if err := c.DeletePlacementExact(ctx, p.SandboxID, p.OwnerNodeID, p.IncarnationID); err != nil {
+		dctx := c.systemActionLogCall(ctx, ActionLogPlacementDeleteExpired, p.SandboxID,
+			"its delete fence expired and its owner "+p.OwnerNodeID+" is unavailable")
+		if err := c.DeletePlacementExact(dctx, p.SandboxID, p.OwnerNodeID, p.IncarnationID); err != nil {
 			c.logger.Warn("cluster: expire abandoned deleting placement failed; will retry next tick",
 				"sandbox_id", p.SandboxID, "owner", p.OwnerNodeID, "err", err)
 			continue

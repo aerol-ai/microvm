@@ -104,6 +104,13 @@ type APITokenWriteRequest struct {
 	ID         string               `json:"id,omitempty"`
 	SignedOnly bool                 `json:"signed_only,omitempty"`
 	Uncarry    *TokenUncarryRequest `json:"uncarry,omitempty"`
+	// ProposedBy, on a revoke, is who proposed it, for the token feed
+	// (action_log_proposer.go): NodeProposer of the gateway that sent a
+	// customer's revoke, which the internal write route sets from the
+	// mTLS peer and never takes from a gateway's body; or ServerProposer
+	// of the server the call reached, set there before it forwards. A
+	// server peer's value is kept, so a follower's hop keeps it.
+	ProposedBy string `json:"proposed_by,omitempty"`
 }
 
 // TokenUncarryRequest names the tokens to lift from the carry, or all. The
@@ -222,6 +229,10 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 				return APITokenWriteResponse{}, err
 			}
 		}
+		if req.Delete && req.ProposedBy == "" {
+			// This server's own revoke: the leader names this server.
+			req.ProposedBy = ServerProposer(c.nodeID)
+		}
 		var out APITokenWriteResponse
 		if err := c.forwardToLeaderJSON(ctx, "API token write", PublicInternalAPITokenWritePath, req, &out); err != nil {
 			return APITokenWriteResponse{}, err
@@ -258,6 +269,9 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 	cmd := command{Op: opPutAPIToken, StampUnixNano: now.UnixNano()}
 	if req.Delete {
 		cmd.Op, cmd.APITokenID = opDeleteAPIToken, req.ID
+		// The gateway or server the write names, or this leader
+		// (action_log_proposer.go).
+		cmd.Proposer = c.tokenDeleteProposer(cmd, req.ProposedBy)
 	} else {
 		token := req.Token
 		cmd.APIToken = &token
@@ -507,7 +521,9 @@ func (c *Cluster) SweepExpiredAPITokens(ctx context.Context, cutoff time.Time) (
 	}
 	swept := 0
 	for _, id := range c.fsm.apiTokens().expiredBefore(cutoff) {
-		if _, err := c.WriteAPIToken(ctx, APITokenWriteRequest{Delete: true, ID: id}); err != nil {
+		// No admin call deletes it: the sweep's own call logs the change.
+		sctx := c.systemActionLogCall(ctx, ActionLogTokenExpired, id, "the token expired")
+		if _, err := c.WriteAPIToken(sctx, APITokenWriteRequest{Delete: true, ID: id}); err != nil {
 			return swept, err
 		}
 		swept++
