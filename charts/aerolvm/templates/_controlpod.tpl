@@ -171,6 +171,9 @@ containers:
       {{- end }}
       {{- if $signer }}
       - { name: SB_CLUSTER_GATEWAY_SIGNER_SECRET, value: {{ include "aerolvm.gatewaySignerSecret" $root | quote }} }
+      {{- if include "aerolvm.identityFileOn" $root }}
+      - { name: SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP, value: {{ include "aerolvm.identityFileConfigMap" $root | quote }} }
+      {{- end }}
       {{- end }}
       {{- if $edge }}
       - { name: SB_ENABLE_CADDY, value: "true" }

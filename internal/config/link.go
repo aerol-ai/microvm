@@ -189,6 +189,7 @@ func (cfg *Config) loadLinkConfig() error {
 	}
 	cfg.ClusterOrchestratorFile = strings.TrimSpace(os.Getenv("SB_CLUSTER_ORCHESTRATOR_FILE"))
 	cfg.ClusterGatewaySignerSecret = strings.TrimSpace(os.Getenv("SB_CLUSTER_GATEWAY_SIGNER_SECRET"))
+	cfg.ClusterGatewayIdentityConfigMap = strings.TrimSpace(os.Getenv("SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP"))
 	cfg.ClusterLinkEntryListenAddr = getEnv("SB_CLUSTER_LINK_ENTRY_LISTEN", DefaultLinkEntryListenAddr)
 	serve, set, err := envBoolStrict("SB_CLUSTER_SERVE_SANDBOX_ROUTES")
 	if err != nil {
@@ -289,6 +290,18 @@ func (cfg *Config) validateLinkConfig() error {
 		}
 		if !isDNSSubdomain(cfg.ClusterGatewaySignerSecret) {
 			return fmt.Errorf("SB_CLUSTER_GATEWAY_SIGNER_SECRET must be a Kubernetes Secret name, got %q", cfg.ClusterGatewaySignerSecret)
+		}
+	}
+	if cm := cfg.ClusterGatewayIdentityConfigMap; cm != "" {
+		// Only a signer gateway signs the Helm file, and it reads the key
+		// SB_IDENTITY_FILE's mount names.
+		switch {
+		case cfg.ClusterGatewaySignerSecret == "":
+			return errors.New("SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP is for a remote cell's signer gateway: set SB_CLUSTER_GATEWAY_SIGNER_SECRET too")
+		case cfg.IdentityFile == "":
+			return errors.New("SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP needs SB_IDENTITY_FILE: its file name is the ConfigMap's key")
+		case !isDNSSubdomain(cm):
+			return fmt.Errorf("SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP must be a Kubernetes ConfigMap name, got %q", cm)
 		}
 	}
 	if !cfg.ClusterOrchestratorRemote {

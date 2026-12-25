@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -75,5 +76,44 @@ func TestWireGatewaySigner(t *testing.T) {
 	newSignerSecretAPI = func() (gatewaysigner.SecretAPI, error) { return nil, nil }
 	if err := wireGatewaySigner(cfg, newSvc()); err == nil {
 		t.Fatal("a signer with no API")
+	}
+
+	// The Helm identity ConfigMap: read through the same client, so a
+	// client that reads no ConfigMap fails boot.
+	withCM := cfg
+	withCM.ClusterGatewayIdentityConfigMap, withCM.IdentityFile = "corp-identity", "/etc/aerolvm/identity/sso.yaml"
+	newSignerSecretAPI = func() (gatewaysigner.SecretAPI, error) { return &kubeapi.KubeClient{Host: "http://unused"}, nil }
+	if err := wireGatewaySigner(withCM, newSvc()); err != nil {
+		t.Fatalf("with the ConfigMap: %v", err)
+	}
+	newSignerSecretAPI = func() (gatewaysigner.SecretAPI, error) { return secretOnly{}, nil }
+	if err := wireGatewaySigner(withCM, newSvc()); err == nil || !strings.Contains(err.Error(), "SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP") {
+		t.Fatalf("a client that reads no ConfigMap: %v", err)
+	}
+}
+
+// secretOnly is a Secret API that reads no ConfigMap.
+type secretOnly struct{ gatewaysigner.SecretAPI }
+
+type fakeConfigMaps struct{ asked []string }
+
+func (f *fakeConfigMaps) ConfigMapValue(_ context.Context, ns, name, key string) (string, bool, error) {
+	f.asked = append(f.asked, ns+"/"+name+"/"+key)
+	if key != "sso.yaml" {
+		return "", false, nil
+	}
+	return "version: 1\n", true, nil
+}
+
+// The reader asks for the pod's namespace, the ConfigMap and the mount's
+// file name, and answers the text as bytes.
+func TestIdentityConfigMapRead(t *testing.T) {
+	f := &fakeConfigMaps{}
+	raw, found, err := identityConfigMapRead(f, "aerolvm", "corp-identity", "sso.yaml")(context.Background())
+	if err != nil || !found || string(raw) != "version: 1\n" || f.asked[0] != "aerolvm/corp-identity/sso.yaml" {
+		t.Fatalf("read %q, %v, %v; asked %v", raw, found, err, f.asked)
+	}
+	if _, found, _ := identityConfigMapRead(f, "aerolvm", "corp-identity", "identity.yaml")(context.Background()); found {
+		t.Fatal("a missing key read as found")
 	}
 }

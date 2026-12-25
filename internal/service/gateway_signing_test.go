@@ -99,6 +99,13 @@ type cellState struct {
 	signIn      *cluster.SignInFile
 	signInAsks  []uint64
 	signInReads int
+	// The cell's side of the approvals (identity_approval_test.go): its
+	// proposals, an error for every approval write (the cell does not
+	// answer), the writes it took, and the apply's clock (zero: now).
+	proposals        []cluster.SignInProposal
+	signInPublishErr error
+	signInWrites     []cluster.SignInApproveWrite
+	signInStamp      time.Time
 	// tamper, when set, changes the claims a worker sent before a gateway
 	// signs them: a gateway that answers with a good token for other
 	// claims.

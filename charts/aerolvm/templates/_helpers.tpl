@@ -225,6 +225,17 @@ edit reaches the running node and jwks_file can name another key.
 {{- $file.existingConfigMap | default (printf "%s-identity" (include "aerolvm.name" .)) -}}
 {{- end -}}
 
+{{/*
+"true" when the install has an identity file (identity.file.content or
+existingConfigMap). On a remote cell its signer gateways read it through the
+Kubernetes API too, and sign each change as an approved version (Phase 4i,
+#2168): a pod's mount catches up at its own time, the API does not.
+*/}}
+{{- define "aerolvm.identityFileOn" -}}
+{{- $file := (.Values.identity | default dict).file | default dict }}
+{{- if or $file.content $file.existingConfigMap }}true{{ end -}}
+{{- end -}}
+
 {{- define "aerolvm.identityFileMount" -}}
 {{- $file := (.Values.identity | default dict).file | default dict }}
 {{- if or $file.content $file.existingConfigMap }}

@@ -115,7 +115,7 @@ func TestSignerResetPending(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out, err := g.RotateApprovalKey(ctx, old); err != nil || !out.Rotated {
+	if out, err := g.RotateApprovalKey(ctx, old, IdentityRekey{}); err != nil || !out.Rotated {
 		t.Fatalf("a rotation: %+v, %v", out, err)
 	}
 	if after := stored(t, f, ring); after.ResetPending != 0 || after.Made != nil {
@@ -208,7 +208,7 @@ func TestSignerFloorHoldsItsOwnWrites(t *testing.T) {
 	mustSync(t, g, 1, true)
 	backup := stored(t, f, ring)
 	k1, _ := backup.CurrentApproval()
-	first, err := g.RotateApprovalKey(ctx, k1.ID)
+	first, err := g.RotateApprovalKey(ctx, k1.ID, IdentityRekey{})
 	if err != nil || !first.Rotated || first.Generation != 2 {
 		t.Fatalf("the first rotation: %+v, %v", first, err)
 	}
@@ -218,7 +218,7 @@ func TestSignerFloorHoldsItsOwnWrites(t *testing.T) {
 	clock.add(testLead + time.Minute)
 	w := f.writes()
 	for name, write := range map[string]func() error{
-		"a rotation naming the restored key": func() error { _, err := g.RotateApprovalKey(ctx, k1.ID); return err },
+		"a rotation naming the restored key": func() error { _, err := g.RotateApprovalKey(ctx, k1.ID, IdentityRekey{}); return err },
 		"an identity rotation":               func() error { _, _, err := g.RotateIdentity(ctx, ""); return err },
 		"an identity call naming another key": func() error {
 			_, _, err := g.RotateIdentity(ctx, "not-the-active-key")
@@ -285,7 +285,7 @@ func TestFeedNeverServesTheOldKeyWithoutItsList(t *testing.T) {
 		{"before the rotation", func() {}, true, true, false},
 		{"the rotation", func() {
 			rotatedAt = clock.now()
-			if out, err := g.RotateApprovalKey(ctx, old); err != nil || !out.Rotated {
+			if out, err := g.RotateApprovalKey(ctx, old, IdentityRekey{}); err != nil || !out.Rotated {
 				t.Fatalf("the rotation: %+v, %v", out, err)
 			}
 		}, false, true, false},
@@ -342,7 +342,7 @@ func TestChangeDropsTheOldKeysList(t *testing.T) {
 	if _, err := g.RevokeToken(ctx, testID(1), 0, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := g.RotateApprovalKey(ctx, old); err != nil {
+	if _, err := g.RotateApprovalKey(ctx, old, IdentityRekey{}); err != nil {
 		t.Fatal(err)
 	}
 	// The last pass inside the grace, then a create just past it.

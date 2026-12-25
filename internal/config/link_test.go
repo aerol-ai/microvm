@@ -283,6 +283,19 @@ func TestValidateLinkConfig(t *testing.T) {
 		{name: "remote gateway with a missing file",
 			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorRemote: true, ClusterOrchestratorFile: filepath.Join(t.TempDir(), "nope.json"), ClusterLinkEntryListenAddr: DefaultLinkEntryListenAddr},
 			wantErr: "no such file"},
+		// Phase 4i PR B: only a signer gateway reads the Helm identity
+		// file's ConfigMap, under SB_IDENTITY_FILE's file name.
+		{name: "identity ConfigMap on a signer gateway",
+			cfg: Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorRemote: true, ClusterOrchestratorFile: good, ClusterLinkEntryListenAddr: DefaultLinkEntryListenAddr, ClusterGatewaySignerSecret: "cell-1-gateway-signer", IdentityFile: "/etc/aerolvm/identity/sso.yaml", ClusterGatewayIdentityConfigMap: "aerolvm-identity"}},
+		{name: "identity ConfigMap with no signer Secret",
+			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorRemote: true, ClusterOrchestratorFile: good, ClusterLinkEntryListenAddr: DefaultLinkEntryListenAddr, IdentityFile: "/etc/aerolvm/identity/sso.yaml", ClusterGatewayIdentityConfigMap: "aerolvm-identity"},
+			wantErr: "set SB_CLUSTER_GATEWAY_SIGNER_SECRET too"},
+		{name: "identity ConfigMap with no identity file",
+			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorRemote: true, ClusterOrchestratorFile: good, ClusterLinkEntryListenAddr: DefaultLinkEntryListenAddr, ClusterGatewaySignerSecret: "cell-1-gateway-signer", ClusterGatewayIdentityConfigMap: "aerolvm-identity"},
+			wantErr: "needs SB_IDENTITY_FILE"},
+		{name: "identity ConfigMap that is no ConfigMap name",
+			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorRemote: true, ClusterOrchestratorFile: good, ClusterLinkEntryListenAddr: DefaultLinkEntryListenAddr, ClusterGatewaySignerSecret: "cell-1-gateway-signer", IdentityFile: "/etc/aerolvm/identity/sso.yaml", ClusterGatewayIdentityConfigMap: "Aerol_Identity"},
+			wantErr: "must be a Kubernetes ConfigMap name"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -348,6 +361,7 @@ func TestGatewaySignerSecretName(t *testing.T) {
 	t.Setenv("SB_ENTERPRISE_MODE", "false")
 	t.Setenv("SB_PAT_TOKEN", "pat-token")
 	t.Setenv("SB_CLUSTER_GATEWAY_SIGNER_SECRET", " cell-1-gateway-signer ")
+	t.Setenv("SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP", " aerolvm-identity ")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "is for a remote cell's gateway") {
 		t.Fatalf("on a single node = %v", err)
 	}

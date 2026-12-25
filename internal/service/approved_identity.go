@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
@@ -76,6 +77,22 @@ type approvedIdentity struct {
 	waitLogged time.Time
 	// floorLogged throttles the line for a "none" a gateway cannot take.
 	floorLogged time.Time
+
+	// A gateway's side of the approvals (identity_approval.go). cell is
+	// the cell's current file at the last read that answered, nil before
+	// one did; signed is the last approval this gateway signed that
+	// carries a file (Helm, rekey), kept to send again. Atomic, so an
+	// approval call never waits on a pass's read of the cell.
+	cell   atomic.Pointer[cellSeen]
+	signed atomic.Pointer[cluster.SignInApproveWrite]
+	// logged throttles the approvals' log lines, by line.
+	logMu  sync.Mutex
+	logged map[string]time.Time
+}
+
+// cellSeen is one answer of the cell: its current file, nil for none.
+type cellSeen struct {
+	file *cluster.SignInFile
 }
 
 // TakesApprovedIdentityFiles reports whether this node uses only identity
@@ -179,6 +196,9 @@ func (s *Service) approvedIdentityPass(ctx context.Context, a *approvedIdentity)
 			fctx, cancel := context.WithTimeout(ctx, gatewayKeysFetchTimeout)
 			cur, err := cl.FetchSignInCurrent(fctx)
 			cancel()
+			if err == nil {
+				a.cell.Store(&cellSeen{file: cur})
+			}
 			switch {
 			case err != nil:
 				errs = append(errs, "cell: "+err.Error())
@@ -275,9 +295,11 @@ func (s *Service) approvedForFeed(above uint64) *cluster.SignInFile {
 }
 
 // passApprovedIdentity is the signing pass's part, after the mirror's
-// read.
+// read: the sources, then on a signer gateway its approvals
+// (identity_approval.go).
 func (s *Service) passApprovedIdentity(ctx context.Context) {
 	if a := s.gatewaySigning.approved.Load(); a != nil {
 		s.approvedIdentityPass(ctx, a)
+		s.gatewayIdentityPass(ctx, a)
 	}
 }

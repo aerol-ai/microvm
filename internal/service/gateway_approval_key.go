@@ -40,8 +40,9 @@ var (
 	// (400).
 	ErrApprovalKeyInvalid = errors.New("if_current must name the approval key to replace, as GET /v1/cluster/gateway-signer/approval-key gives it")
 	// ErrApprovalKeyIdentityApproved is a rotate while the signing state
-	// holds an approved identity file the key signed (409).
-	ErrApprovalKeyIdentityApproved = errors.New("the approval key signed the approved identity file, and this build cannot sign it again: the approval key is not rotated")
+	// holds an approved identity file, on a gateway with no cell id yet to
+	// approve it again for (409).
+	ErrApprovalKeyIdentityApproved = errors.New("the approval key signed the approved identity file, and this gateway has no cell id yet to approve it again under the new key: the approval key is not rotated; retry in a minute")
 	// ErrGatewayResetInvalid is an acknowledgement that names no reset
 	// (400).
 	ErrGatewayResetInvalid = errors.New("generation must name the reset to acknowledge, as GET /v1/cluster/gateway-signer/approval-key gives it in reset_pending")
@@ -127,7 +128,14 @@ func (s *Service) RotateGatewayApprovalKey(ctx context.Context, ifCurrent string
 	if err != nil || want == 0 {
 		return models.GatewayApprovalKey{}, ErrApprovalKeyInvalid
 	}
-	out, err := g.RotateApprovalKey(ctx, uint32(want))
+	// An approved identity file is approved again under the new key in the
+	// same write (rekey), for this node's cell: the old key goes at once,
+	// and an emergency rotation must never wait on the file.
+	var rekey gatewaysigner.IdentityRekey
+	if cells := s.ownCellIDs(); len(cells) > 0 {
+		rekey = gatewaysigner.IdentityRekey{Cell: cells[0], Approver: "node:" + s.auditActor()}
+	}
+	out, err := g.RotateApprovalKey(ctx, uint32(want), rekey)
 	switch {
 	case errors.Is(err, gatewaysigner.ErrIdentityApproved):
 		return models.GatewayApprovalKey{}, ErrApprovalKeyIdentityApproved
@@ -144,8 +152,40 @@ func (s *Service) RotateGatewayApprovalKey(ctx context.Context, ifCurrent string
 			s.logger.Warn("gateway approval key rotated: every API token the gateways made before stops working",
 				"approval_key_id", view.KeyID, "previous_key_id", view.PreviousKeyID, "generation", view.Generation)
 		}
+		if f := out.Identity; f != nil {
+			view.IdentityVersion = f.Version
+			s.rekeyedIdentity(ctx, g, rekey, out)
+		}
+		if out.IdentityDropped && s.logger != nil {
+			s.logger.Warn("identity: the signer Secret's approved identity file did not check under the approval key going out, so the rotation dropped it rather than sign it; a gateway that uses that version approves it again",
+				"version", out.IdentityWas)
+		}
 	}
 	return view, nil
+}
+
+// rekeyedIdentity records the identity file a rotation approved again,
+// and sends it to the cell. A cell that does not answer gets it from the
+// next signing pass; nodes keep the version they use meanwhile.
+func (s *Service) rekeyedIdentity(ctx context.Context, g *gatewaysigner.Signer, rekey gatewaysigner.IdentityRekey, out gatewaysigner.ApprovalRotation) {
+	f := *out.Identity
+	ap, ok := g.FloorApproval(rekey.Cell)
+	if !ok {
+		return
+	}
+	cctx := controlplane.ContextWithSystemCaller(ctx, auditSubsystemIdentityApproval)
+	s.auditIdentityApproval(cctx, secretAuditResultSuccess, "approved:rekey", ap, nil, nil,
+		fmt.Sprintf("rekeys=v%d old_key=%s new_key=%s", out.IdentityWas, keyIDText(out.Previous), keyIDText(out.KeyID)))
+	if s.logger != nil {
+		s.logger.Warn("identity: the approved identity file was approved again under the new approval key",
+			"version", out.IdentityWas, "new_version", f.Version)
+	}
+	a := s.gatewaySigning.approved.Load()
+	cl, ok := s.Cluster().(signInApprovalCluster)
+	if a == nil || !ok {
+		return
+	}
+	s.republishFloor(ctx, a, g, cl, f, rekey.Cell)
 }
 
 // keyIDText is a gateway key id as the published entries write it.

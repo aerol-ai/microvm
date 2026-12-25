@@ -129,6 +129,10 @@ type gatewaySigningState struct {
 	// approved is the approved identity file's side, nil until
 	// UseApprovedIdentityFiles (approved_identity.go).
 	approved atomic.Pointer[approvedIdentity]
+	// helm reads the customer's Helm identity file through the
+	// Kubernetes API, on a signer gateway (UseIdentityConfigMap); nil
+	// elsewhere.
+	helm func(context.Context) ([]byte, bool, error)
 }
 
 // remoteDataNode reports whether this node is a remote cell's gateway or

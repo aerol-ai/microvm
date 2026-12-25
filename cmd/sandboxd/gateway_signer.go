@@ -162,6 +162,11 @@ func rotateApprovalKey(ctx context.Context, api *localAPI, want string, out io.W
 	}
 	fmt.Fprintf(out, "approval key rotated: %s replaced %s (generation %d).\n", got.KeyID, got.PreviousKeyID, got.Generation)
 	fmt.Fprintln(out, "Every API token the gateways made before this stops working: make new ones.")
+	if got.IdentityVersion != 0 {
+		// The approved identity file was approved again under the new key
+		// in the same write: sign-in does not stop.
+		fmt.Fprintf(out, "The approved identity file was approved again under the new key as version %d (the same file): sign-in keeps working.\n", got.IdentityVersion)
+	}
 	return nil
 }
 

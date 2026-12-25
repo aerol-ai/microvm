@@ -1597,6 +1597,20 @@ and its runbook:
 log line. Check the cell link (`SandboxdCellLinkDown`) and that a gateway
 pod's signer is ready (`SandboxdGatewaySignerNotReady`).
 
+## SandboxdIdentityApprovalUnpublished
+
+**What it means.** A gateway pod of a remote cell holds an identity-file
+approval the cell has not taken for over 15 minutes. The gateways send it
+again every pass. Pods keep the file they use; a pod that restarts
+meanwhile waits for the approved one. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook:
+[Identity approval unpublished](secrets-and-audit.md#identity-approval-unpublished).
+
+**Check.** Check the cell link (`SandboxdCellLinkDown`), then read the
+gateway pod's "has not taken the gateways' approved identity file yet"
+log line for the version and the error.
+
 ## SandboxdGatewayTokenCreateLimit
 
 **What it means.** A gateway pod of a remote cell refused API token

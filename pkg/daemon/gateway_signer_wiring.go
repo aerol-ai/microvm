@@ -1,8 +1,10 @@
 package daemon
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/aerol-ai/microvm/internal/config"
@@ -43,5 +45,31 @@ func wireGatewaySigner(cfg config.Config, svc *service.Service) error {
 	if err := svc.UseGatewaySignerSecret(api, ns, cfg.ClusterGatewaySignerSecret); err != nil {
 		return fmt.Errorf("gateway signer: %w", err)
 	}
+	if cm := cfg.ClusterGatewayIdentityConfigMap; cm != "" {
+		// The Helm identity file, read through the API under the key the
+		// pod's mount names (SB_IDENTITY_FILE's file name): the chart
+		// grants get on this one ConfigMap.
+		cms, ok := api.(configMapReader)
+		if !ok {
+			return fmt.Errorf("gateway signer: SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP is set, but this client reads no ConfigMap")
+		}
+		svc.UseIdentityConfigMap(identityConfigMapRead(cms, ns, cm, filepath.Base(cfg.IdentityFile)))
+	}
 	return nil
 }
+
+// identityConfigMapRead reads key of the ConfigMap name in ns.
+func identityConfigMapRead(cms configMapReader, ns, name, key string) func(context.Context) ([]byte, bool, error) {
+	return func(ctx context.Context) ([]byte, bool, error) {
+		v, found, err := cms.ConfigMapValue(ctx, ns, name, key)
+		return []byte(v), found, err
+	}
+}
+
+// configMapReader is the Kubernetes client's ConfigMap read
+// (kubeapi.KubeClient).
+type configMapReader interface {
+	ConfigMapValue(ctx context.Context, namespace, name, key string) (string, bool, error)
+}
+
+var _ configMapReader = (*kubeapi.KubeClient)(nil)

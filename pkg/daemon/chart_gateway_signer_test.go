@@ -242,6 +242,61 @@ func TestChartGatewaySigner(t *testing.T) {
 	})
 }
 
+// With an identity file, the signer gateways read its ConfigMap through
+// the API (#2168 Q3): one more rule, get on that one ConfigMap by name,
+// and the setting that names it, on the gateways only. sandboxd boots with
+// what the chart sets. Without a file, neither.
+func TestChartGatewaySignerIdentityConfigMap(t *testing.T) {
+	helm := chartHelm(t)
+	for _, tc := range []struct {
+		name  string
+		flags []string
+		cm    string
+	}{
+		{"the chart's own file", []string{"--set", "identity.file.content=version: 1"}, "aerolvm-identity"},
+		{"an existing ConfigMap", []string{"--set", "identity.file.existingConfigMap=corp-identity", "--set", "identity.file.key=sso.yaml"}, "corp-identity"},
+		{"no file", nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := renderChart(helm, append(slices.Clone(remoteCellFlags), tc.flags...)...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			docs := chartDocs(t, out)
+			want := []any{map[string]any{
+				"apiGroups": []any{""}, "resources": []any{"secrets"},
+				"resourceNames": []any{signerSecret}, "verbs": []any{"get", "update"},
+			}}
+			if tc.cm != "" {
+				want = append(want, map[string]any{
+					"apiGroups": []any{""}, "resources": []any{"configmaps"},
+					"resourceNames": []any{tc.cm}, "verbs": []any{"get"},
+				})
+			}
+			if role := chartObject(docs, "Role", signerSecret); role == nil || !reflect.DeepEqual(role["rules"], want) {
+				t.Fatalf("signer Role rules = %v, want exactly %v", role["rules"], want)
+			}
+			if got := rulesGrantedTo(docs, gatewayAcct); len(got) != 1 || got["Role/"+signerSecret] == nil {
+				t.Fatalf("the gateway account is bound to %v, want the signer Role alone", got)
+			}
+			const cmEnv = "SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP"
+			if env := controlEnv(t, out, "gateway"); env[cmEnv] != tc.cm {
+				t.Fatalf("%s = %q, want %q", cmEnv, env[cmEnv], tc.cm)
+			}
+			if hasEnv(podTemplate(t, out, "worker"), cmEnv) {
+				t.Fatalf("a worker has %s", cmEnv)
+			}
+			cfg, err := controlEnvLoad(t, out, "gateway")
+			if err != nil {
+				t.Fatalf("sandboxd refuses the gateway's settings: %v", err)
+			}
+			if cfg.ClusterGatewayIdentityConfigMap != tc.cm {
+				t.Fatalf("sandboxd reads the ConfigMap %q, want %q", cfg.ClusterGatewayIdentityConfigMap, tc.cm)
+			}
+		})
+	}
+}
+
 // workerAntiAffinity: required makes it a rule, none drops it, and
 // anything else fails the install.
 func TestChartGatewaySignerAntiAffinity(t *testing.T) {

@@ -77,6 +77,16 @@ type Event struct {
 // enforces changes, at reload or at boot (D20).
 const KindIdentityConfig = "identity_config"
 
+// KindIdentityApproval is the record a remote cell's gateway writes when it
+// signs an identity-file version as approved (by the customer's admin, a
+// Helm change, or a rekey), and when the cell refuses one for good. Ref
+// names the version, its base, its source and the approver; Caller is the
+// admin; IdentityConfig holds the base's and the version's file hashes
+// (OldHash empty for base 0) and what changed when the gateway can read
+// both. The cell's action log takes no gateway's writes, so this record
+// is the approval's evidence.
+const KindIdentityApproval = "identity_approval"
+
 // IdentityConfig is an identity-file change as evidence. The file cannot say
 // who edited it; the hashes point at the exact file versions, and the
 // operator's own config history (git, Ansible) names the author. The lists

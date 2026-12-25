@@ -2323,6 +2323,12 @@ type Config struct {
 	// state in (internal/gatewaysigner), SB_CLUSTER_GATEWAY_SIGNER_SECRET.
 	// The chart makes it. Only a remote gateway takes the setting.
 	ClusterGatewaySignerSecret string
+	// ClusterGatewayIdentityConfigMap is the ConfigMap, in the gateway's
+	// own namespace, that holds the customer's Helm identity file,
+	// SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP. A signer gateway reads it
+	// through the Kubernetes API, under the key SB_IDENTITY_FILE names, and
+	// signs each change as the next approved version (Phase 4i, #2168).
+	ClusterGatewayIdentityConfigMap string
 	// ClusterLinkLanes, SB_CLUSTER_LINK_LANES on an orchestrator node, is
 	// how many link sessions one gateway may hold to it (1 to
 	// MaxLinkLanes); 0 means the cluster package's default, 4.

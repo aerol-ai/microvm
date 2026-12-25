@@ -500,6 +500,11 @@ func (rc *remoteCell) setSecretFloor(gw *approvedNode, f *cluster.SignInFile) {
 	if _, err := store.Save(ctx, l, next); err != nil {
 		rc.t.Fatal(err)
 	}
+	// Another gateway approved it; its write has not reached the cell,
+	// and this gateway's own sends get no answer either.
+	rc.st.mu.Lock()
+	rc.st.signInPublishErr = errLinkDown
+	rc.st.mu.Unlock()
 	gw.svc.gatewaySigningPass(ctx)
 	if got, ok := gw.svc.gatewaySigner().IdentityFloor(); !ok || got.Version != f.Version {
 		rc.t.Fatalf("the gateway read floor %+v, %v; want version %d", got, ok, f.Version)

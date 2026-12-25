@@ -31,11 +31,11 @@ import (
 // rotation also ends a rolled-back Secret's reset (State.ResetPending):
 // the tokens that reset left uncounted end with the old key.
 
-// ErrIdentityApproved: an approval-key rotation while the state holds an
-// approved identity file. The old key signed that approval, and this build
-// cannot sign it again, so a rotation would stop every node taking the
-// file.
-var ErrIdentityApproved = errors.New("gateway signer: the state holds an approved identity file the approval key signed; this build cannot sign it again, so it does not rotate the approval key")
+// ErrIdentityApproved: an approval-key rotation, while the state holds an
+// approved identity file, that names no cell to rekey it for
+// (IdentityRekey). The old key signed that approval, so a rotation that
+// did not approve it again would stop every node taking the file.
+var ErrIdentityApproved = errors.New("gateway signer: the state holds an approved identity file the approval key signed, and the rotation names no cell to approve it again for, so it does not rotate the approval key")
 
 // ApprovalRotation is a rotation's answer.
 type ApprovalRotation struct {
@@ -47,6 +47,16 @@ type ApprovalRotation struct {
 	Rotated bool
 	// Generation is the state's generation after the call.
 	Generation uint64
+	// Identity is the identity-file floor the rotation approved again
+	// under the new key (identity.SignInFromRekey), in the same write;
+	// nil when the state held none or nothing rotated.
+	Identity *IdentityFloor
+	// IdentityWas is the version Identity approves again, or the version
+	// of the floor the rotation dropped.
+	IdentityWas uint64
+	// IdentityDropped: the floor's approval did not check under the key
+	// going out, so the rotation dropped it rather than sign it.
+	IdentityDropped bool
 }
 
 // ApprovalKey is the current approval key's id and the generation of the
@@ -86,7 +96,14 @@ func (g *Signer) IdentityFloor() (f IdentityFloor, ok bool) {
 // second gateway asked the same, rotates once: the call that finds
 // another key current writes nothing and answers with that key. A Secret
 // the next pass must change first is refused as for a revoke (change).
-func (g *Signer) RotateApprovalKey(ctx context.Context, ifCurrent uint32) (ApprovalRotation, error) {
+//
+// A state with an approved identity file gets it approved again under the
+// new key, as the version after it, in the same write (rekey names the
+// cell; #2168): the old key goes at once, and an emergency rotation must
+// never wait on the file. The gateway then sends the new version to the
+// cell. Nodes keep the version they use until they take it, so sign-in
+// does not stop; a node that restarts in between waits for it.
+func (g *Signer) RotateApprovalKey(ctx context.Context, ifCurrent uint32, rekey IdentityRekey) (ApprovalRotation, error) {
 	if ifCurrent == 0 {
 		return ApprovalRotation{}, fmt.Errorf("%w: name the approval key to replace", ErrInvalid)
 	}
@@ -106,12 +123,19 @@ func (g *Signer) RotateApprovalKey(ctx context.Context, ifCurrent uint32) (Appro
 		if cur.ID != ifCurrent {
 			return st, false, nil
 		}
-		next, err := st.withNewApproval(st.Generation+1, now, g.random())
+		next, err := st.withNewApproval(st.Generation+1, now, g.random(), rekey)
 		if err != nil {
 			return st, false, err
 		}
 		a, _ := next.CurrentApproval()
 		out = ApprovalRotation{KeyID: a.ID, Previous: cur.ID, Rotated: true, Generation: st.Generation + 1}
+		switch {
+		case next.Identity != nil:
+			f := cloneFloor(*next.Identity)
+			out.Identity, out.IdentityWas = &f, st.Identity.Version
+		case st.Identity != nil:
+			out.IdentityDropped, out.IdentityWas = true, st.Identity.Version
+		}
 		return next, true, nil
 	})
 	if err != nil {
@@ -121,9 +145,11 @@ func (g *Signer) RotateApprovalKey(ctx context.Context, ifCurrent uint32) (Appro
 }
 
 // withNewApproval is s with one new approval key, made by the write of
-// gen, in place of every approval key it held, and no made tokens.
-func (s State) withNewApproval(gen uint64, now time.Time, r io.Reader) (State, error) {
-	if s.Identity != nil {
+// gen, in place of every approval key it held, and no made tokens. Its
+// identity floor, if any, is approved again under the new key for rekey's
+// cell (rekeyed).
+func (s State) withNewApproval(gen uint64, now time.Time, r io.Reader, rekey IdentityRekey) (State, error) {
+	if s.Identity != nil && rekey.Cell == "" {
 		return State{}, ErrIdentityApproved
 	}
 	a, err := newKey(gen, now, r)
@@ -137,6 +163,19 @@ func (s State) withNewApproval(gen uint64, now time.Time, r io.Reader) (State, e
 	}
 	next := s.clone()
 	next.ApprovalKeys = []ApprovalKey{a}
+	if s.Identity != nil {
+		// Only a floor whose approval checks under the key going out is
+		// approved again: the new key never signs what no key approved.
+		// One that does not check is dropped, so the rotation still runs
+		// (an emergency rotation never waits); a gateway that checked the
+		// version in force then approves it again as after a wipe.
+		next.Identity = nil
+		if held, ok := floorApproval(s, *s.Identity, rekey.Cell); ok && held.Version == s.Identity.Version {
+			if next.Identity, err = rekeyed(s, a, now, rekey); err != nil {
+				return State{}, err
+			}
+		}
+	}
 	next.Made = nil
 	// The tokens a rolled-back Secret left uncounted end with the old key,
 	// so the count is right again.
