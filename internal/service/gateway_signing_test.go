@@ -39,6 +39,8 @@ type signerSecret struct {
 	data    map[string]any
 	version int
 	down    bool
+	// putDown fails writes only: a read still answers.
+	putDown bool
 }
 
 func (f *signerSecret) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -52,7 +54,7 @@ func (f *signerSecret) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return o
 	}
 	switch {
-	case f.down:
+	case f.down, f.putDown && r.Method != http.MethodGet:
 		http.Error(w, "down", http.StatusServiceUnavailable)
 	case r.Method == http.MethodGet:
 		_ = json.NewEncoder(w).Encode(obj())

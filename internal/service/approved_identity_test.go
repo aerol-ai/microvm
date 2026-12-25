@@ -559,6 +559,80 @@ func TestApprovedForFeedFollowsTheFloor(t *testing.T) {
 	}
 }
 
+// A gateway that used its floor's version and then lost its read of the
+// Secret answers workers nothing until it reads the Secret again. The
+// signer drops what it read when the Secret comes back empty or rolled
+// back, and its rewrite has not landed (gatewaysigner drop()); the floor
+// may have moved meanwhile, so the version it holds is no answer.
+// (#2209 review P3-A.)
+func TestApprovedForFeedWithTheFloorUnread(t *testing.T) {
+	ctx := context.Background()
+	rc := newRemoteCell(t)
+	gw := rc.approvedGateway("gw-1")
+	rc.st.setGateways(gw.svc)
+	key := approvalKeyOf(t, gw.svc)
+	v1, v2 := identityDoc("One"), identityDoc("Two")
+	rc.st.setSignIn(approvedFile(t, key, approvedTestCell, 0, nil, 1, v1))
+	gw.pass(ctx)
+	f2 := approvedFile(t, key, approvedTestCell, 1, v1, 2, v2)
+	rc.setSecretFloor(gw, f2)
+	rc.st.setSignIn(f2)
+	gw.pass(ctx)
+	if got := gw.svc.approvedForFeed(0); got == nil || got.Version != 2 {
+		t.Fatalf("at its floor the gateway answered %+v, want version 2", got)
+	}
+	// The Secret comes back empty, and the gateway's rewrite of it fails.
+	rc.secret.set(func(s *signerSecret) { s.data, s.putDown = nil, true })
+	gw.svc.gatewaySigningPass(ctx)
+	if _, read := gw.svc.gatewaySigner().IdentityFloor(); read {
+		t.Fatal("the gateway still reads a floor from an empty Secret it could not write")
+	}
+	if got := gw.svc.approvedForFeed(0); got != nil {
+		t.Fatalf("with its floor unread the gateway answered %+v", got)
+	}
+	wk := rc.approvedWorker()
+	wk.pass(ctx)
+	if !wk.w.Waiting() {
+		t.Fatalf("a restarted worker took %q from a gateway with no floor read", inForce(wk))
+	}
+}
+
+// The wait line repeats about once a minute while a node waits, not only
+// once, so a long 503 keeps its reason in the log. (#2209 review P3-B.)
+func TestApprovedIdentityWaitLogRepeats(t *testing.T) {
+	rc := newRemoteCell(t)
+	gw := rc.gateway("gw-1")
+	logs := &lockedLog{}
+	gw.logger = slog.New(slog.NewTextHandler(logs, nil))
+	start := time.Unix(1_900_000_000, 0)
+	now := start
+	m := gw.gatewayMirror()
+	m.mu.Lock()
+	m.now = func() time.Time { return now }
+	m.mu.Unlock()
+	a := &approvedIdentity{source: "cell, gateways", waitSince: start, lastErr: "cell: the link is down"}
+	for _, step := range []struct {
+		at   time.Duration
+		want int
+	}{
+		{0, 1},
+		{30 * time.Second, 1},
+		{approvedWaitLogEvery - time.Second, 1},
+		{approvedWaitLogEvery, 2},
+		{approvedWaitLogEvery + 30*time.Second, 2},
+		{2*approvedWaitLogEvery + time.Second, 3},
+	} {
+		now = start.Add(step.at)
+		gw.logApprovedWait(a)
+		if got := strings.Count(logs.String(), "waiting for the first answer"); got != step.want {
+			t.Fatalf("at %s: %d wait lines, want %d:\n%s", step.at, got, step.want, logs.String())
+		}
+	}
+	if !strings.Contains(logs.String(), "waited=2m1s") || !strings.Contains(logs.String(), `last_error="cell: the link is down"`) {
+		t.Fatalf("the last line does not say how long or why:\n%s", logs.String())
+	}
+}
+
 // In one pass a gateway can read the cell's version 4 and another
 // gateway's version 3 (that one has not taken 4 yet). Both are approved:
 // it takes 3, then 4, and counts no refusal, which would page as a
