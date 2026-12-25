@@ -899,6 +899,16 @@ func TestDrainEdges(t *testing.T) {
 	f.mu.Lock()
 	f.slowNodeGet = 0
 	f.mu.Unlock()
+	// The deadline passes while drain waits between polls: the poll is
+	// longer than the timeout, so the read is done before it passes. This
+	// pins the case TestDrainFailures reaches only when the deadline lands
+	// there.
+	h.app.pollEvery = time.Hour
+	if code := h.run("drain", "srv-a", "--timeout", "50ms", "--json"); code != exitError ||
+		h.errorEnvelope().Code != agenttools.CodeTimeout || !strings.Contains(h.errorEnvelope().Message, "node srv-a still has 1 sandbox(es) after 50ms") {
+		t.Fatalf("deadline between polls = %d %q", code, h.stderr.String())
+	}
+	h.app.pollEvery = time.Millisecond
 	// --migrate re-reads the node for its sandbox list; that read can fail.
 	f.calls["GET /v1/cluster/nodes/wkr-2"] = 0
 	f.failOnCall["GET /v1/cluster/nodes/wkr-2"] = 2
