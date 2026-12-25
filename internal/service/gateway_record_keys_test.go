@@ -544,6 +544,73 @@ func TestGatewayMirrorListRead(t *testing.T) {
 	}
 }
 
+// A worker whose gateway reads all fail holds no revoked list, and the
+// record gate fails closed (no_revoked_list). That happened for good when
+// the cell generation rule refused every gateway answer to a worker that
+// had confirmed the cell's id before its first read (#2197), and it still
+// happens while every gateway waits for the cell. The node is not stuck:
+// a lookup asks again at most once a gatewayKeysRetryWait, and the first
+// list the data ring signed is held with no restart. A lagging gateway's
+// older list never takes back a revocation the node holds: the union
+// keeps it, and the next read asks from the older version.
+func TestGatewayMirrorListAfterRefusedGatewayReads(t *testing.T) {
+	ring := newTestCipher(t)
+	now := time.Unix(1_900_000_000, 0)
+	feed := &revokedFeed{err: fmt.Errorf("%w: answer not taken", cluster.ErrNotLeader)}
+	m := &gatewayKeyMirror{ring: func() *secrets.Cipher { return ring }, now: func() time.Time { return now }, gateways: feed.fetch}
+	k := gatewayRecordKeys{m: m}
+	a, b := testTokenID(1), testTokenID(2)
+	exp := now.Add(time.Hour).Unix()
+	reads := func() int {
+		feed.mu.Lock()
+		defer feed.mu.Unlock()
+		return len(feed.afters)
+	}
+	mark := func(v, tag uint64) gatewaysigner.RevokedMark { return gatewaysigner.RevokedMark{Version: v, Tag: tag} }
+
+	k.RefreshApprovalKeys()
+	if r, read := k.Revoked(a); r || read || reads() != 1 {
+		t.Fatalf("every gateway read refused: revoked %v, read %v, %d reads", r, read, reads())
+	}
+	k.RefreshApprovalKeys()
+	if reads() != 1 {
+		t.Fatalf("asked again at once: %d reads, want no new one before the wait", reads())
+	}
+
+	// A gateway answers now. The next lookup within the wait reads nothing;
+	// the one after it reads, and the node holds the list.
+	list := map[string]int64{a: exp}
+	feed.mu.Lock()
+	feed.err = nil
+	feed.mu.Unlock()
+	feed.set(mark(5, 55), list, signRevoked(t, ring, fullAt(5, 55), list))
+	k.RefreshApprovalKeys()
+	if _, read := k.Revoked(a); read || reads() != 1 {
+		t.Fatalf("within the wait: read %v, %d reads", read, reads())
+	}
+	now = now.Add(gatewayKeysRetryWait)
+	k.RefreshApprovalKeys()
+	if r, read := k.Revoked(a); !r || !read || reads() != 2 {
+		t.Fatalf("after the wait: a revoked %v, read %v, %d reads", r, read, reads())
+	}
+	if r, _ := k.Revoked(b); r {
+		t.Fatal("b is not in the list")
+	}
+
+	// A lagging gateway: a full list the data ring signed at an older
+	// version, from before a was revoked.
+	older := map[string]int64{b: exp}
+	feed.set(mark(3, 33), older, signRevoked(t, ring, fullAt(3, 33), older))
+	m.refresh()
+	if !revokedIn(m, a) || !revokedIn(m, b) {
+		t.Fatalf("a lagging gateway's list: a %v b %v, want both revoked", revokedIn(m, a), revokedIn(m, b))
+	}
+	m.refresh()
+	if feed.lastAfter() != "3.33" {
+		t.Fatalf("revoked_mark %q after the older list, want 3.33", feed.lastAfter())
+	}
+}
+
 // revokedIn is m's answer for id, without whether a list was read.
 func revokedIn(m *gatewayKeyMirror, id string) bool {
 	r, _ := m.isRevoked(id)

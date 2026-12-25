@@ -81,7 +81,11 @@ func (a *Agent) doGatewayJSON(ctx context.Context, method, path string, in, out 
 		if a.internalClient == nil || client == nil || client == a.internalClient {
 			err = fmt.Errorf("%w: no pinned client for node:%s", ErrPeerCertNotGateway, m.NodeID)
 		} else {
-			err = a.doHTTPRequest(ctx, client, strings.TrimRight(m.InternalURL, "/")+path, method, body, out)
+			// Only here does a peer call skip the cell generation rule
+			// (gatewayAnswers): the pinned client took only a certificate
+			// that names this gateway and the ingress role, so no server or
+			// worker answers on this path.
+			err = a.doPeerHTTP(ctx, client, strings.TrimRight(m.InternalURL, "/")+path, method, body, out, gatewayAnswers)
 		}
 		if err == nil {
 			return nil

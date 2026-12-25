@@ -178,6 +178,28 @@ If the restore stands as it is, restart the gateways and then the workers
 after you re-apply any revocations made after the backup, as the restore
 steps for older builds say.
 
+## Answers refused (`SandboxdCellGenerationAnswersRefused`)
+
+`aerolvm_cluster_generation_refused_total{key="no_header"}` has risen for
+15 minutes. The node holds the cell's id, and it takes a server's answer
+only when the answer names that id. An answer with no id comes from a
+server outside the cell's Raft: an old server that was never removed, or
+a server restored without `sandboxd restore`. The node sends the call to
+the next server, so calls still work while one good server answers.
+
+Calls to gateways skip this rule on purpose. A gateway holds no Raft state
+and names no id. If this build or a later one sends gateway calls through
+the rule again, every gateway answer is refused: workers get no sandbox
+token signed (`503` "sandbox tokens are unavailable"), and a worker that
+had read no revoked list refuses every API token (`401`
+`unknown_or_revoked`).
+
+1. Find the peer in the node's log: the failed call names the server.
+2. If it is a server, check that it is a member of the cell:
+   `aerolvm cluster-info`. Remove a server that is not.
+3. If the failed calls are the node's calls to gateways (key reads, token
+   signing), this is a bug in the build: report it with the node's log.
+
 ## Reset stuck (`SandboxdCellGenerationResetStuck`)
 
 A worker or gateway reset a copy of cell state after a restore and has not

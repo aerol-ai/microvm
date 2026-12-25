@@ -1,0 +1,42 @@
+# promtool unit tests for SandboxdCellGenerationAnswersRefused
+# (sandboxd-alerts.yml): a node that refuses answers with no cell
+# generation id for 15 minutes fires; a short run of them (an obsolete
+# server answering a few calls) does not, nor do the rule's other refusals,
+# and the alert ends once the refusals stop. When the gateway calls went
+# through the rule (#2197), every worker refused every gateway answer, all
+# the time. cell_generation_alerts_test.go runs them with promtool.
+rule_files:
+  - ../sandboxd-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      # Refuses a gateway answer every minute for 30 minutes, then stops.
+      - series: 'aerolvm_cluster_generation_refused_total{instance="wkr1:21212",job="sandboxd",key="no_header"}'
+        values: '0+1x30 30x30'
+      # An obsolete server answers three calls, then is removed.
+      - series: 'aerolvm_cluster_generation_refused_total{instance="wkr2:21212",job="sandboxd",key="no_header"}'
+        values: '0x5 1 2 3 3x50'
+      # Another reason, all the time: other alerts cover it.
+      - series: 'aerolvm_cluster_generation_refused_total{instance="wkr3:21212",job="sandboxd",key="stale_server"}'
+        values: '0+1x60'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: SandboxdCellGenerationAnswersRefused
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdCellGenerationAnswersRefused
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: cell-generation
+              instance: "wkr1:21212"
+            exp_annotations:
+              summary: "a node keeps refusing answers that carry no cell generation id"
+              description: "wkr1:21212 has refused peer answers with no cell generation id for 15 minutes. It holds the cell's id, and takes a server's answer only under that id, so the peer is a server outside the cell's Raft, or a call that must skip the rule takes it: calls to gateways skip it by design, and when they do not, sandbox tokens are not signed and workers refuse API tokens."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#answers-refused-sandboxdcellgenerationanswersrefused"
+      - eval_time: 45m
+        alertname: SandboxdCellGenerationAnswersRefused
+        exp_alerts: []

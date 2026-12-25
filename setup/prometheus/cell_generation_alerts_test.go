@@ -12,7 +12,7 @@ import (
 )
 
 // TestCellGenerationAlertRules lints the cell generation group (BYOC Phase
-// 3 item 7): the eight alerts exist with their severities, every rule is
+// 3 item 7): the nine alerts exist with their severities, every rule is
 // complete, every metric it reads is registered in the Go tree, it uses
 // only the positional key label an expvar map exports and groups by
 // instance (the marker and the hold are per node), the page-at-once rules
@@ -61,6 +61,9 @@ func TestCellGenerationAlertRules(t *testing.T) {
 		// admin, at an hour and again at a week (plan 11.5).
 		"SandboxdRestoreHoldsWaiting":     {"warning", false},
 		"SandboxdRestoreHoldsWaitingWeek": {"critical", false},
+		// Answers with no id, refused for 15 minutes: an obsolete server,
+		// or a call that must skip the rule taking it (#2197).
+		"SandboxdCellGenerationAnswersRefused": {"critical", false},
 	}
 	seen := map[string]bool{}
 	for _, g := range rules.Groups {
@@ -136,5 +139,21 @@ func TestCellGenerationAlertRules(t *testing.T) {
 				t.Errorf("%s waits %s, want 15m", r.Alert, r.For)
 			}
 		}
+	}
+}
+
+// TestCellGenerationAnswersRefusedAlertFires runs promtool's unit tests for
+// SandboxdCellGenerationAnswersRefused
+// (testdata/sandboxd-cell-generation-answers.test.yaml): 15 minutes of
+// answers refused for no id fires on that node only, a short run of them
+// and the rule's other refusals do not, and the alert ends once they stop.
+// Like the other promtool tests it needs promtool, and go-tests CI
+// requires it.
+func TestCellGenerationAnswersRefusedAlertFires(t *testing.T) {
+	root := repoRoot(t)
+	promtool := chartTool(t, "PROMTOOL", "promtool")
+	tests := filepath.Join(root, "setup", "prometheus", "testdata", "sandboxd-cell-generation-answers.test.yaml")
+	if _, err := runTool(t, root, promtool, "test", "rules", tests); err != nil {
+		t.Fatal(err)
 	}
 }

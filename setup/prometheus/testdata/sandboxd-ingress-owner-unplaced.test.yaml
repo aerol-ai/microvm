@@ -1,0 +1,38 @@
+# promtool unit tests for SandboxdIngressOwnerUnplaced (sandboxd-alerts.yml,
+# #2198): a gateway that answers in flux for 10 minutes because its own
+# gossip cannot place a sandbox's owner fires; a worker restart, a minute
+# or two of it, does not, and the alert ends once the gateway places the
+# owner again. ingress_alerts_test.go runs them with promtool.
+rule_files:
+  - ../sandboxd-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      # A worker this gateway never sees: in flux on every hit for 30
+      # minutes, then the gossip port is opened.
+      - series: 'aerolvm_ingress_owner_unplaced_total{instance="gw1:21212",job="sandboxd"}'
+        values: '0+4x30 120x30'
+      # A worker restart: two minutes in flux.
+      - series: 'aerolvm_ingress_owner_unplaced_total{instance="gw2:21212",job="sandboxd"}'
+        values: '0x5 3 6 6x50'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SandboxdIngressOwnerUnplaced
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: SandboxdIngressOwnerUnplaced
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: ingress
+              instance: "gw1:21212"
+            exp_annotations:
+              summary: "a gateway keeps answering in flux for sandboxes whose owner it cannot place"
+              description: "gw1:21212 has answered preview requests with 503 \"sandbox is moving; retry\" for 10 minutes because this gateway's own gossip cannot place the sandbox's owner, a worker: it is not there, not a live worker, or has no address. A move or a worker restart clears it in seconds, so this long means the gateway and the worker do not see each other in gossip."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#owner-not-placed-sandboxdingressownerunplaced"
+      - eval_time: 45m
+        alertname: SandboxdIngressOwnerUnplaced
+        exp_alerts: []
