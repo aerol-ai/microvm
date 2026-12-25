@@ -299,7 +299,7 @@ func (j *Joiner) join(ctx context.Context, d *discovery, token, nodeID, role, as
 	}
 	j.printf("[join] joining as %s (%s)\n", nodeID, role)
 	var resp cluster.JoinResponse
-	err = postJoin(ctx, pinnedClient(d.pool), d.joinURL, cluster.JoinPath, cluster.JoinRequest{
+	err = postJoin(ctx, pinnedClient(d.pool, d.joinURL), d.joinURL, cluster.JoinPath, cluster.JoinRequest{
 		Token: token, NodeID: nodeID, Role: role, CSR: string(csr), Version: j.Version, Remote: remote,
 	}, &resp)
 	var refusal *JoinRefusal

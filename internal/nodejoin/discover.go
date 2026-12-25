@@ -85,11 +85,24 @@ func insecureClient() *http.Client {
 	)}
 }
 
-// pinnedClient checks the join port's cert against the discovered CA.
-func pinnedClient(pool *x509.CertPool) *http.Client {
-	return &http.Client{Timeout: joinTimeout, Transport: joinTransport(
-		&tls.Config{RootCAs: pool, ServerName: clusterServerName, MinVersion: tls.VersionTLS12},
-	)}
+// pinnedClient checks the join port's cert against the discovered CA. It
+// sends joinURL's host name as SNI, so a router that fronts many cells'
+// join ports can pick this one; the cert is still checked as a cluster
+// node's (cluster.EndpointSNI).
+func pinnedClient(pool *x509.CertPool, joinURL string) *http.Client {
+	return &http.Client{Timeout: joinTimeout, Transport: joinTransport(cluster.EndpointSNI(
+		&tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}, joinAddr(joinURL),
+	))}
+}
+
+// joinAddr is joinURL's host:port, or "" when it is not a URL (the
+// cluster name goes out as SNI then).
+func joinAddr(joinURL string) string {
+	u, err := url.Parse(joinURL)
+	if err != nil {
+		return ""
+	}
+	return u.Host
 }
 
 // discover reads and checks cluster-info for token. pin is --ca-cert-hash.

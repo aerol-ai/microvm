@@ -13,16 +13,18 @@ package cluster
 //	        ──► stream "call"                 a node reaches the orchestrator
 //
 // One endpoint may front every orchestrator node of a cell (a load
-// balancer). It cannot be a router that picks the cell by SNI yet: every
-// dial asks for the one cluster name (clusterServerName), so a router
-// that fronts many cells needs a name per cell first (Phase 5). A dial
-// through it lands on any node, so after the first answer names the
-// cell's nodes, each dial aims at a node this gateway holds no session
-// to: it names the node in ALPN, and a node refuses a dial aimed at
-// another at the ClientHello, before it would replace that gateway's
-// session. A missed dial is retried at once (linkAimSpread). The gateway
-// runs a dial loop per endpoint, plus a cover loop for each node beyond
-// the number of endpoints, so it holds one session to each node.
+// balancer), and a TLS passthrough router may front the endpoints of many
+// cells: a dial to a host name sends that name as SNI, and still checks
+// the node as clusterServerName (EndpointSNI). A dial to an IP sends the
+// cluster name, so a router can pick no cell for it. A dial through an
+// endpoint lands on any node of the cell, so after the first answer
+// names the cell's nodes, each dial aims at a node this gateway holds
+// no session to: it names the node in ALPN, and a node refuses a dial
+// aimed at another at the ClientHello, before it would replace that
+// gateway's session. A missed dial is retried at once (linkAimSpread).
+// The gateway runs a dial loop per endpoint, plus a cover loop for each
+// node beyond the number of endpoints, so it holds one session to each
+// node.
 //
 // Workers never dial Aerol and need no route to it (ER7). The orchestrator
 // checks the gateway's node:<id> and role SANs when the session opens. The
@@ -1599,7 +1601,10 @@ func (c *LinkClient) dial(ctx context.Context, endpoint string, target linkTarge
 		_ = raw.Close()
 		return nil, fmt.Errorf("cluster link: lane %d needs an aim, and %q cannot be aimed at", target.lane, target.id)
 	}
-	conn := c.cfg.TLS.clientConn(raw, tlsCfg)
+	// The endpoint's host name goes out as SNI, so a router that fronts
+	// many cells can pick this one; the node is still checked as a cluster
+	// node (EndpointSNI).
+	conn := c.cfg.TLS.clientConnTo(raw, tlsCfg, endpoint)
 	if err := conn.HandshakeContext(dialCtx); err != nil {
 		_ = conn.Close()
 		// A pin refusal is no aim miss: the node is who it says, and its

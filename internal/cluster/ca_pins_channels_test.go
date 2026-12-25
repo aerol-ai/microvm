@@ -402,3 +402,44 @@ func TestCAPinsSwapClosesLinkCallStreams(t *testing.T) {
 		t.Fatal("the gateway's link was cut, but its CA is still pinned")
 	}
 }
+
+// TestCAPinsSwapClosesALinkDialedByName: a link dialed by a host name
+// (EndpointSNI) is tracked with the chains the name check found, so a
+// pins change closes it as it closes a link dialed by IP, and a new dial
+// by name is refused for a CA the pins no longer list.
+func TestCAPinsSwapClosesALinkDialedByName(t *testing.T) {
+	old := caPinsEvery
+	caPinsEvery = 25 * time.Millisecond
+	t.Cleanup(func() { caPinsEvery = old })
+	const bound = 2 * time.Second
+
+	w := newPinWorld(t)
+	pins := w.pinsPath(t, cas(w.aerol, w.own), cas(w.data))
+	gw := w.node(t, w.data, "gw-1", JoinRoleIngress, pins)
+	stop := gw.startPinsWatch()
+	t.Cleanup(stop)
+	srv, addr := startLinkServer(t, w.load(t, w.aerol, "orch-a", JoinRoleServer), LinkServerConfig{Handlers: map[string]LinkStreamHandler{LinkStreamCall: echoHandler}})
+	const endpoint = "cell-a.link.example:443"
+	toSrv := func(ctx context.Context, network, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, network, addr)
+	}
+	cli := startLinkClient(t, gw, LinkClientConfig{Endpoints: []string{endpoint}, Dial: toSrv})
+	linkWait(t, "linked by name", func() bool { return srv.IsLinked("gw-1") && len(cli.Linked()) == 1 })
+
+	closed := caPinClosed.Value()
+	w.writePins(t, pins, cas(w.own), cas(w.data))
+	swapped := time.Now()
+	for srv.IsLinked("gw-1") || len(cli.Linked()) != 0 {
+		if time.Since(swapped) > bound {
+			t.Fatalf("the link dialed by name is open %v after the swap", time.Since(swapped))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if n := pinClosedSince(closed, 1, bound); n < 1 {
+		t.Fatal("the swap closed no tracked connection")
+	}
+	if _, err := cli.dial(context.Background(), endpoint, linkTarget{}); !errors.Is(err, ErrCAPinRefused) {
+		t.Fatalf("a new dial by name after the swap = %v", err)
+	}
+}

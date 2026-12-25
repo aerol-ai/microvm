@@ -97,10 +97,6 @@ const (
 	defaultMaxAutoVoters = "5"
 	// DefaultInstallerURL serves install.sh (docs: getting-started).
 	DefaultInstallerURL = "https://aerolvm.aerol.ai"
-	// clusterServerName is the name every node cert carries
-	// (DNS:aerolvm-cluster-node), the one the join port's cert is checked
-	// against.
-	clusterServerName = "aerolvm-cluster-node"
 )
 
 // dropInBody is the drop-in cluster-init.sh writes, byte for byte.
