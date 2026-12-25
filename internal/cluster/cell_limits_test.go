@@ -187,6 +187,33 @@ func TestCellSandboxCapAdmission(t *testing.T) {
 	}
 }
 
+// A create's promote with no reservation holds its slot from admission until
+// it applies, as a held reservation does, and a resend of it adds nothing. A
+// spec write on the same admission path (a resize under a team quota) is no
+// create, and passes at the cap.
+func TestCellSandboxCapCountsHeldPromotes(t *testing.T) {
+	l := newLedgerLeader(slotWorker("w1", 64, containerAndFC))
+	l.c.cfg.ClusterMaxSandboxes = 2
+	p := promoteCmd("sb-p", "w1")
+	if _, err := l.admit(p); err != nil {
+		t.Fatalf("a promote into an empty cell: %v", err)
+	}
+	if _, err := l.admit(ledgerReserve("sb-a", "w1", "inc-a", 1)); err != nil {
+		t.Fatalf("a create into the last slot: %v", err)
+	}
+	want := models.CellSandboxLimitError(2, 1, 2).Error()
+	if _, err := l.admit(ledgerReserve("sb-b", "w1", "inc-b", 1)); !errors.Is(err, ErrCellSandboxLimit) || err.Error() != want {
+		t.Fatalf("a create behind a held promote = %v, want %q", err, want)
+	}
+	if _, err := l.admit(p); err != nil {
+		t.Fatalf("a resend of the held promote at the cap = %v, want admitted", err)
+	}
+	resize := command{Op: opUpsertSpec, SandboxID: "sb-p", Spec: &models.CreateSandboxRequest{Image: "alpine", CPU: 2, MemoryMB: 64}}
+	if _, err := l.admit(resize); err != nil {
+		t.Fatalf("a spec write at the cap = %v, want admitted (it is no create)", err)
+	}
+}
+
 // A trial cell refuses a recreate-policy create on a pod-mode worker, on
 // every create path, before any other check; everything else passes.
 func TestTrialRecreateRefusal(t *testing.T) {
