@@ -39,7 +39,7 @@ const (
 	// opReportRestoreHolds. The leader refuses the op until every Raft
 	// server reports it, and a node does not send before. A placeholder
 	// like the opcode: the next after the freeze's gate.
-	restoreHoldReportFSMOpsVersion = 47
+	restoreHoldReportFSMOpsVersion = 48
 
 	// MaxRestoreHoldReportRows caps one node's list. The plan estimated
 	// 10,000, but a command must fit the apply listener's 1 MiB body, and

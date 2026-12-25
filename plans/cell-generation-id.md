@@ -1417,7 +1417,7 @@ the leader's in-flight limit (section 10, P3-7).
 
 *Implementation note (PR C3a).*
 
-- The list op is `opReportRestoreHolds`, opcode 74 and gate 47 on the
+- The list op is `opReportRestoreHolds`, opcode 74 and gate 48 on the
   branch, both placeholders set at the PR's merge turn
   (`restore_hold_reports.go`). The FSM keeps one list per node. A node
   may propose only its own (`peerMayPropose`). Apply skips a list of

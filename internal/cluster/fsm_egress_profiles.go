@@ -31,7 +31,7 @@ const (
 // it once per release that adds such a feature, and give the feature its
 // own constant naming the version that introduced it.
 const (
-	fsmOpsVersion              = 47
+	fsmOpsVersion              = 48
 	egressProfileFSMOpsVersion = 1 // opPutEgressProfile, opDeleteEgressProfile
 	// auditCallerFSMOpsVersion: audit records carry a hash-covered caller
 	// field (AuditCallerWritesAllowed).
@@ -131,7 +131,7 @@ const (
 // rollout_action_log.go); 47 is the restored-row freeze, the
 // CheckRestoredFrozen check on opReassign and opOrphanOwner, no new op
 // (restoredFrozenFSMOpsVersion in restored_frozen.go; a placeholder that
-// moves to the next free version when it merges); 47 is a node's held
+// moves to the next free version when it merges); 48 is a node's held
 // list after a restore, opReportRestoreHolds
 // (restoreHoldReportFSMOpsVersion in restore_hold_reports.go; a
 // placeholder too).
