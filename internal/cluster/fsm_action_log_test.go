@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/hashicorp/raft"
@@ -159,6 +161,18 @@ func TestActionLogHashIsV1(t *testing.T) {
 	if got := string(actionLogCanonical(ev)); got != wantJSON {
 		t.Fatalf("canonical = %s\nwant        %s", got, wantJSON)
 	}
+	// Text a reader's own JSON tool must write the same: <, > and & as they
+	// are, other characters as UTF-8, and only the escapes the V1 comment
+	// lists, U+2028 among them; a fraction of a second keeps no trailing zero.
+	text := ActionLogEvent{V: 1, Seq: 2, RaftIndex: 9, At: alT0.Add(1500 * time.Millisecond), Phase: ActionLogPhaseOutcome,
+		Action: ActionLogBrakeRelease, Actor: "José Núñez", ActorKind: "oidc", Target: "cluster",
+		Reason: "zone lost & <fixed> \"now\"\t理由 \u2028 done 🚀", Nodes: []string{"w-1"}, Status: "200"}
+	wantText := `{"v":1,"seq":2,"gap_to":0,"raft_index":9,"at":"2026-12-25T09:00:01.5Z","phase":"outcome",` +
+		`"action":"cluster.brake.release","actor":"José Núñez","actor_kind":"oidc","asserted_by":"","target":"cluster",` +
+		`"reason":"zone lost & <fixed> \"now\"\t理由 \u2028 done 🚀","nodes":["w-1"],"route":"","call_id":"","status":"200"}`
+	if got := string(actionLogCanonical(text)); got != wantText {
+		t.Fatalf("canonical = %s\nwant        %s", got, wantText)
+	}
 	for _, tc := range []struct {
 		prev string
 		ev   ActionLogEvent
@@ -166,6 +180,7 @@ func TestActionLogHashIsV1(t *testing.T) {
 	}{
 		{"abc", ev, "5a8b57fd60cda50d4f496552bed46c368c5bce4c522cabc5f53775a39ab8da45"},
 		{"", ActionLogEvent{V: 1, Seq: 1}, "67170e866df79e55f8bf515587e67eb2a44ddd79f2d75d6cb78fe1d540bde4d9"},
+		{"prev-hash", text, "fbbf4ff512e4da9790edc22a44824de09c48271e43f77823ac51d36b20ddf7e1"},
 	} {
 		if got := actionLogHash(tc.prev, tc.ev); got != tc.want {
 			t.Fatalf("hash after %q = %s, want %s", tc.prev, got, tc.want)
@@ -749,4 +764,158 @@ func TestActionLogSurvivesLeaderChanges(t *testing.T) {
 			t.Fatalf("%s: head %s, want %s", s.id, p.Head, head)
 		}
 	}
+}
+
+// TestActionLogChainVerifiesAfterJSON: a reader checks the chain from the
+// events it is served, after a JSON round trip, as the customer's export
+// will. A field over its bound is cut on a character boundary, and broken
+// bytes become U+FFFD, so every event still verifies, whatever the
+// characters and wherever the bound falls. (The #2098 review's probe,
+// widened to every kind of bound and to broken bytes.)
+func TestActionLogChainVerifiesAfterJSON(t *testing.T) {
+	fields := []struct {
+		name  string
+		bound int
+		set   func(*ActionLogEvent, string)
+		get   func(ActionLogEvent) string
+	}{
+		{"reason", maxActionLogReason, func(e *ActionLogEvent, s string) { e.Reason = s }, func(e ActionLogEvent) string { return e.Reason }},
+		{"actor", maxActionLogLine, func(e *ActionLogEvent, s string) { e.Actor = s }, func(e ActionLogEvent) string { return e.Actor }},
+		{"action", maxActionLogWord, func(e *ActionLogEvent, s string) { e.Action = s }, func(e ActionLogEvent) string { return e.Action }},
+		{"node", maxActionLogLine, func(e *ActionLogEvent, s string) { e.Nodes = []string{s} }, func(e ActionLogEvent) string { return e.Nodes[0] }},
+	}
+	// One to four bytes a character, and a broken byte next to <, & and >.
+	chars := []string{"a", "é", "理", "🚀", "\xff<&>"}
+	a := newALApplier(t)
+	n := 0
+	for _, f := range fields {
+		for _, ch := range chars {
+			// Four paddings, so the bound falls inside a character for
+			// every width.
+			for pad := range 4 {
+				ev := alEvent(ActionLogPhaseOutcome, "cluster.brake.release")
+				f.set(ev, strings.Repeat("x", pad)+strings.Repeat(ch, 2*f.bound/len(ch)+1))
+				if res := a.apply(command{Op: opActionLog, ActionLog: &actionLogOp{Kind: actionLogKindAppend, Event: ev}}); res != nil {
+					t.Fatalf("%s %q: append = %v", f.name, ch, res)
+				}
+				n++
+				p := a.page()
+				v := f.get(p.Events[len(p.Events)-1])
+				if len(v) > f.bound || len(v) < f.bound-3 || !utf8.ValidString(v) {
+					t.Fatalf("%s %q pad %d: kept %d bytes (valid %v), bound %d", f.name, ch, pad, len(v), utf8.ValidString(v), f.bound)
+				}
+			}
+		}
+	}
+	b, err := json.Marshal(a.page())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var served ActionLogPage
+	if err := json.Unmarshal(b, &served); err != nil {
+		t.Fatal(err)
+	}
+	if len(served.Events) != n+1 {
+		t.Fatalf("served %d events, want %d", len(served.Events), n+1)
+	}
+	prev := ""
+	for _, e := range served.Events {
+		if h := actionLogHash(prev, e); h != e.Hash {
+			t.Fatalf("event %d does not verify from what a reader is served: %+v", e.Seq, e)
+		}
+		prev = e.Hash
+	}
+}
+
+// TestActionLogBoundIsStable: the leader bounds an event before it
+// proposes and the apply bounds it again, so a second bound must change
+// nothing, the "+N more" count included.
+func TestActionLogBoundIsStable(t *testing.T) {
+	for _, nodes := range []int{0, maxActionLogNodes, maxActionLogNodes + 1, maxActionLogNodes + 2, 200} {
+		e := *alEvent(ActionLogPhaseIntent, strings.Repeat("理", 40))
+		e.Reason = "x" + strings.Repeat("🚀", 200) + "\xff"
+		for i := range nodes {
+			e.Nodes = append(e.Nodes, fmt.Sprintf("w-%d", i))
+		}
+		once := boundActionLogEvent(e)
+		if twice := boundActionLogEvent(once); !reflect.DeepEqual(once, twice) {
+			t.Fatalf("%d nodes: a second bound changed the event:\n%+v\n%+v", nodes, once, twice)
+		}
+		if len(once.Nodes) != min(nodes, maxActionLogNodes+1) {
+			t.Fatalf("%d nodes: kept %d", nodes, len(once.Nodes))
+		}
+		if more := fmt.Sprintf("+%d more", nodes-maxActionLogNodes); nodes > maxActionLogNodes+1 && once.Nodes[maxActionLogNodes] != more {
+			t.Fatalf("%d nodes: last %q, want %q", nodes, once.Nodes[maxActionLogNodes], more)
+		}
+	}
+	// Broken bytes become U+FFFD, inside the bound too.
+	broken := *alEvent(ActionLogPhaseIntent, "a\xffb")
+	broken.Nodes = []string{"w-\xc3"}
+	if got := boundActionLogEvent(broken); got.Action != "a\uFFFDb" || got.Nodes[0] != "w-\uFFFD" {
+		t.Fatalf("broken bytes kept: %q %q", got.Action, got.Nodes)
+	}
+}
+
+// TestActionLogLeaderBoundsTheEntry: the leader bounds an event before it
+// proposes, on every way in, so the Raft entry every server stores is no
+// bigger than what the apply keeps: an append, a stamped command, and the
+// brake's release, which reaches Raft through applyBrakeOp.
+func TestActionLogLeaderBoundsTheEntry(t *testing.T) {
+	b := newBrakeCell(t, 0, true, nil)
+	c, ctx := b.c, context.Background()
+	long := "x" + strings.Repeat("理", 340) // 1,021 bytes: the brake takes it, the log keeps 512
+	entry := func(op opCode) command {
+		t.Helper()
+		var l raft.Log
+		for i := c.raft.raft.LastIndex(); i > 0; i-- {
+			if err := c.raft.logStore.GetLog(i, &l); err != nil || l.Type != raft.LogCommand {
+				continue
+			}
+			if cmd, err := decodeCommand(l.Data); err == nil && cmd.Op == op {
+				return cmd
+			}
+		}
+		t.Fatalf("no entry with op %d", op)
+		return command{}
+	}
+	stored := func() ActionLogEvent {
+		p := c.ActionLogSince(0, 0)
+		verifyActionLogChain(t, p.Events, "")
+		return p.Events[len(p.Events)-1]
+	}
+	bounded := func(what string, e *ActionLogEvent) {
+		t.Helper()
+		if e == nil || len(e.Reason) > maxActionLogReason || len(e.Reason) < maxActionLogReason-3 || !utf8.ValidString(e.Reason) {
+			t.Fatalf("%s: the entry carries %+v", what, e)
+		}
+		if got := stored(); got.Reason != e.Reason {
+			t.Fatalf("%s: stored reason %d bytes, the entry's %d", what, len(got.Reason), len(e.Reason))
+		}
+	}
+
+	ev := alEvent(ActionLogPhaseIntent, "cluster.upgrade")
+	ev.Reason = long
+	if err := c.AppendActionLog(ctx, *ev); err != nil {
+		t.Fatal(err)
+	}
+	bounded("an append", entry(opActionLog).ActionLog.Event)
+
+	place := command{Op: opPlace, SandboxID: "sb-long", OwnerNodeID: c.nodeID, IncarnationID: "inc-long",
+		ActionLogStamp: &ActionLogEvent{Action: "sandbox.admin", Actor: "alice", ActorKind: "token", Reason: long}}
+	if err := c.applyCommand(ctx, place); err != nil {
+		t.Fatal(err)
+	}
+	bounded("a stamped command", entry(opPlace).ActionLogStamp)
+
+	// Two owners no gateway ever named: the brake holds.
+	b.place("sb-1", "w-1")
+	b.place("sb-2", "w-2")
+	b.ticks()
+	if !c.fsm.brakeRecord().Held {
+		t.Fatal("the brake does not hold")
+	}
+	if _, err := c.ReleaseBrake(ctx, brakeAdmin("alice"), long); err != nil {
+		t.Fatal(err)
+	}
+	bounded("the brake's release", entry(opReleaseBrake).ActionLogStamp)
 }

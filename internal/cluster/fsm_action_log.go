@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // The Aerol action log's outbox (plans/managed-sandbox-plane.md Phase 4g,
@@ -83,10 +85,11 @@ const (
 	actionLogPageMax = 1_000
 
 	// The field bounds. A reason is a sentence; a name, target, route or
-	// call ID a line; an action, phase, kind or status a word. A call that
-	// names more than maxActionLogNodes nodes keeps the first ones and
-	// says how many more ("+N more"): the export is a record of the call,
-	// and the cell's own audit has every name.
+	// call ID a line; an action, phase, kind or status a word, in bytes, cut
+	// on a character boundary. A call that names more than
+	// maxActionLogNodes+1 nodes keeps the first maxActionLogNodes and says
+	// how many more ("+N more"): the export is a record of the call, and the
+	// cell's own audit has every name.
 	maxActionLogReason = 512
 	maxActionLogLine   = 256
 	maxActionLogWord   = 64
@@ -272,6 +275,16 @@ type actionLogUnchanged interface {
 // actionLogCanonicalV1 is what an event's hash covers, in this order. It
 // holds no map and no time zone, so Go's encoding/json writes the same
 // bytes for the same event on every server and every build.
+//
+// The bytes, for a reader that checks the chain with its own tool: one
+// JSON object, these keys in this order, no spaces, no trailing newline;
+// "at" is RFC 3339 in UTC with the fraction's trailing zeros dropped;
+// "nodes" is [] when empty. Strings are UTF-8 as they are (the bounds
+// keep them valid), except: " and \ as \" and \\; newline, return, tab,
+// backspace and form feed as \n, \r, \t, \b and \f; any other byte below
+// 0x20 as \u00xx (lower-case hex); U+2028 and U+2029 as \u2028 and
+// \u2029. <, > and & are written as they are (SetEscapeHTML(false)), as
+// most JSON tools write them.
 type actionLogCanonicalV1 struct {
 	V          int      `json:"v"`
 	Seq        uint64   `json:"seq"`
@@ -296,12 +309,15 @@ func actionLogCanonical(e ActionLogEvent) []byte {
 	if nodes == nil {
 		nodes = []string{}
 	}
-	// Marshal cannot fail on this struct: no map, no channel, no func.
-	b, _ := json.Marshal(actionLogCanonicalV1{V: e.V, Seq: e.Seq, GapTo: e.GapTo, RaftIndex: e.RaftIndex,
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	// Encode cannot fail on this struct: no map, no channel, no func.
+	_ = enc.Encode(actionLogCanonicalV1{V: e.V, Seq: e.Seq, GapTo: e.GapTo, RaftIndex: e.RaftIndex,
 		At: e.At.UTC().Format(time.RFC3339Nano), Phase: e.Phase, Action: e.Action, Actor: e.Actor,
 		ActorKind: e.ActorKind, AssertedBy: e.AssertedBy, Target: e.Target, Reason: e.Reason, Nodes: nodes,
 		Route: e.Route, CallID: e.CallID, Status: e.Status})
-	return b
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n"))
 }
 
 // actionLogHash is the chain hash through e: SHA-256 of the hash through
@@ -316,26 +332,49 @@ func actionLogHash(prev string, e ActionLogEvent) string {
 // actionLogSize is what e counts against actionLogMaxBytes.
 func actionLogSize(e ActionLogEvent) int { return len(actionLogCanonical(e)) + len(e.Hash) }
 
-// boundActionLogEvent cuts each field to its bound. The apply calls it, so
-// every server cuts the same.
+// boundActionLogEvent cuts each field to its bound. The leader calls it
+// before it proposes (admitActionLog), so a Raft entry is never bigger than
+// what the apply keeps; the apply calls it again, so every server cuts the
+// same whoever proposed. A second call changes nothing.
 func boundActionLogEvent(e ActionLogEvent) ActionLogEvent {
-	e.Phase, e.Action, e.ActorKind, e.Status = clip(e.Phase, maxActionLogWord), clip(e.Action, maxActionLogWord),
-		clip(e.ActorKind, maxActionLogWord), clip(e.Status, maxActionLogWord)
-	e.Actor, e.AssertedBy, e.Target = clip(e.Actor, maxActionLogLine), clip(e.AssertedBy, maxActionLogLine), clip(e.Target, maxActionLogLine)
-	e.Route, e.CallID = clip(e.Route, maxActionLogLine), clip(e.CallID, maxActionLogLine)
-	e.Reason = clip(e.Reason, maxActionLogReason)
+	e.Phase, e.Action, e.ActorKind, e.Status = clipText(e.Phase, maxActionLogWord), clipText(e.Action, maxActionLogWord),
+		clipText(e.ActorKind, maxActionLogWord), clipText(e.Status, maxActionLogWord)
+	e.Actor, e.AssertedBy, e.Target = clipText(e.Actor, maxActionLogLine), clipText(e.AssertedBy, maxActionLogLine),
+		clipText(e.Target, maxActionLogLine)
+	e.Route, e.CallID = clipText(e.Route, maxActionLogLine), clipText(e.CallID, maxActionLogLine)
+	e.Reason = clipText(e.Reason, maxActionLogReason)
 	nodes, more := e.Nodes, 0
-	if len(nodes) > maxActionLogNodes {
+	// Over maxActionLogNodes+1, not maxActionLogNodes: a bound list (the
+	// first ones and "+N more") must pass a second call unchanged.
+	if len(nodes) > maxActionLogNodes+1 {
 		nodes, more = nodes[:maxActionLogNodes], len(nodes)-maxActionLogNodes
 	}
 	e.Nodes = nil
 	for _, n := range nodes {
-		e.Nodes = append(e.Nodes, clip(n, maxActionLogLine))
+		e.Nodes = append(e.Nodes, clipText(n, maxActionLogLine))
 	}
 	if more > 0 {
 		e.Nodes = append(e.Nodes, "+"+strconv.Itoa(more)+" more")
 	}
 	return e
+}
+
+// clipText bounds s to n bytes of valid UTF-8, cut on a character
+// boundary. A cut inside a character would leave broken bytes, which
+// encoding/json writes as an escape that a reader decodes to U+FFFD and
+// encodes back as other bytes, so an honest event would fail its hash in
+// the customer's export. Broken bytes become U+FFFD first, so the cut is
+// right on any input. (A Raft entry is JSON, which already does that to a
+// proposer's broken bytes; this does not lean on it.)
+func clipText(s string, n int) string {
+	s = strings.ToValidUTF8(s, "\uFFFD")
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // actionLogClearAllowed reports whether an actor of this kind may clear
@@ -604,12 +643,13 @@ func (c *Cluster) AppendActionLog(ctx context.Context, ev ActionLogEvent) error 
 }
 
 // admitActionLog is the leader's check of a proposal's action-log parts,
-// on both ways in (applyCommand on the leader, ApplyEncoded from a peer),
-// after the role check, which already refused opActionLog from a node
-// that is not a server (peerMayPropose). It drops the stamp from such a
-// node's proposals, and from every proposal while this leader writes no
-// events; refuses opActionLog then; refuses a stamp that names no action
-// or actor; and puts its own time on the events it admits.
+// on every way in (applyCommand on the leader, ApplyEncoded from a peer,
+// and applyBrakeOp, the brake's own), after the role check, which already
+// refused opActionLog from a node that is not a server (peerMayPropose).
+// It drops the stamp from such a node's proposals, and from every
+// proposal while this leader writes no events; refuses opActionLog then;
+// refuses a stamp that names no action or actor; and bounds the events it
+// admits (boundActionLogEvent) and puts its own time on them.
 func (c *Cluster) admitActionLog(payload []byte, cmd command, server bool) ([]byte, command, error) {
 	if cmd.ActionLogStamp == nil && cmd.Op != opActionLog {
 		return payload, cmd, nil
@@ -621,7 +661,7 @@ func (c *Cluster) admitActionLog(payload []byte, cmd command, server bool) ([]by
 			return nil, cmd, on
 		}
 		if op := cmd.ActionLog; op != nil && op.Event != nil {
-			ev, body := *op.Event, *op
+			ev, body := boundActionLogEvent(*op.Event), *op
 			ev.At, body.Event = now, &ev
 			cmd.ActionLog = &body
 		}
@@ -630,7 +670,7 @@ func (c *Cluster) admitActionLog(payload []byte, cmd command, server bool) ([]by
 		if strings.TrimSpace(stamp.Action) == "" || strings.TrimSpace(stamp.Actor) == "" {
 			return nil, cmd, fmt.Errorf("%w: a stamp needs an action and an actor", ErrActionLogEvent)
 		}
-		ev := *stamp
+		ev := boundActionLogEvent(*stamp)
 		ev.At = now
 		cmd.ActionLogStamp = &ev
 	} else {

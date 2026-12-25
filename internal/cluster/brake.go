@@ -864,6 +864,13 @@ func (c *Cluster) applyBrakeOp(ctx context.Context, cmd command) (any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cluster: encode command: %w", err)
 	}
+	// The leader's admission, as on the other ways in: it bounds a release's
+	// stamp, drops it if the gate closed since actionLogStamp, and sets its
+	// time. The brake's stamp always names its action and actor, so this
+	// never refuses a brake op.
+	if payload, _, err = c.admitActionLog(payload, cmd, true); err != nil {
+		return nil, err
+	}
 	return c.applyEncodedLocalResult(ctx, payload)
 }
 
