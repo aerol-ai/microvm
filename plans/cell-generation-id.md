@@ -418,10 +418,11 @@ copy.
     an internal URL (`gossip.go:246-256`), and an Agent does not know the
     active version. The node-side rule covers flat and remote mode with
     no new member data. Implementation: this holds for a refusal too
-    (review P3-2 on #2079). A 304, 404, 409 or 410 with no header, to a
-    node that holds an id, is not taken: a frozen copy's "unchanged" or
-    "gone" says nothing about this cell. A 503 with no header (rule 0,
-    rule 2) already moves to the next member.
+    (review P3-2 on #2079). Any non-2xx with no header but a 503 (a 304,
+    404, 409 or 410 among them), to a node that holds an id, is not
+    taken: a frozen copy's "unchanged" or "gone" says nothing about this
+    cell. A 503 with no header (rule 0, rule 2) already moves to the next
+    member.
 - **During a reset walk (P3-3):** a page must carry the new id. A page with
   no header or another id is retried on the next server, never merged.
   (With P2-1, a server whose id differs answers 503 anyway.)
@@ -767,7 +768,7 @@ add the rest:
   cut is stored with the id; the minimum of two root cuts is never above
   the tree cut (a table over the tree cases).
 - **No header (P3-10):** a node that holds an id moves past an
-  answer with no header, a 304, 404, 409 or 410 included (review P3-2);
+  answer with no header, a refusal included (review P3-2);
   a node with no id takes it.
 - **Review follow-ups on #2079 (PR B1):** a later match does not overwrite
   the reset a waiting call reads (P3-3); a not-ready server's peer-check
