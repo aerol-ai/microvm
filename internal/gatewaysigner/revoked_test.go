@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/aerol-ai/microvm/pkg/signing"
 )
@@ -410,5 +411,30 @@ func TestValidateRevokedLog(t *testing.T) {
 	ok.RevokedLog = []RevokedChange{m(5, 1), m(6, 2, testID(1)), m(7, 3, testID(2), testID(3))}
 	if err := ok.Validate(); err != nil {
 		t.Fatalf("a good log: %v", err)
+	}
+}
+
+// A token leaves both lists PruneGrace after its expiry, not before. A
+// list with nothing to drop is the same map, not a copy.
+func TestPruned(t *testing.T) {
+	now := time.Unix(1_900_000_000, 0)
+	cut := now.Add(-PruneGrace).Unix()
+	st := goodState()
+	st.Revoked = map[string]int64{testID(0): cut, testID(1): cut + 1}
+	st.Made = map[string]int64{testID(2): cut, testID(3): cut + 1}
+	got := st.pruned(now)
+	if !reflect.DeepEqual(got.Revoked, map[string]int64{testID(1): cut + 1}) || !reflect.DeepEqual(got.Made, map[string]int64{testID(3): cut + 1}) {
+		t.Fatalf("pruned = %v, %v", got.Revoked, got.Made)
+	}
+	if len(st.Revoked) != 2 || len(st.Made) != 2 {
+		t.Fatalf("the state it came from changed: %v, %v", st.Revoked, st.Made)
+	}
+	kept := got.pruned(now)
+	if reflect.ValueOf(kept.Revoked).UnsafePointer() != reflect.ValueOf(got.Revoked).UnsafePointer() ||
+		reflect.ValueOf(kept.Made).UnsafePointer() != reflect.ValueOf(got.Made).UnsafePointer() {
+		t.Fatal("a list with nothing to drop was copied")
+	}
+	if empty := goodState().pruned(now); empty.Revoked != nil || empty.Made != nil {
+		t.Fatalf("no lists = %v, %v", empty.Revoked, empty.Made)
 	}
 }

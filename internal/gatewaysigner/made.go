@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"time"
 
 	"github.com/aerol-ai/microvm/pkg/identitywire"
@@ -31,12 +30,6 @@ import (
 // Both lists drop a token PruneGrace after it expires, at the next write
 // that changes either one, so they drain by themselves: a made token lives
 // at most a year (internal/identity MaxSignedTokenLifetime).
-
-// PruneGrace is how long after its expiry a token stays in the made and
-// revoked lists. A data node drops a revoked token at its expiry by its
-// own clock, so a node whose clock is behind the gateway's still refuses
-// the token until it has expired there too.
-const PruneGrace = 10 * time.Minute
 
 var (
 	// ErrCreateLimit: a create while the lists could not take a revoke of
@@ -99,28 +92,6 @@ func (s State) addMade(id string, expires int64, now time.Time) (State, bool, er
 	return next, true, nil
 }
 
-// pruned is s without the tokens that expired PruneGrace or more before
-// now. A list with none to drop is shared, not copied.
-func (s State) pruned(now time.Time) State {
-	cut := now.Add(-PruneGrace).Unix()
-	s.Revoked = withoutExpired(s.Revoked, cut)
-	s.Made = withoutExpired(s.Made, cut)
-	return s
-}
-
-// withoutExpired is m without the tokens that expired at cut or before:
-// m itself when there are none, else a copy.
-func withoutExpired(m map[string]int64, cut int64) map[string]int64 {
-	for _, exp := range m {
-		if exp <= cut {
-			out := maps.Clone(m)
-			maps.DeleteFunc(out, func(_ string, exp int64) bool { return exp <= cut })
-			return out
-		}
-	}
-	return m
-}
-
 // change is one write of the lists (Revoke, AddMade, ForgetMade). It reads
 // the Secret, drops the tokens PruneGrace past their expiry, applies f,
 // and writes what f returns as the next generation, then signs with it:
@@ -144,8 +115,9 @@ func (g *Signer) change(ctx context.Context, f func(st State, now time.Time) (St
 // A Secret the next pass must change first is refused with ErrNotSigning,
 // to be tried after it: an empty one (the pass writes the first state and
 // its reset); one below the generation the cell published (rolled back:
-// the pass writes a rotation above it, and a write here would have this
-// gateway sign with keys no worker takes until then); and one sealed
+// the pass must write a rotation above it, and a write here raises the
+// generation: once that reaches the cell's, the pass no longer sees the
+// rollback and skips the rotation); and one sealed
 // under another ring key than this gateway's current one. Writing that one
 // would seal it under this key with no rotation, and the pass, finding it
 // sealed under the current key, would then skip the token keys' rotation

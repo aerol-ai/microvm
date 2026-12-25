@@ -229,6 +229,37 @@ func (s State) addRevoked(add map[string]int64, tag uint64) (next State, changed
 	return next, true, nil
 }
 
+// PruneGrace is how long after its expiry a token stays in the revoked
+// and made lists. A data node drops a revoked token at its expiry by its
+// own clock, so a node whose clock is behind the gateway's still refuses
+// the token until it has expired there too. Ten minutes is far more skew
+// than a node keeps; an entry costs about 30 bytes for that time.
+const PruneGrace = 10 * time.Minute
+
+// pruned is s without the revoked and made tokens that expired PruneGrace
+// or more before now. It moves no version and logs nothing: every reader
+// drops those tokens by its own clock. A list is shared, not copied, when
+// none of its tokens expired.
+func (s State) pruned(now time.Time) State {
+	cut := now.Add(-PruneGrace).Unix()
+	s.Revoked = withoutExpired(s.Revoked, cut)
+	s.Made = withoutExpired(s.Made, cut)
+	return s
+}
+
+// withoutExpired is m without the tokens that expired at cut or before:
+// m itself when there are none, else a copy.
+func withoutExpired(m map[string]int64, cut int64) map[string]int64 {
+	for _, exp := range m {
+		if exp <= cut {
+			out := maps.Clone(m)
+			maps.DeleteFunc(out, func(_ string, exp int64) bool { return exp <= cut })
+			return out
+		}
+	}
+	return m
+}
+
 // loggedIDs is the ids the changes name.
 func loggedIDs(log []RevokedChange) int {
 	n := 0
@@ -319,8 +350,10 @@ func (g *Signer) RevokedSince(after *RevokedMark) (RevokedList, error) {
 // wrote. The Secret comes first: a token is never deleted before every
 // node can learn it was revoked. Tokens already listed with the same or a
 // later expiry write nothing (changed false), so a revoke sent twice is
-// one write. A Secret the next pass must change first is refused with
-// ErrNotSigning (changeLocked).
+// one write. Like every list write (change), it first drops the tokens
+// PruneGrace past their expiry, so the list never fills with dead entries
+// and a revoke of a live token fits. A Secret the next pass must change
+// first is refused with ErrNotSigning (changeLocked).
 func (g *Signer) Revoke(ctx context.Context, add map[string]int64) (changed bool, err error) {
 	return g.change(ctx, func(st State, _ time.Time) (State, bool, error) {
 		// A tag tells this version from the same number on another line

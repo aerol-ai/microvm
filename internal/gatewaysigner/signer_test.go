@@ -1272,3 +1272,73 @@ func TestRotateApprovalKeys(t *testing.T) {
 		t.Fatal("a first state that could not make its approval key")
 	}
 }
+
+// #2088 r1 P2-2: a revoke first drops the tokens PruneGrace past their
+// expiry, so a list full of dead entries still takes a live one. A token
+// within the grace stays. Two passes a day apart drop nothing: only a
+// revoke writes the list.
+func TestSignerRevokeDrainsTheList(t *testing.T) {
+	ring, f, clock := dataRing(t), emptySecret(), newClock()
+	g := signerOn(t, f, ring, clock)
+	st := goodState()
+	st.ApprovalKeys = []ApprovalKey{{ID: TokenKeyIDBit | 3, Seed: key(10), Created: 1_800_000_000}}
+	st.Revoked = map[string]int64{}
+	for i := range MaxRevoked {
+		st.Revoked[testID(i)] = clock.now().Unix() - 3600
+	}
+	sealed, _, err := Seal(ring, "aerolvm/t-gateway-signer", st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.set(func(f *fakeAPI) { f.data = map[string]any{SecretDataKey: base64.StdEncoding.EncodeToString(sealed)} })
+	mustSync(t, g, 4, true)
+	clock.add(24 * time.Hour)
+	mustSync(t, g, 4, true)
+	// The list is at its bound, every token in it long expired: a token
+	// that expires now still goes in, and stays through the grace.
+	inGrace := testID(MaxRevoked)
+	if changed, err := g.Revoke(context.Background(), map[string]int64{inGrace: clock.now().Unix()}); err != nil || !changed {
+		t.Fatalf("a revoke at the bound of dead entries: %v, %v", changed, err)
+	}
+	clock.add(PruneGrace - time.Second)
+	live := testID(MaxRevoked + 1)
+	w := f.writes()
+	if changed, err := g.Revoke(context.Background(), map[string]int64{live: clock.now().Unix() + 3600}); err != nil || !changed || f.writes() != w+1 {
+		t.Fatalf("a live token: %v, %v, %d writes", changed, err, f.writes()-w)
+	}
+	l, err := gateway(t, f, ring).Load(context.Background())
+	if err != nil || len(l.State.Revoked) != 2 || l.State.Revoked[inGrace] == 0 || l.State.Revoked[live] == 0 {
+		t.Fatalf("the list after the revokes: %d tokens, %v", len(l.State.Revoked), err)
+	}
+}
+
+// #2088 r1 P2-1: a revoke on a Secret restored below the generation the
+// cell holds is refused, so the next pass still sees the rollback and
+// rotates above it (ResetRolledBack).
+func TestSignerRevokeWaitsForARollback(t *testing.T) {
+	ring, f, clock := dataRing(t), emptySecret(), newClock()
+	g := signerOn(t, f, ring, clock)
+	st := goodState()
+	st.Generation = 5
+	st.ApprovalKeys = []ApprovalKey{{ID: TokenKeyIDBit | 3, Seed: key(10), Created: 1_800_000_000}}
+	sealed, _, err := Seal(ring, "aerolvm/t-gateway-signer", st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.set(func(f *fakeAPI) { f.data = map[string]any{SecretDataKey: base64.StdEncoding.EncodeToString(sealed)} })
+	mustSync(t, g, 5, true)
+	old := st.clone()
+	old.Generation = 4
+	sealedOld, _, err := Seal(ring, "aerolvm/t-gateway-signer", old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.set(func(f *fakeAPI) { f.data = map[string]any{SecretDataKey: base64.StdEncoding.EncodeToString(sealedOld)} })
+	w := f.writes()
+	if _, err := g.Revoke(context.Background(), map[string]int64{testID(1): clock.now().Unix() + 3600}); !errors.Is(err, ErrNotSigning) || f.writes() != w {
+		t.Fatalf("a revoke on the rolled-back Secret: %v, %d writes", err, f.writes()-w)
+	}
+	if s := mustSync(t, g, 5, true); s.Reset != ResetRolledBack || s.Generation != 6 {
+		t.Fatalf("the pass after it: reset %q, generation %d", s.Reset, s.Generation)
+	}
+}
