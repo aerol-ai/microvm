@@ -53,7 +53,14 @@
 #   upgrade    a second build; A's spec.version raised alone: the cell rolls
 #              B's nodes too, B follows with its spec.version still on the
 #              old one and rolls nothing back
+#   logs       every B pod's and A server's log since this run began, and
+#              each B pod's token and routing counters, kept in
+#              <state-dir>/evidence/logs: run it before down
 #   down       both kind clusters and the forwarders
+#
+# tokens and previews also run once at each B gateway pod alone, and on a
+# wrong answer keep every pod's log in <state-dir>/evidence (see
+# "Per-pod evidence" below).
 #
 # The spike's steps (Phase 1 item 0), run on cells that are up:
 #   netem      puts BYOC_LAB_NETEM (tc netem arguments, for example
@@ -72,8 +79,10 @@
 # aerolvm-byoc-a and aerolvm-byoc-b, the byoc-edge-* containers and
 # <state-dir>, which holds each cluster's own kubeconfig (never
 # ~/.kube/config). About 4 CPUs and 8 GiB of Docker's memory. The images
-# come from ECR Public, not Docker Hub, but for Dex's: it comes from
-# Google's Docker Hub mirror, mirror.gcr.io, pinned by digest.
+# come from ECR Public, not Docker Hub, but for Dex's and kind's node
+# image: they come from Google's Docker Hub mirror, mirror.gcr.io, pinned
+# by digest. The build's debian base must be in Docker already
+# (local_base). Needs perl too, for redact.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -85,6 +94,8 @@ shift
 mkdir -p "$sd"
 sd="$(cd "$sd" && pwd)"
 report="$sd/lab.txt"
+# When this run began: the logs step keeps every pod's log from here on.
+run_start="$(date -u +%FT%TZ)"
 
 A=aerolvm-byoc-a
 B=aerolvm-byoc-b
@@ -103,9 +114,15 @@ port_b="${BYOC_LAB_PORT_B:-31522}"
 port_edge="${BYOC_LAB_PORT_EDGE:-31523}"
 port_vars="${BYOC_LAB_PORT_VARS:-31524}"
 port_dex="${BYOC_LAB_PORT_DEX:-31525}"
+# A port-forward to one pod, for the per-pod calls (at_pod).
+port_pod="${BYOC_LAB_PORT_POD:-31526}"
 # B's own identity provider (dex_up), in a namespace of its own on B. Its
 # issuer URL is https, as the identity file requires, but nothing fetches
 # it: no node ever reaches Dex (see identity_file).
+# kind's node image: kind v0.33.0's own default, from the mirror by its
+# digest, or this Docker's copy of the same digest when it has one (kind
+# then pulls nothing). Never Docker Hub.
+kind_node=kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
 dex_image=mirror.gcr.io/dexidp/dex:v2.46.0
 dex_digest=sha256:933fcd3f523338c847b88ef84a7145fb2fcb7b9917f08418612afeaaa2001777
 DEXNS=byoc-lab-dex
@@ -181,8 +198,10 @@ auth() {
     (umask 077; printf 'Authorization: Bearer %s\n' "$(ka -n "$NS" get secret aerolvm-admin -o jsonpath='{.data.token}' | base64 -d)" >"$f")
     return 0
   fi
-  dex_login || return 1
+  # The port-forward first: a return after dex_login would leave its ID
+  # token (an hour's admin) in auth-dex.
   curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$port_b/ready" || forward b aerolvm-gateways 21212 "$port_b" || return 1
+  dex_login || return 1
   # A gateway answers 503 until it can use its signer Secret: try again
   # until a 201.
   for i in $(seq 1 30); do
@@ -236,8 +255,34 @@ api_code() {
   curl -s -o "$sd/last-body" -w '%{http_code}' --max-time 120 -H "@$sd/auth-$1" -X "$2" "http://127.0.0.1:$port/v1$3" || true
 }
 
+# local_base: the build's Docker Hub base images (each FROM in
+# packaging/images pinned by digest with no registry in its name: the
+# debian base) must already be in this Docker, so the build asks Docker Hub
+# for none of them. The release Dockerfiles keep Docker Hub, which
+# Dependabot follows. One that is missing is pulled from Google's Docker
+# Hub mirror by the same digest and tagged with the Dockerfile's name.
+# Docker's containerd store then finds it by digest; its older overlay2
+# store finds a digest only under the name it was pulled as, so there the
+# run stops before the build would pull from Docker Hub.
+local_base() {
+  local ref name path
+  while read -r ref; do
+    name="${ref%%@*}"
+    [[ "$name" == */* && "${name%%/*}" == *[.:]* ]] && continue # another registry
+    docker image inspect "$ref" >/dev/null 2>&1 && continue
+    path="${name%%:*}"
+    [[ "$path" == */* ]] || path="library/$path"
+    if docker pull -q "mirror.gcr.io/$path@${ref#*@}" >/dev/null; then
+      docker tag "mirror.gcr.io/$path@${ref#*@}" "$name"
+    fi
+    docker image inspect "$ref" >/dev/null 2>&1 ||
+      die "the build would pull $ref from Docker Hub, and this Docker cannot use the mirror's copy for it: pull that digest once by hand, then run the lab again"
+  done < <(sed -n 's/^FROM \([^ ]*@sha256:[0-9a-f]*\).*/\1/p' "$ROOT"/packaging/images/*.Dockerfile | sort -u)
+}
+
 build_images() {
   echo "lab.sh: building $1" >&2
+  local_base
   (cd "$ROOT" && AEROL_K8S_MODE=cluster AEROL_K8S_EDGE=1 AEROL_K8S_VERSION="$1" AEROL_K8S_BUILD_ONLY=1 \
     AEROL_K8S_GOCACHE="$sd/gocache" scripts/k8s-dev.sh)
 }
@@ -258,12 +303,14 @@ make_cluster() {
     kind get kubeconfig --name "$1" >"$sd/kubeconfig-$1"
     return 0
   fi
+  local image="mirror.gcr.io/$kind_node"
+  docker image inspect "$kind_node" >/dev/null 2>&1 && image="$kind_node"
   {
     printf 'kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\n'
     [[ -z "${3:-}" ]] || printf 'networking: { podSubnet: "%s", serviceSubnet: "%s" }\n' "$3" "$4"
     printf 'nodes:\n'
-    printf '  - role: control-plane\n    labels: { topology.kubernetes.io/zone: z-a }\n'
-    for ((i = 0; i < $2; i++)); do printf '  - role: worker\n    labels: { topology.kubernetes.io/zone: z-a }\n'; done
+    printf '  - role: control-plane\n    image: %s\n    labels: { topology.kubernetes.io/zone: z-a }\n' "$image"
+    for ((i = 0; i < $2; i++)); do printf '  - role: worker\n    image: %s\n    labels: { topology.kubernetes.io/zone: z-a }\n' "$image"; done
   } >"$sd/kind-$1.yaml"
   kind create cluster --name "$1" --kubeconfig "$sd/kubeconfig-$1" --config "$sd/kind-$1.yaml"
 }
@@ -664,6 +711,7 @@ up() {
   step 0 "up: cell A (controlOnly) and cell B (remote) are Ready"
   auth b || rc=1
   step "$rc" "up: B's admin signed in through Dex and made B's first API token at a B gateway"
+  ((rc)) || gate_snap after-mint
 }
 
 # probe <host> <port>...: from a pod in B (behind B's firewall, as every
@@ -749,9 +797,19 @@ run() {
 }
 
 check_create_exec() {
-  local id out rc=0
+  local id out rc=0 since
+  since="$(date -u +%FT%TZ)"
+  gate_snap before-create
   id="$(create)" || rc=1
   step "$rc" "create-exec: a create through a B gateway" "$id"
+  if ((rc)); then
+    # A refused create says only "unauthorized": the node that refused
+    # logged and counted why (aerolvm_token_record_refused_total on a
+    # data node).
+    counters create-exec
+    cell_pins create-exec
+    evidence create-exec "$since" "unknown_or_revoked|unauthorized|record|token"
+  fi
   # The sandbox's shell works the sum out: the answer is not the command.
   # shellcheck disable=SC2016
   out="$(run "$id" 'echo byoc-$((40+2))')"
@@ -769,13 +827,22 @@ kid_of() { sed -n 's/^Authorization: Bearer avmst_\([0-9]*\)\..*/\1/p' "$sd/$1";
 
 # mint_within <seconds> <sandbox> <name>: a sandbox token minted through a
 # B gateway into header file <name>, retried while new gateways come up.
+# On failure, mint_last holds the last answer ("<code> <body>"), for the
+# FAIL line. A 201's body is the token, so it is never kept.
 mint_within() {
-  local end=$((SECONDS + $1)) tok
+  local end=$((SECONDS + $1)) port out code tok
+  mint_last="no answer"
   while ((SECONDS < end)); do
-    tok="$(api b POST "/sandboxes/$2/tokens" '{"expires_in":"30m"}' | j "d['token']" 2>/dev/null || true)"
-    if [[ "$tok" == avmst_* ]]; then
-      token_file "$3" "$tok"
-      return 0
+    if port="$(reach b)"; then
+      out="$(curl -s -w '\n%{http_code}' --max-time 120 -H "@$sd/auth-b" -H 'Content-Type: application/json' -X POST \
+        "http://127.0.0.1:$port/v1/sandboxes/$2/tokens" -d '{"expires_in":"30m"}' || true)"
+      code="${out##*$'\n'}" out="${out%$'\n'*}"
+      tok="$(j "d['token']" <<<"$out" 2>/dev/null || true)"
+      if [[ "$tok" == avmst_* ]]; then
+        token_file "$3" "$tok"
+        return 0
+      fi
+      mint_last="${code:-000} $(tr '\n' ' ' <<<"$out" | redact | cut -c1-300)"
     fi
     sleep 3
   done
@@ -843,12 +910,16 @@ any_of() {
 # keys. (The identity JWKS moves to the gateways with cloud identity, in
 # 4b's next part; this step checks the token key instead.)
 check_tokens() {
-  local id rc out old t0 end left phases kid1 kid2
+  local id rc out old t0 end left phases kid1 kid2 since
+  since="$(date -u +%FT%TZ)"
   id="$(create)" || { step 1 "tokens: a sandbox for the tokens" "$id"; return; }
   rc=0
   mint_within 60 "$id" token-old || rc=1
   kid1="$(kid_of token-old 2>/dev/null || true)"
-  step "$rc" "tokens: a sandbox token minted through a B gateway" "key id ${kid1:-none}"
+  out="key id ${kid1:-none}"
+  ((rc == 0)) || out+="; last answer: $mint_last"
+  step "$rc" "tokens: a sandbox token minted through a B gateway" "$out"
+  mints_per_pod "$id" before "$since"
   rc=0
   out="$(run_as_within 60 token-old "$id" before)" || rc=1
   step "$rc" "tokens: the token alone runs a command in its sandbox" "$out"
@@ -877,10 +948,11 @@ check_tokens() {
   out="$(run_as_within 180 token-old "$id" after)" || rc=1
   step "$rc" "tokens: the token minted before still runs a command" "$((SECONDS - t0)) s after the delete: $out"
   rc=0
-  mint_within 120 "$id" token-new || rc=1
+  mint_within 120 "$id" token-new || { rc=1; out="last answer: $mint_last"; }
   kid2="$(kid_of token-new 2>/dev/null || true)"
-  out="$(run_as_within 60 token-new "$id" new)" || rc=1
+  ((rc)) || out="$(run_as_within 60 token-new "$id" new)" || rc=1
   step "$rc" "tokens: a token minted by the new gateways runs a command" "key id ${kid2:-none}: $out"
+  mints_per_pod "$id" after "$since"
   rc=0
   [[ -n "$kid1" && "$kid1" == "$kid2" ]] || rc=1
   step "$rc" "tokens: both tokens carry the same key id: the new gateways wrote no new keys" "${kid1:-none} and ${kid2:-none}"
@@ -1040,7 +1112,8 @@ workers_serving() {
 # port is exposed through a B gateway, and its preview URL is fetched from
 # B's edge with the name pinned to the port-forward.
 check_previews() {
-  local id url host out="" rc=0
+  local id url host out="" rc=0 since
+  since="$(date -u +%FT%TZ)"
   id="$(create)" || { step 1 "previews: a create for the preview" "$id"; return 0; }
   serve "$id" srv
   url="$(api b POST "/sandboxes/$id/ports/8080" '{}' | j "d['public_url']" 2>/dev/null || true)"
@@ -1053,6 +1126,7 @@ check_previews() {
   step 0 "previews: port 8080 exposed with a URL on $domain" "$url"
   out="$(preview_wait "$host" answers 120)" || rc=1
   step "$rc" "previews: the preview URL answers through B's edge" "$(cut -c1-200 <<<"$out")"
+  previews_per_pod "$host" "$id" "$since"
   api b DELETE "/sandboxes/$id" >/dev/null || true
 }
 
@@ -1178,13 +1252,13 @@ netem() {
   echo "lab.sh: between the cells: ${BYOC_LAB_NETEM:-no netem}" >&2
 }
 
-# vars <a|b> <pod>: the pod's expvar JSON, through a port-forward of its own.
-# A B pod takes the same API token as its gateways' API: its own mirror has
-# it.
+# vars <a|b> <pod> [<namespace>]: the pod's expvar JSON, through a
+# port-forward of its own. A B pod takes the same API token as its
+# gateways' API: its own mirror has it.
 vars() {
   local k="k$1" pid out i
   auth "$1" || return 0
-  "$k" -n "$NS" port-forward "pod/$2" "$port_vars:21212" >/dev/null 2>&1 &
+  "$k" -n "${3:-$NS}" port-forward "pod/$2" "$port_vars:21212" >/dev/null 2>&1 &
   pid=$!
   for i in $(seq 1 20); do
     curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$port_vars/ready" && break
@@ -1194,6 +1268,319 @@ vars() {
   kill "$pid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
   printf '%s' "$out"
+}
+
+# Per-pod evidence (#2197, #2198). A call through a Service reaches a pod
+# the lab cannot name, and a FAIL line alone gives the next reader nothing
+# to look for. So tokens and previews also run once at each B gateway pod
+# alone, through a port-forward to that pod, and on a wrong answer keep
+# what every pod logged and counted meanwhile, in <state-dir>/evidence.
+
+# redact_tokens and redact: what the lab writes from a pod (logs, counters,
+# an error body) with no token in it: an API, sandbox or fleet-ticket token,
+# a Bearer value, a JWT (Dex's ID token), or a PEM private key, whole, on
+# one line (escaped) or over many. A key block is dropped up to its END
+# line, or 200 lines when none comes, so a log line that only names the
+# header cannot blank the rest of the file. Both also blank the value of
+# a JSON string field, escaped or not, whose name ends in token, secret,
+# password or authorization, in any case and with any prefix
+# ("sandbox_token", "Authorization"): those hold secrets with no fixed
+# shape, such as a node's hex admin token or a join id.secret. redact also
+# blanks such a field as key=value (token=, SB_PAT_TOKEN=,
+# client_secret='...'), in log lines. redact_tokens keeps JSON valid, for
+# the counters.
+redact_tokens() {
+  perl -pe '
+    if ($pem) {
+      $pem = 0 if /-----END [A-Z0-9 ]*PRIVATE KEY-----/ || ++$pem_lines >= 200;
+      $_ = ""; next;
+    }
+    s/-----BEGIN ([A-Z0-9 ]*)PRIVATE KEY-----.*?-----END \1PRIVATE KEY-----/[private key redacted]/g;
+    if (s/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*/[private key redacted]/s) { $pem = 1; $pem_lines = 0; $_ .= "\n" }
+    s{(bearer\s+)[A-Za-z0-9._~+/=-]+}{$1\[redacted\]}gi;
+    s{(^|[^A-Za-z0-9])(avm[a-z]*_)[A-Za-z0-9._~+/=-]{6,}}{$1$2\[redacted\]}g;
+    s{eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*}{\[jwt redacted\]}g;
+    my $k = q{[A-Za-z0-9_.-]*(?:token|secret|password|authorization)};
+    s{("$k"\s*:\s*)"(?:[^"\\]|\\.)*"}{$1"\[redacted\]"}gi;
+    s{(\\"$k\\"\s*:\s*)\\"(?:[^"\\]|\\[^"])*\\"}{$1\\"\[redacted\]\\"}gi;
+  '
+}
+redact() {
+  redact_tokens | perl -pe '
+    my $k = q{[A-Za-z0-9_.-]*(?:token|secret|password|authorization)};
+    s{(^|[^A-Za-z0-9_.-])($k=)("[^"]*"|\x27[^\x27]*\x27|[^\s,&;]+)}{$1$2\[redacted\]}gi;
+  '
+}
+
+# at_pod <a|b> <namespace> <pod> <remote port>: a port-forward to that one
+# pod on port_pod, its pid in pod_pf, once kubectl says it listens.
+# pod_done stops it.
+at_pod() {
+  local k="k$1" i
+  "$k" -n "$2" port-forward "pod/$3" "$port_pod:$4" >"$sd/pf-pod.log" 2>&1 &
+  pod_pf=$!
+  echo "$pod_pf" >>"$sd/pf.pids"
+  for i in $(seq 1 40); do
+    grep -q '^Forwarding from' "$sd/pf-pod.log" && return 0
+    kill -0 "$pod_pf" 2>/dev/null || break
+    sleep 0.25
+  done
+  pod_done
+  return 1
+}
+pod_done() {
+  kill "$pod_pf" 2>/dev/null || true
+  wait "$pod_pf" 2>/dev/null || true
+}
+
+# pod_call <pod> <method> <path> [<json>]: a call to one B gateway pod's
+# API alone, as "<code> <body>", the body on one line and whole: the
+# caller redacts it before it cuts it, so a cut never splits a token where
+# the patterns no longer see it.
+pod_call() {
+  local out code
+  auth b || { echo "000 no client token"; return 0; }
+  at_pod b "$NS" "$1" 21212 || { echo "000 no port-forward to $1"; return 0; }
+  out="$(curl -s -w '\n%{http_code}' --max-time 60 -H "@$sd/auth-b" -H 'Content-Type: application/json' -X "$2" \
+    "http://127.0.0.1:$port_pod/v1$3" ${4:+-d "$4"} || true)"
+  pod_done
+  code="${out##*$'\n'}" out="${out%$'\n'*}"
+  printf '%s %s' "${code:-000}" "$(tr '\n' ' ' <<<"$out")"
+}
+
+# pod_preview <pod> <host>: what one B gateway pod's edge answers at
+# https://<host>/, as "<code> <body>".
+pod_preview() {
+  local code
+  : >"$sd/pod-preview-body"
+  at_pod b "$NS" "$1" 443 || { echo "000 no port-forward to $1"; return 0; }
+  code="$(curl -sk -o "$sd/pod-preview-body" -w '%{http_code}' --max-time 10 --resolve "$2:$port_pod:127.0.0.1" "https://$2:$port_pod/" || true)"
+  pod_done
+  printf '%s %s' "${code:-000}" "$(tr '\n' ' ' <"$sd/pod-preview-body" | redact | cut -c1-200)"
+}
+
+# b_nodes: every B gateway and worker pod, as b:<namespace>/<pod>.
+b_nodes() {
+  kb -n "$NS" get pods -l app.kubernetes.io/component=gateway -o jsonpath='{range .items[*]}b:{.metadata.namespace}/{.metadata.name}{"\n"}{end}' 2>/dev/null || true
+  kb -n "$WNS" get pods -o jsonpath='{range .items[*]}b:{.metadata.namespace}/{.metadata.name}{"\n"}{end}' 2>/dev/null || true
+}
+
+# pod_vars <namespace> <pod>: a B pod's expvar JSON, read on the pod with
+# the node's own admin token (SB_PAT_TOKEN): B's nodes take it only on
+# their own loopback (the route wall). The client token is what is under
+# test, and a node that refuses it would show no counters. The token is
+# expanded in the pod, on no command line here. The agent image has bash
+# but no curl or wget, so the call goes over bash's /dev/tcp, as HTTP/1.0
+# (the answer ends when the connection closes). An answer with no
+# memstats is no expvar page: vars then asks with the client token.
+pod_vars() {
+  local out
+  out="$(pod_get "$1" "$2" /debug/vars)"
+  [[ "$out" == *'"memstats"'* ]] || out="$(vars b "$2" "$1")"
+  printf '%s' "$out"
+}
+
+# pod_get <namespace> <pod> <path>: the body of a GET to the pod's own API
+# on its loopback, with the node's admin token, as pod_vars reads it. A
+# gateway's or worker's pod has no SB_PAT_TOKEN in its env: its join wrote
+# the node's own into /etc/sandboxd/sandboxd.env, where sandboxd and its
+# tools read it, so the call reads it there, without the quotes a value may
+# carry. With no token it sends no call at all, rather than an empty
+# Bearer the node would refuse, and pod_vars asks with the client token.
+pod_get() {
+  # shellcheck disable=SC2016
+  kb -n "$1" exec "$2" -c agent -- timeout 15 bash -c 't="${SB_PAT_TOKEN:-}"
+[ -n "$t" ] || t="$(sed -n "s/^SB_PAT_TOKEN=//p" /etc/sandboxd/sandboxd.env 2>/dev/null | tail -n 1)"
+q="$(printf "\047")"
+t="${t%\"}" t="${t#\"}" t="${t%"$q"}" t="${t#"$q"}"
+[ -n "$t" ] || exit 3
+exec 3<>"/dev/tcp/127.0.0.1/${SB_API_PORT:-21212}" || exit 1
+printf "GET %s HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer %s\r\n\r\n" "$1" "$t" >&3
+sed "1,/^\r\$/d" <&3' _ "$3" 2>/dev/null || true
+}
+
+# gate_snap <name>: what a token check in B reads, kept in
+# <state-dir>/evidence/gate/<name>: every B pod's counters (cell generation,
+# signer, identity mirror, record refusals among them), each gateway's
+# approval key id and signing generation, and each pod's log lines on the
+# signer and on cell generation resets since the run began. Taken right
+# after the mint and right before the first create: in one run a token
+# worked at the mint and got 401 everywhere minutes later, so the diff of
+# the two names what changed in between. No route shows the approval keys
+# a worker holds; its record refusals by reason stand for them.
+gate_snap() {
+  local dir="$sd/evidence/gate/$1" p ns pod out line
+  snap "$dir"
+  for p in $(b_nodes); do
+    p="${p#b:}" ns="${p%%/*}" pod="${p#*/}"
+    if [[ "$ns" == "$NS" ]]; then
+      # The node operator's own tool: the route answers no client token.
+      # It prints the key id and the generation, never key material.
+      out="$(kb -n "$ns" exec "$pod" -c agent -- sandboxd gateway-signer approval-key 2>&1 || true)"
+      note "gate $1: $pod: $(tr '\n' ' ' <<<"$out" | redact | cut -c1-300)"
+    fi
+    out="$(kb -n "$ns" logs "$pod" -c agent --since-time="$run_start" 2>/dev/null | grep -E 'gateway signer|restored to an earlier point|cell generation' | redact || true)"
+    note "gate $1: $pod: $(grep -c . <<<"$out" || true) signer or generation log lines"
+    while IFS= read -r line; do [[ -z "$line" ]] || note "gate $1: $pod: $line"; done < <(tail -n 3 <<<"$out" | cut -c1-400)
+  done
+  [[ "$1" == after-mint ]] && return 0
+  while IFS= read -r line; do note "gate after-mint to $1: $line"; done < <(delta "$sd/evidence/gate/after-mint" "$dir")
+}
+
+# snap <dir>: every B pod's expvar JSON, as <dir>/<pod>.json.
+snap() {
+  local p
+  mkdir -p "$1"
+  for p in $(b_nodes); do
+    p="${p#b:}"
+    pod_vars "${p%%/*}" "${p#*/}" | redact_tokens >"$1/${p#*/}.json"
+  done
+}
+
+# pem_ids <file>: the id of each certificate in a PEM file as
+# cluster.CACertHash makes it: sha256: and the hex SHA-256 of its public
+# key. For a ca.crt these are the node's cell ids, in file order
+# (cluster.ClusterTLS.CellIDs), the ones a token record must name.
+pem_ids() {
+  local line blk=""
+  while IFS= read -r line; do
+    [[ "$line" == "-----BEGIN CERTIFICATE-----" ]] && blk=""
+    blk+="$line"$'\n'
+    [[ "$line" == "-----END CERTIFICATE-----" ]] || continue
+    printf 'sha256:%s ' "$( (openssl x509 -pubkey -noout <<<"$blk" | openssl pkey -pubin -outform DER | openssl dgst -sha256 -r | cut -d' ' -f1) 2>/dev/null || true)"
+  done <"$1"
+}
+
+# cell_pins <tag>: each B pod's cell ids (pem_ids of its ca.crt) and its
+# node cert's names, as NOTE lines. A token record that names another
+# cell is refused as unknown_or_revoked. Both come from the node cert's
+# Secret, which the pod mounts as its cluster TLS folder (the operator's
+# cluster-tls volume); only ca.crt and tls.crt are read, never the key.
+# The certificates stay in <state-dir>/evidence/<tag>/pins.
+cell_pins() {
+  local dir="$sd/evidence/$1/pins" p ns pod f ids sans s
+  mkdir -p "$dir"
+  for p in $(b_nodes); do
+    p="${p#b:}" ns="${p%%/*}" pod="${p#*/}" f="$dir/${p#*/}"
+    s="$(kb -n "$ns" get pod "$pod" -o jsonpath='{.spec.volumes[?(@.name=="cluster-tls")].secret.secretName}' 2>/dev/null || true)"
+    : >"$f-ca.crt"
+    : >"$f-node.crt"
+    if [[ -n "$s" ]]; then
+      kb -n "$ns" get secret "$s" -o jsonpath='{.data.ca\.crt}' 2>/dev/null | base64 -d >"$f-ca.crt" 2>/dev/null || true
+      kb -n "$ns" get secret "$s" -o jsonpath='{.data.tls\.crt}' 2>/dev/null | base64 -d >"$f-node.crt" 2>/dev/null || true
+    fi
+    ids="$(pem_ids "$f-ca.crt")"
+    sans="$( (openssl x509 -in "$f-node.crt" -noout -text | grep -A1 'Subject Alternative Name' | tail -n 1 | tr -d ' ') 2>/dev/null || true)"
+    note "$1: $pod: cell ids ${ids:-none read}; node cert names ${sans:-none read} (Secret ${s:-none})"
+  done
+}
+
+# delta <before> <after>: for each pod, the routing, token and link
+# counters that moved between two snaps. The whole snaps stay on disk.
+delta() {
+  python3 -c 'import json, os, re, sys
+keep = re.compile(r"ingress|route|relay|forward|proxy|token|sign|gateway|placement|owner|link|misdirect|refus|wall|mirror|identity|key|revok|record|cell|approv|generation", re.I)
+def flat(d, pre=""):
+    out = {}
+    if isinstance(d, dict):
+        for k, v in d.items():
+            if k not in ("memstats", "cmdline"):
+                out.update(flat(v, pre + k + "."))
+    elif isinstance(d, (int, float)) and not isinstance(d, bool):
+        out[pre[:-1]] = d
+    return out
+def load(path):
+    with open(path) as fh:
+        return flat(json.load(fh))
+for f in sorted(os.listdir(sys.argv[2])):
+    try:
+        b = load(os.path.join(sys.argv[2], f))
+    except (OSError, ValueError):
+        print(f[:-5] + ": no counters")
+        continue
+    try:
+        a = load(os.path.join(sys.argv[1], f))
+    except (OSError, ValueError):
+        a = {}  # no snap before: the counts since the pod started
+    moved = ["%s %+g" % (k, b[k] - a.get(k, 0)) for k in sorted(b) if keep.search(k) and b[k] != a.get(k, 0)]
+    print(f[:-5] + ": " + (", ".join(moved[:60]) or "nothing moved"))' "$1" "$2"
+}
+
+# evidence <tag> <since> <pattern>: the log of every B gateway and worker
+# pod and every A server since <since> (RFC 3339), all containers, kept
+# whole but for tokens (redact) in <state-dir>/evidence/<tag>. NOTE lines
+# name, for each pod, its WARN and ERROR lines, those naming <pattern> (an
+# extended regex) first.
+evidence() {
+  local dir="$sd/evidence/$1" p c ns pod f warn hits
+  mkdir -p "$dir"
+  for p in $(b_nodes) $(ka -n "$NS" get pods -l app.kubernetes.io/component=server -o jsonpath='{range .items[*]}a:{.metadata.namespace}/{.metadata.name}{"\n"}{end}' 2>/dev/null || true); do
+    c="${p%%:*}" p="${p#*:}"
+    ns="${p%%/*}" pod="${p#*/}" f="$dir/$c-$pod.log"
+    "k$c" -n "$ns" logs "$pod" --all-containers --prefix --since-time="$2" 2>&1 | redact >"$f" || true
+    warn="$(grep -E 'level=(WARN|ERROR)|"level":"(warn|error)"' "$f" || true)"
+    hits="$( (grep -E "$3" <<<"$warn" || true; grep -v -E "$3" <<<"$warn" || true) | grep -v '^$' | head -n 4 | cut -c1-400 || true)"
+    note "evidence $1 $c/$pod: $(grep -c -E "$3" "$f" || true) lines name it, $(grep -c . <<<"$warn" || true) WARN/ERROR; log $f"
+    while IFS= read -r line; do [[ -z "$line" ]] || note "evidence $1 $c/$pod: $line"; done <<<"$hits"
+  done
+}
+
+# counters <tag>: each B pod's routing, token and link counters since it
+# started, as NOTE lines; the snap stays in <state-dir>/evidence/<tag>.
+counters() {
+  local line
+  snap "$sd/evidence/$1/counters"
+  while IFS= read -r line; do note "$1: counters since start: $line"; done < <(delta "$sd/evidence/$1/none" "$sd/evidence/$1/counters")
+}
+
+# logs: every B pod's and A server's log since this run began, kept in
+# <state-dir>/evidence/logs, and each pod's token and routing counters.
+# Run it before down, which takes the logs with the clusters.
+logs() {
+  counters logs
+  cell_pins logs
+  evidence logs "$run_start" "unknown_or_revoked|unauthorized|refus|in flux|misdirect"
+}
+
+# mints_per_pod <sandbox> <tag> <since>: one sandbox-token mint at each B
+# gateway pod alone, a NOTE line each. Any answer but 201 keeps the
+# evidence. A 201's body is the token: only its key id is written.
+mints_per_pod() {
+  local p out bad=0
+  for p in $(gateway_pods); do
+    out="$(pod_call "$p" POST "/sandboxes/$1/tokens" '{"expires_in":"30m"}')"
+    if [[ "$out" == "201 "* ]]; then
+      out="201 key id $(sed -n 's/.*"token": *"avmst_\([0-9]*\)\..*/\1/p' <<<"$out")"
+    else
+      bad=1
+      out="$(redact <<<"$out" | cut -c1-300)"
+    fi
+    note "tokens ($2): a mint at $p alone: $out"
+  done
+  ((bad == 0)) || evidence "tokens-$2" "$3" "$1|token|sign"
+}
+
+# previews_per_pod <host> <sandbox> <since>: B's edge at each gateway pod
+# alone, with every B pod's counters that moved meanwhile, a NOTE line
+# each. On any answer but the sandbox's, also the owner as the cell has it
+# and B's worker pods' addresses, to set against the owner's record, and
+# the evidence.
+previews_per_pod() {
+  local p out dir="$sd/evidence/previews" bad=0 owner line
+  for p in $(gateway_pods); do
+    snap "$dir/$p-before"
+    out="$(pod_preview "$p" "$1")"
+    snap "$dir/$p-after"
+    [[ "$out" == "200 byoc-preview" ]] || bad=1
+    note "previews: B's edge at $p alone: $out"
+    while IFS= read -r line; do note "previews: counters after the call at $p: $line"; done < <(delta "$dir/$p-before" "$dir/$p-after")
+  done
+  ((bad)) || return 0
+  owner="$(api b GET "/cluster/placements/$2" | j "d['owner']['node_id']" 2>/dev/null || true)"
+  note "previews: the owner as the cell has it: ${owner:-none}; its record: $(api b GET /cluster/members |
+    j "[{k: m.get(k) for k in ('role', 'alive', 'data_plane_host', 'internal_url', 'api_url')} for m in d.get('members', []) if m.get('node_id') == '$owner']" 2>/dev/null || true)"
+  note "previews: B's worker pods: $(kb -n "$WNS" get pods -o jsonpath='{range .items[*]}{.metadata.name}={.status.podIP} {end}' 2>/dev/null || true)"
+  evidence previews "$3" "$1|$2${owner:+|$owner}"
 }
 
 # timed <method> <path> [<json>]: a call to B's API; the body on stdout and
@@ -1322,6 +1709,7 @@ for s in "$@"; do
     drain) check_drain ;;
     previews) check_previews ;;
     abandoned) check_abandoned ;;
+    logs) logs ;;
     upgrade) check_upgrade ;;
     netem) netem ;;
     latency) check_latency ;;

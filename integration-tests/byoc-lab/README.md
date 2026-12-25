@@ -32,11 +32,17 @@ servers x3, :7443 link  <- NodePort <- byoc-edge-link :443 <- gateways (link)
 ## Run it
 
 You need Docker, kind, kubectl, curl, python3, htpasswd and Helm 3.8 or
-later. Give Docker about 4 CPUs and 8 GiB of memory. The images come from
-ECR Public, but for Dex's, which the lab pulls from mirror.gcr.io by digest.
+later, and perl. Give Docker about 4 CPUs and 8 GiB of memory. The images
+come from ECR Public, but for Dex's and kind's node image, which the lab
+pulls from mirror.gcr.io by digest. The build's debian base must already be
+in Docker, by the digest packaging/images pins: the lab pulls it from
+mirror.gcr.io when it can use that copy, and stops before the build when it
+cannot, so the build never pulls it from Docker Hub. The Dockerfiles'
+`# syntax` line still has Docker's build tool fetch its frontend from
+Docker Hub.
 
 ```
-HELM=/path/to/helm integration-tests/byoc-lab/lab.sh /tmp/byoc-lab up check
+HELM=/path/to/helm integration-tests/byoc-lab/lab.sh /tmp/byoc-lab up check logs
 integration-tests/byoc-lab/lab.sh /tmp/byoc-lab upgrade
 integration-tests/byoc-lab/lab.sh /tmp/byoc-lab down
 ```
@@ -45,6 +51,14 @@ The first argument is a state folder. It holds each cluster's own
 kubeconfig (never `~/.kube/config`), the Go build cache, Dex's config
 with its random password and client secret, and `lab.txt`, which lists
 each step as PASS or FAIL. The script exits non-zero when any step fails.
+
+The tokens and previews steps also run once at each B gateway pod alone,
+through a port-forward to that pod, so `lab.txt` names the pod behind each
+answer. Previews also note which counters moved on each B pod during each
+call. When a pod answers wrongly, `evidence/` in the state folder keeps
+every B pod's and A server's log since the step began, and `lab.txt`
+notes each pod's WARN and ERROR lines. Tokens (API, sandbox, fleet
+ticket, Bearer values, JWTs) are blanked out of everything kept.
 
 ## What each step checks
 
@@ -59,6 +73,7 @@ each step as PASS or FAIL. The script exits non-zero when any step fails.
 | `previews` | B's gateways run the chart's edge (`edge.enabled`, domain `byoc.test`, a self-signed issuer). A server in a sandbox on port 8080 gets a URL, and the URL answers through the edge. |
 | `abandoned` | The worker holding a sandbox is deleted on A with force while its pod still runs, so the sandbox is left on a deleted node. A DELETE through a B gateway answers 204: the gateway runs it and sends it to A as its own proposal, and its log has the audit line naming the caller. Then a GET and a second DELETE answer 404, the sandbox's preview URL (a port exposed before the delete) first answers the 503 "in flux" route the orphaned placement gets, then ends in the edge's own 404 "Sandbox not found", the worker's AerolNode and pod go, and a new worker serves: B has its minimum of Serving workers besides the deleted one. The report notes how long the sandbox's container still ran after the 204: sandboxd does not act on its own node's deletion, so it runs until the operator retires the pod. |
 | `upgrade` | A second build. Only A's `spec.version` is raised. A's servers and B's nodes both move to it. B, still asking for the old version, rolls nothing back. |
+| `logs` | Not a check. Every B pod's and A server's log since the run began goes to `evidence/logs` in the state folder, tokens blanked out, and `lab.txt` notes each B pod's token and routing counters. Run it before `down`, which takes the logs with the clusters. |
 
 `check` runs every step but `upgrade`, which builds a second set of
 images and takes longer.
