@@ -27,8 +27,8 @@ const (
 	// recreate-policy row, when the command carries CheckRestoredFrozen.
 	// The leader sets that field only once every Raft server runs it, so
 	// every server and every replay applies the entry the same way. A
-	// placeholder: the next free version after the restore hold's 44, set
-	// when this lands.
+	// placeholder: the next free version after the cut-off register's 45
+	// (#2131), set when this lands.
 	restoredFrozenFSMOpsVersion = 46
 
 	restoredFrozenFeature = "the restored-row freeze"
