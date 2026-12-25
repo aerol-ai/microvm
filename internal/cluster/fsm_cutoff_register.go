@@ -82,6 +82,7 @@ const (
 	CutoffKeepRowChanged        = "row_changed"        // the row's version or incarnation is not the one the admin saw
 	CutoffKeepDeleting          = "deleting"           // the row is being deleted
 	CutoffKeepDeleted           = "deleted"            // the copy's own lifetime was deleted
+	CutoffKeepOtherTenant       = "other_tenant"       // the row belongs to another tenant than the copy
 )
 
 // cutoffRegisterRefusedGeneration refuses a whole batch: the worker
@@ -155,12 +156,15 @@ type CutoffKeepExpect struct {
 }
 
 // CutoffRegisterCommand carries opRegisterCutoff: Rows or Keep, never
-// both. Generation is the id the worker confirmed. Closed lists rows the
+// both. WorkerID is the batch's sender, from its mTLS identity: the leader
+// writes it, every row names it, and a worker closes only its own rows.
+// Generation is the id the worker confirmed. Closed lists rows the
 // worker has closed, whose stored outcomes may go once their shares have
 // settled. AuditExpiresUnix and AuditIndexMax are the leader's values for
 // the deleted-lifecycle record a row deleted in the cut leaves, as opDelete
 // carries them.
 type CutoffRegisterCommand struct {
+	WorkerID         string              `json:"worker_id,omitempty"`
 	Generation       string              `json:"generation,omitempty"`
 	Rows             []CutoffRegisterRow `json:"rows,omitempty"`
 	Closed           []CutoffRecordRef   `json:"closed,omitempty"`
@@ -201,10 +205,12 @@ type CutoffRegisterResult struct {
 }
 
 // CutoffStoredOutcome is one row's stored outcome, with the share its
-// record came from, so retention can tell when that share has settled.
+// record came from, so retention can tell when that share has settled,
+// and the worker that sent it, the only one that may close it.
 type CutoffStoredOutcome struct {
 	SandboxID     string `json:"sandbox_id"`
 	IncarnationID string `json:"incarnation_id"`
+	WorkerID      string `json:"worker_id"`
 	Outcome       string `json:"outcome"`
 	NameDropped   bool   `json:"name_dropped,omitempty"`
 	OverQuota     bool   `json:"over_quota,omitempty"`
@@ -223,7 +229,32 @@ func (v CutoffPlacementView) validate() error {
 	if cutoffSpecCarriesSecrets(v.Spec) {
 		return fmt.Errorf("%w: a placement's spec carries secrets; it must be redacted, as every spec in the log is", errCutoffRegisterInvalid)
 	}
+	// A name key must be the view's own owner's (name_key.go): a row may
+	// never take, or block, another tenant's name.
+	if v.Spec != nil && strings.HasPrefix(strings.TrimSpace(v.Spec.Name), models.SandboxNameOwnerPrefix) {
+		if owner, _, ok := DecodeSandboxNameKey(v.Spec.Name); !ok || owner != strings.TrimSpace(v.OwnerRef) {
+			return fmt.Errorf("%w: a placement's name is keyed for another owner", errCutoffRegisterInvalid)
+		}
+	}
 	return nil
+}
+
+// cutoffViewKeyed is v with its spec's name written as the nameIndex key
+// for v's owner, as every proposer writes it (name_key.go): a worker's
+// store keeps the user's name. A name that came keyed is decoded first,
+// so a key for another owner moves to v's own. A legacy name with the
+// prefix that is no key is dropped: it could never be the owner's. Spec
+// is copied, never changed in place.
+func cutoffViewKeyed(v CutoffPlacementView) CutoffPlacementView {
+	if v.Spec == nil {
+		return v
+	}
+	plain := DecodeSpecName(*v.Spec)
+	if strings.HasPrefix(strings.TrimSpace(plain.Name), models.SandboxNameOwnerPrefix) {
+		plain.Name = ""
+	}
+	v.Spec = QualifySpecName(&plain, v.OwnerRef)
+	return v
 }
 
 // cutoffSpecCarriesSecrets reports a spec with any field the service's
@@ -291,6 +322,9 @@ func (c *CutoffRegisterCommand) validate() error {
 	if !validCellGenerationID(c.Generation) {
 		return fmt.Errorf("%w: a batch needs the generation its worker confirmed", errCutoffRegisterInvalid)
 	}
+	if !validCutoffName(c.WorkerID, maxCutoffNodeIDLen) {
+		return fmt.Errorf("%w: a batch needs its sender", errCutoffRegisterInvalid)
+	}
 	if len(c.Rows)+len(c.Closed) == 0 || len(c.Rows) > maxCutoffRegisterRows || len(c.Closed) > maxCutoffRegisterRows {
 		return fmt.Errorf("%w: a batch has 1 to %d rows", errCutoffRegisterInvalid, maxCutoffRegisterRows)
 	}
@@ -298,6 +332,9 @@ func (c *CutoffRegisterCommand) validate() error {
 	for _, r := range c.Rows {
 		if err := r.validate(); err != nil {
 			return err
+		}
+		if r.WorkerID != c.WorkerID {
+			return fmt.Errorf("%w: row %s names worker %q, not the sender", errCutoffRegisterInvalid, r.SandboxID, r.WorkerID)
 		}
 		key := cutoffRecordKey(r.SandboxID, r.IncarnationID)
 		if _, dup := seen[key]; dup {
@@ -329,6 +366,11 @@ func (f *placementFSM) applyCutoffRegisterLocked(cmd command, log *raft.Log, now
 	cur, ok := f.cellGenerationCurrentLocked()
 	if !ok || cur.ID != c.Generation {
 		return CutoffRegisterResult{Refused: cutoffRegisterRefusedGeneration}
+	}
+	// Checked before any row changes anything, so a refused batch leaves
+	// the FSM as it was.
+	if err := f.cutoffClosedByOtherLocked(c.WorkerID, c.Closed); err != nil {
+		return err
 	}
 	out := make([]CutoffRowOutcome, 0, len(c.Rows))
 	for _, r := range c.Rows {
@@ -499,7 +541,7 @@ func (f *placementFSM) storeCutoffOutcomeLocked(r CutoffRegisterRow, o CutoffRow
 		l.outcomes = make(map[string]CutoffStoredOutcome)
 	}
 	l.outcomes[cutoffRecordKey(r.SandboxID, r.IncarnationID)] = CutoffStoredOutcome{SandboxID: r.SandboxID,
-		IncarnationID: r.IncarnationID, Outcome: o.Outcome, NameDropped: o.NameDropped, OverQuota: o.OverQuota,
+		IncarnationID: r.IncarnationID, WorkerID: r.WorkerID, Outcome: o.Outcome, NameDropped: o.NameDropped, OverQuota: o.OverQuota,
 		HolderID: r.HolderID, ShareSeq: r.ShareSeq, DecidedUnix: o.DecidedUnix}
 }
 
@@ -523,6 +565,19 @@ func (f *placementFSM) settleCutoffRecordLocked(r CutoffRegisterRow) {
 		l.unknown[r.ShareSeq] = s
 		l.outstanding = l.outstanding.sub(spent)
 	}
+}
+
+// cutoffClosedByOtherLocked refuses Closed refs to a row another worker
+// sent: a worker closes only its own rows. Pruning another's would make
+// its re-send after a lost answer read not_issued while its sandbox is
+// placed. A ref with no stored outcome closes nothing and is no error.
+func (f *placementFSM) cutoffClosedByOtherLocked(worker string, refs []CutoffRecordRef) error {
+	for _, ref := range refs {
+		if s, ok := f.cutoff.outcomes[cutoffRecordKey(ref.SandboxID, ref.IncarnationID)]; ok && s.WorkerID != worker {
+			return fmt.Errorf("%w: worker %q closes row %s of worker %q", errCutoffRegisterInvalid, worker, ref.SandboxID, s.WorkerID)
+		}
+	}
+	return nil
 }
 
 // pruneCutoffOutcomeLocked drops a closed row's stored outcome once its
@@ -562,6 +617,11 @@ func (f *placementFSM) keepCutoffCopyLocked(k CutoffKeep, log *raft.Log, now int
 		exists && (existing.Version != k.Expect.Version || strings.TrimSpace(existing.IncarnationID) != k.Expect.IncarnationID) {
 		return CutoffKeepResult{Outcome: CutoffKeepRowChanged}, nil
 	}
+	if exists && strings.TrimSpace(existing.OwnerRef) != strings.TrimSpace(k.View.OwnerRef) {
+		// Ids are the cell's, not a tenant's: a copy never takes over
+		// another tenant's row, nor its reservation.
+		return CutoffKeepResult{Outcome: CutoffKeepOtherTenant}, nil
+	}
 	if exists && existing.IsDeleting() {
 		return CutoffKeepResult{Outcome: CutoffKeepDeleting}, nil
 	}
@@ -577,9 +637,11 @@ func (f *placementFSM) keepCutoffCopyLocked(k CutoffKeep, log *raft.Log, now int
 	}
 	// A placed or orphaned row: pointed at the node that holds the copy,
 	// as opReassign moves an owner, and the copy's incarnation adopted.
-	// The row keeps its spec, name, ports, hostnames and secret handle.
-	// The old lifetime ends here, so its volume attachments go, as a
-	// delete's do: the copy never attached them.
+	// The row keeps its spec, name, ports and hostnames. The old lifetime
+	// ends here, so what was bound to it goes: its volume attachments, as
+	// a delete's do (the copy never attached them), and its secret handle,
+	// whose ref names the old incarnation, so no node could open it for
+	// the copy. A kept copy has no secret in the cell, as a registered one.
 	delete(f.moveHandoffs, k.SandboxID)
 	if old := strings.TrimSpace(existing.IncarnationID); old != k.IncarnationID {
 		f.releaseVolumeAttachmentsForIncarnationLocked(k.SandboxID, old)
@@ -591,6 +653,7 @@ func (f *placementFSM) keepCutoffCopyLocked(k CutoffKeep, log *raft.Log, now int
 	existing.OrphanedOwnerNodeID = ""
 	existing.OrphanedUnix = 0
 	existing.IncarnationID = k.IncarnationID
+	existing.SecretRef, existing.SecretVersion, existing.SecretSealGeneration, existing.SecretRecipients = "", 0, 0, nil
 	existing.Version = f.version
 	existing.UpdatedUnix = now
 	if err := f.storePlacementLocked(k.SandboxID, existing); err != nil {
@@ -691,6 +754,7 @@ func (c *Cluster) KeepCutoffCopy(ctx context.Context, by BrakeActor, k CutoffKee
 	if by.Kind == "" || by.ID == "" {
 		return CutoffKeepResult{}, ErrCreateControlActorRequired
 	}
+	k.View = cutoffViewKeyed(k.View)
 	if err := k.validate(); err != nil {
 		return CutoffKeepResult{}, err
 	}
@@ -738,13 +802,25 @@ func (c *Cluster) RegisterCutoffRows(ctx context.Context, workerID string, rc Cu
 	if rc.Keep != nil {
 		return CutoffRegisterResult{}, fmt.Errorf("%w: a worker's batch carries no keep", errCutoffRegisterInvalid)
 	}
+	// The leader writes each name as its owner's key: names are unique
+	// per owner, and the worker's store keeps the user's name.
+	rows := make([]CutoffRegisterRow, len(rc.Rows))
+	for i, r := range rc.Rows {
+		r.View = cutoffViewKeyed(r.View)
+		rows[i] = r
+	}
+	rc.Rows = rows
+	// The sender is the mTLS identity, whatever the batch says: every row
+	// must name it, and it closes only its own rows.
+	rc.WorkerID = workerID
 	if err := rc.validate(); err != nil {
 		return CutoffRegisterResult{}, err
 	}
-	for _, r := range rc.Rows {
-		if r.WorkerID != workerID {
-			return CutoffRegisterResult{}, fmt.Errorf("%w: row %s names worker %q, not the sender", errCutoffRegisterInvalid, r.SandboxID, r.WorkerID)
-		}
+	c.fsm.mu.RLock()
+	err := c.fsm.cutoffClosedByOtherLocked(workerID, rc.Closed)
+	c.fsm.mu.RUnlock()
+	if err != nil {
+		return CutoffRegisterResult{}, err
 	}
 	if !c.IsLeader() {
 		return CutoffRegisterResult{}, ErrNotLeader

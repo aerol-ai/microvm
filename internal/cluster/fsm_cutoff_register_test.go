@@ -13,6 +13,7 @@ import (
 	"github.com/hashicorp/raft"
 
 	"github.com/aerol-ai/microvm/pkg/models"
+	secretspkg "github.com/aerol-ai/microvm/pkg/secrets"
 )
 
 // crFSM is a csFSM with a cell generation id and one share issued to
@@ -37,18 +38,25 @@ func newCRFSM(t *testing.T) *crFSM {
 	return h
 }
 
-// row is a journal row from holder 1's share, made on w1 for team risk.
+// row is a journal row from holder 1's share, made on w1 for team risk,
+// with its name keyed as the leader writes it (cutoffViewKeyed).
 func (h *crFSM) row(id string) CutoffRegisterRow {
 	return CutoffRegisterRow{SandboxID: id, IncarnationID: "cinc-" + id, WorkerID: "w1", GatewayID: "gw-1",
 		HolderID: csHolder(1), ShareSeq: h.seq, Generation: h.gen, Amount: csAmount(1, 1000, 1000),
 		View: CutoffPlacementView{OwnerAPIURL: "http://w1", OwnerRef: "team:risk",
-			Spec: &models.CreateSandboxRequest{Image: "alpine", Name: "n-" + id}}}
+			Spec: &models.CreateSandboxRequest{Image: "alpine", Name: crName("team:risk", id)}}}
 }
+
+// crName is sandbox id's test name, keyed for owner.
+func crName(owner, id string) string { return QualifiedSandboxName(owner, "n-"+id) }
 
 func (h *crFSM) register(rc CutoffRegisterCommand) CutoffRegisterResult {
 	h.t.Helper()
 	if rc.Generation == "" && rc.Keep == nil {
 		rc.Generation = h.gen
+	}
+	if rc.WorkerID == "" && rc.Keep == nil {
+		rc.WorkerID = "w1"
 	}
 	if rc.AuditExpiresUnix == 0 {
 		rc.AuditExpiresUnix = time.Now().Add(time.Hour).Unix()
@@ -97,7 +105,7 @@ func crPlace(id, owner, inc, ownerRef, name string) command {
 
 func crReserve(id, owner, inc string) command {
 	return command{Op: opReserve, SandboxID: id, OwnerNodeID: owner, IncarnationID: inc, OwnerRef: "team:risk",
-		ExpiresUnix: time.Now().Add(time.Hour).Unix(), Spec: &models.CreateSandboxRequest{Image: "alpine", Name: "n-" + id}}
+		ExpiresUnix: time.Now().Add(time.Hour).Unix(), Spec: &models.CreateSandboxRequest{Image: "alpine", Name: crName("team:risk", id)}}
 }
 
 func crDelete(id, inc string) command {
@@ -161,15 +169,21 @@ func TestCutoffRegisterDecisionTable(t *testing.T) {
 		}, want: CutoffOutcomeRegistered, placed: true},
 		{name: "6 a reservation gives way", setup: func(h *crFSM) { h.must(crReserve(id, "w2", "rinc")) },
 			want: CutoffOutcomeReplacedReservation, placed: true},
-		{name: "7 name taken", setup: func(h *crFSM) { h.must(crPlace("sb-other", "w2", "inc-o", "team:x", "n-"+id)) },
+		{name: "7 name taken in the team", setup: func(h *crFSM) { h.must(crPlace("sb-other", "w2", "inc-o", "team:risk", crName("team:risk", id))) },
 			want: CutoffOutcomeNameDropped, name2: true, placed: true},
+		{name: "7 another team's same name is no clash", setup: func(h *crFSM) {
+			h.must(crPlace("sb-other", "w2", "inc-o", "team:x", crName("team:x", id)))
+		}, want: CutoffOutcomeRegistered, placed: true},
+		{name: "7 an operator's same plain name is no clash", setup: func(h *crFSM) {
+			h.must(crPlace("sb-other", "w2", "inc-o", "", "n-"+id))
+		}, want: CutoffOutcomeRegistered, placed: true},
 		{name: "8 over quota", setup: func(h *crFSM) {
 			h.must(command{Op: opPutTeamQuota, StampUnixNano: 1, TeamQuota: &TeamQuotaRecord{Team: "risk", MaxSandboxes: 1}})
 			h.must(crPlace("sb-other", "w2", "inc-o", "team:risk", ""))
 		}, want: CutoffOutcomeOverQuota, quota: true, placed: true},
 		{name: "7 and 8", setup: func(h *crFSM) {
 			h.must(command{Op: opPutTeamQuota, StampUnixNano: 1, TeamQuota: &TeamQuotaRecord{Team: "risk", MaxSandboxes: 1}})
-			h.must(crPlace("sb-other", "w2", "inc-o", "team:risk", "n-"+id))
+			h.must(crPlace("sb-other", "w2", "inc-o", "team:risk", crName("team:risk", id)))
 		}, want: CutoffOutcomeNameDropped, name2: true, quota: true, placed: true},
 		{name: "9 registered", want: CutoffOutcomeRegistered, placed: true},
 	}
@@ -202,7 +216,7 @@ func TestCutoffRegisterDecisionTable(t *testing.T) {
 					after.OwnerRef != "team:risk" || after.OwnerAPIURL != "http://w1" {
 					t.Fatalf("placement after = %+v, %t", after, exists)
 				}
-				if wantName := map[bool]string{true: "", false: "n-" + id}[tc.name2]; after.Spec == nil || after.Spec.Name != wantName {
+				if wantName := map[bool]string{true: "", false: crName("team:risk", id)}[tc.name2]; after.Spec == nil || after.Spec.Name != wantName {
 					t.Fatalf("placed with name %q, want %q", after.Spec.Name, wantName)
 				}
 			} else if exists != existed || exists && (after.Version != before.Version || after.OwnerNodeID != tc.ownerWas) {
@@ -338,7 +352,7 @@ func TestCutoffRegisterGeneration(t *testing.T) {
 	}
 	// A cell with no id refuses every batch.
 	h2 := newCSFSM(t)
-	res := h2.apply(command{Op: opRegisterCutoff, CutoffRegister: &CutoffRegisterCommand{Generation: genID('a'), Rows: []CutoffRegisterRow{r}}})
+	res := h2.apply(command{Op: opRegisterCutoff, CutoffRegister: &CutoffRegisterCommand{WorkerID: "w1", Generation: genID('a'), Rows: []CutoffRegisterRow{r}}})
 	if got, ok := res.(CutoffRegisterResult); !ok || got.Refused != cutoffRegisterRefusedGeneration {
 		t.Fatalf("a cell with no id = %+v", res)
 	}
@@ -449,11 +463,53 @@ func TestCutoffRegisterPrunesClosedRows(t *testing.T) {
 		{SandboxID: "sb-a", IncarnationID: "cinc-sb-a", WorkerID: "w1", Amount: csAmount(1, 1000, 1000)}}})
 	h2.f.mu.Lock()
 	h2.f.cutoff.outcomes = map[string]CutoffStoredOutcome{cutoffRecordKey("sb-a", "cinc-sb-a"): {SandboxID: "sb-a",
-		IncarnationID: "cinc-sb-a", Outcome: CutoffOutcomeRegistered, HolderID: csHolder(1), ShareSeq: h2.seq}}
+		IncarnationID: "cinc-sb-a", WorkerID: "w1", Outcome: CutoffOutcomeRegistered, HolderID: csHolder(1), ShareSeq: h2.seq}}
 	h2.f.mu.Unlock()
 	h2.register(CutoffRegisterCommand{Closed: closed[:1]})
 	if _, ok := h2.outcome("sb-a"); !ok {
 		t.Fatal("pruned while the record is unsettled")
+	}
+}
+
+// TestCutoffCloseIsTheSendersOwn: a worker closes only rows it sent. B's
+// close of A's row is refused whole, in apply and on the leader, and A's
+// outcome stays, so A's re-send after a lost answer still reads it.
+func TestCutoffCloseIsTheSendersOwn(t *testing.T) {
+	h := newCRFSM(t)
+	h.one(h.row("sb-a")) // w1's row
+	if s, ok := h.outcome("sb-a"); !ok || s.WorkerID != "w1" {
+		t.Fatalf("stored outcome = %+v, %v; want worker w1", s, ok)
+	}
+	// Settle the share, so only the sender check keeps the outcome.
+	h.share(opExpireCutoffShare, CutoffShareCommand{HolderID: csHolder(1), ShareSeq: h.seq})
+	h.f.mu.Lock()
+	delete(h.f.cutoff.unknown, h.seq)
+	h.f.cutoff.outstanding = CutoffAmount{}
+	h.f.mu.Unlock()
+
+	mine := CutoffRecordRef{SandboxID: "sb-a", IncarnationID: "cinc-sb-a"}
+	other := h.row("sb-b")
+	other.WorkerID = "w2"
+	for name, rc := range map[string]CutoffRegisterCommand{
+		"a close of another's row": {WorkerID: "w2", Closed: []CutoffRecordRef{mine}},
+		"with its own row":         {WorkerID: "w2", Rows: []CutoffRegisterRow{other}, Closed: []CutoffRecordRef{mine}},
+		"among unknown refs":       {WorkerID: "w2", Closed: []CutoffRecordRef{{SandboxID: "sb-none", IncarnationID: "i"}, mine}},
+	} {
+		rc.Generation, rc.AuditExpiresUnix = h.gen, time.Now().Add(time.Hour).Unix()
+		if got := h.apply(command{Op: opRegisterCutoff, CutoffRegister: &rc}); !errors.Is(asError(got), errCutoffRegisterInvalid) {
+			t.Fatalf("%s: apply = %v", name, got)
+		}
+		if _, ok := h.outcome("sb-a"); !ok {
+			t.Fatalf("%s pruned w1's outcome", name)
+		}
+		if _, ok := h.outcome("sb-b"); ok {
+			t.Fatalf("%s placed its row anyway", name)
+		}
+	}
+	// The row's own worker closes it.
+	h.register(CutoffRegisterCommand{Closed: []CutoffRecordRef{mine}})
+	if _, ok := h.outcome("sb-a"); ok {
+		t.Fatal("w1's own close kept the outcome")
 	}
 }
 
@@ -478,7 +534,7 @@ func TestCutoffRegisterSnapshotAndReplay(t *testing.T) {
 	exp := time.Now().Add(time.Hour).Unix()
 	gone := h.row("sb-b")
 	gone.ShareSeq += 3
-	rec(command{Op: opRegisterCutoff, CutoffRegister: &CutoffRegisterCommand{Generation: h.gen, AuditExpiresUnix: exp,
+	rec(command{Op: opRegisterCutoff, CutoffRegister: &CutoffRegisterCommand{WorkerID: "w1", Generation: h.gen, AuditExpiresUnix: exp,
 		Rows: []CutoffRegisterRow{h.row("sb-a"), gone}}})
 
 	replayed := newPlacementFSM()
@@ -532,7 +588,17 @@ func TestCutoffRegisterSnapshotAndReplay(t *testing.T) {
 // was, except one being deleted.
 func TestCutoffKeep(t *testing.T) {
 	const id = "sb-k"
-	view := CutoffPlacementView{OwnerAPIURL: "http://w9", OwnerRef: "team:risk", Spec: &models.CreateSandboxRequest{Image: "alpine", Name: "n-k"}}
+	view := CutoffPlacementView{OwnerAPIURL: "http://w9", OwnerRef: "team:risk", Spec: &models.CreateSandboxRequest{Image: "alpine", Name: crName("team:risk", "k")}}
+	// A placed row of the old lifetime, with its secret handle.
+	placeWithSecrets := func(h *crFSM) {
+		p := crPlace(id, "w2", "inc-w2", "team:risk", "n-placed")
+		p.SecretRef, p.SecretVersion = secretspkg.FormatRef(id, "inc-w2", secretspkg.RefVersion), secretspkg.RefVersion
+		p.SecretSealGeneration, p.SecretRecipients = 1, []string{"w2", "w3"}
+		h.must(p)
+		if got, _ := h.placement(id); validatePlacementSecretHandle(id, secretsFromPlacement(got)) != nil {
+			h.t.Fatalf("the old lifetime's handle is not a valid one: %+v", secretsFromPlacement(got))
+		}
+	}
 	keep := func(h *crFSM, edit func(k *CutoffKeep)) CutoffKeepResult {
 		t.Helper()
 		k := CutoffKeep{SandboxID: id, NodeID: "w9", IncarnationID: "copy-inc", View: view, Expect: CutoffKeepExpect{Generation: h.gen}}
@@ -572,8 +638,18 @@ func TestCutoffKeep(t *testing.T) {
 			h.must(crPlace(id, "w2", "copy-inc", "team:risk", ""))
 			h.must(crDelete(id, "copy-inc"))
 		}, want: CutoffKeepDeleted},
+		{name: "another tenant's placed row", setup: func(h *crFSM) { h.must(crPlace(id, "w2", "inc-w2", "team:other", "")) },
+			want: CutoffKeepOtherTenant},
+		{name: "an operator's placed row", setup: func(h *crFSM) { h.must(crPlace(id, "w2", "inc-w2", "", "")) },
+			want: CutoffKeepOtherTenant},
+		{name: "another tenant's reservation", setup: func(h *crFSM) {
+			r := crReserve(id, "w2", "rinc")
+			r.OwnerRef, r.Spec = "team:other", &models.CreateSandboxRequest{Image: "alpine"}
+			h.must(r)
+		}, want: CutoffKeepOtherTenant},
 		{name: "kept: a new row", want: CutoffKeepKept},
 		{name: "kept: a reservation", setup: func(h *crFSM) { h.must(crReserve(id, "w2", "rinc")) }, want: CutoffKeepKept},
+		{name: "kept: a placed row with a secret handle", setup: placeWithSecrets, want: CutoffKeepKept},
 		{name: "kept: a placed row", setup: func(h *crFSM) {
 			h.must(volCmd(models.Volume{ID: "vol-1", Tenant: "t-a", Name: "data", Backend: "s3", Source: "s/d"}, 0))
 			h.must(crPlace(id, "w2", "inc-w2", "team:risk", "n-placed"))
@@ -619,11 +695,84 @@ func TestCutoffKeep(t *testing.T) {
 					t.Fatalf("the old lifetime's volume attachments stayed: %d", vols)
 				}
 			}
+			// No handle of the old lifetime stays: the kept row has none,
+			// and any handle it had would have to pass the check every
+			// write path and secret open applies.
+			if h := secretsFromPlacement(after); h.Ref != "" || h.Version != 0 || h.SealGeneration != 0 || len(h.Recipients) != 0 {
+				if err := validatePlacementSecretHandle(id, h); err != nil {
+					t.Fatalf("the kept row holds a handle no node can open: %+v: %v", h, err)
+				}
+				t.Fatalf("the kept row holds a secret handle: %+v", h)
+			}
 			// The list is stale now: the same keep again is refused.
 			if again := keep(h, func(k *CutoffKeep) { k.Expect.Version, k.Expect.IncarnationID = before.Version, before.IncarnationID }); again.Outcome != CutoffKeepRowChanged {
 				t.Fatalf("the same keep again = %+v", again)
 			}
 		})
+	}
+}
+
+// TestCutoffNamesArePerOwner: a copy's name is unique per owner, as every
+// create's is (name_key.go). The leader writes the worker's plain name as
+// the row's owner's key, and moves a key for another owner to the row's
+// own; apply refuses a key that is not the row's owner's. So team b's "x"
+// never resolves to team a's sandbox, through a row or a keep.
+func TestCutoffNamesArePerOwner(t *testing.T) {
+	keyed := func(owner, name string) string {
+		return cutoffViewKeyed(CutoffPlacementView{OwnerRef: owner, Spec: &models.CreateSandboxRequest{Name: name}}).Spec.Name
+	}
+	for _, tc := range []struct{ owner, name, want string }{
+		{"team:a", "x", QualifiedSandboxName("team:a", "x")},
+		{"team:a", QualifiedSandboxName("team:b", "x"), QualifiedSandboxName("team:a", "x")},
+		{"team:a", QualifiedSandboxName("team:a", "x"), QualifiedSandboxName("team:a", "x")},
+		{"", QualifiedSandboxName("team:b", "x"), "x"},
+		{"", "x", "x"},
+		{"team:a", "", ""},
+		{"team:a", models.SandboxNameOwnerPrefix + "zz", ""},
+	} {
+		if got := keyed(tc.owner, tc.name); got != tc.want {
+			t.Errorf("owner %q, name %q: keyed %q, want %q", tc.owner, tc.name, got, tc.want)
+		}
+	}
+	spec := &models.CreateSandboxRequest{Name: "x"}
+	cutoffViewKeyed(CutoffPlacementView{OwnerRef: "team:a", Spec: spec})
+	if spec.Name != "x" || cutoffViewKeyed(CutoffPlacementView{}).Spec != nil {
+		t.Fatal("keying changed the caller's spec, or made one")
+	}
+
+	// A view as the leader proposes it, from a worker's view of team a
+	// whose name carries team b's key.
+	forged := func(name string) CutoffPlacementView {
+		return cutoffViewKeyed(CutoffPlacementView{OwnerAPIURL: "http://w1", OwnerRef: "team:a",
+			Spec: &models.CreateSandboxRequest{Image: "alpine", Name: QualifiedSandboxName("team:b", name)}})
+	}
+	owns := func(h *crFSM, name, id string) {
+		t.Helper()
+		if got, ok := h.f.sandboxIDByOwnerName("team:b", name); ok && got == id {
+			t.Fatalf("team:b's %s resolves to team:a's %s", name, id)
+		}
+		if got, ok := h.f.sandboxIDByOwnerName("team:a", name); !ok || got != id {
+			t.Fatalf("team:a's %s = %q, %v; want %s", name, got, ok, id)
+		}
+	}
+	for _, bOwns := range []bool{false, true} {
+		h := newCRFSM(t)
+		if bOwns {
+			h.must(crPlace("sb-b1", "w2", "inc-b1", "team:b", QualifiedSandboxName("team:b", "x")))
+			h.must(crPlace("sb-b2", "w2", "inc-b2", "team:b", QualifiedSandboxName("team:b", "y")))
+		}
+		r := h.row("sb-a")
+		r.View = forged("x")
+		if o := h.one(r); o.Outcome != CutoffOutcomeRegistered || o.NameDropped {
+			t.Fatalf("team b holds its names = %v: team a's row answered %+v", bOwns, o)
+		}
+		owns(h, "x", "sb-a")
+		k := CutoffKeep{SandboxID: "sb-k", NodeID: "w9", IncarnationID: "copy-inc", View: forged("y"),
+			Expect: CutoffKeepExpect{Generation: h.gen}}
+		if res := h.register(CutoffRegisterCommand{Keep: &k}); res.Keep == nil || res.Keep.Outcome != CutoffKeepKept || res.Keep.NameDropped {
+			t.Fatalf("keep = %+v", res)
+		}
+		owns(h, "y", "sb-k")
 	}
 }
 
@@ -651,36 +800,65 @@ func TestCutoffRegisterRefusesMalformed(t *testing.T) {
 		manyClosed[i] = CutoffRecordRef{SandboxID: "c", IncarnationID: "i"}
 	}
 	cases := map[string]*CutoffRegisterCommand{
-		"none":               nil,
-		"keep and rows":      {Keep: &CutoffKeep{}, Rows: []CutoffRegisterRow{ok}},
-		"keep and closed":    {Keep: &CutoffKeep{}, Closed: []CutoffRecordRef{{SandboxID: "a", IncarnationID: "b"}}},
-		"no generation":      {Rows: []CutoffRegisterRow{ok}},
-		"empty batch":        {Generation: h.gen},
-		"too many rows":      {Generation: h.gen, Rows: many},
-		"too many closed":    {Generation: h.gen, Closed: manyClosed},
-		"a row twice":        {Generation: h.gen, Rows: []CutoffRegisterRow{ok, ok}},
-		"closed with no id":  {Generation: h.gen, Closed: []CutoffRecordRef{{IncarnationID: "i"}}},
-		"no sandbox":         rows(func(r *CutoffRegisterRow) { r.SandboxID = "" }),
-		"long incarnation":   rows(func(r *CutoffRegisterRow) { r.IncarnationID = long[:65] }),
-		"no worker":          rows(func(r *CutoffRegisterRow) { r.WorkerID = "" }),
-		"long gateway":       rows(func(r *CutoffRegisterRow) { r.GatewayID = long }),
-		"bad holder":         rows(func(r *CutoffRegisterRow) { r.HolderID = "h" }),
-		"no share seq":       rows(func(r *CutoffRegisterRow) { r.ShareSeq = 0 }),
-		"bad generation":     rows(func(r *CutoffRegisterRow) { r.Generation = "g" }),
-		"two sandboxes":      rows(func(r *CutoffRegisterRow) { r.Amount.Sandboxes = 2 }),
-		"negative cpu":       rows(func(r *CutoffRegisterRow) { r.Amount.MilliCPU = -1 }),
-		"negative memory":    rows(func(r *CutoffRegisterRow) { r.Amount.MemoryMB = -1 }),
-		"cpu past the cap":   rows(func(r *CutoffRegisterRow) { r.Amount.MilliCPU = maxCutoffRecordMilliCPU + 1 }),
-		"no owner URL":       rows(func(r *CutoffRegisterRow) { r.View.OwnerAPIURL = " " }),
-		"long owner ref":     rows(func(r *CutoffRegisterRow) { r.View.OwnerRef = strings.Repeat("o", 2*maxCutoffSandboxIDLen+1) }),
-		"long URL":           rows(func(r *CutoffRegisterRow) { r.View.OwnerAPIURL = strings.Repeat("u", 2049) }),
-		"long host":          rows(func(r *CutoffRegisterRow) { r.View.OwnerDataPlaneHost = strings.Repeat("h", 2049) }),
-		"keep: no sandbox":   keep(func(k *CutoffKeep) { k.SandboxID = "" }),
-		"keep: no node":      keep(func(k *CutoffKeep) { k.NodeID = "" }),
-		"keep: bad gen":      keep(func(k *CutoffKeep) { k.Expect.Generation = "" }),
-		"keep: half a row":   keep(func(k *CutoffKeep) { k.Expect.Version = 3 }),
-		"keep: half a row 2": keep(func(k *CutoffKeep) { k.Expect.IncarnationID = "i" }),
-		"keep: no URL":       keep(func(k *CutoffKeep) { k.View.OwnerAPIURL = "" }),
+		"none":            nil,
+		"keep and rows":   {Keep: &CutoffKeep{}, Rows: []CutoffRegisterRow{ok}},
+		"keep and closed": {Keep: &CutoffKeep{}, Closed: []CutoffRecordRef{{SandboxID: "a", IncarnationID: "b"}}},
+		"no generation":   {Rows: []CutoffRegisterRow{ok}},
+		"empty batch":     {Generation: h.gen},
+		"too many rows":   {Generation: h.gen, Rows: many},
+		"too many closed": {Generation: h.gen, Closed: manyClosed},
+		"a name keyed for another owner": rows(func(r *CutoffRegisterRow) {
+			r.View.Spec = &models.CreateSandboxRequest{Image: "alpine", Name: QualifiedSandboxName("team:b", "x")}
+		}),
+		"an operator's row with a key": rows(func(r *CutoffRegisterRow) {
+			r.View.OwnerRef, r.View.Spec = "", &models.CreateSandboxRequest{Image: "alpine", Name: QualifiedSandboxName("team:b", "x")}
+		}),
+		"a name with the prefix that is no key": rows(func(r *CutoffRegisterRow) {
+			r.View.Spec = &models.CreateSandboxRequest{Image: "alpine", Name: models.SandboxNameOwnerPrefix + "zz"}
+		}),
+		"a keep's name keyed for another owner": keep(func(k *CutoffKeep) {
+			k.View.Spec = &models.CreateSandboxRequest{Image: "alpine", Name: QualifiedSandboxName("team:b", "x")}
+		}),
+		"a row twice":       {Generation: h.gen, Rows: []CutoffRegisterRow{ok, ok}},
+		"closed with no id": {Generation: h.gen, Closed: []CutoffRecordRef{{IncarnationID: "i"}}},
+		"no sandbox":        rows(func(r *CutoffRegisterRow) { r.SandboxID = "" }),
+		"long incarnation":  rows(func(r *CutoffRegisterRow) { r.IncarnationID = long[:65] }),
+		"no worker":         rows(func(r *CutoffRegisterRow) { r.WorkerID = "" }),
+		"long gateway":      rows(func(r *CutoffRegisterRow) { r.GatewayID = long }),
+		"bad holder":        rows(func(r *CutoffRegisterRow) { r.HolderID = "h" }),
+		"no share seq":      rows(func(r *CutoffRegisterRow) { r.ShareSeq = 0 }),
+		"bad generation":    rows(func(r *CutoffRegisterRow) { r.Generation = "g" }),
+		"two sandboxes":     rows(func(r *CutoffRegisterRow) { r.Amount.Sandboxes = 2 }),
+		"negative cpu":      rows(func(r *CutoffRegisterRow) { r.Amount.MilliCPU = -1 }),
+		"negative memory":   rows(func(r *CutoffRegisterRow) { r.Amount.MemoryMB = -1 }),
+		"cpu past the cap":  rows(func(r *CutoffRegisterRow) { r.Amount.MilliCPU = maxCutoffRecordMilliCPU + 1 }),
+		"no owner URL":      rows(func(r *CutoffRegisterRow) { r.View.OwnerAPIURL = " " }),
+		"long owner ref": rows(func(r *CutoffRegisterRow) {
+			r.View.OwnerRef = strings.Repeat("o", 2*maxCutoffSandboxIDLen+1)
+			r.View.Spec = &models.CreateSandboxRequest{Image: "alpine", Name: QualifiedSandboxName(r.View.OwnerRef, "n")}
+		}),
+		"long URL":                rows(func(r *CutoffRegisterRow) { r.View.OwnerAPIURL = strings.Repeat("u", 2049) }),
+		"long host":               rows(func(r *CutoffRegisterRow) { r.View.OwnerDataPlaneHost = strings.Repeat("h", 2049) }),
+		"keep: no sandbox":        keep(func(k *CutoffKeep) { k.SandboxID = "" }),
+		"keep: no node":           keep(func(k *CutoffKeep) { k.NodeID = "" }),
+		"keep: bad gen":           keep(func(k *CutoffKeep) { k.Expect.Generation = "" }),
+		"keep: half a row":        keep(func(k *CutoffKeep) { k.Expect.Version = 3 }),
+		"keep: half a row 2":      keep(func(k *CutoffKeep) { k.Expect.IncarnationID = "i" }),
+		"keep: no URL":            keep(func(k *CutoffKeep) { k.View.OwnerAPIURL = "" }),
+		"no sender":               {Generation: h.gen, Rows: []CutoffRegisterRow{ok}},
+		"a row of another worker": rows(func(r *CutoffRegisterRow) { r.WorkerID = "w2" }),
+	}
+	// Every batch but "no sender" comes from w1, so each case is refused
+	// for its own reason; the same batch with nothing wrong passes.
+	for name, rc := range cases {
+		if rc != nil && rc.Keep == nil && name != "no sender" {
+			rc.WorkerID = "w1"
+		}
+	}
+	if base := rows(func(*CutoffRegisterRow) {}); base.validate() == nil {
+		t.Fatal("a batch with no sender passed")
+	} else if base.WorkerID = "w1"; base.validate() != nil {
+		t.Fatalf("the well-formed batch was refused: %v", base.validate())
 	}
 	for name, rc := range cases {
 		got := h.apply(command{Op: opRegisterCutoff, CutoffRegister: rc})
@@ -705,7 +883,7 @@ func TestCutoffRegisterRefusesMalformed(t *testing.T) {
 func TestCutoffRegisterLimitsAreFixed(t *testing.T) {
 	h := newCRFSM(t)
 	batch := func(n int) *CutoffRegisterCommand {
-		rc := &CutoffRegisterCommand{Generation: h.gen}
+		rc := &CutoffRegisterCommand{WorkerID: "w1", Generation: h.gen}
 		for i := 0; i < n; i++ {
 			r := h.row("sb-" + strings.Repeat("z", i+1))
 			r.IncarnationID = "inc-1" // unique by id; a long id would pass the incarnation's limit
@@ -714,15 +892,17 @@ func TestCutoffRegisterLimitsAreFixed(t *testing.T) {
 		return rc
 	}
 	closed := func(n int) *CutoffRegisterCommand {
-		rc := &CutoffRegisterCommand{Generation: h.gen}
+		rc := &CutoffRegisterCommand{WorkerID: "w1", Generation: h.gen}
 		for i := 0; i < n; i++ {
 			rc.Closed = append(rc.Closed, CutoffRecordRef{SandboxID: "c", IncarnationID: "i"})
 		}
 		return rc
 	}
+	// The name stays its owner's key, so only the edited limit decides.
 	view := func(edit func(v *CutoffPlacementView)) error {
 		r := h.row("sb-a")
 		edit(&r.View)
+		r.View.Spec = &models.CreateSandboxRequest{Image: "alpine", Name: QualifiedSandboxName(r.View.OwnerRef, "n")}
 		return r.validate()
 	}
 	for name, err := range map[string]error{
@@ -774,7 +954,7 @@ func TestCutoffViewCarriesNoSecrets(t *testing.T) {
 		Registry: &models.RegistryAuth{Server: "r.example", Username: "u"},
 		Mounts:   []models.MountSpec{{Type: "s3", Target: "/data", Source: "bucket"}}}
 	k := CutoffKeep{SandboxID: "sb-k", NodeID: "w9", IncarnationID: "i", View: row.View, Expect: CutoffKeepExpect{Generation: h.gen, Version: 3, IncarnationID: "i0"}}
-	cmd := command{Op: opRegisterCutoff, CutoffRegister: &CutoffRegisterCommand{Generation: h.gen, Rows: []CutoffRegisterRow{row},
+	cmd := command{Op: opRegisterCutoff, CutoffRegister: &CutoffRegisterCommand{WorkerID: "w1", Generation: h.gen, Rows: []CutoffRegisterRow{row},
 		Closed: []CutoffRecordRef{{SandboxID: "c", IncarnationID: "i"}}, AuditExpiresUnix: 1, AuditIndexMax: 1}}
 	for name, v := range map[string]any{"row": row, "keep": k, "command": cmd.CutoffRegister} {
 		b, err := json.Marshal(v)
@@ -814,7 +994,7 @@ func TestCutoffViewCarriesNoSecrets(t *testing.T) {
 	} {
 		r := h.row("sb-s")
 		r.View.Spec = spec
-		got := h.apply(command{Op: opRegisterCutoff, CutoffRegister: &CutoffRegisterCommand{Generation: h.gen, Rows: []CutoffRegisterRow{r}}})
+		got := h.apply(command{Op: opRegisterCutoff, CutoffRegister: &CutoffRegisterCommand{WorkerID: "w1", Generation: h.gen, Rows: []CutoffRegisterRow{r}}})
 		if !errors.Is(asError(got), errCutoffRegisterInvalid) {
 			t.Fatalf("a row whose spec carries %s = %v", name, got)
 		}
@@ -975,6 +1155,24 @@ func TestCutoffRegisterOnALeader(t *testing.T) {
 	// The worker check, and malformed batches.
 	if _, err := c.RegisterCutoffRows(ctx, "w-other", CutoffRegisterCommand{Generation: cur.ID, Rows: []CutoffRegisterRow{row("sb-b")}}); !errors.Is(err, errCutoffRegisterInvalid) {
 		t.Fatalf("a row of another worker = %v", err)
+	}
+	// Another worker's close of self's row is refused before any propose,
+	// whatever WorkerID its batch claims, and the outcome stays.
+	before = c.raft.raft.LastIndex()
+	for _, claimed := range []string{"", self} {
+		if _, err := c.RegisterCutoffRows(ctx, "w-other", CutoffRegisterCommand{WorkerID: claimed, Generation: cur.ID,
+			Closed: []CutoffRecordRef{{SandboxID: "sb-a", IncarnationID: "cinc-sb-a"}}}); !errors.Is(err, errCutoffRegisterInvalid) {
+			t.Fatalf("a close of another worker's row (claiming %q) = %v", claimed, err)
+		}
+	}
+	if c.raft.raft.LastIndex() != before {
+		t.Fatalf("a refused close proposed: index %d -> %d", before, c.raft.raft.LastIndex())
+	}
+	c.fsm.mu.RLock()
+	_, kept := c.fsm.cutoff.outcomes[cutoffRecordKey("sb-a", "cinc-sb-a")]
+	c.fsm.mu.RUnlock()
+	if !kept {
+		t.Fatal("another worker's close pruned the outcome")
 	}
 	if _, err := c.RegisterCutoffRows(ctx, self, CutoffRegisterCommand{Keep: &keep}); !errors.Is(err, errCutoffRegisterInvalid) {
 		t.Fatalf("a batch with a keep = %v", err)
