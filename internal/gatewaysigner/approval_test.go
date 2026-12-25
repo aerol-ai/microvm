@@ -266,6 +266,13 @@ func TestChangeWaitsWhileThePassHoldsNoState(t *testing.T) {
 	if err := g.AddMade(ctx, testID(1), exp); err != nil {
 		t.Fatalf("after it: %v", err)
 	}
+	// A Secret wiped after the pass waits for the next pass too: it
+	// writes the first state and its reset.
+	f.set(func(f *fakeAPI) { f.data = nil })
+	w = f.writes()
+	if err := g.AddMade(ctx, testID(2), exp); !errors.Is(err, ErrNotSigning) || f.writes() != w {
+		t.Fatalf("a wiped Secret: %v, %d writes", err, f.writes()-w)
+	}
 }
 
 // #2119 review P3-50: a rotation whose write loses the Secret's
