@@ -21,7 +21,7 @@ import (
 // takes a named person: the customer's admin, with an API token (avm_),
 // single sign-on, Kubernetes or the managed control plane, or Aerol's
 // fleet manager, with a fleet ticket for cluster.brake-release (D23). Never a node, a server, a background loop, a sandbox credential,
-// or the shared operator token, which names no one (brakeReleaseActor).
+// or the shared operator token, which names no one (namedPerson).
 // The leader acts; any other server forwards the call to it once, and the
 // forwarded call keeps its caller.
 
@@ -46,7 +46,7 @@ func (h *handlers) clusterBrakeRelease(w http.ResponseWriter, r *http.Request) {
 			apihttp.WriteError(w, http.StatusBadRequest, "invalid JSON body: want {\"reason\": \"...\"}")
 			return
 		}
-		by, ok := brakeReleaseActor(r)
+		by, ok := namedPerson(r)
 		if !ok {
 			apihttp.WriteError(w, http.StatusForbidden, "a brake release needs a named person: use an API token (avm_), single sign-on or a fleet ticket, not the operator token or a node's certificate")
 			return
@@ -66,11 +66,11 @@ func (h *handlers) clusterBrakeRelease(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// brakeReleaseActor is the person behind a release: their credential's
-// kind and ID, and their name, which the audit record keeps as its
-// structured caller. It refuses the call unless the credential names one
-// person.
-func brakeReleaseActor(r *http.Request) (cluster.BrakeActor, bool) {
+// namedPerson is the person behind an admin change (a brake release, a
+// create-control change): their credential's kind and ID, and their name,
+// which the audit record keeps as its structured caller. It refuses the
+// call unless the credential names one person.
+func namedPerson(r *http.Request) (cluster.BrakeActor, bool) {
 	access, ok := controlplane.AccessFromContext(r.Context())
 	if !ok {
 		return cluster.BrakeActor{}, false
@@ -94,9 +94,16 @@ func brakeReleaseActor(r *http.Request) (cluster.BrakeActor, bool) {
 }
 
 // onBrakeLeader runs serve on the leader, and forwards the call to it from
-// any other server. The body is read only on the leader, so a forwarded
-// call carries it whole.
+// any other server.
 func (h *handlers) onBrakeLeader(w http.ResponseWriter, r *http.Request, serve func(cluster.BrakeController)) {
+	onClusterLeader(h, w, r, clusterBrakeLeaderHeader, serve)
+}
+
+// onClusterLeader runs serve on the leader with its controller T (a
+// server's Cluster), and forwards the call to it from any other server,
+// once: routedHeader marks a forwarded call. The body is read only on the
+// leader, so a forwarded call carries it whole.
+func onClusterLeader[T any](h *handlers, w http.ResponseWriter, r *http.Request, routedHeader string, serve func(T)) {
 	if h.deps.Service == nil {
 		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: not enabled on this node")
 		return
@@ -106,18 +113,18 @@ func (h *handlers) onBrakeLeader(w http.ResponseWriter, r *http.Request, serve f
 		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: not enabled on this node")
 		return
 	}
-	if ctrl, isServer := c.(cluster.BrakeController); isServer && c.Leader() == c.SelfNodeID() {
+	if ctrl, isServer := any(c).(T); isServer && c.Leader() == c.SelfNodeID() {
 		serve(ctrl)
 		return
 	}
-	if r.Header.Get(clusterBrakeLeaderHeader) == "1" {
+	if r.Header.Get(routedHeader) == "1" {
 		w.Header().Set("Retry-After", "1")
 		apihttp.WriteError(w, http.StatusServiceUnavailable, "the leader changed while this call was forwarded; retry")
 		return
 	}
-	if !h.forwardTemplateToLeader(w, r, c, clusterBrakeLeaderHeader) {
+	if !h.forwardTemplateToLeader(w, r, c, routedHeader) {
 		// This node names itself the leader but keeps no Raft state: a
-		// single node, which has no brake.
+		// single node, which has no brake and no create control.
 		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: this node is not a cluster server")
 	}
 }

@@ -141,6 +141,7 @@ type promoteStubCluster struct {
 	*cluster.Noop
 	recordCalls   []string
 	recordSpecs   []*models.CreateSandboxRequest
+	recordMarks   []bool // each promote carried WithTeamQuotaAdmission's mark
 	recordErr     error
 	recordDelay   time.Duration
 	cancelCalls   []string
@@ -181,7 +182,7 @@ func (c *promoteStubCluster) SelfNodeID() string {
 	return c.Noop.SelfNodeID()
 }
 
-func (c *promoteStubCluster) RecordPlacement(_ context.Context, id string, spec *models.CreateSandboxRequest, placementSecrets cluster.PlacementSecrets) error {
+func (c *promoteStubCluster) RecordPlacement(ctx context.Context, id string, spec *models.CreateSandboxRequest, placementSecrets cluster.PlacementSecrets) error {
 	if c.recordDelay > 0 {
 		time.Sleep(c.recordDelay)
 	}
@@ -189,6 +190,7 @@ func (c *promoteStubCluster) RecordPlacement(_ context.Context, id string, spec 
 	// default stub behavior — a client-side Raft error after FSM apply.
 	c.recordCalls = append(c.recordCalls, id)
 	c.recordSpecs = append(c.recordSpecs, spec)
+	c.recordMarks = append(c.recordMarks, cluster.TeamQuotaAdmissionMarked(ctx))
 	if incarnationID := strings.TrimSpace(placementSecrets.IncarnationID); incarnationID != "" {
 		c.placementInc = incarnationID
 	}
@@ -533,6 +535,39 @@ func TestCreateSandboxOnSelectedNode_RecordPlacementNameConflict(t *testing.T) {
 	}
 	if len(stub.deleteCalls) != 1 {
 		t.Fatalf("DeletePlacement calls = %+v, want self-wins promote-fail retract", stub.deleteCalls)
+	}
+}
+
+// A local-only create on a paused cell: its promote, the only Raft write
+// it makes, is refused with the pause. The local sandbox is rolled back and
+// the caller gets the pause's 503 with its Retry-After, not a 500.
+func TestCreateSandboxOnSelectedNode_LocalCreateWhilePaused(t *testing.T) {
+	rt := &apiRecordingRuntime{}
+	stub := &promoteStubCluster{
+		Noop:      cluster.NewNoop("node-a", "http://node-a", ""),
+		recordErr: fmt.Errorf("cluster: fsm apply: %w", cluster.ErrCreatesPaused),
+	}
+	h, _ := newClusterCreateHarness(t, rt, stub)
+
+	req := models.CreateSandboxRequest{Image: "alpine:3.20", ImageDistributionMode: models.ImageDistributionLocalOnly}
+	rr := httptest.NewRecorder()
+	httpReq := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil)
+	h.createSandboxOnSelectedNode(rr, httpReq, req, "")
+
+	if rr.Code != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") != strconv.Itoa(cluster.CreatesPausedRetryAfterSeconds) {
+		t.Fatalf("status = %d, Retry-After %q; want 503 and %d; body=%s", rr.Code, rr.Header().Get("Retry-After"),
+			cluster.CreatesPausedRetryAfterSeconds, rr.Body.String())
+	}
+	if !strings.Contains(rr.Body.String(), cluster.ErrCreatesPaused.Error()) || strings.Contains(rr.Body.String(), "fsm apply") {
+		t.Fatalf("body = %s, want the pause's fixed words only", rr.Body.String())
+	}
+	if len(stub.recordCalls) != 1 || len(rt.destroyIDs) != 1 {
+		t.Fatalf("promotes %+v, destroys %+v; want one promote and the local create rolled back", stub.recordCalls, rt.destroyIDs)
+	}
+	// The mark is what makes the leader check the pause (and the team
+	// quota) on a promote with no reservation; the stub refuses whatever.
+	if !stub.recordMarks[0] {
+		t.Fatal("the local-only create's promote carries no WithTeamQuotaAdmission mark")
 	}
 }
 
