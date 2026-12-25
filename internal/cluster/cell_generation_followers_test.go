@@ -191,12 +191,14 @@ type placementHistory struct {
 
 // restoreControlPlane serves a placement feed from one history, then from
 // another (the restore). A poll at or past the head parks until the
-// request ends, as a parked long-poll does: only the agent can end it.
+// request ends, as a parked long-poll does, or until the test sends a
+// change on deltas (nil: never).
 type restoreControlPlane struct {
 	mu      sync.Mutex
 	cur     placementHistory
 	walkHit func()
 	parked  atomic.Int32
+	deltas  chan PlacementChange
 }
 
 func (cp *restoreControlPlane) set(h placementHistory) {
@@ -224,7 +226,11 @@ func (cp *restoreControlPlane) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		cp.parked.Add(1)
-		<-r.Context().Done()
+		select {
+		case ch := <-cp.deltas:
+			_ = json.NewEncoder(w).Encode(PlacementChangesResponse{Next: ch.Index, Changes: []PlacementChange{ch}})
+		case <-r.Context().Done():
+		}
 	default:
 		http.NotFound(w, r)
 	}
@@ -250,7 +256,7 @@ func keepRow(id, owner string, version uint64) Placement {
 // Reset. Without the reset the poll stayed parked on the restored cell
 // (its head is below the cursor) and the gateway routed by the old owners.
 func TestAgentPlacementFeedResetsOnARestore(t *testing.T) {
-	cp := &restoreControlPlane{}
+	cp := &restoreControlPlane{deltas: make(chan PlacementChange, 1)}
 	cp.set(placementHistory{rows: []Placement{recreateRow("sb-r", "w1", 40), keepRow("sb-k", "w1", 45)}, head: 50})
 	agent := newAgentControlPlaneHarness(t, cp, Member{NodeID: "worker-self", Alive: true, Role: config.NodeRoleWorker})
 	release := make(chan bool, 1)
@@ -319,6 +325,13 @@ func TestAgentPlacementFeedResetsOnARestore(t *testing.T) {
 	if agent.PlacementVersion() != 25 || cellGenerationResettingPlacements.Value() != 0 {
 		t.Fatalf("after the walk: PlacementVersion %d, resetting %d", agent.PlacementVersion(), cellGenerationResettingPlacements.Value())
 	}
+	// A change of the new history, after the landing, moves the mark: the
+	// apply raises it under the current reset count, not one from before
+	// the reset (review of #2094, round 2, P3).
+	waitForFeed(t, "a parked poll after the walk", func() bool { return cp.parked.Load() == 2 })
+	late := keepRow("sb-late", "w2", 31)
+	cp.deltas <- PlacementChange{Index: 31, SandboxID: "sb-late", Placement: &late}
+	waitForFeed(t, "the route-lag mark to follow a change after the reset", func() bool { return agent.PlacementVersion() == 31 })
 	evMu.Lock()
 	defer evMu.Unlock()
 	var sawInFlux, sawReset bool
