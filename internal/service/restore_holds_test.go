@@ -449,3 +449,40 @@ func TestSoleServerShortcutSkipsARestoreHeldRow(t *testing.T) {
 		t.Fatalf("the shortcut did not place a released row: asserted=%v", c.assertedIDs())
 	}
 }
+
+// A create in flight when the reset ran is held, then its promote fails
+// and its own destroy fails too (the leader is away right after a
+// restore). Its mark ends the hold (MarkSandboxRollbackPending), so the
+// rollback-pending sweep undoes it once the leader is back, as for any
+// failed create: the client was told it failed (plan 11.1).
+func TestRollbackOfACreateHeldByAReset(t *testing.T) {
+	ctx := context.Background()
+	svc, st, rt, fc := newRollbackHarness(t, "sb-inflight")
+	now := time.Now().UTC()
+	if _, err := st.ConfirmCellGeneration(ctx, genA, "none", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ConfirmCellGenerationReset(ctx, genB, "none", now, store.CellGenerationReset{Hold: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !st.CellHeld("sb-inflight") {
+		t.Fatal("the reset did not hold the create in flight")
+	}
+	if err := svc.MarkRollbackPending(ctx, "sb-inflight"); err != nil {
+		t.Fatal(err)
+	}
+	requireHold(t, st, "sb-inflight", store.RestoreHoldClosed, store.RestoreHoldClosedCreateUndo)
+	fc.setReadErr(cluster.ErrNotLeader)
+	svc.reconcileRollbackPending(ctx)
+	if got, err := st.Get(ctx, "sb-inflight"); err != nil || !got.RollbackPending {
+		t.Fatalf("row with no leader = %+v, %v; want it kept and marked", got, err)
+	}
+	fc.setReadErr(nil)
+	svc.reconcileRollbackPending(ctx)
+	if _, err := st.Get(ctx, "sb-inflight"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("row after the sweep = %v, want ErrNotFound", err)
+	}
+	if !slices.Contains(rt.destroyIDs, "sb-inflight") {
+		t.Fatalf("the failed create was not destroyed: %v", rt.destroyIDs)
+	}
+}

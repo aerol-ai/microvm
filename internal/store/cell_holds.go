@@ -358,15 +358,9 @@ func (s *Store) cellGuardTx(ctx context.Context, tx *sql.Tx, id string) (closed 
 		closed.cutoff = int(affected)
 	}
 	if restore > 0 {
-		res, err := tx.ExecContext(ctx, restoreHoldCloseSQL, reason, now, id)
-		if err != nil {
-			return cellHoldsClosed{}, fmt.Errorf("close restore hold: %w", err)
+		if closed.restore, err = s.closeRestoreHoldTx(ctx, tx, id, reason, now); err != nil {
+			return cellHoldsClosed{}, err
 		}
-		affected, err := res.RowsAffected()
-		if err != nil {
-			return cellHoldsClosed{}, fmt.Errorf("close restore hold: %w", err)
-		}
-		closed.restore = int(affected)
 	}
 	return closed, nil
 }

@@ -3880,10 +3880,24 @@ func (s *Store) ListAutoImportPendingIDs(ctx context.Context) ([]string, error) 
 // rollback has not finished (models.Sandbox.RollbackPending). It only ever
 // sets the flag: the row's delete is what ends it. ErrNotFound when there is
 // no row, which for a rollback means there is nothing left to roll back.
+//
+// A restore hold on the row closes in the same transaction (close reason
+// create_undo). A create the client was told failed is this node's own to
+// undo, so a reset does not hold a row marked before it
+// (ConfirmCellGenerationReset), and the mark ends a hold the reset wrote
+// while the create was still in flight. Left open, that hold would stop
+// the undo for good: the rollback-pending sweep skips a held row, and a
+// destroy without the act token is refused.
 func (s *Store) MarkSandboxRollbackPending(ctx context.Context, id string) error {
-	result, err := s.db.ExecContext(ctx,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin mark rollback_pending: %w", err)
+	}
+	defer tx.Rollback()
+	now := time.Now().UTC()
+	result, err := tx.ExecContext(ctx,
 		`UPDATE sandboxes SET rollback_pending = 1, updated_at = ? WHERE id = ?`,
-		time.Now().UTC(), id)
+		now, id)
 	if err != nil {
 		return fmt.Errorf("mark rollback_pending: %w", err)
 	}
@@ -3894,6 +3908,14 @@ func (s *Store) MarkSandboxRollbackPending(ctx context.Context, id string) error
 	if affected == 0 {
 		return ErrNotFound
 	}
+	closed, err := s.closeRestoreHoldTx(ctx, tx, id, RestoreHoldClosedCreateUndo, now)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit mark rollback_pending: %w", err)
+	}
+	s.holds.release(id, cellHoldRestore, closed)
 	return nil
 }
 

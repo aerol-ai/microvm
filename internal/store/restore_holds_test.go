@@ -172,6 +172,67 @@ func TestDeleteLifetimeClosesARestoreHold(t *testing.T) {
 	}
 }
 
+// A create in flight when the reset ran is held; its promote then fails,
+// and the mark that records its undo closes the hold in the same write
+// (plan 11.1: a rollback-pending row is not held). Left open, the hold
+// stopped the undo for good. A row never held and a missing row are as
+// before, and a hold that cannot close fails the mark whole.
+func TestMarkRollbackPendingClosesARestoreHold(t *testing.T) {
+	ctx := context.Background()
+	st := restoreHoldStore(t)
+	if _, err := st.ConfirmCellGenerationReset(ctx, "gen-b", "7", time.Now(), CellGenerationReset{Hold: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !st.CellHeld("sb-live") {
+		t.Fatal("the reset did not hold the create in flight")
+	}
+	if err := st.MarkSandboxRollbackPending(ctx, "sb-live"); err != nil {
+		t.Fatal(err)
+	}
+	h, _, _ := st.RestoreHoldFor(ctx, "sb-live")
+	if h.State != RestoreHoldClosed || h.CloseReason != RestoreHoldClosedCreateUndo {
+		t.Fatalf("hold after the mark = %+v", h)
+	}
+	if st.CellHeld("sb-live") || st.holds.maybe.Load() != 0 {
+		t.Fatalf("after the mark: held=%v counter=%d", st.CellHeld("sb-live"), st.holds.maybe.Load())
+	}
+	// The undo now runs: a destroy needs no act token.
+	if removed, err := st.DeleteLifetime(ctx, "sb-live", "inc-sb-live"); err != nil || !removed {
+		t.Fatalf("the undo's delete = %v, %v", removed, err)
+	}
+	// A second mark of a row never held, and a missing row.
+	if err := st.MarkSandboxRollbackPending(ctx, "sb-undo"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkSandboxRollbackPending(ctx, "sb-none"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("a missing row = %v", err)
+	}
+
+	t.Run("a close that fails", func(t *testing.T) {
+		st := restoreHoldStore(t)
+		if _, err := st.ConfirmCellGenerationReset(ctx, "gen-b", "7", time.Now(), CellGenerationReset{Hold: true}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.db.ExecContext(ctx, `CREATE TRIGGER planted_close BEFORE UPDATE ON restore_holds BEGIN SELECT RAISE(ABORT, 'planted'); END`); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.MarkSandboxRollbackPending(ctx, "sb-live"); err == nil || !strings.Contains(err.Error(), "close restore hold") {
+			t.Fatalf("a mark whose hold cannot close = %v", err)
+		}
+		sb, err := st.Get(ctx, "sb-live")
+		if err != nil || sb.RollbackPending || !st.CellHeld("sb-live") {
+			t.Fatalf("a failed mark left the row marked or the hold gone: %+v %v held=%v", sb, err, st.CellHeld("sb-live"))
+		}
+	})
+	t.Run("no table", func(t *testing.T) {
+		st := restoreHoldStore(t)
+		st.restoreHoldsTable = false
+		if err := st.MarkSandboxRollbackPending(ctx, "sb-live"); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 // A restore hold alone (no cut-off journal row) stops the secrets steps,
 // which run before the row delete, and they leave the hold open for it.
 func TestClusterSecretDeletesRefuseARestoreHeldID(t *testing.T) {

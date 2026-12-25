@@ -41,6 +41,11 @@ const (
 	RestoreHoldReleasedDeleteRecord = "delete_record"
 )
 
+// RestoreHoldClosedCreateUndo closes the hold of a row whose create failed
+// after the reset held it (MarkSandboxRollbackPending): its undo is the
+// node's own.
+const RestoreHoldClosedCreateUndo = "create_undo"
+
 const cellHoldRestore cellHoldSource = 2
 
 // The guard's reads. The table's primary key is the sandbox id, so a probe
@@ -115,6 +120,23 @@ func (s *Store) ConfirmCellGenerationReset(ctx context.Context, id, rootCut stri
 		s.holds.addOnce(sb, cellHoldRestore)
 	}
 	return g, nil
+}
+
+// closeRestoreHoldTx closes id's open restore hold in tx with reason and
+// returns how many it closed (0 or 1), for holds.release after the commit.
+func (s *Store) closeRestoreHoldTx(ctx context.Context, tx *sql.Tx, id, reason string, now time.Time) (int, error) {
+	if !s.restoreHoldsTable {
+		return 0, nil
+	}
+	res, err := tx.ExecContext(ctx, restoreHoldCloseSQL, reason, now, id)
+	if err != nil {
+		return 0, fmt.Errorf("close restore hold: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("close restore hold: %w", err)
+	}
+	return int(n), nil
 }
 
 // writeRestoreHolds holds every live local row in tx and returns the ids
