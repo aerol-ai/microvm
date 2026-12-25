@@ -60,6 +60,11 @@ func (r *ClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1.AerolClu
 	// customer's operator still on the old version would roll back
 	// Aerol's upgrade (plan Phase 7 item 1, "one rollout driver", ER19).
 	remote := remoteOrchestrator(c) != nil
+	if remote {
+		// Before the servers-only read is dropped below: it carries the
+		// cell's record of this operator's release too.
+		r.reportOperatorVersion(ctx, c, api, ro)
+	}
 	if remote && ro != nil && ro.Scope == upgradewire.ScopeServers {
 		// Aerol's servers-only rollout: no node of this side is in it,
 		// and its target is not this data plane's version. Read as a

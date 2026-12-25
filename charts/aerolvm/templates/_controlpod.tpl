@@ -153,6 +153,8 @@ containers:
       # Asking a server for the owner on every routed request costs the
       # servers by traffic; the cache costs them by sandbox (E3).
       - { name: SB_CLUSTER_OWNER_CACHE, value: "true" }
+      # As on the workers (edge.exposeTCP).
+      - { name: SB_EXPOSE_TCP, value: {{ ternary "true" "false" (and $root.Values.edge.enabled $root.Values.edge.exposeTCP) | quote }} }
       {{- if $gateway }}
       # The gateway serves sandbox links by SNI, and SSH. Ingress proxy
       # routing (C11, plans/ingress-proxy-routing.md) stays off here for now:

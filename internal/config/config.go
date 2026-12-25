@@ -248,6 +248,13 @@ type Config struct {
 	// leaves the pod; a direct path would skip the private-range block when
 	// that Service is internal (C24).
 	SandboxNodeIngressClosed bool
+	// TCPExposeOff refuses expose_port protocol=tcp (SB_EXPOSE_TCP=false;
+	// default on). A raw-TCP exposure answers with a host port on the
+	// ingress, so it needs an ingress that publishes the host-port range.
+	// The Helm chart's gateway Service publishes 443 and SSH only, so there
+	// the URL reached nothing. protocol=tls rides the SNI route on 443 and
+	// keeps working.
+	TCPExposeOff bool
 	// DiskLimitCheckInterval is how often the disk watchdog checks each
 	// container sandbox's writable layer against its DiskGB
 	// (SB_DISK_LIMIT_CHECK_INTERVAL, default 15s; 0 turns it off). The
@@ -2777,6 +2784,7 @@ func load(keyTool bool) (Config, error) {
 		SandboxPidsLimit:                  getEnvInt("SB_SANDBOX_PIDS_LIMIT", 4096),
 		SandboxInterconnect:               getEnvBool("SB_SANDBOX_INTERCONNECT", false),
 		SandboxNodeIngressClosed:          !getEnvBool("SB_SANDBOX_NODE_INGRESS", true),
+		TCPExposeOff:                      !getEnvBool("SB_EXPOSE_TCP", true),
 		DiskLimitCheckInterval:            getEnvDuration("SB_DISK_LIMIT_CHECK_INTERVAL", 15*time.Second),
 		Runtime:                           offer.DefaultRuntime,
 		ContainerEngine:                   getEnv("SB_CONTAINER_ENGINE", models.ContainerEngineDocker),
@@ -4211,6 +4219,9 @@ func load(keyTool bool) (Config, error) {
 	}
 
 	if err := validateTLSIssuer(cfg); err != nil {
+		return Config{}, err
+	}
+	if _, err := CaddyAdminSocket(cfg.CaddyAdminURL); err != nil {
 		return Config{}, err
 	}
 

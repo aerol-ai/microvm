@@ -329,6 +329,10 @@ func Classify(err error) Classification {
 	// matches ErrRuntimeNotImplemented, so it comes first to keep its code.
 	case errors.Is(err, service.ErrPodLinksUnsupported):
 		return Classification{Status: http.StatusNotImplemented, Code: models.ErrorCodeSandboxLinksUnavailable, Message: err.Error()}
+	// A protocol=tcp expose_port on an install whose ingress publishes no
+	// host-port range (SB_EXPOSE_TCP=false). Same reason to come first.
+	case errors.Is(err, service.ErrTCPExposeUnavailable):
+		return Classification{Status: http.StatusNotImplemented, Code: models.ErrorCodeTCPExposeUnavailable, Message: err.Error()}
 
 	// The node cannot keep IPv6 off its sandbox networks right now. The
 	// cause (a netlink error) is for the node's log, not the caller.

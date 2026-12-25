@@ -243,6 +243,7 @@ var enrollmentScopeRows = map[string]string{
 	"POST /v1/cluster/orphans/{id}/reclaim-local":              "---YY",
 	"POST /v1/cluster/upgrade":                                 "---YY",
 	"POST /v1/cluster/upgrade/finalize":                        "---YY",
+	"POST /v1/cluster/upgrade/operator":                        "Y--YY",
 	"POST /v1/cluster/upgrade/resume":                          "---YY",
 	"POST /v1/cluster/upgrade/rollback":                        "---YY",
 	"POST /v1/cluster/upgrade/signing/end-old-tokens":          "---YY",

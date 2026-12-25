@@ -75,8 +75,14 @@
 #     server sandboxd writes its routes into. Open the port to the balancer
 #     only.
 
+# The admin API is on a unix socket (CADDY_ADMIN_LISTEN in scripts/install.sh),
+# not on a TCP port: only Caddy and the socket folder's group can open it.
+# Make the folder first (install.sh's caddy.service drop-in does it at every
+# start: /run is empty after a reboot), with the group sandboxd runs in:
+#     install -d -o caddy -g caddy -m 2750 /run/aerolvm-caddy
+# and point sandboxd at it with SB_CADDY_ADMIN_URL=unix:///run/aerolvm-caddy/admin.sock.
 {
-    admin localhost:2019
+    admin unix//run/aerolvm-caddy/admin.sock|0220
 }
 
 https://{{ROOT_SITE_ADDRESS}} {

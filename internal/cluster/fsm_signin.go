@@ -44,7 +44,7 @@ const (
 
 // signInFSMOpsVersion is the build that applies opSignInProposal and
 // opApproveSignIn.
-const signInFSMOpsVersion = 35
+const signInFSMOpsVersion = 36
 
 // The bounds below, identity.MaxFileBytes, signing.MaxSignedSize and
 // fixedPrintable are checked in the apply and again on restore. Never tighten

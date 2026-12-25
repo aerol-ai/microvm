@@ -51,6 +51,13 @@ const (
 	ClusterUpgradeSigningPath             = "/v1/cluster/upgrade/signing"
 	ClusterUpgradeSigningStartPath        = "/v1/cluster/upgrade/signing/start"
 	ClusterUpgradeSigningEndOldTokensPath = "/v1/cluster/upgrade/signing/end-old-tokens"
+	// ClusterUpgradeOperatorPath: POST, the customer's operator on a
+	// remote cell reports its own release (OperatorVersionReport) and
+	// gets OperatorVersionReport back. The enrollment credential may call
+	// it. The leader writes the version only when it changes, so a repeat
+	// is cheap; the operator still sends it only when the rollout read's
+	// OperatorVersion is not its own.
+	ClusterUpgradeOperatorPath = "/v1/cluster/upgrade/operator"
 
 	// NodeUpgradePath is the single-node route (no cluster mode): POST
 	// starts an upgrade of this node (NodeUpgradeRequest) and answers 202
@@ -94,6 +101,7 @@ const (
 	ErrCodeUpgradeRunning        = "upgrade_running"         // a local upgrade already holds the node's lock
 	ErrCodeUploadQuota           = "upload_quota"            // the node holds MaxUploadTotalBytes of uploads already
 	ErrCodeClusterVersion        = "cluster_version"         // the active cluster version is below what the request needs
+	ErrCodeOperatorSkew          = "operator_skew"           // the customer's operator is too old for the target, or its version is unknown
 )
 
 // Scopes of a rollout: which nodes it moves. A managed cell upgrades its
@@ -365,8 +373,21 @@ type Rollout struct {
 	// began, and takes off one added later when it is done with the node.
 	KeepsOperatorCordons bool `json:"keeps_operator_cordons,omitempty"`
 	// Scope is the nodes the rollout moves: ScopeAll, or ScopeServers.
-	Scope string        `json:"scope,omitempty"`
-	Nodes []RolloutNode `json:"nodes"`
+	Scope string `json:"scope,omitempty"`
+	// OperatorVersion is the release the customer's operator last
+	// reported on ClusterUpgradeOperatorPath; empty when none did. A
+	// customer's operator that reads another value reports its own.
+	OperatorVersion string        `json:"operator_version,omitempty"`
+	Nodes           []RolloutNode `json:"nodes"`
+}
+
+// OperatorVersionReport is ClusterUpgradeOperatorPath's body and answer:
+// the release of the customer's operator, as its build stamps it
+// (internal/version), for example v0.8.0. Changed is true in the answer
+// when this report moved the cell's record.
+type OperatorVersionReport struct {
+	Version string `json:"version"`
+	Changed bool   `json:"changed,omitempty"`
 }
 
 // ServerSigningStatus is ClusterUpgradeSigningPath's answer.

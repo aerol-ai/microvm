@@ -1,6 +1,6 @@
 {
   "source": "aerolvm_route",
-  "name": "{http.request.host}.",
+  "name": "{http.request.host}.owner.internal.",
   "port": "{sbport}",
   "refresh": "1s",
   "resolver": "127.0.0.1:53053",

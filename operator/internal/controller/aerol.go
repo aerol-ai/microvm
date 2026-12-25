@@ -25,6 +25,7 @@ type AerolAPI interface {
 	UpgradePrepareStatus(ctx context.Context, id string) (upgradewire.UpgradePrepareStatus, error)
 	Rollout(ctx context.Context) (*upgradewire.Rollout, error)
 	ActiveFSMOpsVersion(ctx context.Context) (int, error)
+	ReportOperatorVersion(ctx context.Context, version string) (upgradewire.OperatorVersionReport, error)
 	ApplyImages(ctx context.Context, version string, req upgradewire.ApplyRequest) (*upgradewire.Rollout, error)
 	Rollback(ctx context.Context) error
 	// The operator's own admin API token (operator_token.go).

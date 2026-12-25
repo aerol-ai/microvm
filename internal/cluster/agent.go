@@ -1678,13 +1678,23 @@ func (a *Agent) fetchPlacementPage(req PlacementPageRequest) PlacementPageRespon
 	return out
 }
 
+// PlacementOf answers a failed read with false, like a missing row. A
+// caller that acts on "no placement" uses LookupPlacement instead.
 func (a *Agent) PlacementOf(sandboxID string) (Placement, bool) {
-	lookup, ok, err := a.lookupPlacement(context.Background(), sandboxID)
+	p, ok, _ := a.LookupPlacement(context.Background(), sandboxID)
+	return p, ok
+}
+
+// LookupPlacement is PlacementOf with a failed read returned as an error:
+// found is false with a nil error only on the control plane's 404. The
+// read is the same one, with the same timeout.
+func (a *Agent) LookupPlacement(ctx context.Context, sandboxID string) (Placement, bool, error) {
+	lookup, ok, err := a.lookupPlacement(ctx, sandboxID)
 	if err != nil || !ok {
-		return Placement{}, false
+		return Placement{}, false, err
 	}
 	a.observePlacementVersion(lookup.Placement.Version)
-	return lookup.Placement, true
+	return lookup.Placement, true, nil
 }
 
 // PlacementsByIDs batch-looks up IDs via a single control-plane POST.

@@ -385,7 +385,13 @@ func formatAuditRecord(nodeID string, ev auditlog.Event) string {
 		parts = append(parts, "reason="+ev.Reason)
 	}
 	if ev.Dropped > 0 {
-		parts = append(parts, "dropped="+strconv.FormatInt(ev.Dropped, 10))
+		// An egress_unverified marker carries the count of the egress
+		// records it vouches for in this field; none of them was dropped.
+		label := "dropped="
+		if ev.Kind == "egress_unverified" {
+			label = "count="
+		}
+		parts = append(parts, label+strconv.FormatInt(ev.Dropped, 10))
 	}
 	if r := ev.Request; r != nil {
 		if r.Status != 0 {

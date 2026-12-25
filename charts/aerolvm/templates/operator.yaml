@@ -8,7 +8,8 @@
 # namespace (pods, Services, volume claims), Nodes and Karpenter NodeClaims
 # (read; a NodeClaim deleted to return an emptied machine), the API
 # server's Service and EndpointSlice in default and the ServiceCIDRs (read,
-# C24), TokenReview (a joining pod's identity, §15.2), and its own objects.
+# C24), TokenReview (a joining pod's identity, §15.2), its own two CRDs
+# (read, by name: the release they came from), and its own objects.
 # No other pod of AerolVM has any.
 apiVersion: v1
 kind: ServiceAccount
@@ -39,6 +40,13 @@ rules:
   - apiGroups: [authentication.k8s.io]
     resources: [tokenreviews]
     verbs: [create]
+  # The release AerolVM's two CRDs came from (aerolvm.io/release): the
+  # operator reports a CRD older than itself (aerolvm_operator_crd_behind).
+  # Read only, by name.
+  - apiGroups: [apiextensions.k8s.io]
+    resources: [customresourcedefinitions]
+    resourceNames: [aerolclusters.aerolvm.io, aerolnodes.aerolvm.io]
+    verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
