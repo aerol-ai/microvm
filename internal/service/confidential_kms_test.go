@@ -351,11 +351,14 @@ func TestConfidentialKMSStopAndStart(t *testing.T) {
 	if _, err := svc.UpdateLifecycle(ctx, resp.ID, models.Lifecycle{StopIfIdleFor: time.Minute, Serverless: true}); err != nil {
 		t.Fatalf("stop timers = %v", err)
 	}
-	// The sweep stops it when the server's idle timeout says so.
-	svc.cfg.IdleTimeoutMinutes = 30
+	// The sweep stops it when the server's idle timeout says so. The
+	// timeout comes from a copy: svc.cfg is fixed once the service runs,
+	// and the create's background identity push still reads it.
+	cfg := svc.cfg
+	cfg.IdleTimeoutMinutes = 30
 	row, _ := svc.store.Get(context.Background(), resp.ID)
 	row.Lifecycle, row.LastActiveAt = models.Lifecycle{}, time.Now().Add(-time.Hour)
-	if act, _ := svc.sweepDecision(row, time.Now(), svc.cfg.IdleTimeout(), time.Time{}); act != lifecycleStop {
+	if act, _ := svc.sweepDecision(row, time.Now(), cfg.IdleTimeout(), time.Time{}); act != lifecycleStop {
 		t.Fatalf("sweepDecision = %v, want a stop", act)
 	}
 	// A fleet suspend stops it like any other.

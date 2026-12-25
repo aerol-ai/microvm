@@ -1404,6 +1404,57 @@ func TestChartRendersBothShapes(t *testing.T) {
 		if why := refuseSpec(c); why != "" {
 			t.Fatalf("%s: the operator refuses the chart's cell: %s", env, why)
 		}
+		if want == shapeRemote {
+			remoteGatewayKeepsItsToken(t, string(raw), c)
+		}
+	}
+}
+
+// remoteGatewayKeepsItsToken stamps the chart's remote gateway template
+// (Phase 4b): the gateway runs as <cluster>-gateway with no automounted
+// token, the one API token reaches the agent alone (never setup or the
+// edge), the agent knows its signer Secret, and the operator's zone pin
+// keeps the template's rule against workers' machines.
+func remoteGatewayKeepsItsToken(t *testing.T, rendered string, c *v1.AerolCluster) {
+	t.Helper()
+	var cm corev1.ConfigMap
+	for _, doc := range strings.Split(rendered, "\n---") {
+		if strings.Contains(doc, "kind: ConfigMap") && strings.Contains(doc, "-pod-templates") {
+			if err := yaml.Unmarshal([]byte(doc), &cm); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	tm, err := ParsePodTemplate(cm.Data[TemplateGateway])
+	if err != nil {
+		t.Fatalf("the remote gateway template: %v", err)
+	}
+	pod, err := Stamp(tm, StampInput{JoinURL: testJoinURL, JoinCA: testJoinCA, Cluster: c,
+		Node: node(c.Name+"-gateway-0", v1.RoleGateway, "", "z-a"), Namespace: testNS, Version: "v0.7.2", PVC: "data-x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pod.Spec.ServiceAccountName != c.Name+"-gateway" || pod.Spec.AutomountServiceAccountToken == nil || *pod.Spec.AutomountServiceAccountToken {
+		t.Fatalf("gateway account %q, automount %v", pod.Spec.ServiceAccountName, pod.Spec.AutomountServiceAccountToken)
+	}
+	var holders []string
+	for _, ctr := range append(append([]corev1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...) {
+		for _, m := range ctr.VolumeMounts {
+			if m.Name == "gateway-api-token" {
+				holders = append(holders, ctr.Name)
+			}
+		}
+	}
+	if !reflect.DeepEqual(holders, []string{AgentContainer}) {
+		t.Fatalf("the gateway's API token is in %v, want the agent alone", holders)
+	}
+	agent := pod.Spec.Containers[containerIndex(pod.Spec.Containers, AgentContainer)]
+	if !hasEnv(agent.Env, "SB_CLUSTER_GATEWAY_SIGNER_SECRET") || !hasEnv(agent.Env, "SB_CLUSTER_ORCHESTRATOR") {
+		t.Fatal("the stamped gateway lacks its signer Secret or remote setting")
+	}
+	a := pod.Spec.Affinity
+	if a == nil || a.PodAntiAffinity == nil || len(a.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution) != 1 || a.NodeAffinity == nil {
+		t.Fatalf("stamped affinity %+v", a)
 	}
 }
 

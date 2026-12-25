@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/privmode"
 	"github.com/aerol-ai/microvm/pkg/auditlog"
 )
 
@@ -34,6 +35,19 @@ var (
 	// budget refused (429). Not a rejection: the loss is recorded in the
 	// sandbox's own coalesced rate_limited record.
 	auditIngestThrottledTotal = expvar.NewInt("aerolvm_audit_ingest_throttled_total")
+	// auditIngestUnverifiedTotal counts events answered 503 because the
+	// binding check could not reach an answer (a failed placement or row
+	// read). In single privilege mode that is not a loss: the worker spills
+	// them and the drain keeps them, with an egress_unverified record. A
+	// steady rise means the node cannot read its placements.
+	auditIngestUnverifiedTotal = expvar.NewInt("aerolvm_audit_ingest_unverified_total")
+	// auditIngestUnverifiedLostTotal is the part of auditIngestUnverifiedTotal
+	// that is lost: in split privilege mode the root helper starts WASM
+	// workers without a spill folder (wasmWorkerEnv in pkg/daemon, rootd's
+	// wasmAgentEnv), so a worker drops a record it cannot post, and nothing
+	// reaches the chain. This counter (alert SandboxdAuditEgressRecordsLost)
+	// is the only trace until split-mode workers get a spill folder.
+	auditIngestUnverifiedLostTotal = expvar.NewInt("aerolvm_audit_ingest_unverified_lost_total")
 )
 
 var errAuditIngestBindingStale = errors.New("audit ingest capability no longer belongs to an active local sandbox")
@@ -376,6 +390,11 @@ func (ing *auditIngestServer) handleEgress(w http.ResponseWriter, r *http.Reques
 		if errors.Is(err, errAuditIngestBindingStale) {
 			http.Error(w, "stale sandbox capability", http.StatusUnauthorized)
 		} else {
+			// A 5xx, never a 4xx: a worker spills a 5xx and drops a 4xx.
+			auditIngestUnverifiedTotal.Add(1)
+			if ing.svc.cfg.PrivilegeMode == privmode.Split {
+				auditIngestUnverifiedLostTotal.Add(1)
+			}
 			http.Error(w, "sandbox validation unavailable", http.StatusServiceUnavailable)
 		}
 		return

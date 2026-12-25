@@ -47,6 +47,7 @@ var k8sAlerts = map[string]string{
 	"AerolVMNodeLost":                     "warning",
 	"AerolVMOperatorReconcileErrors":      "warning",
 	"AerolVMServerMaintenanceTooLong":     "warning",
+	"AerolVMCRDsBehind":                   "warning",
 	"AerolVMHeadroomLow":                  "warning",
 	"AerolVMCreatesRefusedNoRoom":         "critical",
 	"AerolVMWorkerDiskHigh":               "warning",
@@ -77,9 +78,15 @@ var k8sAlerts = map[string]string{
 // TestChartCarriesSetupAlertsAsIs checks each copy against its source.
 var chartSetupAlerts = map[string]bool{
 	"SandboxdRootHelperRefusal":             true,
+	"SandboxdAuditEgressRecordsLost":        true,
 	"SandboxdDataRingRewrapNeeded":          true,
 	"SandboxdDataRingCopyRefused":           true,
 	"SandboxdKeyRevoked":                    true,
+	"SandboxdGatewaySignerNotReady":         true,
+	"SandboxdGatewaySignerReset":            true,
+	"SandboxdGatewayKeysRefused":            true,
+	"SandboxdTokenRecordRefused":            true,
+	"SandboxdTokenRecordsUnchecked":         true,
 	"SandboxdClusterBrakeHeld":              true,
 	"SandboxdClusterNodeUnheardTooLong":     true,
 	"SandboxdClusterGatewayVeto":            true,
@@ -103,6 +110,7 @@ var operatorMetrics = []string{
 	"aerolvm_operator_node_certificates_pending",
 	"aerolvm_operator_cert_renewal_failures_total",
 	"aerolvm_edge_dns_ok",
+	"aerolvm_operator_crd_behind",
 }
 
 // operatorHistograms are operator histograms: their _bucket, _count and

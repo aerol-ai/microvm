@@ -6,8 +6,12 @@ every field added since. This pre-upgrade Job brings AerolVM's two CRDs up to
 this chart's (aerolvm-operator --apply-crds). Its role may only get and update
 those two, by name, and every object here is deleted once the Job succeeds.
 A rollback runs no pre-upgrade hook: the newer CRDs stay, and their fields are
-additive. Off (cluster.operator.upgradeCRDs: false) when someone else manages
-CRDs; then apply charts/aerolvm/crds/ before each upgrade.
+additive. The CRDs are cluster-wide, so another install in the cluster may run
+a newer release: the Job never replaces a CRD from a newer release
+(aerolvm.io/release, which release.yml writes into crds/), writes a Warning
+event instead, and the upgrade goes on. Off (cluster.operator.upgradeCRDs:
+false) when someone else manages CRDs; then apply charts/aerolvm/crds/ before
+each upgrade.
 */}}
 {{- $name := printf "%s-crd-upgrade" (include "aerolvm.name" .) }}
 apiVersion: v1
@@ -51,6 +55,44 @@ metadata:
     helm.sh/hook-weight: "-10"
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
 roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $name }}-{{ .Release.Namespace }} }
+subjects:
+  - { kind: ServiceAccount, name: {{ $name }}, namespace: {{ .Release.Namespace }} }
+---
+# A Warning event when it keeps a newer CRD (an older chart's copy never
+# replaces it): create events in default, nothing else. The API server takes
+# an event about a cluster-scoped object (a CRD) only there, and that is
+# where `kubectl describe crd` looks. Named for this install, since every
+# install in the cluster shares default.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-{{ .Release.Namespace }}
+  namespace: default
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+    app.kubernetes.io/component: crd-upgrade
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+rules:
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-{{ .Release.Namespace }}
+  namespace: default
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+    app.kubernetes.io/component: crd-upgrade
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}-{{ .Release.Namespace }} }
 subjects:
   - { kind: ServiceAccount, name: {{ $name }}, namespace: {{ .Release.Namespace }} }
 ---

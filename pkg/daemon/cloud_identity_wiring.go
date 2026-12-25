@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 
@@ -40,6 +41,13 @@ type identityKeyBootstrapper interface {
 func bootstrapCloudIdentity(ctx context.Context, svc identityKeyBootstrapper, logger *slog.Logger, delay time.Duration) bool {
 	for attempt := 1; ; attempt++ {
 		err := svc.EnsureIdentityKeysReady(ctx)
+		if errors.Is(err, service.ErrIdentityAtGateways) {
+			// A remote cell: the gateways make and keep the keys on
+			// their own pass (internal/gatewaysigner), so there is nothing
+			// to wait for here.
+			logger.Info("identity: in this remote cell the gateways keep the issuer signing keys")
+			return true
+		}
 		if err == nil {
 			logger.Info("identity: issuer signing keys ready")
 			return true

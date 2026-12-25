@@ -52,7 +52,7 @@ func (r *runRig) logFileCommands() {
 	if err != nil {
 		r.t.Fatal(err)
 	}
-	const anchor = "\ncurl() { echo \"curl $*\" >>\"$LOG\"; command curl \"$@\"; }\n"
+	const anchor = "\n\tcommand curl \"$@\"\n}\n"
 	if strings.Count(string(raw), anchor) != 1 {
 		r.t.Fatal("the rig's stubs moved; update logFileCommands")
 	}

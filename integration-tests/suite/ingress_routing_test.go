@@ -728,6 +728,11 @@ func TestIngressChurnNewConnectionsAndExecStreams(t *testing.T) {
 	}
 }
 
+// caddyAdminConfigCmd prints a node's Caddy config: through the admin socket
+// install.sh puts Caddy's admin API on, else the TCP port a node not yet
+// re-installed still uses.
+const caddyAdminConfigCmd = "sudo curl -fsS --unix-socket /run/aerolvm-caddy/admin.sock http://localhost/config/ 2>/dev/null || curl -fsS http://127.0.0.1:2019/config/"
+
 // UC-173: a live public sandbox with an http and a tcp exposure leaves no
 // trace in Caddy on any node. It has no "sandbox-<id>..." route and no
 // tcp-port server; the static routes carry it. Proven by reading each node's
@@ -750,7 +755,7 @@ func TestIngressRoutingNoPerSandboxCaddyRoutes(t *testing.T) {
 		if !ok {
 			continue
 		}
-		out, err := harness.SSHRun(t, host, "curl -fsS http://127.0.0.1:2019/config/")
+		out, err := harness.SSHRun(t, host, caddyAdminConfigCmd)
 		if err != nil {
 			t.Fatalf("%s: read caddy config: %v\n%s", n.Name, err, out)
 		}

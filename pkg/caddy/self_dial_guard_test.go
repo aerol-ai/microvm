@@ -1,7 +1,6 @@
 package caddy_test
 
 import (
-	"context"
 	"encoding/json"
 	"net"
 	"net/netip"
@@ -104,35 +103,45 @@ func loopbackAnswers(t *testing.T, localIP string) map[string]netip.Addr {
 	return out
 }
 
+// serveResponder serves r on a UDP socket it binds and keeps, and returns
+// the socket's address. It used to free a port and let ListenAndServe bind
+// it again in a goroutine. That failed on busy CI runners with "connection
+// refused" for about a second: another socket can take the freed number
+// in between (ListenAndServe also binds TCP on it, and the free check was
+// UDP only), and a late goroutine can miss askA's retries. A socket bound
+// before the server starts has neither problem: the kernel holds a query
+// until the server reads it. askA asks over UDP only, so no TCP socket.
 func serveResponder(t *testing.T, r *routedns.Responder) string {
 	t.Helper()
-	ln, err := net.ListenPacket("udp", "127.0.0.1:0")
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr := ln.LocalAddr().String()
-	_ = ln.Close()
-	ctx, cancel := context.WithCancel(context.Background())
+	started := make(chan struct{})
+	srv := &dns.Server{PacketConn: pc, Handler: r, NotifyStartedFunc: func() { close(started) }}
 	done := make(chan error, 1)
-	go func() { done <- r.ListenAndServe(ctx, addr) }()
-	t.Cleanup(func() { cancel(); <-done })
-	return addr
+	go func() { done <- srv.ActivateAndServe() }()
+	// Shutdown before the server has started does nothing, so the cleanup
+	// would wait forever: wait for the start here.
+	select {
+	case <-started:
+	case err := <-done:
+		_ = pc.Close()
+		t.Fatalf("serve the responder: %v", err)
+	}
+	// Shutdown waits for the serve loop to end and closes pc.
+	t.Cleanup(func() { _ = srv.Shutdown(); <-done })
+	return pc.LocalAddr().String()
 }
 
-// askA returns the A answer for name, or nil (NXDOMAIN, NODATA).
+// askA returns the A answer for name, or nil (NXDOMAIN, NODATA). The server
+// is up (serveResponder), so one query is enough.
 func askA(t *testing.T, addr, name string) net.IP {
 	t.Helper()
 	m := new(dns.Msg)
 	m.SetQuestion(dns.Fqdn(name), dns.TypeA)
-	c := &dns.Client{Timeout: 2 * time.Second}
-	var in *dns.Msg
-	var err error
-	for range 50 { // the server may still be binding
-		if in, _, err = c.Exchange(m, addr); err == nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	c := &dns.Client{Timeout: 10 * time.Second}
+	in, _, err := c.Exchange(m, addr)
 	if err != nil {
 		t.Fatalf("ask %s: %v", name, err)
 	}

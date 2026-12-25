@@ -160,7 +160,7 @@ Certificates from `cluster-sign-node.sh` (Terraform's `one_line_join = false`) n
 To stop that:
 
 1. Run `sudo sandboxd adopt` on the first server, then on each other server, as in [Let an older cluster use join commands](/cluster/upgrade/#let-an-older-cluster-use-join-commands). From then on, each node renews its certificate when two thirds of its life is gone (60 days for a 90-day certificate), and the new one names its role.
-2. Once the warnings stop, set `SB_CLUSTER_RAFT_REQUIRE_ROLE=true` on every server. Each server then refuses a certificate with no role on port `7000`. A server whose own certificate does not name the server role refuses to start, so set it only after step 1.
+2. Wait until every server has logged `cluster: node cert renewed` since step 1. The warnings stopping is not the signal: they stop as soon as the cluster has a record of each node, long before the certificates renew. Then set `SB_CLUSTER_RAFT_REQUIRE_ROLE=true` on one server at a time: set it, restart that server, and check that it is back in the cluster before you go on to the next. Each server then refuses a certificate with no role on port `7000`. **Turned on too early, it stops a server from starting:** a server whose own certificate does not name the server role refuses to start, and its log says why.
 
 `aerolvm_cluster_raft_peer_refusals_total` counts the refused connections. Its `key` label gives the reason, and the `SandboxdClusterRaftPeerRefused` alert fires when the count keeps rising.
 
