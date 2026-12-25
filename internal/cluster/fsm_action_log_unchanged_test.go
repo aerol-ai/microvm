@@ -193,6 +193,9 @@ var actionLogOpAnswers = map[string][]any{
 	"opIssueCutoffShare":      {cutoffShareApplyResult{}}, "opAckCutoffShare": {cutoffShareApplyResult{}},
 	"opExpireCutoffShare": {cutoffShareApplyResult{}}, "opCutoffWindow": {cutoffWindowApplyResult{}},
 
+	// The token uncarry answers nil or an error (fsm_token_uncarry.go).
+	"opUncarryAPITokens": nil,
+
 	// A stamp on opActionLog is never read (recordStampedActionLocked):
 	// the entry is the event.
 	"opActionLog": nil,

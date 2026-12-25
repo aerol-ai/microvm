@@ -30,15 +30,12 @@ const (
 	// opSetCellGeneration writes a new generation id. Only this server's
 	// own generation loop proposes it (cell_generation.go); a raw forward
 	// is refused (client.go), so no worker or gateway can force every node
-	// into a reset. 65 is a placeholder: 59 to 64 are taken by PRs in
-	// flight, so the number is checked again when this merges.
+	// into a reset.
 	opSetCellGeneration opCode = 65
 
 	// cellGenerationFSMOpsVersion is the build that applies
 	// opSetCellGeneration and snapshots the generation. Nothing proposes
-	// the op until every Raft server reports it. A placeholder like the
-	// opcode: the next free version on main, so the gate tests pass with
-	// no gap. The final number is set when this lands.
+	// the op until every Raft server reports it.
 	cellGenerationFSMOpsVersion = 37
 
 	// maxCellGenerationHistory bounds the records kept, current included.

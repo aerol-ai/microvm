@@ -112,6 +112,9 @@ type CellGenerationEvent struct {
 	// Overflow is set when events were dropped for a slow subscriber since
 	// its last one: it must treat this as a reset with an unknown cut.
 	Overflow bool
+	// Spread is the leader's window for the token walks of a reset (0
+	// when it sent none: the follower uses its floor).
+	Spread time.Duration
 }
 
 var (
@@ -145,6 +148,9 @@ type nodeCellGeneration struct {
 	staleProbeAt atomic.Int64
 	subMu        sync.Mutex
 	subs         []*cellGenerationSub
+	// tokenCopy is the token mirror's copy, for the carry base a reset
+	// stores (SetCellGenerationTokenCopy); nil on a node without a mirror.
+	tokenCopy atomic.Pointer[func() (CellGenerationTokenCopy, bool)]
 }
 
 type cellGenerationSub struct {
@@ -267,6 +273,13 @@ func (g *nodeCellGeneration) checkAnswer(status int, sent, got string) (stale bo
 
 // confirm records id as confirmed and tells the subscribers.
 func (g *nodeCellGeneration) confirm(ctx context.Context, id, rootCut string, reset bool, cut string) error {
+	return g.confirmWith(ctx, id, rootCut, reset, cut, 0)
+}
+
+// confirmWith is confirm with the leader's spread for the followers. On a
+// reset it also stores the carry base, in the same transaction, when the
+// node holds a token copy and its store keeps bases (section 2.4, P3-4).
+func (g *nodeCellGeneration) confirmWith(ctx context.Context, id, rootCut string, reset bool, cut string, spread time.Duration) error {
 	g.mu.Lock()
 	prev := g.rec
 	if prev.ID == id {
@@ -274,7 +287,14 @@ func (g *nodeCellGeneration) confirm(ctx context.Context, id, rootCut string, re
 		return nil
 	}
 	next := CellGenerationRecord{ID: id, RootCut: rootCut}
-	if g.store != nil {
+	if base, ok := g.carryBase(reset, cut, prev.RootCut, rootCut); ok {
+		rec, err := base.store.ConfirmCellGenerationWithCarryBase(ctx, id, rootCut, time.Now(), base.base)
+		if err != nil {
+			g.mu.Unlock()
+			return err
+		}
+		next = rec
+	} else if g.store != nil {
 		rec, err := g.store.ConfirmCellGeneration(ctx, id, rootCut, time.Now())
 		if err != nil {
 			g.mu.Unlock()
@@ -293,8 +313,35 @@ func (g *nodeCellGeneration) confirm(ctx context.Context, id, rootCut string, re
 	}
 	g.rec = next
 	g.mu.Unlock()
-	g.publish(CellGenerationEvent{ID: id, Previous: prev.ID, Reset: reset, Cut: cut})
+	g.publish(CellGenerationEvent{ID: id, Previous: prev.ID, Reset: reset, Cut: cut, Spread: spread})
 	return nil
+}
+
+type carryBaseWrite struct {
+	store CellGenerationCarryBaseStore
+	base  CellGenerationCarryBase
+}
+
+// carryBase is the base a reset stores: the token copy, with the carry
+// cut. None for an adopt or a store that keeps no bases. A node without a
+// copy (it restarted before a reset's walk landed) stores the cut alone,
+// which moves a base already stored to the new id: the walk reads only
+// its own generation's base. Called under g.mu.
+func (g *nodeCellGeneration) carryBase(reset bool, cut, prevRootCut, rootCut string) (carryBaseWrite, bool) {
+	if !reset || g.store == nil {
+		return carryBaseWrite{}, false
+	}
+	bs, ok := g.store.(CellGenerationCarryBaseStore)
+	if !ok {
+		return carryBaseWrite{}, false
+	}
+	base := CellGenerationCarryBase{Cut: carryCut(cut, prevRootCut, rootCut), CutOnly: true}
+	if src := g.tokenCopy.Load(); src != nil {
+		if cp, ok := (*src)(); ok {
+			base.CellGenerationTokenCopy, base.CutOnly = cp, false
+		}
+	}
+	return carryBaseWrite{store: bs, base: base}, true
 }
 
 func (g *nodeCellGeneration) publish(ev CellGenerationEvent) {
@@ -334,6 +381,8 @@ type probeVerdict struct {
 	kind    generationVerdictKind
 	cut     string
 	rootCut string
+	// spread is a reset answer's token walk window (0 for none).
+	spread time.Duration
 }
 
 // parseProbeAnswer reads the probe's headers.
@@ -346,7 +395,7 @@ func parseProbeAnswer(h http.Header) (probeVerdict, error) {
 	case h.Get(HeaderCellGenerationAdopt) == "1":
 		v.kind = verdictAdopt
 	case h.Get(HeaderCellGenerationCut) != "":
-		v.kind, v.cut = verdictReset, h.Get(HeaderCellGenerationCut)
+		v.kind, v.cut, v.spread = verdictReset, h.Get(HeaderCellGenerationCut), parseCellGenerationSpread(h)
 		if !validWireCut(v.cut, false) {
 			return v, errors.New("cluster: malformed generation probe cut")
 		}
@@ -404,7 +453,7 @@ func (g *nodeCellGeneration) resolve(ctx context.Context, seenGot string, ask fu
 		cellGenerationNodeConfirms.Add("adopt", 1)
 		g.lastKind = v.kind
 	default:
-		if err := g.confirm(ctx, v.id, v.rootCut, true, v.cut); err != nil {
+		if err := g.confirmWith(ctx, v.id, v.rootCut, true, v.cut, v.spread); err != nil {
 			return verdictReset, err
 		}
 		cellGenerationNodeConfirms.Add("reset", 1)

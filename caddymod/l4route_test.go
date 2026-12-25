@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -82,7 +83,9 @@ func TestL4RouteHandle(t *testing.T) {
 		// to this route, so it is closed.
 		{"this node's own address", "sb1.sandbox.test", map[string]answer{owner: {ip: "192.0.2.1"}}, "", true, 1},
 		{"an owner next to this node", "sb1.sandbox.test", map[string]answer{owner: {ip: "192.0.2.2"}}, "192.0.2.2:443", false, 1},
-		{"an owner by name", "sb1.sandbox.test", map[string]answer{owner: {cname: "w-1.nodes.example"}}, "w-1.nodes.example:443", false, 1},
+		// The name is resolved and its checked address dialed
+		// (TestL4RouteOwnerByName has the rest).
+		{"an owner by name", "sb1.sandbox.test", map[string]answer{owner: {cname: "w-1.nodes.example"}}, "10.2.0.8:443", false, 1},
 		{"an upper-case SNI", "SB1.Sandbox.TEST", map[string]answer{owner: {ip: "10.2.0.7"}}, "10.2.0.7:443", false, 1},
 		// A custom domain this cell does not route: closed, as the failed
 		// dial closed it before.
@@ -92,6 +95,7 @@ func TestL4RouteHandle(t *testing.T) {
 		{"no SNI", "", nil, "", true, 0},
 		{"an SNI DNS cannot carry", strings.Repeat("a", 64) + ".sandbox.test", nil, "", true, 0},
 	}
+	fakeOwnerNames(t, map[string][]string{"w-1.nodes.example": {"10.2.0.8"}})
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			resp, addr := startResponder(t, tc.zone)
@@ -134,6 +138,126 @@ func TestL4Dialable(t *testing.T) {
 	}
 	if l4Dialable(nil) {
 		t.Error("l4Dialable(nil) = true")
+	}
+}
+
+// An owner known by name: the responder's CNAME is cached like any answer,
+// but the name is resolved on every connection, and the proxy gets the
+// first address l4Dialable allows, as an IP literal. A name with only this
+// node's own addresses is refused and closed; one that does not resolve is
+// an error (closed, counted, not "no route").
+func TestL4RouteOwnerByName(t *testing.T) {
+	const owner = "sb1.sandbox.test.rt.internal."
+	for _, tc := range []struct {
+		name    string
+		addrs   []string // the name's addresses; nil = not found
+		dial    string   // "" = closed
+		noRoute bool
+		refused int64
+		errs    int64
+		// cname is the responder's answer when not w-1.nodes.example. A
+		// target that reads as an address is never resolved (lookups 0).
+		cname   string
+		lookups int64
+	}{
+		{"one address", []string{"10.2.0.8"}, "10.2.0.8:443", false, 0, 0, "", 3},
+		// TestMain's 192.0.2.1 is this node's: skipped, the next one dialed.
+		{"this node's address first", []string{"192.0.2.1", "10.2.0.8"}, "10.2.0.8:443", false, 0, 0, "", 3},
+		{"only this node's address", []string{"192.0.2.1"}, "", true, 1, 0, "", 3},
+		{"loopback", []string{"127.0.0.1"}, "127.0.0.1:443", false, 0, 0, "", 3},
+		{"an IPv4-mapped address", []string{"::ffff:10.2.0.8"}, "10.2.0.8:443", false, 0, 0, "", 3},
+		{"IPv6", []string{"2001:db8::8"}, "[2001:db8::8]:443", false, 0, 0, "", 3},
+		{"no address", []string{}, "", true, 1, 0, "", 3},
+		{"not found", nil, "", false, 0, 1, "", 3},
+		// Review of #2133, P2-1: a CNAME target that reads as an address,
+		// with a zone (net.ParseIP refuses it, so the responder answers
+		// CNAME, and netip.ParseAddr takes it). Refused, never dialed.
+		{"a CNAME to an IPv6 address with a zone", nil, "", true, 1, 0, "2001:db8::5%en0.", 0},
+		{"a CNAME to this node's mapped address with a zone", nil, "", true, 1, 0, "::ffff:192.0.2.1%en0.", 0},
+		{"a CNAME to this node's mapped address", nil, "", true, 1, 0, "::ffff:192.0.2.1.", 0},
+		{"a CNAME to another node's address", nil, "10.2.0.8:443", false, 0, 0, "10.2.0.8.", 0},
+		{"a CNAME to another node's mapped address", nil, "10.2.0.8:443", false, 0, 0, "::ffff:10.2.0.8.", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			zone := map[string][]string{}
+			if tc.addrs != nil {
+				zone["w-1.nodes.example"] = tc.addrs
+			}
+			names := fakeOwnerNames(t, zone)
+			cname := "w-1.nodes.example."
+			if tc.cname != "" {
+				cname = tc.cname
+			}
+			resp, addr := startResponder(t, map[string]answer{owner: {cname: cname}})
+			h := newL4Route(t, addr)
+			refused, errs := l4Counters.refused.Load(), l4Counters.errors.Load()
+			for i := range 3 {
+				next := &nextProxy{}
+				err := h.Handle(l4conn(t, "sb1.sandbox.test"), next)
+				switch {
+				case tc.dial != "":
+					if err != nil || next.calls != 1 || next.dial != tc.dial {
+						t.Fatalf("connection %d: err=%v calls=%d dial=%q, want %q", i, err, next.calls, next.dial, tc.dial)
+					}
+				case next.calls != 0:
+					t.Fatalf("connection %d: the proxy ran (dial %q), want the connection closed", i, next.dial)
+				case err == nil || errors.Is(err, errNoL4Route) != tc.noRoute:
+					t.Fatalf("connection %d: err = %v, want closed with errNoL4Route = %v", i, err, tc.noRoute)
+				}
+			}
+			if n := resp.count(owner); n != 1 {
+				t.Errorf("%d responder lookups for 3 connections, want 1 (the CNAME is cached)", n)
+			}
+			if n := names.Load(); n != tc.lookups {
+				t.Errorf("%d name lookups for 3 connections, want %d (a name: never cached)", n, tc.lookups)
+			}
+			if d := l4Counters.refused.Load() - refused; d != 3*tc.refused {
+				t.Errorf("refused %d, want %d", d, 3*tc.refused)
+			}
+			if d := l4Counters.errors.Load() - errs; d != 3*tc.errs {
+				t.Errorf("errors %d, want %d", d, 3*tc.errs)
+			}
+		})
+	}
+}
+
+// A resolver that does not answer holds the connection for at most
+// ownerNameTimeout, then the connection is closed with an error.
+func TestL4RouteOwnerNameTimesOut(t *testing.T) {
+	prevLookup, prevTimeout := lookupOwnerName, ownerNameTimeout
+	lookupOwnerName = func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(5 * time.Second): // no deadline: fail, not hang
+			return nil, errors.New("the lookup had no deadline")
+		}
+	}
+	ownerNameTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { lookupOwnerName, ownerNameTimeout = prevLookup, prevTimeout })
+	start := time.Now()
+	_, err := ownerDial(context.Background(), "w-1.nodes.example:443")
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 5*time.Second {
+		t.Fatalf("err = %v after %v, want the deadline within ownerNameTimeout", err, time.Since(start))
+	}
+}
+
+// The real system resolver, as Caddy uses it: localhost resolves without
+// the network, to loopback, which the handler dials.
+func TestL4RouteResolvesWithTheSystemResolver(t *testing.T) {
+	prev := lookupOwnerName
+	lookupOwnerName = net.DefaultResolver.LookupNetIP
+	t.Cleanup(func() { lookupOwnerName = prev })
+	dial, err := ownerDial(context.Background(), "localhost:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, port, _ := net.SplitHostPort(dial)
+	if ip, err := netip.ParseAddr(host); err != nil || !ip.IsLoopback() || port != "443" {
+		t.Fatalf("localhost:443 dials %q, want a loopback address on 443", dial)
+	}
+	if _, err := ownerDial(context.Background(), "no-port"); err == nil {
+		t.Fatal("an answer without a port: no error")
 	}
 }
 
@@ -385,25 +509,25 @@ func ownAddress(t *testing.T) string {
 	return ""
 }
 
-// Through a real Caddy, in the shape sandboxd writes on an ingress node:
-// tls-mux on every address, route 0 (an arrival on loopback goes to the
-// HTTPS site) and the SNI route (this handler, then the proxy). A client
-// reaches tls-mux on this machine's own non-loopback address, the way an
-// outside client does. An answer that is that same address is closed after
-// one lookup and never comes back to tls-mux; the loopback answer (LocalIP)
-// still reaches the site through route 0.
+// ingressCaddy loads a real Caddy in the shape sandboxd writes on an
+// ingress node: tls-mux on every address, route 0 (an arrival on loopback
+// goes to the HTTPS site, whose body is "site") and the SNI route (this
+// handler, then the proxy), with the responder answering zone. get
+// reaches tls-mux on own, this machine's own non-loopback address, the way
+// an outside client does. nodeAddrs is the machine's real list, as in a
+// running Caddy (TestMain fakes it).
 //
 // Linux only: tls-mux binds every address, which on macOS asks the
-// firewall. CI's caddy-plugin-tests job runs it.
-func TestL4RouteRefusesThisNodesOwnAddressThroughCaddy(t *testing.T) {
+// firewall. CI's caddy-plugin-tests job runs the tests that use it.
+func ingressCaddy(t *testing.T, zone func(own string) map[string]answer) (own string, resp *stubResponder, get func(sni string) (string, error)) {
+	t.Helper()
 	if runtime.GOOS != "linux" {
 		t.Skip("binds every address; runs on Linux (CI, or a golang container)")
 	}
-	own := ownAddress(t)
+	own = ownAddress(t)
 	if own == "" {
 		t.Skip("this machine has no non-loopback IPv4 address")
 	}
-	// The machine's real addresses, as in a running Caddy (TestMain fakes them).
 	prev := nodeAddrs
 	nodeAddrs = &addrSet{list: net.InterfaceAddrs, now: time.Now}
 	t.Cleanup(func() { nodeAddrs = prev })
@@ -419,10 +543,7 @@ func TestL4RouteRefusesThisNodesOwnAddressThroughCaddy(t *testing.T) {
 	}
 	_, muxPort, _ := net.SplitHostPort(ln.Addr().String())
 	ln.Close()
-	resp, dnsAddr := startResponder(t, map[string]answer{
-		"own.example.test.rt.internal.":  {ip: own},
-		"self.example.test.rt.internal.": {ip: "127.0.0.1"},
-	})
+	resp, dnsAddr := startResponder(t, zone(own))
 
 	cfg := map[string]any{
 		"admin":   map[string]any{"listen": freeAddr(t), "config": map[string]any{"persist": false}},
@@ -451,7 +572,7 @@ func TestL4RouteRefusesThisNodesOwnAddressThroughCaddy(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = caddy.Stop() })
 
-	get := func(sni string) (string, error) {
+	get = func(sni string) (string, error) {
 		tr := &http.Transport{
 			TLSClientConfig: &tls.Config{ServerName: sni, InsecureSkipVerify: true}, // the stub site's own cert
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -468,20 +589,23 @@ func TestL4RouteRefusesThisNodesOwnAddressThroughCaddy(t *testing.T) {
 		body, err := io.ReadAll(r.Body)
 		return string(body), err
 	}
+	return own, resp, get
+}
 
-	if got, err := get("self.example.test"); err != nil || got != "site" {
-		t.Fatalf("self.example.test (LocalIP): %q, %v; want the site through route 0", got, err)
-	}
-
+// wantClosedAtOnce asserts that sni's connection is closed after one
+// lookup, with one refusal, and never comes back to tls-mux (a cache hit
+// would be the connection's second pass through the route).
+func wantClosedAtOnce(t *testing.T, resp *stubResponder, get func(string) (string, error), sni string) {
+	t.Helper()
 	hits, refused := l4Counters.hits.Load(), l4Counters.refused.Load()
-	got, err := get("own.example.test")
+	got, err := get(sni)
 	var ne net.Error
 	switch {
 	case err == nil:
-		t.Fatalf("own.example.test answered %q, want the connection closed", got)
+		t.Fatalf("%s answered %q, want the connection closed", sni, got)
 	case errors.As(err, &ne) && ne.Timeout():
-		t.Fatalf("own.example.test: %v, after the dial came back to tls-mux %d times; want the connection closed at once",
-			err, l4Counters.hits.Load()-hits)
+		t.Fatalf("%s: %v, after the dial came back to tls-mux %d times; want the connection closed at once",
+			sni, err, l4Counters.hits.Load()-hits)
 	}
 	time.Sleep(200 * time.Millisecond) // room for a hop that should not happen
 	if n := l4Counters.hits.Load() - hits; n != 0 {
@@ -490,7 +614,50 @@ func TestL4RouteRefusesThisNodesOwnAddressThroughCaddy(t *testing.T) {
 	if n := l4Counters.refused.Load() - refused; n != 1 {
 		t.Fatalf("refused %d, want 1", n)
 	}
-	if n := resp.count("own.example.test.rt.internal."); n != 1 {
+	if n := resp.count(sni + ".rt.internal."); n != 1 {
 		t.Fatalf("%d lookups, want 1", n)
+	}
+}
+
+// Through a real Caddy (ingressCaddy): an answer that is this machine's
+// own address is closed after one lookup and never comes back to tls-mux;
+// the loopback answer (LocalIP) still reaches the site through route 0.
+func TestL4RouteRefusesThisNodesOwnAddressThroughCaddy(t *testing.T) {
+	_, resp, get := ingressCaddy(t, func(own string) map[string]answer {
+		return map[string]answer{
+			"own.example.test.rt.internal.":  {ip: own},
+			"self.example.test.rt.internal.": {ip: "127.0.0.1"},
+		}
+	})
+	if got, err := get("self.example.test"); err != nil || got != "site" {
+		t.Fatalf("self.example.test (LocalIP): %q, %v; want the site through route 0", got, err)
+	}
+	wantClosedAtOnce(t, resp, get, "own.example.test")
+}
+
+// The same for an owner known by name (a CNAME, as on the operator's
+// Kubernetes clusters), through a real Caddy and its real proxy. A name
+// whose address is this machine's own is closed at once; with the check
+// gone, the proxy would dial that address and the connection would come
+// back to tls-mux again and again. A name whose address is loopback
+// reaches the site: the proxy dials the address the handler checked, and
+// never looks the name up itself (the system resolver does not know it).
+func TestL4RouteRefusesANameForThisNodeThroughCaddy(t *testing.T) {
+	own, resp, get := ingressCaddy(t, func(string) map[string]answer {
+		return map[string]answer{
+			"own.example.test.rt.internal.":  {cname: "w-own.nodes.example.invalid."},
+			"self.example.test.rt.internal.": {cname: "w-self.nodes.example.invalid."},
+		}
+	})
+	names := fakeOwnerNames(t, map[string][]string{
+		"w-own.nodes.example.invalid":  {own},
+		"w-self.nodes.example.invalid": {"127.0.0.1"},
+	})
+	if got, err := get("self.example.test"); err != nil || got != "site" {
+		t.Fatalf("self.example.test (a name for loopback): %q, %v; want the site through route 0", got, err)
+	}
+	wantClosedAtOnce(t, resp, get, "own.example.test")
+	if n := names.Load(); n != 2 {
+		t.Fatalf("%d name lookups, want 2 (one per connection)", n)
 	}
 }

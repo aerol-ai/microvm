@@ -496,6 +496,7 @@ var apiRows = map[string]Row{
 	"POST /v1/cluster/sub-ca-renewal/certificate":     enrolled(admin), // the customer's operator hands in what its root signed (ER20)
 	"POST /v1/cluster/sub-ca-renewal/installed":       admin,
 	"POST /v1/cluster/upgrade/operator":               enrolled(admin), // the customer's operator's own release (operator skew, ER20): no ticket sets it
+	"POST /v1/cluster/tokens/uncarry":                 admin,           // token admin: it lets revoked tokens work again, so no ticket may
 	"POST /v1/cluster/wasm-migrate":                   adminData,       // the checkpoint passes through the server
 	"POST /v1/node/upgrade":                           admin,
 	"POST /v1/node/upgrade-prepare":                   admin,

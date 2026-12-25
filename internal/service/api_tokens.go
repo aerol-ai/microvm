@@ -46,6 +46,10 @@ var (
 	// ErrAPITokenClusterVersion is a token write before every Raft server
 	// runs a build that applies token ops (409).
 	ErrAPITokenClusterVersion = errors.New("not every server supports API tokens yet: upgrade every server first")
+	// ErrAPITokenUncarryGeneration is an uncarry the leader could not pin
+	// to the cell's current generation: it has none yet, or it changed
+	// while the call ran (409). Retry once the cell's id is settled.
+	ErrAPITokenUncarryGeneration = errors.New("the cell's generation id is not settled yet: retry the uncarry")
 	// ErrAPITokensUnavailable is a token write whose outcome is unknown or
 	// that could not reach the leader (503). After a create, the token may
 	// exist without its secret: list tokens, find it by name, revoke it by
@@ -347,8 +351,10 @@ func (unavailableTokens) LookupToken(string) (identity.TokenRecord, bool, bool) 
 // AttachCluster and before the API server is built.
 //
 // Boot cost: one SELECT of api_tokens on a single node; nothing on a Raft
-// server; one background goroutine on any other cluster node. Nothing runs
-// on CreateSandbox.
+// server; on any other cluster node two background goroutines (the mirror,
+// and its follower of the cell generation, token_carry.go) and, when the
+// mirror starts, two reads of the token carry in state.db. Nothing runs on
+// CreateSandbox.
 func (s *Service) StartAPITokens(ctx context.Context) error {
 	if !s.cfg.IdentityEnabled {
 		return nil
@@ -371,8 +377,15 @@ func (s *Service) StartAPITokens(ctx context.Context) error {
 				// Only a remote cell's gateways and workers check the
 				// records: there the orchestrator that serves them is Aerol's.
 				RecordKeys: s.tokenRecordKeys(),
+				// The carry of a cell generation reset lives in state.db
+				// (token_carry.go).
+				Carry:       tokenCarryStore{db: s.store, now: s.apiTokenNow},
+				OnResetting: cluster.SetCellGenerationTokensResetting,
+				// An uncarry lifts only this node's generation's carry.
+				CellGeneration: tokenCellGeneration(s.Cluster()),
 			})
 			s.apiTokenMirror = m
+			s.followCellGenerationForTokens(ctx, m)
 			go m.Run(ctx)
 		}
 	}
