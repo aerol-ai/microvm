@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -71,6 +72,16 @@ func (d *gatewayDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// set changes d between runs, and sent is what the rotates named, both
+// under d.mu: a handler that closed its connection may still be running.
+func (d *gatewayDaemon) set(f func(*gatewayDaemon)) { d.mu.Lock(); defer d.mu.Unlock(); f(d) }
+
+func (d *gatewayDaemon) sent() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Clone(d.rotates)
+}
+
 // The CLI finds the gateway's sandboxd and its token in the env files, the
 // process's env over them; reads the key; and rotates only with --yes,
 // naming the key it read (or --if-current), so a send with no answer is
@@ -128,8 +139,8 @@ func TestGatewaySignerCLI(t *testing.T) {
 	if code, out, errOut := run("approval-key"); code != 0 || !strings.Contains(out, "approval key 1073741825 (signing state generation 7)") {
 		t.Fatalf("the read, from the env files: %d %q %q", code, out, errOut)
 	}
-	if len(d.rotates) != 0 {
-		t.Fatalf("a rotate was sent without --yes: %v", d.rotates)
+	if len(d.sent()) != 0 {
+		t.Fatalf("a rotate was sent without --yes: %v", d.sent())
 	}
 	// The process's env beats the files.
 	env["SB_PAT_TOKEN"] = "another-token"
@@ -139,34 +150,34 @@ func TestGatewaySignerCLI(t *testing.T) {
 	delete(env, "SB_PAT_TOKEN")
 	// Two sends with no answer, then one that lands: all three name the
 	// key read first.
-	d.drop = 2
+	d.set(func(d *gatewayDaemon) { d.drop = 2 })
 	code, out, errOut := run("rotate-approval-key", "--yes")
 	if code != 0 || !strings.Contains(out, "approval key rotated: 1073741832 replaced 1073741825 (generation 8)") ||
-		strings.Join(d.rotates, ",") != "1073741825,1073741825,1073741825" {
-		t.Fatalf("a rotate: %d %q %q, sent %v", code, out, errOut, d.rotates)
+		strings.Join(d.sent(), ",") != "1073741825,1073741825,1073741825" {
+		t.Fatalf("a rotate: %d %q %q, sent %v", code, out, errOut, d.sent())
 	}
 	// Run again with the old key named: nothing to do.
-	d.rotates = nil
+	d.set(func(d *gatewayDaemon) { d.rotates = nil })
 	if code, out, _ := run("rotate-approval-key", "--yes", "--if-current", "1073741825"); code != 0 ||
-		!strings.Contains(out, "is no longer current: key 1073741832 is") || len(d.rotates) != 1 {
-		t.Fatalf("a rotate again: %d %q, sent %v", code, out, d.rotates)
+		!strings.Contains(out, "is no longer current: key 1073741832 is") || len(d.sent()) != 1 {
+		t.Fatalf("a rotate again: %d %q, sent %v", code, out, d.sent())
 	}
 	// A rotate whose answer is lost: the try after it finds the new key,
 	// writes nothing, and says an earlier try may have rotated it.
-	d.key, d.rotates, d.lose = "1073741825", nil, 1
+	d.set(func(d *gatewayDaemon) { d.key, d.rotates, d.lose = "1073741825", nil, 1 })
 	if code, out, _ := run("rotate-approval-key", "--yes"); code != 0 ||
-		!strings.Contains(out, "key 1073741832 is (generation 8). This call wrote nothing: an earlier try") || len(d.rotates) != 2 {
-		t.Fatalf("a lost answer: %d %q, sent %v", code, out, d.rotates)
+		!strings.Contains(out, "key 1073741832 is (generation 8). This call wrote nothing: an earlier try") || len(d.sent()) != 2 {
+		t.Fatalf("a lost answer: %d %q, sent %v", code, out, d.sent())
 	}
 	// A refusal is not sent again.
-	d.rotates, d.refuse = nil, http.StatusConflict
-	if code, _, errOut := run("rotate-approval-key", "--yes"); code != 1 || !strings.Contains(errOut, "409") || len(d.rotates) != 1 {
-		t.Fatalf("a refusal: %d %q, sent %v", code, errOut, d.rotates)
+	d.set(func(d *gatewayDaemon) { d.rotates, d.refuse = nil, http.StatusConflict })
+	if code, _, errOut := run("rotate-approval-key", "--yes"); code != 1 || !strings.Contains(errOut, "409") || len(d.sent()) != 1 {
+		t.Fatalf("a refusal: %d %q, sent %v", code, errOut, d.sent())
 	}
 	// No answer at all: it says how to see whether it rotated.
-	d.rotates, d.refuse, d.drop = nil, 0, gatewaySignerTries
-	if code, _, errOut := run("rotate-approval-key", "--yes"); code != 1 || !strings.Contains(errOut, "sandboxd gateway-signer approval-key") || len(d.rotates) != gatewaySignerTries {
-		t.Fatalf("no answer: %d %q, sent %v", code, errOut, d.rotates)
+	d.set(func(d *gatewayDaemon) { d.rotates, d.refuse, d.drop = nil, 0, gatewaySignerTries })
+	if code, _, errOut := run("rotate-approval-key", "--yes"); code != 1 || !strings.Contains(errOut, "sandboxd gateway-signer approval-key") || len(d.sent()) != gatewaySignerTries {
+		t.Fatalf("no answer: %d %q, sent %v", code, errOut, d.sent())
 	}
 	// The daemon down.
 	srv.Close()
