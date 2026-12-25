@@ -21,18 +21,22 @@ import (
 
 // tokenCell is a node's cluster that also writes API tokens to the cell,
 // as cluster.Agent does: fail answers the writes in turn (nil stores the
-// record), and every write is kept.
+// record), and every write is kept. onWrite, when set, runs in each write.
 type tokenCell struct {
 	*cellIDView
-	mu     sync.Mutex
-	writes []cluster.APITokenWriteRequest
-	fail   []error
+	mu      sync.Mutex
+	writes  []cluster.APITokenWriteRequest
+	fail    []error
+	onWrite func()
 }
 
 func (c *tokenCell) WriteAPIToken(_ context.Context, req cluster.APITokenWriteRequest) (cluster.APITokenWriteResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.writes = append(c.writes, req)
+	if c.onWrite != nil {
+		c.onWrite()
+	}
 	if len(c.fail) > 0 {
 		err := c.fail[0]
 		c.fail = c.fail[1:]
@@ -276,6 +280,27 @@ func TestGatewayTokenFailureRule(t *testing.T) {
 	second, err := gw.CreateAPIToken(customer, models.CreateAPITokenRequest{Name: "ci-4", Role: "runner", Team: "payments", ExpiresIn: "30d"})
 	if err != nil || second.ID == first.ID || len(cell.sent()) != n+1 {
 		t.Fatalf("an id the Secret counts: %+v, %v, %d writes", second, err, len(cell.sent())-n)
+	}
+	// Taking a token off is best effort: with the Secret down by then, the
+	// cell's refusal still answers, and the token stays counted until it
+	// expires.
+	gw.apiTokenEntropy = nil
+	cell.onWrite = func() { rc.secret.set(func(f *signerSecret) { f.down = true }) }
+	cell.failNext(cluster.ErrAPITokenNameTaken)
+	if _, err := gw.CreateAPIToken(customer, models.CreateAPITokenRequest{Name: "ci-5", Role: "runner", Team: "payments", ExpiresIn: "30d"}); !errors.Is(err, ErrAPITokenNameTaken) {
+		t.Fatalf("a refusal the Secret cannot take off: %v", err)
+	}
+	cell.onWrite = nil
+	rc.secret.set(func(f *signerSecret) { f.down = false })
+	if _, held := rc.secretState().Made[last()]; !held {
+		t.Fatal("a token taken off a Secret that was down")
+	}
+	// No entropy: nothing is minted, counted or sent.
+	gw.apiTokenEntropy = bytes.NewReader(nil)
+	writes, n := rc.secretWrites(), len(cell.sent())
+	if _, err := gw.CreateAPIToken(customer, models.CreateAPITokenRequest{Name: "ci-6", Role: "runner", Team: "payments", ExpiresIn: "30d"}); err == nil ||
+		!strings.Contains(err.Error(), "mint") || rc.secretWrites() != writes || len(cell.sent()) != n {
+		t.Fatalf("no entropy: %v", err)
 	}
 }
 
