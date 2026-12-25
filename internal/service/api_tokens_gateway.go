@@ -92,6 +92,10 @@ var (
 	// ErrAPITokenRevokeUnavailable is a revoke at a gateway that cannot
 	// write its signer Secret now (503): nothing was revoked.
 	ErrAPITokenRevokeUnavailable = errors.New("this gateway cannot revoke API tokens now: it cannot use its signer Secret; nothing was revoked: retry, or use another gateway")
+	// ErrAPITokenRevokeUnchecked is a revoke at a gateway of a token the
+	// gateways never listed, before the gateway could read the cell's
+	// record of it (503): nothing was revoked.
+	ErrAPITokenRevokeUnchecked = errors.New("this gateway has not read the cell's token list yet, so it cannot check this token; nothing was revoked: retry in a few seconds, or use another gateway")
 )
 
 // gatewayTokenCreatesRefused is
@@ -107,7 +111,9 @@ var gatewayTokenCreatesRefused = expvar.NewMap("aerolvm_gateway_token_creates_re
 // cell holds the token unsigned; signer: the Secret could not be written
 // (SandboxdGatewaySignerNotReady pages for a Secret that stays so);
 // list_full: the record was removed but not listed (alert:
-// SandboxdGatewayRevokedListFull).
+// SandboxdGatewayRevokedListFull); unchecked: a token the gateways never
+// listed, before this gateway could read the cell's record of it (just
+// started, or its token list stale).
 var gatewayTokenRevokesRefused = expvar.NewMap("aerolvm_gateway_token_revokes_refused_total")
 
 // madeOnTheCell reports whether a token is one of the cell's own, which a
@@ -250,9 +256,15 @@ func (s *Service) revokeAPITokenAtGateway(ctx context.Context, id string) error 
 		gatewayTokenRevokesRefused.Add("caller", 1)
 		return ErrAPITokenGatewayCaller
 	}
-	listed, err := g.RevokeToken(ctx, id, s.liveSignedTokenExpiry(id))
+	known, checked := s.liveSignedTokenExpiry(g, id)
+	listed, err := g.RevokeToken(ctx, id, known, checked)
 	full := errors.Is(err, gatewaysigner.ErrListFull)
 	switch {
+	case errors.Is(err, gatewaysigner.ErrTokenUnchecked):
+		// Sending the delete now could remove a lost token's record without
+		// listing it, and answer that it is gone. Wait for the read.
+		gatewayTokenRevokesRefused.Add("unchecked", 1)
+		return ErrAPITokenRevokeUnchecked
 	case full:
 		// Removing the record still stops the token on a cell that keeps
 		// its word, so send the delete, and say the list is full.
@@ -301,12 +313,18 @@ func (s *Service) revokeAPITokenAtGateway(ctx context.Context, id string) error 
 // not revoked. 0 when there is none. A revoke lists a token the made list
 // lost at this expiry (gatewaysigner RevokeToken), so only real tokens of
 // this cell are listed, never an id a caller made up.
-func (s *Service) liveSignedTokenExpiry(id string) int64 {
-	rec, found, _ := s.APITokenLookup().LookupToken(id)
+//
+// checked says a 0 means "no such record": the mirror's copy is current,
+// and the gate could check a record, which it does with the keys and the
+// revoked list of g's own state. A gateway that just started has neither
+// yet; the gate then refuses every record, so a lost token reads as none.
+func (s *Service) liveSignedTokenExpiry(g *gatewaysigner.Signer, id string) (expiry int64, checked bool) {
+	rec, found, fresh := s.APITokenLookup().LookupToken(id)
+	checked = fresh && g.Status().Signing
 	if !found || len(rec.Signed) == 0 || !rec.ExpiresAt.After(s.apiTokenNow()) {
-		return 0
+		return 0, checked
 	}
-	return rec.ExpiresAt.Unix()
+	return rec.ExpiresAt.Unix(), checked
 }
 
 // notWritten reports whether a create's error says for certain the cell

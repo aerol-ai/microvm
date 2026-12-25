@@ -218,7 +218,7 @@ func TestRouteTableRules(t *testing.T) {
 					t.Errorf("%s %q: a ticket is taken on the API listener only", l, p)
 				}
 				gotTicket[p] = row.Ticket
-				if !row.ActionLog || row.SandboxData {
+				if !row.ActionLog.Logs() || row.SandboxData {
 					t.Errorf("%s %q: a fleet-ticket route logs its action and moves no sandbox data", l, p)
 				}
 				if !fleetticket.ValidAction(row.Ticket) {
@@ -323,7 +323,7 @@ func TestRouteTableRules(t *testing.T) {
 		// action-log event, and nothing else does.
 		adminWrite := (perm == string(controlplane.PermFleetAdmin) || perm == string(controlplane.PermTokenWrite)) &&
 			method != http.MethodGet && method != http.MethodHead && pattern != "POST /debug/pprof/symbol"
-		if row.ActionLog != adminWrite {
+		if row.ActionLog.Logs() != adminWrite {
 			t.Errorf("%q (%s): action log %v, want %v (admin writes log, nothing else)", pattern, perm, row.ActionLog, adminWrite)
 		}
 	}

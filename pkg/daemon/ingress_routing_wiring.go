@@ -195,7 +195,7 @@ func hostPortForwarderFor(ctx context.Context, cfg config.Config, helper *rootcl
 	if helper != nil {
 		return splitHostPortForwarder(ctx, cfg, helper, logger)
 	}
-	return newHostPortForwarder(logger)
+	return newHostPortForwarder(ctx, cfg, logger)
 }
 
 // hostPortRequireTimeout bounds the boot's one check that the helper
@@ -269,8 +269,36 @@ func staleHostPortRules(ctx context.Context, cfg config.Config, helper *rootclie
 			return fmt.Errorf("iptables is unavailable: %w", err)
 		}}
 	}
-	return staleRulesForwarder{clear: hostport.New(backend, flushConntrack).Clear}
+	return staleRulesForwarder{clear: kernelForwarder(ctx, cfg, backend, logger).Clear}
 }
+
+// hostPortOwedPath keeps the host ports whose conntrack flush failed for
+// the next boot (hostport.PersistOwed, #2116). It exists only while a
+// flush is owed.
+func hostPortOwedPath(cfg config.Config) string {
+	return filepath.Join(filepath.Dir(cfg.DBPath), "hostport_owed_flushes")
+}
+
+// kernelForwarder is this process's kernel forwarder, with the flushes an
+// earlier boot could not finish. A bad owed file is logged and its bad
+// lines dropped: it never stops the boot. Owed flushes are retried in the
+// background until ctx ends (#2129), so the boot does not wait for them.
+func kernelForwarder(ctx context.Context, cfg config.Config, backend hostport.Backend, logger *slog.Logger) *hostport.Forwarder {
+	f := hostport.New(backend, flushConntrack)
+	f.SetLogger(logger)
+	if err := f.PersistOwed(hostPortOwedPath(cfg)); err != nil {
+		logger.Warn("owed conntrack flushes from an earlier boot could not all be read", "error", err)
+	}
+	if owed := f.Owed(); len(owed) > 0 {
+		logger.Warn("an earlier boot could not flush these host ports' tracked connections; flushing them again", "host_ports", owed)
+	}
+	startOwedRetries(ctx, f)
+	return f
+}
+
+// startOwedRetries runs the forwarder's owed-flush retries until the daemon
+// stops. It is a seam so tests can see the loop start.
+var startOwedRetries = func(ctx context.Context, f *hostport.Forwarder) { go f.RetryOwedFlushes(ctx) }
 
 // staleRulesForwarder removes the host-port rules an earlier boot wrote,
 // and writes none: Reconcile(nil), the rollback's call, runs clear, and
@@ -326,11 +354,11 @@ func capEffHas(status string, bit uint) bool {
 // newHostPortForwarder returns the kernel forwarder, or nil where iptables
 // is unavailable. It returns an interface, never a typed nil, so the
 // service's nil check works.
-func newHostPortForwarder(logger *slog.Logger) service.HostPortForwarder {
-	backend, err := hostport.NewIPTablesBackend()
+func newHostPortForwarder(ctx context.Context, cfg config.Config, logger *slog.Logger) service.HostPortForwarder {
+	backend, err := newIPTablesBackend()
 	if err != nil {
 		logger.Warn("iptables unavailable; raw-TCP host-port forwarding (ingress proxy routing) disabled", "error", err)
 		return nil
 	}
-	return hostport.New(backend, hostport.FlushConntrack)
+	return kernelForwarder(ctx, cfg, backend, logger)
 }

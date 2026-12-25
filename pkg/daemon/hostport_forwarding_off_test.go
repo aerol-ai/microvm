@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -87,10 +88,14 @@ func (k *kernelRules) Delete(table, chain string, spec ...string) error {
 	return errors.New("no such rule")
 }
 
-// flushConntrack logs the flush into the same list as the deletes.
+// flushConntrack logs the flush into the same list as the deletes. With
+// failOn "Flush" it fails and logs nothing.
 func (k *kernelRules) flushConntrack(hp int) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if err := k.fail("Flush"); err != nil {
+		return err
+	}
 	*k.log = append(*k.log, fmt.Sprintf("flush %d", hp))
 	return nil
 }
@@ -290,6 +295,141 @@ func TestHostPortForwardingOffRemovesAnEarlierBootsRules(t *testing.T) {
 	cfg := config.Config{DBPath: filepath.Join(t.TempDir(), "state.db"), IngressProxyRouting: true, HostPortForwardingOff: true}
 	if fwd := hostPortForwarderFor(context.Background(), cfg, nil, slog.New(&levelRecorder{})); fwd != nil || *built != 0 {
 		t.Fatalf("no marker: forwarder %T, iptables built %d times", fwd, *built)
+	}
+}
+
+// A conntrack flush that fails is not lost (#2116). The rules are gone by
+// then, so the next attempt finds nothing to remove. The marker stays, and
+// the next boot flushes the same host ports before routing engages (or
+// before the rollback clears the marker).
+func TestHostPortForwardingOffRetriesAFailedFlush(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		routing    bool
+		secondBoot string // the second boot's order
+		marker     bool   // after the second boot
+	}{
+		{"routing on", true, "flush 22000,flush 22001,start,commit", true},
+		{"routing off", false, "rollback,flush 22000,flush 22001", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var log []string
+			kernel := newKernelRules(t, &log, 22000, 22001)
+			cfg := config.Config{
+				DBPath: filepath.Join(t.TempDir(), "state.db"), NodeRole: "ingress",
+				IngressProxyRouting: tc.routing, HostPortForwardingOff: true,
+			}
+			marker := ingressRoutingMarkerPath(cfg)
+			if err := os.WriteFile(marker, []byte("true\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			boot := func() string {
+				log = log[:0]
+				flagOffNode(t, true, kernel, nil)
+				logger := slog.New(&levelRecorder{})
+				svc := &orderService{log: &log}
+				b := startIngressRouting(context.Background(), cfg, svc, hostPortForwarderFor(context.Background(), cfg, nil, logger), logger)
+				if b.engaged() {
+					b.commit(context.Background(), svc, true)
+				}
+				return strings.Join(log, ",")
+			}
+
+			kernel.failOn = "Flush"
+			first := boot()
+			if kernel.ours() != 0 {
+				t.Fatalf("first boot (%s): %d rules of ours left, want them removed", first, kernel.ours())
+			}
+			if strings.Contains(first, "start") || !readBypassMarker(marker) {
+				t.Fatalf("first boot (%s): marker %v; want routing not engaged and the marker kept while a flush is owed", first, readBypassMarker(marker))
+			}
+
+			kernel.failOn = ""
+			if got := boot(); got != tc.secondBoot {
+				t.Errorf("second boot: order %s, want %s", got, tc.secondBoot)
+			}
+			if got := readBypassMarker(marker); got != tc.marker {
+				t.Errorf("second boot: marker %v, want %v", got, tc.marker)
+			}
+			if got := boot(); strings.Contains(got, "flush") {
+				t.Errorf("third boot: order %s, want nothing owed", got)
+			}
+		})
+	}
+}
+
+// The kernel forwarder takes the flushes an earlier boot could not finish,
+// and says so. A bad owed file never stops the boot: its bad lines are
+// logged and dropped. Once the flush works the file is gone.
+func TestKernelForwarderTakesOwedFlushes(t *testing.T) {
+	cfg := config.Config{DBPath: filepath.Join(t.TempDir(), "state.db")}
+	if err := os.WriteFile(hostPortOwedPath(cfg), []byte("22000\nnot-a-port\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var log []string
+	flagOffNode(t, true, newKernelRules(t, &log), nil)
+	rec := &levelRecorder{}
+	f, ok := newHostPortForwarder(t.Context(), cfg, slog.New(rec)).(*hostport.Forwarder)
+	if !ok {
+		t.Fatal("no kernel forwarder")
+	}
+	if got := f.Owed(); !slices.Equal(got, []int{22000}) {
+		t.Fatalf("owed %v, want [22000]", got)
+	}
+	warns := strings.Join(recordsWithAttrs(rec, slog.LevelWarn), "\n")
+	if !strings.Contains(warns, "not-a-port") || !strings.Contains(warns, "flushing them again") {
+		t.Fatalf("warnings %q, want the bad line and the owed ports named", warns)
+	}
+	if err := f.Clear(); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(log, ","); got != "flush 22000" {
+		t.Fatalf("order %s, want flush 22000", got)
+	}
+	if _, err := os.Stat(hostPortOwedPath(cfg)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the owed file stayed: %v", err)
+	}
+}
+
+// The kernel forwarder retries its owed flushes in the background for as
+// long as the daemon runs (#2129), on both paths that build one: routing on
+// (newHostPortForwarder) and SB_HOSTPORT_FORWARDING=false with rules to
+// remove (staleHostPortRules).
+func TestKernelForwarderRetriesOwedFlushes(t *testing.T) {
+	type start struct {
+		ctx context.Context
+		f   *hostport.Forwarder
+	}
+	var starts []start
+	prev := startOwedRetries
+	startOwedRetries = func(ctx context.Context, f *hostport.Forwarder) { starts = append(starts, start{ctx, f}) }
+	t.Cleanup(func() { startOwedRetries = prev })
+	var log []string
+	flagOffNode(t, true, newKernelRules(t, &log), nil)
+	cfg := config.Config{DBPath: filepath.Join(t.TempDir(), "state.db")}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	f, ok := newHostPortForwarder(ctx, cfg, logger).(*hostport.Forwarder)
+	if !ok {
+		t.Fatal("no kernel forwarder")
+	}
+	if len(starts) != 1 || starts[0].f != f {
+		t.Fatalf("%d retry loops started, want 1 for the forwarder", len(starts))
+	}
+	cancel()
+	if starts[0].ctx.Err() == nil {
+		t.Fatal("the retry loop does not stop with the daemon's context")
+	}
+
+	if err := writeBypassMarker(ingressRoutingMarkerPath(cfg), true); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := staleHostPortRules(t.Context(), cfg, nil, logger).(staleRulesForwarder); !ok {
+		t.Fatal("no stale-rules forwarder with the marker set")
+	}
+	if len(starts) != 2 || starts[1].ctx.Err() != nil {
+		t.Fatalf("%d retry loops started, want a second one for the stale rules", len(starts))
 	}
 }
 

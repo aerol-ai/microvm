@@ -374,3 +374,91 @@ func TestNoWiderWithoutPathLength(t *testing.T) {
 		t.Fatalf("1 vs 2: %v", err)
 	}
 }
+
+// Stranded: which certificate in the CA Secret strands an open renewal of
+// p.sub, pending or signed with a one-year renewal. A certificate made by
+// hand on the same key, ending before the signed one, strands nothing
+// (ac1591b's probe on #2135): the signed one still installs over it.
+func TestStranded(t *testing.T) {
+	p := newPKI(t, nil)
+	signed := p.renew(t, &p.subKey.PublicKey, nil)
+	onKey := func(days int, edit func(*x509.Certificate)) *x509.Certificate {
+		return sign(t, subTemplate(5, time.Now().Add(time.Duration(days)*24*time.Hour), edit), p.root, &p.subKey.PublicKey, p.rootKey)
+	}
+	otherKey := newKey(t)
+	// Another root under the same name: only the authority key ID tells.
+	sameName := newPKI(t, nil)
+	elsewhereKey := newKey(t)
+	elsewhere := sign(t, &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "another root"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(10 * 365 * 24 * time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}, nil, &elsewhereKey.PublicKey, elsewhereKey)
+	// A renewal of a current certificate with no authority key ID: the
+	// signed one's CA is known only by its name.
+	unkeyedRoot := *p.root
+	unkeyedRoot.SubjectKeyId = nil
+	noAKID := sign(t, subTemplate(2, time.Now().Add(30*24*time.Hour), nil), &unkeyedRoot, &p.subKey.PublicKey, p.rootKey)
+
+	csrPEM := pemOf("CERTIFICATE REQUEST", p.csr.Raw)
+	pending := Renewal{ID: "r", CSR: csrPEM, Current: pemOf("CERTIFICATE", p.sub.Raw)}
+	withCert := pending
+	withCert.Certificate = pemOf("CERTIFICATE", signed.Raw)
+	installed := withCert
+	installed.InstalledAt = 1
+	unkeyed := Renewal{ID: "r", CSR: csrPEM, Current: pemOf("CERTIFICATE", noAKID.Raw)}
+	bad := func(edit func(*Renewal)) Renewal {
+		r := withCert
+		edit(&r)
+		return r
+	}
+	// A signed certificate wider than its own current one: the cell would
+	// not take it, and the operator refuses to install it. Its current is
+	// still not stranded: a person acts on the refusal.
+	wider := bad(func(r *Renewal) {
+		r.Certificate = pemOf("CERTIFICATE", p.renew(t, &p.subKey.PublicKey, func(c *x509.Certificate) { c.PermittedDNSDomains = nil }).Raw)
+	})
+
+	handMade := onKey(20, nil)
+	for _, tc := range []struct {
+		name    string
+		rec     Renewal
+		current *x509.Certificate
+		want    bool
+	}{
+		{"pending, its own current", pending, p.sub, false},
+		{"pending, made by hand on the key", pending, handMade, false},
+		{"pending, made by hand on the key, ending late", pending, onKey(400, nil), false},
+		{"pending, narrower by hand: the signature tells", pending, onKey(20, func(c *x509.Certificate) { c.PermittedDNSDomains = []string{"a.cell-1.aerol.example"} }), false},
+		{"pending, another key", pending, sign(t, subTemplate(5, time.Now().Add(20*24*time.Hour), nil), p.root, &otherKey.PublicKey, p.rootKey), true},
+		{"pending, another name on the key", pending, onKey(20, func(c *x509.Certificate) { c.Subject.CommonName = "another orchestrator" }), true},
+		{"pending, another root's name", pending, sign(t, subTemplate(5, time.Now().Add(20*24*time.Hour), nil), elsewhere, &p.subKey.PublicKey, elsewhereKey), true},
+		{"pending, another root under the same name", pending, sign(t, subTemplate(5, time.Now().Add(20*24*time.Hour), nil), sameName.root, &p.subKey.PublicKey, sameName.rootKey), true},
+		{"pending, no authority key ID to tell another root by", unkeyed, sign(t, subTemplate(5, time.Now().Add(20*24*time.Hour), nil), sameName.root, &p.subKey.PublicKey, sameName.rootKey), false},
+		{"signed, its own current", withCert, p.sub, false},
+		{"signed, its own current, the certificate refused against it", wider, p.sub, false},
+		{"signed, the refused certificate against one made by hand", wider, handMade, true},
+		{"signed, its own certificate (put in)", withCert, signed, false},
+		{"signed, made by hand on the key, ending before it", withCert, handMade, false},
+		{"signed, made by hand on the key, far from its end", withCert, onKey(200, nil), false},
+		{"signed, overtaken by one that ends later", withCert, onKey(400, nil), false},
+		{"signed, wider than one made by hand", withCert, onKey(20, func(c *x509.Certificate) { c.PermittedDNSDomains = []string{"a.cell-1.aerol.example"} }), true},
+		{"signed, another key", withCert, sign(t, subTemplate(5, time.Now().Add(20*24*time.Hour), nil), p.root, &otherKey.PublicKey, p.rootKey), true},
+		{"signed, another name on the key", withCert, onKey(20, func(c *x509.Certificate) { c.Subject.CommonName = "another orchestrator" }), true},
+		{"signed, another root under the same name", withCert, sign(t, subTemplate(5, time.Now().Add(20*24*time.Hour), nil), sameName.root, &p.subKey.PublicKey, sameName.rootKey), true},
+		{"installed", installed, sign(t, subTemplate(5, time.Now().Add(20*24*time.Hour), nil), p.root, &otherKey.PublicKey, p.rootKey), false},
+		{"no current certificate", withCert, nil, false},
+		{"a current that does not parse", bad(func(r *Renewal) { r.Current = "x" }), handMade, false},
+		{"a CSR that does not parse", bad(func(r *Renewal) { r.CSR = "x" }), handMade, false},
+		{"a certificate that does not parse", bad(func(r *Renewal) { r.Certificate = "x" }), handMade, false},
+	} {
+		if got := Stranded(tc.rec, tc.current); got != tc.want {
+			t.Errorf("%s = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	// The probe itself: what Stranded calls not stranded, the install
+	// check takes.
+	if err := CheckRenewal(p.csr, handMade, signed); err != nil {
+		t.Fatalf("the signed certificate does not install over one made by hand on its key: %v", err)
+	}
+}

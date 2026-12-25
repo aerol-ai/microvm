@@ -97,6 +97,15 @@ func main() {
 		return
 	}
 
+	// A remote cell's gateway signing step (gateway_signer.go): it asks
+	// the gateway's own daemon, so it never boots one.
+	if len(os.Args) >= 2 && os.Args[1] == gatewaySignerSubcommand {
+		if code := runGatewaySignerCLI(os.Args[2:], os.Stdout, os.Stderr); code != 0 {
+			osExit(code)
+		}
+		return
+	}
+
 	// Server-key custody tool (plans/customer-key-custody.md §3). Runs
 	// outside systemd and never opens the database.
 	if len(os.Args) >= 2 && os.Args[1] == keySubcommand {
@@ -233,6 +242,7 @@ func isDaemonArgv(argv []string) bool {
 	case isVersionArg(a), isNodeCommand(a),
 		a == upgradeSubcommand, a == hostSubcommand, a == keySubcommand,
 		a == backupSubcommand, a == restoreSubcommand, a == recoverQuorumSubcommand,
+		a == gatewaySignerSubcommand,
 		a == "--wasm-worker", a == "--wasm-resident-host", a == worker.PrecompileFlag, a == pkcs11.HelperFlag,
 		a == isolate.JailShimFlag, a == cntr.ContextUnpackFlag, a == gatewayd.Subcommand,
 		a == firecracker.SnapshotIOFlag:

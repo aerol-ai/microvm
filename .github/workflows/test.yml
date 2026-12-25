@@ -1699,6 +1699,15 @@ jobs:
           AEROLVM_CHART_TOOLS: require
         run: go test -count=1 -run '^TestChart' -v ./pkg/daemon/
 
+      # `aerolvm k8s preflight` reads the rendered chart (the AerolCluster,
+      # the edge Certificate, the operator's account, the pod-mode
+      # RuntimeClasses): render the real chart and read it the same way, so
+      # a chart change that moves one of them fails here.
+      - name: Check what aerolvm k8s preflight reads from the chart
+        env:
+          AEROLVM_CHART_TOOLS: require
+        run: go test -count=1 -run '^TestChartPreflight' -v ./cmd/aerolvm/
+
       # kind's nodes share this runner's kernel, which has no br_netfilter
       # loaded; sandboxd refuses to start without it, since sandbox
       # isolation on the bridge would fail open (Kubernetes v2 finding F2).

@@ -42,10 +42,12 @@ func runToken(ctx context.Context, a *app, args []string) int {
 		return runTokenList(ctx, a, args)
 	case "revoke", "rm":
 		return runTokenRevoke(ctx, a, args)
+	case "uncarry":
+		return runTokenUncarry(ctx, a, args)
 	case "":
-		return a.usageError(nil, "token", "expected a subcommand: create, list or revoke")
+		return a.usageError(nil, "token", "expected a subcommand: create, list, revoke or uncarry")
 	}
-	return a.usageError(nil, "token", "unknown subcommand %q: expected create, list or revoke", sub)
+	return a.usageError(nil, "token", "unknown subcommand %q: expected create, list, revoke or uncarry", sub)
 }
 
 func runTokenCreate(ctx context.Context, a *app, args []string) int {
@@ -166,6 +168,61 @@ func runTokenRevoke(ctx context.Context, a *app, args []string) int {
 		return exitOK
 	}
 	a.note("aerolvm: revoked %s; it no longer works anywhere once every node has synced (seconds)", id)
+	return exitOK
+}
+
+// tokenUncarryResult is the answer of POST /v1/cluster/tokens/uncarry.
+type tokenUncarryResult struct {
+	GenerationID string   `json:"generation_id"`
+	All          bool     `json:"all"`
+	IDs          []string `json:"ids"`
+}
+
+// runTokenUncarry lifts tokens from the carry a restore left on every
+// worker and gateway (plans/cell-generation-id.md, section 2.4): ids, or
+// --all. A cluster admin call, which the SDKs do not wrap.
+func runTokenUncarry(ctx context.Context, a *app, args []string) int {
+	fs, c := a.newFlagSet("token uncarry")
+	var all bool
+	fs.BoolVar(&all, "all", false, "")
+	pos, _, err := parseArgs(fs, args)
+	if err != nil {
+		return a.flagError(c, "token", err)
+	}
+	switch {
+	case all && len(pos) > 0:
+		return a.usageError(c, "token", "name token ids or --all, not both")
+	case !all && len(pos) == 0:
+		return a.usageError(c, "token", "expected token ids (tok_…) or --all")
+	}
+	ids := make([]string, 0, len(pos))
+	for _, p := range pos {
+		id, ok := identitywire.APITokenIDFrom(p)
+		if !ok {
+			return a.usageError(c, "token", "%q is not a token id: an id looks like tok_ followed by 12 letters or digits", p)
+		}
+		ids = append(ids, id)
+	}
+	var out tokenUncarryResult
+	body := map[string]any{"all": all}
+	if len(ids) > 0 {
+		body["ids"] = ids
+	}
+	if err := a.tokenAPI(ctx, c, http.MethodPost, "/v1/cluster/tokens/uncarry", body, &out); err != nil {
+		return a.fail(c, err, exitError)
+	}
+	if c.json {
+		if out.IDs == nil {
+			out.IDs = []string{}
+		}
+		a.printJSON(out)
+		return exitOK
+	}
+	what := strconv.Itoa(len(out.IDs)) + " token(s)"
+	if out.All {
+		what = "every token"
+	}
+	a.note("aerolvm: lifted %s from the carry of cell generation %s; nodes stop refusing them within seconds, if the restored list holds them", what, out.GenerationID)
 	return exitOK
 }
 

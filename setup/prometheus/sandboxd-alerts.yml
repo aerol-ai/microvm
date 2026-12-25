@@ -240,6 +240,17 @@ groups:
           description: "Requests are reaching nodes that cannot resolve a usable owner URL. Check gossip convergence and advertise URLs."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/slo-breach.md"
 
+      - alert: SandboxdHostPortFlushOwed
+        expr: max by (instance) (aerolvm_hostport_flush_owed) > 0
+        for: 30m
+        labels:
+          severity: warning
+          component: ingress
+        annotations:
+          summary: "sandboxd owes conntrack flushes for removed host ports"
+          description: "{{ $labels.instance }}: some raw-TCP host ports lost their forwarding rules, but the kernel's tracked connections for them could not be flushed, so connections that were open then may still reach their old destination. sandboxd tries again while it runs (every 30 seconds at first, up to every 10 minutes), on the next removal of the port and on every boot; a change of ingress proxy routing that failed on it waits for the next boot. Look for 'conntrack flush failed' in the sandboxd log."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/slo-breach.md#owed-conntrack-flushes"
+
       - alert: SandboxdOwnerForwardErrors
         expr: sum(rate(aerolvm_owner_forward_errors_total[5m])) > 0
         for: 5m
@@ -1886,3 +1897,26 @@ groups:
           summary: "a restore or quorum recovery gave the cell no new generation id"
           description: "{{ $labels.instance }} wrote no new cell generation id ({{ $labels.key }}). live_quorum or multi_voter: the restored or recovered configuration lists more than one voter, or not this server alone. stale: a marker was dropped because the history it names is no longer kept. Nodes cannot tell the restored history from the one they saw. Follow the steps for this key in the runbook."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#marker-skipped-sandboxdcellgenerationmarkerskipped"
+      - alert: SandboxdCellGenerationResetStuck
+        expr: max by (instance, key) (aerolvm_cluster_generation_resetting) > 0
+        for: 15m
+        labels:
+          severity: warning
+          component: cell-generation
+        annotations:
+          summary: "a node has not reloaded a copy of cell state for 15 minutes after a restore"
+          description: "{{ $labels.instance }} reset its {{ $labels.key }} copy after a restore and has not reloaded it from the restored cell for 15 minutes. tokens: API calls this node takes get 503 (metrics reads excepted) until the token list lands. placements: sandboxes that fail over by recreate get 503 through this node. The wait before the reload is at most 5 minutes, so the reload itself keeps failing: the node cannot reach a server, or the servers refuse it."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#reset-stuck-sandboxdcellgenerationresetstuck"
+      - alert: SandboxdCellGenerationTokenCarryIncomplete
+        expr: |
+          sum by (instance) (increase(aerolvm_cluster_generation_carryover_skipped_total[1h])) > 0
+          or
+          sum by (instance) (increase(aerolvm_cluster_generation_carry_overflow_total[1h])) > 0
+        for: 0m
+        labels:
+          severity: critical
+          component: cell-generation
+        annotations:
+          summary: "a node could not keep refusing every token revoked after the backup"
+          description: "{{ $labels.instance }} reloaded its token list after a restore but did not carry every token it saw revoked after the backup: it could not tell where the backup was cut, or the carry was full (100,000 tokens). A token revoked after the backup can work again on this node if the restored list holds it. Revoke those tokens again now."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#token-carry-incomplete-sandboxdcellgenerationtokencarryincomplete"

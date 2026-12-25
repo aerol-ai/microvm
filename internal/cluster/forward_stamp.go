@@ -202,6 +202,10 @@ func PATOriginFromContext(ctx context.Context) string {
 //   - HeaderCustomDomainsBound, the custom hostnames this server bound for
 //     the call (ContextWithCustomDomainsBound). Removed from every other
 //     request.
+//   - HeaderActionLogCall, the admin call the action-log edge took
+//     (ActionLogCallFrom, Phase 4g): the server that runs the handler logs
+//     its raft write under the edge's call id, and only the edge writes
+//     the call's intent and outcome. Removed from every other request.
 //   - HeaderCaller, for a request a local tool made with this node's own
 //     token (ContextWithLocalCaller): the credential, which no peer would
 //     accept, is dropped, and the edge node speaks for the call
@@ -239,6 +243,7 @@ func StampForward(out *http.Request, access controlplane.Access) {
 	if id := auditlog.CorrelationIDFromContext(out.Context()); id != "" {
 		out.Header.Set(HeaderCorrelationID, id)
 	}
+	setActionLogCallHeader(out.Context(), out.Header)
 	if auditlog.SurfaceFromContext(out.Context()) == auditlog.SurfaceMCP {
 		out.Header.Set(HeaderSurface, auditlog.SurfaceMCP)
 	} else {

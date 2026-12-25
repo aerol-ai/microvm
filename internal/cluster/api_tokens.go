@@ -5,12 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"expvar"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/raft"
@@ -46,6 +49,10 @@ const (
 	apiTokenCodeTTL            = "ttl"
 	apiTokenCodeWriterRefused  = "writer_refused"
 	apiTokenCodeCellOwn        = "cell_own"
+	// The uncarry (fsm_token_uncarry.go): no current generation, or a
+	// record that names no ids or too many.
+	apiTokenCodeUncarryGeneration = "uncarry_generation"
+	apiTokenCodeUncarryInvalid    = "uncarry_invalid"
 )
 
 var (
@@ -73,12 +80,22 @@ const apiTokenTTLSkew = 5 * time.Minute
 // remove only a record with the customer's signature (signedOnlyDelete).
 // The server that takes the call from the gateway sets it, never the
 // gateway (pkg/api/v1 clusterInternalAPITokenWrite), and a server that
-// forwards the call keeps it.
+// forwards the call keeps it. With Uncarry set it is neither a create nor
+// a revoke: it lifts the carry of the current cell generation from the
+// ids named, or from all (fsm_token_uncarry.go).
 type APITokenWriteRequest struct {
 	Delete     bool                 `json:"delete,omitempty"`
 	Token      identity.TokenRecord `json:"token"`
 	ID         string               `json:"id,omitempty"`
 	SignedOnly bool                 `json:"signed_only,omitempty"`
+	Uncarry    *TokenUncarryRequest `json:"uncarry,omitempty"`
+}
+
+// TokenUncarryRequest names the tokens to lift from the carry, or all. The
+// leader adds the cell generation.
+type TokenUncarryRequest struct {
+	IDs []string `json:"ids,omitempty"`
+	All bool     `json:"all,omitempty"`
 }
 
 // APITokenWriteResponse is the outcome. Code is set, and Token empty, when
@@ -87,6 +104,9 @@ type APITokenWriteResponse struct {
 	Token   identity.TokenRecord `json:"token"`
 	Code    string               `json:"code,omitempty"`
 	Message string               `json:"message,omitempty"`
+	// Uncarry is the stored record after an uncarry: the generation's ids
+	// so far, all of them, or all.
+	Uncarry *identity.TokenUncarry `json:"uncarry,omitempty"`
 }
 
 // APITokenWriteOutcome turns a write error into the body a peer gets, and
@@ -105,6 +125,10 @@ func APITokenWriteOutcome(err error) APITokenWriteResponse {
 		return APITokenWriteResponse{Code: apiTokenCodeWriterRefused, Message: err.Error()}
 	case errors.Is(err, ErrAPITokenCellOwn):
 		return APITokenWriteResponse{Code: apiTokenCodeCellOwn, Message: err.Error()}
+	case errors.Is(err, ErrTokenUncarryGeneration):
+		return APITokenWriteResponse{Code: apiTokenCodeUncarryGeneration, Message: err.Error()}
+	case errors.Is(err, identity.ErrTokenUncarryInvalid):
+		return APITokenWriteResponse{Code: apiTokenCodeUncarryInvalid, Message: err.Error()}
 	}
 	return APITokenWriteResponse{}
 }
@@ -126,6 +150,10 @@ func (r APITokenWriteResponse) err() error {
 		sentinel = ErrAPITokenWriterRefused
 	case apiTokenCodeCellOwn:
 		sentinel = ErrAPITokenCellOwn
+	case apiTokenCodeUncarryGeneration:
+		sentinel = ErrTokenUncarryGeneration
+	case apiTokenCodeUncarryInvalid:
+		sentinel = identity.ErrTokenUncarryInvalid
 	default:
 		return fmt.Errorf("cluster: API token write: %s: %s", r.Code, r.Message)
 	}
@@ -147,6 +175,16 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 	}
 	if err := c.signedTokenWriteAllowed(req); err != nil {
 		return APITokenWriteResponse{}, err
+	}
+	if req.Uncarry != nil {
+		if err := uncarryShape(req); err != nil {
+			return APITokenWriteResponse{}, err
+		}
+		// Before the forward too: an older leader would read the request
+		// as a create with no token.
+		if err := c.raftServersSupport(tokenUncarryFSMOpsVersion, "the token uncarry"); err != nil {
+			return APITokenWriteResponse{}, err
+		}
 	}
 	absent, err := c.signedOnlyDelete(req)
 	if err != nil {
@@ -173,6 +211,9 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 	}
 	if err := c.raftServersSupport(apiTokenFSMOpsVersion, "API tokens"); err != nil {
 		return APITokenWriteResponse{}, err
+	}
+	if req.Uncarry != nil {
+		return c.writeTokenUncarry(ctx, *req.Uncarry)
 	}
 	if absent {
 		// Absent counts only on an FSM that applied every committed entry:
@@ -211,6 +252,18 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 		return APITokenWriteResponse{Token: applied.Token}, nil
 	}
 	return APITokenWriteResponse{}, nil
+}
+
+// uncarryShape refuses an uncarry that also carries a create or a revoke.
+// The uncarry runs before either would, so a write that names both would
+// be read as the admin's uncarry whatever else it says; and the checks a
+// gateway's writes pass (pkg/api/v1 tokenWriteRefusal) are a create's and
+// a revoke's, not an uncarry's.
+func uncarryShape(req APITokenWriteRequest) error {
+	if req.Delete || req.SignedOnly || req.ID != "" || !reflect.ValueOf(req.Token).IsZero() {
+		return fmt.Errorf("%w: an uncarry carries no token create or revoke", identity.ErrTokenUncarryInvalid)
+	}
+	return nil
 }
 
 // signedTokenWriteAllowed holds back a signed token create until the
@@ -341,6 +394,35 @@ func (c *Cluster) APITokenChanges(since uint64) (identity.TokenChanges, bool) {
 	return c.fsm.apiTokens().changesSince(since)
 }
 
+// apiTokenPageReadsMax bounds the token page reads one server serves at
+// once (plans/cell-generation-id.md, section 10 item 2). After a restore
+// every worker walks the whole token list; past the bound a read gets 503
+// with Retry-After, and the agent asks the next server, or the mirror tries
+// again inside its spread. It counts page reads, not walks: a walk is many
+// reads with nothing tying them together on the server, and what costs the
+// server is the pages it encodes at once (at most 2,000 tokens, about
+// 820 KB, each). A var for tests.
+var apiTokenPageReadsMax int64 = 32
+
+// apiTokenPageBusy counts the page reads a server refused at the bound.
+var apiTokenPageBusy = expvar.NewInt("aerolvm_cluster_token_page_busy_total")
+
+// BeginAPITokenPageRead takes one of this server's page-read slots. ok
+// false: the server is at apiTokenPageReadsMax and the caller answers 503.
+// done gives the slot back; a second call does nothing.
+func (c *Cluster) BeginAPITokenPageRead() (done func(), ok bool) {
+	if c == nil {
+		return func() {}, true
+	}
+	if c.tokenPageReads.Add(1) > apiTokenPageReadsMax {
+		c.tokenPageReads.Add(-1)
+		apiTokenPageBusy.Add(1)
+		return func() {}, false
+	}
+	var once sync.Once
+	return func() { once.Do(func() { c.tokenPageReads.Add(-1) }) }, true
+}
+
 // APITokenPage serves one page of a mirror's page walk.
 func (c *Cluster) APITokenPage(after string, limit int) identity.TokenPage {
 	if c == nil || c.fsm == nil {
@@ -400,6 +482,9 @@ func (c *Cluster) forwardToLeaderJSON(ctx context.Context, what, path string, in
 	if c.patToken != "" {
 		setPeerPAT(httpReq, c.patToken)
 	}
+	// The admin call this write is part of: the leader stamps the write with
+	// it, under this call's id (HeaderActionLogCall).
+	setActionLogCallHeader(ctx, httpReq.Header)
 	resp, err := DoPeer(c.ClientForPeer(leader), httpReq)
 	if err != nil {
 		return fmt.Errorf("cluster: %s: %w", what, err)

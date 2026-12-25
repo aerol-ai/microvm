@@ -220,6 +220,8 @@ Your root signs one CA for the orchestrator: the sub-CA. The orchestrator's cell
 3. **Your operator checks the new certificate** before it hands it in. It must be on the same key, with the same name, a CA that may sign certificates, signed by your root and valid now. It must have the same name limits, a path length no looser, no key usage or extended key usage the old one lacks, and a later end date.
 4. **The orchestrator's operator checks it again** and puts it in its CA Issuer's Secret. Then it asks cert-manager to sign each server's certificate again, on the same key, so no server still sends the old copy when it runs out.
 
+One renewal is open at a time. If someone puts another certificate in the CA Secret while one is open, the operator still installs the renewal over it when the renewal passes its checks against that certificate. So a certificate made by hand on the same key that ends sooner changes nothing. When the renewal cannot be installed over the certificate now in the Secret (another key, name or CA, or narrower limits), the operator asks again for that certificate, once it is within 60 days of its end, and the cell drops the old renewal for the new one. This needs every server of the cell on a version that can do it; until then, a `SubCARenewalByHand` event asks you to upgrade them or renew by hand.
+
 ```yaml title="aerolvm-cluster.yaml"
 cluster:
   orchestrator:

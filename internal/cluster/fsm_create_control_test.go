@@ -65,11 +65,19 @@ func ccLogs(t *testing.T) []*raft.Log {
 // change that lands writes one action-log event; the paused gauge follows.
 func TestCreateControlFSMApply(t *testing.T) {
 	f := newPlacementFSM()
-	log := &brakeTestLog{}
-	f.setActionLog(log)
 	var got []any
 	for _, l := range ccLogs(t) {
-		got = append(got, f.Apply(l))
+		// Each change carries the leader's stamp, as SetCreateControl's does.
+		cmd, err := decodeCommand(l.Data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd.ActionLogStamp = &ActionLogEvent{Action: ActionLogCreateControlSet, Actor: "Ana Admin (tok_1)", ActorKind: "token", Target: "cluster", At: ccT0}
+		data, err := encodeCommand(cmd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, f.Apply(&raft.Log{Index: l.Index, Data: data}))
 	}
 	if !errors.Is(asError(got[0]), ErrCreateControlInvalid) {
 		t.Fatalf("a change with no payload = %v", got[0])
@@ -107,9 +115,15 @@ func TestCreateControlFSMApply(t *testing.T) {
 	if rec.Version != 18 || rec.Grant != nil || rec.GrantID != 0 || rec.Paused {
 		t.Fatalf("record = %+v", rec)
 	}
-	calls, events := log.snapshot()
-	if calls != 5 || len(events) != 5 {
-		t.Fatalf("action log: %d calls, %d events", calls, len(events))
+	// Only the five changes that landed wrote an event, worded by the apply.
+	events := map[uint64]ActionLogEvent{}
+	for _, e := range f.actionLogSince(0, 0).Events {
+		if e.Action == ActionLogCreateControlSet {
+			events[e.RaftIndex] = e
+		}
+	}
+	if len(events) != 5 {
+		t.Fatalf("action log: %d events, want 5: %+v", len(events), events)
 	}
 	for seq, want := range map[uint64]string{
 		12: "pause: db migration",
@@ -119,7 +133,7 @@ func TestCreateControlFSMApply(t *testing.T) {
 		18: "cut-off grant removed",
 	} {
 		ev := events[seq]
-		if ev.Reason != want || ev.Action != ActionLogCreateControlSet || ev.Actor != "Ana Admin (tok_1)" || ev.ActorKind != "token" ||
+		if ev.Reason != want || ev.Phase != ActionLogPhaseInApply || ev.Actor != "Ana Admin (tok_1)" || ev.ActorKind != "token" ||
 			ev.Target != "cluster" || !ev.At.Equal(ccT0) {
 			t.Fatalf("event %d = %+v, want reason %q", seq, ev, want)
 		}
@@ -612,5 +626,30 @@ func TestDescribeCreateControlChange(t *testing.T) {
 		if got := describeCreateControlChange(tc.prev, tc.next); got != tc.want {
 			t.Fatalf("describe(%+v -> %+v) = %q, want %q", tc.prev, tc.next, got, tc.want)
 		}
+	}
+}
+
+// On a remote cell, a change the leader makes writes one in-apply event in
+// the action log, with the person and the change in words; the same change
+// again writes none. Before #2098 the event went to a server-local seam
+// that nothing set.
+func TestCreateControlWritesTheActionLog(t *testing.T) {
+	b := newBrakeCell(t, 0, true, nil)
+	c, ctx := b.c, context.Background()
+	by := BrakeActor{Kind: "token", ID: "tok_1", Name: "Ana Admin"}
+	for range 2 {
+		if _, err := c.SetCreateControl(ctx, by, CreateControlChange{Paused: true, PauseReason: "db migration"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []ActionLogEvent
+	for _, e := range c.ActionLogSince(0, 0).Events {
+		if e.Action == ActionLogCreateControlSet {
+			got = append(got, e)
+		}
+	}
+	if len(got) != 1 || got[0].Phase != ActionLogPhaseInApply || got[0].Reason != "pause: db migration" ||
+		got[0].Actor != "Ana Admin (tok_1)" || got[0].ActorKind != "token" || got[0].Target != "cluster" {
+		t.Fatalf("create-control events = %+v, want one pause", got)
 	}
 }

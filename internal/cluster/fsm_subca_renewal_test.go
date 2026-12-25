@@ -139,6 +139,111 @@ func TestFSMSubCARenewalSteps(t *testing.T) {
 	}
 }
 
+func replaceStep(id, replaces string) SubCARenewalStep {
+	s := reqStep(id)
+	s.Replaces = replaces
+	return s
+}
+
+// A request replaces the open renewal only when it names it by its ID,
+// pending or signed. Named again (a replay, or a proposal that crossed
+// another step), it changes nothing: the record it names is gone. An entry
+// with no Replaces, as an older leader wrote, keeps the open record.
+func TestFSMSubCARenewalReplace(t *testing.T) {
+	l := newSubCALog(t)
+	replaceB := -1
+	for _, tc := range []struct {
+		name    string
+		step    SubCARenewalStep
+		changed bool
+		id      string
+		state   string
+		err     string
+	}{
+		{name: "request a", step: reqStep("a"), changed: true, id: "a", state: subcawire.StatePending},
+		{name: "b naming another renewal answers a", step: replaceStep("b", "x"), id: "a", state: subcawire.StatePending},
+		{name: "b naming none answers a", step: reqStep("b"), id: "a", state: subcawire.StatePending},
+		{name: "b replaces pending a", step: replaceStep("b", "a"), changed: true, id: "b", state: subcawire.StatePending},
+		{name: "b replaces a again", step: replaceStep("b", "a"), id: "b", state: subcawire.StatePending},
+		{name: "c naming a, gone, answers b", step: replaceStep("c", "a"), id: "b", state: subcawire.StatePending},
+		{name: "b naming itself answers b", step: replaceStep("b", "b"), id: "b", state: subcawire.StatePending},
+		{name: "sign a, replaced", step: signStep("a", "x"), err: "no renewal a is open"},
+		{name: "sign b", step: signStep("b", "y"), changed: true, id: "b", state: subcawire.StateSigned},
+		{name: "c replaces signed b", step: replaceStep("c", "b"), changed: true, id: "c", state: subcawire.StatePending},
+		{name: "c replaces b again", step: replaceStep("c", "b"), id: "c", state: subcawire.StatePending},
+		{name: "installed b, replaced", step: installedStep("b"), err: "no signed renewal b"},
+		{name: "sign c", step: signStep("c", "z"), changed: true, id: "c", state: subcawire.StateSigned},
+		{name: "installed c", step: installedStep("c"), changed: true, id: "c", state: subcawire.StateInstalled},
+		{name: "c replaces b after c is installed", step: replaceStep("c", "b"), id: "c", state: subcawire.StateInstalled},
+		// An installed renewal is not open: the next request opens a new
+		// one whatever it names.
+		{name: "d naming installed c opens d", step: replaceStep("d", "c"), changed: true, id: "d", state: subcawire.StatePending},
+	} {
+		if tc.name == "b replaces pending a" {
+			replaceB = len(l.entries)
+		}
+		before := l.f.subCARenewalView()
+		res, err := l.apply(tc.step, int64(len(l.entries)+1)*10)
+		if tc.err != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.err) {
+				t.Fatalf("%s: err = %v, want %q", tc.name, err, tc.err)
+			}
+			continue
+		}
+		if err != nil || res.Changed != tc.changed || res.Record.ID != tc.id || res.Record.State() != tc.state {
+			t.Fatalf("%s: = %+v %v", tc.name, res, err)
+		}
+		if !tc.changed && !reflect.DeepEqual(l.f.subCARenewalView(), before) {
+			t.Fatalf("%s: a repeat changed the record: %+v, was %+v", tc.name, l.f.subCARenewalView(), before)
+		}
+	}
+	// The replacement is a new record: its own CSR and stamp, nothing of
+	// the one it replaced.
+	want := l.f.subCARenewalView()
+	if want.CSR != "csr-d" || want.RequestedAt != 160 || want.Certificate != "" || want.SignedAt != 0 {
+		t.Fatalf("d = %+v", want)
+	}
+
+	// Replayed on a fresh FSM, once or each entry twice: the same record.
+	for _, twice := range []bool{false, true} {
+		f := newPlacementFSM()
+		for _, e := range l.entries {
+			_, _ = applySubCAEntry(f, e)
+			if twice {
+				_, _ = applySubCAEntry(f, e)
+			}
+		}
+		if got := f.subCARenewalView(); !reflect.DeepEqual(got, want) {
+			t.Fatalf("replay (twice %v) = %+v, want %+v", twice, got, want)
+		}
+	}
+
+	// Restored from a snapshot taken right after b replaced a, then the
+	// replace entry again and the rest of the log: the same record, and
+	// the replace again changes nothing.
+	f := newPlacementFSM()
+	for _, e := range l.entries[:replaceB+1] {
+		_, _ = applySubCAEntry(f, e)
+	}
+	restored := newPlacementFSM()
+	if err := restored.Restore(io.NopCloser(persistFSM(t, f))); err != nil {
+		t.Fatal(err)
+	}
+	b := restored.subCARenewalView()
+	if b == nil || b.ID != "b" {
+		t.Fatalf("restored = %+v", b)
+	}
+	if res, err := applySubCAEntry(restored, l.entries[replaceB]); err != nil || res.Changed || !reflect.DeepEqual(restored.subCARenewalView(), b) {
+		t.Fatalf("the replace on the restored record = %+v %v", res, err)
+	}
+	for _, e := range l.entries[replaceB+1:] {
+		_, _ = applySubCAEntry(restored, e)
+	}
+	if got := restored.subCARenewalView(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("restored and replayed = %+v, want %+v", got, want)
+	}
+}
+
 func TestFSMSubCARenewalRefusesNoPayload(t *testing.T) {
 	f := newPlacementFSM()
 	data, err := encodeCommand(command{Op: opSubCARenewal, StampUnixNano: 1})

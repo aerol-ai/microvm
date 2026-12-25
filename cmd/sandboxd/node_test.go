@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -98,6 +100,11 @@ func TestNodeCommandsUsage(t *testing.T) {
 		{"preflight", []string{"--nitro"}, "--kvm and --nitro go with --pod"},
 		{"preflight", []string{"--pod", "--kvm", "--nitro"}, "not both: --kvm or --nitro"},
 		{"preflight", []string{"--pod", "--join", "https://x", "--token", "t"}, "leave out --join"},
+		{"preflight", []string{"--insecure"}, "go with --dial <host:port>"},
+		{"preflight", []string{"--dial", " , "}, "go with --dial <host:port>"},
+		{"preflight", []string{"--dial", "a.test:443", "--pod"}, "leave out --pod and --join"},
+		{"preflight", []string{"--dial", "a.test:443", "--ca-file", "ca.crt", "--insecure"}, "one or the other"},
+		{"preflight", []string{"--dial", "a.test:443", "--ca-file", "/no/such/ca.crt"}, "--ca-file: "},
 		{"reset", nil, "run it again with --yes"},
 		{"join-command", []string{"extra"}, "unexpected argument"},
 	}
@@ -184,6 +191,48 @@ func TestNodeCommandsRun(t *testing.T) {
 	code, _, errOut = runNode("init", "--key-custody", "wrapped", "--wait-timeout", "50ms")
 	if code != 1 || keyCalls != 1 || !strings.Contains(errOut, "did not take the lead") {
 		t.Fatalf("init = %d keyCalls %d %s", code, keyCalls, errOut)
+	}
+}
+
+// preflight --dial: this machine's way out to each address, and nothing of
+// the machine itself (the probe pod's check, plan Phase 6 item 5).
+func TestNodePreflightDial(t *testing.T) {
+	withNodeSeams(t, false)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+	addr := srv.Listener.Addr().String()
+	ca := filepath.Join(t.TempDir(), "ca.crt")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// This machine's own proxy settings never count.
+	orig := nodeDialer
+	t.Cleanup(func() { nodeDialer = orig })
+	nodeDialer = nodejoin.Dialer{Proxy: func(*http.Request) (*url.URL, error) { return nil, nil }}
+
+	if code, out, errOut := runNode("preflight", "--dial", addr, "--ca-file", ca); code != 0 || !strings.Contains(out, "dial "+addr) || !strings.Contains(out, "checks against the CA bundle given") || strings.Contains(out, "cgroup") {
+		t.Fatalf("preflight --dial with its CA = %d\n%s%s", code, out, errOut)
+	}
+	if code, out, _ := runNode("preflight", "--dial", addr, "--ca-file", ca, "--server-name", "example.com"); code != 0 {
+		t.Fatalf("preflight --dial --server-name example.com = %d\n%s", code, out)
+	}
+	if code, out, _ := runNode("preflight", "--dial", addr); code != 1 || !strings.Contains(out, "does not check against the system roots") || !strings.Contains(out, "fix dial "+addr+": exempt 127.0.0.1 from TLS inspection") {
+		t.Fatalf("preflight --dial against the system roots = %d\n%s", code, out)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone := ln.Addr().String()
+	_ = ln.Close()
+	code, out, _ := runNode("preflight", "--dial", addr+", "+gone, "--insecure", "-o", "json")
+	var report struct {
+		OK     bool             `json:"ok"`
+		Checks []nodejoin.Check `json:"checks"`
+	}
+	if err := json.Unmarshal([]byte(out), &report); err != nil || code != 1 || report.OK || len(report.Checks) != 2 ||
+		report.Checks[0].Status != nodejoin.StatusOK || report.Checks[1].Status != nodejoin.StatusFail || !strings.Contains(report.Checks[1].Fix, "allow TCP") {
+		t.Fatalf("preflight --dial two addresses -o json = %d %v\n%s", code, err, out)
 	}
 }
 

@@ -1,0 +1,36 @@
+# promtool unit tests for SandboxdHostPortFlushOwed (sandboxd-alerts.yml,
+# #2116): a node that owes conntrack flushes for 30 minutes fires, one
+# whose debt clears in time does not, and the alert ends once the gauge is
+# back at 0. hostport_alerts_test.go runs them with promtool.
+rule_files:
+  - ../sandboxd-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # Owed for 40 minutes, then flushed (a restart after the fix).
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_hostport_flush_owed{instance="ing1:21212",job="sandboxd"}'
+        values: '0x5 2x40 0x10'
+      # A node whose flush works on the next try: owed for 3 minutes.
+      - series: 'aerolvm_hostport_flush_owed{instance="ing2:21212",job="sandboxd"}'
+        values: '0x5 1x3 0x50'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: SandboxdHostPortFlushOwed
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: SandboxdHostPortFlushOwed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: ingress
+              instance: "ing1:21212"
+            exp_annotations:
+              summary: "sandboxd owes conntrack flushes for removed host ports"
+              description: "ing1:21212: some raw-TCP host ports lost their forwarding rules, but the kernel's tracked connections for them could not be flushed, so connections that were open then may still reach their old destination. sandboxd tries again while it runs (every 30 seconds at first, up to every 10 minutes), on the next removal of the port and on every boot; a change of ingress proxy routing that failed on it waits for the next boot. Look for 'conntrack flush failed' in the sandboxd log."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/slo-breach.md#owed-conntrack-flushes"
+      - eval_time: 50m
+        alertname: SandboxdHostPortFlushOwed
+        exp_alerts: []

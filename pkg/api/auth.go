@@ -76,6 +76,9 @@ type serverOptions struct {
 	mcpResource func() MCPResource
 	// ticketActions is Aerol's action log hook (WithFleetTicketActionLog).
 	ticketActions func(context.Context, FleetTicketAction)
+	// actionLogSink takes the action-log edge's events in place of the
+	// cell (withActionLogSink, tests only).
+	actionLogSink actionLogAppender
 }
 
 // WithCredentialAuthenticator adds a named-credential authenticator: the avm_
@@ -711,6 +714,9 @@ type authFailure struct {
 	// toLeader is not a refusal: a good fleet ticket on a follower, which
 	// withAuth sends to the leader (fleet_ticket.go).
 	toLeader bool
+	// ticket is a refused fleet ticket whose signature verified: Aerol's
+	// call, which the action log writes (logRefusedTicket).
+	ticket *controlplane.Access
 }
 
 // identityStaleRetryAfter is the Retry-After of a stale-mirror 503: about
@@ -911,6 +917,7 @@ func (s *Server) withAuth(surface authSurface, next http.Handler) http.Handler {
 			}
 			writeAuthFailure(w, surface, failure, challenge)
 			s.recordAuthFailure(r, failure)
+			s.logRefusedTicket(r, failure)
 			return
 		}
 		ctx := controlplane.ContextWithAccess(r.Context(), access)

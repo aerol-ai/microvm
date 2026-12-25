@@ -73,7 +73,9 @@ const (
 	// opSubCARenewal (fsm_subca_renewal.go); 64 is opSetCreateControl
 	// (fsm_create_control.go); 65 is opSetCellGeneration
 	// (fsm_cell_generation.go); 66-68 are the cut-off share ops
-	// (fsm_cutoff_shares.go) and 69 opCutoffWindow (fsm_cutoff_window.go).
+	// (fsm_cutoff_shares.go) and 69 opCutoffWindow (fsm_cutoff_window.go);
+	// 70 is opActionLog (fsm_action_log.go); 71 is opUncarryAPITokens
+	// (fsm_token_uncarry.go).
 	opRegisterSnapshotNode opCode = 29 // record which node holds a snapshot's image (name → node, cluster-wide)
 	opForgetSnapshotNode   opCode = 30 // drop a snapshot's name → node entry (on delete / node death)
 )
@@ -341,11 +343,19 @@ type command struct {
 	SubCARenewal *SubCARenewalStep `json:"sub_ca_renewal,omitempty"`
 	// CellGeneration carries opSetCellGeneration (fsm_cell_generation.go).
 	CellGeneration *CellGenerationChange `json:"cell_generation,omitempty"`
+	// ActionLog carries opActionLog. ActionLogStamp, on any other op, is the
+	// action-log event its apply writes once it took the change
+	// (fsm_action_log.go); only the leader puts one in an entry
+	// (admitActionLog).
+	ActionLog      *actionLogOp    `json:"action_log,omitempty"`
+	ActionLogStamp *ActionLogEvent `json:"action_log_stamp,omitempty"`
 	// CutoffShare carries opIssueCutoffShare, opAckCutoffShare and
 	// opExpireCutoffShare; CutoffWindow carries opCutoffWindow
 	// (fsm_cutoff_shares.go, fsm_cutoff_window.go).
 	CutoffShare  *CutoffShareCommand  `json:"cutoff_share,omitempty"`
 	CutoffWindow *CutoffWindowCommand `json:"cutoff_window,omitempty"`
+	// TokenUncarry carries opUncarryAPITokens (fsm_token_uncarry.go).
+	TokenUncarry *identity.TokenUncarry `json:"token_uncarry,omitempty"`
 }
 
 type reservationCommand struct {
@@ -372,6 +382,8 @@ type reservationCommand struct {
 // and reach the same number; only the submitting leader reads the response.
 type artifactEpochApplyResult struct {
 	Epoch int64
+	// Retry: the same holder asked again and got the token it holds.
+	Retry bool
 }
 
 // reassignApplyResult is returned only for failover-tagged opReassign entries.
@@ -787,10 +799,12 @@ type placementFSM struct {
 	rollout        *RolloutRecord
 	rolloutVersion uint64
 	// brake is the mass-death brake's record (brake.go, snapshotted).
-	// actionLog is the seam the brake release writes its event to; it is
-	// this server's, not replicated state, and nil writes nothing.
-	brake     BrakeRecord
-	actionLog ActionLog
+	brake BrakeRecord
+	// actionLog is the action log's outbox (fsm_action_log.go,
+	// snapshotted); actionLogBytes is what its events count against the
+	// byte cap, worked out again on a restore.
+	actionLog      ActionLogOutbox
+	actionLogBytes int
 	// createControl is the pause and the cut-off grant
 	// (fsm_create_control.go, snapshotted).
 	createControl CreateControl
@@ -1270,6 +1284,14 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 	// which made servers disagree once apply stopped reading the clock (C1).
 	f.pruneExpiredPendingReservationsLocked(now)
 
+	res := f.applyOpLocked(cmd, log, now)
+	f.recordStampedActionLocked(cmd, log.Index, res)
+	return res
+}
+
+// applyOpLocked applies one decoded entry; apply holds the lock, and writes
+// the entry's action-log stamp after it.
+func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) interface{} {
 	switch cmd.Op {
 	case opPlace:
 		if cmd.hasSecretUpdate() {
@@ -2279,6 +2301,8 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 		return f.applySetBrakeLocked(cmd)
 	case opReleaseBrake:
 		return f.applyReleaseBrakeLocked(cmd, log.Index)
+	case opActionLog:
+		return f.applyActionLogLocked(cmd, log.Index)
 	case opSetCreateControl:
 		return f.applySetCreateControlLocked(cmd, log.Index)
 	case opIssueCutoffShare, opAckCutoffShare, opExpireCutoffShare:
@@ -2299,6 +2323,8 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 		return result
 	case opSetCellGeneration:
 		return f.applySetCellGenerationLocked(cmd, log.Index)
+	case opUncarryAPITokens:
+		return f.applyUncarryAPITokensLocked(cmd, log.Index)
 	case opPutServerSigning:
 		result, err := f.applyPutServerSigningLocked(cmd)
 		if err != nil {
@@ -2452,7 +2478,7 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 		// holds. Without this, every lost response burns an epoch and the
 		// publisher's own in-flight chunks are fenced by its own retry.
 		if held, ok := state.Issued[nodeID]; ok && held.Holder == holder && held.Epoch > 0 {
-			return artifactEpochApplyResult{Epoch: held.Epoch}
+			return artifactEpochApplyResult{Epoch: held.Epoch, Retry: true}
 		}
 		next := state.Issued[nodeID].Epoch
 		if committed := state.Committed[nodeID].Epoch; committed > next {
@@ -4465,6 +4491,11 @@ type fsmSnapshotPayload struct {
 	// Optional; an older snapshot decodes it as nil, which reads as "no
 	// tokens". An older build decoding a newer snapshot ignores the field.
 	APITokens []identity.TokenRecord
+	// APITokenUncarry is the token uncarry record (fsm_token_uncarry.go).
+	// Optional: an older snapshot decodes it as nil, no record. Nothing
+	// writes it until every server applies the op
+	// (tokenUncarryFSMOpsVersion).
+	APITokenUncarry *identity.TokenUncarry
 	// WarmPools is the replicated warm-pool entry set. Optional; an older
 	// snapshot decodes it as nil, which reads as "no entries". An older
 	// build decoding a newer snapshot ignores the field, which is safe
@@ -4552,6 +4583,11 @@ type fsmSnapshotPayload struct {
 	// nil, a cell with no id yet. Nothing writes it until every server
 	// applies the op (cellGenerationFSMOpsVersion).
 	CellGeneration *CellGenerationState
+	// ActionLog is the action log's outbox (fsm_action_log.go). Optional:
+	// an older snapshot decodes it as nil, a cell that never wrote an
+	// event. Nothing writes it until every server applies opActionLog
+	// (actionLogFSMOpsVersion).
+	ActionLog *ActionLogOutbox
 	// Cutoff is the cut-off share ledger and window (fsm_cutoff_shares.go).
 	// Optional: nil is one never used, and nothing writes it before
 	// cutoffSharesFSMOpsVersion.
@@ -4641,6 +4677,7 @@ func (f *placementFSM) Snapshot() (raft.FSMSnapshot, error) {
 		teamQuotas:         f.teamQuotasSnapshotLocked(),
 		snapshotNodes:      snapshotNodes,
 		apiTokens:          f.apiTokens().snapshot(),
+		apiTokenUncarry:    f.apiTokens().uncarrySnapshot(),
 		warmPools:          f.warmPoolsSnapshotLocked(),
 		kubeWarm:           f.kubeWarmSnapshotLocked(),
 		moveHandoffs:       f.moveHandoffsSnapshotLocked(),
@@ -4660,6 +4697,7 @@ func (f *placementFSM) Snapshot() (raft.FSMSnapshot, error) {
 		operatorVersion:    cloneOperatorVersion(f.operatorVersion),
 		subCARenewal:       cloneSubCARenewal(f.subCARenewal),
 		cellGen:            cellGen,
+		actionLog:          f.actionLogSnapshotLocked(),
 		cutoff:             f.cutoffSnapshotLocked(),
 		recoveryStore:      f.recoveryStore,
 		recoveryRefs:       recoveryRefs,
@@ -4776,6 +4814,7 @@ func (f *placementFSM) restoreSnapshot(raw []byte) error {
 	f.teamUsageEntries = make(map[string]teamUsageEntry)
 	f.restoreTeamQuotasLocked(payload.TeamQuotas)
 	f.apiTokens().restore(payload.APITokens, payload.Version)
+	f.apiTokens().restoreUncarry(payload.APITokenUncarry)
 	f.restoreWarmPoolsLocked(payload.WarmPools, payload.Version)
 	f.restoreKubeWarmLocked(payload.KubeWarm)
 	f.restoreIdentityLocked(payload.IdentityKeys, payload.IdentityRoles)
@@ -4787,6 +4826,7 @@ func (f *placementFSM) restoreSnapshot(raw []byte) error {
 	f.restoreOperatorVersionLocked(payload.OperatorVersion)
 	f.restoreSubCARenewalLocked(payload.SubCARenewal)
 	f.restoreCellGenerationLocked(payload.CellGeneration)
+	f.restoreActionLogLocked(payload.ActionLog)
 	f.restoreCutoffLocked(payload.Cutoff)
 	f.auditACLs = make(map[string]AuditACL, len(payload.AuditACLs))
 	f.auditACLLatest = make(map[string]string)
@@ -4948,6 +4988,7 @@ type fsmSnapshot struct {
 	egressProfiles     []EgressProfileRecord
 	snapshotNodes      map[string]string
 	apiTokens          []identity.TokenRecord
+	apiTokenUncarry    *identity.TokenUncarry
 	warmPools          []WarmPoolRecord
 	kubeWarm           []KubeWarmDepth
 	moveHandoffs       map[string]string
@@ -4968,6 +5009,7 @@ type fsmSnapshot struct {
 	operatorVersion    *OperatorVersionRecord
 	subCARenewal       *subcawire.Renewal
 	cellGen            *CellGenerationState
+	actionLog          *ActionLogOutbox
 	cutoff             *cutoffLedgerSnapshot
 	recoveryStore      placementRecoveryStore
 	recoveryRefs       []string
@@ -5008,6 +5050,7 @@ func (s *fsmSnapshot) Persist(sink raft.SnapshotSink) (err error) {
 		EgressProfiles:     s.egressProfiles,
 		SnapshotNodes:      s.snapshotNodes,
 		APITokens:          s.apiTokens,
+		APITokenUncarry:    s.apiTokenUncarry,
 		WarmPools:          s.warmPools,
 		KubeWarm:           s.kubeWarm,
 		MoveHandoffs:       s.moveHandoffs,
@@ -5028,6 +5071,7 @@ func (s *fsmSnapshot) Persist(sink raft.SnapshotSink) (err error) {
 		OperatorVersion:    s.operatorVersion,
 		SubCARenewal:       s.subCARenewal,
 		CellGeneration:     s.cellGen,
+		ActionLog:          s.actionLog,
 		Cutoff:             s.cutoff,
 	}); err != nil {
 		_ = sink.Cancel()

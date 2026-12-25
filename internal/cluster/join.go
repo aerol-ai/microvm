@@ -501,14 +501,14 @@ func (c *Cluster) WriteJoin(ctx context.Context, req JoinWriteRequest) (JoinWrit
 	}
 	var out JoinWriteResponse
 	switch r := result.(type) {
-	case JoinTokenRecord:
-		out.Token = &r
+	case joinTokenApplyResult:
+		out.Token = &r.Token
 	case JoinAdmitResult:
 		out.Admit = &r
 	case JoinAdoptResult:
 		out.Adopt = &r
-	case AdmittedNode:
-		out.Node = &r
+	case rekeyApplyResult:
+		out.Node = &r.Node
 	}
 	return out, nil
 }

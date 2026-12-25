@@ -480,8 +480,6 @@ func TestBrakeOldestUnheardGauge(t *testing.T) {
 // manager's credential is told apart from the customer's (D23).
 func TestBrakeReleaseKeepsItsActor(t *testing.T) {
 	b := newBrakeCell(t, 1, true, nil)
-	log := &brakeTestLog{}
-	b.c.SetActionLog(log)
 	ctx := context.Background()
 	b.settle(map[string][]string{"gw-1": {"gw-1", "w-1"}})
 	b.ticks()
@@ -504,7 +502,7 @@ func TestBrakeReleaseKeepsItsActor(t *testing.T) {
 	if rel == nil || rel.By != "Ravi at Aerol (fleet_ticket:0a1b)" || rel.ByKind != "fleet_ticket" || rel.ByID != "fleet_ticket:0a1b" {
 		t.Fatalf("release = %+v", rel)
 	}
-	_, events := log.snapshot()
+	events := brakeReleaseEvents(b.c.fsm)
 	if len(events) != 1 {
 		t.Fatalf("events = %+v", events)
 	}
