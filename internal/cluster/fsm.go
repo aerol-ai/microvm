@@ -1520,6 +1520,7 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 		if existing.IsReserved() {
 			f.releasePendingReservationLocked(cmd.SandboxID)
 			f.releasePendingReservationOwnerLocked(cmd.SandboxID, existing.OwnerNodeID)
+			existing.ReservedWhenFenced = f.cutoff.window.open
 		}
 		existing.State = PlacementStateDeleting
 		existing.ExpiresUnix = cmd.ExpiresUnix
@@ -1559,7 +1560,11 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 					RetainedVersion:     log.Index,
 				}, cmd.AuditIndexMax)
 			}
-			f.recordCutoffTombstoneLocked(cmd.SandboxID, existing.OwnerRef, log.Index)
+			// A reservation never became a sandbox: deleting one, fenced or
+			// not, is a failed create's rollback, which writes no tombstone.
+			if !existing.IsReserved() && !existing.ReservedWhenFenced {
+				f.recordCutoffTombstoneLocked(cmd.SandboxID, existing.OwnerRef, log.Index)
+			}
 			f.releaseNameLocked(cmd.SandboxID, placementName(existing))
 			f.releaseShardLocked(cmd.SandboxID)
 			f.releaseOwnerRefLocked(cmd.SandboxID, existing.OwnerRef)

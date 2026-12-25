@@ -244,11 +244,14 @@ func (f *placementFSM) cutoffSawCutLocked(index uint64) bool {
 }
 
 // recordCutoffTombstoneLocked writes the tombstone of a placement deleted
-// (opDelete) while the window is open. Only a delete: a cancelled
-// reservation or a dead node's dropped reservations are failed creates,
-// and a tombstone for one would hold the client's only copy, made in the
-// cut, for an admin. A second delete of an id under another tenant makes
-// its tombstone match the id alone (it fails safe).
+// (opDelete) while the window is open. Only a sandbox's delete: a cancelled
+// reservation, a dead node's dropped reservations and a deleted reservation
+// (a failed reserved create's rollback, fenced or not; the opDelete caller
+// skips it, see Placement.ReservedWhenFenced) are failed creates, and a
+// tombstone for one would hold the client's only copy, made in the cut, for
+// an admin. A reservation fenced before the window opened and deleted after
+// still writes one (it fails safe). A second delete of an id under another
+// tenant makes its tombstone match the id alone (it fails safe too).
 func (f *placementFSM) recordCutoffTombstoneLocked(sandboxID, ownerRef string, index uint64) {
 	w := &f.cutoff.window
 	if !w.open {

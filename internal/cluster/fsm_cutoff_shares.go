@@ -48,15 +48,23 @@ const (
 
 	// cutoffHolderIDLen is a holder id's length: the first 16 bytes of
 	// SHA-256 of the holder's public key, in hex (2.2).
-	cutoffHolderIDLen       = 32
-	maxCutoffGatewayIDLen   = 253
-	maxCutoffRecordIDLen    = 256
-	maxCutoffRecordMilliCPU = maxCutoffGrantVCPU * 1000
+	cutoffHolderIDLen = 32
+	// The ids in a share and its records are at most what the cluster
+	// makes, as an ack carries thousands of them in one entry: a node id
+	// (a gateway, a worker) at models.ValidClusterNodeID's 128 bytes, a
+	// sandbox id at models.ValidateSandboxID's 128, and an incarnation id
+	// at the 64 hex of auditlog.LocalIncarnationID (cluster.MintIncarnationID
+	// makes 32).
+	maxCutoffNodeIDLen        = 128
+	maxCutoffSandboxIDLen     = 128
+	maxCutoffIncarnationIDLen = 64
+	maxCutoffRecordMilliCPU   = maxCutoffGrantVCPU * 1000
 
 	// maxCutoffShareSandboxes caps one share. An ack carries every record
-	// of its share in one Raft entry, about 184 bytes a record, so at this
-	// cap the entry stays under 2 MiB (TestCutoffSharesAtSize); with no cap
-	// a share could be most of a 1,000,000-sandbox grant, a 175 MiB entry.
+	// of its share in one Raft entry: about 184 bytes a record with the
+	// ids the cluster makes, and 433 bytes (4.13 MiB an ack at this cap)
+	// with every id at its limit (TestCutoffSharesAtSize). With no cap a
+	// share could be most of a 1,000,000-sandbox grant, a 175 MiB entry.
 	maxCutoffShareSandboxes = 10_000
 )
 
@@ -254,9 +262,9 @@ func validCutoffName(s string, maxLen int) bool {
 
 func (r CutoffShareRecord) validate() error {
 	switch {
-	case !validCutoffName(r.SandboxID, maxCutoffRecordIDLen) || !validCutoffName(r.IncarnationID, maxCutoffRecordIDLen):
+	case !validCutoffName(r.SandboxID, maxCutoffSandboxIDLen) || !validCutoffName(r.IncarnationID, maxCutoffIncarnationIDLen):
 		return fmt.Errorf("%w: a record needs a sandbox id and an incarnation", ErrCutoffShareInvalid)
-	case !validCutoffName(r.WorkerID, maxCutoffGatewayIDLen):
+	case !validCutoffName(r.WorkerID, maxCutoffNodeIDLen):
 		return fmt.Errorf("%w: a record needs its worker", ErrCutoffShareInvalid)
 	case r.Amount.Sandboxes != 1 || r.Amount.MilliCPU < 0 || r.Amount.MilliCPU > maxCutoffRecordMilliCPU ||
 		r.Amount.MemoryMB < 0 || r.Amount.MemoryMB > maxCutoffGrantMemoryMB:
@@ -271,7 +279,7 @@ func (cmd *CutoffShareCommand) validate(op opCode) error {
 	}
 	switch op {
 	case opIssueCutoffShare:
-		if !validCutoffName(cmd.GatewayID, maxCutoffGatewayIDLen) || cmd.GrantID == 0 || !cmd.Amount.usable() || len(cmd.Records) > 0 {
+		if !validCutoffName(cmd.GatewayID, maxCutoffNodeIDLen) || cmd.GrantID == 0 || !cmd.Amount.usable() || len(cmd.Records) > 0 {
 			return fmt.Errorf("%w: an issue needs a gateway, a grant and an amount", ErrCutoffShareInvalid)
 		}
 	case opAckCutoffShare:

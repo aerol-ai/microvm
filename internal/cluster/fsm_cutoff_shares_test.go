@@ -7,6 +7,7 @@ import (
 	"io"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -203,7 +204,17 @@ func TestCutoffShareAck(t *testing.T) {
 		t.Fatalf("ack of another share = %+v", r)
 	}
 	if r := ack(1, a.ShareSeq, csRecord("sb-1", 15000, 1024), csRecord("sb-2", 6000, 1024)); r.Changed || r.Refused != cutoffRefusedOverShare {
-		t.Fatalf("records over the share = %+v", r)
+		t.Fatalf("records over the share in vCPU = %+v", r)
+	}
+	if r := ack(1, a.ShareSeq, csRecord("sb-1", 1000, 40000), csRecord("sb-2", 1000, 961)); r.Changed || r.Refused != cutoffRefusedOverShare {
+		t.Fatalf("records over the share in memory = %+v", r)
+	}
+	eleven := make([]CutoffShareRecord, 11)
+	for i := range eleven {
+		eleven[i] = csRecord(fmt.Sprintf("sb-%d", i), 1, 1)
+	}
+	if r := ack(1, a.ShareSeq, eleven...); r.Changed || r.Refused != cutoffRefusedOverShare {
+		t.Fatalf("records over the share in sandboxes = %+v", r)
 	}
 	if r := ack(1, a.ShareSeq, csRecord("sb-1", 1000, 1024), csRecord("sb-1", 1000, 1024)); r.Changed || r.Refused != cutoffRefusedRecordKnown {
 		t.Fatalf("a record twice = %+v", r)
@@ -293,7 +304,16 @@ func TestCutoffShareOpsRefuseMalformed(t *testing.T) {
 	h := newCSFSM(t)
 	gid := h.grant(20)
 	good := csAmount(1, 1000, 1024)
+	// One byte over a limit; TestCutoffSharesAtSize takes ids at the limits.
+	over := func(limit int) string { return strings.Repeat("x", limit+1) }
+	rec := func(sandbox, incarnation, worker string) []CutoffShareRecord {
+		return []CutoffShareRecord{{SandboxID: sandbox, IncarnationID: incarnation, WorkerID: worker, Amount: csAmount(1, 1, 1)}}
+	}
 	for name, cmd := range map[string]command{
+		"long gateway":       {Op: opIssueCutoffShare, CutoffShare: &CutoffShareCommand{HolderID: csHolder(1), GatewayID: over(maxCutoffNodeIDLen), GrantID: gid, Amount: good}},
+		"ack long sandbox":   {Op: opAckCutoffShare, CutoffShare: &CutoffShareCommand{HolderID: csHolder(1), ShareSeq: 9, Records: rec(over(maxCutoffSandboxIDLen), "i", "w")}},
+		"ack long inc":       {Op: opAckCutoffShare, CutoffShare: &CutoffShareCommand{HolderID: csHolder(1), ShareSeq: 9, Records: rec("sb", over(maxCutoffIncarnationIDLen), "w")}},
+		"ack long worker":    {Op: opAckCutoffShare, CutoffShare: &CutoffShareCommand{HolderID: csHolder(1), ShareSeq: 9, Records: rec("sb", "i", over(maxCutoffNodeIDLen))}},
 		"no payload":         {Op: opIssueCutoffShare},
 		"short holder":       {Op: opIssueCutoffShare, CutoffShare: &CutoffShareCommand{HolderID: "abc", GatewayID: "gw", GrantID: gid, Amount: good}},
 		"upper-case holder":  {Op: opIssueCutoffShare, CutoffShare: &CutoffShareCommand{HolderID: "ABCDEF0123456789ABCDEF0123456789", GatewayID: "gw", GrantID: gid, Amount: good}},
@@ -303,6 +323,8 @@ func TestCutoffShareOpsRefuseMalformed(t *testing.T) {
 		"issue with records": {Op: opIssueCutoffShare, CutoffShare: &CutoffShareCommand{HolderID: csHolder(1), GatewayID: "gw", GrantID: gid, Amount: good, Records: []CutoffShareRecord{csRecord("sb-1", 1, 1)}}},
 		"ack no seq":         {Op: opAckCutoffShare, CutoffShare: &CutoffShareCommand{HolderID: csHolder(1)}},
 		"ack two sandboxes":  {Op: opAckCutoffShare, CutoffShare: &CutoffShareCommand{HolderID: csHolder(1), ShareSeq: 9, Records: []CutoffShareRecord{{SandboxID: "sb", IncarnationID: "i", WorkerID: "w", Amount: csAmount(2, 1, 1)}}}},
+		"ack no sandbox":     {Op: opAckCutoffShare, CutoffShare: &CutoffShareCommand{HolderID: csHolder(1), ShareSeq: 9, Records: []CutoffShareRecord{{SandboxID: "sb", IncarnationID: "i", WorkerID: "w", Amount: csAmount(0, 1, 1)}}}},
+		"ack -1 sandbox":     {Op: opAckCutoffShare, CutoffShare: &CutoffShareCommand{HolderID: csHolder(1), ShareSeq: 9, Records: []CutoffShareRecord{{SandboxID: "sb", IncarnationID: "i", WorkerID: "w", Amount: csAmount(-1, 1, 1)}}}},
 		"ack no incarnation": {Op: opAckCutoffShare, CutoffShare: &CutoffShareCommand{HolderID: csHolder(1), ShareSeq: 9, Records: []CutoffShareRecord{{SandboxID: "sb", WorkerID: "w", Amount: csAmount(1, 1, 1)}}}},
 		"ack no worker":      {Op: opAckCutoffShare, CutoffShare: &CutoffShareCommand{HolderID: csHolder(1), ShareSeq: 9, Records: []CutoffShareRecord{{SandboxID: "sb", IncarnationID: "i", Amount: csAmount(1, 1, 1)}}}},
 		"ack negative cpu":   {Op: opAckCutoffShare, CutoffShare: &CutoffShareCommand{HolderID: csHolder(1), ShareSeq: 9, Records: []CutoffShareRecord{{SandboxID: "sb", IncarnationID: "i", WorkerID: "w", Amount: csAmount(1, -1, 1)}}}},
@@ -624,6 +646,19 @@ func TestCutoffSharesAtSize(t *testing.T) {
 	if r := h.issue(holders+1, gid, full); r.Changed || r.Refused != cutoffRefusedNoRoom {
 		t.Fatalf("an issue past the grant = %+v", r)
 	}
+	// With the room below the target, the cap's ratio is taken from the
+	// room: a grant of 15,000 sandboxes, 30,000 vCPU and 20,000,000 MB, and
+	// a target of 20,000, 40,000 and 40,960,000, give 10,000 sandboxes,
+	// 20,000 vCPU and 13,333,333 MB (two thirds of the room, rounded down).
+	small := newCSFSM(t)
+	if _, ok := small.apply(ccCmd(0, false, "", &CutoffGrant{DataPlane: "dp-eu", Sandboxes: 15_000, VCPU: 30_000, MemoryMB: 20_000_000,
+		LifeSeconds: 3600})).(createControlApplyResult); !ok {
+		t.Fatal("the small grant did not apply")
+	}
+	if r := small.issue(1, small.f.createControlRecord().GrantID, csAmount(20_000, 40_000_000, 40_960_000)); !r.Changed ||
+		r.Share.Amount != csAmount(maxCutoffShareSandboxes, 20_000_000, 13_333_333) {
+		t.Fatalf("a capped share with the room below the target = %+v", r)
+	}
 
 	// Every holder returns its share spent in full. Ids as the cluster
 	// makes them: "sb-" and 16 hex; an incarnation of 32 hex; a worker's
@@ -665,4 +700,43 @@ func TestCutoffSharesAtSize(t *testing.T) {
 	}
 	t.Logf("%d acks of %d records: the largest entry %.2f MiB (%d bytes a record), the slowest apply %v; unsettled heap for %d records %.1f MiB (%d bytes a record)",
 		holders, perShare, float64(largest)/(1<<20), largest/perShare, slowest.Round(time.Millisecond), n, float64(kept)/(1<<20), kept/n)
+
+	// The worst case: one ack at the cap with every id at its limit, and
+	// 2,000 workers. It must stay under csMaxAckBytes.
+	lim := newCSFSM(t)
+	if _, ok := lim.apply(ccCmd(0, false, "", &CutoffGrant{DataPlane: "dp-eu", Sandboxes: perShare, VCPU: 2 * perShare,
+		MemoryMB: 2048 * perShare, LifeSeconds: 3600})).(createControlApplyResult); !ok {
+		t.Fatal("the grant at the limits did not apply")
+	}
+	gw := strings.Repeat("g", maxCutoffNodeIDLen)
+	share := lim.share(opIssueCutoffShare, CutoffShareCommand{HolderID: csHolder(1), GatewayID: gw,
+		GrantID: lim.f.createControlRecord().GrantID, Amount: csAmount(perShare, 2000*perShare, 2048*perShare)}).Share
+	recs := make([]CutoffShareRecord, perShare)
+	for i := range recs {
+		recs[i] = CutoffShareRecord{SandboxID: fmt.Sprintf("sb-%0*x", maxCutoffSandboxIDLen-3, i),
+			IncarnationID: fmt.Sprintf("%0*x", maxCutoffIncarnationIDLen, i),
+			WorkerID:      fmt.Sprintf("w%0*x", maxCutoffNodeIDLen-1, i%2000), Amount: csAmount(1, 2000, 2048)}
+	}
+	payload, err := encodeCommand(command{Op: opAckCutoffShare, CutoffShare: &CutoffShareCommand{HolderID: csHolder(1),
+		ShareSeq: share.ShareSeq, Records: recs}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before = csLiveHeap()
+	if r, ok := lim.f.Apply(&raft.Log{Index: lim.index + 1, Data: payload}).(cutoffShareApplyResult); !ok || !r.Changed {
+		t.Fatalf("the ack at the limits = %+v", r)
+	}
+	kept = csLiveHeap() - before
+	runtime.KeepAlive(payload)
+	runtime.KeepAlive(recs)
+	runtime.KeepAlive(lim.f) // what the apply kept must stay live across the read
+	if len(payload) > csMaxAckBytes {
+		t.Fatalf("an ack at the id limits is %d bytes, over %d", len(payload), csMaxAckBytes)
+	}
+	t.Logf("an ack of %d records with ids at their limits: %.2f MiB (%d bytes a record); unsettled heap %d bytes a record",
+		perShare, float64(len(payload))/(1<<20), len(payload)/perShare, kept/perShare)
 }
+
+// csMaxAckBytes bounds one ack's entry at the share cap with every id at
+// its limit (4.13 MiB when measured).
+const csMaxAckBytes = 5 << 20
