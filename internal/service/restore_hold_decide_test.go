@@ -66,11 +66,15 @@ func TestRestoreHoldAction(t *testing.T) {
 	holdAfterReset(t, st, map[string]string{
 		"sb-pend": "inc-pend", "sb-view": "inc-view", "sb-kept": "inc-kept", "sb-notkept": "inc-notkept",
 		"sb-del": "inc-del", "sb-placed": "inc-placed", "sb-noinc": "", "sb-swap": "inc-swap",
+		"sb-res": "inc-res", "sb-dying": "inc-dying", "sb-orphan": "inc-orphan", "sb-badspec": "inc-badspec",
+		"sb-fail": "inc-fail", "sb-busy": "inc-busy",
 	})
 	if err := st.SetRestoreHoldReasons(ctx, genB, map[string]string{
 		"sb-view": store.RestoreHoldUnplaced, "sb-kept": store.RestoreHoldOtherIncarnation, "sb-notkept": store.RestoreHoldUnplaced,
 		"sb-del": store.RestoreHoldPlacedElsewhere, "sb-placed": store.RestoreHoldUnplaced, "sb-noinc": store.RestoreHoldUnplaced,
-		"sb-swap": store.RestoreHoldUnplaced,
+		"sb-swap": store.RestoreHoldUnplaced, "sb-res": store.RestoreHoldUnplaced, "sb-dying": store.RestoreHoldUnplaced,
+		"sb-orphan": store.RestoreHoldUnplaced, "sb-badspec": store.RestoreHoldUnplaced, "sb-fail": store.RestoreHoldUnplaced,
+		"sb-busy": store.RestoreHoldUnplaced,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -96,6 +100,12 @@ func TestRestoreHoldAction(t *testing.T) {
 		"sb-notkept": {SandboxID: "sb-notkept", OwnerNodeID: "node-z", IncarnationID: "inc-notkept", Version: 9},
 		// The cell places another lifetime here: the held one may go.
 		"sb-del": {SandboxID: "sb-del", OwnerNodeID: self, IncarnationID: "inc-other", Version: 9},
+		// The cell's own work on this copy here, in flight: not this delete's.
+		"sb-res":   {SandboxID: "sb-res", OwnerNodeID: self, IncarnationID: "inc-res", Version: 9, State: cluster.PlacementStateReserved},
+		"sb-dying": {SandboxID: "sb-dying", OwnerNodeID: self, IncarnationID: "inc-dying", Version: 9, State: cluster.PlacementStateDeleting},
+		// An orphaned row of this copy is the failover's: the held copy may
+		// go, and the row stays.
+		"sb-orphan": {SandboxID: "sb-orphan", OwnerNodeID: self, IncarnationID: "inc-orphan", Version: 9, OwnerState: cluster.PlacementOwnerStateOrphaned},
 	}
 	asked := func(action, id, inc, gen string) cluster.RestoreHoldAction {
 		return cluster.RestoreHoldAction{Action: action, SandboxID: id, IncarnationID: inc, Generation: gen,
@@ -121,6 +131,9 @@ func TestRestoreHoldAction(t *testing.T) {
 		{cluster.RestoreHoldActionKept, "sb-noinc", "", cluster.RestoreHoldNotPlaced},
 		{cluster.RestoreHoldActionKept, "sb-none", "inc-none", cluster.RestoreHoldNotHeld},
 		{cluster.RestoreHoldActionDelete, "sb-placed", "inc-placed", cluster.RestoreHoldPlacedHere},
+		{cluster.RestoreHoldActionDelete, "sb-res", "inc-res", cluster.RestoreHoldPlacedHere},
+		{cluster.RestoreHoldActionDelete, "sb-dying", "inc-dying", cluster.RestoreHoldPlacedHere},
+		{cluster.RestoreHoldActionKept, "sb-res", "inc-res", cluster.RestoreHoldNotPlaced},
 		{cluster.RestoreHoldActionDelete, "sb-view", "inc-other", cluster.RestoreHoldNotHeld},
 	} {
 		if got := act(tc.action, tc.id, tc.inc); got.Outcome != tc.want || got.View != nil {
@@ -230,6 +243,43 @@ func TestRestoreHoldAction(t *testing.T) {
 	if _, ok := c.placements["sb-del"]; !ok {
 		t.Fatal("the cell row of another lifetime went with the held copy")
 	}
+	if got := act(cluster.RestoreHoldActionDelete, "sb-orphan", "inc-orphan"); got.Outcome != cluster.RestoreHoldDestroyed {
+		t.Fatalf("delete of an orphaned copy = %+v", got)
+	}
+	if _, err := st.Get(ctx, "sb-orphan"); !errors.Is(err, store.ErrNotFound) || c.placements["sb-orphan"].SandboxID == "" {
+		t.Fatalf("the orphaned copy: %v; the cell row must stay", err)
+	}
+
+	// The runtime fails: the copy, its row and its hold stay for a retry.
+	rt.destroyErr = errors.New("runtime down")
+	if res, err := svc.RestoreHoldAction(ctx, asked(cluster.RestoreHoldActionDelete, "sb-fail", "inc-fail", genB)); err == nil {
+		t.Fatalf("a failed destroy answered %+v", res)
+	}
+	rt.destroyErr = nil
+	requireHold(t, st, "sb-fail", store.RestoreHoldOpen, store.RestoreHoldUnplaced)
+	// Another call holds the sandbox and this one's context ends first.
+	unlock := svc.lifecycleLocks.lock("sb-busy")
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := svc.RestoreHoldAction(cancelled, asked(cluster.RestoreHoldActionDelete, "sb-busy", "inc-busy", genB)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a delete that could not take the lock = %v", err)
+	}
+	unlock()
+	// A row whose registry auth does not open has no view.
+	rewrite(t, st, "sb-badspec", func(sb *models.Sandbox) { sb.RegistryAuthSealed = []byte("not-sealed") })
+	if res, err := svc.RestoreHoldAction(ctx, asked(cluster.RestoreHoldActionView, "sb-badspec", "inc-badspec", genB)); err == nil {
+		t.Fatalf("a view of a row that does not open = %+v", res)
+	}
+	// With no logger the node still answers.
+	keep := svc.logger
+	svc.logger = nil
+	if got := act(cluster.RestoreHoldActionView, "sb-none", "inc-none"); got.Outcome != cluster.RestoreHoldNotHeld {
+		t.Fatalf("view with no logger = %+v", got)
+	}
+	svc.logger = keep
+	if _, err := (*Service)(nil).RestoreHoldAction(ctx, asked(cluster.RestoreHoldActionView, "sb-view", "inc-view", genB)); !errors.Is(err, ErrClusterFinalizationUnavailable) {
+		t.Fatalf("a nil service = %v", err)
+	}
 
 	// The node's own line for each call, refused ones too: the call, the
 	// cell id, the copy, the outcome and the admin the cell names.
@@ -263,6 +313,65 @@ func TestRestoreHoldAction(t *testing.T) {
 	if _, err := svc.RestoreHoldAction(ctx, cluster.RestoreHoldAction{Action: cluster.RestoreHoldActionView, SandboxID: "sb-view", Generation: genB}); !errors.Is(err, ErrClusterFinalizationUnavailable) {
 		t.Fatalf("no cluster = %v", err)
 	}
+}
+
+// onReadCluster runs onRead each time the cell is read: a test's way to
+// change the node between the node's read of the cell and its next step.
+type onReadCluster struct {
+	*deletedLifecycleCluster
+	onRead func()
+}
+
+func (c *onReadCluster) AuthoritativePlacementsByIDs(ctx context.Context, ids []string) (map[string]cluster.Placement, error) {
+	c.onRead()
+	return c.deletedLifecycleCluster.AuthoritativePlacementsByIDs(ctx, ids)
+}
+
+// TestRestoreHoldDeleteLosesItsRace: another delete (a user's, say) takes
+// the row between the node's read of the cell and its destroy: gone, and
+// nothing is destroyed twice.
+func TestRestoreHoldDeleteLosesItsRace(t *testing.T) {
+	rt := &recordingRuntime{}
+	svc, st, _ := newServiceRuntimeHarness(t, rt)
+	svc.cfg.EnableCluster = true
+	svc.cfg.AuditDeletedGrace = time.Hour
+	holdAfterReset(t, st, map[string]string{"sb-1": "inc-1"})
+	if err := st.SetRestoreHoldReasons(context.Background(), genB, map[string]string{"sb-1": store.RestoreHoldUnplaced}); err != nil {
+		t.Fatal(err)
+	}
+	c := &onReadCluster{deletedLifecycleCluster: newDeletedLifecycleCluster(nil)}
+	c.onRead = func() {
+		if err := st.Delete(withCellLocalDecision(context.Background(), "test"), "sb-1"); err != nil {
+			t.Errorf("the other delete: %v", err)
+		}
+	}
+	svc.AttachCluster(c)
+	res, err := svc.RestoreHoldAction(context.Background(), cluster.RestoreHoldAction{Action: cluster.RestoreHoldActionDelete,
+		SandboxID: "sb-1", IncarnationID: "inc-1", Generation: genB})
+	if err != nil || res.Outcome != cluster.RestoreHoldGone || len(rt.destroyIDs) != 0 {
+		t.Fatalf("a delete that lost its race = %+v, %v; destroyed %v", res, err, rt.destroyIDs)
+	}
+}
+
+// TestRestoreHoldKeptWriteFails: the hold's end fails to write: an error,
+// and the hold stays open for the leader's retry.
+func TestRestoreHoldKeptWriteFails(t *testing.T) {
+	svc, st, _ := newServiceRuntimeHarness(t, &recordingRuntime{})
+	svc.cfg.EnableCluster = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := &onReadCluster{deletedLifecycleCluster: newDeletedLifecycleCluster(nil), onRead: cancel}
+	svc.AttachCluster(c)
+	holdAfterReset(t, st, map[string]string{"sb-1": "inc-1"})
+	if err := st.SetRestoreHoldReasons(context.Background(), genB, map[string]string{"sb-1": store.RestoreHoldOtherIncarnation}); err != nil {
+		t.Fatal(err)
+	}
+	c.placements["sb-1"] = cluster.Placement{SandboxID: "sb-1", OwnerNodeID: c.SelfNodeID(), IncarnationID: "inc-1", Version: 9}
+	if res, err := svc.RestoreHoldAction(ctx, cluster.RestoreHoldAction{Action: cluster.RestoreHoldActionKept, SandboxID: "sb-1",
+		IncarnationID: "inc-1", Generation: genB}); err == nil {
+		t.Fatalf("kept with a failed write = %+v", res)
+	}
+	requireHold(t, st, "sb-1", store.RestoreHoldOpen, store.RestoreHoldOtherIncarnation)
 }
 
 // TestRestoreHoldActionStoreFailure: a store that fails answers an error

@@ -4,12 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/internal/service"
+	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 )
 
@@ -163,5 +169,21 @@ func TestClusterNodeRestoreHolds(t *testing.T) {
 	(&handlers{}).clusterNodeRestoreHolds(rr, httptest.NewRequest(http.MethodPost, "/x", nil))
 	if rr.Code != http.StatusServiceUnavailable {
 		t.Fatalf("no service: %d", rr.Code)
+	}
+
+	// A node in cluster mode answers the leader with its hold's state: here
+	// it holds nothing, so not_held, and nothing else in the answer.
+	st, err := store.Open(filepath.Join(t.TempDir(), "node.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc := service.New(config.Config{EnableCluster: true, NodeRole: config.NodeRoleWorker}, logger, st, &noopRuntime{}, nil, nil, nil, nil, nil)
+	svc.AttachCluster(c)
+	h = &handlers{deps: Deps{Service: svc, Logger: logger}}
+	rr = call("wkr", "srv-leader", view)
+	if rr.Code != http.StatusOK || strings.TrimSpace(rr.Body.String()) != `{"outcome":"not_held"}` {
+		t.Fatalf("a cluster node's answer: %d %s", rr.Code, rr.Body.String())
 	}
 }

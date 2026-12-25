@@ -209,12 +209,13 @@ func (s *Service) restoreHoldDelete(ctx context.Context, a cluster.RestoreHoldAc
 	}
 	// The cell, read strictly, under the lock: a keep of this copy may have
 	// landed since the list, and then a destroy would end a live, placed
-	// sandbox.
+	// sandbox. A row of this copy here that is reserved or being deleted
+	// is the cell's own work in flight, and not this delete's either.
 	p, placed, err := s.strictCellRow(ctx, a.SandboxID)
 	if err != nil {
 		return cluster.RestoreHoldActionResult{}, err
 	}
-	if placed && placesCopy(p, s.Cluster().SelfNodeID(), h.IncarnationID) {
+	if placed && namesCopyHere(p, s.Cluster().SelfNodeID(), h.IncarnationID) {
 		return cluster.RestoreHoldActionResult{Outcome: cluster.RestoreHoldPlacedHere}, nil
 	}
 	if s.logger != nil {
@@ -241,15 +242,14 @@ func (s *Service) restoreHoldDelete(ctx context.Context, a cluster.RestoreHoldAc
 
 // destroyHeldCopyOnly removes this node's copy and leaves the cell's row,
 // which names another copy, as it is. It takes the destroy lock, as an API
-// destroy does before it finds its placement moved.
+// destroy does before it finds its placement moved. The teardown skips only
+// a row of this very copy here, which restoreHoldDelete refused first
+// (namesCopyHere), so it always runs.
 func (s *Service) destroyHeldCopyOnly(ctx context.Context, sb *models.Sandbox, p cluster.Placement) error {
 	s.cancelRestartTimer(sb.ID)
 	unlock := s.destroyLocks.lock(sb.ID)
 	defer unlock()
-	removed, err := s.finalizeStaleLocalSandboxRemoved(ctx, sb, p, false)
-	if err == nil && !removed {
-		return store.ErrNotFound
-	}
+	_, err := s.finalizeStaleLocalSandboxRemoved(ctx, sb, p, false)
 	return err
 }
 
@@ -277,6 +277,13 @@ func (s *Service) strictCellRow(ctx context.Context, id string) (cluster.Placeme
 
 // placesCopy: p places the copy incarnationID on node self, live.
 func placesCopy(p cluster.Placement, self, incarnationID string) bool {
-	return incarnationID != "" && !p.IsDeleting() && !p.IsReserved() && !p.IsOrphaned() &&
+	return namesCopyHere(p, self, incarnationID) && !p.IsDeleting() && !p.IsReserved()
+}
+
+// namesCopyHere: p names the copy incarnationID on node self, in any state
+// but orphaned. An orphaned row is the failover's to place again, so the
+// held copy may go while the row stays.
+func namesCopyHere(p cluster.Placement, self, incarnationID string) bool {
+	return incarnationID != "" && !p.IsOrphaned() &&
 		strings.TrimSpace(p.OwnerNodeID) == strings.TrimSpace(self) && strings.TrimSpace(p.IncarnationID) == incarnationID
 }
