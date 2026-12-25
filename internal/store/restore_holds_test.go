@@ -99,6 +99,14 @@ func TestRestoreHoldsAcrossTwoResets(t *testing.T) {
 	if h.GenerationFrom != "gen-a" || h.GenerationTo != "gen-c" || h.Reason != RestoreHoldPending || !h.HeldAt.Equal(first.UTC()) {
 		t.Fatalf("hold after a second reset = %+v", h)
 	}
+	// A reason read under the old id leaves the new id's hold pending: a
+	// pass under B that raced the reset to C must not decide C's hold.
+	if err := st.SetRestoreHoldReasons(ctx, "gen-b", map[string]string{"sb-live": RestoreHoldUnplaced}); err != nil {
+		t.Fatal(err)
+	}
+	if h, _, _ := st.RestoreHoldFor(ctx, "sb-live"); h.Reason != RestoreHoldPending {
+		t.Fatalf("a reason under the old id was written on the new hold: %+v", h)
+	}
 	// A proof read under the old id releases nothing.
 	if n, err := st.ReleaseRestoreHolds(ctx, "gen-b", map[string]string{"sb-live": RestoreHoldReleasedPlaced}); err != nil || n != 0 {
 		t.Fatalf("release under the old id = %d, %v", n, err)

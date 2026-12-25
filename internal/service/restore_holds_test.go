@@ -38,6 +38,7 @@ type releaseCluster struct {
 	aclErr     error
 	confirmErr error
 	reads      int
+	subs       int
 	confirms   [][]cluster.RestoredPlacementRow
 }
 
@@ -60,7 +61,16 @@ func (c *releaseCluster) CellGeneration() string {
 }
 
 func (c *releaseCluster) SubscribeCellGeneration() (<-chan cluster.CellGenerationEvent, func()) {
+	c.mu.Lock()
+	c.subs++
+	c.mu.Unlock()
 	return c.events, func() { close(c.stopped) }
+}
+
+func (c *releaseCluster) subscribed() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.subs
 }
 
 func (c *releaseCluster) RestoredConfirmSupported() bool {
@@ -167,6 +177,7 @@ func TestRestoreHoldReleasePass(t *testing.T) {
 	holdAfterReset(t, st, map[string]string{
 		"sb-same": "inc-same", "sb-del": "inc-del", "sb-other": "inc-other",
 		"sb-else": "inc-else", "sb-gone": "inc-gone", "sb-none": "inc-none", "sb-noinc": "",
+		"sb-noinc-here": "",
 	})
 	c := newReleaseCluster(genB)
 	c.placed = map[string]cluster.Placement{
@@ -174,6 +185,10 @@ func TestRestoreHoldReleasePass(t *testing.T) {
 		"sb-del":   {SandboxID: "sb-del", OwnerNodeID: "node-a", IncarnationID: "inc-del", Version: 6, State: cluster.PlacementStateDeleting},
 		"sb-other": {SandboxID: "sb-other", OwnerNodeID: "node-a", IncarnationID: "inc-new", Version: 7},
 		"sb-else":  {SandboxID: "sb-else", OwnerNodeID: "node-z", IncarnationID: "inc-else", Version: 8},
+		// Placed here, with no incarnation on either side: nothing proves
+		// it is the same sandbox, and a confirm row with no incarnation
+		// would make the leader refuse the whole batch.
+		"sb-noinc-here": {SandboxID: "sb-noinc-here", OwnerNodeID: "node-a", Version: 9},
 	}
 	c.deleted = map[string]string{"sb-gone": "inc-gone", "sb-none": "inc-older"}
 
@@ -207,7 +222,7 @@ func TestRestoreHoldReleasePass(t *testing.T) {
 	if v, ok := restoreHoldsGauge.Get(store.RestoreHoldUnplaced).(*expvar.Int); !ok || v.Value() != 2 {
 		t.Fatalf("gauge{unplaced} = %v", restoreHoldsGauge.Get(store.RestoreHoldUnplaced))
 	}
-	if st.CellHeld("sb-same") || !st.CellHeld("sb-none") {
+	if st.CellHeld("sb-same") || !st.CellHeld("sb-none") || !st.CellHeld("sb-noinc-here") {
 		t.Fatal("the cell hold set does not follow the release")
 	}
 
@@ -325,8 +340,9 @@ func TestStartRestoreHoldRelease(t *testing.T) {
 	svc.cfg.EnableCluster = true
 	svc.AttachCluster(cluster.NewNoop("node-a", "http://node-a", ""))
 	svc.StartRestoreHoldRelease(context.Background())
-	if c.readCount() != 0 {
-		t.Fatal("a pass ran with cluster mode off or no release client")
+	// No loop started: a read would come only after the loop's timer.
+	if c.readCount() != 0 || c.subscribed() != 0 {
+		t.Fatalf("a loop started with cluster mode off or no release client: reads %d, subscriptions %d", c.readCount(), c.subscribed())
 	}
 
 	svc.AttachCluster(c)
@@ -341,6 +357,20 @@ func TestStartRestoreHoldRelease(t *testing.T) {
 	waitRelease(t, func() bool {
 		h, _, _ := st.RestoreHoldFor(context.Background(), "sb-same")
 		return h.State == store.RestoreHoldReleased
+	})
+	// An overflow may have hidden a reset, so it starts a pass too: a
+	// second reset holds the row again under C, and only that pass ends it.
+	genC := strings.Repeat("c", 32)
+	if _, err := st.ConfirmCellGenerationReset(context.Background(), genC, "none", time.Now(), store.CellGenerationReset{Hold: true}); err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	c.gen = genC
+	c.mu.Unlock()
+	c.events <- cluster.CellGenerationEvent{ID: genC, Overflow: true}
+	waitRelease(t, func() bool {
+		h, _, _ := st.RestoreHoldFor(context.Background(), "sb-same")
+		return h.State == store.RestoreHoldReleased && h.GenerationTo == genC
 	})
 	// A reset event starts a pass; with nothing pending it reads nothing.
 	c.events <- cluster.CellGenerationEvent{ID: genB, Reset: true}
