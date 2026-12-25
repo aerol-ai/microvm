@@ -51,11 +51,8 @@ type ApprovalRotation struct {
 func (g *Signer) ApprovalKey() (id uint32, generation uint64, err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if !g.signingLocked() {
-		return 0, 0, ErrNotSigning
-	}
 	k, ok := g.loaded.State.CurrentApproval()
-	if !ok {
+	if !ok || !g.signingLocked() {
 		return 0, 0, ErrNotSigning
 	}
 	return k.ID, g.loaded.State.Generation, nil
