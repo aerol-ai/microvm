@@ -190,6 +190,8 @@ func (e *JoinRefusal) FixFor(role string) string {
 		return "too many join calls from this address: wait a minute and try again"
 	case "no_ca_signer", "not_leader":
 		return "the server can't sign right now (no CA key, or no leader): try another join URL, or run `sandboxd adopt` on the servers"
+	case "generation_pending":
+		return "a restored server is writing the cluster's new generation id: join again in a minute (if it lasts, see setup/runbooks/cell-generation.md)"
 	case "cluster_version":
 		return "a server still runs an older build: finish upgrading every server first"
 	}

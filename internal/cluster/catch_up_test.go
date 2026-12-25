@@ -260,10 +260,12 @@ func TestRequestReadIndexStatuses(t *testing.T) {
 		status  int
 		body    string
 		want    uint64
+		pending bool
 		wantErr error
 		errText string
 	}{
 		{name: "ok", status: http.StatusOK, body: `{"read_index":42}`, want: 42},
+		{name: "leader holds a marker", status: http.StatusOK, body: `{"read_index":43,"cell_generation_pending":true}`, want: 43, pending: true},
 		{name: "leader predates the endpoint", status: http.StatusNotFound, body: "404 page not found", wantErr: errReadIndexUnsupported},
 		{name: "leader cannot answer yet", status: http.StatusServiceUnavailable, body: "not leader", errText: "status 503"},
 		{name: "garbage body", status: http.StatusOK, body: "<html>", errText: "decode read index"},
@@ -283,8 +285,8 @@ func TestRequestReadIndexStatuses(t *testing.T) {
 					t.Fatalf("err = %v, want it to mention %q", err, tc.errText)
 				}
 			default:
-				if err != nil || got != tc.want {
-					t.Fatalf("got %d, %v; want %d", got, err, tc.want)
+				if err != nil || got.ReadIndex != tc.want || got.CellGenerationPending != tc.pending {
+					t.Fatalf("got %+v, %v; want %d pending %v", got, err, tc.want, tc.pending)
 				}
 			}
 		})
@@ -322,19 +324,135 @@ func TestFetchLeaderReadIndexOverInternalListener(t *testing.T) {
 		t.Fatalf("no internal client: err = %v, want ErrPeerInternalURLRequired", err)
 	}
 	c.setInternalClient(saved)
-	idx, err := c.fetchLeaderReadIndex(ctx)
+	ans, err := c.fetchLeaderReadIndex(ctx)
 	if err != nil {
 		t.Fatalf("fetchLeaderReadIndex: %v", err)
 	}
-	if p, ok := c.PlacementOf("sb-over-mtls"); !ok || idx < p.Version {
-		t.Fatalf("read index %d does not cover the committed placement (version %d, found %v)", idx, p.Version, ok)
+	if ans.CellGenerationPending {
+		t.Fatal("a leader with no marker flagged one")
+	}
+	if p, ok := c.PlacementOf("sb-over-mtls"); !ok || ans.ReadIndex < p.Version {
+		t.Fatalf("read index %d does not cover the committed placement (version %d, found %v)", ans.ReadIndex, p.Version, ok)
+	}
+}
+
+// A non-voter server does not latch caught up while the voter it reads the
+// index from holds a marker. onlyVoterIs counts only voters, so recovery to
+// one voter puts the marker on that voter alone. A non-voter that restarts
+// and latches on the put-back copy would serve nodes that history under
+// rule 3 before the recovery id exists.
+func TestNonVoterWaitsForTheLeadersMarker(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft/memberlist sockets")
+	}
+	leader, cleanupLeader := newTestClusterWithCfg(t, "ldr-nv-marker", true, nil, maxAutoVoters(1))
+	defer cleanupLeader()
+	waitForLeader(t, leader, 10*time.Second)
+	waitCellGeneration(t, leader, 10*time.Second)
+
+	follower, cleanupFollower := newTestCluster(t, "fol-nv-marker", false, []string{leader.gossip.ml.LocalNode().Address()})
+	defer cleanupFollower()
+	waitForServerSuffrage(t, leader, follower.nodeID, raft.Nonvoter, 20*time.Second)
+	waitPlacementCaughtUp(t, follower, 20*time.Second)
+
+	// The loop has named the cell, so it leaves a marker set here alone.
+	leader.cellGen.marker.Store(&cellGenerationMarker{Nonce: genID('n'), CutIndex: 1, Reason: CellGenerationRecoverQuorum})
+	// The non-voter restarts: its catch-up runs again.
+	follower.startCatchUpWatch()
+	until := time.Now().Add(2 * time.Second)
+	for time.Now().Before(until) {
+		if follower.PlacementViewCaughtUp() {
+			t.Fatal("the non-voter caught up on a history the leader has not named")
+		}
+		if _, _, ready := follower.CellGenerationServing(); ready {
+			t.Fatal("the non-voter serves nodes while the leader holds a marker")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// A fence still reads the index: a rollout that upgrades an older
+	// server, to open the gate and so clear the marker, does not wait on it.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := follower.readIndex(ctx); err != nil {
+		t.Fatalf("fence read index while the leader holds a marker: %v", err)
+	}
+
+	leader.cellGen.marker.Store(nil)
+	waitPlacementCaughtUp(t, follower, 10*time.Second)
+}
+
+// TestUpgradeFencePassesWhileAMarkerWaitsOnAClosedGate pins why the read
+// index flags a marker in a 200 and never answers 503 for it. A marker
+// waits while the gate is closed (an older server in the configuration),
+// and only that server's upgrade opens the gate. Its upgrade step checks
+// its fence first, and the fence reads the leader's index. With a 503 the
+// fence would fail, the server would never upgrade, and the marker would
+// never clear.
+func TestUpgradeFencePassesWhileAMarkerWaitsOnAClosedGate(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft/memberlist sockets")
+	}
+	leader, cleanupLeader := newTestClusterWithCfg(t, "ldr-fence-marker", true, nil, maxAutoVoters(1))
+	defer cleanupLeader()
+	waitForLeader(t, leader, 10*time.Second)
+	waitCellGeneration(t, leader, 10*time.Second)
+
+	follower, cleanupFollower := newTestCluster(t, "fol-fence-marker", false, []string{leader.gossip.ml.LocalNode().Address()})
+	defer cleanupFollower()
+	waitForServerSuffrage(t, leader, follower.nodeID, raft.Nonvoter, 20*time.Second)
+	waitPlacementCaughtUp(t, follower, 20*time.Second)
+
+	// The gate is closed: the cell's active version is below the one that
+	// applies the op, as while an older server is still in it.
+	active := leader.fsm.activeFVValue()
+	leader.fsm.activeFV.Store(int64(cellGenerationFSMOpsVersion - 1))
+	defer leader.fsm.activeFV.Store(int64(active))
+	if leader.cellGenerationReplicated() {
+		t.Fatal("the gate is open; the test proves nothing")
+	}
+	leader.cellGen.marker.Store(&cellGenerationMarker{Nonce: genID('g'), CutIndex: 1, Reason: CellGenerationRecoverQuorum})
+	defer leader.cellGen.marker.Store(nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	// A server's own upgrade step, a worker's fence served by a follower,
+	// and the leader's own fence all pass.
+	if _, err := follower.serverFence(ctx, "r-fence", follower.nodeID); err != nil {
+		t.Fatalf("follower fence while a marker waits on a closed gate: %v", err)
+	}
+	if _, err := follower.UpgradeFenceFor(ctx, "r-fence", "worker-1"); err != nil {
+		t.Fatalf("worker fence served by the follower: %v", err)
+	}
+	if _, err := leader.serverFence(ctx, "r-fence", leader.nodeID); err != nil {
+		t.Fatalf("leader fence: %v", err)
+	}
+	// And the flag still holds a server catching up.
+	follower.startCatchUpWatch()
+	until := time.Now().Add(time.Second)
+	for time.Now().Before(until) {
+		if follower.PlacementViewCaughtUp() {
+			t.Fatal("the follower caught up while the leader holds a marker")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func waitPlacementCaughtUp(t *testing.T, c *Cluster, max time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(max)
+	for !c.PlacementViewCaughtUp() {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s never caught up", c.nodeID)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
 func TestServeReadIndex(t *testing.T) {
+	var marked atomic.Bool
 	call := func(fn func(context.Context) (uint64, error)) *httptest.ResponseRecorder {
 		rr := httptest.NewRecorder()
-		serveReadIndex(rr, httptest.NewRequest(http.MethodGet, InternalReadIndexPath, nil), fn)
+		serveReadIndex(rr, httptest.NewRequest(http.MethodGet, InternalReadIndexPath, nil), fn, marked.Load)
 		return rr
 	}
 	if rr := call(nil); rr.Code != http.StatusServiceUnavailable {
@@ -348,6 +466,35 @@ func TestServeReadIndex(t *testing.T) {
 	var out ReadIndexResponse
 	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &out) != nil || out.ReadIndex != 9 {
 		t.Fatalf("leader: status %d body %q, want 200 read_index 9", rr.Code, rr.Body.String())
+	}
+	if out.CellGenerationPending || strings.Contains(rr.Body.String(), "cell_generation_pending") {
+		t.Fatalf("no marker: body %q carries the flag", rr.Body.String())
+	}
+
+	// A marker: still a 200 with the index (a fence needs only that), and
+	// the flag that keeps a catching-up server from latching.
+	marked.Store(true)
+	rr = call(func(context.Context) (uint64, error) { return 10, nil })
+	out = ReadIndexResponse{}
+	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &out) != nil || out.ReadIndex != 10 || !out.CellGenerationPending {
+		t.Fatalf("marker: status %d body %q, want 200 read_index 10 with the flag", rr.Code, rr.Body.String())
+	}
+
+	// The marker is read before the index: one that clears while the
+	// barrier runs still flags this answer (its index may predate the op).
+	marked.Store(true)
+	rr = call(func(context.Context) (uint64, error) { marked.Store(false); return 11, nil })
+	out = ReadIndexResponse{}
+	if json.Unmarshal(rr.Body.Bytes(), &out) != nil || !out.CellGenerationPending {
+		t.Fatalf("marker cleared during the barrier: body %q, want the flag", rr.Body.String())
+	}
+
+	// No pending func (a server built by hand) never flags.
+	rr = httptest.NewRecorder()
+	serveReadIndex(rr, httptest.NewRequest(http.MethodGet, InternalReadIndexPath, nil), func(context.Context) (uint64, error) { return 12, nil }, nil)
+	out = ReadIndexResponse{}
+	if json.Unmarshal(rr.Body.Bytes(), &out) != nil || out.CellGenerationPending {
+		t.Fatalf("no pending func: body %q", rr.Body.String())
 	}
 }
 

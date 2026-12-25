@@ -245,7 +245,10 @@ var tables = map[Listener]map[string]Row{
 var internalRows = map[string]Row{
 	"POST /internal/apply":     peer, // a Raft apply a node forwards to the leader
 	"GET /internal/read-index": peer, // a restarted follower asks the leader
-	"POST /internal/capacity":  peer, // a node behind the link pushes its capacity to the cell
+	// a node asks the leader whether to adopt the cell's generation id or
+	// reset its copy; no data, only the verdict
+	"GET /internal/cell-generation": peer,
+	"POST /internal/capacity":       peer, // a node behind the link pushes its capacity to the cell
 	"/": {
 		Callers: Peer | Orchestrator,
 		Why:     "hands every other call to the API handler, where the call's own API row decides",
