@@ -434,6 +434,13 @@ func (c *Cluster) evictOwnerPlacements(ctx context.Context, nodeID string) (reas
 		if !placementWantsFailoverRecreate(p) {
 			continue
 		}
+		// A row from before the restore stays on its owner, dead or not:
+		// the cell cannot prove the sandbox was not deleted or moved after
+		// the backup (restored_frozen.go). opOrphanOwner below keeps it too.
+		if frozen, reason := c.restoredFrozenRow(p); frozen {
+			c.skipFrozen("failover", p, reason)
+			continue
+		}
 		if refusal := hostOnlyRefusal(p); refusal != nil {
 			// Not rebuilt elsewhere (rebuild_refusal.go): orphaned below
 			// like a sandbox without the recreate policy, so its own node
@@ -475,6 +482,12 @@ func (c *Cluster) evictOwnerPlacements(ctx context.Context, nodeID string) (reas
 					"sandbox_id", id, "dead_node", nodeID, "err", err)
 				continue
 			}
+			if errors.Is(err, ErrRestoredRowFrozen) {
+				// A restore landed between the read and the write: the
+				// row stays, as the check above would have left it.
+				c.skipFrozen("failover", p, frozenReasonOwnerGone)
+				continue
+			}
 			c.logger.Warn("cluster: reassign placement failed; will retry next tick",
 				"sandbox_id", id, "dead_node", nodeID, "new_owner", target.NodeID, "err", err)
 			return reassigned, 0, err
@@ -487,7 +500,7 @@ func (c *Cluster) evictOwnerPlacements(ctx context.Context, nodeID string) (reas
 	if c.deadOwnerRejoined(nodeID, reassigned) {
 		return reassigned, 0, errOwnerRejoined
 	}
-	orphaned = c.fsm.orphanableCount(nodeID)
+	orphaned = c.fsm.orphanableCount(nodeID, c.orphanKeepsFrozen())
 	c.runEvictDeadOwnerStepHook(evictStepOrphan, "")
 	if err := c.orphanOwner(ctx, nodeID); err != nil {
 		c.logger.Warn("cluster: orphan dead-owner placements failed; will retry next tick",

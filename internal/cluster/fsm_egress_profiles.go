@@ -124,10 +124,12 @@ const (
 // (Replaces, subCARenewalReplaceFSMOpsVersion in fsm_subca_renewal.go);
 // 44 is the owner's confirm of its restored rows,
 // opConfirmRestoredPlacements (restoreHoldFSMOpsVersion in
-// restore_holds.go; a placeholder until it lands); 45 is the cut-off
-// register op, opRegisterCutoff, and its stored outcomes
-// (cutoffRegisterFSMOpsVersion in fsm_cutoff_register.go; a placeholder
-// that moves to the next free version when it merges).
+// restore_holds.go); 45 is the cut-off register op, opRegisterCutoff,
+// and its stored outcomes (cutoffRegisterFSMOpsVersion in
+// fsm_cutoff_register.go); 46 is the restored-row freeze, the
+// CheckRestoredFrozen check on opReassign and opOrphanOwner, no new op
+// (restoredFrozenFSMOpsVersion in restored_frozen.go; a placeholder that
+// moves to the next free version when it merges).
 // Versions
 // 6 to 8 are the gates in the block above.
 

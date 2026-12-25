@@ -619,10 +619,11 @@ func (c *Cluster) moveSnapshotOne(ctx context.Context, pk movePick, source Membe
 		ReassignCause:          reassignCauseFailover,
 	}); err != nil {
 		err = drop(err)
-		if errors.Is(err, ErrMoveHandoffAborted) {
-			// The FSM refused the swap: its token is gone, so it can never
-			// land. Any other error may still commit (a lost leadership):
-			// then the source waits out its fence, as before.
+		if errors.Is(err, ErrMoveHandoffAborted) || errors.Is(err, ErrRestoredRowFrozen) {
+			// The FSM refused the swap: its token is gone, or a restore
+			// froze the row since the pass read it (restored_frozen.go), so
+			// it can never land. Any other error may still commit (a lost
+			// leadership): then the source waits out its fence, as before.
 			return failed(err)
 		}
 		return err

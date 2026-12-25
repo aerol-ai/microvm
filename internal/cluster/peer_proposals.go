@@ -196,10 +196,12 @@ func (c *Cluster) checkPeerProposal(ctx context.Context, cmd command) (sender, r
 // reassign or reserve gets the named owner's API URL and data-plane host
 // from that node's member record, which is where every other node then
 // sends that sandbox's calls and traffic. A server's proposal keeps its
-// addresses: servers are trusted with every op. The payload is re-encoded
-// only when something changed.
+// addresses: servers are trusted with every op. Every reassign and orphan
+// gets the restored-row freeze check once every server applies it
+// (markRestoredFrozenCheck). The payload is re-encoded only when something
+// changed.
 func (c *Cluster) stampProposal(payload []byte, cmd command, sender string, server bool) ([]byte, command, error) {
-	changed := false
+	cmd, changed := c.markRestoredFrozenCheck(cmd)
 	if cmd.Op == opReserve || cmd.Op == opReserveBatch {
 		if cmd.ReservedBy != sender {
 			cmd.ReservedBy, changed = sender, true

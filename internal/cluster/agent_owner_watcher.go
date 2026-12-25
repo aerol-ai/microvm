@@ -15,6 +15,11 @@ import (
 type OwnedRecoveryRequest struct {
 	Limit     int    `json:"limit,omitempty"`
 	PageToken string `json:"page_token,omitempty"`
+	// Generation is the cell id the worker confirmed. A server whose FSM
+	// is on another id answers not authoritative, so a server still behind
+	// a restore never hands out a row the restore froze
+	// (restored_frozen.go). Empty: no check, as from an older worker.
+	Generation string `json:"generation,omitempty"`
 }
 
 // OwnedRecoveryResponse carries full placements — spec and secret handle
@@ -180,7 +185,7 @@ func (a *Agent) fetchOwnedRecoveryPage(ctx context.Context, pageToken string) (O
 	reqCtx, cancel := context.WithTimeout(ctx, controlPlanePlacementRequestTimeout)
 	defer cancel()
 	var resp OwnedRecoveryResponse
-	body := OwnedRecoveryRequest{Limit: ownedRecoveryPageLimit, PageToken: pageToken}
+	body := OwnedRecoveryRequest{Limit: ownedRecoveryPageLimit, PageToken: pageToken, Generation: a.CellGeneration()}
 	if err := a.doControlPlaneJSON(reqCtx, http.MethodPost, PublicInternalOwnedRecoveryPath, PublicInternalOwnedRecoveryPath, body, &resp); err != nil {
 		a.logger.Warn("cluster agent: owned recovery poll failed; retrying next tick", "err", err)
 		return OwnedRecoveryResponse{}, false
@@ -215,9 +220,21 @@ func (a *Agent) requestReassignStuckPlacement(ctx context.Context, id string, p 
 // Callers must pass the mTLS-authenticated peer identity as ownerID; nothing
 // here derives the owner from a request body.
 func (c *Cluster) OwnedRecoveryPlacements(ownerID string, limit int, pageToken string) OwnedRecoveryResponse {
+	return c.OwnedRecoveryPlacementsAt(ownerID, "", limit, pageToken)
+}
+
+// OwnedRecoveryPlacementsAt is OwnedRecoveryPlacements for a worker on the
+// cell id generation: the answer is not authoritative while this server's
+// FSM is on another id (OwnedRecoveryRequest.Generation).
+func (c *Cluster) OwnedRecoveryPlacementsAt(ownerID, generation string, limit int, pageToken string) OwnedRecoveryResponse {
 	ownerID = strings.TrimSpace(ownerID)
 	if c == nil || c.fsm == nil || ownerID == "" {
 		return OwnedRecoveryResponse{}
+	}
+	if generation = strings.TrimSpace(generation); generation != "" {
+		if cur, ok := c.fsm.cellGenerationCurrent(); !ok || cur.ID != generation {
+			return OwnedRecoveryResponse{}
+		}
 	}
 	if limit <= 0 || limit > ownedRecoveryPageLimit {
 		limit = ownedRecoveryPageLimit
@@ -254,6 +271,13 @@ func (c *Cluster) OwnedRecoveryPlacements(ownerID string, limit int, pageToken s
 				continue
 			}
 			if !placementWantsFailoverRecreate(full) || full.Spec == nil {
+				continue
+			}
+			// Left out, so the worker never starts it, whatever its
+			// build: a row from before the restore waits for the worker's
+			// confirm or the admin (restored_frozen.go).
+			if frozen, reason := c.restoredFrozenRow(full); frozen {
+				c.skipFrozen("owned_recovery", full, reason)
 				continue
 			}
 			out.Placements = append(out.Placements, full)

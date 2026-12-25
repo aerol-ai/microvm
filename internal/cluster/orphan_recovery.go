@@ -179,6 +179,13 @@ func (c *Cluster) retryOrphan(ctx context.Context, id string, now time.Time) (mo
 	if !ok || !p.IsOrphaned() || !placementRebuildsElsewhere(p) {
 		return false, false
 	}
+	// An orphan the backup already had is frozen like any restored row:
+	// it may have been deleted or recovered after the backup
+	// (restored_frozen.go).
+	if frozen, reason := c.restoredFrozenRow(p); frozen {
+		c.skipFrozen("orphan_recovery", p, reason)
+		return false, false
+	}
 	prev := strings.TrimSpace(p.OrphanedOwnerNodeID)
 	var exclude []string
 	if prev != "" && !c.fsm.isNodeDenied(prev) {
@@ -215,9 +222,10 @@ func (c *Cluster) retryOrphan(ctx context.Context, id string, now time.Time) (mo
 		c.logger.Info("cluster: an orphaned failover sandbox found a node with room",
 			"sandbox_id", id, "orphaned_from", prev, "new_owner", target.NodeID)
 		return true, false
-	case errors.Is(err, ErrStuckReassignNotOwner), errors.Is(err, ErrIncarnationConflict), errors.Is(err, ErrReservationConflict):
-		// Reclaimed, replaced by a new lifetime, or being deleted since
-		// the read: nothing to recover.
+	case errors.Is(err, ErrStuckReassignNotOwner), errors.Is(err, ErrIncarnationConflict), errors.Is(err, ErrReservationConflict),
+		errors.Is(err, ErrRestoredRowFrozen):
+		// Reclaimed, replaced by a new lifetime, being deleted, or frozen
+		// by a restore since the read: nothing to recover now.
 		return false, false
 	case ctx.Err() != nil && errors.Is(err, ctx.Err()):
 		// The loop is stopping (Close) and stopped waiting for raft, which
