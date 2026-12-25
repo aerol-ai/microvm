@@ -657,13 +657,18 @@ func (s *Service) floorContent(ctx context.Context, a *approvedIdentity, fl gate
 // signs over the older floor (the base rule): a key the Secret holds
 // signed the version, so the floor is raised to it as it is; otherwise
 // the version is approved again under the current key (rekey after wipe).
-// Either way the Helm file of now counts as signed, so the Helm file of
-// the backup is not signed over the version in force.
+// Either way the Helm file of now counts as signed (or, while it cannot be
+// read, the first one read later), so the Helm file of the backup is not
+// signed over the version in force.
 func (s *Service) catchUpFloor(ctx context.Context, a *approvedIdentity, g *gatewaysigner.Signer, cl signInApprovalCluster, held identity.ApprovedFile, fl gatewaysigner.IdentityFloor, cell string) {
+	// What the floor takes is the checked version's own file, so the Helm
+	// file is not needed for it: only for the Helm hash the floor counts
+	// as signed. When it cannot be read the floor takes HelmUnread, and
+	// the next pass that reads it counts it as signed (helmPass).
 	helm, err := s.helmSum(ctx)
 	if err != nil {
-		s.logApproval("helm", "identity: the Helm identity file could not be read, so the gateways' floor waits for it", "error", err)
-		return
+		s.logApproval("helm", "identity: the Helm identity file could not be read; the gateways' floor catches up anyway, and the Helm file read next counts as signed", "error", err)
+		helm = gatewaysigner.HelmUnread()
 	}
 	sum := sha256.Sum256(held.Content)
 	keyID := a.files.HeldKeyID()
@@ -677,7 +682,8 @@ func (s *Service) catchUpFloor(ctx context.Context, a *approvedIdentity, g *gate
 			// and signing it could undo a console change. The customer
 			// edits the ConfigMap again to sign it.
 			s.logger.Warn("identity: the signer Secret's approved floor was below the version in force (a Secret put back from a backup?); raised it",
-				"floor_was", fl.Version, "version", held.Version, "helm_file_counted_signed", !bytes.Equal(helm, fl.HelmSHA256))
+				"floor_was", fl.Version, "version", held.Version, "helm_file_counted_signed", !bytes.Equal(helm, fl.HelmSHA256),
+				"helm_unread", gatewaysigner.IsHelmUnread(helm))
 		}
 		return
 	}
@@ -736,6 +742,20 @@ func (s *Service) helmPass(ctx context.Context, a *approvedIdentity, g *gateways
 	}
 	sum := sha256.Sum256(raw)
 	if bytes.Equal(sum[:], fl.HelmSHA256) {
+		return
+	}
+	if gatewaysigner.IsHelmUnread(fl.HelmSHA256) {
+		// The floor was caught up or rekeyed while the Helm file could not
+		// be read: this file counts as signed, as a catch-up that reads it
+		// counts it. Signing it could undo a console change.
+		adopted, err := g.AdoptHelmFile(ctx, fl, sum[:])
+		switch {
+		case err != nil:
+			s.logApproval("helm-adopt", "identity: the Helm identity file read after a catch-up could not be recorded as signed", "error", err)
+		case adopted && s.logger != nil:
+			s.logger.Warn("identity: the Helm identity file was read for the first time since the floor was caught up or rekeyed without it; it counts as signed and was not signed over the version in force: edit the ConfigMap again to sign a change made meanwhile",
+				"version", fl.Version, "sha256", shortHex(sum[:]))
+		}
 		return
 	}
 	b := signInBase{cfg: a.sink.LastGood()}

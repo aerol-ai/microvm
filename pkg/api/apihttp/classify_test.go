@@ -231,6 +231,7 @@ func TestClassify(t *testing.T) {
 		{"an approval key call by a non-operator", service.ErrApprovalKeyOperatorOnly, http.StatusForbidden, 0, "", ErrKindOther},
 		{"an approval key call off a signer gateway", service.ErrApprovalKeyAtGateway, http.StatusConflict, 0, "", ErrKindOther},
 		{"an approval key rotate over an approved file", service.ErrApprovalKeyIdentityApproved, http.StatusConflict, 0, "", ErrKindOther},
+		{"an approval key rotate on a gateway that has not checked the file", fmt.Errorf("%w (it uses version 1, and the Secret holds version 2)", service.ErrApprovalKeyIdentityUnchecked), http.StatusConflict, 0, "", ErrKindOther},
 		{"an approval key rotate naming no key", service.ErrApprovalKeyInvalid, http.StatusBadRequest, 0, "", ErrKindOther},
 		{"an approval key call with the Secret down", fmt.Errorf("%w: Secret down", service.ErrApprovalKeyUnavailable), http.StatusServiceUnavailable, 5, "", ErrKindOther},
 		{"a sign-in approval off a signer gateway", service.ErrSignInApprovalsOff, http.StatusNotFound, 0, "", ErrKindOther},

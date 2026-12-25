@@ -118,6 +118,10 @@ var _ gatewayKeysCluster = (*cluster.Agent)(nil)
 
 // gatewaySigningState is a remote data node's side of it.
 type gatewaySigningState struct {
+	// passMu runs one signing pass at a time, the keys and then the
+	// identity file under one hold, and keeps an approval-key rotation
+	// out of a pass (RotateGatewayApprovalKey).
+	passMu sync.Mutex
 	mu     sync.Mutex
 	signer *gatewaysigner.Signer
 	mirror *gatewayKeyMirror
@@ -390,6 +394,11 @@ func (s *Service) startGatewaySigning(ctx context.Context) {
 // gatewaySigningPass is one pass: the keys, then the approved identity
 // file, which reads the keys and the floor this pass brought.
 func (s *Service) gatewaySigningPass(ctx context.Context) {
+	// One hold for both parts: the identity part lifts a floor the keys
+	// part read (a Secret put back from a backup), and a rotation in
+	// between would approve that floor's older file again.
+	s.gatewaySigning.passMu.Lock()
+	defer s.gatewaySigning.passMu.Unlock()
 	s.gatewayKeysPass(ctx)
 	s.passApprovedIdentity(ctx)
 }

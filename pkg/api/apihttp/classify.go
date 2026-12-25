@@ -499,6 +499,9 @@ func Classify(err error) Classification {
 		return Classification{Status: http.StatusConflict, Message: service.ErrApprovalKeyAtGateway.Error()}
 	case errors.Is(err, service.ErrApprovalKeyIdentityApproved):
 		return Classification{Status: http.StatusConflict, Message: service.ErrApprovalKeyIdentityApproved.Error()}
+	case errors.Is(err, service.ErrApprovalKeyIdentityUnchecked):
+		// The text names the version the gateway uses and the Secret's.
+		return Classification{Status: http.StatusConflict, Message: err.Error()}
 	case errors.Is(err, service.ErrApprovalKeyInvalid):
 		return Classification{Status: http.StatusBadRequest, Message: service.ErrApprovalKeyInvalid.Error()}
 	case errors.Is(err, service.ErrApprovalKeyUnavailable):

@@ -1382,6 +1382,21 @@ with `source` (what it asks) and `last_error` (why the last ask failed).
 No restart is needed: the node asks every 5 s and stops waiting on the
 first answer.
 
+### Identity file after a Secret restore
+
+A signer Secret put back from a backup can hold an older approved
+version than the one the gateways use. On its next pass, a gateway that
+uses the newer version lifts the Secret to that version. It signs
+nothing new, and it logs "raised it". The Helm file of now counts as
+signed. So the backup's older Helm file is never signed over a later
+console change.
+
+If the gateway cannot read the Helm ConfigMap at that time, it still
+lifts the Secret. The first Helm file it reads later counts as signed,
+and the gateway logs "it counts as signed and was not signed". If the
+customer changed the ConfigMap in that time, they edit it again to sign
+the change.
+
 ### Identity file after a wiped Secret
 
 The gateways' signer Secret was wiped, and every gateway restarted after
@@ -1586,11 +1601,24 @@ ends every API token the gateways made. Rotate it:
    clients still send them: that is the rotation, not a new incident.
 
 The old key also approved the cell's identity file. The rotation
-approves that same file again under the new key, as the next version, in
-the same write, and sends it to the cell: the rotate prints `approved
-again under the new key as version <N>`. Sign-in keeps working. The
-gateway's audit chain gets an `identity_approval` record with the reason
-`approved:rekey`.
+approves the file this gateway uses again under the new key, as the next
+version, in the same write, and sends it to the cell: the rotate prints
+`approved again under the new key as version <N>`. Sign-in keeps working.
+The gateway's audit chain gets an `identity_approval` record with the
+reason `approved:rekey`. After a Secret restore, the Secret can hold an
+older version than the gateways use. The rotation still approves the
+version the gateway uses, never the Secret's older one, and the record
+adds `floor_was=v<M>`.
+
+A gateway that has not checked the Secret's version refuses the rotation
+with a 409, and nothing is rotated. This is a gateway that still waits
+for its first answer, or one that uses an older version than the
+Secret's. The message names both versions. The gateway's audit chain
+gets an `identity_approval` record with the result `failure` and the
+reason `refused:rotation not checked`. Run the rotate again after 30
+seconds (one pass), or in another gateway's pod. If every gateway still
+waits, fix the wait first
+([Identity waiting](#identity-waiting)).
 
 The rotation empties the made list. The revoked list keeps the old key's
 tokens for 10 minutes after the rotation: a node that still holds the old

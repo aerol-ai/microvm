@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"time"
@@ -286,32 +287,135 @@ func cloneFloor(f IdentityFloor) IdentityFloor {
 }
 
 // IdentityRekey names who rekeys the approved identity file when the
-// approval key rotates: the cell it is approved for, and the approver the
-// rekey names (the gateway that rotated). A zero value rekeys nothing, so
-// a rotation over an approved file is refused (ErrIdentityApproved).
+// approval key rotates: the cell it is approved for, the approver the
+// rekey names (the gateway that rotated), and the version it approves
+// again. A zero value rekeys nothing, so a rotation over an approved file
+// is refused (ErrIdentityApproved).
 type IdentityRekey struct {
 	Cell     string
 	Approver string
+	// Checked is the approved identity-file version this gateway checked
+	// and uses (identity.ApprovedFiles); nil while it uses none: it
+	// waits, or uses the installed file because the cell holds none.
+	Checked *CheckedIdentity
+	// Helm is the floor's HelmSHA256 after a rekey whose base is not the
+	// Secret's floor (a Secret put back from a backup, or wiped): the
+	// Helm file read now, or HelmUnread when it could not be read. nil
+	// keeps the floor's: this gateway reads no Helm file.
+	Helm []byte
 }
 
-// rekeyed is st's floor approved again under key, as the version after it
-// (identity.SignInFromRekey), at now. st must hold a floor.
-func rekeyed(st State, key ApprovalKey, now time.Time, r IdentityRekey) (*IdentityFloor, error) {
-	cur := st.Identity
+// CheckedIdentity is an identity-file version a gateway checked: its
+// number and the SHA-256 of its file.
+type CheckedIdentity struct {
+	Version       uint64
+	ContentSHA256 []byte
+}
+
+// rekeyBase is the floor a rotation approves again under the new key: the
+// version this gateway checked and uses (r.Checked), never a floor below
+// it (#2168 decision 1). A Secret put back from a backup holds an older
+// floor M while the gateways use N; approving M's file again as M+1 would
+// give M+1 two files, the cell's and this one, and leave every restarted
+// node waiting. The checked version is lifted to and approved again as
+// N+1, so the content is always the checked file. The Secret's floor
+// gives only its HelmSHA256, when it is that same file.
+//
+// nil approves nothing again: no version checked and no floor, or a floor
+// whose approval does not check under the key going out. That one is
+// dropped (the new key never signs what no key approved, and a junk floor
+// never blocks a rotation). ErrIdentityUnchecked: the Secret's floor
+// checks and this gateway has not checked it, because it checked nothing
+// or an older version.
+func rekeyBase(s State, r IdentityRekey) (*IdentityFloor, error) {
+	if r.Cell == "" {
+		return nil, nil
+	}
+	cur := s.Identity
+	var checked *CheckedIdentity
+	if c := r.Checked; c != nil && c.Version > 0 && len(c.ContentSHA256) == sha256.Size {
+		checked = c
+	}
+	curChecks := false
+	if cur != nil {
+		a, ok := floorApproval(s, *cur, r.Cell)
+		curChecks = ok && a.Version == cur.Version && bytes.Equal(a.ContentSHA256[:], cur.ContentSHA256)
+	}
+	switch {
+	case checked == nil && !curChecks:
+		return nil, nil
+	case checked == nil:
+		return nil, fmt.Errorf("%w: it uses no approved version yet, and the Secret holds version %d", ErrIdentityUnchecked, cur.Version)
+	case curChecks && cur.Version > checked.Version:
+		return nil, fmt.Errorf("%w: it uses version %d, and the Secret holds version %d", ErrIdentityUnchecked, checked.Version, cur.Version)
+	}
+	f := &IdentityFloor{Version: checked.Version, ContentSHA256: bytes.Clone(checked.ContentSHA256)}
+	switch {
+	case cur != nil && cur.Version == f.Version && bytes.Equal(cur.ContentSHA256, f.ContentSHA256):
+		f.HelmSHA256 = bytes.Clone(cur.HelmSHA256)
+	case r.Helm != nil:
+		f.HelmSHA256 = bytes.Clone(r.Helm)
+	case cur != nil:
+		f.HelmSHA256 = bytes.Clone(cur.HelmSHA256)
+	}
+	return f, nil
+}
+
+// rekeyed is base approved again under key, as the version after it
+// (identity.SignInFromRekey), at now.
+func rekeyed(base IdentityFloor, key ApprovalKey, now time.Time, r IdentityRekey) (*IdentityFloor, error) {
 	var sum [32]byte
-	copy(sum[:], cur.ContentSHA256)
+	copy(sum[:], base.ContentSHA256)
 	a := identity.SignInApproval{
 		Source: identity.SignInFromRekey, Cell: r.Cell,
-		BaseVersion: cur.Version, BaseSHA256: sum,
-		Version: cur.Version + 1, ContentSHA256: sum,
+		BaseVersion: base.Version, BaseSHA256: sum,
+		Version: base.Version + 1, ContentSHA256: sum,
 		Approver: r.Approver, ApprovedAt: now,
 	}
 	signed, err := identity.SignSignInApproval(ed25519.NewKeyFromSeed(key.Seed), a)
 	if err != nil {
-		return nil, fmt.Errorf("%w: rekey of identity file version %d: %v", ErrInvalid, cur.Version, err)
+		return nil, fmt.Errorf("%w: rekey of identity file version %d: %v", ErrInvalid, base.Version, err)
 	}
 	return &IdentityFloor{
-		Version: a.Version, ContentSHA256: bytes.Clone(cur.ContentSHA256),
-		Approval: signed, HelmSHA256: bytes.Clone(cur.HelmSHA256),
+		Version: a.Version, ContentSHA256: bytes.Clone(base.ContentSHA256),
+		Approval: signed, HelmSHA256: bytes.Clone(base.HelmSHA256),
 	}, nil
+}
+
+// HelmUnread is the HelmSHA256 of a floor written while this gateway could
+// not read the Helm file: a floor caught up, or rekeyed by a rotation,
+// over a Secret put back from a backup or wiped. The next pass that reads
+// the Helm file counts that file as signed without signing it
+// (AdoptHelmFile), as a catch-up that reads it does: the lost floor's
+// Helm hash is unknown, and signing the Helm file over the version in
+// force could undo a console change. It is 32 zero bytes, which no file
+// hashes to, so the stored state keeps its shape and version: Open
+// refuses a field it does not know, so a new field would stop an older
+// gateway reading the Secret during an upgrade.
+func HelmUnread() []byte { return make([]byte, sha256.Size) }
+
+// IsHelmUnread reports whether helm is HelmUnread.
+func IsHelmUnread(helm []byte) bool {
+	return len(helm) == sha256.Size && bytes.Equal(helm, HelmUnread())
+}
+
+// AdoptHelmFile writes helm as the floor's HelmSHA256 while the Secret's
+// floor is still f and still HelmUnread: the Helm file read now counts as
+// signed, and nothing new is signed. adopted reports a write.
+func (g *Signer) AdoptHelmFile(ctx context.Context, f IdentityFloor, helm []byte) (adopted bool, err error) {
+	if len(helm) != sha256.Size || IsHelmUnread(helm) {
+		return false, fmt.Errorf("%w: a Helm file hash of %d bytes", ErrInvalid, len(helm))
+	}
+	return g.change(ctx, func(st State, _ time.Time) (State, bool, error) {
+		if !g.signingLocked() {
+			return st, false, fmt.Errorf("%w: no read of the signer Secret within %s; try again after the next pass", ErrNotSigning, FreshFor)
+		}
+		cur := st.Identity
+		if cur == nil || cur.Version != f.Version || !bytes.Equal(cur.Approval, f.Approval) || !IsHelmUnread(cur.HelmSHA256) {
+			return st, false, nil
+		}
+		next := st.clone()
+		next.Identity.HelmSHA256 = bytes.Clone(helm)
+		return next, true, nil
+	})
 }

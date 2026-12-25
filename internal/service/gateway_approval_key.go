@@ -1,13 +1,16 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 
 	"github.com/aerol-ai/microvm/internal/gatewaysigner"
+	"github.com/aerol-ai/microvm/internal/identity"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -43,6 +46,11 @@ var (
 	// holds an approved identity file, on a gateway with no cell id yet to
 	// approve it again for (409).
 	ErrApprovalKeyIdentityApproved = errors.New("the approval key signed the approved identity file, and this gateway has no cell id yet to approve it again under the new key: the approval key is not rotated; retry in a minute")
+	// ErrApprovalKeyIdentityUnchecked is a rotate on a gateway that has
+	// not checked the approved identity file the signer Secret holds: it
+	// waits for its first answer, or uses an older version. A rotation
+	// approves again only the version the gateway checked (409).
+	ErrApprovalKeyIdentityUnchecked = errors.New("this gateway has not checked the approved identity file the signer Secret holds, and a rotation approves again only the version the gateway checked: the approval key is not rotated; retry after the gateway's next pass (30 seconds), or on a gateway that uses the Secret's version")
 	// ErrGatewayResetInvalid is an acknowledgement that names no reset
 	// (400).
 	ErrGatewayResetInvalid = errors.New("generation must name the reset to acknowledge, as GET /v1/cluster/gateway-signer/approval-key gives it in reset_pending")
@@ -128,17 +136,27 @@ func (s *Service) RotateGatewayApprovalKey(ctx context.Context, ifCurrent string
 	if err != nil || want == 0 {
 		return models.GatewayApprovalKey{}, ErrApprovalKeyInvalid
 	}
-	// An approved identity file is approved again under the new key in the
-	// same write (rekey), for this node's cell: the old key goes at once,
-	// and an emergency rotation must never wait on the file.
+	// The rotation runs between two passes, never inside one: a pass reads
+	// the Secret (the keys) and then catches its identity floor up (the
+	// identity file), and a rotation between the two would see a floor
+	// the pass is about to lift.
+	s.gatewaySigning.passMu.Lock()
+	defer s.gatewaySigning.passMu.Unlock()
+	// The identity-file version this gateway checked is approved again
+	// under the new key in the same write (rekey), for this node's cell:
+	// the old key goes at once, and the rotation does not wait on the file.
 	var rekey gatewaysigner.IdentityRekey
 	if cells := s.ownCellIDs(); len(cells) > 0 {
 		rekey = gatewaysigner.IdentityRekey{Cell: cells[0], Approver: "node:" + s.auditActor()}
+		rekey.Checked, rekey.Helm = s.rotationRekeyBase(ctx, g)
 	}
 	out, err := g.RotateApprovalKey(ctx, uint32(want), rekey)
 	switch {
 	case errors.Is(err, gatewaysigner.ErrIdentityApproved):
 		return models.GatewayApprovalKey{}, ErrApprovalKeyIdentityApproved
+	case errors.Is(err, gatewaysigner.ErrIdentityUnchecked):
+		s.auditRotationRefused(ctx, g, rekey, err)
+		return models.GatewayApprovalKey{}, fmt.Errorf("%w (%s)", ErrApprovalKeyIdentityUnchecked, strings.TrimPrefix(err.Error(), gatewaysigner.ErrIdentityUnchecked.Error()+": "))
 	case err != nil:
 		return models.GatewayApprovalKey{}, fmt.Errorf("%w: %v", ErrApprovalKeyUnavailable, err)
 	}
@@ -164,6 +182,56 @@ func (s *Service) RotateGatewayApprovalKey(ctx context.Context, ifCurrent string
 	return view, nil
 }
 
+// rotationRekeyBase is what a rotation approves again: the identity-file
+// version this gateway checked and uses (nil while it waits or uses
+// none), and the Helm hash the new floor takes when the Secret's floor is
+// not that version (a Secret put back from a backup, or wiped). The Helm
+// file is read only then; when that read fails the floor takes
+// HelmUnread, and the next pass that reads it counts it as signed. A
+// rotation never waits on the Helm file.
+func (s *Service) rotationRekeyBase(ctx context.Context, g *gatewaysigner.Signer) (*gatewaysigner.CheckedIdentity, []byte) {
+	a := s.gatewaySigning.approved.Load()
+	if a == nil || a.sink.Waiting() {
+		return nil, nil
+	}
+	f, _, ok := a.files.Held()
+	if !ok || f.Version == 0 {
+		return nil, nil
+	}
+	sum := sha256.Sum256(f.Content)
+	checked := &gatewaysigner.CheckedIdentity{Version: f.Version, ContentSHA256: sum[:]}
+	if fl, read := g.IdentityFloor(); read && fl.Version == f.Version && bytes.Equal(fl.ContentSHA256, sum[:]) {
+		return checked, nil
+	}
+	helm, err := s.helmSum(ctx)
+	if err != nil {
+		s.logApproval("helm", "identity: the Helm identity file could not be read for the rotation's floor; the next read counts as signed", "error", err)
+		helm = gatewaysigner.HelmUnread()
+	}
+	return checked, helm
+}
+
+// auditRotationRefused writes the audit line of a rotation refused
+// because this gateway has not checked the Secret's approved identity
+// file (ErrIdentityUnchecked), and logs it.
+func (s *Service) auditRotationRefused(ctx context.Context, g *gatewaysigner.Signer, rekey gatewaysigner.IdentityRekey, err error) {
+	ap := identity.SignInApproval{Source: identity.SignInFromRekey, Cell: rekey.Cell, Approver: rekey.Approver}
+	if fl, read := g.IdentityFloor(); read {
+		ap.Version = fl.Version
+		copy(ap.ContentSHA256[:], fl.ContentSHA256)
+	}
+	if c := rekey.Checked; c != nil {
+		ap.BaseVersion = c.Version
+		copy(ap.BaseSHA256[:], c.ContentSHA256)
+	}
+	s.auditIdentityApproval(ctx, secretAuditResultFailure, "refused:rotation not checked", ap, nil, nil,
+		fmt.Sprintf("floor=v%d checked=v%d", ap.Version, ap.BaseVersion))
+	if s.logger != nil {
+		s.logger.Warn("gateway approval key not rotated: this gateway has not checked the approved identity file the signer Secret holds",
+			"floor", ap.Version, "checked", ap.BaseVersion, "error", err)
+	}
+}
+
 // rekeyedIdentity records the identity file a rotation approved again,
 // and sends it to the cell. A cell that does not answer gets it from the
 // next signing pass; nodes keep the version they use meanwhile.
@@ -174,11 +242,17 @@ func (s *Service) rekeyedIdentity(ctx context.Context, g *gatewaysigner.Signer, 
 		return
 	}
 	cctx := controlplane.ContextWithSystemCaller(ctx, auditSubsystemIdentityApproval)
-	s.auditIdentityApproval(cctx, secretAuditResultSuccess, "approved:rekey", ap, nil, nil,
-		fmt.Sprintf("rekeys=v%d old_key=%s new_key=%s", out.IdentityWas, keyIDText(out.Previous), keyIDText(out.KeyID)))
+	extra := fmt.Sprintf("rekeys=v%d old_key=%s new_key=%s", out.IdentityWas, keyIDText(out.Previous), keyIDText(out.KeyID))
+	if out.FloorWas != out.IdentityWas {
+		// A Secret put back from a backup (or wiped): the rotation lifted
+		// its floor to the version this gateway checked.
+		extra += fmt.Sprintf(" floor_was=v%d", out.FloorWas)
+	}
+	s.auditIdentityApproval(cctx, secretAuditResultSuccess, "approved:rekey", ap, nil, nil, extra)
 	if s.logger != nil {
 		s.logger.Warn("identity: the approved identity file was approved again under the new approval key",
-			"version", out.IdentityWas, "new_version", f.Version)
+			"version", out.IdentityWas, "new_version", f.Version, "floor_was", out.FloorWas,
+			"helm_unread", gatewaysigner.IsHelmUnread(f.HelmSHA256))
 	}
 	a := s.gatewaySigning.approved.Load()
 	cl, ok := s.Cluster().(signInApprovalCluster)

@@ -210,7 +210,9 @@ type IdentityFloor struct {
 	// HelmSHA256 is the SHA-256 of the last Helm ConfigMap file a gateway
 	// signed as a version. A gateway signs the ConfigMap again only when
 	// its hash differs from this, so a pod restart makes no new version.
-	// Empty until the first one.
+	// Empty until the first one. HelmUnread (32 zero bytes): written
+	// while the Helm file could not be read; the next read counts as
+	// signed (AdoptHelmFile).
 	HelmSHA256 []byte `json:"helm_sha256,omitempty"`
 }
 

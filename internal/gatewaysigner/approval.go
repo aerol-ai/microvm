@@ -37,6 +37,14 @@ import (
 // did not approve it again would stop every node taking the file.
 var ErrIdentityApproved = errors.New("gateway signer: the state holds an approved identity file the approval key signed, and the rotation names no cell to approve it again for, so it does not rotate the approval key")
 
+// ErrIdentityUnchecked: an approval-key rotation while the Secret holds an
+// approved identity file this gateway has not checked: it uses no approved
+// version yet (it waits), or an older one than the Secret's. A rotation
+// approves again only the version this gateway checked (#2168 decision 1),
+// so it does not rotate. The operator retries after the gateway's next
+// pass, or on a gateway that uses the Secret's version.
+var ErrIdentityUnchecked = errors.New("gateway signer: the signer Secret holds an approved identity file this gateway has not checked, so the rotation does not approve it again under the new key")
+
 // ApprovalRotation is a rotation's answer.
 type ApprovalRotation struct {
 	// KeyID is the current approval key after the call.
@@ -51,9 +59,14 @@ type ApprovalRotation struct {
 	// under the new key (identity.SignInFromRekey), in the same write;
 	// nil when the state held none or nothing rotated.
 	Identity *IdentityFloor
-	// IdentityWas is the version Identity approves again, or the version
-	// of the floor the rotation dropped.
+	// IdentityWas is the version Identity approves again (the version
+	// this gateway checked), or the version of the floor the rotation
+	// dropped.
 	IdentityWas uint64
+	// FloorWas is the Secret's floor before the rotation, 0 for none. It
+	// is below IdentityWas when the Secret was put back from a backup or
+	// wiped: the rotation lifted it to the checked version.
+	FloorWas uint64
 	// IdentityDropped: the floor's approval did not check under the key
 	// going out, so the rotation dropped it rather than sign it.
 	IdentityDropped bool
@@ -97,12 +110,17 @@ func (g *Signer) IdentityFloor() (f IdentityFloor, ok bool) {
 // another key current writes nothing and answers with that key. A Secret
 // the next pass must change first is refused as for a revoke (change).
 //
-// A state with an approved identity file gets it approved again under the
-// new key, as the version after it, in the same write (rekey names the
-// cell; #2168): the old key goes at once, and an emergency rotation must
-// never wait on the file. The gateway then sends the new version to the
-// cell. Nodes keep the version they use until they take it, so sign-in
-// does not stop; a node that restarts in between waits for it.
+// The identity-file version this gateway checked and uses gets approved
+// again under the new key, as the version after it, in the same write
+// (rekey names the cell and that version; #2168): the old key goes at
+// once, and the rotation does not wait on the file. Its base is the
+// checked version, never the Secret's floor: a floor put back from a
+// backup can be older, and approving its file again as the next version
+// would give one version number two files. The gateway then sends the new
+// version to the cell. Nodes keep the version they use until they take
+// it, so sign-in does not stop; a node that restarts in between waits for
+// it. A gateway that has not checked the Secret's version does not rotate
+// (ErrIdentityUnchecked).
 func (g *Signer) RotateApprovalKey(ctx context.Context, ifCurrent uint32, rekey IdentityRekey) (ApprovalRotation, error) {
 	if ifCurrent == 0 {
 		return ApprovalRotation{}, fmt.Errorf("%w: name the approval key to replace", ErrInvalid)
@@ -129,10 +147,13 @@ func (g *Signer) RotateApprovalKey(ctx context.Context, ifCurrent uint32, rekey 
 		}
 		a, _ := next.CurrentApproval()
 		out = ApprovalRotation{KeyID: a.ID, Previous: cur.ID, Rotated: true, Generation: st.Generation + 1}
+		if st.Identity != nil {
+			out.FloorWas = st.Identity.Version
+		}
 		switch {
 		case next.Identity != nil:
 			f := cloneFloor(*next.Identity)
-			out.Identity, out.IdentityWas = &f, st.Identity.Version
+			out.Identity, out.IdentityWas = &f, f.Version-1
 		case st.Identity != nil:
 			out.IdentityDropped, out.IdentityWas = true, st.Identity.Version
 		}
@@ -145,12 +166,16 @@ func (g *Signer) RotateApprovalKey(ctx context.Context, ifCurrent uint32, rekey 
 }
 
 // withNewApproval is s with one new approval key, made by the write of
-// gen, in place of every approval key it held, and no made tokens. Its
-// identity floor, if any, is approved again under the new key for rekey's
-// cell (rekeyed).
+// gen, in place of every approval key it held, and no made tokens. The
+// identity-file version the gateway checked, if any, is approved again
+// under the new key for rekey's cell (rekeyBase, rekeyed).
 func (s State) withNewApproval(gen uint64, now time.Time, r io.Reader, rekey IdentityRekey) (State, error) {
 	if s.Identity != nil && rekey.Cell == "" {
 		return State{}, ErrIdentityApproved
+	}
+	base, err := rekeyBase(s, rekey)
+	if err != nil {
+		return State{}, err
 	}
 	a, err := newKey(gen, now, r)
 	if err != nil {
@@ -163,17 +188,10 @@ func (s State) withNewApproval(gen uint64, now time.Time, r io.Reader, rekey Ide
 	}
 	next := s.clone()
 	next.ApprovalKeys = []ApprovalKey{a}
-	if s.Identity != nil {
-		// Only a floor whose approval checks under the key going out is
-		// approved again: the new key never signs what no key approved.
-		// One that does not check is dropped, so the rotation still runs
-		// (an emergency rotation never waits); a gateway that checked the
-		// version in force then approves it again as after a wipe.
-		next.Identity = nil
-		if held, ok := floorApproval(s, *s.Identity, rekey.Cell); ok && held.Version == s.Identity.Version {
-			if next.Identity, err = rekeyed(s, a, now, rekey); err != nil {
-				return State{}, err
-			}
+	next.Identity = nil
+	if base != nil {
+		if next.Identity, err = rekeyed(*base, a, now, rekey); err != nil {
+			return State{}, err
 		}
 	}
 	next.Made = nil
