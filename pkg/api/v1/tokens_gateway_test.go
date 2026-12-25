@@ -44,13 +44,16 @@ func tokenWriteBody(t *testing.T, change func(*cluster.APITokenWriteRequest)) st
 	return string(b)
 }
 
-// On a split cell a gateway writes the tokens it makes, and nothing else
-// (Phase 4i): only a signed create, never a revoke, never the cell's own
-// credentials, and only where the cell serves the link. Its role comes from
-// its certificate. A server writes as before, signed or not; a worker and
-// a certificate with no role or a false one write nothing.
+// On a split cell a gateway writes the tokens it makes and its revokes,
+// and nothing else (Phase 4i): a signed create, or a revoke that the
+// server marks signed-only whatever the gateway sent; never the cell's
+// own credentials, and only where the cell serves the link. Its role comes
+// from its certificate. A server writes as before, signed or not, and its
+// revoke is not marked unless it forwards a gateway's; a worker and a
+// certificate with no role or a false one write nothing.
 func TestTokenWriteFromAGateway(t *testing.T) {
 	unsigned := func(r *cluster.APITokenWriteRequest) { r.Token.Signed = nil }
+	revoke := func(r *cluster.APITokenWriteRequest) { r.Delete, r.ID = true, "tok_aaaaaaaaaaaa" }
 	for _, tc := range []struct {
 		name     string
 		id, role string
@@ -67,9 +70,14 @@ func TestTokenWriteFromAGateway(t *testing.T) {
 			r.Token.Role, r.Token.OwnerRef = controlplane.RoleAdmin, ""
 		}, true, ""},
 		{"a gateway, unsigned", "gw-1", cluster.JoinRoleIngress, false, unsigned, false, "only token records it signed"},
-		{"a gateway, a revoke", "gw-1", cluster.JoinRoleIngress, false, func(r *cluster.APITokenWriteRequest) {
-			r.Delete, r.ID = true, "tok_aaaaaaaaaaaa"
-		}, false, "caller's own credential"},
+		{"a gateway, a revoke", "gw-1", cluster.JoinRoleIngress, false, revoke, true, ""},
+		{"a server, a revoke", "srv-1", cluster.JoinRoleServer, false, revoke, true, ""},
+		{"a server, a gateway's revoke it forwards", "srv-1", cluster.JoinRoleServer, false, func(r *cluster.APITokenWriteRequest) {
+			revoke(r)
+			r.SignedOnly = true
+		}, true, ""},
+		{"a gateway of a flat cluster, a revoke", "gw-1", cluster.JoinRoleIngress, true, revoke, false, "serves the link"},
+		{"a worker, a revoke", "wkr-1", cluster.JoinRoleWorker, false, revoke, false, "is not a server"},
 		{"a gateway, an enrollment token", "gw-1", cluster.JoinRoleIngress, false, func(r *cluster.APITokenWriteRequest) {
 			r.Token.Role, r.Token.OwnerRef = controlplane.RoleEnrollment, ""
 		}, false, "made on the cell only"},
@@ -116,6 +124,12 @@ func TestTokenWriteFromAGateway(t *testing.T) {
 			if tc.taken {
 				if stub.writes != 1 || strings.Contains(rr.Body.String(), `"code"`) {
 					t.Fatalf("%d writes, body %s; want the write taken", stub.writes, rr.Body.String())
+				}
+				// A gateway's revoke is marked, and a server keeps the mark
+				// of one it forwards; nothing else is.
+				marked := stub.last.Delete && (tc.role == cluster.JoinRoleIngress || strings.Contains(tc.name, "forwards"))
+				if stub.last.SignedOnly != marked {
+					t.Fatalf("the write reached the cluster marked signed-only %v, want %v", stub.last.SignedOnly, marked)
 				}
 				return
 			}

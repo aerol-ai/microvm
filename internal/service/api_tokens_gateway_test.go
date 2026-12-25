@@ -28,6 +28,15 @@ type tokenCell struct {
 	writes  []cluster.APITokenWriteRequest
 	fail    []error
 	onWrite func()
+	records map[string]identity.TokenRecord // what the node's gated lookup finds
+}
+
+// LookupToken plays the node's token mirror behind its record gate.
+func (c *tokenCell) LookupToken(id string) (identity.TokenRecord, bool, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	rec, ok := c.records[id]
+	return rec, ok, true
 }
 
 func (c *tokenCell) WriteAPIToken(_ context.Context, req cluster.APITokenWriteRequest) (cluster.APITokenWriteResponse, error) {
@@ -379,10 +388,10 @@ func TestRemoteCellServerTokenCreates(t *testing.T) {
 	}
 }
 
-// Who sends a token create on to a server: a worker or gateway of a flat
-// cluster. A remote cell's gateway and worker answer it themselves, and a
-// server or a single node writes it.
-func TestSendsAPITokenCreatesToServers(t *testing.T) {
+// Who sends a token create or revoke on to a server: a worker or gateway
+// of a flat cluster. A remote cell's gateway and worker answer it
+// themselves, and a server or a single node writes it.
+func TestSendsAPITokenWritesToServers(t *testing.T) {
 	for name, tc := range map[string]struct {
 		cfg  config.Config
 		want bool
@@ -397,8 +406,241 @@ func TestSendsAPITokenCreatesToServers(t *testing.T) {
 	} {
 		s := &Service{}
 		s.useConfig(tc.cfg)
-		if got := s.SendsAPITokenCreatesToServers(); got != tc.want {
+		if got := s.SendsAPITokenWritesToServers(); got != tc.want {
 			t.Errorf("%s: %v", name, got)
 		}
+	}
+}
+
+// A revoke at a gateway lists the token in the Secret first, at its own
+// expiry, then sends the delete to the cell as itself. The same revoke
+// again writes nothing to the Secret and sends the delete again; so does
+// one of an id no gateway made, which only the cell can answer. A
+// customer's API token may revoke too.
+func TestGatewayRevokesAPITokens(t *testing.T) {
+	rc := newRemoteCell(t)
+	gw, cell := tokenGateway(t, rc, "gw-1", "cell-a")
+	customer := oidcCtx("oidc:corp:alice")
+	created, err := gw.CreateAPIToken(customer, gatewayTokenRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp := rc.secretState().Made[created.ID]
+	head := rc.secretState().RevokedHead()
+	var listedFirst bool
+	cell.onWrite = func() { listedFirst = rc.secretState().Revoked[created.ID] == exp }
+	if err := gw.RevokeAPIToken(customer, created.ID); err != nil {
+		t.Fatal(err)
+	}
+	cell.onWrite = nil
+	sent := cell.sent()
+	if last := sent[len(sent)-1]; !last.Delete || last.ID != created.ID || !listedFirst {
+		t.Fatalf("the cell got %+v; listed before the delete: %v", last, listedFirst)
+	}
+	after := rc.secretState()
+	if _, made := after.Made[created.ID]; made || after.Revoked[created.ID] != exp || after.RevokedHead().Version != head.Version+1 {
+		t.Fatalf("the Secret after the revoke: made %v, revoked %v, head %+v", after.Made, after.Revoked, after.RevokedHead())
+	}
+	byToken := controlplane.ContextWithAccess(context.Background(),
+		controlplane.TokenAccess("tok_aaaaaaaaaaaa", "admin-ci", controlplane.RoleAdmin, controlplane.FleetTeam, time.Now().Add(time.Hour)))
+	for name, id := range map[string]string{"the same revoke again": created.ID, "an id no gateway made": "tok_0123456789ab"} {
+		writes, n := rc.secretWrites(), len(cell.sent())
+		if err := gw.RevokeAPIToken(byToken, id); err != nil || rc.secretWrites() != writes || len(cell.sent()) != n+1 {
+			t.Errorf("%s: %v, %d Secret writes, %d sent", name, err, rc.secretWrites()-writes, len(cell.sent())-n)
+		}
+	}
+}
+
+// What a gateway refuses before it writes anything: a caller that is not
+// the customer's own, each counted, and a malformed id. A remote worker
+// answers revoke_at_gateway.
+func TestGatewayTokenRevokeRefusals(t *testing.T) {
+	rc := newRemoteCell(t)
+	gw, cell := tokenGateway(t, rc, "gw-1", "cell-a")
+	created, err := gw.CreateAPIToken(oidcCtx("oidc:corp:alice"), gatewayTokenRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	asAccess := func(a controlplane.Access) context.Context {
+		return controlplane.ContextWithAccess(context.Background(), a)
+	}
+	later := time.Now().Add(time.Hour)
+	for name, tc := range map[string]struct {
+		node    *Service
+		ctx     context.Context
+		id      string
+		want    error
+		counted string
+	}{
+		"the admin token":          {gw, asAccess(controlplane.OperatorAccess()), created.ID, ErrAPITokenGatewayCaller, "caller"},
+		"a fleet ticket":           {gw, asAccess(controlplane.FleetTicketAccess(controlplane.FleetTicketCall{ID: "ab", Actor: "x"}, later)), created.ID, ErrAPITokenGatewayCaller, "caller"},
+		"a node":                   {gw, asAccess(controlplane.NodeAccess("gw-9", "ingress")), created.ID, ErrAPITokenGatewayCaller, "caller"},
+		"the operator's own token": {gw, asAccess(controlplane.TokenAccess("tok_aaaaaaaaaaaa", identitywire.OperatorTokenPrefix+"a", controlplane.RoleAdmin, controlplane.FleetTeam, later)), created.ID, ErrAPITokenGatewayCaller, "caller"},
+		"a Kubernetes user":        {gw, asAccess(controlplane.Access{Role: controlplane.RoleAdmin, Principal: controlplane.Principal{Kind: controlplane.PrincipalKubernetes, ID: "kubernetes:bob"}}), created.ID, ErrAPITokenGatewayCaller, "caller"},
+		"no caller":                {gw, context.Background(), created.ID, ErrAPITokenGatewayCaller, "caller"},
+		"a malformed id":           {gw, oidcCtx("oidc:corp:alice"), "tok_", ErrAPITokenInvalid, ""},
+		"a remote worker":          {rc.worker, oidcCtx("oidc:corp:alice"), created.ID, ErrAPITokenRevokeAtGateway, ""},
+	} {
+		writes, n, count := rc.secretWrites(), len(cell.sent()), mapCount(gatewayTokenRevokesRefused, tc.counted)
+		if err := tc.node.RevokeAPIToken(tc.ctx, tc.id); !errors.Is(err, tc.want) {
+			t.Errorf("%s: %v, want %v", name, err, tc.want)
+		}
+		if rc.secretWrites() != writes || len(cell.sent()) != n {
+			t.Errorf("%s: %d Secret writes, %d sent to the cell", name, rc.secretWrites()-writes, len(cell.sent())-n)
+		}
+		if tc.counted != "" && mapCount(gatewayTokenRevokesRefused, tc.counted) != count+1 {
+			t.Errorf("%s: not counted as %s", name, tc.counted)
+		}
+	}
+	if _, made := rc.secretState().Made[created.ID]; !made {
+		t.Fatal("a refused revoke listed the token")
+	}
+}
+
+// When a revoke fails: a Secret the gateway cannot write revokes nothing
+// and sends nothing. A record the cell holds unsigned is the cell's own
+// (403). Once listed, the token stays listed when the cell is down or a
+// server refuses the gateway (an older build): a retry sends only the
+// delete.
+func TestGatewayTokenRevokeFailures(t *testing.T) {
+	rc := newRemoteCell(t)
+	gw, cell := tokenGateway(t, rc, "gw-1", "cell-a")
+	customer := oidcCtx("oidc:corp:alice")
+	made := func(name string) string {
+		t.Helper()
+		req := gatewayTokenRequest()
+		req.Name = name
+		created, err := gw.CreateAPIToken(customer, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return created.ID
+	}
+	first := made("ci-1")
+	rc.secret.set(func(f *signerSecret) { f.down = true })
+	n, signer := len(cell.sent()), mapCount(gatewayTokenRevokesRefused, "signer")
+	if err := gw.RevokeAPIToken(customer, first); !errors.Is(err, ErrAPITokenRevokeUnavailable) ||
+		len(cell.sent()) != n || mapCount(gatewayTokenRevokesRefused, "signer") != signer+1 {
+		t.Fatalf("a Secret it cannot write: %v, %d sent", err, len(cell.sent())-n)
+	}
+	rc.secret.set(func(f *signerSecret) { f.down = false })
+	if _, made := rc.secretState().Made[first]; !made {
+		t.Fatal("a failed revoke took the token off the made list")
+	}
+	cellOnly := mapCount(gatewayTokenRevokesRefused, "cell_only")
+	writes := rc.secretWrites()
+	cell.failNext(cluster.ErrAPITokenCellOwn)
+	if err := gw.RevokeAPIToken(customer, "tok_0123456789ab"); !errors.Is(err, ErrAPITokenRevokeCellOnly) ||
+		rc.secretWrites() != writes || mapCount(gatewayTokenRevokesRefused, "cell_only") != cellOnly+1 {
+		t.Fatalf("the cell's own token: %v, %d Secret writes", err, rc.secretWrites()-writes)
+	}
+	for name, tc := range map[string]struct {
+		fail error
+		want string
+	}{
+		"the cell is down":           {errors.New("the link broke mid-write"), "listed as revoked"},
+		"an older server":            {cluster.ErrAPITokenWriterRefused, "upgraded"},
+		"an unsigned record it made": {cluster.ErrAPITokenCellOwn, ""},
+	} {
+		id := made("ci-" + strings.ReplaceAll(name, " ", "-"))
+		cell.failNext(tc.fail)
+		err := gw.RevokeAPIToken(customer, id)
+		if tc.want == "" {
+			if !errors.Is(err, ErrAPITokenRevokeCellOnly) {
+				t.Errorf("%s: %v", name, err)
+			}
+		} else if !errors.Is(err, ErrAPITokensUnavailable) || errors.Is(err, ErrAPITokenInvalid) || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if _, listed := rc.secretState().Revoked[id]; !listed {
+			t.Errorf("%s: not listed", name)
+		}
+		writes, n := rc.secretWrites(), len(cell.sent())
+		if err := gw.RevokeAPIToken(customer, id); err != nil || rc.secretWrites() != writes || len(cell.sent()) != n+1 {
+			t.Errorf("%s, the retry: %v, %d Secret writes, %d sent", name, err, rc.secretWrites()-writes, len(cell.sent())-n)
+		}
+	}
+}
+
+// A remote cell's servers revoke as before, any token, with no mark: the
+// signed-only rule is for a gateway's revoke, which the server that takes
+// it marks.
+func TestRemoteCellServerTokenRevokes(t *testing.T) {
+	s, _, _ := testTokenService(t, time.Hour)
+	s.useConfig(config.Config{EnableCluster: true, NodeRole: config.NodeRoleServer, ClusterLinkListenAddr: "127.0.0.1:7443"})
+	cell := newTokenCell("srv-1", &cellState{})
+	s.AttachCluster(cell)
+	admin := controlplane.ContextWithAccess(context.Background(), controlplane.OperatorAccess())
+	if err := s.RevokeAPIToken(admin, "tok_0123456789ab"); err != nil {
+		t.Fatal(err)
+	}
+	if sent := cell.sent(); len(sent) != 1 || !sent[0].Delete || sent[0].SignedOnly || sent[0].ID != "tok_0123456789ab" {
+		t.Fatalf("the cell got %+v", sent)
+	}
+}
+
+// #2099 P3-42: a token the made list lost (a Secret restore) is listed at
+// its record's expiry, as this gateway's record gate reads it, before the
+// delete. A record the gate does not take (none, unsigned, or expired)
+// lists nothing. Past MaxListed the record is still removed, and the
+// caller gets revoked_list_full, counted.
+func TestGatewayRevokesALostToken(t *testing.T) {
+	rc := newRemoteCell(t)
+	gw, cell := tokenGateway(t, rc, "gw-1", "cell-a")
+	customer := oidcCtx("oidc:corp:alice")
+	exp := time.Now().Add(time.Hour).Truncate(time.Second)
+	signed := func(id string, expires time.Time) identity.TokenRecord {
+		return identity.TokenRecord{ID: id, Signed: []byte("sig"), ExpiresAt: expires}
+	}
+	lost, unsigned, expired := testTokenID(1), testTokenID(2), testTokenID(3)
+	cell.records = map[string]identity.TokenRecord{
+		lost:     signed(lost, exp),
+		unsigned: {ID: unsigned, ExpiresAt: exp},
+		expired:  signed(expired, time.Now().Add(-time.Minute)),
+	}
+	if err := gw.RevokeAPIToken(customer, lost); err != nil {
+		t.Fatal(err)
+	}
+	if got := rc.secretState().Revoked[lost]; got != exp.Unix() {
+		t.Fatalf("the lost token is listed at %d, want %d", got, exp.Unix())
+	}
+	for _, id := range []string{unsigned, expired} {
+		writes, n := rc.secretWrites(), len(cell.sent())
+		if err := gw.RevokeAPIToken(customer, id); err != nil || rc.secretWrites() != writes || len(cell.sent()) != n+1 {
+			t.Errorf("%s: %v, %d Secret writes, %d sent", id, err, rc.secretWrites()-writes, len(cell.sent())-n)
+		}
+	}
+	// The lists at MaxListed: a lost token cannot be listed, but its record
+	// still goes.
+	store, err := gatewaysigner.NewStore(rc.kube, "aerolvm", "c-gateway-signer", rc.ring)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := l.State
+	next.Generation++
+	next.Revoked = map[string]int64{}
+	for i := range gatewaysigner.MaxListed {
+		next.Revoked[testTokenID(100+i)] = exp.Unix()
+	}
+	if _, err := store.Save(context.Background(), l, next); err != nil {
+		t.Fatal(err)
+	}
+	gw.gatewaySigningPass(context.Background())
+	another := testTokenID(99)
+	cell.records[another] = signed(another, exp)
+	n, full := len(cell.sent()), mapCount(gatewayTokenRevokesRefused, "list_full")
+	if err := gw.RevokeAPIToken(customer, another); !errors.Is(err, ErrAPITokenRevokedListFull) ||
+		mapCount(gatewayTokenRevokesRefused, "list_full") != full+1 {
+		t.Fatalf("past the full list: %v", err)
+	}
+	if sent := cell.sent(); len(sent) != n+1 || !sent[n].Delete || sent[n].ID != another {
+		t.Fatalf("the record was not removed: %+v", sent[n:])
+	}
+	if _, listed := rc.secretState().Revoked[another]; listed {
+		t.Fatal("listed past MaxListed")
 	}
 }

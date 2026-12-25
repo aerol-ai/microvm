@@ -105,6 +105,7 @@ type tokenFeedCluster struct {
 	writeErr error
 	changed  bool
 	writes   int
+	last     cluster.APITokenWriteRequest
 }
 
 // AuditCallerWritesAllowed: every server runs a build that records callers.
@@ -123,6 +124,7 @@ func (c *tokenFeedCluster) IsTokenWritePeer(peerID string) bool {
 
 func (c *tokenFeedCluster) WriteAPIToken(_ context.Context, req cluster.APITokenWriteRequest) (cluster.APITokenWriteResponse, error) {
 	c.writes++
+	c.last = req
 	if c.writeErr != nil {
 		return cluster.APITokenWriteResponse{}, c.writeErr
 	}
@@ -319,5 +321,26 @@ func TestV1TokenCreatesOnARemoteCell(t *testing.T) {
 		if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), `"code":"`+models.ErrorCodeCreateAtGateway+`"`) || len(stub.forwarded) != 0 {
 			t.Errorf("%s: %d %s, forwarded %v", name, rr.Code, rr.Body.String(), stub.forwarded)
 		}
+	}
+}
+
+// On a remote cell, a gateway revokes the customer's tokens: it lists each
+// one in its signer Secret first. A worker of the cell (no signer of its
+// own) answers a revoke with 409 revoke_at_gateway and sends nothing on: a
+// remote node never sends a caller's credential to the cell.
+func TestV1TokenRevokesOnARemoteCell(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc := service.New(config.Config{EnableCluster: true, NodeRole: "worker", ClusterOrchestratorRemote: true}, logger, nil, nil, nil, nil, nil, nil, nil)
+	stub := &forwardingCluster{Noop: cluster.NewNoop("n-1", "http://n-1", "")}
+	svc.AttachCluster(stub)
+	h := &handlers{deps: Deps{Service: svc, Logger: logger}}
+	req := httptest.NewRequest(http.MethodDelete, "/v1/tokens/tok_aaaaaaaaaaaa", nil)
+	req.SetPathValue("id", "tok_aaaaaaaaaaaa")
+	req.Header.Set("Authorization", "Bearer avm_caller")
+	req = req.WithContext(controlplane.ContextWithAccess(req.Context(), controlplane.OperatorAccess()))
+	rr := httptest.NewRecorder()
+	h.revokeToken(rr, req)
+	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), `"code":"`+models.ErrorCodeRevokeAtGateway+`"`) || len(stub.forwarded) != 0 {
+		t.Fatalf("%d %s, forwarded %v", rr.Code, rr.Body.String(), stub.forwarded)
 	}
 }

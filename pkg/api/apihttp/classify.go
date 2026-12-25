@@ -472,11 +472,23 @@ func Classify(err error) Classification {
 	case errors.Is(err, service.ErrAPITokenSigningUnavailable):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Log: true, LogLevel: slog.LevelWarn,
 			Message: service.ErrAPITokenSigningUnavailable.Error()}
+	// A remote cell's tokens are revoked at its gateways (Phase 4i part 3b-3).
+	case errors.Is(err, service.ErrAPITokenRevokeAtGateway):
+		return Classification{Status: http.StatusConflict, Code: models.ErrorCodeRevokeAtGateway, Message: service.ErrAPITokenRevokeAtGateway.Error()}
+	case errors.Is(err, service.ErrAPITokenRevokeCellOnly):
+		return Classification{Status: http.StatusForbidden, Message: service.ErrAPITokenRevokeCellOnly.Error()}
+	case errors.Is(err, service.ErrAPITokenRevokedListFull):
+		// No Retry-After: a retry finds the list as full.
+		return Classification{Status: http.StatusServiceUnavailable, Code: models.ErrorCodeRevokedListFull, Log: true, LogLevel: slog.LevelError,
+			Message: service.ErrAPITokenRevokedListFull.Error()}
+	case errors.Is(err, service.ErrAPITokenRevokeUnavailable):
+		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Log: true, LogLevel: slog.LevelWarn,
+			Message: service.ErrAPITokenRevokeUnavailable.Error()}
 	case errors.Is(err, service.ErrAPITokensUnavailable):
 		// The write may have committed (a leader change mid-apply): say how
 		// to recover, never the raw cluster error.
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Log: true, LogLevel: slog.LevelWarn,
-			Message: "the token store did not confirm the write; after a create the token may exist: list tokens, revoke it by id, then create it again"}
+			Message: "the token store did not confirm the write: retry a revoke; after a create the token may exist: list tokens, revoke it by id, then create it again"}
 
 	// Token-gated ports (A2).
 	case errors.Is(err, service.ErrTokenVisibilityInvalid), errors.Is(err, service.ErrTokenVisibilityUnavailable):

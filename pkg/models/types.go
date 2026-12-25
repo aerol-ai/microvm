@@ -2003,6 +2003,21 @@ const ErrorCodeCreateAtGateway = "create_at_gateway"
 // operator gets an alert (SandboxdGatewayTokenCreateLimit).
 const ErrorCodeTokenCreateLimit = "token_create_limit"
 
+// ErrorCodeRevokeAtGateway is returned (409) for an API token revoke on a
+// remote cell's worker (plans/managed-sandbox-plane.md Phase 4i): there
+// a gateway lists each revoked token in its signer Secret, so every node
+// refuses it, before the cell removes the record. Retrying won't help:
+// send the revoke to one of the cell's gateways.
+const ErrorCodeRevokeAtGateway = "revoke_at_gateway"
+
+// ErrorCodeRevokedListFull is returned (503, no Retry-After) by a remote
+// cell's gateway for an API token revoke whose revoked list is full: the
+// token's record was removed from the cell, but the gateways could not
+// list it. Only tokens that a Secret restore left out of the gateways'
+// count fill the list. The operator gets an alert
+// (SandboxdGatewayRevokedListFull) and rotates the approval key.
+const ErrorCodeRevokedListFull = "revoked_list_full"
+
 // Key-store error codes, each returned with 503 when the key store that wraps
 // sandbox secrets (SB_SECRET_PROVIDER) answers with one of its five error
 // classes (plans/customer-key-custody.md, eng review Section 2). The response

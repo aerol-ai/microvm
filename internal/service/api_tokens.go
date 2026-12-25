@@ -284,12 +284,15 @@ func (s *Service) ListAPITokens(ctx context.Context) (models.APITokenList, error
 // error: revoke is idempotent, so a retried or repeated revoke is a 204.
 // The evidence of who revoked it is the api record of the call (T5).
 func (s *Service) RevokeAPIToken(ctx context.Context, id string) error {
-	if err := s.takesAPITokenWrites(); err != nil {
-		return err
-	}
 	id = strings.TrimSpace(id)
 	if !identitywire.ValidAPITokenID(id) {
 		return fmt.Errorf("%w: a token id looks like tok_ followed by 12 letters or digits", ErrAPITokenInvalid)
+	}
+	if s.remoteDataNode() {
+		return s.revokeAPITokenAtGateway(ctx, id)
+	}
+	if err := s.takesAPITokenWrites(); err != nil {
+		return err
 	}
 	if err := s.apiTokenBackend().remove(ctx, id); err != nil {
 		return err
@@ -556,6 +559,8 @@ func clusterAPITokenError(err error) error {
 		return errAPITokenIDCollision
 	case errors.Is(err, cluster.ErrClusterVersion):
 		return fmt.Errorf("%w: %v", ErrAPITokenClusterVersion, err)
+	case errors.Is(err, cluster.ErrAPITokenCellOwn):
+		return fmt.Errorf("%w: %v", ErrAPITokenRevokeCellOnly, err)
 	case errors.Is(err, identity.ErrInvalidTokenRecord), errors.Is(err, cluster.ErrAPITokenTTL),
 		errors.Is(err, cluster.ErrAPITokenWriterRefused):
 		return fmt.Errorf("%w: %v", ErrAPITokenInvalid, err)

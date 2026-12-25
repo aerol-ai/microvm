@@ -37,6 +37,28 @@ import (
 //
 // Taking a token off is best effort: one that stays frees its place when
 // it expires.
+//
+// A revoke at a gateway also goes to the Secret first (gatewaysigner
+// RevokeToken): every data node refuses a listed token before the cell
+// removes its record, so a cell that keeps or serves the record again
+// gains nothing. Then the gateway sends the delete to the cell as itself,
+// and the cell takes it only for a record with the customer's signature
+// (internal/cluster signedOnlyDelete): the cell's own tokens are not the
+// customer's to remove.
+//
+//	the list write fails          nothing revoked (503)
+//	the list is full              the record is still removed, and the
+//	                              caller and the operator are told (503
+//	                              revoked_list_full, alert)
+//	the cell refuses, or is down  the token stays listed, so every data
+//	                              node refuses it; a retry sends the delete
+//	                              again and writes nothing to the Secret
+//
+// The made list holds every token the gateways made, except after a
+// Secret restore from a backup: tokens made after the backup still work
+// (the approval key is kept), but neither list holds them. A revoke lists
+// such a token at its record's expiry, read through this gateway's
+// record gate (liveSignedTokenExpiry), past MaxRevoked if it must.
 
 var (
 	// ErrAPITokenCreateAtGateway is a token create on a remote cell's
@@ -44,7 +66,7 @@ var (
 	ErrAPITokenCreateAtGateway = errors.New("on this cell, API tokens are made at its gateways, which sign each one: send the create to a gateway")
 	// ErrAPITokenGatewayCaller is a token create at a gateway by anyone
 	// but the customer's own callers (403).
-	ErrAPITokenGatewayCaller = errors.New("a gateway makes API tokens only for your own callers: an API token or a sign-in")
+	ErrAPITokenGatewayCaller = errors.New("a gateway makes and revokes API tokens only for your own callers: an API token or a sign-in")
 	// ErrAPITokenCellOnly is a create at a gateway of one of the cell's
 	// own tokens (403).
 	ErrAPITokenCellOnly = errors.New("enrollment tokens and the Kubernetes operator's tokens (" + identitywire.OperatorTokenPrefix +
@@ -56,6 +78,20 @@ var (
 	// ErrAPITokenSigningUnavailable is a create at a gateway that cannot
 	// count or sign a token now (503): nothing was made.
 	ErrAPITokenSigningUnavailable = errors.New("this gateway cannot make API tokens now: it cannot use its signer Secret; nothing was made: retry, or use another gateway")
+	// ErrAPITokenRevokeAtGateway is a token revoke on a remote cell's
+	// worker (409 revoke_at_gateway).
+	ErrAPITokenRevokeAtGateway = errors.New("on this cell, API tokens are revoked at its gateways, which list each revoked token: send the revoke to a gateway")
+	// ErrAPITokenRevokeCellOnly is a revoke at a gateway of a token the
+	// cell holds with no signature of yours: one of the cell's own (403).
+	ErrAPITokenRevokeCellOnly = errors.New("this token is one of the cell's own, not signed by your gateways: a gateway does not revoke it")
+	// ErrAPITokenRevokedListFull is a revoke at a gateway whose revoked
+	// list is full (503 revoked_list_full): the record was removed, but
+	// not listed. Only tokens a Secret restore left out of the made list
+	// fill it.
+	ErrAPITokenRevokedListFull = errors.New("the token's record was removed from the cell, but the gateways' revoked list is full, so it is not listed: rotate the approval key, as after a Secret restore")
+	// ErrAPITokenRevokeUnavailable is a revoke at a gateway that cannot
+	// write its signer Secret now (503): nothing was revoked.
+	ErrAPITokenRevokeUnavailable = errors.New("this gateway cannot revoke API tokens now: it cannot use its signer Secret; nothing was revoked: retry, or use another gateway")
 )
 
 // gatewayTokenCreatesRefused is
@@ -64,6 +100,15 @@ var (
 // enrollment or operator token; create_limit: the lists are full (alert:
 // SandboxdGatewayTokenCreateLimit); signer: the Secret could not be used.
 var gatewayTokenCreatesRefused = expvar.NewMap("aerolvm_gateway_token_creates_refused_total")
+
+// gatewayTokenRevokesRefused is
+// aerolvm_gateway_token_revokes_refused_total{key=reason}: token revokes a
+// gateway refused. caller: not the customer's own caller; cell_only: the
+// cell holds the token unsigned; signer: the Secret could not be written
+// (SandboxdGatewaySignerNotReady pages for a Secret that stays so);
+// list_full: the record was removed but not listed (alert:
+// SandboxdGatewayRevokedListFull).
+var gatewayTokenRevokesRefused = expvar.NewMap("aerolvm_gateway_token_revokes_refused_total")
 
 // madeOnTheCell reports whether a token is one of the cell's own, which a
 // remote cell's servers still make and a gateway never does: an enrollment
@@ -93,12 +138,12 @@ func gatewayTokenCaller(ctx context.Context) bool {
 	return false
 }
 
-// SendsAPITokenCreatesToServers reports whether a token create goes on to
-// a server with the caller's own credential: a worker or gateway of a
-// cluster whose servers are its own. On a remote cell the create runs on
-// the node that took it (CreateAPIToken): a gateway makes the token, a
-// worker refuses it.
-func (s *Service) SendsAPITokenCreatesToServers() bool {
+// SendsAPITokenWritesToServers reports whether a token create or revoke
+// goes on to a server with the caller's own credential: a worker or
+// gateway of a cluster whose servers are its own. On a remote cell it runs
+// on the node that took it (CreateAPIToken, RevokeAPIToken): a gateway
+// makes or revokes the token, a worker refuses it.
+func (s *Service) SendsAPITokenWritesToServers() bool {
 	return s.SendsOperatorCallsToServers() && !s.remoteDataNode()
 }
 
@@ -189,6 +234,77 @@ func signAndPutGatewayToken(ctx context.Context, g *gatewaysigner.Signer, backen
 		return identity.TokenRecord{}, fmt.Errorf("%w: %v", ErrAPITokenInvalid, err)
 	}
 	return backend.put(ctx, rec)
+}
+
+// revokeAPITokenAtGateway is RevokeAPIToken on a remote cell's gateway or
+// worker, by the revoke rule at the top of this file. Only a signer
+// gateway revokes. Idempotent: a second revoke finds the token listed,
+// writes nothing to the Secret, and sends the delete again, which the
+// cell answers OK for an absent record.
+func (s *Service) revokeAPITokenAtGateway(ctx context.Context, id string) error {
+	g := s.gatewaySigner()
+	if g == nil {
+		return ErrAPITokenRevokeAtGateway
+	}
+	if !gatewayTokenCaller(ctx) {
+		gatewayTokenRevokesRefused.Add("caller", 1)
+		return ErrAPITokenGatewayCaller
+	}
+	listed, err := g.RevokeToken(ctx, id, s.liveSignedTokenExpiry(id))
+	full := errors.Is(err, gatewaysigner.ErrListFull)
+	switch {
+	case full:
+		// Removing the record still stops the token on a cell that keeps
+		// its word, so send the delete, and say the list is full.
+		gatewayTokenRevokesRefused.Add("list_full", 1)
+		if s.logger != nil {
+			s.logger.Error("gateway API token revoke: the revoked list is full; the token is removed from the cell but not listed: rotate the approval key", "token_id", id, "err", err)
+		}
+	case err != nil:
+		gatewayTokenRevokesRefused.Add("signer", 1)
+		return fmt.Errorf("%w: %v", ErrAPITokenRevokeUnavailable, err)
+	}
+	if err := s.apiTokenBackend().remove(ctx, id); err != nil {
+		switch {
+		case errors.Is(err, ErrAPITokenRevokeCellOnly):
+			gatewayTokenRevokesRefused.Add("cell_only", 1)
+			if listed && s.logger != nil {
+				// The gateways made this id, so the cell's unsigned
+				// record under it is not one they wrote.
+				s.logger.Warn("gateway API token revoke: the cell holds a token the gateways made without its signature", "token_id", id)
+			}
+			return err
+		case errors.Is(err, ErrAPITokenInvalid):
+			// On a delete, only a server that refuses a gateway's revoke
+			// as the writer: a build before this one, mid-upgrade.
+			err = fmt.Errorf("%w: a server refused this gateway's revoke (are all servers upgraded?): %v", ErrAPITokensUnavailable, err)
+		}
+		if listed {
+			err = fmt.Errorf("%w; the token is listed as revoked, so every data node refuses it: retry to remove its record", err)
+		}
+		return err
+	}
+	if full {
+		return ErrAPITokenRevokedListFull
+	}
+	if s.logger != nil {
+		s.logger.Info("API token revoked at this gateway", "token_id", id, "listed", listed, "actor", apiTokenCreator(ctx))
+	}
+	return nil
+}
+
+// liveSignedTokenExpiry is the expiry, Unix seconds, of the live record
+// this gateway's token mirror holds for id, read through the record gate:
+// signed for this cell under an approval key the gateways published, and
+// not revoked. 0 when there is none. A revoke lists a token the made list
+// lost at this expiry (gatewaysigner RevokeToken), so only real tokens of
+// this cell are listed, never an id a caller made up.
+func (s *Service) liveSignedTokenExpiry(id string) int64 {
+	rec, found, _ := s.APITokenLookup().LookupToken(id)
+	if !found || len(rec.Signed) == 0 || !rec.ExpiresAt.After(s.apiTokenNow()) {
+		return 0
+	}
+	return rec.ExpiresAt.Unix()
 }
 
 // notWritten reports whether a create's error says for certain the cell

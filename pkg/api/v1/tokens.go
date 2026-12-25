@@ -26,17 +26,16 @@ import (
 //	                                     and any other node there answers 409
 //	                                     create_at_gateway
 //	GET    /v1/tokens       token.read   200 {tokens: […]}, never a hash
-//	DELETE /v1/tokens/{id}  token.write  204, also when already gone
+//	DELETE /v1/tokens/{id}  token.write  204, also when already gone; on a
+//	                                     remote cell a gateway revokes it,
+//	                                     and a worker there answers 409
+//	                                     revoke_at_gateway
 
 // createToken mints a token. The plaintext is in this response only. On a
 // remote cell's gateway or worker the service takes it here: a gateway
 // makes the token, and no node there sends a caller's call to the cell.
 func (h *handlers) createToken(w http.ResponseWriter, r *http.Request) {
-	if h.refuseNodeTokenWrite(w, r, "an API token create") {
-		return
-	}
-	if h.deps.Service.SendsAPITokenCreatesToServers() {
-		h.sendToServer(w, r, "token writes")
+	if h.refuseNodeTokenWrite(w, r, "an API token create") || h.forwardTokenWrite(w, r) {
 		return
 	}
 	var req models.CreateAPITokenRequest
@@ -67,7 +66,8 @@ func (h *handlers) listTokens(w http.ResponseWriter, r *http.Request) {
 }
 
 // revokeToken deletes a token. A malformed id is a 400, so a mistyped id is
-// never silently "revoked"; a well-formed one that is gone is a 204.
+// never silently "revoked"; a well-formed one that is gone is a 204. On a
+// remote cell's gateway or worker the service takes it here, as a create.
 func (h *handlers) revokeToken(w http.ResponseWriter, r *http.Request) {
 	if h.refuseNodeTokenWrite(w, r, "an API token revoke") || h.forwardTokenWrite(w, r) {
 		return
@@ -96,7 +96,7 @@ func (h *handlers) refuseNodeTokenWrite(w http.ResponseWriter, r *http.Request, 
 		return false
 	}
 	peer := strings.TrimPrefix(access.Principal.ID, "node:")
-	if checker, ok := h.deps.Service.Cluster().(tokenWritePeerChecker); ok && checker.IsTokenWritePeer(peer) {
+	if h.isTokenWritePeer(peer) {
 		return false
 	}
 	if h.deps.Logger != nil {
@@ -107,14 +107,15 @@ func (h *handlers) refuseNodeTokenWrite(w http.ResponseWriter, r *http.Request, 
 }
 
 // forwardTokenWrite sends a caller's token create or revoke on to a server
-// when this node does not write tokens (a worker or a gateway), so a
-// cluster whose API address reaches only those can still create and revoke
-// them. Only with
-// the caller's own credential: the server authenticates the caller itself,
-// and a call that carries none is refused here, never sent as this node.
-// It reports whether it answered.
+// when this node does not write tokens (a worker or a gateway of a flat
+// cluster), so a cluster whose API address reaches only those can still
+// create and revoke them. Only with the caller's own credential: the
+// server authenticates the caller itself, and a call that carries none is
+// refused here, never sent as this node. A remote cell's nodes send no
+// caller's call to the cell (SendsAPITokenWritesToServers). It reports
+// whether it answered.
 func (h *handlers) forwardTokenWrite(w http.ResponseWriter, r *http.Request) bool {
-	if !h.deps.Service.SendsOperatorCallsToServers() {
+	if !h.deps.Service.SendsAPITokenWritesToServers() {
 		return false
 	}
 	h.sendToServer(w, r, "token writes")
@@ -125,7 +126,10 @@ func (h *handlers) forwardTokenWrite(w http.ResponseWriter, r *http.Request) boo
 // or forwards it one hop there. FSM verdicts travel in a 200 body so they
 // survive the hops; anything else is a 503 the caller retries elsewhere.
 // Only a server may send one (IsTokenWritePeer), or on a split cell a
-// gateway its own signed creates (tokenWriteRefusal). Every write
+// gateway its own signed creates and its revokes (tokenWriteRefusal); a
+// gateway's revoke is marked here to remove only a signed record
+// (cluster.APITokenWriteRequest SignedOnly), whatever the gateway sent.
+// Every write
 // is recorded here with the sending node and the record's created_by, a
 // refused one at most once a minute per node (RecordInternalTokenWrite):
 // the cluster.internal routes are otherwise never recorded (api_audit.go).
@@ -153,6 +157,9 @@ func (h *handlers) clusterInternalAPITokenWrite(w http.ResponseWriter, r *http.R
 			fmt.Errorf("%w: %s", cluster.ErrAPITokenWriterRefused, why)))
 		return
 	}
+	if req.Delete && !h.isTokenWritePeer(peerID) {
+		req.SignedOnly = true
+	}
 	resp, err := writer.WriteAPIToken(r.Context(), req)
 	if err != nil {
 		if out := cluster.APITokenWriteOutcome(err); out.Code != "" {
@@ -174,10 +181,13 @@ func (h *handlers) clusterInternalAPITokenWrite(w http.ResponseWriter, r *http.R
 // tokens it makes there, and nothing else:
 //   - only on a cell that serves the link: a flat cluster's gateways make
 //     no tokens;
-//   - only a create, and only one it signed: the data plane takes a token
-//     only with the customer's signature, so an unsigned one from a
-//     gateway is a mistake or a forgery. A revoke goes to a server with
-//     the caller's own credential, as today;
+//   - a revoke, which removes only a record with the customer's
+//     signature (the caller marks it SignedOnly): the gateway lists the
+//     token as revoked in its Secret first, and the cell's own tokens
+//     are not the customer's to remove;
+//   - a create only if it signed it: the data plane takes a token only
+//     with the customer's signature, so an unsigned one from a gateway is
+//     a mistake or a forgery;
 //   - never one of the cell's own credentials: an enrollment token, or a
 //     token named as the Kubernetes operator's, which the servers take on
 //     routes that are Aerol's on a remote cell (pkg/api fleet_ticket.go
@@ -191,7 +201,7 @@ func (h *handlers) clusterInternalAPITokenWrite(w http.ResponseWriter, r *http.R
 // record (cluster.PeerRole), never from the request. A worker gets
 // nothing: it never makes tokens.
 func (h *handlers) tokenWriteRefusal(peerID string, leaf *x509.Certificate, req cluster.APITokenWriteRequest) string {
-	if checker, ok := h.deps.Service.Cluster().(tokenWritePeerChecker); ok && checker.IsTokenWritePeer(peerID) {
+	if h.isTokenWritePeer(peerID) {
 		return ""
 	}
 	if cluster.PeerRole(h.deps.Service.Cluster(), peerID, leaf) != cluster.JoinRoleIngress {
@@ -201,7 +211,7 @@ func (h *handlers) tokenWriteRefusal(peerID string, leaf *x509.Certificate, req 
 	case !h.servesLink():
 		return fmt.Sprintf("gateway %q: only a cell that serves the link takes tokens from its gateways", peerID)
 	case req.Delete:
-		return fmt.Sprintf("gateway %q: a gateway sends a revoke with the caller's own credential, never as itself", peerID)
+		return ""
 	case len(req.Token.Signed) == 0:
 		return fmt.Sprintf("gateway %q: a gateway writes only token records it signed", peerID)
 	case req.Token.Role == controlplane.RoleEnrollment:
@@ -216,6 +226,13 @@ func (h *handlers) tokenWriteRefusal(peerID string, leaf *x509.Certificate, req 
 		return fmt.Sprintf("gateway %q: %v", peerID, err)
 	}
 	return ""
+}
+
+// isTokenWritePeer reports whether peerID is a node that writes any token
+// write: a server (cluster.IsTokenWritePeer).
+func (h *handlers) isTokenWritePeer(peerID string) bool {
+	checker, ok := h.deps.Service.Cluster().(tokenWritePeerChecker)
+	return ok && checker.IsTokenWritePeer(peerID)
 }
 
 // tokenWriteID is the token a write names: the record's for a create, the
