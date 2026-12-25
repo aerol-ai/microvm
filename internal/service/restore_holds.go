@@ -21,6 +21,7 @@ import (
 //	no placement                          ─► held: unplaced
 //	placed on another node                ─► held: placed_elsewhere
 //	placed here, another incarnation      ─► held: other_incarnation
+//	placed here, an incarnation unknown   ─► held: unknown_incarnation
 //
 // A failed read changes nothing: the rows stay pending and the pass goes
 // again. A row with a reason stays held until the admin or a local fact
@@ -49,7 +50,7 @@ var (
 
 var (
 	// restoreHoldsGauge is the open holds by reason (pending, unplaced,
-	// placed_elsewhere, other_incarnation).
+	// placed_elsewhere, other_incarnation, unknown_incarnation).
 	restoreHoldsGauge = expvar.NewMap("aerolvm_cluster_restore_holds")
 	// restoreHoldsReleased counts the holds the pass ended, by proof.
 	restoreHoldsReleased = expvar.NewMap("aerolvm_cluster_restore_holds_released_total")
@@ -66,6 +67,7 @@ var restoreHoldReasons = []string{
 	store.RestoreHoldUnplaced,
 	store.RestoreHoldPlacedElsewhere,
 	store.RestoreHoldOtherIncarnation,
+	store.RestoreHoldUnknownIncarnation,
 }
 
 // StartRestoreHoldRelease runs the release pass after each reset confirm,
@@ -82,6 +84,10 @@ func (s *Service) StartRestoreHoldRelease(ctx context.Context) {
 	events, unsubscribe := c.SubscribeCellGeneration()
 	s.publishRestoreHolds(ctx)
 	go s.runRestoreHoldRelease(ctx, c, events, unsubscribe)
+	// The held list for the admin (restore_hold_report.go).
+	if rc, ok := c.(restoreHoldReportClient); ok {
+		go s.runRestoreHoldReport(ctx, rc)
+	}
 }
 
 func (s *Service) runRestoreHoldRelease(ctx context.Context, c restoreReleaseClient, events <-chan cluster.CellGenerationEvent, unsubscribe func()) {
@@ -189,6 +195,10 @@ func (s *Service) restoreHoldReleaseBatch(ctx context.Context, c restoreReleaseC
 				continue
 			}
 			confirm = append(confirm, cluster.RestoredPlacementRow{SandboxID: h.SandboxID, IncarnationID: h.IncarnationID, Version: p.Version})
+		case found && p.OwnerNodeID == self && (h.IncarnationID == "" || p.IncarnationID == ""):
+			// Placed here, but nothing to compare: neither proof of this
+			// copy nor of another (C1 review, P3-3).
+			reasons[h.SandboxID] = store.RestoreHoldUnknownIncarnation
 		case found && p.OwnerNodeID == self:
 			reasons[h.SandboxID] = store.RestoreHoldOtherIncarnation
 		case found:

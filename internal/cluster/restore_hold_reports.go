@@ -48,9 +48,9 @@ const (
 	// admin acts on those.
 	MaxRestoreHoldReportRows = 1000
 
-	// maxRestoreHoldField bounds each string field of a row, so the cap
+	// MaxRestoreHoldField bounds each string field of a row, so the cap
 	// above bounds the command's size.
-	maxRestoreHoldField = 128
+	MaxRestoreHoldField = 128
 )
 
 // The leader's reasons for a frozen row its owner does not list.
@@ -126,8 +126,8 @@ func (r *RestoreHoldReport) validate() error {
 			return fmt.Errorf("%w: row %q", ErrRestoreHoldReportInvalid, row.SandboxID)
 		}
 		for _, s := range []string{row.SandboxID, row.IncarnationID, row.OwnerRef, row.Reason, row.GenerationFrom} {
-			if len(s) > maxRestoreHoldField {
-				return fmt.Errorf("%w: a field of %q is over %d bytes", ErrRestoreHoldReportInvalid, row.SandboxID, maxRestoreHoldField)
+			if len(s) > MaxRestoreHoldField {
+				return fmt.Errorf("%w: a field of %q is over %d bytes", ErrRestoreHoldReportInvalid, row.SandboxID, MaxRestoreHoldField)
 			}
 		}
 		if _, dup := seen[row.SandboxID]; dup {

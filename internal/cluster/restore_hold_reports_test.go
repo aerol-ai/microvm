@@ -32,7 +32,7 @@ func heldRow(id, reason string) RestoreHoldRow {
 
 func TestRestoreHoldReportValidate(t *testing.T) {
 	b := genID('b')
-	long := strings.Repeat("x", maxRestoreHoldField+1)
+	long := strings.Repeat("x", MaxRestoreHoldField+1)
 	many := make([]RestoreHoldRow, MaxRestoreHoldReportRows+1)
 	for i := range many {
 		many[i] = heldRow(fmt.Sprintf("sb-%d", i), "unplaced")
@@ -70,9 +70,9 @@ func TestRestoreHoldReportValidate(t *testing.T) {
 func TestRestoreHoldReportFitsTheApplyBody(t *testing.T) {
 	field := func(i int, c string) string {
 		s := fmt.Sprintf("%s%06d", c, i)
-		return s + strings.Repeat(c, maxRestoreHoldField-len(s))
+		return s + strings.Repeat(c, MaxRestoreHoldField-len(s))
 	}
-	r := RestoreHoldReport{NodeID: strings.Repeat("n", maxRestoreHoldField), Generation: genID('b'), Total: 1 << 30,
+	r := RestoreHoldReport{NodeID: strings.Repeat("n", MaxRestoreHoldField), Generation: genID('b'), Total: 1 << 30,
 		ReportedUnixNano: time.Now().UnixNano()}
 	for i := range MaxRestoreHoldReportRows {
 		r.Rows = append(r.Rows, RestoreHoldRow{SandboxID: field(i, "s"), IncarnationID: field(i, "i"), OwnerRef: field(i, "o"),

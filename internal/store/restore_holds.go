@@ -33,6 +33,10 @@ const (
 	RestoreHoldUnplaced         = "unplaced"
 	RestoreHoldPlacedElsewhere  = "placed_elsewhere"
 	RestoreHoldOtherIncarnation = "other_incarnation"
+	// RestoreHoldUnknownIncarnation: the cell places the row here, but the
+	// hold or the cell's row has no incarnation id, so there is nothing to
+	// compare: neither this copy nor another.
+	RestoreHoldUnknownIncarnation = "unknown_incarnation"
 )
 
 // Release reasons: the release pass's proofs that nothing changed.
@@ -307,6 +311,20 @@ func (s *Store) RestoreHoldFor(ctx context.Context, id string) (RestoreHold, boo
 		h.ClosedAt = closedAt.Time
 	}
 	return h, true, nil
+}
+
+// RestoreHoldsUnder reports whether this node ever held a row under
+// generation, open or not. Hold rows are closed, never deleted, so a node
+// that sent the cell a list under generation still has them.
+func (s *Store) RestoreHoldsUnder(ctx context.Context, generation string) (bool, error) {
+	if !s.restoreHoldsTable {
+		return false, nil
+	}
+	var n int
+	if err := s.rdb.QueryRowContext(ctx, `SELECT COUNT(1) FROM restore_holds WHERE generation_to = ? LIMIT 1`, generation).Scan(&n); err != nil {
+		return false, fmt.Errorf("read restore holds: %w", err)
+	}
+	return n > 0, nil
 }
 
 // RestoreHoldCounts counts the open holds by reason.

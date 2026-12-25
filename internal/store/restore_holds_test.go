@@ -50,6 +50,9 @@ func TestConfirmCellGenerationResetHoldsLiveRows(t *testing.T) {
 	if st.CellHeld("sb-live") {
 		t.Fatal("a confirm with no hold held a row")
 	}
+	if ever, err := st.RestoreHoldsUnder(ctx, "gen-b"); ever || err != nil {
+		t.Fatalf("held under gen-b before its reset: %v %v", ever, err)
+	}
 
 	g, err := st.ConfirmCellGenerationReset(ctx, "gen-b", "7", time.Now(), CellGenerationReset{Hold: true})
 	if err != nil || g.ID != "gen-b" {
@@ -60,6 +63,12 @@ func TestConfirmCellGenerationResetHoldsLiveRows(t *testing.T) {
 	}
 	if st.CellHeld("sb-gone") || st.CellHeld("sb-undo") {
 		t.Fatal("a destroyed or rollback-pending row was held")
+	}
+	if ever, err := st.RestoreHoldsUnder(ctx, "gen-b"); !ever || err != nil {
+		t.Fatalf("held under gen-b = %v %v", ever, err)
+	}
+	if ever, _ := st.RestoreHoldsUnder(ctx, "gen-x"); ever {
+		t.Fatal("held under an id with no reset")
 	}
 	h, ok, err := st.RestoreHoldFor(ctx, "sb-live")
 	if err != nil || !ok {
@@ -424,6 +433,9 @@ func TestRestoreHoldsWithoutTheTable(t *testing.T) {
 	if counts, err := st.RestoreHoldCounts(ctx); err != nil || len(counts) != 0 {
 		t.Fatalf("counts = %v, %v", counts, err)
 	}
+	if ever, err := st.RestoreHoldsUnder(ctx, "gen-a"); ever || err != nil {
+		t.Fatalf("held under = %v, %v", ever, err)
+	}
 	if _, ok, err := st.RestoreHoldFor(ctx, "sb-live"); ok || err != nil {
 		t.Fatalf("hold row = %v, %v", ok, err)
 	}
@@ -444,6 +456,9 @@ func TestRestoreHoldReadErrors(t *testing.T) {
 	}
 	if _, err := st.RestoreHoldCounts(ctx); err == nil {
 		t.Fatal("a closed store counted holds")
+	}
+	if _, err := st.RestoreHoldsUnder(ctx, "gen-b"); err == nil {
+		t.Fatal("a closed store read whether it held")
 	}
 	if _, _, err := st.RestoreHoldFor(ctx, "sb-live"); err == nil {
 		t.Fatal("a closed store read a hold")
