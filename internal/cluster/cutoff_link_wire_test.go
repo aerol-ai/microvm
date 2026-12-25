@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -99,7 +100,9 @@ func TestCutoffLinkAnswerOnTheCluster(t *testing.T) {
 		index++
 		return h.fsm.Apply(&raft.Log{Index: index, Data: payload})
 	}
+	var proposals atomic.Int32
 	h.cutoffLink.propose = func(_ context.Context, op opCode, sc CutoffShareCommand) (cutoffShareApplyResult, error) {
+		proposals.Add(1)
 		res, _ := apply(command{Op: op, CutoffShare: &sc}).(cutoffShareApplyResult)
 		return res, nil
 	}
@@ -107,34 +110,59 @@ func TestCutoffLinkAnswerOnTheCluster(t *testing.T) {
 	apply(ccCmd(h.fsm.createControlRecord().Version, false, "", ccGrant(10)))
 	rep := &LinkCutoffReport{HolderID: csHolder(1), Build: fsmOpsVersion}
 
+	// S1: only a leader past its term's barrier, with no generation marker
+	// pending, answers. A first answer is nil anyway (the share is issued
+	// in the background), so each guard is checked twice: before any share
+	// it must propose nothing, and once the holder has a share it must
+	// still answer nil.
+	guards := []struct {
+		name     string
+		set, off func()
+	}{
+		{"a follower answered",
+			func() { h.mu.Lock(); h.leading = false; h.mu.Unlock() },
+			func() { h.mu.Lock(); h.leading = true; h.mu.Unlock() }},
+		// A barrier holds for its whole term, so a new term starts here:
+		// one whose barrier has not passed.
+		{"answered before the term's barrier",
+			func() { h.mu.Lock(); h.term++; h.barrierErr = errors.New("quorum lost"); h.mu.Unlock() },
+			func() { h.mu.Lock(); h.barrierErr = nil; h.mu.Unlock() }},
+		{"answered with a generation marker pending",
+			func() {
+				h.cellGen.marker.Store(&cellGenerationMarker{Nonce: genID('n'), CutIndex: 1, Reason: CellGenerationRecoverQuorum})
+			},
+			func() { h.cellGen.marker.Store(nil) }},
+	}
+	checkGuards := func(when string) {
+		t.Helper()
+		before := proposals.Load()
+		for _, g := range guards {
+			g.set()
+			a := h.cutoffLinkAnswer("gw-1", rep)
+			h.cutoffLink.wg.Wait()
+			g.off()
+			if a != nil {
+				t.Fatalf("%s: %s: %+v", when, g.name, a)
+			}
+			if n := proposals.Load(); n != before {
+				t.Fatalf("%s: %s: it proposed %d times", when, g.name, n-before)
+			}
+		}
+	}
+
 	if h.cutoffLinkAnswer("gw-1", nil) != nil {
 		t.Fatal("answered no report")
 	}
-	h.mu.Lock()
-	h.leading = false
-	h.mu.Unlock()
-	if h.cutoffLinkAnswer("gw-1", rep) != nil {
-		t.Fatal("a follower answered")
-	}
-	h.mu.Lock()
-	h.leading, h.barrierErr = true, errors.New("quorum lost")
-	h.mu.Unlock()
-	if h.cutoffLinkAnswer("gw-1", rep) != nil {
-		t.Fatal("answered before the term's barrier")
-	}
-	h.mu.Lock()
-	h.barrierErr = nil
-	h.mu.Unlock()
-	h.cellGen.marker.Store(&cellGenerationMarker{Nonce: genID('n'), CutIndex: 1, Reason: CellGenerationRecoverQuorum})
-	if h.cutoffLinkAnswer("gw-1", rep) != nil {
-		t.Fatal("answered with a generation marker pending")
-	}
-	h.cellGen.marker.Store(nil)
+	checkGuards("before a share")
 	h.cutoffLinkAnswer("gw-1", rep)
 	h.cutoffLink.wg.Wait()
 	a := h.cutoffLinkAnswer("gw-1", rep)
 	if a == nil || a.Share == nil || a.Share.Amount.Sandboxes != 10 || a.Share.Generation != genID('a') {
 		t.Fatalf("the leader's answer %+v", a)
+	}
+	checkGuards("with a share held")
+	if a := h.cutoffLinkAnswer("gw-1", rep); a == nil || a.Share == nil {
+		t.Fatalf("no answer once every guard is down: %+v", a)
 	}
 
 	// The loop starts and stops; with no raft and no hook, it leads nothing.
