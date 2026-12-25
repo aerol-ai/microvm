@@ -112,10 +112,14 @@ minute per peer. To clear it:
 1. Run `sudo sandboxd adopt` on the seed, then on every other server. Each
    node then renews at two thirds of its certificate's life, and the new
    certificate names its role.
-2. When the alert has cleared on every server, set
-   `SB_CLUSTER_RAFT_REQUIRE_ROLE=true` on every server and restart them one
-   at a time. A server whose own certificate does not name `server` then
-   refuses to start; its log says why.
+2. Wait until every server has logged `cluster: node cert renewed` since
+   you ran `sandboxd adopt`. The alert clearing is not the signal: it
+   clears as soon as the cluster has a record of each node, long before
+   the certificates renew. Then set `SB_CLUSTER_RAFT_REQUIRE_ROLE=true` on
+   one server at a time: set it, restart that server, and check that it is
+   back in the cluster before you go on to the next. Turned on too early,
+   it stops a server from starting: a server whose own certificate does
+   not name `server` refuses to start, and its log says why.
 
 **`SandboxdClusterRaftPeerRefused`.** `aerolvm_cluster_raft_peer_refusals_total`
 counts refusals by reason (`key`); the server's log names the peer:

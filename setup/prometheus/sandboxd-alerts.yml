@@ -777,9 +777,11 @@ groups:
       # The Raft transport requires a server certificate
       # (internal/cluster/raft_peer.go). A certificate that names no role
       # (cluster-sign-node.sh) is still taken while the cluster holds no
-      # record of the node, and counted: this alert says the cluster can
-      # not yet turn on SB_CLUSTER_RAFT_REQUIRE_ROLE. It clears once every
-      # server's certificate names its role.
+      # record of the node, and counted. sandboxd adopt gives each node a
+      # record, which clears this alert, but the certificates name no role
+      # until each node renews its own. So a cleared alert does not mean
+      # SB_CLUSTER_RAFT_REQUIRE_ROLE can be turned on: wait until every
+      # server has logged "cluster: node cert renewed" since adopt.
       - alert: SandboxdClusterRaftLegacyCertificates
         expr: sum by (instance) (increase(aerolvm_cluster_raft_legacy_cert_handshakes_total[1h])) > 0
         for: 1h
@@ -788,7 +790,7 @@ groups:
           component: cluster-mtls
         annotations:
           summary: "A Raft peer's certificate names no role"
-          description: "{{ $labels.instance }} took a Raft connection from a certificate with no role in the last hour (its log names the peer). Run `sandboxd adopt` on the servers so their certificates renew with a role, then set SB_CLUSTER_RAFT_REQUIRE_ROLE=true."
+          description: "{{ $labels.instance }} took a Raft connection from a certificate with no role in the last hour (its log names the peer). Run `sandboxd adopt` on the servers so their certificates renew with a role. Turn on SB_CLUSTER_RAFT_REQUIRE_ROLE only after every server has logged `cluster: node cert renewed` since then (see the runbook)."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#raft-peer-certificates"
 
       # Refused Raft connections, by reason in key: not_server,
