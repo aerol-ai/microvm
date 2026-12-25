@@ -62,6 +62,28 @@ type GatewayApprovalKey struct {
 	// KeyID in, and the key it replaced.
 	Rotated       bool   `json:"rotated,omitempty"`
 	PreviousKeyID string `json:"previous_key_id,omitempty"`
+	// ResetPending is the generation of a reset that waits for the
+	// operator: the signer Secret was put back from an older backup, and
+	// API token creates stop until the approval key is rotated or the
+	// reset acknowledged. 0 (left out) when none waits.
+	ResetPending uint64 `json:"reset_pending,omitempty"`
+}
+
+// AckGatewaySignerResetRequest is the body of POST
+// /v1/cluster/gateway-signer/reset/ack. Generation names the reset, as
+// reset_pending gives it, so an acknowledgement sent again, or one a later
+// reset overtook, clears nothing it did not name.
+type AckGatewaySignerResetRequest struct {
+	Generation uint64 `json:"generation"`
+}
+
+// GatewaySignerResetAck is the answer of that POST: whether this call
+// cleared the reset, the reset still pending after it (0: none), and the
+// generation of the signing state after it.
+type GatewaySignerResetAck struct {
+	Acked        bool   `json:"acked"`
+	ResetPending uint64 `json:"reset_pending"`
+	Generation   uint64 `json:"generation"`
 }
 
 // RotateGatewayApprovalKeyRequest is the body of POST

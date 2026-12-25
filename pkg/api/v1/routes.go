@@ -385,6 +385,7 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	// node's own operator, on a signer gateway, which keeps the key.
 	mux.Handle("GET "+PathPrefix+"/cluster/gateway-signer/approval-key", op(http.HandlerFunc(h.gatewayApprovalKey)))
 	mux.Handle("POST "+PathPrefix+"/cluster/gateway-signer/approval-key/rotate", op(http.HandlerFunc(h.rotateGatewayApprovalKey)))
+	mux.Handle("POST "+PathPrefix+"/cluster/gateway-signer/reset/ack", op(http.HandlerFunc(h.ackGatewaySignerReset)))
 	// Single-node upgrade (plans/kubectl-style-cluster-ops.md §6.1): upload
 	// release files, start `sandboxd upgrade node`, read its progress. 409
 	// cluster_mode on a cluster; the rollout routes own upgrades there.

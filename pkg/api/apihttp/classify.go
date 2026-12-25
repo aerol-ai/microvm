@@ -469,6 +469,10 @@ func Classify(err error) Classification {
 		// No Retry-After: creates start again as tokens expire, in days.
 		return Classification{Status: http.StatusServiceUnavailable, Code: models.ErrorCodeTokenCreateLimit, Log: true, LogLevel: slog.LevelWarn,
 			Message: service.ErrAPITokenCreateLimit.Error()}
+	case errors.Is(err, service.ErrAPITokenResetPending):
+		// No Retry-After: creates wait for an operator step.
+		return Classification{Status: http.StatusServiceUnavailable, Code: models.ErrorCodeResetPending, Log: true, LogLevel: slog.LevelWarn,
+			Message: service.ErrAPITokenResetPending.Error()}
 	case errors.Is(err, service.ErrAPITokenSigningUnavailable):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Log: true, LogLevel: slog.LevelWarn,
 			Message: service.ErrAPITokenSigningUnavailable.Error()}
@@ -498,6 +502,14 @@ func Classify(err error) Classification {
 	case errors.Is(err, service.ErrApprovalKeyUnavailable):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Log: true, LogLevel: slog.LevelWarn,
 			Message: service.ErrApprovalKeyUnavailable.Error()}
+	// A rolled-back signer Secret's reset, acknowledged (part 3b-4b).
+	case errors.Is(err, service.ErrGatewayResetInvalid):
+		return Classification{Status: http.StatusBadRequest, Message: service.ErrGatewayResetInvalid.Error()}
+	case errors.Is(err, service.ErrGatewayResetOther):
+		return Classification{Status: http.StatusConflict, Message: err.Error()}
+	case errors.Is(err, service.ErrGatewayResetUnavailable):
+		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Log: true, LogLevel: slog.LevelWarn,
+			Message: service.ErrGatewayResetUnavailable.Error()}
 	case errors.Is(err, service.ErrAPITokensUnavailable):
 		// The write may have committed (a leader change mid-apply): say how
 		// to recover, never the raw cluster error.

@@ -75,6 +75,12 @@ var (
 	// lists could not take a revoke of every live token they made (503
 	// token_create_limit). Creates start again as listed tokens expire.
 	ErrAPITokenCreateLimit = errors.New("too many revoked and live API tokens on this cell: token creates stop until some expire")
+	// ErrAPITokenResetPending is a create at a gateway after its signer
+	// Secret was put back from an older backup (503 reset_pending): the
+	// tokens made since still work and no list counts them. Creates start
+	// again once the operator rotates the approval key or acknowledges the
+	// reset.
+	ErrAPITokenResetPending = errors.New("API token creates are stopped on this cell: the gateways' signer Secret was put back from an older backup, so the gateways cannot count the tokens made since. Revokes still work. The operator starts creates again (sandboxd gateway-signer)")
 	// ErrAPITokenSigningUnavailable is a create at a gateway that cannot
 	// count or sign a token now (503): nothing was made.
 	ErrAPITokenSigningUnavailable = errors.New("this gateway cannot make API tokens now: it cannot use its signer Secret; nothing was made: retry, or use another gateway")
@@ -102,7 +108,10 @@ var (
 // aerolvm_gateway_token_creates_refused_total{key=reason}: token creates a
 // gateway refused. caller: not the customer's own caller; cell_only: an
 // enrollment or operator token; create_limit: the lists are full (alert:
-// SandboxdGatewayTokenCreateLimit); signer: the Secret could not be used.
+// SandboxdGatewayTokenCreateLimit); cell_limit: the cell holds
+// cluster.MaxLiveSignedTokens live signed records (same alert); reset_pending: a rolled-back Secret's
+// reset waits for the operator (alert: SandboxdGatewaySignerResetPending);
+// signer: the Secret could not be used.
 var gatewayTokenCreatesRefused = expvar.NewMap("aerolvm_gateway_token_creates_refused_total")
 
 // gatewayTokenRevokesRefused is
@@ -332,7 +341,7 @@ func (s *Service) liveSignedTokenExpiry(g *gatewaysigner.Signer, id string) (exp
 // ErrAPITokensUnavailable is the one it may hold.
 func notWritten(err error) bool {
 	for _, known := range []error{errAPITokenIDCollision, ErrAPITokenSigningUnavailable, ErrAPITokenInvalid,
-		ErrAPITokenNameTaken, ErrAPITokenClusterVersion} {
+		ErrAPITokenNameTaken, ErrAPITokenClusterVersion, ErrAPITokenCreateLimit} {
 		if errors.Is(err, known) {
 			return true
 		}
@@ -348,6 +357,9 @@ func madeError(err error) error {
 	case errors.Is(err, gatewaysigner.ErrCreateLimit):
 		gatewayTokenCreatesRefused.Add("create_limit", 1)
 		return fmt.Errorf("%w: %v", ErrAPITokenCreateLimit, err)
+	case errors.Is(err, gatewaysigner.ErrResetPending):
+		gatewayTokenCreatesRefused.Add("reset_pending", 1)
+		return fmt.Errorf("%w: %v", ErrAPITokenResetPending, err)
 	}
 	gatewayTokenCreatesRefused.Add("signer", 1)
 	return fmt.Errorf("%w: %v", ErrAPITokenSigningUnavailable, err)

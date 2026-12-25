@@ -246,6 +246,7 @@ func TestGatewayTokenFailureRule(t *testing.T) {
 		sent := cell.sent()
 		return sent[len(sent)-1].Token.ID
 	}
+	cellLimit := mapCount(gatewayTokenCreatesRefused, "cell_limit")
 	for name, tc := range map[string]struct {
 		fail    []error
 		want    error
@@ -256,6 +257,8 @@ func TestGatewayTokenFailureRule(t *testing.T) {
 		"an older cell":      {[]error{cluster.ErrClusterVersion}, ErrAPITokenClusterVersion, false},
 		"an unknown outcome": {[]error{errors.New("the link broke mid-write")}, ErrAPITokensUnavailable, true},
 		"ids that collide":   {[]error{cluster.ErrAPITokenIDTaken, cluster.ErrAPITokenIDTaken, cluster.ErrAPITokenIDTaken}, ErrAPITokenSigningUnavailable, false},
+		// #2099 review P3-19: the cell's own cap, counted as cell_limit.
+		"the cell's cap": {[]error{cluster.ErrAPITokenSignedLimit}, ErrAPITokenCreateLimit, false},
 	} {
 		cell.failNext(tc.fail...)
 		_, err := gw.CreateAPIToken(customer, gatewayTokenRequest())
@@ -266,6 +269,9 @@ func TestGatewayTokenFailureRule(t *testing.T) {
 		if _, held := rc.secretState().Made[last()]; held != tc.counted {
 			t.Errorf("%s: still counted %v", name, held)
 		}
+	}
+	if got := mapCount(gatewayTokenCreatesRefused, "cell_limit"); got != cellLimit+1 {
+		t.Errorf("the cell's cap counted %d times", got-cellLimit)
 	}
 	cell.failNext(cluster.ErrAPITokenIDTaken)
 	n := len(cell.sent())
