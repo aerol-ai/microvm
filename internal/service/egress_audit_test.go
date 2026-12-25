@@ -149,6 +149,26 @@ func TestSecretAuditKindMatches(t *testing.T) {
 	if !secretAuditKindMatches(secretAuditKindEgress, secretAuditKindEgress) {
 		t.Fatal("egress should match")
 	}
+	// The egress view shows the marker next to the records it counts
+	// (#2073 review P3-1); no other filter does, and the marker's own kind
+	// does not match plain egress records.
+	if !secretAuditKindMatches(secretAuditKindEgressUnverified, " egress ") {
+		t.Fatal("an egress filter must match egress_unverified")
+	}
+	marker := SecretAuditEvent{Time: time.Now().UTC(), SandboxID: "sb-1", IncarnationID: "inc-1", Kind: secretAuditKindEgressUnverified}
+	if !secretAuditEventMatches(marker, "sb-1", "inc-1", secretAuditKindEgress, time.Time{}, "") {
+		t.Fatal("the egress view of the sandbox hides its marker")
+	}
+	if secretAuditEventMatches(marker, "sb-2", "", secretAuditKindEgress, time.Time{}, "") {
+		t.Fatal("the egress view of another sandbox shows the marker")
+	}
+	if secretAuditKindMatches(secretAuditKindEgressUnverified, secretAuditKindSecretOpen) {
+		t.Fatal("a secret_open filter matched egress_unverified")
+	}
+	if !secretAuditKindMatches(secretAuditKindEgressUnverified, secretAuditKindEgressUnverified) ||
+		secretAuditKindMatches(secretAuditKindEgress, secretAuditKindEgressUnverified) {
+		t.Fatal("an egress_unverified filter must match only the marker")
+	}
 }
 
 // TestLearnModeEventsMarkedInAudit (CEO D2): every allowed learn-mode

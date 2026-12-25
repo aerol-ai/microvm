@@ -80,6 +80,12 @@ func (s *Service) reconcileRollbackPending(ctx context.Context) {
 		if s.testBeforeRollbackSweepDestroy != nil {
 			s.testBeforeRollbackSweepDestroy(id)
 		}
+		// A create marks its row before any journal row exists, so a held
+		// marked row is a later lifetime's hold over the id: layer 1 would
+		// refuse it each pass, so skip it here, quietly and counted.
+		if s.skipCellHeld(id, cellPathRollbackPending) {
+			continue
+		}
 		if err := s.finishRollbackPending(ctx, id); err != nil {
 			if s.logger != nil {
 				s.logger.Warn("rollback-pending sweep: destroy of a failed create failed; will retry",

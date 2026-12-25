@@ -3,8 +3,11 @@ package caddy
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/url"
+	"syscall"
 )
 
 // Serialized admin writes.
@@ -75,6 +78,10 @@ func mutatesConfig(method string) bool {
 // fresh loopback dial per call costs microseconds; an admin write costs a
 // whole config reload.
 func newAdminTransport() http.RoundTripper {
+	return keepAliveFreeTransport()
+}
+
+func keepAliveFreeTransport() *http.Transport {
 	base, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
 		return &http.Transport{DisableKeepAlives: true}
@@ -82,6 +89,49 @@ func newAdminTransport() http.RoundTripper {
 	t := base.Clone()
 	t.DisableKeepAlives = true
 	return t
+}
+
+// adminSocketBaseURL is the base URL of every admin call when the admin API
+// is on a unix socket. Its host only fills the request line: the transport
+// dials the socket whatever the URL says, and Caddy does not check Host on
+// a socket.
+const adminSocketBaseURL = "http://localhost"
+
+// adminTransport is newAdminTransport, dialing socket for every request
+// when it is set (SB_CADDY_ADMIN_URL=unix:///path). No proxy: a proxy
+// would carry the request somewhere other than the socket.
+func adminTransport(socket string) http.RoundTripper {
+	t := keepAliveFreeTransport()
+	if socket == "" {
+		return t
+	}
+	t.Proxy = nil
+	t.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		conn, err := d.DialContext(ctx, "unix", socket)
+		if err != nil {
+			return nil, adminSocketError(socket, err)
+		}
+		return conn, nil
+	}
+	return t
+}
+
+// adminSocketError says what to check when the admin socket cannot be
+// dialed. There is no fallback to a TCP admin port: an admin API sandboxd
+// cannot reach fails every Caddy write, and the error says why. err stays
+// wrapped, so IsTransientAdminError and errors.Is still see it.
+func adminSocketError(socket string, err error) error {
+	hint := ""
+	switch {
+	case errors.Is(err, syscall.ENOENT):
+		hint = ": Caddy is not running, or its Caddyfile does not say admin unix/" + socket
+	case errors.Is(err, syscall.EACCES):
+		hint = ": sandboxd's user may not open it (install.sh gives the socket to Caddy and one group sandboxd is in)"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		hint = ": nothing listens on it; Caddy may be restarting"
+	}
+	return fmt.Errorf("caddy admin socket %s (SB_CADDY_ADMIN_URL)%s: %w", socket, hint, err)
 }
 
 // IsTransientAdminError reports whether err is a failure to talk to the admin

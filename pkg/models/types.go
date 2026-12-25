@@ -1907,6 +1907,13 @@ const ErrorCodeMountsUnavailable = "mounts_unavailable"
 // toolbox API still works through the node's API.
 const ErrorCodeSandboxLinksUnavailable = "sandbox_links_unavailable"
 
+// ErrorCodeTCPExposeUnavailable is returned (501) for an expose_port with
+// protocol=tcp on an install whose ingress publishes no host-port range
+// (SB_EXPOSE_TCP=false, as the Helm chart sets it). Nothing is reserved or
+// changed, so a retry gets the same answer; protocol=http and
+// protocol=tls go through 443 and still work.
+const ErrorCodeTCPExposeUnavailable = "tcp_expose_unavailable"
+
 // ErrorCodeOverloaded is returned (503, with Retry-After) when the node shed
 // the request: it already runs as many requests of that kind (cluster-wide
 // sandbox lists) as it is configured to. Retrying after Retry-After is the
