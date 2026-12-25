@@ -365,8 +365,8 @@ func (d *linkEntryDialer) infoOnce(ctx context.Context) (LinkInfo, error) {
 	defer conn.Close()
 	deadline, _ := ctx.Deadline()
 	_ = conn.SetDeadline(deadline)
-	var info LinkInfo
-	if err := readLinkJSON(conn, &info); err != nil {
+	info, err := readEntryInfo(conn)
+	if err != nil {
 		return LinkInfo{}, err
 	}
 	if len(info.Servers) == 0 {
@@ -374,6 +374,21 @@ func (d *linkEntryDialer) infoOnce(ctx context.Context) (LinkInfo, error) {
 		return LinkInfo{}, errLinkEntryNoView
 	}
 	return info, nil
+}
+
+// readEntryInfo reads an entry's "info" answer. It reads it as a session
+// answer only to see a cut-off part: an entry's answer is never a sync on
+// this node's own session to the leader, so a share in it is dropped (S1,
+// not_session), and only the LinkInfo is kept.
+func readEntryInfo(r io.Reader) (LinkInfo, error) {
+	var ans linkSessionAnswer
+	if err := readLinkJSON(r, &ans); err != nil {
+		return LinkInfo{}, err
+	}
+	if ans.Cutoff != nil {
+		cutoffShareRefused("not_session")
+	}
+	return ans.LinkInfo, nil
 }
 
 // linkEntryAddr is a gateway's entry address from its internal URL: the

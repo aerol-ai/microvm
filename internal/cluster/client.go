@@ -105,6 +105,9 @@ type Cluster struct {
 	// link is the BYOC link's orchestrator end (link_wire.go); nil unless
 	// SB_CLUSTER_LINK_LISTEN is set.
 	link *orchestratorLink
+	// cutoffLink is the leader's cut-off share driver
+	// (cutoff_link_leader.go); nil without the link.
+	cutoffLink *cutoffLinkLeader
 	// peerClients caches per-node mTLS HTTP clients (VerifyPeerCertificate
 	// bound to node:<id>). Invalidated on gossip leave.
 	peerClients peerClientCache
@@ -2581,6 +2584,7 @@ func (c *Cluster) LeaderAPIURL() string {
 // Close shuts down gossip + raft. Idempotent.
 func (c *Cluster) Close() error {
 	var firstErr error
+	c.cutoffLink.close()
 	if c.certRenewStop != nil {
 		c.certRenewStop()
 	}
