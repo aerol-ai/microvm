@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -260,6 +261,46 @@ func TestMinCarryCut(t *testing.T) {
 
 // TestCellGenerationCarryErrors: a closed store, and a corrupt base row,
 // are errors, never an empty answer the node would act on.
+// The write steps fail closed: a base that cannot be written confirms
+// nothing, and a carry that cannot be counted or written commits nothing
+// and keeps the base for the next walk.
+func TestCellGenerationCarryWriteErrors(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	t.Run("the base write", func(t *testing.T) {
+		st := newTestStore(t)
+		if _, err := st.db.ExecContext(ctx, `CREATE TRIGGER planted_base BEFORE INSERT ON cell_generation_carry_base BEGIN SELECT RAISE(ABORT, 'planted'); END`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.ConfirmCellGenerationWithCarryBase(ctx, "a", "none", now, &CellGenerationCarryBase{Cut: "3"}); err == nil || !strings.Contains(err.Error(), "carry base") {
+			t.Fatalf("a failed base write = %v", err)
+		}
+		if g, ok, _ := st.CellGeneration(ctx); ok || g.ID != "" {
+			t.Fatalf("a failed base write confirmed %+v", g)
+		}
+	})
+	for name, sabotage := range map[string]string{
+		"the count": `DROP TABLE cell_generation_carry`,
+		"an insert": `CREATE TRIGGER planted_carry BEFORE INSERT ON cell_generation_carry BEGIN SELECT RAISE(ABORT, 'planted'); END`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			st := newTestStore(t)
+			if _, err := st.ConfirmCellGenerationWithCarryBase(ctx, "a", "none", now, &CellGenerationCarryBase{Cut: "3", TokenIDs: []string{"tok_old"}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.db.ExecContext(ctx, sabotage); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.CommitCellGenerationCarry(ctx, "a", []string{"tok_1"}, now); err == nil || errors.Is(err, ErrCarryBaseGone) {
+				t.Fatalf("a failed carry write = %v", err)
+			}
+			if _, ok, err := st.CellGenerationCarryBase(ctx, "a"); err != nil || !ok {
+				t.Fatalf("a failed carry write lost the base: %v, %v", ok, err)
+			}
+		})
+	}
+}
+
 func TestCellGenerationCarryErrors(t *testing.T) {
 	ctx := context.Background()
 	st := newTestStore(t)
