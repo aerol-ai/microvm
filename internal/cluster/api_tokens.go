@@ -367,6 +367,24 @@ func (c *Cluster) LookupToken(id string) (identity.TokenRecord, bool, bool) {
 	return rec, ok, true
 }
 
+// LookupTokenAuthoritative is LookupToken read after awaitAuthoritativeFSM:
+// this server is still the leader, and every entry committed before the
+// call is applied. LookupToken alone can miss a token whose create is
+// committed but not yet applied here, as on a leader just after an
+// election. A check that lets a write through because a token is absent
+// (a fleet ticket's revoke, pkg/api/v1) reads here. A barrier that does
+// not complete is an error, never "absent".
+func (c *Cluster) LookupTokenAuthoritative(ctx context.Context, id string) (identity.TokenRecord, bool, error) {
+	if c == nil || c.fsm == nil {
+		return identity.TokenRecord{}, false, fmt.Errorf("cluster: node holds no placement state")
+	}
+	if err := c.awaitAuthoritativeFSM(ctx); err != nil {
+		return identity.TokenRecord{}, false, err
+	}
+	rec, ok := c.fsm.apiTokens().lookup(id)
+	return rec, ok, nil
+}
+
 // CountAPITokens counts this server's unexpired tokens by role, for the
 // aerolvm_api_tokens gauge. Every server holds the whole FSM, so each
 // reports the fleet's count.

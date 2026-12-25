@@ -13,16 +13,33 @@ import (
 	"github.com/aerol-ai/microvm/internal/routetable"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/internal/store"
+	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // enrollTicketCell is a remote cell's server with token state: a token
 // write lands here as this server's own Raft write, and the lookup answers
-// from what landed.
+// from what landed. lagging holds records committed but not yet applied
+// here, as on a leader just after an election: LookupToken misses them,
+// and the barrier of LookupTokenAuthoritative applies them first.
 type enrollTicketCell struct {
 	*joinScopeCluster
-	mu   sync.Mutex
-	recs map[string]identity.TokenRecord
+	mu       sync.Mutex
+	recs     map[string]identity.TokenRecord
+	lagging  map[string]identity.TokenRecord
+	barriers int
+}
+
+func (c *enrollTicketCell) LookupTokenAuthoritative(_ context.Context, id string) (identity.TokenRecord, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.barriers++
+	for k, r := range c.lagging {
+		c.recs[k] = r
+	}
+	clear(c.lagging)
+	r, ok := c.recs[id]
+	return r, ok, nil
 }
 
 func (c *enrollTicketCell) WriteAPIToken(_ context.Context, req cluster.APITokenWriteRequest) (cluster.APITokenWriteResponse, error) {
@@ -89,6 +106,7 @@ func TestFleetTicketEnrollmentCredential(t *testing.T) {
 	cell := &enrollTicketCell{
 		joinScopeCluster: &joinScopeCluster{enrollmentScopeCluster: &enrollmentScopeCluster{&nodeRoleCluster{Noop: cluster.NewNoop("srv-1", "http://srv-1", "")}}, links: true},
 		recs:             map[string]identity.TokenRecord{},
+		lagging:          map[string]identity.TokenRecord{},
 	}
 	svc.AttachCluster(cell)
 	var mu sync.Mutex
@@ -164,6 +182,12 @@ func TestFleetTicketEnrollmentCredential(t *testing.T) {
 		}
 	})
 
+	// An admin token whose create is committed but not yet applied on the
+	// leader: absent before a barrier, an admin token after it.
+	lagging := identity.TokenRecord{ID: "tok_bbbbbbbbbbbb", Name: "late-admin", Role: controlplane.RoleAdmin}
+	cell.mu.Lock()
+	cell.lagging[lagging.ID] = lagging
+	cell.mu.Unlock()
 	t.Run("revoke", func(t *testing.T) {
 		for _, tc := range []struct {
 			name, action, id string
@@ -174,9 +198,10 @@ func TestFleetTicketEnrollmentCredential(t *testing.T) {
 			{"the enrollment token, another action", "node.drain", enrolled.ID, http.StatusForbidden},
 			{"the enrollment token", routetable.EnrollmentCredentialRevokeAction, enrolled.ID, http.StatusNoContent},
 			{"the enrollment token again, gone", routetable.EnrollmentCredentialRevokeAction, enrolled.ID, http.StatusNoContent},
+			{"an admin token the leader has not applied yet", routetable.EnrollmentCredentialRevokeAction, lagging.ID, http.StatusForbidden},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				had := cell.has(tc.id)
+				had := cell.has(tc.id) || tc.id == lagging.ID
 				code, body, _ := call(t, tc.action, http.MethodDelete, "/v1/tokens/"+tc.id, "")
 				if code != tc.want {
 					t.Fatalf("%d %s", code, body)
@@ -205,7 +230,7 @@ func TestFleetTicketEnrollmentCredential(t *testing.T) {
 	want := map[string]int{
 		routetable.EnrollmentCredentialAction + " POST /v1/tokens Forbidden":               5,
 		routetable.EnrollmentCredentialAction + " POST /v1/tokens Created":                 1,
-		routetable.EnrollmentCredentialRevokeAction + " DELETE /v1/tokens/{id} Forbidden":  1,
+		routetable.EnrollmentCredentialRevokeAction + " DELETE /v1/tokens/{id} Forbidden":  2,
 		routetable.EnrollmentCredentialRevokeAction + " DELETE /v1/tokens/{id} No Content": 2,
 	}
 	for k, n := range want {

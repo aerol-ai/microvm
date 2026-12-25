@@ -112,11 +112,13 @@ func (h *handlers) refuseTicketTokenCreate(w http.ResponseWriter, r *http.Reques
 // refuseTicketTokenRevoke answers a ticket's revoke unless the ticket is
 // for EnrollmentCredentialRevokeAction and the token is an enrollment token
 // or gone: a gone token is a 204 that removes nothing, as for any caller.
-// The role comes from this server's token state. The leader serves every
-// ticket call, and its state holds every token whose create returned; a
-// token's role never changes, and an id is never reused. State this
-// server cannot vouch for is a 503, never a guess. It reports whether it
-// answered.
+// The role comes from the token state of this server, the leader, which
+// serves every ticket call. A token's role never changes, and an id is
+// never reused. "Absent" lets the revoke through to a plain delete, so on
+// a cluster it is read again after a Raft barrier: the leader's state can
+// lag a committed create, as just after an election (the ticket term fence
+// makes that unlikely, but does not rule it out). State this server cannot
+// vouch for is a 503, never a guess. It reports whether it answered.
 func (h *handlers) refuseTicketTokenRevoke(w http.ResponseWriter, r *http.Request, id string) bool {
 	access, _ := controlplane.AccessFromContext(r.Context())
 	if access.Principal.Kind != controlplane.PrincipalFleetTicket {
@@ -136,7 +138,39 @@ func (h *handlers) refuseTicketTokenRevoke(w http.ResponseWriter, r *http.Reques
 		h.refuseTicketToken(w, access, "revoke", string(rec.Role))
 		return true
 	}
+	if found || !h.deps.Service.ClusterEnabled() {
+		// A single node's own token store applies a create before it
+		// returns: its "absent" holds.
+		return false
+	}
+	auth, ok := h.deps.Service.Cluster().(authoritativeTokenLookup)
+	if !ok {
+		writeTokenListUnconfirmed(w)
+		return true
+	}
+	held, found, err := auth.LookupTokenAuthoritative(r.Context(), strings.TrimSpace(id))
+	switch {
+	case err != nil:
+		writeTokenListUnconfirmed(w)
+		return true
+	case found && held.Role != controlplane.RoleEnrollment:
+		h.refuseTicketToken(w, access, "revoke", string(held.Role))
+		return true
+	}
 	return false
+}
+
+// authoritativeTokenLookup is Cluster.LookupTokenAuthoritative: a token read
+// after a Raft barrier on the leader.
+type authoritativeTokenLookup interface {
+	LookupTokenAuthoritative(ctx context.Context, id string) (identity.TokenRecord, bool, error)
+}
+
+// writeTokenListUnconfirmed is the 503 for a token list this server could
+// not confirm is current (no barrier, or one that did not complete).
+func writeTokenListUnconfirmed(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "5")
+	apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: this server could not confirm its token list is current, so it cannot tell what the token is; retry")
 }
 
 // ticketAction is the action a fleet ticket caller names, or "".

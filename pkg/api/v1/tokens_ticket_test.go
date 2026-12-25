@@ -1,7 +1,9 @@
 package v1
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/internal/identity"
 	"github.com/aerol-ai/microvm/internal/routetable"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/internal/store"
@@ -189,7 +192,113 @@ func TestFleetTicketTokenRevokeNeedsTheTokenList(t *testing.T) {
 	svc.AttachCluster(stub)
 	caller := ticketCaller(routetable.EnrollmentCredentialRevokeAction)
 	rr := do(t, tokensAs(svc, &caller), http.MethodDelete, "/v1/tokens/tok_aaaaaaaaaaaa", nil)
-	if rr.Code != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") == "" || stub.writes != 0 {
+	// The handler's own 503, not the service's refusal further on.
+	if rr.Code != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") != "5" || stub.writes != 0 ||
+		!strings.Contains(rr.Body.String(), "cannot read the token list yet") {
 		t.Fatalf("%d %q %s, %d writes", rr.Code, rr.Header().Get("Retry-After"), rr.Body.String(), stub.writes)
+	}
+}
+
+// barrierTokenCluster is a cluster server whose plain token read misses
+// what its barrier read finds: a create committed but not yet applied, as
+// on a leader just after an election.
+type barrierTokenCluster struct {
+	*tokenFeedCluster
+	held     identity.TokenRecord // what the barrier read finds; no ID: absent
+	err      error
+	barriers int
+}
+
+func (c *barrierTokenCluster) LookupToken(string) (identity.TokenRecord, bool, bool) {
+	return identity.TokenRecord{}, false, true
+}
+
+func (c *barrierTokenCluster) LookupTokenAuthoritative(_ context.Context, id string) (identity.TokenRecord, bool, error) {
+	c.barriers++
+	if c.err != nil {
+		return identity.TokenRecord{}, false, c.err
+	}
+	return c.held, c.held.ID == id, nil
+}
+
+func (c *barrierTokenCluster) ListAPITokens(context.Context) ([]identity.TokenRecord, error) {
+	return nil, nil
+}
+
+// lookupOnlyCluster has the plain token read and no barrier read.
+type lookupOnlyCluster struct{ *tokenFeedCluster }
+
+func (lookupOnlyCluster) LookupToken(string) (identity.TokenRecord, bool, bool) {
+	return identity.TokenRecord{}, false, true
+}
+
+// On a cluster, "absent" lets a ticket's revoke through only after a
+// barrier: a token the barrier finds with another role is refused, a
+// barrier that fails and a server with no barrier read are a 503, and
+// only a token absent after the barrier reaches the delete.
+func TestFleetTicketTokenRevokeReadsAfterABarrier(t *testing.T) {
+	const id = "tok_bbbbbbbbbbbb"
+	for _, tc := range []struct {
+		name      string
+		held      identity.TokenRecord
+		err       error
+		noBarrier bool
+		want      int
+		body      string
+		writes    int
+	}{
+		{name: "an admin token the barrier brings in", held: identity.TokenRecord{ID: id, Role: controlplane.RoleAdmin}, want: http.StatusForbidden, body: "enrollment tokens only"},
+		{name: "an enrollment token the barrier brings in", held: identity.TokenRecord{ID: id, Role: controlplane.RoleEnrollment}, want: http.StatusNoContent, writes: 1},
+		{name: "absent after the barrier", want: http.StatusNoContent, writes: 1},
+		{name: "a barrier that fails", err: errors.New("barrier down"), want: http.StatusServiceUnavailable, body: "could not confirm its token list"},
+		{name: "a server with no barrier read", noBarrier: true, want: http.StatusServiceUnavailable, body: "could not confirm its token list"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := service.New(config.Config{EnableCluster: true, IdentityEnabled: true, NodeRole: config.NodeRoleServer}, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil, nil, nil, nil, nil, nil)
+			feed := &tokenFeedCluster{Noop: cluster.NewNoop("srv-1", "http://srv-1", "")}
+			stub := &barrierTokenCluster{tokenFeedCluster: feed, held: tc.held, err: tc.err}
+			if tc.noBarrier {
+				svc.AttachCluster(lookupOnlyCluster{feed})
+			} else {
+				svc.AttachCluster(stub)
+			}
+			caller := ticketCaller(routetable.EnrollmentCredentialRevokeAction)
+			rr := do(t, tokensAs(svc, &caller), http.MethodDelete, "/v1/tokens/"+id, nil)
+			if rr.Code != tc.want || !strings.Contains(rr.Body.String(), tc.body) || feed.writes != tc.writes {
+				t.Fatalf("%d %s, %d writes", rr.Code, rr.Body.String(), feed.writes)
+			}
+			if !tc.noBarrier && stub.barriers != 1 {
+				t.Fatalf("%d barrier reads, want 1", stub.barriers)
+			}
+			if tc.writes == 1 && (!feed.last.Delete || feed.last.ID != id) {
+				t.Fatalf("the write: %+v", feed.last)
+			}
+		})
+	}
+}
+
+// A fleet ticket principal without its ticket holds no verb, so the route
+// refuses it; and ticketAction names no action for it.
+func TestFleetTicketWithoutItsTicket(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	svc := service.New(config.Config{IdentityEnabled: true, PATToken: "pat"}, slog.New(slog.NewTextHandler(io.Discard, nil)), st, nil, nil, nil, nil, nil, nil)
+	caller := ticketCaller(routetable.EnrollmentCredentialAction)
+	caller.FleetTicket = nil
+	body := models.CreateAPITokenRequest{Name: "no-ticket", Role: "enrollment", Team: "*", ExpiresIn: "720h"}
+	if rr := do(t, tokensAs(svc, &caller), http.MethodPost, "/v1/tokens", body); rr.Code != http.StatusForbidden {
+		t.Fatalf("a create: %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := do(t, tokensAs(svc, &caller), http.MethodDelete, "/v1/tokens/tok_bbbbbbbbbbbb", nil); rr.Code != http.StatusForbidden {
+		t.Fatalf("a revoke: %d %s", rr.Code, rr.Body.String())
+	}
+	if got := ticketAction(caller); got != "" {
+		t.Fatalf("ticketAction = %q", got)
+	}
+	if got := ticketAction(ticketCaller("node.drain")); got != "node.drain" {
+		t.Fatalf("ticketAction = %q", got)
 	}
 }
