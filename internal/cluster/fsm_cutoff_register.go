@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/raft"
 
@@ -734,9 +735,10 @@ type CutoffOutcomeRecorder interface {
 }
 
 // proposeCutoffRegister proposes one register command on the leader and
-// answers its result.
-func (c *Cluster) proposeCutoffRegister(ctx context.Context, rc CutoffRegisterCommand) (CutoffRegisterResult, error) {
-	cmd := command{Op: opRegisterCutoff, CutoffRegister: &rc}
+// answers its result. stamp is the action log's event for a keep (nil for
+// a worker's batch, which no person makes).
+func (c *Cluster) proposeCutoffRegister(ctx context.Context, rc CutoffRegisterCommand, stamp *ActionLogEvent) (CutoffRegisterResult, error) {
+	cmd := command{Op: opRegisterCutoff, CutoffRegister: &rc, ActionLogStamp: stamp}
 	if b, err := json.Marshal(cmd); err != nil {
 		return CutoffRegisterResult{}, err
 	} else if len(b) > maxCutoffRegisterBytes {
@@ -772,7 +774,16 @@ func (c *Cluster) KeepCutoffCopy(ctx context.Context, by BrakeActor, k CutoffKee
 	if c.cellGenerationMarkerPending() {
 		return CutoffKeepResult{}, ErrCutoffGenerationPending
 	}
-	r, err := c.proposeCutoffRegister(ctx, CutoffRegisterCommand{Keep: &k})
+	// The keep's event, written in its apply when it keeps (a refused keep
+	// is unchanged: CutoffRegisterResult.unchangedForActionLog). A stamp
+	// may ride any op since the action log's gate, so this needs none of
+	// its own.
+	ev := ActionLogEvent{Action: ActionLogUnplacedKeep, Actor: clip(by.label(), maxBrakeByLen), ActorKind: by.Kind,
+		Target: k.SandboxID, Nodes: []string{k.NodeID}, Status: CutoffKeepKept}
+	if call := ActionLogCallFrom(ctx); call != nil {
+		ev.CallID, ev.Route, ev.AssertedBy = call.ID, call.Route, call.AssertedBy
+	}
+	r, err := c.proposeCutoffRegister(ctx, CutoffRegisterCommand{Keep: &k}, c.actionLogStamp(ev, time.Now()))
 	if err != nil {
 		return CutoffKeepResult{}, err
 	}
@@ -863,7 +874,7 @@ func (c *Cluster) RegisterCutoffRows(ctx context.Context, workerID string, rc Cu
 	}
 	if len(send) > 0 || len(rc.Closed) > 0 {
 		rc.Rows = send
-		res, err := c.proposeCutoffRegister(ctx, rc)
+		res, err := c.proposeCutoffRegister(ctx, rc, nil)
 		if err != nil {
 			return CutoffRegisterResult{}, err
 		}

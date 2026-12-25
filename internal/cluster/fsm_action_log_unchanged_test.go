@@ -253,6 +253,8 @@ var actionLogOpAnswers = map[string][]any{
 	"opConfirmRestoredPlacements": {RestoredConfirmResult{}},
 	// A node's held list after a restore (restore_hold_reports.go).
 	"opReportRestoreHolds": {RestoreHoldReportResult{}},
+	// The admin's end of a frozen row's freeze (unplaced_decide.go).
+	"opAdminEndFreeze": {AdminEndFreezeResult{}},
 
 	// A stamp on opActionLog is never read (recordStampedActionLocked):
 	// the entry is the event.

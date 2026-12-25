@@ -134,7 +134,9 @@ const (
 // moves to the next free version when it merges); 48 is a node's held
 // list after a restore, opReportRestoreHolds
 // (restoreHoldReportFSMOpsVersion in restore_hold_reports.go; a
-// placeholder too).
+// placeholder too); 48 is the admin's keep and delete of those rows,
+// opAdminEndFreeze and the holder's route (adminEndFreezeFSMOpsVersion
+// in unplaced_decide.go; a placeholder too).
 // Versions
 // 6 to 8 are the gates in the block above.
 

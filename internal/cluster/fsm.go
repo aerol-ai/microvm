@@ -77,7 +77,8 @@ const (
 	// 70 is opActionLog (fsm_action_log.go); 71 is opUncarryAPITokens
 	// (fsm_token_uncarry.go); 72 is opConfirmRestoredPlacements
 	// (restore_holds.go); 73 is opRegisterCutoff (fsm_cutoff_register.go);
-	// 74 is opReportRestoreHolds (restore_hold_reports.go; a placeholder).
+	// 74 is opReportRestoreHolds (restore_hold_reports.go; a placeholder);
+	// 75 is opAdminEndFreeze (unplaced_decide.go; a placeholder).
 	opRegisterSnapshotNode opCode = 29 // record which node holds a snapshot's image (name → node, cluster-wide)
 	opForgetSnapshotNode   opCode = 30 // drop a snapshot's name → node entry (on delete / node death)
 )
@@ -375,6 +376,8 @@ type command struct {
 	// RestoreHoldReport carries opReportRestoreHolds
 	// (restore_hold_reports.go).
 	RestoreHoldReport *RestoreHoldReport `json:"restore_hold_report,omitempty"`
+	// AdminEndFreeze carries opAdminEndFreeze (unplaced_decide.go).
+	AdminEndFreeze *AdminEndFreeze `json:"admin_end_freeze,omitempty"`
 }
 
 type reservationCommand struct {
@@ -541,6 +544,8 @@ func validateCommandLifecycle(c command) error {
 		return c.RestoredConfirm.validate()
 	case opReportRestoreHolds:
 		return c.RestoreHoldReport.validate()
+	case opAdminEndFreeze:
+		return c.AdminEndFreeze.validate()
 	case opPutVolumeAttach:
 		for _, attachment := range c.VolumeAttachments {
 			if err := requireIncarnation(attachment.SandboxID, attachment.IncarnationID, "volume attachment write"); err != nil {
@@ -2390,6 +2395,8 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		return f.applyConfirmRestoredPlacementsLocked(cmd, now)
 	case opReportRestoreHolds:
 		return f.applyReportRestoreHoldsLocked(cmd)
+	case opAdminEndFreeze:
+		return f.applyAdminEndFreezeLocked(cmd, log, now)
 	case opPutServerSigning:
 		result, err := f.applyPutServerSigningLocked(cmd)
 		if err != nil {
