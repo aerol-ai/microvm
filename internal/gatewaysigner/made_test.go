@@ -311,6 +311,10 @@ func TestSignerRevokeAfterARestore(t *testing.T) {
 	if err != nil || len(l.State.Made) != 0 || len(l.State.Revoked) != MaxRevoked+2 {
 		t.Fatalf("after the revokes: %d made, %d revoked, %v", len(l.State.Made), len(l.State.Revoked), err)
 	}
+	// Readers get the whole list, signed, past MaxRevoked too.
+	if got, err := g.RevokedSince(nil); err != nil || len(got.Revoked) != MaxRevoked+2 || got.Signed == nil {
+		t.Fatalf("the full list readers get: %d tokens, %v", len(got.Revoked), err)
+	}
 }
 
 // P2-2: at the create cap every live made token can still be revoked,
