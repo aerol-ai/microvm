@@ -746,7 +746,8 @@ func k8sHasNameLimits(c *x509.Certificate) bool {
 // name limits would.
 const k8sNameLimitsWhy = "Go refuses every certificate under a CA with name limits whose names include a node:<id> URI, so every node would refuse every other. Use a CA without name limits: the role pins (security.externalCA.rolePins) say which CA may sign which role"
 
-// k8sCAChain is what a CA issuer's Secret holds: its certificates, the
+// k8sCAChain is what a CA issuer's Secret holds: its certificates (its
+// own CA and those above it, k8sCAAncestry), the
 // Secret as "Secret ns/name", and err when they could not be read. ok is
 // false for an issuer that is not a cert-manager CA issuer.
 type k8sCAChain struct {
@@ -830,7 +831,32 @@ func (r *k8sCAReader) read(kind string, spec map[string]any) k8sCAChain {
 		}
 		ch.certs = append(ch.certs, got...)
 	}
+	ch.certs = k8sCAAncestry(ch.certs)
 	return ch
+}
+
+// k8sCAAncestry is certs[0], a CA issuer's own CA, and every CA in certs
+// above it: one whose subject is the issuer of a CA already in, and whose
+// key verifies that CA's signature. ca.crt may be a trust bundle, and a
+// CA in it that signs none of these is in no chain a node's verifier
+// builds, so its name limits or its pin are no finding. Every CA that
+// signs one counts, so both parents of a cross-signed CA do.
+func k8sCAAncestry(certs []*x509.Certificate) []*x509.Certificate {
+	if len(certs) == 0 {
+		return nil
+	}
+	in := func(c *x509.Certificate, list []*x509.Certificate) bool {
+		return slices.ContainsFunc(list, func(o *x509.Certificate) bool { return bytes.Equal(o.Raw, c.Raw) })
+	}
+	out := []*x509.Certificate{certs[0]}
+	for i := 0; i < len(out); i++ {
+		for _, c := range certs {
+			if !in(c, out) && bytes.Equal(out[i].RawIssuer, c.RawSubject) && out[i].CheckSignatureFrom(c) == nil {
+				out = append(out, c)
+			}
+		}
+	}
+	return out
 }
 
 // k8sCANameLimits checks a CA issuer's chain for name limits: a fail row

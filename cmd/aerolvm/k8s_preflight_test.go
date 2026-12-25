@@ -284,6 +284,45 @@ func pfOddRoot(name, issuer string, ownKey bool) *pfKeyedCA {
 	return &pfKeyedCA{cert: c, key: key}
 }
 
+// pfRenamed is a self-signed CA named name on ca's key.
+func pfRenamed(ca *pfKeyedCA, name string) *pfKeyedCA {
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(9), Subject: pkix.Name{CommonName: name}, IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageCertSign, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &ca.key.PublicKey, ca.key)
+	if err != nil {
+		panic(err)
+	}
+	c, err := x509.ParseCertificate(der)
+	if err != nil {
+		panic(err)
+	}
+	return &pfKeyedCA{cert: c, key: ca.key}
+}
+
+// pfCrossSigned is one CA, named name with one key, signed by each parent
+// in turn: a cross-signed CA, one certificate per parent.
+func pfCrossSigned(name string, parents ...*pfKeyedCA) []*pfKeyedCA {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	var out []*pfKeyedCA
+	for i, p := range parents {
+		tmpl := &x509.Certificate{SerialNumber: big.NewInt(int64(i + 2)), Subject: pkix.Name{CommonName: name}, IsCA: true, BasicConstraintsValid: true,
+			KeyUsage: x509.KeyUsageCertSign, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, p.cert, &key.PublicKey, p.key)
+		if err != nil {
+			panic(err)
+		}
+		c, err := x509.ParseCertificate(der)
+		if err != nil {
+			panic(err)
+		}
+		out = append(out, &pfKeyedCA{cert: c, key: key})
+	}
+	return out
+}
+
 type pfKeyedCA struct {
 	cert *x509.Certificate
 	key  *ecdsa.PrivateKey
@@ -673,8 +712,16 @@ func TestK8sPreflightIssuerChains(t *testing.T) {
 		{"data plane CA with name limits", limited("dp"), k8sPreDataPlaneCA, k8sFail,
 			`ClusterIssuer data-plane-ca: "CN=bank ca" in its chain (Secret cert-manager/dp) carries name limits. Go refuses`},
 		{"data plane CA's root with name limits", func(_ *testing.T, f *pfFixture) {
-			f.kube[pfCASecret("dp", "ca")] = pfB64(pfCA("limited root", nil, true))
+			root := pfCA("limited root", nil, true)
+			f.kube[pfCASecret("dp", "tls")], f.kube[pfCASecret("dp", "ca")] = pfB64(pfCA("data plane", root, false)), pfB64(root)
 		}, k8sPreDataPlaneCA, k8sFail, `"CN=limited root" in its chain`},
+		// ca.crt may be a trust bundle: a CA in it above none of the
+		// issuer's own is in no node's chain.
+		{"an unrelated CA with name limits in the bundle", func(_ *testing.T, f *pfFixture) {
+			root := pfCA("bank root", nil, false)
+			f.kube[pfCASecret("dp", "tls")] = pfB64(pfCA("data plane", root, false))
+			f.kube[pfCASecret("dp", "ca")] = pfB64(pfCA("gov root", nil, true), root)
+		}, k8sPreDataPlaneCA, k8sPass, "^ClusterIssuer data-plane-ca is Ready$"},
 		{"data plane CA unreadable", func(_ *testing.T, f *pfFixture) { f.kube[pfCASecret("dp", "tls")] = "!forbidden" },
 			k8sPreDataPlaneCA, k8sWarn, "cannot read its CA's certificates (Secret cert-manager/dp): forbidden. Check that no CA in its chain carries name limits"},
 		{"data plane CA not base64", func(_ *testing.T, f *pfFixture) { f.kube[pfCASecret("dp", "tls")] = "%%%" },
@@ -767,6 +814,48 @@ func TestK8sPreflightIssuerChains(t *testing.T) {
 		}, k8sPreSubCA, k8sFail, `the CA that signs the sub-CA (--root-ca, "CN=bank pinned") is on security.externalCA.rolePins.dataPlane: the orchestrator's sub-CA would sit under your data-plane CA`},
 		{"a data-plane pin elsewhere", func(t *testing.T, f *pfFixture) { pfPinDataPlane(f, pfCA("bank pinned", nil, false)) },
 			k8sPreSubCA, k8sWarn, "ClusterIssuer bank-root: cert-manager's CA issuer drops"},
+		// Only the sub-CA issuer's own chain counts: the data plane's CA as
+		// a stray CA in a ca.crt trust bundle is no finding; a chain
+		// through it is.
+		{"the data plane's CA as a stray in the sub-CA issuer's bundle", func(t *testing.T, f *pfFixture) {
+			dp := pfCA("data plane", nil, false)
+			signer := pfCA("orchestrator signer", nil, false)
+			f.kube[pfCASecret("dp", "tls")] = pfB64(dp)
+			f.kube[pfCASecret("root", "tls")], f.kube[pfCASecret("root", "ca")] = pfB64(signer), pfB64(signer, dp, pfCA("public root", nil, false))
+			pfPinDataPlane(f, dp)
+			f.o.rootCA = pfRootCA(t, 1)
+		}, k8sPreSubCA, k8sPass, "^ClusterIssuer bank-root: cert-manager's CA issuer drops the request's path length 0, so the sub-CA has no path length; the CA that signs the sub-CA has path length 1 (--root-ca), so no CA can sit below the sub-CA$"},
+		{"a chain through the data plane's CA in the sub-CA issuer's bundle", func(t *testing.T, f *pfFixture) {
+			dp := pfCA("data plane", nil, false)
+			f.kube[pfCASecret("dp", "tls")] = pfB64(dp)
+			f.kube[pfCASecret("root", "tls")], f.kube[pfCASecret("root", "ca")] = pfB64(pfCA("orchestrator signer", dp, false)), pfB64(pfCA("public root", nil, false), dp)
+			pfPinDataPlane(f, dp)
+			f.o.rootCA = pfRootCA(t, 1)
+		}, k8sPreSubCA, k8sFail, `subCAIssuerRef is ClusterIssuer bank-root, which signs with "CN=orchestrator signer" in Secret cert-manager/root, which sits under "CN=data plane"`},
+		// A CA counts by name and signature: one with the right name and
+		// another key signs nothing here.
+		{"a pinned CA with the issuer's name but another key", func(t *testing.T, f *pfFixture) {
+			parent := pfCA("bank root", nil, false)
+			impostor := pfCA("bank root", nil, false)
+			f.kube[pfCASecret("root", "tls")], f.kube[pfCASecret("root", "ca")] = pfB64(pfCA("orchestrator signer", parent, false)), pfB64(impostor, parent)
+			pfPinDataPlane(f, impostor)
+		}, k8sPreSubCA, k8sWarn, "ClusterIssuer bank-root: cert-manager's CA issuer drops"},
+		// And one with the right key and another name is no parent: Go's
+		// verifier looks a parent up by its name.
+		{"a pinned CA with the issuer's key but another name", func(t *testing.T, f *pfFixture) {
+			parent := pfCA("bank root", nil, false)
+			alias := pfRenamed(parent, "bank alias")
+			f.kube[pfCASecret("root", "tls")], f.kube[pfCASecret("root", "ca")] = pfB64(pfCA("orchestrator signer", parent, false)), pfB64(alias)
+			pfPinDataPlane(f, alias)
+		}, k8sPreSubCA, k8sWarn, "ClusterIssuer bank-root: cert-manager's CA issuer drops"},
+		// Both parents of a cross-signed CA are above it.
+		{"a pinned second parent of a cross-signed CA", func(t *testing.T, f *pfFixture) {
+			rootX, rootY := pfCA("root x", nil, false), pfCA("root y", nil, false)
+			inter := pfCrossSigned("inter", rootX, rootY)
+			f.kube[pfCASecret("root", "tls")] = pfB64(pfCA("orchestrator signer", inter[0], false))
+			f.kube[pfCASecret("root", "ca")] = pfB64(inter[0], rootX, inter[1], rootY)
+			pfPinDataPlane(f, rootY)
+		}, k8sPreSubCA, k8sFail, `whose chain holds "CN=root y" (Secret cert-manager/root), a CA on security.externalCA.rolePins.dataPlane`},
 		// Beside it under one root, as the docs ask, is no finding.
 		{"the sub-CA issuer's CA beside the data plane's", func(t *testing.T, f *pfFixture) {
 			root := pfCA("bank root", nil, false)
@@ -1395,6 +1484,35 @@ func TestK8sExpandVars(t *testing.T) {
 	} {
 		if got := k8sExpandVars(in, vars); got != want {
 			t.Errorf("k8sExpandVars(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A CA issuer's own CA and those above it, each once, in the order found.
+func TestK8sCAAncestry(t *testing.T) {
+	root := pfCA("root", nil, false)
+	mid := pfCA("mid", root, false)
+	own := pfCA("own", mid, false)
+	stray := pfCA("stray", nil, false)
+	names := func(cs []*x509.Certificate) string {
+		var n []string
+		for _, c := range cs {
+			n = append(n, c.Subject.CommonName)
+		}
+		return strings.Join(n, ",")
+	}
+	for _, tc := range []struct {
+		certs []*x509.Certificate
+		want  string
+	}{
+		{nil, ""},
+		{[]*x509.Certificate{own.cert}, "own"},
+		// ca.crt listed out of order, with a stray and the root twice.
+		{[]*x509.Certificate{own.cert, root.cert, stray.cert, mid.cert, root.cert}, "own,mid,root"},
+		{[]*x509.Certificate{root.cert, root.cert}, "root"},
+	} {
+		if got := names(k8sCAAncestry(tc.certs)); got != tc.want {
+			t.Errorf("%s: got %s, want %s", names(tc.certs), got, tc.want)
 		}
 	}
 }
