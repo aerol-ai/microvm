@@ -110,6 +110,11 @@ func (r *RestoredPlacementsConfirm) validate() error {
 // whole op is skipped when the cell's id is no longer the one the rows
 // were proved under: a confirm proved under one history never ends a
 // freeze in the next (P2-1). It reads only the command and the FSM.
+//
+// Only the hot row changes (Version and UpdatedUnix; the spec and secret
+// handle in the recovery store do not), so it is edited in place, as
+// applySetRunStatesLocked does: no recovery-store read or write per row,
+// and no I/O that could fail half way through a batch.
 func (f *placementFSM) applyConfirmRestoredPlacementsLocked(cmd command, now int64) any {
 	rc := cmd.RestoredConfirm
 	if err := rc.validate(); err != nil {
@@ -122,7 +127,7 @@ func (f *placementFSM) applyConfirmRestoredPlacementsLocked(cmd command, now int
 		return out
 	}
 	for _, row := range rc.Rows {
-		p, exists := f.fullPlacementLocked(row.SandboxID)
+		p, exists := f.placements[row.SandboxID]
 		// A reservation or a delete in flight is not rewritten: each has
 		// its own bookkeeping, and its own op ends it.
 		if !exists || p.IsDeleting() || p.IsReserved() || p.OwnerNodeID != rc.NodeID ||
@@ -132,9 +137,8 @@ func (f *placementFSM) applyConfirmRestoredPlacementsLocked(cmd command, now int
 		}
 		p.Version = f.version
 		p.UpdatedUnix = now
-		if err := f.storePlacementLocked(row.SandboxID, p); err != nil {
-			return err
-		}
+		f.placements[row.SandboxID] = p
+		f.recordPlacementChangeLocked(row.SandboxID, false)
 		out.Confirmed++
 	}
 	return out

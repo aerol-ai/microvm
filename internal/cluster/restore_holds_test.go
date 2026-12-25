@@ -45,39 +45,43 @@ func TestConfirmRestoredPlacementsApply(t *testing.T) {
 		ExpectedOwnerNodeID: "wkr-1", ExpectedOwnerNodeIDSet: true}); got != nil {
 		t.Fatalf("begin delete: %v", got)
 	}
+	if got := applyDenyLogAt(t, f, 6, command{Op: opReserve, SandboxID: "sb-resv", OwnerNodeID: "wkr-1", IncarnationID: "inc-resv"}); got != nil {
+		t.Fatalf("reserve: %v", got)
+	}
 	rows := []RestoredPlacementRow{
 		{SandboxID: "sb-1", IncarnationID: "inc-1", Version: 1},
-		{SandboxID: "sb-2", IncarnationID: "inc-2", Version: 2},     // another owner
-		{SandboxID: "sb-3", IncarnationID: "inc-3", Version: 99},    // changed since the read
-		{SandboxID: "sb-del", IncarnationID: "inc-del", Version: 5}, // a delete in flight
-		{SandboxID: "sb-none", IncarnationID: "inc-x", Version: 1},  // gone
+		{SandboxID: "sb-2", IncarnationID: "inc-2", Version: 2},       // another owner
+		{SandboxID: "sb-3", IncarnationID: "inc-3", Version: 99},      // changed since the read
+		{SandboxID: "sb-del", IncarnationID: "inc-del", Version: 5},   // a delete in flight
+		{SandboxID: "sb-none", IncarnationID: "inc-x", Version: 1},    // gone
+		{SandboxID: "sb-resv", IncarnationID: "inc-resv", Version: 6}, // a reservation
 	}
 	// No cell id yet, then another id than the rows were proved under.
-	if got, ok := applyDenyLogAt(t, f, 6, restoredConfirmCmd("wkr-1", a, rows...)).(RestoredConfirmResult); !ok || got.Skipped != len(rows) || got.Confirmed != 0 {
+	if got, ok := applyDenyLogAt(t, f, 7, restoredConfirmCmd("wkr-1", a, rows...)).(RestoredConfirmResult); !ok || got.Skipped != len(rows) || got.Confirmed != 0 {
 		t.Fatalf("no cell id: %+v", got)
 	}
-	applyDenyLogAt(t, f, 7, genChangeCmd(genBoot(a)))
-	applyDenyLogAt(t, f, 8, genChangeCmd(genRestore(b, a, 3)))
-	if got, _ := applyDenyLogAt(t, f, 9, restoredConfirmCmd("wkr-1", a, rows...)).(RestoredConfirmResult); got.Skipped != len(rows) {
+	applyDenyLogAt(t, f, 8, genChangeCmd(genBoot(a)))
+	applyDenyLogAt(t, f, 9, genChangeCmd(genRestore(b, a, 6)))
+	if got, _ := applyDenyLogAt(t, f, 10, restoredConfirmCmd("wkr-1", a, rows...)).(RestoredConfirmResult); got.Skipped != len(rows) {
 		t.Fatalf("a confirm of the old id: %+v", got)
 	}
 	if p, _ := f.get("sb-1"); p.Version != 1 {
 		t.Fatalf("a confirm of the old id rewrote the row: version %d", p.Version)
 	}
-	got, _ := applyDenyLogAt(t, f, 10, restoredConfirmCmd("wkr-1", b, rows...)).(RestoredConfirmResult)
-	if got.Confirmed != 1 || got.Skipped != 4 {
-		t.Fatalf("confirm = %+v, want 1 confirmed, 4 skipped", got)
+	got, _ := applyDenyLogAt(t, f, 11, restoredConfirmCmd("wkr-1", b, rows...)).(RestoredConfirmResult)
+	if got.Confirmed != 1 || got.Skipped != 5 {
+		t.Fatalf("confirm = %+v, want 1 confirmed, 5 skipped", got)
 	}
-	if p, _ := f.get("sb-1"); p.Version != 10 || p.OwnerNodeID != "wkr-1" || p.IncarnationID != "inc-1" {
+	if p, _ := f.get("sb-1"); p.Version != 11 || p.OwnerNodeID != "wkr-1" || p.IncarnationID != "inc-1" {
 		t.Fatalf("the confirmed row: %+v", p)
 	}
-	for id, v := range map[string]uint64{"sb-2": 2, "sb-3": 3} {
+	for id, v := range map[string]uint64{"sb-2": 2, "sb-3": 3, "sb-resv": 6} {
 		if p, _ := f.get(id); p.Version != v {
 			t.Fatalf("a skipped row %s moved to version %d", id, p.Version)
 		}
 	}
 	// The same op again (a retry, a replay): the version no longer matches.
-	if got, _ := applyDenyLogAt(t, f, 11, restoredConfirmCmd("wkr-1", b, rows[0])).(RestoredConfirmResult); got.Confirmed != 0 {
+	if got, _ := applyDenyLogAt(t, f, 12, restoredConfirmCmd("wkr-1", b, rows[0])).(RestoredConfirmResult); got.Confirmed != 0 {
 		t.Fatalf("a repeated confirm: %+v", got)
 	}
 
@@ -100,7 +104,7 @@ func TestConfirmRestoredPlacementsApply(t *testing.T) {
 		if err := validateCommandLifecycle(cmd); !errors.Is(err, ErrRestoredConfirmInvalid) {
 			t.Errorf("%s: proposer check %v", name, err)
 		}
-		if err := asError(applyDenyLogAt(t, f, 12, cmd)); !errors.Is(err, ErrRestoredConfirmInvalid) {
+		if err := asError(applyDenyLogAt(t, f, 13, cmd)); !errors.Is(err, ErrRestoredConfirmInvalid) {
 			t.Errorf("%s: apply %v", name, err)
 		}
 	}
@@ -218,31 +222,55 @@ func TestConfirmRestoredPlacementsThroughRaft(t *testing.T) {
 	}
 }
 
-// putFailsRecoveryStore reads as the store it wraps and refuses every write.
-type putFailsRecoveryStore struct{ placementRecoveryStore }
+// noIORecoveryStore counts every read and refuses every write of the store
+// it wraps.
+type noIORecoveryStore struct {
+	placementRecoveryStore
+	gets, puts *int
+}
 
-func (putFailsRecoveryStore) Put(string, placementRecovery) (string, error) {
+func (s noIORecoveryStore) Put(string, placementRecovery) (string, error) {
+	*s.puts++
 	return "", errors.New("forced put failure")
 }
 
-// A row the apply cannot store fails the op, on every replica the same
-// way: the recovery store is part of the FSM's state.
-func TestConfirmRestoredPlacementsStoreFailure(t *testing.T) {
+func (s noIORecoveryStore) Get(ref string) (placementRecovery, bool, error) {
+	*s.gets++
+	return s.placementRecoveryStore.Get(ref)
+}
+
+// The confirm changes only the hot row, in place (review P3-1): no
+// recovery-store read or write per row, so no I/O can fail a batch half
+// way, and the burst after a restore does no file work in Apply. The spec
+// stays where it was.
+func TestConfirmRestoredPlacementsDoesNoRecoveryIO(t *testing.T) {
 	a, b := genID('a'), genID('b')
 	f := newPlacementFSM()
-	if got := applyDenyLogAt(t, f, 1, command{Op: opPlace, SandboxID: "sb-spec", OwnerNodeID: "wkr-1", IncarnationID: "inc-1",
-		Spec: &models.CreateSandboxRequest{Image: "x"}}); got != nil {
-		t.Fatalf("place: %v", got)
+	for i, id := range []string{"sb-1", "sb-2", "sb-3"} {
+		if got := applyDenyLogAt(t, f, uint64(i+1), command{Op: opPlace, SandboxID: id, OwnerNodeID: "wkr-1", IncarnationID: "inc-" + id,
+			Spec: &models.CreateSandboxRequest{Image: "x"}}); got != nil {
+			t.Fatalf("place %s: %v", id, got)
+		}
 	}
-	applyDenyLogAt(t, f, 2, genChangeCmd(genBoot(a)))
-	applyDenyLogAt(t, f, 3, genChangeCmd(genRestore(b, a, 1)))
+	applyDenyLogAt(t, f, 4, genChangeCmd(genBoot(a)))
+	applyDenyLogAt(t, f, 5, genChangeCmd(genRestore(b, a, 3)))
 	if f.recoveryStore == nil {
 		t.Fatal("the FSM has no recovery store to wrap")
 	}
-	f.recoveryStore = putFailsRecoveryStore{f.recoveryStore}
-	got := applyDenyLogAt(t, f, 4, restoredConfirmCmd("wkr-1", b, RestoredPlacementRow{SandboxID: "sb-spec", IncarnationID: "inc-1", Version: 1}))
-	if err, ok := got.(error); !ok || !strings.Contains(err.Error(), "forced put failure") {
-		t.Fatalf("a confirm the store refuses = %v", got)
+	var gets, puts int
+	f.recoveryStore = noIORecoveryStore{f.recoveryStore, &gets, &puts}
+	var rows []RestoredPlacementRow
+	for i, id := range []string{"sb-1", "sb-2", "sb-3"} {
+		rows = append(rows, RestoredPlacementRow{SandboxID: id, IncarnationID: "inc-" + id, Version: uint64(i + 1)})
+	}
+	got, _ := applyDenyLogAt(t, f, 6, restoredConfirmCmd("wkr-1", b, rows...)).(RestoredConfirmResult)
+	if got.Confirmed != 3 || gets != 0 || puts != 0 {
+		t.Fatalf("confirm = %+v with %d reads and %d writes; want 3 confirmed, no I/O", got, gets, puts)
+	}
+	for _, id := range []string{"sb-1", "sb-2", "sb-3"} {
+		if p, ok := f.get(id); !ok || p.Version != 6 || p.Spec == nil || p.Spec.Image != "x" {
+			t.Fatalf("%s after the confirm: %+v", id, p)
+		}
 	}
 }
 
