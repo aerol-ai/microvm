@@ -10,8 +10,8 @@ package hostport
 // So a port whose rules go is owed a flush until one works. Every path
 // that removes rules owes the port BEFORE it deletes them, writing the
 // file first (write-ahead), and flushes what is owed after; a failure, or
-// a crash in between, leaves it owed, and the next call or boot flushes it
-// again.
+// a crash in between, leaves it owed, and the next call, the retry loop
+// (owed_retry.go) or the next boot flushes it again.
 //
 // A port that gets a target again leaves the set without a flush. Its old
 // flows do not move to the new target: a conntrack entry keeps the DNAT it
@@ -164,7 +164,7 @@ func (f *Forwarder) flushPort(hp int) error {
 func (f *Forwarder) flushFailedLocked(hp int, err error) error {
 	if f.log != nil && f.now().Sub(f.owedLogged) >= owedLogEvery {
 		f.owedLogged = f.now()
-		f.log.Warn("conntrack flush failed; the host port stays owed and the next removal or boot flushes it again",
+		f.log.Warn("conntrack flush failed; the host port stays owed and is flushed again later",
 			"host_port", hp, "owed", len(f.owed), "error", err)
 	}
 	return fmt.Errorf("hostport: flush conntrack hp=%d: %w", hp, err)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -368,7 +369,7 @@ func TestKernelForwarderTakesOwedFlushes(t *testing.T) {
 	var log []string
 	flagOffNode(t, true, newKernelRules(t, &log), nil)
 	rec := &levelRecorder{}
-	f, ok := newHostPortForwarder(cfg, slog.New(rec)).(*hostport.Forwarder)
+	f, ok := newHostPortForwarder(t.Context(), cfg, slog.New(rec)).(*hostport.Forwarder)
 	if !ok {
 		t.Fatal("no kernel forwarder")
 	}
@@ -387,6 +388,48 @@ func TestKernelForwarderTakesOwedFlushes(t *testing.T) {
 	}
 	if _, err := os.Stat(hostPortOwedPath(cfg)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the owed file stayed: %v", err)
+	}
+}
+
+// The kernel forwarder retries its owed flushes in the background for as
+// long as the daemon runs (#2129), on both paths that build one: routing on
+// (newHostPortForwarder) and SB_HOSTPORT_FORWARDING=false with rules to
+// remove (staleHostPortRules).
+func TestKernelForwarderRetriesOwedFlushes(t *testing.T) {
+	type start struct {
+		ctx context.Context
+		f   *hostport.Forwarder
+	}
+	var starts []start
+	prev := startOwedRetries
+	startOwedRetries = func(ctx context.Context, f *hostport.Forwarder) { starts = append(starts, start{ctx, f}) }
+	t.Cleanup(func() { startOwedRetries = prev })
+	var log []string
+	flagOffNode(t, true, newKernelRules(t, &log), nil)
+	cfg := config.Config{DBPath: filepath.Join(t.TempDir(), "state.db")}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	f, ok := newHostPortForwarder(ctx, cfg, logger).(*hostport.Forwarder)
+	if !ok {
+		t.Fatal("no kernel forwarder")
+	}
+	if len(starts) != 1 || starts[0].f != f {
+		t.Fatalf("%d retry loops started, want 1 for the forwarder", len(starts))
+	}
+	cancel()
+	if starts[0].ctx.Err() == nil {
+		t.Fatal("the retry loop does not stop with the daemon's context")
+	}
+
+	if err := writeBypassMarker(ingressRoutingMarkerPath(cfg), true); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := staleHostPortRules(t.Context(), cfg, nil, logger).(staleRulesForwarder); !ok {
+		t.Fatal("no stale-rules forwarder with the marker set")
+	}
+	if len(starts) != 2 || starts[1].ctx.Err() != nil {
+		t.Fatalf("%d retry loops started, want a second one for the stale rules", len(starts))
 	}
 }
 

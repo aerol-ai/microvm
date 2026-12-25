@@ -29,7 +29,7 @@ tests:
               instance: "ing1:21212"
             exp_annotations:
               summary: "sandboxd owes conntrack flushes for removed host ports"
-              description: "ing1:21212: some raw-TCP host ports lost their forwarding rules, but the kernel's tracked connections for them could not be flushed, so connections that were open then may still reach their old destination. sandboxd tries again on the next removal of the port and on every boot, and does not turn ingress proxy routing on or off until the flush works. Look for 'conntrack flush failed' in the sandboxd log."
+              description: "ing1:21212: some raw-TCP host ports lost their forwarding rules, but the kernel's tracked connections for them could not be flushed, so connections that were open then may still reach their old destination. sandboxd tries again while it runs (every 30 seconds at first, up to every 10 minutes), on the next removal of the port and on every boot; a change of ingress proxy routing that failed on it waits for the next boot. Look for 'conntrack flush failed' in the sandboxd log."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/slo-breach.md#owed-conntrack-flushes"
       - eval_time: 50m
         alertname: SandboxdHostPortFlushOwed
