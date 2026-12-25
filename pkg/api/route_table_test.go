@@ -106,7 +106,8 @@ var orchestratorRoutes = map[routetable.Listener][]string{
 
 // fleetTicketRoutes are the admin routes a fleet manager's ticket opens
 // (Phase 5 item 6), with the action its ticket must name. Placement
-// deletes, token admin (except a server join token) and the deletes of
+// deletes, token admin (except a server join token and the enrollment
+// credential, which the handlers limit a ticket to) and the deletes of
 // gateways and workers stay with the customer's admin, so none of them
 // is here: the three server-node rows take a ticket for a server only
 // (serverNodeRoutes). A new entry gives Aerol a power on every
@@ -127,6 +128,8 @@ var fleetTicketRoutes = map[string]string{
 	"PUT /v1/cluster/upgrade/files/{sha256}":      "rollout.upload-file",
 	"POST /v1/cluster/leader/transfer":            "cluster.leader-transfer",
 	"POST /v1/cluster/join-tokens":                "cluster.server-join-token",
+	"POST /v1/tokens":                             "cluster.enrollment-credential",
+	"DELETE /v1/tokens/{id}":                      "cluster.enrollment-credential-revoke",
 	"DELETE /v1/cluster/nodes/{id}":               "server.delete",
 	"POST /v1/cluster/nodes/{id}/gone":            "server.gone",
 	"DELETE /v1/cluster/members/{id}":             "server.remove",

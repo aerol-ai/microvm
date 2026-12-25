@@ -10,6 +10,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/identity"
+	"github.com/aerol-ai/microvm/internal/routetable"
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
@@ -43,6 +44,9 @@ func (h *handlers) createToken(w http.ResponseWriter, r *http.Request) {
 		apihttp.WriteError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
+	if h.refuseTicketTokenCreate(w, r, req.Role) {
+		return
+	}
 	created, err := h.deps.Service.CreateAPIToken(r.Context(), req)
 	if err != nil {
 		apihttp.WriteStoreAwareError(h.deps.Logger, w, err)
@@ -69,7 +73,8 @@ func (h *handlers) listTokens(w http.ResponseWriter, r *http.Request) {
 // never silently "revoked"; a well-formed one that is gone is a 204. On a
 // remote cell's gateway or worker the service takes it here, as a create.
 func (h *handlers) revokeToken(w http.ResponseWriter, r *http.Request) {
-	if h.refuseNodeTokenWrite(w, r, "an API token revoke") || h.forwardTokenWrite(w, r) {
+	if h.refuseNodeTokenWrite(w, r, "an API token revoke") || h.forwardTokenWrite(w, r) ||
+		h.refuseTicketTokenRevoke(w, r, r.PathValue("id")) {
 		return
 	}
 	if err := h.deps.Service.RevokeAPIToken(r.Context(), r.PathValue("id")); err != nil {
@@ -77,6 +82,78 @@ func (h *handlers) revokeToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// A fleet ticket on the token routes (routetable.EnrollmentCredentialAction)
+// makes or revokes the enrollment credential and nothing else. The edge took
+// the ticket only for the route's own action; these checks run again here,
+// apart from the row, so a change to the row alone cannot let a ticket make
+// or remove any other token. Any other token could act for the customer's
+// people, and the ticket's api record and Aerol's action log name the
+// action, so they would say what did not happen. The ticket names the exact
+// request, so a refusal is the fleet manager's mistake: the ticket is
+// spent, and the fleet manager signs a new one.
+
+// refuseTicketTokenCreate answers a ticket's create unless the ticket is
+// for EnrollmentCredentialAction and the token's role is enrollment. It
+// reports whether it answered.
+func (h *handlers) refuseTicketTokenCreate(w http.ResponseWriter, r *http.Request, role string) bool {
+	access, _ := controlplane.AccessFromContext(r.Context())
+	if access.Principal.Kind != controlplane.PrincipalFleetTicket {
+		return false
+	}
+	if ticketAction(access) == routetable.EnrollmentCredentialAction && strings.TrimSpace(role) == string(controlplane.RoleEnrollment) {
+		return false
+	}
+	h.refuseTicketToken(w, access, "make", role)
+	return true
+}
+
+// refuseTicketTokenRevoke answers a ticket's revoke unless the ticket is
+// for EnrollmentCredentialRevokeAction and the token is an enrollment token
+// or gone: a gone token is a 204 that removes nothing, as for any caller.
+// The role comes from this server's token state. The leader serves every
+// ticket call, and its state holds every token whose create returned; a
+// token's role never changes, and an id is never reused. State this
+// server cannot vouch for is a 503, never a guess. It reports whether it
+// answered.
+func (h *handlers) refuseTicketTokenRevoke(w http.ResponseWriter, r *http.Request, id string) bool {
+	access, _ := controlplane.AccessFromContext(r.Context())
+	if access.Principal.Kind != controlplane.PrincipalFleetTicket {
+		return false
+	}
+	if ticketAction(access) != routetable.EnrollmentCredentialRevokeAction {
+		h.refuseTicketToken(w, access, "revoke", "")
+		return true
+	}
+	rec, found, fresh := h.deps.Service.APITokenLookup().LookupToken(strings.TrimSpace(id))
+	switch {
+	case !fresh:
+		w.Header().Set("Retry-After", "5")
+		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: this server cannot read the token list yet, so it cannot tell what the token is; retry")
+		return true
+	case found && rec.Role != controlplane.RoleEnrollment:
+		h.refuseTicketToken(w, access, "revoke", string(rec.Role))
+		return true
+	}
+	return false
+}
+
+// ticketAction is the action a fleet ticket caller names, or "".
+func ticketAction(a controlplane.Access) string {
+	if a.FleetTicket == nil {
+		return ""
+	}
+	return a.FleetTicket.Action
+}
+
+// refuseTicketToken writes a ticket's 403 on the token routes.
+func (h *handlers) refuseTicketToken(w http.ResponseWriter, a controlplane.Access, what, role string) {
+	if h.deps.Logger != nil {
+		h.deps.Logger.Warn("refused a token "+what+" for a fleet ticket", "principal", a.Principal.ID, "action", ticketAction(a), "role", role)
+	}
+	apihttp.WriteError(w, http.StatusForbidden, "a fleet ticket makes and revokes enrollment tokens only (actions "+
+		routetable.EnrollmentCredentialAction+" and "+routetable.EnrollmentCredentialRevokeAction+"); other tokens are the customer's admin's to "+what)
 }
 
 // tokenUncarryRequest is the body of POST /v1/cluster/tokens/uncarry: the
