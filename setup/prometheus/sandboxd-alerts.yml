@@ -1991,7 +1991,7 @@ groups:
           component: cell-generation
         annotations:
           summary: "a node keeps refusing answers that carry no cell generation id"
-          description: "{{ $labels.instance }} has refused peer answers with no cell generation id for 15 minutes. It holds the cell's id, and takes a server's answer only under that id, so the peer is a server outside the cell's Raft, or a call that must skip the rule takes it: calls to gateways skip it by design, and when they do not, sandbox tokens are not signed and workers refuse API tokens."
+          description: "{{ $labels.instance }} has refused peer answers with no cell generation id for 15 minutes. It holds the cell's id, and takes a server's answer only under that id, so the peer is a server outside the cell's Raft or on an older build, or a call that must skip the rule takes it: calls to gateways skip it by design, and when they do not, sandbox tokens are not signed and workers refuse API tokens."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#answers-refused-sandboxdcellgenerationanswersrefused"
       - alert: SandboxdCellGenerationResetStuck
         expr: max by (instance, key) (aerolvm_cluster_generation_resetting) > 0

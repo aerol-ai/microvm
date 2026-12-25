@@ -178,3 +178,49 @@ func TestCellGenerationLeaderWakeAndHistory(t *testing.T) {
 		t.Fatalf("history after the marker: %+v", h)
 	}
 }
+
+// TestCellGenerationFirstIDWaitsForEveryServer pins why a rolling upgrade
+// from a build without ids raises no "no_header" refusals: the cell takes
+// its first id only once every server can stamp it. With the active
+// version below the gate, the leader's pass proposes no first id, so no
+// worker or gateway can confirm one, and each takes every answer
+// unstamped; once the gate opens, the next pass writes it.
+func TestCellGenerationFirstIDWaitsForEveryServer(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	c, cleanup := newTestCluster(t, "ldr-gen-first", true, nil)
+	defer cleanup()
+	waitForLeader(t, c, 10*time.Second)
+	waitCellGeneration(t, c, 10*time.Second)
+	// The loop already wrote this cell's first id. Stop it and take the id
+	// out of the copy, so the passes below run on a cell with none, as a
+	// cell does mid-upgrade.
+	c.cellGen.stop()
+	c.fsm.mu.Lock()
+	c.fsm.cellGen.History = nil
+	c.fsm.mu.Unlock()
+	ctx := context.Background()
+	pass := func() {
+		t.Helper()
+		c.cellGen.done.Store(false)
+		if err := c.ensureCellGeneration(ctx); err != nil {
+			t.Fatalf("pass: %v", err)
+		}
+	}
+	proposed := expvarMapValue(cellGenerationProposals, "bootstrap")
+
+	c.fsm.activeFV.Store(cellGenerationFSMOpsVersion - 1)
+	pass()
+	if _, ok := c.fsm.cellGenerationCurrent(); ok || c.cellGen.done.Load() || expvarMapValue(cellGenerationProposals, "bootstrap") != proposed {
+		t.Fatalf("gate closed: history %+v, done %v", c.fsm.cellGenerationHistory(), c.cellGen.done.Load())
+	}
+
+	c.fsm.activeFV.Store(cellGenerationFSMOpsVersion)
+	pass()
+	cur, ok := c.fsm.cellGenerationCurrent()
+	if !ok || !validCellGenerationID(cur.ID) || cur.Reason != CellGenerationBootstrap || !c.cellGen.done.Load() ||
+		expvarMapValue(cellGenerationProposals, "bootstrap") != proposed+1 {
+		t.Fatalf("gate open: %+v, done %v", cur, c.cellGen.done.Load())
+	}
+}

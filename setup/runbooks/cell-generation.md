@@ -182,10 +182,23 @@ steps for older builds say.
 
 `aerolvm_cluster_generation_refused_total{key="no_header"}` has risen for
 15 minutes. The node holds the cell's id, and it takes a server's answer
-only when the answer names that id. An answer with no id comes from a
-server outside the cell's Raft: an old server that was never removed, or
-a server restored without `sandboxd restore`. The node sends the call to
-the next server, so calls still work while one good server answers.
+only when the answer names that id. The node sends the call to the next
+server, so calls still work while one good server answers. An answer with
+no id has three causes:
+
+- **A server outside the cell's Raft:** an old server that was never
+  removed, or a server restored without `sandboxd restore`.
+- **A server rolled back to a build from before cell generation ids**
+  (v0.7.x) after the cell took its id. That build stamps no answer.
+- **A node that runs ahead of its servers** in an upgrade between two
+  builds that both have ids. A server answers a route it does not know
+  with `404`, and that answer carries no id. Upgrade the servers before
+  the gateways and workers. `aerolvm upgrade apply` and the Kubernetes
+  operator already do: servers first, then gateways, then workers.
+
+An upgrade from a build before ids does not fire this alert. The cell
+takes its first id only when every server runs a build that stamps it,
+and until then no node holds an id, so every answer is taken.
 
 Calls to gateways skip this rule on purpose. A gateway holds no Raft state
 and names no id. If this build or a later one sends gateway calls through
@@ -197,7 +210,9 @@ had read no revoked list refuses every API token (`401`
 1. Find the peer in the node's log: the failed call names the server.
 2. If it is a server, check that it is a member of the cell:
    `aerolvm cluster-info`. Remove a server that is not.
-3. If the failed calls are the node's calls to gateways (key reads, token
+3. Check each server's build: `aerolvm upgrade status`. Bring a server
+   that runs an older build than the nodes up to theirs.
+4. If the failed calls are the node's calls to gateways (key reads, token
    signing), this is a bug in the build: report it with the node's log.
 
 ## Reset stuck (`SandboxdCellGenerationResetStuck`)

@@ -35,7 +35,7 @@ tests:
               instance: "wkr1:21212"
             exp_annotations:
               summary: "a node keeps refusing answers that carry no cell generation id"
-              description: "wkr1:21212 has refused peer answers with no cell generation id for 15 minutes. It holds the cell's id, and takes a server's answer only under that id, so the peer is a server outside the cell's Raft, or a call that must skip the rule takes it: calls to gateways skip it by design, and when they do not, sandbox tokens are not signed and workers refuse API tokens."
+              description: "wkr1:21212 has refused peer answers with no cell generation id for 15 minutes. It holds the cell's id, and takes a server's answer only under that id, so the peer is a server outside the cell's Raft or on an older build, or a call that must skip the rule takes it: calls to gateways skip it by design, and when they do not, sandbox tokens are not signed and workers refuse API tokens."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#answers-refused-sandboxdcellgenerationanswersrefused"
       - eval_time: 45m
         alertname: SandboxdCellGenerationAnswersRefused
