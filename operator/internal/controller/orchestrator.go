@@ -21,6 +21,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
+	"github.com/aerol-ai/microvm/pkg/enrollwire"
 )
 
 // BYOC shapes of a cell (plans/managed-sandbox-plane.md Phase 2 items 2
@@ -415,6 +416,10 @@ func remoteCredentials(ctx context.Context, rd client.Reader, c *v1.AerolCluster
 	}
 	var s corev1.Secret
 	if err := rd.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: name}, &s); err != nil {
+		if enrollmentMode(c) && apierrors.IsNotFound(err) && c.Status.Enrollment != nil && c.Status.Enrollment.State == string(enrollwire.StateLinked) {
+			// Linked: the token is spent and no trade brings it back.
+			return Credentials{}, fmt.Errorf("the enrollment credential: %w. The enrollment token it was traded for is spent: restore Secret %s from your backup, or ask Aerol for a new enrollment credential and put it there under key %q", err, name, EnrollmentTokenKey)
+		}
 		return Credentials{}, fmt.Errorf("the enrollment credential: %w", err)
 	}
 	tok := strings.TrimSpace(string(s.Data[EnrollmentTokenKey]))

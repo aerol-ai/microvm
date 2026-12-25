@@ -599,9 +599,11 @@ spec:
                           operator trades it at enrollURL (pkg/enrollwire): it has your root
                           sign the orchestrator's sub-CA (through subCAIssuerRef, or a
                           person), hands it back, and gets the enrollment credential, which
-                          it keeps in the Secret <cluster>-enrollment. The token is spent at
-                          the cell's first link; after that the operator never reads this
-                          Secret again, and it may be deleted. With it,
+                          it keeps in the Secret <cluster>-enrollment: keep that Secret, as
+                          the token cannot be traded twice. The token is spent at the cell's
+                          first link; after that the operator trades no token, reads this
+                          Secret only to say once that a new token there changes nothing,
+                          and the Secret may be deleted. With it,
                           security.externalCA.rolePins.orchestrator may be empty: the
                           operator pins the sub-CA it had signed (Secret
                           <cluster>-orchestrator-sub-ca).

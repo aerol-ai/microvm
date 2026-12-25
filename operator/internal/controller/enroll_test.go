@@ -82,6 +82,16 @@ func newEnrollRig(t *testing.T, edit func(*v1.AerolCluster), objs ...client.Obje
 	return g
 }
 
+// keepSubCA puts a signed sub-CA where the trade keeps it: a test that
+// starts past CSRHandedOut has its pin.
+func (g *enrollRig) keepSubCA(t *testing.T) {
+	t.Helper()
+	if err := g.cl.Create(context.Background(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: OrchestratorSubCASecret(g.c.Name), Namespace: testNS},
+		Data: map[string][]byte{SubCAKeyCertificate: []byte(g.signed(t, nil))}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // pass runs one enrollment pass, a minute after the last.
 func (g *enrollRig) pass(t *testing.T) (bool, time.Duration) {
 	t.Helper()
@@ -230,7 +240,7 @@ func TestEnrollmentThroughTheIssuer(t *testing.T) {
 	}
 	cr := &crs[0]
 	usages, _, _ := unstructured.NestedStringSlice(cr.Object, "spec", "usages")
-	if strings.Join(usages, ",") != "cert sign,crl sign,server auth,client auth" {
+	if strings.Join(usages, ",") != "digital signature,cert sign,crl sign,server auth,client auth" { // enrollwire.SubCAKeyUsage
 		t.Fatalf("usages = %v", usages)
 	}
 	id := csrID(g.p.CSR)
@@ -366,6 +376,7 @@ func TestEnrollmentKeepsTheLoginOnly(t *testing.T) {
 	login := &enrollwire.ACMEDNSLogin{Username: "u-1", Password: "pw-very-secret", Subdomain: "s-1", FullDomain: "s-1.acme.aerol.example"}
 	started := func(t *testing.T, g *enrollRig, domain string) {
 		t.Helper()
+		g.keepSubCA(t)
 		if err := g.svc.Update(enrollToken, func(e *enrolltest.Enrollment) {
 			e.State, e.ACMEDNS, e.Domain, e.Credential = enrollwire.StateCellStarting, login, domain, "cred-1"
 		}); !err {
@@ -563,6 +574,7 @@ func TestEnrollmentWithNoPathLength(t *testing.T) {
 // and the same token again says nothing.
 func TestEnrollmentTokenAfterLink(t *testing.T) {
 	g := newEnrollRig(t, nil)
+	g.keepSubCA(t)
 	g.svc.Update(enrollToken, func(e *enrolltest.Enrollment) { e.State, e.Credential = enrollwire.StateCellStarting, "cred" })
 	g.pass(t)
 	if d := secretData(t, g.cl, EnrollmentCredentialSecret(g.c.Name)); string(d[tradedTokenKey]) != tokenHash(enrollToken) {
@@ -618,6 +630,9 @@ func TestEnrollmentCallFailures(t *testing.T) {
 		{"rate limited", &enrollwire.Error{Code: enrollwire.CodeRateLimited, Message: "slow down", RetryAfter: 2 * time.Minute}, 2 * time.Minute, "Unreachable", "slow down"},
 		{"unavailable, no time", &enrollwire.Error{Code: enrollwire.CodeUnavailable, Message: "maintenance"}, enrollRetry, "Unreachable", "maintenance"},
 		{"wrong state", &enrollwire.Error{Code: enrollwire.CodeWrongState, Message: "moved on"}, enrollRetry, "Unreachable", "moved on"},
+		// A missing or changed bearer is not a dead token: asked again.
+		{"bad request", &enrollwire.Error{Code: enrollwire.CodeBadRequest, Message: "no enrollment token reached the service"}, enrollRetry, "BadRequest", "such as a proxy"},
+		{"a wait past the wire's bound", &enrollwire.Error{Code: enrollwire.CodeUnavailable, Message: "down", RetryAfter: 5 * time.Hour}, enrollwire.MaxRetryAfter, "Unreachable", "down"},
 		{"the network", errors.New("dial tcp: connection refused"), enrollRetry, "Unreachable", "connection refused"},
 		{"an expired reservation", &enrollwire.Error{Code: enrollwire.CodeReservationExpired, Message: "gone"}, enrollRefusedRetry, "TokenRefused", "Get a new enrollment token"},
 	} {
@@ -640,7 +655,7 @@ func TestEnrollmentCallFailures(t *testing.T) {
 		if _, after := g.pass(t); after != enrollRefusedRetry {
 			t.Fatalf("after = %v", after)
 		}
-		if cond := g.enrolled(t); cond.Reason != "SubCARefused" || !strings.Contains(cond.Message, "does not end at the root") {
+		if cond := g.enrolled(t); cond.Reason != "SubCARefused" || !strings.Contains(cond.Message, "does not end at the root") || !strings.Contains(cond.Message, "then delete Secret prod-orchestrator-sub-ca") {
 			t.Fatalf("condition = %+v", cond)
 		}
 		if ev := subCAEvents(g.r); len(ev) != 1 || !strings.Contains(ev[0], "EnrollmentRefused") {
@@ -657,4 +672,118 @@ func TestEnrollmentCallFailures(t *testing.T) {
 			t.Fatalf("condition = %+v", cond)
 		}
 	})
+}
+
+// tokenCellRig is a whole token cell whose service answers CellStarting,
+// with the sub-CA kept or not.
+func tokenCellRig(t *testing.T, keepSubCA bool) (*ClusterReconciler, *fakeAPI, client.Client, *enrolltest.Fake) {
+	t.Helper()
+	p := enrolltest.NewPKI(t)
+	objs := tokenSecrets(p)
+	for _, s := range dataRingSecrets() {
+		objs = append(objs, s)
+	}
+	if keepSubCA {
+		objs = append(objs, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: OrchestratorSubCASecret("prod"), Namespace: testNS},
+			Data: map[string][]byte{SubCAKeyCertificate: []byte(p.SignBack(t, nil).Certificate)}})
+	}
+	r, api, cl := clusterRig(t, tokenCluster(p), objs...)
+	svc := &enrolltest.Fake{}
+	svc.Add(enrollToken, enrolltest.Enrollment{State: enrollwire.StateCellStarting, Credential: "cred-1", CABundle: enrolltest.PEM(p.Root)})
+	r.Enroll = func(string) (enrollwire.Service, error) { return svc, nil }
+	step := time.Duration(0)
+	r.Now = func() time.Time { step += time.Hour; return time.Now().Add(step) }
+	return r, api, cl, svc
+}
+
+func clusterNow(t *testing.T, cl client.Client) *v1.AerolCluster {
+	t.Helper()
+	var c v1.AerolCluster
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: "prod"}, &c); err != nil {
+		t.Fatal(err)
+	}
+	return &c
+}
+
+// After Linked the credential's Secret goes: the cell says so and how to
+// get it back (the token is spent), and checks again at the usual pace,
+// not every second.
+func TestEnrollmentLinkedCredentialGone(t *testing.T) {
+	ctx := context.Background()
+	r, _, cl, svc := tokenCellRig(t, true)
+	if _, err := r.Reconcile(ctx, reconcileReq()); err != nil {
+		t.Fatal(err)
+	}
+	svc.Link(enrollToken)
+	if _, err := r.Reconcile(ctx, reconcileReq()); err != nil {
+		t.Fatal(err)
+	}
+	if got := clusterNow(t, cl).Status.Enrollment.State; got != "Linked" {
+		t.Fatalf("state = %q", got)
+	}
+	_ = cl.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: EnrollmentCredentialSecret("prod"), Namespace: testNS}})
+	calls := callsOf(svc)
+	for range 2 {
+		res, err := r.Reconcile(ctx, reconcileReq())
+		if err != nil || res.RequeueAfter != 10*time.Second {
+			t.Fatalf("reconcile = %+v, %v", res, err)
+		}
+	}
+	c := clusterNow(t, cl)
+	cond := meta.FindStatusCondition(c.Status.Conditions, CondOrchestratorReachable)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "NoEnrollmentCredential" || !strings.Contains(cond.Message, "is spent: restore Secret prod-enrollment") {
+		t.Fatalf("OrchestratorReachable = %+v", cond)
+	}
+	if callsOf(svc) != calls {
+		t.Fatal("traded after Linked")
+	}
+}
+
+// The credential without the pin (the sub-CA's Secret lost): no API
+// client, no node, and a condition that says what to restore.
+func TestEnrollmentHoldsWithoutThePin(t *testing.T) {
+	ctx := context.Background()
+	r, api, cl, _ := tokenCellRig(t, false)
+	res, err := r.Reconcile(ctx, reconcileReq())
+	if err != nil || res.RequeueAfter != enrollRetry {
+		t.Fatalf("reconcile = %+v, %v", res, err)
+	}
+	if len(api.clients) != 0 || len(nodesByRole(t, cl)) != 0 {
+		t.Fatalf("ran without the pin: %d clients, nodes %v", len(api.clients), nodesByRole(t, cl))
+	}
+	c := clusterNow(t, cl)
+	if cond := meta.FindStatusCondition(c.Status.Conditions, CondEnrolled); cond == nil || cond.Reason != "NoOrchestratorPin" || !strings.Contains(cond.Message, "Secret prod-orchestrator-sub-ca") {
+		t.Fatalf("Enrolled = %+v", cond)
+	}
+	var cm corev1.ConfigMap
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: CAPinsConfigMap("prod")}, &cm); !apierrors.IsNotFound(err) {
+		t.Fatalf("pins file: %v", err)
+	}
+}
+
+// A Secret of the same name that the cell did not make is never taken
+// over: nothing is kept, and the condition says which and why.
+func TestEnrollmentLeavesOthersSecrets(t *testing.T) {
+	for _, name := range []string{DefaultACMEDNSLoginSecret, "prod-enrollment"} {
+		t.Run(name, func(t *testing.T) {
+			theirs := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNS}, Data: map[string][]byte{"mine": []byte("x")}}
+			g := newEnrollRig(t, nil, theirs)
+			g.svc.Update(enrollToken, func(e *enrolltest.Enrollment) {
+				e.State, e.Credential = enrollwire.StateCellStarting, "cred"
+				e.ACMEDNS = &enrollwire.ACMEDNSLogin{Username: "u", Password: "p", Subdomain: "s", FullDomain: "s.acme.example"}
+			})
+			if ready, _ := g.pass(t); ready {
+				t.Fatal("ready")
+			}
+			if cond := g.enrolled(t); cond.Reason != "Refused" || !strings.Contains(cond.Message, "Secret aerolvm-system/"+name+" is there and is not this cell's") {
+				t.Fatalf("condition = %+v", cond)
+			}
+			if d := secretData(t, g.cl, name); string(d["mine"]) != "x" || len(d) != 1 {
+				t.Fatalf("their Secret changed: %v", d)
+			}
+			if _, err := getSecret(g.cl, "prod-enrollment"); name != "prod-enrollment" && !apierrors.IsNotFound(err) {
+				t.Fatal("a credential was kept")
+			}
+		})
+	}
 }

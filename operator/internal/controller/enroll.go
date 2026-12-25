@@ -194,6 +194,14 @@ func (r *ClusterReconciler) reconcileEnrollment(ctx context.Context, c *v1.Aerol
 			}
 		}
 	}
+	if ready && len(rolePins(c).Orchestrator) == 0 {
+		// The credential without the pin: the sub-CA's Secret is gone (a
+		// restore that missed it). No node starts unpinned.
+		r.setCondition(c, CondEnrolled, metav1.ConditionFalse, "NoOrchestratorPin", fmt.Sprintf(
+			"Secret %s, the orchestrator sub-CA your root signed, is missing, so the orchestrator has no role pin and no gateway or worker starts. Restore it from your backup, or put the sub-CA's hash in security.externalCA.rolePins.orchestrator",
+			OrchestratorSubCASecret(c.Name)))
+		return false, enrollRetry
+	}
 	return ready, after
 }
 
@@ -217,7 +225,10 @@ func (r *ClusterReconciler) tradeEnrollment(ctx context.Context, c *v1.AerolClus
 	if enrollwire.State(st.State) == enrollwire.StateLinked {
 		r.setCondition(c, CondEnrolled, metav1.ConditionTrue, string(enrollwire.StateLinked), "a gateway linked to the cell; the enrollment token is spent")
 		r.noteTokenAfterLink(ctx, c)
-		return cred, 0
+		// Ready even with the credential gone: no trade can bring it
+		// back, and remoteCredentials says so (NoEnrollmentCredential)
+		// rather than the cell stopping with no word.
+		return true, 0
 	}
 	tok, why := r.enrollmentToken(ctx, c)
 	if why != "" {
@@ -252,7 +263,7 @@ func (r *ClusterReconciler) enrollAnswer(ctx context.Context, c *v1.AerolCluster
 	c.Status.Enrollment.State = string(ans.State)
 	after := enrollRetry
 	if ans.RetryAfterSeconds > 0 {
-		after = time.Duration(ans.RetryAfterSeconds) * time.Second
+		after = retryAfter(time.Duration(ans.RetryAfterSeconds) * time.Second)
 	}
 	say := func(msg string) {
 		if ans.Failure != "" {
@@ -298,19 +309,35 @@ func (r *ClusterReconciler) enrollCallFailed(c *v1.AerolCluster, what string, er
 		r.setCondition(c, CondEnrolled, metav1.ConditionFalse, "TokenRefused", why)
 		return enrollRefusedRetry
 	case enrollwire.CodeSubCARefused:
-		why := what + ": " + e.Error()
+		// The kept sub-CA is sent again on every pass, so the operator
+		// signs nothing new until a person clears it.
+		why := what + ": " + e.Error() + fmt.Sprintf(". Fix what it names in your issuer or the certificate, then delete Secret %s (and the CertificateRequest %s-sub-ca-enroll-*, or the signed.pem in Secret %s) so the operator has the sub-CA signed again",
+			OrchestratorSubCASecret(c.Name), c.Name, SubCAEnrollmentSecret(c.Name))
 		r.enrollEvent(c, "enroll-sub-ca/"+e.Message, corev1.EventTypeWarning, "EnrollmentRefused", why)
 		r.setCondition(c, CondEnrolled, metav1.ConditionFalse, "SubCARefused", why)
 		return enrollRefusedRetry
+	case enrollwire.CodeBadRequest:
+		// Not a dead token: the request did not arrive as sent, most
+		// likely a proxy that drops the Authorization header. Asked again.
+		why := what + ": " + e.Error() + ". Check that nothing between this cluster and the enrollment URL changes the request, such as a proxy; the operator asks again"
+		r.enrollEvent(c, "enroll-bad-request/"+e.Message, corev1.EventTypeWarning, "EnrollmentFailing", why)
+		r.setCondition(c, CondEnrolled, metav1.ConditionFalse, "BadRequest", why)
+		return enrollRetry
 	case enrollwire.CodeRateLimited, enrollwire.CodeUnavailable:
 		r.setCondition(c, CondEnrolled, metav1.ConditionFalse, "Unreachable", what+": "+e.Error())
 		if e.RetryAfter > 0 {
-			return e.RetryAfter
+			return retryAfter(e.RetryAfter)
 		}
 		return enrollRetry
 	}
 	r.setCondition(c, CondEnrolled, metav1.ConditionFalse, "Unreachable", what+": "+e.Error())
 	return enrollRetry
+}
+
+// retryAfter is the service's wait, at most enrollwire.MaxRetryAfter: the
+// wire refuses more, and a wait past it would hold a cell for no reason.
+func retryAfter(d time.Duration) time.Duration {
+	return min(d, enrollwire.MaxRetryAfter)
 }
 
 // enrollWait is how long until the next trade may go; enrollNext sets it.
@@ -444,21 +471,15 @@ func (r *ClusterReconciler) storeEnrollment(ctx context.Context, c *v1.AerolClus
 	if ans.Domain != "" && ans.Domain != own {
 		return fmt.Sprintf("the enrollment service holds edge domain %s for this data plane, but edge.domain is %q: set edge.domain to the domain Aerol's console gave you", ans.Domain, own)
 	}
-	cred := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: EnrollmentCredentialSecret(c.Name), Namespace: c.Namespace}}
-	if err := r.apply(ctx, c, cred, func() {
-		cred.Labels = clusterLabels(c)
-		cred.Type = corev1.SecretTypeOpaque
-		cred.Data = map[string][]byte{EnrollmentTokenKey: []byte(ans.Credential), tradedTokenKey: []byte(tokenHash(tok))}
-		if ans.CABundle != "" {
-			cred.Data[CABundleKey] = []byte(ans.CABundle)
-		}
-	}); err != nil {
-		return "cannot write Secret " + cred.Name + ": " + err.Error()
-	}
+	// The login first: a refused one leaves no credential, so the next
+	// pass trades again and says the same.
 	if l := ans.ACMEDNS; l != nil {
 		name := c.Annotations[AnnotationEdgeACMEDNSLogin]
 		if name == "" {
 			name = DefaultACMEDNSLoginSecret
+		}
+		if why := r.secretNotOurs(ctx, c, name); why != "" {
+			return why + ": the acme-dns login from the enrollment goes there. Move it out of the way, or name another Secret in edge.acmeDNS.loginSecret"
 		}
 		login := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: c.Namespace}}
 		if err := r.apply(ctx, c, login, func() {
@@ -472,7 +493,39 @@ func (r *ClusterReconciler) storeEnrollment(ctx context.Context, c *v1.AerolClus
 			return "cannot write Secret " + name + ", the acme-dns login: " + err.Error()
 		}
 	}
+	cred := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: EnrollmentCredentialSecret(c.Name), Namespace: c.Namespace}}
+	if why := r.secretNotOurs(ctx, c, cred.Name); why != "" {
+		return why + ": the credential from the enrollment goes there. Move it out of the way"
+	}
+	if err := r.apply(ctx, c, cred, func() {
+		cred.Labels = clusterLabels(c)
+		cred.Type = corev1.SecretTypeOpaque
+		cred.Data = map[string][]byte{EnrollmentTokenKey: []byte(ans.Credential), tradedTokenKey: []byte(tokenHash(tok))}
+		if ans.CABundle != "" {
+			cred.Data[CABundleKey] = []byte(ans.CABundle)
+		}
+	}); err != nil {
+		return "cannot write Secret " + cred.Name + ": " + err.Error()
+	}
 	return ""
+}
+
+// secretNotOurs says why the operator will not write Secret name: it is
+// there and this cell does not control it, so a person or another
+// controller made it. A write would take it over, and deleting the
+// AerolCluster would then delete it. "" when the Secret is absent or ours.
+func (r *ClusterReconciler) secretNotOurs(ctx context.Context, c *v1.AerolCluster, name string) string {
+	var s corev1.Secret
+	err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: name}, &s)
+	switch {
+	case apierrors.IsNotFound(err):
+		return ""
+	case err != nil:
+		return fmt.Sprintf("cannot read Secret %s: %v", name, err)
+	case metav1.IsControlledBy(&s, c):
+		return ""
+	}
+	return fmt.Sprintf("Secret %s/%s is there and is not this cell's (no owner reference to it), and the operator does not overwrite it", c.Namespace, name)
 }
 
 // enrollSignSubCA has the customer's root sign the CSR and hands the
@@ -592,7 +645,7 @@ func (r *ClusterReconciler) enrollByHand(ctx context.Context, c *v1.AerolCluster
 		}
 		s.Data = want.Data
 	}
-	ask := fmt.Sprintf("the orchestrator's sub-CA must be signed by a person (%s). Have your root sign the CSR in Secret %s/%s, key %s, as a CA certificate for at most a year with path length 0, extended key usage server and client authentication only, and no name limits; then put the PEM certificate, followed by any CA between it and your root, in key %s of the same Secret",
+	ask := fmt.Sprintf("the orchestrator's sub-CA must be signed by a person (%s). Have your root sign the CSR in Secret %s/%s, key %s, as a CA certificate for at most a year with path length 0, key usage digital signature, certificate sign and CRL sign, extended key usage server and client authentication only, and no name limits; then put the PEM certificate, followed by any CA between it and your root, in key %s of the same Secret",
 		why, c.Namespace, name, subCAKeyCSR, subCAKeySigned)
 	signed := s.Data[subCAKeySigned]
 	if len(signed) == 0 {
