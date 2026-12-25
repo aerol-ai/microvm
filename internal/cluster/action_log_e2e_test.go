@@ -52,6 +52,10 @@ var actionLogNotOnAServer = map[string]string{
 	"POST /v1/cluster/gateway-signer/approval-key/rotate": "a signer gateway (#2119)",
 	"POST /v1/cluster/gateway-signer/reset/ack":           "a signer gateway (#2140)",
 	"POST /v1/identity/keys/rotate":                       "the customer's gateways, which keep the cloud-identity keys",
+	// The identity-file approvals sign with the approval key, which only
+	// a signer gateway holds; the cell's write is the gateway's call.
+	"POST /v1/identity/signin/proposals/{id}/approve": "a signer gateway (#2168)",
+	"POST /v1/identity/signin/helm/approve":           "a signer gateway (#2168)",
 }
 
 // TestActionLogEveryInApplyRouteLogsInItsApply is the full stack: the
