@@ -174,6 +174,21 @@ func TestCopyArchive(t *testing.T) {
 			t.Cleanup(func() { _ = os.Chmod(filepath.Join(dir, "x"), 0o700) })
 			return ""
 		}},
+		{name: "a data folder it cannot make", free: size, want: "permission denied", setup: func(t *testing.T, root string) string {
+			readOnly(t, filepath.Join(root, "var"))
+			return ""
+		}},
+		{name: "a data folder it cannot write", free: size, want: "permission denied", setup: func(t *testing.T, root string) string {
+			readOnly(t, filepath.Join(root, "var", "lib", "sandboxd"))
+			return ""
+		}},
+		// The folder is swapped for one that is not the restore's own after
+		// the free space is asked: nothing is copied, and the folders the
+		// copy made are gone.
+		{name: "a copy folder that is not the restore's own", free: size, want: "is not a folder only this restore can open", during: func(t *testing.T, _ string) {
+			geteuid = func() int { return os.Geteuid() + 1 }
+			t.Cleanup(func() { geteuid = os.Geteuid })
+		}},
 		{name: "not a file", free: size, want: "is not a file", setup: func(t *testing.T, _ string) string {
 			return t.TempDir()
 		}},
@@ -299,6 +314,10 @@ func TestOpenUnlinked(t *testing.T) {
 		{name: "a folder anyone may read", make: mkdir(0o755), want: notOurs},
 		{name: "a folder the group may write", make: mkdir(0o720), want: notOurs},
 		{name: "a folder another user owns", make: mkdir(0o700), other: true, want: notOurs},
+		// Its own, but with no write bit: the check passes, the create fails.
+		{name: "a folder of its own it cannot write", want: "make ", make: func(t *testing.T, dir string) {
+			readOnly(t, dir)
+		}},
 		{name: "a link to a 0700 folder", want: "open ", make: func(t *testing.T, dir string) {
 			other := filepath.Join(t.TempDir(), "elsewhere")
 			if err := os.Mkdir(other, 0o700); err != nil {
@@ -334,6 +353,22 @@ func TestOpenUnlinked(t *testing.T) {
 			}
 		})
 	}
+}
+
+// readOnly makes dir, then takes away its write bit for the test. Root
+// writes there anyway, so the test is skipped as root.
+func readOnly(t *testing.T, dir string) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root writes in a read-only folder")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
 }
 
 func TestFreeBytes(t *testing.T) {

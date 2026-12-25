@@ -566,7 +566,7 @@ func TestBootstrapRunsAgainAfterACrash(t *testing.T) {
 	}
 	want := settled(t, clean)
 	crash := errors.New("killed")
-	for _, step := range []string{"checked", "marked", "restored", "rehomed", "verified", "peers"} {
+	for _, step := range []string{"copied", "checked", "marked", "restored", "rehomed", "verified", "peers"} {
 		t.Run(step, func(t *testing.T) {
 			dst := t.TempDir()
 			o := b.opts(t)
@@ -581,7 +581,7 @@ func TestBootstrapRunsAgainAfterACrash(t *testing.T) {
 				t.Fatalf("err = %v, want the crash", err)
 			}
 			lib := filepath.Join(dst, "var", "lib", "sandboxd")
-			if step == "checked" {
+			if step == "copied" || step == "checked" {
 				if got := tree(t, dst); len(got) != 1 {
 					t.Fatalf("a crash before the marker wrote %v", got)
 				}
