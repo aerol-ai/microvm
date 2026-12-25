@@ -476,12 +476,62 @@ func (f *Forwarder) PruneUnasserted() error {
 	return f.reconcileLocked(desired)
 }
 
+// Clear removes every rule of ours and creates nothing: no chain, no jump,
+// no ip_forward change. A node that no longer forwards host ports
+// (SB_HOSTPORT_FORWARDING=false) calls it for the rules an earlier boot
+// wrote. Left in place they would keep sending each host port to the owner
+// it had then, and host ports are reused, so a connection could reach
+// another sandbox than its link names. A chain that is not there holds
+// nothing to remove.
+func (f *Forwarder) Clear() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	stale, err := f.deleteUndesiredLocked(nil, true)
+	if err != nil {
+		return err
+	}
+	f.rules = map[int]Target{}
+	f.foreign, f.foreignRead = nil, true
+	return f.flushLocked(stale)
+}
+
 func (f *Forwarder) reconcileLocked(desired map[int]Target) error {
+	stale, err := f.deleteUndesiredLocked(desired, false)
+	if err != nil {
+		return err
+	}
+	next := make(map[int]Target, len(desired))
+	for hp, t := range desired {
+		if err := f.ensureRulesLocked(hp, t); err != nil {
+			return err
+		}
+		next[hp] = t
+	}
+	f.rules = next
+	// The kernel now holds exactly desired: nothing foreign is left.
+	f.foreign, f.foreignRead = nil, true
+	return f.flushLocked(stale)
+}
+
+// deleteUndesiredLocked deletes every rule of ours that desired does not
+// hold, and returns the host ports that lost all their rules. With
+// skipMissing, a chain that does not exist is skipped (Clear); otherwise
+// the chains were just ensured, and listing one that is gone fails.
+func (f *Forwarder) deleteUndesiredLocked(desired map[int]Target, skipMissing bool) (map[int]bool, error) {
 	stale := map[int]bool{}
 	for _, c := range []struct{ table, chain string }{{"nat", ChainNAT}, {"nat", ChainPost}, {"filter", ChainFwd}} {
+		if skipMissing {
+			ok, err := f.b.ChainExists(c.table, c.chain)
+			if err != nil {
+				return nil, fmt.Errorf("hostport: check chain %s/%s: %w", c.table, c.chain, err)
+			}
+			if !ok {
+				continue
+			}
+		}
 		rules, err := f.b.List(c.table, c.chain)
 		if err != nil {
-			return fmt.Errorf("hostport: list %s/%s: %w", c.table, c.chain, err)
+			return nil, fmt.Errorf("hostport: list %s/%s: %w", c.table, c.chain, err)
 		}
 		for _, r := range rules {
 			spec, hp, ours := parseRule(r, c.chain)
@@ -496,33 +546,30 @@ func (f *Forwarder) reconcileLocked(desired map[int]Target) error {
 				continue
 			}
 			if err := f.b.Delete(c.table, c.chain, spec...); err != nil {
-				return fmt.Errorf("hostport: delete stale %s/%s %q: %w", c.table, c.chain, r, err)
+				return nil, fmt.Errorf("hostport: delete stale %s/%s %q: %w", c.table, c.chain, r, err)
 			}
 			if _, keep := desired[hp]; !keep {
 				stale[hp] = true
 			}
 		}
 	}
-	next := make(map[int]Target, len(desired))
-	for hp, t := range desired {
-		if err := f.ensureRulesLocked(hp, t); err != nil {
-			return err
-		}
-		next[hp] = t
+	return stale, nil
+}
+
+// flushLocked drops the tracked connections of the host ports that lost
+// their rules, so an open flow does not keep its old destination.
+func (f *Forwarder) flushLocked(stale map[int]bool) error {
+	if f.flush == nil {
+		return nil
 	}
-	f.rules = next
-	// The kernel now holds exactly desired: nothing foreign is left.
-	f.foreign, f.foreignRead = nil, true
-	if f.flush != nil {
-		ports := make([]int, 0, len(stale))
-		for hp := range stale {
-			ports = append(ports, hp)
-		}
-		sort.Ints(ports)
-		for _, hp := range ports {
-			if err := f.flush(hp); err != nil {
-				return fmt.Errorf("hostport: flush conntrack hp=%d: %w", hp, err)
-			}
+	ports := make([]int, 0, len(stale))
+	for hp := range stale {
+		ports = append(ports, hp)
+	}
+	sort.Ints(ports)
+	for _, hp := range ports {
+		if err := f.flush(hp); err != nil {
+			return fmt.Errorf("hostport: flush conntrack hp=%d: %w", hp, err)
 		}
 	}
 	return nil

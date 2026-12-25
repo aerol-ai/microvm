@@ -61,8 +61,10 @@ var errCaddyLacksL4Route = errors.New("Caddy answers without the aerolvm_route l
 // IngressRoutingOptions wires the routing mode.
 type IngressRoutingOptions struct {
 	Static caddy.StaticRouteSpec
-	// Forwarder is required: under the flag no Caddy tcp-port servers
-	// remain, so without kernel forwarding raw TCP exposures would go dark.
+	// Forwarder is required unless SB_HOSTPORT_FORWARDING=false: under the
+	// flag no Caddy tcp-port servers remain, so without kernel forwarding
+	// raw TCP exposures through this node go dark. A node with the setting
+	// false (a Kubernetes gateway, which publishes no host ports) takes that.
 	Forwarder HostPortForwarder
 	// RedirectAddr is the listener that REDIRECTed host ports land on (wake
 	// and WASM/isolate mediator targets), on workers. It must listen on

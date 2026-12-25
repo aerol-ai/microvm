@@ -2,9 +2,13 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
@@ -73,11 +77,20 @@ func startIngressRouting(ctx context.Context, cfg config.Config, svc routingServ
 		return b // a pure server node serves no sandbox traffic
 	}
 	engageFwd := fwd
-	if _, unserved := fwd.(unservedForwarder); unserved {
+	switch f := fwd.(type) {
+	case unservedForwarder:
 		// No forwarder to engage with; the refusal below still rolls back
 		// an earlier boot's routing, which fails while the helper cannot
 		// remove its rules, and is retried next boot.
 		engageFwd = nil
+	case staleRulesForwarder:
+		// SB_HOSTPORT_FORWARDING=false after a boot that may have written
+		// rules: they go before routing engages without a forwarder, or
+		// routing does not engage, and the marker stays for the next boot.
+		engageFwd = nil
+		if err := f.clear(); err != nil {
+			return b.refused(ctx, svc, fmt.Errorf("SB_HOSTPORT_FORWARDING=false, and the host-port rules an earlier boot wrote could not be removed: %w", err))
+		}
 	}
 	routing, err := svc.StartIngressProxyRouting(ctx, service.IngressRoutingOptions{
 		Static: caddy.StaticRouteSpec{
@@ -90,28 +103,33 @@ func startIngressRouting(ctx context.Context, cfg config.Config, svc routingServ
 		RedirectAddr: fmt.Sprintf(":%d", cfg.HostPortRedirectPort),
 	})
 	if err != nil {
-		logger.Error("ingress proxy routing refused; keeping per-sandbox Caddy routes", "error", err)
-		// A previous boot engaged, so Caddy still holds the static routes and
-		// no per-sandbox ones. Without the responder and router those
-		// static routes fall back to nothing. Put the per-sandbox routes back
-		// now, exactly as a flag-off boot would.
-		// A refusal because this process is shutting down (bootstrap restarts
-		// sandboxd back to back) is not a verdict on the node: leave Caddy
-		// alone, and the next process engages.
-		if ctx.Err() != nil {
-			return b
-		}
-		if readBypassMarker(b.marker) {
-			if rerr := svc.RollbackIngressProxyRouting(ctx, fwd); rerr != nil {
-				logger.Error("ingress proxy routing rollback after a refused engage failed; will retry next boot", "error", rerr)
-				return b
-			}
-			b.writeMarker(false)
-		}
-		return b
+		return b.refused(ctx, svc, err)
 	}
 	b.routing = routing
 	b.writeMarker(true)
+	return b
+}
+
+// refused keeps the node on per-sandbox Caddy routes after a refused
+// engage. If a previous boot engaged, Caddy still holds the static routes
+// and no per-sandbox ones. Without the responder and router those static
+// routes fall back to nothing. So the per-sandbox routes go back now,
+// exactly as a flag-off boot would put them.
+func (b *ingressRoutingBoot) refused(ctx context.Context, svc routingService, err error) *ingressRoutingBoot {
+	b.logger.Error("ingress proxy routing refused; keeping per-sandbox Caddy routes", "error", err)
+	// A refusal because this process is shutting down (bootstrap restarts
+	// sandboxd back to back) is not a verdict on the node: leave Caddy
+	// alone, and the next process engages.
+	if ctx.Err() != nil {
+		return b
+	}
+	if readBypassMarker(b.marker) {
+		if rerr := svc.RollbackIngressProxyRouting(ctx, b.fwd); rerr != nil {
+			b.logger.Error("ingress proxy routing rollback after a refused engage failed; will retry next boot", "error", rerr)
+			return b
+		}
+		b.writeMarker(false)
+	}
 	return b
 }
 
@@ -164,15 +182,12 @@ func (b *ingressRoutingBoot) writeMarker(v bool) {
 // remove its rules. Otherwise nil without probing iptables, so a node the
 // flag does not apply to (macOS local mode has no iptables) logs no warning
 // about a feature it is not using. In privilege mode split (helper set)
-// the root helper writes the rules (splitHostPortForwarder).
+// the root helper writes the rules (splitHostPortForwarder). Under
+// SB_HOSTPORT_FORWARDING=false it only removes old rules
+// (staleHostPortRules).
 func hostPortForwarderFor(ctx context.Context, cfg config.Config, helper *rootclient.Client, logger *slog.Logger) service.HostPortForwarder {
 	if cfg.HostPortForwardingOff {
-		// SB_HOSTPORT_FORWARDING=false (a Kubernetes gateway, no root):
-		// this node never writes kernel rules, so it gets no forwarder.
-		// Routing engages without one, and an earlier boot's marker rolls
-		// back with no kernel step, so it is cleared instead of failing on
-		// every boot.
-		return nil
+		return staleHostPortRules(ctx, cfg, helper, logger)
 	}
 	if !cfg.IngressProxyRouting && !readBypassMarker(ingressRoutingMarkerPath(cfg)) {
 		return nil
@@ -219,6 +234,89 @@ func (u unservedForwarder) Ensure(int, hostport.Target) error       { return u.e
 func (u unservedForwarder) Remove(int) error                        { return u.err }
 func (u unservedForwarder) PruneUnasserted() error                  { return u.err }
 func (u unservedForwarder) Reconcile(map[int]hostport.Target) error { return u.err }
+
+// staleHostPortRules is the forwarder under SB_HOSTPORT_FORWARDING=false.
+// This node writes no host-port rules, and routing engages without a
+// forwarder. But an earlier boot with forwarding on may have written some
+// (a machine ingress that turned the flag off), and nothing else removes
+// them: they would keep sending each host port to the owner it had then,
+// and host ports are reused. So when they can exist, the forwarder is a
+// staleRulesForwarder, which removes them before routing engages and on a
+// rollback. It is nil when they cannot exist:
+//   - no marker: rules are written only while routing is engaged, and a
+//     rollback that removed them cleared the marker;
+//   - no CAP_NET_ADMIN (a Kubernetes gateway): this process could never
+//     write them, and its boot never touches iptables.
+//
+// In privilege mode split the root helper wrote them and removes them.
+func staleHostPortRules(ctx context.Context, cfg config.Config, helper *rootclient.Client, logger *slog.Logger) service.HostPortForwarder {
+	if !readBypassMarker(ingressRoutingMarkerPath(cfg)) {
+		return nil
+	}
+	if helper != nil {
+		fwd := splitHostPortForwarder(ctx, cfg, helper, logger)
+		if fwd == nil {
+			return nil
+		}
+		return staleRulesForwarder{clear: func() error { return fwd.Reconcile(nil) }}
+	}
+	if !processHasNetAdmin() {
+		return nil
+	}
+	backend, err := newIPTablesBackend()
+	if err != nil {
+		return staleRulesForwarder{clear: func() error {
+			return fmt.Errorf("iptables is unavailable: %w", err)
+		}}
+	}
+	return staleRulesForwarder{clear: hostport.New(backend, hostport.FlushConntrack).Clear}
+}
+
+// staleRulesForwarder removes the host-port rules an earlier boot wrote,
+// and writes none: Reconcile(nil), the rollback's call, runs clear, and
+// every other call fails. startIngressRouting runs clear before routing
+// engages and engages without a forwarder. While clear fails, routing does
+// not engage and the marker stays, so a later boot tries again.
+type staleRulesForwarder struct{ clear func() error }
+
+var errHostPortForwardingOff = errors.New("this node writes no host-port rules (SB_HOSTPORT_FORWARDING=false)")
+
+func (staleRulesForwarder) Ensure(int, hostport.Target) error { return errHostPortForwardingOff }
+func (staleRulesForwarder) Remove(int) error                  { return errHostPortForwardingOff }
+func (staleRulesForwarder) PruneUnasserted() error            { return errHostPortForwardingOff }
+func (s staleRulesForwarder) Reconcile(desired map[int]hostport.Target) error {
+	if len(desired) != 0 {
+		return errHostPortForwardingOff
+	}
+	return s.clear()
+}
+
+// newIPTablesBackend is a seam over hostport.NewIPTablesBackend (tests
+// replace it with an in-memory table).
+var newIPTablesBackend = hostport.NewIPTablesBackend
+
+// processHasNetAdmin says whether this process holds CAP_NET_ADMIN, which
+// writing iptables rules needs. False where /proc cannot say (not Linux).
+// A seam: tests set it.
+var processHasNetAdmin = func() bool {
+	status, err := os.ReadFile("/proc/self/status")
+	return err == nil && capEffHas(string(status), capNetAdmin)
+}
+
+// capNetAdmin is CAP_NET_ADMIN's bit (linux/capability.h).
+const capNetAdmin = 12
+
+// capEffHas reads the effective capability set from a /proc/<pid>/status
+// text and says whether it holds bit.
+func capEffHas(status string, bit uint) bool {
+	for _, line := range strings.Split(status, "\n") {
+		if v, ok := strings.CutPrefix(line, "CapEff:"); ok {
+			set, err := strconv.ParseUint(strings.TrimSpace(v), 16, 64)
+			return err == nil && set&(1<<bit) != 0
+		}
+	}
+	return false
+}
 
 // newHostPortForwarder returns the kernel forwarder, or nil where iptables
 // is unavailable. It returns an interface, never a typed nil, so the
