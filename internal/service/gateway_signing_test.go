@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -86,6 +87,10 @@ type cellState struct {
 	racer     *cluster.GatewayKeys
 	publishes int
 	cellReads int
+	// gatewayReads is each gateway read's revoked_mark, and
+	// gatewayRevoked the number of revoked tokens its answer sent.
+	gatewayReads   []string
+	gatewayRevoked []int
 	// tamper, when set, changes the claims a worker sent before a gateway
 	// signs them: a gateway that answers with a good token for other
 	// claims.
@@ -148,16 +153,28 @@ func (c *cellView) FetchGatewayKeys(context.Context) (cluster.GatewayKeys, error
 	return c.st.record, nil
 }
 
-func (c *cellView) FetchGatewayKeysFromGateways(context.Context) (cluster.GatewayKeys, error) {
+func (c *cellView) FetchGatewayKeysFromGateways(_ context.Context, revokedAfter string) (cluster.GatewayKeysAnswer, error) {
 	c.st.mu.Lock()
 	gs := c.st.gateways
+	c.st.gatewayReads = append(c.st.gatewayReads, revokedAfter)
 	c.st.mu.Unlock()
+	var after *gatewaysigner.RevokedMark
+	if revokedAfter != "" {
+		m, err := gatewaysigner.ParseRevokedMark(revokedAfter)
+		if err != nil {
+			return cluster.GatewayKeysAnswer{}, err
+		}
+		after = &m
+	}
 	for _, g := range gs {
-		if rec, signer, err := g.GatewayKeysFromSigner(); signer && err == nil {
+		if rec, signer, err := g.GatewayKeysFromSigner(after); signer && err == nil {
+			c.st.mu.Lock()
+			c.st.gatewayRevoked = append(c.st.gatewayRevoked, len(rec.Revoked))
+			c.st.mu.Unlock()
 			return rec, nil
 		}
 	}
-	return cluster.GatewayKeys{}, cluster.ErrNoGateway
+	return cluster.GatewayKeysAnswer{}, cluster.ErrNoGateway
 }
 
 func (c *cellView) PublishGatewayKeys(_ context.Context, k cluster.GatewayKeys) (cluster.GatewayKeys, error) {
@@ -340,6 +357,25 @@ func entryFor(t *testing.T, ring *secrets.Cipher, k otherKey, gen uint64) []byte
 	return raw
 }
 
+// entryUses is the use of each entry of rec, in order, checked under the
+// ring's keys.
+func entryUses(t *testing.T, ring *secrets.Cipher, rec cluster.GatewayKeys) []signedkey.Use {
+	t.Helper()
+	keys, err := signing.NewKeySet(ring.RingVerifyKeys()...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uses := make([]signedkey.Use, 0, len(rec.Entries))
+	for _, raw := range rec.Entries {
+		e, _, err := signedkey.VerifyFor(keys, []signedkey.Use{signedkey.UseSandboxToken, signedkey.UseApproval}, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		uses = append(uses, e.Use)
+	}
+	return uses
+}
+
 func refusedCount(reason string) int64 { return mapCount(gatewayKeysRefused, reason) }
 
 // mapCount is the value under key in an expvar map of counters, 0 when
@@ -360,8 +396,8 @@ func TestRemoteCellTokens(t *testing.T) {
 	rc.st.setGateways(gw)
 	ctx := context.Background()
 	gw.gatewaySigningPass(ctx)
-	if rec := rc.st.published(); rec.Generation != 1 || len(rec.Entries) != 1 {
-		t.Fatalf("published %+v", rec)
+	if rec := rc.st.published(); rec.Generation != 1 || !slices.Equal(entryUses(t, rc.ring, rec), []signedkey.Use{signedkey.UseSandboxToken, signedkey.UseApproval}) {
+		t.Fatalf("published %v at %d", entryUses(t, rc.ring, rec), rec.Generation)
 	}
 	if gw.GatewaySignerPhase() != string(gatewaysigner.PhaseReady) || rc.worker.GatewaySignerPhase() != "" {
 		t.Fatalf("phases %q %q", gw.GatewaySignerPhase(), rc.worker.GatewaySignerPhase())
@@ -603,8 +639,10 @@ func TestCustomerRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	gw.gatewaySigningPass(ctx)
-	if rec := rc.st.published(); rec.Generation != 2 || len(rec.Entries) != 2 {
-		t.Fatalf("after the rotation the cell holds %d entries at %d", len(rec.Entries), rec.Generation)
+	// Both token keys, then the approval key: a ring promote leaves the
+	// approval key as it is (gatewaysigner rotate).
+	if rec := rc.st.published(); rec.Generation != 2 || !slices.Equal(entryUses(t, rc.ring, rec), []signedkey.Use{signedkey.UseSandboxToken, signedkey.UseSandboxToken, signedkey.UseApproval}) {
+		t.Fatalf("after the rotation the cell holds %v at %d", entryUses(t, rc.ring, rec), rec.Generation)
 	}
 	fresh := rc.mustIssue()
 	if c, err := rc.worker.VerifySandboxToken(fresh.Token); err != nil || c.KeyID != signedkey.GatewayKeyIDBit|1 {
@@ -681,7 +719,7 @@ func TestAllGatewaysReplaced(t *testing.T) {
 	if fresh.GatewaySignerPhase() != string(gatewaysigner.PhaseWaitingForCell) {
 		t.Fatalf("phase %q", fresh.GatewaySignerPhase())
 	}
-	if _, _, err := fresh.GatewayKeysFromSigner(); !errors.Is(err, ErrGatewaySigningOff) {
+	if _, _, err := fresh.GatewayKeysFromSigner(nil); !errors.Is(err, ErrGatewaySigningOff) {
 		t.Fatalf("entries from a gateway that does not sign: %v", err)
 	}
 }
@@ -1006,7 +1044,7 @@ func TestGatewaySigningOffAndLocal(t *testing.T) {
 	flat, _, _ := testTokenService(t, time.Hour)
 	flat.cfg.EnableCluster = true
 	flat.SetGatewaySigner(g)
-	if _, signer, _ := flat.GatewayKeysFromSigner(); signer || flat.GatewaySignerPhase() != "" {
+	if _, signer, _ := flat.GatewayKeysFromSigner(nil); signer || flat.GatewaySignerPhase() != "" {
 		t.Fatal("a flat node answered as a signer")
 	}
 	body, _ := json.Marshal(tokenClaims())

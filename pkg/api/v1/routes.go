@@ -456,6 +456,8 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	mux.Handle("POST "+cluster.PublicInternalSandboxTokenSignPath, internalOp(http.HandlerFunc(h.clusterInternalSandboxTokenSign)))
 	mux.Handle("GET "+cluster.PublicInternalGatewayKeysPath, internalOp(http.HandlerFunc(h.clusterInternalGatewayKeys)))
 	mux.Handle("POST "+cluster.PublicInternalGatewayKeysPath, internalOp(http.HandlerFunc(h.clusterInternalGatewayKeysWrite)))
+	mux.Handle("GET "+cluster.PublicInternalSignInPath, internalOp(http.HandlerFunc(h.clusterInternalSignIn)))
+	mux.Handle("POST "+cluster.PublicInternalSignInApprovePath, internalOp(http.HandlerFunc(h.clusterInternalSignInApprove)))
 	mux.Handle("POST "+cluster.PublicInternalIdentityTokenSignPath, internalOp(http.HandlerFunc(h.clusterInternalIdentityTokenSign)))
 	mux.Handle("POST "+cluster.PublicInternalGuestReleaseNoncePath, internalOp(http.HandlerFunc(h.clusterInternalGuestReleaseNonce)))
 	mux.Handle("POST "+cluster.PublicInternalGuestReleasePath, internalOp(http.HandlerFunc(h.clusterInternalGuestRelease)))

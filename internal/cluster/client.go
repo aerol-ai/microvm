@@ -1845,6 +1845,11 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 		// raw forward, even a server's, would skip both.
 		return errGatewayKeysNotForwardable
 	}
+	if cmd.Op == opSignInProposal || cmd.Op == opApproveSignIn {
+		// Proposed only by this leader's sign-in routes, after they
+		// checked the caller and the link; a raw forward would skip both.
+		return errSignInNotForwardable
+	}
 	// What no peer may forward is refused above; what only a server may
 	// propose is refused here, by the sender's admitted role.
 	sender, role, err := c.checkPeerProposal(ctx, cmd)

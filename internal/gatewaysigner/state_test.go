@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -249,13 +250,13 @@ func TestOpenKnownAnswer(t *testing.T) {
 
 // No print or log of a key, a state or a read shows a seed, in any form.
 func TestSeedsNeverPrinted(t *testing.T) {
-	st := goodState()
+	st := goodStateV2()
 	l := Loaded{State: st, RingKeyID: 2}
 	var logged bytes.Buffer
-	slog.New(slog.NewJSONHandler(&logged, nil)).Info("x", "state", st, "loaded", l, "key", st.TokenKeys[0])
-	slog.New(slog.NewTextHandler(&logged, nil)).Info("x", "state", st, "loaded", l, "key", st.TokenKeys[0])
-	out := fmt.Sprintf("%v %+v %#v %s %v %+v %#v", st, st, st, st.TokenKeys, l, l, l) + logged.String()
-	for _, k := range st.TokenKeys {
+	slog.New(slog.NewJSONHandler(&logged, nil)).Info("x", "state", st, "loaded", l, "key", st.TokenKeys[0], "approval", st.ApprovalKeys[1])
+	slog.New(slog.NewTextHandler(&logged, nil)).Info("x", "state", st, "loaded", l, "key", st.TokenKeys[0], "approval", st.ApprovalKeys[1])
+	out := fmt.Sprintf("%v %+v %#v %s %s %v %+v %#v", st, st, st, st.TokenKeys, st.ApprovalKeys, l, l, l) + logged.String()
+	for _, k := range append(slices.Clone(st.TokenKeys), st.ApprovalKeys...) {
 		for _, form := range []string{
 			fmt.Sprint(k.Seed[:4])[1:8], // "7 7 7 7"
 			fmt.Sprintf("%#v", k.Seed[:4])[7:],
@@ -267,7 +268,7 @@ func TestSeedsNeverPrinted(t *testing.T) {
 			}
 		}
 	}
-	for _, want := range []string{"1073741825", "token_key_ids", "generation"} {
+	for _, want := range []string{"1073741825", "token_key_ids", "approval_key_ids", "generation"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("the output lost %q:\n%s", want, out)
 		}
@@ -453,6 +454,19 @@ func TestLargestStateFitsTheSecret(t *testing.T) {
 	}
 	next, _ := identity.Pending()
 	s.IdentityKeys, s.IdentityAutoPromote = &identity, next.ID
+	// A full revoked log: every change it keeps, with every id it keeps,
+	// at the largest numbers.
+	s.RevokedLog = []RevokedChange{{RevokedMark: RevokedMark{Version: ^uint64(0) - MaxRevokedLog + 1, Tag: ^uint64(0)}}}
+	for i := 1; i < MaxRevokedLog; i++ {
+		c := RevokedChange{RevokedMark: RevokedMark{Version: s.RevokedLog[i-1].Version + 1, Tag: ^uint64(0)}}
+		for j := range MaxRevokedLogIDs / (MaxRevokedLog - 1) {
+			c.IDs = append(c.IDs, fmt.Sprintf("tok_%012d", (i-1)*(MaxRevokedLogIDs/(MaxRevokedLog-1))+j))
+		}
+		s.RevokedLog = append(s.RevokedLog, c)
+	}
+	if n := loggedIDs(s.RevokedLog); n < MaxRevokedLogIDs-MaxRevokedLog {
+		t.Fatalf("the log holds %d ids", n)
+	}
 	ring := dataRing(t)
 	sealed, _, err := Seal(ring, testWhere, s)
 	if err != nil {
@@ -463,7 +477,74 @@ func TestLargestStateFitsTheSecret(t *testing.T) {
 	if limit := kubeMaxSecretBytes * 3 / 4; len(sealed) > limit {
 		t.Fatalf("the largest state seals to %d bytes, over %d (a Secret holds %d)", len(sealed), limit, kubeMaxSecretBytes)
 	}
+	t.Logf("the largest state seals to %d bytes (a Secret holds %d)", len(sealed), kubeMaxSecretBytes)
 	if got, _, err := Open(ring, testWhere, sealed); err != nil || len(got.Revoked) != MaxRevoked {
 		t.Fatalf("Open of the largest state = %d revoked, %v", len(got.Revoked), err)
+	}
+}
+
+// P3-17: the state's JSON field names are a stored format. Every gateway's
+// Secret holds them, so a renamed field makes each stored state unreadable
+// (Open refuses a field it does not know) and every gateway stops signing.
+// These literals hold every field a version 1 and a version 2 state can
+// have, written out by hand: a renamed or dropped field fails here.
+func TestOpenGoldenJSON(t *testing.T) {
+	const tok = `"token_keys":[` +
+		`{"id":1073741825,"seed":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","created":1800000000,"not_after":1800090000},` +
+		`{"id":1073741826,"seed":"CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg=","created":1800080000}]`
+	v1 := `{"version":1,"generation":4,` + tok + `}`
+	v2 := `{"version":2,"generation":4,` + tok + `,` +
+		`"approval_keys":[` +
+		`{"id":1073741825,"seed":"CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=","created":1800000000,"not_after":1800090000},` +
+		`{"id":1073741826,"seed":"CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo=","created":1800080000}],` +
+		`"identity":{"version":7,"content_sha256":"CwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCws=",` +
+		`"approval":"c2lnbmVkIGFwcHJvdmFs","helm_sha256":"DAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw="},` +
+		`"revoked":{"tok_0123456789ab":1810000000,"tok_ba9876543210":1820000000}}`
+	wantV1 := goodState()
+	wantV1.Version = 1
+	wantV2 := goodStateV2()
+	wantV2.Version = 2
+	// Version 4 adds the revoked list's log; v3's fields have their own
+	// literal (identity_test.go).
+	log := `"revoked_log":[{"version":7,"tag":77},{"version":8,"tag":88,"ids":["tok_ba9876543210"]}]`
+	v4 := `{"version":4,` + strings.TrimSuffix(strings.TrimPrefix(v2, `{"version":2,`), `}`) + `,` + log + `}`
+	wantV4 := goodStateV2()
+	wantV4.Version = 4
+	wantV4.RevokedLog = []RevokedChange{
+		{RevokedMark: RevokedMark{Version: 7, Tag: 77}},
+		{RevokedMark: RevokedMark{Version: 8, Tag: 88}, IDs: []string{"tok_ba9876543210"}},
+	}
+	ring := dataRing(t)
+	for name, tc := range map[string]struct {
+		plain string
+		want  State
+	}{"version 1": {v1, wantV1}, "version 2": {v2, wantV2}, "version 4": {v4, wantV4}} {
+		sealed, err := ring.EncryptWithAAD([]byte(tc.plain), stateAAD(testWhere))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _, err := Open(ring, testWhere, sealed)
+		if err != nil || !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("%s: Open = %+v, %v", name, got, err)
+		}
+	}
+	// And this build writes those names: a state sealed here is the
+	// version 2 literal under this build's version, field for field (the
+	// later version's fields are empty, so none is written).
+	sealed, _, err := Seal(ring, testWhere, goodStateV2())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf(`{"version":%d,`, StateVersion) + strings.TrimPrefix(v2, `{"version":2,`)
+	plain, _, err := ring.OpenWithKeyID(sealed, stateAAD(testWhere))
+	if err != nil || string(plain) != want {
+		t.Fatalf("Seal wrote:\n%s\nwant:\n%s\n(%v)", plain, want, err)
+	}
+	// The log, written: the version 4 literal.
+	if sealed, _, err = Seal(ring, testWhere, wantV4); err != nil {
+		t.Fatal(err)
+	}
+	if plain, _, err = ring.OpenWithKeyID(sealed, stateAAD(testWhere)); err != nil || string(plain) != v4 {
+		t.Fatalf("Seal wrote:\n%s\nwant:\n%s\n(%v)", plain, v4, err)
 	}
 }

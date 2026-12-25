@@ -272,6 +272,10 @@ type command struct {
 	ServerSigning *ServerSigningWrite `json:"server_signing,omitempty"`
 	// GatewayKeys carries opPutGatewayKeys (fsm_gateway_keys.go).
 	GatewayKeys *GatewayKeys `json:"gateway_keys,omitempty"`
+	// SignInProposal carries opSignInProposal, SignInApprove
+	// opApproveSignIn (fsm_signin.go).
+	SignInProposal *SignInProposalWrite `json:"signin_proposal,omitempty"`
+	SignInApprove  *SignInApproveWrite  `json:"signin_approve,omitempty"`
 	// RunStates carries opSetRunStates' batch (fsm_run_state.go).
 	RunStates []RunStateReport `json:"run_states,omitempty"`
 	// IdentityKeys carries opPutIdentityKeys; IdentityRole carries
@@ -731,6 +735,9 @@ type placementFSM struct {
 	// gatewayKeys is a remote cell's gateways' signed key entries
 	// (fsm_gateway_keys.go, snapshotted). nil until the first write.
 	gatewayKeys *GatewayKeys
+	// signIn is a split cell's current identity file and its waiting
+	// proposals (fsm_signin.go, snapshotted). nil until the first write.
+	signIn *signInState
 	// identity is the cloud-identity signing keys and role allow lists
 	// (fsm_identity.go, snapshotted). nil until the first write.
 	identity *identityState
@@ -2242,6 +2249,18 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 		return result
 	case opPutGatewayKeys:
 		result, err := f.applyPutGatewayKeysLocked(cmd)
+		if err != nil {
+			return err
+		}
+		return result
+	case opSignInProposal:
+		result, err := f.applySignInProposalLocked(cmd)
+		if err != nil {
+			return err
+		}
+		return result
+	case opApproveSignIn:
+		result, err := f.applyApproveSignInLocked(cmd)
 		if err != nil {
 			return err
 		}
@@ -4404,6 +4423,11 @@ type fsmSnapshotPayload struct {
 	// older build ignores it, which is safe because none is written until
 	// every Raft server applies opPutGatewayKeys (gatewayKeysFSMOpsVersion).
 	GatewayKeys *GatewayKeys
+	// SignIn is a split cell's current identity file and waiting
+	// proposals. Optional; an older snapshot decodes it as nil, "none yet",
+	// and an older build ignores it, which is safe because none is written
+	// until every Raft server applies the ops (signInFSMOpsVersion).
+	SignIn *SignInState
 	// IdentityKeys and IdentityRoles are the cloud-identity signing keys
 	// (sealed) and role allow lists. Optional; an older snapshot decodes
 	// them as nil, which reads as "no keys, no roles".
@@ -4536,6 +4560,7 @@ func (f *placementFSM) Snapshot() (raft.FSMSnapshot, error) {
 		moveHandoffs:       f.moveHandoffsSnapshotLocked(),
 		serverSigning:      f.serverSigningSnapshotLocked(),
 		gatewayKeys:        f.gatewayKeysSnapshotLocked(),
+		signIn:             f.signInSnapshotLocked(),
 		identityKeys:       identityKeys,
 		identityRoles:      identityRoles,
 		deniedNodes:        f.deniedNodesSnapshotLocked(),
@@ -4758,6 +4783,7 @@ func (f *placementFSM) restoreSnapshot(raw []byte) error {
 	f.restoreMoveHandoffsLocked(payload.MoveHandoffs)
 	f.restoreServerSigningLocked(payload.ServerSigning)
 	f.restoreGatewayKeysLocked(payload.GatewayKeys)
+	f.restoreSignInLocked(payload.SignIn)
 	// Pre-drain snapshots have a nil DrainedNodes — initialize empty so the
 	// add path can write without a nil-map panic. Active drains carried in
 	// the envelope are copied across verbatim; raft will apply any
@@ -4833,6 +4859,7 @@ type fsmSnapshot struct {
 	moveHandoffs       map[string]string
 	serverSigning      *ServerSigning
 	gatewayKeys        *GatewayKeys
+	signIn             *SignInState
 	identityKeys       *cloudidentity.KeySet
 	identityRoles      []IdentityRoleRecord
 	teamQuotas         []TeamQuotaRecord
@@ -4888,6 +4915,7 @@ func (s *fsmSnapshot) Persist(sink raft.SnapshotSink) (err error) {
 		MoveHandoffs:       s.moveHandoffs,
 		ServerSigning:      s.serverSigning,
 		GatewayKeys:        s.gatewayKeys,
+		SignIn:             s.signIn,
 		IdentityKeys:       s.identityKeys,
 		IdentityRoles:      s.identityRoles,
 		TeamQuotas:         s.teamQuotas,

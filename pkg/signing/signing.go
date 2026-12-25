@@ -109,6 +109,19 @@ const (
 	// tokens, signed by the data ring (pkg/signedkey;
 	// plans/managed-sandbox-plane.md Phase 4b).
 	KindSigningKey = "signing-key"
+	// KindTokenRecord is an API token record a split cell's gateway made:
+	// the data plane honours a token only with this signature, so the
+	// orchestrator cannot add one (internal/identity SignTokenRecord;
+	// plans/managed-sandbox-plane.md Phase 4i).
+	KindTokenRecord = "token-record"
+	// KindSignInApproval is the customer's approval of one identity-file
+	// version on a split cell (internal/identity SignInApproval; Phase 4i).
+	KindSignInApproval = "signin-approval"
+	// KindRevokedTokens is a split cell's list of API tokens the customer's
+	// gateways revoked, whole or as the changes between two of its
+	// versions, signed by the data ring so a worker takes it from no one
+	// else (internal/gatewaysigner SignRevoked; Phase 4i).
+	KindRevokedTokens = "revoked-tokens"
 )
 
 // Size limits.
