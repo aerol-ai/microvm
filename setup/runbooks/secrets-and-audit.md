@@ -1132,6 +1132,28 @@ feed does not reach this node.
 3. It clears on the node's next read (every minute, and on a lookup at
    most every 5 s) once a gateway answers. No restart is needed.
 
+### Gateway token create limit
+
+`SandboxdGatewayTokenCreateLimit`: a gateway of a remote cell refused API
+token creates with 503 `token_create_limit`. The gateways keep two lists
+in their signer Secret: the revoked tokens, and the live tokens they made.
+Creates stop while 10,000 revoked tokens have not yet expired, or while
+the two lists hold 20,000 tokens together. That keeps room to revoke every
+live token, so a "revoke all" after a leak always works. Nothing is lost:
+tokens already made keep working, and revokes still work.
+
+A token leaves its list 10 minutes after it expires, so creates start
+again by themselves. That can take days: a token made at a gateway lives
+up to a year.
+
+1. Find what fills the lists. Many revokes in a short time fill the
+   revoked list: for example a script that makes and revokes a token per
+   job. Many live tokens fill the other.
+2. Ask the customer to make tokens with shorter lives (`expires_in`) and
+   to reuse a token rather than make one per job.
+3. A revoke frees no room: it moves a token from the live list to the
+   revoked list, where it stays until it expires.
+
 ### Rotate the key-store key
 
 - **Vault / OpenBao:** `vault write -f transit/keys/<key>/rotate`. The hourly

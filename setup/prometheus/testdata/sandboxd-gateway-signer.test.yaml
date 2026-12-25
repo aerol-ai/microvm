@@ -1,10 +1,10 @@
 # promtool unit tests for SandboxdGatewaySignerReset,
-# SandboxdGatewayKeysRefused (sandboxd-alerts.yml, BYOC Phase 4b) and
-# SandboxdTokenRecordRefused (Phase 4i): the
-# first reset or refusal on a node fires within 15 minutes, though its
-# series is born at 1 where increase() sees no rise; a later one fires
-# through increase(); a flat counter does not. alerts_test.go runs them
-# when promtool is on PATH.
+# SandboxdGatewayKeysRefused (sandboxd-alerts.yml, BYOC Phase 4b),
+# SandboxdTokenRecordRefused and SandboxdGatewayTokenCreateLimit (Phase
+# 4i): the first reset or refusal on a node fires within 15 minutes,
+# though its series is born at 1 where increase() sees no rise; a later
+# one fires through increase(); a flat counter does not. alerts_test.go
+# runs them when promtool is on PATH.
 rule_files:
   - ../sandboxd-alerts.yml
 
@@ -219,3 +219,53 @@ tests:
               summary: "a node cannot check API token records (no_revoked_list)"
               description: "w6:8080 refused API token records it could not check (no_revoked_list): it has read no approval key, or no signed revoked-token list, from the gateways since it started. It fails closed, so callers with API tokens get 401 on this node until a gateway answers it. This is an outage, not a security incident."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
+
+  # The first create refused at the limit on a gateway fires at once, and
+  # clears once the series is 15 minutes old. Creates refused for another
+  # reason (here caller) never fire it, new or rising.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_gateway_token_creates_refused_total{instance="gw3:8080",job="sandboxd",key="create_limit"}'
+        values: '_x9 1x30'
+      - series: 'aerolvm_gateway_token_creates_refused_total{instance="gw5:8080",job="sandboxd",key="caller"}'
+        values: '_x9 1x20 7x30'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SandboxdGatewayTokenCreateLimit
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SandboxdGatewayTokenCreateLimit
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "gw3:8080"
+            exp_annotations:
+              summary: "a gateway refuses API token creates: the token lists are full"
+              description: "gw3:8080 refused API token creates: the gateways' lists of revoked tokens and of live tokens they made are full. Callers get 503 token_create_limit. Revokes still work, and creates start again as listed tokens expire."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-token-create-limit"
+      - eval_time: 33m
+        alertname: SandboxdGatewayTokenCreateLimit
+        exp_alerts: []
+
+  # A later refusal at the limit fires through increase(); the flat
+  # counter before it does not.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_gateway_token_creates_refused_total{instance="gw4:8080",job="sandboxd",key="create_limit"}'
+        values: '1x30 2x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: SandboxdGatewayTokenCreateLimit
+        exp_alerts: []
+      - eval_time: 33m
+        alertname: SandboxdGatewayTokenCreateLimit
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "gw4:8080"
+            exp_annotations:
+              summary: "a gateway refuses API token creates: the token lists are full"
+              description: "gw4:8080 refused API token creates: the gateways' lists of revoked tokens and of live tokens they made are full. Callers get 503 token_create_limit. Revokes still work, and creates start again as listed tokens expire."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-token-create-limit"

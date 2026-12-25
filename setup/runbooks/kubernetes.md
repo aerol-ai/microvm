@@ -1336,6 +1336,20 @@ keeps that name and its runbook:
 **Check.** Check that a gateway pod's signer is ready
 (`SandboxdGatewaySignerNotReady`) and that the pod reaches the gateway pods.
 
+## SandboxdGatewayTokenCreateLimit
+
+**What it means.** A gateway pod of a remote cell refused API token
+creates with 503 `token_create_limit`: the gateways' lists of revoked
+tokens and of live tokens they made are full. Tokens already made and
+revokes still work, and creates start again as listed tokens expire. This
+alert is the same rule as in `setup/prometheus/sandboxd-alerts.yml`, so it
+keeps that name and its runbook:
+[Gateway token create limit](secrets-and-audit.md#gateway-token-create-limit).
+
+**Check.** Read `aerolvm_gateway_token_creates_refused_total` on the
+gateway pods, and ask the customer how many tokens their jobs make and
+revoke.
+
 ## SandboxdClusterBrakeHeld
 
 **What it means.** The leader is holding the failover of nodes it may not

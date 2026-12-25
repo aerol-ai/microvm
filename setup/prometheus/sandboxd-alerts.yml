@@ -997,6 +997,29 @@ groups:
           description: "{{ $labels.instance }} refused API token records it could not check ({{ $labels.key }}): it has read no approval key, or no signed revoked-token list, from the gateways since it started. It fails closed, so callers with API tokens get 401 on this node until a gateway answers it. This is an outage, not a security incident."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
 
+      # A remote cell's gateway refused API token creates because the
+      # gateways' token lists are full (internal/gatewaysigner made.go):
+      # 10,000 revoked tokens not yet expired, or revoked plus live tokens
+      # the gateways made at 20,000. Creates stop there so a revoke of
+      # every live token still fits. Nothing is lost and revokes still
+      # work; creates start again as listed tokens expire, which can take
+      # days, so it fires on the first refusal. A series is born at 1,
+      # where increase() sees no rise, so the second clause fires on a new
+      # series.
+      - alert: SandboxdGatewayTokenCreateLimit
+        expr: |
+          sum by (instance) (increase(aerolvm_gateway_token_creates_refused_total{key="create_limit"}[15m])) > 0
+          or
+          count by (instance) (aerolvm_gateway_token_creates_refused_total{key="create_limit"} unless aerolvm_gateway_token_creates_refused_total{key="create_limit"} offset 15m)
+        for: 0m
+        labels:
+          severity: warning
+          component: key-custody
+        annotations:
+          summary: "a gateway refuses API token creates: the token lists are full"
+          description: "{{ $labels.instance }} refused API token creates: the gateways' lists of revoked tokens and of live tokens they made are full. Callers get 503 token_create_limit. Revokes still work, and creates start again as listed tokens expire."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-token-create-limit"
+
   - name: sandboxd.cluster-topology
     interval: 30s
     rules:
