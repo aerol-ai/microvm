@@ -233,6 +233,9 @@ func TestKeyCustodyAlertRules(t *testing.T) {
 		"SandboxdGatewayKeysRefused":     "critical",
 		"SandboxdTokenRecordRefused":     "critical",
 		"SandboxdTokenRecordsUnchecked":  "critical",
+		// Tokens made at a gateway (Phase 4i part 3b).
+		"SandboxdGatewayTokenCreateLimit": "warning",
+		"SandboxdGatewayRevokedListFull":  "critical",
 	}
 	seen := map[string]bool{}
 	for _, g := range rules.Groups {

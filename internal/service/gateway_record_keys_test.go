@@ -339,13 +339,14 @@ func key32(b byte) []byte {
 	return out
 }
 
-// The union holds at most maxMirrorRevoked tokens: past it, the expired
-// go first, then the ones that end soonest, counted.
+// The union holds two full Secret lists, the one before a wipe or a
+// restore and the one after (2 x MaxListed). Past that the expired go
+// first, then the ones that end soonest, counted.
 func TestGatewayMirrorRevokedCap(t *testing.T) {
 	ring := newTestCipher(t)
 	now := time.Unix(1_900_000_000, 0)
 	m := &gatewayKeyMirror{ring: func() *secrets.Cipher { return ring }, now: func() time.Time { return now }}
-	half := maxMirrorRevoked / 2
+	half := gatewaysigner.MaxListed
 	list := func(from, n int, d time.Duration) map[string]int64 {
 		out := make(map[string]int64, n)
 		for i := from; i < from+n; i++ {

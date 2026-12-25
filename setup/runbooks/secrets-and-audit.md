@@ -1139,6 +1139,9 @@ Nothing in the cell can lower a generation. See "If the generation jumps
 too high" on the docs page Remote cell signing keys
 (`docs/src/content/docs/kubernetes/remote-cell-keys.mdx`).
 
+For API tokens after a restore, see
+[API tokens after a Secret restore](#api-tokens-after-a-secret-restore).
+
 ### Gateway keys refused
 
 `SandboxdGatewayKeysRefused`: a gateway or worker refused signed key
@@ -1160,12 +1163,19 @@ token with a refused key, so tokens keep working.
    `docs/src/content/docs/kubernetes/remote-cell-keys.mdx`.
 
 `revoked_overflow` means the node's list of revoked API tokens was full
-(40,000), so it dropped the revocations that expire soonest, and those
-tokens work on that node again. Only many Secret wipes or restores within
-the tokens' lifetimes fill it. Find out why the Secret was wiped or
-restored ([Gateway signer reset](#gateway-signer-reset)). Then rotate the
-approval key at once, as after a Secret restore: that ends every token the
-old key signed, the dropped ones too.
+(46,000), so it dropped the revocations that expire soonest. Only many
+Secret wipes or restores within the tokens' lifetimes fill it. A revoke
+that answered 204 also removed the token's record from the cell, so the
+node takes such a token again only if the cell serves its record again.
+
+1. Find out why the Secret was wiped or restored
+   ([Gateway signer reset](#gateway-signer-reset)).
+2. Ask the customer to run again every API token revoke that did not
+   answer 204: it may have left the token's record.
+3. Ask Aerol whether the cell's token list was put back from a backup in
+   that time: that is the only way a removed record comes back.
+4. If it was, ask the customer to make new API tokens and revoke all the
+   older ones. Each revoke removes the token's record again.
 
 ### Token record refused
 
@@ -1225,6 +1235,87 @@ feed does not reach this node.
    block that.
 3. It clears on the node's next read (every minute, and on a lookup at
    most every 5 s) once a gateway answers. No restart is needed.
+
+### Gateway token create limit
+
+`SandboxdGatewayTokenCreateLimit`: a gateway of a remote cell refused API
+token creates with 503 `token_create_limit`. The gateways keep two lists
+in their signer Secret: the revoked tokens, and the live tokens they made.
+Creates stop while 10,000 revoked tokens have not yet expired, or while
+the two lists hold 20,000 tokens together. That keeps room to revoke every
+live token, so a "revoke all" after a leak always works. Nothing is lost:
+tokens already made keep working, and revokes still work.
+
+One exception: after the signer Secret is restored from a backup, the
+tokens made after the backup still work, but neither list holds them
+([API tokens after a Secret restore](#api-tokens-after-a-secret-restore)).
+
+A token leaves its list 10 minutes after it expires, so creates start
+again by themselves. That can take days: a token made at a gateway lives
+up to a year.
+
+1. Find what fills the lists. Many revokes in a short time fill the
+   revoked list: for example a script that makes and revokes a token per
+   job. Many live tokens fill the other.
+2. Ask the customer to make tokens with shorter lives (`expires_in`) and
+   to reuse a token rather than make one per job.
+3. A revoke frees no room: it moves a token from the live list to the
+   revoked list, where it stays until it expires.
+
+### Gateway revoked list full
+
+`SandboxdGatewayRevokedListFull`: a gateway of a remote cell revoked API
+tokens it could not add to the gateways' revoked list, because the list
+was full. Callers got 503 `revoked_list_full`. The gateway still removed
+each token's record from the cell, so the tokens stop working. But they
+are not on the list that every gateway and worker checks, so a cell that
+served those records again would not be caught.
+
+Creates stop at 20,000 listed tokens, so the list fills past that only
+with tokens the gateways did not count: tokens made after the backup that
+a restored Secret came from. The list takes 3,000 of those. So this alert
+means the Secret was restored, more than once or long after its backup.
+
+1. Find out why the Secret was restored
+   ([Gateway signer reset](#gateway-signer-reset)).
+2. Ask the customer to make new API tokens and revoke the ones made before
+   the restore. A revoke removes the token's record from the cell even
+   while the list is full, and a revoke of a token the gateways made fits
+   in the list: it only moves the token from one list to the other.
+3. Ask Aerol to confirm the cell's token list was not put back from a
+   backup: that is the only way a removed record comes back.
+
+### API tokens after a Secret restore
+
+A restore of the gateways' signer Secret from a backup keeps the approval
+key, so every API token keeps working: the ones made before the backup and
+the ones made after it. The gateways' two token lists go back to the
+backup's:
+
+- **Tokens revoked after the backup** leave the revoked list. A revoke
+  that answered 204 removed the token's record from the cell, and every
+  gateway and worker that was running keeps the revocations it read until
+  the tokens expire. A node that starts or restarts after the restore does
+  not know them, so it relies on the cell alone: it takes such a token
+  only if the cell's token list was also put back from a backup. A revoke
+  that did not answer 204 may have left the record, and the restored list
+  no longer names the token, so that token may work again.
+- **Tokens made after the backup** leave the made list, so the gateways do
+  not count them, and the cell may hold that many live tokens past the
+  create limit. They keep working. A revoke of one still lists it, at the
+  expiry of its record, past 20,000 if it must, up to 23,000
+  ([Gateway revoked list full](#gateway-revoked-list-full)).
+
+After a restore:
+
+1. Find out why the Secret was restored
+   ([Gateway signer reset](#gateway-signer-reset)).
+2. Ask the customer to run again every API token revoke that did not
+   answer 204 since the backup was taken.
+3. Ask Aerol whether the cell's token list was put back from a backup at
+   the same time. If it was, ask the customer to make new API tokens and
+   revoke all the older ones: each revoke removes the token's record
+   again.
 
 ### Rotate the key-store key
 

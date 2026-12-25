@@ -547,7 +547,7 @@ var gatewayKeyUses = []signedkey.Use{signedkey.UseSandboxToken, signedkey.UseApp
 // maxMirrorRevoked bounds the revoked union: twice what one state holds,
 // room for a Secret's list and the one before a wipe or a restore. Only
 // a run of wipes or restores within the tokens' lifetimes fills it.
-const maxMirrorRevoked = 2 * gatewaysigner.MaxRevoked
+const maxMirrorRevoked = 2 * gatewaysigner.MaxListed
 
 func (m *gatewayKeyMirror) clock() time.Time {
 	if m.now != nil {
