@@ -364,6 +364,8 @@ type reservationCommand struct {
 // and reach the same number; only the submitting leader reads the response.
 type artifactEpochApplyResult struct {
 	Epoch int64
+	// Retry: the same holder asked again and got the token it holds.
+	Retry bool
 }
 
 // reassignApplyResult is returned only for failover-tagged opReassign entries.
@@ -2431,7 +2433,7 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		// holds. Without this, every lost response burns an epoch and the
 		// publisher's own in-flight chunks are fenced by its own retry.
 		if held, ok := state.Issued[nodeID]; ok && held.Holder == holder && held.Epoch > 0 {
-			return artifactEpochApplyResult{Epoch: held.Epoch}
+			return artifactEpochApplyResult{Epoch: held.Epoch, Retry: true}
 		}
 		next := state.Issued[nodeID].Epoch
 		if committed := state.Committed[nodeID].Epoch; committed > next {

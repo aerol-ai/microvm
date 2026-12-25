@@ -266,11 +266,56 @@ type actionLogClearResult struct {
 }
 
 // actionLogUnchanged is an apply result that may report a change to
-// nothing: a retry, or a second admin a moment later. Its stamp writes no
-// event.
+// nothing: a retry, a second admin a moment later, or a refusal the apply
+// answers in its result rather than as an error. Its stamp writes no event.
+//
+// The replay rule: whether an op's answer writes its stamp's event is part
+// of the FSM, like the op itself. Each method reads only its apply result,
+// which the apply builds from the entry and the FSM's state, so every
+// server and every replay gets the same answer. The set is fixed at
+// actionLogFSMOpsVersion, the version from which a stamp can ride any op:
+// every server past that gate decides every op the same way. Changing an
+// op's answer later (a new method, a new meaning of Changed, a nil answer
+// that becomes a result) needs a new FSM gate, or two builds past this
+// one would write different outboxes and their chains would split.
+// TestActionLogNoChangeRuleCoversEveryOp lists every op's answers and
+// fails on an op or a result type it does not know.
 type actionLogUnchanged interface {
 	unchangedForActionLog() bool
 }
+
+// The answers that can say "nothing changed". A rollout's refused, noop
+// or existing verdict has Changed false. brakeReleaseApplyResult's is in
+// brake.go.
+func (r reassignApplyResult) unchangedForActionLog() bool        { return !r.Changed }
+func (r cellGenerationApplyResult) unchangedForActionLog() bool  { return !r.Changed }
+func (r egressProfileApplyResult) unchangedForActionLog() bool   { return !r.Changed }
+func (r gatewayKeysApplyResult) unchangedForActionLog() bool     { return !r.Changed }
+func (r identityRoleApplyResult) unchangedForActionLog() bool    { return !r.Changed }
+func (r kubeWarmApplyResult) unchangedForActionLog() bool        { return !r.Changed }
+func (r nodeDenyApplyResult) unchangedForActionLog() bool        { return !r.Changed }
+func (r rolloutApplyResult) unchangedForActionLog() bool         { return !r.Changed }
+func (r activeVersionApplyResult) unchangedForActionLog() bool   { return !r.Changed }
+func (r serverSigningApplyResult) unchangedForActionLog() bool   { return !r.Changed }
+func (r signInApplyResult) unchangedForActionLog() bool          { return !r.Changed }
+func (r subCARenewalApplyResult) unchangedForActionLog() bool    { return !r.Changed }
+func (r teamQuotaApplyResult) unchangedForActionLog() bool       { return !r.Changed }
+func (r warmPoolApplyResult) unchangedForActionLog() bool        { return !r.Changed }
+func (r operatorVersionApplyResult) unchangedForActionLog() bool { return !r.Changed }
+func (r apiTokenApplyResult) unchangedForActionLog() bool        { return r.Retry }
+func (r joinTokenApplyResult) unchangedForActionLog() bool       { return r.Retry }
+func (r rekeyApplyResult) unchangedForActionLog() bool           { return r.Retry }
+func (r artifactEpochApplyResult) unchangedForActionLog() bool   { return r.Retry }
+
+// A replayed join: this token already admitted this key for this ID.
+func (r JoinAdmitResult) unchangedForActionLog() bool { return r.Replay }
+
+// An adoption that admitted no one: every member was already admitted, or
+// skipped (refused).
+func (r JoinAdoptResult) unchangedForActionLog() bool { return len(r.Admitted) == 0 }
+
+// A run-state report that moved no row.
+func (r RunStateWriteResponse) unchangedForActionLog() bool { return r.Applied == 0 }
 
 // actionLogCanonicalV1 is what an event's hash covers, in this order. It
 // holds no map and no time zone, so Go's encoding/json writes the same
