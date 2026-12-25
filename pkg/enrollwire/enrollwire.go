@@ -132,9 +132,9 @@ type TradeAnswer struct {
 	// Failure says what failed in State, when something did, and what to
 	// do. The state stays where it was.
 	Failure string `json:"failure,omitempty"`
-	// CSR is the PEM request for the cell's orchestrator sub-CA: a CA,
-	// path length 0, name limits to the cell's names. Always set in
-	// CSRHandedOut.
+	// CSR is the PEM request for the cell's orchestrator sub-CA: a CA with
+	// path length 0, server and client authentication only, and no name
+	// limits (CheckCSR). Always set in CSRHandedOut.
 	CSR string `json:"csr,omitempty"`
 	// Credential is the enrollment credential: an API token of role
 	// enrollment on the cell. Set in CellStarting, and only then.

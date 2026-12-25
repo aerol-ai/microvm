@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/aerol-ai/microvm/pkg/subcawire"
@@ -61,44 +60,30 @@ var SubCAExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKe
 //
 //   - organization SubCAOrganization and a common name;
 //   - a CA with path length 0;
-//   - permitted DNS name limits, marked critical (a verifier that does not
-//     know the extension must then refuse the certificate, not ignore it);
-//   - every IP address excluded (0.0.0.0/0 and ::/0): node certificates
-//     carry DNS names and URIs only;
 //   - extended key usage exactly SubCAExtKeyUsage;
-//   - if it names key usages, certificate signing among them.
+//   - if it names key usages, certificate signing among them;
+//   - no name limits of any kind (errNameLimits says why).
 //
-// Which DNS names it may permit is CheckCSRNames. The service runs both on
-// the CSR it hands out, and the operator before its customer's root signs
-// anything. Client runs CheckCSR on every answer.
+// What keeps the sub-CA to its cell is not a name limit. Every node checks
+// which CA signed a peer against the role pins (the sub-CA's key may sign
+// only orchestrator nodes), and the anchor is the root of this cluster
+// alone, not one other systems trust.
+//
+// The service runs CheckCSR on the CSR it hands out, and the operator
+// before its customer's root signs anything. Client runs it on every
+// answer.
 func CheckCSR(raw string) (*x509.CertificateRequest, error) {
 	csr, _, err := checkCSR(raw)
 	return csr, err
 }
 
-// CheckCSRNames is CheckCSR, and every DNS name the CSR permits is one of
-// names or under one of them. The operator passes the names it knows the
-// cell by (the cluster server name and the hosts of its API, join and
-// link URLs), so a CSR that asks for any other name, one of the
-// customer's own included, is never signed.
-func CheckCSRNames(raw string, names []string) (*x509.CertificateRequest, error) {
-	csr, want, err := checkCSR(raw)
-	if err != nil {
-		return nil, err
-	}
-	for _, d := range want.PermittedDNSDomains {
-		if !slices.ContainsFunc(names, func(n string) bool { return within(d, n) }) {
-			return nil, fmt.Errorf("the CSR permits DNS name %q, which is not one of the cell's names %q nor under one", d, names)
-		}
-	}
-	return csr, nil
-}
+// errNameLimits is why no CA on a node's path may carry name limits.
+const errNameLimits = "carries name limits. Node certificates name the node and its role in URIs with no host (node:<name>, aerolvm-role:<role>), and Go's crypto/x509 (Go 1.26) refuses such a URI under any CA with name limits of any kind, so every cluster connection would fail. Sign it without name limits; the role pins hold each CA to its role"
 
-// within reports whether name-limit domain d (a leading '.' means "under
-// it") is name or under it, by whole labels and ignoring case.
-func within(d, name string) bool {
-	d, name = strings.ToLower(strings.TrimPrefix(d, ".")), strings.ToLower(strings.TrimPrefix(name, "."))
-	return name != "" && (d == name || strings.HasSuffix(d, "."+name))
+// hasNameLimits reports whether c carries the name constraints extension,
+// whatever name forms it limits.
+func hasNameLimits(c *x509.Certificate) bool {
+	return slices.ContainsFunc(c.Extensions, func(e pkix.Extension) bool { return e.Id.Equal(oidNameConstraints) })
 }
 
 func checkCSR(raw string) (*x509.CertificateRequest, *x509.Certificate, error) {
@@ -118,31 +103,14 @@ func checkCSR(raw string) (*x509.CertificateRequest, *x509.Certificate, error) {
 		return nil, nil, errors.New("the CSR does not ask for a CA")
 	case want.MaxPathLen != 0 || !want.MaxPathLenZero:
 		return nil, nil, errors.New("the CSR does not ask for path length 0")
-	case len(want.PermittedDNSDomains) == 0:
-		return nil, nil, errors.New("the CSR asks for no permitted DNS name limits")
-	case !want.PermittedDNSDomainsCritical:
-		return nil, nil, errors.New("the CSR's name limits are not marked critical")
-	case !excludesEveryIP(want):
-		return nil, nil, errors.New("the CSR's name limits do not exclude every IP address (0.0.0.0/0 and ::/0)")
+	case hasNameLimits(want):
+		return nil, nil, errors.New("the CSR asks for name limits. The sub-CA " + errNameLimits)
 	case !slices.Equal(sortedEKU(want.ExtKeyUsage), sortedEKU(SubCAExtKeyUsage)) || len(want.UnknownExtKeyUsage) != 0:
 		return nil, nil, errors.New("the CSR's extended key usage is not exactly server and client authentication")
 	case want.KeyUsage != 0 && want.KeyUsage&x509.KeyUsageCertSign == 0:
 		return nil, nil, errors.New("the CSR's key usages leave out certificate signing")
 	}
 	return csr, want, nil
-}
-
-func excludesEveryIP(c *x509.Certificate) bool {
-	v4, v6 := false, false
-	for _, n := range c.ExcludedIPRanges {
-		switch ones, bits := n.Mask.Size(); {
-		case ones == 0 && bits == 32:
-			v4 = true
-		case ones == 0 && bits == 128:
-			v6 = true
-		}
-	}
-	return v4 && v6
 }
 
 func sortedEKU(in []x509.ExtKeyUsage) []x509.ExtKeyUsage {
@@ -187,7 +155,9 @@ func asked(csr *x509.CertificateRequest) (*x509.Certificate, error) {
 // before it posts: a sign-back one side refuses never reaches the other.
 //
 // It refuses, in order: a CSR CheckCSR refuses; a field that is not PEM
-// certificates, or a Certificate of more than one; a sub-CA not on the
+// certificates, or a Certificate of more than one; any certificate in the
+// sign-back that carries name limits (errNameLimits: the data plane's
+// nodes would fail under one just as the orchestrator's); a sub-CA not on the
 // CSR's key, under another name, not a CA, or one that may not sign; a
 // path length longer than the CSR's, or name limits, key usages or
 // extended key usages other than or wider than it asked (a missing path
@@ -219,6 +189,16 @@ func CheckSubCA(csrPEM string, back SignBack, now time.Time) (*SubCA, error) {
 	dp, err := parseField("dataPlaneCA", back.DataPlaneCA)
 	if err != nil {
 		return nil, err
+	}
+	for _, f := range []struct {
+		name  string
+		certs []*x509.Certificate
+	}{{"certificate", sub}, {"chain", chain}, {"dataPlaneCA", dp}} {
+		for _, c := range f.certs {
+			if hasNameLimits(c) {
+				return nil, fmt.Errorf("sub-CA: %s: %q %s", f.name, c.Subject, errNameLimits)
+			}
+		}
 	}
 	out := &SubCA{Certificate: sub[0], Chain: chain, Anchor: chain[len(chain)-1], DataPlaneCA: dp}
 	if err := out.checkSigned(csr, want); err != nil {

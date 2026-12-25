@@ -94,9 +94,9 @@ func TestRefusalsOverHTTP(t *testing.T) {
 		{"revoked token", func() error { _, err := c.Trade(ctx, "revoked"); return err }, enrollwire.CodeTokenRevoked, "a newer token replaced", 0},
 		{"a sign-back too early", func() error { _, err := c.SendSubCA(ctx, "reserved", p.SignBack(t, nil)); return err }, enrollwire.CodeWrongState, "in state Reserved", 0},
 		{"a sign-back CheckSubCA refuses", func() error {
-			_, err := c.SendSubCA(ctx, "handed-out", p.SignBack(t, func(c2 *x509.Certificate) { c2.PermittedDNSDomains = []string{"wider.example"} }))
+			_, err := c.SendSubCA(ctx, "handed-out", p.SignBack(t, func(c2 *x509.Certificate) { c2.MaxPathLen, c2.MaxPathLenZero = 1, false }))
 			return err
-		}, enrollwire.CodeSubCARefused, "name limits differ", 0},
+		}, enrollwire.CodeSubCARefused, "allows a longer path", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := tc.call()

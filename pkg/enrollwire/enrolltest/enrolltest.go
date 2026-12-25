@@ -20,7 +20,6 @@ import (
 	"encoding/asn1"
 	"encoding/pem"
 	"math/big"
-	"net"
 	"net/http/httptest"
 	"slices"
 	"sync"
@@ -211,22 +210,17 @@ func Serve(tb testing.TB, svc enrollwire.Service) (*httptest.Server, *enrollwire
 type PKI struct {
 	RootKey, DataPlaneKey, SubKey crypto.Signer
 	Root, DataPlane               *x509.Certificate
-	// CSR is the sub-CA's PEM CSR: Limits(Names), as CheckCSR wants it.
-	CSR   string
-	Names []string
+	// CSR is the sub-CA's PEM CSR: Limits(), as CheckCSR wants it.
+	CSR string
 }
 
 // SubCAName is the subject NewPKI's CSR names.
 var SubCAName = pkix.Name{CommonName: "orchestrator sub-CA", Organization: []string{enrollwire.SubCAOrganization}}
 
-// NewPKI makes a PKI whose sub-CA may name only names (default
-// "cell.example").
-func NewPKI(tb testing.TB, names ...string) *PKI {
+// NewPKI makes a PKI.
+func NewPKI(tb testing.TB) *PKI {
 	tb.Helper()
-	if len(names) == 0 {
-		names = []string{"cell.example"}
-	}
-	p := &PKI{RootKey: Key(tb), DataPlaneKey: Key(tb), SubKey: Key(tb), Names: names}
+	p := &PKI{RootKey: Key(tb), DataPlaneKey: Key(tb), SubKey: Key(tb)}
 	now := time.Now()
 	p.Root = Sign(tb, &x509.Certificate{
 		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "customer root"},
@@ -238,25 +232,19 @@ func NewPKI(tb testing.TB, names ...string) *PKI {
 		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(5 * 365 * 24 * time.Hour),
 		IsCA: true, BasicConstraintsValid: true, MaxPathLenZero: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 	}, p.Root, p.DataPlaneKey.Public(), p.RootKey)
-	p.CSR = CSR(tb, p.SubKey, SubCAName, Limits(names))
+	p.CSR = CSR(tb, p.SubKey, SubCAName, Limits())
 	return p
 }
 
 // Limits is a certificate template that holds what CheckCSR wants a
 // sub-CA to be limited to: a CA with path length 0 that may sign
-// certificates and CRLs; critical name limits permitting names and
-// excluding every IP address; extended key usage
-// enrollwire.SubCAExtKeyUsage. A test edits a copy to make a CSR or a
-// signed certificate that is off in one way.
-func Limits(names []string) *x509.Certificate {
+// certificates and CRLs, with extended key usage
+// enrollwire.SubCAExtKeyUsage and no name limits. A test edits a copy to
+// make a CSR or a signed certificate that is off in one way.
+func Limits() *x509.Certificate {
 	return &x509.Certificate{
 		IsCA: true, BasicConstraintsValid: true, MaxPathLenZero: true,
-		KeyUsage:            x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-		PermittedDNSDomains: names, PermittedDNSDomainsCritical: true,
-		ExcludedIPRanges: []*net.IPNet{
-			{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)},
-			{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)},
-		},
+		KeyUsage:    x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 		ExtKeyUsage: slices.Clone(enrollwire.SubCAExtKeyUsage),
 	}
 }
@@ -298,7 +286,7 @@ func RawCSR(tb testing.TB, key crypto.Signer, subject pkix.Name, ext ...pkix.Ext
 	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der}))
 }
 
-// SignBack has the root sign p.CSR as asked (Limits(p.Names), a year from
+// SignBack has the root sign p.CSR as asked (Limits(), a year from
 // an hour ago), after edit changes the template, and returns the sign-back
 // with p's chain and data-plane CA.
 func (p *PKI) SignBack(tb testing.TB, edit func(*x509.Certificate)) enrollwire.SignBack {
@@ -308,7 +296,7 @@ func (p *PKI) SignBack(tb testing.TB, edit func(*x509.Certificate)) enrollwire.S
 		tb.Fatal(err)
 	}
 	now := time.Now()
-	tmpl := Limits(p.Names)
+	tmpl := Limits()
 	tmpl.SerialNumber, tmpl.Subject = big.NewInt(3), csr.Subject
 	tmpl.NotBefore, tmpl.NotAfter = now.Add(-time.Hour), now.Add(365*24*time.Hour)
 	if edit != nil {

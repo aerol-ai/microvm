@@ -15,7 +15,7 @@ import (
 // as it stands, and runs CheckSubCA on every sign-back.
 func TestFakeKeepsTheContract(t *testing.T) {
 	ctx := context.Background()
-	p := NewPKI(t, "a.example", "b.example")
+	p := NewPKI(t)
 	f := &Fake{}
 	f.Add("t", Enrollment{State: enrollwire.StateCSRHandedOut, CSR: p.CSR, Domain: "edge.example"})
 
@@ -33,7 +33,7 @@ func TestFakeKeepsTheContract(t *testing.T) {
 		t.Fatalf("out of order: %+v", e)
 	}
 
-	wide := p.SignBack(t, func(c *x509.Certificate) { c.PermittedDNSDomains = []string{"a.example"} })
+	wide := p.SignBack(t, func(c *x509.Certificate) { c.MaxPathLen, c.MaxPathLenZero = 1, false })
 	if _, err := f.SendSubCA(ctx, "t", wide); enrollwire.CodeOf(err) != enrollwire.CodeSubCARefused {
 		t.Fatalf("a sign-back CheckSubCA refuses: %v", err)
 	}
@@ -87,9 +87,6 @@ func TestFakeClock(t *testing.T) {
 // the shapes a test asks for.
 func TestPKI(t *testing.T) {
 	p := NewPKI(t)
-	if len(p.Names) != 1 || p.Names[0] != "cell.example" {
-		t.Fatalf("names = %q", p.Names)
-	}
 	sub, err := enrollwire.CheckSubCA(p.CSR, p.SignBack(t, nil), time.Now())
 	if err != nil {
 		t.Fatal(err)
@@ -97,21 +94,21 @@ func TestPKI(t *testing.T) {
 	if !sub.Anchor.Equal(p.Root) || !sub.DataPlaneCA[0].Equal(p.DataPlane) || len(sub.Warnings) != 0 {
 		t.Fatalf("sub-CA: %+v", sub)
 	}
-	if _, err := enrollwire.CheckCSRNames(p.CSR, p.Names); err != nil {
-		t.Fatalf("NewPKI's CSR against its own names: %v", err)
-	}
 	// Limits is what CheckCSR wants; Extensions carries each field.
 	name := pkix.Name{CommonName: "x", Organization: []string{enrollwire.SubCAOrganization}}
-	if _, err := enrollwire.CheckCSR(CSR(t, Key(t), name, Limits([]string{"n.example"}))); err != nil {
+	if _, err := enrollwire.CheckCSR(CSR(t, Key(t), name, Limits())); err != nil {
 		t.Fatal(err)
 	}
-	if exts := Extensions(t, Limits(nil)); len(exts) != 4 {
-		t.Fatalf("Extensions = %d extensions; want basic constraints, name constraints, key usage and extended key usage", len(exts))
+	if exts := Extensions(t, Limits()); len(exts) != 3 {
+		t.Fatalf("Extensions = %d extensions; want basic constraints, key usage and extended key usage", len(exts))
 	}
-	open := Limits([]string{"n.example"})
-	open.ExcludedIPRanges = nil
-	if _, err := enrollwire.CheckCSR(CSR(t, Key(t), name, open)); err == nil {
-		t.Fatal("a CSR with IP addresses open passed")
+	limited := Limits()
+	limited.PermittedDNSDomains = []string{"n.example"}
+	if exts := Extensions(t, limited); len(exts) != 4 {
+		t.Fatalf("Extensions with name limits = %d extensions; want 4", len(exts))
+	}
+	if _, err := enrollwire.CheckCSR(CSR(t, Key(t), name, limited)); err == nil {
+		t.Fatal("a CSR asking for name limits passed")
 	}
 
 	_, c := Serve(t, &Fake{})
