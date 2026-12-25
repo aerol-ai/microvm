@@ -170,3 +170,71 @@ func TestSignerRotateApprovalKey(t *testing.T) {
 		t.Fatalf("no approval key: %v, %d writes", err, f.writes()-w)
 	}
 }
+
+// #2119 review P2-1 (the reviewer's probe). A Secret restored one
+// generation behind the cell, and a gateway that has not had word of the
+// cell's generation yet: just started, or its pass ran with the cell
+// unknown. A write then would land at the cell's own generation, with a
+// rotated approval key, and the pass would see no rollback. So every
+// write between passes waits for one that knows the cell: nothing is
+// written, and the pass after it resets above the cell, after which the
+// rotation works.
+func TestChangeWaitsForAPassThatKnowsTheCell(t *testing.T) {
+	writes := map[string]func(context.Context, *Signer, uint32, int64) error{
+		"a rotation": func(ctx context.Context, g *Signer, key uint32, _ int64) error {
+			_, err := g.RotateApprovalKey(ctx, key)
+			return err
+		},
+		"a create": func(ctx context.Context, g *Signer, _ uint32, exp int64) error {
+			return g.AddMade(ctx, testID(5), exp)
+		},
+		"a revoke": func(ctx context.Context, g *Signer, _ uint32, exp int64) error {
+			_, err := g.RevokeToken(ctx, testID(1), exp, true)
+			return err
+		},
+	}
+	for _, mode := range []string{"no pass yet", "a pass with the cell unknown"} {
+		for name, write := range writes {
+			t.Run(mode+", "+name, func(t *testing.T) {
+				ring, f, clock := dataRing(t), emptySecret(), newClock()
+				ctx := context.Background()
+				g := signerOn(t, f, ring, clock)
+				mustSync(t, g, 0, true)
+				backup := stored(t, f, ring)
+				old, _ := backup.CurrentApproval()
+				exp := clock.now().Unix() + 3600
+				// A token made after the backup: the cell holds this
+				// generation.
+				if err := g.AddMade(ctx, testID(1), exp); err != nil {
+					t.Fatal(err)
+				}
+				cellGen := stored(t, f, ring).Generation
+				put(t, f, ring, backup)
+				h := signerOn(t, f, ring, clock)
+				if mode != "no pass yet" {
+					mustSync(t, h, 0, false)
+				}
+				w := f.writes()
+				if err := write(ctx, h, old.ID, exp); !errors.Is(err, ErrNotSigning) || f.writes() != w {
+					t.Fatalf("before a pass knows the cell: %v, %d writes", err, f.writes()-w)
+				}
+				st := mustSync(t, h, cellGen, true)
+				if st.Reset != ResetRolledBack || stored(t, f, ring).Generation <= cellGen {
+					t.Fatalf("the pass: %+v, Secret at %d, the cell at %d", st, stored(t, f, ring).Generation, cellGen)
+				}
+				// A rotation on a gateway whose read went stale waits for
+				// its next pass.
+				clock.add(FreshFor + time.Second)
+				w = f.writes()
+				if _, err := h.RotateApprovalKey(ctx, old.ID); !errors.Is(err, ErrNotSigning) || f.writes() != w {
+					t.Fatalf("a stale read: %v, %d writes", err, f.writes()-w)
+				}
+				mustSync(t, h, cellGen, true)
+				out, err := h.RotateApprovalKey(ctx, old.ID)
+				if err != nil || !out.Rotated || out.Generation <= cellGen+1 {
+					t.Fatalf("the rotation after it: %+v, %v", out, err)
+				}
+			})
+		}
+	}
+}

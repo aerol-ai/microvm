@@ -70,6 +70,12 @@ func (g *Signer) RotateApprovalKey(ctx context.Context, ifCurrent uint32) (Appro
 	}
 	var out ApprovalRotation
 	_, err := g.change(ctx, func(st State, now time.Time) (State, bool, error) {
+		// change holds g.mu. A gateway not signing (no read within
+		// FreshFor) waits for its next pass, as its creates do: an
+		// operator step runs only on a gateway that is working.
+		if !g.signingLocked() {
+			return st, false, fmt.Errorf("%w: no read of the signer Secret within %s; try again after the next pass", ErrNotSigning, FreshFor)
+		}
 		cur, ok := st.CurrentApproval()
 		if !ok {
 			return st, false, fmt.Errorf("%w: the signer Secret holds no approval key until the next pass", ErrNotSigning)

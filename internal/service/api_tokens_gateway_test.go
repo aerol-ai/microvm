@@ -681,13 +681,23 @@ func TestGatewayRevokeBeforeItCanCheck(t *testing.T) {
 	}
 	cell.stale = true
 	refused("a stale token list", gw, cell, testTokenID(2))
-	refused("before the signer's first read", cold, coldCell, testTokenID(2))
+	// A gateway whose signer has not read the Secret: its gate has no keys,
+	// so its read is not checked, though its token list is current. Its
+	// signer writes nothing before a pass that knows the cell either, so
+	// the revoke stops there, also with nothing written or sent.
+	if _, checked := cold.liveSignedTokenExpiry(cold.gatewaySigner(), testTokenID(2)); checked {
+		t.Error("a read before the signer's first read counts as checked")
+	}
+	writes, n := rc.secretWrites(), len(coldCell.sent())
+	if err := cold.RevokeAPIToken(customer, testTokenID(2)); !errors.Is(err, ErrAPITokenRevokeUnavailable) || rc.secretWrites() != writes || len(coldCell.sent()) != n {
+		t.Errorf("before the signer's first read: %v, %d Secret writes, %d sent", err, rc.secretWrites()-writes, len(coldCell.sent())-n)
+	}
 	// A record it read stale is still listed at its expiry.
 	if err := gw.RevokeAPIToken(customer, lost); err != nil || rc.secretState().Revoked[lost] != exp.Unix() {
 		t.Fatalf("a record read from a stale list: %v", err)
 	}
 	// A made token needs no record.
-	n := len(cell.sent())
+	n = len(cell.sent())
 	if err := gw.RevokeAPIToken(customer, made.ID); err != nil || len(cell.sent()) != n+1 {
 		t.Fatalf("a made token: %v", err)
 	}
