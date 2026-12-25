@@ -88,7 +88,8 @@ func apiTokenDeletesInLog(t *testing.T, c *Cluster) int {
 // an unsigned record is refused and takes no log entry, one of a signed
 // record removes it, the same revoke again takes no entry, and a server's
 // own revoke of an unsigned record works as before. An absent id is read
-// again after a barrier.
+// again after a barrier, a slow one too, and a barrier past the caller's
+// deadline proposes nothing.
 func TestSignedOnlyDeleteOnTheLeader(t *testing.T) {
 	if testing.Short() {
 		t.Skip("starts a raft node")
@@ -158,6 +159,37 @@ func TestSignedOnlyDeleteOnTheLeader(t *testing.T) {
 	c.barrierHook = func(time.Duration) error { return errors.New("barrier down") }
 	if err := gatewayRevoke("tok_0123456789ab"); err == nil || apiTokenDeletesInLog(t, c) != deletes+1 {
 		t.Fatalf("a failed barrier: %v, %d new deletes", err, apiTokenDeletesInLog(t, c)-deletes)
+	}
+	// A slow apply: the record lands only as a slow barrier ends. The
+	// revoke waits for it and still removes the record.
+	slow := signedRecord(t, "slow", "sig")
+	c.barrierHook = func(timeout time.Duration) error {
+		time.Sleep(300 * time.Millisecond)
+		if _, err := c.WriteAPIToken(ctx, APITokenWriteRequest{Token: slow}); err != nil {
+			return err
+		}
+		return c.verifyLeaderAndBarrier(timeout)
+	}
+	start := time.Now()
+	if err := gatewayRevoke(slow.ID); err != nil || time.Since(start) < 300*time.Millisecond {
+		t.Fatalf("a slow apply: %v after %v", err, time.Since(start))
+	}
+	if _, found, _ := c.LookupToken(slow.ID); found || apiTokenDeletesInLog(t, c) != deletes+2 {
+		t.Fatalf("after a slow apply: found %v, %d new deletes", found, apiTokenDeletesInLog(t, c)-deletes)
+	}
+	// A barrier slower than the caller's deadline fails closed: an error,
+	// and nothing proposed.
+	release := make(chan struct{})
+	c.barrierHook = func(time.Duration) error {
+		<-release
+		return nil
+	}
+	short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	_, err := c.WriteAPIToken(short, APITokenWriteRequest{Delete: true, ID: "tok_0123456789ac", SignedOnly: true})
+	cancel()
+	close(release)
+	if !errors.Is(err, context.DeadlineExceeded) || apiTokenDeletesInLog(t, c) != deletes+2 {
+		t.Fatalf("past the deadline: %v, %d new deletes", err, apiTokenDeletesInLog(t, c)-deletes)
 	}
 }
 
