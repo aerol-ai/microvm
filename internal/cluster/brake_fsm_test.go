@@ -71,7 +71,7 @@ func brakeLogs(t *testing.T) []*raft.Log {
 // release that lands writes one action-log event in its own apply, and a
 // refused release or a retry writes none.
 func TestBrakeFSMOps(t *testing.T) {
-	f := newPlacementFSM()
+	f := atActionLogGate(newPlacementFSM())
 
 	if got := applyDenyLogAt(t, f, 1, releaseBrakeCmd("alice", "why", brakeT0)); !errors.Is(asError(got), ErrBrakeNotHeld) {
 		t.Fatalf("release of a free brake = %v", got)
@@ -136,7 +136,7 @@ func TestBrakeFSMOps(t *testing.T) {
 // covers a later release nor survives it; and a release naming no node is
 // refused.
 func TestBrakeFSMReleaseByNode(t *testing.T) {
-	f := newPlacementFSM()
+	f := atActionLogGate(newPlacementFSM())
 	apply := func(i uint64, cmd command) any { return applyDenyLogAt(t, f, i, cmd) }
 	apply(1, setBrakeCmd(true, BrakeReasonUnheard, brakeT0))
 
@@ -215,7 +215,7 @@ func TestBrakeFSMReleaseByNode(t *testing.T) {
 // used the brake carries none, as before it.
 func TestBrakeFSMReplayAndSnapshot(t *testing.T) {
 	logs := brakeLogs(t)
-	a := newPlacementFSM()
+	a := atActionLogGate(newPlacementFSM())
 	for _, l := range logs {
 		a.Apply(l)
 	}
@@ -225,7 +225,7 @@ func TestBrakeFSMReplayAndSnapshot(t *testing.T) {
 	}
 
 	// A server that replays the whole log.
-	replayed := newPlacementFSM()
+	replayed := atActionLogGate(newPlacementFSM())
 	for _, l := range logs {
 		replayed.Apply(l)
 	}
@@ -238,7 +238,7 @@ func TestBrakeFSMReplayAndSnapshot(t *testing.T) {
 
 	// A server restored from a snapshot taken after the first release
 	// replays the rest: the same brake, and the same log.
-	mid := newPlacementFSM()
+	mid := atActionLogGate(newPlacementFSM())
 	for _, l := range logs[:3] {
 		mid.Apply(l)
 	}

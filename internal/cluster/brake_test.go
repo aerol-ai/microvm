@@ -108,6 +108,9 @@ func newBrakeCell(t *testing.T, workers int, link bool, mutate func(*config.Conf
 		// No gateway links to this server: a delete ends no session.
 		c.link = &orchestratorLink{witness: b.w, server: &LinkServer{reg: newLinkRegistry()}}
 		t.Cleanup(func() { c.link = nil }) // runs before cleanup: Close would close a link server that never served
+		// A remote cell writes action-log events from its first active
+		// version on (#2182).
+		writeActiveVersionForTest(t, c)
 	}
 	brakeHeldGauge.Set(0)
 	return b

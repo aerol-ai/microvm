@@ -64,7 +64,7 @@ func ccLogs(t *testing.T) []*raft.Log {
 // change that set it, kept while later changes leave it as it is. Each
 // change that lands writes one action-log event; the paused gauge follows.
 func TestCreateControlFSMApply(t *testing.T) {
-	f := newPlacementFSM()
+	f := atActionLogGate(newPlacementFSM())
 	var got []any
 	for _, l := range ccLogs(t) {
 		// Each change carries the leader's stamp, as SetCreateControl's does.

@@ -73,7 +73,9 @@ func TestActionLogNoChangeWritesNoEvent(t *testing.T) {
 		{name: "kube warm depths", first: command{Op: opSetKubeWarmDepths, StampUnixNano: 1000,
 			KubeWarm: []KubeWarmDepth{{Image: "python:3.12", Runtime: "gvisor", Depth: 3}}}},
 		{name: "node deny", first: denyCmd("wkr-1", 100)},
-		{name: "active version", first: activeCmd(12, 0, "v0.6.12", 100), retry: ptrCmd(activeCmd(12, 12, "v0.6.12", 1))},
+		// The applier starts at the action-log gate (#2182), so the write moves
+		// the version on from there.
+		{name: "active version", first: activeCmd(fsmOpsVersion, actionLogFSMOpsVersion, "v0.8.0", 100), retry: ptrCmd(activeCmd(fsmOpsVersion, fsmOpsVersion, "v0.8.0", 1))},
 		{name: "rollout", first: rollout},
 		{name: "rollout refusal", setup: []command{rollout}, first: eventCmd("r1", evStop, 30), retry: ptrCmd(applyCmd("r9", "v3"))},
 		{name: "rollout node", setup: []command{rollout}, first: stage},
@@ -120,13 +122,15 @@ func TestActionLogNoChangeWritesNoEvent(t *testing.T) {
 		{name: "drain", first: drain(true, false), nilAnswer: true},
 		{name: "uncordon", setup: []command{drain(true, false)}, first: drain(false, false), nilAnswer: true},
 		// The rollout's uncordon of a deleted node it found cordoned: the
-		// cordon stays, so the write changes nothing.
-		{name: "rollout uncordon of a deleted node", setup: []command{activeCmd(rolloutCordonFSMOpsVersion, 0, "v0.7.0", 1), denyCmd("w1", 2)},
+		// cordon stays, so the write changes nothing. The applier's active
+		// version (the action-log gate) is past rolloutCordonFSMOpsVersion,
+		// here and in the next row.
+		{name: "rollout uncordon of a deleted node", setup: []command{denyCmd("w1", 2)},
 			first: drain(true, false), retry: ptrCmd(drain(false, true)), nilAnswer: true},
 		// The operator's cordon of a node only the rollout drained: the
 		// drain mark stays, but the node now stays cordoned after its step
 		// (WasCordoned), so the cordon is logged once (#2149 review P3-1).
-		{name: "operator cordon of a node the rollout drained", setup: []command{activeCmd(rolloutCordonFSMOpsVersion, 0, "v0.7.0", 1),
+		{name: "operator cordon of a node the rollout drained", setup: []command{
 			applyCmd("r1", "v0.7.1", &RolloutNodeRecord{NodeID: "w1", Tier: rolloutTierWorker, State: upgradewire.NodePending, Order: 1}), drain(true, true)},
 			first: drain(true, false), nilAnswer: true},
 		// The token uncarry: a retry, or ids already lifted, lifts nothing;

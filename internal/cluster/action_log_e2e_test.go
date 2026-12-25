@@ -198,7 +198,9 @@ func TestActionLogEveryInApplyRouteLogsInItsApply(t *testing.T) {
 			}},
 		{pattern: "POST /v1/cluster/sub-ca-renewal/installed", path: fixed("/v1/cluster/sub-ca-renewal/installed"),
 			body: func(prev map[string]any) string { return jsonOf(t, map[string]string{"id": str(prev["id"])}) }},
-		{pattern: "POST /v1/cluster/upgrade/operator", path: fixed("/v1/cluster/upgrade/operator"), body: fixed(`{"version":"v1.2.3"}`)},
+		// The lab's active version is written (#2182), so the rollout below
+		// checks the operator's version: it reports the target's.
+		{pattern: "POST /v1/cluster/upgrade/operator", path: fixed("/v1/cluster/upgrade/operator"), body: fixed(`{"version":"v99.0.0"}`)},
 		// The rollout's driver is stopped, so only these calls (and the
 		// setups) move it.
 		{pattern: "POST /v1/cluster/upgrade", path: fixed("/v1/cluster/upgrade"),

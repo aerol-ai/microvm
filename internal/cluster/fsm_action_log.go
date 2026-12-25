@@ -63,7 +63,9 @@ import (
 // one wrote. And only a server writes them: the leader refuses opActionLog
 // from any other node (peerMayPropose) and drops the stamp from its
 // proposals (admitActionLog), so a worker or gateway cannot write "Aerol
-// did X".
+// did X". Apply checks the gate too: below it a stamp writes no event
+// (recordStampedActionLocked), so a leader on a build from before the
+// stamp, which lets a worker's stamp through, changes nothing (#2182).
 
 const (
 	// opActionLog appends an event, confirms an export or clears
@@ -480,6 +482,17 @@ func (f *placementFSM) recordStampedActionLocked(cmd command, index uint64, res 
 	if cmd.ActionLogStamp == nil || cmd.Op == opActionLog {
 		return
 	}
+	// Below the gate no event, whatever the entry carries (#2182). A
+	// leader on a build from before the stamp (v0.7.14 and older) has no
+	// admitActionLog: it commits a worker's or gateway's forward as it
+	// came, stamp included, and a server on that build writes nothing for
+	// it. The active version is replicated state at this index, so every
+	// server and every replay drops the same stamps, and it never moves
+	// past a server in the Raft configuration (active_version.go), so
+	// while any old server is in it every replica drops them.
+	if f.activeFVValue() < actionLogFSMOpsVersion {
+		return
+	}
 	if _, failed := res.(error); failed {
 		return
 	}
@@ -695,12 +708,20 @@ func (c *Cluster) ActionLogSince(since uint64, limit int) ActionLogPage {
 }
 
 // actionLogOn reports whether this leader writes action-log events now: it
-// serves the link (a remote cell), and every server applies them.
+// serves the link (a remote cell), and the active version has reached
+// actionLogFSMOpsVersion. That is the FSM's own gate
+// (recordStampedActionLocked), not raftServersSupport: while the active
+// version is not written yet (a new cell's first seconds,
+// activeVersionReconcileEvery), that falls back to each server's report
+// and would admit stamps the FSM then drops (#2182). It is one atomic read.
 func (c *Cluster) actionLogOn() error {
 	if c.link == nil {
 		return ErrActionLogOff
 	}
-	return c.raftServersSupport(actionLogFSMOpsVersion, "action-log events")
+	if active := c.fsm.activeFVValue(); active < actionLogFSMOpsVersion {
+		return fmt.Errorf("%w: the active cluster version is %d and action-log events need %d", ErrClusterVersion, active, actionLogFSMOpsVersion)
+	}
+	return nil
 }
 
 // actionLogStamp is the stamp for a command this leader proposes itself,
