@@ -1139,6 +1139,9 @@ Nothing in the cell can lower a generation. See "If the generation jumps
 too high" on the docs page Remote cell signing keys
 (`docs/src/content/docs/kubernetes/remote-cell-keys.mdx`).
 
+For API tokens after a restore, see
+[API tokens after a Secret restore](#api-tokens-after-a-secret-restore).
+
 ### Gateway keys refused
 
 `SandboxdGatewayKeysRefused`: a gateway or worker refused signed key
