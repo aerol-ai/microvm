@@ -1210,6 +1210,13 @@ func TestAdoptSeedThenFollower(t *testing.T) {
 	if rec, _ := leader.AdmittedNode("adopt-f"); rec.KeyHash != newHash || rec.PrevKeyHash != CertKeyHash(fLeaf) {
 		t.Fatalf("after rekey = %+v", rec)
 	}
+	// The rekey write answers the record, a retry of it too (the apply's
+	// result wraps it, rekeyApplyResult, and the leader unwraps it).
+	retried, err := leader.WriteJoin(ctx, JoinWriteRequest{Kind: joinWriteRekey, Rekey: &JoinRekeyCommand{
+		NodeID: "adopt-f", OldKeyHash: CertKeyHash(fLeaf), NewKeyHash: newHash}})
+	if err != nil || retried.Node == nil || retried.Node.KeyHash != newHash {
+		t.Fatalf("retried rekey write = %+v %v, want the record", retried, err)
+	}
 	// Refusals: no record, no signer, garbage CSR.
 	if _, err := leader.RenewNodeCert(ctx, "nobody", fLeaf, csr); !errors.Is(err, ErrNotAdmitted) {
 		t.Fatalf("renew without a record = %v", err)

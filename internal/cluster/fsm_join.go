@@ -286,6 +286,20 @@ type JoinAdoptResult struct {
 	Skipped  map[string]string `json:"skipped,omitempty"`
 }
 
+// joinTokenApplyResult is the leader FSM's answer to opPutJoinToken. Retry:
+// a retried proposal of the same create, answered with the row it made.
+type joinTokenApplyResult struct {
+	Token JoinTokenRecord
+	Retry bool
+}
+
+// rekeyApplyResult is the leader FSM's answer to opRekeyNode. Retry: the
+// node already holds the new key.
+type rekeyApplyResult struct {
+	Node  AdmittedNode
+	Retry bool
+}
+
 // JoinRekeyCommand is opRekeyNode's payload.
 type JoinRekeyCommand struct {
 	NodeID           string `json:"node_id"`
@@ -344,14 +358,14 @@ func (f *placementFSM) applyPutJoinTokenLocked(cmd command) (any, error) {
 		// A retried proposal of the same create gets the row it made; a
 		// different token on the same id never overwrites one.
 		if constantTimeEqual(old.SecretHash, in.SecretHash) {
-			return old.clone(), nil
+			return joinTokenApplyResult{Token: old.clone(), Retry: true}, nil
 		}
 		return nil, fmt.Errorf("%w: %s", ErrJoinTokenIDTaken, in.ID)
 	}
 	rec := in.clone()
 	rec.UsedBy = nil
 	f.joinTokens[rec.ID] = &rec
-	return rec.clone(), nil
+	return joinTokenApplyResult{Token: rec.clone()}, nil
 }
 
 func (f *placementFSM) applyDeleteJoinTokenLocked(cmd command) error {
@@ -605,7 +619,7 @@ func (f *placementFSM) applyRekeyNodeLocked(cmd command) (any, error) {
 		return nil, ErrNotAdmitted
 	}
 	if cur.KeyHash == in.NewKeyHash {
-		return cur, nil // a retried rekey
+		return rekeyApplyResult{Node: cur, Retry: true}, nil
 	}
 	if cur.KeyHash != in.OldKeyHash {
 		return nil, ErrRekeyConflict
@@ -625,7 +639,7 @@ func (f *placementFSM) applyRekeyNodeLocked(cmd command) (any, error) {
 	f.admitted[id] = cur
 	f.admittedByKey[cur.KeyHash] = id
 	f.publishPeerTrustLocked()
-	return cur, nil
+	return rekeyApplyResult{Node: cur}, nil
 }
 
 // tombstoneAdmittedLocked is opDenyNode's addition: the deleted node's
