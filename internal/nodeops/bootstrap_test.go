@@ -72,6 +72,16 @@ type cellOpts struct {
 	// dbPath is the backed-up node's SB_DB_PATH; "" keeps the default. A
 	// Kubernetes server pod's is podDB.
 	dbPath string
+	// wal gives the node a Raft log (raft/raft-wal, walFixture); walNested
+	// adds a folder inside it, which no log has.
+	wal, walNested bool
+}
+
+// walFixture is a raft-wal log: its meta file and two segments.
+var walFixture = map[string]string{
+	"wal-meta.db": "meta",
+	"00000000000000000001-0000000000000001.wal": "segment one",
+	"00000000000000000002-0000000000000101.wal": "segment two",
 }
 
 // podDB is a Kubernetes server pod's SB_DB_PATH
@@ -124,6 +134,14 @@ func newCellBackup(t *testing.T, c cellOpts) cellBackup {
 		write(t, filepath.Join(src.lib, "raft", "gossip-peers.json"), `["10.0.0.6:7001"]`)
 	}
 	write(t, filepath.Join(src.lib, "raft", "gossip-members.json"), `["10.0.0.9:7001"]`)
+	if c.wal || c.walNested {
+		for name, body := range walFixture {
+			write(t, filepath.Join(src.lib, "raft", "raft-wal", name), body)
+		}
+	}
+	if c.walNested {
+		write(t, filepath.Join(src.lib, "raft", "raft-wal", "old", "x.wal"), "x")
+	}
 	o := BackupOptions{WithNodeTLS: !c.noCA && !c.noNodeTLS, Version: c.version}
 	if o.Version == "" {
 		o.Version = "v0.8.0"

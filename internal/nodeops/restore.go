@@ -59,6 +59,9 @@ type RestoreOptions struct {
 	// noGenerationReport skips the report on the backup's Raft voters:
 	// BootstrapFromBackup writes a peers.json that replaces them.
 	noGenerationReport bool
+	// walMoved: BootstrapFromBackup moves the log into SB_RAFT_WAL_DIR
+	// itself (moveWAL), so the warning to do it by hand would mislead.
+	walMoved bool
 }
 
 // RestoreResult lists what a restore moved aside.
@@ -214,16 +217,21 @@ func Restore(ctx context.Context, o RestoreOptions) (RestoreResult, error) {
 	if p := r.path(key(ringName)); exists(p) {
 		fmt.Fprintf(o.Out, "the server key was rotated: the ring at %s holds it; keep it with SB_CREDENTIAL_KEY_RING_PATH unset or pointing there\n", p)
 	}
-	if node, err := ReadNode(r.path(archiveConfig)); err == nil && idx.hasTree(archiveRaft) {
+	if node, err := ReadNode(r.path(archiveConfig)); err == nil && idx.hasTree(archiveRaft+"/"+raftlogdir.DefaultName) && !o.walMoved {
 		// An archive holds the log at raft/raft-wal (Backup), and sandboxd
 		// will not leave a log there behind for SB_RAFT_WAL_DIR. A pod's
 		// own SB_RAFT_WAL_DIR (servers.logStorage) wins over the env file,
 		// and its setup container writes it back into that file on each
-		// start: there the line cannot be removed, so the log is moved.
+		// start: there the line cannot be removed, so the log is moved. One
+		// that names the default place moves nothing (raftlogdir.Resolve),
+		// and a backup with no log there leaves nothing behind.
 		wal := r.path(r.raft + "/" + raftlogdir.DefaultName)
-		if v := strings.TrimSpace(o.getenv("SB_RAFT_WAL_DIR")); live && v != "" {
+		v := strings.TrimSpace(o.getenv("SB_RAFT_WAL_DIR"))
+		switch {
+		case live && v != "" && filepath.Clean(v) == "/"+r.raft+"/"+raftlogdir.DefaultName:
+		case live && v != "":
 			fmt.Fprintf(o.Err, "WARNING: the restored Raft log is in %s, but this environment sets SB_RAFT_WAL_DIR=%s, and sandboxd refuses to start until the log is there: before it starts, move the log into that folder and record it (setup/runbooks/backup-restore.md, \"A Raft log on its own volume\")\n", wal, v)
-		} else if node.RaftWALDir != "" {
+		case node.RaftWALDir != "":
 			fmt.Fprintf(o.Err, "WARNING: the restored Raft log is in %s; sandboxd refuses to start while SB_RAFT_WAL_DIR=%s is set in %s: remove that line\n",
 				wal, node.RaftWALDir, r.path(archiveConfig))
 		}
@@ -318,6 +326,10 @@ type archiveIndex struct {
 	// manifest is MANIFEST.txt; nodeTLS the node-tls/ files, by base name.
 	manifest []byte
 	nodeTLS  map[string][]byte
+	// notFile holds the entries that are not regular files (folders, links):
+	// the bootstrap moves a Raft log only when it is a folder of files
+	// (walFiles).
+	notFile map[string]bool
 }
 
 // manifestValue is the last value of key in MANIFEST.txt, "" when absent.
@@ -420,7 +432,7 @@ func scanArchive(file string) (*archiveIndex, error) {
 	if err != nil {
 		return nil, fmt.Errorf("not a gzipped backup archive: %w", err)
 	}
-	idx := &archiveIndex{names: map[string]bool{}, env: map[string][]byte{}, nodeTLS: map[string][]byte{}}
+	idx := &archiveIndex{names: map[string]bool{}, env: map[string][]byte{}, nodeTLS: map[string][]byte{}, notFile: map[string]bool{}}
 	links := map[string]bool{}
 	tr := tar.NewReader(gz)
 	for {
@@ -484,6 +496,9 @@ func scanArchive(file string) (*archiveIndex, error) {
 			}
 		}
 		idx.names[name] = true
+		if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeRegA { //nolint:staticcheck // old tars
+			idx.notFile[name] = true
+		}
 	}
 	if _, err := io.Copy(io.Discard, gz); err != nil {
 		return nil, fmt.Errorf("read archive: %w", err)
