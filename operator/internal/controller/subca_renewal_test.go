@@ -376,6 +376,139 @@ func TestCellInstallChecks(t *testing.T) {
 	}
 }
 
+// An open renewal and the certificate in the Issuer's Secret. The record's
+// own current: installed. Its signed certificate (put in at an earlier
+// pass): "installed" is said, nothing is asked. Neither (the CA moved): a
+// new request, which replaces the record, once the sub-CA nears its end.
+func TestCellRenewalForAnotherCertificate(t *testing.T) {
+	ctx := context.Background()
+	newKey := newECKey(t)
+	for _, tc := range []struct {
+		name    string
+		signed  bool
+		secret  func(p *subCAPKI, issued *x509.Certificate) (*x509.Certificate, *ecdsa.PrivateKey)
+		keeps   bool
+		calls   string
+		state   string
+		renewed bool // the record is a new one, for the Secret's certificate
+		event   string
+	}{
+		{name: "the record's current: installed", signed: true,
+			calls: "read,installed", state: subcawire.StateInstalled, event: "SubCARenewed"},
+		{name: "its signed certificate: installed said, nothing asked", signed: true,
+			secret: func(p *subCAPKI, issued *x509.Certificate) (*x509.Certificate, *ecdsa.PrivateKey) { return issued, nil },
+			calls:  "read,installed", state: subcawire.StateInstalled},
+		{name: "another certificate on the key: asked again", signed: true,
+			secret: func(p *subCAPKI, _ *x509.Certificate) (*x509.Certificate, *ecdsa.PrivateKey) {
+				return signCert(t, subCATmpl(5, 20*24*time.Hour, nil), p.root, &p.subKey.PublicKey, p.rootKey), nil
+			}, calls: "read,request", state: subcawire.StatePending, renewed: true, event: "SubCARenewalRequested"},
+		{name: "another key: asked again, on that key", signed: true,
+			secret: func(p *subCAPKI, _ *x509.Certificate) (*x509.Certificate, *ecdsa.PrivateKey) {
+				return signCert(t, subCATmpl(5, 20*24*time.Hour, nil), p.root, &newKey.PublicKey, p.rootKey), newKey
+			}, calls: "read,request", state: subcawire.StatePending, renewed: true, event: "SubCARenewalRequested"},
+		{name: "another certificate while pending: asked again",
+			secret: func(p *subCAPKI, _ *x509.Certificate) (*x509.Certificate, *ecdsa.PrivateKey) {
+				return signCert(t, subCATmpl(5, 20*24*time.Hour, nil), p.root, &p.subKey.PublicKey, p.rootKey), nil
+			}, calls: "read,request", state: subcawire.StatePending, renewed: true, event: "SubCARenewalRequested"},
+		{name: "another certificate far from its end: told, not asked", signed: true,
+			secret: func(p *subCAPKI, _ *x509.Certificate) (*x509.Certificate, *ecdsa.PrivateKey) {
+				return signCert(t, subCATmpl(5, 200*24*time.Hour, nil), p.root, &p.subKey.PublicKey, p.rootKey), nil
+			}, calls: "read", state: subcawire.StateSigned, event: "SubCARenewalMoved"},
+		{name: "another certificate, a server on an older build: kept", signed: true, keeps: true,
+			secret: func(p *subCAPKI, _ *x509.Certificate) (*x509.Certificate, *ecdsa.PrivateKey) {
+				return signCert(t, subCATmpl(5, 20*24*time.Hour, nil), p.root, &p.subKey.PublicKey, p.rootKey), nil
+			}, calls: "read,request", state: subcawire.StateSigned, event: "SubCARenewalByHand"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newSubCAPKI(t, 30*24*time.Hour)
+			c := cellCluster()
+			issued := p.renew(nil)
+			rec := p.pending()
+			if tc.signed {
+				rec.Certificate = certPEM(issued)
+			}
+			s := p.caSecret()
+			inSecret := p.sub
+			if tc.secret != nil {
+				var key *ecdsa.PrivateKey
+				inSecret, key = tc.secret(p, issued)
+				s.Data[corev1.TLSCertKey] = []byte(certPEM(inSecret, p.root))
+				if key != nil {
+					s.Data[corev1.TLSPrivateKeyKey] = (&subCAPKI{t: t, subKey: key}).keyPEM()
+				}
+			}
+			r, api, cl := clusterRig(t, c, caIssuer(subCASecretName), s)
+			api.subCA, api.subCAKeeps = rec, tc.keeps
+			r.reconcileSubCARenewal(ctx, c, api)
+			if got := strings.Join(api.subCACalls, ","); got != tc.calls || api.subCA.State() != tc.state {
+				t.Fatalf("calls %s, %s; want %s, %s", got, api.subCA.State(), tc.calls, tc.state)
+			}
+			if (api.subCA.ID != rec.ID) != tc.renewed {
+				t.Fatalf("a new renewal: %v", api.subCA.ID != rec.ID)
+			}
+			if tc.renewed {
+				current, err := subcawire.ParseChain(api.subCA.Current)
+				if err != nil || !current[0].Equal(inSecret) {
+					t.Fatalf("the new renewal is for %v (%v), not the Secret's certificate", current, err)
+				}
+				csr, err := subcawire.ParseCSR(api.subCA.CSR)
+				if err != nil || subcawire.CheckRequest(csr, inSecret) != nil {
+					t.Fatalf("the CSR is not on the Secret's key: %v", err)
+				}
+			}
+			if tc.state != subcawire.StateInstalled {
+				if got := readSecret(t, cl, subCASecretName).Data[corev1.TLSCertKey]; string(got) != string(s.Data[corev1.TLSCertKey]) {
+					t.Fatal("the Secret changed")
+				}
+			}
+			ev := subCAEvents(r)
+			if tc.event == "" && len(ev) != 0 || tc.event != "" && (len(ev) != 1 || !strings.Contains(ev[0], tc.event)) {
+				t.Fatalf("events = %v, want %s", ev, tc.event)
+			}
+			// Told once.
+			r.reconcileSubCARenewal(ctx, c, api)
+			for _, e := range subCAEvents(r) {
+				if tc.event != "" && strings.Contains(e, tc.event) {
+					t.Fatalf("told again: %v", e)
+				}
+			}
+		})
+	}
+}
+
+// The operator stops between putting the signed certificate in the
+// Secret and saying "installed". Started again, with nothing in memory, it
+// says "installed" and asks for no new renewal: the Secret's certificate is
+// the renewal's own, not another CA's.
+func TestCellInstallAfterARestart(t *testing.T) {
+	ctx := context.Background()
+	p := newSubCAPKI(t, 30*24*time.Hour)
+	c := cellCluster()
+	issued := p.renew(nil)
+	rec := p.pending()
+	rec.Certificate = certPEM(issued)
+	r, api, cl := clusterRig(t, c, caIssuer(subCASecretName), p.caSecret())
+	api.subCA = rec
+	api.subCAInstalledErr = errors.New("the operator stopped")
+	r.reconcileSubCARenewal(ctx, c, api)
+	chain, err := subcawire.ParseChain(string(readSecret(t, cl, subCASecretName).Data[corev1.TLSCertKey]))
+	if err != nil || !chain[0].Equal(issued) || api.subCA.State() != subcawire.StateSigned {
+		t.Fatalf("before the stop: the Secret holds the new certificate %v, the record %s", err == nil && chain[0].Equal(issued), api.subCA.State())
+	}
+
+	api.subCAInstalledErr, api.subCACalls = nil, nil
+	restarted := &ClusterReconciler{Client: cl, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(100), API: api.factory, Now: time.Now}
+	for range 2 {
+		restarted.reconcileSubCARenewal(ctx, c, api)
+	}
+	if got := strings.Join(api.subCACalls, ","); got != "read,installed" || api.subCA.ID != rec.ID || api.subCA.State() != subcawire.StateInstalled {
+		t.Fatalf("after the restart: calls %s, record %s %s", got, short(api.subCA.ID), api.subCA.State())
+	}
+	if ev := subCAEvents(restarted); len(ev) != 0 {
+		t.Fatalf("events = %v", ev)
+	}
+}
+
 // What the cell cannot renew, it says once, and it never fails the pass.
 func TestCellSubCAByHandAndQuiet(t *testing.T) {
 	ctx := context.Background()

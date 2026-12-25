@@ -473,6 +473,131 @@ func TestSubCARenewalWaitsForLeaderReadReady(t *testing.T) {
 	}
 }
 
+// An open renewal made for another certificate than the one a request
+// names (the CA moved) is replaced, pending or signed, once that
+// certificate passes checkCurrent. A request for the record's own current,
+// or for its signed certificate (the cell put it in and has not said
+// "installed"), answers the record and writes nothing.
+func TestSubCARenewalReplacesARenewalForAnotherCertificate(t *testing.T) {
+	c, cleanup := rolloutTestCluster(t)
+	defer cleanup()
+	p := newSubCAPKI(t)
+	c.subCATrustHook = p.trust(nil)
+	ctx := context.Background()
+	index := func() uint64 { return c.raft.raft.LastIndex() }
+	// Other certificates on the sub-CA's key, as a person would put in.
+	moved := func(serial int64) string {
+		return subCAPEM(subCASign(t, subCATemplate(serial, 20*24*time.Hour, nil), p.root, &p.subKey.PublicKey, p.rootKey), p.root)
+	}
+	request := func(current string) (subcawire.Renewal, bool, error) {
+		return c.RequestSubCARenewal(ctx, "pat:op", subcawire.RequestBody{CSR: p.csr(t, p.subKey), Current: current})
+	}
+
+	a, changed, err := request(subCAPEM(p.sub, p.root))
+	if err != nil || !changed {
+		t.Fatalf("a = %+v %v %v", a, changed, err)
+	}
+	// Pending a, replaced by b for another certificate.
+	movedB := moved(5)
+	b, changed, err := request(movedB)
+	if err != nil || !changed || b.ID == a.ID || b.Current != movedB || b.State() != subcawire.StatePending {
+		t.Fatalf("b = %+v %v %v", b, changed, err)
+	}
+	last := index()
+	if got, changed, err := request(movedB); err != nil || changed || got != b {
+		t.Fatalf("b's certificate again = %+v %v %v", got, changed, err)
+	}
+	// Another root's certificate fails checkCurrent: nothing replaced.
+	other := newSubCAPKI(t)
+	if _, _, err := c.RequestSubCARenewal(ctx, "pat:op", subcawire.RequestBody{CSR: other.csr(t, other.subKey), Current: subCAPEM(other.sub, other.root)}); func() bool { s, _ := subCAErr(err); return s != http.StatusUnprocessableEntity }() {
+		t.Fatalf("another root's certificate = %v", err)
+	}
+	if index() != last {
+		t.Fatal("a request that replaces nothing wrote a log entry")
+	}
+
+	// Signed b: its own signed certificate answers b; another certificate
+	// replaces it.
+	signed := p.renew(t, nil)
+	b, changed, err = c.SignSubCARenewal(ctx, "token:enroll", subcawire.CertificateBody{ID: b.ID, Certificate: signed})
+	if err != nil || !changed {
+		t.Fatalf("sign b = %+v %v %v", b, changed, err)
+	}
+	last = index()
+	if got, changed, err := request(signed + subCAPEM(p.root)); err != nil || changed || got != b {
+		t.Fatalf("b's signed certificate = %+v %v %v", got, changed, err)
+	}
+	if index() != last {
+		t.Fatal("the signed certificate wrote a log entry")
+	}
+	movedD := moved(6)
+	d, changed, err := request(movedD)
+	if err != nil || !changed || d.ID == b.ID || d.Current != movedD || d.State() != subcawire.StatePending {
+		t.Fatalf("d = %+v %v %v", d, changed, err)
+	}
+	if _, _, err := c.SubCARenewalInstalled(ctx, "pat:op", subcawire.InstalledBody{ID: b.ID}); func() bool { s, _ := subCAErr(err); return s != http.StatusConflict }() {
+		t.Fatalf("installed for replaced b = %v", err)
+	}
+	if got := c.fsm.subCARenewalView(); got == nil || *got != d {
+		t.Fatalf("the record = %+v", got)
+	}
+}
+
+// Until every server can replace a renewal, a request for another
+// certificate answers the open one as before: a server on an older build
+// would keep it while the rest replace it.
+func TestSubCARenewalReplaceWaitsForEveryServer(t *testing.T) {
+	c, cleanup := rolloutTestCluster(t)
+	defer cleanup()
+	p := newSubCAPKI(t)
+	c.subCATrustHook = p.trust(nil)
+	ctx := context.Background()
+	a, _, err := c.RequestSubCARenewal(ctx, "pat:op", subcawire.RequestBody{CSR: p.csr(t, p.subKey), Current: subCAPEM(p.sub)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.raft.raft.AddNonvoter("sca-old", "127.0.0.1:1", 0, 0).Error(); err != nil {
+		t.Fatal(err)
+	}
+	stopGossipRefresh(t, c)
+	c.gossip.currentMemberIndex().upsert(Member{NodeID: "sca-old", Alive: true, FSMOpsVersion: subCARenewalReplaceFSMOpsVersion - 1})
+	last := c.raft.raft.LastIndex()
+	moved := subCAPEM(subCASign(t, subCATemplate(5, 20*24*time.Hour, nil), p.root, &p.subKey.PublicKey, p.rootKey))
+	got, changed, err := c.RequestSubCARenewal(ctx, "pat:op", subcawire.RequestBody{CSR: p.csr(t, p.subKey), Current: moved})
+	if err != nil || changed || got != a || c.raft.raft.LastIndex() != last {
+		t.Fatalf("with an older server = %+v %v %v", got, changed, err)
+	}
+	c.gossip.currentMemberIndex().upsert(Member{NodeID: "sca-old", Alive: true, FSMOpsVersion: subCARenewalReplaceFSMOpsVersion})
+	if got, changed, err := c.RequestSubCARenewal(ctx, "pat:op", subcawire.RequestBody{CSR: p.csr(t, p.subKey), Current: moved}); err != nil || !changed || got.ID == a.ID {
+		t.Fatalf("once every server can = %+v %v %v", got, changed, err)
+	}
+}
+
+// subCARenewalReplaceable on records a request cannot replace.
+func TestSubCARenewalReplaceable(t *testing.T) {
+	p := newSubCAPKI(t)
+	current := subCAPEM(p.sub)
+	another := subCASign(t, subCATemplate(5, 20*24*time.Hour, nil), p.root, &p.subKey.PublicKey, p.rootKey)
+	for _, tc := range []struct {
+		name string
+		rec  subcawire.Renewal
+		id   string
+		want bool
+	}{
+		{"pending, for another certificate", subcawire.Renewal{ID: "a", Current: current}, "b", true},
+		{"signed, for another certificate", subcawire.Renewal{ID: "a", Current: current, Certificate: p.renew(t, nil)}, "b", true},
+		{"the same renewal", subcawire.Renewal{ID: "a", Current: current}, "a", false},
+		{"installed", subcawire.Renewal{ID: "a", Current: current, Certificate: p.renew(t, nil), InstalledAt: 1}, "b", false},
+		{"its own current", subcawire.Renewal{ID: "a", Current: subCAPEM(another)}, "b", false},
+		{"its own signed certificate", subcawire.Renewal{ID: "a", Current: current, Certificate: subCAPEM(another)}, "b", false},
+		{"a current that does not parse", subcawire.Renewal{ID: "a", Current: "x"}, "b", false},
+	} {
+		if got := subCARenewalReplaceable(tc.rec, tc.id, another); got != tc.want {
+			t.Errorf("%s = %v", tc.name, got)
+		}
+	}
+}
+
 // No peer can move the renewal through the raw apply route, a server
 // included: only the leader's checks above propose it.
 func TestSubCARenewalIsNotForwardable(t *testing.T) {

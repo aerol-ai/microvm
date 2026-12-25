@@ -313,9 +313,19 @@ func (r *ClusterReconciler) renewOwnSubCA(ctx context.Context, c *v1.AerolCluste
 	// installed but could not close: an open one stops the next.
 	near := sub.NotAfter.Sub(r.now()) <= subCARenewBefore
 	rec, err := r.readSubCARenewal(ctx, c, api, near)
-	switch {
-	case err != nil:
+	if err != nil {
 		return err
+	}
+	moved := subCARenewalMoved(chain, rec)
+	switch {
+	case moved && !near:
+		r.subCAEvent(c, "moved/"+rec.ID, corev1.EventTypeNormal, "SubCARenewalMoved", fmt.Sprintf(
+			"renewal %s was asked for a certificate the issuer's Secret no longer holds, so it cannot be installed. A new renewal replaces it once the sub-CA (runs out %s) is within %d days of its end",
+			short(rec.ID), day(sub.NotAfter), int(subCARenewBefore.Hours()/24)))
+		return nil
+	case moved:
+		// Asked again below, for the Secret's certificate: the leader
+		// replaces the open renewal with it.
 	case rec != nil && rec.State() == subcawire.StateSigned:
 		return r.installSubCA(ctx, c, api, &s, chain, rec, gauge)
 	case !near:
@@ -344,9 +354,45 @@ func (r *ClusterReconciler) renewOwnSubCA(ctx context.Context, c *v1.AerolCluste
 		return quietOldCell(err)
 	}
 	r.rememberSubCA(c, &out)
+	if moved && out.ID == rec.ID {
+		// The leader kept it: a server is on a build that cannot replace
+		// a renewal. The next pass asks again.
+		r.subCAEvent(c, "kept/"+rec.ID, corev1.EventTypeWarning, "SubCARenewalByHand", fmt.Sprintf(
+			"renewal %s was asked for a certificate the issuer's Secret no longer holds, and the cell keeps it until every server can replace it. Upgrade the servers, or renew the orchestrator sub-CA by hand before %s",
+			short(rec.ID), day(sub.NotAfter)))
+		return nil
+	}
 	r.subCAEvent(c, "requested/"+out.ID, corev1.EventTypeNormal, "SubCARenewalRequested", fmt.Sprintf(
 		"the orchestrator sub-CA runs out %s; asked the customer's operator to have its root sign a new certificate on the same key (renewal %s)", day(sub.NotAfter), short(out.ID)))
 	return nil
+}
+
+// subCARenewalMoved: the open renewal rec was asked for another
+// certificate than chain[0], the one in the Issuer's Secret now (a person
+// put in another one), so it can never be installed. A request for
+// chain[0] replaces it at the leader.
+//
+// The Secret's certificate is not "another" when it is rec's own signed
+// certificate (this operator put it in at an earlier pass and stopped
+// before it said "installed": installSubCA says it now), or when it runs
+// as long as that one (overtaken: installSubCA closes rec).
+func subCARenewalMoved(chain []*x509.Certificate, rec *subcawire.Renewal) bool {
+	if rec == nil || rec.State() == subcawire.StateInstalled {
+		return false
+	}
+	current, err := subcawire.ParseChain(rec.Current)
+	if err != nil || current[0].Equal(chain[0]) {
+		return false
+	}
+	if rec.Certificate != "" {
+		// Its own signed certificate ends when it does; one that ends as
+		// late or later overtook it.
+		issued, err := subcawire.ParseChain(rec.Certificate)
+		if err != nil || !issued[0].NotAfter.After(chain[0].NotAfter) {
+			return false
+		}
+	}
+	return true
 }
 
 // installSubCA puts a signed renewal in the Issuer's Secret: the new

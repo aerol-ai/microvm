@@ -31,7 +31,7 @@ const (
 // it once per release that adds such a feature, and give the feature its
 // own constant naming the version that introduced it.
 const (
-	fsmOpsVersion              = 40
+	fsmOpsVersion              = 41
 	egressProfileFSMOpsVersion = 1 // opPutEgressProfile, opDeleteEgressProfile
 	// auditCallerFSMOpsVersion: audit records carry a hash-covered caller
 	// field (AuditCallerWritesAllowed).
@@ -116,7 +116,10 @@ const (
 // (createControlFSMOpsVersion in fsm_create_control.go); 40 is the cut-off
 // share ledger and window, ops 66-69 (cutoffSharesFSMOpsVersion in
 // fsm_cutoff_shares.go; a placeholder that moves to the next free version
-// when it merges).
+// when it merges); 41 is a sub-CA renewal request that replaces an open
+// renewal made for another certificate (Replaces,
+// subCARenewalReplaceFSMOpsVersion in fsm_subca_renewal.go; a placeholder
+// that moves to its place in the merge order).
 // Versions
 // 6 to 8 are the gates in the block above.
 

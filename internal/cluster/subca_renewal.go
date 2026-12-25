@@ -128,7 +128,9 @@ func (c *Cluster) SubCARenewal(ctx context.Context) (*subcawire.Renewal, error) 
 
 // RequestSubCARenewal opens a renewal: req.CSR on the key of req.Current,
 // the CA that signs this cell's servers. While one is open, it answers
-// that one and writes nothing; the caller follows it.
+// that one and writes nothing; the caller follows it. The one exception is
+// an open renewal made for another certificate (subCARenewalReplaceable):
+// the request replaces it.
 func (c *Cluster) RequestSubCARenewal(ctx context.Context, caller string, req subcawire.RequestBody) (subcawire.Renewal, bool, error) {
 	if err := c.subCALeaderReady(ctx); err != nil {
 		return subcawire.Renewal{}, false, err
@@ -152,12 +154,45 @@ func (c *Cluster) RequestSubCARenewal(ctx context.Context, caller string, req su
 		return subcawire.Renewal{}, false, subCARefused(err)
 	}
 	id := subcawire.RenewalID(csr, chain[0])
-	if cur := c.fsm.subCARenewalView(); cur != nil && (cur.State() != subcawire.StateInstalled || cur.ID == id) {
-		return *cur, false, nil
-	}
 	step := SubCARenewalStep{Step: subCAStepRequest, ID: id,
 		CSR: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csr.Raw})), Current: chainPEM(chain)}
+	if cur := c.fsm.subCARenewalView(); cur != nil && (cur.State() != subcawire.StateInstalled || cur.ID == id) {
+		if !subCARenewalReplaceable(*cur, id, chain[0]) {
+			return *cur, false, nil
+		}
+		// A server on an older build would keep the open record while the
+		// rest replace it; until every server is on this one, the request
+		// is answered as before.
+		if c.raftServersSupport(subCARenewalReplaceFSMOpsVersion, "replacing a sub-CA renewal") != nil {
+			return *cur, false, nil
+		}
+		step.Replaces = cur.ID
+	}
 	return c.proposeSubCARenewal(ctx, caller, step)
+}
+
+// subCARenewalReplaceable: the open renewal cur was made for another
+// certificate than current, the one the cell's CA Secret holds now (the
+// CA moved: a person put in another one), so it can never be installed. A
+// request for current, which checkCurrent has passed, replaces it.
+//
+// It is not replaced when current is its own signed certificate: the
+// cell's operator put that in and has not said "installed" yet (it may
+// have stopped between the two); the installed step is next.
+func subCARenewalReplaceable(cur subcawire.Renewal, id string, current *x509.Certificate) bool {
+	if cur.State() == subcawire.StateInstalled || cur.ID == id {
+		return false
+	}
+	for _, pemText := range []string{cur.Current, cur.Certificate} {
+		if pemText == "" {
+			continue
+		}
+		chain, err := subcawire.ParseChain(pemText)
+		if err != nil || chain[0].Equal(current) {
+			return false
+		}
+	}
+	return true
 }
 
 // SignSubCARenewal takes the certificate the customer's root signed for
@@ -270,7 +305,7 @@ func (c *Cluster) proposeSubCARenewal(ctx context.Context, caller string, step S
 	}
 	res, _ := result.(subCARenewalApplyResult)
 	if res.Changed && c.logger != nil {
-		c.logger.Info("cluster: the orchestrator sub-CA's renewal moved", "id", res.Record.ID, "step", step.Step, "state", res.Record.State(), "caller", caller)
+		c.logger.Info("cluster: the orchestrator sub-CA's renewal moved", "id", res.Record.ID, "step", step.Step, "state", res.Record.State(), "replaces", step.Replaces, "caller", caller)
 	}
 	return res.Record, res.Changed, nil
 }

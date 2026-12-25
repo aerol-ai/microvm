@@ -43,7 +43,9 @@ import (
 const (
 	// SubCARenewalPath: GET answers the renewal (404 when there never was
 	// one). POST (RequestBody) asks for one; while one is open, it answers
-	// that one and starts nothing.
+	// that one and starts nothing. The exception: an open one asked for
+	// another certificate than this request's current one, and not signed
+	// with it, can never be installed, so this request replaces it.
 	SubCARenewalPath = "/v1/cluster/sub-ca-renewal"
 	// SubCARenewalCertificatePath: POST (CertificateBody) hands in the
 	// signed certificate. The same certificate again answers the same.

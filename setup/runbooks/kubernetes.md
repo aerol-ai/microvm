@@ -1344,9 +1344,10 @@ The alert's `aerolcluster_namespace` and `aerolcluster` name the cluster.
 | `SubCARenewalWaits` naming `ca.crt` | customer | No node certificate Secret of this cluster holds `ca.crt` yet, so the operator cannot check the cell's certificate against your root. It signs nothing until one does. |
 | `SubCARenewalNeedsSigning` | customer | A person must sign. The event says why: no `subCAIssuerRef`, the request was denied or failed, or the issuer's certificate is wider than the old one. |
 | `SubCARenewalRefused` | either | A check failed. The event names it. Nothing was handed in or installed. On the customer's side, "does not chain to your root" means the cell sent, as the certificate to renew, one your root did not sign: find out why before anyone signs by hand. |
-| `SubCARenewalByHand` | cell | The operator cannot renew this cell's CA: the node issuer is a ClusterIssuer (its Secret is in cert-manager's namespace), or not a CA issuer. |
+| `SubCARenewalByHand` | cell | The operator cannot renew this cell's CA: the node issuer is a ClusterIssuer (its Secret is in cert-manager's namespace), or not a CA issuer. Or the open renewal is for a certificate no longer in the CA Secret, and a server of the cell is on a version that cannot replace it: upgrade the servers. |
 | `SubCARenewalSigned`, then `SubCARenewed` | customer, then cell | Done. The alert clears within the hour. |
 | `SubCARenewalOvertaken` | cell | A newer certificate was already in the CA Secret (someone renewed it by hand), so the operator closed the renewal without installing it. Nothing to do. |
+| `SubCARenewalMoved` | cell | Someone put another certificate in the CA Secret while a renewal was open, so that renewal cannot be installed. Nothing to do: within 60 days of the new certificate's end, the operator asks again and the cell replaces the old renewal (`SubCARenewalRequested`). |
 
 **Fix.**
 
