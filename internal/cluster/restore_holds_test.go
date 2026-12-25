@@ -257,6 +257,12 @@ func TestConfirmRestoredPlacementsDoesNoRecoveryIO(t *testing.T) {
 	if f.recoveryStore == nil {
 		t.Fatal("the FSM has no recovery store to wrap")
 	}
+	refs := map[string]string{}
+	for _, id := range []string{"sb-1", "sb-2", "sb-3"} {
+		if refs[id] = f.placements[id].RecoveryRef; refs[id] == "" {
+			t.Fatalf("%s has no recovery ref before the confirm", id)
+		}
+	}
 	var gets, puts int
 	f.recoveryStore = noIORecoveryStore{f.recoveryStore, &gets, &puts}
 	var rows []RestoredPlacementRow
@@ -266,6 +272,14 @@ func TestConfirmRestoredPlacementsDoesNoRecoveryIO(t *testing.T) {
 	got, _ := applyDenyLogAt(t, f, 6, restoredConfirmCmd("wkr-1", b, rows...)).(RestoredConfirmResult)
 	if got.Confirmed != 3 || gets != 0 || puts != 0 {
 		t.Fatalf("confirm = %+v with %d reads and %d writes; want 3 confirmed, no I/O", got, gets, puts)
+	}
+	// The stored row is still the hot half (splitPlacement): no recovery
+	// payload in the hot map or the snapshot, and the same ref.
+	for _, id := range []string{"sb-1", "sb-2", "sb-3"} {
+		hot := f.placements[id]
+		if hot.Spec != nil || hot.SecretRef != "" || hot.SecretVersion != 0 || hot.RecoveryRef != refs[id] {
+			t.Fatalf("%s hot row after the confirm carries the payload or lost its ref: %+v", id, hot)
+		}
 	}
 	for _, id := range []string{"sb-1", "sb-2", "sb-3"} {
 		if p, ok := f.get(id); !ok || p.Version != 6 || p.Spec == nil || p.Spec.Image != "x" {
