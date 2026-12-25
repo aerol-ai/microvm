@@ -329,6 +329,8 @@ type command struct {
 	OperatorVersion *OperatorVersionRecord `json:"operator_version,omitempty"`
 	// CellGeneration carries opSetCellGeneration (fsm_cell_generation.go).
 	CellGeneration *CellGenerationChange `json:"cell_generation,omitempty"`
+	// TokenUncarry carries opUncarryAPITokens (fsm_token_uncarry.go).
+	TokenUncarry *identity.TokenUncarry `json:"token_uncarry,omitempty"`
 }
 
 type reservationCommand struct {
@@ -2248,6 +2250,8 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 		return result
 	case opSetCellGeneration:
 		return f.applySetCellGenerationLocked(cmd, log.Index)
+	case opUncarryAPITokens:
+		return f.applyUncarryAPITokensLocked(cmd, log.Index)
 	case opPutServerSigning:
 		result, err := f.applyPutServerSigningLocked(cmd)
 		if err != nil {
@@ -4405,6 +4409,11 @@ type fsmSnapshotPayload struct {
 	// Optional; an older snapshot decodes it as nil, which reads as "no
 	// tokens". An older build decoding a newer snapshot ignores the field.
 	APITokens []identity.TokenRecord
+	// APITokenUncarry is the token uncarry record (fsm_token_uncarry.go).
+	// Optional: an older snapshot decodes it as nil, no record. Nothing
+	// writes it until every server applies the op
+	// (tokenUncarryFSMOpsVersion).
+	APITokenUncarry *identity.TokenUncarry
 	// WarmPools is the replicated warm-pool entry set. Optional; an older
 	// snapshot decodes it as nil, which reads as "no entries". An older
 	// build decoding a newer snapshot ignores the field, which is safe
@@ -4568,6 +4577,7 @@ func (f *placementFSM) Snapshot() (raft.FSMSnapshot, error) {
 		teamQuotas:         f.teamQuotasSnapshotLocked(),
 		snapshotNodes:      snapshotNodes,
 		apiTokens:          f.apiTokens().snapshot(),
+		apiTokenUncarry:    f.apiTokens().uncarrySnapshot(),
 		warmPools:          f.warmPoolsSnapshotLocked(),
 		kubeWarm:           f.kubeWarmSnapshotLocked(),
 		moveHandoffs:       f.moveHandoffsSnapshotLocked(),
@@ -4700,6 +4710,7 @@ func (f *placementFSM) restoreSnapshot(raw []byte) error {
 	f.teamUsageEntries = make(map[string]teamUsageEntry)
 	f.restoreTeamQuotasLocked(payload.TeamQuotas)
 	f.apiTokens().restore(payload.APITokens, payload.Version)
+	f.apiTokens().restoreUncarry(payload.APITokenUncarry)
 	f.restoreWarmPoolsLocked(payload.WarmPools, payload.Version)
 	f.restoreKubeWarmLocked(payload.KubeWarm)
 	f.restoreIdentityLocked(payload.IdentityKeys, payload.IdentityRoles)
@@ -4869,6 +4880,7 @@ type fsmSnapshot struct {
 	egressProfiles     []EgressProfileRecord
 	snapshotNodes      map[string]string
 	apiTokens          []identity.TokenRecord
+	apiTokenUncarry    *identity.TokenUncarry
 	warmPools          []WarmPoolRecord
 	kubeWarm           []KubeWarmDepth
 	moveHandoffs       map[string]string
@@ -4926,6 +4938,7 @@ func (s *fsmSnapshot) Persist(sink raft.SnapshotSink) (err error) {
 		EgressProfiles:     s.egressProfiles,
 		SnapshotNodes:      s.snapshotNodes,
 		APITokens:          s.apiTokens,
+		APITokenUncarry:    s.apiTokenUncarry,
 		WarmPools:          s.warmPools,
 		KubeWarm:           s.kubeWarm,
 		MoveHandoffs:       s.moveHandoffs,

@@ -367,6 +367,8 @@ func (s *Service) StartAPITokens(ctx context.Context) error {
 				// (token_carry.go).
 				Carry:       tokenCarryStore{db: s.store, now: s.apiTokenNow},
 				OnResetting: cluster.SetCellGenerationTokensResetting,
+				// An uncarry lifts only this node's generation's carry.
+				CellGeneration: tokenCellGeneration(s.Cluster()),
 			})
 			s.apiTokenMirror = m
 			s.followCellGenerationForTokens(ctx, m)

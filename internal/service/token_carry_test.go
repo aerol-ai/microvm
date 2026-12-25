@@ -87,6 +87,8 @@ func (f *fakeTokenResetWorker) SetCellGenerationTokenCopy(src func() (cluster.Ce
 	f.copySrc = src
 }
 
+func (f *fakeTokenResetWorker) CellGeneration() string { return "gen-b" }
+
 func (f *fakeTokenResetWorker) source() func() (cluster.CellGenerationTokenCopy, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -165,5 +167,21 @@ func TestFollowCellGenerationForTokensEdges(t *testing.T) {
 	waitTokenCarry(t, "the follower to end on a closed channel", func() bool { return hooks.unsubscribed.Load() == 1 })
 	if m.Resetting() {
 		t.Fatal("a closed channel reset the mirror")
+	}
+}
+
+// TestTokenCellGeneration: the mirror reads the agent's confirmed id; a
+// cluster client without one gives the mirror none.
+func TestTokenCellGeneration(t *testing.T) {
+	if tokenCellGeneration(struct{}{}) != nil {
+		t.Fatal("a client without an id gave the mirror one")
+	}
+	// A Noop (single node) names none, and no uncarry names "".
+	if g := tokenCellGeneration(cluster.NewNoop("n", "http://n", "")); g != nil && g() != "" {
+		t.Fatalf("a Noop names %q", g())
+	}
+	hooks := &fakeTokenResetWorker{}
+	if g := tokenCellGeneration(hooks); g == nil || g() != "gen-b" {
+		t.Fatal("the agent's id is not read")
 	}
 }

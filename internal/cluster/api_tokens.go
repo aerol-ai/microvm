@@ -47,6 +47,10 @@ const (
 	apiTokenCodeClusterVersion = "cluster_version"
 	apiTokenCodeTTL            = "ttl"
 	apiTokenCodeWriterRefused  = "writer_refused"
+	// The uncarry (fsm_token_uncarry.go): no current generation, or a
+	// record that names no ids or too many.
+	apiTokenCodeUncarryGeneration = "uncarry_generation"
+	apiTokenCodeUncarryInvalid    = "uncarry_invalid"
 )
 
 var (
@@ -65,11 +69,21 @@ var (
 const apiTokenTTLSkew = 5 * time.Minute
 
 // APITokenWriteRequest creates a token (Delete false, Token set) or revokes
-// one (Delete true, ID set). A create carries the secret's hash only.
+// one (Delete true, ID set). A create carries the secret's hash only. With
+// Uncarry set it is neither: it lifts the carry of the current cell
+// generation from the ids named, or from all (fsm_token_uncarry.go).
 type APITokenWriteRequest struct {
-	Delete bool                 `json:"delete,omitempty"`
-	Token  identity.TokenRecord `json:"token"`
-	ID     string               `json:"id,omitempty"`
+	Delete  bool                 `json:"delete,omitempty"`
+	Token   identity.TokenRecord `json:"token"`
+	ID      string               `json:"id,omitempty"`
+	Uncarry *TokenUncarryRequest `json:"uncarry,omitempty"`
+}
+
+// TokenUncarryRequest names the tokens to lift from the carry, or all. The
+// leader adds the cell generation.
+type TokenUncarryRequest struct {
+	IDs []string `json:"ids,omitempty"`
+	All bool     `json:"all,omitempty"`
 }
 
 // APITokenWriteResponse is the outcome. Code is set, and Token empty, when
@@ -78,6 +92,9 @@ type APITokenWriteResponse struct {
 	Token   identity.TokenRecord `json:"token"`
 	Code    string               `json:"code,omitempty"`
 	Message string               `json:"message,omitempty"`
+	// Uncarry is the stored record after an uncarry: the generation's ids
+	// so far, all of them, or all.
+	Uncarry *identity.TokenUncarry `json:"uncarry,omitempty"`
 }
 
 // APITokenWriteOutcome turns a write error into the body a peer gets, and
@@ -94,6 +111,10 @@ func APITokenWriteOutcome(err error) APITokenWriteResponse {
 		return APITokenWriteResponse{Code: apiTokenCodeTTL, Message: err.Error()}
 	case errors.Is(err, ErrAPITokenWriterRefused):
 		return APITokenWriteResponse{Code: apiTokenCodeWriterRefused, Message: err.Error()}
+	case errors.Is(err, ErrTokenUncarryGeneration):
+		return APITokenWriteResponse{Code: apiTokenCodeUncarryGeneration, Message: err.Error()}
+	case errors.Is(err, identity.ErrTokenUncarryInvalid):
+		return APITokenWriteResponse{Code: apiTokenCodeUncarryInvalid, Message: err.Error()}
 	}
 	return APITokenWriteResponse{}
 }
@@ -113,6 +134,10 @@ func (r APITokenWriteResponse) err() error {
 		sentinel = ErrAPITokenTTL
 	case apiTokenCodeWriterRefused:
 		sentinel = ErrAPITokenWriterRefused
+	case apiTokenCodeUncarryGeneration:
+		sentinel = ErrTokenUncarryGeneration
+	case apiTokenCodeUncarryInvalid:
+		sentinel = identity.ErrTokenUncarryInvalid
 	default:
 		return fmt.Errorf("cluster: API token write: %s: %s", r.Code, r.Message)
 	}
@@ -135,6 +160,13 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 	if err := c.signedTokenWriteAllowed(req); err != nil {
 		return APITokenWriteResponse{}, err
 	}
+	if req.Uncarry != nil {
+		// Before the forward too: an older leader would read the request
+		// as a create with no token.
+		if err := c.raftServersSupport(tokenUncarryFSMOpsVersion, "the token uncarry"); err != nil {
+			return APITokenWriteResponse{}, err
+		}
+	}
 	if c.raft.raft.State() != raft.Leader {
 		var out APITokenWriteResponse
 		if err := c.forwardToLeaderJSON(ctx, "API token write", PublicInternalAPITokenWritePath, req, &out); err != nil {
@@ -144,6 +176,9 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 	}
 	if err := c.raftServersSupport(apiTokenFSMOpsVersion, "API tokens"); err != nil {
 		return APITokenWriteResponse{}, err
+	}
+	if req.Uncarry != nil {
+		return c.writeTokenUncarry(ctx, *req.Uncarry)
 	}
 	now := time.Now()
 	if !req.Delete {

@@ -88,6 +88,9 @@ type apiTokenState struct {
 	// token walk's spread (cellGenerationTokenWalkSpread) without a pass
 	// over the table.
 	bytes int64
+	// uncarry is the token uncarry record of the current cell generation
+	// (fsm_token_uncarry.go); nil when none was written.
+	uncarry *identity.TokenUncarry
 }
 
 // sortedTokenIDs is apiTokenState.sorted: read-only once stored, since
@@ -261,6 +264,10 @@ func (s *apiTokenState) page(after string, limit int) identity.TokenPage {
 		start++
 	}
 	out := identity.TokenPage{Tokens: []identity.TokenRecord{}, Version: s.last}
+	if after == "" {
+		// Every walk starts here: the uncarry rides its first page.
+		out.Uncarry = s.uncarry.Clone()
+	}
 	budget := apiTokenPageByteBudget
 	for i := start; i < len(ids); i++ {
 		rec := s.byID[ids[i]]
@@ -309,7 +316,7 @@ func (s *apiTokenState) changesSince(since uint64) (identity.TokenChanges, bool)
 	if since >= s.last {
 		return identity.TokenChanges{Changes: []identity.TokenChange{}, Next: since, Floor: s.ring.floor}, false
 	}
-	resp := identity.TokenChanges{Changes: []identity.TokenChange{}, Floor: s.ring.floor}
+	resp := identity.TokenChanges{Changes: []identity.TokenChange{}, Floor: s.ring.floor, Uncarry: s.uncarrySinceLocked(since)}
 	if since < s.ring.floor {
 		resp.Resnapshot = true
 		resp.Next = s.last

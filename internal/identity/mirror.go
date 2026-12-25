@@ -83,6 +83,9 @@ type TokenChanges struct {
 	// Resnapshot means the server's change ring no longer covers since.
 	Resnapshot bool   `json:"resnapshot,omitempty"`
 	Floor      uint64 `json:"floor"`
+	// Uncarry is the cell's uncarry record when it was written past
+	// since (token_uncarry.go).
+	Uncarry *TokenUncarry `json:"uncarry,omitempty"`
 }
 
 // TokenPage is one page of the full token list, in id order.
@@ -92,6 +95,8 @@ type TokenPage struct {
 	Next string `json:"next,omitempty"`
 	// Version is the serving server's token version when it read the page.
 	Version uint64 `json:"version"`
+	// Uncarry is the cell's uncarry record, on the first page only.
+	Uncarry *TokenUncarry `json:"uncarry,omitempty"`
 }
 
 // TokenFeed fetches the server tier's token feed (cluster.Agent implements
@@ -181,6 +186,10 @@ type MirrorConfig struct {
 	// OnResetting is told when a reset starts waiting for its walk (true)
 	// and when the walk lands (false): the resetting{key=tokens} gauge.
 	OnResetting func(bool)
+	// CellGeneration is the cell generation id this node confirmed: an
+	// uncarry of that generation only is applied (token_uncarry.go). nil
+	// applies none.
+	CellGeneration func() string
 }
 
 func (c MirrorConfig) withDefaults() MirrorConfig {
@@ -247,6 +256,8 @@ type TokenMirror struct {
 	resetEpoch uint64
 	everSynced bool
 	copyCursor uint64
+	// uncarryIndex is the highest uncarry record applied (applyUncarry).
+	uncarryIndex uint64
 	// resetWindow is the next walk's wait after a reset (nanos; -1 for
 	// none); resetting is true from a reset until its walk lands.
 	resetWindow atomic.Int64
@@ -594,6 +605,11 @@ func (m *TokenMirror) poll(ctx context.Context) error {
 		}
 		m.mu.Unlock()
 		m.gate.forget(gone...)
+		if err := m.applyUncarry(ctx, resp.Uncarry); err != nil {
+			// The cursor moved past the record: walk again to see it.
+			m.needResync.Store(true)
+			return err
+		}
 		if !resp.More {
 			m.markSynced()
 			return nil
@@ -620,6 +636,7 @@ func (m *TokenMirror) resync(ctx context.Context) error {
 	after := ""
 	low := uint64(0)
 	pages := 0
+	var uncarry *TokenUncarry
 	for {
 		body, err := m.feed.FetchTokenPage(ctx, after, m.cfg.PageLimit)
 		if err != nil {
@@ -633,6 +650,7 @@ func (m *TokenMirror) resync(ctx context.Context) error {
 			low = page.Version
 		}
 		pages++
+		uncarry = newerUncarry(uncarry, page.Uncarry)
 		for _, rec := range page.Tokens {
 			mergeTokenChange(rows, TokenChange{Index: rec.Version, ID: rec.ID, Token: &rec})
 		}
@@ -666,6 +684,7 @@ func (m *TokenMirror) resync(ctx context.Context) error {
 		for _, ch := range resp.Changes {
 			mergeTokenChange(rows, ch)
 		}
+		uncarry = newerUncarry(uncarry, resp.Uncarry)
 		if resp.Next > cursor {
 			cursor = resp.Next
 		}
@@ -716,6 +735,13 @@ func (m *TokenMirror) resync(ctx context.Context) error {
 	m.pruneCarried(ctx, gone)
 	if m.resetting.Swap(false) {
 		m.notifyResetting(false)
+	}
+	// After the carry, so an uncarry of this generation lifts what the
+	// walk just carried. A failure leaves the ids refused, the safe side,
+	// and the next walk tries again.
+	if err := m.applyUncarry(ctx, uncarry); err != nil {
+		m.needResync.Store(true)
+		m.logWarn("identity: token uncarry not applied; the next walk retries", "err", err)
 	}
 	m.logInfo("identity: token mirror synced from a full page walk", "tokens", len(rows), "cursor", cursor, "pages", pages)
 	return nil

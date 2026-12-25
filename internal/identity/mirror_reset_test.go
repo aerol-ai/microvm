@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"expvar"
+	"fmt"
 	"slices"
 	"sync"
 	"testing"
@@ -418,4 +419,125 @@ func TestTokenMirrorCarryStoreErrors(t *testing.T) {
 	if _, fresh := lookupState(m3, h.t1.ID); fresh {
 		t.Fatal("a mirror whose carry never loaded answered fresh")
 	}
+}
+
+// TestTokenUncarryValidate: the ids are trimmed, sorted and kept once; a
+// record with no generation, no ids and not all, or past the bound is
+// refused.
+func TestTokenUncarryValidate(t *testing.T) {
+	u := &TokenUncarry{GenerationID: "gen-b", IDs: []string{" tok_b", "tok_a", "tok_b", ""}}
+	if err := u.Validate(); err != nil || !slices.Equal(u.IDs, []string{"tok_a", "tok_b"}) {
+		t.Fatalf("ids %v, %v", u.IDs, err)
+	}
+	if err := (&TokenUncarry{GenerationID: "gen-b", All: true}).Validate(); err != nil {
+		t.Fatalf("all: %v", err)
+	}
+	many := make([]string, MaxTokenUncarryIDs+1)
+	for i := range many {
+		many[i] = fmt.Sprintf("tok_%05d", i)
+	}
+	for name, bad := range map[string]*TokenUncarry{
+		"no generation":  {All: true},
+		"nothing named":  {GenerationID: "gen-b", IDs: []string{" "}},
+		"past the bound": {GenerationID: "gen-b", IDs: many},
+	} {
+		if err := bad.Validate(); !errors.Is(err, ErrTokenUncarryInvalid) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if (*TokenUncarry)(nil).Clone() != nil {
+		t.Fatal("a nil record cloned to one")
+	}
+}
+
+// TestTokenMirrorAppliesUncarry (section 2.4): an uncarry of this node's
+// generation lifts the carried ids, in the store first; one of another
+// generation is not this node's carry; each index is applied once; all
+// lifts every id; a store that cannot release keeps the ids refused and
+// walks again; a walk's first page carries the record, applied after the
+// walk's own carry.
+func TestTokenMirrorAppliesUncarry(t *testing.T) {
+	gen := "gen-b"
+	newCarried := func(t *testing.T) (*restoreHarness, *memCarry, *TokenMirror) {
+		h := newRestoreHarness(t)
+		carry := &memCarry{}
+		m := NewTokenMirror(h.a, MirrorConfig{Now: func() time.Time { return testNow }, Carry: carry,
+			CellGeneration: func() string { return gen }})
+		mustSync(t, m)
+		carry.confirmBase(t, m, gen, "3")
+		m.feed = h.b
+		m.ResetForCellGeneration(0)
+		mustSync(t, m)
+		if m.CarriedLen() != 1 {
+			t.Fatalf("carried %d", m.CarriedLen())
+		}
+		return h, carry, m
+	}
+
+	t.Run("on a poll", func(t *testing.T) {
+		h, carry, m := newCarried(t)
+		released := tokensUncarried.Value()
+		h.b.uncarry = &TokenUncarry{GenerationID: "gen-a", IDs: []string{h.rev.ID}, Index: 50}
+		h.b.put(h.after) // a change, so the poll is answered
+		mustSync(t, m)
+		if m.CarriedLen() != 1 {
+			t.Fatal("an uncarry of another generation lifted the carry")
+		}
+		h.b.uncarry = &TokenUncarry{GenerationID: gen, IDs: []string{h.rev.ID}, Index: 60}
+		h.b.del(h.after.ID)
+		mustSync(t, m)
+		if found, fresh := lookupState(m, h.rev.ID); !found || !fresh || m.CarriedLen() != 0 || len(carry.carried) != 0 {
+			t.Fatalf("after the uncarry: found %v, carried %d, store %v", found, m.CarriedLen(), carry.carried)
+		}
+		if tokensUncarried.Value()-released != 1 {
+			t.Fatalf("uncarried +%d", tokensUncarried.Value()-released)
+		}
+		// The same index again (a restart, a walk) changes nothing.
+		calls := len(carry.released)
+		if err := m.applyUncarry(t.Context(), h.b.uncarry); err != nil || len(carry.released) != calls {
+			t.Fatalf("index applied twice: %v, releases %d", err, len(carry.released)-calls)
+		}
+	})
+
+	t.Run("all, from the walk", func(t *testing.T) {
+		h, carry, m := newCarried(t)
+		h.b.uncarry = &TokenUncarry{GenerationID: gen, All: true, Index: 70}
+		m.needResync.Store(true)
+		mustSync(t, m)
+		if m.CarriedLen() != 0 || len(carry.carried) != 0 {
+			t.Fatalf("all: carried %d, store %v", m.CarriedLen(), carry.carried)
+		}
+	})
+
+	t.Run("a store that cannot release", func(t *testing.T) {
+		h, carry, m := newCarried(t)
+		carry.releaseErr = errors.New("disk")
+		h.b.uncarry = &TokenUncarry{GenerationID: gen, IDs: []string{h.rev.ID}, Index: 80}
+		h.b.put(h.after)
+		if err := m.Sync(t.Context()); err == nil || !m.needResync.Load() {
+			t.Fatalf("poll = %v, resync %v", err, m.needResync.Load())
+		}
+		if found, _ := lookupState(m, h.rev.ID); found {
+			t.Fatal("a failed release lifted the carry")
+		}
+		// The walk tries again, and still fails: the copy lands, the ids
+		// stay refused, and the next walk tries again.
+		mustSync(t, m)
+		if found, _ := lookupState(m, h.rev.ID); found || !m.needResync.Load() {
+			t.Fatalf("after a failed walk release: found %v, resync %v", found, m.needResync.Load())
+		}
+		carry.releaseErr = nil
+		mustSync(t, m)
+		if found, _ := lookupState(m, h.rev.ID); !found {
+			t.Fatal("the retry did not lift the carry")
+		}
+	})
+
+	t.Run("no generation hook", func(t *testing.T) {
+		m, _ := newTestMirror(newFakeFeed())
+		m.carried["tok_a"] = struct{}{}
+		if err := m.applyUncarry(t.Context(), &TokenUncarry{GenerationID: gen, All: true, Index: 1}); err != nil || m.CarriedLen() != 1 {
+			t.Fatalf("a mirror with no generation applied an uncarry: %v", err)
+		}
+	})
 }

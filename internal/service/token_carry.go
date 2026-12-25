@@ -58,6 +58,17 @@ func (c tokenCarryStore) ReleaseCarry(ctx context.Context, ids []string, all boo
 	return c.db.ReleaseCellGenerationCarry(ctx, ids, all)
 }
 
+// tokenCellGeneration is the cell generation id this node confirmed, for
+// the mirror's uncarry (identity/token_uncarry.go); nil for a cluster
+// client without one, which applies no uncarry.
+func tokenCellGeneration(c any) func() string {
+	g, ok := c.(interface{ CellGeneration() string })
+	if !ok {
+		return nil
+	}
+	return g.CellGeneration
+}
+
 // cellGenerationTokenHooks is the cluster client of a worker or gateway
 // (cluster.Agent): the confirm events, and the hook for the carry base.
 type cellGenerationTokenHooks interface {
