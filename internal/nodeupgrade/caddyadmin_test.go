@@ -86,6 +86,7 @@ func TestRollbackMovesCaddyAdminBackToTCP(t *testing.T) {
 		node        func(*testing.T, *rig)
 		caddyActive bool
 		listenErr   error
+		restartErr  error // Caddy's restart, after a failed move
 		moves       bool
 		restarts    bool // Caddy, onto the Caddyfile
 		failed      bool // the rollback fails and the newer build comes back
@@ -94,6 +95,10 @@ func TestRollbackMovesCaddyAdminBackToTCP(t *testing.T) {
 		{name: "back to a build from before sandboxd version", old: releaseFiles{version: "v0.6.11", sandboxd: fakeBinary("v0.6.11", false),
 			toolboxd: []byte("toolboxd v0.6.11\n"), caddy: []byte("caddy for v0.6.11\n")}, caddyActive: true, moves: true},
 		{name: "the move fails: Caddy restarts", old: newRelease("v0.6.11"), caddyActive: true, listenErr: errors.New("connection refused"), moves: true, restarts: true},
+		// Caddy can neither move nor restart: the op reverts, and the newer
+		// build it puts back reaches the TCP address the files now name.
+		{name: "the move and the restart fail: the op reverts", old: newRelease("v0.6.11"), caddyActive: true, listenErr: errors.New("connection refused"),
+			restartErr: errors.New("unit failed"), moves: true, restarts: true, failed: true},
 		{name: "Caddy stopped", old: newRelease("v0.6.11"), moves: true},
 		{name: "the old build fails its health check", old: releaseFiles{version: "v0.6.11", sandboxd: fakeBinary("v0.6.11", true, "BROKEN"),
 			toolboxd: []byte("toolboxd v0.6.11\n"), caddy: []byte("caddy for v0.6.11\n")}, caddyActive: true, moves: true, failed: true},
@@ -127,6 +132,9 @@ func TestRollbackMovesCaddyAdminBackToTCP(t *testing.T) {
 				listened = append(listened, socket+" "+listen)
 				return tc.listenErr
 			}
+			if tc.restartErr != nil {
+				r.host.fail["restart caddy"] = tc.restartErr
+			}
 
 			st, err := r.u.Run(context.Background(), Request{Version: "v0.6.11", Rollback: true, HealthTimeout: r.from(next).HealthTimeout})
 			if tc.failed {
@@ -145,8 +153,12 @@ func TestRollbackMovesCaddyAdminBackToTCP(t *testing.T) {
 				}
 				return
 			}
-			if st.CaddyAdmin != caddyAdminMoved {
-				t.Fatalf("state CaddyAdmin = %q, want %q", st.CaddyAdmin, caddyAdminMoved)
+			want := caddyAdminMoved
+			if tc.restartErr != nil {
+				want = caddyAdminMoving // the op settled failed; nothing runs it again
+			}
+			if st.CaddyAdmin != want {
+				t.Fatalf("state CaddyAdmin = %q, want %q", st.CaddyAdmin, want)
 			}
 			if env != tcpEnv() || cf != tcpCaddyfile() {
 				t.Fatalf("after the move\nenv:\n%s\nCaddyfile:\n%s", env, cf)
