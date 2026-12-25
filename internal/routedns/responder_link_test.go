@@ -27,7 +27,7 @@ func TestResponderEchoesEDNS0(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := new(dns.Msg)
-			m.SetQuestion("sb1.sandbox.test.", dns.TypeA)
+			m.SetQuestion("sb1.sandbox.test."+OwnerZone+".", dns.TypeA)
 			if tc.edns {
 				m.SetEdns0(4096, false)
 			}
@@ -89,7 +89,7 @@ func TestResponderAnswersOnlyThisNode(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			w := &addrDNSWriter{local: tc.local, remote: tc.remote}
 			req := new(dns.Msg)
-			req.SetQuestion("sb1.sandbox.test.", dns.TypeA)
+			req.SetQuestion("sb1.sandbox.test."+OwnerZone+".", dns.TypeA)
 			r.ServeDNS(w, req)
 			if w.msg == nil || w.msg.Rcode != tc.wantRcode {
 				t.Fatalf("reply = %v, want rcode %s", w.msg, dns.RcodeToString[tc.wantRcode])

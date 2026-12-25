@@ -41,6 +41,7 @@ func TestCov96PrepareWrongTargetFiresOnForwardStale(t *testing.T) {
 	svc := testServiceWithCluster(&clusterStub{Noop: cluster.NewNoop("node-a", "", "")})
 	r := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil)
 	r.Header.Set(HeaderTarget, "node-b")
+	r.Header.Set(cluster.HeaderForwarded, "1")
 	var stale int
 	var capture cov96ErrCapture
 	_, ok := Prepare(httptest.NewRecorder(), r, svc, models.CreateSandboxRequest{Image: "alpine:3.20"}, capture.write,

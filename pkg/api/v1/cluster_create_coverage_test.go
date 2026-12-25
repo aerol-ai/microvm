@@ -556,6 +556,7 @@ func TestClusterCreateWrap_ForwardedSelfTargetPromotes(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", strings.NewReader(`{"image":"alpine:3.20"}`))
 	req.Header.Set(clusterCreateTargetHeader, "node-a")
+	req.Header.Set(cluster.HeaderForwarded, "1")
 	req.Header.Set(clusterCreateIDHeader, "sb-fwd-self")
 	rr := httptest.NewRecorder()
 	h.clusterCreateWrap(rr, req)

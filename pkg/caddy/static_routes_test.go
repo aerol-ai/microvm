@@ -199,14 +199,14 @@ func TestStaticRoutesRefuseOutsideDomainMode(t *testing.T) {
 }
 
 // The static route's shape is the contract with the responder: a
-// fully-qualified A lookup against the responder, the map-derived port, and
-// the router as the static fallback.
+// fully-qualified A lookup in the owner zone against the responder, the
+// map-derived port, and the router as the static fallback.
 func TestStaticSandboxRouteShape(t *testing.T) {
 	c, _ := newStaticClient(t)
 	raw, _ := json.Marshal(c.StaticSandboxRoute(testSpec))
 	js := string(raw)
 	for _, want := range []string{
-		`"source":"a"`, `"name":"{http.request.host}."`, `"port":"{sbport}"`,
+		`"source":"a"`, `"name":"{http.request.host}.owner.internal."`, `"port":"{sbport}"`,
 		`"addresses":["127.0.0.1:53053"]`, `"dial":"127.0.0.1:21213"`, `"defaults":["2280"]`,
 		// The responder answers only A: an AAAA query is a wasted lookup.
 		`"versions":{"ipv4":true}`,

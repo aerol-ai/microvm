@@ -33,12 +33,18 @@ type wholeCaddy struct {
 	loads  int
 	writes int
 	plugin bool // built with AerolVM's aerolvm_route plugin (caddymod/)
+	// onWrite, when set, sees each config write before it is applied
+	// (under mu: set it under mu too).
+	onWrite func(*http.Request)
 }
 
 func (f *wholeCaddy) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		if f.onWrite != nil && r.Method != http.MethodGet {
+			f.onWrite(r)
+		}
 		if r.URL.Path == "/aerolvm/route-upstream" {
 			if !f.plugin {
 				http.NotFound(w, r)
@@ -184,7 +190,7 @@ func TestIngressProxyRoutingOwnerCycle(t *testing.T) {
 		t.Fatal("the boot reconcile did not fill the owner table")
 	}
 	// The responder answers from it, as Caddy's dynamic upstream asks.
-	addrs, err := directResolver(svc.cfg.RouteDNSAddr).LookupHost(ctx, resp.ID+".sandbox.test.")
+	addrs, err := directResolver(svc.cfg.RouteDNSAddr).LookupHost(ctx, resp.ID+".sandbox.test."+routedns.OwnerZone+".")
 	if err != nil || len(addrs) != 1 || addrs[0] != "10.0.0.2" {
 		t.Fatalf("responder answer = %v, %v", addrs, err)
 	}

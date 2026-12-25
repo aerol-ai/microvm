@@ -86,12 +86,52 @@ only `ca.crt`, `node.crt`, and `node.key`.
 | `SandboxdAuditWitnessShipFailing` | Heads have not reached the witness for 15 minutes (`aerolvm_secret_audit_witness_healthy` is 0 and failures keep rising) | Fix the path to S3, the node role's witness grants or the bucket policy (the log names the error). Do not restart the node until the witness answers: boot validation needs it |
 | `SandboxdAuditWitnessForeignHead` | This node's witness key holds a head this node did not ship (`aerolvm_secret_audit_witness_foreign_head_total` rose) | Check for a duplicate `SB_NODE_ID`, then treat it as a security incident: [foreign head](#foreign-head-sandboxdauditwitnessforeignhead) |
 | `SandboxdClusterCertExpiring` | Node (<14 days) or CA (<30 days) certificate approaches expiry | Sign a fresh node pair and atomically replace `node.crt`/`node.key`; prefer ≤90-day leaf certs |
+| `SandboxdClusterRaftLegacyCertificates` | A server took a Raft connection from a certificate that names no role | [Raft peer certificates](#raft-peer-certificates) |
+| `SandboxdClusterRaftPeerRefused` | A server keeps refusing Raft connections | [Raft peer certificates](#raft-peer-certificates) |
 | `SandboxdSecretProviderCanaryFailing` | Provider boot/runtime canary is down; with wrapped custody the node also cannot see a revoke | Check the key store's reachability and this node's grants; consider `SB_SECRET_PROVIDER_STRICT_BOOT` |
 | `SandboxdServerKeyPlaintext` | An enterprise node keeps its server key in plaintext | [Wrap it](#server-key-in-plaintext) |
 | `SandboxdKeyRevoked` | The customer's key store revoked the key; the node stopped | [Key revoked](#key-revoked) |
 | `SandboxdKeyVersionRetiredInUse` | Rows are on a key version the key store no longer decrypts | [Re-enable the version](#retired-key-version-in-use) |
 | `SandboxdKeyStoreThrottling` | The key store throttles over 5% of calls | [Raise its limit](#key-store-throttling) |
 | `SandboxdRootHelperRefusal` | The root helper refused a call from sandboxd: drift between the two, or a compromised sandboxd asking for root | Read the helper's own log on that node, then compare versions: [root helper refusal](#root-helper-refusal-sandboxdroothelperrefusal) |
+
+## Raft peer certificates
+
+The Raft transport (port 7000) requires a server certificate, accepted and
+dialed (`internal/cluster/raft_peer.go`). A certificate that names a role
+other than `server` is refused, and so is one for a removed node. When a
+server dials an address that is a server in its Raft configuration, the
+answer must name that server.
+
+**`SandboxdClusterRaftLegacyCertificates`.** A certificate with no role
+(signed by `cluster-sign-node.sh`) is still taken when the cluster holds no
+record of the node, counted in
+`aerolvm_cluster_raft_legacy_cert_handshakes_total`, and logged once a
+minute per peer. To clear it:
+
+1. Run `sudo sandboxd adopt` on the seed, then on every other server. Each
+   node then renews at two thirds of its certificate's life, and the new
+   certificate names its role.
+2. Wait until every server has logged `cluster: node cert renewed` since
+   you ran `sandboxd adopt`. The alert clearing is not the signal: it
+   clears as soon as the cluster has a record of each node, long before
+   the certificates renew. Then set `SB_CLUSTER_RAFT_REQUIRE_ROLE=true` on
+   one server at a time: set it, restart that server, and check that it is
+   back in the cluster before you go on to the next. Turned on too early,
+   it stops a server from starting: a server whose own certificate does
+   not name `server` refuses to start, and its log says why.
+
+**`SandboxdClusterRaftPeerRefused`.** `aerolvm_cluster_raft_peer_refusals_total`
+counts refusals by reason (`key`); the server's log names the peer:
+
+| `key` | Meaning | First action |
+|---|---|---|
+| `not_server` | The certificate names worker, ingress or an unclear role | Find the machine at the peer's address. A server with that certificate needs a server certificate (rejoin it with a server join token) |
+| `record_not_server` | A certificate with no role, from a node the cluster admitted as worker or ingress | Same as `not_server` |
+| `no_role` | A certificate with no role, and `SB_CLUSTER_RAFT_REQUIRE_ROLE` is on | Re-sign that server (step 1 above), or turn the switch off until it renews |
+| `tombstoned` | The node was removed, or its key revoked | Stop sandboxd on that machine, or rejoin it with a new join token |
+| `wrong_node` | The address is server A in the Raft configuration, and the answer named server B | Check for two nodes sharing an address, or a stale Raft configuration (`aerolvm get nodes`) |
+| `no_node_id` | The certificate names no `node:<id>` | Re-sign the node's certificate |
 
 ## Audit export connectors
 

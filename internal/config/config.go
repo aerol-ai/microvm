@@ -2227,6 +2227,14 @@ type Config struct {
 	// node joins by its certificate and cert-manager renews it.
 	// SB_CLUSTER_EXTERNAL_CA.
 	ClusterExternalCA bool
+	// ClusterRaftRequireRole makes the Raft transport refuse a certificate
+	// that names no role (a legacy one: cluster-sign-node.sh signs none),
+	// and this node refuse to start unless its own certificate names
+	// server. Off: a role-less certificate is taken as before, counted
+	// (aerolvm_cluster_raft_legacy_cert_handshakes_total). A certificate that
+	// names any role but server is refused either way.
+	// SB_CLUSTER_RAFT_REQUIRE_ROLE.
+	ClusterRaftRequireRole bool
 	// ClusterInternalListenAddr is the bind address for the mTLS internal
 	// listener. SB_CLUSTER_INTERNAL_LISTEN. Default 0.0.0.0:7002.
 	ClusterInternalListenAddr string
@@ -2989,6 +2997,7 @@ func load(keyTool bool) (Config, error) {
 		RunloopBlueprintMapJSON:       strings.TrimSpace(os.Getenv("SB_RUNLOOP_BLUEPRINT_MAP_JSON")),
 		ClusterTLSDir:                 strings.TrimSpace(os.Getenv("SB_CLUSTER_TLS_DIR")),
 		ClusterExternalCA:             getEnvBool("SB_CLUSTER_EXTERNAL_CA", false),
+		ClusterRaftRequireRole:        getEnvBool("SB_CLUSTER_RAFT_REQUIRE_ROLE", false),
 		ClusterInternalListenAddr:     getEnv("SB_CLUSTER_INTERNAL_LISTEN", "0.0.0.0:7002"),
 		ClusterInternalAdvertiseURL:   strings.TrimSpace(os.Getenv("SB_CLUSTER_INTERNAL_ADVERTISE")),
 		ClusterJoinListenAddr:         strings.TrimSpace(os.Getenv("SB_CLUSTER_JOIN_LISTEN_ADDR")),
@@ -4083,6 +4092,9 @@ func load(keyTool bool) (Config, error) {
 	}
 
 	if err := validateTLSIssuer(cfg); err != nil {
+		return Config{}, err
+	}
+	if _, err := CaddyAdminSocket(cfg.CaddyAdminURL); err != nil {
 		return Config{}, err
 	}
 
