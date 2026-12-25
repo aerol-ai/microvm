@@ -45,6 +45,7 @@ const (
 	apiTokenCodeClusterVersion = "cluster_version"
 	apiTokenCodeTTL            = "ttl"
 	apiTokenCodeWriterRefused  = "writer_refused"
+	apiTokenCodeCellOwn        = "cell_own"
 )
 
 var (
@@ -55,6 +56,10 @@ var (
 	// ErrAPITokenWriterRefused is a token write sent by a node that may not
 	// send one: anything but a server.
 	ErrAPITokenWriterRefused = errors.New("cluster: only servers write API tokens")
+	// ErrAPITokenCellOwn is a revoke a gateway sent as itself of a record
+	// with no customer signature: one of the cell's own tokens, which the
+	// customer's gateway does not remove (signedOnlyDelete).
+	ErrAPITokenCellOwn = errors.New("cluster: the token record has no customer signature: it is one of the cell's own, which a gateway does not revoke")
 )
 
 // apiTokenTTLSkew is how far the leader's clock may lag the node that took
@@ -64,10 +69,16 @@ const apiTokenTTLSkew = 5 * time.Minute
 
 // APITokenWriteRequest creates a token (Delete false, Token set) or revokes
 // one (Delete true, ID set). A create carries the secret's hash only.
+// SignedOnly marks a revoke a remote cell's gateway sent as itself: it may
+// remove only a record with the customer's signature (signedOnlyDelete).
+// The server that takes the call from the gateway sets it, never the
+// gateway (pkg/api/v1 clusterInternalAPITokenWrite), and a server that
+// forwards the call keeps it.
 type APITokenWriteRequest struct {
-	Delete bool                 `json:"delete,omitempty"`
-	Token  identity.TokenRecord `json:"token"`
-	ID     string               `json:"id,omitempty"`
+	Delete     bool                 `json:"delete,omitempty"`
+	Token      identity.TokenRecord `json:"token"`
+	ID         string               `json:"id,omitempty"`
+	SignedOnly bool                 `json:"signed_only,omitempty"`
 }
 
 // APITokenWriteResponse is the outcome. Code is set, and Token empty, when
@@ -92,6 +103,8 @@ func APITokenWriteOutcome(err error) APITokenWriteResponse {
 		return APITokenWriteResponse{Code: apiTokenCodeTTL, Message: err.Error()}
 	case errors.Is(err, ErrAPITokenWriterRefused):
 		return APITokenWriteResponse{Code: apiTokenCodeWriterRefused, Message: err.Error()}
+	case errors.Is(err, ErrAPITokenCellOwn):
+		return APITokenWriteResponse{Code: apiTokenCodeCellOwn, Message: err.Error()}
 	}
 	return APITokenWriteResponse{}
 }
@@ -111,6 +124,8 @@ func (r APITokenWriteResponse) err() error {
 		sentinel = ErrAPITokenTTL
 	case apiTokenCodeWriterRefused:
 		sentinel = ErrAPITokenWriterRefused
+	case apiTokenCodeCellOwn:
+		sentinel = ErrAPITokenCellOwn
 	default:
 		return fmt.Errorf("cluster: API token write: %s: %s", r.Code, r.Message)
 	}
@@ -133,6 +148,10 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 	if err := c.signedTokenWriteAllowed(req); err != nil {
 		return APITokenWriteResponse{}, err
 	}
+	absent, err := c.signedOnlyDelete(req)
+	if err != nil {
+		return APITokenWriteResponse{}, err
+	}
 	if c.raft.raft.State() != raft.Leader {
 		var out APITokenWriteResponse
 		if err := c.forwardToLeaderJSON(ctx, "API token write", PublicInternalAPITokenWritePath, req, &out); err != nil {
@@ -142,6 +161,9 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 	}
 	if err := c.raftServersSupport(apiTokenFSMOpsVersion, "API tokens"); err != nil {
 		return APITokenWriteResponse{}, err
+	}
+	if absent {
+		return APITokenWriteResponse{}, nil
 	}
 	now := time.Now()
 	if !req.Delete {
@@ -186,6 +208,41 @@ func (c *Cluster) signedTokenWriteAllowed(req APITokenWriteRequest) error {
 			ErrClusterVersion, active, signedTokensFSMOpsVersion)
 	}
 	return nil
+}
+
+// signedOnlyDelete is the rule for a revoke a remote cell's gateway sent as
+// itself (SignedOnly): it removes only a record with the customer's
+// signature. A record with none is one of the cell's own (an enrollment
+// token, the Kubernetes operator's), which the customer's gateway must not
+// remove: ErrAPITokenCellOwn. Every server checks its own FSM, so the one
+// that took the call refuses before it forwards, and the leader checks
+// again before it proposes. absent reports that this FSM holds no record
+// with the id: the leader then writes nothing and answers OK, so a revoke
+// sent twice takes one log entry.
+//
+// The check runs before the proposal, never in the apply, so the log
+// replays the same on every build and needs no version gate: the leader
+// proposes an ordinary opDeleteAPIToken, and only for a record it holds
+// signed. Ids are never reused (a put of a taken id is refused, and a new
+// one is random), so the record the leader checked is the one the apply
+// removes. A record the leader's FSM does not hold yet is left alone: the
+// gateway listed the token as revoked first, so every data node already
+// refuses it, and the sweep removes it after it expires.
+func (c *Cluster) signedOnlyDelete(req APITokenWriteRequest) (absent bool, err error) {
+	if !req.Delete || !req.SignedOnly {
+		return false, nil
+	}
+	if c.fsm == nil {
+		return false, fmt.Errorf("cluster: node holds no placement state")
+	}
+	rec, ok := c.fsm.apiTokens().lookup(req.ID)
+	if !ok {
+		return true, nil
+	}
+	if len(rec.Signed) == 0 {
+		return false, fmt.Errorf("%w: token %s", ErrAPITokenCellOwn, req.ID)
+	}
+	return false, nil
 }
 
 // checkAPITokenTTL is the leader's cap on a new token's lifetime: its own
