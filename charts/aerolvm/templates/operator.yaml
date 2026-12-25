@@ -136,16 +136,19 @@ rules:
   - apiGroups: [cert-manager.io]
     resources: [certificates]
     verbs: [get, list, watch, create, delete]
+  {{- if (($.Values.cluster.orchestrator.controlOnly | default dict).enabled) }}
   # The orchestrator sub-CA's renewal (ER20): a control-only cell reads
   # its node Issuer for the CA Secret it signs with, and once that CA is
   # renewed asks cert-manager to sign its servers' certificates again
-  # (the Issuing condition, as cmctl renew sets it).
+  # (the Issuing condition, as cmctl renew sets it). Only there: no other
+  # shape renews a CA of its own.
   - apiGroups: [cert-manager.io]
     resources: [issuers]
     verbs: [get]
   - apiGroups: [cert-manager.io]
     resources: [certificates/status]
     verbs: [update]
+  {{- end }}
   {{- end }}
   {{- if (($.Values.cluster.orchestrator.remote | default dict).subCAIssuerRef | default dict).name }}
   # A remote cell asks its sub-CA issuer for one CA certificate per

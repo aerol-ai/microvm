@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -270,6 +272,7 @@ func TestSubCARenewalOnOneNodeCluster(t *testing.T) {
 		{"no path length", subcawire.CertificateBody{ID: a.ID, Certificate: p.renew(t, func(c *x509.Certificate) { c.MaxPathLenZero = false })}, http.StatusUnprocessableEntity, subcawire.ErrCodeRefused},
 		{"another name limit", subcawire.CertificateBody{ID: a.ID, Certificate: p.renew(t, func(c *x509.Certificate) { c.PermittedDNSDomains = []string{"example.com"} })}, http.StatusUnprocessableEntity, subcawire.ErrCodeRefused},
 		{"signed by a look-alike root", subcawire.CertificateBody{ID: a.ID, Certificate: subCAPEM(lookAlike(t, p))}, http.StatusUnprocessableEntity, subcawire.ErrCodeRefused},
+		{"valid only from tomorrow", subcawire.CertificateBody{ID: a.ID, Certificate: p.renew(t, func(c *x509.Certificate) { c.NotBefore = time.Now().Add(24 * time.Hour) })}, http.StatusUnprocessableEntity, subcawire.ErrCodeRefused},
 	} {
 		_, _, err := c.SignSubCARenewal(ctx, "token:enroll", tc.body)
 		if s, code := subCAErr(err); s != tc.status || code != tc.code {
@@ -326,6 +329,63 @@ func TestSubCARenewalOnOneNodeCluster(t *testing.T) {
 	}
 	if got, err := c.SubCARenewal(ctx); err != nil || got == nil || *got != e {
 		t.Fatalf("read = %+v %v", got, err)
+	}
+}
+
+// With an RSA or Ed25519 sub-CA key a CSR's signature has no randomness,
+// so next year's CSR (from the renewed certificate, same name and limits)
+// is this year's byte for byte. The second renewal still opens: its ID
+// names the certificate it replaces too.
+func TestSubCARenewalTwoYearsInARow(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, edKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, key := range map[string]crypto.Signer{"rsa": rsaKey, "ed25519": edKey} {
+		t.Run(name, func(t *testing.T) {
+			c, cleanup := rolloutTestCluster(t)
+			defer cleanup()
+			ctx := context.Background()
+			p := newSubCAPKI(t)
+			p.sub = subCASign(t, subCATemplate(2, 30*24*time.Hour, nil), p.root, key.Public(), p.rootKey)
+			serverKey := subCAKey(t)
+			p.server = subCASign(t, &x509.Certificate{
+				SerialNumber: big.NewInt(3), Subject: pkix.Name{CommonName: "srv-1"},
+				NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+				DNSNames: []string{"aerolvm-cluster-node"}, KeyUsage: x509.KeyUsageDigitalSignature,
+			}, p.sub, &serverKey.PublicKey, key)
+			c.subCATrustHook = p.trust(nil)
+			csrFor := func(cur *x509.Certificate) string {
+				der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{RawSubject: cur.RawSubject}, key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der}))
+			}
+			renewed := subCASign(t, subCATemplate(4, 365*24*time.Hour, nil), p.root, key.Public(), p.rootKey)
+			if csrFor(p.sub) != csrFor(renewed) {
+				t.Fatal("the two years' CSRs differ: this test needs a key whose signatures have no randomness")
+			}
+
+			first, changed, err := c.RequestSubCARenewal(ctx, "pat:op", subcawire.RequestBody{CSR: csrFor(p.sub), Current: subCAPEM(p.sub, p.root)})
+			if err != nil || !changed {
+				t.Fatalf("this year's request = %+v %v %v", first, changed, err)
+			}
+			if _, _, err := c.SignSubCARenewal(ctx, "token:enroll", subcawire.CertificateBody{ID: first.ID, Certificate: subCAPEM(renewed)}); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := c.SubCARenewalInstalled(ctx, "pat:op", subcawire.InstalledBody{ID: first.ID}); err != nil {
+				t.Fatal(err)
+			}
+			next, changed, err := c.RequestSubCARenewal(ctx, "pat:op", subcawire.RequestBody{CSR: csrFor(renewed), Current: subCAPEM(renewed, p.root)})
+			if err != nil || !changed || next.ID == first.ID || next.State() != subcawire.StatePending {
+				t.Fatalf("next year's request = %+v %v %v", next, changed, err)
+			}
+		})
 	}
 }
 

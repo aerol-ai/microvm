@@ -150,7 +150,7 @@ func (c *Cluster) RequestSubCARenewal(ctx context.Context, caller string, req su
 	if err := tr.checkCurrent(chain); err != nil {
 		return subcawire.Renewal{}, false, subCARefused(err)
 	}
-	id := subcawire.RenewalID(csr)
+	id := subcawire.RenewalID(csr, chain[0])
 	if cur := c.fsm.subCARenewalView(); cur != nil && (cur.State() != subcawire.StateInstalled || cur.ID == id) {
 		return *cur, false, nil
 	}
@@ -191,6 +191,9 @@ func (c *Cluster) SignSubCARenewal(ctx context.Context, caller string, req subca
 		return subcawire.Renewal{}, false, err
 	}
 	if err := subcawire.CheckRenewal(csr, current[0], issued[0]); err != nil {
+		return subcawire.Renewal{}, false, subCARefused(err)
+	}
+	if err := subcawire.CheckStarted(issued[0], time.Now()); err != nil {
 		return subcawire.Renewal{}, false, subCARefused(err)
 	}
 	tr, err := c.subCATrust()

@@ -17,7 +17,10 @@
 //
 // The cell (internal/cluster) and both operators (operator/internal/
 // controller) run the same checks (CheckRenewal), so neither side can be
-// handed a certificate the other would refuse.
+// handed a certificate the other would refuse. Each side also checks the
+// certificate being replaced against the root it holds itself: the
+// customer's operator never takes the cell's word for what the old limits
+// were.
 package subcawire
 
 import (
@@ -31,6 +34,7 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"time"
 )
 
 // Routes. GET and the certificate POST are the customer's operator's
@@ -68,7 +72,7 @@ const (
 // Renewal is one renewal of the orchestrator sub-CA. Times are Unix
 // nanoseconds, stamped by the cell's leader.
 type Renewal struct {
-	// ID is the hash of the CSR (RenewalID): the CSR names the renewal.
+	// ID is the hash of the CSR and the current certificate (RenewalID).
 	ID string `json:"id"`
 	// CSR asks for a new certificate on the current certificate's key.
 	CSR string `json:"csr"`
@@ -114,10 +118,19 @@ type InstalledBody struct {
 // MaxPEMBytes bounds each PEM field: a CSR or a short chain.
 const MaxPEMBytes = 64 << 10
 
-// RenewalID names a renewal by its CSR: the hex SHA-256 of the DER.
-func RenewalID(csr *x509.CertificateRequest) string {
-	sum := sha256.Sum256(csr.Raw)
-	return hex.EncodeToString(sum[:])
+// RenewalID names a renewal by its CSR and the certificate it replaces:
+// the hex SHA-256 of the two DERs, one after the other (each DER carries
+// its own length, so no two pairs give the same bytes). The CSR alone is
+// not enough: with an RSA or Ed25519 key its signature has no randomness,
+// so next year's CSR, made from the renewed certificate with the same name
+// and limits, is byte for byte this year's, and the leader would answer it
+// with the installed renewal and open nothing. The current certificate is
+// new at every renewal.
+func RenewalID(csr *x509.CertificateRequest, current *x509.Certificate) string {
+	h := sha256.New()
+	h.Write(csr.Raw)
+	h.Write(current.Raw)
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // KeyHash is the hash a role pin names (internal/cluster CACertHash):
@@ -192,16 +205,23 @@ func CheckRequest(csr *x509.CertificateRequest, current *x509.Certificate) error
 }
 
 // CheckRenewal is what a signed certificate must hold before anyone posts
-// or installs it: on the CSR's key (which is the current one's), a CA,
-// signed by the same CA as the current one, valid past it, and no wider
-// (NoWider). It does not check the chain to the root: only a side that
-// has the root can (the cell does, internal/cluster).
+// or installs it: on the CSR's key (which is the current one's), the same
+// name, a CA, signed by the same CA as the current one, valid past it, and
+// no wider (NoWider). It does not check either certificate's chain to the
+// root: only a side that holds the root can, and both do (the cell in
+// internal/cluster, the customer's operator from its own nodes' ca.crt).
 func CheckRenewal(csr *x509.CertificateRequest, current, issued *x509.Certificate) error {
 	if err := CheckRequest(csr, current); err != nil {
 		return err
 	}
 	if !bytes.Equal(issued.RawSubjectPublicKeyInfo, csr.RawSubjectPublicKeyInfo) {
 		return errors.New("the signed certificate is not on the CSR's key")
+	}
+	// The cell's operator finds the server certificates to sign again by
+	// the sub-CA's name and key: under another name, every server would
+	// keep sending the old copy until it ran out.
+	if !bytes.Equal(issued.RawSubject, current.RawSubject) {
+		return fmt.Errorf("the signed certificate names %q, not the current one's %q", issued.Subject, current.Subject)
 	}
 	if !issued.IsCA || !issued.BasicConstraintsValid {
 		return errors.New("the signed certificate is not a CA")
@@ -219,10 +239,26 @@ func CheckRenewal(csr *x509.CertificateRequest, current, issued *x509.Certificat
 	return NoWider(issued, current)
 }
 
+// ClockSkew is how far ahead of a side's clock a new certificate may
+// start: the customer's clock and the cell's are not the same one, and a
+// certificate signed a moment ago must not be refused for it.
+const ClockSkew = 5 * time.Minute
+
+// CheckStarted refuses a certificate that starts later than now (and
+// ClockSkew): installed, every server would be signed again onto a CA
+// whose chains fail until then.
+func CheckStarted(issued *x509.Certificate, now time.Time) error {
+	if issued.NotBefore.After(now.Add(ClockSkew)) {
+		return fmt.Errorf("the signed certificate is valid only from %s; sign one that is valid now", issued.NotBefore.UTC().Format(time.RFC3339))
+	}
+	return nil
+}
+
 // NoWider says whether issued may do no more than old: the same name
-// limits, and a path length no looser. A renewal never weakens a limit;
-// one that would is left to a person (some issuers, cert-manager's CA
-// issuer among them, cannot set a path length at all).
+// limits, a path length no looser, no key usage old lacks, and extended
+// key usages within old's. A renewal never weakens a limit; one that would
+// is left to a person (some issuers, cert-manager's CA issuer among them,
+// cannot set a path length at all).
 func NoWider(issued, old *x509.Certificate) error {
 	if limit, ok := pathLen(old); ok {
 		if got, gotOK := pathLen(issued); !gotOK || got > limit {
@@ -232,7 +268,45 @@ func NoWider(issued, old *x509.Certificate) error {
 	if diff := nameLimitsDiff(issued, old); diff != "" {
 		return fmt.Errorf("the signed certificate's name limits differ from the current one's (%s)", diff)
 	}
+	// No key usage extension allows every use, so a certificate without
+	// one is wider than any certificate with one.
+	if old.KeyUsage != 0 && (issued.KeyUsage == 0 || issued.KeyUsage&^old.KeyUsage != 0) {
+		return fmt.Errorf("the signed certificate allows key usages (%#x) the current one does not (%#x)", issued.KeyUsage, old.KeyUsage)
+	}
+	if diff := extKeyUsageWider(issued, old); diff != "" {
+		return fmt.Errorf("the signed certificate allows %s, which the current one's extended key usages do not", diff)
+	}
 	return nil
+}
+
+// extKeyUsageWider names what issued's extended key usages allow beyond
+// old's, "" when nothing. On a CA they bound every certificate under it
+// (Go, Windows and most verifiers check them along the chain), and none
+// at all, or "any", allows every use: code signing and email too, which
+// DNS name limits do not bound.
+func extKeyUsageWider(issued, old *x509.Certificate) string {
+	if anyUse(old) {
+		return ""
+	}
+	if anyUse(issued) {
+		return "every use"
+	}
+	for _, u := range issued.ExtKeyUsage {
+		if !slices.Contains(old.ExtKeyUsage, u) {
+			return fmt.Sprintf("extended key usage %d", u)
+		}
+	}
+	for _, oid := range issued.UnknownExtKeyUsage {
+		if !slices.ContainsFunc(old.UnknownExtKeyUsage, oid.Equal) {
+			return "extended key usage " + oid.String()
+		}
+	}
+	return ""
+}
+
+// anyUse: no extended key usage, or "any", allows every use.
+func anyUse(c *x509.Certificate) bool {
+	return len(c.ExtKeyUsage) == 0 && len(c.UnknownExtKeyUsage) == 0 || slices.Contains(c.ExtKeyUsage, x509.ExtKeyUsageAny)
 }
 
 // pathLen is a CA's path length limit; ok is false when it has none.

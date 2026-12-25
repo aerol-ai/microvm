@@ -921,9 +921,10 @@ cluster:
       # asks this issuer for the new certificate (one CertificateRequest,
       # which your approver, such as approver-policy, must approve) and
       # hands it in only if it is no wider than the one it replaces: the
-      # same name limits and path length. cert-manager's CA issuer cannot
-      # set a path length on a CA it signs, so with that issuer a person
-      # signs. Empty: a person always signs. The request then waits in the
+      # same name limits, path length and key usages. cert-manager's CA
+      # issuer cannot set a path length on a CA it signs, so with that
+      # issuer a person signs. Empty: a person always signs. The request
+      # then waits in the
       # Secret <cluster.name>-sub-ca-renewal, and a Warning event on the
       # AerolCluster says what to sign and where to put it.
       subCAIssuerRef: {}

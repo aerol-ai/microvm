@@ -1290,6 +1290,9 @@ jobs:
           # Pod mode in a cluster (M4 PR 10): no edge, which pod mode refuses.
           scripts/chart-pod-templates.sh --set edge.enabled=false --set install.mode=pod \
             --set podMode.networkPolicyEnforced=true > "$RUNNER_TEMP/pod-templates-podmode.yaml"
+          # The operator's RBAC with every rule on: an external CA, a
+          # control-only cell (it renews its own sub-CA) and a sub-CA issuer
+          # (a remote cell's, which the chart grants on the name alone).
           helm template t charts/aerolvm --namespace aerolvm-system \
             --set mode=cluster --set 'cluster.zones={z-a,z-b,z-c}' \
             --set 'cluster.workerPools[0].name=general' \
@@ -1297,6 +1300,7 @@ jobs:
             --set 'cluster.workerPools[0].minWorkers=3' --set 'cluster.workerPools[0].maxWorkers=9' \
             --set cluster.externalCA.issuerRef.name=bank-ca \
             --set cluster.orchestrator.remote.subCAIssuerRef.name=bank-root \
+            --set cluster.orchestrator.controlOnly.enabled=true \
             --set identity.enabled=true --set enterprise.enabled=true --set audit.witness.bucket=witness \
             --set audit.export.backend=s3 --set audit.export.s3.bucket=audit \
             --show-only templates/operator.yaml > "$RUNNER_TEMP/chart-operator.yaml"
@@ -1308,6 +1312,7 @@ jobs:
             --set 'cluster.workerPools[0].minWorkers=3' --set 'cluster.workerPools[0].maxWorkers=9' \
             --set cluster.externalCA.issuerRef.name=bank-ca \
             --set cluster.orchestrator.remote.subCAIssuerRef.name=bank-root \
+            --set cluster.orchestrator.controlOnly.enabled=true \
             --set identity.enabled=true --set enterprise.enabled=true --set audit.witness.bucket=witness \
             --set audit.export.backend=s3 --set audit.export.s3.bucket=audit \
             --set edge.enabled=false --set install.mode=pod --set podMode.networkPolicyEnforced=true \

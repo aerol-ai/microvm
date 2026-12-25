@@ -397,12 +397,19 @@ func (f *fakeAPI) RequestSubCARenewal(_ context.Context, req subcawire.RequestBo
 	if f.subCAErr != nil {
 		return subcawire.Renewal{}, f.subCAErr
 	}
-	if f.subCA == nil || f.subCA.State() == subcawire.StateInstalled {
-		csr, err := subcawire.ParseCSR(req.CSR)
-		if err != nil {
-			return subcawire.Renewal{}, err
-		}
-		f.subCA = &subcawire.Renewal{ID: subcawire.RenewalID(csr), CSR: req.CSR, Current: req.Current, RequestedAt: 1}
+	csr, err := subcawire.ParseCSR(req.CSR)
+	if err != nil {
+		return subcawire.Renewal{}, err
+	}
+	current, err := subcawire.ParseChain(req.Current)
+	if err != nil {
+		return subcawire.Renewal{}, err
+	}
+	// As the leader: an open renewal, or the installed one's own request
+	// again, is answered as it is; anything else opens a new one.
+	id := subcawire.RenewalID(csr, current[0])
+	if f.subCA == nil || f.subCA.State() == subcawire.StateInstalled && f.subCA.ID != id {
+		f.subCA = &subcawire.Renewal{ID: id, CSR: req.CSR, Current: req.Current, RequestedAt: 1}
 	}
 	return *f.subCA, nil
 }

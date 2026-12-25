@@ -1309,22 +1309,29 @@ change. It goes like this:
 1. 60 days before the end, the control-only cell's operator asks the cell
    to renew. It sends a request (a CSR) on the sub-CA's key, with the same
    name and limits.
-2. The customer's operator (on the remote cell) reads it. It checks that
-   the key is on `rolePins.orchestrator`. With
+2. The customer's operator (on the remote cell) reads it. First it checks
+   that the sub-CA being renewed is one your root signed: it must chain to
+   the root in the `ca.crt` of your own nodes' certificate Secrets, never
+   to anything the cell sends. Then it checks that the key is on
+   `rolePins.orchestrator`. With
    `cluster.orchestrator.remote.subCAIssuerRef` set, it makes one
    CertificateRequest for that issuer. Your approver, such as
    approver-policy, or a person must approve it. Otherwise a person
    signs: the request waits in the Secret `<cluster>-sub-ca-renewal`.
 3. It checks the new certificate against the old one before it hands it
-   in: the same key, still a CA that may sign, the same issuer, the same
-   name limits, a path length no looser, and a later end date.
+   in: the same key and name, still a CA that may sign, signed by your
+   root, valid now, the same name limits, a path length no looser, no key
+   usage or extended key usage the old one lacks, and a later end date.
 4. The cell's operator checks it again and puts it in its CA Issuer's
    Secret, in place of the first certificate of `tls.crt`. The key and
    the rest of the chain stay.
 
-The alert fires on whichever side the operator sees the date: on the
-cell, from the Issuer's Secret; on the customer's side, once a renewal is
-open.
+The alert fires on whichever side the operator sees the date. On the
+cell, it reads the copy each server sends (in its certificate Secret) and
+the Issuer's Secret, and shows the earlier date, so the alert fires even
+when the operator cannot renew (a ClusterIssuer, for one). On the
+customer's side, it shows once a renewal is open and its current
+certificate chains to your root.
 
 **Check.** The AerolCluster's events say where it stands:
 `kubectl -n <namespace> get events --field-selector involvedObject.name=<cluster>`.
@@ -1334,8 +1341,9 @@ The alert's `aerolcluster_namespace` and `aerolcluster` name the cluster.
 |---|---|---|
 | `SubCARenewalRequested`, then `SubCARenewalWaits` | cell | The cell asked; the customer's side has not handed in a certificate yet. Look at the customer's side. |
 | `SubCARenewalWaits` naming a CertificateRequest | customer | Your approver has not approved it yet. |
+| `SubCARenewalWaits` naming `ca.crt` | customer | No node certificate Secret of this cluster holds `ca.crt` yet, so the operator cannot check the cell's certificate against your root. It signs nothing until one does. |
 | `SubCARenewalNeedsSigning` | customer | A person must sign. The event says why: no `subCAIssuerRef`, the request was denied or failed, or the issuer's certificate is wider than the old one. |
-| `SubCARenewalRefused` | either | A check failed. The event names it. Nothing was handed in or installed. |
+| `SubCARenewalRefused` | either | A check failed. The event names it. Nothing was handed in or installed. On the customer's side, "does not chain to your root" means the cell sent, as the certificate to renew, one your root did not sign: find out why before anyone signs by hand. |
 | `SubCARenewalByHand` | cell | The operator cannot renew this cell's CA: the node issuer is a ClusterIssuer (its Secret is in cert-manager's namespace), or not a CA issuer. |
 | `SubCARenewalSigned`, then `SubCARenewed` | customer, then cell | Done. The alert clears within the hour. |
 | `SubCARenewalOvertaken` | cell | A newer certificate was already in the CA Secret (someone renewed it by hand), so the operator closed the renewal without installing it. Nothing to do. |
@@ -1348,7 +1356,10 @@ The alert's `aerolcluster_namespace` and `aerolcluster` name the cluster.
 - **A person signs.** The Secret `<cluster>-sub-ca-renewal` holds the
   request (`csr.pem`) and the certificate it replaces (`current.pem`).
   Have your root sign `csr.pem` as a CA certificate for at most a year,
-  with the same name limits and path length as `current.pem`. Put the
+  with the same name, name limits, path length, key usages and extended
+  key usages as `current.pem`. Check first that `current.pem` is one your
+  root signed: the operator does, and a `SubCARenewalRefused` event says
+  so if not. Put the
   signed PEM certificate in the same Secret, under the key `signed.pem`.
   The operator checks it and hands it in at its next pass. If a check
   fails, a `SubCARenewalRefused` event says which; put a fixed one there.

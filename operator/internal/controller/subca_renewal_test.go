@@ -4,16 +4,20 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,8 +25,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -133,7 +139,7 @@ func (p *subCAPKI) pending() *subcawire.Renewal {
 	if err != nil {
 		p.t.Fatal(err)
 	}
-	return &subcawire.Renewal{ID: subcawire.RenewalID(parsed), CSR: csr, Current: certPEM(p.sub, p.root), RequestedAt: 1}
+	return &subcawire.Renewal{ID: subcawire.RenewalID(parsed, p.sub), CSR: csr, Current: certPEM(p.sub, p.root), RequestedAt: 1}
 }
 
 // subCAEvents is the events r sent since the last call, one per entry.
@@ -310,6 +316,11 @@ func TestCellInstallChecks(t *testing.T) {
 				issued, _ := subcawire.ParseChain(string(s.Data["signed"]))
 				s.Data[corev1.TLSCertKey] = []byte(certPEM(issued[0], p.root))
 			}, installed: true},
+		// Signed by a clock a moment ahead: installed at a later pass, once
+		// it has started, so no server is signed onto a CA not valid yet.
+		{name: "starts in two minutes", cert: func(p *subCAPKI) string {
+			return certPEM(p.renew(func(c *x509.Certificate) { c.NotBefore = time.Now().Add(2 * time.Minute) }))
+		}},
 		{name: "a person renewed by hand: overtaken", cert: func(p *subCAPKI) string { return certPEM(p.renew(nil)) },
 			secret: func(p *subCAPKI, s *corev1.Secret) {
 				later := signCert(t, subCATmpl(7, 2*365*24*time.Hour, nil), p.root, &p.subKey.PublicKey, p.rootKey)
@@ -557,6 +568,16 @@ func TestReissueFailures(t *testing.T) {
 		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error { return listErr },
 	}), Recorder: record.NewFakeRecorder(10), Now: time.Now}
 	r.reissueNodeCerts(ctx, c, issued)
+	// The same list refused: no date for the gauge, and the customer's
+	// side signs nothing, with no root to check against.
+	if _, ok := r.nodeSubCAEnds(ctx, c); ok {
+		t.Fatal("a date from a refused list")
+	}
+	api := newFakeAPI()
+	api.subCA = p.pending()
+	if err := r.signRemoteSubCA(ctx, customerCluster(p), api); !errors.Is(err, listErr) {
+		t.Fatalf("the customer's side with a refused list = %v", err)
+	}
 	cl := newFakeClientWith(t, interceptor.Funcs{
 		SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
 			return errors.New("status refused")
@@ -616,6 +637,24 @@ func customerCluster(p *subCAPKI) *v1.AerolCluster {
 	return c
 }
 
+// customerNode is a gateway's certificate Secret on the customer's side:
+// its issuer wrote ca as ca.crt, the trust the operator checks the cell's
+// certificates against.
+func customerNode(t *testing.T, p *subCAPKI, c *v1.AerolCluster, ca ...*x509.Certificate) *corev1.Secret {
+	s := nodeCertSecret(t, c.Name+"-gateway-0", p.root, p.rootKey)
+	s.Labels[LabelCluster] = c.Name
+	if len(ca) == 0 {
+		ca = []*x509.Certificate{p.root}
+	}
+	s.Data["ca.crt"] = []byte(certPEM(ca...))
+	return s
+}
+
+// customerRig is a customer's cluster whose gateway trusts p's root.
+func customerRig(t *testing.T, p *subCAPKI, c *v1.AerolCluster, objs ...client.Object) (*ClusterReconciler, *fakeAPI, client.Client) {
+	return clusterRig(t, c, append(objs, customerNode(t, p, c))...)
+}
+
 // With no sub-CA issuer, a person signs: the CSR and the current
 // certificate in the Secret, a Warning told once, then the certificate
 // the person put there, checked and handed in.
@@ -623,7 +662,7 @@ func TestCustomerSignsByHand(t *testing.T) {
 	ctx := context.Background()
 	p := newSubCAPKI(t, 30*24*time.Hour)
 	c := customerCluster(p)
-	r, api, cl := clusterRig(t, c)
+	r, api, cl := customerRig(t, p, c)
 	api.subCA = p.pending()
 	for range 2 {
 		r.reconcileSubCARenewal(ctx, c, api)
@@ -721,7 +760,7 @@ func TestCustomerSignsThroughTheIssuer(t *testing.T) {
 	p := newSubCAPKI(t, 30*24*time.Hour)
 	c := customerCluster(p)
 	c.Spec.Orchestrator.Remote.SubCAIssuerRef = &v1.IssuerRef{Kind: "ClusterIssuer", Name: "bank-root"}
-	r, api, cl := clusterRig(t, c)
+	r, api, cl := customerRig(t, p, c)
 	api.subCA = p.pending()
 	for range 3 {
 		r.reconcileSubCARenewal(ctx, c, api)
@@ -735,6 +774,12 @@ func TestCustomerSignsThroughTheIssuer(t *testing.T) {
 	dur, _, _ := unstructured.NestedString(cr.Object, "spec", "duration")
 	req, _, _ := unstructured.NestedString(cr.Object, "spec", "request")
 	kind, _, _ := unstructured.NestedString(cr.Object, "spec", "issuerRef", "kind")
+	// The current sub-CA's own usages: cert-manager refuses a request
+	// whose usages are not the ones its CSR carries.
+	usages, _, _ := unstructured.NestedStringSlice(cr.Object, "spec", "usages")
+	if strings.Join(usages, ",") != "cert sign,crl sign" {
+		t.Fatalf("usages = %v", usages)
+	}
 	if raw, _ := base64.StdEncoding.DecodeString(req); !isCA || dur != "8760h0m0s" || string(raw) != api.subCA.CSR || kind != "ClusterIssuer" ||
 		cr.GetLabels()[LabelSubCARenewal] != api.subCA.ID[:32] || cr.GetAnnotations()[annotationSubCARenewal] != api.subCA.ID || len(cr.GetOwnerReferences()) != 1 {
 		t.Fatalf("the CertificateRequest = %v", cr.Object)
@@ -782,7 +827,7 @@ func TestCustomerIssuerFallsBackToAPerson(t *testing.T) {
 			p := newSubCAPKI(t, 30*24*time.Hour)
 			c := customerCluster(p)
 			c.Spec.Orchestrator.Remote.SubCAIssuerRef = &v1.IssuerRef{Kind: "Issuer", Name: "bank-root"}
-			r, api, cl := clusterRig(t, c)
+			r, api, cl := customerRig(t, p, c)
 			api.subCA = p.pending()
 			r.reconcileSubCARenewal(ctx, c, api)
 			subCAEvents(r)
@@ -823,7 +868,7 @@ func TestCustomerRefusesOrWaits(t *testing.T) {
 			rec := p.pending()
 			csr, _ := renewalCSR(p.sub, otherKey)
 			parsed, _ := subcawire.ParseCSR(csr)
-			rec.CSR, rec.ID = csr, subcawire.RenewalID(parsed)
+			rec.CSR, rec.ID = csr, subcawire.RenewalID(parsed, p.sub)
 			return rec
 		}, event: "not on the current sub-CA's key", gauge: p.sub.NotAfter},
 		{name: "an ID that is not the CSR's", rec: func() *subcawire.Renewal { rec := p.pending(); rec.ID = strings.Repeat("a", 64); return rec }},
@@ -841,7 +886,7 @@ func TestCustomerRefusesOrWaits(t *testing.T) {
 			if tc.pins != nil {
 				c.Spec.Security.ExternalCA.RolePins.Orchestrator = tc.pins
 			}
-			r, api, cl := clusterRig(t, c)
+			r, api, cl := customerRig(t, p, c)
 			api.subCA = tc.rec()
 			r.reconcileSubCARenewal(ctx, c, api)
 			ev := subCAEvents(r)
@@ -863,7 +908,7 @@ func TestCustomerRefusesOrWaits(t *testing.T) {
 	// A cell from before the routes, and one with no pins or no external CA:
 	// nothing, and no error.
 	c := customerCluster(p)
-	r, api, _ := clusterRig(t, c)
+	r, api, _ := customerRig(t, p, c)
 	api.subCAErr = &aerolapi.Error{Status: http.StatusNotFound}
 	r.reconcileSubCARenewal(ctx, c, api)
 	c.Spec.Security.ExternalCA.RolePins = nil
@@ -880,7 +925,7 @@ func TestCustomerPostRefused(t *testing.T) {
 	ctx := context.Background()
 	p := newSubCAPKI(t, 30*24*time.Hour)
 	c := customerCluster(p)
-	r, api, cl := clusterRig(t, c)
+	r, api, cl := customerRig(t, p, c)
 	api.subCA = p.pending()
 	r.reconcileSubCARenewal(ctx, c, api)
 	subCAEvents(r)
@@ -913,4 +958,375 @@ func (a *refusingSign) SignSubCARenewal(context.Context, subcawire.CertificateBo
 		return subcawire.Renewal{}, a.err
 	}
 	return subcawire.Renewal{}, &aerolapi.Error{Status: http.StatusUnprocessableEntity, Code: subcawire.ErrCodeRefused, Reason: "no"}
+}
+
+// wide drops the path length and the name limits.
+func wide(c *x509.Certificate) {
+	c.MaxPathLenZero = false
+	c.PermittedDNSDomains = nil
+}
+
+// The customer's operator takes nothing from the cell on its word: the
+// current sub-CA must chain to the root its own nodes trust, through no CA
+// on the sub-CA's own key, or nothing is signed, on either path.
+func TestCustomerChecksTheCurrentAgainstItsRoot(t *testing.T) {
+	ctx := context.Background()
+	for _, path := range []string{"issuer", "by-hand"} {
+		for _, tc := range []struct {
+			name  string
+			rec   func(p *subCAPKI) *subcawire.Renewal
+			nodes func(p *subCAPKI, c *v1.AerolCluster) []client.Object
+			event string
+		}{
+			// A certificate the cell made itself on the sub-CA key, with no
+			// limits, naming the root as its issuer (its name and key ID).
+			{name: "a current the cell made itself", rec: func(p *subCAPKI) *subcawire.Renewal {
+				fakeRoot := &x509.Certificate{RawSubject: p.root.RawSubject, SubjectKeyId: p.root.SubjectKeyId}
+				return renewalOf(t, signCert(t, subCATmpl(9, 30*24*time.Hour, wide), fakeRoot, &p.subKey.PublicKey, p.subKey), p.subKey)
+			}, event: "does not chain to your root"},
+			// A node that trusts the sub-CA itself: a wide certificate the
+			// sub-CA key signed for itself, under another name (Go's own
+			// check drops a parent with the same name and key), chains to
+			// that, and only to that.
+			{name: "a node that trusts the sub-CA itself", rec: func(p *subCAPKI) *subcawire.Renewal {
+				self := signCert(t, subCATmpl(9, 30*24*time.Hour, func(c *x509.Certificate) {
+					wide(c)
+					c.Subject.CommonName = "self-made"
+				}), p.sub, &p.subKey.PublicKey, p.subKey)
+				return renewalOf(t, self, p.subKey)
+			}, nodes: func(p *subCAPKI, c *v1.AerolCluster) []client.Object {
+				return []client.Object{customerNode(t, p, c, p.sub)}
+			}, event: "chains only to a CA on its own key"},
+			{name: "a current that has run out", rec: func(p *subCAPKI) *subcawire.Renewal {
+				return renewalOf(t, signCert(t, subCATmpl(9, -time.Minute, nil), p.root, &p.subKey.PublicKey, p.rootKey), p.subKey)
+			}, event: "does not chain to your root"},
+			{name: "no node holds ca.crt yet", rec: func(p *subCAPKI) *subcawire.Renewal { return p.pending() },
+				nodes: func(*subCAPKI, *v1.AerolCluster) []client.Object { return nil }, event: "no node certificate Secret of this cluster holds ca.crt"},
+		} {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				p := newSubCAPKI(t, 30*24*time.Hour)
+				c := customerCluster(p)
+				c.Name, c.UID = "forged", "uid-forged"
+				if path == "issuer" {
+					c.Spec.Orchestrator.Remote.SubCAIssuerRef = &v1.IssuerRef{Kind: "ClusterIssuer", Name: "bank-root"}
+				}
+				nodes := []client.Object{customerNode(t, p, c)}
+				if tc.nodes != nil {
+					nodes = tc.nodes(p, c)
+				}
+				r, api, cl := clusterRig(t, c, nodes...)
+				api.subCA = tc.rec(p)
+				setSubCANotAfter(c, time.Unix(1, 0))
+				for range 2 {
+					r.reconcileSubCARenewal(ctx, c, api)
+				}
+				if ev := subCAEvents(r); len(ev) != 1 || !strings.Contains(ev[0], tc.event) {
+					t.Fatalf("events = %v, want one %q", ev, tc.event)
+				}
+				if len(certificateRequests(t, cl)) != 0 {
+					t.Fatal("asked the issuer")
+				}
+				var s corev1.Secret
+				if err := cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: SubCARenewalSecret(c.Name)}, &s); err == nil {
+					t.Fatal("asked a person")
+				}
+				if gaugeValue(t, c) != 1 {
+					t.Fatalf("the gauge took the cell's date: %v", gaugeValue(t, c))
+				}
+			})
+		}
+	}
+	// An installed renewal whose certificate is not from the customer's
+	// root sets no date either.
+	p := newSubCAPKI(t, 30*24*time.Hour)
+	c := customerCluster(p)
+	c.Name, c.UID = "forged-installed", "uid-forged-installed"
+	r, api, _ := customerRig(t, p, c)
+	api.subCA = p.pending()
+	api.subCA.Certificate, api.subCA.InstalledAt = p.lookAlike(), 3
+	setSubCANotAfter(c, time.Unix(1, 0))
+	r.reconcileSubCARenewal(ctx, c, api)
+	if gaugeValue(t, c) != 1 {
+		t.Fatalf("the gauge took an installed certificate from another root: %v", gaugeValue(t, c))
+	}
+}
+
+// renewalOf is the open renewal of current, on key, as the cell sends it.
+func renewalOf(t *testing.T, current *x509.Certificate, key crypto.Signer) *subcawire.Renewal {
+	t.Helper()
+	csr, err := renewalCSR(current, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := subcawire.ParseCSR(csr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &subcawire.Renewal{ID: subcawire.RenewalID(parsed, current), CSR: csr, Current: certPEM(current), RequestedAt: 1}
+}
+
+// lookAlike is a renewal on the sub-CA's key, as wide as the current one,
+// from a root with the root's name and key ID but another key: it passes
+// every check but the chain.
+func (p *subCAPKI) lookAlike() string {
+	fakeKey := newECKey(p.t)
+	fake := signCert(p.t, &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: p.root.Subject, SubjectKeyId: p.root.SubjectKeyId,
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(10 * 365 * 24 * time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}, nil, &fakeKey.PublicKey, fakeKey)
+	return certPEM(signCert(p.t, subCATmpl(5, 365*24*time.Hour, nil), fake, &p.subKey.PublicKey, fakeKey))
+}
+
+// What a person or the issuer signs is checked like the cell checks it:
+// from the customer's own root, and valid now.
+func TestCustomerChecksTheSignedCertificate(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		cert func(p *subCAPKI) string
+		why  string
+	}{
+		{"signed by a look-alike root", (*subCAPKI).lookAlike, "does not chain to your root"},
+		{"valid only from tomorrow", func(p *subCAPKI) string {
+			return certPEM(p.renew(func(c *x509.Certificate) { c.NotBefore = time.Now().Add(24 * time.Hour) }))
+		}, "valid only from"},
+		{"another name", func(p *subCAPKI) string {
+			return certPEM(p.renew(func(c *x509.Certificate) { c.Subject.CommonName = "another orchestrator" }))
+		}, "names"},
+	} {
+		t.Run("by-hand/"+tc.name, func(t *testing.T) {
+			p := newSubCAPKI(t, 30*24*time.Hour)
+			c := customerCluster(p)
+			r, api, cl := customerRig(t, p, c)
+			api.subCA = p.pending()
+			r.reconcileSubCARenewal(ctx, c, api)
+			subCAEvents(r)
+			s := readSecret(t, cl, SubCARenewalSecret(c.Name))
+			s.Data[subCAKeySigned] = []byte(tc.cert(p))
+			if err := cl.Update(ctx, s); err != nil {
+				t.Fatal(err)
+			}
+			r.reconcileSubCARenewal(ctx, c, api)
+			if ev := subCAEvents(r); len(ev) != 1 || !strings.Contains(ev[0], "SubCARenewalRefused") || !strings.Contains(ev[0], tc.why) {
+				t.Fatalf("events = %v, want %q", ev, tc.why)
+			}
+			if api.subCA.State() != subcawire.StatePending {
+				t.Fatal("handed in")
+			}
+		})
+		t.Run("issuer/"+tc.name, func(t *testing.T) {
+			p := newSubCAPKI(t, 30*24*time.Hour)
+			c := customerCluster(p)
+			c.Spec.Orchestrator.Remote.SubCAIssuerRef = &v1.IssuerRef{Kind: "Issuer", Name: "bank-root"}
+			r, api, cl := customerRig(t, p, c)
+			api.subCA = p.pending()
+			r.reconcileSubCARenewal(ctx, c, api)
+			subCAEvents(r)
+			setCR(t, cl, &certificateRequests(t, cl)[0], []any{cond("Approved", "True", "policy"), cond("Ready", "True", "Issued")}, tc.cert(p))
+			r.reconcileSubCARenewal(ctx, c, api)
+			if ev := subCAEvents(r); len(ev) != 1 || !strings.Contains(ev[0], "SubCARenewalNeedsSigning") || !strings.Contains(ev[0], tc.why) {
+				t.Fatalf("events = %v, want %q", ev, tc.why)
+			}
+			if api.subCA.State() != subcawire.StatePending {
+				t.Fatal("handed in")
+			}
+		})
+	}
+}
+
+// A sub-CA limited to server and client auth keeps that limit: the CSR
+// and the CertificateRequest carry it, and a renewal without it (every
+// use) is not handed in.
+func TestCustomerKeepsExtendedKeyUsages(t *testing.T) {
+	ctx := context.Background()
+	eku := func(c *x509.Certificate) {
+		c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}
+	}
+	p := newSubCAPKI(t, 30*24*time.Hour)
+	p.sub = signCert(t, subCATmpl(2, 30*24*time.Hour, eku), p.root, &p.subKey.PublicKey, p.rootKey)
+	c := customerCluster(p)
+	c.Spec.Orchestrator.Remote.SubCAIssuerRef = &v1.IssuerRef{Kind: "Issuer", Name: "bank-root"}
+	r, api, cl := customerRig(t, p, c)
+	api.subCA = p.pending()
+	csr, err := subcawire.ParseCSR(api.subCA.CSR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(csr.Extensions, func(e pkix.Extension) bool { return e.Id.Equal(asn1.ObjectIdentifier{2, 5, 29, 37}) }) {
+		t.Fatal("the CSR drops the extended key usages")
+	}
+	r.reconcileSubCARenewal(ctx, c, api)
+	subCAEvents(r)
+	cr := &certificateRequests(t, cl)[0]
+	if usages, _, _ := unstructured.NestedStringSlice(cr.Object, "spec", "usages"); strings.Join(usages, ",") != "cert sign,crl sign,server auth,client auth" {
+		t.Fatalf("usages = %v", usages)
+	}
+	setCR(t, cl, cr, []any{cond("Approved", "True", "policy"), cond("Ready", "True", "Issued")}, certPEM(p.renew(nil)))
+	r.reconcileSubCARenewal(ctx, c, api)
+	if ev := subCAEvents(r); len(ev) != 1 || !strings.Contains(ev[0], "every use") || api.subCA.State() != subcawire.StatePending {
+		t.Fatalf("no extended key usage: %v, %s", ev, api.subCA.State())
+	}
+	// A person signs it with the limit: handed in.
+	s := readSecret(t, cl, SubCARenewalSecret(c.Name))
+	s.Data[subCAKeySigned] = []byte(certPEM(p.renew(eku)))
+	if err := cl.Update(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	r.reconcileSubCARenewal(ctx, c, api)
+	if api.subCA.State() != subcawire.StateSigned {
+		t.Fatalf("with the limit: %v", subCAEvents(r))
+	}
+}
+
+func TestSubCAUsages(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		c    *x509.Certificate
+		want string
+	}{
+		{"no key usage: the CSR carries none, ask the least", &x509.Certificate{}, "cert sign"},
+		{"in the certificate's order; a use cert-manager cannot name is left out", &x509.Certificate{
+			KeyUsage:    x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
+			ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageMicrosoftKernelCodeSigning, x509.ExtKeyUsageServerAuth},
+		}, "digital signature,cert sign,crl sign,client auth,server auth"},
+	} {
+		var got []string
+		for _, u := range subCAUsages(tc.c) {
+			got = append(got, u.(string))
+		}
+		if strings.Join(got, ",") != tc.want {
+			t.Errorf("%s: %v", tc.name, got)
+		}
+	}
+}
+
+// pkcs8PEM is key as cert-manager writes it.
+func pkcs8PEM(t *testing.T, key crypto.Signer) []byte {
+	t.Helper()
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+}
+
+// With an RSA or Ed25519 sub-CA key a CSR's signature has no randomness,
+// so next year's CSR (from the renewed certificate, same name and limits)
+// is this year's byte for byte. Two renewals in a row, the cell's operator
+// and the customer's on one cell (the fake answers as the leader): the
+// second one opens, is signed and is installed too.
+func TestSubCATwoYearsInARow(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, edKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, key := range map[string]crypto.Signer{"rsa": rsaKey, "ed25519": edKey} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			p := newSubCAPKI(t, 30*24*time.Hour)
+			p.sub = signCert(t, subCATmpl(2, 30*24*time.Hour, nil), p.root, key.Public(), p.rootKey)
+			secret := p.caSecret()
+			secret.Data[corev1.TLSPrivateKeyKey] = pkcs8PEM(t, key)
+			cell := cellCluster()
+			cellR, api, cellCl := clusterRig(t, cell, caIssuer(subCASecretName), secret)
+			cust := customerCluster(p)
+			custR, _, custCl := customerRig(t, p, cust)
+
+			var ids, csrs []string
+			for year, now := range []time.Time{time.Now(), time.Now().Add(320 * 24 * time.Hour)} {
+				cellR.Now = func() time.Time { return now }
+				custR.Now = cellR.Now
+				custR.subCAFetched = nil
+				cellR.reconcileSubCARenewal(ctx, cell, api)
+				if api.subCA == nil || api.subCA.State() != subcawire.StatePending {
+					t.Fatalf("year %d: no renewal opened: calls %v, events %v", year, api.subCACalls, subCAEvents(cellR))
+				}
+				ids, csrs = append(ids, api.subCA.ID), append(csrs, api.subCA.CSR)
+				custR.reconcileSubCARenewal(ctx, cust, api)
+				signed := signCert(t, &x509.Certificate{
+					SerialNumber: big.NewInt(int64(10 + year)), Subject: p.sub.Subject,
+					NotBefore: now.Add(-time.Hour), NotAfter: now.Add(365 * 24 * time.Hour),
+					IsCA: true, BasicConstraintsValid: true, MaxPathLenZero: true,
+					KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign, PermittedDNSDomains: []string{"aerolvm-cluster-node"},
+				}, p.root, key.Public(), p.rootKey)
+				s := readSecret(t, custCl, SubCARenewalSecret(cust.Name))
+				s.Data[subCAKeySigned] = []byte(certPEM(signed))
+				if err := custCl.Update(ctx, s); err != nil {
+					t.Fatal(err)
+				}
+				custR.reconcileSubCARenewal(ctx, cust, api)
+				if api.subCA.State() != subcawire.StateSigned {
+					t.Fatalf("year %d: not signed: %v", year, subCAEvents(custR))
+				}
+				cellR.reconcileSubCARenewal(ctx, cell, api)
+				chain, err := subcawire.ParseChain(string(readSecret(t, cellCl, subCASecretName).Data[corev1.TLSCertKey]))
+				if err != nil || !chain[0].Equal(signed) || api.subCA.State() != subcawire.StateInstalled {
+					t.Fatalf("year %d: not installed (%v): %v", year, err, subCAEvents(cellR))
+				}
+			}
+			if csrs[0] != csrs[1] {
+				t.Fatal("the two years' CSRs differ: this test needs a key whose signatures have no randomness")
+			}
+			if ids[0] == ids[1] {
+				t.Fatal("next year's renewal has this year's ID")
+			}
+		})
+	}
+}
+
+// The cell's gauge comes from the copy its servers send, so the alert
+// pages whatever keeps the operator from renewing: a ClusterIssuer, an
+// Issuer it may not read, one that is not a CA issuer, or none. With the
+// Issuer's Secret read, the earlier date counts: a server on the old copy
+// fails when that runs out.
+func TestCellGaugeFromTheServersCopy(t *testing.T) {
+	ctx := context.Background()
+	p := newSubCAPKI(t, 30*24*time.Hour)
+	renewed := p.caSecret()
+	renewed.Data[corev1.TLSCertKey] = []byte(certPEM(p.renew(nil), p.root))
+	forbidden := func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == issuerGVK {
+			return apierrors.NewForbidden(schema.GroupResource{Group: "cert-manager.io", Resource: "issuers"}, key.Name, errors.New("no"))
+		}
+		return cl.Get(ctx, key, obj, opts...)
+	}
+	for _, tc := range []struct {
+		name      string
+		cluster   func(*v1.AerolCluster)
+		objs      []client.Object
+		forbidden bool
+		want      time.Time
+	}{
+		{name: "a ClusterIssuer", cluster: func(c *v1.AerolCluster) { c.Spec.Security.ExternalCA.IssuerRef.Kind = "ClusterIssuer" }, want: p.sub.NotAfter},
+		{name: "an Issuer it may not read", objs: []client.Object{caIssuer(subCASecretName)}, forbidden: true, want: p.sub.NotAfter},
+		{name: "not a CA issuer", objs: []client.Object{caIssuer("")}, want: p.sub.NotAfter},
+		{name: "no Issuer", want: p.sub.NotAfter},
+		{name: "renewed, a server still on the old copy", objs: []client.Object{caIssuer(subCASecretName), renewed}, want: p.sub.NotAfter},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := cellCluster()
+			if tc.cluster != nil {
+				tc.cluster(c)
+			}
+			// One server on the sub-CA; one Secret with no CA beside its
+			// certificate, which says nothing.
+			bare := nodeCertSecret(t, "prod-server-1", p.sub, p.subKey)
+			leaf, _ := subcawire.ParseChain(string(bare.Data[corev1.TLSCertKey]))
+			bare.Data[corev1.TLSCertKey] = []byte(certPEM(leaf[0]))
+			r, api, _ := clusterRig(t, c, append(tc.objs, nodeCertSecret(t, "prod-server-0", p.sub, p.subKey), bare)...)
+			if tc.forbidden {
+				r.Reader = newFakeClientWith(t, interceptor.Funcs{Get: forbidden}, tc.objs...)
+			}
+			setSubCANotAfter(c, time.Unix(1, 0))
+			r.reconcileSubCARenewal(ctx, c, api)
+			if got := gaugeValue(t, c); got != float64(tc.want.Unix()) {
+				t.Fatalf("gauge = %v, want %v", got, tc.want.Unix())
+			}
+		})
+	}
 }
