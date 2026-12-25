@@ -119,6 +119,12 @@ func TestActionLogNoChangeWritesNoEvent(t *testing.T) {
 		// cordon stays, so the write changes nothing.
 		{name: "rollout uncordon of a deleted node", setup: []command{activeCmd(rolloutCordonFSMOpsVersion, 0, "v0.7.0", 1), denyCmd("w1", 2)},
 			first: drain(true, false), retry: ptrCmd(drain(false, true)), nilAnswer: true},
+		// The operator's cordon of a node only the rollout drained: the
+		// drain mark stays, but the node now stays cordoned after its step
+		// (WasCordoned), so the cordon is logged once (#2149 review P3-1).
+		{name: "operator cordon of a node the rollout drained", setup: []command{activeCmd(rolloutCordonFSMOpsVersion, 0, "v0.7.0", 1),
+			applyCmd("r1", "v0.7.1", &RolloutNodeRecord{NodeID: "w1", Tier: rolloutTierWorker, State: upgradewire.NodePending, Order: 1}), drain(true, true)},
+			first: drain(true, false), nilAnswer: true},
 		// The token uncarry: a retry, or ids already lifted, lifts nothing;
 		// the first lift in a new cell generation is a new record.
 		{name: "token uncarry", setup: []command{genChangeCmd(genBoot(genID('a')))}, first: uncarryCmd(genID('a'), false, "tok_1"), nilAnswer: true},

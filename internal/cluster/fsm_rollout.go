@@ -280,34 +280,38 @@ func scopeHoldsTier(scope, tier string) bool {
 
 // rolloutDrainAppliesLocked is opSetNodeDrainState's part in the rollout
 // record (rolloutCordonFSMOpsVersion). It reports false for a drain write
-// that must change nothing. Caller holds f.mu.
-func (f *placementFSM) rolloutDrainAppliesLocked(cmd command) bool {
+// that must change nothing, and whether the write moved the node's
+// WasCordoned: the operator's cordon of a node the rollout drained changes
+// no drain mark, but it keeps the node cordoned after its step, so it is a
+// change of the op's own (#2149 review P3-1). Caller holds f.mu.
+func (f *placementFSM) rolloutDrainAppliesLocked(cmd command) (applies, flipped bool) {
 	if f.activeFVValue() < rolloutCordonFSMOpsVersion {
-		return true
+		return true, false
 	}
 	if cmd.RolloutDrain && !cmd.Drained && f.isDeniedLocked(cmd.NodeID) {
 		// A delete that landed after the leader read the record: the
 		// delete left the cordon on (the node had one), and with it the
 		// node's storage wipe job, which its retirement needs.
-		return false
+		return false, false
 	}
 	if f.rollout == nil {
-		return true
+		return true, false
 	}
 	n := f.rollout.Nodes[cmd.NodeID]
 	if n == nil {
-		return true
+		return true, false
 	}
 	if cmd.RolloutDrain {
-		return cmd.Drained || !n.WasCordoned
+		return cmd.Drained || !n.WasCordoned, false
 	}
 	if n.WasCordoned != cmd.Drained {
 		next := cloneRollout(f.rollout)
 		next.Nodes[cmd.NodeID].WasCordoned = cmd.Drained
 		f.rollout = next
 		f.rolloutVersion++
+		return true, true
 	}
-	return true
+	return true, false
 }
 
 // takeCordonsLocked sets each node's WasCordoned from the drain map, for a

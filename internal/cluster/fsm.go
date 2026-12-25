@@ -2122,16 +2122,18 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		if cmd.NodeID == "" {
 			return fmt.Errorf("placementFSM: opSetNodeDrainState requires node_id")
 		}
-		if !f.rolloutDrainAppliesLocked(cmd) {
+		applies, flipped := f.rolloutDrainAppliesLocked(cmd)
+		if !applies {
 			// The rollout's uncordon of a node the operator cordoned: the
 			// cordon and its wipe job stay (fsm_rollout.go).
 			f.applyUnchanged = true
 			return nil
 		}
-		// The drain mark is the op's own change. The obligation below
-		// follows it, so a repeat that only touches the obligation logs
-		// nothing (#2098 R3-1).
-		f.applyUnchanged = f.drainedNodes[cmd.NodeID] == cmd.Drained
+		// The drain mark and the operator's cordon mark in the rollout
+		// record are the op's own changes. The obligation below follows
+		// them, so a repeat that only touches the obligation logs nothing
+		// (#2098 R3-1; #2149 review P3-1).
+		f.applyUnchanged = !flipped && f.drainedNodes[cmd.NodeID] == cmd.Drained
 		if cmd.Drained {
 			if f.drainedNodes == nil {
 				f.drainedNodes = make(map[string]bool)
