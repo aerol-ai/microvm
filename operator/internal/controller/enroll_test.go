@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"crypto/x509"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -596,4 +597,64 @@ func TestEnrollmentTokenAfterLink(t *testing.T) {
 	if len(g.r.enrollMem) != 0 {
 		t.Fatalf("memory = %v", g.r.enrollMem)
 	}
+}
+
+// refusingSend is a service that refuses every sign-back.
+type refusingSend struct{ *enrolltest.Fake }
+
+func (refusingSend) SendSubCA(context.Context, string, enrollwire.SignBack) (enrollwire.TradeAnswer, error) {
+	return enrollwire.TradeAnswer{}, &enrollwire.Error{Code: enrollwire.CodeSubCARefused, Message: "the chain does not end at the root"}
+}
+
+// A failed call: when the operator looks again, and what it says.
+func TestEnrollmentCallFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		after  time.Duration
+		reason string
+		want   string
+	}{
+		{"rate limited", &enrollwire.Error{Code: enrollwire.CodeRateLimited, Message: "slow down", RetryAfter: 2 * time.Minute}, 2 * time.Minute, "Unreachable", "slow down"},
+		{"unavailable, no time", &enrollwire.Error{Code: enrollwire.CodeUnavailable, Message: "maintenance"}, enrollRetry, "Unreachable", "maintenance"},
+		{"wrong state", &enrollwire.Error{Code: enrollwire.CodeWrongState, Message: "moved on"}, enrollRetry, "Unreachable", "moved on"},
+		{"the network", errors.New("dial tcp: connection refused"), enrollRetry, "Unreachable", "connection refused"},
+		{"an expired reservation", &enrollwire.Error{Code: enrollwire.CodeReservationExpired, Message: "gone"}, enrollRefusedRetry, "TokenRefused", "Get a new enrollment token"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newEnrollRig(t, nil)
+			g.svc.Err = tc.err
+			if _, after := g.pass(t); after != tc.after {
+				t.Fatalf("after = %v, want %v", after, tc.after)
+			}
+			if cond := g.enrolled(t); cond.Reason != tc.reason || !strings.Contains(cond.Message, tc.want) {
+				t.Fatalf("condition = %+v", cond)
+			}
+		})
+	}
+	t.Run("the sign-back refused", func(t *testing.T) {
+		g := newEnrollRig(t, nil)
+		g.r.Enroll = func(string) (enrollwire.Service, error) { return refusingSend{g.svc}, nil }
+		_ = g.cl.Create(context.Background(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: SubCAEnrollmentSecret(g.c.Name), Namespace: testNS},
+			Data: map[string][]byte{subCAKeyCSR: []byte(g.p.CSR), subCAKeySigned: []byte(g.signed(t, nil))}})
+		if _, after := g.pass(t); after != enrollRefusedRetry {
+			t.Fatalf("after = %v", after)
+		}
+		if cond := g.enrolled(t); cond.Reason != "SubCARefused" || !strings.Contains(cond.Message, "does not end at the root") {
+			t.Fatalf("condition = %+v", cond)
+		}
+		if ev := subCAEvents(g.r); len(ev) != 1 || !strings.Contains(ev[0], "EnrollmentRefused") {
+			t.Fatalf("events = %v", ev)
+		}
+	})
+	t.Run("no client for the URL", func(t *testing.T) {
+		g := newEnrollRig(t, nil)
+		g.r.Enroll = func(string) (enrollwire.Service, error) { return nil, errors.New("bad URL") }
+		if ready, _ := g.pass(t); ready {
+			t.Fatal("ready")
+		}
+		if cond := g.enrolled(t); cond.Reason != "Unsupported" {
+			t.Fatalf("condition = %+v", cond)
+		}
+	})
 }
