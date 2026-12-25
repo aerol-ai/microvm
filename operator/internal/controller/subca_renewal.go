@@ -565,7 +565,8 @@ func (r *ClusterReconciler) reissue(ctx context.Context, c *v1.AerolCluster, nam
 }
 
 // renewalCSR asks for a new certificate on key with the current sub-CA's
-// name and limits.
+// name, path length and key usages. It copies name limits too, should the
+// sub-CA have any: none in BYOC (option A), but the renewal never widens.
 func renewalCSR(sub *x509.Certificate, key crypto.Signer) (string, error) {
 	tmpl := &x509.CertificateRequest{RawSubject: sub.RawSubject}
 	for _, ext := range sub.Extensions {

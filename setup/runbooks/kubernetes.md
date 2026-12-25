@@ -1308,7 +1308,7 @@ change. It goes like this:
 
 1. 60 days before the end, the control-only cell's operator asks the cell
    to renew. It sends a request (a CSR) on the sub-CA's key, with the same
-   name and limits.
+   name, path length and key usages.
 2. The customer's operator (on the remote cell) reads it. First it checks
    that the sub-CA being renewed is one your root signed: it must chain to
    the root in the `ca.crt` of your own nodes' certificate Secrets, never

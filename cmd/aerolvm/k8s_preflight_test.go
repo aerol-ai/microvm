@@ -354,7 +354,7 @@ func TestK8sPreflightRows(t *testing.T) {
 		}, k8sPreSubCA, k8sWarn, "StepClusterIssuer step: cannot tell from here"},
 		{"AWS PCA with its default template", pca(""), k8sPreSubCA, k8sFail,
 			"signs a CA with template SubordinateCACertificate_PathLen0/V1, which takes only the subject and names from the request and sets no extended key usage"},
-		{"AWS PCA, passthrough", pca(k8sPCAPassthrough), k8sPreSubCA, k8sPass, "gives path length 0 and keeps the request's extended key usage"},
+		{"AWS PCA, passthrough", pca(k8sPCAPassthrough), k8sPreSubCA, k8sPass, "sets key usage digital signature, certificate sign and CRL sign whatever the request asks"},
 		{"AWS PCA, blank passthrough", pca("BlankSubordinateCACertificate_PathLen0_APICSRPassthrough/V1"), k8sPreSubCA, k8sPass, "path length 0"},
 		{"AWS PCA, path length 1", pca("SubordinateCACertificate_PathLen1_CSRPassthrough/V1"), k8sPreSubCA, k8sWarn, "gives the sub-CA path length 1"},
 		{"AWS PCA, an end-entity template", pca("EndEntityCertificate/V1"), k8sPreSubCA, k8sFail,

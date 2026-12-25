@@ -784,7 +784,7 @@ func k8sSubCAIssuerRule(kind, name string, spec map[string]any, root *x509.Certi
 		case m[1] != "0":
 			return pathLen(fmt.Sprintf("template %s gives the sub-CA path length %s, so a CA below it could sign servers", tmpl, m[1]))
 		}
-		return k8sCheck{Name: rule, Result: k8sPass, Detail: who + ": template " + tmpl + " gives path length 0 and keeps the request's extended key usage"}
+		return k8sCheck{Name: rule, Result: k8sPass, Detail: who + ": template " + tmpl + " gives path length 0 and keeps the request's extended key usage. It sets key usage digital signature, certificate sign and CRL sign whatever the request asks, so a renewal of a sub-CA without digital signature comes back wider, and a person signs it"}
 	case kind == "Issuer" || kind == "ClusterIssuer":
 		switch {
 		case spec["ca"] != nil:

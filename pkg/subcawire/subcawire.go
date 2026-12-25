@@ -283,7 +283,7 @@ func NoWider(issued, old *x509.Certificate) error {
 // old's, "" when nothing. On a CA they bound every certificate under it
 // (Go, Windows and most verifiers check them along the chain), and none
 // at all, or "any", allows every use: code signing and email too, which
-// DNS name limits do not bound.
+// no other limit on the sub-CA bounds.
 func extKeyUsageWider(issued, old *x509.Certificate) string {
 	if anyUse(old) {
 		return ""

@@ -758,7 +758,8 @@ func TestCustomerSignsByHand(t *testing.T) {
 	if string(s.Data[subCAKeyID]) != api.subCA.ID || string(s.Data[subCAKeyCSR]) != api.subCA.CSR || string(s.Data[subCAKeyCurrent]) != api.subCA.Current {
 		t.Fatalf("the Secret = %v", s.Data)
 	}
-	if ev := subCAEvents(r); len(ev) != 1 || !strings.Contains(ev[0], "SubCARenewalNeedsSigning") || !strings.Contains(ev[0], "subCAIssuerRef is not set") {
+	// Option A: the person is told to sign with no name limits.
+	if ev := subCAEvents(r); len(ev) != 1 || !strings.Contains(ev[0], "SubCARenewalNeedsSigning") || !strings.Contains(ev[0], "subCAIssuerRef is not set") || !strings.Contains(ev[0], "and no name limits") {
 		t.Fatalf("events = %v", ev)
 	}
 	if got := strings.Join(api.subCACalls, ","); got != "read" {
