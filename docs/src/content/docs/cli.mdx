@@ -783,6 +783,8 @@ Every command is an ordinary API call, so the SDKs do the same. This is [Your fi
 
 `aerolvm whoami` and `aerolvm token` are `whoami()` and `tokens` in every SDK. See [SSO](/enterprise/sso/).
 
+One cluster step has no SDK method and no `aerolvm` command: a remote cell's approval key rotation. You run `sandboxd gateway-signer rotate-approval-key` inside a gateway pod, and it works only there. See [Rotate the approval key](/kubernetes/remote-cell-keys/#rotate-the-approval-key).
+
 ## Next steps
 
 - [SSO](/enterprise/sso/): company sign-in, roles, teams and API tokens.

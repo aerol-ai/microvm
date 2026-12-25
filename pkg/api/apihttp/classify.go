@@ -484,6 +484,20 @@ func Classify(err error) Classification {
 	case errors.Is(err, service.ErrAPITokenRevokeUnavailable):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Log: true, LogLevel: slog.LevelWarn,
 			Message: service.ErrAPITokenRevokeUnavailable.Error()}
+	case errors.Is(err, service.ErrAPITokenRevokeUnchecked):
+		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Message: service.ErrAPITokenRevokeUnchecked.Error()}
+	// A remote cell's approval key (Phase 4i part 3b-4).
+	case errors.Is(err, service.ErrApprovalKeyOperatorOnly):
+		return Classification{Status: http.StatusForbidden, Message: service.ErrApprovalKeyOperatorOnly.Error()}
+	case errors.Is(err, service.ErrApprovalKeyAtGateway):
+		return Classification{Status: http.StatusConflict, Message: service.ErrApprovalKeyAtGateway.Error()}
+	case errors.Is(err, service.ErrApprovalKeyIdentityApproved):
+		return Classification{Status: http.StatusConflict, Message: service.ErrApprovalKeyIdentityApproved.Error()}
+	case errors.Is(err, service.ErrApprovalKeyInvalid):
+		return Classification{Status: http.StatusBadRequest, Message: service.ErrApprovalKeyInvalid.Error()}
+	case errors.Is(err, service.ErrApprovalKeyUnavailable):
+		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Log: true, LogLevel: slog.LevelWarn,
+			Message: service.ErrApprovalKeyUnavailable.Error()}
 	case errors.Is(err, service.ErrAPITokensUnavailable):
 		// The write may have committed (a leader change mid-apply): say how
 		// to recover, never the raw cluster error.

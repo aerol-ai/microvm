@@ -163,6 +163,10 @@ type Signer struct {
 	// published is the last pass's published generation: a rotation
 	// leaves a Secret below it to the pass, which replaces it.
 	published uint64
+	// cellKnown is the last pass's known: it had word of the cell's
+	// generation. Until then published is 0 and says nothing, so a write
+	// between passes (changeLocked) waits for one.
+	cellKnown bool
 	// identityKey is the active identity key, parsed once.
 	identityKey struct {
 		kid string
@@ -259,7 +263,7 @@ func (g *Signer) syncLocked(ctx context.Context, published uint64, known bool) (
 		return false, err
 	}
 	now := g.clock()
-	g.published = published
+	g.published, g.cellKnown = published, known
 	switch {
 	case l.Empty:
 		g.drop()
