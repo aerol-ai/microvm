@@ -578,8 +578,15 @@ func destroyedConfirmCommand(nodeID string, rows []DestroyedRow) command {
 // flat cluster's node never asks, and only an owner is waited for, so a
 // gateway never asks either.
 func (a *Agent) AwaitsDeleteConfirms() bool {
-	return a != nil && a.OrchestratorRemote() && CanOwnSandboxRole(a.cfg.NodeRole) &&
-		a.gossip.controlPlaneAtLeast(deleteProofAwaitFSMOpsVersion)
+	return a != nil && a.OrchestratorRemote() && CanOwnSandboxRole(a.cfg.NodeRole) && a.deleteProofReadServed()
+}
+
+// deleteProofReadServed is AwaitsDeleteConfirms' version gate alone: every
+// orchestrator node runs a build that serves the read and applies the
+// confirm. A remote worker's gossip holds no server, so it reads the
+// link's servers (controlPlaneAtLeast).
+func (a *Agent) deleteProofReadServed() bool {
+	return a.controlPlaneAtLeast(deleteProofAwaitFSMOpsVersion)
 }
 
 // DeleteProofsAwaiting asks a server for the records that wait for this

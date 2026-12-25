@@ -14,9 +14,12 @@ import (
 
 // TestDeleteProofThroughTheLink: on a real remote cell (Raft, the link,
 // a gateway and a worker behind it), a server's delete of the worker's
-// sandbox keeps a record that waits for the worker. The worker reads its
-// records through the gateway and the link, as itself, and its confirm
-// ends the wait. The gateway cannot confirm in the worker's name.
+// sandbox keeps a record that waits for the worker. The worker's gate
+// turns on from the link's servers (its gossip holds none), and the
+// worker reads its records through the gateway and the link, as itself,
+// through the interface the service's pass uses; its confirm ends the
+// wait. The gateway cannot confirm in the worker's name, and its own gate
+// stays off.
 func TestDeleteProofThroughTheLink(t *testing.T) {
 	rc := startRemoteCell(t, http.NotFoundHandler())
 	writeActiveVersionForTest(t, rc.orch)
@@ -50,10 +53,17 @@ func TestDeleteProofThroughTheLink(t *testing.T) {
 		t.Fatalf("the record waits for %v, want w-1", got)
 	}
 
+	// The service's pass (confirmDeleteProofsOnce) asks the gate first,
+	// then reads and confirms through this interface.
+	var dc DeleteProofConfirmer = rc.w
+	linkWaitLong(t, "the worker's gate, from the link's servers", dc.AwaitsDeleteConfirms)
+	if rc.gw.AwaitsDeleteConfirms() {
+		t.Fatal("the gateway asks for delete records: it owns no sandboxes")
+	}
 	var page DeleteProofsPage
 	linkWaitLong(t, "the worker's read of its records through the link", func() bool {
 		var err error
-		page, err = rc.w.DeleteProofsAwaiting(ctx, DestroyedRow{}, MaxDestroyedConfirmRows)
+		page, err = dc.DeleteProofsAwaiting(ctx, DestroyedRow{}, MaxDestroyedConfirmRows)
 		return err == nil && len(page.Rows) == 1
 	})
 	if page.Rows[0] != (DestroyedRow{SandboxID: "sb-1", IncarnationID: "inc-sb-1"}) || page.More {
@@ -69,7 +79,7 @@ func TestDeleteProofThroughTheLink(t *testing.T) {
 	if got := waits(); !slices.Equal(got, []string{"w-1"}) {
 		t.Fatalf("after the gateway's try the record waits for %v", got)
 	}
-	if err := rc.w.ConfirmDestroyed(ctx, page.Rows); err != nil {
+	if err := dc.ConfirmDestroyed(ctx, page.Rows); err != nil {
 		t.Fatal(err)
 	}
 	if got := waits(); got != nil {
