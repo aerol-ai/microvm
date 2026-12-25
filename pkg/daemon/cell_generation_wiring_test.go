@@ -47,3 +47,26 @@ func TestCellGenerationStoreAdapter(t *testing.T) {
 		t.Fatalf("after reopen = %+v %v %v", got, ok, err)
 	}
 }
+
+// TestCellGenerationStoreAdapterCarryBase: a reset's confirm stores the
+// token carry base in state.db through the adapter (store migration 23).
+func TestCellGenerationStoreAdapterCarryBase(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var s cluster.CellGenerationCarryBaseStore = cellGenerationStore{db: st}
+	b := strings.Repeat("b", 32)
+	rec, err := s.ConfirmCellGenerationWithCarryBase(ctx, b, "40", time.Now(), cluster.CellGenerationCarryBase{
+		CellGenerationTokenCopy: cluster.CellGenerationTokenCopy{Cursor: 90, TokenIDs: []string{"tok_2", "tok_1"}}, Cut: "40",
+	})
+	if err != nil || rec.ID != b || rec.RootCut != "40" {
+		t.Fatalf("confirm = %+v, %v", rec, err)
+	}
+	base, ok, err := st.CellGenerationCarryBase(ctx)
+	if err != nil || !ok || base.GenerationID != b || base.Cursor != 90 || base.Cut != "40" || !slices.Equal(base.TokenIDs, []string{"tok_1", "tok_2"}) {
+		t.Fatalf("base = %+v, %v, %v", base, ok, err)
+	}
+}

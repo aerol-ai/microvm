@@ -83,6 +83,11 @@ type apiTokenState struct {
 	// 50,000-token walk sort the list 25 times. Each write drops it, so the
 	// next read sorts once: one sort per write, not per read.
 	sorted atomic.Pointer[sortedTokenIDs]
+	// bytes is the encoded size of every token (apiTokenEncodedSize), kept
+	// as tokens come and go: the leader's reset answer reads it for the
+	// token walk's spread (cellGenerationTokenWalkSpread) without a pass
+	// over the table.
+	bytes int64
 }
 
 // sortedTokenIDs is apiTokenState.sorted: read-only once stored, since
@@ -144,6 +149,7 @@ func (f *placementFSM) applyPutAPITokenLocked(cmd command) (any, error) {
 	rec.Version = f.version
 	s.byID[rec.ID] = &rec
 	s.byName[rec.NameKey()] = rec.ID
+	s.bytes += int64(apiTokenEncodedSize(&rec))
 	s.ring.record(f.version, rec.ID, false, cmd.StampUnixNano)
 	s.last = f.version
 	s.sorted.Store(nil)
@@ -168,6 +174,7 @@ func (f *placementFSM) applyDeleteAPITokenLocked(cmd command) error {
 	if s.byName[rec.NameKey()] == id {
 		delete(s.byName, rec.NameKey())
 	}
+	s.bytes -= int64(apiTokenEncodedSize(rec))
 	s.ring.record(f.version, id, true, cmd.StampUnixNano)
 	s.last = f.version
 	s.sorted.Store(nil)
@@ -268,6 +275,13 @@ func (s *apiTokenState) page(after string, limit int) identity.TokenPage {
 	return out
 }
 
+// encodedBytes is the encoded size of every token, for the spread.
+func (s *apiTokenState) encodedBytes() int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.bytes
+}
+
 // sortedIDsLocked returns every id in order for the current version,
 // sorting only when no read has yet at this version. The caller holds mu
 // (a read lock is enough: two readers that both miss sort the same ids,
@@ -361,6 +375,10 @@ func (s *apiTokenState) restore(records []identity.TokenRecord, version uint64) 
 		rec := r.Clone()
 		s.byID[rec.ID] = &rec
 		s.byName[rec.NameKey()] = rec.ID
+	}
+	s.bytes = 0
+	for _, rec := range s.byID {
+		s.bytes += int64(apiTokenEncodedSize(rec))
 	}
 	s.ring.reset(version)
 	s.last = version
