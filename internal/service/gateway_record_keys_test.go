@@ -525,6 +525,16 @@ func TestGatewayMirrorListRead(t *testing.T) {
 	if r, read := m.isRevoked(id); r || read {
 		t.Fatalf("after a list it could not verify: revoked %v, read %v", r, read)
 	}
+	// #2088 r1 P3-39: good changes, to a node that holds no mark. They say
+	// nothing of the tokens revoked before their From, so they are refused,
+	// and the node still holds no list.
+	unverified := refusedCount("unverified")
+	from, to := gatewaysigner.RevokedMark{Version: 1, Tag: 1}, gatewaysigner.RevokedMark{Version: 2, Tag: 2}
+	feed.set(to, forged, signRevoked(t, ring, changes(from, to), forged))
+	m.refresh()
+	if r, read := m.isRevoked(id); r || read || refusedCount("unverified") != unverified+1 {
+		t.Fatalf("changes with no mark asked: revoked %v, read %v, %d unverified", r, read, refusedCount("unverified")-unverified)
+	}
 	feed.set(gatewaysigner.RevokedMark{Version: 3, Tag: 3}, map[string]int64{}, signRevoked(t, ring, fullAt(3, 3), map[string]int64{}))
 	m.refresh()
 	if r, read := m.isRevoked(id); r || !read {
