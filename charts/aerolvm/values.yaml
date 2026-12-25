@@ -938,7 +938,9 @@ cluster:
       enabled: false
       # What remote gateways dial to reach the link Service, host:port
       # (its load balancer's name). The servers send it in a remote join's
-      # answer. Empty: the gateways' own orchestrator file names it.
+      # answer. Empty: the gateways' own orchestrator file names it. A
+      # gateway sends the host name as SNI, so one TLS passthrough router
+      # can front the link Services of many cells; an IP sends no cell name.
       linkEndpoints: []
       linkService:
         type: LoadBalancer
