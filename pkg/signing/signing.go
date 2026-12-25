@@ -104,6 +104,11 @@ const (
 	// call on one cell (pkg/fleetticket; plans/managed-sandbox-plane.md
 	// Phase 5 item 6).
 	KindFleetTicket = "fleet-ticket"
+	// KindSigningKey is one entry of a split cell's key sets: a public key
+	// the data plane allows to sign sandbox tokens or cloud-identity
+	// tokens, signed by the data ring (pkg/signedkey;
+	// plans/managed-sandbox-plane.md Phase 4b).
+	KindSigningKey = "signing-key"
 )
 
 // Size limits.

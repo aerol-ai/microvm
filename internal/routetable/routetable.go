@@ -521,6 +521,7 @@ var apiRows = map[string]Row{
 	"GET /v1/cluster/internal/drain/{id}":                 peer,
 	"GET /v1/cluster/internal/drained-nodes":              peer,
 	"GET /v1/cluster/internal/enrollment-node/{id}":       peer,
+	"GET /v1/cluster/internal/gateway-keys":               peer,
 	"GET /v1/cluster/internal/node-detail/{id}":           peer,
 	"GET /v1/cluster/internal/node-storage-retirements":   peer,
 	"GET /v1/cluster/internal/placement-by-name/{name}":   peer,
@@ -541,6 +542,7 @@ var apiRows = map[string]Row{
 	"POST /v1/cluster/internal/ca-key":                    peer,
 	"POST /v1/cluster/internal/egress-profiles/read":      peer,
 	"POST /v1/cluster/internal/egress-profiles/write":     peer,
+	"POST /v1/cluster/internal/gateway-keys":              peer, // a gateway only (the handler checks its role)
 	"POST /v1/cluster/internal/identity/read":             peer,
 	"POST /v1/cluster/internal/identity/write":            peer,
 	"POST /v1/cluster/internal/join/write":                peer,

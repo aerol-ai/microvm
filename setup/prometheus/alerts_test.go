@@ -228,6 +228,9 @@ func TestKeyCustodyAlertRules(t *testing.T) {
 		"SandboxdKeyStoreThrottling":     "warning",
 		"SandboxdDataRingRewrapNeeded":   "warning",
 		"SandboxdDataRingCopyRefused":    "critical",
+		"SandboxdGatewaySignerNotReady":  "warning",
+		"SandboxdGatewaySignerReset":     "critical",
+		"SandboxdGatewayKeysRefused":     "critical",
 	}
 	seen := map[string]bool{}
 	for _, g := range rules.Groups {
@@ -374,6 +377,16 @@ func TestRootHelperRefusalAlertFires(t *testing.T) {
 // labels and clears when the key is back; a 30-second revoke never fires.
 func TestKeyRevokedAlertFires(t *testing.T) {
 	promtoolOnSetupAndChart(t, "sandboxd-key-revoked.test.yaml")
+}
+
+// TestGatewaySignerAlertsFire runs promtool's unit tests for the two
+// counter alerts of the gateway signer
+// (testdata/sandboxd-gateway-signer.test.yaml): a node's first reset or
+// refusal fires through the "unless ... offset 15m" branch, a later one
+// through increase(), and a flat counter does not. Same tools rule as
+// TestRootHelperRefusalAlertFires.
+func TestGatewaySignerAlertsFire(t *testing.T) {
+	promtoolOnSetupAndChart(t, "sandboxd-gateway-signer.test.yaml")
 }
 
 // promtoolOnSetupAndChart runs a testdata promtool file written against

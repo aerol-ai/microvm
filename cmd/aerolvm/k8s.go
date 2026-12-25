@@ -99,7 +99,7 @@ const (
 // pod-mode rules (k8s_podmode.go) take the place of the worker namespace's
 // privileged label and the worker egress policy in a pod-mode install.
 var k8sVerifyRules = []string{
-	k8sRuleFound, k8sRuleSigned, k8sRuleNoHostMounts, k8sRuleNoAPI, k8sRuleNoDNSToken, k8sRulePrivileged, k8sRulePrivilegeMode, k8sRuleRuntimes,
+	k8sRuleFound, k8sRuleSigned, k8sRuleNoHostMounts, k8sRuleNoAPI, k8sRuleSignerRights, k8sRuleNoDNSToken, k8sRulePrivileged, k8sRulePrivilegeMode, k8sRuleRuntimes,
 	k8sRuleWorkerNS, k8sRulePodWorkerNS, k8sRuleReleaseNS, k8sRuleEgress, k8sRuleSandboxNS, k8sRulePodRights, k8sRuleSandboxPolicy,
 	k8sRuleGatewayPolicy, k8sRuleCrossGateway, k8sRuleRuntimeClasses, k8sRuleIngress, k8sRuleServerIngress, k8sRuleIMDS, k8sRoutesAccepted,
 	k8sLinksPassthrough, k8sRuleEdgeDNS, k8sRuleEdgeCert, k8sRuleEdgeChain, k8sRuleEdgeChallenge, k8sRuleProbe,
@@ -378,11 +378,13 @@ type k8sContainer struct {
 	SecurityContext *struct {
 		Privileged *bool `json:"privileged"`
 	} `json:"securityContext"`
-	VolumeMounts []struct {
-		Name      string `json:"name"`
-		MountPath string `json:"mountPath"`
-		ReadOnly  bool   `json:"readOnly"`
-	} `json:"volumeMounts"`
+	VolumeMounts []k8sVolumeMount `json:"volumeMounts"`
+}
+
+type k8sVolumeMount struct {
+	Name      string `json:"name"`
+	MountPath string `json:"mountPath"`
+	ReadOnly  bool   `json:"readOnly"`
 }
 
 // k8sSplitCgroupView reports whether volume is the one machine folder a
@@ -638,7 +640,9 @@ func k8sVerify(ctx context.Context, env k8sEnv, o k8sVerifyOptions) []k8sCheck {
 		o.probeRuntimes = pm.runtimes
 	}
 	checks = append(checks, k8sImagesSigned(ctx, env, pods, o.skipSignatures))
-	checks = append(checks, k8sNoHostMounts(pods), k8sNoAPIRights(pods, o.namespace), k8sNoDNSToken(pods))
+	checks = append(checks, k8sNoHostMounts(pods), k8sNoAPIRights(pods, o.namespace))
+	checks = append(checks, k8sSignerRights(ctx, env, pods)...)
+	checks = append(checks, k8sNoDNSToken(pods))
 	checks = append(checks, k8sPrivileged(pods, o.workerNamespace), k8sPrivilegeModes(pods), k8sPoolRuntimes(pods))
 	checks = append(checks, k8sPodSecurity(ctx, env, o, pm)...)
 	if pm == nil {
@@ -859,11 +863,13 @@ func (p k8sPod) k8sAgentSettingRead(name string) (string, bool) {
 // the operator in the release namespace: it is the one part that writes to
 // the Kubernetes API (§7.4, §15.1). A pod-mode worker holds one too: its
 // sandboxd makes the sandbox pods, and k8sPodRights checks that is all its
-// account may do.
+// account may do. So does a remote cell's gateway, in its agent alone: its
+// sandboxd keeps the signing keys in a Secret, and k8sSignerRights checks
+// that is all its account may do.
 func k8sNoAPIRights(pods []k8sPod, releaseNamespace string) k8sCheck {
 	const name = k8sRuleNoAPI
 	var found []string
-	operators, podWorkers := 0, 0
+	operators, podWorkers, signers := 0, 0, 0
 	for _, p := range pods {
 		if p.Metadata.Labels[k8sComponent] == "operator" && p.Metadata.Namespace == releaseNamespace {
 			operators++
@@ -876,15 +882,28 @@ func k8sNoAPIRights(pods []k8sPod, releaseNamespace string) k8sCheck {
 		if a := p.Spec.AutomountServiceAccountToken; a == nil || *a {
 			found = append(found, p.Metadata.Name+": automountServiceAccountToken is not false")
 		}
+		signer := p.signerSecret() != ""
+		held := false
 		for _, v := range p.Spec.Volumes {
 			if v.Projected == nil {
 				continue
 			}
 			for _, s := range v.Projected.Sources {
-				if s.ServiceAccountToken != nil && !k8sJoinIdentityToken(*s.ServiceAccountToken) {
+				if s.ServiceAccountToken == nil || k8sJoinIdentityToken(*s.ServiceAccountToken) {
+					continue
+				}
+				switch {
+				case !signer:
 					found = append(found, fmt.Sprintf("%s: volume %s holds a service account token", p.Metadata.Name, v.Name))
+				case p.mountedOutsideAgent(v.Name):
+					found = append(found, fmt.Sprintf("%s: volume %s puts a service account token outside the agent container", p.Metadata.Name, v.Name))
+				default:
+					held = true
 				}
 			}
+		}
+		if held {
+			signers++
 		}
 	}
 	if len(found) > 0 {
@@ -896,6 +915,9 @@ func k8sNoAPIRights(pods []k8sPod, releaseNamespace string) k8sCheck {
 	}
 	if podWorkers > 0 {
 		by = append(by, fmt.Sprintf("the %d pod-mode worker(s) hold one to make sandbox pods (see the pod-mode rights check)", podWorkers))
+	}
+	if signers > 0 {
+		by = append(by, fmt.Sprintf("the %d remote-cell gateway(s) hold one in agent, for their signing Secret (see the signing Secret check)", signers))
 	}
 	return k8sCheck{Name: name, Result: k8sPass, Detail: strings.Join(by, "; ")}
 }

@@ -270,6 +270,10 @@ type Agent struct {
 	// the peer's certificate (ServerClientForPeer): for the calls only a
 	// server may answer, never one a member merely claims in gossip.
 	serverClients peerClientCache
+	// gatewayClients are peerClients that require the ingress role in the
+	// peer's certificate (IngressClientForPeer): the calls only a remote
+	// cell's gateways answer (gateway_calls.go).
+	gatewayClients peerClientCache
 	// dataPlane binds a dial to a worker or a gateway to that role in the
 	// peer's certificate (peer_dial.go); nil without role pins.
 	dataPlane *dataPlanePeers
@@ -555,6 +559,7 @@ func (a *Agent) invalidatePeerClient(nodeID string) {
 	}
 	a.peerClients.invalidate(nodeID)
 	a.serverClients.invalidate(nodeID)
+	a.gatewayClients.invalidate(nodeID)
 	a.dataPlane.invalidate(nodeID)
 	a.mtlsProxies.invalidate(nodeID)
 }

@@ -928,6 +928,8 @@ Useful gauges, all per node:
 | `aerolvm_key_current`, `aerolvm_key_decryptable` | The key store's current and still-decryptable versions or labels |
 | `aerolvm_server_key_ring{key=id,key2=state}`, `aerolvm_server_key_rows{key=id}` | Server-key rotation: the ring this node holds, and how many sealed values each key opens; -1 for every old key until a reseal pass under the current ring finishes |
 | `aerolvm_key_store_calls_total{key=backend,key2=op,key3=class}` | Key-store calls by outcome |
+| `aerolvm_gateway_signer{key=phase}` | A remote cell's signer gateway: 1 for its signing phase, 0 for the others; not set on any other node |
+| `aerolvm_gateway_signer_resets_total{key=reset}`, `aerolvm_gateway_keys_refused_total{key=reason}` | A signer Secret found `wiped` or `rolled-back`; signed key entries a gateway or worker refused (`unverified`, `conflict`) |
 
 ### Server key in plaintext
 
@@ -1088,6 +1090,54 @@ A cluster restored without its status (Velero's default) rebuilds
 namespace or the worker namespace. If none of them is the cluster's, the
 `DataRing` condition stays False (`RingUnknown`) until you name the ring
 with the `aerolvm.io/accept-data-ring` annotation the condition gives.
+
+### Gateway signer not ready
+
+`SandboxdGatewaySignerNotReady`: in a remote cell, the gateways sign
+sandbox tokens with keys they keep in one Kubernetes Secret,
+`<cluster name>-gateway-signer`. Only the gateways' service account may
+read or change it. This gateway has not signed for 10 minutes. Workers ask
+another gateway, and tokens made before keep working. If every gateway
+shows this, no new sandbox token can be made in the cell.
+
+The gateway's `/health` shows why in `gateway_signer`:
+
+| Phase | Meaning | What to do |
+|---|---|---|
+| `starting` | No pass has finished yet | Wait a minute |
+| `no-secret` | The Secret is gone | Run `helm upgrade`: the chart makes it again, empty, and the gateways write new keys (see Gateway signer reset) |
+| `denied` | The gateway's service account may not read or change it | Check the chart's Role and RoleBinding for the gateway signer |
+| `unreachable` | The Kubernetes API did not answer | Check the API server from the gateway's node |
+| `unreadable` | The Secret holds keys this gateway cannot open: sealed with a data ring key it does not hold, written by a newer sandboxd, or damaged | Put the gateways back on the data ring and sandboxd version the Secret was written with, or put back the Secret from a backup |
+| `waiting-for-cell` | The Secret is empty and the cell has not said which keys it published | Bring back the link to the orchestrator; the gateways then write keys above the cell's |
+
+A gateway keeps signing for 2 minutes after its last good read, so a short
+API outage stops nothing. After a longer one it signs again at its first
+good read. A gateway that never read the Secret never signs.
+
+### Gateway signer reset
+
+`SandboxdGatewaySignerReset`: a gateway found the signer Secret empty
+(`wiped`) or holding older keys than the cell published (`rolled-back`). It
+wrote new keys above the published ones, so every sandbox token signed
+before stops working, and clients must ask for new ones. Only the gateways
+write that Secret, so find who changed it: the API server's audit log
+names the user. A backup put back on purpose is the common cause; anything
+else is a security incident.
+
+### Gateway keys refused
+
+`SandboxdGatewayKeysRefused`: a gateway or worker refused signed key
+entries. `unverified` means the data ring did not sign an entry, so it
+did not come from the gateways: nothing else holds the ring's signing key.
+`conflict` means two keys claim one key id. The node keeps the keys it
+verified and checks no token with a refused key, so tokens keep working.
+
+1. Rule out a ring rotation step done out of order: a key promoted on a
+   gateway before every node staged it. Finish the rotation; the alert
+   stops when every node holds the key.
+2. Otherwise treat it as a security incident: someone added a key to the
+   cell's copy of the entries. Tell Aerol support at once.
 
 ### Rotate the key-store key
 

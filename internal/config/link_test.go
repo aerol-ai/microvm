@@ -231,6 +231,24 @@ func TestValidateLinkConfig(t *testing.T) {
 		{name: "no sandbox routes on a single node",
 			cfg:     Config{NodeRole: NodeRoleServer, ClusterNoSandboxRoutes: true},
 			wantErr: "only the server role"},
+		// Phase 4b: only a remote cell's gateway keeps the signing state.
+		{name: "signer Secret on a remote gateway",
+			cfg: Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorRemote: true, ClusterOrchestratorFile: good, ClusterLinkEntryListenAddr: DefaultLinkEntryListenAddr, ClusterGatewaySignerSecret: "cell-1-gateway-signer"}},
+		{name: "signer Secret on a remote worker",
+			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleWorker, ClusterOrchestratorRemote: true, ClusterLinkEntryListenAddr: DefaultLinkEntryListenAddr, ClusterGatewaySignerSecret: "cell-1-gateway-signer"},
+			wantErr: "is for a remote cell's gateway"},
+		{name: "signer Secret on a remote gateway that also runs sandboxes",
+			cfg:     Config{EnableCluster: true, NodeRole: "ingress,worker", ClusterOrchestratorRemote: true, ClusterOrchestratorFile: good, ClusterLinkEntryListenAddr: DefaultLinkEntryListenAddr, ClusterGatewaySignerSecret: "cell-1-gateway-signer"},
+			wantErr: "is for a remote cell's gateway"},
+		{name: "signer Secret on a flat cluster's gateway",
+			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterGatewaySignerSecret: "cell-1-gateway-signer"},
+			wantErr: "is for a remote cell's gateway"},
+		{name: "signer Secret on an orchestrator node",
+			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleServer, ClusterLinkListenAddr: "0.0.0.0:7443", ClusterNoSandboxRoutes: true, ClusterGatewaySignerSecret: "cell-1-gateway-signer"},
+			wantErr: "is for a remote cell's gateway"},
+		{name: "signer Secret that is no Secret name",
+			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorRemote: true, ClusterOrchestratorFile: good, ClusterLinkEntryListenAddr: DefaultLinkEntryListenAddr, ClusterGatewaySignerSecret: "Cell_1/signer"},
+			wantErr: "must be a Kubernetes Secret name"},
 		{name: "remote gateway with a missing file",
 			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorRemote: true, ClusterOrchestratorFile: filepath.Join(t.TempDir(), "nope.json"), ClusterLinkEntryListenAddr: DefaultLinkEntryListenAddr},
 			wantErr: "no such file"},
@@ -290,6 +308,26 @@ func TestParseOrchestratorFile(t *testing.T) {
 	}
 	if got := (Config{ClusterLinkEntryListenAddr: "bad"}).LinkEntryPort(); got != "" {
 		t.Fatalf("port of a bad address = %q", got)
+	}
+}
+
+// The signer Secret's name: Load reads it, and only a Kubernetes object
+// name passes.
+func TestGatewaySignerSecretName(t *testing.T) {
+	t.Setenv("SB_ENTERPRISE_MODE", "false")
+	t.Setenv("SB_PAT_TOKEN", "pat-token")
+	t.Setenv("SB_CLUSTER_GATEWAY_SIGNER_SECRET", " cell-1-gateway-signer ")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "is for a remote cell's gateway") {
+		t.Fatalf("on a single node = %v", err)
+	}
+	for name, ok := range map[string]bool{
+		"cell-1-gateway-signer": true, "a": true, "a.b-c.d0": true, strings.Repeat("a", 253): true,
+		"": false, strings.Repeat("a", 254): false, "Cell": false, "a_b": false, "a/b": false,
+		"-a": false, "a-": false, "a..b": false, ".a": false, "a.": false, "a.-b": false,
+	} {
+		if got := isDNSSubdomain(name); got != ok {
+			t.Errorf("isDNSSubdomain(%q) = %v, want %v", name, got, ok)
+		}
 	}
 }
 

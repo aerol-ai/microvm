@@ -1402,6 +1402,40 @@ it: `kubectl get pods -A -o wide | grep <address without the port>`.
 `GET /health` on it shows `"key_custody": "revoked"`. Then follow the
 runbook above.
 
+## SandboxdGatewaySignerNotReady
+
+**What it means.** A remote cell's gateway has not signed sandbox tokens
+for 10 minutes: it cannot read or write the `<cluster name>-gateway-signer`
+Secret, or the cell has not said which keys it published. This alert is
+the same rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps
+that name and its runbook:
+[Gateway signer not ready](secrets-and-audit.md#gateway-signer-not-ready).
+
+**Check.** Read `gateway_signer` in the gateway's `/health`, then
+`kubectl auth can-i get secret/<cluster name>-gateway-signer` as the
+gateway signer's service account.
+
+## SandboxdGatewaySignerReset
+
+**What it means.** A gateway found the signer Secret wiped or older than
+the keys the cell published, and wrote new keys; tokens signed before stop
+working. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Gateway signer reset](secrets-and-audit.md#gateway-signer-reset).
+
+**Check.** Read the API server's audit log for writes to the Secret by
+anyone but the gateway signer's service account.
+
+## SandboxdGatewayKeysRefused
+
+**What it means.** A gateway or worker refused signed key entries the data
+ring did not sign, or two keys under one key id. This alert is the same
+rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name
+and its runbook: [Gateway keys refused](secrets-and-audit.md#gateway-keys-refused).
+
+**Check.** Read the node's ring with `sandboxd key status` and compare it
+with the gateways'.
+
 ## SandboxdClusterBrakeHeld
 
 **What it means.** The leader is holding the failover of nodes it may not
