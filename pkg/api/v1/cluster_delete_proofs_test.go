@@ -53,6 +53,14 @@ func TestClusterInternalDeleteProofs(t *testing.T) {
 	if rr := call(h, "", "w-1"); rr.Code != http.StatusOK || stub.limit != cluster.MaxDestroyedConfirmRows || stub.after != (cluster.DestroyedRow{}) {
 		t.Fatalf("no query: %d, limit %d after %+v", rr.Code, stub.limit, stub.after)
 	}
+	// However the caller names another node, the answer is for its own
+	// mTLS identity: a node never reads another node's records.
+	for _, q := range []string{"?node=w-other", "?node_id=w-other", "?nodeID=w-other", "?peer=w-other", "?node_id=w-other&node=w-other"} {
+		stub.node = ""
+		if rr := call(h, q, "w-1"); rr.Code != http.StatusOK || stub.node != "w-1" {
+			t.Fatalf("%s from w-1: status %d, the server was asked for %q", q, rr.Code, stub.node)
+		}
+	}
 
 	for _, tc := range []struct {
 		name  string
