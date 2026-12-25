@@ -467,8 +467,13 @@ var apiRows = map[string]Row{
 	"POST /v1/identity/keys/rotate":   admin,
 
 	// Fleet admin: reads.
-	"GET /v1/cluster/brake":                         call,
-	"GET /v1/cluster/unplaced":                      call,
+	"GET /v1/cluster/brake":    call,
+	"GET /v1/cluster/unplaced": call,
+	// The admin's keep and delete after a restore: the customer's people
+	// only, never a fleet ticket (a delete destroys a tenant's sandbox).
+	// One call decides many rows, each its own write.
+	"POST /v1/cluster/unplaced/keep":                steps(admin),
+	"POST /v1/cluster/unplaced/delete":              steps(admin),
 	"GET /v1/cluster/create-control":                call,
 	"GET /v1/cluster/edge-state":                    ticketRead(fleetticket.ActionEdgeState), // the fleet manager reads it to point an Aerol name at the edge
 	"GET /v1/cluster/leader":                        call,
@@ -606,6 +611,12 @@ var apiRows = map[string]Row{
 	"POST /v1/cluster/internal/upgrade-prepare": command("upgrade prepare: the leader asks this node to fetch the new version; checked by signed checksums only with PR #1934"),
 	"GET /v1/cluster/internal/upgrade-prepare":  command("upgrade prepare: the leader reads this node's prepare state"),
 	"GET /v1/cluster/internal/audit-export":     command("export status: how far this node's audit export has got, counts only"),
+	// The customer admin's keep or delete of a copy this node holds after
+	// a restore. The node acts only on its own open hold of that copy
+	// under the cell's id, and deletes only a copy a strict read of the
+	// cell does not place here; it logs every call. A cell could delete a
+	// held copy it claims is not placed: the power move release has.
+	"POST /v1/cluster/nodes/{id}/restore-holds": command("after a restore: the admin's keep or delete of a copy this node holds (aerolvm unplaced keep|delete); the node checks its own hold and the cell first, and logs every call"),
 
 	// Node-to-node and node-to-cell calls. Servers answer most; on a
 	// remote-mode node the cell never needs them.

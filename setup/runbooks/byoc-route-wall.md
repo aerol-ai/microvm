@@ -5,9 +5,10 @@ runs outside your network, and it must never reach sandbox data. Two rules
 keep it out:
 
 - **The wall.** A gateway or worker serves an orchestrator node only a short
-  allow-list of commands: rollout steps, upgrade prepare, evacuate moves and
-  audit-export status. Every other route answers `421` to it, whatever token
-  the call carries. The node tells an orchestrator node by the role in the
+  allow-list of commands: rollout steps, upgrade prepare, evacuate moves,
+  audit-export status, and your admin's keep or delete of a sandbox the
+  node holds after a restore (`aerolvm unplaced keep|delete`). Every other
+  route answers `421` to it, whatever token the call carries. The node tells an orchestrator node by the role in the
   certificate it presented, never by a token or a header. The one route
   table is `internal/routetable/routetable.go`.
 - **Own workers only.** A gateway or worker sends a user's call, a create or
@@ -17,6 +18,16 @@ keep it out:
   tool on the same host.
 
 Every refusal is counted. With remote mode off none of these counters moves.
+
+What the commands let the cell do to your sandboxes, at most: stop or
+release one for a move (evacuate), and, after a restore, delete a copy
+your node holds that the cell says is not placed there. The node acts on a
+keep or delete only for its own open hold of that copy under the cell's
+current id, reads the cell again before a delete, and writes its own log
+line for every such call, refused ones too: `cluster: restore hold action
+asked by the cell`, with the call id, the cell id, the sandbox, its copy,
+the outcome and the admin the cell names. That line is your record of what
+the cell asked, apart from the cell's action log.
 
 ## Orchestrator call refused (`SandboxdOrchestratorCallRefused`)
 

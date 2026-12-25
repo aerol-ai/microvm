@@ -379,6 +379,10 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	// cell's frozen rows (cluster_unplaced.go, plans/cell-generation-id.md
 	// 11.4). A read of the cell's state, so a worker sends it to a server.
 	mux.Handle("GET "+PathPrefix+"/cluster/unplaced", op(h.viaServers(nil, http.HandlerFunc(h.clusterUnplaced))))
+	// The admin's keep and delete of those rows (11.5): the leader acts,
+	// so a worker sends the call to a server, and a server to the leader.
+	mux.Handle("POST "+PathPrefix+"/cluster/unplaced/keep", op(h.viaServers(nil, http.HandlerFunc(h.clusterUnplacedKeep))))
+	mux.Handle("POST "+PathPrefix+"/cluster/unplaced/delete", op(h.viaServers(nil, http.HandlerFunc(h.clusterUnplacedDelete))))
 	// The create control (cluster_create_control.go): the pause of every
 	// new create and the cut-off grant. A change needs a named person.
 	mux.Handle("GET "+PathPrefix+"/cluster/create-control", op(http.HandlerFunc(h.clusterCreateControl)))
@@ -453,6 +457,7 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	mux.Handle("POST "+upgradewire.ClusterUpgradeSigningEndOldTokensPath, op(http.HandlerFunc(h.clusterServerSigning)))
 	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}"+cluster.NodeUpgradeStepSuffix, internalOp(http.HandlerFunc(h.clusterNodeUpgradeStep)))
 	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}"+cluster.MoveSuffix, internalOp(http.HandlerFunc(h.clusterNodeMove)))
+	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}"+cluster.RestoreHoldActionSuffix, internalOp(http.HandlerFunc(h.clusterNodeRestoreHolds)))
 	mux.Handle("GET "+cluster.PublicInternalMovePath+"{id}/bundle", internalOp(http.HandlerFunc(h.clusterInternalMoveBundle)))
 	mux.Handle("GET "+PathPrefix+"/cluster/nodes/{id}"+cluster.NodeUpgradeStepSuffix, internalOp(http.HandlerFunc(h.clusterNodeUpgradeStatus)))
 	mux.Handle("GET "+cluster.PublicInternalUpgradeFencePath, internalOp(http.HandlerFunc(h.clusterInternalUpgradeFence)))
