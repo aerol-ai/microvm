@@ -26,10 +26,10 @@ const (
 	// opReassign of a frozen row, and whose opOrphanOwner keeps a frozen
 	// recreate-policy row, when the command carries CheckRestoredFrozen.
 	// The leader sets that field only once every Raft server runs it, so
-	// every server and every replay applies the entry the same way. A
-	// placeholder: the next free version after the cut-off register's 45
-	// (#2131), set when this lands.
-	restoredFrozenFSMOpsVersion = 46
+	// every server and every replay applies the entry the same way. The
+	// next free version after the action log's origin, 46 (#2171); another
+	// PR that takes 47 first moves this to the next free one.
+	restoredFrozenFSMOpsVersion = 47
 
 	restoredFrozenFeature = "the restored-row freeze"
 )

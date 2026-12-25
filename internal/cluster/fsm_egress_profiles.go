@@ -31,7 +31,7 @@ const (
 // it once per release that adds such a feature, and give the feature its
 // own constant naming the version that introduced it.
 const (
-	fsmOpsVersion              = 46
+	fsmOpsVersion              = 47
 	egressProfileFSMOpsVersion = 1 // opPutEgressProfile, opDeleteEgressProfile
 	// auditCallerFSMOpsVersion: audit records carry a hash-covered caller
 	// field (AuditCallerWritesAllowed).
@@ -126,7 +126,9 @@ const (
 // opConfirmRestoredPlacements (restoreHoldFSMOpsVersion in
 // restore_holds.go); 45 is the cut-off register op, opRegisterCutoff,
 // and its stored outcomes (cutoffRegisterFSMOpsVersion in
-// fsm_cutoff_register.go); 46 is the restored-row freeze, the
+// fsm_cutoff_register.go); 46 is the action log's origin, the call kept
+// in a rollout record (actionLogOriginFSMOpsVersion in
+// rollout_action_log.go); 47 is the restored-row freeze, the
 // CheckRestoredFrozen check on opReassign and opOrphanOwner, no new op
 // (restoredFrozenFSMOpsVersion in restored_frozen.go; a placeholder that
 // moves to the next free version when it merges).

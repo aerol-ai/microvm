@@ -1571,7 +1571,7 @@ cell brake" decision.
 *Implementation note (PR C2).*
 
 - The predicate is `restoredFrozen` in `restored_frozen.go`. The Apply
-  check is the command field `CheckRestoredFrozen`, behind gate 46 (a
+  check is the command field `CheckRestoredFrozen`, behind gate 47 (a
   placeholder set at the PR's merge turn; no new op). The leader sets it
   in `stampProposal`, on its own proposals and forwarded ones, so a
   worker's proposal is covered too. The leader decides the field alone:
