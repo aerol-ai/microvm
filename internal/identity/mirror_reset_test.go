@@ -1,0 +1,421 @@
+package identity
+
+import (
+	"context"
+	"errors"
+	"expvar"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/aerol-ai/microvm/pkg/controlplane"
+)
+
+// memCarry is the node's database half of the carry (store migration 23):
+// one base, the carried set, and the bound.
+type memCarry struct {
+	mu         sync.Mutex
+	base       *CarryBase
+	carried    []string
+	released   [][]string
+	max        int
+	baseErr    error
+	commitErr  error
+	readErr    error
+	releaseErr error
+	commits    int
+	// onBase runs before each base read: a pause point in the walk's
+	// landing.
+	onBase func()
+}
+
+func (c *memCarry) CarryBase(context.Context) (CarryBase, bool, error) {
+	if c.onBase != nil {
+		c.onBase()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.baseErr != nil {
+		return CarryBase{}, false, c.baseErr
+	}
+	if c.base == nil {
+		return CarryBase{}, false, nil
+	}
+	return *c.base, true, nil
+}
+
+func (c *memCarry) CommitCarry(_ context.Context, gen string, ids []string) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.commitErr != nil {
+		return 0, c.commitErr
+	}
+	c.commits++
+	skipped := 0
+	for _, id := range ids {
+		if slices.Contains(c.carried, id) {
+			continue
+		}
+		if c.max > 0 && len(c.carried) >= c.max {
+			skipped++
+			continue
+		}
+		c.carried = append(c.carried, id)
+	}
+	slices.Sort(c.carried)
+	if c.base != nil && c.base.GenerationID == gen {
+		c.base = nil
+	}
+	return skipped, nil
+}
+
+func (c *memCarry) Carried(context.Context) ([]string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.readErr != nil {
+		return nil, c.readErr
+	}
+	return slices.Clone(c.carried), nil
+}
+
+func (c *memCarry) ReleaseCarry(_ context.Context, ids []string, all bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.releaseErr != nil {
+		return c.releaseErr
+	}
+	c.released = append(c.released, ids)
+	if all {
+		c.carried = nil
+		return nil
+	}
+	c.carried = slices.DeleteFunc(c.carried, func(id string) bool { return slices.Contains(ids, id) })
+	return nil
+}
+
+// confirmBase plays the cluster's confirm of a reset: it stores the
+// mirror's copy as the base, with the carry cut, as
+// ConfirmCellGenerationWithCarryBase does (keeping an older base's copy).
+func (c *memCarry) confirmBase(t *testing.T, m *TokenMirror, gen, cut string) {
+	t.Helper()
+	cursor, ids, ok := m.CellGenerationCopy()
+	if !ok {
+		t.Fatal("the mirror holds no copy to store")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.base != nil {
+		c.base.GenerationID, c.base.Cut = gen, cut
+		return
+	}
+	c.base = &CarryBase{GenerationID: gen, Cursor: cursor, Cut: cut, TokenIDs: ids}
+}
+
+// TestCarriedTokens (plans/cell-generation-id.md, section 2.4, P2-1): a
+// token in the new list, absent from the old copy, with Version at or
+// below both H and the cut, was revoked after the backup.
+func TestCarriedTokens(t *testing.T) {
+	rows := map[string]TokenRecord{
+		"tok_kept":   {ID: "tok_kept", Version: 10},   // in the old copy
+		"tok_revoke": {ID: "tok_revoke", Version: 30}, // gone from the copy at H: revoked after the cut
+		"tok_new":    {ID: "tok_new", Version: 60},    // made in the new history (above the cut)
+		"tok_late":   {ID: "tok_late", Version: 95},   // above H too
+		"tok_b":      {ID: "tok_b", Version: 50},      // at the cut: carried
+	}
+	got := CarriedTokens(rows, []string{"tok_kept", "tok_gone"}, 90, 50)
+	if !slices.Equal(got, []string{"tok_b", "tok_revoke"}) {
+		t.Fatalf("carried %v", got)
+	}
+	// H below the cut bounds it: the copy cannot say what came after H.
+	if got := CarriedTokens(rows, nil, 20, 50); !slices.Equal(got, []string{"tok_kept"}) {
+		t.Fatalf("H below the cut: %v", got)
+	}
+	if got := CarriedTokens(nil, []string{"x"}, 90, 50); len(got) != 0 {
+		t.Fatalf("no rows: %v", got)
+	}
+}
+
+// restoreHarness: a cell whose history A ran to index 5, with a backup at
+// index 3; tok_rev was made at 3 and revoked at 5, after the backup. The
+// restored history B holds the backup and makes tok_new at 4.
+type restoreHarness struct {
+	a, b                      *fakeFeed
+	t1, t2, rev, after, fresh TokenRecord
+}
+
+func newRestoreHarness(t *testing.T) *restoreHarness {
+	h := &restoreHarness{a: newFakeFeed(), b: newFakeFeed()}
+	_, t1 := mint(t, "one", "payments", controlplane.RoleRunner)
+	_, t2 := mint(t, "two", "payments", controlplane.RoleRunner)
+	_, rev := mint(t, "rev", "payments", controlplane.RoleRunner)
+	_, after := mint(t, "after", "payments", controlplane.RoleRunner)
+	_, fresh := mint(t, "fresh", "payments", controlplane.RoleRunner)
+	h.t1, h.t2, h.rev = h.a.put(t1), h.a.put(t2), h.a.put(rev) // 1, 2, 3: the backup
+	h.after = h.a.put(after)                                   // 4
+	h.a.del(rev.ID)                                            // 5: revoked after the backup
+	h.b.put(t1)
+	h.b.put(t2)
+	h.b.put(rev)
+	h.fresh = h.b.put(fresh) // 4 in the new history
+	return h
+}
+
+// TestTokenMirrorResetCarriesRevokedTokens (section 2.4): after a reset
+// the copy is not fresh until the walk lands; the walk takes the restored
+// list but keeps refusing the token revoked after the backup, and takes a
+// token made in the new history; the carry is in the store and the base
+// gone; the resetting gauge goes 1 then 0; a restarted mirror still
+// refuses the carried token.
+func TestTokenMirrorResetCarriesRevokedTokens(t *testing.T) {
+	h := newRestoreHarness(t)
+	carry := &memCarry{}
+	var gauge []bool
+	m := NewTokenMirror(h.a, MirrorConfig{Now: func() time.Time { return testNow }, Carry: carry,
+		OnResetting: func(on bool) { gauge = append(gauge, on) }})
+	mustSync(t, m)
+	if found, fresh := lookupState(m, h.rev.ID); found || !fresh {
+		t.Fatalf("before the restore: revoked token found %v fresh %v", found, fresh)
+	}
+
+	carry.confirmBase(t, m, "gen-b", "3")
+	m.feed = h.b
+	m.ResetForCellGeneration(time.Minute)
+	if found, fresh := lookupState(m, h.t1.ID); !found || fresh {
+		t.Fatalf("during the reset: found %v fresh %v, want the old copy not fresh", found, fresh)
+	}
+	if !m.Resetting() || m.Cursor() != 0 {
+		t.Fatalf("resetting %v, cursor %d", m.Resetting(), m.Cursor())
+	}
+	if cursor, _, ok := m.CellGenerationCopy(); !ok || cursor != 5 {
+		t.Fatalf("the copy for a second reset: cursor %d, %v", cursor, ok)
+	}
+	mustSync(t, m)
+	for _, tc := range []struct {
+		name  string
+		id    string
+		found bool
+	}{
+		{"kept", h.t1.ID, true},
+		{"revoked after the backup", h.rev.ID, false},
+		{"made in the new history", h.fresh.ID, true},
+		{"made after the backup, gone with it", h.after.ID, false},
+	} {
+		if found, fresh := lookupState(m, tc.id); found != tc.found || !fresh {
+			t.Errorf("%s: found %v fresh %v, want found %v", tc.name, found, fresh, tc.found)
+		}
+	}
+	if m.Resetting() || !slices.Equal(gauge, []bool{true, false}) || m.CarriedLen() != 1 {
+		t.Fatalf("resetting %v, gauge %v, carried %d", m.Resetting(), gauge, m.CarriedLen())
+	}
+	if carry.base != nil || !slices.Equal(carry.carried, []string{h.rev.ID}) {
+		t.Fatalf("store: base %+v, carried %v", carry.base, carry.carried)
+	}
+
+	// A restart: the carry loads before the first sync.
+	m2 := NewTokenMirror(h.b, MirrorConfig{Now: func() time.Time { return testNow }, Carry: carry})
+	if err := m2.loadCarry(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	mustSync(t, m2)
+	if found, fresh := lookupState(m2, h.rev.ID); found || !fresh {
+		t.Fatalf("after a restart: carried token found %v", found)
+	}
+
+	// The admin revokes it again: it leaves the list, and the next walk
+	// drops it from the carry, where the list refuses it anyway.
+	h.b.del(h.rev.ID)
+	m.needResync.Store(true)
+	mustSync(t, m)
+	if m.CarriedLen() != 0 || len(carry.carried) != 0 {
+		t.Fatalf("a re-revoked token stayed carried: %d, store %v", m.CarriedLen(), carry.carried)
+	}
+}
+
+// TestTokenMirrorResetEdges: a reset during a walk drops the walk; a
+// mirror that never held a copy walks at once and stores no base; an
+// unknown cut carries nothing and is counted; a full carry is counted; the
+// walk's wait is the reset's window once, then the resnapshot spread.
+func TestTokenMirrorResetEdges(t *testing.T) {
+	t.Run("a reset during the walk drops it", func(t *testing.T) {
+		h := newRestoreHarness(t)
+		m, _ := newTestMirror(h.a)
+		mustSync(t, m)
+		h.b.pageLimit = 1
+		h.b.beforePage = func(n int) {
+			if n == 1 {
+				m.ResetForCellGeneration(time.Second)
+			}
+		}
+		m.feed = h.b
+		m.ResetForCellGeneration(time.Second)
+		if err := m.Sync(t.Context()); !errors.Is(err, errResetDuringWalk) {
+			t.Fatalf("walk under a reset = %v", err)
+		}
+		if found, fresh := lookupState(m, h.fresh.ID); found || fresh {
+			t.Fatal("the dropped walk landed")
+		}
+		h.b.beforePage = nil
+		mustSync(t, m)
+		if found, fresh := lookupState(m, h.fresh.ID); !found || !fresh {
+			t.Fatal("the next walk did not land")
+		}
+	})
+
+	t.Run("no copy: walk at once, no base", func(t *testing.T) {
+		m, _ := newTestMirror(newFakeFeed())
+		if _, _, ok := m.CellGenerationCopy(); ok {
+			t.Fatal("a mirror that never synced has a copy")
+		}
+		m.ResetForCellGeneration(time.Minute)
+		if d := m.walkDelay(); d != 0 {
+			t.Fatalf("a new pod waits %v", d)
+		}
+	})
+
+	t.Run("the window, once", func(t *testing.T) {
+		h := newRestoreHarness(t)
+		m := NewTokenMirror(h.a, MirrorConfig{Now: func() time.Time { return testNow }, Rand: func() float64 { return 0.5 }})
+		mustSync(t, m)
+		m.ResetForCellGeneration(10 * time.Second)
+		if d := m.walkDelay(); d != 5*time.Second {
+			t.Fatalf("first wait %v, want half the window", d)
+		}
+		if d := m.walkDelay(); d != DefaultResnapshotSpread/2 {
+			t.Fatalf("second wait %v, want the resnapshot spread", d)
+		}
+	})
+
+	t.Run("unknown cut carries nothing", func(t *testing.T) {
+		h := newRestoreHarness(t)
+		carry := &memCarry{}
+		m := NewTokenMirror(h.a, MirrorConfig{Now: func() time.Time { return testNow }, Carry: carry})
+		mustSync(t, m)
+		carry.confirmBase(t, m, "gen-b", "unknown")
+		skipped := carryoverSkipped.Value()
+		m.feed = h.b
+		m.ResetForCellGeneration(0)
+		mustSync(t, m)
+		if carryoverSkipped.Value()-skipped != 1 || carry.base != nil || len(carry.carried) != 0 {
+			t.Fatalf("skipped +%d, base %+v, carried %v", carryoverSkipped.Value()-skipped, carry.base, carry.carried)
+		}
+		if found, _ := lookupState(m, h.rev.ID); !found {
+			t.Fatal("an unknown cut refused a token")
+		}
+	})
+
+	t.Run("a reset at the landing drops the walk, and keeps the carry", func(t *testing.T) {
+		h := newRestoreHarness(t)
+		carry := &memCarry{}
+		m := NewTokenMirror(h.a, MirrorConfig{Now: func() time.Time { return testNow }, Carry: carry})
+		mustSync(t, m)
+		carry.confirmBase(t, m, "gen-b", "3")
+		m.feed = h.b
+		m.ResetForCellGeneration(0)
+		carry.onBase = func() { m.ResetForCellGeneration(0) }
+		if err := m.Sync(t.Context()); !errors.Is(err, errResetDuringWalk) {
+			t.Fatalf("walk reset at its landing = %v", err)
+		}
+		if _, fresh := lookupState(m, h.t1.ID); fresh || m.CarriedLen() != 1 {
+			t.Fatalf("the walk landed (fresh %v) or the committed carry was not held (%d)", fresh, m.CarriedLen())
+		}
+	})
+
+	t.Run("a failed prune keeps the id refused", func(t *testing.T) {
+		h := newRestoreHarness(t)
+		carry := &memCarry{carried: []string{"tok_gone"}, releaseErr: errors.New("disk")}
+		m := NewTokenMirror(h.b, MirrorConfig{Now: func() time.Time { return testNow }, Carry: carry})
+		if err := m.loadCarry(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		mustSync(t, m)
+		if m.CarriedLen() != 0 || !slices.Equal(carry.carried, []string{"tok_gone"}) {
+			t.Fatalf("memory %d, store %v", m.CarriedLen(), carry.carried)
+		}
+	})
+
+	t.Run("the carried gauge", func(t *testing.T) {
+		gauge := expvar.Get("aerolvm_cluster_generation_carried_tokens").(expvar.Func)
+		prev := activeMirror.Swap(nil)
+		t.Cleanup(func() { activeMirror.Store(prev) })
+		if v := gauge(); v != 0 {
+			t.Fatalf("no mirror: %v", v)
+		}
+		m, _ := newTestMirror(newFakeFeed())
+		m.carried["tok_a"] = struct{}{}
+		activeMirror.Store(m)
+		if v := gauge(); v != 1 {
+			t.Fatalf("one carried: %v", v)
+		}
+	})
+
+	t.Run("a full carry is counted", func(t *testing.T) {
+		h := newRestoreHarness(t)
+		carry := &memCarry{max: 1, carried: []string{"tok_old"}}
+		m := NewTokenMirror(h.a, MirrorConfig{Now: func() time.Time { return testNow }, Carry: carry})
+		mustSync(t, m)
+		carry.confirmBase(t, m, "gen-b", "3")
+		over := carryOverflow.Value()
+		m.feed = h.b
+		m.ResetForCellGeneration(0)
+		mustSync(t, m)
+		if carryOverflow.Value()-over != 1 {
+			t.Fatalf("overflow +%d", carryOverflow.Value()-over)
+		}
+	})
+}
+
+// TestTokenMirrorCarryStoreErrors: a store that cannot read or commit the
+// carry fails the walk, and the copy stays not fresh: nothing is taken
+// because the carry could not be checked. A restart with a base pending
+// shows the reset, and Run waits for the carry to load.
+func TestTokenMirrorCarryStoreErrors(t *testing.T) {
+	h := newRestoreHarness(t)
+	carry := &memCarry{}
+	m := NewTokenMirror(h.a, MirrorConfig{Now: func() time.Time { return testNow }, Carry: carry})
+	mustSync(t, m)
+	carry.confirmBase(t, m, "gen-b", "3")
+	m.feed = h.b
+	m.ResetForCellGeneration(0)
+	carry.baseErr = errors.New("disk")
+	if err := m.Sync(t.Context()); err == nil {
+		t.Fatal("a base read failure landed the walk")
+	}
+	carry.baseErr, carry.commitErr = nil, errors.New("disk")
+	if err := m.Sync(t.Context()); err == nil {
+		t.Fatal("a commit failure landed the walk")
+	}
+	carry.commitErr, carry.readErr = nil, errors.New("disk")
+	if err := m.Sync(t.Context()); err == nil {
+		t.Fatal("a carry read failure landed the walk")
+	}
+	if _, fresh := lookupState(m, h.t1.ID); fresh {
+		t.Fatal("the copy is fresh after failed walks")
+	}
+
+	// A restart with the base pending: resetting until the walk lands.
+	carry.readErr = nil
+	carry.base = &CarryBase{GenerationID: "gen-c", Cursor: 5, Cut: "3"}
+	var gauge []bool
+	m2 := NewTokenMirror(h.b, MirrorConfig{Now: func() time.Time { return testNow }, Carry: carry, OnResetting: func(on bool) { gauge = append(gauge, on) }})
+	if err := m2.loadCarry(t.Context()); err != nil || !m2.Resetting() || !slices.Equal(gauge, []bool{true}) {
+		t.Fatalf("load: %v, resetting %v, gauge %v", err, m2.Resetting(), gauge)
+	}
+	carry.baseErr = errors.New("disk")
+	if err := m2.loadCarry(t.Context()); err == nil {
+		t.Fatal("a base read failure at start was ignored")
+	}
+
+	// Run keeps the copy not fresh and retries while the carry cannot load.
+	carry.baseErr, carry.readErr = nil, errors.New("disk")
+	var waits []time.Duration
+	m3 := NewTokenMirror(h.b, MirrorConfig{Now: func() time.Time { return testNow }, Carry: carry,
+		Sleep: func(_ context.Context, d time.Duration) bool { waits = append(waits, d); return len(waits) < 3 }})
+	m3.Run(t.Context())
+	if len(waits) != 3 || waits[1] != 2*waits[0] {
+		t.Fatalf("waits %v, want a doubling backoff", waits)
+	}
+	if _, fresh := lookupState(m3, h.t1.ID); fresh {
+		t.Fatal("a mirror whose carry never loaded answered fresh")
+	}
+}

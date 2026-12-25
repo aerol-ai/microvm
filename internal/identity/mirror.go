@@ -175,6 +175,12 @@ type MirrorConfig struct {
 	// (record_gate.go): set on a remote cell's gateways and workers only.
 	// nil everywhere else, and a lookup is the map read it always was.
 	RecordKeys RecordKeys
+	// Carry keeps the token carry of a cell generation reset in the
+	// node's database (mirror_reset.go); nil carries nothing.
+	Carry CarryStore
+	// OnResetting is told when a reset starts waiting for its walk (true)
+	// and when the walk lands (false): the resetting{key=tokens} gauge.
+	OnResetting func(bool)
 }
 
 func (c MirrorConfig) withDefaults() MirrorConfig {
@@ -232,6 +238,19 @@ type TokenMirror struct {
 	rows   map[string]TokenRecord
 	cursor uint64
 	synced bool
+	// The cell generation reset (mirror_reset.go), under mu: carried are
+	// the tokens refused after a restore whatever the list says;
+	// resetEpoch counts resets, so a walk begun before one is dropped;
+	// everSynced and copyCursor are the copy a reset's confirm stores as
+	// the carry base (cursor drops to 0 at a reset; copyCursor does not).
+	carried    map[string]struct{}
+	resetEpoch uint64
+	everSynced bool
+	copyCursor uint64
+	// resetWindow is the next walk's wait after a reset (nanos; -1 for
+	// none); resetting is true from a reset until its walk lands.
+	resetWindow atomic.Int64
+	resetting   atomic.Bool
 
 	// gate checks each record a lookup returns; nil off a split cell.
 	gate *recordGate
@@ -278,8 +297,9 @@ type catchUpPoll struct {
 // Sync) completes its first page walk, and is never fresh before that.
 func NewTokenMirror(feed TokenFeed, cfg MirrorConfig) *TokenMirror {
 	cfg = cfg.withDefaults()
-	m := &TokenMirror{feed: feed, cfg: cfg, started: cfg.Now(), rows: map[string]TokenRecord{}, gate: newRecordGate(cfg.RecordKeys, cfg.Logger)}
+	m := &TokenMirror{feed: feed, cfg: cfg, started: cfg.Now(), rows: map[string]TokenRecord{}, carried: map[string]struct{}{}, gate: newRecordGate(cfg.RecordKeys, cfg.Logger)}
 	m.needResync.Store(true)
+	m.resetWindow.Store(-1)
 	return m
 }
 
@@ -288,9 +308,15 @@ func NewTokenMirror(feed TokenFeed, cfg MirrorConfig) *TokenMirror {
 // a split cell a record the customer's gateways did not sign as it stands,
 // one they revoked, or one this node cannot check yet is not found
 // (record_gate.go), on a stale copy too.
+//
+// A carried token (refused after a restore, mirror_reset.go) is not found,
+// whatever the restored list says.
 func (m *TokenMirror) LookupToken(id string) (TokenRecord, bool, bool) {
 	m.mu.RLock()
 	rec, ok := m.rows[id]
+	if ok && m.isCarriedLocked(id) {
+		rec, ok = TokenRecord{}, false
+	}
 	synced := m.synced
 	m.mu.RUnlock()
 	fresh := synced && m.age() <= m.maxStale()
@@ -342,9 +368,23 @@ func (m *TokenMirror) Run(ctx context.Context) {
 	defer activeMirror.CompareAndSwap(m, nil)
 	m.runCtx.Store(&ctx)
 	backoff := m.cfg.SyncInterval
+	// The carried tokens load before the first sync: until they do, the
+	// copy is never fresh, so no carried token is taken in the meantime.
+	for {
+		err := m.loadCarry(ctx)
+		if err == nil {
+			break
+		}
+		m.logWarn("identity: could not read the token carry; API tokens are refused until it loads", "err", err, "retry_in", backoff)
+		if !m.cfg.Sleep(ctx, backoff) {
+			return
+		}
+		backoff = min(backoff*2, maxSyncBackoff)
+	}
+	backoff = m.cfg.SyncInterval
 	for ctx.Err() == nil {
 		if m.forced.Load() {
-			if !m.cfg.Sleep(ctx, m.ResnapshotDelay()) {
+			if !m.cfg.Sleep(ctx, m.walkDelay()) {
 				return
 			}
 		}
@@ -354,7 +394,7 @@ func (m *TokenMirror) Run(ctx context.Context) {
 		case err == nil:
 			backoff = m.cfg.SyncInterval
 			m.noteFresh()
-		case errors.Is(err, errResnapshot):
+		case errors.Is(err, errResnapshot), errors.Is(err, errResetDuringWalk):
 			wait = 0 // the jittered wait happens at the top of the loop
 		default:
 			if ctx.Err() != nil {
@@ -549,6 +589,9 @@ func (m *TokenMirror) poll(ctx context.Context) error {
 		if resp.Next > m.cursor {
 			m.cursor = resp.Next
 		}
+		if m.synced {
+			m.copyCursor = m.cursor
+		}
 		m.mu.Unlock()
 		m.gate.forget(gone...)
 		if !resp.More {
@@ -570,6 +613,9 @@ func (m *TokenMirror) requestResnapshot(since, floor uint64) {
 // resync page-walks the full list, then replays every change since the
 // lowest version any page was read at, and only then swaps the copy in.
 func (m *TokenMirror) resync(ctx context.Context) error {
+	m.mu.RLock()
+	epoch := m.resetEpoch
+	m.mu.RUnlock()
 	rows := make(map[string]TokenRecord)
 	after := ""
 	low := uint64(0)
@@ -627,10 +673,39 @@ func (m *TokenMirror) resync(ctx context.Context) error {
 			break
 		}
 	}
+	// A reset under the walk: it read a history the cell may no longer
+	// have. Checked again under mu below, where the swap happens.
+	if m.epochMoved(epoch) {
+		return errResetDuringWalk
+	}
+	carried, carriedOK, err := m.carryAfterWalk(ctx, rows)
+	if err != nil {
+		return err
+	}
 	m.mu.Lock()
+	if carriedOK {
+		// Committed, so held whether or not this walk lands.
+		m.carried = make(map[string]struct{}, len(carried))
+		for _, id := range carried {
+			m.carried[id] = struct{}{}
+		}
+	}
+	if m.resetEpoch != epoch {
+		m.mu.Unlock()
+		return errResetDuringWalk
+	}
+	var gone []string
+	for id := range m.carried {
+		if _, ok := rows[id]; !ok {
+			gone = append(gone, id)
+			delete(m.carried, id)
+		}
+	}
 	m.rows = rows
 	m.cursor = cursor
+	m.copyCursor = cursor
 	m.synced = true
+	m.everSynced = true
 	// Under mu: a poll may change the rows once they are the copy. The
 	// gate never takes mu, so the order is safe.
 	m.gate.retain(rows)
@@ -638,8 +713,19 @@ func (m *TokenMirror) resync(ctx context.Context) error {
 	m.needResync.Store(false)
 	m.forced.Store(false)
 	m.markSynced()
+	m.pruneCarried(ctx, gone)
+	if m.resetting.Swap(false) {
+		m.notifyResetting(false)
+	}
 	m.logInfo("identity: token mirror synced from a full page walk", "tokens", len(rows), "cursor", cursor, "pages", pages)
 	return nil
+}
+
+// epochMoved reports whether a reset came since epoch was read.
+func (m *TokenMirror) epochMoved(epoch uint64) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.resetEpoch != epoch
 }
 
 // mergeTokenChange applies one change under the higher-version rule.
