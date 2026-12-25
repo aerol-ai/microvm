@@ -340,8 +340,8 @@ func TestCreateControlReplayAndSnapshot(t *testing.T) {
 	if got := restored.createControlRecord(); !reflect.DeepEqual(got, a.createControlRecord()) || !got.Paused || got.Grant == nil {
 		t.Fatalf("restored = %+v, want %+v", got, a.createControlRecord())
 	}
-	if createsPausedGauge.Value() != 1 {
-		t.Fatal("a restore of a paused record left the gauge at 0")
+	if createsPausedGauge.Value() != 1 || !restored.createsPaused() {
+		t.Fatalf("a restore of a paused record: gauge %d, createsPaused %v", createsPausedGauge.Value(), restored.createsPaused())
 	}
 
 	fresh := newPlacementFSM()
@@ -356,7 +356,7 @@ func TestCreateControlReplayAndSnapshot(t *testing.T) {
 	if err := restored.Restore(io.NopCloser(persistFSM(t, fresh))); err != nil {
 		t.Fatal(err)
 	}
-	if rec := restored.createControlRecord(); !reflect.DeepEqual(rec, CreateControl{}) || createsPausedGauge.Value() != 0 {
+	if rec := restored.createControlRecord(); !reflect.DeepEqual(rec, CreateControl{}) || createsPausedGauge.Value() != 0 || restored.createsPaused() {
 		t.Fatalf("restore of a snapshot without it left %+v, gauge %d", rec, createsPausedGauge.Value())
 	}
 }
@@ -476,6 +476,16 @@ func TestSetCreateControlOnALeader(t *testing.T) {
 	}
 	if after := c.raft.raft.LastIndex(); after != before {
 		t.Fatalf("a refused forwarded promote was proposed: last index %d -> %d", before, after)
+	}
+	// An unmarked promote (a boot replay, a failover move) is not a new
+	// create: the leader takes it while paused.
+	if err := c.RecordPlacement(ctx, "sb-replayed", localSpec, PlacementSecrets{IncarnationID: "inc-replayed"}); err != nil {
+		t.Fatalf("an unmarked promote while paused = %v, want it taken", err)
+	}
+	// A marked promote of a sandbox that has a row (a retry of a create
+	// that landed) is not a new create either.
+	if err := c.RecordPlacement(WithTeamQuotaAdmission(ctx), "sb-replayed", localSpec, PlacementSecrets{IncarnationID: "inc-replayed"}); err != nil {
+		t.Fatalf("a marked promote of a placed sandbox while paused = %v, want it taken", err)
 	}
 
 	// A grant needs a link.
