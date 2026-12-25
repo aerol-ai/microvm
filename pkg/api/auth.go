@@ -76,6 +76,9 @@ type serverOptions struct {
 	mcpResource func() MCPResource
 	// ticketActions is Aerol's action log hook (WithFleetTicketActionLog).
 	ticketActions func(context.Context, FleetTicketAction)
+	// actionLogSink takes the action-log edge's events in place of the
+	// cell (withActionLogSink, tests only).
+	actionLogSink actionLogAppender
 }
 
 // WithCredentialAuthenticator adds a named-credential authenticator: the avm_
