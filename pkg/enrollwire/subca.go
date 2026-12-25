@@ -1,0 +1,275 @@
+package enrollwire
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
+	"errors"
+	"fmt"
+	"math/big"
+	"slices"
+	"time"
+
+	"github.com/aerol-ai/microvm/pkg/subcawire"
+)
+
+// SubCAOrganization is the organization every orchestrator sub-CA's CSR
+// names. The data plane's preflight and the operator's docs tell a cell's
+// certificate by it (a hint, not a trust check: anyone can put it in a
+// name).
+const SubCAOrganization = "AerolVM"
+
+// SubCA is a sign-back that passed CheckSubCA, parsed.
+type SubCA struct {
+	// Certificate is the signed orchestrator sub-CA.
+	Certificate *x509.Certificate
+	// Chain is every CA above Certificate, the anchor last.
+	Chain []*x509.Certificate
+	// Anchor is Chain's last certificate: every node's ca.crt.
+	Anchor *x509.Certificate
+	// DataPlaneCA is the data-plane CA, then any CA between it and Anchor.
+	DataPlaneCA []*x509.Certificate
+	// OrchestratorPin and DataPlanePin are the role pins
+	// (subcawire.KeyHash) of Certificate and DataPlaneCA[0].
+	OrchestratorPin string
+	DataPlanePin    string
+	// Warnings is what passed but a person should know. Today only one:
+	// the signer set no path length (the cert-manager CA issuer cannot).
+	Warnings []string
+}
+
+var (
+	oidBasicConstraints = asn1.ObjectIdentifier{2, 5, 29, 19}
+	oidNameConstraints  = asn1.ObjectIdentifier{2, 5, 29, 30}
+	oidKeyUsage         = asn1.ObjectIdentifier{2, 5, 29, 15}
+	oidExtKeyUsage      = asn1.ObjectIdentifier{2, 5, 29, 37}
+)
+
+// CheckCSR reads the PEM CSR of an orchestrator sub-CA and checks what
+// every one must ask for: organization SubCAOrganization and a common
+// name; a CA with path length 0; permitted DNS name limits; and, if it
+// names key usages, certificate signing among them. The service runs it
+// on the CSR it hands out, Client on the CSR it gets, and the operator
+// before its customer's root signs anything.
+func CheckCSR(raw string) (*x509.CertificateRequest, error) {
+	csr, _, err := checkCSR(raw)
+	return csr, err
+}
+
+func checkCSR(raw string) (*x509.CertificateRequest, *x509.Certificate, error) {
+	csr, err := subcawire.ParseCSR(raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !slices.Equal(csr.Subject.Organization, []string{SubCAOrganization}) || csr.Subject.CommonName == "" {
+		return nil, nil, fmt.Errorf("the CSR names %q; a sub-CA's CSR names organization %q and a common name", csr.Subject, SubCAOrganization)
+	}
+	want, err := asked(csr)
+	if err != nil {
+		return nil, nil, err
+	}
+	switch {
+	case !want.BasicConstraintsValid || !want.IsCA:
+		return nil, nil, errors.New("the CSR does not ask for a CA")
+	case want.MaxPathLen != 0 || !want.MaxPathLenZero:
+		return nil, nil, errors.New("the CSR does not ask for path length 0")
+	case len(want.PermittedDNSDomains) == 0:
+		return nil, nil, errors.New("the CSR asks for no permitted DNS name limits")
+	case want.KeyUsage != 0 && want.KeyUsage&x509.KeyUsageCertSign == 0:
+		return nil, nil, errors.New("the CSR's key usages leave out certificate signing")
+	}
+	return csr, want, nil
+}
+
+// asked is the limits a CSR asks for, as a certificate. Go keeps a CSR's
+// requested extensions as raw bytes and parses them only in a
+// certificate, so asked copies them into a throwaway one, signed by a
+// throwaway key, and parses that. The limits asked for and the limits
+// signed then come out of the same parser, and subcawire.NoWider
+// compares them field by field.
+func asked(csr *x509.CertificateRequest) (*x509.Certificate, error) {
+	var ext []pkix.Extension
+	for _, e := range csr.Extensions {
+		for _, id := range []asn1.ObjectIdentifier{oidBasicConstraints, oidNameConstraints, oidKeyUsage, oidExtKeyUsage} {
+			if e.Id.Equal(id) {
+				ext = append(ext, e)
+			}
+		}
+	}
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Unix(0, 0), NotAfter: time.Unix(1, 0), ExtraExtensions: ext}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, key)
+	if err != nil {
+		return nil, fmt.Errorf("the CSR's extensions: %w", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, fmt.Errorf("the CSR's extensions: %w", err)
+	}
+	return cert, nil
+}
+
+// CheckSubCA checks a sign-back against the CSR it answers (in PEM), at
+// now. The service runs it before it starts the cell, and the operator
+// before it posts: a sign-back one side refuses never reaches the other.
+//
+// It refuses, in order: a CSR CheckCSR refuses; a field that is not PEM
+// certificates, or a Certificate of more than one; a sub-CA not on the
+// CSR's key, under another name, not a CA, or one that may not sign; a
+// path length longer than the CSR's, or name limits, key usages or
+// extended key usages other than or wider than it asked (a missing path
+// length only warns: some issuers cannot set one); one that starts later
+// than now and subcawire.ClockSkew; a sub-CA that does not chain to the
+// anchor, or chains only through a CA on its own key; a data-plane CA that
+// is not a CA, may not sign or does not chain to the same anchor; and a
+// data-plane CA on the orchestrator's path to the anchor, or under it.
+// The last one matters: a node takes a role when any CA in its chain is
+// on that role's pin list, so with the anchor itself as the data-plane
+// CA, every certificate the orchestrator's sub-CA signs would pass as a
+// gateway or a worker.
+func CheckSubCA(csrPEM string, back SignBack, now time.Time) (*SubCA, error) {
+	csr, want, err := checkCSR(csrPEM)
+	if err != nil {
+		return nil, fmt.Errorf("sub-CA: %w", err)
+	}
+	sub, err := parseField("certificate", back.Certificate)
+	if err != nil {
+		return nil, err
+	}
+	if len(sub) != 1 {
+		return nil, fmt.Errorf("sub-CA: certificate holds %d certificates; send the sub-CA alone, and the CAs above it in chain", len(sub))
+	}
+	chain, err := parseField("chain", back.Chain)
+	if err != nil {
+		return nil, err
+	}
+	dp, err := parseField("dataPlaneCA", back.DataPlaneCA)
+	if err != nil {
+		return nil, err
+	}
+	out := &SubCA{Certificate: sub[0], Chain: chain, Anchor: chain[len(chain)-1], DataPlaneCA: dp}
+	if err := out.checkSigned(csr, want); err != nil {
+		return nil, fmt.Errorf("sub-CA: %w", err)
+	}
+	if err := subcawire.CheckStarted(out.Certificate, now); err != nil {
+		return nil, fmt.Errorf("sub-CA: %w", err)
+	}
+	if err := out.checkChains(now); err != nil {
+		return nil, err
+	}
+	out.OrchestratorPin = subcawire.KeyHash(out.Certificate.RawSubjectPublicKeyInfo)
+	out.DataPlanePin = subcawire.KeyHash(dp[0].RawSubjectPublicKeyInfo)
+	return out, nil
+}
+
+func parseField(name, raw string) ([]*x509.Certificate, error) {
+	certs, err := subcawire.ParseChain(raw)
+	if err != nil {
+		return nil, fmt.Errorf("sub-CA: %s: %w", name, err)
+	}
+	return certs, nil
+}
+
+// checkSigned: the signed sub-CA is what the CSR asked for, and no more.
+func (s *SubCA) checkSigned(csr *x509.CertificateRequest, want *x509.Certificate) error {
+	got := s.Certificate
+	if !bytes.Equal(got.RawSubjectPublicKeyInfo, csr.RawSubjectPublicKeyInfo) {
+		return errors.New("the signed certificate is not on the CSR's key")
+	}
+	// By value, not by bytes: an issuer may encode the same name
+	// another way. Renewals keep these bytes (subcawire.CheckRenewal).
+	if got.Subject.String() != csr.Subject.String() {
+		return fmt.Errorf("the signed certificate names %q, not the CSR's %q", got.Subject, csr.Subject)
+	}
+	if !got.IsCA || !got.BasicConstraintsValid {
+		return errors.New("the signed certificate is not a CA")
+	}
+	if got.KeyUsage&x509.KeyUsageCertSign == 0 {
+		return errors.New("the signed certificate may not sign certificates")
+	}
+	if got.MaxPathLen <= 0 && !got.MaxPathLenZero {
+		s.Warnings = append(s.Warnings, "the signed sub-CA has no path length limit, so it could sign further CAs; the CSR asked for 0. The cell never asks it to, and the role pins still keep it from signing a gateway or a worker")
+		loose := *want
+		loose.MaxPathLen, loose.MaxPathLenZero = -1, false
+		want = &loose
+	}
+	if err := subcawire.NoWider(got, want); err != nil {
+		// NoWider speaks of renewals: here "the current one" is the CSR.
+		return fmt.Errorf("compared with what the CSR asked for: %w", err)
+	}
+	return nil
+}
+
+// checkChains: both CAs chain to the anchor, apart.
+func (s *SubCA) checkChains(now time.Time) error {
+	if !s.Anchor.IsCA || !s.Anchor.BasicConstraintsValid {
+		return errors.New("sub-CA: chain: its last certificate, the anchor every node trusts, is not a CA")
+	}
+	orch, err := verifyTo(s.Anchor, s.Certificate, s.Chain[:len(s.Chain)-1], now)
+	if err != nil {
+		return fmt.Errorf("sub-CA: the signed certificate does not chain to the anchor: %w", err)
+	}
+	dpCA := s.DataPlaneCA[0]
+	if !dpCA.IsCA || !dpCA.BasicConstraintsValid || dpCA.KeyUsage&x509.KeyUsageCertSign == 0 {
+		return errors.New("sub-CA: dataPlaneCA: its first certificate is not a CA that may sign certificates")
+	}
+	// Before dataPlaneCA's own chain: the anchor as dataPlaneCA, the
+	// likeliest mistake, would fail there with a reason that hides it.
+	for _, ca := range orch {
+		if bytes.Equal(ca.RawSubjectPublicKeyInfo, dpCA.RawSubjectPublicKeyInfo) {
+			return errors.New("sub-CA: dataPlaneCA is the orchestrator sub-CA or a CA above it, the anchor included; the data plane needs a CA of its own beside it, under the anchor")
+		}
+	}
+	dp, err := verifyTo(s.Anchor, dpCA, s.DataPlaneCA[1:], now)
+	if err != nil {
+		return fmt.Errorf("sub-CA: dataPlaneCA does not chain to the anchor: %w", err)
+	}
+	for _, ca := range dp {
+		if bytes.Equal(ca.RawSubjectPublicKeyInfo, s.Certificate.RawSubjectPublicKeyInfo) {
+			return errors.New("sub-CA: dataPlaneCA is under the orchestrator sub-CA; the data plane needs a CA of its own beside it, under the anchor")
+		}
+	}
+	return nil
+}
+
+// verifyTo verifies cert, a CA, up to anchor through inter, at now (or at
+// cert's start when that is a moment ahead: CheckStarted allows
+// ClockSkew). It returns cert and every CA above it, on every path found.
+// A path that passes a CA on cert's own key does not count: whoever holds
+// that key could have made cert itself.
+func verifyTo(anchor, cert *x509.Certificate, inter []*x509.Certificate, now time.Time) ([]*x509.Certificate, error) {
+	roots := x509.NewCertPool()
+	roots.AddCert(anchor)
+	pool := x509.NewCertPool()
+	for _, ca := range inter {
+		pool.AddCert(ca)
+	}
+	if cert.NotBefore.After(now) {
+		now = cert.NotBefore
+	}
+	paths, err := cert.Verify(x509.VerifyOptions{Roots: roots, Intermediates: pool, CurrentTime: now, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}})
+	if err != nil {
+		return nil, err
+	}
+	var all []*x509.Certificate
+	ok := false
+	for _, path := range paths {
+		own := slices.ContainsFunc(path[1:], func(ca *x509.Certificate) bool {
+			return bytes.Equal(ca.RawSubjectPublicKeyInfo, cert.RawSubjectPublicKeyInfo)
+		})
+		if len(path) > 1 && !own {
+			ok = true
+		}
+		all = append(all, path...)
+	}
+	if !ok {
+		return nil, errors.New("it chains only through a CA on its own key")
+	}
+	return all, nil
+}

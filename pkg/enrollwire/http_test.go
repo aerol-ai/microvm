@@ -1,0 +1,322 @@
+package enrollwire_test
+
+import (
+	"context"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/aerol-ai/microvm/pkg/enrollwire"
+	"github.com/aerol-ai/microvm/pkg/enrollwire/enrolltest"
+)
+
+var _ enrollwire.Service = (*enrollwire.Client)(nil)
+
+const tok = "enroll-token-1"
+
+// TestTradeOverHTTP walks one enrollment through every state, as an
+// operator sees it: Client, Handler and the fake service.
+func TestTradeOverHTTP(t *testing.T) {
+	ctx := context.Background()
+	p := enrolltest.NewPKI(t)
+	login := &enrollwire.ACMEDNSLogin{Username: "u", Password: secretPassword, Subdomain: "s", FullDomain: "s.acme.example"}
+	fake := &enrolltest.Fake{}
+	fake.Add(tok, enrolltest.Enrollment{State: enrollwire.StateReserved})
+	_, c := enrolltest.Serve(t, fake)
+
+	a, err := c.Trade(ctx, tok)
+	if err != nil || a.State != enrollwire.StateReserved || a.RetryAfterSeconds != 5 || a.CSR != "" {
+		t.Fatalf("Reserved: %v, %v", a, err)
+	}
+	fake.Update(tok, func(e *enrolltest.Enrollment) {
+		e.State, e.CSR, e.ACMEDNS, e.Domain = enrollwire.StateCSRHandedOut, p.CSR, login, "edge.example"
+	})
+	a, err = c.Trade(ctx, tok)
+	if err != nil || a.State != enrollwire.StateCSRHandedOut || a.CSR != p.CSR || a.ACMEDNS == nil || *a.ACMEDNS != *login || a.Domain != "edge.example" || a.Credential != "" {
+		t.Fatalf("CSRHandedOut: %v, %v", a, err)
+	}
+
+	back := p.SignBack(t, nil)
+	a, err = c.SendSubCA(ctx, tok, back)
+	if err != nil || a.State != enrollwire.StateSignedSubCABack {
+		t.Fatalf("sign-back: %v, %v", a, err)
+	}
+	// The operator crashed before it saw that answer: the same sign-back
+	// again gets the same answer.
+	again, err := c.SendSubCA(ctx, tok, back)
+	if err != nil || again.String() != a.String() {
+		t.Fatalf("the same sign-back again: %v, %v; want %v", again, err, a)
+	}
+	if e, _ := fake.Get(tok); e.SubCA == nil || e.SubCA.DataPlanePin == "" {
+		t.Fatalf("the fake kept no checked sub-CA: %+v", e.SubCA)
+	}
+
+	bundle := enrolltest.PEM(p.Root)
+	fake.Start(tok, secretCredential, bundle)
+	for range 2 { // a re-trade before the first link: the same credential
+		a, err = c.Trade(ctx, tok)
+		if err != nil || a.State != enrollwire.StateCellStarting || a.Credential != secretCredential || a.CABundle != bundle {
+			t.Fatalf("CellStarting: %v, %v", a, err)
+		}
+	}
+	fake.Link(tok)
+	a, err = c.Trade(ctx, tok)
+	if err != nil || a != (enrollwire.TradeAnswer{State: enrollwire.StateLinked}) {
+		t.Fatalf("Linked: %#v, %v", a, err)
+	}
+}
+
+func TestRefusalsOverHTTP(t *testing.T) {
+	ctx := context.Background()
+	p := enrolltest.NewPKI(t)
+	fake := &enrolltest.Fake{}
+	fake.Add("reserved", enrolltest.Enrollment{State: enrollwire.StateReserved})
+	fake.Add("revoked", enrolltest.Enrollment{State: enrollwire.StateCSRHandedOut, CSR: p.CSR, Revoked: true})
+	fake.Add("handed-out", enrolltest.Enrollment{State: enrollwire.StateCSRHandedOut, CSR: p.CSR})
+	_, c := enrolltest.Serve(t, fake)
+
+	for _, tc := range []struct {
+		name  string
+		call  func() error
+		code  enrollwire.Code
+		text  string
+		retry time.Duration
+	}{
+		{"unknown token", func() error { _, err := c.Trade(ctx, "nobody"); return err }, enrollwire.CodeTokenInvalid, "no enrollment has this token", 0},
+		{"revoked token", func() error { _, err := c.Trade(ctx, "revoked"); return err }, enrollwire.CodeTokenRevoked, "a newer token replaced", 0},
+		{"a sign-back too early", func() error { _, err := c.SendSubCA(ctx, "reserved", p.SignBack(t, nil)); return err }, enrollwire.CodeWrongState, "in state Reserved", 0},
+		{"a sign-back CheckSubCA refuses", func() error {
+			_, err := c.SendSubCA(ctx, "handed-out", p.SignBack(t, func(c2 *x509.Certificate) { c2.PermittedDNSDomains = []string{"wider.example"} }))
+			return err
+		}, enrollwire.CodeSubCARefused, "name limits differ", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.call()
+			var e *enrollwire.Error
+			if !errors.As(err, &e) || e.Code != tc.code || !strings.Contains(e.Message, tc.text) || e.RetryAfter != tc.retry {
+				t.Fatalf("err = %#v; want code %s with %q", err, tc.code, tc.text)
+			}
+		})
+	}
+
+	t.Run("a service error carries Retry-After", func(t *testing.T) {
+		fake := &enrolltest.Fake{Err: &enrollwire.Error{Code: enrollwire.CodeUnavailable, Message: "busy", RetryAfter: 1500 * time.Millisecond}}
+		_, c := enrolltest.Serve(t, fake)
+		_, err := c.Trade(ctx, tok)
+		var e *enrollwire.Error
+		if !errors.As(err, &e) || e.Code != enrollwire.CodeUnavailable || e.RetryAfter != 2*time.Second {
+			t.Fatalf("err = %#v; want unavailable after 2s (rounded up)", err)
+		}
+	})
+	t.Run("any other service error is a bare 500", func(t *testing.T) {
+		fake := &enrolltest.Fake{Err: errors.New("db at /var/lib/x is locked")}
+		_, c := enrolltest.Serve(t, fake)
+		_, err := c.Trade(ctx, tok)
+		if enrollwire.CodeOf(err) != enrollwire.CodeInternal || strings.Contains(err.Error(), "/var/lib") {
+			t.Fatalf("err = %v; want internal, with nothing of the service's error", err)
+		}
+	})
+	t.Run("an answer that fails Check is a bare 500", func(t *testing.T) {
+		svc := serviceFunc(func() (enrollwire.TradeAnswer, error) {
+			return enrollwire.TradeAnswer{State: enrollwire.StateCSRHandedOut, Credential: secretCredential}, nil
+		})
+		_, c := enrolltest.Serve(t, svc)
+		_, err := c.Trade(ctx, tok)
+		if enrollwire.CodeOf(err) != enrollwire.CodeInternal || strings.Contains(err.Error(), secretCredential) {
+			t.Fatalf("err = %v; want internal", err)
+		}
+	})
+}
+
+// serviceFunc answers every call with f.
+type serviceFunc func() (enrollwire.TradeAnswer, error)
+
+func (f serviceFunc) Trade(context.Context, string) (enrollwire.TradeAnswer, error) { return f() }
+func (f serviceFunc) SendSubCA(context.Context, string, enrollwire.SignBack) (enrollwire.TradeAnswer, error) {
+	return f()
+}
+
+// TestHandlerRefusesBeforeTheService: what Handler refuses never reaches
+// the Service.
+func TestHandlerRefusesBeforeTheService(t *testing.T) {
+	var calls atomic.Int32
+	h := enrollwire.Handler(serviceFunc(func() (enrollwire.TradeAnswer, error) {
+		calls.Add(1)
+		return enrollwire.TradeAnswer{State: enrollwire.StateReserved}, nil
+	}))
+	for _, tc := range []struct {
+		name, method, path, auth, body string
+		status                         int
+		code                           enrollwire.Code
+	}{
+		{"no Authorization", http.MethodPost, enrollwire.TradePath, "", "", http.StatusUnauthorized, enrollwire.CodeTokenInvalid},
+		{"Basic", http.MethodPost, enrollwire.TradePath, "Basic " + tok, "", http.StatusUnauthorized, enrollwire.CodeTokenInvalid},
+		{"a bearer with a space", http.MethodPost, enrollwire.TradePath, "Bearer a b", "", http.StatusUnauthorized, enrollwire.CodeTokenInvalid},
+		{"sign-back without a token", http.MethodPost, enrollwire.SubCAPath, "", "{}", http.StatusUnauthorized, enrollwire.CodeTokenInvalid},
+		{"sign-back not JSON", http.MethodPost, enrollwire.SubCAPath, "Bearer " + tok, "certificate", http.StatusBadRequest, enrollwire.CodeBadRequest},
+		{"sign-back too large", http.MethodPost, enrollwire.SubCAPath, "Bearer " + tok, `{"chain":"` + strings.Repeat("a", enrollwire.MaxBodyBytes) + `"}`, http.StatusBadRequest, enrollwire.CodeBadRequest},
+		{"GET", http.MethodGet, enrollwire.TradePath, "Bearer " + tok, "", http.StatusMethodNotAllowed, ""},
+		{"another path", http.MethodPost, "/v1/enrollment", "Bearer " + tok, "", http.StatusNotFound, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			if tc.auth != "" {
+				req.Header.Set("Authorization", tc.auth)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.status {
+				t.Fatalf("status = %d; want %d (%s)", rec.Code, tc.status, rec.Body)
+			}
+			if tc.code != "" {
+				var e enrollwire.Error
+				if err := json.Unmarshal(rec.Body.Bytes(), &e); err != nil || e.Code != tc.code {
+					t.Fatalf("body = %s; want code %s", rec.Body, tc.code)
+				}
+				if rec.Header().Get("Cache-Control") != "no-store" {
+					t.Fatal("no Cache-Control: no-store")
+				}
+			}
+		})
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("the service was called %d times", n)
+	}
+
+	// A lower-case scheme is still a bearer token.
+	req := httptest.NewRequest(http.MethodPost, enrollwire.TradePath, nil)
+	req.Header.Set("Authorization", "bearer "+tok)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || calls.Load() != 1 || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("status = %d, calls = %d", rec.Code, calls.Load())
+	}
+}
+
+// TestClientReadsWhatComesBack: answers that are not the wire, from a
+// server that is not a Handler.
+func TestClientReadsWhatComesBack(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		status int
+		header map[string]string
+		body   string
+		code   enrollwire.Code // "" = a plain error
+		text   string
+		retry  time.Duration
+	}{
+		{name: "a proxy's 502 page", status: http.StatusBadGateway, body: "<html>bad gateway</html>", code: enrollwire.CodeUnavailable, text: "HTTP 502"},
+		{name: "a 504 with Retry-After", status: http.StatusGatewayTimeout, header: map[string]string{"Retry-After": "9"}, code: enrollwire.CodeUnavailable, retry: 9 * time.Second},
+		{name: "a Retry-After date is ignored", status: http.StatusServiceUnavailable, header: map[string]string{"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}, code: enrollwire.CodeUnavailable},
+		{name: "a bare 400", status: http.StatusBadRequest, code: enrollwire.CodeBadRequest},
+		{name: "a bare 401", status: http.StatusUnauthorized, code: enrollwire.CodeTokenInvalid},
+		{name: "a bare 409", status: http.StatusConflict, code: enrollwire.CodeWrongState},
+		{name: "a bare 410", status: http.StatusGone, code: enrollwire.CodeReservationExpired},
+		{name: "a bare 422", status: http.StatusUnprocessableEntity, code: enrollwire.CodeSubCARefused},
+		{name: "a bare 429", status: http.StatusTooManyRequests, code: enrollwire.CodeRateLimited},
+		{name: "a bare 418", status: http.StatusTeapot, code: enrollwire.CodeInternal},
+		{name: "a redirect is not followed", status: http.StatusTemporaryRedirect, header: map[string]string{"Location": "/elsewhere"}, code: enrollwire.CodeInternal, text: "HTTP 307"},
+		{name: "a long message is cut", status: http.StatusConflict, body: `{"code":"wrong_state","message":"` + strings.Repeat("m", 2*enrollwire.MaxFailureLen) + `"}`, code: enrollwire.CodeWrongState, text: strings.Repeat("m", enrollwire.MaxFailureLen)},
+		{name: "a code from a newer service", status: http.StatusConflict, body: `{"code":"paused","message":"later"}`, code: "paused", text: "later"},
+		{name: "200 not JSON", status: http.StatusOK, body: `{"state":"` + secretCredential, text: "the answer is not JSON"},
+		{name: "200 that fails Check", status: http.StatusOK, body: `{"state":"Reserved","credential":"` + secretCredential + `"}`, text: "a credential in state Reserved"},
+		{name: "an answer too large", status: http.StatusOK, body: `{"state":"Reserved","failure":"` + strings.Repeat("x", enrollwire.MaxBodyBytes) + `"}`, text: "larger than"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var elsewhere atomic.Int32
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/elsewhere" {
+					elsewhere.Add(1)
+				}
+				for k, v := range tc.header {
+					w.Header().Set(k, v)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			c, err := enrollwire.NewClient(srv.URL, srv.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = c.Trade(ctx, tok)
+			if err == nil {
+				t.Fatal("no error")
+			}
+			if strings.Contains(err.Error(), secretCredential) || strings.Contains(err.Error(), tok) {
+				t.Fatalf("the error %q holds a secret", err)
+			}
+			if got := enrollwire.CodeOf(err); got != tc.code {
+				t.Fatalf("code = %q; want %q (%v)", got, tc.code, err)
+			}
+			if !strings.Contains(err.Error(), tc.text) {
+				t.Fatalf("err = %v; want %q in it", err, tc.text)
+			}
+			var e *enrollwire.Error
+			if errors.As(err, &e) && (e.RetryAfter != tc.retry || len(e.Message) > enrollwire.MaxFailureLen) {
+				t.Fatalf("retry = %v, message %d bytes", e.RetryAfter, len(e.Message))
+			}
+			if elsewhere.Load() != 0 {
+				t.Fatal("the client followed the redirect")
+			}
+		})
+	}
+}
+
+func TestNewClient(t *testing.T) {
+	for _, u := range []string{"http://enroll.example", "https://", "https://u:p@enroll.example", "https://enroll.example?x=1", "https://enroll.example#f", "https:enroll.example", "::"} {
+		if _, err := enrollwire.NewClient(u, nil); err == nil || strings.Contains(err.Error(), "u:p") {
+			t.Fatalf("NewClient(%q) = %v; want a refusal without the URL's user", u, err)
+		}
+	}
+	if _, err := enrollwire.NewClient("https://enroll.example:8443/base", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// The routes go under the URL's path, and the token goes only in the
+	// header.
+	var got atomic.Value
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got.Store(r.Method + " " + r.URL.String() + " " + r.Header.Get("Authorization") + " " + r.Header.Get("Content-Type"))
+		_, _ = w.Write([]byte(`{"state":"Reserved"}`))
+	}))
+	defer srv.Close()
+	c, err := enrollwire.NewClient(srv.URL+"/base/", srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Trade(context.Background(), tok); err != nil {
+		t.Fatal(err)
+	}
+	if want := "POST /base/v1/enrollment/trade Bearer " + tok + " "; got.Load() != want {
+		t.Fatalf("request = %q; want %q", got.Load(), want)
+	}
+	if _, err := c.SendSubCA(context.Background(), tok, enrollwire.SignBack{}); err != nil {
+		t.Fatal(err)
+	}
+	if want := "POST /base/v1/enrollment/sub-ca Bearer " + tok + " application/json"; got.Load() != want {
+		t.Fatalf("request = %q; want %q", got.Load(), want)
+	}
+
+	// A token that is not one never leaves; a dead server is an error
+	// that names neither the token nor a code.
+	if _, err := c.Trade(context.Background(), "a b"); err == nil || !strings.Contains(err.Error(), "the token is not") {
+		t.Fatalf("a bad token: %v", err)
+	}
+	srv.Close()
+	if _, err := c.Trade(context.Background(), tok); err == nil || strings.Contains(err.Error(), tok) || enrollwire.CodeOf(err) != "" {
+		t.Fatalf("a dead server: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := c.Trade(ctx, tok); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a cancelled call: %v", err)
+	}
+}
