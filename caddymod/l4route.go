@@ -32,9 +32,13 @@ package caddymod
 // back here for the same answer, again and again. The responder never
 // means this node by such an address (it answers LocalIP, loopback, for
 // that), but an owner address can go stale: a placement can still name an
-// address this node has since taken, as when a new pod gets an old pod's
-// IP. The connection is closed instead, like a name with no route.
-// Loopback stays allowed, since route 0 hands it to the HTTPS site.
+// address this node has since taken. The connection is closed instead,
+// like a name with no route. Loopback stays allowed, since route 0 hands
+// it to the HTTPS site.
+//
+// This covers owners known by IP (machine installs advertise one). An
+// owner known by name, as on the operator's Kubernetes clusters, comes as
+// a CNAME, and the proxy resolves it: that name is not checked here yet.
 
 import (
 	"context"
