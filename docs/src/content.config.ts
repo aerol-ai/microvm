@@ -74,6 +74,7 @@ const kubernetesPages = [
     ['security', 'Security'],
     ['pod-mode', 'Pod mode (no privileged pod)'],
     ['operations', 'Operate'],
+    ['remote-cell-keys', 'Remote cell signing keys'],
     ['kubectl', 'kubectl and agent-sandbox'],
   ].map(([id, label]) => link(`/kubernetes/${id}`, label)),
   { ...link('/kubernetes/values', 'Helm values'), reference: true },
