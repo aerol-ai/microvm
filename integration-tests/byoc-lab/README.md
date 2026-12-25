@@ -76,7 +76,8 @@ ticket, Bearer values, JWTs) are blanked out of everything kept.
 | `logs` | Not a check. Every B pod's and A server's log since the run began goes to `evidence/logs` in the state folder, tokens blanked out, and `lab.txt` notes each B pod's token and routing counters. Run it before `down`, which takes the logs with the clusters. |
 
 `check` runs every step but `upgrade`, which builds a second set of
-images and takes longer.
+images and takes longer. With B in pod mode (below), `previews` and
+`abandoned` print SKIP: pod mode has no edge.
 
 ## Delay and loss between the cells
 
@@ -92,6 +93,40 @@ BYOC_LAB_NETEM= integration-tests/byoc-lab/lab.sh /tmp/byoc-lab netem
 |---|---|
 | `netem` | Puts `BYOC_LAB_NETEM` (`tc netem` arguments) on each forwarder. A packet crosses a forwarder once each way, so `delay 20ms` adds 40 ms to a round trip. Empty takes it off. |
 | `latency` | `BYOC_LAB_SAMPLES` (20) creates through a B gateway, each with one command. It prints create and command p50 and p99, the capacity pushes A's leader took, refused pushes, failovers and B's "not leader" answers. It passes when every call worked, A took at least 80 % of one push per worker per 5 s, refused none, and nothing failed over. |
+
+## Pod mode in a long cut
+
+A customer whose cluster allows no privileged pod runs B in pod mode
+(plan Phase 6 item 5). Each sandbox is then a pod of its own. A sandbox
+with `failover.policy: recreate` holds a lease that its worker renews only
+when A's leader answers. On a remote cell the lease is 60 s, half the
+120 s dead-owner grace. When the link is down past the lease, toolboxd
+ends the sandbox so it never runs in two places. The sandbox comes back
+under its ID, fresh from its image, once the link is back. A sandbox with
+no policy has no lease and keeps running.
+
+Set up B in pod mode, then cut the link for each length below:
+
+```
+BYOC_LAB_INSTALL=pod HELM=/path/to/helm integration-tests/byoc-lab/lab.sh /tmp/byoc-lab up
+BYOC_LAB_CUT=20 integration-tests/byoc-lab/lab.sh /tmp/byoc-lab podcut
+BYOC_LAB_CUT=90 integration-tests/byoc-lab/lab.sh /tmp/byoc-lab podcut
+BYOC_LAB_CUT=180 integration-tests/byoc-lab/lab.sh /tmp/byoc-lab podcut
+BYOC_LAB_CUT=90 BYOC_LAB_CUT_MODE=drop integration-tests/byoc-lab/lab.sh /tmp/byoc-lab podcut
+```
+
+The pod-mode B uses kind's `runc` RuntimeClass, because kind has no
+gVisor. Pod mode has no edge, so `previews` and `abandoned` print SKIP.
+Each sandbox pod is pulled by B's own nodes, which pull nothing in the
+lab, so `up` loads the sandbox image (`BYOC_LAB_IMAGE`) into B first.
+
+| Step | What it checks |
+|---|---|
+| `podcut` | S1 (`failover.policy: recreate`) and S2 (no policy) are made, each with a file in it. S1's pod holds the 60 s lease and S2's pod none. The cut goes first in B's firewall chain, so open link sessions break too. `reject` sends a reset; `drop` makes a black hole. While the cut is on, a pod in B no longer reaches A's link. What passes depends on the cut's length. **A third of the lease or less (20 s):** S1 lives on, keeps its file and stays in the same pod. **The lease plus 5 s or more (90 s, 180 s):** S1's pod ends by its lease with exit 75 and toolboxd's `aerolvm:` message, 45-68 s into the cut. After the cut, S1 answers under its ID again within `BYOC_LAB_HEAL` (240 s), fresh with no file, from a new pod. **In between:** a NOTE, no PASS or FAIL. **Every length:** S2 runs through the cut in the same pod and keeps its file, and S1 never has two live pods at once. One exec on S2 through a B gateway, 10 s into the cut, goes in the report as a NOTE. |
+| `uncut` | Takes podcut's firewall rules off B's nodes, if a killed run left them on. A run that ends normally takes them off itself. |
+
+The 180 s cut runs past the 120 s grace: A sees every B worker die at
+once, and its brake holds the moves. The 90 s cut stays inside it.
 
 ## What it does not prove
 

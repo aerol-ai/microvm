@@ -62,6 +62,19 @@
 # wrong answer keep every pod's log in <state-dir>/evidence (see
 # "Per-pod evidence" below).
 #
+# Pod mode (plan Phase 6 item 5, ER20): BYOC_LAB_INSTALL=pod at up installs
+# B with install.mode pod (each sandbox a pod of its own, on the runc
+# RuntimeClass). Pod mode has no edge, so previews and abandoned print SKIP.
+#   podcut     a whole-data-plane cut of BYOC_LAB_CUT seconds (90): S1, a
+#              failover.policy=recreate sandbox, holds a pod lease its worker
+#              renews only when A's leader answers; S2 has none. A cut past
+#              the lease ends S1 (toolboxd, exit 75) and S1 then runs again
+#              under its ID, fresh from its image; a cut of a third of the
+#              lease or less ends nothing. S2 runs through any cut, its files
+#              kept. Never two live pods for S1 at once. BYOC_LAB_CUT_MODE
+#              reject (a reset) or drop (a black hole)
+#   uncut      takes podcut's cut off B's nodes, if a killed run left it on
+#
 # The spike's steps (Phase 1 item 0), run on cells that are up:
 #   netem      puts BYOC_LAB_NETEM (tc netem arguments, for example
 #              "delay 20ms loss 1%") between the cells, on each forwarder;
@@ -135,6 +148,15 @@ b_services=10.97.0.0/16
 die() { echo "lab.sh: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null || die "needs $1 on PATH"; }
 
+# B's install: default (privileged worker pods) or pod. up keeps it in
+# <state-dir>/install-mode, so a later run's steps go by the cell that is
+# up, not by this run's environment.
+install_mode="${BYOC_LAB_INSTALL:-default}"
+case "$install_mode" in default | pod) ;; *) die "BYOC_LAB_INSTALL is default or pod, got $install_mode" ;; esac
+b_mode() { cat "$sd/install-mode" 2>/dev/null || echo default; }
+# B's sandbox pods in pod mode (podMode.sandboxNamespace, the chart's default).
+SNS=aerolvm-sandboxes
+
 ka() { kubectl --kubeconfig "$sd/kubeconfig-$A" --context "kind-$A" "$@"; }
 kb() { kubectl --kubeconfig "$sd/kubeconfig-$B" --context "kind-$B" "$@"; }
 
@@ -154,19 +176,30 @@ step() {
 # or fails nothing.
 note() { echo "NOTE $1" | tee -a "$report"; }
 
+# skip <what>: a step this cell cannot run (pod mode has no edge). It
+# passes or fails nothing, and says why.
+skip() { echo "SKIP $1" | tee -a "$report"; }
+
 # j <python expression over d>: reads JSON on stdin.
 j() { python3 -c 'import json,sys
 d = json.load(sys.stdin)
 print(eval(sys.argv[1]))' "$1"; }
 
 touch "$sd/pf.pids"
-# shellcheck disable=SC2329 # run by the EXIT trap
+# shellcheck disable=SC2329 # run by on_exit, the EXIT trap
 stop_forwards() {
   local p
   while read -r p; do [[ -n "$p" ]] && kill "$p" 2>/dev/null || true; done <"$sd/pf.pids"
   : >"$sd/pf.pids"
 }
-trap stop_forwards EXIT
+# A run that stops inside podcut must not leave B cut off from A: every
+# later step would fail for a reason no step names.
+# shellcheck disable=SC2329 # run by the EXIT trap
+on_exit() {
+  stop_forwards
+  [[ ! -e "$sd/cut.on" ]] || cut_off || echo "lab.sh: podcut's cut may still be on: run lab.sh $sd uncut" >&2
+}
+trap on_exit EXIT
 
 # forward <a|b> <svc> <remote port> <local port> [<namespace>]: a
 # port-forward from this machine to a Service in $NS (or <namespace>),
@@ -241,10 +274,12 @@ reach() {
 }
 
 # api <a|b> <method> <path> [<body>]: a call to A's API or a B gateway.
+# api_max (120) bounds it in seconds: podcut's calls during and after a cut
+# must not hold its clock for two minutes each.
 api() {
   local port
   port="$(reach "$1")" || return 1
-  curl -s --max-time 120 -H "@$sd/auth-$1" -H 'Content-Type: application/json' -X "$2" "http://127.0.0.1:$port/v1$3" ${4:+-d "$4"}
+  curl -s --max-time "${api_max:-120}" -H "@$sd/auth-$1" -H 'Content-Type: application/json' -X "$2" "http://127.0.0.1:$port/v1$3" ${4:+-d "$4"}
 }
 
 # api_code <a|b> <method> <path>: as api, but prints only the HTTP status
@@ -634,25 +669,56 @@ install_b() {
   # the default 20% floor every create failed "at capacity" on a laptop
   # with 9% of it free. The floor guards a worker's own disk, which this
   # lab does not test.
-  for _ in $(seq 1 30); do
-    printf 'apiVersion: cert-manager.io/v1\nkind: ClusterIssuer\nmetadata: {name: byoc-lab}\nspec: {selfSigned: {}}\n' |
-      kb apply -f - >/dev/null 2>&1 && break
-    sleep 2
-  done
+  # Pod mode (BYOC_LAB_INSTALL=pod) takes neither the edge nor
+  # extraEgressCIDRs (the chart refuses both: _podmode.tpl), and needs
+  # neither: its worker pod has no egress NetworkPolicy, so it reaches the
+  # join forwarder as it is. Its sandboxes are pods on kind's runc
+  # RuntimeClass (kind has no gVisor), each worker placing up to its
+  # pool's quota, as scripts/k8s-dev.sh's pod-mode cell does.
+  local mode_vals pool_vals=""
+  if [[ "$install_mode" == pod ]]; then
+    printf 'apiVersion: node.k8s.io/v1\nkind: RuntimeClass\nmetadata: {name: runc}\nhandler: runc\n' | kb apply -f - >/dev/null
+    # A pod-mode sandbox is a pod, so B's own node pulls its image. In a
+    # lab run that pull failed: the node's DNS lookup of the registry got
+    # "write: operation not permitted". Load the image, as the lab does
+    # Dex's and the probe's, and the pod's IfNotPresent takes it.
+    docker image inspect "$sandbox_image" >/dev/null 2>&1 || docker pull -q "$sandbox_image" >/dev/null || die "pulling $sandbox_image"
+    kind load docker-image --name "$B" "$sandbox_image" >/dev/null || die "loading $sandbox_image into $B"
+    mode_vals="install:
+  mode: pod
+podMode:
+  runtimeClasses: { docker: runc, gvisor: null }
+  allowRunc: true
+  networkPolicyEnforced: true
+worker:
+  diskFloorRatio: \"0\"
+  defaultRuntime: docker
+  agent:
+    resources: { requests: { cpu: 100m, memory: 256Mi }, limits: { cpu: \"1\", memory: 1Gi } }"
+    pool_vals="
+      quota: { cpu: 2, memoryGiB: 4 }"
+  else
+    for _ in $(seq 1 30); do
+      printf 'apiVersion: cert-manager.io/v1\nkind: ClusterIssuer\nmetadata: {name: byoc-lab}\nspec: {selfSigned: {}}\n' |
+        kb apply -f - >/dev/null 2>&1 && break
+      sleep 2
+    done
+    mode_vals="worker: { diskFloorRatio: \"0\" }
+networkPolicy:
+  extraEgressCIDRs: [\"$join/32\"]
+edge:
+  enabled: true
+  domain: $domain
+  certManager: { issuerRef: { name: byoc-lab, kind: ClusterIssuer } }
+  service: { type: ClusterIP }"
+  fi
   dex_up
   identity_file "$NS"
   cat >"$sd/values-b.yaml" <<VALUES
 mode: cluster
 privilegeMode: single
 identity: { enabled: true, file: { existingConfigMap: byoc-lab-identity } }
-worker: { diskFloorRatio: "0" }
-networkPolicy:
-  extraEgressCIDRs: ["$join/32"]
-edge:
-  enabled: true
-  domain: $domain
-  certManager: { issuerRef: { name: byoc-lab, kind: ClusterIssuer } }
-  service: { type: ClusterIP }
+$mode_vals
 cluster:
   zones: [z-a]
   gateways:
@@ -662,7 +728,7 @@ cluster:
   workerPools:
     - name: general
       runtimes: [runc]
-      machine: { cpu: 4, memoryGiB: 8 }
+      machine: { cpu: 4, memoryGiB: 8 }$pool_vals
       minWorkers: $b_workers
       maxWorkers: 3
       headroomPercent: 0
@@ -694,6 +760,7 @@ up() {
   need docker; need kind; need kubectl; need curl; need python3; need htpasswd; need "$helm"
   "$helm" version --template '{{.Version}}' | grep -Eq '^v3\.([89]|[1-9][0-9])\.' || die "needs Helm 3.8 or later (HELM=...)"
   : >"$report"
+  echo "$install_mode" >"$sd/install-mode"
   # A new cell A has a new admin token, and a new cell B a new signer
   # Secret: never use the last run's tokens.
   rm -f "$sd/auth-a" "$sd/auth-b" "$sd/auth-b.new" "$sd/auth-dex"
@@ -708,7 +775,7 @@ up() {
   firewall
   enroll
   install_b
-  step 0 "up: cell A (controlOnly) and cell B (remote) are Ready"
+  step 0 "up: cell A (controlOnly) and cell B (remote, $install_mode install) are Ready"
   auth b || rc=1
   step "$rc" "up: B's admin signed in through Dex and made B's first API token at a B gateway"
   ((rc)) || gate_snap after-mint
@@ -1113,6 +1180,10 @@ workers_serving() {
 # B's edge with the name pinned to the port-forward.
 check_previews() {
   local id url host out="" rc=0 since
+  if [[ "$(b_mode)" == pod ]]; then
+    skip "previews: pod mode has no edge, so no sandbox links (issue #2127)"
+    return 0
+  fi
   since="$(date -u +%FT%TZ)"
   id="$(create)" || { step 1 "previews: a create for the preview" "$id"; return 0; }
   serve "$id" srv
@@ -1146,6 +1217,10 @@ check_previews() {
 # notes how long it still ran after the 204.
 check_abandoned() {
   local id owner code end lines rc url host out node pod ready t0 seen=0 probe errs=0
+  if [[ "$(b_mode)" == pod ]]; then
+    skip "abandoned: it reads the sandbox through its preview URL, and pod mode has no edge (issue #2127)"
+    return 0
+  fi
   id="$(create)" || { step 1 "abandoned: a sandbox to leave behind" "$id"; return 0; }
   owner="$(api b GET "/cluster/placements/$id" | j "d['owner']['node_id']" 2>/dev/null || true)"
   if [[ -z "$owner" ]]; then
@@ -1687,6 +1762,269 @@ check_upgrade() {
   create_within 120 "upgrade: after the rollout"
 }
 
+# cut_on <reject|drop>: B loses A, as when the customer's network to Aerol
+# goes down. On each of B's nodes, TCP from B to the three forwarders is
+# refused (reject: a reset, as a firewall that refuses) or dropped (drop:
+# nothing comes back, as a black hole). The rules go first in BYOC-LAB,
+# before its ESTABLISHED rule, so the gateways' open link sessions are cut
+# too, not only new ones. Each carries the comment byoc-lab-podcut, which
+# cut_off takes them off by. <state-dir>/cut.on says a cut may be on.
+cut_on() {
+  local node n ip ips="" target="REJECT --reject-with tcp-reset"
+  [[ "$1" == drop ]] && target=DROP
+  for n in link join api; do ips+=" $(node_ip "byoc-edge-$n")"; done
+  echo "$1" >"$sd/cut.on"
+  for node in $(kind get nodes --name "$B"); do
+    {
+      echo 'set -e'
+      for ip in $ips; do
+        echo "iptables -w 30 -I BYOC-LAB 1 -d $ip/32 -p tcp -m comment --comment byoc-lab-podcut -j $target"
+      done
+    } | docker exec -i "$node" bash || return 1
+  done
+}
+
+# cut_off: takes every byoc-lab-podcut rule off B's nodes, then reads each
+# node's chain back. Fails when one is left. Safe to run with none on.
+cut_off() {
+  local node left=0
+  for node in $(kind get nodes --name "$B" 2>/dev/null); do
+    # shellcheck disable=SC2016 # expanded on the node, not here
+    echo 'iptables -w 30 -S BYOC-LAB | grep -- "--comment byoc-lab-podcut" | sed "s/^-A /-D /" | while read -r r; do iptables -w 30 $r; done' |
+      docker exec -i "$node" bash >/dev/null 2>&1 || true
+    docker exec "$node" iptables -w 30 -S BYOC-LAB 2>/dev/null | grep -q byoc-lab-podcut && left=1
+  done
+  ((left == 0)) || return 1
+  rm -f "$sd/cut.on"
+}
+
+# sb_pods <id>...: one line per pod of those sandboxes in B's sandbox
+# namespace, "<id> <uid> <state> <lease ms> <exit> <message>", then "read
+# ok". A failed read prints no "read ok", so it is never taken for "no
+# pod". A pod is a sandbox's by its aerolvm.io/sandbox-id annotation (its
+# name is the ID with a number after it). state: live (Pending or Running,
+# no container ended), ended (a container's own record shows its end: the
+# kubelet writes it a moment before the pod's phase) or deleting. lease ms:
+# the pod's SB_POD_LEASE_MS, "-" for a pod with no lease. The message is
+# the termination message's first line, spaces as "_".
+sb_pods() {
+  kb -n "$SNS" get pods -o json --request-timeout=10s 2>/dev/null | python3 -c '
+import json, sys
+ids = sys.argv[1:]
+try:
+    items = json.load(sys.stdin)["items"]
+except Exception:
+    sys.exit(1)
+for p in items:
+    m, s = p["metadata"], p.get("status", {})
+    sid = m.get("annotations", {}).get("aerolvm.io/sandbox-id", "")
+    if not sid:
+        sid = next((i for i in ids if m["name"] == i or m["name"].startswith(i + "-")), "")
+    if sid not in ids:
+        continue
+    env = {e["name"]: e.get("value") for c in p["spec"]["containers"] for e in c.get("env", [])}
+    state, code, msg = "live", "-", "-"
+    for c in s.get("containerStatuses", []):
+        t = c.get("state", {}).get("terminated")
+        if t:
+            state, code = "ended", str(t.get("exitCode"))
+            msg = ((t.get("message") or "-").splitlines() or ["-"])[0][:80].replace(" ", "_")
+            break
+    if state == "live" and m.get("deletionTimestamp"):
+        state = "deleting"
+    elif state == "live" and s.get("phase") not in ("Pending", "Running"):
+        state = "ended"
+    print(sid, m["uid"], state, env.get("SB_POD_LEASE_MS") or "-", code, msg)
+print("read ok")' "$@"
+}
+
+# field <id|uid> <value> <n> <lines>: field n of the first sb_pods line whose
+# id (field 1) or uid (field 2) is value; for id, live pods only.
+field() {
+  if [[ "$1" == id ]]; then
+    awk -v v="$2" -v n="$3" '$1 == v && $3 == "live" { print $n; exit }' <<<"$4"
+  else
+    awk -v v="$2" -v n="$3" '$2 == v { print $n; exit }' <<<"$4"
+  fi
+}
+
+# podcut (plan Phase 6 item 5 and 5.5, ER20): what a pod-mode data plane
+# does when its whole link to the cell is down. S1 has failover.policy
+# recreate, so its pod holds a lease (SB_POD_LEASE_MS) that its worker
+# renews only after A's leader answers an ownership read; a remote worker
+# reaches the leader only through a gateway's link, so a cut stops the
+# renewals, and toolboxd ends S1 when the lease runs out (exit 75), so it
+# never runs in two places. S2 has no policy and no lease.
+#
+# What the step expects comes from the lease S1's pod holds (60 s on a
+# remote cell: SB_DEAD_OWNER_GRACE 120 s there, the lease half of it):
+#   - a cut of a third of the lease or less: S1 lives on, its files kept
+#     (a renewal read lands before its lease runs out);
+#   - a cut of the lease plus 5 s or more: S1's pod ends by its lease,
+#     between 3/4 of the lease and the lease plus a tenth plus 2 s into the
+#     cut (45-68 s for 60 s): the last good read came at most lease/5
+#     before the cut, and its grant runs one lease less lease/64; an end
+#     before that is a bug too. When the link is back, S1 answers under
+#     its ID again, fresh from its image (no files), from a new pod;
+#   - between the two: a NOTE of what happened, no PASS or FAIL;
+#   - S2 runs through any cut: the same pod, its files kept;
+#   - never two live pods for S1 at once (one read a second, so a shorter
+#     overlap goes unseen).
+# BYOC_LAB_CUT (90) is the cut's length in seconds, BYOC_LAB_CUT_MODE
+# reject or drop, BYOC_LAB_HEAL (240) how long S1 and S2 may take to answer
+# after the cut. Calls through B during the cut are notes, not checks:
+# what a gateway serves while cut off is Phase 3 item 6's.
+check_podcut() {
+  local cut="${BYOC_LAB_CUT:-90}" how="${BYOC_LAB_CUT_MODE:-reject}" heal="${BYOC_LAB_HEAL:-240}"
+  local s1 s2 id mark out rc u1 u2 lease l2 lease_s expect lo hi t0 t_heal end live1 max1=0 reads=0 fails=0
+  local ended="" end_at="" s2_bad="" asked=0 back1="" back2="" new1="" during
+  if [[ "$(b_mode)" != pod ]]; then
+    step 1 "podcut: cell B runs in pod mode" "B is a $(b_mode) install: run up with BYOC_LAB_INSTALL=pod"
+    return 0
+  fi
+  case "$how" in reject | drop) ;; *) die "BYOC_LAB_CUT_MODE is reject or drop, got $how" ;; esac
+  mark="podcut-$RANDOM$RANDOM"
+  s1="$(create ',"failover":{"policy":"recreate"}')" || { step 1 "podcut: a recreate-policy sandbox (S1)" "$s1"; return 0; }
+  if ! s2="$(create)"; then
+    step 1 "podcut: a sandbox with no policy (S2)" "$s2"
+    api b DELETE "/sandboxes/$s1" >/dev/null || true
+    return 0
+  fi
+  rc=0
+  for id in "$s1" "$s2"; do
+    out="$(run "$id" "echo $mark >/tmp/podcut-mark && echo marked-\$((40+2))")"
+    grep -q marked-42 <<<"$out" || rc=1
+  done
+  step "$rc" "podcut: S1 ($s1, failover recreate) and S2 ($s2, no policy) made and given a file through a B gateway" "$out"
+  out="$(sb_pods "$s1" "$s2" || true)"
+  u1="$(field id "$s1" 2 "$out")" lease="$(field id "$s1" 4 "$out")"
+  u2="$(field id "$s2" 2 "$out")" l2="$(field id "$s2" 4 "$out")"
+  rc=0
+  [[ -n "$u1" && -n "$u2" && "$lease" =~ ^[0-9]+$ && "$l2" == - ]] || rc=1
+  step "$rc" "podcut: S1's pod holds a lease and S2's pod none" "S1 pod ${u1:-none} lease ${lease:-none} ms; S2 pod ${u2:-none} lease ${l2:-none}"
+  if [[ "$rc" != 0 ]]; then
+    for id in "$s1" "$s2"; do api b DELETE "/sandboxes/$id" >/dev/null || true; done
+    return 0
+  fi
+  rc=0
+  [[ "$lease" == 60000 ]] || rc=1
+  step "$rc" "podcut: the lease is the remote cell's 60 s (half its 120 s dead-owner grace)" "$lease ms"
+  lease_s=$((lease / 1000))
+  lo=$((lease_s * 3 / 4)) hi=$((lease_s + lease_s / 10 + 2))
+  if ((cut * 3 <= lease_s)); then
+    expect=survive
+  elif ((cut >= lease_s + 5)); then
+    expect=end
+  else
+    expect=either
+  fi
+
+  cut_on "$how" || { step 1 "podcut: the cut goes on B's nodes"; cut_off || true; return 0; }
+  t0=$SECONDS
+  out="$(probe "$(node_ip byoc-edge-link)" 443)"
+  rc=0
+  grep -q ':443 no$' <<<"$out" || rc=1
+  step "$rc" "podcut: with the cut on ($how), a pod in B no longer reaches A's link on 443" "$(tr '\n' ' ' <<<"$out")"
+  while ((SECONDS - t0 < cut)); do
+    if out="$(sb_pods "$s1" "$s2")" && [[ "$(tail -n 1 <<<"$out")" == "read ok" ]]; then
+      reads=$((reads + 1))
+      live1="$(awk -v v="$s1" '$1 == v && $3 == "live"' <<<"$out" | wc -l | tr -d ' ')"
+      ((live1 <= max1)) || max1="$live1"
+      if [[ -z "$end_at" ]]; then
+        if [[ -z "$(field uid "$u1" 3 "$out")" ]]; then
+          ended=gone end_at=$((SECONDS - t0))
+        elif [[ "$(field uid "$u1" 3 "$out")" != live ]]; then
+          ended="$(field uid "$u1" 3 "$out") $(field uid "$u1" 5 "$out") $(field uid "$u1" 6 "$out")" end_at=$((SECONDS - t0))
+        fi
+      fi
+      if [[ -z "$s2_bad" && "$(field uid "$u2" 3 "$out")" != live ]]; then
+        s2_bad="its pod ${u2} is $(field uid "$u2" 3 "$out" | grep . || echo gone) $((SECONDS - t0)) s into the cut"
+      fi
+    else
+      fails=$((fails + 1))
+    fi
+    # Once, 10 s in: well before S1's lease could run out, so its bounded
+    # wait never hides S1's end from the reads above.
+    if ((asked == 0 && SECONDS - t0 >= 10)); then
+      asked=1 end=$SECONDS
+      during="$(api_max=15 run "$s2" "echo during-\$((40+2))")"
+      if grep -q during-42 <<<"$during"; then during="during-42"; else during="$(printf '%s' "${during:-nothing}" | cut -c1-160)"; fi
+      note "podcut: an exec on S2 through a B gateway $((end - t0)) s into the cut answered in $((SECONDS - end)) s: $during"
+    fi
+    sleep 1
+  done
+  rc=0
+  cut_off || rc=1
+  t_heal=$SECONDS
+  step "$rc" "podcut: the cut is off again after $((t_heal - t0)) s" "$([[ "$rc" == 0 ]] || echo "rules left on B's nodes: run lab.sh $sd uncut")"
+
+  case "$expect" in
+    end)
+      rc=0
+      [[ "$ended" == "ended 75 aerolvm:"* ]] && ((end_at >= lo && end_at <= hi)) || rc=1
+      step "$rc" "podcut: S1's pod ended by its lease (exit 75, toolboxd's aerolvm: message) $lo-$hi s into a $cut s cut" "${ended:-it did not end}${end_at:+, $end_at s into the cut}"
+      ;;
+    survive)
+      rc=0
+      [[ -z "$end_at" ]] || rc=1
+      step "$rc" "podcut: S1's pod lived through a $cut s cut (a third of its lease or less)" "${ended:-no end}${end_at:+, $end_at s into the cut}"
+      ;;
+    either)
+      note "podcut: a $cut s cut sits between a third of the lease and the lease plus 5 s: S1's pod ${ended:-did not end}${end_at:+, $end_at s into the cut}"
+      ;;
+  esac
+  rc=0
+  [[ -z "$s2_bad" ]] || rc=1
+  step "$rc" "podcut: S2's pod ran through the cut (the same UID, no end)" "${s2_bad:-pod $u2}"
+
+  # After the cut: each answers again within BYOC_LAB_HEAL. S1's word says
+  # whether its file is there (kept) or not (fresh); the shell works it out,
+  # so the answer is not the command.
+  end=$((SECONDS + heal))
+  while ((SECONDS < end)) && [[ -z "$back1" || -z "$back2" ]]; do
+    if out="$(sb_pods "$s1")" && [[ "$(tail -n 1 <<<"$out")" == "read ok" ]]; then
+      live1="$(awk -v v="$s1" '$1 == v && $3 == "live"' <<<"$out" | wc -l | tr -d ' ')"
+      ((live1 <= max1)) || max1="$live1"
+    fi
+    if [[ -z "$back2" ]]; then
+      out="$(api_max=20 run "$s2" 'cat /tmp/podcut-mark')"
+      [[ "$out" == *"$mark"* ]] && back2=$((SECONDS - t_heal))
+    fi
+    if [[ -z "$back1" ]]; then
+      out="$(api_max=20 run "$s1" "test -e /tmp/podcut-mark && echo kept-\$((40+2)) || echo fresh-\$((40+2))")"
+      case "$out" in
+        *fresh-42*) back1="fresh $((SECONDS - t_heal))" ;;
+        *kept-42*) back1="kept $((SECONDS - t_heal))" ;;
+      esac
+    fi
+    [[ -n "$back1" && -n "$back2" ]] || sleep 3
+  done
+  out="$(sb_pods "$s1" || true)"
+  new1="$(field id "$s1" 2 "$out")"
+  rc=0
+  case "$expect" in
+    end)
+      [[ "$back1" == fresh* && -n "$new1" && "$new1" != "$u1" ]] || rc=1
+      step "$rc" "podcut: after the cut S1 answers under its ID again, fresh from its image, from a new pod" "${back1:-no answer in $heal s}${back1:+ s after the cut}; pod ${new1:-none} (was $u1)"
+      ;;
+    survive)
+      [[ "$back1" == kept* && "$new1" == "$u1" ]] || rc=1
+      step "$rc" "podcut: after a short cut S1 answers with its file, from the same pod" "${back1:-no answer in $heal s}${back1:+ s after the cut}; pod ${new1:-none} (was $u1)"
+      ;;
+    either)
+      note "podcut: after the cut S1 answered ${back1:-nothing in $heal s}${back1:+ s after the cut}, from pod ${new1:-none} (was $u1)"
+      ;;
+  esac
+  rc=0
+  [[ -n "$back2" && "$(field id "$s2" 2 "$(sb_pods "$s2" || true)")" == "$u2" ]] || rc=1
+  step "$rc" "podcut: after the cut S2 answers with its file, from the same pod" "${back2:-no answer in $heal s}${back2:+ s after the cut}"
+  rc=0
+  ((max1 <= 1)) || rc=1
+  step "$rc" "podcut: never two live pods for S1 at once" "at most $max1; $reads reads in the cut, one a second, $fails failed"
+  echo "MEASURE podcut ($how, $cut s cut, lease $lease_s s): S1 ${ended:-did not end}${end_at:+ at $end_at s}; after the cut S1 ${back1:-no answer}, S2 ${back2:-no answer} s" | tee -a "$report"
+  for id in "$s1" "$s2"; do api b DELETE "/sandboxes/$id" >/dev/null || true; done
+}
+
 down() {
   local c n
   for n in link join api; do docker rm -f "byoc-edge-$n" >/dev/null 2>&1 || true; done
@@ -1713,6 +2051,8 @@ for s in "$@"; do
     upgrade) check_upgrade ;;
     netem) netem ;;
     latency) check_latency ;;
+    podcut) check_podcut ;;
+    uncut) cut_off || die "a podcut rule is still on one of B's nodes" ;;
     down) down ;;
     *) usage ;;
   esac
