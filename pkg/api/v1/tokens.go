@@ -70,6 +70,46 @@ func (h *handlers) revokeToken(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// tokenUncarryRequest is the body of POST /v1/cluster/tokens/uncarry: the
+// token ids to lift from the carry of the current cell generation, or all.
+type tokenUncarryRequest struct {
+	IDs []string `json:"ids,omitempty"`
+	All bool     `json:"all,omitempty"`
+}
+
+// tokenUncarryResponse is the cell's uncarry record after the call: every
+// id lifted in this cell generation so far, or all.
+type tokenUncarryResponse struct {
+	GenerationID string   `json:"generation_id"`
+	All          bool     `json:"all"`
+	IDs          []string `json:"ids"`
+}
+
+// clusterUncarryTokens lifts tokens from the carry a restore left on every
+// worker and gateway (service.UncarryAPITokens). A cluster admin route,
+// not in the SDKs, like the other /v1/cluster admin routes: the CLI calls
+// it (aerolvm token uncarry). Sent on to a server like any token write.
+func (h *handlers) clusterUncarryTokens(w http.ResponseWriter, r *http.Request) {
+	if h.refuseNodeTokenWrite(w, r, "a token uncarry") || h.forwardTokenWrite(w, r) {
+		return
+	}
+	var req tokenUncarryRequest
+	if err := apihttp.DecodeJSON(w, r, &req); err != nil {
+		apihttp.WriteError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	rec, err := h.deps.Service.UncarryAPITokens(r.Context(), req.IDs, req.All)
+	if err != nil {
+		apihttp.WriteStoreAwareError(h.deps.Logger, w, err)
+		return
+	}
+	out := tokenUncarryResponse{GenerationID: rec.GenerationID, All: rec.All, IDs: rec.IDs}
+	if out.IDs == nil {
+		out.IDs = []string{}
+	}
+	apihttp.WriteJSON(w, http.StatusOK, out)
+}
+
 // tokenWritePeerChecker is the role binding for token writes
 // (Cluster.IsTokenWritePeer): servers.
 type tokenWritePeerChecker interface {

@@ -19,6 +19,7 @@ type fakeTokenAPI struct {
 	mu       sync.Mutex
 	tokens   map[string]models.APIToken
 	revoked  []string
+	uncarry  []map[string]any
 	lastBody models.CreateAPITokenRequest
 	status   int // forced status for every call, when set
 }
@@ -69,6 +70,17 @@ func (f *fakeTokenAPI) serve(w http.ResponseWriter, r *http.Request) {
 			out.Tokens = append(out.Tokens, tok)
 		}
 		_ = json.NewEncoder(w).Encode(out)
+	case r.Method == http.MethodPost && r.URL.Path == "/v1/cluster/tokens/uncarry":
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		f.uncarry = append(f.uncarry, req)
+		ids := []string{}
+		if raw, ok := req["ids"].([]any); ok {
+			for _, id := range raw {
+				ids = append(ids, id.(string))
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"generation_id": "gen-b", "all": req["all"], "ids": ids})
 	case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/tokens/"):
 		id := strings.TrimPrefix(r.URL.Path, "/v1/tokens/")
 		delete(f.tokens, id)
@@ -173,13 +185,17 @@ func TestTokenUsageErrors(t *testing.T) {
 		{[]string{"token", "revoke"}, "expected one token id"},
 		{[]string{"token", "revoke", "tok_short"}, "is not a token id"},
 		{[]string{"token", "revoke", "--bogus"}, "bogus"},
+		{[]string{"token", "uncarry"}, "expected token ids"},
+		{[]string{"token", "uncarry", "--all", "tok_aaaaaaaaaaaa"}, "not both"},
+		{[]string{"token", "uncarry", "tok_short"}, "is not a token id"},
+		{[]string{"token", "uncarry", "--bogus"}, "bogus"},
 	}
 	for _, tc := range cases {
 		if code := h.run(tc.args...); code != exitUsage || !strings.Contains(h.stderr.String(), tc.want) {
 			t.Errorf("%v = %d, stderr %q; want usage naming %q", tc.args, code, h.stderr.String(), tc.want)
 		}
 	}
-	if f.lastBody.Name != "" || len(f.revoked) != 0 {
+	if f.lastBody.Name != "" || len(f.revoked) != 0 || len(f.uncarry) != 0 {
 		t.Fatal("a usage error never reaches sandboxd")
 	}
 }
@@ -232,5 +248,31 @@ func TestTokenAPIBodies(t *testing.T) {
 	}
 	if teamWords("*") != "every team" || teamWords("x") != "team x" {
 		t.Fatal("teamWords")
+	}
+}
+
+// TestTokenUncarry: ids (or a pasted token) and --all reach the cluster
+// route; the note names the generation; --json prints the record.
+func TestTokenUncarry(t *testing.T) {
+	h, f := newTokenHarness(t)
+	tok, _ := identitywire.NewAPIToken(nil)
+	if code := h.run("token", "uncarry", tok.Plaintext(), "tok_aaaaaaaaaaaa"); code != exitOK || !strings.Contains(h.stderr.String(), "2 token(s)") || !strings.Contains(h.stderr.String(), "gen-b") {
+		t.Fatalf("uncarry ids = %d %s", code, h.stderr.String())
+	}
+	if ids, _ := f.uncarry[0]["ids"].([]any); len(ids) != 2 || ids[0] != tok.ID {
+		t.Fatalf("ids on the wire = %v", f.uncarry[0])
+	}
+	if code := h.run("token", "uncarry", "--all"); code != exitOK || !strings.Contains(h.stderr.String(), "every token") {
+		t.Fatalf("uncarry --all = %d %s", code, h.stderr.String())
+	}
+	if _, sent := f.uncarry[1]["ids"]; sent || f.uncarry[1]["all"] != true {
+		t.Fatalf("--all on the wire = %v", f.uncarry[1])
+	}
+	if code := h.run("token", "uncarry", "--all", "--json"); code != exitOK || !strings.Contains(h.stdout.String(), `"generation_id": "gen-b"`) || !strings.Contains(h.stdout.String(), `"ids": []`) {
+		t.Fatalf("--json = %d %s", code, h.stdout.String())
+	}
+	f.status = http.StatusServiceUnavailable
+	if code := h.run("token", "uncarry", "--all"); code == exitOK {
+		t.Fatal("a refused uncarry exited 0")
 	}
 }

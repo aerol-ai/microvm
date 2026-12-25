@@ -526,13 +526,15 @@ SB_API_TOKEN=$(aerolvm auth token) python agent.py
 aerolvm token create --name ci-deploy --role runner --team payments --expires-in 90d
 aerolvm token list
 aerolvm token revoke tok_7Hq2aBcDeFgH
+aerolvm token uncarry tok_7Hq2aBcDeFgH
 ```
 
 - **`create`** prints the new token on stdout, and only this once. Store it right away. All four flags are required. `--team '*'` means every team, and `auditor` and `admin` need it.
 - **`--role enrollment`** (with `--team '*'`) makes a remote install's [enrollment credential](/cluster/security/#the-enrollment-credential). It can only make worker and ingress join tokens, read the members and the upgrade, and run node steps on that install's own nodes.
 - **`list`** shows each token's ID, name, role, team, expiry and creator. It never shows a secret.
 - **`revoke`** takes the ID (`tok_…`) or the token itself. It succeeds even when the token is already gone. Every server stops accepting it within seconds.
-- `create` and `revoke` need an admin. `list` needs an auditor or an admin.
+- **`uncarry`** is only for a cluster restored from a backup. After such a restore, every worker and gateway keeps refusing the tokens it saw revoked after the backup, even if the restored list has them again. `uncarry` takes the IDs to allow again, or `--all`. A token works again only if the restored list has it. Running it twice is safe. See [cell generation](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md).
+- `create`, `revoke` and `uncarry` need an admin. `list` needs an auditor or an admin.
 
 The server needs `SB_IDENTITY_ENABLED=true` to accept the tokens it creates. See [SSO](/enterprise/sso/#give-a-service-its-own-token).
 
@@ -769,7 +771,7 @@ Every command is an ordinary API call, so the SDKs do the same. This is [Your fi
   </TabItem>
 </Tabs>
 
-`aerolvm whoami` and `aerolvm token` are `whoami()` and `tokens` in every SDK. See [SSO](/enterprise/sso/).
+`aerolvm whoami` and `aerolvm token` are `whoami()` and `tokens` in every SDK. See [SSO](/enterprise/sso/). `aerolvm token uncarry` is CLI and API only: no SDK has a method for it, as for the other `/v1/cluster` admin calls.
 
 ## Next steps
 
