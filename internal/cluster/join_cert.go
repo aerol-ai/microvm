@@ -71,6 +71,9 @@ func (c *Cluster) JoinByCert(ctx context.Context, leaf *x509.Certificate, req Jo
 	if !c.cfg.ClusterExternalCA {
 		return JoinResponse{}, ErrJoinByCertOff
 	}
+	if c.cellGenerationMarkerPending() {
+		return JoinResponse{}, ErrCellGenerationPending
+	}
 	nodeID, role, err := certJoinIdentity(leaf)
 	if err != nil {
 		return JoinResponse{}, err

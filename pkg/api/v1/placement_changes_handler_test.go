@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -72,6 +73,52 @@ func TestClusterInternalPlacementChangesHandler(t *testing.T) {
 		if rr.Code != http.StatusBadRequest {
 			t.Errorf("%s: status = %d, want 400", bad, rr.Code)
 		}
+	}
+}
+
+// genStubCluster is a server whose cell generation id is id.
+type genStubCluster struct {
+	changesStubCluster
+	id string
+}
+
+func (c *genStubCluster) CellGenerationServing() (cluster.CellGeneration, bool, bool) {
+	return cluster.CellGeneration{ID: c.id}, c.id != "", true
+}
+
+// A long-poll parked across a restore's new id answers 503: what it read
+// may be the new history, under the node's old id (design note 2.2 rule
+// 6). A read is simply read again. With the id unchanged, or for a call
+// from no node of this build, it answers as before.
+func TestClusterInternalPlacementChangesRefusesAMovedGeneration(t *testing.T) {
+	a, b := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	cases := []struct {
+		name   string
+		start  string
+		now    string
+		status int
+	}{
+		{"moved under the read", a, b, http.StatusServiceUnavailable},
+		{"unchanged", a, a, http.StatusOK},
+		{"a call without the header", "", b, http.StatusOK},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &genStubCluster{changesStubCluster: changesStubCluster{Noop: cluster.NewNoop("srv", "", "")}, id: tc.now}
+			h := placementChangesHandlers(t, stub)
+			req := httptest.NewRequest(http.MethodGet, cluster.PublicInternalPlacementChangesPath+"?since=40", nil)
+			if tc.start != "" {
+				req = req.WithContext(cluster.ContextWithCellGenerationStart(req.Context(), tc.start))
+			}
+			rr := httptest.NewRecorder()
+			h.clusterInternalPlacementChanges(rr, req)
+			if rr.Code != tc.status {
+				t.Fatalf("status = %d, want %d (%s)", rr.Code, tc.status, rr.Body.String())
+			}
+			if tc.status == http.StatusServiceUnavailable && rr.Header().Get("Retry-After") == "" {
+				t.Fatal("a 503 with no Retry-After")
+			}
+		})
 	}
 }
 

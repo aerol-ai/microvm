@@ -202,6 +202,24 @@ type DrainStateResponse struct {
 // capacity heartbeats, and delegates every authoritative placement read/write
 // to server-role nodes.
 type Agent struct {
+	// cellGen is the cell generation id this node confirmed and its
+	// node-wide hold (cell_generation_node.go); cellGenStop stops the
+	// start probe.
+	cellGen     *nodeCellGeneration
+	cellGenStop context.CancelFunc
+	// followersStop ends the cell generation follower loop
+	// (cell_generation_followers.go).
+	followersStop func()
+	// marksMu orders the placement high-water mark resets against reads
+	// that began before one; marksEpoch counts the resets. marksEpoch is
+	// written under marksMu and read without it: a placement read takes it
+	// before it asks (every routed call reads a placement), and only a raise
+	// takes the lock.
+	marksMu    sync.Mutex
+	marksEpoch atomic.Uint64
+	// placementViewResets counts resets the placement view has finished
+	// (PlacementViewResets).
+	placementViewResets atomic.Uint64
 	// drained caches the control plane's drained set (drained_nodes.go).
 	drained drainedNodesCache
 	// activeVersion caches the control plane's active cluster version
@@ -270,6 +288,10 @@ type Agent struct {
 	// the peer's certificate (ServerClientForPeer): for the calls only a
 	// server may answer, never one a member merely claims in gossip.
 	serverClients peerClientCache
+	// gatewayClients are peerClients that require the ingress role in the
+	// peer's certificate (IngressClientForPeer): the calls only a remote
+	// cell's gateways answer (gateway_calls.go).
+	gatewayClients peerClientCache
 	// dataPlane binds a dial to a worker or a gateway to that role in the
 	// peer's certificate (peer_dial.go); nil without role pins.
 	dataPlane *dataPlanePeers
@@ -328,7 +350,7 @@ type Agent struct {
 	ownedRecoveryCursor string
 }
 
-func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter) (*Agent, error) {
+func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter, opts ...Option) (*Agent, error) {
 	if !cfg.EnableCluster {
 		return nil, errors.New("cluster.NewAgent: cfg.EnableCluster is false; use NewNoop")
 	}
@@ -359,8 +381,14 @@ func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitte
 	if commitTimeout <= 0 {
 		commitTimeout = 5 * time.Second
 	}
+	// The confirmed id before any call goes out: every call carries it.
+	cellGen, err := loadNodeCellGeneration(context.Background(), buildOptions(opts).genStore)
+	if err != nil {
+		return nil, fmt.Errorf("cluster.NewAgent: %w", err)
+	}
 
 	a := &Agent{
+		cellGen:       cellGen,
 		cfg:           cfg,
 		logger:        logger,
 		nodeID:        nodeID,
@@ -450,6 +478,12 @@ func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitte
 	if a.internalServer != nil {
 		a.internalServer.SetPeerAuthorizer(a.peerAuthorizer(gn))
 	}
+	// Subscribed before anything can confirm an id, so no reset is missed;
+	// handled once the followers below exist.
+	genEvents, genUnsubscribe := a.cellGen.subscribe()
+	// A node with no id asks the leader for one before its loops' first
+	// calls do (design note 2.3, P3-4).
+	a.startCellGenerationProbe()
 	// Worker/ingress nodes own sandboxes too. Without this loop a placement
 	// reassigned to a dedicated worker is never materialized by anything:
 	// the only automatic recreation loop belonged to *Cluster, and pkg/daemon's
@@ -457,6 +491,7 @@ func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitte
 	a.startOwnerWatcher()
 	a.startPlacementFeed()
 	a.startDenyMirror(denyMirrorInterval)
+	a.startCellGenerationFollowers(genEvents, genUnsubscribe)
 	// In external-CA mode cert-manager renews the certificate (C23).
 	if clusterTLS != nil && !cfg.ClusterExternalCA {
 		a.certRenewStop = startCertRenewer(&certRenewer{tls: clusterTLS, nodeID: nodeID, logger: logger, renew: a.renewViaServers})
@@ -555,6 +590,7 @@ func (a *Agent) invalidatePeerClient(nodeID string) {
 	}
 	a.peerClients.invalidate(nodeID)
 	a.serverClients.invalidate(nodeID)
+	a.gatewayClients.invalidate(nodeID)
 	a.dataPlane.invalidate(nodeID)
 	a.mtlsProxies.invalidate(nodeID)
 }
@@ -1493,6 +1529,7 @@ func (a *Agent) PlacementViewForShards(filter PlacementShardFilter) ([]Placement
 	// Read before the walk starts: only walks that finished by now are
 	// older server state than this one. One that finishes while this walk
 	// runs may have seen rows this view holds no trace of.
+	epoch := a.placementMarksEpoch()
 	priorWalks := a.walkVersion.Load()
 	out, err := a.fetchPlacementPages(filter)
 	if err != nil {
@@ -1533,12 +1570,12 @@ func (a *Agent) PlacementViewForShards(filter PlacementShardFilter) ([]Placement
 	a.storeShardCacheLocked(placementShardFilterCacheKey(filter), out)
 	shardEntries := len(a.shardCache)
 	a.cacheMu.Unlock()
-	a.observePlacementVersions(out)
+	a.observePlacementVersions(out, epoch)
 	recordPlacementCacheRefresh(time.Since(start), len(out), shardEntries, nil)
 	// Its own rows count no delete; the walks before it count the deletes
 	// of rows they saw (walkVersion).
 	v := max(priorWalks, maxPlacementVersion(out))
-	raiseVersion(&a.walkVersion, v)
+	a.raiseWalkVersion(v, epoch)
 	return out, v
 }
 
@@ -1662,6 +1699,7 @@ func (a *Agent) fetchPlacementPage(req PlacementPageRequest) PlacementPageRespon
 	ctx, cancel := context.WithTimeout(context.Background(), controlPlanePlacementRequestTimeout)
 	defer cancel()
 	var out PlacementPageResponse
+	epoch := a.placementMarksEpoch()
 	if err := a.doControlPlaneJSON(ctx, http.MethodPost, PublicInternalPlacementsPagePath, PublicInternalPlacementsPagePath, req, &out); err != nil {
 		a.logger.Warn("cluster agent: placement page lookup failed", "err", err, "limit", req.Limit, "page_token", req.PageToken)
 		// Explicit not-ready: empty + Authoritative=false so list returns 503
@@ -1669,23 +1707,32 @@ func (a *Agent) fetchPlacementPage(req PlacementPageRequest) PlacementPageRespon
 		return PlacementPageResponse{Authoritative: false}
 	}
 	out.Authoritative = true
-	a.observePlacementVersions(out.Placements)
+	a.observePlacementVersions(out.Placements, epoch)
 	return out
 }
 
+// PlacementOf answers a failed read with false, like a missing row. A
+// caller that acts on "no placement" uses LookupPlacement instead.
 func (a *Agent) PlacementOf(sandboxID string) (Placement, bool) {
-	lookup, ok, err := a.lookupPlacement(context.Background(), sandboxID)
+	p, ok, _ := a.LookupPlacement(context.Background(), sandboxID)
+	return p, ok
+}
+
+// LookupPlacement is PlacementOf with a failed read returned as an error:
+// found is false with a nil error only on the control plane's 404. The
+// read is the same one, with the same timeout.
+func (a *Agent) LookupPlacement(ctx context.Context, sandboxID string) (Placement, bool, error) {
+	lookup, ok, err := a.lookupPlacement(ctx, sandboxID)
 	if err != nil || !ok {
-		return Placement{}, false
+		return Placement{}, false, err
 	}
-	a.observePlacementVersion(lookup.Placement.Version)
-	return lookup.Placement, true
+	return lookup.Placement, true, nil
 }
 
 // PlacementsByIDs batch-looks up IDs via a single control-plane POST.
 // Prefer this over Placements() when only a page of IDs is needed.
 func (a *Agent) PlacementsByIDs(ids []string) map[string]Placement {
-	out, err := a.fetchPlacementsByIDs(context.Background(), ids, false)
+	out, err := a.fetchPlacementsByIDs(context.Background(), ids, placementReadAny)
 	if err != nil {
 		a.logger.Warn("cluster agent: placements-by-ids lookup failed", "err", err, "n", len(ids))
 		// nil is the explicit not-authoritative result. Never turn one failed
@@ -1696,10 +1743,25 @@ func (a *Agent) PlacementsByIDs(ids []string) map[string]Placement {
 }
 
 func (a *Agent) AuthoritativePlacementsByIDs(ctx context.Context, ids []string) (map[string]Placement, error) {
-	return a.fetchPlacementsByIDs(ctx, ids, true)
+	return a.fetchPlacementsByIDs(ctx, ids, placementReadLeader)
 }
 
-func (a *Agent) fetchPlacementsByIDs(ctx context.Context, ids []string, authoritative bool) (map[string]Placement, error) {
+// StrictPlacementsByIDs asks the leader for a strict read (see
+// strict_placement_read.go) and refuses an answer that is not one.
+func (a *Agent) StrictPlacementsByIDs(ctx context.Context, ids []string) (map[string]Placement, error) {
+	return a.fetchPlacementsByIDs(ctx, ids, placementReadStrict)
+}
+
+// placementRead is the copy a by-ids read asks for.
+type placementRead int
+
+const (
+	placementReadAny    placementRead = iota // any server's copy
+	placementReadLeader                      // the leader's copy
+	placementReadStrict                      // the leader's copy, after the read's own barrier
+)
+
+func (a *Agent) fetchPlacementsByIDs(ctx context.Context, ids []string, read placementRead) (map[string]Placement, error) {
 	cleaned := make([]string, 0, len(ids))
 	seen := make(map[string]struct{}, len(ids))
 	for _, id := range ids {
@@ -1717,8 +1779,11 @@ func (a *Agent) fetchPlacementsByIDs(ctx context.Context, ids []string, authorit
 		return map[string]Placement{}, nil
 	}
 	path := PublicInternalPlacementsByIDsPath
-	if authoritative {
-		path += "?authoritative=true"
+	switch read {
+	case placementReadLeader:
+		path += "?" + LeaderReadQuery
+	case placementReadStrict:
+		path = strictPlacementsByIDsPath
 	}
 	// The handler rejects a body with more than MaxPlacementPageLimit ids, and
 	// a rejected batch is indistinguishable from "control plane unavailable"
@@ -1726,18 +1791,33 @@ func (a *Agent) fetchPlacementsByIDs(ctx context.Context, ids []string, authorit
 	// over ALL of a node's ids, not just the surplus. Callers page their own
 	// work, but chunk here too so no future caller can re-open that hole.
 	merged := make(map[string]Placement, len(cleaned))
+	epoch := a.placementMarksEpoch()
 	for chunk := range slices.Chunk(cleaned, MaxPlacementPageLimit) {
-		reqCtx, cancel := context.WithTimeout(ctx, controlPlanePlacementRequestTimeout)
-		var out map[string]Placement
-		err := a.doControlPlaneJSON(reqCtx, http.MethodPost, path, path, placementsByIDsRequest{IDs: chunk}, &out)
-		cancel()
+		out, err := a.fetchPlacementsChunk(ctx, path, chunk, read)
 		if err != nil {
 			return nil, err
 		}
 		maps.Copy(merged, out)
 	}
-	a.observePlacementVersions(placementsMapValues(merged))
+	a.observePlacementVersions(placementsMapValues(merged), epoch)
 	return merged, nil
+}
+
+// fetchPlacementsChunk is one by-ids call. A strict read's answer must say
+// the leader ran the read's barrier.
+func (a *Agent) fetchPlacementsChunk(ctx context.Context, path string, ids []string, read placementRead) (map[string]Placement, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, controlPlanePlacementRequestTimeout)
+	defer cancel()
+	if read != placementReadStrict {
+		var out map[string]Placement
+		err := a.doControlPlaneJSON(reqCtx, http.MethodPost, path, path, placementsByIDsRequest{IDs: ids}, &out)
+		return out, err
+	}
+	var out StrictPlacementsResponse
+	if err := a.doControlPlaneJSON(reqCtx, http.MethodPost, path, path, placementsByIDsRequest{IDs: ids}, &out); err != nil {
+		return nil, err
+	}
+	return strictPlacements(out)
 }
 
 type placementsByIDsRequest struct {
@@ -1793,6 +1873,12 @@ func (a *Agent) Close() error {
 	if a.upgradePruneStop != nil {
 		a.upgradePruneStop()
 	}
+	if a.cellGenStop != nil {
+		a.cellGenStop()
+	}
+	if a.followersStop != nil {
+		a.followersStop()
+	}
 	a.stopOwnerWatcher()
 	a.stopPlacementFeed()
 	a.link.close()
@@ -1819,6 +1905,7 @@ func (a *Agent) readPlacement(ctx context.Context, path string) (PlacementLookup
 	reqCtx, cancel := context.WithTimeout(ctx, controlPlaneRequestTimeout)
 	defer cancel()
 	var lookup PlacementLookupResponse
+	epoch := a.placementMarksEpoch()
 	err := a.doControlPlaneJSON(reqCtx, http.MethodGet, path, path, nil, &lookup)
 	if err != nil {
 		if isStatus(err, http.StatusNotFound) {
@@ -1826,16 +1913,28 @@ func (a *Agent) readPlacement(ctx context.Context, path string) (PlacementLookup
 		}
 		return PlacementLookupResponse{}, false, err
 	}
-	a.observePlacementVersion(lookup.Placement.Version)
+	a.observePlacementVersion(lookup.Placement.Version, epoch)
 	return lookup, true, nil
 }
 
-func (a *Agent) observePlacementVersions(placements []Placement) {
-	a.observePlacementVersion(maxPlacementVersion(placements))
+func (a *Agent) observePlacementVersions(placements []Placement, epoch uint64) {
+	a.observePlacementVersion(maxPlacementVersion(placements), epoch)
 }
 
-func (a *Agent) observePlacementVersion(version uint64) {
-	raiseVersion(&a.placementVersion, version)
+// observePlacementVersion raises placementVersion to version unless a cell
+// generation reset came since the read began at epoch
+// (placementMarksEpoch): that read was of the history the reset left, and
+// raising the mark to it would show the route lag as the old high (review
+// P3-1 on #2094). The usual call raises nothing and takes no lock.
+func (a *Agent) observePlacementVersion(version, epoch uint64) {
+	if version <= a.placementVersion.Load() {
+		return
+	}
+	a.marksMu.Lock()
+	defer a.marksMu.Unlock()
+	if epoch == a.marksEpoch.Load() {
+		raiseVersion(&a.placementVersion, version)
+	}
 }
 
 func maxPlacementVersion(placements []Placement) uint64 {
@@ -1894,6 +1993,28 @@ func (a *Agent) doControlPlaneJSON(ctx context.Context, method, publicPath, inte
 }
 
 func (a *Agent) doControlPlaneBytes(ctx context.Context, method, publicPath, internalPath string, body []byte, out any) error {
+	err := a.doControlPlaneBytesOnce(ctx, method, publicPath, internalPath, body, out)
+	var mm *cellGenerationMismatchError
+	if a.cellGen == nil || !errors.As(err, &mm) {
+		return err
+	}
+	// A server answered a stamped 503 with another cell generation id: no
+	// handler ran there (design note 2.2 rule 5), so the call may go again.
+	// Ask the leader once. After an adopt (only a first id between) or a
+	// mismatch already resolved, the call goes again, once; after a reset
+	// the node's copies must reload first, so the caller retries later.
+	kind, perr := a.cellGen.resolve(ctx, mm.got, a.askCellGenerationProbe)
+	if perr != nil || kind == verdictReset {
+		return ErrCellGenerationUnconfirmed
+	}
+	err = a.doControlPlaneBytesOnce(ctx, method, publicPath, internalPath, body, out)
+	if errors.As(err, &mm) {
+		return ErrCellGenerationUnconfirmed
+	}
+	return err
+}
+
+func (a *Agent) doControlPlaneBytesOnce(ctx context.Context, method, publicPath, internalPath string, body []byte, out any) error {
 	members := a.controlPlaneMembers()
 	if len(members) == 0 {
 		a.logNoControlPlaneMembers(method, publicPath, internalPath)
@@ -1934,6 +2055,12 @@ func (a *Agent) doControlPlaneBytes(ctx context.Context, method, publicPath, int
 		}
 		if firstErr == nil {
 			firstErr = err
+		}
+		var mm *cellGenerationMismatchError
+		if errors.As(err, &mm) {
+			// The id is the cell's, so every other server would answer the
+			// same: the caller asks the probe now (doControlPlaneBytes).
+			return err
 		}
 		if leaderCall && errors.Is(err, ErrNotLeader) {
 			agentNotLeaderTotal.Add(1)
@@ -2080,7 +2207,27 @@ func (a *Agent) doHTTPRequest(ctx context.Context, client *http.Client, endpoint
 	if a.patToken != "" {
 		setPeerPAT(req, a.patToken)
 	}
+	var sent string
+	if a.cellGen != nil {
+		sent = a.cellGen.current().ID
+		req.Header.Set(HeaderCellGenerationSeen, cellGenerationSeenValue(sent))
+	}
 	resp, err := DoPeer(client, req)
+	if err == nil && a.cellGen != nil {
+		// The node rule (cell_generation_node.go) before anything reads
+		// the answer, against the id this request carried.
+		got := resp.Header.Get(HeaderCellGeneration)
+		stale, gerr := a.cellGen.checkAnswer(resp.StatusCode, sent, got)
+		if stale {
+			a.cellGen.kickStale(a.askCellGenerationProbe)
+		}
+		if gerr != nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+			_ = resp.Body.Close()
+			a.cellGen.kick(got, a.askCellGenerationProbe)
+			return gerr
+		}
+	}
 	if err != nil {
 		// DoPeer named the failure without the server's URL: ErrClusterTLS
 		// (logged here with the endpoint, so a create entering on a worker

@@ -1465,7 +1465,12 @@ func refuseLeaderReadOnFollower(w http.ResponseWriter, r *http.Request, c cluste
 // read calls it once it knows this server leads. The asker reads the 503
 // as "ask again", never as an answer.
 func refuseUnreadyLeaderRead(w http.ResponseWriter, r *http.Request, c cluster.Client) bool {
-	err := cluster.LeaderReadReady(r.Context(), c)
+	return refuseLeaderRead(w, cluster.LeaderReadReady(r.Context(), c))
+}
+
+// refuseLeaderRead answers a leader read's refusal, err, as a 503 with
+// Retry-After, and reports true; a nil err answers nothing.
+func refuseLeaderRead(w http.ResponseWriter, err error) bool {
 	if err == nil {
 		return false
 	}
@@ -1824,6 +1829,13 @@ func (h *handlers) clusterInternalPlacementChanges(w http.ResponseWriter, r *htt
 	if refuseStalePlacementRead(w, c) {
 		return
 	}
+	// A restore's new generation id can commit while the poll is parked:
+	// what it read may be the new history, under the node's old id. A read
+	// answered 503 is read again; it is never a write run twice.
+	if cluster.CellGenerationMoved(r.Context(), c) {
+		cluster.RefuseCellGenerationMoved(w)
+		return
+	}
 	for i := range resp.Changes {
 		if resp.Changes[i].Placement != nil {
 			redactPlacementSecretFields(resp.Changes[i].Placement)
@@ -1944,6 +1956,12 @@ func (h *handlers) clusterInternalPlacementsByIDs(w http.ResponseWriter, r *http
 		clusterroute.WriteNotCaughtUp(w, apihttp.WriteError)
 		return
 	}
+	// A strict read is the one a node destroys on: the read's own barrier
+	// runs before the copy is read (cluster.StrictLeaderRead).
+	strict := r.URL.Query().Get("strict") == "true"
+	if strict && refuseLeaderRead(w, cluster.StrictLeaderRead(r.Context(), c)) {
+		return
+	}
 	out := c.PlacementsByIDs(req.IDs)
 	for id, p := range out {
 		minimizePlacementBatchRecord(&p)
@@ -1958,6 +1976,10 @@ func (h *handlers) clusterInternalPlacementsByIDs(w http.ResponseWriter, r *http
 				rec.NoteOwnershipContact(peer)
 			}
 		}
+	}
+	if strict {
+		apihttp.WriteJSON(w, http.StatusOK, cluster.StrictPlacementsResponse{Placements: out, Strict: true})
+		return
 	}
 	apihttp.WriteJSON(w, http.StatusOK, out)
 }

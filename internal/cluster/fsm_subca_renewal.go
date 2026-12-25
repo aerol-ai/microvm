@@ -27,9 +27,7 @@ const (
 	opSubCARenewal opCode = 63
 
 	// subCARenewalFSMOpsVersion is the build that applies opSubCARenewal.
-	// The next free number on main; it moves up if another version lands
-	// first (TestFSMOpsVersionGatesAreUnique).
-	subCARenewalFSMOpsVersion = 34
+	subCARenewalFSMOpsVersion = 38
 )
 
 // Steps of opSubCARenewal.

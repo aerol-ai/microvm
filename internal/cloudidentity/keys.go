@@ -103,6 +103,19 @@ func (r KeyRecord) PublishedAt(now time.Time) bool {
 	return r.RetiredUnixNano == 0 || now.UnixNano() < r.RetiredUnixNano+int64(RetiredKeyPublishedFor)
 }
 
+// NotReady is a rotation's answer while r, the next key, may not sign yet:
+// ErrNextKeyNotReady with the time to rotate again.
+func (r KeyRecord) NotReady(now time.Time) error {
+	from := time.Unix(0, r.NotBeforeUnixNano).UTC()
+	return fmt.Errorf("%w: key %s is in the JWKS and may sign from %s (in %s); rotate again then",
+		ErrNextKeyNotReady, r.ID, from.Format(time.RFC3339), from.Sub(now).Round(time.Second))
+}
+
+// PublicKey is r's public key, from its JWK.
+func (r KeyRecord) PublicKey() (*rsa.PublicKey, error) {
+	return parsePublicJWK(r.PublicJWK)
+}
+
 // Clone copies r's byte slices.
 func (r KeyRecord) Clone() KeyRecord {
 	r.SealedPrivate = append([]byte(nil), r.SealedPrivate...)

@@ -1,0 +1,180 @@
+package cluster
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// TestCellGenerationLoopMarker drives the leader's loop pass by hand on a
+// one-server cell that already has its first id:
+//   - with an older server in the cell (active version below the gate) a pending
+//     marker stays pending and nothing is proposed: no replica may skip the
+//     op (mixed versions);
+//   - once the gate opens, the marker's op commits with the marker's nonce
+//     and the marker goes;
+//   - the same marker again (a crash after the commit, before the file
+//     went) clears with no second id (replay safety);
+//   - a marker older than the kept history is dropped, counted as stale,
+//     and names no id: its parent is no longer known;
+//   - a marker whose file cannot be removed stays pending after its op
+//     commits, and the next pass clears it with no second op.
+func TestCellGenerationLoopMarker(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	c, cleanup := newTestCluster(t, "ldr-gen-loop", true, nil)
+	defer cleanup()
+	waitForLeader(t, c, 10*time.Second)
+	first := waitCellGeneration(t, c, 10*time.Second)
+	ctx := context.Background()
+
+	marker := &cellGenerationMarker{Nonce: genID('e'), CutIndex: first.Index, Reason: CellGenerationRestore}
+	pass := func(m *cellGenerationMarker) {
+		t.Helper()
+		c.cellGen.marker.Store(m)
+		c.cellGen.done.Store(false)
+		if err := c.ensureCellGeneration(ctx); err != nil {
+			t.Fatalf("pass: %v", err)
+		}
+	}
+
+	c.fsm.activeFV.Store(cellGenerationFSMOpsVersion - 1)
+	pass(marker)
+	if !c.cellGenerationMarkerPending() || len(c.fsm.cellGenerationHistory()) != 1 || c.cellGen.done.Load() {
+		t.Fatalf("gate closed: pending %v, history %+v", c.cellGenerationMarkerPending(), c.fsm.cellGenerationHistory())
+	}
+
+	c.fsm.activeFV.Store(cellGenerationFSMOpsVersion)
+	pass(marker)
+	hist := c.fsm.cellGenerationHistory()
+	if c.cellGenerationMarkerPending() || len(hist) != 2 || !c.cellGen.done.Load() {
+		t.Fatalf("gate open: pending %v, history %+v", c.cellGenerationMarkerPending(), hist)
+	}
+	if r := hist[1]; r.Nonce != marker.Nonce || r.From != first.ID || r.CutIndex != first.Index || r.Reason != CellGenerationRestore {
+		t.Fatalf("restore record = %+v", r)
+	}
+
+	// The compare-and-set would refuse a second op too; the nonce check
+	// means none is proposed at all (no lost race counted).
+	raced := expvarMapValue(cellGenerationProposals, "lost_race")
+	pass(marker)
+	if again := c.fsm.cellGenerationHistory(); c.cellGenerationMarkerPending() || len(again) != 2 || again[1].ID != hist[1].ID {
+		t.Fatalf("replayed marker: pending %v, history %+v", c.cellGenerationMarkerPending(), again)
+	}
+	if expvarMapValue(cellGenerationProposals, "lost_race") != raced {
+		t.Fatal("a replayed marker proposed a second op")
+	}
+
+	// Fill the kept history, so the oldest record is past the marker's cut.
+	for i := len(hist); i < maxCellGenerationHistory; i++ {
+		cur, _ := c.fsm.cellGenerationCurrent()
+		if _, err := c.proposeCellGeneration(ctx, CellGenerationChange{ID: newCellGenerationID(), From: cur.ID, CutIndex: cur.Index, Reason: CellGenerationRestore}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hist = c.fsm.cellGenerationHistory()
+	stale := &cellGenerationMarker{Nonce: genID('f'), CutIndex: 1, Reason: CellGenerationRecoverQuorum}
+	if hist[0].Index <= stale.CutIndex {
+		t.Fatalf("history does not cover the cut: %+v", hist)
+	}
+	before := expvarMapValue(cellGenerationMarkerSkipped, "stale")
+	pass(stale)
+	after := c.fsm.cellGenerationHistory()
+	if c.cellGenerationMarkerPending() || after[len(after)-1].ID != hist[len(hist)-1].ID {
+		t.Fatalf("stale marker: pending %v, history %+v", c.cellGenerationMarkerPending(), after)
+	}
+	if expvarMapValue(cellGenerationMarkerSkipped, "stale") != before+1 {
+		t.Fatal("the stale marker was not counted")
+	}
+
+	// The marker file cannot be removed (a directory with a file in it
+	// stands in its place). The op commits and the pass fails; the marker
+	// stays pending, so this server still refuses agents. Once the file
+	// can go, the next pass clears it with no second op (its nonce is in
+	// the history).
+	path := cellGenerationMarkerPath(c.cfg.RaftDataDir)
+	if err := os.MkdirAll(filepath.Join(path, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cur, _ := c.fsm.cellGenerationCurrent()
+	stuck := &cellGenerationMarker{Nonce: genID('s'), CutIndex: cur.Index, Reason: CellGenerationRestore}
+	c.cellGen.marker.Store(stuck)
+	c.cellGen.done.Store(false)
+	if err := c.ensureCellGeneration(ctx); err == nil {
+		t.Fatal("a marker that could not be removed passed")
+	}
+	stuckHist := c.fsm.cellGenerationHistory()
+	if !c.cellGenerationMarkerPending() || stuckHist[len(stuckHist)-1].Nonce != stuck.Nonce {
+		t.Fatalf("after the failed removal: pending %v, last %+v", c.cellGenerationMarkerPending(), stuckHist[len(stuckHist)-1])
+	}
+	if err := os.RemoveAll(path); err != nil {
+		t.Fatal(err)
+	}
+	pass(stuck)
+	if again := c.fsm.cellGenerationHistory(); c.cellGenerationMarkerPending() || again[len(again)-1].ID != stuckHist[len(stuckHist)-1].ID {
+		t.Fatalf("after the removal: pending %v, history %+v", c.cellGenerationMarkerPending(), again)
+	}
+}
+
+// TestCellGenerationLeaderWakeAndHistory, on real Raft with two voters
+// (review P3-7 on #2079, plants r and y):
+//   - cellGenerationLeaderHistory is ErrNotLeader on a follower, refuses
+//     a leader whose barrier has not returned, and gives the history
+//     after it;
+//   - a server that wins leadership proposes its pending marker on the
+//     leadership event, not on the 5 s tick (here an hour).
+func TestCellGenerationLeaderWakeAndHistory(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft/memberlist sockets")
+	}
+	old := cellGenerationTick
+	cellGenerationTick = time.Hour
+	t.Cleanup(func() { cellGenerationTick = old })
+
+	leader, cleanupLeader := newTestCluster(t, "ldr-gen-wake", true, nil)
+	defer cleanupLeader()
+	waitForLeader(t, leader, 10*time.Second)
+	first := waitCellGeneration(t, leader, 10*time.Second)
+	follower, cleanupFollower := newTestCluster(t, "fol-gen-wake", false, []string{leader.gossip.ml.LocalNode().Address()})
+	defer cleanupFollower()
+	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
+	waitCellGeneration(t, follower, 10*time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := follower.cellGenerationLeaderHistory(ctx); !errors.Is(err, ErrNotLeader) || errors.Is(err, ErrLeaderReadNotReady) {
+		t.Fatalf("follower history: %v, want ErrNotLeader", err)
+	}
+	// A leader whose term's barrier has not returned: refused, not served.
+	leader.leaderReadTerm.Store(0)
+	done, stop := context.WithCancel(ctx)
+	stop()
+	if _, err := leader.cellGenerationLeaderHistory(done); !errors.Is(err, ErrLeaderReadNotReady) {
+		t.Fatalf("leader history before its barrier: %v, want ErrLeaderReadNotReady", err)
+	}
+	hist, err := leader.cellGenerationLeaderHistory(ctx)
+	if err != nil || len(hist) != 1 || hist[0].ID != first.ID {
+		t.Fatalf("leader history: %+v, %v", hist, err)
+	}
+
+	// The follower holds a marker, then wins leadership. Its loop wakes on
+	// the leadership event and names the history.
+	follower.cellGen.marker.Store(&cellGenerationMarker{Nonce: genID('w'), CutIndex: follower.fsm.currentVersion(), Reason: CellGenerationRestore})
+	if err := leader.raft.raft.LeadershipTransfer().Error(); err != nil {
+		t.Fatalf("leadership transfer: %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for follower.cellGenerationMarkerPending() && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if follower.cellGenerationMarkerPending() {
+		t.Fatal("the new leader did not propose its marker on the leadership event")
+	}
+	if h := follower.fsm.cellGenerationHistory(); len(h) != 2 || h[1].From != first.ID || h[1].Nonce != genID('w') {
+		t.Fatalf("history after the marker: %+v", h)
+	}
+}
