@@ -1217,6 +1217,47 @@ func TestCutoffLinkLeaderRules(t *testing.T) {
 			t.Fatalf("a share with creates was not asked back: %+v", a)
 		}
 	})
+	// An ack names only the holder and the share's seq, and the holder
+	// does not check its generation, so the leader is the one place that
+	// stops a new generation's leader (after a restore) from acking an old
+	// generation's share: the holder would drop records the new cell never
+	// saw.
+	t.Run("an ack only in the share's own generation", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			gen   string
+			acked bool
+		}{
+			{"another generation", genID('b'), false},
+			{"the leader's generation", gen, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r := newCLRig(t)
+				h := newHolder(t, tc.gen)
+				h.take("orch-1", linkSessionAnswer{LinkInfo: LinkInfo{NodeID: "orch-1", LeaderID: "orch-1"},
+					Cutoff: &LinkCutoffAnswer{Share: &LinkCutoffShare{CutoffShare: CutoffShare{HolderID: h.id, GrantID: 2, ShareSeq: 99}, Generation: tc.gen, LifeSeconds: 600}}})
+				h.mu.Lock()
+				st := h.st
+				st.Returned = true
+				st.Records = []CutoffShareRecord{{SandboxID: "sb-1", IncarnationID: "inc-1", WorkerID: "w1", Amount: csAmount(1, 1000, 1024)}}
+				err := h.saveLocked(st)
+				h.mu.Unlock()
+				if err != nil {
+					t.Fatal(err)
+				}
+				// The cell holds no share for this holder: the leader reads
+				// the return as done, in its own generation only.
+				a := r.sync("gw-1", h)
+				if got := a != nil && a.Acked != nil && a.Acked.ShareSeq == 99; got != tc.acked {
+					t.Fatalf("acked %v, want %v: %+v", got, tc.acked, a)
+				}
+				st = h.state()
+				if kept := st.Share != nil && len(st.Records) == 1; kept == tc.acked {
+					t.Fatalf("the holder kept its share and record: %v, want %v: %+v", kept, !tc.acked, st)
+				}
+			})
+		}
+	})
 	t.Run("a holder long silent", func(t *testing.T) {
 		r := newCLRig(t)
 		r.grant(100)
