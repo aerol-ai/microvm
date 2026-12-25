@@ -2,8 +2,6 @@ package api
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"expvar"
 	"fmt"
@@ -172,7 +170,7 @@ func (s *Server) logRefusedTicket(r *http.Request, f *authFailure) {
 // newActionLogCall is r's call as the log names it.
 func newActionLogCall(r *http.Request, row routetable.Row, a controlplane.Access) *cluster.ActionLogCall {
 	call := &cluster.ActionLogCall{
-		ID: newActionLogCallID(), Route: r.Pattern, Action: r.Pattern, Target: r.URL.Path,
+		ID: cluster.NewActionLogCallID(), Route: r.Pattern, Action: r.Pattern, Target: r.URL.Path,
 		Actor: actionLogActor(a.Principal), ActorKind: string(a.Principal.Kind),
 		Reason:  strings.TrimSpace(r.Header.Get(ActionLogReasonHeader)),
 		InApply: row.ActionLog == routetable.InApply,
@@ -199,13 +197,6 @@ func actionLogActor(p controlplane.Principal) string {
 		return id
 	}
 	return name + " (" + id + ")"
-}
-
-// newActionLogCallID is a fresh call id.
-func newActionLogCallID() string {
-	var b [12]byte
-	_, _ = rand.Read(b[:])
-	return "call_" + hex.EncodeToString(b[:])
 }
 
 // appendActionLog writes one event, after the marker for any refused

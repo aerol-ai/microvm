@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"testing"
@@ -196,4 +197,23 @@ func OpAtForTest(t *testing.T, c *Cluster, index uint64) int {
 		t.Fatalf("log %d: %v", index, err)
 	}
 	return int(cmd.Op)
+}
+
+// JoinAdmitForTest is the raft write a join through c's join port makes:
+// Join's admit, under the call Join gives it, with a fresh worker token
+// made on c. It answers the token's id. It leaves out the certificate Join
+// signs, as the lab's servers hold no cluster CA key.
+func JoinAdmitForTest(t *testing.T, c *Cluster, nodeID string) string {
+	t.Helper()
+	ctx := context.Background()
+	tok, err := c.CreateJoinToken(ctx, JoinTokenCreateRequest{Role: JoinRoleWorker})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx = withJoinActionLogCall(ctx, "POST "+JoinPath, tok.ID, ActionLogActorJoinToken, nodeID)
+	if _, err := c.WriteJoin(ctx, JoinWriteRequest{Kind: joinWriteAdmit, Admit: &JoinAdmitCommand{TokenID: tok.ID, NodeID: nodeID,
+		Role: JoinRoleWorker, KeyHash: testKey(nodeID), NotAfterUnixNano: time.Now().Add(time.Hour).UnixNano()}}); err != nil {
+		t.Fatalf("admit %s: %v", nodeID, err)
+	}
+	return tok.ID
 }
