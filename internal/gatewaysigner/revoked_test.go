@@ -170,7 +170,7 @@ func TestVerifyRevokedRefuses(t *testing.T) {
 func TestSignRevokedRefuses(t *testing.T) {
 	root, _ := revokedRing(t, 1)
 	big := map[string]int64{}
-	for i := range MaxRevoked + 1 {
+	for i := range MaxListed + 1 {
 		big[fmt.Sprintf("tok_%012x", i)] = 1_810_000_000
 	}
 	m := func(v, tag uint64) RevokedMark { return RevokedMark{Version: v, Tag: tag} }
@@ -186,7 +186,7 @@ func TestSignRevokedRefuses(t *testing.T) {
 		"not a token id":              {testFull, map[string]int64{"nope": 1_810_000_000}},
 		"no expiry":                   {testFull, map[string]int64{"tok_0123456789ab": 0}},
 		"past the bound":              {testFull, map[string]int64{"tok_0123456789ab": MaxRevokedExpiry}},
-		"over MaxRevoked":             {testFull, big},
+		"over MaxListed":              {testFull, big},
 	} {
 		if _, err := SignRevoked(root, tc.a, tc.list); !errors.Is(err, ErrInvalid) {
 			t.Errorf("%s: %v", name, err)

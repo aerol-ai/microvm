@@ -159,8 +159,8 @@ func revokedPayload(a RevokedAnswer, list map[string]int64) ([]byte, error) {
 	case !a.Full:
 		kind = revokedChanges
 	}
-	if len(list) > MaxRevoked {
-		return nil, fmt.Errorf("%w: %d revoked tokens, want at most %d", ErrInvalid, len(list), MaxRevoked)
+	if len(list) > MaxListed {
+		return nil, fmt.Errorf("%w: %d revoked tokens, want at most %d", ErrInvalid, len(list), MaxListed)
 	}
 	h := sha256.New()
 	var b []byte
@@ -218,6 +218,9 @@ func (s State) addRevoked(add map[string]int64, tag uint64) (next State, changed
 	for _, id := range ids {
 		next.Revoked[id] = listed[id]
 		delete(next.Made, id)
+	}
+	if n := len(next.Revoked) + len(next.Made); n > MaxListed {
+		return s, false, fmt.Errorf("%w: %d revoked and made tokens, want at most %d", ErrListFull, n, MaxListed)
 	}
 	head := s.RevokedHead()
 	log := append(next.RevokedLog, RevokedChange{RevokedMark: RevokedMark{Version: head.Version + 1, Tag: tag}, IDs: ids})
@@ -356,15 +359,24 @@ func (g *Signer) RevokedSince(after *RevokedMark) (RevokedList, error) {
 // first is refused with ErrNotSigning (changeLocked).
 func (g *Signer) Revoke(ctx context.Context, add map[string]int64) (changed bool, err error) {
 	return g.change(ctx, func(st State, _ time.Time) (State, bool, error) {
-		// A tag tells this version from the same number on another line
-		// (a Secret restored from a backup). 63 random bits are plenty for
-		// that; the low bit keeps it from 0, which marks no version.
-		var b [8]byte
-		if _, err := io.ReadFull(g.random(), b[:]); err != nil {
+		tag, err := g.revokedTag()
+		if err != nil {
 			return st, false, err
 		}
-		return st.addRevoked(add, binary.BigEndian.Uint64(b[:])|1)
+		return st.addRevoked(add, tag)
 	})
+}
+
+// revokedTag is a new revoked list version's tag. It tells this version
+// from the same number on another line (a Secret restored from a backup).
+// 63 random bits are plenty for that; the low bit keeps it from 0, which
+// marks no version.
+func (g *Signer) revokedTag() (uint64, error) {
+	var b [8]byte
+	if _, err := io.ReadFull(g.random(), b[:]); err != nil {
+		return 0, err
+	}
+	return binary.BigEndian.Uint64(b[:]) | 1, nil
 }
 
 // revokedCache is the RevokedSince signatures of one generation and ring

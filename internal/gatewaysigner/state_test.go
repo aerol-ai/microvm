@@ -332,7 +332,7 @@ func TestApprovalStateRoundTrip(t *testing.T) {
 func TestValidateRefusesVersion2(t *testing.T) {
 	with := func(f func(*State)) State { s := goodStateV2(); f(&s); return s }
 	tooMany := map[string]int64{}
-	for i := range MaxRevoked + 1 {
+	for i := range MaxListed + 1 {
 		tooMany[fmt.Sprintf("tok_%012d", i)] = 1_900_000_000
 	}
 	cases := map[string]State{
@@ -388,7 +388,7 @@ func TestValidateRefusesVersion2(t *testing.T) {
 	// The edges that hold: no approval key yet, a floor with no Helm file
 	// yet, a revoked list at its bound, and the two lists at theirs.
 	full := map[string]int64{}
-	for i := range MaxRevoked {
+	for i := range MaxListed {
 		full[fmt.Sprintf("tok_%012d", i)] = 1_900_000_000
 	}
 	for name, s := range map[string]State{
@@ -459,7 +459,7 @@ func TestLargestStateFitsTheSecret(t *testing.T) {
 	// latest expiry the rules allow (10 digits). An entry costs the same
 	// bytes in either.
 	s.Revoked, s.Made = map[string]int64{}, map[string]int64{}
-	for i := range MaxRevoked {
+	for i := range MaxListed {
 		list := s.Revoked
 		if i >= RevokedCreateLimit {
 			list = s.Made
@@ -506,7 +506,7 @@ func TestLargestStateFitsTheSecret(t *testing.T) {
 		t.Fatalf("the largest state seals to %d bytes, over %d (a Secret holds %d)", len(sealed), limit, kubeMaxSecretBytes)
 	}
 	t.Logf("the largest state seals to %d bytes (a Secret holds %d)", len(sealed), kubeMaxSecretBytes)
-	if got, _, err := Open(ring, testWhere, sealed); err != nil || len(got.Revoked)+len(got.Made) != MaxRevoked {
+	if got, _, err := Open(ring, testWhere, sealed); err != nil || len(got.Revoked)+len(got.Made) != MaxListed {
 		t.Fatalf("Open of the largest state = %d revoked, %d made, %v", len(got.Revoked), len(got.Made), err)
 	}
 }

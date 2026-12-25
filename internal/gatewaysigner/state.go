@@ -92,20 +92,26 @@ const MaxApprovalKeys = 2
 //
 // RevokedCreateLimit is where token creates stop (503 and an alert) until
 // entries expire. A revoke still writes past it: refusing a revoke would
-// keep a token the customer wants gone. MaxRevoked is the hard bound that
-// keeps the sealed state inside a Secret's 1 MiB with room to spare (see
-// TestLargestStateFitsTheSecret).
+// keep a token the customer wants gone.
 //
-// So that a revoke never meets MaxRevoked, the gateway's token create
-// (Signer.AddMade) also refuses a create, with the same 503 and alert,
-// while len(Revoked) plus len(Made), the live tokens the gateways made, is
-// MaxRevoked or more, and Validate holds the two together to MaxRevoked.
-// A revoke of a made token moves it from Made to Revoked, so it always
-// writes: "revoke all" after a leak always writes, however many tokens
-// there are.
+// The gateway's token create (Signer.AddMade) also stops, with the same
+// 503 and alert, while len(Revoked) plus len(Made), the live tokens the
+// gateways made, is MaxRevoked or more. A revoke of a made token moves it
+// from Made to Revoked, so it always writes: "revoke all" after a leak
+// always writes, however many tokens there are.
+//
+// The made list can miss a live token: a Secret restored from a backup
+// keeps the approval key but forgets the tokens made after the backup. A
+// revoke of such a token (Signer.RevokeToken) adds to the two lists, so
+// it may take them past MaxRevoked, up to MaxListed. MaxListed is the hard
+// bound, in Validate and in every signed list, that keeps the sealed state
+// inside a Secret's 1 MiB with room to spare (see
+// TestLargestStateFitsTheSecret); 3,000 above MaxRevoked is room for the
+// tokens of a restore that went unnoticed.
 const (
 	RevokedCreateLimit = 10_000
 	MaxRevoked         = 20_000
+	MaxListed          = MaxRevoked + 3_000
 )
 
 // The revoked list's change log bounds (revoked.go): the changes a reader
@@ -429,8 +435,8 @@ func (s State) Validate() error {
 			return err
 		}
 	}
-	if n := len(s.Revoked); n > MaxRevoked {
-		return fmt.Errorf("%w: %d revoked tokens, want at most %d", ErrInvalid, n, MaxRevoked)
+	if n := len(s.Revoked); n > MaxListed {
+		return fmt.Errorf("%w: %d revoked tokens, want at most %d", ErrInvalid, n, MaxListed)
 	}
 	for id, expires := range s.Revoked {
 		if !identitywire.ValidAPITokenID(id) || expires <= 0 || expires >= MaxRevokedExpiry {
@@ -447,11 +453,12 @@ func (s State) Validate() error {
 }
 
 // validateMade checks the made list: good ids and expiries, none of them
-// revoked, and the two lists together within MaxRevoked, so a revoke of
-// every made token always fits (Signer.AddMade).
+// revoked, and the two lists together within MaxListed. Creates stop at
+// MaxRevoked (Signer.AddMade), so a revoke of every made token always
+// fits, and so does one of a token the made list lost, up to MaxListed.
 func (s State) validateMade() error {
-	if n := len(s.Revoked) + len(s.Made); n > MaxRevoked {
-		return fmt.Errorf("%w: %d revoked and made tokens, want at most %d", ErrInvalid, n, MaxRevoked)
+	if n := len(s.Revoked) + len(s.Made); n > MaxListed {
+		return fmt.Errorf("%w: %d revoked and made tokens, want at most %d", ErrInvalid, n, MaxListed)
 	}
 	for id, expires := range s.Made {
 		if !identitywire.ValidAPITokenID(id) || expires <= 0 || expires >= MaxRevokedExpiry {

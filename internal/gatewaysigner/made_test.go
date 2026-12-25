@@ -1,6 +1,7 @@
 package gatewaysigner
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -179,6 +180,136 @@ func TestSignerAddMade(t *testing.T) {
 	}
 	if got := load(); got.Made[testID(3)] != 0 || got.Made[testID(4)] != 0 || got.Revoked[testID(1)] != 0 || got.Made[testID(5)] == 0 {
 		t.Fatalf("expired tokens kept: made %v, revoked %v", got.Made, got.Revoked)
+	}
+}
+
+// A revoke at a gateway (RevokeToken) lists a made token at its own
+// expiry, whatever expiry the caller read, as one change. A token the made
+// list lost is listed at the expiry of its record (known). Nothing is
+// written for a token listed already, past its expiry, or with no made
+// entry and no record. With no entropy for the change's tag it writes
+// nothing either.
+func TestSignerRevokeToken(t *testing.T) {
+	ring, f, clock := dataRing(t), emptySecret(), newClock()
+	g := signerOn(t, f, ring, clock)
+	ctx := context.Background()
+	mustSync(t, g, 0, true)
+	exp := clock.now().Unix() + 3600
+	for _, id := range []string{testID(1), testID(2)} {
+		if err := g.AddMade(ctx, id, exp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := g.AddMade(ctx, testID(3), clock.now().Unix()+60); err != nil {
+		t.Fatal(err)
+	}
+	load := func() State {
+		t.Helper()
+		l, err := gateway(t, f, ring).Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l.State
+	}
+	w, head := f.writes(), load().RevokedHead()
+	if listed, err := g.RevokeToken(ctx, testID(1), exp+999); err != nil || !listed || f.writes() != w+1 {
+		t.Fatalf("a made token: %v, %v, %d writes", listed, err, f.writes()-w)
+	}
+	got := load()
+	if got.Revoked[testID(1)] != exp || got.Made[testID(1)] != 0 || got.RevokedHead().Version != head.Version+1 {
+		t.Fatalf("after the revoke: revoked %v, made %v, head %+v", got.Revoked, got.Made, got.RevokedHead())
+	}
+	if l, err := g.RevokedSince(&head); err != nil || len(l.Revoked) != 1 || l.Revoked[testID(1)] != exp || l.Signed == nil {
+		t.Fatalf("the change readers get: %+v, %v", l, err)
+	}
+	// A token the made list lost (a Secret restore) is listed at its
+	// record's expiry.
+	lost := testID(7)
+	if listed, err := g.RevokeToken(ctx, lost, exp+60); err != nil || !listed || load().Revoked[lost] != exp+60 {
+		t.Fatalf("a lost token: %v, %v, revoked %v", listed, err, load().Revoked)
+	}
+	clock.add(time.Minute + PruneGrace)
+	for name, tc := range map[string]struct {
+		id    string
+		known int64
+	}{
+		"listed already":            {testID(1), exp + 500},
+		"a lost token again":        {lost, exp + 60},
+		"no made entry, no record":  {testID(9), 0},
+		"past its expiry":           {testID(3), 0},
+		"a malformed id, no record": {"tok_", 0},
+	} {
+		w := f.writes()
+		if listed, err := g.RevokeToken(ctx, tc.id, tc.known); err != nil || listed || f.writes() != w {
+			t.Errorf("%s: %v, %v, %d writes", name, listed, err, f.writes()-w)
+		}
+	}
+	g.rand = bytes.NewReader(nil)
+	w = f.writes()
+	if listed, err := g.RevokeToken(ctx, testID(2), 0); err == nil || listed || f.writes() != w || load().Made[testID(2)] != exp {
+		t.Fatalf("no entropy: %v, %v, %d writes", listed, err, f.writes()-w)
+	}
+	g.rand = nil
+	f.set(func(f *fakeAPI) { f.code = http.StatusForbidden })
+	if _, err := g.RevokeToken(ctx, testID(2), 0); !errors.Is(err, ErrDenied) {
+		t.Fatalf("a failed read: %v", err)
+	}
+	f.set(func(f *fakeAPI) { f.code = 0 })
+	if listed, err := g.RevokeToken(ctx, testID(2), 0); err != nil || !listed || load().Revoked[testID(2)] != exp {
+		t.Fatalf("after the read works again: %v, %v", listed, err)
+	}
+}
+
+// #2099 P3-42 (the reviewer's probe): a Secret restored from a backup
+// keeps the approval key but forgets the tokens made after the backup.
+// Creates then refill the lists to MaxRevoked. A revoke of a lost token,
+// listed at its record's expiry, still fits, and so does one revoke of
+// every made token with it.
+func TestSignerRevokeAfterARestore(t *testing.T) {
+	ring, f, clock := dataRing(t), emptySecret(), newClock()
+	g := signerOn(t, f, ring, clock)
+	ctx := context.Background()
+	exp := clock.now().Unix() + 3600
+	revoked := RevokedCreateLimit - 1
+	backup, _, err := Seal(ring, "aerolvm/t-gateway-signer", madeState(revoked, MaxRevoked-revoked-3, exp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := func(b []byte) {
+		f.set(func(f *fakeAPI) { f.data = map[string]any{SecretDataKey: base64.StdEncoding.EncodeToString(b)} })
+	}
+	set(backup)
+	mustSync(t, g, 4, true)
+	lost := []string{testID(30_000), testID(30_001), testID(30_002)}
+	for _, id := range lost {
+		if err := g.AddMade(ctx, id, exp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustSync(t, g, 7, true)
+	set(backup)
+	mustSync(t, g, 7, true)
+	for _, id := range []string{testID(30_100), testID(30_101), testID(30_102)} {
+		if err := g.AddMade(ctx, id, exp); err != nil {
+			t.Fatalf("a create after the restore: %v", err)
+		}
+	}
+	if err := g.AddMade(ctx, testID(30_103), exp); !errors.Is(err, ErrCreateLimit) {
+		t.Fatalf("creates past the bound after the restore: %v", err)
+	}
+	if listed, err := g.RevokeToken(ctx, lost[0], exp); err != nil || !listed {
+		t.Fatalf("a revoke of a lost token at the bound: %v, %v", listed, err)
+	}
+	g.mu.Lock()
+	all := maps.Clone(g.loaded.State.Made)
+	g.mu.Unlock()
+	all[lost[1]] = exp
+	if changed, err := g.Revoke(ctx, all); err != nil || !changed {
+		t.Fatalf("one revoke of every made token and a lost one: %v, %v", changed, err)
+	}
+	l, err := gateway(t, f, ring).Load(ctx)
+	if err != nil || len(l.State.Made) != 0 || len(l.State.Revoked) != MaxRevoked+2 {
+		t.Fatalf("after the revokes: %d made, %d revoked, %v", len(l.State.Made), len(l.State.Revoked), err)
 	}
 }
 

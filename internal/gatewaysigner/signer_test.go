@@ -1136,9 +1136,10 @@ func TestSignerRevoke(t *testing.T) {
 	}
 }
 
-// A revoke past MaxRevoked is refused and writes nothing: the Secret
-// stays one every gateway can read. Phase 4i's create cap keeps the list
-// below the bound, so a revoke never meets it.
+// A revoke past MaxListed is refused (ErrListFull) and writes nothing: the
+// Secret stays one every gateway can read. The create cap keeps the lists
+// at MaxRevoked, so only tokens a Secret restore left out of the made list
+// take them past it, and only a run of such restores to MaxListed.
 func TestSignerRevokeAtTheBound(t *testing.T) {
 	ring, f, clock := dataRing(t), emptySecret(), newClock()
 	g := signerOn(t, f, ring, clock)
@@ -1146,7 +1147,7 @@ func TestSignerRevokeAtTheBound(t *testing.T) {
 	st.ApprovalKeys = []ApprovalKey{{ID: TokenKeyIDBit | 3, Seed: key(10), Created: 1_800_000_000}}
 	st.Revoked = map[string]int64{}
 	exp := clock.now().Unix() + 3600
-	for i := range MaxRevoked {
+	for i := range MaxListed {
 		st.Revoked[testID(i)] = exp
 	}
 	sealed, _, err := Seal(ring, "aerolvm/t-gateway-signer", st)
@@ -1156,7 +1157,7 @@ func TestSignerRevokeAtTheBound(t *testing.T) {
 	f.set(func(f *fakeAPI) { f.data = map[string]any{SecretDataKey: base64.StdEncoding.EncodeToString(sealed)} })
 	mustSync(t, g, 4, true)
 	w := f.writes()
-	if _, err := g.Revoke(context.Background(), map[string]int64{testID(MaxRevoked): exp}); !errors.Is(err, ErrInvalid) || f.writes() != w {
+	if _, err := g.Revoke(context.Background(), map[string]int64{testID(MaxListed): exp}); !errors.Is(err, ErrListFull) || f.writes() != w {
 		t.Fatalf("a revoke past the bound: %v, %d writes", err, f.writes()-w)
 	}
 	// A listed token at a later expiry still fits.
@@ -1283,7 +1284,7 @@ func TestSignerRevokeDrainsTheList(t *testing.T) {
 	st := goodState()
 	st.ApprovalKeys = []ApprovalKey{{ID: TokenKeyIDBit | 3, Seed: key(10), Created: 1_800_000_000}}
 	st.Revoked = map[string]int64{}
-	for i := range MaxRevoked {
+	for i := range MaxListed {
 		st.Revoked[testID(i)] = clock.now().Unix() - 3600
 	}
 	sealed, _, err := Seal(ring, "aerolvm/t-gateway-signer", st)
@@ -1296,12 +1297,12 @@ func TestSignerRevokeDrainsTheList(t *testing.T) {
 	mustSync(t, g, 4, true)
 	// The list is at its bound, every token in it long expired: a token
 	// that expires now still goes in, and stays through the grace.
-	inGrace := testID(MaxRevoked)
+	inGrace := testID(MaxListed)
 	if changed, err := g.Revoke(context.Background(), map[string]int64{inGrace: clock.now().Unix()}); err != nil || !changed {
 		t.Fatalf("a revoke at the bound of dead entries: %v, %v", changed, err)
 	}
 	clock.add(PruneGrace - time.Second)
-	live := testID(MaxRevoked + 1)
+	live := testID(MaxListed + 1)
 	w := f.writes()
 	if changed, err := g.Revoke(context.Background(), map[string]int64{live: clock.now().Unix() + 3600}); err != nil || !changed || f.writes() != w+1 {
 		t.Fatalf("a live token: %v, %v, %d writes", changed, err, f.writes()-w)

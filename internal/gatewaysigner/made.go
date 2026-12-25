@@ -39,6 +39,10 @@ var (
 	// ErrTokenIDTaken: a made token id either list already holds. Mint
 	// another.
 	ErrTokenIDTaken = errors.New("gateway signer: the API token id is already listed")
+	// ErrListFull: a revoke that would take the two lists past MaxListed.
+	// Only tokens the made list lost add to them (RevokeToken), so only a
+	// run of Secret restores with no approval-key rotation gets here.
+	ErrListFull = errors.New("gateway signer: the revoked list is full")
 )
 
 // AddMade adds the API token id, which expires at expires (Unix seconds),
@@ -69,6 +73,32 @@ func (g *Signer) ForgetMade(ctx context.Context, id string) error {
 		return next, true, nil
 	})
 	return err
+}
+
+// RevokeToken is a revoke at a gateway: it lists the API token id as
+// revoked, as one change (Revoke). A made token moves from the made list
+// at its own expiry, so the two lists stay as long together. A token the
+// made list does not hold is listed at known, the expiry of its live,
+// signed record that the gateway read (0: none): one made after the
+// backup a restored Secret came from. That adds to the two lists, up to
+// MaxListed (ErrListFull past it). Anything else writes nothing (listed
+// false): a token listed already, or an id with no such record, so no
+// caller can fill the list with ids that were never tokens.
+func (g *Signer) RevokeToken(ctx context.Context, id string, known int64) (listed bool, err error) {
+	return g.change(ctx, func(st State, _ time.Time) (State, bool, error) {
+		exp, ok := st.Made[id]
+		if _, revoked := st.Revoked[id]; !ok && (revoked || known <= 0) {
+			return st, false, nil
+		}
+		if !ok {
+			exp = known
+		}
+		tag, err := g.revokedTag()
+		if err != nil {
+			return st, false, err
+		}
+		return st.addRevoked(map[string]int64{id: exp}, tag)
+	})
 }
 
 // addMade is s with id in the made list, expiring at expires.
