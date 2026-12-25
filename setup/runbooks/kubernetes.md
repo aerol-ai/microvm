@@ -1518,6 +1518,20 @@ runbook: [Gateway signer reset](secrets-and-audit.md#gateway-signer-reset).
 **Check.** Read the API server's audit log for writes to the Secret by
 anyone but the gateway signer's service account.
 
+## SandboxdGatewaySignerResetPending
+
+**What it means.** A gateway pod of a remote cell holds a signer Secret
+that was put back from an older backup, and nobody has chosen what happens
+to the API tokens made after the backup. Those tokens still work, and
+API token creates get 503 `reset_pending` until the approval key is
+rotated or the reset acknowledged. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook:
+[Gateway signer reset pending](secrets-and-audit.md#gateway-signer-reset-pending).
+
+**Check.** Run `sandboxd gateway-signer approval-key` in a gateway pod
+(container `agent`): it prints the pending reset's generation.
+
 ## SandboxdGatewayKeysRefused
 
 **What it means.** A gateway or worker refused signed key entries or a
@@ -1565,8 +1579,9 @@ keeps that name and its runbook:
 [Gateway token create limit](secrets-and-audit.md#gateway-token-create-limit).
 
 **Check.** Read `aerolvm_gateway_token_creates_refused_total` on the
-gateway pods, and ask the customer how many tokens their jobs make and
-revoke.
+gateway pods (`create_limit`: the gateways' lists; `cell_limit`: the
+cell's count of live tokens), and ask the customer how many tokens their
+jobs make and revoke.
 
 ## SandboxdGatewayRevokedListFull
 
