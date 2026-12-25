@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"reflect"
@@ -751,6 +752,105 @@ func TestCutoffRegisterLimitsAreFixed(t *testing.T) {
 	}
 }
 
+// TestCutoffViewCarriesNoSecrets: a row's placement view has no secret
+// handle and no field for one, and its spec must come redacted, as every
+// spec in the log does. A copy registers with no secret in the cell.
+func TestCutoffViewCarriesNoSecrets(t *testing.T) {
+	// The view's fields are pinned: a new one is a decision, not a drift.
+	var names []string
+	vt := reflect.TypeOf(CutoffPlacementView{})
+	for i := 0; i < vt.NumField(); i++ {
+		names = append(names, vt.Field(i).Name)
+	}
+	if want := []string{"OwnerAPIURL", "OwnerDataPlaneHost", "OwnerRef", "Spec"}; !reflect.DeepEqual(names, want) {
+		t.Fatalf("view fields = %v, want %v", names, want)
+	}
+	// No field of a full row, keep or command that names a secret holds a
+	// value (the spec's own types write some such keys empty).
+	h := newCRFSM(t)
+	row := h.row("sb-a")
+	row.View.OwnerDataPlaneHost = "dp.example"
+	row.View.Spec = &models.CreateSandboxRequest{Image: "alpine", Name: "n",
+		Registry: &models.RegistryAuth{Server: "r.example", Username: "u"},
+		Mounts:   []models.MountSpec{{Type: "s3", Target: "/data", Source: "bucket"}}}
+	k := CutoffKeep{SandboxID: "sb-k", NodeID: "w9", IncarnationID: "i", View: row.View, Expect: CutoffKeepExpect{Generation: h.gen, Version: 3, IncarnationID: "i0"}}
+	cmd := command{Op: opRegisterCutoff, CutoffRegister: &CutoffRegisterCommand{Generation: h.gen, Rows: []CutoffRegisterRow{row},
+		Closed: []CutoffRecordRef{{SandboxID: "c", IncarnationID: "i"}}, AuditExpiresUnix: 1, AuditIndexMax: 1}}
+	for name, v := range map[string]any{"row": row, "keep": k, "command": cmd.CutoffRegister} {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var tree any
+		if err := json.Unmarshal(b, &tree); err != nil {
+			t.Fatal(err)
+		}
+		var walk func(path string, n any)
+		walk = func(path string, n any) {
+			switch x := n.(type) {
+			case map[string]any:
+				for key, child := range x {
+					l := strings.ToLower(key)
+					for _, bad := range []string{"secret", "password", "credential", "token", "env"} {
+						if strings.Contains(l, bad) && !crEmptyJSON(child) {
+							t.Fatalf("%s carries %s.%s = %v", name, path, key, child)
+						}
+					}
+					walk(path+"."+key, child)
+				}
+			case []any:
+				for _, child := range x {
+					walk(path+"[]", child)
+				}
+			}
+		}
+		walk(name, tree)
+	}
+	// A spec that is not redacted is refused, at the leader and in apply.
+	for name, spec := range map[string]*models.CreateSandboxRequest{
+		"env":               {Image: "alpine", Env: map[string]string{"K": "v"}},
+		"registry password": {Image: "alpine", Registry: &models.RegistryAuth{Server: "r", Username: "u", Password: "p"}},
+		"mount credentials": {Image: "alpine", Mounts: []models.MountSpec{{Type: "s3", Target: "/d", Credentials: map[string]string{"k": "v"}}}},
+	} {
+		r := h.row("sb-s")
+		r.View.Spec = spec
+		got := h.apply(command{Op: opRegisterCutoff, CutoffRegister: &CutoffRegisterCommand{Generation: h.gen, Rows: []CutoffRegisterRow{r}}})
+		if !errors.Is(asError(got), errCutoffRegisterInvalid) {
+			t.Fatalf("a row whose spec carries %s = %v", name, got)
+		}
+		kk := k
+		kk.View.Spec = spec
+		if err := kk.validate(); !errors.Is(err, errCutoffRegisterInvalid) {
+			t.Fatalf("a keep whose spec carries %s = %v", name, err)
+		}
+		if _, ok := h.placement("sb-s"); ok {
+			t.Fatalf("a spec with %s was placed", name)
+		}
+	}
+	if cutoffSpecCarriesSecrets(nil) || cutoffSpecCarriesSecrets(row.View.Spec) {
+		t.Fatal("a redacted spec reads as carrying secrets")
+	}
+}
+
+// crEmptyJSON reports a decoded JSON value that holds nothing.
+func crEmptyJSON(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return true
+	case string:
+		return x == ""
+	case bool:
+		return !x
+	case float64:
+		return x == 0
+	case map[string]any:
+		return len(x) == 0
+	case []any:
+		return len(x) == 0
+	}
+	return false
+}
+
 // crRecorder keeps the cut-off outcomes' audit events.
 type crRecorder struct {
 	ccRecorder
@@ -896,7 +996,7 @@ func TestCutoffRegisterOnALeader(t *testing.T) {
 	c.cellGen.marker.Store(nil)
 	// A batch past the byte bound is refused before it is proposed.
 	big := row("sb-big")
-	big.View.Spec = &models.CreateSandboxRequest{Image: "alpine", Env: map[string]string{"K": strings.Repeat("v", maxCutoffRegisterBytes)}}
+	big.View.Spec = &models.CreateSandboxRequest{Image: strings.Repeat("i", maxCutoffRegisterBytes)}
 	if _, err := c.RegisterCutoffRows(ctx, self, CutoffRegisterCommand{Generation: cur.ID, Rows: []CutoffRegisterRow{big}}); !errors.Is(err, errCutoffRegisterInvalid) {
 		t.Fatalf("a batch past 256 KiB = %v", err)
 	}

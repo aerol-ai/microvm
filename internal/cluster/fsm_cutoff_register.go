@@ -220,7 +220,29 @@ func (v CutoffPlacementView) validate() error {
 	if len(v.OwnerRef) > maxCutoffSandboxIDLen*2 || len(v.OwnerAPIURL) > 2048 || len(v.OwnerDataPlaneHost) > 2048 {
 		return fmt.Errorf("%w: a placement field is too long", errCutoffRegisterInvalid)
 	}
+	if cutoffSpecCarriesSecrets(v.Spec) {
+		return fmt.Errorf("%w: a placement's spec carries secrets; it must be redacted, as every spec in the log is", errCutoffRegisterInvalid)
+	}
 	return nil
+}
+
+// cutoffSpecCarriesSecrets reports a spec with any field the service's
+// RedactClusterSecrets clears: env, a registry password, a mount's
+// credentials. A view has no secret handle and the log never holds a
+// plaintext secret, so a copy registers with none.
+func cutoffSpecCarriesSecrets(s *models.CreateSandboxRequest) bool {
+	if s == nil {
+		return false
+	}
+	if len(s.Env) > 0 || s.Registry != nil && s.Registry.Password != "" {
+		return true
+	}
+	for _, m := range s.Mounts {
+		if len(m.Credentials) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (r CutoffRegisterRow) validate() error {
