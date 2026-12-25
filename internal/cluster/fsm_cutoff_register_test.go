@@ -1240,6 +1240,20 @@ func TestCutoffRegisterOnALeader(t *testing.T) {
 			t.Fatalf("a close of another worker's row (claiming %q) = %v", claimed, err)
 		}
 	}
+	// A batch that names self as its sender and carries self's rows, with
+	// and without a close: the sender is the session's mTLS id whatever the
+	// batch says, so the rows are another worker's and the batch is
+	// refused. Only the leader's overwrite of WorkerID refuses the
+	// rows-only batch: apply would take it as self's.
+	for name, closed := range map[string][]CutoffRecordRef{
+		"rows":             nil,
+		"rows and a close": {{SandboxID: "sb-a", IncarnationID: "cinc-sb-a"}},
+	} {
+		if _, err := c.RegisterCutoffRows(ctx, "w-other", CutoffRegisterCommand{WorkerID: self, Generation: cur.ID,
+			Rows: []CutoffRegisterRow{row("sb-b")}, Closed: closed}); !errors.Is(err, errCutoffRegisterInvalid) {
+			t.Fatalf("a batch of %s claiming another worker's id = %v", name, err)
+		}
+	}
 	if c.raft.raft.LastIndex() != before {
 		t.Fatalf("a refused close proposed: index %d -> %d", before, c.raft.raft.LastIndex())
 	}
