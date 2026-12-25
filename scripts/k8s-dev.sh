@@ -48,8 +48,9 @@
 #                                  # runs). Unset, the cache dies with the
 #                                  # build container, as it always did.
 #   AEROL_K8S_GO_IMAGE=<ref> ...   # the golang image that builds sandboxd
-#                                  # (default public.ecr.aws/docker/library/golang:1.26; CI pins it to a
-#                                  # digest)
+#                                  # (default public.ecr.aws/docker/library/golang:<go.mod's
+#                                  # go>; CI pulls it through scripts/pull-image.sh, which
+#                                  # falls back to mirror.gcr.io, and pins it to a digest)
 #   AEROL_K8S_BUILD_ONLY=1 ...     # build the images and stop: no kind
 #                                  # cluster, no install (the BYOC lab,
 #                                  # integration-tests/byoc-lab, loads them
@@ -100,7 +101,10 @@ tag="dev"
 [[ "$mode" == cluster || "$privilege" == split ]] && tag="${AEROL_K8S_VERSION:-v0.0.0-dev.1}"
 ldflags="-X github.com/aerol-ai/microvm/internal/version.Version=$tag"
 # test.yml reads this default to pull and pin the image: keep the form.
-go_image="${AEROL_K8S_GO_IMAGE:-public.ecr.aws/docker/library/golang:1.26}"
+# The tag is go.mod's go line, the Go every other CI job builds with, so a
+# registry that falls back serves the same Go (integration-tests/safety
+# keeps the two equal).
+go_image="${AEROL_K8S_GO_IMAGE:-public.ecr.aws/docker/library/golang:1.26.12}"
 # Docker takes a bare name in -v as a named volume, not a folder, and this
 # script runs from the repository root, not the caller's folder.
 gocache="${AEROL_K8S_GOCACHE:-}"
