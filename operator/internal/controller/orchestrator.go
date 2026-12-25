@@ -21,6 +21,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
+	"github.com/aerol-ai/microvm/pkg/edgedns"
 	"github.com/aerol-ai/microvm/pkg/enrollwire"
 )
 
@@ -279,6 +280,9 @@ func refuseOrchestrator(c *v1.AerolCluster) string {
 		if why := refuseTrial(c); why != "" {
 			return why
 		}
+		if why := checkEdgeSettings(o.ControlOnly); why != "" {
+			return why
+		}
 	}
 	if orchestratorShape(c) != shapeRemote && s.Servers.Count != 3 && s.Servers.Count != 5 && (s.Servers.Count != 1 || trialOf(c) == nil) {
 		if s.Servers.Count == 1 {
@@ -365,6 +369,37 @@ func checkLinkEndpoints(field string, eps []string, required bool) string {
 			return fmt.Sprintf("%s: %q is listed twice", field, ep)
 		}
 		seen[strings.TrimSpace(ep)] = true
+	}
+	return ""
+}
+
+// checkEdgeSettings mirrors sandboxd's check of SB_CLUSTER_EDGE_DOMAIN,
+// SB_CLUSTER_EDGE_DENY and SB_CLUSTER_EDGE_HOST_ZONES (internal/config
+// edge_state.go), so a bad setting is named on the AerolCluster, not in a
+// crash-looping server.
+func checkEdgeSettings(co *v1.ControlOnlySpec) string {
+	if co.EdgeDomain != "" {
+		if err := edgedns.ValidDomain(co.EdgeDomain); err != nil {
+			return "orchestrator.controlOnly.edgeDomain: " + err.Error()
+		}
+	}
+	// The servers read each as one comma-separated list: an entry with a
+	// comma would quietly become two.
+	for _, d := range co.EdgeDeny {
+		if strings.Contains(d, ",") || strings.TrimSpace(d) == "" {
+			return fmt.Sprintf("orchestrator.controlOnly.edgeDeny: %q is not one range, address or zone", d)
+		}
+	}
+	if _, err := edgedns.ParseDenied("orchestrator.controlOnly.edgeDeny", strings.Join(co.EdgeDeny, ",")); err != nil {
+		return err.Error()
+	}
+	for _, z := range co.EdgeHostZones {
+		if strings.Contains(z, ",") || strings.TrimSpace(z) == "" {
+			return fmt.Sprintf("orchestrator.controlOnly.edgeHostZones: %q is not one DNS zone", z)
+		}
+	}
+	if _, err := edgedns.ParseHostZones("orchestrator.controlOnly.edgeHostZones", strings.Join(co.EdgeHostZones, ",")); err != nil {
+		return err.Error()
 	}
 	return ""
 }
@@ -565,6 +600,17 @@ func addOrchestrator(spec *corev1.PodSpec, in StampInput) {
 		}
 		if eps := c.Spec.Orchestrator.ControlOnly.LinkEndpoints; len(eps) > 0 {
 			env = append(env, corev1.EnvVar{Name: "SB_CLUSTER_LINK_ENDPOINTS", Value: strings.Join(eps, ",")})
+		}
+		// The edge state report (Phase 6 item 2, errata E-3): set only for
+		// an Aerol name, so a cell without one renders as before.
+		if d := c.Spec.Orchestrator.ControlOnly.EdgeDomain; d != "" {
+			env = append(env, corev1.EnvVar{Name: "SB_CLUSTER_EDGE_DOMAIN", Value: d})
+		}
+		if deny := c.Spec.Orchestrator.ControlOnly.EdgeDeny; len(deny) > 0 {
+			env = append(env, corev1.EnvVar{Name: "SB_CLUSTER_EDGE_DENY", Value: strings.Join(deny, ",")})
+		}
+		if zones := c.Spec.Orchestrator.ControlOnly.EdgeHostZones; len(zones) > 0 {
+			env = append(env, corev1.EnvVar{Name: "SB_CLUSTER_EDGE_HOST_ZONES", Value: strings.Join(zones, ",")})
 		}
 		// Only from the lab annotation: a server with a link listener
 		// otherwise holds the control ring alone (config.KeyRing).

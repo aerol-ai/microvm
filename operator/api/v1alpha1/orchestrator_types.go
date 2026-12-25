@@ -312,6 +312,28 @@ type ControlOnlySpec struct {
 	// removed.
 	// +optional
 	Trial *TrialSpec `json:"trial,omitempty"`
+	// EdgeDomain is the edge domain Aerol gave the data plane this cell
+	// serves (an Aerol name). The servers take an edge state report from
+	// the data plane's operator only for this domain
+	// (SB_CLUSTER_EDGE_DOMAIN). Empty: the cell takes no report.
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	EdgeDomain string `json:"edgeDomain,omitempty"`
+	// EdgeDeny are the ranges (CIDRs or addresses) and DNS zones that no
+	// edge state report may name, such as Aerol's own
+	// (SB_CLUSTER_EDGE_DENY). Used only with EdgeDomain.
+	// +kubebuilder:validation:MaxItems=64
+	// +optional
+	EdgeDeny []string `json:"edgeDeny,omitempty"`
+	// EdgeHostZones are the DNS zones a host name in an edge state report
+	// must be under (SB_CLUSTER_EDGE_HOST_ZONES): load balancer zones,
+	// where the cloud runs the DNS. Empty: the servers take IP addresses
+	// only. There is no built-in list; a cell serving AWS lists
+	// elb.<region>.amazonaws.com for each region and elb.amazonaws.com.
+	// Used only with EdgeDomain.
+	// +kubebuilder:validation:MaxItems=64
+	// +optional
+	EdgeHostZones []string `json:"edgeHostZones,omitempty"`
 }
 
 // TrialSpec is a trial cell's limits. Both are required, so a trial is

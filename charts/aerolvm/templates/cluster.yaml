@@ -487,11 +487,33 @@ spec:
         maxSandboxes: {{ int64 .maxSandboxes }}
         maxWorkers: {{ int64 .maxWorkers }}
       {{- end }}
+      {{- with .Values.cluster.orchestrator.controlOnly.edgeDomain }}
+      edgeDomain: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.cluster.orchestrator.controlOnly.edgeDeny }}
+      edgeDeny:
+        {{- range . }}
+        - {{ . | quote }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.cluster.orchestrator.controlOnly.edgeHostZones }}
+      edgeHostZones:
+        {{- range . }}
+        - {{ . | quote }}
+        {{- end }}
+      {{- end }}
   {{- end }}
   {{- if .Values.edge.enabled }}
   edge:
     domain: {{ .Values.edge.domain | quote }}
     tlsSecret: {{ include "aerolvm.edgeTLSSecret" . }}
+    {{- /* manual, the default, renders nothing, so an install that keeps
+    it renders as before. */}}
+    {{- with include "aerolvm.edgeRecords" . }}
+    {{- if ne . "manual" }}
+    records: {{ . | quote }}
+    {{- end }}
+    {{- end }}
   {{- end }}
   {{- with .Values.cluster.federation }}
   {{- if .idKeySecret }}

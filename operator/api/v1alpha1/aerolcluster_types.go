@@ -323,7 +323,20 @@ type EdgeSpec struct {
 	// is namespaced, and a second Certificate would be a second issuance.
 	// +optional
 	TLSSecret string `json:"tlsSecret,omitempty"`
+	// Records says who writes <domain> and *.<domain>, as the chart's
+	// edge.records: manual (the default) or externalDNS, which the
+	// operator only checks, or aerol, a name under an Aerol zone. With
+	// aerol, in a remote cell (orchestrator.remote), the operator reports
+	// its edge to the orchestrator, for Aerol's fleet manager to write the
+	// records from.
+	// +kubebuilder:validation:Enum=manual;externalDNS;aerol
+	// +optional
+	Records string `json:"records,omitempty"`
 }
+
+// EdgeRecordsAerol is EdgeSpec.Records for a name Aerol's fleet manager
+// writes.
+const EdgeRecordsAerol = "aerol"
 
 // IssuerRef names a cert-manager issuer.
 type IssuerRef struct {

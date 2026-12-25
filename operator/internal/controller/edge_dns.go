@@ -301,6 +301,9 @@ func (r *ClusterReconciler) checkEdgeDNS(ctx context.Context, c *v1.AerolCluster
 func (r *ClusterReconciler) forgetEdge(name types.NamespacedName) {
 	r.dns().forget(name)
 	forgetEdgeDNS(name)
+	r.edgeReportMu.Lock()
+	delete(r.edgeReported, name)
+	r.edgeReportMu.Unlock()
 }
 
 // forgetEdgeDNS drops a cluster's aerolvm_edge_dns_ok: a series left behind

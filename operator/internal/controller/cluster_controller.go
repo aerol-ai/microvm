@@ -116,6 +116,10 @@ type ClusterReconciler struct {
 	// (reportOperatorVersion).
 	opReportMu sync.Mutex
 	opReported map[types.UID]operatorReport
+	// edgeReported is the last edge state report sent for each cluster
+	// (edge_state_report.go).
+	edgeReportMu sync.Mutex
+	edgeReported map[types.NamespacedName]edgeReportSent
 
 	// Resolver answers the edge DNS check (edge_dns.go); nil is the pod's
 	// own DNS. DNS runs the edge's lookups off this worker; nil makes
@@ -393,6 +397,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		logger.Info("keeping the servers' cell limits failed; retrying", "err", err)
 	}
 	r.reconcileSubCARenewal(ctx, &c, api)
+	r.reportEdgeState(ctx, &c, api)
 	r.updateStatus(ctx, &c, nodes)
 	return ctrl.Result{RequeueAfter: 30 * time.Second}, r.Status().Update(ctx, &c)
 }
