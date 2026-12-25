@@ -12,6 +12,11 @@ import (
 	"github.com/hashicorp/raft"
 )
 
+// SkipRealRaftUnderSkewForTest is skipRealRaftUnderSkew for a package
+// cluster_test file that starts a real cluster (cluster.New):
+// TestRealRaftTestsSkipUnderSkew asks it to call this first.
+func SkipRealRaftUnderSkewForTest(t testing.TB) { skipRealRaftUnderSkew(t) }
+
 // WallRefusalsForTest is wallRefusals, and WallRefusalsOfForTest is
 // wallRefusalsOf, for route_wall_e2e_test.go.
 var (

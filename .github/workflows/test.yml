@@ -323,7 +323,7 @@ jobs:
             split: ./internal/cluster=3 ./internal/service=2
             skip: ""
             netns: "1"
-            timeout: 20 # longest green run 5.5 min
+            timeout: 20 # longest green run about 8.5 min, with the fsmskew step
           # The live suite's harness is here for its offline tests:
           # TestSoakScriptSQLMatchesTheStoreSchema reads internal/store's
           # schema, so a store change alone must run it. A few seconds.
@@ -402,9 +402,12 @@ jobs:
       # themselves in this build (skipRealRaftUnderSkew). The rest still ran
       # 4.5 min one after another on a laptop, so it runs in three parts
       # side by side, like the step above. No -short: some FSM tests skip
-      # under it.
+      # under it. The condition is the one group test and nothing more:
+      # integration-tests/safety reads it (stepRunsForGroup) and counts any
+      # other condition as running in every group. So it runs only after
+      # the step above passed.
       - name: Cluster FSM tests under a skewed local clock (fsmskew)
-        if: ${{ !cancelled() && matrix.group == 'cluster-service' }}
+        if: ${{ matrix.group == 'cluster-service' }}
         env:
           GO_TEST_SPLIT: ./internal/cluster=3
           GO_TEST_NETNS: ${{ matrix.netns }}

@@ -17,7 +17,8 @@ import (
 // so the skew (fsm_clock_skew.go) cannot change such a test; skipping it
 // keeps the CI step to the FSM-level tests, which build entries by hand.
 // Every test function or helper that calls New or setupRaft calls this
-// first (TestRealRaftTestsSkipUnderSkew).
+// first (TestRealRaftTestsSkipUnderSkew); a package cluster_test file
+// calls SkipRealRaftUnderSkewForTest (export_test.go).
 func skipRealRaftUnderSkew(t testing.TB) {
 	t.Helper()
 	if fsmClockSkewBuild() {
@@ -46,16 +47,27 @@ func TestFSMClockSkewOnlyInTheTaggedBuild(t *testing.T) {
 	}
 }
 
-// firstCall is where body first calls one of the package-level functions
-// in names (a plain identifier, not a selector such as errors.New), or
-// token.NoPos.
-func firstCall(body *ast.BlockStmt, names ...string) token.Pos {
+// firstCall is where body first calls one of the functions in names, as a
+// plain identifier (New) or from package cluster_test (cluster.New), or
+// token.NoPos. A selector on anything else, such as errors.New, is not one.
+func firstCall(body ast.Node, names ...string) token.Pos {
 	first := token.NoPos
 	ast.Inspect(body, func(n ast.Node) bool {
-		if c, ok := n.(*ast.CallExpr); ok {
-			if id, ok := c.Fun.(*ast.Ident); ok && slices.Contains(names, id.Name) && (first == token.NoPos || c.Pos() < first) {
-				first = c.Pos()
+		c, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		name := ""
+		switch f := c.Fun.(type) {
+		case *ast.Ident:
+			name = f.Name
+		case *ast.SelectorExpr:
+			if pkg, ok := f.X.(*ast.Ident); ok && pkg.Name == "cluster" {
+				name = f.Sel.Name
 			}
+		}
+		if slices.Contains(names, name) && (first == token.NoPos || c.Pos() < first) {
+			first = c.Pos()
 		}
 		return true
 	})
@@ -90,30 +102,95 @@ func parsePackageFiles(t *testing.T, keep func(name string) bool) (*token.FileSe
 	return fset, files
 }
 
-// TestRealRaftTestsSkipUnderSkew (#2217): every test function or helper
-// that starts a real cluster (New) or Raft node (setupRaft) skips under
-// -tags fsmskew, and skips before it starts one. A new one that does not
-// would add its run time to the fsmskew CI step for nothing.
-func TestRealRaftTestsSkipUnderSkew(t *testing.T) {
-	fset, files := parsePackageFiles(t, func(name string) bool { return strings.HasSuffix(name, "_test.go") })
+// realRaftWithoutSkip names every function, and every function literal in
+// a package-level var, that starts a real cluster (New, or cluster.New
+// from package cluster_test) or Raft node (setupRaft) before it calls
+// skipRealRaftUnderSkew (or SkipRealRaftUnderSkewForTest).
+func realRaftWithoutSkip(fset *token.FileSet, files []*ast.File) []string {
 	var missing []string
+	check := func(name string, at token.Pos, body ast.Node) {
+		start := firstCall(body, "New", "setupRaft")
+		if start == token.NoPos {
+			return
+		}
+		if skip := firstCall(body, "skipRealRaftUnderSkew", "SkipRealRaftUnderSkewForTest"); skip == token.NoPos || skip > start {
+			missing = append(missing, fset.Position(at).String()+" "+name)
+		}
+	}
 	for _, f := range files {
 		for _, d := range f.Decls {
-			fn, ok := d.(*ast.FuncDecl)
-			if !ok || fn.Body == nil {
-				continue
-			}
-			start := firstCall(fn.Body, "New", "setupRaft")
-			if start == token.NoPos {
-				continue
-			}
-			if skip := firstCall(fn.Body, "skipRealRaftUnderSkew"); skip == token.NoPos || skip > start {
-				missing = append(missing, fset.Position(fn.Pos()).String()+" "+fn.Name.Name)
+			switch d := d.(type) {
+			case *ast.FuncDecl:
+				if d.Body != nil {
+					check(d.Name.Name, d.Pos(), d.Body)
+				}
+			case *ast.GenDecl:
+				if d.Tok != token.VAR {
+					continue
+				}
+				for _, spec := range d.Specs {
+					vs := spec.(*ast.ValueSpec)
+					for i, v := range vs.Values {
+						name := "var"
+						if i < len(vs.Names) {
+							name = "var " + vs.Names[i].Name
+						}
+						ast.Inspect(v, func(n ast.Node) bool {
+							if lit, ok := n.(*ast.FuncLit); ok {
+								check(name, lit.Pos(), lit.Body)
+								return false
+							}
+							return true
+						})
+					}
+				}
 			}
 		}
 	}
 	sort.Strings(missing)
-	if len(missing) > 0 {
+	return missing
+}
+
+func TestRealRaftWithoutSkipFindsEachForm(t *testing.T) {
+	for _, tc := range []struct {
+		name, src string
+		want      bool
+	}{
+		{"New with no skip", "func TestX(t *testing.T) { New(cfg, nil, nil) }", true},
+		{"setupRaft with no skip", "func h(t *testing.T) { setupRaft(c, f, l) }", true},
+		{"the skip after New", "func TestX(t *testing.T) { New(cfg, nil, nil); skipRealRaftUnderSkew(t) }", true},
+		{"the skip first", "func TestX(t *testing.T) { skipRealRaftUnderSkew(t); New(cfg, nil, nil) }", false},
+		{"cluster.New from package cluster_test", "func TestX(t *testing.T) { cluster.New(cfg, nil, nil) }", true},
+		{"cluster.New after the exported skip", "func TestX(t *testing.T) { cluster.SkipRealRaftUnderSkewForTest(t); cluster.New(cfg, nil, nil) }", false},
+		{"a closure in a package-level var", "var start = func(t *testing.T) { New(cfg, nil, nil) }", true},
+		{"a closure in a package-level var, skip first", "var start = func(t *testing.T) { skipRealRaftUnderSkew(t); New(cfg, nil, nil) }", false},
+		{"another package's New", "func TestX(t *testing.T) { errors.New(\"x\") }", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			f, err := parser.ParseFile(fset, "x_test.go", "package cluster\n"+tc.src+"\n", 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := len(realRaftWithoutSkip(fset, []*ast.File{f})) > 0; got != tc.want {
+				t.Fatalf("flagged = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestRealRaftTestsSkipUnderSkew (#2217): every test function, helper or
+// package-level closure that starts a real cluster (New, cluster.New) or
+// Raft node (setupRaft) skips under -tags fsmskew, and skips before it
+// starts one. A new one that does not would add its run time to the
+// fsmskew CI step for nothing.
+func TestRealRaftTestsSkipUnderSkew(t *testing.T) {
+	fset, files := parsePackageFiles(t, func(name string) bool { return strings.HasSuffix(name, "_test.go") })
+	var all []*ast.File
+	for _, f := range files {
+		all = append(all, f)
+	}
+	if missing := realRaftWithoutSkip(fset, all); len(missing) > 0 {
 		t.Fatalf("these start a real Raft node without calling skipRealRaftUnderSkew(t) first:\n%s", strings.Join(missing, "\n"))
 	}
 }
@@ -135,6 +212,19 @@ var fsmClockReadAllowed = map[string]int{
 	"fsmSnapshot.Persist": 2,
 }
 
+// clockRead names time.Now, time.Since or time.Until in e.
+func clockRead(e ast.Expr) (string, bool) {
+	sel, ok := e.(*ast.SelectorExpr)
+	if !ok {
+		return "", false
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	if !ok || pkg.Name != "time" || (sel.Sel.Name != "Now" && sel.Sel.Name != "Since" && sel.Sel.Name != "Until") {
+		return "", false
+	}
+	return "time." + sel.Sel.Name, true
+}
+
 // TestFSMApplyReadsNoClock (#2217): apply decides from the entry's time
 // (applyNow), never from the applying server's clock, or servers and
 // replays disagree. The fsmskew step moves only applyNow's fallback, so it
@@ -145,14 +235,27 @@ var fsmClockReadAllowed = map[string]int{
 // Those run before an entry is proposed (on the leader, or on a node
 // that asks the leader), and may stamp the entry with the clock.
 // From there it follows each call it can name without type checking: a
-// package function, a method on the receiver, and a method on one of the
-// receiver's fields (f.changes.record). So a helper in another file that
-// apply calls, such as decideRollout in rollout_state.go, is covered too.
+// package function, a function literal in a package-level var, a method
+// on the receiver, and a method on one of the receiver's fields
+// (f.changes.record). So a helper in another file that apply calls, such
+// as decideRollout in rollout_state.go, is covered too. In each function
+// it reaches, a clock read is a call (time.Now()) or the function used as
+// a value (clk := time.Now). A package-level var set to one of them fails
+// wherever it is used.
+//
+// What it cannot see, since it reads names, not types: a call through an
+// interface (f.recoveryStore.Put reaches no implementation), a method
+// promoted from an embedded field, a call on a map or slice element, a
+// method value passed as an argument, another package's code, and a time
+// package imported under another name. None of these reads the clock
+// today (the #2225 review matched every clock-reading method against the
+// calls the walk cannot follow).
 func TestFSMApplyReadsNoClock(t *testing.T) {
 	fset, files := parsePackageFiles(t, func(name string) bool { return !strings.HasSuffix(name, "_test.go") })
 	decls := map[string]*ast.FuncDecl{}
+	lits := map[string]*ast.FuncLit{}        // package-level var -> its function literal
 	fields := map[string]map[string]string{} // struct -> field -> its named type
-	var roots []string
+	var roots, bad []string
 	for name, f := range files {
 		ast.Inspect(f, func(n ast.Node) bool {
 			ts, ok := n.(*ast.TypeSpec)
@@ -173,6 +276,22 @@ func TestFSMApplyReadsNoClock(t *testing.T) {
 			return true
 		})
 		for _, d := range f.Decls {
+			if g, ok := d.(*ast.GenDecl); ok && g.Tok == token.VAR {
+				for _, spec := range g.Specs {
+					vs := spec.(*ast.ValueSpec)
+					for i, v := range vs.Values {
+						if i >= len(vs.Names) {
+							continue
+						}
+						if lit, ok := v.(*ast.FuncLit); ok {
+							lits[vs.Names[i].Name] = lit
+						}
+						if what, ok := clockRead(ast.Unparen(v)); ok {
+							bad = append(bad, "var "+vs.Names[i].Name+" = "+what+" at "+fset.Position(v.Pos()).String())
+						}
+					}
+				}
+			}
 			fn, ok := d.(*ast.FuncDecl)
 			if !ok || fn.Body == nil {
 				continue
@@ -190,25 +309,34 @@ func TestFSMApplyReadsNoClock(t *testing.T) {
 			}
 		}
 	}
+	bodyOf := func(key string) *ast.BlockStmt {
+		if fn, ok := decls[key]; ok {
+			return fn.Body
+		}
+		if lit, ok := lits[key]; ok {
+			return lit.Body
+		}
+		return nil
+	}
 	reach := map[string]bool{}
 	var walk func(key string)
 	walk = func(key string) {
-		fn, ok := decls[key]
-		if !ok || reach[key] {
+		body := bodyOf(key)
+		if body == nil || reach[key] {
 			return
 		}
 		reach[key] = true
 		recvVar, recvType := "", ""
-		if fn.Recv != nil && len(fn.Recv.List[0].Names) == 1 {
+		if fn, ok := decls[key]; ok && fn.Recv != nil && len(fn.Recv.List[0].Names) == 1 {
 			recvVar, recvType = fn.Recv.List[0].Names[0].Name, strings.SplitN(key, ".", 2)[0]
 		}
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
+		ast.Inspect(body, func(n ast.Node) bool {
 			c, ok := n.(*ast.CallExpr)
 			if !ok {
 				return true
 			}
 			switch x := c.Fun.(type) {
-			case *ast.Ident: // helper(...)
+			case *ast.Ident: // helper(...), or a package-level var's literal
 				walk(x.Name)
 			case *ast.SelectorExpr:
 				if id, ok := x.X.(*ast.Ident); ok && recvVar != "" && id.Name == recvVar { // f.method(...)
@@ -231,21 +359,27 @@ func TestFSMApplyReadsNoClock(t *testing.T) {
 	}
 	reads := map[string][]string{}
 	for key := range reach {
-		ast.Inspect(decls[key].Body, func(n ast.Node) bool {
-			c, ok := n.(*ast.CallExpr)
+		called := map[ast.Expr]bool{}
+		ast.Inspect(bodyOf(key), func(n ast.Node) bool {
+			if c, ok := n.(*ast.CallExpr); ok {
+				called[c.Fun] = true
+			}
+			return true
+		})
+		ast.Inspect(bodyOf(key), func(n ast.Node) bool {
+			e, ok := n.(ast.Expr)
 			if !ok {
 				return true
 			}
-			if sel, ok := c.Fun.(*ast.SelectorExpr); ok {
-				if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "time" &&
-					(sel.Sel.Name == "Now" || sel.Sel.Name == "Since" || sel.Sel.Name == "Until") {
-					reads[key] = append(reads[key], fset.Position(c.Pos()).String()+" time."+sel.Sel.Name)
+			if what, ok := clockRead(e); ok {
+				if !called[e] {
+					what += " (as a value)"
 				}
+				reads[key] = append(reads[key], fset.Position(e.Pos()).String()+" "+what)
 			}
 			return true
 		})
 	}
-	var bad []string
 	for key, at := range reads {
 		if len(at) > fsmClockReadAllowed[key] {
 			bad = append(bad, key+" reads the clock "+strings.Join(at, ", "))
