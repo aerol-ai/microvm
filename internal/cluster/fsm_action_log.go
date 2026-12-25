@@ -68,11 +68,11 @@ import (
 const (
 	// opActionLog appends an event, confirms an export or clears
 	// Exporting (actionLogOp).
-	opActionLog opCode = 66
+	opActionLog opCode = 70
 
 	// actionLogFSMOpsVersion is the build that applies opActionLog and the
 	// stamp on any command.
-	actionLogFSMOpsVersion = 40
+	actionLogFSMOpsVersion = 41
 
 	// actionLogMaxEvents and actionLogMaxBytes cap the outbox (plan
 	// section 10 row 10: 10,000 events, about 3 MiB at the event sizes the
