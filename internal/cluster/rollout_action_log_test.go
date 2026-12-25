@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -265,9 +266,74 @@ func TestRolloutNodeStampNeedsAKeptCall(t *testing.T) {
 			}
 		})
 	}
-	// A logged call on a node that writes no log (no link) is not kept.
-	logged := &ActionLogCall{ID: "call_a", Action: "rollout.start", Actor: "Ravi", InApply: true}
-	if got := (&Cluster{}).rolloutCallFrom(ContextWithActionLogCall(context.Background(), logged)); got != nil {
-		t.Fatalf("a node with no log kept %+v", got)
+	// A logged call is kept only where the log is on and every server
+	// keeps it: a link, and the active version at the origin gate. One
+	// below it the log is on, but a server on that build would drop the
+	// record's call while this one kept it (#2201).
+	logged := ContextWithActionLogCall(context.Background(), &ActionLogCall{ID: "call_a", Action: "rollout.start", Actor: "Ravi", InApply: true})
+	for _, tc := range []struct {
+		name   string
+		link   bool
+		active int
+		kept   bool
+	}{
+		{"a node that writes no log (no link)", false, actionLogOriginFSMOpsVersion, false},
+		{"the log on, one below the origin gate", true, actionLogOriginFSMOpsVersion - 1, false},
+		{"at the origin gate", true, actionLogOriginFSMOpsVersion, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Cluster{fsm: newPlacementFSM()}
+			if res := applyDenyLogAt(t, c.fsm, 1, activeCmd(tc.active, 0, "v", 1)); asApplyErr(res) != nil {
+				t.Fatalf("active version: %v", res)
+			}
+			if tc.link {
+				c.link = &orchestratorLink{}
+				if err := c.actionLogOn(); err != nil {
+					t.Fatalf("the log is off: %v", err)
+				}
+			}
+			got := c.rolloutCallFrom(logged)
+			if (got != nil) != tc.kept || (got != nil && (got.ID != "call_a" || got.Actor != "Ravi")) {
+				t.Fatalf("kept %+v, want a call: %v", got, tc.kept)
+			}
+		})
+	}
+}
+
+// TestRolloutNodeMoveOutlivesARefusedStamp (#2201): a node's end stamp the
+// leader refuses is dropped, and the move still applies. admitActionLog
+// refuses a stamp with no actor; rolloutCallFrom never keeps such a call,
+// so the record's call is put in raw, as a future or faulty build might.
+func TestRolloutNodeMoveOutlivesARefusedStamp(t *testing.T) {
+	b := newBrakeCell(t, 0, true, nil)
+	c := b.c
+	if err := c.actionLogOn(); err != nil {
+		t.Fatalf("the log is off: %v", err)
+	}
+	apply := applyCmd("r1", "v9.9.9", &RolloutNodeRecord{NodeID: "w1", Tier: rolloutTierWorker, State: upgradewire.NodePending, Order: 1})
+	rc := *apply.RolloutCmd
+	rc.Call = &RolloutCall{ID: "call_a", Route: "POST " + upgradewire.ClusterUpgradePath, ActorKind: "token"}
+	apply.RolloutCmd = &rc
+	applyRaftCommand(t, c, apply)
+
+	u := RolloutNodeUpdate{RolloutID: "r1", NodeID: "w1", State: upgradewire.NodeDone, ExpectState: upgradewire.NodePending, Version: "v9.9.9"}
+	stamp := c.rolloutNodeStamp(u)
+	if stamp == nil || stamp.Actor != "" {
+		t.Fatalf("stamp %+v, want one with no actor", stamp)
+	}
+	if _, _, err := c.admitActionLog(mustEncode(t, command{Op: opRolloutNode, RolloutNode: &u}), command{Op: opRolloutNode, RolloutNode: &u, ActionLogStamp: stamp}, true); !errors.Is(err, ErrActionLogEvent) {
+		t.Fatalf("admitActionLog = %v, want ErrActionLogEvent", err)
+	}
+
+	last := c.ActionLogSince(0, 0).Last
+	res, err := c.proposeRolloutNode(context.Background(), u)
+	if err != nil || !res.Changed {
+		t.Fatalf("move = %+v, %v; want it applied", res, err)
+	}
+	if r, _ := c.fsm.rolloutView(); r == nil || r.Nodes["w1"] == nil || r.Nodes["w1"].State != upgradewire.NodeDone {
+		t.Fatalf("w1 did not move: %+v", r)
+	}
+	if got := c.ActionLogSince(last, 0).Events; len(got) != 0 {
+		t.Fatalf("a refused stamp wrote %+v", got)
 	}
 }

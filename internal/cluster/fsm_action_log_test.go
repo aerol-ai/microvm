@@ -1073,6 +1073,13 @@ func TestActionLogOnReadsTheActiveVersion(t *testing.T) {
 			if (out.ActionLogStamp != nil) != tc.on {
 				t.Fatalf("outgoing stamp %+v, want one: %v", out.ActionLogStamp, tc.on)
 			}
+			// The leader admits a server's stamp only while the log is on, so
+			// it commits no stamp the FSM would drop (#2201).
+			stamped := command{Op: opPlace, SandboxID: "sb-a", OwnerNodeID: "w-1", IncarnationID: "inc-a",
+				ActionLogStamp: &ActionLogEvent{Action: "sandbox.delete", Actor: "aerol", ActorKind: "token"}}
+			if _, admitted, err := c.admitActionLog(mustEncode(t, stamped), stamped, true); err != nil || (admitted.ActionLogStamp != nil) != tc.on {
+				t.Fatalf("admitActionLog kept %+v (%v), want a stamp: %v", admitted.ActionLogStamp, err, tc.on)
+			}
 		})
 	}
 	link := c.link
