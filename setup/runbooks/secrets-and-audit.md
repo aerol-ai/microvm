@@ -745,6 +745,64 @@ burst — the cost is file growth on that node and export volume. Do not set the
 rate to `0` on a shared node: that is the unbounded state the budget replaces,
 and enterprise mode refuses it.
 
+## Egress records with no binding check (`egress_unverified`)
+
+Before the ingest writes a WASM worker's egress record, it checks the
+record's binding: does this node still own the sandbox, under the
+incarnation the record names? On a cluster agent node that check reads the
+sandbox's placement from the cell. When the read fails (a timeout, a 5xx,
+no cell node in view, or the cell link is cut), the ingest answers `503`
+and counts `aerolvm_audit_ingest_unverified_total`. A failed read is never
+kept as a "not owned" answer. The node remembers the failure for 2 seconds
+per sandbox, and the records in that window get the same `503` without a
+read of their own. So while reads fail, each sandbox costs the cell one
+read per 2 seconds, not one per record. The first record after the window
+reads again. A server that restarted and has not caught up answers the
+same way.
+
+What happens to the record next depends on the privilege mode:
+
+- **Single mode.** The worker writes the record to its spill folder, and
+  the daemon's drain adds it to the chain. The drain checks the record's
+  capability (this node's key, one sandbox and incarnation, not expired),
+  but not its binding. So with each batch it writes, the drain also writes
+  one `egress_unverified` record per sandbox and incarnation, with
+  `reason: binding_not_checked` and `dropped: n`, where n is the number of
+  egress records in that batch that skipped the binding check. **Nothing
+  was dropped.** The field only carries the count.
+  `aerolvm_audit_spill_egress_unverified_total` adds up those counts. The
+  record is indexed under the sandbox, so
+  `GET /v1/sandboxes/{id}/audit` shows it to whoever reads that sandbox's
+  history, with no kind filter or with `kind=egress` (the egress view
+  shows it next to the records it counts). `aerolvm audit search` prints
+  its count as `count=n`.
+- **Split mode.** The records are lost. See the next section.
+
+Each spilled record is a dial that really happened on this node, under its
+own incarnation, so it never mixes into a later lifetime's history. The
+`egress_unverified` record tells an auditor which records skipped the
+owner check. It uses only existing fields, so the chain format and older
+verifiers are unchanged.
+
+## Egress records lost in split mode (`SandboxdAuditEgressRecordsLost`)
+
+In privilege mode `split` (the chart default), the root helper starts WASM
+workers without a spill folder ([#2056](https://github.com/aerol-ai/microvm/issues/2056)).
+A record the ingest answers `503` cannot be spilled, so the worker drops
+it. No gap marker is written, so the chain does not show the hole. The
+ingest knows the node's mode, and counts these records on
+`aerolvm_audit_ingest_unverified_lost_total`. This alert reads that
+counter. It never fires in single mode.
+
+1. The loss stops when placement reads work again. Find out why they fail:
+   is the link to the cell down? Is `aerolvm_audit_ingest_unverified_total`
+   rising on other nodes too?
+2. Record the window, from the alert's start and end, as an evidence gap
+   for the WASM sandboxes on that node. The audit log cannot show it.
+3. #2056 tracks a spill folder for split-mode workers. Until it lands, a
+   sandboxd restart while WASM workers run also loses their records in
+   split mode, and this counter does not see that loss.
+
 ## Fan-out failures / `failover_ready` false
 
 Peer obligations (the put and delete outboxes) retry on a schedule, not every

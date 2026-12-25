@@ -1348,6 +1348,21 @@ It never fires in privilege mode `single`, which has no root helper.
 pod from it: `kubectl get pods -A -o wide | grep <address without the port>`.
 Then follow the runbook above.
 
+## SandboxdAuditEgressRecordsLost
+
+**What it means.** A worker in privilege mode `split` could not read a
+WASM sandbox's placement to check its egress audit records. The WASM
+worker has no spill folder in this mode, so it dropped those records. This
+alert is the same rule as in `setup/prometheus/sandboxd-alerts.yml`, so it
+keeps that name and its runbook:
+[Egress records lost in split mode](secrets-and-audit.md#egress-records-lost-in-split-mode-sandboxdauditegressrecordslost).
+It never fires in privilege mode `single`, where those records are spilled
+and kept.
+
+**Check.** The alert's `instance` is the worker pod's address. Find the
+pod from it: `kubectl get pods -A -o wide | grep <address without the port>`.
+Then check that pod's link to the cell, and follow the runbook above.
+
 ## SandboxdDataRingRewrapNeeded
 
 **What it means.** A gateway or worker of a remote cell starts its data

@@ -607,6 +607,16 @@ groups:
           summary: "the root helper refused a call from sandboxd"
           description: "{{ $labels.instance }}: the root helper refused {{ $labels.key }} ({{ $labels.key2 }}) in the last 5 minutes. sandboxd only sends what its own code built, so this is drift between sandboxd and the helper, or a compromised sandboxd. The create failed with a 500. Treat it as a security incident until drift is ruled out."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#root-helper-refusal-sandboxdroothelperrefusal"
+      - alert: SandboxdAuditEgressRecordsLost
+        expr: increase(aerolvm_audit_ingest_unverified_lost_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          component: secrets-audit
+        annotations:
+          summary: "WASM egress audit records are being lost on this node"
+          description: "aerolvm_audit_ingest_unverified_lost_total increased in the last 5 minutes. In privilege mode split the node could not read a WASM sandbox's placement to check its egress records, and the worker, which has no spill folder in this mode, dropped them. No gap marker is written. The loss stops when placement reads succeed again: fix the link to the cell or the placement reads (aerolvm_audit_ingest_unverified_total rises with them)."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#egress-records-lost-in-split-mode-sandboxdauditegressrecordslost"
 
   # The data ring of a remote cell (BYOC Phase 4a.1). Copies of
   # setup/prometheus/sandboxd-alerts.yml like the group above. Only the

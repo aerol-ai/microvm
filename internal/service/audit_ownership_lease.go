@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"expvar"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/store"
 	"golang.org/x/sync/singleflight"
 )
@@ -59,6 +61,22 @@ const (
 	// resolve (one placement read or one SQLite row read). Same reasoning and
 	// same value as auditIdentityFenceTTL.
 	auditOwnershipLeaseFenceTTL = 10 * time.Minute
+	// auditBindingReadErrorTTL is how long a failed placement read is
+	// remembered (#2073 review). A failed read is never a "not owned"
+	// lease: the memo keeps the error, so the ingest still answers 503 and
+	// the worker still spills. It only stops each record from reading
+	// again. Without it, during a leader or quorum loss every egress record
+	// was one read, and each read tried every server, which answer it 503
+	// fast: the load landed on servers that were already failing. The value
+	// is the servers' own Retry-After for that 503
+	// (cluster.LeaderChangeRetryAfterSeconds); the agent's read error does
+	// not carry the header, so the memo uses its value.
+	auditBindingReadErrorTTL = 2 * time.Second
+	// auditBindingStoreReadTimeout bounds the local store reads (the
+	// standalone row, the cut-off journal row), which run apart from the
+	// request (see resolveAuditBinding): the same bound the agent's
+	// placement read has.
+	auditBindingStoreReadTimeout = 5 * time.Second
 )
 
 var (
@@ -74,7 +92,11 @@ type auditOwnershipLease struct {
 	// rejected without re-reading the control plane for every record it
 	// retries.
 	ownedBySelf bool
-	expiresAt   time.Time
+	// readErr is a failed read's error, kept until expiresAt
+	// (auditBindingReadErrorTTL): a record in that window gets the same
+	// error, never a verdict.
+	readErr   error
+	expiresAt time.Time
 	// epoch increments on every lifecycle boundary for this sandbox id. A
 	// resolve that started before the boundary can no longer install — or be
 	// answered from — after it. Same fence as the audit identity cache
@@ -106,11 +128,16 @@ type auditOwnershipLeases struct {
 	// events sets a longer one, so a slow host cannot end a lease mid-test
 	// (#1977).
 	ttl time.Duration
+	// errTTL is how long a failed read is remembered:
+	// auditBindingReadErrorTTL. Set once, before any use; a test may
+	// change it.
+	errTTL time.Duration
 }
 
 func (s *Service) ownershipLeases() *auditOwnershipLeases {
 	s.auditLeaseOnce.Do(func() {
-		s.auditLeases = &auditOwnershipLeases{entries: make(map[string]auditOwnershipLease), ttl: auditOwnershipLeaseTTL}
+		s.auditLeases = &auditOwnershipLeases{entries: make(map[string]auditOwnershipLease), ttl: auditOwnershipLeaseTTL,
+			errTTL: auditBindingReadErrorTTL}
 	})
 	return s.auditLeases
 }
@@ -231,6 +258,15 @@ func (s *Service) validateEgressAuditBinding(ctx context.Context, sandboxID, inc
 		_, _, epoch := leases.observe(sandboxID, at)
 		lease, err := s.resolveAuditBinding(ctx, sandboxID)
 		if err != nil {
+			// Remembered briefly, as the error it is: the records in the
+			// window answer 503 without a read of their own. A lifecycle
+			// boundary replaces it with a fence, like any lease. Never the
+			// caller's own end: a sender that hung up says nothing about
+			// the cell, and remembering it would turn the sandbox's next
+			// records into 503s for the window (#2073 review, round 2).
+			if cerr := ctx.Err(); cerr == nil || !errors.Is(err, cerr) {
+				leases.put(sandboxID, auditOwnershipLease{readErr: err, expiresAt: time.Now().Add(leases.errTTL), epoch: epoch}, time.Now())
+			}
 			return leaseResolution{}, err
 		}
 		lease.epoch = epoch
@@ -252,6 +288,9 @@ func (s *Service) validateEgressAuditBinding(ctx context.Context, sandboxID, inc
 }
 
 func bindingVerdict(lease auditOwnershipLease, incarnationID string) error {
+	if lease.readErr != nil {
+		return lease.readErr
+	}
 	if !lease.ownedBySelf || lease.incarnationID == "" || lease.incarnationID != incarnationID {
 		return errAuditIngestBindingStale
 	}
@@ -268,12 +307,18 @@ func (s *Service) resolveAuditBinding(ctx context.Context, sandboxID string) (au
 		if c == nil {
 			return auditOwnershipLease{}, errAuditIngestBindingStale
 		}
+		// Both reads run apart from the request: other records join this
+		// resolve's single flight, so the first sender hanging up must not
+		// fail them all (#2073 review, round 2).
+		readCtx := context.WithoutCancel(ctx)
 		// A sandbox this node made while cut off has no placement until it
 		// registers, yet it is this node's and its egress is real: an open
 		// journal row binds it to self, with the record's incarnation, so
 		// none of its audit records is dropped meanwhile.
 		if s.store != nil {
-			inc, held, err := s.store.OpenCutoffJournalIncarnation(ctx, sandboxID)
+			jctx, cancel := context.WithTimeout(readCtx, auditBindingStoreReadTimeout)
+			inc, held, err := s.store.OpenCutoffJournalIncarnation(jctx, sandboxID)
+			cancel()
 			if err != nil {
 				return auditOwnershipLease{}, err
 			}
@@ -281,7 +326,17 @@ func (s *Service) resolveAuditBinding(ctx context.Context, sandboxID string) (au
 				return auditOwnershipLease{incarnationID: strings.TrimSpace(inc), ownedBySelf: true, expiresAt: expiresAt}, nil
 			}
 		}
-		p, ok := c.PlacementOf(sandboxID)
+		// A failed read is not an answer (#2054). An agent's PlacementOf
+		// answers a timeout, a 5xx or a connection error with "not found",
+		// which leased "not owned" here and dropped every record for the
+		// lease's life: the ingest said 401, and a worker never retries a
+		// 4xx. As an error it becomes a 503, and the worker spills the
+		// record for the drain instead. The read keeps its own timeout, as
+		// PlacementOf always had.
+		p, ok, err := cluster.LookupPlacement(readCtx, c, sandboxID)
+		if err != nil {
+			return auditOwnershipLease{}, fmt.Errorf("egress audit binding: placement read: %w", err)
+		}
 		// An orphan has no active owner and therefore no legitimate worker. Do
 		// not let a capability retained by the dead owner's process continue to
 		// append after Raft has fenced that owner.
@@ -302,7 +357,12 @@ func (s *Service) resolveAuditBinding(ctx context.Context, sandboxID string) (au
 	if s.store == nil {
 		return auditOwnershipLease{}, errAuditIngestBindingStale
 	}
-	sandbox, err := s.store.Get(ctx, sandboxID)
+	// Apart from the request, as in the cluster branch: other records join
+	// this read's single flight, so the first sender hanging up must not
+	// fail them all (#2073 review, round 2).
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditBindingStoreReadTimeout)
+	defer cancel()
+	sandbox, err := s.store.Get(readCtx, sandboxID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			// A deleted sandbox is a settled answer, so it is worth leasing:

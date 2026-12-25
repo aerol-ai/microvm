@@ -502,6 +502,22 @@ groups:
           description: "aerolvm_audit_events_dropped_total increased in the last 5 minutes. The local audit stream has gap markers; history on this node is incomplete."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md"
 
+      # Privilege mode split only: WASM workers there have no spill folder
+      # (#2056), so a record the ingest answers 503 (its binding check could
+      # not read the sandbox's placement, #2054) is lost with no gap marker.
+      # Critical, unlike SandboxdAuditEventsDropped: nothing in the chain
+      # shows this hole, so the alert is the only trace.
+      - alert: SandboxdAuditEgressRecordsLost
+        expr: increase(aerolvm_audit_ingest_unverified_lost_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          component: secrets-audit
+        annotations:
+          summary: "WASM egress audit records are being lost on this node"
+          description: "aerolvm_audit_ingest_unverified_lost_total increased in the last 5 minutes. In privilege mode split the node could not read a WASM sandbox's placement to check its egress records, and the worker, which has no spill folder in this mode, dropped them. No gap marker is written. The loss stops when placement reads succeed again: fix the link to the cell or the placement reads (aerolvm_audit_ingest_unverified_total rises with them)."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#egress-records-lost-in-split-mode-sandboxdauditegressrecordslost"
+
       # One sandbox is over its per-sandbox egress evidence budget. Not data
       # loss in the gap sense — the refusals are recorded as that sandbox's own
       # rate_limited record — but sustained firing means a tenant is flooding
