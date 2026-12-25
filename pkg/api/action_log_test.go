@@ -92,6 +92,8 @@ func applyHandler(t *testing.T, sink *recordingSink, status int) http.HandlerFun
 //     outcome, exactly 2;
 //   - an InApply call that fails before any apply: the outcome alone;
 //   - an IntentOutcome call: the intent and the outcome, exactly 2;
+//   - an OutcomeOnly call: the outcome alone, with no intent, and its
+//     call not stamped InApply (a raft write would log under it);
 //   - a call the route refused to a node's certificate (a worker on a
 //     fleet route, as nodeCertAccess makes it): one refused event, and
 //     none for the customer's own people;
@@ -109,6 +111,7 @@ func TestActionLogEdge(t *testing.T) {
 		{"an in-apply call that applies", "POST /v1/cluster/nodes/{id}/drain", admin, 200, []string{"in_apply ", "outcome 200"}},
 		{"an in-apply call refused by its handler", "POST /v1/cluster/nodes/{id}/drain", admin, 409, []string{"outcome 409"}},
 		{"an intent-and-outcome call", "POST /v1/cluster/nodes/{id}/evacuate", admin, 202, []string{"intent ", "outcome 202"}},
+		{"an outcome-only call", "POST /v1/cluster/edge-state", admin, 200, []string{"outcome 200"}},
 		{"a worker's certificate, refused", "POST /v1/cluster/nodes/{id}/drain", worker, 0, []string{"refused "}},
 		{"the customer's people, refused", "POST /v1/cluster/nodes/{id}/drain", tokenAccess(controlplane.FleetTeam, controlplane.RoleViewer), 0, nil},
 		{"a read", "GET /v1/cluster/brake", admin, 200, nil},

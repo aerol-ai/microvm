@@ -143,8 +143,8 @@ func TestTicketRows(t *testing.T) {
 }
 
 // TestActionLogModes: a route with one raft write logs in its apply, a
-// route with none or many logs its intent and outcome, and a read logs
-// nothing.
+// route with none or many logs its intent and outcome, a route that only
+// acts in memory logs its outcome, and a read logs nothing.
 func TestActionLogModes(t *testing.T) {
 	for _, tc := range []struct {
 		listener Listener
@@ -161,6 +161,7 @@ func TestActionLogModes(t *testing.T) {
 		{API, "PUT /v1/cluster/upgrade/files/{sha256}", IntentOutcome},
 		{API, "POST /v1/cluster/leader/transfer", IntentOutcome},
 		{API, "POST /v1/templates", IntentOutcome},
+		{API, "POST /v1/cluster/edge-state", OutcomeOnly},
 		{API, "GET /v1/cluster/brake", NoActionLog},
 	} {
 		row, ok := Lookup(tc.listener, tc.pattern)
@@ -172,5 +173,8 @@ func TestActionLogModes(t *testing.T) {
 	r := steps(enrolled(fleet("node.evacuate")))
 	if r.ActionLog != IntentOutcome || r.Ticket != "node.evacuate" || !r.Allows(Enrollment) || !r.Allows(FleetTicket) {
 		t.Fatalf("steps changed more than the mode: %+v", r)
+	}
+	if r := outcomeOnly(enrolled(admin)); r.ActionLog != OutcomeOnly || !r.ActionLog.Logs() || !r.Allows(Enrollment) || !r.Allows(Customer) || r.Allows(FleetTicket) {
+		t.Fatalf("outcomeOnly changed more than the mode: %+v", r)
 	}
 }
