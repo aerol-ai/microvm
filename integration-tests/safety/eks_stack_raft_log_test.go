@@ -125,7 +125,10 @@ func crdWithoutLogStorage(t *testing.T) string {
 	t.Helper()
 	crd := readRepoFile(t, "charts", "aerolvm", "crds", "aerolvm.io_aerolclusters.yaml")
 	old := regexp.MustCompile(`(?s)\n {18}logStorage:\n.*?\n {18}nodeSelector:\n`).ReplaceAllString(crd, "\n                  nodeSelector:\n")
-	if old == crd || strings.Contains(old, "logStorage") {
+	// The installer tells such a CRD by `grep -q 'logStorage:'`, so that is
+	// what must be gone. Other fields' descriptions may name
+	// servers.logStorage.
+	if old == crd || strings.Contains(old, "logStorage:") {
 		t.Fatal("could not take logStorage out of the CRD")
 	}
 	path := filepath.Join(t.TempDir(), "old-crds.yaml")
