@@ -316,6 +316,15 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			r.setCondition(&c, CondDataRing, metav1.ConditionTrue, c.Status.DataRing.Kind, "the gateways and workers hold the data plane's own key ring "+c.Status.DataRing.Fingerprint)
 		}
 	} else {
+		// A restore fills server 0's disk before any server is made.
+		hold, err := r.reconcileRestore(ctx, &c)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if hold {
+			r.updateStatus(ctx, &c, nodes)
+			return ctrl.Result{RequeueAfter: 10 * time.Second}, r.Status().Update(ctx, &c)
+		}
 		if err := r.ensureServers(ctx, &c, nodes); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -420,6 +429,9 @@ func refuseSpec(c *v1.AerolCluster) string {
 		return "zones is empty"
 	}
 	if why := refuseOrchestrator(c); why != "" {
+		return why
+	}
+	if why := refuseRestore(c); why != "" {
 		return why
 	}
 	if g := c.Spec.Gateways; g.MaxReplicas > 0 && int(g.MaxReplicas) < wantedGateways(c) {

@@ -24,6 +24,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/raftlogdir"
 	"github.com/aerol-ai/microvm/pkg/release"
+	"github.com/aerol-ai/microvm/pkg/restorewire"
 )
 
 // BootstrapMarker is the file `sandboxd restore --bootstrap` keeps in the
@@ -61,41 +62,39 @@ func readMarker(p string) (unfinished, error) {
 
 // The refusal codes of BootstrapFromBackup. A refusal leaves the target as
 // it was: every check runs before the first write. The operator reads the
-// code from the restore pod's last line (RefusalError), so these names are
-// a contract with it.
+// code from the restore pod's last line (RefusalError), so the names live
+// in pkg/restorewire, the contract with it.
 const (
-	RefusedChecksum        = "ChecksumMismatch"
-	RefusedTargetNotEmpty  = "TargetNotEmpty"
-	RefusedBadArchive      = "BadArchive"
-	RefusedNoClusterID     = "NoClusterID"
-	RefusedClusterID       = "ClusterIDMismatch"
-	RefusedNodeID          = "NodeIDMismatch"
-	RefusedNotAServer      = "NotAServer"
-	RefusedBackupTooNew    = "BackupTooNew"
-	RefusedNoNodeTLS       = "NoNodeTLS"
-	RefusedNodeTLSMismatch = "NodeTLSMismatch"
+	RefusedChecksum        = restorewire.Checksum
+	RefusedTargetNotEmpty  = restorewire.TargetNotEmpty
+	RefusedBadArchive      = restorewire.BadArchive
+	RefusedNoClusterID     = restorewire.NoClusterID
+	RefusedClusterID       = restorewire.ClusterID
+	RefusedNodeID          = restorewire.NodeID
+	RefusedNotAServer      = restorewire.NotAServer
+	RefusedBackupTooNew    = restorewire.BackupTooNew
+	RefusedNoNodeTLS       = restorewire.NoNodeTLS
+	RefusedNodeTLSMismatch = restorewire.NodeTLSMismatch
 	// RefusedLayout: this node's sandboxd opens its database or Raft log
 	// somewhere else than the backup's node did (runningPlaces).
-	RefusedLayout = "LayoutMismatch"
+	RefusedLayout = restorewire.Layout
 	// RefusedWALDirUnusable: this environment's SB_RAFT_WAL_DIR cannot take
 	// the log: not an absolute path, in /var/lib/sandboxd or holding it, a
 	// link, not a folder, or a folder whose parent is missing (the log
 	// volume is not mounted here). The fix is the setting or the mount.
-	RefusedWALDirUnusable = "WALDirUnusable"
+	RefusedWALDirUnusable = restorewire.WALDirUnusable
 	// RefusedWALDirNotEmpty: that folder holds something this bootstrap did
 	// not write. The fix is to empty it.
-	RefusedWALDirNotEmpty = "WALDirNotEmpty"
+	RefusedWALDirNotEmpty = restorewire.WALDirNotEmpty
 	// RefusedArchiveChanged: a run that did not finish on this disk restored
 	// another archive, or its marker names none. The fix is that archive, or
 	// a new disk.
-	RefusedArchiveChanged = "ArchiveChanged"
+	RefusedArchiveChanged = restorewire.ArchiveChanged
 )
 
 // refusalCodes are every code above, which the runbook lists with its fix
 // (TestRunbookListsEveryRefusal).
-var refusalCodes = []string{RefusedChecksum, RefusedTargetNotEmpty, RefusedBadArchive, RefusedNoClusterID,
-	RefusedClusterID, RefusedNodeID, RefusedNotAServer, RefusedBackupTooNew, RefusedNoNodeTLS,
-	RefusedNodeTLSMismatch, RefusedLayout, RefusedWALDirUnusable, RefusedWALDirNotEmpty, RefusedArchiveChanged}
+var refusalCodes = restorewire.Codes
 
 // RefusalError is a refusal with its code. Its message names the fix and
 // never holds key bytes: the operator copies it into the AerolCluster's

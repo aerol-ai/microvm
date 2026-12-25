@@ -925,6 +925,75 @@ spec:
                           More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
                         type: object
                     type: object
+                  restoreFrom:
+                    description: |-
+                      RestoreFrom starts this new cell from a backup of its server 0, as
+                      `sandboxd backup` took it: server 0 runs `sandboxd restore
+                      --bootstrap` in a restore pod instead of `sandboxd init`, and leads
+                      alone with the backup's records; the other servers then join as new
+                      ones. Only a new AerolCluster takes it, and it cannot change.
+                    properties:
+                      clusterID:
+                        description: |-
+                          ClusterID is this cell's cluster ID, sha256:<64 hex> (the hash of
+                          its CA's public key). The backup must be of this cluster: another
+                          customer's backup never lands in this cell.
+                        pattern: ^sha256:[0-9a-f]{64}$
+                        type: string
+                      file:
+                        description: File is the backup's path in Volume, relative,
+                          with no "..".
+                        maxLength: 1024
+                        minLength: 1
+                        type: string
+                      id:
+                        description: |-
+                          ID names this restore: server 0's data claim and status.restore keep
+                          it.
+                        maxLength: 40
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                        type: string
+                      nodeCertSecret:
+                        description: |-
+                          NodeCertSecret names a Secret in this namespace that holds server
+                          0's certificate and key as the backup's node-tls/ has them (ca.crt,
+                          tls.crt, tls.key). Required with security.externalCA: the restored
+                          cluster records only that key for server 0, so the operator writes
+                          this Secret as server 0's certificate Secret after the restore. Not
+                          allowed without an external CA, where the key is in the backup.
+                        maxLength: 253
+                        type: string
+                      sha256:
+                        description: |-
+                          SHA256 is the file's SHA-256 in hex, as the fleet manager recorded
+                          it. A file with other bytes is refused before anything is written.
+                        pattern: ^[0-9a-fA-F]{64}$
+                        type: string
+                      volume:
+                        description: |-
+                          Volume holds the backup file: a claim a job filled from the bucket,
+                          a CSI volume, or any other volume source a pod takes. Only the
+                          restore pod mounts it, read only. Its schema is left out of the CRD:
+                          a volume source's is about 150 KB, which would take the CRD past what
+                          a client-side `kubectl apply` stores (256 KB). The API server checks
+                          it when the operator makes the restore pod, and the operator checks
+                          that it names one source (refuseRestore).
+                        type: object
+                        x-kubernetes-preserve-unknown-fields: true
+                    required:
+                    - clusterID
+                    - file
+                    - id
+                    - sha256
+                    - volume
+                    type: object
+                    x-kubernetes-validations:
+                    - message: 'servers.restoreFrom cannot change: a new restore uses
+                        a new AerolCluster'
+                      rule: self.id == oldSelf.id && self.file == oldSelf.file &&
+                        self.sha256 == oldSelf.sha256 && self.clusterID == oldSelf.clusterID
+                        && has(self.nodeCertSecret) == has(oldSelf.nodeCertSecret)
+                        && (!has(self.nodeCertSecret) || self.nodeCertSecret == oldSelf.nodeCertSecret)
                   storage:
                     description: |-
                       Storage is each server's disk. It cannot move between zones, so each
@@ -984,6 +1053,10 @@ spec:
                 required:
                 - count
                 type: object
+                x-kubernetes-validations:
+                - message: 'servers.restoreFrom is set only when the AerolCluster
+                    is made, and stays: a new restore uses a new AerolCluster'
+                  rule: has(self.restoreFrom) == has(oldSelf.restoreFrom)
               version:
                 description: |-
                   Version is the AerolVM release every node runs, such as v0.7.2. It is
@@ -1611,6 +1684,54 @@ spec:
                   - version
                   type: object
                 type: array
+              restore:
+                description: Restore is how the restore from servers.restoreFrom goes.
+                properties:
+                  deleted:
+                    description: |-
+                      Deleted are the old servers whose records the operator deleted. One
+                      on it is never deleted again.
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: set
+                  finishedAt:
+                    description: FinishedAt is when it failed, or when the cell had
+                      all its servers.
+                    format: date-time
+                    type: string
+                  id:
+                    description: ID is restoreFrom.id.
+                    type: string
+                  message:
+                    description: Message says what to do.
+                    type: string
+                  oldServers:
+                    description: |-
+                      OldServers are the servers other than server 0 that the restored
+                      records name: the backup's cell had them. Read once from the cell
+                      when server 0 leads, and never again, so a server made after the
+                      restore is never on it.
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: set
+                  phase:
+                    description: Phase is where the restore is (RestorePhase*).
+                    type: string
+                  reason:
+                    description: |-
+                      Reason is why it failed: a refusal code of `sandboxd restore
+                      --bootstrap`, or one of the operator's own checks.
+                    type: string
+                  startedAt:
+                    description: StartedAt is when the operator's checks passed.
+                    format: date-time
+                    type: string
+                required:
+                - id
+                - phase
+                type: object
               rollout:
                 description: Rollout is AerolVM's own upgrade record, when one exists.
                 properties:

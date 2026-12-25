@@ -1,0 +1,367 @@
+package controller
+
+import (
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"path"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/aerol-ai/microvm/pkg/restorewire"
+
+	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
+)
+
+// A new cell from its server 0's backup (servers.restoreFrom; plan Phase 7
+// item 6, design N3):
+//
+//	operator's checks ─► claim ─► restore pod: sandboxd restore --bootstrap
+//	  ─► server 0's certificate Secret (external CA) ─► server 0's pod
+//	  ─► it leads alone with the backup's records ─► Bootstrapped, Restored
+//
+// Every check that can refuse runs before anything is written: the
+// operator's own here (refuseRestore, checkRestoreInputs), then the
+// command's, which writes nothing when it refuses. A refusal ends the
+// restore (RestorePhaseFailed): the fix is in the input, and a new
+// AerolCluster takes it.
+
+const (
+	// CondRestore says how servers.restoreFrom goes: Unknown while it
+	// runs, True once server 0 leads with the backup's records, and False
+	// when it failed or is ignored, with the cause as the reason: a
+	// refusal code of `sandboxd restore --bootstrap` (restoreRefusals), or
+	// one of the operator's own (the Reason* constants below).
+	CondRestore = "Restore"
+
+	// The operator's own reasons on CondRestore.
+	ReasonRestoring       = "Restoring"
+	ReasonWaitingForInput = "WaitingForInput"
+	ReasonNodeCertInvalid = "NodeCertInvalid"
+	// ReasonUnknownRefusal is a refusal code this operator does not know
+	// (a newer sandboxd): the message carries the code as it came.
+	ReasonUnknownRefusal = "UnknownRefusal"
+
+	// Event reasons. One fixed reason per kind of event: a support bundle
+	// copies only the reasons it lists (cmd/aerolvm supportEventReasons),
+	// and the code is in the message and on CondRestore.
+	eventRestoreStarted   = "RestoreStarted"
+	eventRestoreRefused   = "RestoreRefused"
+	eventRestoreClusterID = "RestoreClusterIDMismatch"
+
+	// The runbook's sections.
+	runbookBootstrap = "Start a New Cell From Server 0's Backup"
+	runbookStartOver = "Start over with another backup"
+	runbookLogVolume = "A Raft log on its own volume"
+)
+
+// restoreHelp is what one refusal code means in this cell's terms, and the
+// runbook section that has its fix.
+type restoreHelp struct{ fix, section string }
+
+// restoreRefusals are the refusal codes of `sandboxd restore --bootstrap`
+// (pkg/restorewire), each with what to do on Kubernetes. Every code has
+// one (TestRestoreRefusalsCoverEveryCode).
+var restoreRefusals = map[string]restoreHelp{
+	restorewire.Checksum:        {"the backup file's SHA-256 is not restoreFrom.sha256: a damaged copy or another file. Copy the backup into the volume again, or make a new AerolCluster with the right restoreFrom", runbookBootstrap},
+	restorewire.TargetNotEmpty:  {"server 0's data disk already holds a node, and a restore needs an empty one. Delete the AerolCluster and server 0's claims, then make it again", runbookBootstrap},
+	restorewire.BadArchive:      {"the file is not a usable backup of a server. Take a new backup of server 0", runbookBootstrap},
+	restorewire.NoClusterID:     {"the backup does not name its cluster: an older sandboxd took it. Take a new backup with this release", runbookBootstrap},
+	restorewire.ClusterID:       {"the backup is of another cluster than restoreFrom.clusterID. Use this cell's backup", runbookBootstrap},
+	restorewire.NodeID:          {"the backup is not of this cell's server 0. Use server 0's backup, in an AerolCluster with the old cell's name", runbookBootstrap},
+	restorewire.NotAServer:      {"the backup is of a gateway or a worker, which hold no Raft log. Use server 0's backup", runbookBootstrap},
+	restorewire.BackupTooNew:    {"a newer release took the backup. Set spec.version to that release or a later one", runbookBootstrap},
+	restorewire.NoNodeTLS:       {"the backup holds no node certificate, which an external-CA cell needs. Take the backup with `sandboxd backup --with-node-tls`", runbookBootstrap},
+	restorewire.NodeTLSMismatch: {"restoreFrom.nodeCertSecret is not the certificate and key in the backup's node-tls/. Make that Secret from this backup", runbookBootstrap},
+	restorewire.Layout:          {"the backup's node kept its database or Raft folder where a server pod does not: a machine cell's backup. Restore it on a machine", runbookBootstrap},
+	restorewire.WALDirUnusable:  {"server 0's Raft log volume is not where the restore pod looks for it", runbookLogVolume},
+	restorewire.WALDirNotEmpty:  {"server 0's Raft log volume holds files this restore did not write. Delete the AerolCluster and server 0's claims, then make it again", runbookLogVolume},
+	restorewire.ArchiveChanged:  {"a restore that did not finish on server 0's disk used another backup. Use that backup, or clear the half-done restore", runbookStartOver},
+}
+
+// maxRefusalWhy caps what the operator copies from the restore pod's
+// output into the status.
+const maxRefusalWhy = 1024
+
+// restoreRefusal reads how the restore command ended, from its exit status
+// and the end of its output (the pod's termination message). A refusal,
+// exit status 3 with the refusal line, ends the restore: it gives the
+// reason and message CondRestore shows. Anything else is not a refusal.
+func restoreRefusal(exit int32, out string) (reason, msg string, refused bool) {
+	code, why, ok := restorewire.ParseRefusal(out)
+	if exit != restorewire.ExitRefused || !ok {
+		return "", "", false
+	}
+	why = clip(why, maxRefusalWhy)
+	if h, ok := restoreRefusals[code]; ok {
+		return code, fmt.Sprintf("%s (sandboxd: %s). %s", h.fix, why, runbook(h.section)), true
+	}
+	// Shown as it came: a newer sandboxd's code is still a refusal, and
+	// its own words say why.
+	return ReasonUnknownRefusal, fmt.Sprintf("sandboxd refused the restore with code %s, which this operator does not know (sandboxd: %s). %s", code, why, runbook(runbookBootstrap)), true
+}
+
+func runbook(section string) string {
+	return fmt.Sprintf("Runbook: setup/runbooks/backup-restore.md, %q", section)
+}
+
+// clip keeps the first n bytes of s, at a rune boundary.
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && n < len(s) && s[n]&0xC0 == 0x80 {
+		n--
+	}
+	return s[:n] + "…"
+}
+
+var restoreSHA256 = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+
+// refuseRestore names what is wrong with restoreFrom on its own, as
+// refuseSpec does for the rest of the spec. The CRD checks most of it;
+// this holds where the CRD's checks did not run (an older CRD).
+func refuseRestore(c *v1.AerolCluster) string {
+	rf := c.Spec.Servers.RestoreFrom
+	if rf == nil {
+		return ""
+	}
+	if remoteOrchestrator(c) != nil {
+		return "servers.restoreFrom: a remote cell's servers run elsewhere; restore them there"
+	}
+	if c.Status.Restore == nil && meta.IsStatusConditionTrue(c.Status.Conditions, CondBootstrapped) {
+		// The CRD refuses the field on an AerolCluster that exists; this is
+		// where its rule did not run. Restoring under a running cell would
+		// lay old records over its servers.
+		return "servers.restoreFrom: this cell had started before the field was set. A restore makes a new AerolCluster"
+	}
+	if st := c.Status.Restore; st != nil && st.ID != rf.ID {
+		return fmt.Sprintf("servers.restoreFrom.id is %s, but restore %s ran here. A new restore makes a new AerolCluster", rf.ID, st.ID)
+	}
+	if !filepath.IsLocal(rf.File) || path.Clean(rf.File) != rf.File {
+		return fmt.Sprintf("servers.restoreFrom.file %q must be a plain path inside the volume: relative, with no \"..\" or \".\" parts", rf.File)
+	}
+	if !restoreSHA256.MatchString(rf.SHA256) {
+		return "servers.restoreFrom.sha256 must be the file's SHA-256, 64 hex characters"
+	}
+	if !pinPattern.MatchString(rf.ClusterID) {
+		return "servers.restoreFrom.clusterID must be sha256: and 64 lower-case hex digits, the cell's cluster ID"
+	}
+	switch {
+	case externalCA(c) && rf.NodeCertSecret == "":
+		return "servers.restoreFrom.nodeCertSecret is required with security.externalCA: the restored cell knows server 0 only by the key in the backup"
+	case !externalCA(c) && rf.NodeCertSecret != "":
+		return "servers.restoreFrom.nodeCertSecret is only for security.externalCA: without it, server 0's key is in the backup"
+	}
+	if n := volumeSources(rf.Volume); n != 1 {
+		return fmt.Sprintf("servers.restoreFrom.volume names %d volume sources; name one", n)
+	}
+	return ""
+}
+
+// volumeSources counts the sources a volume names: a pod takes exactly one.
+func volumeSources(v corev1.VolumeSource) int {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return 0
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return 0
+	}
+	return len(fields)
+}
+
+// reconcileRestore runs the restore from servers.restoreFrom up to server
+// 0's pod. It says whether the servers wait: no server is made while the
+// restore has not filled server 0's disk, and none ever after it failed.
+func (r *ClusterReconciler) reconcileRestore(ctx context.Context, c *v1.AerolCluster) (hold bool, err error) {
+	rf := c.Spec.Servers.RestoreFrom
+	if rf == nil {
+		return false, nil
+	}
+	st := c.Status.Restore
+	if st == nil {
+		reason, why, err := r.checkRestoreInputs(ctx, c)
+		switch {
+		case err != nil:
+			return true, err
+		case reason == ReasonWaitingForInput:
+			r.setCondition(c, CondRestore, metav1.ConditionUnknown, reason, why)
+			return true, nil
+		case reason != "":
+			r.failRestore(c, reason, why)
+			return true, nil
+		}
+		now := metav1.NewTime(r.now())
+		c.Status.Restore = &v1.RestoreStatus{ID: rf.ID, Phase: v1.RestorePhaseRestoring, StartedAt: &now}
+		r.setCondition(c, CondRestore, metav1.ConditionUnknown, ReasonRestoring, "restoring server 0 from "+rf.File)
+		r.event(c, corev1.EventTypeNormal, eventRestoreStarted, fmt.Sprintf("restore %s: server 0 from %s", rf.ID, rf.File))
+		return true, nil
+	}
+	switch st.Phase {
+	case v1.RestorePhaseFailed, v1.RestorePhaseRestoring:
+		return true, nil
+	}
+	return false, nil
+}
+
+// failRestore ends the restore: nothing was written, and it does not run
+// again. A cluster ID that is not this cell's has an event of its own: it
+// is the one refusal that may mean another customer's backup.
+func (r *ClusterReconciler) failRestore(c *v1.AerolCluster, reason, msg string) {
+	now := metav1.NewTime(r.now())
+	st := c.Status.Restore
+	if st == nil {
+		st = &v1.RestoreStatus{ID: c.Spec.Servers.RestoreFrom.ID}
+		c.Status.Restore = st
+	}
+	st.Phase, st.Reason, st.Message, st.FinishedAt = v1.RestorePhaseFailed, reason, msg, &now
+	r.setCondition(c, CondRestore, metav1.ConditionFalse, reason, msg)
+	event := eventRestoreRefused
+	if reason == restorewire.ClusterID {
+		event = eventRestoreClusterID
+	}
+	r.event(c, corev1.EventTypeWarning, event, reason+": "+msg)
+}
+
+// checkRestoreInputs is the operator's own check of what the restore
+// writes besides the disk (G2): with an external CA, server 0's
+// certificate Secret, which it writes after the restore from
+// restoreFrom.nodeCertSecret. That Secret's CA must be the cell's
+// (restoreFrom.clusterID), and its certificate server 0's, signed by that
+// CA, on its key. A Secret not made yet is waited for. The restore command
+// then checks the same files against the backup's own (NodeTLSMismatch).
+// No key byte reaches a message.
+func (r *ClusterReconciler) checkRestoreInputs(ctx context.Context, c *v1.AerolCluster) (reason, why string, err error) {
+	rf := c.Spec.Servers.RestoreFrom
+	if !externalCA(c) {
+		return "", "", nil
+	}
+	var s corev1.Secret
+	if err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: rf.NodeCertSecret}, &s); err != nil {
+		if apierrors.IsNotFound(err) {
+			return ReasonWaitingForInput, "waiting for Secret " + rf.NodeCertSecret + " (servers.restoreFrom.nodeCertSecret), server 0's certificate from the backup", nil
+		}
+		return "", "", err
+	}
+	for _, k := range []string{"ca.crt", "tls.crt", "tls.key"} {
+		if len(s.Data[k]) == 0 {
+			return ReasonNodeCertInvalid, fmt.Sprintf("Secret %s has no %s: make it from the backup's node-tls/ (ca.crt, node.crt as tls.crt, node.key as tls.key)", s.Name, k), nil
+		}
+	}
+	roots := certsOf(s.Data["ca.crt"])
+	if len(roots) == 0 {
+		return ReasonNodeCertInvalid, "Secret " + s.Name + "'s ca.crt holds no certificate", nil
+	}
+	if got := caHash(roots[0]); got != rf.ClusterID {
+		return restorewire.ClusterID, fmt.Sprintf("Secret %s's CA is of cluster %s, not restoreFrom.clusterID %s: another cell's certificate", s.Name, got, rf.ClusterID), nil
+	}
+	chain := certsOf(s.Data["tls.crt"])
+	if len(chain) == 0 {
+		return ReasonNodeCertInvalid, "Secret " + s.Name + "'s tls.crt holds no certificate", nil
+	}
+	leaf, server0 := chain[0], ServerName(c.Name, 0)
+	if !isNodeCert(leaf, server0) {
+		return ReasonNodeCertInvalid, fmt.Sprintf("Secret %s's certificate is not %s's (no URI node:%s)", s.Name, server0, server0), nil
+	}
+	if !chainsTo(leaf, roots[0], slices.Concat(chain[1:], roots[1:])) {
+		return ReasonNodeCertInvalid, fmt.Sprintf("Secret %s's certificate is not signed by the CA first in its ca.crt", s.Name), nil
+	}
+	if !keyMatches(s.Data["tls.key"], leaf) {
+		return ReasonNodeCertInvalid, fmt.Sprintf("Secret %s's tls.key is not the key of its certificate", s.Name), nil
+	}
+	// cert-manager keeps the key it finds only when the Certificate asks
+	// for that kind (nodeCertificate: ECDSA P-256, rotationPolicy Never);
+	// for another it signs nothing, and server 0 never gets a certificate.
+	if pub, ok := leaf.PublicKey.(*ecdsa.PublicKey); !ok || pub.Curve != elliptic.P256() {
+		return ReasonNodeCertInvalid, fmt.Sprintf("Secret %s's key is not ECDSA P-256, the kind server 0's Certificate asks for", s.Name), nil
+	}
+	return "", "", nil
+}
+
+// certsOf is every certificate in a PEM bundle, in order.
+func certsOf(raw []byte) []*x509.Certificate {
+	var out []*x509.Certificate
+	for {
+		var b *pem.Block
+		b, raw = pem.Decode(raw)
+		if b == nil {
+			return out
+		}
+		if b.Type != "CERTIFICATE" {
+			continue
+		}
+		if cert, err := x509.ParseCertificate(b.Bytes); err == nil {
+			out = append(out, cert)
+		}
+	}
+}
+
+// chainsTo says whether cert is signed by root, directly or through the
+// CAs in between. Signatures only, not dates: a backup's certificate may
+// have expired, and it still holds the key the restored cell knows for
+// server 0; cert-manager signs that key again (rotationPolicy Never).
+func chainsTo(cert, root *x509.Certificate, between []*x509.Certificate) bool {
+	for range len(between) + 1 {
+		if cert.CheckSignatureFrom(root) == nil {
+			return true
+		}
+		next := slices.IndexFunc(between, func(ca *x509.Certificate) bool { return cert.CheckSignatureFrom(ca) == nil })
+		if next < 0 {
+			return false
+		}
+		cert = between[next]
+	}
+	return false
+}
+
+// isNodeCert says whether cert names node, as nodeCertificate asks for it.
+func isNodeCert(cert *x509.Certificate, node string) bool {
+	for _, u := range cert.URIs {
+		if u.String() == "node:"+node {
+			return true
+		}
+	}
+	return false
+}
+
+// keyMatches says whether the PEM private key is cert's.
+func keyMatches(raw []byte, cert *x509.Certificate) bool {
+	b, _ := pem.Decode(raw)
+	if b == nil {
+		return false
+	}
+	var key any
+	var err error
+	switch {
+	case strings.Contains(b.Type, "EC "):
+		key, err = x509.ParseECPrivateKey(b.Bytes)
+	case strings.Contains(b.Type, "RSA "):
+		key, err = x509.ParsePKCS1PrivateKey(b.Bytes)
+	default:
+		key, err = x509.ParsePKCS8PrivateKey(b.Bytes)
+	}
+	if err != nil {
+		return false
+	}
+	signer, ok := key.(crypto.Signer)
+	if !ok {
+		return false
+	}
+	pub, ok := signer.Public().(interface{ Equal(crypto.PublicKey) bool })
+	return ok && pub.Equal(cert.PublicKey)
+}
