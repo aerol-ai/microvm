@@ -2,12 +2,14 @@ package cluster
 
 import (
 	"encoding/json"
+	"expvar"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -16,33 +18,6 @@ import (
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/hashicorp/memberlist"
 )
-
-// agentGate is one version gate a worker or ingress node checks.
-type agentGate struct {
-	name string
-	v    int
-	// controlPlane gates read the orchestrator nodes alone; the others
-	// read every live member.
-	controlPlane bool
-	allowed      func(*Agent) bool
-}
-
-// agentVersionGates are every agent-side gate: the three that read the
-// control plane and the nine that read the whole cluster.
-var agentVersionGates = []agentGate{
-	{"RestoredConfirmSupported", restoreHoldFSMOpsVersion, true, (*Agent).RestoredConfirmSupported},
-	{"RestoreHoldReportSupported", restoreHoldReportFSMOpsVersion, true, (*Agent).RestoreHoldReportSupported},
-	{"moveHandoffReplicated", moveHandoffFSMOpsVersion, true, (*Agent).moveHandoffReplicated},
-	{"AuditCallerWritesAllowed", auditCallerFSMOpsVersion, false, (*Agent).AuditCallerWritesAllowed},
-	{"deletedLifecycleFenceReplicated", deletedLifecycleFenceFSMOpsVersion, false, (*Agent).deletedLifecycleFenceReplicated},
-	{"DestroyAtAllowed", destroyAtFSMOpsVersion, false, (*Agent).DestroyAtAllowed},
-	{"IdentityAllowed", identityFSMOpsVersion, false, (*Agent).IdentityAllowed},
-	{"ServerKeyRingAllowed", ServerKeyRingFSMOpsVersion, false, (*Agent).ServerKeyRingAllowed},
-	{"specVersionFenceReplicated", specVersionFenceFSMOpsVersion, false, (*Agent).specVersionFenceReplicated},
-	{"SSHSessionOwnerRecordAllowed", sshSessionOwnerRecordFSMOpsVersion, false, (*Agent).SSHSessionOwnerRecordAllowed},
-	{"TokenPortsAllowed", tokenPortFSMOpsVersion, false, (*Agent).TokenPortsAllowed},
-	{"VolumeReclaimsReplicated", volumeReclaimFSMOpsVersion, false, (*Agent).VolumeReclaimsReplicated},
-}
 
 // lowestAgentGate is the lowest version any agent gate needs: a server
 // one below it holds every gate.
@@ -297,26 +272,7 @@ func TestAgentGossipGateCallsFindsEachForm(t *testing.T) {
 // next gate cannot read gossip alone and be off (or see only the cell) in
 // remote mode.
 func TestAgentGatesReadNoGossipDirectly(t *testing.T) {
-	names, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	fset := token.NewFileSet()
-	var files []*ast.File
-	for _, name := range names {
-		if strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		src, err := os.ReadFile(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		f, err := parser.ParseFile(fset, name, src, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		files = append(files, f)
-	}
+	fset, files := agentSourceFiles(t)
 	if bad := agentGossipGateCalls(fset, files); len(bad) > 0 {
 		t.Fatalf("read the gate through Agent.controlPlaneAtLeast or Agent.liveMembersAtLeast:\n%s", strings.Join(bad, "\n"))
 	}
@@ -328,6 +284,10 @@ func TestAgentGatesReadNoGossipDirectly(t *testing.T) {
 // leaves them as they were.
 func TestRemoteCellAgentGates(t *testing.T) {
 	rc := startRemoteCell(t, http.NotFoundHandler())
+	// The gate expvar reads the last agent built in the process.
+	if src := agentGateSource.Load(); src != rc.gw && src != rc.w {
+		t.Fatalf("the gate expvar reads %p, want the gateway or the worker", src)
+	}
 	writeActiveVersionForTest(t, rc.orch)
 	nodes := []struct {
 		name string
@@ -353,6 +313,20 @@ func TestRemoteCellAgentGates(t *testing.T) {
 		}
 		if snap := n.a.gossip.currentMemberIndex().controlPlaneSnapshot(); len(snap) != 0 {
 			t.Fatalf("%s: a server in the cell's gossip (%+v): the test no longer covers remote mode", n.name, snap)
+		}
+		// The gate expvar shows the same, from the real link paths: the
+		// gateway's answers (put) and the worker's refreshInfo.
+		r := readGateExpvar(t, n.a)
+		for name, on := range r.Gates {
+			if on != 1 {
+				t.Errorf("%s: expvar gate %s = %d, want 1", n.name, name, on)
+			}
+		}
+		if r.LinkServers == nil || len(*r.LinkServers) != 1 || (*r.LinkServers)[0].FSMOpsVersion != fsmOpsVersion {
+			t.Errorf("%s: expvar %s, want link_servers orch-1 at %d", n.name, r.raw, fsmOpsVersion)
+		}
+		if r.LinkUpdated == nil || time.Since(time.Unix(*r.LinkUpdated, 0)) > time.Minute {
+			t.Errorf("%s: expvar %s, want link_view_updated_unix within the last minute", n.name, r.raw)
 		}
 	}
 
@@ -381,5 +355,269 @@ func TestRemoteCellAgentGates(t *testing.T) {
 			}
 		}
 		time.Sleep(linkSyncEvery)
+	}
+}
+
+// agentSourceFiles parses the package's non-test files.
+func agentSourceFiles(t *testing.T) (*token.FileSet, []*ast.File) {
+	t.Helper()
+	names, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	var files []*ast.File
+	for _, name := range names {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := parser.ParseFile(fset, name, src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, f)
+	}
+	if len(files) == 0 {
+		t.Fatal("no files parsed")
+	}
+	return fset, files
+}
+
+// A session can stay up after its syncs stop, so the book can hold an old
+// answer next to a newer one. When the newer answer's node then drops, the
+// old answer must not turn a gate back on: only an answer sets known.
+func TestLinkInfoBookDropBringsNoOlderAnswerBack(t *testing.T) {
+	fv := fsmOpsVersion
+	b := newLinkInfoBook()
+	at := time.Now()
+	// orch-2's session is up, but its syncs stopped after this answer.
+	b.put(LinkInfo{NodeID: "orch-2", Servers: linkServers(fv, fv, fv)}, at)
+	// orch-1 answers later: orch-3 now runs one version down.
+	b.put(LinkInfo{NodeID: "orch-1", Servers: linkServers(fv, fv, fv-1)}, at.Add(time.Second))
+	if linkServersAtLeast(b.knownServers(), fv) {
+		t.Fatalf("the newer answer has orch-3 at %d: known %v, want the gate off", fv-1, b.knownServers())
+	}
+	b.drop("orch-1")
+	if linkServersAtLeast(b.knownServers(), fv) {
+		t.Fatalf("orch-1's sessions ended: known %v, want orch-3 still at %d, not orch-2's older answer", b.knownServers(), fv-1)
+	}
+	// The next answer still replaces known.
+	b.put(LinkInfo{NodeID: "orch-2", Servers: linkServers(fv, fv, fv)}, at.Add(2*time.Second))
+	if !linkServersAtLeast(b.knownServers(), fv) {
+		t.Fatalf("a new answer with every server at %d: known %v, want the gate on", fv, b.knownServers())
+	}
+}
+
+// agentGateMethods names every Agent method that names a version-gate
+// constant: a package-level const whose name ends in FSMOpsVersion. Such a
+// method is a gate a worker or ingress node checks. (ActiveFSMOpsVersion is
+// a Cluster method and a field, not a const, so it never counts.)
+func agentGateMethods(files []*ast.File) []string {
+	consts := map[string]bool{}
+	for _, f := range files {
+		for _, d := range f.Decls {
+			g, ok := d.(*ast.GenDecl)
+			if !ok || g.Tok != token.CONST {
+				continue
+			}
+			for _, s := range g.Specs {
+				for _, n := range s.(*ast.ValueSpec).Names {
+					if strings.HasSuffix(n.Name, "FSMOpsVersion") {
+						consts[n.Name] = true
+					}
+				}
+			}
+		}
+	}
+	var out []string
+	for _, f := range files {
+		for _, d := range f.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok || fn.Body == nil || fn.Recv == nil || len(fn.Recv.List) != 1 {
+				continue
+			}
+			t := fn.Recv.List[0].Type
+			if s, ok := t.(*ast.StarExpr); ok {
+				t = s.X
+			}
+			if id, ok := t.(*ast.Ident); !ok || id.Name != "Agent" {
+				continue
+			}
+			named := false
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				if id, ok := n.(*ast.Ident); ok && consts[id.Name] {
+					named = true
+				}
+				return !named
+			})
+			if named {
+				out = append(out, fn.Name.Name)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func TestAgentGateMethodsFindsEachForm(t *testing.T) {
+	const consts = "const fooFSMOpsVersion = 3\nconst fsmOpsVersion = 9\n"
+	for _, tc := range []struct {
+		name, src string
+		want      []string
+	}{
+		{"an agent gate", "func (a *Agent) G() bool { return a.liveMembersAtLeast(fooFSMOpsVersion) }", []string{"G"}},
+		{"a value receiver", "func (a Agent) G() bool { return a.liveMembersAtLeast(fooFSMOpsVersion) }", []string{"G"}},
+		{"gossip through a local", "func (a *Agent) G() bool { g := a.gossip; return g.liveMembersAtLeast(fooFSMOpsVersion) }", []string{"G"}},
+		{"inside a closure", "func (a *Agent) G() bool { f := func() bool { return a.controlPlaneAtLeast(fooFSMOpsVersion) }; return f() }", []string{"G"}},
+		{"a server's gate", "func (c *Cluster) G() bool { return c.gossip.liveMembersAtLeast(fooFSMOpsVersion) }", nil},
+		{"the build's own version", "func (a *Agent) M() int { return fsmOpsVersion }", nil},
+		{"a member's version field", "func (a *Agent) M(m LinkMember) bool { return m.FSMOpsVersion > 0 }", nil},
+		{"the active version", "func (a *Agent) M(c *Cluster) int { return c.ActiveFSMOpsVersion() }", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			f, err := parser.ParseFile(fset, "g.go", "package cluster\n"+consts+tc.src+"\n", 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := agentGateMethods([]*ast.File{f}); strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("found %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestAgentVersionGatesListEveryGate: every Agent method that names a gate
+// constant is in agentVersionGates, so the remote rows above run it. A
+// gate that reads gossip some way agentGossipGateCalls does not see (a
+// local copy of a.gossip, a method value, the member index read by hand)
+// is then still off in remote mode, and a row fails. A listed gate must
+// name its constant in its own body, so the search cannot go blind
+// without this test failing.
+func TestAgentVersionGatesListEveryGate(t *testing.T) {
+	_, files := agentSourceFiles(t)
+	found := agentGateMethods(files)
+	listed := make([]string, 0, len(agentVersionGates))
+	for _, g := range agentVersionGates {
+		listed = append(listed, g.name)
+	}
+	sort.Strings(listed)
+	for _, name := range found {
+		if !slices.Contains(listed, name) {
+			t.Errorf("Agent.%s names a version-gate constant: add it to agentVersionGates", name)
+		}
+	}
+	for _, name := range listed {
+		if !slices.Contains(found, name) {
+			t.Errorf("agentVersionGates lists %s, but no Agent method by that name names a version-gate constant", name)
+		}
+	}
+}
+
+// gateReport is the JSON of aerolvm_agent_version_gates. The link fields
+// are pointers so a test can tell "absent" from "empty".
+type gateReport struct {
+	Gates       map[string]int     `json:"gates"`
+	LinkServers *[]agentGateServer `json:"link_servers"`
+	LinkUpdated *int64             `json:"link_view_updated_unix"`
+	// raw is the JSON as read, for failure messages.
+	raw string
+}
+
+// readGateExpvar reads aerolvm_agent_version_gates as a scrape would, with
+// a as its source.
+func readGateExpvar(t *testing.T, a *Agent) gateReport {
+	t.Helper()
+	prev := agentGateSource.Swap(a)
+	defer agentGateSource.Store(prev)
+	v := expvar.Get("aerolvm_agent_version_gates")
+	if v == nil {
+		t.Fatal("aerolvm_agent_version_gates is not published")
+	}
+	var r gateReport
+	if err := json.Unmarshal([]byte(v.String()), &r); err != nil {
+		t.Fatalf("aerolvm_agent_version_gates = %s: %v", v.String(), err)
+	}
+	r.raw = v.String()
+	return r
+}
+
+// The gate expvar lists every gate in agentVersionGates, each with the
+// value its own helper gives, in flat and remote mode, on a gateway and a
+// worker, and with no agent.
+func TestAgentVersionGatesExpvar(t *testing.T) {
+	fv, low := fsmOpsVersion, lowestAgentGate()
+	answeredAt := time.Unix(1_798_000_000, 0)
+	gateway := func(servers []LinkMember) *Agent {
+		a := gateAgent(fv, true, nil)
+		a.link = &agentLink{client: &LinkClient{infos: newLinkInfoBook()}}
+		if servers != nil {
+			a.link.client.infos.put(LinkInfo{NodeID: "orch-1", Servers: servers}, answeredAt)
+		}
+		return a
+	}
+	worker := func(servers []LinkMember) *Agent {
+		a := gateAgent(fv, true, servers)
+		if servers != nil {
+			a.link.infoAt.Store(answeredAt.Unix())
+		}
+		return a
+	}
+	for _, tc := range []struct {
+		name string
+		a    *Agent
+		// link is whether the link fields appear; servers and at are
+		// their values then.
+		link    bool
+		servers []LinkMember
+		at      int64
+	}{
+		{"no agent (a server)", nil, false, nil, 0},
+		{"flat: every server new", gateAgent(fv, false, linkServers(fv, fv)), false, nil, 0},
+		{"flat: one server below every gate", gateAgent(fv, false, linkServers(fv, low-1)), false, nil, 0},
+		{"worker: every server new", worker(linkServers(fv, fv)), true, linkServers(fv, fv), answeredAt.Unix()},
+		{"worker: one server below every gate", worker(linkServers(fv, low-1)), true, linkServers(fv, low-1), answeredAt.Unix()},
+		{"worker: no answer yet", worker(nil), true, nil, 0},
+		{"gateway: every server new", gateway(linkServers(fv, fv)), true, linkServers(fv, fv), answeredAt.Unix()},
+		{"gateway: no answer yet", gateway(nil), true, nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := readGateExpvar(t, tc.a)
+			if len(r.Gates) != len(agentVersionGates) {
+				t.Errorf("%d gates, want the %d in agentVersionGates: %v", len(r.Gates), len(agentVersionGates), r.Gates)
+			}
+			for _, g := range agentVersionGates {
+				want := 0
+				if g.allowed(tc.a) {
+					want = 1
+				}
+				if got, ok := r.Gates[g.name]; !ok || got != want {
+					t.Errorf("%s = %d (listed %v), want %d", g.name, got, ok, want)
+				}
+			}
+			if !tc.link {
+				if r.LinkServers != nil || r.LinkUpdated != nil {
+					t.Fatalf("link fields without a link: %s", r.raw)
+				}
+				return
+			}
+			if r.LinkServers == nil || r.LinkUpdated == nil {
+				t.Fatalf("a link and no link fields: %s", r.raw)
+			}
+			var want []agentGateServer
+			for _, s := range tc.servers {
+				want = append(want, agentGateServer{NodeID: s.NodeID, FSMOpsVersion: s.FSMOpsVersion})
+			}
+			if got := *r.LinkServers; len(got) != len(want) || (len(want) > 0 && !slices.Equal(got, want)) {
+				t.Errorf("link_servers = %v, want %v", got, want)
+			}
+			if *r.LinkUpdated != tc.at {
+				t.Errorf("link_view_updated_unix = %d, want %d", *r.LinkUpdated, tc.at)
+			}
+		})
 	}
 }

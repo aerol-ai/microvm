@@ -861,7 +861,15 @@ type linkInfoBook struct {
 	// last servers instead: a gate that chose a new path must not flip back
 	// to the old one mid-stream because the link dropped. The next answer
 	// replaces them.
+	//
+	// Only an answer (put) sets known. A drop removes an answer and brings
+	// no new fact, and the answers left can be older than the one it
+	// removed: a node whose syncs stopped keeps its session and its last
+	// answer. Taking their view would bring back what the newer answer
+	// replaced, and could turn a gate back on.
 	known []LinkMember
+	// knownAt is when known was last set (the gate expvar).
+	knownAt time.Time
 }
 
 type linkInfoEntry struct {
@@ -874,14 +882,13 @@ func newLinkInfoBook() *linkInfoBook { return &linkInfoBook{byID: map[string]lin
 func (b *linkInfoBook) put(info LinkInfo, at time.Time) {
 	b.mu.Lock()
 	b.byID[info.NodeID] = linkInfoEntry{info, at}
-	b.keepKnownLocked()
+	b.keepKnownLocked(at)
 	b.mu.Unlock()
 }
 
 func (b *linkInfoBook) drop(serverID string) {
 	b.mu.Lock()
 	delete(b.byID, serverID)
-	b.keepKnownLocked()
 	b.mu.Unlock()
 }
 
@@ -903,20 +910,27 @@ func (b *linkInfoBook) endLanes(serverID string) {
 	}
 }
 
-// keepKnownLocked takes the view's servers into known, unless the view
-// names none. The caller holds the write lock.
-func (b *linkInfoBook) keepKnownLocked() {
+// keepKnownLocked takes the view's servers into known, as of at, unless
+// the view names none. The caller holds the write lock.
+func (b *linkInfoBook) keepKnownLocked(at time.Time) {
 	if v := b.viewLocked(); len(v.Servers) > 0 {
-		b.known = v.Servers
+		b.known, b.knownAt = v.Servers, at
 	}
 }
 
 // knownServers is known: the servers the last view named, kept through an
 // outage; none before the first answer.
 func (b *linkInfoBook) knownServers() []LinkMember {
+	s, _ := b.knownView()
+	return s
+}
+
+// knownView is knownServers and when they were set: zero before the first
+// answer.
+func (b *linkInfoBook) knownView() ([]LinkMember, time.Time) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return slices.Clone(b.known)
+	return slices.Clone(b.known), b.knownAt
 }
 
 // view merges the answers: every orchestrator node any answer names (the

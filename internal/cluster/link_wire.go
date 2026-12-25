@@ -306,6 +306,9 @@ type agentLink struct {
 	// info is the last good answer to an entry "info".
 	dialer *linkEntryDialer
 	info   atomic.Pointer[LinkInfo]
+	// infoAt is when info was last stored, in unix seconds (the gate
+	// expvar); 0 before the first answer.
+	infoAt atomic.Int64
 	// push sends this node's capacity to the orchestrator
 	// (agent_capacity_push.go); nil on a node without the worker role.
 	push *capacityPusher
@@ -477,6 +480,7 @@ func (l *agentLink) refreshInfo(ctx context.Context) {
 	for {
 		if info, err := l.dialer.info(ctx); err == nil && len(info.Servers) > 0 {
 			l.info.Store(&info)
+			l.infoAt.Store(time.Now().Unix())
 		}
 		select {
 		case <-ctx.Done():
@@ -512,17 +516,29 @@ func (l *agentLink) servers() []Member {
 // serverVersions is the orchestrator nodes for the agent's version gates
 // (Agent.controlPlaneAtLeast), with the version each advertises: the last
 // sync answer that named any, kept through a link outage. A gateway reads
-// its own record (linkInfoBook.knownServers); a worker, the last good
+// its own record (linkInfoBook.knownView); a worker, the last good
 // answer from an entry, which refreshInfo never clears. None before the
 // first answer.
 func (l *agentLink) serverVersions() []LinkMember {
+	s, _ := l.serverView()
+	return s
+}
+
+// serverView is serverVersions and when that list last came from an
+// answer: zero before the first.
+func (l *agentLink) serverView() ([]LinkMember, time.Time) {
 	if l.client != nil {
-		return l.client.infos.knownServers()
+		return l.client.infos.knownView()
 	}
-	if p := l.info.Load(); p != nil {
-		return p.Servers
+	p := l.info.Load()
+	if p == nil {
+		return nil, time.Time{}
 	}
-	return nil
+	var at time.Time
+	if s := l.infoAt.Load(); s > 0 {
+		at = time.Unix(s, 0)
+	}
+	return p.Servers, at
 }
 
 // isServer reports whether nodeID is an orchestrator node in the current

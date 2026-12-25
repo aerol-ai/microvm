@@ -498,6 +498,7 @@ func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitte
 	}
 	a.caPinsStop = clusterTLS.startPinsWatch()
 	a.startUpgradeNode()
+	agentGateSource.Store(a)
 	return a, nil
 }
 
@@ -1879,6 +1880,7 @@ func (a *Agent) Leader() string {
 
 func (a *Agent) Close() error {
 	var firstErr error
+	agentGateSource.CompareAndSwap(a, nil)
 	if a.certRenewStop != nil {
 		a.certRenewStop()
 	}
