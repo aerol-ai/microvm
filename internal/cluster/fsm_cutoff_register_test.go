@@ -471,6 +471,28 @@ func TestCutoffRegisterPrunesClosedRows(t *testing.T) {
 	}
 }
 
+// TestCutoffRegisterActionLogRule: a refused batch or keep changed nothing,
+// so a stamped one writes no event; a kept copy or a batch that ran does.
+// The rule is part of the op (actionLogUnchanged), so it is pinned here.
+func TestCutoffRegisterActionLogRule(t *testing.T) {
+	for name, tc := range map[string]struct {
+		res  CutoffRegisterResult
+		want bool
+	}{
+		"a refused batch":          {CutoffRegisterResult{Refused: cutoffRegisterRefusedGeneration}, true},
+		"a batch that ran":         {CutoffRegisterResult{Rows: []CutoffRowOutcome{{Outcome: CutoffOutcomeRegistered}}}, false},
+		"a batch of re-sends only": {CutoffRegisterResult{Rows: []CutoffRowOutcome{{Outcome: CutoffOutcomeRegistered, Repeat: true}}}, false},
+		"a batch of closes only":   {CutoffRegisterResult{}, false},
+		"a kept copy":              {CutoffRegisterResult{Keep: &CutoffKeepResult{Outcome: CutoffKeepKept}}, false},
+		"a keep's retry":           {CutoffRegisterResult{Keep: &CutoffKeepResult{Outcome: CutoffKeepRowChanged}}, true},
+		"another tenant's row":     {CutoffRegisterResult{Keep: &CutoffKeepResult{Outcome: CutoffKeepOtherTenant}}, true},
+	} {
+		if got := tc.res.unchangedForActionLog(); got != tc.want {
+			t.Errorf("%s: unchanged = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
 // TestCutoffCloseIsTheSendersOwn: a worker closes only rows it sent. B's
 // close of A's row is refused whole, in apply and on the leader, and A's
 // outcome stays, so A's re-send after a lost answer still reads it.

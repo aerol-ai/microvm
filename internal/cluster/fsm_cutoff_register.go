@@ -204,6 +204,15 @@ type CutoffRegisterResult struct {
 	Keep    *CutoffKeepResult  `json:"keep,omitempty"`
 }
 
+// unchangedForActionLog: a refused batch, or a refused keep, changed
+// nothing (a keep's retry reads row_changed, so it writes no second
+// event). A batch that is not refused writes its event: its rows store
+// outcomes and its Closed refs may prune them. Decided with the op, at
+// cutoffRegisterFSMOpsVersion (see actionLogUnchanged's replay rule).
+func (r CutoffRegisterResult) unchangedForActionLog() bool {
+	return r.Refused != "" || (r.Keep != nil && r.Keep.Outcome != CutoffKeepKept)
+}
+
 // CutoffStoredOutcome is one row's stored outcome, with the share its
 // record came from, so retention can tell when that share has settled,
 // and the worker that sent it, the only one that may close it.
