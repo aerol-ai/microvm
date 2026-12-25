@@ -112,6 +112,13 @@ type agentPlacementFeed struct {
 // its feed within the age limit.
 var clusterPlacementFeedInFlux = expvar.NewInt("aerolvm_cluster_placement_feed_in_flux")
 
+// placementFeedUnknownDeletes counts placement deletes this node's feed
+// applied that name no proposer (PlacementChange.Proposer), a reservation's
+// cancel aside: from before the cluster's gate, or from a server on an
+// older build. The action-log check raises no alert for them; this count
+// keeps them visible (Phase 4g A2c, D2).
+var placementFeedUnknownDeletes = expvar.NewInt("aerolvm_cluster_placement_feed_unknown_deletes_total")
+
 // feedBackoff bounds retries after a failed poll or walk.
 var (
 	feedBackoffMin = 500 * time.Millisecond
@@ -543,7 +550,13 @@ func (a *Agent) applyPlacementChanges(f *agentPlacementFeed, resp PlacementChang
 			if ok && cur.Version <= ch.Index {
 				delete(f.rows, ch.SandboxID)
 				gone := cur
-				applied = append(applied, PlacementChange{Index: ch.Index, SandboxID: ch.SandboxID, Deleted: true, Placement: &gone})
+				// A reservation never reached the data plane: its cancel is
+				// no change an auditor checks, so it is not counted.
+				if ch.Proposer == "" && !cur.IsReserved() {
+					placementFeedUnknownDeletes.Add(1)
+				}
+				applied = append(applied, PlacementChange{Index: ch.Index, SandboxID: ch.SandboxID, Deleted: true, Placement: &gone,
+					Proposer: ch.Proposer, CallID: ch.CallID})
 			}
 		case ch.Placement != nil:
 			if !ok || placementAtLeast(*ch.Placement, cur) {

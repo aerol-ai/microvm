@@ -357,9 +357,9 @@ func TestAPITokenRingEviction(t *testing.T) {
 	r := newAPITokenRing()
 	t0 := tokenTestEpoch.UnixNano()
 	for i := uint64(1); i <= 1500; i++ {
-		r.record(i, "tok", false, t0)
+		r.record(i, "tok", false, t0, nil)
 	}
-	r.record(1501, "tok", false, t0+int64(11*time.Minute))
+	r.record(1501, "tok", false, t0+int64(11*time.Minute), nil)
 	if r.len() != apiTokenRingMin || r.floor != 1501-apiTokenRingMin {
 		t.Fatalf("time eviction: len %d floor %d", r.len(), r.floor)
 	}
@@ -369,32 +369,32 @@ func TestAPITokenRingEviction(t *testing.T) {
 	// Inside the window: kept up to the hard cap.
 	capped := &apiTokenRing{window: time.Hour, min: 2, max: 4}
 	for i := uint64(1); i <= 6; i++ {
-		capped.record(i, "tok", true, t0)
+		capped.record(i, "tok", true, t0, nil)
 	}
 	if capped.len() != 4 || capped.floor != 2 {
 		t.Fatalf("cap eviction: len %d floor %d", capped.len(), capped.floor)
 	}
 	// Entries with no stamp are never evicted by time.
 	nostamp := &apiTokenRing{window: time.Minute, min: 1, max: 100}
-	nostamp.record(1, "a", false, 0)
-	nostamp.record(2, "b", false, t0+int64(time.Hour))
+	nostamp.record(1, "a", false, 0, nil)
+	nostamp.record(2, "b", false, t0+int64(time.Hour), nil)
 	if nostamp.len() != 2 {
 		t.Fatalf("unstamped entry evicted: len %d", nostamp.len())
 	}
 	// An index that goes backwards resets the ring below it.
-	nostamp.record(1, "c", false, 0)
+	nostamp.record(1, "c", false, 0, nil)
 	if nostamp.len() != 1 || nostamp.floor != 0 {
 		t.Fatalf("backwards index: len %d floor %d", nostamp.len(), nostamp.floor)
 	}
-	nostamp.record(5, "d", false, 0)
-	nostamp.record(3, "e", false, 0)
+	nostamp.record(5, "d", false, 0, nil)
+	nostamp.record(3, "e", false, 0, nil)
 	if nostamp.floor != 2 || nostamp.len() != 1 {
 		t.Fatalf("backwards index above 1: floor %d len %d", nostamp.floor, nostamp.len())
 	}
 	// The evicted prefix is compacted away.
 	compact := &apiTokenRing{window: time.Hour, min: 2, max: 3}
 	for i := uint64(1); i <= 20; i++ {
-		compact.record(i, "tok", false, t0)
+		compact.record(i, "tok", false, t0, nil)
 	}
 	if compact.len() != 3 || len(compact.entries) > 8 {
 		t.Fatalf("compaction: len %d, backing %d", compact.len(), len(compact.entries))

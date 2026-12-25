@@ -258,6 +258,9 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 	cmd := command{Op: opPutAPIToken, StampUnixNano: now.UnixNano()}
 	if req.Delete {
 		cmd.Op, cmd.APITokenID = opDeleteAPIToken, req.ID
+		// Every token delete is proposed here, on the leader: a server's
+		// (action_log_proposer.go).
+		cmd.Proposer = c.proposerFor(cmd, c.nodeID, true)
 	} else {
 		token := req.Token
 		cmd.APIToken = &token
@@ -507,7 +510,9 @@ func (c *Cluster) SweepExpiredAPITokens(ctx context.Context, cutoff time.Time) (
 	}
 	swept := 0
 	for _, id := range c.fsm.apiTokens().expiredBefore(cutoff) {
-		if _, err := c.WriteAPIToken(ctx, APITokenWriteRequest{Delete: true, ID: id}); err != nil {
+		// No admin call deletes it: the sweep's own call logs the change.
+		sctx := c.systemActionLogCall(ctx, ActionLogTokenExpired, id, "the token expired")
+		if _, err := c.WriteAPIToken(sctx, APITokenWriteRequest{Delete: true, ID: id}); err != nil {
 			return swept, err
 		}
 		swept++

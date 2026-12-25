@@ -250,6 +250,11 @@ func (c *Cluster) stampProposal(payload []byte, cmd command, sender string, serv
 			}
 		}
 	}
+	// Who proposed a delete the feeds serve is the leader's word, from the
+	// sender's certificate, never the sender's (action_log_proposer.go).
+	if p := c.proposerFor(cmd, sender, server); p != cmd.Proposer {
+		cmd.Proposer, changed = p, true
+	}
 	if !changed {
 		return payload, cmd, nil
 	}

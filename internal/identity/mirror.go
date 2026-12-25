@@ -71,6 +71,12 @@ type TokenChange struct {
 	ID      string       `json:"id"`
 	Deleted bool         `json:"deleted,omitempty"`
 	Token   *TokenRecord `json:"token,omitempty"`
+	// Proposer and CallID, on a delete, say who proposed it ("node:<id>"
+	// or "server:<id>") and the call whose action-log event logs it. Empty
+	// is unknown: from before the cluster's gate, or from a server on an
+	// older build.
+	Proposer string `json:"proposer,omitempty"`
+	CallID   string `json:"call_id,omitempty"`
 }
 
 // TokenChanges answers GET /v1/cluster/internal/tokens?since=N.
@@ -783,6 +789,9 @@ func mergeTokenChange(rows map[string]TokenRecord, ch TokenChange) {
 	case ch.Deleted:
 		if ok && cur.Version <= ch.Index {
 			delete(rows, ch.ID)
+			if ch.Proposer == "" {
+				mirrorUnknownDeletes.Add(1)
+			}
 		}
 	case ch.Token != nil:
 		if !ok || ch.Token.Version >= cur.Version {
@@ -841,6 +850,11 @@ var (
 	mirrorResnapshots = expvar.NewInt("aerolvm_identity_mirror_resnapshots_total")
 	// mirrorPagesRefused counts feed responses refused over the size cap.
 	mirrorPagesRefused = expvar.NewInt("aerolvm_identity_mirror_page_refused_total")
+	// mirrorUnknownDeletes counts token deletes this copy applied that name
+	// no proposer (TokenChange.Proposer): from before the cluster's gate,
+	// or from a server on an older build. The action-log check raises no
+	// alert for them; this count keeps them visible (Phase 4g A2c, D2).
+	mirrorUnknownDeletes = expvar.NewInt("aerolvm_identity_mirror_unknown_deletes_total")
 	// catchUpPolls counts catch-up polls by result: ok, error, or skipped
 	// (the copy was waiting for a page walk).
 	catchUpPolls = expvar.NewMap("aerolvm_identity_mirror_catchup_polls_total")
