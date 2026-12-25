@@ -104,6 +104,26 @@ func TestDenyMirrorRepeatedResetsKeepTheWidestCarry(t *testing.T) {
 	if m.carriedRevoked["k"] != now+100 || m.carriedCutoffs["n"].before != 50 {
 		t.Fatalf("carry = %v %v, want the later expiry and cutoff", m.carriedRevoked, m.carriedCutoffs)
 	}
+
+	// The other order: the restored cell holds the later expiry and the
+	// later cutoff, so the second reset widens the carry.
+	var w agentDenyMirror
+	w.mergeAt(DeniedNodesResponse{Version: 9, RevokedKeys: []RevokedKey{
+		{KeyHash: "k", ExpiresUnixNano: now + 50},
+		{KeyHash: nodeCertsTombstoneKey("n"), NodeID: "n", IssuedBeforeUnixNano: 10, ExpiresUnixNano: now + 50},
+	}}, now)
+	w.beginReset(now)
+	_, epoch = w.pollState()
+	w.mergePolled(DeniedNodesResponse{Version: 2, RevokedKeys: []RevokedKey{
+		{KeyHash: "k", ExpiresUnixNano: now + 100},
+		{KeyHash: nodeCertsTombstoneKey("n"), NodeID: "n", IssuedBeforeUnixNano: 50, ExpiresUnixNano: now + 100},
+	}}, now, epoch)
+	w.beginReset(now)
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if w.carriedRevoked["k"] != now+100 || w.carriedCutoffs["n"].before != 50 {
+		t.Fatalf("carry = %v %v, want it widened to the later expiry and cutoff", w.carriedRevoked, w.carriedCutoffs)
+	}
 }
 
 // The poll after a reset sends since=0 at once (no tick wait), and takes
@@ -511,4 +531,24 @@ func TestAgentPlacementFeedLandingClearsAPendingReset(t *testing.T) {
 	if f.resetPending || f.resetting || !f.synced || f.cursor != 30 {
 		t.Fatalf("after the landing: pending %v, resetting %v, synced %v, cursor %d", f.resetPending, f.resetting, f.synced, f.cursor)
 	}
+}
+
+// TestCellGenerationFollowersRunOnAnOverflowEvent: an event marked
+// Overflow (the node dropped events, one may have been a reset) resets
+// the followers through the loop, even when it is not a reset itself.
+func TestCellGenerationFollowersRunOnAnOverflowEvent(t *testing.T) {
+	agent := newAgentControlPlaneHarness(t, http.NotFoundHandler())
+	agent.cellGen, _ = loadNodeCellGeneration(context.Background(), nil)
+	start := int64(0)
+	if v := cellGenerationResets.Get("denied"); v != nil {
+		start = v.(*expvar.Int).Value()
+	}
+	events := make(chan CellGenerationEvent, 1)
+	agent.startCellGenerationFollowers(events, func() {})
+	defer agent.followersStop()
+	events <- CellGenerationEvent{ID: genID('c'), Previous: genID('b'), Overflow: true}
+	waitForFeed(t, "the overflow reset", func() bool {
+		v := cellGenerationResets.Get("denied")
+		return v != nil && v.(*expvar.Int).Value() == start+1
+	})
 }

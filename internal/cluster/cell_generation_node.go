@@ -236,8 +236,9 @@ func (g *nodeCellGeneration) checkAnswer(status int, sent, got string) (stale bo
 			g.arm()
 			return false, &cellGenerationMismatchError{got: got}
 		}
-		if got == "" && sent != "" && status != http.StatusServiceUnavailable {
-			// No header to a node that holds an id: an obsolete or
+		if got == "" && status != http.StatusServiceUnavailable {
+			// No header to a node that holds an id (a node with none sent
+			// "" and returned at got == sent above): an obsolete or
 			// split-off server. A 304 ("unchanged") or a 404 ("gone") from
 			// its frozen copy is no answer about this cell. An unstamped
 			// 503 (rule 0, rule 2) already sends the call on.
