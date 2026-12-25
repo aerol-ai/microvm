@@ -18,6 +18,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/identity"
 	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/models"
+	"github.com/aerol-ai/microvm/pkg/subcawire"
 	"github.com/google/btree"
 	"github.com/hashicorp/raft"
 )
@@ -327,6 +328,8 @@ type command struct {
 	BrakeRelease *BrakeRelease `json:"brake_release,omitempty"`
 	// OperatorVersion carries opSetOperatorVersion (operator_skew.go).
 	OperatorVersion *OperatorVersionRecord `json:"operator_version,omitempty"`
+	// SubCARenewal carries opSubCARenewal (fsm_subca_renewal.go).
+	SubCARenewal *SubCARenewalStep `json:"sub_ca_renewal,omitempty"`
 	// CellGeneration carries opSetCellGeneration (fsm_cell_generation.go).
 	CellGeneration *CellGenerationChange `json:"cell_generation,omitempty"`
 	// TokenUncarry carries opUncarryAPITokens (fsm_token_uncarry.go).
@@ -779,6 +782,9 @@ type placementFSM struct {
 	// operatorVersion is the release the customer's operator last
 	// reported (operator_skew.go, snapshotted); nil when none did.
 	operatorVersion *OperatorVersionRecord
+	// subCARenewal is the orchestrator sub-CA's renewal, the open one or the
+	// last (fsm_subca_renewal.go, snapshotted); nil when there never was one.
+	subCARenewal *subcawire.Renewal
 	// cellGen is the cell generation id and its recent history
 	// (fsm_cell_generation.go, snapshotted).
 	cellGen CellGenerationState
@@ -2244,6 +2250,12 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 		return f.applyReleaseBrakeLocked(cmd, log.Index)
 	case opSetOperatorVersion:
 		result, err := f.applySetOperatorVersionLocked(cmd)
+		if err != nil {
+			return err
+		}
+		return result
+	case opSubCARenewal:
+		result, err := f.applySubCARenewalLocked(cmd)
 		if err != nil {
 			return err
 		}
@@ -4487,6 +4499,11 @@ type fsmSnapshotPayload struct {
 	// as nil, none reported. Nothing writes it until every server applies
 	// opSetOperatorVersion (operatorSkewFSMOpsVersion).
 	OperatorVersion *OperatorVersionRecord
+	// SubCARenewal is the orchestrator sub-CA's renewal
+	// (fsm_subca_renewal.go). Optional: an older snapshot decodes it as nil,
+	// none. Nothing writes it until every server applies opSubCARenewal
+	// (subCARenewalFSMOpsVersion).
+	SubCARenewal *subcawire.Renewal
 	// CellGeneration is the cell generation id and its history
 	// (fsm_cell_generation.go). Optional: an older snapshot decodes it as
 	// nil, a cell with no id yet. Nothing writes it until every server
@@ -4594,6 +4611,7 @@ func (f *placementFSM) Snapshot() (raft.FSMSnapshot, error) {
 		rollout:            rollout,
 		brake:              brake,
 		operatorVersion:    cloneOperatorVersion(f.operatorVersion),
+		subCARenewal:       cloneSubCARenewal(f.subCARenewal),
 		cellGen:            cellGen,
 		recoveryStore:      f.recoveryStore,
 		recoveryRefs:       recoveryRefs,
@@ -4719,6 +4737,7 @@ func (f *placementFSM) restoreSnapshot(raw []byte) error {
 	f.restoreRolloutLocked(payload.ActiveVersion, payload.Rollout)
 	f.restoreBrakeLocked(payload.Brake)
 	f.restoreOperatorVersionLocked(payload.OperatorVersion)
+	f.restoreSubCARenewalLocked(payload.SubCARenewal)
 	f.restoreCellGenerationLocked(payload.CellGeneration)
 	f.auditACLs = make(map[string]AuditACL, len(payload.AuditACLs))
 	f.auditACLLatest = make(map[string]string)
@@ -4898,6 +4917,7 @@ type fsmSnapshot struct {
 	rollout            *RolloutRecord
 	brake              BrakeRecord
 	operatorVersion    *OperatorVersionRecord
+	subCARenewal       *subcawire.Renewal
 	cellGen            *CellGenerationState
 	recoveryStore      placementRecoveryStore
 	recoveryRefs       []string
@@ -4956,6 +4976,7 @@ func (s *fsmSnapshot) Persist(sink raft.SnapshotSink) (err error) {
 		Rollout:            s.rollout,
 		Brake:              s.brakePayload(),
 		OperatorVersion:    s.operatorVersion,
+		SubCARenewal:       s.subCARenewal,
 		CellGeneration:     s.cellGen,
 	}); err != nil {
 		_ = sink.Cancel()

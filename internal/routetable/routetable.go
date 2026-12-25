@@ -410,6 +410,7 @@ var apiRows = map[string]Row{
 	"GET /v1/cluster/storage-retirements":           call,
 	"GET /v1/cluster/ingress-route/{id}":            call,
 	"GET /v1/cluster/upgrade":                       enrolled(call),
+	"GET /v1/cluster/sub-ca-renewal":                enrolled(call),
 	"GET /v1/cluster/upgrade/signing":               call,
 	"HEAD /v1/cluster/upgrade/files/{sha256}":       call,
 	"GET /v1/node/upgrade":                          call,
@@ -485,6 +486,9 @@ var apiRows = map[string]Row{
 	"DELETE /v1/cluster/nodes/{id}/storage-retired":   admin,
 	"POST /v1/cluster/upgrade/signing/start":          admin,
 	"POST /v1/cluster/upgrade/signing/end-old-tokens": admin,
+	"POST /v1/cluster/sub-ca-renewal":                 admin,           // the cell's own operator opens a renewal of its orchestrator sub-CA
+	"POST /v1/cluster/sub-ca-renewal/certificate":     enrolled(admin), // the customer's operator hands in what its root signed (ER20)
+	"POST /v1/cluster/sub-ca-renewal/installed":       admin,
 	"POST /v1/cluster/upgrade/operator":               enrolled(admin), // the customer's operator's own release (operator skew, ER20): no ticket sets it
 	"POST /v1/cluster/wasm-migrate":                   adminData,       // the checkpoint passes through the server
 	"POST /v1/node/upgrade":                           admin,

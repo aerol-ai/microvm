@@ -28,7 +28,7 @@ const (
 	// tokenUncarryFSMOpsVersion is the build that applies
 	// opUncarryAPITokens and snapshots the record. A placeholder like the
 	// opcode: the next free version on this branch, set when this lands.
-	tokenUncarryFSMOpsVersion = 38
+	tokenUncarryFSMOpsVersion = 39
 )
 
 // ErrTokenUncarryGeneration is an uncarry the leader cannot pin to a cell

@@ -81,6 +81,9 @@ type Cluster struct {
 	tls *ClusterTLS
 	// selfCertRole replaces tls.SelfRole in tests; nil in production.
 	selfCertRole func() string
+	// subCATrustHook replaces what a sub-CA renewal is checked against
+	// (subca_renewal.go) in tests; nil in production.
+	subCATrustHook func() subCATrust
 	// peerCertRoleHook replaces the handshake that reads a Raft server's
 	// certificate role in tests; nil in production.
 	peerCertRoleHook func(Member) (string, error)
@@ -1863,6 +1866,12 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 		// after the admin route's checks (brake.go); a raw forward could
 		// free it with no reason, or as a node.
 		return errBrakeOpNotForwardable
+	}
+	if cmd.Op == opSubCARenewal {
+		// Only the leader's renewal code proposes it, after it checks each
+		// certificate against the root and the pins (subca_renewal.go); a
+		// raw forward would skip those checks.
+		return errSubCARenewalNotForwardable
 	}
 	if cmd.Op == opSetCellGeneration {
 		// Only a server's own generation loop proposes a new id, on its own

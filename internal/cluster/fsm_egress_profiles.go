@@ -31,7 +31,7 @@ const (
 // it once per release that adds such a feature, and give the feature its
 // own constant naming the version that introduced it.
 const (
-	fsmOpsVersion              = 38
+	fsmOpsVersion              = 39
 	egressProfileFSMOpsVersion = 1 // opPutEgressProfile, opDeleteEgressProfile
 	// auditCallerFSMOpsVersion: audit records carry a hash-covered caller
 	// field (AuditCallerWritesAllowed).
@@ -110,9 +110,11 @@ const (
 // new op); 36 is opSignInProposal and opApproveSignIn, a split cell's
 // sign-in proposals and approved identity file (signInFSMOpsVersion in
 // fsm_signin.go); 37 is the cell generation id, opSetCellGeneration
-// (cellGenerationFSMOpsVersion in fsm_cell_generation.go); 38 is the token
-// uncarry, opUncarryAPITokens (tokenUncarryFSMOpsVersion in
-// fsm_token_uncarry.go; a placeholder until it lands).
+// (cellGenerationFSMOpsVersion in fsm_cell_generation.go); 38 is the
+// orchestrator sub-CA's renewal, opSubCARenewal (subCARenewalFSMOpsVersion
+// in fsm_subca_renewal.go); 39 is the token uncarry, opUncarryAPITokens
+// (tokenUncarryFSMOpsVersion in fsm_token_uncarry.go; a placeholder until
+// it lands).
 // Versions
 // 6 to 8 are the gates in the block above.
 
