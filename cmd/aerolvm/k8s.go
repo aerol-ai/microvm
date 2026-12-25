@@ -2077,7 +2077,7 @@ Checks, and exits 1 if any fails:
     for 14 days or more (it warns under 30);
   - cluster.externalCA's issuer is Ready;
   - the issuer that signs the orchestrator's sub-CA (subCAIssuerRef) can
-    sign a CA under your root that keeps the request's name limits. It
+    sign a CA under your root that keeps the request's extended key usage. It
     warns when the sub-CA gets no path length 0 (cert-manager's CA issuer
     drops it), unless --root-ca gives the certificate of the CA that signs
     the sub-CA (your root, or the intermediate the issuer signs with), with

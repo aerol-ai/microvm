@@ -76,12 +76,13 @@ const k8sEdgeCertWarnLeft = 30 * 24 * time.Hour
 
 // aws-privateca-issuer signs a CA request with this template when the
 // issuer names none (pkg/aws/pca.go, buildTemplateArn). It takes only the
-// subject and names from the request, so the sub-CA's name limits are
-// lost (AWS's template definitions); the _CSRPassthrough templates keep
-// them.
+// subject and names from the request and sets no extended key usage, so
+// the sub-CA may be used for anything, wider than the one it renews
+// (AWS's template definitions); the _CSRPassthrough templates keep the
+// request's extended key usage.
 const (
 	k8sPCADefaultTemplate = "SubordinateCACertificate_PathLen0/V1"
-	k8sPCAKeepsLimits     = "SubordinateCACertificate_PathLen0_CSRPassthrough/V1"
+	k8sPCAPassthrough     = "SubordinateCACertificate_PathLen0_CSRPassthrough/V1"
 )
 
 var k8sPCAPathLen = regexp.MustCompile(`SubordinateCACertificate_PathLen(\d)`)
@@ -723,7 +724,7 @@ func k8sPreflightDataPlaneCA(ctx context.Context, env k8sEnv, ns string, ref map
 // issuer kind (plan Phase 5 item 3, ER20). It never asks the issuer to
 // sign: a test certificate would be a real CA in your root's audit log,
 // and AWS Private CA charges for each. The operator checks the
-// certificate it gets, and refuses one without the request's name limits.
+// certificate it gets, and refuses one wider than the one it renews.
 func k8sPreflightSubCA(ctx context.Context, env k8sEnv, o k8sPreflightOptions, r *k8sRendered, remote map[string]any) []k8sCheck {
 	ref, _ := remote["subCAIssuerRef"].(map[string]any)
 	kind, iname := cmp.Or(k8sDigStr(ref, "kind"), "ClusterIssuer"), k8sDigStr(ref, "name")
@@ -768,35 +769,35 @@ func k8sSubCAIssuerRule(kind, name string, spec map[string]any, root *x509.Certi
 			return k8sCheck{Name: rule, Result: k8sPass, Detail: who + ": " + why + "; the CA that signs the sub-CA has path length 1 (--root-ca), so no CA can sit below the sub-CA"}
 		}
 		return k8sCheck{Name: rule, Result: k8sWarn, Detail: who + ": " + why +
-			". The name limits and role pins still hold. To close it, sign the sub-CA with a CA of path length 1, or use an issuer that sets path length 0; --root-ca <that CA's certificate> checks it"}
+			". The role pins still hold. To close it, sign the sub-CA with a CA of path length 1, or use an issuer that sets path length 0; --root-ca <that CA's certificate> checks it"}
 	}
 	switch {
 	case strings.HasPrefix(kind, "AWSPCA"):
 		tmpl := cmp.Or(k8sDigStr(spec, "pcaTemplate", "defaultTemplateName"), k8sPCADefaultTemplate)
-		fix := "set spec.pcaTemplate.defaultTemplateName: " + k8sPCAKeepsLimits + " on an issuer that signs only CA certificates (the template applies to every certificate the issuer signs)"
+		fix := "set spec.pcaTemplate.defaultTemplateName: " + k8sPCAPassthrough + " on an issuer that signs only CA certificates (the template applies to every certificate the issuer signs)"
 		m := k8sPCAPathLen.FindStringSubmatch(tmpl)
 		switch {
 		case m == nil:
 			return k8sCheck{Name: rule, Result: k8sFail, Detail: who + " signs with template " + tmpl + ", which does not make a CA certificate: " + fix}
 		case !strings.Contains(tmpl, "CSRPassthrough"):
-			return k8sCheck{Name: rule, Result: k8sFail, Detail: who + " signs a CA with template " + tmpl + ", which takes only the subject and names from the request and drops its name limits, and the operator refuses a sub-CA without them: " + fix}
+			return k8sCheck{Name: rule, Result: k8sFail, Detail: who + " signs a CA with template " + tmpl + ", which takes only the subject and names from the request and sets no extended key usage, so the sub-CA may be used for anything, and the operator refuses it as wider than the one it renews: " + fix}
 		case m[1] != "0":
 			return pathLen(fmt.Sprintf("template %s gives the sub-CA path length %s, so a CA below it could sign servers", tmpl, m[1]))
 		}
-		return k8sCheck{Name: rule, Result: k8sPass, Detail: who + ": template " + tmpl + " gives path length 0 and keeps the request's name limits"}
+		return k8sCheck{Name: rule, Result: k8sPass, Detail: who + ": template " + tmpl + " gives path length 0 and keeps the request's extended key usage"}
 	case kind == "Issuer" || kind == "ClusterIssuer":
 		switch {
 		case spec["ca"] != nil:
-			return pathLen("cert-manager's CA issuer keeps the request's name limits but drops its path length 0, so the sub-CA has no path length")
+			return pathLen("cert-manager's CA issuer drops the request's path length 0, so the sub-CA has no path length")
 		case spec["selfSigned"] != nil:
 			return k8sCheck{Name: rule, Result: k8sFail, Detail: who + " is self-signed: it signs with the request's own key, so the sub-CA would not be under your root"}
 		case spec["acme"] != nil:
 			return k8sCheck{Name: rule, Result: k8sFail, Detail: who + " is an ACME issuer, which cannot sign a CA"}
 		case spec["vault"] != nil:
-			return k8sCheck{Name: rule, Result: k8sWarn, Detail: who + ": Vault decides the sub-CA's path length (max_path_length) and whether the request's name limits stay; the operator refuses a sub-CA without them"}
+			return k8sCheck{Name: rule, Result: k8sWarn, Detail: who + ": Vault decides the sub-CA's path length (max_path_length) and its key usages; the operator refuses a sub-CA wider than the one it renews"}
 		}
 	}
-	return k8sCheck{Name: rule, Result: k8sWarn, Detail: who + ": cannot tell from here what it does with a CA request's path length and name limits; the operator refuses a sub-CA without the name limits"}
+	return k8sCheck{Name: rule, Result: k8sWarn, Detail: who + ": cannot tell from here what it does with a CA request's path length and key usages; the operator refuses a sub-CA wider than the one it renews"}
 }
 
 // k8sPreflightSubCAUse: an issuer that copies a request's extensions signs
