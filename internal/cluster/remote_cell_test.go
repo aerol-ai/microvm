@@ -37,7 +37,25 @@ type remoteCell struct {
 }
 
 // cellCall is one call that reached the orchestrator node.
-type cellCall struct{ peer, path, auth, body string }
+type cellCall struct{ peer, method, path, auth, body string }
+
+// nodeCellPolls are the calls the gateway, and the worker it relays for,
+// send the cell on their own timers, with no user in them: the deny
+// mirror's poll (agent_deny_mirror.go), once at each agent's start and
+// then every denyMirrorInterval. They follow no test's schedule. The
+// start poll lands only if the link is already up when it runs, which a
+// slow runner allows, and the next one 5 s later: either can fall inside
+// a test's window.
+var nodeCellPolls = map[string]bool{
+	PublicInternalDeniedNodesPath: true,
+}
+
+// nodePoll reports whether c is one of nodeCellPolls as a node sends it:
+// a GET with no body and no Authorization header. A user's bearer, a
+// body or another method on the same path is not.
+func (c cellCall) nodePoll() bool {
+	return nodeCellPolls[c.path] && c.method == http.MethodGet && c.auth == "" && c.body == ""
+}
 
 func startRemoteCell(t *testing.T, workerAPI http.Handler) *remoteCell {
 	t.Helper()
@@ -72,8 +90,16 @@ func startRemoteCell(t *testing.T, workerAPI http.Handler) *remoteCell {
 		}
 		peer, _ := InternalPeerFromContext(r.Context())
 		b, _ := io.ReadAll(r.Body)
+		c := cellCall{peer, r.Method, r.URL.Path, r.Header.Get("Authorization"), string(b)}
+		if c.nodePoll() {
+			// Not recorded: the tests read cellSeen for calls that carry
+			// a user's request, and a full buffer would drop those. 404 is
+			// a cell with no deny set (syncDenied).
+			http.NotFound(w, r)
+			return
+		}
 		select {
-		case rc.cellSeen <- cellCall{peer, r.URL.Path, r.Header.Get("Authorization"), string(b)}:
+		case rc.cellSeen <- c:
 		default:
 		}
 		_, _ = io.WriteString(w, `{"stdout":"whatever the cell says"}`)
@@ -233,6 +259,49 @@ func TestRemoteGatewaySendsUserCallsOnlyToItsWorkers(t *testing.T) {
 	}
 	if n := aimedConns.Load(); n != 0 {
 		t.Fatalf("the host the cell picked saw %d connections", n)
+	}
+	// The check above can still see a call: one that reaches the cell at a
+	// user's path (sent here by the gateway's own control-plane client) is
+	// recorded, and it has arrived once the call returns.
+	if err := rc.gw.doControlPlaneBytes(context.Background(), http.MethodPost, exec, exec, []byte(`{"command":"id"}`), nil); err != nil {
+		t.Fatalf("a call to the cell: %v", err)
+	}
+	select {
+	case got := <-rc.cellSeen:
+		if got.peer != "gw-1" || got.method != http.MethodPost || got.path != exec {
+			t.Fatalf("the cell recorded %+v", got)
+		}
+	default:
+		t.Fatal("a call that reached the cell was not recorded")
+	}
+}
+
+// The recorder in startRemoteCell skips only a node's own deny poll, as a
+// node sends it (cellCall.nodePoll). A user's call, or anything else at
+// the same path, is still recorded.
+func TestCellCallNodePoll(t *testing.T) {
+	const (
+		exec   = "/v1/sandboxes/sb-1/toolbox/process/execute"
+		bearer = "Bearer avm_customer_user_token"
+	)
+	for _, tc := range []struct {
+		name string
+		c    cellCall
+		poll bool
+	}{
+		{"the gateway's deny poll", cellCall{"gw-1", http.MethodGet, PublicInternalDeniedNodesPath, "", ""}, true},
+		{"the worker's deny poll, relayed by the gateway", cellCall{"w-1", http.MethodGet, PublicInternalDeniedNodesPath, "", ""}, true},
+		{"a user's exec", cellCall{"gw-1", http.MethodPost, exec, bearer, `{"command":"id"}`}, false},
+		{"a user's path with no bearer", cellCall{"gw-1", http.MethodPost, exec, "", ""}, false},
+		{"a user's GET with no bearer and no body", cellCall{"gw-1", http.MethodGet, "/v1/sandboxes/sb-1", "", ""}, false},
+		{"the deny path with a user's bearer", cellCall{"gw-1", http.MethodGet, PublicInternalDeniedNodesPath, bearer, ""}, false},
+		{"the deny path with a body", cellCall{"gw-1", http.MethodGet, PublicInternalDeniedNodesPath, "", `{"command":"id"}`}, false},
+		{"the deny path, another method", cellCall{"gw-1", http.MethodPost, PublicInternalDeniedNodesPath, "", ""}, false},
+		{"another internal path", cellCall{"gw-1", http.MethodPost, PublicInternalOwnedRecoveryPath, "", ""}, false},
+	} {
+		if got := tc.c.nodePoll(); got != tc.poll {
+			t.Errorf("%s: nodePoll = %v, want %v", tc.name, got, tc.poll)
+		}
 	}
 }
 
