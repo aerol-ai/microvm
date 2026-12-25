@@ -14,6 +14,7 @@ import (
 )
 
 func TestMaybeRecoverRaftClusterSuccessPath(t *testing.T) {
+	skipRealRaftUnderSkew(t)
 	dir := t.TempDir()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	fsm := newPlacementFSM()

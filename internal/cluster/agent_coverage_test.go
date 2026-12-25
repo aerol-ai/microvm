@@ -454,6 +454,7 @@ func TestAgentCloseGossipErrorPath(t *testing.T) {
 }
 
 func TestClusterClientGuardBranches(t *testing.T) {
+	skipRealRaftUnderSkew(t)
 	c := &Cluster{
 		nodeID: "self",
 		fsm:    newPlacementFSM(),

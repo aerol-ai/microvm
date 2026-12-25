@@ -8,6 +8,7 @@ import (
 )
 
 func TestSetupRaftTLSAndBootstrap(t *testing.T) {
+	skipRealRaftUnderSkew(t)
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	fsm := newPlacementFSM()
 	dir := t.TempDir()
@@ -31,6 +32,7 @@ func TestSetupRaftTLSAndBootstrap(t *testing.T) {
 }
 
 func TestSetupRaftTLSBadAddr(t *testing.T) {
+	skipRealRaftUnderSkew(t)
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	fsm := newPlacementFSM()
 	dir := t.TempDir()

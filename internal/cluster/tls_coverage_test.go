@@ -110,6 +110,7 @@ func TestValidateClusterNodeCertificateRemaining(t *testing.T) {
 }
 
 func TestLift3TLSForwardCapacityNew(t *testing.T) {
+	skipRealRaftUnderSkew(t)
 	if _, err := (*ClusterTLS)(nil).certificateForHandshake(); err == nil {
 		t.Fatal("nil tls handshake")
 	}

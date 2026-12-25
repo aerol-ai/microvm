@@ -394,6 +394,22 @@ jobs:
           scripts/go-test-split.sh -count=1 -timeout 20m -- $PACKAGES
           go tool cover -func=coverage.out | tail -n 1
 
+      # The cluster package again, built with -tags fsmskew: each new FSM's
+      # local-clock fallback is a few seconds off the one before
+      # (internal/cluster/fsm_clock_skew.go). A test that applies hand-built
+      # entries twice and compares the runs then fails every time, not only
+      # across a second boundary (#2217). Tests that start real Raft skip
+      # themselves in this build (skipRealRaftUnderSkew). The rest still ran
+      # 4.5 min one after another on a laptop, so it runs in three parts
+      # side by side, like the step above. No -short: some FSM tests skip
+      # under it.
+      - name: Cluster FSM tests under a skewed local clock (fsmskew)
+        if: ${{ !cancelled() && matrix.group == 'cluster-service' }}
+        env:
+          GO_TEST_SPLIT: ./internal/cluster=3
+          GO_TEST_NETNS: ${{ matrix.netns }}
+        run: scripts/go-test-split.sh -count=1 -timeout 10m -tags fsmskew -- ./internal/cluster
+
       # The alert rules and dashboards in setup/ (sandboxd-alerts.yml, the
       # Grafana dashboards). They sit outside the packages above, and the
       # kubernetes job runs only the chart's tests (^TestKubernetesChart),

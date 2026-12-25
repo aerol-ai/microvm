@@ -73,6 +73,7 @@ func TestOpenRaftLogStoreBoltWhenPresent(t *testing.T) {
 }
 
 func TestSetupRaftWALRoundTrip(t *testing.T) {
+	skipRealRaftUnderSkew(t)
 	dir := t.TempDir()
 	logger := slog.Default()
 	fsm := newPlacementFSM()

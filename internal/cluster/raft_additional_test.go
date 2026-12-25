@@ -60,6 +60,7 @@ func TestNewRaftConfigSnapshotCadence(t *testing.T) {
 }
 
 func TestSetupRaftErrors(t *testing.T) {
+	skipRealRaftUnderSkew(t)
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	fsm := newPlacementFSM()
 
@@ -102,6 +103,7 @@ func TestSetupRaftErrors(t *testing.T) {
 }
 
 func TestSetupRaftSuccessAndClose(t *testing.T) {
+	skipRealRaftUnderSkew(t)
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	fsm := newPlacementFSM()
 	dir := t.TempDir()

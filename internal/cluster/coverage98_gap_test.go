@@ -571,6 +571,7 @@ func TestCov98SmallNilGuards(t *testing.T) {
 }
 
 func TestCov98NewFailurePaths(t *testing.T) {
+	skipRealRaftUnderSkew(t)
 	logger := discardLog()
 	cfg := testClusterConfig(t, "cov98-to", true, nil, "http://127.0.0.1:9", t.TempDir())
 	// An unset commit timeout is the production default, which the test
@@ -808,6 +809,7 @@ func TestCov98PureBranches(t *testing.T) {
 }
 
 func TestCov98MoreBranches(t *testing.T) {
+	skipRealRaftUnderSkew(t)
 	ctx := context.Background()
 
 	f := &placementFSM{drainedNodes: map[string]bool{"n": true}}

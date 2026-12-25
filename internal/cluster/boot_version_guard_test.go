@@ -144,6 +144,7 @@ func writeBootDisk(t *testing.T, dir string, d bootDisk) {
 // startServer starts Raft on dir as setupRaft does at a server's start.
 func startServer(t *testing.T, dir string) (*placementFSM, error) {
 	t.Helper()
+	skipRealRaftUnderSkew(t)
 	fsm := newPlacementFSM()
 	rn, err := setupRaft(raftSetupConfig{NodeID: bootTestNode, BindAddr: "127.0.0.1:0", DataDir: dir}, fsm, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err == nil {
@@ -462,6 +463,7 @@ func TestBootGuardLeavesALaterSnapshotAlone(t *testing.T) {
 // server is never read with cluster mode off, or by a worker, which keeps
 // no Raft log; a worker starts on it.
 func TestOnlyAServerChecksTheActiveVersion(t *testing.T) {
+	skipRealRaftUnderSkew(t)
 	if testing.Short() {
 		t.Skip("starts a cluster")
 	}

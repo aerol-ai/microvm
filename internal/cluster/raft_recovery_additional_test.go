@@ -94,6 +94,7 @@ func TestMaybeRecoverRaftClusterFromPeersFile(t *testing.T) {
 }
 
 func TestSetupRaftStoreErrors(t *testing.T) {
+	skipRealRaftUnderSkew(t)
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	fsm := newPlacementFSM()
 

@@ -53,6 +53,7 @@ func s4Placements(f *placementFSM) int {
 }
 
 func TestS4Live(t *testing.T) {
+	skipRealRaftUnderSkew(t)
 	id := s4Env(t, "S4_ID", "")
 	addr := s4Env(t, "S4_ADDR", "")
 	peers := map[string]string{}
