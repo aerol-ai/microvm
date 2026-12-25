@@ -87,7 +87,8 @@ func apiTokenDeletesInLog(t *testing.T, c *Cluster) int {
 // TestSignedOnlyDeleteOnTheLeader: on a real leader, a gateway's revoke of
 // an unsigned record is refused and takes no log entry, one of a signed
 // record removes it, the same revoke again takes no entry, and a server's
-// own revoke of an unsigned record works as before.
+// own revoke of an unsigned record works as before. An absent id is read
+// again after a barrier.
 func TestSignedOnlyDeleteOnTheLeader(t *testing.T) {
 	if testing.Short() {
 		t.Skip("starts a raft node")
@@ -128,6 +129,35 @@ func TestSignedOnlyDeleteOnTheLeader(t *testing.T) {
 	}
 	if _, found, _ := c.LookupToken(unsigned.ID); found {
 		t.Fatal("a server's own revoke left the record")
+	}
+	// A record committed but not yet applied on the leader reads as
+	// absent. The leader reads it again after a barrier, so the revoke
+	// removes a record the barrier brought in. Absent after the barrier
+	// takes no entry, and a barrier that fails proposes nothing.
+	late := signedRecord(t, "late", "sig")
+	barriers := 0
+	c.barrierHook = func(timeout time.Duration) error {
+		barriers++
+		if barriers == 1 {
+			if _, err := c.WriteAPIToken(ctx, APITokenWriteRequest{Token: late}); err != nil {
+				return err
+			}
+		}
+		return c.verifyLeaderAndBarrier(timeout)
+	}
+	deletes := apiTokenDeletesInLog(t, c)
+	if err := gatewayRevoke(late.ID); err != nil || barriers != 1 {
+		t.Fatalf("a record the barrier brought in: %v, %d barriers", err, barriers)
+	}
+	if _, found, _ := c.LookupToken(late.ID); found || apiTokenDeletesInLog(t, c) != deletes+1 {
+		t.Fatalf("after the barrier: found %v, %d new deletes in the log", found, apiTokenDeletesInLog(t, c)-deletes)
+	}
+	if err := gatewayRevoke(late.ID); err != nil || barriers != 2 || apiTokenDeletesInLog(t, c) != deletes+1 {
+		t.Fatalf("absent after the barrier: %v, %d barriers, %d new deletes", err, barriers, apiTokenDeletesInLog(t, c)-deletes)
+	}
+	c.barrierHook = func(time.Duration) error { return errors.New("barrier down") }
+	if err := gatewayRevoke("tok_0123456789ab"); err == nil || apiTokenDeletesInLog(t, c) != deletes+1 {
+		t.Fatalf("a failed barrier: %v, %d new deletes", err, apiTokenDeletesInLog(t, c)-deletes)
 	}
 }
 

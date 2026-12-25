@@ -163,7 +163,16 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 		return APITokenWriteResponse{}, err
 	}
 	if absent {
-		return APITokenWriteResponse{}, nil
+		// Absent counts only on an FSM that applied every committed entry:
+		// a record committed but not yet applied here would stay on the
+		// cell. Only a retry or an id never made comes here, and callers
+		// share barriers, so a revoke of a live token pays nothing.
+		if err := c.awaitAuthoritativeFSM(ctx); err != nil {
+			return APITokenWriteResponse{}, err
+		}
+		if absent, err = c.signedOnlyDelete(req); err != nil || absent {
+			return APITokenWriteResponse{}, err
+		}
 	}
 	now := time.Now()
 	if !req.Delete {
@@ -225,9 +234,10 @@ func (c *Cluster) signedTokenWriteAllowed(req APITokenWriteRequest) error {
 // proposes an ordinary opDeleteAPIToken, and only for a record it holds
 // signed. Ids are never reused (a put of a taken id is refused, and a new
 // one is random), so the record the leader checked is the one the apply
-// removes. A record the leader's FSM does not hold yet is left alone: the
-// gateway listed the token as revoked first, so every data node already
-// refuses it, and the sweep removes it after it expires.
+// removes. An absent id is read again after a barrier on the leader
+// (WriteAPIToken): raft applies on its own, so a leader just elected, or
+// one a put reached a moment ago, may not hold a record the log already
+// commits, and the revoke must not leave it on the cell.
 func (c *Cluster) signedOnlyDelete(req APITokenWriteRequest) (absent bool, err error) {
 	if !req.Delete || !req.SignedOnly {
 		return false, nil
