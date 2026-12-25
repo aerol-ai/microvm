@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -43,7 +44,14 @@ type RestoreOptions struct {
 	euid func() int
 	// chown, when set, stands in for every owner change, with the path it
 	// would change: an unprivileged test cannot give a file root's owner.
-	chown      func(path string, uid, gid int) error
+	chown func(path string, uid, gid int) error
+	// chmod sets the config folder's mode (os.Chmod); tests make it fail
+	// as a folder this user does not own would.
+	chmod func(path string, mode fs.FileMode) error
+	// getenv reads this process's environment (os.Getenv): on a restore
+	// into the live root it is the environment sandboxd starts with
+	// (runningPlaces).
+	getenv     func(string) string
 	healthPoll time.Duration
 	// liveRoot is the root that is this node itself: "/". Tests point it
 	// at a temporary directory.
@@ -106,21 +114,31 @@ func Restore(ctx context.Context, o RestoreOptions) (RestoreResult, error) {
 		// restore replaces it.
 		return res, err
 	}
-	backedUp, err := idx.node()
+	env, err := idx.envValues()
 	if err != nil {
 		return res, fmt.Errorf("%s: %w", o.Input, err)
+	}
+	backedUp := nodeFromEnv(DefaultConfigDir, env)
+	db, raft, err := places(idx, backedUp)
+	if err != nil {
+		return res, fmt.Errorf("%s: %w", o.Input, err)
+	}
+	if live {
+		if err := idx.runningPlaces(env, o.getenv, db, raft); err != nil {
+			return res, fmt.Errorf("%s: %w", o.Input, err)
+		}
 	}
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return res, err
 	}
 
 	r := &restorer{o: &o, root: root, stamp: o.now().UTC().Format(restoreStamp),
-		split: here.Split || backedUp.Split, agent: agentTrees(here, backedUp)}
+		split: here.Split || backedUp.Split, agent: agentTrees(here, backedUp), db: db, raft: raft}
 	if idx.has(archiveDB) {
-		r.setAside(archiveDB, archiveDB+"-wal", archiveDB+"-shm")
+		r.setAside(r.db, r.db+"-wal", r.db+"-shm")
 	}
 	if idx.hasTree(archiveRaft) {
-		r.setAside(archiveRaft)
+		r.setAside(r.raft)
 	}
 	key := func(name string) string { return archiveLib + "/" + name }
 	for _, k := range []string{keyName, ringName, wrappedName} {
@@ -172,7 +190,7 @@ func Restore(ctx context.Context, o RestoreOptions) (RestoreResult, error) {
 		// The Raft files came back from the backup: the next start decides
 		// whether the cell's history went back (restore_generation.go). A
 		// worker's backup holds no Raft files and asks nothing.
-		raftDir := r.path(archiveRaft)
+		raftDir := r.path(r.raft)
 		if err := writeRestoreRequest(raftDir, r.stamp); err != nil {
 			return res, fmt.Errorf("the restore is in place, but %s could not be written (%w): create that file before starting sandboxd, or the cell keeps its generation id",
 				filepath.Join(raftDir, raftlogdir.RestoreRequestName), err)
@@ -195,7 +213,7 @@ func Restore(ctx context.Context, o RestoreOptions) (RestoreResult, error) {
 		// An archive holds the log at raft/raft-wal (Backup), and sandboxd
 		// will not leave a log there behind for SB_RAFT_WAL_DIR.
 		fmt.Fprintf(o.Err, "WARNING: the restored Raft log is in %s; sandboxd refuses to start while SB_RAFT_WAL_DIR=%s is set in %s: remove that line\n",
-			r.path(archiveRaft+"/"+raftlogdir.DefaultName), node.RaftWALDir, r.path(archiveConfig))
+			r.path(r.raft+"/"+raftlogdir.DefaultName), node.RaftWALDir, r.path(archiveConfig))
 	}
 	if !(o.Start && live) {
 		fmt.Fprintln(o.Out, "verify ownership/modes, then start sandboxd")
@@ -227,6 +245,12 @@ func (o *RestoreOptions) defaults() {
 	}
 	if o.euid == nil {
 		o.euid = os.Geteuid
+	}
+	if o.chmod == nil {
+		o.chmod = os.Chmod
+	}
+	if o.getenv == nil {
+		o.getenv = os.Getenv
 	}
 	if o.HealthTimeout <= 0 {
 		o.HealthTimeout = 2 * time.Minute
@@ -284,9 +308,10 @@ type archiveIndex struct {
 // few KiB.
 const maxEnvBytes = 1 << 20
 
-// node is the backed-up node's settings, read from the env files the
-// archive carries as ReadNode reads them on a node.
-func (x *archiveIndex) node() (Node, error) {
+// envValues is the backed-up node's settings: the env files the archive
+// carries, merged as ReadNode merges them on a node (cluster.env over
+// sandboxd.env). nodeFromEnv makes them a Node.
+func (x *archiveIndex) envValues() (map[string]string, error) {
 	merged := map[string]string{}
 	for _, name := range []string{"sandboxd.env", "cluster.env"} {
 		raw, ok := x.env[name]
@@ -295,13 +320,50 @@ func (x *archiveIndex) node() (Node, error) {
 		}
 		vals, err := nodeupgrade.ParseEnv(raw)
 		if err != nil {
-			return Node{}, fmt.Errorf("%s/%s: %w", archiveConfig, name, err)
+			return nil, fmt.Errorf("%s/%s: %w", archiveConfig, name, err)
 		}
 		for k, v := range vals {
 			merged[k] = v
 		}
 	}
-	return nodeFromEnv(DefaultConfigDir, merged), nil
+	return merged, nil
+}
+
+// runningPlaces refuses a restore into this node when the sandboxd that
+// starts on it reads its database or Raft log from other places than the
+// backup's (places). sandboxd's own environment wins over the env files:
+// a Kubernetes pod sets SB_DB_PATH, and its start script applies the pod's
+// environment after it reads sandboxd.env
+// (charts/aerolvm/templates/_controlpod.tpl). A backup of another layout,
+// a machine's /var/lib/sandboxd/state.db restored into a server pod that
+// opens /var/lib/sandboxd/db/state.db, would land where this sandboxd never
+// looks, and it would start on its old files with the restore reported
+// done. The restore runs in that environment (kubectl exec into the pod),
+// so its own is the one compared: the archive's env files (env, from
+// envValues) with this process's SB_DB_PATH and SB_RAFT_DATA_DIR over them.
+func (x *archiveIndex) runningPlaces(archived map[string]string, getenv func(string) string, db, raft string) error {
+	env := maps.Clone(archived)
+	set := false
+	for _, k := range []string{"SB_DB_PATH", "SB_RAFT_DATA_DIR"} {
+		if v := strings.TrimSpace(getenv(k)); v != "" {
+			env[k], set = v, true
+		}
+	}
+	if !set {
+		return nil
+	}
+	n := nodeFromEnv(DefaultConfigDir, env)
+	other := func(what, opens, place string) error {
+		return fmt.Errorf("this node's sandboxd opens its %s at %s (from SB_DB_PATH or SB_RAFT_DATA_DIR in this environment, which win over the env files), but the backup's %s goes to /%s: restored there, sandboxd would start on its old %s; restore a backup of a node with the same layout, or restore this one by hand",
+			what, opens, what, place, what)
+	}
+	if x.has(archiveDB) && filepath.Clean(n.StateDB) != "/"+db {
+		return other("database", n.StateDB, db)
+	}
+	if x.hasTree(archiveRaft) && filepath.Clean(n.RaftDir) != "/"+raft {
+		return other("Raft log", n.RaftDir, raft)
+	}
+	return nil
 }
 
 func (x *archiveIndex) has(name string) bool { return x.names[name] }
@@ -448,52 +510,197 @@ type restorer struct {
 	root  string
 	stamp string
 	moved []string
-	// undo is the moves to reverse, oldest first.
+	// undo is the moves to reverse, oldest first: a name and the name in
+	// the same folder it was moved aside to.
 	undo [][2]string
 	err  error
 	// split is set when this node or the backed-up one runs in privilege
 	// mode split; agent is agentTrees.
 	split bool
 	agent []string
+	// db and raft are where the archive's database and Raft tree land, as
+	// names under root (places).
+	db, raft string
+}
+
+// places is where the restore writes the archive's database and Raft log,
+// as names under the target root: the backed-up node's SB_DB_PATH and Raft
+// folder (SB_RAFT_DATA_DIR, else SB_DB_PATH's folder + /raft, as sandboxd
+// resolves it), which the restored env files tell sandboxd to open. The
+// archive keeps both under fixed names. A node whose files live elsewhere
+// (a Kubernetes server pod opens /var/lib/sandboxd/db/state.db and
+// /var/lib/sandboxd/db/raft) got them at the fixed names, and sandboxd
+// opened another database or Raft log than the ones restored. Each place
+// must be a clean absolute path in the data folder, not a server key
+// file's, and the two apart: the archive must not choose where root
+// writes. Anything else refuses the restore before anything changes,
+// rather than writing the fixed name and leaving sandboxd mixed state
+// again. What the archive does not hold keeps its fixed name, unused.
+func places(idx *archiveIndex, n Node) (db, raft string, err error) {
+	db, raft = archiveDB, archiveRaft
+	hasDB, hasRaft := idx.has(archiveDB), idx.hasTree(archiveRaft)
+	if hasDB {
+		if db, err = libPlace("SB_DB_PATH", n.StateDB, "database"); err != nil {
+			return "", "", err
+		}
+	}
+	if hasRaft {
+		if raft, err = libPlace("Raft folder", n.RaftDir, "Raft log"); err != nil {
+			return "", "", err
+		}
+	}
+	if hasDB && hasRaft && (under(db, raft) || under(raft, db)) {
+		return "", "", fmt.Errorf("the backup's SB_DB_PATH %q and its Raft folder %q overlap: the database and the Raft log are restored to separate places; restore this backup by hand", n.StateDB, n.RaftDir)
+	}
+	return db, raft, nil
+}
+
+// libPlace is p as a name under the target root, if a restore may write
+// there (places).
+func libPlace(label, p, what string) (string, error) {
+	lib := "/" + archiveLib
+	bad := func(rule string, a ...any) (string, error) {
+		return "", fmt.Errorf("the backup's %s %q %s: a restore writes the %s only to a clean absolute path in %s, and anywhere else sandboxd would open another %s than the one restored; restore this backup by hand",
+			label, p, fmt.Sprintf(rule, a...), what, lib, what)
+	}
+	if !filepath.IsAbs(p) {
+		return bad("is not an absolute path")
+	}
+	if c := filepath.Clean(p); c != p {
+		return bad("is not a clean path (clean, it is %q)", c)
+	}
+	name := strings.TrimPrefix(filepath.ToSlash(p), "/")
+	switch {
+	case !under(name, archiveLib):
+		return bad("is not in %s", lib)
+	case name == archiveLib:
+		return bad("is the data folder itself")
+	}
+	switch path.Base(name) {
+	case keyName, ringName, wrappedName:
+		if path.Dir(name) == archiveLib {
+			return bad("is a server key file's name")
+		}
+	}
+	return name, nil
+}
+
+// placed is the name an archive entry is written at: the database and the
+// Raft tree go to the backed-up node's places (places).
+func (r *restorer) placed(name string) string {
+	switch {
+	case name == archiveDB:
+		return r.db
+	case under(name, archiveRaft):
+		return r.raft + strings.TrimPrefix(name, archiveRaft)
+	}
+	return name
 }
 
 func (r *restorer) path(name string) string { return filepath.Join(r.root, filepath.FromSlash(name)) }
 
-// setAside moves each existing name to <name>.pre-restore-<stamp>.
+// setAside moves each existing name to <name>.pre-restore-<stamp> in the
+// folder that holds it, reached as every write is (walk): a link on the
+// way stops the restore, and nothing is moved through it. The database and
+// the Raft log may sit below the data folder's top (places), in folders
+// sandboxd's user owns in privilege mode split.
 func (r *restorer) setAside(names ...string) {
 	for _, name := range names {
 		if r.err != nil {
 			return
 		}
-		p := r.path(name)
-		if _, err := os.Lstat(p); err != nil {
+		dir, base, err := r.walk(name, false)
+		if errors.Is(err, fs.ErrNotExist) {
+			// A folder on the way is missing: nothing to move.
 			continue
 		}
-		aside := p + ".pre-restore-" + r.stamp
-		for i := 1; exists(aside); i++ {
-			aside = fmt.Sprintf("%s.pre-restore-%s.%d", p, r.stamp, i)
-		}
-		if err := os.Rename(p, aside); err != nil {
-			r.err = err
+		if err != nil {
+			r.err = fmt.Errorf("move %s aside: %w", r.path(name), err)
 			return
 		}
-		r.undo = append(r.undo, [2]string{p, aside})
-		r.moved = append(r.moved, aside)
-		fmt.Fprintf(r.o.Out, "moved aside: %s -> %s\n", p, aside)
+		r.err = r.moveAside(dir, name, base)
+		_ = unix.Close(dir)
 	}
 }
 
-// putBack reverses the moves after a failed write.
+func (r *restorer) moveAside(dir int, name, base string) error {
+	var st unix.Stat_t
+	if err := unix.Fstatat(dir, base, &st, unix.AT_SYMLINK_NOFOLLOW); errors.Is(err, unix.ENOENT) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	aside := base + ".pre-restore-" + r.stamp
+	for i := 1; unix.Fstatat(dir, aside, &st, unix.AT_SYMLINK_NOFOLLOW) == nil; i++ {
+		aside = fmt.Sprintf("%s.pre-restore-%s.%d", base, r.stamp, i)
+	}
+	if err := unix.Renameat(dir, base, dir, aside); err != nil {
+		return err
+	}
+	p := r.path(name)
+	moved := filepath.Join(filepath.Dir(p), aside)
+	r.undo = append(r.undo, [2]string{name, aside})
+	r.moved = append(r.moved, moved)
+	fmt.Fprintf(r.o.Out, "moved aside: %s -> %s\n", p, moved)
+	return nil
+}
+
+// putBack reverses the moves after a failed write, in the folder that
+// holds each name, reached again with no link followed: what the restore
+// wrote there goes, and what was moved aside comes back. A link put on the
+// way since is not followed; that move is left to the operator, as the
+// message says.
 func (r *restorer) putBack() {
 	for i := len(r.undo) - 1; i >= 0; i-- {
-		orig, aside := r.undo[i][0], r.undo[i][1]
-		_ = os.RemoveAll(orig)
-		if err := os.Rename(aside, orig); err != nil {
-			fmt.Fprintf(r.o.Err, "could not put %s back as %s: %v\n", aside, orig, err)
+		name, aside := r.undo[i][0], r.undo[i][1]
+		orig := r.path(name)
+		dir, base, err := r.walk(name, false)
+		if err == nil {
+			if err = removeAt(dir, base); err == nil {
+				err = unix.Renameat(dir, aside, dir, base)
+			}
+			_ = unix.Close(dir)
+		}
+		if err != nil {
+			fmt.Fprintf(r.o.Err, "could not put %s back as %s: %v\n", filepath.Join(filepath.Dir(orig), aside), orig, err)
 			continue
 		}
 		fmt.Fprintf(r.o.Out, "put back: %s\n", orig)
 	}
+}
+
+// removeAt removes base from dir and, for a folder, all it holds, each
+// through the folder above it with no link followed: os.RemoveAll by path
+// would follow a link put in a folder on the way.
+func removeAt(dir int, base string) error {
+	var st unix.Stat_t
+	err := unix.Fstatat(dir, base, &st, unix.AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return unix.Unlinkat(dir, base, 0)
+	}
+	fd, err := unix.Openat(dir, base, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), base)
+	names, err := f.Readdirnames(-1)
+	for _, n := range names {
+		if err != nil {
+			break
+		}
+		err = removeAt(fd, n)
+	}
+	_ = f.Close()
+	if err != nil {
+		return err
+	}
+	return unix.Unlinkat(dir, base, unix.AT_REMOVEDIR)
 }
 
 func (r *restorer) extract(file string) error {
@@ -545,6 +752,7 @@ var testHookRestore func(stage, path string)
 // data folder and the certificate folders and can put a link anywhere in
 // them; root's restore must not follow one.
 func (r *restorer) entry(name string, h *tar.Header, body io.Reader) error {
+	name = r.placed(name)
 	dst := r.path(name)
 	switch name {
 	case manifestName:
@@ -607,8 +815,15 @@ func (r *restorer) configFolder(dst string, h *tar.Header) error {
 	if err := os.MkdirAll(dst, mode); err != nil {
 		return err
 	}
-	if err := os.Chmod(dst, mode); err != nil {
-		return err
+	if err := r.o.chmod(dst, mode); err != nil {
+		if r.o.euid() == 0 || !errors.Is(err, fs.ErrPermission) {
+			return err
+		}
+		// Not root, and the folder is not ours: on Kubernetes it is the
+		// mount point of the pod's volume (a subPath), which the restore
+		// pod's user may write in but not chmod. Its mode is the pod's
+		// business; the files in it still get the archive's modes.
+		fmt.Fprintf(r.o.Out, "%s keeps its mode: %v (not root, and not this user's folder)\n", dst, err)
 	}
 	if r.o.euid() != 0 {
 		return nil
@@ -629,7 +844,11 @@ const walkFlags = rootfolder.FolderFlags
 // is opened through the one above, with no link followed, and made there
 // if missing (0755, as mkdir -p made them; 0700 in sandboxd's user's
 // folders, see mode).
-func (r *restorer) openParent(name string) (int, string, error) {
+func (r *restorer) openParent(name string) (int, string, error) { return r.walk(name, true) }
+
+// walk is openParent; with mk false it makes nothing, and a missing folder
+// on the way is an error that is fs.ErrNotExist.
+func (r *restorer) walk(name string, mk bool) (int, string, error) {
 	top := archiveLib
 	if under(name, archiveConfig) {
 		top = archiveConfig
@@ -637,8 +856,10 @@ func (r *restorer) openParent(name string) (int, string, error) {
 	if name == top {
 		top = path.Dir(name)
 	}
-	if err := os.MkdirAll(r.path(top), 0o755); err != nil {
-		return -1, "", err
+	if mk {
+		if err := os.MkdirAll(r.path(top), 0o755); err != nil {
+			return -1, "", err
+		}
 	}
 	fd, err := unix.Open(r.path(top), walkFlags&^unix.O_NOFOLLOW, 0)
 	if err != nil {
@@ -651,7 +872,7 @@ func (r *restorer) openParent(name string) (int, string, error) {
 		}
 		at += "/" + part
 		next, err := unix.Openat(fd, part, walkFlags, 0)
-		if errors.Is(err, unix.ENOENT) {
+		if mk && errors.Is(err, unix.ENOENT) {
 			// EEXIST is fine: the open below judges what is there.
 			if merr := unix.Mkdirat(fd, part, uint32(r.mode(at, &tar.Header{Typeflag: tar.TypeDir, Mode: 0o755}))); merr != nil && !errors.Is(merr, unix.EEXIST) {
 				_ = unix.Close(fd)
@@ -662,7 +883,7 @@ func (r *restorer) openParent(name string) (int, string, error) {
 		if err != nil {
 			var st unix.Stat_t
 			if unix.Fstatat(fd, part, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && st.Mode&unix.S_IFMT == unix.S_IFLNK {
-				err = fmt.Errorf("%s is a link; refusing to write %s through it", r.path(at), name)
+				err = fmt.Errorf("%s is a link; refusing to reach %s through it", r.path(at), name)
 			} else {
 				err = fmt.Errorf("open %s: %w", r.path(at), err)
 			}
@@ -780,6 +1001,7 @@ func (r *restorer) file(dir int, base, name string, h *tar.Header, body io.Reade
 // reaches by another name), and sandboxd could not open it.
 func (r *restorer) hardLink(dir int, base, name string, h *tar.Header) error {
 	target, _ := entryName(h.Linkname)
+	target = r.placed(target)
 	tdir, tbase, err := r.openParent(target)
 	if err != nil {
 		return err

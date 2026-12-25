@@ -97,7 +97,7 @@ func TestReportRestoredGeneration(t *testing.T) {
 // files back leaves the request for sandboxd's next start and says which
 // case the backup points to.
 func TestRestoreAsksTheNextBootAboutTheGeneration(t *testing.T) {
-	src := newNode(t, "SB_NODE_ID=node-a\nSB_BOOTSTRAP_PEERS=10.0.0.2:7946\n")
+	src := newDefaultNode(t, "SB_NODE_ID=node-a\nSB_BOOTSTRAP_PEERS=10.0.0.2:7946\n")
 	makeDB(t, filepath.Join(src.lib, "state.db"), "restored")
 	writeSnapshotMeta(t, filepath.Join(src.lib, "raft"), 12, "node-a")
 	archive := src.backup(t, BackupOptions{}).Output

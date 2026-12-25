@@ -75,8 +75,16 @@ func opsNode(t *testing.T) (etc, lib string, h *opsHost) {
 func TestOpsCommands(t *testing.T) {
 	etc, lib, h := opsNode(t)
 	archive := filepath.Join(t.TempDir(), "b.tgz")
+	// The backup's env file names the default paths, as an installed
+	// node's does: a restore writes the database and the Raft log only
+	// under /var/lib/sandboxd. The flags point at this node's files.
+	defaults := t.TempDir()
+	if err := os.WriteFile(filepath.Join(defaults, "sandboxd.env"), []byte("SB_NODE_ID=server-1\nSB_RAFT_ADVERTISE_ADDR=10.0.0.5:7000\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	var stdout, stderr bytes.Buffer
-	if code := runBackupCLI([]string{"--config-dir", etc, "--output", archive}, &stdout, &stderr); code != 0 {
+	if code := runBackupCLI([]string{"--config-dir", defaults, "--state-db", filepath.Join(lib, "state.db"), "--raft-dir", filepath.Join(lib, "raft"),
+		"--key-file", filepath.Join(lib, "key"), "--output", archive}, &stdout, &stderr); code != 0 {
 		t.Fatalf("backup exit %d: %s", code, stderr.String())
 	}
 	if !strings.Contains(stdout.String(), "with VACUUM INTO in") || !strings.Contains(stdout.String(), "wrote "+archive) {

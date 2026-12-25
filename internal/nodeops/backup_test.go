@@ -19,6 +19,8 @@ import (
 // state directory.
 type node struct {
 	dir, etc, lib string
+	// defaultPaths is set by newDefaultNode.
+	defaultPaths bool
 }
 
 func newNode(t *testing.T, env string) node {
@@ -30,8 +32,27 @@ func newNode(t *testing.T, env string) node {
 	return n
 }
 
+// newDefaultNode is a node whose env files keep sandboxd's default paths,
+// as an installed node's do: its backup restores, where a backup naming a
+// temporary folder as SB_DB_PATH is refused (dbPlace). backup reads its
+// files from lib through BackupOptions instead.
+func newDefaultNode(t *testing.T, env string) node {
+	t.Helper()
+	dir := t.TempDir()
+	n := node{dir: dir, etc: filepath.Join(dir, "etc"), lib: filepath.Join(dir, "lib"), defaultPaths: true}
+	write(t, filepath.Join(n.etc, "sandboxd.env"), env)
+	return n
+}
+
 func (n node) backup(t *testing.T, o BackupOptions) BackupResult {
 	t.Helper()
+	if n.defaultPaths {
+		fill(&o.StateDB, filepath.Join(n.lib, "state.db"))
+		fill(&o.RaftDir, filepath.Join(n.lib, "raft"))
+		fill(&o.KeyFile, filepath.Join(n.lib, keyName))
+		fill(&o.KeyRing, filepath.Join(n.lib, ringName))
+		fill(&o.WrappedKey, filepath.Join(n.lib, wrappedName))
+	}
 	o.ConfigDir = n.etc
 	if o.Output == "" {
 		o.Output = filepath.Join(n.dir, "out", "backup.tgz")
@@ -367,7 +388,7 @@ func TestHumanBytes(t *testing.T) {
 // own log disk says sandboxd will refuse to start until that is removed.
 func TestBackupTakesALogOnItsOwnDisk(t *testing.T) {
 	own := filepath.Join(t.TempDir(), "disk", "raft-wal")
-	n := newNode(t, "SB_RAFT_WAL_DIR="+own+"\n")
+	n := newDefaultNode(t, "SB_RAFT_WAL_DIR="+own+"\n")
 	write(t, filepath.Join(n.lib, "raft", "raft-stable.bolt"), "stable")
 	write(t, filepath.Join(n.lib, "raft", raftlogdir.LocationFile), own+"\n")
 	write(t, filepath.Join(own, "wal-meta.db"), "meta")
@@ -392,7 +413,7 @@ func TestBackupTakesALogOnItsOwnDisk(t *testing.T) {
 	}
 
 	// An archive inside the log directory would copy itself.
-	o := BackupOptions{ConfigDir: n.etc, Output: filepath.Join(own, "b.tgz"), Host: &fakeHost{}}
+	o := BackupOptions{ConfigDir: n.etc, RaftDir: filepath.Join(n.lib, "raft"), Output: filepath.Join(own, "b.tgz"), Host: &fakeHost{}}
 	if _, err := Backup(context.Background(), o); !errors.Is(err, ErrUsage) {
 		t.Fatalf("backup into the log directory: %v", err)
 	}
