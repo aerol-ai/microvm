@@ -86,9 +86,11 @@ func TwoServersOfARemoteCellForTest(t *testing.T) (leader, follower *Cluster, le
 // RemoteCellServerForTest starts the BYOC lab (startRemoteCell) and
 // returns its orchestrator node, a real remote cell's leader, with the
 // config it runs, for action_log_e2e_test.go (pkg/api imports this
-// package).
+// package). Its active version is written, so it writes action-log
+// events at once.
 func RemoteCellServerForTest(t *testing.T) (*Cluster, config.Config) {
 	rc := startRemoteCell(t, http.NotFoundHandler())
+	writeActiveVersionForTest(t, rc.orch)
 	return rc.orch, rc.orch.cfg
 }
 
@@ -216,4 +218,25 @@ func JoinAdmitForTest(t *testing.T, c *Cluster, nodeID string) string {
 		t.Fatalf("admit %s: %v", nodeID, err)
 	}
 	return tok.ID
+}
+
+// writeActiveVersionForTest writes the cell's first active version
+// (fsmOpsVersion) through the leader's Raft, as the leader's reconcile loop
+// does within activeVersionReconcileEvery of a new cell, so a test need not
+// wait for it. A test that wants action-log events needs it: below the
+// gate the leader writes none and the FSM drops every stamp (#2182).
+func writeActiveVersionForTest(t *testing.T, leader *Cluster) {
+	t.Helper()
+	if leader.fsm.activeFVValue() >= fsmOpsVersion {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	res, err := leader.applyEncodedLocalResult(ctx, mustEncode(t, activeCmd(fsmOpsVersion, 0, "test", time.Now().UnixNano())))
+	if err != nil {
+		t.Fatalf("write the active version: %v", err)
+	}
+	if got := leader.fsm.activeFVValue(); got != fsmOpsVersion {
+		t.Fatalf("active version %d after the write (%v), want %d", got, res, fsmOpsVersion)
+	}
 }

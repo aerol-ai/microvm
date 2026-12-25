@@ -124,6 +124,7 @@ func TestRolloutNodeEventsOnALeader(t *testing.T) {
 	if leader.deadOwnerLoopStop != nil {
 		leader.deadOwnerLoopStop()
 	}
+	writeActiveVersionForTest(t, leader) // no event below the gate (#2182)
 	if err := leader.actionLogOn(); err != nil {
 		t.Fatalf("a remote cell's leader writes no action log: %v", err)
 	}

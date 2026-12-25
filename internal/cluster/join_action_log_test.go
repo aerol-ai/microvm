@@ -90,6 +90,7 @@ func TestJoinWritesItsActionLogEvent(t *testing.T) {
 			defer cleanup()
 			waitForLeader(t, leader, 10*time.Second)
 			writeTestKeyRing(t, leader)
+			writeActiveVersionForTest(t, leader) // no event below the gate (#2182)
 			if err := leader.actionLogOn(); err != nil {
 				t.Fatalf("a remote cell's leader writes no action log: %v", err)
 			}

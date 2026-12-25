@@ -43,7 +43,23 @@ type alApplier struct {
 	index uint64
 }
 
-func newALApplier(t *testing.T) *alApplier { return &alApplier{t: t, f: newPlacementFSM()} }
+// newALApplier starts at the action-log gate: below it no stamp writes an
+// event (#2182).
+func newALApplier(t *testing.T) *alApplier {
+	return &alApplier{t: t, f: atActionLogGate(newPlacementFSM())}
+}
+
+// atActionLogGate sets f's active version to actionLogFSMOpsVersion, as a
+// cell's first opSetActiveVersion would, but with no log entry, so a
+// test's Raft indexes stay as they were. Every FSM a stamp's event is
+// wanted from needs it (recordStampedActionLocked).
+func atActionLogGate(f *placementFSM) *placementFSM {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.activeVersion = &ActiveVersion{FV: actionLogFSMOpsVersion, SetUnixNano: 1}
+	f.publishActiveLocked()
+	return f
+}
 
 func (a *alApplier) apply(cmd command) any {
 	a.t.Helper()
@@ -513,7 +529,7 @@ func alHistory(t *testing.T) []*raft.Log {
 		alConfirm(2, "not the hash"),
 	)
 	// A gateway confirms with the hash it read from the outbox.
-	read := newPlacementFSM()
+	read := atActionLogGate(newPlacementFSM())
 	for _, l := range logs {
 		read.Apply(l)
 	}
@@ -532,7 +548,7 @@ func alHistory(t *testing.T) []*raft.Log {
 // snapshot, and a restore of one clears the outbox a server held.
 func TestActionLogReplayAndSnapshot(t *testing.T) {
 	logs := alHistory(t)
-	a := newPlacementFSM()
+	a := atActionLogGate(newPlacementFSM())
 	for _, l := range logs {
 		a.Apply(l)
 	}
@@ -541,11 +557,11 @@ func TestActionLogReplayAndSnapshot(t *testing.T) {
 		t.Fatalf("history: %+v", want)
 	}
 
-	replayed := newPlacementFSM()
+	replayed := atActionLogGate(newPlacementFSM())
 	for _, l := range logs {
 		replayed.Apply(l)
 	}
-	mid := newPlacementFSM()
+	mid := atActionLogGate(newPlacementFSM())
 	for _, l := range logs[:len(logs)/2] {
 		mid.Apply(l)
 	}
@@ -569,7 +585,7 @@ func TestActionLogReplayAndSnapshot(t *testing.T) {
 		}
 	}
 
-	fresh := newPlacementFSM()
+	fresh := atActionLogGate(newPlacementFSM())
 	snap, err := fresh.Snapshot()
 	if err != nil {
 		t.Fatal(err)
@@ -712,6 +728,7 @@ func TestActionLogOffOnAFlatCluster(t *testing.T) {
 // comes back replays them to the same outbox.
 func TestActionLogSurvivesLeaderChanges(t *testing.T) {
 	fc := newFaultCluster(t, "al", 3)
+	writeActiveVersionForTest(t, fc.leader().cluster()) // no event below the gate (#2182)
 	var want []string
 	write := func(phase string) {
 		t.Helper()
@@ -918,4 +935,150 @@ func TestActionLogLeaderBoundsTheEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	bounded("the brake's release", entry(opReleaseBrake).ActionLogStamp)
+}
+
+// TestActionLogStampNeedsTheGate (#2182): a leader on a build from before
+// the stamp (v0.7.14 and older, version 29) has no admitActionLog, so it commits a
+// worker's forward as it came, stamp included. Below the gate the FSM
+// applies the op and writes no event, as a server on that build does; at
+// the gate it writes the stamp's event. A server that restored an old
+// server's snapshot and replays the rest of the log holds the same outbox,
+// Seq for Seq and hash for hash, as one that applied every entry.
+func TestActionLogStampNeedsTheGate(t *testing.T) {
+	gate := actionLogFSMOpsVersion
+	stamped := func(id string) command {
+		return command{Op: opPlace, SandboxID: id, OwnerNodeID: "w-1", IncarnationID: "inc-" + id,
+			ActionLogStamp: &ActionLogEvent{Action: "sandbox.delete", Actor: "aerol", ActorKind: "token", At: alT0}}
+	}
+	for _, tc := range []struct {
+		name   string
+		active int // 0: never written
+		events uint64
+	}{
+		{"a v0.7.14 leader (version 29)", 29, 0},
+		{"no active version", 0, 0},
+		{"one below the gate", gate - 1, 0},
+		{"at the gate", gate, 2}, // the started event, then the stamp's
+		{"past the gate", fsmOpsVersion, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPlacementFSM()
+			if tc.active > 0 {
+				if res := applyDenyLogAt(t, f, 1, activeCmd(tc.active, 0, "v", 1)); asApplyErr(res) != nil {
+					t.Fatalf("active version: %v", res)
+				}
+			}
+			if res := applyDenyLogAt(t, f, 2, stamped("sb-a")); asApplyErr(res) != nil {
+				t.Fatalf("place: %v", res)
+			}
+			if _, ok := f.get("sb-a"); !ok {
+				t.Fatal("the op did not apply")
+			}
+			p := f.actionLogSince(0, 0)
+			if p.Last != tc.events {
+				t.Fatalf("outbox last %d, want %d: %+v", p.Last, tc.events, p.Events)
+			}
+			if tc.events > 0 && (p.Events[0].Action != ActionLogStarted || p.Events[1].Action != "sandbox.delete" ||
+				p.Events[1].Phase != ActionLogPhaseInApply || p.Events[1].RaftIndex != 2) {
+				t.Fatalf("events %+v", p.Events)
+			}
+		})
+	}
+
+	// One cell's log across its upgrade: a worker's stamped forward under
+	// the v0.7.14 leader, then the first write of the active version past
+	// the gate, then a stamped write the new leader admitted.
+	logs := alLogs(t, 1, activeCmd(29, 0, "v0.7.14", 1), stamped("sb-old"), activeCmd(fsmOpsVersion, 29, "v0.8.0", 2), stamped("sb-new"))
+	full := newPlacementFSM()
+	for _, l := range logs {
+		full.Apply(l)
+	}
+	// An old server applied the first two entries and knew no stamp: the
+	// same entries with the field gone. A new server restores its
+	// snapshot and replays the rest.
+	old := newPlacementFSM()
+	for _, l := range logs[:2] {
+		var cmd command
+		if err := json.Unmarshal(l.Data, &cmd); err != nil {
+			t.Fatal(err)
+		}
+		cmd.ActionLogStamp = nil
+		old.Apply(&raft.Log{Index: l.Index, Data: mustEncode(t, cmd)})
+	}
+	resumed := newPlacementFSM()
+	if err := resumed.Restore(io.NopCloser(persistFSM(t, old))); err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range logs[2:] {
+		resumed.Apply(l)
+	}
+	want, got := full.actionLogSince(0, 0), resumed.actionLogSince(0, 0)
+	if want.Last != 2 || want.Events[1].RaftIndex != 4 {
+		t.Fatalf("full replay: %+v, want the started event and sb-new\x27s", want)
+	}
+	if got.Last != want.Last || got.Head != want.Head || !reflect.DeepEqual(got.Events, want.Events) {
+		t.Fatalf("an old server\x27s snapshot then the rest:\n%+v\nwant\n%+v", got, want)
+	}
+}
+
+// TestActionLogOnReadsTheActiveVersion (#2182): the leader writes events
+// from the same active version the FSM's gate reads, and from nothing
+// else. Before a new cell's first active version every server already
+// runs this build, so raftServersSupport would pass; actionLogOn must still
+// refuse, or the leader would admit stamps the FSM then drops.
+func TestActionLogOnReadsTheActiveVersion(t *testing.T) {
+	b := newBrakeCell(t, 0, true, nil)
+	c := b.c
+	setActive := func(fv int) {
+		c.fsm.mu.Lock()
+		defer c.fsm.mu.Unlock()
+		c.fsm.activeVersion = nil
+		if fv > 0 {
+			c.fsm.activeVersion = &ActiveVersion{FV: fv, SetUnixNano: 1}
+		}
+		c.fsm.publishActiveLocked()
+	}
+	t.Cleanup(func() { setActive(fsmOpsVersion) })
+	for _, tc := range []struct {
+		name   string
+		active int // 0: never written
+		on     bool
+	}{
+		{"no active version, every server on this build", 0, false},
+		{"one below the gate", actionLogFSMOpsVersion - 1, false},
+		{"at the gate", actionLogFSMOpsVersion, true},
+		{"past the gate", fsmOpsVersion, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setActive(tc.active)
+			if tc.active == 0 {
+				// The per-server check this replaced would let it through.
+				if err := c.raftServersSupport(actionLogFSMOpsVersion, "action-log events"); err != nil {
+					t.Fatalf("every server runs this build, yet: %v", err)
+				}
+			}
+			err := c.actionLogOn()
+			if tc.on {
+				if err != nil {
+					t.Fatalf("actionLogOn = %v, want on", err)
+				}
+			} else if !errors.Is(err, ErrClusterVersion) {
+				t.Fatalf("actionLogOn = %v, want ErrClusterVersion", err)
+			}
+			// The leader's own stamp and a server's outgoing one follow it.
+			if got := c.actionLogStamp(ActionLogEvent{Action: "cluster.brake.release", Actor: "ravi"}, time.Now()); (got != nil) != tc.on {
+				t.Fatalf("leader stamp %+v, want one: %v", got, tc.on)
+			}
+			out := c.outgoingActionLogStamp(ContextWithActionLogCall(context.Background(), alCall(true)), command{Op: opPlace})
+			if (out.ActionLogStamp != nil) != tc.on {
+				t.Fatalf("outgoing stamp %+v, want one: %v", out.ActionLogStamp, tc.on)
+			}
+		})
+	}
+	link := c.link
+	c.link = nil
+	defer func() { c.link = link }()
+	if err := c.actionLogOn(); !errors.Is(err, ErrActionLogOff) {
+		t.Fatalf("a flat cluster: actionLogOn = %v, want ErrActionLogOff", err)
+	}
 }
