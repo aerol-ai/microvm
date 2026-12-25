@@ -10,7 +10,7 @@ import "sync/atomic"
 // only when the runs fall on either side of a second boundary (#2217).
 // Real Raft entries always carry AppendedAt, so real-cluster tests cannot
 // see the skew; they skip in this build (skipRealRaftUnderSkew).
-const fsmClockSkewBuild = true
+func fsmClockSkewBuild() bool { return true }
 
 var fsmClockSkewSeq atomic.Int64
 

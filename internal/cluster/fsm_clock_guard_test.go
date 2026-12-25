@@ -20,7 +20,7 @@ import (
 // first (TestRealRaftTestsSkipUnderSkew).
 func skipRealRaftUnderSkew(t testing.TB) {
 	t.Helper()
-	if fsmClockSkewBuild {
+	if fsmClockSkewBuild() {
 		t.Skip("fsmskew: real Raft entries carry AppendedAt, so the skew cannot change this test")
 	}
 }
@@ -30,7 +30,7 @@ func skipRealRaftUnderSkew(t testing.TB) {
 // different skews, each from 0 to 4 s.
 func TestFSMClockSkewOnlyInTheTaggedBuild(t *testing.T) {
 	a, b := newPlacementFSM(), newPlacementFSM()
-	if !fsmClockSkewBuild {
+	if !fsmClockSkewBuild() {
 		if a.localClockSkew != 0 || b.localClockSkew != 0 {
 			t.Fatalf("a normal build moved an FSM's clock: %d, %d", a.localClockSkew, b.localClockSkew)
 		}
