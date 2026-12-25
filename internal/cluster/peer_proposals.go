@@ -132,6 +132,8 @@ var agentProposableOps = map[opCode]bool{
 	opMoveHandoff:              true,
 	// The owner's confirm of its restored rows (restore_holds.go).
 	opConfirmRestoredPlacements: true,
+	// A node's held list after a restore (restore_hold_reports.go).
+	opReportRestoreHolds: true,
 }
 
 type applyPeerCtxKey struct{}
@@ -547,6 +549,10 @@ func peerMayPropose(role, sender string, cmd command, st proposalState) bool {
 		// A node confirms only its own rows: the apply also checks each
 		// row's owner, but a confirm in another node's name is refused here.
 		return cmd.RestoredConfirm != nil && is(cmd.RestoredConfirm.NodeID)
+	case opReportRestoreHolds:
+		// A node sends only its own list (11.4): a list in another node's
+		// name would hide or invent that node's holds in the admin's list.
+		return cmd.RestoreHoldReport != nil && is(cmd.RestoreHoldReport.NodeID)
 	case opClaimVolumeReclaim:
 		if !is(cmd.NodeID) || cmd.VolumeReclaim == nil {
 			return false

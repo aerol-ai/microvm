@@ -251,6 +251,8 @@ var actionLogOpAnswers = map[string][]any{
 	"opUncarryAPITokens": nil,
 	// The owner's confirm of its restored rows (restore_holds.go).
 	"opConfirmRestoredPlacements": {RestoredConfirmResult{}},
+	// A node's held list after a restore (restore_hold_reports.go).
+	"opReportRestoreHolds": {RestoreHoldReportResult{}},
 
 	// A stamp on opActionLog is never read (recordStampedActionLocked):
 	// the entry is the event.

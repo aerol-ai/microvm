@@ -76,8 +76,8 @@ const (
 	// (fsm_cutoff_shares.go) and 69 opCutoffWindow (fsm_cutoff_window.go);
 	// 70 is opActionLog (fsm_action_log.go); 71 is opUncarryAPITokens
 	// (fsm_token_uncarry.go); 72 is opConfirmRestoredPlacements
-	// (restore_holds.go); 73 is opRegisterCutoff (fsm_cutoff_register.go;
-	// a placeholder).
+	// (restore_holds.go); 73 is opRegisterCutoff (fsm_cutoff_register.go);
+	// 74 is opReportRestoreHolds (restore_hold_reports.go; a placeholder).
 	opRegisterSnapshotNode opCode = 29 // record which node holds a snapshot's image (name → node, cluster-wide)
 	opForgetSnapshotNode   opCode = 30 // drop a snapshot's name → node entry (on delete / node death)
 )
@@ -372,6 +372,9 @@ type command struct {
 	RestoredConfirm *RestoredPlacementsConfirm `json:"restored_confirm,omitempty"`
 	// CutoffRegister carries opRegisterCutoff (fsm_cutoff_register.go).
 	CutoffRegister *CutoffRegisterCommand `json:"cutoff_register,omitempty"`
+	// RestoreHoldReport carries opReportRestoreHolds
+	// (restore_hold_reports.go).
+	RestoreHoldReport *RestoreHoldReport `json:"restore_hold_report,omitempty"`
 }
 
 type reservationCommand struct {
@@ -536,6 +539,8 @@ func validateCommandLifecycle(c command) error {
 		return requireIncarnation(c.SandboxID, c.ExpectedIncarnationID, "placement mutation")
 	case opConfirmRestoredPlacements:
 		return c.RestoredConfirm.validate()
+	case opReportRestoreHolds:
+		return c.RestoreHoldReport.validate()
 	case opPutVolumeAttach:
 		for _, attachment := range c.VolumeAttachments {
 			if err := requireIncarnation(attachment.SandboxID, attachment.IncarnationID, "volume attachment write"); err != nil {
@@ -684,6 +689,11 @@ type placementFSM struct {
 	// owes, REPLACED (never summed) on every newer report. Bounded by the
 	// number of sandbox-owning nodes; idle entries age out by log time.
 	obligationReports map[string]StorageObligationReport
+	// restoreHoldReports is each node's latest held list after a restore
+	// (restore_hold_reports.go), REPLACED on every report. Bounded by the
+	// nodes times MaxRestoreHoldReportRows; a list under an older id or of
+	// a denied node is dropped with the next report.
+	restoreHoldReports map[string]RestoreHoldReport
 
 	// artifactCatalog is the replicated template / JS-bundle metadata, keyed
 	// by KIND. Tenancy lives on the row so a publisher's coverage can answer
@@ -2378,6 +2388,8 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		return f.applyUncarryAPITokensLocked(cmd, log.Index)
 	case opConfirmRestoredPlacements:
 		return f.applyConfirmRestoredPlacementsLocked(cmd, now)
+	case opReportRestoreHolds:
+		return f.applyReportRestoreHoldsLocked(cmd)
 	case opPutServerSigning:
 		result, err := f.applyPutServerSigningLocked(cmd)
 		if err != nil {
@@ -4645,6 +4657,10 @@ type fsmSnapshotPayload struct {
 	// Optional: nil is one never used, and nothing writes it before
 	// cutoffSharesFSMOpsVersion.
 	Cutoff *cutoffLedgerSnapshot
+	// RestoreHoldReports is each node's held list
+	// (restore_hold_reports.go). Optional: nil is none, and nothing writes
+	// it before restoreHoldReportFSMOpsVersion.
+	RestoreHoldReports map[string]RestoreHoldReport `json:",omitempty"`
 }
 
 type placementSnapshotRow struct {
@@ -4752,6 +4768,7 @@ func (f *placementFSM) Snapshot() (raft.FSMSnapshot, error) {
 		cellGen:            cellGen,
 		actionLog:          f.actionLogSnapshotLocked(),
 		cutoff:             f.cutoffSnapshotLocked(),
+		restoreHoldReports: f.restoreHoldReportsSnapshotLocked(),
 		recoveryStore:      f.recoveryStore,
 		recoveryRefs:       recoveryRefs,
 		guard:              beginRecoverySnapshot(f.recoveryStore),
@@ -4881,6 +4898,7 @@ func (f *placementFSM) restoreSnapshot(raw []byte) error {
 	f.restoreCellGenerationLocked(payload.CellGeneration)
 	f.restoreActionLogLocked(payload.ActionLog)
 	f.restoreCutoffLocked(payload.Cutoff)
+	f.restoreRestoreHoldReportsLocked(payload.RestoreHoldReports)
 	f.auditACLs = make(map[string]AuditACL, len(payload.AuditACLs))
 	f.auditACLLatest = make(map[string]string)
 	f.auditACLBySandbox = make(map[string]map[string]struct{})
@@ -5064,6 +5082,7 @@ type fsmSnapshot struct {
 	cellGen            *CellGenerationState
 	actionLog          *ActionLogOutbox
 	cutoff             *cutoffLedgerSnapshot
+	restoreHoldReports map[string]RestoreHoldReport
 	recoveryStore      placementRecoveryStore
 	recoveryRefs       []string
 	// guard is the store's Put tracking this snapshot began; Release ends
@@ -5126,6 +5145,7 @@ func (s *fsmSnapshot) Persist(sink raft.SnapshotSink) (err error) {
 		CellGeneration:     s.cellGen,
 		ActionLog:          s.actionLog,
 		Cutoff:             s.cutoff,
+		RestoreHoldReports: s.restoreHoldReports,
 	}); err != nil {
 		_ = sink.Cancel()
 		return fmt.Errorf("fsmSnapshot: encode: %w", err)

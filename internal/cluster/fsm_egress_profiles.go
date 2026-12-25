@@ -131,7 +131,10 @@ const (
 // rollout_action_log.go); 47 is the restored-row freeze, the
 // CheckRestoredFrozen check on opReassign and opOrphanOwner, no new op
 // (restoredFrozenFSMOpsVersion in restored_frozen.go; a placeholder that
-// moves to the next free version when it merges).
+// moves to the next free version when it merges); 47 is a node's held
+// list after a restore, opReportRestoreHolds
+// (restoreHoldReportFSMOpsVersion in restore_hold_reports.go; a
+// placeholder too).
 // Versions
 // 6 to 8 are the gates in the block above.
 
