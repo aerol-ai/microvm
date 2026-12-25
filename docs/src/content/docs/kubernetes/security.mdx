@@ -234,6 +234,12 @@ cluster:
 - `enrollURL` is where the operator trades the token. The operator trusts it by the system roots.
 - `dataPlaneCASecret` is a Secret whose key `ca.crt` holds your data-plane CA first, then any CA above it, and your root last. The first one must be on `rolePins.dataPlane`. The operator sends them to the cell, so the cell trusts your gateways and workers.
 - `rolePins.orchestrator` may be empty. The operator adds the sub-CA your root signed. `rolePins.dataPlane` is still required.
+- `subCAIssuerRef` must be an issuer of its own for your root, beside your data-plane CA. Never use `externalCA.issuerRef` for it. If your data-plane CA signed the sub-CA, every node certificate the orchestrator signs would pass as a gateway's or a worker's.
+
+Check these before you install, and again once the cell runs:
+
+- `aerolvm k8s preflight` reads the token's Secret and the chain in `dataPlaneCASecret` as the operator will. It fails when the first CA is not on `rolePins.dataPlane`, when the last one is not a root, or when a CA in the chain has name limits. It fails when `subCAIssuerRef` is `externalCA.issuerRef`, or when a CA behind either issuer has name limits. Its probe dials the enrollment URL from the operator's nodes, checked against the system roots, as the trade is. Before the trade, nothing on your side holds the API URL's CA. So when the API URL's certificate does not check against the system roots and you set no `caBundleSecret`, that row only warns.
+- `aerolvm k8s verify` checks that each gateway holds its link, from the gateway's `/health`, and that `Enrolled` is `True` with reason `Linked`. For a gateway whose link is down, it shows the last failed dial from that gateway's log.
 
 The `Enrolled` condition on the `AerolCluster` shows how far the trade got:
 
@@ -410,6 +416,7 @@ It exits 1 if any rule fails:
 - every image is signed by the AerolVM release workflow (needs `cosign` v3+);
 - no pod mounts a folder from the node (except a split `agent`'s read-only `/sys/fs/cgroup`), or holds a DNS provider token;
 - only the operator holds a Kubernetes API credential, with two checked cases: in pod mode, a worker's rights stop at pods in the sandbox namespace, and a remote cell's gateways hold one in `agent` only, which may only read and update their signing Secret;
+- on a remote cell, each gateway holds its link to the control cell, and a cell made from Aerol's console is `Enrolled` with reason `Linked`. Verify reads each gateway's `/health` through the API server's pod proxy, and for a gateway whose link is down, its log. So it needs `get` on `pods/proxy` and `pods/log` in the release namespace. A `/health` it cannot read is a `SKIP`;
 - only the worker pods' `runtime` and `agent` containers are privileged;
 - the worker namespace is labelled `privileged`, and the release namespace enforces `restricted` (cluster mode);
 - NetworkPolicies limit the workers' egress, and who reaches the workers and servers;

@@ -5,6 +5,9 @@ import (
 	"cmp"
 	"context"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -23,6 +26,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/aerol-ai/microvm/pkg/edgedns"
+	"github.com/aerol-ai/microvm/pkg/subcawire"
 )
 
 // `aerolvm k8s preflight` checks a cluster before AerolVM is installed in
@@ -308,13 +312,13 @@ func k8sPreflight(ctx context.Context, env k8sEnv, o k8sPreflightOptions) []k8sC
 		checks = append(checks, k8sPreflightKeyStore(ctx, env, o.namespace, ring))
 	}
 	if remote != nil {
-		checks = append(checks, k8sPreflightRemoteSecrets(ctx, env, o.namespace, remote))
+		checks = append(checks, k8sPreflightRemoteSecrets(ctx, env, o.namespace, remote, k8sDataPlanePins(r)))
 	}
 	if c, ok := k8sPreflightEdge(ctx, env, o, r); ok {
 		checks = append(checks, c)
 	}
 	if ref, _ := k8sDig(r.cluster, "security", "externalCA", "issuerRef").(map[string]any); ref != nil {
-		checks = append(checks, k8sPreflightDataPlaneCA(ctx, env, o.namespace, ref))
+		checks = append(checks, k8sPreflightDataPlaneCA(ctx, env, o.namespace, ref, k8sCACertsReader(ctx, env, o.namespace)))
 	}
 	if remote != nil {
 		checks = append(checks, k8sPreflightSubCA(ctx, env, o, r, remote)...)
@@ -627,14 +631,31 @@ func k8sRefusedSetting(k string, vaultTokenSecret bool) string {
 	return "only SB_SECRET_* and AWS_* settings go here, never a credential (a Vault token goes in dataRing.vaultTokenSecret)"
 }
 
-func k8sPreflightRemoteSecrets(ctx context.Context, env k8sEnv, ns string, remote map[string]any) k8sCheck {
+func k8sPreflightRemoteSecrets(ctx context.Context, env k8sEnv, ns string, remote map[string]any, pins []string) k8sCheck {
 	const name = k8sPreSecrets
 	var bad, ok []string
-	enrollment := k8sDigStr(remote, "enrollmentSecret", "name")
-	if why := k8sSecretNeeds(ctx, env, ns, enrollment, "token"); why != "" {
-		bad = append(bad, why+" (an API token made on the orchestrator: aerolvm token create --role enrollment)")
+	if token := k8sDigStr(remote, "enrollmentTokenSecret", "name"); token != "" {
+		// A cell installed from Aerol's console trades a one-time token
+		// for its credential (operator enroll.go), and gets the root of
+		// its sign-back from dataPlaneCASecret.
+		if why := k8sSecretNeeds(ctx, env, ns, token, "token"); why != "" {
+			bad = append(bad, why+" (the one-time enrollment token from Aerol's console)")
+		} else {
+			ok = append(ok, token)
+		}
+		dp := k8sDigStr(remote, "dataPlaneCASecret", "name")
+		if why := k8sDataPlaneCASecret(ctx, env, ns, dp, pins); why != "" {
+			bad = append(bad, why)
+		} else {
+			ok = append(ok, dp)
+		}
 	} else {
-		ok = append(ok, enrollment)
+		enrollment := k8sDigStr(remote, "enrollmentSecret", "name")
+		if why := k8sSecretNeeds(ctx, env, ns, enrollment, "token"); why != "" {
+			bad = append(bad, why+" (an API token made on the orchestrator: aerolvm token create --role enrollment)")
+		} else {
+			ok = append(ok, enrollment)
+		}
 	}
 	if bundle := k8sDigStr(remote, "caBundleSecret", "name"); bundle != "" {
 		if why := k8sSecretNeeds(ctx, env, ns, bundle, "ca.crt"); why != "" {
@@ -647,6 +668,162 @@ func k8sPreflightRemoteSecrets(ctx context.Context, env k8sEnv, ns string, remot
 		return k8sCheck{Name: name, Result: k8sFail, Detail: strings.Join(bad, "; ")}
 	}
 	return k8sCheck{Name: name, Result: k8sPass, Detail: strings.Join(ok, ", ")}
+}
+
+// k8sDataPlanePins is the render's security.externalCA.rolePins.dataPlane.
+func k8sDataPlanePins(r *k8sRendered) []string {
+	var out []string
+	list, _ := k8sDig(r.cluster, "security", "externalCA", "rolePins", "dataPlane").([]any)
+	for _, v := range list {
+		if s, _ := v.(string); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// k8sDataPlaneCASecret checks orchestrator.remote.dataPlaneCASecret as the
+// operator reads it before the sign-back (enroll.go dataPlaneCAs): key
+// ca.crt holds the data-plane CA first, on rolePins.dataPlane, and the
+// root last. ca.crt holds only certificates, which are public. "" is
+// fine.
+func k8sDataPlaneCASecret(ctx context.Context, env k8sEnv, ns, name string, pins []string) string {
+	where := "Secret " + name + " (orchestrator.remote.dataPlaneCASecret)"
+	raw, err := env.kubectl(ctx, "get", "secret", name, "-n", ns, "-o", `jsonpath={.data.ca\.crt}`)
+	switch {
+	case err != nil && k8sNotFound(err):
+		return where + " is missing"
+	case err != nil:
+		return "cannot read " + where + ": " + err.Error()
+	}
+	pemData, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+	if err != nil {
+		return where + ", key ca.crt: " + err.Error()
+	}
+	if len(pemData) == 0 {
+		return where + " has no key ca.crt"
+	}
+	certs, err := subcawire.ParseChain(string(pemData))
+	if err != nil {
+		return where + ", key ca.crt: " + err.Error()
+	}
+	if len(certs) < 2 {
+		return fmt.Sprintf("%s, key ca.crt, holds %d certificate; it needs your data-plane CA first and your root last", where, len(certs))
+	}
+	if pin := subcawire.KeyHash(certs[0].RawSubjectPublicKeyInfo); !slices.Contains(pins, pin) {
+		return fmt.Sprintf("the first certificate in %s (%q, %s) is not on security.externalCA.rolePins.dataPlane: put your data-plane CA first, and its pin on that list", where, certs[0].Subject.String(), pin)
+	}
+	root := certs[len(certs)-1]
+	if !bytes.Equal(root.RawIssuer, root.RawSubject) || root.CheckSignatureFrom(root) != nil {
+		return fmt.Sprintf("the last certificate in %s (%q) is not a root (it is not self-signed): put your root last", where, root.Subject.String())
+	}
+	for _, c := range certs {
+		if k8sHasNameLimits(c) {
+			return fmt.Sprintf("%q in %s carries name limits: %s", c.Subject.String(), where, k8sNameLimitsWhy)
+		}
+	}
+	return ""
+}
+
+// oidNameConstraints is the name constraints extension (RFC 5280 4.2.1.10).
+var oidNameConstraints = asn1.ObjectIdentifier{2, 5, 29, 30}
+
+// k8sHasNameLimits reports a certificate with a name constraints
+// extension, read by its OID so one Go could not parse still counts.
+func k8sHasNameLimits(c *x509.Certificate) bool {
+	return slices.ContainsFunc(c.Extensions, func(e pkix.Extension) bool { return e.Id.Equal(oidNameConstraints) })
+}
+
+// k8sNameLimitsWhy is why a CA in a node's chain must carry no name
+// limits: Go checks a certificate's URI names against every limit above
+// it, and refuses a URI with no host part, which a node's node:<id> name
+// is. Every node would refuse every other. The role pins do the work
+// name limits would.
+const k8sNameLimitsWhy = "Go refuses every certificate under a CA with name limits whose names include a node:<id> URI, so every node would refuse every other. Use a CA without name limits: the role pins (security.externalCA.rolePins) say which CA may sign which role"
+
+// k8sCAChain is what a CA issuer's Secret holds: its certificates, the
+// Secret as "Secret ns/name", and err when they could not be read. ok is
+// false for an issuer that is not a cert-manager CA issuer.
+type k8sCAChain struct {
+	certs []*x509.Certificate
+	where string
+	ok    bool
+	err   error
+}
+
+// k8sCACerts reads the certificates of a cert-manager CA issuer (spec.ca):
+// tls.crt and ca.crt of its Secret, never its key.
+type k8sCACerts func(kind, name string, spec map[string]any) k8sCAChain
+
+// k8sCACertsReader reads CA issuers' certificates. A ClusterIssuer's
+// Secret is in cert-manager's cluster resource namespace
+// (--cluster-resource-namespace on its controller, cert-manager when
+// unset), an Issuer's in its own.
+func k8sCACertsReader(ctx context.Context, env k8sEnv, releaseNS string) k8sCACerts {
+	clusterNS := ""
+	return func(kind, name string, spec map[string]any) k8sCAChain {
+		secret := k8sDigStr(spec, "ca", "secretName")
+		if (kind != "Issuer" && kind != "ClusterIssuer") || secret == "" {
+			return k8sCAChain{}
+		}
+		ns := releaseNS
+		if kind == "ClusterIssuer" {
+			if clusterNS == "" {
+				args, err := k8sCertManagerArgs(ctx, env)
+				if err != nil {
+					return k8sCAChain{where: "Secret " + secret + " in cert-manager's cluster resource namespace", ok: true, err: err}
+				}
+				clusterNS = "cert-manager"
+				for _, a := range args {
+					if v, ok := strings.CutPrefix(a, "--cluster-resource-namespace="); ok && v != "" {
+						clusterNS = v
+					}
+				}
+			}
+			ns = clusterNS
+		}
+		ch := k8sCAChain{where: "Secret " + ns + "/" + secret, ok: true}
+		for _, key := range []string{`tls\.crt`, `ca\.crt`} {
+			raw, err := env.kubectl(ctx, "get", "secret", secret, "-n", ns, "-o", "jsonpath={.data."+key+"}")
+			if err != nil {
+				ch.err = err
+				return ch
+			}
+			pemData, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+			if err != nil {
+				ch.err = err
+				return ch
+			}
+			if len(pemData) == 0 {
+				continue
+			}
+			got, err := subcawire.ParseChain(string(pemData))
+			if err != nil {
+				ch.err = err
+				return ch
+			}
+			ch.certs = append(ch.certs, got...)
+		}
+		return ch
+	}
+}
+
+// k8sCANameLimits checks a CA issuer's chain for name limits: a fail row
+// for one that has them, a warn row when its certificates cannot be
+// read, and nil when they have none or the issuer is not a CA issuer.
+func k8sCANameLimits(row, who string, ch k8sCAChain) *k8sCheck {
+	switch {
+	case !ch.ok:
+		return nil
+	case ch.err != nil:
+		return &k8sCheck{Name: row, Result: k8sWarn, Detail: fmt.Sprintf("%s: cannot read its CA's certificates (%s): %v. Check that no CA in its chain carries name limits: %s", who, ch.where, ch.err, k8sNameLimitsWhy)}
+	}
+	for _, c := range ch.certs {
+		if k8sHasNameLimits(c) {
+			return &k8sCheck{Name: row, Result: k8sFail, Detail: fmt.Sprintf("%s: %q in its chain (%s) carries name limits. %s", who, c.Subject.String(), ch.where, k8sNameLimitsWhy)}
+		}
+	}
+	return nil
 }
 
 // k8sIssuerResource is the resource kubectl reads an issuer kind as,
@@ -757,11 +934,15 @@ func k8sBroughtCert(ctx context.Context, env k8sEnv, ns, secret, domain string) 
 	return k8sCheck{Name: name, Result: k8sPass, Detail: fmt.Sprintf("%s covers %s and *.%s, ends on %s (%d days)", where, domain, domain, ends, days)}
 }
 
-func k8sPreflightDataPlaneCA(ctx context.Context, env k8sEnv, ns string, ref map[string]any) k8sCheck {
+func k8sPreflightDataPlaneCA(ctx context.Context, env k8sEnv, ns string, ref map[string]any, caCerts k8sCACerts) k8sCheck {
 	const name = k8sPreDataPlaneCA
 	kind, iname := cmp.Or(k8sDigStr(ref, "kind"), "ClusterIssuer"), k8sDigStr(ref, "name")
-	if _, why := k8sGetIssuer(ctx, env, ns, kind, iname); why != "" {
+	spec, why := k8sGetIssuer(ctx, env, ns, kind, iname)
+	if why != "" {
 		return k8sCheck{Name: name, Result: k8sFail, Detail: why + ": the operator gets each gateway's and worker's certificate from it"}
+	}
+	if c := k8sCANameLimits(name, kind+" "+iname, caCerts(kind, iname, spec)); c != nil {
+		return *c
 	}
 	return k8sCheck{Name: name, Result: k8sPass, Detail: fmt.Sprintf("%s %s is Ready", kind, iname)}
 }
@@ -779,9 +960,24 @@ func k8sPreflightSubCA(ctx context.Context, env k8sEnv, o k8sPreflightOptions, r
 		return []k8sCheck{{Name: k8sPreSubCA, Result: k8sInfo,
 			Detail: "none set (subCAIssuerRef): a person signs the orchestrator's sub-CA when the operator asks, and a Warning event on the AerolCluster says what to sign"}}
 	}
+	dp, _ := k8sDig(r.cluster, "security", "externalCA", "issuerRef").(map[string]any)
+	if dp != nil && cmp.Or(k8sDigStr(dp, "kind"), "ClusterIssuer") == kind && k8sDigStr(dp, "name") == iname {
+		// The pins take a node for a role when any CA above its leaf is on
+		// that role's list: under the data plane's CA, every certificate
+		// the orchestrator's sub-CA signs would pass as a gateway's or a
+		// worker's.
+		return []k8sCheck{{Name: k8sPreSubCA, Result: k8sFail, Detail: fmt.Sprintf("subCAIssuerRef is %s %s, the data plane's issuer (security.externalCA.issuerRef): the orchestrator's sub-CA would sit under your data-plane CA, and every node certificate Aerol's orchestrator signs would pass as a gateway's or a worker's. Have your root sign the sub-CA through an issuer of its own, beside the data-plane CA", kind, iname)}}
+	}
 	spec, why := k8sGetIssuer(ctx, env, o.namespace, kind, iname)
 	if why != "" {
 		return []k8sCheck{{Name: k8sPreSubCA, Result: k8sFail, Detail: why + " (subCAIssuerRef)"}}
+	}
+	if c := k8sCANameLimits(k8sPreSubCA, kind+" "+iname, k8sCACertsReader(ctx, env, o.namespace)(kind, iname, spec)); c != nil && c.Result == k8sFail {
+		return []k8sCheck{*c, k8sPreflightSubCAUse(ctx, env, o, r, kind, iname)}
+	}
+	if o.rootCA != nil && k8sHasNameLimits(o.rootCA) {
+		return []k8sCheck{{Name: k8sPreSubCA, Result: k8sFail, Detail: fmt.Sprintf("the CA that signs the sub-CA (--root-ca, %q) carries name limits. %s", o.rootCA.Subject.String(), k8sNameLimitsWhy)},
+			k8sPreflightSubCAUse(ctx, env, o, r, kind, iname)}
 	}
 	return []k8sCheck{k8sSubCAIssuerRule(kind, iname, spec, o.rootCA), k8sPreflightSubCAUse(ctx, env, o, r, kind, iname)}
 }
@@ -891,9 +1087,27 @@ func k8sPreflightSubCAUse(ctx context.Context, env k8sEnv, o k8sPreflightOptions
 // Its Helm value disableAutoApproval turns it off with
 // --controllers=*,-certificaterequests-approver.
 func k8sCertManagerApprovesAll(ctx context.Context, env k8sEnv) (bool, error) {
-	raw, err := env.kubectl(ctx, "get", "deployments", "-A", "-l", "app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller", "-o", "json")
+	args, err := k8sCertManagerArgs(ctx, env)
 	if err != nil {
 		return false, err
+	}
+	for _, a := range args {
+		// One item of the list, by its whole name: turning off another
+		// controller leaves the approver on.
+		list, ok := strings.CutPrefix(a, "--controllers=")
+		if ok && slices.Contains(strings.Split(list, ","), "-certificaterequests-approver") {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// k8sCertManagerArgs is the arguments of every container of cert-manager's
+// controller Deployments.
+func k8sCertManagerArgs(ctx context.Context, env k8sEnv) ([]string, error) {
+	raw, err := env.kubectl(ctx, "get", "deployments", "-A", "-l", "app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller", "-o", "json")
+	if err != nil {
+		return nil, err
 	}
 	var list struct {
 		Items []struct {
@@ -909,24 +1123,18 @@ func k8sCertManagerApprovesAll(ctx context.Context, env k8sEnv) (bool, error) {
 		} `json:"items"`
 	}
 	if err := json.Unmarshal(raw, &list); err != nil {
-		return false, fmt.Errorf("kubectl output: %w", err)
+		return nil, fmt.Errorf("kubectl output: %w", err)
 	}
 	if len(list.Items) == 0 {
-		return false, errors.New("found no cert-manager controller Deployment (labels app.kubernetes.io/name=cert-manager, app.kubernetes.io/component=controller)")
+		return nil, errors.New("found no cert-manager controller Deployment (labels app.kubernetes.io/name=cert-manager, app.kubernetes.io/component=controller)")
 	}
+	var args []string
 	for _, d := range list.Items {
 		for _, c := range d.Spec.Template.Spec.Containers {
-			for _, a := range c.Args {
-				// One item of the list, by its whole name: turning off
-				// another controller leaves the approver on.
-				list, ok := strings.CutPrefix(a, "--controllers=")
-				if ok && slices.Contains(strings.Split(list, ","), "-certificaterequests-approver") {
-					return false, nil
-				}
-			}
+			args = append(args, c.Args...)
 		}
 	}
-	return true, nil
+	return args, nil
 }
 
 // k8sCAPolicies are approver-policy's CertificateRequestPolicies that let

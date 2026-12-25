@@ -913,6 +913,7 @@ pods.
 - no folders mounted from the machine, except a split agent's read-only cgroup tree
 - no Kubernetes API credential in the pods
 - a remote cell's gateways may only read and update their signing Secret
+- a remote cell's gateways hold the link to the control cell
 - no DNS provider token in the pods
 - privileged containers only in the worker pods' runtime and agent
 - each worker pool's privilege mode

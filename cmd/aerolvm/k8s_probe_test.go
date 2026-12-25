@@ -899,6 +899,105 @@ func TestKubectlInRunner(t *testing.T) {
 	}
 }
 
+// A cell installed from Aerol's console: the operator's probe also dials
+// the enrollment URL, against the system roots as the trade does; and
+// with no caBundleSecret, an API URL certificate the system roots do not
+// check only warns, as the trade brings the CA bundle the operator uses.
+func TestK8sProbeEnrollURL(t *testing.T) {
+	pfShortWaits(t)
+	const (
+		apiRow    = "the operator reaches the API URL (api.a.example:443)"
+		enrollRow = "the operator reaches the enrollment URL (enroll.aerol.example:443)"
+	)
+	token := func(bundle bool) func(*probeFake) {
+		return func(f *probeFake) {
+			repl := "enrollmentTokenSecret: {name: enroll-token}\n      enrollURL: https://enroll.aerol.example/v1\n      dataPlaneCASecret: {name: data-plane-chain}"
+			f.render = strings.Replace(f.render, "enrollmentSecret: {name: enroll}", repl, 1)
+			if !bundle {
+				f.render = strings.Replace(f.render, "      caBundleSecret: {name: bundle}\n", "", 1)
+			}
+			f.pods["operator"] = pfProbePod{phase: "Succeeded", exit: map[string]int{"api": 0, "enroll": 0}}
+			f.kube["logs -n "+pfProbeNS+" operator -c enroll"] = pfDial("enroll.aerol.example:443", "ok", "", "TCP and TLS: a certificate for enroll.aerol.example, issued by R11, which checks against the system roots", pfPeer("R11", "Let's Encrypt", "enroll"))
+		}
+	}
+	untrusted := pfDial("api.a.example:443", "fail", "tls", "TCP connects, but the certificate shown is a certificate for api.a.example, issued by Aerol API CA, which does not check against the system roots", pfPeer("Aerol API CA", "Aerol", "api"))
+	cases := []struct {
+		name   string
+		setup  []func(*probeFake)
+		row    string
+		result string
+		detail string
+	}{
+		{"the enrollment URL answers", []func(*probeFake){token(false)}, enrollRow, k8sPass, "checks against the system roots"},
+		{"the enrollment URL does not check", []func(*probeFake){token(false), func(f *probeFake) {
+			f.kube["logs -n "+pfProbeNS+" operator -c enroll"] = pfDial("enroll.aerol.example:443", "fail", "tls", "TCP connects, but the certificate shown is a certificate for proxy.bank, issued by Bank Proxy CA, which does not check against the system roots", pfPeer("Bank Proxy CA", "Bank", "proxy"))
+		}}, enrollRow, k8sFail, "issued by Bank Proxy CA, which does not check against the system roots"},
+		{"the API URL's CA comes in the trade", []func(*probeFake){token(false), func(f *probeFake) {
+			f.kube["logs -n "+pfProbeNS+" operator -c api"] = untrusted
+		}}, apiRow, k8sWarn, "It was checked against the system roots, as no caBundleSecret is set: the operator checks the API URL against the CA bundle the enrollment trade brings"},
+		{"a caBundleSecret given still fails", []func(*probeFake){token(true), func(f *probeFake) {
+			f.kube["logs -n "+pfProbeNS+" operator -c api"] = untrusted
+		}}, apiRow, k8sFail, "does not check against the system roots"},
+		// A Peer comes only at the tls stage today; a later stage that
+		// keeps it failed past the certificate, which the trade can't fix.
+		{"a certificate shown, a later stage fails", []func(*probeFake){token(false), func(f *probeFake) {
+			f.kube["logs -n "+pfProbeNS+" operator -c api"] = pfDial("api.a.example:443", "fail", "http", "TLS checks, but the API answers 502", pfPeer("Aerol API CA", "Aerol", "api"))
+		}}, apiRow, k8sFail, "TLS checks, but the API answers 502"},
+		{"no TLS answer at the API URL still fails", []func(*probeFake){token(false), func(f *probeFake) {
+			f.kube["logs -n "+pfProbeNS+" operator -c api"] = pfDial("api.a.example:443", "fail", "tls", "TCP to api.a.example:443 connects, but TLS fails before a certificate: EOF", "")
+		}}, apiRow, k8sFail, "TLS fails before a certificate"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newProbeFake()
+			for _, s := range tc.setup {
+				s(f)
+			}
+			checks := f.probe(t)
+			c := pfRow(checks, tc.row)
+			if c == nil {
+				t.Fatalf("no row %q in:\n%s", tc.row, pfRowsText(checks))
+			}
+			if c.Result != tc.result || !strings.Contains(c.Detail, tc.detail) {
+				t.Fatalf("%s %q, want %s with %q", c.Result, c.Detail, tc.result, tc.detail)
+			}
+		})
+	}
+
+	// The plan: the enrollment dial has no --ca-file, even with a bundle;
+	// a cell with no token dials no enrollment URL.
+	for _, tc := range []struct {
+		bundle bool
+		want   string
+	}{
+		{false, `api=["sandboxd","preflight","--dial","api.a.example:443","-o","json"] enroll=["sandboxd","preflight","--dial","enroll.aerol.example:443","-o","json"]`},
+		{true, `api=["sandboxd","preflight","--dial","api.a.example:443","-o","json","--ca-file","/ca/ca.crt"] enroll=["sandboxd","preflight","--dial","enroll.aerol.example:443","-o","json"]`},
+	} {
+		f := newProbeFake()
+		token(tc.bundle)(f)
+		r, err := k8sParseRendered([]byte(f.render))
+		if err != nil {
+			t.Fatal(err)
+		}
+		op := k8sPlanProbes(r, "img", tc.bundle)[1]
+		var cs []string
+		for _, c := range op.containers {
+			cmd, _ := json.Marshal(c["command"])
+			cs = append(cs, c["name"].(string)+"="+string(cmd))
+		}
+		if got := strings.Join(cs, " "); op.name != "operator" || got != tc.want || op.tradedCA == tc.bundle {
+			t.Fatalf("bundle %v: %s %s (tradedCA %v), want %s", tc.bundle, op.name, got, op.tradedCA, tc.want)
+		}
+	}
+	r, err := k8sParseRendered([]byte(strings.Replace(pfProbeRender, "enrollmentSecret: {name: enroll}", "enrollmentSecret: {name: enroll}\n      enrollURL: https://enroll.aerol.example", 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if op := k8sPlanProbes(r, "img", true)[1]; len(op.containers) != 1 || op.tradedCA {
+		t.Fatalf("no token: %+v", op)
+	}
+}
+
 // The dry run leaves out what only the install makes: the chart's
 // PriorityClass and, with audit.credentials.serviceAccount.create, its
 // ServiceAccount. Admission refuses a pod that names either before the

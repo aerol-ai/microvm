@@ -163,6 +163,13 @@ type fakeK8s struct {
 	aerolClusters map[string]string
 	served        func(addr, sni string) (*x509.Certificate, error)
 	roots         *x509.CertPool // the edge chain rule's CAs; nil is this machine's
+	// A remote cell's gateways (k8s_celllink_test.go): each pod's /health
+	// through the pod proxy and its agent's log, by pod name; a pod not
+	// listed answers neither. aerolClusterJSON is each AerolCluster
+	// ("namespace/name") as -o json prints it.
+	health           map[string]string
+	logs             map[string]string
+	aerolClusterJSON map[string]string
 }
 
 // goodK8s is a clean single-mode install: every check passes.
@@ -223,6 +230,21 @@ func (f *fakeK8s) env() k8sEnv {
 				return []byte(f.edgeSvcs[args[2]]), nil
 			case args[0] == "get" && args[1] == "svc":
 				return []byte(f.apiIP), nil
+			case args[0] == "get" && args[1] == "--raw":
+				pod := strings.SplitN(strings.Split(args[2], "/pods/")[1], ":", 2)[0]
+				h, ok := f.health[pod]
+				if !ok {
+					return nil, errors.New(`Error from server (ServiceUnavailable): the server is currently unable to handle the request`)
+				}
+				return answer(h)
+			case args[0] == "logs":
+				return answer(f.logs[args[3]])
+			case args[0] == "get" && args[1] == "aerolcluster" && slices.Contains(args, "json"):
+				c, ok := f.aerolClusterJSON[args[4]+"/"+args[2]]
+				if !ok {
+					return nil, errors.New(`Error from server (NotFound): aerolclusters.aerolvm.io "` + args[2] + `" not found`)
+				}
+				return answer(c)
 			case args[0] == "get" && args[1] == "aerolcluster":
 				login, ok := f.aerolClusters[args[4]+"/"+args[2]]
 				if !ok {

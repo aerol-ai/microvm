@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -20,6 +21,8 @@ import (
 	"testing"
 	"text/template"
 	"time"
+
+	"github.com/aerol-ai/microvm/pkg/subcawire"
 )
 
 // preflightKube is a fake kubectl for preflight: each answer by its
@@ -148,6 +151,10 @@ func pfGood() preflightKube {
 		pfClusterIssuer("edge-ca"):       pfIssuer(`{"acme":{}}`, true),
 		pfClusterIssuer("data-plane-ca"): pfIssuer(`{"ca":{"secretName":"dp"}}`, true),
 		pfClusterIssuer("bank-root"):     pfIssuer(`{"ca":{"secretName":"root"}}`, true),
+		pfCASecret("dp", "tls"):          pfB64(pfCA("data plane", nil, false)),
+		pfCASecret("dp", "ca"):           "",
+		pfCASecret("root", "tls"):        pfB64(pfCA("bank root", nil, false)),
+		pfCASecret("root", "ca"):         "",
 		"get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json": `{"items":[{"spec":{"template":{"spec":{"containers":[{"args":["--v=2","--controllers=*,-certificaterequests-approver"]}]}}}}]}`,
 		"get certificaterequestpolicies.policy.cert-manager.io -o json": `{"items":[
 			{"metadata":{"name":"sub-ca"},"spec":{"allowed":{"isCA":true},"selector":{"issuerRef":{"name":"bank-root","kind":"ClusterIssuer","group":"cert-manager.io"}}}},
@@ -164,6 +171,82 @@ func pfGood() preflightKube {
 			{"metadata":{"name":"admins"},"roleRef":{"kind":"ClusterRole","name":"cluster-admin"},"subjects":[{"kind":"Group","name":"system:masters"}]}]}`,
 		"get rolebindings -A -o json": `{"items":[]}`,
 	}
+}
+
+// pfCASecret is the kubectl call that reads key (tls or ca) of a CA
+// issuer's Secret in cert-manager's namespace.
+func pfCASecret(name, key string) string {
+	return "get secret " + name + " -n cert-manager -o jsonpath={.data." + key + `\.crt}`
+}
+
+// pfCA is a CA certificate signed by parent (nil: self-signed), with name
+// limits when limits is set. It panics on a crypto error, so pfGood can
+// call it.
+func pfCA(name string, parent *pfKeyedCA, limits bool) *pfKeyedCA {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: name}, IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageCertSign, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	if limits {
+		tmpl.PermittedDNSDomains = []string{"bank.example"}
+	}
+	signer, signKey := tmpl, key
+	if parent != nil {
+		signer, signKey = parent.cert, parent.key
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, signer, &key.PublicKey, signKey)
+	if err != nil {
+		panic(err)
+	}
+	c, err := x509.ParseCertificate(der)
+	if err != nil {
+		panic(err)
+	}
+	return &pfKeyedCA{cert: c, key: key}
+}
+
+// pfOddRoot is a CA named name whose issuer is issuer. ownKey: its own
+// key signs it, else another key does. Each case fails one half of a
+// root (its issuer is its subject; its own key signs it).
+func pfOddRoot(name, issuer string, ownKey bool) *pfKeyedCA {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	signKey := key
+	if !ownKey {
+		if signKey, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader); err != nil {
+			panic(err)
+		}
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: name}, IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageCertSign, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	parent := &x509.Certificate{Subject: pkix.Name{CommonName: issuer}, PublicKey: &signKey.PublicKey}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, &key.PublicKey, signKey)
+	if err != nil {
+		panic(err)
+	}
+	c, err := x509.ParseCertificate(der)
+	if err != nil {
+		panic(err)
+	}
+	return &pfKeyedCA{cert: c, key: key}
+}
+
+type pfKeyedCA struct {
+	cert *x509.Certificate
+	key  *ecdsa.PrivateKey
+}
+
+// pfB64 is the CAs as kubectl's jsonpath prints a Secret's PEM key.
+func pfB64(cas ...*pfKeyedCA) string {
+	var b bytes.Buffer
+	for _, c := range cas {
+		_ = pem.Encode(&b, &pem.Block{Type: "CERTIFICATE", Bytes: c.cert.Raw})
+	}
+	return base64.StdEncoding.EncodeToString(b.Bytes())
 }
 
 type pfFixture struct {
@@ -385,6 +468,180 @@ func TestK8sPreflightRows(t *testing.T) {
 			f.kube["get rolebindings -A -o json"] = `{"items":[{"metadata":{"name":"b","namespace":"team-b"},"roleRef":{"kind":"Role","name":"all-policies"},"subjects":[{"kind":"Group","name":"devs"}]}]}`
 		}, k8sPreSubCAUse, k8sWarn, "group devs may also use"},
 		{"RBAC unreadable", set("get clusterroles -o json", "!forbidden"), k8sPreSubCAUse, k8sWarn, "could not read who may use CertificateRequestPolicy sub-ca: forbidden"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPF()
+			tc.break_(t, f)
+			checks := f.run()
+			c := pfRow(checks, tc.row)
+			if c == nil {
+				t.Fatalf("no row %q in %v", tc.row, pfNames(checks))
+			}
+			match := strings.Contains(c.Detail, tc.detail)
+			if strings.HasPrefix(tc.detail, "^") {
+				match = c.Detail == strings.Trim(tc.detail, "^$")
+			}
+			if c.Result != tc.result || !match {
+				t.Fatalf("%s: %s %q, want %s with %q", tc.row, c.Result, c.Detail, tc.result, tc.detail)
+			}
+		})
+	}
+}
+
+// pfToken turns f's cell into one installed from Aerol's console: a
+// one-time token, an enrollment URL, the data-plane CA's chain in a
+// Secret, and the data-plane pin only. It returns the chain.
+func pfToken(t *testing.T, f *pfFixture) (root, dp *pfKeyedCA) {
+	t.Helper()
+	root = pfCA("bank root", nil, false)
+	dp = pfCA("bank data plane", root, false)
+	old := "      enrollmentSecret: {name: enroll}\n"
+	if !strings.Contains(f.render, old) {
+		t.Fatal("the render has no enrollmentSecret")
+	}
+	f.render = strings.Replace(f.render, old, "      enrollmentTokenSecret: {name: enroll-token}\n      enrollURL: https://enroll.aerol.example/\n      dataPlaneCASecret: {name: data-plane-chain}\n", 1)
+	f.render = strings.Replace(f.render, "      issuerRef: {kind: ClusterIssuer, name: data-plane-ca}\n",
+		"      issuerRef: {kind: ClusterIssuer, name: data-plane-ca}\n      rolePins: {dataPlane: [\""+subcawire.KeyHash(dp.cert.RawSubjectPublicKeyInfo)+"\"]}\n", 1)
+	f.kube[pfSecret("enroll-token")] = "token\n"
+	f.kube[`get secret data-plane-chain -n aerolvm -o jsonpath={.data.ca\.crt}`] = pfB64(dp, root)
+	return root, dp
+}
+
+// A cell installed from Aerol's console: its Secrets are the token and
+// the data-plane CA's chain, checked as the operator reads them before
+// the sign-back.
+func TestK8sPreflightTokenSecrets(t *testing.T) {
+	chain := `get secret data-plane-chain -n aerolvm -o jsonpath={.data.ca\.crt}`
+	cases := []struct {
+		name   string
+		break_ func(*testing.T, *pfFixture, *pfKeyedCA, *pfKeyedCA)
+		result string
+		detail string
+	}{
+		{"passes", func(*testing.T, *pfFixture, *pfKeyedCA, *pfKeyedCA) {}, k8sPass, "^enroll-token, data-plane-chain, bundle$"},
+		{"no token", func(_ *testing.T, f *pfFixture, _, _ *pfKeyedCA) { f.kube[pfSecret("enroll-token")] = "other\n" }, k8sFail,
+			"has no key token (the one-time enrollment token from Aerol's console)"},
+		{"no chain Secret", func(_ *testing.T, f *pfFixture, _, _ *pfKeyedCA) { delete(f.kube, chain) }, k8sFail,
+			"Secret data-plane-chain (orchestrator.remote.dataPlaneCASecret) is missing"},
+		{"chain unreadable", func(_ *testing.T, f *pfFixture, _, _ *pfKeyedCA) { f.kube[chain] = "!forbidden" }, k8sFail,
+			"cannot read Secret data-plane-chain (orchestrator.remote.dataPlaneCASecret): forbidden"},
+		{"no ca.crt", func(_ *testing.T, f *pfFixture, _, _ *pfKeyedCA) { f.kube[chain] = "" }, k8sFail, "has no key ca.crt"},
+		{"not base64", func(_ *testing.T, f *pfFixture, _, _ *pfKeyedCA) { f.kube[chain] = "%%%" }, k8sFail, "key ca.crt: illegal base64"},
+		{"not PEM", func(_ *testing.T, f *pfFixture, _, _ *pfKeyedCA) {
+			f.kube[chain] = base64.StdEncoding.EncodeToString([]byte("junk"))
+		}, k8sFail, "key ca.crt:"},
+		{"the CA alone", func(_ *testing.T, f *pfFixture, _, dp *pfKeyedCA) { f.kube[chain] = pfB64(dp) }, k8sFail,
+			"holds 1 certificate; it needs your data-plane CA first and your root last"},
+		{"root first", func(_ *testing.T, f *pfFixture, root, dp *pfKeyedCA) { f.kube[chain] = pfB64(root, dp) }, k8sFail,
+			"the first certificate in Secret data-plane-chain (orchestrator.remote.dataPlaneCASecret) (\"CN=bank root\""},
+		{"no root last", func(_ *testing.T, f *pfFixture, root, dp *pfKeyedCA) {
+			f.kube[chain] = pfB64(dp, pfCA("bank intermediate", root, false))
+		}, k8sFail, "(\"CN=bank intermediate\") is not a root (it is not self-signed): put your root last"},
+		{"last signs itself under another name", func(_ *testing.T, f *pfFixture, _, dp *pfKeyedCA) {
+			f.kube[chain] = pfB64(dp, pfOddRoot("bank odd root", "someone else", true))
+		}, k8sFail, "(\"CN=bank odd root\") is not a root (it is not self-signed): put your root last"},
+		{"last names itself, another key signs it", func(_ *testing.T, f *pfFixture, _, dp *pfKeyedCA) {
+			f.kube[chain] = pfB64(dp, pfOddRoot("bank odd root", "bank odd root", false))
+		}, k8sFail, "(\"CN=bank odd root\") is not a root (it is not self-signed): put your root last"},
+		{"name limits", func(t *testing.T, f *pfFixture, root, _ *pfKeyedCA) {
+			limited := pfCA("bank data plane", root, true)
+			f.render = strings.Replace(f.render, "rolePins: {dataPlane: [", "rolePins: {dataPlane: [\""+subcawire.KeyHash(limited.cert.RawSubjectPublicKeyInfo)+"\", ", 1)
+			f.kube[chain] = pfB64(limited, root)
+		}, k8sFail, "\"CN=bank data plane\" in Secret data-plane-chain (orchestrator.remote.dataPlaneCASecret) carries name limits: Go refuses"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPF()
+			root, dp := pfToken(t, f)
+			tc.break_(t, f, root, dp)
+			checks := f.run()
+			c := pfRow(checks, k8sPreSecrets)
+			if c == nil {
+				t.Fatalf("no row in %v", pfNames(checks))
+			}
+			match := strings.Contains(c.Detail, tc.detail)
+			if strings.HasPrefix(tc.detail, "^") {
+				match = c.Detail == strings.Trim(tc.detail, "^$")
+			}
+			if c.Result != tc.result || !match {
+				t.Fatalf("%s %q, want %s with %q", c.Result, c.Detail, tc.result, tc.detail)
+			}
+			if strings.Contains(strings.Join(f.helmArgs, " "), "enroll ") {
+				t.Fatal("read the credential Secret of a token cell")
+			}
+		})
+	}
+}
+
+// The issuers' CAs: a chain with name limits fails (every node would
+// refuse every other); the sub-CA issuer may not be the data plane's.
+func TestK8sPreflightIssuerChains(t *testing.T) {
+	limited := func(name string) func(*testing.T, *pfFixture) {
+		return func(_ *testing.T, f *pfFixture) {
+			root := pfCA("bank root", nil, false)
+			f.kube[pfCASecret(name, "tls")] = pfB64(pfCA("bank ca", root, true))
+			f.kube[pfCASecret(name, "ca")] = pfB64(root)
+		}
+	}
+	cases := []struct {
+		name   string
+		break_ func(*testing.T, *pfFixture)
+		row    string
+		result string
+		detail string
+	}{
+		{"data plane CA with name limits", limited("dp"), k8sPreDataPlaneCA, k8sFail,
+			`ClusterIssuer data-plane-ca: "CN=bank ca" in its chain (Secret cert-manager/dp) carries name limits. Go refuses`},
+		{"data plane CA's root with name limits", func(_ *testing.T, f *pfFixture) {
+			f.kube[pfCASecret("dp", "ca")] = pfB64(pfCA("limited root", nil, true))
+		}, k8sPreDataPlaneCA, k8sFail, `"CN=limited root" in its chain`},
+		{"data plane CA unreadable", func(_ *testing.T, f *pfFixture) { f.kube[pfCASecret("dp", "tls")] = "!forbidden" },
+			k8sPreDataPlaneCA, k8sWarn, "cannot read its CA's certificates (Secret cert-manager/dp): forbidden. Check that no CA in its chain carries name limits"},
+		{"data plane CA not base64", func(_ *testing.T, f *pfFixture) { f.kube[pfCASecret("dp", "tls")] = "%%%" },
+			k8sPreDataPlaneCA, k8sWarn, "illegal base64"},
+		{"data plane CA not PEM", func(_ *testing.T, f *pfFixture) {
+			f.kube[pfCASecret("dp", "tls")] = base64.StdEncoding.EncodeToString([]byte("junk"))
+		}, k8sPreDataPlaneCA, k8sWarn, "cannot read its CA's certificates"},
+		{"cert-manager's namespace moved", func(_ *testing.T, f *pfFixture) {
+			key := "get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json"
+			f.kube[key] = strings.Replace(f.kube[key], `"--v=2"`, `"--v=2","--cluster-resource-namespace=pki"`, 1)
+			for _, n := range []string{"dp", "root"} {
+				for _, k := range []string{"tls", "ca"} {
+					f.kube[strings.Replace(pfCASecret(n, k), "-n cert-manager", "-n pki", 1)] = f.kube[pfCASecret(n, k)]
+					delete(f.kube, pfCASecret(n, k))
+				}
+			}
+		}, k8sPreDataPlaneCA, k8sPass, "^ClusterIssuer data-plane-ca is Ready$"},
+		{"no cert-manager controller to read", func(_ *testing.T, f *pfFixture) {
+			f.kube["get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json"] = `{"items":[]}`
+		}, k8sPreDataPlaneCA, k8sWarn, "cert-manager's cluster resource namespace): found no cert-manager controller Deployment"},
+		{"an Issuer reads its own namespace", func(_ *testing.T, f *pfFixture) {
+			f.render = strings.Replace(f.render, "issuerRef: {kind: ClusterIssuer, name: data-plane-ca}", "issuerRef: {kind: Issuer, name: data-plane-ca}", 1)
+			f.kube["get issuers.cert-manager.io data-plane-ca -o json -n aerolvm"] = pfIssuer(`{"ca":{"secretName":"dp"}}`, true)
+			root := pfCA("bank root", nil, false)
+			f.kube["get secret dp -n aerolvm -o jsonpath={.data.tls\\.crt}"] = pfB64(pfCA("bank ca", root, true))
+			f.kube["get secret dp -n aerolvm -o jsonpath={.data.ca\\.crt}"] = ""
+		}, k8sPreDataPlaneCA, k8sFail, "Issuer data-plane-ca: \"CN=bank ca\" in its chain (Secret aerolvm/dp) carries name limits"},
+		{"a Vault data plane issuer is not read", func(_ *testing.T, f *pfFixture) {
+			f.kube[pfClusterIssuer("data-plane-ca")] = pfIssuer(`{"vault":{}}`, true)
+			delete(f.kube, pfCASecret("dp", "tls"))
+		}, k8sPreDataPlaneCA, k8sPass, "is Ready"},
+		{"sub-CA issuer with name limits", limited("root"), k8sPreSubCA, k8sFail,
+			`ClusterIssuer bank-root: "CN=bank ca" in its chain (Secret cert-manager/root) carries name limits`},
+		{"sub-CA issuer unreadable still judged by kind", func(_ *testing.T, f *pfFixture) { f.kube[pfCASecret("root", "tls")] = "!forbidden" },
+			k8sPreSubCA, k8sWarn, "cert-manager's CA issuer drops the request's path length 0"},
+		{"--root-ca with name limits", func(_ *testing.T, f *pfFixture) { f.o.rootCA = pfCA("limited root", nil, true).cert },
+			k8sPreSubCA, k8sFail, `the CA that signs the sub-CA (--root-ca, "CN=limited root") carries name limits`},
+		{"the sub-CA issuer is the data plane's", func(_ *testing.T, f *pfFixture) {
+			f.render = strings.Replace(f.render, "subCAIssuerRef: {kind: ClusterIssuer, name: bank-root}", "subCAIssuerRef: {kind: ClusterIssuer, name: data-plane-ca}", 1)
+		}, k8sPreSubCA, k8sFail, "subCAIssuerRef is ClusterIssuer data-plane-ca, the data plane's issuer (security.externalCA.issuerRef): the orchestrator's sub-CA would sit under your data-plane CA"},
+		{"the same name, another kind", func(_ *testing.T, f *pfFixture) {
+			f.render = strings.Replace(f.render, "subCAIssuerRef: {kind: ClusterIssuer, name: bank-root}", "subCAIssuerRef: {kind: Issuer, name: data-plane-ca}", 1)
+			f.kube["get issuers.cert-manager.io data-plane-ca -o json -n aerolvm"] = pfIssuer(`{"ca":{"secretName":"other"}}`, true)
+			f.kube["get secret other -n aerolvm -o jsonpath={.data.tls\\.crt}"] = pfB64(pfCA("other", nil, false))
+			f.kube["get secret other -n aerolvm -o jsonpath={.data.ca\\.crt}"] = ""
+		}, k8sPreSubCA, k8sWarn, "Issuer data-plane-ca: cert-manager's CA issuer drops"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
