@@ -4,12 +4,12 @@
 //
 // A WASM worker runs tenant modules. It drops from root to a uid of its own
 // (pkg/wasm/worker Confine), but the network is the node's: a worker that
-// escaped its engine could still talk to whatever listens on loopback, and
-// Caddy's admin API (127.0.0.1:2019, no auth) rewrites every route on the
-// node or serves any file Caddy can read. The guest's own dials never get
-// there (the egress dial guard refuses loopback, link-local and metadata
-// for every policy), so the kernel has to refuse what the worker uid sends
-// itself.
+// escaped its engine could still talk to whatever listens on loopback, such
+// as Caddy's admin API on a node set up before it moved to a unix socket
+// (127.0.0.1:2019, no auth), which rewrites every route on the node. The
+// guest's own dials never get there (the egress dial guard refuses
+// loopback, link-local and metadata for every policy), so the kernel has to
+// refuse what the worker uid sends itself.
 //
 // One nftables table, inet TableName, with one base chain on the output
 // hook. For packets a socket of the worker uid sends, in order:

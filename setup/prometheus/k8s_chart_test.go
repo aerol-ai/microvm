@@ -2008,6 +2008,10 @@ func TestKubernetesChartEdgeSitePorts(t *testing.T) {
 		sites int
 	}{
 		{"{\n\tadmin localhost:2019\n}\n\nhttps://a.test:8443 {\n\tbind 127.0.0.1\n\thandle {\n\t\trespond 404\n\t}\n}\n", map[int]bool{}, 1},
+		// The admin API on a socket, as install.sh writes it: no site.
+		{"{\n\tadmin unix//run/aerolvm-caddy/admin.sock|0220\n\tauto_https disable_redirects\n}\n\nhttps://a.test {\n\trespond 404\n}\n", map[int]bool{443: true}, 1},
+		// The admin address from the env, as the chart writes it: no site.
+		{"{\n\tadmin {$AEROL_CADDY_ADMIN:localhost:2019}\n\tauto_https disable_redirects\n}\n\nhttps://a.test {\n\trespond 404\n}\n", map[int]bool{443: true}, 1},
 		{"http:// {\n\tredir https://{host}{uri} 308\n}\n", map[int]bool{80: true}, 1},
 		{":8080 {\n\n\trespond 404\n}\n", map[int]bool{8080: true}, 1},
 		{"https://a.test {\n\trespond 404\n}\nhttps://*.a.test:8443 {\n\tbind 127.0.0.1\n}\n", map[int]bool{443: true}, 2},
