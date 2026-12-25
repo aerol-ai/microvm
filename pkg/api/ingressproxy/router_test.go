@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
@@ -94,6 +95,73 @@ func TestHostRouterAnswers(t *testing.T) {
 			}
 			if tc.want == http.StatusMisdirectedRequest && rr.Header().Get("Connection") != "close" {
 				t.Fatal("421 must close the connection so the client reconnects")
+			}
+		})
+	}
+}
+
+// On a remote-mode ingress (OwnerHost set), a host the index routes to
+// another node gets the route responder's answer. If this node's own
+// gossip places the owner, the answer is 421, and the client's new
+// connection is spliced to the owner. If not, it is 503 in flux, never a
+// 421, which the responder would send straight back here. With OwnerHost
+// unset (remote mode off), the 421 stays.
+func TestHostRouterRemoteIngressPlacesTheOwner(t *testing.T) {
+	ingress := routedns.NewIngressIndex()
+	ingress.Replace([]cluster.Placement{
+		{SandboxID: "placed", OwnerNodeID: "w1", OwnerDataPlaneHost: "10.0.0.2", PublicTraffic: true},
+		{SandboxID: "unseen", OwnerNodeID: "w9", OwnerDataPlaneHost: "10.0.0.9", PublicTraffic: true},
+		{SandboxID: "mine", OwnerNodeID: "self", OwnerDataPlaneHost: "10.0.0.1", PublicTraffic: true},
+		{SandboxID: "priv", OwnerNodeID: "w9", OwnerDataPlaneHost: "10.0.0.9"},
+		{SandboxID: "orph", OwnerDataPlaneHost: "10.0.0.3", PublicTraffic: true},
+	}, "d.test")
+	var asked []string
+	gossip := func(id string) (string, bool) {
+		asked = append(asked, id)
+		if id == "w1" {
+			return "10.0.0.2", true
+		}
+		return "", false
+	}
+	for _, tc := range []struct {
+		name      string
+		ownerHost func(string) (string, bool)
+		host      string
+		want      int
+		wantAsked []string
+		unplaced  int64
+	}{
+		{"remote: owner placed: 421, the reconnect is spliced", gossip, "placed.d.test", http.StatusMisdirectedRequest, []string{"w1"}, 0},
+		{"remote: owner not in its gossip: 503 in flux", gossip, "unseen.d.test", http.StatusServiceUnavailable, []string{"w9"}, 1},
+		{"remote: owned here: 404, gossip not asked", gossip, "mine.d.test", http.StatusNotFound, nil, 0},
+		{"remote: private: 404, gossip not asked", gossip, "priv.d.test", http.StatusNotFound, nil, 0},
+		{"remote: no owner: 503, gossip not asked", gossip, "orph.d.test", http.StatusServiceUnavailable, nil, 0},
+		{"remote: unknown host: 404", gossip, "ghost.d.test", http.StatusNotFound, nil, 0},
+		{"not remote: the same owner: 421 as before", nil, "unseen.d.test", http.StatusMisdirectedRequest, nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			asked = nil
+			before := ownerHostUnplaced.Value()
+			hosts := &HostRoutes{Ingress: ingress, SelfNodeID: "self", ClusterMode: true, OwnerHost: tc.ownerHost}
+			rr := do(newRouterHandler(&fakeResolver{}, hosts), tc.host, "/")
+			if rr.Code != tc.want {
+				t.Fatalf("status = %d, want %d (body %s)", rr.Code, tc.want, rr.Body.String())
+			}
+			switch tc.want {
+			case http.StatusServiceUnavailable:
+				if rr.Header().Get("Retry-After") != "2" || rr.Header().Get("Connection") == "close" {
+					t.Fatalf("503 headers = %v, want Retry-After: 2 and the connection kept", rr.Header())
+				}
+			case http.StatusMisdirectedRequest:
+				if rr.Header().Get("Connection") != "close" {
+					t.Fatal("421 must close the connection so the client reconnects")
+				}
+			}
+			if !slices.Equal(asked, tc.wantAsked) {
+				t.Fatalf("gossip asked for %v, want %v", asked, tc.wantAsked)
+			}
+			if got := ownerHostUnplaced.Value() - before; got != tc.unplaced {
+				t.Fatalf("aerolvm_ingress_owner_unplaced_total rose by %d, want %d", got, tc.unplaced)
 			}
 		})
 	}

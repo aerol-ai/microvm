@@ -90,6 +90,10 @@ type IngressRouting struct {
 	Ingress     *routedns.IngressIndex // nil unless this node is a cluster ingress
 	SelfNodeID  string
 	ClusterMode bool
+	// OwnerHost is set on a remote-mode node: the owner's host in this
+	// node's own gossip. The route responder and the host router read this
+	// one func, so they agree on which owners are in flux.
+	OwnerHost func(nodeID string) (string, bool)
 
 	opts        IngressRoutingOptions
 	indexSynced chan struct{}
@@ -162,6 +166,11 @@ func (s *Service) StartIngressProxyRouting(ctx context.Context, opts IngressRout
 	} else {
 		close(r.indexSynced)
 	}
+	if s.cfg.OrchestratorRemote() {
+		// The cell writes the placements; the owner's host comes from this
+		// node's own gossip (ingress_remote.go).
+		r.OwnerHost = s.localWorkerHost
+	}
 	responder := &routedns.Responder{
 		Domain:      s.cfg.Domain,
 		SelfNodeID:  r.SelfNodeID,
@@ -169,11 +178,7 @@ func (s *Service) StartIngressProxyRouting(ctx context.Context, opts IngressRout
 		ToolboxPort: s.cfg.ToolboxPort,
 		Owner:       r.Owner,
 		Ingress:     r.Ingress,
-	}
-	if s.cfg.OrchestratorRemote() {
-		// The cell writes the placements; the owner's host comes from this
-		// node's own gossip (ingress_remote.go).
-		responder.OwnerHost = s.localWorkerHost
+		OwnerHost:   r.OwnerHost,
 	}
 	if r.Ingress != nil {
 		responder.Miss = s.ingressMissLookup()

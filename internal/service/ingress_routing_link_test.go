@@ -58,6 +58,11 @@ func TestStartIngressProxyRoutingServesTheLinkAddress(t *testing.T) {
 	if strings.Contains(logs.String(), "no SB_ROUTE_DNS_LINK_ADDR") {
 		t.Fatalf("warned about a missing link address that is set:\n%s", logs.String())
 	}
+	// Remote mode off: the placement's own host is used, so neither the
+	// responder nor the host router asks this node's gossip.
+	if r.OwnerHost != nil {
+		t.Fatal("OwnerHost set with remote mode off")
+	}
 }
 
 // A link address the node does not have (networkd never brought aerolvm-rt

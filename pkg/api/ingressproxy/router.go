@@ -1,6 +1,7 @@
 package ingressproxy
 
 import (
+	"expvar"
 	"net"
 	"net/http"
 	"strings"
@@ -22,6 +23,29 @@ type HostRoutes struct {
 	// which holds the full index, gives the real answer). Single-node has
 	// no one to bounce to, so it answers 404.
 	ClusterMode bool
+	// OwnerHost is set on a remote-mode node: where this node's own gossip
+	// places an owner, the route responder's own rule (routedns
+	// Responder.OwnerHost). For an owner it cannot place, the responder
+	// sends the connection to this router as in flux. A 421 here would only
+	// send the client back through the responder to the same answer, so
+	// the router says in flux too.
+	OwnerHost func(nodeID string) (string, bool)
+}
+
+// ownerHostUnplaced counts ingress hits answered in flux because this
+// node's own gossip could not place the owner (OwnerHost). A count that
+// keeps rising names a worker the gateway does not see, not a moving
+// sandbox.
+var ownerHostUnplaced = expvar.NewInt("aerolvm_ingress_owner_unplaced_total")
+
+// placeable reports whether this node can say where nodeID is: always,
+// unless OwnerHost is set and does not place it.
+func (hr *HostRoutes) placeable(nodeID string) bool {
+	if hr.OwnerHost == nil {
+		return true
+	}
+	_, ok := hr.OwnerHost(nodeID)
+	return ok
 }
 
 // hostRoute dispatches by Host:
@@ -30,7 +54,8 @@ type HostRoutes struct {
 //	                   wake / router / ready → serveSandboxPort (wake,
 //	                   masking, WASM/isolate mediators, readiness)
 //	ingress index hit  in-flux → 503 · private → 404 · owned elsewhere → 421
-//	                   (HTTP/2 connection coalescing, review 2A)
+//	                   (HTTP/2 connection coalescing, review 2A), or 503
+//	                   when OwnerHost cannot place the owner
 //	miss               ingress → 404 (it holds the full index)
 //	                   worker in a cluster → 421 (review T6: no lookup, no
 //	                   existence oracle) · single-node → 404
@@ -44,8 +69,7 @@ func (h *handlers) hostRoute(w http.ResponseWriter, r *http.Request) {
 	if hr.Owner != nil {
 		if t, ok := hr.Owner.Lookup(host); ok {
 			if t.State == routedns.TargetInFlux {
-				w.Header().Set("Retry-After", "2")
-				apihttp.WriteError(w, http.StatusServiceUnavailable, "sandbox is moving; retry")
+				inFlux(w)
 				return
 			}
 			if t.SandboxID == "" || t.GuestPort <= 0 {
@@ -62,8 +86,10 @@ func (h *handlers) hostRoute(w http.ResponseWriter, r *http.Request) {
 		case !ok, e.Private:
 			apihttp.WriteError(w, http.StatusNotFound, "not found")
 		case e.InFlux:
-			w.Header().Set("Retry-After", "2")
-			apihttp.WriteError(w, http.StatusServiceUnavailable, "sandbox is moving; retry")
+			inFlux(w)
+		case e.Routable && e.OwnerNodeID != hr.SelfNodeID && !hr.placeable(e.OwnerNodeID):
+			ownerHostUnplaced.Add(1)
+			inFlux(w)
 		case e.Routable && e.OwnerNodeID != hr.SelfNodeID:
 			misdirected(w)
 		default:
@@ -77,6 +103,13 @@ func (h *handlers) hostRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	apihttp.WriteError(w, http.StatusNotFound, "not found")
+}
+
+// inFlux answers 503 with Retry-After: the owner cannot be reached now, and
+// a client that waits gets the real answer.
+func inFlux(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "2")
+	apihttp.WriteError(w, http.StatusServiceUnavailable, "sandbox is moving; retry")
 }
 
 // misdirected answers 421. For HTTP/2 this tells the client to retry the
