@@ -1105,7 +1105,7 @@ The gateway's `/health` shows why in `gateway_signer`:
 | Phase | Meaning | What to do |
 |---|---|---|
 | `starting` | No pass has finished yet | Wait a minute |
-| `no-secret` | The Secret is gone | Run `helm upgrade`: the chart makes it again, empty, and the gateways write new keys (see Gateway signer reset) |
+| `no-secret` | The Secret is gone | Put it back from a backup, same name and namespace: a copy at the newest generation loses nothing. With no backup, run `helm upgrade`: the chart makes it again, empty, and the gateways write new keys (see Gateway signer reset) |
 | `denied` | The gateway's service account may not read or change it | Check the chart's Role and RoleBinding for the gateway signer |
 | `unreachable` | The Kubernetes API did not answer | Check the API server from the gateway's node |
 | `unreadable` | The Secret holds keys this gateway cannot open: sealed with a data ring key it does not hold, written by a newer sandboxd, or damaged | Put the gateways back on the data ring and sandboxd version the Secret was written with, or put back the Secret from a backup |
@@ -1119,11 +1119,18 @@ good read. A gateway that never read the Secret never signs.
 
 `SandboxdGatewaySignerReset`: a gateway found the signer Secret empty
 (`wiped`) or holding older keys than the cell published (`rolled-back`). It
-wrote new keys above the published ones, so every sandbox token signed
-before stops working, and clients must ask for new ones. Only the gateways
-write that Secret, so find who changed it: the API server's audit log
-names the user. A backup put back on purpose is the common cause; anything
-else is a security incident.
+wrote new keys above the published ones. After `wiped`, every sandbox token
+signed before stops working. After `rolled-back`, tokens signed with the
+keys the Secret still holds keep working, and only tokens signed with keys
+made after it stop. Clients must ask for new ones. Only the gateways write
+that Secret, so find who changed it: the API server's audit log names the
+user. A backup put back on purpose is the common cause; anything else is a
+security incident.
+
+A `rolled-back` reset with no change to the Secret in the audit log means
+the cell's generation jumped, not the Secret. Nothing in the cell can lower
+a generation. See "If the generation jumps too high" on the docs page
+Remote cell signing keys (`docs/src/content/docs/kubernetes/remote-cell-keys.mdx`).
 
 ### Gateway keys refused
 
@@ -1137,7 +1144,12 @@ verified and checks no token with a refused key, so tokens keep working.
    gateway before every node staged it. Finish the rotation; the alert
    stops when every node holds the key.
 2. Otherwise treat it as a security incident: someone added a key to the
-   cell's copy of the entries. Tell Aerol support at once.
+   cell's copy of the entries. Tell Aerol support at once. If the gateways
+   also log `the cell did not take the signed key entries` with the error
+   `a newer generation of gateway key entries is in place`, that copy is at
+   a generation above theirs, and nothing in the cell can lower it: see
+   "If the generation jumps too high" in
+   `docs/src/content/docs/kubernetes/remote-cell-keys.mdx`.
 
 ### Rotate the key-store key
 
