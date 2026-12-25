@@ -191,6 +191,8 @@ func TestFleetTicketTaken(t *testing.T) {
 		"DELETE /v1/cluster/nodes/{id}":               {"/v1/cluster/nodes/s-2", ""},
 		"POST /v1/cluster/nodes/{id}/gone":            {"/v1/cluster/nodes/s-2/gone", ""},
 		"DELETE /v1/cluster/members/{id}":             {"/v1/cluster/members/s-2", ""},
+		"GET /v1/cluster/edge-state":                  {"/v1/cluster/edge-state", ""},
+		"GET /v1/cluster/link-status":                 {"/v1/cluster/link-status", ""},
 	}
 	file := bytes.Repeat([]byte("release bytes "), 100_000) // 1.4 MB: over the body cap, named by its path
 	sum := sha256.Sum256(file)

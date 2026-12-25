@@ -35,6 +35,31 @@ and prints its `SB_FLEET_TICKET_KEY` value, and the same tool signs a
 ticket for one call. A lab key is a file: never use one on a customer's
 cell.
 
+### Edge state settings
+
+The customer's operator reports its edge to the cell
+(`POST /v1/cluster/edge-state`). The cell checks each report against
+these settings (`internal/config/edge_state.go`):
+
+| Setting | What it is |
+|---|---|
+| `SB_CLUSTER_EDGE_DOMAIN` | The domain Aerol recorded for this cell. Without it, the cell takes no report (`409`, `no_recorded_domain`). |
+| `SB_CLUSTER_EDGE_DENY` | Aerol's own address ranges and DNS zones, comma separated. No report may name one. |
+| `SB_CLUSTER_EDGE_HOST_ZONES` | The DNS zones a host name in a report must be under, comma separated. Empty: the cell takes IP addresses only. There is no built-in list. |
+
+A host name in a report is taken only under a listed zone, because Aerol
+points the domain at it and a name's DNS can change after the check. In
+a load balancer zone the cloud runs the DNS, not the customer. An AWS
+load balancer has a host name and no fixed address, so a cell serving
+AWS must list the AWS zones: `elb.<region>.amazonaws.com` for each
+region with a network load balancer (for example
+`elb.us-east-1.amazonaws.com`), and `elb.amazonaws.com` for application
+and classic load balancers. Without them, every report from an AWS
+customer gets `400` (`invalid_report`).
+
+Like the ticket settings, these are for the cell's servers only: a node
+without `SB_CLUSTER_LINK_LISTEN` refuses to start with any of them set.
+
 ## Who may call what on a remote cell
 
 | Routes | Taken from |
@@ -42,6 +67,7 @@ cell.
 | Node care: drain, cordon, uncordon, evacuate, upgrade-prepare | A ticket, or the customer's admin |
 | The brake release (`POST /v1/cluster/brake/release`, `cluster-brake.md`) | A ticket for `cluster.brake-release`, or the customer's admin. A ticket names one person at Aerol, who goes in the audit record. |
 | The create control (`PUT /v1/cluster/create-control`: pause or resume new creates, set the cut-off grant) | A ticket for `cluster.create-control`, or the cell's PAT (break-glass). The cut-off grant is Aerol's to give, so the customer's people and tokens get `403` (`aerol_only`); they can read it (`GET`). A change needs a named person, so a server of the cell and the Kubernetes operator token, which pass the route's row, still get `403`. In practice, a ticket. |
+| The edge state and the link status (`GET /v1/cluster/edge-state`, `GET /v1/cluster/link-status`) | A ticket for `cluster.edge-state` or `cluster.link-status`, the customer's admin, or the cell's PAT. These are the only routes a ticket reads. A read writes the api record like any ticket call. A read writes no action-log event; a ticket the cell refuses writes a `refused` event, as on every route. Only the cell's operator, with its enrollment credential, posts the edge state (`POST /v1/cluster/edge-state`); anyone else gets `403` (`not_operator`). Each post writes one action-log `outcome` event: it makes no raft write. |
 | Rollouts (`POST /v1/cluster/upgrade` and its stop, resume, finalize, rollback), release file uploads, leader transfer | A ticket, the cell's PAT (break-glass), a server of the cell, or the cell's Kubernetes operator token. The customer's people and tokens get `403` (`aerol_only`). |
 | Join tokens (`POST /v1/cluster/join-tokens`) | A server join token: a ticket for `cluster.server-join-token`, the cell's PAT, a server of the cell, or the cell's Kubernetes operator token; everyone else gets `403` (`byoc-route-wall.md`). A worker or ingress join token: the customer's admin or the enrollment credential. A ticket that asks for one gets `403` ("a fleet ticket makes a server join token only"). |
 | Taking a node out of the cell: delete (`DELETE /v1/cluster/nodes/{id}`, which also denies it), Raft removal (`DELETE /v1/cluster/members/{id}`), and marking it gone (`POST /v1/cluster/nodes/{id}/gone`) | For one of the cell's servers: a ticket for `server.delete`, `server.remove` or `server.gone` that names that server, the cell's PAT, a server of the cell, or the cell's Kubernetes operator token. The customer's people and tokens get `403` (`server_node`). For a gateway, a worker, or a node the cell does not know: the customer's admin (and the enrollment credential for delete and gone), as before. A ticket for one gets `403` (`not_server`). |

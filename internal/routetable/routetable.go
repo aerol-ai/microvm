@@ -66,6 +66,7 @@ import (
 	"sort"
 
 	"github.com/aerol-ai/microvm/pkg/controlplane"
+	"github.com/aerol-ai/microvm/pkg/fleetticket"
 )
 
 // Listener is one HTTP surface that serves rows.
@@ -132,6 +133,11 @@ const (
 	// intent before the handler. An intent with no outcome reads as
 	// "outcome unknown".
 	IntentOutcome
+	// OutcomeOnly: the route makes no raft write and does its whole work
+	// in the leader's memory before it answers (the edge state report).
+	// There is no apply to carry the call and no step left half done to
+	// mark with an intent, so the edge writes the outcome only.
+	OutcomeOnly
 )
 
 // Logs reports whether a call on the row writes anything.
@@ -223,6 +229,14 @@ func fleet(action string) Row {
 	return Row{Callers: Customer | FleetTicket, ActionLog: InApply, Ticket: action}
 }
 
+// ticketRead is a read the customer's admin and a fleet ticket for action
+// may both make. A read logs no action, so a ticket read is the one ticket
+// row with no action log; the route test keeps a list of them, and takes
+// only a GET on it.
+func ticketRead(action string) Row {
+	return Row{Callers: Customer | FleetTicket, Ticket: action}
+}
+
 // aerol is fleet, but on a remote cell the route is Aerol's
 // (AerolOnRemoteCell).
 func aerol(action string) Row {
@@ -244,6 +258,13 @@ func aerolServerNode(action string) Row {
 // (IntentOutcome): it makes no raft write, or many.
 func steps(r Row) Row {
 	r.ActionLog = IntentOutcome
+	return r
+}
+
+// outcomeOnly marks r as a route that logs its outcome only
+// (OutcomeOnly): it makes no raft write and acts in memory.
+func outcomeOnly(r Row) Row {
+	r.ActionLog = OutcomeOnly
 	return r
 }
 
@@ -448,7 +469,9 @@ var apiRows = map[string]Row{
 	// Fleet admin: reads.
 	"GET /v1/cluster/brake":                         call,
 	"GET /v1/cluster/create-control":                call,
+	"GET /v1/cluster/edge-state":                    ticketRead(fleetticket.ActionEdgeState), // the fleet manager reads it to point an Aerol name at the edge
 	"GET /v1/cluster/leader":                        call,
+	"GET /v1/cluster/link-status":                   ticketRead(fleetticket.ActionLinkStatus), // the enrollment service reads that the new data plane linked (Phase 5 Q7)
 	"GET /v1/cluster/members":                       enrolled(call),
 	"GET /v1/cluster/join-tokens":                   call,
 	"GET /v1/cluster/nodes/{id}":                    enrolled(call),
@@ -544,9 +567,10 @@ var apiRows = map[string]Row{
 	"POST /v1/cluster/sub-ca-renewal":                 admin,           // the cell's own operator opens a renewal of its orchestrator sub-CA
 	"POST /v1/cluster/sub-ca-renewal/certificate":     enrolled(admin), // the customer's operator hands in what its root signed (ER20)
 	"POST /v1/cluster/sub-ca-renewal/installed":       admin,
-	"POST /v1/cluster/upgrade/operator":               enrolled(admin),  // the customer's operator's own release (operator skew, ER20): no ticket sets it
-	"POST /v1/cluster/tokens/uncarry":                 admin,            // token admin: it lets revoked tokens work again, so no ticket may
-	"POST /v1/cluster/wasm-migrate":                   steps(adminData), // the checkpoint passes through the server
+	"POST /v1/cluster/upgrade/operator":               enrolled(admin),              // the customer's operator's own release (operator skew, ER20): no ticket sets it
+	"POST /v1/cluster/tokens/uncarry":                 admin,                        // token admin: it lets revoked tokens work again, so no ticket may
+	"POST /v1/cluster/edge-state":                     outcomeOnly(enrolled(admin)), // the customer's operator's edge state (Phase 6 item 2, errata E-3); the handler takes the enrollment credential only, and keeps the report in the leader's memory
+	"POST /v1/cluster/wasm-migrate":                   steps(adminData),             // the checkpoint passes through the server
 	"POST /v1/node/upgrade":                           steps(admin),
 	"POST /v1/node/upgrade-prepare":                   steps(admin),
 	"PUT /v1/node/upgrade/files/{sha256}":             steps(admin),

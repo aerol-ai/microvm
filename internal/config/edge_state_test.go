@@ -1,0 +1,89 @@
+package config
+
+import (
+	"net/netip"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// The edge state settings: off by default, for a remote cell's servers
+// only, the domain canonical, and a value that cannot be used refused by
+// name at boot.
+func TestLoadEdgeStateConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		cfg          Config
+		domain, deny string
+		hostZones    string
+		wantErr      string
+		wantDomain   string
+		wantPrefixes []netip.Prefix
+		wantZones    []string
+		wantHost     []string
+	}{
+		{name: "nothing set", cfg: remoteCell()},
+		{name: "nothing set on a flat server", cfg: Config{EnableCluster: true, NodeRole: NodeRoleServer}},
+		{name: "a domain", cfg: remoteCell(), domain: "sandboxes.bank.example.com", wantDomain: "sandboxes.bank.example.com"},
+		{name: "a domain made canonical", cfg: remoteCell(), domain: " Sandboxes.Bank.Example.com. ", wantDomain: "sandboxes.bank.example.com"},
+		{name: "a domain and the deny list", cfg: remoteCell(), domain: "acme.aerol.cloud", deny: "44.200.0.0/16, aerol.cloud",
+			wantDomain: "acme.aerol.cloud", wantPrefixes: []netip.Prefix{netip.MustParsePrefix("44.200.0.0/16")}, wantZones: []string{"aerol.cloud"}},
+		{name: "the deny list alone", cfg: remoteCell(), deny: "3.4.5.6", wantPrefixes: []netip.Prefix{netip.MustParsePrefix("3.4.5.6/32")}},
+		{name: "a domain that is not one", cfg: remoteCell(), domain: "not a domain", wantErr: `SB_CLUSTER_EDGE_DOMAIN: "not a domain" is not a DNS name`},
+		{name: "a single-label domain", cfg: remoteCell(), domain: "bank", wantErr: "SB_CLUSTER_EDGE_DOMAIN: \"bank\" is a single label"},
+		{name: "a special-use domain", cfg: remoteCell(), domain: "edge.internal", wantErr: "SB_CLUSTER_EDGE_DOMAIN: \"edge.internal\" is a special-use name"},
+		{name: "a deny entry that is not one", cfg: remoteCell(), domain: "acme.aerol.cloud", deny: "44.200.0.0/16,a b", wantErr: `SB_CLUSTER_EDGE_DENY: "a b" is not a CIDR`},
+		{name: "on a flat server", cfg: Config{EnableCluster: true, NodeRole: NodeRoleServer}, domain: "acme.aerol.cloud", wantErr: "need SB_CLUSTER_LINK_LISTEN"},
+		{name: "the deny list on a flat server", cfg: Config{EnableCluster: true, NodeRole: NodeRoleServer}, deny: "3.4.5.6", wantErr: "need SB_CLUSTER_LINK_LISTEN"},
+		{name: "on a remote-mode gateway", cfg: Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorRemote: true}, domain: "acme.aerol.cloud", wantErr: "need SB_CLUSTER_LINK_LISTEN"},
+		{name: "on a single node", cfg: Config{}, domain: "acme.aerol.cloud", wantErr: "need SB_CLUSTER_LINK_LISTEN"},
+		{name: "host zones", cfg: remoteCell(), domain: "acme.aerol.cloud", hostZones: " ELB.us-east-1.amazonaws.com., elb.amazonaws.com",
+			wantDomain: "acme.aerol.cloud", wantHost: []string{"elb.us-east-1.amazonaws.com", "elb.amazonaws.com"}},
+		{name: "a host zone that takes a top-level domain", cfg: remoteCell(), domain: "acme.aerol.cloud", hostZones: "com", wantErr: `SB_CLUSTER_EDGE_HOST_ZONES: "com" is a single label`},
+		{name: "host zones on a flat server", cfg: Config{EnableCluster: true, NodeRole: NodeRoleServer}, hostZones: "elb.amazonaws.com", wantErr: "need SB_CLUSTER_LINK_LISTEN"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SB_CLUSTER_EDGE_DOMAIN", tc.domain)
+			t.Setenv("SB_CLUSTER_EDGE_DENY", tc.deny)
+			t.Setenv("SB_CLUSTER_EDGE_HOST_ZONES", tc.hostZones)
+			cfg := tc.cfg
+			cfg.ClusterEdgeDomain, cfg.ClusterEdgeHostZones = "left from before", []string{"left.from.before"}
+			err := cfg.loadEdgeStateConfig()
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.ClusterEdgeDomain != tc.wantDomain || !slices.Equal(cfg.ClusterEdgeDenied.Prefixes, tc.wantPrefixes) || !slices.Equal(cfg.ClusterEdgeDenied.Zones, tc.wantZones) || !slices.Equal(cfg.ClusterEdgeHostZones, tc.wantHost) {
+				t.Fatalf("domain %q, denied %+v, host zones %q; want %q, %v %v, %q", cfg.ClusterEdgeDomain, cfg.ClusterEdgeDenied, cfg.ClusterEdgeHostZones, tc.wantDomain, tc.wantPrefixes, tc.wantZones, tc.wantHost)
+			}
+		})
+	}
+}
+
+// Load reads them: off by default, and a node that is not a remote cell's
+// server refuses to boot with them.
+func TestLoadReadsEdgeState(t *testing.T) {
+	t.Setenv("SB_ENTERPRISE_MODE", "false")
+	t.Setenv("SB_PAT_TOKEN", "pat-token")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ClusterEdgeDomain != "" || len(cfg.ClusterEdgeDenied.Prefixes) != 0 || len(cfg.ClusterEdgeDenied.Zones) != 0 || cfg.ClusterEdgeHostZones != nil {
+		t.Fatalf("edge state settings on by default: %q %+v %q", cfg.ClusterEdgeDomain, cfg.ClusterEdgeDenied, cfg.ClusterEdgeHostZones)
+	}
+	t.Setenv("SB_CLUSTER_EDGE_HOST_ZONES", "elb.amazonaws.com")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SB_CLUSTER_EDGE_HOST_ZONES are for the servers of a remote cell") {
+		t.Fatalf("Load on a single node with SB_CLUSTER_EDGE_HOST_ZONES: err = %v, want the remote-cell refusal", err)
+	}
+	t.Setenv("SB_CLUSTER_EDGE_HOST_ZONES", "")
+	t.Setenv("SB_CLUSTER_EDGE_DOMAIN", "acme.aerol.cloud")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SB_CLUSTER_EDGE_DOMAIN, SB_CLUSTER_EDGE_DENY and SB_CLUSTER_EDGE_HOST_ZONES are for the servers of a remote cell") {
+		t.Fatalf("Load on a single node with SB_CLUSTER_EDGE_DOMAIN: err = %v, want the remote-cell refusal", err)
+	}
+}

@@ -11,6 +11,8 @@ import (
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
+	"github.com/aerol-ai/microvm/pkg/edgedns"
+	"github.com/aerol-ai/microvm/pkg/linkwire"
 	"github.com/aerol-ai/microvm/pkg/subcawire"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
@@ -422,6 +424,12 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	mux.Handle("GET "+upgradewire.ClusterUpgradePath, enrollOp(enrollAny, http.HandlerFunc(h.clusterGetUpgrade)))
 	mux.Handle("POST "+upgradewire.ClusterUpgradePath, op(http.HandlerFunc(h.clusterApplyUpgrade)))
 	mux.Handle("POST "+upgradewire.ClusterUpgradeOperatorPath, enrollOp(enrollAny, http.HandlerFunc(h.clusterReportOperatorVersion)))
+	// The edge state report (edge_state.go): the customer's operator posts
+	// it (the handler refuses every other caller); the cell's admins and the
+	// fleet manager, with a ticket, read it.
+	mux.Handle("POST "+edgedns.ReportPath, enrollOp(enrollAny, http.HandlerFunc(h.postEdgeState)))
+	mux.Handle("GET "+edgedns.ReportPath, op(http.HandlerFunc(h.getEdgeState)))
+	mux.Handle("GET "+linkwire.StatusPath, op(http.HandlerFunc(h.getLinkStatus)))
 	// The orchestrator sub-CA's renewal (subca_renewal.go): the cell's own
 	// operator opens and closes it; the customer's operator reads it and
 	// hands in the certificate its root signed.

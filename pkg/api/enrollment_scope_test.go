@@ -139,6 +139,8 @@ var enrollmentScopeRows = map[string]string{
 	"GET /v1/cluster/nodes/{id}/audit-export":                  "s--YY",
 	"GET /v1/cluster/nodes/{id}/upgrade-prepare":               "s--YY",
 	"GET /v1/cluster/nodes/{id}/upgrade":                       "-YY--",
+	"GET /v1/cluster/edge-state":                               "---YY",
+	"GET /v1/cluster/link-status":                              "---YY",
 	"GET /v1/cluster/placements/{id}":                          "---YY",
 	"GET /v1/cluster/sandbox-index":                            "---YY",
 	"GET /v1/cluster/sandboxes/{id}/secret-holders":            "---YY",
@@ -253,6 +255,7 @@ var enrollmentScopeRows = map[string]string{
 	"POST /v1/cluster/sub-ca-renewal/certificate":              "Y--YY",
 	"POST /v1/cluster/sub-ca-renewal/installed":                "---YY",
 	"POST /v1/cluster/upgrade/operator":                        "Y--YY",
+	"POST /v1/cluster/edge-state":                              "Y--YY", // the handler then refuses C and F (edge_state_callers_test.go)
 	"POST /v1/cluster/upgrade/resume":                          "---YY",
 	"POST /v1/cluster/upgrade/rollback":                        "---YY",
 	"POST /v1/cluster/upgrade/signing/end-old-tokens":          "---YY",

@@ -28,6 +28,7 @@ import (
 //	GET    /v1/cluster/sub-ca-renewal               the orchestrator sub-CA's renewal
 //	POST   /v1/cluster/sub-ca-renewal/certificate   the certificate the customer's root signed for it
 //	POST   /v1/cluster/upgrade/operator             its own release (internal/cluster operator_skew.go)
+//	POST   /v1/cluster/edge-state                   the edge state, its only caller (edge_state.go)
 //	POST   /v1/cluster/join-tokens                  worker and gateway tokens only
 //	GET    /v1/cluster/nodes/{id}                   any node but a server (enrollOwnNode), no sandbox IDs
 //	GET    /v1/cluster/nodes/{id}/audit-export      "
@@ -49,7 +50,10 @@ import (
 // data-plane rollout past the operator skew line, an older one holds
 // data-plane rollouts until the real operator reports again (it does when
 // the rollout read shows another version). Servers-only rollouts never
-// wait on it. That reach is one customer's data plane only, because each
+// wait on it. It can report a false edge state: for an Aerol name, Aerol
+// then points the customer's domain at the addresses it names, which the
+// cell holds to public ones outside Aerol's own (pkg/edgedns report.go).
+// That reach is one customer's data plane only, because each
 // customer has a control cell of their own (plans/managed-sandbox-plane.md
 // D2); the grants check no owner.
 //

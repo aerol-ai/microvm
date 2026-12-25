@@ -22,6 +22,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/cloudidentity"
 	"github.com/aerol-ai/microvm/pkg/auditexport"
 	"github.com/aerol-ai/microvm/pkg/auditwitness"
+	"github.com/aerol-ai/microvm/pkg/edgedns"
 	"github.com/aerol-ai/microvm/pkg/identitywire"
 
 	"github.com/aerol-ai/microvm/internal/privmode"
@@ -2337,6 +2338,13 @@ type Config struct {
 	// cell's fleet ticket settings (fleet_ticket.go). No key: tickets off.
 	FleetCellID     string
 	FleetTicketKeys []ed25519.PublicKey
+	// ClusterEdgeDomain (SB_CLUSTER_EDGE_DOMAIN), ClusterEdgeDenied
+	// (SB_CLUSTER_EDGE_DENY) and ClusterEdgeHostZones
+	// (SB_CLUSTER_EDGE_HOST_ZONES) are what a remote cell checks an edge
+	// state report against (edge_state.go).
+	ClusterEdgeDomain    string
+	ClusterEdgeDenied    edgedns.Denied
+	ClusterEdgeHostZones []string
 	// ClusterNoSandboxRoutes is SB_CLUSTER_SERVE_SANDBOX_ROUTES=false: an
 	// orchestrator node that serves no sandbox route (D5). Stored the
 	// other way round so a Config built in code serves them, as before.
@@ -4045,6 +4053,9 @@ func load(keyTool bool) (Config, error) {
 		return Config{}, err
 	}
 	if err := cfg.loadCellLimits(); err != nil {
+		return Config{}, err
+	}
+	if err := cfg.loadEdgeStateConfig(); err != nil {
 		return Config{}, err
 	}
 	// After the link settings, which decide the ring (key_rings.go). Not
