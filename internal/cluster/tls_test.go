@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -169,5 +170,50 @@ func TestClusterTLSReloadRejectsWrongNodeIdentity(t *testing.T) {
 	}
 	if got != before {
 		t.Fatal("wrong-node replacement displaced the last-good certificate")
+	}
+}
+
+// CellIDs names every CA this node trusts, in ca.crt's order, once each:
+// the first is the cluster's own id. A key block, a certificate that does
+// not parse and the same CA twice add nothing. No TLS: no ids.
+func TestClusterTLSCellIDs(t *testing.T) {
+	now := time.Now()
+	oldPEM, oldKey, err := GenerateClusterCA("old", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPEM, _, err := GenerateClusterCA("new", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldCert, err := firstPEMCertificate(oldPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newCert, err := firstPEMCertificate(newPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	junk := []byte("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
+	bundle := slices.Concat(oldKey, oldPEM, junk, newPEM, oldPEM)
+	ct := &ClusterTLS{caPEM: bundle}
+	want := []string{CACertHash(oldCert), CACertHash(newCert)}
+	got := ct.CellIDs()
+	if !slices.Equal(got, want) {
+		t.Fatalf("CellIDs = %v, want %v", got, want)
+	}
+	got[0] = "changed" // a caller's copy is its own
+	if again := ct.CellIDs(); !slices.Equal(again, want) {
+		t.Fatalf("a caller changed the ids: %v", again)
+	}
+	c := &Cluster{tls: &ClusterTLS{caPEM: bundle}}
+	if id := c.clusterID(); id != want[0] {
+		t.Fatalf("clusterID = %q, want the first cell id %q", id, want[0])
+	}
+	if ids := (&Agent{tls: &ClusterTLS{caPEM: newPEM}}).CellIDs(); !slices.Equal(ids, want[1:]) {
+		t.Fatalf("Agent.CellIDs = %v", ids)
+	}
+	if ids := (&Agent{}).CellIDs(); ids != nil {
+		t.Fatalf("no TLS: %v", ids)
 	}
 }

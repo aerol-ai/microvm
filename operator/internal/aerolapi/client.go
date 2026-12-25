@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/pkg/models"
+	"github.com/aerol-ai/microvm/pkg/subcawire"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
 
@@ -413,6 +414,44 @@ func (c *Client) Rollout(ctx context.Context) (*upgradewire.Rollout, error) {
 		return nil, err
 	}
 	return &out, nil
+}
+
+// SubCARenewal reads the cell's orchestrator sub-CA renewal
+// (subcawire.SubCARenewalPath); nil when there never was one.
+func (c *Client) SubCARenewal(ctx context.Context) (*subcawire.Renewal, error) {
+	var out subcawire.Renewal
+	err := c.do(ctx, http.MethodGet, subcawire.SubCARenewalPath, nil, &out)
+	if IsStatus(err, http.StatusNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// RequestSubCARenewal asks the cell to open a renewal. While one is open,
+// the cell answers that one.
+func (c *Client) RequestSubCARenewal(ctx context.Context, req subcawire.RequestBody) (subcawire.Renewal, error) {
+	var out subcawire.Renewal
+	err := c.do(ctx, http.MethodPost, subcawire.SubCARenewalPath, req, &out)
+	return out, err
+}
+
+// SignSubCARenewal hands the cell the certificate the customer's root
+// signed for renewal req.ID.
+func (c *Client) SignSubCARenewal(ctx context.Context, req subcawire.CertificateBody) (subcawire.Renewal, error) {
+	var out subcawire.Renewal
+	err := c.do(ctx, http.MethodPost, subcawire.SubCARenewalCertificatePath, req, &out)
+	return out, err
+}
+
+// SubCARenewalInstalled tells the cell its issuer signs with renewal id's
+// certificate now.
+func (c *Client) SubCARenewalInstalled(ctx context.Context, id string) (subcawire.Renewal, error) {
+	var out subcawire.Renewal
+	err := c.do(ctx, http.MethodPost, subcawire.SubCARenewalInstalledPath, subcawire.InstalledBody{ID: id}, &out)
+	return out, err
 }
 
 // ActiveFSMOpsVersion reads the cell's active cluster version, as its FSM

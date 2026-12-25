@@ -73,6 +73,15 @@ func TestCipherRingDualRead(t *testing.T) {
 	if err != nil || fresh[0] != keyIDMarker || binary.BigEndian.Uint32(fresh[1:5]) != 1 || sealedKeyID(fresh) != 1 {
 		t.Fatalf("fresh = %x %v", fresh[:5], err)
 	}
+	// SealWithKeyID names the key in the blob: key 1 now, key 0 for the
+	// legacy form (no header).
+	if b, id, err := c.SealWithKeyID([]byte("x"), nil); err != nil || id != 1 || sealedKeyID(b) != 1 {
+		t.Fatalf("SealWithKeyID = id %d, header %d, %v", id, sealedKeyID(b), err)
+	}
+	c0, _ := NewCipherRing([]RingKey{{ID: 0, Key: k0, Current: true}})
+	if b, id, err := c0.SealWithKeyID([]byte("x"), nil); err != nil || id != 0 || len(b) != 12+1+16 {
+		t.Fatalf("legacy SealWithKeyID = %d bytes, id %d, %v", len(b), id, err)
+	}
 	for _, tc := range []struct {
 		blob []byte
 		aad  string

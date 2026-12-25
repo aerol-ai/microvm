@@ -480,6 +480,14 @@ func (s *Service) stopOne(ctx context.Context, id, lifetime string, purpose stop
 			return "error: this node no longer owns it"
 		}
 	}
+	// A move action is the cell's word, so a held id is not stopped or
+	// handed off: the cell that sent it may be a restored one this node
+	// has not confirmed, or one that has not decided the id yet
+	// (cell_holds.go). An error answer, so the leader asks again later
+	// (review R2-3 on #2079).
+	if s.skipCellHeld(id, cellPathMoveRelease) {
+		return moveErrorAnswer(fmt.Errorf("%w: %s", store.ErrCellHeld, id))
+	}
 	// Before the fence: nothing about it changes.
 	if err := s.refuseConfidentialDecommission(sb, purpose); err != nil {
 		return moveErrorAnswer(err)

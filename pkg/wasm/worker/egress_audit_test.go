@@ -131,6 +131,93 @@ func TestPostOrSpillWorkerEgressTreatsRejectionAsFinal(t *testing.T) {
 	}
 }
 
+// The daemon answers 503 when it cannot check the record's binding (a
+// failed placement read, #2054). That record is real and must be kept: it
+// goes to the spill, which the daemon's drain reads, never to the
+// rejected count.
+func TestPostOrSpillWorkerEgressSpillsWhenUnverified(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := strings.TrimPrefix(ln.Addr().String(), "127.0.0.1:")
+	mux := http.NewServeMux()
+	mux.HandleFunc("/internal/audit/egress", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "sandbox validation unavailable", http.StatusServiceUnavailable)
+	})
+	go http.Serve(ln, mux)
+
+	spill := newWorkerEgressSpiller(t.TempDir(), "n1") // not started: anything enqueued stays visible
+	rejected, ipcFail := workerEgressRejected.Value(), workerEgressIPCFail.Value()
+	postOrSpillWorkerEgress(egressAuditJob{
+		port: port, capability: "cap", node: "n1", spill: spill,
+		sandboxID: "sb-1", network: "tcp", address: "example.com:443",
+	})
+	if len(spill.ch) != 1 {
+		t.Fatalf("unverified record spilled = %d, want 1", len(spill.ch))
+	}
+	if workerEgressRejected.Value() != rejected || workerEgressIPCFail.Value()-ipcFail != 1 {
+		t.Fatalf("rejected +%d ipc_fail +%d, want 0/1", workerEgressRejected.Value()-rejected, workerEgressIPCFail.Value()-ipcFail)
+	}
+}
+
+// A long cut at a steady dial rate (#2054): every
+// post gets 503, and the running spill writer keeps every record, in order,
+// with no gap marker and no drop. The worker posts from one goroutine, so
+// this test does too: the loopback round trip paces it the way it paces
+// the real worker, several thousand records a second.
+func TestLongCutSpillsEveryRecordWithoutGaps(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := strings.TrimPrefix(ln.Addr().String(), "127.0.0.1:")
+	mux := http.NewServeMux()
+	mux.HandleFunc("/internal/audit/egress", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "sandbox validation unavailable", http.StatusServiceUnavailable)
+	})
+	go http.Serve(ln, mux)
+
+	dir := t.TempDir()
+	spill := newWorkerEgressSpiller(dir, "n-cut")
+	spill.start()
+	defer spill.Close()
+	dropped, markers := workerEgressDropped.Load(), workerEgressGapMarkers.Value()
+
+	const n = 5000
+	for i := range n {
+		postOrSpillWorkerEgress(egressAuditJob{
+			port: port, capability: "cap", node: "n-cut", spill: spill,
+			sandboxID: fmt.Sprintf("sb-%d", i%25), network: "tcp", address: fmt.Sprintf("d%d.example:443", i),
+		})
+	}
+	// Close does not flush: wait for the queue to empty first. Close then
+	// returns only after the batch in hand is written.
+	deadline := time.Now().Add(30 * time.Second)
+	for len(spill.ch) > 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	spill.Close()
+
+	got := readWorkerSpill(t, dir)
+	if len(got) != n {
+		t.Fatalf("spilled %d records, want %d", len(got), n)
+	}
+	for i, ev := range got {
+		if ev.Kind != "egress" || ev.Destination != fmt.Sprintf("d%d.example:443", i) {
+			t.Fatalf("record %d = %+v, want egress to d%d.example:443 (a gap, a drop or a reorder)", i, ev, i)
+		}
+	}
+	if d := workerEgressDropped.Load() - dropped; d != 0 {
+		t.Fatalf("dropped %d records during the cut, want 0", d)
+	}
+	if m := workerEgressGapMarkers.Value() - markers; m != 0 {
+		t.Fatalf("wrote %d gap markers during the cut, want 0", m)
+	}
+}
+
 func TestPostOrSpillWorkerEgressFallsBackToSpill(t *testing.T) {
 	dir := t.TempDir()
 	spill := newWorkerEgressSpiller(dir, "n1") // not started: drained by hand

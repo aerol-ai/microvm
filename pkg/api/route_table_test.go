@@ -169,6 +169,7 @@ var enrollmentRoutes = []string{
 	"GET /v1/cluster/nodes/{id}",
 	"GET /v1/cluster/nodes/{id}/audit-export",
 	"GET /v1/cluster/nodes/{id}/upgrade-prepare",
+	"GET /v1/cluster/sub-ca-renewal",
 	"GET /v1/cluster/upgrade",
 	"GET /v1/whoami",
 	"POST /v1/cluster/join-tokens",
@@ -176,6 +177,7 @@ var enrollmentRoutes = []string{
 	"POST /v1/cluster/nodes/{id}/evacuate",
 	"POST /v1/cluster/nodes/{id}/gone",
 	"POST /v1/cluster/nodes/{id}/upgrade-prepare",
+	"POST /v1/cluster/sub-ca-renewal/certificate",
 	"POST /v1/cluster/upgrade/operator",
 }
 

@@ -38,6 +38,14 @@ func teamQuotaAdmission(ctx context.Context) bool {
 	return v
 }
 
+// TeamQuotaAdmissionMarked reports whether ctx carries the mark that
+// WithTeamQuotaAdmission sets. The create paths' tests read it to pin the
+// mark on a promote that had no reservation: without it, the leader checks
+// neither the team quota nor the create pause for that create.
+func TeamQuotaAdmissionMarked(ctx context.Context) bool {
+	return teamQuotaAdmission(ctx)
+}
+
 // withTeamQuotaReplay marks ctx so the next opUpsertSpec it carries is the
 // boot backfill of what a sandbox already is (QuotaReplay), never refused.
 func withTeamQuotaReplay(ctx context.Context) context.Context {

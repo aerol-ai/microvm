@@ -454,6 +454,9 @@ func TestSetCreateControlOnALeader(t *testing.T) {
 	// promote; the leader refuses that too, before it proposes it.
 	localSpec := &models.CreateSandboxRequest{Image: "alpine:3.20", ImageDistributionMode: models.ImageDistributionLocalOnly}
 	before := c.raft.raft.LastIndex()
+	if TeamQuotaAdmissionMarked(ctx) || !TeamQuotaAdmissionMarked(WithTeamQuotaAdmission(ctx)) {
+		t.Fatal("TeamQuotaAdmissionMarked does not read the mark WithTeamQuotaAdmission sets")
+	}
 	err = c.RecordPlacement(WithTeamQuotaAdmission(ctx), "sb-local-only", localSpec, PlacementSecrets{IncarnationID: "inc-local"})
 	if !errors.Is(err, ErrCreatesPaused) {
 		t.Fatalf("a local-only create's promote while paused = %v, want ErrCreatesPaused", err)

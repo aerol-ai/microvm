@@ -47,6 +47,7 @@ var k8sAlerts = map[string]string{
 	"AerolVMNodeLost":                     "warning",
 	"AerolVMOperatorReconcileErrors":      "warning",
 	"AerolVMServerMaintenanceTooLong":     "warning",
+	"AerolVMCRDsBehind":                   "warning",
 	"AerolVMHeadroomLow":                  "warning",
 	"AerolVMCreatesRefusedNoRoom":         "critical",
 	"AerolVMWorkerDiskHigh":               "warning",
@@ -69,6 +70,7 @@ var k8sAlerts = map[string]string{
 	"AerolVMEdgeCertReadFailing":          "warning",
 	"AerolVMCellUnreachable":              "critical",
 	"AerolVMGatewayCellLinkDown":          "critical",
+	"AerolVMSubCAExpiresSoon":             "warning",
 }
 
 // chartSetupAlerts are the alerts the chart carries as copies of
@@ -77,9 +79,15 @@ var k8sAlerts = map[string]string{
 // TestChartCarriesSetupAlertsAsIs checks each copy against its source.
 var chartSetupAlerts = map[string]bool{
 	"SandboxdRootHelperRefusal":             true,
+	"SandboxdAuditEgressRecordsLost":        true,
 	"SandboxdDataRingRewrapNeeded":          true,
 	"SandboxdDataRingCopyRefused":           true,
 	"SandboxdKeyRevoked":                    true,
+	"SandboxdGatewaySignerNotReady":         true,
+	"SandboxdGatewaySignerReset":            true,
+	"SandboxdGatewayKeysRefused":            true,
+	"SandboxdTokenRecordRefused":            true,
+	"SandboxdTokenRecordsUnchecked":         true,
 	"SandboxdClusterBrakeHeld":              true,
 	"SandboxdClusterNodeUnheardTooLong":     true,
 	"SandboxdClusterGatewayVeto":            true,
@@ -103,6 +111,8 @@ var operatorMetrics = []string{
 	"aerolvm_operator_node_certificates_pending",
 	"aerolvm_operator_cert_renewal_failures_total",
 	"aerolvm_edge_dns_ok",
+	"aerolvm_sub_ca_not_after_seconds",
+	"aerolvm_operator_crd_behind",
 }
 
 // operatorHistograms are operator histograms: their _bucket, _count and
@@ -779,7 +789,8 @@ func helmAtLeast(v string, major, minor int) bool {
 // The operator's metrics the chart's alerts and dashboards read are the
 // ones its code registers: the operator is its own module, outside the
 // cmd/internal/pkg scan that checks sandboxd's. Most are aerolvm_operator_*;
-// aerolvm_edge_dns_ok keeps the name the managed-plane plan gives it.
+// aerolvm_edge_dns_ok keeps the name the managed-plane plan gives it, and
+// aerolvm_sub_ca_not_after_seconds (the customer-CA expiry) is named beside it.
 func TestKubernetesChartOperatorMetricsRegistered(t *testing.T) {
 	root := repoRoot(t)
 	literal := regexp.MustCompile(`"(aerolvm_[a-z0-9_]+)"`)
@@ -1997,6 +2008,10 @@ func TestKubernetesChartEdgeSitePorts(t *testing.T) {
 		sites int
 	}{
 		{"{\n\tadmin localhost:2019\n}\n\nhttps://a.test:8443 {\n\tbind 127.0.0.1\n\thandle {\n\t\trespond 404\n\t}\n}\n", map[int]bool{}, 1},
+		// The admin API on a socket, as install.sh writes it: no site.
+		{"{\n\tadmin unix//run/aerolvm-caddy/admin.sock|0220\n\tauto_https disable_redirects\n}\n\nhttps://a.test {\n\trespond 404\n}\n", map[int]bool{443: true}, 1},
+		// The admin address from the env, as the chart writes it: no site.
+		{"{\n\tadmin {$AEROL_CADDY_ADMIN:localhost:2019}\n\tauto_https disable_redirects\n}\n\nhttps://a.test {\n\trespond 404\n}\n", map[int]bool{443: true}, 1},
 		{"http:// {\n\tredir https://{host}{uri} 308\n}\n", map[int]bool{80: true}, 1},
 		{":8080 {\n\n\trespond 404\n}\n", map[int]bool{8080: true}, 1},
 		{"https://a.test {\n\trespond 404\n}\nhttps://*.a.test:8443 {\n\tbind 127.0.0.1\n}\n", map[int]bool{443: true}, 2},

@@ -9,6 +9,7 @@ import (
 
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/identitywire"
+	"github.com/aerol-ai/microvm/pkg/signing"
 )
 
 var testNow = time.Date(2026, 10, 17, 12, 0, 0, 0, time.UTC)
@@ -44,6 +45,11 @@ func TestTokenRecordValidate(t *testing.T) {
 		{"bad team", func(r *TokenRecord) { r.OwnerRef = "team:Bad_Team" }, false},
 		{"foreign owner", func(r *TokenRecord) { r.OwnerRef = "acct-1" }, false},
 		{"auditor on one team", func(r *TokenRecord) { r.Role = controlplane.RoleAuditor }, false},
+		// A split cell's signature (Phase 4i): opaque here, but never longer
+		// than a signature can be.
+		{"signed", func(r *TokenRecord) { r.Signed = []byte("sig") }, true},
+		{"a signature at the bound", func(r *TokenRecord) { r.Signed = make([]byte, signing.MaxSignedSize) }, true},
+		{"a signature over the bound", func(r *TokenRecord) { r.Signed = make([]byte, signing.MaxSignedSize+1) }, false},
 	}
 	for _, tc := range cases {
 		rec := good.Clone()
@@ -82,6 +88,15 @@ func TestTokenRecordViews(t *testing.T) {
 	clone.SecretHash[0] ^= 0xff
 	if clone.SecretHash[0] == team.SecretHash[0] {
 		t.Fatal("Clone must copy the hash")
+	}
+	team.Signed = []byte("sig")
+	signed := team.Clone()
+	signed.Signed[0] = 'X'
+	if string(team.Signed) != "sig" {
+		t.Fatal("Clone must copy the signature")
+	}
+	if unsigned := (TokenRecord{}).Clone(); unsigned.Signed != nil {
+		t.Fatal("Clone of an unsigned record must stay unsigned")
 	}
 }
 

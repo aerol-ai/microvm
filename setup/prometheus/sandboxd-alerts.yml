@@ -502,6 +502,22 @@ groups:
           description: "aerolvm_audit_events_dropped_total increased in the last 5 minutes. The local audit stream has gap markers; history on this node is incomplete."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md"
 
+      # Privilege mode split only: WASM workers there have no spill folder
+      # (#2056), so a record the ingest answers 503 (its binding check could
+      # not read the sandbox's placement, #2054) is lost with no gap marker.
+      # Critical, unlike SandboxdAuditEventsDropped: nothing in the chain
+      # shows this hole, so the alert is the only trace.
+      - alert: SandboxdAuditEgressRecordsLost
+        expr: increase(aerolvm_audit_ingest_unverified_lost_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          component: secrets-audit
+        annotations:
+          summary: "WASM egress audit records are being lost on this node"
+          description: "aerolvm_audit_ingest_unverified_lost_total increased in the last 5 minutes. In privilege mode split the node could not read a WASM sandbox's placement to check its egress records, and the worker, which has no spill folder in this mode, dropped them. No gap marker is written. The loss stops when placement reads succeed again: fix the link to the cell or the placement reads (aerolvm_audit_ingest_unverified_total rises with them)."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#egress-records-lost-in-split-mode-sandboxdauditegressrecordslost"
+
       # One sandbox is over its per-sandbox egress evidence budget. Not data
       # loss in the gap sense — the refusals are recorded as that sandbox's own
       # rate_limited record — but sustained firing means a tenant is flooding
@@ -761,9 +777,11 @@ groups:
       # The Raft transport requires a server certificate
       # (internal/cluster/raft_peer.go). A certificate that names no role
       # (cluster-sign-node.sh) is still taken while the cluster holds no
-      # record of the node, and counted: this alert says the cluster can
-      # not yet turn on SB_CLUSTER_RAFT_REQUIRE_ROLE. It clears once every
-      # server's certificate names its role.
+      # record of the node, and counted. sandboxd adopt gives each node a
+      # record, which clears this alert, but the certificates name no role
+      # until each node renews its own. So a cleared alert does not mean
+      # SB_CLUSTER_RAFT_REQUIRE_ROLE can be turned on: wait until every
+      # server has logged "cluster: node cert renewed" since adopt.
       - alert: SandboxdClusterRaftLegacyCertificates
         expr: sum by (instance) (increase(aerolvm_cluster_raft_legacy_cert_handshakes_total[1h])) > 0
         for: 1h
@@ -772,7 +790,7 @@ groups:
           component: cluster-mtls
         annotations:
           summary: "A Raft peer's certificate names no role"
-          description: "{{ $labels.instance }} took a Raft connection from a certificate with no role in the last hour (its log names the peer). Run `sandboxd adopt` on the servers so their certificates renew with a role, then set SB_CLUSTER_RAFT_REQUIRE_ROLE=true."
+          description: "{{ $labels.instance }} took a Raft connection from a certificate with no role in the last hour (its log names the peer). Run `sandboxd adopt` on the servers so their certificates renew with a role. Turn on SB_CLUSTER_RAFT_REQUIRE_ROLE only after every server has logged `cluster: node cert renewed` since then (see the runbook)."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#raft-peer-certificates"
 
       # Refused Raft connections, by reason in key: not_server,
@@ -894,6 +912,108 @@ groups:
           summary: "sandboxd does not take the data ring in the operator's Secret"
           description: "{{ $labels.instance }} refused the operator's data ring file: it holds another ring, an older state of this one, or a wrapping this node's key store identity cannot open. The node keeps its own copy while it runs; after a restart it opens the Secret's file, or the wrapping before it only when that holds the same keys, and does not start if neither opens."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#data-ring-copy-refused"
+
+      # A remote cell's gateways sign sandbox tokens with the state in their
+      # signer Secret (plans/managed-sandbox-plane.md 4b). Only a signer
+      # gateway sets aerolvm_gateway_signer, so on every other node this
+      # never fires. A gateway that is not ready signs nothing, and workers
+      # ask another gateway; it never fails the readiness check.
+      - alert: SandboxdGatewaySignerNotReady
+        expr: aerolvm_gateway_signer{key="ready"} == 0
+        for: 10m
+        labels:
+          severity: warning
+          component: key-custody
+        annotations:
+          summary: "a gateway does not sign sandbox tokens"
+          description: "{{ $labels.instance }} has not signed sandbox tokens for 10 minutes: it cannot read or write its signer Secret, or the cell has not said which generation of keys it holds. Workers ask another gateway. If every gateway shows this, no new sandbox token can be made in the cell."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-not-ready"
+
+      # The signer Secret was empty or older than the keys the cell
+      # published: wiped, or put back from an older backup. The gateway
+      # wrote a new state above it, so tokens signed with the lost keys stop
+      # working. Only the gateways write that Secret, so anything else that
+      # changed it is paged at once. A series is born at 1, where increase()
+      # sees no rise, so the second clause fires on a new series.
+      - alert: SandboxdGatewaySignerReset
+        expr: |
+          sum by (instance, key) (increase(aerolvm_gateway_signer_resets_total[15m])) > 0
+          or
+          count by (instance, key) (aerolvm_gateway_signer_resets_total unless aerolvm_gateway_signer_resets_total offset 15m)
+        for: 0m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a gateway found its signer Secret {{ $labels.key }}"
+          description: "{{ $labels.instance }} found the gateways' signer Secret {{ $labels.key }}: it held less than the keys the cell published. The gateway wrote new keys above them, so sandbox tokens signed before stop working. Only the gateways write that Secret: find who changed it."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset"
+
+      # A gateway or worker of a remote cell refused signed key entries or
+      # a revoked-token list: one the data ring did not sign (a key added by
+      # anyone but the gateways, or one signed by a ring key this node does
+      # not hold), or two keys under one key id. The node keeps the keys it
+      # verified and checks no token with the refused one. Or its revoked
+      # list was full and it dropped revocations (revoked_overflow), which
+      # only many Secret wipes or restores within the tokens' lifetimes do.
+      # Paged at once.
+      - alert: SandboxdGatewayKeysRefused
+        expr: |
+          sum by (instance, key) (increase(aerolvm_gateway_keys_refused_total[15m])) > 0
+          or
+          count by (instance, key) (aerolvm_gateway_keys_refused_total unless aerolvm_gateway_keys_refused_total offset 15m)
+        for: 0m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a node refused the gateways' signed keys ({{ $labels.key }})"
+          description: "{{ $labels.instance }} refused the gateways' signed key entries or revoked-token list ({{ $labels.key }}). unverified: the data ring did not sign them. conflict: two keys share one key id. revoked_overflow: its list of revoked API tokens was full, so it dropped the ones that expire soonest, and those tokens work on this node again. Nobody but the gateways can sign an entry or a list that verifies, so treat an unverified one as a security incident until a ring rotation step done out of order is ruled out."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-keys-refused"
+
+      # A gateway or worker of a remote cell refused an API token record the
+      # cell served (internal/identity record_gate.go): no gateway signed it
+      # as it stands (unsigned, unknown_key, bad_signature, changed), it was
+      # signed for another cell (other_cell), or the node has no cell id of
+      # its own (no_cell). The orchestrator, which Aerol runs, serves the
+      # token list, so this is the check that it added or changed no token.
+      # A revoked token the cell still serves is the customer's own revoke
+      # and is not paged; a record the node could not check yet (no_keys,
+      # no_revoked_list) pages below, as an outage. A series is born at 1, where increase() sees no
+      # rise, so the second clause fires on a new series.
+      - alert: SandboxdTokenRecordRefused
+        expr: |
+          sum by (instance, key) (increase(aerolvm_token_record_refused_total{key!~"revoked|no_keys|no_revoked_list"}[15m])) > 0
+          or
+          count by (instance, key) (aerolvm_token_record_refused_total{key!~"revoked|no_keys|no_revoked_list"} unless aerolvm_token_record_refused_total offset 15m)
+        for: 0m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a node refused API token records the cell served ({{ $labels.key }})"
+          description: "{{ $labels.instance }} refused API token records the cell served ({{ $labels.key }}): no gateway signed them as they stand, or they were signed for another cell. Callers with those tokens get 401 on this node. Only the orchestrator serves the token list, so treat it as a security incident unless the runbook's known cause applies."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-record-refused"
+
+      # A gateway or worker of a remote cell refused API token records it
+      # could not check (internal/identity record_gate.go): it has read no
+      # approval key (no_keys) or no signed revoked-token list
+      # (no_revoked_list) from the gateways since it started. It fails
+      # closed, since "nothing revoked" and "not read yet" look the same, so
+      # callers with API tokens get 401 on that node. This is an outage of
+      # the gateways' key feed, not a sign of a bad cell: a healthy cell
+      # never refuses for these after its first read, which a lookup waits
+      # for. Five minutes rides out a gateway restart.
+      - alert: SandboxdTokenRecordsUnchecked
+        expr: sum by (instance, key) (increase(aerolvm_token_record_refused_total{key=~"no_keys|no_revoked_list"}[10m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a node cannot check API token records ({{ $labels.key }})"
+          description: "{{ $labels.instance }} refused API token records it could not check ({{ $labels.key }}): it has read no approval key, or no signed revoked-token list, from the gateways since it started. It fails closed, so callers with API tokens get 401 on this node until a gateway answers it. This is an outage, not a security incident."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
 
   - name: sandboxd.cluster-topology
     interval: 30s
@@ -1665,3 +1785,59 @@ groups:
           summary: "a host's clock stopped syncing to a time source"
           description: "{{ $labels.instance }} stopped syncing its clock to a time source some time ago: the kernel says it is not synced, and its error bound has reached its 16 s cap, which takes about 9 hours from the last sync. The clock drifts meanwhile. On a cell server this matters for fleet tickets: the replay fence holds while the servers' clocks are within 10 seconds of each other. Fix the time source, then check how far the clock drifted."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md#server-clock-not-synced-sandboxdserverclocknotsynced"
+
+  # The cell generation id (internal/cluster cell_generation*.go): a new id
+  # after a restore or a quorum recovery, so nodes tell the restored history
+  # from the one they saw.
+  - name: sandboxd.cell-generation
+    interval: 30s
+    rules:
+      - alert: SandboxdCellGenerationPending
+        expr: max by (instance) (aerolvm_cluster_generation_marker_pending) > 0
+        for: 15m
+        labels:
+          severity: critical
+          component: cell-generation
+        annotations:
+          summary: "a restored server has not written the cell's new generation id"
+          description: "{{ $labels.instance }} has held a cell generation marker for 15 minutes. It wrote the marker at boot after a restore or a quorum recovery. Until the new id commits, this server answers 503 to every node call and changes no Raft membership, so workers and gateways get 503 from it. The most common cause is a restored rollout that is not finalized: the new id needs the cell's active version."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#generation-pending-sandboxdcellgenerationpending"
+      - alert: SandboxdCellGenerationWentBack
+        expr: |
+          sum by (instance) (increase(aerolvm_cluster_generation_refused_total{key="old_id"}[5m])) > 0
+          or
+          count by (instance) (aerolvm_cluster_generation_refused_total{key="old_id"} unless aerolvm_cluster_generation_refused_total{key="old_id"} offset 5m)
+        for: 0m
+        labels:
+          severity: critical
+          component: cell-generation
+        annotations:
+          summary: "the cell answered with a generation id this node held before"
+          description: "{{ $labels.instance }} got a cell generation id it held before. A cell's history only moves forward, so the servers this node reaches are not the ones it confirmed with: two cells answering (split brain), or servers restored without the restore command. The node keeps its id and takes nothing from the cell until it is fixed."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#generation-went-back-sandboxdcellgenerationwentback"
+      - alert: SandboxdCellGenerationUnconfirmed
+        expr: |
+          max by (instance) (aerolvm_cluster_generation_unconfirmed) > 0
+          unless on (instance)
+          max by (instance) (aerolvm_cluster_generation_marker_pending) > 0
+        for: 15m
+        labels:
+          severity: warning
+          component: cell-generation
+        annotations:
+          summary: "a node has not confirmed the cell's generation id for 15 minutes"
+          description: "{{ $labels.instance }} has not confirmed the cell's generation id for 15 minutes. On a worker or gateway, its question to the leader keeps failing, and its calls to the cell get 503 meanwhile. On a server, its database still holds another id than its Raft copy: its self-confirm keeps failing. Either way the paths that would delete sandboxes on the cell's word wait. A server with a pending marker is left out: SandboxdCellGenerationPending covers it."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#generation-unconfirmed-sandboxdcellgenerationunconfirmed"
+      - alert: SandboxdCellGenerationMarkerSkipped
+        expr: |
+          sum by (instance, key) (increase(aerolvm_cluster_generation_marker_skipped_total[1h])) > 0
+          or
+          count by (instance, key) (aerolvm_cluster_generation_marker_skipped_total unless aerolvm_cluster_generation_marker_skipped_total offset 5m)
+        for: 0m
+        labels:
+          severity: warning
+          component: cell-generation
+        annotations:
+          summary: "a restore or quorum recovery gave the cell no new generation id"
+          description: "{{ $labels.instance }} wrote no new cell generation id ({{ $labels.key }}). live_quorum or multi_voter: the restored or recovered configuration lists more than one voter, or not this server alone. stale: a marker was dropped because the history it names is no longer kept. Nodes cannot tell the restored history from the one they saw. Follow the steps for this key in the runbook."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#marker-skipped-sandboxdcellgenerationmarkerskipped"

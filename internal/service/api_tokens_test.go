@@ -749,3 +749,48 @@ func TestEnrollmentTokenSingleNode(t *testing.T) {
 		t.Fatalf("a restart loads the enrollment token: %+v %v", rec, found)
 	}
 }
+
+// Only a remote cell's gateways and workers check the records the cell
+// serves: the same unsigned record is found on a flat cluster's worker and
+// refused on a remote cell's, where the orchestrator that serves it is
+// Aerol's. With remote mode off nothing changes.
+func TestStartAPITokensChecksRecordsOnlyInARemoteCell(t *testing.T) {
+	fc := newFakeTokenCluster()
+	tok, _ := identitywire.NewAPIToken(nil)
+	h := tok.SecretHash()
+	rec := identity.TokenRecord{ID: tok.ID, Name: "w", Role: controlplane.RoleViewer, ExpiresAt: tokenSvcNow.Add(time.Hour), SecretHash: h[:]}
+	fc.rows[rec.ID] = rec
+	for _, tc := range []struct {
+		name   string
+		remote bool
+		found  bool
+	}{
+		{"a flat cluster's worker", false, true},
+		{"a remote cell's worker", true, false},
+	} {
+		worker := newTokenService(t, true)
+		worker.cfg.EnableCluster = true
+		worker.cfg.ClusterOrchestratorRemote = tc.remote
+		worker.cfg.IdentitySyncInterval = time.Hour
+		worker.cluster = fakeTokenWorker{fc}
+		ctx, cancel := context.WithCancel(context.Background())
+		if err := worker.StartAPITokens(ctx); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			_, found, fresh := worker.APITokenLookup().LookupToken(rec.ID)
+			if fresh {
+				if found != tc.found {
+					t.Fatalf("%s: found %v, want %v", tc.name, found, tc.found)
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: the mirror never synced", tc.name)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel()
+	}
+}

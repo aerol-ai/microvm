@@ -29,6 +29,9 @@ import (
 //
 // A placement's spec carries an identity only when a server put it there
 // (peer_proposals.go): a create with an identity goes to a server.
+//
+// None of this runs in a remote cell: there the customer's gateways keep
+// the keys and sign (identity_gateways.go).
 
 // identityServerSealer is the sealer for identity keys on a server that
 // holds the signing record, and nil anywhere else.
@@ -72,7 +75,9 @@ func (s *Service) ServerSigningOn() bool {
 // rotation that makes it sign.
 func (s *Service) UpkeepServerIdentityKeys(ctx context.Context) error {
 	c, ok := s.Cluster().(serverSigningCluster)
-	if !ok || !c.IsLeader() || !s.IdentityEnabled() {
+	if !ok || !c.IsLeader() || !s.IdentityEnabled() || s.identityKeysAtGateways() {
+		// A remote cell's leader is Aerol's: there the gateways keep
+		// the keys (identity_gateways.go).
 		return nil
 	}
 	if _, on := c.ServerSigningRecord(); on {
@@ -150,6 +155,11 @@ func (s *Service) SignIdentityTokenFor(ctx context.Context, peerID string, peerI
 	if !s.IdentityEnabled() {
 		return cluster.IdentityTokenSignResponse{}, ErrIdentityDisabled
 	}
+	if s.identityKeysAtGateways() {
+		// A remote cell's server keeps no identity key: there a gateway
+		// signs (identity_gateways.go).
+		return cluster.IdentityTokenSignResponse{}, ErrIdentityAtGateways
+	}
 	c := s.Cluster()
 	if c == nil {
 		return cluster.IdentityTokenSignResponse{}, ErrServerSigningOff
@@ -158,32 +168,50 @@ func (s *Service) SignIdentityTokenFor(ctx context.Context, peerID string, peerI
 		return cluster.IdentityTokenSignResponse{}, err
 	}
 	p, ok := c.PlacementOf(strings.TrimSpace(req.SandboxID))
-	if !ok || p.IsDeleting() {
-		return cluster.IdentityTokenSignResponse{}, fmt.Errorf("%w: sandbox %s", store.ErrNotFound, req.SandboxID)
-	}
-	if !peerIsServer && (strings.TrimSpace(peerID) == "" || strings.TrimSpace(p.OwnerNodeID) != strings.TrimSpace(peerID)) {
-		return cluster.IdentityTokenSignResponse{}, ErrSignNotOwner
-	}
-	if inc := strings.TrimSpace(req.IncarnationID); inc != "" && inc != strings.TrimSpace(p.IncarnationID) {
-		return cluster.IdentityTokenSignResponse{}, fmt.Errorf("%w: sandbox %s is another lifetime now", store.ErrNotFound, req.SandboxID)
-	}
-	if p.Spec == nil || p.Spec.Identity == nil {
-		return cluster.IdentityTokenSignResponse{}, fmt.Errorf("%w: %s", ErrIdentityNotOnSandbox, req.SandboxID)
-	}
-	// The server's record, not the spec, says the sandbox is confidential:
-	// its owner node cannot clear it (cluster fsm_confidential.go).
-	if p.Confidential {
-		return cluster.IdentityTokenSignResponse{}, fmt.Errorf("%w: %s", ErrSignConfidential, req.SandboxID)
-	}
-	idn := cloudidentity.Request(*p.Spec.Identity).Normalize()
-	if err := s.identityRoleStillAllowed(ctx, p.OwnerRef, idn.RoleTag); err != nil {
+	idn, err := s.identityToSign(ctx, p, ok, peerID, peerIsServer, req)
+	if err != nil {
 		return cluster.IdentityTokenSignResponse{}, err
 	}
 	signer, err := s.currentIdentitySigner(ctx)
 	if err != nil {
 		return cluster.IdentityTokenSignResponse{}, fmt.Errorf("%w: %v", errIdentitySign, err)
 	}
-	tok, err := signer.signer.Issue(cloudidentity.IssueRequest{
+	return s.issueIdentityTokenFor(signer.signer, p, idn)
+}
+
+// identityToSign checks a sign request against the sandbox's placement p
+// (found says there is one) and returns the identity its token carries:
+// the sender owns the sandbox (anyOwner: a server may ask for any), it is
+// the same lifetime, it has an identity, it is not confidential, and the
+// role is still on the owner's allow list.
+func (s *Service) identityToSign(ctx context.Context, p cluster.Placement, found bool, peerID string, anyOwner bool, req cluster.IdentityTokenSignRequest) (cloudidentity.Request, error) {
+	if !found || p.IsDeleting() {
+		return cloudidentity.Request{}, fmt.Errorf("%w: sandbox %s", store.ErrNotFound, req.SandboxID)
+	}
+	if !anyOwner && (strings.TrimSpace(peerID) == "" || strings.TrimSpace(p.OwnerNodeID) != strings.TrimSpace(peerID)) {
+		return cloudidentity.Request{}, ErrSignNotOwner
+	}
+	if inc := strings.TrimSpace(req.IncarnationID); inc != "" && inc != strings.TrimSpace(p.IncarnationID) {
+		return cloudidentity.Request{}, fmt.Errorf("%w: sandbox %s is another lifetime now", store.ErrNotFound, req.SandboxID)
+	}
+	if p.Spec == nil || p.Spec.Identity == nil {
+		return cloudidentity.Request{}, fmt.Errorf("%w: %s", ErrIdentityNotOnSandbox, req.SandboxID)
+	}
+	// The server's record, not the spec, says the sandbox is confidential:
+	// its owner node cannot clear it (cluster fsm_confidential.go).
+	if p.Confidential {
+		return cloudidentity.Request{}, fmt.Errorf("%w: %s", ErrSignConfidential, req.SandboxID)
+	}
+	idn := cloudidentity.Request(*p.Spec.Identity).Normalize()
+	if err := s.identityRoleStillAllowed(ctx, p.OwnerRef, idn.RoleTag); err != nil {
+		return cloudidentity.Request{}, err
+	}
+	return idn, nil
+}
+
+// issueIdentityTokenFor signs p's token for identity idn with signer.
+func (s *Service) issueIdentityTokenFor(signer cloudidentity.Signer, p cluster.Placement, idn cloudidentity.Request) (cluster.IdentityTokenSignResponse, error) {
+	tok, err := signer.Issue(cloudidentity.IssueRequest{
 		Issuer: s.cfg.IdentityIssuerURL, OwnerRef: p.OwnerRef, SandboxID: p.SandboxID,
 		RoleTag: idn.RoleTag, Audience: idn.Audience, Now: s.identityNow(), Rand: s.identity.rand,
 	})

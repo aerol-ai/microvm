@@ -48,6 +48,11 @@ be encoded twice, and cert-manager would trust nothing. */}}
 # Custom domains keep Caddy's on-demand TLS: sandboxd installs that policy
 # over the admin API, as on a VM. Their certificates live in /data, an
 # emptyDir, so they are issued again after the pod is replaced.
+{{- /* Caddy's admin address comes from the edge container's
+AEROL_CADDY_ADMIN (aerolvm.caddyAdminListen), not from this file: the kubelet
+writes a new ConfigMap into running pods too, and a pod an older chart made
+has neither the socket's folder nor the env, so its Caddy keeps the old
+localhost:2019 until the pod is replaced. */}}
 {{- /* In enterprise mode the API goes to sandboxd's public socket, where the
 admin token is refused: on 127.0.0.1 it would count as the pod's own. (A
 template comment: the render with enterprise mode off stays as before.) */}}
@@ -71,7 +76,7 @@ metadata:
 data:
   Caddyfile: |
     {
-    	admin localhost:2019
+    	admin {$AEROL_CADDY_ADMIN:localhost:2019}
     	auto_https disable_redirects
     }
 

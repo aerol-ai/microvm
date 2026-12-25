@@ -36,15 +36,15 @@ import (
 // ops, so a cell's ledger stays empty.
 
 const (
-	opIssueCutoffShare  opCode = 65 // give a holder a share of the grant
-	opAckCutoffShare    opCode = 66 // a holder returned its share, with its records
-	opExpireCutoffShare opCode = 67 // a share's life surely ran out with no ack
-	opCutoffWindow      opCode = 68 // open, mark or close the cut-off window (fsm_cutoff_window.go)
+	opIssueCutoffShare  opCode = 66 // give a holder a share of the grant
+	opAckCutoffShare    opCode = 67 // a holder returned its share, with its records
+	opExpireCutoffShare opCode = 68 // a share's life surely ran out with no ack
+	opCutoffWindow      opCode = 69 // open, mark or close the cut-off window (fsm_cutoff_window.go)
 
 	// cutoffSharesFSMOpsVersion is the build that applies the share and
-	// window ops. A placeholder: the next free number on this branch; it
-	// moves at rebase to the next free one on main.
-	cutoffSharesFSMOpsVersion = 35
+	// window ops. A placeholder: the next free number on main when it was
+	// last merged in; it moves to the next free one when this merges.
+	cutoffSharesFSMOpsVersion = 40
 
 	// cutoffHolderIDLen is a holder id's length: the first 16 bytes of
 	// SHA-256 of the holder's public key, in hex (2.2).

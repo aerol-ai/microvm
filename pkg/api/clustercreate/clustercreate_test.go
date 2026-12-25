@@ -86,6 +86,8 @@ type recordCall struct {
 	sandboxID string
 	spec      *models.CreateSandboxRequest
 	secrets   cluster.PlacementSecrets
+	// quotaAdmit: the promote carried WithTeamQuotaAdmission's mark.
+	quotaAdmit bool
 }
 
 func (s *clusterStub) OwnerOf(_ string) (cluster.OwnerInfo, error) {
@@ -237,7 +239,8 @@ func (s *clusterStub) RecordPlacement(ctx context.Context, sandboxID string, spe
 	if s.onRecord != nil {
 		s.onRecord()
 	}
-	s.recordCalls = append(s.recordCalls, recordCall{sandboxID: sandboxID, spec: spec, secrets: placementSecrets})
+	s.recordCalls = append(s.recordCalls, recordCall{sandboxID: sandboxID, spec: spec, secrets: placementSecrets,
+		quotaAdmit: cluster.TeamQuotaAdmissionMarked(ctx)})
 	if s.placements == nil {
 		s.placements = make(map[string]cluster.Placement)
 	}
@@ -1605,6 +1608,11 @@ func TestCreateOnSelectedNode_LocalCreateWhilePaused(t *testing.T) {
 	}
 	if len(stub.recordCalls) != 1 {
 		t.Fatalf("promotes = %d, want 1", len(stub.recordCalls))
+	}
+	// The mark is what makes the leader check the pause (and the team
+	// quota) on a promote with no reservation; the stub refuses whatever.
+	if !stub.recordCalls[0].quotaAdmit {
+		t.Fatal("the local-only create's promote carries no WithTeamQuotaAdmission mark")
 	}
 	if _, gerr := st.Get(context.Background(), stub.recordCalls[0].sandboxID); !errors.Is(gerr, store.ErrNotFound) {
 		t.Fatalf("the local sandbox after a refused promote: %v, want it rolled back", gerr)
