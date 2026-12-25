@@ -57,25 +57,36 @@ const (
 	// LoadBalancerNotFound: a name does not exist (or has no address):
 	// its load balancer is gone.
 	LoadBalancerNotFound = "LoadBalancerNotFound"
+	// LoadBalancerNotPublic: a name gave addresses that are not public
+	// (private, loopback, link-local, unspecified), which are left out.
+	LoadBalancerNotPublic = "LoadBalancerNotPublic"
 )
 
 // LoadBalancerAddresses looks up load balancer names, A and AAAA, and
-// gives their addresses in Result.Addresses: in their plain form, sorted,
-// each once.
+// gives their public addresses in Result.Addresses: in their plain form,
+// sorted, each once.
 //
 // Known is true when every name gave an answer. A name that does not
 // exist, or has no address, is an answer: its load balancer is gone, and
 // it adds no address, so a report made from the result withdraws it.
 // Known is false when a lookup failed (a timeout, SERVFAIL): the caller
 // keeps what it had, so one bad answer does not drop the edge's records.
-// OK is true when Known and every name gave addresses.
+// OK is true when Known and every name gave public addresses only.
+//
+// An address that is not public, by the rule the cell checks a report
+// with (publicAddr), is left out, and the reason is LoadBalancerNotPublic.
+// A public name never points at one: it comes from an internal load
+// balancer, or from a DNS that answers for public names itself (a DNS
+// firewall, a sinkhole's 0.0.0.0). Either way it is no address of this
+// edge on the internet, so it never goes into a report, and a name with
+// no other address withdraws, as a gone one does.
 //
 // An NLB's DNS leaves out the address of an availability zone whose
 // targets are all unhealthy, and puts it back when they recover. That is
 // fine here: the report follows on the next lookup, and the cell checks
 // each address it is given.
 func LoadBalancerAddresses(ctx context.Context, r Resolver, names []string) Result {
-	var addrs, gone, asked []string
+	var addrs, gone, asked, notPublic []string
 	for _, n := range names {
 		h := canonName(n)
 		asked = append(asked, h)
@@ -88,16 +99,32 @@ func LoadBalancerAddresses(ctx context.Context, r Resolver, names []string) Resu
 			return Result{Reason: LookupFailed, Message: fmt.Sprintf("looking up the load balancer %s: %v", h, err)}
 		}
 		for _, ip := range ips {
-			if a, err := netip.ParseAddr(ip); err == nil && a.Zone() == "" {
+			a, err := netip.ParseAddr(ip)
+			switch {
+			case err != nil:
+			case a.Zone() != "" || !publicAddr(a.Unmap()):
+				notPublic = append(notPublic, a.String())
+			default:
 				addrs = append(addrs, a.Unmap().String())
 			}
 		}
 	}
 	slices.Sort(addrs)
 	addrs = slices.Compact(addrs)
+	var why []string
+	if len(notPublic) > 0 {
+		slices.Sort(notPublic)
+		why = append(why, "the load balancer names "+strings.Join(asked, ", ")+" resolve to addresses that are not public, which no report takes: "+strings.Join(slices.Compact(notPublic), ", "))
+	}
 	if len(gone) > 0 {
-		return Result{Known: true, Reason: LoadBalancerNotFound, Addresses: addrs,
-			Message: "the load balancer name " + strings.Join(gone, ", ") + " does not exist or has no address: its load balancer is gone"}
+		why = append(why, "the load balancer name "+strings.Join(gone, ", ")+" does not exist or has no address: its load balancer is gone")
+	}
+	switch {
+	case len(notPublic) > 0:
+		// First: it is the one a person has to fix.
+		return Result{Known: true, Reason: LoadBalancerNotPublic, Addresses: addrs, Message: strings.Join(why, "; ")}
+	case len(gone) > 0:
+		return Result{Known: true, Reason: LoadBalancerNotFound, Addresses: addrs, Message: strings.Join(why, "; ")}
 	}
 	return Result{Known: true, OK: true, Reason: LoadBalancerResolved, Addresses: addrs,
 		Message: "the load balancer names " + strings.Join(asked, ", ") + " resolve to " + strings.Join(addrs, ", ")}

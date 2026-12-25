@@ -60,8 +60,9 @@ type edgeReportSent struct {
 	report  edgedns.Report
 	at      time.Time
 	outcome edgeOutcome
-	// why is set when this operator withdrew the load balancer itself
-	// (edgeReport): its Warning event goes once for each reason.
+	// why is set when this operator left load balancer addresses out of
+	// the report itself (edgeReport): its Warning event goes once for each
+	// reason.
 	why string
 }
 
@@ -148,8 +149,11 @@ func sameEdgeReport(a, b edgedns.Report) bool {
 // load balancer gave up. A Classic or Application Load Balancer's
 // addresses change while it runs, so this operator reports none for it
 // and says why (why): Aerol's record could point at an address another
-// AWS account now holds. A name from any other cloud goes as it is, and
-// the cell's host zones decide.
+// AWS account now holds. An NLB name's answers that are not public
+// (an internal NLB, or a DNS firewall's) are left out too, with a why:
+// no public report names them. A Service's own IP addresses go as they
+// are, as before, and the cell refuses one that is not public. A name
+// from any other cloud goes as it is, and the cell's host zones decide.
 func (r *ClusterReconciler) edgeReport(ctx context.Context, c *v1.AerolCluster) (rep edgedns.Report, why string, ok bool) {
 	rep = edgedns.Report{Domain: c.Spec.Edge.Domain, Addresses: []string{}}
 	key := dnsJobKey{types.NamespacedName{Namespace: c.Namespace, Name: c.Name}, dnsJobLBAddresses}
@@ -202,6 +206,9 @@ func (r *ClusterReconciler) edgeReport(ctx context.Context, c *v1.AerolCluster) 
 			return edgedns.Report{}, "", false
 		}
 		rep.Addresses = append(rep.Addresses, res.Addresses...)
+		if res.Reason == edgedns.LoadBalancerNotPublic {
+			why = res.Message + ". An internal load balancer cannot serve a public name: give the NLB the scheme internet-facing. If the cluster's DNS answers for public names itself (a DNS firewall), list servers that see the public zone in edge.dnsCheck.nameservers"
+		}
 	default:
 		r.dns().drop(key)
 	}

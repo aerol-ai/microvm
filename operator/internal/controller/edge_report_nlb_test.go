@@ -64,6 +64,19 @@ func TestEdgeReportLoadBalancerAddresses(t *testing.T) {
 		{name: "an NLB not looked up yet", ingress: []corev1.LoadBalancerIngress{{Hostname: reportNLB}}, hosts: map[string][]string{reportNLB: {"3.4.5.6"}}, notRun: true},
 		{name: "a timeout", ingress: []corev1.LoadBalancerIngress{{Hostname: reportNLB}}, err: timeout, asked: true},
 		{name: "SERVFAIL", ingress: []corev1.LoadBalancerIngress{{Hostname: reportNLB}}, err: servfail, asked: true},
+		// An answer that is not public never goes into the report: an
+		// internal NLB's, or a DNS firewall's. With none left, the report
+		// withdraws, and the Warning says what to fix.
+		{name: "an internal NLB", ingress: []corev1.LoadBalancerIngress{{Hostname: reportNLB}}, hosts: map[string][]string{reportNLB: {"10.0.1.5", "10.0.2.6"}},
+			ok: true, want: []string{}, why: "10.0.1.5, 10.0.2.6. An internal load balancer cannot serve a public name", asked: true},
+		{name: "a DNS firewall's sinkhole", ingress: []corev1.LoadBalancerIngress{{Hostname: reportNLB}}, hosts: map[string][]string{reportNLB: {"0.0.0.0"}},
+			ok: true, want: []string{}, why: "edge.dnsCheck.nameservers", asked: true},
+		{name: "an NLB with one private answer", ingress: []corev1.LoadBalancerIngress{{Hostname: reportNLB}}, hosts: map[string][]string{reportNLB: {"3.4.5.6", "10.0.1.5"}},
+			ok: true, want: []string{"3.4.5.6"}, why: "not public, which no report takes: 10.0.1.5", asked: true},
+		// The IP path, for comparison: a private address the Service
+		// publishes goes as it is, as before, and the cell refuses it
+		// (TestReportEdgeStateWhenDue).
+		{name: "a private IP from the Service", ingress: []corev1.LoadBalancerIngress{{IP: "10.0.0.5"}}, ok: true, want: []string{"10.0.0.5"}},
 		// A Classic or Application Load Balancer reports no
 		// address, NLB or not beside it, and nothing is looked up.
 		{name: "a Classic Load Balancer", ingress: []corev1.LoadBalancerIngress{{Hostname: reportCLB}}, ok: true, want: []string{}, why: "Use a Network Load Balancer"},
@@ -208,6 +221,11 @@ func TestReportEdgeStateNLBWithdrawAndKeep(t *testing.T) {
 			dns.set(reportNLB, "3.4.5.6", "44.200.1.2")
 			setLB(corev1.LoadBalancerIngress{Hostname: reportNLB})()
 		}, sent: []string{"3.4.5.6", "44.200.1.2"}},
+		// The NLB is made again as an internal one: its private addresses
+		// never go, the report withdraws, and one Warning says why.
+		{name: "the NLB is internal now: withdraw, one Warning", advance: edgeDNSInterval, edit: func() { dns.set(reportNLB, "10.0.1.5", "10.0.2.6") }, sent: []string{}, event: "Warning EdgeStateRefused"},
+		{name: "still internal: no second Warning", advance: edgeDNSRetry},
+		{name: "internet-facing again", advance: edgeDNSRetry, edit: func() { dns.set(reportNLB, "3.4.5.6", "44.200.1.2") }, sent: []string{"3.4.5.6", "44.200.1.2"}},
 		{name: "the load balancer is gone: withdraw", advance: time.Second, edit: setLB(), sent: []string{}},
 	} {
 		now = now.Add(step.advance)

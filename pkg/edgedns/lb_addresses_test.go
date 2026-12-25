@@ -52,10 +52,11 @@ func TestLoadBalancerAddresses(t *testing.T) {
 		ok     bool
 		reason string
 		want   []string
+		msg    string // in the message, when set
 	}{
 		{name: "A and AAAA, sorted and each once", r: fakeResolver{hosts: map[string][]string{
 			a: {"44.200.1.2", "2600:1f18::5", "3.4.5.6", "::ffff:3.4.5.6"},
-			b: {"44.200.1.2", "fe80::1%eth0", "not an address"},
+			b: {"44.200.1.2", "not an address"},
 		}}, names: []string{a, b}, known: true, ok: true, reason: LoadBalancerResolved, want: []string{"2600:1f18::5", "3.4.5.6", "44.200.1.2"}},
 		{name: "a name written another way", r: fakeResolver{hosts: map[string][]string{a: {"3.4.5.6"}}},
 			names: []string{strings.ToUpper(a) + "."}, known: true, ok: true, reason: LoadBalancerResolved, want: []string{"3.4.5.6"}},
@@ -64,6 +65,13 @@ func TestLoadBalancerAddresses(t *testing.T) {
 		{name: "no such name", r: fakeResolver{}, names: []string{a}, known: true, reason: LoadBalancerNotFound},
 		{name: "no address", r: fakeResolver{hosts: map[string][]string{a: {}}}, names: []string{a}, known: true, reason: LoadBalancerNotFound},
 		{name: "one of two gone", r: fakeResolver{hosts: map[string][]string{b: {"3.4.5.6"}}}, names: []string{a, b}, known: true, reason: LoadBalancerNotFound, want: []string{"3.4.5.6"}},
+		// An address that is not public never goes into a report: an
+		// internal NLB's, or a DNS firewall's answer for a public name.
+		{name: "an internal NLB", r: fakeResolver{hosts: map[string][]string{a: {"10.0.1.5", "10.0.2.6"}}}, names: []string{a}, known: true, reason: LoadBalancerNotPublic, msg: "not public, which no report takes: 10.0.1.5, 10.0.2.6"},
+		{name: "a sinkhole", r: fakeResolver{hosts: map[string][]string{a: {"0.0.0.0", "::"}}}, names: []string{a}, known: true, reason: LoadBalancerNotPublic, msg: "0.0.0.0"},
+		{name: "public and not", r: fakeResolver{hosts: map[string][]string{a: {"3.4.5.6", "127.0.0.1", "::1", "fe80::1%eth0", "169.254.1.1", "100.64.0.1", "::ffff:10.0.0.1", "192.0.2.7", "10.0.0.1", "2600:1f18::9%eth0"}}},
+			names: []string{a}, known: true, reason: LoadBalancerNotPublic, want: []string{"3.4.5.6"}, msg: "10.0.0.1, 100.64.0.1, 127.0.0.1, 169.254.1.1, 192.0.2.7, 2600:1f18::9%eth0, ::1, ::ffff:10.0.0.1, fe80::1%eth0"},
+		{name: "not public, and one gone", r: fakeResolver{hosts: map[string][]string{b: {"10.0.0.1"}}}, names: []string{a, b}, known: true, reason: LoadBalancerNotPublic, msg: "; the load balancer name " + a + " does not exist"},
 		// A lookup that failed tells nothing: the caller keeps what it had.
 		{name: "a timeout", r: fakeResolver{hosts: map[string][]string{a: {"3.4.5.6"}},
 			errs: map[string]error{b: &net.DNSError{Err: "i/o timeout", Name: b, IsTimeout: true}}}, names: []string{a, b}, reason: LookupFailed},
@@ -71,7 +79,7 @@ func TestLoadBalancerAddresses(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := LoadBalancerAddresses(ctx, tc.r, tc.names)
-			if got.Known != tc.known || got.OK != tc.ok || got.Reason != tc.reason || !slices.Equal(got.Addresses, tc.want) || got.Message == "" {
+			if got.Known != tc.known || got.OK != tc.ok || got.Reason != tc.reason || !slices.Equal(got.Addresses, tc.want) || got.Message == "" || !strings.Contains(got.Message, tc.msg) {
 				t.Fatalf("LoadBalancerAddresses = %+v, want known %v ok %v %s %q", got, tc.known, tc.ok, tc.reason, tc.want)
 			}
 		})

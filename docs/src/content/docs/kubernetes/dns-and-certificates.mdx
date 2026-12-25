@@ -118,7 +118,7 @@ What each annotation does:
 
 - `aws-load-balancer-type: external`: the AWS Load Balancer Controller makes an NLB for the Service.
 - `aws-load-balancer-nlb-target-type: ip`: the NLB sends traffic straight to the gateway pods.
-- `aws-load-balancer-scheme: internet-facing`: the NLB gets public addresses. The default is `internal`, and the orchestrator refuses private addresses.
+- `aws-load-balancer-scheme: internet-facing`: the NLB gets public addresses. The default is `internal`, and the operator never sends a private address.
 - `aws-load-balancer-subnets`: the public subnets, one in each zone.
 - `aws-load-balancer-eip-allocations`: your Elastic IPs, one for each subnet. List as many as there are subnets.
 
@@ -134,6 +134,7 @@ What the operator sends as the NLB changes:
 | Every target in one zone fails its health check | The addresses the NLB's DNS still gives. The NLB leaves that zone's address out until its targets are healthy again, and the next report puts it back. |
 | The NLB is deleted, or the Service has no load balancer any more | No address. Aerol removes the records, so none is left pointing at an address the NLB gave up. |
 | A lookup fails (a timeout, `SERVFAIL`) | Nothing. Aerol keeps the last report, so the records stay. |
+| The name gives addresses that are not public: an internal NLB, or a DNS firewall that answers for public names | Only its public addresses. With none, no address, so Aerol removes the records. A Warning `EdgeStateRefused` names the addresses and says what to fix. |
 
 ## Choose where the certificate comes from
 
