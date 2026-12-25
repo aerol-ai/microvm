@@ -166,6 +166,25 @@ func TestCutoffShareIssue(t *testing.T) {
 	if len(h.ledger().issued) != 2 {
 		t.Fatal("removing the grant dropped shares that are out")
 	}
+
+	// A share needs room in every resource: sandboxes left with no vCPU,
+	// or no memory, left is no room.
+	for _, tc := range []struct {
+		name  string
+		first CutoffAmount
+	}{
+		{"no vCPU left", csAmount(5, 40000, 1024)},
+		{"no memory left", csAmount(5, 1000, 81920)},
+	} {
+		h := newCSFSM(t)
+		gid := h.grant(20)
+		if r := h.issue(1, gid, tc.first); !r.Changed {
+			t.Fatalf("%s: first share = %+v", tc.name, r)
+		}
+		if r := h.issue(2, gid, csAmount(5, 1000, 1024)); r.Changed || r.Refused != cutoffRefusedNoRoom {
+			t.Fatalf("%s: second share = %+v, want no_room", tc.name, r)
+		}
+	}
 }
 
 // TestCutoffShareAck: an ack names the holder's share, its records are at
