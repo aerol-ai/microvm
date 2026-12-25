@@ -649,7 +649,9 @@ func (r *ClusterReconciler) enrollByHand(ctx context.Context, c *v1.AerolCluster
 		why, c.Namespace, name, subCAKeyCSR, subCAKeySigned)
 	signed := s.Data[subCAKeySigned]
 	if len(signed) == 0 {
-		r.enrollEvent(c, "enroll-by-hand/"+why, corev1.EventTypeWarning, "SubCAEnrollmentNeedsSigning", ask)
+		// Keyed by the CSR too: a new request (a re-issued token) during
+		// the wait is told again, as the person must sign the new one.
+		r.enrollEvent(c, "enroll-by-hand/"+csrID(csrPEM)+"/"+why, corev1.EventTypeWarning, "SubCAEnrollmentNeedsSigning", ask)
 		return nil, ask, nil
 	}
 	issued, err := subcawire.ParseChain(string(signed))

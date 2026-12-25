@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -92,11 +93,53 @@ func (g *enrollRig) keepSubCA(t *testing.T) {
 	}
 }
 
-// pass runs one enrollment pass, a minute after the last.
+// pass runs one enrollment pass, a minute after the last. Every pass
+// checks that the status it wrote holds no token or credential.
 func (g *enrollRig) pass(t *testing.T) (bool, time.Duration) {
 	t.Helper()
 	g.now = g.now.Add(time.Minute)
-	return g.r.reconcileEnrollment(context.Background(), g.c)
+	ready, after := g.r.reconcileEnrollment(context.Background(), g.c)
+	st, err := json.Marshal(g.c.Status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.noSecretIn(t, "the status", string(st))
+	return ready, after
+}
+
+// events drains the recorder, and checks that no event holds a token or
+// a credential.
+func (g *enrollRig) events(t *testing.T) []string {
+	t.Helper()
+	ev := subCAEvents(g.r)
+	g.noSecretIn(t, "an event", strings.Join(ev, "\n"))
+	return ev
+}
+
+// noSecretIn fails if text holds a token the cell was given (the console's,
+// and whatever its token Secret holds now), or the credential or the
+// acme-dns password the service has for one. Values under 6 bytes are
+// left out: a test's "cred" or "p" would match ordinary words.
+func (g *enrollRig) noSecretIn(t *testing.T, where, text string) {
+	t.Helper()
+	toks := []string{enrollToken}
+	if s, err := getSecret(g.cl, "enroll-token"); err == nil {
+		toks = append(toks, strings.TrimSpace(string(s.Data[EnrollmentTokenKey])))
+	}
+	secrets := toks
+	for _, tok := range toks {
+		if e, ok := g.svc.Get(tok); ok {
+			secrets = append(secrets, e.Credential)
+			if e.ACMEDNS != nil {
+				secrets = append(secrets, e.ACMEDNS.Password)
+			}
+		}
+	}
+	for _, s := range secrets {
+		if len(s) >= 6 && strings.Contains(text, s) {
+			t.Fatalf("%s holds a secret (%d bytes): %s", where, len(s), text)
+		}
+	}
 }
 
 func (g *enrollRig) enrolled(t *testing.T) *metav1.Condition {
@@ -140,7 +183,7 @@ func TestEnrollmentByHand(t *testing.T) {
 	if cond := g.enrolled(t); cond.Status != metav1.ConditionFalse || cond.Reason != "CSRHandedOut" || !strings.Contains(cond.Message, "subCAIssuerRef is not set") {
 		t.Fatalf("waiting for a person: %+v", cond)
 	}
-	if ev := subCAEvents(g.r); len(ev) != 1 || !strings.Contains(ev[0], "SubCAEnrollmentNeedsSigning") || !strings.Contains(ev[0], "no name limits") {
+	if ev := g.events(t); len(ev) != 1 || !strings.Contains(ev[0], "SubCAEnrollmentNeedsSigning") || !strings.Contains(ev[0], "no name limits") {
 		t.Fatalf("events = %v", ev)
 	}
 	if g.urls[0] != "https://enroll.aerol.example/" {
@@ -175,7 +218,7 @@ func TestEnrollmentByHand(t *testing.T) {
 	if cond := g.enrolled(t); cond.Reason != "SignedSubCABack" {
 		t.Fatalf("after the sign-back: %+v", cond)
 	}
-	if ev := subCAEvents(g.r); len(ev) != 1 || !strings.Contains(ev[0], "SubCAEnrollmentSigned") {
+	if ev := g.events(t); len(ev) != 1 || !strings.Contains(ev[0], "SubCAEnrollmentSigned") {
 		t.Fatalf("events = %v", ev)
 	}
 
@@ -215,7 +258,7 @@ func TestEnrollmentByHand(t *testing.T) {
 	if cond := g.enrolled(t); cond.Status != metav1.ConditionTrue || callsOf(g.svc) != calls {
 		t.Fatalf("after the token went: %+v, calls %d → %d", cond, calls, callsOf(g.svc))
 	}
-	if ev := subCAEvents(g.r); len(ev) != 0 {
+	if ev := g.events(t); len(ev) != 0 {
 		t.Fatalf("events after Linked = %v", ev)
 	}
 }
@@ -250,12 +293,12 @@ func TestEnrollmentThroughTheIssuer(t *testing.T) {
 	if cond := g.enrolled(t); cond.Reason != "CSRHandedOut" || !strings.Contains(cond.Message, "waits for CertificateRequest") {
 		t.Fatalf("waiting: %+v", cond)
 	}
-	if ev := subCAEvents(g.r); len(ev) != 1 || !strings.Contains(ev[0], "SubCAEnrollmentWaits") || !strings.Contains(ev[0], "cmctl approve") {
+	if ev := g.events(t); len(ev) != 1 || !strings.Contains(ev[0], "SubCAEnrollmentWaits") || !strings.Contains(ev[0], "cmctl approve") {
 		t.Fatalf("waits: %v", ev)
 	}
 	setCR(t, g.cl, cr, []any{cond("Approved", "True", "policy")}, "")
 	g.pass(t)
-	if ev := subCAEvents(g.r); len(ev) != 0 {
+	if ev := g.events(t); len(ev) != 0 {
 		t.Fatalf("approved, issuing: %v", ev)
 	}
 	sub := g.signed(t, nil)
@@ -268,6 +311,15 @@ func TestEnrollmentThroughTheIssuer(t *testing.T) {
 	if _, err := getSecret(g.cl, SubCAEnrollmentSecret(g.c.Name)); !apierrors.IsNotFound(err) {
 		t.Fatalf("the person's Secret: %v", err)
 	}
+	g.svc.Start(enrollToken, "cred-from-the-issuer-run", "")
+	if ready, _ := g.pass(t); !ready {
+		t.Fatal("CellStarting: not ready")
+	}
+	g.svc.Link(enrollToken)
+	if ready, _ := g.pass(t); !ready || g.enrolled(t).Reason != "Linked" {
+		t.Fatalf("Linked: ready %v, %+v", ready, g.enrolled(t))
+	}
+	g.events(t)
 }
 
 func getSecret(cl client.Client, name string) (*corev1.Secret, error) {
@@ -353,7 +405,7 @@ func TestEnrollmentRefusals(t *testing.T) {
 			if cond.Status != metav1.ConditionFalse || cond.Reason != tc.reason || !strings.Contains(cond.Message, tc.want) {
 				t.Fatalf("condition = %+v, want %s with %q", cond, tc.reason, tc.want)
 			}
-			ev := subCAEvents(g.r)
+			ev := g.events(t)
 			if tc.event != "" && (len(ev) != 1 || !strings.Contains(ev[0], tc.event)) {
 				t.Fatalf("events = %v, want one %s", ev, tc.event)
 			}
@@ -393,7 +445,7 @@ func TestEnrollmentKeepsTheLoginOnly(t *testing.T) {
 		if string(d["password"]) != login.Password || string(d["fulldomain"]) != login.FullDomain || string(d["username"]) != "u-1" || string(d["subdomain"]) != "s-1" {
 			t.Fatalf("login Secret = %v", d)
 		}
-		all := strings.Join(subCAEvents(g.r), "\n") + g.c.Status.Enrollment.State + g.c.Status.Enrollment.OrchestratorPin
+		all := strings.Join(g.events(t), "\n") + g.c.Status.Enrollment.State + g.c.Status.Enrollment.OrchestratorPin
 		for _, cd := range g.c.Status.Conditions {
 			all += cd.Message + cd.Reason
 		}
@@ -558,7 +610,7 @@ func TestEnrollmentWithNoPathLength(t *testing.T) {
 	if e, _ := g.svc.Get(enrollToken); e.State != enrollwire.StateSignedSubCABack {
 		t.Fatalf("state = %s", e.State)
 	}
-	if ev := subCAEvents(g.r); len(ev) != 1 || !strings.HasPrefix(ev[0], "Warning SubCAEnrollmentSigned") || !strings.Contains(ev[0], "no path length limit") {
+	if ev := g.events(t); len(ev) != 1 || !strings.HasPrefix(ev[0], "Warning SubCAEnrollmentSigned") || !strings.Contains(ev[0], "no path length limit") {
 		t.Fatalf("events = %v", ev)
 	}
 	g.svc.Start(enrollToken, "cred", "")
@@ -584,7 +636,7 @@ func TestEnrollmentTokenAfterLink(t *testing.T) {
 	for range 2 {
 		g.pass(t)
 	}
-	if ev := subCAEvents(g.r); len(ev) != 0 {
+	if ev := g.events(t); len(ev) != 0 {
 		t.Fatalf("the traded token, after Linked: %v", ev)
 	}
 	s, _ := getSecret(g.cl, "enroll-token")
@@ -598,7 +650,7 @@ func TestEnrollmentTokenAfterLink(t *testing.T) {
 			t.Fatal("not ready")
 		}
 	}
-	if ev := subCAEvents(g.r); len(ev) != 1 || !strings.HasPrefix(ev[0], "Normal EnrollmentTokenIgnored") || strings.Contains(ev[0], "tok-console-2") {
+	if ev := g.events(t); len(ev) != 1 || !strings.HasPrefix(ev[0], "Normal EnrollmentTokenIgnored") || strings.Contains(ev[0], "tok-console-2") {
 		t.Fatalf("events = %v", ev)
 	}
 	if callsOf(g.svc) != calls {
@@ -658,7 +710,7 @@ func TestEnrollmentCallFailures(t *testing.T) {
 		if cond := g.enrolled(t); cond.Reason != "SubCARefused" || !strings.Contains(cond.Message, "does not end at the root") || !strings.Contains(cond.Message, "then delete Secret prod-orchestrator-sub-ca") {
 			t.Fatalf("condition = %+v", cond)
 		}
-		if ev := subCAEvents(g.r); len(ev) != 1 || !strings.Contains(ev[0], "EnrollmentRefused") {
+		if ev := g.events(t); len(ev) != 1 || !strings.Contains(ev[0], "EnrollmentRefused") {
 			t.Fatalf("events = %v", ev)
 		}
 	})
@@ -786,4 +838,82 @@ func TestEnrollmentLeavesOthersSecrets(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A re-issued token hands out a new CSR while a person signs by hand:
+// the Secret starts again with the new CSR, the certificate signed for
+// the old one goes, nothing is handed back, and the person is told.
+func TestEnrollmentByHandNewCSR(t *testing.T) {
+	g := newEnrollRig(t, nil)
+	g.pass(t)
+	if ev := g.events(t); len(ev) != 1 || !strings.Contains(ev[0], "SubCAEnrollmentNeedsSigning") {
+		t.Fatalf("events = %v", ev)
+	}
+	s, _ := getSecret(g.cl, SubCAEnrollmentSecret(g.c.Name))
+	s.Data[subCAKeySigned] = []byte(g.signed(t, nil))
+	if err := g.cl.Update(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	p2 := enrolltest.NewPKI(t)
+	g.svc.Add("tok-console-2", enrolltest.Enrollment{State: enrollwire.StateCSRHandedOut, CSR: p2.CSR})
+	tok, _ := getSecret(g.cl, "enroll-token")
+	tok.Data[EnrollmentTokenKey] = []byte("tok-console-2")
+	if err := g.cl.Update(context.Background(), tok); err != nil {
+		t.Fatal(err)
+	}
+	if ready, _ := g.pass(t); ready {
+		t.Fatal("ready")
+	}
+	d := secretData(t, g.cl, SubCAEnrollmentSecret(g.c.Name))
+	if string(d[subCAKeyCSR]) != p2.CSR || len(d[subCAKeySigned]) != 0 {
+		t.Fatalf("the Secret kept the old request: csr is the new one %v, signed %d bytes", string(d[subCAKeyCSR]) == p2.CSR, len(d[subCAKeySigned]))
+	}
+	for _, tk := range []string{enrollToken, "tok-console-2"} {
+		if e, _ := g.svc.Get(tk); e.Back != nil {
+			t.Fatalf("handed back under %s: %+v", tk, e.Back)
+		}
+	}
+	if cond := g.enrolled(t); cond.Reason != "CSRHandedOut" || !strings.Contains(cond.Message, "signed by a person") {
+		t.Fatalf("condition = %+v", cond)
+	}
+	if ev := g.events(t); len(ev) != 1 || !strings.Contains(ev[0], "SubCAEnrollmentNeedsSigning") {
+		t.Fatalf("the new request was not told: %v", ev)
+	}
+}
+
+// A kept sub-CA that no longer passes (here its end is past) is not
+// handed back: the root signs again, and the new one replaces it.
+func TestEnrollmentSignsAgainForABadKeptSubCA(t *testing.T) {
+	g := newEnrollRig(t, nil)
+	stale := g.signed(t, func(c *x509.Certificate) {
+		c.NotBefore, c.NotAfter = time.Now().Add(-48*time.Hour), time.Now().Add(-time.Hour)
+	})
+	if err := g.cl.Create(context.Background(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: OrchestratorSubCASecret(g.c.Name), Namespace: testNS},
+		Data: map[string][]byte{SubCAKeyCertificate: []byte(stale)}}); err != nil {
+		t.Fatal(err)
+	}
+	g.pass(t)
+	if e, _ := g.svc.Get(enrollToken); e.Back != nil {
+		t.Fatalf("the stale sub-CA was handed back: %+v", e.Back)
+	}
+	if cond := g.enrolled(t); cond.Reason != "CSRHandedOut" || !strings.Contains(cond.Message, "signed by a person") {
+		t.Fatalf("not asked to sign again: %+v", cond)
+	}
+	if string(secretData(t, g.cl, SubCAEnrollmentSecret(g.c.Name))[subCAKeyCSR]) != g.p.CSR {
+		t.Fatal("no request for a person")
+	}
+	fresh := g.signed(t, nil)
+	s, _ := getSecret(g.cl, SubCAEnrollmentSecret(g.c.Name))
+	s.Data[subCAKeySigned] = []byte(fresh)
+	if err := g.cl.Update(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	g.pass(t)
+	if e, _ := g.svc.Get(enrollToken); e.State != enrollwire.StateSignedSubCABack || e.Back.Certificate != fresh {
+		t.Fatalf("the service got %+v", e.Back)
+	}
+	if got := string(secretData(t, g.cl, OrchestratorSubCASecret(g.c.Name))[SubCAKeyCertificate]); got != fresh {
+		t.Fatal("the kept sub-CA was not replaced")
+	}
+	g.events(t)
 }
