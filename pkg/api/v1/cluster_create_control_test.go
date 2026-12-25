@@ -31,7 +31,12 @@ func (c *createControlStubCluster) Leader() string {
 }
 
 func (c *createControlStubCluster) CreateControlStatus() cluster.CreateControlStatus {
-	return cluster.CreateControlStatus{CreateControl: cluster.CreateControl{Version: 7, Paused: true, PauseReason: "db migration"}, Link: true}
+	return cluster.CreateControlStatus{CreateControl: cluster.CreateControl{Version: 7, Paused: true, PauseReason: "db migration"}, Link: true,
+		CutoffSharesStatus: cluster.CutoffSharesStatus{
+			Shares:      []cluster.CutoffShareView{{State: "issued", HolderID: "0123456789abcdef0123456789abcdef", GatewayID: "gw-1", GrantID: 5, ShareSeq: 6}},
+			Outstanding: &cluster.CutoffOutstanding{CutoffAmountView: cluster.CutoffAmountView{Sandboxes: 4, VCPU: 2.5, MemoryMB: 4096}},
+		},
+		CutoffWindow: &cluster.CutoffWindowStatus{Open: true, SawCut: true, OpenedIndex: 6, Tombstones: 3}}
 }
 
 func (c *createControlStubCluster) SetCreateControl(_ context.Context, by cluster.BrakeActor, ch cluster.CreateControlChange) (cluster.CreateControlStatus, error) {
@@ -115,6 +120,20 @@ func TestClusterCreateControlRoutes(t *testing.T) {
 				var st cluster.CreateControlStatus
 				if err := json.Unmarshal(rr.Body.Bytes(), &st); err != nil || st.Version != 7 || !st.Paused || !st.Link {
 					t.Fatalf("status body = %s %v", rr.Body.String(), err)
+				}
+				// The cut-off shares sit next to the record, as the
+				// design note's GET shape has them.
+				var top map[string]json.RawMessage
+				if err := json.Unmarshal(rr.Body.Bytes(), &top); err != nil {
+					t.Fatal(err)
+				}
+				for _, key := range []string{"shares", "outstanding", "cutoff_window"} {
+					if _, ok := top[key]; !ok {
+						t.Fatalf("no %q in the status body %s", key, rr.Body.String())
+					}
+				}
+				if len(st.Shares) != 1 || st.Outstanding == nil || st.Outstanding.VCPU != 2.5 || st.CutoffWindow == nil || st.CutoffWindow.Tombstones != 3 {
+					t.Fatalf("status ledger = %+v %+v %+v", st.Shares, st.Outstanding, st.CutoffWindow)
 				}
 			case "pause":
 				s := tc.c.(*createControlStubCluster)

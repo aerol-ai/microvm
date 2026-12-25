@@ -22,9 +22,10 @@ type fakeCreateControl struct {
 	reason  string
 	grant   json.RawMessage
 	link    bool
-	garbled bool // answer the GET with JSON of the wrong shape
-	bump    bool // change the record between the CLI's GET and its PUT
-	failGet int  // answer the GET with this status
+	garbled bool           // answer the GET with JSON of the wrong shape
+	bump    bool           // change the record between the CLI's GET and its PUT
+	failGet int            // answer the GET with this status
+	ledger  map[string]any // the cut-off share fields to add to the answer
 	puts    []string
 	bodies  []map[string]any
 }
@@ -36,6 +37,9 @@ func (f *fakeCreateControl) status() map[string]any {
 	}
 	if len(f.grant) > 0 {
 		st["grant"] = f.grant
+	}
+	for k, v := range f.ledger {
+		st[k] = v
 	}
 	if f.version > 0 {
 		st["by"], st["at"] = "Ana Admin (tok_1)", "2026-12-25T08:00:00Z"
@@ -210,6 +214,45 @@ func TestCreateControlVerb(t *testing.T) {
 	for _, args := range [][]string{{"create-control"}, {"create-control", "resume"}} {
 		if code := h.run(args...); code != exitError {
 			t.Fatalf("%v = %s", args, h.transcript(code))
+		}
+	}
+}
+
+// The cut-off shares, U and the open window are printed when the server
+// has them, and a pause never sends them back.
+func TestCreateControlShowsCutoffShares(t *testing.T) {
+	f := &fakeCreateControl{link: true, version: 9,
+		grant: json.RawMessage(`{"data_plane":"dp-eu","sandboxes":20,"vcpu":40,"memory_mb":81920,"life_seconds":3600}`),
+		ledger: map[string]any{
+			"shares":        []map[string]any{{"state": "issued"}, {"state": "issued"}, {"state": "unknown"}},
+			"outstanding":   map[string]any{"sandboxes": 12, "vcpu": 6.5, "memory_mb": 12288, "unsettled_records": 4},
+			"cutoff_window": map[string]any{"open": true, "saw_cut": true, "opened_index": 41, "tombstones": 37, "filter_tombstones": 5},
+		}}
+	srv := httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(srv.Close)
+	h := newHarness(t)
+	h.env["SB_API_URL"] = srv.URL
+	if code := h.run("create-control"); code != exitOK {
+		t.Fatal(h.transcript(code))
+	}
+	for _, want := range []string{
+		"cut-off shares: 2 out, 1 expired with spend unknown; counted against the grant: 12 sandboxes, 6.5 vCPU, 12288 MB; 4 cut-off creates not yet settled",
+		"cut-off window: open since version 41, a cut was seen; 37 tombstones, 5 more in the filter",
+	} {
+		if !strings.Contains(h.stdout.String(), want) {
+			t.Fatalf("no %q in\n%s", want, h.stdout.String())
+		}
+	}
+	f.ledger["cutoff_window"] = map[string]any{"open": true, "opened_index": 41, "tombstones": 0}
+	if code := h.run("create-control", "pause", "--reason", "db migration"); code != exitOK {
+		t.Fatal(h.transcript(code))
+	}
+	if !strings.Contains(h.stdout.String(), "cut-off window: open since version 41, no cut seen yet; 0 tombstones\n") {
+		t.Fatalf("pause output:\n%s", h.stdout.String())
+	}
+	for _, key := range []string{"shares", "outstanding", "cutoff_window"} {
+		if _, ok := f.bodies[0][key]; ok {
+			t.Fatalf("the pause sent %q back: %+v", key, f.bodies[0])
 		}
 	}
 }
