@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"expvar"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/raft"
@@ -260,6 +262,35 @@ func (c *Cluster) APITokenChanges(since uint64) (identity.TokenChanges, bool) {
 		return identity.TokenChanges{Changes: []identity.TokenChange{}, Resnapshot: true}, true
 	}
 	return c.fsm.apiTokens().changesSince(since)
+}
+
+// apiTokenPageReadsMax bounds the token page reads one server serves at
+// once (plans/cell-generation-id.md, section 10 item 2). After a restore
+// every worker walks the whole token list; past the bound a read gets 503
+// with Retry-After, and the agent asks the next server, or the mirror tries
+// again inside its spread. It counts page reads, not walks: a walk is many
+// reads with nothing tying them together on the server, and what costs the
+// server is the pages it encodes at once (at most 2,000 tokens, about
+// 820 KB, each). A var for tests.
+var apiTokenPageReadsMax int64 = 32
+
+// apiTokenPageBusy counts the page reads a server refused at the bound.
+var apiTokenPageBusy = expvar.NewInt("aerolvm_cluster_token_page_busy_total")
+
+// BeginAPITokenPageRead takes one of this server's page-read slots. ok
+// false: the server is at apiTokenPageReadsMax and the caller answers 503.
+// done gives the slot back; a second call does nothing.
+func (c *Cluster) BeginAPITokenPageRead() (done func(), ok bool) {
+	if c == nil {
+		return func() {}, true
+	}
+	if c.tokenPageReads.Add(1) > apiTokenPageReadsMax {
+		c.tokenPageReads.Add(-1)
+		apiTokenPageBusy.Add(1)
+		return func() {}, false
+	}
+	var once sync.Once
+	return func() { once.Do(func() { c.tokenPageReads.Add(-1) }) }, true
 }
 
 // APITokenPage serves one page of a mirror's page walk.

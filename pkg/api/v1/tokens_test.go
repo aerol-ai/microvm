@@ -105,6 +105,17 @@ type tokenFeedCluster struct {
 	writeErr error
 	changed  bool
 	writes   int
+	// busy plays a server at its page-read bound; pageDone counts the
+	// slots given back.
+	busy     bool
+	pageDone int
+}
+
+func (c *tokenFeedCluster) BeginAPITokenPageRead() (func(), bool) {
+	if c.busy {
+		return func() {}, false
+	}
+	return func() { c.pageDone++ }, true
 }
 
 // AuditCallerWritesAllowed: every server runs a build that records callers.
@@ -230,6 +241,16 @@ func TestV1TokensClusterInternal(t *testing.T) {
 	if rr := page("?limit=x"); rr.Code != http.StatusBadRequest {
 		t.Fatalf("bad limit: %d", rr.Code)
 	}
+	if stub.pageDone != 1 {
+		t.Fatalf("page slots given back = %d, want 1 (a bad request takes none)", stub.pageDone)
+	}
+	// At the bound (plans/cell-generation-id.md, section 10 item 2): a 503
+	// with Retry-After, never an empty page.
+	stub.busy = true
+	if rr := page("?after=tok_a"); rr.Code != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") != apiTokenPageRetryAfter {
+		t.Fatalf("a busy server: %d, Retry-After %q", rr.Code, rr.Header().Get("Retry-After"))
+	}
+	stub.busy = false
 
 	// A node without the token FSM (a worker, or single node) serves none.
 	plain := newClusterInternalHandler(t)

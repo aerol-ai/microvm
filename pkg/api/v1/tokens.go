@@ -224,6 +224,16 @@ type apiTokenFeed interface {
 	APITokenPage(after string, limit int) identity.TokenPage
 }
 
+// apiTokenPageLimiter is a server's bound on token page reads in flight
+// (Cluster.BeginAPITokenPageRead).
+type apiTokenPageLimiter interface {
+	BeginAPITokenPageRead() (done func(), ok bool)
+}
+
+// apiTokenPageRetryAfter is the Retry-After on a page read refused at the
+// bound: short, since the agent tries the next server first anyway.
+const apiTokenPageRetryAfter = "2"
+
 // servesTokenState reports whether this node holds the token FSM (a Raft
 // server). A worker answering the feed would hand out its own empty view.
 func servesTokenState(h *handlers) bool {
@@ -273,6 +283,16 @@ func (h *handlers) clusterInternalAPITokenPage(w http.ResponseWriter, r *http.Re
 			return
 		}
 		limit = v
+	}
+	// The slot is held through the encode: that is the cost it bounds.
+	if lim, ok := feed.(apiTokenPageLimiter); ok {
+		done, ok := lim.BeginAPITokenPageRead()
+		if !ok {
+			w.Header().Set("Retry-After", apiTokenPageRetryAfter)
+			apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: this server is serving too many token page reads; try again")
+			return
+		}
+		defer done()
 	}
 	apihttp.WriteJSON(w, http.StatusOK, feed.APITokenPage(strings.TrimSpace(q.Get("after")), limit))
 }

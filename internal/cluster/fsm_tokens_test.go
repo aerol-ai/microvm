@@ -6,6 +6,7 @@ import (
 	"encoding/gob"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"sort"
@@ -429,6 +430,126 @@ func TestAPITokenPage(t *testing.T) {
 	}
 	if got := s.expiredBefore(tokenTestEpoch); len(got) != 0 {
 		t.Fatalf("nothing expired yet: %v", got)
+	}
+}
+
+// TestAPITokenPageWalkAt50000Tokens (plans/cell-generation-id.md,
+// section 10): a walk of 50,000 tokens at the mirror's page size reads 25
+// pages, sees every id once and in order, and stops.
+func TestAPITokenPageWalkAt50000Tokens(t *testing.T) {
+	s := newAPITokenState()
+	base := newTokenRecord(t, "bulk", "payments", controlplane.RoleRunner)
+	for i := 0; i < 50000; i++ {
+		rec := base.Clone()
+		rec.ID = fmt.Sprintf("tok_%06d", i)
+		rec.Name = rec.ID
+		s.byID[rec.ID] = &rec
+	}
+	s.last = 7
+	after, pages, seen := "", 0, 0
+	prev := ""
+	for {
+		page := s.page(after, 2000)
+		pages++
+		for _, rec := range page.Tokens {
+			if rec.ID <= prev {
+				t.Fatalf("page %d: %s after %s", pages, rec.ID, prev)
+			}
+			prev = rec.ID
+			seen++
+		}
+		if page.Next == "" {
+			break
+		}
+		if pages > 30 {
+			t.Fatal("the walk did not stop")
+		}
+		after = page.Next
+	}
+	// The 25th page holds the last ids, so it names no next one.
+	if seen != 50000 || pages != 25 {
+		t.Fatalf("%d tokens in %d reads, want 50000 in 25", seen, pages)
+	}
+}
+
+// TestAPITokenPageReusesTheSortedList (section 10 item 1): every page read
+// at one token version shares one sorted list, so a read past the cursor
+// costs no sort; a put, a delete or a restore makes the next read sort
+// again, and a restore at the same version never reuses the old list.
+func TestAPITokenPageReusesTheSortedList(t *testing.T) {
+	l := newTokenLog(t)
+	var recs []identity.TokenRecord
+	for i := 0; i < 4; i++ {
+		rec := newTokenRecord(t, "s"+itoa(i), "payments", controlplane.RoleRunner)
+		l.put(rec)
+		recs = append(recs, rec)
+	}
+	s := l.fsm.apiTokens()
+	first := s.page("", 1)
+	list := s.sorted.Load()
+	if list == nil || list.version != s.last || len(list.ids) != 4 {
+		t.Fatalf("no sorted list kept after a read: %+v", list)
+	}
+	for after := first.Next; after != ""; {
+		page := s.page(after, 1)
+		if s.sorted.Load() != list {
+			t.Fatal("a read at the same version sorted again")
+		}
+		after = page.Next
+	}
+
+	l.put(newTokenRecord(t, "s9", "payments", controlplane.RoleRunner))
+	if s.sorted.Load() != nil {
+		t.Fatal("a put kept the old list")
+	}
+	if page := s.page("", 0); len(page.Tokens) != 5 || s.sorted.Load() == list {
+		t.Fatalf("after a put: %d tokens", len(page.Tokens))
+	}
+	s.page("", 0)
+	l.del(recs[0].ID)
+	if s.sorted.Load() != nil || len(s.page("", 0).Tokens) != 4 {
+		t.Fatal("a delete kept the old list")
+	}
+	// The same version, other tokens: a restore drops the list.
+	s.page("", 0)
+	s.restore([]identity.TokenRecord{recs[1]}, s.last)
+	if page := s.page("", 0); len(page.Tokens) != 1 || page.Tokens[0].ID != recs[1].ID {
+		t.Fatalf("a restore at the same version read the old list: %d tokens", len(page.Tokens))
+	}
+}
+
+// TestBeginAPITokenPageRead (section 10 item 2): a server serves at most
+// apiTokenPageReadsMax page reads at once; past it the read is refused and
+// counted, and a slot given back (once, however often done is called) is
+// free for the next read.
+func TestBeginAPITokenPageRead(t *testing.T) {
+	saved := apiTokenPageReadsMax
+	apiTokenPageReadsMax = 2
+	t.Cleanup(func() { apiTokenPageReadsMax = saved })
+	c := &Cluster{}
+	busy := apiTokenPageBusy.Value()
+	d1, ok1 := c.BeginAPITokenPageRead()
+	d2, ok2 := c.BeginAPITokenPageRead()
+	_, ok3 := c.BeginAPITokenPageRead()
+	if !ok1 || !ok2 || ok3 || apiTokenPageBusy.Value()-busy != 1 {
+		t.Fatalf("slots %v %v %v, busy +%d", ok1, ok2, ok3, apiTokenPageBusy.Value()-busy)
+	}
+	d1()
+	d1()
+	if c.tokenPageReads.Load() != 1 {
+		t.Fatalf("a second done gave back a slot twice: %d in flight", c.tokenPageReads.Load())
+	}
+	d4, ok4 := c.BeginAPITokenPageRead()
+	if !ok4 {
+		t.Fatal("a slot given back was not free")
+	}
+	d2()
+	d4()
+	var none *Cluster
+	if done, ok := none.BeginAPITokenPageRead(); !ok {
+		t.Fatal("a nil cluster refused")
+	} else {
+		done()
 	}
 }
 

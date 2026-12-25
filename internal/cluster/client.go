@@ -44,6 +44,9 @@ type Cluster struct {
 	// (cfg.ClusterReserveApplyLimit, F28); made on first use.
 	reserveSlotsOnce sync.Once
 	reserveSlots     chan struct{}
+	// tokenPageReads counts the token page reads this server serves now
+	// (BeginAPITokenPageRead).
+	tokenPageReads atomic.Int64
 
 	// gone is the leader's "machine is gone" state (C19, node_gone.go).
 	gone goneTracker
