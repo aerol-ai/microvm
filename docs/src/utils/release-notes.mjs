@@ -97,6 +97,13 @@ export function splitNotes(body) {
       section = 'upgrade'
       continue
     }
+    // A sub-heading in the lead, such as a security release's "### Security
+    // advisories", would sit at the level of the release's own title on the
+    // page and in CHANGELOG.md, and the highlights would read as part of it.
+    if (section === 'intro' && trimmed.startsWith('### ')) {
+      intro.push(`**${trimmed.slice(4)}**`)
+      continue
+    }
     if (trimmed === '---' || trimmed.startsWith('## ') || (trimmed.startsWith('### ') && section !== 'intro')) {
       // A release without a Highlights heading has no rule before its detail
       // sections, so its sub-headings become bold lines instead of ending it.
