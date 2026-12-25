@@ -120,6 +120,7 @@ See [Back up and recover](/cluster/backup/).
 
 ```bash title="On a node"
 sudo sandboxd preflight               # disk, ports, clock: prints a fix for each problem
+sandboxd preflight --dial link.example.com:443   # DNS, TCP and TLS out to an address, with a fix
 sudo sandboxd version                 # the release this node runs
 sudo journalctl -u sandboxd -n 50     # the last 50 log lines
 sudo journalctl -u sandboxd -f        # follow the log
