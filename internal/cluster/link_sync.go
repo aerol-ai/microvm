@@ -183,6 +183,10 @@ type LinkReport struct {
 	Same    bool         `json:"same,omitempty"`
 	Base    string       `json:"base,omitempty"`
 	Gone    []string     `json:"gone,omitempty"`
+	// Cutoff is the gateway's cut-off holder and the share it holds
+	// (cutoff_link.go). It is not part of the member list or its hash, so
+	// every form of the report carries it.
+	Cutoff *LinkCutoffReport `json:"cutoff,omitempty"`
 }
 
 // LinkInfo is what an orchestrator node answers.
@@ -782,6 +786,15 @@ func CanServeDataPlaneOnly(role string) bool {
 // each report to onReport, a hash-only one as the full report it stands
 // for, and answers with info and the report hash it holds.
 func linkSyncHandler(onReport func(gw string, r LinkReport), info func() LinkInfo) LinkStreamHandler {
+	return linkSyncHandlerCutoff(onReport, info, nil)
+}
+
+// linkSyncHandlerCutoff is linkSyncHandler with the cut-off part: cutoff
+// answers the report's cut-off part (nil: none), and only a leader's
+// answers it (cutoff_link_leader.go). The report's cut-off part rides
+// outside the member list, so a hash-only report hands it on too.
+func linkSyncHandlerCutoff(onReport func(gw string, r LinkReport), info func() LinkInfo,
+	cutoff func(gw string, r *LinkCutoffReport) *LinkCutoffAnswer) LinkStreamHandler {
 	book := newLinkReportBook()
 	return func(_ context.Context, gw, _ string) (func(net.Conn), error) {
 		return func(c net.Conn) {
@@ -794,9 +807,12 @@ func linkSyncHandler(onReport func(gw string, r LinkReport), info func() LinkInf
 			if ok {
 				onReport(gw, full)
 			}
-			answer := info()
+			answer := linkSessionAnswer{LinkInfo: info()}
 			answer.ReportHash = held
 			answer.Changes = true
+			if cutoff != nil && r.Cutoff != nil {
+				answer.Cutoff = cutoff(gw, r.Cutoff)
+			}
 			_ = writeLinkJSON(c, answer)
 		}, nil
 	}
@@ -804,26 +820,34 @@ func linkSyncHandler(onReport func(gw string, r LinkReport), info func() LinkInf
 
 // linkSyncOnce runs one exchange on sess: send the report, read the info.
 func linkSyncOnce(ctx context.Context, sess *linkSession, report LinkReport) (LinkInfo, error) {
+	ans, err := linkSyncExchange(ctx, sess, report)
+	return ans.LinkInfo, err
+}
+
+// linkSyncExchange is linkSyncOnce with the whole answer, cut-off part
+// included. Only the sync loop reads it, and hands the cut-off part to
+// the holder alone (S1).
+func linkSyncExchange(ctx context.Context, sess *linkSession, report LinkReport) (linkSessionAnswer, error) {
 	ctx, cancel := context.WithTimeout(ctx, linkSyncTimeout)
 	defer cancel()
 	conn, err := sess.open(ctx, LinkStreamSync, "")
 	if err != nil {
-		return LinkInfo{}, err
+		return linkSessionAnswer{}, err
 	}
 	defer conn.Close()
 	deadline, _ := ctx.Deadline()
 	_ = conn.SetDeadline(deadline)
 	if err := writeLinkJSON(conn, report); err != nil {
-		return LinkInfo{}, err
+		return linkSessionAnswer{}, err
 	}
-	var info LinkInfo
-	if err := readLinkJSON(conn, &info); err != nil {
-		return LinkInfo{}, err
+	var ans linkSessionAnswer
+	if err := readLinkJSON(conn, &ans); err != nil {
+		return linkSessionAnswer{}, err
 	}
-	if info.NodeID != sess.peerID {
-		return LinkInfo{}, fmt.Errorf("cluster link: sync answer names node %q on the session to %q", info.NodeID, sess.peerID)
+	if ans.NodeID != sess.peerID {
+		return linkSessionAnswer{}, fmt.Errorf("cluster link: sync answer names node %q on the session to %q", ans.NodeID, sess.peerID)
 	}
-	return info, nil
+	return ans, nil
 }
 
 // linkInfoBook is the gateway's record of the orchestrator nodes' answers.

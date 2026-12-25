@@ -2326,6 +2326,12 @@ type Config struct {
 	// how many link sessions one gateway may hold to it (1 to
 	// MaxLinkLanes); 0 means the cluster package's default, 4.
 	ClusterLinkLanes int
+	// ClusterCutoffOptOut is SB_CLUSTER_CUTOFF_CREATES=false on a remote
+	// cell's gateway: the customer turns cut-off creates off for it, so it
+	// asks the cell for no share of the cut-off grant (the cut-off design
+	// note, Q4). It can only lower what the cell grants. Stored the other
+	// way round, so a Config built in code takes part, as the default does.
+	ClusterCutoffOptOut bool
 	// FleetCellID (SB_FLEET_CELL_ID) and FleetTicketKeys
 	// (SB_FLEET_TICKET_KEY, then SB_FLEET_TICKET_KEY_NEXT) are a remote
 	// cell's fleet ticket settings (fleet_ticket.go). No key: tickets off.

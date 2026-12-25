@@ -78,6 +78,37 @@ func TestLinkConfigLoad(t *testing.T) {
 	}
 }
 
+// SB_CLUSTER_CUTOFF_CREATES only turns cut-off creates off: unset and true
+// both take part, false opts out, and a typo fails the start, so it never
+// leaves them on by mistake.
+func TestCutoffCreatesOptOut(t *testing.T) {
+	t.Setenv("SB_ENTERPRISE_MODE", "false")
+	t.Setenv("SB_PAT_TOKEN", "pat-token")
+	for _, tc := range []struct {
+		val     string
+		optOut  bool
+		wantErr bool
+	}{
+		{val: "", optOut: false},
+		{val: "true", optOut: false},
+		{val: "false", optOut: true},
+		{val: "0", optOut: true},
+		{val: "off-ish", wantErr: true},
+	} {
+		t.Setenv("SB_CLUSTER_CUTOFF_CREATES", tc.val)
+		cfg, err := Load()
+		if tc.wantErr {
+			if err == nil || !strings.Contains(err.Error(), "SB_CLUSTER_CUTOFF_CREATES") {
+				t.Fatalf("%q = %v", tc.val, err)
+			}
+			continue
+		}
+		if err != nil || cfg.ClusterCutoffOptOut != tc.optOut {
+			t.Fatalf("%q: opt out %v, err %v; want %v", tc.val, cfg.ClusterCutoffOptOut, err, tc.optOut)
+		}
+	}
+}
+
 // TestRemoteFirstNodeNeedsNoPeers is the regression test for BYOC M1
 // review P2-W2: a remote data plane's first node has no gossip peer and
 // may not bootstrap, so Load must take it with no SB_BOOTSTRAP_PEERS. Only

@@ -200,6 +200,13 @@ func (cfg *Config) loadLinkConfig() error {
 		return err
 	}
 	cfg.ClusterInsecureSharedRing = shared
+	// Read by a remote cell's gateway only; elsewhere it changes nothing.
+	// It must parse, so a typo never leaves cut-off creates on by mistake.
+	cutoff, set, err := envBoolStrict("SB_CLUSTER_CUTOFF_CREATES")
+	if err != nil {
+		return err
+	}
+	cfg.ClusterCutoffOptOut = set && !cutoff
 	return cfg.validateLinkConfig()
 }
 

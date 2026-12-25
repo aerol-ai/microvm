@@ -1134,6 +1134,10 @@ type LinkClientConfig struct {
 	Report func() LinkReport
 	Logger *slog.Logger
 
+	// cutoff is this gateway's cut-off holder (cutoff_holder.go); nil
+	// sends no cut-off part. Only the sync loop hands it an answer (S1).
+	cutoff *cutoffHolder
+
 	// Dial opens the TCP connection; nil uses the internal-channel dialer.
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
 	// sleep and jitter are swapped by tests.
@@ -1670,6 +1674,36 @@ func (c *LinkClient) Linked() []string { return c.reg.peers() }
 // orchestrator nodes and the current leader.
 func (c *LinkClient) Info() LinkInfo { return c.infos.view() }
 
+// syncLeader runs one sync, now, with the node the view names leader, on
+// this gateway's own session to it, and hands the answer to the cut-off
+// holder as the sync loop does. It reports whether that node answered as
+// the leader. The shutdown return uses it, so its "returned" reaches the
+// leader without waiting for the next tick.
+func (c *LinkClient) syncLeader(ctx context.Context) bool {
+	leader := c.infos.view().LeaderID
+	sess, ok := c.reg.get(leader)
+	if leader == "" || !ok {
+		return false
+	}
+	var report LinkReport
+	if c.cfg.Report != nil {
+		report = c.cfg.Report()
+	}
+	report.Hash = linkReportHash(report.Members)
+	if h := c.cfg.cutoff; h != nil {
+		report.Cutoff = h.report(true)
+	}
+	ans, err := linkSyncExchange(ctx, sess, report)
+	if err != nil {
+		return false
+	}
+	c.infos.put(ans.LinkInfo, time.Now())
+	if h := c.cfg.cutoff; h != nil {
+		h.take(sess.peerID, ans)
+	}
+	return ans.LeaderID == ans.NodeID
+}
+
 // syncLoop sends this gateway's report on sess right away and then every
 // linkSyncEvery, until the session or ctx ends.
 func (c *LinkClient) syncLoop(ctx context.Context, sess *linkSession) {
@@ -1685,10 +1719,17 @@ func (c *LinkClient) syncLoop(ctx context.Context, sess *linkSession) {
 		}
 		now := time.Now()
 		send := sender.next(report, now)
-		info, err := linkSyncOnce(ctx, sess, send)
+		if h := c.cfg.cutoff; h != nil {
+			send.Cutoff = h.report(sess.peerID == c.infos.view().LeaderID)
+		}
+		ans, err := linkSyncExchange(ctx, sess, send)
+		info := ans.LinkInfo
 		sender.answered(info, err, send, report.Members, now)
 		if err == nil {
 			c.infos.put(info, time.Now())
+			if h := c.cfg.cutoff; h != nil {
+				h.take(sess.peerID, ans)
+			}
 			c.noteUnlinked()
 			// The answer may name a node no loop can cover yet.
 			c.mu.Lock()

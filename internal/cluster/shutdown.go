@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"expvar"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/raft"
@@ -86,13 +87,37 @@ func (c *Cluster) hasOtherVoter() bool {
 	return false
 }
 
-// PrepareShutdown announces the restart. A worker or ingress node holds no
-// Raft state, so there is nothing to hand off.
-func (a *Agent) PrepareShutdown(context.Context) {
-	if a.gossip == nil {
-		return
+// PrepareShutdown announces the restart, and a remote cell's gateway
+// returns its cut-off share. A worker or ingress node holds no Raft state,
+// so there is nothing to hand off.
+//
+// The two run side by side: the return waits at most
+// CutoffShutdownReturnWait and the notice restartAnnounceTimeout, both
+// inside the daemon's cluster shutdown budget.
+func (a *Agent) PrepareShutdown(ctx context.Context) {
+	var wg sync.WaitGroup
+	if l := a.link; l != nil && l.cutoff != nil && l.client != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			a.returnCutoffShare(ctx, l)
+		}()
 	}
-	if err := a.gossip.announceRestart(restartAnnounceTimeout); err != nil && a.logger != nil {
-		a.logger.Warn("cluster agent: restart notice not confirmed sent; peers may fail over after the grace", "error", err)
+	if a.gossip != nil {
+		if err := a.gossip.announceRestart(restartAnnounceTimeout); err != nil && a.logger != nil {
+			a.logger.Warn("cluster agent: restart notice not confirmed sent; peers may fail over after the grace", "error", err)
+		}
+	}
+	wg.Wait()
+}
+
+// returnCutoffShare returns the gateway's cut-off share on SIGTERM, so a
+// rolling upgrade leaves no share counted until it expires (2.2, round 3
+// P2-2). Creates already admitted finish; none is made from the share
+// once it is written as returned.
+func (a *Agent) returnCutoffShare(ctx context.Context, l *agentLink) {
+	out := l.cutoff.shutdownReturn(ctx, l.client.syncLeader)
+	if out != "" && a.logger != nil {
+		a.logger.Info("cluster agent: cut-off share returned on shutdown", "outcome", out)
 	}
 }

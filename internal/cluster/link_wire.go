@@ -40,6 +40,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -156,7 +157,7 @@ func (c *Cluster) newOrchestratorLink(cfg config.Config, ct *ClusterTLS, logger 
 		Authorize: c.authorizeLinkGateway,
 		Handlers: map[string]LinkStreamHandler{
 			LinkStreamCall: c.internalServer.linkCallHandler(),
-			LinkStreamSync: linkSyncHandler(c.recordLinkReport, c.linkInfo),
+			LinkStreamSync: linkSyncHandlerCutoff(c.recordLinkReport, c.linkInfo, c.cutoffLinkAnswer),
 		},
 		Lanes:    cfg.ClusterLinkLanes,
 		OnLink:   c.linkGatewayLinked,
@@ -262,6 +263,11 @@ func (c *Cluster) listenLink(addr string) error {
 	if c.link == nil {
 		return nil
 	}
+	// The share driver before the first session: a sync answers from it.
+	if c.cutoffLink == nil {
+		c.cutoffLink = c.newCutoffLinkLeader()
+		c.cutoffLink.start()
+	}
 	bound, err := c.link.server.Listen(addr)
 	if err != nil {
 		return err
@@ -302,6 +308,8 @@ type agentLink struct {
 	push *capacityPusher
 	// watch re-reads a gateway's orchestrator file (link_reload.go).
 	watch *orchestratorFileWatch
+	// cutoff is a gateway's cut-off holder (cutoff_holder.go).
+	cutoff *cutoffHolder
 
 	stop context.CancelFunc
 	wg   sync.WaitGroup
@@ -331,12 +339,22 @@ func (a *Agent) startAgentLink(cfg config.Config, ct *ClusterTLS) error {
 		if err != nil {
 			return err
 		}
+		// The cut-off holder lives in the data dir, so a replaced pod
+		// (a new emptyDir) is a new holder (cutoff_holder.go).
+		if cfg.DBPath != "" {
+			h, err := openCutoffHolder(filepath.Dir(cfg.DBPath), cfg.ClusterCutoffOptOut, a.CellGeneration, a.logger)
+			if err != nil {
+				return err
+			}
+			l.cutoff = h
+		}
 		client, err := NewLinkClient(LinkClientConfig{
 			TLS:       ct,
 			Endpoints: f.Endpoints,
 			Handlers:  map[string]LinkStreamHandler{LinkStreamRelay: policy.handler()},
 			Report:    a.linkReport,
 			Logger:    a.logger,
+			cutoff:    l.cutoff,
 		})
 		if err != nil {
 			return err
