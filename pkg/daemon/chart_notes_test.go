@@ -189,3 +189,39 @@ func TestChartNotesNameWhoWritesTheEdgeRecords(t *testing.T) {
 		})
 	}
 }
+
+// An upgrade with the edge on says that pods an older chart made keep
+// Caddy's admin API on loopback until they are made again (the chart makes
+// no pod again), and how each kind of pod is. A new install, or one with
+// no edge, says nothing of it.
+func TestChartNotesSayOlderPodsKeepTheAdminPort(t *testing.T) {
+	helm := chartHelm(t)
+	edge := []string{"--set", "edge.enabled=true", "--set", "edge.domain=aerolvm.test", "--set", "edge.certManager.issuerRef.name=ci"}
+	with := func(base []string, more ...string) []string { return append(slices.Clone(base), more...) }
+	const said = "A pod an older chart made keeps it on 127.0.0.1:2019,\nand keeps working, until the pod is made again:"
+	for _, tc := range []struct {
+		name  string
+		flags []string
+		want  string
+	}{
+		{name: "single upgrade", flags: with(edge, "--is-upgrade"), want: " the worker pod when you delete it,\nwhich ends every sandbox on it."},
+		{name: "cluster upgrade", flags: with(chartClusterFlags, with(edge, "--is-upgrade")...), want: " a gateway or server pod when you\nreplace it, a worker when its machine is replaced (kubectl cordon <node>)."},
+		{name: "single install", flags: edge},
+		{name: "cluster install", flags: with(chartClusterFlags, edge...)},
+		{name: "single upgrade, no edge", flags: []string{"--is-upgrade"}},
+		{name: "cluster upgrade, no edge", flags: with(chartClusterFlags, "--is-upgrade")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			notes := renderNotes(t, helm, tc.flags...)
+			if tc.want == "" {
+				if strings.Contains(notes, "127.0.0.1:2019") {
+					t.Errorf("the notes speak of the admin port:\n%s", notes)
+				}
+				return
+			}
+			if !strings.Contains(notes, said+tc.want) {
+				t.Errorf("the notes do not say %q:\n%s", said+tc.want, notes)
+			}
+		})
+	}
+}

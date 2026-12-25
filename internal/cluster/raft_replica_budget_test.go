@@ -26,7 +26,56 @@ func newReplicaBudgetCluster(t *testing.T, nodeID string) (*Cluster, func()) {
 	t.Helper()
 	c, cleanup := newTestClusterWithCfg(t, nodeID, true, nil, maxAutoVoters(1))
 	waitForLeader(t, c, 10*time.Second)
+	waitForSelfLeader(t, c, 10*time.Second)
 	return c, cleanup
+}
+
+// waitForSelfLeader waits until c itself is the Raft leader. waitForLeader
+// is not enough here: it waits until c knows a leader, and a follower that
+// heard from another node knows one too. Only a leader admits a member
+// (handleMemberJoin does nothing on a follower).
+func waitForSelfLeader(t *testing.T, c *Cluster, max time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(max)
+	for c.raft.raft.State() != raft.Leader {
+		if time.Now().After(deadline) {
+			t.Fatalf("cluster %q is not the Raft leader after %s (state %v)", c.SelfNodeID(), max, c.raft.raft.State())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// joinAsLeader runs handleMemberJoin while c is the Raft leader, and runs
+// it again if c lost the lead during the call. These test clusters have a
+// single voter, yet in #2096 a join ran while the node was not the leader,
+// for a reason not yet known. One way the lead can be lost for a moment:
+// Raft makes a leader step down on an AppendEntries of its own term or a
+// higher one, and the cluster then wins its election again. A join that
+// ran as leader the whole time, in one term, is never repeated, so a join
+// that does nothing is still caught.
+//
+// It cannot help when the lead does not come back. The wait then fails
+// with "is not the Raft leader", which names the problem instead of
+// blaming the join.
+func joinAsLeader(t *testing.T, c *Cluster, nodeID string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		waitForSelfLeader(t, c, time.Until(deadline))
+		// The term before the state: a term only grows and has one leader,
+		// so leader before and after the call, in the term read first,
+		// means c led for the whole call.
+		term := c.raft.raft.CurrentTerm()
+		if c.raft.raft.State() == raft.Leader {
+			c.handleMemberJoin(nodeID)
+			if c.raft.raft.State() == raft.Leader && c.raft.raft.CurrentTerm() == term {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("cluster %q kept losing the Raft lead while it admitted %q", c.SelfNodeID(), nodeID)
+		}
+	}
 }
 
 // stopGossipRefresh stops the real gossip refresh loop and waits until it has
@@ -384,25 +433,32 @@ func TestMemberJoinSettledMatchesLockedDecision(t *testing.T) {
 	c, cleanup := newReplicaBudgetCluster(t, "srv-settled")
 	defer cleanup()
 
+	// The peers are fake, and this leader dials them once they are
+	// configured. So their ports come from testport (pickFreeTCPPort):
+	// below the dynamic range, as the top of this file asks, and given to
+	// no other test, so nothing listens on them.
+	srvPeer := fmt.Sprintf("127.0.0.1:%d", pickFreeTCPPort(t))
+	wrkPeer := fmt.Sprintf("127.0.0.1:%d", pickFreeTCPPort(t))
+	movedPeer := fmt.Sprintf("127.0.0.1:%d", pickFreeTCPPort(t))
 	members := []Member{
 		{NodeID: c.nodeID, Role: config.NodeRoleServer, Alive: true, RaftAddr: "127.0.0.1:1"},
-		{NodeID: "srv-peer", Role: config.NodeRoleServer, Alive: true, RaftAddr: "127.0.0.1:38001"},
-		{NodeID: "wrk-peer", Role: config.NodeRoleWorker, Alive: true, RaftAddr: "127.0.0.1:38002"},
+		{NodeID: "srv-peer", Role: config.NodeRoleServer, Alive: true, RaftAddr: srvPeer},
+		{NodeID: "wrk-peer", Role: config.NodeRoleWorker, Alive: true, RaftAddr: wrkPeer},
 	}
 	seedGossipView(t, c, members)
 
-	if c.memberJoinSettled("srv-peer", "127.0.0.1:38001") {
+	if c.memberJoinSettled("srv-peer", srvPeer) {
 		t.Fatal("an unconfigured member reported as settled; it would never be admitted")
 	}
-	c.handleMemberJoin("srv-peer")
-	if !c.memberJoinSettled("srv-peer", "127.0.0.1:38001") {
+	joinAsLeader(t, c, "srv-peer")
+	if !c.memberJoinSettled("srv-peer", srvPeer) {
 		t.Fatal("a member configured exactly as the policy wants is still re-offered on every 5s sweep")
 	}
-	if c.memberJoinSettled("srv-peer", "127.0.0.1:39999") {
+	if c.memberJoinSettled("srv-peer", movedPeer) {
 		t.Fatal("an address change reported as settled; the correction would never run")
 	}
 
-	c.handleMemberJoin("wrk-peer")
+	joinAsLeader(t, c, "wrk-peer")
 	srv, ok := c.configuredServer("wrk-peer")
 	if !ok {
 		t.Fatal("worker-role peer was not configured at all")
@@ -410,7 +466,7 @@ func TestMemberJoinSettledMatchesLockedDecision(t *testing.T) {
 	if srv.Suffrage != raft.Nonvoter {
 		t.Fatalf("worker-role peer got suffrage %v; role-forced non-voters must never become voters", srv.Suffrage)
 	}
-	if !c.memberJoinSettled("wrk-peer", "127.0.0.1:38002") {
+	if !c.memberJoinSettled("wrk-peer", wrkPeer) {
 		t.Fatal("a correctly configured non-voter is still re-offered on every sweep")
 	}
 }
