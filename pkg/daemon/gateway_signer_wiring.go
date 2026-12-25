@@ -16,10 +16,12 @@ import (
 // The signer gateway's way to its Secret (plans/managed-sandbox-plane.md
 // 4b): the pod's own service account, which the chart gives get and update
 // on that one Secret and nothing else, and the namespace the chart mounts
-// next to its token (charts/aerolvm _controlpod.tpl). Tests replace both.
+// next to its token (charts/aerolvm _controlpod.tpl). Tests replace both,
+// and catch the Helm identity file's reader to check the key it reads.
 var (
-	newSignerSecretAPI = func() (gatewaysigner.SecretAPI, error) { return kubeapi.InClusterClient() }
-	podNamespaceFile   = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+	newSignerSecretAPI   = func() (gatewaysigner.SecretAPI, error) { return kubeapi.InClusterClient() }
+	podNamespaceFile     = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+	useIdentityConfigMap = (*service.Service).UseIdentityConfigMap
 )
 
 // wireGatewaySigner makes a remote cell's gateway sign sandbox tokens when
@@ -53,7 +55,7 @@ func wireGatewaySigner(cfg config.Config, svc *service.Service) error {
 		if !ok {
 			return fmt.Errorf("gateway signer: SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP is set, but this client reads no ConfigMap")
 		}
-		svc.UseIdentityConfigMap(identityConfigMapRead(cms, ns, cm, filepath.Base(cfg.IdentityFile)))
+		useIdentityConfigMap(svc, identityConfigMapRead(cms, ns, cm, filepath.Base(cfg.IdentityFile)))
 	}
 	return nil
 }

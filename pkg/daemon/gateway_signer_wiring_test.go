@@ -86,6 +86,22 @@ func TestWireGatewaySigner(t *testing.T) {
 	if err := wireGatewaySigner(withCM, newSvc()); err != nil {
 		t.Fatalf("with the ConfigMap: %v", err)
 	}
+	// The reader the service gets asks for the mount's file name, in the
+	// pod's namespace: the chart's ConfigMap holds the file under that key.
+	oldUse := useIdentityConfigMap
+	t.Cleanup(func() { useIdentityConfigMap = oldUse })
+	var read func(context.Context) ([]byte, bool, error)
+	useIdentityConfigMap = func(_ *service.Service, r func(context.Context) ([]byte, bool, error)) { read = r }
+	cms := &fakeConfigMaps{}
+	newSignerSecretAPI = func() (gatewaysigner.SecretAPI, error) {
+		return withConfigMaps{KubeClient: &kubeapi.KubeClient{Host: "http://unused"}, cms: cms}, nil
+	}
+	if err := wireGatewaySigner(withCM, newSvc()); err != nil || read == nil {
+		t.Fatalf("with the ConfigMap: %v (reader set: %v)", err, read != nil)
+	}
+	if raw, found, err := read(context.Background()); err != nil || !found || string(raw) != "version: 1\n" || len(cms.asked) != 1 || cms.asked[0] != "aerolvm/corp-identity/sso.yaml" {
+		t.Fatalf("read %q, %v, %v; asked %v", raw, found, err, cms.asked)
+	}
 	newSignerSecretAPI = func() (gatewaysigner.SecretAPI, error) { return secretOnly{}, nil }
 	if err := wireGatewaySigner(withCM, newSvc()); err == nil || !strings.Contains(err.Error(), "SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP") {
 		t.Fatalf("a client that reads no ConfigMap: %v", err)
@@ -94,6 +110,17 @@ func TestWireGatewaySigner(t *testing.T) {
 
 // secretOnly is a Secret API that reads no ConfigMap.
 type secretOnly struct{ gatewaysigner.SecretAPI }
+
+// withConfigMaps is the Kubernetes client with its ConfigMap read
+// answered by cms.
+type withConfigMaps struct {
+	*kubeapi.KubeClient
+	cms *fakeConfigMaps
+}
+
+func (w withConfigMaps) ConfigMapValue(ctx context.Context, ns, name, key string) (string, bool, error) {
+	return w.cms.ConfigMapValue(ctx, ns, name, key)
+}
 
 type fakeConfigMaps struct{ asked []string }
 
