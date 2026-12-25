@@ -86,8 +86,8 @@ func writeCellGenerationMarker(dataDir string, cut uint64, reason CellGeneration
 	if prev != nil {
 		m.Nonce, m.Reason = prev.Nonce, prev.Reason
 		m.CutIndex = min(prev.CutIndex, cut)
-	} else if m.Nonce, err = newCellGenerationID(); err != nil {
-		return nil, err
+	} else {
+		m.Nonce = newCellGenerationID()
 	}
 	b, err := json.Marshal(m)
 	if err != nil {

@@ -502,6 +502,32 @@ func TestAgentCellGenerationRule(t *testing.T) {
 		}
 	})
 
+	t.Run("the cell moves on between the adopt and the retry: refused, run nothing", func(t *testing.T) {
+		// The probe answers adopt a; the data route is already on b. The
+		// retry under a gets another stamped 503, and the call stops there:
+		// one retry, never a loop.
+		var runs atomic.Int32
+		probeGate := &fakeGenGate{hist: first, ready: true}
+		dataGate := &fakeGenGate{hist: restored, ready: true}
+		agent := newAgentControlPlaneHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == InternalCellGenerationPath {
+				admitCellGeneration(probeGate, w, r, true)
+				return
+			}
+			if _, ok := admitCellGeneration(dataGate, w, r, false); ok {
+				runs.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}
+		}))
+		agent.cellGen, _ = loadNodeCellGeneration(context.Background(), nil)
+		if err := reserve(agent); !errors.Is(err, ErrCellGenerationUnconfirmed) {
+			t.Fatalf("reserve = %v, want ErrCellGenerationUnconfirmed", err)
+		}
+		if runs.Load() != 0 || agent.CellGeneration() != a {
+			t.Fatalf("runs %d id %q, want 0 runs on the adopted id", runs.Load(), agent.CellGeneration())
+		}
+	})
+
 	t.Run("a node a restore left behind runs nothing", func(t *testing.T) {
 		var runs atomic.Int32
 		agent := newAgentControlPlaneHarness(t, genServerHarness(&fakeGenGate{hist: restored, ready: true}, &runs))
@@ -1056,5 +1082,65 @@ func TestFirstIDUpgradeCreateCommitsOnce(t *testing.T) {
 	}
 	if _, ok := leader.fsm.get("sb-gen"); !ok {
 		t.Fatal("no placement after the retry")
+	}
+}
+
+// TestCellGenerationNodeEdges covers the node side's small paths: the
+// mismatch error's text, the options, a failed adopt write, the probe's
+// refusals before a request goes out and its PAT, and a start wait with
+// no room to spread.
+func TestCellGenerationNodeEdges(t *testing.T) {
+	ctx := context.Background()
+	a := genID('a')
+	if got := (&cellGenerationMismatchError{got: a}).Error(); got != "cluster: cell generation mismatch (server holds "+a+")" {
+		t.Fatalf("mismatch text %q", got)
+	}
+	st := &fakeGenStore{}
+	if o := buildOptions([]Option{nil, WithCellGenerationStore(st)}); o.genStore != st {
+		t.Fatal("WithCellGenerationStore was not kept, or a nil option broke the build")
+	}
+
+	// An adopt the node cannot write leaves it on none and holding.
+	failing := &fakeGenStore{confirmErr: errors.New("disk full")}
+	g, _ := loadNodeCellGeneration(ctx, failing)
+	g.arm()
+	t.Cleanup(g.disarm)
+	adopt := func(context.Context, string) (probeVerdict, error) {
+		return probeVerdict{id: a, kind: verdictAdopt, rootCut: "none"}, nil
+	}
+	if _, err := g.resolve(ctx, "", adopt); err == nil || g.current().ID != "" || !g.unconfirmed.Load() {
+		t.Fatalf("failed adopt write: err %v id %q held %v", err, g.current().ID, g.unconfirmed.Load())
+	}
+
+	// The probe refuses before a request goes out.
+	m := Member{NodeID: "server-1", InternalURL: "https://server-1"}
+	if _, err := (&Agent{}).probeMember(ctx, m, "none"); !errors.Is(err, ErrPeerInternalURLRequired) {
+		t.Fatalf("no internal client: %v", err)
+	}
+	bad := Member{NodeID: "server-1", InternalURL: "https://server-1/\x7f"}
+	if _, err := (&Agent{internalClient: &http.Client{}}).probeMember(ctx, bad, "none"); err == nil {
+		t.Fatal("a bad URL built a request")
+	}
+	// The probe carries the node's PAT, as every control-plane call does.
+	var auth atomic.Value
+	agent := newAgentControlPlaneHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth.Store(r.Header.Get("Authorization"))
+		admitCellGeneration(&fakeGenGate{hist: []CellGeneration{{ID: a, Reason: CellGenerationBootstrap, Index: 5}}, ready: true}, w, r, true)
+	}))
+	agent.patToken = "pat-1"
+	member := agent.controlPlaneMembers()[0]
+	if v, err := agent.probeMember(ctx, member, "none"); err != nil || v.kind != verdictAdopt {
+		t.Fatalf("probe with a PAT: %+v %v", v, err)
+	}
+	if got, _ := auth.Load().(string); got != "Bearer pat-1" {
+		t.Fatalf("probe Authorization %q, want the PAT", got)
+	}
+
+	// A backoff too small to spread waits exactly its base.
+	old := cellGenerationStartBackoff
+	cellGenerationStartBackoff = [2]time.Duration{time.Nanosecond, time.Nanosecond}
+	t.Cleanup(func() { cellGenerationStartBackoff = old })
+	if got := cellGenerationStartWait(0, func(int64) int64 { t.Fatal("jitter asked for no spread"); return 0 }); got != time.Nanosecond {
+		t.Fatalf("wait %v, want 1ns", got)
 	}
 }

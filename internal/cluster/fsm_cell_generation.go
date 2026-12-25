@@ -153,13 +153,13 @@ func (c *Cluster) proposeCellGeneration(ctx context.Context, ch CellGenerationCh
 	return out, nil
 }
 
-// newCellGenerationID returns a fresh random id.
-func newCellGenerationID() (string, error) {
+// newCellGenerationID returns a fresh random id. crypto/rand.Read cannot
+// fail (since Go 1.24 it ends the program rather than return an error), so
+// there is no error to hand back.
+func newCellGenerationID() string {
 	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", fmt.Errorf("cluster: cell generation id: %w", err)
-	}
-	return hex.EncodeToString(b[:]), nil
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
 }
 
 // validCellGenerationID reports whether id has the shape newCellGenerationID

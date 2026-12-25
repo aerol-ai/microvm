@@ -141,11 +141,7 @@ func (c *Cluster) ensureCellGeneration(ctx context.Context) error {
 			return err
 		}
 	} else if _, ok := c.fsm.cellGenerationCurrent(); !ok {
-		id, err := newCellGenerationID()
-		if err != nil {
-			return err
-		}
-		res, err := c.proposeCellGeneration(ctx, CellGenerationChange{ID: id, Reason: CellGenerationBootstrap})
+		res, err := c.proposeCellGeneration(ctx, CellGenerationChange{ID: newCellGenerationID(), Reason: CellGenerationBootstrap})
 		if err != nil {
 			return err
 		}
@@ -181,12 +177,8 @@ func (c *Cluster) proposeMarkerGeneration(ctx context.Context, m *cellGeneration
 			from = g.ID
 		}
 	}
-	id, err := newCellGenerationID()
-	if err != nil {
-		return err
-	}
 	res, err := c.proposeCellGeneration(ctx, CellGenerationChange{
-		ID: id, From: from, CutIndex: m.CutIndex, Nonce: m.Nonce, Reason: m.Reason,
+		ID: newCellGenerationID(), From: from, CutIndex: m.CutIndex, Nonce: m.Nonce, Reason: m.Reason,
 	})
 	if err != nil {
 		return err

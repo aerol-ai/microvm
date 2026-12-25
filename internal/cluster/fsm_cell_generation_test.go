@@ -186,6 +186,8 @@ func TestCellGenerationVerdict(t *testing.T) {
 		{"a broken chain, none", []CellGeneration{genRestore(c, b, 100)}, "", true, verdictReset, unknown, unknown},
 		{"a loop", []CellGeneration{genRestore(a, b, 10), genRestore(b, a, 20)}, c, false, verdictReset, unknown, unknown},
 		{"a loop, seen inside it", []CellGeneration{genRestore(a, b, 10), genRestore(b, a, 20), genRestore(c, d, 5)}, a, false, verdictReset, unknown, unknown},
+		{"the seen id reaches its root, the current id does not", []CellGeneration{genBoot(a), genRestore(c, b, 100)}, a, false, verdictReset, unknown, unknown},
+		{"the seen id's parent left history", []CellGeneration{genRestore(b, d, 30), genBoot(a)}, b, false, verdictReset, unknown, none},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

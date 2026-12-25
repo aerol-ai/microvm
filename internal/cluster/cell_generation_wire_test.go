@@ -3,10 +3,17 @@ package cluster
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
+
+	"github.com/aerol-ai/microvm/internal/config"
 )
 
 // fakeGenGate is a cellGenerationGate with a fixed view.
@@ -202,4 +209,85 @@ func TestCellGenerationMovedAndStraddle(t *testing.T) {
 type genGateClient struct {
 	*Noop
 	*fakeGenGate
+}
+
+// TestInternalServerCellGenerationHelpers: a listener with no gate answers
+// the probe 503 (it has no id to give) and every other route as before;
+// the gate can be removed; errors go to the logger.
+func TestInternalServerCellGenerationHelpers(t *testing.T) {
+	pool, tlsCert, err := generateTestCertForNode("node-gen-helpers")
+	if err != nil {
+		t.Fatalf("cert gen: %v", err)
+	}
+	ct := &ClusterTLS{nodeCert: tlsCert, caPool: pool}
+	srv, err := startInternalServer("127.0.0.1:0", ct, func(context.Context, []byte) error { return nil }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer srv.Close()
+	srv.SetPeerAuthorizer(func(string) bool { return true })
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: ct.clientConfig()}}
+	get := func(path string) (int, string, string) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, "https://"+srv.Addr()+path, nil)
+		req.Header.Set(HeaderCellGenerationSeen, "none")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("get %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b), resp.Header.Get(HeaderCellGeneration)
+	}
+
+	if code, body, _ := get(InternalCellGenerationPath); code != http.StatusServiceUnavailable || !strings.Contains(body, "no cell generation here") {
+		t.Fatalf("probe with no gate: %d %q", code, body)
+	}
+	a := genID('a')
+	srv.SetCellGenerationGate(&fakeGenGate{hist: []CellGeneration{{ID: a, Reason: CellGenerationBootstrap, Index: 5}}, ready: true})
+	if code, _, stamp := get(InternalCellGenerationPath); code != http.StatusOK || stamp != a {
+		t.Fatalf("probe with a gate: %d stamp %q", code, stamp)
+	}
+	srv.SetCellGenerationGate(nil)
+	if code, _, stamp := get(InternalCellGenerationPath); code != http.StatusServiceUnavailable || stamp != "" {
+		t.Fatalf("gate removed: %d stamp %q", code, stamp)
+	}
+	var nilSrv *internalServer
+	nilSrv.SetCellGenerationGate(nil)
+
+	var logged strings.Builder
+	srv.logger = slog.New(slog.NewTextHandler(&logged, nil))
+	srv.logError("cell generation: straddle", "id", a)
+	if !strings.Contains(logged.String(), "straddle") {
+		t.Fatalf("logError wrote %q", logged.String())
+	}
+	(&internalServer{}).logError("no logger: no panic")
+}
+
+// TestClusterCellGenerationEdges covers the server side's small paths: a
+// marker file it cannot read, the loop on a server with no Raft, a lost
+// race counted, a marker log with no logger, and the leader history on a
+// follower.
+func TestClusterCellGenerationEdges(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(cellGenerationMarkerPath(dir), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := &Cluster{cfg: config.Config{RaftDataDir: dir}, fsm: newPlacementFSM()}
+	if err := c.loadCellGenerationMarker(); err == nil {
+		t.Fatal("a corrupt marker loaded")
+	}
+	c.startCellGenerationLoop() // no Raft: returns, starts nothing
+	if c.cellGen.stop != nil {
+		t.Fatal("the loop started on a server with no Raft")
+	}
+	lost := expvarMapValue(cellGenerationProposals, "lost_race")
+	c.countProposal(CellGenerationRestore, cellGenerationApplyResult{})
+	if expvarMapValue(cellGenerationProposals, "lost_race") != lost+1 {
+		t.Fatal("a proposal that changed nothing was not counted as a lost race")
+	}
+	logMarker(nil, "restore", &cellGenerationMarker{})
+	if _, err := c.cellGenerationLeaderHistory(context.Background()); !errors.Is(err, ErrNotLeader) {
+		t.Fatalf("history on a server that does not lead: %v", err)
+	}
 }

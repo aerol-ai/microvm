@@ -2,6 +2,8 @@ package cluster
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -16,7 +18,9 @@ import (
 //   - the same marker again (a crash after the commit, before the file
 //     went) clears with no second id (replay safety);
 //   - a marker older than the kept history is dropped, counted as stale,
-//     and names no id: its parent is no longer known.
+//     and names no id: its parent is no longer known;
+//   - a marker whose file cannot be removed stays pending after its op
+//     commits, and the next pass clears it with no second op.
 func TestCellGenerationLoopMarker(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test: requires real raft socket")
@@ -67,11 +71,7 @@ func TestCellGenerationLoopMarker(t *testing.T) {
 	// Fill the kept history, so the oldest record is past the marker's cut.
 	for i := len(hist); i < maxCellGenerationHistory; i++ {
 		cur, _ := c.fsm.cellGenerationCurrent()
-		id, err := newCellGenerationID()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := c.proposeCellGeneration(ctx, CellGenerationChange{ID: id, From: cur.ID, CutIndex: cur.Index, Reason: CellGenerationRestore}); err != nil {
+		if _, err := c.proposeCellGeneration(ctx, CellGenerationChange{ID: newCellGenerationID(), From: cur.ID, CutIndex: cur.Index, Reason: CellGenerationRestore}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -88,5 +88,33 @@ func TestCellGenerationLoopMarker(t *testing.T) {
 	}
 	if expvarMapValue(cellGenerationMarkerSkipped, "stale") != before+1 {
 		t.Fatal("the stale marker was not counted")
+	}
+
+	// The marker file cannot be removed (a directory with a file in it
+	// stands in its place). The op commits and the pass fails; the marker
+	// stays pending, so this server still refuses agents. Once the file
+	// can go, the next pass clears it with no second op (its nonce is in
+	// the history).
+	path := cellGenerationMarkerPath(c.cfg.RaftDataDir)
+	if err := os.MkdirAll(filepath.Join(path, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cur, _ := c.fsm.cellGenerationCurrent()
+	stuck := &cellGenerationMarker{Nonce: genID('s'), CutIndex: cur.Index, Reason: CellGenerationRestore}
+	c.cellGen.marker.Store(stuck)
+	c.cellGen.done.Store(false)
+	if err := c.ensureCellGeneration(ctx); err == nil {
+		t.Fatal("a marker that could not be removed passed")
+	}
+	stuckHist := c.fsm.cellGenerationHistory()
+	if !c.cellGenerationMarkerPending() || stuckHist[len(stuckHist)-1].Nonce != stuck.Nonce {
+		t.Fatalf("after the failed removal: pending %v, last %+v", c.cellGenerationMarkerPending(), stuckHist[len(stuckHist)-1])
+	}
+	if err := os.RemoveAll(path); err != nil {
+		t.Fatal(err)
+	}
+	pass(stuck)
+	if again := c.fsm.cellGenerationHistory(); c.cellGenerationMarkerPending() || again[len(again)-1].ID != stuckHist[len(stuckHist)-1].ID {
+		t.Fatalf("after the removal: pending %v, history %+v", c.cellGenerationMarkerPending(), again)
 	}
 }
