@@ -240,6 +240,21 @@ groups:
           description: "Requests are reaching nodes that cannot resolve a usable owner URL. Check gossip convergence and advertise URLs."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/slo-breach.md"
 
+      # A remote cell's gateway (#2198): the owner of a sandbox, routable and
+      # owned by another node, has no address in this gateway's own gossip,
+      # so the edge answers 503 "in flux" instead of bouncing it back with
+      # a 421. Seconds of it during a move or a worker restart are normal.
+      - alert: SandboxdIngressOwnerUnplaced
+        expr: sum by (instance) (rate(aerolvm_ingress_owner_unplaced_total[5m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+          component: ingress
+        annotations:
+          summary: "a gateway keeps answering in flux for sandboxes whose owner it cannot place"
+          description: "{{ $labels.instance }} has answered preview requests with 503 \"sandbox is moving; retry\" for 10 minutes because this gateway's own gossip cannot place the sandbox's owner, a worker: it is not there, not a live worker, or has no address. A move or a worker restart clears it in seconds, so this long means the gateway and the worker do not see each other in gossip."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#owner-not-placed-sandboxdingressownerunplaced"
+
       - alert: SandboxdHostPortFlushOwed
         expr: max by (instance) (aerolvm_hostport_flush_owed) > 0
         for: 30m
@@ -1962,6 +1977,22 @@ groups:
           summary: "a restore or quorum recovery gave the cell no new generation id"
           description: "{{ $labels.instance }} wrote no new cell generation id ({{ $labels.key }}). live_quorum or multi_voter: the restored or recovered configuration lists more than one voter, or not this server alone. stale: a marker was dropped because the history it names is no longer kept. Nodes cannot tell the restored history from the one they saw. Follow the steps for this key in the runbook."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#marker-skipped-sandboxdcellgenerationmarkerskipped"
+      # A node that holds the cell's id refuses a server's answer with no id:
+      # an obsolete server, out of Raft since the cell took its first id.
+      # Calls to gateways skip the rule by path (doGatewayJSON); when they
+      # did not, every worker refused every gateway answer, so no sandbox
+      # token was signed and API tokens failed on workers (#2197). A steady
+      # rise for 15 minutes is either.
+      - alert: SandboxdCellGenerationAnswersRefused
+        expr: sum by (instance) (rate(aerolvm_cluster_generation_refused_total{key="no_header"}[5m])) > 0
+        for: 15m
+        labels:
+          severity: critical
+          component: cell-generation
+        annotations:
+          summary: "a node keeps refusing answers that carry no cell generation id"
+          description: "{{ $labels.instance }} has refused peer answers with no cell generation id for 15 minutes. It holds the cell's id, and takes a server's answer only under that id, so the peer is a server outside the cell's Raft or on an older build, or a call that must skip the rule takes it: calls to gateways skip it by design, and when they do not, sandbox tokens are not signed and workers refuse API tokens."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#answers-refused-sandboxdcellgenerationanswersrefused"
       - alert: SandboxdCellGenerationResetStuck
         expr: max by (instance, key) (aerolvm_cluster_generation_resetting) > 0
         for: 15m

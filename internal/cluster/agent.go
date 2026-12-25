@@ -2213,7 +2213,35 @@ func controlPlaneMemberDiagnostic(m Member, selfID string) string {
 	)
 }
 
+// peerAnswerRule is how a peer call judges the cell generation id its
+// answer carries (cell_generation_node.go).
+type peerAnswerRule int
+
+const (
+	// serverAnswers is the node rule: the call names the id this node
+	// confirmed (Seen), and an answer from another history is never taken.
+	// Every call to a server takes it: a server stamps each answer with the
+	// id it read, so a restored cell is told from the one the node saw.
+	serverAnswers peerAnswerRule = iota
+	// gatewayAnswers is no rule, for the gateway calls alone
+	// (doGatewayJSON). A gateway holds no Raft state and stamps no id: it
+	// answers from its signer Secret, whose state has its own generation
+	// and its own reset check, and its revoked list carries its own version
+	// and the data ring's signature, which the reader checks. Under the
+	// node rule a node that had confirmed an id refused every gateway
+	// answer, so its sandboxes got no token signed and, if it had read no
+	// revoked list before, it refused every API token for good.
+	gatewayAnswers
+)
+
 func (a *Agent) doHTTPRequest(ctx context.Context, client *http.Client, endpoint, method string, body []byte, out any) error {
+	return a.doPeerHTTP(ctx, client, endpoint, method, body, out, serverAnswers)
+}
+
+// doPeerHTTP is doHTTPRequest under rule. The caller picks the rule by
+// the peer it called, never by what came back: an answer with no id is
+// refused on every call to a server.
+func (a *Agent) doPeerHTTP(ctx context.Context, client *http.Client, endpoint, method string, body []byte, out any, rule peerAnswerRule) error {
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return err
@@ -2225,13 +2253,14 @@ func (a *Agent) doHTTPRequest(ctx context.Context, client *http.Client, endpoint
 	if a.patToken != "" {
 		setPeerPAT(req, a.patToken)
 	}
+	nodeRule := a.cellGen != nil && rule == serverAnswers
 	var sent string
-	if a.cellGen != nil {
+	if nodeRule {
 		sent = a.cellGen.current().ID
 		req.Header.Set(HeaderCellGenerationSeen, cellGenerationSeenValue(sent))
 	}
 	resp, err := DoPeer(client, req)
-	if err == nil && a.cellGen != nil {
+	if err == nil && nodeRule {
 		// The node rule (cell_generation_node.go) before anything reads
 		// the answer, against the id this request carried.
 		got := resp.Header.Get(HeaderCellGeneration)

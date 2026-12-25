@@ -101,6 +101,25 @@ join or loss are normal.
    it and the gateway (`SB_GOSSIP_BIND_ADDR`, port 7001 by default), or a
    worker in another network segment.
 
+## Owner not placed (`SandboxdIngressOwnerUnplaced`)
+
+`aerolvm_ingress_owner_unplaced_total` keeps rising on a gateway: preview
+requests for a sandbox get `503` "sandbox is moving; retry", because the
+sandbox's owner, a worker, has no usable address in this gateway's own
+gossip. The worker is not in its view, is not a live worker there, or has
+no address (no data-plane host and no API URL). A move or a worker
+restart causes a few seconds of it.
+
+1. List the workers as the cell sees them: `aerolvm get nodes`. Look for a
+   worker that is not `Ready`.
+2. For each worker, `aerolvm describe node <name>` shows its
+   `Data plane host` and `API URL`. A worker with neither cannot get
+   previews from any gateway: set one of them on it.
+3. Check that this gateway sees each worker in its own gossip. A worker
+   that is up and `Ready` in the cell but unseen by the gateway is usually
+   a gossip port blocked between the two (`SB_GOSSIP_BIND_ADDR`, port 7001
+   by default).
+
 ## Served only by the orchestrator (no alert)
 
 A caller got `501` with the code `remote_mode_unsupported`, and
