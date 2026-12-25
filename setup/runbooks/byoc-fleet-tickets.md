@@ -324,7 +324,8 @@ plugs in through `api.WithFleetTicketActionLog`, which gets each ticket
 call once, after the handler, with its status.
 
 Each sandbox delete and API token delete now says who proposed it: one
-of your nodes, or one of the cell's servers. The log will use this to
+of your nodes, or one of the cell's servers. A token you revoke at your
+gateway names that gateway. The log will use this to
 tell your own deletes from the cell's. Two counters on your nodes count
 the deletes that name no one:
 `aerolvm_cluster_placement_feed_unknown_deletes_total` (sandboxes) and

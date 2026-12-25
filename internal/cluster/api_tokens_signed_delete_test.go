@@ -303,6 +303,51 @@ func TestSignedOnlyDeleteNeedsALeaderThatReadsTheMark(t *testing.T) {
 	}
 }
 
+// TestTokenDeleteForwardKeepsItsProposer (#2171 review P2-1): a follower
+// names itself on its own revoke before it forwards, and keeps the
+// gateway a route named, so the leader does not name the follower or
+// itself for a customer's revoke.
+func TestTokenDeleteForwardKeepsItsProposer(t *testing.T) {
+	follower, leaderID := newEgressInmemFollower(t)
+	l := newTokenLog(t)
+	l.setActive(signedTokensFSMOpsVersion, 0)
+	for _, tc := range []struct {
+		name   string
+		req    APITokenWriteRequest
+		wantBy string
+	}{
+		{"the follower's own revoke", APITokenWriteRequest{Delete: true, ID: "tok_0123456789ab"}, "server:eg-raft-follower"},
+		{"a gateway's revoke", APITokenWriteRequest{Delete: true, ID: "tok_0123456789ab", SignedOnly: true, ProposedBy: "node:gw-1"}, "node:gw-1"},
+		{"a create", APITokenWriteRequest{Token: newTokenRecord(t, "ci", "payments", controlplane.RoleRunner)}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got atomic.Value
+			leader := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req APITokenWriteRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				got.Store(req)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{}`)
+			}))
+			defer leader.Close()
+			index := newGossipMemberIndex()
+			index.upsert(Member{NodeID: leaderID, InternalURL: leader.URL, Alive: true, FSMOpsVersion: fsmOpsVersion})
+			c := &Cluster{nodeID: "eg-raft-follower", raft: &raftNode{raft: follower}, internalClient: leader.Client(),
+				patToken: "pat", gossip: &gossipNode{memberIndex: index}, fsm: l.fsm}
+			if _, err := c.WriteAPIToken(context.Background(), tc.req); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			req, ok := got.Load().(APITokenWriteRequest)
+			if !ok || req.ProposedBy != tc.wantBy {
+				t.Fatalf("forwarded %+v, want proposed_by %q", req, tc.wantBy)
+			}
+		})
+	}
+}
+
 // The verdict survives the forwarding hops like the others.
 func TestAPITokenWriteOutcomeCellOwn(t *testing.T) {
 	out := APITokenWriteOutcome(fmt.Errorf("%w: token tok_0123456789ab", ErrAPITokenCellOwn))

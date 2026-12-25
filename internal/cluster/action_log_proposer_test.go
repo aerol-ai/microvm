@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -55,6 +56,35 @@ func TestProposerFor(t *testing.T) {
 	}
 	if got := (&Cluster{}).proposerFor(command{Op: opDelete}, "w1", false); got != "" {
 		t.Fatalf("a node with no FSM named %q", got)
+	}
+}
+
+// A token delete names who the write says proposed it, in either form,
+// and the leader otherwise; below the gate, nobody (#2171 review P2-1).
+func TestTokenDeleteProposer(t *testing.T) {
+	gate := actionLogOriginFSMOpsVersion
+	for _, tc := range []struct {
+		name   string
+		active int
+		op     opCode
+		by     string
+		want   string
+	}{
+		{"a server's own revoke on the leader", gate, opDeleteAPIToken, "", "server:lead"},
+		{"a gateway's revoke", gate, opDeleteAPIToken, "node:gw1", "node:gw1"},
+		{"a follower's own revoke", gate, opDeleteAPIToken, "server:s2", "server:s2"},
+		{"a node with no id", gate, opDeleteAPIToken, "node:", "server:lead"},
+		{"a server with no id", gate, opDeleteAPIToken, "server:", "server:lead"},
+		{"neither form", gate, opDeleteAPIToken, "gw1", "server:lead"},
+		{"a token write", gate, opPutAPIToken, "node:gw1", ""},
+		{"below the gate, a gateway's revoke", gate - 1, opDeleteAPIToken, "node:gw1", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Cluster{nodeID: "lead", fsm: activeAt(t, tc.active)}
+			if got := c.tokenDeleteProposer(command{Op: tc.op}, tc.by); got != tc.want {
+				t.Fatalf("tokenDeleteProposer = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -477,5 +507,35 @@ func TestServerDeletesNameTheirProposerOnALeader(t *testing.T) {
 	}
 	if !del.Deleted || del.Proposer != server || del.CallID != e.CallID {
 		t.Fatalf("the sweep's token change = %+v, want %s under %s", del, server, e.CallID)
+	}
+
+	// A revoke names who the write says proposed it (#2171 review P2-1):
+	// a customer's revoke at their gateway is the gateway's, with no call
+	// id; a server's own is the server's; a value of neither form is the
+	// leader's.
+	for i, tc := range []struct{ name, by, want string }{
+		{"a server's own revoke on the leader", "", server},
+		{"a gateway's revoke", NodeProposer("gw-1"), "node:gw-1"},
+		{"a revoke a follower forwards", ServerProposer("srv-2"), "server:srv-2"},
+		{"a node with no id", NodeProposer(""), server},
+		{"neither form", "gw-1", server},
+	} {
+		rec := newTokenRecord(t, "ci-revoke-"+strconv.Itoa(i), "payments", controlplane.RoleRunner)
+		if _, err := leader.WriteAPIToken(bg, APITokenWriteRequest{Token: rec}); err != nil {
+			t.Fatalf("%s: put: %v", tc.name, err)
+		}
+		if _, err := leader.WriteAPIToken(bg, APITokenWriteRequest{Delete: true, ID: rec.ID, ProposedBy: tc.by}); err != nil {
+			t.Fatalf("%s: revoke: %v", tc.name, err)
+		}
+		changes, _ := leader.APITokenChanges(0)
+		var del identity.TokenChange
+		for _, ch := range changes.Changes {
+			if ch.ID == rec.ID {
+				del = ch
+			}
+		}
+		if !del.Deleted || del.Proposer != tc.want || del.CallID != "" {
+			t.Fatalf("%s: the token change = %+v, want %s with no call id", tc.name, del, tc.want)
+		}
 	}
 }

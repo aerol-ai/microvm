@@ -21,6 +21,10 @@ import (
 // deleted node's delete) gets a system call of its own (systemActionLogCall),
 // so it writes an event too and every server-made change has one.
 //
+// A token delete reaches the leader as a write call (WriteAPIToken), not
+// a forwarded command, so its proposer travels in the call: the internal
+// write route names a gateway from its mTLS peer (tokenDeleteProposer).
+//
 // A delete with no proposer is "unknown" to a gateway, which counts it and
 // raises no alert: one from before the gate, one served by a server on an
 // older build, one a gateway only sees by walking pages after a resnapshot.
@@ -65,9 +69,38 @@ func (c *Cluster) proposerFor(cmd command, sender string, server bool) string {
 		return ""
 	}
 	if server {
-		return "server:" + sender
+		return ServerProposer(sender)
 	}
-	return "node:" + sender
+	return NodeProposer(sender)
+}
+
+// ServerProposer and NodeProposer are the two Proposer forms: a server's
+// change, and a worker's or gateway's.
+func ServerProposer(id string) string { return "server:" + id }
+
+// NodeProposer: see ServerProposer.
+func NodeProposer(id string) string { return "node:" + id }
+
+// tokenDeleteProposer is the Proposer of a token delete this leader
+// proposes. Every token write reaches the leader as a call, not a
+// forwarded command, so stampProposal never sees it and the sender is in
+// the request: proposedBy, which the internal write route sets from the
+// mTLS peer of a gateway and which a server sets for its own revoke
+// before it forwards (APITokenWriteRequest.ProposedBy). A customer's
+// revoke at their gateway is "node:<gateway>", so it is not read as the
+// cell's own (#2171 review P2-1). With none, or a value of neither form,
+// the delete is this leader's. Below the gate it is "".
+func (c *Cluster) tokenDeleteProposer(cmd command, proposedBy string) string {
+	self := c.proposerFor(cmd, c.nodeID, true)
+	if self == "" {
+		return ""
+	}
+	for _, form := range []func(string) string{ServerProposer, NodeProposer} {
+		if id, ok := strings.CutPrefix(proposedBy, form("")); ok && id != "" {
+			return form(id)
+		}
+	}
+	return self
 }
 
 // The actions of a server's own change, which no admin call made.

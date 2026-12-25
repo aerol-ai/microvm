@@ -104,6 +104,13 @@ type APITokenWriteRequest struct {
 	ID         string               `json:"id,omitempty"`
 	SignedOnly bool                 `json:"signed_only,omitempty"`
 	Uncarry    *TokenUncarryRequest `json:"uncarry,omitempty"`
+	// ProposedBy, on a revoke, is who proposed it, for the token feed
+	// (action_log_proposer.go): NodeProposer of the gateway that sent a
+	// customer's revoke, which the internal write route sets from the
+	// mTLS peer and never takes from a gateway's body; or ServerProposer
+	// of the server the call reached, set there before it forwards. A
+	// server peer's value is kept, so a follower's hop keeps it.
+	ProposedBy string `json:"proposed_by,omitempty"`
 }
 
 // TokenUncarryRequest names the tokens to lift from the carry, or all. The
@@ -222,6 +229,10 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 				return APITokenWriteResponse{}, err
 			}
 		}
+		if req.Delete && req.ProposedBy == "" {
+			// This server's own revoke: the leader names this server.
+			req.ProposedBy = ServerProposer(c.nodeID)
+		}
 		var out APITokenWriteResponse
 		if err := c.forwardToLeaderJSON(ctx, "API token write", PublicInternalAPITokenWritePath, req, &out); err != nil {
 			return APITokenWriteResponse{}, err
@@ -258,9 +269,9 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 	cmd := command{Op: opPutAPIToken, StampUnixNano: now.UnixNano()}
 	if req.Delete {
 		cmd.Op, cmd.APITokenID = opDeleteAPIToken, req.ID
-		// Every token delete is proposed here, on the leader: a server's
+		// The gateway or server the write names, or this leader
 		// (action_log_proposer.go).
-		cmd.Proposer = c.proposerFor(cmd, c.nodeID, true)
+		cmd.Proposer = c.tokenDeleteProposer(cmd, req.ProposedBy)
 	} else {
 		token := req.Token
 		cmd.APIToken = &token

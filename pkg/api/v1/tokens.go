@@ -310,8 +310,17 @@ func (h *handlers) clusterInternalAPITokenWrite(w http.ResponseWriter, r *http.R
 			fmt.Errorf("%w: %s", cluster.ErrAPITokenWriterRefused, why)))
 		return
 	}
-	if req.Delete && !h.isTokenWritePeer(peerID) {
-		req.SignedOnly = true
+	if !h.isTokenWritePeer(peerID) {
+		// Only a gateway gets here (tokenWriteRefusal). Its revoke is the
+		// customer's own, named from the mTLS peer and never from the body,
+		// so the token feed does not read it as the cell's
+		// (cluster.tokenDeleteProposer). A server's value is kept: a
+		// follower that forwards a gateway's revoke keeps the gateway.
+		req.ProposedBy = ""
+		if req.Delete {
+			req.SignedOnly = true
+			req.ProposedBy = cluster.NodeProposer(peerID)
+		}
 	}
 	resp, err := writer.WriteAPIToken(r.Context(), req)
 	if err != nil {
