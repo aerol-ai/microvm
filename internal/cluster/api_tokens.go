@@ -153,6 +153,18 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 		return APITokenWriteResponse{}, err
 	}
 	if c.raft.raft.State() != raft.Leader {
+		if req.Delete && req.SignedOnly {
+			// A leader on a build before signed tokens drops the mark (an
+			// unknown JSON field) and would remove whatever it holds, one
+			// of the cell's own records too, which this server may not
+			// have applied yet. Send a gateway's revoke on only while
+			// every server reads the mark. signed_only ships with gate 35
+			// (#2061 and part 3b-3 land in one release), so a server that
+			// reports it checks the mark.
+			if err := c.raftServersSupport(signedTokensFSMOpsVersion, "a gateway's API token revoke"); err != nil {
+				return APITokenWriteResponse{}, err
+			}
+		}
 		var out APITokenWriteResponse
 		if err := c.forwardToLeaderJSON(ctx, "API token write", PublicInternalAPITokenWritePath, req, &out); err != nil {
 			return APITokenWriteResponse{}, err

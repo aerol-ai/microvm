@@ -499,8 +499,9 @@ func TestGatewayTokenRevokeRefusals(t *testing.T) {
 
 // When a revoke fails: a Secret the gateway cannot write revokes nothing
 // and sends nothing. A record the cell holds unsigned is the cell's own
-// (403). Once listed, the token stays listed when the cell is down or a
-// server refuses the gateway (an older build): a retry sends only the
+// (403). Once listed, the token stays listed when the cell is down, a
+// server refuses the gateway (an older build), or a server will not send
+// the revoke to a leader on an older build (503): a retry sends only the
 // delete.
 func TestGatewayTokenRevokeFailures(t *testing.T) {
 	rc := newRemoteCell(t)
@@ -540,6 +541,7 @@ func TestGatewayTokenRevokeFailures(t *testing.T) {
 	}{
 		"the cell is down":           {errors.New("the link broke mid-write"), "listed as revoked"},
 		"an older server":            {cluster.ErrAPITokenWriterRefused, "upgraded"},
+		"a leader on an older build": {cluster.ErrClusterVersion, "upgraded"},
 		"an unsigned record it made": {cluster.ErrAPITokenCellOwn, ""},
 	} {
 		id := made("ci-" + strings.ReplaceAll(name, " ", "-"))
@@ -549,7 +551,8 @@ func TestGatewayTokenRevokeFailures(t *testing.T) {
 			if !errors.Is(err, ErrAPITokenRevokeCellOnly) {
 				t.Errorf("%s: %v", name, err)
 			}
-		} else if !errors.Is(err, ErrAPITokensUnavailable) || errors.Is(err, ErrAPITokenInvalid) || !strings.Contains(err.Error(), tc.want) {
+		} else if !errors.Is(err, ErrAPITokensUnavailable) || errors.Is(err, ErrAPITokenInvalid) || errors.Is(err, ErrAPITokenClusterVersion) ||
+			!strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: %v", name, err)
 		}
 		if _, listed := rc.secretState().Revoked[id]; !listed {

@@ -250,6 +250,59 @@ func TestSignedOnlyDeleteBeforeForward(t *testing.T) {
 	}
 }
 
+// TestSignedOnlyDeleteNeedsALeaderThatReadsTheMark (#2110 review P3-45):
+// in a rolling upgrade, a leader on a build before signed tokens drops the
+// mark and would remove one of the cell's own records. A follower sends a
+// gateway's revoke on only while every server reads the mark: by the
+// active version once set, by gossip before. A server's own revoke goes
+// on as before.
+func TestSignedOnlyDeleteNeedsALeaderThatReadsTheMark(t *testing.T) {
+	follower, leaderID := newEgressInmemFollower(t)
+	for _, tc := range []struct {
+		name      string
+		active    int // 0: not set
+		leaderFV  int // 0: not in gossip
+		marked    bool
+		forwarded bool
+	}{
+		{"a leader before signed tokens", 0, signedTokensFSMOpsVersion - 1, true, false},
+		{"a leader gossip has not seen", 0, 0, true, false},
+		{"a leader that reads the mark", 0, signedTokensFSMOpsVersion, true, true},
+		{"an active version before signed tokens", signedTokensFSMOpsVersion - 1, fsmOpsVersion, true, false},
+		{"an active version with signed tokens", signedTokensFSMOpsVersion, signedTokensFSMOpsVersion - 1, true, true},
+		{"a server's own revoke, old leader", 0, signedTokensFSMOpsVersion - 1, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newTokenLog(t)
+			if tc.active > 0 {
+				l.setActive(tc.active, 0)
+			}
+			var forwards atomic.Int32
+			leader := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				forwards.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{}`)
+			}))
+			defer leader.Close()
+			index := newGossipMemberIndex()
+			if tc.leaderFV > 0 {
+				index.upsert(Member{NodeID: leaderID, InternalURL: leader.URL, Alive: true, FSMOpsVersion: tc.leaderFV})
+			} else {
+				index.upsert(Member{NodeID: "someone-else", InternalURL: leader.URL, Alive: true, FSMOpsVersion: fsmOpsVersion})
+			}
+			c := &Cluster{nodeID: "eg-raft-follower", raft: &raftNode{raft: follower}, internalClient: leader.Client(),
+				patToken: "pat", gossip: &gossipNode{memberIndex: index}, fsm: l.fsm}
+			_, err := c.WriteAPIToken(context.Background(), APITokenWriteRequest{Delete: true, ID: "tok_0123456789ab", SignedOnly: tc.marked})
+			if (forwards.Load() == 1) != tc.forwarded {
+				t.Fatalf("forwarded = %v (err %v), want %v", forwards.Load() == 1, err, tc.forwarded)
+			}
+			if !tc.forwarded && !errors.Is(err, ErrClusterVersion) {
+				t.Fatalf("held back with %v, want ErrClusterVersion", err)
+			}
+		})
+	}
+}
+
 // The verdict survives the forwarding hops like the others.
 func TestAPITokenWriteOutcomeCellOwn(t *testing.T) {
 	out := APITokenWriteOutcome(fmt.Errorf("%w: token tok_0123456789ab", ErrAPITokenCellOwn))

@@ -274,9 +274,11 @@ func (s *Service) revokeAPITokenAtGateway(ctx context.Context, id string) error 
 				s.logger.Warn("gateway API token revoke: the cell holds a token the gateways made without its signature", "token_id", id)
 			}
 			return err
-		case errors.Is(err, ErrAPITokenInvalid):
-			// On a delete, only a server that refuses a gateway's revoke
-			// as the writer: a build before this one, mid-upgrade.
+		case errors.Is(err, ErrAPITokenInvalid), errors.Is(err, ErrAPITokenClusterVersion):
+			// On a delete, only mid-upgrade: a server that refuses a
+			// gateway's revoke as the writer (a build before this one), or
+			// one that will not send it to a leader on such a build. A
+			// retry works once every server is upgraded.
 			err = fmt.Errorf("%w: a server refused this gateway's revoke (are all servers upgraded?): %v", ErrAPITokensUnavailable, err)
 		}
 		if listed {
