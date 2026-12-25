@@ -285,6 +285,24 @@ func TestCellLimitsRollOneServer(t *testing.T) {
 		t.Fatalf("stored record = %+v %v", stored.Status.CellLimitsRoll, err)
 	}
 
+	// A pass before the pod is made again (its own status write and the
+	// AerolNode's both requeue the cell) keeps the record and says the
+	// roll is not done. Review of #2155 (P2-1): it cleared the record and
+	// said InSync, so the pod below was ended again, at every cycle.
+	noPod := func(t *testing.T, podUID string) {
+		t.Helper()
+		if err := g.sync(t); err != nil {
+			t.Fatal(err)
+		}
+		if ro := g.c.Status.CellLimitsRoll; ro == nil || ro.PodUID != podUID {
+			t.Fatalf("a pass with no pod: record %+v, want the end of %s", ro, podUID)
+		}
+		if st, msg := g.cond(t); st != "False/Rolling" || !strings.Contains(msg, "waiting for prod-server-0's pod to be made again") {
+			t.Fatalf("a pass with no pod: condition %s %q", st, msg)
+		}
+	}
+	noPod(t, "pod-1")
+
 	// The pod made again still runs the old cap: Stuck, one Warning, and
 	// it is not ended again.
 	if err := g.cl.Create(ctx, limitsPod("prod-server-0", "pod-2", trialEnv("40", "2")...)); err != nil {
@@ -320,6 +338,7 @@ func TestCellLimitsRollOneServer(t *testing.T) {
 	if ro := g.c.Status.CellLimitsRoll; ro == nil || ro.PodUID != "pod-2" || !strings.Contains(ro.Want, "MAX_SANDBOXES=60") {
 		t.Fatalf("roll record = %+v", ro)
 	}
+	noPod(t, "pod-2")
 
 	// Made again with the spec's limits: in sync, the record cleared.
 	want60 := wantCellLimits(g.c)
@@ -673,13 +692,22 @@ func TestCellLimitsRollNoOp(t *testing.T) {
 	if st, _ := g.cond(t); st != "" || g.c.Status.CellLimitsRoll != nil {
 		t.Fatalf("a paid cell in sync: condition %q, record %+v", st, g.c.Status.CellLimitsRoll)
 	}
-	// A server whose pod is still being made gets the spec's limits.
+	// A server whose pod is still being made gets the spec's limits, but
+	// until it exists the cell does not say it is in sync.
 	g = newCellRig(t, trialCluster(), server("prod-server-0", v1.StatePending))
 	if err := g.sync(t); err != nil {
 		t.Fatal(err)
 	}
-	if st, _ := g.cond(t); st != "True/InSync" {
-		t.Fatalf("no pod yet: condition %q", st)
+	if st, msg := g.cond(t); st != "False/Waiting" || msg != "waiting for prod-server-0's pod to be made" {
+		t.Fatalf("no pod yet: condition %s %q", st, msg)
+	}
+	// A paid cell with no condition says nothing while a pod is made.
+	g = newCellRig(t, controlOnlyCluster(), server("prod-server-0", v1.StatePending))
+	if err := g.sync(t); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := g.cond(t); st != "" {
+		t.Fatalf("a paid cell's pod being made: condition %q", st)
 	}
 }
 
@@ -705,7 +733,8 @@ func TestTrialToPaidThroughReconcile(t *testing.T) {
 	if servers := nodesByRole(t, cl)[v1.RoleServer]; len(servers) != 3 {
 		t.Fatalf("servers = %d, want 3", len(servers))
 	}
-	if cond := meta.FindStatusCondition(got.Status.Conditions, CondCellLimitsInSync); cond == nil || cond.Reason != "Waiting" || !strings.Contains(cond.Message, "not serving") {
+	// Their pods are not made yet: the restart waits for them.
+	if cond := meta.FindStatusCondition(got.Status.Conditions, CondCellLimitsInSync); cond == nil || cond.Reason != "Waiting" || cond.Message != "waiting for prod-server-1's pod to be made" {
 		t.Fatalf("while servers 1 and 2 start = %+v", cond)
 	}
 	if uid := (&cellRig{cl: cl}).podUID(t, "prod-server-0"); uid != "pod-0" {

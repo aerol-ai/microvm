@@ -193,11 +193,16 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 		have string
 	}
 	var drifted []drift
+	missing := ""
 	for _, n := range servers {
 		var pod corev1.Pod
 		err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: n.Name}, &pod)
 		if apierrors.IsNotFound(err) {
-			// Being made: it gets the spec's limits.
+			// Being made: new, or between this roll's end and the node
+			// controller making it again. Its limits are unknown until then.
+			if missing == "" {
+				missing = n.Name
+			}
 			continue
 		}
 		if err != nil {
@@ -214,6 +219,20 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 			return nil
 		}
 		drifted = append(drifted, drift{node: n, pod: &pod, have: have})
+	}
+	if missing != "" {
+		// Nothing is in sync while a server has no pod, and the record
+		// stays. A pass that cleared it here, after this roll's end and
+		// before the pod is made again, would let a pod made again that
+		// still differs be ended again, and on a one-server cell that is an
+		// outage at every cycle. No other server is ended meanwhile.
+		switch ro := c.Status.CellLimitsRoll; {
+		case ro != nil && ro.Node == missing:
+			r.setCondition(c, CondCellLimitsInSync, metav1.ConditionFalse, "Rolling", fmt.Sprintf("waiting for %s's pod to be made again with %s", missing, limitsWords(want)))
+		case want != "" || meta.FindStatusCondition(c.Status.Conditions, CondCellLimitsInSync) != nil:
+			r.setCondition(c, CondCellLimitsInSync, metav1.ConditionFalse, "Waiting", fmt.Sprintf("waiting for %s's pod to be made", missing))
+		}
+		return nil
 	}
 	if len(drifted) == 0 {
 		c.Status.CellLimitsRoll = nil
