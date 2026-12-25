@@ -133,7 +133,8 @@ func TestEgressAuditBindingLeaseExpires(t *testing.T) {
 }
 
 // An unreachable authority must fail CLOSED, exactly as the per-event read
-// did, and must not be cached as a lease.
+// did, and must not be cached as a lease: what it leaves is the error,
+// remembered for a moment (auditBindingReadErrorTTL), never a verdict.
 func TestEgressAuditBindingFailsClosedWithoutAuthority(t *testing.T) {
 	svc := &Service{cfg: config.Config{EnableCluster: true}}
 	if err := svc.validateEgressAuditBinding(context.Background(), "sb-x", "inc-1"); err == nil {
@@ -141,10 +142,11 @@ func TestEgressAuditBindingFailsClosedWithoutAuthority(t *testing.T) {
 	}
 	leases := svc.ownershipLeases()
 	leases.mu.Lock()
-	entries := len(leases.entries)
-	leases.mu.Unlock()
-	if entries != 0 {
-		t.Fatalf("an unavailable authority left %d leases behind", entries)
+	defer leases.mu.Unlock()
+	for id, e := range leases.entries {
+		if e.readErr == nil || e.ownedBySelf || e.incarnationID != "" {
+			t.Fatalf("an unavailable authority left a lease behind for %s: %+v", id, e)
+		}
 	}
 }
 

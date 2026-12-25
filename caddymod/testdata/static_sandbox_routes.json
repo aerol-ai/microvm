@@ -1,0 +1,112 @@
+{
+  "plugin": {
+    "@id": "sandbox-ingress-proxy",
+    "handle": [
+      {
+        "defaults": [
+          "2280"
+        ],
+        "destinations": [
+          "{sbport}"
+        ],
+        "handler": "map",
+        "mappings": [
+          {
+            "input_regexp": "^[^.]+-([0-9]+)\\.",
+            "outputs": [
+              "${1}"
+            ]
+          }
+        ],
+        "source": "{http.request.host}"
+      },
+      {
+        "dynamic_upstreams": {
+          "fallback": "127.0.0.1:21213",
+          "name": "{http.request.host}.owner.internal.",
+          "port": "{sbport}",
+          "refresh": "1s",
+          "resolver": "127.0.0.1:53053",
+          "source": "aerolvm_route"
+        },
+        "flush_interval": -1,
+        "handler": "reverse_proxy",
+        "stream_close_delay": "10m",
+        "upstreams": [
+          {
+            "dial": "127.0.0.1:21213"
+          }
+        ]
+      }
+    ],
+    "match": [
+      {
+        "not": [
+          {
+            "host": [
+              "d.test"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "stock": {
+    "@id": "sandbox-ingress-proxy",
+    "handle": [
+      {
+        "defaults": [
+          "2280"
+        ],
+        "destinations": [
+          "{sbport}"
+        ],
+        "handler": "map",
+        "mappings": [
+          {
+            "input_regexp": "^[^.]+-([0-9]+)\\.",
+            "outputs": [
+              "${1}"
+            ]
+          }
+        ],
+        "source": "{http.request.host}"
+      },
+      {
+        "dynamic_upstreams": {
+          "name": "{http.request.host}.owner.internal.",
+          "port": "{sbport}",
+          "refresh": "1s",
+          "resolver": {
+            "addresses": [
+              "127.0.0.1:53053"
+            ]
+          },
+          "source": "a",
+          "versions": {
+            "ipv4": true
+          }
+        },
+        "flush_interval": -1,
+        "handler": "reverse_proxy",
+        "stream_close_delay": "10m",
+        "upstreams": [
+          {
+            "dial": "127.0.0.1:21213"
+          }
+        ]
+      }
+    ],
+    "match": [
+      {
+        "not": [
+          {
+            "host": [
+              "d.test"
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

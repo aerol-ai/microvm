@@ -55,6 +55,7 @@ type Rollouts interface {
 	ApplyRollout(ctx context.Context, caller string, req upgradewire.ApplyRequest) (*upgradewire.Rollout, bool, error)
 	RolloutCommand(ctx context.Context, caller, command string) (*upgradewire.Rollout, error)
 	TransferLeadership(ctx context.Context, to string) (upgradewire.LeaderTransferResponse, error)
+	ReportOperatorVersion(ctx context.Context, caller, version string) (upgradewire.OperatorVersionReport, error)
 }
 
 // Rollout commands RolloutCommand takes.
@@ -80,7 +81,13 @@ func (c *Cluster) GetRollout(_ context.Context) (*upgradewire.Rollout, error) {
 	if r == nil {
 		return nil, rolloutErr(http.StatusNotFound, "not_found", "this cluster never had a rollout", "")
 	}
-	return RolloutAPIView(r, active), nil
+	out := RolloutAPIView(r, active)
+	if rec := c.fsm.operatorVersionView(); rec != nil {
+		// The customer's operator reads it here and reports its own
+		// version only when this differs (operator_skew.go).
+		out.OperatorVersion = rec.Version
+	}
+	return out, nil
 }
 
 // ApplyRollout starts a rollout, or answers the current one (§6.6 table).
@@ -151,6 +158,9 @@ func (c *Cluster) ApplyRollout(ctx context.Context, caller string, req upgradewi
 			return nil, false, err
 		}
 		if err := c.checkSkew(rec); err != nil {
+			return nil, false, err
+		}
+		if err := c.checkOperatorSkew(rec); err != nil {
 			return nil, false, err
 		}
 		spec = rec

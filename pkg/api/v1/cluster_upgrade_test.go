@@ -43,6 +43,10 @@ type upgradeStub struct {
 	putBody    string
 	served     string
 	forwarded  int
+	// opVersion is the last version ReportOperatorVersion was sent, and
+	// opChanged what it answers for Changed.
+	opVersion string
+	opChanged bool
 }
 
 func newUpgradeStub() *upgradeStub {
@@ -59,6 +63,13 @@ func (s *upgradeStub) ApplyRollout(_ context.Context, caller string, req upgrade
 		return nil, false, s.err
 	}
 	return s.rollout, s.created, nil
+}
+func (s *upgradeStub) ReportOperatorVersion(_ context.Context, caller, version string) (upgradewire.OperatorVersionReport, error) {
+	s.caller, s.opVersion = caller, version
+	if s.err != nil {
+		return upgradewire.OperatorVersionReport{}, s.err
+	}
+	return upgradewire.OperatorVersionReport{Version: version, Changed: s.opChanged}, nil
 }
 func (s *upgradeStub) RolloutCommand(_ context.Context, caller, command string) (*upgradewire.Rollout, error) {
 	s.caller, s.command = caller, command
@@ -205,6 +216,7 @@ func TestClusterUpgradeOffClusterMode(t *testing.T) {
 	for _, c := range []struct{ method, path string }{
 		{http.MethodGet, upgradewire.ClusterUpgradePath}, {http.MethodPost, upgradewire.ClusterUpgradePath},
 		{http.MethodPost, upgradewire.ClusterUpgradeStopPath}, {http.MethodPost, upgradewire.ClusterLeaderTransferPath},
+		{http.MethodPost, upgradewire.ClusterUpgradeOperatorPath},
 		{http.MethodPut, upgradewire.ClusterUpgradeFilesPath + "/" + sum},
 	} {
 		rr := serveBody(mux, c.method, c.path, "{}")

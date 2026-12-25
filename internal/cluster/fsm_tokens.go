@@ -54,7 +54,7 @@ var (
 //   - every server checks the same before it proposes or forwards one
 //     (signedTokenWriteAllowed), so a write the apply would refuse never
 //     takes a log entry.
-const signedTokensFSMOpsVersion = 34
+const signedTokensFSMOpsVersion = 35
 
 // apiTokenApplyResult is the leader FSM's answer to opPutAPIToken.
 type apiTokenApplyResult struct {

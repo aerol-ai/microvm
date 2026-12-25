@@ -11,6 +11,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/egress"
+	"github.com/aerol-ai/microvm/internal/nodeupgrade"
 	"github.com/aerol-ai/microvm/internal/version"
 )
 
@@ -37,19 +38,25 @@ func isVersionArg(arg string) bool {
 // tag but different values cannot both lead a rolling upgrade safely, so it
 // is printed beside the tag. egress_gateway_protocol is the protocol an
 // egress gateway started from this binary speaks, and commands lists the
-// node commands a caller may run on it ("upgrade-node", eng D7).
+// node commands a caller may run on it ("upgrade-node", eng D7). features
+// lists what this build can do that an older one cannot, for the upgrader
+// to check before it installs a build (nodeupgrade.FeatureCaddyAdminSocket).
 type buildInfo struct {
 	Version               string   `json:"version"`
 	Commit                string   `json:"commit,omitempty"`
 	FSMOpsVersion         int      `json:"fsm_ops_version"`
 	EgressGatewayProtocol int      `json:"egress_gateway_protocol"`
 	Commands              []string `json:"commands"`
+	Features              []string `json:"features"`
 	GoVersion             string   `json:"go_version"`
 	Platform              string   `json:"platform"`
 }
 
 // nodeCommands are the commands buildInfo.Commands lists.
 var nodeCommands = []string{"upgrade-node", "host-apply", "backup", "restore", "recover-quorum", "init", "join", "preflight", "adopt", "reset"}
+
+// buildFeatures are the features buildInfo.Features lists.
+var buildFeatures = []string{nodeupgrade.FeatureCaddyAdminSocket}
 
 // readBuildInfo is debug.ReadBuildInfo; tests replace it.
 var readBuildInfo = debug.ReadBuildInfo
@@ -61,6 +68,7 @@ func currentBuildInfo() buildInfo {
 		FSMOpsVersion:         cluster.FSMOpsVersion(),
 		EgressGatewayProtocol: egress.ProtocolVersion,
 		Commands:              nodeCommands,
+		Features:              buildFeatures,
 		GoVersion:             runtime.Version(),
 		Platform:              runtime.GOOS + "/" + runtime.GOARCH,
 	}

@@ -707,6 +707,14 @@ edge:
     limits: { cpu: 250m, memory: 256Mi }
   service:
     type: LoadBalancer
+  # Raw TCP ports (expose_port protocol=tcp). The edge serves each one on a
+  # host port of the pod, which no Service publishes, so the tcp://<domain>
+  # address it answers reaches nothing from outside the cluster. Off (the
+  # default): such an expose fails with a 501, tcp_expose_unavailable. On:
+  # clients inside the cluster can use the pod's address and the host_port
+  # (single mode lets every pod in; cluster mode only this install's pods
+  # and networkPolicy.extraIngressFrom). Needs edge.enabled.
+  exposeTCP: false
 
 # Prometheus monitoring (plans/kubernetes-v2-architecture.md P6, P9): a
 # ServiceMonitor per kind of pod, a PrometheusRule with the alerts in
@@ -1079,9 +1087,11 @@ cluster:
     replicas: 2
     # Helm installs the CRDs on the first install only. On: a short Job
     # before each `helm upgrade` updates AerolVM's two CRDs to this chart's
-    # (its role may update only those two). Off when someone else manages
-    # CRDs (Argo CD applies crds/ itself); then apply charts/aerolvm/crds/
-    # before each upgrade.
+    # (its role may update only those two). CRDs are cluster-wide: the Job
+    # keeps CRDs from a newer release (aerolvm.io/release), which another
+    # install may have put there, and says so in a Warning event. Off when
+    # someone else manages CRDs (Argo CD applies crds/ itself); then apply
+    # charts/aerolvm/crds/ before each upgrade.
     upgradeCRDs: true
     # Run every release image by the digest its tag named when the
     # operator first met the version, so a tag moved in the registry or a

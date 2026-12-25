@@ -59,6 +59,10 @@ type fakeAPI struct {
 	floors      []string
 	activeFV    int
 	activeFVErr error
+	// opReports is each ReportOperatorVersion call's version, in order;
+	// opReportErr refuses them.
+	opReports   []string
+	opReportErr error
 
 	// auditExport answers AuditExport by node; auditExportErr answers a
 	// node it lacks (nil: a 404).
@@ -360,6 +364,13 @@ func (f *fakeAPI) ApplyImages(_ context.Context, v string, req upgradewire.Apply
 }
 func (f *fakeAPI) ActiveFSMOpsVersion(context.Context) (int, error) {
 	return f.activeFV, f.activeFVErr
+}
+func (f *fakeAPI) ReportOperatorVersion(_ context.Context, v string) (upgradewire.OperatorVersionReport, error) {
+	f.opReports = append(f.opReports, v)
+	if f.opReportErr != nil {
+		return upgradewire.OperatorVersionReport{}, f.opReportErr
+	}
+	return upgradewire.OperatorVersionReport{Version: v, Changed: true}, nil
 }
 func (f *fakeAPI) Rollback(context.Context) error {
 	f.rolledBack++

@@ -44,6 +44,9 @@ const (
 	// secretAuditReasonTornTail marks a gap the sink chained at boot after
 	// cutting an unterminated, unparseable tail that a crash left mid-append.
 	secretAuditReasonTornTail = "torn_tail"
+	// secretAuditReasonBindingNotChecked is the reason on an
+	// egress_unverified record (unverifiedEgressMarkers).
+	secretAuditReasonBindingNotChecked = "binding_not_checked"
 
 	// secretAuditKindSecretOpen is an explicit stored kind. Missing Kind is not
 	// reinterpreted. secretAuditKindEgress is host-mediated destination
@@ -57,6 +60,12 @@ const (
 	// record it cannot cut out of the chain: its two link hashes and nothing
 	// that says who opened what. See redactSecretAuditEvent.
 	secretAuditKindRetentionRedacted = auditlog.KindRetentionRedacted
+
+	// secretAuditKindEgressUnverified follows egress records the spill
+	// drain wrote: their capability verified, but no binding check ran
+	// (unverifiedEgressMarkers). Existing fields only, so the chain format
+	// and every older reader are unchanged.
+	secretAuditKindEgressUnverified = "egress_unverified"
 
 	defaultSecretAuditBuffer = 1024
 	// enterpriseSecretAuditBuffer reduces spill likelihood under burst open
@@ -1318,6 +1327,9 @@ func (s *fileAuditSink) drainSpill() bool {
 		// Worker-spilled records take the same budget as everything else:
 		// the spill file is a path into the log, not around the quota.
 		kept, _ := s.egressQuota.admit(batch)
+		// After the budget: a marker counts only records that are written,
+		// and is never refused itself.
+		kept = append(kept, s.unverifiedEgressMarkers(kept, time.Now().UTC())...)
 		if len(kept) > 0 {
 			if err := s.writeEventBatch(kept, true, false); err != nil {
 				return false
@@ -1380,6 +1392,79 @@ func (s *fileAuditSink) drainSpill() bool {
 }
 
 const secretAuditSpillDestMax = 512
+
+// auditSpillEgressUnverifiedTotal counts the egress records the drain wrote
+// without a binding check, the sum of the markers' dropped fields.
+var auditSpillEgressUnverifiedTotal = expvar.NewInt("aerolvm_audit_spill_egress_unverified_total")
+
+// unverifiedEgressMarkers returns one egress_unverified record for each
+// (sandbox, incarnation) with egress records in a drained batch, in the
+// order each first appears. Its dropped field is how many of them the batch
+// holds; none was dropped, the field just carries the count.
+//
+// Why: the drain verifies a spilled egress record's capability (this
+// daemon's key, one sandbox and incarnation, not expired), but not its
+// binding: whether this node still owned the sandbox under that
+// incarnation. The ingest checks that, and a record reaches the spill
+// exactly when the ingest could not answer (#2054: a failed placement
+// read, a daemon that was down). Each record is a dial that really
+// happened, under its own incarnation, so it is kept; the marker tells a
+// reader which ones skipped the check. A new kind made of existing fields,
+// not a new field: a field would change every record's hash (see
+// auditlog.Event's Caller).
+//
+// The event id comes from the batch's content, so a batch written again
+// after a crash mid-drain repeats the same marker id with it.
+func (s *fileAuditSink) unverifiedEgressMarkers(kept []SecretAuditEvent, now time.Time) []SecretAuditEvent {
+	type key struct{ sandboxID, incarnationID string }
+	var order []key
+	var counts map[key]int64
+	var firstEvent map[key]string
+	for _, ev := range kept {
+		if ev.Kind != secretAuditKindEgress || ev.SandboxID == "" {
+			continue
+		}
+		k := key{ev.SandboxID, ev.IncarnationID}
+		if counts == nil {
+			counts, firstEvent = map[key]int64{}, map[key]string{}
+		}
+		if counts[k] == 0 {
+			order = append(order, k)
+			firstEvent[k] = ev.EventID
+		}
+		counts[k]++
+	}
+	if len(order) == 0 {
+		return nil
+	}
+	actor := ""
+	if s.spillActor != nil {
+		actor = s.spillActor()
+	}
+	markers := make([]SecretAuditEvent, 0, len(order))
+	for _, k := range order {
+		ownerRef := ""
+		if s.spillOwnerRef != nil {
+			ownerRef = s.spillOwnerRef(k.sandboxID)
+		}
+		sum := sha256.Sum256([]byte(k.sandboxID + "\x00" + k.incarnationID + "\x00" + firstEvent[k] + "\x00" + strconv.FormatInt(counts[k], 10)))
+		markers = append(markers, SecretAuditEvent{
+			Time:          now,
+			EventID:       "ae-egress-unverified-" + hex.EncodeToString(sum[:8]),
+			Actor:         actor,
+			NodeID:        actor,
+			SandboxID:     k.sandboxID,
+			IncarnationID: k.incarnationID,
+			OwnerRef:      ownerRef,
+			Kind:          secretAuditKindEgressUnverified,
+			Result:        secretAuditResultSuccess,
+			Reason:        secretAuditReasonBindingNotChecked,
+			Dropped:       counts[k],
+		})
+		auditSpillEgressUnverifiedTotal.Add(counts[k])
+	}
+	return markers
+}
 
 // spillMalformedGap is the record that stands in for a spill line the drain
 // refused to chain: oversized, not JSON, or a kind workers are not allowed

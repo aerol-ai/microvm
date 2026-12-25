@@ -89,12 +89,12 @@ func TestFleetTicketAlertRules(t *testing.T) {
 // alerts: a clock 7 s ahead or behind the scrape fires each skew alert and
 // 4 s does not, and a host that stopped syncing fires the not-synced alert
 // before it drifts. The skew file runs on the setup rules and again on the
-// chart's (promtoolSetupAndChart): the Helm chart carries SandboxdClockSkew
+// chart's (promtoolOnSetupAndChart): the Helm chart carries SandboxdClockSkew
 // only, in a group with no 30s interval of its own. The not-synced file
 // runs on the setup rules alone. It needs promtool on PATH (or PROMTOOL),
 // and skips without it unless AEROLVM_CHART_TOOLS=require.
 func TestFleetTicketClockAlertsFire(t *testing.T) {
-	promtoolSetupAndChart(t, "sandboxd-clock-skew.test.yaml")
+	promtoolOnSetupAndChart(t, "sandboxd-clock-skew.test.yaml")
 	root := repoRoot(t)
 	promtool := chartTool(t, "PROMTOOL", "promtool")
 	node := filepath.Join(root, "setup", "prometheus", "testdata", "sandboxd-fleet-ticket-clock.test.yaml")
