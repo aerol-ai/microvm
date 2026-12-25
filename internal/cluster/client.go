@@ -1798,6 +1798,9 @@ func (c *Cluster) applyCommand(ctx context.Context, cmd command) error {
 		if payload, cmd, err = c.stampProposal(payload, cmd, c.nodeID, true); err != nil {
 			return err
 		}
+		if payload, cmd, err = c.admitActionLog(payload, cmd, true); err != nil {
+			return err
+		}
 		c.forgetUncordoned(cmd)
 		if isRawObligationReport(cmd) {
 			// Queued, not applied: the batcher folds every owner's report
@@ -1918,6 +1921,9 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 		return err
 	}
 	if payload, cmd, err = c.stampProposal(payload, cmd, sender, role == JoinRoleServer); err != nil {
+		return err
+	}
+	if payload, cmd, err = c.admitActionLog(payload, cmd, role == JoinRoleServer); err != nil {
 		return err
 	}
 	c.forgetUncordoned(cmd)

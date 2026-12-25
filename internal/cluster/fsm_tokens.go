@@ -61,6 +61,9 @@ const signedTokensFSMOpsVersion = 35
 // apiTokenApplyResult is the leader FSM's answer to opPutAPIToken.
 type apiTokenApplyResult struct {
 	Token identity.TokenRecord
+	// Retry: a retried proposal of the same create, answered with the row
+	// it made.
+	Retry bool
 }
 
 // apiTokenState is the replicated token table plus its change ring. It has
@@ -140,7 +143,7 @@ func (f *placementFSM) applyPutAPITokenLocked(cmd command) (any, error) {
 		// overwrites one. A different signature is a different write,
 		// so it gets the id error, never the stored row.
 		if old.NameKey() == in.NameKey() && bytes.Equal(old.SecretHash, in.SecretHash) && bytes.Equal(old.Signed, in.Signed) {
-			return apiTokenApplyResult{Token: old.Clone()}, nil
+			return apiTokenApplyResult{Token: old.Clone(), Retry: true}, nil
 		}
 		return nil, fmt.Errorf("%w: %s", ErrAPITokenIDTaken, in.ID)
 	}

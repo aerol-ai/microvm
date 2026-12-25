@@ -79,12 +79,13 @@ func (l *joinLog) apply(cmd command) any {
 func TestFSMJoinTokenPutAndDelete(t *testing.T) {
 	l := newJoinLog(t)
 	_, rec := testJoinToken(t, JoinRoleWorker, 100, time.Hour, false)
-	got, ok := l.apply(putTokenCmd(rec, 100)).(JoinTokenRecord)
+	res, ok := l.apply(putTokenCmd(rec, 100)).(joinTokenApplyResult)
+	got := res.Token
 	if !ok || got.ID != rec.ID || got.Role != JoinRoleWorker {
 		t.Fatalf("put = %+v", got)
 	}
 	// A retried put of the same token answers the stored row.
-	if again, ok := l.apply(putTokenCmd(rec, 200)).(JoinTokenRecord); !ok || again.CreatedUnixNano != 100 {
+	if again, ok := l.apply(putTokenCmd(rec, 200)).(joinTokenApplyResult); !ok || !again.Retry || again.Token.CreatedUnixNano != 100 {
 		t.Fatalf("retried put = %+v", again)
 	}
 	// A different secret on the same id never overwrites it.
@@ -370,11 +371,12 @@ func TestFSMRekeyNode(t *testing.T) {
 	rekey := func(node, old, new string, at int64) any {
 		return l.apply(command{Op: opRekeyNode, StampUnixNano: at, JoinRekey: &JoinRekeyCommand{NodeID: node, OldKeyHash: old, NewKeyHash: new, NotAfterUnixNano: at + 100}})
 	}
-	rec, ok := rekey("wkr-1", testKey("k1"), testKey("k1b"), stamp+1).(AdmittedNode)
+	res, ok := rekey("wkr-1", testKey("k1"), testKey("k1b"), stamp+1).(rekeyApplyResult)
+	rec := res.Node
 	if !ok || rec.KeyHash != testKey("k1b") || rec.PrevKeyHash != testKey("k1") || rec.PrevUntilUnixNano != stamp+1+int64(rekeyGrace) {
 		t.Fatalf("rekey = %+v", rec)
 	}
-	if again, ok := rekey("wkr-1", testKey("k1"), testKey("k1b"), stamp+2).(AdmittedNode); !ok || again.PrevUntilUnixNano != rec.PrevUntilUnixNano {
+	if again, ok := rekey("wkr-1", testKey("k1"), testKey("k1b"), stamp+2).(rekeyApplyResult); !ok || !again.Retry || again.Node.PrevUntilUnixNano != rec.PrevUntilUnixNano {
 		t.Fatalf("retried rekey = %+v", again)
 	}
 	trust := l.f.peerTrustSnapshot()

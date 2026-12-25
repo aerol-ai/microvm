@@ -259,7 +259,12 @@ func (c *Cluster) SetCreateControl(ctx context.Context, by BrakeActor, ch Create
 		return CreateControlStatus{}, ErrCreateControlNoLink
 	}
 	ch.By, ch.ByKind, ch.ByID, ch.At = clip(by.label(), maxBrakeByLen), by.Kind, by.ID, time.Now().UTC()
-	res, err := c.applyLeaderOnlyOp(ctx, command{Op: opSetCreateControl, CreateControl: &ch})
+	// A change that lands writes its action-log event in its own apply,
+	// which words the reason from the record before and after
+	// (createControlApplyResult.actionLogReason). No stamp before every
+	// server applies the action log.
+	stamp := c.actionLogStamp(ActionLogEvent{Action: ActionLogCreateControlSet, Actor: ch.By, ActorKind: ch.ByKind, Target: "cluster"}, ch.At)
+	res, err := c.applyLeaderOnlyOp(ctx, command{Op: opSetCreateControl, CreateControl: &ch, ActionLogStamp: stamp})
 	if err != nil {
 		return CreateControlStatus{}, err
 	}
@@ -284,8 +289,9 @@ func (c *Cluster) SetCreateControl(ctx context.Context, by BrakeActor, ch Create
 }
 
 // applySetCreateControlLocked judges one change in log order (see the
-// package comment above). The action log gets one event per change that
-// lands, keyed by its index.
+// package comment above). A stamped change that lands writes its action-log
+// event (recordStampedActionLocked); a change to the same state and a
+// conflict write none.
 func (f *placementFSM) applySetCreateControlLocked(cmd command, index uint64) any {
 	ch := cmd.CreateControl
 	if ch == nil || strings.TrimSpace(ch.By) == "" || ch.At.IsZero() {
@@ -313,10 +319,6 @@ func (f *placementFSM) applySetCreateControlLocked(cmd command, index uint64) an
 	f.createControl = next
 	f.createsPausedNow.Store(next.Paused)
 	setCreatesPausedGauge(next.Paused)
-	if f.actionLog != nil {
-		f.actionLog.Record(ActionLogEvent{Seq: index, At: next.At, Action: ActionLogCreateControlSet, Actor: next.By,
-			ActorKind: next.ByKind, Target: "cluster", Reason: describeCreateControlChange(cur, next)})
-	}
 	return createControlApplyResult{Changed: true, Previous: cur, Control: next.clone()}
 }
 
