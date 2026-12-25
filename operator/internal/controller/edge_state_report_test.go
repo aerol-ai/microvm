@@ -80,6 +80,13 @@ func TestReportEdgeStateWhenDue(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	renewed := notAfter.Add(60 * 24 * time.Hour)
+	renewCert := func() {
+		sec.Data[corev1.TLSCertKey] = edgeCertPEM(t, renewed)
+		if err := cl.Update(ctx, sec); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, step := range []struct {
 		name    string
 		advance time.Duration
@@ -87,11 +94,16 @@ func TestReportEdgeStateWhenDue(t *testing.T) {
 		err     error
 		sent    bool
 		event   string
+		// certNotAfter, when set, is the expiry the post must carry.
+		certNotAfter time.Time
 	}{
 		{name: "the first pass", sent: true},
 		{name: "unchanged, a minute later", advance: time.Minute},
 		{name: "unchanged, edgeReportEvery later", advance: edgeReportEvery - time.Minute, sent: true},
 		{name: "the load balancer moved", advance: time.Second, edit: func() { moveLB("34.120.7.11") }, sent: true},
+		// A renewed certificate reaches the cell at once, not at the next
+		// edgeReportEvery post.
+		{name: "only the certificate renewed", advance: time.Second, edit: renewCert, sent: true, certNotAfter: renewed},
 		{name: "a leader change", advance: time.Second, edit: func() { moveLB("34.120.7.12") }, err: &aerolapi.Error{Status: http.StatusServiceUnavailable, Code: edgedns.ErrCodeNotLeader}, sent: true},
 		{name: "before edgeReportRetry", advance: 10 * time.Second},
 		{name: "after edgeReportRetry", advance: edgeReportRetry, err: errors.New("dial tcp: refused"), sent: true},
@@ -115,6 +127,11 @@ func TestReportEdgeStateWhenDue(t *testing.T) {
 		r.reportEdgeState(ctx, c, api)
 		if sent := len(api.edgeReports) > before; sent != step.sent {
 			t.Fatalf("%s: sent = %v, want %v", step.name, sent, step.sent)
+		}
+		if !step.certNotAfter.IsZero() {
+			if got := api.edgeReports[len(api.edgeReports)-1].CertNotAfterUnix; got != step.certNotAfter.Unix() {
+				t.Fatalf("%s: the post says the certificate ends at %d, want %d", step.name, got, step.certNotAfter.Unix())
+			}
 		}
 		got := strings.Join(drainRecorder(r), "\n")
 		if (step.event == "") != (got == "") || !strings.Contains(got, step.event) {
