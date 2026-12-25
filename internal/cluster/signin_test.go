@@ -10,6 +10,10 @@ import (
 	"testing"
 )
 
+// signInCurrentReads counts the feed reads that asked for the current
+// file alone (SignInCurrentParam), across every signInServer.
+var signInCurrentReads atomic.Int32
+
 // signInServer answers the sign-in routes as a server would: the feed
 // with st, and an approval with refusal (nil takes it as version 1).
 func signInServer(t *testing.T, ca *ClusterCA, nodeID, role string, st SignInState, refusal error, writes *atomic.Int32) string {
@@ -19,6 +23,7 @@ func signInServer(t *testing.T, ca *ClusterCA, nodeID, role string, st SignInSta
 		case r.Method == http.MethodGet && r.URL.Path == PublicInternalSignInPath:
 			out := st
 			if r.URL.Query().Get(SignInCurrentParam) == "1" {
+				signInCurrentReads.Add(1)
 				out.Proposals = []SignInProposal{}
 			}
 			_ = json.NewEncoder(w).Encode(out)
@@ -73,8 +78,12 @@ func TestSignInAgentCalls(t *testing.T) {
 	if err != nil || feed.Current == nil || feed.Current.Version != 3 || len(feed.Proposals) != 1 {
 		t.Fatalf("feed = %+v %v, want a server's", feed, err)
 	}
+	before := signInCurrentReads.Load()
 	if cur, err := a.FetchSignInCurrent(ctx); err != nil || cur == nil || cur.Version != 3 {
 		t.Fatalf("current = %+v %v, want a server's", cur, err)
+	}
+	if n := signInCurrentReads.Load() - before; n != 1 {
+		t.Fatalf("FetchSignInCurrent made %d reads that ask for the current file alone, want 1", n)
 	}
 	none := signInServer(t, ca, "srv-7", JoinRoleServer, SignInState{Proposals: []SignInProposal{{ID: "p1"}}}, nil, new(atomic.Int32))
 	if cur, err := signingAgent(base, Member{NodeID: "srv-7", InternalURL: none, Alive: true, Role: "server"}).FetchSignInCurrent(ctx); err != nil || cur != nil {

@@ -448,6 +448,33 @@ func TestApprovedIdentityWaitLoop(t *testing.T) {
 	}
 }
 
+// Two gateways can answer different versions between two passes (one
+// lags the cell): the mirror keeps the highest until the pass takes it,
+// so a lagging gateway never holds a node back a pass. After the take a
+// lower answer is kept again, for the next pass to judge.
+func TestGatewayMirrorKeepsTheHighestSignIn(t *testing.T) {
+	now := time.Unix(1_900_000_000, 0)
+	var next *cluster.SignInFile
+	m := &gatewayKeyMirror{now: func() time.Time { return now },
+		gateways: func(context.Context, cluster.GatewayKeysAsk) (cluster.GatewayKeysAnswer, error) {
+			return cluster.GatewayKeysAnswer{SignIn: next}, nil
+		}}
+	for _, v := range []uint64{3, 2} {
+		next = &cluster.SignInFile{Version: v, Approval: []byte("a")}
+		m.refresh()
+	}
+	if f := m.takeSignIn(); f == nil || f.Version != 3 {
+		t.Fatalf("after answers 3 then 2: %+v, want 3", f)
+	}
+	if f := m.takeSignIn(); f != nil {
+		t.Fatalf("a second take: %+v, want none", f)
+	}
+	m.refresh()
+	if f := m.takeSignIn(); f == nil || f.Version != 2 {
+		t.Fatalf("after the take, answer 2: %+v", f)
+	}
+}
+
 // approvalRefusedMetric is aerolvm_identity_approval_refused_total.
 func approvalRefusedMetric() *expvar.Map {
 	m, _ := expvar.Get("aerolvm_identity_approval_refused_total").(*expvar.Map)

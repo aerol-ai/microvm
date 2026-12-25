@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -342,6 +343,49 @@ func TestApprovedFilesQuiet(t *testing.T) {
 	}
 	if len(r.files.refused) > maxRefusalMemo {
 		t.Fatalf("the memo holds %d versions", len(r.files.refused))
+	}
+}
+
+// Two offers at once: one checked against what was held before the other
+// held a higher version never takes the node back. The first offer's
+// check waits inside its floor read while the second holds version 3;
+// the first, version 2, then passes its check and is dropped.
+func TestApprovedFilesNeverGoBack(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	var calls int
+	var mu sync.Mutex
+	floor := func() (ApprovedFloor, bool) {
+		mu.Lock()
+		calls++
+		first := calls == 1
+		mu.Unlock()
+		if first {
+			close(entered)
+			<-release
+		}
+		return ApprovedFloor{}, true
+	}
+	r := newApprovedRig(t, floor)
+	v1, v2, v3 := approvedDoc("One"), approvedDoc("Two"), approvedDoc("Three")
+	type result struct {
+		cfg *Config
+		err error
+	}
+	f2, f3 := r.file(t, SignInFromHelm, 1, v1, 2, v2), r.file(t, SignInFromHelm, 2, v2, 3, v3)
+	done := make(chan result, 1)
+	go func() {
+		cfg, _, err := r.files.Offer(f2, nil)
+		done <- result{cfg, err}
+	}()
+	<-entered
+	cfg, _, err := r.files.Offer(f3, nil)
+	close(release)
+	if err != nil || cfg == nil {
+		t.Fatalf("version 3: %v", err)
+	}
+	got := <-done
+	if got.cfg != nil || got.err != nil || r.files.HeldVersion() != 3 {
+		t.Fatalf("version 2 after version 3 was held: cfg %v, err %v, held %d", got.cfg != nil, got.err, r.files.HeldVersion())
 	}
 }
 
