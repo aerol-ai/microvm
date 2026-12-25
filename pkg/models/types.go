@@ -1721,7 +1721,13 @@ type HealthStatus struct {
 	// the operator counts the nodes on a rewrap's new wrapping with it. It
 	// names no key; empty otherwise (plans/managed-sandbox-plane.md 4a.1).
 	DataRingWrapping string `json:"data_ring_wrapping,omitempty"`
-	Version          string `json:"version"`
+	// GatewaySigner is a remote cell's signer gateway's signing phase
+	// ("ready", "no-secret", "waiting-for-cell", ...; internal/gatewaysigner
+	// Phase); empty on every other node. A phase other than ready never
+	// makes the node degraded: the metric aerolvm_gateway_signer and its
+	// alert report it (plans/managed-sandbox-plane.md 4b).
+	GatewaySigner string `json:"gateway_signer,omitempty"`
+	Version       string `json:"version"`
 }
 
 // ClusterLinkStatus is HealthStatus.ClusterLink. /health needs no token,

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -197,21 +198,24 @@ func k8sSandboxNamespace(pm *k8sPodModeInstall, labels map[string]string, err er
 // k8sBindingList is the part of `kubectl get rolebindings` and `kubectl get
 // clusterrolebindings` verify reads.
 type k8sBindingList struct {
-	Items []struct {
-		Metadata struct {
-			Name      string `json:"name"`
-			Namespace string `json:"namespace"`
-		} `json:"metadata"`
-		RoleRef struct {
-			Kind string `json:"kind"`
-			Name string `json:"name"`
-		} `json:"roleRef"`
-		Subjects []struct {
-			Kind      string `json:"kind"`
-			Name      string `json:"name"`
-			Namespace string `json:"namespace"`
-		} `json:"subjects"`
-	} `json:"items"`
+	Items []k8sBinding `json:"items"`
+}
+
+// k8sBinding is one RoleBinding or ClusterRoleBinding.
+type k8sBinding struct {
+	Metadata struct {
+		Name      string `json:"name"`
+		Namespace string `json:"namespace"`
+	} `json:"metadata"`
+	RoleRef struct {
+		Kind string `json:"kind"`
+		Name string `json:"name"`
+	} `json:"roleRef"`
+	Subjects []struct {
+		Kind      string `json:"kind"`
+		Name      string `json:"name"`
+		Namespace string `json:"namespace"`
+	} `json:"subjects"`
 }
 
 // k8sRole is the part of a Role or ClusterRole verify reads.
@@ -219,6 +223,7 @@ type k8sRole struct {
 	Rules []struct {
 		APIGroups       []string `json:"apiGroups"`
 		Resources       []string `json:"resources"`
+		ResourceNames   []string `json:"resourceNames"`
 		Verbs           []string `json:"verbs"`
 		NonResourceURLs []string `json:"nonResourceURLs"`
 	} `json:"rules"`
@@ -277,20 +282,35 @@ func (r k8sRole) beyond(podsHere, clusterWide bool) string {
 // needs to make sandbox pods. Every binding that names the account, or
 // every account of its namespace, may give it only create, delete, get,
 // list and watch on pods in the sandbox namespace, and the cluster's OIDC
-// discovery document and keys. Rights a cluster gives every account (the
-// system:serviceaccounts and system:authenticated groups) are the
-// cluster's own, not the install's, and are not read here.
+// discovery document and keys.
 func k8sPodRights(ctx context.Context, env k8sEnv, pm *k8sPodModeInstall) k8sCheck {
-	const name = k8sRulePodRights
-	type account struct{ ns, name string }
-	accounts := map[account]bool{}
+	accounts := map[k8sAccount]bool{}
 	for _, w := range pm.workers {
-		sa := w.Spec.ServiceAccountName
-		if sa == "" {
-			sa = "default"
-		}
-		accounts[account{w.Metadata.Namespace, sa}] = true
+		accounts[w.account()] = true
 	}
+	return k8sAccountRights(ctx, env, k8sRulePodRights, accounts, "no binding names the worker's account",
+		func(b k8sBinding, r k8sRole, clusterWide bool) string {
+			return r.beyond(!clusterWide && b.Metadata.Namespace == pm.sandboxNS, clusterWide)
+		})
+}
+
+// k8sAccount is a service account, by namespace and name.
+type k8sAccount struct{ ns, name string }
+
+// account is the service account the pod runs as.
+func (p k8sPod) account() k8sAccount {
+	return k8sAccount{p.Metadata.Namespace, cmp.Or(p.Spec.ServiceAccountName, "default")}
+}
+
+// k8sAccountRights reads every binding that names one of accounts, or
+// every account of its namespace, and holds the role it binds to judge,
+// which names the first right the role gives too many, or "" when there is
+// none. Rights a cluster gives every account (the system:serviceaccounts
+// and system:authenticated groups) are the cluster's own, not the
+// install's, and are not read here. none is the detail when no binding
+// names the accounts.
+func k8sAccountRights(ctx context.Context, env k8sEnv, name string, accounts map[k8sAccount]bool, none string,
+	judge func(b k8sBinding, r k8sRole, clusterWide bool) string) k8sCheck {
 	list := func(kind string, args ...string) (k8sBindingList, error) {
 		var l k8sBindingList
 		raw, err := env.kubectl(ctx, append([]string{"get", kind}, append(args, "-o", "json")...)...)
@@ -343,13 +363,13 @@ func k8sPodRights(ctx context.Context, env k8sEnv, pm *k8sPodModeInstall) k8sChe
 				}
 				switch s.Kind {
 				case "ServiceAccount":
-					names = names || accounts[account{ns, s.Name}]
+					names = names || accounts[k8sAccount{ns, s.Name}]
 				case "User":
 					// The same account, by the user name its token
 					// authenticates as.
 					if rest, ok := strings.CutPrefix(s.Name, "system:serviceaccount:"); ok {
 						if saNS, sa, ok := strings.Cut(rest, ":"); ok {
-							names = names || accounts[account{saNS, sa}]
+							names = names || accounts[k8sAccount{saNS, sa}]
 						}
 					}
 				case "Group":
@@ -370,7 +390,7 @@ func k8sPodRights(ctx context.Context, env k8sEnv, pm *k8sPodModeInstall) k8sChe
 				bad = append(bad, fmt.Sprintf("%s: %s %s: %v", where, b.RoleRef.Kind, b.RoleRef.Name, err))
 				continue
 			}
-			if extra := r.beyond(!clusterWide && b.Metadata.Namespace == pm.sandboxNS, clusterWide); extra != "" {
+			if extra := judge(b, r, clusterWide); extra != "" {
 				bad = append(bad, fmt.Sprintf("%s gives %s (%s %s)", where, extra, b.RoleRef.Kind, b.RoleRef.Name))
 				continue
 			}
@@ -382,7 +402,7 @@ func k8sPodRights(ctx context.Context, env k8sEnv, pm *k8sPodModeInstall) k8sChe
 	}
 	sort.Strings(found)
 	if len(found) == 0 {
-		return k8sCheck{Name: name, Result: k8sPass, Detail: "no binding names the worker's account"}
+		return k8sCheck{Name: name, Result: k8sPass, Detail: none}
 	}
 	return k8sCheck{Name: name, Result: k8sPass, Detail: strings.Join(found, ", ")}
 }

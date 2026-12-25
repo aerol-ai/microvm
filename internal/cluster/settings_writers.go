@@ -13,7 +13,9 @@ import (
 // Who writes cluster-wide settings on the internal write routes (node
 // certificates get only what their role needs, peer_role.go):
 //
-//	API tokens        servers (IsTokenWritePeer)
+//	API tokens        servers (IsTokenWritePeer); on a split cell a
+//	                  gateway also writes the creates it signed
+//	                  (pkg/api/v1 tokens.go tokenWriteRefusal)
 //	egress profiles   servers
 //	team quotas       servers
 //	warm pools        servers; a gateway also writes the agent-sandbox

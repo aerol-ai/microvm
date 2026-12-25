@@ -1471,7 +1471,7 @@ func (c *Cluster) startRolloutLoop() {
 		defer t.Stop()
 		// The first active-version check waits one period, so a node that
 		// just started has heard from its peers before it judges them.
-		lastActive, lastPrune := time.Now(), time.Now()
+		lastActive, lastPrune, lastSignInSweep := time.Now(), time.Now(), time.Now()
 		for {
 			select {
 			case <-ctx.Done():
@@ -1484,6 +1484,16 @@ func (c *Cluster) startRolloutLoop() {
 			if now.Sub(lastActive) >= activeVersionReconcileEvery {
 				c.reconcileActiveVersion(ctx)
 				lastActive = now
+			}
+			if now.Sub(lastSignInSweep) >= signInSweepEvery {
+				// An error (a lost leader, an old server) is retried at
+				// the next sweep; an expired proposal harms nothing
+				// meanwhile. It is logged, so an old server that holds
+				// every sweep back is seen; at most once a sweep.
+				if _, err := c.sweepSignInProposals(ctx, now); err != nil {
+					c.logger.Warn("cluster: sign-in sweep failed; tried again in an hour", "err", err)
+				}
+				lastSignInSweep = now
 			}
 			if now.Sub(lastPrune) >= upgradePruneEvery {
 				r, _ := c.fsm.rolloutView()

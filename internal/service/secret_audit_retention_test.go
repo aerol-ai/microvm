@@ -322,17 +322,24 @@ func TestFileAuditSinkSpilledOldEventStillExpires(t *testing.T) {
 		t.Fatal(err)
 	}
 	drained := retentionTestEvents(t, sink.path)
-	if len(drained) != 2 || drained[1].EventID != "spilled-old" {
-		t.Fatalf("spilled record must land behind the fresh one: %+v", drained)
+	// The drain also marks the spilled egress record as written with no
+	// binding check (#2054): one egress_unverified record, dated now.
+	if len(drained) != 3 || drained[1].EventID != "spilled-old" ||
+		drained[2].Kind != secretAuditKindEgressUnverified || drained[2].SandboxID != "sb-old" || drained[2].Dropped != 1 {
+		t.Fatalf("spilled record must land behind the fresh one, then its marker: %+v", drained)
 	}
 	if err := sink.Prune(now.Add(-24 * time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	after := retentionTestEvents(t, sink.path)
-	if len(after) != 3 || after[2].Kind != secretAuditKindRetentionRedacted || after[2].EventID != "spilled-old" {
+	if len(after) != 4 || after[2].Kind != secretAuditKindRetentionRedacted || after[2].EventID != "spilled-old" ||
+		after[3].Kind != secretAuditKindEgressUnverified {
 		t.Fatalf("records after prune = %+v", after)
 	}
-	if raw, _ := os.ReadFile(sink.path); bytes.Contains(raw, []byte("sb-old")) {
+	// The expired record's payload is gone. The marker stays: it was
+	// written at the drain, not 48 hours ago, and carries only the
+	// sandbox id and a count, so it keeps its own retention clock.
+	if raw, _ := os.ReadFile(sink.path); bytes.Contains(raw, []byte("old.example")) {
 		t.Fatalf("expired spilled payload survived: %s", raw)
 	}
 	if _, _, err := RecomputeChainHead(sink.path); err != nil {

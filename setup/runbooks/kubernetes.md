@@ -1348,6 +1348,21 @@ It never fires in privilege mode `single`, which has no root helper.
 pod from it: `kubectl get pods -A -o wide | grep <address without the port>`.
 Then follow the runbook above.
 
+## SandboxdAuditEgressRecordsLost
+
+**What it means.** A worker in privilege mode `split` could not read a
+WASM sandbox's placement to check its egress audit records. The WASM
+worker has no spill folder in this mode, so it dropped those records. This
+alert is the same rule as in `setup/prometheus/sandboxd-alerts.yml`, so it
+keeps that name and its runbook:
+[Egress records lost in split mode](secrets-and-audit.md#egress-records-lost-in-split-mode-sandboxdauditegressrecordslost).
+It never fires in privilege mode `single`, where those records are spilled
+and kept.
+
+**Check.** The alert's `instance` is the worker pod's address. Find the
+pod from it: `kubectl get pods -A -o wide | grep <address without the port>`.
+Then check that pod's link to the cell, and follow the runbook above.
+
 ## SandboxdDataRingRewrapNeeded
 
 **What it means.** A gateway or worker of a remote cell starts its data
@@ -1386,6 +1401,66 @@ does not hold that ring and keeps working.
 it: `kubectl get pods -A -o wide | grep <address without the port>`.
 `GET /health` on it shows `"key_custody": "revoked"`. Then follow the
 runbook above.
+
+## SandboxdGatewaySignerNotReady
+
+**What it means.** A remote cell's gateway has not signed sandbox tokens
+for 10 minutes: it cannot read or write the `<cluster name>-gateway-signer`
+Secret, or the cell has not said which keys it published. This alert is
+the same rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps
+that name and its runbook:
+[Gateway signer not ready](secrets-and-audit.md#gateway-signer-not-ready).
+
+**Check.** Read `gateway_signer` in the gateway's `/health`, then
+`kubectl auth can-i get secret/<cluster name>-gateway-signer` as the
+gateway signer's service account.
+
+## SandboxdGatewaySignerReset
+
+**What it means.** A gateway found the signer Secret wiped or older than
+the keys the cell published, and wrote new keys; tokens signed before stop
+working. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Gateway signer reset](secrets-and-audit.md#gateway-signer-reset).
+
+**Check.** Read the API server's audit log for writes to the Secret by
+anyone but the gateway signer's service account.
+
+## SandboxdGatewayKeysRefused
+
+**What it means.** A gateway or worker refused signed key entries or a
+revoked-token list the data ring did not sign, two keys under one key id,
+or dropped revocations from a full list. This alert is the same rule as
+in `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Gateway keys refused](secrets-and-audit.md#gateway-keys-refused).
+
+**Check.** Read the node's ring with `sandboxd key status` and compare it
+with the gateways'.
+
+## SandboxdTokenRecordRefused
+
+**What it means.** A gateway or worker of a remote cell refused API token
+records the cell served: no gateway signed them as they stand, or they
+were signed for another cell. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Token record refused](secrets-and-audit.md#token-record-refused).
+
+**Check.** Read the pod's log for "refused an API token record": each line
+names the token id and the reason.
+
+## SandboxdTokenRecordsUnchecked
+
+**What it means.** A gateway or worker of a remote cell has refused API
+token records for five minutes because it could not check them: it has
+read no approval key, or no signed revoked-token list, from the gateways
+since it started. It fails closed, so API tokens get 401 on that pod. This
+is an outage of the gateways' key feed, not a security incident. This
+alert is the same rule as in `setup/prometheus/sandboxd-alerts.yml`, so it
+keeps that name and its runbook:
+[Token records unchecked](secrets-and-audit.md#token-records-unchecked).
+
+**Check.** Check that a gateway pod's signer is ready
+(`SandboxdGatewaySignerNotReady`) and that the pod reaches the gateway pods.
 
 ## SandboxdClusterBrakeHeld
 

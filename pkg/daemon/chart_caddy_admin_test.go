@@ -126,10 +126,10 @@ func TestChartCaddyAdminProbeNeedsAListener(t *testing.T) {
 	}
 }
 
-// podTemplate is the spec of the pod the chart renders for role: "worker"
+// caddyPodSpec is the spec of the pod the chart renders for role: "worker"
 // (the StatefulSet in single mode, the operator's template in cluster
 // mode) or "gateway" (the operator's template).
-func podTemplate(t *testing.T, rendered, role string) map[string]any {
+func caddyPodSpec(t *testing.T, rendered, role string) map[string]any {
 	t.Helper()
 	if role == "worker" {
 		return workerSpec(t, rendered)
@@ -206,7 +206,7 @@ func TestChartCaddyAdminSocket(t *testing.T) {
 			}
 			cf := edgeCaddyfile(t, out)
 			for _, role := range tc.roles {
-				spec := podTemplate(t, out, role)
+				spec := caddyPodSpec(t, out, role)
 				cs := podContainers(spec)
 				if _, ok := cs["edge"]; !ok {
 					t.Fatalf("the %s pod has no edge", role)
@@ -344,7 +344,7 @@ func TestChartEdgeRunsAsTheAdminSocketsGroup(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			spec := podTemplate(t, out, tc.role)
+			spec := caddyPodSpec(t, out, tc.role)
 			sc := podContainers(spec)["edge"]["securityContext"].(map[string]any)
 			pod := dig(spec, "securityContext")
 			uid, gid := sc["runAsUser"], sc["runAsGroup"]
