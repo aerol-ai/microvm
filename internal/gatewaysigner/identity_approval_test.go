@@ -242,6 +242,41 @@ func TestRevertIdentity(t *testing.T) {
 	}
 }
 
+// A revert takes back only the approval it names: once version 2 was
+// taken back and another approval wrote a new version 2, a late revert of
+// the first one keeps the new floor (review G7).
+func TestRevertIdentityKeepsAnotherApproval(t *testing.T) {
+	ring, f, clock := dataRing(t), emptySecret(), newClock()
+	g := signerOn(t, f, ring, clock)
+	ctx := context.Background()
+	mustSync(t, g, 0, true)
+	one, err := g.ApproveIdentity(ctx, IdentityApproval{Approval: fileApproval(identity.SignInFromConsole, 0, "", 1, "one")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	two, err := g.ApproveIdentity(ctx, IdentityApproval{Approval: fileApproval(identity.SignInFromConsole, 1, "one", 2, "two")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reverted, err := g.RevertIdentity(ctx, two.Floor, &one.Floor, approvalCell); err != nil || !reverted {
+		t.Fatalf("revert of version 2: %v %v", reverted, err)
+	}
+	other, err := g.ApproveIdentity(ctx, IdentityApproval{Approval: fileApproval(identity.SignInFromConsole, 1, "one", 2, "other")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(other.Floor.Approval, two.Floor.Approval) {
+		t.Fatal("the test needs two approvals of version 2")
+	}
+	w := f.writes()
+	if reverted, err := g.RevertIdentity(ctx, two.Floor, &one.Floor, approvalCell); err != nil || reverted || f.writes() != w {
+		t.Fatalf("a late revert over another version 2: %v %v, %d writes", reverted, err, f.writes()-w)
+	}
+	if fl, _ := floorOf(t, f, ring); fl.Version != 2 || !bytes.Equal(fl.Approval, other.Floor.Approval) {
+		t.Fatalf("the floor after: version %d", fl.Version)
+	}
+}
+
 // The ids and the floor's approval as the gateway read them last.
 func TestSignerApprovalKeyIDsAndFloor(t *testing.T) {
 	ring, f, clock := dataRing(t), emptySecret(), newClock()
