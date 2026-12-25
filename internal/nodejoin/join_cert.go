@@ -63,11 +63,12 @@ func externalCAIdentity(tlsDir string) (*x509.CertPool, tls.Certificate, string,
 // certClient trusts the bank's CA for the join port and shows the pod's
 // certificate. The port must answer with a server's certificate, from a
 // CA on the orchestrator list when the node has pins (JoinServerCheck).
-func certClient(pool *x509.CertPool, pair tls.Certificate, pins *config.CAPinsFile) *http.Client {
-	return &http.Client{Timeout: joinTimeout, Transport: joinTransport(&tls.Config{
-		RootCAs: pool, ServerName: clusterServerName, Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12,
+// joinURL's host name goes out as SNI (cluster.EndpointSNI).
+func certClient(pool *x509.CertPool, pair tls.Certificate, pins *config.CAPinsFile, joinURL string) *http.Client {
+	return &http.Client{Timeout: joinTimeout, Transport: joinTransport(cluster.EndpointSNI(&tls.Config{
+		RootCAs: pool, Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12,
 		VerifyConnection: cluster.JoinServerCheck(pins),
-	})}
+	}, joinAddr(joinURL)))}
 }
 
 // caPinsEnv names the pins file (config.loadCAPinsConfig).
@@ -158,7 +159,7 @@ func (j *Joiner) runByCert(ctx context.Context, o JoinOptions) (JoinResult, erro
 	}
 	client := j.Client
 	if client == nil {
-		client = certClient(pool, pair, pins)
+		client = certClient(pool, pair, pins, joinURL)
 	}
 	j.printf("[join] joining as %s (%s) by its certificate\n", nodeID, role)
 	var resp cluster.JoinResponse

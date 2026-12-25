@@ -447,7 +447,7 @@ func remoteChecksInner(ctx context.Context, h Host, in remoteInput) (*discovery,
 		}
 	}
 	var resp cluster.PreflightResponse
-	err = postJoin(ctx, pinnedClient(d.pool), in.joinURL, cluster.JoinPreflightPath, cluster.PreflightRequest{
+	err = postJoin(ctx, pinnedClient(d.pool, in.joinURL), in.joinURL, cluster.JoinPreflightPath, cluster.PreflightRequest{
 		Token: in.token, Role: in.role, NodeID: in.nodeID, KeyHash: in.keyHash, Remote: in.remote,
 	}, &resp)
 	closeListeners()
