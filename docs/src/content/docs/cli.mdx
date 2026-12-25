@@ -336,7 +336,7 @@ wrk-2        worker   Ready,SchedulingDisabled   v0.7.0    9
 | One node in detail | `aerolvm describe node wrk-1` |
 | CPU and memory each node has handed out | `aerolvm top nodes` |
 | The leader, the members and the cluster version | `aerolvm cluster-info` |
-| Check a Kubernetes cluster before you install, with the values you will install with. It needs helm and kubectl, and only reads | `aerolvm k8s preflight -f values.yaml` |
+| Check a Kubernetes cluster before you install, with the values you will install with. It needs helm and kubectl. In cluster mode it runs probe pods on your nodes, in a namespace it deletes after; `--no-probes` keeps it to reads | `aerolvm k8s preflight -f values.yaml` |
 | Check a [Kubernetes](/kubernetes/security/#check-a-live-install) install against its security rules | `aerolvm k8s verify` |
 | Make one file with no secrets in it for a support ticket: see [Support bundle](/support-bundle/) | `aerolvm support bundle` |
 

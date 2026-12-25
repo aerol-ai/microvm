@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -175,7 +176,7 @@ type pfFixture struct {
 }
 
 func newPF() *pfFixture {
-	return &pfFixture{kube: pfGood(), render: pfRemote, o: k8sPreflightOptions{namespace: "aerolvm", release: "aerolvm", chart: k8sPreflightChart}}
+	return &pfFixture{kube: pfGood(), render: pfRemote, o: k8sPreflightOptions{namespace: "aerolvm", release: "aerolvm", chart: k8sPreflightChart, noProbes: true}}
 }
 
 func (f *pfFixture) env() k8sEnv {
@@ -672,7 +673,7 @@ func TestK8sPreflightCommand(t *testing.T) {
 	}
 
 	if code := h.run("k8s", "preflight", "--kube-context", "kind-b", "-f", "a.yaml", "--values", "b.yaml", "--chart", "./charts/aerolvm",
-		"--version", "0.8.0", "--namespace", "aerolvm", "--release", "cell-b", "--root-ca", root, "--json"); code != exitOK {
+		"--version", "0.8.0", "--namespace", "aerolvm", "--release", "cell-b", "--root-ca", root, "--no-probes", "--json"); code != exitOK {
 		t.Fatalf("exit %d: %s %s", code, h.stdout.String(), h.stderr.String())
 	}
 	var out struct {
@@ -790,6 +791,54 @@ func TestChartPreflightReadsTheRender(t *testing.T) {
 	if r.podMode {
 		t.Error("the default install mode read as pod mode")
 	}
+	// The probes' plan from the real render: the worker's own preflight
+	// container, its namespace's Pod Security labels, the chart's image.
+	image := k8sProbeImage(r)
+	if r.workerNS != "aerolvm-workers" || r.namespaces["aerolvm-workers"]["pod-security.kubernetes.io/enforce"] != "privileged" ||
+		k8sTemplateContainer(r.workerTemplate, "containers", "runtime") == nil || !strings.HasPrefix(image, "ghcr.io/aerol-ai/aerolvm:") {
+		t.Errorf("probes read worker namespace %q (labels %v), image %q, template %v", r.workerNS, r.namespaces, image, r.workerTemplate != nil)
+	}
+	plan := k8sPlanProbes(r, image, true)
+	var planned []string
+	for _, p := range plan {
+		for _, c := range p.containers {
+			planned = append(planned, p.name+"/"+c["name"].(string)+" "+strings.Join(k8sStrings(c["command"]), " "))
+		}
+	}
+	if got := strings.Join(planned, "\n"); got != strings.Join([]string{
+		"gateways/link sandboxd preflight --dial link.a.example:443 --server-name aerolvm-cluster-node --insecure -o json",
+		"gateways/join sandboxd preflight --dial join.a.example:443 --server-name aerolvm-cluster-node --insecure -o json",
+		"operator/api sandboxd preflight --dial api.a.example:443 -o json --ca-file /ca/ca.crt",
+		"pool-general/machine sandboxd preflight --pod -o json",
+		"pool-general/join sandboxd preflight --dial join.a.example:443 --server-name aerolvm-cluster-node --insecure -o json",
+	}, "\n") {
+		t.Errorf("probe plan:\n%s", got)
+	}
+	// Each probe goes where the chart puts its part.
+	r = render("--set", "cluster.gateways.nodeSelector.pool=gw", "--set", "cluster.operator.nodeSelector.pool=sys",
+		"--set", "cluster.workerPools[0].nodeSelector.pool=general", "--set", "cluster.workerPools[0].name=general",
+		"--set", "cluster.workerPools[0].runtimes[0]=gvisor", "--set", "cluster.workerPools[0].machine.cpu=4",
+		"--set", "cluster.workerPools[0].machine.memoryGiB=8", "--set", "cluster.workerPools[0].minWorkers=1", "--set", "cluster.workerPools[0].maxWorkers=2")
+	plan = k8sPlanProbes(r, image, false)
+	for i, want := range []string{"gw", "sys", "general"} {
+		if got := k8sDigStr(plan[i].place.nodeSelector, "pool"); got != want {
+			t.Errorf("%s placed on pool=%q, want %q", plan[i].name, got, want)
+		}
+	}
+	// The worker egress policy, as the chart renders it: public addresses,
+	// and the ranges networkPolicy.extraEgressCIDRs opens; IPv6 stays shut.
+	r = render("--set", "networkPolicy.extraEgressCIDRs[0]=10.20.0.0/16")
+	if r.workerEgress == nil {
+		t.Fatal("no worker egress policy read from the render")
+	}
+	for addr, want := range map[string]bool{"203.0.113.7:443": true, "10.20.1.1:443": true, "10.1.1.1:443": false, "192.168.1.1:443": false, "[2001:db8::1]:443": false} {
+		if got := r.workerEgress.allows(netip.MustParseAddrPort(addr)); got != want {
+			t.Errorf("the chart's worker egress policy allows %s: %v, want %v", addr, got, want)
+		}
+	}
+	if r = render("--set", "networkPolicy.enabled=false"); r.workerEgress != nil {
+		t.Error("a worker egress policy with networkPolicy.enabled=false")
+	}
 
 	// A certificate you bring: no Certificate, the AerolCluster names it.
 	r = render("--set", "edge.certManager.issuerRef.name=", "--set", "edge.existingTLSSecret=my-edge")
@@ -809,6 +858,9 @@ func TestChartPreflightReadsTheRender(t *testing.T) {
 	r = render("--set", "edge.enabled=false", "--set", "install.mode=pod", "--set", "podMode.networkPolicyEnforced=true", "--set", "podMode.runtimeClasses.gvisor=gvisor")
 	if !r.podMode || strings.Join(r.podClasses, ",") != "gvisor" || !strings.HasSuffix(r.shape(), ", pod mode") {
 		t.Errorf("pod mode %v, classes %v, shape %q", r.podMode, r.podClasses, r.shape())
+	}
+	if plan := k8sPlanProbes(r, k8sProbeImage(r), false); len(plan) != 4 || plan[3].runtimeClass != "gvisor" || len(plan[2].containers) != 1 || k8sProbeImage(r) == "" {
+		t.Errorf("pod mode probes %+v", plan)
 	}
 
 	// A self-run cell with servers: their StorageClass.

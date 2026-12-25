@@ -98,6 +98,12 @@ type k8sPreflightOptions struct {
 	// (your root, or the intermediate under it that the issuer signs
 	// with): it settles the sub-CA's path length. Nil when not given.
 	rootCA *x509.Certificate
+	// The probe pods (k8s_probe.go): noProbes is --no-probes; probeNS is
+	// their namespace, made fresh for each run; probeTimeout is how long
+	// they get, --probe-timeout.
+	noProbes     bool
+	probeNS      string
+	probeTimeout time.Duration
 }
 
 // k8sRendered is what the rows read from the rendered chart.
@@ -117,6 +123,17 @@ type k8sRendered struct {
 	// when the workers run pod mode at all.
 	podClasses []string
 	podMode    bool
+	// workerTemplate is the worker pod template (ConfigMap key worker),
+	// workerNS the operator's --worker-namespace, operatorPlace the
+	// operator's own placement, and namespaces the labels of each
+	// Namespace the chart makes: what the probe pods copy (k8s_probe.go).
+	workerTemplate map[string]any
+	workerNS       string
+	operatorPlace  k8sPlace
+	namespaces     map[string]map[string]any
+	// workerEgress is the chart's egress NetworkPolicy for the worker
+	// pods, nil when it makes none (networkPolicy.enabled false, pod mode).
+	workerEgress *k8sEgress
 }
 
 func (r *k8sRendered) remote() map[string]any {
@@ -162,8 +179,10 @@ func k8sDigStr(v any, keys ...string) string {
 // template in cluster mode is a YAML string in a ConfigMap, so ConfigMap
 // values are read as YAML too when they parse.
 func k8sParseRendered(raw []byte) (*k8sRendered, error) {
-	r := &k8sRendered{chartIssuers: map[string]bool{}}
+	r := &k8sRendered{chartIssuers: map[string]bool{}, namespaces: map[string]map[string]any{}}
 	classes := map[string]bool{}
+	workers := map[string]string{}
+	var templates string
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	for {
 		var doc map[string]any
@@ -198,6 +217,26 @@ func k8sParseRendered(raw []byte) (*k8sRendered, error) {
 		case "Deployment":
 			if k8sDigStr(doc, "metadata", "labels", k8sComponent) == "operator" {
 				r.operatorSA = k8sDigStr(doc, "spec", "template", "spec", "serviceAccountName")
+				r.operatorPlace = k8sPlaceOf(k8sDig(doc, "spec", "template", "spec"))
+				cs, _ := k8sDig(doc, "spec", "template", "spec", "containers").([]any)
+				for _, c := range cs {
+					args, _ := k8sDig(c, "args").([]any)
+					for _, a := range args {
+						s, _ := a.(string)
+						if v, ok := strings.CutPrefix(s, "--worker-namespace="); ok {
+							r.workerNS = v
+						}
+						if v, ok := strings.CutPrefix(s, "--pod-templates="); ok {
+							templates = v
+						}
+					}
+				}
+			}
+		case "Namespace":
+			r.namespaces[name], _ = k8sDig(doc, "metadata", "labels").(map[string]any)
+		case "NetworkPolicy":
+			if e := k8sWorkerEgress(doc); e != nil {
+				r.workerEgress = e
 			}
 		case "ConfigMap":
 			data, _ := doc["data"].(map[string]any)
@@ -208,10 +247,18 @@ func k8sParseRendered(raw []byte) (*k8sRendered, error) {
 					r.podMode = k8sRuntimeClassEnv(inner, classes) || r.podMode
 				}
 			}
+			if s, _ := data["worker"].(string); s != "" {
+				workers[name] = s
+			}
 		}
 		r.podMode = k8sRuntimeClassEnv(doc, classes) || r.podMode
 	}
 	r.podClasses = slices.Sorted(maps.Keys(classes))
+	if s := workers[templates]; s != "" {
+		if yaml.Unmarshal([]byte(s), &r.workerTemplate) != nil {
+			r.workerTemplate = nil
+		}
+	}
 	return r, nil
 }
 
@@ -285,7 +332,7 @@ func k8sPreflight(ctx context.Context, env k8sEnv, o k8sPreflightOptions) []k8sC
 		}
 		checks = append(checks, k8sCheck{Name: k8sPrePodMode, Result: k8sInfo, Detail: detail})
 	}
-	return checks
+	return append(checks, k8sPreflightProbes(ctx, env, o, r)...)
 }
 
 // k8sPreflightVersion is the server's version, as helm's --kube-version
@@ -1110,6 +1157,9 @@ func runK8sPreflight(ctx context.Context, a *app, args []string) int {
 	fs.StringVar(&o.version, "version", "", "")
 	fs.StringVar(&kubeContext, "kube-context", "", "")
 	fs.StringVar(&rootCA, "root-ca", "", "")
+	fs.BoolVar(&o.noProbes, "no-probes", false, "")
+	fs.DurationVar(&o.probeTimeout, "probe-timeout", 3*time.Minute, "")
+	cleanup := fs.Bool("cleanup", false, "")
 	pos, _, err := parseArgs(fs, args)
 	if err != nil {
 		return a.flagError(c, "k8s", err)
@@ -1122,9 +1172,35 @@ func runK8sPreflight(ctx context.Context, a *app, args []string) int {
 			return a.usageError(c, "k8s", "--root-ca %s: %v", rootCA, err)
 		}
 	}
+	if o.probeTimeout <= 0 {
+		return a.usageError(c, "k8s", "--probe-timeout must be more than 0")
+	}
 	o.values = values
 	env := k8sEnvFor(a, c, kubeContext)
+	if *cleanup {
+		out, err := k8sProbeCleanup(ctx, env)
+		if err != nil {
+			a.note("aerolvm: %v", err)
+			return exitError
+		}
+		a.note("aerolvm: %s", k8sOr(out, "no probe namespace left"))
+		return exitOK
+	}
+	o.probeNS = k8sProbeNamespace()
+	// The first Ctrl-C stops the probes and still deletes their namespace
+	// (k8sPreflightProbes); a second ends the process at once.
+	ctx, received, stop := a.notifySignals(ctx)
+	defer stop()
 	checks := k8sPreflight(ctx, env, o)
+	if sig := received(); sig != nil {
+		a.note("aerolvm: stopped (%v)", sig)
+		for _, ch := range checks {
+			if ch.Name == k8sProbeLeft {
+				a.note("aerolvm: %s", ch.Detail)
+			}
+		}
+		return signalExit(sig)
+	}
 	failed := 0
 	for _, ch := range checks {
 		switch ch.Result {

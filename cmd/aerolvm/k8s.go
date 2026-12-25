@@ -134,6 +134,9 @@ type k8sCheck struct {
 type k8sEnv struct {
 	// kubectl runs kubectl with args (the context flag already added).
 	kubectl func(ctx context.Context, args ...string) ([]byte, error)
+	// kubectlIn is kubectl with stdin, for the objects preflight's probes
+	// make (kubectl create -f -).
+	kubectlIn func(ctx context.Context, stdin []byte, args ...string) ([]byte, error)
 	// cosign checks image's keyless signature against the release identity.
 	cosign func(ctx context.Context, image string) error
 	// probe creates a sandbox of runtime from image, runs command in it,
@@ -1845,16 +1848,31 @@ func k8sHoldFor(a *app, c *commonFlags, probes *k8sProbeSet) func(ctx context.Co
 // bundle unless asked (support.go).
 func kubectlRunner(kubeContext string) func(ctx context.Context, args ...string) ([]byte, error) {
 	return func(ctx context.Context, args ...string) ([]byte, error) {
-		if kubeContext != "" {
-			args = append([]string{"--context", kubeContext}, args...)
-		}
-		out, err := exec.CommandContext(ctx, "kubectl", args...).Output()
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			return nil, fmt.Errorf("kubectl %s: %s", strings.Join(args, " "), strings.TrimSpace(string(ee.Stderr)))
-		}
-		return out, err
+		return kubectlRun(ctx, kubeContext, nil, args)
 	}
+}
+
+// kubectlInRunner is kubectlRunner with stdin, for kubectl create -f -.
+func kubectlInRunner(kubeContext string) func(ctx context.Context, stdin []byte, args ...string) ([]byte, error) {
+	return func(ctx context.Context, stdin []byte, args ...string) ([]byte, error) {
+		return kubectlRun(ctx, kubeContext, stdin, args)
+	}
+}
+
+func kubectlRun(ctx context.Context, kubeContext string, stdin []byte, args []string) ([]byte, error) {
+	if kubeContext != "" {
+		args = append([]string{"--context", kubeContext}, args...)
+	}
+	cmd := exec.CommandContext(ctx, "kubectl", args...)
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	out, err := cmd.Output()
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return nil, fmt.Errorf("kubectl %s: %s", strings.Join(args, " "), strings.TrimSpace(string(ee.Stderr)))
+	}
+	return out, err
 }
 
 // k8sEnvFor builds the real environment; tests replace it.
@@ -1866,6 +1884,7 @@ var k8sEnvFor = func(a *app, c *commonFlags, kubeContext string) k8sEnv {
 		probes:     probes,
 		servedCert: edgedns.ServedCert,
 		kubectl:    kubectlRunner(kubeContext),
+		kubectlIn:  kubectlInRunner(kubeContext),
 		helm:       helmRunner,
 		cosign: func(ctx context.Context, image string) error {
 			cmd := exec.CommandContext(ctx, "cosign", "verify", image,
@@ -2054,12 +2073,20 @@ against its security rules.
 
 Usage: aerolvm k8s preflight [-f values.yaml ...] [--chart <ref>] [--version <v>]
                              [--namespace aerolvm] [--release aerolvm]
-                             [--kube-context <name>] [--root-ca <file>] [--json]
+                             [--kube-context <name>] [--root-ca <file>]
+                             [--no-probes] [--probe-timeout 3m] [--json]
+       aerolvm k8s preflight --cleanup [--kube-context <name>]
 
 preflight renders the chart with your values, as helm install would, and
 checks the cluster for what it needs. Pass the same -f files you will
-install with. It needs helm and kubectl; it only reads. --chart is
+install with. It needs helm and kubectl. --chart is
 oci://ghcr.io/aerol-ai/charts/aerolvm by default, and --version the newest.
+
+In cluster mode it also runs probe pods, in a namespace of their own
+(aerolvm-preflight-<random>, labelled aerolvm.io/preflight=true) that it
+deletes at the end, on Ctrl-C too; --cleanup deletes any a killed run
+left. --no-probes leaves them out: preflight then only reads. Each probe
+runs the chart's aerolvm image on the nodes the chart puts its part on.
 
 Checks, and exits 1 if any fails:
   - Kubernetes is 1.30 or later;
@@ -2086,6 +2113,17 @@ Checks, and exits 1 if any fails:
     approved (cert-manager's own approval off, approver-policy on);
   - the servers' StorageClass exists, and warns unless it binds
     WaitForFirstConsumer.
+  - the probes: the nodes pull the image and take the pods; the gateways
+    reach the link endpoints and the join URL, and each worker pool the
+    join URL (DNS, TCP and TLS); the operator reaches the API URL, its
+    certificate checked against caBundleSecret or the system roots; each
+    worker pool's machines pass the worker's own preflight and offer the
+    pool's runtimes; the worker namespace admits the privileged worker
+    pod (a dry run); in pod mode, a pod runs in each RuntimeClass. Before
+    the install the cell cannot be checked against its CA, so a cell
+    whose issuer is not AerolVM's, or matches the API URL's, warns that a
+    device may be ending TLS: the AerolVM name is a hint, not a trust
+    check.
 INFO rows say what pod mode leaves out and what is not there yet.
 
 Usage: aerolvm k8s verify [--namespace aerolvm] [--worker-namespace <ns>]
