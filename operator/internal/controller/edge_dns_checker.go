@@ -49,6 +49,9 @@ type dnsJobKey struct {
 const (
 	dnsJobRecords   = "records"
 	dnsJobChallenge = "challenge"
+	// The edge report's lookup of an AWS network load balancer's name
+	// (edge_state_report.go).
+	dnsJobLBAddresses = "lb-addresses"
 )
 
 // dnsJob is one check: what to look up, and the last answer.

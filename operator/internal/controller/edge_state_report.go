@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -23,8 +24,9 @@ import (
 // errata E-3; pkg/edgedns report.go). On a data plane whose orchestrator
 // is a remote cell, with an Aerol name (edge.records: aerol, the opt-in),
 // this operator tells the cell what its edge looks like:
-// the gateways' load balancer addresses, the EdgeDNS condition, and when
-// the edge certificate expires. Aerol's fleet manager reads the report on
+// the gateways' load balancer addresses (on AWS, the Network Load
+// Balancer's, which it looks up: edgeReport), the EdgeDNS condition, and
+// when the edge certificate expires. Aerol's fleet manager reads the report on
 // the cell to point an Aerol name at the edge. AerolVM still calls no DNS
 // provider: this only says what the edge is.
 //
@@ -58,6 +60,9 @@ type edgeReportSent struct {
 	report  edgedns.Report
 	at      time.Time
 	outcome edgeOutcome
+	// why is set when this operator withdrew the load balancer itself
+	// (edgeReport): its Warning event goes once for each reason.
+	why string
 }
 
 // reportEdgeState posts the edge state report when it is due. A failure
@@ -66,7 +71,7 @@ func (r *ClusterReconciler) reportEdgeState(ctx context.Context, c *v1.AerolClus
 	if remoteOrchestrator(c) == nil || c.Spec.Edge.Domain == "" || c.Spec.Edge.Records != v1.EdgeRecordsAerol {
 		return
 	}
-	rep, ok := r.edgeReport(ctx, c)
+	rep, why, ok := r.edgeReport(ctx, c)
 	if !ok {
 		return
 	}
@@ -74,7 +79,16 @@ func (r *ClusterReconciler) reportEdgeState(ctx context.Context, c *v1.AerolClus
 	now := r.now()
 	r.edgeReportMu.Lock()
 	last, sent := r.edgeReported[name]
+	warn := why != "" && (!sent || last.why != why)
+	if sent && last.why != why {
+		// Kept even when nothing is posted now, so the event goes once.
+		last.why = why
+		r.edgeReported[name] = last
+	}
 	r.edgeReportMu.Unlock()
+	if warn {
+		r.event(c, corev1.EventTypeWarning, "EdgeStateRefused", why)
+	}
 	if sent && !edgeReportDue(last, rep, now) {
 		return
 	}
@@ -98,7 +112,7 @@ func (r *ClusterReconciler) reportEdgeState(ctx context.Context, c *v1.AerolClus
 	if r.edgeReported == nil {
 		r.edgeReported = map[types.NamespacedName]edgeReportSent{}
 	}
-	r.edgeReported[name] = edgeReportSent{report: rep, at: now, outcome: out}
+	r.edgeReported[name] = edgeReportSent{report: rep, at: now, outcome: out, why: why}
 	r.edgeReportMu.Unlock()
 }
 
@@ -119,25 +133,77 @@ func sameEdgeReport(a, b edgedns.Report) bool {
 }
 
 // edgeReport is the report as this pass sees the edge. ok is false while
-// the gateways' Service cannot be read yet (the next pass reports).
-func (r *ClusterReconciler) edgeReport(ctx context.Context, c *v1.AerolCluster) (edgedns.Report, bool) {
-	rep := edgedns.Report{Domain: c.Spec.Edge.Domain, Addresses: []string{}}
+// the gateways' Service cannot be read yet, and while an AWS Network Load
+// Balancer's name has no answer yet or its last lookup failed (a timeout,
+// SERVFAIL): nothing is posted, so the cell keeps the last report, and a
+// later pass reports.
+//
+// An address the Service publishes (Azure, GKE) is reported as it is. On
+// AWS the Service publishes a name only, so the report gives the cell the
+// Network Load Balancer's addresses (edgedns.LoadBalancerAddresses), which
+// the cell checks against its deny list on every report. The lookup runs
+// on EdgeDNSChecker, off the reconcile worker. A name that does not exist
+// any more, or a Service with no load balancer, reports no address: the
+// cell drops the records, and none is left pointing at an address the
+// load balancer gave up. A Classic or Application Load Balancer's
+// addresses change while it runs, so this operator reports none for it
+// and says why (why): Aerol's record could point at an address another
+// AWS account now holds. A name from any other cloud goes as it is, and
+// the cell's host zones decide.
+func (r *ClusterReconciler) edgeReport(ctx context.Context, c *v1.AerolCluster) (rep edgedns.Report, why string, ok bool) {
+	rep = edgedns.Report{Domain: c.Spec.Edge.Domain, Addresses: []string{}}
+	key := dnsJobKey{types.NamespacedName{Namespace: c.Namespace, Name: c.Name}, dnsJobLBAddresses}
+	var nlbs []string
 	// Behind the bank's Gateway the address is the Gateway's: the report
 	// names none, and EdgeDNS says BehindGateway.
 	if c.Spec.Gateways.GatewayRef == nil {
 		var svc corev1.Service
 		if err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: GatewayService(c.Name)}, &svc); err != nil {
-			return edgedns.Report{}, false
+			return edgedns.Report{}, "", false
 		}
 		if svc.Spec.Type == corev1.ServiceTypeLoadBalancer {
 			for _, in := range svc.Status.LoadBalancer.Ingress {
-				for _, a := range []string{in.IP, in.Hostname} {
-					if a != "" {
-						rep.Addresses = append(rep.Addresses, a)
+				if in.IP != "" {
+					rep.Addresses = append(rep.Addresses, in.IP)
+				}
+				switch h := in.Hostname; {
+				case h == "":
+				case edgedns.AWSLoadBalancerKindOf(h) == edgedns.AWSNetworkLoadBalancer:
+					nlbs = append(nlbs, h)
+				case edgedns.AWSLoadBalancerKindOf(h) == edgedns.AWSOtherLoadBalancer:
+					if why == "" {
+						why = fmt.Sprintf("the gateways' load balancer %s is not an AWS Network Load Balancer, so this operator reports no address for it. A Classic or Application Load Balancer's addresses change while it runs, and one it gives up can go to another AWS account. Use a Network Load Balancer: see \"DNS and certificates\" in the AerolVM docs", h)
 					}
+				default:
+					rep.Addresses = append(rep.Addresses, h)
 				}
 			}
 		}
+	}
+	switch {
+	case why != "":
+		rep.Addresses = []string{}
+		r.dns().drop(key)
+	case len(nlbs) > 0:
+		slices.Sort(nlbs)
+		nlbs = slices.Compact(nlbs)
+		// The edge DNS check's nameservers, when they are usable: a DNS
+		// firewall in front of the cluster's own DNS hides public names.
+		var nameservers []string
+		if s, err := edgedns.SettingsFrom(c.Annotations); err == nil {
+			nameservers = s.Nameservers
+		}
+		res, have := r.dns().want(key, strings.Join(nlbs, ",")+"|"+strings.Join(nameservers, ","), nameservers,
+			func(ctx context.Context, rv edgedns.Resolver) edgedns.Result {
+				return edgedns.LoadBalancerAddresses(ctx, rv, nlbs)
+			})
+		if !have || !res.Known {
+			log.FromContext(ctx).V(1).Info("edge state report waits for the load balancer's addresses; the last report stands", "names", nlbs, "reason", res.Reason, "message", res.Message)
+			return edgedns.Report{}, "", false
+		}
+		rep.Addresses = append(rep.Addresses, res.Addresses...)
+	default:
+		r.dns().drop(key)
 	}
 	slices.Sort(rep.Addresses)
 	rep.Addresses = slices.Compact(rep.Addresses)
@@ -150,7 +216,7 @@ func (r *ClusterReconciler) edgeReport(ctx context.Context, c *v1.AerolCluster) 
 		rep.DNS = edgedns.NewDNSState(edgedns.DNSStatusUnknown, "NotChecked", "the operator has not checked the edge's DNS records yet")
 	}
 	rep.CertNotAfterUnix = r.edgeCertNotAfter(ctx, c)
-	return rep, true
+	return rep, why, true
 }
 
 // edgeCertNotAfter is when the edge certificate expires, from the TLS

@@ -80,13 +80,18 @@ these settings (`internal/config/edge_state.go`):
 
 A host name in a report is taken only under a listed zone, because Aerol
 points the domain at it and a name's DNS can change after the check. In
-a load balancer zone the cloud runs the DNS, not the customer. An AWS
-load balancer has a host name and no fixed address, so a cell serving
-AWS must list the AWS zones: `elb.<region>.amazonaws.com` for each
-region with a network load balancer (for example
-`elb.us-east-1.amazonaws.com`), and `elb.amazonaws.com` for application
-and classic load balancers. Without them, every report from an AWS
-customer gets `400` (`invalid_report`).
+a load balancer zone the cloud runs the DNS, not the customer.
+
+An AWS load balancer has a host name and no fixed address. The
+customer's operator looks up a Network Load Balancer's name and reports
+its addresses instead, so a cell serving AWS needs no zone. The cell
+checks those addresses against `SB_CLUSTER_EDGE_DENY` on every report,
+as it does any address. A Classic or Application Load Balancer changes
+its addresses while it runs, so for one of those the operator reports no
+address, and records an `EdgeStateRefused` Warning on the customer's
+cluster that says to use a Network Load Balancer. An older operator
+reports the name instead: with no zone listed, the cell refuses it
+(`400`, `invalid_report`).
 
 A cloud zone is shared. Every load balancer in it has a name under it,
 and that includes Aerol's own, such as the control cell's link load

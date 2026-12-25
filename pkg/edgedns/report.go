@@ -81,8 +81,10 @@ type Report struct {
 	// Domain is D, the edge's domain.
 	Domain string `json:"domain"`
 	// Addresses are the gateways' load balancer: IP addresses, host names
-	// or both, as a Service's status.loadBalancer.ingress lists them.
-	// Empty while the load balancer has none.
+	// or both, as a Service's status.loadBalancer.ingress lists them. On
+	// AWS, the operator sends a Network Load Balancer's addresses, which
+	// it looks up, in place of its name. Empty while the load balancer has
+	// none.
 	Addresses []string `json:"addresses"`
 	// DNS is the operator's EdgeDNS condition.
 	DNS DNSState `json:"dns"`

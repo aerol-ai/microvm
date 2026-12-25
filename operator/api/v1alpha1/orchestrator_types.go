@@ -328,8 +328,8 @@ type ControlOnlySpec struct {
 	// EdgeHostZones are the DNS zones a host name in an edge state report
 	// must be under (SB_CLUSTER_EDGE_HOST_ZONES): load balancer zones,
 	// where the cloud runs the DNS. Empty: the servers take IP addresses
-	// only. There is no built-in list; a cell serving AWS lists
-	// elb.<region>.amazonaws.com for each region and elb.amazonaws.com.
+	// only. There is no built-in list. A data plane on AWS needs none: its
+	// operator reports the Network Load Balancer's addresses, not its name.
 	// Used only with EdgeDomain.
 	// +kubebuilder:validation:MaxItems=64
 	// +optional

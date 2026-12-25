@@ -64,6 +64,8 @@ type Result struct {
 	Reason    string
 	// Message names what to fix, in words a person acts on.
 	Message string
+	// Addresses are what LoadBalancerAddresses found. No check sets them.
+	Addresses []string
 }
 
 // ProbeLabel is a random first label for the wildcard's test name. A fixed

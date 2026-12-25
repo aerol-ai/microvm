@@ -91,7 +91,49 @@ In a remote cell (`cluster.orchestrator.remote`), the operator tells the orchest
 - the `EdgeDNS` condition (see [How AerolVM checks](#how-aerolvm-checks)),
 - when the edge certificate expires.
 
-It sends them when they change, and again every 5 minutes. The orchestrator takes them only for the name Aerol gave your cell, and refuses private addresses and Aerol's own. A load balancer with a host name instead of an address, as on AWS, is taken only when its zone is on the orchestrator's list (such as `elb.us-east-1.amazonaws.com`), where the cloud runs the DNS. When it refuses a report, the operator records a Warning event, `EdgeStateRefused`, that says why. AerolVM still calls no DNS provider: only Aerol's fleet manager writes the records. With `manual` or `externalDNS`, the operator sends nothing.
+It sends them when they change, and again every 5 minutes. The orchestrator takes them only for the name Aerol gave your cell, and refuses private addresses and Aerol's own. When it refuses a report, the operator records a Warning event, `EdgeStateRefused`, that says why. AerolVM still calls no DNS provider: only Aerol's fleet manager writes the records. With `manual` or `externalDNS`, the operator sends nothing.
+
+On GKE and AKS, the load balancer has IP addresses, and the operator sends them as they are.
+
+#### On AWS, use a Network Load Balancer
+
+On AWS, the gateways' load balancer has a name, not an address. The operator looks up the name and sends the addresses it finds. It does this only for a Network Load Balancer (NLB). An NLB keeps one address in each of its zones for as long as it lives. A Classic or Application Load Balancer changes its addresses while it runs, and an address it gives up can go to another AWS account. For one of those, the operator sends no address and records an `EdgeStateRefused` Warning that says to use an NLB.
+
+For a bank, give the NLB your own Elastic IPs. Then the addresses are yours: they stay the same when the NLB is made again, and AWS gives them to no one else. Make one Elastic IP for each public subnet the NLB uses, then set the gateways' Service annotations:
+
+```yaml title="values.yaml (cluster mode, EKS with the AWS Load Balancer Controller)"
+cluster:
+  gateways:
+    service:
+      type: LoadBalancer
+      annotations:
+        service.beta.kubernetes.io/aws-load-balancer-type: external
+        service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+        service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing
+        service.beta.kubernetes.io/aws-load-balancer-subnets: subnet-aaaa,subnet-bbbb
+        service.beta.kubernetes.io/aws-load-balancer-eip-allocations: eipalloc-aaaa,eipalloc-bbbb
+```
+
+What each annotation does:
+
+- `aws-load-balancer-type: external`: the AWS Load Balancer Controller makes an NLB for the Service.
+- `aws-load-balancer-nlb-target-type: ip`: the NLB sends traffic straight to the gateway pods.
+- `aws-load-balancer-scheme: internet-facing`: the NLB gets public addresses. The default is `internal`, and the orchestrator refuses private addresses.
+- `aws-load-balancer-subnets`: the public subnets, one in each zone.
+- `aws-load-balancer-eip-allocations`: your Elastic IPs, one for each subnet. List as many as there are subnets.
+
+Set these before the NLB is made. The controller does not change the type of a load balancer that already exists.
+
+The operator asks the cluster's DNS for the NLB's addresses. If that DNS cannot see public names (a DNS firewall), list servers that can in `edge.dnsCheck.nameservers`: the operator asks them too.
+
+What the operator sends as the NLB changes:
+
+| What happens | What the operator sends |
+|---|---|
+| The NLB's name resolves | Its addresses, IPv4 and IPv6. |
+| Every target in one zone fails its health check | The addresses the NLB's DNS still gives. The NLB leaves that zone's address out until its targets are healthy again, and the next report puts it back. |
+| The NLB is deleted, or the Service has no load balancer any more | No address. Aerol removes the records, so none is left pointing at an address the NLB gave up. |
+| A lookup fails (a timeout, `SERVFAIL`) | Nothing. Aerol keeps the last report, so the records stay. |
 
 ## Choose where the certificate comes from
 
