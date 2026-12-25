@@ -23,6 +23,7 @@ import (
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
 	"github.com/aerol-ai/microvm/pkg/edgedns"
 	"github.com/aerol-ai/microvm/pkg/enrollwire"
+	"github.com/aerol-ai/microvm/pkg/fleetticket"
 )
 
 // BYOC shapes of a cell (plans/managed-sandbox-plane.md Phase 2 items 2
@@ -283,6 +284,9 @@ func refuseOrchestrator(c *v1.AerolCluster) string {
 		if why := checkEdgeSettings(o.ControlOnly); why != "" {
 			return why
 		}
+		if why := checkFleetSettings(o.ControlOnly.Fleet); why != "" {
+			return why
+		}
 	}
 	if orchestratorShape(c) != shapeRemote && s.Servers.Count != 3 && s.Servers.Count != 5 && (s.Servers.Count != 1 || trialOf(c) == nil) {
 		if s.Servers.Count == 1 {
@@ -400,6 +404,31 @@ func checkEdgeSettings(co *v1.ControlOnlySpec) string {
 	}
 	if _, err := edgedns.ParseHostZones("orchestrator.controlOnly.edgeHostZones", strings.Join(co.EdgeHostZones, ",")); err != nil {
 		return err.Error()
+	}
+	return ""
+}
+
+// checkFleetSettings mirrors sandboxd's check of SB_FLEET_CELL_ID,
+// SB_FLEET_TICKET_KEY and SB_FLEET_TICKET_KEY_NEXT (internal/config
+// fleet_ticket.go), with the same functions, so a bad setting is named on
+// the AerolCluster, not in a crash-looping server.
+func checkFleetSettings(f *v1.FleetTicketSpec) string {
+	if f == nil {
+		return ""
+	}
+	if !fleetticket.ValidCell(f.CellID) {
+		return fmt.Sprintf("orchestrator.controlOnly.fleet.cellID must be 1 to %d of a-z, 0-9 and '-' (the cell's name in the fleet), got %q", fleetticket.MaxCellLen, f.CellID)
+	}
+	if f.TicketKey == "" && f.TicketKeyNext == "" {
+		return "orchestrator.controlOnly.fleet needs ticketKey: with no key, no ticket can be checked"
+	}
+	for _, k := range []struct{ field, raw string }{{"ticketKey", f.TicketKey}, {"ticketKeyNext", f.TicketKeyNext}} {
+		if k.raw == "" {
+			continue
+		}
+		if _, err := fleetticket.ParseKey(k.raw); err != nil {
+			return "orchestrator.controlOnly.fleet." + k.field + ": " + err.Error()
+		}
 	}
 	return ""
 }
@@ -611,6 +640,17 @@ func addOrchestrator(spec *corev1.PodSpec, in StampInput) {
 		}
 		if zones := c.Spec.Orchestrator.ControlOnly.EdgeHostZones; len(zones) > 0 {
 			env = append(env, corev1.EnvVar{Name: "SB_CLUSTER_EDGE_HOST_ZONES", Value: strings.Join(zones, ",")})
+		}
+		// Fleet tickets (setup/runbooks/byoc-fleet-tickets.md): set only
+		// when given, so a cell without them renders as before.
+		if f := c.Spec.Orchestrator.ControlOnly.Fleet; f != nil {
+			env = append(env, corev1.EnvVar{Name: "SB_FLEET_CELL_ID", Value: f.CellID})
+			if f.TicketKey != "" {
+				env = append(env, corev1.EnvVar{Name: "SB_FLEET_TICKET_KEY", Value: f.TicketKey})
+			}
+			if f.TicketKeyNext != "" {
+				env = append(env, corev1.EnvVar{Name: "SB_FLEET_TICKET_KEY_NEXT", Value: f.TicketKeyNext})
+			}
 		}
 		// Only from the lab annotation: a server with a link listener
 		// otherwise holds the control ring alone (config.KeyRing).

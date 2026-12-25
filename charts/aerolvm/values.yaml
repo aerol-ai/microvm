@@ -1011,6 +1011,20 @@ cluster:
       # balancers) and elb.amazonaws.com (application and classic ones).
       # Used only with edgeDomain.
       edgeHostZones: []
+      # Fleet tickets: how Aerol's fleet manager calls the servers, with a
+      # signed ticket for each call and no standing token. Empty: the
+      # servers take no ticket.
+      fleet:
+        # The cell's name in the fleet, the cell a ticket must name: 1 to
+        # 63 of a-z, 0-9 and '-'.
+        cellID: ""
+        # The AWS region's Ed25519 public key, as AWS KMS GetPublicKey
+        # gives it: base64 of the DER. A public key, so a plain value.
+        ticketKey: ""
+        # The key a KMS rotation moves to. The servers take both while
+        # both are set: add it, move the fleet manager to it, then make it
+        # ticketKey.
+        ticketKeyNext: ""
   # The Kubernetes agent-sandbox API (C17; docs: Kubernetes API): the
   # gateways serve agents.x-k8s.io/v1beta1 Sandbox, so `kubectl get
   # sandboxes` and agent-sandbox clients work against AerolVM. Namespace N

@@ -35,6 +35,22 @@ The operator refuses the same; refused here at install. */}}
 {{- else if and (not $isRemote) (eq (int64 .Values.cluster.servers.count) 1) }}
 {{- fail "cluster.servers.count 1 is only for cluster.orchestrator.controlOnly.trial: a cell of one server stops at any restart of it" }}
 {{- end }}
+{{- /* Fleet tickets: the servers refuse at start a cell name that is
+not one (fleetticket.ValidCell) and a cell with no key, so every server
+would crash-loop; the operator checks the keys themselves. */}}
+{{- $fleet := .Values.cluster.orchestrator.controlOnly.fleet | default dict }}
+{{- $fleetSet := or $fleet.cellID $fleet.ticketKey $fleet.ticketKeyNext }}
+{{- if and $fleetSet (not $controlOnly) }}
+{{- fail "cluster.orchestrator.controlOnly.fleet is for a control-only cell: set controlOnly.enabled, or leave fleet empty" }}
+{{- end }}
+{{- if $fleetSet }}
+{{- if not (regexMatch "^[a-z0-9-]{1,63}$" ($fleet.cellID | default "")) }}
+{{- fail (printf "cluster.orchestrator.controlOnly.fleet.cellID must be 1 to 63 of a-z, 0-9 and '-' (the cell's name in the fleet), got %q" ($fleet.cellID | default "")) }}
+{{- end }}
+{{- if not (or $fleet.ticketKey $fleet.ticketKeyNext) }}
+{{- fail "cluster.orchestrator.controlOnly.fleet needs ticketKey: with no key, no ticket can be checked" }}
+{{- end }}
+{{- end }}
 {{- $sharedRing := .Values.cluster.orchestrator.controlOnly.insecureSharedRing }}
 {{- if and $sharedRing (not $controlOnly) }}
 {{- fail "cluster.orchestrator.controlOnly.insecureSharedRing is for a control-only cell: set controlOnly.enabled, or leave it false" }}
@@ -500,6 +516,16 @@ spec:
       edgeHostZones:
         {{- range . }}
         - {{ . | quote }}
+        {{- end }}
+      {{- end }}
+      {{- if $fleetSet }}
+      fleet:
+        cellID: {{ $fleet.cellID | quote }}
+        {{- with $fleet.ticketKey }}
+        ticketKey: {{ . | quote }}
+        {{- end }}
+        {{- with $fleet.ticketKeyNext }}
+        ticketKeyNext: {{ . | quote }}
         {{- end }}
       {{- end }}
   {{- end }}

@@ -30,6 +30,18 @@ refuses to start with any of them set. A cell id without a key, or a key
 without a cell id, also stops the start. With none of them set, the cell
 takes no ticket, and a flat cluster or a single node runs as before.
 
+On Kubernetes, set them on the AerolCluster of the control-only cell:
+`spec.orchestrator.controlOnly.fleet` with `cellID`, `ticketKey` and
+`ticketKeyNext` (chart: `cluster.orchestrator.controlOnly.fleet`). The
+operator checks them as the servers do, so a bad value marks the
+AerolCluster `Refused` instead of stopping a server. The chart refuses
+`fleet` on a cell that is not control-only. The operator sets the values
+when it makes a server pod: a server pod already running keeps the values
+it started with until the operator makes its pod again. During a key
+change, make sure every server's pod has `ticketKeyNext` before the fleet
+manager moves to the new key. Issue #2166 makes the operator roll the
+servers on such a change.
+
 For a lab, `go run ./cmd/aerolvm-fleet-ticket -genkey <file>` makes a key
 and prints its `SB_FLEET_TICKET_KEY` value, and the same tool signs a
 ticket for one call. A lab key is a file: never use one on a customer's

@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/pkg/fleetticket"
 	"github.com/aerol-ai/microvm/pkg/signing"
 )
@@ -37,7 +36,7 @@ func TestGenKeyAndSign(t *testing.T) {
 	if code != 0 || errOut != "" {
 		t.Fatalf("genkey = %d %q", code, errOut)
 	}
-	pub, err := config.ParseFleetTicketKey(strings.TrimSpace(out))
+	pub, err := fleetticket.ParseKey(strings.TrimSpace(out))
 	if err != nil {
 		t.Fatalf("the printed key is not an SB_FLEET_TICKET_KEY: %v", err)
 	}

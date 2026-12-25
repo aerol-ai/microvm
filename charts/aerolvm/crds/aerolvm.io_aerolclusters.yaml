@@ -373,6 +373,37 @@ spec:
                           type: string
                         maxItems: 64
                         type: array
+                      fleet:
+                        description: |-
+                          Fleet is how Aerol's fleet manager calls the servers: with a fleet
+                          ticket, not a standing token. Unset: the servers take no ticket.
+                        properties:
+                          cellID:
+                            description: |-
+                              CellID is the cell's name in the fleet: the cell a ticket must name.
+                              a-z, 0-9 and '-', up to 63. Not cells.id, which numbers one
+                              customer's cells only.
+                            maxLength: 63
+                            minLength: 1
+                            pattern: ^[a-z0-9-]+$
+                            type: string
+                          ticketKey:
+                            description: |-
+                              TicketKey is the AWS region's Ed25519 public key, as AWS KMS
+                              GetPublicKey gives it: base64 of the DER. A public key, so a plain
+                              value and not a Secret.
+                            maxLength: 1024
+                            type: string
+                          ticketKeyNext:
+                            description: |-
+                              TicketKeyNext is the key a KMS rotation moves to. The servers take
+                              both while both are set: add it, move the fleet manager to it, then
+                              make it TicketKey. One of the two keys is needed.
+                            maxLength: 1024
+                            type: string
+                        required:
+                        - cellID
+                        type: object
                       linkEndpoints:
                         description: |-
                           LinkEndpoints are the addresses, host:port, that remote gateways

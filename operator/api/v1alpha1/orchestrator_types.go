@@ -334,6 +334,36 @@ type ControlOnlySpec struct {
 	// +kubebuilder:validation:MaxItems=64
 	// +optional
 	EdgeHostZones []string `json:"edgeHostZones,omitempty"`
+	// Fleet is how Aerol's fleet manager calls the servers: with a fleet
+	// ticket, not a standing token. Unset: the servers take no ticket.
+	// +optional
+	Fleet *FleetTicketSpec `json:"fleet,omitempty"`
+}
+
+// FleetTicketSpec is a control-only cell's fleet ticket settings. The
+// operator sets them on the servers as SB_FLEET_CELL_ID,
+// SB_FLEET_TICKET_KEY and SB_FLEET_TICKET_KEY_NEXT, after the same checks
+// the servers make.
+type FleetTicketSpec struct {
+	// CellID is the cell's name in the fleet: the cell a ticket must name.
+	// a-z, 0-9 and '-', up to 63. Not cells.id, which numbers one
+	// customer's cells only.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9-]+$`
+	CellID string `json:"cellID"`
+	// TicketKey is the AWS region's Ed25519 public key, as AWS KMS
+	// GetPublicKey gives it: base64 of the DER. A public key, so a plain
+	// value and not a Secret.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	TicketKey string `json:"ticketKey,omitempty"`
+	// TicketKeyNext is the key a KMS rotation moves to. The servers take
+	// both while both are set: add it, move the fleet manager to it, then
+	// make it TicketKey. One of the two keys is needed.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	TicketKeyNext string `json:"ticketKeyNext,omitempty"`
 }
 
 // TrialSpec is a trial cell's limits. Both are required, so a trial is
