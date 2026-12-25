@@ -190,8 +190,11 @@ Expected:
 A restore of a server's Raft state, when the backup lists this server as
 the only voter, gives the cell a new generation id once the server leads.
 Until then the server answers `503` to workers and gateways. Then the calls
-they have in flight fail with `503` once, while they learn the new id. The restore
-command prints which case applies. See
+they have in flight fail with `503` once, while they learn the new id.
+Then each node reloads its token list: expect API calls through a worker
+to get `503` for up to about 5 minutes (the workers spread their reloads
+so the servers are not read all at once); a gateway recovers in seconds.
+The restore command prints which case applies. See
 [cell-generation.md](cell-generation.md).
 
 After such a restore, restart the clients of the agent-sandbox (Kubernetes)
@@ -225,10 +228,28 @@ restore brings back what was revoked after that:
 | A join token | Yes | `aerolvm delete jointoken <id>` |
 | `deny_subjects` in the identity file | No: it is a file on the nodes | Nothing to do |
 
-Each gateway and worker of the cell keeps its own copy of the token list,
-and reads only the changes made after the last one it read. The restored
-cell counts its changes again from the backup's point. So a gateway that
-keeps running sees no token change the cell makes until the cell's count
+**When the restore gives the cell a new generation id** (the restore
+command says so; see [cell-generation.md](cell-generation.md)), each
+gateway and worker reloads its token list by itself, within about 5
+minutes:
+
+- Tokens made after the backup are refused once it reloads.
+- Tokens it saw revoked after the backup stay refused, even though the
+  restored list holds them again (the carry). The carry is kept in the
+  node's database, so restarting the node keeps it.
+- A node that never saw a revoke (a pod started after it) does not carry
+  it. So still follow steps 1 to 4 below.
+- A restart is safe at any time, and steps 5 and 6 are not needed for
+  tokens. Instead, wait until
+  `aerolvm_cluster_generation_resetting{key="tokens"}` is 0 on every
+  gateway and worker.
+- To let a carried token work again, run `aerolvm token uncarry <tok_id>`.
+
+**When the restore gives no new id**, the next two paragraphs say what
+happens, and every step below applies. Each gateway and worker of the cell
+keeps its own copy of the token list, and reads only the changes made
+after the last one it read. The restored cell counts its changes again
+from the backup's point. So a gateway that keeps running sees no token change the cell makes until the cell's count
 passes the point the gateway had read to: it keeps the revokes it already
 saw, but a new token, or a revoke you make now, may not reach it. A
 gateway that restarts reads the whole list again, with the revoked tokens

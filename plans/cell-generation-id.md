@@ -610,6 +610,30 @@ copy.
     1,000) or "all". The token feed carries it, and each node drops
     those ids from its carried set. A new generation id ends the record,
     because the next reset computes a new carry.
+  - *Implementation note (PR B2).*
+    - The confirm stores the base in the same transaction as the id
+      (`ConfirmCellGenerationWithCarryBase`). A second reset before the
+      walk lands keeps the older copy and the smaller cut (`unknown`
+      wins), so the carry is never computed from a copy the first reset
+      already replaced.
+    - The mirror counts its resets. A walk that a reset overtakes is
+      dropped, checked before the carry and again under the lock where the
+      copy is swapped.
+    - A carried token that leaves the restored list (its revoke applied
+      again) leaves the carry at the next walk.
+    - The uncarry is `opUncarryAPITokens`. A second uncarry of the same
+      generation adds its ids, and "all" stays "all"; one of a new
+      generation replaces the record. The apply refuses a record of
+      another generation, so a generation change between the proposal
+      and the apply releases nothing.
+    - The record rides every change answer past its index and every first
+      page. A node applies a record of the id it confirmed, once per
+      index, and releases the ids in its database first.
+    - The route is `POST /v1/cluster/tokens/uncarry` (fleet.admin). It is
+      not in the SDKs, like the other `/v1/cluster` admin routes. It is
+      recorded like every `/v1` write.
+    - The opcode and its FSM ops version are placeholders, set when B2
+      lands.
 - **Placement feed** (`internal/cluster/agent_placement_feed.go`):
   - on the confirm event, drop the cursor and resync, as on `Resnapshot`
     (C1-1: the server no longer asks for it);
@@ -1062,6 +1086,25 @@ seconds". N comes from the measured page cost and the spread cap.
 seeing the new id until the walk lands, 0 otherwise. The D12 dashboard
 gets a panel for it in PR B. The deny feed has no walk, so it has no
 series.
+
+*Implementation note (PR B2).*
+- The bound counts page reads in flight, not walks: 32 per server
+  (`BeginAPITokenPageRead`). A walk holds no slot between its pages, so a
+  slow node cannot hold one.
+- Past the bound the node gets `503` with `Retry-After: 2`, and tries the
+  next server.
+- The sorted id list is cached per token version, so a page costs a
+  binary search and the page itself. Box numbers, median of 5:
+  - a 50,000-token walk took 187.9 ms before and 60.5 ms after;
+  - a page read near the start took 10.9 ms before and 2.4 ms after.
+- The leader keeps the encoded size of the tokens as they change, so the
+  spread costs no pass over the table.
+- The spread counts the alive members that are not servers.
+- The node's window:
+  - a gateway (ingress and not worker): 3 s;
+  - a worker: the leader's spread, never under the 30 s floor (an older
+    leader sends none);
+  - a node with no copy yet: it walks at once.
 
 Tests (PR B): a walk at 50,000 tokens reads 25 pages and stops; the page
 read cost does not grow with the cursor (the sorted list is reused at one
