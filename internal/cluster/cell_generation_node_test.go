@@ -647,6 +647,29 @@ func TestAgentCellGenerationRule(t *testing.T) {
 		}
 	})
 
+	t.Run("the start probe backs off: each round waits longer", func(t *testing.T) {
+		// Review R2-1 on #2079: the loop must pass a growing round to the
+		// wait. At 2 ms doubling, 400 ms holds about 8 asks; a loop stuck
+		// at round 0 would ask every 2 ms, about 100 times. At 2,000 nodes
+		// that is the difference between about 67 probes a second at the
+		// cap and thousands.
+		old := cellGenerationStartBackoff
+		cellGenerationStartBackoff = [2]time.Duration{2 * time.Millisecond, time.Hour}
+		t.Cleanup(func() { cellGenerationStartBackoff = old })
+		var probes atomic.Int32
+		agent := newAgentControlPlaneHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			probes.Add(1)
+			http.Error(w, "no id yet", http.StatusServiceUnavailable)
+		}))
+		agent.cellGen, _ = loadNodeCellGeneration(context.Background(), nil)
+		agent.startCellGenerationProbe()
+		time.Sleep(400 * time.Millisecond)
+		agent.cellGenStop()
+		if n := probes.Load(); n < 2 || n > 15 {
+			t.Fatalf("%d asks in 400 ms, want 2 to 15: the wait does not grow with the round", n)
+		}
+	})
+
 	t.Run("its stop ends the start probe", func(t *testing.T) {
 		var probes atomic.Int32
 		agent := newAgentControlPlaneHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -517,6 +517,20 @@ func TestCellHeldWhileTheCellGenerationIsUnconfirmed(t *testing.T) {
 	if err := svc.destroySandboxLocked(ctx, "sb-any"); !errors.Is(err, store.ErrCellHeld) || len(rt.destroyIDs) != 0 {
 		t.Fatalf("a teardown without the act token = %v (destroys %v), want ErrCellHeld before the runtime", err, rt.destroyIDs)
 	}
+	// A move action (the cell's word) neither stops nor fences a held
+	// sandbox, whatever its purpose; the leader gets an error and asks
+	// again later (review R2-3 on #2079).
+	seedReplayRow(t, st, "sb-move", "inc-move", time.Now().UTC())
+	moveSkips := cellSkipCount(cellPathMoveRelease)
+	for _, purpose := range []stopPurpose{stopAtDeadline, releaseForRecreate, releaseForSnapshot} {
+		got := svc.stopEach(ctx, []string{"sb-move"}, map[string]string{"sb-move": "inc-move"}, purpose)["sb-move"]
+		if !strings.HasPrefix(got, "error: ") || !strings.Contains(got, store.ErrCellHeld.Error()) {
+			t.Fatalf("purpose %d while held: answer %q, want an error naming the hold", purpose, got)
+		}
+	}
+	if len(rt.stopRefs) != 0 || svc.moves.known("sb-move") || cellSkipCount(cellPathMoveRelease)-moveSkips != 3 {
+		t.Fatalf("a held sandbox was stopped %v or fenced %v, or not counted", rt.stopRefs, svc.moves.known("sb-move"))
+	}
 	if err := svc.destroySandboxLocked(withCellLocalDecision(ctx, cellReasonUserDelete), "sb-any"); err != nil {
 		t.Fatalf("a local decision while the node is held: %v", err)
 	}
