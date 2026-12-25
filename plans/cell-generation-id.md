@@ -1359,6 +1359,28 @@ the leader's in-flight limit (section 10, P3-7).
   ends the row's freeze (11.6), so it gets failover back. A server that
   hosts sandboxes sends the same op through `applyCommand`. It is gated
   at PR C's FSM version.
+- *Implementation note (PR C1).*
+  - The holds are store migration 24 (`restore_holds`). A reset's
+    confirm writes them, the token carry base and the id in one
+    transaction (`ConfirmCellGenerationReset`). A second reset reopens
+    every live row under its own id, and a hold still open keeps its
+    first `generation_from` and `held_at`.
+  - `opConfirmRestoredPlacements` is opcode 67 and gate 40 on the branch,
+    both placeholders set at the PR's merge turn. The leader refuses it
+    while a Raft server runs an older build, and the pass waits, holding,
+    until every control-plane member reports the gate
+    (`RestoredConfirmSupported`).
+  - The pass reads only pending holds of the node's current id. A hold
+    of an older id waits for the newer confirm, which writes it again.
+  - A confirm that commits but skips a row still ends that row's hold.
+    Each skip is a write above the cut (the row is not the restored copy)
+    or a newer reset, which holds every row again.
+  - The release read is the by-ids read with `restore_release=true`. A
+    server counts it in the token walks' slots and answers 503 past them.
+  - Metrics: `aerolvm_cluster_restore_holds{key=reason}`,
+    `aerolvm_cluster_restore_holds_released_total{key=proof}`,
+    `aerolvm_cluster_restore_release_failures_total{key=cause}` and
+    `aerolvm_cluster_restore_release_busy_total`.
 - **Config after the backup is lost (P3-8).** A released row
   follows the restored spec. Ports, domains or env changed after the
   backup go back to the backup's values. That is what a restore means,
