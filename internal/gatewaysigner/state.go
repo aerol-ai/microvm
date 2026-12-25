@@ -81,9 +81,10 @@ const IdentitySeal = "gateway-state"
 // and one on its way out.
 const MaxApprovalKeys = 2
 
-// The revoked-token list's bounds. Every entry leaves when its token
-// expires, and a gateway-made token on a split cell always expires within
-// a year (the signed record's own rule, internal/identity
+// The revoked-token list's bounds. Every entry leaves PruneGrace after its
+// token expires, at the next revoke (Signer.Revoke drops them before it
+// adds), and a gateway-made token on a split cell always expires within a
+// year (the signed record's own rule, internal/identity
 // MaxSignedTokenLifetime), so the list drains by itself.
 //
 // RevokedCreateLimit is where token creates stop (503 and an alert) until

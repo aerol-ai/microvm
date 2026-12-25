@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aerol-ai/microvm/pkg/identitywire"
 	"github.com/aerol-ai/microvm/pkg/signing"
@@ -221,6 +222,35 @@ func (s State) addRevoked(add map[string]int64, tag uint64) (next State, changed
 	return next, true, nil
 }
 
+// PruneGrace is how long after its expiry a token stays in the revoked
+// list. A data node drops a revoked token at its expiry by its own clock,
+// so a node whose clock is behind the gateway's still refuses the token
+// until it has expired there too. Ten minutes is far more skew than a
+// node keeps; an entry costs about 30 bytes for that time.
+const PruneGrace = 10 * time.Minute
+
+// pruned is s without the revoked tokens that expired PruneGrace or more
+// before now. It moves no version and logs nothing: every reader drops
+// those tokens by its own clock. The list is shared, not copied, when
+// none expired.
+func (s State) pruned(now time.Time) State {
+	s.Revoked = withoutExpired(s.Revoked, now.Add(-PruneGrace).Unix())
+	return s
+}
+
+// withoutExpired is m without the tokens that expired at cut or before:
+// m itself when there are none, else a copy.
+func withoutExpired(m map[string]int64, cut int64) map[string]int64 {
+	for _, exp := range m {
+		if exp <= cut {
+			out := maps.Clone(m)
+			maps.DeleteFunc(out, func(_ string, exp int64) bool { return exp <= cut })
+			return out
+		}
+	}
+	return m
+}
+
 // loggedIDs is the ids the changes name.
 func loggedIDs(log []RevokedChange) int {
 	n := 0
@@ -311,7 +341,9 @@ func (g *Signer) RevokedSince(after *RevokedMark) (RevokedList, error) {
 // token is never deleted before every node can learn it was revoked.
 // Tokens already listed with the same or a later expiry write nothing
 // (changed false), so a revoke sent twice is one write. A lost race reads
-// again, up to syncTries times.
+// again, up to syncTries times. Each write first drops the tokens
+// PruneGrace past their expiry (pruned), so the list never fills with
+// dead entries and a revoke of a live token fits.
 //
 // A Secret the next pass must change first is refused with ErrNotSigning,
 // to be tried after it: an empty one (the pass writes the first state and
@@ -357,7 +389,7 @@ func (g *Signer) revokeLocked(ctx context.Context, add map[string]int64) (change
 	if _, err := io.ReadFull(g.random(), b[:]); err != nil {
 		return false, false, err
 	}
-	next, changed, err := l.State.addRevoked(add, binary.BigEndian.Uint64(b[:])|1)
+	next, changed, err := l.State.pruned(g.clock()).addRevoked(add, binary.BigEndian.Uint64(b[:])|1)
 	if err != nil || !changed {
 		return false, false, err
 	}
