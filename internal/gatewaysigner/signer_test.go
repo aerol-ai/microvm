@@ -1095,9 +1095,27 @@ func TestSignerRevoke(t *testing.T) {
 	}
 	g.rand = nil
 	f.set(func(f *fakeAPI) { f.code = 0 })
+	// A Secret put back below the generation the cell published (4): the
+	// next pass writes a rotation above it. The Secret it held comes back
+	// after, so the ring key case below meets only its own refusal.
+	w := f.writes()
+	older := goodState()
+	older.Generation = 3
+	sealedOld, _, err := Seal(ring, "aerolvm/t-gateway-signer", older)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var held map[string]any
+	f.set(func(f *fakeAPI) {
+		held = f.data
+		f.data = map[string]any{SecretDataKey: base64.StdEncoding.EncodeToString(sealedOld)}
+	})
+	if _, err := g.Revoke(ctx, map[string]int64{testID(3): exp}); !errors.Is(err, ErrNotSigning) || f.writes() != w {
+		t.Fatalf("a Secret below the published generation: %v, %d writes", err, f.writes()-w)
+	}
+	f.set(func(f *fakeAPI) { f.data = held })
 	// A ring promote this gateway took before its pass did: the Secret is
 	// still sealed under the old key.
-	w := f.writes()
 	if err := ring.SetRing([]secrets.RingKey{{ID: 0}, {ID: 1, Key: key(3), Current: true}}); err != nil {
 		t.Fatal(err)
 	}

@@ -315,10 +315,13 @@ func (g *Signer) RevokedSince(after *RevokedMark) (RevokedList, error) {
 //
 // A Secret the next pass must change first is refused with ErrNotSigning,
 // to be tried after it: an empty one (the pass writes the first state and
-// its reset), and one sealed under another ring key than this gateway's
-// current one. Writing that one would seal it under this key with no
-// rotation, and the pass, finding it sealed under the current key, would
-// then skip the token keys' rotation a ring promote needs.
+// its reset); one below the generation the cell published (rolled back:
+// the pass writes a rotation above it, and a write here would have this
+// gateway sign with keys no worker takes until then); and one sealed
+// under another ring key than this gateway's current one. Writing that one
+// would seal it under this key with no rotation, and the pass, finding it
+// sealed under the current key, would then skip the token keys' rotation
+// a ring promote needs.
 func (g *Signer) Revoke(ctx context.Context, add map[string]int64) (changed bool, err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -342,6 +345,8 @@ func (g *Signer) revokeLocked(ctx context.Context, add map[string]int64) (change
 		return false, false, fmt.Errorf("%w: the signer Secret is empty until the next pass", ErrNotSigning)
 	case l.State.Version > StateVersion:
 		return false, false, ErrNewerState
+	case l.State.Generation < g.published:
+		return false, false, fmt.Errorf("%w: the signer Secret is at generation %d, below the published %d, until the next pass", ErrNotSigning, l.State.Generation, g.published)
 	case l.RingKeyID != g.store.ring.CurrentKeyID():
 		return false, false, fmt.Errorf("%w: the signer Secret is sealed under ring key %d, not %d, until the next pass", ErrNotSigning, l.RingKeyID, g.store.ring.CurrentKeyID())
 	}
