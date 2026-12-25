@@ -21,10 +21,11 @@ package caddymod
 //
 // The answers keep their meaning. An A record is the address to dial (the
 // owner, or this node's own LocalIP, where the loopback route hands the
-// connection to the HTTPS site). A CNAME is an owner known by name: its
-// target is dialed, and the system resolver looks that name up as it always
-// did. NXDOMAIN or no record (a custom domain this cell does not route)
-// closes the connection, as the failed dial did before.
+// connection to the HTTPS site). A CNAME is an owner known by name: the
+// system resolver looks that name up, as it always did, and one of its
+// addresses is dialed (below). NXDOMAIN or no record (a custom domain this
+// cell does not route) closes the connection, as the failed dial did
+// before.
 //
 // One A answer is refused: an address of this node's own interfaces that
 // is not loopback. tls-mux listens on every address, so that dial lands on
@@ -36,9 +37,15 @@ package caddymod
 // like a name with no route. Loopback stays allowed, since route 0 hands
 // it to the HTTPS site.
 //
-// This covers owners known by IP (machine installs advertise one). An
-// owner known by name, as on the operator's Kubernetes clusters, comes as
-// a CNAME, and the proxy resolves it: that name is not checked here yet.
+// An owner known by name (a CNAME: on the operator's Kubernetes clusters
+// every node's data-plane address is a DNS name) gets the same check. Its
+// name is cached like any answer, but its addresses are not: each
+// connection resolves the name with the system resolver, as the proxy did
+// when it dialed the name, so there is still one system lookup per
+// connection. The first address l4Dialable allows is set for the proxy, an
+// IP literal, so the proxy never resolves the name itself and dials only
+// what was checked. A name whose every address is this node's own is
+// refused like such an A answer.
 
 import (
 	"context"
@@ -144,8 +151,50 @@ func (h *L4Route) Handle(cx *layer4.Connection, next layer4.Handler) error {
 	if dial == "" {
 		return fmt.Errorf("%w for %s", errNoL4Route, name)
 	}
+	if dial, err = ownerDial(cx.Context, dial); err != nil {
+		return fmt.Errorf("%w (for %s)", err, name)
+	}
 	repl.Set(L4UpstreamPlaceholder, dial)
 	return next.Handle(cx)
+}
+
+// lookupOwnerName resolves an owner known by name; tests replace it. It is
+// the system resolver, the one the proxy's dialer used for the name.
+var lookupOwnerName = net.DefaultResolver.LookupNetIP
+
+// ownerNameTimeout bounds that lookup. The proxy's dial had no bound of
+// its own; this is the system resolver's own worst case for one server
+// (two tries of 5 s), so a lookup that would have worked still does.
+var ownerNameTimeout = 10 * time.Second
+
+// ownerDial is the address the proxy dials for a cached answer. An
+// address is dialed as is: lookup checked it. A name is resolved now, on
+// this connection, and the first address l4Dialable allows is dialed, in
+// the resolver's order (the order the dialer would have tried). None
+// allowed: refused and closed, as for an A answer. The proxy gets one
+// address: a name with several loses the dialer's fallback to the next.
+func ownerDial(ctx context.Context, dial string) (string, error) {
+	host, port, err := net.SplitHostPort(dial)
+	if err != nil {
+		return "", err
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return dial, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, ownerNameTimeout)
+	defer cancel()
+	addrs, err := lookupOwnerName(ctx, "ip", host)
+	if err != nil {
+		l4Counters.errors.Add(1)
+		return "", fmt.Errorf("%s: resolve owner %s: %w", SourceName, host, err)
+	}
+	for _, a := range addrs {
+		if l4Dialable(net.IP(a.Unmap().AsSlice())) {
+			return net.JoinHostPort(a.Unmap().String(), port), nil
+		}
+	}
+	l4Counters.refused.Add(1)
+	return "", fmt.Errorf("%w: owner %s has only this node's own addresses", errNoL4Route, host)
 }
 
 // lookup asks the responder for name's A record: the address and port to
