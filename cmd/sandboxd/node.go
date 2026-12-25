@@ -48,6 +48,8 @@ var (
 	// nodeGetenv is the worker pod's own settings, which preflight --pod
 	// reads for the runtimes the worker will offer.
 	nodeGetenv = os.Getenv
+	// nodeDialer is what preflight --dial reaches the network through.
+	nodeDialer = nodejoin.Dialer{}
 )
 
 const initUsage = `usage: sudo sandboxd init [--role <role>] [--token <role>=<id.secret>[:<ttl>]]...
@@ -139,6 +141,8 @@ answer.
 const preflightUsage = `usage: sandboxd preflight [--join <url> --token <id.secret>] [--ca-cert-hash sha256:<hex>]
                           [--role server|worker|ingress] [--node-id <id>] [--remote] [-o text|json]
        sandboxd preflight --pod [--kvm | --nitro] [-o text|json]
+       sandboxd preflight --dial <host:port>[,<host:port>]... [--server-name <name>]
+                          [--ca-file <pem> | --insecure] [-o text|json]
 
 Checks this machine, and with --join the network to the cluster, before init
 or join changes anything; prints a fix for each failure. With --join the
@@ -153,6 +157,13 @@ Nitro Enclaves device, its memory pool and a kernel with the Nitro
 Sandboxes driver. Given the worker's settings (SB_HOST_RUNTIMES and the
 runtime switches), it prints what the worker will offer. On a failure its
 last line names every failure, for the operator.
+
+--dial checks that this machine reaches each address out: DNS, then TCP,
+then a TLS handshake whose certificate must check against the system roots
+for the address's host, or --server-name, or against the CAs in --ca-file.
+--insecure only says who answered (a cell's link or join address before
+the cell has its CA). When a dial fails and HTTPS_PROXY names a proxy for
+it, it says whether that proxy gets through: AerolVM dials direct.
 Exit status: 0 when nothing failed, 1 when a check failed, 2 for a usage error.
 `
 
@@ -224,6 +235,9 @@ type nodeFlags struct {
 	peers                             string
 	fromOperator, operatorCA          string
 	identityToken                     string
+	dials                             stringList
+	serverName, caFile                string
+	insecure                          bool
 }
 
 func (f *nodeFlags) address() nodejoin.AddressOptions {
@@ -258,6 +272,10 @@ func parseNodeArgs(cmd string, args []string) (*nodeFlags, []string, error) {
 		fs.BoolVar(&f.kvm, "kvm", false, "")
 		fs.BoolVar(&f.nitro, "nitro", false, "")
 		fs.BoolVar(&f.remote, "remote", false, "")
+		fs.Var(&f.dials, "dial", "")
+		fs.StringVar(&f.serverName, "server-name", "", "")
+		fs.StringVar(&f.caFile, "ca-file", "", "")
+		fs.BoolVar(&f.insecure, "insecure", false, "")
 	case adoptSubcommand:
 		fs.StringVar(&f.caKey, "ca-key", "", "")
 	case resetSubcommand:
@@ -429,6 +447,9 @@ func runPreflight(ctx context.Context, f *nodeFlags, host nodejoin.Host, paths n
 		fmt.Fprintf(stderr, "sandboxd preflight: a pool runs Firecracker on KVM or on Nitro, not both: --kvm or --nitro\n%s", usage)
 		return 2
 	}
+	if len(f.dials) > 0 || f.serverName != "" || f.caFile != "" || f.insecure {
+		return runDialPreflight(ctx, f, stdout, stderr, usage)
+	}
 	if f.pod {
 		if f.joinURL != "" {
 			fmt.Fprintf(stderr, "sandboxd preflight: --pod checks this machine only; leave out --join\n%s", usage)
@@ -461,6 +482,50 @@ func runPreflight(ctx context.Context, f *nodeFlags, host nodejoin.Host, paths n
 		fmt.Fprintf(stderr, "sandboxd preflight: %v\n", err)
 		return 2
 	}
+	if f.output == "json" {
+		report.PrintJSON(stdout)
+	} else {
+		report.Print(stdout)
+	}
+	if !report.OK() {
+		return 1
+	}
+	return 0
+}
+
+// runDialPreflight is preflight --dial: this machine's way out to each
+// address, and nothing of the machine itself, so a probe pod placed like a
+// gateway or the operator checks only what that pod needs.
+func runDialPreflight(ctx context.Context, f *nodeFlags, stdout, stderr io.Writer, usage string) int {
+	usageErr := func(msg string) int {
+		fmt.Fprintf(stderr, "sandboxd preflight: %s\n%s", msg, usage)
+		return 2
+	}
+	var targets []string
+	for _, d := range f.dials {
+		for t := range strings.SplitSeq(d, ",") {
+			if t = strings.TrimSpace(t); t != "" {
+				targets = append(targets, t)
+			}
+		}
+	}
+	switch {
+	case len(targets) == 0:
+		return usageErr("--server-name, --ca-file and --insecure go with --dial <host:port>")
+	case f.pod || f.joinURL != "":
+		return usageErr("--dial checks the way out only; leave out --pod and --join")
+	case f.caFile != "" && f.insecure:
+		return usageErr("--ca-file checks the certificate and --insecure does not: one or the other")
+	}
+	o := nodejoin.DialOptions{Targets: targets, ServerName: f.serverName, Insecure: f.insecure}
+	if f.caFile != "" {
+		roots, err := nodejoin.ReadCABundle(f.caFile)
+		if err != nil {
+			return usageErr("--ca-file: " + err.Error())
+		}
+		o.Roots = roots
+	}
+	report := nodejoin.DialPreflight(ctx, nodeDialer, o)
 	if f.output == "json" {
 		report.PrintJSON(stdout)
 	} else {

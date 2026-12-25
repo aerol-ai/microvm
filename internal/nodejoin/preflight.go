@@ -41,6 +41,19 @@ type Check struct {
 	Status CheckStatus `json:"status"`
 	Detail string      `json:"detail"`
 	Fix    string      `json:"fix,omitempty"`
+	// Peer is who answered a dial's TLS handshake (preflight --dial), so
+	// a caller can compare the answers of several addresses.
+	Peer *PeerCert `json:"peer,omitempty"`
+}
+
+// PeerCert names the certificate a dial was answered with.
+type PeerCert struct {
+	Name   string `json:"name"`
+	Issuer string `json:"issuer"`
+	// SPKISHA256 is the hex SHA-256 of its public key (SubjectPublicKeyInfo):
+	// two addresses answered by one key are one TLS endpoint, whatever
+	// names its certificate shows.
+	SPKISHA256 string `json:"spki_sha256"`
 }
 
 // Report is every check, in order, and what the node will offer.
