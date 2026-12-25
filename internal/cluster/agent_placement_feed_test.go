@@ -238,3 +238,33 @@ func TestAgentApplyPlacementChangesMergeRules(t *testing.T) {
 		t.Fatalf("cursor = %d, want 13", f.cursor)
 	}
 }
+
+// A shard filter gives only the rows of its shards, from the feed's own
+// copy; the rest are left out, not answered stale or empty.
+func TestAgentFeedViewByShard(t *testing.T) {
+	ids := []string{"sb-a", "sb-b", "sb-c", "sb-d", "sb-e", "sb-f", "sb-g", "sb-h"}
+	rows := make(map[string]Placement, len(ids))
+	for _, id := range ids {
+		rows[id] = Placement{SandboxID: id, OwnerNodeID: "w1"}
+	}
+	a := &Agent{feed: &agentPlacementFeed{rows: rows, synced: true, cursor: 7}}
+	shard := PlacementShardForSandbox("sb-a", 4)
+	want := 0
+	for _, id := range ids {
+		if PlacementShardForSandbox(id, 4) == shard {
+			want++
+		}
+	}
+	if want == len(ids) {
+		t.Fatal("every id is in one shard: the test needs ids in another")
+	}
+	got, cursor, ok := a.feedView(PlacementShardFilter{ShardCount: 4, Shards: []int{shard}})
+	if !ok || cursor != 7 || len(got) != want {
+		t.Fatalf("view = %d rows at %d (%v), want %d", len(got), cursor, ok, want)
+	}
+	for _, p := range got {
+		if PlacementShardForSandbox(p.SandboxID, 4) != shard {
+			t.Fatalf("a row of another shard: %s", p.SandboxID)
+		}
+	}
+}
