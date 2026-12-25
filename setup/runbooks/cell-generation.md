@@ -195,6 +195,8 @@ no id has three causes:
   with `404`, and that answer carries no id. Upgrade the servers before
   the gateways and workers. `aerolvm upgrade apply` and the Kubernetes
   operator already do: servers first, then gateways, then workers.
+  [#2223](https://github.com/aerol-ai/microvm/issues/2223) tracks putting
+  the id on those answers too, which ends this cause.
 
 An upgrade from a build before ids does not fire this alert. The cell
 takes its first id only when every server runs a build that stamps it,
