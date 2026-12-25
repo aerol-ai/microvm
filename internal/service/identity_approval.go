@@ -696,9 +696,7 @@ func (s *Service) catchUpFloor(ctx context.Context, a *approvedIdentity, g *gate
 		s.logApproval("rekey", "identity: the version in force names an approval key the signer Secret lost, and could not be approved again", "version", held.Version, "error", err)
 		return
 	}
-	if made.Again {
-		return
-	}
+	// made.Again cannot happen: FloorBelow refuses any floor at or above the held version first.
 	cctx := controlplane.ContextWithSystemCaller(ctx, auditSubsystemIdentityApproval)
 	s.auditIdentityApproval(cctx, secretAuditResultSuccess, "approved:rekey after wipe", ap, nil, nil,
 		fmt.Sprintf("rekeys=v%d old_key=%s new_key=%s", held.Version, keyID, keyIDText(made.KeyID)))
