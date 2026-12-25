@@ -187,6 +187,21 @@ Expected:
 - `aerolvm_secret_decrypt_errors_total` is not increasing.
 - `aerolvm_worker_lease_max_age_nanos` returns to a fresh value on workers.
 
+A restore of a server's Raft state, when the backup lists this server as
+the only voter, gives the cell a new generation id once the server leads.
+Until then the server answers `503` to workers and gateways. Then the calls
+they have in flight fail with `503` once, while they learn the new id. The restore
+command prints which case applies. See
+[cell-generation.md](cell-generation.md).
+
+After such a restore, restart the clients of the agent-sandbox (Kubernetes)
+API, the customer's controllers too, once
+`aerolvm_cluster_generation_resetting{key="placements"}` is `0` on every
+node. A client that resumes a watch with a `resourceVersion` from before the
+restore can miss changes, and a client that saves that value to disk keeps
+it across a restart (issue #2081;
+[cell-generation.md](cell-generation.md) says why and what to clear).
+
 ## If This Restore Is Also a Lost-Quorum Recovery
 
 Do not start every survivor. Follow

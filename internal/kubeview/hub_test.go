@@ -257,6 +257,62 @@ func TestHubResyncAndInFlux(t *testing.T) {
 	}
 }
 
+// A restore's first view (Reset) moves the position and the floor down to
+// the restored history's, ends every watch, and a list and a watch then
+// work from the new position. Without it the hub kept the old high: a
+// list handed out an RV of the history the restore dropped, and a watch
+// from it never saw a change of the new history at or below it. A view
+// without Reset, and the in-flux view of a reset, never move it down.
+func TestHubRestoreMovesThePositionBack(t *testing.T) {
+	h := readyHub(t, Options{TooNewWait: 20 * time.Millisecond}, row("sb1", "team:a", 3))
+	ctx := context.Background()
+	for i := uint64(11); i <= 50; i++ {
+		h.Apply(cluster.PlacementFeedEvent{Changes: []cluster.PlacementChange{upsert(row("sb1", "team:a", i), i)}, Next: i})
+	}
+	ch, err := h.Watch(ctx, "team:a", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Neither a lower plain view nor the in-flux view moves it down.
+	h.Apply(cluster.PlacementFeedEvent{View: true, Full: []cluster.Placement{row("sb1", "team:a", 50)}, Next: 40})
+	if rv, _ := h.Position(); rv != 50 {
+		t.Fatalf("a plain view moved the position to %d", rv)
+	}
+	if ev := next(t, ch); ev.Type != Closed || !errors.Is(ev.Err, ErrExpired) {
+		t.Fatalf("after the plain view = %+v", ev)
+	}
+	ch, err = h.Watch(ctx, "team:a", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Apply(cluster.PlacementFeedEvent{View: true, Full: []cluster.Placement{row("sb1", "team:a", 50)}, Next: 50, InFlux: true, Reset: true})
+	if _, err := h.Position(); !errors.Is(err, ErrNotReady) {
+		t.Fatalf("a reset's in-flux view: %v", err)
+	}
+	// The restored cell's history is at 30.
+	h.Apply(cluster.PlacementFeedEvent{View: true, Full: []cluster.Placement{row("sb1", "team:a", 25), row("sb9", "team:a", 30)}, Next: 30, Reset: true})
+	if ev := next(t, ch); ev.Type != Closed || !errors.Is(ev.Err, ErrExpired) {
+		t.Fatalf("after the restore = %+v", ev)
+	}
+	items, rv, _, err := h.List("team:a", "", 0)
+	if err != nil || rv != 30 || len(items) != 2 {
+		t.Fatalf("list after the restore = %+v %d %v", items, rv, err)
+	}
+	if _, err := h.Watch(ctx, "team:a", 29); !errors.Is(err, ErrExpired) {
+		t.Fatalf("below the new floor: %v", err)
+	}
+	ch, err = h.Watch(ctx, "team:a", rv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The new history's next change, at 31, reaches the watch: with the
+	// old position (50) kept, the watch from 50 would never see it.
+	h.Apply(cluster.PlacementFeedEvent{Changes: []cluster.PlacementChange{upsert(row("sb9", "team:a", 31), 31)}, Next: 31})
+	if ev := next(t, ch); ev.Item.RV != 31 || ev.Item.Placement.SandboxID != "sb9" {
+		t.Fatalf("the new history's change = %+v", ev)
+	}
+}
+
 // A watcher too slow to take its events is ended, not silently skipped.
 func TestHubSlowWatcherIsEnded(t *testing.T) {
 	h := readyHub(t, Options{WatchBuffer: 1})

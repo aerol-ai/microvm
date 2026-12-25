@@ -9,19 +9,26 @@ import (
 	"testing"
 )
 
-// Issue #1997. A gateway's ingress proxy routing has Caddy look up
-// *.rt.internal through the pod's DNS. Nothing in a pod sends that name to
-// sandboxd's route responder, so the boot probe failed on every Kubernetes
-// after 60 seconds, before the API listener started. The gateway then went
-// on with per-sandbox Caddy routes. The chart now turns the routing off on
-// gateways, and only there: the same routes, without the wait.
+// Issue #1997. A gateway's ingress proxy routing had two blockers in a pod:
+// its SNI route looked up *.rt.internal through the pod's DNS, which never
+// reaches sandboxd's route responder, and the commit wrote iptables rules a
+// pod without root cannot write. #2007 turned the routing off on gateways.
+// The edge's aerolvm_route layer4 handler (#2052) asks the responder
+// itself, and SB_HOSTPORT_FORWARDING=false engages with no kernel rules,
+// so the chart turns routing back on for gateways, with both settings, and
+// only there.
 
-const ingressRoutingEnv = "SB_INGRESS_PROXY_ROUTING"
+const (
+	ingressRoutingEnv = "SB_INGRESS_PROXY_ROUTING"
+	ingressDialEnv    = "SB_INGRESS_DIAL"
+	hostPortFwdEnv    = "SB_HOSTPORT_FORWARDING"
+)
 
 var chartEdgeFlags = []string{"--set", "edge.enabled=true", "--set", "edge.domain=aerolvm.test", "--set", "edge.certManager.issuerRef.name=ci"}
 
-func TestChartGatewayIngressRoutingOff(t *testing.T) {
+func TestChartGatewayIngressRouting(t *testing.T) {
 	helm := chartHelm(t)
+	gatewayEnv := map[string]string{ingressRoutingEnv: "true", ingressDialEnv: "aerolvm_route", hostPortFwdEnv: "false"}
 	for _, tc := range []struct {
 		name    string
 		flags   []string
@@ -38,75 +45,77 @@ func TestChartGatewayIngressRoutingOff(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// Workers keep sandboxd's default: on where Caddy and a domain
-			// are, which is where it works (the owner route asks the
-			// responder directly).
-			if v, ok := workerEnv(t, out, "agent")[ingressRoutingEnv]; ok {
-				t.Errorf("the worker has %s=%q; workers keep the default", ingressRoutingEnv, v)
-			}
-			if !tc.cluster {
-				if strings.Contains(out, ingressRoutingEnv) {
-					t.Fatalf("single mode renders %s", ingressRoutingEnv)
+			for k := range gatewayEnv {
+				// Workers keep sandboxd's defaults: routing on where Caddy
+				// and a domain are, and kernel host-port rules, which a
+				// node that runs sandboxes needs (config refuses it off).
+				if v, ok := workerEnv(t, out, "agent")[k]; ok {
+					t.Errorf("the worker has %s=%q; workers keep the default", k, v)
 				}
-				return
-			}
-			if got, ok := controlEnv(t, out, "gateway")[ingressRoutingEnv]; !ok || got != "false" {
-				t.Errorf("the gateway has %s=%q (set %v), want false", ingressRoutingEnv, got, ok)
-			}
-			if v, ok := controlEnv(t, out, "server")[ingressRoutingEnv]; ok {
-				t.Errorf("the server has %s=%q; a server routes no sandbox traffic", ingressRoutingEnv, v)
+				if !tc.cluster {
+					if strings.Contains(out, k) {
+						t.Fatalf("single mode renders %s", k)
+					}
+					continue
+				}
+				if v, ok := controlEnv(t, out, "server")[k]; ok {
+					t.Errorf("the server has %s=%q; a server routes no sandbox traffic", k, v)
+				}
+				if got, ok := controlEnv(t, out, "gateway")[k]; !ok || got != gatewayEnv[k] {
+					t.Errorf("the gateway has %s=%q (set %v), want %q", k, got, ok, gatewayEnv[k])
+				}
 			}
 		})
 	}
 }
 
-// What the chart renders is what the gateway does at boot: routing off with
-// Caddy and a domain set, so startIngressRouting never starts the engage
-// (no route responder, no 60-second probe) and mounts no router. The node
-// stays on per-sandbox Caddy routes, the path a refused engage took. The
-// same gateway with the env as it was engages, so the chart value is what
-// changed it.
-func TestChartGatewayBootSkipsTheRoutingProbe(t *testing.T) {
+// What the chart renders is what the gateway does at boot: its config
+// loads (SB_HOSTPORT_FORWARDING=false is allowed only on a node that runs
+// no sandboxes), routing is on with the handler-only dial, no kernel
+// forwarder is built, and the engage starts with none. The same gateway
+// with #2007's env never starts it, so the chart value is what changed it.
+func TestChartGatewayBootEngagesWithoutAForwarder(t *testing.T) {
 	helm := chartHelm(t)
 	out, err := renderChart(helm, slices.Concat(chartClusterFlags, chartEdgeFlags)...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx := context.Background()
 
 	cfg, err := controlEnvLoad(t, out, "gateway")
 	if err != nil {
 		t.Fatalf("the gateway's config does not load: %v", err)
 	}
-	// An ingress with Caddy and a domain is also what keeps the placement
-	// feed on with routing off (internal/cluster placementFeedWanted,
-	// TestPlacementFeedWanted), so its per-sandbox routes follow each
-	// placement change at once.
-	if !cfg.IsIngress() || !cfg.IngressProxyRoutingApplies() || cfg.IngressProxyRouting {
-		t.Fatalf("gateway config: ingress %v, caddy %v, domain %q, routing %v; want an ingress node with Caddy and a domain, routing off",
-			cfg.IsIngress(), cfg.EnableCaddy, cfg.Domain, cfg.IngressProxyRouting)
+	if !cfg.IsIngress() || cfg.OwnsSandboxes() || !cfg.IngressProxyRoutingApplies() || !cfg.IngressProxyRouting ||
+		!cfg.IngressDialL4RouteOnly() || !cfg.HostPortForwardingOff {
+		t.Fatalf("gateway config: ingress %v, owns sandboxes %v, applies %v, routing %v, dial %q, forwarding off %v",
+			cfg.IsIngress(), cfg.OwnsSandboxes(), cfg.IngressProxyRoutingApplies(), cfg.IngressProxyRouting, cfg.IngressDial, cfg.HostPortForwardingOff)
+	}
+	fwd := hostPortForwarderFor(ctx, cfg, nil, logger)
+	if fwd != nil {
+		t.Fatalf("the gateway built a kernel forwarder %T", fwd)
 	}
 	var svc fakeRoutingService
-	b := startIngressRouting(context.Background(), cfg, &svc, nopForwarder{}, logger)
-	b.commit(context.Background(), &svc, true)
-	if len(svc.calls) != 0 || b.engaged() || b.hostRoutes() != nil {
-		t.Fatalf("calls %v, engaged %v: a gateway must not engage (or probe for) ingress proxy routing", svc.calls, b.engaged())
+	b := startIngressRouting(ctx, cfg, &svc, fwd, logger)
+	if len(svc.calls) != 1 || svc.calls[0] != "start" || !b.engaged() {
+		t.Fatalf("calls %v, engaged %v: the gateway must engage ingress proxy routing", svc.calls, b.engaged())
+	}
+	if svc.gotOpts.Forwarder != nil {
+		t.Fatalf("the engage got forwarder %T, want none", svc.gotOpts.Forwarder)
 	}
 
-	wasOut := strings.Replace(out, `{ name: SB_INGRESS_PROXY_ROUTING, value: "false" }`, `{ name: SB_INGRESS_PROXY_ROUTING, value: "true" }`, 1)
+	wasOut := strings.Replace(out, `{ name: SB_INGRESS_PROXY_ROUTING, value: "true" }`, `{ name: SB_INGRESS_PROXY_ROUTING, value: "false" }`, 1)
 	if wasOut == out {
-		t.Fatal("the gateway template has no SB_INGRESS_PROXY_ROUTING line to turn back on")
+		t.Fatal("the gateway template has no SB_INGRESS_PROXY_ROUTING line to turn off")
 	}
 	before, err := controlEnvLoad(t, wasOut, "gateway")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !before.IngressProxyRouting {
-		t.Fatal("the gateway with routing on in its env does not turn it on; the test above proves nothing")
-	}
 	var was fakeRoutingService
-	startIngressRouting(context.Background(), before, &was, nopForwarder{}, logger)
-	if len(was.calls) == 0 || was.calls[0] != "start" {
-		t.Fatalf("the gateway with routing on did not start the engage: calls %v", was.calls)
+	startIngressRouting(ctx, before, &was, nil, logger)
+	if len(was.calls) != 0 {
+		t.Fatalf("the gateway with routing off started the engage: calls %v", was.calls)
 	}
 }

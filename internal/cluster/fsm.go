@@ -18,6 +18,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/identity"
 	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/models"
+	"github.com/aerol-ai/microvm/pkg/subcawire"
 	"github.com/google/btree"
 	"github.com/hashicorp/raft"
 )
@@ -327,6 +328,10 @@ type command struct {
 	BrakeRelease *BrakeRelease `json:"brake_release,omitempty"`
 	// OperatorVersion carries opSetOperatorVersion (operator_skew.go).
 	OperatorVersion *OperatorVersionRecord `json:"operator_version,omitempty"`
+	// SubCARenewal carries opSubCARenewal (fsm_subca_renewal.go).
+	SubCARenewal *SubCARenewalStep `json:"sub_ca_renewal,omitempty"`
+	// CellGeneration carries opSetCellGeneration (fsm_cell_generation.go).
+	CellGeneration *CellGenerationChange `json:"cell_generation,omitempty"`
 }
 
 type reservationCommand struct {
@@ -775,6 +780,12 @@ type placementFSM struct {
 	// operatorVersion is the release the customer's operator last
 	// reported (operator_skew.go, snapshotted); nil when none did.
 	operatorVersion *OperatorVersionRecord
+	// subCARenewal is the orchestrator sub-CA's renewal, the open one or the
+	// last (fsm_subca_renewal.go, snapshotted); nil when there never was one.
+	subCARenewal *subcawire.Renewal
+	// cellGen is the cell generation id and its recent history
+	// (fsm_cell_generation.go, snapshotted).
+	cellGen CellGenerationState
 
 	// subMu guards subscribers. Separate from mu so a slow subscriber accept
 	// can't block FSM reads — Apply takes mu briefly to write, releases it,
@@ -2241,6 +2252,14 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 			return err
 		}
 		return result
+	case opSubCARenewal:
+		result, err := f.applySubCARenewalLocked(cmd)
+		if err != nil {
+			return err
+		}
+		return result
+	case opSetCellGeneration:
+		return f.applySetCellGenerationLocked(cmd, log.Index)
 	case opPutServerSigning:
 		result, err := f.applyPutServerSigningLocked(cmd)
 		if err != nil {
@@ -4471,6 +4490,16 @@ type fsmSnapshotPayload struct {
 	// as nil, none reported. Nothing writes it until every server applies
 	// opSetOperatorVersion (operatorSkewFSMOpsVersion).
 	OperatorVersion *OperatorVersionRecord
+	// SubCARenewal is the orchestrator sub-CA's renewal
+	// (fsm_subca_renewal.go). Optional: an older snapshot decodes it as nil,
+	// none. Nothing writes it until every server applies opSubCARenewal
+	// (subCARenewalFSMOpsVersion).
+	SubCARenewal *subcawire.Renewal
+	// CellGeneration is the cell generation id and its history
+	// (fsm_cell_generation.go). Optional: an older snapshot decodes it as
+	// nil, a cell with no id yet. Nothing writes it until every server
+	// applies the op (cellGenerationFSMOpsVersion).
+	CellGeneration *CellGenerationState
 }
 
 type placementSnapshotRow struct {
@@ -4539,6 +4568,7 @@ func (f *placementFSM) Snapshot() (raft.FSMSnapshot, error) {
 	identityKeys, identityRoles := f.identitySnapshotLocked()
 	activeVersion, rollout := f.rolloutSnapshotLocked()
 	brake := f.brakeSnapshotLocked()
+	cellGen := f.cellGenerationSnapshotLocked()
 	return &fsmSnapshot{
 		version:            version,
 		rows:               rows,
@@ -4571,6 +4601,8 @@ func (f *placementFSM) Snapshot() (raft.FSMSnapshot, error) {
 		rollout:            rollout,
 		brake:              brake,
 		operatorVersion:    cloneOperatorVersion(f.operatorVersion),
+		subCARenewal:       cloneSubCARenewal(f.subCARenewal),
+		cellGen:            cellGen,
 		recoveryStore:      f.recoveryStore,
 		recoveryRefs:       recoveryRefs,
 		guard:              beginRecoverySnapshot(f.recoveryStore),
@@ -4694,6 +4726,8 @@ func (f *placementFSM) restoreSnapshot(raw []byte) error {
 	f.restoreRolloutLocked(payload.ActiveVersion, payload.Rollout)
 	f.restoreBrakeLocked(payload.Brake)
 	f.restoreOperatorVersionLocked(payload.OperatorVersion)
+	f.restoreSubCARenewalLocked(payload.SubCARenewal)
+	f.restoreCellGenerationLocked(payload.CellGeneration)
 	f.auditACLs = make(map[string]AuditACL, len(payload.AuditACLs))
 	f.auditACLLatest = make(map[string]string)
 	f.auditACLBySandbox = make(map[string]map[string]struct{})
@@ -4871,6 +4905,8 @@ type fsmSnapshot struct {
 	rollout            *RolloutRecord
 	brake              BrakeRecord
 	operatorVersion    *OperatorVersionRecord
+	subCARenewal       *subcawire.Renewal
+	cellGen            *CellGenerationState
 	recoveryStore      placementRecoveryStore
 	recoveryRefs       []string
 	// guard is the store's Put tracking this snapshot began; Release ends
@@ -4927,6 +4963,8 @@ func (s *fsmSnapshot) Persist(sink raft.SnapshotSink) (err error) {
 		Rollout:            s.rollout,
 		Brake:              s.brakePayload(),
 		OperatorVersion:    s.operatorVersion,
+		SubCARenewal:       s.subCARenewal,
+		CellGeneration:     s.cellGen,
 	}); err != nil {
 		_ = sink.Cancel()
 		return fmt.Errorf("fsmSnapshot: encode: %w", err)
