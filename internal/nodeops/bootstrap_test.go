@@ -69,14 +69,27 @@ type cellOpts struct {
 	// peersFolder makes raft/gossip-peers.json a folder with a file in it,
 	// which the bootstrap cannot remove.
 	peersFolder bool
+	// dbPath is the backed-up node's SB_DB_PATH; "" keeps the default. A
+	// Kubernetes server pod's is podDB.
+	dbPath string
 }
+
+// podDB is a Kubernetes server pod's SB_DB_PATH
+// (charts/aerolvm/templates/_controlpod.tpl); its Raft folder is
+// /var/lib/sandboxd/db/raft.
+const podDB = "/var/lib/sandboxd/db/state.db"
 
 func newCellBackup(t *testing.T, c cellOpts) cellBackup {
 	t.Helper()
 	env := "SB_NODE_ID=cell-a-server-0\n"
-	src := newNode(t, "")
+	src := newDefaultNode(t, "")
 	// The CA folder too is the fixture's own, never this machine's.
 	env += "SB_CLUSTER_CA_DIR=" + filepath.Join(src.dir, "cluster-ca") + "\n"
+	if c.dbPath != "" {
+		// Only the archive's env names it; the backup reads this node's
+		// files from the fixture's folder (node.backup).
+		env += "SB_DB_PATH=" + c.dbPath + "\n"
+	}
 	write(t, filepath.Join(src.etc, "sandboxd.env"), read(t, filepath.Join(src.etc, "sandboxd.env"))+env)
 	tls := filepath.Join(src.dir, "tls")
 	if c.clusterEnv == "" {
@@ -162,6 +175,10 @@ func bootstrap(t *testing.T, o BootstrapOptions) (BootstrapResult, string, error
 		o.Host = &fakeHost{}
 	}
 	o.now = func() time.Time { return time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC) }
+	if o.getenv == nil {
+		// Not the test process's environment (runningPlaces).
+		o.getenv = func(string) string { return "" }
+	}
 	res, err := BootstrapFromBackup(context.Background(), o)
 	return res, out.String() + errOut.String(), err
 }
@@ -262,8 +279,68 @@ func TestBootstrapFromBackup(t *testing.T) {
 			t.Errorf("the node's key reached the disk: %s", f)
 		}
 	}
-	if !strings.Contains(out, "is the only voter") || strings.Contains(out, "voters, not this node alone") {
+	if !strings.Contains(out, "is the only voter") {
 		t.Errorf("output:\n%s", out)
+	}
+	// The plain restore's report reads the backup's Raft configuration,
+	// which peers.json replaces: any of its lines would mislead here.
+	for _, report := range []string{"the restored Raft log has no snapshot", "the restored Raft configuration has", "this node is the only voter in the restored Raft configuration"} {
+		if strings.Contains(out, report) {
+			t.Errorf("the restore's generation report is in the output (%q):\n%s", report, out)
+		}
+	}
+}
+
+// A Kubernetes server pod opens /var/lib/sandboxd/db/state.db and
+// /var/lib/sandboxd/db/raft, and its sandboxd looks for the marker in the
+// database's folder. The bootstrap writes the marker, peers.json and the
+// restore request there and forgets the gossip caches there; at
+// /var/lib/sandboxd/raft the server would recover a folder it never reads
+// and keep the old cell's peers. Run in the pod (the target root is /, its
+// own SB_DB_PATH set), the same layout passes the layout check.
+func TestBootstrapIntoAServerPod(t *testing.T) {
+	b := newCellBackup(t, cellOpts{dbPath: podDB})
+	dst := t.TempDir()
+	o := b.opts(t)
+	o.TargetRoot, o.liveRoot = dst, dst
+	o.getenv = func(k string) string { return map[string]string{"SB_DB_PATH": podDB}[k] }
+	var marked bool
+	o.stop = func(step string) error {
+		if step == "marked" {
+			marked = BootstrapInProgress(filepath.Join(dst, "var", "lib", "sandboxd", "db")) != nil
+		}
+		return nil
+	}
+	res, out, err := bootstrap(t, o)
+	if err != nil {
+		t.Fatalf("bootstrap: %v\n%s", err, out)
+	}
+	if !marked {
+		t.Error("while it worked, sandboxd's check of the database's folder found no marker")
+	}
+	db := filepath.Join(dst, "var", "lib", "sandboxd", "db")
+	if rows := dbRows(t, filepath.Join(db, "state.db")); strings.Join(rows, ",") != "sandbox-1,sandbox-2" {
+		t.Errorf("restored rows = %v", rows)
+	}
+	raft := filepath.Join(db, "raft")
+	if res.PeersFile != filepath.Join(raft, "peers.json") {
+		t.Errorf("peers.json at %s, want in %s", res.PeersFile, raft)
+	}
+	if !exists(filepath.Join(raft, raftlogdir.RestoreRequestName)) || !exists(filepath.Join(raft, "raft-stable.bolt")) {
+		t.Errorf("the Raft log or its restore request is not in %s: %v", raft, tree(t, dst))
+	}
+	if got := strings.Join(res.Forgot, ","); got != "gossip-peers.json,gossip-members.json" {
+		t.Errorf("forgot = %s", got)
+	}
+	for _, f := range oldGossipCaches {
+		if exists(filepath.Join(raft, f)) {
+			t.Errorf("db/raft/%s survived: the server would dial the old cell", f)
+		}
+	}
+	for _, p := range []string{"state.db", "raft", BootstrapMarker, filepath.Join("db", BootstrapMarker)} {
+		if exists(filepath.Join(dst, "var", "lib", "sandboxd", p)) {
+			t.Errorf("/var/lib/sandboxd/%s is there after the bootstrap", p)
+		}
 	}
 }
 
@@ -290,6 +367,19 @@ func TestBootstrapRefusals(t *testing.T) {
 		tarEntry{name: "./node-tls/node.key", body: "node-key-pem\n"})
 	mixedSum, _ := fileSHA256(mixed)
 	noAddr := newCellBackup(t, cellOpts{clusterEnv: "SB_ENABLE_CLUSTER=true\n"})
+	pod := newCellBackup(t, cellOpts{dbPath: podDB})
+	asPod := func(o *BootstrapOptions) {
+		o.Input, o.SHA256, o.ClusterID, o.NodeTLS = pod.archive, pod.sum, pod.clusterID, pod.secretDir(t)
+	}
+	unsafe := newCellBackup(t, cellOpts{dbPath: "/data/state.db"})
+	// A server's Raft log with no database beside it.
+	noDB := filepath.Join(t.TempDir(), "nodb.tgz")
+	writeTar(t, noDB,
+		tarEntry{name: "./" + manifestName, body: "cluster_id=" + good.clusterID + "\nsandboxd_version=v0.8.0\n"},
+		tarEntry{name: "./etc/sandboxd/"},
+		tarEntry{name: "./etc/sandboxd/sandboxd.env", body: "SB_NODE_ID=cell-a-server-0\nSB_RAFT_ADVERTISE_ADDR=h:7000\n"},
+		tarEntry{name: "./var/lib/sandboxd/raft/raft-stable.bolt", body: "stable"})
+	noDBSum, _ := fileSHA256(noDB)
 	notGzip := filepath.Join(t.TempDir(), "x.tgz")
 	write(t, notGzip, "not a backup")
 	notGzipSum, _ := fileSHA256(notGzip)
@@ -298,7 +388,8 @@ func TestBootstrapRefusals(t *testing.T) {
 		name  string
 		edit  func(o *BootstrapOptions, dst string)
 		want  string
-		empty bool // the target starts empty
+		empty bool   // the target starts empty
+		msg   string // a part of the refusal's message, when set
 	}{
 		{name: "another file", want: RefusedChecksum, empty: true,
 			edit: func(o *BootstrapOptions, _ string) { o.SHA256 = strings.Repeat("0", 64) }},
@@ -320,6 +411,9 @@ func TestBootstrapRefusals(t *testing.T) {
 			edit: func(o *BootstrapOptions, _ string) { o.Input, o.SHA256, o.NodeTLS = noCA.archive, noCA.sum, "" }},
 		{name: "another cell's backup", want: RefusedClusterID, empty: true,
 			edit: func(o *BootstrapOptions, _ string) { o.ClusterID = otherID }},
+		// The manifest's cluster_id alone, with no Secret to compare.
+		{name: "another cell's backup, no --node-tls", want: RefusedClusterID, empty: true, msg: "this is another cell's backup",
+			edit: func(o *BootstrapOptions, _ string) { o.ClusterID, o.NodeTLS = otherID, "" }},
 		{name: "node-tls of another cell", want: RefusedClusterID, empty: true,
 			edit: func(o *BootstrapOptions, _ string) { o.Input, o.SHA256 = mixed, mixedSum }},
 		{name: "another node's backup", want: RefusedNodeID, empty: true,
@@ -342,6 +436,37 @@ func TestBootstrapRefusals(t *testing.T) {
 			edit: func(o *BootstrapOptions, _ string) {
 				rename(t, filepath.Join(o.NodeTLS, "node.crt"), o.NodeTLS+"-moved")
 			}},
+		// The places the restore writes are checked before the marker: a
+		// refusal in step 5 would leave the marker and carry no code.
+		{name: "a backup with no database", want: RefusedBadArchive, empty: true, msg: "the backup holds no database",
+			edit: func(o *BootstrapOptions, _ string) { o.Input, o.SHA256, o.NodeTLS = noDB, noDBSum, "" }},
+		{name: "a backup whose database is outside /var/lib/sandboxd", want: RefusedBadArchive, empty: true, msg: `SB_DB_PATH "/data/state.db" is not in /var/lib/sandboxd`,
+			edit: func(o *BootstrapOptions, _ string) {
+				o.Input, o.SHA256, o.ClusterID, o.NodeTLS = unsafe.archive, unsafe.sum, unsafe.clusterID, unsafe.secretDir(t)
+			}},
+		{name: "a machine cell's backup into a server pod", want: RefusedLayout, empty: true, msg: "opens its database at " + podDB,
+			edit: func(o *BootstrapOptions, dst string) {
+				o.liveRoot = dst
+				o.getenv = func(k string) string { return map[string]string{"SB_DB_PATH": podDB}[k] }
+			}},
+		{name: "a server pod's backup onto a machine whose sandboxd opens the default", want: RefusedLayout, empty: true, msg: "the backup's database goes to " + podDB,
+			edit: func(o *BootstrapOptions, dst string) {
+				asPod(o)
+				o.liveRoot = dst
+				o.getenv = func(k string) string {
+					return map[string]string{"SB_DB_PATH": "/var/lib/sandboxd/state.db"}[k]
+				}
+			}},
+		{name: "a pod disk with a database", want: RefusedTargetNotEmpty, msg: "db/state.db exists",
+			edit: func(o *BootstrapOptions, dst string) {
+				asPod(o)
+				write(t, filepath.Join(dst, "var", "lib", "sandboxd", "db", "state.db"), "db")
+			}},
+		{name: "a pod disk with Raft state", want: RefusedTargetNotEmpty, msg: "db/raft exists",
+			edit: func(o *BootstrapOptions, dst string) {
+				asPod(o)
+				write(t, filepath.Join(dst, "var", "lib", "sandboxd", "db", "raft", "raft-stable.bolt"), "s")
+			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dst := t.TempDir()
@@ -356,6 +481,9 @@ func TestBootstrapRefusals(t *testing.T) {
 			var refused *RefusalError
 			if !errors.As(err, &refused) || refused.Code != tc.want {
 				t.Fatalf("err = %v, want a refusal %s\n%s", err, tc.want, out)
+			}
+			if !strings.Contains(refused.Msg, tc.msg) {
+				t.Errorf("refusal = %q, want it to say %q", refused.Msg, tc.msg)
 			}
 			if strings.Contains(refused.Msg, "node-key-pem") {
 				t.Errorf("the refusal shows key bytes: %s", refused.Msg)
@@ -456,34 +584,41 @@ func settled(t *testing.T, root string) []string {
 }
 
 // With wrapped custody the key store must open the restored key before the
-// node may start: a failure stops the run with the marker in place.
+// node may start: a failure stops the run with the marker in place. On a
+// server pod the key stays in /var/lib/sandboxd, and the marker is in the
+// database's folder, /var/lib/sandboxd/db.
 func TestBootstrapVerifiesAWrappedKey(t *testing.T) {
-	b := newCellBackup(t, cellOpts{wrapped: true})
-	for _, tc := range []struct {
-		name    string
-		verify  error
-		wantErr bool
-	}{
-		{"opens", nil, false},
-		{"the key store is out of reach", errors.New("dial kms: timeout"), true},
+	for _, layout := range []struct{ name, dbPath, state string }{
+		{"a machine", "", "var/lib/sandboxd"},
+		{"a server pod", podDB, "var/lib/sandboxd/db"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dst := t.TempDir()
-			o := b.opts(t)
-			o.TargetRoot = dst
-			var got string
-			o.VerifyKey = func(_ context.Context, dir string) error { got = dir; return tc.verify }
-			_, _, err := bootstrap(t, o)
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("err = %v, want error %v", err, tc.wantErr)
-			}
-			if got != filepath.Join(dst, "etc", "sandboxd") {
-				t.Errorf("verified with %q", got)
-			}
-			if inProgress := BootstrapInProgress(filepath.Join(dst, "var", "lib", "sandboxd")) != nil; inProgress != tc.wantErr {
-				t.Errorf("in progress = %v, want %v", inProgress, tc.wantErr)
-			}
-		})
+		b := newCellBackup(t, cellOpts{wrapped: true, dbPath: layout.dbPath})
+		for _, tc := range []struct {
+			name    string
+			verify  error
+			wantErr bool
+		}{
+			{"opens", nil, false},
+			{"the key store is out of reach", errors.New("dial kms: timeout"), true},
+		} {
+			t.Run(layout.name+"/"+tc.name, func(t *testing.T) {
+				dst := t.TempDir()
+				o := b.opts(t)
+				o.TargetRoot = dst
+				var got string
+				o.VerifyKey = func(_ context.Context, dir string) error { got = dir; return tc.verify }
+				_, _, err := bootstrap(t, o)
+				if (err != nil) != tc.wantErr {
+					t.Fatalf("err = %v, want error %v", err, tc.wantErr)
+				}
+				if got != filepath.Join(dst, "etc", "sandboxd") {
+					t.Errorf("verified with %q", got)
+				}
+				if inProgress := BootstrapInProgress(filepath.Join(dst, filepath.FromSlash(layout.state))) != nil; inProgress != tc.wantErr {
+					t.Errorf("in progress = %v, want %v", inProgress, tc.wantErr)
+				}
+			})
+		}
 	}
 	// A file-custody archive asks the key store nothing.
 	plain := newCellBackup(t, cellOpts{})

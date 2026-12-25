@@ -286,8 +286,9 @@ It checks the archive first, and writes nothing until every check passes:
 | Refusal | Cause |
 |---|---|
 | `ChecksumMismatch` | The file's SHA-256 is not `--sha256`: a damaged or wrong file. |
-| `TargetNotEmpty` | The disk already holds a `cluster.env`, a database or Raft files. |
-| `BadArchive` | Not a backup, or its config has no `SB_RAFT_ADVERTISE_ADDR`. |
+| `TargetNotEmpty` | The disk already holds a `cluster.env`, a database or Raft files, at the default places or where the backup's node keeps them. |
+| `BadArchive` | Not a backup, its config has no `SB_RAFT_ADVERTISE_ADDR`, it holds no database, or its `SB_DB_PATH` or Raft folder is a place a restore does not write ([Restore Procedure](#restore-procedure), step 3). |
+| `LayoutMismatch` | Run on the node itself, this environment's `SB_DB_PATH` or `SB_RAFT_DATA_DIR` names another place than the backup's: a machine cell's backup into a server pod, or the other way round. |
 | `NotAServer` | The backup is of a worker: it has no Raft log. |
 | `NodeIDMismatch` | The backup is of another node than `--node-id`. |
 | `NoClusterID` | The backup has no `cluster_id=` line: take a new backup with this release. |
@@ -308,6 +309,13 @@ gets a new generation ID ([cell-generation.md](cell-generation.md)),
 because what the other servers wrote after the backup is gone. Add the
 other servers again as new nodes.
 
+The database and the Raft log go where the backup's node kept them, as in
+[Restore Procedure](#restore-procedure) step 3. On a Kubernetes server pod
+that is `/var/lib/sandboxd/db/state.db` and `/var/lib/sandboxd/db/raft`.
+The in-progress marker (`restore-in-progress`) goes in the database's
+folder, where sandboxd looks for it, and `peers.json` goes in the Raft
+folder.
+
 `--node-tls <dir>` is for a node whose certificate lives outside
 `/etc/sandboxd` (on Kubernetes, the node's cert Secret, mounted at
 `<dir>`). Its `ca.crt`, `node.crt` and `node.key` must be the same as the
@@ -317,6 +325,28 @@ the Secret is their only place.
 If the run stops part way (the pod or the machine died), sandboxd refuses
 to start on this disk, and says so. Run the same command again. It starts
 over and ends the same as one clean run.
+
+### A Raft log on its own volume
+
+With an AerolCluster's `spec.servers.logStorage`, the pod sets `SB_RAFT_WAL_DIR`
+itself, and its setup container writes it into `sandboxd.env` again on
+each start. So you cannot remove that line, as the restore's warning says
+for a machine. The restored log is in `<Raft folder>/raft-wal`, and
+sandboxd refuses to start while a log there would be left behind. Before
+sandboxd's first start, in a pod that mounts both the data volume and the
+log volume:
+
+1. Check that the folder `SB_RAFT_WAL_DIR` names holds no log (no
+   `wal-meta.db`, no `*.wal`). If it does, it is another node's or an old
+   one: empty that volume first.
+2. Move every file in `<Raft folder>/raft-wal/` into that folder, then
+   remove the empty `<Raft folder>/raft-wal/` folder.
+3. Write a file named `raft-wal` in the Raft folder that holds the
+   `SB_RAFT_WAL_DIR` path on one line. This records where the log is.
+   Give it to sandboxd's user, as the rest of the Raft folder is.
+
+On a server pod the Raft folder is `/var/lib/sandboxd/db/raft`. sandboxd
+then opens the log in its own volume.
 
 ## After a Control Cell Restore: Re-apply Revocations
 

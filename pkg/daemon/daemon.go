@@ -111,7 +111,8 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	}
 	// Nor on half a restore: `sandboxd restore --bootstrap` holds this
 	// until its last step, and a pod killed part way runs it again. The
-	// bootstrap lands the archive's layout, the state folder this is.
+	// bootstrap keeps it in the folder of the backed-up node's SB_DB_PATH,
+	// which is this node's: it refuses a backup of another layout.
 	if err := nodeops.BootstrapInProgress(filepath.Dir(cfg.DBPath)); err != nil {
 		return err
 	}

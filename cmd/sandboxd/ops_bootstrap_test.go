@@ -64,12 +64,36 @@ func bootstrapBackupOf(t *testing.T, etc string) (archive, sum, clusterID, tls s
 			t.Fatal(err)
 		}
 	}
+	// The backup's env names the default database path, as an installed
+	// node's does: a restore writes the database and the Raft log only
+	// under /var/lib/sandboxd. The flags point at this node's files.
+	envFile := filepath.Join(etc, "sandboxd.env")
+	raw, err := os.ReadFile(envFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var env strings.Builder
+	var db string
+	for _, line := range strings.SplitAfter(string(raw), "\n") {
+		if v, ok := strings.CutPrefix(line, "SB_DB_PATH="); ok {
+			db = strings.TrimSpace(v)
+			continue
+		}
+		env.WriteString(line)
+	}
+	if err := os.WriteFile(envFile, []byte(env.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	archive = filepath.Join(t.TempDir(), "b.tgz")
+	args := []string{"--config-dir", etc, "--output", archive, "--with-node-tls"}
+	if db != "" {
+		args = append(args, "--state-db", db, "--raft-dir", filepath.Join(filepath.Dir(db), "raft"))
+	}
 	var stderr bytes.Buffer
-	if code := runBackupCLI([]string{"--config-dir", etc, "--output", archive, "--with-node-tls"}, io.Discard, &stderr); code != 0 {
+	if code := runBackupCLI(args, io.Discard, &stderr); code != 0 {
 		t.Fatalf("backup exit %d: %s", code, stderr.String())
 	}
-	raw, err := os.ReadFile(archive)
+	raw, err = os.ReadFile(archive)
 	if err != nil {
 		t.Fatal(err)
 	}

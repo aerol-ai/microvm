@@ -214,11 +214,19 @@ func Restore(ctx context.Context, o RestoreOptions) (RestoreResult, error) {
 	if p := r.path(key(ringName)); exists(p) {
 		fmt.Fprintf(o.Out, "the server key was rotated: the ring at %s holds it; keep it with SB_CREDENTIAL_KEY_RING_PATH unset or pointing there\n", p)
 	}
-	if node, err := ReadNode(r.path(archiveConfig)); err == nil && node.RaftWALDir != "" && idx.hasTree(archiveRaft) {
+	if node, err := ReadNode(r.path(archiveConfig)); err == nil && idx.hasTree(archiveRaft) {
 		// An archive holds the log at raft/raft-wal (Backup), and sandboxd
-		// will not leave a log there behind for SB_RAFT_WAL_DIR.
-		fmt.Fprintf(o.Err, "WARNING: the restored Raft log is in %s; sandboxd refuses to start while SB_RAFT_WAL_DIR=%s is set in %s: remove that line\n",
-			r.path(r.raft+"/"+raftlogdir.DefaultName), node.RaftWALDir, r.path(archiveConfig))
+		// will not leave a log there behind for SB_RAFT_WAL_DIR. A pod's
+		// own SB_RAFT_WAL_DIR (servers.logStorage) wins over the env file,
+		// and its setup container writes it back into that file on each
+		// start: there the line cannot be removed, so the log is moved.
+		wal := r.path(r.raft + "/" + raftlogdir.DefaultName)
+		if v := strings.TrimSpace(o.getenv("SB_RAFT_WAL_DIR")); live && v != "" {
+			fmt.Fprintf(o.Err, "WARNING: the restored Raft log is in %s, but this environment sets SB_RAFT_WAL_DIR=%s, and sandboxd refuses to start until the log is there: before it starts, move the log into that folder and record it (setup/runbooks/backup-restore.md, \"A Raft log on its own volume\")\n", wal, v)
+		} else if node.RaftWALDir != "" {
+			fmt.Fprintf(o.Err, "WARNING: the restored Raft log is in %s; sandboxd refuses to start while SB_RAFT_WAL_DIR=%s is set in %s: remove that line\n",
+				wal, node.RaftWALDir, r.path(archiveConfig))
+		}
 	}
 	if !(o.Start && live) {
 		fmt.Fprintln(o.Out, "verify ownership/modes, then start sandboxd")
