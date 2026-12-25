@@ -3,15 +3,19 @@ package cluster
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/aerol-ai/microvm/pkg/controlplane"
 )
 
 func alCall(inApply bool) *ActionLogCall {
@@ -334,11 +338,16 @@ func TestActionLogCallFromAFollower(t *testing.T) {
 	if err := place("sb-old"); err != nil {
 		t.Fatal(err)
 	}
+	// A command with a stamp of its own (the brake's release) loses it too.
+	own := &ActionLogEvent{Action: ActionLogBrakeRelease, Actor: "ravi"}
+	if err := follower.applyCommand(context.Background(), command{Op: opPlace, SandboxID: "sb-own", OwnerNodeID: "al-follower", IncarnationID: "inc-own", ActionLogStamp: own}); err != nil {
+		t.Fatal(err)
+	}
 	if err := follower.AppendActionLog(ctx, ctxCall(t, ctx).Event(ActionLogPhaseOutcome)); !errors.Is(err, ErrClusterVersion) {
 		t.Fatalf("an append before every server applies it = %v", err)
 	}
 	cmds = sent.take(t)
-	if len(cmds) != 1 || cmds[0].SandboxID != "sb-old" || cmds[0].ActionLogStamp != nil {
+	if len(cmds) != 2 || cmds[0].SandboxID != "sb-old" || cmds[0].ActionLogStamp != nil || cmds[1].ActionLogStamp != nil {
 		t.Fatalf("before the gate the follower sent %+v", cmds)
 	}
 	if got := leader.ActionLogSince(0, 0).Last; got != 3 {
@@ -353,4 +362,76 @@ func ctxCall(t *testing.T, ctx context.Context) *ActionLogCall {
 		t.Fatal("no call")
 	}
 	return c
+}
+
+// TestActionLogCallHeader: a server's forward carries its call
+// (StampForward for a whole request, forwardToLeaderJSON for a write),
+// each field cut to what its event keeps, and a forward with no call
+// carries none, even when its inbound request had one. The receiver
+// reads only a header it can decode, with an id, under the bound.
+func TestActionLogCallHeader(t *testing.T) {
+	call := alCall(true)
+	call.Reason = strings.Repeat("r", 3*maxActionLogReason)
+	call.Target = "/v1/cluster/nodes/" + strings.Repeat("\x01", 2*maxActionLogLine)
+
+	out := httptest.NewRequest(http.MethodPost, "/v1/cluster/upgrade/stop", nil)
+	out.Header.Set(HeaderActionLogCall, "stale")
+	StampForward(out, controlplane.Access{})
+	if out.Header.Get(HeaderActionLogCall) != "" {
+		t.Fatal("a forward with no call kept the inbound header")
+	}
+	out = out.WithContext(ContextWithActionLogCall(out.Context(), call))
+	StampForward(out, controlplane.Access{})
+	got := ActionLogCallFromHeader(out.Header)
+	if got == nil || got.ID != call.ID || !got.InApply || got.AssertedBy != call.AssertedBy ||
+		len(got.Reason) != maxActionLogReason || len(got.Target) > maxActionLogLine {
+		t.Fatalf("the call over the forward %+v", got)
+	}
+	if n := len(out.Header.Get(HeaderActionLogCall)); n > maxActionLogCallHeader {
+		t.Fatalf("a bounded call took %d bytes", n)
+	}
+
+	for _, tc := range []struct {
+		name, value string
+	}{
+		{"none", ""},
+		{"too long", strings.Repeat("A", maxActionLogCallHeader+1)},
+		{"not base64", "%%%"},
+		{"not JSON", base64.RawURLEncoding.EncodeToString([]byte("{"))},
+		{"no id", base64.RawURLEncoding.EncodeToString([]byte(`{"id":"  ","action":"node.drain"}`))},
+	} {
+		h := http.Header{}
+		if tc.value != "" {
+			h.Set(HeaderActionLogCall, tc.value)
+		}
+		if got := ActionLogCallFromHeader(h); got != nil {
+			t.Errorf("%s: read %+v", tc.name, got)
+		}
+	}
+}
+
+// TestActionLogCallRidesAJSONWrite: a follower's JSON write to the leader
+// (tokens, identity, quotas, warm pools) carries the call of the admin
+// call it is part of, and only that.
+func TestActionLogCallRidesAJSONWrite(t *testing.T) {
+	follower, leaderID := newEgressInmemFollower(t)
+	seen := make(chan *ActionLogCall, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- ActionLogCallFromHeader(r.Header)
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer srv.Close()
+	index := newGossipMemberIndex()
+	index.upsert(Member{NodeID: leaderID, InternalURL: srv.URL, Alive: true})
+	c := &Cluster{nodeID: "eg-raft-follower", raft: &raftNode{raft: follower}, internalClient: srv.Client(),
+		patToken: "pat", gossip: &gossipNode{memberIndex: index}}
+	for _, ctx := range []context.Context{context.Background(), ContextWithActionLogCall(context.Background(), alCall(true))} {
+		if err := c.forwardToLeaderJSON(ctx, "test write", PublicInternalAPITokenWritePath, struct{}{}, &struct{}{}); err != nil {
+			t.Fatal(err)
+		}
+		got := <-seen
+		if want := ActionLogCallFrom(ctx); (got == nil) != (want == nil) || got != nil && *got != *want {
+			t.Fatalf("the leader read %+v, want %+v", got, want)
+		}
+	}
 }

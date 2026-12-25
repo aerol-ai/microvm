@@ -97,6 +97,9 @@ type Server struct {
 	// actionLogSink, when set, takes the action-log events this edge
 	// writes instead of the cell (tests).
 	actionLogSink actionLogAppender
+	// actionLogRefused is this server's budget for refused events
+	// (action_log.go); nil writes every one.
+	actionLogRefused *refusedBudget
 	// ticketToLeader sends a follower's ticket call to the leader
 	// (fleet_ticket.go); set only where tickets are on.
 	ticketToLeader func(http.ResponseWriter, *http.Request)
@@ -273,6 +276,7 @@ func NewServer(logger *slog.Logger, service *service.Service, dockerClient *dock
 		// Outermost, so it sees every call the others serve: the action
 		// log the customer reads (Phase 4g).
 		s.actionLogSink = options.actionLogSink
+		s.actionLogRefused = newRefusedBudget()
 		s.audit = s.withActionLog(s.audit)
 	}
 	// /mcp is a sandbox surface: a node that serves no sandbox route

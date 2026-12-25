@@ -1,6 +1,12 @@
 package cluster
 
-import "context"
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"strings"
+)
 
 // ActionLogCall is one admin call on a remote cell, as the API edge saw it
 // (Phase 4g, part A2): who made it, on which route, and why. The edge puts
@@ -13,15 +19,15 @@ import "context"
 // that makes many writes (evacuate's moves) is one action, not one event
 // per write.
 type ActionLogCall struct {
-	ID         string
-	Route      string // the route's pattern: "POST /v1/cluster/nodes/{id}/drain"
-	Action     string // what the call does: the row's ticket action, or Route
-	Target     string // the request's path
-	Actor      string
-	ActorKind  string
-	AssertedBy string
-	Reason     string
-	InApply    bool
+	ID         string `json:"id"`
+	Route      string `json:"route"`  // the route's pattern: "POST /v1/cluster/nodes/{id}/drain"
+	Action     string `json:"action"` // what the call does: the row's ticket action, or Route
+	Target     string `json:"target"` // the request's path
+	Actor      string `json:"actor"`
+	ActorKind  string `json:"actor_kind"`
+	AssertedBy string `json:"asserted_by,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	InApply    bool   `json:"in_apply,omitempty"`
 }
 
 type actionLogCallKey struct{}
@@ -123,4 +129,64 @@ func (c *Cluster) stampActionLogCall(ctx context.Context, payload []byte) []byte
 		return payload
 	}
 	return out
+}
+
+// HeaderActionLogCall carries an admin call on a server's forward of it to
+// another server, the leader (Phase 4g): the forwards to the leader that a
+// handler makes (StampForward: the rollout, signing, a node gone,
+// templates) and the JSON writes a server sends there
+// (forwardToLeaderJSON: tokens, identity, quotas, warm pools). The leader
+// logs the call's raft write under the sender's id and writes none of the
+// edge's own events: the sender writes them, so one call is one id.
+//
+// It is an X-Cluster-* header, so a request with it from anything but a
+// live peer is refused (clusterControlHeaderGuard), and the receiving edge
+// takes it only from a server's certificate: a server can propose to Raft
+// anyway, so the header gives it nothing new.
+const HeaderActionLogCall = "X-Cluster-Action-Call"
+
+// maxActionLogCallHeader bounds the header a receiver decodes. A call the
+// sender bounded (actionLogCallBounded) is under it even when JSON escapes
+// every byte: about 2 KB of text, 6 bytes per escape, then base64.
+const maxActionLogCallHeader = 32 << 10
+
+// setActionLogCallHeader puts ctx's call on h, or takes away one a request
+// copied from its inbound request.
+func setActionLogCallHeader(ctx context.Context, h http.Header) {
+	call := ActionLogCallFrom(ctx)
+	if call == nil {
+		h.Del(HeaderActionLogCall)
+		return
+	}
+	b, _ := json.Marshal(actionLogCallBounded(*call)) // strings and a bool: it always encodes
+	h.Set(HeaderActionLogCall, base64.RawURLEncoding.EncodeToString(b))
+}
+
+// actionLogCallBounded is call with each field cut to what its event keeps
+// (boundActionLogEvent), so a long reason or path cannot push the header
+// past what the receiver decodes.
+func actionLogCallBounded(call ActionLogCall) ActionLogCall {
+	ev := boundActionLogEvent(call.Event(""))
+	call.ID, call.Route, call.Action, call.Target = ev.CallID, ev.Route, ev.Action, ev.Target
+	call.Actor, call.ActorKind, call.AssertedBy, call.Reason = ev.Actor, ev.ActorKind, ev.AssertedBy, ev.Reason
+	return call
+}
+
+// ActionLogCallFromHeader is the call a server's forward carries
+// (HeaderActionLogCall), or nil when it carries none it can read. The
+// caller checks the sender is a server first.
+func ActionLogCallFromHeader(h http.Header) *ActionLogCall {
+	v := h.Get(HeaderActionLogCall)
+	if v == "" || len(v) > maxActionLogCallHeader {
+		return nil
+	}
+	b, err := base64.RawURLEncoding.DecodeString(v)
+	if err != nil {
+		return nil
+	}
+	var call ActionLogCall
+	if err := json.Unmarshal(b, &call); err != nil || strings.TrimSpace(call.ID) == "" {
+		return nil
+	}
+	return &call
 }
