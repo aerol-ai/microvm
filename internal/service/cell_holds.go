@@ -41,12 +41,14 @@ const (
 )
 
 // cellHeld reports whether the cell has not decided id yet, so no
-// cell-side path may destroy, stop, tomb or hand it off. It has two
-// sources, kept in one in-memory set by the store:
+// cell-side path may destroy, stop, tomb or hand it off. Its per-id
+// sources are kept in one in-memory set by the store, and one more source
+// covers the whole node:
 //   - a cut-off grant: the worker made the sandbox while its cell link was
 //     cut, and its cutoff_journal row is still open (not registered);
-//   - a restore hold: a restored cell has not yet confirmed the sandbox
-//     (the feed-reset lane adds this source);
+//   - a restore hold: a reset of the cell id held the sandbox, and the
+//     release pass has not yet proved the restored cell still places it
+//     here (restore_holds.go; store migration 24);
 //   - node-wide, every id: this node saw another cell generation id and
 //     has not confirmed it (cellGenerationUnconfirmed).
 //

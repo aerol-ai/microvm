@@ -232,6 +232,9 @@ var newerSchemaMigrations = []schemaMigration{
 	}},
 	{number: 22, name: "cell_generation", n1Safe: true, applyTx: createCellGenerationTable},
 	{number: 23, name: "cell_generation_carry", n1Safe: true, applyTx: createCellGenerationCarryTables},
+	// 24: restore_holds (restore_holds.go), the sandboxes a node held when
+	// it confirmed a reset of the cell generation. Empty until a restore.
+	{number: 24, name: "restore_holds", n1Safe: true, applyTx: createRestoreHoldsTable},
 }
 
 // ErrSchemaFromNewerRelease is Open's error for a database on which a newer

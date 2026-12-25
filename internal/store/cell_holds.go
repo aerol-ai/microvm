@@ -124,6 +124,20 @@ func (h *cellHolds) add(id string, src cellHoldSource, n int) {
 	h.ids[id][src] += n
 }
 
+// addOnce adds id to src once: a source with one row per id (a restore
+// hold) counts it at most once, so a hold opened again stays one entry.
+func (h *cellHolds) addOnce(id string, src cellHoldSource) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.ids == nil {
+		h.ids = map[string]map[cellHoldSource]int{}
+	}
+	if h.ids[id] == nil {
+		h.ids[id] = map[cellHoldSource]int{}
+	}
+	h.ids[id][src] = 1
+}
+
 // release forgets n closed rows of id from src, after their close committed.
 func (h *cellHolds) release(id string, src cellHoldSource, n int) {
 	if n <= 0 {
@@ -162,7 +176,7 @@ func (s *Store) loadCellHolds(ctx context.Context) error {
 		return fmt.Errorf("load cut-off journal holds: %w", err)
 	}
 	if tables == 0 {
-		return nil
+		return s.loadRestoreHolds(ctx)
 	}
 	rows, err := s.db.QueryContext(ctx, cellHoldsLoadSQL)
 	if err != nil {
@@ -178,7 +192,10 @@ func (s *Store) loadCellHolds(ctx context.Context) error {
 		s.holds.maybe.Add(int64(n))
 		s.holds.add(id, cellHoldCutoff, n)
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	return s.loadRestoreHolds(ctx)
 }
 
 // InsertCutoffJournalRow writes one journal row. The worker's cut-off
@@ -294,35 +311,58 @@ func CellLocalDecision(ctx context.Context) (string, bool) {
 	return act.reason, ok
 }
 
+// cellHoldsClosed counts the open rows a guard closed, per source.
+type cellHoldsClosed struct{ cutoff, restore int }
+
+// cellHoldCounts probes both sources for id in tx.
+func (s *Store) cellHoldCounts(ctx context.Context, tx *sql.Tx, id string) (cutoff, restore int, err error) {
+	if err := tx.QueryRowContext(ctx, cellHoldProbeSQL, id).Scan(&cutoff); err != nil {
+		return 0, 0, fmt.Errorf("check cut-off journal: %w", err)
+	}
+	if s.restoreHoldsTable {
+		if err := tx.QueryRowContext(ctx, restoreHoldProbeSQL, id).Scan(&restore); err != nil {
+			return 0, 0, fmt.Errorf("check restore holds: %w", err)
+		}
+	}
+	return cutoff, restore, nil
+}
+
 // cellGuardTx is the store guard (layer 2), run first inside a destroying
 // transaction. Without the act token a held id is refused with
-// ErrCellHeld. With it, every open row of the id is closed as deleted in
-// tx. The caller hands the returned count to releaseCellHolds after the
-// commit.
-func (s *Store) cellGuardTx(ctx context.Context, tx *sql.Tx, id string) (closed int, err error) {
+// ErrCellHeld. With it, every open row of the id is closed in tx: a
+// journal row as deleted, a restore hold as closed, each with the token's
+// reason. The caller hands the returned counts to releaseCellHolds after
+// the commit.
+func (s *Store) cellGuardTx(ctx context.Context, tx *sql.Tx, id string) (closed cellHoldsClosed, err error) {
 	if s.holds.maybe.Load() == 0 {
-		return 0, nil
+		return cellHoldsClosed{}, nil
 	}
-	var n int
-	if err := tx.QueryRowContext(ctx, cellHoldProbeSQL, id).Scan(&n); err != nil {
-		return 0, fmt.Errorf("check cut-off journal: %w", err)
-	}
-	if n == 0 {
-		return 0, nil
+	cutoff, restore, err := s.cellHoldCounts(ctx, tx, id)
+	if err != nil || cutoff+restore == 0 {
+		return cellHoldsClosed{}, err
 	}
 	reason, ok := CellLocalDecision(ctx)
 	if !ok {
-		return 0, fmt.Errorf("%w: %s", ErrCellHeld, id)
+		return cellHoldsClosed{}, fmt.Errorf("%w: %s", ErrCellHeld, id)
 	}
-	res, err := tx.ExecContext(ctx, cellHoldsCloseSQL, CutoffJournalDeleted, reason, time.Now().UTC(), id)
-	if err != nil {
-		return 0, fmt.Errorf("close cut-off journal rows: %w", err)
+	now := time.Now().UTC()
+	if cutoff > 0 {
+		res, err := tx.ExecContext(ctx, cellHoldsCloseSQL, CutoffJournalDeleted, reason, now, id)
+		if err != nil {
+			return cellHoldsClosed{}, fmt.Errorf("close cut-off journal rows: %w", err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return cellHoldsClosed{}, fmt.Errorf("close cut-off journal rows: %w", err)
+		}
+		closed.cutoff = int(affected)
 	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("close cut-off journal rows: %w", err)
+	if restore > 0 {
+		if closed.restore, err = s.closeRestoreHoldTx(ctx, tx, id, reason, now); err != nil {
+			return cellHoldsClosed{}, err
+		}
 	}
-	return int(affected), nil
+	return closed, nil
 }
 
 // cellRefuseTx is the store guard for a destroy step that comes before the
@@ -337,11 +377,11 @@ func (s *Store) cellRefuseTx(ctx context.Context, tx *sql.Tx, id string) error {
 	if _, ok := CellLocalDecision(ctx); ok {
 		return nil
 	}
-	var n int
-	if err := tx.QueryRowContext(ctx, cellHoldProbeSQL, id).Scan(&n); err != nil {
-		return fmt.Errorf("check cut-off journal: %w", err)
+	cutoff, restore, err := s.cellHoldCounts(ctx, tx, id)
+	if err != nil {
+		return err
 	}
-	if n > 0 {
+	if cutoff+restore > 0 {
 		return fmt.Errorf("%w: %s", ErrCellHeld, id)
 	}
 	return nil
@@ -349,6 +389,7 @@ func (s *Store) cellRefuseTx(ctx context.Context, tx *sql.Tx, id string) error {
 
 // releaseCellHolds forgets rows cellGuardTx closed, once their transaction
 // committed.
-func (s *Store) releaseCellHolds(id string, closed int) {
-	s.holds.release(id, cellHoldCutoff, closed)
+func (s *Store) releaseCellHolds(id string, closed cellHoldsClosed) {
+	s.holds.release(id, cellHoldCutoff, closed.cutoff)
+	s.holds.release(id, cellHoldRestore, closed.restore)
 }

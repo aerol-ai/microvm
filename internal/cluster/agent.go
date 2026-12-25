@@ -1759,6 +1759,9 @@ const (
 	placementReadAny    placementRead = iota // any server's copy
 	placementReadLeader                      // the leader's copy
 	placementReadStrict                      // the leader's copy, after the read's own barrier
+	// The leader's copy, for a restore release pass: counted in the
+	// leader's walk slots (restore_holds.go).
+	placementReadRestoreRelease
 )
 
 func (a *Agent) fetchPlacementsByIDs(ctx context.Context, ids []string, read placementRead) (map[string]Placement, error) {
@@ -1782,6 +1785,8 @@ func (a *Agent) fetchPlacementsByIDs(ctx context.Context, ids []string, read pla
 	switch read {
 	case placementReadLeader:
 		path += "?" + LeaderReadQuery
+	case placementReadRestoreRelease:
+		path += "?" + LeaderReadQuery + "&" + RestoreReleaseQuery
 	case placementReadStrict:
 		path = strictPlacementsByIDsPath
 	}

@@ -75,7 +75,8 @@ const (
 	// (fsm_cell_generation.go); 66-68 are the cut-off share ops
 	// (fsm_cutoff_shares.go) and 69 opCutoffWindow (fsm_cutoff_window.go);
 	// 70 is opActionLog (fsm_action_log.go); 71 is opUncarryAPITokens
-	// (fsm_token_uncarry.go).
+	// (fsm_token_uncarry.go); 72 is opConfirmRestoredPlacements
+	// (restore_holds.go).
 	opRegisterSnapshotNode opCode = 29 // record which node holds a snapshot's image (name → node, cluster-wide)
 	opForgetSnapshotNode   opCode = 30 // drop a snapshot's name → node entry (on delete / node death)
 )
@@ -356,6 +357,8 @@ type command struct {
 	CutoffWindow *CutoffWindowCommand `json:"cutoff_window,omitempty"`
 	// TokenUncarry carries opUncarryAPITokens (fsm_token_uncarry.go).
 	TokenUncarry *identity.TokenUncarry `json:"token_uncarry,omitempty"`
+	// RestoredConfirm carries opConfirmRestoredPlacements (restore_holds.go).
+	RestoredConfirm *RestoredPlacementsConfirm `json:"restored_confirm,omitempty"`
 }
 
 type reservationCommand struct {
@@ -518,6 +521,8 @@ func validateCommandLifecycle(c command) error {
 		return validateSecret(c)
 	case opDelete, opBeginDelete, opCancelReserve, opReassign, opAddExposedPort, opRemoveExposedPort, opAddCustomDomain, opRemoveCustomDomain:
 		return requireIncarnation(c.SandboxID, c.ExpectedIncarnationID, "placement mutation")
+	case opConfirmRestoredPlacements:
+		return c.RestoredConfirm.validate()
 	case opPutVolumeAttach:
 		for _, attachment := range c.VolumeAttachments {
 			if err := requireIncarnation(attachment.SandboxID, attachment.IncarnationID, "volume attachment write"); err != nil {
@@ -2325,6 +2330,8 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		return f.applySetCellGenerationLocked(cmd, log.Index)
 	case opUncarryAPITokens:
 		return f.applyUncarryAPITokensLocked(cmd, log.Index)
+	case opConfirmRestoredPlacements:
+		return f.applyConfirmRestoredPlacementsLocked(cmd, now)
 	case opPutServerSigning:
 		result, err := f.applyPutServerSigningLocked(cmd)
 		if err != nil {

@@ -94,6 +94,10 @@ func TestActionLogNoChangeWritesNoEvent(t *testing.T) {
 		{name: "cut-off share ack", setup: []command{grant, cutoff(opIssueCutoffShare, 1, 0)}, first: cutoff(opAckCutoffShare, 1, 2)},
 		{name: "cut-off share expiry", setup: []command{grant, cutoff(opIssueCutoffShare, 1, 0)}, first: cutoff(opExpireCutoffShare, 1, 2)},
 		{name: "cut-off window open", first: window(cutoffWindowOpen, cutoffOpenMissedSync)},
+		// The owner's confirm of a restored row (restore_holds.go): the
+		// repeat finds the version moved and rewrites nothing.
+		{name: "restored confirm", setup: []command{place, genChangeCmd(genBoot(genID('a'))), genChangeCmd(genRestore(genID('b'), genID('a'), 1))},
+			first: restoredConfirmCmd("w1", genID('b'), RestoredPlacementRow{SandboxID: "sb-a", IncarnationID: "inc-a", Version: 1})},
 		{name: "cut-off window close refused", setup: []command{grant, cutoff(opIssueCutoffShare, 1, 0), cutoff(opExpireCutoffShare, 1, 2)},
 			first: cutoff(opIssueCutoffShare, 2, 0), retry: ptrCmd(window(cutoffWindowClose, ""))},
 	} {
@@ -195,6 +199,8 @@ var actionLogOpAnswers = map[string][]any{
 
 	// The token uncarry answers nil or an error (fsm_token_uncarry.go).
 	"opUncarryAPITokens": nil,
+	// The owner's confirm of its restored rows (restore_holds.go).
+	"opConfirmRestoredPlacements": {RestoredConfirmResult{}},
 
 	// A stamp on opActionLog is never read (recordStampedActionLocked):
 	// the entry is the event.

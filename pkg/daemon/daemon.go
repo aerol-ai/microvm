@@ -1136,6 +1136,11 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		// cannot confirm it still owns them (ownership_lease.go). A no-op
 		// outside cluster mode.
 		svc.StartOwnershipLease(ctx)
+		// Ends the restore holds a reset of the cell id put on this
+		// worker's sandboxes, once the restored cell is proved to still
+		// place each one here (restore_holds.go). A no-op outside cluster
+		// mode.
+		svc.StartRestoreHoldRelease(ctx)
 		// Run states for the agent-sandbox API (run_state_report.go). A
 		// no-op unless SB_AGENT_SANDBOX_API and cluster mode.
 		svc.StartRunStateReports(ctx)
