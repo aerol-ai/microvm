@@ -43,6 +43,8 @@ This release fixes the problems in these two advisories:
 - [GHSA-x955-w24h-hjw7](https://github.com/aerol-ai/microvm/security/advisories/GHSA-x955-w24h-hjw7): the sandbox catch-all route could be made to connect to loopback and internal cluster addresses (v0.6.0 to v0.7.13).
 - [GHSA-99jw-gq77-qrp8](https://github.com/aerol-ai/microvm/security/advisories/GHSA-99jw-gq77-qrp8): a team user could create a sandbox with a cluster node's host powers (cluster installs, v0.7.0 to v0.7.13).
 
+**Highlights**
+
 - **Cluster nodes check the calls they pass to each other.** A node now checks a call that another node passed on to it before it acts on it, so the call runs only with the rights of the caller who sent it. (#2016)
 - **Only servers take part in Raft.** Raft is how the servers keep the cluster's shared state. A server now takes Raft connections only from servers, both when it accepts a connection and when it opens one. A certificate that names the worker or ingress role, or that belongs to a node the cluster admitted as one, is refused. On a cluster made with `cluster-sign-node.sh`, worker and ingress certificates are refused only after you run `sandboxd adopt`. (#2027)
 - **Sandbox links reach only sandboxes.** With ingress proxy routing (on by default), the Caddy route that takes a sandbox link to its sandbox now goes only to a sandbox's own address, never to a loopback or link-local address. With the Caddy that AerolVM ships, it also never goes to an address of the machine itself. Each node rewrites its routes once, the next time `sandboxd` starts. (#2066)
