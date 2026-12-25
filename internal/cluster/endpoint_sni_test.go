@@ -9,9 +9,11 @@ import (
 	"crypto/x509/pkix"
 	"errors"
 	"math/big"
-	"net"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/aerol-ai/microvm/internal/testport"
 )
 
 func TestSNIHost(t *testing.T) {
@@ -63,11 +65,13 @@ func sniLeaf(t *testing.T, ca *pinCA, dns []string, use ...x509.ExtKeyUsage) tls
 	return tls.Certificate{Certificate: append([][]byte{der}, ca.chain()...), PrivateKey: key}
 }
 
-// sniHandshake runs one handshake in memory: client against a server that
-// shows pair. It returns the SNI the server saw.
-func sniHandshake(client *tls.Config, pair tls.Certificate) (string, error) {
-	a, b := net.Pipe()
-	defer a.Close()
+// sniHandshake runs one handshake: client against a server that shows
+// pair. It returns the SNI the server saw. It runs over testport.TCPPipe,
+// not net.Pipe: a client that refuses the certificate mid-flight hung the
+// pipe now and then (see TCPPipe).
+func sniHandshake(t *testing.T, client *tls.Config, pair tls.Certificate) (string, error) {
+	t.Helper()
+	a, b := testport.TCPPipe(t, 10*time.Second)
 	var seen string
 	done := make(chan struct{})
 	go func() {
@@ -97,6 +101,7 @@ func TestEndpointSNI(t *testing.T) {
 	roots.AddCert(w.root.cert)
 	node := w.aerol.leaf(t, "orch-1", JoinRoleServer)
 	errBase := errors.New("the base check refused")
+	errPeer := errors.New("the base peer check refused")
 	const name = "cell-a.link.example"
 
 	for _, tc := range []struct {
@@ -105,6 +110,8 @@ func TestEndpointSNI(t *testing.T) {
 		pair    tls.Certificate
 		set     func(*tls.Config)
 		baseErr error
+		// peerErr is what the config's own VerifyPeerCertificate answers.
+		peerErr error
 		wantSNI string
 		// wantErr matches the handshake's error (errors.As or errors.Is);
 		// nil for a handshake that goes through.
@@ -147,6 +154,12 @@ func TestEndpointSNI(t *testing.T) {
 			baseErr: errBase, wantErr: func(err error) bool { return errors.Is(err, errBase) }},
 		{name: "an IP, the config's own check refuses", addr: "10.0.0.7:7443", pair: node, wantSNI: clusterServerName,
 			baseErr: errBase, wantErr: func(err error) bool { return errors.Is(err, errBase) }},
+		// EndpointSNI clears the config's VerifyPeerCertificate and calls it
+		// itself, so its answer must still end the dial.
+		{name: "a name, the config's own peer check refuses", addr: name + ":443", pair: node, wantSNI: name,
+			peerErr: errPeer, wantErr: func(err error) bool { return errors.Is(err, errPeer) }},
+		{name: "an IP, the config's own peer check refuses", addr: "10.0.0.7:7443", pair: node, wantSNI: clusterServerName,
+			peerErr: errPeer, wantErr: func(err error) bool { return errors.Is(err, errPeer) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var baseChains, peerChains [][]*x509.Certificate
@@ -155,7 +168,7 @@ func TestEndpointSNI(t *testing.T) {
 				RootCAs: roots, MinVersion: tls.VersionTLS12,
 				VerifyPeerCertificate: func(raw [][]byte, chains [][]*x509.Certificate) error {
 					peerRaw, peerChains = len(raw), chains
-					return nil
+					return tc.peerErr
 				},
 				VerifyConnection: func(cs tls.ConnectionState) error {
 					baseChains = cs.VerifiedChains
@@ -169,7 +182,7 @@ func TestEndpointSNI(t *testing.T) {
 			if cfg.ServerName != "" || cfg.InsecureSkipVerify {
 				t.Fatal("EndpointSNI changed the config it was given")
 			}
-			sni, err := sniHandshake(dial, tc.pair)
+			sni, err := sniHandshake(t, dial, tc.pair)
 			if sni != tc.wantSNI {
 				t.Errorf("SNI = %q, want %q", sni, tc.wantSNI)
 			}
@@ -182,6 +195,12 @@ func TestEndpointSNI(t *testing.T) {
 				}
 				if tc.baseErr != nil && len(baseChains) == 0 {
 					t.Error("the config's own check saw no chains")
+				}
+				if tc.peerErr == nil && tc.baseErr == nil && peerChains != nil {
+					t.Error("the config's own peer check ran after a refusal")
+				}
+				if tc.peerErr != nil && (len(peerChains) == 0 || peerRaw != len(node.Certificate)) {
+					t.Errorf("the config's own peer check saw %d chains and %d certificates", len(peerChains), peerRaw)
 				}
 				return
 			}
@@ -196,6 +215,36 @@ func TestEndpointSNI(t *testing.T) {
 			}
 			if peerRaw != len(node.Certificate) {
 				t.Errorf("VerifyPeerCertificate saw %d certificates, want %d", peerRaw, len(node.Certificate))
+			}
+		})
+	}
+}
+
+// TestCheckAsClusterNodeDirect: refusals a handshake does not reach,
+// because crypto/tls refuses an empty Certificate message first. A direct
+// call must still refuse, and must never index an empty list.
+func TestCheckAsClusterNodeDirect(t *testing.T) {
+	w := newPinWorld(t)
+	roots := x509.NewCertPool()
+	roots.AddCert(w.root.cert)
+	for _, tc := range []struct {
+		name  string
+		certs []*x509.Certificate
+		roots *x509.CertPool
+		want  func(error) bool
+	}{
+		{"no certificate", nil, roots, func(err error) bool {
+			return err != nil && !errors.Is(err, errNoClusterRoots) && strings.Contains(err.Error(), "showed no certificate")
+		}},
+		{"an empty certificate list", []*x509.Certificate{}, roots, func(err error) bool {
+			return err != nil && strings.Contains(err.Error(), "showed no certificate")
+		}},
+		{"no cluster CA, before the certificates", nil, nil, func(err error) bool { return errors.Is(err, errNoClusterRoots) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chains, err := checkAsClusterNode(tc.certs, tc.roots, nil)
+			if !tc.want(err) || chains != nil {
+				t.Fatalf("checkAsClusterNode = %v, %v; want a refusal", chains, err)
 			}
 		})
 	}

@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -26,6 +25,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/egress/gatewayd"
 	"github.com/aerol-ai/microvm/internal/podtrust"
+	"github.com/aerol-ai/microvm/internal/testport"
 )
 
 // The chart's pod mode (install.mode: pod, plans/security-gaps-m1-m4.md §6,
@@ -440,7 +440,10 @@ func TestChartPodModeCertificatePassesToolboxdsCheck(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		c, s := net.Pipe()
+		// testport.TCPPipe, not net.Pipe: the server refuses the client's
+		// certificate partway through the client's flight, and on a pipe
+		// both sides can block writing (see TCPPipe).
+		c, s := testport.TCPPipe(t, 10*time.Second)
 		defer c.Close()
 		defer s.Close()
 		errs := make(chan error, 1)
