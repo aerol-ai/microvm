@@ -420,3 +420,20 @@ func TestClaimListVersionIsTakenBeforeTheRows(t *testing.T) {
 		t.Fatalf("the claim list = %d %v", rr.Code, out["metadata"])
 	}
 }
+
+// A resync that starts while the claim list reads its owners fails the
+// list with 503: it does not answer with only the owners read before it,
+// at a version that would say the rest are gone.
+func TestClaimListFailsOnAResyncMidList(t *testing.T) {
+	r := claimRig(t, "Allowed")
+	r.be.tags = map[string]map[string]string{"sb-a": {TagClaim: "true"}, "sb-b": {TagClaim: "true"}}
+	r.hub.Apply(cluster.PlacementFeedEvent{View: true, Next: 50, Full: []cluster.Placement{p("sb-a", "ja", "team:a", 3), p("sb-b", "jb", "team:b", 4)}})
+	var once sync.Once
+	r.be.onSpecs = func() {
+		// While the first owner's claims are read, the feed starts a resync.
+		once.Do(func() { r.hub.Apply(cluster.PlacementFeedEvent{View: true, InFlux: true}) })
+	}
+	if rr, out := r.call(t, http.MethodGet, ext+"/sandboxclaims", ""); rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("the claim list during a resync = %d %v", rr.Code, out)
+	}
+}

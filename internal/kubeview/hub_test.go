@@ -196,6 +196,30 @@ func TestHubResume(t *testing.T) {
 	}
 }
 
+// Sandboxes changed by one log entry share its index. The backlog sends
+// them in ID order, so a resume reads the same on every hub and on every
+// try, whatever order the hub's map gives.
+func TestHubResumeOrdersOneIndexByID(t *testing.T) {
+	h := readyHub(t, Options{})
+	ids := []string{"sb5", "sb3", "sb1", "sb4", "sb2"}
+	var changes []cluster.PlacementChange
+	for _, id := range ids {
+		changes = append(changes, upsert(row(id, "team:a", 11), 11))
+	}
+	h.Apply(cluster.PlacementFeedEvent{Changes: changes, Next: 11})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch, err := h.Watch(ctx, "team:a", RV{Index: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"sb1", "sb2", "sb3", "sb4", "sb5"} {
+		if ev := next(t, ch); ev.Type != Added || ev.Item.Placement.SandboxID != id || ev.Item.RV.Index != 11 {
+			t.Fatalf("event = %s %s %d, want ADDED %s 11", ev.Type, ev.Item.Placement.SandboxID, ev.Item.RV.Index, id)
+		}
+	}
+}
+
 func TestHubExpiredAndTooNew(t *testing.T) {
 	h := readyHub(t, Options{RingSize: 2, TooNewWait: 50 * time.Millisecond}, row("sb1", "team:a", 3))
 	ctx := context.Background()
