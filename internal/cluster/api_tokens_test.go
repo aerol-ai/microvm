@@ -455,3 +455,45 @@ func TestAPITokenWriteOutcomeNewCodes(t *testing.T) {
 		}
 	}
 }
+
+// LookupTokenAuthoritative reads after a barrier: a create committed but
+// not yet applied when the call came is found, a token never made is
+// absent, and a barrier that fails, or a node with no token state, is an
+// error, never "absent".
+func TestLookupTokenAuthoritative(t *testing.T) {
+	var none *Cluster
+	if _, _, err := none.LookupTokenAuthoritative(context.Background(), "tok_0123456789ab"); err == nil {
+		t.Fatal("a node with no token state answered")
+	}
+	if testing.Short() {
+		t.Skip("starts a raft node")
+	}
+	c, cleanup := newTestCluster(t, "token-authoritative", true, nil)
+	defer cleanup()
+	waitForLeader(t, c, 10*time.Second)
+	ctx := context.Background()
+	c.reconcileActiveVersion(ctx)
+	late := newTokenRecord(t, "late-admin", "*", controlplane.RoleAdmin)
+	// The create lands during the barrier, after the plain read missed it.
+	c.barrierHook = func(timeout time.Duration) error {
+		if _, err := c.WriteAPIToken(ctx, APITokenWriteRequest{Token: late}); err != nil {
+			return err
+		}
+		return c.verifyLeaderAndBarrier(timeout)
+	}
+	if _, found, _ := c.LookupToken(late.ID); found {
+		t.Fatal("the plain read found the token before its create")
+	}
+	rec, found, err := c.LookupTokenAuthoritative(ctx, late.ID)
+	if err != nil || !found || rec.Role != controlplane.RoleAdmin {
+		t.Fatalf("after the barrier: %+v, %v, %v", rec, found, err)
+	}
+	c.barrierHook = nil
+	if _, found, err := c.LookupTokenAuthoritative(ctx, "tok_0123456789ab"); err != nil || found {
+		t.Fatalf("a token never made: %v, %v", found, err)
+	}
+	c.barrierHook = func(time.Duration) error { return errors.New("barrier down") }
+	if _, found, err := c.LookupTokenAuthoritative(ctx, late.ID); err == nil || found {
+		t.Fatalf("a failed barrier: %v, %v", found, err)
+	}
+}

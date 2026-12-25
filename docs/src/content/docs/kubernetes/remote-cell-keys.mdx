@@ -63,8 +63,26 @@ After the restore:
 - API tokens you revoked after the backup leave the revoked list. A revoke that answered `204` removed the token's record from the orchestrator's token list, and the gateways and workers that were running keep the revocations they read until the tokens expire. A gateway or worker that starts after the restore does not know them: it refuses them only because their records are gone. So ask Aerol whether the orchestrator's token list was also put back from a backup. If it was, [rotate the approval key](#rotate-the-approval-key).
 - Run again every API token revoke that did not answer `204` since the backup. It may have left the token's record, and the restored list no longer names the token, so that token may work again.
 - API tokens made after the backup keep working, but the made list no longer counts them. A revoke of one still lists it as revoked. To stop them all, [rotate the approval key](#rotate-the-approval-key).
+- New API tokens get `503` (`reset_pending`) until you choose what happens to the tokens made after the backup, and the `SandboxdGatewaySignerResetPending` alert stays on. See [Start API token creates again](#start-api-token-creates-again).
 
 A backup at the newest generation is not a reset: nothing changes.
+
+### Start API token creates again
+
+After a restore, the gateways cannot count the API tokens made after the backup. So they stop making API tokens until you choose:
+
+- If those tokens must stop, if you cannot tell which they are, or if the backup is older than your last approval key rotation, [rotate the approval key](#rotate-the-approval-key). That ends every API token your gateways made, and creates work again.
+- If those tokens may keep working, acknowledge the reset in one gateway pod:
+
+```bash
+kubectl -n <namespace> exec <gateway pod> -c agent -- sandboxd gateway-signer ack-reset --yes
+```
+
+It prints `acknowledging the reset of generation <G>`, then `reset of generation <G> acknowledged`. Creates work again. The tokens made after the backup still work, and the gateways still do not count them.
+
+If it prints no answer, run `sandboxd gateway-signer approval-key` the same way. It shows `reset pending at generation <G>` while the reset waits. If it still does, run `ack-reset --yes --generation <G>` again. The command clears only the reset it names, so it never clears a later reset you have not looked at. It answers `409` when another reset came after the one you read.
+
+A backup taken before your last approval key rotation holds the old key. A restore of it brings that key back, and with it the API tokens the old key signed that are still in the orchestrator's token list. Always rotate after such a restore. Never acknowledge it.
 
 ## If the Secret is wiped
 
@@ -94,7 +112,8 @@ It first prints `rotating approval key <K> (generation <G>)`, then the new key i
 
 - Every API token your gateways made before stops working on every gateway and worker within about two minutes, with `401`. `SandboxdTokenRecordRefused` fires with the reason `unknown_key` while clients still send them. Make new API tokens. You do not need to revoke the old ones.
 - Sandbox tokens and cloud identity tokens keep working: other keys sign them.
-- The made list starts again from zero. The revoked list stays, and empties as its tokens expire. While it holds 10,000 tokens or more, the gateways refuse new API tokens with `503` (`token_create_limit`).
+- The made list starts again from zero. The revoked list drops the old key's tokens 10 minutes after the rotation. By then no gateway hands out the old key, and every node that reads the new key drops the old one. Until then, while the list holds 10,000 tokens or more, the gateways refuse new API tokens with `503` (`token_create_limit`).
+- A rotation also ends a pending reset after a restore.
 
 If the command prints no answer after `rotating approval key <K>`, run `sandboxd gateway-signer approval-key` the same way. If it shows a key other than K, the rotation happened. If it still shows K, run the rotate again with `--if-current <K>`. It rotates only while K is the current key, so it never rotates twice. Never name the key that `approval-key` shows after a rotation: that would rotate again.
 
@@ -239,6 +258,7 @@ Each alert has a runbook section with the steps to take.
 |---|---|
 | [`SandboxdGatewaySignerNotReady`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-not-ready) | A gateway has not been ready for 10 minutes. Its `/health` shows why, in `gateway_signer`. Workers ask another gateway. If every gateway shows it, no new token can be made in the cell. |
 | [`SandboxdGatewaySignerReset`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset) | A gateway found the Secret `wiped` or `rolled-back`, and wrote new keys above the orchestrator's generation. |
+| [`SandboxdGatewaySignerResetPending`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset-pending) | After a restore, API token creates get `503` (`reset_pending`) until you [rotate the approval key or acknowledge the reset](#start-api-token-creates-again). |
 | [`SandboxdGatewayKeysRefused`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-keys-refused) | A gateway or worker refused key entries: `unverified` (your data ring did not sign them) or `conflict` (two keys share one key id). |
 | [`SandboxdGatewayRevokedListFull`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-revoked-list-full) | A gateway revoked API tokens it could not add to the revoked list, because the list was full. Their records were removed, but they are not listed. Only API tokens made after the backup of a restored Secret fill the list that far. |
 

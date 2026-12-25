@@ -287,7 +287,21 @@ func (g *nodeCellGeneration) confirmWith(ctx context.Context, id, rootCut string
 		return nil
 	}
 	next := CellGenerationRecord{ID: id, RootCut: rootCut}
-	if base, ok := g.carryBase(reset, cut, prev.RootCut, rootCut); ok {
+	if rs, ok := g.store.(CellGenerationResetStore); ok && reset {
+		// A reset holds every live local row with the id (section 11.1),
+		// and stores the carry base in the same transaction.
+		w := CellGenerationResetWrite{Hold: true}
+		if base, ok := g.carryBase(reset, cut, prev.RootCut, rootCut); ok {
+			b := base.base
+			w.CarryBase = &b
+		}
+		rec, err := rs.ConfirmCellGenerationReset(ctx, id, rootCut, time.Now(), w)
+		if err != nil {
+			g.mu.Unlock()
+			return err
+		}
+		next = rec
+	} else if base, ok := g.carryBase(reset, cut, prev.RootCut, rootCut); ok {
 		rec, err := base.store.ConfirmCellGenerationWithCarryBase(ctx, id, rootCut, time.Now(), base.base)
 		if err != nil {
 			g.mu.Unlock()

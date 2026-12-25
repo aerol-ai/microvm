@@ -47,12 +47,16 @@ var (
 	// gateway could not read the cell's record of it (RevokeToken). Try
 	// again once it can.
 	ErrTokenUnchecked = errors.New("gateway signer: the API token is in neither list, and this gateway has not read the cell's token list to check it")
+	// ErrResetPending: a create while a rolled-back Secret's reset waits
+	// for the operator (State.ResetPending). Revokes still work.
+	ErrResetPending = errors.New("gateway signer: the signer Secret was put back from an older backup, so the gateways cannot count the API tokens made since: token creates stop until an operator rotates the approval key or acknowledges the reset")
 )
 
 // AddMade adds the API token id, which expires at expires (Unix seconds),
 // to the Secret's made list as the next generation, and signs with the
 // state it wrote. Call it before the token's record is signed. Refused
-// with ErrCreateLimit at the bound; ErrTokenIDTaken for an id either list
+// with ErrCreateLimit at the bound; ErrResetPending while a rolled-back
+// Secret's reset waits for the operator; ErrTokenIDTaken for an id either list
 // holds; ErrInvalid for a bad id or an expiry that is past or out of
 // range; and, as Revoke refuses them, a Secret the next pass must change
 // first.
@@ -123,6 +127,8 @@ func (s State) addMade(id string, expires int64, now time.Time) (State, bool, er
 	switch {
 	case !identitywire.ValidAPITokenID(id) || expires <= now.Unix() || expires >= MaxRevokedExpiry:
 		return s, false, fmt.Errorf("%w: made token %q expiring at %d", ErrInvalid, id, expires)
+	case s.ResetPending != 0:
+		return s, false, fmt.Errorf("%w (reset at generation %d)", ErrResetPending, s.ResetPending)
 	case made || revoked:
 		// A revoked id too: a new token under it would be refused at once.
 		return s, false, fmt.Errorf("%w: %s", ErrTokenIDTaken, id)
@@ -137,8 +143,10 @@ func (s State) addMade(id string, expires int64, now time.Time) (State, bool, er
 	return next, true, nil
 }
 
-// change is one write of the lists (Revoke, AddMade, ForgetMade). It reads
-// the Secret, drops the tokens PruneGrace past their expiry, applies f,
+// change is one write of the lists (Revoke, AddMade, ForgetMade, AckReset).
+// It reads the Secret, drops the tokens PruneGrace past their expiry and,
+// PruneGrace after an approval key rotation, the old key's revoked tokens
+// (droppedRetired), applies f,
 // and writes what f returns as the next generation, then signs with it:
 // the Secret first. A lost race reads again, up to syncTries times.
 // changed is false when f changed nothing; then nothing is written, and a
@@ -159,10 +167,11 @@ func (g *Signer) change(ctx context.Context, f func(st State, now time.Time) (St
 //
 // A Secret the next pass must change first is refused with ErrNotSigning,
 // to be tried after it: an empty one (the pass writes the first state and
-// its reset); one below the generation the cell published (rolled back:
-// the pass must write a rotation above it, and a write here raises the
-// generation: once that reaches the cell's, the pass no longer sees the
-// rollback and skips the rotation); and one sealed
+// its reset); one below the generation the cell published, or this
+// gateway read or wrote (rolled back: the pass must write a rotation above
+// it, and a write here raises the generation: once that reaches the
+// floor, the pass no longer sees the rollback and skips the rotation);
+// and one sealed
 // under another ring key than this gateway's current one. Writing that one
 // would seal it under this key with no rotation, and the pass, finding it
 // sealed under the current key, would then skip the token keys' rotation
@@ -191,13 +200,14 @@ func (g *Signer) changeLocked(ctx context.Context, f func(State, time.Time) (Sta
 		return false, false, fmt.Errorf("%w: the signer Secret is empty until the next pass", ErrNotSigning)
 	case l.State.Version > StateVersion:
 		return false, false, ErrNewerState
-	case l.State.Generation < g.published:
-		return false, false, fmt.Errorf("%w: the signer Secret is at generation %d, below the published %d, until the next pass", ErrNotSigning, l.State.Generation, g.published)
+	case l.State.Generation < g.floorLocked():
+		return false, false, fmt.Errorf("%w: the signer Secret is at generation %d, below %d, which the cell published or this gateway read or wrote, until the next pass", ErrNotSigning, l.State.Generation, g.floorLocked())
 	case l.RingKeyID != g.store.ring.CurrentKeyID():
 		return false, false, fmt.Errorf("%w: the signer Secret is sealed under ring key %d, not %d, until the next pass", ErrNotSigning, l.RingKeyID, g.store.ring.CurrentKeyID())
 	}
 	now := g.clock()
-	next, changed, err := f(l.State.pruned(now), now)
+	st, _ := l.State.pruned(now).droppedRetired(now)
+	next, changed, err := f(st, now)
 	if err != nil || !changed {
 		return false, false, err
 	}

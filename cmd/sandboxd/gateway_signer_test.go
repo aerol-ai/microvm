@@ -28,6 +28,11 @@ type gatewayDaemon struct {
 	drop    int
 	lose    int
 	refuse  int
+	// pending is the reset that waits; acks is what each ack named;
+	// ackLose closes the connection after that many acks took effect.
+	pending uint64
+	acks    []uint64
+	ackLose int
 }
 
 func (d *gatewayDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -39,7 +44,24 @@ func (d *gatewayDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method + " " + r.URL.Path {
 	case "GET " + gatewaySignerKeyPath:
-		_ = json.NewEncoder(w).Encode(models.GatewayApprovalKey{KeyID: d.key, Generation: 7})
+		_ = json.NewEncoder(w).Encode(models.GatewayApprovalKey{KeyID: d.key, Generation: 7, ResetPending: d.pending})
+	case "POST " + gatewaySignerAckPath:
+		var req models.AckGatewaySignerResetRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		d.acks = append(d.acks, req.Generation)
+		if d.pending != 0 && req.Generation != d.pending {
+			http.Error(w, "another reset is pending", http.StatusConflict)
+			return
+		}
+		acked := d.pending != 0
+		d.pending = 0
+		if d.ackLose > 0 {
+			d.ackLose--
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			_ = conn.Close()
+			return
+		}
+		_ = json.NewEncoder(w).Encode(models.GatewaySignerResetAck{Acked: acked, Generation: 9})
 	case "POST " + gatewaySignerRotatePath:
 		var req models.RotateGatewayApprovalKeyRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
@@ -185,5 +207,78 @@ func TestGatewaySignerCLI(t *testing.T) {
 	srv.Close()
 	if code, _, errOut := run("rotate-approval-key", "--yes"); code != 1 || errOut == "" {
 		t.Fatalf("the daemon down: %d %q", code, errOut)
+	}
+}
+
+// ackSent is what the acks named, under d.mu.
+func (d *gatewayDaemon) ackSent() []uint64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Clone(d.acks)
+}
+
+// ack-reset names the pending reset it reads (or --generation), prints it
+// before it sends, sends again only when no answer comes, and needs --yes.
+// approval-key shows a pending reset.
+func TestGatewaySignerCLIAckReset(t *testing.T) {
+	d := &gatewayDaemon{key: "1073741825", pending: 12}
+	srv := httptest.NewServer(d)
+	defer srv.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	envFile := filepath.Join(t.TempDir(), "sandboxd.env")
+	if err := os.WriteFile(envFile, []byte("SB_API_PORT="+port+"\nSB_PAT_TOKEN=node-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gatewaySignerGetenv = func(string) string { return "" }
+	defer func() { gatewaySignerGetenv = os.Getenv }()
+	run := func(args ...string) (int, string, string) {
+		var out, errOut bytes.Buffer
+		code := runGatewaySignerCLI(append(args, "--env-file", envFile), &out, &errOut)
+		return code, out.String(), errOut.String()
+	}
+	if code, out, _ := run("approval-key"); code != 0 || !strings.Contains(out, "reset pending at generation 12:") {
+		t.Fatalf("the read with a reset pending: %d %q", code, out)
+	}
+	if code, _, errOut := run("ack-reset"); code != 2 || !strings.Contains(errOut, "--yes") || len(d.ackSent()) != 0 {
+		t.Fatalf("an ack not confirmed: %d %q, sent %v", code, errOut, d.ackSent())
+	}
+	for _, tc := range []struct {
+		name    string
+		set     func(*gatewayDaemon)
+		args    []string
+		code    int
+		out     string
+		errOut  string
+		sent    []uint64
+		pending uint64
+	}{
+		{name: "the pending reset", args: []string{"--yes"}, out: "acknowledging the reset of generation 12\nreset of generation 12 acknowledged (generation 9)",
+			sent: []uint64{12}},
+		{name: "none pending: nothing sent", args: []string{"--yes"}, out: "no reset is pending: API token creates"},
+		{name: "named, none pending", args: []string{"--yes", "--generation", "12"}, out: "This call wrote nothing: an earlier try, or an approval-key rotation, cleared it",
+			sent: []uint64{12}},
+		{name: "another reset pending: not sent again", set: func(d *gatewayDaemon) { d.pending = 13 }, args: []string{"--yes", "--generation", "12"},
+			code: 1, errOut: "409", sent: []uint64{12}, pending: 13},
+		{name: "a lost answer", set: func(d *gatewayDaemon) { d.pending, d.ackLose = 14, 1 }, args: []string{"--yes"},
+			out: "acknowledging the reset of generation 14\nno reset is pending (generation 9). This call wrote nothing: an earlier try", sent: []uint64{14, 14}},
+		{name: "no answer at all", set: func(d *gatewayDaemon) { d.pending, d.ackLose = 15, gatewaySignerTries }, args: []string{"--yes"},
+			code: 1, out: "acknowledging the reset of generation 15\n",
+			errOut: "the reset of generation 15 may have been acknowledged: run sandboxd gateway-signer approval-key; if it still shows it pending, run this again with --generation 15",
+			sent:   []uint64{15, 15, 15}},
+	} {
+		d.set(func(d *gatewayDaemon) {
+			d.acks, d.ackLose = nil, 0
+			if tc.set != nil {
+				tc.set(d)
+			}
+		})
+		code, out, errOut := run(append([]string{"ack-reset"}, tc.args...)...)
+		d.mu.Lock()
+		pending := d.pending
+		d.mu.Unlock()
+		if code != tc.code || !strings.Contains(out, tc.out) || !strings.Contains(errOut, tc.errOut) || !slices.Equal(d.ackSent(), tc.sent) || pending != tc.pending {
+			t.Errorf("%s: %d %q %q, sent %v, pending %d", tc.name, code, out, errOut, d.ackSent(), pending)
+		}
+		d.set(func(d *gatewayDaemon) { d.pending = 0 })
 	}
 }

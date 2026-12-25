@@ -1956,6 +1956,17 @@ func (h *handlers) clusterInternalPlacementsByIDs(w http.ResponseWriter, r *http
 		clusterroute.WriteNotCaughtUp(w, apihttp.WriteError)
 		return
 	}
+	// A restore release pass's read shares the slots of the token walks:
+	// after a restore every worker sends both at once (section 10, P3-7).
+	if lim, ok := c.(restoreReleaseLimiter); ok && r.URL.Query().Get("restore_release") == "true" {
+		done, ok := lim.BeginRestoreReleaseRead()
+		if !ok {
+			w.Header().Set("Retry-After", apiTokenPageRetryAfter)
+			apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: this server is serving too many restore release reads; try again")
+			return
+		}
+		defer done()
+	}
 	// A strict read is the one a node destroys on: the read's own barrier
 	// runs before the copy is read (cluster.StrictLeaderRead).
 	strict := r.URL.Query().Get("strict") == "true"
@@ -1982,6 +1993,12 @@ func (h *handlers) clusterInternalPlacementsByIDs(w http.ResponseWriter, r *http
 		return
 	}
 	apihttp.WriteJSON(w, http.StatusOK, out)
+}
+
+// restoreReleaseLimiter is a server's bound on release reads in flight
+// (Cluster.BeginRestoreReleaseRead).
+type restoreReleaseLimiter interface {
+	BeginRestoreReleaseRead() (done func(), ok bool)
 }
 
 // clusterNodeGoneLeaderHeader marks a "gone" already forwarded to the

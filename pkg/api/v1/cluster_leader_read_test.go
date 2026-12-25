@@ -104,3 +104,50 @@ func (c *gatedLeaderStubCluster) LeaderReadReady(context.Context) error {
 	c.asked++
 	return c.readyErr
 }
+
+// limitedLeaderStubCluster is a gatedLeaderStubCluster with the release read
+// bound (cluster.Cluster.BeginRestoreReleaseRead): free slots, and how many
+// were taken and given back.
+type limitedLeaderStubCluster struct {
+	gatedLeaderStubCluster
+	free, taken, done int
+}
+
+func (c *limitedLeaderStubCluster) BeginRestoreReleaseRead() (func(), bool) {
+	if c.free == 0 {
+		return func() {}, false
+	}
+	c.free--
+	c.taken++
+	return func() { c.free++; c.done++ }, true
+}
+
+// A restore release pass's read (cluster.RestoreReleaseQuery) takes one of
+// the leader's walk slots; past them the leader answers 503 with
+// Retry-After, and the slot goes back when the read ends. A read without
+// the mark takes no slot.
+func TestClusterInternalPlacementsByIDsRestoreReleaseBound(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc := service.New(config.Config{}, logger, nil, nil, nil, nil, nil, nil, nil)
+	stub := &limitedLeaderStubCluster{free: 1}
+	stub.leaderStubCluster = leaderStubCluster{Noop: cluster.NewNoop("node-a", "http://node-a", ""), leader: "node-a"}
+	svc.AttachCluster(stub)
+	h := &handlers{deps: Deps{Service: svc, Logger: logger}}
+	read := func(query string) *httptest.ResponseRecorder {
+		rr := httptest.NewRecorder()
+		h.clusterInternalPlacementsByIDs(rr, httptest.NewRequest(http.MethodPost, cluster.PublicInternalPlacementsByIDsPath+query, strings.NewReader(`{"ids":["sb-x"]}`)))
+		return rr
+	}
+	release := "?" + cluster.LeaderReadQuery + "&" + cluster.RestoreReleaseQuery
+	if rr := read(release); rr.Code != http.StatusOK || stub.taken != 1 || stub.done != 1 {
+		t.Fatalf("a release read: %d (%s), taken %d, done %d", rr.Code, rr.Body.String(), stub.taken, stub.done)
+	}
+	if rr := read("?" + cluster.LeaderReadQuery); rr.Code != http.StatusOK || stub.taken != 1 {
+		t.Fatalf("a leader read took a release slot: %d, taken %d", rr.Code, stub.taken)
+	}
+	stub.free = 0
+	rr := read(release)
+	if rr.Code != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") == "" {
+		t.Fatalf("a release read past the bound: %d, Retry-After %q", rr.Code, rr.Header().Get("Retry-After"))
+	}
+}

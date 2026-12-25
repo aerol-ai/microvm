@@ -309,6 +309,10 @@ func (s State) revokedSince(after *RevokedMark) (a RevokedAnswer, list map[strin
 func (g *Signer) RevokedSince(after *RevokedMark) (RevokedList, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	return g.revokedSinceLocked(after)
+}
+
+func (g *Signer) revokedSinceLocked(after *RevokedMark) (RevokedList, error) {
 	if !g.have {
 		return RevokedList{}, ErrNotSigning
 	}

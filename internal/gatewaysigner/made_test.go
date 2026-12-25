@@ -10,6 +10,8 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/aerol-ai/microvm/internal/cluster"
 )
 
 // madeState is goodState with an approval key, revoked tokens 0 to
@@ -304,6 +306,19 @@ func TestSignerRevokeAfterARestore(t *testing.T) {
 	mustSync(t, g, 7, true)
 	set(backup)
 	mustSync(t, g, 7, true)
+	// The lost tokens still work and no list holds them: creates wait for
+	// the operator, who here acknowledges the reset (reset.go).
+	pending, err := g.ResetPending()
+	if err != nil || pending != 8 {
+		t.Fatalf("the reset pending: %d, %v", pending, err)
+	}
+	w := f.writes()
+	if err := g.AddMade(ctx, testID(30_100), exp); !errors.Is(err, ErrResetPending) || f.writes() != w {
+		t.Fatalf("a create while the reset waits: %v, %d writes", err, f.writes()-w)
+	}
+	if a, err := g.AckReset(ctx, pending); err != nil || !a.Acked || a.Pending != 0 || f.writes() != w+1 {
+		t.Fatalf("the acknowledgement: %+v, %v, %d writes", a, err, f.writes()-w)
+	}
 	for _, id := range []string{testID(30_100), testID(30_101), testID(30_102)} {
 		if err := g.AddMade(ctx, id, exp); err != nil {
 			t.Fatalf("a create after the restore: %v", err)
@@ -376,5 +391,16 @@ func TestSignerRevokeAllAtTheBound(t *testing.T) {
 	}
 	if l, err := gateway(t, f, ring).Load(ctx); err != nil || len(l.State.Revoked) != 0 || len(l.State.Made) != 1 {
 		t.Fatalf("after the create: %d revoked, %d made, %v", len(l.State.Revoked), len(l.State.Made), err)
+	}
+}
+
+// The cell's cap on live signed records (internal/cluster
+// MaxLiveSignedTokens, #2099 review P3-19) is the gateways' own bound on
+// made and revoked tokens. Below it, the cell would refuse creates the
+// gateways count as room; above it, a Secret restore's lost count could
+// grow the cell past what the gateways can list.
+func TestCellCapMatchesTheGatewaysBound(t *testing.T) {
+	if cluster.MaxLiveSignedTokens != MaxRevoked {
+		t.Fatalf("the cell caps live signed tokens at %d, the gateways at %d", cluster.MaxLiveSignedTokens, MaxRevoked)
 	}
 }

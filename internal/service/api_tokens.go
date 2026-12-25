@@ -574,6 +574,11 @@ func clusterAPITokenError(err error) error {
 		return fmt.Errorf("%w: %v", ErrAPITokenClusterVersion, err)
 	case errors.Is(err, cluster.ErrAPITokenCellOwn):
 		return fmt.Errorf("%w: %v", ErrAPITokenRevokeCellOnly, err)
+	case errors.Is(err, cluster.ErrAPITokenSignedLimit):
+		// Only a gateway writes a signed record: its create gets the
+		// gateways' own limit, counted apart (cell_limit).
+		gatewayTokenCreatesRefused.Add("cell_limit", 1)
+		return fmt.Errorf("%w: %v", ErrAPITokenCreateLimit, err)
 	case errors.Is(err, identity.ErrInvalidTokenRecord), errors.Is(err, cluster.ErrAPITokenTTL),
 		errors.Is(err, cluster.ErrAPITokenWriterRefused):
 		return fmt.Errorf("%w: %v", ErrAPITokenInvalid, err)

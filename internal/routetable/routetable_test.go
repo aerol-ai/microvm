@@ -107,6 +107,10 @@ func TestTicketRows(t *testing.T) {
 		// A server join token: the customer's admin keeps worker and gateway
 		// tokens, so the row is not Aerol's (the handler limits a ticket).
 		{"POST /v1/cluster/join-tokens", ServerJoinTokenAction, false, false, false},
+		// The enrollment credential: the customer's admin keeps every other
+		// token, so the rows are not Aerol's (the handlers limit a ticket).
+		{"POST /v1/tokens", EnrollmentCredentialAction, false, false, false},
+		{"DELETE /v1/tokens/{id}", EnrollmentCredentialRevokeAction, false, false, false},
 		// The brake release (D23): the customer's admin, or a ticket.
 		{"POST /v1/cluster/brake/release", "cluster.brake-release", false, false, false},
 		// The create control: Aerol's on a remote cell (the cut-off grant).

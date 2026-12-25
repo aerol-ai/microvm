@@ -204,6 +204,28 @@ func TestAuthoritativePlacementsByIDsFollowerPath(t *testing.T) {
 		t.Fatal("500 expected")
 	}
 
+	// The restore release pass's read asks the leader the same way, marked
+	// so the leader counts it in its walk slots.
+	status, body = http.StatusOK, "null"
+	got, err = probeFor(srv.URL, srv.Client()).RestoreReleasePlacementsByIDs(ctx, []string{"sb-probe"})
+	if err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("release read null map = %+v err=%v", got, err)
+	}
+	var releaseQuery string
+	release := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		releaseQuery = r.URL.RawQuery
+		_, _ = io.WriteString(w, `{"sb-probe":{"sandbox_id":"sb-probe"}}`)
+	}))
+	t.Cleanup(release.Close)
+	got, err = probeFor(release.URL, release.Client()).RestoreReleasePlacementsByIDs(ctx, []string{"sb-probe"})
+	if err != nil || got["sb-probe"].SandboxID != "sb-probe" || releaseQuery != LeaderReadQuery+"&"+RestoreReleaseQuery {
+		t.Fatalf("release read = %+v err=%v query %q", got, err, releaseQuery)
+	}
+	status, body = http.StatusServiceUnavailable, "busy"
+	if _, err = probeFor(srv.URL, srv.Client()).RestoreReleasePlacementsByIDs(ctx, []string{"sb"}); err == nil {
+		t.Fatal("a refused release read answered")
+	}
+
 	if _, err = probeFor("http://127.0.0.1:1", http.DefaultClient).AuthoritativePlacementsByIDs(ctx, []string{"sb"}); err == nil {
 		t.Fatal("dial error expected")
 	}

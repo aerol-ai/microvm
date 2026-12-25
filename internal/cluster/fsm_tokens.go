@@ -223,6 +223,20 @@ func (s *apiTokenState) countLive(now time.Time) map[controlplane.Role]int {
 	return out
 }
 
+// countLiveSigned counts the unexpired records a gateway signed, without
+// copying records: the leader's cap on a new one (checkSignedTokenCap).
+func (s *apiTokenState) countLiveSigned(now time.Time) int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n := 0
+	for _, rec := range s.byID {
+		if len(rec.Signed) > 0 && !rec.Expired(now) {
+			n++
+		}
+	}
+	return n
+}
+
 // expiredBefore returns the ids of tokens that expired before cutoff.
 func (s *apiTokenState) expiredBefore(cutoff time.Time) []string {
 	s.mu.RLock()

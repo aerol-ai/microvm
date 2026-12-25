@@ -177,6 +177,10 @@ type Cluster struct {
 	// its barrier, so every entry admitted in an earlier term is in the log
 	// ahead of that barrier (admission_ledger.go).
 	admissionEnqueue sync.RWMutex
+	// workerAdmitMu is held from a worker admit's check against
+	// SB_CLUSTER_MAX_WORKERS until the admit commits (cell_limits.go). Only
+	// with the cap set; joins are rare, so the commit under it costs little.
+	workerAdmitMu sync.Mutex
 	// leaderTermHook and admissionBarrierHook stand in for raft's state, term
 	// and barrier in admission tests. Always nil in production.
 	leaderTermHook       func() (bool, uint64)
@@ -1821,10 +1825,13 @@ func (c *Cluster) applyCommand(ctx context.Context, cmd command) error {
 		if err := c.refuseUnreservedPromoteWhilePaused(cmd); err != nil {
 			return err
 		}
+		if err := c.admitRestoredConfirm(cmd); err != nil {
+			return err
+		}
 		if cmd.Op == opReserve || cmd.Op == opReserveBatch {
 			return c.applyReservationEncodedLocal(ctx, payload, cmd)
 		}
-		if c.takesTeamQuotaAdmission(cmd) {
+		if c.takesTeamQuotaAdmission(cmd) || c.takesCellLimitAdmission(cmd) {
 			return c.applyQuotaAdmittedEncodedLocal(ctx, payload, cmd)
 		}
 		return c.applyEncodedLocal(ctx, payload)
@@ -1944,19 +1951,22 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 	if err := c.refuseUnreservedPromoteWhilePaused(cmd); err != nil {
 		return err
 	}
+	if err := c.admitRestoredConfirm(cmd); err != nil {
+		return err
+	}
 	if cmd.Op == opReserve || cmd.Op == opReserveBatch {
 		return c.applyReservationEncodedLocal(ctx, payload, cmd)
 	}
-	if c.takesTeamQuotaAdmission(cmd) {
+	if c.takesTeamQuotaAdmission(cmd) || c.takesCellLimitAdmission(cmd) {
 		return c.applyQuotaAdmittedEncodedLocal(ctx, payload, cmd)
 	}
 	return c.applyEncodedLocal(ctx, payload)
 }
 
-// applyReservationEncodedLocal admits a reservation (capacity, pending cap,
-// team quota) against committed state plus the leader's in-flight holds, then
-// proposes it without holding the admission lock across the commit
-// (admission_ledger.go).
+// applyReservationEncodedLocal admits a reservation (cell limits, capacity,
+// pending cap, team quota) against committed state plus the leader's
+// in-flight holds, then proposes it without holding the admission lock
+// across the commit (admission_ledger.go).
 func (c *Cluster) applyReservationEncodedLocal(ctx context.Context, payload []byte, cmd command) error {
 	release, err := c.acquireReserveSlot()
 	if err != nil {
@@ -1967,11 +1977,21 @@ func (c *Cluster) applyReservationEncodedLocal(ctx context.Context, payload []by
 	// the owner first (capacity_lease_ondemand.go).
 	c.ensureOwnerLeases(ctx, cmd)
 	return c.applyAdmittedEncodedLocal(ctx, payload, cmd, func() error {
-		if err := c.admitReservationCommand(cmd); err != nil {
-			return err
-		}
-		return c.admitTeamQuotaCommand(cmd)
+		return c.admitReservation(cmd)
 	})
+}
+
+// admitReservation is a reservation's whole admission check, run under the
+// admission lock: the cell limits first, whose refusals are final, then
+// capacity and the pending cap, then team quotas.
+func (c *Cluster) admitReservation(cmd command) error {
+	if err := c.admitCellLimits(cmd); err != nil {
+		return err
+	}
+	if err := c.admitReservationCommand(cmd); err != nil {
+		return err
+	}
+	return c.admitTeamQuotaCommand(cmd)
 }
 
 // reserveAppliesRefused counts creates the leader turned away because it was

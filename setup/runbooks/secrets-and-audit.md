@@ -1141,6 +1141,51 @@ too high" on the docs page Remote cell signing keys
 
 For API tokens after a restore, see
 [API tokens after a Secret restore](#api-tokens-after-a-secret-restore).
+After a `rolled-back` reset, API token creates stop until you choose what
+happens to the tokens made after the backup
+([Gateway signer reset pending](#gateway-signer-reset-pending)).
+
+### Gateway signer reset pending
+
+`SandboxdGatewaySignerResetPending`: the gateways' signer Secret was put
+back from an older backup (a `rolled-back` reset), and nobody has chosen
+yet what happens to the API tokens made after the backup. The backup holds
+the approval key, so those tokens still work. But the gateways no longer
+count them, so they cannot keep room to revoke them all. So API token
+creates get 503 `reset_pending` until you choose. Revokes still work.
+Sandbox tokens are not affected.
+
+1. Find out why the Secret was restored
+   ([Gateway signer reset](#gateway-signer-reset)).
+2. Choose one:
+   - The tokens made after the backup must stop, or you cannot tell
+     which they are, or the backup is older than the last approval key
+     rotation: [rotate the approval key](#rotate-the-approval-key). Every
+     API token the gateways made stops working, and the customer makes new
+     ones. The rotation ends the reset.
+   - Those tokens may keep working: acknowledge the reset in one gateway
+     pod:
+     `kubectl -n <namespace> exec <gateway pod> -c agent -- sandboxd gateway-signer ack-reset --yes`.
+     It prints `acknowledging the reset of generation <G>`, then
+     `reset of generation <G> acknowledged`. Creates work again. The
+     tokens made after the backup stay uncounted: they work, and a revoke
+     of one still lists it
+     ([Gateway revoked list full](#gateway-revoked-list-full)).
+3. If `ack-reset` printed no answer after `acknowledging the reset of
+   generation <G>`, run `sandboxd gateway-signer approval-key` the same
+   way. If it shows no reset pending, the acknowledgement landed. If it
+   still shows `reset pending at generation <G>`, run
+   `ack-reset --yes --generation <G>` again. It clears only the reset it
+   names, so it never clears a later one. A 409 means another reset came
+   after the one you read: go back to step 1 for it.
+
+A backup taken before the last rotation of the approval key holds the old
+key. A restore of it brings that key back, and with it the API tokens the
+old key signed that are still in the cell's token list. Rotate the
+approval key after such a restore; never acknowledge it.
+
+A `wiped` reset sets nothing pending: the gateways made a new approval key,
+so every API token made before already stopped working.
 
 ### Gateway keys refused
 
@@ -1246,6 +1291,15 @@ the two lists hold 20,000 tokens together. That keeps room to revoke every
 live token, so a "revoke all" after a leak always works. Nothing is lost:
 tokens already made keep working, and revokes still work.
 
+The cell checks too: it refuses a new token while it holds 20,000 live
+tokens the gateways made, and the gateway counts that as `cell_limit`
+(`aerolvm_gateway_token_creates_refused_total{key="cell_limit"}`). The
+gateways' own lists stop creates first, so the cell's check fires only
+when the lists lost count of tokens: after a restore of the signer Secret
+that was acknowledged
+([Gateway signer reset pending](#gateway-signer-reset-pending)). Creates
+start again as those tokens expire or are revoked.
+
 One exception: after the signer Secret is restored from a backup, the
 tokens made after the backup still work, but neither list holds them
 ([API tokens after a Secret restore](#api-tokens-after-a-secret-restore)).
@@ -1260,7 +1314,16 @@ up to a year.
 2. Ask the customer to make tokens with shorter lives (`expires_in`) and
    to reuse a token rather than make one per job.
 3. A revoke frees no room: it moves a token from the live list to the
-   revoked list, where it stays until it expires.
+   revoked list, where it stays until it expires. A rotation of the
+   approval key frees both lists 10 minutes after it
+   ([Rotate the approval key](#rotate-the-approval-key)), but it ends
+   every API token the gateways made.
+
+Each API token create and revoke rewrites the whole signer Secret. Near
+the limits the Secret holds about 740 KB, so a create a second writes
+about 44 MB a minute into the Kubernetes API server's etcd history,
+until etcd compacts it. Ask customers to make a token per service, not
+per job.
 
 ### Gateway revoked list full
 
@@ -1282,9 +1345,8 @@ means the Secret was restored, more than once or long after its backup.
    the gateways made before stops working, the tokens the restore left
    out included, so they need no revoke after it.
 3. Ask the customer to make new API tokens. The rotation empties the made
-   list, but the revoked list stays until its tokens expire, so creates
-   stay refused while it holds 10,000 tokens or more
-   ([Gateway token create limit](#gateway-token-create-limit)).
+   list at once, and the revoked list 10 minutes after it, so creates
+   work again then.
 
 ### API tokens after a Secret restore
 
@@ -1305,7 +1367,9 @@ backup's:
   not count them, and the cell may hold that many live tokens past the
   create limit. They keep working. A revoke of one still lists it, at the
   expiry of its record, past 20,000 if it must, up to 23,000
-  ([Gateway revoked list full](#gateway-revoked-list-full)).
+  ([Gateway revoked list full](#gateway-revoked-list-full)). Creates stop
+  until you rotate the approval key or acknowledge the reset
+  ([Gateway signer reset pending](#gateway-signer-reset-pending)).
 
 After a restore:
 
@@ -1315,7 +1379,9 @@ After a restore:
    answer 204 since the backup was taken.
 3. Ask Aerol whether the cell's token list was put back from a backup at
    the same time. If it was, or if the tokens made after the backup must
-   stop, [rotate the approval key](#rotate-the-approval-key).
+   stop, [rotate the approval key](#rotate-the-approval-key). If not,
+   acknowledge the reset so creates work again
+   ([Gateway signer reset pending](#gateway-signer-reset-pending)).
 
 Right after a gateway starts, it answers 503 (Retry-After) to a revoke of
 a token neither list holds until it has read the cell's token list: it
@@ -1354,11 +1420,16 @@ ends every API token the gateways made. Rotate it:
    tokens. `SandboxdTokenRecordRefused` fires with `unknown_key` while
    clients still send them: that is the rotation, not a new incident.
 
-The rotation empties the made list. The revoked list stays, and empties
-as its tokens expire: a node that holds the old key a little longer still
-refuses a revoked token. So creates stay refused while that list holds
-10,000 tokens or more
-([Gateway token create limit](#gateway-token-create-limit)). The command
+The rotation empties the made list. The revoked list keeps the old key's
+tokens for 10 minutes after the rotation: a node that still holds the old
+key refuses a revoked token. Then a gateway pass drops them: no gateway
+serves the old key any more, and a node drops the old key when it reads
+the new one, in the same answer as the shorter list. Until
+then, creates stay refused while that list holds 10,000 tokens or more
+([Gateway token create limit](#gateway-token-create-limit)). Tokens
+revoked after the rotation stay listed until they expire. The rotation
+also ends a pending reset
+([Gateway signer reset pending](#gateway-signer-reset-pending)). The command
 works only from inside the gateway pod, with the node's own token: the
 orchestrator cannot rotate the key. It answers 503 while the gateway
 cannot use its Secret, or right after it starts, before its first pass

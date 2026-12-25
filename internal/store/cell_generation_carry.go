@@ -87,7 +87,7 @@ func (s *Store) ConfirmCellGenerationWithCarryBase(ctx context.Context, id, root
 	if base != nil && strings.TrimSpace(base.Cut) == "" {
 		return CellGeneration{}, errors.New("confirm cell generation: a carry base needs a cut")
 	}
-	return s.confirmCellGeneration(ctx, id, rootCut, now, func(tx *sql.Tx) error {
+	return s.confirmCellGeneration(ctx, id, rootCut, now, func(tx *sql.Tx, _ string) error {
 		if base == nil {
 			return nil
 		}

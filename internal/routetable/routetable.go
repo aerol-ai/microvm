@@ -62,7 +62,11 @@
 //     own), where the Internal and API rows apply. The link adds no route.
 package routetable
 
-import "sort"
+import (
+	"sort"
+
+	"github.com/aerol-ai/microvm/pkg/controlplane"
+)
 
 // Listener is one HTTP surface that serves rows.
 type Listener string
@@ -255,6 +259,19 @@ func bodyInPath(r Row) Row {
 // token is the one call that hands out the cell's CA key and a Raft seat.
 const ServerJoinTokenAction = "cluster.server-join-token"
 
+// EnrollmentCredentialAction and EnrollmentCredentialRevokeAction are the
+// actions a fleet ticket names to make an enrollment token (POST
+// /v1/tokens) and to revoke one (DELETE /v1/tokens/{id}). On a remote cell
+// Aerol makes the customer's operator its enrollment credential, and Aerol's
+// fleet manager holds no standing token for the cell to do it with. The
+// token handlers check them again, apart from the rows (pkg/api/v1
+// tokens.go): a ticket makes or revokes an enrollment token and nothing
+// else, never a token that could act for the customer's people.
+const (
+	EnrollmentCredentialAction       = controlplane.TicketMakeEnrollmentCredential
+	EnrollmentCredentialRevokeAction = controlplane.TicketRevokeEnrollmentCredential
+)
+
 // enrolled is r for a route the enrollment credential may call too.
 func enrolled(r Row) Row {
 	r.Callers |= Enrollment
@@ -417,10 +434,12 @@ var apiRows = map[string]Row{
 	"/runloop/v1/devboxes":  data,
 	"/runloop/v1/devboxes/": data,
 
-	// Tokens and identity (customer admin; 4 g logs every change).
+	// Tokens and identity (customer admin; 4 g logs every change). A
+	// ticket may make or revoke the enrollment credential only; the
+	// handlers refuse it any other token (EnrollmentCredentialAction).
 	"GET /v1/tokens":                  call,
-	"POST /v1/tokens":                 admin,
-	"DELETE /v1/tokens/{id}":          admin,
+	"POST /v1/tokens":                 fleet(EnrollmentCredentialAction),
+	"DELETE /v1/tokens/{id}":          fleet(EnrollmentCredentialRevokeAction),
 	"GET /v1/identity/roles":          call,
 	"PUT /v1/identity/roles/{tag}":    admin,
 	"DELETE /v1/identity/roles/{tag}": admin,
@@ -545,6 +564,7 @@ var apiRows = map[string]Row{
 	// (internal/service gateway_approval_key.go).
 	"GET /v1/cluster/gateway-signer/approval-key":         call,
 	"POST /v1/cluster/gateway-signer/approval-key/rotate": admin,
+	"POST /v1/cluster/gateway-signer/reset/ack":           admin,
 
 	// Cell-to-node commands (5.3): the only routes an orchestrator node
 	// may call on a remote-mode node. Each handler also checks that the
