@@ -108,16 +108,17 @@ func runGatewaySignerCLI(args []string, stdout, stderr io.Writer) int {
 // rotateApprovalKey replaces want, or the key it reads first when want is
 // empty, and says what changed.
 func rotateApprovalKey(ctx context.Context, api *localAPI, want string, out io.Writer) error {
+	at := ""
 	if want == "" {
 		var cur models.GatewayApprovalKey
 		if err := api.do(ctx, http.MethodGet, gatewaySignerKeyPath, nil, &cur); err != nil {
 			return err
 		}
-		want = cur.KeyID
+		want, at = cur.KeyID, fmt.Sprintf(" (generation %d)", cur.Generation)
 	}
 	// The key this call replaces, printed before anything is sent: if no
 	// answer comes, it is the one to check, and to name in a re-run.
-	fmt.Fprintf(out, "rotating approval key %s\n", want)
+	fmt.Fprintf(out, "rotating approval key %s%s\n", want, at)
 	var got models.GatewayApprovalKey
 	var err error
 	for range gatewaySignerTries {

@@ -1342,8 +1342,8 @@ ends every API token the gateways made. Rotate it:
 2. In one gateway pod (`kubectl -n <namespace> get pods -l
    app.kubernetes.io/component=gateway`):
    `kubectl -n <namespace> exec <gateway pod> -c agent -- sandboxd gateway-signer rotate-approval-key --yes`.
-   It first prints `rotating approval key <K>`, then the new key id and
-   the one it replaced.
+   It first prints `rotating approval key <K> (generation <G>)`, then the
+   new key id and the one it replaced.
 3. If it printed no answer after `rotating approval key <K>`, run
    `sandboxd gateway-signer approval-key` the same way. If that shows a
    key other than K, the rotation happened. If it still shows K, run the
@@ -1360,10 +1360,16 @@ refuses a revoked token. So creates stay refused while that list holds
 10,000 tokens or more
 ([Gateway token create limit](#gateway-token-create-limit)). The command
 works only from inside the gateway pod, with the node's own token: the
-orchestrator cannot rotate the key. It answers 409 while the gateways
-hold an approved identity file, which the old key signed, and 503 while
-the gateway cannot use its Secret: try again in a minute, or in another
-gateway pod.
+orchestrator cannot rotate the key. It answers 503 while the gateway
+cannot use its Secret, or right after it starts, before its first pass
+has read the Secret and the cell's generation: try again in a minute,
+or in another gateway pod.
+
+It answers 409 while the gateways hold an approved identity file, which
+the old key signed. No build writes that file yet. If you see this 409,
+rotate nothing and tell Aerol support: the steps that rotate the key
+(after a restore, or when the revoked list is full) have no other path
+yet.
 
 ### Rotate the key-store key
 
