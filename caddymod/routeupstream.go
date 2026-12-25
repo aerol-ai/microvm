@@ -407,8 +407,8 @@ func (c *routeCache) len() int {
 // cacheCounters are a module's lookup counters. They are process-wide, like
 // Caddy's own: they survive config reloads.
 type cacheCounters struct {
-	// refused: answers the upstream source turned down (sandboxAddress);
-	// the layer4 handler leaves it at zero.
+	// refused: answers the module turned down (the upstream source:
+	// sandboxAddress; the layer4 handler: l4Dialable).
 	hits, lookups, notFound, errors, refused atomic.Int64
 }
 
@@ -474,8 +474,10 @@ type status struct {
 	Lookups  int64 `json:"lookups"`
 	NotFound int64 `json:"not_found"`
 	Errors   int64 `json:"errors"`
-	// Refused counts answers that were not a sandbox's address
-	// (sandboxAddress), served the fallback instead.
+	// Refused counts answers the module would not dial: for the upstream
+	// source, not a sandbox's address (sandboxAddress), served the fallback
+	// instead; for the layer4 handler, this node's own non-loopback address
+	// (l4Dialable), closed.
 	Refused int64 `json:"refused"`
 }
 
