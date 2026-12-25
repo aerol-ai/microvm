@@ -231,11 +231,13 @@ func (s *Service) keepUnplacedRow(sb *models.Sandbox, outcome, message string) {
 // because no node owns that lifetime.
 //
 // Under the lifecycle lock it reads the row again (left alone if gone or
-// another lifetime by now) and asks the cluster authoritatively whether the
-// id has a placement. A worker's PlacementOf reports "none" when its lookup
-// fails, and destroying a placed sandbox from here would run the full user
-// delete, placement included. Any placement leaves the row to the paths that
-// handle placed rows.
+// another lifetime by now) and asks the cluster with a strict read
+// (cluster.StrictPlacementsByIDs) whether the id has a placement. A worker's
+// PlacementOf reports "none" when its lookup fails, and destroying a placed
+// sandbox from here would run the full user delete, placement included. A
+// leader read with no barrier of its own can also say "none" from before
+// the placement (reapStaleCandidates has why). Any placement leaves the row
+// to the paths that handle placed rows.
 func (s *Service) destroyUnplacedLocalSandbox(ctx context.Context, sandboxID, incarnationID, outcome string) error {
 	c := s.Cluster()
 	if c == nil {
@@ -265,7 +267,7 @@ func (s *Service) destroyUnplacedLocalSandbox(ctx context.Context, sandboxID, in
 	if currentIncarnation != incarnationID {
 		return nil
 	}
-	placements, err := c.AuthoritativePlacementsByIDs(ctx, []string{sandboxID})
+	placements, err := cluster.StrictPlacementsByIDs(ctx, c, []string{sandboxID})
 	if err != nil {
 		return fmt.Errorf("ownership replay of %s: confirm no placement before destroy: %w", sandboxID, err)
 	}
