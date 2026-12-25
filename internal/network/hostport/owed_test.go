@@ -158,7 +158,81 @@ func TestOwedFlushesOutliveTheProcess(t *testing.T) {
 	}
 }
 
-// A flush that works writes no file: the normal path costs no file I/O.
+// onDelete calls hook before each Delete, where a crash can stop the
+// process.
+type onDelete struct {
+	*memBackend
+	hook func()
+}
+
+func (b *onDelete) Delete(table, chain string, spec ...string) error {
+	b.hook()
+	return b.memBackend.Delete(table, chain, spec...)
+}
+
+// A crash between a rule's delete and its flush (a planted crash: the
+// process stops right after its last delete, or right before its first,
+// so nothing after runs) still leaves the port in the owed file, because
+// the port is written there before any of its rules is deleted
+// (write-ahead). The next process reads the file and flushes it.
+func TestOwedSurvivesACrashBetweenDeleteAndFlush(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		remove func(*Forwarder) error
+	}{
+		{"Remove", func(f *Forwarder) error { return f.Remove(22000) }},
+		{"Set nil", func(f *Forwarder) error { return f.Set(22000, nil) }},
+		{"Reconcile", func(f *Forwarder) error { return f.Reconcile(nil) }},
+		{"Clear", func(f *Forwarder) error { return f.Clear() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "owed")
+			m := newMem()
+			var atDelete, atFlush []string // the file on disk at each point
+			disk := func() string { b, _ := os.ReadFile(path); return string(b) }
+			b := &onDelete{memBackend: m, hook: func() { atDelete = append(atDelete, disk()) }}
+			f := New(b, func(int) error {
+				atFlush = append(atFlush, disk())
+				return errors.New("the process died here")
+			})
+			if err := f.PersistOwed(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Ensure(22000, dnat("10.0.0.5:5432", true)); err != nil {
+				t.Fatal(err)
+			}
+			_ = tc.remove(f)
+			if len(atDelete) == 0 || len(atFlush) == 0 {
+				t.Fatalf("deletes %d, flushes %d; want both", len(atDelete), len(atFlush))
+			}
+			for i, s := range append(atDelete, atFlush...) {
+				if s != "22000\n" {
+					t.Fatalf("point %d (of %d deletes, then the flush): the owed file held %q, want 22000 written before the first delete", i, len(atDelete), s)
+				}
+			}
+			// The next process starts from the file as the crash left it.
+			crashed := filepath.Join(dir, "after-crash")
+			if err := os.WriteFile(crashed, []byte(atDelete[0]), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			fl := &flakyFlush{}
+			next := New(m, fl.flush)
+			if err := next.PersistOwed(crashed); err != nil {
+				t.Fatal(err)
+			}
+			if err := next.Clear(); err != nil {
+				t.Fatal(err)
+			}
+			if got := fl.flushed(); !slices.Equal(got, []int{22000}) {
+				t.Fatalf("the next process flushed %v, want [22000]", got)
+			}
+		})
+	}
+}
+
+// A flush that works leaves no file behind: the file is written before the
+// delete and removed once the flush works.
 func TestOwedFileOnlyWhileOwed(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "owed")
 	fl := &flakyFlush{}
@@ -288,8 +362,8 @@ func TestOwedGaugeAndLog(t *testing.T) {
 }
 
 // A host port that gets a new target before its owed flush runs is not
-// flushed: its connections now belong to the new target, and a port that
-// is still wanted is never flushed.
+// flushed: a flush by port would cut the new target's connections too, and
+// a port that is still wanted is never flushed (owed.go).
 func TestOwedPortTakenAgainIsNotFlushed(t *testing.T) {
 	next := dnat("10.0.0.9:5432", true)
 	for _, tc := range []struct {
@@ -350,6 +424,11 @@ func TestOwedFileIsReplacedWhole(t *testing.T) {
 	}
 	if os.SameFile(stats[0], stats[1]) {
 		t.Fatal("the owed file was rewritten in place, not replaced")
+	}
+	// A failed retry changes nothing, so it writes nothing.
+	_ = f.Remove(22001)
+	if st, err := os.Stat(path); err != nil || !os.SameFile(stats[1], st) {
+		t.Fatalf("a failed retry rewrote the unchanged owed file (%v)", err)
 	}
 	if b, _ := os.ReadFile(path); string(b) != "22000\n22001\n" {
 		t.Fatalf("owed file = %q", b)

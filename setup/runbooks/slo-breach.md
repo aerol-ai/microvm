@@ -236,8 +236,10 @@ share off (one tenant may then take every slot again).
 rules, it also flushes the kernel's tracked connections for that port, so
 connections that were already open stop reaching the old destination. Here
 the rules are gone but the flush failed. The ports wait in
-`hostport_owed_flushes`, next to the state database, and sandboxd flushes
-them again on the next removal of the port and on every boot. Until then
+`hostport_owed_flushes`, next to the state database (sandboxd writes a port
+there before it deletes the rules, so a crash in between does not lose it),
+and sandboxd flushes them again on the next removal of the port and on every
+boot. Until then
 the node does not turn ingress proxy routing on or off (the rollback
 marker stays set).
 
@@ -245,11 +247,20 @@ marker stays set).
 sudo journalctl -u sandboxd --since "1 hour ago" --no-pager | grep -E 'conntrack flush failed|owed conntrack'
 ```
 
-A flush needs `CAP_NET_ADMIN`; the error says why it failed, for example
-`operation not permitted`. Fix the cause, then restart sandboxd: the boot
-flushes the owed ports, the file goes away, and the gauge drops to 0. A
-host with no conntrack at all has nothing to flush and does not raise this
-alert. Do not delete the file by hand while the cause is still there.
+The error says why the flush failed:
+
+- `operation not permitted`: a flush needs `CAP_NET_ADMIN`.
+- `conntrack is on but its netlink interface is not`: the kernel tracks
+  connections, but the `nf_conntrack_netlink` module that lets sandboxd
+  flush them is not loaded. Load it with `sudo modprobe nf_conntrack_netlink`.
+  On a host that locks module loading, list `nf_conntrack_netlink` in a file
+  under `/etc/modules-load.d/` and reboot.
+
+Fix the cause, then restart sandboxd: the boot flushes the owed ports, the
+file goes away, and the gauge drops to 0. A host where conntrack is off
+(no `/proc/sys/net/netfilter/nf_conntrack_count`) has nothing to flush and
+does not raise this alert. Do not delete the file by hand while the cause is
+still there.
 
 ## Secret Failure Checks
 

@@ -131,6 +131,7 @@ type Forwarder struct {
 	owed       map[int]bool
 	owedPath   string // PersistOwed's file, "" to keep the set in memory only
 	owedSaved  bool   // the file holds a set (so an empty set removes it)
+	owedOnDisk string // what the file holds, so an unchanged set is not written again
 	owedNoted  int    // this forwarder's share of the gauge
 	log        *slog.Logger
 	owedLogged time.Time // the last failed-retry line
@@ -351,6 +352,9 @@ func (f *Forwarder) Set(hp int, t *Target) error {
 		f.mu.Unlock()
 		return err
 	}
+	if t == nil {
+		f.oweAheadLocked(hp)
+	}
 	// Each rule is forgotten as it goes, so a delete that fails half way
 	// leaves only the rules still there for the retry to delete.
 	for rules := f.foreign[hp]; len(rules) > 0; rules = rules[1:] {
@@ -382,7 +386,6 @@ func (f *Forwarder) Set(hp int, t *Target) error {
 		f.mu.Unlock()
 		return err
 	}
-	f.oweLocked(hp)
 	f.mu.Unlock()
 	if f.flush == nil {
 		return nil
@@ -428,12 +431,14 @@ func (f *Forwarder) Remove(hp int) error {
 	f.mu.Lock()
 	cur, ok := f.rules[hp]
 	if ok {
+		f.oweAheadLocked(hp)
 		if err := f.deleteRulesLocked(hp, cur); err != nil {
+			// Still owed: some rules may be gone, and the retry deletes
+			// the rest and flushes.
 			f.mu.Unlock()
 			return err
 		}
 		delete(f.rules, hp)
-		f.oweLocked(hp)
 	}
 	owed := f.owed[hp]
 	f.mu.Unlock()
@@ -499,7 +504,6 @@ func (f *Forwarder) Clear() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.deleteUndesiredLocked(nil, true); err != nil {
-		f.settleOwedLocked() // the ports whose rules went before the failure
 		return err
 	}
 	f.rules = map[int]Target{}
@@ -509,7 +513,6 @@ func (f *Forwarder) Clear() error {
 
 func (f *Forwarder) reconcileLocked(desired map[int]Target) error {
 	if err := f.deleteUndesiredLocked(desired, false); err != nil {
-		f.settleOwedLocked() // the ports whose rules went before the failure
 		return err
 	}
 	next := make(map[int]Target, len(desired))
@@ -519,7 +522,7 @@ func (f *Forwarder) reconcileLocked(desired map[int]Target) error {
 			return err
 		}
 		next[hp] = t
-		// Wanted again: its flows are the target's, never flushed.
+		// Wanted again: never flushed (owed.go says why).
 		delete(f.owed, hp)
 	}
 	f.rules = next
@@ -529,12 +532,18 @@ func (f *Forwarder) reconcileLocked(desired map[int]Target) error {
 }
 
 // deleteUndesiredLocked deletes every rule of ours that desired does not
-// hold, and owes a flush to each host port that is not desired as its
-// rules go, so a delete that fails half way still owes the ports it
-// removed rules for. With skipMissing, a chain that does not exist is
-// skipped (Clear); otherwise the chains were just ensured, and listing one
-// that is gone fails.
+// hold. It lists the three chains first, owes a flush to every host port
+// that is not desired and has rules to go (write-ahead, so a delete that
+// fails half way or a crash still leaves them owed), then deletes. With
+// skipMissing, a chain that does not exist is skipped (Clear); otherwise
+// the chains were just ensured, and listing one that is gone fails.
 func (f *Forwarder) deleteUndesiredLocked(desired map[int]Target, skipMissing bool) error {
+	type stale struct {
+		table, chain, rule string
+		spec               []string
+	}
+	var dels []stale
+	var gone []int
 	for _, c := range []struct{ table, chain string }{{"nat", ChainNAT}, {"nat", ChainPost}, {"filter", ChainFwd}} {
 		if skipMissing {
 			ok, err := f.b.ChainExists(c.table, c.chain)
@@ -561,12 +570,16 @@ func (f *Forwarder) deleteUndesiredLocked(desired map[int]Target, skipMissing bo
 			if t, ok := desired[hp]; ok && ruleMatches(c.chain, spec, hp, t) {
 				continue
 			}
-			if err := f.b.Delete(c.table, c.chain, spec...); err != nil {
-				return fmt.Errorf("hostport: delete stale %s/%s %q: %w", c.table, c.chain, r, err)
-			}
+			dels = append(dels, stale{c.table, c.chain, r, spec})
 			if _, keep := desired[hp]; !keep {
-				f.oweLocked(hp)
+				gone = append(gone, hp)
 			}
+		}
+	}
+	f.oweAheadLocked(gone...)
+	for _, d := range dels {
+		if err := f.b.Delete(d.table, d.chain, d.spec...); err != nil {
+			return fmt.Errorf("hostport: delete stale %s/%s %q: %w", d.table, d.chain, d.rule, err)
 		}
 	}
 	return nil
