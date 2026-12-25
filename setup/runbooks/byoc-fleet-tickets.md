@@ -44,7 +44,16 @@ events name the settings that differ, never their values. During a key
 change:
 
 1. Add `ticketKeyNext`.
-2. Wait until `CellLimitsInSync` is `True`.
+2. Wait until `CellLimitsInSync` is `True` for your edit: its
+   `observedGeneration` must equal the AerolCluster's
+   `metadata.generation`. Right after the edit, the condition can still
+   say `True` for the old spec, until the operator reads the edit. This
+   prints the three values. The first two must match, and the last must
+   be `True`:
+
+   ```bash
+   kubectl -n <namespace> get aerolcluster <name> -o jsonpath='{.metadata.generation} {.status.conditions[?(@.type=="CellLimitsInSync")].observedGeneration} {.status.conditions[?(@.type=="CellLimitsInSync")].status}{"\n"}'
+   ```
 3. Move the fleet manager to the new key.
 4. Make it `ticketKey`, and clear `ticketKeyNext`. That restarts the
    servers once more.

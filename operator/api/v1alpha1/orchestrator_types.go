@@ -365,8 +365,10 @@ type FleetTicketSpec struct {
 	TicketKey string `json:"ticketKey,omitempty"`
 	// TicketKeyNext is the key a KMS rotation moves to. The servers take
 	// both while both are set: add it, wait until CellLimitsInSync is
-	// True (every server restarted with it), move the fleet manager to
-	// it, then make it TicketKey. One of the two keys is needed.
+	// True with its observedGeneration equal to metadata.generation
+	// (every server restarted with it; right after the edit it can still
+	// say True for the old spec), move the fleet manager to it, then make
+	// it TicketKey. One of the two keys is needed.
 	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	TicketKeyNext string `json:"ticketKeyNext,omitempty"`

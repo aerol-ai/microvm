@@ -1786,8 +1786,11 @@ the settings (`settings=sha256:…`), not the settings.
 An edit that changes nothing a server reads restarts nothing. An empty
 list counts the same as no list, and an empty key the same as no key.
 
-For a fleet key change, wait until `CellLimitsInSync` is `True` before
-the fleet manager moves to the new key. See
+For a fleet key change, wait until `CellLimitsInSync` is `True`, with
+its `observedGeneration` equal to the AerolCluster's
+`metadata.generation`, before the fleet manager moves to the new key.
+Right after the edit, the condition can still say `True` for the old
+spec. See
 [byoc-fleet-tickets.md](byoc-fleet-tickets.md).
 
 ### Trial end

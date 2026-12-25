@@ -1025,8 +1025,10 @@ cluster:
         ticketKey: ""
         # The key a KMS rotation moves to. The servers take both while
         # both are set: add it, wait until the AerolCluster's
-        # CellLimitsInSync is True, move the fleet manager to it, then
-        # make it ticketKey.
+        # CellLimitsInSync is True with its observedGeneration equal to
+        # the AerolCluster's metadata.generation (right after the edit it
+        # can still say True for the old spec), move the fleet manager to
+        # it, then make it ticketKey.
         ticketKeyNext: ""
   # The Kubernetes agent-sandbox API (C17; docs: Kubernetes API): the
   # gateways serve agents.x-k8s.io/v1beta1 Sandbox, so `kubectl get
