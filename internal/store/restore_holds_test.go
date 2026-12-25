@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -223,6 +224,89 @@ func TestRestoreHoldsAndIDCommitTogether(t *testing.T) {
 	if _, err := st.ConfirmCellGenerationReset(ctx, "gen-b", "7", time.Now(), CellGenerationReset{Hold: true, CarryBase: &CellGenerationCarryBase{}}); err == nil {
 		t.Fatal("a carry base with no cut was stored")
 	}
+}
+
+// The holds fail closed: a reset whose carry base cannot be written
+// confirms nothing and holds nothing; a hold row the store never writes
+// fails the reads and the open; a guard that cannot probe or close a hold
+// refuses the delete; and the set ignores an empty add.
+func TestRestoreHoldStoreErrors(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	planted := func(t *testing.T, st *Store, table, when string) {
+		t.Helper()
+		if _, err := st.db.ExecContext(ctx, `CREATE TRIGGER planted_`+table+` BEFORE `+when+` ON `+table+` BEGIN SELECT RAISE(ABORT, 'planted'); END`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("the carry base in a reset", func(t *testing.T) {
+		st := restoreHoldStore(t)
+		planted(t, st, "cell_generation_carry_base", "INSERT")
+		if _, err := st.ConfirmCellGenerationReset(ctx, "gen-b", "7", now, CellGenerationReset{Hold: true, CarryBase: &CellGenerationCarryBase{Cut: "3"}}); err == nil {
+			t.Fatal("a reset with a failed base write went ahead")
+		}
+		if g, _, _ := st.CellGeneration(ctx); g.ID != "gen-a" {
+			t.Fatalf("a failed reset confirmed %q", g.ID)
+		}
+		if holds, err := st.OpenRestoreHolds(ctx); err != nil || len(holds) != 0 || st.CellHeld("sb-live") {
+			t.Fatalf("a failed reset left holds: %+v, %v", holds, err)
+		}
+	})
+	t.Run("a row with no id", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "state.db")
+		st, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.db.ExecContext(ctx, `INSERT INTO restore_holds (sandbox_id, generation_to, held_at) VALUES (NULL, 'gen-b', ?)`, now.UTC()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.OpenRestoreHolds(ctx); err == nil {
+			t.Fatal("a hold with no id read as fine")
+		}
+		_ = st.Close()
+		if st, err := Open(path); err == nil || !strings.Contains(err.Error(), "load restore holds") {
+			if st != nil {
+				_ = st.Close()
+			}
+			t.Fatalf("an open over a hold with no id = %v", err)
+		}
+	})
+	t.Run("a guard with no table", func(t *testing.T) {
+		st := restoreHoldStore(t)
+		if _, err := st.ConfirmCellGenerationReset(ctx, "gen-b", "7", now, CellGenerationReset{Hold: true}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.db.ExecContext(ctx, `DROP TABLE restore_holds`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.DeleteLifetime(WithCellLocalDecision(ctx, "timer"), "sb-live", "inc-sb-live"); err == nil || !strings.Contains(err.Error(), "check restore holds") {
+			t.Fatalf("a delete the guard cannot probe = %v", err)
+		}
+		if err := st.DeleteClusterSecretRowsForIncarnation(ctx, "sb-live", "inc-sb-live"); err == nil || !strings.Contains(err.Error(), "check restore holds") {
+			t.Fatalf("a secrets step the guard cannot probe = %v", err)
+		}
+	})
+	t.Run("a close that fails", func(t *testing.T) {
+		st := restoreHoldStore(t)
+		if _, err := st.ConfirmCellGenerationReset(ctx, "gen-b", "7", now, CellGenerationReset{Hold: true}); err != nil {
+			t.Fatal(err)
+		}
+		planted(t, st, "restore_holds", "UPDATE")
+		if removed, err := st.DeleteLifetime(WithCellLocalDecision(ctx, "timer"), "sb-live", "inc-sb-live"); err == nil || removed || !strings.Contains(err.Error(), "close restore hold") {
+			t.Fatalf("a delete whose hold cannot close = %v, %v", removed, err)
+		}
+		if !st.CellHeld("sb-live") {
+			t.Fatal("a failed close let the hold go")
+		}
+	})
+	t.Run("an empty add", func(t *testing.T) {
+		var h cellHolds
+		h.add("sb-x", cellHoldCutoff, 0)
+		if h.held("sb-x") {
+			t.Fatal("an add of 0 held the id")
+		}
+	})
 }
 
 func TestRestoreHoldsSurviveAReopen(t *testing.T) {

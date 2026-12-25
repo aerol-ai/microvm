@@ -13,6 +13,7 @@ import (
 	"github.com/hashicorp/raft"
 
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 func restoredConfirmCmd(node, gen string, rows ...RestoredPlacementRow) command {
@@ -211,6 +212,37 @@ func TestConfirmRestoredPlacementsThroughRaft(t *testing.T) {
 	}
 	if err := c.admitRestoredConfirm(cmd); !errors.Is(err, ErrClusterVersion) {
 		t.Fatalf("forwarded: %v", err)
+	}
+	if err := c.ApplyEncoded(ContextWithApplyPeer(ctx, c.nodeID, nil), payload); !errors.Is(err, ErrClusterVersion) {
+		t.Fatalf("a forwarded payload: %v", err)
+	}
+}
+
+// putFailsRecoveryStore reads as the store it wraps and refuses every write.
+type putFailsRecoveryStore struct{ placementRecoveryStore }
+
+func (putFailsRecoveryStore) Put(string, placementRecovery) (string, error) {
+	return "", errors.New("forced put failure")
+}
+
+// A row the apply cannot store fails the op, on every replica the same
+// way: the recovery store is part of the FSM's state.
+func TestConfirmRestoredPlacementsStoreFailure(t *testing.T) {
+	a, b := genID('a'), genID('b')
+	f := newPlacementFSM()
+	if got := applyDenyLogAt(t, f, 1, command{Op: opPlace, SandboxID: "sb-spec", OwnerNodeID: "wkr-1", IncarnationID: "inc-1",
+		Spec: &models.CreateSandboxRequest{Image: "x"}}); got != nil {
+		t.Fatalf("place: %v", got)
+	}
+	applyDenyLogAt(t, f, 2, genChangeCmd(genBoot(a)))
+	applyDenyLogAt(t, f, 3, genChangeCmd(genRestore(b, a, 1)))
+	if f.recoveryStore == nil {
+		t.Fatal("the FSM has no recovery store to wrap")
+	}
+	f.recoveryStore = putFailsRecoveryStore{f.recoveryStore}
+	got := applyDenyLogAt(t, f, 4, restoredConfirmCmd("wkr-1", b, RestoredPlacementRow{SandboxID: "sb-spec", IncarnationID: "inc-1", Version: 1}))
+	if err, ok := got.(error); !ok || !strings.Contains(err.Error(), "forced put failure") {
+		t.Fatalf("a confirm the store refuses = %v", got)
 	}
 }
 
