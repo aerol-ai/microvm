@@ -316,14 +316,14 @@ func TestActionLogGapMarkerOnceExporting(t *testing.T) {
 	}
 	// The clear is the customer's; its event pushes one more out, into
 	// the marker, before Exporting goes.
-	if got := a.apply(alClear("oidc", "we moved the export")); got != (actionLogClearResult{Changed: true}) {
+	if got := a.apply(alClear(ActionLogActorGateway, "we moved the export")); got != (actionLogClearResult{Changed: true}) {
 		t.Fatalf("clear = %v", got)
 	}
 	p = a.page()
 	if m := p.Events[0]; m.GapTo != 8 || p.GapEvents != 6 || p.Exporting || actionLogWarningGauge.Value() != 0 {
 		t.Fatalf("after the clear: marker %+v gap %d exporting %v", m, p.GapEvents, p.Exporting)
 	}
-	if e := a.f.actionLog.Events[len(a.f.actionLog.Events)-1]; e.Action != ActionLogExportingCleared || e.Actor != "carol" || e.ActorKind != "oidc" ||
+	if e := a.f.actionLog.Events[len(a.f.actionLog.Events)-1]; e.Action != ActionLogExportingCleared || e.Actor != "carol" || e.ActorKind != ActionLogActorGateway ||
 		e.Reason != "we moved the export" || e.Phase != ActionLogPhaseInApply {
 		t.Fatalf("clear event = %+v", e)
 	}
@@ -385,11 +385,12 @@ func TestActionLogConfirm(t *testing.T) {
 	}
 }
 
-// TestActionLogClearIsTheCustomers: only the customer's own credential
-// clears Exporting, with a name and a reason; a credential Aerol holds or
-// acts as on a remote cell is refused. A clear with Exporting off changes
+// TestActionLogOnlyTheGatewayClears: only the customer's gateway clears
+// Exporting, with a name and a reason. Every other actor kind is refused,
+// the customer's scoped tokens and sign-ins too, so a later route cannot
+// widen who may turn gap markers off. A clear with Exporting off changes
 // nothing and writes nothing.
-func TestActionLogClearIsTheCustomers(t *testing.T) {
+func TestActionLogOnlyTheGatewayClears(t *testing.T) {
 	for _, tc := range []struct {
 		name, kind, reason string
 		actor              string
@@ -401,11 +402,18 @@ func TestActionLogClearIsTheCustomers(t *testing.T) {
 		{"a loop", "system", "why", "system:x", ErrActionLogClearRefused},
 		{"the managed control plane", "controlplane", "why", "cp", ErrActionLogClearRefused},
 		{"a user of the cell's Kubernetes", "kubernetes", "why", "kubernetes:x", ErrActionLogClearRefused},
+		// Aerol's operator token can mint a scoped token on a cell it runs,
+		// and the clear needs no sign-in through the cell.
+		{"a scoped token", "token", "why", "carol", ErrActionLogClearRefused},
+		{"a sign-in", "oidc", "why", "carol", ErrActionLogClearRefused},
+		{"a sandbox key", "sandbox_key", "why", "carol", ErrActionLogClearRefused},
+		{"a sandbox token", "sandbox_token", "why", "carol", ErrActionLogClearRefused},
+		{"a kind close to the gateway's", " gateway", "why", "carol", ErrActionLogClearRefused},
+		{"the gateway kind in capitals", "Gateway", "why", "carol", ErrActionLogClearRefused},
 		{"no kind", "", "why", "carol", ErrActionLogEvent},
-		{"no actor", "token", "why", " ", ErrActionLogEvent},
-		{"no reason", "token", " ", "carol", ErrActionLogEvent},
-		{"the customer's token", "token", "export moved", "carol", nil},
-		{"the customer's sign-in", "oidc", "export moved", "carol", nil},
+		{"no actor", ActionLogActorGateway, "why", " ", ErrActionLogEvent},
+		{"no reason", ActionLogActorGateway, " ", "carol", ErrActionLogEvent},
+		{"the customer's gateway", ActionLogActorGateway, "export moved", "gw-eu-1", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := newALApplier(t)

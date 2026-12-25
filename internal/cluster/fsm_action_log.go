@@ -13,8 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/aerol-ai/microvm/pkg/controlplane"
 )
 
 // The Aerol action log's outbox (plans/managed-sandbox-plane.md Phase 4g,
@@ -51,9 +49,10 @@ import (
 // early warning (aerolvm_action_log_outbox_warning) while there is still
 // time to fix the export.
 //
-// Only the customer's side clears Exporting (kind clear_exporting), never
-// a credential Aerol holds: with Exporting off an overflow drops events
-// with no marker. The clear is an event itself.
+// Only the customer's own gateway clears Exporting (kind clear_exporting,
+// actor kind ActionLogActorGateway), never any other credential: with
+// Exporting off an overflow drops events with no marker. The clear is an
+// event itself.
 //
 // Who writes. Only a remote cell (it serves the link) writes events; a
 // flat cluster's outbox stays empty. Nothing is written until every server
@@ -123,10 +122,19 @@ const (
 	// ActionLogGap is a gap marker: Seq through GapTo were dropped before
 	// any gateway confirmed them.
 	ActionLogGap = "action_log.gap"
-	// ActionLogExportingCleared is the customer's clear of Exporting.
+	// ActionLogExportingCleared is the customer's gateway's clear of
+	// Exporting.
 	ActionLogExportingCleared = "action_log.exporting.clear"
 	// ActionLogBrakeRelease is the brake's manual release (brake.go).
 	ActionLogBrakeRelease = "cluster.brake.release"
+
+	// ActionLogActorGateway is the one actor kind that may clear Exporting:
+	// the customer's own gateway, sending the clear as a gateway op from
+	// the customer's gateway config over the link (part B sets it from the
+	// link's identity). Every other kind is refused, the customer's scoped
+	// tokens and sign-ins too: on a cell Aerol runs, Aerol's operator token
+	// can mint a scoped token, and no sign-in through the cell is needed.
+	ActionLogActorGateway = "gateway"
 
 	actionLogSystemActor = "system"
 )
@@ -141,9 +149,9 @@ var (
 	// ErrActionLogConfirm is a confirm of a sequence number that is not the
 	// end of an event the outbox holds.
 	ErrActionLogConfirm = errors.New("cluster: the action log holds no such event")
-	// ErrActionLogClearRefused is a clear of Exporting by a credential the
-	// customer does not hold.
-	ErrActionLogClearRefused = errors.New("cluster: only the customer's side clears the action log's export")
+	// ErrActionLogClearRefused is a clear of Exporting by any actor kind but
+	// the customer's gateway (ActionLogActorGateway).
+	ErrActionLogClearRefused = errors.New("cluster: only the customer's gateway clears the action log's export")
 
 	actionLogEventsGauge    = expvar.NewInt("aerolvm_action_log_outbox_events")
 	actionLogBytesGauge     = expvar.NewInt("aerolvm_action_log_outbox_bytes")
@@ -175,9 +183,9 @@ type ActionLogEvent struct {
 	Phase  string    `json:"phase"`
 	Action string    `json:"action"`
 	Actor  string    `json:"actor"`
-	// ActorKind is the actor's credential kind (controlplane.PrincipalKind):
-	// fleet_ticket for Aerol's fleet manager, token or oidc for the
-	// customer's people. AssertedBy is a name the credential only claims,
+	// ActorKind is the actor's credential kind (controlplane.PrincipalKind,
+	// or ActionLogActorGateway): fleet_ticket for Aerol's fleet manager,
+	// gateway for the customer's gateway. AssertedBy is a name the credential only claims,
 	// such as the person a fleet ticket names.
 	ActorKind  string   `json:"actor_kind,omitempty"`
 	AssertedBy string   `json:"asserted_by,omitempty"`
@@ -330,19 +338,15 @@ func boundActionLogEvent(e ActionLogEvent) ActionLogEvent {
 	return e
 }
 
-// customerActorKind reports whether a credential of this kind is the
-// customer's own, so it may clear Exporting: a scoped token or a sign-in
-// from the customer's identity provider. Every other kind is one Aerol
-// holds or can act as on a remote cell (the fleet ticket, the operator
-// token, the cell's nodes, its loops, the managed control plane, the
-// Kubernetes users of the cell's own cluster), or one that never acts as
-// an admin.
-func customerActorKind(kind string) bool {
-	switch controlplane.PrincipalKind(strings.TrimSpace(kind)) {
-	case controlplane.PrincipalToken, controlplane.PrincipalOIDC:
-		return true
-	}
-	return false
+// actionLogClearAllowed reports whether an actor of this kind may clear
+// Exporting: the customer's gateway only, matched exactly. A later route
+// must not widen this: every other kind is one Aerol holds or can mint on
+// a cell it runs (the fleet ticket, the operator token and the scoped
+// tokens it mints, the cell's nodes, its loops, the managed control
+// plane, the Kubernetes users of the cell's own cluster), or a sign-in
+// the clear does not need.
+func actionLogClearAllowed(kind string) bool {
+	return kind == ActionLogActorGateway
 }
 
 // applyActionLogLocked applies opActionLog.
@@ -483,8 +487,9 @@ func (f *placementFSM) confirmActionLogLocked(through uint64, head string) inter
 
 // clearActionLogExportingLocked is the customer's clear of Exporting:
 // after it, events past the cap roll off with no gap marker. It needs the
-// customer's own credential, a name and a reason, and writes its event
-// before it clears, so an overflow it causes still leaves a marker.
+// customer's gateway (actionLogClearAllowed), a name and a reason, and
+// writes its event before it clears, so an overflow it causes still
+// leaves a marker.
 func (f *placementFSM) clearActionLogExportingLocked(by *ActionLogEvent, index uint64) interface{} {
 	if by == nil || strings.TrimSpace(by.Actor) == "" || strings.TrimSpace(by.ActorKind) == "" {
 		return fmt.Errorf("%w: a clear needs the name and credential of who asks", ErrActionLogEvent)
@@ -492,7 +497,7 @@ func (f *placementFSM) clearActionLogExportingLocked(by *ActionLogEvent, index u
 	if strings.TrimSpace(by.Reason) == "" {
 		return fmt.Errorf("%w: a clear needs a reason", ErrActionLogEvent)
 	}
-	if !customerActorKind(by.ActorKind) {
+	if !actionLogClearAllowed(by.ActorKind) {
 		return fmt.Errorf("%w (credential kind %q)", ErrActionLogClearRefused, by.ActorKind)
 	}
 	if !f.actionLog.Exporting {
