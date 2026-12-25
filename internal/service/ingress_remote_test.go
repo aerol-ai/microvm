@@ -134,6 +134,17 @@ func TestRemoteGatewayRouteResponderUsesItsOwnGossip(t *testing.T) {
 			t.Errorf("%s = %v, %v; want %s", sni, got, err, want)
 		}
 	}
+	// The host router gets the same rule (pkg/daemon hostRoutes): an owner
+	// the responder sent to the local router is one this places nowhere.
+	if r.OwnerHost == nil {
+		t.Fatal("a remote-mode gateway's routing has no OwnerHost for the host router")
+	}
+	if host, ok := r.OwnerHost("w-1"); !ok || host != "10.0.0.7" {
+		t.Errorf("OwnerHost(w-1) = %q, %v; want the gossiped 10.0.0.7", host, ok)
+	}
+	if host, ok := r.OwnerHost("orch-1"); ok {
+		t.Errorf("OwnerHost(orch-1) = %q; a node the cell names is no worker here", host)
+	}
 }
 
 // Round 2 P0-C end to end into Caddy: the probe got a preview route and a

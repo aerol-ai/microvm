@@ -30,7 +30,15 @@ func (f *fakeRoutingService) StartIngressProxyRouting(_ context.Context, opts se
 	if f.startErr != nil {
 		return nil, f.startErr
 	}
-	return &service.IngressRouting{Owner: routedns.NewOwnerTable(), SelfNodeID: "n1", ClusterMode: true}, nil
+	return &service.IngressRouting{Owner: routedns.NewOwnerTable(), SelfNodeID: "n1", ClusterMode: true, OwnerHost: fakeOwnerHost}, nil
+}
+
+// fakeOwnerHost is the routing's own gossip rule: only w1 is placed.
+func fakeOwnerHost(id string) (string, bool) {
+	if id == "w1" {
+		return "10.0.0.7", true
+	}
+	return "", false
 }
 
 func (f *fakeRoutingService) CommitIngressProxyRouting(_ context.Context, _ *service.IngressRouting, owner bool) error {
@@ -106,6 +114,12 @@ func TestIngressRoutingBootMatrix(t *testing.T) {
 			if b.engaged() {
 				if hr := b.hostRoutes(); hr == nil || hr.Owner == nil || hr.SelfNodeID != "n1" || !hr.ClusterMode {
 					t.Fatalf("host routes = %+v", hr)
+				}
+				// The host router asks the same gossip as the responder.
+				if hr := b.hostRoutes(); hr.OwnerHost == nil {
+					t.Fatal("host routes lost the routing's OwnerHost")
+				} else if host, ok := hr.OwnerHost("w1"); !ok || host != "10.0.0.7" {
+					t.Fatalf("host routes OwnerHost(w1) = %q, %v; want the routing's own", host, ok)
 				}
 			}
 			b.commit(context.Background(), &svc, true)

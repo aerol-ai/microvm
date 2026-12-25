@@ -143,6 +143,7 @@ func (b *ingressRoutingBoot) hostRoutes() *ingressproxy.HostRoutes {
 		Ingress:     b.routing.Ingress,
 		SelfNodeID:  b.routing.SelfNodeID,
 		ClusterMode: b.routing.ClusterMode,
+		OwnerHost:   b.routing.OwnerHost,
 	}
 }
 
