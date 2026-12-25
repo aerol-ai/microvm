@@ -50,6 +50,11 @@ type Store struct {
 	// one caller at a time under schemaMu.
 	migrations []schemaMigration
 	schemaMu   sync.Mutex
+
+	// holds is the in-memory copy of every id the cell has not decided
+	// yet (cell_holds.go): what cellHeld reads, and what makes the store
+	// guard free while no id is held.
+	holds cellHolds
 }
 
 // SetSecretCipher configures at-rest toolbox-token sealing. Production wiring
@@ -1281,7 +1286,15 @@ func openWith(path string, secretCipher *secrets.Cipher, newer []schemaMigration
 		rdb.SetMaxIdleConns(sqliteReadConns)
 	}
 
-	return &Store{db: db, rdb: rdb, secretCipher: secretCipher, migrations: schema}, nil
+	st := &Store{db: db, rdb: rdb, secretCipher: secretCipher, migrations: schema}
+	if err := st.loadCellHolds(context.Background()); err != nil {
+		if rdb != db {
+			rdb.Close()
+		}
+		db.Close()
+		return nil, err
+	}
+	return st, nil
 }
 
 const legacySecretMigrationBatchSize = 256
@@ -3950,6 +3963,12 @@ func (s *Store) deleteSandboxRow(ctx context.Context, id, incarnationID string, 
 		return false, fmt.Errorf("begin delete sandbox: %w", err)
 	}
 	defer tx.Rollback()
+	// The cell guard first: a held id goes only with the act token, and
+	// then its open journal rows close in this same transaction.
+	closedHolds, err := s.cellGuardTx(ctx, tx, id)
+	if err != nil {
+		return false, err
+	}
 	// WHERE is required before the upsert clause of an INSERT ... SELECT.
 	// The EXISTS keeps a delete that will not match from writing ledger
 	// rows for another lifetime's attachments.
@@ -3985,6 +4004,7 @@ func (s *Store) deleteSandboxRow(ctx context.Context, id, incarnationID string, 
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("commit delete sandbox: %w", err)
 	}
+	s.releaseCellHolds(id, closedHolds)
 	return true, nil
 }
 
@@ -7185,8 +7205,20 @@ func (s *Store) DeleteClusterSecretRowsForIncarnation(ctx context.Context, sandb
 		return errors.New("delete cluster secret rows: incarnation_id is required")
 	}
 	ref := secrets.FormatRef(sandboxID, incarnationID, secrets.RefVersion)
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM cluster_secrets WHERE sandbox_id = ? AND ref = ?`, sandboxID, ref); err != nil {
+	// A transaction only so the cell guard and the delete see one state.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin delete cluster secret lifecycle rows: %w", err)
+	}
+	defer tx.Rollback()
+	if err := s.cellRefuseTx(ctx, tx, sandboxID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM cluster_secrets WHERE sandbox_id = ? AND ref = ?`, sandboxID, ref); err != nil {
 		return fmt.Errorf("delete cluster secret lifecycle rows: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit delete cluster secret lifecycle rows: %w", err)
 	}
 	return nil
 }
@@ -7713,6 +7745,9 @@ func (s *Store) DeleteClusterSecretsOriginatorWithOutbox(ctx context.Context, sa
 		return 0, fmt.Errorf("begin delete cluster secrets originator: %w", err)
 	}
 	defer tx.Rollback()
+	if err := s.cellRefuseTx(ctx, tx, sandboxID); err != nil {
+		return 0, err
+	}
 	now := time.Now().UTC()
 	generation, err = nextClusterSecretDeleteGenerationTx(ctx, tx, sandboxID, incarnationID)
 	if err != nil {

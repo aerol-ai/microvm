@@ -47,6 +47,9 @@ func (s *Service) noteReapSkipped(pass, id string) {
 // row is read again under the lock, so a destroy that finished first, or
 // a create of the id since, leaves nothing to reap.
 func (s *Service) reapGoneSandbox(ctx context.Context, sandbox *models.Sandbox) error {
+	if err := s.cellTeardownGate(ctx, sandbox.ID, "reap gone"); err != nil {
+		return err
+	}
 	unlock, ok := s.destroyLocks.tryLock(sandbox.ID)
 	if !ok {
 		s.noteReapSkipped(reapSkipGone, sandbox.ID)
