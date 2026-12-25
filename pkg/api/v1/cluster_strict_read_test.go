@@ -30,10 +30,18 @@ func (c *strictLeaderStubCluster) StrictLeaderRead(context.Context) error {
 	return c.strictErr
 }
 
+// PlacementsByIDs is the leader's copy across the end of an apply stall:
+// node-x (the owner before a failover's move) until a strict barrier has
+// passed, node-n after it. So a strict answer read before its barrier names
+// node-x.
 func (c *strictLeaderStubCluster) PlacementsByIDs(ids []string) map[string]cluster.Placement {
+	owner := "node-x"
+	if c.asked > 0 && c.strictErr == nil {
+		owner = "node-n"
+	}
 	out := map[string]cluster.Placement{}
 	for _, id := range ids {
-		out[id] = cluster.Placement{SandboxID: id, OwnerNodeID: "node-n"}
+		out[id] = cluster.Placement{SandboxID: id, OwnerNodeID: owner}
 	}
 	return out
 }
@@ -94,8 +102,8 @@ func TestClusterInternalPlacementsByIDsStrictRead(t *testing.T) {
 			if strict.Strict != tc.wantStrict {
 				t.Fatalf("answer %s: strict = %v, want %v", rr.Body.String(), strict.Strict, tc.wantStrict)
 			}
-			if tc.wantStrict && strict.Placements["sb-x"].OwnerNodeID == "" {
-				t.Fatalf("a strict answer without the row: %s", rr.Body.String())
+			if tc.wantStrict && strict.Placements["sb-x"].OwnerNodeID != "node-n" {
+				t.Fatalf("a strict answer not read after its barrier: %s", rr.Body.String())
 			}
 		})
 	}

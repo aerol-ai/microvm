@@ -24,8 +24,10 @@ type strictReadCluster struct {
 	*cluster.Noop
 	first, strict       map[string]cluster.Placement
 	firstErr, strictErr error
-	firstAsked          int
-	strictAsked         [][]string
+	// strictErrOnce: only the first strict read fails with strictErr.
+	strictErrOnce bool
+	firstAsked    int
+	strictAsked   [][]string
 }
 
 func newStrictReadCluster() *strictReadCluster {
@@ -39,7 +41,7 @@ func (c *strictReadCluster) AuthoritativePlacementsByIDs(_ context.Context, ids 
 
 func (c *strictReadCluster) StrictPlacementsByIDs(_ context.Context, ids []string) (map[string]cluster.Placement, error) {
 	c.strictAsked = append(c.strictAsked, slices.Clone(ids))
-	if c.strictErr != nil {
+	if c.strictErr != nil && (!c.strictErrOnce || len(c.strictAsked) == 1) {
 		return nil, c.strictErr
 	}
 	return pick(c.strict, ids), nil
@@ -305,12 +307,18 @@ func TestBeginDeleteFenceConfirmsNoPlacementWithAStrictRead(t *testing.T) {
 func TestDestroyUnplacedLocalSandboxAsksWithAStrictRead(t *testing.T) {
 	cases := []struct {
 		name      string
+		first     map[string]cluster.Placement
 		strict    map[string]cluster.Placement
 		strictErr error
+		once      bool
 		destroyed bool
 	}{
 		{name: "R1: the leader's apply loop stalls", strictErr: errR1ApplyStall},
 		{name: "R2: a leader replaced during a pause", strictErr: errR2Deposed},
+		// Only its own strict read fails; every later read finds the row
+		// placed here. Going on after that error would run the full delete
+		// of a placed sandbox, whose own checks then pass.
+		{name: "its strict read fails, later reads find it placed here", first: ownedBy("node-n", strictInc), strict: ownedBy("node-n", strictInc), strictErr: errR2Deposed, once: true},
 		{name: "the strict read finds a placement", strict: ownedBy("node-n", strictInc)},
 		{name: "the strict read finds none", destroyed: true},
 	}
@@ -321,9 +329,9 @@ func TestDestroyUnplacedLocalSandboxAsksWithAStrictRead(t *testing.T) {
 			svc, st, _ := newServiceRuntimeHarness(t, rt)
 			svc.cfg.EnableCluster = true
 			c := newStrictReadCluster()
-			// The leader read says "no placement" throughout: only the
-			// strict read decides.
-			c.strict, c.strictErr = tc.strict, tc.strictErr
+			// The leader read says "no placement" unless a row sets
+			// first: the unplaced destroy decides on the strict read.
+			c.first, c.strict, c.strictErr, c.strictErrOnce = tc.first, tc.strict, tc.strictErr, tc.once
 			svc.AttachCluster(c)
 			seedReplayRow(t, st, strictID, strictInc, time.Now().UTC().Add(-3*time.Hour))
 

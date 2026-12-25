@@ -91,6 +91,64 @@ func TestStrictReadRefusesWhileTheLeaderApplyLoopStalls(t *testing.T) {
 	}
 }
 
+// R1 with a short stall: it ends while the strict read waits on its
+// barrier. The read must take its answer from the copy after the barrier,
+// never before it: a copy read during the stall still names node-x, and the
+// barrier that then passes would hand that old owner back as strict.
+func TestStrictReadAnswersFromAfterItsBarrierWhenAStallEnds(t *testing.T) {
+	const id, inc = "sb-short-stall", "inc-sb-short-stall"
+	nodes := newWindowClusterWith(t, 20*time.Millisecond)
+	waitWindow(t, "a leader", func() bool { return windowLeader(nodes) != nil })
+	leader := windowLeader(nodes)
+	placeOnWindow(t, nodes, leader, id, inc)
+	c := &Cluster{nodeID: leader.id, fsm: leader.fsm, raft: &raftNode{raft: leader.r}}
+	ctx := context.Background()
+	if err := c.LeaderReadReady(ctx); err != nil {
+		t.Fatalf("latch the term: %v", err)
+	}
+
+	leader.applyGate.close()
+	moved := leader.r.Apply(failoverMove(t, id, inc), 0)
+	leader.applyGate.waitEntered(t)
+	for _, n := range nodes {
+		if n != leader {
+			waitWindow(t, "a follower to apply the move", func() bool { p, _ := n.fsm.get(id); return p.OwnerNodeID == "node-n" })
+			break
+		}
+	}
+	if p, _ := leader.fsm.get(id); p.OwnerNodeID != "node-x" {
+		t.Fatalf("the stall did not hold the leader's copy: owner %q", p.OwnerNodeID)
+	}
+
+	type answer struct {
+		got map[string]Placement
+		err error
+	}
+	done := make(chan answer, 1)
+	go func() {
+		got, err := c.StrictPlacementsByIDs(ctx, []string{id})
+		done <- answer{got, err}
+	}()
+	waitWindow(t, "the strict read to wait on its barrier", func() bool {
+		c.barrierMu.Lock()
+		defer c.barrierMu.Unlock()
+		return c.barrierRunning
+	})
+	// The stall ends while the barrier waits.
+	leader.applyGate.open()
+	select {
+	case a := <-done:
+		if a.err != nil || ownerIn(a.got, id) != "node-n" {
+			t.Fatalf("strict read across the end of a stall = %v, %v; want node-n", a.got, a.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the strict read never returned")
+	}
+	if err := moved.Error(); err != nil {
+		t.Fatalf("the move: %v", err)
+	}
+}
+
 // R2, a deposed leader after a pause. The old leader's leader loop stops in
 // a log write (a process pause: no lease check runs) and it is cut off. A
 // follower wins and commits the failover's move of sb-pause to node-n. The
