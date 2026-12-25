@@ -1,6 +1,8 @@
 // Package signedkey is one entry of a split cell's key sets: a public key
-// the data plane allows to sign sandbox tokens or cloud-identity tokens,
-// signed by the data ring (plans/managed-sandbox-plane.md Phase 4b, O1).
+// the data plane allows to sign sandbox tokens, cloud-identity tokens, or
+// the customer's approvals (API token records and identity-file versions),
+// signed by the data ring (plans/managed-sandbox-plane.md Phases 4b and 4i,
+// O1).
 //
 // In a cell split between Aerol's orchestrator and a customer's data plane,
 // the keys that sign tokens are made and held by the customer's gateways.
@@ -32,7 +34,7 @@
 // second way to write the same entry:
 //
 //	version     1 byte: 1
-//	use         1 byte: 1 sandbox token, 2 cloud identity
+//	use         1 byte: 1 sandbox token, 2 cloud identity, 3 approval
 //	generation  8 bytes: big-endian, 1 or more
 //	not after   8 bytes: Unix seconds, big-endian, signed; 0 for none
 //	key id      1-byte length, 1 to MaxKeyIDLen bytes
@@ -46,6 +48,13 @@
 //	                gateways' range (GatewayKeyIDBit)
 //	cloud identity  RSA, 2048 to 4096 bits, exponent 65537 (RS256); the
 //	                key id is the JWKS kid, base64url characters
+//	approval        Ed25519 (EdDSA); the key id is a canonical decimal
+//	                uint32 in the gateways' range, like a sandbox token's
+//
+// An approval key signs what only the customer may decide on a split cell:
+// API token records and identity-file versions (Phase 4i). Its own use
+// keeps it out of the sandbox-token key set, so it can never sign a
+// sandbox token, and a sandbox-token key can never sign an approval.
 //
 // Decode refuses anything Encode would not make: another version or use, a
 // field out of its range, DER that is not the key's one encoding, and bytes
@@ -63,6 +72,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -82,6 +92,9 @@ const (
 	// UseCloudIdentity: the key signs cloud-identity tokens, and the JWKS
 	// lists it.
 	UseCloudIdentity Use = 2
+	// UseApproval: the key signs API token records and identity-file
+	// approvals (signing.KindTokenRecord, signing.KindSignInApproval).
+	UseApproval Use = 3
 )
 
 func (u Use) String() string {
@@ -90,6 +103,8 @@ func (u Use) String() string {
 		return "sandbox-token"
 	case UseCloudIdentity:
 		return "cloud-identity"
+	case UseApproval:
+		return "approval"
 	}
 	return "use-" + strconv.Itoa(int(u))
 }
@@ -139,15 +154,16 @@ var (
 type Entry struct {
 	Use Use
 	// KeyID is the id the key's tokens name: a sandbox token's kid in
-	// decimal, or the JWKS kid.
+	// decimal, or the JWKS kid. An approval key's is a decimal kid in the
+	// same range as a sandbox token's.
 	KeyID string
 	// Generation is the key set's generation, 1 or more.
 	Generation uint64
 	// NotAfter ends a key on its way out: from then on nothing it signed
 	// checks. Zero for a live key. Whole seconds.
 	NotAfter time.Time
-	// Public is an ed25519.PublicKey for a sandbox-token key and an
-	// *rsa.PublicKey for a cloud-identity key.
+	// Public is an ed25519.PublicKey for a sandbox-token or an approval
+	// key and an *rsa.PublicKey for a cloud-identity key.
 	Public crypto.PublicKey
 }
 
@@ -170,7 +186,17 @@ func (e Entry) TokenKeyID() (kid uint32, ok bool) {
 	if e.Use != UseSandboxToken {
 		return 0, false
 	}
-	n, err := parseTokenKeyID(e.KeyID)
+	n, err := parseGatewayKeyID(e.Use, e.KeyID)
+	return n, err == nil
+}
+
+// GatewayKeyID is the kid of a key a gateway makes: a sandbox-token or an
+// approval entry's. ok is false for a cloud-identity entry.
+func (e Entry) GatewayKeyID() (kid uint32, ok bool) {
+	if e.Use != UseSandboxToken && e.Use != UseApproval {
+		return 0, false
+	}
+	n, err := parseGatewayKeyID(e.Use, e.KeyID)
 	return n, err == nil
 }
 
@@ -245,6 +271,14 @@ func Sign(ring crypto.Signer, e Entry) ([]byte, error) {
 // refuses an entry for any use but use. It checks no generation and no
 // NotAfter: those are the reader's, which holds the set.
 func Verify(ring signing.KeySet, use Use, signed []byte) (Entry, string, error) {
+	return VerifyFor(ring, []Use{use}, signed)
+}
+
+// VerifyFor is Verify for a reader that files entries of more than one use
+// apart (a data node holds sandbox-token and approval keys from one
+// answer): one signature check, and an entry whose use is not in uses is
+// refused, as Verify refuses one.
+func VerifyFor(ring signing.KeySet, uses []Use, signed []byte) (Entry, string, error) {
 	p, root, err := signing.Verify(ring, signing.KindSigningKey, signed)
 	if err != nil {
 		return Entry{}, "", fmt.Errorf("signed key: %w", err)
@@ -253,8 +287,8 @@ func Verify(ring signing.KeySet, use Use, signed []byte) (Entry, string, error) 
 	if err != nil {
 		return Entry{}, "", err
 	}
-	if e.Use != use {
-		return Entry{}, "", fmt.Errorf("%w: %s, want %s", ErrWrongUse, e.Use, use)
+	if !slices.Contains(uses, e.Use) {
+		return Entry{}, "", fmt.Errorf("%w: %s, want %v", ErrWrongUse, e.Use, uses)
 	}
 	return e, root, nil
 }
@@ -269,13 +303,13 @@ func (e Entry) check() ([]byte, error) {
 		return nil, fmt.Errorf("%w: not after is not after 1970", ErrMalformed)
 	}
 	switch e.Use {
-	case UseSandboxToken:
-		if _, err := parseTokenKeyID(e.KeyID); err != nil {
+	case UseSandboxToken, UseApproval:
+		if _, err := parseGatewayKeyID(e.Use, e.KeyID); err != nil {
 			return nil, err
 		}
 		pub, ok := e.Public.(ed25519.PublicKey)
 		if !ok {
-			return nil, fmt.Errorf("%w: a sandbox-token key is Ed25519, not %T", ErrMalformed, e.Public)
+			return nil, fmt.Errorf("%w: a %s key is Ed25519, not %T", ErrMalformed, e.Use, e.Public)
 		}
 		// signing's own check: a canonical point of large order. With a
 		// small-order key a token checks without any private key.
@@ -305,32 +339,36 @@ func (e Entry) check() ([]byte, error) {
 	return der, nil
 }
 
-// parseTokenKeyID reads a sandbox token's kid: a canonical decimal uint32,
-// the form pkg/sandboxtoken writes and reads, in the gateways' range.
-func parseTokenKeyID(s string) (uint32, error) {
-	n, err := parseUint32(s)
+// parseGatewayKeyID reads the kid of a key a gateway makes (a sandbox
+// token's or an approval key's): a canonical decimal uint32, the form
+// pkg/sandboxtoken writes and reads, in the gateways' range. An approval
+// kid keeps the same range although no token names it, so a gateway's
+// key counter is one rule for both, and no approval kid can ever pass as a
+// ring-derived or a server key's.
+func parseGatewayKeyID(use Use, s string) (uint32, error) {
+	n, err := parseUint32(use, s)
 	if err != nil {
 		return 0, err
 	}
 	if n>>30 != GatewayKeyIDBit>>30 || n&(GatewayKeyIDBit-1) == 0 {
-		return 0, fmt.Errorf("%w: sandbox-token key id %d is outside the gateways' range", ErrMalformed, n)
+		return 0, fmt.Errorf("%w: %s key id %d is outside the gateways' range", ErrMalformed, use, n)
 	}
 	return n, nil
 }
 
 // parseUint32 reads a canonical decimal uint32.
-func parseUint32(s string) (uint32, error) {
+func parseUint32(use Use, s string) (uint32, error) {
 	if s == "" || len(s) > 10 || (len(s) > 1 && s[0] == '0') {
-		return 0, fmt.Errorf("%w: sandbox-token key id %q", ErrMalformed, s)
+		return 0, fmt.Errorf("%w: %s key id %q", ErrMalformed, use, s)
 	}
 	for i := 0; i < len(s); i++ {
 		if s[i] < '0' || s[i] > '9' {
-			return 0, fmt.Errorf("%w: sandbox-token key id %q", ErrMalformed, s)
+			return 0, fmt.Errorf("%w: %s key id %q", ErrMalformed, use, s)
 		}
 	}
 	n, err := strconv.ParseUint(s, 10, 32)
 	if err != nil {
-		return 0, fmt.Errorf("%w: sandbox-token key id %q", ErrMalformed, s)
+		return 0, fmt.Errorf("%w: %s key id %q", ErrMalformed, use, s)
 	}
 	return uint32(n), nil
 }

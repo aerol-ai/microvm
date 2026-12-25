@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -126,6 +127,9 @@ type ClusterTLS struct {
 	// nodeID is extracted from the local node cert's required DNS/URI SAN of
 	// the form node:<id>.
 	nodeID string
+	// cellIDs is CellIDs, worked out once: caPEM never changes.
+	cellOnce sync.Once
+	cellIDs  []string
 
 	// Role pins (ca_pins.go), all unset without SB_CLUSTER_CA_PINS_FILE.
 	// pinsPath is the file; pinsMark the stat of the one in use and
@@ -170,6 +174,42 @@ func (t *ClusterTLS) NodeID() string {
 	}
 	return t.nodeID
 }
+
+// CellIDs are the ids a split cell's signed token records and approvals
+// may name for this node's cell (plans/managed-sandbox-plane.md Phase 4i):
+// CACertHash of every CA certificate in this node's own ca.crt, in file
+// order, so the first is the id the cluster goes by (clusterID). During a
+// CA rotation ca.crt holds both CAs, and a record signed under either id
+// checks. Read from the node's own pin, never from the cell: the cell is
+// Aerol's, and the binding exists to tell two cells apart. nil before TLS
+// is loaded.
+func (t *ClusterTLS) CellIDs() []string {
+	if t == nil {
+		return nil
+	}
+	t.cellOnce.Do(func() {
+		for raw := t.caPEM; len(raw) > 0; {
+			var block *pem.Block
+			if block, raw = pem.Decode(raw); block == nil {
+				break
+			}
+			if block.Type != "CERTIFICATE" {
+				continue
+			}
+			cert, err := x509.ParseCertificate(block.Bytes)
+			if err != nil {
+				continue
+			}
+			if id := CACertHash(cert); !slices.Contains(t.cellIDs, id) {
+				t.cellIDs = append(t.cellIDs, id)
+			}
+		}
+	})
+	return slices.Clone(t.cellIDs)
+}
+
+// CellIDs is this node's ClusterTLS.CellIDs.
+func (a *Agent) CellIDs() []string { return a.tls.CellIDs() }
 
 // loadClusterTLS reads ca.crt + node.crt/node.key from dir. Returns
 // (nil, nil) when dir is empty. Cluster configuration validation rejects an

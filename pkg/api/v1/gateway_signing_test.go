@@ -147,22 +147,49 @@ func TestSignRouteAtAGateway(t *testing.T) {
 // worker reads during a link cut (condition 5); 503 while it holds no
 // state, so the worker reads the next gateway.
 func TestGatewayKeysReadAtAGateway(t *testing.T) {
-	read := func(h *handlers) *httptest.ResponseRecorder {
+	read := func(h *handlers, query string) *httptest.ResponseRecorder {
 		rr := httptest.NewRecorder()
-		h.clusterInternalGatewayKeys(rr, asRolePeer(httptest.NewRequest(http.MethodGet, cluster.PublicInternalGatewayKeysPath, nil), "wkr-1", cluster.JoinRoleWorker))
+		h.clusterInternalGatewayKeys(rr, asRolePeer(httptest.NewRequest(http.MethodGet, cluster.PublicInternalGatewayKeysPath+query, nil), "wkr-1", cluster.JoinRoleWorker))
 		return rr
 	}
-	rr := read(signerGatewayHandlers(t, true))
-	var got cluster.GatewayKeys
-	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &got) != nil || got.Generation != 1 || len(got.Entries) != 1 {
+	h := signerGatewayHandlers(t, true)
+	// A sandbox-token entry and an approval entry, and the Secret's
+	// revoked list (none yet) signed at its version, for a reader that
+	// holds no list.
+	rr := read(h, "")
+	var got cluster.GatewayKeysAnswer
+	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &got) != nil || got.Generation != 1 || len(got.Entries) != 2 ||
+		len(got.Revoked) != 0 || len(got.RevokedSigned) == 0 {
 		t.Fatalf("a signer gateway = %d %s", rr.Code, rr.Body.String())
+	}
+	// A reader that holds the list's version (0.0: no revoke yet) gets the
+	// entries alone; one that holds another gets the list again.
+	for q, list := range map[string]bool{"0.0": false, "1.1": true} {
+		rr = read(h, "?"+cluster.RevokedMarkParam+"="+q)
+		got = cluster.GatewayKeysAnswer{}
+		if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &got) != nil || len(got.Entries) != 2 || (got.RevokedSigned != nil) != list {
+			t.Fatalf("revoked_mark=%s = %d %s", q, rr.Code, rr.Body.String())
+		}
+	}
+	// A node on the build before asks with revoked_after, a generation.
+	// The route ignores it, so that node still gets the key entries (and
+	// the full list, which it cannot check).
+	rr = read(h, "?revoked_after=5")
+	got = cluster.GatewayKeysAnswer{}
+	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &got) != nil || len(got.Entries) != 2 || got.RevokedSigned == nil {
+		t.Fatalf("revoked_after=5 = %d %s", rr.Code, rr.Body.String())
+	}
+	for _, bad := range []string{"", "1", "x.1", "-1.2", "1.2.3", "18446744073709551616.1"} {
+		if rr := read(h, "?"+cluster.RevokedMarkParam+"="+bad); rr.Code != http.StatusBadRequest {
+			t.Fatalf("revoked_mark=%s = %d %s", bad, rr.Code, rr.Body.String())
+		}
 	}
 	// The 503 is the signer's own, never a fall-through to the cell's copy:
 	// this gateway's cell would answer 200 (review S19).
-	h := signerGatewayHandlers(t, false)
+	off := signerGatewayHandlers(t, false)
 	cell := &feedCell{Noop: cluster.NewNoop("gw-1", "http://gw-1", ""), rec: cluster.GatewayKeys{Generation: 7}}
-	h.deps.Service.AttachCluster(cell)
-	rr = read(h)
+	off.deps.Service.AttachCluster(cell)
+	rr = read(off, "")
 	if rr.Code != http.StatusServiceUnavailable || !strings.Contains(rr.Body.String(), service.ErrGatewaySigningOff.Error()) {
 		t.Fatalf("a gateway with no state = %d %s", rr.Code, rr.Body.String())
 	}

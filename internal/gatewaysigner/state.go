@@ -32,6 +32,11 @@
 // that sign each sandbox's cloud-identity token, which a customer's cloud
 // account trusts through the JWKS. Whoever holds them can act as any
 // sandbox in that account, so they move off the orchestrator too.
+//
+// Version 4 adds the revoked list's change log (Phase 4i part 3b). Each
+// write that adds to the list gives it a new version, so a data node
+// asks only for the tokens added since the version it holds, and a
+// Secret write that revokes nothing sends nothing (revoked.go).
 package gatewaysigner
 
 import (
@@ -53,8 +58,8 @@ import (
 // StateVersion is the state layout this build writes. A newer build may
 // add fields under a higher version; this build still reads that state and
 // signs with it, but never writes over it (Store.Save), so it cannot drop
-// what it does not know. A version 1 or 2 state is read as it is and
-// written back as version 3.
+// what it does not know. A version 1, 2 or 3 state is read as it is and
+// written back as version 4.
 //
 // That holds only while a later version never loosens a rule Validate runs
 // here (more approval keys, a longer list): this build checks a newer
@@ -62,7 +67,7 @@ import (
 // which also stops this gateway signing sandbox tokens until it is
 // upgraded. So a later version adds fields and tightens rules, never
 // loosens one.
-const StateVersion = 3
+const StateVersion = 4
 
 // IdentitySeal is the Seal of every identity key record in a state. The
 // record's SealedPrivate is the key's PKCS#8 DER with no seal of its own:
@@ -76,9 +81,10 @@ const IdentitySeal = "gateway-state"
 // and one on its way out.
 const MaxApprovalKeys = 2
 
-// The revoked-token list's bounds. Every entry leaves when its token
-// expires, and a gateway-made token on a split cell always expires within
-// a year (the signed record's own rule, internal/identity
+// The revoked-token list's bounds. Every entry leaves PruneGrace after its
+// token expires, at the next revoke (Signer.Revoke drops them before it
+// adds), and a gateway-made token on a split cell always expires within a
+// year (the signed record's own rule, internal/identity
 // MaxSignedTokenLifetime), so the list drains by itself.
 //
 // RevokedCreateLimit is where token creates stop (503 and an alert) until
@@ -95,6 +101,17 @@ const MaxApprovalKeys = 2
 const (
 	RevokedCreateLimit = 10_000
 	MaxRevoked         = 20_000
+)
+
+// The revoked list's change log bounds (revoked.go): the changes a reader
+// may be behind and still get only what was added since, and the ids
+// those changes may hold in all. One poll a minute keeps a node within a
+// change or two, so these cover a node that missed a few polls. A reader
+// further behind gets the full list, which is then about the size of what
+// it missed anyway.
+const (
+	MaxRevokedLog    = 64
+	MaxRevokedLogIDs = 1_024
 )
 
 // MaxRevokedExpiry bounds a revoked token's expiry, Unix seconds: the
@@ -225,6 +242,39 @@ type State struct {
 	// next key the earlier ring key could open never becomes active.
 	// Version 3.
 	IdentityRekey bool `json:"identity_rekey,omitempty"`
+	// RevokedLog is the revoked list's recent changes, oldest first; the
+	// last one is the list's version now (RevokedHead). Each write that
+	// adds to Revoked appends one. Versions follow on by one. The first
+	// change holds no ids: a reader at it needs only the ones after, and
+	// one before it gets the full list. Empty until the first revoke a
+	// version 4 build writes. Version 4.
+	RevokedLog []RevokedChange `json:"revoked_log,omitempty"`
+}
+
+// RevokedMark names one version of the revoked list: its number, and the
+// random tag of the write that made it. A Secret restored from a backup
+// goes back to a lower number and climbs again, so two writes can give
+// the same number to different lists; the tag tells them apart, and a
+// reader that holds a mark the gateway does not gets the full list.
+type RevokedMark struct {
+	Version uint64 `json:"version"`
+	Tag     uint64 `json:"tag"`
+}
+
+// RevokedChange is one write that added to the revoked list: the version
+// it made, and the tokens it added (or gave a later expiry).
+type RevokedChange struct {
+	RevokedMark
+	IDs []string `json:"ids,omitempty"`
+}
+
+// RevokedHead is the revoked list's version now: the last change, or zero
+// before the first.
+func (s State) RevokedHead() RevokedMark {
+	if n := len(s.RevokedLog); n > 0 {
+		return s.RevokedLog[n-1].RevokedMark
+	}
+	return RevokedMark{}
 }
 
 // A token key's Seed is its private key. fmt and log/slog print these
@@ -245,9 +295,10 @@ func (k TokenKey) LogValue() slog.Value {
 	return slog.GroupValue(slog.Any("id", k.ID), slog.Int64("created", k.Created), slog.Int64("not_after", k.NotAfter))
 }
 
-// LogValue is the state without its seeds and private keys. fmt prints
-// IdentityKeys inside a State as a pointer, never its records; printing
-// the key set on its own would print the private keys, so nothing does.
+// LogValue is the state without its seeds and private keys: the key ids,
+// and the size of the revoked list. fmt prints IdentityKeys inside a State
+// as a pointer, never its records; printing the key set on its own would
+// print the private keys, so nothing does.
 func (s State) LogValue() slog.Value {
 	ids := func(keys []TokenKey) []uint32 {
 		out := make([]uint32, len(keys))
@@ -264,17 +315,20 @@ func (s State) LogValue() slog.Value {
 	}
 	return slog.GroupValue(slog.Int("version", s.Version), slog.Any("generation", s.Generation),
 		slog.Any("token_key_ids", ids(s.TokenKeys)), slog.Any("approval_key_ids", ids(s.ApprovalKeys)), slog.Int("revoked", len(s.Revoked)),
+		slog.Any("revoked_version", s.RevokedHead().Version),
 		slog.Any("identity_key_ids", identity), slog.Bool("identity_rekey", s.IdentityRekey))
 }
 
 // clone is a copy of s that shares nothing a caller may change: the key
-// lists, the floor and the revoked list are its own. A key's Seed and the
-// floor's hashes are shared: nothing writes into them.
+// lists, the floor, the revoked list and its log are their own. A key's
+// Seed, the floor's hashes and a logged change's ids are shared: nothing
+// writes into them.
 func (s State) clone() State {
 	out := s
 	out.TokenKeys = slices.Clone(s.TokenKeys)
 	out.ApprovalKeys = slices.Clone(s.ApprovalKeys)
 	out.Revoked = maps.Clone(s.Revoked)
+	out.RevokedLog = slices.Clone(s.RevokedLog)
 	if s.Identity != nil {
 		f := *s.Identity
 		out.Identity = &f
@@ -322,6 +376,9 @@ func (s State) Validate() error {
 	if s.Version < 3 && (s.IdentityKeys != nil || s.IdentityAutoPromote != "") {
 		return fmt.Errorf("%w: a version %d state holds version 3 fields", ErrInvalid, s.Version)
 	}
+	if s.Version < 4 && len(s.RevokedLog) > 0 {
+		return fmt.Errorf("%w: a version %d state holds version 4 fields", ErrInvalid, s.Version)
+	}
 	if err := s.validateIdentity(); err != nil {
 		return err
 	}
@@ -367,6 +424,43 @@ func (s State) Validate() error {
 		if !identitywire.ValidAPITokenID(id) || expires <= 0 || expires >= MaxRevokedExpiry {
 			return fmt.Errorf("%w: revoked token %q expiring at %d", ErrInvalid, id, expires)
 		}
+	}
+	if s.Version < 4 {
+		return nil
+	}
+	return validateRevokedLog(s.RevokedLog)
+}
+
+// validateRevokedLog checks the change log's bounds and form: versions
+// that follow on by one, each with a tag, a first change with no ids,
+// and every later one with at least one good id (a write that adds
+// nothing makes no change). A log that broke these could serve a reader
+// changes that skip a version.
+func validateRevokedLog(log []RevokedChange) error {
+	if len(log) > MaxRevokedLog {
+		return fmt.Errorf("%w: %d revoked list changes, want at most %d", ErrInvalid, len(log), MaxRevokedLog)
+	}
+	ids := 0
+	for i, c := range log {
+		switch {
+		case c.Version == 0 || c.Tag == 0:
+			return fmt.Errorf("%w: revoked list change at version %d with tag %d", ErrInvalid, c.Version, c.Tag)
+		case i > 0 && c.Version != log[i-1].Version+1:
+			return fmt.Errorf("%w: revoked list change at version %d after %d", ErrInvalid, c.Version, log[i-1].Version)
+		case i == 0 && len(c.IDs) > 0:
+			return fmt.Errorf("%w: the first revoked list change holds ids", ErrInvalid)
+		case i > 0 && len(c.IDs) == 0:
+			return fmt.Errorf("%w: revoked list change at version %d holds no ids", ErrInvalid, c.Version)
+		}
+		for _, id := range c.IDs {
+			if !identitywire.ValidAPITokenID(id) {
+				return fmt.Errorf("%w: revoked list change names token %q", ErrInvalid, id)
+			}
+		}
+		ids += len(c.IDs)
+	}
+	if ids > MaxRevokedLogIDs {
+		return fmt.Errorf("%w: revoked list changes name %d tokens, want at most %d", ErrInvalid, ids, MaxRevokedLogIDs)
 	}
 	return nil
 }

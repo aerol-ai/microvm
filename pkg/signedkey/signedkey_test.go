@@ -50,6 +50,10 @@ func identityEntry(t *testing.T) Entry {
 	return Entry{Use: UseCloudIdentity, KeyID: "Xy_9-abc", Generation: 3, Public: &identityKey(t).PublicKey}
 }
 
+func approvalEntry() Entry {
+	return Entry{Use: UseApproval, KeyID: "1073741826", Generation: 3, Public: tokenKey(5)}
+}
+
 // ring is a data ring's signing key and the key set that checks it, made
 // the way a node makes them: from the ring.
 func ring(t *testing.T, b byte) (crypto.Signer, signing.KeySet) {
@@ -84,6 +88,8 @@ func TestRoundTrip(t *testing.T) {
 		{Use: UseSandboxToken, KeyID: "1073741825", Generation: 1, Public: tokenKey(2)},
 		{Use: UseSandboxToken, KeyID: "2147483647", Generation: ^uint64(0), NotAfter: end, Public: tokenKey(3)},
 		identityEntry(t),
+		approvalEntry(),
+		{Use: UseApproval, KeyID: "2147483647", Generation: 2, NotAfter: end, Public: tokenKey(6)},
 		{Use: UseCloudIdentity, KeyID: strings.Repeat("k", MaxKeyIDLen), Generation: 9, NotAfter: end, Public: &identityKey(t).PublicKey},
 	} {
 		p, err := Encode(e)
@@ -117,6 +123,7 @@ func TestEncodeRefuses(t *testing.T) {
 	smallOrder := ed25519.PublicKey(append([]byte{1}, make([]byte, 31)...))
 
 	tok := func(f func(*Entry)) Entry { e := tokenEntry(); f(&e); return e }
+	appr := func(f func(*Entry)) Entry { e := approvalEntry(); f(&e); return e }
 	id := func(f func(*Entry)) Entry { e := identityEntry(t); f(&e); return e }
 	cases := []struct {
 		name string
@@ -125,7 +132,7 @@ func TestEncodeRefuses(t *testing.T) {
 		{"generation 0", tok(func(e *Entry) { e.Generation = 0 })},
 		{"not after 1970", tok(func(e *Entry) { e.NotAfter = time.Unix(0, 1) })},
 		{"not after before 1970", tok(func(e *Entry) { e.NotAfter = time.Unix(-5, 0) })},
-		{"unknown use", tok(func(e *Entry) { e.Use = 3 })},
+		{"unknown use", tok(func(e *Entry) { e.Use = 4 })},
 		{"use 0", tok(func(e *Entry) { e.Use = 0 })},
 		{"token kid empty", tok(func(e *Entry) { e.KeyID = "" })},
 		{"token kid leading zero", tok(func(e *Entry) { e.KeyID = "07" })},
@@ -160,6 +167,17 @@ func TestEncodeRefuses(t *testing.T) {
 		{"identity key of 1024 bits", id(func(e *Entry) { e.Public = small })},
 		{"identity key of 5000 bits", id(func(e *Entry) { e.Public = big5k })},
 		{"identity key with exponent 3", id(func(e *Entry) { e.Public = e3 })},
+		// An approval key keeps the sandbox-token key's rules: Ed25519, a
+		// canonical decimal kid in the gateways' range, no small-order point.
+		{"approval kid empty", appr(func(e *Entry) { e.KeyID = "" })},
+		{"approval kid not a number", appr(func(e *Entry) { e.KeyID = "abc" })},
+		{"approval kid a ring id", appr(func(e *Entry) { e.KeyID = "5" })},
+		{"approval kid the bare gateway bit", appr(func(e *Entry) { e.KeyID = "1073741824" })},
+		{"approval kid a server's", appr(func(e *Entry) { e.KeyID = strconv.FormatUint(uint64(secrets.ServerKeyIDBit|1), 10) })},
+		{"approval key is RSA", appr(func(e *Entry) { e.Public = &identityKey(t).PublicKey })},
+		{"approval key is ECDSA", appr(func(e *Entry) { e.Public = &p256.PublicKey })},
+		{"approval key of small order", appr(func(e *Entry) { e.Public = smallOrder })},
+		{"approval generation 0", appr(func(e *Entry) { e.Generation = 0 })},
 	}
 	for _, c := range cases {
 		if p, err := Encode(c.e); !errors.Is(err, ErrMalformed) {
@@ -213,7 +231,7 @@ func TestDecodeRefuses(t *testing.T) {
 		{"version 0", at(0, 0)},
 		{"version 2", at(0, 2)},
 		{"use 0", at(1, 0)},
-		{"use 3", at(1, 3)},
+		{"use 4", at(1, 4)},
 		{"generation 0", append(append(bytes.Clone(good[:2]), make([]byte, 8)...), good[10:]...)},
 		{"not after before 1970", append(append(bytes.Clone(good[:10]), 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfb), good[18:]...)},
 		{"key id length past the end", at(kidAt, 0xff)},
@@ -253,6 +271,11 @@ func TestVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	appr := approvalEntry()
+	signedAppr, err := Sign(root, appr)
+	if err != nil {
+		t.Fatal(err)
+	}
 	wantRoot, err := signing.KeyID(root.Public())
 	if err != nil {
 		t.Fatal(err)
@@ -261,7 +284,7 @@ func TestVerify(t *testing.T) {
 		signed []byte
 		use    Use
 		want   Entry
-	}{{signedTok, UseSandboxToken, tok}, {signedID, UseCloudIdentity, id}} {
+	}{{signedTok, UseSandboxToken, tok}, {signedID, UseCloudIdentity, id}, {signedAppr, UseApproval, appr}} {
 		got, by, err := Verify(roots, c.use, c.signed)
 		if err != nil || !equalEntry(got, c.want) || by != wantRoot {
 			t.Fatalf("Verify(%s) = %+v, %s, %v", c.use, got, by, err)
@@ -295,6 +318,11 @@ func TestVerify(t *testing.T) {
 	}{
 		{"token entry asked as identity", signedTok, UseCloudIdentity, ErrWrongUse},
 		{"identity entry asked as token", signedID, UseSandboxToken, ErrWrongUse},
+		// An approval key never enters the sandbox-token key set, nor a
+		// sandbox-token key the approval one: each signs only its own kind.
+		{"approval entry asked as token", signedAppr, UseSandboxToken, ErrWrongUse},
+		{"token entry asked as approval", signedTok, UseApproval, ErrWrongUse},
+		{"identity entry asked as approval", signedID, UseApproval, ErrWrongUse},
 		{"signed by a key the ring does not hold", added, UseSandboxToken, signing.ErrUnknownKey},
 		{"a changed byte", changed, UseSandboxToken, signing.ErrBadSignature},
 		{"another kind", otherKind, UseSandboxToken, signing.ErrWrongKind},
@@ -307,13 +335,46 @@ func TestVerify(t *testing.T) {
 			t.Errorf("%s: Verify = %+v, %q, %v; want %v", c.name, e, by, err, c.want)
 		}
 	}
+
+	// VerifyFor takes an entry of any use it names, with one check, and
+	// refuses the rest as Verify does.
+	both := []Use{UseSandboxToken, UseApproval}
+	for _, c := range []struct {
+		signed []byte
+		want   Entry
+	}{{signedTok, tok}, {signedAppr, appr}} {
+		if got, by, err := VerifyFor(roots, both, c.signed); err != nil || !equalEntry(got, c.want) || by != wantRoot {
+			t.Fatalf("VerifyFor(%s) = %+v, %s, %v", c.want.Use, got, by, err)
+		}
+	}
+	for _, c := range []struct {
+		name   string
+		signed []byte
+		uses   []Use
+		want   error
+	}{
+		{"identity entry, gateway uses", signedID, both, ErrWrongUse},
+		{"no use", signedTok, nil, ErrWrongUse},
+		{"not signed by the ring", added, both, signing.ErrUnknownKey},
+		{"a changed byte", changed, both, signing.ErrBadSignature},
+		{"no entry", badPayload, both, ErrMalformed},
+	} {
+		if e, by, err := VerifyFor(roots, c.uses, c.signed); !errors.Is(err, c.want) || by != "" {
+			t.Errorf("%s: VerifyFor = %+v, %q, %v; want %v", c.name, e, by, err, c.want)
+		}
+	}
 }
 
 func TestEntryHelpers(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	tok, id := tokenEntry(), identityEntry(t)
-	if tok.Alg() != "EdDSA" || id.Alg() != "RS256" {
-		t.Fatalf("Alg = %s, %s", tok.Alg(), id.Alg())
+	if appr := approvalEntry(); tok.Alg() != "EdDSA" || id.Alg() != "RS256" || appr.Alg() != "EdDSA" {
+		t.Fatalf("Alg = %s, %s, %s", tok.Alg(), id.Alg(), appr.Alg())
+	}
+	// An approval kid has a sandbox token's form, but the use keeps it out
+	// of the token key set.
+	if _, ok := approvalEntry().TokenKeyID(); ok {
+		t.Fatal("an approval entry has a sandbox-token kid")
 	}
 	if kid, ok := tok.TokenKeyID(); !ok || kid != 1<<30|1 {
 		t.Fatalf("TokenKeyID = %d, %v", kid, ok)
@@ -336,6 +397,19 @@ func TestEntryHelpers(t *testing.T) {
 	if _, ok := numeric.TokenKeyID(); ok {
 		t.Fatal("an identity entry with an all-digit kid has a token kid")
 	}
+	// GatewayKeyID reads both kinds of key a gateway makes, and no other.
+	if kid, ok := approvalEntry().GatewayKeyID(); !ok || kid != 1<<30|2 {
+		t.Fatalf("approval GatewayKeyID = %d, %v", kid, ok)
+	}
+	if kid, ok := tokenEntry().GatewayKeyID(); !ok || kid != 1<<30|1 {
+		t.Fatalf("token GatewayKeyID = %d, %v", kid, ok)
+	}
+	if _, ok := numeric.GatewayKeyID(); ok {
+		t.Fatal("an identity entry has a gateway kid")
+	}
+	if _, ok := bad.GatewayKeyID(); ok {
+		t.Fatal("a bad kid parsed as a gateway kid")
+	}
 	for _, c := range []struct {
 		notAfter time.Time
 		live     bool
@@ -345,7 +419,7 @@ func TestEntryHelpers(t *testing.T) {
 			t.Errorf("Live with not after %v = %v, want %v", c.notAfter, got, c.live)
 		}
 	}
-	for u, want := range map[Use]string{UseSandboxToken: "sandbox-token", UseCloudIdentity: "cloud-identity", 7: "use-7"} {
+	for u, want := range map[Use]string{UseSandboxToken: "sandbox-token", UseCloudIdentity: "cloud-identity", UseApproval: "approval", 7: "use-7"} {
 		if u.String() != want {
 			t.Errorf("Use(%d).String() = %q, want %q", u, u.String(), want)
 		}
@@ -356,7 +430,7 @@ func TestEntryHelpers(t *testing.T) {
 func FuzzDecode(f *testing.F) {
 	// A token entry and an identity one, so the RSA path of the
 	// one-encoding rule is fuzzed too.
-	for _, e := range []Entry{tokenEntry(), {Use: UseSandboxToken, KeyID: "2147483647", Generation: 2, NotAfter: time.Unix(9, 0), Public: tokenKey(4)},
+	for _, e := range []Entry{tokenEntry(), approvalEntry(), {Use: UseSandboxToken, KeyID: "2147483647", Generation: 2, NotAfter: time.Unix(9, 0), Public: tokenKey(4)},
 		{Use: UseCloudIdentity, KeyID: "123", Generation: 5, NotAfter: time.Unix(9, 0), Public: &identityKey(f).PublicKey}} {
 		p, err := Encode(e)
 		if err != nil {

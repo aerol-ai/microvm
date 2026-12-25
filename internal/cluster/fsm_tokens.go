@@ -1,6 +1,8 @@
 package cluster
 
 import (
+	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"sort"
@@ -34,6 +36,25 @@ var (
 	// token's: the proposer mints a new id and retries.
 	ErrAPITokenIDTaken = errors.New("cluster: API token id already exists")
 )
+
+// signedTokensFSMOpsVersion: opPutAPIToken takes a record with Signed, the
+// customer's signature on a split cell (Phase 4i). No new op. An older
+// build decodes the command with plain encoding/json and drops the field
+// without a word, so its copy would hold the token unsigned while the
+// others hold it signed. Every data node refuses an unsigned record on a
+// split cell, so that copy is never a working token. But a snapshot taken
+// from it would drop every signature in it.
+//
+// So both sides gate on the active cluster version, never on gossip alone:
+//   - the apply refuses a signed record while the active version is below
+//     this. The active version is FSM state, so every replica on this build
+//     decides alike at the same index. A replica on an older build is never
+//     in the Raft configuration once the active version reaches this
+//     (active_version.go);
+//   - every server checks the same before it proposes or forwards one
+//     (signedTokenWriteAllowed), so a write the apply would refuse never
+//     takes a log entry.
+const signedTokensFSMOpsVersion = 35
 
 // apiTokenApplyResult is the leader FSM's answer to opPutAPIToken.
 type apiTokenApplyResult struct {
@@ -78,14 +99,24 @@ func (f *placementFSM) applyPutAPITokenLocked(cmd command) (any, error) {
 	if err := in.Validate(); err != nil {
 		return nil, fmt.Errorf("placementFSM: opPutAPIToken: %w", err)
 	}
+	if len(in.Signed) > 0 && f.activeFVValue() < signedTokensFSMOpsVersion {
+		return nil, fmt.Errorf("%w: a signed API token needs active cluster version %d, it is %d",
+			ErrClusterVersion, signedTokensFSMOpsVersion, f.activeFVValue())
+	}
+	if len(in.Signed) > 0 {
+		if err := CheckSignedCreatedBy(in.CreatedBy); err != nil {
+			return nil, fmt.Errorf("placementFSM: opPutAPIToken: %w", err)
+		}
+	}
 	s := f.apiTokens()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if old, ok := s.byID[in.ID]; ok {
 		// A retried proposal of the same create is answered with the row
 		// it already made; a different token on the same id never
-		// overwrites one.
-		if old.NameKey() == in.NameKey() && string(old.SecretHash) == string(in.SecretHash) {
+		// overwrites one. A different signature is a different write,
+		// so it gets the id error, never the stored row.
+		if old.NameKey() == in.NameKey() && bytes.Equal(old.SecretHash, in.SecretHash) && bytes.Equal(old.Signed, in.Signed) {
 			return apiTokenApplyResult{Token: old.Clone()}, nil
 		}
 		return nil, fmt.Errorf("%w: %s", ErrAPITokenIDTaken, in.ID)
@@ -182,10 +213,16 @@ func (s *apiTokenState) expiredBefore(cutoff time.Time) []string {
 var apiTokenPageByteBudget = 8 << 20
 
 // apiTokenEncodedSize approximates one record's JSON size for the budget:
-// the fixed fields plus the variable strings, rounded up generously.
+// the fixed fields plus the variable strings, rounded up generously. A
+// signature (Phase 4i) is base64 in the JSON, and up to 4 KiB of it per
+// record would otherwise push a full page past the mirror's cap.
 func apiTokenEncodedSize(rec *identity.TokenRecord) int {
 	const fixed = 320 // keys, two timestamps, the base64 hash, the version
-	return fixed + len(rec.ID) + len(rec.Name) + len(rec.OwnerRef) + len(rec.CreatedBy) + len(rec.Role)
+	size := fixed + len(rec.ID) + len(rec.Name) + len(rec.OwnerRef) + len(rec.CreatedBy) + len(rec.Role)
+	if len(rec.Signed) > 0 {
+		size += len(`,"signed":""`) + base64.StdEncoding.EncodedLen(len(rec.Signed))
+	}
+	return size
 }
 
 // page returns up to limit records with id > after, in id order, within the
