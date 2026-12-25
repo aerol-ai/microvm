@@ -117,6 +117,7 @@ func TestRunVersionCLIJSON(t *testing.T) {
 		}
 		want := buildInfo{Version: version.Version, Commit: "deadbeef", FSMOpsVersion: cluster.FSMOpsVersion(),
 			EgressGatewayProtocol: egress.ProtocolVersion, Commands: []string{"upgrade-node", "host-apply", "backup", "restore", "recover-quorum", "init", "join", "preflight", "adopt", "reset"},
+			Features:  []string{"caddy-admin-socket"},
 			GoVersion: runtime.Version(), Platform: runtime.GOOS + "/" + runtime.GOARCH}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("%v: got %+v, want %+v", args, got, want)

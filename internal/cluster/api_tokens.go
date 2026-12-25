@@ -130,6 +130,9 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 	if err := c.enrollmentTokenWriteAllowed(req); err != nil {
 		return APITokenWriteResponse{}, err
 	}
+	if err := c.signedTokenWriteAllowed(req); err != nil {
+		return APITokenWriteResponse{}, err
+	}
 	if c.raft.raft.State() != raft.Leader {
 		var out APITokenWriteResponse
 		if err := c.forwardToLeaderJSON(ctx, "API token write", PublicInternalAPITokenWritePath, req, &out); err != nil {
@@ -165,6 +168,24 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 		return APITokenWriteResponse{Token: applied.Token}, nil
 	}
 	return APITokenWriteResponse{}, nil
+}
+
+// signedTokenWriteAllowed holds back a signed token create until the
+// active cluster version takes it (signedTokensFSMOpsVersion). It reads the
+// active version itself, not raftServersSupport: that one also passes a
+// cell whose active version was never written once every server runs the
+// build, and the apply would then refuse the record after it took a log
+// entry. Every server runs it, a follower before it forwards, for the
+// reason enrollmentTokenWriteAllowed gives: an older leader has no gate.
+func (c *Cluster) signedTokenWriteAllowed(req APITokenWriteRequest) error {
+	if req.Delete || len(req.Token.Signed) == 0 {
+		return nil
+	}
+	if active := c.fsm.activeFVValue(); active < signedTokensFSMOpsVersion {
+		return fmt.Errorf("%w: the active cluster version is %d and signed API tokens need %d; finish the upgrade of every server first",
+			ErrClusterVersion, active, signedTokensFSMOpsVersion)
+	}
+	return nil
 }
 
 // checkAPITokenTTL is the leader's cap on a new token's lifetime: its own

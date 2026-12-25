@@ -3,21 +3,27 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"testing"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/internal/service"
 )
 
 type fakeIdentityBootstrapper struct {
 	failures int
 	calls    int
+	err      error
 }
 
 func (f *fakeIdentityBootstrapper) EnsureIdentityKeysReady(context.Context) error {
 	f.calls++
+	if f.err != nil {
+		return f.err
+	}
 	if f.calls <= f.failures {
 		return errors.New("no leader yet")
 	}
@@ -41,6 +47,12 @@ func TestBootstrapCloudIdentity(t *testing.T) {
 		if got := bootstrapCloudIdentity(ctx, f, logger, time.Microsecond); got != tc.want || f.calls != tc.wantCalls {
 			t.Errorf("%s: ready=%v calls=%d, want %v %d", tc.name, got, f.calls, tc.want, tc.wantCalls)
 		}
+	}
+	// A remote cell's node: the gateways keep the keys, so one call
+	// settles it and nothing waits.
+	remote := &fakeIdentityBootstrapper{err: fmt.Errorf("wrapped: %w", service.ErrIdentityAtGateways)}
+	if !bootstrapCloudIdentity(ctx, remote, logger, time.Microsecond) || remote.calls != 1 {
+		t.Fatalf("a remote cell's node kept trying: calls=%d", remote.calls)
 	}
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()

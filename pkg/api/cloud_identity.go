@@ -47,8 +47,11 @@ func (s *Server) handleIdentityJWKS(w http.ResponseWriter, r *http.Request) {
 	doc, err := s.service.IdentityJWKS(r.Context())
 	if err != nil {
 		// The cause (no leader, an unreachable store) is for the log; the
-		// public answer never says more than "try again".
-		s.logger.Warn("identity: JWKS unavailable", "error", err)
+		// public answer never says more than "try again". A remote cell's
+		// node that is not the issuer has nothing to log.
+		if !errors.Is(err, service.ErrIdentityAtGateways) {
+			s.logger.Warn("identity: JWKS unavailable", "error", err)
+		}
 		writeIdentityDocumentError(w, err)
 		return
 	}
@@ -62,8 +65,11 @@ func writeIdentityDocument(w http.ResponseWriter, doc []byte) {
 	_, _ = w.Write(doc)
 }
 
+// writeIdentityDocumentError answers 404 on a node that is not the issuer:
+// identity off, or a remote cell's node other than a signer gateway (the
+// issuer URL is the gateways'). Anything else is 503, to try again.
 func writeIdentityDocumentError(w http.ResponseWriter, err error) {
-	if errors.Is(err, service.ErrIdentityDisabled) {
+	if errors.Is(err, service.ErrIdentityDisabled) || errors.Is(err, service.ErrIdentityAtGateways) {
 		apihttp.WriteError(w, http.StatusNotFound, "not found")
 		return
 	}

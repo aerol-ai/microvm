@@ -39,7 +39,7 @@ const (
 	// the op until every Raft server reports it. A placeholder like the
 	// opcode: the next free version on main, so the gate tests pass with
 	// no gap. The final number is set when this lands.
-	cellGenerationFSMOpsVersion = 34
+	cellGenerationFSMOpsVersion = 37
 
 	// maxCellGenerationHistory bounds the records kept, current included.
 	// A node whose id has left them gets an "unknown" cut (and, with the

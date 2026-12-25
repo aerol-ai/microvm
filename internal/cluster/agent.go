@@ -288,6 +288,10 @@ type Agent struct {
 	// the peer's certificate (ServerClientForPeer): for the calls only a
 	// server may answer, never one a member merely claims in gossip.
 	serverClients peerClientCache
+	// gatewayClients are peerClients that require the ingress role in the
+	// peer's certificate (IngressClientForPeer): the calls only a remote
+	// cell's gateways answer (gateway_calls.go).
+	gatewayClients peerClientCache
 	// dataPlane binds a dial to a worker or a gateway to that role in the
 	// peer's certificate (peer_dial.go); nil without role pins.
 	dataPlane *dataPlanePeers
@@ -586,6 +590,7 @@ func (a *Agent) invalidatePeerClient(nodeID string) {
 	}
 	a.peerClients.invalidate(nodeID)
 	a.serverClients.invalidate(nodeID)
+	a.gatewayClients.invalidate(nodeID)
 	a.dataPlane.invalidate(nodeID)
 	a.mtlsProxies.invalidate(nodeID)
 }
@@ -1706,18 +1711,28 @@ func (a *Agent) fetchPlacementPage(req PlacementPageRequest) PlacementPageRespon
 	return out
 }
 
+// PlacementOf answers a failed read with false, like a missing row. A
+// caller that acts on "no placement" uses LookupPlacement instead.
 func (a *Agent) PlacementOf(sandboxID string) (Placement, bool) {
-	lookup, ok, err := a.lookupPlacement(context.Background(), sandboxID)
+	p, ok, _ := a.LookupPlacement(context.Background(), sandboxID)
+	return p, ok
+}
+
+// LookupPlacement is PlacementOf with a failed read returned as an error:
+// found is false with a nil error only on the control plane's 404. The
+// read is the same one, with the same timeout.
+func (a *Agent) LookupPlacement(ctx context.Context, sandboxID string) (Placement, bool, error) {
+	lookup, ok, err := a.lookupPlacement(ctx, sandboxID)
 	if err != nil || !ok {
-		return Placement{}, false
+		return Placement{}, false, err
 	}
-	return lookup.Placement, true
+	return lookup.Placement, true, nil
 }
 
 // PlacementsByIDs batch-looks up IDs via a single control-plane POST.
 // Prefer this over Placements() when only a page of IDs is needed.
 func (a *Agent) PlacementsByIDs(ids []string) map[string]Placement {
-	out, err := a.fetchPlacementsByIDs(context.Background(), ids, false)
+	out, err := a.fetchPlacementsByIDs(context.Background(), ids, placementReadAny)
 	if err != nil {
 		a.logger.Warn("cluster agent: placements-by-ids lookup failed", "err", err, "n", len(ids))
 		// nil is the explicit not-authoritative result. Never turn one failed
@@ -1728,10 +1743,25 @@ func (a *Agent) PlacementsByIDs(ids []string) map[string]Placement {
 }
 
 func (a *Agent) AuthoritativePlacementsByIDs(ctx context.Context, ids []string) (map[string]Placement, error) {
-	return a.fetchPlacementsByIDs(ctx, ids, true)
+	return a.fetchPlacementsByIDs(ctx, ids, placementReadLeader)
 }
 
-func (a *Agent) fetchPlacementsByIDs(ctx context.Context, ids []string, authoritative bool) (map[string]Placement, error) {
+// StrictPlacementsByIDs asks the leader for a strict read (see
+// strict_placement_read.go) and refuses an answer that is not one.
+func (a *Agent) StrictPlacementsByIDs(ctx context.Context, ids []string) (map[string]Placement, error) {
+	return a.fetchPlacementsByIDs(ctx, ids, placementReadStrict)
+}
+
+// placementRead is the copy a by-ids read asks for.
+type placementRead int
+
+const (
+	placementReadAny    placementRead = iota // any server's copy
+	placementReadLeader                      // the leader's copy
+	placementReadStrict                      // the leader's copy, after the read's own barrier
+)
+
+func (a *Agent) fetchPlacementsByIDs(ctx context.Context, ids []string, read placementRead) (map[string]Placement, error) {
 	cleaned := make([]string, 0, len(ids))
 	seen := make(map[string]struct{}, len(ids))
 	for _, id := range ids {
@@ -1749,8 +1779,11 @@ func (a *Agent) fetchPlacementsByIDs(ctx context.Context, ids []string, authorit
 		return map[string]Placement{}, nil
 	}
 	path := PublicInternalPlacementsByIDsPath
-	if authoritative {
-		path += "?authoritative=true"
+	switch read {
+	case placementReadLeader:
+		path += "?" + LeaderReadQuery
+	case placementReadStrict:
+		path = strictPlacementsByIDsPath
 	}
 	// The handler rejects a body with more than MaxPlacementPageLimit ids, and
 	// a rejected batch is indistinguishable from "control plane unavailable"
@@ -1760,10 +1793,7 @@ func (a *Agent) fetchPlacementsByIDs(ctx context.Context, ids []string, authorit
 	merged := make(map[string]Placement, len(cleaned))
 	epoch := a.placementMarksEpoch()
 	for chunk := range slices.Chunk(cleaned, MaxPlacementPageLimit) {
-		reqCtx, cancel := context.WithTimeout(ctx, controlPlanePlacementRequestTimeout)
-		var out map[string]Placement
-		err := a.doControlPlaneJSON(reqCtx, http.MethodPost, path, path, placementsByIDsRequest{IDs: chunk}, &out)
-		cancel()
+		out, err := a.fetchPlacementsChunk(ctx, path, chunk, read)
 		if err != nil {
 			return nil, err
 		}
@@ -1771,6 +1801,23 @@ func (a *Agent) fetchPlacementsByIDs(ctx context.Context, ids []string, authorit
 	}
 	a.observePlacementVersions(placementsMapValues(merged), epoch)
 	return merged, nil
+}
+
+// fetchPlacementsChunk is one by-ids call. A strict read's answer must say
+// the leader ran the read's barrier.
+func (a *Agent) fetchPlacementsChunk(ctx context.Context, path string, ids []string, read placementRead) (map[string]Placement, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, controlPlanePlacementRequestTimeout)
+	defer cancel()
+	if read != placementReadStrict {
+		var out map[string]Placement
+		err := a.doControlPlaneJSON(reqCtx, http.MethodPost, path, path, placementsByIDsRequest{IDs: ids}, &out)
+		return out, err
+	}
+	var out StrictPlacementsResponse
+	if err := a.doControlPlaneJSON(reqCtx, http.MethodPost, path, path, placementsByIDsRequest{IDs: ids}, &out); err != nil {
+		return nil, err
+	}
+	return strictPlacements(out)
 }
 
 type placementsByIDsRequest struct {

@@ -76,10 +76,15 @@ var (
 		Name: "aerolvm_edge_dns_ok",
 		Help: "1 when the edge domain and its wildcard point at the gateways' load balancer, 0 when they do not; absent while the check cannot tell (ER15).",
 	}, []string{"aerolcluster_namespace", "aerolcluster"})
+	// One per AerolVM CRD (crd_release.go).
+	crdsBehind = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "aerolvm_operator_crd_behind",
+		Help: "1 when this AerolVM CRD on the cluster comes from an older release than the operator, or names no release: the API server drops the fields it lacks from the operator's writes. 0 when it is not older. Absent while the operator cannot read it, and on an operator that is not a release build.",
+	}, []string{"crd"})
 )
 
 func init() {
 	metrics.Registry.MustRegister(reconcileErrors, nodeStates, workerPodsLost, decommissionSeconds,
 		upgradeStepFailures, joinTokenErrors, joinRequests, maintenanceServers, nodeCertsPending, certRenewalFailures, egressFloorReadErrors, sandboxPodsSwept,
-		workerCARestored, gatewayPoliciesRestored, edgeDNSOK)
+		workerCARestored, gatewayPoliciesRestored, edgeDNSOK, crdsBehind)
 }

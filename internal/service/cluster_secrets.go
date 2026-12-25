@@ -764,13 +764,13 @@ func (s *Service) sweepSecretOutbox(ctx context.Context, pass secretOutboxPass, 
 		if len(rows) == 0 {
 			return nil
 		}
-		placementIDs := make([]string, 0, len(rows))
+		held := make(map[string][]string, len(rows))
 		for _, row := range rows {
 			if row.needsPlacement {
-				placementIDs = append(placementIDs, row.sandboxID)
+				held[row.sandboxID] = append(held[row.sandboxID], row.incarnationID)
 			}
 		}
-		placements, err := s.authoritativeSecretPlacements(sweepCtx, placementIDs)
+		placements, err := s.confirmedSecretPlacements(sweepCtx, held)
 		if err != nil {
 			for _, row := range rows {
 				if row.needsPlacement {
@@ -2190,7 +2190,7 @@ func (s *Service) reconcileSecretPutOutboxIncarnation(parent context.Context, sa
 	if err != nil || rec == nil {
 		return
 	}
-	placements, err := s.authoritativeSecretPlacements(parent, []string{sandboxID})
+	placements, err := s.confirmedSecretPlacements(parent, map[string][]string{sandboxID: {incarnationID}})
 	if err != nil {
 		_ = s.store.TouchSecretPutOutbox(context.Background(), sandboxID, incarnationID, rec.SealGeneration)
 		if s.logger != nil {
@@ -2360,7 +2360,7 @@ func (s *Service) reconcileSecretDeleteOutboxIncarnation(parent context.Context,
 	}
 	var placements map[string]cluster.Placement
 	if rec.AwaitingPromotion {
-		placements, err = s.authoritativeSecretPlacements(parent, []string{sandboxID})
+		placements, err = s.confirmedSecretPlacements(parent, map[string][]string{sandboxID: {incarnationID}})
 		if err != nil {
 			_ = s.store.TouchSecretDeleteOutbox(context.Background(), sandboxID, incarnationID, rec.Generation)
 			if s.logger != nil {
