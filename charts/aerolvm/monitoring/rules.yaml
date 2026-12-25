@@ -663,6 +663,73 @@ groups:
           description: "{{ $labels.instance }} saw the key revoked on SB_SECRET_PROVIDER_REVOKE_AFTER consecutive re-checks. Sealed creates, starts, exec and SSH fail with 503 key_revoked; running sandboxes keep running. It resumes on its own within one re-check of the key being restored."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#key-revoked"
 
+      # The gateways' sandbox token signing (BYOC Phase 4b): copies of the
+      # setup rules. Only a remote cell's signer gateways and its data nodes
+      # set these series, so elsewhere they never fire.
+      - alert: SandboxdGatewaySignerNotReady
+        expr: aerolvm_gateway_signer{key="ready"} == 0
+        for: 10m
+        labels:
+          severity: warning
+          component: key-custody
+        annotations:
+          summary: "a gateway does not sign sandbox tokens"
+          description: "{{ $labels.instance }} has not signed sandbox tokens for 10 minutes: it cannot read or write its signer Secret, or the cell has not said which generation of keys it holds. Workers ask another gateway. If every gateway shows this, no new sandbox token can be made in the cell."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-not-ready"
+
+      - alert: SandboxdGatewaySignerReset
+        expr: |
+          sum by (instance, key) (increase(aerolvm_gateway_signer_resets_total[15m])) > 0
+          or
+          count by (instance, key) (aerolvm_gateway_signer_resets_total unless aerolvm_gateway_signer_resets_total offset 15m)
+        for: 0m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a gateway found its signer Secret {{ $labels.key }}"
+          description: "{{ $labels.instance }} found the gateways' signer Secret {{ $labels.key }}: it held less than the keys the cell published. The gateway wrote new keys above them, so sandbox tokens signed before stop working. Only the gateways write that Secret: find who changed it."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset"
+
+      - alert: SandboxdGatewayKeysRefused
+        expr: |
+          sum by (instance, key) (increase(aerolvm_gateway_keys_refused_total[15m])) > 0
+          or
+          count by (instance, key) (aerolvm_gateway_keys_refused_total unless aerolvm_gateway_keys_refused_total offset 15m)
+        for: 0m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a node refused the gateways' signed keys ({{ $labels.key }})"
+          description: "{{ $labels.instance }} refused the gateways' signed key entries or revoked-token list ({{ $labels.key }}). unverified: the data ring did not sign them. conflict: two keys share one key id. revoked_overflow: its list of revoked API tokens was full, so it dropped the ones that expire soonest, and those tokens work on this node again. Nobody but the gateways can sign an entry or a list that verifies, so treat an unverified one as a security incident until a ring rotation step done out of order is ruled out."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-keys-refused"
+
+      - alert: SandboxdTokenRecordRefused
+        expr: |
+          sum by (instance, key) (increase(aerolvm_token_record_refused_total{key!~"revoked|no_keys|no_revoked_list"}[15m])) > 0
+          or
+          count by (instance, key) (aerolvm_token_record_refused_total{key!~"revoked|no_keys|no_revoked_list"} unless aerolvm_token_record_refused_total offset 15m)
+        for: 0m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a node refused API token records the cell served ({{ $labels.key }})"
+          description: "{{ $labels.instance }} refused API token records the cell served ({{ $labels.key }}): no gateway signed them as they stand, or they were signed for another cell. Callers with those tokens get 401 on this node. Only the orchestrator serves the token list, so treat it as a security incident unless the runbook's known cause applies."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-record-refused"
+
+      - alert: SandboxdTokenRecordsUnchecked
+        expr: sum by (instance, key) (increase(aerolvm_token_record_refused_total{key=~"no_keys|no_revoked_list"}[10m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a node cannot check API token records ({{ $labels.key }})"
+          description: "{{ $labels.instance }} refused API token records it could not check ({{ $labels.key }}): it has read no approval key, or no signed revoked-token list, from the gateways since it started. It fails closed, so callers with API tokens get 401 on this node until a gateway answers it. This is an outage, not a security incident."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
+
   # The mass-death brake and the gateways' liveness reports
   # (internal/cluster/brake.go, liveness.go): copies of the
   # sandboxd.cluster-brake group in setup/prometheus/sandboxd-alerts.yml,

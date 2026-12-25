@@ -219,6 +219,15 @@ func setupRaft(cfg raftSetupConfig, fsm *placementFSM, logger *slog.Logger) (*ra
 		}
 	}
 
+	// A restore's request (cell_generation_marker.go) is read before
+	// recovery: both write the same marker, and a marker already written
+	// keeps its nonce and the smaller cut.
+	if err := markRestoredGeneration(cfg.DataDir, cfg.NodeID, logStore, snaps, logger); err != nil {
+		_ = transport.Close()
+		_ = logStore.Close()
+		_ = stableStore.Close()
+		return nil, fmt.Errorf("raft setup: %w", err)
+	}
 	if err := maybeRecoverRaftClusterFromPeersFile(cfg, rcfg, fsm, logStore, stableStore, snaps, transport, logger); err != nil {
 		_ = transport.Close()
 		_ = logStore.Close()

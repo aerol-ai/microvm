@@ -928,6 +928,8 @@ Useful gauges, all per node:
 | `aerolvm_key_current`, `aerolvm_key_decryptable` | The key store's current and still-decryptable versions or labels |
 | `aerolvm_server_key_ring{key=id,key2=state}`, `aerolvm_server_key_rows{key=id}` | Server-key rotation: the ring this node holds, and how many sealed values each key opens; -1 for every old key until a reseal pass under the current ring finishes |
 | `aerolvm_key_store_calls_total{key=backend,key2=op,key3=class}` | Key-store calls by outcome |
+| `aerolvm_gateway_signer{key=phase}` | A remote cell's signer gateway: 1 for its signing phase, 0 for the others; not set on any other node |
+| `aerolvm_gateway_signer_resets_total{key=reset}`, `aerolvm_gateway_keys_refused_total{key=reason}` | A signer Secret found `wiped` or `rolled-back`; signed key entries a gateway or worker refused (`unverified`, `conflict`) |
 
 ### Server key in plaintext
 
@@ -1088,6 +1090,141 @@ A cluster restored without its status (Velero's default) rebuilds
 namespace or the worker namespace. If none of them is the cluster's, the
 `DataRing` condition stays False (`RingUnknown`) until you name the ring
 with the `aerolvm.io/accept-data-ring` annotation the condition gives.
+
+### Gateway signer not ready
+
+`SandboxdGatewaySignerNotReady`: in a remote cell, the gateways sign
+sandbox tokens with keys they keep in one Kubernetes Secret,
+`<cluster name>-gateway-signer`. Only the gateways' service account may
+read or change it. This gateway has not been ready for 10 minutes (a
+gateway that can read the Secret but not write it still signs, yet is not
+ready). Workers ask
+another gateway, and tokens made before keep working. If every gateway
+shows this, no new sandbox token can be made in the cell.
+
+The gateway's `/health` shows why in `gateway_signer`:
+
+| Phase | Meaning | What to do |
+|---|---|---|
+| `starting` | No pass has finished yet | Wait a minute |
+| `no-secret` | The Secret is gone | Put it back from a backup, same name and namespace: a copy at the newest generation loses nothing. With no backup, run `helm upgrade`: the chart makes it again, empty, and the gateways write new keys (see Gateway signer reset) |
+| `denied` | The gateway's service account may not read or change it | Check the chart's Role and RoleBinding for the gateway signer |
+| `unreachable` | The Kubernetes API did not answer | Check the API server from the gateway's node |
+| `unreadable` | The Secret holds keys this gateway cannot open: sealed with a data ring key it does not hold, written by a newer sandboxd, or damaged. Or the cell holds a generation so high that no key id is left above it: the log's error ends in `has no key id` | Put the gateways back on the data ring and sandboxd version the Secret was written with, or put back the Secret from a backup. For `has no key id`, neither helps: see "If the generation jumps too high" in `docs/src/content/docs/kubernetes/remote-cell-keys.mdx` |
+| `waiting-for-cell` | The Secret is empty and the cell has not said which keys it published | Bring back the link to the orchestrator; the gateways then write keys above the cell's |
+
+A gateway keeps signing for 2 minutes after its last good read, so a short
+API outage stops nothing. After a longer one it signs again at its first
+good read. A gateway that never read the Secret never signs.
+
+### Gateway signer reset
+
+`SandboxdGatewaySignerReset`: a gateway found the signer Secret empty
+(`wiped`) or holding older keys than the cell published (`rolled-back`). It
+wrote new keys above the published ones. After `wiped`, every sandbox token
+signed before stops working, and so does every API token: the old approval
+key signed its record, so nodes refuse it (`SandboxdTokenRecordRefused`
+with `unknown_key`). After `rolled-back`, sandbox tokens signed with the
+keys the Secret still holds keep working, and only sandbox tokens signed
+with keys made after it stop. Clients must ask for new ones. Only the
+gateways write that Secret, so find who changed it: the API server's audit
+log names the user, if audit logging is on (on EKS you turn it on
+yourself). A backup put back on purpose is the common cause; any change
+you cannot explain is a security incident.
+
+A `rolled-back` reset with no change to the Secret in the audit log has
+three causes: the audit log was off, the cluster's etcd was restored (that
+leaves no audit entry), or the cell's generation jumped, not the Secret.
+Nothing in the cell can lower a generation. See "If the generation jumps
+too high" on the docs page Remote cell signing keys
+(`docs/src/content/docs/kubernetes/remote-cell-keys.mdx`).
+
+### Gateway keys refused
+
+`SandboxdGatewayKeysRefused`: a gateway or worker refused signed key
+entries, or a list of revoked API tokens. `unverified` means the data ring
+did not sign an entry or a list, so it did not come from the gateways:
+nothing else holds the ring's signing key. `conflict` means two keys claim
+one key id. The node keeps the keys and lists it verified and checks no
+token with a refused key, so tokens keep working.
+
+1. Rule out a ring rotation step done out of order: a key promoted on a
+   gateway before every node staged it. Finish the rotation; the alert
+   stops when every node holds the key.
+2. Otherwise treat it as a security incident: someone added a key or a
+   list to what the node reads. Tell Aerol support at once. If the gateways
+   also log `the cell did not take the signed key entries` with the error
+   `a newer generation of gateway key entries is in place`, the cell's copy
+   of the key entries is at a generation above theirs, and nothing in the
+   cell can lower it: see "If the generation jumps too high" in
+   `docs/src/content/docs/kubernetes/remote-cell-keys.mdx`.
+
+`revoked_overflow` means the node's list of revoked API tokens was full
+(40,000), so it dropped the revocations that expire soonest, and those
+tokens work on that node again. Only many Secret wipes or restores within
+the tokens' lifetimes fill it. Find out why the Secret was wiped or
+restored ([Gateway signer reset](#gateway-signer-reset)). Then rotate the
+approval key at once, as after a Secret restore: that ends every token the
+old key signed, the dropped ones too.
+
+### Token record refused
+
+`SandboxdTokenRecordRefused`: a gateway or worker of a remote cell refused
+API token records the cell served. The caller got 401, the same answer as
+for a token that does not exist. In a remote cell the customer's gateways
+sign each API token record they make, and every gateway and worker takes a
+record only with that signature, made for its own cell. The node logs each
+refused record once, with its token id and the reason, under "refused an
+API token record". The reasons:
+
+- `unsigned`: the record has no signature.
+- `unknown_key`: a key the gateways do not hold signed it. Right after a
+  `wiped` reset ([Gateway signer reset](#gateway-signer-reset)) this is
+  every API token made before the wipe, not a new incident: make new
+  tokens.
+- `bad_signature` or `changed`: the record was changed after a gateway
+  signed it.
+- `other_cell`: a gateway signed it for another cell.
+- `no_cell`: the node has no cell id of its own: its cluster CA file
+  holds no certificate.
+
+1. For `no_cell`, fix the node's cluster CA file; the node refuses every
+   API token until then.
+2. Otherwise treat it as a security incident: only the orchestrator, which
+   Aerol runs, serves the token list, and it served a record no gateway
+   made as it stands. Note the token ids from the log and tell Aerol
+   support at once. Those tokens do not work on any node that checks them.
+
+A revoked token the cell still serves (`revoked`) is the customer's own
+revoke. It is counted but not paged. A record the node could not check yet
+(`no_keys`, `no_revoked_list`) is an outage, not this alert: see
+[Token records unchecked](#token-records-unchecked).
+
+### Token records unchecked
+
+`SandboxdTokenRecordsUnchecked`: a gateway or worker of a remote cell has
+refused API token records for five minutes because it could not check
+them. Callers with API tokens get 401 on that node. The node logs each
+refused record once, under "could not check yet". The reasons:
+
+- `no_keys`: the node has read no approval key from the gateways since it
+  started.
+- `no_revoked_list`: it has read no revoked-token list that the data ring
+  signed. Until it has, it cannot tell "nothing revoked" from "not read
+  yet", so it refuses rather than let a revoked token through.
+
+A healthy cell never refuses for these: a lookup on a node that just
+started waits for its first read (up to about 4 s). So the gateways' key
+feed does not reach this node.
+
+1. Check that at least one gateway signs: `aerolvm_gateway_signer{key="ready"}`
+   is 1 on a gateway. `SandboxdGatewaySignerNotReady` fires when it is not;
+   see [Gateway signer reset](#gateway-signer-reset).
+2. Check that the node reaches the gateways over the cluster network: it
+   reads each gateway's key feed, and a link cut or a network policy can
+   block that.
+3. It clears on the node's next read (every minute, and on a lookup at
+   most every 5 s) once a gateway answers. No restart is needed.
 
 ### Rotate the key-store key
 

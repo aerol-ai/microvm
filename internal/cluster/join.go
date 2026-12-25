@@ -420,6 +420,8 @@ func JoinReason(err error) string {
 		return "no_ca_signer"
 	case errors.Is(err, ErrJoinNodeIDInvalid):
 		return "bad_request"
+	case errors.Is(err, ErrCellGenerationPending):
+		return "generation_pending"
 	case errors.Is(err, ErrNotLeader):
 		return "not_leader"
 	case errors.Is(err, ErrExternalCAMode), errors.Is(err, ErrJoinByCertOff):
@@ -1078,6 +1080,9 @@ func (c *Cluster) nodeIDTaken(nodeID, keyHash string) bool {
 func (c *Cluster) Join(ctx context.Context, req JoinRequest, source netip.Addr) (JoinResponse, error) {
 	if err := c.refuseInExternalCAMode(); err != nil {
 		return JoinResponse{}, err
+	}
+	if c.cellGenerationMarkerPending() {
+		return JoinResponse{}, ErrCellGenerationPending
 	}
 	tok, err := c.checkJoinToken(req.Token)
 	if err != nil {

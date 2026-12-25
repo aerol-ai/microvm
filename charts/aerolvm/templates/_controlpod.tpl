@@ -27,7 +27,43 @@ node alike. */ -}}
 {{- $gateway := eq $role "gateway" -}}
 {{- $edge := and $gateway $root.Values.edge.enabled -}}
 {{- $kubeAPI := $root.Values.cluster.agentSandboxAPI.enabled -}}
-{{- if and $gateway $kubeAPI }}
+{{- $signer := and $gateway (include "aerolvm.remoteCell" $root) -}}
+{{- if $signer }}
+# A remote cell's gateway keeps its token signing state in one Secret
+# (gateway-signer.yaml), through its own service account. The account's
+# token reaches the agent container only (the gateway-api-token volume),
+# not the edge or setup containers, which have no use for it.
+serviceAccountName: {{ $root.Values.cluster.name }}-gateway
+automountServiceAccountToken: false
+{{- $anti := $root.Values.cluster.gateways.workerAntiAffinity | default "preferred" }}
+{{- if not (has $anti (list "preferred" "required" "none")) }}
+{{- fail (printf "cluster.gateways.workerAntiAffinity is preferred, required or none, got %q" $anti) }}
+{{- end }}
+{{- if ne $anti "none" }}
+{{- $terms := list (dict "topologyKey" "kubernetes.io/hostname" "namespaces" (uniq (list $root.Release.Namespace $root.Values.cluster.workerNamespace)) "labelSelector" (dict "matchLabels" (dict "aerolvm.io/cluster" $root.Values.cluster.name "app.kubernetes.io/component" "worker"))) }}
+{{- if eq $root.Values.install.mode "pod" }}
+{{- /* In pod mode each sandbox is a pod of its own, in the sandbox namespace, with no cluster label (internal/runtime/kubepod podspec.go). */}}
+{{- $terms = append $terms (dict "topologyKey" "kubernetes.io/hostname" "namespaces" (list $root.Values.podMode.sandboxNamespace) "labelSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "aerolvm" "app.kubernetes.io/component" "sandbox"))) }}
+{{- end }}
+# Not on a machine that runs sandboxes (a worker's, and in pod mode a
+# sandbox pod's): the account's token on this machine reaches the signing
+# keys. Separate node pools for gateways and workers make it certain
+# (cluster.gateways.nodeSelector).
+affinity:
+  podAntiAffinity:
+    {{- if eq $anti "required" }}
+    requiredDuringSchedulingIgnoredDuringExecution:
+      {{- toYaml $terms | nindent 6 }}
+    {{- else }}
+    preferredDuringSchedulingIgnoredDuringExecution:
+      {{- range $terms }}
+      - weight: 100
+        podAffinityTerm:
+          {{- toYaml . | nindent 10 }}
+      {{- end }}
+    {{- end }}
+{{- end }}
+{{- else if and $gateway $kubeAPI }}
 # The agent-sandbox API (C17) asks Kubernetes who may do what
 # (SubjectAccessReview) and reads the front-proxy CA: the one Kubernetes
 # right a gateway holds, through its own service account.
@@ -81,7 +117,7 @@ containers:
         {{- if $edge }}
         # Caddy's admin API first, as on the worker (finding F15).
         for _ in $(seq 1 60); do
-          (exec 3<>/dev/tcp/127.0.0.1/2019) 2>/dev/null && break
+          {{ include "aerolvm.caddyAdminUp" $root }} && break
           sleep 1
         done
         {{- end }}
@@ -133,12 +169,15 @@ containers:
       - { name: SB_HOSTPORT_FORWARDING, value: "false" }
       - { name: SB_ENABLE_SSH_GATEWAY, value: "true" }
       {{- end }}
+      {{- if $signer }}
+      - { name: SB_CLUSTER_GATEWAY_SIGNER_SECRET, value: {{ include "aerolvm.gatewaySignerSecret" $root | quote }} }
+      {{- end }}
       {{- if $edge }}
       - { name: SB_ENABLE_CADDY, value: "true" }
       - { name: SB_DOMAIN, value: {{ $root.Values.edge.domain | quote }} }
       - { name: SB_PUBLIC_HOST, value: {{ $root.Values.edge.domain | quote }} }
       - { name: SB_INGRESS_ADVERTISE_HOST, value: {{ $root.Values.edge.domain | quote }} }
-      - { name: SB_CADDY_ADMIN_URL, value: "http://127.0.0.1:2019" }
+      - { name: SB_CADDY_ADMIN_URL, value: "unix://{{ include "aerolvm.caddyAdminSocket" $root }}" }
       - { name: SB_CADDY_SERVER_ID, value: srv0 }
       - { name: SB_L4_TLS_LISTEN, value: ":443" }
       - { name: SB_L4_TLS_FALLBACK, value: "127.0.0.1:8443" }
@@ -202,9 +241,13 @@ containers:
       - { name: tmp, mountPath: /tmp }
       {{- if $edge }}
       - { name: edge-cert, mountPath: /etc/aerolvm/tls, readOnly: true }
+      - { name: caddy-admin, mountPath: {{ include "aerolvm.caddyAdminDir" $root }} }
       {{- end }}
       {{- if and $gateway $kubeAPI }}
       - { name: agent-sandbox-tls, mountPath: /etc/aerolvm/agent-sandbox-api, readOnly: true }
+      {{- end }}
+      {{- if $signer }}
+      - { name: gateway-api-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
       {{- end }}
       {{- with include "aerolvm.identityFileMount" $root }}{{ . | nindent 6 }}{{ end }}
       {{- with include "aerolvm.auditMount" $root }}{{ . | nindent 6 }}{{ end }}
@@ -213,6 +256,9 @@ containers:
     image: {{ include "aerolvm.image" (dict "root" $root "name" "aerolvm-edge") }}
     imagePullPolicy: {{ $root.Values.image.pullPolicy }}
     args: ["run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+    # The Caddyfile takes its admin address from this (edge-config.yaml).
+    env:
+      - { name: AEROL_CADDY_ADMIN, value: {{ include "aerolvm.caddyAdminListen" $root | quote }} }
     securityContext:
       allowPrivilegeEscalation: false
       readOnlyRootFilesystem: true
@@ -226,6 +272,7 @@ containers:
       - { name: edge-tls, mountPath: /etc/aerolvm/tls, readOnly: true }
       - { name: edge-data, mountPath: /data }
       - { name: edge-state, mountPath: /config }
+      - { name: caddy-admin, mountPath: {{ include "aerolvm.caddyAdminDir" $root }} }
       {{- with include "aerolvm.publicSocketMount" $root }}{{ . | nindent 6 }}{{ end }}
   {{- end }}
 volumes:
@@ -242,6 +289,17 @@ volumes:
       items:
         - { key: tls.crt, path: tls.crt }
         - { key: tls.key, path: tls.key }
+  {{- end }}
+  {{- if $signer }}
+  # What automountServiceAccountToken would give every container, given to
+  # the agent alone: a token the kubelet renews, the cluster CA and the
+  # namespace.
+  - name: gateway-api-token
+    projected:
+      sources:
+        - serviceAccountToken: { path: token, expirationSeconds: 3607 }
+        - configMap: { name: kube-root-ca.crt, items: [{ key: ca.crt, path: ca.crt }] }
+        - downwardAPI: { items: [{ path: namespace, fieldRef: { apiVersion: v1, fieldPath: metadata.namespace } }] }
   {{- end }}
   {{- if $edge }}
   - name: edge-config
@@ -260,5 +318,9 @@ volumes:
         - { key: tls.crt, path: tls.crt }
   - { name: edge-data, emptyDir: {} }
   - { name: edge-state, emptyDir: {} }
+  # Caddy's admin socket (aerolvm.caddyAdminDir): the edge and the agent
+  # mount it, both uid 65532, and this pod runs no sandbox, so the folder
+  # stays as the kubelet makes it.
+  - { name: caddy-admin, emptyDir: {} }
   {{- end }}
 {{- end -}}

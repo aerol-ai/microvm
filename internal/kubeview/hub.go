@@ -19,8 +19,19 @@
 // the real view coming back after the in-flux view replaces every row: the
 // hub cannot tell what changed in between, so it closes every watch with
 // ErrExpired and starts its ring at the new position. While the feed is in
-// flux (no answer from the control plane past its age limit) the hub is
-// not ready: it never serves rows with their owners blanked.
+// flux (no answer from the control plane past its age limit, or a cell
+// restore until the feed's walk lands) the hub is not ready: it never
+// serves rows with their owners blanked.
+//
+// After a cell restore (a cell generation reset, PlacementFeedEvent.Reset)
+// the Raft log starts again from the backup's index, so the new view's
+// position may be below every one handed out before. The hub then moves
+// its position and floor down to it; positions never move down otherwise.
+// Known gap (issue #2081): a client that resumes a watch with a
+// resourceVersion from before the restore that falls inside the new
+// history's range is not refused, and misses the changes up to it. The
+// restore runbook restarts the API's clients until RVs carry the
+// generation.
 package kubeview
 
 import (
@@ -176,7 +187,10 @@ func (h *Hub) Apply(ev cluster.PlacementFeedEvent) {
 			h.applyChangeLocked(ch)
 		}
 	}
-	if ev.Next > h.position {
+	// A restore's first view is the one event that moves the position
+	// down (see the package comment).
+	reset := ev.View && !ev.InFlux && ev.Reset
+	if ev.Next > h.position || reset {
 		h.position = ev.Next
 		close(h.moved)
 		h.moved = make(chan struct{})

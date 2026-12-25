@@ -797,7 +797,7 @@ func TestJoinErrorStatusAndReason(t *testing.T) {
 	reasons := map[error]string{
 		nil: "ok", ErrJoinTokenUsed: "token_used", ErrJoinTokenFormat: "token_invalid", ErrJoinVersion: "version",
 		&JoinDialBackError{}: "dial_back", ErrNoCASigner: "no_ca_signer", ErrJoinNodeIDInvalid: "bad_request",
-		ErrNotLeader: "not_leader", ErrJoinRemoteRole: "remote_role", ErrJoinNoLink: "no_link", errors.New("x"): "error",
+		ErrNotLeader: "not_leader", ErrCellGenerationPending: "generation_pending", ErrJoinRemoteRole: "remote_role", ErrJoinNoLink: "no_link", errors.New("x"): "error",
 	}
 	for err, want := range reasons {
 		if got := JoinReason(err); got != want {

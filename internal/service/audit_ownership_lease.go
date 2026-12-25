@@ -132,6 +132,17 @@ type auditOwnershipLeases struct {
 	// auditBindingReadErrorTTL. Set once, before any use; a test may
 	// change it.
 	errTTL time.Duration
+	// storeReadHook, when set (tests), sees the context each local store
+	// read gets, just before the read: a test pins that the read runs
+	// apart from the request and has its own bound.
+	storeReadHook func(context.Context)
+}
+
+// sawStoreRead hands a local store read's context to storeReadHook.
+func (l *auditOwnershipLeases) sawStoreRead(ctx context.Context) {
+	if l.storeReadHook != nil {
+		l.storeReadHook(ctx)
+	}
 }
 
 func (s *Service) ownershipLeases() *auditOwnershipLeases {
@@ -317,6 +328,7 @@ func (s *Service) resolveAuditBinding(ctx context.Context, sandboxID string) (au
 		// none of its audit records is dropped meanwhile.
 		if s.store != nil {
 			jctx, cancel := context.WithTimeout(readCtx, auditBindingStoreReadTimeout)
+			s.ownershipLeases().sawStoreRead(jctx)
 			inc, held, err := s.store.OpenCutoffJournalIncarnation(jctx, sandboxID)
 			cancel()
 			if err != nil {
@@ -362,6 +374,7 @@ func (s *Service) resolveAuditBinding(ctx context.Context, sandboxID string) (au
 	// fail them all (#2073 review, round 2).
 	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditBindingStoreReadTimeout)
 	defer cancel()
+	s.ownershipLeases().sawStoreRead(readCtx)
 	sandbox, err := s.store.Get(readCtx, sandboxID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {

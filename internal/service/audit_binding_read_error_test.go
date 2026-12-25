@@ -44,7 +44,10 @@ func newLookupCluster(self string) *lookupCluster {
 	return &lookupCluster{Noop: cluster.NewNoop(self, "http://"+self, ""), placements: map[string]cluster.Placement{}}
 }
 
-func (c *lookupCluster) LookupPlacement(_ context.Context, id string) (cluster.Placement, bool, error) {
+// LookupPlacement honours its context, as the Agent's network read does: a
+// read on a context that has ended fails with that context's error. So a
+// read tied to the request fails for a hung-up sender (#2073 review, round 3).
+func (c *lookupCluster) LookupPlacement(ctx context.Context, id string) (cluster.Placement, bool, error) {
 	c.mu.Lock()
 	c.lookups++
 	block, started := c.block, c.started
@@ -55,6 +58,9 @@ func (c *lookupCluster) LookupPlacement(_ context.Context, id string) (cluster.P
 		default:
 		}
 		<-block
+	}
+	if err := ctx.Err(); err != nil {
+		return cluster.Placement{}, false, err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -364,6 +370,23 @@ func TestEgressAuditBindingDoesNotRememberTheCallersOwnEnd(t *testing.T) {
 		}
 	})
 
+	// The placement read itself runs apart from the request: a hung-up
+	// sender's record is still judged, from a placement read that succeeds.
+	t.Run("cluster, placement read", func(t *testing.T) {
+		cl := newLookupCluster("node-a")
+		cl.set(nil, cluster.Placement{SandboxID: "sb-live", OwnerNodeID: "node-a", IncarnationID: "inc-1"})
+		if _, _, err := cl.LookupPlacement(gone, "sb-live"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("the fake on an ended context: %v, want context.Canceled", err)
+		}
+		svc := &Service{cfg: config.Config{EnableCluster: true}, cluster: cl}
+		if err := svc.validateEgressAuditBinding(gone, "sb-live", "inc-1"); err != nil {
+			t.Fatalf("hung-up sender: %v, want accepted (the placement read is not tied to the request)", err)
+		}
+		if lookups, _ := cl.counts(); lookups != 2 {
+			t.Fatalf("lookups = %d, want 2 (the fake's own check, then the binding's read)", lookups)
+		}
+	})
+
 	// A sandbox made while cut off (#2078) is bound by its open journal
 	// row, read before the placement and apart from the request too.
 	t.Run("cluster, held", func(t *testing.T) {
@@ -404,6 +427,70 @@ func TestEgressAuditBindingDoesNotRememberTheCallersOwnEnd(t *testing.T) {
 			t.Fatalf("next sender: %v, want accepted", err)
 		}
 	})
+}
+
+// Each local store read in the binding check (the cut-off journal row in
+// cluster mode, the sandbox row in standalone mode) runs apart from the
+// request, yet has its own bound: auditBindingStoreReadTimeout, the agent's
+// placement-read bound. With no bound, a stuck read would hold every record
+// in its single flight (#2073 review, round 3).
+func TestEgressAuditBindingStoreReadsAreBoundedApartFromTheRequest(t *testing.T) {
+	if auditBindingStoreReadTimeout != 5*time.Second {
+		t.Fatalf("auditBindingStoreReadTimeout = %v, want 5s (the placement read's bound)", auditBindingStoreReadTimeout)
+	}
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	cases := []struct {
+		name    string
+		cluster bool
+	}{
+		{"cluster, journal read", true},
+		{"standalone, row read", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, st, _ := newServiceRuntimeHarness(t, &recordingRuntime{})
+			if tc.cluster {
+				svc.cfg.EnableCluster = true
+				cl := newLookupCluster("node-a")
+				cl.set(nil, cluster.Placement{SandboxID: "sb-bound", OwnerNodeID: "node-a", IncarnationID: "inc-1"})
+				svc.AttachCluster(cl)
+			} else if err := st.Create(context.Background(), &models.Sandbox{
+				ID: "sb-bound", Image: "wasm", Status: models.SandboxStatusStarted, AuditIncarnationID: "inc-1",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			type seen struct {
+				err      error
+				deadline time.Time
+				ok       bool
+			}
+			var reads []seen
+			svc.ownershipLeases().storeReadHook = func(ctx context.Context) {
+				dl, ok := ctx.Deadline()
+				reads = append(reads, seen{err: ctx.Err(), deadline: dl, ok: ok})
+			}
+			before := time.Now()
+			if err := svc.validateEgressAuditBinding(gone, "sb-bound", "inc-1"); err != nil {
+				t.Fatalf("hung-up sender: %v, want accepted", err)
+			}
+			after := time.Now()
+			if len(reads) != 1 {
+				t.Fatalf("store reads = %d, want 1", len(reads))
+			}
+			r := reads[0]
+			if r.err != nil {
+				t.Fatalf("the store read's context had ended (%v): it is tied to the request", r.err)
+			}
+			if !r.ok {
+				t.Fatal("the store read has no deadline: a stuck read would hold its whole flight")
+			}
+			if r.deadline.Before(before.Add(auditBindingStoreReadTimeout)) || r.deadline.After(after.Add(auditBindingStoreReadTimeout)) {
+				t.Fatalf("store read deadline = %v after the call, want %v", r.deadline.Sub(before), auditBindingStoreReadTimeout)
+			}
+		})
+	}
 }
 
 // The ingest answers a failed read with 503, never 401, because the worker

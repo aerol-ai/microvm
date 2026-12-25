@@ -144,8 +144,10 @@ func ServingTLS(cert tls.Certificate, fp *FrontProxy) *tls.Config {
 	}
 }
 
-// KubeClient is the few kube-apiserver calls the API makes, over plain
-// HTTPS with the pod's service account: no client library.
+// KubeClient is the few kube-apiserver calls a gateway makes, over plain
+// HTTPS with the pod's service account: no client library. The API asks
+// who may do what; a remote cell's gateway reads and writes its signer
+// Secret (secrets.go).
 type KubeClient struct {
 	Host   string
 	Token  func() (string, error)
@@ -213,9 +215,33 @@ func (k *KubeClient) do(ctx context.Context, method, path string, in, out any) e
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("kubeapi: %s %s: %d %s", method, path, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return &APIError{Method: method, Path: path, Code: resp.StatusCode, Message: strings.TrimSpace(string(raw))}
 	}
 	return json.Unmarshal(raw, out)
+}
+
+// APIError is an answer from the kube-apiserver that is not a success. A
+// caller tells "not there", "not allowed" and "changed since you read it"
+// apart by Code (APIErrorCode).
+type APIError struct {
+	Method  string
+	Path    string
+	Code    int
+	Message string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("kubeapi: %s %s: %d %s", e.Method, e.Path, e.Code, e.Message)
+}
+
+// APIErrorCode is the HTTP status the kube-apiserver answered err with, or
+// 0 when err is not its answer (a network error, say).
+func APIErrorCode(err error) int {
+	var e *APIError
+	if errors.As(err, &e) {
+		return e.Code
+	}
+	return 0
 }
 
 // FrontProxyConfig reads the front-proxy settings the kube-apiserver

@@ -303,6 +303,10 @@ func TestCov96OutboxRefreshOrdersProbesByLastProbe(t *testing.T) {
 // fleet, the replacement set equals the current one and reseal is a no-op
 // rather than a pointless re-encryption.
 func TestCov96OutboxResealNoOpWhenReplacementMatchesCurrent(t *testing.T) {
+	// The reseal path records holders for the sandbox in the process-wide
+	// holder sets; clear them, as the other holder tests do.
+	clearSecretFanoutHolders("cov96ob-same")
+	t.Cleanup(func() { clearSecretFanoutHolders("cov96ob-same") })
 	st := openSealTestStore(t)
 	cl := newCov96OutboxCluster("node-a", "node-a", "node-b")
 	svc := &Service{

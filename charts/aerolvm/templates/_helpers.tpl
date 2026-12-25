@@ -263,6 +263,39 @@ sandboxd would refuse to start, so a mistake shows at `helm install`, not as
 crash-looping pods.
 */}}
 {{- define "aerolvm.publicSocketDir" -}}/run/sandboxd-public{{- end -}}
+{{- /* Caddy's admin API, on a unix socket in a volume only the edge and the
+agent mount (as scripts/install.sh does on a VM): on loopback every process
+in the pod's network could reach it. Caddy, uid 65532, makes the socket
+with mode 0220; the agent opens it as 65532 on a server or gateway, as
+root in privilege mode single, and as 65531 in split, which the agent
+image lists in group 65532 (packaging/images/aerolvm.Dockerfile). */ -}}
+{{- define "aerolvm.caddyAdminDir" -}}/run/aerolvm-caddy{{- end -}}
+{{- define "aerolvm.caddyAdminSocket" -}}{{ include "aerolvm.caddyAdminDir" . }}/admin.sock{{- end -}}
+{{- /* Caddy's admin listen address for the socket. The edge container's
+AEROL_CADDY_ADMIN carries it, not the Caddyfile: the Caddyfile is a shared
+ConfigMap, which the kubelet also writes into pods an older chart made, and
+those pods have no socket folder (edge-config.yaml). */ -}}
+{{- define "aerolvm.caddyAdminListen" -}}unix/{{ include "aerolvm.caddyAdminSocket" . }}|0220{{- end -}}
+{{- /* Upgrade notes for the move of Caddy's admin API to the socket: a pod
+an older chart made keeps the TCP address (aerolvm.caddyAdminListen) until
+it is made again, and a chart upgrade makes no pod again. */ -}}
+{{- define "aerolvm.caddyAdminNotes" -}}
+{{- if and .Release.IsUpgrade .Values.edge.enabled }}
+
+Caddy's admin API listens on a Unix socket only in pods made by this chart
+version or a later one. A pod an older chart made keeps it on 127.0.0.1:2019,
+and keeps working, until the pod is made again:
+{{- if eq .Values.mode "cluster" }} a gateway or server pod when you
+replace it, a worker when its machine is replaced (kubectl cordon <node>).
+{{- else }} the worker pod when you delete it,
+which ends every sandbox on it.
+{{- end }}
+{{- end }}
+{{- end -}}
+{{- /* The agent's wait for Caddy's admin API (finding F15): a connect, not
+[ -S ]. A Caddy that was killed leaves its socket file in the emptyDir,
+and a test for the file would pass before the new Caddy listens. */ -}}
+{{- define "aerolvm.caddyAdminUp" -}}perl -MIO::Socket::UNIX -e 'IO::Socket::UNIX->new(Peer => shift) or exit 1' {{ include "aerolvm.caddyAdminSocket" . }} 2>/dev/null{{- end -}}
 {{- /* One folder down: the volume's own root belongs to root, and sandboxd,
 not root on a server or gateway, sets its socket folder's owner and mode. */ -}}
 {{- define "aerolvm.publicSocket" -}}{{ include "aerolvm.publicSocketDir" . }}/api/api.sock{{- end -}}
@@ -565,4 +598,16 @@ word. */}}
 - { name: SB_DB_WAL_SIZE_LIMIT, value: {{ $s | quote }} }
 {{- end }}
 {{- end }}
+{{- end -}}
+
+{{- /* "true" for a remote cell's install (cluster.orchestrator.remote):
+its gateways and workers, with the orchestrator elsewhere. */ -}}
+{{- define "aerolvm.remoteCell" -}}
+{{- if and (eq .Values.mode "cluster") (ne ((.Values.cluster.orchestrator.remote | default dict).apiURL | default "") "") }}true{{ end }}
+{{- end -}}
+
+{{- /* The Secret a remote cell's gateways keep their token signing state
+in (gateway-signer.yaml). */ -}}
+{{- define "aerolvm.gatewaySignerSecret" -}}
+{{ .Values.cluster.name }}-gateway-signer
 {{- end -}}

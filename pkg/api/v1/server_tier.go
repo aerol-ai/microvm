@@ -66,6 +66,13 @@ func (h *handlers) otherNode(r *http.Request) bool {
 	return c == nil || id != c.SelfNodeID()
 }
 
+// identityKeysOnServers reports whether the servers keep the identity
+// keys: everywhere but a remote cell, where a gateway does and Aerol's
+// servers must not be asked to rotate.
+func (h *handlers) identityKeysOnServers(*http.Request) bool {
+	return !h.deps.Service.IdentityKeysAtGateways()
+}
+
 // sendToServer forwards r, with the caller's own credential, to a server.
 // A call that carries none (a node-local caller's credential is dropped on
 // the way, cluster.StampForward) still goes: the server then sees this node

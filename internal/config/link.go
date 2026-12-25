@@ -188,6 +188,7 @@ func (cfg *Config) loadLinkConfig() error {
 		cfg.ClusterLinkLanes = n
 	}
 	cfg.ClusterOrchestratorFile = strings.TrimSpace(os.Getenv("SB_CLUSTER_ORCHESTRATOR_FILE"))
+	cfg.ClusterGatewaySignerSecret = strings.TrimSpace(os.Getenv("SB_CLUSTER_GATEWAY_SIGNER_SECRET"))
 	cfg.ClusterLinkEntryListenAddr = getEnv("SB_CLUSTER_LINK_ENTRY_LISTEN", DefaultLinkEntryListenAddr)
 	serve, set, err := envBoolStrict("SB_CLUSTER_SERVE_SANDBOX_ROUTES")
 	if err != nil {
@@ -272,6 +273,17 @@ func (cfg *Config) validateLinkConfig() error {
 			return fmt.Errorf("SB_CLUSTER_SERVE_SANDBOX_ROUTES=false is for cluster nodes with only the server role, got SB_NODE_ROLE=%q", cfg.NodeRole)
 		}
 	}
+	if cfg.ClusterGatewaySignerSecret != "" {
+		// Only a remote cell's gateways hold the signing state: never a
+		// worker, which holds the data ring too and must not get the
+		// seed, and never a node of a flat cluster, whose servers sign.
+		if !cfg.ClusterOrchestratorRemote || !cfg.IsIngress() || cfg.IsWorker() {
+			return fmt.Errorf("SB_CLUSTER_GATEWAY_SIGNER_SECRET is for a remote cell's gateway (SB_CLUSTER_ORCHESTRATOR=remote, SB_NODE_ROLE=ingress), got SB_NODE_ROLE=%q", cfg.NodeRole)
+		}
+		if !isDNSSubdomain(cfg.ClusterGatewaySignerSecret) {
+			return fmt.Errorf("SB_CLUSTER_GATEWAY_SIGNER_SECRET must be a Kubernetes Secret name, got %q", cfg.ClusterGatewaySignerSecret)
+		}
+	}
 	if !cfg.ClusterOrchestratorRemote {
 		if cfg.ClusterOrchestratorFile != "" {
 			return errors.New("SB_CLUSTER_ORCHESTRATOR_FILE is set but SB_CLUSTER_ORCHESTRATOR is not remote")
@@ -307,4 +319,24 @@ func (cfg *Config) validateLinkConfig() error {
 		}
 	}
 	return nil
+}
+
+// isDNSSubdomain reports whether s is a Kubernetes object name (RFC 1123
+// subdomain): at most 253 bytes of lowercase letters, digits, '-' and '.',
+// each dot-separated part starting and ending with a letter or digit.
+func isDNSSubdomain(s string) bool {
+	if s == "" || len(s) > 253 {
+		return false
+	}
+	for _, part := range strings.Split(s, ".") {
+		if part == "" || part[0] == '-' || part[len(part)-1] == '-' {
+			return false
+		}
+		for _, c := range part {
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }

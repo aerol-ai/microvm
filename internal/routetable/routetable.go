@@ -245,7 +245,10 @@ var tables = map[Listener]map[string]Row{
 var internalRows = map[string]Row{
 	"POST /internal/apply":     peer, // a Raft apply a node forwards to the leader
 	"GET /internal/read-index": peer, // a restarted follower asks the leader
-	"POST /internal/capacity":  peer, // a node behind the link pushes its capacity to the cell
+	// a node asks the leader whether to adopt the cell's generation id or
+	// reset its copy; no data, only the verdict
+	"GET /internal/cell-generation": peer,
+	"POST /internal/capacity":       peer, // a node behind the link pushes its capacity to the cell
 	"/": {
 		Callers: Peer | Orchestrator,
 		Why:     "hands every other call to the API handler, where the call's own API row decides",
@@ -521,12 +524,14 @@ var apiRows = map[string]Row{
 	"GET /v1/cluster/internal/drain/{id}":                 peer,
 	"GET /v1/cluster/internal/drained-nodes":              peer,
 	"GET /v1/cluster/internal/enrollment-node/{id}":       peer,
+	"GET /v1/cluster/internal/gateway-keys":               peer,
 	"GET /v1/cluster/internal/node-detail/{id}":           peer,
 	"GET /v1/cluster/internal/node-storage-retirements":   peer,
 	"GET /v1/cluster/internal/placement-by-name/{name}":   peer,
 	"GET /v1/cluster/internal/placement/{id}":             peer,
 	"GET /v1/cluster/internal/placements":                 peer,
 	"GET /v1/cluster/internal/placements/changes":         peer,
+	"GET /v1/cluster/internal/signin":                     peer, // a gateway or a server (the handler checks its role)
 	"GET /v1/cluster/internal/signing-keys":               peer,
 	"GET /v1/cluster/internal/snapshot-index":             peer,
 	"GET /v1/cluster/internal/snapshot-node":              peer,
@@ -541,6 +546,8 @@ var apiRows = map[string]Row{
 	"POST /v1/cluster/internal/ca-key":                    peer,
 	"POST /v1/cluster/internal/egress-profiles/read":      peer,
 	"POST /v1/cluster/internal/egress-profiles/write":     peer,
+	"POST /v1/cluster/internal/gateway-keys":              peer, // a gateway only (the handler checks its role)
+	"POST /v1/cluster/internal/signin/approve":            peer, // a gateway only (the handler checks its role)
 	"POST /v1/cluster/internal/identity/read":             peer,
 	"POST /v1/cluster/internal/identity/write":            peer,
 	"POST /v1/cluster/internal/join/write":                peer,

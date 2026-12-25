@@ -183,9 +183,11 @@ kubectl -n aerolvm-system logs <gateway-pod> -c edge --since=30m
 ```
 
 A line such as `bootstrap caddy layer4: get /config/apps/layer4: ...
-connection refused` means sandboxd cannot reach Caddy's admin API on
-`127.0.0.1:2019`. To restart Caddy there, delete the gateway pod; the
-operator starts another, and clients carry on through the other gateways.
+connection refused` or `no such file or directory` means sandboxd cannot
+reach Caddy's admin API on its socket, `/run/aerolvm-caddy/admin.sock` in
+the pod (`127.0.0.1:2019` on a chart from before the socket). To restart
+Caddy there, delete the gateway pod; the operator starts another, and
+clients carry on through the other gateways.
 After a restart sandboxd puts back Caddy's `:443` listener (the layer4
 app) within seconds; the Caddyfile alone does not have it.
 
