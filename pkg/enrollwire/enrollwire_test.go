@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
 	"testing"
@@ -61,7 +62,7 @@ func TestTradeAnswerCheck(t *testing.T) {
 		{"failure not UTF-8", enrollwire.TradeAnswer{State: enrollwire.StateReserved, Failure: "\xff"}, "failure is not printable text"},
 		{"negative retry", enrollwire.TradeAnswer{State: enrollwire.StateReserved, RetryAfterSeconds: -1}, "retryAfterSeconds -1 is not 0 to 3600"},
 		{"a retry past an hour", enrollwire.TradeAnswer{State: enrollwire.StateReserved, RetryAfterSeconds: 3601}, "retryAfterSeconds 3601 is not 0 to 3600"},
-		{"a retry that would overflow", enrollwire.TradeAnswer{State: enrollwire.StateReserved, RetryAfterSeconds: 1 << 40}, "is not 0 to 3600"},
+		{"a retry that would overflow", enrollwire.TradeAnswer{State: enrollwire.StateReserved, RetryAfterSeconds: math.MaxInt}, "is not 0 to 3600"},
 		{"failure with a right-to-left override", enrollwire.TradeAnswer{State: enrollwire.StateReserved, Failure: "ok\u202Edenied"}, "failure is not printable text"},
 		{"failure with a zero-width space", enrollwire.TradeAnswer{State: enrollwire.StateReserved, Failure: "a\u200Bb"}, "failure is not printable text"},
 		{"a CSR CheckCSR refuses", enrollwire.TradeAnswer{State: enrollwire.StateCSRHandedOut, CSR: "x"}, "the CSR: not a PEM"},
