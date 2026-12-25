@@ -1,0 +1,104 @@
+package service
+
+import (
+	"context"
+	"time"
+
+	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/identity"
+	"github.com/aerol-ai/microvm/internal/store"
+)
+
+// The token mirror's reset after a cell generation change, wired on a
+// worker or gateway (plans/cell-generation-id.md, sections 2.4 and 10). The
+// mirror (internal/identity) does the reset and the carry; the cluster
+// client confirms the id and stores the carry base; this file joins them:
+//   - the mirror's carry lives in state.db (tokenCarryStore);
+//   - the cluster client reads the mirror's copy for the base;
+//   - each confirm event that is a reset starts the mirror's reset, with the
+//     window for this node's role.
+
+// gatewayTokenResetWindow is a gateway's spread before its token walk. A
+// gateway serves every API call that comes in through the cell's front
+// door, so it walks within seconds; the walks of a few gateways are small
+// next to the workers', which take the leader's spread (section 9).
+const gatewayTokenResetWindow = 3 * time.Second
+
+// tokenResetWindow is the spread before the token walk after a reset: a
+// gateway's few seconds, or the leader's spread for a worker, never under
+// the 30 s floor (a leader of an older build sends none).
+func tokenResetWindow(gateway bool, spread time.Duration) time.Duration {
+	if gateway {
+		return gatewayTokenResetWindow
+	}
+	return max(spread, cluster.TokenWalkSpreadFloor)
+}
+
+// tokenCarryStore is the mirror's identity.CarryStore over state.db (store
+// migration 23).
+type tokenCarryStore struct {
+	db  *store.Store
+	now func() time.Time
+}
+
+func (c tokenCarryStore) CarryBase(ctx context.Context) (identity.CarryBase, bool, error) {
+	b, ok, err := c.db.CellGenerationCarryBase(ctx)
+	return identity.CarryBase{GenerationID: b.GenerationID, Cursor: b.Cursor, Cut: b.Cut, TokenIDs: b.TokenIDs}, ok, err
+}
+
+func (c tokenCarryStore) CommitCarry(ctx context.Context, generationID string, ids []string) (int, error) {
+	return c.db.CommitCellGenerationCarry(ctx, generationID, ids, c.now())
+}
+
+func (c tokenCarryStore) Carried(ctx context.Context) ([]string, error) {
+	return c.db.CellGenerationCarry(ctx)
+}
+
+func (c tokenCarryStore) ReleaseCarry(ctx context.Context, ids []string, all bool) error {
+	return c.db.ReleaseCellGenerationCarry(ctx, ids, all)
+}
+
+// cellGenerationTokenHooks is the cluster client of a worker or gateway
+// (cluster.Agent): the confirm events, and the hook for the carry base.
+type cellGenerationTokenHooks interface {
+	SubscribeCellGeneration() (<-chan cluster.CellGenerationEvent, func())
+	SetCellGenerationTokenCopy(func() (cluster.CellGenerationTokenCopy, bool))
+}
+
+// followCellGenerationForTokens joins the mirror to the cluster client. It
+// subscribes before the mirror runs: an event before that would find an
+// empty copy, whose first walk loads the restored list anyway. It returns
+// at once; the follower ends with ctx.
+func (s *Service) followCellGenerationForTokens(ctx context.Context, m *identity.TokenMirror) {
+	hooks, ok := s.Cluster().(cellGenerationTokenHooks)
+	if !ok {
+		return
+	}
+	hooks.SetCellGenerationTokenCopy(func() (cluster.CellGenerationTokenCopy, bool) {
+		cursor, ids, ok := m.CellGenerationCopy()
+		return cluster.CellGenerationTokenCopy{Cursor: cursor, TokenIDs: ids}, ok
+	})
+	events, unsubscribe := hooks.SubscribeCellGeneration()
+	gateway := s.cfg.IsIngress() && !s.cfg.IsWorker()
+	go func() {
+		defer unsubscribe()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev, open := <-events:
+				if !open {
+					return
+				}
+				// An overflow dropped events, one of which may have been a
+				// reset: reset to be safe (the base in state.db keeps
+				// the carry right whatever the events said).
+				if !ev.Reset && !ev.Overflow {
+					continue
+				}
+				cluster.NoteCellGenerationTokenReset()
+				m.ResetForCellGeneration(tokenResetWindow(gateway, ev.Spread))
+			}
+		}
+	}()
+}

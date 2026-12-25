@@ -337,8 +337,10 @@ func (unavailableTokens) LookupToken(string) (identity.TokenRecord, bool, bool) 
 // AttachCluster and before the API server is built.
 //
 // Boot cost: one SELECT of api_tokens on a single node; nothing on a Raft
-// server; one background goroutine on any other cluster node. Nothing runs
-// on CreateSandbox.
+// server; on any other cluster node two background goroutines (the mirror,
+// and its follower of the cell generation, token_carry.go) and, when the
+// mirror starts, two reads of the token carry in state.db. Nothing runs on
+// CreateSandbox.
 func (s *Service) StartAPITokens(ctx context.Context) error {
 	if !s.cfg.IdentityEnabled {
 		return nil
@@ -361,8 +363,13 @@ func (s *Service) StartAPITokens(ctx context.Context) error {
 				// Only a remote cell's gateways and workers check the
 				// records: there the orchestrator that serves them is Aerol's.
 				RecordKeys: s.tokenRecordKeys(),
+				// The carry of a cell generation reset lives in state.db
+				// (token_carry.go).
+				Carry:       tokenCarryStore{db: s.store, now: s.apiTokenNow},
+				OnResetting: cluster.SetCellGenerationTokensResetting,
 			})
 			s.apiTokenMirror = m
+			s.followCellGenerationForTokens(ctx, m)
 			go m.Run(ctx)
 		}
 	}
