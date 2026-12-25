@@ -22,7 +22,7 @@ func goodReport() Report {
 // may point a public name at, a DNS state it can read, and nothing past
 // the caps. Each refusal says why.
 func TestReportCheck(t *testing.T) {
-	denied, err := ParseDenied("SB_CLUSTER_EDGE_DENY", "44.200.0.0/16, 2600:1f18::/32, 3.4.5.6, aerol.cloud")
+	denied, err := ParseDenied("SB_CLUSTER_EDGE_DENY", "44.200.0.0/16, 2600:1f18::/32, 3.4.5.6, ::ffff:52.94.0.0/112, aerol.cloud")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,6 +65,23 @@ func TestReportCheck(t *testing.T) {
 		{name: "an Aerol IPv6 range", change: func(r *Report) { r.Addresses = []string{"2600:1f18::9"} }, err: "is in a range no edge may use"},
 		{name: "an Aerol address", change: func(r *Report) { r.Addresses = []string{"3.4.5.6"} }, err: "3.4.5.6 is in a range no edge may use"},
 		{name: "an Aerol address, IPv4-mapped", change: func(r *Report) { r.Addresses = []string{"::ffff:3.4.5.6"} }, err: "3.4.5.6 is in a range no edge may use"},
+		// The deny list names this range IPv4-mapped: it still holds.
+		{name: "in an Aerol range denied IPv4-mapped", change: func(r *Report) { r.Addresses = []string{"52.94.7.7"} }, err: "52.94.7.7 is in a range no edge may use"},
+		{name: "in an Aerol range denied IPv4-mapped, IPv4-mapped", change: func(r *Report) { r.Addresses = []string{"::ffff:52.94.7.7"} }, err: "52.94.7.7 is in a range no edge may use"},
+		{name: "6to4, with a private address inside", change: func(r *Report) { r.Addresses = []string{"2002:a00:5::1"} }, err: "is not a public address"},
+		{name: "6to4, with an Aerol address inside", change: func(r *Report) { r.Addresses = []string{"2002:2cc8:101::1"} }, err: "is not a public address"},
+		{name: "the 6to4 relay range", change: func(r *Report) { r.Addresses = []string{"192.88.99.1"} }, err: "is not a public address"},
+		{name: "IPv6 site-local", change: func(r *Report) { r.Addresses = []string{"fec0::1"} }, err: "is not a public address"},
+		// An IPv4 address in a form the address parser does not take must
+		// not pass as a host name.
+		{name: "an Aerol address with a trailing dot", change: func(r *Report) { r.Addresses = []string{"44.200.1.1."} }, err: "neither an IP address nor a full DNS name"},
+		{name: "a private address with a trailing dot", change: func(r *Report) { r.Addresses = []string{"10.0.0.5."} }, err: "neither an IP address nor a full DNS name"},
+		{name: "loopback with a trailing dot", change: func(r *Report) { r.Addresses = []string{"127.0.0.1."} }, err: "neither an IP address nor a full DNS name"},
+		{name: "the metadata endpoint with a trailing dot", change: func(r *Report) { r.Addresses = []string{"169.254.169.254."} }, err: "neither an IP address nor a full DNS name"},
+		{name: "an address in octal", change: func(r *Report) { r.Addresses = []string{"010.0.0.5"} }, err: "neither an IP address nor a full DNS name"},
+		{name: "an address in hex", change: func(r *Report) { r.Addresses = []string{"0x2c.0xc8.1.1"} }, err: "neither an IP address nor a full DNS name"},
+		{name: "an address in short form", change: func(r *Report) { r.Addresses = []string{"44.13107457"} }, err: "neither an IP address nor a full DNS name"},
+		{name: "digit labels before the last", change: func(r *Report) { r.Addresses = []string{"10.0.0.5.lb.example.net"} }, want: []string{"10.0.0.5.lb.example.net"}},
 		{name: "a name in an Aerol zone", change: func(r *Report) { r.Addresses = []string{"api.aerol.cloud"} }, err: "api.aerol.cloud is in a zone no edge may use"},
 		{name: "an Aerol zone itself", change: func(r *Report) { r.Addresses = []string{"Aerol.Cloud."} }, err: "aerol.cloud is in a zone no edge may use"},
 		{name: "a name that only ends like an Aerol zone", change: func(r *Report) { r.Addresses = []string{"lb.notaerol.cloud"} }, want: []string{"lb.notaerol.cloud"}},
@@ -89,6 +106,9 @@ func TestReportCheck(t *testing.T) {
 		{name: "a reason too long", change: func(r *Report) { r.DNS.Reason = strings.Repeat("A", maxReportReason+1) }, err: "dns reason"},
 		{name: "a message too long", change: func(r *Report) { r.DNS.Message = strings.Repeat("x", maxReportMessage+1) }, err: "dns message"},
 		{name: "a message with a control character", change: func(r *Report) { r.DNS.Message = "ok\x1b[2J" }, err: "dns message"},
+		{name: "a message with a bidi control", change: func(r *Report) { r.DNS.Message = "ok \u202eeurt" }, err: "dns message"},
+		{name: "a message with a zero-width space", change: func(r *Report) { r.DNS.Message = "o\u200bk" }, err: "dns message"},
+		{name: "a message in another script", change: func(r *Report) { r.DNS.Message = "Ελέγχθηκε: ok" }, want: []string{"34.120.7.10", "k8s-aerolvm-edge-1a2b.elb.us-east-1.amazonaws.com"}},
 		{name: "a message that is not UTF-8", change: func(r *Report) { r.DNS.Message = "\xff" }, err: "dns message"},
 		{name: "no certificate yet", change: func(r *Report) { r.CertNotAfterUnix = 0 }, want: []string{"34.120.7.10", "k8s-aerolvm-edge-1a2b.elb.us-east-1.amazonaws.com"}},
 		{name: "a certificate time before 1970", change: func(r *Report) { r.CertNotAfterUnix = -1 }, err: "is not a certificate's time"},
@@ -147,6 +167,12 @@ func TestParseDenied(t *testing.T) {
 		{name: "an IPv6 /0", raw: "::/0", err: "would deny every address"},
 		{name: "an address with a zone", raw: "fe80::1%eth0", err: "has a zone"},
 		{name: "not anything", raw: "44.200.0.0/16,not a zone", err: `SB_X: "not a zone" is not a CIDR, an address or a DNS zone`},
+		// Check unmaps each address, so a mapped range is kept as IPv4.
+		{name: "an IPv4-mapped range", raw: "::ffff:3.4.0.0/112, ::ffff:3.5.6.7/128",
+			want: Denied{Prefixes: []netip.Prefix{netip.MustParsePrefix("3.4.0.0/16"), netip.MustParsePrefix("3.5.6.7/32")}}},
+		{name: "an IPv4-mapped range wider than the mapped range", raw: "::ffff:3.4.0.0/80", err: `"::ffff:3.4.0.0/80" is wider than the IPv4-mapped range`},
+		{name: "every IPv4 address, mapped", raw: "::ffff:0.0.0.0/96", err: "would deny every address"},
+		{name: "an address with a trailing dot", raw: "44.200.1.1.", err: `"44.200.1.1." is not a CIDR, an address or a DNS zone`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := ParseDenied("SB_X", tc.raw)
@@ -181,6 +207,7 @@ func TestValidDomain(t *testing.T) {
 		{d: "*.bank.example.com", err: "is not a DNS name"},
 		{d: "edge.cluster.local", err: "special-use"},
 		{d: "edge.internal", err: "special-use"},
+		{d: "10.0.0.5.", err: "is not a DNS name"},
 	} {
 		err := ValidDomain(tc.d)
 		if tc.err == "" && err != nil || tc.err != "" && (err == nil || !strings.Contains(err.Error(), tc.err)) {

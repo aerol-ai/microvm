@@ -125,6 +125,16 @@ func ParseDenied(name, raw string) (Denied, error) {
 			continue
 		}
 		if p, err := netip.ParsePrefix(f); err == nil {
+			// Check unmaps each address before it looks here, so an
+			// IPv4-mapped range is kept as the IPv4 range it names, the
+			// way a single mapped address is. One wider than the mapped
+			// range would name IPv6 and IPv4 addresses at once.
+			if p.Addr().Is4In6() {
+				if p.Bits() < 96 {
+					return Denied{}, fmt.Errorf("%s: %q is wider than the IPv4-mapped range ::ffff:0:0/96", name, f)
+				}
+				p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+			}
 			if p.Bits() == 0 {
 				return Denied{}, fmt.Errorf("%s: %q would deny every address", name, f)
 			}
@@ -196,8 +206,8 @@ func (r Report) Check(recorded string, denied Denied) (Report, error) {
 	if len(out.DNS.Reason) > maxReportReason || strings.IndexFunc(out.DNS.Reason, notReasonRune) >= 0 {
 		return refuse("dns reason must be at most %d letters and digits", maxReportReason)
 	}
-	if len(out.DNS.Message) > maxReportMessage || !utf8.ValidString(out.DNS.Message) || strings.IndexFunc(out.DNS.Message, unicode.IsControl) >= 0 {
-		return refuse("dns message must be at most %d bytes of text, with no control characters", maxReportMessage)
+	if len(out.DNS.Message) > maxReportMessage || !utf8.ValidString(out.DNS.Message) || strings.IndexFunc(out.DNS.Message, notMessageRune) >= 0 {
+		return refuse("dns message must be at most %d bytes of text, with no control or format characters", maxReportMessage)
 	}
 	if out.CertNotAfterUnix < 0 || out.CertNotAfterUnix > maxCertNotAfter {
 		return refuse("cert_not_after_unix %d is not a certificate's time", out.CertNotAfterUnix)
@@ -246,12 +256,15 @@ func checkReportAddress(raw, domain string, denied Denied) (string, error) {
 // a public load balancer's (RFC 6890 and its updates): "this network",
 // shared address space, IETF protocol assignments, the documentation and
 // benchmarking ranges, reserved, NAT64, discard-only, and IPv6
-// documentation.
+// documentation. Also the ranges that are gone (RFC 3879, RFC 7526): IPv6
+// site-local, and 6to4 with its relay range; a 6to4 address holds an IPv4
+// address inside it, which the checks of IPv4 addresses never see.
 var nonPublic = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),
 	cgnat,
 	netip.MustParsePrefix("192.0.0.0/24"),
 	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("192.88.99.0/24"),
 	netip.MustParsePrefix("198.18.0.0/15"),
 	netip.MustParsePrefix("198.51.100.0/24"),
 	netip.MustParsePrefix("203.0.113.0/24"),
@@ -261,6 +274,8 @@ var nonPublic = []netip.Prefix{
 	netip.MustParsePrefix("100::/64"),
 	netip.MustParsePrefix("2001::/23"),
 	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2002::/16"),
+	netip.MustParsePrefix("fec0::/10"),
 }
 
 // publicAddr reports whether a may be a public load balancer's address.
@@ -295,12 +310,18 @@ func specialUse(h string) bool {
 
 // validDNSName reports whether s is a lower-case DNS name (RFC 1123): dot
 // separated labels of letters, digits and '-', each 1-63 long and not
-// starting or ending with '-', 253 characters at most.
+// starting or ending with '-', 253 characters at most, and a last label
+// that is not all digits. No top-level domain is all digits (RFC 3696
+// section 2), so a name that ends in one is an IPv4 address in some form:
+// "10.0.0.5." with its dot dropped, "010.0.0.5", "0x2c.0xc8.1.1" or
+// "44.13107457". The address checks never saw it, and a resolver may
+// still read it as that address.
 func validDNSName(s string) bool {
 	if len(s) == 0 || len(s) > 253 {
 		return false
 	}
-	for _, label := range strings.Split(s, ".") {
+	labels := strings.Split(s, ".")
+	for _, label := range labels {
 		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return false
 		}
@@ -310,11 +331,18 @@ func validDNSName(s string) bool {
 			}
 		}
 	}
-	return true
+	return strings.Trim(labels[len(labels)-1], "0123456789") != ""
 }
 
 // notReasonRune is true for anything but an ASCII letter or digit: a
 // condition reason is a CamelCase key.
 func notReasonRune(r rune) bool {
 	return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9')
+}
+
+// notMessageRune is a rune a DNS message may not hold: a control character
+// (Cc), or a format character (Cf), such as a bidi control that makes the
+// text read in another order where Aerol shows it, or a zero-width space.
+func notMessageRune(r rune) bool {
+	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
 }
