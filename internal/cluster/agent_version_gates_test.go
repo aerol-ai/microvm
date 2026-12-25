@@ -412,11 +412,10 @@ func TestLinkInfoBookDropBringsNoOlderAnswerBack(t *testing.T) {
 	}
 }
 
-// agentGateMethods names every Agent method that names a version-gate
-// constant: a package-level const whose name ends in FSMOpsVersion. Such a
-// method is a gate a worker or ingress node checks. (ActiveFSMOpsVersion is
-// a Cluster method and a field, not a const, so it never counts.)
-func agentGateMethods(files []*ast.File) []string {
+// gateConstants are the package-level consts whose name ends in
+// FSMOpsVersion: the version gates. (ActiveFSMOpsVersion is a Cluster
+// method and a field, not a const, so it never counts.)
+func gateConstants(files []*ast.File) map[string]bool {
 	consts := map[string]bool{}
 	for _, f := range files {
 		for _, d := range f.Decls {
@@ -433,6 +432,36 @@ func agentGateMethods(files []*ast.File) []string {
 			}
 		}
 	}
+	return consts
+}
+
+// namesAny reports whether body uses one of consts.
+func namesAny(body ast.Node, consts map[string]bool) bool {
+	named := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && consts[id.Name] {
+			named = true
+		}
+		return !named
+	})
+	return named
+}
+
+// agentTypeName names the type in T or *T, or "".
+func agentTypeName(e ast.Expr) string {
+	if s, ok := e.(*ast.StarExpr); ok {
+		e = s.X
+	}
+	if id, ok := e.(*ast.Ident); ok {
+		return id.Name
+	}
+	return ""
+}
+
+// agentGateMethods names every Agent method that names a version-gate
+// constant. Such a method is a gate a worker or ingress node checks.
+func agentGateMethods(files []*ast.File) []string {
+	consts := gateConstants(files)
 	var out []string
 	for _, f := range files {
 		for _, d := range f.Decls {
@@ -440,27 +469,81 @@ func agentGateMethods(files []*ast.File) []string {
 			if !ok || fn.Body == nil || fn.Recv == nil || len(fn.Recv.List) != 1 {
 				continue
 			}
-			t := fn.Recv.List[0].Type
-			if s, ok := t.(*ast.StarExpr); ok {
-				t = s.X
-			}
-			if id, ok := t.(*ast.Ident); !ok || id.Name != "Agent" {
-				continue
-			}
-			named := false
-			ast.Inspect(fn.Body, func(n ast.Node) bool {
-				if id, ok := n.(*ast.Ident); ok && consts[id.Name] {
-					named = true
-				}
-				return !named
-			})
-			if named {
+			if agentTypeName(fn.Recv.List[0].Type) == "Agent" && namesAny(fn.Body, consts) {
 				out = append(out, fn.Name.Name)
 			}
 		}
 	}
 	sort.Strings(out)
 	return out
+}
+
+// agentSideTypes are the types an agent gate reads its versions through.
+var agentSideTypes = map[string]bool{"Agent": true, "gossipNode": true, "gossipMemberIndex": true, "agentLink": true, "LinkClient": true, "linkInfoBook": true}
+
+// agentGateHelpers names every function outside Agent and Cluster that
+// names a version-gate constant and works on an agent-side type: a method
+// of one, or a function that takes one. Such a helper hides its gate from
+// agentGateMethods (the Agent method that calls it names no constant), so
+// the gate would skip the remote-mode rows.
+func agentGateHelpers(files []*ast.File) []string {
+	consts := gateConstants(files)
+	var out []string
+	for _, f := range files {
+		for _, d := range f.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			recv := ""
+			if fn.Recv != nil && len(fn.Recv.List) == 1 {
+				recv = agentTypeName(fn.Recv.List[0].Type)
+			}
+			if recv == "Agent" || recv == "Cluster" || !namesAny(fn.Body, consts) {
+				continue
+			}
+			agentSide := agentSideTypes[recv]
+			for _, p := range fn.Type.Params.List {
+				agentSide = agentSide || agentSideTypes[agentTypeName(p.Type)]
+			}
+			if agentSide {
+				out = append(out, fn.Name.Name)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func TestAgentGateHelpersFindsEachForm(t *testing.T) {
+	const consts = "const fooFSMOpsVersion = 3\n"
+	for _, tc := range []struct {
+		name, src string
+		want      bool
+	}{
+		{"a helper that takes the agent", "func fooGate(a *Agent) bool { g := a.gossip; return g.liveMembersAtLeast(fooFSMOpsVersion) }", true},
+		{"a helper that takes gossip", "func fooGate(g *gossipNode) bool { return g.liveMembersAtLeast(fooFSMOpsVersion) }", true},
+		{"a gossip method", "func (g *gossipNode) fooOK() bool { return g.liveMembersAtLeast(fooFSMOpsVersion) }", true},
+		{"a link method", "func (l *agentLink) fooOK() bool { return linkServersAtLeast(l.serverVersions(), fooFSMOpsVersion) }", true},
+		{"a member-index method", "func (x *gossipMemberIndex) fooOK() bool { return x.featureFloor() >= fooFSMOpsVersion }", true},
+		{"an agent by value", "func fooGate(a Agent) bool { return a.liveMembersAtLeast(fooFSMOpsVersion) }", true},
+		{"the agent method itself", "func (a *Agent) FooAllowed() bool { return a.liveMembersAtLeast(fooFSMOpsVersion) }", false},
+		{"a server's gate", "func (c *Cluster) FooAllowed() bool { return c.gossip.liveMembersAtLeast(fooFSMOpsVersion) }", false},
+		{"FSM apply code", "func (f *placementFSM) applyFooLocked() bool { return f.version >= fooFSMOpsVersion }", false},
+		{"a function on other types", "func fooView(r *rolloutState) bool { return r.fv >= fooFSMOpsVersion }", false},
+		{"an agent helper with no gate", "func agentName(a *Agent) string { return a.nodeID }", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			f, err := parser.ParseFile(fset, "g.go", "package cluster\n"+consts+tc.src+"\n", 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := len(agentGateHelpers([]*ast.File{f})) > 0; got != tc.want {
+				t.Fatalf("flagged = %v, want %v", got, tc.want)
+			}
+		})
+	}
 }
 
 func TestAgentGateMethodsFindsEachForm(t *testing.T) {
@@ -498,8 +581,13 @@ func TestAgentGateMethodsFindsEachForm(t *testing.T) {
 // is then still off in remote mode, and a row fails. A listed gate must
 // name its constant in its own body, so the search cannot go blind
 // without this test failing.
+// A gate constant may not hide in a helper on an agent-side type
+// (agentGateHelpers): the Agent method that calls it would name none.
 func TestAgentVersionGatesListEveryGate(t *testing.T) {
 	_, files := agentSourceFiles(t)
+	for _, name := range agentGateHelpers(files) {
+		t.Errorf("%s names a version-gate constant on an agent-side type: name it in the Agent gate method itself, so this test finds the gate", name)
+	}
 	found := agentGateMethods(files)
 	listed := make([]string, 0, len(agentVersionGates))
 	for _, g := range agentVersionGates {
