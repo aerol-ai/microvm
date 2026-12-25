@@ -807,8 +807,9 @@ type placementFSM struct {
 	actionLogBytes int
 	// applyUnchanged marks an apply that answers only nil or an error and
 	// changed nothing the op names: a delete of an entry that is not there,
-	// a drain of a drained node. The entry's stamp then writes no event
-	// (recordStampedActionLocked), as a result that says "unchanged" does.
+	// a drain of a drained node, a token uncarry of ids already lifted.
+	// The entry's stamp then writes no event (recordStampedActionLocked),
+	// as a result that says "unchanged" does.
 	// apply clears it before each entry; never snapshotted.
 	applyUnchanged bool
 	// createControl is the pause and the cut-off grant

@@ -119,6 +119,15 @@ func TestActionLogNoChangeWritesNoEvent(t *testing.T) {
 		// cordon stays, so the write changes nothing.
 		{name: "rollout uncordon of a deleted node", setup: []command{activeCmd(rolloutCordonFSMOpsVersion, 0, "v0.7.0", 1), denyCmd("w1", 2)},
 			first: drain(true, false), retry: ptrCmd(drain(false, true)), nilAnswer: true},
+		// The token uncarry: a retry, or ids already lifted, lifts nothing;
+		// the first lift in a new cell generation is a new record.
+		{name: "token uncarry", setup: []command{genChangeCmd(genBoot(genID('a')))}, first: uncarryCmd(genID('a'), false, "tok_1"), nilAnswer: true},
+		{name: "token uncarry of ids already lifted", setup: []command{genChangeCmd(genBoot(genID('a'))), uncarryCmd(genID('a'), false, "tok_1")},
+			first: uncarryCmd(genID('a'), false, "tok_2"), retry: ptrCmd(uncarryCmd(genID('a'), false, "tok_2", "tok_1")), nilAnswer: true},
+		{name: "token uncarry all after ids", setup: []command{genChangeCmd(genBoot(genID('a'))), uncarryCmd(genID('a'), false, "tok_1")},
+			first: uncarryCmd(genID('a'), true), retry: ptrCmd(uncarryCmd(genID('a'), false, "tok_1")), nilAnswer: true},
+		{name: "token uncarry in a new cell generation", setup: []command{genChangeCmd(genBoot(genID('a'))), uncarryCmd(genID('a'), false, "tok_1"),
+			genChangeCmd(genRestore(genID('b'), genID('a'), 1))}, first: uncarryCmd(genID('b'), false, "tok_1"), nilAnswer: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := newALApplier(t)

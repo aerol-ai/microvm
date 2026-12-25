@@ -68,6 +68,10 @@ func (f *placementFSM) applyUncarryAPITokensLocked(cmd command, index uint64) er
 		if err := in.Validate(); err != nil {
 			return err
 		}
+		// A retry, or ids already lifted, lifts nothing: no action-log
+		// event (#2098 R3-2). The new index below only sends the same
+		// record down the feed again.
+		f.applyUnchanged = in.All == old.All && slices.Equal(in.IDs, old.IDs)
 	}
 	in.Index = index
 	s.uncarry = in

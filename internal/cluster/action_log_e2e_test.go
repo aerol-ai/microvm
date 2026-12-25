@@ -170,6 +170,7 @@ func TestActionLogEveryInApplyRouteLogsInItsApply(t *testing.T) {
 		// operator's); a customer's token is made at a gateway (#2110).
 		{pattern: "POST /v1/tokens", path: fixed("/v1/tokens"), body: fixed(`{"name":"join","role":"enrollment","team":"*","expires_in":"1d"}`)},
 		{pattern: "DELETE /v1/tokens/{id}", path: idOf("/v1/tokens/")},
+		{pattern: "POST /v1/cluster/tokens/uncarry", path: fixed("/v1/cluster/tokens/uncarry"), body: fixed(`{"ids":["tok_restored0001"]}`)},
 		{pattern: "PUT /v1/identity/roles/{tag}", path: fixed("/v1/identity/roles/dev?team=payments"), body: fixed(`{"min_role":"runner"}`)},
 		{pattern: "DELETE /v1/identity/roles/{tag}", path: fixed("/v1/identity/roles/dev?team=payments")},
 		// Each call makes another token.
