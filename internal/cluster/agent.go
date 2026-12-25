@@ -210,10 +210,13 @@ type Agent struct {
 	// followersStop ends the cell generation follower loop
 	// (cell_generation_followers.go).
 	followersStop func()
-	// marksMu orders the placement high-water mark resets against page
-	// walks that began before one; marksEpoch counts the resets.
+	// marksMu orders the placement high-water mark resets against reads
+	// that began before one; marksEpoch counts the resets. marksEpoch is
+	// written under marksMu and read without it: a placement read takes it
+	// before it asks (every routed call reads a placement), and only a raise
+	// takes the lock.
 	marksMu    sync.Mutex
-	marksEpoch uint64
+	marksEpoch atomic.Uint64
 	// placementViewResets counts resets the placement view has finished
 	// (PlacementViewResets).
 	placementViewResets atomic.Uint64
@@ -1562,7 +1565,7 @@ func (a *Agent) PlacementViewForShards(filter PlacementShardFilter) ([]Placement
 	a.storeShardCacheLocked(placementShardFilterCacheKey(filter), out)
 	shardEntries := len(a.shardCache)
 	a.cacheMu.Unlock()
-	a.observePlacementVersions(out)
+	a.observePlacementVersions(out, epoch)
 	recordPlacementCacheRefresh(time.Since(start), len(out), shardEntries, nil)
 	// Its own rows count no delete; the walks before it count the deletes
 	// of rows they saw (walkVersion).
@@ -1691,6 +1694,7 @@ func (a *Agent) fetchPlacementPage(req PlacementPageRequest) PlacementPageRespon
 	ctx, cancel := context.WithTimeout(context.Background(), controlPlanePlacementRequestTimeout)
 	defer cancel()
 	var out PlacementPageResponse
+	epoch := a.placementMarksEpoch()
 	if err := a.doControlPlaneJSON(ctx, http.MethodPost, PublicInternalPlacementsPagePath, PublicInternalPlacementsPagePath, req, &out); err != nil {
 		a.logger.Warn("cluster agent: placement page lookup failed", "err", err, "limit", req.Limit, "page_token", req.PageToken)
 		// Explicit not-ready: empty + Authoritative=false so list returns 503
@@ -1698,7 +1702,7 @@ func (a *Agent) fetchPlacementPage(req PlacementPageRequest) PlacementPageRespon
 		return PlacementPageResponse{Authoritative: false}
 	}
 	out.Authoritative = true
-	a.observePlacementVersions(out.Placements)
+	a.observePlacementVersions(out.Placements, epoch)
 	return out
 }
 
@@ -1707,7 +1711,6 @@ func (a *Agent) PlacementOf(sandboxID string) (Placement, bool) {
 	if err != nil || !ok {
 		return Placement{}, false
 	}
-	a.observePlacementVersion(lookup.Placement.Version)
 	return lookup.Placement, true
 }
 
@@ -1755,6 +1758,7 @@ func (a *Agent) fetchPlacementsByIDs(ctx context.Context, ids []string, authorit
 	// over ALL of a node's ids, not just the surplus. Callers page their own
 	// work, but chunk here too so no future caller can re-open that hole.
 	merged := make(map[string]Placement, len(cleaned))
+	epoch := a.placementMarksEpoch()
 	for chunk := range slices.Chunk(cleaned, MaxPlacementPageLimit) {
 		reqCtx, cancel := context.WithTimeout(ctx, controlPlanePlacementRequestTimeout)
 		var out map[string]Placement
@@ -1765,7 +1769,7 @@ func (a *Agent) fetchPlacementsByIDs(ctx context.Context, ids []string, authorit
 		}
 		maps.Copy(merged, out)
 	}
-	a.observePlacementVersions(placementsMapValues(merged))
+	a.observePlacementVersions(placementsMapValues(merged), epoch)
 	return merged, nil
 }
 
@@ -1854,6 +1858,7 @@ func (a *Agent) readPlacement(ctx context.Context, path string) (PlacementLookup
 	reqCtx, cancel := context.WithTimeout(ctx, controlPlaneRequestTimeout)
 	defer cancel()
 	var lookup PlacementLookupResponse
+	epoch := a.placementMarksEpoch()
 	err := a.doControlPlaneJSON(reqCtx, http.MethodGet, path, path, nil, &lookup)
 	if err != nil {
 		if isStatus(err, http.StatusNotFound) {
@@ -1861,16 +1866,28 @@ func (a *Agent) readPlacement(ctx context.Context, path string) (PlacementLookup
 		}
 		return PlacementLookupResponse{}, false, err
 	}
-	a.observePlacementVersion(lookup.Placement.Version)
+	a.observePlacementVersion(lookup.Placement.Version, epoch)
 	return lookup, true, nil
 }
 
-func (a *Agent) observePlacementVersions(placements []Placement) {
-	a.observePlacementVersion(maxPlacementVersion(placements))
+func (a *Agent) observePlacementVersions(placements []Placement, epoch uint64) {
+	a.observePlacementVersion(maxPlacementVersion(placements), epoch)
 }
 
-func (a *Agent) observePlacementVersion(version uint64) {
-	raiseVersion(&a.placementVersion, version)
+// observePlacementVersion raises placementVersion to version unless a cell
+// generation reset came since the read began at epoch
+// (placementMarksEpoch): that read was of the history the reset left, and
+// raising the mark to it would show the route lag as the old high (review
+// P3-1 on #2094). The usual call raises nothing and takes no lock.
+func (a *Agent) observePlacementVersion(version, epoch uint64) {
+	if version <= a.placementVersion.Load() {
+		return
+	}
+	a.marksMu.Lock()
+	defer a.marksMu.Unlock()
+	if epoch == a.marksEpoch.Load() {
+		raiseVersion(&a.placementVersion, version)
+	}
 }
 
 func maxPlacementVersion(placements []Placement) uint64 {

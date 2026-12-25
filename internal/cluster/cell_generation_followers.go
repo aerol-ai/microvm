@@ -100,21 +100,20 @@ func (a *Agent) resetCellGenerationFollowers(ev CellGenerationEvent) {
 // resetPlacementMarks drops the placement high-water marks to 0. They only
 // move up (raiseVersion): left alone after a restore, the route lag reads
 // 0 and the installed version claims routes the new history has not
-// installed, until it passes them (P3-6). A page walk that began before
-// this cannot raise walkVersion afterwards (raiseWalkVersion).
+// installed, until it passes them (P3-6). A read that began before this
+// cannot raise either mark afterwards (raiseWalkVersion,
+// observePlacementVersion).
 func (a *Agent) resetPlacementMarks() {
 	a.marksMu.Lock()
 	defer a.marksMu.Unlock()
-	a.marksEpoch++
+	a.marksEpoch.Add(1)
 	a.walkVersion.Store(0)
 	a.placementVersion.Store(0)
 }
 
-// placementMarksEpoch is the reset count a walk records at its start.
+// placementMarksEpoch is the reset count a read records at its start.
 func (a *Agent) placementMarksEpoch() uint64 {
-	a.marksMu.Lock()
-	defer a.marksMu.Unlock()
-	return a.marksEpoch
+	return a.marksEpoch.Load()
 }
 
 // raiseWalkVersion raises walkVersion to v unless a reset came since the
@@ -122,7 +121,7 @@ func (a *Agent) placementMarksEpoch() uint64 {
 func (a *Agent) raiseWalkVersion(v, epoch uint64) {
 	a.marksMu.Lock()
 	defer a.marksMu.Unlock()
-	if epoch == a.marksEpoch {
+	if epoch == a.marksEpoch.Load() {
 		raiseVersion(&a.walkVersion, v)
 	}
 }

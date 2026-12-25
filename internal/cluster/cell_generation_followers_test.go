@@ -1,12 +1,15 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"expvar"
+	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -385,6 +388,94 @@ func TestAgentPlacementFeedDropsAnAnswerFromBeforeAReset(t *testing.T) {
 	}
 }
 
+// lockedLog is a log sink the feed loop and the test read together.
+type lockedLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *lockedLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+// A reset between the loop's read of the cursor and its poll (review P3-2
+// on #2094): the poll starts cancelled and never reaches the server, since
+// its cursor is of the old history; the loop takes the cancel as the
+// reset's, not as a failure to back off from; nothing of the old history
+// is applied.
+func TestAgentPlacementFeedPollAfterAResetStartsCancelled(t *testing.T) {
+	var polled atomic.Int32
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case PublicInternalPlacementsPagePath:
+			_ = json.NewEncoder(w).Encode(PlacementPageResponse{Placements: []Placement{keepRow("sb1", "w1", 10)}, Authoritative: true})
+		case PublicInternalPlacementChangesPath:
+			since, _ := strconv.ParseUint(r.URL.Query().Get("since"), 10, 64)
+			if since == 0 {
+				_ = json.NewEncoder(w).Encode(PlacementChangesResponse{Next: 10})
+				return
+			}
+			polled.Add(1)
+			old := keepRow("sb-old", "w1", 99)
+			_ = json.NewEncoder(w).Encode(PlacementChangesResponse{Next: 99, Changes: []PlacementChange{{Index: 99, SandboxID: "sb-old", Placement: &old}}})
+		}
+	})
+	agent := newAgentControlPlaneHarness(t, handler, Member{NodeID: "worker-self", Alive: true, Role: config.NodeRoleWorker})
+	logs := &lockedLog{}
+	agent.logger = slog.New(slog.NewTextHandler(logs, nil))
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := &agentPlacementFeed{
+		rows: make(map[string]Placement), stop: cancel, done: make(chan struct{}),
+		sleep: func(ctx context.Context, _ time.Duration) bool { <-ctx.Done(); return false },
+	}
+	var resetOnce sync.Once
+	reset := make(chan struct{})
+	f.beforePoll = func() {
+		resetOnce.Do(func() {
+			agent.resetCellGenerationFollowers(CellGenerationEvent{ID: genID('b'), Previous: genID('a'), Reset: true, Cut: "5"})
+			close(reset)
+		})
+	}
+	agent.feed = f
+	go agent.runPlacementFeed(runCtx, f)
+	<-reset
+	waitForFeed(t, "the loop to take the reset", func() bool {
+		f.mu.RLock()
+		defer f.mu.RUnlock()
+		return !f.resetPending
+	})
+	f.mu.RLock()
+	_, put := f.rows["sb-old"]
+	f.mu.RUnlock()
+	if n := polled.Load(); n != 0 || put || agent.PlacementVersion() != 0 {
+		t.Fatalf("an old-cursor poll went out after the reset: polls %d, row %v, PlacementVersion %d", n, put, agent.PlacementVersion())
+	}
+	if strings.Contains(logs.String(), "placement feed poll failed") {
+		t.Fatalf("the reset's cancel was taken as a failure:\n%s", logs.String())
+	}
+
+	// startPoll alone: a ctx of the current count runs; one of an older
+	// count starts cancelled.
+	g := &agentPlacementFeed{resets: 3}
+	if ctx := g.startPoll(context.Background(), 3); ctx.Err() != nil {
+		t.Fatal("a poll of the current count started cancelled")
+	}
+	if ctx := g.startPoll(context.Background(), 2); ctx.Err() == nil {
+		t.Fatal("a poll of an older count was sent")
+	}
+	g.endPoll()
+}
+
 // A resync walk that a reset overtakes is discarded: its rows are of the
 // history the reset left.
 func TestAgentPlacementFeedResyncOvertakenByAReset(t *testing.T) {
@@ -436,6 +527,9 @@ func TestPlacementWalkStartedBeforeAResetDoesNotRaiseTheMark(t *testing.T) {
 	if got := agent.walkVersion.Load(); got != 0 {
 		t.Fatalf("walkVersion = %d after a walk the reset overtook, want 0", got)
 	}
+	if got := agent.PlacementVersion(); got != 0 {
+		t.Fatalf("placementVersion = %d after a walk the reset overtook, want 0 (review P3-1 on #2094)", got)
+	}
 	if agent.PlacementViewResets() != 1 {
 		t.Fatal("a node without the feed did not count the view reset at the event")
 	}
@@ -443,6 +537,50 @@ func TestPlacementWalkStartedBeforeAResetDoesNotRaiseTheMark(t *testing.T) {
 	agent.raiseWalkVersion(12, agent.placementMarksEpoch())
 	if agent.walkVersion.Load() != 12 {
 		t.Fatal("a walk after the reset did not raise the mark")
+	}
+}
+
+// Every read that raises placementVersion (the route lag's mark) and began
+// before a reset leaves it alone after the reset (review P3-1 on #2094): a
+// page, a point read, a by-ids read. One that begins after the reset
+// raises it.
+func TestPlacementReadsStartedBeforeAResetDoNotRaiseTheVersion(t *testing.T) {
+	var agent *Agent
+	var resetOnRead atomic.Bool
+	agent = newAgentControlPlaneHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if resetOnRead.Load() {
+			agent.resetCellGenerationFollowers(CellGenerationEvent{ID: genID('b'), Previous: genID('a'), Reset: true, Cut: "5"})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		row := keepRow("sb1", "w1", 40)
+		switch {
+		case r.URL.Path == PublicInternalPlacementsPagePath:
+			_ = json.NewEncoder(w).Encode(PlacementPageResponse{Placements: []Placement{row}, Authoritative: true})
+		case strings.HasPrefix(r.URL.Path, PublicInternalPlacementPath):
+			_ = json.NewEncoder(w).Encode(PlacementLookupResponse{SandboxID: "sb1", Placement: row})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]Placement{"sb1": row})
+		}
+	}))
+	for _, tc := range []struct {
+		name string
+		read func()
+	}{
+		{"a page", func() { agent.fetchPlacementPage(PlacementPageRequest{Limit: 10}) }},
+		{"a point read", func() { agent.PlacementOf("sb1") }},
+		{"a by-ids read", func() { agent.PlacementsByIDs([]string{"sb1"}) }},
+	} {
+		agent.placementVersion.Store(30)
+		resetOnRead.Store(true)
+		tc.read()
+		if got := agent.PlacementVersion(); got != 0 {
+			t.Errorf("%s the reset overtook: placementVersion = %d, want 0", tc.name, got)
+		}
+		resetOnRead.Store(false)
+		tc.read()
+		if got := agent.PlacementVersion(); got != 40 {
+			t.Errorf("%s after the reset: placementVersion = %d, want 40", tc.name, got)
+		}
 	}
 }
 

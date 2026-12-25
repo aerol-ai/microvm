@@ -79,9 +79,11 @@ type agentPlacementFeed struct {
 	// (resnapshotDelay); nil means math/rand/v2 and a real timer.
 	rand  func() float64
 	sleep func(ctx context.Context, d time.Duration) bool
-	// beforeApply is nil except in tests: it runs between a poll's answer
-	// and its apply.
+	// beforeApply and beforePoll are nil except in tests: they run between
+	// a poll's answer and its apply, and between the loop's read of the
+	// cursor and the poll.
 	beforeApply func()
+	beforePoll  func()
 
 	// A cell generation reset (a restore; cell_generation_followers.go)
 	// leaves these rows and the cursor in a history the cell no longer
@@ -226,19 +228,22 @@ func (f *agentPlacementFeed) takeResetPending() bool {
 	return p
 }
 
-// startPoll is ctx for one poll, which a reset cancels, and the reset count
-// the poll belongs to.
-func (f *agentPlacementFeed) startPoll(ctx context.Context) (context.Context, uint64) {
+// startPoll is ctx for one poll, which a reset cancels. epoch is the reset
+// count the loop read with the poll's cursor, under the same lock: a reset
+// since then makes the cursor one of the old history, so the poll starts
+// cancelled, and its answer, if one came, would be dropped at the apply
+// (resetSince). Read here instead, the count would be the new one, and an
+// old-cursor answer would pass as of the new history (review P3-2 on
+// #2094).
+func (f *agentPlacementFeed) startPoll(ctx context.Context, epoch uint64) context.Context {
 	pctx, cancel := context.WithCancel(ctx)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.pollCancel = cancel
-	if f.resetPending {
-		// A reset came since the loop read synced: this poll is already of
-		// the old history.
+	if f.resets != epoch {
 		cancel()
 	}
-	return pctx, f.resets
+	return pctx
 }
 
 // endPoll releases the poll's ctx.
@@ -336,7 +341,7 @@ func (a *Agent) runPlacementFeed(ctx context.Context, f *agentPlacementFeed) {
 			}
 		}
 		f.mu.RLock()
-		synced, cursor := f.synced, f.cursor
+		synced, cursor, epoch := f.synced, f.cursor, f.resets
 		f.mu.RUnlock()
 		if !synced {
 			if err := a.resyncPlacementFeed(ctx, f); err != nil {
@@ -361,7 +366,10 @@ func (a *Agent) runPlacementFeed(ctx context.Context, f *agentPlacementFeed) {
 		// keep every route at 503 for up to one more wait.
 		var resp PlacementChangesResponse
 		var err error
-		pctx, epoch := f.startPoll(ctx)
+		if f.beforePoll != nil {
+			f.beforePoll()
+		}
+		pctx := f.startPoll(ctx, epoch)
 		if f.isStale() {
 			resp, err = a.fetchPlacementChanges(pctx, cursor, 0)
 		} else {
@@ -475,7 +483,9 @@ func (a *Agent) resyncPlacementFeed(ctx context.Context, f *agentPlacementFeed) 
 		full = append(full, p)
 	}
 	f.mu.Unlock()
-	a.observePlacementVersions(walked)
+	// Under transitionMu, as every marks reset is: no reset comes between
+	// the epoch check above and this raise.
+	a.observePlacementVersions(walked, a.placementMarksEpoch())
 	if reset {
 		// Counted before the signal: the reconcile it wakes must see it.
 		a.placementViewResets.Add(1)
@@ -548,7 +558,8 @@ func (a *Agent) applyPlacementChanges(f *agentPlacementFeed, resp PlacementChang
 		f.cursor = resp.Next
 	}
 	f.mu.Unlock()
-	a.observePlacementVersions(seen)
+	// The apply holds transitionMu, as every marks reset does.
+	a.observePlacementVersions(seen, a.placementMarksEpoch())
 	return applied
 }
 
