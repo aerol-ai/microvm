@@ -96,8 +96,9 @@ const (
 	tlsNodeKeyFile  = "node.key"
 )
 
-// clusterServerName is the fixed SAN every node cert carries (and the
-// ServerName the client TLS config asks for on dial). Decoupling cert identity
+// clusterServerName is the fixed SAN every node cert carries, and the
+// name a dial checks the peer against. A dial to an IP also sends it as
+// SNI; a dial to a host name sends that name (EndpointSNI). Decoupling cert identity
 // from the network address lets cluster-init/join generate one cert per node
 // without knowing the operator's eventual hostname/IP, while still letting
 // Go's stdlib hostname verification pass. The cluster CA is the actual trust

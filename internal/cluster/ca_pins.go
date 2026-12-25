@@ -503,6 +503,17 @@ func (t *ClusterTLS) clientConn(raw net.Conn, cfg *tls.Config) *tls.Conn {
 	return tls.Client(c, recordChains(cfg, c))
 }
 
+// clientConnTo is clientConn for a dial to addr that sends addr's host
+// name as SNI (EndpointSNI). The name check goes around the tracked
+// config, so the chains it finds are the ones recorded for a pins change.
+func (t *ClusterTLS) clientConnTo(raw net.Conn, cfg *tls.Config, addr string) *tls.Conn {
+	if !t.pinned() {
+		return tls.Client(raw, EndpointSNI(cfg, addr))
+	}
+	c := t.conns.add(raw)
+	return tls.Client(c, EndpointSNI(recordChains(cfg, c), addr))
+}
+
 // listen is tls.Listen for a cluster listener.
 func (t *ClusterTLS) listen(network, addr string, cfg *tls.Config) (net.Listener, error) {
 	if !t.pinned() {
