@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aerol-ai/microvm/pkg/identitywire"
 	"github.com/aerol-ai/microvm/pkg/signing"
@@ -183,21 +184,27 @@ func revokedPayload(a RevokedAnswer, list map[string]int64) ([]byte, error) {
 }
 
 // addRevoked is s with add in its revoked list as one change tagged tag,
-// each token listed with the later of its two expiries. changed is false
-// when add names nothing new, so a revoke sent twice writes nothing. The
-// log keeps its bounds by dropping its oldest changes; a change too large
-// for them is kept alone, as the log's first.
+// each token listed with the latest of its expiries: the one listed, the
+// one asked, and for a made token the one made (it leaves the made list).
+// changed is false when add names nothing new, so a revoke sent twice
+// writes nothing. The log keeps its bounds by dropping its oldest
+// changes; a change too large for them is kept alone, as the log's first.
 func (s State) addRevoked(add map[string]int64, tag uint64) (next State, changed bool, err error) {
 	if tag == 0 {
 		return s, false, fmt.Errorf("%w: a revoked list change with tag 0", ErrInvalid)
 	}
 	var ids []string
+	listed := map[string]int64{}
 	for id, exp := range add {
 		if !identitywire.ValidAPITokenID(id) || exp <= 0 || exp >= MaxRevokedExpiry {
 			return s, false, fmt.Errorf("%w: revoked token %q expiring at %d", ErrInvalid, id, exp)
 		}
+		// The made expiry is the token's own; one asked for earlier would
+		// let the token leave the list while it still works.
+		exp = max(exp, s.Made[id])
 		if s.Revoked[id] < exp {
 			ids = append(ids, id)
+			listed[id] = exp
 		}
 	}
 	if len(ids) == 0 {
@@ -209,7 +216,8 @@ func (s State) addRevoked(add map[string]int64, tag uint64) (next State, changed
 		next.Revoked = map[string]int64{}
 	}
 	for _, id := range ids {
-		next.Revoked[id] = add[id]
+		next.Revoked[id] = listed[id]
+		delete(next.Made, id)
 	}
 	head := s.RevokedHead()
 	log := append(next.RevokedLog, RevokedChange{RevokedMark: RevokedMark{Version: head.Version + 1, Tag: tag}, IDs: ids})
@@ -307,66 +315,23 @@ func (g *Signer) RevokedSince(after *RevokedMark) (RevokedList, error) {
 
 // Revoke adds the API tokens in add (token id to the token's expiry, Unix
 // seconds) to the Secret's revoked list as one change at the list's next
-// version, and signs with the state it wrote. The Secret comes first: a
-// token is never deleted before every node can learn it was revoked.
-// Tokens already listed with the same or a later expiry write nothing
-// (changed false), so a revoke sent twice is one write. A lost race reads
-// again, up to syncTries times.
-//
-// A Secret the next pass must change first is refused with ErrNotSigning,
-// to be tried after it: an empty one (the pass writes the first state and
-// its reset); one below the generation the cell published (rolled back:
-// the pass writes a rotation above it, and a write here would have this
-// gateway sign with keys no worker takes until then); and one sealed
-// under another ring key than this gateway's current one. Writing that one
-// would seal it under this key with no rotation, and the pass, finding it
-// sealed under the current key, would then skip the token keys' rotation
-// a ring promote needs.
+// version, takes them off the made list, and signs with the state it
+// wrote. The Secret comes first: a token is never deleted before every
+// node can learn it was revoked. Tokens already listed with the same or a
+// later expiry write nothing (changed false), so a revoke sent twice is
+// one write. A Secret the next pass must change first is refused with
+// ErrNotSigning (changeLocked).
 func (g *Signer) Revoke(ctx context.Context, add map[string]int64) (changed bool, err error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	for range syncTries {
-		var retry bool
-		if changed, retry, err = g.revokeLocked(ctx, add); !retry {
-			break
+	return g.change(ctx, func(st State, _ time.Time) (State, bool, error) {
+		// A tag tells this version from the same number on another line
+		// (a Secret restored from a backup). 63 random bits are plenty for
+		// that; the low bit keeps it from 0, which marks no version.
+		var b [8]byte
+		if _, err := io.ReadFull(g.random(), b[:]); err != nil {
+			return st, false, err
 		}
-	}
-	return changed, err
-}
-
-// revokeLocked reads once and writes at most once. retry is a lost race.
-func (g *Signer) revokeLocked(ctx context.Context, add map[string]int64) (changed, retry bool, err error) {
-	l, err := g.store.Load(ctx)
-	if err != nil {
-		return false, false, err
-	}
-	switch {
-	case l.Empty:
-		return false, false, fmt.Errorf("%w: the signer Secret is empty until the next pass", ErrNotSigning)
-	case l.State.Version > StateVersion:
-		return false, false, ErrNewerState
-	case l.State.Generation < g.published:
-		return false, false, fmt.Errorf("%w: the signer Secret is at generation %d, below the published %d, until the next pass", ErrNotSigning, l.State.Generation, g.published)
-	case l.RingKeyID != g.store.ring.CurrentKeyID():
-		return false, false, fmt.Errorf("%w: the signer Secret is sealed under ring key %d, not %d, until the next pass", ErrNotSigning, l.RingKeyID, g.store.ring.CurrentKeyID())
-	}
-	// A tag tells this version from the same number on another line (a
-	// Secret restored from a backup). 63 random bits are plenty for that;
-	// the low bit keeps it from 0, which marks no version.
-	var b [8]byte
-	if _, err := io.ReadFull(g.random(), b[:]); err != nil {
-		return false, false, err
-	}
-	next, changed, err := l.State.addRevoked(add, binary.BigEndian.Uint64(b[:])|1)
-	if err != nil || !changed {
-		return false, false, err
-	}
-	next.Version, next.Generation = StateVersion, l.State.Generation+1
-	if err := next.Validate(); err != nil {
-		return false, false, err
-	}
-	retry, err = g.write(ctx, l, next, "")
-	return err == nil, retry, err
+		return st.addRevoked(add, binary.BigEndian.Uint64(b[:])|1)
+	})
 }
 
 // revokedCache is the RevokedSince signatures of one generation and ring

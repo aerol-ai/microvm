@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -359,6 +360,17 @@ func TestValidateRefusesVersion2(t *testing.T) {
 		"a revoked token expiring before 1970": with(func(s *State) { s.Revoked["tok_0123456789ab"] = -1 }),
 		"a revoked token expiring in 2262":     with(func(s *State) { s.Revoked["tok_0123456789ab"] = MaxRevokedExpiry }),
 		"a revoked list over the bound":        with(func(s *State) { s.Revoked = tooMany }),
+		"a made id that is no token":           with(func(s *State) { s.Made = map[string]int64{"tok_x": 1_900_000_000} }),
+		"a made token with no expiry":          with(func(s *State) { s.Made = map[string]int64{"tok_0000000000aa": 0} }),
+		"a made token expiring in 2262":        with(func(s *State) { s.Made = map[string]int64{"tok_0000000000aa": MaxRevokedExpiry} }),
+		"a token both made and revoked":        with(func(s *State) { s.Made = map[string]int64{"tok_0123456789ab": 1_900_000_000} }),
+		"made and revoked over the bound": with(func(s *State) {
+			s.Revoked = maps.Clone(tooMany)
+			delete(s.Revoked, "tok_000000000000")
+			s.Made = map[string]int64{"tok_0000000000aa": 1_900_000_000}
+		}),
+		// A version 3 build never writes it.
+		"version 3 with made tokens": with(func(s *State) { s.Version, s.Made = 3, map[string]int64{"tok_0000000000aa": 1_900_000_000} }),
 		// A version 1 build never writes these.
 		"version 1 with approval keys": with(func(s *State) { s.Version, s.Identity, s.Revoked = 1, nil, nil }),
 		"version 1 with a floor":       with(func(s *State) { s.Version, s.ApprovalKeys, s.Revoked = 1, nil, nil }),
@@ -374,7 +386,7 @@ func TestValidateRefusesVersion2(t *testing.T) {
 		}
 	}
 	// The edges that hold: no approval key yet, a floor with no Helm file
-	// yet, and a revoked list at its bound.
+	// yet, a revoked list at its bound, and the two lists at theirs.
 	full := map[string]int64{}
 	for i := range MaxRevoked {
 		full[fmt.Sprintf("tok_%012d", i)] = 1_900_000_000
@@ -384,6 +396,16 @@ func TestValidateRefusesVersion2(t *testing.T) {
 		"one approval key":    with(func(s *State) { s.ApprovalKeys = s.ApprovalKeys[1:] }),
 		"no helm file yet":    with(func(s *State) { s.Identity.HelmSHA256 = nil }),
 		"a full revoked list": with(func(s *State) { s.Revoked = full }),
+		"full made and revoked lists": with(func(s *State) {
+			s.Revoked, s.Made = map[string]int64{}, map[string]int64{}
+			for id, exp := range full {
+				if len(s.Revoked) < RevokedCreateLimit {
+					s.Revoked[id] = exp
+				} else {
+					s.Made[id] = exp
+				}
+			}
+		}),
 	} {
 		if err := s.Validate(); err != nil {
 			t.Errorf("%s: Validate = %v", name, err)
@@ -433,10 +455,16 @@ func TestLargestStateFitsTheSecret(t *testing.T) {
 	s.Generation = ^uint64(0)
 	s.Identity.Version = ^uint64(0)
 	s.Identity.Approval = make([]byte, signing.MaxSignedSize)
-	s.Revoked = map[string]int64{}
+	// The revoked and made lists together at their bound, each at the
+	// latest expiry the rules allow (10 digits). An entry costs the same
+	// bytes in either.
+	s.Revoked, s.Made = map[string]int64{}, map[string]int64{}
 	for i := range MaxRevoked {
-		// The latest expiry the rules allow: 10 digits.
-		s.Revoked[fmt.Sprintf("tok_%012d", i)] = MaxRevokedExpiry - 1
+		list := s.Revoked
+		if i >= RevokedCreateLimit {
+			list = s.Made
+		}
+		list[fmt.Sprintf("tok_%012d", i)] = MaxRevokedExpiry - 1
 	}
 	// Every identity key the servers' rules allow: one active, one next,
 	// the rest retired.
@@ -478,8 +506,8 @@ func TestLargestStateFitsTheSecret(t *testing.T) {
 		t.Fatalf("the largest state seals to %d bytes, over %d (a Secret holds %d)", len(sealed), limit, kubeMaxSecretBytes)
 	}
 	t.Logf("the largest state seals to %d bytes (a Secret holds %d)", len(sealed), kubeMaxSecretBytes)
-	if got, _, err := Open(ring, testWhere, sealed); err != nil || len(got.Revoked) != MaxRevoked {
-		t.Fatalf("Open of the largest state = %d revoked, %v", len(got.Revoked), err)
+	if got, _, err := Open(ring, testWhere, sealed); err != nil || len(got.Revoked)+len(got.Made) != MaxRevoked {
+		t.Fatalf("Open of the largest state = %d revoked, %d made, %v", len(got.Revoked), len(got.Made), err)
 	}
 }
 
@@ -504,9 +532,10 @@ func TestOpenGoldenJSON(t *testing.T) {
 	wantV1.Version = 1
 	wantV2 := goodStateV2()
 	wantV2.Version = 2
-	// Version 4 adds the revoked list's log; v3's fields have their own
-	// literal (identity_test.go).
-	log := `"revoked_log":[{"version":7,"tag":77},{"version":8,"tag":88,"ids":["tok_ba9876543210"]}]`
+	// Version 4 adds the revoked list's log and the made list; v3's
+	// fields have their own literal (identity_test.go).
+	log := `"revoked_log":[{"version":7,"tag":77},{"version":8,"tag":88,"ids":["tok_ba9876543210"]}],` +
+		`"made":{"tok_00000000000a":1830000000}`
 	v4 := `{"version":4,` + strings.TrimSuffix(strings.TrimPrefix(v2, `{"version":2,`), `}`) + `,` + log + `}`
 	wantV4 := goodStateV2()
 	wantV4.Version = 4
@@ -514,6 +543,7 @@ func TestOpenGoldenJSON(t *testing.T) {
 		{RevokedMark: RevokedMark{Version: 7, Tag: 77}},
 		{RevokedMark: RevokedMark{Version: 8, Tag: 88}, IDs: []string{"tok_ba9876543210"}},
 	}
+	wantV4.Made = map[string]int64{"tok_00000000000a": 1_830_000_000}
 	ring := dataRing(t)
 	for name, tc := range map[string]struct {
 		plain string
@@ -540,7 +570,7 @@ func TestOpenGoldenJSON(t *testing.T) {
 	if err != nil || string(plain) != want {
 		t.Fatalf("Seal wrote:\n%s\nwant:\n%s\n(%v)", plain, want, err)
 	}
-	// The log, written: the version 4 literal.
+	// The log and the made list, written: the version 4 literal.
 	if sealed, _, err = Seal(ring, testWhere, wantV4); err != nil {
 		t.Fatal(err)
 	}

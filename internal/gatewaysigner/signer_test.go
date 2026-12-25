@@ -792,8 +792,9 @@ func TestSignerRotationKeepsTheApprovalState(t *testing.T) {
 // revoked list leaves the state it came from as it was. rotate writes the
 // clone, while the signer may still hold the state it read.
 func TestStateCloneSharesNothing(t *testing.T) {
-	st := goodStateV2()
-	want := goodStateV2()
+	st, want := goodStateV2(), goodStateV2()
+	st.Made = map[string]int64{"tok_00000000000a": 1_830_000_000}
+	want.Made = map[string]int64{"tok_00000000000a": 1_830_000_000}
 	c := st.clone()
 	if !reflect.DeepEqual(c, st) {
 		t.Fatalf("clone = %+v", c)
@@ -803,10 +804,11 @@ func TestStateCloneSharesNothing(t *testing.T) {
 	c.Identity.Version = 99
 	c.Revoked["tok_0123456789ab"] = 3
 	c.Revoked["tok_0000000000aa"] = 4
+	c.Made["tok_00000000000b"] = 5
 	if !reflect.DeepEqual(st, want) {
 		t.Fatalf("a change to the clone changed the state: %+v", st)
 	}
-	if empty := (State{Version: 1, Generation: 1}).clone(); empty.Identity != nil || empty.Revoked != nil || empty.ApprovalKeys != nil {
+	if empty := (State{Version: 1, Generation: 1}).clone(); empty.Identity != nil || empty.Revoked != nil || empty.ApprovalKeys != nil || empty.Made != nil {
 		t.Fatalf("clone of a state with no version 2 fields = %+v", empty)
 	}
 }

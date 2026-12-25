@@ -36,7 +36,10 @@
 // Version 4 adds the revoked list's change log (Phase 4i part 3b). Each
 // write that adds to the list gives it a new version, so a data node
 // asks only for the tokens added since the version it holds, and a
-// Secret write that revokes nothing sends nothing (revoked.go).
+// Secret write that revokes nothing sends nothing (revoked.go). It also
+// adds the API tokens the gateways made, so the gateways count them
+// themselves and stop creates while the list could not take a revoke of
+// each (made.go).
 package gatewaysigner
 
 import (
@@ -93,10 +96,12 @@ const MaxApprovalKeys = 2
 // TestLargestStateFitsTheSecret).
 //
 // So that a revoke never meets MaxRevoked, the gateway's token create
-// (4i part 3) also refuses a create, with the same 503 and alert, while
-// len(Revoked) plus the live tokens the gateways made is MaxRevoked or
-// more. Then every live token can still be revoked: "revoke all" after a
-// leak always writes, however many tokens there are.
+// (Signer.AddMade) also refuses a create, with the same 503 and alert,
+// while len(Revoked) plus len(Made), the live tokens the gateways made, is
+// MaxRevoked or more, and Validate holds the two together to MaxRevoked.
+// A revoke of a made token moves it from Made to Revoked, so it always
+// writes: "revoke all" after a leak always writes, however many tokens
+// there are.
 const (
 	RevokedCreateLimit = 10_000
 	MaxRevoked         = 20_000
@@ -248,6 +253,12 @@ type State struct {
 	// one before it gets the full list. Empty until the first revoke a
 	// version 4 build writes. Version 4.
 	RevokedLog []RevokedChange `json:"revoked_log,omitempty"`
+	// Made maps each API token a gateway made, and has not revoked, to its
+	// expiry, Unix seconds (made.go). The gateways count their own tokens
+	// here, never in the cell's list: the cell could hide records while
+	// creates go on, then bring them back past the revoked list's bound.
+	// No token is in both Made and Revoked. Version 4.
+	Made map[string]int64 `json:"made,omitempty"`
 }
 
 // RevokedMark names one version of the revoked list: its number, and the
@@ -314,20 +325,21 @@ func (s State) LogValue() slog.Value {
 	}
 	return slog.GroupValue(slog.Int("version", s.Version), slog.Any("generation", s.Generation),
 		slog.Any("token_key_ids", ids(s.TokenKeys)), slog.Any("approval_key_ids", ids(s.ApprovalKeys)), slog.Int("revoked", len(s.Revoked)),
-		slog.Any("revoked_version", s.RevokedHead().Version),
+		slog.Any("revoked_version", s.RevokedHead().Version), slog.Int("made", len(s.Made)),
 		slog.Any("identity_key_ids", identity), slog.Bool("identity_rekey", s.IdentityRekey))
 }
 
 // clone is a copy of s that shares nothing a caller may change: the key
-// lists, the floor, the revoked list and its log are their own. A key's
-// Seed, the floor's hashes and a logged change's ids are shared: nothing
-// writes into them.
+// lists, the floor, the revoked list, its log and the made list are their
+// own. A key's Seed, the floor's hashes and a logged change's ids are
+// shared: nothing writes into them.
 func (s State) clone() State {
 	out := s
 	out.TokenKeys = slices.Clone(s.TokenKeys)
 	out.ApprovalKeys = slices.Clone(s.ApprovalKeys)
 	out.Revoked = maps.Clone(s.Revoked)
 	out.RevokedLog = slices.Clone(s.RevokedLog)
+	out.Made = maps.Clone(s.Made)
 	if s.Identity != nil {
 		f := *s.Identity
 		out.Identity = &f
@@ -375,7 +387,7 @@ func (s State) Validate() error {
 	if s.Version < 3 && (s.IdentityKeys != nil || s.IdentityAutoPromote != "") {
 		return fmt.Errorf("%w: a version %d state holds version 3 fields", ErrInvalid, s.Version)
 	}
-	if s.Version < 4 && len(s.RevokedLog) > 0 {
+	if s.Version < 4 && (len(s.RevokedLog) > 0 || len(s.Made) > 0) {
 		return fmt.Errorf("%w: a version %d state holds version 4 fields", ErrInvalid, s.Version)
 	}
 	if err := s.validateIdentity(); err != nil {
@@ -427,7 +439,28 @@ func (s State) Validate() error {
 	if s.Version < 4 {
 		return nil
 	}
+	if err := s.validateMade(); err != nil {
+		return err
+	}
 	return validateRevokedLog(s.RevokedLog)
+}
+
+// validateMade checks the made list: good ids and expiries, none of them
+// revoked, and the two lists together within MaxRevoked, so a revoke of
+// every made token always fits (Signer.AddMade).
+func (s State) validateMade() error {
+	if n := len(s.Revoked) + len(s.Made); n > MaxRevoked {
+		return fmt.Errorf("%w: %d revoked and made tokens, want at most %d", ErrInvalid, n, MaxRevoked)
+	}
+	for id, expires := range s.Made {
+		if !identitywire.ValidAPITokenID(id) || expires <= 0 || expires >= MaxRevokedExpiry {
+			return fmt.Errorf("%w: made token %q expiring at %d", ErrInvalid, id, expires)
+		}
+		if _, ok := s.Revoked[id]; ok {
+			return fmt.Errorf("%w: token %q is both made and revoked", ErrInvalid, id)
+		}
+	}
+	return nil
 }
 
 // validateRevokedLog checks the change log's bounds and form: versions
