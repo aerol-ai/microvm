@@ -923,7 +923,8 @@ cluster:
       # asks this issuer for the new certificate (one CertificateRequest,
       # which your approver, such as approver-policy, must approve) and
       # hands it in only if it is no wider than the one it replaces: the
-      # same name limits, path length and key usages. cert-manager's CA
+      # same path length and key usages, and no name limits (a node
+      # certificate does not verify under any). cert-manager's CA
       # issuer cannot set a path length on a CA it signs, so with that
       # issuer a person signs. Empty: a person always signs. The request
       # then waits in the

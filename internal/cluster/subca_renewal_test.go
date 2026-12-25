@@ -22,8 +22,10 @@ import (
 )
 
 // subCAPKI is a cell's PKI the BYOC way: the customer's root, the
-// orchestrator sub-CA under it (path length 0, a name limit), and a server
-// certificate the sub-CA signed.
+// orchestrator sub-CA under it (path length 0), and a server certificate
+// the sub-CA signed. The sub-CA has a name limit, which BYOC's never has
+// (TestNodeCertUnderSubCANameLimits), so a renewal that changes it is
+// tested; this server certificate has no node: URI, so it still verifies.
 type subCAPKI struct {
 	rootKey *ecdsa.PrivateKey
 	root    *x509.Certificate

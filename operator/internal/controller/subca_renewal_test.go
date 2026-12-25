@@ -43,7 +43,9 @@ import (
 )
 
 // subCAPKI is the customer's root and the orchestrator sub-CA it signed,
-// path length 0 and a name limit, as BYOC has them.
+// path length 0. The sub-CA has a name limit, which BYOC's never has (a
+// node certificate does not verify under one: internal/cluster
+// TestNodeCertUnderSubCANameLimits), so a renewal that drops it is tested.
 type subCAPKI struct {
 	t       *testing.T
 	rootKey *ecdsa.PrivateKey
