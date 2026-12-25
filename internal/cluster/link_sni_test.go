@@ -195,9 +195,17 @@ func TestLinkByNameKeepsTheRolePins(t *testing.T) {
 			if !tc.wantErr(err) {
 				t.Fatalf("dial = %v, want a refusal", err)
 			}
-			if len(cli.Linked()) != 0 || srv.IsLinked("gw-1") {
-				t.Fatal("a refused node holds the gateway's link")
+			if len(cli.Linked()) != 0 {
+				t.Fatal("the gateway holds a link to a refused node")
 			}
+			// The node may hold the session for a moment. The gateway checks
+			// the role after the TLS handshake, so a gateway node that
+			// answers ("a gateway answers") can finish its side of the
+			// handshake and put the session in its registry before dial
+			// returns. IsLinked turns false once the node's yamux session
+			// reads the gateway's close, which a race build can delay past
+			// dial's return. What must hold is that it lets go.
+			linkWait(t, "the refused node to drop the gateway's link", func() bool { return !srv.IsLinked("gw-1") })
 		})
 	}
 }
