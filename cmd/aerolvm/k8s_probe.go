@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/aerol-ai/microvm/pkg/runtimeoffer"
 )
 
 // The probe pods (plan Phase 6 item 5): what only a pod on your own nodes
@@ -107,16 +109,8 @@ type k8sProbePod struct {
 // k8sProbeReport is sandboxd preflight's JSON (internal/nodejoin Report),
 // the part the probes read.
 type k8sProbeReport struct {
-	Checks []struct {
-		Name   string        `json:"name"`
-		Status string        `json:"status"`
-		Detail string        `json:"detail"`
-		Fix    string        `json:"fix"`
-		Stage  string        `json:"stage"`
-		Peer   *k8sProbePeer `json:"peer"`
-		Addr   string        `json:"addr"`
-	} `json:"checks"`
-	Offers     []string `json:"offers"`
+	Checks     []k8sProbeCheck `json:"checks"`
+	Offers     []string        `json:"offers"`
 	NotOffered []struct {
 		Runtime string `json:"runtime"`
 		Why     string `json:"why"`
@@ -135,6 +129,19 @@ type k8sProbePeer struct {
 // k8sProbePods is the part of `kubectl get pods -o json` the probes read.
 type k8sProbePods struct {
 	Items []k8sProbeItem `json:"items"`
+	// err is why the last list failed, when it did.
+	err error
+}
+
+// k8sProbeCheck is one row of sandboxd preflight's JSON report.
+type k8sProbeCheck struct {
+	Name   string        `json:"name"`
+	Status string        `json:"status"`
+	Detail string        `json:"detail"`
+	Fix    string        `json:"fix"`
+	Stage  string        `json:"stage"`
+	Peer   *k8sProbePeer `json:"peer"`
+	Addr   string        `json:"addr"`
 }
 
 type k8sProbeItem struct {
@@ -223,6 +230,21 @@ func k8sProbeContainer(name, image string, args ...string) map[string]any {
 	}
 }
 
+// k8sDialTargets are the targets a probe container dials, from its
+// command's --dial flags.
+func k8sDialTargets(c map[string]any) []string {
+	cmd, _ := c["command"].([]any)
+	var out []string
+	for i := 0; i+1 < len(cmd); i++ {
+		if cmd[i] == "--dial" {
+			if t, ok := cmd[i+1].(string); ok {
+				out = append(out, t)
+			}
+		}
+	}
+	return out
+}
+
 // k8sDialArgs is sandboxd preflight --dial for each target. A cell cannot
 // be checked against its CA before the trade, so its dials name the
 // cluster's server name and check no chain.
@@ -288,10 +310,17 @@ func k8sPlanProbes(r *k8sRendered, image string, caBundle bool) []k8sProbePod {
 		name := k8sDigStr(pool, "name")
 		p := k8sProbePod{name: k8sProbeName("pool", name), what: "pool " + name, place: k8sPlaceOf(pool)}
 		rts, _ := k8sDig(pool, "runtimes").([]any)
+		var asked []string
 		for _, rt := range rts {
 			if s, _ := rt.(string); s != "" {
-				p.runtimes = append(p.runtimes, s)
+				asked = append(asked, s)
 			}
+		}
+		// As the operator and sandboxd read the list: runc is docker, so
+		// a pool that asks for runc is offered docker.
+		p.runtimes = asked
+		if list, _, err := runtimeoffer.PoolRuntimes(asked, ""); err == nil {
+			p.runtimes = list
 		}
 		if pre != nil && !r.podMode {
 			// The worker's own preflight container, as the chart renders
@@ -397,20 +426,32 @@ func k8sPreflightProbes(ctx context.Context, env k8sEnv, o k8sPreflightOptions, 
 		items = append(items, map[string]any{"apiVersion": "v1", "kind": "ConfigMap",
 			"metadata": map[string]any{"name": k8sProbeCABundle, "namespace": o.probeNS}, "data": map[string]any{"ca.crt": string(caPEM)}})
 	}
-	raw, _ := json.Marshal(map[string]any{"apiVersion": "v1", "kind": "List", "items": items})
-	if _, err := env.kubectlIn(ctx, raw, "create", "-f", "-"); err != nil {
-		return []k8sCheck{{Name: name, Result: k8sFail, Detail: "cannot make namespace " + o.probeNS + ": " + err.Error() +
-			". Run preflight as someone who may make a namespace and pods in it, or leave the probes out with --no-probes"}}
-	}
-	defer func() {
-		// On Ctrl-C too: ctx is cancelled then, so the delete gets its own.
+	// remove deletes the namespace, on Ctrl-C too: ctx is cancelled then,
+	// so the delete gets its own. A namespace it cannot delete is named,
+	// as the stopped run prints only that row.
+	remove := func(args ...string) []k8sCheck {
 		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		if _, err := env.kubectl(dctx, "delete", "namespace", o.probeNS, "--wait=false"); err != nil {
-			checks = append(checks, k8sCheck{Name: k8sProbeLeft, Result: k8sWarn,
-				Detail: "namespace " + o.probeNS + " is left: " + err.Error() + ". aerolvm k8s preflight --cleanup deletes it"})
+		if _, err := env.kubectl(dctx, append([]string{"delete", "namespace", o.probeNS, "--wait=false"}, args...)...); err != nil {
+			return []k8sCheck{{Name: k8sProbeLeft, Result: k8sWarn,
+				Detail: "namespace " + o.probeNS + " is left: " + err.Error() + ". aerolvm k8s preflight --cleanup deletes it"}}
 		}
-	}()
+		return nil
+	}
+	raw, _ := json.Marshal(map[string]any{"apiVersion": "v1", "kind": "List", "items": items})
+	if _, err := env.kubectlIn(ctx, raw, "create", "-f", "-"); err != nil {
+		// kubectl makes the List's items one by one, so the namespace may
+		// be there with its ConfigMap refused, or made just before a
+		// Ctrl-C ended kubectl.
+		what := "namespace " + o.probeNS
+		if caPEM != nil {
+			what += " and its ConfigMap " + k8sProbeCABundle
+		}
+		return append([]k8sCheck{{Name: name, Result: k8sFail, Detail: "cannot make " + what + ": " + err.Error() +
+			". Preflight needs the rights `aerolvm k8s preflight --help` lists; or leave the probes out with --no-probes"}},
+			remove("--ignore-not-found")...)
+	}
+	defer func() { checks = append(checks, remove()...) }()
 	if err := k8sWaitServiceAccount(ctx, env, o.probeNS); err != nil {
 		return []k8sCheck{{Name: name, Result: k8sFail, Detail: err.Error()}}
 	}
@@ -453,6 +494,9 @@ func k8sWaitServiceAccount(ctx context.Context, env k8sEnv, ns string) error {
 		if err == nil {
 			return nil
 		}
+		if !k8sNotFound(err) {
+			return fmt.Errorf("cannot read ServiceAccount default in namespace %s: %v", ns, err)
+		}
 		if !time.Now().Before(deadline) {
 			return fmt.Errorf("namespace %s got no default ServiceAccount in %s, so it takes no pod: is kube-controller-manager running?", ns, k8sProbeSAWait)
 		}
@@ -473,8 +517,10 @@ func k8sPrivilegedDryRun(ctx context.Context, env k8sEnv, r *k8sRendered, ns str
 	if standIn {
 		where = "namespace " + ns + ", standing in for " + r.workerNS + " (not made yet) with its Pod Security labels"
 	}
-	// The PriorityClass is the chart's own, made by the install: before
-	// it, admission would refuse the pod for that alone.
+	// The PriorityClass and the ServiceAccount (with
+	// audit.credentials.serviceAccount.create) are the chart's own, made by
+	// the install: before it, admission would refuse the pod for either
+	// alone, and the row would blame the namespace's policy.
 	spec := map[string]any{}
 	if s, ok := k8sDig(r.workerTemplate, "spec").(map[string]any); ok {
 		for k, v := range s {
@@ -482,6 +528,8 @@ func k8sPrivilegedDryRun(ctx context.Context, env k8sEnv, r *k8sRendered, ns str
 		}
 	}
 	delete(spec, "priorityClassName")
+	delete(spec, "serviceAccountName")
+	delete(spec, "serviceAccount")
 	pod := map[string]any{"apiVersion": "v1", "kind": "Pod",
 		"metadata": map[string]any{"generateName": "aerolvm-preflight-worker-", "namespace": ns},
 		"spec":     spec}
@@ -508,7 +556,11 @@ func k8sWaitProbes(ctx context.Context, env k8sEnv, o k8sPreflightOptions, want 
 	for want > 0 {
 		var next k8sProbePods
 		raw, err := env.kubectl(ctx, "get", "pods", "-n", o.probeNS, "-o", "json")
-		if err == nil && json.Unmarshal(raw, &next) == nil {
+		if err == nil {
+			err = json.Unmarshal(raw, &next)
+		}
+		list.err = err
+		if err == nil {
 			list = next
 			if k8sProbesDone(list, want) {
 				break
@@ -571,6 +623,9 @@ type k8sCellDial struct {
 func k8sProbeRows(ctx context.Context, env k8sEnv, o k8sPreflightOptions, image string, p k8sProbePod, list k8sProbePods) ([]k8sCheck, []k8sCellDial, *k8sProbePeer) {
 	probe := "the probe for " + p.what
 	i := slices.IndexFunc(list.Items, func(it k8sProbeItem) bool { return it.Metadata.Name == p.name })
+	if i < 0 && list.err != nil {
+		return []k8sCheck{{Name: probe, Result: k8sFail, Detail: "cannot list the pods in namespace " + o.probeNS + ": " + list.err.Error()}}, nil, nil
+	}
 	if i < 0 {
 		return []k8sCheck{{Name: probe, Result: k8sFail, Detail: "pod " + o.probeNS + "/" + p.name + " is gone"}}, nil, nil
 	}
@@ -609,14 +664,28 @@ func k8sProbeRows(ctx context.Context, env k8sEnv, o k8sPreflightOptions, image 
 			rows = append(rows, row)
 			continue
 		}
+		if err != nil {
+			rows = append(rows, k8sCheck{Name: probe, Result: k8sFail, Detail: fmt.Sprintf("cannot read its %s check's log (exit code %d): %v", role, code, err)})
+			continue
+		}
 		var rep k8sProbeReport
-		if err != nil || json.Unmarshal(logs, &rep) != nil {
+		if json.Unmarshal(logs, &rep) != nil {
 			if code == 2 && strings.Contains(string(logs), "flag provided but not defined") {
 				rows = append(rows, k8sCheck{Name: probe, Result: k8sWarn, Detail: "image " + image + " has no sandboxd preflight --dial, so its " + role + " check did not run: a later release has it"})
 				continue
 			}
 			rows = append(rows, k8sCheck{Name: probe, Result: k8sFail, Detail: fmt.Sprintf("its %s check gave no report (exit code %d): %s", role, code, k8sFirstLine(logs))})
 			continue
+		}
+		if len(rep.Checks) == 0 && role == k8sProbeMachine {
+			rows = append(rows, k8sCheck{Name: probe, Result: k8sFail, Detail: fmt.Sprintf("its %s check gave an empty report (exit code %d)", role, code)})
+		}
+		// Each target dialed gets its row: one the report leaves out fails.
+		for _, target := range k8sDialTargets(c) {
+			if !slices.ContainsFunc(rep.Checks, func(ch k8sProbeCheck) bool { return ch.Name == "dial "+target }) {
+				rep.Checks = append(rep.Checks, k8sProbeCheck{Name: "dial " + target, Status: "fail",
+					Detail: fmt.Sprintf("the probe's report (exit code %d) names no dial of it", code)})
+			}
 		}
 		for _, ch := range rep.Checks {
 			target := strings.TrimPrefix(ch.Name, "dial ")

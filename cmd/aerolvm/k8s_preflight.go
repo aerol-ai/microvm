@@ -1188,7 +1188,14 @@ func runK8sPreflight(ctx context.Context, a *app, args []string) int {
 	}
 	o.probeNS = k8sProbeNamespace()
 	// The first Ctrl-C stops the probes and still deletes their namespace
-	// (k8sPreflightProbes); a second ends the process at once.
+	// (k8sPreflightProbes); a second ends the process at once, and names
+	// the namespace, which the delete may not have reached.
+	if !o.noProbes {
+		ctx = withSecondInterrupt(ctx, func(sig os.Signal) {
+			a.note("aerolvm: k8s preflight stopped at once (%v); namespace %s may be left: aerolvm k8s preflight --cleanup deletes it", sig, o.probeNS)
+			k8sExit(signalExit(sig))
+		})
+	}
 	ctx, received, stop := a.notifySignals(ctx)
 	defer stop()
 	checks := k8sPreflight(ctx, env, o)

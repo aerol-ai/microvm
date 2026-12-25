@@ -2084,9 +2084,18 @@ oci://ghcr.io/aerol-ai/charts/aerolvm by default, and --version the newest.
 
 In cluster mode it also runs probe pods, in a namespace of their own
 (aerolvm-preflight-<random>, labelled aerolvm.io/preflight=true) that it
-deletes at the end, on Ctrl-C too; --cleanup deletes any a killed run
-left. --no-probes leaves them out: preflight then only reads. Each probe
-runs the chart's aerolvm image on the nodes the chart puts its part on.
+deletes at the end, on Ctrl-C too. A second Ctrl-C stops at once and
+names the namespace. --cleanup deletes any a killed run left: every
+namespace with that label, so a preflight still running elsewhere loses
+its probes. --no-probes leaves them out: preflight then only reads. Each
+probe runs the chart's aerolvm image on the nodes the chart puts its part
+on. No probe pod is privileged: each runs as a non-root user with every
+capability dropped, as the chart's own preflight container does.
+
+The probes need these rights: create and delete namespaces; create
+configmaps and pods in the probe namespace, and get and list its pods,
+their logs (pods/log) and its serviceaccounts; and create pods in the
+worker namespace (a server-side dry run, which makes nothing).
 
 Checks, and exits 1 if any fails:
   - Kubernetes is 1.30 or later;

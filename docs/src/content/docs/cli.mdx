@@ -340,6 +340,14 @@ wrk-2        worker   Ready,SchedulingDisabled   v0.7.0    9
 | Check a [Kubernetes](/kubernetes/security/#check-a-live-install) install against its security rules | `aerolvm k8s verify` |
 | Make one file with no secrets in it for a support ticket: see [Support bundle](/support-bundle/) | `aerolvm support bundle` |
 
+`aerolvm k8s preflight`'s probe pods are not privileged. Each runs as a non-root user with every capability dropped. To run them, your Kubernetes user needs these rights:
+
+- create and delete namespaces;
+- in the probe namespace: create configmaps and pods, get and list pods, get their logs (`pods/log`), and get serviceaccounts;
+- in the worker namespace: create pods. This is a server-side dry run, which makes nothing.
+
+`aerolvm k8s preflight --cleanup` deletes every probe namespace that a stopped run left. It also deletes the namespace of a preflight still running elsewhere, so run it when no other preflight runs.
+
 `aerolvm k8s verify` tests the network walls by running a command inside test sandboxes. A pool that runs only [confidential sandboxes](/confidential-sandboxes/), sealed or open, takes only confidential creates, and a test sandbox is a plain one. So on such a pool verify prints `SKIP` for that runtime, with the reason, and still tests the other runtimes, such as gVisor. If it could test no runtime at all, it exits 1. Add `--sealed-probe` to test a sealed pool from inside a sealed sandbox instead (see [Test a sealed pool from inside](/kubernetes/security/#test-a-sealed-pool-from-inside)). An open pool has no such test yet.
 
 ### Take a node out of service

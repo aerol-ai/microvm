@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -163,6 +164,8 @@ type probeFake struct {
 	created map[string]map[string]any
 	dry     map[string]any
 	render  string
+	// listErr is what kubectl get pods fails with, when set.
+	listErr error
 }
 
 func newProbeFake() *probeFake {
@@ -221,6 +224,9 @@ func (f *probeFake) in(_ context.Context, stdin []byte, args ...string) ([]byte,
 
 func (f *probeFake) run(ctx context.Context, args ...string) ([]byte, error) {
 	if strings.Join(args, " ") == "get pods -n "+pfProbeNS+" -o json" {
+		if f.listErr != nil {
+			return nil, f.listErr
+		}
 		var items []any
 		for name, p := range f.pods {
 			if f.created["Pod/"+name] == nil {
@@ -311,6 +317,29 @@ func TestK8sProbePlan(t *testing.T) {
 	}
 	if pod := k8sProbePodObject(pfProbeNS, pods[1], time.Minute); k8sDig(pod, "spec", "volumes") == nil {
 		t.Fatalf("the operator probe has no CA bundle: %v", pod)
+	}
+	// No probe pod is privileged: each of its own containers runs as a
+	// non-root user, with every capability dropped and no way to gain
+	// privilege; the pod runs under RuntimeDefault seccomp; and each goes
+	// to the nodes its part goes to. The machine check is the chart's own
+	// preflight container, copied as the chart renders it.
+	const restricted = `{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"readOnlyRootFilesystem":true,"runAsGroup":65532,"runAsNonRoot":true,"runAsUser":65532}`
+	for i, pool := range []string{"gateways", "system", "general"} {
+		obj := k8sProbePodObject(pfProbeNS, pods[i], time.Minute)
+		if got := k8sDigStr(obj, "spec", "nodeSelector", "aerolvm.io/pool"); got != pool {
+			t.Errorf("%s goes to pool %q, want %q", pods[i].name, got, pool)
+		}
+		if k8sDigStr(obj, "spec", "securityContext", "seccompProfile", "type") != "RuntimeDefault" || k8sDig(obj, "spec", "securityContext", "runAsNonRoot") != true {
+			t.Errorf("%s: pod securityContext %v", pods[i].name, k8sDig(obj, "spec", "securityContext"))
+		}
+		for _, c := range pods[i].containers {
+			if c["name"] == k8sProbeMachine {
+				continue
+			}
+			if sc, _ := json.Marshal(c["securityContext"]); string(sc) != restricted {
+				t.Errorf("%s/%s: securityContext %s, want %s", pods[i].name, c["name"], sc, restricted)
+			}
+		}
 	}
 
 	// No CA bundle: the API URL is checked against the system roots.
@@ -461,12 +490,48 @@ func TestK8sPreflightProbes(t *testing.T) {
 		{name: "a probe pod refused", mod: func(f *probeFake) {
 			f.refuse["Pod/operator"] = `admission webhook denied: no registry ghcr.io`
 		}, rows: []row{{"the probe for the operator", k8sFail, "the cluster refused its pod: admission webhook denied"}, {api, "", ""}}},
+		// kubectl makes a List's items one by one: the namespace may be
+		// there though the create failed, so it is deleted all the same.
 		{name: "namespace refused", mod: func(f *probeFake) {
 			f.refuse["Namespace/"+pfProbeNS] = `namespaces is forbidden: User "dev" cannot create`
-		}, rows: []row{{"the probe pods", k8sFail, "cannot make namespace aerolvm-preflight-test: namespaces is forbidden"}}, kept: true},
+			f.kube["delete namespace "+pfProbeNS+" --wait=false --ignore-not-found"] = ""
+		}, rows: []row{{"the probe pods", k8sFail, "cannot make namespace aerolvm-preflight-test and its ConfigMap ca-bundle: namespaces is forbidden"},
+			{"the probe pods", k8sFail, "Preflight needs the rights `aerolvm k8s preflight --help` lists"}, {k8sProbeLeft, "", ""}}},
+		{name: "namespace half made, its delete refused", mod: func(f *probeFake) {
+			f.refuse["Namespace/"+pfProbeNS] = `configmaps is forbidden`
+			f.kube["delete namespace "+pfProbeNS+" --wait=false --ignore-not-found"] = "!namespaces is forbidden: cannot delete"
+		}, rows: []row{{"the probe pods", k8sFail, "configmaps is forbidden"},
+			{k8sProbeLeft, k8sWarn, "namespace aerolvm-preflight-test is left: namespaces is forbidden: cannot delete. aerolvm k8s preflight --cleanup deletes it"}}},
+		{name: "namespace not deleted at the end", mod: func(f *probeFake) {
+			f.kube["delete namespace "+pfProbeNS+" --wait=false"] = "!the server is currently unable to handle the request"
+		}, rows: []row{{k8sProbeLeft, k8sWarn, "namespace aerolvm-preflight-test is left: the server is currently unable to handle the request. aerolvm k8s preflight --cleanup deletes it"},
+			{api, k8sPass, ""}}},
 		{name: "no default ServiceAccount", mod: func(f *probeFake) {
 			delete(f.kube, "get serviceaccount default -n "+pfProbeNS+" -o name")
 		}, rows: []row{{"the probe pods", k8sFail, "got no default ServiceAccount in 20ms"}}},
+		{name: "no right to read ServiceAccounts", mod: func(f *probeFake) {
+			f.kube["get serviceaccount default -n "+pfProbeNS+" -o name"] = `!serviceaccounts "default" is forbidden`
+		}, rows: []row{{"the probe pods", k8sFail, `^cannot read ServiceAccount default in namespace aerolvm-preflight-test: serviceaccounts "default" is forbidden$`}}},
+		{name: "no right to list pods", mod: func(f *probeFake) {
+			f.listErr = errors.New(`pods is forbidden: User "dev" cannot list`)
+		}, rows: []row{{"the probe for the operator", k8sFail, `^cannot list the pods in namespace aerolvm-preflight-test: pods is forbidden: User "dev" cannot list$`}},
+			opts: func(_ *k8sRendered, o *k8sPreflightOptions) { o.probeTimeout = 10 * time.Millisecond }},
+		{name: "no right to read logs", mod: func(f *probeFake) {
+			f.kube["logs -n "+pfProbeNS+" operator -c api"] = `!pods "operator" is forbidden: cannot get resource "pods/log"`
+		}, rows: []row{{"the probe for the operator", k8sFail, `cannot read its api check's log (exit code 0): pods "operator" is forbidden`}, {api, "", ""}}},
+		{name: "a report leaves a target out", mod: func(f *probeFake) {
+			f.kube["logs -n "+pfProbeNS+" gateways -c link"] = pfDial("link-1.a.example:443", "ok", "", "TCP and TLS", pfPeer("aerolvm-cluster-ca", "AerolVM", "cell"))
+		}, rows: []row{{link1, k8sPass, ""}, {"the gateways reach the link endpoint link-2.a.example:443", k8sFail, "the probe's report (exit code 0) names no dial of it"}}},
+		{name: "an empty dial report", mod: func(f *probeFake) {
+			f.kube["logs -n "+pfProbeNS+" pool-general-1 -c join"] = `{"ok":true,"checks":[]}`
+		}, rows: []row{{poolJoin, k8sFail, "names no dial of it"}, {gwJoin, k8sPass, ""}}},
+		{name: "an empty machine report", mod: func(f *probeFake) {
+			f.kube["logs -n "+pfProbeNS+" pool-general-1 -c machine"] = `{"ok":true,"checks":[]}`
+		}, rows: []row{{"the probe for pool General_1", k8sFail, "its machine check gave an empty report (exit code 0)"}}},
+		// sandboxd and the operator read runc as docker.
+		{name: "a pool that asks for runc", mod: func(f *probeFake) {
+			f.render = strings.Replace(f.render, "runtimes: [docker, gvisor]", "runtimes: [runc, gvisor]", 1)
+		}, rows: []row{{offers, k8sPass, "^docker, gvisor$"}}},
 		{name: "no CA bundle readable: system roots", mod: func(f *probeFake) {
 			f.kube[`get secret bundle -n aerolvm -o jsonpath={.data.ca\.crt}`] = "!forbidden"
 		}, rows: []row{{api, k8sPass, ""}}},
@@ -519,7 +584,11 @@ func TestK8sPreflightProbes(t *testing.T) {
 			for _, want := range tc.rows {
 				var got *k8sCheck
 				for i := range checks {
-					if checks[i].Name == want.name && strings.Contains(checks[i].Detail, want.has) {
+					match := strings.Contains(checks[i].Detail, want.has)
+					if exact, ok := strings.CutPrefix(want.has, "^"); ok {
+						match = checks[i].Detail == strings.TrimSuffix(exact, "$")
+					}
+					if checks[i].Name == want.name && match {
 						got = &checks[i]
 					}
 				}
@@ -691,6 +760,66 @@ func TestK8sPreflightCommandInterrupt(t *testing.T) {
 	if code != signalExit(os.Interrupt) || len(deleted) != 1 || !strings.Contains(h.stderr.String(), "aerolvm: stopped (interrupt)") {
 		t.Fatalf("exit %d, deleted %d, stderr %q", code, len(deleted), h.stderr.String())
 	}
+	if strings.Contains(h.stderr.String(), "is left") {
+		t.Fatalf("a deleted namespace named as left: %q", h.stderr.String())
+	}
+
+	// A delete that fails: the stopped run names the namespace left.
+	h = newHarness(t)
+	sent = false
+	<-deleted
+	f.kube["delete namespace "+pfProbeNS+" --wait=false"] = "!the server is currently unable to handle the request"
+	code = h.run("k8s", "preflight", "--probe-timeout", "1h")
+	if want := "aerolvm: namespace " + pfProbeNS + " is left: the server is currently unable to handle the request. aerolvm k8s preflight --cleanup deletes it"; code != signalExit(os.Interrupt) || !strings.Contains(h.stderr.String(), want) {
+		t.Fatalf("exit %d, stderr %q, want %q", code, h.stderr.String(), want)
+	}
+}
+
+// A second Ctrl-C stops preflight at once (k8sExit) and names the probe
+// namespace, which the delete may not have reached.
+func TestK8sPreflightCommandInterruptedTwice(t *testing.T) {
+	pfShortWaits(t)
+	h := newHarness(t)
+	f := newProbeFake()
+	for k, v := range newPF().kube {
+		f.kube[k] = v
+	}
+	f.pods["operator"] = pfProbePod{phase: "Running"}
+	origEnv, origNS, exit := k8sEnvFor, k8sProbeNamespace, k8sExit
+	t.Cleanup(func() { k8sEnvFor, k8sProbeNamespace, k8sExit = origEnv, origNS, exit })
+	k8sProbeNamespace = func() string { return pfProbeNS }
+	exited := make(chan int, 1)
+	k8sExit = func(code int) { exited <- code }
+	sent := false
+	k8sEnvFor = func(*app, *commonFlags, string) k8sEnv {
+		env := f.env()
+		env.helm = func(context.Context, ...string) ([]byte, error) { return []byte(pfProbeRender), nil }
+		env.kubectl = func(ctx context.Context, args ...string) ([]byte, error) {
+			if args[0] == "get" && args[1] == "pods" && !sent {
+				sent = true
+				h.interrupt <- os.Interrupt
+				<-ctx.Done()
+				h.interrupt <- os.Interrupt
+				select {
+				case code := <-exited:
+					exited <- code
+				case <-time.After(10 * time.Second):
+				}
+			}
+			return f.run(ctx, args...)
+		}
+		return env
+	}
+	h.run("k8s", "preflight", "--probe-timeout", "1h")
+	select {
+	case code := <-exited:
+		want := "aerolvm: k8s preflight stopped at once (interrupt); namespace " + pfProbeNS + " may be left: aerolvm k8s preflight --cleanup deletes it"
+		if code != signalExit(os.Interrupt) || !strings.Contains(h.stderr.String(), want) {
+			t.Fatalf("exit %d, stderr %q, want %q", code, h.stderr.String(), want)
+		}
+	default:
+		t.Fatalf("a second Ctrl-C did not stop preflight at once\n%s", h.stderr.String())
+	}
 }
 
 // The worker egress policy's rules, as NetworkPolicy reads them: an
@@ -767,5 +896,57 @@ func TestKubectlInRunner(t *testing.T) {
 	}
 	if _, err := kubectlInRunner("")(context.Background(), []byte("{}"), "create", "x", "fail"); err == nil || !strings.Contains(err.Error(), "kubectl create x fail: no access") {
 		t.Fatalf("failure = %v", err)
+	}
+}
+
+// The dry run leaves out what only the install makes: the chart's
+// PriorityClass and, with audit.credentials.serviceAccount.create, its
+// ServiceAccount. Admission refuses a pod that names either before the
+// install, and the row would blame the namespace's policy.
+func TestK8sPrivilegedDryRunLeavesOutTheInstallsObjects(t *testing.T) {
+	pfShortWaits(t)
+	f := newProbeFake()
+	f.render = strings.Replace(pfProbeRender, "      priorityClassName: aerolvm-worker\n",
+		"      priorityClassName: aerolvm-worker\n      serviceAccountName: aerolvm-node\n      serviceAccount: aerolvm-node\n", 1)
+	if !strings.Contains(f.render, "serviceAccountName: aerolvm-node") {
+		t.Fatal("the worker template moved: pfProbeRender changed")
+	}
+	f.probe(t)
+	spec, _ := k8sDig(f.dry, "spec").(map[string]any)
+	if spec == nil || spec["containers"] == nil {
+		t.Fatalf("dry run %v", f.dry)
+	}
+	for _, k := range []string{"priorityClassName", "serviceAccountName", "serviceAccount"} {
+		if _, ok := spec[k]; ok {
+			t.Errorf("the dry run names %s %v, which only the install makes", k, spec[k])
+		}
+	}
+
+	// The chart names that account when it makes one: the case is real.
+	helm := preflightChartHelm(t)
+	values := filepath.Join(t.TempDir(), "values.yaml")
+	if err := os.WriteFile(values, []byte(pfChartValues), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := exec.Command(helm, "template", "aerolvm", filepath.Join("..", "..", "charts", "aerolvm"), "--namespace", "aerolvm", "-f", values,
+		"--kube-version", "v1.31.0", "--api-versions=apps/v1/StatefulSet,admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy",
+		"--set", "audit.credentials.serviceAccount.create=true").CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm template: %v: %s", err, raw)
+	}
+	r, err := k8sParseRendered(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k8sDigStr(r.workerTemplate, "spec", "serviceAccountName") == "" {
+		t.Fatal("the chart's worker template names no ServiceAccount with audit.credentials.serviceAccount.create=true")
+	}
+	var dry map[string]any
+	env := k8sEnv{kubectlIn: func(_ context.Context, stdin []byte, _ ...string) ([]byte, error) {
+		return nil, json.Unmarshal(stdin, &dry)
+	}}
+	k8sPrivilegedDryRun(context.Background(), env, r, "aerolvm-workers", false)
+	if got := k8sDigStr(dry, "spec", "serviceAccountName"); got != "" || k8sDig(dry, "spec", "containers") == nil {
+		t.Fatalf("the chart's dry run names ServiceAccount %q: %v", got, dry)
 	}
 }
