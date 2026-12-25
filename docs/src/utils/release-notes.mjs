@@ -86,6 +86,7 @@ export function splitNotes(body) {
   const hasHighlights = lines.some(l => l.trim() === '### Highlights')
   /** @type {'intro' | 'highlights' | 'upgrade' | 'skip'} */
   let section = hasHighlights ? 'intro' : 'highlights'
+  let leadHasHeading = false
 
   for (const line of lines) {
     const trimmed = line.trim()
@@ -97,7 +98,15 @@ export function splitNotes(body) {
       section = 'upgrade'
       continue
     }
-    if (trimmed === '---' || trimmed.startsWith('## ') || (trimmed.startsWith('### ') && section !== 'intro')) {
+    // A sub-heading in the lead, such as a security release's "### Security
+    // advisories", would sit at the level of the release's own title on the
+    // page and in CHANGELOG.md, so it becomes a bold line.
+    if (section === 'intro' && trimmed.startsWith('### ')) {
+      intro.push(`**${trimmed.slice(4)}**`)
+      leadHasHeading = true
+      continue
+    }
+    if (trimmed === '---' || trimmed.startsWith('## ') || trimmed.startsWith('### ')) {
       // A release without a Highlights heading has no rule before its detail
       // sections, so its sub-headings become bold lines instead of ending it.
       if (!hasHighlights && trimmed.startsWith('### ')) {
@@ -112,9 +121,14 @@ export function splitNotes(body) {
     else if (section === 'upgrade') upgrade.push(line)
   }
 
+  // A lead with its own sub-heading can end in a list (the advisories). The
+  // highlights then get a label: a blank line does not end a Markdown list,
+  // so in CHANGELOG.md the two lists would join into one, and on the page
+  // nothing would mark where the highlights start.
+  const highlightText = highlights.join('\n').trim()
   return {
     intro: intro.join('\n').trim(),
-    highlights: highlights.join('\n').trim(),
+    highlights: leadHasHeading && highlightText ? `**Highlights**\n\n${highlightText}` : highlightText,
     upgrade: upgrade.join('\n').trim(),
   }
 }
