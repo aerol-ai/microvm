@@ -41,6 +41,16 @@ import (
 // two-minute connect timeout.
 const DialTimeout = 5 * time.Second
 
+// Where a failed dial stopped (Check.Stage). A TLS failure with no Peer
+// had no TLS answer at all; one with a Peer had a certificate that did not
+// check.
+const (
+	DialStageAddress = "address"
+	DialStageDNS     = "dns"
+	DialStageTCP     = "tcp"
+	DialStageTLS     = "tls"
+)
+
 // Dialer is what a dial preflight does outside this process. A zero field
 // uses the real one: the system resolver, a plain TCP dial, and the proxy
 // the environment names (HTTPS_PROXY, NO_PROXY).
@@ -101,7 +111,7 @@ func (d Dialer) dial(ctx context.Context, target string, o DialOptions) Check {
 	c := Check{Name: "dial " + target, Status: StatusFail}
 	host, port, err := net.SplitHostPort(target)
 	if err != nil || host == "" || port == "" {
-		c.Detail = fmt.Sprintf("%q is not host:port", target)
+		c.Stage, c.Detail = DialStageAddress, fmt.Sprintf("%q is not host:port", target)
 		c.Fix = "give the address as host:port, such as link.example.com:443"
 		return c
 	}
@@ -111,7 +121,7 @@ func (d Dialer) dial(ctx context.Context, target string, o DialOptions) Check {
 		_, err := d.Resolve(rctx, host)
 		cancel()
 		if err != nil {
-			c.Detail = "cannot resolve " + host + ": " + err.Error()
+			c.Stage, c.Detail = DialStageDNS, "cannot resolve "+host+": "+err.Error()
 			c.Fix = "fix DNS for " + host + " on this node (in a pod: CoreDNS and the resolver it forwards to)"
 			d.onlyProxy(ctx, target, o.Timeout, &c)
 			return c
@@ -130,7 +140,7 @@ func (d Dialer) dial(ctx context.Context, target string, o DialOptions) Check {
 		default:
 			c.Detail = "cannot connect to " + target + ": " + err.Error()
 		}
-		c.Fix = blocked
+		c.Stage, c.Fix = DialStageTCP, blocked
 		d.onlyProxy(ctx, target, o.Timeout, &c)
 		return c
 	}
@@ -166,7 +176,7 @@ func tlsCheck(ctx context.Context, conn net.Conn, target, host string, o DialOpt
 		if herr != nil {
 			msg = herr.Error()
 		}
-		c.Detail = "TCP to " + target + " connects, but TLS fails before a certificate: " + msg + ". Something in the path ends TLS, or the service there does not speak it"
+		c.Stage, c.Detail = DialStageTLS, "TCP to "+target+" connects, but TLS fails before a certificate: "+msg+". Something in the path ends TLS, or the service there does not speak it"
 		c.Fix = "check that this is the address you were given, and that no proxy or load balancer on the way ends or blocks TLS to it"
 		return c
 	}
@@ -185,7 +195,7 @@ func tlsCheck(ctx context.Context, conn net.Conn, target, host string, o DialOpt
 		inter.AddCert(cert)
 	}
 	if _, err := peer[0].Verify(x509.VerifyOptions{Roots: o.Roots, Intermediates: inter, DNSName: name}); err != nil {
-		c.Detail = fmt.Sprintf("TCP connects, but the certificate shown is %s, which does not check against %s for %s: %v. A proxy that inspects TLS shows a certificate of its own", who, against, name, err)
+		c.Stage, c.Detail = DialStageTLS, fmt.Sprintf("TCP connects, but the certificate shown is %s, which does not check against %s for %s: %v. A proxy that inspects TLS shows a certificate of its own", who, against, name, err)
 		c.Fix = "exempt " + host + " from TLS inspection: AerolVM checks this certificate end to end"
 		return c
 	}
@@ -204,6 +214,8 @@ func peerOf(cert *x509.Certificate) *PeerCert {
 	return &PeerCert{
 		Name:       cmp.Or(name, "no name"),
 		Issuer:     cmp.Or(cert.Issuer.CommonName, strings.Join(cert.Issuer.Organization, ", "), "an unnamed issuer"),
+		IssuerDN:   cert.Issuer.String(),
+		IssuerOrg:  cert.Issuer.Organization,
 		SPKISHA256: hex.EncodeToString(sum[:]),
 	}
 }

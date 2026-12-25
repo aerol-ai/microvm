@@ -309,6 +309,32 @@ func TestDialPreflight(t *testing.T) {
 	if r.Checks[0].Peer != nil || r.Checks[2].Peer != nil {
 		t.Fatal("a dial that never reached TLS names a peer")
 	}
+	if p := r.Checks[1].Peer; p.IssuerDN != "CN=cell sub-CA" || len(p.IssuerOrg) != 0 {
+		t.Fatalf("peer issuer = %q %v", p.IssuerDN, p.IssuerOrg)
+	}
+
+	// Where each failed dial stopped, for a caller that weighs a closed
+	// port and a missing TLS answer differently; nothing on a pass.
+	stages := []struct {
+		target string
+		o      DialOptions
+		stage  string
+		peer   bool
+	}{
+		{target: "link.test", stage: DialStageAddress},
+		{target: "nowhere.test:443", stage: DialStageDNS},
+		{target: refused, stage: DialStageTCP},
+		{target: plain, o: DialOptions{Insecure: true}, stage: DialStageTLS},
+		{target: link, o: DialOptions{ServerName: "aerolvm-cluster-node", Roots: inspector.pool()}, stage: DialStageTLS, peer: true},
+		{target: link, o: DialOptions{ServerName: "aerolvm-cluster-node", Roots: root.pool()}, peer: true},
+	}
+	for _, s := range stages {
+		s.o.Targets = []string{s.target}
+		c := DialPreflight(context.Background(), Dialer{Resolve: resolve, Dial: loopback, Proxy: noProxy}, s.o).Checks[0]
+		if c.Stage != s.stage || (c.Peer != nil) != s.peer {
+			t.Errorf("%s: stage %q peer %v, want %q %v (%s)", s.target, c.Stage, c.Peer != nil, s.stage, s.peer, c.Detail)
+		}
+	}
 
 	// The real resolver and dialer, on this machine only: localhost and
 	// an IP literal.
@@ -329,7 +355,7 @@ func TestPeerOf(t *testing.T) {
 	}
 	for _, tc := range cases {
 		p := peerOf(&tc.cert)
-		if got := "a certificate for " + p.Name + ", issued by " + p.Issuer; got != tc.want || len(p.SPKISHA256) != 64 {
+		if got := "a certificate for " + p.Name + ", issued by " + p.Issuer; got != tc.want || len(p.SPKISHA256) != 64 || p.IssuerDN != tc.cert.Issuer.String() || strings.Join(p.IssuerOrg, ",") != strings.Join(tc.cert.Issuer.Organization, ",") {
 			t.Errorf("peerOf = %q %q, want %q", got, p.SPKISHA256, tc.want)
 		}
 	}

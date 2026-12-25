@@ -41,6 +41,10 @@ type Check struct {
 	Status CheckStatus `json:"status"`
 	Detail string      `json:"detail"`
 	Fix    string      `json:"fix,omitempty"`
+	// Stage is where a failed dial stopped (preflight --dial): one of the
+	// DialStage values, so a caller can weigh a closed port and a missing
+	// TLS answer differently without reading the detail.
+	Stage string `json:"stage,omitempty"`
 	// Peer is who answered a dial's TLS handshake (preflight --dial), so
 	// a caller can compare the answers of several addresses.
 	Peer *PeerCert `json:"peer,omitempty"`
@@ -48,8 +52,14 @@ type Check struct {
 
 // PeerCert names the certificate a dial was answered with.
 type PeerCert struct {
-	Name   string `json:"name"`
+	Name string `json:"name"`
+	// Issuer is the issuer's common name, or its organization.
 	Issuer string `json:"issuer"`
+	// IssuerDN is the issuer's whole name, and IssuerOrg its
+	// organizations: enough to tell whether two addresses were answered
+	// under one issuer.
+	IssuerDN  string   `json:"issuer_dn"`
+	IssuerOrg []string `json:"issuer_org,omitempty"`
 	// SPKISHA256 is the hex SHA-256 of its public key (SubjectPublicKeyInfo):
 	// two addresses answered by one key are one TLS endpoint, whatever
 	// names its certificate shows.
