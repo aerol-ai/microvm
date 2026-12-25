@@ -329,14 +329,15 @@ func TestHasRouteUpstream(t *testing.T) {
 		{"HasL4Route", l4RouteStatusPath, (*Client).HasL4Route},
 	}
 	cases := []struct {
-		name   string
-		status int // what Caddy answers on the status path; 0 = Caddy is down
-		want   bool
+		name     string
+		status   int // what Caddy answers on the status path; 0 = Caddy is down
+		want     bool
+		answered bool // L4RouteAnswer: a definite answer about the module
 	}{
-		{"a Caddy with the plugin", http.StatusOK, true},
-		{"a stock Caddy", http.StatusNotFound, false},
-		{"an admin API error reads as no", http.StatusInternalServerError, false},
-		{"an unreachable Caddy reads as no", 0, false},
+		{"a Caddy with the plugin", http.StatusOK, true, true},
+		{"a stock Caddy", http.StatusNotFound, false, true},
+		{"an admin API error reads as no", http.StatusInternalServerError, false, false},
+		{"an unreachable Caddy reads as no", 0, false, false},
 	}
 	for _, p := range probes {
 		for _, tc := range cases {
@@ -359,14 +360,22 @@ func TestHasRouteUpstream(t *testing.T) {
 				if got := p.has(c, context.Background()); got != tc.want {
 					t.Fatalf("%s = %v, want %v", p.name, got, tc.want)
 				}
-				if tc.status != 0 && gets != 1 {
-					t.Fatalf("%d status reads, want 1", gets)
+				if p.path == l4RouteStatusPath {
+					if has, answered := c.L4RouteAnswer(context.Background()); has != tc.want || answered != tc.answered {
+						t.Fatalf("L4RouteAnswer = %v, %v; want %v, %v", has, answered, tc.want, tc.answered)
+					}
+				}
+				if want := map[bool]int{false: 1, true: 2}[p.path == l4RouteStatusPath]; tc.status != 0 && gets != want {
+					t.Fatalf("%d status reads, want %d", gets, want)
 				}
 			})
 		}
 		if p.has(New(config.Config{}), context.Background()) {
 			t.Fatalf("%s: a disabled client has no plugin", p.name)
 		}
+	}
+	if has, answered := New(config.Config{}).L4RouteAnswer(context.Background()); has || answered {
+		t.Fatal("a disabled client answered")
 	}
 }
 
