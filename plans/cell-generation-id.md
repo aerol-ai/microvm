@@ -1574,17 +1574,36 @@ cell brake" decision.
   check is the command field `CheckRestoredFrozen`, behind gate 45 (a
   placeholder set at the PR's merge turn; no new op). The leader sets it
   in `stampProposal`, on its own proposals and forwarded ones, so a
-  worker's proposal is covered too.
+  worker's proposal is covered too. The leader decides the field alone:
+  it clears a sender's flag below the gate and on every other op, as it
+  rewrites `ReservedBy`. Otherwise the newer servers would read a flag
+  the older ones ignore, and the replicas would disagree on the row.
+- **Before the restore's id commits** the FSM has no cut, yet every row a
+  restored server holds is from the backup. While this server holds a
+  restore marker, the proposer side (`restoredFrozenNow`) calls every
+  row frozen. Apply is unchanged.
+- **A dead node with only frozen rows is done with.** Its eviction keeps
+  them on it and clears its mark. The dead-owner loop does not mark it
+  again for them, and the brake does not count it unheard
+  (`ownsFailoverWork`). Without that, each grace would be one more
+  orphan write that changes nothing, and the node would count dead in
+  the brake until an admin decides its rows: a cell brake, which the
+  freeze must not be. A write that ends a freeze makes the node one to
+  act on again.
 - **The owned-recovery answer leaves frozen rows out** instead of
   carrying `restored_frozen: true`: an older worker ignores a field it
   does not know and would start the row. The report (C3) lists those
   rows as `not_held` from the FSM.
 - **The worker sends its cell id** with the owned-recovery read. A
   server whose FSM is on another id answers not authoritative, so a
-  server still behind the restore never hands out a row it froze.
-- **Decommission** lists frozen rows ("not moved: …") and returns at
-  once, as above. Its `Done` stays false while one is left, because
-  `Done` means "nothing is placed on the node, delete it".
+  server still behind the restore never hands out a row it froze. Each
+  such answer is counted (`aerolvm_cluster_owned_recovery_fenced_total`)
+  and logged, spaced out.
+- **Decommission** counts frozen rows (`Frozen`) and returns at once, as
+  above. `aerolvm drain` says the count in one line, and keeps asking,
+  so a row moves on the pass after its confirm. `Done` stays false while
+  one is left, because `Done` means "nothing is placed on the node,
+  delete it".
 - **Counted, not gauged here.** `aerolvm_cluster_restored_frozen_skips_total{key=owner_gone|frozen}`
   and one log line a minute per path. The gauge of frozen rows comes
   with C3's report, which already scans every row.
