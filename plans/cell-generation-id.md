@@ -1365,7 +1365,7 @@ the leader's in-flight limit (section 10, P3-7).
     transaction (`ConfirmCellGenerationReset`). A second reset reopens
     every live row under its own id, and a hold still open keeps its
     first `generation_from` and `held_at`.
-  - `opConfirmRestoredPlacements` is opcode 67 and gate 40 on the branch,
+  - `opConfirmRestoredPlacements` is opcode 72 and gate 44 on the branch,
     both placeholders set at the PR's merge turn. The leader refuses it
     while a Raft server runs an older build, and the pass waits, holding,
     until every control-plane member reports the gate
