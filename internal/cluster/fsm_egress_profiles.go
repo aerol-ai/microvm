@@ -31,7 +31,7 @@ const (
 // it once per release that adds such a feature, and give the feature its
 // own constant naming the version that introduced it.
 const (
-	fsmOpsVersion              = 34
+	fsmOpsVersion              = 35
 	egressProfileFSMOpsVersion = 1 // opPutEgressProfile, opDeleteEgressProfile
 	// auditCallerFSMOpsVersion: audit records carry a hash-covered caller
 	// field (AuditCallerWritesAllowed).
@@ -105,7 +105,8 @@ const (
 // far past it (operatorSkewFSMOpsVersion in operator_skew.go); 34 is the
 // create control, opSetCreateControl (createControlFSMOpsVersion in
 // fsm_create_control.go; a placeholder that moves at rebase to the next
-// free version).
+// free version); 35 is the cut-off share ledger and window, ops 65-68
+// (cutoffSharesFSMOpsVersion in fsm_cutoff_shares.go; a placeholder too).
 // Versions
 // 6 to 8 are the gates in the block above.
 

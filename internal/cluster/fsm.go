@@ -68,7 +68,8 @@ const (
 	// opPutServerSigning (fsm_server_signing.go); 56 is opRecordMoveAudit
 	// (fsm_move_audit.go); 57/58 are the brake ops (brake.go); 62 is
 	// opSetOperatorVersion (operator_skew.go); 64 is opSetCreateControl
-	// (fsm_create_control.go).
+	// (fsm_create_control.go); 65-67 are the cut-off share ops
+	// (fsm_cutoff_shares.go) and 68 opCutoffWindow (fsm_cutoff_window.go).
 	opRegisterSnapshotNode opCode = 29 // record which node holds a snapshot's image (name → node, cluster-wide)
 	opForgetSnapshotNode   opCode = 30 // drop a snapshot's name → node entry (on delete / node death)
 )
@@ -326,6 +327,11 @@ type command struct {
 	CreateControl *CreateControlChange `json:"create_control,omitempty"`
 	// OperatorVersion carries opSetOperatorVersion (operator_skew.go).
 	OperatorVersion *OperatorVersionRecord `json:"operator_version,omitempty"`
+	// CutoffShare carries opIssueCutoffShare, opAckCutoffShare and
+	// opExpireCutoffShare; CutoffWindow carries opCutoffWindow
+	// (fsm_cutoff_shares.go, fsm_cutoff_window.go).
+	CutoffShare  *CutoffShareCommand  `json:"cutoff_share,omitempty"`
+	CutoffWindow *CutoffWindowCommand `json:"cutoff_window,omitempty"`
 }
 
 type reservationCommand struct {
@@ -775,6 +781,9 @@ type placementFSM struct {
 	// operatorVersion is the release the customer's operator last
 	// reported (operator_skew.go, snapshotted); nil when none did.
 	operatorVersion *OperatorVersionRecord
+	// cutoff is the cut-off share ledger and window (fsm_cutoff_shares.go,
+	// fsm_cutoff_window.go, snapshotted).
+	cutoff cutoffLedger
 
 	// subMu guards subscribers. Separate from mu so a slow subscriber accept
 	// can't block FSM reads — Apply takes mu briefly to write, releases it,
@@ -1550,6 +1559,7 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 					RetainedVersion:     log.Index,
 				}, cmd.AuditIndexMax)
 			}
+			f.recordCutoffTombstoneLocked(cmd.SandboxID, existing.OwnerRef, log.Index)
 			f.releaseNameLocked(cmd.SandboxID, placementName(existing))
 			f.releaseShardLocked(cmd.SandboxID)
 			f.releaseOwnerRefLocked(cmd.SandboxID, existing.OwnerRef)
@@ -2240,6 +2250,10 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 		return f.applyReleaseBrakeLocked(cmd, log.Index)
 	case opSetCreateControl:
 		return f.applySetCreateControlLocked(cmd, log.Index)
+	case opIssueCutoffShare, opAckCutoffShare, opExpireCutoffShare:
+		return f.applyCutoffShareOpLocked(cmd, log.Index)
+	case opCutoffWindow:
+		return f.applyCutoffWindowLocked(cmd, log.Index)
 	case opSetOperatorVersion:
 		result, err := f.applySetOperatorVersionLocked(cmd)
 		if err != nil {
@@ -4461,6 +4475,10 @@ type fsmSnapshotPayload struct {
 	// as nil, none reported. Nothing writes it until every server applies
 	// opSetOperatorVersion (operatorSkewFSMOpsVersion).
 	OperatorVersion *OperatorVersionRecord
+	// Cutoff is the cut-off share ledger and window (fsm_cutoff_shares.go).
+	// Optional: nil is one never used, and nothing writes it before
+	// cutoffSharesFSMOpsVersion.
+	Cutoff *cutoffLedgerSnapshot
 }
 
 type placementSnapshotRow struct {
@@ -4560,6 +4578,7 @@ func (f *placementFSM) Snapshot() (raft.FSMSnapshot, error) {
 		brake:              brake,
 		createControl:      f.createControl.clone(),
 		operatorVersion:    cloneOperatorVersion(f.operatorVersion),
+		cutoff:             f.cutoffSnapshotLocked(),
 		recoveryStore:      f.recoveryStore,
 		recoveryRefs:       recoveryRefs,
 		guard:              beginRecoverySnapshot(f.recoveryStore),
@@ -4684,6 +4703,7 @@ func (f *placementFSM) restoreSnapshot(raw []byte) error {
 	f.restoreBrakeLocked(payload.Brake)
 	f.restoreCreateControlLocked(payload.CreateControl)
 	f.restoreOperatorVersionLocked(payload.OperatorVersion)
+	f.restoreCutoffLocked(payload.Cutoff)
 	f.auditACLs = make(map[string]AuditACL, len(payload.AuditACLs))
 	f.auditACLLatest = make(map[string]string)
 	f.auditACLBySandbox = make(map[string]map[string]struct{})
@@ -4858,6 +4878,7 @@ type fsmSnapshot struct {
 	brake              BrakeRecord
 	createControl      CreateControl
 	operatorVersion    *OperatorVersionRecord
+	cutoff             *cutoffLedgerSnapshot
 	recoveryStore      placementRecoveryStore
 	recoveryRefs       []string
 	// guard is the store's Put tracking this snapshot began; Release ends
@@ -4913,6 +4934,7 @@ func (s *fsmSnapshot) Persist(sink raft.SnapshotSink) (err error) {
 		Brake:              s.brakePayload(),
 		CreateControl:      s.createControlPayload(),
 		OperatorVersion:    s.operatorVersion,
+		Cutoff:             s.cutoff,
 	}); err != nil {
 		_ = sink.Cancel()
 		return fmt.Errorf("fsmSnapshot: encode: %w", err)

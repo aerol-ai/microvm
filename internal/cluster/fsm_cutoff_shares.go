@@ -1,0 +1,553 @@
+package cluster
+
+import (
+	"context"
+	"errors"
+	"expvar"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"unicode"
+)
+
+// Cut-off shares (plans/managed-sandbox-plane.md Phase 3 item 6; the
+// cut-off design note, 2.2 and 9.3). The create control's grant
+// (fsm_create_control.go) is a budget for creates a remote cell's
+// gateways may make while they are cut off from the cell. The leader hands
+// it out in shares, one per gateway holder key, and the FSM keeps every
+// part of it that may have been spent:
+//
+//   - issued[holder]: a share that is out, counted in full;
+//   - unknown[share_seq]: a share that expired without an ack, so its spend
+//     is not known, counted in full;
+//   - unsettled[(id, incarnation)]: a record an ack reported, which has no
+//     final outcome yet.
+//
+// U, the sum of the three, never passes the grant after an issue, and acks
+// and expiries never raise it, so real spend <= U <= grant (2.2's proof).
+// Amounts are integers (milli-vCPU), so U is exact on every replica.
+//
+// Every op is proposed only by the leader (applyLeaderOnlyOp; the forward
+// path refuses them), gated on cutoffSharesFSMOpsVersion, and its apply
+// reads only the command and the FSM. This file is the ledger and its ops;
+// the link side (holder keys, the session answer, when the leader proposes
+// what) comes with the gateway's part. Until then nothing proposes these
+// ops, so a cell's ledger stays empty.
+
+const (
+	opIssueCutoffShare  opCode = 65 // give a holder a share of the grant
+	opAckCutoffShare    opCode = 66 // a holder returned its share, with its records
+	opExpireCutoffShare opCode = 67 // a share's life surely ran out with no ack
+	opCutoffWindow      opCode = 68 // open, mark or close the cut-off window (fsm_cutoff_window.go)
+
+	// cutoffSharesFSMOpsVersion is the build that applies the share and
+	// window ops. A placeholder: the next free number on this branch; it
+	// moves at rebase to the next free one on main.
+	cutoffSharesFSMOpsVersion = 35
+
+	// cutoffHolderIDLen is a holder id's length: the first 16 bytes of
+	// SHA-256 of the holder's public key, in hex (2.2).
+	cutoffHolderIDLen       = 32
+	maxCutoffGatewayIDLen   = 253
+	maxCutoffRecordIDLen    = 256
+	maxCutoffRecordMilliCPU = maxCutoffGrantVCPU * 1000
+)
+
+var (
+	// ErrCutoffShareInvalid is a share op the rules refuse as malformed.
+	ErrCutoffShareInvalid = errors.New("cluster: cut-off share op refused")
+	// errCutoffShareOpNotForwardable refuses the share and window ops on
+	// the generic forward path: only this leader's code proposes them.
+	errCutoffShareOpNotForwardable = errors.New("cluster: cut-off shares are written only by the leader")
+
+	// cutoffSharesGauge is aerolvm_cutoff_shares{key=state}: the sandboxes
+	// counted as issued, unknown and unsettled. Every server applies the
+	// same log, so any server answers.
+	cutoffSharesGauge     = expvar.NewMap("aerolvm_cutoff_shares")
+	cutoffSharesIssued    = new(expvar.Int)
+	cutoffSharesUnknown   = new(expvar.Int)
+	cutoffSharesUnsettled = new(expvar.Int)
+)
+
+func init() {
+	cutoffSharesGauge.Set("issued", cutoffSharesIssued)
+	cutoffSharesGauge.Set("unknown", cutoffSharesUnknown)
+	cutoffSharesGauge.Set("unsettled", cutoffSharesUnsettled)
+}
+
+func isCutoffShareOp(op opCode) bool {
+	switch op {
+	case opIssueCutoffShare, opAckCutoffShare, opExpireCutoffShare, opCutoffWindow:
+		return true
+	}
+	return false
+}
+
+// CutoffAmount is a part of the grant. vCPU is kept in milli-vCPU, so sums
+// are exact and every replica gets the same U.
+type CutoffAmount struct {
+	Sandboxes int64 `json:"sandboxes"`
+	MilliCPU  int64 `json:"milli_vcpu"`
+	MemoryMB  int64 `json:"memory_mb"`
+}
+
+func (a CutoffAmount) add(b CutoffAmount) CutoffAmount {
+	return CutoffAmount{Sandboxes: a.Sandboxes + b.Sandboxes, MilliCPU: a.MilliCPU + b.MilliCPU, MemoryMB: a.MemoryMB + b.MemoryMB}
+}
+
+func (a CutoffAmount) sub(b CutoffAmount) CutoffAmount {
+	return CutoffAmount{Sandboxes: a.Sandboxes - b.Sandboxes, MilliCPU: a.MilliCPU - b.MilliCPU, MemoryMB: a.MemoryMB - b.MemoryMB}
+}
+
+// min is the smaller of a and b in each resource.
+func (a CutoffAmount) min(b CutoffAmount) CutoffAmount {
+	return CutoffAmount{Sandboxes: min(a.Sandboxes, b.Sandboxes), MilliCPU: min(a.MilliCPU, b.MilliCPU), MemoryMB: min(a.MemoryMB, b.MemoryMB)}
+}
+
+// within reports whether a is at most b in every resource.
+func (a CutoffAmount) within(b CutoffAmount) bool {
+	return a.Sandboxes <= b.Sandboxes && a.MilliCPU <= b.MilliCPU && a.MemoryMB <= b.MemoryMB
+}
+
+// usable reports whether a share of a could make at least one create.
+func (a CutoffAmount) usable() bool {
+	return a.Sandboxes >= 1 && a.MilliCPU >= 1 && a.MemoryMB >= 1
+}
+
+// View is the amount as the API shows it, in the grant's units.
+func (a CutoffAmount) View() CutoffAmountView {
+	return CutoffAmountView{Sandboxes: a.Sandboxes, VCPU: float64(a.MilliCPU) / 1000, MemoryMB: a.MemoryMB}
+}
+
+// CutoffAmountView is an amount in the grant's units (vCPU, not milli).
+type CutoffAmountView struct {
+	Sandboxes int64   `json:"sandboxes"`
+	VCPU      float64 `json:"vcpu"`
+	MemoryMB  int64   `json:"memory_mb"`
+}
+
+// grantAmount is the grant as an amount. The vCPU round is one multiply
+// and a round, so every replica and architecture gets the same integer.
+func grantAmount(g CutoffGrant) CutoffAmount {
+	return CutoffAmount{Sandboxes: int64(g.Sandboxes), MilliCPU: int64(math.Round(g.VCPU * 1000)), MemoryMB: int64(g.MemoryMB)}
+}
+
+// CutoffShare is a share of the grant, issued to one holder key.
+// ShareSeq is the Raft index of the issue, so it only goes up, per holder
+// and across holders.
+type CutoffShare struct {
+	HolderID  string       `json:"holder_id"`
+	GatewayID string       `json:"gateway_id"`
+	GrantID   uint64       `json:"grant_id"`
+	ShareSeq  uint64       `json:"share_seq"`
+	Amount    CutoffAmount `json:"amount"`
+}
+
+// CutoffShareRecord is one create a gateway made from a share, as its ack
+// reports it: one sandbox, made on WorkerID.
+type CutoffShareRecord struct {
+	SandboxID     string       `json:"sandbox_id"`
+	IncarnationID string       `json:"incarnation_id"`
+	WorkerID      string       `json:"worker_id"`
+	Amount        CutoffAmount `json:"amount"`
+}
+
+// CutoffUnsettledRecord is a record an ack reported, with the share it
+// was made from, until it has a final outcome.
+type CutoffUnsettledRecord struct {
+	CutoffShareRecord
+	HolderID  string `json:"holder_id"`
+	GatewayID string `json:"gateway_id"`
+	ShareSeq  uint64 `json:"share_seq"`
+}
+
+func cutoffRecordKey(sandboxID, incarnationID string) string {
+	return sandboxID + "\x00" + incarnationID
+}
+
+// CutoffShareCommand carries the share ops. An issue names the holder,
+// its gateway, the grant (GrantID) and the leader's target amount; an ack
+// and an expiry name the holder and the share (ShareSeq), and an ack the
+// records made from it. Final marks a gateway's return on shutdown.
+type CutoffShareCommand struct {
+	HolderID  string              `json:"holder_id"`
+	GatewayID string              `json:"gateway_id,omitempty"`
+	GrantID   uint64              `json:"grant_id,omitempty"`
+	ShareSeq  uint64              `json:"share_seq,omitempty"`
+	Amount    CutoffAmount        `json:"amount,omitzero"`
+	Records   []CutoffShareRecord `json:"records,omitempty"`
+	Final     bool                `json:"final,omitempty"`
+}
+
+// Why a share op changed nothing. Each is judged in log order from the
+// FSM alone, so every replica gives the same answer; none is an error.
+const (
+	cutoffRefusedNoGrant        = "no_grant"         // issue: no grant
+	cutoffRefusedPaused         = "paused"           // issue: creates are paused
+	cutoffRefusedStaleGrant     = "stale_grant"      // issue: the grant changed since the leader read it
+	cutoffRefusedHolderHasShare = "holder_has_share" // issue: the holder holds a share (Share names it)
+	cutoffRefusedNoRoom         = "no_room"          // issue: U leaves no usable share
+	cutoffRefusedNoShare        = "no_share"         // ack, expire: the holder holds no such share
+	cutoffRefusedOverShare      = "over_share"       // ack: the records add up to more than the share
+	cutoffRefusedRecordKnown    = "record_known"     // ack: a record is listed twice, or already unsettled
+)
+
+// cutoffShareApplyResult is a share op's FSM answer.
+type cutoffShareApplyResult struct {
+	Changed bool
+	Refused string
+	Share   CutoffShare
+}
+
+// cutoffLedger is the FSM's ledger (snapshotted). Maps are made on first
+// write; a nil map reads as empty.
+type cutoffLedger struct {
+	issued      map[string]CutoffShare           // by holder id
+	unknown     map[uint64]CutoffShare           // by share_seq
+	unsettled   map[string]CutoffUnsettledRecord // by cutoffRecordKey
+	outstanding CutoffAmount                     // U
+	window      cutoffWindow
+}
+
+func validCutoffHolderID(id string) bool {
+	if len(id) != cutoffHolderIDLen {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func validCutoffName(s string, maxLen int) bool {
+	return s != "" && len(s) <= maxLen && strings.TrimSpace(s) == s && strings.IndexFunc(s, unicode.IsControl) < 0
+}
+
+func (r CutoffShareRecord) validate() error {
+	switch {
+	case !validCutoffName(r.SandboxID, maxCutoffRecordIDLen) || !validCutoffName(r.IncarnationID, maxCutoffRecordIDLen):
+		return fmt.Errorf("%w: a record needs a sandbox id and an incarnation", ErrCutoffShareInvalid)
+	case !validCutoffName(r.WorkerID, maxCutoffGatewayIDLen):
+		return fmt.Errorf("%w: a record needs its worker", ErrCutoffShareInvalid)
+	case r.Amount.Sandboxes != 1 || r.Amount.MilliCPU < 0 || r.Amount.MilliCPU > maxCutoffRecordMilliCPU ||
+		r.Amount.MemoryMB < 0 || r.Amount.MemoryMB > maxCutoffGrantMemoryMB:
+		return fmt.Errorf("%w: a record is one sandbox with its vCPU and memory", ErrCutoffShareInvalid)
+	}
+	return nil
+}
+
+func (cmd *CutoffShareCommand) validate(op opCode) error {
+	if cmd == nil || !validCutoffHolderID(cmd.HolderID) {
+		return fmt.Errorf("%w: no holder id", ErrCutoffShareInvalid)
+	}
+	switch op {
+	case opIssueCutoffShare:
+		if !validCutoffName(cmd.GatewayID, maxCutoffGatewayIDLen) || cmd.GrantID == 0 || !cmd.Amount.usable() || len(cmd.Records) > 0 {
+			return fmt.Errorf("%w: an issue needs a gateway, a grant and an amount", ErrCutoffShareInvalid)
+		}
+	case opAckCutoffShare:
+		if cmd.ShareSeq == 0 {
+			return fmt.Errorf("%w: an ack needs the share", ErrCutoffShareInvalid)
+		}
+		for _, r := range cmd.Records {
+			if err := r.validate(); err != nil {
+				return err
+			}
+		}
+	case opExpireCutoffShare:
+		if cmd.ShareSeq == 0 || len(cmd.Records) > 0 {
+			return fmt.Errorf("%w: an expiry needs the share and no records", ErrCutoffShareInvalid)
+		}
+	}
+	return nil
+}
+
+func (f *placementFSM) applyCutoffShareOpLocked(cmd command, index uint64) any {
+	c := cmd.CutoffShare
+	if err := c.validate(cmd.Op); err != nil {
+		return err
+	}
+	var res cutoffShareApplyResult
+	switch cmd.Op {
+	case opIssueCutoffShare:
+		res = f.issueCutoffShareLocked(*c, index)
+	case opAckCutoffShare:
+		res = f.ackCutoffShareLocked(*c, index)
+	default:
+		res = f.expireCutoffShareLocked(*c, index)
+	}
+	if res.Changed {
+		f.setCutoffSharesGaugesLocked()
+	}
+	return res
+}
+
+// issueCutoffShareLocked gives a holder that holds no share a share of the
+// live grant: the leader's target, lowered to what U leaves. The leader
+// checked the same before it proposed; apply checks again in log order,
+// so two racing issues can never pass the grant.
+func (f *placementFSM) issueCutoffShareLocked(c CutoffShareCommand, index uint64) cutoffShareApplyResult {
+	l := &f.cutoff
+	cc := f.createControl
+	switch {
+	case cc.Grant == nil:
+		return cutoffShareApplyResult{Refused: cutoffRefusedNoGrant}
+	case cc.Paused:
+		return cutoffShareApplyResult{Refused: cutoffRefusedPaused}
+	case c.GrantID != cc.GrantID:
+		return cutoffShareApplyResult{Refused: cutoffRefusedStaleGrant}
+	}
+	if held, ok := l.issued[c.HolderID]; ok {
+		// A retried issue whose answer was lost gets the share it made.
+		return cutoffShareApplyResult{Refused: cutoffRefusedHolderHasShare, Share: held}
+	}
+	amount := c.Amount.min(grantAmount(*cc.Grant).sub(l.outstanding))
+	if !amount.usable() {
+		return cutoffShareApplyResult{Refused: cutoffRefusedNoRoom}
+	}
+	share := CutoffShare{HolderID: c.HolderID, GatewayID: c.GatewayID, GrantID: c.GrantID, ShareSeq: index, Amount: amount}
+	if l.issued == nil {
+		l.issued = make(map[string]CutoffShare)
+	}
+	l.issued[c.HolderID] = share
+	l.outstanding = l.outstanding.add(amount)
+	return cutoffShareApplyResult{Changed: true, Share: share}
+}
+
+// ackCutoffShareLocked takes a holder's return: the share leaves issued,
+// and the records made from it go to unsettled. The gateway wrote
+// "returned" before it sent the ack, and could not spend past the share,
+// so records over the share are refused and U never grows. Records mean a
+// cut happened, so the window opens (or is marked) in the same apply: no
+// delete can fall between the ack and the leader's open.
+func (f *placementFSM) ackCutoffShareLocked(c CutoffShareCommand, index uint64) cutoffShareApplyResult {
+	l := &f.cutoff
+	share, ok := l.issued[c.HolderID]
+	if !ok || share.ShareSeq != c.ShareSeq {
+		return cutoffShareApplyResult{Refused: cutoffRefusedNoShare}
+	}
+	var spent CutoffAmount
+	seen := make(map[string]struct{}, len(c.Records))
+	for _, r := range c.Records {
+		key := cutoffRecordKey(r.SandboxID, r.IncarnationID)
+		if _, dup := seen[key]; dup {
+			return cutoffShareApplyResult{Refused: cutoffRefusedRecordKnown, Share: share}
+		}
+		if _, known := l.unsettled[key]; known {
+			return cutoffShareApplyResult{Refused: cutoffRefusedRecordKnown, Share: share}
+		}
+		seen[key] = struct{}{}
+		spent = spent.add(r.Amount)
+	}
+	if !spent.within(share.Amount) {
+		return cutoffShareApplyResult{Refused: cutoffRefusedOverShare, Share: share}
+	}
+	delete(l.issued, c.HolderID)
+	l.outstanding = l.outstanding.sub(share.Amount).add(spent)
+	if len(c.Records) > 0 {
+		if l.unsettled == nil {
+			l.unsettled = make(map[string]CutoffUnsettledRecord, len(c.Records))
+		}
+		for _, r := range c.Records {
+			l.unsettled[cutoffRecordKey(r.SandboxID, r.IncarnationID)] = CutoffUnsettledRecord{CutoffShareRecord: r,
+				HolderID: share.HolderID, GatewayID: share.GatewayID, ShareSeq: share.ShareSeq}
+		}
+		f.cutoffSawCutLocked(index)
+	}
+	return cutoffShareApplyResult{Changed: true, Share: share}
+}
+
+// expireCutoffShareLocked moves a share whose life surely ran out with no
+// ack from issued to unknown, whole: U does not change. The leader proposes
+// it only after life + 7 min with no sync from the holder, all of it under
+// its own lead. An expiry means the holder was cut off, so the window
+// opens (or is marked) in the same apply.
+func (f *placementFSM) expireCutoffShareLocked(c CutoffShareCommand, index uint64) cutoffShareApplyResult {
+	l := &f.cutoff
+	share, ok := l.issued[c.HolderID]
+	if !ok || share.ShareSeq != c.ShareSeq {
+		return cutoffShareApplyResult{Refused: cutoffRefusedNoShare}
+	}
+	delete(l.issued, c.HolderID)
+	if l.unknown == nil {
+		l.unknown = make(map[uint64]CutoffShare)
+	}
+	l.unknown[share.ShareSeq] = share
+	f.cutoffSawCutLocked(index)
+	return cutoffShareApplyResult{Changed: true, Share: share}
+}
+
+func (f *placementFSM) setCutoffSharesGaugesLocked() {
+	var issued, unknown int64
+	for _, s := range f.cutoff.issued {
+		issued += s.Amount.Sandboxes
+	}
+	for _, s := range f.cutoff.unknown {
+		unknown += s.Amount.Sandboxes
+	}
+	cutoffSharesIssued.Set(issued)
+	cutoffSharesUnknown.Set(unknown)
+	cutoffSharesUnsettled.Set(int64(len(f.cutoff.unsettled)))
+}
+
+// CutoffSharesStatus is the ledger as GET /v1/cluster/create-control shows
+// it: every share out (issued or expired with its spend unknown), and U.
+type CutoffSharesStatus struct {
+	Shares      []CutoffShareView  `json:"shares,omitempty"`
+	Outstanding *CutoffOutstanding `json:"outstanding,omitempty"`
+}
+
+// CutoffShareView is one share, with its state: "issued" or "unknown".
+type CutoffShareView struct {
+	State     string           `json:"state"`
+	HolderID  string           `json:"holder_id"`
+	GatewayID string           `json:"gateway_id"`
+	GrantID   uint64           `json:"grant_id"`
+	ShareSeq  uint64           `json:"share_seq"`
+	Amount    CutoffAmountView `json:"amount"`
+}
+
+// CutoffOutstanding is U, the part of the grant that may have been spent,
+// and how many reported creates have no final outcome yet.
+type CutoffOutstanding struct {
+	CutoffAmountView
+	UnsettledRecords int `json:"unsettled_records"`
+}
+
+// cutoffSharesStatusLocked is the ledger's view, shares in issue order.
+// A ledger never written answers nothing, so a cell that never used it
+// answers GET as before.
+func (f *placementFSM) cutoffSharesStatusLocked() CutoffSharesStatus {
+	l := f.cutoff
+	if len(l.issued) == 0 && len(l.unknown) == 0 && len(l.unsettled) == 0 {
+		return CutoffSharesStatus{}
+	}
+	shares := make([]CutoffShareView, 0, len(l.issued)+len(l.unknown))
+	add := func(state string, s CutoffShare) {
+		shares = append(shares, CutoffShareView{State: state, HolderID: s.HolderID, GatewayID: s.GatewayID,
+			GrantID: s.GrantID, ShareSeq: s.ShareSeq, Amount: s.Amount.View()})
+	}
+	for _, s := range l.issued {
+		add("issued", s)
+	}
+	for _, s := range l.unknown {
+		add("unknown", s)
+	}
+	sort.Slice(shares, func(i, j int) bool { return shares[i].ShareSeq < shares[j].ShareSeq })
+	return CutoffSharesStatus{Shares: shares,
+		Outstanding: &CutoffOutstanding{CutoffAmountView: l.outstanding.View(), UnsettledRecords: len(l.unsettled)}}
+}
+
+// cutoffStatus is the ledger and, while it is open, the window, for the
+// API.
+func (f *placementFSM) cutoffStatus() (CutoffSharesStatus, *CutoffWindowStatus) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	st := f.cutoffSharesStatusLocked()
+	if !f.cutoff.window.open {
+		return st, nil
+	}
+	w := f.cutoffWindowStatusLocked()
+	return st, &w
+}
+
+// proposeCutoffOp writes one share or window op on the leader, once every
+// server applies it. The link side calls it; nothing else does.
+func (c *Cluster) proposeCutoffOp(ctx context.Context, cmd command) (any, error) {
+	if !isCutoffShareOp(cmd.Op) {
+		return nil, fmt.Errorf("%w: op %d is not a cut-off op", ErrCutoffShareInvalid, cmd.Op)
+	}
+	if !c.IsLeader() {
+		return nil, ErrNotLeader
+	}
+	if err := c.raftServersSupport(cutoffSharesFSMOpsVersion, "cut-off shares"); err != nil {
+		return nil, err
+	}
+	return c.applyLeaderOnlyOp(ctx, cmd)
+}
+
+// proposeCutoffShare writes an issue, ack or expiry and answers its result.
+func (c *Cluster) proposeCutoffShare(ctx context.Context, op opCode, sc CutoffShareCommand) (cutoffShareApplyResult, error) {
+	res, err := c.proposeCutoffOp(ctx, command{Op: op, CutoffShare: &sc})
+	if err != nil {
+		return cutoffShareApplyResult{}, err
+	}
+	r, ok := res.(cutoffShareApplyResult)
+	if !ok {
+		return cutoffShareApplyResult{}, fmt.Errorf("cluster: cut-off share apply answered %T", res)
+	}
+	return r, nil
+}
+
+// cutoffLedgerSnapshot is the ledger in a snapshot, in a stable order.
+type cutoffLedgerSnapshot struct {
+	Issued    []CutoffShare
+	Unknown   []CutoffShare
+	Unsettled []CutoffUnsettledRecord
+	Window    cutoffWindowSnapshot
+}
+
+// cutoffSnapshotLocked is the ledger for a snapshot: nil for one never
+// written and a closed, empty window, so a cell that never used cut-off
+// shares writes the snapshot it wrote before.
+func (f *placementFSM) cutoffSnapshotLocked() *cutoffLedgerSnapshot {
+	l := &f.cutoff
+	w, used := f.cutoffWindowSnapshotLocked()
+	if len(l.issued) == 0 && len(l.unknown) == 0 && len(l.unsettled) == 0 && !used {
+		return nil
+	}
+	s := &cutoffLedgerSnapshot{Window: w}
+	for _, sh := range l.issued {
+		s.Issued = append(s.Issued, sh)
+	}
+	sort.Slice(s.Issued, func(i, j int) bool { return s.Issued[i].ShareSeq < s.Issued[j].ShareSeq })
+	for _, sh := range l.unknown {
+		s.Unknown = append(s.Unknown, sh)
+	}
+	sort.Slice(s.Unknown, func(i, j int) bool { return s.Unknown[i].ShareSeq < s.Unknown[j].ShareSeq })
+	for _, r := range l.unsettled {
+		s.Unsettled = append(s.Unsettled, r)
+	}
+	sort.Slice(s.Unsettled, func(i, j int) bool {
+		return cutoffRecordKey(s.Unsettled[i].SandboxID, s.Unsettled[i].IncarnationID) <
+			cutoffRecordKey(s.Unsettled[j].SandboxID, s.Unsettled[j].IncarnationID)
+	})
+	return s
+}
+
+// restoreCutoffLocked loads the ledger from a snapshot (nil: none) and
+// counts U again from its entries.
+func (f *placementFSM) restoreCutoffLocked(s *cutoffLedgerSnapshot) {
+	f.cutoff = cutoffLedger{}
+	if s != nil {
+		l := &f.cutoff
+		for _, sh := range s.Issued {
+			if l.issued == nil {
+				l.issued = make(map[string]CutoffShare, len(s.Issued))
+			}
+			l.issued[sh.HolderID] = sh
+			l.outstanding = l.outstanding.add(sh.Amount)
+		}
+		for _, sh := range s.Unknown {
+			if l.unknown == nil {
+				l.unknown = make(map[uint64]CutoffShare, len(s.Unknown))
+			}
+			l.unknown[sh.ShareSeq] = sh
+			l.outstanding = l.outstanding.add(sh.Amount)
+		}
+		for _, r := range s.Unsettled {
+			if l.unsettled == nil {
+				l.unsettled = make(map[string]CutoffUnsettledRecord, len(s.Unsettled))
+			}
+			l.unsettled[cutoffRecordKey(r.SandboxID, r.IncarnationID)] = r
+			l.outstanding = l.outstanding.add(r.Amount)
+		}
+		f.restoreCutoffWindowLocked(s.Window)
+	}
+	f.setCutoffSharesGaugesLocked()
+	f.setCutoffWindowGaugesLocked()
+}

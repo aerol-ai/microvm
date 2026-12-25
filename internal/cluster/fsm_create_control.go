@@ -189,12 +189,15 @@ func (ch CreateControlChange) validate() error {
 }
 
 // CreateControlStatus is GET /v1/cluster/create-control's answer: the
-// record, whether this cell has a link (a grant needs one), and the
-// leader that acts on a change.
+// record, whether this cell has a link (a grant needs one), the leader
+// that acts on a change, and the cut-off shares out of the grant and the
+// window (fsm_cutoff_shares.go), when there are any.
 type CreateControlStatus struct {
 	CreateControl
 	Link   bool   `json:"link"`
 	Leader string `json:"leader,omitempty"`
+	CutoffSharesStatus
+	CutoffWindow *CutoffWindowStatus `json:"cutoff_window,omitempty"`
 }
 
 // CreateControlEvent is a change that landed, for the audit log.
@@ -227,7 +230,9 @@ type createControlApplyResult struct {
 
 // CreateControlStatus is the record as this server's FSM has it.
 func (c *Cluster) CreateControlStatus() CreateControlStatus {
-	return CreateControlStatus{CreateControl: c.fsm.createControlRecord(), Link: c.link != nil, Leader: c.Leader()}
+	st := CreateControlStatus{CreateControl: c.fsm.createControlRecord(), Link: c.link != nil, Leader: c.Leader()}
+	st.CutoffSharesStatus, st.CutoffWindow = c.fsm.cutoffStatus()
+	return st
 }
 
 // SetCreateControl writes a whole new state (a PUT), as the person by. It
@@ -264,6 +269,7 @@ func (c *Cluster) SetCreateControl(ctx context.Context, by BrakeActor, ch Create
 		return CreateControlStatus{}, fmt.Errorf("cluster: create control apply answered %T", res)
 	}
 	st := CreateControlStatus{CreateControl: r.Control, Link: c.link != nil, Leader: c.Leader()}
+	st.CutoffSharesStatus, st.CutoffWindow = c.fsm.cutoffStatus()
 	if r.Conflict {
 		return st, ErrCreateControlVersion
 	}
