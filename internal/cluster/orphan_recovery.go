@@ -66,6 +66,13 @@ var (
 	// failoverRecoveryOldest is how long the oldest of them has waited, in
 	// seconds (0 with none), as of the leader's last pass.
 	failoverRecoveryOldest = expvar.NewInt("aerolvm_cluster_failover_recovery_oldest_seconds")
+	// failoverRecoveryFrozen is how many of the backlog came back from a
+	// backup and are frozen (restored_frozen.go): they wait for their owner
+	// or an admin, not for room, so a backlog and an oldest age that stay
+	// up after a restore are these. Counted with the frozen-row gauge,
+	// once a minute on every server (restore_hold_reports.go), where they
+	// are owner_gone rows (C2 review, P3-4).
+	failoverRecoveryFrozen = expvar.NewInt("aerolvm_cluster_failover_recovery_frozen")
 )
 
 // orphanRetryCursor is where the leader's walk of the backlog resumes. mu

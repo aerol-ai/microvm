@@ -34,7 +34,7 @@ type restoreReleaseClient interface {
 	SubscribeCellGeneration() (<-chan cluster.CellGenerationEvent, func())
 	SelfNodeID() string
 	RestoreReleasePlacementsByIDs(ctx context.Context, ids []string) (map[string]cluster.Placement, error)
-	AuditACLForSandbox(ctx context.Context, sandboxID, incarnationID string) (cluster.AuditACL, bool, error)
+	RestoreReleaseAuditACL(ctx context.Context, sandboxID, incarnationID string) (cluster.AuditACL, bool, error)
 	RestoredConfirmSupported() bool
 	ConfirmRestoredPlacements(ctx context.Context, generation string, rows []cluster.RestoredPlacementRow) error
 }
@@ -181,6 +181,11 @@ func (s *Service) restoreHoldReleaseBatch(ctx context.Context, c restoreReleaseC
 		return false, true
 	}
 	ok = true
+	// auditStopped: a delete-record read failed, most often a server at
+	// its bound. The rest of the batch's reads would meet the same answer,
+	// so their rows wait for the next pass, and the pass ends after this
+	// batch (C1 review, P3-2).
+	auditStopped := false
 	releaseNow := map[string]string{}
 	reasons := map[string]string{}
 	var confirm []cluster.RestoredPlacementRow
@@ -206,11 +211,13 @@ func (s *Service) restoreHoldReleaseBatch(ctx context.Context, c restoreReleaseC
 		case h.IncarnationID == "":
 			// Nothing to match a delete record to.
 			reasons[h.SandboxID] = store.RestoreHoldUnplaced
+		case auditStopped:
+			ok = false
 		default:
-			acl, deleted, err := c.AuditACLForSandbox(ctx, h.SandboxID, h.IncarnationID)
+			acl, deleted, err := c.RestoreReleaseAuditACL(ctx, h.SandboxID, h.IncarnationID)
 			if err != nil {
 				s.noteRestoreReleaseFailure("audit", err)
-				ok = false
+				ok, auditStopped = false, true
 				continue
 			}
 			if deleted && acl.IncarnationID == h.IncarnationID {
@@ -226,13 +233,13 @@ func (s *Service) restoreHoldReleaseBatch(ctx context.Context, c restoreReleaseC
 	}
 	s.releaseRestoreHolds(ctx, gen, releaseNow, &ok)
 	if len(confirm) == 0 {
-		return ok, false
+		return ok, auditStopped
 	}
 	// The confirm first: a row released before its confirm committed
 	// would stay frozen on the leader with nothing left to confirm it.
 	if err := c.ConfirmRestoredPlacements(ctx, gen, confirm); err != nil {
 		s.noteRestoreReleaseFailure("confirm", err)
-		return false, false
+		return false, auditStopped
 	}
 	// A committed confirm may skip a row, and the hold still ends. Each skip
 	// is safe: a row whose owner, incarnation or version changed since the
@@ -245,7 +252,7 @@ func (s *Service) restoreHoldReleaseBatch(ctx context.Context, c restoreReleaseC
 		proved[r.SandboxID] = store.RestoreHoldReleasedPlaced
 	}
 	s.releaseRestoreHolds(ctx, gen, proved, &ok)
-	return ok, false
+	return ok, auditStopped
 }
 
 func (s *Service) releaseRestoreHolds(ctx context.Context, gen string, release map[string]string, ok *bool) {

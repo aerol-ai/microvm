@@ -38,6 +38,7 @@ type releaseCluster struct {
 	aclErr     error
 	confirmErr error
 	reads      int
+	aclReads   int
 	subs       int
 	confirms   [][]cluster.RestoredPlacementRow
 }
@@ -95,9 +96,10 @@ func (c *releaseCluster) RestoreReleasePlacementsByIDs(_ context.Context, ids []
 	return out, nil
 }
 
-func (c *releaseCluster) AuditACLForSandbox(_ context.Context, id, _ string) (cluster.AuditACL, bool, error) {
+func (c *releaseCluster) RestoreReleaseAuditACL(_ context.Context, id, _ string) (cluster.AuditACL, bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.aclReads++
 	if c.aclErr != nil {
 		return cluster.AuditACL{}, false, c.aclErr
 	}
@@ -292,6 +294,41 @@ func TestRestoreHoldReleaseFailures(t *testing.T) {
 	}
 	if !svc.restoreHoldReleasePass(ctx, c) || restoreMetric(restoreReleaseFailures, "store") != before+1 {
 		t.Fatal("a failed store read did not ask to go again")
+	}
+}
+
+// TestRestoreHoldReleaseAuditStopsTheBatch: the first failed delete-record
+// read ends the batch's reads, most often a server at its bound, and the
+// pass with it; the rows already proved still go (C1 review, P3-2).
+func TestRestoreHoldReleaseAuditStopsTheBatch(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _ := newServiceRuntimeHarness(t, &recordingRuntime{})
+	holdAfterReset(t, st, map[string]string{"sb-same": "inc-same", "sb-g1": "inc-g1", "sb-g2": "inc-g2", "sb-g3": "inc-g3"})
+	c := newReleaseCluster(genB)
+	c.placed = map[string]cluster.Placement{"sb-same": {SandboxID: "sb-same", OwnerNodeID: "node-a", IncarnationID: "inc-same", Version: 5}}
+	c.aclErr = errors.New("503: too many restore release reads")
+	open, err := st.OpenRestoreHolds(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, stop := svc.restoreHoldReleaseBatch(ctx, c, genB, "node-a", open)
+	if ok || !stop || c.aclReads != 1 {
+		t.Fatalf("ok %v stop %v, %d audit reads; want a stop after one", ok, stop, c.aclReads)
+	}
+	requireHold(t, st, "sb-same", store.RestoreHoldReleased, store.RestoreHoldReleasedPlaced)
+	for _, id := range []string{"sb-g1", "sb-g2", "sb-g3"} {
+		requireHold(t, st, id, store.RestoreHoldOpen, store.RestoreHoldPending)
+	}
+	// The pass ends after the batch and asks to go again.
+	if !svc.restoreHoldReleasePass(ctx, c) || c.aclReads != 2 {
+		t.Fatalf("pass: %d audit reads", c.aclReads)
+	}
+	c.aclErr = nil
+	if svc.restoreHoldReleasePass(ctx, c) {
+		t.Fatal("the rows did not get their reasons once the reads went through")
+	}
+	for _, id := range []string{"sb-g1", "sb-g2", "sb-g3"} {
+		requireHold(t, st, id, store.RestoreHoldOpen, store.RestoreHoldUnplaced)
 	}
 }
 

@@ -452,3 +452,19 @@ func frozenCallerName(fn *ast.FuncDecl) string {
 	}
 	return fn.Name.Name
 }
+
+// TestRefuseRestoredFrozen: a move that works before its reassign is
+// refused up front for a frozen row, and only for one (C2 review, P3-2).
+func TestRefuseRestoredFrozen(t *testing.T) {
+	c := unplacedCell(t)
+	for id, frozen := range map[string]bool{"sb-dead": true, " sb-orphan ": true, "sb-new": false, "sb-none": false} {
+		err := c.RefuseRestoredFrozen(id)
+		if got := errors.Is(err, ErrRestoredRowFrozen); got != frozen {
+			t.Fatalf("%q: %v, want frozen %v", id, err, frozen)
+		}
+	}
+	var none *Cluster
+	if err := none.RefuseRestoredFrozen("sb-dead"); err != nil {
+		t.Fatal(err)
+	}
+}

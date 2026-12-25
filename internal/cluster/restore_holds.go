@@ -207,6 +207,22 @@ func (a *Agent) RestoreReleasePlacementsByIDs(ctx context.Context, ids []string)
 	return a.fetchPlacementsByIDs(ctx, ids, placementReadRestoreRelease)
 }
 
+// RestoreReleaseAuditACL is the release pass's delete-record read of one
+// row the cell has no placement for. A server that hosts sandboxes reads
+// its own copy.
+func (c *Cluster) RestoreReleaseAuditACL(ctx context.Context, sandboxID, incarnationID string) (AuditACL, bool, error) {
+	return c.AuditACLForSandbox(ctx, sandboxID, incarnationID)
+}
+
+// RestoreReleaseAuditACL is the release pass's delete-record read, marked
+// with RestoreReleaseQuery so the server counts it in the same slots as
+// the by-ids read and answers 503 past them (C1 review, P3-2): after a
+// restore, every row made after the backup costs one, on every worker at
+// once. An older server ignores the mark and serves it.
+func (a *Agent) RestoreReleaseAuditACL(ctx context.Context, sandboxID, incarnationID string) (AuditACL, bool, error) {
+	return a.auditACL(ctx, sandboxID, incarnationID, RestoreReleaseQuery)
+}
+
 // admitRestoredConfirm refuses the confirm on the leader while a Raft
 // server would not apply it the same way.
 func (c *Cluster) admitRestoredConfirm(cmd command) error {

@@ -94,6 +94,7 @@ The metrics:
 | `aerolvm_cluster_restore_hold_reports_total{key}` | worker | Held lists this worker sent to the cell (`sent`), and the ones it did not send: `store` (it could not read its holds), `version` (the cell is too old to keep them), `send` (the send failed; it tries again in 30 seconds). |
 | `aerolvm_cluster_restored_frozen_rows{key}` | server | The cell's rows from before the restore that do not fail over: `owner_gone` (their node is dead, removed or denied) and `frozen` (their node is alive). |
 | `aerolvm_cluster_restored_frozen_oldest_seconds` | server | How long this server has counted frozen rows under the current id; 0 with none. |
+| `aerolvm_cluster_failover_recovery_frozen` | server | Frozen rows in the failover backlog: orphans the backup already had. `aerolvm_cluster_failover_recovery_backlog` and its oldest age count them too, and they do not move until their wait ends. |
 
 The **D12 Data Plane** dashboard (`setup/grafana/d12-data-plane.json`) has
 a **Cell generation (after a restore)** row with the reload, carry and

@@ -16,6 +16,7 @@ import (
 	"github.com/hashicorp/raft"
 
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 func holdReport(node, gen string, rows ...RestoreHoldRow) *RestoreHoldReport {
@@ -227,7 +228,12 @@ func unplacedCell(t *testing.T) *Cluster {
 	}
 	apply(genChangeCmd(genBoot(a)))
 	for id, owner := range map[string]string{"sb-held": "wkr-1", "sb-nothere": "wkr-1", "sb-dead": "wkr-dead", "sb-denied": "wkr-denied", "sb-orphan": "wkr-x", "sb-del": "wkr-1"} {
-		apply(command{Op: opPlace, SandboxID: id, OwnerNodeID: owner, IncarnationID: "inc-" + id, OwnerRef: "acct-1"})
+		cmd := command{Op: opPlace, SandboxID: id, OwnerNodeID: owner, IncarnationID: "inc-" + id, OwnerRef: "acct-1"}
+		if id == "sb-orphan" {
+			// A failover sandbox: its orphan waits in the failover backlog.
+			cmd.Spec = &models.CreateSandboxRequest{Image: "alpine", Failover: &models.Failover{Policy: models.FailoverPolicyRecreate}}
+		}
+		apply(cmd)
 	}
 	apply(command{Op: opOrphanOwner, NodeID: "wkr-x"})
 	apply(command{Op: opBeginDelete, SandboxID: "sb-del", ExpectedIncarnationID: "inc-sb-del", ExpectedOwnerNodeID: "wkr-1", ExpectedOwnerNodeIDSet: true})
@@ -343,6 +349,11 @@ func TestUnplacedRows(t *testing.T) {
 	}
 	if v := restoredFrozenRowsGauge.Get(frozenReasonFrozen).(*expvar.Int).Value(); v != 2 {
 		t.Fatalf("gauge frozen = %d", v)
+	}
+	// The frozen orphan is in the failover backlog, and counted as frozen
+	// there (C2 review, P3-4).
+	if c.fsm.orphanedRecoveryLen() != 1 || failoverRecoveryFrozen.Value() != 1 {
+		t.Fatalf("backlog %d, frozen in it %d", c.fsm.orphanedRecoveryLen(), failoverRecoveryFrozen.Value())
 	}
 	// The age starts at the first count and keeps going while rows stay.
 	c.restoredFrozenSeen.since = time.Now().Add(-2 * time.Hour)

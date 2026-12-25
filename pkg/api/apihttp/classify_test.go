@@ -186,6 +186,7 @@ func TestClassify(t *testing.T) {
 		// An admin's pause of new creates: 503 with its long Retry-After.
 		{"creates paused", fmt.Errorf("cluster: fsm apply: %w", cluster.ErrCreatesPaused), http.StatusServiceUnavailable, cluster.CreatesPausedRetryAfterSeconds, "", ErrKindOther},
 		{"restored row frozen", fmt.Errorf("%w: sb-1", cluster.ErrRestoredRowFrozen), http.StatusConflict, 0, "", ErrKindOther},
+		{"cell held", fmt.Errorf("wasm migrate: %w: sb-1", store.ErrCellHeld), http.StatusConflict, 0, "", ErrKindOther},
 		{"not leader", cluster.ErrNotLeader, http.StatusServiceUnavailable, cluster.LeaderChangeRetryAfterSeconds, "", ErrKindOther},
 		{"no leader", fmt.Errorf("storage retirement: %w", cluster.ErrNoLeader), http.StatusServiceUnavailable, cluster.LeaderChangeRetryAfterSeconds, "", ErrKindOther},
 		{"leader gone mid-forward", fmt.Errorf("%w: leader-forward apply: dial tcp 10.42.1.198:7002: connect: connection refused", cluster.ErrNotLeader), http.StatusServiceUnavailable, cluster.LeaderChangeRetryAfterSeconds, "", ErrKindOther},

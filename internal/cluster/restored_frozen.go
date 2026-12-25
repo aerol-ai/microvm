@@ -3,6 +3,7 @@ package cluster
 import (
 	"errors"
 	"expvar"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -134,6 +135,22 @@ func (c *Cluster) restoredFrozenNow(p Placement) bool {
 		return false
 	}
 	return c.cellGenerationMarkerPending() || c.fsm.restoredFrozen(p)
+}
+
+// RefuseRestoredFrozen answers ErrRestoredRowFrozen for a sandbox whose
+// row is frozen after a restore, and nil for any other (no row included).
+// A move that does work before its reassign asks first: a WASM move
+// checkpoints and copies the sandbox, and the reassign at the end would
+// refuse it only after both (C2 review, P3-2).
+func (c *Cluster) RefuseRestoredFrozen(sandboxID string) error {
+	if c == nil || c.fsm == nil {
+		return nil
+	}
+	sandboxID = strings.TrimSpace(sandboxID)
+	if p, ok := c.fsm.get(sandboxID); ok && c.restoredFrozenNow(p) {
+		return fmt.Errorf("%w: %s", ErrRestoredRowFrozen, sandboxID)
+	}
+	return nil
 }
 
 func (c *Cluster) frozenReason(p Placement) string {

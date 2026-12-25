@@ -483,11 +483,13 @@ func TestAgentPlacementCollectionsUseControlPlaneAndFallbackCache(t *testing.T) 
 
 func TestAgentAuditACLReadsAndPruneOwnership(t *testing.T) {
 	fail := false
+	var queries []string
 	agent := newAgentControlPlaneHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != PublicInternalAuditACLPath+"sb-audit" {
 			http.NotFound(w, r)
 			return
 		}
+		queries = append(queries, r.URL.RawQuery)
 		if fail {
 			http.Error(w, "raft read failed", http.StatusServiceUnavailable)
 			return
@@ -507,6 +509,25 @@ func TestAgentAuditACLReadsAndPruneOwnership(t *testing.T) {
 	}
 	if err := agent.PruneAuditACL(context.Background(), time.Now()); err != nil {
 		t.Fatalf("agent prune must remain leader-owned: %v", err)
+	}
+	// The release pass's read carries the mark the server counts in its
+	// slots; the plain reads do not.
+	queries = nil
+	if _, ok, err := agent.RestoreReleaseAuditACL(context.Background(), "sb-audit", "inc-a"); err != nil || !ok {
+		t.Fatalf("RestoreReleaseAuditACL = %v %v", ok, err)
+	}
+	if _, _, err := agent.RestoreReleaseAuditACL(context.Background(), "sb-audit", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := agent.AuditACLForSandbox(context.Background(), "sb-audit", ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(queries) != 3 || queries[0] != "incarnation_id=inc-a&"+RestoreReleaseQuery || queries[1] != RestoreReleaseQuery || queries[2] != "" {
+		t.Fatalf("queries = %q", queries)
+	}
+	// A server that hosts sandboxes reads its own copy.
+	if _, ok, err := (*Cluster)(nil).RestoreReleaseAuditACL(context.Background(), "sb-audit", ""); ok || err != nil {
+		t.Fatalf("no cluster: %v %v", ok, err)
 	}
 	fail = true
 	if _, _, err := agent.AuditACLForSandbox(context.Background(), "sb-audit", "inc-a"); err == nil {

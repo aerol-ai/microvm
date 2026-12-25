@@ -197,6 +197,29 @@ func (s *Service) clusterSpecForImport(sandboxID string, snap wasmengine.Snapsho
 	}
 }
 
+// restoredFrozenRefuser is a server's check of its FSM copy
+// (cluster.Cluster.RefuseRestoredFrozen).
+type restoredFrozenRefuser interface {
+	RefuseRestoredFrozen(sandboxID string) error
+}
+
+// refuseHeldWasmMove refuses, before the checkpoint and the copy, a move
+// the end of it would refuse: the target's reassign of a row frozen after
+// a restore (C2 review, P3-2), and the source's teardown of a sandbox it
+// holds. A worker reads no FSM; a frozen row of its own is one it still
+// holds, until its release pass confirms the row and ends both.
+func (s *Service) refuseHeldWasmMove(c cluster.Client, sandboxID string, local bool) error {
+	if r, ok := c.(restoredFrozenRefuser); ok {
+		if err := r.RefuseRestoredFrozen(sandboxID); err != nil {
+			return err
+		}
+	}
+	if local && s.skipCellHeld(sandboxID, cellPathWasmMigrate) {
+		return fmt.Errorf("wasm migrate: %w: %s", store.ErrCellHeld, sandboxID)
+	}
+	return nil
+}
+
 // MigrateWasmSandboxToNode orchestrates export on the current owner and import
 // on targetNodeID (plans/wasm-runtime.md §4.4).
 func (s *Service) MigrateWasmSandboxToNode(ctx context.Context, sandboxID, targetNodeID string) (resp *WasmMigrateResponse, err error) {
@@ -225,6 +248,9 @@ func (s *Service) MigrateWasmSandboxToNode(ctx context.Context, sandboxID, targe
 		if why := cluster.HostOnlySettings(p); len(why) > 0 {
 			return nil, fmt.Errorf("%w: %s", cluster.ErrHostOnlySpec, strings.Join(why, ", "))
 		}
+	}
+	if err := s.refuseHeldWasmMove(c, sandboxID, owner.IsSelf); err != nil {
+		return nil, err
 	}
 	if owner.NodeID == targetNodeID {
 		return nil, fmt.Errorf("target node already owns sandbox %s", sandboxID)

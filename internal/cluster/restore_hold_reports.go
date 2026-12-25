@@ -419,6 +419,8 @@ type unplacedView struct {
 	// frozen is every frozen row that is not a reservation or a delete in
 	// flight: each has its own op that ends it.
 	frozen []Placement
+	// frozenOrphans is how many of frozen are in the failover backlog.
+	frozenOrphans int
 }
 
 func (f *placementFSM) unplacedView() unplacedView {
@@ -445,11 +447,14 @@ func (f *placementFSM) unplacedView() unplacedView {
 	if !v.restored {
 		return v
 	}
-	for _, p := range f.placements {
+	for id, p := range f.placements {
 		if p.IsReserved() || p.IsDeleting() || !f.restoredFrozenLocked(p) {
 			continue
 		}
 		v.frozen = append(v.frozen, p)
+		if _, ok := f.orphanedRecoveryKeys[id]; ok {
+			v.frozenOrphans++
+		}
 	}
 	return v
 }
@@ -470,6 +475,7 @@ func (c *Cluster) restoredFrozenCountsUnder() (map[string]int, string) {
 		return out, ""
 	}
 	view := c.fsm.unplacedView()
+	failoverRecoveryFrozen.Set(int64(view.frozenOrphans))
 	for _, p := range view.frozen {
 		if c.frozenReason(p) == frozenReasonOwnerGone {
 			out[frozenReasonOwnerGone]++
