@@ -272,7 +272,15 @@ func (g *Signer) RevokedSince(after *RevokedMark) (RevokedList, error) {
 	}
 	st := g.loaded.State
 	a, list, send := st.revokedSince(after)
-	if !send {
+	// A gateway that cannot read the Secret (no good read within
+	// FreshFor) sends nothing to a reader whose version is above its own
+	// head. That reader got it from a gateway that reads the Secret, and
+	// gets the rest there. The full list instead (up to 600 KB) would go
+	// to each reader that alternates between this gateway and a fresh one,
+	// at every read, while the outage lasts. A fresh gateway a pass behind
+	// still sends the full list: a higher version can be from a line a
+	// restore has replaced.
+	if !send || !g.signingLocked() && after != nil && after.Version > a.To.Version {
 		return RevokedList{}, nil
 	}
 	ringKey := g.store.ring.CurrentKeyID()

@@ -1145,6 +1145,50 @@ func TestSignerRevokeAtTheBound(t *testing.T) {
 	}
 }
 
+// A gateway that cannot read the Secret past FreshFor sends nothing to a
+// reader ahead of its head, so readers that alternate between it and a
+// fresh gateway do not fetch the full list at each read. It still sends
+// the full list to a reader with no mark or one behind it, and the
+// changes from a mark it holds. While fresh, a reader ahead of it gets the
+// full list: that reader may be on a line a restore replaced.
+func TestSignerRevokedStale(t *testing.T) {
+	ring, f, clock := dataRing(t), emptySecret(), newClock()
+	g := signerOn(t, f, ring, clock)
+	st := goodState()
+	st.ApprovalKeys = []ApprovalKey{{ID: TokenKeyIDBit | 3, Seed: key(10), Created: 1_800_000_000}}
+	exp := clock.now().Unix() + 3600
+	st, _, _ = st.addRevoked(map[string]int64{testID(1): exp}, 5)
+	st, _, _ = st.addRevoked(map[string]int64{testID(2): exp}, 6)
+	sealed, _, err := Seal(ring, "aerolvm/t-gateway-signer", st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.set(func(f *fakeAPI) { f.data = map[string]any{SecretDataKey: base64.StdEncoding.EncodeToString(sealed)} })
+	mustSync(t, g, 4, true)
+	head, first := st.RevokedHead(), st.RevokedLog[0].RevokedMark
+	ahead, behind := RevokedMark{Version: head.Version + 1, Tag: 9}, RevokedMark{Version: 1, Tag: 9}
+	check := func(when string, after *RevokedMark, want RevokedAnswer) {
+		t.Helper()
+		l, err := g.RevokedSince(after)
+		if err != nil || l.RevokedAnswer != want || (l.Signed == nil) != (want == RevokedAnswer{}) {
+			t.Fatalf("%s, after %v: %+v, %v; want %+v", when, after, l.RevokedAnswer, err, want)
+		}
+	}
+	full := RevokedAnswer{Full: true, To: head}
+	check("fresh", &ahead, full)
+	f.set(func(f *fakeAPI) { f.code = http.StatusInternalServerError })
+	clock.add(FreshFor + time.Minute)
+	if _, err := g.Sync(context.Background(), 4, true); err == nil {
+		t.Fatal("a failed read passed")
+	}
+	check("stale", &ahead, RevokedAnswer{})
+	check("stale", &behind, full)
+	// The head's number on another line is not ahead.
+	check("stale", &RevokedMark{Version: head.Version, Tag: 9}, full)
+	check("stale", nil, full)
+	check("stale", &first, RevokedAnswer{From: first, To: head})
+}
+
 // A signer keeps at most maxRevokedSignatures answers per generation, so
 // readers spread over every mark of a full log cannot grow it; every
 // answer still verifies after the cache is cleared.
