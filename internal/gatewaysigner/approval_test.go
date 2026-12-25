@@ -91,6 +91,12 @@ func TestSignerRotateApprovalKey(t *testing.T) {
 	if err != nil || old != TokenKeyIDBit|1 || gen != 1 {
 		t.Fatalf("ApprovalKey = %d, %d, %v", old, gen, err)
 	}
+	// A read gone stale names no key: the Secret may have moved since.
+	clock.add(FreshFor + time.Second)
+	if _, _, err := g.ApprovalKey(); !errors.Is(err, ErrNotSigning) {
+		t.Fatalf("ApprovalKey after a stale read: %v", err)
+	}
+	mustSync(t, g, 0, true)
 	exp := clock.now().Unix() + 3600
 	for i := range 3 {
 		if err := g.AddMade(ctx, testID(i), exp); err != nil {

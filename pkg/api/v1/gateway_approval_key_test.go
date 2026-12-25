@@ -1,6 +1,7 @@
 package v1
 
 import (
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // The approval key routes reach the service as the caller: a customer
@@ -52,5 +54,26 @@ func TestGatewayApprovalKeyRoutes(t *testing.T) {
 				t.Fatalf("status %d, want %d: %s", rr.Code, tc.want, rr.Body.String())
 			}
 		})
+	}
+}
+
+// On a signer gateway the operator reads the key, and a rotate that names
+// it answers the new key and the one it replaced.
+func TestGatewayApprovalKeyAtASignerGateway(t *testing.T) {
+	h := signerGatewayHandlers(t, true)
+	op := func(r *http.Request) *http.Request {
+		return r.WithContext(controlplane.ContextWithAccess(r.Context(), controlplane.OperatorAccess()))
+	}
+	rr := httptest.NewRecorder()
+	h.gatewayApprovalKey(rr, op(httptest.NewRequest(http.MethodGet, "/v1/cluster/gateway-signer/approval-key", nil)))
+	var cur models.GatewayApprovalKey
+	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &cur) != nil || cur.KeyID == "" {
+		t.Fatalf("the read: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = httptest.NewRecorder()
+	h.rotateGatewayApprovalKey(rr, op(httptest.NewRequest(http.MethodPost, "/v1/cluster/gateway-signer/approval-key/rotate", strings.NewReader(`{"if_current":"`+cur.KeyID+`"}`))))
+	var out models.GatewayApprovalKey
+	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &out) != nil || !out.Rotated || out.PreviousKeyID != cur.KeyID || out.KeyID == cur.KeyID {
+		t.Fatalf("the rotate: %d %s", rr.Code, rr.Body.String())
 	}
 }

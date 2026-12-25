@@ -253,6 +253,11 @@ func TestSignerRevokeToken(t *testing.T) {
 			t.Errorf("%s: %v, %v, %d writes", name, listed, err, f.writes()-w)
 		}
 	}
+	// A record read while the list was stale is still a record: a lost
+	// token is listed at its expiry, checked or not.
+	if listed, err := g.RevokeToken(ctx, testID(8), exp+60, false); err != nil || !listed || load().Revoked[testID(8)] != exp+60 {
+		t.Fatalf("a lost token, not checked: %v, %v", listed, err)
+	}
 	g.rand = bytes.NewReader(nil)
 	w = f.writes()
 	if listed, err := g.RevokeToken(ctx, testID(2), 0, true); err == nil || listed || f.writes() != w || load().Made[testID(2)] != exp {
