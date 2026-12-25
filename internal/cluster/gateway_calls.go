@@ -101,7 +101,7 @@ func (a *Agent) doGatewayJSON(ctx context.Context, method, path string, in, out 
 // FetchGatewayKeysFromGateways reads the signed key entries from the
 // first gateway that holds some, with the revoked tokens the reader lacks
 // after revokedAfter, the version of the revoked list it holds
-// (RevokedAfterParam; empty when it holds none). A node keeps the highest
+// (RevokedMarkParam; empty when it holds none). A node keeps the highest
 // generation it has verified from any source, so one gateway's answer is
 // enough; a gateway a pass behind the Secret is caught up on the next
 // read.
@@ -109,7 +109,7 @@ func (a *Agent) FetchGatewayKeysFromGateways(ctx context.Context, revokedAfter s
 	var out GatewayKeysAnswer
 	path := PublicInternalGatewayKeysPath
 	if revokedAfter != "" {
-		path += "?" + url.Values{RevokedAfterParam: {revokedAfter}}.Encode()
+		path += "?" + url.Values{RevokedMarkParam: {revokedAfter}}.Encode()
 	}
 	if err := a.doGatewayJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
 		return GatewayKeysAnswer{}, err

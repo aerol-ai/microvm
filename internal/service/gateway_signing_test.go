@@ -87,7 +87,7 @@ type cellState struct {
 	racer     *cluster.GatewayKeys
 	publishes int
 	cellReads int
-	// gatewayReads is each gateway read's revoked_after, and
+	// gatewayReads is each gateway read's revoked_mark, and
 	// gatewayRevoked the number of revoked tokens its answer sent.
 	gatewayReads   []string
 	gatewayRevoked []int

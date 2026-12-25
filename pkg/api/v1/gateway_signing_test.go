@@ -165,15 +165,23 @@ func TestGatewayKeysReadAtAGateway(t *testing.T) {
 	// A reader that holds the list's version (0.0: no revoke yet) gets the
 	// entries alone; one that holds another gets the list again.
 	for q, list := range map[string]bool{"0.0": false, "1.1": true} {
-		rr = read(h, "?"+cluster.RevokedAfterParam+"="+q)
+		rr = read(h, "?"+cluster.RevokedMarkParam+"="+q)
 		got = cluster.GatewayKeysAnswer{}
 		if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &got) != nil || len(got.Entries) != 2 || (got.RevokedSigned != nil) != list {
-			t.Fatalf("revoked_after=%s = %d %s", q, rr.Code, rr.Body.String())
+			t.Fatalf("revoked_mark=%s = %d %s", q, rr.Code, rr.Body.String())
 		}
 	}
+	// A node on the build before asks with revoked_after, a generation.
+	// The route ignores it, so that node still gets the key entries (and
+	// the full list, which it cannot check).
+	rr = read(h, "?revoked_after=5")
+	got = cluster.GatewayKeysAnswer{}
+	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &got) != nil || len(got.Entries) != 2 || got.RevokedSigned == nil {
+		t.Fatalf("revoked_after=5 = %d %s", rr.Code, rr.Body.String())
+	}
 	for _, bad := range []string{"", "1", "x.1", "-1.2", "1.2.3", "18446744073709551616.1"} {
-		if rr := read(h, "?"+cluster.RevokedAfterParam+"="+bad); rr.Code != http.StatusBadRequest {
-			t.Fatalf("revoked_after=%s = %d %s", bad, rr.Code, rr.Body.String())
+		if rr := read(h, "?"+cluster.RevokedMarkParam+"="+bad); rr.Code != http.StatusBadRequest {
+			t.Fatalf("revoked_mark=%s = %d %s", bad, rr.Code, rr.Body.String())
 		}
 	}
 	// The 503 is the signer's own, never a fall-through to the cell's copy:

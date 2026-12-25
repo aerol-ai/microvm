@@ -204,7 +204,7 @@ func (s *Service) SignsSandboxTokensAtGateways() bool { return s.remoteDataNode(
 // GatewayKeysFromSigner is a signer gateway's own entries, for the feed
 // route a worker reads during a link cut, with the revoked tokens a reader
 // that holds the list's version after lacks (nil: it holds none;
-// cluster.RevokedAfterParam): none for a reader at the head. ok is false
+// cluster.RevokedMarkParam): none for a reader at the head. ok is false
 // on any other node.
 func (s *Service) GatewayKeysFromSigner(after *gatewaysigner.RevokedMark) (cluster.GatewayKeysAnswer, bool, error) {
 	g := s.gatewaySigner()
@@ -525,7 +525,7 @@ type gatewayKeyMirror struct {
 	// refused here.
 	//
 	// revokedHead is the list's version this node holds every revocation
-	// of, sent as cluster.RevokedAfterParam so a gateway sends only what
+	// of, sent as cluster.RevokedMarkParam so a gateway sends only what
 	// came after; revokedHeld is whether it holds one, which it does
 	// after the first list it verified since it started. Before that the
 	// record gate cannot tell "nothing revoked" from "not read yet".
@@ -730,7 +730,7 @@ func (m *gatewayKeyMirror) revokedAfterLocked() *gatewaysigner.RevokedMark {
 	return &head
 }
 
-// revokedParam is after as cluster.RevokedAfterParam carries it: empty
+// revokedParam is after as cluster.RevokedMarkParam carries it: empty
 // for none.
 func revokedParam(after *gatewaysigner.RevokedMark) string {
 	if after == nil {

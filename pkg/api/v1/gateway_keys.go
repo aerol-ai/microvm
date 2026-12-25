@@ -110,16 +110,16 @@ func gatewayKeysWriteStatus(err error) int {
 	return http.StatusServiceUnavailable
 }
 
-// revokedAfter reads cluster.RevokedAfterParam: the revoked list's
+// revokedAfter reads cluster.RevokedMarkParam: the revoked list's
 // version the reader holds, nil when it holds none.
 func revokedAfter(r *http.Request) (*gatewaysigner.RevokedMark, error) {
 	q := r.URL.Query()
-	if !q.Has(cluster.RevokedAfterParam) {
+	if !q.Has(cluster.RevokedMarkParam) {
 		return nil, nil
 	}
-	m, err := gatewaysigner.ParseRevokedMark(q.Get(cluster.RevokedAfterParam))
+	m, err := gatewaysigner.ParseRevokedMark(q.Get(cluster.RevokedMarkParam))
 	if err != nil {
-		return nil, fmt.Errorf("%s must be <version>.<tag>", cluster.RevokedAfterParam)
+		return nil, fmt.Errorf("%s must be <version>.<tag>", cluster.RevokedMarkParam)
 	}
 	return &m, nil
 }

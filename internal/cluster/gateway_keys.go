@@ -14,7 +14,7 @@ const PublicInternalGatewayKeysPath = "/v1/cluster/internal/gateway-keys"
 
 // GatewayKeysAnswer is a signer gateway's answer on the feed route: its
 // entries and, when the reader does not hold its revoked list's version
-// (RevokedAfterParam), the revoked API tokens it needs (Phase 4i: token
+// (RevokedMarkParam), the revoked API tokens it needs (Phase 4i: token
 // id to the token's expiry, Unix seconds): the full list, or the ones
 // added since the version the reader names. The data ring signs them with
 // both versions (internal/gatewaysigner SignRevoked). A server answers
@@ -26,7 +26,7 @@ type GatewayKeysAnswer struct {
 	RevokedSigned []byte           `json:"revoked_signed,omitempty"`
 }
 
-// RevokedAfterParam is the feed's query parameter: the revoked list's
+// RevokedMarkParam is the feed's query parameter: the revoked list's
 // version the reader holds, as <version>.<tag> (internal/gatewaysigner
 // RevokedMark); none from a reader that holds no list. The list has its
 // own version, moved only by a write that revokes, so a steady cell and a
@@ -34,7 +34,13 @@ type GatewayKeysAnswer struct {
 // reads the feed each minute), and a revoke sends the tokens it added.
 // The answer's signature names both versions, so no one without the data
 // ring can move a reader past a revocation it never saw.
-const RevokedAfterParam = "revoked_after"
+//
+// It replaced revoked_after, a Secret generation, which no build reads
+// now. The new name keeps a node and a gateway on the two builds from
+// answering each other 400: each ignores the other's parameter, so key
+// entries still pass between them (a revoked list in the other's format
+// is refused and counted).
+const RevokedMarkParam = "revoked_mark"
 
 // PublishGatewayKeys has the leader write k: a remote gateway's call,
 // after it wrote its signing Secret. It goes only to servers that prove

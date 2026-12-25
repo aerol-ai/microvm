@@ -227,11 +227,11 @@ func TestGatewayMirrorRevokedUnion(t *testing.T) {
 	feed.set(h3, list, signRevoked(t, ring, fullAt(3, 33), list))
 	m.refresh()
 	if !revoked(a, b) || feed.lastAfter() != "" {
-		t.Fatalf("the first list: a %v b %v, revoked_after %q", revokedIn(m, a), revokedIn(m, b), feed.lastAfter())
+		t.Fatalf("the first list: a %v b %v, revoked_mark %q", revokedIn(m, a), revokedIn(m, b), feed.lastAfter())
 	}
 	m.refresh()
 	if feed.lastAfter() != "3.33" {
-		t.Fatalf("revoked_after %q, want 3.33", feed.lastAfter())
+		t.Fatalf("revoked_mark %q, want 3.33", feed.lastAfter())
 	}
 
 	// Signed by another ring, at a far version: refused, and the reader's
@@ -255,7 +255,7 @@ func TestGatewayMirrorRevokedUnion(t *testing.T) {
 	}
 	m.refresh()
 	if feed.lastAfter() != "3.33" {
-		t.Fatalf("a refused list moved revoked_after to %q", feed.lastAfter())
+		t.Fatalf("a refused list moved revoked_mark to %q", feed.lastAfter())
 	}
 	unverified = refusedCount("unverified")
 
@@ -264,7 +264,7 @@ func TestGatewayMirrorRevokedUnion(t *testing.T) {
 	m.refresh()
 	m.refresh()
 	if !revoked(a, b, c) || feed.lastAfter() != "5.55" {
-		t.Fatalf("changes from 3.33: c %v, revoked_after %q", revokedIn(m, c), feed.lastAfter())
+		t.Fatalf("changes from 3.33: c %v, revoked_mark %q", revokedIn(m, c), feed.lastAfter())
 	}
 
 	// A Secret restored from an older backup, then written again: version
@@ -275,7 +275,7 @@ func TestGatewayMirrorRevokedUnion(t *testing.T) {
 	m.refresh()
 	m.refresh()
 	if !revoked(a, b, c) || feed.lastAfter() != "5.66" {
-		t.Fatalf("a restored Secret: a %v c %v, revoked_after %q", revokedIn(m, a), revokedIn(m, c), feed.lastAfter())
+		t.Fatalf("a restored Secret: a %v c %v, revoked_mark %q", revokedIn(m, a), revokedIn(m, c), feed.lastAfter())
 	}
 	// A token already past its expiry is not added.
 	stale := map[string]int64{f: exp(-time.Second)}

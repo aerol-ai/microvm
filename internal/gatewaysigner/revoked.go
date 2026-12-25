@@ -95,7 +95,7 @@ type RevokedList struct {
 	Signed  []byte
 }
 
-// String is the mark as cluster.RevokedAfterParam carries it.
+// String is the mark as cluster.RevokedMarkParam carries it.
 func (m RevokedMark) String() string {
 	return strconv.FormatUint(m.Version, 10) + "." + strconv.FormatUint(m.Tag, 10)
 }

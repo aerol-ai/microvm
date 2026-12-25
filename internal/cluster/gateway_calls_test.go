@@ -26,14 +26,16 @@ func gatewayPeer(t *testing.T, ca *ClusterCA, nodeID, role string, status int, c
 		case PublicInternalGatewayKeysPath:
 			// A signer gateway whose revoked list is at version 3.33 sends
 			// the list to a reader that names another version, or none. An
-			// empty one is refused, as the route does.
+			// empty mark is refused, as the route does, and so is the
+			// generation parameter before it, as that build's route does
+			// for a mark.
 			q := r.URL.Query()
-			if q.Has(RevokedAfterParam) && q.Get(RevokedAfterParam) == "" {
-				http.Error(w, "bad revoked_after", http.StatusBadRequest)
+			if q.Has(RevokedMarkParam) && q.Get(RevokedMarkParam) == "" || q.Has("revoked_after") {
+				http.Error(w, "bad revoked_mark", http.StatusBadRequest)
 				return
 			}
 			out := GatewayKeysAnswer{GatewayKeys: GatewayKeys{Generation: 3, Entries: [][]byte{[]byte(nodeID)}}}
-			if q.Get(RevokedAfterParam) != "3.33" {
+			if q.Get(RevokedMarkParam) != "3.33" {
 				out.Revoked = map[string]int64{"tok_0123456789ab": 2_000_000_000}
 			}
 			_ = json.NewEncoder(w).Encode(out)
