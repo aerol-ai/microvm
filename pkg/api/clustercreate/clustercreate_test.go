@@ -987,6 +987,8 @@ func TestPrepare_ReservePaths(t *testing.T) {
 			wantNot []string
 			// wantMessage, when set, is the whole answer.
 			wantMessage string
+			// wantCode, when set, is the answer's error code.
+			wantCode string
 		}{
 			{
 				name:           "preferred_id_conflict_local_owner_reuses_reservation",
@@ -1064,6 +1066,12 @@ func TestPrepare_ReservePaths(t *testing.T) {
 			{name: "name_conflict", err: cluster.ErrNameConflict, wantStatus: http.StatusConflict},
 			{name: "reservation_conflict", err: cluster.ErrReservationConflict, wantStatus: http.StatusConflict},
 			{name: "backpressure", err: cluster.ErrCreateBackpressure, wantStatus: http.StatusTooManyRequests, wantRetryAfter: "5"},
+			// The cell's caps (cell_limits.go): the leader's final answers,
+			// with their codes and no Retry-After.
+			{name: "cell_sandbox_limit", err: models.CellSandboxLimitError(5, 1, 5), wantStatus: http.StatusTooManyRequests,
+				wantCode: models.ErrorCodeCellSandboxLimit, wantMessage: models.CellSandboxLimitError(5, 1, 5).Error()},
+			{name: "trial_recreate", err: models.TrialRecreateError(), wantStatus: http.StatusBadRequest,
+				wantCode: models.ErrorCodeFailoverRecreateUnavailable, wantMessage: models.TrialRecreateError().Error()},
 			{name: "capacity_exceeded", err: cluster.ErrCapacityExceeded, wantStatus: http.StatusServiceUnavailable, wantRetryAfter: "30"},
 			{name: "no_target_after_reserve", err: cluster.ErrNoPlacementTarget, wantStatus: http.StatusServiceUnavailable, wantRetryAfter: "30"},
 			{name: "generic", err: errors.New("raft commit timed out"), wantStatus: http.StatusServiceUnavailable, wantMessage: reserveFailedMessage},
@@ -1109,10 +1117,13 @@ func TestPrepare_ReservePaths(t *testing.T) {
 				svc := testServiceWithCluster(stub)
 				w := httptest.NewRecorder()
 				var status int
-				var message string
-				decision, ok := Prepare(w, httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil), svc, models.CreateSandboxRequest{Image: "alpine:3.20"}, func(_ http.ResponseWriter, code int, _, msg string) {
-					status, message = code, msg
+				var code, message string
+				decision, ok := Prepare(w, httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil), svc, models.CreateSandboxRequest{Image: "alpine:3.20"}, func(_ http.ResponseWriter, st int, c, msg string) {
+					status, code, message = st, c, msg
 				}, tc.opts)
+				if tc.wantCode != "" && code != tc.wantCode {
+					t.Fatalf("code = %q, want %q", code, tc.wantCode)
+				}
 				for _, word := range tc.wantNot {
 					if strings.Contains(message, word) {
 						t.Fatalf("answer %q carries %q", message, word)

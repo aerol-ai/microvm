@@ -367,7 +367,7 @@ func JoinErrorStatus(err error) int {
 	case errors.Is(err, ErrJoinTokenInvalid), errors.Is(err, ErrJoinTokenExpired), errors.Is(err, ErrJoinTokenUsed),
 		errors.Is(err, ErrJoinRoleMismatch), errors.Is(err, ErrJoinKeyRevoked), errors.Is(err, ErrJoinTTLNeedsWrappedCustody),
 		errors.Is(err, ErrPeerNotServer), errors.Is(err, ErrJoinRemoteRole), errors.Is(err, ErrJoinFlatOnControlOnly),
-		errors.Is(err, ErrCAPinRefused):
+		errors.Is(err, ErrCAPinRefused), errors.Is(err, ErrCellWorkerLimit):
 		return http.StatusForbidden
 	case errors.Is(err, ErrNodeIDInUse), errors.Is(err, ErrJoinKeyInUse), errors.Is(err, ErrClusterVersion),
 		errors.Is(err, ErrRekeyConflict), errors.Is(err, ErrJoinTokenIDTaken):

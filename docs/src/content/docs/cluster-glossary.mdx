@@ -141,6 +141,18 @@ The server nodes keep their records on disk, so the records survive restarts.
 | `SB_SECRET_RECIPIENT_BACKUP_COUNT` | How many nodes, besides the owner, can open each sealed secret for `failover.policy="recreate"`. At least 1 in a cluster. At least 2 in enterprise mode. | `2` |
 | `SB_SECRET_FANOUT_MIN_ACK_WAIT` | How long a create waits for the first backup node to confirm its copy. Must be above zero in a cluster. | `2s` |
 
+### Cell limits
+
+These settings cap a whole cluster, so a small one, such as a trial, stays the size it was set up for. They are off by default. The leader enforces its own values, so set the same ones on every server node. A node without the `server` role refuses to start with any of them set. So does a value that is not a whole number, so a typo never turns a cap off.
+
+| Setting | What it does | Default |
+|---|---|---|
+| `SB_CLUSTER_MAX_SANDBOXES` | The most sandboxes the cluster holds. Every sandbox that exists counts, stopped ones included, from its create until its delete finishes. Creates still in progress count too. A create past the cap fails with `429` and the code `cell_sandbox_limit`, the same way a [team quota](/enterprise/sso/#limit-what-a-team-can-hold) refusal does. The message names the cap. There is no `Retry-After`: only deleting a sandbox or raising the cap makes room. `0` means no cap. | `0` |
+| `SB_CLUSTER_MAX_WORKERS` | The most worker nodes the cluster admits. A worker that tries to join past the cap is refused with `403` and the reason `worker_limit`. The message names the cap. Server and ingress nodes do not count. A worker that is already in the cluster can always join again. To make room, remove a worker with `aerolvm delete node`. `0` means no cap. | `0` |
+| `SB_CLUSTER_TRIAL` | Marks a trial cluster with one server node. It refuses a create with `failover.policy="recreate"` on a pod-mode worker, with `400` and the code `failover_recreate_unavailable`. Here is why. With one server, a restart of that server can outlast the sandbox's ownership lease. A pod-mode sandbox cannot pause when that happens, so it would end and start again with its data lost. | `false` |
+
+Lowering a cap removes nothing. The cluster keeps what it has, but it takes no new sandbox (or worker) until it is back under the new cap. A sandbox that a worker already runs is never refused: after a restart or a failover, a worker reports its sandboxes again, and those reports pass.
+
 ## GPU support
 
 GPU passthrough lets a sandbox use a real NVIDIA or AMD GPU on its worker. The cluster sends GPU sandboxes only to nodes with a matching GPU.

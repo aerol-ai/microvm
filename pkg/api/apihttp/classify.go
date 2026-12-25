@@ -560,6 +560,10 @@ func Classify(err error) Classification {
 	// Retry-After: only a delete or a raised quota frees the room.
 	case errors.Is(err, models.ErrTeamQuotaExceeded):
 		return Classification{Status: http.StatusTooManyRequests, Code: models.ErrorCodeTeamQuotaExceeded, Message: refusalMessage(err.Error())}
+	// The cell at its sandbox cap (SB_CLUSTER_MAX_SANDBOXES): the team
+	// quota's status and shape, so a client handles both the same way.
+	case errors.Is(err, models.ErrCellSandboxLimit):
+		return Classification{Status: http.StatusTooManyRequests, Code: models.ErrorCodeCellSandboxLimit, Message: refusalMessage(err.Error())}
 	case errors.Is(err, models.ErrTeamQuotaNotFound):
 		return Classification{Status: http.StatusNotFound, Message: "team quota not found"}
 	case errors.Is(err, service.ErrTeamQuotaUnavailable):
@@ -618,7 +622,9 @@ func Classify(err error) Classification {
 	// alone if it loses touch with the cluster: a 400 like every create
 	// check, with a code, and sent whole: the reason and the fix (another
 	// policy or runtime) are past 200 bytes.
-	case errors.Is(err, service.ErrRecreateUnfenceable):
+	// A trial cell's leader refuses the same policy on a pod-mode worker
+	// (SB_CLUSTER_TRIAL), with the same code.
+	case errors.Is(err, service.ErrRecreateUnfenceable), errors.Is(err, models.ErrTrialRecreateUnavailable):
 		return Classification{Status: http.StatusBadRequest, Code: models.ErrorCodeFailoverRecreateUnavailable, Message: refusalMessage(err.Error())}
 
 	// A server's refusal of a call this node forwarded, about the request

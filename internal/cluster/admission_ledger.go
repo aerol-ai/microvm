@@ -90,6 +90,10 @@ func raftApplyOutcome(err error) admissionOutcome {
 type admissionHold struct {
 	reservations []heldReservation
 	asks         []teamQuotaAsk
+	// promoteID is the sandbox of a create's promote with no reservation
+	// before it (opPlace with QuotaAdmit), which the cell's sandbox cap
+	// counts like a held reservation (cell_limits.go).
+	promoteID string
 	// unknown: the commit's outcome is unknown, so the hold stays until the
 	// term changes.
 	unknown bool
@@ -125,6 +129,9 @@ func (l *admissionLedger) add(cmd command) uint64 {
 			})
 		}
 	}
+	if cmd.Op == opPlace && cmd.QuotaAdmit {
+		h.promoteID = cmd.SandboxID
+	}
 	if l.holds == nil {
 		l.holds = make(map[uint64]*admissionHold)
 	}
@@ -152,6 +159,21 @@ func (l *admissionLedger) heldReservations() []heldReservation {
 	var out []heldReservation
 	for _, h := range l.holds {
 		out = append(out, h.reservations...)
+	}
+	return out
+}
+
+// heldSandboxes lists the sandbox of every held create, reserved or
+// promoted, unknown outcomes included. One ID can appear more than once.
+func (l *admissionLedger) heldSandboxes() []string {
+	var out []string
+	for _, h := range l.holds {
+		for _, r := range h.reservations {
+			out = append(out, r.SandboxID)
+		}
+		if h.promoteID != "" {
+			out = append(out, h.promoteID)
+		}
 	}
 	return out
 }

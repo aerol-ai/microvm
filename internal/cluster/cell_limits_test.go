@@ -1,0 +1,489 @@
+package cluster
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/pkg/models"
+)
+
+// podWorker is a slot worker that reports pod mode, as a Kubernetes worker
+// does in its capacity heartbeat.
+func podWorker(nodeID string, cores int) Member {
+	m := slotWorker(nodeID, cores, containerAndFC)
+	m.Capacity.PrivilegeMode = models.PrivilegeModePod
+	return m
+}
+
+func withFailover(cmd command, policy string) command {
+	spec := *cmd.Spec
+	spec.Failover = &models.Failover{Policy: policy}
+	cmd.Spec = &spec
+	return cmd
+}
+
+// promoteCmd is a create's promote with no reservation before it, as the
+// create path marks it (WithTeamQuotaAdmission).
+func promoteCmd(id, owner string) command {
+	return command{
+		Op: opPlace, SandboxID: id, OwnerNodeID: owner, IncarnationID: "inc-" + id, QuotaAdmit: true,
+		Spec: &models.CreateSandboxRequest{Image: "alpine", CPU: 1, MemoryMB: 64},
+	}
+}
+
+func TestCellCreates(t *testing.T) {
+	batch := command{Op: opReserveBatch, Reservations: []reservationCommand{{SandboxID: "sb-1"}, {SandboxID: "sb-2"}}}
+	unmarked := promoteCmd("sb-p", "w1")
+	unmarked.QuotaAdmit = false
+	cases := []struct {
+		name string
+		cmd  command
+		want []string
+	}{
+		{"reservation", ledgerReserve("sb-r", "w1", "inc-r", 1), []string{"sb-r"}},
+		{"batch", batch, []string{"sb-1", "sb-2"}},
+		{"marked promote", promoteCmd("sb-p", "w1"), []string{"sb-p"}},
+		// A replay, a failover move or an orphan claim: a sandbox that
+		// exists already, never refused.
+		{"unmarked promote", unmarked, nil},
+		{"spec write", command{Op: opUpsertSpec, SandboxID: "sb-s", QuotaAdmit: true}, nil},
+		{"delete", command{Op: opDelete, SandboxID: "sb-d"}, nil},
+	}
+	for _, tc := range cases {
+		var got []string
+		for _, r := range cellCreates(tc.cmd) {
+			got = append(got, r.SandboxID)
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s: creates %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestTakesCellLimitAdmission(t *testing.T) {
+	unmarked := promoteCmd("sb-p", "w1")
+	unmarked.QuotaAdmit = false
+	cases := []struct {
+		name string
+		cfg  config.Config
+		cmd  command
+		want bool
+	}{
+		{"off", config.Config{}, promoteCmd("sb-p", "w1"), false},
+		{"cap on, marked promote", config.Config{ClusterMaxSandboxes: 5}, promoteCmd("sb-p", "w1"), true},
+		{"trial on, marked promote", config.Config{ClusterTrial: true}, promoteCmd("sb-p", "w1"), true},
+		{"cap on, unmarked promote", config.Config{ClusterMaxSandboxes: 5}, unmarked, false},
+		// Reservations always take the admission path (applyCommand).
+		{"cap on, reservation", config.Config{ClusterMaxSandboxes: 5}, ledgerReserve("sb-r", "w1", "inc-r", 1), false},
+		{"worker cap alone", config.Config{ClusterMaxWorkers: 5}, promoteCmd("sb-p", "w1"), false},
+	}
+	for _, tc := range cases {
+		c := &Cluster{cfg: tc.cfg}
+		if got := c.takesCellLimitAdmission(tc.cmd); got != tc.want {
+			t.Errorf("%s: takes = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// Every row counts whatever its state; held creates count once unless
+// they are rows already; new IDs count once unless held or rows.
+func TestCellSandboxCount(t *testing.T) {
+	f := newPlacementFSM()
+	for id, state := range map[string]PlacementState{"row-reserved": PlacementStateReserved, "row-placed": PlacementStatePlaced, "row-deleting": PlacementStateDeleting} {
+		f.placements[id] = Placement{SandboxID: id, State: state}
+	}
+	cases := []struct {
+		name       string
+		held, adds []string
+		wantHolds  int
+		wantGrow   int
+	}{
+		{"rows only", nil, nil, 3, 0},
+		{"a held create", []string{"h1"}, nil, 4, 0},
+		{"a held create applied already", []string{"row-placed"}, nil, 3, 0},
+		{"a hold twice (a resend in flight)", []string{"h1", "h1"}, nil, 4, 0},
+		{"a new create", nil, []string{"n1"}, 3, 1},
+		{"a retry of a row", nil, []string{"row-reserved"}, 3, 0},
+		{"a resend of a held create", []string{"h1"}, []string{"h1"}, 4, 0},
+		{"a batch with a repeat", nil, []string{"n1", "n2", "n1"}, 3, 2},
+		{"empty ids are nothing", []string{""}, []string{""}, 3, 0},
+	}
+	for _, tc := range cases {
+		holds, grow := f.cellSandboxCount(tc.held, tc.adds)
+		if holds != tc.wantHolds || grow != tc.wantGrow {
+			t.Errorf("%s: holds %d grow %d, want %d %d", tc.name, holds, grow, tc.wantHolds, tc.wantGrow)
+		}
+	}
+}
+
+// The sandbox cap on the leader's admission path: rows plus creates in
+// flight count, a resend or retry adds nothing, only growth is refused,
+// and the refusal names the cap.
+func TestCellSandboxCapAdmission(t *testing.T) {
+	l := newLedgerLeader(slotWorker("w1", 64, containerAndFC))
+	l.c.cfg.ClusterMaxSandboxes = 3
+	a := ledgerReserve("sb-a", "w1", "inc-a", 1)
+	l.applyToFSM(t, 1, a)
+	b := ledgerReserve("sb-b", "w1", "inc-b", 1)
+	idB, err := l.admit(b)
+	if err != nil {
+		t.Fatalf("second create: %v", err)
+	}
+	if _, err := l.admit(ledgerReserve("sb-c", "w1", "inc-c", 1)); err != nil {
+		t.Fatalf("third create: %v", err)
+	}
+	full := models.CellSandboxLimitError(3, 1, 3).Error()
+	refused := func(name string, cmd command, want string) {
+		t.Helper()
+		_, err := l.admit(cmd)
+		if !errors.Is(err, ErrCellSandboxLimit) || !errors.Is(err, models.ErrCellSandboxLimit) || err.Error() != want {
+			t.Fatalf("%s = %v, want %q", name, err, want)
+		}
+	}
+	refused("a fourth create with one row and two in flight", ledgerReserve("sb-d", "w1", "inc-d", 1), full)
+	refused("a promote of a new sandbox", promoteCmd("sb-p", "w1"), full)
+	for name, cmd := range map[string]command{"a resend of a held create": b, "a retry of a row": a} {
+		if _, err := l.admit(cmd); err != nil {
+			t.Fatalf("%s at the cap = %v, want admitted (it adds nothing)", name, err)
+		}
+	}
+	// Applied but not settled, then settled: sb-b counts once throughout.
+	l.applyToFSM(t, 2, b)
+	refused("a create after sb-b applied", ledgerReserve("sb-d", "w1", "inc-d", 1), full)
+	l.c.settleHold(idB, outcomeSettled)
+	refused("a create after sb-b settled", ledgerReserve("sb-d", "w1", "inc-d", 1), full)
+
+	l.c.cfg.ClusterMaxSandboxes = 4
+	batch := command{Op: opReserveBatch, Reservations: []reservationCommand{
+		reservationFromCommand(ledgerReserve("sb-e", "w1", "inc-e", 1)),
+		reservationFromCommand(ledgerReserve("sb-f", "w1", "inc-f", 1)),
+	}}
+	refused("a batch of two with one slot left", batch, models.CellSandboxLimitError(3, 2, 4).Error())
+	if _, err := l.admit(ledgerReserve("sb-e", "w1", "inc-e", 1)); err != nil {
+		t.Fatalf("one create into the last slot: %v", err)
+	}
+
+	// A cap lowered below the count refuses new creates and nothing else.
+	l.c.cfg.ClusterMaxSandboxes = 2
+	if _, err := l.admit(a); err != nil {
+		t.Fatalf("a retry under a lowered cap = %v, want admitted", err)
+	}
+	refused("a create under a lowered cap", ledgerReserve("sb-g", "w1", "inc-g", 1), models.CellSandboxLimitError(4, 1, 2).Error())
+
+	// Off: no cap at all.
+	l.c.cfg.ClusterMaxSandboxes = 0
+	if _, err := l.admit(ledgerReserve("sb-g", "w1", "inc-g", 1)); err != nil {
+		t.Fatalf("a create with the cap off = %v", err)
+	}
+}
+
+// A trial cell refuses a recreate-policy create on a pod-mode worker, on
+// every create path, before any other check; everything else passes.
+func TestTrialRecreateRefusal(t *testing.T) {
+	pod, split := podWorker("w-pod", 64), slotWorker("w-split", 64, containerAndFC)
+	split.Capacity.PrivilegeMode = "split"
+	batchOn := func(owner, policy string) command {
+		return command{Op: opReserveBatch, Reservations: []reservationCommand{
+			reservationFromCommand(ledgerReserve("sb-b1", "w-split", "inc-b1", 1)),
+			reservationFromCommand(withFailover(ledgerReserve("sb-b2", owner, "inc-b2", 1), policy)),
+		}}
+	}
+	type create struct {
+		name string
+		cmd  func(owner, policy string) command
+	}
+	creates := []create{
+		{"reservation", func(o, p string) command { return withFailover(ledgerReserve("sb-r", o, "inc-r", 1), p) }},
+		{"promote", func(o, p string) command { return withFailover(promoteCmd("sb-p", o), p) }},
+		{"batch", batchOn},
+	}
+	for _, trial := range []bool{true, false} {
+		for _, owner := range []string{"w-pod", "w-split"} {
+			for _, policy := range []string{models.FailoverPolicyRecreate, models.FailoverPolicyNone} {
+				for _, cr := range creates {
+					name := fmt.Sprintf("trial=%v/%s/%s/%s", trial, owner, policy, cr.name)
+					t.Run(name, func(t *testing.T) {
+						l := newLedgerLeader(pod, split)
+						l.c.cfg.ClusterTrial = trial
+						_, err := l.admit(cr.cmd(owner, policy))
+						wantRefused := trial && owner == "w-pod" && policy == models.FailoverPolicyRecreate
+						if !wantRefused {
+							if err != nil {
+								t.Fatalf("admit = %v, want admitted", err)
+							}
+							return
+						}
+						if !errors.Is(err, ErrTrialRecreateUnavailable) || err.Error() != models.TrialRecreateError().Error() {
+							t.Fatalf("admit = %v, want the trial refusal", err)
+						}
+						if l.holds() != 0 {
+							t.Fatal("a refused create left a hold")
+						}
+					})
+				}
+			}
+		}
+	}
+
+	// The trial refusal is the final verdict, ahead of the cap.
+	l := newLedgerLeader(pod)
+	l.c.cfg.ClusterTrial, l.c.cfg.ClusterMaxSandboxes = true, 1
+	l.applyToFSM(t, 1, ledgerReserve("sb-full", "w-pod", "inc-full", 1))
+	if _, err := l.admit(withFailover(ledgerReserve("sb-r", "w-pod", "inc-r", 1), models.FailoverPolicyRecreate)); !errors.Is(err, ErrTrialRecreateUnavailable) {
+		t.Fatalf("a recreate create on a full trial cell = %v, want the trial refusal first", err)
+	}
+	// An owner the leader has no heartbeat for: the trial check lets it
+	// through (capacity admission refuses it on its own).
+	if err := l.c.admitCellLimits(withFailover(ledgerReserve("sb-r", "w-gone", "inc-r", 1), models.FailoverPolicyRecreate)); !errors.Is(err, ErrCellSandboxLimit) {
+		t.Fatalf("unknown owner = %v, want only the cap's answer", err)
+	}
+}
+
+// Both verdicts keep their sentinel and their exact text across the two
+// hops a create can take to the leader: the leader forward between servers
+// (forwardApplyStatus) and a worker's or gateway's control-plane call
+// (Agent). Neither reads as backpressure or a generic failure.
+func TestCellLimitVerdictsSurviveForwarding(t *testing.T) {
+	limit := models.CellSandboxLimitError(5, 1, 5)
+	trial := models.TrialRecreateError()
+	cases := []struct {
+		name     string
+		err      error
+		status   int
+		sentinel error
+	}{
+		{"sandbox cap", limit, http.StatusTooManyRequests, ErrCellSandboxLimit},
+		{"trial recreate", trial, http.StatusBadRequest, ErrTrialRecreateUnavailable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if s := ApplyErrorStatus(tc.err); s != tc.status {
+				t.Fatalf("apply status %d, want %d", s, tc.status)
+			}
+			if r := ApplyErrorRetryAfterSeconds(tc.err); r != 0 {
+				t.Fatalf("Retry-After %d, want none: no retry frees the room", r)
+			}
+			back := forwardApplyStatus(tc.status, tc.err.Error())
+			if !errors.Is(back, tc.sentinel) || errors.Is(back, ErrCreateBackpressure) || back.Error() != tc.err.Error() {
+				t.Fatalf("leader forward = %q, want %q matching its sentinel", back, tc.err)
+			}
+			agent := newAgentControlPlaneHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && (r.URL.Path == PublicInternalApplyPath || r.URL.Path == InternalAPIPath) {
+					_, _ = io.Copy(io.Discard, r.Body)
+					http.Error(w, tc.err.Error(), tc.status)
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			spec := &models.CreateSandboxRequest{Image: "alpine"}
+			err := agent.RecordPlacement(WithTeamQuotaAdmission(context.Background()), "sb-hop", spec, PlacementSecrets{IncarnationID: "inc-hop"})
+			if !errors.Is(err, tc.sentinel) || !strings.Contains(err.Error(), tc.err.Error()) {
+				t.Fatalf("control-plane hop = %v, want %q matching its sentinel", err, tc.err)
+			}
+		})
+	}
+	// A 400 without the trial's words stays a plain forwarded failure.
+	if back := forwardApplyStatus(http.StatusBadRequest, "bad body"); errors.Is(back, ErrTrialRecreateUnavailable) {
+		t.Fatalf("a plain 400 = %v, want no trial verdict", back)
+	}
+}
+
+// The cap through real Raft: many creates at once, on the reservation path
+// the API takes, get exactly the cap; the rest get the cap's refusal, and
+// a create's promote with no reservation is refused too.
+func TestCellSandboxCapConcurrentReservesThroughRaft(t *testing.T) {
+	const limit, reserves = 5, 24
+	bc := newReserveTestCluster(t, time.Millisecond, 64)
+	bc.leader.cfg.ClusterMaxSandboxes = limit
+	spec := &models.CreateSandboxRequest{Image: "alpine", CPU: 0.25, MemoryMB: 64}
+	var granted, refused atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	errs := make(chan error, reserves)
+	for i := range reserves {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			err := bc.leader.ReserveOnTarget(context.Background(), fmt.Sprintf("sb-cap-%02d", i), bc.target, spec, PlacementSecrets{}, time.Minute)
+			switch {
+			case err == nil:
+				granted.Add(1)
+			case errors.Is(err, ErrCellSandboxLimit):
+				refused.Add(1)
+			default:
+				errs <- err
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Errorf("reserve ended without a verdict: %v", err)
+	}
+	if granted.Load() != limit || refused.Load() != reserves-limit {
+		t.Fatalf("granted %d, refused %d; want exactly %d and %d", granted.Load(), refused.Load(), limit, reserves-limit)
+	}
+	if n := len(bc.leader.fsm.snapshot()); n != limit {
+		t.Fatalf("the FSM holds %d rows, want %d", n, limit)
+	}
+	err := bc.leader.RecordPlacement(WithTeamQuotaAdmission(context.Background()), "sb-promote", spec, PlacementSecrets{})
+	if !errors.Is(err, ErrCellSandboxLimit) {
+		t.Fatalf("a promote with no reservation on a full cell = %v, want the cap", err)
+	}
+}
+
+// The worker cap on a real leader: workers past it are refused with the
+// cap named, whether admitted by certificate or by token; gateways and a
+// retried join are never counted; a deleted worker frees its slot.
+func TestCellWorkerCapAtJoin(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a raft node")
+	}
+	c, cleanup := newTestClusterWithCfg(t, "wcap-seed", true, nil, func(cfg *config.Config) { cfg.ClusterMaxWorkers = 2 })
+	defer cleanup()
+	waitForLeader(t, c, 10*time.Second)
+	ctx := context.Background()
+	notAfter := time.Now().Add(time.Hour).UnixNano()
+	byCert := func(id, role string) (JoinWriteResponse, error) {
+		return c.WriteJoin(ctx, JoinWriteRequest{Kind: joinWriteAdmitByCert, Admit: &JoinAdmitCommand{
+			NodeID: id, Role: role, KeyHash: testKey(id), NotAfterUnixNano: notAfter,
+		}})
+	}
+	for _, id := range []string{"wkr-1", "wkr-2"} {
+		if _, err := byCert(id, JoinRoleWorker); err != nil {
+			t.Fatalf("%s inside the cap: %v", id, err)
+		}
+	}
+	if _, err := byCert("gw-1", JoinRoleIngress); err != nil {
+		t.Fatalf("a gateway is not a worker: %v", err)
+	}
+	if out, err := byCert("wkr-1", JoinRoleWorker); err != nil || out.Admit == nil || !out.Admit.Replay {
+		t.Fatalf("a retried join at the cap = %+v %v, want a replay", out, err)
+	}
+	_, err := byCert("wkr-3", JoinRoleWorker)
+	want := "cluster: this cell is at its worker cap: this cell admits at most 2 workers and has 2; delete a worker node to make room"
+	if !errors.Is(err, ErrCellWorkerLimit) || err.Error() != want {
+		t.Fatalf("a third worker = %v, want %q", err, want)
+	}
+	if JoinReason(err) != "worker_limit" || JoinErrorStatus(err) != http.StatusForbidden {
+		t.Fatalf("reason %q status %d, want worker_limit and 403", JoinReason(err), JoinErrorStatus(err))
+	}
+	// The refusal survives a follower's forward (the write's code).
+	out := JoinWriteOutcome(err)
+	if out.Code != "worker_limit" || !errors.Is(out.err(), ErrCellWorkerLimit) {
+		t.Fatalf("forwarded outcome = %+v", out)
+	}
+	if _, ok := c.fsm.admittedNode("wkr-3"); ok {
+		t.Fatal("a refused worker was admitted")
+	}
+
+	// A deleted worker frees its slot.
+	if _, err := c.writeNodeDeny(ctx, "wkr-1", config.NodeRoleWorker); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := byCert("wkr-3", JoinRoleWorker); err != nil {
+		t.Fatalf("a worker after a delete: %v", err)
+	}
+	// The token path is capped the same way.
+	tok, err := c.CreateJoinToken(ctx, JoinTokenCreateRequest{Role: JoinRoleWorker})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.WriteJoin(ctx, JoinWriteRequest{Kind: joinWriteAdmit, Admit: &JoinAdmitCommand{
+		TokenID: tok.ID, NodeID: "wkr-4", Role: JoinRoleWorker, KeyHash: testKey("wkr-4"), NotAfterUnixNano: notAfter,
+	}})
+	if !errors.Is(err, ErrCellWorkerLimit) {
+		t.Fatalf("a token join past the cap = %v, want the cap", err)
+	}
+}
+
+// Joins for the last slots at once are decided one after the other: the
+// cap's lock spans each admit's commit, so exactly the cap gets in.
+func TestCellWorkerCapConcurrentJoins(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a raft node")
+	}
+	const limit, joins = 3, 12
+	c, cleanup := newTestClusterWithCfg(t, "wcap-race", true, nil, func(cfg *config.Config) { cfg.ClusterMaxWorkers = limit })
+	defer cleanup()
+	waitForLeader(t, c, 10*time.Second)
+	var admitted, refused atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	errs := make(chan error, joins)
+	for i := range joins {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			id := fmt.Sprintf("wkr-race-%02d", i)
+			_, err := c.WriteJoin(context.Background(), JoinWriteRequest{Kind: joinWriteAdmitByCert, Admit: &JoinAdmitCommand{
+				NodeID: id, Role: JoinRoleWorker, KeyHash: testKey(id), NotAfterUnixNano: time.Now().Add(time.Hour).UnixNano(),
+			}})
+			switch {
+			case err == nil:
+				admitted.Add(1)
+			case errors.Is(err, ErrCellWorkerLimit):
+				refused.Add(1)
+			default:
+				errs <- err
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Errorf("join ended without a verdict: %v", err)
+	}
+	if admitted.Load() != limit || refused.Load() != joins-limit {
+		t.Fatalf("admitted %d, refused %d; want exactly %d and %d", admitted.Load(), refused.Load(), limit, joins-limit)
+	}
+	if n := c.fsm.admittedWorkersExcept(""); n != limit {
+		t.Fatalf("the FSM holds %d workers, want %d", n, limit)
+	}
+}
+
+// A server that has lost the lead answers ErrNotLeader and lets go of the
+// cap's lock; with the cap off, or for a role it does not cover, nothing
+// is taken at all.
+func TestAdmitWorkerLimitEdges(t *testing.T) {
+	c := &Cluster{fsm: newPlacementFSM(), cfg: config.Config{ClusterMaxWorkers: 1}}
+	c.leaderTermHook = func() (bool, uint64) { return false, 3 }
+	worker := JoinWriteRequest{Kind: joinWriteAdmit, Admit: &JoinAdmitCommand{NodeID: "w", Role: JoinRoleWorker}}
+	if _, err := c.admitWorkerLimit(context.Background(), worker); !errors.Is(err, ErrNotLeader) {
+		t.Fatalf("not leading = %v, want ErrNotLeader", err)
+	}
+	if !c.workerAdmitMu.TryLock() {
+		t.Fatal("the cap's lock was kept after a refusal")
+	}
+	c.workerAdmitMu.Unlock()
+	for name, tc := range map[string]struct {
+		cfg config.Config
+		req JoinWriteRequest
+	}{
+		"cap off":      {config.Config{}, worker},
+		"a server":     {config.Config{ClusterMaxWorkers: 1}, JoinWriteRequest{Kind: joinWriteAdmit, Admit: &JoinAdmitCommand{NodeID: "s", Role: JoinRoleServer}}},
+		"no admit set": {config.Config{ClusterMaxWorkers: 1}, JoinWriteRequest{Kind: joinWriteAdmit}},
+	} {
+		c.cfg = tc.cfg
+		release, err := c.admitWorkerLimit(context.Background(), tc.req)
+		if err != nil || !c.workerAdmitMu.TryLock() {
+			t.Fatalf("%s: err %v, or the lock was taken", name, err)
+		}
+		c.workerAdmitMu.Unlock()
+		release()
+	}
+}
