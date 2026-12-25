@@ -33,6 +33,21 @@ func TestActionLogNoChangeWritesNoEvent(t *testing.T) {
 	approve.StampUnixNano = t0 + hr
 	propose := putProposal("p2", 0, "file-p2", "console:alice")
 	propose.StampUnixNano = t0
+	// The cut-off shares (#2105): machine writes from the link side, which
+	// no proposer stamps; a stamp that reaches one follows the rule all the
+	// same. The grant is the first entry, so its id is 1, and the first
+	// share issued after it is seq 2.
+	grant := ccCmd(0, false, "", ccGrant(20))
+	cutoff := func(op opCode, holder int, seq uint64) command {
+		sc := CutoffShareCommand{HolderID: csHolder(holder), ShareSeq: seq}
+		if op == opIssueCutoffShare {
+			sc.GatewayID, sc.GrantID, sc.Amount = "gw", 1, csAmount(5, 10000, 20480)
+		}
+		return command{Op: op, CutoffShare: &sc}
+	}
+	window := func(action, reason string) command {
+		return command{Op: opCutoffWindow, CutoffWindow: &CutoffWindowCommand{Action: action, Reason: reason}}
+	}
 	for _, tc := range []struct {
 		name  string
 		setup []command
@@ -75,6 +90,12 @@ func TestActionLogNoChangeWritesNoEvent(t *testing.T) {
 		{name: "brake release", setup: []command{setBrakeCmd(true, BrakeReasonShare, alT0)}, first: releaseBrakeCmd("ravi", "zone lost", alT0)},
 		{name: "create control", first: ccCmd(0, true, "db migration", nil)},
 		{name: "create control conflict", first: ccCmd(0, true, "db migration", nil), retry: ptrCmd(ccCmd(0, true, "another reason", nil))},
+		{name: "cut-off share issue", setup: []command{grant}, first: cutoff(opIssueCutoffShare, 1, 0)},
+		{name: "cut-off share ack", setup: []command{grant, cutoff(opIssueCutoffShare, 1, 0)}, first: cutoff(opAckCutoffShare, 1, 2)},
+		{name: "cut-off share expiry", setup: []command{grant, cutoff(opIssueCutoffShare, 1, 0)}, first: cutoff(opExpireCutoffShare, 1, 2)},
+		{name: "cut-off window open", first: window(cutoffWindowOpen, cutoffOpenMissedSync)},
+		{name: "cut-off window close refused", setup: []command{grant, cutoff(opIssueCutoffShare, 1, 0), cutoff(opExpireCutoffShare, 1, 2)},
+			first: cutoff(opIssueCutoffShare, 2, 0), retry: ptrCmd(window(cutoffWindowClose, ""))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := newALApplier(t)
@@ -169,6 +190,8 @@ var actionLogOpAnswers = map[string][]any{
 	"opSubCARenewal":          {subCARenewalApplyResult{}},
 	"opSetCellGeneration":     {cellGenerationApplyResult{}},
 	"opSetCreateControl":      {createControlApplyResult{}},
+	"opIssueCutoffShare":      {cutoffShareApplyResult{}}, "opAckCutoffShare": {cutoffShareApplyResult{}},
+	"opExpireCutoffShare": {cutoffShareApplyResult{}}, "opCutoffWindow": {cutoffWindowApplyResult{}},
 
 	// A stamp on opActionLog is never read (recordStampedActionLocked):
 	// the entry is the event.

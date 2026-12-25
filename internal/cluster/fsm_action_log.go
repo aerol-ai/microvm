@@ -285,9 +285,11 @@ type actionLogUnchanged interface {
 }
 
 // The answers that can say "nothing changed". A rollout's refused, noop
-// or existing verdict has Changed false. A create-control change that read an
-// old version (Conflict) has Changed false too. brakeReleaseApplyResult's is in
-// brake.go.
+// or existing verdict has Changed false; so does a create-control change
+// that read an old version (Conflict). The cut-off share ops (#2105) are
+// the link side's machine writes, which no proposer stamps; their
+// refusals, an open of an open window and a refused close answer Changed
+// false all the same. brakeReleaseApplyResult's is in brake.go.
 func (r reassignApplyResult) unchangedForActionLog() bool        { return !r.Changed }
 func (r cellGenerationApplyResult) unchangedForActionLog() bool  { return !r.Changed }
 func (r egressProfileApplyResult) unchangedForActionLog() bool   { return !r.Changed }
@@ -304,6 +306,8 @@ func (r teamQuotaApplyResult) unchangedForActionLog() bool       { return !r.Cha
 func (r warmPoolApplyResult) unchangedForActionLog() bool        { return !r.Changed }
 func (r operatorVersionApplyResult) unchangedForActionLog() bool { return !r.Changed }
 func (r createControlApplyResult) unchangedForActionLog() bool   { return !r.Changed }
+func (r cutoffShareApplyResult) unchangedForActionLog() bool     { return !r.Changed }
+func (r cutoffWindowApplyResult) unchangedForActionLog() bool    { return !r.Changed }
 func (r apiTokenApplyResult) unchangedForActionLog() bool        { return r.Retry }
 func (r joinTokenApplyResult) unchangedForActionLog() bool       { return r.Retry }
 func (r rekeyApplyResult) unchangedForActionLog() bool           { return r.Retry }

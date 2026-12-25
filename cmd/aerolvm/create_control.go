@@ -32,6 +32,28 @@ type createControlStatus struct {
 	At          time.Time       `json:"at"`
 	Link        bool            `json:"link"`
 	Leader      string          `json:"leader,omitempty"`
+	Shares      []struct {
+		State string `json:"state"`
+	} `json:"shares,omitempty"`
+	Outstanding  *createControlOutstanding `json:"outstanding,omitempty"`
+	CutoffWindow *createControlWindow      `json:"cutoff_window,omitempty"`
+}
+
+// createControlOutstanding is the part of the grant that may have been
+// spent (U), and the creates reported with no final outcome yet.
+type createControlOutstanding struct {
+	Sandboxes        int64   `json:"sandboxes"`
+	VCPU             float64 `json:"vcpu"`
+	MemoryMB         int64   `json:"memory_mb"`
+	UnsettledRecords int     `json:"unsettled_records"`
+}
+
+// createControlWindow is the cut-off window, while it is open.
+type createControlWindow struct {
+	SawCut           bool  `json:"saw_cut"`
+	OpenedIndex      int64 `json:"opened_index"`
+	Tombstones       int   `json:"tombstones"`
+	FilterTombstones int64 `json:"filter_tombstones"`
 }
 
 // createControlGrant is the grant's fields the CLI prints.
@@ -154,6 +176,29 @@ func (a *app) printCreateControl(c *commonFlags, raw json.RawMessage) int {
 		grant += " (this cell has no link)"
 	}
 	fmt.Fprintf(w, "cut-off grant: %s\n", grant)
+	if o := st.Outstanding; o != nil {
+		issued, unknown := 0, 0
+		for _, s := range st.Shares {
+			if s.State == "unknown" {
+				unknown++
+			} else {
+				issued++
+			}
+		}
+		fmt.Fprintf(w, "cut-off shares: %d out, %d expired with spend unknown; counted against the grant: %d sandboxes, %g vCPU, %d MB; %d cut-off creates not yet settled\n",
+			issued, unknown, o.Sandboxes, o.VCPU, o.MemoryMB, o.UnsettledRecords)
+	}
+	if cw := st.CutoffWindow; cw != nil {
+		seen := "no cut seen yet"
+		if cw.SawCut {
+			seen = "a cut was seen"
+		}
+		fmt.Fprintf(w, "cut-off window: open since version %d, %s; %d tombstones", cw.OpenedIndex, seen, cw.Tombstones)
+		if cw.FilterTombstones > 0 {
+			fmt.Fprintf(w, ", %d more in the filter", cw.FilterTombstones)
+		}
+		fmt.Fprintln(w)
+	}
 	if st.Version > 0 {
 		fmt.Fprintf(w, "last change: by %s at %s (version %d)\n", st.By, st.At.UTC().Format(time.RFC3339), st.Version)
 	}

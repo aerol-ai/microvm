@@ -1876,6 +1876,12 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 		// a cell's creates, or grant cut-off budget, as a node.
 		return errCreateControlOpNotForwardable
 	}
+	if isCutoffShareOp(cmd.Op) {
+		// Only the leader's share code proposes these, after its own
+		// checks (the grant, the version floor, the holder's session); a
+		// raw forward could hand budget to any holder key.
+		return errCutoffShareOpNotForwardable
+	}
 	if cmd.Op == opSubCARenewal {
 		// Only the leader's renewal code proposes it, after it checks each
 		// certificate against the root and the pins (subca_renewal.go); a
