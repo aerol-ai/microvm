@@ -366,6 +366,18 @@ If more than a share of the workers die at once, or the cluster cannot prove tha
 
 Deleting a node is the best proof that it is gone: its sandboxes move at the next check. `release` frees the nodes held at that moment, by ID; a node cut off after it is held again, and so is a released node that is heard again and then cut off again. It needs an admin who is a named person (an API token or single sign-on, not the shared operator token) and a reason. Both go in the audit log. After the window (5 minutes by default) the released nodes are held again if they are still dead and not yet moved. A second release of the same nodes inside the window changes nothing.
 
+### Pause new creates
+
+You can stop every new create on the whole cluster for a while, for maintenance or an incident. Sandboxes that run keep running, and a create already on its way finishes. A refused create gets `503` with a `Retry-After`, and the caller does not see your reason.
+
+| To do this | Run |
+|---|---|
+| See whether new creates are paused, and who changed it last | `aerolvm create-control` |
+| Stop new creates | `aerolvm create-control pause --reason "database upgrade"` |
+| Let new creates in again | `aerolvm create-control resume` |
+
+This is not the [create policy file](/enterprise/create-policy/), which limits what one create may ask for, and not the brake above, which holds moves when many nodes die. Pause and resume need an admin who is a named person, like a brake release, and go in the audit log with your name. If someone changed the setting while your command ran, it stops and says so: run `aerolvm create-control` to see the new state, then run yours again. Running the same pause or resume twice changes nothing. On a remote cell only Aerol's fleet manager can change it.
+
 ### Add a node
 
 ```bash

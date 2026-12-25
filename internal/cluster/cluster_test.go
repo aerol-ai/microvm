@@ -376,9 +376,15 @@ func testClusterConfig(t *testing.T, nodeID string, bootstrap bool, gossipPeers 
 // with a cleanup that closes it.
 func newTestClusterFromConfig(t *testing.T, cfg config.Config) (*Cluster, func()) {
 	t.Helper()
+	return newTestClusterWithLogger(t, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+}
+
+// newTestClusterWithLogger is newTestClusterFromConfig with the cluster's
+// logger, which Raft's log goes to as well.
+func newTestClusterWithLogger(t *testing.T, cfg config.Config, logger *slog.Logger) (*Cluster, func()) {
+	t.Helper()
 	nodeID := cfg.NodeID
 	testClusterMu.Lock()
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	c, err := New(cfg, logger, nil)
 	testClusterMu.Unlock()
 	if err != nil {

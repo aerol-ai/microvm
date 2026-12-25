@@ -116,15 +116,10 @@ type ClusterReconciler struct {
 	DNS      *EdgeDNSChecker
 	dnsOnce  sync.Once
 
-	// The sub-CA renewal (subca_renewal.go): the last event each cluster
-	// got, so a state is told once, and the last renewal read from a
-	// remote cell.
-	subCAMu      sync.Mutex
-	subCAEvents  map[types.UID]string
-	subCAFetched map[types.UID]subCAFetch
-	// When each node Certificate was last asked to be signed again for a
-	// renewed sub-CA (reissueNodeCerts).
-	subCAReissued map[string]time.Time
+	// The sub-CA renewal's memory of each cluster (subca_renewal.go),
+	// dropped with the cluster (forgetSubCA).
+	subCAMu  sync.Mutex
+	subCAMem map[types.NamespacedName]*subCAMemory
 }
 
 func (r *ClusterReconciler) now() time.Time {
@@ -162,13 +157,13 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err := r.Get(ctx, req.NamespacedName, &c); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.forgetEdge(req.NamespacedName)
-			forgetSubCA(req.NamespacedName)
+			r.forgetSubCA(req.NamespacedName)
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if c.DeletionTimestamp != nil {
 		r.forgetEdge(req.NamespacedName)
-		forgetSubCA(req.NamespacedName)
+		r.forgetSubCA(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
 	why, reason := refuseSpec(&c), "Unsupported"

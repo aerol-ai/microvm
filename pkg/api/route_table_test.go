@@ -113,6 +113,7 @@ var orchestratorRoutes = map[routetable.Listener][]string{
 // customer's cell: a reviewer must see it here.
 var fleetTicketRoutes = map[string]string{
 	"POST /v1/cluster/brake/release":              "cluster.brake-release",
+	"PUT /v1/cluster/create-control":              "cluster.create-control",
 	"POST /v1/cluster/nodes/{id}/cordon":          "node.cordon",
 	"POST /v1/cluster/nodes/{id}/drain":           "node.drain",
 	"POST /v1/cluster/nodes/{id}/evacuate":        "node.evacuate",
@@ -142,6 +143,8 @@ var aerolOnRemoteCellRoutes = []string{
 	"POST /v1/cluster/upgrade/resume",
 	"POST /v1/cluster/upgrade/rollback",
 	"POST /v1/cluster/upgrade/stop",
+	// The create control: the cut-off grant is Aerol's to give.
+	"PUT /v1/cluster/create-control",
 	"PUT /v1/cluster/upgrade/files/{sha256}",
 }
 

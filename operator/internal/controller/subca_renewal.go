@@ -168,6 +168,38 @@ type subCAFetch struct {
 	at  time.Time
 }
 
+// subCAMemory is what the renewal keeps of one cluster between passes.
+// It is keyed by the cluster's name, so it goes when the cluster does
+// (forgetSubCA), and it holds the cluster's UID, so a cluster made again
+// under the same name starts with none: no event it never got counts as
+// told, and no renewal read for the old one stands in.
+type subCAMemory struct {
+	uid types.UID
+	// event names the state the last event told: a state is told once.
+	event string
+	// fetched is the last renewal read from a remote cell.
+	fetched *subCAFetch
+	// reissued is when each node Certificate was last asked to be signed
+	// again for a renewed sub-CA. An entry older than subCAReissue
+	// throttles nothing, so each pass drops those (a node that left).
+	reissued map[string]time.Time
+}
+
+// subCAMemoryLocked is c's memory, made or started again as needed;
+// r.subCAMu is held.
+func (r *ClusterReconciler) subCAMemoryLocked(c *v1.AerolCluster) *subCAMemory {
+	key := types.NamespacedName{Namespace: c.Namespace, Name: c.Name}
+	m := r.subCAMem[key]
+	if m == nil || m.uid != c.UID {
+		if r.subCAMem == nil {
+			r.subCAMem = map[types.NamespacedName]*subCAMemory{}
+		}
+		m = &subCAMemory{uid: c.UID}
+		r.subCAMem[key] = m
+	}
+	return m
+}
+
 // reconcileSubCARenewal runs this cell's half of the renewal. It never
 // fails the pass: a step that did not happen is tried at the next one.
 func (r *ClusterReconciler) reconcileSubCARenewal(ctx context.Context, c *v1.AerolCluster, api AerolAPI) {
@@ -190,11 +222,9 @@ func (r *ClusterReconciler) reconcileSubCARenewal(ctx context.Context, c *v1.Aer
 // the same key again sends nothing.
 func (r *ClusterReconciler) subCAEvent(c *v1.AerolCluster, key, typ, reason, msg string) {
 	r.subCAMu.Lock()
-	if r.subCAEvents == nil {
-		r.subCAEvents = map[types.UID]string{}
-	}
-	same := r.subCAEvents[c.UID] == key
-	r.subCAEvents[c.UID] = key
+	m := r.subCAMemoryLocked(c)
+	same := m.event == key
+	m.event = key
 	r.subCAMu.Unlock()
 	if !same {
 		r.event(c, typ, reason, msg)
@@ -205,10 +235,15 @@ func setSubCANotAfter(c *v1.AerolCluster, t time.Time) {
 	subCANotAfter.WithLabelValues(c.Namespace, c.Name).Set(float64(t.Unix()))
 }
 
-// forgetSubCA drops a cluster's aerolvm_sub_ca_not_after_seconds once it is
-// deleted: a date left behind would page at 30 days for a cell that is gone.
-func forgetSubCA(name types.NamespacedName) {
+// forgetSubCA drops a cluster's aerolvm_sub_ca_not_after_seconds and the
+// renewal's memory of it once it is deleted: a date left behind would page
+// at 30 days for a cell that is gone, and the memory would stay for the
+// life of the operator.
+func (r *ClusterReconciler) forgetSubCA(name types.NamespacedName) {
 	subCANotAfter.DeleteLabelValues(name.Namespace, name.Name)
+	r.subCAMu.Lock()
+	delete(r.subCAMem, name)
+	r.subCAMu.Unlock()
 }
 
 func day(t time.Time) string { return t.UTC().Format("2006-01-02") }
@@ -398,6 +433,14 @@ func (r *ClusterReconciler) reissueNodeCerts(ctx context.Context, c *v1.AerolClu
 		log.FromContext(ctx).Info("read the node certificates for the renewed sub-CA failed; retrying", "err", err.Error())
 		return
 	}
+	r.subCAMu.Lock()
+	m := r.subCAMemoryLocked(c)
+	for name, at := range m.reissued {
+		if r.now().Sub(at) >= subCAReissue {
+			delete(m.reissued, name)
+		}
+	}
+	r.subCAMu.Unlock()
 	var asked []string
 	for i := range list {
 		s := &list[i]
@@ -406,7 +449,7 @@ func (r *ClusterReconciler) reissueNodeCerts(ctx context.Context, c *v1.AerolClu
 			continue
 		}
 		name := NodeCert(s.Labels[LabelNode])
-		ok, err := r.reissue(ctx, c.Namespace, name)
+		ok, err := r.reissue(ctx, c, name)
 		if err != nil {
 			log.FromContext(ctx).Info("ask cert-manager to sign a node certificate again failed; retrying", "certificate", name, "err", err.Error())
 			continue
@@ -471,19 +514,19 @@ func carriesOlderCopy(chain []*x509.Certificate, sub *x509.Certificate) bool {
 	return false
 }
 
-// reissue sets Certificate ns/name's Issuing condition, as cmctl renew
-// does, unless it is issuing already or was asked within subCAReissue.
-func (r *ClusterReconciler) reissue(ctx context.Context, ns, name string) (bool, error) {
-	key := ns + "/" + name
+// reissue sets the Issuing condition of c's node Certificate name, as
+// cmctl renew does, unless it is issuing already or was asked within
+// subCAReissue.
+func (r *ClusterReconciler) reissue(ctx context.Context, c *v1.AerolCluster, name string) (bool, error) {
 	r.subCAMu.Lock()
-	last, ok := r.subCAReissued[key]
+	last, ok := r.subCAMemoryLocked(c).reissued[name]
 	r.subCAMu.Unlock()
 	if ok && r.now().Sub(last) < subCAReissue {
 		return false, nil
 	}
 	cert := &unstructured.Unstructured{}
 	cert.SetGroupVersionKind(certificateGVK)
-	if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, cert); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: name}, cert); err != nil {
 		if apierrors.IsNotFound(err) {
 			return false, nil // the node is going; its Secret goes with it
 		}
@@ -512,10 +555,11 @@ func (r *ClusterReconciler) reissue(ctx context.Context, ns, name string) (bool,
 		return false, err
 	}
 	r.subCAMu.Lock()
-	if r.subCAReissued == nil {
-		r.subCAReissued = map[string]time.Time{}
+	m := r.subCAMemoryLocked(c)
+	if m.reissued == nil {
+		m.reissued = map[string]time.Time{}
 	}
-	r.subCAReissued[key] = r.now()
+	m.reissued[name] = r.now()
 	r.subCAMu.Unlock()
 	return true, nil
 }
@@ -735,9 +779,9 @@ func verifyUnderRoots(roots *x509.CertPool, chain []*x509.Certificate, now time.
 // only looks for a renewal it installed but could not close.
 func (r *ClusterReconciler) readSubCARenewal(ctx context.Context, c *v1.AerolCluster, api AerolAPI, fresh bool) (*subcawire.Renewal, error) {
 	r.subCAMu.Lock()
-	last, ok := r.subCAFetched[c.UID]
+	last := r.subCAMemoryLocked(c).fetched
 	r.subCAMu.Unlock()
-	if !fresh && ok && r.now().Sub(last.at) < subCARead {
+	if !fresh && last != nil && r.now().Sub(last.at) < subCARead {
 		return last.rec, nil
 	}
 	rec, err := api.SubCARenewal(ctx)
@@ -751,10 +795,7 @@ func (r *ClusterReconciler) readSubCARenewal(ctx context.Context, c *v1.AerolClu
 func (r *ClusterReconciler) rememberSubCA(c *v1.AerolCluster, rec *subcawire.Renewal) {
 	r.subCAMu.Lock()
 	defer r.subCAMu.Unlock()
-	if r.subCAFetched == nil {
-		r.subCAFetched = map[types.UID]subCAFetch{}
-	}
-	r.subCAFetched[c.UID] = subCAFetch{rec: rec, at: r.now()}
+	r.subCAMemoryLocked(c).fetched = &subCAFetch{rec: rec, at: r.now()}
 }
 
 func pinned(list []string, hash string) bool {
