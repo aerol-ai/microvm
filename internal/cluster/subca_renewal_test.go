@@ -217,6 +217,7 @@ func TestSubCARenewalOnOneNodeCluster(t *testing.T) {
 
 	// Requests the leader refuses before it writes anything.
 	otherKey := subCAKey(t)
+	other := newSubCAPKI(t)
 	for _, tc := range []struct {
 		name   string
 		req    subcawire.RequestBody
@@ -227,6 +228,9 @@ func TestSubCARenewalOnOneNodeCluster(t *testing.T) {
 		{"no current certificate", subcawire.RequestBody{CSR: p.csr(t, p.subKey)}, http.StatusBadRequest, "bad_request"},
 		{"a CSR on another key", subcawire.RequestBody{CSR: p.csr(t, otherKey), Current: current}, http.StatusUnprocessableEntity, subcawire.ErrCodeRefused},
 		{"a current certificate from another root", subcawire.RequestBody{CSR: p.csr(t, p.subKey), Current: subCAPEM(newSubCAPKI(t).sub)}, http.StatusUnprocessableEntity, subcawire.ErrCodeRefused},
+		// A well-formed request for a CA this cell does not use: the CSR
+		// is on that CA's own key, so only checkCurrent can refuse it.
+		{"another CA, on its own key", subcawire.RequestBody{CSR: other.csr(t, other.subKey), Current: subCAPEM(other.sub, other.root)}, http.StatusUnprocessableEntity, subcawire.ErrCodeRefused},
 	} {
 		_, _, err := c.RequestSubCARenewal(ctx, "pat:op", tc.req)
 		if s, code := subCAErr(err); s != tc.status || code != tc.code {
