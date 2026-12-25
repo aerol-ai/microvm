@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"reflect"
-	"runtime"
 	"testing"
 	"time"
 
@@ -129,16 +128,11 @@ func TestCutoffTombstoneFilter(t *testing.T) {
 		f.mu.Unlock()
 		return f
 	}
-	var before runtime.MemStats
-	runtime.GC()
-	runtime.ReadMemStats(&before)
+	before := csLiveHeap()
 	a := open()
 	csFillTombstones(a, 0, cutoffTombstoneExactCap)
-	var after runtime.MemStats
-	runtime.GC()
-	runtime.ReadMemStats(&after)
 	t.Logf("heap for %d exact tombstones (ids of 19 bytes, as DeterministicSandboxID makes, tenants of 32): %.1f MiB", cutoffTombstoneExactCap,
-		float64(after.HeapAlloc-before.HeapAlloc)/(1<<20))
+		float64(csLiveHeap()-before)/(1<<20))
 	if a.cutoff.window.filter != nil {
 		t.Fatal("the filter is in use before the exact set is full")
 	}

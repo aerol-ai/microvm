@@ -169,7 +169,7 @@ func cutoffRecordKey(sandboxID, incarnationID string) string {
 // CutoffShareCommand carries the share ops. An issue names the holder,
 // its gateway, the grant (GrantID) and the leader's target amount; an ack
 // and an expiry name the holder and the share (ShareSeq), and an ack the
-// records made from it. Final marks a gateway's return on shutdown.
+// records made from it. A return on shutdown is an ack like any other.
 type CutoffShareCommand struct {
 	HolderID  string              `json:"holder_id"`
 	GatewayID string              `json:"gateway_id,omitempty"`
@@ -177,7 +177,6 @@ type CutoffShareCommand struct {
 	ShareSeq  uint64              `json:"share_seq,omitempty"`
 	Amount    CutoffAmount        `json:"amount,omitzero"`
 	Records   []CutoffShareRecord `json:"records,omitempty"`
-	Final     bool                `json:"final,omitempty"`
 }
 
 // Why a share op changed nothing. Each is judged in log order from the

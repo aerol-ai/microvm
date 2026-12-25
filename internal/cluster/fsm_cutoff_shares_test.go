@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -550,4 +551,62 @@ func csCloses(key string) int64 {
 		return 0
 	}
 	return v.Value()
+}
+
+// csLiveHeap is the live heap. It collects twice: the first collection
+// moves sync.Pool caches (json's encoder buffers among them) to the
+// victim cache and only the second frees them, so a pooled buffer is not
+// counted on one side of a difference only.
+func csLiveHeap() int64 {
+	runtime.GC()
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return int64(m.HeapAlloc)
+}
+
+// TestCutoffShareAckAtSize: one share of 100,000 sandboxes, spent in full
+// and returned in one ack, lands whole. It logs what that costs, since an
+// ack is one Raft entry and unsettled lives on every server: the entry's
+// bytes per record and the heap per unsettled record.
+func TestCutoffShareAckAtSize(t *testing.T) {
+	const n = 100_000
+	h := newCSFSM(t)
+	if _, ok := h.apply(ccCmd(0, false, "", &CutoffGrant{DataPlane: "dp-eu", Sandboxes: n, VCPU: 2 * n, MemoryMB: 2048 * n,
+		LifeSeconds: 3600})).(createControlApplyResult); !ok {
+		t.Fatal("the grant did not apply")
+	}
+	gid := h.f.createControlRecord().GrantID
+	share := h.issue(1, gid, csAmount(n, 2000*n, 2048*n))
+	if !share.Changed || share.Share.Amount.Sandboxes != n {
+		t.Fatalf("issue = %+v", share)
+	}
+	// Ids as the cluster makes them: "sb-" and 16 hex; an incarnation of
+	// 32 hex; a worker's node id.
+	recs := make([]CutoffShareRecord, n)
+	for i := range recs {
+		recs[i] = CutoffShareRecord{SandboxID: fmt.Sprintf("sb-%016x", i), IncarnationID: fmt.Sprintf("%032x", i),
+			WorkerID: fmt.Sprintf("wkr-%016x", i%64), Amount: csAmount(1, 2000, 2048)}
+	}
+	ack := CutoffShareCommand{HolderID: csHolder(1), ShareSeq: share.Share.ShareSeq, Records: recs}
+	payload, err := encodeCommand(command{Op: opAckCutoffShare, CutoffShare: &ack})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The records and the entry stay live across both reads, so the
+	// difference is what the apply keeps: unsettled and its strings.
+	before := csLiveHeap()
+	start := time.Now()
+	res := h.f.Apply(&raft.Log{Index: h.index + 1, Data: payload})
+	took := time.Since(start)
+	kept := csLiveHeap() - before
+	runtime.KeepAlive(recs)
+	runtime.KeepAlive(payload)
+	h.index++
+	h.checkLedger()
+	if r, ok := res.(cutoffShareApplyResult); !ok || !r.Changed || len(h.ledger().unsettled) != n || h.ledger().outstanding != csAmount(n, 2000*n, 2048*n) {
+		t.Fatalf("ack = %+v; %d unsettled, U = %+v", res, len(h.ledger().unsettled), h.ledger().outstanding)
+	}
+	t.Logf("an ack of %d records: a %.1f MiB entry (%d bytes a record), applied in %v; unsettled heap %.1f MiB (%d bytes a record)",
+		n, float64(len(payload))/(1<<20), len(payload)/n, took.Round(time.Millisecond), float64(kept)/(1<<20), kept/n)
 }

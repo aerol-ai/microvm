@@ -123,7 +123,7 @@ func csRunModel(t *testing.T, seed uint64, seen map[string]int) {
 			}
 			g.dead = true // "returned" is on disk before the ack is sent
 			cmd = command{Op: opAckCutoffShare, CutoffShare: &CutoffShareCommand{HolderID: csHolder(g.holder), ShareSeq: g.share.ShareSeq,
-				Records: append([]CutoffShareRecord(nil), g.spent...), Final: rng.IntN(2) == 0}}
+				Records: append([]CutoffShareRecord(nil), g.spent...)}}
 		case kind < 72: // the pod is replaced; a crash returns nothing
 			gws[rng.IntN(pods)] = &csModelGateway{holder: nextHolder}
 			nextHolder++
