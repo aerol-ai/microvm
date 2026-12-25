@@ -204,7 +204,8 @@ func TestCutoffShareAck(t *testing.T) {
 	if want := before.sub(a.Amount).add(csAmount(2, 3000, 1536)); l.outstanding != want {
 		t.Fatalf("U after the ack = %+v, want %+v", l.outstanding, want)
 	}
-	if u := l.unsettled[cutoffRecordKey("sb-2", "inc-sb-2")]; u.HolderID != a.HolderID || u.ShareSeq != a.ShareSeq || u.GatewayID != "gw-1" || u.WorkerID != "w1" {
+	if u := l.unsettled[cutoffRecordKey("sb-2", "inc-sb-2")]; u.HolderID != a.HolderID || u.ShareSeq != a.ShareSeq || u.WorkerID != "w1" ||
+		u.SandboxID != "sb-2" || u.IncarnationID != "inc-sb-2" {
 		t.Fatalf("unsettled record = %+v", u)
 	}
 	if !l.window.open || !l.window.sawCut || l.window.openedIndex != h.index {
@@ -565,48 +566,84 @@ func csLiveHeap() int64 {
 	return int64(m.HeapAlloc)
 }
 
-// TestCutoffShareAckAtSize: one share of 100,000 sandboxes, spent in full
-// and returned in one ack, lands whole. It logs what that costs, since an
-// ack is one Raft entry and unsettled lives on every server: the entry's
-// bytes per record and the heap per unsettled record.
-func TestCutoffShareAckAtSize(t *testing.T) {
-	const n = 100_000
+// TestCutoffSharesAtSize: a share is capped at maxCutoffShareSandboxes,
+// with vCPU and memory lowered by the same ratio, so the ack that returns
+// it (one Raft entry) stays small. A grant of ten shares goes out to ten
+// holders, all under U <= grant, and comes back in ten acks. It logs what
+// that costs, since unsettled lives on every server: the largest entry,
+// and the heap each unsettled record keeps.
+func TestCutoffSharesAtSize(t *testing.T) {
+	const holders, perShare = 10, maxCutoffShareSandboxes
+	const n = holders * perShare
 	h := newCSFSM(t)
 	if _, ok := h.apply(ccCmd(0, false, "", &CutoffGrant{DataPlane: "dp-eu", Sandboxes: n, VCPU: 2 * n, MemoryMB: 2048 * n,
 		LifeSeconds: 3600})).(createControlApplyResult); !ok {
 		t.Fatal("the grant did not apply")
 	}
 	gid := h.f.createControlRecord().GrantID
-	share := h.issue(1, gid, csAmount(n, 2000*n, 2048*n))
-	if !share.Changed || share.Share.Amount.Sandboxes != n {
-		t.Fatalf("issue = %+v", share)
+	full := csAmount(perShare, 2000*perShare, 2048*perShare)
+
+	// At the cap, a share is taken as asked.
+	if r := h.issue(1, gid, full); !r.Changed || r.Share.Amount != full {
+		t.Fatalf("a share at the cap = %+v", r)
 	}
-	// Ids as the cluster makes them: "sb-" and 16 hex; an incarnation of
-	// 32 hex; a worker's node id.
-	recs := make([]CutoffShareRecord, n)
-	for i := range recs {
-		recs[i] = CutoffShareRecord{SandboxID: fmt.Sprintf("sb-%016x", i), IncarnationID: fmt.Sprintf("%032x", i),
-			WorkerID: fmt.Sprintf("wkr-%016x", i%64), Amount: csAmount(1, 2000, 2048)}
+	// Above it, every resource is lowered by the same ratio, rounded down:
+	// 15,000 sandboxes, 30,000 vCPU and 30,720,001 MB become 10,000,
+	// 20,000 and 20,480,000.
+	if r := h.issue(2, gid, csAmount(15_000, 30_000_000, 30_720_001)); !r.Changed || r.Share.Amount != full {
+		t.Fatalf("a share above the cap = %+v", r)
 	}
-	ack := CutoffShareCommand{HolderID: csHolder(1), ShareSeq: share.Share.ShareSeq, Records: recs}
-	payload, err := encodeCommand(command{Op: opAckCutoffShare, CutoffShare: &ack})
-	if err != nil {
-		t.Fatal(err)
+	for i := 3; i <= holders; i++ {
+		if r := h.issue(i, gid, csAmount(15_000, 30_000_000, 30_720_000)); !r.Changed || r.Share.Amount != full {
+			t.Fatalf("share %d = %+v", i, r)
+		}
 	}
-	// The records and the entry stay live across both reads, so the
-	// difference is what the apply keeps: unsettled and its strings.
+	grant := csAmount(n, 2000*n, 2048*n)
+	if u := h.ledger().outstanding; u != grant {
+		t.Fatalf("U after ten shares = %+v, want the grant %+v", u, grant)
+	}
+	if r := h.issue(holders+1, gid, full); r.Changed || r.Refused != cutoffRefusedNoRoom {
+		t.Fatalf("an issue past the grant = %+v", r)
+	}
+
+	// Every holder returns its share spent in full. Ids as the cluster
+	// makes them: "sb-" and 16 hex; an incarnation of 32 hex; a worker's
+	// node id, 64 workers.
+	payloads := make([][]byte, holders)
+	for hi := range payloads {
+		recs := make([]CutoffShareRecord, perShare)
+		for i := range recs {
+			id := hi*perShare + i
+			recs[i] = CutoffShareRecord{SandboxID: fmt.Sprintf("sb-%016x", id), IncarnationID: fmt.Sprintf("%032x", id),
+				WorkerID: fmt.Sprintf("wkr-%016x", id%64), Amount: csAmount(1, 2000, 2048)}
+		}
+		ack := CutoffShareCommand{HolderID: csHolder(hi + 1), ShareSeq: h.ledger().issued[csHolder(hi+1)].ShareSeq, Records: recs}
+		var err error
+		if payloads[hi], err = encodeCommand(command{Op: opAckCutoffShare, CutoffShare: &ack}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The entries stay live across both reads, so the difference is what
+	// the applies keep: unsettled and its strings.
+	var largest int
+	var slowest time.Duration
 	before := csLiveHeap()
-	start := time.Now()
-	res := h.f.Apply(&raft.Log{Index: h.index + 1, Data: payload})
-	took := time.Since(start)
-	kept := csLiveHeap() - before
-	runtime.KeepAlive(recs)
-	runtime.KeepAlive(payload)
-	h.index++
-	h.checkLedger()
-	if r, ok := res.(cutoffShareApplyResult); !ok || !r.Changed || len(h.ledger().unsettled) != n || h.ledger().outstanding != csAmount(n, 2000*n, 2048*n) {
-		t.Fatalf("ack = %+v; %d unsettled, U = %+v", res, len(h.ledger().unsettled), h.ledger().outstanding)
+	for _, p := range payloads {
+		start := time.Now()
+		res := h.f.Apply(&raft.Log{Index: h.index + 1, Data: p})
+		slowest = max(slowest, time.Since(start))
+		h.index++
+		largest = max(largest, len(p))
+		if r, ok := res.(cutoffShareApplyResult); !ok || !r.Changed {
+			t.Fatalf("ack = %+v", res)
+		}
 	}
-	t.Logf("an ack of %d records: a %.1f MiB entry (%d bytes a record), applied in %v; unsettled heap %.1f MiB (%d bytes a record)",
-		n, float64(len(payload))/(1<<20), len(payload)/n, took.Round(time.Millisecond), float64(kept)/(1<<20), kept/n)
+	kept := csLiveHeap() - before
+	runtime.KeepAlive(payloads)
+	h.checkLedger()
+	if l := h.ledger(); len(l.unsettled) != n || len(l.issued) != 0 || l.outstanding != grant {
+		t.Fatalf("after the acks: %d unsettled, %d issued, U = %+v", len(l.unsettled), len(l.issued), l.outstanding)
+	}
+	t.Logf("%d acks of %d records: the largest entry %.2f MiB (%d bytes a record), the slowest apply %v; unsettled heap for %d records %.1f MiB (%d bytes a record)",
+		holders, perShare, float64(largest)/(1<<20), largest/perShare, slowest.Round(time.Millisecond), n, float64(kept)/(1<<20), kept/n)
 }

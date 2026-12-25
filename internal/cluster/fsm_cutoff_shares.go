@@ -52,6 +52,12 @@ const (
 	maxCutoffGatewayIDLen   = 253
 	maxCutoffRecordIDLen    = 256
 	maxCutoffRecordMilliCPU = maxCutoffGrantVCPU * 1000
+
+	// maxCutoffShareSandboxes caps one share. An ack carries every record
+	// of its share in one Raft entry, about 184 bytes a record, so at this
+	// cap the entry stays under 2 MiB (TestCutoffSharesAtSize); with no cap
+	// a share could be most of a 1,000,000-sandbox grant, a 175 MiB entry.
+	maxCutoffShareSandboxes = 10_000
 )
 
 var (
@@ -154,16 +160,36 @@ type CutoffShareRecord struct {
 }
 
 // CutoffUnsettledRecord is a record an ack reported, with the share it
-// was made from, until it has a final outcome.
+// was made from (2.2: holder and share_seq), until it has a final outcome.
 type CutoffUnsettledRecord struct {
 	CutoffShareRecord
-	HolderID  string `json:"holder_id"`
-	GatewayID string `json:"gateway_id"`
-	ShareSeq  uint64 `json:"share_seq"`
+	HolderID string `json:"holder_id"`
+	ShareSeq uint64 `json:"share_seq"`
 }
 
 func cutoffRecordKey(sandboxID, incarnationID string) string {
 	return sandboxID + "\x00" + incarnationID
+}
+
+// cutoffUnsettledEntry is an unsettled record and its map key, with one
+// string allocation: the key holds both ids, and the record's ids are
+// slices of it. ids interns worker and holder ids, which a few nodes share
+// across many records. unsettled can hold a grant's worth of records on
+// every server until they settle, so its bytes per record matter
+// (TestCutoffSharesAtSize).
+func cutoffUnsettledEntry(r CutoffShareRecord, holderID string, shareSeq uint64, ids map[string]string) (string, CutoffUnsettledRecord) {
+	key := cutoffRecordKey(r.SandboxID, r.IncarnationID)
+	r.SandboxID, r.IncarnationID = key[:len(r.SandboxID)], key[len(r.SandboxID)+1:]
+	r.WorkerID = cutoffIntern(ids, r.WorkerID)
+	return key, CutoffUnsettledRecord{CutoffShareRecord: r, HolderID: cutoffIntern(ids, holderID), ShareSeq: shareSeq}
+}
+
+func cutoffIntern(ids map[string]string, s string) string {
+	if v, ok := ids[s]; ok {
+		return v
+	}
+	ids[s] = s
+	return s
 }
 
 // CutoffShareCommand carries the share ops. An issue names the holder,
@@ -305,6 +331,14 @@ func (f *placementFSM) issueCutoffShareLocked(c CutoffShareCommand, index uint64
 		return cutoffShareApplyResult{Refused: cutoffRefusedHolderHasShare, Share: held}
 	}
 	amount := c.Amount.min(grantAmount(*cc.Grant).sub(l.outstanding))
+	if amount.Sandboxes > maxCutoffShareSandboxes {
+		// vCPU and memory are lowered by the same ratio, so a capped share
+		// does not hold budget its sandboxes cannot use. Integer math, as
+		// U is; amounts are at most a grant's, so nothing overflows.
+		amount = CutoffAmount{Sandboxes: maxCutoffShareSandboxes,
+			MilliCPU: amount.MilliCPU * maxCutoffShareSandboxes / amount.Sandboxes,
+			MemoryMB: amount.MemoryMB * maxCutoffShareSandboxes / amount.Sandboxes}
+	}
 	if !amount.usable() {
 		return cutoffShareApplyResult{Refused: cutoffRefusedNoRoom}
 	}
@@ -351,9 +385,10 @@ func (f *placementFSM) ackCutoffShareLocked(c CutoffShareCommand, index uint64) 
 		if l.unsettled == nil {
 			l.unsettled = make(map[string]CutoffUnsettledRecord, len(c.Records))
 		}
+		ids := make(map[string]string)
 		for _, r := range c.Records {
-			l.unsettled[cutoffRecordKey(r.SandboxID, r.IncarnationID)] = CutoffUnsettledRecord{CutoffShareRecord: r,
-				HolderID: share.HolderID, GatewayID: share.GatewayID, ShareSeq: share.ShareSeq}
+			key, u := cutoffUnsettledEntry(r, share.HolderID, share.ShareSeq, ids)
+			l.unsettled[key] = u
 		}
 		f.cutoffSawCutLocked(index)
 	}
@@ -508,12 +543,14 @@ func (f *placementFSM) cutoffSnapshotLocked() *cutoffLedgerSnapshot {
 		s.Unknown = append(s.Unknown, sh)
 	}
 	sort.Slice(s.Unknown, func(i, j int) bool { return s.Unknown[i].ShareSeq < s.Unknown[j].ShareSeq })
+	s.Unsettled = make([]CutoffUnsettledRecord, 0, len(l.unsettled))
 	for _, r := range l.unsettled {
 		s.Unsettled = append(s.Unsettled, r)
 	}
+	// By (id, incarnation), with no key built per comparison.
 	sort.Slice(s.Unsettled, func(i, j int) bool {
-		return cutoffRecordKey(s.Unsettled[i].SandboxID, s.Unsettled[i].IncarnationID) <
-			cutoffRecordKey(s.Unsettled[j].SandboxID, s.Unsettled[j].IncarnationID)
+		a, b := &s.Unsettled[i], &s.Unsettled[j]
+		return a.SandboxID < b.SandboxID || a.SandboxID == b.SandboxID && a.IncarnationID < b.IncarnationID
 	})
 	return s
 }
@@ -538,11 +575,13 @@ func (f *placementFSM) restoreCutoffLocked(s *cutoffLedgerSnapshot) {
 			l.unknown[sh.ShareSeq] = sh
 			l.outstanding = l.outstanding.add(sh.Amount)
 		}
+		ids := make(map[string]string)
 		for _, r := range s.Unsettled {
 			if l.unsettled == nil {
 				l.unsettled = make(map[string]CutoffUnsettledRecord, len(s.Unsettled))
 			}
-			l.unsettled[cutoffRecordKey(r.SandboxID, r.IncarnationID)] = r
+			key, u := cutoffUnsettledEntry(r.CutoffShareRecord, r.HolderID, r.ShareSeq, ids)
+			l.unsettled[key] = u
 			l.outstanding = l.outstanding.add(r.Amount)
 		}
 		f.restoreCutoffWindowLocked(s.Window)
