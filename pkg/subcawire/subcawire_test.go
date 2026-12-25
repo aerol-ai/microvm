@@ -399,6 +399,10 @@ func TestStranded(t *testing.T) {
 	unkeyedRoot := *p.root
 	unkeyedRoot.SubjectKeyId = nil
 	noAKID := sign(t, subTemplate(2, time.Now().Add(30*24*time.Hour), nil), &unkeyedRoot, &p.subKey.PublicKey, p.rootKey)
+	// Another root with no subject key ID either: its certificates carry
+	// no authority key ID, so only the issuer's name tells it apart.
+	elsewhereUnkeyed := *elsewhere
+	elsewhereUnkeyed.SubjectKeyId = nil
 
 	csrPEM := pemOf("CERTIFICATE REQUEST", p.csr.Raw)
 	pending := Renewal{ID: "r", CSR: csrPEM, Current: pemOf("CERTIFICATE", p.sub.Raw)}
@@ -435,6 +439,12 @@ func TestStranded(t *testing.T) {
 		{"pending, another root's name", pending, sign(t, subTemplate(5, time.Now().Add(20*24*time.Hour), nil), elsewhere, &p.subKey.PublicKey, elsewhereKey), true},
 		{"pending, another root under the same name", pending, sign(t, subTemplate(5, time.Now().Add(20*24*time.Hour), nil), sameName.root, &p.subKey.PublicKey, sameName.rootKey), true},
 		{"pending, no authority key ID to tell another root by", unkeyed, sign(t, subTemplate(5, time.Now().Add(20*24*time.Hour), nil), sameName.root, &p.subKey.PublicKey, sameName.rootKey), false},
+		// Neither side has an authority key ID: the issuer's name alone
+		// says this is another root (#2151 a).
+		{"pending, another root's name, no authority key IDs", unkeyed, sign(t, subTemplate(5, time.Now().Add(20*24*time.Hour), nil), &elsewhereUnkeyed, &p.subKey.PublicKey, elsewhereKey), true},
+		// Only the record's current certificate has an authority key ID:
+		// one side alone tells nothing, and the same root signed both (#2151 b).
+		{"pending, the Secret's certificate has no authority key ID", pending, sign(t, subTemplate(5, time.Now().Add(20*24*time.Hour), nil), &unkeyedRoot, &p.subKey.PublicKey, p.rootKey), false},
 		{"signed, its own current", withCert, p.sub, false},
 		{"signed, its own current, the certificate refused against it", wider, p.sub, false},
 		{"signed, the refused certificate against one made by hand", wider, handMade, true},

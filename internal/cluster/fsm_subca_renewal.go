@@ -48,11 +48,11 @@ const (
 // and the current certificate; sign carries the certificate; installed
 // only the ID.
 //
-// Replaces, on a request, names the open renewal it replaces: one made for
-// a certificate the cell's CA Secret no longer holds, which can never be
-// installed and would block every renewal after it. The apply replaces
-// that record only while it is still the open one, so a replay, or a
-// proposal that crossed another step, changes nothing.
+// Replaces, on a request, names the open renewal it replaces: one that
+// cannot be installed over the certificate now in the cell's CA Secret
+// (subcawire.Stranded), which would block every renewal after it. The
+// apply replaces that record only while it is still the open one, so a
+// replay, or a proposal that crossed another step, changes nothing.
 type SubCARenewalStep struct {
 	Step        string `json:"step"`
 	ID          string `json:"id"`
