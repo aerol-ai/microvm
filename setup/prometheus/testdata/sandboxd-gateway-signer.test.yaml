@@ -1,5 +1,6 @@
-# promtool unit tests for SandboxdGatewaySignerReset and
-# SandboxdGatewayKeysRefused (sandboxd-alerts.yml, BYOC Phase 4b): the
+# promtool unit tests for SandboxdGatewaySignerReset,
+# SandboxdGatewayKeysRefused (sandboxd-alerts.yml, BYOC Phase 4b) and
+# SandboxdTokenRecordRefused (Phase 4i): the
 # first reset or refusal on a node fires within 15 minutes, though its
 # series is born at 1 where increase() sees no rise; a later one fires
 # through increase(); a flat counter does not. alerts_test.go runs them
@@ -79,7 +80,7 @@ tests:
               key: unverified
             exp_annotations:
               summary: "a node refused the gateways' signed keys (unverified)"
-              description: "w1:8080 refused sandbox token key entries (unverified): the data ring did not sign them, or two keys share one key id. Nobody but the gateways can add a key that verifies, so treat an unverified entry as a security incident until a ring rotation step done out of order is ruled out."
+              description: "w1:8080 refused the gateways' signed key entries or revoked-token list (unverified). unverified: the data ring did not sign them. conflict: two keys share one key id. revoked_overflow: its list of revoked API tokens was full, so it dropped the ones that expire soonest, and those tokens work on this node again. Nobody but the gateways can sign an entry or a list that verifies, so treat an unverified one as a security incident until a ring rotation step done out of order is ruled out."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-keys-refused"
       - eval_time: 30m
         alertname: SandboxdGatewayKeysRefused
@@ -104,5 +105,117 @@ tests:
               key: conflict
             exp_annotations:
               summary: "a node refused the gateways' signed keys (conflict)"
-              description: "w2:8080 refused sandbox token key entries (conflict): the data ring did not sign them, or two keys share one key id. Nobody but the gateways can add a key that verifies, so treat an unverified entry as a security incident until a ring rotation step done out of order is ruled out."
+              description: "w2:8080 refused the gateways' signed key entries or revoked-token list (conflict). unverified: the data ring did not sign them. conflict: two keys share one key id. revoked_overflow: its list of revoked API tokens was full, so it dropped the ones that expire soonest, and those tokens work on this node again. Nobody but the gateways can sign an entry or a list that verifies, so treat an unverified one as a security incident until a ring rotation step done out of order is ruled out."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-keys-refused"
+
+  # SandboxdTokenRecordRefused (Phase 4i). The first refused record on a
+  # worker fires at once, and clears once the series is 15 minutes old.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_token_record_refused_total{instance="w3:8080",job="sandboxd",key="unsigned"}'
+        values: '_x9 1x30'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SandboxdTokenRecordRefused
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SandboxdTokenRecordRefused
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "w3:8080"
+              key: unsigned
+            exp_annotations:
+              summary: "a node refused API token records the cell served (unsigned)"
+              description: "w3:8080 refused API token records the cell served (unsigned): no gateway signed them as they stand, or they were signed for another cell. Callers with those tokens get 401 on this node. Only the orchestrator serves the token list, so treat it as a security incident unless the runbook's known cause applies."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-record-refused"
+      - eval_time: 30m
+        alertname: SandboxdTokenRecordRefused
+        exp_alerts: []
+
+  # A revoked token the cell still serves is the customer's own revoke:
+  # never paged, new or rising.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_token_record_refused_total{instance="w5:8080",job="sandboxd",key="revoked"}'
+        values: '_x9 1x20 2+1x30'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: SandboxdTokenRecordRefused
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: SandboxdTokenRecordRefused
+        exp_alerts: []
+
+  # A later refusal fires through increase().
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_token_record_refused_total{instance="w4:8080",job="sandboxd",key="unknown_key"}'
+        values: '2x30 3x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: SandboxdTokenRecordRefused
+        exp_alerts: []
+      - eval_time: 33m
+        alertname: SandboxdTokenRecordRefused
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "w4:8080"
+              key: unknown_key
+            exp_annotations:
+              summary: "a node refused API token records the cell served (unknown_key)"
+              description: "w4:8080 refused API token records the cell served (unknown_key): no gateway signed them as they stand, or they were signed for another cell. Callers with those tokens get 401 on this node. Only the orchestrator serves the token list, so treat it as a security incident unless the runbook's known cause applies."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-record-refused"
+
+  # SandboxdTokenRecordsUnchecked: a node that has read no approval key or
+  # no signed revoked list refuses as an outage. It never pages as a bad
+  # record, and fires only once refusals last five minutes.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_token_record_refused_total{instance="w6:8080",job="sandboxd",key="no_revoked_list"}'
+        values: '0x5 1+1x30'
+      - series: 'aerolvm_token_record_refused_total{instance="w7:8080",job="sandboxd",key="no_keys"}'
+        values: '0x5 1x30'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SandboxdTokenRecordsUnchecked
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SandboxdTokenRecordRefused
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SandboxdTokenRecordsUnchecked
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "w6:8080"
+              key: no_revoked_list
+            exp_annotations:
+              summary: "a node cannot check API token records (no_revoked_list)"
+              description: "w6:8080 refused API token records it could not check (no_revoked_list): it has read no approval key, or no signed revoked-token list, from the gateways since it started. It fails closed, so callers with API tokens get 401 on this node until a gateway answers it. This is an outage, not a security incident."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "w7:8080"
+              key: no_keys
+            exp_annotations:
+              summary: "a node cannot check API token records (no_keys)"
+              description: "w7:8080 refused API token records it could not check (no_keys): it has read no approval key, or no signed revoked-token list, from the gateways since it started. It fails closed, so callers with API tokens get 401 on this node until a gateway answers it. This is an outage, not a security incident."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
+      - eval_time: 30m
+        alertname: SandboxdTokenRecordsUnchecked
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "w6:8080"
+              key: no_revoked_list
+            exp_annotations:
+              summary: "a node cannot check API token records (no_revoked_list)"
+              description: "w6:8080 refused API token records it could not check (no_revoked_list): it has read no approval key, or no signed revoked-token list, from the gateways since it started. It fails closed, so callers with API tokens get 401 on this node until a gateway answers it. This is an outage, not a security incident."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"

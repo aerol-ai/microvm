@@ -1,18 +1,23 @@
 package service
 
 import (
+	"cmp"
 	"context"
+	"crypto"
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"expvar"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/gatewaysigner"
+	"github.com/aerol-ai/microvm/internal/identity"
 	"github.com/aerol-ai/microvm/pkg/sandboxtoken"
 	"github.com/aerol-ai/microvm/pkg/secrets"
 	"github.com/aerol-ai/microvm/pkg/signedkey"
@@ -95,10 +100,15 @@ var (
 // gatewayKeysCluster is a remote data node's cluster (cluster.Agent).
 type gatewayKeysCluster interface {
 	FetchGatewayKeys(context.Context) (cluster.GatewayKeys, error)
-	FetchGatewayKeysFromGateways(context.Context) (cluster.GatewayKeys, error)
+	FetchGatewayKeysFromGateways(context.Context, string) (cluster.GatewayKeysAnswer, error)
 	PublishGatewayKeys(context.Context, cluster.GatewayKeys) (cluster.GatewayKeys, error)
 	SignSandboxTokenAtGateway(context.Context, cluster.SandboxTokenSignRequest) (cluster.SandboxTokenSignResponse, error)
 }
+
+// The service finds these methods by a type assertion, so a signature
+// that drifts would turn gateway signing off with no build error: every
+// test cluster is a fake.
+var _ gatewayKeysCluster = (*cluster.Agent)(nil)
 
 // gatewaySigningState is a remote data node's side of it.
 type gatewaySigningState struct {
@@ -153,9 +163,9 @@ func (s *Service) SetGatewaySigner(g *gatewaysigner.Signer) {
 	st.signer = g
 	if m := st.mirror; m != nil {
 		m.mu.Lock()
-		m.own = nil
+		m.own, m.ownRevoked = nil, nil
 		if g != nil {
-			m.own = g.Entries
+			m.own, m.ownRevoked = g.Entries, g.RevokedSince
 		}
 		m.mu.Unlock()
 	}
@@ -179,7 +189,7 @@ func (s *Service) gatewayMirror() *gatewayKeyMirror {
 			m.cell, m.gateways = c.FetchGatewayKeys, c.FetchGatewayKeysFromGateways
 		}
 		if g := st.signer; g != nil {
-			m.own = g.Entries
+			m.own, m.ownRevoked = g.Entries, g.RevokedSince
 		}
 		st.mirror = m
 	}
@@ -192,17 +202,26 @@ func (s *Service) gatewayMirror() *gatewayKeyMirror {
 func (s *Service) SignsSandboxTokensAtGateways() bool { return s.remoteDataNode() }
 
 // GatewayKeysFromSigner is a signer gateway's own entries, for the feed
-// route a worker reads during a link cut. ok is false on any other node.
-func (s *Service) GatewayKeysFromSigner() (cluster.GatewayKeys, bool, error) {
+// route a worker reads during a link cut, with the revoked tokens a reader
+// that holds the list's version after lacks (nil: it holds none;
+// cluster.RevokedMarkParam): none for a reader at the head. ok is false
+// on any other node.
+func (s *Service) GatewayKeysFromSigner(after *gatewaysigner.RevokedMark) (cluster.GatewayKeysAnswer, bool, error) {
 	g := s.gatewaySigner()
 	if g == nil || !s.remoteDataNode() {
-		return cluster.GatewayKeys{}, false, nil
+		return cluster.GatewayKeysAnswer{}, false, nil
 	}
 	gen, entries, err := g.Entries()
 	if err != nil {
-		return cluster.GatewayKeys{}, true, fmt.Errorf("%w: %v", ErrGatewaySigningOff, err)
+		return cluster.GatewayKeysAnswer{}, true, fmt.Errorf("%w: %v", ErrGatewaySigningOff, err)
 	}
-	return cluster.GatewayKeys{Generation: gen, Entries: entries}, true, nil
+	out := cluster.GatewayKeysAnswer{GatewayKeys: cluster.GatewayKeys{Generation: gen, Entries: entries}}
+	l, err := g.RevokedSince(after)
+	if err != nil {
+		return cluster.GatewayKeysAnswer{}, true, fmt.Errorf("%w: %v", ErrGatewaySigningOff, err)
+	}
+	out.Revoked, out.RevokedSigned = l.Revoked, l.Signed
+	return out, true, nil
 }
 
 // GatewaySignerPhase is /health's gateway_signer: the signer gateway's
@@ -468,17 +487,19 @@ func (s *Service) notePublish(err error) {
 // the highest generation it has verified, from any source, and never one
 // below it. A worker does not keep it on disk: it reaches the cell only
 // through gateways, which read the Secret, so its first read after a
-// restart brings the newest generation.
+// restart brings the newest generation. It also holds the revoked API
+// tokens the gateways' lists name (Phase 4i), for the token record gate.
 type gatewayKeyMirror struct {
-	mu       sync.Mutex
-	ring     func() *secrets.Cipher
-	cell     func(context.Context) (cluster.GatewayKeys, error)
-	gateways func(context.Context) (cluster.GatewayKeys, error)
-	own      func() (uint64, [][]byte, error)
-	now      func() time.Time
+	mu         sync.Mutex
+	ring       func() *secrets.Cipher
+	cell       func(context.Context) (cluster.GatewayKeys, error)
+	gateways   func(context.Context, string) (cluster.GatewayKeysAnswer, error)
+	own        func() (uint64, [][]byte, error)
+	ownRevoked func(*gatewaysigner.RevokedMark) (gatewaysigner.RevokedList, error)
+	now        func() time.Time
 
 	gen  uint64
-	keys map[uint32]signedkey.Entry
+	keys map[gatewayKeyRef]signedkey.Entry
 	// cellGen is the generation the cell's last answer verified to, 0 for
 	// none; cellAnswered is whether it has answered at all.
 	cellGen      uint64
@@ -486,13 +507,66 @@ type gatewayKeyMirror struct {
 	triedAt      time.Time
 	// inflight is closed when the read in flight ends; nil with none.
 	inflight chan struct{}
+
+	// approval is the live approval keys as one key set, built again only
+	// when they change: a key added, or one that ended. approvalGen counts
+	// those changes, so a record verdict the gate cached under one set is
+	// checked again under the next. approvalSeen is the set it was built
+	// from, as key ids and public keys.
+	approval     signing.KeySet
+	approvalSeen string
+	approvalGen  uint64
+
+	// revoked is every revoked API token this node has read in a list the
+	// data ring signed, from a gateway or its own signer, kept until the
+	// token's expiry. It is a union and never replaced by a later list: a
+	// Secret restored from an older backup, or wiped, names fewer tokens
+	// than the gateways served before, and a token revoked once stays
+	// refused here.
+	//
+	// revokedHead is the list's version this node holds every revocation
+	// of, sent as cluster.RevokedMarkParam so a gateway sends only what
+	// came after; revokedHeld is whether it holds one, which it does
+	// after the first list it verified since it started. Before that the
+	// record gate cannot tell "nothing revoked" from "not read yet".
+	revoked     map[string]int64
+	revokedHead gatewaysigner.RevokedMark
+	revokedHeld bool
 }
+
+// gatewayKeyRef names a key in the mirror. A sandbox-token key and an
+// approval key are numbered apart, so one key id can name one of each.
+type gatewayKeyRef struct {
+	use signedkey.Use
+	kid uint32
+}
+
+// gatewayKeyUses are the entries a gateway publishes.
+var gatewayKeyUses = []signedkey.Use{signedkey.UseSandboxToken, signedkey.UseApproval}
+
+// maxMirrorRevoked bounds the revoked union: twice what one state holds,
+// room for a Secret's list and the one before a wipe or a restore. Only
+// a run of wipes or restores within the tokens' lifetimes fills it.
+const maxMirrorRevoked = 2 * gatewaysigner.MaxRevoked
 
 func (m *gatewayKeyMirror) clock() time.Time {
 	if m.now != nil {
 		return m.now()
 	}
 	return time.Now()
+}
+
+// ringKeysLocked is the data ring's verify keys.
+func (m *gatewayKeyMirror) ringKeysLocked() (signing.KeySet, bool) {
+	if m.ring == nil {
+		return signing.KeySet{}, false
+	}
+	ring := m.ring()
+	if ring == nil {
+		return signing.KeySet{}, false
+	}
+	ks, err := signing.NewKeySet(ring.RingVerifyKeys()...)
+	return ks, err == nil
 }
 
 // offerLocked takes the entries of one answer and returns the highest
@@ -502,51 +576,56 @@ func (m *gatewayKeyMirror) clock() time.Time {
 // use this build cannot read (a newer build's), is skipped and not
 // counted: the record carries every use, so counting it would page
 // SandboxdGatewayKeysRefused on every read of every node in the cell. A
-// generation that names one key id with two keys is refused whole. A
+// generation that names one key with two public keys is refused whole. A
 // generation below the mirror's is ignored; the same one adds its keys; a
 // higher one replaces them.
 func (m *gatewayKeyMirror) offerLocked(entries [][]byte) uint64 {
-	if len(entries) == 0 || m.ring == nil {
+	if len(entries) == 0 {
 		return 0
 	}
-	ring := m.ring()
-	if ring == nil {
+	ks, ok := m.ringKeysLocked()
+	if !ok {
 		return 0
 	}
-	ks, err := signing.NewKeySet(ring.RingVerifyKeys()...)
-	if err != nil {
-		return 0
-	}
-	byGen := map[uint64]map[uint32]signedkey.Entry{}
+	byGen := map[uint64]map[gatewayKeyRef]signedkey.Entry{}
 	bad := map[uint64]bool{}
 	for _, raw := range entries {
-		e, _, err := signedkey.Verify(ks, signedkey.UseSandboxToken, raw)
+		e, _, err := signedkey.VerifyFor(ks, gatewayKeyUses, raw)
 		if errors.Is(err, signedkey.ErrWrongUse) || errors.Is(err, signedkey.ErrMalformed) {
-			// Verify checks the signature first and returns its refusals
-			// as pkg/signing's errors, so these two are entries the data
-			// ring signed: another use, or a payload this build cannot
-			// read. Not a key anyone added.
+			// VerifyFor checks the signature first and returns its
+			// refusals as pkg/signing's errors, so these two are entries
+			// the data ring signed: another use (a cloud-identity key), or
+			// a payload this build cannot read. Not a key anyone added.
 			continue
 		}
-		kid, ok := e.TokenKeyID()
+		kid, ok := e.GatewayKeyID()
 		if err != nil || !ok {
 			gatewayKeysRefused.Add("unverified", 1)
 			continue
 		}
 		set := byGen[e.Generation]
 		if set == nil {
-			set = map[uint32]signedkey.Entry{}
+			set = map[gatewayKeyRef]signedkey.Entry{}
 			byGen[e.Generation] = set
 		}
-		if prev, dup := set[kid]; dup && !samePublic(prev, e) {
+		ref := gatewayKeyRef{use: e.Use, kid: kid}
+		if prev, dup := set[ref]; dup && !samePublic(prev, e) {
 			bad[e.Generation] = true
 		}
-		set[kid] = e
+		set[ref] = e
 	}
 	var top uint64
 	for gen := range byGen {
 		if bad[gen] {
 			gatewayKeysRefused.Add("conflict", 1)
+			continue
+		}
+		// The signer publishes every live key of one state together
+		// (gatewaysigner Signer.Entries), and a state always holds a
+		// current sandbox-token key. A newer generation with none is not
+		// a state's: taking it would replace every token key with none,
+		// and every sandbox token would fail.
+		if gen > m.gen && !hasSandboxTokenKey(byGen[gen]) {
 			continue
 		}
 		top = max(top, gen)
@@ -556,27 +635,115 @@ func (m *gatewayKeyMirror) offerLocked(entries [][]byte) uint64 {
 	case top > m.gen:
 		m.gen, m.keys = top, byGen[top]
 	default:
-		for kid, e := range byGen[top] {
-			if prev, ok := m.keys[kid]; ok && !samePublic(prev, e) {
+		for ref, e := range byGen[top] {
+			if prev, ok := m.keys[ref]; ok && !samePublic(prev, e) {
 				gatewayKeysRefused.Add("conflict", 1)
 				continue
 			}
-			m.keys[kid] = e
+			m.keys[ref] = e
 		}
 	}
 	return top
 }
 
+func hasSandboxTokenKey(set map[gatewayKeyRef]signedkey.Entry) bool {
+	for ref := range set {
+		if ref.use == signedkey.UseSandboxToken {
+			return true
+		}
+	}
+	return false
+}
+
+// samePublic compares two entries' keys. Both uses carry Ed25519 keys
+// (signedkey.Entry.Public), so this is the whole comparison.
 func samePublic(a, b signedkey.Entry) bool {
 	pa, ok1 := a.Public.(ed25519.PublicKey)
 	pb, ok2 := b.Public.(ed25519.PublicKey)
 	return ok1 && ok2 && pa.Equal(pb) && a.NotAfter.Equal(b.NotAfter)
 }
 
+// offerRevokedLocked adds a revoked list the data ring signed to the
+// union: the full list, or the tokens added since asked, the version this
+// node held when it asked. One the ring did not sign, or changes from
+// another version than asked, is refused and counted as an unverified
+// entry: taking it would move this node past revocations it never got.
+// After it the node holds the list's version, and asks for what came
+// after. A token past its expiry is left out: no record of it opens
+// anything then.
+func (m *gatewayKeyMirror) offerRevokedLocked(list map[string]int64, signed []byte, asked *gatewaysigner.RevokedMark) {
+	if len(signed) == 0 {
+		return
+	}
+	ks, ok := m.ringKeysLocked()
+	if !ok {
+		return
+	}
+	a, err := gatewaysigner.VerifyRevoked(ks, list, signed)
+	if err != nil || !a.Full && (asked == nil || a.From != *asked) {
+		gatewayKeysRefused.Add("unverified", 1)
+		return
+	}
+	now := m.clock().Unix()
+	if m.revoked == nil {
+		m.revoked = map[string]int64{}
+	}
+	for id, exp := range list {
+		if exp > now && exp > m.revoked[id] {
+			m.revoked[id] = exp
+		}
+	}
+	// The union holds every token up to the version asked (the claim
+	// holding it made), and this list every one after it, up to a.To: a
+	// full list holds them all. A replayed older list moves the version
+	// back, so the next read asks for more.
+	m.revokedHead, m.revokedHeld = a.To, true
+	if len(m.revoked) <= maxMirrorRevoked {
+		return
+	}
+	for id, exp := range m.revoked {
+		if exp <= now {
+			delete(m.revoked, id)
+		}
+	}
+	if over := len(m.revoked) - maxMirrorRevoked; over > 0 {
+		// Still over after the expired went: drop the ones that end
+		// soonest, which keep a token out for the least time, and count
+		// them, since a token among them works again here.
+		ids := slices.SortedFunc(maps.Keys(m.revoked), func(a, b string) int {
+			return cmp.Or(cmp.Compare(m.revoked[a], m.revoked[b]), strings.Compare(a, b))
+		})
+		for _, id := range ids[:over] {
+			delete(m.revoked, id)
+		}
+		gatewayKeysRefused.Add("revoked_overflow", int64(over))
+	}
+}
+
+// revokedAfterLocked is the revoked list's version this node holds, nil
+// while it holds none.
+func (m *gatewayKeyMirror) revokedAfterLocked() *gatewaysigner.RevokedMark {
+	if !m.revokedHeld {
+		return nil
+	}
+	head := m.revokedHead
+	return &head
+}
+
+// revokedParam is after as cluster.RevokedMarkParam carries it: empty
+// for none.
+func revokedParam(after *gatewaysigner.RevokedMark) string {
+	if after == nil {
+		return ""
+	}
+	return after.String()
+}
+
 // readLocked reads every source, or waits for the read in flight, with mu
 // held on entry and on return; mu is released while the read runs. The
 // cell and a gateway are read at once, each bounded by
-// gatewayKeysFetchTimeout.
+// gatewayKeysFetchTimeout. A gateway, and this node's own signer, send
+// only the revoked tokens added since the version this node holds.
 func (m *gatewayKeyMirror) readLocked() {
 	if ch := m.inflight; ch != nil {
 		m.mu.Unlock()
@@ -589,7 +756,7 @@ func (m *gatewayKeyMirror) readLocked() {
 	}
 	ch := make(chan struct{})
 	m.inflight, m.triedAt = ch, m.clock()
-	ownFn, cellFn, gatewaysFn := m.own, m.cell, m.gateways
+	ownFn, ownRevokedFn, cellFn, gatewaysFn, after := m.own, m.ownRevoked, m.cell, m.gateways, m.revokedAfterLocked()
 	m.mu.Unlock()
 	var own [][]byte
 	if ownFn != nil {
@@ -597,37 +764,56 @@ func (m *gatewayKeyMirror) readLocked() {
 			own = entries
 		}
 	}
-	type answer struct {
-		rec cluster.GatewayKeys
-		err error
+	var ownList gatewaysigner.RevokedList
+	ownListErr := errors.New("no signer")
+	if ownRevokedFn != nil {
+		ownList, ownListErr = ownRevokedFn(after)
 	}
-	fetch := func(f func(context.Context) (cluster.GatewayKeys, error), out *answer, wg *sync.WaitGroup) {
+	var (
+		cell           cluster.GatewayKeys
+		gw             cluster.GatewayKeysAnswer
+		cellErr, gwErr = errors.New("no source"), errors.New("no source")
+		wg             sync.WaitGroup
+	)
+	read := func(f func(context.Context) error) {
 		defer wg.Done()
-		if f == nil {
-			out.err = errors.New("no source")
-			return
-		}
 		ctx, cancel := context.WithTimeout(context.Background(), gatewayKeysFetchTimeout)
 		defer cancel()
-		out.rec, out.err = f(ctx)
+		_ = f(ctx)
 	}
-	var cell, gw answer
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go fetch(cellFn, &cell, &wg)
-	go fetch(gatewaysFn, &gw, &wg)
+	if cellFn != nil {
+		wg.Add(1)
+		go read(func(ctx context.Context) error { cell, cellErr = cellFn(ctx); return nil })
+	}
+	if gatewaysFn != nil {
+		wg.Add(1)
+		go read(func(ctx context.Context) error { gw, gwErr = gatewaysFn(ctx, revokedParam(after)); return nil })
+	}
 	wg.Wait()
 	m.mu.Lock()
 	m.offerLocked(own)
-	if cell.err == nil {
-		m.cellAnswered = true
-		m.cellGen = m.offerLocked(cell.rec.Entries)
+	if ownListErr == nil {
+		m.offerRevokedLocked(ownList.Revoked, ownList.Signed, after)
 	}
-	if gw.err == nil {
-		m.offerLocked(gw.rec.Entries)
+	if cellErr == nil {
+		m.cellAnswered = true
+		m.cellGen = m.offerLocked(cell.Entries)
+	}
+	if gwErr == nil {
+		m.offerLocked(gw.Entries)
+		m.offerRevokedLocked(gw.Revoked, gw.RevokedSigned, after)
 	}
 	m.inflight = nil
 	close(ch)
+}
+
+// readIfDueLocked reads every source when no read ran in the last
+// gatewayKeysRetryWait, or waits for the one in flight: a key or a list
+// asked for again and again costs one read a window.
+func (m *gatewayKeyMirror) readIfDueLocked() {
+	if m.inflight != nil || m.triedAt.IsZero() || m.clock().Sub(m.triedAt) >= gatewayKeysRetryWait {
+		m.readLocked()
+	}
 }
 
 // refresh reads every source now, or waits for the read in flight.
@@ -637,10 +823,18 @@ func (m *gatewayKeyMirror) refresh() {
 	m.readLocked()
 }
 
-// offerOwn takes the signer's own entries, with no read.
+// refreshIfDue is readIfDueLocked, for a record that names an approval
+// key the mirror does not hold.
+func (m *gatewayKeyMirror) refreshIfDue() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.readIfDueLocked()
+}
+
+// offerOwn takes the signer's own entries and revoked list, with no read.
 func (m *gatewayKeyMirror) offerOwn() {
 	m.mu.Lock()
-	own := m.own
+	own, ownRevoked, after := m.own, m.ownRevoked, m.revokedAfterLocked()
 	m.mu.Unlock()
 	if own == nil {
 		return
@@ -649,9 +843,17 @@ func (m *gatewayKeyMirror) offerOwn() {
 	if err != nil {
 		return
 	}
+	var l gatewaysigner.RevokedList
+	lErr := errors.New("no signer")
+	if ownRevoked != nil {
+		l, lErr = ownRevoked(after)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.offerLocked(entries)
+	if lErr == nil {
+		m.offerRevokedLocked(l.Revoked, l.Signed, after)
+	}
 }
 
 // offerCell takes the cell's answer to a publish.
@@ -678,20 +880,102 @@ func (m *gatewayKeyMirror) cellBehind(gen uint64) bool {
 	return m.cellGen < gen
 }
 
-// key is a live gateway key's public half. A key id the copy does not
-// hold reads every source first, at most once a gatewayKeysRetryWait
+// key is a live sandbox-token key's public half. A key id the copy does
+// not hold reads every source first, at most once a gatewayKeysRetryWait
 // unless a read is in flight.
 func (m *gatewayKeyMirror) key(kid uint32) (ed25519.PublicKey, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	e, ok := m.keys[kid]
-	if !ok && (m.inflight != nil || m.triedAt.IsZero() || m.clock().Sub(m.triedAt) >= gatewayKeysRetryWait) {
-		m.readLocked()
-		e, ok = m.keys[kid]
+	ref := gatewayKeyRef{use: signedkey.UseSandboxToken, kid: kid}
+	e, ok := m.keys[ref]
+	if !ok {
+		m.readIfDueLocked()
+		e, ok = m.keys[ref]
 	}
 	if !ok || !e.Live(m.clock()) {
 		return nil, false
 	}
 	pub, ok := e.Public.(ed25519.PublicKey)
 	return pub, ok
+}
+
+// approvalKeys is the live approval keys as one key set, and the
+// generation of that set; ok is false while none is live. It reads
+// nothing: a record under a key it does not hold asks refreshIfDue.
+func (m *gatewayKeyMirror) approvalKeys() (signing.KeySet, uint64, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.clock()
+	var live []signedkey.Entry
+	for ref, e := range m.keys {
+		if ref.use == signedkey.UseApproval && e.Live(now) {
+			live = append(live, e)
+		}
+	}
+	slices.SortFunc(live, func(a, b signedkey.Entry) int { return strings.Compare(a.KeyID, b.KeyID) })
+	var seen strings.Builder
+	pubs := make([]crypto.PublicKey, 0, len(live))
+	for _, e := range live {
+		pub, _ := e.Public.(ed25519.PublicKey)
+		fmt.Fprintf(&seen, "%s:%x;", e.KeyID, []byte(pub))
+		pubs = append(pubs, e.Public)
+	}
+	if s := seen.String(); s != m.approvalSeen {
+		m.approval = signing.KeySet{}
+		if len(pubs) > 0 {
+			// Every entry verified under the ring, and its key was checked
+			// when it was encoded, so this does not fail.
+			m.approval, _ = signing.NewKeySet(pubs...)
+		}
+		m.approvalSeen = s
+		m.approvalGen++
+	}
+	return m.approval, m.approvalGen, len(pubs) > 0
+}
+
+// isRevoked reports whether a list the data ring signed names id, and its
+// token has not expired; and whether the node has taken such a list since
+// it started (a gateway signs an empty list too). Before it has, the
+// record gate refuses what it would take (no_revoked_list), since
+// "nothing revoked" and "not read yet" look the same.
+func (m *gatewayKeyMirror) isRevoked(id string) (revoked, listRead bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	exp, ok := m.revoked[id]
+	return ok && exp > m.clock().Unix(), m.revokedHeld
+}
+
+// gatewayRecordKeys is a remote data node's identity.RecordKeys: approval
+// keys and revoked lists from the mirror, cell ids from this node's own CA
+// pin (cluster ClusterTLS.CellIDs), never from the cell.
+type gatewayRecordKeys struct {
+	m     *gatewayKeyMirror
+	cells func() []string
+}
+
+func (k gatewayRecordKeys) ApprovalKeys() (signing.KeySet, uint64, bool) { return k.m.approvalKeys() }
+func (k gatewayRecordKeys) RefreshApprovalKeys()                         { k.m.refreshIfDue() }
+func (k gatewayRecordKeys) Revoked(id string) (bool, bool)               { return k.m.isRevoked(id) }
+func (k gatewayRecordKeys) Cells() []string {
+	if k.cells == nil {
+		return nil
+	}
+	return k.cells()
+}
+
+// cellIDsCluster is a cluster that knows its own cell ids (cluster.Agent).
+type cellIDsCluster interface{ CellIDs() []string }
+
+// tokenRecordKeys is the token mirror's record check on a remote data
+// node, nil on every other node: with it off, the mirror takes the
+// records it is served, as before.
+func (s *Service) tokenRecordKeys() identity.RecordKeys {
+	if !s.remoteDataNode() {
+		return nil
+	}
+	k := gatewayRecordKeys{m: s.gatewayMirror()}
+	if c, ok := s.Cluster().(cellIDsCluster); ok {
+		k.cells = c.CellIDs
+	}
+	return k
 }

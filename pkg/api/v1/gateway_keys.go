@@ -3,9 +3,11 @@ package v1
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/gatewaysigner"
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 )
 
@@ -30,7 +32,12 @@ func (h *handlers) clusterInternalGatewayKeys(w http.ResponseWriter, r *http.Req
 	// A signer gateway answers with its own entries: during a link cut it
 	// is a worker's only source (condition 5). 503 while it holds no state,
 	// so the worker reads the next gateway.
-	if rec, signer, err := h.deps.Service.GatewayKeysFromSigner(); signer {
+	after, err := revokedAfter(r)
+	if err != nil {
+		apihttp.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if rec, signer, err := h.deps.Service.GatewayKeysFromSigner(after); signer {
 		if err != nil {
 			apihttp.WriteError(w, http.StatusServiceUnavailable, err.Error())
 			return
@@ -101,4 +108,18 @@ func gatewayKeysWriteStatus(err error) int {
 		return http.StatusConflict
 	}
 	return http.StatusServiceUnavailable
+}
+
+// revokedAfter reads cluster.RevokedMarkParam: the revoked list's
+// version the reader holds, nil when it holds none.
+func revokedAfter(r *http.Request) (*gatewaysigner.RevokedMark, error) {
+	q := r.URL.Query()
+	if !q.Has(cluster.RevokedMarkParam) {
+		return nil, nil
+	}
+	m, err := gatewaysigner.ParseRevokedMark(q.Get(cluster.RevokedMarkParam))
+	if err != nil {
+		return nil, fmt.Errorf("%s must be <version>.<tag>", cluster.RevokedMarkParam)
+	}
+	return &m, nil
 }

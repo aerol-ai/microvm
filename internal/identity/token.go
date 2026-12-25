@@ -10,6 +10,7 @@ import (
 
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/identitywire"
+	"github.com/aerol-ai/microvm/pkg/signing"
 )
 
 // TokenRecord is one API token as sandboxd stores and replicates it: about
@@ -29,6 +30,13 @@ type TokenRecord struct {
 	CreatedAt  time.Time `json:"created_at"`
 	ExpiresAt  time.Time `json:"expires_at"`
 	SecretHash []byte    `json:"secret_hash"`
+	// Signed is the customer's signature over this record on a split cell
+	// (plans/managed-sandbox-plane.md Phase 4i): a gateway signs each token
+	// it makes with the data plane's approval key, and the data plane takes
+	// the token only with it. Here it is an opaque pkg/signing blob: the
+	// orchestrator's servers hold no key to check it, so they store it as it
+	// came. Empty everywhere else (a single node, a flat cluster).
+	Signed []byte `json:"signed,omitempty"`
 	// Version is the Raft log index of the write that created it, in a
 	// cluster; 0 on a single node. Mirrors merge on it, so a delete at a
 	// higher index always wins over a stale copy of the row.
@@ -54,6 +62,10 @@ func (r TokenRecord) Validate() error {
 		return fmt.Errorf("%w: secret hash is %d bytes", ErrInvalidTokenRecord, len(r.SecretHash))
 	case r.ExpiresAt.IsZero():
 		return fmt.Errorf("%w: no expiry", ErrInvalidTokenRecord)
+	case len(r.Signed) > signing.MaxSignedSize:
+		// No signature is longer, so this is none; the bound also keeps one
+		// record from crowding a mirror page.
+		return fmt.Errorf("%w: signature is %d bytes, at most %d", ErrInvalidTokenRecord, len(r.Signed), signing.MaxSignedSize)
 	}
 	team := r.Team()
 	if r.OwnerRef != "" && !strings.HasPrefix(r.OwnerRef, controlplane.TeamOwnerPrefix) {
@@ -95,9 +107,11 @@ func (r TokenRecord) Access() controlplane.Access {
 	return controlplane.TokenAccess(r.ID, r.Name, r.Role, r.Team(), r.ExpiresAt)
 }
 
-// Clone copies r with its own SecretHash, for a store that keeps it.
+// Clone copies r with its own SecretHash and Signed, for a store that
+// keeps it.
 func (r TokenRecord) Clone() TokenRecord {
 	r.SecretHash = append([]byte(nil), r.SecretHash...)
+	r.Signed = append([]byte(nil), r.Signed...)
 	return r
 }
 

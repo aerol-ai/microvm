@@ -358,6 +358,9 @@ func (s *Service) StartAPITokens(ctx context.Context) error {
 				// 3 item 6) set StaleFloor to their grant's life here.
 				MaxStale: s.cfg.IdentityMaxStale,
 				Logger:   s.logger,
+				// Only a remote cell's gateways and workers check the
+				// records: there the orchestrator that serves them is Aerol's.
+				RecordKeys: s.tokenRecordKeys(),
 			})
 			s.apiTokenMirror = m
 			go m.Run(ctx)
