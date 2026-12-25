@@ -174,11 +174,12 @@ func (g *Signer) change(ctx context.Context, f func(st State, now time.Time) (St
 // behind the cell would take a write at the cell's own generation, the
 // pass would then see no rollback, and nodes would merge the two states
 // of that one generation (a rotated approval key next to the old one).
-// cellKnown is set only by a pass whose read worked, so it also says the
-// Secret was read; a pass that then dropped its state left a Secret the
-// checks below refuse (empty, or below published).
+// It also waits while this gateway holds no state of its own (have): a
+// pass that found the Secret empty or rolled back and could not write the
+// replacement dropped what it held, and its next pass, not a write here,
+// decides what follows.
 func (g *Signer) changeLocked(ctx context.Context, f func(State, time.Time) (State, bool, error)) (changed, retry bool, err error) {
-	if !g.cellKnown {
+	if !g.have || !g.cellKnown {
 		return false, false, fmt.Errorf("%w: no pass has read the signer Secret and had word of the generation the cell holds yet", ErrNotSigning)
 	}
 	l, err := g.store.Load(ctx)

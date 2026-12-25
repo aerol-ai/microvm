@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"maps"
+	"net/http"
 	"testing"
 	"time"
 
@@ -236,5 +240,80 @@ func TestChangeWaitsForAPassThatKnowsTheCell(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A pass that found the Secret empty, with the cell known, and could not
+// write the first state, holds no state. Another gateway's first state
+// then sits in the Secret, but this gateway writes nothing until its own
+// next pass has read it.
+func TestChangeWaitsWhileThePassHoldsNoState(t *testing.T) {
+	ring, f, clock := dataRing(t), emptySecret(), newClock()
+	g := signerOn(t, f, ring, clock)
+	ctx := context.Background()
+	f.set(func(f *fakeAPI) { f.putCode = http.StatusInternalServerError })
+	if _, err := g.Sync(ctx, 0, true); err == nil {
+		t.Fatal("a pass whose write failed")
+	}
+	f.set(func(f *fakeAPI) { f.putCode = 0 })
+	mustSync(t, signerOn(t, f, ring, clock), 0, true)
+	exp := clock.now().Unix() + 3600
+	w := f.writes()
+	if err := g.AddMade(ctx, testID(1), exp); !errors.Is(err, ErrNotSigning) || f.writes() != w {
+		t.Fatalf("before its next pass: %v, %d writes", err, f.writes()-w)
+	}
+	mustSync(t, g, 0, true)
+	if err := g.AddMade(ctx, testID(1), exp); err != nil {
+		t.Fatalf("after it: %v", err)
+	}
+}
+
+// #2119 review P3-50: a rotation whose write loses the Secret's
+// compare-and-swap to another gateway's rotation reads again, finds the
+// winner's key current, and answers it with Rotated false: never the
+// first try's answer, a key that was not written. Nothing more is
+// written.
+func TestSignerRotateLosesTheRace(t *testing.T) {
+	ring, f, clock := dataRing(t), emptySecret(), newClock()
+	g := signerOn(t, f, ring, clock)
+	ctx := context.Background()
+	mustSync(t, g, 0, true)
+	st := stored(t, f, ring)
+	old, _ := st.CurrentApproval()
+	winner, err := st.withNewApproval(st.Generation+1, clock.now(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	winner.Generation = st.Generation + 1
+	if err := winner.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	won, _ := winner.CurrentApproval()
+	plain, err := json.Marshal(winner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := ring.EncryptWithAAD(plain, stateAAD("aerolvm/t-gateway-signer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raced := false
+	f.set(func(f *fakeAPI) {
+		f.onPut = func() {
+			if !raced {
+				raced = true
+				f.version++
+				f.data = map[string]any{SecretDataKey: base64.StdEncoding.EncodeToString(sealed)}
+			}
+		}
+	})
+	w := f.writes()
+	out, err := g.RotateApprovalKey(ctx, old.ID)
+	f.set(func(f *fakeAPI) { f.onPut = nil })
+	if err != nil || !raced || out.Rotated || out.KeyID != won.ID || out.Previous != 0 || out.Generation != winner.Generation || f.writes() != w+1 {
+		t.Fatalf("after a lost race: %+v, %v, raced %v, %d writes", out, err, raced, f.writes()-w)
+	}
+	if a, _ := stored(t, f, ring).CurrentApproval(); a.ID != won.ID {
+		t.Fatalf("the Secret holds key %d, not the winner's %d", a.ID, won.ID)
 	}
 }
