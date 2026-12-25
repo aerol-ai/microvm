@@ -186,6 +186,61 @@ func TestDeadOwnerLoopFinishesAFrozenOnlyNode(t *testing.T) {
 	}
 }
 
+// TestDeadOwnerLoopWaitsForAPendingMarker (review of #2160, round 2):
+// while a restore's marker is pending its cut is not written, so an
+// eviction would orphan the restored rows past the cut, where they never
+// freeze. A dead owner past its grace is not evicted then, and keeps its
+// mark; once the marker lands, the next tick evicts it.
+func TestDeadOwnerLoopWaitsForAPendingMarker(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	c, cleanup := newEvictFenceClusterCfg(t, "fz-marker", func(cfg *config.Config) {
+		cfg.ClusterDeadOwnerGrace = 200 * time.Millisecond
+	})
+	defer cleanup()
+	self, _ := c.gossip.lookupMember(c.nodeID)
+	seedGossipView(t, c, []Member{self})
+	placeOn(t, c, "sb-1", "gone-node", nil)
+	var mu sync.Mutex
+	orphans := 0
+	c.evictDeadOwnerStepHook = func(step evictDeadOwnerStep, _ string) {
+		if step == evictStepOrphan {
+			mu.Lock()
+			orphans++
+			mu.Unlock()
+		}
+	}
+	count := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return orphans
+	}
+	ctx := context.Background()
+	c.cellGen.marker.Store(&cellGenerationMarker{Nonce: genID('m'), CutIndex: c.raft.raft.LastIndex(), Reason: CellGenerationRestore})
+	waits := deadOwnerMarkerWaits.Value()
+	// Five graces with the marker pending.
+	for start := time.Now(); time.Since(start) < time.Second; time.Sleep(50 * time.Millisecond) {
+		c.reconcileDeadOwners(ctx)
+	}
+	if got := count(); got != 0 {
+		t.Fatalf("orphan writes with a marker pending = %d", got)
+	}
+	if p, _ := c.fsm.get("sb-1"); p.OwnerNodeID != "gone-node" || p.IsOrphaned() {
+		t.Fatalf("the row moved with a marker pending: %+v", p)
+	}
+	if _, marked := c.deadOwners.snapshot()["gone-node"]; !marked || deadOwnerMarkerWaits.Value() <= waits {
+		t.Fatalf("marked %v, waits %d: the node must keep its mark and the wait be counted", marked, deadOwnerMarkerWaits.Value()-waits)
+	}
+	c.cellGen.marker.Store(nil)
+	for deadline := time.Now().Add(5 * time.Second); count() == 0 && time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		c.reconcileDeadOwners(ctx)
+	}
+	if p, _ := c.fsm.get("sb-1"); count() == 0 || !p.IsOrphaned() {
+		t.Fatalf("no eviction once the marker landed: %d orphan writes, %+v", count(), p)
+	}
+}
+
 // TestBrakeIgnoresAnUnheardNodeWithOnlyFrozenRows (review of #2160,
 // P2-1): an unheard node whose rows are all frozen and kept on it owns
 // nothing the leader would move, released or not, so it does not hold the

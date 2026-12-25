@@ -272,6 +272,9 @@ var (
 	// linkServersMissing is how many servers of a remote cell do not serve
 	// the link (no SB_CLUSTER_LINK_LISTEN), as the leader sees it.
 	linkServersMissing = expvar.NewInt("aerolvm_cluster_link_servers_missing")
+	// deadOwnerMarkerWaits counts the dead-owner ticks that moved nothing
+	// because a cell generation marker was pending (reconcileDeadOwners).
+	deadOwnerMarkerWaits = expvar.NewInt("aerolvm_cluster_dead_owner_marker_waits_total")
 )
 
 // recentLeaseWindow is how long a worker's reported lease counts for the

@@ -276,8 +276,9 @@ func (c *Cluster) reconcileDeadOwners(ctx context.Context) {
 	// A node whose rows are all frozen and kept on it (restored_frozen.go)
 	// is not marked: its eviction would change nothing, and its mark would
 	// count it dead in the brake for as long as an admin takes to decide
-	// its rows. The eviction that left them there cleared its mark, so it
-	// is evicted once.
+	// its rows. So a node that only ever owned frozen rows is never marked
+	// here, and one that also owned a row to move is evicted once: that
+	// eviction clears its mark and leaves the frozen rows on it.
 	keep := c.lazyOrphanKeepsFrozen()
 	for _, id := range c.fsm.ownerNodeIDs() {
 		if id == c.nodeID || live[id] {
@@ -309,6 +310,16 @@ func (c *Cluster) reconcileDeadOwners(ctx context.Context) {
 	// The mass-death brake (brake.go): count the dead, hold or free the
 	// brake, and hold each move below that it cannot confirm.
 	brake := c.evaluateBrake(ctx, judge, live, active, now)
+	// While a restore's marker is pending its cut is not written yet. An
+	// eviction now would orphan the restored rows at an index past the cut:
+	// they would never freeze, and the orphan retry would recreate them
+	// elsewhere. It would also change Raft's membership, which a pending
+	// marker rules out (feed-reset rule 0). The marks keep their grace, and
+	// the evictions run on the first tick after the marker lands.
+	if c.cellGenerationMarkerPending() {
+		deadOwnerMarkerWaits.Add(1)
+		return
+	}
 	for nodeID, since := range c.deadOwners.snapshot() {
 		// The operator said its machine is gone (C19): once the node's own
 		// lease has run out, nothing it runs is live, so the grace is not
