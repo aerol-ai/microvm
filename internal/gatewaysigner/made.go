@@ -43,6 +43,10 @@ var (
 	// Only tokens the made list lost add to them (RevokeToken), so only a
 	// run of Secret restores gets here.
 	ErrListFull = errors.New("gateway signer: the revoked list is full")
+	// ErrTokenUnchecked: a revoke of an id neither list holds, while the
+	// gateway could not read the cell's record of it (RevokeToken). Try
+	// again once it can.
+	ErrTokenUnchecked = errors.New("gateway signer: the API token is in neither list, and this gateway has not read the cell's token list to check it")
 )
 
 // AddMade adds the API token id, which expires at expires (Unix seconds),
@@ -84,10 +88,21 @@ func (g *Signer) ForgetMade(ctx context.Context, id string) error {
 // MaxListed (ErrListFull past it). Anything else writes nothing (listed
 // false): a token listed already, or an id with no such record, so no
 // caller can fill the list with ids that were never tokens.
-func (g *Signer) RevokeToken(ctx context.Context, id string, known int64) (listed bool, err error) {
+//
+// checked says the gateway's read could see such a record: its token list
+// was current and it could check the record's signature. A gateway that
+// just started may not have read either yet, and then known 0 says
+// nothing: a lost token would not be listed, while the delete removes its
+// record and the caller hears it is gone. So an id in neither list with
+// known 0 and no check is ErrTokenUnchecked, and nothing is written.
+func (g *Signer) RevokeToken(ctx context.Context, id string, known int64, checked bool) (listed bool, err error) {
 	return g.change(ctx, func(st State, _ time.Time) (State, bool, error) {
 		exp, ok := st.Made[id]
-		if _, revoked := st.Revoked[id]; !ok && (revoked || known <= 0) {
+		_, revoked := st.Revoked[id]
+		if !ok && !revoked && known <= 0 && !checked {
+			return st, false, ErrTokenUnchecked
+		}
+		if !ok && (revoked || known <= 0) {
 			return st, false, nil
 		}
 		if !ok {
@@ -152,7 +167,21 @@ func (g *Signer) change(ctx context.Context, f func(st State, now time.Time) (St
 // would seal it under this key with no rotation, and the pass, finding it
 // sealed under the current key, would then skip the token keys' rotation
 // a ring promote needs.
+//
+// The rollback check needs the cell's generation, so nothing is written
+// until a pass has read the Secret and had word of it (#2119 review
+// P2-1). Before that, published is 0: a Secret restored one generation
+// behind the cell would take a write at the cell's own generation, the
+// pass would then see no rollback, and nodes would merge the two states
+// of that one generation (a rotated approval key next to the old one).
+// It also waits while this gateway holds no state of its own (have): a
+// pass that found the Secret empty or rolled back and could not write the
+// replacement dropped what it held, and its next pass, not a write here,
+// decides what follows.
 func (g *Signer) changeLocked(ctx context.Context, f func(State, time.Time) (State, bool, error)) (changed, retry bool, err error) {
+	if !g.have || !g.cellKnown {
+		return false, false, fmt.Errorf("%w: no pass has read the signer Secret and had word of the generation the cell holds yet", ErrNotSigning)
+	}
 	l, err := g.store.Load(ctx)
 	if err != nil {
 		return false, false, err
