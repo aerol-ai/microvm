@@ -1,12 +1,11 @@
 package enrollwire_test
 
 import (
-	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
-	"encoding/pem"
 	"math/big"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -16,76 +15,68 @@ import (
 	"github.com/aerol-ai/microvm/pkg/subcawire"
 )
 
-var (
-	idBasicConstraints = asn1.ObjectIdentifier{2, 5, 29, 19}
-	idNameConstraints  = asn1.ObjectIdentifier{2, 5, 29, 30}
-	idKeyUsage         = asn1.ObjectIdentifier{2, 5, 29, 15}
-	orchestratorName   = pkix.Name{CommonName: "orchestrator sub-CA", Organization: []string{enrollwire.SubCAOrganization}}
-)
+var idBasicConstraints = asn1.ObjectIdentifier{2, 5, 29, 19}
 
-// rawCSR is a PEM CSR for subject with exactly the extensions ext.
-func rawCSR(t *testing.T, subject pkix.Name, ext ...pkix.Extension) string {
-	t.Helper()
-	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: subject, ExtraExtensions: ext}, enrolltest.Key(t))
-	if err != nil {
-		t.Fatal(err)
+// limits is enrolltest.Limits(names) after edit.
+func limits(names []string, edit func(*x509.Certificate)) *x509.Certificate {
+	l := enrolltest.Limits(names)
+	if edit != nil {
+		edit(l)
 	}
-	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der}))
+	return l
 }
 
-func basicConstraints(t *testing.T, isCA bool, pathLen int) pkix.Extension {
-	t.Helper()
-	der, err := asn1.Marshal(struct {
-		IsCA    bool `asn1:"optional"`
-		PathLen int  `asn1:"optional,default:-1"`
-	}{isCA, pathLen})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return pkix.Extension{Id: idBasicConstraints, Critical: true, Value: der}
-}
-
-func keyUsage(t *testing.T, ku x509.KeyUsage) pkix.Extension {
-	t.Helper()
-	// KeyUsage bit n is BIT STRING bit n, counted from the first byte's
-	// top bit.
-	var b [2]byte
-	n := 0
-	for i := 0; i < 9; i++ {
-		if ku&(1<<i) != 0 {
-			b[i/8] |= 0x80 >> (i % 8)
-			n = i + 1
+// without is ext less the extension id.
+func without(ext []pkix.Extension, id asn1.ObjectIdentifier) []pkix.Extension {
+	var out []pkix.Extension
+	for _, e := range ext {
+		if !e.Id.Equal(id) {
+			out = append(out, e)
 		}
 	}
-	der, err := asn1.Marshal(asn1.BitString{Bytes: b[:(n+7)/8], BitLength: n})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return pkix.Extension{Id: idKeyUsage, Critical: true, Value: der}
+	return out
+}
+
+// csrWith is a CSR named as every sub-CA's is, asking for the contract's
+// limits after edit.
+func csrWith(t *testing.T, edit func(*x509.Certificate)) string {
+	t.Helper()
+	return enrolltest.CSR(t, enrolltest.Key(t), enrolltest.SubCAName, limits([]string{"cell.example"}, edit))
 }
 
 func TestCheckCSR(t *testing.T) {
-	names := enrolltest.NameConstraints(t, []string{"cell.example"})
-	nc := pkix.Extension{Id: idNameConstraints, Critical: true, Value: names}
+	good := enrolltest.Extensions(t, enrolltest.Limits([]string{"cell.example"}))
+	v4only := []*net.IPNet{{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}}
 	for _, tc := range []struct {
 		name string
 		csr  string
 		want string // "" = accepted
 	}{
 		{"as every enrollment makes it", enrolltest.NewPKI(t).CSR, ""},
-		{"key usages that include signing", rawCSR(t, orchestratorName, basicConstraints(t, true, 0), nc, keyUsage(t, x509.KeyUsageCertSign|x509.KeyUsageCRLSign)), ""},
+		{"no key usage named", csrWith(t, func(l *x509.Certificate) { l.KeyUsage = 0 }), ""},
+		{"more IP ranges excluded", csrWith(t, func(l *x509.Certificate) {
+			l.ExcludedIPRanges = append(l.ExcludedIPRanges, &net.IPNet{IP: net.IPv4(10, 0, 0, 0).To4(), Mask: net.CIDRMask(8, 32)})
+		}), ""},
 		{"not PEM", "nope", "not a PEM CERTIFICATE REQUEST"},
-		{"another organization", rawCSR(t, pkix.Name{CommonName: "x", Organization: []string{"Other"}}, basicConstraints(t, true, 0), nc), `organization "AerolVM"`},
-		{"two organizations", rawCSR(t, pkix.Name{CommonName: "x", Organization: []string{"AerolVM", "Other"}}, basicConstraints(t, true, 0), nc), `organization "AerolVM"`},
-		{"no common name", rawCSR(t, pkix.Name{Organization: []string{"AerolVM"}}, basicConstraints(t, true, 0), nc), "a common name"},
-		{"no basic constraints", rawCSR(t, orchestratorName, nc), "does not ask for a CA"},
-		{"not a CA", rawCSR(t, orchestratorName, basicConstraints(t, false, -1), nc), "does not ask for a CA"},
-		{"no path length", rawCSR(t, orchestratorName, basicConstraints(t, true, -1), nc), "path length 0"},
-		{"path length 1", rawCSR(t, orchestratorName, basicConstraints(t, true, 1), nc), "path length 0"},
-		{"no name limits", rawCSR(t, orchestratorName, basicConstraints(t, true, 0)), "no permitted DNS name limits"},
-		{"key usages without signing", rawCSR(t, orchestratorName, basicConstraints(t, true, 0), nc, keyUsage(t, x509.KeyUsageDigitalSignature)), "leave out certificate signing"},
-		{"the same extension twice", rawCSR(t, orchestratorName, basicConstraints(t, true, 0), basicConstraints(t, true, 0), nc), "duplicate requested extensions"},
-		{"basic constraints that do not parse", rawCSR(t, orchestratorName, pkix.Extension{Id: idBasicConstraints, Critical: true, Value: []byte{1, 2}}, nc), "the CSR's extensions"},
+		{"another organization", enrolltest.CSR(t, enrolltest.Key(t), pkix.Name{CommonName: "x", Organization: []string{"Other"}}, limits([]string{"cell.example"}, nil)), `organization "AerolVM"`},
+		{"two organizations", enrolltest.CSR(t, enrolltest.Key(t), pkix.Name{CommonName: "x", Organization: []string{"AerolVM", "Other"}}, limits([]string{"cell.example"}, nil)), `organization "AerolVM"`},
+		{"no common name", enrolltest.CSR(t, enrolltest.Key(t), pkix.Name{Organization: []string{"AerolVM"}}, limits([]string{"cell.example"}, nil)), "a common name"},
+		{"no basic constraints", csrWith(t, func(l *x509.Certificate) { l.BasicConstraintsValid, l.IsCA, l.MaxPathLenZero = false, false, false }), "does not ask for a CA"},
+		{"not a CA", csrWith(t, func(l *x509.Certificate) { l.IsCA, l.MaxPathLenZero = false, false }), "does not ask for a CA"},
+		{"no path length", csrWith(t, func(l *x509.Certificate) { l.MaxPathLen, l.MaxPathLenZero = -1, false }), "path length 0"},
+		{"path length 1", csrWith(t, func(l *x509.Certificate) { l.MaxPathLen, l.MaxPathLenZero = 1, false }), "path length 0"},
+		{"no DNS name limits", csrWith(t, func(l *x509.Certificate) { l.PermittedDNSDomains = nil }), "no permitted DNS name limits"},
+		{"name limits not critical", csrWith(t, func(l *x509.Certificate) { l.PermittedDNSDomainsCritical = false }), "not marked critical"},
+		{"IP addresses left open", csrWith(t, func(l *x509.Certificate) { l.ExcludedIPRanges = nil }), "do not exclude every IP address"},
+		{"only IPv4 excluded", csrWith(t, func(l *x509.Certificate) { l.ExcludedIPRanges = v4only }), "do not exclude every IP address"},
+		{"no extended key usage", csrWith(t, func(l *x509.Certificate) { l.ExtKeyUsage = nil }), "not exactly server and client"},
+		{"server only", csrWith(t, func(l *x509.Certificate) { l.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth} }), "not exactly server and client"},
+		{"code signing too", csrWith(t, func(l *x509.Certificate) { l.ExtKeyUsage = append(l.ExtKeyUsage, x509.ExtKeyUsageCodeSigning) }), "not exactly server and client"},
+		{"an unknown usage too", csrWith(t, func(l *x509.Certificate) { l.UnknownExtKeyUsage = []asn1.ObjectIdentifier{{1, 2, 3}} }), "not exactly server and client"},
+		{"key usages without signing", csrWith(t, func(l *x509.Certificate) { l.KeyUsage = x509.KeyUsageDigitalSignature }), "leave out certificate signing"},
+		{"the same extension twice", enrolltest.RawCSR(t, enrolltest.Key(t), enrolltest.SubCAName, append(good, good[0])...), "duplicate requested extensions"},
+		{"basic constraints that do not parse", enrolltest.RawCSR(t, enrolltest.Key(t), enrolltest.SubCAName,
+			append(without(good, idBasicConstraints), pkix.Extension{Id: idBasicConstraints, Critical: true, Value: []byte{1, 2}})...), "the CSR's extensions"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			csr, err := enrollwire.CheckCSR(tc.csr)
@@ -99,6 +90,46 @@ func TestCheckCSR(t *testing.T) {
 				t.Fatalf("CheckCSR error = %v; want one containing %q", err, tc.want)
 			}
 		})
+	}
+}
+
+// TestCheckCSRNames: a CSR may permit only the names the operator knows
+// the cell by, or names under them.
+func TestCheckCSRNames(t *testing.T) {
+	cell := []string{"aerolvm-cluster-node", "cell-a.link.example", "api.cell-a.example"}
+	for _, tc := range []struct {
+		name      string
+		permitted []string
+		want      string // "" = accepted
+	}{
+		{"exactly the cell's names", cell, ""},
+		{"fewer names", []string{"aerolvm-cluster-node"}, ""},
+		{"a name under one", []string{"node-1.cell-a.link.example"}, ""},
+		{"subdomains only, written with a dot", []string{".cell-a.link.example"}, ""},
+		{"another case", []string{"API.Cell-A.example"}, ""},
+		{"the customer's own domain", []string{"aerolvm-cluster-node", "bank.example"}, `"bank.example"`},
+		{"a parent of a cell name", []string{"link.example"}, `"link.example"`},
+		{"a name that only ends the same", []string{"evilcell-a.link.example"}, `"evilcell-a.link.example"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := enrolltest.CSR(t, enrolltest.Key(t), enrolltest.SubCAName, limits(tc.permitted, nil))
+			csr, err := enrollwire.CheckCSRNames(raw, cell)
+			if tc.want == "" {
+				if err != nil || csr == nil {
+					t.Fatalf("CheckCSRNames = %v; want accepted", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("CheckCSRNames error = %v; want one naming %s", err, tc.want)
+			}
+		})
+	}
+	if _, err := enrollwire.CheckCSRNames("nope", cell); err == nil {
+		t.Fatal("CheckCSRNames passed a CSR CheckCSR refuses")
+	}
+	if _, err := enrollwire.CheckCSRNames(enrolltest.NewPKI(t).CSR, []string{""}); err == nil {
+		t.Fatal("an empty name allowed everything")
 	}
 }
 
@@ -133,12 +164,9 @@ func TestCheckSubCA(t *testing.T) {
 		t.Fatal(err)
 	}
 	subTemplate := func(edit func(*x509.Certificate)) *x509.Certificate {
-		c := &x509.Certificate{
-			SerialNumber: big.NewInt(11), Subject: csr.Subject,
-			NotBefore: now.Add(-time.Hour), NotAfter: now.Add(365 * day),
-			IsCA: true, BasicConstraintsValid: true, MaxPathLenZero: true,
-			KeyUsage: x509.KeyUsageCertSign, PermittedDNSDomains: p.Names, PermittedDNSDomainsCritical: true,
-		}
+		c := enrolltest.Limits(p.Names)
+		c.SerialNumber, c.Subject = big.NewInt(11), csr.Subject
+		c.NotBefore, c.NotAfter = now.Add(-time.Hour), now.Add(365*day)
 		if edit != nil {
 			edit(c)
 		}
@@ -159,12 +187,6 @@ func TestCheckSubCA(t *testing.T) {
 		SerialNumber: big.NewInt(13), Subject: pkix.Name{CommonName: "a leaf"},
 		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(day),
 	}, p.Root, enrolltest.Key(t).Public(), p.RootKey)
-
-	// A CSR that names key usages: the signer may not add one.
-	kuPKI := enrolltest.NewPKI(t)
-	kuPKI.CSR = rawCSR(t, orchestratorName, basicConstraints(t, true, 0),
-		pkix.Extension{Id: idNameConstraints, Critical: true, Value: enrolltest.NameConstraints(t, kuPKI.Names)},
-		keyUsage(t, x509.KeyUsageCertSign|x509.KeyUsageCRLSign))
 
 	with := func(edit func(*enrollwire.SignBack)) enrollwire.SignBack {
 		b := p.SignBack(t, nil)
@@ -205,9 +227,12 @@ func TestCheckSubCA(t *testing.T) {
 		{name: "other name limits", back: p.SignBack(t, func(c *x509.Certificate) { c.PermittedDNSDomains = []string{"other.example"} }), want: "name limits differ"},
 		{name: "no name limits", back: p.SignBack(t, func(c *x509.Certificate) { c.PermittedDNSDomains = nil }), want: "name limits differ"},
 		{name: "name limits not critical", back: p.SignBack(t, func(c *x509.Certificate) { c.PermittedDNSDomainsCritical = false }), want: "compared with what the CSR asked for: the signed certificate's name limits differ from the current one's (the name limits' critical flag)"},
-		{name: "a key usage the CSR did not ask", csr: kuPKI.CSR, back: kuPKI.SignBack(t, func(c *x509.Certificate) {
+		{name: "a key usage the CSR did not ask", back: p.SignBack(t, func(c *x509.Certificate) {
 			c.KeyUsage = x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature
 		}), want: "allows key usages"},
+		{name: "IP addresses left open", back: p.SignBack(t, func(c *x509.Certificate) { c.ExcludedIPRanges = nil }), want: "name limits differ from the current one's (excluded IP"},
+		{name: "no extended key usage", back: p.SignBack(t, func(c *x509.Certificate) { c.ExtKeyUsage = nil }), want: "allows every use"},
+		{name: "code signing too", back: p.SignBack(t, func(c *x509.Certificate) { c.ExtKeyUsage = append(c.ExtKeyUsage, x509.ExtKeyUsageCodeSigning) }), want: "allows extended key usage"},
 		{name: "starts an hour ahead", back: p.SignBack(t, func(c *x509.Certificate) { c.NotBefore = now.Add(time.Hour) }), want: "valid only from"},
 		{name: "run out", back: p.SignBack(t, func(c *x509.Certificate) { c.NotBefore, c.NotAfter = now.Add(-2*day), now.Add(-day) }), want: "does not chain to the anchor"},
 		{name: "another root signed it", back: with(func(b *enrollwire.SignBack) {

@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/aerol-ai/microvm/pkg/enrollwire"
 	"github.com/aerol-ai/microvm/pkg/enrollwire/enrolltest"
@@ -215,16 +217,26 @@ func TestClientReadsWhatComesBack(t *testing.T) {
 		{name: "a proxy's 502 page", status: http.StatusBadGateway, body: "<html>bad gateway</html>", code: enrollwire.CodeUnavailable, text: "HTTP 502"},
 		{name: "a 504 with Retry-After", status: http.StatusGatewayTimeout, header: map[string]string{"Retry-After": "9"}, code: enrollwire.CodeUnavailable, retry: 9 * time.Second},
 		{name: "a Retry-After date is ignored", status: http.StatusServiceUnavailable, header: map[string]string{"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}, code: enrollwire.CodeUnavailable},
-		{name: "a bare 400", status: http.StatusBadRequest, code: enrollwire.CodeBadRequest},
-		{name: "a bare 401", status: http.StatusUnauthorized, code: enrollwire.CodeTokenInvalid},
-		{name: "a bare 409", status: http.StatusConflict, code: enrollwire.CodeWrongState},
-		{name: "a bare 410", status: http.StatusGone, code: enrollwire.CodeReservationExpired},
-		{name: "a bare 422", status: http.StatusUnprocessableEntity, code: enrollwire.CodeSubCARefused},
+		// Only the service's own JSON may end an enrollment; anything
+		// else is "wait and try again".
+		{name: "the service's 401", status: http.StatusUnauthorized, body: `{"code":"token_invalid","message":"no such token"}`, code: enrollwire.CodeTokenInvalid, text: "no such token"},
+		{name: "the service's 410", status: http.StatusGone, body: `{"code":"reservation_expired","message":"unused 7 days"}`, code: enrollwire.CodeReservationExpired},
+		{name: "the service's 422", status: http.StatusUnprocessableEntity, body: `{"code":"sub_ca_refused","message":"path length"}`, code: enrollwire.CodeSubCARefused},
+		{name: "a WAF's HTML 401", status: http.StatusUnauthorized, header: map[string]string{"Content-Type": "text/html"}, body: "<html>denied</html>", code: enrollwire.CodeUnavailable, text: "HTTP 401"},
+		{name: "a bare 410", status: http.StatusGone, code: enrollwire.CodeUnavailable, text: "HTTP 410"},
+		{name: "a bare 422", status: http.StatusUnprocessableEntity, code: enrollwire.CodeUnavailable, text: "HTTP 422"},
+		{name: "a final code with the wrong status", status: http.StatusForbidden, body: `{"code":"token_invalid","message":"x"}`, code: enrollwire.CodeUnavailable, text: `HTTP 403, code "token_invalid": x`},
 		{name: "a bare 429", status: http.StatusTooManyRequests, code: enrollwire.CodeRateLimited},
-		{name: "a bare 418", status: http.StatusTeapot, code: enrollwire.CodeInternal},
-		{name: "a redirect is not followed", status: http.StatusTemporaryRedirect, header: map[string]string{"Location": "/elsewhere"}, code: enrollwire.CodeInternal, text: "HTTP 307"},
+		{name: "a bare 400", status: http.StatusBadRequest, code: enrollwire.CodeUnavailable},
+		{name: "a bare 418", status: http.StatusTeapot, code: enrollwire.CodeUnavailable},
+		{name: "a redirect is not followed", status: http.StatusTemporaryRedirect, header: map[string]string{"Location": "/elsewhere"}, code: enrollwire.CodeUnavailable, text: "HTTP 307"},
+		{name: "a code from a newer service", status: http.StatusConflict, body: `{"code":"paused","message":"later"}`, code: enrollwire.CodeUnavailable, text: `HTTP 409, code "paused": later`},
+		// The message goes into the operator's events: printable, valid,
+		// cut on a character.
 		{name: "a long message is cut", status: http.StatusConflict, body: `{"code":"wrong_state","message":"` + strings.Repeat("m", 2*enrollwire.MaxFailureLen) + `"}`, code: enrollwire.CodeWrongState, text: strings.Repeat("m", enrollwire.MaxFailureLen)},
-		{name: "a code from a newer service", status: http.StatusConflict, body: `{"code":"paused","message":"later"}`, code: "paused", text: "later"},
+		{name: "control characters go", status: http.StatusConflict, body: `{"code":"wrong_state","message":"a\nb\u001b[31mc\td"}`, code: enrollwire.CodeWrongState, text: "ab[31mcd"},
+		{name: "invalid UTF-8 is replaced", status: http.StatusConflict, body: "{\"code\":\"wrong_state\",\"message\":\"a\xffb\"}", code: enrollwire.CodeWrongState, text: "a\uFFFDb"},
+		{name: "a cut never splits a character", status: http.StatusConflict, body: `{"code":"wrong_state","message":"` + strings.Repeat("a", enrollwire.MaxFailureLen-1) + `é"}`, code: enrollwire.CodeWrongState, text: strings.Repeat("a", enrollwire.MaxFailureLen-1)},
 		{name: "200 not JSON", status: http.StatusOK, body: `{"state":"` + secretCredential, text: "the answer is not JSON"},
 		{name: "200 that fails Check", status: http.StatusOK, body: `{"state":"Reserved","credential":"` + secretCredential + `"}`, text: "a credential in state Reserved"},
 		{name: "an answer too large", status: http.StatusOK, body: `{"state":"Reserved","failure":"` + strings.Repeat("x", enrollwire.MaxBodyBytes) + `"}`, text: "larger than"},
@@ -260,8 +272,9 @@ func TestClientReadsWhatComesBack(t *testing.T) {
 				t.Fatalf("err = %v; want %q in it", err, tc.text)
 			}
 			var e *enrollwire.Error
-			if errors.As(err, &e) && (e.RetryAfter != tc.retry || len(e.Message) > enrollwire.MaxFailureLen) {
-				t.Fatalf("retry = %v, message %d bytes", e.RetryAfter, len(e.Message))
+			if errors.As(err, &e) && (e.RetryAfter != tc.retry || len(e.Message) > enrollwire.MaxFailureLen ||
+				!utf8.ValidString(e.Message) || strings.IndexFunc(e.Message, unicode.IsControl) >= 0) {
+				t.Fatalf("retry = %v, message %d bytes: %q", e.RetryAfter, len(e.Message), e.Message)
 			}
 			if elsewhere.Load() != 0 {
 				t.Fatal("the client followed the redirect")

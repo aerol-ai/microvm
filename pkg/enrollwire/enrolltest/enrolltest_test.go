@@ -97,12 +97,21 @@ func TestPKI(t *testing.T) {
 	if !sub.Anchor.Equal(p.Root) || !sub.DataPlaneCA[0].Equal(p.DataPlane) || len(sub.Warnings) != 0 {
 		t.Fatalf("sub-CA: %+v", sub)
 	}
-	name := pkix.Name{CommonName: "x", Organization: []string{enrollwire.SubCAOrganization}}
-	if _, err := enrollwire.CheckCSR(CSR(t, Key(t), name, nil, 0)); err == nil {
-		t.Fatal("a CSR with no names passed")
+	if _, err := enrollwire.CheckCSRNames(p.CSR, p.Names); err != nil {
+		t.Fatalf("NewPKI's CSR against its own names: %v", err)
 	}
-	if _, err := enrollwire.CheckCSR(CSR(t, Key(t), name, []string{"n.example"}, -1)); err == nil {
-		t.Fatal("a CSR with no path length passed")
+	// Limits is what CheckCSR wants; Extensions carries each field.
+	name := pkix.Name{CommonName: "x", Organization: []string{enrollwire.SubCAOrganization}}
+	if _, err := enrollwire.CheckCSR(CSR(t, Key(t), name, Limits([]string{"n.example"}))); err != nil {
+		t.Fatal(err)
+	}
+	if exts := Extensions(t, Limits(nil)); len(exts) != 4 {
+		t.Fatalf("Extensions = %d extensions; want basic constraints, name constraints, key usage and extended key usage", len(exts))
+	}
+	open := Limits([]string{"n.example"})
+	open.ExcludedIPRanges = nil
+	if _, err := enrollwire.CheckCSR(CSR(t, Key(t), name, open)); err == nil {
+		t.Fatal("a CSR with IP addresses open passed")
 	}
 
 	_, c := Serve(t, &Fake{})

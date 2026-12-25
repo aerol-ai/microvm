@@ -20,7 +20,9 @@ import (
 	"encoding/asn1"
 	"encoding/pem"
 	"math/big"
+	"net"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -177,10 +179,12 @@ func answer(e *Enrollment) enrollwire.TradeAnswer {
 	switch e.State {
 	case enrollwire.StateLinked:
 		return a
-	case enrollwire.StateReserved, enrollwire.StateSignedSubCABack:
-		a.RetryAfterSeconds = 5
+	case enrollwire.StateCSRHandedOut: // the operator's turn
 	case enrollwire.StateCellStarting:
 		a.Credential, a.CABundle = e.Credential, e.CABundle
+		a.RetryAfterSeconds = 5
+	default:
+		a.RetryAfterSeconds = 5
 	}
 	if e.State.AtLeast(enrollwire.StateCSRHandedOut) {
 		a.CSR = e.CSR
@@ -207,11 +211,13 @@ func Serve(tb testing.TB, svc enrollwire.Service) (*httptest.Server, *enrollwire
 type PKI struct {
 	RootKey, DataPlaneKey, SubKey crypto.Signer
 	Root, DataPlane               *x509.Certificate
-	// CSR is the sub-CA's PEM CSR: organization AerolVM, a CA with path
-	// length 0, permitted DNS names Names.
+	// CSR is the sub-CA's PEM CSR: Limits(Names), as CheckCSR wants it.
 	CSR   string
 	Names []string
 }
+
+// SubCAName is the subject NewPKI's CSR names.
+var SubCAName = pkix.Name{CommonName: "orchestrator sub-CA", Organization: []string{enrollwire.SubCAOrganization}}
 
 // NewPKI makes a PKI whose sub-CA may name only names (default
 // "cell.example").
@@ -232,13 +238,69 @@ func NewPKI(tb testing.TB, names ...string) *PKI {
 		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(5 * 365 * 24 * time.Hour),
 		IsCA: true, BasicConstraintsValid: true, MaxPathLenZero: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 	}, p.Root, p.DataPlaneKey.Public(), p.RootKey)
-	p.CSR = CSR(tb, p.SubKey, pkix.Name{CommonName: "orchestrator sub-CA", Organization: []string{enrollwire.SubCAOrganization}}, names, 0)
+	p.CSR = CSR(tb, p.SubKey, SubCAName, Limits(names))
 	return p
 }
 
-// SignBack has the root sign p.CSR as asked (a CA, path length 0, the
-// name limits, a year from an hour ago), after edit changes the template,
-// and returns the sign-back with p's chain and data-plane CA.
+// Limits is a certificate template that holds what CheckCSR wants a
+// sub-CA to be limited to: a CA with path length 0 that may sign
+// certificates and CRLs; critical name limits permitting names and
+// excluding every IP address; extended key usage
+// enrollwire.SubCAExtKeyUsage. A test edits a copy to make a CSR or a
+// signed certificate that is off in one way.
+func Limits(names []string) *x509.Certificate {
+	return &x509.Certificate{
+		IsCA: true, BasicConstraintsValid: true, MaxPathLenZero: true,
+		KeyUsage:            x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		PermittedDNSDomains: names, PermittedDNSDomainsCritical: true,
+		ExcludedIPRanges: []*net.IPNet{
+			{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)},
+			{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)},
+		},
+		ExtKeyUsage: slices.Clone(enrollwire.SubCAExtKeyUsage),
+	}
+}
+
+// limitOIDs are the extensions Extensions copies: basic constraints, name
+// constraints, key usage, extended key usage.
+var limitOIDs = []asn1.ObjectIdentifier{{2, 5, 29, 19}, {2, 5, 29, 30}, {2, 5, 29, 15}, {2, 5, 29, 37}}
+
+// Extensions is limits' basic constraints, name constraints, key usage and
+// extended key usage extensions, as Go encodes them in a certificate: what
+// a CSR puts in its extension request to ask for those limits.
+func Extensions(tb testing.TB, limits *x509.Certificate) []pkix.Extension {
+	tb.Helper()
+	tmpl := *limits
+	tmpl.SerialNumber = big.NewInt(1)
+	c := Sign(tb, &tmpl, nil, Key(tb).Public(), Key(tb))
+	var out []pkix.Extension
+	for _, e := range c.Extensions {
+		if slices.ContainsFunc(limitOIDs, e.Id.Equal) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// CSR is a PEM CSR on key for subject that asks for limits (Extensions).
+func CSR(tb testing.TB, key crypto.Signer, subject pkix.Name, limits *x509.Certificate) string {
+	tb.Helper()
+	return RawCSR(tb, key, subject, Extensions(tb, limits)...)
+}
+
+// RawCSR is a PEM CSR on key for subject with exactly the extensions ext.
+func RawCSR(tb testing.TB, key crypto.Signer, subject pkix.Name, ext ...pkix.Extension) string {
+	tb.Helper()
+	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: subject, ExtraExtensions: ext}, key)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der}))
+}
+
+// SignBack has the root sign p.CSR as asked (Limits(p.Names), a year from
+// an hour ago), after edit changes the template, and returns the sign-back
+// with p's chain and data-plane CA.
 func (p *PKI) SignBack(tb testing.TB, edit func(*x509.Certificate)) enrollwire.SignBack {
 	tb.Helper()
 	csr, err := enrollwire.CheckCSR(p.CSR)
@@ -246,12 +308,9 @@ func (p *PKI) SignBack(tb testing.TB, edit func(*x509.Certificate)) enrollwire.S
 		tb.Fatal(err)
 	}
 	now := time.Now()
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(3), Subject: csr.Subject,
-		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(365 * 24 * time.Hour),
-		IsCA: true, BasicConstraintsValid: true, MaxPathLenZero: true,
-		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign, PermittedDNSDomains: p.Names, PermittedDNSDomainsCritical: true,
-	}
+	tmpl := Limits(p.Names)
+	tmpl.SerialNumber, tmpl.Subject = big.NewInt(3), csr.Subject
+	tmpl.NotBefore, tmpl.NotAfter = now.Add(-time.Hour), now.Add(365*24*time.Hour)
 	if edit != nil {
 		edit(tmpl)
 	}
@@ -284,49 +343,6 @@ func Sign(tb testing.TB, tmpl, parent *x509.Certificate, pub crypto.PublicKey, p
 		tb.Fatal(err)
 	}
 	return c
-}
-
-// CSR is a PEM CSR on key for subject that asks for a CA with path length
-// pathLen (-1: none) and permitted DNS names (none: no name limits).
-func CSR(tb testing.TB, key crypto.Signer, subject pkix.Name, names []string, pathLen int) string {
-	tb.Helper()
-	bc := struct {
-		IsCA    bool `asn1:"optional"`
-		PathLen int  `asn1:"optional,default:-1"`
-	}{IsCA: true, PathLen: pathLen}
-	bcDER, err := asn1.Marshal(bc)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	ext := []pkix.Extension{{Id: asn1.ObjectIdentifier{2, 5, 29, 19}, Critical: true, Value: bcDER}}
-	if len(names) > 0 {
-		ext = append(ext, pkix.Extension{Id: asn1.ObjectIdentifier{2, 5, 29, 30}, Critical: true, Value: NameConstraints(tb, names)})
-	}
-	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: subject, ExtraExtensions: ext}, key)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der}))
-}
-
-// NameConstraints is the DER of a name constraints extension that
-// permits the DNS names names.
-func NameConstraints(tb testing.TB, names []string) []byte {
-	tb.Helper()
-	type subtree struct {
-		Base asn1.RawValue
-	}
-	var permitted []subtree
-	for _, n := range names {
-		permitted = append(permitted, subtree{Base: asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 2, Bytes: []byte(n)}})
-	}
-	der, err := asn1.Marshal(struct {
-		Permitted []subtree `asn1:"tag:0,optional"`
-	}{permitted})
-	if err != nil {
-		tb.Fatal(err)
-	}
-	return der
 }
 
 // PEM is certs as PEM, one after another.

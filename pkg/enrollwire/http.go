@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Handler serves svc on TradePath and SubCAPath. It reads the token from
@@ -174,16 +176,26 @@ func (c *Client) call(ctx context.Context, path, tok string, body []byte) (Trade
 	return a, nil
 }
 
-// readError turns a refusal into an *Error. A body that is not one, such
-// as a proxy's error page, gets the code its status implies, so the
-// caller still knows whether to wait and try again.
+// readError turns a refusal into an *Error. Some codes end an enrollment
+// for the operator (token_invalid, reservation_expired, sub_ca_refused),
+// so only the service's own answer may carry one: a JSON *Error whose
+// code this package knows, with that code's status. Anything else, such
+// as a load balancer's page, a WAF's 401 or a newer service's code, is
+// rate_limited on a 429 and unavailable on any other status: the
+// operator waits and tries again, and the message names what came back.
 func readError(resp *http.Response, raw []byte) error {
-	e := &Error{}
-	if json.Unmarshal(raw, e) != nil || e.Code == "" {
-		e = &Error{Code: codeFor(resp.StatusCode), Message: fmt.Sprintf("HTTP %d, with no enrollment error in the body", resp.StatusCode)}
-	}
-	if len(e.Message) > MaxFailureLen {
-		e.Message = e.Message[:MaxFailureLen]
+	var got Error
+	known := json.Unmarshal(raw, &got) == nil && got.Code.Status() == resp.StatusCode && codeStatus[got.Code] != 0
+	e := &Error{Code: got.Code, Message: cleanText(got.Message)}
+	if !known {
+		e.Code = CodeUnavailable
+		if resp.StatusCode == http.StatusTooManyRequests {
+			e.Code = CodeRateLimited
+		}
+		e.Message = fmt.Sprintf("HTTP %d, with no enrollment error this client knows in the body", resp.StatusCode)
+		if got.Code != "" {
+			e.Message = cleanText(fmt.Sprintf("HTTP %d, code %q: %s", resp.StatusCode, got.Code, got.Message))
+		}
 	}
 	if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && s > 0 {
 		e.RetryAfter = time.Duration(s) * time.Second
@@ -191,22 +203,22 @@ func readError(resp *http.Response, raw []byte) error {
 	return e
 }
 
-func codeFor(status int) Code {
-	switch status {
-	case http.StatusBadRequest:
-		return CodeBadRequest
-	case http.StatusUnauthorized:
-		return CodeTokenInvalid
-	case http.StatusConflict:
-		return CodeWrongState
-	case http.StatusGone:
-		return CodeReservationExpired
-	case http.StatusUnprocessableEntity:
-		return CodeSubCARefused
-	case http.StatusTooManyRequests:
-		return CodeRateLimited
-	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		return CodeUnavailable
+// cleanText makes network text safe for an operator's events and
+// conditions: valid UTF-8, no control characters, at most MaxFailureLen
+// bytes, cut on a character boundary.
+func cleanText(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, strings.ToValidUTF8(s, "\uFFFD"))
+	if len(s) > MaxFailureLen {
+		cut := MaxFailureLen
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut]
 	}
-	return CodeInternal
+	return s
 }

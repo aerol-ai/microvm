@@ -148,8 +148,10 @@ type TradeAnswer struct {
 	// Domain is the edge domain the service holds for this data plane.
 	// The operator refuses one that is not its own edge domain. Optional.
 	Domain string `json:"domain,omitempty"`
-	// RetryAfterSeconds is how long to wait before the next trade, when
-	// the state is waiting on the service (Reserved, SignedSubCABack).
+	// RetryAfterSeconds is how long to wait before the next trade, in
+	// every state where the operator waits on the service: Reserved,
+	// SignedSubCABack, and CellStarting (until a gateway links). Zero in
+	// CSRHandedOut, the operator's turn, and in Linked.
 	RetryAfterSeconds int `json:"retryAfterSeconds,omitempty"`
 }
 
@@ -238,8 +240,11 @@ func (a TradeAnswer) LogValue() slog.Value {
 type SignBack struct {
 	// Certificate is the signed sub-CA: one PEM certificate.
 	Certificate string `json:"certificate"`
-	// Chain is PEM: every CA above Certificate, the root last. The root is
-	// the cell's trust anchor (and so its cluster id).
+	// Chain is PEM: every CA above Certificate, the anchor last. The
+	// anchor must be exactly the ca.crt the data plane's own node
+	// certificates carry: it becomes the cell's trust anchor and so its
+	// cluster id, and CheckSubCA cannot tell another root of the same
+	// customer from it.
 	Chain string `json:"chain"`
 	// DataPlaneCA is PEM: the CA that signs the data plane's gateways and
 	// workers, first, then any CA between it and the root. The cell pins
