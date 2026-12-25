@@ -386,9 +386,10 @@ sandboxes the cell has no placement for and no record of deleting, and
 each is older than `SB_AUDIT_DELETED_GRACE` (any age when it is `0`).
 Nothing proves whether such a sandbox was deleted while the worker was
 away. A flat cluster destroys it, or with `SB_AUDIT_DELETED_GRACE=0`
-keeps it without telling anyone. A remote cell holds it for you instead, because there the record of a
-delete waits for every node that may have a copy (see the next section),
-so a missing record almost always means the sandbox was not deleted.
+keeps it without telling anyone. A remote cell holds it for you instead,
+because there the record of a delete waits for every node that may have
+a copy (see the next section), so a missing record almost always means
+the sandbox was not deleted.
 
 The cases that are left:
 
@@ -416,7 +417,14 @@ moves or deletes it on the cell's word, and a gateway does not route to it.
    aerolvm unplaced delete <sandbox>...
    ```
 
-   The owner's own delete, or the sandbox's timer, also ends the hold.
+   If the cell places this copy on this worker by now (a create that
+   finished late, for example), keep ends the hold at once: the worker
+   checks the placement with a strict read and closes the hold. Nothing
+   else checks an unproven hold again, so it waits for you until then.
+
+   The sandbox's own lifetime timer also ends the hold. The owner's
+   delete does not reach it: the owner calls a gateway, the gateway routes
+   by placement, and this copy has none.
 
 If the alert fires on many workers at once, check whether the cell is at
 its cap (`SandboxdDeleteProofsAtCap`).

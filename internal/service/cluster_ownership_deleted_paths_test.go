@@ -214,6 +214,67 @@ func TestHoldUnprovenLocalSandboxRechecksRow(t *testing.T) {
 	}
 }
 
+// TestHoldUnprovenLocalSandboxWaitsForTheLifecycleLock: the hold runs
+// under the sandbox's lifecycle lock, so it waits behind a step that holds
+// the lock (a user's delete, a start), and two replay passes that race on
+// one row open one hold between them: the second finds the row held.
+func TestHoldUnprovenLocalSandboxWaitsForTheLifecycleLock(t *testing.T) {
+	ctx := context.Background()
+	rt := &recordingRuntime{}
+	svc, st, _ := newServiceRuntimeHarness(t, rt)
+	svc.cfg.EnableCluster = true
+	svc.cfg.ClusterOrchestratorRemote = true
+	c := newDeletedLifecycleCluster(nil)
+	c.gen = "gen-a"
+	svc.AttachCluster(c)
+	seedReplayRow(t, st, "sb-race", "inc-race", time.Now().UTC())
+	before := expvarMapValue(clusterUnplacedRows, unplacedHeldUnproven)
+
+	unlock := svc.lifecycleLocks.lock("sb-race")
+	errs := make(chan error, 2)
+	for range 2 {
+		go func() {
+			errs <- svc.holdUnprovenLocalSandbox(ctx, c, &models.Sandbox{ID: "sb-race"}, "inc-race")
+		}()
+	}
+	// Both passes wait on the key: three calls hold or wait for it. A pass
+	// that ends first did not wait.
+	deadline := time.Now().Add(10 * time.Second)
+	for svc.lifecycleLocks.refs("sb-race") < 3 {
+		select {
+		case err := <-errs:
+			unlock()
+			t.Fatalf("a pass ended while another step held the lifecycle lock: err=%v held=%v", err, st.CellHeld("sb-race"))
+		default:
+		}
+		if time.Now().After(deadline) {
+			unlock()
+			t.Fatalf("the passes did not wait for the lifecycle lock: %d calls on it", svc.lifecycleLocks.refs("sb-race"))
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if st.CellHeld("sb-race") {
+		unlock()
+		t.Fatal("held while another step held the lifecycle lock")
+	}
+	unlock()
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	h, ok, err := st.RestoreHoldFor(ctx, "sb-race")
+	if err != nil || !ok || h.Reason != store.RestoreHoldUnproven || !st.CellHeld("sb-race") {
+		t.Fatalf("hold = %+v %v %v, held=%v", h, ok, err, st.CellHeld("sb-race"))
+	}
+	if got := expvarMapValue(clusterUnplacedRows, unplacedHeldUnproven) - before; got != 1 {
+		t.Fatalf("two racing passes counted %d holds, want 1", got)
+	}
+	if len(rt.destroyIDs) != 0 {
+		t.Fatalf("the hold destroyed: %v", rt.destroyIDs)
+	}
+}
+
 // TestReplayClusterOwnershipDestroyFailureIsReported: when the destroy of a
 // deleted lifecycle fails, the replay reports it (the boot replay retries)
 // and still does not hand the row to the cluster.

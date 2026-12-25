@@ -165,3 +165,17 @@ func TestCellGenerationAnswersRefusedAlertFires(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestUnprovenCopiesHeldAlertFires runs promtool's unit tests for
+// SandboxdUnprovenCopiesHeld (testdata/sandboxd-unproven-copies.test.yaml):
+// unproven holds kept 5 minutes fire on that worker with their count; a
+// hold decided at once, and holds of another reason, do not; and the alert
+// ends once the admin decides them. A rule that reads another key fails it.
+func TestUnprovenCopiesHeldAlertFires(t *testing.T) {
+	root := repoRoot(t)
+	promtool := chartTool(t, "PROMTOOL", "promtool")
+	tests := filepath.Join(root, "setup", "prometheus", "testdata", "sandboxd-unproven-copies.test.yaml")
+	if _, err := runTool(t, root, promtool, "test", "rules", tests); err != nil {
+		t.Fatal(err)
+	}
+}

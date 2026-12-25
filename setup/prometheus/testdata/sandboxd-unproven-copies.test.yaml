@@ -1,0 +1,41 @@
+# promtool unit tests for SandboxdUnprovenCopiesHeld (sandboxd-alerts.yml):
+# a worker that holds unproven copies for 5 minutes fires, with the count;
+# a hold the admin ends within 5 minutes does not, nor do holds of another
+# reason (SandboxdRestoreHoldsWaiting covers those), and the alert ends once
+# the admin keeps or deletes them. cell_generation_alerts_test.go runs them
+# with promtool.
+rule_files:
+  - ../sandboxd-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      # Holds two unproven copies from minute 6 to minute 25.
+      - series: 'aerolvm_cluster_restore_holds{instance="wkr1:21212",job="sandboxd",key="unproven"}'
+        values: '0x5 2x19 0x20'
+      # Holds one for two minutes: the admin decided it at once.
+      - series: 'aerolvm_cluster_restore_holds{instance="wkr2:21212",job="sandboxd",key="unproven"}'
+        values: '0x5 1x1 0x38'
+      # A restore's holds, all the time: not unproven.
+      - series: 'aerolvm_cluster_restore_holds{instance="wkr3:21212",job="sandboxd",key="pending"}'
+        values: '3x44'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: SandboxdUnprovenCopiesHeld
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: SandboxdUnprovenCopiesHeld
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: cell-generation
+              instance: "wkr1:21212"
+            exp_annotations:
+              summary: "a worker holds sandboxes the cell cannot prove deleted"
+              description: "wkr1:21212 came back to a remote cell with 2 sandbox(es) the cell has no placement for and no record of deleting, older than SB_AUDIT_DELETED_GRACE (any age when it is 0). A flat cluster would destroy them; a remote cell holds them: they keep running, but nothing starts, moves or deletes them. Keep or delete each one from aerolvm unplaced list --reason unproven."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#unproven-copies-held-sandboxdunprovencopiesheld"
+      - eval_time: 35m
+        alertname: SandboxdUnprovenCopiesHeld
+        exp_alerts: []

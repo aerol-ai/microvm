@@ -265,6 +265,10 @@ func TestReplayClusterOwnershipUnplacedRowOutcomes(t *testing.T) {
 			svc.secretAudit = sink
 			svc.secretAuditOnce.Do(func() {})
 			seedReplayRow(t, st, "sb-row", tc.incarnation, tc.createdAt)
+			// The outcome counter is process-wide: each case reads its
+			// own change. Only a hold that opened counts held_unproven.
+			heldBefore := expvarMapValue(clusterUnplacedRows, unplacedHeldUnproven)
+			heldCounted := func() int64 { return expvarMapValue(clusterUnplacedRows, unplacedHeldUnproven) - heldBefore }
 
 			_, err := svc.ReplayClusterOwnership(ctx)
 			if tc.wantErr != (err != nil) {
@@ -291,6 +295,13 @@ func TestReplayClusterOwnershipUnplacedRowOutcomes(t *testing.T) {
 			if got != tc.want {
 				t.Fatalf("outcome = %s, want %s (asserted=%v rowGone=%v runtimeDestroyed=%v)", got, tc.want, asserted, rowGone, runtimeGone)
 			}
+			wantCounted := int64(0)
+			if got == held {
+				wantCounted = 1
+			}
+			if heldCounted() != wantCounted {
+				t.Fatalf("%s counted %d, want %d", unplacedHeldUnproven, heldCounted(), wantCounted)
+			}
 			if got == held {
 				h, ok, err := st.RestoreHoldFor(ctx, "sb-row")
 				if err != nil || !ok || h.Reason != store.RestoreHoldUnproven || h.GenerationTo != tc.gen || h.IncarnationID != tc.incarnation {
@@ -305,6 +316,9 @@ func TestReplayClusterOwnershipUnplacedRowOutcomes(t *testing.T) {
 				}
 				if len(rt.destroyIDs) != 0 || slices.Contains(c.assertedIDs(), "sb-row") {
 					t.Fatalf("second pass touched the held row: destroyed=%v asserted=%v", rt.destroyIDs, c.assertedIDs())
+				}
+				if heldCounted() != 1 {
+					t.Fatalf("the second pass counted the held row again: %s = %d", unplacedHeldUnproven, heldCounted())
 				}
 			}
 			if tc.wantRecord == "" {
