@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
@@ -243,10 +242,10 @@ func (lq listQuery) keepClaim(c map[string]any) bool {
 }
 
 // claims are owner's claim-made sandboxes that lq keeps, in name order.
-func (s *Server) claims(ctx context.Context, owner, ns string, lq listQuery) ([]map[string]any, uint64, error) {
-	items, pos, _, err := s.Hub.List(owner, "", 0)
+func (s *Server) claims(ctx context.Context, owner, ns string, lq listQuery) ([]map[string]any, error) {
+	items, _, _, err := s.Hub.List(owner, "", 0)
 	if err != nil {
-		return nil, 0, hubError(err)
+		return nil, hubError(err)
 	}
 	// Rows marked not a claim are skipped without a spec read; only
 	// claims, and rows an older build left unmarked, need one.
@@ -273,7 +272,7 @@ func (s *Server) claims(ctx context.Context, owner, ns string, lq listQuery) ([]
 	sort.Slice(out, func(i, j int) bool {
 		return out[i]["metadata"].(map[string]any)["name"].(string) < out[j]["metadata"].(map[string]any)["name"].(string)
 	})
-	return out, pos, nil
+	return out, nil
 }
 
 // serveClaims answers a verb on claims.
@@ -292,25 +291,32 @@ func (s *Server) serveClaims(w http.ResponseWriter, r *http.Request, verb, ns, n
 		if err != nil {
 			return err
 		}
+		// The list's resourceVersion is the position before any owner is
+		// read, as for sandboxes: a row read later may be newer, and a
+		// watch from it sends that row again. The largest of the owners'
+		// positions, as this took before, could be past a change to an
+		// owner read earlier, which a watch from it would never send.
+		pos, err := s.Hub.Position()
+		if err != nil {
+			return hubError(err)
+		}
 		items := []any{}
-		var pos uint64
 		var names []string
 		for o := range owners {
 			names = append(names, o)
 		}
 		sort.Strings(names)
 		for _, o := range names {
-			cs, p, err := s.claims(ctx, o, owners[o], lq)
+			cs, err := s.claims(ctx, o, owners[o], lq)
 			if err != nil {
 				return err
 			}
-			pos = max(pos, p)
 			for _, c := range cs {
 				items = append(items, c)
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"apiVersion": ExtensionsAPIVersion(), "kind": "SandboxClaimList",
-			"metadata": map[string]any{"resourceVersion": strconv.FormatUint(pos, 10)}, "items": items})
+			"metadata": map[string]any{"resourceVersion": pos.String()}, "items": items})
 		return nil
 	case "get", "delete", "patch":
 		owner := firstKey(owners)
@@ -410,8 +416,8 @@ func (s *Server) watchClaims(w http.ResponseWriter, r *http.Request, ns string, 
 			return c
 		}
 		return nil
-	}, func(rv uint64, end bool) any {
-		md := map[string]any{"resourceVersion": strconv.FormatUint(rv, 10)}
+	}, func(rv kubeview.RV, end bool) any {
+		md := map[string]any{"resourceVersion": rv.String()}
 		if end {
 			md["annotations"] = map[string]string{initialEventsEnd: "true"}
 		}

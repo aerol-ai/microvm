@@ -96,6 +96,14 @@ type agentPlacementFeed struct {
 	resetting    bool
 	resetPending bool
 	pollCancel   context.CancelFunc
+	// generation is the cell generation id the rows and the cursor belong
+	// to: the id this node had confirmed when the walk that loaded them
+	// began (resyncPlacementFeed). It moves only when a walk lands, so it
+	// is never newer than the history the rows came from: a poll after a
+	// restore that lands before the reset is still labelled with the old
+	// id. Every event carries it (PlacementFeedEvent.Generation). Guarded
+	// by mu; written under transitionMu too.
+	generation string
 
 	subMu       sync.Mutex
 	subs        []chan struct{}
@@ -447,6 +455,11 @@ func (a *Agent) resyncPlacementFeed(ctx context.Context, f *agentPlacementFeed) 
 	f.mu.RLock()
 	epoch := f.resets
 	f.mu.RUnlock()
+	// Before the walk sends anything: each of its requests carries this
+	// id or a later one, so the walk's rows are of this history or a newer
+	// one, never an older one. A newer one is a restore whose reset has
+	// not reached the feed yet; it ends this label with a new walk.
+	gen := a.CellGeneration()
 	head, err := a.fetchPlacementChanges(ctx, 0, 0)
 	if err != nil {
 		return err
@@ -477,6 +490,7 @@ func (a *Agent) resyncPlacementFeed(ctx context.Context, f *agentPlacementFeed) 
 	}
 	f.rows = next
 	f.cursor = v0
+	f.generation = gen
 	f.synced = true
 	f.loadedOnce = true
 	f.lastAnswered = f.now()
@@ -498,7 +512,7 @@ func (a *Agent) resyncPlacementFeed(ctx context.Context, f *agentPlacementFeed) 
 		a.placementViewResets.Add(1)
 		cellGenerationResettingPlacements.Set(0)
 	}
-	f.notifyWatchers(PlacementFeedEvent{View: true, Full: full, Next: v0, Reset: reset}, nil)
+	f.notifyWatchers(PlacementFeedEvent{View: true, Full: full, Next: v0, Reset: reset, Generation: gen}, nil)
 	f.signal()
 	return nil
 }
@@ -823,6 +837,13 @@ func (a *Agent) WatchPlacementChanges(ctx context.Context, fn PlacementChangeHan
 }
 
 func (f *agentPlacementFeed) notifyWatchers(ev PlacementFeedEvent, legacy []PlacementChange) {
+	if ev.Generation == "" {
+		// Every caller holds transitionMu, as every write of generation
+		// does: this is the label of the rows the event comes from.
+		f.mu.RLock()
+		ev.Generation = f.generation
+		f.mu.RUnlock()
+	}
 	f.subMu.Lock()
 	ws := make([]PlacementChangeHandler, 0, len(f.watchers))
 	for _, w := range f.watchers {
@@ -871,6 +892,11 @@ type PlacementFeedEvent struct {
 	// restore): Next may be below every position sent before it, and
 	// positions sent before it name another history.
 	Reset bool
+	// Generation is the cell generation id the event's positions belong
+	// to (agentPlacementFeed.generation): "" while this node has none. It
+	// changes only on a View. The hub puts it in every resourceVersion
+	// (issue #2081), so a version from another history is refused.
+	Generation string
 }
 
 // PlacementFeedHandler receives feed events in order, one at a time.
@@ -928,5 +954,5 @@ func (f *agentPlacementFeed) view() (PlacementFeedEvent, bool) {
 		}
 		full = append(full, p)
 	}
-	return PlacementFeedEvent{View: true, Full: clonePlacements(full), Next: f.cursor, InFlux: stale}, true
+	return PlacementFeedEvent{View: true, Full: clonePlacements(full), Next: f.cursor, InFlux: stale, Generation: f.generation}, true
 }

@@ -55,18 +55,34 @@ What happens after a restore of the cell:
        generation lifts it within seconds. It works only if the restored
        list holds it.
 
-**Kubernetes API clients.** After a restore, restart the clients of the
-agent-sandbox API: your own controllers, the customer's controllers, and
-anything else that watches sandboxes. Restart them once
-`aerolvm_cluster_generation_resetting{key="placements"}` is `0` on every
-node that runs the placement feed, so they list the restored view, not the
-old one. Each gateway ends every open watch with `410`, so a client lists
-again. But a client that resumes a watch after a network drop, with a
-`resourceVersion` from before the restore, can miss changes: the restored
-history reuses those numbers. A restart clears a `resourceVersion` held in
-memory. A client that saves its `resourceVersion` to disk keeps it across a
-restart, so it stays exposed until the fix lands; clear that saved value
-too. Issue #2081 tracks the fix.
+**Kubernetes API clients.** The clients of the agent-sandbox API (your
+controllers, the customer's, `kubectl`) need nothing after a restore. Each
+gateway ends every open watch with `410`, and every `resourceVersion` it
+hands out names the cell generation (`<generation>.<index>`). A watch, a
+list or a page token from before the restore is answered `410`, even after
+a network drop, or from a value saved to disk, so the client lists again
+and gets the restored view. The restored history reuses the old numbers,
+and the generation is what tells them apart.
+
+Two cases still need a restart:
+
+- **A bare number after a restore.** A gateway on a build before this
+  change wrote bare numbers (`<index>`, no generation). A gateway takes a
+  bare number as its own generation's until it sees another id, and it
+  keeps that fact in memory only: a gateway that restarted after the
+  restore takes a bare number from before it. So after a restore, if any
+  gateway restarted since the restore, restart the clients that may still
+  hold a bare number: one that was offline since the upgrade to this
+  build, or one that saves its `resourceVersion` to disk. Restart them
+  once `aerolvm_cluster_generation_resetting{key="placements"}` is `0` on
+  every node that runs the placement feed.
+- **After a rollback to a build before this change.** An older gateway
+  reads only bare numbers, and answers `400` to `<generation>.<index>`.
+  client-go keeps its last `resourceVersion` on a `400` (it drops it only
+  on `410`), so a client that lists and then watches retries the same
+  value until it restarts. Restart those clients after the rollback. A
+  client on client-go's watch-list (on by default since client-go 1.35)
+  recovers alone, because the older build ignores the value on that call.
 
 A node sends no id when it runs an older build. The servers answer it as
 before, so a cell in the middle of a rollout keeps working.

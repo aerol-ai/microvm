@@ -680,7 +680,10 @@ copy.
       raising it.
   - the agent-sandbox API's view (`internal/kubeview`) gets the walk's view
     marked `Reset`: it moves its position and floor down to it, and ends
-    every watch with 410 (section 5 names the known gap, issue #2081).
+    every watch with 410. Its resourceVersions carry the generation id
+    (`<generation>.<index>`, issue #2081): one of the old history is 410
+    wherever its index falls, and a bare number is taken only while the
+    gateway has seen no other id since it started.
 - **Every follower starts its own reset on the confirm event (C1-1).**
   With no feed reset mode (2.2 rule 5), no server tells a
   feed to reset; each follower reads `SubscribeCellGeneration` and acts on
@@ -870,7 +873,7 @@ add the rest:
 | Forward epoch recheck (`pkg/api/clusterroute/forward.go`) | per request | a leader read on each disagreement | **leave** |
 | Data ring copy (operator Secret) | ring state | the customer's side, not cell state | **leave** |
 | Ingress route caches (routedns, ingress intents) | built from the placement feed | a reset sends watchers a full view | **covered** |
-| Agent-sandbox API view (`internal/kubeview/hub.go`, C17), on gateways | rows, a position that only moved up, Raft indexes as resourceVersions | yes: lists handed out the old history's high, and a watch from it missed every new change at or below it | **fix** (2.4): the reset's view moves the position and floor down and ends every watch with 410. **Known gap:** a watch resumed with a resourceVersion from before the restore that falls inside the new history's range is not refused; issue #2081 puts the generation in the resourceVersion. Until then the restore runbook restarts the API's clients. |
+| Agent-sandbox API view (`internal/kubeview/hub.go`, C17), on gateways | rows, a position that only moved up, Raft indexes as resourceVersions | yes: lists handed out the old history's high, and a watch from it missed every new change at or below it | **fix** (2.4): the reset's view moves the position and floor down and ends every watch with 410. Each resourceVersion carries the generation id (issue #2081), so a watch, list or continue token from the old history is 410 wherever its index falls, and the client lists again. A bare number (a build before #2081) is taken only while the gateway has seen no other id since it started. |
 
 ## 6. How the cut-off lane uses the same id
 

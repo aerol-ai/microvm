@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -252,5 +253,74 @@ func TestPlacementFeedOnAGatewayWithRoutingOff(t *testing.T) {
 	defer cancel()
 	if a.SubscribePlacement(ctx) == nil {
 		t.Fatal("SubscribePlacement is nil on a gateway with routing off: its reconcile would wait for the tick")
+	}
+}
+
+// Every feed event names the cell generation its positions belong to
+// (issue #2081): the id this node had confirmed when the walk that loaded
+// the rows began. A walk the node confirms a newer id during keeps the id
+// it began with, so the label is never newer than the history the rows
+// came from; the next walk takes the new id. Events between walks, the
+// view a new watcher gets, and a node with no id carry the same rule.
+func TestPlacementFeedEventsCarryTheWalksGeneration(t *testing.T) {
+	cp := &restoreControlPlane{}
+	cp.set(placementHistory{rows: []Placement{keepRow("sb1", "w1", 40)}, head: 50})
+	// A server on the id the node sends: each answer names it.
+	sameID := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(HeaderCellGeneration, r.Header.Get(HeaderCellGenerationSeen))
+		cp.ServeHTTP(w, r)
+	})
+	agent := newAgentControlPlaneHarness(t, sameID, Member{NodeID: "worker-self", Alive: true, Role: config.NodeRoleWorker})
+	agent.cellGen = &nodeCellGeneration{rec: CellGenerationRecord{ID: genID('a')}}
+	f := &agentPlacementFeed{rows: map[string]Placement{}}
+	agent.feed = f
+	got := &feedEvents{}
+	if !agent.WatchPlacementFeed(context.Background(), got.add) {
+		t.Fatal("the feed is off")
+	}
+	confirm := func(id string) {
+		agent.cellGen.mu.Lock()
+		agent.cellGen.rec.ID = id
+		agent.cellGen.mu.Unlock()
+	}
+	// The node confirms b while the walk runs: the view is still a's.
+	cp.walkHit = func() { confirm(genID('b')) }
+	if err := agent.resyncPlacementFeed(context.Background(), f); err != nil {
+		t.Fatal(err)
+	}
+	if ev, ok := got.find(func(ev PlacementFeedEvent) bool { return ev.View }); !ok || ev.Generation != genID('a') || ev.Next != 50 {
+		t.Fatalf("the walk's view = %+v, want generation a", ev)
+	}
+	// An event between walks (a poll's) carries the rows' label, not
+	// the node's newer id.
+	f.transitionMu.Lock()
+	f.notifyWatchers(PlacementFeedEvent{Next: 51}, nil)
+	f.transitionMu.Unlock()
+	if ev, ok := got.find(func(ev PlacementFeedEvent) bool { return ev.Next == 51 }); !ok || ev.Generation != genID('a') {
+		t.Fatalf("the poll's event = %+v, want generation a", ev)
+	}
+	// The next walk began under b.
+	cp.walkHit = nil
+	cp.set(placementHistory{rows: []Placement{keepRow("sb1", "w1", 60)}, head: 60})
+	if err := agent.resyncPlacementFeed(context.Background(), f); err != nil {
+		t.Fatal(err)
+	}
+	if ev, ok := got.find(func(ev PlacementFeedEvent) bool { return ev.View && ev.Next == 60 }); !ok || ev.Generation != genID('b') {
+		t.Fatalf("the next walk's view = %+v, want generation b", ev)
+	}
+	if ev, ok := f.view(); !ok || ev.Generation != genID('b') {
+		t.Fatalf("a new watcher's view = %+v, %v", ev, ok)
+	}
+	// A node with no id labels nothing.
+	bare := newAgentControlPlaneHarness(t, cp, Member{NodeID: "worker-self", Alive: true, Role: config.NodeRoleWorker})
+	g := &agentPlacementFeed{rows: map[string]Placement{}}
+	bare.feed = g
+	none := &feedEvents{}
+	bare.WatchPlacementFeed(context.Background(), none.add)
+	if err := bare.resyncPlacementFeed(context.Background(), g); err != nil {
+		t.Fatal(err)
+	}
+	if ev, ok := none.find(func(ev PlacementFeedEvent) bool { return ev.View }); !ok || ev.Generation != "" {
+		t.Fatalf("a node with no id: %+v", ev)
 	}
 }
