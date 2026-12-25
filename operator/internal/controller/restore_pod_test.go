@@ -527,7 +527,18 @@ func TestRestoreWritesTheNodeCert(t *testing.T) {
 	}
 
 	// A Secret this restore did not write is judged against the source,
-	// which it then needs.
+	// which it then needs. An owner is not enough: cert-manager makes its
+	// Certificate an owner of the Secrets it writes; only this
+	// AerolCluster's owner reference says the restore wrote it.
+	s.OwnerReferences = []metav1.OwnerReference{{APIVersion: "cert-manager.io/v1", Kind: "Certificate",
+		Name: "prod-server-0-cert", UID: "certificate-uid"}}
+	if err := cl.Update(context.Background(), &s); err != nil {
+		t.Fatal(err)
+	}
+	c = reconcileCluster(t, r)
+	if cond := restoreCond(c); cond.Reason != ReasonWaitingForInput {
+		t.Fatalf("owned by its Certificate only, no source: %+v", cond)
+	}
 	s.OwnerReferences = nil
 	if err := cl.Update(context.Background(), &s); err != nil {
 		t.Fatal(err)
