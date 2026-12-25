@@ -156,7 +156,10 @@ func (s *Server) forwardedActionLogCall(r *http.Request) *cluster.ActionLogCall 
 // the person it names) and the route it was sent to; Status is the answer
 // and why, such as "403 wrong_action".
 func (s *Server) logRefusedTicket(r *http.Request, f *authFailure) {
-	if !s.remoteCell || f.ticket == nil || f.ticket.FleetTicket == nil || f.status == http.StatusServiceUnavailable {
+	// Only a remote cell takes tickets (config FleetTicketsOn), so f.ticket
+	// is nil anywhere else: no check of the cell kind here (#2114 round 2,
+	// R2-P3-2).
+	if f.ticket == nil || f.ticket.FleetTicket == nil || f.status == http.StatusServiceUnavailable {
 		return
 	}
 	row, _ := routetable.Lookup(routetable.API, r.Pattern)
