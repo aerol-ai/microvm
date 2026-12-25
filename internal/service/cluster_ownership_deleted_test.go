@@ -30,7 +30,11 @@ type deletedLifecycleCluster struct {
 	authoritative map[string]cluster.Placement
 	authErr       error
 	sole          bool
+	// gen is the cell id CellGeneration reports ("" for none).
+	gen string
 }
+
+func (c *deletedLifecycleCluster) CellGeneration() string { return c.gen }
 
 func newDeletedLifecycleCluster(deleted map[string]string) *deletedLifecycleCluster {
 	return &deletedLifecycleCluster{
@@ -172,11 +176,16 @@ func TestReplayClusterOwnershipDestroysDeletedLifecycle(t *testing.T) {
 // destroy re-checks that the cluster really has no placement, and nothing is
 // destroyed when post-delete records are switched off (grace 0) or the row
 // has no incarnation to match.
+//
+// In a remote cell (N1 point 1) the unproven row is held for the admin
+// instead: it stays, runs, and shows in the held list as unproven. Every
+// other row goes as in a flat cluster.
 func TestReplayClusterOwnershipUnplacedRowOutcomes(t *testing.T) {
 	const (
 		placed    = "placed"
 		destroyed = "destroyed"
 		kept      = "kept"
+		held      = "held"
 	)
 	old := time.Now().UTC().Add(-2 * time.Hour)
 	young := time.Now().UTC()
@@ -189,6 +198,8 @@ func TestReplayClusterOwnershipUnplacedRowOutcomes(t *testing.T) {
 		sole          bool
 		authoritative map[string]cluster.Placement
 		authErr       error
+		remote        bool
+		gen           string
 		want          string
 		wantRecord    string
 		wantErr       bool
@@ -212,6 +223,28 @@ func TestReplayClusterOwnershipUnplacedRowOutcomes(t *testing.T) {
 			authErr: errors.New("leader unreachable"), want: kept, wantErr: true},
 		{name: "no incarnation to match: kept", grace: time.Hour, createdAt: old, incarnation: "",
 			want: kept},
+		{name: "remote: older than the grace, no record: held as unproven", grace: time.Hour, createdAt: old, incarnation: "inc-row",
+			remote: true, gen: "gen-a", want: held},
+		{name: "remote: no cell id yet: kept for a later pass", grace: time.Hour, createdAt: old, incarnation: "inc-row",
+			remote: true, want: kept},
+		{name: "remote: post-delete record: destroyed", grace: time.Hour, createdAt: young, incarnation: "inc-row", deleted: true,
+			remote: true, gen: "gen-a", want: destroyed, wantRecord: "SYSTEM cluster.deleted_while_away"},
+		{name: "remote: younger than the grace: placed", grace: time.Hour, createdAt: young, incarnation: "inc-row",
+			remote: true, gen: "gen-a", want: placed},
+		{name: "remote: grace 0: held, so the operator sees it", grace: 0, createdAt: old, incarnation: "inc-row",
+			remote: true, gen: "gen-a", want: held},
+		{name: "remote: grace 0, a young row: held too (nothing proves it live)", grace: 0, createdAt: young, incarnation: "inc-row",
+			remote: true, gen: "gen-a", want: held},
+		{name: "remote: grace 0, no incarnation: kept, not held", grace: 0, createdAt: old, incarnation: "",
+			remote: true, gen: "gen-a", want: kept},
+		{name: "remote: no incarnation: kept, not held", grace: time.Hour, createdAt: old, incarnation: "",
+			remote: true, gen: "gen-a", want: kept},
+		{name: "remote: the cell still has a placement: kept, not held", grace: time.Hour, createdAt: old, incarnation: "inc-row",
+			remote: true, gen: "gen-a",
+			authoritative: map[string]cluster.Placement{"sb-row": {SandboxID: "sb-row", OwnerNodeID: "self", IncarnationID: "inc-row", State: cluster.PlacementStatePlaced}},
+			want:          kept},
+		{name: "remote: the authoritative read fails: kept and reported", grace: time.Hour, createdAt: old, incarnation: "inc-row",
+			remote: true, gen: "gen-a", authErr: errors.New("leader unreachable"), want: kept, wantErr: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -220,12 +253,13 @@ func TestReplayClusterOwnershipUnplacedRowOutcomes(t *testing.T) {
 			svc, st, _ := newServiceRuntimeHarness(t, rt)
 			svc.cfg.EnableCluster = true
 			svc.cfg.AuditDeletedGrace = tc.grace
+			svc.cfg.ClusterOrchestratorRemote = tc.remote
 			deleted := map[string]string{}
 			if tc.deleted {
 				deleted["sb-row"] = tc.incarnation
 			}
 			c := newDeletedLifecycleCluster(deleted)
-			c.sole, c.authoritative, c.authErr = tc.sole, tc.authoritative, tc.authErr
+			c.sole, c.authoritative, c.authErr, c.gen = tc.sole, tc.authoritative, tc.authErr, tc.gen
 			svc.AttachCluster(c)
 			sink := &memSecretAuditSink{}
 			svc.secretAudit = sink
@@ -241,7 +275,12 @@ func TestReplayClusterOwnershipUnplacedRowOutcomes(t *testing.T) {
 			rowGone := errors.Is(getErr, store.ErrNotFound)
 			runtimeGone := slices.Contains(rt.destroyIDs, "sb-row")
 			got := kept
+			if st.CellHeld("sb-row") {
+				got = held
+			}
 			switch {
+			case got == held && (asserted || rowGone || runtimeGone):
+				t.Fatalf("a held row was also asserted=%v rowGone=%v runtimeDestroyed=%v", asserted, rowGone, runtimeGone)
 			case asserted && !rowGone && !runtimeGone:
 				got = placed
 			case rowGone && runtimeGone && !asserted:
@@ -251,6 +290,22 @@ func TestReplayClusterOwnershipUnplacedRowOutcomes(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Fatalf("outcome = %s, want %s (asserted=%v rowGone=%v runtimeDestroyed=%v)", got, tc.want, asserted, rowGone, runtimeGone)
+			}
+			if got == held {
+				h, ok, err := st.RestoreHoldFor(ctx, "sb-row")
+				if err != nil || !ok || h.Reason != store.RestoreHoldUnproven || h.GenerationTo != tc.gen || h.IncarnationID != tc.incarnation {
+					t.Fatalf("hold = %+v %v %v", h, ok, err)
+				}
+				if v := restoreHoldsGauge.Get(store.RestoreHoldUnproven); v == nil || v.String() != "1" {
+					t.Fatalf("the unproven gauge = %v, want 1", v)
+				}
+				// The next pass skips the held row: no second hold, no destroy.
+				if _, err := svc.ReplayClusterOwnership(ctx); err != nil {
+					t.Fatalf("second pass: %v", err)
+				}
+				if len(rt.destroyIDs) != 0 || slices.Contains(c.assertedIDs(), "sb-row") {
+					t.Fatalf("second pass touched the held row: destroyed=%v asserted=%v", rt.destroyIDs, c.assertedIDs())
+				}
 			}
 			if tc.wantRecord == "" {
 				return

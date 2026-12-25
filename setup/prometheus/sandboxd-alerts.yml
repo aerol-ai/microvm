@@ -2066,8 +2066,8 @@ groups:
           severity: warning
           component: cell-generation
         annotations:
-          summary: "sandboxes from before a restore have waited an hour for a decision"
-          description: "After a restore, some sandboxes wait for an admin to keep or delete them, and they have waited more than an hour. With an instance, that worker holds them: they keep running, but nothing starts, moves or deletes them, and gateways do not route to one the cell does not place there. With no instance, the cell has rows whose node is dead or never confirmed them, and they do not fail over. Nothing ends the wait on its own. List them with aerolvm unplaced list."
+          summary: "held sandboxes have waited an hour for a decision"
+          description: "After a restore, or in a remote cell when a worker comes back with a sandbox the cell cannot prove deleted (reason unproven), some sandboxes wait for an admin to keep or delete them, and they have waited more than an hour. With an instance, that worker holds them: they keep running, but nothing starts, moves or deletes them, and gateways do not route to one the cell does not place there. With no instance, the cell has rows whose node is dead or never confirmed them, and they do not fail over. Nothing ends the wait on its own. List them with aerolvm unplaced list."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#restore-holds-waiting-sandboxdrestoreholdswaiting"
       - alert: SandboxdRestoreHoldsWaitingWeek
         expr: |
@@ -2082,6 +2082,20 @@ groups:
           summary: "sandboxes from before a restore have waited a week for a decision"
           description: "Sandboxes held or frozen after a restore have waited more than 7 days for an admin to keep or delete them. They still use capacity, and a frozen one does not fail over if its node dies. List them with aerolvm unplaced list and decide."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#restore-holds-waiting-sandboxdrestoreholdswaiting"
+      # N1 point 1 (internal/service/cluster_ownership.go,
+      # holdUnprovenLocalSandbox): in a remote cell a worker holds a
+      # sandbox with no placement and no delete record, older than the
+      # grace, instead of destroying it.
+      - alert: SandboxdUnprovenCopiesHeld
+        expr: max by (instance) (aerolvm_cluster_restore_holds{key="unproven"}) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: cell-generation
+        annotations:
+          summary: "a worker holds sandboxes the cell cannot prove deleted"
+          description: "{{ $labels.instance }} came back to a remote cell with {{ $value }} sandbox(es) the cell has no placement for and no record of deleting, older than SB_AUDIT_DELETED_GRACE (any age when it is 0). A flat cluster would destroy them; a remote cell holds them: they keep running, but nothing starts, moves or deletes them. Keep or delete each one from aerolvm unplaced list --reason unproven."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#unproven-copies-held-sandboxdunprovencopiesheld"
       # N1 (internal/cluster/delete_proof_await.go): in a remote cell a
       # delete's record waits until the nodes that may hold a copy say it
       # is gone. Every server reports the same count; agents report 0.

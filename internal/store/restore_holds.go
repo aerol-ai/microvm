@@ -37,6 +37,12 @@ const (
 	// hold or the cell's row has no incarnation id, so there is nothing to
 	// compare: neither this copy nor another.
 	RestoreHoldUnknownIncarnation = "unknown_incarnation"
+	// RestoreHoldUnproven: no reset held this row. In a remote cell the
+	// ownership replay found it with no placement and no delete record,
+	// older than the grace, so nothing proves it deleted or live, and the
+	// node holds it for the admin instead of destroying it
+	// (HoldUnprovenCopy). A flat cluster destroys such a row.
+	RestoreHoldUnproven = "unproven"
 )
 
 // Release reasons: the release pass's proofs that nothing changed.
@@ -127,6 +133,58 @@ func (s *Store) ConfirmCellGenerationReset(ctx context.Context, id, rootCut stri
 		s.holds.addOnce(sb, cellHoldRestore)
 	}
 	return g, nil
+}
+
+// HoldUnprovenCopy opens a hold, reason RestoreHoldUnproven, on id's live
+// row of incarnationID, under generation (the cell id the node answers to
+// now, so its held list carries the row). It reports whether it opened
+// one: false when the row is gone, of another lifetime, destroyed or being
+// rolled back, or already held. The row check and the insert are one
+// statement on the writer, so a delete that commits first leaves no hold
+// on a row that is gone, and a hold that is open stays as it was.
+//
+// generation_from is "": no reset is behind this hold. A later reset
+// writes it again as pending, and the release pass then decides it as it
+// does every other row.
+func (s *Store) HoldUnprovenCopy(ctx context.Context, id, incarnationID, generation string, now time.Time) (bool, error) {
+	id, incarnationID, generation = strings.TrimSpace(id), strings.TrimSpace(incarnationID), strings.TrimSpace(generation)
+	if id == "" || incarnationID == "" || generation == "" {
+		return false, errors.New("hold unproven copy: a sandbox id, its incarnation and the cell id are required")
+	}
+	if !s.restoreHoldsTable {
+		return false, nil
+	}
+	// Up before the write, as for a reset's holds: a guard that runs
+	// after the commit and before the set update must not read zero.
+	s.holds.maybe.Add(1)
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO restore_holds (sandbox_id, incarnation_id, generation_from, generation_to, held_at, reason, state, close_reason, closed_at)
+		SELECT id, audit_incarnation_id, '', ?, ?, ?, 'open', '', NULL
+		FROM sandboxes WHERE id = ? AND audit_incarnation_id = ? AND status <> 'destroyed' AND rollback_pending = 0
+		ON CONFLICT(sandbox_id) DO UPDATE SET
+			incarnation_id = excluded.incarnation_id,
+			generation_from = excluded.generation_from,
+			generation_to = excluded.generation_to,
+			held_at = excluded.held_at,
+			reason = excluded.reason,
+			state = 'open',
+			close_reason = '',
+			closed_at = NULL
+		WHERE restore_holds.state <> 'open'`,
+		generation, now.UTC(), RestoreHoldUnproven, id, incarnationID)
+	var n int64
+	if err == nil {
+		n, err = res.RowsAffected()
+	}
+	if err != nil || n == 0 {
+		s.holds.maybe.Add(-1)
+		if err != nil {
+			return false, fmt.Errorf("hold unproven copy: %w", err)
+		}
+		return false, nil
+	}
+	s.holds.addOnce(id, cellHoldRestore)
+	return true, nil
 }
 
 // closeRestoreHoldTx closes id's open restore hold in tx with reason and

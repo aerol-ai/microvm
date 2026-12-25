@@ -12,7 +12,7 @@ import (
 )
 
 // TestCellGenerationAlertRules lints the cell generation group (BYOC Phase
-// 3 item 7): the twelve alerts exist with their severities, every rule is
+// 3 item 7): the thirteen alerts exist with their severities, every rule is
 // complete, every metric it reads is registered in the Go tree, it uses
 // only the positional key label an expvar map exports and groups by
 // instance (the marker and the hold are per node), the page-at-once rules
@@ -69,6 +69,9 @@ func TestCellGenerationAlertRules(t *testing.T) {
 		"SandboxdDeleteProofsHigh":          {"warning", false},
 		"SandboxdDeleteProofsAtCap":         {"critical", false},
 		"SandboxdDeleteProofConfirmFailing": {"warning", false},
+		// N1 point 1: a remote cell's worker holds sandboxes it cannot
+		// prove deleted.
+		"SandboxdUnprovenCopiesHeld": {"warning", false},
 	}
 	seen := map[string]bool{}
 	for _, g := range rules.Groups {

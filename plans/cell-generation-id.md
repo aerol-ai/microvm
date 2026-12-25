@@ -1805,5 +1805,18 @@ acts. Built in `internal/cluster/delete_proof_await.go` (the cell) and
 - **Gates.** `fsmOpsVersion` 50. The leader sets the flag and takes the
   confirm only at that active version; Apply ignores both below it.
   Flat clusters keep today's rule (D11).
-- **Not changed.** An unplaced copy older than the grace with no record
-  is still destroyed as unproven (11.7, "no generation change").
+- **Unproven copies in a remote cell (point 1, a PR stacked on N1).** An
+  unplaced copy older than the grace with no record is held, not
+  destroyed: a restore hold with reason `unproven`, under the cell id the
+  node answers to, made by the ownership replay after the destroy's own
+  checks (the row is this lifetime, not held, and a strict read shows no
+  placement). With N1 a missing record no longer means a delete the node
+  missed; the cases left (a delete past the cap, a delete from before the
+  gate, a create that never finished) need the admin. It shows in
+  `aerolvm unplaced list`, counts in `aerolvm_cluster_restore_holds{key=unproven}`
+  and `aerolvm_cluster_ownership_replay_unplaced_total{key=held_unproven}`,
+  and `SandboxdUnprovenCopiesHeld` fires. Keep and delete work as for any
+  hold. A later reset writes it again as pending. Flat clusters still
+  destroy it (11.7). `SB_AUDIT_DELETED_GRACE=0` holds it too in a remote
+  cell, at any age: a row kept with no hold is in no list, and there the
+  operator must see it. A flat cluster keeps it unlisted (`kept_grace_off`).

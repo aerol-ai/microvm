@@ -617,6 +617,9 @@ them, one line each, with the node that has the sandbox and why it waits:
   unknown_incarnation  the cell places it on the node, with no copy to compare
   owner_gone           the cell names a node that is dead, removed or denied
   not_held             the cell names a live node that does not run it
+  unproven             not from a restore: in a remote cell, the node came
+                       back with it, and the cell has no record of it or
+                       of its delete
 
 FROM is who reported it: "node" (the node has the sandbox) or "cell" (only
 the cell's record has it). --node and --reason narrow the list. Past 1,000

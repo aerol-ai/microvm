@@ -105,7 +105,7 @@ The metrics:
 | `aerolvm_cluster_generation_carry_overflow_total` | node | Revoked tokens not carried because the carry was full (100,000). |
 | `aerolvm_cluster_generation_uncarried_tokens_total` | node | Carried tokens this node let work again after `aerolvm token uncarry`. |
 | `aerolvm_cluster_token_page_busy_total` | server | Token list pages refused with `503` because 32 were already being read; the node tries another server. |
-| `aerolvm_cluster_restore_holds{key}` | worker | Sandboxes this worker holds after a restore, by reason. |
+| `aerolvm_cluster_restore_holds{key}` | worker | Sandboxes this worker holds after a restore, by reason; `unproven` counts the ones it holds because the cell cannot prove them deleted. |
 | `aerolvm_cluster_restore_hold_oldest_seconds` | worker | Age of the oldest hold on this worker; 0 with none. |
 | `aerolvm_cluster_restore_hold_reports_total{key}` | worker | Held lists this worker sent to the cell (`sent`), and the ones it did not send: `store` (it could not read its holds), `version` (the cell is too old to keep them), `send` (the send failed; it tries again in 30 seconds). |
 | `aerolvm_cluster_restored_frozen_rows{key}` | server | The cell's rows from before the restore that do not fail over: `owner_gone` (their node is dead, removed or denied) and `frozen` (their node is alive). |
@@ -316,6 +316,7 @@ the cell (no `instance`) when frozen rows wait. The critical alert
    | `unknown_incarnation` | The cell places it on this worker, but one side has no copy id to compare. |
    | `owner_gone` | Only the cell has it, and its node is dead, removed or denied. |
    | `not_held` | Only the cell has it, and its node is alive but does not list it. |
+   | `unproven` | Not from a restore: see [Unproven copies held](#unproven-copies-held-sandboxdunprovencopiesheld). |
 
 2. Ask the sandbox's owner (its team) whether they still need it. A
    sandbox made after the backup may hold work that exists nowhere else.
@@ -378,6 +379,48 @@ The rows a worker holds are in its database, so they survive a restart, a
 reboot and an upgrade. Config changed after the backup (ports, domains,
 env) is lost for every sandbox the cell keeps: re-apply it.
 
+## Unproven copies held (`SandboxdUnprovenCopiesHeld`)
+
+This applies only to a remote cell. A worker came back to the cell with
+sandboxes the cell has no placement for and no record of deleting, and
+each is older than `SB_AUDIT_DELETED_GRACE` (any age when it is `0`).
+Nothing proves whether such a sandbox was deleted while the worker was
+away. A flat cluster destroys it, or with `SB_AUDIT_DELETED_GRACE=0`
+keeps it without telling anyone. A remote cell holds it for you instead, because there the record of a
+delete waits for every node that may have a copy (see the next section),
+so a missing record almost always means the sandbox was not deleted.
+
+The cases that are left:
+
+- The cell was at its cap of waiting records (`SB_AUDIT_DELETED_AWAIT_MAX`)
+  when the sandbox was deleted, and the record expired.
+- The sandbox was deleted before the cell kept records for its nodes.
+- A create on the worker never finished.
+
+Each held sandbox keeps running and keeps its capacity. Nothing starts,
+moves or deletes it on the cell's word, and a gateway does not route to it.
+
+1. List them:
+
+   ```
+   aerolvm unplaced list --reason unproven
+   ```
+
+2. Ask the sandbox's team whether they still need it.
+
+3. Keep or delete each one, as in
+   [Restore holds waiting](#restore-holds-waiting-sandboxdrestoreholdswaiting):
+
+   ```
+   aerolvm unplaced keep <sandbox>...
+   aerolvm unplaced delete <sandbox>...
+   ```
+
+   The owner's own delete, or the sandbox's timer, also ends the hold.
+
+If the alert fires on many workers at once, check whether the cell is at
+its cap (`SandboxdDeleteProofsAtCap`).
+
 ## Delete records waiting for nodes (`SandboxdDeleteProofsHigh`)
 
 This covers `SandboxdDeleteProofsHigh` (warning) and
@@ -410,8 +453,11 @@ same value on every server, and raise it only when all of them have memory
 to spare. The cap metric and its two alerts read each server's own value:
 on a server set differently they fire too early or too late. Past the
 cap, a new delete keeps an ordinary record, which the grace and the index
-cap remove. A node that is away then can put that sandbox back when it
-returns. The warning fires at half the cap, the critical alert at the cap.
+cap remove. A node that is away longer than that holds the sandbox for you
+when it returns (see
+[Unproven copies held](#unproven-copies-held-sandboxdunprovencopiesheld)),
+and one whose sandbox is younger than the grace can put it back. The
+warning fires at half the cap, the critical alert at the cap.
 
 1. Find the nodes that are away:
 
