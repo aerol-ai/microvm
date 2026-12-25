@@ -155,16 +155,28 @@ func TestL4RouteOwnerByName(t *testing.T) {
 		noRoute bool
 		refused int64
 		errs    int64
+		// cname is the responder's answer when not w-1.nodes.example. A
+		// target that reads as an address is never resolved (lookups 0).
+		cname   string
+		lookups int64
 	}{
-		{"one address", []string{"10.2.0.8"}, "10.2.0.8:443", false, 0, 0},
+		{"one address", []string{"10.2.0.8"}, "10.2.0.8:443", false, 0, 0, "", 3},
 		// TestMain's 192.0.2.1 is this node's: skipped, the next one dialed.
-		{"this node's address first", []string{"192.0.2.1", "10.2.0.8"}, "10.2.0.8:443", false, 0, 0},
-		{"only this node's address", []string{"192.0.2.1"}, "", true, 1, 0},
-		{"loopback", []string{"127.0.0.1"}, "127.0.0.1:443", false, 0, 0},
-		{"an IPv4-mapped address", []string{"::ffff:10.2.0.8"}, "10.2.0.8:443", false, 0, 0},
-		{"IPv6", []string{"2001:db8::8"}, "[2001:db8::8]:443", false, 0, 0},
-		{"no address", []string{}, "", true, 1, 0},
-		{"not found", nil, "", false, 0, 1},
+		{"this node's address first", []string{"192.0.2.1", "10.2.0.8"}, "10.2.0.8:443", false, 0, 0, "", 3},
+		{"only this node's address", []string{"192.0.2.1"}, "", true, 1, 0, "", 3},
+		{"loopback", []string{"127.0.0.1"}, "127.0.0.1:443", false, 0, 0, "", 3},
+		{"an IPv4-mapped address", []string{"::ffff:10.2.0.8"}, "10.2.0.8:443", false, 0, 0, "", 3},
+		{"IPv6", []string{"2001:db8::8"}, "[2001:db8::8]:443", false, 0, 0, "", 3},
+		{"no address", []string{}, "", true, 1, 0, "", 3},
+		{"not found", nil, "", false, 0, 1, "", 3},
+		// Review of #2133, P2-1: a CNAME target that reads as an address,
+		// with a zone (net.ParseIP refuses it, so the responder answers
+		// CNAME, and netip.ParseAddr takes it). Refused, never dialed.
+		{"a CNAME to an IPv6 address with a zone", nil, "", true, 1, 0, "2001:db8::5%en0.", 0},
+		{"a CNAME to this node's mapped address with a zone", nil, "", true, 1, 0, "::ffff:192.0.2.1%en0.", 0},
+		{"a CNAME to this node's mapped address", nil, "", true, 1, 0, "::ffff:192.0.2.1.", 0},
+		{"a CNAME to another node's address", nil, "10.2.0.8:443", false, 0, 0, "10.2.0.8.", 0},
+		{"a CNAME to another node's mapped address", nil, "10.2.0.8:443", false, 0, 0, "::ffff:10.2.0.8.", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			zone := map[string][]string{}
@@ -172,7 +184,11 @@ func TestL4RouteOwnerByName(t *testing.T) {
 				zone["w-1.nodes.example"] = tc.addrs
 			}
 			names := fakeOwnerNames(t, zone)
-			resp, addr := startResponder(t, map[string]answer{owner: {cname: "w-1.nodes.example."}})
+			cname := "w-1.nodes.example."
+			if tc.cname != "" {
+				cname = tc.cname
+			}
+			resp, addr := startResponder(t, map[string]answer{owner: {cname: cname}})
 			h := newL4Route(t, addr)
 			refused, errs := l4Counters.refused.Load(), l4Counters.errors.Load()
 			for i := range 3 {
@@ -192,8 +208,8 @@ func TestL4RouteOwnerByName(t *testing.T) {
 			if n := resp.count(owner); n != 1 {
 				t.Errorf("%d responder lookups for 3 connections, want 1 (the CNAME is cached)", n)
 			}
-			if n := names.Load(); n != 3 {
-				t.Errorf("%d name lookups for 3 connections, want 3 (never cached)", n)
+			if n := names.Load(); n != tc.lookups {
+				t.Errorf("%d name lookups for 3 connections, want %d (a name: never cached)", n, tc.lookups)
 			}
 			if d := l4Counters.refused.Load() - refused; d != 3*tc.refused {
 				t.Errorf("refused %d, want %d", d, 3*tc.refused)

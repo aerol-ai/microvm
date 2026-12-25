@@ -45,7 +45,9 @@ package caddymod
 // connection. The first address l4Dialable allows is set for the proxy, an
 // IP literal, so the proxy never resolves the name itself and dials only
 // what was checked. A name whose every address is this node's own is
-// refused like such an A answer.
+// refused like such an A answer. An address is checked again on each
+// connection too, A or CNAME: a CNAME target can read as an address
+// (with a zone, which net.ParseIP refuses), and one with a zone is refused.
 
 import (
 	"context"
@@ -168,8 +170,9 @@ var lookupOwnerName = net.DefaultResolver.LookupNetIP
 var ownerNameTimeout = 10 * time.Second
 
 // ownerDial is the address the proxy dials for a cached answer. An
-// address is dialed as is: lookup checked it. A name is resolved now, on
-// this connection, and the first address l4Dialable allows is dialed, in
+// address is checked again (no zone, then l4Dialable) and dialed unmapped.
+// A name is resolved now, on this connection, and the first address
+// l4Dialable allows is dialed, in
 // the resolver's order (the order the dialer would have tried). None
 // allowed: refused and closed, as for an A answer. The proxy gets one
 // address: a name with several loses the dialer's fallback to the next.
@@ -178,8 +181,22 @@ func ownerDial(ctx context.Context, dial string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, err := netip.ParseAddr(host); err == nil {
-		return dial, nil
+	if a, err := netip.ParseAddr(host); err == nil {
+		// Checked here too, not only in lookup: lookup checks A answers,
+		// but a CNAME target can also read as an address. The responder
+		// answers net.ParseIP's addresses with A, and net.ParseIP refuses
+		// a zone that netip.ParseAddr takes, so "<this node's address>%x"
+		// arrives as a CNAME. No owner needs a zone, and the zone would
+		// hide the address from l4Dialable's own-address set.
+		if a.Zone() != "" {
+			l4Counters.refused.Add(1)
+			return "", fmt.Errorf("%w: owner address %s has a zone; no owner needs one", errNoL4Route, host)
+		}
+		if !l4Dialable(net.IP(a.Unmap().AsSlice())) {
+			l4Counters.refused.Add(1)
+			return "", fmt.Errorf("%w: owner address %s is this node's own", errNoL4Route, host)
+		}
+		return net.JoinHostPort(a.Unmap().String(), port), nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, ownerNameTimeout)
 	defer cancel()
