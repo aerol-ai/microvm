@@ -1,0 +1,10 @@
+exit 0
+--- stdout
+ID      BASE   STATUS             EXPIRES                PROPOSER                    CREATED                SHA256         APPROVED
+p-1     7      Pending            2026-12-28T10:00:00Z   console:ops@aerol.example   2026-12-26T10:00:00Z   111111111111   -
+p-2     7      ApprovedNotTaken   2026-12-28T09:00:00Z   console:ops@aerol.example   2026-12-26T09:00:00Z   222222222222   2026-12-26T11:55:00Z
+p-old   6      Expired            2026-12-23T10:00:00Z   -                           2026-12-20T10:00:00Z   111111111111   -
+p-s     5      Stale              2026-12-28T10:00:00Z   console:ops@aerol.example   2026-12-26T10:00:00Z   111111111111   -
+--- stderr
+aerolvm: this gateway uses version 7 (console, proposal p-0), approved by alice@corp.example at 2026-12-25T09:00:00Z (27h ago)
+aerolvm: version 8 (console, proposal p-2): approved, not yet taken by the cell; approved at 2026-12-26T11:55:00Z (5m ago)

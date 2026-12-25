@@ -1,0 +1,17 @@
+exit 0
+--- stdout
+SHA-256:          3333333333333333333333333333333333333333333333333333333333333333
+Base version:     7 (SHA-256 4444444444444444444444444444444444444444444444444444444444444444)
+Becomes version:  8
+
+File:
+  issuers:
+    - url: https://helm.corp.example
+
+Changes from version 7:
+  + issuer https://helm.corp.example
+
+Checks:
+  PASS the file parses: 1 issuers, 0 bindings
+  PASS it becomes version 8
+--- stderr

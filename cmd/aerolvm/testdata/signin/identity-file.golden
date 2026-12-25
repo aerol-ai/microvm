@@ -1,0 +1,9 @@
+exit 0
+--- stdout
+Version:       7 (console, proposal p-0)
+SHA-256:       4444444444444444444444444444444444444444444444444444444444444444
+Approved by:   alice@corp.example at 2026-12-25T09:00:00Z (27h ago)
+Cell version:  7
+Sign-in:       works
+Pending:       version 8 (console, proposal p-2): approved, not yet taken by the cell; approved at 2026-12-26T11:55:00Z (5m ago), by bob@corp.example
+--- stderr

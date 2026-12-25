@@ -1,0 +1,11 @@
+exit 0
+--- stdout
+Version:       0 (the Helm file the cell was installed with; no version approved yet)
+SHA-256:       -
+Approved by:   -
+Cell version:  7
+Sign-in:       waits: this gateway does not know yet which version you approved, so sign-in through your identity provider gets 503
+Pending:       -
+Recovery:      the cell's version 7 (SHA-256 4444444444444444444444444444444444444444444444444444444444444444) was approved under a key no gateway holds now
+--- stderr
+aerolvm: the signer Secret was wiped, and sign-in waits until you approve a file again: `aerolvm identity-file approve-helm` approves the Helm file, or approve a proposal the console makes again

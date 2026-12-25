@@ -1,0 +1,9 @@
+exit 0
+--- stdout
+Version:       0 (the Helm file the cell was installed with; no version approved yet)
+SHA-256:       -
+Approved by:   -
+Cell version:  unknown: this gateway has not read the cell yet
+Sign-in:       works
+Pending:       -
+--- stderr

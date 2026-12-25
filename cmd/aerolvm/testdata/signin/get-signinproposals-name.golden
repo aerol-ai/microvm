@@ -1,0 +1,7 @@
+exit 0
+--- stdout
+signinproposal/p-1
+signinproposal/p-2
+signinproposal/p-old
+signinproposal/p-s
+--- stderr

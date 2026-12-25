@@ -1,0 +1,6 @@
+exit 0
+--- stdout
+--- stderr
+aerolvm: no sign-in proposals
+aerolvm: this gateway uses version 0 (the Helm file the cell was installed with; no version approved yet)
+aerolvm: this gateway waits to learn which version you approved; sign-in through your identity provider gets 503 until it does

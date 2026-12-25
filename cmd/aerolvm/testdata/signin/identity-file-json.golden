@@ -1,0 +1,20 @@
+exit 0
+--- stdout
+{
+  "version": 7,
+  "content_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+  "source": "console",
+  "proposal_id": "p-0",
+  "approver": "alice@corp.example",
+  "approved_at": "2026-12-25T09:00:00Z",
+  "waiting": false,
+  "cell_version": 7,
+  "pending": {
+    "version": 8,
+    "source": "console",
+    "proposal_id": "p-2",
+    "approver": "bob@corp.example",
+    "approved_at": "2026-12-26T11:55:00Z"
+  }
+}
+--- stderr
