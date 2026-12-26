@@ -414,6 +414,10 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	mux.Handle("GET "+PathPrefix+"/cluster/gateway-signer/approval-key", op(http.HandlerFunc(h.gatewayApprovalKey)))
 	mux.Handle("POST "+PathPrefix+"/cluster/gateway-signer/approval-key/rotate", op(http.HandlerFunc(h.rotateGatewayApprovalKey)))
 	mux.Handle("POST "+PathPrefix+"/cluster/gateway-signer/reset/ack", op(http.HandlerFunc(h.ackGatewaySignerReset)))
+	// A remote cell node's identity floor (gateway_approval_key.go):
+	// only the node's own operator, on the node that keeps it.
+	mux.Handle("GET "+PathPrefix+"/identity/floor", op(http.HandlerFunc(h.identityFloor)))
+	mux.Handle("POST "+PathPrefix+"/identity/floor/reset", op(http.HandlerFunc(h.resetIdentityFloor)))
 	// Single-node upgrade (plans/kubectl-style-cluster-ops.md §6.1): upload
 	// release files, start `sandboxd upgrade node`, read its progress. 409
 	// cluster_mode on a cluster; the rollout routes own upgrades there.

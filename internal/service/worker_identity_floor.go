@@ -237,3 +237,39 @@ func (s *Service) logWorkerFloor(a *approvedIdentity) {
 	}
 	s.logger.Info("identity: this worker's approved identity floor", "version", fl.Version, "path", a.workerFloor.path)
 }
+
+// errWorkerFloorMoved: the floor file no longer holds the floor a reset
+// names (a version the worker took meanwhile).
+var errWorkerFloorMoved = errors.New("the floor file no longer holds the floor the reset names")
+
+// reset moves the floor from from to to, for an operator's reset
+// (#2228), only while the file holds from exactly: the CAS with raise,
+// which a pass may run at the same time. A to of version 0 writes
+// version 0, so the worker takes "no approved file" again.
+func (f *workerIdentityFloor) reset(from, to identity.ApprovedFloor) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.read {
+		f.loadLocked()
+	}
+	if !f.read {
+		return fmt.Errorf("cannot read the floor file %s: %v", f.path, f.err)
+	}
+	if f.fl.Version != from.Version || !bytes.Equal(f.fl.ContentSHA256, from.ContentSHA256) {
+		return errWorkerFloorMoved
+	}
+	w := workerFloorFile{Version: to.Version}
+	if to.Version > 0 {
+		w.ContentSHA256 = hex.EncodeToString(to.ContentSHA256)
+	}
+	raw, err := json.Marshal(w)
+	if err == nil {
+		err = writeFileAtomicDurable(f.path, append(raw, '\n'), 0o600)
+	}
+	if err != nil {
+		workerFloorErrors.Add(workerFloorErrWrite, 1)
+		return err
+	}
+	f.fl, f.read, f.err = identity.ApprovedFloor{Version: to.Version, ContentSHA256: bytes.Clone(to.ContentSHA256)}, true, nil
+	return nil
+}

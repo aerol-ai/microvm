@@ -153,6 +153,10 @@ type signInBase struct {
 	// recovery: the base is the cell's version, which no gateway can check
 	// after a wiped signer Secret (coordinator's (b)).
 	recovery bool
+	// resetFloor: a recovery over the floor an operator's reset moved to
+	// the cell's version (#2228), not over a wiped Secret. Its write
+	// needs that floor exactly (FloorIs), not no floor (FloorBelow 1).
+	resetFloor bool
 }
 
 // approvalBase is the base of an approval this gateway makes now: the
@@ -164,7 +168,7 @@ func (s *Service) approvalBase(a *approvedIdentity, g *gatewaysigner.Signer) (si
 		return signInBase{}, fmt.Errorf("%w: it has not read its signer Secret yet; retry in a minute", ErrSignInApprovalUnavailable)
 	}
 	if a.sink.Waiting() {
-		if b, ok := s.signInRecovery(a, fl); ok {
+		if b, ok := s.signInRecovery(a, g, fl); ok {
 			return b, nil
 		}
 		return signInBase{}, fmt.Errorf("%w: it waits for the approved identity file (see the SandboxdIdentityWaiting runbook)", ErrSignInApprovalUnavailable)
@@ -185,16 +189,44 @@ func (s *Service) approvalBase(a *approvedIdentity, g *gatewaysigner.Signer) (si
 // while the Secret holds no floor, this gateway holds no version, and the
 // cell's version fails the check on unknown_key and nothing else it can
 // see: its approval names a key the Secret no longer holds.
-func (s *Service) signInRecovery(a *approvedIdentity, fl gatewaysigner.IdentityFloor) (signInBase, bool) {
+//
+// The same recovery is offered over a reset floor (#2228): the floor an
+// operator's reset moved to the cell's version, which is exactly the
+// cell's file and which no key the Secret holds approved. A floor that
+// checks, or any other version or file, still refuses it.
+func (s *Service) signInRecovery(a *approvedIdentity, g *gatewaysigner.Signer, fl gatewaysigner.IdentityFloor) (signInBase, bool) {
 	seen := a.cell.Load()
-	if fl.Version != 0 || seen == nil || seen.file == nil || a.files.HeldVersion() != 0 {
+	if seen == nil || seen.file == nil || a.files.HeldVersion() != 0 {
 		return signInBase{}, false
 	}
 	f := seen.file
+	sum := sha256.Sum256(f.Content)
+	reset := false
+	if fl.Version != 0 {
+		cells := s.ownCellIDs()
+		if fl.Version != f.Version || !bytes.Equal(fl.ContentSHA256, sum[:]) || len(cells) == 0 {
+			return signInBase{}, false
+		}
+		if _, checks := g.FloorApproval(cells[0]); checks {
+			return signInBase{}, false
+		}
+		reset = true
+	}
 	if a.files.Refusal(identity.ApprovedFile{Version: f.Version, Content: f.Content, Approval: f.Approval}, nil) != identity.ApprovalRefusedUnknownKey {
 		return signInBase{}, false
 	}
-	return signInBase{version: f.Version, sha: sha256.Sum256(f.Content), recovery: true}, true
+	return signInBase{version: f.Version, sha: sum, recovery: true, resetFloor: reset}, true
+}
+
+// guardRecovery sets the write's rule for a recovery: no floor at all
+// after a wipe, or exactly the reset floor (#2228).
+func (b signInBase) guardRecovery(ir *gatewaysigner.IdentityApproval) {
+	switch {
+	case b.resetFloor:
+		ir.FloorIs = &gatewaysigner.CheckedIdentity{Version: b.version, ContentSHA256: bytes.Clone(b.sha[:])}
+	case b.recovery:
+		ir.FloorBelow = 1
+	}
 }
 
 // ListSignInProposals is the cell's proposals as this gateway judges them,
@@ -292,9 +324,7 @@ func (s *Service) ApproveSignInProposal(ctx context.Context, id string, req mode
 		ap.BaseSHA256 = b.sha
 	}
 	ir := gatewaysigner.IdentityApproval{Approval: ap}
-	if b.recovery {
-		ir.FloorBelow = 1
-	}
+	b.guardRecovery(&ir)
 	made, err := g.ApproveIdentity(ctx, ir)
 	if err != nil {
 		return models.SignInApproveResult{Checks: checks}, signInApproveError(err)
@@ -378,7 +408,7 @@ func (s *Service) ApproveSignInHelm(ctx context.Context, req models.SignInApprov
 	if !read {
 		return models.SignInApproveResult{}, fmt.Errorf("%w: it has not read its signer Secret yet; retry in a minute", ErrSignInApprovalUnavailable)
 	}
-	b, ok := s.signInRecovery(a, fl)
+	b, ok := s.signInRecovery(a, g, fl)
 	if !ok {
 		return models.SignInApproveResult{}, ErrSignInRecoveryOnly
 	}
@@ -398,7 +428,9 @@ func (s *Service) ApproveSignInHelm(ctx context.Context, req models.SignInApprov
 		Source: identity.SignInFromHelm, Cell: cells[0], BaseVersion: b.version, BaseSHA256: b.sha,
 		Version: b.version + 1, ContentSHA256: want, Approver: apiTokenCreator(ctx),
 	}
-	made, err := g.ApproveIdentity(ctx, gatewaysigner.IdentityApproval{Approval: ap, HelmSHA256: want[:], FloorBelow: 1})
+	ir := gatewaysigner.IdentityApproval{Approval: ap, HelmSHA256: want[:]}
+	b.guardRecovery(&ir)
+	made, err := g.ApproveIdentity(ctx, ir)
 	if err != nil {
 		return models.SignInApproveResult{Checks: checks}, signInApproveError(err)
 	}
@@ -482,7 +514,12 @@ func (s *Service) takeBack(ctx context.Context, a *approvedIdentity, g *gateways
 	// (RevertIdentity checks it), or none for base 0. A base that fails
 	// on unknown_key was approved after a wipe (signInRecovery), which
 	// left no floor: that one goes back to none.
-	if b.version > 0 && a.files.Refusal(identity.ApprovedFile{Version: cur.Version, Content: cur.Content, Approval: cur.Approval}, nil) != identity.ApprovalRefusedUnknownKey {
+	// A recovery over a reset floor (#2228) goes back to that floor, never
+	// to none, so "no approved file" stays refused.
+	switch {
+	case b.resetFloor:
+		was = &gatewaysigner.IdentityFloor{Version: b.version, ContentSHA256: bytes.Clone(b.sha[:]), Approval: cur.Approval, HelmSHA256: gatewaysigner.HelmUnread()}
+	case b.version > 0 && a.files.Refusal(identity.ApprovedFile{Version: cur.Version, Content: cur.Content, Approval: cur.Approval}, nil) != identity.ApprovalRefusedUnknownKey:
 		was = &gatewaysigner.IdentityFloor{Version: b.version, ContentSHA256: bytes.Clone(b.sha[:]), Approval: cur.Approval, HelmSHA256: made.HelmSHA256}
 	}
 	reverted, err := g.RevertIdentity(ctx, made, was, cell)
@@ -860,7 +897,7 @@ func (s *Service) signInFileView(a *approvedIdentity, g *gatewaysigner.Signer) m
 		}
 	}
 	if fl, read := g.IdentityFloor(); read {
-		if b, ok := s.signInRecovery(a, fl); ok {
+		if b, ok := s.signInRecovery(a, g, fl); ok {
 			out.Recovery = &models.SignInRecoveryView{CellVersion: b.version, CellSHA256: hex.EncodeToString(b.sha[:])}
 		}
 	}

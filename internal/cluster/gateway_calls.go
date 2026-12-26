@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"sort"
 	"strings"
 )
 
@@ -76,17 +77,7 @@ func (a *Agent) doGatewayJSON(ctx context.Context, method, path string, in, out 
 	}
 	var firstErr error
 	for _, m := range members {
-		client := a.gatewayClients.getWith(a.internalClient, m.NodeID, IngressClientForPeer)
-		var err error
-		if a.internalClient == nil || client == nil || client == a.internalClient {
-			err = fmt.Errorf("%w: no pinned client for node:%s", ErrPeerCertNotGateway, m.NodeID)
-		} else {
-			// Only here does a peer call skip the cell generation rule
-			// (gatewayAnswers): the pinned client took only a certificate
-			// that names this gateway and the ingress role, so no server or
-			// worker answers on this path.
-			err = a.doPeerHTTP(ctx, client, strings.TrimRight(m.InternalURL, "/")+path, method, body, out, gatewayAnswers)
-		}
+		err := a.doGatewayMemberJSON(ctx, m, method, path, body, out)
 		if err == nil {
 			return nil
 		}
@@ -116,6 +107,58 @@ func (a *Agent) FetchGatewayKeysFromGateways(ctx context.Context, ask GatewayKey
 	}
 	if err := a.doGatewayJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
 		return GatewayKeysAnswer{}, err
+	}
+	return out, nil
+}
+
+// doGatewayMemberJSON sends one call to the gateway m, over the client
+// pinned to its certificate.
+func (a *Agent) doGatewayMemberJSON(ctx context.Context, m Member, method, path string, body []byte, out any) error {
+	client := a.gatewayClients.getWith(a.internalClient, m.NodeID, IngressClientForPeer)
+	if a.internalClient == nil || client == nil || client == a.internalClient {
+		return fmt.Errorf("%w: no pinned client for node:%s", ErrPeerCertNotGateway, m.NodeID)
+	}
+	// Only here does a peer call skip the cell generation rule
+	// (gatewayAnswers): the pinned client took only a certificate that
+	// names this gateway and the ingress role, so no server or worker
+	// answers on this path.
+	return a.doPeerHTTP(ctx, client, strings.TrimRight(m.InternalURL, "/")+path, method, body, out, gatewayAnswers)
+}
+
+// GatewayKeysFrom is one gateway's answer to
+// FetchGatewayKeysFromEveryGateway: the gateway, and its answer or why it
+// gave none.
+type GatewayKeysFrom struct {
+	NodeID string
+	Answer GatewayKeysAnswer
+	Err    error
+}
+
+// FetchGatewayKeysFromEveryGateway reads the feed from every live gateway,
+// not only the first that answers. Only an operator's reset of a worker's
+// identity floor uses it (#2228): a worker moves its floor to the version
+// the gateways serve, or to "no approved file", only when every gateway
+// that answers says the same. It reads, and writes nothing. A gateway that
+// does not prove its role or does not answer is in the list with its
+// error, so the reset can name it. The list is in node id order.
+func (a *Agent) FetchGatewayKeysFromEveryGateway(ctx context.Context, ask GatewayKeysAsk) ([]GatewayKeysFrom, error) {
+	members := a.gatewayMembers()
+	if len(members) == 0 {
+		return nil, ErrNoGateway
+	}
+	sort.Slice(members, func(i, j int) bool { return members[i].NodeID < members[j].NodeID })
+	path := PublicInternalGatewayKeysPath
+	if q := ask.query(); q != "" {
+		path += "?" + q
+	}
+	out := make([]GatewayKeysFrom, 0, len(members))
+	for _, m := range members {
+		var ans GatewayKeysAnswer
+		if err := a.doGatewayMemberJSON(ctx, m, http.MethodGet, path, nil, &ans); err != nil {
+			out = append(out, GatewayKeysFrom{NodeID: m.NodeID, Err: err})
+			continue
+		}
+		out = append(out, GatewayKeysFrom{NodeID: m.NodeID, Answer: ans})
 	}
 	return out, nil
 }

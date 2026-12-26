@@ -1528,36 +1528,29 @@ newest version it used in its floor file, so it refuses those versions
 (`below_floor`, then `floor_hash` at its floor's own version, which pages
 `SandboxdIdentityApprovalRefused`) and waits (`SandboxdIdentityWaiting`).
 This is a step of the restore. Once Aerol support confirms the restore
-of the cell, on each worker:
+of the cell, on each worker that waits, move its floor to the version
+the gateways serve now with the operator's
+[identity floor reset](#identity-floor-reset):
 
-1. Remove `identity-approved-floor.json` from the folder of the worker's
-   database (`SB_DB_PATH`). The command prints the file first, so the
-   change ticket can record the floor that was removed:
+1. Read the floor, and what each gateway serves:
 
    ```
    ns=<the workers' namespace>
    pod=<the worker pod>
-   kubectl -n $ns exec $pod -c agent -- sh -c 'f="$(dirname "$SB_DB_PATH")/identity-approved-floor.json"; cat "$f" && rm -- "$f" && echo "removed $f"'
+   kubectl -n $ns exec $pod -c agent -- sandboxd identity-floor show
    ```
 
-   On a VM, remove the file from the folder of `SB_DB_PATH` in
-   `/etc/sandboxd/sandboxd.env`.
-2. Restart only the worker's sandboxd. A file removed while sandboxd
-   runs changes nothing until it starts again. In Kubernetes, use step 2
-   of the
-   [safe restart](kubernetes.md#the-edge-stops-serving-tls-about-an-hour-after-a-refused-certificate),
-   which signals only sandboxd:
+   On a VM, run `sudo sandboxd identity-floor show` on the worker.
+2. Run the reset it prints, with the restore's change ticket:
 
    ```
-   kubectl -n $ns exec $pod -c agent -- sh -c 'set -- $(pgrep -P 0 -x -f sandboxd); pgrep -a -P 0 -x -f sandboxd; [ $# = 1 ] || { echo "stop: $# processes match, not 1. Nothing was signalled."; exit 1; }; kill -TERM $1 && echo "sent SIGTERM to $1"'
+   kubectl -n $ns exec $pod -c agent -- sandboxd identity-floor reset --from <floor> --to <version> --ticket <ticket> --yes
    ```
 
-   On a VM: `sudo systemctl restart sandboxd`. Sandboxes keep running
-   through either restart. Do not delete the worker pod: that ends every
-   sandbox on it, and on the chart's default `emptyDir` state volume it
-   also wipes the worker's database.
-3. The worker takes the cell's version from a gateway, and writes the
-   file again.
+   It needs no restart. `--to 0` is only for a cell that went back to
+   before its first approval, when every gateway says it holds none.
+3. The worker takes that version from a gateway at its next pass, and
+   writes the file again from there.
 
 ### Identity file after a wiped Secret
 
@@ -1596,8 +1589,9 @@ signer Secret means the Secret holds an approved version, or the cell's
 version fails for another reason: see
 [Identity approval refused](#identity-approval-refused). A Secret put
 back from a backup taken before the last approval key rotation holds an
-older approved version and lost the newer key: this step does not cover
-that case yet.
+older approved version and lost the newer key: the operator first runs
+the [identity floor reset](#identity-floor-reset), and then the admin
+runs these steps.
 
 A file that holds a control or invisible character gets a FAIL check
 and is never approved. That covers a terminal escape, a bidi control
@@ -1607,6 +1601,141 @@ may also hold the zero-width non-joiner and joiner (U+200C, U+200D),
 which Persian and Indic names need; a file the console proposes may
 not. The same check stops a gateway from signing a Helm change by
 itself: see [Identity Helm change refused](#identity-helm-change-refused).
+
+### Identity floor reset
+
+`SandboxdIdentityFloorReset` (critical) fires when the operator of a
+gateway or worker reset its identity floor. The floor is the newest
+approved identity-file version a node used. It keeps the node from
+taking an older file, or the unsigned answer "the cell holds no approved
+file", which could undo an approved change. After some restores the
+floor itself keeps a node waiting, and only this break-glass step gets
+it out. It weakens a guard on purpose, so:
+
+- Only the node's own operator runs it, in the node's pod, with the
+  node's token on its local listener (`sandboxd identity-floor`). The
+  cell's operator token from anywhere else, a fleet ticket, an
+  identity-provider sign-in and an API token are refused. Aerol's side
+  can never run it.
+- It names the floor it moves from and the floor it moves to, both
+  exactly (version and SHA-256), and a change ticket. It moves the floor;
+  it does not drop it while a source serves a version.
+- Each reset, and each refused one, writes an `identity_approval` audit
+  record on the node, with the reason `floor:reset` (or
+  `refused:floor reset (<guard>)`), and a WARN line. The record names
+  the ticket, both floors with their SHA-256, the node and the caller.
+- It is allowed once an hour per node. The time is kept in
+  `identity-floor-reset.json` next to the node's database (`SB_DB_PATH`),
+  so a restart does not reset it. The same reset sent again (a retry)
+  is allowed.
+- Every reset pages, and so does a reset whose signer Secret write did
+  not finish (key `failed`): it may have landed.
+
+Use it only in one of these cases:
+
+- **A gateway:** its signer Secret was put back from a backup taken
+  before the last approval key rotation, and every gateway restarted
+  since. The Secret holds the old key and an older floor; the cell
+  serves a newer version that the key the restore lost approved. The
+  gateways wait (`SandboxdIdentityWaiting`),
+  `sandboxd gateway-signer rotate-approval-key` answers that the gateway
+  has not checked the file, and `aerolvm identity-file` shows no
+  `Recovery` line. The reset rotates the approval key and moves the floor
+  to the cell's version, in one write. It signs nothing.
+- **A worker:** after a restore of both the cell and the signer Secret
+  ([Identity file after a Secret restore](#identity-file-after-a-secret-restore)).
+
+Two people take part. The ticket names both: the operator who runs the
+reset, and the person who confirmed the restore and the versions (Aerol
+support, for a restore of the cell). On a gateway the reset alone puts
+no file in use: the customer's admin approves the next version after it.
+
+On a gateway:
+
+In a cluster part way through an upgrade, finish upgrading the gateways
+first. The reset, and the admin's approval after it, must both go through
+gateways that run this version: an older gateway has no reset, and
+refuses the approval over a reset floor.
+
+1. In one gateway pod, read the state:
+
+   ```
+   ns=<the gateways' namespace>
+   pod=<a gateway pod>
+   kubectl -n $ns exec $pod -c agent -- sandboxd identity-floor show
+   ```
+
+   Check that it says `waiting: true`, that the floor is the restored
+   version, and that the source `cell` serves a newer version, refused
+   (`unknown_key`). The last line prints the reset allowed now.
+2. Run that reset with the ticket. Every API token the gateways made
+   before stops working, as with any approval key rotation: make new
+   ones after.
+
+   ```
+   kubectl -n $ns exec $pod -c agent -- sandboxd identity-floor reset --from <floor> --to <cell version> --ticket <ticket> --yes --rotate-approval-key <key id>
+   ```
+
+3. The customer's admin approves the next version under the new key:
+   `aerolvm identity-file` now shows the `Recovery` line, and the steps
+   of [Identity file after a wiped Secret](#identity-file-after-a-wiped-secret)
+   apply as they stand. The nodes take that version and stop waiting.
+
+On a worker, follow the steps in
+[Identity file after a Secret restore](#identity-file-after-a-secret-restore).
+
+The reset answers 409 when a guard does not hold, and writes nothing.
+The answer names the guard:
+
+| Guard | What it means | What to do |
+|---|---|---|
+| `not stuck` | The node uses a version, or does not wait; or the version it refuses is refused for another reason than the floor | Nothing to reset. Follow the alert that fired. |
+| `from` | The floor is not the one named, or it is 0 | Run `show` again and use its values. |
+| `to` | The sources serve another version, or the gateways that answered do not agree | Wait a pass (30 seconds), then run `show` again. |
+| `no answer` | The cell, or every gateway, did not answer | Fix the link first. A source that does not answer never allows a reset. |
+| `floor` | No key the gateway's Secret holds approved its floor | A plain `sandboxd gateway-signer rotate-approval-key` drops that floor: no reset is needed. |
+| `key` | The approval key named is not the current one | Run `show` again. |
+| `no read` | The gateway has not read its signer Secret or its cell yet, after a start | Wait a minute, then run `show` again. |
+| `secret` | The signer Secret changed while the reset ran | Run `show` again. |
+| `rate limit` | A reset ran on this node less than an hour ago | Wait until the time it prints. The same reset again is allowed. |
+| `rate limit file` | The node cannot read `identity-floor-reset.json` | See below. |
+| `floor file` | The worker cannot read its floor file | See step 4 of [Identity waiting](#identity-waiting). |
+| `caller` | The call did not come from the node's operator | Run `sandboxd identity-floor` in the node's pod. |
+
+The reset answers 503 when the gateway's write of its signer Secret did
+not finish. The write may have landed anyway, its answer lost: run
+`show`. If the floor moved, the reset is done. If not, send the same
+reset again (the rate limit allows it). The reset counts under
+`aerolvm_identity_floor_resets_total{key="failed"}`, and pages like a
+reset that was done: it may have landed.
+
+If the node cannot read `identity-floor-reset.json`, every reset is
+refused, and the answer names the file. The file holds the last reset
+and its ticket. Record what it holds in the ticket, then remove it by
+hand. The command prints it first:
+
+```
+kubectl -n $ns exec $pod -c agent -- sh -c 'f="$(dirname "$SB_DB_PATH")/identity-floor-reset.json"; cat "$f"; rm -- "$f" && echo "removed $f"'
+```
+
+On a VM, remove it from the folder of `SB_DB_PATH` in
+`/etc/sandboxd/sandboxd.env`. No restart is needed.
+
+When the alert fires:
+
+1. Find the ticket. The node's log line "the operator reset this node's
+   identity floor" names it, and so does the `identity_approval` record
+   with the reason `floor:reset`. A reset whose signer Secret
+   write did not finish logs "the reset may have been written" and has
+   the reason `failed:floor reset`: run `show` to see whether the floor
+   moved, and handle it as a reset either way.
+2. Match it to a planned restore. A reset with no ticket you know is a
+   security incident: someone with exec into the node's pod weakened
+   the guard. On a gateway, the reset alone puts no file in use: tell
+   the customer's admin not to approve a recovery they did not plan. Find
+   who had exec into the pod (the Kubernetes audit log), and remove that
+   access.
+3. The alert clears 15 minutes after the reset.
 
 ### Identity approval unpublished
 

@@ -622,6 +622,11 @@ var apiRows = map[string]Row{
 	"GET /v1/cluster/gateway-signer/approval-key":         call,
 	"POST /v1/cluster/gateway-signer/approval-key/rotate": admin,
 	"POST /v1/cluster/gateway-signer/reset/ack":           admin,
+	// A remote cell node's identity floor and its break-glass reset
+	// (#2228): the node's own operator only (internal/service
+	// identity_floor_reset.go).
+	"GET /v1/identity/floor":        call,
+	"POST /v1/identity/floor/reset": admin,
 
 	// Cell-to-node commands (5.3): the only routes an orchestrator node
 	// may call on a remote-mode node. Each handler also checks that the

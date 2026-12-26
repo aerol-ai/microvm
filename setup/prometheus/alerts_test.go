@@ -240,6 +240,8 @@ func TestKeyCustodyAlertRules(t *testing.T) {
 		"SandboxdIdentityWaiting":             "warning",
 		"SandboxdIdentityApprovalUnpublished": "warning",
 		"SandboxdIdentityHelmChangeRefused":   "warning",
+		// An operator's break-glass reset of a node's identity floor (#2228).
+		"SandboxdIdentityFloorReset": "critical",
 		// Tokens made at a gateway (Phase 4i part 3b).
 		"SandboxdGatewayTokenCreateLimit": "warning",
 		"SandboxdGatewayRevokedListFull":  "critical",
@@ -570,4 +572,14 @@ func githubAnchor(heading string) string {
 		}
 	}
 	return b.String()
+}
+
+// TestIdentityFloorResetAlertFires runs promtool's unit tests for
+// SandboxdIdentityFloorReset (testdata/sandboxd-identity-floor-reset.test.yaml,
+// #2228), on the setup rule and on the chart's copy: every reset an
+// operator makes pages, the first one on a node too (a series born at 1),
+// a refused reset never does, and a restart that drops the counter does
+// not fire. Same tools rule as TestRootHelperRefusalAlertFires.
+func TestIdentityFloorResetAlertFires(t *testing.T) {
+	promtoolOnSetupAndChart(t, "sandboxd-identity-floor-reset.test.yaml")
 }
