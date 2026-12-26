@@ -211,13 +211,16 @@ func (c *Cluster) recordLinkReport(gw string, r LinkReport) {
 	c.gossip.upsertLinkMembers(put)
 }
 
-// linkInfo is the sync answer: this node, the leader and the orchestrator
-// nodes. Each node carries its FSM ops version: a remote cell has no
-// orchestrator node in its gossip, so its version gates read them here
-// (Agent.controlPlaneAtLeast). A node from before this sent none, which
-// reads as 0 and holds every gate.
+// linkInfo is the sync answer: this node, the leader, the term and the
+// orchestrator nodes. Each node carries its FSM ops version: a remote cell
+// has no orchestrator node in its gossip, so its version gates read them
+// here (Agent.controlPlaneAtLeast). A node from before this sent none,
+// which reads as 0 and holds every gate.
 func (c *Cluster) linkInfo() LinkInfo {
 	info := LinkInfo{NodeID: c.nodeID, LeaderID: c.Leader(), Lanes: c.link.server.Lanes()}
+	if c.leaderTermHook != nil || (c.raft != nil && c.raft.raft != nil) {
+		_, info.LeaderTerm = c.leaderTerm()
+	}
 	for _, m := range c.gossip.currentMemberIndex().controlPlaneSnapshot() {
 		info.Servers = append(info.Servers, LinkMember{NodeID: m.NodeID, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion})
 	}
@@ -417,7 +420,10 @@ func (a *Agent) startAgentLink(cfg config.Config, ct *ClusterTLS) error {
 	// The edge state report goes only from a gateway, which holds the
 	// link session the cell checks it came over (edge_state_link.go).
 	if l.client != nil && cfg.ClusterEdgeReportFile != "" {
-		l.edge = &edgeReporter{path: cfg.ClusterEdgeReportFile, leader: func() string { return l.view().LeaderID },
+		l.edge = &edgeReporter{path: cfg.ClusterEdgeReportFile, leader: func() (string, uint64) {
+			v := l.view()
+			return v.LeaderID, v.LeaderTerm
+		},
 			servers: l.servers, send: a.sendEdgeReport, logger: a.logger}
 		l.wg.Add(1)
 		go func() {

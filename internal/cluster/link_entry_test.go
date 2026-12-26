@@ -366,12 +366,12 @@ func TestLinkWitness(t *testing.T) {
 func TestLinkInfoBookView(t *testing.T) {
 	b := newLinkInfoBook()
 	t0 := time.Unix(1_000_000, 0)
-	b.put(LinkInfo{NodeID: "o-1", LeaderID: "o-1", Servers: []LinkMember{{NodeID: "o-1", Role: "server"}, {NodeID: "o-2", Role: "old"}}}, t0)
-	b.put(LinkInfo{NodeID: "o-2", LeaderID: "o-2", Servers: []LinkMember{{NodeID: "o-2", Role: "server"}, {NodeID: "o-3", Role: "server"}}}, t0.Add(time.Second))
+	b.put(LinkInfo{NodeID: "o-1", LeaderID: "o-1", LeaderTerm: 4, Servers: []LinkMember{{NodeID: "o-1", Role: "server"}, {NodeID: "o-2", Role: "old"}}}, t0)
+	b.put(LinkInfo{NodeID: "o-2", LeaderID: "o-2", LeaderTerm: 5, Servers: []LinkMember{{NodeID: "o-2", Role: "server"}, {NodeID: "o-3", Role: "server"}}}, t0.Add(time.Second))
 	b.put(LinkInfo{NodeID: "o-3", Servers: []LinkMember{{NodeID: "o-3", Role: "server"}}}, t0.Add(2*time.Second))
 	v := b.view()
-	if v.LeaderID != "o-2" {
-		t.Fatalf("leader = %q, want the freshest answer that names one", v.LeaderID)
+	if v.LeaderID != "o-2" || v.LeaderTerm != 5 {
+		t.Fatalf("leader = %q in term %d, want the freshest answer that names one, with its term", v.LeaderID, v.LeaderTerm)
 	}
 	var got []string
 	for _, s := range v.Servers {
@@ -381,8 +381,8 @@ func TestLinkInfoBookView(t *testing.T) {
 		t.Fatalf("servers = %v", got)
 	}
 	b.drop("o-2")
-	if v := b.view(); v.LeaderID != "o-1" {
-		t.Fatalf("leader after o-2 dropped = %q", v.LeaderID)
+	if v := b.view(); v.LeaderID != "o-1" || v.LeaderTerm != 4 {
+		t.Fatalf("leader after o-2 dropped = %q in term %d", v.LeaderID, v.LeaderTerm)
 	}
 }
 

@@ -124,6 +124,8 @@ func TestReportCheck(t *testing.T) {
 		{name: "no certificate yet", change: func(r *Report) { r.CertNotAfterUnix = 0 }, want: []string{"34.120.7.10", "k8s-aerolvm-edge-1a2b.elb.us-east-1.amazonaws.com"}},
 		{name: "a certificate time before 1970", change: func(r *Report) { r.CertNotAfterUnix = -1 }, err: "is not a certificate's time"},
 		{name: "a certificate time past 9999", change: func(r *Report) { r.CertNotAfterUnix = maxCertNotAfter + 1 }, err: "is not a certificate's time"},
+		// The operator orders its reports; the leader reads the order.
+		{name: "a generation", change: func(r *Report) { r.Generation = 42 }, want: []string{"34.120.7.10", "k8s-aerolvm-edge-1a2b.elb.us-east-1.amazonaws.com"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := goodReport()
@@ -140,7 +142,7 @@ func TestReportCheck(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got.Domain != recorded || !slices.Equal(got.Addresses, tc.want) || got.DNS != r.DNS || got.CertNotAfterUnix != r.CertNotAfterUnix {
+			if got.Domain != recorded || !slices.Equal(got.Addresses, tc.want) || got.DNS != r.DNS || got.CertNotAfterUnix != r.CertNotAfterUnix || got.Generation != r.Generation {
 				t.Fatalf("Check = %+v, want domain %q, addresses %q and the rest as sent", got, recorded, tc.want)
 			}
 		})

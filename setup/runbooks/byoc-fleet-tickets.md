@@ -179,9 +179,11 @@ only from the data plane's own gateways (#2268):
 2. Each gateway reads that file every 5 seconds
    (`SB_CLUSTER_EDGE_REPORT_FILE`). It sends the report over its link to
    the cell's leader, as itself: when the report changes, when the cell
-   has a new leader, and every 5 minutes. After a failure it tries again
-   in 30 seconds. A cell with no domain (`no_recorded_domain`), or one
-   too old to take the report (`no_route`), gets it again in 1 hour.
+   has a new leader or its leader a new term (a 1-server cell that
+   restarted), and every 5 minutes. After a failure it tries again
+   in 30 seconds (after `stale_report`, in 5 minutes). A cell with no
+   domain (`no_recorded_domain`), or one too old to take the report
+   (`no_route`), gets it again in 1 hour.
 3. The leader takes it only over the link, only from a gateway's
    certificate, and only with role pins. The pins prove the certificate
    comes from the data plane's CA.
@@ -189,6 +191,17 @@ only from the data plane's own gateways (#2268):
 The leader keeps one report, in memory, for its own term. All gateways
 send the same report, so a repeat costs nothing. The rate limit (6 at
 once, then one every 10 seconds) does not count a repeat.
+
+The operator numbers each report it writes (`generation`). For 3
+minutes after the leader takes a report, or gets the same report with a
+higher number, it answers an older one with `409 stale_report`. The
+gateway then sends that old file again only after 5 minutes, and the
+new one as soon as it has it. Kubernetes copies a changed ConfigMap
+into each gateway at its own time, a minute or two apart. Without this,
+a gateway that still has the old file would send the kept report back
+to it, and then forward again. After 3 minutes the leader takes an older report
+again. So a ConfigMap made again from nothing is not shut out, and a
+second data plane still shows as flips.
 
 `POST /v1/cluster/edge-state` takes no report any more. It answers
 `403` (`not_operator`), or `409` (`no_recorded_domain`) on a cell with
@@ -205,7 +218,7 @@ file. It never holds the cell's reason.
 | `waiting` | No report yet: the operator has not written one. |
 | `taken` | The leader took it. |
 | `refused` | The cell refused it. The gateway sends it again when it changes, and every 5 minutes (every hour for `no_recorded_domain`). |
-| `failed` | It did not reach the leader, or the leader could not take it now. The gateway tries again in 30 seconds. For `no_route` it waits 1 hour; for `no_leader`, only until its next read of the file (5 seconds). |
+| `failed` | It did not reach the leader, or the leader could not take it now. The gateway tries again in 30 seconds. After `stale_report` it waits 5 minutes, or sends at once when its file changes. For `no_route` it waits 1 hour; for `no_leader`, only until its next read of the file (5 seconds). |
 | `bad_file` | The file is not a report. The gateway sends nothing until it is. |
 
 The codes the cell can answer:
@@ -218,17 +231,22 @@ The codes the cell can answer:
 | `invalid_report` (`400`) | The report fails the checks above. |
 | `rate_limited` (`429`) | Too many changes. |
 | `not_leader` (`503`) | The leader changed. |
+| `stale_report` (`409`) | The leader took a newer report less than 3 minutes ago: this gateway's file is behind. |
+| `internal` (`500`) | The leader could not keep the report. |
 
 A gateway sets these codes itself: `too_large` and `not_a_report` (with
 `bad_file`), `no_leader`, `unreachable` and `no_route` (a cell from
-before #2268; the gateway asks again in 1 hour).
+before #2268; the gateway asks again in 1 hour). An answer with any
+other code, or none, shows as `http_<status>`: it came from something
+between the gateway and the leader, and the gateway's log has its words.
 
 The operator reads `edge_report` from the gateways once a minute. It
 records a Warning on the AerolCluster:
 
 - `EdgeStateRefused`, once for each report and code, when the cell
   refuses the report or a gateway cannot read the file. The gateway's
-  log has the cell's reason.
+  log has the cell's reason. The event says when each code's report
+  goes again.
 - `EdgeStateNotSent`, once for each report, when no gateway shows
   `edge_report`. The gateways run a sandboxd from before #2268: upgrade
   them.
@@ -238,8 +256,8 @@ On the cell's servers:
 | Metric | What it counts |
 |---|---|
 | `aerolvm_cluster_edge_report_changes_total` | Reports the leader took that changed what it holds. |
-| `aerolvm_cluster_edge_report_flips_total` | Changes back to the report before the last one. If this keeps rising, two data planes under one data-plane CA are sending reports. |
-| `aerolvm_cluster_edge_report_refused_total` | Reports the cell refused, of every kind except `not_leader`. |
+| `aerolvm_cluster_edge_report_flips_total` | Changes back to the report before the last one, unless the operator wrote the change later (a higher `generation`). If this keeps rising, two data planes under one data-plane CA are sending reports. |
+| `aerolvm_cluster_edge_report_refused_total` | Reports the cell refused, of every kind. Only `not_leader` and `stale_report` are not logged at Warn: they are the normal path after a leader change and in a ConfigMap swap. |
 
 On a gateway, `aerolvm_cluster_agent_edge_report_failures_total` counts
 sends that got no answer.

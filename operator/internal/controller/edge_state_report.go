@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -42,10 +43,13 @@ import (
 // the cell's role pins, is. So this operator writes the report to the
 // ConfigMap <cluster>-edge-report (reportsEdgeState, addEdgeReport mounts
 // it in every gateway), and the gateways send it: on each change, when the
-// cell has a new leader, and every 5 minutes. Kubernetes RBAC on that one
-// ConfigMap guards the hand-off: only this operator writes ConfigMaps in
-// the cell's namespace, and those who can change it can change the
-// gateways too.
+// cell has a new leader or a new term, and every 5 minutes. Each change
+// has a higher generation than the last (edgeReportBody), so the cell's
+// leader can drop a report a gateway still has from before it: the
+// kubelet gives each gateway the new file at its own time (#2311).
+// Kubernetes RBAC on that one ConfigMap guards the hand-off: only this
+// operator writes ConfigMaps in the cell's namespace, and those who can
+// change it can change the gateways too.
 //
 // What the cell made of it shows on each gateway's /health (edge_report:
 // a state, a code, and which report). This operator reads that every
@@ -117,13 +121,30 @@ type edgeReportSent struct {
 	refused, notSent string
 }
 
-// edgeReportFile is the report as the gateways read it.
-func edgeReportFile(rep edgedns.Report) (string, error) {
-	raw, err := json.Marshal(rep)
-	if err != nil {
-		return "", err
+// edgeReportFile is the report as the gateways read it. A Report is
+// strings and numbers, so Marshal does not fail.
+func edgeReportFile(rep edgedns.Report) string {
+	raw, _ := json.Marshal(rep)
+	return string(raw) + "\n"
+}
+
+// edgeReportBody is the file to write over old, the one there now. The
+// same report keeps old as it is, generation and all, so a pass that
+// changes nothing writes nothing. A change gets a generation above old's,
+// and at least now in Unix seconds, so a ConfigMap made again from nothing
+// still counts up. The cell's leader drops a report older than the one it
+// took a few minutes ago: the kubelet gives each gateway the new file at
+// its own time (#2311).
+func edgeReportBody(old string, rep edgedns.Report, now time.Time) string {
+	prev, err := edgedns.DecodeReport([]byte(old))
+	if err == nil {
+		rep.Generation = prev.Generation
+		if edgeReportFile(rep) == old {
+			return old
+		}
 	}
-	return string(raw) + "\n", nil
+	rep.Generation = max(prev.Generation+1, uint64(max(now.Unix(), 0)))
+	return edgeReportFile(rep)
 }
 
 // reportEdgeState writes the edge state report and reads what the cell
@@ -146,14 +167,13 @@ func (r *ClusterReconciler) reportEdgeState(ctx context.Context, c *v1.AerolClus
 			r.event(c, corev1.EventTypeWarning, "EdgeStateRefused", why)
 		}
 		last.why = why
-		body, err := edgeReportFile(rep)
-		if err == nil {
-			cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: EdgeReportConfigMap(c.Name), Namespace: c.Namespace}}
-			err = r.apply(ctx, c, cm, func() {
-				cm.Labels = clusterLabels(c)
-				cm.Data = map[string]string{EdgeReportKey: body}
-			})
-		}
+		var body string
+		cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: EdgeReportConfigMap(c.Name), Namespace: c.Namespace}}
+		err := r.apply(ctx, c, cm, func() {
+			cm.Labels = clusterLabels(c)
+			body = edgeReportBody(cm.Data[EdgeReportKey], rep, r.now())
+			cm.Data = map[string]string{EdgeReportKey: body}
+		})
 		if err != nil {
 			log.FromContext(ctx).Info("edge state report not written; trying again next pass", "err", err.Error())
 		} else {
@@ -251,13 +271,37 @@ func (r *ClusterReconciler) readEdgeOutcome(ctx context.Context, c *v1.AerolClus
 	}
 	last.refused = key
 	r.event(c, corev1.EventTypeWarning, "EdgeStateRefused", fmt.Sprintf(
-		"the orchestrator refused this data plane's edge state report (%s; the gateways' logs have the reason). Aerol cannot point %s at the edge until it takes one; the gateways send it again when it changes, and every %s",
-		strings.Join(refused, ", "), domain, edgeReportEvery))
+		"the orchestrator has not taken this data plane's edge state report (%s; the gateways' logs have the reason). Aerol cannot point %s at the edge until it takes one. %s",
+		strings.Join(refused, ", "), domain, edgeRefusedWaits(refused)))
 }
 
-// edgeReportEvery is how often a gateway sends the report unchanged
-// (internal/cluster agent_edge_report.go): the events name it.
-const edgeReportEvery = 5 * time.Minute
+// How long a gateway waits before it sends a report again
+// (internal/cluster agent_edge_report.go): the events name them.
+const (
+	// edgeReportEvery: an unchanged report the cell refused.
+	edgeReportEvery = 5 * time.Minute
+	// edgeReportIdle: a cell with no edge domain (no_recorded_domain).
+	edgeReportIdle = time.Hour
+)
+
+// edgeRefusedWaits says when each refusal in refused ("state/code") goes
+// again, once for each kind (#2311).
+func edgeRefusedWaits(refused []string) string {
+	var waits []string
+	for _, s := range refused {
+		w := fmt.Sprintf("The gateways send it again when it changes, and every %s.", edgeReportEvery)
+		switch state, code, _ := strings.Cut(s, "/"); {
+		case state == edgedns.GatewayReportBadFile:
+			w = "A gateway that cannot read the file sends nothing until it changes."
+		case code == edgedns.ErrCodeNoRecordedDomain:
+			w = fmt.Sprintf("The orchestrator has no edge domain set; the gateways ask again every %s.", edgeReportIdle)
+		}
+		if !slices.Contains(waits, w) {
+			waits = append(waits, w)
+		}
+	}
+	return strings.Join(waits, " ")
+}
 
 // podEdgeReport reads edge_report from a gateway's GET /health on the API
 // port: a state, a code and a digest, nothing secret. nil: the gateway
@@ -276,7 +320,7 @@ func podEdgeReport(ctx context.Context, p *corev1.Pod) (*models.EdgeReportStatus
 // SERVFAIL): nothing is posted, so the cell keeps the last report, and a
 // later pass reports.
 //
-// An address the Service publishes (Azure, GKE) is reported as it is. On
+// An address the Service publishes (Azure, GKE) goes in plain form. On
 // AWS the Service publishes a name only, so the report gives the cell the
 // Network Load Balancer's addresses (edgedns.LoadBalancerAddresses), which
 // the cell checks against its deny list on every report. The lookup runs
@@ -288,8 +332,8 @@ func podEdgeReport(ctx context.Context, p *corev1.Pod) (*models.EdgeReportStatus
 // and says why (why): Aerol's record could point at an address another
 // AWS account now holds. An NLB name's answers that are not public
 // (an internal NLB, or a DNS firewall's) are left out too, with a why:
-// no public report names them. A Service's own IP addresses go as they
-// are, as before, and the cell refuses one that is not public. A name
+// no public report names them. A Service's own IP addresses go as
+// plainIP writes them, and the cell refuses one that is not public. A name
 // from any other cloud goes as it is, and the cell's host zones decide.
 func (r *ClusterReconciler) edgeReport(ctx context.Context, c *v1.AerolCluster) (rep edgedns.Report, why string, ok bool) {
 	rep = edgedns.Report{Domain: c.Spec.Edge.Domain, Addresses: []string{}}
@@ -305,7 +349,7 @@ func (r *ClusterReconciler) edgeReport(ctx context.Context, c *v1.AerolCluster) 
 		if svc.Spec.Type == corev1.ServiceTypeLoadBalancer {
 			for _, in := range svc.Status.LoadBalancer.Ingress {
 				if in.IP != "" {
-					rep.Addresses = append(rep.Addresses, in.IP)
+					rep.Addresses = append(rep.Addresses, plainIP(in.IP))
 				}
 				switch h := in.Hostname; {
 				case h == "":
@@ -370,6 +414,20 @@ func (r *ClusterReconciler) edgeReport(ctx context.Context, c *v1.AerolCluster) 
 	}
 	rep.CertNotAfterUnix = r.edgeCertNotAfter(ctx, c)
 	return rep, why, true
+}
+
+// plainIP writes a Service's IP address the way the NLB path writes its
+// own (edgedns.LoadBalancerAddresses): an IPv4-mapped address as IPv4,
+// and IPv6 in short, lower-case form. Otherwise "3.4.5.6" and
+// "::ffff:3.4.5.6" both pass slices.Compact and take two of the report's
+// slots, though the cell keeps one (#2311). What does not parse goes as
+// it is, and the cell refuses it.
+func plainIP(s string) string {
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		return s
+	}
+	return a.Unmap().String()
 }
 
 // edgeCertNotAfter is when the edge certificate expires, from the TLS
