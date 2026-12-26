@@ -233,6 +233,12 @@ func TestEdgeStateGenerations(t *testing.T) {
 		{name: "a low generation after none", at: 3*time.Minute + grace + 2*time.Second, term: 1, rep: gen(1, "34.120.7.13"), changed: true, kept: "34.120.7.13"},
 		{name: "a new term", at: 4*time.Minute + grace, term: 2, rep: gen(3, "34.120.7.10"), changed: true, kept: "34.120.7.10"},
 		{name: "older in the new term", at: 4*time.Minute + grace + time.Second, term: 2, rep: gen(2, "34.120.7.11"), stale: true, kept: "34.120.7.10"},
+		// The operator goes .10, .11, .10 in one kubelet swap. A gateway
+		// that skipped .11 sends .10 with the last generation: a repeat,
+		// which holds that generation from now. A gateway that caught .11
+		// then sends a report from before the operator's last change.
+		{name: "the same report, a newer generation", at: 15 * time.Minute, term: 2, rep: gen(5, "34.120.7.10"), kept: "34.120.7.10"},
+		{name: "the change between, from a gateway behind", at: 15*time.Minute + 30*time.Second, term: 2, rep: gen(4, "34.120.7.11"), stale: true, kept: "34.120.7.10"},
 	} {
 		now := t0.Add(tc.at)
 		var tokens float64

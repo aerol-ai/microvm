@@ -34,8 +34,9 @@ import (
 // limit once per change.
 //
 // The operator numbers its reports (edgedns.Report.Generation). For
-// edgeStaleGrace after the leader takes one, it drops an older one: a
-// gateway the kubelet has not given the new file yet (#2311). A newer
+// edgeStaleGrace after the leader takes one, or gets the one it holds
+// with a higher number, it drops an older one: a gateway the kubelet has
+// not given the new file yet (#2311). A newer
 // report that says what the one before the last said is the operator's
 // own change, never a flip.
 
@@ -105,6 +106,14 @@ func (b *edgeStateBox) put(leading bool, term uint64, now time.Time, r edgedns.R
 	switch {
 	case prev != nil && sameEdgeReport(*prev, r):
 		b.at = now
+		// The operator wrote this report again after a change between
+		// (X1, X2, X1 in one kubelet swap): hold the new generation, from
+		// now, so X2 from a gateway behind is older. A repeat of the same
+		// generation, which every gateway sends, moves neither (#2317
+		// review).
+		if olderEdgeReport(*prev, r) {
+			prev.Generation, b.since = r.Generation, now
+		}
 		return edgePut{}, nil
 	// Before the limit: like a repeat, a stale report changes nothing.
 	case prev != nil && olderEdgeReport(r, *prev) && now.Sub(b.since) < edgeStaleGrace:

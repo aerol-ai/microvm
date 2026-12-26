@@ -40,7 +40,7 @@ var (
 	// of the leader: how soon a change reaches the cell.
 	edgeReportPoll = 5 * time.Second
 	// edgeReportEvery is how often an unchanged report goes again to the
-	// same leader, taken or refused.
+	// same leader, taken, refused or stale.
 	edgeReportEvery = 5 * time.Minute
 	// edgeReportRetry is the wait after a call that failed, or that the
 	// leader could not take now.
@@ -193,8 +193,10 @@ func edgeReportOutcome(err error) (state, code string, wait time.Duration) {
 		return edgedns.GatewayReportFailed, fmt.Sprintf("http_%d", se.status), edgeReportRetry
 	case code == edgedns.ErrCodeStaleReport:
 		// The kubelet has not swapped this gateway's file yet: the new
-		// one, when it comes, goes at once as a change.
-		return edgedns.GatewayReportFailed, code, edgeReportRetry
+		// one, when it comes, goes at once as a change. The same file
+		// sooner than edgeReportEvery can only be refused again, or be
+		// taken once the grace ends though it is behind (#2317 review).
+		return edgedns.GatewayReportFailed, code, edgeReportEvery
 	case se.status == http.StatusTooManyRequests || se.status >= 500:
 		return edgedns.GatewayReportFailed, code, edgeReportRetry
 	default:

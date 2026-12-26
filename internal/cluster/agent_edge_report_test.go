@@ -82,6 +82,9 @@ func TestEdgeReporterStep(t *testing.T) {
 		{name: "an answer without the term", advance: 5 * time.Second, edit: func() { term = 0 }, state: edgedns.GatewayReportTaken, report: gwReport},
 		{name: "the term again", advance: 5 * time.Second, edit: func() { term = 7 }, state: edgedns.GatewayReportTaken, report: gwReport},
 		{name: "the next term", advance: time.Second, edit: func() { term = 8 }, to: "orch-1", state: edgedns.GatewayReportTaken, report: gwReport},
+		// A cell restored from a backup can come back in a lower term: any
+		// other term holds no report either.
+		{name: "a lower term, after a restore", advance: time.Second, edit: func() { term = 3 }, to: "orch-1", state: edgedns.GatewayReportTaken, report: gwReport},
 		// The leader blinks out of view: the outcome stays, nothing goes.
 		{name: "no leader for a moment", advance: time.Second, edit: func() { leader = "" }, state: edgedns.GatewayReportTaken, report: gwReport},
 		{name: "unchanged, edgeReportEvery later", advance: edgeReportEvery, edit: func() { leader = "orch-1" }, to: "orch-1", state: edgedns.GatewayReportTaken, report: gwReport},
@@ -102,6 +105,12 @@ func TestEdgeReporterStep(t *testing.T) {
 			state: edgedns.GatewayReportFailed, code: edgedns.GatewayCodeNoRoute, report: other},
 		{name: "no route: not again before edgeReportIdle", advance: edgeReportEvery, state: edgedns.GatewayReportFailed, code: edgedns.GatewayCodeNoRoute, report: other},
 		{name: "no route: again after it", advance: edgeReportIdle, to: "orch-1", state: edgedns.GatewayReportTaken, report: other},
+		// A file from before the operator's last change (#2311): the same
+		// file waits edgeReportEvery, and the new one goes at once.
+		{name: "stale", advance: time.Second, edit: func() { write(gwReport) }, answer: edgeAnswer(http.StatusConflict, edgedns.ErrCodeStaleReport), to: "orch-1",
+			state: edgedns.GatewayReportFailed, code: edgedns.ErrCodeStaleReport, report: gwReport},
+		{name: "stale: not again after edgeReportRetry", advance: edgeReportRetry, state: edgedns.GatewayReportFailed, code: edgedns.ErrCodeStaleReport, report: gwReport},
+		{name: "stale: the new file at once", advance: time.Second, edit: func() { write(other) }, to: "orch-1", state: edgedns.GatewayReportTaken, report: other},
 		{name: "a file that is not a report", advance: time.Second, edit: func() { write("{") }, state: edgedns.GatewayReportBadFile, code: edgedns.GatewayCodeNotAReport, report: "{"},
 		{name: "a file over the cap", advance: time.Second, edit: func() { write(strings.Repeat(" ", edgedns.MaxReportFileBytes+1)) },
 			state: edgedns.GatewayReportBadFile, code: edgedns.GatewayCodeTooLarge, report: strings.Repeat(" ", edgedns.MaxReportFileBytes+1)},
@@ -209,7 +218,7 @@ func TestEdgeReportOutcome(t *testing.T) {
 		{"rate limited", edgeAnswer(http.StatusTooManyRequests, edgedns.ErrCodeRateLimited), edgedns.GatewayReportFailed, edgedns.ErrCodeRateLimited, edgeReportRetry},
 		{"the cell's own failure", edgeAnswer(http.StatusInternalServerError, "internal"), edgedns.GatewayReportFailed, "internal", edgeReportRetry},
 		// The leader holds a newer report: this gateway's file is behind.
-		{"stale", edgeAnswer(http.StatusConflict, edgedns.ErrCodeStaleReport), edgedns.GatewayReportFailed, edgedns.ErrCodeStaleReport, edgeReportRetry},
+		{"stale", edgeAnswer(http.StatusConflict, edgedns.ErrCodeStaleReport), edgedns.GatewayReportFailed, edgedns.ErrCodeStaleReport, edgeReportEvery},
 		// A hop's JSON "error" in words, not one of the route's codes: only
 		// the status shows (#2311).
 		{"a hop's words, 4xx", edgeAnswer(http.StatusForbidden, "the gateway is not allowed here"), edgedns.GatewayReportFailed, "http_403", edgeReportRetry},

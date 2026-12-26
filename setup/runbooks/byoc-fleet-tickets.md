@@ -181,8 +181,9 @@ only from the data plane's own gateways (#2268):
    the cell's leader, as itself: when the report changes, when the cell
    has a new leader or its leader a new term (a 1-server cell that
    restarted), and every 5 minutes. After a failure it tries again
-   in 30 seconds. A cell with no domain (`no_recorded_domain`), or one
-   too old to take the report (`no_route`), gets it again in 1 hour.
+   in 30 seconds (after `stale_report`, in 5 minutes). A cell with no
+   domain (`no_recorded_domain`), or one too old to take the report
+   (`no_route`), gets it again in 1 hour.
 3. The leader takes it only over the link, only from a gateway's
    certificate, and only with role pins. The pins prove the certificate
    comes from the data plane's CA.
@@ -192,11 +193,13 @@ send the same report, so a repeat costs nothing. The rate limit (6 at
 once, then one every 10 seconds) does not count a repeat.
 
 The operator numbers each report it writes (`generation`). For 3
-minutes after the leader takes a report, it answers an older one with
-`409 stale_report`. Kubernetes copies a changed ConfigMap into each
-gateway at its own time, a minute or two apart. Without this, a gateway
-that still has the old file would send the kept report back to it, and
-then forward again. After 3 minutes the leader takes an older report
+minutes after the leader takes a report, or gets the same report with a
+higher number, it answers an older one with `409 stale_report`. The
+gateway then sends that old file again only after 5 minutes, and the
+new one as soon as it has it. Kubernetes copies a changed ConfigMap
+into each gateway at its own time, a minute or two apart. Without this,
+a gateway that still has the old file would send the kept report back
+to it, and then forward again. After 3 minutes the leader takes an older report
 again. So a ConfigMap made again from nothing is not shut out, and a
 second data plane still shows as flips.
 
@@ -215,7 +218,7 @@ file. It never holds the cell's reason.
 | `waiting` | No report yet: the operator has not written one. |
 | `taken` | The leader took it. |
 | `refused` | The cell refused it. The gateway sends it again when it changes, and every 5 minutes (every hour for `no_recorded_domain`). |
-| `failed` | It did not reach the leader, or the leader could not take it now. The gateway tries again in 30 seconds. That includes `stale_report`. For `no_route` it waits 1 hour; for `no_leader`, only until its next read of the file (5 seconds). |
+| `failed` | It did not reach the leader, or the leader could not take it now. The gateway tries again in 30 seconds. After `stale_report` it waits 5 minutes, or sends at once when its file changes. For `no_route` it waits 1 hour; for `no_leader`, only until its next read of the file (5 seconds). |
 | `bad_file` | The file is not a report. The gateway sends nothing until it is. |
 
 The codes the cell can answer:
