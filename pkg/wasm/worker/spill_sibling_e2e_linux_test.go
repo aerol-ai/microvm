@@ -4,7 +4,9 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,7 +38,10 @@ func TestSiblingProbeChild(t *testing.T) {
 	for _, p := range strings.Split(paths, ",") {
 		f, err := os.Open(p)
 		if err == nil {
-			_, err = f.Readdirnames(1)
+			// An empty folder reads as io.EOF: it was read all the same.
+			if _, err = f.Readdirnames(1); errors.Is(err, io.EOF) {
+				err = nil
+			}
 			_ = f.Close()
 		}
 		if err != nil {
