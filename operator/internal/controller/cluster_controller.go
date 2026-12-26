@@ -219,6 +219,23 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		if err := readNodes(); err != nil {
 			return ctrl.Result{}, err
 		}
+		// #2256: the record is about to move because the cache says the
+		// cell has not started. The cache can lag one pass behind the
+		// API server: server 0, made in the pass before, may not be in
+		// it yet, while the node controller is already making its pod
+		// from the record as it was. Moving the record now would name a
+		// ring that pod does not hold, and nothing would refuse. So the
+		// nodes are listed again past the cache, only on this pass; if
+		// one exists, the pass waits for the cache, writing nothing.
+		if rec := c.Status.InsecureSharedRing; !ringStarted(&c, nodes) && (rec == nil || *rec != insecureSharedRing(&c)) {
+			fresh, err := listNodes(ctx, r.apiReader(), &c)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if len(fresh) > 0 {
+				return ctrl.Result{RequeueAfter: time.Second}, nil
+			}
+		}
 		if ring := syncSharedRing(&c, nodes); why == "" && ring != "" {
 			why, reason = ring, "SharedRingChanged"
 		}
