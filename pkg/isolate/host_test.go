@@ -43,7 +43,7 @@ func shortRunDir(t *testing.T) string {
 
 func TestCapnpConfigContents(t *testing.T) {
 	cfg := capnpConfig("/run/control.sock", "/run/host.sock",
-		[]string{"/run/egress-0.sock", "/run/egress-1.sock"}, "/run/egress-deny.sock", "acme")
+		[]string{"/run/egress-0.sock", "/run/egress-1.sock"}, "/run/egress-deny.sock", "acme", false)
 	for _, want := range []string{
 		`address = "unix:/run/control.sock"`,
 		`external = (address = "unix:/run/host.sock"`,
@@ -65,6 +65,67 @@ func TestCapnpConfigContents(t *testing.T) {
 	// The old single shared "egress" service must be gone.
 	if strings.Contains(cfg, `(name = "EGRESS", service = "egress")`) {
 		t.Fatalf("config still wires the removed single EGRESS service:\n%s", cfg)
+	}
+}
+
+// TestCapnpConfigJitless: --jitless is in workerd's v8Flags exactly when
+// the group is jitless (#2358), as a field of the top-level Config, the
+// only place workerd reads V8 flags from. Either way, "internet" is the
+// deny socket.
+func TestCapnpConfigJitless(t *testing.T) {
+	for _, jitless := range []bool{false, true} {
+		cfg := capnpConfig("/run/control.sock", "/run/host.sock", []string{"/run/egress-0.sock"}, "/run/egress-deny.sock", "acme", jitless)
+		if got := strings.Count(cfg, "v8Flags"); got != map[bool]int{false: 0, true: 1}[jitless] {
+			t.Fatalf("jitless=%v: %d v8Flags lines:\n%s", jitless, got, cfg)
+		}
+		if jitless && !strings.Contains(cfg, "const config :Workerd.Config = (\n  v8Flags = [\"--jitless\"],\n  services = [") {
+			t.Fatalf("jitless: --jitless is not the Config's v8Flags:\n%s", cfg)
+		}
+		if !strings.Contains(cfg, `(name = "internet", external = (address = "unix:/run/egress-deny.sock", http = ())),`) {
+			t.Fatalf("jitless=%v: internet is not the deny socket:\n%s", jitless, cfg)
+		}
+	}
+}
+
+// TestWriteConfigCarriesJitless: the config a host writes, which in
+// privilege mode split is the only place the agent's setting reaches
+// workerd, follows Jail.Jitless.
+func TestWriteConfigCarriesJitless(t *testing.T) {
+	for _, jitless := range []bool{false, true} {
+		dir := shortRunDir(t)
+		h, err := NewHost(HostConfig{WorkerdPath: "/w", GroupKey: "acme", RunDir: dir, Jail: JailConfig{Jitless: jitless}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.writeConfig(); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, "config.capnp"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(string(raw), `v8Flags = ["--jitless"]`); got != jitless {
+			t.Fatalf("Jail.Jitless=%v: config has --jitless: %v", jitless, got)
+		}
+	}
+}
+
+// TestControllerSetsEveryGlobalOutbound pins what makes the "internet"
+// service unused: the controller loads Workers in one place, and gives
+// each a globalOutbound of its own, its egress slot's service or
+// EGRESS_DENY. A Worker with none would fall back to the controller's,
+// which is "internet".
+func TestControllerSetsEveryGlobalOutbound(t *testing.T) {
+	if n := strings.Count(controllerJS, "LOADER.get("); n != 1 {
+		t.Fatalf("controller loads Workers in %d places, want 1", n)
+	}
+	for _, want := range []string{
+		`const outbound = denied ? env.EGRESS_DENY : env["EGRESS_" + slot];`,
+		`globalOutbound: outbound,`,
+	} {
+		if !strings.Contains(controllerJS, want) {
+			t.Fatalf("controller lost %q", want)
+		}
 	}
 }
 

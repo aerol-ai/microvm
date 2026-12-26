@@ -1224,11 +1224,13 @@ type Config struct {
 	// (only to isolate a suspected filter fault). Enterprise mode requires
 	// enforce. SB_ISOLATE_SECCOMP_MODE.
 	IsolateSeccompMode string
-	// IsolateJitless launches workerd's V8 with --jitless: no writable+
-	// executable pages, so the seccomp allowlist can drop the W^X/JIT
-	// syscall surface at a large throughput cost. The honest alternative
-	// for the per-sandbox paranoid tier if the JIT allowlist proves too
-	// broad (plans/isolate-runtime.md §2.1). SB_ISOLATE_JITLESS.
+	// IsolateJitless launches workerd's V8 with --jitless (the generated
+	// config's v8Flags): no executable pages and no WebAssembly, so the
+	// seccomp allowlist can drop the W^X/JIT syscall surface at a large
+	// throughput cost (plans/isolate-runtime.md §2.1). It needs workerd
+	// v1.20261025.1 or newer: an older one aborts at every group start
+	// under --jitless (#2358). In privilege mode split the root helper
+	// reads the same setting for its filter. SB_ISOLATE_JITLESS.
 	IsolateJitless bool
 	// IsolateGroupIdleTTL is how long an isolate group may sit without
 	// Create/Invoke before the idle reaper tears the workerd process down

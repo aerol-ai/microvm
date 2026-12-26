@@ -266,6 +266,19 @@ A bundle is stored on **one** worker: the one AerolVM picked when you uploaded i
 
 Bundles stored in a registry, so that any worker can fetch them, are planned.
 
+## Turn off the JIT compiler
+
+V8 turns busy JavaScript into machine code while it runs. This is its JIT (just-in-time) compiler. To do it, V8 must make memory that it wrote executable. A bug in V8 most often becomes an attack in exactly that step. Jitless mode turns the compiler off.
+
+The server operator sets `SB_ISOLATE_JITLESS=true` in `/etc/sandboxd/sandboxd.env` and restarts `sandboxd`. On Kubernetes, put it in `worker.extraEnv`. In [privilege mode split](/enterprise/privilege-mode/), the server and the root helper read the same settings, and both need it: the server tells workerd to run without the JIT, and the helper picks the stricter jail filter.
+
+In jitless mode:
+
+- **No executable memory.** V8 only interprets your code. The jail's system-call filter refuses every request to make memory executable, so a V8 bug cannot add machine code to the process.
+- **No WebAssembly.** `typeof WebAssembly` is `"undefined"`. Code that uses WebAssembly, yours or a library's, fails with `WebAssembly is not defined`. In the default mode, WebAssembly works, including a module your Worker compiles while it starts.
+- **Slower JavaScript.** On our test machine, a handler that only returns a response took the same time, about 1 ms. A busy loop of plain JavaScript took 6 to 9 times as long: about 200 ms instead of 21 to 31 ms. JSON and regular expressions, which run inside V8's own code, took 1 to 4 times as long. A handler that mostly waits on `fetch()` barely changes.
+- **It needs workerd v1.20261025.1 or newer.** An older workerd stops as it starts in this mode, so every isolate create fails. It fails closed: nothing runs without the filter. The workerd that `--with-isolate` installs today, v1.20260717.1, is too old. When jitless mode is on, the server checks the version at start. With an older workerd, it logs the error `isolate jitless mode is on (SB_ISOLATE_JITLESS), but this workerd cannot run it`.
+
 ## Good to know
 
 - **No shell, no files, no programs.** `exec` only calls your fetch handler. The other toolbox calls (the toolbox is the helper the SDK talks to for files, sessions and processes) return `501 Not Implemented`. SSH is not available.
