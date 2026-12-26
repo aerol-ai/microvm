@@ -587,7 +587,12 @@ func TestCheckDropSafeIsHostprocs(t *testing.T) {
 // group, and the root helper hands it over only in that shape. A name it
 // does not make, and a folder that is not its own, are refused.
 func TestSharedSpillFolder(t *testing.T) {
+	// Without root a folder can go only to one of the user's own groups;
+	// root's gid 0 is never a worker group (CI runs this as root too).
 	gid := os.Getgid()
+	if os.Geteuid() == 0 {
+		gid = 65534
+	}
 	t.Setenv(spillEnv, "")
 	if err := SharedSpillFolder("sb-a", gid); !errors.Is(err, ErrNoSpillRoot) {
 		t.Fatalf("no spill root: %v", err)
