@@ -97,6 +97,13 @@ type Report struct {
 	// CertNotAfterUnix is when the edge certificate runs out, in Unix
 	// seconds. 0: no certificate yet.
 	CertNotAfterUnix int64 `json:"cert_not_after_unix,omitempty"`
+	// Generation orders the operator's reports: each change it writes
+	// has a higher one than the last. The leader uses it to drop a report
+	// a gateway still holds from before the last change
+	// (ErrCodeStaleReport), so a ConfigMap swap does not send the kept
+	// report back to the old one. 0: not set (an operator from before);
+	// the leader then takes reports in the order they come.
+	Generation uint64 `json:"generation,omitempty"`
 }
 
 // DNSState is the EdgeDNS condition: do D and *.D point at the load
@@ -234,7 +241,7 @@ func (r Report) Check(rules Rules) (Report, error) {
 		return Report{}, fmt.Errorf("%w: "+format, append([]any{ErrReportInvalid}, a...)...)
 	}
 	recorded, denied, hostZones := canonName(rules.Domain), rules.Denied, rules.HostZones
-	out := Report{Domain: canonName(r.Domain), DNS: r.DNS, CertNotAfterUnix: r.CertNotAfterUnix}
+	out := Report{Domain: canonName(r.Domain), DNS: r.DNS, CertNotAfterUnix: r.CertNotAfterUnix, Generation: r.Generation}
 	if out.Domain != recorded {
 		return refuse("domain %q is not this cell's domain %q", out.Domain, recorded)
 	}

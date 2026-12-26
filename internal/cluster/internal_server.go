@@ -450,7 +450,7 @@ func (s *internalServer) serveEdgeReport(w http.ResponseWriter, r *http.Request,
 	case errors.Is(err, ErrNotLeader):
 		writeEdgeReportError(w, edgeNotLeader())
 	case err != nil:
-		writeEdgeReportError(w, &edgeReportError{http.StatusInternalServerError, "internal", err.Error()})
+		writeEdgeReportError(w, &edgeReportError{http.StatusInternalServerError, edgeCodeInternal, err.Error()})
 	default:
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(st)

@@ -190,3 +190,73 @@ func TestEdgeStateFlips(t *testing.T) {
 		t.Fatalf("flips counted %d, want 3", got)
 	}
 }
+
+// The operator's generation orders its reports (#2311). For edgeStaleGrace
+// after the leader takes one, it drops an older one, spending none of the
+// limit and counting no flip: a gateway the kubelet has not given the new
+// file yet. Past the grace an older report is taken as before, so a second
+// data plane still shows as flips. A newer report that says what the one
+// before the last said is the operator's own change, not a flip. A report
+// with no generation is never older, and a new term has nothing to be
+// older than.
+func TestEdgeStateGenerations(t *testing.T) {
+	var b edgeStateBox
+	t0 := time.Unix(1_800_000_000, 0)
+	flips := edgeReportFlips.Value()
+	gen := func(g uint64, addr string) edgedns.Report {
+		r := edgeReport(addr)
+		r.Generation = g
+		return r
+	}
+	grace := edgeStaleGrace
+	for _, tc := range []struct {
+		name          string
+		at            time.Duration
+		term          uint64
+		rep           edgedns.Report
+		stale         bool
+		changed, flip bool
+		kept          string // the address the leader holds after
+	}{
+		{name: "the first report", term: 1, rep: gen(5, "34.120.7.10"), changed: true, kept: "34.120.7.10"},
+		{name: "the operator's change", at: time.Minute, term: 1, rep: gen(6, "34.120.7.11"), changed: true, kept: "34.120.7.11"},
+		{name: "the report before, from a gateway behind", at: time.Minute + 30*time.Second, term: 1, rep: gen(5, "34.120.7.10"), stale: true, kept: "34.120.7.11"},
+		{name: "a repeat of the kept one", at: 2 * time.Minute, term: 1, rep: gen(6, "34.120.7.11"), kept: "34.120.7.11"},
+		{name: "the operator changes back", at: 3 * time.Minute, term: 1, rep: gen(7, "34.120.7.10"), changed: true, kept: "34.120.7.10"},
+		{name: "older, just inside the grace", at: 3*time.Minute + grace - time.Second, term: 1, rep: gen(6, "34.120.7.11"), stale: true, kept: "34.120.7.10"},
+		{name: "older, past the grace", at: 3*time.Minute + grace, term: 1, rep: gen(6, "34.120.7.11"), changed: true, flip: true, kept: "34.120.7.11"},
+		{name: "no generation", at: 3*time.Minute + grace + time.Second, term: 1, rep: edgeReport("34.120.7.12"), changed: true, kept: "34.120.7.12"},
+		{name: "a low generation after none", at: 3*time.Minute + grace + 2*time.Second, term: 1, rep: gen(1, "34.120.7.13"), changed: true, kept: "34.120.7.13"},
+		{name: "a new term", at: 4*time.Minute + grace, term: 2, rep: gen(3, "34.120.7.10"), changed: true, kept: "34.120.7.10"},
+		{name: "older in the new term", at: 4*time.Minute + grace + time.Second, term: 2, rep: gen(2, "34.120.7.11"), stale: true, kept: "34.120.7.10"},
+	} {
+		now := t0.Add(tc.at)
+		var tokens float64
+		if b.limit != nil {
+			tokens = b.limit.TokensAt(now)
+		}
+		p, err := b.put(true, tc.term, now, tc.rep)
+		switch {
+		case tc.stale && !errors.Is(err, ErrEdgeReportStale):
+			t.Fatalf("%s: %+v, %v; want ErrEdgeReportStale", tc.name, p, err)
+		case tc.stale && b.limit.TokensAt(now) != tokens:
+			t.Fatalf("%s: a stale report spent the limit", tc.name)
+		case !tc.stale && (err != nil || p.changed != tc.changed || p.flip != tc.flip):
+			t.Fatalf("%s: %+v, %v; want changed %v, flip %v", tc.name, p, err, tc.changed, tc.flip)
+		}
+		st, err := b.get(true, tc.term)
+		if err != nil || st.Report == nil || !slices.Equal(st.Report.Addresses, []string{tc.kept}) {
+			t.Fatalf("%s: the leader holds %+v, %v; want %s", tc.name, st.Report, err, tc.kept)
+		}
+	}
+	if got := edgeReportFlips.Value() - flips; got != 1 {
+		t.Fatalf("flips counted %d, want 1", got)
+	}
+}
+
+// The waits the runbook gives. Written out, so a change to one fails here.
+func TestEdgeStaleGrace(t *testing.T) {
+	if edgeStaleGrace != 3*time.Minute {
+		t.Fatalf("edgeStaleGrace = %v", edgeStaleGrace)
+	}
+}

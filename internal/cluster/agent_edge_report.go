@@ -5,10 +5,10 @@ package cluster
 // cell's). The operator writes the report to a ConfigMap every gateway
 // mounts (SB_CLUSTER_EDGE_REPORT_FILE). Each gateway reads it every few
 // seconds and sends it to the cell's leader, as itself over its link
-// session: when it changes, when the link names a new leader (a leader
-// keeps the report in memory, for its term only), and every 5 minutes. Its
-// /health says what the cell made of the last one (models.EdgeReportStatus),
-// which is how the operator hears of a refusal.
+// session: when it changes, when the link names a new leader or a new term
+// (a leader keeps the report in memory, for its term only), and every 5
+// minutes. Its /health says what the cell made of the last one
+// (models.EdgeReportStatus), which is how the operator hears of a refusal.
 //
 // Every gateway sends the same report. The leader takes a report that
 // changes nothing without spending its limit, so the number of gateways
@@ -55,8 +55,10 @@ const edgeReportTimeout = 10 * time.Second
 
 // edgeReporter is a gateway's report loop.
 type edgeReporter struct {
-	path    string
-	leader  func() string
+	path string
+	// leader is the link view's leader and the term it leads in (0: a
+	// cell from before the term was in the view).
+	leader  func() (id string, term uint64)
 	servers func() []Member
 	send    func(ctx context.Context, server Member, body []byte) error
 	logger  *slog.Logger
@@ -66,11 +68,12 @@ type edgeReporter struct {
 	status atomic.Pointer[models.EdgeReportStatus]
 
 	// Only the loop touches these. raw is the file the last outcome is
-	// for, to is the leader it went to, and next is when it goes again,
-	// unchanged, to that leader.
-	raw  []byte
-	to   string
-	next time.Time
+	// for, to is the leader it went to and toTerm its term, and next is
+	// when it goes again, unchanged, to that leader.
+	raw    []byte
+	to     string
+	toTerm uint64
+	next   time.Time
 }
 
 // run reads the file at once and then every poll.
@@ -106,9 +109,14 @@ func (r *edgeReporter) step(ctx context.Context, now time.Time) {
 		r.set(edgedns.GatewayReportWaiting, "", nil)
 		return
 	}
-	leader := r.leader()
+	leader, term := r.leader()
 	changed := !bytes.Equal(raw, r.raw)
-	if !changed && (leader == "" || leader == r.to) && now.Before(r.next) {
+	// The same server leading in a new term holds no report: a leader keeps
+	// it for its own term (edge_state.go). A 1-server cell that restarted,
+	// or a server that won the lead back, has the same id (#2311). Term 0
+	// is never a new term: a cell from before, or an answer without it.
+	newTerm := term != 0 && term != r.toTerm
+	if !changed && (leader == "" || (leader == r.to && !newTerm)) && now.Before(r.next) {
 		return
 	}
 	r.raw = raw
@@ -135,6 +143,9 @@ func (r *edgeReporter) step(ctx context.Context, now time.Time) {
 	}
 	state, code, wait := edgeReportOutcome(err)
 	r.to, r.next = leader, now.Add(wait)
+	if term != 0 {
+		r.toTerm = term
+	}
 	prev := r.status.Load()
 	r.set(state, code, raw)
 	if state == edgedns.GatewayReportFailed && code == edgedns.GatewayCodeUnreachable {
@@ -167,6 +178,9 @@ func edgeReportOutcome(err error) (state, code string, wait time.Duration) {
 	var body edgedns.ErrorBody
 	_ = json.Unmarshal([]byte(se.message), &body)
 	code = body.Error
+	if !edgeCellCodes[code] {
+		code = ""
+	}
 	switch {
 	case se.status == http.StatusNotFound:
 		return edgedns.GatewayReportFailed, edgedns.GatewayCodeNoRoute, edgeReportIdle
@@ -174,8 +188,13 @@ func edgeReportOutcome(err error) (state, code string, wait time.Duration) {
 		return edgedns.GatewayReportRefused, code, edgeReportIdle
 	case code == "":
 		// Not the route's own answer: the internal server's peer check,
-		// or a hop between. Its words stay in the log, not on /health.
+		// or a hop between, with no JSON or an "error" the route never
+		// writes. Its words stay in the log, not on /health.
 		return edgedns.GatewayReportFailed, fmt.Sprintf("http_%d", se.status), edgeReportRetry
+	case code == edgedns.ErrCodeStaleReport:
+		// The kubelet has not swapped this gateway's file yet: the new
+		// one, when it comes, goes at once as a change.
+		return edgedns.GatewayReportFailed, code, edgeReportRetry
 	case se.status == http.StatusTooManyRequests || se.status >= 500:
 		return edgedns.GatewayReportFailed, code, edgeReportRetry
 	default:

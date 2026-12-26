@@ -98,6 +98,7 @@ func TestReportEdgeStateWritesTheFile(t *testing.T) {
 	}
 	renewed := notAfter.Add(60 * 24 * time.Hour)
 	var lastRV string
+	var lastGen uint64
 	for _, step := range []struct {
 		name    string
 		advance time.Duration
@@ -128,6 +129,10 @@ func TestReportEdgeStateWritesTheFile(t *testing.T) {
 			t.Fatalf("%s: written = %v (file there %v), want %v", step.name, rv != lastRV, ok, step.written)
 		}
 		lastRV = rv
+		if step.written != (rep.Generation > lastGen) || (step.written && rep.Generation < uint64(now.Unix())) {
+			t.Fatalf("%s: generation %d after %d at %d, written %v", step.name, rep.Generation, lastGen, now.Unix(), step.written)
+		}
+		lastGen = rep.Generation
 		if !slices.Equal(rep.Addresses, step.addrs) || rep.CertNotAfterUnix != step.expiry.Unix() {
 			t.Fatalf("%s: the file says %+v, want %q and expiry %d", step.name, rep, step.addrs, step.expiry.Unix())
 		}
@@ -270,6 +275,13 @@ func TestReportEdgeStateReadsTheGateways(t *testing.T) {
 		}
 		return edgedns.ReportDigest([]byte(cm.Data[EdgeReportKey]))
 	}
+	fileNow := func() string {
+		var cm corev1.ConfigMap
+		if err := cl.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: EdgeReportConfigMap(c.Name)}, &cm); err != nil {
+			return ""
+		}
+		return cm.Data[EdgeReportKey]
+	}
 	st := func(state, code, report string) *models.EdgeReportStatus {
 		return &models.EdgeReportStatus{State: state, Code: code, Report: report}
 	}
@@ -282,6 +294,8 @@ func TestReportEdgeStateReadsTheGateways(t *testing.T) {
 		answers map[string]*models.EdgeReportStatus
 		probed  bool
 		event   string
+		// says is in the event, when set: the wait it gives (#2311).
+		says string
 	}{
 		{name: "taken everywhere", answers: map[string]*models.EdgeReportStatus{
 			"gw-a": st(edgedns.GatewayReportTaken, "", current), "gw-b": st(edgedns.GatewayReportTaken, "", current), "gw-c": st(edgedns.GatewayReportTaken, "", current)},
@@ -290,20 +304,25 @@ func TestReportEdgeStateReadsTheGateways(t *testing.T) {
 			"gw-a": st(edgedns.GatewayReportRefused, edgedns.ErrCodeInvalidReport, current)}},
 		{name: "refused by one, the others do not answer", advance: time.Second, answers: map[string]*models.EdgeReportStatus{
 			"gw-a": st(edgedns.GatewayReportRefused, edgedns.ErrCodeInvalidReport, current)},
-			probed: true, event: "Warning EdgeStateRefused"},
+			probed: true, event: "Warning EdgeStateRefused", says: "send it again when it changes, and every 5m0s."},
 		{name: "the same refusal again", advance: edgeProbeEvery, answers: map[string]*models.EdgeReportStatus{
 			"gw-a": st(edgedns.GatewayReportRefused, edgedns.ErrCodeInvalidReport, current), "gw-b": st(edgedns.GatewayReportRefused, edgedns.ErrCodeInvalidReport, current)},
 			probed: true},
 		{name: "another code for the same report", advance: edgeProbeEvery, answers: map[string]*models.EdgeReportStatus{
 			"gw-a": st(edgedns.GatewayReportRefused, edgedns.ErrCodeNoRolePins, current), "gw-b": st(edgedns.GatewayReportTaken, "", current)},
 			probed: true, event: "Warning EdgeStateRefused"},
+		// A cell with no edge domain: asked again every hour; the other
+		// gateways' refusal waits 5 minutes. Each wait is said once.
+		{name: "no edge domain on the cell", advance: edgeProbeEvery, answers: map[string]*models.EdgeReportStatus{
+			"gw-a": st(edgedns.GatewayReportRefused, edgedns.ErrCodeNoRecordedDomain, current), "gw-b": st(edgedns.GatewayReportRefused, edgedns.ErrCodeNoRolePins, current), "gw-c": st(edgedns.GatewayReportRefused, edgedns.ErrCodeNoRolePins, current)},
+			probed: true, event: "Warning EdgeStateRefused", says: "no edge domain set; the gateways ask again every 1h0m0s. The gateways send it again when it changes, and every 5m0s."},
 		// A new file: the gateways still show the old one's outcome.
 		{name: "a new report, the old one's refusal", advance: edgeProbeEvery, edit: func() { moveLB("34.120.7.12") }, answers: map[string]*models.EdgeReportStatus{
 			"gw-a": st(edgedns.GatewayReportRefused, edgedns.ErrCodeNoRolePins, "old")},
 			probed: true},
 		{name: "a gateway cannot read the file", advance: edgeProbeEvery, answers: map[string]*models.EdgeReportStatus{
 			"gw-a": st(edgedns.GatewayReportBadFile, edgedns.GatewayCodeNotAReport, current)},
-			probed: true, event: "Warning EdgeStateRefused"},
+			probed: true, event: "Warning EdgeStateRefused", says: "A gateway that cannot read the file sends nothing until it changes."},
 		{name: "failed, not refused: the gateways try again", advance: edgeProbeEvery, answers: map[string]*models.EdgeReportStatus{
 			"gw-a": st(edgedns.GatewayReportFailed, edgedns.GatewayCodeUnreachable, current), "gw-b": st(edgedns.GatewayReportWaiting, "", "")},
 			probed: true},
@@ -323,8 +342,7 @@ func TestReportEdgeStateReadsTheGateways(t *testing.T) {
 		}
 		// The answers name the digest of the file this pass writes.
 		rep, _, _ := r.edgeReport(ctx, c)
-		body, _ := edgeReportFile(rep)
-		d := edgedns.ReportDigest([]byte(body))
+		d := edgedns.ReportDigest([]byte(edgeReportBody(fileNow(), rep, now)))
 		mu.Lock()
 		answers, probed = map[string]*models.EdgeReportStatus{}, nil
 		for k, v := range step.answers {
@@ -352,9 +370,53 @@ func TestReportEdgeStateReadsTheGateways(t *testing.T) {
 		if (step.event == "") != (got == "") || !strings.Contains(got, step.event) {
 			t.Fatalf("%s: events %q, want %q", step.name, got, step.event)
 		}
+		if !strings.Contains(got, step.says) {
+			t.Fatalf("%s: events %q, want one that says %q", step.name, got, step.says)
+		}
 		if strings.Contains(got, "10.0.0") || strings.Contains(got, "34.120.7") {
 			t.Fatalf("%s: an event names an address: %q", step.name, got)
 		}
+	}
+}
+
+// The file over the one there now (#2311): the same report keeps the
+// file as it is, so nothing is written; a change counts the generation
+// up, to at least the time in Unix seconds.
+func TestEdgeReportBody(t *testing.T) {
+	now := time.Date(2027, 1, 15, 8, 0, 0, 0, time.UTC)
+	rep := edgedns.Report{Domain: "acme.aerol.cloud", Addresses: []string{"34.120.7.10"}, DNS: edgedns.DNSState{Status: edgedns.DNSStatusTrue}}
+	with := func(r edgedns.Report, g uint64) edgedns.Report {
+		r.Generation = g
+		return r
+	}
+	moved := rep
+	moved.Addresses = []string{"34.120.7.11"}
+	for _, tc := range []struct {
+		name string
+		old  string
+		rep  edgedns.Report
+		want uint64
+		same bool // the old file, byte for byte
+	}{
+		{name: "no file yet", rep: rep, want: uint64(now.Unix())},
+		{name: "a file that is not a report", old: "{", rep: rep, want: uint64(now.Unix())},
+		{name: "the same report", old: edgeReportFile(with(rep, 41)), rep: rep, want: 41, same: true},
+		{name: "the same report, from an operator before generations", old: edgeReportFile(rep), rep: rep, want: 0, same: true},
+		{name: "a change, over a generation ahead of the clock", old: edgeReportFile(with(rep, uint64(now.Unix())+100)), rep: moved, want: uint64(now.Unix()) + 101},
+		{name: "a change, over a small generation", old: edgeReportFile(with(rep, 3)), rep: moved, want: uint64(now.Unix())},
+	} {
+		got := edgeReportBody(tc.old, tc.rep, now)
+		if tc.same != (got == tc.old) {
+			t.Fatalf("%s: kept the old file %v, want %v", tc.name, got == tc.old, tc.same)
+		}
+		r, err := edgedns.DecodeReport([]byte(got))
+		if err != nil || r.Generation != tc.want || !slices.Equal(r.Addresses, tc.rep.Addresses) {
+			t.Fatalf("%s: %+v, %v; want generation %d and %q", tc.name, r, err, tc.want, tc.rep.Addresses)
+		}
+	}
+	// A clock before 1970 still counts up from the file.
+	if r, _ := edgedns.DecodeReport([]byte(edgeReportBody(edgeReportFile(with(rep, 7)), moved, time.Unix(-5, 0)))); r.Generation != 8 {
+		t.Fatalf("a clock before 1970: generation %d, want 8", r.Generation)
 	}
 }
 
