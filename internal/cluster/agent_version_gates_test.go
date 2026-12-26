@@ -839,7 +839,8 @@ func TestGossipCellFloorMatchesTheGate(t *testing.T) {
 // what SandboxdAgentVersionGatesHeldByCell fires for: a gate off while the
 // link floor reaches its needs and the cell floor does not. Only gates on
 // the whole cluster are ever there, while a node in the cell is older or
-// the node has not joined its cell.
+// the node has not joined its cell. One case per gate puts both floors
+// exactly at its version, where a gate that wants more would be stuck.
 func TestAgentVersionGateGauge(t *testing.T) {
 	fv, low := fsmOpsVersion, lowestAgentGate()
 	prev := agentGateSource.Load()
@@ -864,13 +865,14 @@ func TestAgentVersionGateGauge(t *testing.T) {
 	// build: it does not hold the floor.
 	deadOld := gateAgent(fv, true, linkServers(fv, fv))
 	deadOld.gossip.currentMemberIndex().upsert(Member{NodeID: "wkr-gone", Alive: false, Role: config.NodeRoleWorker, FSMOpsVersion: low - 1})
-	for _, tc := range []struct {
+	type gaugeCase struct {
 		name  string
 		a     *Agent
 		floor string
 		cell  string
 		held  []string
-	}{
+	}
+	cases := []gaugeCase{
 		{"no agent (a server)", nil, "null", "null", nil},
 		{"flat: every server new", gateAgent(fv, false, linkServers(fv, fv)), "null", strconv.Itoa(fv), nil},
 		{"flat: one server below every gate", gateAgent(fv, false, linkServers(fv, low-1)), "null", strconv.Itoa(low - 1), nil},
@@ -881,7 +883,14 @@ func TestAgentVersionGateGauge(t *testing.T) {
 		{"remote: not joined to its cell yet", notJoined, strconv.Itoa(fv), "0", wholeCluster},
 		{"remote: a dead cell node on an old build holds nothing", deadOld, strconv.Itoa(fv), strconv.Itoa(fv), nil},
 		{"gateway: the lower server is the floor", gateway, strconv.Itoa(low), strconv.Itoa(fv), nil},
-	} {
+	}
+	// Both floors exactly at each gate's version: that gate and every
+	// lower one must be on, so a gate that wants more than its version
+	// shows up as stuck.
+	for _, g := range agentVersionGates {
+		cases = append(cases, gaugeCase{"remote: both floors at " + g.name + "'s version", gateAgent(g.v, true, linkServers(g.v)), strconv.Itoa(g.v), strconv.Itoa(g.v), nil})
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			useAgentGateSource(tc.a)
 			got, needs, cellNeeds := gaugeValues(t), mapValues(t, "aerolvm_agent_version_gate_needs"), mapValues(t, "aerolvm_agent_version_gate_cell_needs")
