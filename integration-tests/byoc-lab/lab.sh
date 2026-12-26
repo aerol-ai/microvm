@@ -23,7 +23,7 @@
 #              in cell B) and B's identity file naming it, then B, and
 #              waits until both cells are Ready
 #   check      only443, members, create-exec, tokens, failover, drain, previews,
-#              abandoned and signin
+#              abandoned, signin and signin-pending
 #   only443    a pod in B reaches A through the forwarders on 443, and none
 #              of A's own ports: B's nodes carry a firewall (chain BYOC-LAB,
 #              the customer's) that lets out only 443 and DNS, and nothing
@@ -55,6 +55,12 @@
 #              approves it at a B gateway; then A's cell holds it as the
 #              console's version, B's gateways use it, and a Dex sign-in
 #              still works
+#   signin-pending
+#              a proposal changes nothing while it waits (#2168): a second
+#              Dex on B (dex2), proposed on A as a second issuer, changes no
+#              B node's identity file, and a sign-in through it gets 401 at
+#              a B gateway while one through Dex gets 200; then it is
+#              withdrawn
 #   upgrade    a second build; A's spec.version raised alone: the cell rolls
 #              B's nodes too, B follows with its spec.version still on the
 #              old one and rolls nothing back
@@ -134,6 +140,8 @@ port_vars="${BYOC_LAB_PORT_VARS:-31524}"
 port_dex="${BYOC_LAB_PORT_DEX:-31525}"
 # A port-forward to one pod, for the per-pod calls (at_pod).
 port_pod="${BYOC_LAB_PORT_POD:-31526}"
+# The second Dex (dex2), an issuer B's admin never approves (signin-pending).
+port_dex2="${BYOC_LAB_PORT_DEX2:-31527}"
 # B's own identity provider (dex_up), in a namespace of its own on B. Its
 # issuer URL is https, as the identity file requires, but nothing fetches
 # it: no node ever reaches Dex (see identity_file).
@@ -520,29 +528,31 @@ enroll() {
   rm -f "$sd/enrollment-token"
 }
 
-# dex_up: B's own identity provider, as a customer runs one: Dex in its own
-# namespace on B, with one user (admin@byoc.test, in the group
+# dex_up [<name>]: B's own identity provider, as a customer runs one: Dex in
+# its own namespace on B, with one user (admin@byoc.test, in the group
 # byoc-lab-admins) and one client, byoc-lab, that may use the password
 # grant. The password and the client's secret are random, made once per
 # state dir, and never on a command line. Dex keeps its signing keys in
 # memory and rotates none within 720h, so the key set read here stays
-# right while the pod lives.
+# right while the pod lives. <name> (default dex) names the Deployment,
+# its Service and Secret, and the issuer's path: dex2 is a second issuer
+# with the same user and client, for signin-pending.
 dex_up() {
-  local hash
+  local n="${1:-dex}" hash
   if ! docker image inspect -f '{{join .RepoDigests " "}}' "$dex_image" 2>/dev/null | grep -q "$dex_digest"; then
     docker pull -q "${dex_image%:*}@$dex_digest" >/dev/null || die "pulling $dex_image"
     docker tag "${dex_image%:*}@$dex_digest" "$dex_image"
   fi
   kind load docker-image --name "$B" "$dex_image" >/dev/null
-  if [[ ! -s "$sd/dex-config.yaml" ]]; then
+  if [[ ! -s "$sd/$n-config.yaml" ]]; then
     (
       umask 077
-      python3 -c 'import secrets; print(secrets.token_hex(24))' >"$sd/dex-password"
-      python3 -c 'import secrets; print(secrets.token_hex(24))' >"$sd/dex-client-secret"
+      [[ -s "$sd/dex-password" ]] || python3 -c 'import secrets; print(secrets.token_hex(24))' >"$sd/dex-password"
+      [[ -s "$sd/dex-client-secret" ]] || python3 -c 'import secrets; print(secrets.token_hex(24))' >"$sd/dex-client-secret"
       hash="$(htpasswd -inBC 10 admin <"$sd/dex-password" | cut -d: -f2-)"
       [[ "$hash" == \$2* ]] || die "htpasswd made no bcrypt hash"
-      cat >"$sd/dex-config.yaml.new" <<DEX
-issuer: $dex_issuer
+      cat >"$sd/$n-config.yaml.new" <<DEX
+issuer: ${dex_issuer%/dex}/$n
 storage: { type: memory }
 web: { http: 0.0.0.0:5556 }
 signer: { type: local, config: { keysRotationPeriod: 720h } }
@@ -561,25 +571,25 @@ staticPasswords:
     userID: byoc-lab-admin
     groups: [byoc-lab-admins]
 DEX
-      mv "$sd/dex-config.yaml.new" "$sd/dex-config.yaml"
+      mv "$sd/$n-config.yaml.new" "$sd/$n-config.yaml"
     )
   fi
   kb create namespace "$DEXNS" --dry-run=client -o yaml | kb apply -f - >/dev/null
   kb label namespace "$DEXNS" pod-security.kubernetes.io/enforce=restricted --overwrite >/dev/null
-  kb -n "$DEXNS" create secret generic dex --from-file=config.yaml="$sd/dex-config.yaml" --dry-run=client -o yaml |
+  kb -n "$DEXNS" create secret generic "$n" --from-file=config.yaml="$sd/$n-config.yaml" --dry-run=client -o yaml |
     kb apply -f - >/dev/null
   # The config's hash on the pod: a new config makes a new pod.
   kb -n "$DEXNS" apply -f - >/dev/null <<YAML
 apiVersion: apps/v1
 kind: Deployment
-metadata: { name: dex }
+metadata: { name: $n }
 spec:
   replicas: 1
-  selector: { matchLabels: { app: dex } }
+  selector: { matchLabels: { app: $n } }
   template:
     metadata:
-      labels: { app: dex }
-      annotations: { byoc-lab/config: "$(shasum -a 256 <"$sd/dex-config.yaml" | cut -c1-16)" }
+      labels: { app: $n }
+      annotations: { byoc-lab/config: "$(shasum -a 256 <"$sd/$n-config.yaml" | cut -c1-16)" }
     spec:
       securityContext: { runAsNonRoot: true, runAsUser: 65534, runAsGroup: 65534, seccompProfile: { type: RuntimeDefault } }
       containers:
@@ -588,24 +598,27 @@ spec:
           imagePullPolicy: Never
           command: [/usr/local/bin/dex, serve, /etc/dex/config.yaml]
           ports: [{ containerPort: 5556 }]
-          readinessProbe: { httpGet: { path: /dex/.well-known/openid-configuration, port: 5556 } }
+          readinessProbe: { httpGet: { path: /$n/.well-known/openid-configuration, port: 5556 } }
           securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
           volumeMounts: [{ name: config, mountPath: /etc/dex, readOnly: true }]
-      volumes: [{ name: config, secret: { secretName: dex } }]
+      volumes: [{ name: config, secret: { secretName: $n } }]
 ---
 apiVersion: v1
 kind: Service
-metadata: { name: dex }
+metadata: { name: $n }
 spec:
-  selector: { app: dex }
+  selector: { app: $n }
   ports: [{ port: 5556, targetPort: 5556 }]
 YAML
-  kb -n "$DEXNS" rollout status deployment/dex --timeout=5m >/dev/null || die "Dex on cell B is not ready"
+  kb -n "$DEXNS" rollout status "deployment/$n" --timeout=5m >/dev/null || die "Dex ($n) on cell B is not ready"
 }
 
-# dex_reach: a port-forward to Dex, made again when it stopped answering.
+# dex_reach [<name>]: a port-forward to that Dex (default dex), made again
+# when it stopped answering.
 dex_reach() {
-  curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$port_dex/dex/keys" || forward b dex 5556 "$port_dex" "$DEXNS"
+  local n="${1:-dex}" p="$port_dex"
+  [[ "$n" == dex ]] || p="$port_dex2"
+  curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$p/$n/keys" || forward b "$n" 5556 "$p" "$DEXNS"
 }
 
 # identity_file <namespace>: B's identity file, in the ConfigMap
@@ -643,18 +656,19 @@ IDENTITY
     --from-file=jwks.json="$sd/dex-jwks.json" --dry-run=client -o yaml | kb apply -f - >/dev/null
 }
 
-# dex_login: an ID token for admin@byoc.test from Dex's password grant, as
-# the header file auth-dex. The form is a file, so no secret is on a
-# command line.
+# dex_login [<name>]: an ID token for admin@byoc.test from that Dex's
+# password grant (default dex), as the header file auth-<name>. The form is
+# a file, so no secret is on a command line.
 dex_login() {
-  local out tok
-  dex_reach || { echo "lab.sh: no port-forward to Dex" >&2; return 1; }
+  local n="${1:-dex}" p="$port_dex" out tok
+  [[ "$n" == dex ]] || p="$port_dex2"
+  dex_reach "$n" || { echo "lab.sh: no port-forward to Dex ($n)" >&2; return 1; }
   (umask 077; printf 'grant_type=password&scope=openid+email+profile+groups&client_id=byoc-lab&client_secret=%s&username=admin%%40byoc.test&password=%s' \
     "$(<"$sd/dex-client-secret")" "$(<"$sd/dex-password")" >"$sd/dex-form")
-  out="$(curl -s --max-time 30 -d "@$sd/dex-form" "http://127.0.0.1:$port_dex/dex/token" || true)"
+  out="$(curl -s --max-time 30 -d "@$sd/dex-form" "http://127.0.0.1:$p/$n/token" || true)"
   rm -f "$sd/dex-form"
-  tok="$(j "d['id_token']" <<<"$out" 2>/dev/null)" || { echo "lab.sh: no ID token from Dex: $(cut -c1-200 <<<"$out")" >&2; return 1; }
-  (umask 077; printf 'Authorization: Bearer %s\n' "$tok" >"$sd/auth-dex")
+  tok="$(j "d['id_token']" <<<"$out" 2>/dev/null)" || { echo "lab.sh: no ID token from Dex ($n): $(cut -c1-200 <<<"$out")" >&2; return 1; }
+  (umask 077; printf 'Authorization: Bearer %s\n' "$tok" >"$sd/auth-$n")
 }
 
 install_b() {
@@ -770,7 +784,7 @@ up() {
   echo "$install_mode" >"$sd/install-mode"
   # A new cell A has a new admin token, and a new cell B a new signer
   # Secret: never use the last run's tokens.
-  rm -f "$sd/auth-a" "$sd/auth-b" "$sd/auth-b.new" "$sd/auth-dex"
+  rm -f "$sd/auth-a" "$sd/auth-b" "$sd/auth-b.new" "$sd/auth-dex" "$sd/auth-dex2"
   build_images "$tag"
   make_cluster "$A" 0
   make_cluster "$B" 2 "$b_pods" "$b_services"
@@ -846,6 +860,39 @@ check_only443() {
   step "$rc" "only443: the gateways' links went through the link forwarder ($out connections)"
 }
 
+# signin_base: the version of B's identity file that A's cell holds, once
+# it is a signed one; nothing after 3 minutes with none. A B gateway signs
+# B's Helm file as version 1 on a pass after B is up, and a proposal on
+# version 0 made before then goes stale when version 1 lands. After an
+# earlier run the version is the console's. The cell's last answer is in
+# <state-dir>/signin-file.
+signin_base() {
+  local out base i
+  for i in $(seq 1 90); do
+    out="$(api a GET /cluster/signin/file || true)"
+    printf '%s' "$out" >"$sd/signin-file"
+    base="$(j "d['version'] if d['version'] >= 1 and d['source'] in ('gateway', 'console') else ''" <<<"$out" 2>/dev/null)" || base=""
+    [[ -n "$base" ]] && break
+    sleep 2
+  done
+  printf '%s' "$base"
+}
+
+# b_identity: the identity file each B node uses, as its counters show it:
+# one line per gateway and worker pod, "<namespace>/<pod> <approved
+# version> <file hash>", sorted. A pod whose counters could not be read
+# shows "unread".
+b_identity() {
+  local node out
+  while read -r node; do
+    [[ -n "$node" ]] || continue
+    node="${node#b:}"
+    out="$(pod_vars "${node%%/*}" "${node#*/}" |
+      j "str(d['aerolvm_identity_file_approved_version']) + ' ' + ','.join(sorted(d['aerolvm_identity_file_info']))" 2>/dev/null)" || out=unread
+    printf '%s %s\n' "$node" "${out:-unread}"
+  done < <(b_nodes) | sort
+}
+
 # check_signin (#2168): a sign-in change on the console path. Aerol
 # proposes it on A with A's admin token, as Aerol's console does with a
 # fleet ticket; B's own people may not. Nothing uses it while it waits at
@@ -858,16 +905,8 @@ check_only443() {
 check_signin() {
   local id base out rc body sum code port first i
   id="byoc-lab-$(date +%s)"
-  # A B gateway signs B's Helm file as version 1 on a pass after B is up.
-  # A proposal on version 0 made before then goes stale when version 1
-  # lands, so wait for a signed version: the gateway's, or the console's
-  # after an earlier run.
-  for i in $(seq 1 90); do
-    out="$(api a GET /cluster/signin/file || true)"
-    base="$(j "d['version'] if d['version'] >= 1 and d['source'] in ('gateway', 'console') else ''" <<<"$out" 2>/dev/null)" || base=""
-    [[ -n "$base" ]] && break
-    sleep 2
-  done
+  base="$(signin_base)"
+  out="$(cat "$sd/signin-file" 2>/dev/null || true)"
   rc=0
   [[ "$base" =~ ^[1-9][0-9]*$ && -s "$sd/identity.yaml" ]] || rc=1
   step "$rc" "signin: A's cell holds a signed sign-in version" "$(cut -c1-200 <<<"$out")"
@@ -927,6 +966,85 @@ check_signin() {
   rm -f "$sd/auth-dex"
   [[ "$code" == 200 ]] || rc=1
   step "$rc" "signin: B's gateways use it, and a Dex sign-in still works ($code)" "$(cut -c1-200 <<<"$out")"
+}
+
+# check_signin_pending (#2168): a proposal changes nothing while it waits.
+# Aerol proposes on A a file that adds a second issuer, B's second Dex
+# (dex2), bound to admin. While the proposal waits at B's gateways, no B
+# node's identity file changes, and a sign-in through dex2 gets 401 at a B
+# gateway while one through Dex gets 200. Then Aerol withdraws it, and it
+# leaves B's list. The file names dex2 by its URL alone: a console change
+# may add no jwks_file, and no node fetches dex2's keys, since B's admin
+# never approves it.
+check_signin_pending() {
+  local id base out rc body before after code1 code2 code port i
+  id="byoc-lab-pending-$(date +%s)"
+  rc=0
+  (dex_up dex2) || rc=1
+  base="$(signin_base)"
+  [[ "$base" =~ ^[1-9][0-9]*$ && -s "$sd/identity.yaml" ]] || rc=1
+  step "$rc" "signin-pending: dex2 is up on B, and A's cell holds a signed sign-in version" "$(cut -c1-200 "$sd/signin-file" 2>/dev/null)"
+  ((rc)) && return 0
+  # Every B node on the cell's version first: a change still on its way
+  # (signin's) must not count as this proposal's.
+  for i in $(seq 1 18); do
+    before="$(b_identity)"
+    [[ -n "$before" ]] && ! grep -qv -- " $base [^ ][^ ]*\$" <<<"$before" && break
+    sleep 10
+  done
+  rc=0
+  [[ -n "$before" ]] && ! grep -qv -- " $base [^ ][^ ]*\$" <<<"$before" || rc=1
+  step "$rc" "signin-pending: every B node uses version $base" "$(tr '\n' ';' <<<"$before" | cut -c1-300)"
+  ((rc)) && return 0
+  python3 -c 'import sys
+t = open(sys.argv[1]).read()
+iss = "  - name: byoc-lab-dex2\n    display_name: BYOC lab Dex 2 (" + sys.argv[3] + ")\n    url: " + sys.argv[2] + "\n    audiences: [byoc-lab]\n    claims: { username: email }\n"
+bind = "  - issuer: byoc-lab-dex2\n    group: byoc-lab-admins\n    role: admin\n    team: \"*\"\n"
+assert t.count("\nbindings:\n") == 1 and t.endswith("\n")
+sys.stdout.write(t.replace("\nbindings:\n", "\n" + iss + "bindings:\n") + bind)' \
+    "$sd/identity.yaml" "${dex_issuer%/dex}/dex2" "$id" >"$sd/identity-$id.yaml" || : >"$sd/identity-$id.yaml"
+  body="$(python3 -c 'import json,sys; print(json.dumps({"id": sys.argv[1], "base_version": int(sys.argv[2]), "content": open(sys.argv[3]).read()}))' "$id" "$base" "$sd/identity-$id.yaml")"
+  out="$(api a POST /cluster/signin/proposals "$body" || true)"
+  rc=0
+  [[ "$(j "d['status']" <<<"$out" 2>/dev/null)" == pending ]] && grep -qF -- "byoc-lab-dex2" "$sd/identity-$id.yaml" || rc=1
+  step "$rc" "signin-pending: Aerol proposes a second issuer, dex2, on A" "$(cut -c1-200 <<<"$out")"
+  ((rc)) && return 0
+  # The list, not the proposal's own page: that page runs the approval's
+  # checks, and they would look for dex2's keys.
+  for i in $(seq 1 30); do
+    out="$(api b GET /identity/signin/proposals || true)"
+    [[ "$(j "' '.join(p['status'] for p in d['proposals'] if p['id'] == '$id')" <<<"$out" 2>/dev/null)" == pending ]] && break
+    sleep 2
+  done
+  # A node takes a new approved file within a minute of it; give each that
+  # long to take one it must not.
+  sleep 70
+  after="$(b_identity)"
+  rc=0
+  [[ "$(j "' '.join(p['status'] for p in d['proposals'] if p['id'] == '$id')" <<<"$out" 2>/dev/null)" == pending ]] || rc=1
+  [[ "$after" == "$before" ]] || rc=1
+  step "$rc" "signin-pending: while it waits at B's gateways, no B node's identity file changes" "$(diff <(echo "$before") <(echo "$after") | tr '\n' ';' | cut -c1-300)"
+  port="$(reach b)" || port=""
+  code2=none code1=none
+  if dex_login dex2; then
+    code2="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -H "@$sd/auth-dex2" "http://127.0.0.1:$port/v1/cluster/members" || true)"
+  fi
+  if dex_login; then
+    code1="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -H "@$sd/auth-dex" "http://127.0.0.1:$port/v1/cluster/members" || true)"
+  fi
+  rm -f "$sd/auth-dex" "$sd/auth-dex2"
+  rc=0
+  [[ "$code2" == 401 && "$code1" == 200 ]] || rc=1
+  step "$rc" "signin-pending: a sign-in through dex2 gets 401 at a B gateway, one through Dex 200 ($code2, $code1)"
+  code="$(api_code a DELETE "/cluster/signin/proposals/$id")"
+  for i in $(seq 1 30); do
+    out="$(api b GET /identity/signin/proposals || true)"
+    [[ "$(j "str(any(p['id'] == '$id' for p in d['proposals']))" <<<"$out" 2>/dev/null)" == False ]] && break
+    sleep 2
+  done
+  rc=0
+  [[ "$code" == 204 && "$(j "str(any(p['id'] == '$id' for p in d['proposals']))" <<<"$out" 2>/dev/null)" == False ]] || rc=1
+  step "$rc" "signin-pending: Aerol withdraws it ($code), and it leaves B's list" "$(cut -c1-200 <<<"$out")"
 }
 
 check_members() {
@@ -2128,7 +2246,7 @@ down() {
 for s in "$@"; do
   case "$s" in
     up) up ;;
-    check) check_only443; check_members; check_create_exec; check_tokens; check_failover; check_drain; check_previews; check_abandoned; check_signin ;;
+    check) check_only443; check_members; check_create_exec; check_tokens; check_failover; check_drain; check_previews; check_abandoned; check_signin; check_signin_pending ;;
     only443) check_only443 ;;
     members) check_members ;;
     create-exec) check_create_exec ;;
@@ -2138,6 +2256,7 @@ for s in "$@"; do
     previews) check_previews ;;
     abandoned) check_abandoned ;;
     signin) check_signin ;;
+    signin-pending) check_signin_pending ;;
     logs) logs ;;
     upgrade) check_upgrade ;;
     netem) netem ;;
