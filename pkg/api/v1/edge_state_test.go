@@ -18,14 +18,13 @@ import (
 	"github.com/aerol-ai/microvm/pkg/edgedns"
 )
 
-// edgeStub is a cell server that keeps edge state reports.
+// edgeStub is a cell server that keeps an edge state report.
 type edgeStub struct {
 	*cluster.Noop
-	leader         string
-	kept           *edgedns.Report
-	changed        bool
-	putErr, getErr error
-	forwarded      int
+	leader    string
+	kept      *edgedns.Report
+	getErr    error
+	forwarded int
 }
 
 func (s *edgeStub) Leader() string { return s.leader }
@@ -35,13 +34,6 @@ func (s *edgeStub) LookupMember(id string) (cluster.Member, bool) {
 func (s *edgeStub) ForwardHTTP(_ cluster.Endpoint, w http.ResponseWriter, _ *http.Request) {
 	s.forwarded++
 	w.WriteHeader(http.StatusTeapot)
-}
-func (s *edgeStub) PutEdgeState(r edgedns.Report) (bool, error) {
-	if s.putErr != nil {
-		return false, s.putErr
-	}
-	s.kept = &r
-	return s.changed, nil
 }
 func (s *edgeStub) EdgeState() (edgedns.ReportState, error) {
 	if s.getErr != nil {
@@ -95,54 +87,40 @@ func edgeAdmin() *controlplane.Access {
 	return &a
 }
 
-// The post: the operator's report is checked, kept in its canonical form
-// and logged when it changes; the leader's refusals map to their answers.
+// The post takes no report (#2268): the data plane's gateways send it over
+// the link. Whoever calls, with whatever body, on the leader or a
+// follower, it is 403 not_operator, keeps nothing, and forwards
+// nothing. A cell with no recorded domain still answers 409, so an
+// operator from before #2268 keeps its hour's wait there.
 func TestPostEdgeState(t *testing.T) {
-	stub := &edgeStub{Noop: cluster.NewNoop("srv-1", "http://srv-1", ""), leader: "srv-1"}
-	h, logs := edgeHandlers(t, "acme.aerol.cloud", stub)
-	post := func(body string, access *controlplane.Access) *httptest.ResponseRecorder {
-		rr := httptest.NewRecorder()
-		h.postEdgeState(rr, edgeReq(http.MethodPost, body, access))
-		return rr
-	}
 	for _, tc := range []struct {
-		name       string
-		body       string
-		access     *controlplane.Access
-		changed    bool
-		putErr     error
-		getErr     error
-		code       int
-		want       string
-		retryAfter string
-		logged     bool
+		name   string
+		domain string
+		self   string
+		body   string
+		access *controlplane.Access
+		code   int
+		want   string
 	}{
-		{name: "a new report", body: edgeTestBody, access: edgeEnrollment(), changed: true, code: http.StatusOK, want: `"addresses":["34.120.7.10","lb.example.net"]`, logged: true},
-		{name: "the same report again", body: edgeTestBody, access: edgeEnrollment(), code: http.StatusOK, want: `"domain":"acme.aerol.cloud"`},
-		{name: "the customer's admin", body: edgeTestBody, access: edgeAdmin(), code: http.StatusForbidden, want: edgedns.ErrCodeNotOperator},
-		{name: "no caller", body: edgeTestBody, code: http.StatusForbidden, want: edgedns.ErrCodeNotOperator},
-		{name: "a broken body", body: "{", access: edgeEnrollment(), code: http.StatusBadRequest, want: "invalid JSON body"},
-		{name: "an Aerol range", body: strings.Replace(edgeTestBody, "34.120.7.10", "44.200.0.9", 1), access: edgeEnrollment(), code: http.StatusBadRequest, want: "in a range no edge may use"},
-		{name: "a host name under no listed zone", body: strings.Replace(edgeTestBody, "lb.example.net", "lb.example.org", 1), access: edgeEnrollment(), code: http.StatusBadRequest, want: "is not under a load balancer zone this cell takes"},
-		{name: "rate limited", body: edgeTestBody, access: edgeEnrollment(), putErr: cluster.ErrEdgeStateRateLimited, code: http.StatusTooManyRequests, want: edgedns.ErrCodeRateLimited, retryAfter: "10"},
-		{name: "the leader changed", body: edgeTestBody, access: edgeEnrollment(), putErr: cluster.ErrNotLeader, code: http.StatusServiceUnavailable, want: edgedns.ErrCodeNotLeader, retryAfter: "1"},
-		{name: "a store error", body: edgeTestBody, access: edgeEnrollment(), putErr: errors.New("boom"), code: http.StatusInternalServerError, want: "boom"},
-		{name: "the lead lost after the put", body: edgeTestBody, access: edgeEnrollment(), getErr: cluster.ErrNotLeader, code: http.StatusServiceUnavailable, want: edgedns.ErrCodeNotLeader, retryAfter: "1"},
+		{name: "the operator's report", domain: "acme.aerol.cloud", self: "srv-1", body: edgeTestBody, access: edgeEnrollment(), code: http.StatusForbidden, want: edgedns.ErrCodeNotOperator},
+		{name: "on a follower", domain: "acme.aerol.cloud", self: "srv-2", body: edgeTestBody, access: edgeEnrollment(), code: http.StatusForbidden, want: edgedns.ErrCodeNotOperator},
+		{name: "the customer's admin", domain: "acme.aerol.cloud", self: "srv-1", body: edgeTestBody, access: edgeAdmin(), code: http.StatusForbidden, want: edgedns.ErrCodeNotOperator},
+		{name: "no caller", domain: "acme.aerol.cloud", self: "srv-1", body: edgeTestBody, code: http.StatusForbidden, want: edgedns.ErrCodeNotOperator},
+		{name: "a broken body", domain: "acme.aerol.cloud", self: "srv-1", body: "{", access: edgeEnrollment(), code: http.StatusForbidden, want: edgedns.ErrCodeNotOperator},
+		{name: "no recorded domain", self: "srv-1", body: edgeTestBody, access: edgeEnrollment(), code: http.StatusConflict, want: edgedns.ErrCodeNoRecordedDomain},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logs.Reset()
-			stub.changed, stub.putErr, stub.getErr = tc.changed, tc.putErr, tc.getErr
-			rr := post(tc.body, tc.access)
-			if rr.Code != tc.code || !strings.Contains(rr.Body.String(), tc.want) || rr.Header().Get("Retry-After") != tc.retryAfter {
-				t.Fatalf("= %d %s Retry-After %q", rr.Code, rr.Body.String(), rr.Header().Get("Retry-After"))
+			stub := &edgeStub{Noop: cluster.NewNoop(tc.self, "http://"+tc.self, ""), leader: "srv-1"}
+			h, logs := edgeHandlers(t, tc.domain, stub)
+			rr := httptest.NewRecorder()
+			h.postEdgeState(rr, edgeReq(http.MethodPost, tc.body, tc.access))
+			if rr.Code != tc.code || !strings.Contains(rr.Body.String(), tc.want) {
+				t.Fatalf("= %d %s, want %d %q", rr.Code, rr.Body.String(), tc.code, tc.want)
 			}
-			if got := strings.Contains(logs.String(), "reported the edge state"); got != tc.logged {
-				t.Fatalf("logged = %v, want %v: %s", got, tc.logged, logs.String())
+			if stub.kept != nil || stub.forwarded != 0 || logs.Len() != 0 {
+				t.Fatalf("kept %v, forwarded %d, logged %q", stub.kept, stub.forwarded, logs.String())
 			}
 		})
-	}
-	if stub.forwarded != 0 {
-		t.Fatalf("the leader forwarded %d calls", stub.forwarded)
 	}
 }
 
@@ -162,14 +140,18 @@ func TestGetEdgeState(t *testing.T) {
 	if rr := get(); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"received_at":"2027-01-15T08:00:00Z"`) {
 		t.Fatalf("kept = %d %s", rr.Code, rr.Body.String())
 	}
-	stub.getErr = cluster.ErrEdgeStateRateLimited
-	if rr := get(); rr.Code != http.StatusTooManyRequests {
-		t.Fatalf("refused = %d %s", rr.Code, rr.Body.String())
+	stub.getErr = cluster.ErrNotLeader
+	if rr := get(); rr.Code != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") != "1" || !strings.Contains(rr.Body.String(), edgedns.ErrCodeNotLeader) {
+		t.Fatalf("the lead lost = %d %s", rr.Code, rr.Body.String())
+	}
+	stub.getErr = errors.New("boom")
+	if rr := get(); rr.Code != http.StatusInternalServerError || !strings.Contains(rr.Body.String(), "boom") {
+		t.Fatalf("a store error = %d %s", rr.Code, rr.Body.String())
 	}
 }
 
 // A cell with no recorded domain, and a node that keeps no edge state,
-// refuse both calls; a follower forwards once, and a forwarded call that
+// refuse the read; a follower forwards it once, and a forwarded call that
 // finds no leader here is a 503.
 func TestEdgeStateWhere(t *testing.T) {
 	for _, tc := range []struct {
@@ -191,27 +173,21 @@ func TestEdgeStateWhere(t *testing.T) {
 			c:    func() cluster.Client { return &edgeStub{Noop: cluster.NewNoop("srv-2", "", ""), leader: "srv-1"} },
 			code: http.StatusServiceUnavailable, want: edgedns.ErrCodeNotLeader},
 	} {
-		for _, method := range []string{http.MethodPost, http.MethodGet} {
-			t.Run(tc.name+" "+method, func(t *testing.T) {
-				c := tc.c()
-				h, _ := edgeHandlers(t, tc.domain, c)
-				r := edgeReq(method, edgeTestBody, edgeEnrollment())
-				if tc.header {
-					r.Header.Set(edgeStateLeaderHeader, "1")
-				}
-				rr := httptest.NewRecorder()
-				if method == http.MethodPost {
-					h.postEdgeState(rr, r)
-				} else {
-					h.getEdgeState(rr, r)
-				}
-				if rr.Code != tc.code || !strings.Contains(rr.Body.String(), tc.want) {
-					t.Fatalf("= %d %s, want %d %q", rr.Code, rr.Body.String(), tc.code, tc.want)
-				}
-				if stub, ok := c.(*edgeStub); ok && (stub.forwarded != tc.fwd || stub.kept != nil) {
-					t.Fatalf("forwarded %d (want %d), kept %v", stub.forwarded, tc.fwd, stub.kept)
-				}
-			})
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			c := tc.c()
+			h, _ := edgeHandlers(t, tc.domain, c)
+			r := edgeReq(http.MethodGet, "", edgeAdmin())
+			if tc.header {
+				r.Header.Set(edgeStateLeaderHeader, "1")
+			}
+			rr := httptest.NewRecorder()
+			h.getEdgeState(rr, r)
+			if rr.Code != tc.code || !strings.Contains(rr.Body.String(), tc.want) {
+				t.Fatalf("= %d %s, want %d %q", rr.Code, rr.Body.String(), tc.code, tc.want)
+			}
+			if stub, ok := c.(*edgeStub); ok && stub.forwarded != tc.fwd {
+				t.Fatalf("forwarded %d, want %d", stub.forwarded, tc.fwd)
+			}
+		})
 	}
 }

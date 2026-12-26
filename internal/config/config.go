@@ -2375,6 +2375,10 @@ type Config struct {
 	// SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE=true: ClusterEdgeHostZones
 	// may hold a zone a cloud runs for all its customers (#2207).
 	ClusterEdgeAllowSharedCloudZone bool
+	// ClusterEdgeReportFile is SB_CLUSTER_EDGE_REPORT_FILE: on a remote
+	// data plane's gateway, the edge state report it sends the cell
+	// (edge_state.go, #2268). Empty: it sends none.
+	ClusterEdgeReportFile string
 	// ClusterNoSandboxRoutes is SB_CLUSTER_SERVE_SANDBOX_ROUTES=false: an
 	// orchestrator node that serves no sandbox route (D5). Stored the
 	// other way round so a Config built in code serves them, as before.
@@ -4128,6 +4132,9 @@ func load(keyTool bool) (Config, error) {
 	// container), so a node's key can be put right even with a bad file.
 	if !keyTool {
 		if err := cfg.loadCAPinsConfig(); err != nil {
+			return Config{}, err
+		}
+		if err := cfg.checkEdgeStatePins(); err != nil {
 			return Config{}, err
 		}
 	}

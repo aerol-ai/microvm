@@ -316,6 +316,9 @@ type agentLink struct {
 	watch *orchestratorFileWatch
 	// cutoff is a gateway's cut-off holder (cutoff_holder.go).
 	cutoff *cutoffHolder
+	// edge sends a gateway's edge state report to the cell
+	// (agent_edge_report.go); nil without SB_CLUSTER_EDGE_REPORT_FILE.
+	edge *edgeReporter
 
 	stop context.CancelFunc
 	wg   sync.WaitGroup
@@ -409,6 +412,17 @@ func (a *Agent) startAgentLink(cfg config.Config, ct *ClusterTLS) error {
 		go func() {
 			defer l.wg.Done()
 			l.push.run(ctx, cfg.ClusterCapacityGossipInterval)
+		}()
+	}
+	// The edge state report goes only from a gateway, which holds the
+	// link session the cell checks it came over (edge_state_link.go).
+	if l.client != nil && cfg.ClusterEdgeReportFile != "" {
+		l.edge = &edgeReporter{path: cfg.ClusterEdgeReportFile, leader: func() string { return l.view().LeaderID },
+			servers: l.servers, send: a.sendEdgeReport, logger: a.logger}
+		l.wg.Add(1)
+		go func() {
+			defer l.wg.Done()
+			l.edge.run(ctx, edgeReportPoll)
 		}()
 	}
 	l.wg.Add(1)

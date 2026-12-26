@@ -518,25 +518,31 @@ func podWrapping(ctx context.Context, p *corev1.Pod) (string, error) {
 }
 
 func fetchWrapping(ctx context.Context, hc *http.Client, url string) (string, error) {
+	var h struct {
+		DataRingWrapping string `json:"data_ring_wrapping"`
+	}
+	if err := fetchHealth(ctx, hc, url, &h); err != nil {
+		return "", err
+	}
+	return h.DataRingWrapping, nil
+}
+
+// fetchHealth reads a node's GET /health into out, within probeTimeout and
+// 64 KiB.
+func fetchHealth(ctx context.Context, hc *http.Client, url string, out any) error {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return "", err
+		return err
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("GET %s: %s", url, resp.Status)
+		return fmt.Errorf("GET %s: %s", url, resp.Status)
 	}
-	var h struct {
-		DataRingWrapping string `json:"data_ring_wrapping"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&h); err != nil {
-		return "", err
-	}
-	return h.DataRingWrapping, nil
+	return json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(out)
 }

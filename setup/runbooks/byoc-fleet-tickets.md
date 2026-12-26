@@ -72,13 +72,13 @@ A control cell serves exactly one remote cell (#2208, #2268). These
 settings, and the one report the cell keeps, are for that remote cell.
 Never enroll a second customer's data plane with the same control cell.
 
-The customer's operator reports its edge to the cell
-(`POST /v1/cluster/edge-state`). The cell checks each report against
-these settings (`internal/config/edge_state.go`):
+The customer's gateways send the cell the edge state report (see
+[The edge state report](#the-edge-state-report) below). The cell checks
+each report against these settings (`internal/config/edge_state.go`):
 
 | Setting | What it is |
 |---|---|
-| `SB_CLUSTER_EDGE_DOMAIN` | The domain Aerol recorded for this cell. Without it, the cell takes no report (`409`, `no_recorded_domain`). |
+| `SB_CLUSTER_EDGE_DOMAIN` | The domain Aerol recorded for this cell. Without it, the cell takes no report (`409`, `no_recorded_domain`). It needs role pins (`SB_CLUSTER_CA_PINS_FILE`): a server with the domain and no pins does not start, and the operator refuses `controlOnly.edgeDomain` without `security.externalCA.rolePins`. |
 | `SB_CLUSTER_EDGE_DENY` | Aerol's own address ranges, DNS zones and load balancer host names, comma separated. No report may name one. A host name here matches that exact name. |
 | `SB_CLUSTER_EDGE_HOST_ZONES` | The DNS zones a host name in a report must be under, comma separated. Empty, the default: the cell takes IP addresses only. |
 | `SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE` | `true` lets the zones hold one that a cloud runs for all its customers. Off by default. |
@@ -97,10 +97,9 @@ as it exists. The cell checks each address against
 nothing can move them to Aerol's machines later.
 
 A Classic or Application Load Balancer changes its addresses while it
-runs, so for one of those the operator reports no address, and records
+runs, so for one of those the operator writes no address, and records
 an `EdgeStateRefused` Warning on the customer's cluster that says to use
-a Network Load Balancer. An older operator reports the name instead:
-with no zone listed, the cell refuses it (`400`, `invalid_report`).
+a Network Load Balancer.
 
 The cell refuses a zone that holds unrelated owners' names, at start
 and on the AerolCluster:
@@ -169,6 +168,81 @@ opt-in on or off, costs one such restart.
 Like the ticket settings, these are for the cell's servers only: a node
 without `SB_CLUSTER_LINK_LISTEN` refuses to start with any of them set.
 
+### The edge state report
+
+Aerol writes public DNS records from the report, so the cell takes it
+only from the data plane's own gateways (#2268):
+
+1. The customer's operator writes the report to the ConfigMap
+   `<cluster>-edge-report` (key `report.json`) in the cell's namespace.
+   Only the operator may write ConfigMaps there.
+2. Each gateway reads that file every 5 seconds
+   (`SB_CLUSTER_EDGE_REPORT_FILE`). It sends the report over its link to
+   the cell's leader, as itself: when the report changes, when the cell
+   has a new leader, and every 5 minutes. After a failure it tries again
+   in 30 seconds.
+3. The leader takes it only over the link, only from a gateway's
+   certificate, and only with role pins. The pins prove the certificate
+   comes from the data plane's CA.
+
+The leader keeps one report, in memory, for its own term. All gateways
+send the same report, so a repeat costs nothing. The rate limit (6 at
+once, then one every 10 seconds) does not count a repeat.
+
+`POST /v1/cluster/edge-state` takes no report any more. It answers
+`403` (`not_operator`), or `409` (`no_recorded_domain`) on a cell with
+no domain. An operator from before #2268 records one `EdgeStateRefused`
+Warning for each report that says to upgrade it, and posts again every 5
+minutes until it is upgraded.
+
+What the cell made of the report shows on each gateway's `/health`, in
+`edge_report`. It holds a state, a code and a digest of the report
+file. It never holds the cell's reason.
+
+| State | Meaning |
+|---|---|
+| `waiting` | No report yet: the operator has not written one. |
+| `taken` | The leader took it. |
+| `refused` | The cell refused it. The gateway sends it again when it changes, and every 5 minutes. |
+| `failed` | It did not reach the leader, or the leader could not take it now. The gateway tries again in 30 seconds. |
+| `bad_file` | The file is not a report. The gateway sends nothing until it is. |
+
+The codes the cell can answer:
+
+| Code | Meaning |
+|---|---|
+| `not_gateway` (`403`) | Not a gateway's certificate, or not over the link. |
+| `no_role_pins` (`403`) | The cell has no role pins. |
+| `no_recorded_domain` (`409`) | The cell has no domain. The gateway asks again in 1 hour. |
+| `invalid_report` (`400`) | The report fails the checks above. |
+| `rate_limited` (`429`) | Too many changes. |
+| `not_leader` (`503`) | The leader changed. |
+
+A gateway sets these codes itself: `too_large` and `not_a_report` (with
+`bad_file`), `no_leader`, `unreachable` and `no_route` (a cell from
+before #2268; the gateway asks again in 1 hour).
+
+The operator reads `edge_report` from the gateways once a minute. It
+records a Warning on the AerolCluster:
+
+- `EdgeStateRefused`, once for each report and code, when the cell
+  refuses the report or a gateway cannot read the file. The gateway's
+  log has the cell's reason.
+- `EdgeStateNotSent`, once for each report, when no gateway shows
+  `edge_report`. The gateways run a sandboxd from before #2268: upgrade
+  them.
+
+On the cell's servers:
+
+| Metric | What it counts |
+|---|---|
+| `aerolvm_cluster_edge_report_changes_total` | Reports the leader took that changed what it holds. |
+| `aerolvm_cluster_edge_report_flips_total` | Changes back to the report before the last one. If this keeps rising, two data planes under one data-plane CA are sending reports. |
+| `aerolvm_cluster_edge_report_refused_total` | Reports the cell refused, of every kind except `not_leader`. |
+
+On a gateway, `aerolvm_cluster_agent_edge_report_failures_total` counts
+sends that got no answer.
+
 ## Who may call what on a remote cell
 
 | Routes | Taken from |
@@ -176,7 +250,7 @@ without `SB_CLUSTER_LINK_LISTEN` refuses to start with any of them set.
 | Node care: drain, cordon, uncordon, evacuate, upgrade-prepare | A ticket, or the customer's admin |
 | The brake release (`POST /v1/cluster/brake/release`, `cluster-brake.md`) | A ticket for `cluster.brake-release`, or the customer's admin. A ticket names one person at Aerol, who goes in the audit record. |
 | The create control (`PUT /v1/cluster/create-control`: pause or resume new creates, set the cut-off grant) | A ticket for `cluster.create-control`, or the cell's PAT (break-glass). The cut-off grant is Aerol's to give, so the customer's people and tokens get `403` (`aerol_only`); they can read it (`GET`). A change needs a named person, so a server of the cell and the Kubernetes operator token, which pass the route's row, still get `403`. In practice, a ticket. |
-| The edge state and the link status (`GET /v1/cluster/edge-state`, `GET /v1/cluster/link-status`) | A ticket for `cluster.edge-state` or `cluster.link-status`, the customer's admin, or the cell's PAT. With the two sign-in reads below, these are the only routes a ticket reads. A read writes the api record like any ticket call. A read writes no action-log event; a ticket the cell refuses writes a `refused` event, as on every route. Only the cell's operator, with its enrollment credential, posts the edge state (`POST /v1/cluster/edge-state`); anyone else gets `403` (`not_operator`). Each post writes one action-log `outcome` event: it makes no raft write. |
+| The edge state and the link status (`GET /v1/cluster/edge-state`, `GET /v1/cluster/link-status`) | A ticket for `cluster.edge-state` or `cluster.link-status`, the customer's admin, or the cell's PAT. With the two sign-in reads below, these are the only routes a ticket reads. A read writes the api record like any ticket call. A read writes no action-log event; a ticket the cell refuses writes a `refused` event, as on every route. `POST /v1/cluster/edge-state` takes no report since #2268 (`403`, `not_operator`): the gateways send it over the link. The route still takes the enrollment credential so an older operator hears why, and each post writes one action-log `outcome` event. |
 | The console's sign-in proposals (`POST /v1/cluster/signin/proposals`, `DELETE /v1/cluster/signin/proposals/{id}`, `GET /v1/cluster/signin/proposals`, `GET /v1/cluster/signin/file`) | A ticket for `signin.propose`, `signin.withdraw`, `signin.proposals` or `signin.file`, the cell's PAT (break-glass), a server of the cell, or the cell's Kubernetes operator token. The customer's people and tokens get `403` (`aerol_only`), on the reads too: the customer reads and approves each proposal at their own gateways. A flat cluster and a single node answer `404`. A ticket covers at most 1 MiB of body, so a proposal over that gets `413` (`body_too_large`); identity files are a few KiB. A file that does not parse, holds a control or invisible character, or adds or changes a `jwks_file` gets `400`. A proposal names its proposer as the person the ticket names (`Ana Lima <ana@aerol.ai> (fleet ticket)`), or the credential (`operator` for the PAT). A ticket whose person is only white space gets `403`: its id is new on every ticket, so it cannot name the proposer. The same id again with the same base, file and proposer answers the stored proposal, so a retry with a new ticket for the same person is safe; with another base, file or person it gets `409`. A withdraw of an id that is not there is `204`. A proposal or withdraw that changes the cell writes one action-log `in_apply` event; a retry that changes nothing writes none. The file read has the version, its hash and where it came from, never the file. |
 | Rollouts (`POST /v1/cluster/upgrade` and its stop, resume, finalize, rollback), release file uploads, leader transfer | A ticket, the cell's PAT (break-glass), a server of the cell, or the cell's Kubernetes operator token. The customer's people and tokens get `403` (`aerol_only`). |
 | Join tokens (`POST /v1/cluster/join-tokens`) | A server join token: a ticket for `cluster.server-join-token`, the cell's PAT, a server of the cell, or the cell's Kubernetes operator token; everyone else gets `403` (`byoc-route-wall.md`). A worker or ingress join token: the customer's admin or the enrollment credential. A ticket that asks for one gets `403` ("a fleet ticket makes a server join token only"). |

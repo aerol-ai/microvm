@@ -648,10 +648,13 @@ edge:
   #   aerol        a name under an Aerol zone, for the managed plane: Aerol's
   #                fleet manager writes them once it ships; until then,
   #                add them by hand. In a remote cell
-  #                (cluster.orchestrator.remote), the operator reports the
-  #                edge to the orchestrator: its addresses, DNS state and
-  #                certificate expiry. On AWS, use a Network
-  #                Load Balancer: the operator reports its addresses.
+  #                (cluster.orchestrator.remote), the gateways send the
+  #                orchestrator the edge's addresses, DNS state and
+  #                certificate expiry, which the operator writes for them
+  #                (the ConfigMap <cluster>-edge-report). The orchestrator
+  #                takes it only with role pins
+  #                (cluster.externalCA.rolePins). On AWS, use a Network
+  #                Load Balancer: the report gives its addresses.
   records: manual
   # Cluster mode: the operator's check that <domain> and *.<domain> point
   # at the gateways' load balancer (the EdgeDNS condition and

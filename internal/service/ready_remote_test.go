@@ -237,3 +237,58 @@ func TestHealthReportsTheCellLink(t *testing.T) {
 		})
 	}
 }
+
+// edgeReportCluster is a gateway that sends the edge state report.
+type edgeReportCluster struct {
+	*cluster.Noop
+	st models.EdgeReportStatus
+	ok bool
+}
+
+func (c edgeReportCluster) EdgeReport() (models.EdgeReportStatus, bool) { return c.st, c.ok }
+
+// /health shows what the cell made of the edge state report on a gateway
+// that sends it, as a state, a code and a digest, and never changes the
+// status for it (#2268). Any other node has no edge_report.
+func TestHealthReportsTheEdgeReport(t *testing.T) {
+	noop := func() *cluster.Noop { return cluster.NewNoop("n1", "http://127.0.0.1:1", "127.0.0.1") }
+	for _, tc := range []struct {
+		name     string
+		client   cluster.Client
+		wantJSON string
+	}{
+		{name: "flat cluster", client: noop()},
+		{name: "a gateway that sends none", client: edgeReportCluster{Noop: noop()}},
+		{name: "waiting", client: edgeReportCluster{Noop: noop(), ok: true, st: models.EdgeReportStatus{State: "waiting"}}, wantJSON: `{"state":"waiting"}`},
+		{name: "refused", client: edgeReportCluster{Noop: noop(), ok: true, st: models.EdgeReportStatus{State: "refused", Code: "invalid_report", Report: "0123456789abcdef"}},
+			wantJSON: `{"state":"refused","code":"invalid_report","report":"0123456789abcdef"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, _, _ := newServiceRuntimeHarness(t, &recordingRuntime{managed: map[string]*models.SandboxRuntimeState{}})
+			svc.cfg.EnableCluster = true
+			svc.AttachCluster(noop())
+			base, err := svc.Health(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			svc.AttachCluster(tc.client)
+			got, err := svc.Health(context.Background())
+			if err != nil || got.Status != base.Status {
+				t.Fatalf("Health = %q, %v; want %q as without a report", got.Status, err, base.Status)
+			}
+			raw, err := json.Marshal(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wire struct {
+				EdgeReport json.RawMessage `json:"edge_report"`
+			}
+			if err := json.Unmarshal(raw, &wire); err != nil {
+				t.Fatal(err)
+			}
+			if string(wire.EdgeReport) != tc.wantJSON {
+				t.Fatalf("edge_report on the wire = %s, want %s", wire.EdgeReport, tc.wantJSON)
+			}
+		})
+	}
+}

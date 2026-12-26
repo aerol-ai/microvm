@@ -28,8 +28,9 @@ import (
 // zones. A report is small and capped, so a bad one costs the cell
 // nothing.
 
-// ReportPath is the cell's route for the report: the operator posts it,
-// the fleet manager and the cell's admins read it.
+// ReportPath is the cell's route for the report: the fleet manager and
+// the cell's admins read it. It takes no report (ErrCodeNotOperator):
+// the data plane's gateways send it over the link (gateway_report.go).
 const ReportPath = "/v1/cluster/edge-state"
 
 // The caps on one report. A load balancer has a few addresses; the DNS
@@ -57,10 +58,15 @@ const (
 	ErrCodeNoRecordedDomain = "no_recorded_domain"
 	// ErrCodeInvalidReport (400): Check refused the report.
 	ErrCodeInvalidReport = "invalid_report"
-	// ErrCodeNotOperator (403): only the cell's own operator, with its
-	// enrollment credential, posts a report.
+	// ErrCodeNotOperator (403): the post takes no report, from anyone,
+	// since #2268: the data plane's gateways send it over the link. It was
+	// the answer to anyone but the cell's own operator; it stays the code
+	// because an operator from before reads it as a refusal: one
+	// EdgeStateRefused Warning for each report, with the reason, and the
+	// post again only when the report changes or every 5 minutes. A code
+	// it does not know would have it post every 30 seconds.
 	ErrCodeNotOperator = "not_operator"
-	// ErrCodeRateLimited (429, with Retry-After): posted too often.
+	// ErrCodeRateLimited (429, with Retry-After): sent too often.
 	ErrCodeRateLimited = "rate_limited"
 	// ErrCodeNotLeader (503, with Retry-After): the leader changed while
 	// the call was on its way there.

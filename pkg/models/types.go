@@ -1735,7 +1735,26 @@ type HealthStatus struct {
 	// makes the node degraded: the metric aerolvm_gateway_signer and its
 	// alert report it (plans/managed-sandbox-plane.md 4b).
 	GatewaySigner string `json:"gateway_signer,omitempty"`
-	Version       string `json:"version"`
+	// EdgeReport is what a remote data plane's gateway made of the edge
+	// state report it sends its control cell (SB_CLUSTER_EDGE_REPORT_FILE,
+	// #2268); nil on every other node. The operator reads it to say on the
+	// AerolCluster when the cell refused a report. It never changes Status.
+	EdgeReport *EdgeReportStatus `json:"edge_report,omitempty"`
+	Version    string            `json:"version"`
+}
+
+// EdgeReportStatus is HealthStatus.EdgeReport. /health needs no token, so
+// it says only the outcome's state and code (pkg/edgedns
+// GatewayReport*, GatewayCode* and ErrCode*), and which report it is for:
+// never the cell's reason, which can name what the cell's deny list
+// holds, nor the report's addresses.
+type EdgeReportStatus struct {
+	// State is "waiting", "taken", "refused", "failed" or "bad_file".
+	State string `json:"state"`
+	Code  string `json:"code,omitempty"`
+	// Report is a digest of the report file the outcome is for
+	// (edgedns.ReportDigest); empty while there is none.
+	Report string `json:"report,omitempty"`
 }
 
 // ClusterLinkStatus is HealthStatus.ClusterLink. /health needs no token,

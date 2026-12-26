@@ -326,6 +326,10 @@ var internalRows = map[string]Row{
 	// reset its copy; no data, only the verdict
 	"GET /internal/cell-generation": peer,
 	"POST /internal/capacity":       peer, // a node behind the link pushes its capacity to the cell
+	// a data plane's gateway sends the edge state report to the leader
+	// over the link; the handler takes it from a pinned gateway only
+	// (internal/cluster edge_state_link.go)
+	"POST /internal/edge-state": peer,
 	"/": {
 		Callers: Peer | Orchestrator,
 		Why:     "hands every other call to the API handler, where the call's own API row decides",
@@ -602,7 +606,7 @@ var apiRows = map[string]Row{
 	"POST /v1/cluster/sub-ca-renewal/installed":       admin,
 	"POST /v1/cluster/upgrade/operator":               enrolled(admin),              // the customer's operator's own release (operator skew, ER20): no ticket sets it
 	"POST /v1/cluster/tokens/uncarry":                 admin,                        // token admin: it lets revoked tokens work again, so no ticket may
-	"POST /v1/cluster/edge-state":                     outcomeOnly(enrolled(admin)), // the customer's operator's edge state (Phase 6 item 2, errata E-3); the handler takes the enrollment credential only, and keeps the report in the leader's memory
+	"POST /v1/cluster/edge-state":                     outcomeOnly(enrolled(admin)), // takes no report since #2268 (403 not_operator: the gateways send it over the link); kept so an operator from before hears why
 	"POST /v1/cluster/wasm-migrate":                   steps(adminData),             // the checkpoint passes through the server
 	"POST /v1/node/upgrade":                           steps(admin),
 	"POST /v1/node/upgrade-prepare":                   steps(admin),

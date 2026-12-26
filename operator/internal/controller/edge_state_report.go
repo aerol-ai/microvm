@@ -3,134 +3,271 @@ package controller
 import (
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"net"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
-	"github.com/aerol-ai/microvm/operator/internal/aerolapi"
 	"github.com/aerol-ai/microvm/pkg/edgedns"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // The edge state report (plans/managed-sandbox-plane.md Phase 6 item 2,
-// errata E-3; pkg/edgedns report.go). On a data plane whose orchestrator
-// is a remote cell, with an Aerol name (edge.records: aerol, the opt-in),
-// this operator tells the cell what its edge looks like:
-// the gateways' load balancer addresses (on AWS, the Network Load
-// Balancer's, which it looks up: edgeReport), the EdgeDNS condition, and
-// when the edge certificate expires. Aerol's fleet manager reads the report on
-// the cell to point an Aerol name at the edge. AerolVM still calls no DNS
-// provider: this only says what the edge is.
+// errata E-3; pkg/edgedns report.go and gateway_report.go). On a data
+// plane whose orchestrator is a remote cell, with an Aerol name
+// (edge.records: aerol, the opt-in), the cell must know what the edge
+// looks like: the gateways' load balancer addresses (on AWS, the Network
+// Load Balancer's, which this operator looks up: edgeReport), the EdgeDNS
+// condition, and when the edge certificate expires. Aerol's fleet manager
+// reads the report on the cell to point an Aerol name at the edge. AerolVM
+// still calls no DNS provider: this only says what the edge is.
 //
-// It posts when the report changes, and again every edgeReportEvery, so a
-// new leader (which starts with none) has one within that time. The cell
-// takes a report only for the domain Aerol recorded for it. A cell with
-// none (409 no_recorded_domain), or from before the route (404), is asked
-// again only after edgeReportIdle. A report the cell refuses (400
-// invalid_report, or 403 not_operator) is a Warning event, once for each
-// report. Any other failure (a leader change, the cell's rate limit, the
-// network) is tried again after edgeReportRetry.
+// The cell takes the report only from the data plane's own gateways, each
+// as itself over its link (#2268): whoever holds the enrollment credential
+// is not proven to be the data plane, while a gateway's certificate, under
+// the cell's role pins, is. So this operator writes the report to the
+// ConfigMap <cluster>-edge-report (reportsEdgeState, addEdgeReport mounts
+// it in every gateway), and the gateways send it: on each change, when the
+// cell has a new leader, and every 5 minutes. Kubernetes RBAC on that one
+// ConfigMap guards the hand-off: only this operator writes ConfigMaps in
+// the cell's namespace, and those who can change it can change the
+// gateways too.
+//
+// What the cell made of it shows on each gateway's /health (edge_report:
+// a state, a code, and which report). This operator reads that every
+// edgeProbeEvery. A report the cell refuses, or a file a gateway cannot
+// read, is a Warning event EdgeStateRefused, once for each report and
+// code. When no gateway's /health has edge_report, no gateway sends the
+// report (a sandboxd from before #2268): a Warning EdgeStateNotSent, once
+// for each report.
 
 const (
-	edgeReportEvery = 5 * time.Minute
-	edgeReportRetry = 30 * time.Second
-	edgeReportIdle  = time.Hour
+	// EdgeReportVolume holds a gateway's edge state report file.
+	EdgeReportVolume = "edge-report"
+	// edgeReportDir is where it is mounted. A whole-directory mount, never
+	// subPath: the kubelet swaps a ConfigMap's files in place only in a
+	// directory mount, and the gateway re-reads the file every 5 seconds.
+	edgeReportDir = "/etc/aerolvm/edge-report"
+	// EdgeReportKey is the ConfigMap key and the file's name.
+	EdgeReportKey = "report.json"
+	// edgeProbeEvery is how often the gateways' /health is read for what
+	// the cell made of the report. The kubelet takes up to a minute or so
+	// to swap a changed file in, and a gateway sends it within 5 seconds
+	// of that.
+	edgeProbeEvery = time.Minute
 )
 
-// edgeOutcome is what the cell made of the last report.
-type edgeOutcome int
+// EdgeReportConfigMap holds a remote data plane's edge state report.
+func EdgeReportConfigMap(cluster string) string { return cluster + "-edge-report" }
 
-const (
-	edgeTaken edgeOutcome = iota
-	edgeFailed
-	edgeIdle
-	edgeRefused
-)
+// reportsEdgeState: a data plane whose orchestrator is a remote cell, with
+// an Aerol name. Only it writes the report, and only its gateways mount
+// it, so the default (records: manual) changes nothing.
+func reportsEdgeState(c *v1.AerolCluster) bool {
+	return remoteOrchestrator(c) != nil && c.Spec.Edge.Domain != "" && c.Spec.Edge.Records == v1.EdgeRecordsAerol
+}
 
-// edgeReportSent is the last report this operator sent for one cluster.
+// addEdgeReport mounts the report in a gateway and points sandboxd at it
+// (SB_CLUSTER_EDGE_REPORT_FILE). Optional: the operator writes it once
+// the gateways' load balancer has addresses, after the gateways start,
+// and the kubelet fills the volume in when it is made.
+func addEdgeReport(spec *corev1.PodSpec, c *v1.AerolCluster) []corev1.EnvVar {
+	if !reportsEdgeState(c) {
+		return nil
+	}
+	spec.Volumes = append(spec.Volumes, corev1.Volume{Name: EdgeReportVolume, VolumeSource: corev1.VolumeSource{
+		ConfigMap: &corev1.ConfigMapVolumeSource{
+			LocalObjectReference: corev1.LocalObjectReference{Name: EdgeReportConfigMap(c.Name)},
+			Items:                []corev1.KeyToPath{{Key: EdgeReportKey, Path: EdgeReportKey}},
+			Optional:             ptr(true),
+		},
+	}})
+	i := containerIndex(spec.Containers, AgentContainer)
+	spec.Containers[i].VolumeMounts = append(spec.Containers[i].VolumeMounts,
+		corev1.VolumeMount{Name: EdgeReportVolume, MountPath: edgeReportDir, ReadOnly: true})
+	return []corev1.EnvVar{{Name: "SB_CLUSTER_EDGE_REPORT_FILE", Value: edgeReportDir + "/" + EdgeReportKey}}
+}
+
+// edgeReportSent is what this operator keeps of one cluster's report.
 type edgeReportSent struct {
-	report  edgedns.Report
-	at      time.Time
-	outcome edgeOutcome
+	// digest names the report file last written (edgedns.ReportDigest).
+	digest string
 	// why is set when this operator left load balancer addresses out of
 	// the report itself (edgeReport): its Warning event goes once for each
 	// reason.
 	why string
+	// probedAt is when the gateways' /health was last read.
+	probedAt time.Time
+	// refused is the last report, state and code an EdgeStateRefused
+	// event named; notSent the last report an EdgeStateNotSent named.
+	refused, notSent string
 }
 
-// reportEdgeState posts the edge state report when it is due. A failure
-// stops nothing here: the report only tells Aerol what the edge is.
-func (r *ClusterReconciler) reportEdgeState(ctx context.Context, c *v1.AerolCluster, api AerolAPI) {
-	if remoteOrchestrator(c) == nil || c.Spec.Edge.Domain == "" || c.Spec.Edge.Records != v1.EdgeRecordsAerol {
+// edgeReportFile is the report as the gateways read it.
+func edgeReportFile(rep edgedns.Report) (string, error) {
+	raw, err := json.Marshal(rep)
+	if err != nil {
+		return "", err
+	}
+	return string(raw) + "\n", nil
+}
+
+// reportEdgeState writes the edge state report and reads what the cell
+// made of it. A failure stops nothing here: the report only tells Aerol
+// what the edge is.
+func (r *ClusterReconciler) reportEdgeState(ctx context.Context, c *v1.AerolCluster) {
+	if !reportsEdgeState(c) {
 		return
 	}
 	rep, why, ok := r.edgeReport(ctx, c)
-	if !ok {
-		return
-	}
 	name := types.NamespacedName{Namespace: c.Namespace, Name: c.Name}
-	now := r.now()
-	r.edgeReportMu.Lock()
-	last, sent := r.edgeReported[name]
-	warn := why != "" && (!sent || last.why != why)
-	if sent && last.why != why {
-		// Kept even when nothing is posted now, so the event goes once.
-		last.why = why
-		r.edgeReported[name] = last
-	}
-	r.edgeReportMu.Unlock()
-	if warn {
-		r.event(c, corev1.EventTypeWarning, "EdgeStateRefused", why)
-	}
-	if sent && !edgeReportDue(last, rep, now) {
-		return
-	}
-	_, err := api.PostEdgeState(ctx, rep)
-	out := edgeTaken
-	switch {
-	case err == nil:
-	case aerolapi.IsStatus(err, http.StatusNotFound), aerolapi.IsCode(err, edgedns.ErrCodeNoRecordedDomain):
-		out = edgeIdle
-	case aerolapi.IsCode(err, edgedns.ErrCodeInvalidReport), aerolapi.IsCode(err, edgedns.ErrCodeNotOperator):
-		out = edgeRefused
-		if !sent || last.outcome != edgeRefused || !sameEdgeReport(last.report, rep) {
-			r.event(c, corev1.EventTypeWarning, "EdgeStateRefused", fmt.Sprintf(
-				"the orchestrator refused this data plane's edge state report: %v. Aerol cannot point %s at the edge until it takes one; this operator sends it again when it changes, or in %s", err, rep.Domain, edgeReportEvery))
-		}
-	default:
-		out = edgeFailed
-		log.FromContext(ctx).Info("edge state report not sent; trying again", "err", err.Error(), "in", edgeReportRetry.String())
-	}
 	r.edgeReportMu.Lock()
 	if r.edgeReported == nil {
 		r.edgeReported = map[types.NamespacedName]edgeReportSent{}
 	}
-	r.edgeReported[name] = edgeReportSent{report: rep, at: now, outcome: out, why: why}
+	last := r.edgeReported[name]
+	r.edgeReportMu.Unlock()
+	if ok {
+		if why != "" && last.why != why {
+			r.event(c, corev1.EventTypeWarning, "EdgeStateRefused", why)
+		}
+		last.why = why
+		body, err := edgeReportFile(rep)
+		if err == nil {
+			cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: EdgeReportConfigMap(c.Name), Namespace: c.Namespace}}
+			err = r.apply(ctx, c, cm, func() {
+				cm.Labels = clusterLabels(c)
+				cm.Data = map[string]string{EdgeReportKey: body}
+			})
+		}
+		if err != nil {
+			log.FromContext(ctx).Info("edge state report not written; trying again next pass", "err", err.Error())
+		} else {
+			last.digest = edgedns.ReportDigest([]byte(body))
+		}
+	}
+	// No report written yet in this operator's life: nothing to compare
+	// the gateways' outcome with.
+	if now := r.now(); last.digest != "" && now.Sub(last.probedAt) >= edgeProbeEvery {
+		last.probedAt = now
+		r.readEdgeOutcome(ctx, c, &last, rep.Domain)
+	}
+	r.edgeReportMu.Lock()
+	r.edgeReported[name] = last
 	r.edgeReportMu.Unlock()
 }
 
-// edgeReportDue reports whether rep goes to the cell now, after last.
-func edgeReportDue(last edgeReportSent, rep edgedns.Report, now time.Time) bool {
-	age := now.Sub(last.at)
-	switch last.outcome {
-	case edgeIdle:
-		return age >= edgeReportIdle
-	case edgeFailed:
-		return age >= edgeReportRetry
+// readEdgeOutcome reads every running gateway's edge_report and says what
+// needs the admins: a refusal of the report this operator wrote, or no
+// gateway that sends it.
+func (r *ClusterReconciler) readEdgeOutcome(ctx context.Context, c *v1.AerolCluster, last *edgeReportSent, domain string) {
+	if domain == "" {
+		domain = c.Spec.Edge.Domain
 	}
-	return !sameEdgeReport(last.report, rep) || age >= edgeReportEvery
+	var pods corev1.PodList
+	if err := r.List(ctx, &pods, client.InNamespace(c.Namespace), client.MatchingLabels{LabelCluster: c.Name, LabelComponent: v1.RoleGateway}); err != nil {
+		return
+	}
+	probe := r.PodEdgeReport
+	if probe == nil {
+		probe = podEdgeReport
+	}
+	pctx, cancel := context.WithTimeout(ctx, countDeadline)
+	defer cancel()
+	var (
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		answers []*models.EdgeReportStatus
+		slots   = make(chan struct{}, probeConcurrency)
+	)
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		if p.DeletionTimestamp != nil || p.Status.PodIP == "" || p.Status.Phase != corev1.PodRunning {
+			continue
+		}
+		wg.Add(1)
+		slots <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-slots }()
+			// A gateway that does not answer says nothing either way.
+			if st, err := probe(pctx, p); err == nil {
+				mu.Lock()
+				answers = append(answers, st)
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if len(answers) == 0 {
+		return
+	}
+	sends := false
+	var refused []string
+	for _, st := range answers {
+		if st == nil {
+			continue
+		}
+		sends = true
+		if st.Report != last.digest {
+			// A file the kubelet has not swapped in yet, or the outcome
+			// of an older one.
+			continue
+		}
+		if st.State == edgedns.GatewayReportRefused || st.State == edgedns.GatewayReportBadFile {
+			refused = append(refused, st.State+"/"+st.Code)
+		}
+	}
+	if !sends {
+		if last.notSent != last.digest {
+			last.notSent = last.digest
+			r.event(c, corev1.EventTypeWarning, "EdgeStateNotSent", fmt.Sprintf(
+				"no gateway sends the edge state report: the %d that answered have no edge_report on /health, so they run a sandboxd from before the gateways sent it, or a pod made before this operator. Aerol cannot point %s at the edge until one does: upgrade the gateways", len(answers), domain))
+		}
+		return
+	}
+	slices.Sort(refused)
+	refused = slices.Compact(refused)
+	if len(refused) == 0 {
+		return
+	}
+	key := last.digest + " " + strings.Join(refused, ",")
+	if key == last.refused {
+		return
+	}
+	last.refused = key
+	r.event(c, corev1.EventTypeWarning, "EdgeStateRefused", fmt.Sprintf(
+		"the orchestrator refused this data plane's edge state report (%s; the gateways' logs have the reason). Aerol cannot point %s at the edge until it takes one; the gateways send it again when it changes, and every %s",
+		strings.Join(refused, ", "), domain, edgeReportEvery))
 }
 
-func sameEdgeReport(a, b edgedns.Report) bool {
-	return a.Domain == b.Domain && slices.Equal(a.Addresses, b.Addresses) && a.DNS == b.DNS && a.CertNotAfterUnix == b.CertNotAfterUnix
+// edgeReportEvery is how often a gateway sends the report unchanged
+// (internal/cluster agent_edge_report.go): the events name it.
+const edgeReportEvery = 5 * time.Minute
+
+// podEdgeReport reads edge_report from a gateway's GET /health on the API
+// port: a state, a code and a digest, nothing secret. nil: the gateway
+// sends no report.
+func podEdgeReport(ctx context.Context, p *corev1.Pod) (*models.EdgeReportStatus, error) {
+	var h struct {
+		EdgeReport *models.EdgeReportStatus `json:"edge_report"`
+	}
+	err := fetchHealth(ctx, http.DefaultClient, "http://"+net.JoinHostPort(p.Status.PodIP, strconv.Itoa(APIPort))+"/health", &h)
+	return h.EdgeReport, err
 }
 
 // edgeReport is the report as this pass sees the edge. ok is false while

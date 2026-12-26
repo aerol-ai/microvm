@@ -105,3 +105,87 @@ func TestLoadReadsEdgeState(t *testing.T) {
 		t.Fatalf("Load on a single node with SB_CLUSTER_EDGE_DOMAIN: err = %v, want the remote-cell refusal", err)
 	}
 }
+
+// The gateway's report file (#2268): off by default, for a remote data
+// plane's gateway only, and an absolute path.
+func TestLoadEdgeReportFile(t *testing.T) {
+	gateway := Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorRemote: true}
+	for _, tc := range []struct {
+		name    string
+		cfg     Config
+		file    string
+		want    string
+		wantErr string
+	}{
+		{name: "unset", cfg: gateway},
+		{name: "unset on a remote cell", cfg: remoteCell()},
+		{name: "a remote-mode gateway", cfg: gateway, file: " /etc/aerolvm/edge-report/report.json ", want: "/etc/aerolvm/edge-report/report.json"},
+		{name: "a gateway that also runs sandboxes", cfg: Config{EnableCluster: true, NodeRole: NodeRoleIngress + "," + NodeRoleWorker, ClusterOrchestratorRemote: true},
+			file: "/etc/aerolvm/edge-report/report.json", want: "/etc/aerolvm/edge-report/report.json"},
+		{name: "a relative path", cfg: gateway, file: "edge-report/report.json", wantErr: "SB_CLUSTER_EDGE_REPORT_FILE must be an absolute path"},
+		{name: "a remote-mode worker", cfg: Config{EnableCluster: true, NodeRole: NodeRoleWorker, ClusterOrchestratorRemote: true},
+			file: "/etc/aerolvm/edge-report/report.json", wantErr: "SB_CLUSTER_EDGE_REPORT_FILE is for a remote data plane's gateways"},
+		{name: "a flat gateway", cfg: Config{EnableCluster: true, NodeRole: NodeRoleIngress},
+			file: "/etc/aerolvm/edge-report/report.json", wantErr: "SB_CLUSTER_EDGE_REPORT_FILE is for a remote data plane's gateways"},
+		{name: "a remote cell's server", cfg: remoteCell(), file: "/etc/aerolvm/edge-report/report.json", wantErr: "SB_CLUSTER_EDGE_REPORT_FILE is for a remote data plane's gateways"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SB_CLUSTER_EDGE_REPORT_FILE", tc.file)
+			for _, k := range []string{"SB_CLUSTER_EDGE_DOMAIN", "SB_CLUSTER_EDGE_DENY", "SB_CLUSTER_EDGE_HOST_ZONES", "SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE"} {
+				t.Setenv(k, "")
+			}
+			cfg := tc.cfg
+			cfg.ClusterEdgeReportFile = "left from before"
+			err := cfg.loadEdgeStateConfig()
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || cfg.ClusterEdgeReportFile != tc.want {
+				t.Fatalf("file %q, err %v; want %q", cfg.ClusterEdgeReportFile, err, tc.want)
+			}
+		})
+	}
+}
+
+// A recorded domain needs role pins: without them the cell cannot tell
+// its data plane's gateways from any other (#2268).
+func TestCheckEdgeStatePins(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cfg     Config
+		wantErr bool
+	}{
+		{name: "nothing", cfg: remoteCell()},
+		{name: "pins alone", cfg: Config{ClusterCAPinsFile: "/etc/aerolvm/ca-pins.json"}},
+		{name: "a domain and pins", cfg: Config{ClusterEdgeDomain: "acme.aerol.cloud", ClusterCAPinsFile: "/etc/aerolvm/ca-pins.json"}},
+		// The deny list and host zones alone take no report.
+		{name: "the deny list, no pins", cfg: Config{ClusterEdgeHostZones: []string{"lb.bank.example.com"}}},
+		{name: "a domain, no pins", cfg: Config{ClusterEdgeDomain: "acme.aerol.cloud"}, wantErr: true},
+	} {
+		err := tc.cfg.checkEdgeStatePins()
+		if (err != nil) != tc.wantErr || (err != nil && !strings.Contains(err.Error(), "SB_CLUSTER_EDGE_DOMAIN needs SB_CLUSTER_CA_PINS_FILE")) {
+			t.Fatalf("%s: err = %v, want error %v", tc.name, err, tc.wantErr)
+		}
+	}
+}
+
+// Load runs the pins check on a remote cell's server; the key tool, which
+// reads no pins, does not.
+func TestLoadEdgeDomainNeedsPins(t *testing.T) {
+	setJoinClusterEnv(t, NodeRoleServer)
+	t.Setenv("SB_CLUSTER_LINK_LISTEN", "0.0.0.0:7443")
+	t.Setenv("SB_CLUSTER_SERVE_SANDBOX_ROUTES", "false")
+	if _, err := Load(); err != nil {
+		t.Fatalf("a remote cell's server with no domain: %v", err)
+	}
+	t.Setenv("SB_CLUSTER_EDGE_DOMAIN", "acme.aerol.cloud")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SB_CLUSTER_EDGE_DOMAIN needs SB_CLUSTER_CA_PINS_FILE") {
+		t.Fatalf("a domain without pins: err = %v", err)
+	}
+	if cfg, err := LoadForKeyTool(); err != nil || cfg.ClusterEdgeDomain != "acme.aerol.cloud" {
+		t.Fatalf("the key tool: %q, %v", cfg.ClusterEdgeDomain, err)
+	}
+}

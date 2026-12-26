@@ -9,8 +9,10 @@ import (
 	"errors"
 	"math/big"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,8 +23,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
-	"github.com/aerol-ai/microvm/operator/internal/aerolapi"
 	"github.com/aerol-ai/microvm/pkg/edgedns"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // edgeCertPEM is a certificate that expires at notAfter.
@@ -62,18 +64,32 @@ func edgeCluster(t *testing.T, notAfter time.Time) (*v1.AerolCluster, *corev1.Se
 	return c, svc, sec
 }
 
-// The report goes when it changes and every edgeReportEvery; a cell that
-// takes none is asked again after edgeReportIdle; a refused report is one
-// Warning event per report; any other failure is tried again after
-// edgeReportRetry.
-func TestReportEdgeStateWhenDue(t *testing.T) {
+// edgeFile is the report in the cluster's edge-report ConfigMap and the
+// ConfigMap's resourceVersion; ok is false while there is none.
+func edgeFile(t *testing.T, cl client.Client, c *v1.AerolCluster) (rep edgedns.Report, rv string, ok bool) {
+	t.Helper()
+	var cm corev1.ConfigMap
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: c.Namespace, Name: EdgeReportConfigMap(c.Name)}, &cm); err != nil {
+		return edgedns.Report{}, "", false
+	}
+	rep, err := edgedns.DecodeReport([]byte(cm.Data[EdgeReportKey]))
+	if err != nil {
+		t.Fatalf("the edge report file does not read as a report: %v: %q", err, cm.Data[EdgeReportKey])
+	}
+	return rep, cm.ResourceVersion, true
+}
+
+// The report is written to the ConfigMap the gateways mount when it
+// changes, and only then: the gateways send it again every 5 minutes
+// themselves. A renewed certificate reaches the file at once. The file is
+// the cluster's, with its labels, and reads as the cell will check it.
+func TestReportEdgeStateWritesTheFile(t *testing.T) {
 	notAfter := time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC)
 	c, svc, sec := edgeCluster(t, notAfter)
-	r, api, cl := clusterRig(t, c, svc, sec)
+	r, _, cl := clusterRig(t, c, svc, sec)
 	now := time.Date(2027, 1, 15, 8, 0, 0, 0, time.UTC)
 	r.Now = func() time.Time { return now }
 	ctx := context.Background()
-	refused := &aerolapi.Error{Status: http.StatusBadRequest, Code: edgedns.ErrCodeInvalidReport, Reason: "address 10.0.0.5 is not a public address"}
 	moveLB := func(ip string) {
 		svc.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: ip}}
 		if err := cl.Status().Update(ctx, svc); err != nil {
@@ -81,74 +97,62 @@ func TestReportEdgeStateWhenDue(t *testing.T) {
 		}
 	}
 	renewed := notAfter.Add(60 * 24 * time.Hour)
-	renewCert := func() {
-		sec.Data[corev1.TLSCertKey] = edgeCertPEM(t, renewed)
-		if err := cl.Update(ctx, sec); err != nil {
-			t.Fatal(err)
-		}
-	}
+	var lastRV string
 	for _, step := range []struct {
 		name    string
 		advance time.Duration
 		edit    func()
-		err     error
-		sent    bool
-		event   string
-		// certNotAfter, when set, is the expiry the post must carry.
-		certNotAfter time.Time
+		written bool
+		addrs   []string
+		expiry  time.Time
 	}{
-		{name: "the first pass", sent: true},
-		{name: "unchanged, a minute later", advance: time.Minute},
-		{name: "unchanged, edgeReportEvery later", advance: edgeReportEvery - time.Minute, sent: true},
-		{name: "the load balancer moved", advance: time.Second, edit: func() { moveLB("34.120.7.11") }, sent: true},
-		// A renewed certificate reaches the cell at once, not at the next
-		// edgeReportEvery post.
-		{name: "only the certificate renewed", advance: time.Second, edit: renewCert, sent: true, certNotAfter: renewed},
-		{name: "a leader change", advance: time.Second, edit: func() { moveLB("34.120.7.12") }, err: &aerolapi.Error{Status: http.StatusServiceUnavailable, Code: edgedns.ErrCodeNotLeader}, sent: true},
-		{name: "before edgeReportRetry", advance: 10 * time.Second},
-		{name: "after edgeReportRetry", advance: edgeReportRetry, err: errors.New("dial tcp: refused"), sent: true},
-		{name: "after edgeReportRetry again", advance: edgeReportRetry, err: &aerolapi.Error{Status: http.StatusConflict, Code: edgedns.ErrCodeNoRecordedDomain}, sent: true},
-		{name: "no recorded domain: not before edgeReportIdle", advance: edgeReportEvery, edit: func() { moveLB("34.120.7.13") }},
-		{name: "a cell before the route", advance: edgeReportIdle, err: &aerolapi.Error{Status: http.StatusNotFound}, sent: true},
-		{name: "before the route: not before edgeReportIdle", advance: edgeReportEvery},
-		{name: "after it, edgeReportIdle again", advance: edgeReportIdle - edgeReportEvery, err: refused, sent: true, event: "Warning EdgeStateRefused"},
-		{name: "the same report refused again", advance: edgeReportEvery, err: refused, sent: true},
-		{name: "a new report refused", advance: time.Second, edit: func() { moveLB("10.0.0.5") }, err: refused, sent: true, event: "Warning EdgeStateRefused"},
-		{name: "not the operator's credential", advance: time.Second, edit: func() { moveLB("34.120.7.14") }, err: &aerolapi.Error{Status: http.StatusForbidden, Code: edgedns.ErrCodeNotOperator}, sent: true, event: "Warning EdgeStateRefused"},
-		{name: "taken again", advance: edgeReportEvery, sent: true},
+		{name: "the first pass", written: true, addrs: []string{"34.120.7.10", "lb.example.net"}, expiry: notAfter},
+		{name: "unchanged, a minute later", advance: time.Minute, addrs: []string{"34.120.7.10", "lb.example.net"}, expiry: notAfter},
+		{name: "unchanged, edgeReportEvery later", advance: edgeReportEvery, addrs: []string{"34.120.7.10", "lb.example.net"}, expiry: notAfter},
+		{name: "the load balancer moved", advance: time.Second, edit: func() { moveLB("34.120.7.11") }, written: true, addrs: []string{"34.120.7.11"}, expiry: notAfter},
+		{name: "only the certificate renewed", advance: time.Second, edit: func() {
+			sec.Data[corev1.TLSCertKey] = edgeCertPEM(t, renewed)
+			if err := cl.Update(ctx, sec); err != nil {
+				t.Fatal(err)
+			}
+		}, written: true, addrs: []string{"34.120.7.11"}, expiry: renewed},
 	} {
 		now = now.Add(step.advance)
 		if step.edit != nil {
 			step.edit()
 		}
-		api.edgeReportErr = step.err
-		before := len(api.edgeReports)
 		drainRecorder(r)
-		r.reportEdgeState(ctx, c, api)
-		if sent := len(api.edgeReports) > before; sent != step.sent {
-			t.Fatalf("%s: sent = %v, want %v", step.name, sent, step.sent)
+		r.reportEdgeState(ctx, c)
+		rep, rv, ok := edgeFile(t, cl, c)
+		if !ok || (rv != lastRV) != step.written {
+			t.Fatalf("%s: written = %v (file there %v), want %v", step.name, rv != lastRV, ok, step.written)
 		}
-		if !step.certNotAfter.IsZero() {
-			if got := api.edgeReports[len(api.edgeReports)-1].CertNotAfterUnix; got != step.certNotAfter.Unix() {
-				t.Fatalf("%s: the post says the certificate ends at %d, want %d", step.name, got, step.certNotAfter.Unix())
-			}
+		lastRV = rv
+		if !slices.Equal(rep.Addresses, step.addrs) || rep.CertNotAfterUnix != step.expiry.Unix() {
+			t.Fatalf("%s: the file says %+v, want %q and expiry %d", step.name, rep, step.addrs, step.expiry.Unix())
 		}
-		got := strings.Join(drainRecorder(r), "\n")
-		if (step.event == "") != (got == "") || !strings.Contains(got, step.event) {
-			t.Fatalf("%s: events %q, want %q", step.name, got, step.event)
+		if got := drainRecorder(r); len(got) != 0 {
+			t.Fatalf("%s: events %q", step.name, got)
 		}
 	}
-	first := api.edgeReports[0]
+	rep, _, _ := edgeFile(t, cl, c)
 	want := edgedns.Report{
-		Domain: "acme.aerol.cloud", Addresses: []string{"34.120.7.10", "lb.example.net"},
+		Domain: "acme.aerol.cloud", Addresses: []string{"34.120.7.11"},
 		DNS:              edgedns.DNSState{Status: edgedns.DNSStatusTrue, Reason: "Pointed", Message: "acme.aerol.cloud and *.acme.aerol.cloud point at the edge"},
-		CertNotAfterUnix: notAfter.Unix(),
+		CertNotAfterUnix: renewed.Unix(),
 	}
-	if !sameEdgeReport(first, want) {
-		t.Fatalf("first report = %+v, want %+v", first, want)
+	if !sameEdgeReport(rep, want) {
+		t.Fatalf("file = %+v, want %+v", rep, want)
 	}
-	if _, err := first.Check(edgedns.Rules{Domain: "acme.aerol.cloud", HostZones: []string{"example.net"}}); err != nil {
+	if _, err := rep.Check(edgedns.Rules{Domain: "acme.aerol.cloud", HostZones: []string{"example.net"}}); err != nil {
 		t.Fatalf("the cell would refuse the report: %v", err)
+	}
+	var cm corev1.ConfigMap
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: EdgeReportConfigMap(c.Name)}, &cm); err != nil {
+		t.Fatal(err)
+	}
+	if !metav1.IsControlledBy(&cm, c) || cm.Labels[LabelCluster] != c.Name || len(cm.Data) != 1 {
+		t.Fatalf("the ConfigMap = %+v, want the cluster's, with one key", cm.ObjectMeta)
 	}
 
 	// A deleted cluster's memory goes with it.
@@ -159,17 +163,17 @@ func TestReportEdgeStateWhenDue(t *testing.T) {
 }
 
 // Only a data plane whose orchestrator is a remote cell, with an Aerol
-// name (records: aerol, the opt-in) and an edge domain, reports, and only
-// once it can read its gateways' Service. Each row takes one of those
-// away from an edge that reports.
+// name (records: aerol, the opt-in) and an edge domain, writes the report,
+// and only once it can read its gateways' Service. Each row takes one of
+// those away from an edge that reports.
 func TestReportEdgeStateOnlyOnARemoteCellWithAnAerolName(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		edit      func(c *v1.AerolCluster)
 		noService bool
-		sent      bool
+		written   bool
 	}{
-		{name: "all of them", sent: true},
+		{name: "all of them", written: true},
 		{name: "a cell of its own", edit: func(c *v1.AerolCluster) { c.Spec.Orchestrator = nil }},
 		{name: "no edge domain", edit: func(c *v1.AerolCluster) { c.Spec.Edge.Domain = "" }},
 		// An install that keeps the chart's default, or uses ExternalDNS,
@@ -187,12 +191,276 @@ func TestReportEdgeStateOnlyOnARemoteCellWithAnAerolName(t *testing.T) {
 			if !tc.noService {
 				objs = append(objs, svc)
 			}
-			r, api, _ := clusterRig(t, c, objs...)
-			r.reportEdgeState(context.Background(), c, api)
-			if sent := len(api.edgeReports) == 1; sent != tc.sent {
-				t.Fatalf("sent = %v, want %v: %+v", sent, tc.sent, api.edgeReports)
+			r, _, cl := clusterRig(t, c, objs...)
+			r.PodEdgeReport = func(context.Context, *corev1.Pod) (*models.EdgeReportStatus, error) {
+				t.Fatal("probed a gateway with no report written")
+				return nil, nil
+			}
+			r.reportEdgeState(context.Background(), c)
+			if _, _, written := edgeFile(t, cl, c); written != tc.written {
+				t.Fatalf("written = %v, want %v", written, tc.written)
 			}
 		})
+	}
+}
+
+func sameEdgeReport(a, b edgedns.Report) bool {
+	return a.Domain == b.Domain && slices.Equal(a.Addresses, b.Addresses) && a.DNS == b.DNS && a.CertNotAfterUnix == b.CertNotAfterUnix
+}
+
+// edgeGateway is a gateway pod of c: running, with an address, unless
+// edit says otherwise.
+func edgeGateway(c *v1.AerolCluster, name, ip string, edit ...func(*corev1.Pod)) *corev1.Pod {
+	p := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: c.Namespace, Labels: map[string]string{LabelCluster: c.Name, LabelComponent: v1.RoleGateway}},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning, PodIP: ip},
+	}
+	for _, e := range edit {
+		e(p)
+	}
+	return p
+}
+
+// What the cell made of the report, as the gateways' /health says it: a
+// refusal of the report this operator wrote is one Warning for each
+// report and code; an outcome for another report, a taken one, or a
+// gateway that does not answer says nothing; no gateway that sends the
+// report at all is one EdgeStateNotSent for each report. The gateways are
+// read once every edgeProbeEvery, and only running ones with an address.
+func TestReportEdgeStateReadsTheGateways(t *testing.T) {
+	notAfter := time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC)
+	c, svc, sec := edgeCluster(t, notAfter)
+	pods := []client.Object{
+		edgeGateway(c, "gw-a", "10.0.0.1"), edgeGateway(c, "gw-b", "10.0.0.2"), edgeGateway(c, "gw-c", "10.0.0.3"),
+		edgeGateway(c, "gw-pending", "10.0.0.4", func(p *corev1.Pod) { p.Status.Phase = corev1.PodPending }),
+		edgeGateway(c, "gw-no-ip", ""),
+		// Another cluster's gateway, and this cluster's worker.
+		edgeGateway(c, "other-gw", "10.0.0.5", func(p *corev1.Pod) { p.Labels[LabelCluster] = "other" }),
+		edgeGateway(c, "wkr", "10.0.0.6", func(p *corev1.Pod) { p.Labels[LabelComponent] = v1.RoleWorker }),
+	}
+	r, _, cl := clusterRig(t, c, append([]client.Object{svc, sec}, pods...)...)
+	now := time.Date(2027, 1, 15, 8, 0, 0, 0, time.UTC)
+	r.Now = func() time.Time { return now }
+	ctx := context.Background()
+	var (
+		mu      sync.Mutex
+		answers map[string]*models.EdgeReportStatus
+		probed  []string
+	)
+	r.PodEdgeReport = func(_ context.Context, p *corev1.Pod) (*models.EdgeReportStatus, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		probed = append(probed, p.Name)
+		st, ok := answers[p.Name]
+		if !ok {
+			return nil, errors.New("connection refused")
+		}
+		return st, nil
+	}
+	moveLB := func(ip string) {
+		svc.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: ip}}
+		if err := cl.Status().Update(ctx, svc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	digest := func() string {
+		var cm corev1.ConfigMap
+		if err := cl.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: EdgeReportConfigMap(c.Name)}, &cm); err != nil {
+			t.Fatal(err)
+		}
+		return edgedns.ReportDigest([]byte(cm.Data[EdgeReportKey]))
+	}
+	st := func(state, code, report string) *models.EdgeReportStatus {
+		return &models.EdgeReportStatus{State: state, Code: code, Report: report}
+	}
+	const current = "current"
+	for _, step := range []struct {
+		name    string
+		advance time.Duration
+		edit    func()
+		// answers, with "current" for the digest of the file now.
+		answers map[string]*models.EdgeReportStatus
+		probed  bool
+		event   string
+	}{
+		{name: "taken everywhere", answers: map[string]*models.EdgeReportStatus{
+			"gw-a": st(edgedns.GatewayReportTaken, "", current), "gw-b": st(edgedns.GatewayReportTaken, "", current), "gw-c": st(edgedns.GatewayReportTaken, "", current)},
+			probed: true},
+		{name: "refused, but read before edgeProbeEvery", advance: edgeProbeEvery - time.Second, answers: map[string]*models.EdgeReportStatus{
+			"gw-a": st(edgedns.GatewayReportRefused, edgedns.ErrCodeInvalidReport, current)}},
+		{name: "refused by one, the others do not answer", advance: time.Second, answers: map[string]*models.EdgeReportStatus{
+			"gw-a": st(edgedns.GatewayReportRefused, edgedns.ErrCodeInvalidReport, current)},
+			probed: true, event: "Warning EdgeStateRefused"},
+		{name: "the same refusal again", advance: edgeProbeEvery, answers: map[string]*models.EdgeReportStatus{
+			"gw-a": st(edgedns.GatewayReportRefused, edgedns.ErrCodeInvalidReport, current), "gw-b": st(edgedns.GatewayReportRefused, edgedns.ErrCodeInvalidReport, current)},
+			probed: true},
+		{name: "another code for the same report", advance: edgeProbeEvery, answers: map[string]*models.EdgeReportStatus{
+			"gw-a": st(edgedns.GatewayReportRefused, edgedns.ErrCodeNoRolePins, current), "gw-b": st(edgedns.GatewayReportTaken, "", current)},
+			probed: true, event: "Warning EdgeStateRefused"},
+		// A new file: the gateways still show the old one's outcome.
+		{name: "a new report, the old one's refusal", advance: edgeProbeEvery, edit: func() { moveLB("34.120.7.12") }, answers: map[string]*models.EdgeReportStatus{
+			"gw-a": st(edgedns.GatewayReportRefused, edgedns.ErrCodeNoRolePins, "old")},
+			probed: true},
+		{name: "a gateway cannot read the file", advance: edgeProbeEvery, answers: map[string]*models.EdgeReportStatus{
+			"gw-a": st(edgedns.GatewayReportBadFile, edgedns.GatewayCodeNotAReport, current)},
+			probed: true, event: "Warning EdgeStateRefused"},
+		{name: "failed, not refused: the gateways try again", advance: edgeProbeEvery, answers: map[string]*models.EdgeReportStatus{
+			"gw-a": st(edgedns.GatewayReportFailed, edgedns.GatewayCodeUnreachable, current), "gw-b": st(edgedns.GatewayReportWaiting, "", "")},
+			probed: true},
+		{name: "no gateway sends it", advance: edgeProbeEvery, answers: map[string]*models.EdgeReportStatus{"gw-a": nil, "gw-b": nil},
+			probed: true, event: "Warning EdgeStateNotSent"},
+		{name: "still none", advance: edgeProbeEvery, answers: map[string]*models.EdgeReportStatus{"gw-a": nil, "gw-b": nil, "gw-c": nil},
+			probed: true},
+		{name: "one sends it", advance: edgeProbeEvery, answers: map[string]*models.EdgeReportStatus{"gw-a": nil, "gw-b": st(edgedns.GatewayReportTaken, "", current)},
+			probed: true},
+		{name: "a new report none sends", advance: edgeProbeEvery, edit: func() { moveLB("34.120.7.13") }, answers: map[string]*models.EdgeReportStatus{"gw-a": nil},
+			probed: true, event: "Warning EdgeStateNotSent"},
+		{name: "no gateway answers", advance: edgeProbeEvery, answers: map[string]*models.EdgeReportStatus{}, probed: true},
+	} {
+		now = now.Add(step.advance)
+		if step.edit != nil {
+			step.edit()
+		}
+		// The answers name the digest of the file this pass writes.
+		rep, _, _ := r.edgeReport(ctx, c)
+		body, _ := edgeReportFile(rep)
+		d := edgedns.ReportDigest([]byte(body))
+		mu.Lock()
+		answers, probed = map[string]*models.EdgeReportStatus{}, nil
+		for k, v := range step.answers {
+			if v != nil && v.Report == current {
+				cp := *v
+				cp.Report = d
+				v = &cp
+			}
+			answers[k] = v
+		}
+		mu.Unlock()
+		drainRecorder(r)
+		r.reportEdgeState(ctx, c)
+		if got := digest(); got != d {
+			t.Fatalf("%s: the file's digest %s, want %s", step.name, got, d)
+		}
+		slices.Sort(probed)
+		if got := len(probed) > 0; got != step.probed {
+			t.Fatalf("%s: probed %v, want %v", step.name, probed, step.probed)
+		}
+		if step.probed && !slices.Equal(probed, []string{"gw-a", "gw-b", "gw-c"}) {
+			t.Fatalf("%s: probed %v, want the three running gateways", step.name, probed)
+		}
+		got := strings.Join(drainRecorder(r), "\n")
+		if (step.event == "") != (got == "") || !strings.Contains(got, step.event) {
+			t.Fatalf("%s: events %q, want %q", step.name, got, step.event)
+		}
+		if strings.Contains(got, "10.0.0") || strings.Contains(got, "34.120.7") {
+			t.Fatalf("%s: an event names an address: %q", step.name, got)
+		}
+	}
+}
+
+// The gateways' report mount: only with an Aerol name on a remote cell's
+// gateway, a whole-directory mount of the optional ConfigMap, read-only,
+// and sandboxd pointed at the file. A worker gets none.
+func TestAddEdgeReport(t *testing.T) {
+	tpls := templates(t)
+	stamp := func(c *v1.AerolCluster, n *v1.AerolNode, tmpl string) *corev1.Pod {
+		t.Helper()
+		tm, err := ParsePodTemplate(tpls.Data[tmpl])
+		if err != nil {
+			t.Fatal(err)
+		}
+		in := StampInput{JoinURL: testJoinURL, JoinCA: testJoinCA, Cluster: c, Node: n, Namespace: testNS, Version: "v0.7.2", PVC: "data-x"}
+		if tmpl == TemplateWorker {
+			in.Pool, in.Namespace = &c.Spec.WorkerPools[0], testWorkerNS
+		}
+		pod, err := Stamp(tm, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pod
+	}
+	reportEnv := func(p *corev1.Pod) (string, bool) {
+		for _, e := range p.Spec.Containers[containerIndex(p.Spec.Containers, AgentContainer)].Env {
+			if e.Name == "SB_CLUSTER_EDGE_REPORT_FILE" {
+				return e.Value, true
+			}
+		}
+		return "", false
+	}
+	c, _, _ := edgeCluster(t, time.Now().Add(time.Hour))
+	gw := stamp(c, node("prod-gateway-0", v1.RoleGateway, "", "z-a"), TemplateGateway)
+	wk := stamp(c, node("prod-worker-0", v1.RoleWorker, "", "z-a"), TemplateWorker)
+	if f, _ := reportEnv(gw); f != "/etc/aerolvm/edge-report/report.json" {
+		t.Fatal("the gateway is not pointed at the report")
+	}
+	var vol *corev1.Volume
+	for i := range gw.Spec.Volumes {
+		if gw.Spec.Volumes[i].Name == EdgeReportVolume {
+			vol = &gw.Spec.Volumes[i]
+		}
+	}
+	if vol == nil || vol.ConfigMap == nil || vol.ConfigMap.Name != EdgeReportConfigMap(c.Name) || vol.ConfigMap.Optional == nil || !*vol.ConfigMap.Optional ||
+		len(vol.ConfigMap.Items) != 1 || vol.ConfigMap.Items[0].Key != EdgeReportKey {
+		t.Fatalf("the report volume = %+v", vol)
+	}
+	agent := gw.Spec.Containers[containerIndex(gw.Spec.Containers, AgentContainer)]
+	mounted := false
+	for _, m := range agent.VolumeMounts {
+		if m.Name == EdgeReportVolume {
+			mounted = m.MountPath == "/etc/aerolvm/edge-report" && m.ReadOnly && m.SubPath == ""
+		}
+	}
+	if !mounted {
+		t.Fatalf("the agent's mounts = %+v", agent.VolumeMounts)
+	}
+	if _, ok := reportEnv(wk); ok {
+		t.Fatal("a worker is pointed at the report")
+	}
+	for _, edit := range []func(*v1.AerolCluster){
+		func(c *v1.AerolCluster) { c.Spec.Edge.Records = "" },
+		func(c *v1.AerolCluster) { c.Spec.Edge.Domain = "" },
+	} {
+		cc := c.DeepCopy()
+		edit(cc)
+		g := stamp(cc, node("prod-gateway-0", v1.RoleGateway, "", "z-a"), TemplateGateway)
+		if _, ok := reportEnv(g); ok {
+			t.Fatalf("records %q, domain %q: the gateway is pointed at a report", cc.Spec.Edge.Records, cc.Spec.Edge.Domain)
+		}
+		for _, v := range g.Spec.Volumes {
+			if v.Name == EdgeReportVolume {
+				t.Fatalf("records %q, domain %q: the gateway mounts the report", cc.Spec.Edge.Records, cc.Spec.Edge.Domain)
+			}
+		}
+	}
+}
+
+// podEdgeReport reads edge_report from /health, and none when the field
+// is not there.
+func TestFetchEdgeReport(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want *models.EdgeReportStatus
+	}{
+		{`{"status":"ok","edge_report":{"state":"refused","code":"not_gateway","report":"abc"}}`, &models.EdgeReportStatus{State: "refused", Code: "not_gateway", Report: "abc"}},
+		{`{"status":"ok"}`, nil},
+	} {
+		// podEdgeReport dials the pod's API port; the same read through
+		// fetchHealth, which it calls.
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(tc.body)) }))
+		var h struct {
+			EdgeReport *models.EdgeReportStatus `json:"edge_report"`
+		}
+		err := fetchHealth(context.Background(), srv.Client(), srv.URL+"/health", &h)
+		srv.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (h.EdgeReport == nil) != (tc.want == nil) || (tc.want != nil && *h.EdgeReport != *tc.want) {
+			t.Fatalf("%s: edge_report = %+v, want %+v", tc.body, h.EdgeReport, tc.want)
+		}
+	}
+	if _, err := podEdgeReport(context.Background(), &corev1.Pod{Status: corev1.PodStatus{PodIP: "not an ip"}}); err == nil {
+		t.Fatal("a pod with no usable address answered")
 	}
 }
 

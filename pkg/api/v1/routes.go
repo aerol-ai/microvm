@@ -447,9 +447,10 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	mux.Handle("GET "+upgradewire.ClusterUpgradePath, enrollOp(enrollAny, http.HandlerFunc(h.clusterGetUpgrade)))
 	mux.Handle("POST "+upgradewire.ClusterUpgradePath, op(http.HandlerFunc(h.clusterApplyUpgrade)))
 	mux.Handle("POST "+upgradewire.ClusterUpgradeOperatorPath, enrollOp(enrollAny, http.HandlerFunc(h.clusterReportOperatorVersion)))
-	// The edge state report (edge_state.go): the customer's operator posts
-	// it (the handler refuses every other caller); the cell's admins and the
-	// fleet manager, with a ticket, read it.
+	// The edge state report (edge_state.go): the cell's admins and the
+	// fleet manager, with a ticket, read it. The post takes no report since
+	// #2268 (the gateways send it over the link); the enrollment credential
+	// may still call it so an operator from before hears why.
 	mux.Handle("POST "+edgedns.ReportPath, enrollOp(enrollAny, http.HandlerFunc(h.postEdgeState)))
 	mux.Handle("GET "+edgedns.ReportPath, op(http.HandlerFunc(h.getEdgeState)))
 	mux.Handle("GET "+linkwire.StatusPath, op(http.HandlerFunc(h.getLinkStatus)))

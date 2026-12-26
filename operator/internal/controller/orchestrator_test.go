@@ -143,6 +143,16 @@ func controlOnlyCluster() *v1.AerolCluster {
 	return c
 }
 
+// pinControlOnly gives a control-only cell role pins: an edge domain
+// needs them (#2268).
+func pinControlOnly(c *v1.AerolCluster) *v1.AerolCluster {
+	c.Spec.Security.ExternalCA = &v1.ExternalCASpec{IssuerRef: v1.IssuerRef{Kind: "ClusterIssuer", Name: "aerol-ca"},
+		RolePins: &v1.RolePinsSpec{Orchestrator: []string{pinAerol}, DataPlane: []string{pinData}}}
+	// A started cell keeps the issuer it started with (externalca.go).
+	meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{Type: CondExternalCA, Status: metav1.ConditionTrue, Reason: "Test", Message: "test"})
+	return c
+}
+
 func enrollSecret(tok string) *corev1.Secret {
 	return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "enroll", Namespace: testNS},
 		Data: map[string][]byte{EnrollmentTokenKey: []byte(tok)}}
@@ -215,6 +225,7 @@ func TestRefuseOrchestrator(t *testing.T) {
 		// The edge state report's settings: sandboxd refuses these at start.
 		{"control-only edge domain one label", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.ControlOnly.EdgeDomain = "acme" }, "edgeDomain: \"acme\" is a single label"},
 		{"control-only edge domain special-use", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.ControlOnly.EdgeDomain = "acme.internal" }, "edgeDomain: \"acme.internal\" is a special-use name"},
+		{"control-only edge domain with no role pins", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.ControlOnly.EdgeDomain = "acme.aerol.cloud" }, "edgeDomain needs security.externalCA.rolePins"},
 		{"control-only edge deny everything", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.ControlOnly.EdgeDeny = []string{"0.0.0.0/0"} }, "would deny every address"},
 		{"control-only edge deny not a zone", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.ControlOnly.EdgeDeny = []string{"not a zone"} }, "is not a CIDR, an address or a DNS zone"},
 		{"control-only edge deny with a comma", controlOnlyCluster, func(c *v1.AerolCluster) {
@@ -603,10 +614,10 @@ func TestRemoteCellReconcile(t *testing.T) {
 		t.Fatalf("members answer: %+v", got.Status.Conditions)
 	}
 
-	// No Aerol name: no edge state report. With one, each pass sends it
-	// when due (edge_state_report.go).
-	if len(api.edgeReports) != 0 {
-		t.Fatalf("an edge state report with no Aerol name: %+v", api.edgeReports)
+	// No Aerol name: no edge state report. With one, each pass writes it
+	// for the gateways (edge_state_report.go).
+	if _, _, ok := edgeFile(t, cl, got); ok {
+		t.Fatal("an edge state report with no Aerol name")
 	}
 	got.Spec.Edge.Domain = "acme.aerol.cloud"
 	got.Spec.Edge.Records = v1.EdgeRecordsAerol
@@ -614,8 +625,8 @@ func TestRemoteCellReconcile(t *testing.T) {
 		t.Fatal(err)
 	}
 	got = reconcileCluster(t, r)
-	if len(api.edgeReports) != 1 || api.edgeReports[0].Domain != "acme.aerol.cloud" {
-		t.Fatalf("edge state reports = %+v, want one for acme.aerol.cloud", api.edgeReports)
+	if rep, _, ok := edgeFile(t, cl, got); !ok || rep.Domain != "acme.aerol.cloud" {
+		t.Fatalf("edge state report = %+v %v, want one for acme.aerol.cloud", rep, ok)
 	}
 
 	// New endpoints reach the file; a deleted key is not made again under
@@ -821,7 +832,7 @@ func TestOrchestratorPodSettings(t *testing.T) {
 			t.Fatalf("%s set with no edge domain", name)
 		}
 	}
-	aerolName := controlOnlyCluster()
+	aerolName := pinControlOnly(controlOnlyCluster())
 	aerolName.Spec.Orchestrator.ControlOnly.EdgeDomain = "acme.aerol.cloud"
 	aerolName.Spec.Orchestrator.ControlOnly.EdgeDeny = []string{"44.200.0.0/16", "aerol.cloud", "aerol-edge-1.elb.us-east-1.amazonaws.com"}
 	aerolName.Spec.Orchestrator.ControlOnly.EdgeHostZones = []string{"elb.us-east-1.amazonaws.com", "lb.bank.example.com"}

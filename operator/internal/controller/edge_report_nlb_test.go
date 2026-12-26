@@ -167,15 +167,15 @@ func TestEdgeReportLookupNameservers(t *testing.T) {
 	}
 }
 
-// Over time: a lookup that fails keeps the last report (nothing
-// is posted, so the records stay), a name that is gone or a Service with
+// Over time: a lookup that fails keeps the last report (the file is not
+// rewritten, so the records stay), a name that is gone or a Service with
 // no load balancer withdraws it, and a Classic Load Balancer withdraws it
 // with one Warning for as long as it stays.
 func TestReportEdgeStateNLBWithdrawAndKeep(t *testing.T) {
 	notAfter := time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC)
 	c, svc, sec := edgeCluster(t, notAfter)
 	svc.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{Hostname: reportNLB}}
-	r, api, cl := clusterRig(t, c, svc, sec)
+	r, _, cl := clusterRig(t, c, svc, sec)
 	now := time.Date(2027, 1, 15, 8, 0, 0, 0, time.UTC)
 	r.Now = func() time.Time { return now }
 	dns := &dnsAnswers{hosts: map[string][]string{reportNLB: {"3.4.5.6", "44.200.1.2"}}}
@@ -199,7 +199,7 @@ func TestReportEdgeStateNLBWithdrawAndKeep(t *testing.T) {
 		name    string
 		advance time.Duration
 		edit    func()
-		// sent is what the post said; nil: nothing posted.
+		// sent is what the file says when it is written; nil: not written.
 		sent  []string
 		event string
 	}{
@@ -207,8 +207,8 @@ func TestReportEdgeStateNLBWithdrawAndKeep(t *testing.T) {
 		{name: "unchanged", advance: time.Minute},
 		// The NLB's DNS gives its addresses in turn, and leaves out a zone
 		// whose targets all fail their health checks. The report is the
-		// sorted set: a new order posts nothing, and a zone that drops out
-		// and comes back is two posts, no more.
+		// sorted set: a new order writes nothing, and a zone that drops out
+		// and comes back is two writes, no more.
 		{name: "the same addresses in another order", advance: edgeDNSInterval, edit: func() { dns.set(reportNLB, "44.200.1.2", "3.4.5.6") }},
 		{name: "a zone drops out", advance: edgeDNSInterval, edit: func() { dns.set(reportNLB, "3.4.5.6") }, sent: []string{"3.4.5.6"}},
 		{name: "still out", advance: edgeDNSInterval},
@@ -220,12 +220,12 @@ func TestReportEdgeStateNLBWithdrawAndKeep(t *testing.T) {
 		{name: "the zone is back", advance: edgeDNSInterval, edit: func() { dns.set(reportNLB, "3.4.5.6", "44.200.1.2") }, sent: []string{"3.4.5.6", "44.200.1.2"}},
 		{name: "the NLB is deleted: withdraw", advance: edgeDNSInterval, edit: func() { dns.mu.Lock(); delete(dns.hosts, reportNLB); dns.mu.Unlock() }, sent: []string{}},
 		// A new NLB's name takes a while to resolve. Until it does there is
-		// nothing to post: the last report already has no address.
+		// nothing to write: the last report already has no address.
 		{name: "a new NLB", advance: time.Second, edit: setLB(corev1.LoadBalancerIngress{Hostname: newNLB})},
 		{name: "its name resolves", advance: edgeDNSRetry, edit: func() { dns.set(newNLB, "1.2.3.4") }, sent: []string{"1.2.3.4"}},
 		{name: "a Classic Load Balancer: withdraw, one Warning", advance: time.Second, edit: setLB(corev1.LoadBalancerIngress{Hostname: reportCLB}), sent: []string{}, event: "Warning EdgeStateRefused"},
-		{name: "still Classic, posted again, no second Warning", advance: edgeReportEvery, sent: []string{}},
-		{name: "an Application one: a new Warning, nothing to post", advance: time.Second, edit: setLB(corev1.LoadBalancerIngress{Hostname: reportALB}), event: "Warning EdgeStateRefused"},
+		{name: "still Classic, no second Warning", advance: edgeReportEvery},
+		{name: "an Application one: a new Warning, nothing to write", advance: time.Second, edit: setLB(corev1.LoadBalancerIngress{Hostname: reportALB}), event: "Warning EdgeStateRefused"},
 		{name: "a Service with no load balancer", advance: time.Second, edit: setLB()},
 		{name: "a Classic one again: a Warning", advance: time.Second, edit: setLB(corev1.LoadBalancerIngress{Hostname: reportCLB}), event: "Warning EdgeStateRefused"},
 		{name: "an NLB again", advance: time.Second, edit: func() {
@@ -243,18 +243,17 @@ func TestReportEdgeStateNLBWithdrawAndKeep(t *testing.T) {
 		if step.edit != nil {
 			step.edit()
 		}
-		before := len(api.edgeReports)
+		_, before, _ := edgeFile(t, cl, c)
 		drainRecorder(r)
-		r.reportEdgeState(ctx, c, api)
+		r.reportEdgeState(ctx, c)
 		r.dns().runDue(ctx)
-		r.reportEdgeState(ctx, c, api)
-		switch got := api.edgeReports[before:]; {
-		case step.sent == nil && len(got) > 0:
-			t.Fatalf("%s: posted %v, want nothing", step.name, got[0].Addresses)
-		case step.sent != nil && len(got) != 1:
-			t.Fatalf("%s: %d posts, want one with %q", step.name, len(got), step.sent)
-		case step.sent != nil && !slices.Equal(got[0].Addresses, step.sent):
-			t.Fatalf("%s: posted %q, want %q", step.name, got[0].Addresses, step.sent)
+		r.reportEdgeState(ctx, c)
+		file, rv, _ := edgeFile(t, cl, c)
+		switch {
+		case step.sent == nil && rv != before:
+			t.Fatalf("%s: wrote %q, want the file unchanged", step.name, file.Addresses)
+		case step.sent != nil && (rv == before || !slices.Equal(file.Addresses, step.sent)):
+			t.Fatalf("%s: the file says %q (written %v), want %q written", step.name, file.Addresses, rv != before, step.sent)
 		}
 		got := strings.Join(drainRecorder(r), "\n")
 		if (step.event == "") != (got == "") || !strings.Contains(got, step.event) {
