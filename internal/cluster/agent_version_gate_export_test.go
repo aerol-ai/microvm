@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -15,34 +16,56 @@ import (
 	"github.com/aerol-ai/microvm/pkg/api"
 )
 
-// gateSeries is one aerolvm_agent_version_gate line in /v1/metrics.
-var gateSeries = regexp.MustCompile(`(?m)^aerolvm_agent_version_gate\{key="([^"]+)"\} (\S+)$`)
+// gateSeries is one line of a gate map in /v1/metrics: name, key, value.
+var gateSeries = regexp.MustCompile(`(?m)^(aerolvm_agent_version_gate(?:_needs)?)\{key="([^"]+)"\} (\S+)$`)
 
-// Both exporters emit aerolvm_agent_version_gate, one series per gate
-// with the gate as its label, so an alert can fire on a gate stuck off.
-// With no agent they emit none: no gate reads as off where there is none.
+// linkFloorSeries is the link floor's line in /v1/metrics.
+var linkFloorSeries = regexp.MustCompile(`(?m)^aerolvm_agent_link_servers_fsm_ops_version (\S+)$`)
+
+// Both exporters emit what SandboxdAgentVersionGateStuckOff reads:
+// aerolvm_agent_version_gate and aerolvm_agent_version_gate_needs, one
+// series per gate with the gate as its label, and the agent's
+// aerolvm_agent_link_servers_fsm_ops_version. With no agent they emit none
+// of them: no gate reads as off where there is none.
 func TestAgentVersionGateReachesBothExporters(t *testing.T) {
 	for _, withAgent := range []bool{true, false} {
-		names := cluster.AgentVersionGatesForTest(t, withAgent)
-		want := map[string]string{}
+		needs, serversAt := cluster.AgentVersionGatesForTest(t, withAgent)
+		want := map[string]map[string]string{"aerolvm_agent_version_gate": {}, "aerolvm_agent_version_gate_needs": {}}
+		wantFloor := ""
 		if withAgent {
-			for _, n := range names {
-				want[n] = "1"
+			for n, v := range needs {
+				want["aerolvm_agent_version_gate"][n] = "1"
+				want["aerolvm_agent_version_gate_needs"][n] = strconv.Itoa(v)
 			}
+			wantFloor = strconv.Itoa(serversAt)
 		}
 
-		otel := map[string]string{}
+		otel := map[string]map[string]string{"aerolvm_agent_version_gate": {}, "aerolvm_agent_version_gate_needs": {}}
+		otelFloor := ""
 		for _, s := range observability.CollectAerolVMExpvars() {
-			if s.Name != "aerolvm_agent_version_gate" {
+			if s.Name == "aerolvm_agent_link_servers_fsm_ops_version" {
+				if len(s.Labels) != 0 || s.Int64 == nil {
+					t.Fatalf("OTEL sample %+v, want no label and an integer", s)
+				}
+				otelFloor = strconv.FormatInt(*s.Int64, 10)
+				continue
+			}
+			series, ok := otel[s.Name]
+			if !ok {
 				continue
 			}
 			if len(s.Labels) != 1 || s.Labels[0].Name != "key" || s.Int64 == nil {
 				t.Fatalf("OTEL sample %+v, want one key label and an integer", s)
 			}
-			otel[s.Labels[0].Value] = map[int64]string{0: "0", 1: "1"}[*s.Int64]
+			series[s.Labels[0].Value] = strconv.FormatInt(*s.Int64, 10)
 		}
-		if !sameSeries(otel, want) {
-			t.Errorf("agent %v: OTEL series %v, want %v", withAgent, otel, want)
+		for name, w := range want {
+			if !sameSeries(otel[name], w) {
+				t.Errorf("agent %v: OTEL %s series %v, want %v", withAgent, name, otel[name], w)
+			}
+		}
+		if otelFloor != wantFloor {
+			t.Errorf("agent %v: OTEL link floor %q, want %q", withAgent, otelFloor, wantFloor)
 		}
 
 		srv := api.NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil, nil, config.Config{}, "pat-token", nil)
@@ -53,15 +76,31 @@ func TestAgentVersionGateReachesBothExporters(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET /v1/metrics = %d: %s", rec.Code, rec.Body.String())
 		}
-		prom := map[string]string{}
-		for _, m := range gateSeries.FindAllStringSubmatch(rec.Body.String(), -1) {
-			prom[m[1]] = m[2]
+		body := rec.Body.String()
+		prom := map[string]map[string]string{"aerolvm_agent_version_gate": {}, "aerolvm_agent_version_gate_needs": {}}
+		for _, m := range gateSeries.FindAllStringSubmatch(body, -1) {
+			prom[m[1]][m[2]] = m[3]
 		}
-		if !sameSeries(prom, want) {
-			t.Errorf("agent %v: Prometheus series %v, want %v", withAgent, prom, want)
+		for name, w := range want {
+			if !sameSeries(prom[name], w) {
+				t.Errorf("agent %v: Prometheus %s series %v, want %v", withAgent, name, prom[name], w)
+			}
 		}
-		if withAgent && !strings.Contains(rec.Body.String(), "# TYPE aerolvm_agent_version_gate gauge\n") {
-			t.Error("/v1/metrics does not declare aerolvm_agent_version_gate a gauge")
+		promFloor := ""
+		if m := linkFloorSeries.FindAllStringSubmatch(body, -1); len(m) == 1 {
+			promFloor = m[0][1]
+		} else if len(m) > 1 {
+			t.Errorf("agent %v: %d link floor lines, want one", withAgent, len(m))
+		}
+		if promFloor != wantFloor {
+			t.Errorf("agent %v: Prometheus link floor %q, want %q", withAgent, promFloor, wantFloor)
+		}
+		if withAgent {
+			for _, name := range []string{"aerolvm_agent_version_gate", "aerolvm_agent_version_gate_needs", "aerolvm_agent_link_servers_fsm_ops_version"} {
+				if !strings.Contains(body, "# TYPE "+name+" gauge\n") {
+					t.Errorf("/v1/metrics does not declare %s a gauge", name)
+				}
+			}
 		}
 	}
 }

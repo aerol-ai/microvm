@@ -248,8 +248,9 @@ func writeActiveVersionForTest(t *testing.T, leader *Cluster) {
 
 // AgentVersionGatesForTest points the gate expvars at a remote worker
 // whose servers all run this build (every gate on), or at no agent, until
-// t ends. It returns every gate's name.
-func AgentVersionGatesForTest(t testing.TB, withAgent bool) []string {
+// t ends. It returns each gate's name with the version it needs, and the
+// servers' version the worker reads through its link.
+func AgentVersionGatesForTest(t testing.TB, withAgent bool) (needs map[string]int, serversAt int) {
 	prev := agentGateSource.Load()
 	t.Cleanup(func() { useAgentGateSource(prev) })
 	var a *Agent
@@ -257,9 +258,9 @@ func AgentVersionGatesForTest(t testing.TB, withAgent bool) []string {
 		a = gateAgent(fsmOpsVersion, true, linkServers(fsmOpsVersion, fsmOpsVersion))
 	}
 	useAgentGateSource(a)
-	names := make([]string, 0, len(agentVersionGates))
+	needs = make(map[string]int, len(agentVersionGates))
 	for _, g := range agentVersionGates {
-		names = append(names, g.name)
+		needs[g.name] = g.v
 	}
-	return names
+	return needs, fsmOpsVersion
 }

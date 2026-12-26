@@ -1717,6 +1717,30 @@ still slewing (under half a second), so for skew on the nodes that run
 sandboxd, the chart relies on this alert, which reads the clock of each
 node that runs a sandboxd pod.
 
+## SandboxdAgentVersionGateStuckOff
+
+**What it means.** A gateway or worker pod of a remote cell has kept a
+version gate off for an hour. The alert's `key` names the gate. Every
+server the pod reads through the cell link runs a version that has the
+gate, so the pod keeps the old path for a feature its servers support.
+It is the same rule as in `setup/prometheus/sandboxd-alerts.yml`, so it
+keeps that name and its runbook:
+[Agent version gate stuck off](cluster-upgrades.md#agent-version-gate-stuck-off).
+
+**Check.** The alert's `pod` is the node. Run `aerolvm get nodes -o yaml`
+and look for a gateway or worker whose `fsm_ops_version` is below
+`aerolvm_agent_version_gate_needs` for that `key`, or missing. That pod
+runs an older image. During a data-plane rollout this is expected, and
+the alert clears once the rollout's last node is done. Otherwise find
+why the pod is still on its old image:
+
+```bash
+kubectl -n <namespace> get pod <pod> -o jsonpath='{.spec.containers[*].image}'
+kubectl -n <namespace> describe aerolcluster
+```
+
+If every node is new enough, follow "Neither" in the runbook.
+
 ## Data plane (BYOC) runbooks
 
 This part is for an install with `cluster.orchestrator.remote`: your

@@ -1675,6 +1675,31 @@ groups:
           description: "{{ $value }} live member(s) run a build older than the cluster's active version. They take no new sandboxes and old servers stay out of Raft. Upgrade them (`sudo sandboxd upgrade node` on the node, or a new rollout), or delete them."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#member-below-the-active-version"
 
+      # A gateway or worker in a remote cell has kept a version gate off
+      # for an hour while every orchestrator node it reads through the cell
+      # link runs a version that has it. Per node and per gate (key). The
+      # node exports the gate, the version it needs and the lowest server
+      # version it reads (internal/cluster/agent_version_gates.go), so the
+      # rule names no version. A gate that reads only the servers is on
+      # whenever they are new enough. So this fires for a gate on the whole
+      # cluster that a node in the cell holds off (an older build, or none
+      # reported), or for a gate that stopped reading the link. A node with
+      # no link has no floor series and never fires here;
+      # SandboxdMemberBelowActiveVersion covers that cluster.
+      - alert: SandboxdAgentVersionGateStuckOff
+        expr: |
+          aerolvm_agent_version_gate == 0
+          and
+          aerolvm_agent_version_gate_needs <= ignoring (key) group_left aerolvm_agent_link_servers_fsm_ops_version
+        for: 1h
+        labels:
+          severity: warning
+          component: rollout
+        annotations:
+          summary: "a node keeps a feature off though every server it reads has it"
+          description: "{{ $labels.instance }} has kept the {{ $labels.key }} version gate off for an hour, while every orchestrator node it reads through the cell link runs a version that has it. That node stays on the old path for the feature. Usually a gateway or worker in its cell runs an older build, or reports no version."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#agent-version-gate-stuck-off"
+
       # Every server runs the build that signs (or the active cluster
       # version allows it), no rollout is under way, and the leader still
       # does not write the record: its log line and `aerolvm upgrade
