@@ -838,3 +838,28 @@ func TestAgentVersionGateGauge(t *testing.T) {
 		t.Fatalf("closing the source agent left %v and %v", gaugeValues(t), mapValues(t, "aerolvm_agent_version_gate_needs"))
 	}
 }
+
+// The runbook for SandboxdAgentVersionGateStuckOff names the gates that read
+// only the servers: for them the alert means the gate reads the wrong thing.
+// A gate added to agentVersionGates as a control-plane gate must be named
+// there, and a gate on the whole cluster must not be.
+func TestStuckOffRunbookNamesTheServerOnlyGates(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "setup", "runbooks", "cluster-upgrades.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, ok := strings.Cut(string(raw), "\n## Agent version gate stuck off\n")
+	if !ok {
+		t.Fatal(`cluster-upgrades.md has no "## Agent version gate stuck off" section`)
+	}
+	section, _, _ = strings.Cut(section, "\n## ")
+	for _, g := range agentVersionGates {
+		named := strings.Contains(section, "`"+g.name+"`")
+		if g.controlPlane && !named {
+			t.Errorf("the runbook section does not name %s, a gate that reads only the servers", g.name)
+		}
+		if !g.controlPlane && named {
+			t.Errorf("the runbook section names %s with the gates that read only the servers; it reads the whole cluster", g.name)
+		}
+	}
+}

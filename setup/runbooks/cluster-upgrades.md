@@ -414,13 +414,27 @@ Each gateway and worker exports three series for its gates:
   in its log for join errors.
 - **Neither.** Every node is new enough and the node has joined, yet the
   gate is off. Then the gate does not read what it should. Save
-  `/debug/vars` and the node's log, and open an issue. Three gates read
-  only the servers (`RestoredConfirmSupported`,
-  `RestoreHoldReportSupported`, `moveHandoffReplicated`). They fire this
-  alert only in this case.
+  `/debug/vars` and the node's log, and open an issue. The gates that
+  read only the servers fire this alert only in this case:
+  `RestoredConfirmSupported`, `RestoreHoldReportSupported`,
+  `moveHandoffReplicated` and `deleteProofReadServed`.
 
 A gate turns on by itself within seconds once its cause is gone, and the
 alert clears. Nothing needs a restart.
+
+**What this alert cannot see.** It compares a gate with the servers the
+node reads, so it stays quiet when that list is itself wrong:
+
+- **The node never got an answer.** Its lowest server version stays 0,
+  below every gate's need, so no gate is compared. A gateway with no link
+  to its cell fires `SandboxdCellLinkDown`. Servers in the cell that do
+  not serve the link fire `SandboxdClusterLinkServersMissing`.
+- **The node's view still names an old server.** A session can stay up
+  while its syncs fail, and the gateway then keeps that server's last
+  answer. The old server's version holds down both the gate and the
+  lowest server version, so the rule sees nothing wrong. The gateway logs
+  `cluster link: sync failed` for that server. #2260 makes a gateway stop
+  using an answer whose syncs have failed for 15 s.
 
 ## Finalize and rollback in short
 
