@@ -11,7 +11,7 @@ import (
 )
 
 // TestRolloutAlertRules lints the rollout alert group
-// (plans/kubectl-style-cluster-ops.md §10.1): the seven alerts exist with
+// (plans/kubectl-style-cluster-ops.md §10.1): the eight alerts exist with
 // their severities, every rule is complete, every metric it queries is
 // registered in the Go tree, labels are the positional key an expvar map
 // exports, and every runbook_url lands on a heading of
@@ -37,13 +37,14 @@ func TestRolloutAlertRules(t *testing.T) {
 		}
 	}
 	want := map[string]string{
-		"SandboxdRolloutFailed":            "critical",
-		"SandboxdRolloutStuck":             "warning",
-		"SandboxdRolloutNodeWaiting":       "warning",
-		"SandboxdMemberBelowActiveVersion": "warning",
-		"SandboxdServerSigningHeld":        "warning",
-		"SandboxdRolloutOperatorTooOld":    "warning",
-		"SandboxdAgentVersionGateStuckOff": "warning",
+		"SandboxdRolloutFailed":               "critical",
+		"SandboxdRolloutStuck":                "warning",
+		"SandboxdRolloutNodeWaiting":          "warning",
+		"SandboxdMemberBelowActiveVersion":    "warning",
+		"SandboxdServerSigningHeld":           "warning",
+		"SandboxdRolloutOperatorTooOld":       "warning",
+		"SandboxdAgentVersionGateStuckOff":    "warning",
+		"SandboxdAgentVersionGatesHeldByCell": "warning",
 	}
 	registered := goMetricLiterals(t, root)
 	metricRE := regexp.MustCompile(`aerolvm_[a-z0-9_]+`)
@@ -86,13 +87,14 @@ func TestRolloutAlertRules(t *testing.T) {
 }
 
 // TestAgentVersionGateStuckOffAlertFires runs promtool's unit tests for
-// SandboxdAgentVersionGateStuckOff
-// (testdata/sandboxd-agent-version-gate.test.yaml), on the setup rule and
-// on the chart's copy: a gate off for an hour while the node's link
-// servers are new enough fires, once per node and gate, and clears when
-// the gate turns on; a gate that is on, one its servers are too old for,
-// one on a node with no link, or one off for less than an hour does not.
-// It needs promtool, and go-tests CI requires it.
+// SandboxdAgentVersionGateStuckOff and SandboxdAgentVersionGatesHeldByCell
+// (testdata/sandboxd-agent-version-gate.test.yaml), on the setup rules and
+// on the chart's copies. A gate off for 15 minutes while both floors it
+// reads (the link servers and the node's cell) are new enough fires the
+// first, once per node and gate. A gate off for an hour while the servers
+// are new enough and the cell is not fires the second, once per node. A
+// gate that is on, one its servers are too old for, or one on a node with
+// no link fires neither. It needs promtool, and go-tests CI requires it.
 func TestAgentVersionGateStuckOffAlertFires(t *testing.T) {
 	promtoolOnSetupAndChart(t, "sandboxd-agent-version-gate.test.yaml")
 }

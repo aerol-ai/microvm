@@ -1678,29 +1678,60 @@ groups:
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#member-below-the-active-version"
 
       # A gateway or worker in a remote cell has kept a version gate off
-      # for an hour while every orchestrator node it reads through the cell
-      # link runs a version that has it. Per node and per gate (key). The
-      # node exports the gate, the version it needs and the lowest server
-      # version it reads (internal/cluster/agent_version_gates.go), so the
-      # rule names no version. A gate that reads only the servers is on
-      # whenever they are new enough. So this fires for a gate on the whole
-      # cluster that a node in the cell holds off (an older build, or none
-      # reported), or for a gate that stopped reading the link. A node with
-      # no link has no floor series and never fires here;
+      # for 15 minutes while every node the gate reads is new enough: the
+      # orchestrator nodes it reads through the cell link and, for a gate
+      # on the whole cluster, the live nodes of its own cell. Per node and
+      # per gate (key). The node exports the gate, the version it needs
+      # from the servers and from its cell, and the lowest version of each
+      # (internal/cluster/agent_version_gates.go), so the rule names no
+      # version. A gate is on exactly when both of its floors reach its
+      # needs, so this one reads the wrong thing: a bug, not a rollout.
+      # Gate and floors come from the same view at the same scrape, so
+      # 15 minutes only rides out a scrape that lands while it changes. A
+      # node with no link has no link floor series and never fires here;
       # SandboxdMemberBelowActiveVersion covers that cluster.
       - alert: SandboxdAgentVersionGateStuckOff
         expr: |
           aerolvm_agent_version_gate == 0
           and
           aerolvm_agent_version_gate_needs <= ignoring (key) group_left aerolvm_agent_link_servers_fsm_ops_version
+          and
+          aerolvm_agent_version_gate_cell_needs <= ignoring (key) group_left aerolvm_agent_cell_fsm_ops_version
+        for: 15m
+        labels:
+          severity: warning
+          component: rollout
+        annotations:
+          summary: "a node keeps a feature off though every node it reads has it"
+          description: "{{ $labels.instance }} has kept the {{ $labels.key }} version gate off for 15 minutes, while every node the gate reads runs a version that has it: the orchestrator nodes it reads through the cell link and, for a gate on the whole cluster, the live nodes of its own cell. So the gate should be on, and the node stays on the old path for the feature. Save the node's /debug/vars and log, and open an issue."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#agent-version-gate-stuck-off"
+
+      # The other way a gate stays off in a remote cell: every server is
+      # new enough, but a live node of the cell is not, and a gate on the
+      # whole cluster waits for it on every node of the cell. During a
+      # data-plane rollout this is expected until its last node is done,
+      # so it keeps the rollout's one-hour bar. One alert per node, not
+      # per gate: its value is the lowest version in the cell (0 while the
+      # node has not joined its cell), and its labels have no key.
+      - alert: SandboxdAgentVersionGatesHeldByCell
+        expr: |
+          aerolvm_agent_cell_fsm_ops_version
+          and ignoring (key)
+          (
+            aerolvm_agent_version_gate == 0
+            and
+            aerolvm_agent_version_gate_needs <= ignoring (key) group_left aerolvm_agent_link_servers_fsm_ops_version
+            and
+            aerolvm_agent_version_gate_cell_needs > ignoring (key) group_left aerolvm_agent_cell_fsm_ops_version
+          )
         for: 1h
         labels:
           severity: warning
           component: rollout
         annotations:
-          summary: "a node keeps a feature off though every server it reads has it"
-          description: "{{ $labels.instance }} has kept the {{ $labels.key }} version gate off for an hour, while every orchestrator node it reads through the cell link runs a version that has it. That node stays on the old path for the feature. Usually a gateway or worker in its cell runs an older build, or reports no version."
-          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#agent-version-gate-stuck-off"
+          summary: "a node in a cell holds features off on the other nodes"
+          description: "{{ $labels.instance }} has kept one or more version gates off for an hour. Every orchestrator node it reads through the cell link has them, but the lowest version among the live nodes of its own cell is {{ $value }}, below what those gates need. During a data-plane rollout this is expected until the last node is done. Otherwise upgrade the node that is behind, or delete it if it is gone. 0 means the node has not joined its cell."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#agent-version-gates-held-by-the-cell"
 
       # Every server runs the build that signs (or the active cluster
       # version allows it), no rollout is under way, and the leader still

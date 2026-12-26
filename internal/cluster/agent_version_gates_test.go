@@ -329,6 +329,9 @@ func TestRemoteCellAgentGates(t *testing.T) {
 		if r.LinkUpdated == nil || time.Since(time.Unix(*r.LinkUpdated, 0)) > time.Minute {
 			t.Errorf("%s: expvar %s, want link_view_updated_unix within the last minute", n.name, r.raw)
 		}
+		if r.CellFloor == nil || *r.CellFloor != int64(fsmOpsVersion) {
+			t.Errorf("%s: expvar %s, want cell_fsm_ops_version %d", n.name, r.raw, fsmOpsVersion)
+		}
 	}
 
 	// A second orchestrator node below every gate, in the orchestrator's
@@ -341,6 +344,13 @@ func TestRemoteCellAgentGates(t *testing.T) {
 	rc.orch.gossip.nodes.put(&memberlist.Node{Name: "orch-old", State: memberlist.StateAlive, Meta: meta})
 	rc.orch.gossip.refreshMemberIndex()
 	waitGates("every gate off beside an old server", false)
+	// The old server is in the orchestrator's gossip, not the cell's: the
+	// cell floor stays where it was, and only the link floor drops.
+	for _, n := range nodes {
+		if got := n.a.gossip.cellFloor(); got != int64(fsmOpsVersion) {
+			t.Errorf("%s: cell floor %d beside an old server, want %d", n.name, got, fsmOpsVersion)
+		}
+	}
 	rc.orch.gossip.nodes.remove("orch-old")
 	rc.orch.gossip.refreshMemberIndex()
 	waitGates("every gate on once the old server is gone", true)
@@ -612,6 +622,7 @@ func TestAgentVersionGatesListEveryGate(t *testing.T) {
 type gateReport struct {
 	Agent       *bool              `json:"agent"`
 	Gates       map[string]int     `json:"gates"`
+	CellFloor   *int64             `json:"cell_fsm_ops_version"`
 	LinkServers *[]agentGateServer `json:"link_servers"`
 	LinkUpdated *int64             `json:"link_view_updated_unix"`
 	// raw is the JSON as read, for failure messages.
@@ -658,35 +669,42 @@ func TestAgentVersionGatesExpvar(t *testing.T) {
 		}
 		return a
 	}
+	cellBehind := gateAgent(low-1, true, linkServers(fv))
+	cellBehind.link.infoAt.Store(answeredAt.Unix())
 	for _, tc := range []struct {
 		name string
 		a    *Agent
 		// link is whether the link fields appear; servers and at are
-		// their values then.
+		// their values then. cell is the gossip floor.
 		link    bool
 		servers []LinkMember
 		at      int64
+		cell    int64
 	}{
-		{"no agent (a server)", nil, false, nil, 0},
-		{"flat: every server new", gateAgent(fv, false, linkServers(fv, fv)), false, nil, 0},
-		{"flat: one server below every gate", gateAgent(fv, false, linkServers(fv, low-1)), false, nil, 0},
-		{"worker: every server new", worker(linkServers(fv, fv)), true, linkServers(fv, fv), answeredAt.Unix()},
-		{"worker: one server below every gate", worker(linkServers(fv, low-1)), true, linkServers(fv, low-1), answeredAt.Unix()},
-		{"worker: no answer yet", worker(nil), true, nil, 0},
-		{"gateway: every server new", gateway(linkServers(fv, fv)), true, linkServers(fv, fv), answeredAt.Unix()},
-		{"gateway: no answer yet", gateway(nil), true, nil, 0},
+		{"no agent (a server)", nil, false, nil, 0, 0},
+		{"flat: every server new", gateAgent(fv, false, linkServers(fv, fv)), false, nil, 0, int64(fv)},
+		{"flat: one server below every gate", gateAgent(fv, false, linkServers(fv, low-1)), false, nil, 0, int64(low - 1)},
+		{"worker: every server new", worker(linkServers(fv, fv)), true, linkServers(fv, fv), answeredAt.Unix(), int64(fv)},
+		{"worker: one server below every gate", worker(linkServers(fv, low-1)), true, linkServers(fv, low-1), answeredAt.Unix(), int64(fv)},
+		{"worker: no answer yet", worker(nil), true, nil, 0, int64(fv)},
+		{"worker: a cell node below every gate", cellBehind, true, linkServers(fv), answeredAt.Unix(), int64(low - 1)},
+		{"gateway: every server new", gateway(linkServers(fv, fv)), true, linkServers(fv, fv), answeredAt.Unix(), int64(fv)},
+		{"gateway: no answer yet", gateway(nil), true, nil, 0, int64(fv)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := readGateExpvar(t, tc.a)
 			if tc.a == nil {
 				// No agent: nothing but "agent": false, so no gate reads as off.
-				if r.Agent == nil || *r.Agent || r.Gates != nil || r.LinkServers != nil || r.LinkUpdated != nil {
+				if r.Agent == nil || *r.Agent || r.Gates != nil || r.CellFloor != nil || r.LinkServers != nil || r.LinkUpdated != nil {
 					t.Fatalf("no agent: %s, want {\"agent\":false}", r.raw)
 				}
 				return
 			}
 			if r.Agent == nil || !*r.Agent {
 				t.Errorf("an agent: %s, want \"agent\": true", r.raw)
+			}
+			if want := tc.a.gossip.cellFloor(); r.CellFloor == nil || *r.CellFloor != want || want != tc.cell {
+				t.Errorf("cell_fsm_ops_version in %s, want %d (gossip %d)", r.raw, tc.cell, want)
 			}
 			if len(r.Gates) != len(agentVersionGates) {
 				t.Errorf("%d gates, want the %d in agentVersionGates: %v", len(r.Gates), len(agentVersionGates), r.Gates)
@@ -741,27 +759,88 @@ func gaugeValues(t *testing.T) map[string]string {
 	return mapValues(t, "aerolvm_agent_version_gate")
 }
 
-// linkFloorValue reads aerolvm_agent_link_servers_fsm_ops_version as JSON:
-// "null" where the exporters emit no series.
-func linkFloorValue(t *testing.T) string {
+// floorValue reads a floor expvar (aerolvm_agent_link_servers_fsm_ops_version
+// or aerolvm_agent_cell_fsm_ops_version) as JSON: "null" where the
+// exporters emit no series.
+func floorValue(t *testing.T, name string) string {
 	t.Helper()
-	v := expvar.Get("aerolvm_agent_link_servers_fsm_ops_version")
+	v := expvar.Get(name)
 	if v == nil {
-		t.Fatal("aerolvm_agent_link_servers_fsm_ops_version is not published")
+		t.Fatalf("%s is not published", name)
 	}
 	return v.String()
 }
 
+// The cell floor is the number the gossip gate compares: for every gossip
+// state and every version a gate can need, liveMembersAtLeast(v) is
+// cellFloor() >= v. That is what lets SandboxdAgentVersionGateStuckOff
+// call a gate off at or above both floors a bug. The states include the
+// boot window (alone, with peers still to join), where the gate is off and
+// the floor must read 0, below every gate.
+func TestGossipCellFloorMatchesTheGate(t *testing.T) {
+	fv, low := fsmOpsVersion, lowestAgentGate()
+	index := func(members ...Member) *gossipMemberIndex {
+		i := newGossipMemberIndex()
+		i.replace(members)
+		return i
+	}
+	self := Member{NodeID: "self", Alive: true, FSMOpsVersion: fv}
+	remembered := &gossipPeerCache{last: []string{"10.0.0.9:7946"}}
+	for _, tc := range []struct {
+		name string
+		g    *gossipNode
+		want int64
+	}{
+		{"nil gossip", nil, 0},
+		{"no member index yet", &gossipNode{}, 0},
+		{"empty index", &gossipNode{memberIndex: newGossipMemberIndex()}, 0},
+		{"alone with configured peers to join", &gossipNode{memberIndex: index(self), bootstrapPeers: []string{"10.0.0.2:7946"}}, 0},
+		{"alone with remembered peers to rejoin", &gossipNode{memberIndex: index(self), peerCache: remembered}, 0},
+		{"alone, configured peer is only itself", &gossipNode{memberIndex: index(self), bootstrapPeers: []string{"10.0.0.1:7946"}, selfGossipAddr: "10.0.0.1:7946"}, int64(fv)},
+		{"alone with nowhere to join", &gossipNode{memberIndex: index(self)}, int64(fv)},
+		{"two members, both new", &gossipNode{memberIndex: index(self, Member{NodeID: "w2", Alive: true, FSMOpsVersion: fv}), bootstrapPeers: []string{"10.0.0.2:7946"}}, int64(fv)},
+		{"a member below every gate", &gossipNode{memberIndex: index(self, Member{NodeID: "w2", Alive: true, FSMOpsVersion: low - 1})}, int64(low - 1)},
+		{"a member reporting no version", &gossipNode{memberIndex: index(self, Member{NodeID: "w2", Alive: true})}, 0},
+		{"a dead member below every gate", &gossipNode{memberIndex: index(self, Member{NodeID: "w2", Alive: true, FSMOpsVersion: fv}, Member{NodeID: "w3", FSMOpsVersion: low - 1})}, int64(fv)},
+		{"alone but for a dead member, with peers to join", &gossipNode{memberIndex: index(self, Member{NodeID: "w3", FSMOpsVersion: fv}), bootstrapPeers: []string{"10.0.0.2:7946"}}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.g.cellFloor(); got != tc.want {
+				t.Fatalf("cellFloor() = %d, want %d", got, tc.want)
+			}
+			versions := []int{1, low - 1, fv, fv + 1}
+			for _, g := range agentVersionGates {
+				versions = append(versions, g.v)
+			}
+			for _, v := range versions {
+				if gate, floor := tc.g.liveMembersAtLeast(v), tc.g.cellFloor() >= int64(v); gate != floor {
+					t.Errorf("v=%d: liveMembersAtLeast = %v, cellFloor %d >= v = %v", v, gate, tc.g.cellFloor(), floor)
+				}
+			}
+		})
+	}
+	if agentCellFloor(nil) != nil {
+		t.Fatal("no agent: a cell floor, want none")
+	}
+}
+
 // The numeric gauge holds one key per gate in agentVersionGates, each the
 // gate's own value, and none with no agent; the needs map holds the same
-// keys with each gate's version. The link floor is the lowest server
-// version a remote agent reads, and no number without a link. Close
-// empties them only when its agent is still the source.
+// keys with each gate's version, and the cell needs map that version for a
+// gate on the whole cluster and 0 for a control-plane gate. The link floor
+// is the lowest server version a remote agent reads, and no number without
+// a link; the cell floor is the gossip floor, and no number with no agent.
+// Close empties them only when its agent is still the source.
 //
-// stuck is what SandboxdAgentVersionGateStuckOff compares: the gates that
-// are off while the floor is at or above what they need. A control-plane
-// gate is never among them, since it reads that floor itself; a gate on
-// the whole cluster is, while a node in the cell is older.
+// The two gate alerts compare those numbers. stuck is what
+// SandboxdAgentVersionGateStuckOff fires for: a gate off while both floors
+// reach what it needs. No real gate is ever there, since a gate reads those
+// floors itself; a gate that does lands in stuck and fails here. held is
+// what SandboxdAgentVersionGatesHeldByCell fires for: a gate off while the
+// link floor reaches its needs and the cell floor does not. Only gates on
+// the whole cluster are ever there, while a node in the cell is older or
+// the node has not joined its cell. One case per gate puts both floors
+// exactly at its version, where a gate that wants more would be stuck.
 func TestAgentVersionGateGauge(t *testing.T) {
 	fv, low := fsmOpsVersion, lowestAgentGate()
 	prev := agentGateSource.Load()
@@ -775,37 +854,60 @@ func TestAgentVersionGateGauge(t *testing.T) {
 			wholeCluster = append(wholeCluster, g.name)
 		}
 	}
-	for _, tc := range []struct {
+	// notJoined is a remote worker that knows only itself and still has a
+	// peer to join: its cell floor is 0 until it joins.
+	notJoined := gateAgent(fv, true, linkServers(fv, fv))
+	notJoined.gossip = &gossipNode{bootstrapPeers: []string{"10.0.0.2:7946"}}
+	alone := newGossipMemberIndex()
+	alone.upsert(Member{NodeID: "wkr-self", Alive: true, Role: config.NodeRoleWorker, FSMOpsVersion: fv})
+	notJoined.gossip.setMemberIndex(alone)
+	// deadOld is a remote worker whose cell has a dead node on an old
+	// build: it does not hold the floor.
+	deadOld := gateAgent(fv, true, linkServers(fv, fv))
+	deadOld.gossip.currentMemberIndex().upsert(Member{NodeID: "wkr-gone", Alive: false, Role: config.NodeRoleWorker, FSMOpsVersion: low - 1})
+	type gaugeCase struct {
 		name  string
 		a     *Agent
 		floor string
-		stuck []string
-	}{
-		{"no agent (a server)", nil, "null", nil},
-		{"flat: every server new", gateAgent(fv, false, linkServers(fv, fv)), "null", nil},
-		{"flat: one server below every gate", gateAgent(fv, false, linkServers(fv, low-1)), "null", nil},
-		{"remote: every server new", gateAgent(fv, true, linkServers(fv, fv)), strconv.Itoa(fv), nil},
-		{"remote: one server below every gate", gateAgent(fv, true, linkServers(fv, low-1)), strconv.Itoa(low - 1), nil},
-		{"remote: no answer yet", gateAgent(fv, true, nil), "0", nil},
-		{"remote: a control-plane gate on, the rest off", gateAgent(low-1, true, linkServers(fv)), strconv.Itoa(fv), wholeCluster},
-		{"gateway: the lower server is the floor", gateway, strconv.Itoa(low), nil},
-	} {
+		cell  string
+		held  []string
+	}
+	cases := []gaugeCase{
+		{"no agent (a server)", nil, "null", "null", nil},
+		{"flat: every server new", gateAgent(fv, false, linkServers(fv, fv)), "null", strconv.Itoa(fv), nil},
+		{"flat: one server below every gate", gateAgent(fv, false, linkServers(fv, low-1)), "null", strconv.Itoa(low - 1), nil},
+		{"remote: every server new", gateAgent(fv, true, linkServers(fv, fv)), strconv.Itoa(fv), strconv.Itoa(fv), nil},
+		{"remote: one server below every gate", gateAgent(fv, true, linkServers(fv, low-1)), strconv.Itoa(low - 1), strconv.Itoa(fv), nil},
+		{"remote: no answer yet", gateAgent(fv, true, nil), "0", strconv.Itoa(fv), nil},
+		{"remote: a cell node below every gate holds the gates on the whole cluster", gateAgent(low-1, true, linkServers(fv)), strconv.Itoa(fv), strconv.Itoa(low - 1), wholeCluster},
+		{"remote: not joined to its cell yet", notJoined, strconv.Itoa(fv), "0", wholeCluster},
+		{"remote: a dead cell node on an old build holds nothing", deadOld, strconv.Itoa(fv), strconv.Itoa(fv), nil},
+		{"gateway: the lower server is the floor", gateway, strconv.Itoa(low), strconv.Itoa(fv), nil},
+	}
+	// Both floors exactly at each gate's version: that gate and every
+	// lower one must be on, so a gate that wants more than its version
+	// shows up as stuck.
+	for _, g := range agentVersionGates {
+		cases = append(cases, gaugeCase{"remote: both floors at " + g.name + "'s version", gateAgent(g.v, true, linkServers(g.v)), strconv.Itoa(g.v), strconv.Itoa(g.v), nil})
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			useAgentGateSource(tc.a)
-			got, needs, floor := gaugeValues(t), mapValues(t, "aerolvm_agent_version_gate_needs"), linkFloorValue(t)
-			if floor != tc.floor {
-				t.Errorf("link floor %s, want %s", floor, tc.floor)
+			got, needs, cellNeeds := gaugeValues(t), mapValues(t, "aerolvm_agent_version_gate_needs"), mapValues(t, "aerolvm_agent_version_gate_cell_needs")
+			floor, cell := floorValue(t, "aerolvm_agent_link_servers_fsm_ops_version"), floorValue(t, "aerolvm_agent_cell_fsm_ops_version")
+			if floor != tc.floor || cell != tc.cell {
+				t.Errorf("link floor %s and cell floor %s, want %s and %s", floor, cell, tc.floor, tc.cell)
 			}
 			if tc.a == nil {
-				if len(got) != 0 || len(needs) != 0 {
-					t.Fatalf("no agent: gauge %v, needs %v, want both empty", got, needs)
+				if len(got) != 0 || len(needs) != 0 || len(cellNeeds) != 0 {
+					t.Fatalf("no agent: gauge %v, needs %v, cell needs %v, want all empty", got, needs, cellNeeds)
 				}
 				return
 			}
-			if len(got) != len(agentVersionGates) || len(needs) != len(agentVersionGates) {
-				t.Errorf("%d gauge keys and %d needs keys, want the %d gates in agentVersionGates: %v %v", len(got), len(needs), len(agentVersionGates), got, needs)
+			if len(got) != len(agentVersionGates) || len(needs) != len(agentVersionGates) || len(cellNeeds) != len(agentVersionGates) {
+				t.Errorf("%d gauge, %d needs and %d cell needs keys, want the %d gates in agentVersionGates: %v %v %v", len(got), len(needs), len(cellNeeds), len(agentVersionGates), got, needs, cellNeeds)
 			}
-			var stuck []string
+			var stuck, held []string
 			for _, g := range agentVersionGates {
 				want := "0"
 				if g.allowed(tc.a) {
@@ -817,12 +919,31 @@ func TestAgentVersionGateGauge(t *testing.T) {
 				if needs[g.name] != strconv.Itoa(g.v) {
 					t.Errorf("%s needs %q, want %d", g.name, needs[g.name], g.v)
 				}
-				if f, err := strconv.Atoi(floor); err == nil && got[g.name] == "0" && f >= g.v {
+				wantCell := strconv.Itoa(g.v)
+				if g.controlPlane {
+					wantCell = "0"
+				}
+				if cellNeeds[g.name] != wantCell {
+					t.Errorf("%s needs %q from the cell, want %s", g.name, cellNeeds[g.name], wantCell)
+				}
+				// The two rules, as PromQL compares the same series.
+				f, err := strconv.Atoi(floor)
+				if err != nil || got[g.name] != "0" || f < g.v {
+					continue
+				}
+				c, _ := strconv.Atoi(cell)
+				cn, _ := strconv.Atoi(cellNeeds[g.name])
+				if c >= cn {
 					stuck = append(stuck, g.name)
+				} else {
+					held = append(held, g.name)
 				}
 			}
-			if !slices.Equal(stuck, tc.stuck) {
-				t.Errorf("gates the alert would see stuck off: %v, want %v", stuck, tc.stuck)
+			if len(stuck) > 0 {
+				t.Errorf("gates SandboxdAgentVersionGateStuckOff would see off while every floor reaches them: %v", stuck)
+			}
+			if !slices.Equal(held, tc.held) {
+				t.Errorf("gates SandboxdAgentVersionGatesHeldByCell would see held by the cell: %v, want %v", held, tc.held)
 			}
 		})
 	}
@@ -830,12 +951,15 @@ func TestAgentVersionGateGauge(t *testing.T) {
 	a, b := gateAgent(fv, false, linkServers(fv)), gateAgent(fv, false, linkServers(fv))
 	useAgentGateSource(b)
 	dropAgentGateSource(a)
-	if agentGateSource.Load() != b || len(gaugeValues(t)) != len(agentVersionGates) || len(mapValues(t, "aerolvm_agent_version_gate_needs")) != len(agentVersionGates) {
+	if agentGateSource.Load() != b || len(gaugeValues(t)) != len(agentVersionGates) || len(mapValues(t, "aerolvm_agent_version_gate_needs")) != len(agentVersionGates) || len(mapValues(t, "aerolvm_agent_version_gate_cell_needs")) != len(agentVersionGates) {
 		t.Fatal("closing an older agent cleared the newer one's gauge")
 	}
 	dropAgentGateSource(b)
-	if agentGateSource.Load() != nil || len(gaugeValues(t)) != 0 || len(mapValues(t, "aerolvm_agent_version_gate_needs")) != 0 {
-		t.Fatalf("closing the source agent left %v and %v", gaugeValues(t), mapValues(t, "aerolvm_agent_version_gate_needs"))
+	if agentGateSource.Load() != nil || len(gaugeValues(t)) != 0 || len(mapValues(t, "aerolvm_agent_version_gate_needs")) != 0 || len(mapValues(t, "aerolvm_agent_version_gate_cell_needs")) != 0 {
+		t.Fatalf("closing the source agent left %v, %v and %v", gaugeValues(t), mapValues(t, "aerolvm_agent_version_gate_needs"), mapValues(t, "aerolvm_agent_version_gate_cell_needs"))
+	}
+	if floorValue(t, "aerolvm_agent_cell_fsm_ops_version") != "null" {
+		t.Fatal("closing the source agent left a cell floor")
 	}
 }
 
