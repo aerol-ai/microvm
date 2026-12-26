@@ -4204,7 +4204,9 @@ func (s *Service) persistSandboxCreate(ctx context.Context, sandbox *models.Sand
 	// with its lifetime known (V3). Its create checked before it started
 	// (requireOwnershipToStart); this catches an image pull that outlasted
 	// that read. A clock read, plus one leader read when the last is older
-	// than two thirds of a lease.
+	// than two thirds of a lease, on a pod-mode worker too: the pod's first
+	// grant came before this, so a tighter bound here would only undo
+	// started pods in a blip (requireFreshOwnership).
 	if sandbox.Failover != nil && sandbox.Failover.ShouldRecreate() {
 		if err := s.requireFreshOwnership(ctx, sandbox.ID, sandbox.AuditIncarnationID); err != nil {
 			return err
