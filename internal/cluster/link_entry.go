@@ -80,7 +80,7 @@ func gatewayRefusal(err error) bool {
 // linkEntryGateway is what the entry needs from the gateway's link end.
 type linkEntryGateway interface {
 	openRaw(ctx context.Context, serverID, kind, arg string) (net.Conn, error)
-	Info() LinkInfo
+	currentInfo() LinkInfo
 	Linked() []string
 }
 
@@ -157,11 +157,18 @@ func (e *LinkEntry) handle(conn net.Conn) {
 	switch h.kind {
 	case LinkEntryInfo:
 		// A gateway with no session has no current view: its last answers
-		// went with its sessions. Refusing sends the worker to a gateway
-		// that has one, instead of leaving it with nothing to call.
-		info := e.gw.Info()
-		if len(e.gw.Linked()) == 0 || len(info.Servers) == 0 {
+		// went with its sessions. Nor has one whose syncs have all failed
+		// for a while (linkInfoMaxAge): its answers are old. Refusing sends
+		// the worker to a gateway that has one, instead of leaving it with
+		// nothing to call or an old view. With none, the worker keeps its
+		// last good view (agentLink.refreshInfo).
+		if len(e.gw.Linked()) == 0 {
 			e.refuse(conn, "no_view", fmt.Errorf("%sholds no session to the orchestrator", linkGatewayRefused))
+			return
+		}
+		info := e.gw.currentInfo()
+		if len(info.Servers) == 0 {
+			e.refuse(conn, "no_view", fmt.Errorf("%shas no current answer from the orchestrator", linkGatewayRefused))
 			return
 		}
 		_ = conn.SetWriteDeadline(time.Now().Add(linkSyncTimeout))
