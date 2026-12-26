@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"expvar"
 	"log/slog"
 	"math/rand/v2"
@@ -145,9 +146,14 @@ func (r *podReadRun) note(logger *slog.Logger, sent, now time.Time, read bool, e
 		}
 		if r.failed == 1 || now.Sub(r.warnedAt) >= podReadWarnEvery {
 			r.warnedAt = now
+			msg := "cluster: ownership reads to the control plane are failing; pods end when the last read's lease runs out"
+			if errors.Is(err, errOwnershipLocalList) {
+				// No read went out: the fault is this node's store, and
+				// the control plane may be fine.
+				msg = "cluster: ownership reads cannot list this node's sandboxes, so none goes to the control plane; pods end when the last read's lease runs out"
+			}
 			if logger != nil {
-				logger.Warn("cluster: ownership reads to the control plane are failing; pods end when the last read's lease runs out",
-					"failed", r.failed, "failing_for", now.Sub(r.since).Round(time.Second), "error", err)
+				logger.Warn(msg, "failed", r.failed, "failing_for", now.Sub(r.since).Round(time.Second), "error", err)
 			}
 		}
 	case !read:
@@ -184,6 +190,10 @@ func (s *Service) runPodOwnershipReads(ctx context.Context) {
 		c, cancel := context.WithTimeout(ctx, timeout)
 		_, read, err := s.readOwnershipSent(c, sent)
 		cancel()
+		if ctx.Err() != nil {
+			// Shut down mid-read: that read's error is not a failure.
+			return
+		}
 		done := time.Now()
 		run.note(s.logger, sent, done, read, err)
 		next := nextPodRead(sent, done, err, every, retry, rand.Float64())
