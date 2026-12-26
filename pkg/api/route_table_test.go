@@ -137,14 +137,26 @@ var fleetTicketRoutes = map[string]string{
 	"DELETE /v1/cluster/nodes/{id}":               "server.delete",
 	"POST /v1/cluster/nodes/{id}/gone":            "server.gone",
 	"DELETE /v1/cluster/members/{id}":             "server.remove",
+	// The console's sign-in proposals (#2168 part 1): Aerol proposes; only
+	// the customer's admin approves, at a gateway.
+	"GET /v1/cluster/signin/proposals":         "signin.proposals",
+	"GET /v1/cluster/signin/file":              "signin.file",
+	"POST /v1/cluster/signin/proposals":        "signin.propose",
+	"DELETE /v1/cluster/signin/proposals/{id}": "signin.withdraw",
 }
 
 // aerolOnRemoteCellRoutes are the routes that, on a server of a remote
 // cell, only Aerol (a ticket, the cell's PAT, the cell's operator token)
-// may call: they change the servers Aerol runs. A new entry takes a route
-// from the customer's admin on a remote cell.
+// may call: they change the servers Aerol runs, or they are Aerol's word
+// to the customer (the sign-in proposals, which the customer reads and
+// approves at their own gateways, never here). A new entry takes a route
+// from the customer's admin on a remote cell. Sorted.
 var aerolOnRemoteCellRoutes = []string{
+	"DELETE /v1/cluster/signin/proposals/{id}",
+	"GET /v1/cluster/signin/file",
+	"GET /v1/cluster/signin/proposals",
 	"POST /v1/cluster/leader/transfer",
+	"POST /v1/cluster/signin/proposals",
 	"POST /v1/cluster/upgrade",
 	"POST /v1/cluster/upgrade/finalize",
 	"POST /v1/cluster/upgrade/resume",
@@ -174,6 +186,11 @@ var serverNodeRoutes = []string{
 var ticketReadRoutes = []string{
 	"GET /v1/cluster/edge-state",  // what Aerol needs to point an Aerol name at the edge (errata E-3)
 	"GET /v1/cluster/link-status", // the cell's own witness that a new data plane linked (Phase 5 design Q7)
+	// Where the console's own proposals stand, and the version they count
+	// from (#2168 part 1). No file content, and no approval: what the
+	// customer approved stays at their gateways.
+	"GET /v1/cluster/signin/proposals",
+	"GET /v1/cluster/signin/file",
 }
 
 // enrollmentRoutes are the routes a remote cell's operator calls with the

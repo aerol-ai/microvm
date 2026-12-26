@@ -189,6 +189,11 @@ func TestActionLogEveryInApplyRouteLogsInItsApply(t *testing.T) {
 			path: fixed("/v1/cluster/brake/release"), body: fixed(`{"reason":"zone lost"}`), bearer: &person},
 		{pattern: "PUT /v1/cluster/create-control", setup: mintOperator, path: fixed("/v1/cluster/create-control"),
 			body: fixed(`{"version":0,"paused":true,"pause_reason":"db migration"}`), bearer: &operator},
+		// The console's proposal of an identity file, and its withdraw
+		// (#2168 part 1): a retry of either changes nothing.
+		{pattern: "POST /v1/cluster/signin/proposals", path: fixed("/v1/cluster/signin/proposals"),
+			body: fixed(`{"id":"p-console","base_version":0,"content":"version: 1\nissuers:\n  - name: corp\n    display_name: Corp\n    url: https://idp.example.com\n    audiences: [cli]\n"}`)},
+		{pattern: "DELETE /v1/cluster/signin/proposals/{id}", path: fixed("/v1/cluster/signin/proposals/p-console")},
 		{pattern: "DELETE /v1/cluster/orphans/{id}", setup: func(t *testing.T) { cluster.OrphanForTest(t, orch, "sb-orphan", "w-dead") },
 			path: fixed("/v1/cluster/orphans/sb-orphan")},
 		{pattern: "POST /v1/cluster/orphans/{id}/reclaim-local", setup: reclaim, path: fixed("/v1/cluster/orphans/sb-reclaim/reclaim-local")},

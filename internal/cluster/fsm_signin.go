@@ -102,8 +102,10 @@ type SignInProposal struct {
 	Content     []byte `json:"content"`
 	// ContentSHA256 is set by the apply, from Content.
 	ContentSHA256 []byte `json:"content_sha256"`
-	// Proposer is the console's principal id, as the cell's route took it:
-	// asserted by Aerol, so a gateway shows it as such.
+	// Proposer is who proposed it, as the cell's route names the caller:
+	// for a fleet ticket the person at Aerol it names, never the ticket, so
+	// a retry under a new ticket is the same proposal (sameSignInProposal).
+	// Asserted by Aerol, so a gateway shows it as such.
 	Proposer        string `json:"proposer"`
 	CreatedUnixNano int64  `json:"created_unix_nano"`
 	ExpiresUnixNano int64  `json:"expires_unix_nano"`

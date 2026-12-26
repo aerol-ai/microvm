@@ -245,6 +245,15 @@ func aerol(action string) Row {
 	return r
 }
 
+// aerolRead is ticketRead, but on a remote cell the route is Aerol's
+// (AerolOnRemoteCell): what Aerol's console reads of its own work there,
+// which the customer reads at their gateways instead.
+func aerolRead(action string) Row {
+	r := ticketRead(action)
+	r.AerolOnRemoteCell = true
+	return r
+}
+
 // aerolServerNode is fleet, but on a remote cell the route is Aerol's
 // when it names a server (AerolOnServerNode), and a ticket for action
 // acts on a server only.
@@ -474,6 +483,15 @@ var apiRows = map[string]Row{
 	"GET /v1/identity/signin/file":                    call,
 	"GET /v1/identity/signin/helm":                    call,
 	"POST /v1/identity/signin/helm/approve":           admin,
+	// The other side, on a remote cell's servers: Aerol's console proposes
+	// a file and withdraws it, and reads where its proposals stand. Each
+	// is Aerol's there (a ticket, the cell's PAT, the cell's operator
+	// token), never the customer's, who reads and approves at a gateway
+	// (pkg/api/v1 signin_console.go). One proposal is one raft write.
+	"GET /v1/cluster/signin/proposals":         aerolRead(fleetticket.ActionSignInProposals),
+	"GET /v1/cluster/signin/file":              aerolRead(fleetticket.ActionSignInFile),
+	"POST /v1/cluster/signin/proposals":        aerol("signin.propose"),
+	"DELETE /v1/cluster/signin/proposals/{id}": aerol("signin.withdraw"),
 
 	// Fleet admin: reads.
 	"GET /v1/cluster/brake":    call,
