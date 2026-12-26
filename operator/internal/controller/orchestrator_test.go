@@ -692,8 +692,11 @@ func TestControlOnlyCellReconcile(t *testing.T) {
 		}
 	}
 	// The link Service is a load balancer when not told otherwise.
+	// A new cell's first pass stores its shared-ring record and makes
+	// nothing else (#2256); the second makes its objects.
 	def := controlOnlyCluster()
 	r, _, cl = clusterRig(t, def)
+	reconcileCluster(t, r)
 	reconcileCluster(t, r)
 	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: LinkService("prod")}, &link); err != nil || link.Spec.Type != corev1.ServiceTypeLoadBalancer {
 		t.Fatalf("default link service = %+v %v", link.Spec, err)

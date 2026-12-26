@@ -181,6 +181,10 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		r.forgetEnrollment(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
+	// The shared-ring record as stored, before this pass changes it: a
+	// pass that changes it stores it before making any node (below).
+	// syncSharedRing sets a new record; it never writes through this one.
+	storedRing := c.Status.InsecureSharedRing
 	why, reason := refuseSpec(&c), "Unsupported"
 	if why == "" {
 		var err error
@@ -215,6 +219,23 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		if err := readNodes(); err != nil {
 			return ctrl.Result{}, err
 		}
+		// #2256: the record is about to move because the cache says the
+		// cell has not started. The cache can lag one pass behind the
+		// API server: server 0, made in the pass before, may not be in
+		// it yet, while the node controller is already making its pod
+		// from the record as it was. Moving the record now would name a
+		// ring that pod does not hold, and nothing would refuse. So the
+		// nodes are listed again past the cache, only on this pass; if
+		// one exists, the pass waits for the cache, writing nothing.
+		if rec := c.Status.InsecureSharedRing; !ringStarted(&c, nodes) && (rec == nil || *rec != insecureSharedRing(&c)) {
+			fresh, err := listNodes(ctx, r.apiReader(), &c)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if len(fresh) > 0 {
+				return ctrl.Result{RequeueAfter: time.Second}, nil
+			}
+		}
 		if ring := syncSharedRing(&c, nodes); why == "" && ring != "" {
 			why, reason = ring, "SharedRingChanged"
 		}
@@ -244,6 +265,25 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	meta.RemoveStatusCondition(&c.Status.Conditions, CondRefused)
 	// The spec passed checkEdgeSettings: say what its host zones rest on.
 	r.syncEdgeHostZoneRisk(&c)
+	if !ringStarted(&c, nodes) && !sameRing(storedRing, c.Status.InsecureSharedRing) {
+		// #2256: the node controller makes a server's pod from the stored
+		// record, or from the annotation while there is none. A record set
+		// only in memory, in the pass that makes the first node, is lost
+		// if the status update at the end fails (a conflict from an edit
+		// of the annotation itself). The next pass then sees a started
+		// cell with no record and records the edited annotation, which
+		// the first pod does not hold, and nothing refuses. So it is
+		// stored first, and the nodes wait for the next pass. That pass
+		// reads the cell from the informer cache the node controller
+		// reads too, so the node controller sees the record by then. A
+		// failed write makes no node: the error retries the pass. Only
+		// on a pass that is not refused: a refused pass writes the record
+		// with its Refused condition, in the same update, below. After
+		// syncEdgeHostZoneRisk, so this write carries its condition as
+		// the pass's last write would.
+		r.updateStatus(ctx, &c, nodes)
+		return ctrl.Result{RequeueAfter: time.Second}, r.Status().Update(ctx, &c)
+	}
 	remote := remoteOrchestrator(&c) != nil
 	if !remote {
 		// A remote cell's servers are elsewhere: nothing here runs init.
