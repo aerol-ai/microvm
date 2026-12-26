@@ -96,6 +96,12 @@ const (
 	egressPostLate = worker.StopPostWait / 2
 )
 
+// egressPostWrittenAt is the clock the ingest reads when it has written a
+// post, for egressPostMayBeSpilled. Tests stand it in: with the real one, a
+// test that wants a post kept with no key needs its write done within
+// egressPostLate, which a loaded machine's fsync can miss.
+var egressPostWrittenAt = time.Now
+
 // egressPostMayBeSpilled reports whether a post sent at sent and written
 // at now may also have been spilled by its worker. Not known (zero), or a
 // clock that went back, counts as may.

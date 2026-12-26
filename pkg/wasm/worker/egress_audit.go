@@ -288,6 +288,12 @@ func postOrSpillQueued(job egressAuditJob, q *egressQueue) {
 	// ingest, so the spill line says so, and sandboxd keeps its id.
 	posted := false
 	post := job.port != "" && job.capability != ""
+	// The send time is read before the draining check: a post that goes
+	// out then was sent before the stop drain began (its start is read
+	// after draining is set), so the drain's wait for it is a lower bound
+	// on how long it was out. sandboxd keeps the key of a post written
+	// egressPostLate after this time (internal/service).
+	sent := workerStopClock()
 	if post && workerEgressDraining.Load() {
 		// Stopping (#2315): a post now could outlast the stop. The record
 		// goes to the spill writer's last write instead.
@@ -305,7 +311,7 @@ func postOrSpillQueued(job egressAuditJob, q *egressQueue) {
 			// posted: a post now would be a copy sandboxd keeps twice.
 			return
 		}
-		err := postWorkerEgressAudit(job)
+		err := postWorkerEgressAudit(job, sent)
 		var status statusError
 		rejected := err != nil && errors.As(err, &status) && status >= http.StatusBadRequest && status < http.StatusInternalServerError
 		// No answer at all: the ingest is gone, or on another port. A 5xx
@@ -372,7 +378,9 @@ func workerEgressRecord(job egressAuditJob, posted bool) workerEgressSpillRecord
 	}
 }
 
-func postWorkerEgressAudit(job egressAuditJob) error {
+// postWorkerEgressAudit posts job to the ingest. sent is its send time,
+// for the ingest (workerEgressSentHdr).
+func postWorkerEgressAudit(job egressAuditJob, sent time.Time) error {
 	fields := map[string]any{
 		"network":     strings.TrimSpace(job.network),
 		"destination": job.address,
@@ -400,7 +408,7 @@ func postWorkerEgressAudit(job egressAuditJob) error {
 	}
 	if job.eventID != "" {
 		req.Header.Set(workerEgressEventIDHdr, job.eventID)
-		req.Header.Set(workerEgressSentHdr, strconv.FormatInt(time.Now().UnixMicro(), 10))
+		req.Header.Set(workerEgressSentHdr, strconv.FormatInt(sent.UnixMicro(), 10))
 	}
 	resp, err := workerEgressHTTP.Do(req)
 	if err != nil {

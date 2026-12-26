@@ -19,18 +19,22 @@ import (
 // On SIGTERM the worker (stopWorker):
 //
 //  1. refuses every new connection, as a recorded denial
-//     (NetMediator.refuseNewEgress), so none goes out unrecorded;
+//     (NetMediator.refuseNewEgress), so none goes out unrecorded. It cuts
+//     the dials already under way and waits up to workerStopDialWait for
+//     each to come back refused and recorded; one still out then is
+//     counted as worker_stopped and records nothing later;
 //  2. stops posting: a new post could outlast the grace, and the spill
 //     file is the record's durable path either way;
 //  3. takes the records still queued for the posters, and the ones a
 //     poster holds but has not posted yet;
-//  4. lets the posts already out finish, up to workerStopPostWait after
+//  4. lets the posts already out finish, up to StopPostWait after
 //     the drain began. A post answered 2xx is done: its record is in the
 //     chain and is not spilled. A post still out then is spilled, marked
 //     posted, and sandboxd keeps one copy if it lands too: its ingest
 //     keeps the key of every post it writes egressPostLate or more after
 //     the worker sent it (internal/service), and egressPostLate is half
-//     this wait;
+//     this wait. Unless the ingest's answer took more than that half to
+//     come back: then the record is written twice, never lost;
 //  5. asks the spill writer for its last write: it closes its queue, then
 //     appends every queued record and the loss ledger, in chunks under
 //     the file's cap, and the ledger again until nothing is owed. Once the
@@ -58,8 +62,16 @@ const workerStopSettle = 50 * time.Millisecond
 // writes half this or more after its send (egressPostLate), so a post the
 // drain spills as posted has a key there: it was sent before the drain
 // began and had no answer this long after. Half, not all: the answer
-// still has to reach the worker after the ingest wrote the record.
+// still has to reach the worker after the ingest wrote the record. One
+// whose answer took longer than the other half is written twice, never
+// lost.
 const StopPostWait = 100 * time.Millisecond
+
+// workerStopClock is the clock a post's send time and the stop drain's
+// start read. Their order against workerEgressDraining is what makes the
+// drain's wait a lower bound on how long a post it spills was out. Tests
+// stand it in to check that order.
+var workerStopClock = time.Now
 
 // workerStopFinalRounds bounds the last write's rounds for the ledger
 // (writeFinal): a count that came in during an append is written in the
@@ -230,8 +242,12 @@ func drainWorkerEgress() error {
 	// The writer holds its batches from here, so the last write takes
 	// everything.
 	spill.hold()
-	start := time.Now()
 	workerEgressDraining.Store(true)
+	// After the store: a poster that saw draining unset read its post's
+	// send time before (postOrSpillQueued), so every post out was sent
+	// before start, and the wait below is a lower bound on how long it
+	// was out.
+	start := workerStopClock()
 	settle := start.Add(workerStopSettle)
 	q := workerEgressQ
 	for {

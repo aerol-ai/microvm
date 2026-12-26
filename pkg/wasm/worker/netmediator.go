@@ -7,7 +7,10 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
+	"time"
 
+	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/egresspolicy"
 	wasmengine "github.com/aerol-ai/microvm/pkg/wasm"
 )
@@ -69,7 +72,41 @@ type NetMediator struct {
 	// drain empties that queue after.
 	stopMu   sync.RWMutex
 	stopping atomic.Bool
+	// stopOnce makes refuseNewEgress run once; a second call waits for
+	// the first.
+	stopOnce sync.Once
+
+	// dials are the dials under way: past their first stop check, not yet
+	// recorded. A dial's connect can finish well after the stop began (a
+	// far destination answers its SYN late), and the last write would
+	// then be over: the destination would see a connection the audit
+	// trail does not. So refuseNewEgress cuts them (cancels their
+	// context) and waits for their records, up to workerStopDialWait.
+	dialMu sync.Mutex
+	dials  map[*dialUnderWay]struct{}
+	// dialsCounted: the stop stopped waiting for the dials still under
+	// way and counted them as lost (worker_stopped). Such a dial records
+	// nothing when it comes back, so it is not counted twice. Under
+	// stopMu.
+	dialsCounted bool
 }
+
+// dialUnderWay is one dial in m.dials.
+type dialUnderWay struct {
+	cancel context.CancelFunc
+	// cut: the stop cancelled it.
+	cut atomic.Bool
+}
+
+// workerStopDialWait bounds how long a stop waits for the dials it cut
+// (refuseNewEgress). A cancelled connect or name lookup returns in well
+// under a millisecond; one that does not is counted instead. It comes
+// out of the 250 ms grace, before the drain (TestWorkerStopBudget).
+const workerStopDialWait = 20 * time.Millisecond
+
+// errDialStopping: the worker began to stop between a dial's admission
+// and its connect(2). Reported as a worker_stopping refusal.
+var errDialStopping = errors.New("wasm worker stopping")
 
 func newNetMediator() *NetMediator {
 	return &NetMediator{
@@ -178,16 +215,28 @@ func (m *NetMediator) DialContext(ctx context.Context, sandboxID, network, addre
 	if m.egressBlocked(sandboxID) {
 		return nil, wasmengine.ErrNetworkEgressBlocked
 	}
-	if m.stopping.Load() {
+	dctx, dial, ok := m.beginDial(ctx)
+	if !ok {
 		return nil, m.refuseStopping(sandboxID, network, address)
 	}
+	defer dial.cancel()
 	var conn net.Conn
 	var dest connDest
 	var err error
 	if p := m.policyFor(sandboxID); p != nil {
-		conn, dest, err = m.policyDial(ctx, sandboxID, p, network, address)
+		conn, dest, err = m.policyDial(dctx, sandboxID, p, network, address)
 	} else {
-		conn, dest, err = m.openDial(ctx, network, address)
+		conn, dest, err = m.openDial(dctx, network, address)
+	}
+	// Admission and the record happen under stopMu, so a stop either comes
+	// first (the connection is closed and refused) or waits for the record
+	// to be queued. The dial itself is outside it: a stop never waits on
+	// the network, only for a dial it cut to come back (refuseNewEgress).
+	m.stopMu.RLock()
+	defer m.stopMu.RUnlock()
+	m.endDial(dial)
+	if m.stopping.Load() {
+		return nil, m.stoppedDial(dial, conn, err, sandboxID, network, address)
 	}
 	if err != nil {
 		var denied *wasmengine.EgressDeniedError
@@ -195,16 +244,6 @@ func (m *NetMediator) DialContext(ctx context.Context, sandboxID, network, addre
 			m.observeDenial(sandboxID, network, address, denied.Reason)
 		}
 		return nil, err
-	}
-	// Admission and the record happen under stopMu, so a stop either comes
-	// first (the connection is closed and refused) or waits for the record
-	// to be queued. The dial itself is outside it: a stop never waits on
-	// the network.
-	m.stopMu.RLock()
-	defer m.stopMu.RUnlock()
-	if m.stopping.Load() {
-		_ = conn.Close()
-		return nil, m.refuseStopping(sandboxID, network, address)
 	}
 	mc, err := m.track(sandboxID, dest, conn)
 	if err != nil {
@@ -217,21 +256,124 @@ func (m *NetMediator) DialContext(ctx context.Context, sandboxID, network, addre
 	return mc, nil
 }
 
+// beginDial admits a dial past the first stop check and puts it in
+// m.dials, with a context the stop can cancel. false: the worker is
+// stopping.
+func (m *NetMediator) beginDial(ctx context.Context) (context.Context, *dialUnderWay, bool) {
+	m.stopMu.RLock()
+	defer m.stopMu.RUnlock()
+	if m.stopping.Load() {
+		return nil, nil, false
+	}
+	dctx, cancel := context.WithCancel(ctx)
+	d := &dialUnderWay{cancel: cancel}
+	m.dialMu.Lock()
+	if m.dials == nil {
+		m.dials = make(map[*dialUnderWay]struct{})
+	}
+	m.dials[d] = struct{}{}
+	m.dialMu.Unlock()
+	return dctx, d, true
+}
+
+// endDial takes d out of m.dials. Under stopMu for reading, with d's
+// record: the stop's count (refuseNewEgress) sees a dial either still
+// under way or recorded.
+func (m *NetMediator) endDial(d *dialUnderWay) {
+	m.dialMu.Lock()
+	delete(m.dials, d)
+	m.dialMu.Unlock()
+}
+
+// dialsUnderWay is how many dials are under way.
+func (m *NetMediator) dialsUnderWay() int {
+	m.dialMu.Lock()
+	defer m.dialMu.Unlock()
+	return len(m.dials)
+}
+
+// stoppedDial is the end of a dial that comes back after the stop began.
+// A connection is closed, never admitted. The dial is recorded as the
+// stop's refusal (worker_stopping) when it connected or the stop cut it,
+// and as its policy denial when it was one. One that failed on its own
+// (refused by the destination, the guest's own cancel) records nothing,
+// as before the stop. One the stop counted already records nothing.
+func (m *NetMediator) stoppedDial(d *dialUnderWay, conn net.Conn, err error, sandboxID, network, address string) error {
+	if conn != nil {
+		_ = conn.Close()
+	}
+	var denied *wasmengine.EgressDeniedError
+	switch {
+	case m.dialsCounted:
+		return stoppingDenial(address)
+	case errors.As(err, &denied):
+		m.observeDenial(sandboxID, network, address, denied.Reason)
+		return err
+	case err == nil || d.cut.Load() || errors.Is(err, errDialStopping):
+		return m.refuseStopping(sandboxID, network, address)
+	}
+	return err
+}
+
+// stopControl runs c, then refuses the connect if the worker began to
+// stop meanwhile. The stop's cancel does not stop a connect(2) that
+// starts after it (net.Dialer checks its context only before Control),
+// and c can take a while.
+func (m *NetMediator) stopControl(c func(network, address string, rc syscall.RawConn) error) func(network, address string, rc syscall.RawConn) error {
+	return func(network, address string, rc syscall.RawConn) error {
+		if err := c(network, address, rc); err != nil {
+			return err
+		}
+		if m.stopping.Load() {
+			return errDialStopping
+		}
+		return nil
+	}
+}
+
 // refuseNewEgress makes every later dial fail, as a recorded denial
-// (worker_stopping). It returns once no dial is between its admission and
-// its record: what was admitted before is in the audit queue.
+// (worker_stopping). Then it cuts the dials under way (cancels them) and
+// waits for each to come back and record itself, up to
+// workerStopDialWait. The ones still out then are counted as lost
+// (worker_stopped, under no sandbox) and record nothing later. So once it
+// returns, every dial admitted before is in the audit queue or in the
+// count, and the drain after it takes both.
 func (m *NetMediator) refuseNewEgress() {
 	if m == nil {
 		return
 	}
-	m.stopMu.Lock()
-	m.stopping.Store(true)
-	m.stopMu.Unlock()
+	m.stopOnce.Do(func() {
+		m.stopMu.Lock()
+		m.stopping.Store(true)
+		m.stopMu.Unlock()
+		// After the store, no dial joins m.dials.
+		m.dialMu.Lock()
+		for d := range m.dials {
+			d.cut.Store(true)
+			d.cancel()
+		}
+		m.dialMu.Unlock()
+		deadline := time.Now().Add(workerStopDialWait)
+		for m.dialsUnderWay() > 0 && time.Now().Before(deadline) {
+			time.Sleep(50 * time.Microsecond)
+		}
+		m.stopMu.Lock()
+		defer m.stopMu.Unlock()
+		if n := m.dialsUnderWay(); n > 0 {
+			m.dialsCounted = true
+			workerEgressSpill.Load().noteLoss("", "", auditlog.LossWorkerStopped, int64(n))
+		}
+	})
 }
 
 // refuseStopping records and returns a stopping worker's refusal.
 func (m *NetMediator) refuseStopping(sandboxID, network, address string) error {
 	m.observeDenial(sandboxID, network, address, reasonWorkerStopping)
+	return stoppingDenial(address)
+}
+
+// stoppingDenial is a stopping worker's refusal of address.
+func stoppingDenial(address string) error {
 	denied := &wasmengine.EgressDeniedError{Host: address, Reason: reasonWorkerStopping}
 	if d, err := parseDest(address); err == nil {
 		denied.Host, denied.Port = d.host, d.port

@@ -413,6 +413,13 @@ type egressDupStep struct {
 // record, and a worker that sends no id is handled as before.
 func TestIngestAndDrainKeepOneEgressRecord(t *testing.T) {
 	const x = "ae-0123456789abcdef0123456789abcdef"
+	// The ingest's write clock is pinned, and every send time is set from
+	// it, so whether a post keeps a key does not hang on how fast this
+	// machine writes it.
+	written := time.Now()
+	prevWritten := egressPostWrittenAt
+	egressPostWrittenAt = func() time.Time { return written }
+	t.Cleanup(func() { egressPostWrittenAt = prevWritten })
 	for _, tc := range []struct {
 		name         string
 		rate         float64
@@ -579,11 +586,11 @@ func TestIngestAndDrainKeepOneEgressRecord(t *testing.T) {
 						req.Header.Set(auditIngestHeaderEventID, step.id)
 						switch step.sent {
 						case "now":
-							req.Header.Set(auditIngestHeaderSent, strconv.FormatInt(time.Now().UnixMicro(), 10))
+							req.Header.Set(auditIngestHeaderSent, strconv.FormatInt(written.UnixMicro(), 10))
 						case "late":
-							req.Header.Set(auditIngestHeaderSent, strconv.FormatInt(time.Now().Add(-3*time.Second).UnixMicro(), 10))
+							req.Header.Set(auditIngestHeaderSent, strconv.FormatInt(written.Add(-3*time.Second).UnixMicro(), 10))
 						case "stop":
-							req.Header.Set(auditIngestHeaderSent, strconv.FormatInt(time.Now().Add(-worker.StopPostWait).UnixMicro(), 10))
+							req.Header.Set(auditIngestHeaderSent, strconv.FormatInt(written.Add(-worker.StopPostWait).UnixMicro(), 10))
 						case "junk":
 							req.Header.Set(auditIngestHeaderSent, "junk")
 						}

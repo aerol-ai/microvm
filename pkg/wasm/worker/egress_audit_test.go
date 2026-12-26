@@ -919,7 +919,7 @@ func TestWorkerEgressPostKeepsItsConnectionOn5xx(t *testing.T) {
 	job := egressAuditJob{port: port, capability: "cap", sandboxID: "sb", address: "h:1", network: "tcp"}
 	const posts = 5
 	for i := range posts {
-		if err := postWorkerEgressAudit(job); err == nil || err.Error() != "audit ingest status 503" {
+		if err := postWorkerEgressAudit(job, time.Now()); err == nil || err.Error() != "audit ingest status 503" {
 			t.Fatalf("post %d: %v, want the 503", i, err)
 		}
 	}
@@ -935,7 +935,7 @@ func TestWorkerEgressPostKeepsItsConnectionOn5xx(t *testing.T) {
 	}))
 	t.Cleanup(big.Close)
 	job.port = strings.TrimPrefix(big.Listener.Addr().String(), "127.0.0.1:")
-	if err := postWorkerEgressAudit(job); err == nil || err.Error() != "audit ingest status 500" {
+	if err := postWorkerEgressAudit(job, time.Now()); err == nil || err.Error() != "audit ingest status 500" {
 		t.Fatalf("a long answer: %v, want the 500", err)
 	}
 }

@@ -60,7 +60,11 @@ On `SIGTERM` the worker:
 
 1. Refuses every new connection from its sandboxes. Each refusal is an
    `egress` record with `result: failure` and `reason: worker_stopping`.
-   So no new connection opens without a record.
+   So no new connection opens without a record. A connection attempt
+   already under way is cut: the worker cancels it and records it as a
+   refusal too. It waits up to 20 ms for those. One still not back then
+   is counted in a `gap` record with `reason: worker_stopped`, and does
+   not connect.
 2. Stops sending records to the audit ingest. Records it had queued go to
    its spill file instead.
 3. Gives the sends already out up to 100 ms to finish. A send the ingest
@@ -68,7 +72,9 @@ On `SIGTERM` the worker:
    not in the spill file. A send still out after 100 ms goes to the spill
    file too, marked `posted`. The node's audit writer keeps the id of
    every send it wrote 50 ms or more after it was sent, so if that send
-   lands as well, the log keeps one copy.
+   lands as well, the log keeps one copy. Unless the writer's answer took
+   more than 50 ms to come back: then the record is written twice, never
+   lost.
 4. Writes the spill file, and the loss counts it owes, in as few appends
    as its size allows (usually one, one fsync). Whatever would make a new
    record from then on, such as a connection attempt, waits for the exit
@@ -82,4 +88,4 @@ What to watch:
 |---|---|---|
 | `aerolvm_wasm_worker_stop_killed_total` rises (sandboxd expvar) | A worker did not exit within 250 ms of `SIGTERM` and was killed. Records it still held may be missing, with no count. | Check the node's disk: the last write is one fsync. Look for `wasm worker stop` lines in the worker's log |
 | Log line `wasm worker stop: the last egress audit write failed` | The spill disk refused the last write. If the line says the records are counted in loss markers, the loss is on disk with its count; otherwise it is not | Free or fix the disk under the audit folder |
-| `gap` records with `reason: worker_stopped` | A stopping worker had records it could not tie to a sandbox: a send just taken off its queue was not handed on within 50 ms. The `dropped` count is how many | Expected to be rare: that hand-on is a few instructions. Many of them mean the worker's process was starved of CPU while it stopped |
+| `gap` records with `reason: worker_stopped` | A stopping worker had records it could not tie to a sandbox: a send just taken off its queue was not handed on within 50 ms, or a connection attempt it cut did not come back within 20 ms. The `dropped` count is how many | Expected to be rare: the hand-on is a few instructions, and a cut attempt comes back in well under a millisecond. Many of them mean the worker's process was starved of CPU while it stopped |
