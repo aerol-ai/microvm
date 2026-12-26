@@ -131,8 +131,8 @@ tests:
               component: key-custody
               instance: "gw1:8080"
             exp_annotations:
-              summary: "an approved identity file has not reached the cell for 15 minutes"
-              description: "gw1:8080 holds an identity-file approval the cell has not taken for over 15 minutes. Nodes keep the file they use; a node that restarts waits for the approved one. The gateways send it again every pass."
+              summary: "an approved identity file has not reached the cell for 20 minutes"
+              description: "gw1:8080 holds an identity-file approval the cell has not taken for over 20 minutes. Nodes keep the file they use; a node that restarts waits for the approved one. The gateways send it again every pass."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-approval-unpublished"
       - eval_time: 35m
         alertname: SandboxdIdentityApprovalUnpublished

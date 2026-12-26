@@ -1281,6 +1281,56 @@ feed does not reach this node.
 3. It clears on the node's next read (every minute, and on a lookup at
    most every 5 s) once a gateway answers. No restart is needed.
 
+### Approve a sign-in change
+
+No alert: this is the routine path. In a remote cell, Aerol's console
+proposes each change to the identity file, and the customer's admin
+approves it at one of the customer's gateways. No node uses a proposal
+before then. The CLI steps are in the docs:
+[Approve a sign-in change on a remote cell](https://microvm.aerol.ai/cli/#approve-a-sign-in-change-on-a-remote-cell).
+Approvals have no SDK method.
+
+Before you approve:
+
+1. Run `aerolvm describe signinproposal <id>` against a gateway, and read
+   every changed line. A new issuer is a provider your people can sign in
+   with; a new binding gives a group a role. Approve only what your own
+   team asked Aerol for.
+2. Every check must PASS. A FAIL stops the approval, and nothing is
+   approved.
+3. The proposer is what Aerol's console says; nothing on your side checks
+   it. When in doubt, confirm the change with Aerol through your own
+   channel.
+
+After you approve, the CLI prints one of two answers:
+
+- `version N approved, and the cell took it`: your nodes move to the new
+  version.
+- `version N approved, not yet taken by the cell`: the gateways hold the
+  approval and send it to the cell again on every pass. If it is still
+  not taken after about 20 minutes, `SandboxdIdentityApprovalUnpublished`
+  fires: see [Identity approval unpublished](#identity-approval-unpublished).
+
+A Stale proposal (made against another version) or an Expired one (more
+than 72 hours old) cannot be approved: ask Aerol to propose it again.
+Aerol withdraws a proposal it no longer wants, and it leaves the list.
+
+A proposal may not add or change an issuer's `jwks_file`: only your Helm
+values may. A change to your Helm identity file needs no approval; a
+gateway signs it as the next version, and a refused one fires
+`SandboxdIdentityHelmChangeRefused` (see
+[Identity Helm change refused](#identity-helm-change-refused)).
+
+Each approval writes an audit record on the gateway: the reason
+(`approved:console`), the version, its base, and who approved
+(`by_kind`, `by_name`). If the cell then refuses an approval a gateway
+signed, the gateway writes another with `refused:` and why. A failed
+check (409) or a "no" at the prompt writes none: nothing was approved.
+The cell's
+action log has Aerol's side: each proposal and withdraw, with the person
+at Aerol who made it
+([BYOC fleet tickets](byoc-fleet-tickets.md#who-may-call-what-on-a-remote-cell)).
+
 ### Identity approval refused
 
 `SandboxdIdentityApprovalRefused`: a gateway or worker of a remote cell
@@ -1458,11 +1508,12 @@ itself: see [Identity Helm change refused](#identity-helm-change-refused).
 ### Identity approval unpublished
 
 `SandboxdIdentityApprovalUnpublished`: a signer gateway of a remote cell
-holds an identity-file approval the cell has not taken for over 15
-minutes. The gateways write each approval to their signer Secret first,
-then send it to the cell, and every pass sends it again until the cell
-takes it. The gauge `aerolvm_identity_approval_unpublished_seconds` is
-the time since the approval. Nodes keep the file they use. A node that
+holds an identity-file approval the cell has not taken for about 20
+minutes (its gauge over 15 minutes, held for 5). The gateways write each
+approval to their signer Secret first, then send it to the cell, and
+every pass sends it again until the cell takes it. The gauge
+`aerolvm_identity_approval_unpublished_seconds` is the time since the
+approval. Nodes keep the file they use. A node that
 restarts meanwhile waits for the approved one
 ([Identity waiting](#identity-waiting)).
 

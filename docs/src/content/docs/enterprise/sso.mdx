@@ -634,6 +634,10 @@ With `SB_IDENTITY_ENABLED` off, you can still create and list tokens, but no ser
 
 The identity file lists your identity providers. It also maps their groups to AerolVM roles. Point `SB_IDENTITY_FILE` at it on every server.
 
+<Aside type="note">
+On a remote cell, where Aerol runs the servers and you run the gateways and workers, the file you install with your Helm values is the first version. A later change comes one of two ways. You edit your Helm values, and a gateway signs the change by itself. Or Aerol's console proposes a change, and no node uses it until your admin approves it at one of your gateways. See [Approve a sign-in change on a remote cell](/cli/#approve-a-sign-in-change-on-a-remote-cell).
+</Aside>
+
 ```yaml
 version: 1
 issuers:

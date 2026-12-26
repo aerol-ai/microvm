@@ -1600,8 +1600,8 @@ pod's signer is ready (`SandboxdGatewaySignerNotReady`).
 ## SandboxdIdentityApprovalUnpublished
 
 **What it means.** A gateway pod of a remote cell holds an identity-file
-approval the cell has not taken for over 15 minutes. The gateways send it
-again every pass. Pods keep the file they use; a pod that restarts
+approval the cell has not taken for about 20 minutes. The gateways send
+it again every pass. Pods keep the file they use; a pod that restarts
 meanwhile waits for the approved one. This alert is the same rule as in
 `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
 runbook:

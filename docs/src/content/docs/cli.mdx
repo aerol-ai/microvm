@@ -484,6 +484,45 @@ aerolvm get nodes --context prod
 
 `sudo sandboxd init` writes the new cluster's admin login to `/etc/sandboxd/admin-context.json` on its first server. Copy that file to your computer and run `aerolvm config import admin-context.json --use`. It holds the admin token: keep it private.
 
+### Approve a sign-in change on a remote cell
+
+On a remote cell, where Aerol runs the servers and you run the gateways and workers, your identity file says which identity providers your people sign in with, and which groups get which role. Aerol's console can propose a change to it. No node uses a change until an admin of yours approves it at one of your gateways. The gateway signs your approval with your approval key, which only your gateways hold.
+
+This has no SDK method. Approving is a person's decision, made with the CLI. Aerol's own credentials cannot approve.
+
+Log in to one of your gateways as an admin of every team, through your identity provider or with an API token. Then read what waits:
+
+```bash
+aerolvm login https://gateway.example.com --name my-cell
+aerolvm get signinproposals
+aerolvm describe signinproposal p-2
+aerolvm approve signinproposal p-2
+```
+
+| To do this | Run |
+|---|---|
+| List the proposals and where each stands | `aerolvm get signinproposals` |
+| Read one: its file, each change, and the checks | `aerolvm describe signinproposal p-2` |
+| Approve it | `aerolvm approve signinproposal p-2` |
+| Approve it from a script | `aerolvm approve signinproposal p-2 --yes --sha256 <hash>` |
+| See the version in use, who approved it, and whether the cell took it | `aerolvm identity-file` |
+| See your Helm identity file as a gateway reads it | `aerolvm identity-file helm` |
+
+`approve` first prints the file, one line per change from the version in use, and the gateway's checks, each as PASS or FAIL. Any FAIL stops it, and nothing is approved. Otherwise it asks before it approves. It sends the version you read the change against and the file's SHA-256, so only the file you read is approved. `--yes` needs `--sha256`: the hash that `describe` printed. Running the same approval again approves nothing new.
+
+Each proposal has a status:
+
+- **Pending:** you can approve it.
+- **Stale:** it was made against another version than the one in use. Ask Aerol to propose it again.
+- **Expired:** it waited more than 72 hours. Ask Aerol to propose it again if you still want it.
+- **ApprovedNotTaken:** you approved it, and the cell has not taken it yet. Your gateways send it to the cell again on every pass, so you need to do nothing. `aerolvm identity-file` shows when the cell takes it.
+
+The proposer is what Aerol's console says. Nothing on your side checks it, so judge the change by its file and its checks.
+
+A proposed change may not add an issuer's `jwks_file` or change one: you cannot see which keys a file on your nodes holds. Set those in your Helm values. A change to the identity file in your Helm values needs no approval: a gateway signs it by itself as the next version. If a check refuses it, the `SandboxdIdentityHelmChangeRefused` alert fires, and `aerolvm identity-file helm` shows why.
+
+`aerolvm identity-file approve-helm` is for one case only: your gateways' signer Secret was wiped, and every gateway restarted after it. In any other case it stops before it asks. See [Identity file after a wiped Secret](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-file-after-a-wiped-secret). [Approve a sign-in change](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#approve-a-sign-in-change) in the runbook says what to check before you approve, and what each identity alert means.
+
 ## Reference
 
 ### Save your login
