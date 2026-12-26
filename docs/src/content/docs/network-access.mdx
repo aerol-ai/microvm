@@ -239,6 +239,7 @@ The reasons you can see:
 | `no_sni` | An HTTPS connection that sent no site name, to an address that no range allows. |
 | `ip_not_allowed` | A direct connection to an address that no range allows (WASM, V8 isolate). |
 | `sni_mismatch` | A WASM sandbox connected to an allowed name, but its HTTPS asked for a different one. |
+| `worker_stopping` | A WASM sandbox tried to connect while the server was stopping it. Once a stop starts, every new connection is refused, so none leaves without a record. In the last moments of a stop, after the last write has begun, a new connection waits for the stop to end instead: it never opens, so there is nothing to record. |
 | `blocked_ip` | An allowed name pointed to a private, loopback (`127.0.0.1`) or cloud metadata address. |
 | `firewall_reject` | Another port or protocol, refused by the server's firewall. |
 | `dns_rate_limited` | The sandbox made too many name lookups. |
@@ -249,7 +250,7 @@ Sandboxes reuse network addresses as they come and go. So for each `firewall_rej
 
 The network view can also show a record of kind `egress_unverified` (WASM sandboxes only). It means the server could not check, for a short time, that its node still ran the sandbox, so it saved the sandbox's network records without that check. Its `dropped` field is how many records that covers. None of them was lost: the field only holds the count.
 
-A WASM sandbox's network view can also show an `egress` record with no destination, a `dropped` count, and the reason `overflow` or `spill_write_failed`. It stands for that many of the sandbox's network records that the server lost before it could save them: `overflow` when too many came at once, and `spill_write_failed` when the server could not write them to its disk. Records lost for a sandbox the server could not name show as a `gap` record instead, on every sandbox's view.
+A WASM sandbox's network view can also show an `egress` record with no destination, a `dropped` count, and the reason `overflow` or `spill_write_failed`. It stands for that many of the sandbox's network records that the server lost before it could save them: `overflow` when too many came at once, and `spill_write_failed` when the server could not write them to its disk. Records lost for a sandbox the server could not name show as a `gap` record instead, on every sandbox's view. A stop can leave one with the reason `worker_stopped`: records the server had not yet tied to a sandbox when the stop ran out of time for them.
 
 The log comes a page at a time. Pass `nextCursor` back as `cursor` to read older pages.
 

@@ -76,7 +76,7 @@ func TestSupervisorLaunchesThroughTheHelper(t *testing.T) {
 	if err := s.Stop("sb-1"); err != nil {
 		t.Fatal(err)
 	}
-	if sigs := l.procs[1].sigs; len(sigs) != 1 || sigs[0] != syscall.SIGKILL {
+	if sigs := l.procs[1].sigs; len(sigs) != 1 || sigs[0] != syscall.SIGTERM {
 		t.Fatalf("stop signals %v", sigs)
 	}
 	// A launch the helper refuses fails the Ensure, and holds nothing.

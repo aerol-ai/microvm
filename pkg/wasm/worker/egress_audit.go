@@ -104,7 +104,7 @@ type egressAuditBindingResolver func(sandboxID string) (egressAuditBinding, bool
 
 var (
 	workerEgressOnce    sync.Once
-	workerEgressCh      chan egressAuditJob
+	workerEgressQ       *egressQueue
 	workerEgressDropped atomic.Int64
 	workerEgressIPCFail = expvar.NewInt("aerolvm_wasm_egress_audit_ipc_fail_total")
 	workerEgressHTTP    = &http.Client{Timeout: 2 * time.Second}
@@ -173,7 +173,7 @@ func installDefaultEgressObserver(m *NetMediator, resolvers ...egressAuditBindin
 			sandboxID: sandboxID, incarnationID: binding.incarnationID, network: network, address: address,
 			eventTime: time.Now().UTC(), deniedReason: deniedReason,
 		}
-		sendWorkerEgress(workerEgressCh, job)
+		sendWorkerEgress(workerEgressQ, job)
 	}
 	m.SetEgressObserver(func(sandboxID, network, address string) { enqueue(sandboxID, network, address, "") })
 	m.SetEgressDenialObserver(enqueue)
@@ -181,13 +181,40 @@ func installDefaultEgressObserver(m *NetMediator, resolvers ...egressAuditBindin
 
 // sendWorkerEgress queues job for the posters without blocking the dial,
 // or counts it lost to its own sandbox when the queue is full.
-func sendWorkerEgress(ch chan<- egressAuditJob, job egressAuditJob) {
+func sendWorkerEgress(q *egressQueue, job egressAuditJob) {
+	// Counted before the draining check and the send, so the stop drain
+	// sees the job from here until a poster holds it. A drain sets draining
+	// before it reads pending: so either it counts this job, or this send
+	// sees draining and spills the record itself.
+	q.pending.Add(1)
+	if workerEgressDraining.Load() {
+		// The worker is stopping (#2315): no poster hop and no post. The
+		// record goes to the spill writer, whose last write takes it.
+		q.pending.Add(-1)
+		spillWorkerEgressJob(job, false)
+		return
+	}
 	select {
-	case ch <- job:
+	case q.ch <- job:
 	default:
+		// Counted before pending drops: a stop drain that sees pending at
+		// 0 then knows the count is in the ledger, and its last write
+		// takes it.
 		noteWorkerEgressOverflow(job.sandboxID, job.capability)
+		q.pending.Add(-1)
 	}
 }
+
+// egressQueue is the posters' queue. pending counts its jobs that no
+// poster holds yet: in the channel, or just taken off it. A poster takes a
+// job off the channel before it can hold it, so the channel and the holds
+// alone can miss one; the stop drain waits for pending instead.
+type egressQueue struct {
+	ch      chan egressAuditJob
+	pending atomic.Int64
+}
+
+func newEgressQueue(n int) *egressQueue { return &egressQueue{ch: make(chan egressAuditJob, n)} }
 
 // noteWorkerEgressOverflow is the entire dial-path cost of a full queue: a
 // counter, one short lock to add the record to its sandbox's loss, and a
@@ -200,11 +227,12 @@ func noteWorkerEgressOverflow(sandboxID, capability string) {
 
 func ensureWorkerEgressPool() {
 	workerEgressOnce.Do(func() {
-		workerEgressCh = make(chan egressAuditJob, workerEgressQueue)
+		q := newEgressQueue(workerEgressQueue)
+		workerEgressQ = q
 		for i := 0; i < workerEgressWorkers; i++ {
 			go func() {
-				for job := range workerEgressCh {
-					postOrSpillWorkerEgress(job)
+				for job := range q.ch {
+					postOrSpillQueued(job, q)
 				}
 			}()
 		}
@@ -221,11 +249,11 @@ func workerEgressSpillDir() string {
 	return strings.TrimSpace(os.Getenv("SB_AUDIT_SPILL_DIR"))
 }
 
-func postOrSpillWorkerEgress(job egressAuditJob) {
-	sandboxID := strings.TrimSpace(job.sandboxID)
-	address := strings.TrimSpace(job.address)
-	if sandboxID == "" || address == "" {
-		return
+// prepareWorkerEgressJob gives job its time and event id, once. false: the
+// job names no sandbox or destination, and is not sent.
+func prepareWorkerEgressJob(job *egressAuditJob) bool {
+	if strings.TrimSpace(job.sandboxID) == "" || strings.TrimSpace(job.address) == "" {
+		return false
 	}
 	if job.eventTime.IsZero() {
 		job.eventTime = time.Now().UTC()
@@ -235,10 +263,36 @@ func postOrSpillWorkerEgress(job egressAuditJob) {
 		// and only for a record that is sent.
 		job.eventID = auditlog.NewEventID(job.node)
 	}
+	return true
+}
+
+func postOrSpillWorkerEgress(job egressAuditJob) { postOrSpillQueued(job, nil) }
+
+// postOrSpillQueued posts or spills job. q: the queue a poster took it
+// off, where it stops being pending once it is held.
+func postOrSpillQueued(job egressAuditJob, q *egressQueue) {
+	ok := prepareWorkerEgressJob(&job)
+	var held *heldEgressJob
+	if ok {
+		// Held with its event id: a record the stop drain spills as
+		// posted must carry the id its post did.
+		held = holdWorkerEgress(job)
+	}
+	if q != nil {
+		q.pending.Add(-1)
+	}
+	if !ok {
+		return
+	}
 	// posted: a post went out and got no answer. It may still reach the
 	// ingest, so the spill line says so, and sandboxd keeps its id.
 	posted := false
 	post := job.port != "" && job.capability != ""
+	if post && workerEgressDraining.Load() {
+		// Stopping (#2315): a post now could outlast the stop. The record
+		// goes to the spill writer's last write instead.
+		post = false
+	}
 	if post && job.spill != nil && !workerEgressIngestUp(job.port, workerEgressNow()) {
 		// A worker with no spill folder keeps trying each post: it can
 		// only drop the record, and the ingest may be back on that port.
@@ -246,52 +300,76 @@ func postOrSpillWorkerEgress(job egressAuditJob) {
 		post = false
 	}
 	if post {
+		if !held.markPosting() {
+			// The stop drain took the job first and spilled it, not
+			// posted: a post now would be a copy sandboxd keeps twice.
+			return
+		}
 		err := postWorkerEgressAudit(job)
-		if err == nil {
-			return
-		}
 		var status statusError
-		if errors.As(err, &status) && status >= http.StatusBadRequest && status < http.StatusInternalServerError {
-			// The daemon was reachable and refused this record's identity or
-			// shape. Spilling it would only re-present the same rejected
-			// capability to the same daemon's drain.
-			workerEgressRejected.Add(1)
+		rejected := err != nil && errors.As(err, &status) && status >= http.StatusBadRequest && status < http.StatusInternalServerError
+		// No answer at all: the ingest is gone, or on another port. A 5xx
+		// is an answer, about this record only.
+		posted = err != nil && !errors.As(err, &status)
+		// IPC unavailable — the record goes to the spill writer, as part
+		// of the release; never to secrets.jsonl. A nil writer (no spill
+		// dir) counts a drop.
+		var rec *workerEgressSpillRecord
+		if err != nil && !rejected {
+			r := workerEgressRecord(job, posted)
+			rec = &r
+		}
+		if !held.release(rec) {
+			// The stop drain took the record while its post was out and
+			// spilled it, marked posted.
 			return
 		}
-		if !errors.As(err, &status) {
-			// No answer at all: the ingest is gone, or on another port.
-			// A 5xx is an answer, about this record only.
-			workerEgressIngestDown.Store(&ingestDown{port: job.port, until: workerEgressNow().Add(workerEgressIngestRetry)})
-			posted = true
+		switch {
+		case err == nil:
+		case rejected:
+			// The daemon was reachable and refused this record's identity
+			// or shape. Spilling it would only re-present the same
+			// rejected capability to the same daemon's drain.
+			workerEgressRejected.Add(1)
+		default:
+			if posted {
+				workerEgressIngestDown.Store(&ingestDown{port: job.port, until: workerEgressNow().Add(workerEgressIngestRetry)})
+			}
+			workerEgressIPCFail.Add(1)
 		}
-		workerEgressIPCFail.Add(1)
+		return
 	}
-	// IPC unavailable — hand the record to the spill writer; never touch
-	// secrets.jsonl. A nil writer (no spill dir) counts a drop. The identity
-	// fields ride along for operators reading the raw spill, but the drain
-	// rebinds sandbox/incarnation from the capability and stamps actor/owner
-	// itself, so a worker cannot spill under another sandbox's name.
+	rec := workerEgressRecord(job, false)
+	// A false release: the stop drain took the job, and spilled it.
+	_ = held.release(&rec)
+}
+
+// workerEgressRecord is job's spill line. The identity fields ride along
+// for operators reading the raw spill, but the drain rebinds
+// sandbox/incarnation from the capability and stamps actor/owner itself,
+// so a worker cannot spill under another sandbox's name.
+func workerEgressRecord(job egressAuditJob, posted bool) workerEgressSpillRecord {
 	result, reason := "success", "ok"
 	if job.deniedReason != "" {
 		result, reason = "failure", job.deniedReason
 	}
-	job.spill.enqueueRecord(workerEgressSpillRecord{
+	return workerEgressSpillRecord{
 		Event: workerEgressAuditEvent{
 			EventID:       job.eventID,
 			Time:          job.eventTime,
 			Actor:         job.node,
-			SandboxID:     sandboxID,
+			SandboxID:     strings.TrimSpace(job.sandboxID),
 			Result:        result,
 			Reason:        reason,
 			NodeID:        job.node,
 			Kind:          "egress",
-			Destination:   address,
+			Destination:   strings.TrimSpace(job.address),
 			Network:       strings.TrimSpace(job.network),
 			IncarnationID: strings.TrimSpace(job.incarnationID),
 		},
 		Capability: strings.TrimSpace(job.capability),
 		Posted:     posted,
-	})
+	}
 }
 
 func postWorkerEgressAudit(job egressAuditJob) error {
@@ -405,6 +483,26 @@ type workerEgressSpiller struct {
 	stop     chan struct{}
 	stopOnce sync.Once
 	done     chan struct{}
+
+	// intake and cut close the queue for the last write, when the worker
+	// stops (#2315). Once cut, a record is not queued: its maker waits for
+	// the exit (waitForWorkerExit). enqueueRecord holds intake for reading
+	// across its check and its send, so no record lands in the queue after
+	// the last write has emptied it.
+	intake sync.RWMutex
+	cut    bool
+	// finishing carries the stop drain's request for the last write. wake
+	// closes with it, so a writer pausing after a failed append does not
+	// sleep through the stop.
+	finishing  chan chan error
+	wake       chan struct{}
+	finishOnce sync.Once
+	// holding is set by the stop drain: the writer stops writing batches
+	// of its own, and heldBack keeps a record it took off the queue after
+	// that, for the last write. heldBack is the writer goroutine's alone
+	// until it runs writeFinal.
+	holding  atomic.Bool
+	heldBack []workerEgressSpillRecord
 }
 
 func newWorkerEgressSpiller(dir, node string) *workerEgressSpiller {
@@ -419,13 +517,26 @@ func newWorkerEgressSpiller(dir, node string) *workerEgressSpiller {
 		// the lock. The folder keeps every other user out.
 		file.Mode = 0o640
 	}
-	return &workerEgressSpiller{
-		file:  file,
-		node:  node,
-		ch:    make(chan workerEgressSpillRecord, workerEgressSpillQueue),
-		kick:  make(chan struct{}, 1),
-		sleep: time.Sleep,
-		stop:  make(chan struct{}),
+	s := &workerEgressSpiller{
+		file:      file,
+		node:      node,
+		ch:        make(chan workerEgressSpillRecord, workerEgressSpillQueue),
+		kick:      make(chan struct{}, 1),
+		stop:      make(chan struct{}),
+		finishing: make(chan chan error, 1),
+		wake:      make(chan struct{}),
+	}
+	s.sleep = s.pause
+	return s
+}
+
+// pause is the writer's backoff: d, or less when the worker stops.
+func (s *workerEgressSpiller) pause(d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-s.wake:
 	}
 }
 
@@ -543,6 +654,17 @@ func (s *workerEgressSpiller) enqueueRecord(rec workerEgressSpillRecord) {
 		workerEgressDropped.Add(1)
 		return
 	}
+	s.intake.RLock()
+	if s.cut {
+		// The last write has closed the queue (#2315), and may have
+		// taken the ledger already: a count now could be lost with the
+		// exit. The dial or write that made this record waits for the
+		// exit instead, so it never completes (waitForWorkerExit).
+		s.intake.RUnlock()
+		waitForWorkerExit()
+		return
+	}
+	defer s.intake.RUnlock()
 	select {
 	case s.ch <- rec:
 	default:
@@ -564,19 +686,12 @@ func (s *workerEgressSpiller) enqueueRecord(rec workerEgressSpillRecord) {
 // under its own reason, so nothing is lost silently and no reason changes.
 func (s *workerEgressSpiller) drainOnce(first *workerEgressSpillRecord) (written int, err error) {
 	owed := s.takeOwed()
-	batch := make([]workerEgressSpillRecord, 0, len(owed)+workerEgressSpillBatch)
-	now := time.Now().UTC()
-	for _, o := range owed {
-		batch = append(batch, workerEgressSpillRecord{
-			Event:      auditlog.LossMarker(s.node, o.sandboxID, o.reason, o.n, now),
-			Capability: o.capability,
-		})
-	}
+	batch := s.lossMarkers(owed, time.Now().UTC(), workerEgressSpillBatch)
 	markers := len(batch)
 	if first != nil {
 		batch = append(batch, *first)
 	}
-	for len(batch)-markers < workerEgressSpillBatch {
+	for len(batch)-markers < workerEgressSpillBatch && !s.holding.Load() {
 		select {
 		case ev := <-s.ch:
 			batch = append(batch, ev)
@@ -589,29 +704,53 @@ func (s *workerEgressSpiller) drainOnce(first *workerEgressSpillRecord) (written
 		return 0, nil
 	}
 	if err := s.file.AppendRecords(batch); err != nil {
-		// A full file (ErrSpillFull) is a write the cap refused: its
-		// records are lost as spill_write_failed, like a failed write's,
-		// and counted apart on the spill-full counter.
-		if errors.Is(err, auditlog.ErrSpillFull) {
-			workerEgressSpillFull.Add(1)
-		} else {
-			workerEgressSpillFail.Add(1)
-		}
-		s.failing.Store(true)
-		for _, o := range owed {
-			s.owe(o.workerEgressLoss, o.n)
-		}
-		lost := batch[markers:]
-		workerEgressDropped.Add(int64(len(lost))) // a marker is not an event
-		for _, rec := range lost {
-			s.owe(workerEgressLossFor(rec.Event.SandboxID, rec.Capability, auditlog.LossSpillWriteFailed), 1)
-		}
+		s.failedAppend(err, owed, batch[markers:])
 		return 0, err
 	}
+	s.wroteBatch(markers)
+	return len(batch), nil
+}
+
+// lossMarkers is a batch that starts with one loss marker per ledger
+// entry, with room for more records after them.
+func (s *workerEgressSpiller) lossMarkers(owed []owedLoss, now time.Time, room int) []workerEgressSpillRecord {
+	batch := make([]workerEgressSpillRecord, 0, len(owed)+room)
+	for _, o := range owed {
+		batch = append(batch, workerEgressSpillRecord{
+			Event:      auditlog.LossMarker(s.node, o.sandboxID, o.reason, o.n, now),
+			Capability: o.capability,
+		})
+	}
+	return batch
+}
+
+// failedAppend accounts a batch the file did not take: every record in it
+// is a loss, owed under its own sandbox as spill_write_failed, and each
+// marker's count is owed again under its own reason, so nothing is lost
+// silently and no reason changes. A full file (ErrSpillFull) is a write the
+// cap refused: its records are lost like a failed write's, and counted
+// apart on the spill-full counter.
+func (s *workerEgressSpiller) failedAppend(err error, owed []owedLoss, lost []workerEgressSpillRecord) {
+	if errors.Is(err, auditlog.ErrSpillFull) {
+		workerEgressSpillFull.Add(1)
+	} else {
+		workerEgressSpillFail.Add(1)
+	}
+	s.failing.Store(true)
+	for _, o := range owed {
+		s.owe(o.workerEgressLoss, o.n)
+	}
+	workerEgressDropped.Add(int64(len(lost))) // a marker is not an event
+	for _, rec := range lost {
+		s.owe(workerEgressLossFor(rec.Event.SandboxID, rec.Capability, auditlog.LossSpillWriteFailed), 1)
+	}
+}
+
+// wroteBatch counts a batch the file took.
+func (s *workerEgressSpiller) wroteBatch(markers int) {
 	s.failing.Store(false)
 	workerEgressSpillBatches.Add(1)
 	workerEgressGapMarkers.Add(int64(markers))
-	return len(batch), nil
 }
 
 // run is the writer loop. After a failed append it backs off (1s doubling
@@ -629,11 +768,34 @@ func (s *workerEgressSpiller) run() {
 	var backoff time.Duration
 	full := false
 	for {
+		// A stop's last write goes before any queued record: it takes
+		// them all in one append.
+		select {
+		case res := <-s.finishing:
+			res <- s.writeFinal()
+			return
+		default:
+		}
+		if s.holding.Load() {
+			select {
+			case <-s.stop:
+			case res := <-s.finishing:
+				res <- s.writeFinal()
+			}
+			return
+		}
 		var first *workerEgressSpillRecord
 		select {
 		case <-s.stop:
 			return
+		case res := <-s.finishing:
+			res <- s.writeFinal()
+			return
 		case ev := <-s.ch:
+			if s.holding.Load() {
+				s.heldBack = append(s.heldBack, ev)
+				continue
+			}
 			first = &ev
 		case <-s.kick:
 		}

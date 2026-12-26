@@ -68,8 +68,9 @@ const (
 const auditKindGap = "gap"
 
 // auditKindEgress is an egress record (internal/service's
-// secretAuditKindEgress). One with reason auditlog.LossOverflow or
-// auditlog.LossSpillWriteFailed is a WASM worker's loss record: Dropped of
+// secretAuditKindEgress). One with reason auditlog.LossOverflow,
+// auditlog.LossSpillWriteFailed or auditlog.LossWorkerStopped (#2315) is a
+// WASM worker's loss record: Dropped of
 // the sandbox's records were lost. It is filed under the sandbox (#2313),
 // where it was a gap before. A rate_limited one is not a loss: the budget
 // refused those records (reviewPrincipal.add counts them as calls).
@@ -512,7 +513,8 @@ func (s *reviewShare) observe(ev auditlog.Event) {
 		s.lost += ev.Dropped
 		return
 	case auditKindEgress:
-		if ev.Reason == auditlog.LossOverflow || ev.Reason == auditlog.LossSpillWriteFailed {
+		switch ev.Reason {
+		case auditlog.LossOverflow, auditlog.LossSpillWriteFailed, auditlog.LossWorkerStopped:
 			s.lost += ev.Dropped
 		}
 	case auditlog.KindAuthDenied:
