@@ -15,6 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
+	"github.com/aerol-ai/microvm/internal/rootfolder"
 	"github.com/aerol-ai/microvm/pkg/hostproc"
 )
 
@@ -96,12 +99,18 @@ func TestWorkerCannotReachASiblingsSpillFolder(t *testing.T) {
 	folder := filepath.Join(root, "sb-b")
 
 	// Worker B, as the root helper starts it: the folder handed open as
-	// descriptor 3, the drop and group sharing asked for in its settings.
-	held, err := os.Open(folder)
+	// descriptor 3, an O_PATH one opened with the helper's own flags
+	// (rootd openSpillFolder, through rootfolder.WalkFolder), and the drop
+	// and group sharing asked for in its settings.
+	fd, err := unix.Open(folder, rootfolder.FolderFlags, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
+	held := os.NewFile(uintptr(fd), folder)
 	defer held.Close()
+	if rootfolder.FolderFlags&unix.O_PATH == 0 {
+		t.Fatal("the root helper's folder flags are not O_PATH: this test no longer hands B what production does")
+	}
 	sock := filepath.Join(base, "b.sock")
 	cmd := exec.Command(os.Args[0], "-test.run=^TestConfinedWorkerChild$")
 	cmd.Env = append(workerEnvironment(context.Background()), confinedChildEnv+"="+sock,
