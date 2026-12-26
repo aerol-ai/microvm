@@ -449,6 +449,20 @@ func TestRoomToRestore(t *testing.T) {
 	if _, err := deviceOfFS(filepath.Join(root, "nowhere")); err == nil {
 		t.Error("a path that is not there has a device")
 	}
+	// A target that is a link is followed, as the restore follows it: its
+	// files are asked of the link, not of the folder that holds it.
+	link := filepath.Join(t.TempDir(), "target")
+	symlink(t, root, link)
+	err := roomToRestore(link, map[string]int64{"x": 5}, func(dir string) (uint64, error) {
+		if dir == link {
+			return 4, nil
+		}
+		return 1 << 20, nil
+	})
+	var full *errNoSpace
+	if !errors.As(err, &full) || *full != (errNoSpace{dir: link, free: 4, need: 5, files: true}) {
+		t.Errorf("a target that is a link: err = %#v", err)
+	}
 }
 
 // The copy is made only in a folder this user owns and no one else may
