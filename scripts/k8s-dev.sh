@@ -153,8 +153,13 @@ if [[ "$privilege" == split ]]; then
     -o "$dist/aerolvm-supervisor_linux_$arch" ./cmd/aerolvm-supervisor
 fi
 if [[ "$mode" == cluster ]]; then
-  # The operator is its own Go module (operator/).
-  (cd operator && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -o "$dist/aerolvm-operator_linux_$arch" ./cmd/aerolvm-operator)
+  # The operator is its own Go module (operator/). It gets the release in
+  # ldflags too, as release.yml stamps it: a customer's operator reports
+  # it to its remote cell, and the cell refuses a data-plane rollout while
+  # that report is "dev", a build it cannot order (internal/cluster
+  # operator_skew.go). Unstamped, the BYOC lab's upgrade could never move
+  # B's nodes.
+  (cd operator && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags "$ldflags" -o "$dist/aerolvm-operator_linux_$arch" ./cmd/aerolvm-operator)
 fi
 # As this user, not root: the module cache is this machine's, and folders
 # root makes in it stop a later Go build here (CI's Caddy build, which runs
