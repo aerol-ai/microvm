@@ -154,21 +154,18 @@ func TestWorkerWritable(t *testing.T) {
 	if err := unix.Fstat(fd, &st); err != nil {
 		t.Fatal(err)
 	}
-	if !workerWritable(fd, st, me) {
-		t.Fatal("a read-only folder the worker owns counted as safe")
+	if w, err := workerWritable(fd, st, me); err != nil || !w {
+		t.Fatalf("a read-only folder the worker owns: writable %v, %v; want writable", w, err)
 	}
-	if workerWritable(fd, st, other) {
-		t.Fatal("a read-only folder of another uid counted as writable")
+	if w, err := workerWritable(fd, st, other); err != nil || w {
+		t.Fatalf("a read-only folder of another uid: writable %v, %v; want not", w, err)
 	}
-	prev := hasAccessACL
-	t.Cleanup(func() { hasAccessACL = prev })
-	hasAccessACL = func(int) bool { return true }
-	if !workerWritable(fd, st, other) {
-		t.Fatal("a folder with an ACL counted as safe")
+	if acl, err := hasAccessACL(fd); err != nil || acl {
+		t.Fatalf("a plain temp folder: ACL %v, %v; want none and no error", acl, err)
 	}
-	hasAccessACL = prev
-	if hasAccessACL(fd) {
-		t.Fatal("a plain temp folder has an access ACL")
+	stubFgetxattr(t, func(int, string, []byte) (int, error) { return 28, nil })
+	if w, err := workerWritable(fd, st, other); err != nil || !w {
+		t.Fatalf("a folder with an ACL: writable %v, %v; want writable", w, err)
 	}
 	group, world := st, st
 	group.Mode &^= 0o777
@@ -176,9 +173,176 @@ func TestWorkerWritable(t *testing.T) {
 	group.Gid = uint32(other.GID)
 	world.Mode &^= 0o777
 	world.Mode |= 0o002
-	if !workerWritable(-1, group, other) || !workerWritable(-1, world, other) {
-		t.Fatal("a group- or world-writable folder counted as safe")
+	for _, s := range []unix.Stat_t{group, world} {
+		if w, err := workerWritable(-1, s, other); err != nil || !w {
+			t.Fatalf("a group- or world-writable folder: writable %v, %v; want writable", w, err)
+		}
 	}
+}
+
+// stubFgetxattr stands in f for the fgetxattr hasAccessACL makes, until the
+// test ends.
+func stubFgetxattr(t *testing.T, f func(fd int, attr string, dest []byte) (int, error)) {
+	t.Helper()
+	prev := fgetxattr
+	t.Cleanup(func() { fgetxattr = prev })
+	fgetxattr = f
+}
+
+// stubFstat stands in f for the fstat the walk makes, until the test ends.
+func stubFstat(t *testing.T, f func(fd int, st *unix.Stat_t) error) {
+	t.Helper()
+	prev := fstat
+	t.Cleanup(func() { fstat = prev })
+	fstat = f
+}
+
+// #2323: only "no such attribute" and "not supported" mean a file has no
+// access ACL. Any other error from reading it is returned, so the walk
+// refuses the grant (an EIO used to count as no ACL), and EINTR is tried
+// again, as the opens are.
+func TestHasAccessACLErrors(t *testing.T) {
+	type answer struct {
+		n   int
+		err error
+	}
+	for _, tc := range []struct {
+		name    string
+		answers []answer // in turn; the last one repeats
+		acl     bool
+		err     error
+		calls   int
+	}{
+		{name: "an ACL", answers: []answer{{28, nil}}, acl: true, calls: 1},
+		{name: "an empty attribute", answers: []answer{{0, nil}}, calls: 1},
+		{name: "no such attribute", answers: []answer{{-1, noAttrErrno}}, calls: 1},
+		{name: "ENOTSUP", answers: []answer{{-1, unix.ENOTSUP}}, calls: 1},
+		{name: "EOPNOTSUPP", answers: []answer{{-1, unix.EOPNOTSUPP}}, calls: 1},
+		{name: "EIO is an error", answers: []answer{{-1, unix.EIO}}, err: unix.EIO, calls: 1},
+		{name: "EACCES is an error", answers: []answer{{-1, unix.EACCES}}, err: unix.EACCES, calls: 1},
+		{name: "EINTR, then no such attribute", answers: []answer{{-1, unix.EINTR}, {-1, unix.EINTR}, {-1, noAttrErrno}}, calls: 3},
+		{name: "EINTR, then an ACL", answers: []answer{{-1, unix.EINTR}, {28, nil}}, acl: true, calls: 2},
+		{name: "EINTR, then EIO", answers: []answer{{-1, unix.EINTR}, {-1, unix.EIO}}, err: unix.EIO, calls: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			stubFgetxattr(t, func(_ int, attr string, dest []byte) (int, error) {
+				if attr != posixACLAccess || dest != nil {
+					t.Errorf("fgetxattr(%q, %v), want the size of %q", attr, dest, posixACLAccess)
+				}
+				a := tc.answers[min(calls, len(tc.answers)-1)]
+				calls++
+				return a.n, a.err
+			})
+			acl, err := hasAccessACL(7)
+			if acl != tc.acl || !errors.Is(err, tc.err) || (err == nil) != (tc.err == nil) || calls != tc.calls {
+				t.Fatalf("ACL %v, err %v after %d calls; want %v, %v after %d", acl, err, calls, tc.acl, tc.err, tc.calls)
+			}
+		})
+	}
+}
+
+// #2323, through the walk: a folder on the way or the file itself whose
+// ACL cannot be read is refused, and the error says why; "no such
+// attribute" opens it; and EINTR from fstat or fgetxattr is tried again,
+// not taken for a refusal.
+func TestOpenGrantPathACLReadErrors(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "modules", "m.wasm")
+	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("m"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	withGrantPolicy(t, GrantPolicy{Roots: []string{root}, Worker: grantWorker})
+	// failOn has fgetxattr fail with errno on call number nth (from 1) and
+	// answer "no such attribute" otherwise. The walk reads the ACL of the
+	// root, of modules, then of m.wasm.
+	failOn := func(t *testing.T, nth int, errno error) *int {
+		calls := 0
+		stubFgetxattr(t, func(int, string, []byte) (int, error) {
+			calls++
+			if calls == nth {
+				return -1, errno
+			}
+			return -1, noAttrErrno
+		})
+		return &calls
+	}
+	for _, tc := range []struct {
+		name  string
+		nth   int
+		errno error
+	}{
+		{"the root's ACL", 1, unix.EIO},
+		{"a folder's ACL on the way", 2, unix.EIO},
+		{"the file's ACL", 3, unix.EIO},
+	} {
+		t.Run(tc.name+" unreadable: refused", func(t *testing.T) {
+			failOn(t, tc.nth, tc.errno)
+			f, err := openGrantPath(file, false)
+			if f != nil {
+				_ = f.Close()
+			}
+			if !errors.Is(err, errGrantRefused) || !errors.Is(err, tc.errno) {
+				t.Fatalf("open = %v, want a refusal for %v", err, tc.errno)
+			}
+		})
+	}
+	t.Run("no such attribute anywhere: opened", func(t *testing.T) {
+		calls := failOn(t, 0, nil)
+		f, err := openGrantPath(file, false)
+		if err != nil {
+			t.Fatalf("open = %v", err)
+		}
+		_ = f.Close()
+		if *calls != 3 {
+			t.Fatalf("%d ACL reads, want 3 (root, modules, m.wasm)", *calls)
+		}
+	})
+	t.Run("EINTR from fgetxattr: tried again, opened", func(t *testing.T) {
+		calls := failOn(t, 2, unix.EINTR)
+		f, err := openGrantPath(file, false)
+		if err != nil {
+			t.Fatalf("open = %v", err)
+		}
+		_ = f.Close()
+		if *calls != 4 {
+			t.Fatalf("%d ACL reads, want 4 (one tried again)", *calls)
+		}
+	})
+	t.Run("EINTR from fstat: tried again, opened", func(t *testing.T) {
+		stubFgetxattr(t, func(int, string, []byte) (int, error) { return -1, noAttrErrno })
+		calls := 0
+		stubFstat(t, func(fd int, st *unix.Stat_t) error {
+			calls++
+			if calls%2 == 1 {
+				return unix.EINTR
+			}
+			return unix.Fstat(fd, st)
+		})
+		f, err := openGrantPath(file, false)
+		if err != nil {
+			t.Fatalf("open = %v", err)
+		}
+		_ = f.Close()
+		// root, modules (checkFolder), m.wasm (the last stat): each once
+		// interrupted.
+		if calls != 6 {
+			t.Fatalf("%d fstat calls, want 6 (3, each tried again once)", calls)
+		}
+	})
+	t.Run("EIO from fstat: refused", func(t *testing.T) {
+		stubFgetxattr(t, func(int, string, []byte) (int, error) { return -1, noAttrErrno })
+		stubFstat(t, func(int, *unix.Stat_t) error { return unix.EIO })
+		if f, err := openGrantPath(file, false); err == nil || !errors.Is(err, unix.EIO) {
+			if f != nil {
+				_ = f.Close()
+			}
+			t.Fatalf("open = %v, want the EIO", err)
+		}
+	})
 }
 
 // TestPlainGrantName: the plain open's name is the path itself for every

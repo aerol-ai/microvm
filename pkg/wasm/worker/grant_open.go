@@ -161,7 +161,7 @@ func walkOpen(path string, p GrantPolicy, strict bool) (*os.File, error) {
 		}
 	}
 	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
+	if err := fstatRetry(fd, &st); err != nil {
 		_ = unix.Close(fd)
 		return nil, err
 	}
@@ -169,7 +169,12 @@ func walkOpen(path string, p GrantPolicy, strict bool) (*os.File, error) {
 	case unix.S_IFDIR:
 		// The last name may be the worker's own folder.
 	case unix.S_IFREG:
-		if uint64(st.Nlink) != 1 || workerWritable(fd, st, p.Worker) || strict && int(st.Uid) != os.Geteuid() {
+		writable, err := workerWritable(fd, st, p.Worker)
+		if err != nil {
+			_ = unix.Close(fd)
+			return nil, aclUnread(path, err)
+		}
+		if uint64(st.Nlink) != 1 || writable || strict && int(st.Uid) != os.Geteuid() {
 			_ = unix.Close(fd)
 			return nil, fmt.Errorf("%s: %w: a file the worker may change, or one with another name", path, errGrantRefused)
 		}
@@ -186,10 +191,14 @@ func walkOpen(path string, p GrantPolicy, strict bool) (*os.File, error) {
 // could swap the next name in it.
 func checkFolder(fd int, name string, c Confinement) error {
 	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
+	if err := fstatRetry(fd, &st); err != nil {
 		return &os.PathError{Op: "stat", Path: name, Err: err}
 	}
-	if workerWritable(fd, st, c) {
+	writable, err := workerWritable(fd, st, c)
+	if err != nil {
+		return aclUnread(name, err)
+	}
+	if writable {
 		return fmt.Errorf("%s: %w: a folder the worker can write", name, errGrantRefused)
 	}
 	return nil
@@ -199,23 +208,70 @@ func checkFolder(fd int, name string, c Confinement) error {
 // may write what fd is, st its stat: by the mode bits, by owning it (an
 // owner may chmod it writable again, whatever the bits say now), or
 // through a POSIX ACL, which the mode bits do not show (any access ACL
-// beyond the bits counts: sandboxd does not read its entries).
-func workerWritable(fd int, st unix.Stat_t, c Confinement) bool {
+// beyond the bits counts: sandboxd does not read its entries). It fails
+// when the ACL cannot be read (hasAccessACL).
+func workerWritable(fd int, st unix.Stat_t, c Confinement) (bool, error) {
 	mode := uint32(st.Mode)
-	return int(st.Uid) == c.UID ||
+	if int(st.Uid) == c.UID ||
 		int(st.Gid) == c.GID && mode&0o020 != 0 ||
-		mode&0o002 != 0 ||
-		hasAccessACL(fd)
+		mode&0o002 != 0 {
+		return true, nil
+	}
+	return hasAccessACL(fd)
+}
+
+// aclUnread is the refusal for a name whose access ACL could not be read.
+func aclUnread(name string, err error) error {
+	return fmt.Errorf("%s: %w: its access ACL could not be read: %w", name, errGrantRefused, err)
 }
 
 // posixACLAccess is the xattr an access ACL beyond the mode bits lives in.
 const posixACLAccess = "system.posix_acl_access"
 
 // hasAccessACL reports whether fd carries an access ACL. A file system
-// without them (or a platform: macOS names its ACLs differently) has none.
-var hasAccessACL = func(fd int) bool {
-	n, err := unix.Fgetxattr(fd, posixACLAccess, nil)
-	return err == nil && n > 0
+// without ACLs, or a platform without them (macOS names its ACLs
+// differently), answers "no such attribute" or "not supported" (noACL):
+// none. Any other error is returned, and the walk refuses the grant: an ACL
+// it could not read may be one that lets the worker write. An error used
+// to count as "none", so an EIO or EINTR here let the grant through (#2323).
+func hasAccessACL(fd int) (bool, error) {
+	n, err := fgetxattrRetry(fd, posixACLAccess)
+	switch {
+	case err == nil:
+		return n > 0, nil
+	case noACL(err):
+		return false, nil
+	}
+	return false, err
+}
+
+// fstat and fgetxattr are the raw calls fstatRetry and fgetxattrRetry make
+// (tests stand in ones that fail).
+var (
+	fstat     = unix.Fstat
+	fgetxattr = unix.Fgetxattr
+)
+
+// fstatRetry is fstat, tried again when a signal interrupts it, as
+// openatRetry does for the opens: on an NFS or FUSE mount an fstat can end
+// with EINTR too, and the grant would be refused for that alone.
+func fstatRetry(fd int, st *unix.Stat_t) error {
+	for {
+		if err := fstat(fd, st); err != unix.EINTR {
+			return err
+		}
+	}
+}
+
+// fgetxattrRetry is fgetxattr's size query for attr, tried again when a
+// signal interrupts it, as openatRetry does.
+func fgetxattrRetry(fd int, attr string) (int, error) {
+	for {
+		n, err := fgetxattr(fd, attr, nil)
+		if err != unix.EINTR {
+			return n, err
+		}
+	}
 }
 
 // openatRetry is openat, tried again when a signal interrupts it (the Go
