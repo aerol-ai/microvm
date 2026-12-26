@@ -54,15 +54,17 @@ func TestHostSupervisorSpawnStartFailure(t *testing.T) {
 }
 
 func TestHostSupervisorSpawnNewHostFailure(t *testing.T) {
-	// Empty RunDir makes NewHost fail before Start — covers SpawnGroup's
-	// construction error branch without waiting on readiness.
-	sup := NewHostSupervisor(Config{WorkerdPath: "/nonexistent-workerd", RunDir: ""})
+	// No workerd path makes NewHost fail before Start: SpawnGroup's
+	// construction error branch, with nothing written. (An empty RunDir did
+	// not: the group's run dir became the relative path "acme", so Start
+	// wrote its config into this package's folder.)
+	sup := NewHostSupervisor(Config{WorkerdPath: "", RunDir: t.TempDir()})
 	spec, err := BuildJailSpec(Config{JailChrootBase: "/srv/jail", JailUID: 1000, JailGID: 1000}, "acme", 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sup.SpawnGroup(context.Background(), spec); err == nil {
-		t.Fatal("SpawnGroup should fail with empty RunDir")
+	if _, err := sup.SpawnGroup(context.Background(), spec); err == nil || !strings.Contains(err.Error(), "workerd path is required") {
+		t.Fatalf("SpawnGroup with no workerd path: %v", err)
 	}
 }
 
