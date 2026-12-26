@@ -2359,33 +2359,103 @@ sys.exit(0 if share >= 0.8 and refused == 0 and fo == 0 else 3)' "$before" "$aft
   step "$rc" "latency: ${BYOC_LAB_NETEM:-no netem}: every call worked, pushes kept coming, none refused, no failover" "$fails calls failed; $sum"
 }
 
+# The upgrade of a managed cell (7fe37dfac, plans/managed-sandbox-plane.md
+# Phase 7 item 1): two rollouts, one per half, so a rollback of either
+# never moves the other. A's operator starts the first when A's
+# spec.version moves: the servers only (scope "servers"), with
+# controlOnly.upgradeFromMin as the floor the leader checks the data
+# plane against. B's operator reads that rollout as none. The second, the
+# data plane (scope "data-plane"), is the fleet manager's, in the
+# customer's window: it finalizes the servers-only rollout, then applies
+# the data plane on A's leader. The lab makes the same calls, with
+# ?driver=operator as the operator's own apply sends (a Kubernetes leader
+# refuses an apply without it). They go with A's admin token, the cell's
+# break-glass credential, only because the fleet manager has no rollout
+# call yet (aerol-ai/microvm-billing#28); once it has, the lab should make
+# the call through it. B's operator carries that one out on B's nodes. B's own
+# spec.version is never raised: on a remote cell it moves nothing.
+# upgrade_rollout: A's current rollout as "<scope> <state> <direction>
+# <target>", scope "all" for a rollout of every node.
+upgrade_rollout() {
+  api a GET /cluster/upgrade | j "(d.get('scope') or 'all') + ' ' + d.get('state','') + ' ' + d.get('direction','') + ' ' + d.get('target_version','')" 2>/dev/null || true
+}
+# upgrade_wait <seconds> <command...>: runs the command every 15 s until
+# it succeeds or the time is up; fails then.
+upgrade_wait() {
+  local end=$((SECONDS + $1))
+  shift
+  while ! "$@"; do
+    ((SECONDS < end)) || return 1
+    sleep 15
+  done
+}
+upgrade_running() { [[ "$("k$1" -n "$NS" get aerolcluster aerolvm -o jsonpath='{.status.version}' 2>/dev/null)" == "$2" ]]; }
+upgrade_state() { [[ "$(upgrade_rollout)" == "$1 $2 "* ]]; }
 check_upgrade() {
-  local end v_a v_b ro spec_b rc
+  # Each wait's limit: 1800 s, as before (a rollout walks every node).
+  local wait="${BYOC_LAB_UPGRADE_WAIT:-1800}" v_a v_b ro rc ev cond out code spec_b
   build_images "$tag2"
   load_images "$A" "$tag2"
   load_images "$B" "$tag2"
+
+  # Without the floor, A's operator starts nothing and says why.
   ka -n "$NS" patch aerolcluster aerolvm --type merge -p "{\"spec\":{\"version\":\"$tag2\"}}" >/dev/null
-  end=$((SECONDS + 1800))
-  while ((SECONDS < end)); do
-    v_a="$(ka -n "$NS" get aerolcluster aerolvm -o jsonpath='{.status.version}' || true)"
-    v_b="$(kb -n "$NS" get aerolcluster aerolvm -o jsonpath='{.status.version}' || true)"
-    [[ "$v_a" == "$tag2" && "$v_b" == "$tag2" ]] && break
-    sleep 15
-  done
+  upgrade_wait "$((wait < 120 ? wait : 120))" upgrade_floor_event || true
+  ev="$(upgrade_floor_event_text)"
+  v_a="$(ka -n "$NS" get aerolcluster aerolvm -o jsonpath='{.status.version}' 2>/dev/null || true)"
   rc=0
-  [[ "$v_a" == "$tag2" ]] || rc=1
-  step "$rc" "upgrade: A's servers run $tag2" "A at ${v_a:-?}"
+  [[ -n "$ev" && "$v_a" == "$tag" ]] || rc=1
+  step "$rc" "upgrade: with no controlOnly.upgradeFromMin A's servers stay on $tag, and an UpgradeNotStarted event names the field" "A at ${v_a:-?}; event: ${ev:-none}"
+
+  # The servers only, with the data plane's release as the floor.
+  ka -n "$NS" patch aerolcluster aerolvm --type merge -p "{\"spec\":{\"orchestrator\":{\"controlOnly\":{\"upgradeFromMin\":\"$tag\"}}}}" >/dev/null
+  upgrade_wait "$wait" upgrade_running a "$tag2" || true
+  v_a="$(ka -n "$NS" get aerolcluster aerolvm -o jsonpath='{.status.version}' 2>/dev/null || true)"
+  v_b="$(kb -n "$NS" get aerolcluster aerolvm -o jsonpath='{.status.version}' 2>/dev/null || true)"
+  ro="$(upgrade_rollout)"
+  cond="$(ka -n "$NS" get aerolcluster aerolvm -o jsonpath='{.status.conditions[?(@.type=="ServersOnlyUpgrade")].status}' 2>/dev/null || true)"
+  rc=0
+  [[ "$v_a" == "$tag2" && "$ro" == "servers "* ]] || rc=1
+  step "$rc" "upgrade: A's servers run $tag2, by a servers-only rollout" "A at ${v_a:-?}; rollout: ${ro:-none}"
+  rc=0
+  [[ "$cond" == True ]] || rc=1
+  step "$rc" "upgrade: A's ServersOnlyUpgrade condition is True" "${cond:-not set}"
+  rc=0
+  [[ "$v_b" == "$tag" ]] || rc=1
+  step "$rc" "upgrade: B's gateways and workers stay on $tag while the servers move" "B at ${v_b:-?}"
+
+  # The fleet manager's part: finalize the servers, then the data plane.
+  api a POST /cluster/upgrade/finalize >/dev/null || true
+  upgrade_wait "$((wait < 300 ? wait : 300))" upgrade_state servers finalized || true
+  ro="$(upgrade_rollout)"
+  rc=0
+  [[ "$ro" == "servers finalized "* ]] || rc=1
+  step "$rc" "upgrade: the servers-only rollout is finalized" "rollout: ${ro:-none}"
+  out="$(api a POST "/cluster/upgrade?driver=operator" \
+    "{\"version\":\"$tag2\",\"source\":\"images\",\"scope\":\"data-plane\",\"batch\":\"1\",\"node_timeout\":\"15m\"}" || true)"
+  ro="$(upgrade_rollout)"
+  rc=0
+  [[ "$ro" == "data-plane "* ]] || rc=1
+  step "$rc" "upgrade: a data-plane rollout to $tag2 starts on A's leader, as the fleet manager starts it" "rollout: ${ro:-none}; answer: $(printf '%s' "$out" | tr -d '\n' | cut -c1-300)"
+  upgrade_wait "$wait" upgrade_running b "$tag2" || true
+  v_b="$(kb -n "$NS" get aerolcluster aerolvm -o jsonpath='{.status.version}' 2>/dev/null || true)"
   rc=0
   [[ "$v_b" == "$tag2" ]] || rc=1
-  step "$rc" "upgrade: B's gateways and workers follow the cell to $tag2" "B at ${v_b:-?}"
+  step "$rc" "upgrade: B's gateways and workers follow the data-plane rollout to $tag2" "B at ${v_b:-?}"
   spec_b="$(kb -n "$NS" get aerolcluster aerolvm -o jsonpath='{.spec.version}' || true)"
-  ro="$(api a GET /cluster/upgrade | j "d.get('direction','') + ' ' + d.get('state','') + ' ' + d.get('target_version','')" 2>/dev/null || true)"
+  ro="$(upgrade_rollout)"
   rc=0
   [[ "$spec_b" == "$tag" && "$ro" != *rollback* ]] || rc=1
   step "$rc" "upgrade: B, still asking for $spec_b, rolled nothing back" "rollout: $ro"
   create_within 120 "upgrade: after the rollout"
 }
-
+# upgrade_floor_event_text: the first UpgradeNotStarted event on A that
+# names controlOnly.upgradeFromMin; upgrade_floor_event: there is one.
+upgrade_floor_event_text() {
+  ka -n "$NS" get events --field-selector reason=UpgradeNotStarted \
+    -o jsonpath='{range .items[*]}{.message}{"\n"}{end}' 2>/dev/null | grep -m1 'controlOnly.upgradeFromMin' | cut -c1-200 || true
+}
+upgrade_floor_event() { [[ -n "$(upgrade_floor_event_text)" ]]; }
 # cut_on <reject|drop>: B loses A, as when the customer's network to Aerol
 # goes down. On each of B's nodes, TCP from B to the three forwarders is
 # refused (reject: a reset, as a firewall that refuses) or dropped (drop:

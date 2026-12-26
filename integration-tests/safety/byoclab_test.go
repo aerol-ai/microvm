@@ -901,3 +901,178 @@ stop_forwards() { echo stop_forwards >>"$STUB_LOG"; }
 		})
 	}
 }
+
+// byocLabFakeCell stands in for the two cells in check_upgrade. It keeps
+// the rules of a managed cell's upgrade (7fe37dfac) that the lab's rows
+// lean on, each one switched off by a FAKE_* variable:
+//   - A's operator starts nothing without controlOnly.upgradeFromMin, and
+//     says so in an UpgradeNotStarted event (FAKE_NO_FLOOR_GATE: it starts
+//     the servers anyway; FAKE_SILENT: it sends no event). The leader refuses a floor above the release
+//     B's data plane runs.
+//   - A's operator starts a servers-only rollout (FAKE_SCOPE=all: one of
+//     every node, as before 7fe37dfac, which moves B's nodes too). It
+//     moves A's servers only (FAKE_B_FOLLOWS: B's nodes too), and ServersOnlyUpgrade is True once it can start
+//     (FAKE_COND: another value).
+//   - The leader finalizes a done rollout (FAKE_NO_FINALIZE: it does not),
+//     and takes a data-plane rollout only with ?driver=operator, source
+//     images, scope data-plane and the servers' release, once the
+//     servers-only one is finalized (FAKE_SKEW: it refuses it as an
+//     operator too old). B's operator carries it out (FAKE_DIRECTION: as
+//     a rollback).
+const byocLabFakeCell = `fk="$sd/fake"; mkdir -p "$fk"
+echo "$tag" >"$fk/a"; echo "$tag" >"$fk/b"; : >"$fk/events"; echo none >"$fk/ro"
+build_images() { :; }; load_images() { :; }; create_within() { :; }
+fake_a() {
+  local spec floor
+  spec="$(cat "$fk/spec" 2>/dev/null || true)"; floor="$(cat "$fk/floor" 2>/dev/null || true)"
+  [[ -n "$spec" && "$spec" != "$(cat "$fk/a")" ]] || return 0
+  if [[ -z "$floor" ]]; then
+    [[ -n "${FAKE_SILENT:-}" ]] || echo "the upgrade from $(cat "$fk/a") to $spec waits for spec.orchestrator.controlOnly.upgradeFromMin" >>"$fk/events"
+    [[ -n "${FAKE_NO_FLOOR_GATE:-}" ]] || return 0
+  fi
+  if [[ -n "$floor" && "$floor" > "$(cat "$fk/b")" ]]; then
+    echo "the upgrade from $(cat "$fk/a") to $spec did not start: skew" >>"$fk/events"
+    return 0
+  fi
+  echo "$spec" >"$fk/a"; echo "${FAKE_SCOPE:-servers} done upgrade $spec" >"$fk/ro"
+  [[ -z "${FAKE_B_FOLLOWS:-}${FAKE_SCOPE:-}" ]] || echo "$spec" >"$fk/b"
+}
+ka() {
+  echo "ka $*" >>"$STUB_LOG"
+  local p="${*: -1}" v
+  case "$*" in
+    *" patch "*)
+      if [[ "$p" == *'"version":"'* ]]; then v="${p#*\"version\":\"}"; echo "${v%%\"*}" >"$fk/spec"; fi
+      if [[ "$p" == *'"upgradeFromMin":"'* ]]; then v="${p#*\"upgradeFromMin\":\"}"; echo "${v%%\"*}" >"$fk/floor"; fi
+      fake_a ;;
+    *"get events"*) cat "$fk/events" ;;
+    *ServersOnlyUpgrade*) [[ ! -s "$fk/floor" ]] || echo "${FAKE_COND:-True}" ;;
+    *"{.status.version}"*) cat "$fk/a" ;;
+  esac
+}
+kb() {
+  echo "kb $*" >>"$STUB_LOG"
+  case "$*" in
+    *"{.status.version}"*) cat "$fk/b" ;;
+    *"{.spec.version}"*) echo "$tag" ;;
+  esac
+}
+api() {
+  echo "api $*" >>"$STUB_LOG"
+  local ro
+  read -r -a ro <"$fk/ro"
+  case "$1 $2 $3" in
+    "a GET /cluster/upgrade")
+      [[ "${ro[0]}" == none ]] || printf '{"scope":"%s","state":"%s","direction":"%s","target_version":"%s"}\n' "${ro[0]/all/}" "${ro[1]}" "${ro[2]}" "${ro[3]}" ;;
+    "a POST /cluster/upgrade/finalize")
+      [[ -n "${FAKE_NO_FINALIZE:-}" || "${ro[1]}" != done ]] || echo "${ro[0]} finalized ${ro[2]} ${ro[3]}" >"$fk/ro" ;;
+    "a POST /cluster/upgrade?driver=operator")
+      if [[ -n "${FAKE_SKEW:-}" ]]; then echo '{"code":"operator_skew"}'; return 0; fi
+      if [[ "${ro[0]} ${ro[1]}" != "servers finalized" ]]; then echo '{"code":"rollout_conflict"}'; return 0; fi
+      if [[ "$4" != *'"scope":"data-plane"'* || "$4" != *'"source":"images"'* || "$4" != *"\"version\":\"${ro[3]}\""* ]]; then echo '{"code":"bad_request"}'; return 0; fi
+      echo "data-plane done ${FAKE_DIRECTION:-upgrade} ${ro[3]}" >"$fk/ro"; echo "${ro[3]}" >"$fk/b"; echo '{"id":"r2"}' ;;
+    "a POST /cluster/upgrade")
+      echo '{"code":"kubernetes_managed"}' ;;
+  esac
+}
+`
+
+// The upgrade of a managed cell: check_upgrade drives the two rollouts the
+// way a managed cell takes them (byocLabFakeCell has the rules), and each
+// row fails when the rule it guards breaks.
+func TestByocLabUpgradeIsTwoRollouts(t *testing.T) {
+	needTools(t, "python3")
+	rows := []string{
+		"upgrade: with no controlOnly.upgradeFromMin A's servers stay on",
+		"upgrade: A's servers run",
+		"upgrade: A's ServersOnlyUpgrade condition is True",
+		"upgrade: B's gateways and workers stay on",
+		"upgrade: the servers-only rollout is finalized",
+		"upgrade: a data-plane rollout to",
+		"upgrade: B's gateways and workers follow the data-plane rollout",
+		"upgrade: B, still asking for",
+	}
+	for _, tc := range []struct {
+		name string
+		fake string // a FAKE_* setting for byocLabFakeCell
+		fail []int  // the rows that fail; every other row passes
+		says string // in the failing rows' words
+	}{
+		{name: "the cell as a managed cell takes it: every row passes"},
+		{name: "A's operator starts the servers with no floor", fake: "FAKE_NO_FLOOR_GATE=1", fail: []int{0}, says: "A at v0.0.0-byoc.2;"},
+		{name: "A's operator waits with no floor but says nothing", fake: "FAKE_SILENT=1", fail: []int{0}, says: "event: none"},
+		{name: "the servers-only rollout takes B's nodes too", fake: "FAKE_B_FOLLOWS=1", fail: []int{3}},
+		{name: "A's operator starts a rollout of every node, as before", fake: "FAKE_SCOPE=all", fail: []int{1, 3, 4, 5}, says: "rollout: all done upgrade"},
+		{name: "ServersOnlyUpgrade is not True", fake: "FAKE_COND=False", fail: []int{2}},
+		{name: "the finalize does not land", fake: "FAKE_NO_FINALIZE=1", fail: []int{4, 5, 6}, says: "rollout_conflict"},
+		{name: "the leader refuses the data-plane rollout", fake: "FAKE_SKEW=1", fail: []int{5, 6}, says: "operator_skew"},
+		{name: "the data-plane rollout is a rollback", fake: "FAKE_DIRECTION=rollback", fail: []int{7}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			extra := []string{"BYOC_LAB_UPGRADE_WAIT=0"}
+			if tc.fake != "" {
+				extra = append(extra, tc.fake)
+			}
+			env, log := byocLabEnv(t, extra...)
+			sd := t.TempDir()
+			out, _ := byocLab(t, env, sd, byocLabFakeCell+"check_upgrade")
+			report := readLog(t, filepath.Join(sd, "lab.txt"))
+			for i, row := range rows {
+				want := "PASS "
+				for _, f := range tc.fail {
+					if f == i {
+						want = "FAIL "
+					}
+				}
+				if !strings.Contains(report, "\n"+want+row) && !strings.HasPrefix(report, want+row) {
+					t.Errorf("want %q%s in lab.txt:\n%s\n%s", want, row, report, out)
+				}
+			}
+			if tc.says != "" && !strings.Contains(report, tc.says) {
+				t.Errorf("no %q in lab.txt:\n%s", tc.says, report)
+			}
+			calls := readLog(t, log)
+			// B's own spec.version moves nothing on a remote cell: the lab
+			// never patches B.
+			if strings.Contains(calls, "kb -n aerolvm-system patch") {
+				t.Errorf("the upgrade patched B:\n%s", calls)
+			}
+			if tc.fake != "" {
+				return
+			}
+			// The floor comes after the version (the negative row first),
+			// and is the release B runs; the finalize comes before the
+			// data-plane apply, which is the operator's own kind of call.
+			ver := strings.Index(calls, `"version":"v0.0.0-byoc.2"}}`)
+			floor := strings.Index(calls, `"upgradeFromMin":"v0.0.0-byoc.1"`)
+			fin := strings.Index(calls, "api a POST /cluster/upgrade/finalize\n")
+			apply := strings.Index(calls, `api a POST /cluster/upgrade?driver=operator {"version":"v0.0.0-byoc.2","source":"images","scope":"data-plane",`)
+			if ver < 0 || floor < ver || fin < floor || apply < fin {
+				t.Errorf("version patch at %d, floor patch at %d, finalize at %d, data-plane apply at %d: want them in that order:\n%s", ver, floor, fin, apply, calls)
+			}
+		})
+	}
+}
+
+// The lab's operator reports its release, as a released one does: a remote
+// cell refuses a data-plane rollout while the customer's operator reports
+// a build it cannot order ("dev"), so the upgrade step needs the stamp.
+func TestK8sDevStampsTheOperator(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join(integrationDir(t), "..", "scripts", "k8s-dev.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(b)
+	if !strings.Contains(src, `ldflags="-X github.com/aerol-ai/microvm/internal/version.Version=$tag"`) {
+		t.Fatal("k8s-dev.sh no longer sets ldflags to stamp internal/version")
+	}
+	for _, line := range strings.Split(src, "\n") {
+		if strings.Contains(line, "./cmd/aerolvm-operator") && strings.Contains(line, "go build") {
+			if !strings.Contains(line, `-ldflags "$ldflags"`) {
+				t.Errorf("the operator's build takes no -ldflags \"$ldflags\": %s", strings.TrimSpace(line))
+			}
+			return
+		}
+	}
+	t.Fatal("no operator build in k8s-dev.sh")
+}
