@@ -23,6 +23,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/loglimit"
 	"github.com/aerol-ai/microvm/internal/nodeupgrade"
 	"github.com/aerol-ai/microvm/pkg/capacity"
+	"github.com/aerol-ai/microvm/pkg/edgedns"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/google/uuid"
 	"github.com/hashicorp/raft"
@@ -52,6 +53,11 @@ type Cluster struct {
 	gone goneTracker
 	// edge is the leader's last edge state report (edge_state.go).
 	edge edgeStateBox
+	// edgeRules are what a gateway's report is checked against
+	// (edge_state_link.go): the SB_CLUSTER_EDGE_* settings, set by New.
+	edgeRules edgedns.Rules
+	// edgeLog spaces out the refusals and flips of gateways' reports.
+	edgeLog loglimit.Limiter
 	// moves is the decommission's worker-side hook and notice memory (C9,
 	// decommission.go).
 	moves moveHandlerHolder
@@ -506,6 +512,10 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter, op
 	// before listenLink, which is the only way such a node reaches here.
 	if c.link != nil && c.internalServer != nil {
 		c.internalServer.SetCapacityPushHandler(c.takeCapacityPush)
+		// A gateway's edge state report (edge_state_link.go), on the same
+		// condition: only a cell with the link takes one.
+		c.edgeRules = edgedns.Rules{Domain: cfg.ClusterEdgeDomain, Denied: cfg.ClusterEdgeDenied, HostZones: cfg.ClusterEdgeHostZones}
+		c.internalServer.SetEdgeReportHandler(c.takeEdgeReport)
 	}
 
 	// Slow reconcile loop: catches the "joined too fast" race where the

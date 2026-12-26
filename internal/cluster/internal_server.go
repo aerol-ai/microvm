@@ -14,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/aerol-ai/microvm/pkg/edgedns"
 )
 
 // InternalAPIPath is the URL path served by the cluster-internal mTLS
@@ -71,6 +73,10 @@ type internalServer struct {
 	// Installed by New on an orchestrator node with the link; nil
 	// elsewhere, which answers 404.
 	capacityPush atomic.Pointer[capacityPushFunc]
+	// edgeReport answers InternalEdgeStatePath (edge_state_link.go).
+	// Installed by New on an orchestrator node with the link; nil
+	// elsewhere, which answers 404.
+	edgeReport atomic.Pointer[edgeReportFunc]
 	// cellGen is the cell generation rules (cell_generation_wire.go),
 	// installed by New; nil answers every route as before.
 	cellGen atomic.Pointer[cellGenerationGate]
@@ -217,6 +223,7 @@ func (s *internalServer) registerRoutes(mux routeMux, applyHandler func(context.
 		serveReadIndex(w, r, fn, s.cellGenerationMarkerPending)
 	})
 	route("POST "+InternalCapacityPushPath, s.serveCapacityPush)
+	route("POST "+InternalEdgeStatePath, s.serveEdgeReport)
 	// Catch-all delegate: anything that isn't one of the routes above runs
 	// through the registered extra handler. We register on "/" so the
 	// ServeMux "longest prefix wins" rule still routes them to their own
@@ -400,6 +407,66 @@ func (s *internalServer) serveCapacityPush(w http.ResponseWriter, r *http.Reques
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(mark)
+}
+
+// SetEdgeReportHandler installs the InternalEdgeStatePath hook; nil
+// removes it.
+func (s *internalServer) SetEdgeReportHandler(fn edgeReportFunc) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.edgeReport.Store(nil)
+		return
+	}
+	s.edgeReport.Store(&fn)
+}
+
+// serveEdgeReport answers a gateway's edge state report from peerID,
+// whose request the peer checks already passed. Refusals are JSON
+// (edgedns.ErrorBody), so the gateway can say the code on its /health.
+func (s *internalServer) serveEdgeReport(w http.ResponseWriter, r *http.Request, peerID string) {
+	fn := s.edgeReport.Load()
+	if fn == nil {
+		http.Error(w, "cluster: this node takes no edge state report", http.StatusNotFound)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, edgedns.MaxReportFileBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeEdgeReportError(w, &edgeReportError{http.StatusBadRequest, edgedns.ErrCodeInvalidReport, "read body: " + err.Error()})
+		return
+	}
+	rep, err := edgedns.DecodeReport(raw)
+	if err != nil {
+		writeEdgeReportError(w, &edgeReportError{http.StatusBadRequest, edgedns.ErrCodeInvalidReport, err.Error()})
+		return
+	}
+	st, err := (*fn)(r, peerID, r.TLS.PeerCertificates[0], rep)
+	var re *edgeReportError
+	switch {
+	case errors.As(err, &re):
+		writeEdgeReportError(w, re)
+	case errors.Is(err, ErrNotLeader):
+		writeEdgeReportError(w, edgeNotLeader())
+	case err != nil:
+		writeEdgeReportError(w, &edgeReportError{http.StatusInternalServerError, "internal", err.Error()})
+	default:
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(st)
+	}
+}
+
+func writeEdgeReportError(w http.ResponseWriter, e *edgeReportError) {
+	switch e.status {
+	case http.StatusTooManyRequests:
+		w.Header().Set("Retry-After", "10")
+	case http.StatusServiceUnavailable:
+		w.Header().Set("Retry-After", "1")
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(e.status)
+	_ = json.NewEncoder(w).Encode(edgedns.ErrorBody{Error: e.code, Reason: e.reason})
 }
 
 func (s *internalServer) Addr() string { return s.listener.Addr().String() }

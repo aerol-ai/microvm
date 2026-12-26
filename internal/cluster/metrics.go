@@ -123,6 +123,19 @@ var (
 	// node that got no answer it could use. Rising with no refusals on the
 	// orchestrator side: the link or the gateways are the problem.
 	agentCapacityPushFailures = expvar.NewInt("aerolvm_cluster_agent_capacity_push_failures_total")
+	// edgeReportChanges counts edge state reports a leader took that
+	// changed what it holds (edge_state.go), and edgeReportFlips the
+	// changes back to the report before the last one. Every gateway sends
+	// the same report, so changes stay rare; flips that keep rising mean
+	// two data planes under one data-plane CA report at once (#2268).
+	// edgeReportRefused counts the reports the cell refused, of every
+	// kind (edge_state_link.go).
+	edgeReportChanges = expvar.NewInt("aerolvm_cluster_edge_report_changes_total")
+	edgeReportFlips   = expvar.NewInt("aerolvm_cluster_edge_report_flips_total")
+	edgeReportRefused = expvar.NewInt("aerolvm_cluster_edge_report_refused_total")
+	// agentEdgeReportFailures counts a gateway's sends of the edge state
+	// report that got no answer it could use (agent_edge_report.go).
+	agentEdgeReportFailures = expvar.NewInt("aerolvm_cluster_agent_edge_report_failures_total")
 	// routeLeaderReadsLimited counts deletes of an id the edge's lookup did
 	// not know that answered from that lookup, with no leader read, because
 	// the node's budget for such reads was spent (pkg/api/clusterroute). A

@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -20,7 +21,8 @@ func edgeReport(addrs ...string) edgedns.Report {
 
 // The leader keeps the last report for its own term only: a follower
 // holds none, a repeat is not a change, and after a leader change the
-// report is gone until the operator posts again.
+// report is gone until a gateway sends it again (it does on a leader
+// change: agent_edge_report.go).
 func TestEdgeStateKeptForTheLeadersTerm(t *testing.T) {
 	leading, term := false, uint64(3)
 	c := &Cluster{}
@@ -104,38 +106,87 @@ func TestEdgeStateIsACopy(t *testing.T) {
 	}
 }
 
-// One cell takes 6 posts at once, then one every 10 seconds. A refused
-// post keeps nothing. The numbers are written out, not read from the
-// constants, so a change to the limit fails here: the runbook and the
-// operator's retry timing promise them.
+// One cell takes 6 changes at once, then one every 10 seconds. A refused
+// post keeps nothing. A post of the report the leader holds changes
+// nothing and spends nothing (every gateway sends the same one, #2268):
+// it is taken even while changes are refused, and it says when the report
+// was last confirmed. The numbers are written out, not read from the
+// constants, so a change to the limit fails here: the runbook promises
+// them.
 func TestEdgeStateRateLimit(t *testing.T) {
 	var b edgeStateBox
 	now := time.Unix(1_800_000_000, 0)
+	addr := func(i int) string { return fmt.Sprintf("34.120.7.%d", 10+i) }
 	for i := range 6 {
-		if _, err := b.put(true, 1, now, edgeReport("34.120.7.10")); err != nil {
-			t.Fatalf("post %d of the burst: %v", i+1, err)
+		if p, err := b.put(true, 1, now, edgeReport(addr(i))); err != nil || !p.changed {
+			t.Fatalf("change %d of the burst: %+v, %v", i+1, p, err)
 		}
 	}
 	if _, err := b.put(true, 1, now, edgeReport("34.120.7.99")); !errors.Is(err, ErrEdgeStateRateLimited) {
-		t.Fatalf("post 7, past the burst: err = %v, want ErrEdgeStateRateLimited", err)
+		t.Fatalf("change 7, past the burst: err = %v, want ErrEdgeStateRateLimited", err)
 	}
-	if st, _ := b.get(true, 1); !slices.Equal(st.Report.Addresses, []string{"34.120.7.10"}) {
+	if st, _ := b.get(true, 1); !slices.Equal(st.Report.Addresses, []string{addr(5)}) {
 		t.Fatalf("a refused post was kept: %q", st.Report.Addresses)
 	}
-	if _, err := b.put(true, 1, now.Add(9*time.Second), edgeReport("34.120.7.10")); !errors.Is(err, ErrEdgeStateRateLimited) {
-		t.Fatalf("post 9 s later: err = %v, want ErrEdgeStateRateLimited", err)
+	// 50 gateways confirm the kept report while the limit is spent.
+	for i := range 50 {
+		later := now.Add(time.Duration(i) * 100 * time.Millisecond)
+		if p, err := b.put(true, 1, later, edgeReport(addr(5))); err != nil || p.changed {
+			t.Fatalf("confirmation %d: %+v, %v; want taken, no change", i+1, p, err)
+		}
 	}
-	if _, err := b.put(true, 1, now.Add(10*time.Second), edgeReport("34.120.7.10")); err != nil {
-		t.Fatalf("post 10 s later: %v", err)
+	if st, _ := b.get(true, 1); !st.ReceivedAt.Equal(now.Add(49 * 100 * time.Millisecond)) {
+		t.Fatalf("received_at %v, want the last confirmation", st.ReceivedAt)
 	}
-	if _, err := b.put(true, 1, now.Add(10*time.Second), edgeReport("34.120.7.10")); !errors.Is(err, ErrEdgeStateRateLimited) {
-		t.Fatalf("a second post 10 s later: err = %v, want ErrEdgeStateRateLimited", err)
+	if _, err := b.put(true, 1, now.Add(9*time.Second), edgeReport("34.120.7.99")); !errors.Is(err, ErrEdgeStateRateLimited) {
+		t.Fatalf("a change 9 s later: err = %v, want ErrEdgeStateRateLimited", err)
+	}
+	if _, err := b.put(true, 1, now.Add(10*time.Second), edgeReport("34.120.7.99")); err != nil {
+		t.Fatalf("a change 10 s later: %v", err)
+	}
+	if _, err := b.put(true, 1, now.Add(10*time.Second), edgeReport("34.120.7.98")); !errors.Is(err, ErrEdgeStateRateLimited) {
+		t.Fatalf("a second change 10 s later: err = %v, want ErrEdgeStateRateLimited", err)
 	}
 	// A follower's refusal does not spend the cell's limit.
-	if _, err := b.put(false, 1, now.Add(20*time.Second), edgeReport("34.120.7.10")); !errors.Is(err, ErrNotLeader) {
+	if _, err := b.put(false, 1, now.Add(20*time.Second), edgeReport("34.120.7.98")); !errors.Is(err, ErrNotLeader) {
 		t.Fatalf("post on a follower: %v", err)
 	}
-	if _, err := b.put(true, 1, now.Add(20*time.Second), edgeReport("34.120.7.10")); err != nil {
-		t.Fatalf("post 20 s later: %v", err)
+	if _, err := b.put(true, 1, now.Add(20*time.Second), edgeReport("34.120.7.98")); err != nil {
+		t.Fatalf("a change 20 s later: %v", err)
+	}
+	// In a new term the same report is new to this leader: it spends one.
+	if p, err := b.put(true, 2, now.Add(30*time.Second), edgeReport("34.120.7.98")); err != nil || !p.changed {
+		t.Fatalf("the same report in a new term: %+v, %v; want a change", p, err)
+	}
+}
+
+// A change back to the report before the last, in the same term, is a
+// flip; a new term starts with no report before the last.
+func TestEdgeStateFlips(t *testing.T) {
+	var b edgeStateBox
+	now := time.Unix(1_800_000_000, 0)
+	flips := edgeReportFlips.Value()
+	for i, tc := range []struct {
+		term uint64
+		addr string
+		flip bool
+	}{
+		{1, "34.120.7.10", false},
+		{1, "34.120.7.11", false},
+		{1, "34.120.7.10", true},
+		{1, "34.120.7.11", true},
+		{1, "34.120.7.12", false},
+		// The leader's new term: no report before, so no flip.
+		{2, "34.120.7.11", false},
+		{2, "34.120.7.12", false},
+		{2, "34.120.7.11", true},
+	} {
+		p, err := b.put(true, tc.term, now.Add(time.Duration(i)*time.Minute), edgeReport(tc.addr))
+		if err != nil || !p.changed || p.flip != tc.flip {
+			t.Fatalf("put %d (%s, term %d): %+v, %v; want flip %v", i+1, tc.addr, tc.term, p, err, tc.flip)
+		}
+	}
+	if got := edgeReportFlips.Value() - flips; got != 3 {
+		t.Fatalf("flips counted %d, want 3", got)
 	}
 }

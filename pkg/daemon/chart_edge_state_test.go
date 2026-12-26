@@ -44,8 +44,9 @@ func TestChartControlOnlyEdgeState(t *testing.T) {
 }
 
 // edge.records reaches the AerolCluster when it is not manual, so the
-// operator of a remote cell with an Aerol name (aerol) reports its edge to
-// the orchestrator. manual, the default, renders as before.
+// operator of a remote cell with an Aerol name (aerol) writes its edge
+// state report for its gateways to send to the orchestrator. manual, the
+// default, renders as before.
 func TestChartEdgeRecordsReachTheCluster(t *testing.T) {
 	helm := chartHelm(t)
 	for _, tc := range []struct {

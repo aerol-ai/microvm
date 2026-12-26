@@ -111,6 +111,21 @@ func (s *Service) readyRemote(ctx context.Context, r cluster.ControlPlaneContact
 	return nil
 }
 
+// edgeReportStatus is /health's edge_report: nil unless c is a remote data
+// plane's gateway that sends the edge state report (#2268). Like
+// cluster_link, it reads what the loop keeps and never changes the status.
+func edgeReportStatus(c cluster.Client) *models.EdgeReportStatus {
+	r, ok := c.(cluster.EdgeReportReporter)
+	if !ok {
+		return nil
+	}
+	st, ok := r.EdgeReport()
+	if !ok {
+		return nil
+	}
+	return &st
+}
+
 // cellLinkStatus is /health's cluster_link: nil unless c is a remote-mode
 // node. It reads state the link keeps anyway, so a busy probe costs
 // nothing, and it never changes the health status.

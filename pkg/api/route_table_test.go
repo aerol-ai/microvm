@@ -197,7 +197,14 @@ var ticketReadRoutes = []string{
 // enrollment credential (Phase 5 item 3). Adding to it lets a credential
 // kept in the customer's cluster call a route on Aerol's cell, a decision
 // a reviewer must see here. A server join token is never one of them: the
-// join-token grant takes worker and gateway tokens only.
+// join-token grant takes worker and gateway tokens only. None of them
+// changes the cell's role pins or its root (ca.crt): the sub-CA renewal
+// replaces only the CA that signs the cell's own servers, whose key is on
+// the orchestrator pins (internal/cluster subca_renewal.go). The cell
+// takes the edge state report from a gateway because its certificate,
+// under those pins, proves it is the data plane's (#2268, internal/cluster
+// edge_state_link.go); a route here that could change them would let this
+// credential stand in for it.
 var enrollmentRoutes = []string{
 	"DELETE /v1/cluster/nodes/{id}",
 	"GET /v1/cluster/members",

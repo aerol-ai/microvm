@@ -86,7 +86,7 @@ func TestListenerRoutesHaveRows(t *testing.T) {
 		want     []string
 	}{
 		{routetable.Internal, InternalListenerRoutes(), []string{
-			"GET " + InternalCellGenerationPath, "POST " + InternalAPIPath, "GET " + InternalReadIndexPath, "POST " + InternalCapacityPushPath, "/",
+			"GET " + InternalCellGenerationPath, "POST " + InternalAPIPath, "GET " + InternalReadIndexPath, "POST " + InternalCapacityPushPath, "POST " + InternalEdgeStatePath, "/",
 		}},
 		{routetable.Join, JoinListenerRoutes(), []string{
 			"GET " + JoinClusterInfoPath, "POST " + JoinPath, "POST " + JoinPreflightPath, "POST " + JoinByCertPath, "/",

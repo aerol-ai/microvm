@@ -18,7 +18,7 @@ import (
 // settingsCluster is a three-server control-only cell with every edge
 // setting, and fleet as given.
 func settingsCluster(f *v1.FleetTicketSpec) *v1.AerolCluster {
-	c := controlOnlyCluster()
+	c := pinControlOnly(controlOnlyCluster())
 	c.Status.Version = c.Spec.Version
 	co := c.Spec.Orchestrator.ControlOnly
 	co.EdgeDomain = "acme.aerol.cloud"
@@ -473,7 +473,7 @@ func stampedServer(t *testing.T, c *v1.AerolCluster, name, uid string) *corev1.P
 // reconcile, on a trial (its one server) with every setting.
 func TestSettingsUnchangedSpecNeverRolls(t *testing.T) {
 	ctx := context.Background()
-	c := startedControlOnly(trialCluster())
+	c := pinControlOnly(startedControlOnly(trialCluster()))
 	c.Status.Version = c.Spec.Version
 	co := c.Spec.Orchestrator.ControlOnly
 	co.LinkEndpoints = []string{"link-a.cell-1.example:443", "link-b.cell-1.example:443"}

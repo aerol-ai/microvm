@@ -347,6 +347,12 @@ func refuseOrchestrator(c *v1.AerolCluster) string {
 		if why := checkEdgeSettings(o.ControlOnly); why != "" {
 			return why
 		}
+		// sandboxd refuses SB_CLUSTER_EDGE_DOMAIN without
+		// SB_CLUSTER_CA_PINS_FILE (#2268): the cell takes the report only
+		// from its data plane's gateways, which only the pins tell apart.
+		if o.ControlOnly.EdgeDomain != "" && rolePins(c) == nil {
+			return "orchestrator.controlOnly.edgeDomain needs security.externalCA.rolePins: the cell takes the edge state report only from its data plane's gateways, and only role pins tell the data plane's CA from any other"
+		}
 		if why := checkFleetSettings(o.ControlOnly.Fleet); why != "" {
 			return why
 		}
@@ -764,6 +770,9 @@ func addOrchestrator(spec *corev1.PodSpec, in StampInput) {
 			i := containerIndex(spec.Containers, AgentContainer)
 			spec.Containers[i].VolumeMounts = append(spec.Containers[i].VolumeMounts,
 				corev1.VolumeMount{Name: OrchestratorVolume, MountPath: orchestratorDir, ReadOnly: true})
+			// The edge state report it sends the cell, with an Aerol name
+			// (edge_state_report.go).
+			env = append(env, addEdgeReport(spec, c)...)
 		}
 		env = append(env, remotePATListener(spec)...)
 		setEnv(spec, AgentContainer, append(env, addDataRing(spec, c)...))

@@ -85,19 +85,21 @@ edge:
   records: aerol
 ```
 
-In a remote cell (`cluster.orchestrator.remote`), the operator tells the orchestrator what your edge is. That is where the fleet manager reads it. The operator sends:
+In a remote cell (`cluster.orchestrator.remote`), the orchestrator must know what your edge is. That is where the fleet manager reads it. The operator writes a report, and your gateways send it to the orchestrator. The report holds:
 
 - the addresses of the gateways' load balancer (none when the gateways are behind your own Gateway),
 - the `EdgeDNS` condition (see [How AerolVM checks](#how-aerolvm-checks)),
 - when the edge certificate expires.
 
-It sends them when they change, and again every 5 minutes. The orchestrator takes them only for the name Aerol gave your cell, and refuses private addresses and Aerol's own. By default it takes addresses only, so on AWS [use a Network Load Balancer](#on-aws-use-a-network-load-balancer): the operator sends its addresses. A host name is taken only under a zone on the orchestrator's list. A zone that a cloud shares between all its customers needs an extra setting on Aerol's side, and some zones, such as the one for Application Load Balancers, are never taken. Under a zone you run yourself, the orchestrator checks only the name, and you can point the name somewhere else after the check. So Aerol flags each such zone on its side. When it refuses a report, the operator records a Warning event, `EdgeStateRefused`, that says why. AerolVM still calls no DNS provider: only Aerol's fleet manager writes the records. With `manual` or `externalDNS`, the operator sends nothing.
+The operator writes the report to the ConfigMap `<cluster>-edge-report`, which every gateway mounts. Each gateway sends it over its link to the orchestrator: when it changes, and again every 5 minutes. The orchestrator takes it only from a gateway's own certificate, so it needs role pins (`cluster.externalCA.rolePins`). In the chart, only the operator may write ConfigMaps in that namespace. Keep it that way: whoever can change that ConfigMap can change what the report says. The orchestrator takes the report only for the name Aerol gave your cell, and refuses private addresses and Aerol's own. By default it takes addresses only, so on AWS [use a Network Load Balancer](#on-aws-use-a-network-load-balancer): the operator writes its addresses. A host name is taken only under a zone on the orchestrator's list. A zone that a cloud shares between all its customers needs an extra setting on Aerol's side, and some zones, such as the one for Application Load Balancers, are never taken. Under a zone you run yourself, the orchestrator checks only the name, and you can point the name somewhere else after the check. So Aerol flags each such zone on its side.
 
-On GKE and AKS, the load balancer has IP addresses, and the operator sends them as they are.
+Each gateway's `/health` shows what the orchestrator made of the report, in `edge_report`: `taken`, `refused`, `failed` (it tries again in 30 seconds, or in 1 hour when the orchestrator runs a version too old to take a report), `waiting` (no report yet) or `bad_file`. The operator reads it once a minute. When the orchestrator refuses a report, the operator records a Warning event, `EdgeStateRefused`; the gateway's log has the reason. When no gateway sends the report, because the gateways run an older version, it records `EdgeStateNotSent`. AerolVM still calls no DNS provider: only Aerol's fleet manager writes the records. With `manual` or `externalDNS`, the operator writes no report.
+
+On GKE and AKS, the load balancer has IP addresses, and the report gives them as they are.
 
 #### On AWS, use a Network Load Balancer
 
-On AWS, the gateways' load balancer has a name, not an address. The operator looks up the name and sends the addresses it finds. It does this only for a Network Load Balancer (NLB). An NLB keeps one address in each of its zones for as long as it lives. A Classic or Application Load Balancer changes its addresses while it runs, and an address it gives up can go to another AWS account. For one of those, the operator sends no address and records an `EdgeStateRefused` Warning that says to use an NLB.
+On AWS, the gateways' load balancer has a name, not an address. The operator looks up the name and writes the addresses it finds. It does this only for a Network Load Balancer (NLB). An NLB keeps one address in each of its zones for as long as it lives. A Classic or Application Load Balancer changes its addresses while it runs, and an address it gives up can go to another AWS account. For one of those, the operator writes no address and records an `EdgeStateRefused` Warning that says to use an NLB.
 
 For a bank, give the NLB your own Elastic IPs. Then the addresses are yours: they stay the same when the NLB is made again, and AWS gives them to no one else. Make one Elastic IP for each public subnet the NLB uses, then set the gateways' Service annotations:
 
@@ -118,7 +120,7 @@ What each annotation does:
 
 - `aws-load-balancer-type: external`: the AWS Load Balancer Controller makes an NLB for the Service.
 - `aws-load-balancer-nlb-target-type: ip`: the NLB sends traffic straight to the gateway pods.
-- `aws-load-balancer-scheme: internet-facing`: the NLB gets public addresses. The default is `internal`, and the operator never sends a private address.
+- `aws-load-balancer-scheme: internet-facing`: the NLB gets public addresses. The default is `internal`, and the report never gives a private address.
 - `aws-load-balancer-subnets`: the public subnets, one in each zone.
 - `aws-load-balancer-eip-allocations`: your Elastic IPs, one for each subnet. List as many as there are subnets.
 
@@ -126,9 +128,9 @@ Set these before the NLB is made. The controller does not change the type of a l
 
 The operator asks the cluster's DNS for the NLB's addresses. If that DNS cannot see public names (a DNS firewall), list servers that can in `edge.dnsCheck.nameservers`: the operator asks them too.
 
-What the operator sends as the NLB changes:
+What the report says as the NLB changes:
 
-| What happens | What the operator sends |
+| What happens | What the report says |
 |---|---|
 | The NLB's name resolves | Its addresses, IPv4 and IPv6. |
 | Every target in one zone fails its health check | The addresses the NLB's DNS still gives. The NLB leaves that zone's address out until its targets are healthy again, and the next report puts it back. |
@@ -138,7 +140,7 @@ What the operator sends as the NLB changes:
 | The cluster's DNS adds NAT64 addresses (`64:ff9b::`), as an IPv6 cluster's DNS64 resolver does | The NLB's own addresses, without the NAT64 ones. If the DNS gives only NAT64 addresses, no address, and a Warning says to list other servers in `edge.dnsCheck.nameservers`. |
 | The NLB has more than 8 addresses (IPv4 and IPv6 in 5 or more zones) | The first 8 in sorted order: the orchestrator takes at most 8 in a report. A Warning names the addresses left out. |
 
-The operator knows NLB names in the AWS regions, GovCloud and China. It does not know the AWS European Sovereign Cloud's names (`amazonaws.eu`) yet: it sends such a name as it is, and an orchestrator with no zones listed (the default) refuses it.
+The operator knows NLB names in the AWS regions, GovCloud and China. It does not know the AWS European Sovereign Cloud's names (`amazonaws.eu`) yet: it writes such a name as it is, and an orchestrator with no zones listed (the default) refuses it.
 
 ## Choose where the certificate comes from
 

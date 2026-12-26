@@ -17,7 +17,7 @@ import (
 // lists neither. The message names the zones, never the deny list.
 func TestEdgeHostZoneRiskCondition(t *testing.T) {
 	ctx := context.Background()
-	c := startedControlOnly(limitsCell())
+	c := pinControlOnly(startedControlOnly(limitsCell()))
 	co := c.Spec.Orchestrator.ControlOnly
 	co.EdgeDomain = "acme.aerol.cloud"
 	co.EdgeDeny = []string{"44.200.0.0/16", "aerol-edge-1.elb.us-east-1.amazonaws.com"}
@@ -106,7 +106,7 @@ func TestEdgeHostZoneRiskOnlyOnControlOnly(t *testing.T) {
 		t.Fatalf("a cell of its own: %+v", cond)
 	}
 
-	cc := startedControlOnly(limitsCell())
+	cc := pinControlOnly(startedControlOnly(limitsCell()))
 	cc.Spec.Orchestrator.ControlOnly.EdgeDomain = "acme.aerol.cloud"
 	cc.Spec.Orchestrator.ControlOnly.EdgeHostZones = []string{"lb.bank.example.com"}
 	rr, _, cl := clusterRig(t, cc)

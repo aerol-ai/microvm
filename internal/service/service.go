@@ -7870,9 +7870,11 @@ func (s *Service) Health(ctx context.Context) (models.HealthStatus, error) {
 	clusterTopology := ""
 	clusterNodes := 0
 	var clusterLink *models.ClusterLinkStatus
+	var edgeReport *models.EdgeReportStatus
 	if s.cfg.EnableCluster {
 		clusterTopology = "ok"
 		clusterLink = cellLinkStatus(s.Cluster())
+		edgeReport = edgeReportStatus(s.Cluster())
 		if c := s.Cluster(); c != nil {
 			// Health reports node counts and the topology contract, both
 			// of which are identity/role facts.
@@ -7901,6 +7903,7 @@ func (s *Service) Health(ctx context.Context) (models.HealthStatus, error) {
 		KeyRing:          keyRing,
 		DataRingWrapping: s.DataRingWrapping(),
 		GatewaySigner:    s.GatewaySignerPhase(),
+		EdgeReport:       edgeReport,
 		Version:          version.Version,
 	}, nil
 }

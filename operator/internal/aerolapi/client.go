@@ -21,7 +21,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/aerol-ai/microvm/pkg/edgedns"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/subcawire"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
@@ -473,17 +472,6 @@ func (c *Client) ActiveFSMOpsVersion(ctx context.Context) (int, error) {
 func (c *Client) ReportOperatorVersion(ctx context.Context, version string) (upgradewire.OperatorVersionReport, error) {
 	var out upgradewire.OperatorVersionReport
 	err := c.do(ctx, http.MethodPost, upgradewire.ClusterUpgradeOperatorPath, upgradewire.OperatorVersionReport{Version: version}, &out)
-	return out, err
-}
-
-// PostEdgeState reports this data plane's edge to its remote cell
-// (edgedns.ReportPath; plans/managed-sandbox-plane.md Phase 6 item 2,
-// errata E-3). Only the enrollment credential may post. A cell with no
-// recorded domain answers 409 no_recorded_domain, and a cell from before
-// the route answers 404.
-func (c *Client) PostEdgeState(ctx context.Context, r edgedns.Report) (edgedns.ReportState, error) {
-	var out edgedns.ReportState
-	err := c.do(ctx, http.MethodPost, edgedns.ReportPath, r, &out)
 	return out, err
 }
 

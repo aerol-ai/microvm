@@ -4,7 +4,6 @@ import (
 	"context"
 
 	"github.com/aerol-ai/microvm/operator/internal/aerolapi"
-	"github.com/aerol-ai/microvm/pkg/edgedns"
 	"github.com/aerol-ai/microvm/pkg/subcawire"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
@@ -28,8 +27,6 @@ type AerolAPI interface {
 	Rollout(ctx context.Context) (*upgradewire.Rollout, error)
 	ActiveFSMOpsVersion(ctx context.Context) (int, error)
 	ReportOperatorVersion(ctx context.Context, version string) (upgradewire.OperatorVersionReport, error)
-	// The edge state report (edge_state_report.go).
-	PostEdgeState(ctx context.Context, r edgedns.Report) (edgedns.ReportState, error)
 	// The orchestrator sub-CA's renewal (subca_renewal.go).
 	SubCARenewal(ctx context.Context) (*subcawire.Renewal, error)
 	RequestSubCARenewal(ctx context.Context, req subcawire.RequestBody) (subcawire.Renewal, error)
