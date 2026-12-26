@@ -1446,11 +1446,12 @@ Then follow the runbook above.
 
 **What it means.** A worker pod could not read a WASM sandbox's placement
 to check its egress audit records. The WASM worker that sent them has no
-spill folder, so it dropped those records. On Kubernetes that is every
-WASM worker in privilege mode `split`: the root helper's container cannot
-see the audit folder
-([#2273](https://github.com/aerol-ai/microvm/issues/2273)). In privilege
-mode `single` workers have a spill folder, and those records are kept.
+spill folder, so it dropped those records. A worker with a spill folder
+keeps them, and sandboxd adds them to the log later. On Kubernetes, WASM
+workers have a spill folder in both privilege modes. In `split`, the
+`spill-root` init container makes the spill root before the pod's other
+containers start, and the `runtime` container mounts it
+([#2273](https://github.com/aerol-ai/microvm/issues/2273)).
 This alert is the same rule as in `setup/prometheus/sandboxd-alerts.yml`,
 so it keeps that name and its runbook:
 [Egress records lost](secrets-and-audit.md#egress-records-lost-sandboxdauditegressrecordslost).

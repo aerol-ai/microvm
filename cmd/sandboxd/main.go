@@ -89,6 +89,16 @@ func main() {
 		return
 	}
 
+	// The WASM spill root on a split Kubernetes worker (spill_root.go):
+	// the chart's spill-root init container runs it before the pod's
+	// other containers start.
+	if len(os.Args) >= 2 && os.Args[1] == spillRootSubcommand {
+		if code := runSpillRootCLI(os.Args[2:], os.Stdout, os.Stderr); code != 0 {
+			osExit(code)
+		}
+		return
+	}
+
 	if len(os.Args) >= 2 && os.Args[1] == "--wasm-worker" {
 		if err := runWasmWorkerCLI(os.Args[2:]); err != nil {
 			os.Stderr.WriteString(err.Error() + "\n")
@@ -250,7 +260,7 @@ func isDaemonArgv(argv []string) bool {
 	case isVersionArg(a), isNodeCommand(a),
 		a == upgradeSubcommand, a == hostSubcommand, a == keySubcommand,
 		a == backupSubcommand, a == restoreSubcommand, a == recoverQuorumSubcommand,
-		a == gatewaySignerSubcommand, a == identityFloorSubcommand,
+		a == gatewaySignerSubcommand, a == identityFloorSubcommand, a == spillRootSubcommand,
 		a == "--wasm-worker", a == "--wasm-resident-host", a == worker.PrecompileFlag, a == pkcs11.HelperFlag,
 		a == isolate.JailShimFlag, a == cntr.ContextUnpackFlag, a == gatewayd.Subcommand,
 		a == firecracker.SnapshotIOFlag:

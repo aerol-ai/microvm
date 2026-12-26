@@ -379,7 +379,12 @@ func agentImageGroups(t *testing.T, uid int) []int {
 // The WASM workers' group reaches the split agent alone (review of PR
 // 1441): the agent image lists the agent's uid in it, and the pod gives it
 // to no container. No other container runs the agent's uid, so none gets
-// the image's groups for it.
+// the image's groups for it. One init container does, spill-root (#2273),
+// as the operator's setup init container does: it must make the spill
+// root as the agent. It ends before any other container starts, runs one
+// command (TestChartSplitSpillRoot) and mounts only the agent's state
+// volume, where the agent owns every folder, so the groups give it
+// nothing the uid does not.
 func TestChartSplitWasmGroupIsTheAgentsAlone(t *testing.T) {
 	helm := chartHelm(t)
 	if g := agentImageGroups(t, 65531); !slices.Contains(g, config.DefaultWasmWorkerID) {
@@ -406,8 +411,9 @@ func TestChartSplitWasmGroupIsTheAgentsAlone(t *testing.T) {
 				for _, c := range cs {
 					m, _ := c.(map[string]any)
 					sc, _ := m["securityContext"].(map[string]any)
-					if uid := fmt.Sprint(sc["runAsUser"]); (uid == "65531") != (m["name"] == "agent") {
-						t.Errorf("container %s runs as uid %s; only the agent runs as 65531", m["name"], uid)
+					agentUID := m["name"] == "agent" || (list == "initContainers" && m["name"] == "spill-root")
+					if uid := fmt.Sprint(sc["runAsUser"]); (uid == "65531") != agentUID {
+						t.Errorf("container %s runs as uid %s; only the agent and spill-root run as 65531", m["name"], uid)
 					}
 					if _, ok := sc["supplementalGroups"]; ok {
 						t.Errorf("container %s sets its own groups", m["name"])
@@ -784,9 +790,10 @@ func TestChartSplitRootWritesNoAgentFolder(t *testing.T) {
 	edge := []string{"--set", "edge.enabled=true", "--set", "edge.domain=aerolvm.test", "--set", "edge.certManager.issuerRef.name=ci"}
 	// WASM and V8 isolates add one root container, workerd, which copies
 	// workerd into a volume of its own that the agent never mounts.
-	hosts := append(slices.Clone(edge), "--set", "worker.wasm.enabled=true", "--set", "worker.isolate.enabled=true")
+	wasm := append(slices.Clone(edge), "--set", "worker.wasm.enabled=true")
+	hosts := append(slices.Clone(wasm), "--set", "worker.isolate.enabled=true")
 	for name, flags := range map[string][]string{"single": edge, "cluster": append(slices.Clone(chartClusterFlags), edge...),
-		"WASM and V8 isolates": hosts, "cluster WASM and V8 isolates": append(slices.Clone(chartClusterFlags), hosts...)} {
+		"WASM": wasm, "WASM and V8 isolates": hosts, "cluster WASM and V8 isolates": append(slices.Clone(chartClusterFlags), hosts...)} {
 		t.Run(name, func(t *testing.T) {
 			wantRoots := []string{"egress", "runtime", "split-folders"}
 			if slices.Contains(flags, "worker.isolate.enabled=true") {
@@ -801,8 +808,14 @@ func TestChartSplitRootWritesNoAgentFolder(t *testing.T) {
 				path string
 				rw   bool
 			}
+			// Each mount as written, a volume mounted twice included.
+			type volMount struct {
+				vol, path, subPath, prop string
+				rw                       bool
+			}
 			type container struct {
 				mounts map[string]mount
+				list   []volMount
 				env    map[string]string
 				root   bool
 			}
@@ -822,6 +835,9 @@ func TestChartSplitRootWritesNoAgentFolder(t *testing.T) {
 						vm, _ := v.(map[string]any)
 						ro, _ := vm["readOnly"].(bool)
 						ctr.mounts[fmt.Sprint(vm["name"])] = mount{path: fmt.Sprint(vm["mountPath"]), rw: !ro}
+						sub, _ := vm["subPath"].(string)
+						prop, _ := vm["mountPropagation"].(string)
+						ctr.list = append(ctr.list, volMount{vol: fmt.Sprint(vm["name"]), path: fmt.Sprint(vm["mountPath"]), subPath: sub, prop: prop, rw: !ro})
 					}
 					env, _ := m["env"].([]any)
 					for _, e := range env {
@@ -838,9 +854,10 @@ func TestChartSplitRootWritesNoAgentFolder(t *testing.T) {
 					continue
 				}
 				roots = append(roots, name)
-				for vol, m := range c.mounts {
-					if m.rw && agent.mounts[vol].rw && !allowed[name+"/"+vol] {
-						t.Errorf("%s starts as root and writes volume %s, which the agent writes", name, vol)
+				for _, m := range c.list {
+					// runtime/state is pinned on its own below.
+					if m.rw && agent.mounts[m.vol].rw && !allowed[name+"/"+m.vol] && name+"/"+m.vol != "runtime/state" {
+						t.Errorf("%s starts as root and writes volume %s, which the agent writes", name, m.vol)
 					}
 				}
 			}
@@ -848,8 +865,25 @@ func TestChartSplitRootWritesNoAgentFolder(t *testing.T) {
 			if !slices.Equal(roots, wantRoots) {
 				t.Errorf("containers that start as root: %v, want %v", roots, wantRoots)
 			}
-			if _, ok := all["runtime"].mounts["state"]; ok {
-				t.Error("the runtime container mounts sandboxd's state volume")
+			// The one other pair (#2273): with WASM on, the runtime
+			// container mounts one folder of sandboxd's state volume, the
+			// WASM spill root, read-write, at the path sandboxd uses, with
+			// no mount sent either way, and nothing else of it. The agent writes the whole volume, but
+			// the helper only opens folders in that one, each checked
+			// (internal/rootd openSpillFolder); and the spill-root init
+			// container makes it, as the agent, before the runtime starts.
+			var state []volMount
+			for _, m := range all["runtime"].list {
+				if m.vol == "state" {
+					state = append(state, m)
+				}
+			}
+			var wantState []volMount
+			if slices.Contains(flags, "worker.wasm.enabled=true") {
+				wantState = []volMount{{vol: "state", path: "/var/lib/sandboxd/audit/wasm-spill", subPath: "audit/wasm-spill", rw: true}}
+			}
+			if !slices.Equal(state, wantState) {
+				t.Errorf("the runtime container mounts sandboxd's state volume as %+v, want %+v", state, wantState)
 			}
 			if init := all["split-folders"].mounts; !init["rootd-shared"].rw || !init["state"].rw || !init["cni-state"].rw || !init["run-egress"].rw {
 				t.Errorf("split-folders mounts %v", init)
@@ -875,6 +909,84 @@ func TestChartSplitRootWritesNoAgentFolder(t *testing.T) {
 				vm, _ := v.(map[string]any)
 				if hp := dig(vm, "hostPath"); hp != nil && (vm["name"] != "host-cgroup" || agent.mounts["host-cgroup"].rw || hp["path"] != "/sys/fs/cgroup") {
 					t.Errorf("machine folder %v", vm)
+				}
+			}
+		})
+	}
+}
+
+// The WASM spill root's init container (#2273): only in a split pod with
+// WASM on, right after split-folders (which gives the agent the state
+// volume's top) and before workerd and every container; as the agent,
+// with no rights; sandboxd spill-root on the data folder, its one mount.
+// The folder it makes is the one the runtime container mounts, the one
+// sandboxd and the helper both work out from SB_DB_PATH.
+func TestChartSplitSpillRoot(t *testing.T) {
+	helm := chartHelm(t)
+	for _, c := range []struct {
+		name  string
+		flags []string
+		inits []string
+	}{
+		{"split, WASM", []string{"--set", "privilegeMode=split", "--set", "worker.wasm.enabled=true"},
+			[]string{"preflight", "split-folders", "spill-root"}},
+		{"split, WASM and V8 isolates", []string{"--set", "privilegeMode=split", "--set", "worker.wasm.enabled=true", "--set", "worker.isolate.enabled=true"},
+			[]string{"preflight", "split-folders", "spill-root", "workerd"}},
+		{"cluster split, WASM", append(slices.Clone(chartClusterFlags), "--set", "privilegeMode=split", "--set", "worker.wasm.enabled=true"),
+			[]string{"preflight", "split-folders", "spill-root"}},
+		{"split, no WASM", []string{"--set", "privilegeMode=split"}, []string{"preflight", "split-folders"}},
+		{"single, WASM", []string{"--set", "privilegeMode=single", "--set", "worker.wasm.enabled=true"}, []string{"preflight"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out, err := renderChart(helm, c.flags...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec := workerSpec(t, out)
+			ics, _ := spec["initContainers"].([]any)
+			var names []string
+			var sr map[string]any
+			for _, ic := range ics {
+				m, _ := ic.(map[string]any)
+				names = append(names, fmt.Sprint(m["name"]))
+				if m["name"] == "spill-root" {
+					sr = m
+				}
+			}
+			if !slices.Equal(names, c.inits) {
+				t.Fatalf("init containers %v, want %v", names, c.inits)
+			}
+			if sr == nil {
+				return
+			}
+			if img := fmt.Sprint(sr["image"]); !strings.Contains(img, "/aerolvm:") {
+				t.Errorf("spill-root image %s, want the agent's", img)
+			}
+			if cmd := fmt.Sprint(sr["command"]); cmd != "[sandboxd spill-root /var/lib/sandboxd]" || sr["args"] != nil {
+				t.Errorf("spill-root runs %s %v", cmd, sr["args"])
+			}
+			if sr["terminationMessagePolicy"] != "FallbackToLogsOnError" {
+				t.Error("spill-root's error is not the termination message")
+			}
+			sc, _ := sr["securityContext"].(map[string]any)
+			caps, _ := sc["capabilities"].(map[string]any)
+			if fmt.Sprint(sc["runAsUser"]) != "65531" || fmt.Sprint(sc["runAsGroup"]) != "65531" || sc["runAsNonRoot"] != true ||
+				sc["allowPrivilegeEscalation"] != false || sc["readOnlyRootFilesystem"] != true || sc["privileged"] != nil ||
+				fmt.Sprint(caps["drop"]) != "[ALL]" || caps["add"] != nil || fmt.Sprint(dig(sc, "seccompProfile")["type"]) != "RuntimeDefault" {
+				t.Errorf("spill-root security %v: want the agent's uid and group, no rights", sc)
+			}
+			vms, _ := sr["volumeMounts"].([]any)
+			if len(vms) != 1 || fmt.Sprint(vms[0]) != "map[mountPath:/var/lib/sandboxd name:state]" {
+				t.Errorf("spill-root mounts %v, want only the state volume at /var/lib/sandboxd", vms)
+			}
+			// One folder, three names for it: the init container's, the
+			// runtime container's mount, and where sandboxd (agent) and the
+			// helper (runtime) work it out from SB_DB_PATH.
+			agent, runtime := workerEnv(t, out, "agent"), workerEnv(t, out, "runtime")
+			want := "/var/lib/sandboxd/audit/wasm-spill"
+			for who, db := range map[string]string{"agent": agent["SB_DB_PATH"], "runtime": runtime["SB_DB_PATH"]} {
+				if got := filepath.Join(filepath.Dir(db), "audit", "wasm-spill"); got != want {
+					t.Errorf("%s's spill root is %s (SB_DB_PATH %q), want %s", who, got, db, want)
 				}
 			}
 		})
