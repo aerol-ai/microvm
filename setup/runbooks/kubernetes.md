@@ -1463,9 +1463,10 @@ time of the refusal as the credential's end.) Once the credential ends,
 the operator can no longer call the control cell: no upgrades, no
 certificate renewals and no new nodes, and every reconcile fails. A
 credential with a life under 21 days does not page while its renewal is
-still ahead. A refusal pages once it has lasted 15 minutes. The operator
-reads a refused credential again after 1 minute (then 2, 4, 8 and 10), so
-a refusal that clears does not page.
+still ahead. A refusal pages about 20 minutes after it starts: the alert
+waits until the last 15 minutes hold only the refusal, then 5 minutes more.
+The operator reads a refused credential again after 1 minute (then 2, 4, 8
+and 10), so a refusal that clears does not page.
 
 **Check.** The `EnrollmentCredential` condition, as in
 [AerolVMEnrollmentCredentialRenewalLate](#aerolvmenrollmentcredentialrenewallate).

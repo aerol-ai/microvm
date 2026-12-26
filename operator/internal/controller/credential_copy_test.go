@@ -297,23 +297,31 @@ func TestCredentialMirrorFails(t *testing.T) {
 }
 
 // A Secret by the copy's name that the cluster does not control is a
-// person's: the read passes it by and the renewal does not write it.
+// person's: the read passes it by and the renewal does not write it. It
+// holds a token one renewal on from the person's, which the read would
+// take over the person's if it counted as the copy.
 func TestCredentialCopyNameTaken(t *testing.T) {
 	ctx := context.Background()
 	created := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
 	g := newCredRig(t, created, interceptor.Funcs{})
 	t.Cleanup(func() { g.r.forgetCredential(prodName) })
+	id, _ := identitywire.RenewalTokenID(idOf(g.first))
+	on, err := identitywire.RenewedAPIToken(id, []byte("a mac of 32 bytes for the test.."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stray := on.Plaintext()
 	theirs := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: CredentialCopySecret("prod"), Namespace: testNS},
-		Data: map[string][]byte{EnrollmentTokenKey: []byte("someone-else's")}}
+		Data: map[string][]byte{EnrollmentTokenKey: []byte(stray)}}
 	if err := g.cl.Create(ctx, theirs); err != nil {
 		t.Fatal(err)
 	}
 	g.now = created.Add(61 * 24 * time.Hour)
 	g.pass(ctx, false)
-	if g.clientsWith(g.first) == 0 || g.clientsWith("someone-else's") != 0 {
+	if g.clientsWith(g.first) == 0 || g.clientsWith(stray) != 0 {
 		t.Fatal("the read took a Secret the cluster does not control as its copy")
 	}
-	if g.copied() != "someone-else's" || g.secret() != g.first {
+	if g.copied() != stray || g.secret() != g.first {
 		t.Fatal("the renewal wrote a Secret that is not the operator's")
 	}
 	if c := g.cond(); c.Reason != "RenewalFailing" || !strings.Contains(c.Message, "is not the operator's") {
