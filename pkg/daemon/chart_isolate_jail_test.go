@@ -83,7 +83,7 @@ func TestChartV8JailUserRefusesLoginIDs(t *testing.T) {
 		{"sandboxd's own in split", strconv.Itoa(rootd.DefaultAgentUID), fmt.Sprintf("worker.isolate.jailUID %d is the user sandboxd runs as in privilege mode split", rootd.DefaultAgentUID)},
 		{"Kubernetes' nonroot", "65532", "worker.isolate.jailUID 65532 is Kubernetes' nonroot user"},
 		{"nobody", "65534", "worker.isolate.jailUID 65534 is nobody"},
-		{"the largest id", strconv.Itoa(config.MaxUnixID), ""},
+		{"the largest id", strconv.FormatInt(config.MaxUnixID, 10), ""},
 		{"(uid_t)-1", "4294967295", "worker.isolate.jailUID 4294967295 is past 4294967294"},
 		{"ten digits past 32 bits", "9999999999", "worker.isolate.jailUID 9999999999 is past 4294967294"},
 	} {

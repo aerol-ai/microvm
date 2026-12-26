@@ -40,6 +40,25 @@ func TestIsolateJailUser(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// The #2363 review's cases: another user in the jail's group by its
+	// primary gid (X1) or by the group's list (X2), and a jail gid that
+	// only a group has (C9).
+	jailUser := "sandboxd-isolate:x:61001:61001::/nonexistent:/usr/sbin/nologin"
+	x1 := hostuser.Files{Users: filepath.Join(dir, "x1-passwd"), Groups: filepath.Join(dir, "x1-group")}
+	x2 := hostuser.Files{Users: filepath.Join(dir, "x2-passwd"), Groups: filepath.Join(dir, "x2-group")}
+	c9 := hostuser.Files{Users: filepath.Join(dir, "c9-passwd"), Groups: filepath.Join(dir, "c9-group")}
+	for path, lines := range map[string][]string{
+		x1.Users:  {jailUser, "aerolvm-egress:x:996:61001::/nonexistent:/usr/sbin/nologin"},
+		x1.Groups: {"sandboxd-isolate:x:61001:"},
+		x2.Users:  {jailUser, "aerolvm-egress:x:996:996::/nonexistent:/usr/sbin/nologin"},
+		x2.Groups: {"aerolvm-egress:x:996:", "sandboxd-isolate:x:61001:aerolvm-egress"},
+		c9.Users:  {"root:x:0:0:root:/root:/bin/bash"},
+		c9.Groups: {"root:x:0:", "other:x:61001:"},
+	} {
+		if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if prodIsolateUserFiles != hostuser.HostFiles() {
 		t.Fatalf("sandboxd reads %+v, want %+v", prodIsolateUserFiles, hostuser.HostFiles())
 	}
@@ -54,7 +73,7 @@ func TestIsolateJailUser(t *testing.T) {
 		files   hostuser.Files
 		env     map[string]string
 		want    string // "" loads
-		wantUID int
+		wantUID int64
 	}{
 		{name: "the default is a system id of its own", files: host, env: jail, wantUID: DefaultIsolateJailID},
 		{name: "the installer's nologin user", files: host, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_UID": "998", "SB_ISOLATE_JAIL_GID": "998"}), wantUID: 998},
@@ -101,7 +120,17 @@ func TestIsolateJailUser(t *testing.T) {
 		{name: "another system user's ids", files: host, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_UID": "996", "SB_ISOLATE_JAIL_GID": "996"}),
 			want: "SB_ISOLATE_JAIL_UID=996 SB_ISOLATE_JAIL_GID=996: uid 996 is the user aerolvm-egress; gid 996 is the aerolvm-egress group. An escaped workerd would run as that user or group"},
 		{name: "another system group's gid", files: host, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_GID": "996"}),
-			want: "SB_ISOLATE_JAIL_UID=61001 SB_ISOLATE_JAIL_GID=996: gid 996 is the aerolvm-egress group. An escaped workerd"},
+			want: "SB_ISOLATE_JAIL_UID=61001 SB_ISOLATE_JAIL_GID=996: gid 996 is the aerolvm-egress group; gid 996 is the primary group of the user aerolvm-egress. " +
+				"An escaped workerd would run in that group and could read its group's files, and that group's users could open every V8 group's run folder."},
+		// Another user in the jail's group could open every V8 group's run
+		// folder (0770 to it).
+		{name: "another user's primary group is the jail's (X1)", files: x1, env: jail,
+			want: "SB_ISOLATE_JAIL_UID=61001 SB_ISOLATE_JAIL_GID=61001: gid 61001 is the primary group of the user aerolvm-egress. An escaped workerd would run in that group"},
+		{name: "the jail's group lists another user (X2)", files: x2, env: jail,
+			want: "SB_ISOLATE_JAIL_UID=61001 SB_ISOLATE_JAIL_GID=61001: the sandboxd-isolate group (gid 61001) lists the user aerolvm-egress. An escaped workerd would run in that group"},
+		// Only a group at the gid: no uid to signal or trace through.
+		{name: "only a group at the jail's gid (C9)", files: c9, env: jail,
+			want: "SB_ISOLATE_JAIL_UID=61001 SB_ISOLATE_JAIL_GID=61001: gid 61001 is the other group. An escaped workerd would run in that group and could read its group's files"},
 		// A peer moved onto the jail's default: moving the jail back cannot
 		// help, so the step names the peer's setting.
 		{name: "the WASM workers' gid moved onto the jail's default", files: host, env: mergeEnv(jail, map[string]string{"SB_WASM_WORKER_GID": "61001"}),
@@ -131,7 +160,7 @@ func TestIsolateJailUser(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Load() error = %v", err)
 			}
-			if cfg.IsolateJailUID != tc.wantUID {
+			if int64(cfg.IsolateJailUID) != tc.wantUID {
 				t.Fatalf("jail uid %d, want %d", cfg.IsolateJailUID, tc.wantUID)
 			}
 		})

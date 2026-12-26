@@ -21,8 +21,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -175,17 +177,21 @@ func shellName(shell string) string {
 // the V8 jail (scripts/install.sh, ISOLATE_JAIL_USER).
 const V8JailName = "sandboxd-isolate"
 
-// OtherNames lists each user at uid and each group at gid whose name is
-// not own. A uid or gid with another name is something else's on this
-// host, such as the egress gateway's aerolvm-egress or the mount tools'
-// user, even when Problems finds nothing wrong with it: a process that
-// escapes as it could signal and trace that user's processes and read its
-// files. No entry, or own's, is none.
-func (db DB) OtherNames(uid, gid int, own string) []string {
-	var why []string
+// OtherNames lists who else on this host has uid or gid, by a name that is
+// not own: each user at uid, each group at gid, each user whose primary
+// group is gid, and each user the group at gid lists (#2363). Such an id is
+// something else's, such as the egress gateway's aerolvm-egress or the
+// mount tools' user, even when Problems finds nothing wrong with it. A
+// process that escapes as that uid could signal and trace that user's
+// processes; one in that gid could read the group's files, and the group's
+// users could open what is shared with gid. byUID says a user at uid is
+// among them. No entry, or own's, is none.
+func (db DB) OtherNames(uid, gid int, own string) (why []string, byUID bool) {
+	named := map[string]bool{own: true}
 	for _, u := range db.Users {
-		if u.UID == uid && u.Name != own {
+		if u.UID == uid && !named[u.Name] {
 			why = append(why, fmt.Sprintf("uid %d is the user %s", uid, u.Name))
+			named[u.Name], byUID = true, true
 		}
 	}
 	for _, g := range db.Groups {
@@ -193,30 +199,73 @@ func (db DB) OtherNames(uid, gid int, own string) []string {
 			why = append(why, fmt.Sprintf("gid %d is the %s group", gid, g.Name))
 		}
 	}
-	return why
+	for _, u := range db.Users {
+		if u.GID == gid && !named[u.Name] {
+			why = append(why, fmt.Sprintf("gid %d is the primary group of the user %s", gid, u.Name))
+			named[u.Name] = true
+		}
+	}
+	for _, g := range db.Groups {
+		if g.GID != gid {
+			continue
+		}
+		for _, m := range slices.Sorted(maps.Keys(g.Members)) {
+			if !named[m] {
+				why = append(why, fmt.Sprintf("the %s group (gid %d) lists the user %s", g.Name, gid, m))
+				named[m] = true
+			}
+		}
+	}
+	return why, byUID
+}
+
+// OtherNamesHarm says what an escape could reach through the ids
+// OtherNames found: signal and trace only through a uid (byUID).
+func OtherNamesHarm(byUID bool) string {
+	if byUID {
+		return "An escaped workerd would run as that user or group, and could signal and trace its processes and read its files."
+	}
+	return "An escaped workerd would run in that group and could read its group's files, and that group's users could open every V8 group's run folder."
+}
+
+// Membership is how a user is in a group.
+type Membership struct {
+	// Words name the group and how, for a message: "the aerolvm group,
+	// which the user sandboxd is in".
+	Words string
+	// User is the user's name, Group the group's ("" when the gid has no
+	// group entry).
+	User, Group string
+	// Listed says the group lists the user by name; otherwise it is the
+	// user's primary group.
+	Listed bool
 }
 
 // GroupsOf maps each gid that a user at uid is in, by its primary gid or as
-// a member, to words naming it for a message. A process with one of these
-// gids reads what that user keeps readable to the group.
-func (db DB) GroupsOf(uid int) map[int]string {
-	in := map[int]string{}
+// a member, to how (Membership). A process with one of these gids reads
+// what that user keeps readable to the group. A primary group is named
+// before a listing of the same gid. uid is a uid_t, as the root helper
+// reads sandboxd's: compared as int64, a uid past MaxInt32 never wraps
+// onto another user on a 32-bit build.
+func (db DB) GroupsOf(uid uint32) map[int]Membership {
+	in := map[int]Membership{}
 	for _, u := range db.Users {
-		if u.UID != uid {
+		if int64(u.UID) != int64(uid) {
 			continue
 		}
 		if _, ok := in[u.GID]; !ok {
-			in[u.GID] = fmt.Sprintf("gid %d, the primary group of the user %s", u.GID, u.Name)
+			m := Membership{Words: fmt.Sprintf("gid %d, the primary group of the user %s", u.GID, u.Name), User: u.Name}
 			for _, g := range db.Groups {
 				if g.GID == u.GID {
-					in[u.GID] = fmt.Sprintf("the %s group, the primary group of the user %s", g.Name, u.Name)
+					m.Words, m.Group = fmt.Sprintf("the %s group, the primary group of the user %s", g.Name, u.Name), g.Name
 					break
 				}
 			}
+			in[u.GID] = m
 		}
 		for _, g := range db.Groups {
 			if _, ok := in[g.GID]; !ok && g.Members[u.Name] {
-				in[g.GID] = fmt.Sprintf("the %s group, which the user %s is in", g.Name, u.Name)
+				in[g.GID] = Membership{Words: fmt.Sprintf("the %s group, which the user %s is in", g.Name, u.Name), User: u.Name, Group: g.Name, Listed: true}
 			}
 		}
 	}

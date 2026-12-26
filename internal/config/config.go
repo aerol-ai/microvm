@@ -66,8 +66,8 @@ const DefaultIsolateJailID = 61001
 // MaxUnixID is the largest uid or gid a process can have: ids are 32 bits,
 // and 4294967295 is (uid_t)-1, which setresuid and setresgid read as
 // "leave this id as it is". A bigger id would load here and then fail at
-// the first drop to it.
-const MaxUnixID = 4294967294
+// the first drop to it. An int64, so it builds where int is 32 bits.
+const MaxUnixID int64 = 4294967294
 
 // isolateUserFiles are the user and group files the jail user check reads
 // (tests point it elsewhere).
@@ -138,15 +138,16 @@ func checkIsolateJailUser(uid, gid int, peers ...IsolateJailPeer) error {
 	// Ids that pass the checks above can still be another system user's,
 	// such as the egress gateway's aerolvm-egress: an escaped workerd
 	// running as it could signal or trace the gateway and get past the
-	// egress rules. Allowed: no entry (the chart's ids), or the jail's own
+	// egress rules. A user in the jail's group could open every V8 group's
+	// run folder. Allowed: no entry (the chart's ids), or the jail's own
 	// name.
-	if why := db.OtherNames(uid, gid, hostuser.V8JailName); len(why) > 0 {
+	if why, byUID := db.OtherNames(uid, gid, hostuser.V8JailName); len(why) > 0 {
 		step := "Use the " + hostuser.V8JailName + " user install.sh --with-isolate makes (with ids of its own when " + strconv.Itoa(DefaultIsolateJailID) + " is taken)"
 		if uid != DefaultIsolateJailID || gid != DefaultIsolateJailID {
 			step += fmt.Sprintf(", or leave SB_ISOLATE_JAIL_UID and SB_ISOLATE_JAIL_GID unset for their default %d", DefaultIsolateJailID)
 		}
-		return fmt.Errorf("SB_ISOLATE_JAIL_UID=%d SB_ISOLATE_JAIL_GID=%d: %s. An escaped workerd would run as that user or group, and could signal and trace its processes and read its files. "+
-			"The V8 jail's ids must be ones that no other user or group has, or %s's. %s", uid, gid, strings.Join(why, "; "), hostuser.V8JailName, step)
+		return fmt.Errorf("SB_ISOLATE_JAIL_UID=%d SB_ISOLATE_JAIL_GID=%d: %s. %s "+
+			"The V8 jail's ids must be ones that no other user or group has, or %s's. %s", uid, gid, strings.Join(why, "; "), hostuser.OtherNamesHarm(byUID), hostuser.V8JailName, step)
 	}
 	return nil
 }
@@ -3837,7 +3838,7 @@ func load(keyTool bool) (Config, error) {
 			if cfg.IsolateJailUID == 0 || cfg.IsolateJailGID == 0 {
 				return Config{}, errors.New("SB_ISOLATE_JAIL_UID/SB_ISOLATE_JAIL_GID must be non-root (> 0) when SB_ISOLATE_USE_JAIL=true")
 			}
-			if cfg.IsolateJailUID > MaxUnixID || cfg.IsolateJailGID > MaxUnixID {
+			if int64(cfg.IsolateJailUID) > MaxUnixID || int64(cfg.IsolateJailGID) > MaxUnixID {
 				return Config{}, fmt.Errorf("SB_ISOLATE_JAIL_UID/SB_ISOLATE_JAIL_GID must be at most %d (got %d/%d): no process can have a bigger id, so every V8 group would fail to start", MaxUnixID, cfg.IsolateJailUID, cfg.IsolateJailGID)
 			}
 			// The WASM workers whatever their drop setting: a worker started
