@@ -733,3 +733,55 @@ func TestWorkerEgressSpillerSharesWithTheGroup(t *testing.T) {
 		}
 	}
 }
+
+// The skip window is 5 s from the post that got no answer, on the
+// worker's clock: a record 1 ns before it ends is spilled without a post,
+// and the first one at its end is posted again. Long enough that a dead
+// port costs one 2 s timeout per window, short enough that a sandboxd that
+// comes back on the same port gets records again within 5 s.
+func TestWorkerEgressSkipWindowIsFiveSeconds(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	now := t0
+	oldNow := workerEgressNow
+	workerEgressNow = func() time.Time { return now }
+	t.Cleanup(func() { workerEgressNow = oldNow; workerEgressIngestDown.Store(nil) })
+	workerEgressIngestDown.Store(nil)
+
+	gone, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadPort := strings.TrimPrefix(gone.Addr().String(), "127.0.0.1:")
+	_ = gone.Close()
+	spill := newWorkerEgressSpiller(t.TempDir(), "n1") // not started: anything enqueued stays visible
+	job := egressAuditJob{port: deadPort, capability: "cap", spill: spill, sandboxID: "sb-1", address: "example.com:443"}
+
+	ipcFail, skipped := workerEgressIPCFail.Value(), workerEgressIngestSkipped.Value()
+	postOrSpillWorkerEgress(job) // no answer at t0: the window opens
+	if d := workerEgressIngestDown.Load(); d == nil || d.port != deadPort || !d.until.Equal(t0.Add(5*time.Second)) {
+		t.Fatalf("window after a post with no answer at %s: %+v; want port %s until %s", t0, d, deadPort, t0.Add(5*time.Second))
+	}
+	for _, tc := range []struct {
+		at         time.Duration
+		posted     bool
+		ipc, skips int64
+	}{
+		{at: 0, posted: false, ipc: 1, skips: 1},
+		{at: 5*time.Second - time.Nanosecond, posted: false, ipc: 1, skips: 2},
+		{at: 5 * time.Second, posted: true, ipc: 2, skips: 2},
+	} {
+		now = t0.Add(tc.at)
+		postOrSpillWorkerEgress(job)
+		if workerEgressIPCFail.Value()-ipcFail != tc.ipc || workerEgressIngestSkipped.Value()-skipped != tc.skips {
+			t.Fatalf("at +%s: ipc_fail +%d skipped +%d; want +%d, +%d (posted: %v)",
+				tc.at, workerEgressIPCFail.Value()-ipcFail, workerEgressIngestSkipped.Value()-skipped, tc.ipc, tc.skips, tc.posted)
+		}
+	}
+	// The post at +5 s got no answer either: the next window runs from it.
+	if d := workerEgressIngestDown.Load(); d == nil || !d.until.Equal(t0.Add(10*time.Second)) {
+		t.Fatalf("window after the retry: %+v; want until %s", d, t0.Add(10*time.Second))
+	}
+	if len(spill.ch) != 4 {
+		t.Fatalf("spilled %d records, want all 4", len(spill.ch))
+	}
+}

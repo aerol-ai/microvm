@@ -200,7 +200,7 @@ func postOrSpillWorkerEgress(job egressAuditJob) {
 		job.eventTime = time.Now().UTC()
 	}
 	post := job.port != "" && job.capability != ""
-	if post && job.spill != nil && !workerEgressIngestUp(job.port, time.Now()) {
+	if post && job.spill != nil && !workerEgressIngestUp(job.port, workerEgressNow()) {
 		// A worker with no spill folder keeps trying each post: it can
 		// only drop the record, and the ingest may be back on that port.
 		workerEgressIngestSkipped.Add(1)
@@ -222,7 +222,7 @@ func postOrSpillWorkerEgress(job egressAuditJob) {
 		if !errors.As(err, &status) {
 			// No answer at all: the ingest is gone, or on another port.
 			// A 5xx is an answer, about this record only.
-			workerEgressIngestDown.Store(&ingestDown{port: job.port, until: time.Now().Add(workerEgressIngestRetry)})
+			workerEgressIngestDown.Store(&ingestDown{port: job.port, until: workerEgressNow().Add(workerEgressIngestRetry)})
 		}
 		workerEgressIPCFail.Add(1)
 	}
@@ -306,6 +306,9 @@ type ingestDown struct {
 // with its group (privilege mode split). Tests stand it in: the engine's
 // switch is the whole process's.
 var spillSharedWithGroup = wasmengine.SharesFilesWithGroup
+
+// workerEgressNow is the clock the skip window reads. Tests stand it in.
+var workerEgressNow = time.Now
 
 // workerEgressIngestUp reports whether a post to port may try the ingest
 // at now: not within workerEgressIngestRetry of one it never answered.
