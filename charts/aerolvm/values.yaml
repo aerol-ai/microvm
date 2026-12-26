@@ -294,8 +294,13 @@ worker:
   # the runtime container; the agent mounts it read only and sees each
   # jail's run folder there, which the helper makes for it. jailUID is the
   # uid and gid each jailed workerd runs as: an id no one logs in as on the
-  # machine (sandboxd refuses 0 and the WASM workers' 61000; 1000 is the
-  # first login user on most machine images).
+  # machine. sandboxd refuses 0, the WASM workers' 61000, the Firecracker
+  # jailer's uid when Firecracker is on, and an id past 4294967294. In a pod
+  # it reads the image's users, not the machine's, so the chart refuses 1000
+  # to 60000, the ids machine images give login users (1000 is the first
+  # login user on most of them). The chart also refuses 61000, 65532
+  # (nonroot) and 65534 (nobody), which other processes run as, and
+  # firecracker.jailerUID when Firecracker is on.
   isolate:
     enabled: false
     jailUID: 61001

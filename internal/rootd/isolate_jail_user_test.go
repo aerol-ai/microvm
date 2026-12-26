@@ -57,6 +57,8 @@ func TestV8JailUserIsNoLoginUser(t *testing.T) {
 		{name: "a nologin user in the docker group", files: host, env: map[string]string{"SB_ISOLATE_JAIL_UID": "997", "SB_ISOLATE_JAIL_GID": "997"},
 			want: "uid 997 is the user ci, in the docker group"},
 		{name: "the docker group's gid", files: host, env: map[string]string{"SB_ISOLATE_JAIL_GID": "999"}, want: "gid 999 is the docker group"},
+		{name: "the login user's group", files: host, env: map[string]string{"SB_ISOLATE_JAIL_GID": "1000"},
+			want: "SB_ISOLATE_JAIL_UID=61001 SB_ISOLATE_JAIL_GID=1000: gid 1000 is the group of the user ubuntu, with the login shell /bin/bash. The root helper"},
 		{name: "a user file it cannot read", files: hostuser.Files{Users: t.TempDir(), Groups: host.Groups}, want: "cannot check that it is a system user of its own"},
 		{name: "a group file it cannot read", files: hostuser.Files{Users: host.Users, Groups: t.TempDir()}, want: "cannot check that it is a system user of its own"},
 	} {
