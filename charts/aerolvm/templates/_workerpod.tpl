@@ -697,6 +697,7 @@ containers:
       {{- end }}
       {{- end }}
       - { name: SB_JAILER_CHROOT_BASE, value: /var/lib/sandboxd/jailer }
+      {{- include "aerolvm.checkJailerUID" $root }}
       - { name: SB_JAILER_UID, value: {{ $root.Values.worker.firecracker.jailerUID | quote }} }
       - { name: SB_JAILER_GID, value: {{ $root.Values.worker.firecracker.jailerUID | quote }} }
       {{- end }}

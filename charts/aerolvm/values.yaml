@@ -311,7 +311,8 @@ worker:
   # that reason. The agent image carries Firecracker, its jailer and a guest
   # kernel. Like WASM, VMs are processes sandboxd starts: the pod shares one
   # process namespace so they outlive an agent restart. jailerUID is the
-  # user each VM runs as (any unused number; nothing logs in as it).
+  # user each VM runs as (any unused number; nothing logs in as it). With
+  # WASM on, not 61000: that is the WASM workers' uid and gid.
   # backend: kvm (the default: /dev/kvm, as above) or nitro: Firecracker
   # through AWS Nitro Sandboxes on ordinary EC2 machines, no metal and no
   # nested virtualization (plans/security-gaps-m1-m4.md §4.3). A nitro pool

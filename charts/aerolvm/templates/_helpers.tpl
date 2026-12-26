@@ -635,6 +635,20 @@ and anything that is not one is refused. */ -}}
 {{- $s }}
 {{- end -}}
 
+{{- /* worker.firecracker.jailerUID is the uid and the gid every Firecracker VM
+runs as. With WASM on it may not be the WASM workers' 61000
+(config.DefaultWasmWorkerID; the chart sets no SB_WASM_WORKER_UID or
+SB_WASM_WORKER_GID): the root helper shares each VM's files with the
+jailer's group, so a worker in it could read them, and sandboxd refuses
+that at start (#2364). Refused here, at install, instead of a pod that
+never starts. From a values file the id is a float64 to Helm, which
+toString still prints as 61000. Prints nothing. */ -}}
+{{- define "aerolvm.checkJailerUID" -}}
+{{- if and .Values.worker.wasm.enabled (eq (toString .Values.worker.firecracker.jailerUID) "61000") }}
+{{- fail "worker.firecracker.jailerUID 61000 is the WASM workers' uid and gid: a WASM worker in the jailer's group could read every VM's files, and sandboxd refuses it at start. Use another id, such as the default 990" }}
+{{- end }}
+{{- end -}}
+
 {{- /* The database's WAL size limit (worker.database.walSizeLimit): the
 agent's SB_DB_WAL_SIZE_LIMIT, or nothing when it is empty, so a worker that
 leaves it alone renders as before. 0 is a value (cut the WAL back after
