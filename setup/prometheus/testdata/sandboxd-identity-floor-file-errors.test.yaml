@@ -4,8 +4,9 @@
 # a later error on the same node fires again through increase(); a disk
 # that keeps failing keeps it firing, and it clears 15 minutes after the
 # last error; each key fires on its own; a restart that drops the counter
-# does not fire. alerts_test.go runs them on this file and again on the
-# chart's copy of the rule.
+# does not fire. A new series fires for its first 15 minutes, no less,
+# and a rise of exactly 1 fires. alerts_test.go runs them on this file
+# and again on the chart's copy of the rule.
 rule_files:
   - ../sandboxd-alerts.yml
 
@@ -117,5 +118,54 @@ tests:
               description: "wk4:8080, a worker of a remote cell, failed on its identity floor file (key write), the file that keeps it from taking an older identity file after a restart. Key write: it could not write the file, or wrote it but could not sync its folder; the floor in memory is right, but a crash before the disk catches up may bring the file back one version. Key read: it cannot read the file, and refuses the answer that the cell holds no approved file. Check the disk under SB_DB_PATH."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-floor-file-errors"
       - eval_time: 110m
+        alertname: SandboxdIdentityFloorFileErrors
+        exp_alerts: []
+
+  # A new series fires for its first 15 minutes, no less. Born at 6m, it
+  # still fires at 20m, 14 minutes in; at 21m it is 15 minutes old and
+  # stops.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_identity_floor_file_errors_total{instance="wk5:8080",job="sandboxd",key="read"}'
+        values: '_x6 1x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: SandboxdIdentityFloorFileErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "wk5:8080"
+              key: read
+            exp_annotations:
+              summary: "a worker's identity floor file failed (read)"
+              description: "wk5:8080, a worker of a remote cell, failed on its identity floor file (key read), the file that keeps it from taking an older identity file after a restart. Key write: it could not write the file, or wrote it but could not sync its folder; the floor in memory is right, but a crash before the disk catches up may bring the file back one version. Key read: it cannot read the file, and refuses the answer that the cell holds no approved file. Check the disk under SB_DB_PATH."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-floor-file-errors"
+      - eval_time: 21m
+        alertname: SandboxdIdentityFloorFileErrors
+        exp_alerts: []
+
+  # A rise of exactly 1 fires. The series is at 0 for 20 minutes, then 1.
+  # From 0, increase() does not reach back past the counter's zero, so at
+  # 25m it is exactly 1: the rule must fire on any rise above 0, not only
+  # on a rise above 1.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_identity_floor_file_errors_total{instance="wk6:8080",job="sandboxd",key="write"}'
+        values: '0x19 1x20'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: SandboxdIdentityFloorFileErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "wk6:8080"
+              key: write
+            exp_annotations:
+              summary: "a worker's identity floor file failed (write)"
+              description: "wk6:8080, a worker of a remote cell, failed on its identity floor file (key write), the file that keeps it from taking an older identity file after a restart. Key write: it could not write the file, or wrote it but could not sync its folder; the floor in memory is right, but a crash before the disk catches up may bring the file back one version. Key read: it cannot read the file, and refuses the answer that the cell holds no approved file. Check the disk under SB_DB_PATH."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-floor-file-errors"
+      - eval_time: 36m
         alertname: SandboxdIdentityFloorFileErrors
         exp_alerts: []
