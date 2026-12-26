@@ -998,8 +998,12 @@ cluster:
       # The version's upgrade_from_min, from its release.json: the oldest
       # release its servers run beside. An upgrade here moves the servers
       # only, and the leader refuses one while a gateway or worker runs an
-      # older release. Set it with each new version: empty, no upgrade
-      # starts, and a Warning event says why.
+      # older release. Empty here, the published chart of each release after
+      # v0.8.0 uses its own release's value (a Chart.yaml annotation
+      # release.yml writes) when cluster.version is empty or that release.
+      # Set it yourself for v0.8.0's chart or an older one, for a chart
+      # from a checkout, or when cluster.version names another release.
+      # Empty, no upgrade starts, and a Warning event says why.
       upgradeFromMin: ""
       # A trial cell: one server, with caps on the sandbox placements and
       # the workers the whole cell takes. Set servers.count to 1 and leave
