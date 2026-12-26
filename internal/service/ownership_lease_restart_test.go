@@ -764,6 +764,14 @@ func TestPodLeaseRestartRechecksUnderTheLifecycleLock(t *testing.T) {
 				}
 			},
 			wantResult: leaseRestartChanged},
+		// A row that cannot be read again is not started blind.
+		{name: "the store fails",
+			meanwhile: func(t *testing.T, h *podLeaseHarness) {
+				if err := h.st.Close(); err != nil {
+					t.Fatalf("close the store: %v", err)
+				}
+			},
+			wantResult: leaseRestartStartFailed},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1018,8 +1026,19 @@ func TestPodLeaseEndFoundByReconcile(t *testing.T) {
 				SandboxID: "sb-ha", ContainerID: "sb-ha-0", Status: models.SandboxStatusStopped, LeaseEnded: tc.leaseEnded,
 			}}
 			ends := podLeaseEndsTotal.Value()
-			if err := h.svc.Reconcile(ctx); err != nil {
+			sink := captureAudit(h.svc)
+			h.svc.clusterMu.Lock()
+			h.svc.cluster = auditingLeaseCluster{h.lc}
+			h.svc.clusterMu.Unlock()
+			if err := h.svc.Reconcile(withAuditSubsystem(ctx, auditSubsystemReconcile)); err != nil {
 				t.Fatalf("reconcile: %v", err)
+			}
+			// The found_stopped record says why, as the docs promise; a row
+			// that did not say started gets none.
+			if tc.userStopped || tc.inError {
+				wantRecords(t, systemRecords(sink, "sb-ha"))
+			} else {
+				wantRecords(t, systemRecords(sink, "sb-ha"), auditRecord{ref: sys(systemActionFoundStopped), reason: tc.wantReason, caller: "system:reconcile"})
 			}
 			sb := getRow(t, h.st, "sb-ha")
 			if sb.Status != models.SandboxStatusStopped || sb.StatusReason != tc.wantReason {
@@ -1201,5 +1220,156 @@ func TestPodLeaseRestartKeepsFailoverWhenTheStartEventIsFirst(t *testing.T) {
 	}
 	if sb := getRow(t, h.st, "sb-ha"); sb.Status != models.SandboxStatusStarted || sb.StatusReason != models.StatusReasonFailover {
 		t.Fatalf("after the restart the row is %s/%q, want started/%q", sb.Status, sb.StatusReason, models.StatusReasonFailover)
+	}
+}
+
+// Each way the restart can fail before it starts anything ends in a result
+// that waits and retries, with no start; and a daemon with no logger still
+// keeps its books.
+func TestPodLeaseRestartErrorPaths(t *testing.T) {
+	cases := []struct {
+		name       string
+		before     func(t *testing.T, h *podLeaseHarness) (context.Context, func())
+		wantResult string
+	}{
+		{name: "the store fails at the first read",
+			before: func(t *testing.T, h *podLeaseHarness) (context.Context, func()) {
+				if err := h.st.Close(); err != nil {
+					t.Fatalf("close the store: %v", err)
+				}
+				return context.Background(), func() {}
+			},
+			wantResult: leaseRestartStartFailed},
+		{name: "the lifecycle lock stays held past the restart's deadline",
+			before: func(t *testing.T, h *podLeaseHarness) (context.Context, func()) {
+				unlock := h.svc.lifecycleLocks.lock("sb-ha")
+				ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+				return ctx, func() { cancel(); unlock() }
+			},
+			wantResult: leaseRestartBusy},
+		{name: "no pod runtime on this worker",
+			before: func(t *testing.T, h *podLeaseHarness) (context.Context, func()) {
+				h.svc.SetKubepodRuntime(nil)
+				return context.Background(), func() {}
+			},
+			wantResult: leaseRestartStartFailed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, back := leaseStoppedHarness(t)
+			h.lc.up(selfPlacement("sb-ha"))
+			if err := h.svc.confirmOwnership(context.Background(), back); err != nil {
+				t.Fatalf("read after the cut: %v", err)
+			}
+			ctx, done := tc.before(t, h)
+			defer done()
+			result, err := h.svc.restartLeaseEnded(ctx, "sb-ha")
+			if result != tc.wantResult || err == nil {
+				t.Fatalf("restart = %q, %v; want %q with an error", result, err, tc.wantResult)
+			}
+			if h.rt.startCount != 0 {
+				t.Fatalf("runtime starts = %d, want 0", h.rt.startCount)
+			}
+		})
+	}
+	t.Run("no logger", func(t *testing.T) {
+		h, back := leaseStoppedHarness(t)
+		h.svc.logger = nil
+		h.lc.up(selfPlacement("sb-ha"))
+		h.rt.startErr = errors.New("kubepod: the API server is down")
+		if err := h.svc.confirmOwnership(context.Background(), back); err != nil {
+			t.Fatalf("read after the cut: %v", err)
+		}
+		if n := h.runRestarts(); n != 1 {
+			t.Fatalf("restarts = %d, want 1", n)
+		}
+		if n, wait := h.tries("sb-ha"); n != 1 || wait <= 0 {
+			t.Fatalf("count %d, wait %v; want 1 and a wait", n, wait)
+		}
+	})
+}
+
+// auditingLeaseCluster is the lease test cluster with caller records on, as
+// a cluster whose members all write them is.
+type auditingLeaseCluster struct{ *leaseCluster }
+
+func (auditingLeaseCluster) AuditCallerWritesAllowed() bool { return true }
+
+// A user's start or stop that comes between a queued try and its run drops
+// the restart's count and wait (result changed): the sandbox's next lease
+// end is a new run of tries, with no wait carried over from before.
+func TestPodLeaseRestartCountEndsWhenItsUserActs(t *testing.T) {
+	cases := []struct {
+		name string
+		act  func(t *testing.T, h *podLeaseHarness)
+	}{
+		{name: "the user starts it",
+			act: func(t *testing.T, h *podLeaseHarness) {
+				if _, err := h.svc.StartSandbox(context.Background(), "sb-ha"); err != nil {
+					t.Fatalf("start: %v", err)
+				}
+			}},
+		{name: "the user stops it, then starts it",
+			act: func(t *testing.T, h *podLeaseHarness) {
+				ctx := context.Background()
+				if _, err := h.svc.StopSandbox(ctx, "sb-ha"); err != nil {
+					t.Fatalf("stop: %v", err)
+				}
+				// The stop's own die, which the stop is waiting for.
+				if err := h.svc.handleDockerEvent(ctx, docker.DockerEvent{SandboxID: "sb-ha", ContainerID: "sb-ha-0", Action: "die", ExitCode: 143}); err != nil {
+					t.Fatalf("the stop's die: %v", err)
+				}
+				if _, err := h.svc.StartSandbox(ctx, "sb-ha"); err != nil {
+					t.Fatalf("start: %v", err)
+				}
+			}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			h, back := leaseStoppedHarness(t)
+			h.lc.up(selfPlacement("sb-ha"))
+			// A failed try: a count and a wait.
+			h.rt.startErr = errors.New("kubepod: the API server is down")
+			if err := h.svc.confirmOwnership(ctx, back); err != nil {
+				t.Fatalf("read: %v", err)
+			}
+			h.runRestarts()
+			if n, wait := h.tries("sb-ha"); n != 1 || wait <= 0 {
+				t.Fatalf("after a failed try: count %d, wait %v", n, wait)
+			}
+			// The next try is queued; the user acts before it runs.
+			h.rt.startErr = nil
+			h.pastTheWait("sb-ha")
+			if err := h.svc.confirmOwnership(ctx, time.Now()); err != nil {
+				t.Fatalf("read: %v", err)
+			}
+			tc.act(t, h)
+			changed := expvarMapValue(podLeaseRestartsTotal, leaseRestartChanged)
+			if n := h.runRestarts(); n != 1 {
+				t.Fatalf("restarts = %d, want 1", n)
+			}
+			if got := expvarMapValue(podLeaseRestartsTotal, leaseRestartChanged) - changed; got != 1 {
+				t.Fatalf("changed counted %d, want 1", got)
+			}
+			if n, _ := h.tries("sb-ha"); n != 0 {
+				t.Fatalf("after the user's action the count is %d, want no record", n)
+			}
+			// Its lease ends again: the next proven read starts it at once,
+			// and the count starts at 1.
+			if err := h.svc.handleDockerEvent(ctx, leaseEndEvent("sb-ha")); err != nil {
+				t.Fatalf("the pod's lease end: %v", err)
+			}
+			starts := h.rt.startCount
+			if err := h.svc.confirmOwnership(ctx, time.Now()); err != nil {
+				t.Fatalf("read: %v", err)
+			}
+			if n := h.runRestarts(); n != 1 || h.rt.startCount != starts+1 {
+				t.Fatalf("restarts %d, runtime starts %d; want 1 and %d", n, h.rt.startCount, starts+1)
+			}
+			if n, wait := h.tries("sb-ha"); n != 1 || wait > restartBackoff(1) {
+				t.Fatalf("after the new lease end's start: count %d, wait %v; want 1 and at most %v", n, wait, restartBackoff(1))
+			}
+		})
 	}
 }
