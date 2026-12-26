@@ -1603,7 +1603,7 @@ jobs:
           fi
 
       - name: Get AWS credentials for the mirror (GitHub OIDC, no stored keys)
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ vars.AEROLVM_MIRROR_ROLE_ARN }}
           role-session-name: release-mirror-${{ github.run_id }}
@@ -1708,7 +1708,7 @@ jobs:
           grep -E '^[0-9a-f]{64}  aerolvm-eks\.yaml$' checksums.txt | sha256sum --check --strict
 
       - name: Get AWS credentials for the mirror (GitHub OIDC, no stored keys)
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ vars.AEROLVM_MIRROR_ROLE_ARN }}
           role-session-name: release-eks-stack-${{ github.run_id }}
