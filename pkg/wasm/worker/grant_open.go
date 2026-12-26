@@ -68,7 +68,7 @@ func openGrantPath(path string, strict bool) (*os.File, error) {
 	if p == nil || !p.Worker.Enabled() {
 		name, ok := plainGrantName(path)
 		if !ok {
-			return nil, fmt.Errorf("%s: %w: not a clean path below the working folder", path, errGrantRefused)
+			return nil, refuse(reasonBadPath, "%s: %w: not a clean path below the working folder", path, errGrantRefused)
 		}
 		f, err := os.OpenFile(name, os.O_RDONLY|unix.O_NONBLOCK, 0)
 		if err != nil {
@@ -76,7 +76,7 @@ func openGrantPath(path string, strict bool) (*os.File, error) {
 		}
 		if st, err := f.Stat(); err != nil || !(st.IsDir() || st.Mode().IsRegular()) {
 			_ = f.Close()
-			return nil, fmt.Errorf("%s: not a directory or a regular file", path)
+			return nil, refuse(reasonType, "%s: not a directory or a regular file", path)
 		}
 		return f, nil
 	}
@@ -107,7 +107,7 @@ func plainGrantName(path string) (string, bool) {
 func walkOpen(path string, p GrantPolicy, strict bool) (*os.File, error) {
 	clean := filepath.Clean(path)
 	if !filepath.IsAbs(clean) {
-		return nil, fmt.Errorf("%s: %w: not absolute", path, errGrantRefused)
+		return nil, refuse(reasonBadPath, "%s: %w: not absolute", path, errGrantRefused)
 	}
 	root, rel := "/", strings.TrimPrefix(clean, "/")
 	for _, r := range p.Roots {
@@ -137,7 +137,7 @@ func walkOpen(path string, p GrantPolicy, strict bool) (*os.File, error) {
 	for i, part := range parts {
 		if part == "" || part == "." || part == ".." {
 			_ = unix.Close(fd)
-			return nil, fmt.Errorf("%s: %w: bad name %q", path, errGrantRefused, part)
+			return nil, refuse(reasonBadPath, "%s: %w: bad name %q", path, errGrantRefused, part)
 		}
 		name = filepath.Join(name, part)
 		last := i == len(parts)-1
@@ -148,9 +148,12 @@ func walkOpen(path string, p GrantPolicy, strict bool) (*os.File, error) {
 			flags |= unix.O_DIRECTORY
 		}
 		next, err := openatRetry(fd, part, flags)
+		if err != nil {
+			err = walkOpenError(fd, part, name, last, err)
+		}
 		_ = unix.Close(fd)
 		if err != nil {
-			return nil, &os.PathError{Op: "open", Path: name, Err: err}
+			return nil, err
 		}
 		fd = next
 		if !last {
@@ -176,11 +179,11 @@ func walkOpen(path string, p GrantPolicy, strict bool) (*os.File, error) {
 		}
 		if uint64(st.Nlink) != 1 || writable || strict && int(st.Uid) != os.Geteuid() {
 			_ = unix.Close(fd)
-			return nil, fmt.Errorf("%s: %w: a file the worker may change, or one with another name", path, errGrantRefused)
+			return nil, refuse(reasonWritable, "%s: %w: a file the worker may change, or one with another name", path, errGrantRefused)
 		}
 	default:
 		_ = unix.Close(fd)
-		return nil, fmt.Errorf("%s: %w: not a directory or a regular file", path, errGrantRefused)
+		return nil, refuse(reasonType, "%s: %w: not a directory or a regular file", path, errGrantRefused)
 	}
 	// clean is absolute and clean, so this is clean itself, in the form code
 	// scanning counts as checked.
@@ -199,7 +202,7 @@ func checkFolder(fd int, name string, c Confinement) error {
 		return aclUnread(name, err)
 	}
 	if writable {
-		return fmt.Errorf("%s: %w: a folder the worker can write", name, errGrantRefused)
+		return refuse(reasonWritable, "%s: %w: a folder the worker can write", name, errGrantRefused)
 	}
 	return nil
 }
@@ -222,7 +225,7 @@ func workerWritable(fd int, st unix.Stat_t, c Confinement) (bool, error) {
 
 // aclUnread is the refusal for a name whose access ACL could not be read.
 func aclUnread(name string, err error) error {
-	return fmt.Errorf("%s: %w: its access ACL could not be read: %w", name, errGrantRefused, err)
+	return refuse(reasonACLUnread, "%s: %w: its access ACL could not be read: %w", name, errGrantRefused, err)
 }
 
 // posixACLAccess is the xattr an access ACL beyond the mode bits lives in.

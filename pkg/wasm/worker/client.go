@@ -486,17 +486,19 @@ func writeGranted(conn net.Conn, env Envelope, paths []string) error {
 // writeGrantedFiles is writeGranted where the paths in strict must be files
 // root owns (snapshot files: openGrantPath).
 func writeGrantedFiles(conn net.Conn, env Envelope, paths, strict []string) error {
-	files, names := openGrantsStrict(paths, strict)
+	files, names := openGrantsStrict(env.SandboxID, paths, strict)
 	defer closeFiles(files)
 	env.FDPaths = names
 	return writeFrameFiles(conn, env, files)
 }
 
 func openGrants(paths []string) ([]*os.File, []string) {
-	return openGrantsStrict(paths, nil)
+	return openGrantsStrict("", paths, nil)
 }
 
-func openGrantsStrict(paths, strict []string) ([]*os.File, []string) {
+// openGrantsStrict opens paths for sandboxID's message. A path it does not
+// open is counted and logged (grantRefused), and left out.
+func openGrantsStrict(sandboxID string, paths, strict []string) ([]*os.File, []string) {
 	var files []*os.File
 	var names []string
 	seen := map[string]struct{}{}
@@ -512,6 +514,7 @@ func openGrantsStrict(paths, strict []string) ([]*os.File, []string) {
 		seen[path] = struct{}{}
 		f, err := openGrant(path, grantOpenTimeout, slices.Contains(strict, path))
 		if err != nil {
+			grantRefused(sandboxID, path, err)
 			continue
 		}
 		files = append(files, f)
