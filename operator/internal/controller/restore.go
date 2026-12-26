@@ -102,6 +102,9 @@ var restoreRefusals = map[string]restoreHelp{
 	// restoreCommand always passes --advertise, so this is a bug in the
 	// restore pod's command, not in the person's input.
 	restorewire.NoAdvertise: {"the restore pod gave sandboxd no --advertise, which this operator always passes: a bug. Report it with the pod's command (kubectl get pod -o yaml)", runbookBootstrap},
+	// A run again gets the same answer from the same file system, so this
+	// stops the restore instead of a new pod every 30 s.
+	restorewire.CopyNotPrivate: {"server 0's data disk does not keep POSIX owners and modes (NFS with root squash, an EFS access point, SMB), so the restore cannot keep its copy of the backup file private there. Delete the AerolCluster and server 0's claims, then make it again with a block storage class for servers.storage", runbookBootstrap},
 }
 
 // maxRefusalWhy caps what the operator copies from the restore pod's

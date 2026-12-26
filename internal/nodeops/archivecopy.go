@@ -52,6 +52,21 @@ func (c *archiveCopy) close() {
 	}
 }
 
+// errNotPrivate: the copy's folder, which the restore just made 0700, is
+// another user's or open to group or others. On a POSIX file system that
+// is a folder put in its place; more often it is a file system that keeps
+// no POSIX owners or modes (NFS with root squash, an EFS access point, SMB,
+// FAT). A run again gets the same answer, so the bootstrap refuses with a
+// code (RefusedCopyNotPrivate), and the operator stops, not retries.
+type errNotPrivate struct {
+	dir       string
+	uid, mode uint32
+}
+
+func (e *errNotPrivate) Error() string {
+	return fmt.Sprintf("%s is not a folder only this restore can open (owner %d, mode %o): the restore keeps its copy of the archive there, private, which needs a file system that keeps POSIX owners and modes (not NFS with root squash, an EFS access point, SMB or FAT)", e.dir, e.uid, e.mode)
+}
+
 // errNoSpace: the target disk has no room for the copy.
 type errNoSpace struct {
 	dir        string
@@ -151,7 +166,7 @@ func openUnlinked(dir string) (*os.File, error) {
 		return nil, fmt.Errorf("stat %s: %w", dir, err)
 	}
 	if int(st.Uid) != geteuid() || st.Mode&0o077 != 0 {
-		return nil, fmt.Errorf("%s is not a folder only this restore can open (owner %d, mode %o)", dir, st.Uid, st.Mode&0o777)
+		return nil, &errNotPrivate{dir: dir, uid: st.Uid, mode: uint32(st.Mode & 0o777)}
 	}
 	const name = "archive"
 	fd, err := unix.Openat(d, name, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)

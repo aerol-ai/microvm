@@ -92,6 +92,10 @@ const (
 	// RefusedNoSpace: the target disk has no room for the one copy of the
 	// archive the bootstrap reads (copyArchive). The fix is room.
 	RefusedNoSpace = restorewire.NoSpace
+	// RefusedCopyNotPrivate: the folder for that copy is not this user's
+	// alone (errNotPrivate), mostly a file system with no POSIX owners or
+	// modes. The fix is a disk with a POSIX file system.
+	RefusedCopyNotPrivate = restorewire.CopyNotPrivate
 	// RefusedNoAdvertise: a run in a pod the Kubernetes operator made had
 	// no --advertise (noAdvertiseInPod). The fix is the flag.
 	RefusedNoAdvertise = restorewire.NoAdvertise
@@ -269,10 +273,13 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 	// bytes scanned and restored.
 	in, err := copyArchive(o.Input, lib, o.freeSpace)
 	var full *errNoSpace
-	if errors.As(err, &full) {
+	var shared *errNotPrivate
+	switch {
+	case errors.As(err, &full):
 		return res, refuse(RefusedNoSpace, "%v", full)
-	}
-	if err != nil {
+	case errors.As(err, &shared):
+		return res, refuse(RefusedCopyNotPrivate, "%v", shared)
+	case err != nil:
 		return res, fmt.Errorf("backup archive: %w", err)
 	}
 	defer in.close()

@@ -257,6 +257,40 @@ func TestCopyArchive(t *testing.T) {
 	}
 }
 
+// A disk whose file system cannot keep the copy's folder private: a
+// bootstrap refuses with its code, so the operator stops instead of trying
+// again every 30 s; a plain restore says the same in an error. Neither
+// leaves anything. The euid seam stands in for a file system that reports
+// another owner (root squash), which a test cannot mount.
+func TestNoPrivateFolderForTheCopy(t *testing.T) {
+	geteuid = func() int { return os.Geteuid() + 1 }
+	t.Cleanup(func() { geteuid = os.Geteuid })
+	b := newCellBackup(t, cellOpts{})
+	dst := t.TempDir()
+	o := b.opts(t)
+	o.TargetRoot = dst
+	_, out, err := bootstrap(t, o)
+	var refused *RefusalError
+	if !errors.As(err, &refused) || refused.Code != RefusedCopyNotPrivate ||
+		!strings.Contains(refused.Msg, "is not a folder only this restore can open") || !strings.Contains(refused.Msg, "POSIX owners and modes") {
+		t.Fatalf("err = %v, want a refusal %s\n%s", err, RefusedCopyNotPrivate, out)
+	}
+	if got := tree(t, dst); len(got) != 1 {
+		t.Errorf("a bootstrap with no private folder left %v", got)
+	}
+
+	src := newDefaultNode(t, "SB_NODE_ID=node-a\n")
+	makeDB(t, filepath.Join(src.lib, "state.db"), "restored")
+	dst = t.TempDir()
+	_, out, err = restore(t, RestoreOptions{Input: src.backup(t, BackupOptions{}).Output, TargetRoot: dst})
+	if err == nil || errors.As(err, &refused) || !strings.Contains(err.Error(), "POSIX owners and modes") {
+		t.Fatalf("err = %v, want no private folder\n%s", err, out)
+	}
+	if got := tree(t, dst); len(got) != 1 {
+		t.Errorf("a restore with no private folder left %v", got)
+	}
+}
+
 // A disk with no room for the copy: a bootstrap refuses with its code, a
 // plain restore with an error that says so, and neither writes anything.
 func TestNoRoomForTheCopy(t *testing.T) {
@@ -338,6 +372,12 @@ func TestOpenUnlinked(t *testing.T) {
 			if tc.want != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.want) {
 					t.Fatalf("err = %v, want it to say %q", err, tc.want)
+				}
+				// The bootstrap's refusal code rides on this type: a
+				// folder not ours alone, and only that.
+				var shared *errNotPrivate
+				if errors.As(err, &shared) != (tc.want == notOurs) {
+					t.Errorf("err = %#v, errNotPrivate %v", err, tc.want == notOurs)
 				}
 				return
 			}
