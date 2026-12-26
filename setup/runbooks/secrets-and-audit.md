@@ -725,8 +725,9 @@ again on later scans. Remove the folder as root.
 ### Worker spill the drain cannot open (`"reason":"spill_unreadable"`)
 
 In privilege mode `split`, sandboxd is not root. It reads a worker's
-spill file and lock through the workers' group, which the worker gives
-them (mode 0640). It cannot open a file without that, now or later.
+spill folder, spill file and lock through the workers' group, which
+`split` gives them (folder 0770, files 0640). It cannot open one without
+that.
 
 - **A spill file it cannot open.** The drain writes one gap marker
   (`"result":"gap","reason":"spill_unreadable"`, `dropped` 1, which is a
@@ -736,20 +737,37 @@ them (mode 0640). It cannot open a file without that, now or later.
   [#2274](https://github.com/aerol-ai/microvm/issues/2274) the drain
   stopped at such a file with nothing said, and no spill file after it
   was drained.
-- **A lock it cannot open.** The drain leaves that folder and goes on to
-  the others. It logs `spill lock cannot be opened` once for the folder,
-  with the sandbox and the path. The records wait in the folder.
+- **A folder it cannot search.** This is a folder `single` made: the
+  worker's alone (0700). The drain leaves it and goes on to the others.
+  It logs `spill folder cannot be searched` once for the folder, with the
+  sandbox and the path. The records wait in the folder.
+  `aerolvm-rootd agent-folders` gives such a folder the layout `split`
+  uses before each sandboxd start. When it cannot, it logs `left a WASM
+  audit spill folder privilege mode single made` with the reason
+  (`journalctl -u sandboxd`). Fix the reason and restart sandboxd. The
+  records then drain.
+- **A lock it cannot open, in a folder it can search.** The drain leaves
+  that folder and goes on to the others. It logs `spill lock cannot be
+  opened` once for the folder, with the sandbox and the path. The records
+  wait in the folder. A restart does not help here: the folder already
+  has the layout `split` uses, and `aerolvm-rootd agent-folders` leaves
+  such a folder alone. As root, give the lock and the spill file beside
+  it read for the workers' group, with the folder from the log:
+  `chmod g+r <folder>/secrets.jsonl.lock <folder>/secrets.spill.jsonl`.
+  The drain takes the records at its next pass.
 
-`aerolvm_audit_spill_unreadable_total` counts both, the lock once per
-folder each time sandboxd starts.
+`aerolvm_audit_spill_unreadable_total` counts all three. It counts a
+folder or a lock once for each sandboxd start.
 
 Two kinds of worker make such a file:
 
-- a WASM sandbox that `single` started and that kept running after the
-  node switched to `split`. Its worker still makes files for `single`.
-  Recreate the sandbox. For a lock, restart sandboxd:
-  `aerolvm-rootd agent-folders` gives the folder the layout `split` uses
-  before sandboxd starts, and the records drain.
+- a WASM worker that `single` started and that kept running after the
+  node switched to `split`. It still makes files for `single`. In
+  `split`, neither a sandboxd restart nor a destroy stops it
+  ([#2341](https://github.com/aerol-ai/microvm/issues/2341)). As root,
+  end the processes in `/sys/fs/cgroup/aerolvm-wasm/cgroup.procs`. That
+  is the group's own list. The groups below it are `split`'s: leave them.
+  Then recreate those sandboxes.
 - a worker whose guest escaped the WASM engine and shut its own files.
   Treat it as a security event, as for a file over the cap.
 
@@ -969,7 +987,8 @@ A worker has none when:
   Its worker chose its file modes when it started, so a spill file it
   makes after the switch is one the agent cannot read: see
   [Worker spill the drain cannot open](#worker-spill-the-drain-cannot-open-reasonspill_unreadable).
-  Recreate the WASM sandboxes that were running when you switched.
+  End those workers as that section says, then recreate the WASM
+  sandboxes that were running when you switched.
 - sandboxd could not make its folder, or the root helper could not open
   it. Both log a warning that says `has no audit spill folder`, with the
   reason. The root helper warns only for the first worker it could not

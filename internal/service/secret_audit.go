@@ -256,8 +256,10 @@ type fileAuditSink struct {
 	// warned about and counted once each (removeRetiredSpill).
 	workerStuck map[string]struct{}
 	// workerLockShut names the worker folders whose lock the drain may not
-	// open, warned about and counted once each (claimSpillFrom).
-	workerLockShut map[string]struct{}
+	// open, and workerFolderShut the ones it may not search, each warned
+	// about and counted once (claimSpillFrom).
+	workerLockShut   map[string]struct{}
+	workerFolderShut map[string]struct{}
 	// workerScanEvery bounds how often the drain lists the per-worker spill
 	// folders (0: every drain); workerScanAt is the last listing and
 	// workerPending the folders it found a segment in, not yet claimed.
@@ -1243,6 +1245,21 @@ func (s *fileAuditSink) removeRetiredSpill(dir, name string) {
 	delete(s.workerStuck, name)
 }
 
+// sayWorkerShut counts and warns about a worker spill folder or lock the
+// drain may not open, once per folder for as long as sandboxd runs: the
+// drain lists the folders every second.
+func (s *fileAuditSink) sayWorkerShut(said *map[string]struct{}, label, path string, err error, msg string) {
+	if _, ok := (*said)[label]; ok {
+		return
+	}
+	if *said == nil {
+		*said = map[string]struct{}{}
+	}
+	(*said)[label] = struct{}{}
+	auditSpillUnreadableTotal.Add(1)
+	slog.Warn(msg, "folder", label, "sandbox", labelSandbox(label), "path", path, "error", err)
+}
+
 // workerSpillScanEvery is how often the drain lists the per-worker spill
 // folders. drainSpill runs before every audit event and a node keeps a
 // folder per WASM sandbox, so listing them each time would cost a stat per
@@ -1252,7 +1269,8 @@ func (s *fileAuditSink) removeRetiredSpill(dir, name string) {
 const workerSpillScanEvery = time.Second
 
 // listWorkerSpills names the worker folders under root holding a segment,
-// and every retired one (its worker is gone), so it is removed.
+// every retired one (its worker is gone), so it is removed, and every one
+// sandboxd may not search, so claimSpillFrom says so.
 func listWorkerSpills(root string) []string {
 	entries, err := os.ReadDir(root)
 	if err != nil {
@@ -1264,7 +1282,7 @@ func listWorkerSpills(root string) []string {
 			continue
 		}
 		if _, err := os.Lstat(filepath.Join(root, e.Name(), auditlog.SpillFileName)); err == nil ||
-			strings.HasPrefix(e.Name(), auditlog.WorkerSpillRetiredPrefix) {
+			errors.Is(err, os.ErrPermission) || strings.HasPrefix(e.Name(), auditlog.WorkerSpillRetiredPrefix) {
 			found = append(found, e.Name())
 		}
 	}
@@ -1275,6 +1293,17 @@ func listWorkerSpills(root string) []string {
 func (s *fileAuditSink) claimSpillFrom(dir, label, working string) (bool, error) {
 	spill := filepath.Join(dir, auditlog.SpillFileName)
 	if _, err := os.Lstat(spill); err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			// sandboxd may not search the folder: one privilege mode single
+			// made (the worker's alone, 0700) that aerolvm-rootd
+			// agent-folders has not given split's layout. That walk runs
+			// before each sandboxd start and logs why it left a folder; a
+			// restart after the cause is fixed lets these records drain.
+			// Said here too, so the folder shows in sandboxd's own log and
+			// count, not only in that start's.
+			s.sayWorkerShut(&s.workerFolderShut, label, dir, err,
+				"audit drain: a WASM worker's spill folder cannot be searched; its records wait")
+		}
 		return false, nil
 	}
 	claimed := false
@@ -1329,17 +1358,14 @@ func (s *fileAuditSink) claimSpillFrom(dir, label, working string) (bool, error)
 		// and reads through the workers' group, which this lock does not
 		// give it. Said once per folder, and the drain goes on to the next
 		// one, rather than end this round with nothing said, as it did.
-		// The records wait: aerolvm-rootd agent-folders gives a folder
-		// privilege mode single left split's layout at the next start.
-		if _, warned := s.workerLockShut[label]; !warned {
-			if s.workerLockShut == nil {
-				s.workerLockShut = map[string]struct{}{}
-			}
-			s.workerLockShut[label] = struct{}{}
-			auditSpillUnreadableTotal.Add(1)
-			slog.Warn("audit drain: a WASM worker's spill lock cannot be opened; its records wait",
-				"folder", label, "sandbox", labelSandbox(label), "path", lock, "error", err)
-		}
+		// The records wait. A restart does not free them: the folder has
+		// split's layout already (sandboxd could search it), and
+		// aerolvm-rootd agent-folders leaves such a folder alone. Such a
+		// lock is one a worker privilege mode single started made after
+		// the walk, with single's mode (0600); root giving it group read
+		// lets the drain take the records (runbook secrets-and-audit.md).
+		s.sayWorkerShut(&s.workerLockShut, label, lock, err,
+			"audit drain: a WASM worker's spill lock cannot be opened; its records wait")
 		return false, nil
 	}
 	return claimed, err
@@ -1429,6 +1455,9 @@ func (s *fileAuditSink) chainUnreadSpill(working, offsetPath string, size int64,
 	}
 	return strings.TrimSpace(string(label)), nil
 }
+
+// openSpillSegment opens the working segment; a test makes it fail.
+var openSpillSegment = os.Open
 
 // dropUnreadableSpill stands one gap in for a worker segment the drain may
 // not open, and removes it. In privilege mode split sandboxd is not root:
@@ -1563,8 +1592,12 @@ func (s *fileAuditSink) drainSpill() bool {
 		}
 		start = claimed
 	}
-	f, err := os.Open(working)
+	f, err := openSpillSegment(working)
 	if err != nil {
+		// Only a worker's segment, and only a permission error, is shut for
+		// good. Any other error (EMFILE, EIO, ...) may pass, and the daemon's
+		// own spill is sandboxd's to read: either keeps its segment, with no
+		// gap, for the next drain.
 		if errors.Is(err, os.ErrPermission) && spillFromWorker(working) {
 			return s.dropUnreadableSpill(working, offsetPath, start, claimed, err)
 		}

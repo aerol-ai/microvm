@@ -78,6 +78,12 @@ func chartGapRows() []chartGapRow {
 		{name: "WASM in extraEnv", flags: []string{"--set", "worker.extraEnv.SB_ENABLE_WASM=true"}, chart: "worker.extraEnv.SB_ENABLE_WASM"},
 		{name: "V8 isolates in extraEnv", flags: []string{"--set", "worker.extraEnv.SB_ENABLE_ISOLATE=true"}, chart: "worker.extraEnv.SB_ENABLE_ISOLATE"},
 		{name: "a helper setting in extraEnv", flags: []string{"--set", "worker.extraEnv.SB_ROOTD_AGENT_UID=1"}, chart: "worker.extraEnv.SB_ROOTD_AGENT_UID"},
+		// The WASM spill root follows SB_DB_PATH's folder; the chart makes
+		// and mounts it in /var/lib/sandboxd only (TestChartSplitSpillRoot).
+		{name: "WASM with the database moved", flags: []string{"--set", "worker.wasm.enabled=true", "--set", "worker.extraEnv.SB_DB_PATH=/data/state.db"},
+			chart: "worker.extraEnv.SB_DB_PATH"},
+		{name: "WASM with the database's folder named", flags: []string{"--set", "worker.wasm.enabled=true", "--set", "worker.extraEnv.SB_DB_PATH=/var/lib/sandboxd"},
+			chart: "worker.extraEnv.SB_DB_PATH"},
 	}...)
 }
 
@@ -934,7 +940,11 @@ func TestChartSplitSpillRoot(t *testing.T) {
 			[]string{"preflight", "split-folders", "spill-root", "workerd"}},
 		{"cluster split, WASM", append(slices.Clone(chartClusterFlags), "--set", "privilegeMode=split", "--set", "worker.wasm.enabled=true"),
 			[]string{"preflight", "split-folders", "spill-root"}},
+		{"split, WASM, the database named in its own folder", []string{"--set", "privilegeMode=split", "--set", "worker.wasm.enabled=true",
+			"--set", "worker.extraEnv.SB_DB_PATH=/var/lib/sandboxd/other.db"}, []string{"preflight", "split-folders", "spill-root"}},
 		{"split, no WASM", []string{"--set", "privilegeMode=split"}, []string{"preflight", "split-folders"}},
+		{"split, no WASM, the database moved", []string{"--set", "privilegeMode=split", "--set", "worker.extraEnv.SB_DB_PATH=/data/state.db"},
+			[]string{"preflight", "split-folders"}},
 		{"single, WASM", []string{"--set", "privilegeMode=single", "--set", "worker.wasm.enabled=true"}, []string{"preflight"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
