@@ -66,10 +66,11 @@ cluster with no id (made by an older lab). So a second state folder
 never works on the first one's clusters. When the lab cannot read a
 cluster's id (its API does not answer, for example just after Docker
 restarts), `up` stops and asks you to try again, and `down` keeps the
-cluster. `up` also stops before it
-builds anything when another process listens on one of the lab's ports
-(`BYOC_LAB_PORT_A`, `_B`, `_EDGE`, `_VARS`, `_DEX`, `_DEX2`, `_POD`), and names
-the port.
+cluster and exits non-zero. `up` also stops before it builds anything
+when another process listens on one of the lab's ports
+(`BYOC_LAB_PORT_A`, `_B`, `_EDGE`, `_VARS`, `_DEX`, `_DEX2`, `_POD`), and
+names the port. The port-forwards a run starts end with it, so the next
+`up` finds these ports free.
 
 The tokens and previews steps also run once at each B gateway pod alone,
 so `lab.txt` names the pod behind each answer. Tokens go through a

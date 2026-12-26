@@ -221,17 +221,31 @@ d = json.load(sys.stdin)
 print(eval(sys.argv[1]))' "$1"; }
 
 touch "$sd/pf.pids"
-# pf_mine <pid>: yes when <pid> is still one of the lab's port-forwards:
-# a kubectl port-forward, or a child of this shell (bash before 4 does not
-# exec the last command of a backgrounded function, so there $! is a
-# subshell running kubectl). A port-forward that ended on its own (its pod
-# was deleted) leaves its PID behind, and the system may since have given
-# that number to another process: never signal one that is not ours.
+# port_forward <a|b> <log> <kubectl args>: a kubectl port-forward in the
+# background, its PID in pf_pid and pf.pids, its output in <log>, which
+# is emptied first (a caller that waits for a line in it must not find the
+# last call's). kubectl is exec'd in a subshell of its own, so its PID is
+# kubectl itself on every bash, from the main shell and from $(...). A
+# function put in the background (ka ... &) is instead a bash that waits
+# on kubectl: the kill reaches that bash, and kubectl stays on the port,
+# where the next up's ports_free stops.
+port_forward() {
+  local c="$A"
+  [[ "$1" == b ]] && c="$B"
+  : >"$2"
+  (exec kubectl --kubeconfig "$sd/kubeconfig-$c" --context "kind-$c" "${@:3}") >>"$2" 2>&1 &
+  pf_pid=$!
+  echo "$pf_pid" >>"$sd/pf.pids"
+}
+# pf_mine <pid>: yes when <pid> is still one of the lab's kubectl
+# port-forwards. A port-forward that ended on its own (its pod was
+# deleted) leaves its PID behind, and the system may since have given that
+# number to another process: never signal one that is not ours.
 # shellcheck disable=SC2329 # run by stop_forwards, from the EXIT trap
 pf_mine() {
-  local ppid cmd
-  read -r ppid cmd < <(ps -p "$1" -o ppid= -o command= 2>/dev/null) || return 1
-  [[ "$ppid" == "$$" || " $cmd " == *" port-forward "* ]]
+  local cmd
+  cmd="$(ps -p "$1" -o command= 2>/dev/null)" || return 1
+  [[ " $cmd " == *" port-forward "* ]]
 }
 # pf_forget <pid>: takes a port-forward that has ended out of pf.pids.
 pf_forget() {
@@ -281,9 +295,8 @@ trap on_exit EXIT
 # waited for until the port answers HTTP. Only the lab's own client uses
 # it: B's pods never reach A this way.
 forward() {
-  local k="k$1" i
-  "$k" -n "${5:-$NS}" port-forward "svc/$2" "$4:$3" >"$sd/pf-$1-$2.log" 2>&1 &
-  echo $! >>"$sd/pf.pids"
+  local i
+  port_forward "$1" "$sd/pf-$1-$2.log" -n "${5:-$NS}" port-forward "svc/$2" "$4:$3"
   for i in $(seq 1 30); do
     curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$4/ready" && return 0
     sleep 1
@@ -1468,8 +1481,7 @@ b_edge_answers() { curl -sk -o /dev/null --max-time 2 --resolve "$domain:$port_e
 edge_forward() {
   local i
   b_edge_answers && return 0
-  kb -n "$NS" port-forward svc/aerolvm-gateway "$port_edge:443" >"$sd/pf-b-edge.log" 2>&1 &
-  echo $! >>"$sd/pf.pids"
+  port_forward b "$sd/pf-b-edge.log" -n "$NS" port-forward svc/aerolvm-gateway "$port_edge:443"
   for i in $(seq 1 30); do
     b_edge_answers && return 0
     sleep 1
@@ -1805,13 +1817,12 @@ netem() {
 # port-forward of its own. A B pod takes the same API token as its
 # gateways' API: its own mirror has it.
 vars() {
-  local k="k$1" pid out i
+  local pid out i
   auth "$1" || return 0
-  "$k" -n "${3:-$NS}" port-forward "pod/$2" "$port_vars:21212" >/dev/null 2>&1 &
-  pid=$!
   # In pf.pids, so a run stopped here does not leave it on port_vars, where
   # the next up's ports_free would find it.
-  echo "$pid" >>"$sd/pf.pids"
+  port_forward "$1" /dev/null -n "${3:-$NS}" port-forward "pod/$2" "$port_vars:21212"
+  pid=$pf_pid
   for i in $(seq 1 20); do
     curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$port_vars/ready" && break
     sleep 0.5
@@ -1869,16 +1880,14 @@ redact() {
 
 # at_pod <a|b> <namespace> <pod> <remote port>: a port-forward to that one
 # pod on port_pod, its pid in pod_pf, once kubectl says it listens.
-# pod_done stops it. The log is emptied here, before kubectl starts: the
-# background shell's own redirect may run after the first read below,
+# pod_done stops it. port_forward empties the log before kubectl starts:
+# the background shell's own redirect may run after the first read below,
 # which would then take the last call's "Forwarding from" line for this
 # one's.
 at_pod() {
-  local k="k$1" i
-  : >"$sd/pf-pod.log"
-  "$k" -n "$2" port-forward "pod/$3" "$port_pod:$4" >>"$sd/pf-pod.log" 2>&1 &
-  pod_pf=$!
-  echo "$pod_pf" >>"$sd/pf.pids"
+  local i
+  port_forward "$1" "$sd/pf-pod.log" -n "$2" port-forward "pod/$3" "$port_pod:$4"
+  pod_pf=$pf_pid
   for i in $(seq 1 40); do
     grep -q '^Forwarding from' "$sd/pf-pod.log" && return 0
     kill -0 "$pod_pf" 2>/dev/null || break
@@ -2703,7 +2712,7 @@ check_agentcut() {
     return 0
   fi
   ((down >= 70 && down <= 90)) || die "BYOC_LAB_AGENT_DOWN is 70-90 s (past the 60 s lease, with 30 s left for the agent's start before the 120 s grace), got $down"
-  [[ ! -e "$sd/agentcut.on" ]] || die "a killed agentcut left an agent down: run lab.sh $sd agentback"
+  [[ ! -e "$sd/agentcut.on" ]] || die "an agentcut is running on this state folder, or a killed one left an agent down: if none runs, run lab.sh $sd agentback"
   mark="agentcut-$RANDOM$RANDOM"
   s1="$(create ',"failover":{"policy":"recreate"}')" || { step 1 "agentcut: a recreate-policy sandbox (S1)" "$s1"; return 0; }
   worker="$(sb_worker "$s1")"
@@ -2920,7 +2929,7 @@ agent_back() {
 # it cannot show is this folder's. A cluster with no owner id (made
 # before the lab kept one) goes, as it always did.
 down() {
-  local c n mine theirs keep_a=0
+  local c n mine theirs keep_a=0 unread=0
   mine="$(cat "$sd/owner-id" 2>/dev/null || true)"
   rm -f "$sd/auth-a" "$sd/auth-b" "$sd/auth-b.new" "$sd/podcut-sandboxes"
   for c in "$A" "$B"; do
@@ -2928,6 +2937,7 @@ down() {
     if ! theirs="$(owner_of "$c")"; then
       echo "lab.sh: kept kind cluster $c: could not read its owner id (its API did not answer). Run down again in a minute; if it is this folder's and its API never answers, kind delete cluster --name $c" >&2
       [[ "$c" == "$A" ]] && keep_a=1
+      unread=1
       continue
     fi
     if [[ -n "$theirs" && "$theirs" != "$mine" ]]; then
@@ -2938,7 +2948,9 @@ down() {
     kind delete cluster --name "$c"
   done
   ((keep_a)) || for n in link join api; do docker rm -f "byoc-edge-$n" >/dev/null 2>&1 || true; done
-  return 0
+  # A cluster it could not read may be this folder's: down did not finish,
+  # and a script that runs down then up must not go on as if it had.
+  ((unread == 0))
 }
 
 # Sourced with a state folder and no step: the functions only.

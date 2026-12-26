@@ -81,6 +81,27 @@ exit 0`,
 	return append(env, extra...), log
 }
 
+// withForwarder puts a kubectl first on env's PATH whose port-forward
+// runs body (a bash script) and whose other calls do nothing. The real
+// kubectl's port-forward keeps running; the stand-in on byocLabEnv's
+// PATH ends at once.
+func withForwarder(t *testing.T, env []string, body string) []string {
+	t.Helper()
+	dir := t.TempDir()
+	script := "#!/bin/bash\ncase \" $* \" in *\" port-forward \"*) " + body + " ;; esac\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(dir, "kubectl"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out := make([]string, 0, len(env))
+	for _, e := range env {
+		if p, ok := strings.CutPrefix(e, "PATH="); ok {
+			e = "PATH=" + dir + string(os.PathListSeparator) + p
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
 // byocLab sources lab.sh with the state folder sd and no step, then runs
 // body in the same shell, with args as $2, $3 and on. Its EXIT trap runs
 // when body ends. It returns the output and the exit code.
@@ -221,22 +242,8 @@ func TestByocLabStopsOnlyItsOwnPortForwards(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(sd, "pf.pids"), []byte(pids), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// A child of the shell itself: under bash 3, $! of a backgrounded
-	// function is the subshell that runs kubectl, not kubectl.
-	out, code := byocLab(t, env, sd, `sleep 300 >/dev/null 2>&1 & echo $! >>"$sd/pf.pids"; echo "child=$!"`)
-	if code != 0 {
+	if out, code := byocLab(t, env, sd, `:`); code != 0 {
 		t.Fatalf("exit %d: %s", code, out)
-	}
-	m := regexp.MustCompile(`child=(\d+)`).FindStringSubmatch(out)
-	if m == nil {
-		t.Fatalf("no child pid: %s", out)
-	}
-	child, _ := strconv.Atoi(m[1])
-	t.Cleanup(func() { _ = syscall.Kill(child, syscall.SIGKILL) })
-	// The orphaned child is reaped by init, so signal 0 fails once it is
-	// gone. Polled to a deadline: a loaded machine reaps late.
-	if !waitFor(30*time.Second, func() bool { return syscall.Kill(child, 0) != nil }) {
-		t.Error("the trap left a port-forward the shell itself started running")
 	}
 	done := make(chan error, 1)
 	go func() { _, err := forward.Process.Wait(); done <- err }()
@@ -271,15 +278,95 @@ func TestByocLabStopsOnlyItsOwnPortForwards(t *testing.T) {
 	}
 }
 
+// h, as people run it: a port-forward lab.sh starts ends with the run, or
+// when the function that started it is done with it, from the main shell
+// (up's auth b and dex_reach, previews' edge_forward) and from $(...)
+// (vars). lab.sh runs from a script file here, not under bash -c as
+// byocLab runs it: under bash -c, bash 5 runs a backgrounded function's
+// last command in place of its subshell, so the kill reaches kubectl and
+// a leak does not show. In a script file, and always on bash 3, $! of a
+// backgrounded function is a bash that waits on kubectl, and killing it
+// leaves kubectl on the port. /bin/bash runs it too when it is bash 3.
+func TestByocLabForwardsEndWithTheRun(t *testing.T) {
+	shells := []string{"bash"}
+	if out, err := exec.Command("/bin/bash", "-c", "echo ${BASH_VERSINFO[0]}").Output(); err == nil && strings.TrimSpace(string(out)) == "3" {
+		shells = append(shells, "/bin/bash")
+	}
+	for _, tc := range []struct{ name, body string }{
+		{"forward, from the main shell", `curl() { [[ -s "$KPIDS" ]]; }
+like_up() { forward b aerolvm-gateways 21212 "$port_b"; }
+like_up`},
+		{"edge_forward, from the main shell", `b_edge_answers() { [[ -s "$KPIDS" ]]; }
+edge_forward`},
+		{"vars, inside $(...): ended by vars", `auth() { :; }
+curl() { [[ -s "$KPIDS" ]]; }
+out="$(vars b pod-x)"
+ended`},
+		{"at_pod: ended by pod_done", `at_pod b ns pod-x 443
+pod_done
+ended`},
+		{"at_pod: the run ends while it forwards", `at_pod b ns pod-x 443`},
+	} {
+		for _, sh := range shells {
+			t.Run(tc.name+"/"+sh, func(t *testing.T) {
+				env, _ := byocLabEnv(t)
+				env = withForwarder(t, env, `echo $$ >>"$KPIDS"; echo "Forwarding from 127.0.0.1:1 -> 2"; exec -a "kubectl port-forward fake" sleep 300`)
+				dir := t.TempDir()
+				kpids := filepath.Join(dir, "kpids")
+				script := filepath.Join(dir, "step.sh")
+				// ended: each port-forward started so far has ended (its
+				// starter waits for it), or a still-up line.
+				if err := os.WriteFile(script, []byte(`source "$1" "$2"
+ended() {
+  local p i
+  for p in $(cat "$KPIDS"); do
+    for i in $(seq 1 50); do kill -0 "$p" 2>/dev/null || continue 2; sleep 0.1; done
+    echo "still-up $p"
+  done
+}
+`+tc.body+"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				cmd := exec.Command(sh, script, byocLabScript(t), t.TempDir())
+				cmd.Env = append(env, "KPIDS="+kpids)
+				out, err := cmd.CombinedOutput()
+				b, _ := os.ReadFile(kpids)
+				var pids []int
+				for _, f := range strings.Fields(string(b)) {
+					pid, _ := strconv.Atoi(f)
+					pids = append(pids, pid)
+					t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+				}
+				if err != nil {
+					t.Fatalf("%v: %s", err, out)
+				}
+				if len(pids) == 0 {
+					t.Fatalf("no port-forward started: %s", out)
+				}
+				if strings.Contains(string(out), "still-up") {
+					t.Errorf("a port-forward outlived the function done with it:\n%s", out)
+				}
+				for _, pid := range pids {
+					// Reaped by init once the run's shell is gone; polled,
+					// as a loaded machine reaps late.
+					if !waitFor(10*time.Second, func() bool { return syscall.Kill(pid, 0) != nil }) {
+						t.Errorf("the port-forward (pid %d) still runs after the run ended: the next up's ports_free stops on it", pid)
+					}
+				}
+			})
+		}
+	}
+}
+
 // vars' own port-forward is in pf.pids while it runs, so a run stopped
 // inside vars does not leave it on port_vars (where the next up's
 // ports_free would stop), and leaves pf.pids when vars ends it.
 func TestByocLabVarsRecordsItsForward(t *testing.T) {
 	env, _ := byocLabEnv(t)
+	env = withForwarder(t, env, `exec sleep 30`)
 	sd := t.TempDir()
 	out, code := byocLab(t, env, sd, `
 auth() { :; }
-kb() { exec sleep 30; }
 curl() { cp "$sd/pf.pids" "$sd/during"; }
 vars b pod-x
 echo "after=$(tr '\n' ' ' <"$sd/pf.pids")."`)
@@ -298,24 +385,31 @@ echo "after=$(tr '\n' ' ' <"$sd/pf.pids")."`)
 // the one the last call left in pf-pod.log. The race itself (the
 // background shell truncating the log a moment after the first read)
 // cannot be made to happen on demand, so the order is pinned in the text
-// too: the log is emptied before kubectl starts, and kubectl appends.
+// too: port_forward empties the log before kubectl starts, kubectl
+// appends, and at_pod passes it pf-pod.log.
 func TestByocLabAtPodWaitsForItsOwnForward(t *testing.T) {
 	lab := readLog(t, byocLabScript(t))
-	body := lab[strings.Index(lab, "\nat_pod() {"):]
-	body = body[:strings.Index(body, "\n}\n")]
-	empty := strings.Index(body, `: >"$sd/pf-pod.log"`)
-	fwd := strings.Index(body, `port-forward "pod/$3" "$port_pod:$4" >>"$sd/pf-pod.log"`)
+	fn := func(name string) string {
+		body := lab[strings.Index(lab, "\n"+name+"() {"):]
+		return body[:strings.Index(body, "\n}\n")]
+	}
+	pf := fn("port_forward")
+	empty := strings.Index(pf, `: >"$2"`)
+	fwd := strings.Index(pf, `>>"$2" 2>&1 &`)
 	if empty < 0 || fwd < 0 || empty > fwd {
-		t.Fatalf("at_pod must empty pf-pod.log, then start kubectl appending to it:\n%s", body)
+		t.Fatalf("port_forward must empty its log, then start kubectl appending to it:\n%s", pf)
+	}
+	if body := fn("at_pod"); !strings.Contains(body, `port_forward "$1" "$sd/pf-pod.log" `) {
+		t.Fatalf("at_pod must start its port-forward through port_forward, with pf-pod.log:\n%s", body)
 	}
 
 	env, _ := byocLabEnv(t)
+	env = withForwarder(t, env, `sleep 0.5; echo "Forwarding from 127.0.0.1:31526 -> 443 (this call)"; exec sleep 30`)
 	sd := t.TempDir()
 	if err := os.WriteFile(filepath.Join(sd, "pf-pod.log"), []byte("Forwarding from 127.0.0.1:31526 -> 21212 (the last call)\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	out, code := byocLab(t, env, sd, `
-kb() { sleep 0.5; echo "Forwarding from 127.0.0.1:31526 -> 443 (this call)"; exec sleep 30; }
 at_pod b ns pod-x 443
 cat "$sd/pf-pod.log"
 pod_done`)
@@ -671,8 +765,10 @@ func TestByocLabClusterOwner(t *testing.T) {
 				t.Fatal(err)
 			}
 			out, code = byocLab(t, env, sd, `down`)
-			if code != 0 {
-				t.Fatalf("down: exit %d %s", code, out)
+			// A cluster down could not read may be this folder's: down did
+			// not finish, and says so in its exit code too.
+			if (code != 0) != tc.noAPI {
+				t.Fatalf("down: exit %d, want non-zero only when it kept a cluster it could not read: %s", code, out)
 			}
 			if tc.noAPI && !strings.Contains(out, "kept kind cluster "+name+": could not read its owner id") {
 				t.Errorf("down kept a cluster it could not read without saying why:\n%s", out)
@@ -699,16 +795,43 @@ func TestByocLabCutAndPodcutSandboxesAreTheirMakers(t *testing.T) {
 		body      string
 		cutOff    bool
 		agentBack bool // agent_back ran: the worker pod's image and the operator put back
+		agentRuns int  // when set, how many times agent_back patched the worker pod
+		agentLeft bool // agent_back failed: agentcut.on kept, and the exit says what to run
 		deletes   []string
 		bounded   bool   // each delete bounded at 20 s (the trap's: a cut-off A must not hold the exit)
 		kept      string // in the output or lab.txt
 		filesGo   bool   // cut.on and podcut-sandboxes gone after
 		fileKept  bool
 	}{
+		{name: "agentcut with agentcut.on there: refused, as another may be running",
+			body: `echo "w-pod img deploy/op 1" >"$sd/agentcut.on"; b_mode() { echo pod; }; check_agentcut`,
+			kept: "an agentcut is running on this state folder, or a killed one left an agent down"},
 		{name: "another process's cut, agent and sandboxes: left alone",
 			body: `echo reject >"$sd/cut.on"; echo "w-pod img deploy/op 1" >"$sd/agentcut.on"; echo "sb-1 sb-2" >"$sd/podcut-sandboxes"`, fileKept: true},
 		{name: "its own agentcut: the agent and the operator put back",
 			body: `agent_taken w-pod img deploy/op 1`, agentBack: true},
+		// check_agentcut itself, stopped right after it took the agent:
+		// it must note that through agent_taken, so its exit puts it back.
+		{name: "agentcut stopped once the agent is taken: put back by its exit",
+			body: `b_mode() { echo pod; }; step() { :; }; note() { :; }
+create() { if [[ -n "${1:-}" ]]; then echo sb-1; else echo sb-2; fi; }
+sb_worker() { echo w-pod; }; run() { echo marked-42; }; sb_pods() { :; }
+field() { case "$3" in 2) echo uid ;; 4) if [[ "$2" == sb-1 ]]; then echo 60000; else echo -; fi ;; esac; }
+kb() {
+  echo "kubectl $*" >>"$STUB_LOG"
+  case "$*" in
+    *"get pod w-pod"*) echo img ;;
+    *"get deploy -l"*) echo deploy/op ;;
+    *"get deploy/op"*) echo 1 ;;
+    *"--replicas=0"*) exit 130 ;;
+  esac
+}
+check_agentcut`, agentBack: true, agentRuns: 1},
+		// A put-back that fails leaves agent_mine set: the exit tries again.
+		{name: "its own agentcut, its put-back failed: the exit tries again and says what to run",
+			body: `kb() { echo "kubectl $*" >>"$STUB_LOG"; [[ "$*" != *"patch pod"* ]]; }
+agent_taken w-pod img deploy/op 1
+agent_back || true`, agentBack: true, agentRuns: 2, agentLeft: true},
 		{name: "its own cut: taken off",
 			body: `node_ip() { echo 172.18.0.9; }; cut_on reject`, cutOff: true, filesGo: true},
 		{name: "its own sandboxes, a signal mid-podcut: deleted",
@@ -739,8 +862,15 @@ stop_forwards() { echo stop_forwards >>"$STUB_LOG"; }
 			if got := strings.Contains(calls, "patch pod w-pod") && strings.Contains(calls, "scale deploy/op --replicas=1"); got != tc.agentBack {
 				t.Errorf("agent_back ran = %v, want %v:\n%s", got, tc.agentBack, calls)
 			}
-			if _, err := os.Stat(filepath.Join(sd, "agentcut.on")); tc.agentBack && err == nil {
+			_, agentErr := os.Stat(filepath.Join(sd, "agentcut.on"))
+			if tc.agentBack && !tc.agentLeft && agentErr == nil {
 				t.Errorf("agentcut.on left after its maker put the agent back")
+			}
+			if got := strings.Count(calls, "patch pod w-pod"); tc.agentRuns > 0 && got != tc.agentRuns {
+				t.Errorf("agent_back patched the worker pod %d times, want %d:\n%s", got, tc.agentRuns, calls)
+			}
+			if tc.agentLeft && (agentErr != nil || !strings.Contains(out, "run lab.sh "+sd+" agentback")) {
+				t.Errorf("a failed put-back must keep agentcut.on and say to run agentback:\n%s", out)
 			}
 			if got := strings.Contains(calls, "-S BYOC-LAB"); got != tc.cutOff {
 				t.Errorf("cut_off ran = %v, want %v:\n%s", got, tc.cutOff, calls)
