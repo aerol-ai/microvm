@@ -105,7 +105,7 @@ The metrics:
 | `aerolvm_cluster_generation_carry_overflow_total` | node | Revoked tokens not carried because the carry was full (100,000). |
 | `aerolvm_cluster_generation_uncarried_tokens_total` | node | Carried tokens this node let work again after `aerolvm token uncarry`. |
 | `aerolvm_cluster_token_page_busy_total` | server | Token list pages refused with `503` because 32 were already being read; the node tries another server. |
-| `aerolvm_cluster_restore_holds{key}` | worker | Sandboxes this worker holds after a restore, by reason. |
+| `aerolvm_cluster_restore_holds{key}` | worker | Sandboxes this worker holds after a restore, by reason; `unproven` counts the ones it holds because the cell cannot prove them deleted. |
 | `aerolvm_cluster_restore_hold_oldest_seconds` | worker | Age of the oldest hold on this worker; 0 with none. |
 | `aerolvm_cluster_restore_hold_reports_total{key}` | worker | Held lists this worker sent to the cell (`sent`), and the ones it did not send: `store` (it could not read its holds), `version` (the cell is too old to keep them), `send` (the send failed; it tries again in 30 seconds). |
 | `aerolvm_cluster_restored_frozen_rows{key}` | server | The cell's rows from before the restore that do not fail over: `owner_gone` (their node is dead, removed or denied) and `frozen` (their node is alive). |
@@ -316,6 +316,7 @@ the cell (no `instance`) when frozen rows wait. The critical alert
    | `unknown_incarnation` | The cell places it on this worker, but one side has no copy id to compare. |
    | `owner_gone` | Only the cell has it, and its node is dead, removed or denied. |
    | `not_held` | Only the cell has it, and its node is alive but does not list it. |
+   | `unproven` | Not from a restore: see [Unproven copies held](#unproven-copies-held-sandboxdunprovencopiesheld). |
 
 2. Ask the sandbox's owner (its team) whether they still need it. A
    sandbox made after the backup may hold work that exists nowhere else.
@@ -377,4 +378,135 @@ nothing new lands while you decide: `aerolvm create-control pause
 The rows a worker holds are in its database, so they survive a restart, a
 reboot and an upgrade. Config changed after the backup (ports, domains,
 env) is lost for every sandbox the cell keeps: re-apply it.
+
+## Unproven copies held (`SandboxdUnprovenCopiesHeld`)
+
+This applies only to a remote cell. A worker came back to the cell with
+sandboxes the cell has no placement for and no record of deleting, and
+each is older than `SB_AUDIT_DELETED_GRACE` (any age when it is `0`).
+Nothing proves whether such a sandbox was deleted while the worker was
+away. A flat cluster destroys it, or with `SB_AUDIT_DELETED_GRACE=0`
+keeps it without telling anyone. A remote cell holds it for you instead,
+because there the record of a delete waits for every node that may have
+a copy (see the next section), so a missing record almost always means
+the sandbox was not deleted.
+
+The cases that are left:
+
+- The cell was at its cap of waiting records (`SB_AUDIT_DELETED_AWAIT_MAX`)
+  when the sandbox was deleted, and the record expired.
+- The sandbox was deleted before the cell kept records for its nodes.
+- A create on the worker never finished.
+
+Each held sandbox keeps running and keeps its capacity. Nothing starts,
+moves or deletes it on the cell's word, and a gateway does not route to it.
+
+1. List them:
+
+   ```
+   aerolvm unplaced list --reason unproven
+   ```
+
+2. Ask the sandbox's team whether they still need it.
+
+3. Keep or delete each one, as in
+   [Restore holds waiting](#restore-holds-waiting-sandboxdrestoreholdswaiting):
+
+   ```
+   aerolvm unplaced keep <sandbox>...
+   aerolvm unplaced delete <sandbox>...
+   ```
+
+   If the cell places this copy on this worker by now (a create that
+   finished late, for example), keep ends the hold at once: the worker
+   checks the placement with a strict read and closes the hold. Nothing
+   else checks an unproven hold again, so it waits for you until then.
+
+   The sandbox's own lifetime timer also ends the hold. The owner's
+   delete does not reach it: the owner calls a gateway, the gateway routes
+   by placement, and this copy has none.
+
+If the alert fires on many workers at once, check whether the cell is at
+its cap (`SandboxdDeleteProofsAtCap`).
+
+## Delete records waiting for nodes (`SandboxdDeleteProofsHigh`)
+
+This covers `SandboxdDeleteProofsHigh` (warning) and
+`SandboxdDeleteProofsAtCap` (critical). Both apply only to a remote cell:
+one whose servers serve the link (`SB_CLUSTER_LINK_LISTEN`).
+
+When a sandbox is deleted, the cell keeps a record of the delete. A node
+that was away during the delete needs that record when it comes back. With
+it, the node destroys its copy. Without it, the node could put the deleted
+sandbox back.
+
+In a remote cell, the record waits for each node that may still have a
+copy: the sandbox's owner, a node it moved away from, and a node that lost
+it in a failover. The record stays until each of those nodes says the copy
+is gone. `SB_AUDIT_DELETED_GRACE` and `SB_AUDIT_DELETED_INDEX_MAX` do not
+remove it while it waits. A flat cluster keeps today's rule.
+
+Each node asks for its records on every reconcile pass
+(`SB_RECONCILE_INTERVAL`, 5 minutes by default), and confirms the ones it
+has no copy of. So while the nodes are up, the count
+(`aerolvm_cluster_delete_proofs_awaiting`) stays near 0. It grows when a
+node is away and does not come back.
+
+The cell keeps at most `SB_AUDIT_DELETED_AWAIT_MAX` such records (100,000
+by default, at most 1,000,000; `aerolvm_cluster_delete_proofs_awaiting_cap`).
+Each one costs a server about 1 KiB of memory, and a snapshot copies them
+while it runs. Every server holds every waiting record, and the cap that
+applies is the leader's: it writes its value into each delete. So set the
+same value on every server, and raise it only when all of them have memory
+to spare. The cap metric and its two alerts read each server's own value:
+on a server set differently they fire too early or too late. Past the
+cap, a new delete keeps an ordinary record, which the grace and the index
+cap remove. A node that is away longer than that holds the sandbox for you
+when it returns (see
+[Unproven copies held](#unproven-copies-held-sandboxdunprovencopiesheld)),
+and one whose sandbox is younger than the grace can put it back. The
+warning fires at half the cap, the critical alert at the cap.
+
+1. Find the nodes that are away:
+
+   ```
+   aerolvm get nodes
+   ```
+
+2. Delete each node that is gone for good:
+
+   ```
+   aerolvm delete node <id>
+   ```
+
+   The cell then denies the node, so the node can never come back with a
+   copy. Its first 1,000 records stop waiting for it in the same Raft
+   write. The leader releases the rest at its next maintenance pass (at
+   most 10 minutes later), up to 100,000 a pass.
+
+3. A node that is only down for a while needs nothing: when it comes back,
+   it destroys its deleted sandboxes and confirms. Check that the count
+   falls within one reconcile pass after the node is back.
+
+If the count stays high and no node is away, a node's confirms are
+failing: see the next section.
+
+## Delete confirm failing (`SandboxdDeleteProofConfirmFailing`)
+
+A node has failed to read or confirm its delete records for over an hour.
+Nothing is lost. The records keep waiting, and the node still destroys the
+sandboxes they name. But they keep counting toward the cap (`SB_AUDIT_DELETED_AWAIT_MAX`).
+
+1. Read the node's log for
+   `cluster: could not tell the cell which deleted sandboxes this node no longer holds`.
+   The error says which step failed: the read, a local database read, or
+   the confirm.
+2. A failed read or confirm means the node cannot reach a server, or the
+   cell has no leader. Fix that first; the next pass tries again.
+3. A failed local database read means the node's own database has a
+   problem. See [backup-restore.md](backup-restore.md).
+
+`aerolvm_cluster_delete_proof_confirms_total` counts each outcome per node:
+`confirmed`, `copy_here` (the node still has that copy; its replay destroys
+it and the next pass confirms), and `failed`.
 

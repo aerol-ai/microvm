@@ -31,7 +31,7 @@ const (
 // it once per release that adds such a feature, and give the feature its
 // own constant naming the version that introduced it.
 const (
-	fsmOpsVersion              = 49
+	fsmOpsVersion              = 50
 	egressProfileFSMOpsVersion = 1 // opPutEgressProfile, opDeleteEgressProfile
 	// auditCallerFSMOpsVersion: audit records carry a hash-covered caller
 	// field (AuditCallerWritesAllowed).
@@ -136,7 +136,10 @@ const (
 // (restoreHoldReportFSMOpsVersion in restore_hold_reports.go; a
 // placeholder too); 49 is the admin's keep and delete of those rows,
 // opAdminEndFreeze and the holder's route (adminEndFreezeFSMOpsVersion
-// in unplaced_decide.go; a placeholder too).
+// in unplaced_decide.go; a placeholder too); 50 is a delete's record that
+// waits for the nodes that may hold a copy, opDelete's AwaitOwnerConfirm
+// and opConfirmDestroyed (deleteProofAwaitFSMOpsVersion in
+// delete_proof_await.go; a placeholder too).
 // Versions
 // 6 to 8 are the gates in the block above.
 

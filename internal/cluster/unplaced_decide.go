@@ -679,9 +679,12 @@ func (f *placementFSM) applyAdminEndFreezeLocked(cmd command, log *raft.Log, now
 		// incarnation: the row, its routes, its volumes and the lifetime's
 		// deleted record go in this entry, so no failover can move the row
 		// between an end of the freeze and the delete.
+		// No proposer: the admin's delete destroyed no copy, so the record
+		// waits for every node that may hold one (delete_proof_await.go).
 		del := command{Op: opDelete, SandboxID: e.SandboxID, ExpectedOwnerNodeID: p.OwnerNodeID, ExpectedOwnerNodeIDSet: true,
 			ExpectedIncarnationID: p.IncarnationID, ExpiresUnix: e.AuditExpiresUnix, AuditIndexMax: e.AuditIndexMax,
-			VolumeReclaimNodeID: e.VolumeReclaimNodeID, StampUnixNano: e.StampUnixNano}
+			VolumeReclaimNodeID: e.VolumeReclaimNodeID, StampUnixNano: e.StampUnixNano, AwaitOwnerConfirm: cmd.AwaitOwnerConfirm,
+			AuditAwaitMax: cmd.AuditAwaitMax}
 		if res := f.applyOpLocked(del, log, now); res != nil {
 			return res
 		}
@@ -712,7 +715,9 @@ func (c *Cluster) endFrozenRow(ctx context.Context, by BrakeActor, gen string, r
 	if call := ActionLogCallFrom(ctx); call != nil {
 		ev.CallID, ev.Route, ev.AssertedBy = call.ID, call.Route, call.AssertedBy
 	}
-	res, err := c.applyLeaderOnlyOp(ctx, command{Op: opAdminEndFreeze, AdminEndFreeze: &e, ActionLogStamp: c.actionLogStamp(ev, time.Now())})
+	await, awaitMax := c.awaitStamp(del)
+	res, err := c.applyLeaderOnlyOp(ctx, command{Op: opAdminEndFreeze, AdminEndFreeze: &e, ActionLogStamp: c.actionLogStamp(ev, time.Now()),
+		AwaitOwnerConfirm: await, AuditAwaitMax: awaitMax})
 	if err != nil {
 		return UnplacedDecisionRow{Outcome: UnplacedError, Error: err.Error()}
 	}

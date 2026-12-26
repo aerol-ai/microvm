@@ -139,6 +139,13 @@ const (
 	unplacedDestroyedUnproven = "destroyed_unproven"
 	unplacedKeptGraceOff      = "kept_grace_off"
 	unplacedKeptNoIncarnation = "kept_no_incarnation"
+	// unplacedHeldUnproven: a remote cell's unproven row, held for the
+	// admin (holdUnprovenLocalSandbox).
+	unplacedHeldUnproven = "held_unproven"
+	// unplacedKeptNoGeneration: a remote cell's unproven row on a node
+	// with no cell id yet, so no list to hold it in. Kept and logged; the
+	// next pass holds it.
+	unplacedKeptNoGeneration = "kept_no_generation"
 )
 
 var clusterUnplacedRows = expvar.NewMap("aerolvm_cluster_ownership_replay_unplaced_total")
@@ -185,9 +192,17 @@ func unplacedRowPlaceable(createdAt, now time.Time, grace time.Duration, soleSer
 //
 //   - SB_AUDIT_DELETED_GRACE=0 keeps no records, so every outage, however
 //     short, would count as "away longer than the grace". The row is kept
-//     and logged.
+//     and logged (a flat cluster; a remote cell holds it, below).
 //   - A row with no incarnation cannot be matched to a record, nor finalized
 //     by the cluster destroy path. It is kept and logged.
+//
+// In a remote cell an unproven row is held, not destroyed
+// (holdUnprovenLocalSandbox): there a delete's record waits for every
+// node that may hold a copy, so no record is not the evidence of a delete
+// it is in a flat cluster. That includes SB_AUDIT_DELETED_GRACE=0: a row
+// kept with no hold is in no list, and in a remote cell the operator must
+// see what the node will not decide (the coordinator's ruling on N1
+// point 1).
 //
 // A failed lookup, or a replica that has not caught up, changes nothing.
 func (s *Service) settleUnplacedRow(ctx context.Context, c cluster.Client, sb *models.Sandbox, now time.Time) (bool, error) {
@@ -202,7 +217,7 @@ func (s *Service) settleUnplacedRow(ctx context.Context, c cluster.Client, sb *m
 		return true, nil
 	}
 	switch {
-	case s.cfg.AuditDeletedGrace <= 0:
+	case s.cfg.AuditDeletedGrace <= 0 && !s.cfg.OrchestratorRemote():
 		s.keepUnplacedRow(sb, unplacedKeptGraceOff,
 			"cluster: local sandbox has no placement; SB_AUDIT_DELETED_GRACE=0 keeps no delete records, so it is neither placed nor destroyed")
 		return false, nil
@@ -211,7 +226,75 @@ func (s *Service) settleUnplacedRow(ctx context.Context, c cluster.Client, sb *m
 			"cluster: local sandbox has no placement and no incarnation to check; it is neither placed nor destroyed")
 		return false, nil
 	}
+	if s.cfg.OrchestratorRemote() {
+		return false, s.holdUnprovenLocalSandbox(ctx, c, sb, incarnationID)
+	}
 	return false, s.destroyUnplacedLocalSandbox(ctx, sb.ID, incarnationID, unplacedDestroyedUnproven)
+}
+
+// holdUnprovenLocalSandbox holds a remote cell's unproven row for the
+// admin: it shows in the unplaced list with reason unproven, keeps
+// running, and nothing cell-side starts, moves or destroys it until the
+// admin keeps or deletes it (restore_hold_decide.go). It is the
+// coordinator's rule for N1: in a remote cell a delete's record waits
+// for this node (delete_proof_await.go), so a row with no record and no
+// placement was almost never deleted while the node was away. The cases
+// left are ones only the admin can judge: a delete past
+// SB_AUDIT_DELETED_AWAIT_MAX, which keeps an ordinary record that the
+// grace removes; a delete from before the cell turned the wait on; and a
+// create that never finished. Destroying would end a live sandbox in the
+// rare case it is one; holding costs its capacity until the admin acts.
+//
+// The checks are destroyUnplacedLocalSandbox's, under the same lock: the
+// row is still this lifetime, not held by now, and a strict read of the
+// cell shows no placement. A node with no cell id has no list to show the
+// hold in; the row is kept and logged, and the next pass holds it.
+func (s *Service) holdUnprovenLocalSandbox(ctx context.Context, c cluster.Client, sb *models.Sandbox, incarnationID string) error {
+	gen := ""
+	if g, ok := c.(interface{ CellGeneration() string }); ok {
+		gen = g.CellGeneration()
+	}
+	if gen == "" {
+		s.keepUnplacedRow(sb, unplacedKeptNoGeneration,
+			"cluster: local sandbox has no placement and no delete record; this node has no cell id yet, so it is kept and held on a later pass")
+		return nil
+	}
+	unlock, err := s.lifecycleLocks.lockCtx(ctx, sb.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	current, err := s.store.Get(ctx, sb.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if s.skipCellHeld(sb.ID, cellPathUnplacedRow) {
+		return nil
+	}
+	if inc, err := s.localSandboxAuditIncarnation(ctx, current); err != nil || inc != incarnationID {
+		return err
+	}
+	placements, err := cluster.StrictPlacementsByIDs(ctx, c, []string{sb.ID})
+	if err != nil {
+		return fmt.Errorf("ownership replay of %s: confirm no placement before hold: %w", sb.ID, err)
+	}
+	if _, ok := placements[sb.ID]; ok {
+		return nil
+	}
+	opened, err := s.store.HoldUnprovenCopy(ctx, sb.ID, incarnationID, gen, time.Now())
+	if err != nil || !opened {
+		return err
+	}
+	clusterUnplacedRows.Add(unplacedHeldUnproven, 1)
+	if s.logger != nil {
+		s.logger.Warn("cluster: holding local sandbox for the admin; it has no placement, and no delete record proves it deleted",
+			"sandbox_id", sb.ID, "incarnation_id", incarnationID, "created_at", current.CreatedAt, "cell_generation", gen)
+	}
+	s.publishRestoreHolds(ctx)
+	return nil
 }
 
 func (s *Service) keepUnplacedRow(sb *models.Sandbox, outcome, message string) {

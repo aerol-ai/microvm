@@ -167,6 +167,29 @@ func TestRestoreHoldReportTick(t *testing.T) {
 // TestRestoreHoldReportCapsTheList: past the cap the list carries the count
 // and the first rows by sandbox id. A field over its bound is left out of
 // the row, not the whole list.
+// An unproven copy's hold (N1 point 1) goes in the node's held list like
+// a restore's: under the cell id it was held for, with its own reason and
+// no id it came from, so the admin sees it in aerolvm unplaced list.
+func TestRestoreHoldReportCarriesAnUnprovenCopy(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _ := newServiceRuntimeHarness(t, &recordingRuntime{})
+	seedReplayRow(t, st, "sb-old", "inc-old", time.Now().Add(-2*time.Hour))
+	if opened, err := st.HoldUnprovenCopy(ctx, "sb-old", "inc-old", genB, time.Now()); !opened || err != nil {
+		t.Fatalf("hold = %v, %v", opened, err)
+	}
+	c := newReportCluster(genB)
+	var rep restoreHoldReporter
+	svc.restoreHoldReportTick(ctx, c, &rep, time.Now())
+	sent := c.reports()
+	if len(sent) != 1 || sent[0].Generation != genB || sent[0].Total != 1 || len(sent[0].Rows) != 1 {
+		t.Fatalf("sent %+v", sent)
+	}
+	if r := sent[0].Rows[0]; r.SandboxID != "sb-old" || r.IncarnationID != "inc-old" || r.Reason != store.RestoreHoldUnproven ||
+		r.GenerationFrom != "" || !r.Running || r.HeldUnix == 0 {
+		t.Fatalf("row = %+v", r)
+	}
+}
+
 func TestRestoreHoldReportCapsTheList(t *testing.T) {
 	ctx := context.Background()
 	svc, st, _ := newServiceRuntimeHarness(t, &recordingRuntime{})

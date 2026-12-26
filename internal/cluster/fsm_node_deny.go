@@ -101,6 +101,11 @@ func (f *placementFSM) applyDenyNodeLocked(cmd command, index uint64) (any, erro
 	// once every server runs rolloutFSMOpsVersion, so an older build never
 	// sees a record this changes.
 	f.dropDeletedFromRolloutLocked(id, cmd.StampUnixNano)
+	// A deleted node never comes back to say its copies are gone, so no
+	// delete record waits for it any more (delete_proof_await.go). A record
+	// waits only once every server runs deleteProofAwaitFSMOpsVersion, so
+	// an older build never holds one this changes.
+	f.releaseAwaitsOfNodeLocked(id)
 	return nodeDenyApplyResult{Record: rec, Changed: true}, nil
 }
 
@@ -113,6 +118,14 @@ func (f *placementFSM) applyDenyNodeLocked(cmd command, index uint64) (any, erro
 func (f *placementFSM) pruneDeniedNodesLocked(stamp int64) bool {
 	changed := false
 	for id, rec := range f.deniedNodes {
+		// A deny that delete records still wait for stays until the
+		// leader's release ends those waits: only a denied node's
+		// records can be released in its name (delete_proof_await.go).
+		// Records wait only at deleteProofAwaitFSMOpsVersion, so an older
+		// build never holds one and prunes the same.
+		if _, awaited := f.auditACLAwaitByNode[id]; awaited {
+			continue
+		}
 		if rec.expiresAt() <= stamp {
 			delete(f.deniedNodes, id)
 			changed = true

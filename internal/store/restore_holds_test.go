@@ -423,6 +423,99 @@ func TestRestoreHoldsSurviveAReopen(t *testing.T) {
 
 // A store opened with a migration list that stops before 24 (only tests do
 // that) has no holds and never probes the missing table.
+// An unproven copy (N1 point 1): the replay holds a row the remote cell
+// has no placement and no delete record for. The hold goes through the
+// same set, guard and act token as a reset's, carries its own reason,
+// opens once, and never lands on a row that is gone or of another
+// lifetime.
+func TestHoldUnprovenCopy(t *testing.T) {
+	ctx := context.Background()
+	st := restoreHoldStore(t)
+	now := time.Now()
+
+	for _, tc := range []struct{ name, id, inc string }{
+		{"another lifetime", "sb-live", "inc-old"},
+		{"a destroyed row", "sb-gone", "inc-sb-gone"},
+		{"a create being undone", "sb-undo", "inc-sb-undo"},
+		{"no row", "sb-none", "inc-sb-none"},
+	} {
+		if opened, err := st.HoldUnprovenCopy(ctx, tc.id, tc.inc, "gen-a", now); opened || err != nil {
+			t.Fatalf("%s: opened=%v err=%v", tc.name, opened, err)
+		}
+	}
+	if st.holds.maybe.Load() != 0 || st.CellHeld("sb-live") {
+		t.Fatalf("a refused hold left the counter at %d", st.holds.maybe.Load())
+	}
+	for _, bad := range [][3]string{{"", "inc-sb-live", "gen-a"}, {"sb-live", " ", "gen-a"}, {"sb-live", "inc-sb-live", ""}} {
+		if _, err := st.HoldUnprovenCopy(ctx, bad[0], bad[1], bad[2], now); err == nil {
+			t.Fatalf("%q: no error", bad)
+		}
+	}
+
+	if opened, err := st.HoldUnprovenCopy(ctx, " sb-live ", "inc-sb-live", "gen-a", now); !opened || err != nil {
+		t.Fatalf("hold = %v, %v", opened, err)
+	}
+	h, ok, err := st.RestoreHoldFor(ctx, "sb-live")
+	if err != nil || !ok || h.Reason != RestoreHoldUnproven || h.State != RestoreHoldOpen || h.GenerationTo != "gen-a" ||
+		h.GenerationFrom != "" || h.IncarnationID != "inc-sb-live" {
+		t.Fatalf("hold row = %+v %v %v", h, ok, err)
+	}
+	if !st.CellHeld("sb-live") || st.holds.maybe.Load() != 1 {
+		t.Fatalf("held=%v counter=%d", st.CellHeld("sb-live"), st.holds.maybe.Load())
+	}
+	// Again, as the next replay pass would if it ran: one hold, one count,
+	// and the first hold's time kept.
+	if opened, err := st.HoldUnprovenCopy(ctx, "sb-live", "inc-sb-live", "gen-a", now.Add(time.Hour)); opened || err != nil {
+		t.Fatalf("a second hold = %v, %v", opened, err)
+	}
+	if again, _, _ := st.RestoreHoldFor(ctx, "sb-live"); !again.HeldAt.Equal(h.HeldAt) || st.holds.maybe.Load() != 1 {
+		t.Fatalf("after a second hold: %+v counter=%d", again, st.holds.maybe.Load())
+	}
+	// The release pass decides only pending holds; the list counts this one
+	// under its own reason.
+	if counts, err := st.RestoreHoldCounts(ctx); err != nil || counts[RestoreHoldUnproven] != 1 {
+		t.Fatalf("counts = %v, %v", counts, err)
+	}
+	// Only a local decision ends it.
+	if removed, err := st.DeleteLifetime(ctx, "sb-live", "inc-sb-live"); !errors.Is(err, ErrCellHeld) || removed {
+		t.Fatalf("delete without the token = %v, %v", removed, err)
+	}
+	if removed, err := st.DeleteLifetime(WithCellLocalDecision(ctx, "admin_delete"), "sb-live", "inc-sb-live"); err != nil || !removed {
+		t.Fatalf("delete with the token = %v, %v", removed, err)
+	}
+	if st.CellHeld("sb-live") || st.holds.maybe.Load() != 0 {
+		t.Fatalf("after the delete: held=%v counter=%d", st.CellHeld("sb-live"), st.holds.maybe.Load())
+	}
+
+	// A closed hold opens again for a new copy of the same id.
+	sb := sampleSandbox("sb-live")
+	sb.AuditIncarnationID = "inc-2"
+	if err := st.Create(ctx, sb); err != nil {
+		t.Fatal(err)
+	}
+	if opened, err := st.HoldUnprovenCopy(ctx, "sb-live", "inc-2", "gen-a", now); !opened || err != nil {
+		t.Fatalf("hold of a new lifetime = %v, %v", opened, err)
+	}
+	if h, _, _ := st.RestoreHoldFor(ctx, "sb-live"); h.State != RestoreHoldOpen || h.CloseReason != "" || h.IncarnationID != "inc-2" {
+		t.Fatalf("reopened hold = %+v", h)
+	}
+
+	// Without the table nothing is held; a closed store fails the write.
+	st.restoreHoldsTable = false
+	if opened, err := st.HoldUnprovenCopy(ctx, "sb-live", "inc-2", "gen-a", now); opened || err != nil {
+		t.Fatalf("without the table = %v, %v", opened, err)
+	}
+	st.restoreHoldsTable = true
+	before := st.holds.maybe.Load()
+	_ = st.Close()
+	if _, err := st.HoldUnprovenCopy(ctx, "sb-live", "inc-2", "gen-a", now); err == nil {
+		t.Fatal("a closed store held a copy")
+	}
+	if st.holds.maybe.Load() != before {
+		t.Fatalf("a failed write moved the counter: %d, want %d", st.holds.maybe.Load(), before)
+	}
+}
+
 func TestRestoreHoldsWithoutTheTable(t *testing.T) {
 	ctx := context.Background()
 	st := restoreHoldStore(t)

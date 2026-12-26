@@ -7,7 +7,8 @@ its registration; section 6 says how it uses the same id. "The cut-off
 note" below is that lane's design note, which goes with its own PRs.
 
 - **Status.** PR A builds sections 1, 2.1 to 2.3 and 3, and the PR A
-  tests in section 4. PR B builds 2.4, 5 and 10. PR C builds 11.
+  tests in section 4. PR B builds 2.4, 5 and 10. PR C builds 11. N1
+  builds 12.
 - **Where this note and the code differ, the code is right.** The
   differences known when PR A was written are marked "Implementation"
   in place.
@@ -1764,3 +1765,58 @@ cell brake" decision.
   `unplaced`; the owner watcher ignores `restored_frozen`; the dead-owner
   pass skips the frozen check; Apply ignores `CheckRestoredFrozen`; the
   shortcut skips the per-row hold check.
+
+## 12. Delete records that wait for their nodes (N1)
+
+BYOC Phase 3 item 7 asks that a delete keep its proof until the owner
+acts. Built in `internal/cluster/delete_proof_await.go` (the cell) and
+`internal/service/delete_proof_confirm.go` (the node).
+
+- **The gap.** The proof a returning node needs is the delete record
+  (`AuditACL`). It lives `SB_AUDIT_DELETED_GRACE` (1 h), and at most
+  `SB_AUDIT_DELETED_INDEX_MAX` (100,000) are kept. A worker cut off for
+  2 h on a busy cell finds no record. A copy younger than the grace is
+  then placed again: the deleted sandbox comes back.
+- **The rule.** In a remote cell, the leader stamps each `opDelete` with
+  `AwaitOwnerConfirm`. Apply then lists the nodes that may still hold a
+  copy: the owner, the orphaned owner and the owner history
+  (`opReassign` keeps the incarnation, so a node a sandbox moved away
+  from can hold the same lifetime). It leaves out the proposer, which
+  destroyed its own copy first, and nodes the cell denied. The record
+  waits for each of them, outside the grace and the cap.
+- **The confirm.** Each Reconcile pass, after the ownership replay, a
+  node reads the records that wait for it (`GET
+  /v1/cluster/internal/delete-proofs`, its mTLS identity names it) and
+  sends `opConfirmDestroyed` (op 76) for each lifetime it holds no copy
+  of. The pass never destroys anything: the replay does that, on the
+  record. When the last node leaves, the record is ordinary again with
+  its first expiry.
+- **A node that never comes back.** `aerolvm delete node` denies it.
+  `opDenyNode` takes it off its first 1,000 records; the leader releases
+  the rest in its name (op 76 marked for a denied node, which the apply
+  takes only while the node is denied), a page per write, at most 200
+  pages per maintenance tick. A deny that records wait for is not pruned.
+- **Safety cap.** `SB_AUDIT_DELETED_AWAIT_MAX`, 100,000 by default, at most
+  1,000,000; measured at about 0.9 KiB of memory each, plus the copy a
+  snapshot takes. Past it a delete keeps an ordinary record, and
+  `SandboxdDeleteProofsAtCap` fires. A warning fires at half. The
+  leader's value applies (it is stamped into each delete), while the cap
+  gauge shows each server's own, so every server must have the same value.
+- **Gates.** `fsmOpsVersion` 50. The leader sets the flag and takes the
+  confirm only at that active version; Apply ignores both below it.
+  Flat clusters keep today's rule (D11).
+- **Unproven copies in a remote cell (point 1, a PR stacked on N1).** An
+  unplaced copy older than the grace with no record is held, not
+  destroyed: a restore hold with reason `unproven`, under the cell id the
+  node answers to, made by the ownership replay after the destroy's own
+  checks (the row is this lifetime, not held, and a strict read shows no
+  placement). With N1 a missing record no longer means a delete the node
+  missed; the cases left (a delete past the cap, a delete from before the
+  gate, a create that never finished) need the admin. It shows in
+  `aerolvm unplaced list`, counts in `aerolvm_cluster_restore_holds{key=unproven}`
+  and `aerolvm_cluster_ownership_replay_unplaced_total{key=held_unproven}`,
+  and `SandboxdUnprovenCopiesHeld` fires. Keep and delete work as for any
+  hold. A later reset writes it again as pending. Flat clusters still
+  destroy it (11.7). `SB_AUDIT_DELETED_GRACE=0` holds it too in a remote
+  cell, at any age: a row kept with no hold is in no list, and there the
+  operator must see it. A flat cluster keeps it unlisted (`kept_grace_off`).

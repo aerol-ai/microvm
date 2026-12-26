@@ -134,6 +134,9 @@ var agentProposableOps = map[opCode]bool{
 	opConfirmRestoredPlacements: true,
 	// A node's held list after a restore (restore_hold_reports.go).
 	opReportRestoreHolds: true,
+	// A node's word that it holds no copy of deleted lifetimes
+	// (delete_proof_await.go).
+	opConfirmDestroyed: true,
 }
 
 type applyPeerCtxKey struct{}
@@ -258,6 +261,16 @@ func (c *Cluster) stampProposal(payload []byte, cmd command, sender string, serv
 	// sender's certificate, never the sender's (action_log_proposer.go).
 	if p := c.proposerFor(cmd, sender, server); p != cmd.Proposer {
 		cmd.Proposer, changed = p, true
+	}
+	// Whether a delete's record waits for the nodes that may hold a copy is
+	// the leader's word too (delete_proof_await.go): a sender could ask to
+	// keep records forever, or to drop the proof a cut-off node needs. Only
+	// opDelete reads it here; opAdminEndFreeze is never forwarded, and the
+	// leader's unplaced route sets it there itself (endFrozenRow).
+	if cmd.Op != opAdminEndFreeze {
+		if v, max := c.awaitStamp(cmd.Op == opDelete); v != cmd.AwaitOwnerConfirm || max != cmd.AuditAwaitMax {
+			cmd.AwaitOwnerConfirm, cmd.AuditAwaitMax, changed = v, max, true
+		}
 	}
 	if !changed {
 		return payload, cmd, nil
@@ -553,6 +566,13 @@ func peerMayPropose(role, sender string, cmd command, st proposalState) bool {
 		// A node sends only its own list (11.4): a list in another node's
 		// name would hide or invent that node's holds in the admin's list.
 		return cmd.RestoreHoldReport != nil && is(cmd.RestoreHoldReport.NodeID)
+	case opConfirmDestroyed:
+		// A node speaks only for its own copies: a confirm in another
+		// node's name would end the proof that node needs to destroy a
+		// deleted sandbox it still runs.
+		// ForDenied is the leader's release of a deleted node's records,
+		// never a peer's.
+		return cmd.DestroyedConfirm != nil && is(cmd.DestroyedConfirm.NodeID) && !cmd.DestroyedConfirm.ForDenied
 	case opClaimVolumeReclaim:
 		if !is(cmd.NodeID) || cmd.VolumeReclaim == nil {
 			return false

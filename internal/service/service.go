@@ -8232,6 +8232,10 @@ func (s *Service) Reconcile(ctx context.Context) error {
 	managed := mergeManagedRuntimes(listings.docker, listings.containerd, listings.kubepod, listings.firecracker, listings.wasm, listings.isolate)
 
 	s.reconcileLocalClusterOwnership(ctx, known, managed)
+	// After the replay, which destroys the copies a delete record names,
+	// tell the cell which deleted sandboxes this node no longer holds, so
+	// their records stop waiting for it (delete_proof_confirm.go).
+	s.confirmDeleteProofs(ctx)
 
 	knownIDs := make(map[string]struct{}, len(known))
 	for _, sandbox := range known {

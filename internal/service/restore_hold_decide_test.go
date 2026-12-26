@@ -332,6 +332,62 @@ func (c *onReadCluster) AuthoritativePlacementsByIDs(ctx context.Context, ids []
 // nothing is destroyed twice. With a cell row of another copy, the
 // teardown removes nothing, and the answer is gone, never destroyed
 // (#2205 review, P3-2).
+// An unproven copy's hold (N1 point 1) ends as any hold does: the admin's
+// keep, once the cell places this copy here, and the admin's delete,
+// which destroys the copy with the act token.
+func TestRestoreHoldActionOnAnUnprovenCopy(t *testing.T) {
+	ctx := context.Background()
+	rt := &recordingRuntime{}
+	svc, st, _ := newServiceRuntimeHarness(t, rt)
+	svc.cfg.EnableCluster = true
+	svc.cfg.ClusterOrchestratorRemote = true
+	svc.cfg.AuditDeletedGrace = time.Hour
+	c := newDeletedLifecycleCluster(nil)
+	c.gen = genB
+	svc.AttachCluster(c)
+	old := time.Now().Add(-2 * time.Hour)
+	for _, id := range []string{"sb-keep", "sb-drop"} {
+		seedReplayRow(t, st, id, "inc-"+id, old)
+		if opened, err := st.HoldUnprovenCopy(ctx, id, "inc-"+id, genB, time.Now()); !opened || err != nil {
+			t.Fatalf("hold %s = %v, %v", id, opened, err)
+		}
+	}
+	act := func(action, id string) cluster.RestoreHoldActionResult {
+		t.Helper()
+		res, err := svc.RestoreHoldAction(ctx, cluster.RestoreHoldAction{Action: action, SandboxID: id, IncarnationID: "inc-" + id,
+			Generation: genB, CallID: "call-" + action + "-" + id, Actor: "Ana (tok_1)", ActorKind: "token"})
+		if err != nil {
+			t.Fatalf("%s %s: %v", action, id, err)
+		}
+		return res
+	}
+	if res := act(cluster.RestoreHoldActionView, "sb-keep"); res.Outcome != cluster.RestoreHoldHeld || res.View == nil ||
+		res.Hold == nil || res.Hold.Reason != store.RestoreHoldUnproven {
+		t.Fatalf("view = %+v", res)
+	}
+	// Before the cell places it, a keep ends nothing.
+	if res := act(cluster.RestoreHoldActionKept, "sb-keep"); res.Outcome != cluster.RestoreHoldNotPlaced {
+		t.Fatalf("keep before the cell places it = %+v", res)
+	}
+	c.placements["sb-keep"] = cluster.Placement{SandboxID: "sb-keep", OwnerNodeID: c.SelfNodeID(), IncarnationID: "inc-sb-keep", Version: 9}
+	if res := act(cluster.RestoreHoldActionKept, "sb-keep"); res.Outcome != cluster.RestoreHoldClosed {
+		t.Fatalf("keep = %+v", res)
+	}
+	requireHold(t, st, "sb-keep", store.RestoreHoldReleased, store.RestoreHoldReleasedAdminKeep)
+	if st.CellHeld("sb-keep") {
+		t.Fatal("a kept copy is still held")
+	}
+	if res := act(cluster.RestoreHoldActionDelete, "sb-drop"); res.Outcome != cluster.RestoreHoldDestroyed {
+		t.Fatalf("delete = %+v", res)
+	}
+	if _, err := st.Get(ctx, "sb-drop"); !errors.Is(err, store.ErrNotFound) || !slices.Contains(rt.destroyIDs, "sb-drop") {
+		t.Fatalf("the deleted copy: row %v, runtime destroyed %v", err, rt.destroyIDs)
+	}
+	if slices.Contains(rt.destroyIDs, "sb-keep") {
+		t.Fatal("the kept copy was destroyed")
+	}
+}
+
 func TestRestoreHoldDeleteLosesItsRace(t *testing.T) {
 	for name, cellRow := range map[string]*cluster.Placement{
 		"no cell row":                nil,

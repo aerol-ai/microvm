@@ -50,7 +50,9 @@ var (
 
 var (
 	// restoreHoldsGauge is the open holds by reason (pending, unplaced,
-	// placed_elsewhere, other_incarnation, unknown_incarnation).
+	// placed_elsewhere, other_incarnation, unknown_incarnation, and
+	// unproven: a remote cell's row with no placement and no delete record,
+	// held by the ownership replay).
 	restoreHoldsGauge = expvar.NewMap("aerolvm_cluster_restore_holds")
 	// restoreHoldsReleased counts the holds the pass ended, by proof.
 	restoreHoldsReleased = expvar.NewMap("aerolvm_cluster_restore_holds_released_total")
@@ -68,6 +70,7 @@ var restoreHoldReasons = []string{
 	store.RestoreHoldPlacedElsewhere,
 	store.RestoreHoldOtherIncarnation,
 	store.RestoreHoldUnknownIncarnation,
+	store.RestoreHoldUnproven,
 }
 
 // StartRestoreHoldRelease runs the release pass after each reset confirm,

@@ -12,7 +12,7 @@ import (
 )
 
 // TestCellGenerationAlertRules lints the cell generation group (BYOC Phase
-// 3 item 7): the nine alerts exist with their severities, every rule is
+// 3 item 7): the thirteen alerts exist with their severities, every rule is
 // complete, every metric it reads is registered in the Go tree, it uses
 // only the positional key label an expvar map exports and groups by
 // instance (the marker and the hold are per node), the page-at-once rules
@@ -64,6 +64,14 @@ func TestCellGenerationAlertRules(t *testing.T) {
 		// Answers with no id, refused for 15 minutes: an obsolete server,
 		// or a call that must skip the rule taking it (#2197).
 		"SandboxdCellGenerationAnswersRefused": {"critical", false},
+		// N1: delete records that wait for their nodes, at half the
+		// safety cap and at the cap, and a node whose confirms fail.
+		"SandboxdDeleteProofsHigh":          {"warning", false},
+		"SandboxdDeleteProofsAtCap":         {"critical", false},
+		"SandboxdDeleteProofConfirmFailing": {"warning", false},
+		// N1 point 1: a remote cell's worker holds sandboxes it cannot
+		// prove deleted.
+		"SandboxdUnprovenCopiesHeld": {"warning", false},
 	}
 	seen := map[string]bool{}
 	for _, g := range rules.Groups {
@@ -153,6 +161,20 @@ func TestCellGenerationAnswersRefusedAlertFires(t *testing.T) {
 	root := repoRoot(t)
 	promtool := chartTool(t, "PROMTOOL", "promtool")
 	tests := filepath.Join(root, "setup", "prometheus", "testdata", "sandboxd-cell-generation-answers.test.yaml")
+	if _, err := runTool(t, root, promtool, "test", "rules", tests); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestUnprovenCopiesHeldAlertFires runs promtool's unit tests for
+// SandboxdUnprovenCopiesHeld (testdata/sandboxd-unproven-copies.test.yaml):
+// unproven holds kept 5 minutes fire on that worker with their count; a
+// hold decided at once, and holds of another reason, do not; and the alert
+// ends once the admin decides them. A rule that reads another key fails it.
+func TestUnprovenCopiesHeldAlertFires(t *testing.T) {
+	root := repoRoot(t)
+	promtool := chartTool(t, "PROMTOOL", "promtool")
+	tests := filepath.Join(root, "setup", "prometheus", "testdata", "sandboxd-unproven-copies.test.yaml")
 	if _, err := runTool(t, root, promtool, "test", "rules", tests); err != nil {
 		t.Fatal(err)
 	}

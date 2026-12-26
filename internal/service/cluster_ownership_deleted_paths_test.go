@@ -9,6 +9,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/store"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // lookupCountingCluster records post-delete record lookups and can fail them
@@ -156,6 +157,121 @@ func TestDestroyUnplacedLocalSandboxRechecksRow(t *testing.T) {
 	}
 	if _, err := st.Get(ctx, "sb-reused"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("retried destroy left the row: %v", err)
+	}
+}
+
+// TestHoldUnprovenLocalSandboxRechecksRow: the remote cell's hold makes
+// the destroy's checks under the same lock. A row that is gone, of
+// another lifetime, or held by now is left alone; a failed lock, read or
+// write is reported for the replay's retry, and holds nothing.
+func TestHoldUnprovenLocalSandboxRechecksRow(t *testing.T) {
+	ctx := context.Background()
+	rt := &recordingRuntime{}
+	svc, st, _ := newServiceRuntimeHarness(t, rt)
+	svc.cfg.EnableCluster = true
+	svc.cfg.ClusterOrchestratorRemote = true
+	c := newDeletedLifecycleCluster(nil)
+	c.gen = "gen-a"
+	svc.AttachCluster(c)
+	seedReplayRow(t, st, "sb-reused", "inc-new", time.Now().UTC())
+	seedReplayRow(t, st, "sb-journal", "inc-journal", time.Now().UTC())
+	row := func(id string) *models.Sandbox { return &models.Sandbox{ID: id} }
+
+	if err := svc.holdUnprovenLocalSandbox(ctx, c, row("sb-missing"), "inc-missing"); err != nil {
+		t.Fatalf("missing row: %v", err)
+	}
+	if err := svc.holdUnprovenLocalSandbox(ctx, c, row("sb-reused"), "inc-old"); err != nil || st.CellHeld("sb-reused") {
+		t.Fatalf("another lifetime: err=%v held=%v", err, st.CellHeld("sb-reused"))
+	}
+	// Held by now (a cut-off grant): left to that hold.
+	if err := st.InsertCutoffJournalRow(ctx, store.CutoffJournalRow{SandboxID: "sb-journal", IncarnationID: "inc-journal", State: store.CutoffJournalPending}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.holdUnprovenLocalSandbox(ctx, c, row("sb-journal"), "inc-journal"); err != nil {
+		t.Fatalf("held row: %v", err)
+	}
+	if h, ok, _ := st.RestoreHoldFor(ctx, "sb-journal"); ok {
+		t.Fatalf("a row held by now got a second hold: %+v", h)
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := svc.holdUnprovenLocalSandbox(cancelled, c, row("sb-reused"), "inc-new"); err == nil {
+		t.Fatal("a cancelled lock wait held the row")
+	}
+	if err := svc.holdUnprovenLocalSandbox(ctx, c, row("sb-reused"), "inc-new"); err != nil || !st.CellHeld("sb-reused") {
+		t.Fatalf("hold: err=%v held=%v", err, st.CellHeld("sb-reused"))
+	}
+	if len(rt.destroyIDs) != 0 {
+		t.Fatalf("the hold destroyed: %v", rt.destroyIDs)
+	}
+
+	// A closed store: the read fails, and nothing is held.
+	seedReplayRow(t, st, "sb-late", "inc-late", time.Now().UTC())
+	_ = st.Close()
+	if err := svc.holdUnprovenLocalSandbox(ctx, c, row("sb-late"), "inc-late"); err == nil {
+		t.Fatal("a closed store held a row")
+	}
+}
+
+// TestHoldUnprovenLocalSandboxWaitsForTheLifecycleLock: the hold runs
+// under the sandbox's lifecycle lock, so it waits behind a step that holds
+// the lock (a user's delete, a start), and two replay passes that race on
+// one row open one hold between them: the second finds the row held.
+func TestHoldUnprovenLocalSandboxWaitsForTheLifecycleLock(t *testing.T) {
+	ctx := context.Background()
+	rt := &recordingRuntime{}
+	svc, st, _ := newServiceRuntimeHarness(t, rt)
+	svc.cfg.EnableCluster = true
+	svc.cfg.ClusterOrchestratorRemote = true
+	c := newDeletedLifecycleCluster(nil)
+	c.gen = "gen-a"
+	svc.AttachCluster(c)
+	seedReplayRow(t, st, "sb-race", "inc-race", time.Now().UTC())
+	before := expvarMapValue(clusterUnplacedRows, unplacedHeldUnproven)
+
+	unlock := svc.lifecycleLocks.lock("sb-race")
+	errs := make(chan error, 2)
+	for range 2 {
+		go func() {
+			errs <- svc.holdUnprovenLocalSandbox(ctx, c, &models.Sandbox{ID: "sb-race"}, "inc-race")
+		}()
+	}
+	// Both passes wait on the key: three calls hold or wait for it. A pass
+	// that ends first did not wait.
+	deadline := time.Now().Add(10 * time.Second)
+	for svc.lifecycleLocks.refs("sb-race") < 3 {
+		select {
+		case err := <-errs:
+			unlock()
+			t.Fatalf("a pass ended while another step held the lifecycle lock: err=%v held=%v", err, st.CellHeld("sb-race"))
+		default:
+		}
+		if time.Now().After(deadline) {
+			unlock()
+			t.Fatalf("the passes did not wait for the lifecycle lock: %d calls on it", svc.lifecycleLocks.refs("sb-race"))
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if st.CellHeld("sb-race") {
+		unlock()
+		t.Fatal("held while another step held the lifecycle lock")
+	}
+	unlock()
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	h, ok, err := st.RestoreHoldFor(ctx, "sb-race")
+	if err != nil || !ok || h.Reason != store.RestoreHoldUnproven || !st.CellHeld("sb-race") {
+		t.Fatalf("hold = %+v %v %v, held=%v", h, ok, err, st.CellHeld("sb-race"))
+	}
+	if got := expvarMapValue(clusterUnplacedRows, unplacedHeldUnproven) - before; got != 1 {
+		t.Fatalf("two racing passes counted %d holds, want 1", got)
+	}
+	if len(rt.destroyIDs) != 0 {
+		t.Fatalf("the hold destroyed: %v", rt.destroyIDs)
 	}
 }
 

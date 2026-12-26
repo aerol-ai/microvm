@@ -59,6 +59,18 @@ const DefaultWasmWorkerID = 61000
 // DefaultSocket, which pkg/daemon's tests pin it to).
 const DefaultRootdSocket = "/run/aerolvm-rootd/sock/root.sock"
 
+// DefaultAuditDeletedAwaitMax is SB_AUDIT_DELETED_AWAIT_MAX's default: the
+// most delete records a remote cell keeps for nodes that have not
+// confirmed their destroy. Sized so the worst case, the records plus the
+// copy a snapshot takes of them, stays under about 128 MiB of memory on
+// each server (measured in temp-benchmark/delete-proof-mem; the PR that
+// added it has the numbers).
+const DefaultAuditDeletedAwaitMax = 100_000
+
+// MaxAuditDeletedAwaitMax bounds SB_AUDIT_DELETED_AWAIT_MAX: ten times the
+// default, over 1 GiB of memory on each server at the cap.
+const MaxAuditDeletedAwaitMax = 1_000_000
+
 // Build-context unpackers (internal/runtime/containerd, plans/
 // security-gaps-m1-m4.md §3.4 Q3) each run as their own uid and gid, the
 // same number, taken from BuildContextIDCount ids starting at
@@ -2073,6 +2085,14 @@ type Config struct {
 	// evicted first. Bounds FSM memory and snapshot size regardless of delete
 	// rate. Default 100000. SB_AUDIT_DELETED_INDEX_MAX.
 	AuditDeletedIndexMax int
+	// AuditDeletedAwaitMax caps the delete records a remote cell keeps for
+	// the nodes that may still hold a copy (internal/cluster
+	// delete_proof_await.go): those records sit outside the grace and
+	// AuditDeletedIndexMax until their nodes confirm. Past the cap a delete
+	// keeps an ordinary record. The leader stamps its value into each
+	// delete, so every server applies the same cap. 0 is the default,
+	// DefaultAuditDeletedAwaitMax. SB_AUDIT_DELETED_AWAIT_MAX.
+	AuditDeletedAwaitMax int
 	// AuditRateLimitIdentity is the per-OwnerRef token rate (req/s) for
 	// GET /v1/sandboxes/{id}/audit. Security parameter (amplification bound).
 	// SB_AUDIT_RATE_LIMIT_IDENTITY. Default 10.
@@ -3096,6 +3116,7 @@ func load(keyTool bool) (Config, error) {
 		AuditExportBusTopic:           strings.TrimSpace(os.Getenv("SB_AUDIT_EXPORT_BUS_TOPIC")),
 		AuditDeletedGrace:             getEnvDuration("SB_AUDIT_DELETED_GRACE", time.Hour),
 		AuditDeletedIndexMax:          getEnvInt("SB_AUDIT_DELETED_INDEX_MAX", 100000),
+		AuditDeletedAwaitMax:          getEnvInt("SB_AUDIT_DELETED_AWAIT_MAX", DefaultAuditDeletedAwaitMax),
 		AuditRateLimitIdentity:        getEnvFloat("SB_AUDIT_RATE_LIMIT_IDENTITY", 10),
 		AuditRateLimitOperator:        getEnvFloat("SB_AUDIT_RATE_LIMIT_OPERATOR", 50),
 		AuditRateLimitNode:            getEnvFloat("SB_AUDIT_RATE_LIMIT_NODE", 50),
@@ -4027,6 +4048,9 @@ func load(keyTool bool) (Config, error) {
 	}
 	if cfg.AuditDeletedIndexMax < 0 {
 		return Config{}, errors.New("SB_AUDIT_DELETED_INDEX_MAX must be >= 0")
+	}
+	if cfg.AuditDeletedAwaitMax < 0 || cfg.AuditDeletedAwaitMax > MaxAuditDeletedAwaitMax {
+		return Config{}, fmt.Errorf("SB_AUDIT_DELETED_AWAIT_MAX must be between 0 and %d", MaxAuditDeletedAwaitMax)
 	}
 	if raw := strings.TrimSpace(os.Getenv("SB_TOKEN_MAX_TTL")); raw != "" {
 		// Parsed strictly (and with days, "90d"): a cap that silently fell
