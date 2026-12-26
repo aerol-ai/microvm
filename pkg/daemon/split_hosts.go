@@ -135,7 +135,15 @@ type splitWasmLauncher struct {
 	// cacheRoot is sandboxd's compile cache root: a worker's cache goes to
 	// the helper by its name under it (wasmruntime.CacheName).
 	cacheRoot string
+	// spillGID is the WASM worker group (SB_WASM_WORKER_GID): each
+	// worker's audit spill folder is sandboxd's, in that group
+	// (worker.SharedSpillFolder), and goes to the helper by its name.
+	spillGID int
 }
+
+// makeSpillFolder makes a worker's spill folder (worker.SharedSpillFolder);
+// tests stand it in.
+var makeSpillFolder = worker.SharedSpillFolder
 
 // wasmWorkerEnv are the worker settings sandboxd computes at run time,
 // which the helper takes from it (rootd wasmAgentEnv): none is a path.
@@ -145,6 +153,16 @@ var wasmWorkerEnv = []string{"SB_AUDIT_INGEST_PORT", "SB_EGRESS_ATTRIBUTION_ENAB
 
 func (l splitWasmLauncher) Launch(ctx context.Context, key, socketPath, cacheDir string) (hostproc.Process, error) {
 	spec := &rootdpb.WasmHostSpec{Cache: wasmruntime.CacheName(l.cacheRoot, cacheDir)}
+	// A record the worker cannot post goes to its spill folder, which the
+	// audit drain adds to the log, as in privilege mode single (#2056).
+	// Without one the worker drops it, and the ingest counts the loss.
+	if label := worker.SpillLabel(ctx, socketPath); rootpolicy.CheckWasmSpill(label) != nil {
+		slog.Warn("wasm worker has no audit spill folder: its name is not one the root helper takes", "worker", key, "spill", label)
+	} else if err := makeSpillFolder(label, l.spillGID); err == nil {
+		spec.Spill = label
+	} else if !errors.Is(err, worker.ErrNoSpillRoot) {
+		slog.Warn("wasm worker has no audit spill folder", "worker", key, "spill", label, "error", err)
+	}
 	for _, name := range wasmWorkerEnv {
 		if v := os.Getenv(name); v != "" {
 			spec.Env = append(spec.Env, name+"="+v)

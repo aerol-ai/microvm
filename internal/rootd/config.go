@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/rootpolicy"
+	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/egresspolicy"
 	"github.com/aerol-ai/microvm/pkg/gvisorpids"
@@ -937,7 +938,7 @@ func wasmHostsFromEnv(getenv func(string) string, path func(k, def string) strin
 	}
 	w := &WasmHostsConfig{
 		Binary: filepath.Clean(shim), UID: uid, GID: gid, SocketDir: socketDir, SocketGID: agentGID,
-		CacheRoot: wasmCacheRoot(getenv, path), AgentUID: agentUID, ReadyWait: 10 * time.Second,
+		CacheRoot: wasmCacheRoot(getenv, path), SpillRoot: wasmSpillRoot(path), AgentUID: agentUID, ReadyWait: 10 * time.Second,
 		Fence: rules || enterprise, OperatorFile: strings.TrimSpace(getenv("SB_EGRESS_OPERATOR_FILE")),
 	}
 	for _, name := range []string{"PATH", "TMPDIR", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR",
@@ -972,6 +973,15 @@ func wasmCacheRoot(getenv func(string) string, path func(k, def string) string) 
 		cache = path("SB_WASM_CACHE_DIR", "")
 	}
 	return filepath.Join(cache, "wazero-compile")
+}
+
+// wasmSpillRoot is the WASM workers' audit spill root as sandboxd works it
+// out (internal/service StartAuditIngestServer): auditlog.WorkerSpillDirName
+// in the audit folder beside sandboxd's database. It must be there, not in
+// a folder of the helper's: the drain moves a worker's segment into the
+// audit folder with one rename, which cannot cross file systems.
+func wasmSpillRoot(path func(k, def string) string) string {
+	return filepath.Join(filepath.Dir(path("SB_DB_PATH", defaultDBPath)), "audit", auditlog.WorkerSpillDirName)
 }
 
 // defaultMkfs4Bin is not sandboxd's /sbin/mkfs.ext4: on a host with a

@@ -210,6 +210,23 @@ func FuzzCheckBindSource(f *testing.F) {
 	})
 }
 
+// FuzzCheckWasmSpill: a name the check takes is one folder name, never a
+// path, a dot, or a retired folder's.
+func FuzzCheckWasmSpill(f *testing.F) {
+	for _, s := range []string{"sb-a", "w-0123456789abcdef", "", "..", "sb-../x", "gone-sb-a", "sb-a/b", "sb-\x00"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, name string) {
+		if CheckWasmSpill(name) != nil || name == "" {
+			return
+		}
+		if strings.ContainsAny(name, "/\x00.") || strings.HasPrefix(name, "gone-") || len(name) > 128 ||
+			!(strings.HasPrefix(name, "sb-") || strings.HasPrefix(name, "w-")) {
+			t.Fatalf("CheckWasmSpill took %q", name)
+		}
+	})
+}
+
 // layerFolder is a layer's own folder, written as a pattern rather than as
 // the checker's prefix cut.
 var layerFolder = regexp.MustCompile(`^` + regexp.QuoteMeta(layers) + `/[0-9]{1,20}/(fs|work)$`)

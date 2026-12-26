@@ -788,24 +788,54 @@ own incarnation, so it never mixes into a later lifetime's history. The
 owner check. It uses only existing fields, so the chain format and older
 verifiers are unchanged.
 
-## Egress records lost in split mode (`SandboxdAuditEgressRecordsLost`)
+## Egress records lost (`SandboxdAuditEgressRecordsLost`)
 
-In privilege mode `split` (the chart default), the root helper starts WASM
-workers without a spill folder ([#2056](https://github.com/aerol-ai/microvm/issues/2056)).
-A record the ingest answers `503` cannot be spilled, so the worker drops
-it. No gap marker is written, so the chain does not show the hole. The
-ingest knows the node's mode, and counts these records on
+A WASM worker posts each egress record to the node's audit ingest. When
+the ingest answers `503`, it could not read the sandbox's placement to
+check the record. A worker with a spill folder then keeps the record
+there, and the drain adds it to the log with an `egress_unverified`
+record. A worker with no spill folder drops it. No gap marker is written,
+so the chain does not show the hole. Each worker tells the ingest whether
+it has a spill folder, and the ingest counts the records it drops on
 `aerolvm_audit_ingest_unverified_lost_total`. This alert reads that
-counter. It never fires in single mode.
+counter.
+
+Since [#2056](https://github.com/aerol-ai/microvm/issues/2056), workers on a VM have a spill folder in both
+privilege modes. A worker has none when:
+
+- it runs on Kubernetes in privilege mode `split`. The root helper's
+  container cannot see the audit folder
+  ([#2273](https://github.com/aerol-ai/microvm/issues/2273)).
+- privilege mode `single` left its folder before the node switched to
+  `split`. sandboxd does not take that folder over
+  ([#2274](https://github.com/aerol-ai/microvm/issues/2274)). Recreate
+  the sandbox.
+- sandboxd could not make its folder, or the root helper could not open
+  it. Both log a warning that says `has no audit spill folder`, with the
+  reason. The root helper warns only for the first worker it could not
+  open a folder for since it started, so that a node where it can open
+  none (Kubernetes, above) does not log one line per worker.
+- a root helper from before #2056 started it, in privilege mode `split`.
+  It keeps having none until it starts again: when the sandbox stops and
+  starts, or is recreated.
 
 1. The loss stops when placement reads work again. Find out why they fail:
    is the link to the cell down? Is `aerolvm_audit_ingest_unverified_total`
    rising on other nodes too?
 2. Record the window, from the alert's start and end, as an evidence gap
    for the WASM sandboxes on that node. The audit log cannot show it.
-3. #2056 tracks a spill folder for split-mode workers. Until it lands, a
-   sandboxd restart while WASM workers run also loses their records in
-   split mode, and this counter does not see that loss.
+3. Find the workers with no spill folder: search the sandboxd and root
+   helper logs for `has no audit spill folder`. The root helper's log
+   names only the first one since it started. To check one worker, read
+   its settings as root: `sudo cat /proc/<pid>/environ | tr '\0' '\n' | grep SB_AUDIT_SPILL_DIR`
+   (`sudo cat`, not a `<` redirect: the shell opens a redirect as you,
+   and a worker is not dumpable, so only root can read its `environ`).
+   No line means it has no folder.
+4. A sandboxd restart leaves its WASM workers running. They post to the
+   old ingest port, where no one answers. A worker with a spill folder
+   keeps every record there, and the new sandboxd's drain adds them to
+   the log. A worker with no spill folder drops them, and this counter
+   does not see that: no request reaches the ingest.
 
 ## Fan-out failures / `failover_ready` false
 

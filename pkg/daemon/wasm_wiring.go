@@ -116,7 +116,8 @@ func wireWasmRuntime(ctx context.Context, cfg config.Config, logger *slog.Logger
 	var workerCgroup *hostproc.Cgroup
 	if hosts != nil {
 		// The helper's own cgroup for them, outside both processes.
-		supervisor.SetLauncher(splitWasmLauncher{h: hosts, kind: rootdpb.HostKind_HOST_KIND_WASM_WORKER, cacheRoot: driverCfg.CompileCacheDir})
+		supervisor.SetLauncher(splitWasmLauncher{h: hosts, kind: rootdpb.HostKind_HOST_KIND_WASM_WORKER, cacheRoot: driverCfg.CompileCacheDir,
+			spillGID: cfg.WasmWorkerGID})
 		driver.SetWorkerLister(splitWasmWorkers(hosts, cfg.RootdWasmSocketDir, logger))
 	} else {
 		// Workers run in their own cgroup, outside sandboxd's unit, so a
@@ -147,7 +148,8 @@ func wireWasmRuntime(ctx context.Context, cfg config.Config, logger *slog.Logger
 	if cfg.WasmResidentHostEnabled {
 		residentSupervisor := worker.NewSupervisor(worker.Confine(worker.DefaultResidentSpawner, confine))
 		if hosts != nil {
-			residentSupervisor.SetLauncher(splitWasmLauncher{h: hosts, kind: rootdpb.HostKind_HOST_KIND_WASM_RESIDENT, cacheRoot: driverCfg.CompileCacheDir})
+			residentSupervisor.SetLauncher(splitWasmLauncher{h: hosts, kind: rootdpb.HostKind_HOST_KIND_WASM_RESIDENT, cacheRoot: driverCfg.CompileCacheDir,
+				spillGID: cfg.WasmWorkerGID})
 		} else {
 			residentSupervisor.SetCgroup(workerCgroup)
 		}

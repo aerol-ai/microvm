@@ -10,10 +10,13 @@ import (
 
 func TestSharedModes(t *testing.T) {
 	t.Cleanup(func() { sharedWithGroup.Store(false) })
-	if sharedFileMode(0o600) != 0o600 || sharedDirMode(0o700) != 0o700 {
+	if sharedFileMode(0o600) != 0o600 || sharedDirMode(0o700) != 0o700 || SharesFilesWithGroup() {
 		t.Fatal("modes changed with sharing off")
 	}
 	ShareFilesWithGroup()
+	if !SharesFilesWithGroup() {
+		t.Fatal("sharing on is not reported")
+	}
 	for _, tc := range []struct{ in, want fs.FileMode }{{0o600, 0o660}, {0o644, 0o664}, {0o400, 0o440}, {0o200, 0o220}} {
 		if got := sharedFileMode(tc.in); got != tc.want {
 			t.Errorf("file %o -> %o, want %o", tc.in, got, tc.want)

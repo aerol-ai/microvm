@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
 	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/hostproc"
@@ -227,6 +228,10 @@ func validSpillLabel(label string) bool {
 // spillEnv names the audit spill folder in a worker's environment.
 const spillEnv = "SB_AUDIT_SPILL_DIR"
 
+// SpillDirEnv is spillEnv, for a spawner outside this package (the root
+// helper, which hands the folder over open: /proc/self/fd/<n>).
+const SpillDirEnv = spillEnv
+
 // privateSpill points a confined worker at a spill folder of its own, made
 // under the folder sandboxd named and owned by the worker uid: no worker
 // can read, change or remove another's spilled records. When the folder
@@ -256,6 +261,66 @@ func privateSpill(env []string, label string, c Confinement) []string {
 		return out
 	}
 	return append(out, spillEnv+"="+dir)
+}
+
+// SpillLabel is the name of the spill folder of the worker started under
+// ctx on socketPath: the one WithSpillLabel gave, or one named for the
+// socket. The launcher of privilege mode split passes it to the root
+// helper, which opens the folder for the worker (SharedSpillFolder).
+func SpillLabel(ctx context.Context, socketPath string) string {
+	return spillLabel(specFrom(ctx), socketPath)
+}
+
+// ErrNoSpillRoot: this sandboxd gives workers no spill folder
+// (SB_AUDIT_SPILL_DIR is unset: no audit ingest, or no data folder).
+var ErrNoSpillRoot = errors.New("no worker audit spill folder (SB_AUDIT_SPILL_DIR is unset)")
+
+// SharedSpillFolder makes the spill folder of a worker the root helper
+// starts (privilege mode split), under the folder SB_AUDIT_SPILL_DIR
+// names, which is this sandboxd's alone (0700). sandboxd is not root, so it
+// cannot give the folder to the worker's user as privateSpill does: the
+// folder stays sandboxd's, in the worker's group gid, mode 0770, and the
+// worker writes in it through that group. The helper checks all of that
+// before it hands the folder over (internal/rootd openSpillFolder).
+//
+// Workers share one uid and one gid, so neither keeps one worker out of
+// another's folder. The 0700 folder above them all does: each worker
+// reaches its own folder only through the descriptor the helper hands it,
+// and cannot open the one above. (Workers are also not dumpable, so none
+// can take another's descriptors through /proc.)
+//
+// A folder there that is not this sandboxd's, such as one privilege mode
+// single gave the worker's user before the node switched to split, is
+// refused, never taken over (#2274).
+func SharedSpillFolder(label string, gid int) error {
+	root := strings.TrimSpace(os.Getenv(spillEnv))
+	if root == "" {
+		return ErrNoSpillRoot
+	}
+	if !validSpillLabel(label) || strings.HasPrefix(label, auditlog.WorkerSpillRetiredPrefix) {
+		return fmt.Errorf("worker spill folder name %q is not one this sandboxd makes", label)
+	}
+	if gid <= 0 {
+		return fmt.Errorf("worker spill folder %s: the worker group %d is not a group a worker drops to", label, gid)
+	}
+	dir := filepath.Join(root, label)
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	st, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !st.IsDir() {
+		return fmt.Errorf("worker spill folder %s is not a folder", dir)
+	}
+	if sys, ok := st.Sys().(*syscall.Stat_t); !ok || int(sys.Uid) != os.Geteuid() {
+		return fmt.Errorf("worker spill folder %s is not this sandboxd's (uid %d)", dir, os.Geteuid())
+	}
+	if err := os.Lchown(dir, -1, gid); err != nil {
+		return err
+	}
+	return os.Chmod(dir, 0o770)
 }
 
 // RemoveSpillFolder removes a worker's own spill folder once the worker is

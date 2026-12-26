@@ -7,9 +7,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -601,5 +603,227 @@ func TestWorkerEgressDenialOutcome(t *testing.T) {
 	}
 	if got := readWorkerSpill(t, dir); len(got) != 1 || got[0].Result != "failure" || got[0].Reason != "sni_mismatch" {
 		t.Fatalf("spilled denial = %+v", got)
+	}
+}
+
+// The ingest counts a record it answers 5xx as lost only when the worker
+// says it has no spill folder (internal/service auditIngestUnverifiedLostTotal),
+// so every post says which.
+func TestWorkerEgressPostSaysWhetherItSpills(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := strings.TrimPrefix(ln.Addr().String(), "127.0.0.1:")
+	got := make(chan string, 2)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/internal/audit/egress", func(w http.ResponseWriter, r *http.Request) {
+		got <- r.Header.Get(workerEgressSpillHdr)
+		w.WriteHeader(http.StatusAccepted)
+	})
+	go http.Serve(ln, mux)
+	for _, tc := range []struct {
+		name  string
+		spill *workerEgressSpiller
+		want  string
+	}{
+		{"with a spill folder", newWorkerEgressSpiller(t.TempDir(), "n1"), "1"},
+		{"without one", nil, "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			postOrSpillWorkerEgress(egressAuditJob{port: port, capability: "cap", spill: tc.spill, sandboxID: "sb-1", address: "example.com:443"})
+			select {
+			case h := <-got:
+				if h != tc.want {
+					t.Fatalf("%s = %q, want %q", workerEgressSpillHdr, h, tc.want)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("ingest not called")
+			}
+		})
+	}
+}
+
+// A worker that outlives a sandboxd restart keeps the old ingest port, and
+// no one answers there again. After one post that got no answer, records go
+// straight to the spill for workerEgressIngestRetry, instead of each
+// waiting out the client's timeout; then one post tries again. A 5xx is an
+// answer about one record, and does not stop the next post.
+func TestWorkerEgressSkipsAnIngestThatDoesNotAnswer(t *testing.T) {
+	t.Cleanup(func() { workerEgressIngestDown.Store(nil) })
+	gone, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadPort := strings.TrimPrefix(gone.Addr().String(), "127.0.0.1:")
+	_ = gone.Close()
+
+	spill := newWorkerEgressSpiller(t.TempDir(), "n1") // not started: anything enqueued stays visible
+	job := egressAuditJob{port: deadPort, capability: "cap", spill: spill, sandboxID: "sb-1", address: "example.com:443"}
+	ipcFail, skipped := workerEgressIPCFail.Value(), workerEgressIngestSkipped.Value()
+	postOrSpillWorkerEgress(job)
+	if workerEgressIPCFail.Value()-ipcFail != 1 || len(spill.ch) != 1 {
+		t.Fatalf("refused post: ipc_fail +%d, spilled %d; want 1, 1", workerEgressIPCFail.Value()-ipcFail, len(spill.ch))
+	}
+	postOrSpillWorkerEgress(job)
+	if workerEgressIPCFail.Value()-ipcFail != 1 || workerEgressIngestSkipped.Value()-skipped != 1 || len(spill.ch) != 2 {
+		t.Fatalf("within the window: ipc_fail +%d skipped +%d spilled %d; want 1, 1, 2",
+			workerEgressIPCFail.Value()-ipcFail, workerEgressIngestSkipped.Value()-skipped, len(spill.ch))
+	}
+	if workerEgressIngestUp(deadPort, time.Now()) || !workerEgressIngestUp(deadPort, time.Now().Add(workerEgressIngestRetry)) {
+		t.Fatal("the window is not workerEgressIngestRetry long")
+	}
+
+	// Another port (the new ingest's) is not held back by the old one.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := strings.TrimPrefix(ln.Addr().String(), "127.0.0.1:")
+	hits := make(chan struct{}, 4)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/internal/audit/egress", func(w http.ResponseWriter, r *http.Request) {
+		hits <- struct{}{}
+		http.Error(w, "sandbox validation unavailable", http.StatusServiceUnavailable)
+	})
+	go http.Serve(ln, mux)
+	job.port = port
+	for range 2 {
+		postOrSpillWorkerEgress(job)
+	}
+	if len(hits) != 2 || len(spill.ch) != 4 {
+		t.Fatalf("posts after a 503 = %d, spilled %d; want 2, 4", len(hits), len(spill.ch))
+	}
+	if !workerEgressIngestUp(port, time.Now()) {
+		t.Fatal("a 503 held the ingest back")
+	}
+
+	// A worker with no spill folder posts anyway: it could only drop the
+	// record, and the ingest may be back on the same port.
+	workerEgressIngestDown.Store(&ingestDown{port: port, until: time.Now().Add(time.Minute)})
+	noSpill := job
+	noSpill.port, noSpill.spill = port, nil
+	postOrSpillWorkerEgress(noSpill)
+	if len(hits) != 3 || workerEgressIngestSkipped.Value()-skipped != 1 {
+		t.Fatalf("no spill folder: posts %d, skipped +%d; want 3, 1", len(hits), workerEgressIngestSkipped.Value()-skipped)
+	}
+
+	// Once the window ends, the old port is tried again.
+	workerEgressIngestDown.Store(&ingestDown{port: deadPort, until: time.Now().Add(-time.Millisecond)})
+	job.port = deadPort
+	postOrSpillWorkerEgress(job)
+	if workerEgressIPCFail.Value()-ipcFail != 5 {
+		t.Fatalf("ipc_fail +%d after the window, want 5 (two refusals, three 503s)", workerEgressIPCFail.Value()-ipcFail)
+	}
+}
+
+// In privilege mode split the drain is sandboxd's, which is not the worker's
+// user but is in its group: the worker makes its spill file and lock
+// group-readable. Otherwise they stay 0600.
+func TestWorkerEgressSpillerSharesWithTheGroup(t *testing.T) {
+	old := spillSharedWithGroup
+	t.Cleanup(func() { spillSharedWithGroup = old })
+	for _, tc := range []struct {
+		share bool
+		want  os.FileMode
+	}{{false, 0}, {true, 0o640}} {
+		spillSharedWithGroup = func() bool { return tc.share }
+		if s := newWorkerEgressSpiller(t.TempDir(), "n1"); s.file.Mode != tc.want {
+			t.Errorf("share %v: spill mode %v, want %v", tc.share, s.file.Mode, tc.want)
+		}
+	}
+}
+
+// The skip window is 5 s from the post that got no answer, on the
+// worker's clock: a record 1 ns before it ends is spilled without a post,
+// and the first one at its end is posted again. Long enough that a dead
+// port costs one 2 s timeout per window, short enough that a sandboxd that
+// comes back on the same port gets records again within 5 s.
+func TestWorkerEgressSkipWindowIsFiveSeconds(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	now := t0
+	oldNow := workerEgressNow
+	workerEgressNow = func() time.Time { return now }
+	t.Cleanup(func() { workerEgressNow = oldNow; workerEgressIngestDown.Store(nil) })
+	workerEgressIngestDown.Store(nil)
+
+	gone, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadPort := strings.TrimPrefix(gone.Addr().String(), "127.0.0.1:")
+	_ = gone.Close()
+	spill := newWorkerEgressSpiller(t.TempDir(), "n1") // not started: anything enqueued stays visible
+	job := egressAuditJob{port: deadPort, capability: "cap", spill: spill, sandboxID: "sb-1", address: "example.com:443"}
+
+	ipcFail, skipped := workerEgressIPCFail.Value(), workerEgressIngestSkipped.Value()
+	postOrSpillWorkerEgress(job) // no answer at t0: the window opens
+	if d := workerEgressIngestDown.Load(); d == nil || d.port != deadPort || !d.until.Equal(t0.Add(5*time.Second)) {
+		t.Fatalf("window after a post with no answer at %s: %+v; want port %s until %s", t0, d, deadPort, t0.Add(5*time.Second))
+	}
+	for _, tc := range []struct {
+		at         time.Duration
+		posted     bool
+		ipc, skips int64
+	}{
+		{at: 0, posted: false, ipc: 1, skips: 1},
+		{at: 5*time.Second - time.Nanosecond, posted: false, ipc: 1, skips: 2},
+		{at: 5 * time.Second, posted: true, ipc: 2, skips: 2},
+	} {
+		now = t0.Add(tc.at)
+		postOrSpillWorkerEgress(job)
+		if workerEgressIPCFail.Value()-ipcFail != tc.ipc || workerEgressIngestSkipped.Value()-skipped != tc.skips {
+			t.Fatalf("at +%s: ipc_fail +%d skipped +%d; want +%d, +%d (posted: %v)",
+				tc.at, workerEgressIPCFail.Value()-ipcFail, workerEgressIngestSkipped.Value()-skipped, tc.ipc, tc.skips, tc.posted)
+		}
+	}
+	// The post at +5 s got no answer either: the next window runs from it.
+	if d := workerEgressIngestDown.Load(); d == nil || !d.until.Equal(t0.Add(10*time.Second)) {
+		t.Fatalf("window after the retry: %+v; want until %s", d, t0.Add(10*time.Second))
+	}
+	if len(spill.ch) != 4 {
+		t.Fatalf("spilled %d records, want all 4", len(spill.ch))
+	}
+}
+
+// A run of 5xx answers reuses one connection: the post reads each answer
+// to its end before it closes it. Left unread, each post opened a new one,
+// and a long run of them used up the host's local ports.
+func TestWorkerEgressPostKeepsItsConnectionOn5xx(t *testing.T) {
+	var conns atomic.Int64
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "ingest busy: the audit writer is behind", http.StatusServiceUnavailable)
+	}))
+	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	port := strings.TrimPrefix(srv.Listener.Addr().String(), "127.0.0.1:")
+	job := egressAuditJob{port: port, capability: "cap", sandboxID: "sb", address: "h:1", network: "tcp"}
+	const posts = 5
+	for i := range posts {
+		if err := postWorkerEgressAudit(job); err == nil || err.Error() != "audit ingest status 503" {
+			t.Fatalf("post %d: %v, want the 503", i, err)
+		}
+	}
+	if n := conns.Load(); n != 1 {
+		t.Fatalf("%d posts that got 503 opened %d connections, want 1", posts, n)
+	}
+
+	// An answer past the bound is not read to its end: the post still
+	// returns its status, and closes that connection.
+	big := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write(make([]byte, 4*workerEgressBodyDrain))
+	}))
+	t.Cleanup(big.Close)
+	job.port = strings.TrimPrefix(big.Listener.Addr().String(), "127.0.0.1:")
+	if err := postWorkerEgressAudit(job); err == nil || err.Error() != "audit ingest status 500" {
+		t.Fatalf("a long answer: %v, want the 500", err)
 	}
 }

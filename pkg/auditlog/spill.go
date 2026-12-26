@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"time"
@@ -44,10 +45,15 @@ var ErrNoSpillPath = errors.New("audit spill path is unset")
 // is opened read-only: it only needs a stable descriptor, and a read-only
 // open cannot hide a buffered-write failure on close.
 func WithFileLock(lockPath string, fn func() error) error {
+	return withFileLockMode(lockPath, 0o600, fn)
+}
+
+// withFileLockMode is WithFileLock making a missing lock with mode.
+func withFileLockMode(lockPath string, mode fs.FileMode, fn func() error) error {
 	if lockPath == "" {
 		return errors.New("audit lock path is unset")
 	}
-	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDONLY, 0o600)
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDONLY, mode)
 	if err != nil {
 		return err
 	}
@@ -94,6 +100,19 @@ func WithExistingFileLock(lockPath string, fn func() error) (ok bool, err error)
 type SpillFile struct {
 	Path     string
 	LockPath string
+	// Mode is what a new spill file and lock are made with; zero is 0600.
+	// A WASM worker in privilege mode split makes them 0640: the drain
+	// runs as sandboxd, which is not the worker's user but is in its
+	// group, and must read both (pkg/wasm/worker newWorkerEgressSpiller).
+	Mode fs.FileMode
+}
+
+// mode is the mode new files get.
+func (s SpillFile) mode() fs.FileMode {
+	if s.Mode == 0 {
+		return 0o600
+	}
+	return s.Mode.Perm()
 }
 
 // SpillFileIn names the spill buffer and lock of an audit directory.
@@ -156,8 +175,8 @@ func (s SpillFile) AppendRecords(records []SpillRecord) error {
 		buf = append(buf, line...)
 		buf = append(buf, '\n')
 	}
-	return WithFileLock(s.LockPath, func() error {
-		f, err := os.OpenFile(s.Path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	return withFileLockMode(s.LockPath, s.mode(), func() error {
+		f, err := os.OpenFile(s.Path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, s.mode())
 		if err != nil {
 			return err
 		}

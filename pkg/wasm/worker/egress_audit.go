@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"expvar"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/pkg/auditlog"
+	wasmengine "github.com/aerol-ai/microvm/pkg/wasm"
 )
 
 // Worker subprocesses cannot call internal/service.emitEgressAudit. They POST
@@ -38,6 +40,17 @@ const (
 	workerEgressQueue      = 1024
 	workerEgressIngestPath = "/internal/audit/egress"
 	workerEgressCapHdr     = "X-Aerol-Audit-Capability"
+	// workerEgressSpillHdr tells the ingest whether this worker spills a
+	// record it answers 5xx ("1") or drops it ("0"), so the ingest counts
+	// only real losses (internal/service auditIngestUnverifiedLostTotal).
+	workerEgressSpillHdr = "X-Aerol-Audit-Spill"
+	// workerEgressIngestRetry is how long records go straight to the spill
+	// after a post the ingest never answered. A worker that outlives a
+	// sandboxd restart keeps the old port (SB_AUDIT_INGEST_PORT=0 picks a
+	// new one each start), and the worker fence drops packets to it, so
+	// each post would wait out the client's timeout: 8 posters would pass
+	// about 4 records a second, and the rest would overflow into gaps.
+	workerEgressIngestRetry = 5 * time.Second
 	// workerEgressSpillQueue is how many IPC-failed events may wait for the
 	// spill writer before they are counted as dropped (and reported by one
 	// coalesced gap marker). Sized for a daemon restart, not an outage: an
@@ -79,6 +92,12 @@ var (
 	workerEgressDropped atomic.Int64
 	workerEgressIPCFail = expvar.NewInt("aerolvm_wasm_egress_audit_ipc_fail_total")
 	workerEgressHTTP    = &http.Client{Timeout: 2 * time.Second}
+	// workerEgressIngestDown is the ingest port that last failed to answer
+	// and when a post may try it again (workerEgressIngestRetry); nil: none.
+	workerEgressIngestDown atomic.Pointer[ingestDown]
+	// workerEgressIngestSkipped counts records spilled without a post while
+	// the ingest was down.
+	workerEgressIngestSkipped = expvar.NewInt("aerolvm_wasm_egress_audit_ingest_skipped_total")
 	// workerEgressSpill is the installed spill writer; the dial-path overflow
 	// branch only needs it to count.
 	workerEgressSpill atomic.Pointer[workerEgressSpiller]
@@ -181,7 +200,14 @@ func postOrSpillWorkerEgress(job egressAuditJob) {
 	if job.eventTime.IsZero() {
 		job.eventTime = time.Now().UTC()
 	}
-	if job.port != "" && job.capability != "" {
+	post := job.port != "" && job.capability != ""
+	if post && job.spill != nil && !workerEgressIngestUp(job.port, workerEgressNow()) {
+		// A worker with no spill folder keeps trying each post: it can
+		// only drop the record, and the ingest may be back on that port.
+		workerEgressIngestSkipped.Add(1)
+		post = false
+	}
+	if post {
 		err := postWorkerEgressAudit(job)
 		if err == nil {
 			return
@@ -193,6 +219,11 @@ func postOrSpillWorkerEgress(job egressAuditJob) {
 			// capability to the same daemon's drain.
 			workerEgressRejected.Add(1)
 			return
+		}
+		if !errors.As(err, &status) {
+			// No answer at all: the ingest is gone, or on another port.
+			// A 5xx is an answer, about this record only.
+			workerEgressIngestDown.Store(&ingestDown{port: job.port, until: workerEgressNow().Add(workerEgressIngestRetry)})
 		}
 		workerEgressIPCFail.Add(1)
 	}
@@ -240,6 +271,11 @@ func postWorkerEgressAudit(job egressAuditJob) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if job.spill != nil {
+		req.Header.Set(workerEgressSpillHdr, "1")
+	} else {
+		req.Header.Set(workerEgressSpillHdr, "0")
+	}
 	if job.capability != "" {
 		req.Header.Set(workerEgressCapHdr, job.capability)
 	}
@@ -247,7 +283,14 @@ func postWorkerEgressAudit(job egressAuditJob) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		// Read the answer to its end, so the client keeps the connection
+		// for the next post. An unread 5xx body closes it, and a run of
+		// them opened a connection per post until the host ran out of
+		// local ports. Bounded: the ingest answers a few bytes.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, workerEgressBodyDrain))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode == http.StatusTooManyRequests {
 		// Terminal: the daemon counted this record toward the sandbox's
 		// coalesced rate_limited entry. Spilling it would re-submit the load
@@ -259,6 +302,31 @@ func postWorkerEgressAudit(job egressAuditJob) error {
 		return errStatus(resp.StatusCode)
 	}
 	return nil
+}
+
+// workerEgressBodyDrain is the most of an answer a post reads to keep its
+// connection. A longer one is not the ingest's: the connection closes.
+const workerEgressBodyDrain = 64 << 10
+
+// ingestDown is an ingest port that did not answer, and until when.
+type ingestDown struct {
+	port  string
+	until time.Time
+}
+
+// spillSharedWithGroup reports whether this worker shares what it makes
+// with its group (privilege mode split). Tests stand it in: the engine's
+// switch is the whole process's.
+var spillSharedWithGroup = wasmengine.SharesFilesWithGroup
+
+// workerEgressNow is the clock the skip window reads. Tests stand it in.
+var workerEgressNow = time.Now
+
+// workerEgressIngestUp reports whether a post to port may try the ingest
+// at now: not within workerEgressIngestRetry of one it never answered.
+func workerEgressIngestUp(port string, now time.Time) bool {
+	d := workerEgressIngestDown.Load()
+	return d == nil || d.port != port || !now.Before(d.until)
 }
 
 type statusError int
@@ -293,8 +361,15 @@ func newWorkerEgressSpiller(dir, node string) *workerEgressSpiller {
 	if strings.TrimSpace(dir) == "" {
 		return nil
 	}
+	file := auditlog.SpillFileIn(dir)
+	if spillSharedWithGroup() {
+		// Privilege mode split: the drain is sandboxd's, which is not this
+		// worker's user but is in its group, and reads the file and takes
+		// the lock. The folder keeps every other user out.
+		file.Mode = 0o640
+	}
 	return &workerEgressSpiller{
-		file:  auditlog.SpillFileIn(dir),
+		file:  file,
 		node:  node,
 		ch:    make(chan workerEgressSpillRecord, workerEgressSpillQueue),
 		kick:  make(chan struct{}, 1),

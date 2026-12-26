@@ -26,6 +26,11 @@ const (
 	auditIngestPath      = "/internal/audit/egress"
 	auditIngestMaxBody   = 64 << 10
 	auditIngestHeaderCap = "X-Aerol-Audit-Capability"
+	// auditIngestHeaderSpill is the worker saying whether it keeps a record
+	// this ingest answers 5xx in its spill folder ("1") or drops it ("0")
+	// (pkg/wasm/worker workerEgressSpillHdr). Workers from before it say
+	// nothing.
+	auditIngestHeaderSpill = "X-Aerol-Audit-Spill"
 )
 
 var (
@@ -42,11 +47,10 @@ var (
 	// steady rise means the node cannot read its placements.
 	auditIngestUnverifiedTotal = expvar.NewInt("aerolvm_audit_ingest_unverified_total")
 	// auditIngestUnverifiedLostTotal is the part of auditIngestUnverifiedTotal
-	// that is lost: in split privilege mode the root helper starts WASM
-	// workers without a spill folder (wasmWorkerEnv in pkg/daemon, rootd's
-	// wasmAgentEnv), so a worker drops a record it cannot post, and nothing
-	// reaches the chain. This counter (alert SandboxdAuditEgressRecordsLost)
-	// is the only trace until split-mode workers get a spill folder.
+	// that is lost: the worker has no spill folder, so it drops a record it
+	// cannot post, and nothing reaches the chain. The worker says so on
+	// auditIngestHeaderSpill (unverifiedRecordLost). This counter (alert
+	// SandboxdAuditEgressRecordsLost) is the only trace of that loss.
 	auditIngestUnverifiedLostTotal = expvar.NewInt("aerolvm_audit_ingest_unverified_lost_total")
 )
 
@@ -172,6 +176,22 @@ func (s *Service) StartAuditIngestServer(ctx context.Context) error {
 		s.logger.Info("audit ingest listening", "addr", ln.Addr().String())
 	}
 	return nil
+}
+
+// unverifiedRecordLost reports whether a record answered 503 is lost: the
+// worker said it has no spill folder ("0"). A worker that says nothing is
+// one from before the header: in privilege mode split the root helper
+// started it with no spill folder (before #2056), in single mode sandboxd
+// gave it one. A worker that says "1" keeps the record, and the drain adds
+// it to the log with an egress_unverified record.
+func unverifiedRecordLost(spill string, mode privmode.Mode) bool {
+	switch strings.TrimSpace(spill) {
+	case "1":
+		return false
+	case "0":
+		return true
+	}
+	return mode == privmode.Split
 }
 
 // StopAuditIngestServer shuts down the loopback ingest listener.
@@ -392,7 +412,7 @@ func (ing *auditIngestServer) handleEgress(w http.ResponseWriter, r *http.Reques
 		} else {
 			// A 5xx, never a 4xx: a worker spills a 5xx and drops a 4xx.
 			auditIngestUnverifiedTotal.Add(1)
-			if ing.svc.cfg.PrivilegeMode == privmode.Split {
+			if unverifiedRecordLost(r.Header.Get(auditIngestHeaderSpill), ing.svc.cfg.PrivilegeMode) {
 				auditIngestUnverifiedLostTotal.Add(1)
 			}
 			http.Error(w, "sandbox validation unavailable", http.StatusServiceUnavailable)

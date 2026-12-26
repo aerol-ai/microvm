@@ -992,6 +992,14 @@ message WasmHostSpec {
   // by its environment name. The helper takes only names from its own
   // list, none of them a path.
   repeated string env = 2;
+  // The host's audit spill folder, by its name under the spill root,
+  // <data dir>/audit/wasm-spill: "sb-<sandbox id>" or "w-<16 hex>". The
+  // agent makes it (pkg/wasm/worker SharedSpillFolder); the helper opens it
+  // with no link followed, checks it is the agent's, in the worker group
+  // and closed to others, in a root that is the agent's alone, and hands it
+  // over open. Empty: none. A helper before this field ignores it, and the
+  // host has no spill folder, as before.
+  string spill = 3;
 }
 
 message SpawnHostRequest {

@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"google.golang.org/grpc/codes"
@@ -17,11 +20,13 @@ import (
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/rootclient"
 	"github.com/aerol-ai/microvm/internal/rootd/rootdpb"
+	"github.com/aerol-ai/microvm/internal/rootpolicy"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/hostproc"
 	pkgisolate "github.com/aerol-ai/microvm/pkg/isolate"
+	"github.com/aerol-ai/microvm/pkg/wasm/worker"
 )
 
 // fakeHostHelper is the root helper's host calls, recording each.
@@ -217,6 +222,7 @@ func TestSplitWasmLauncher(t *testing.T) {
 	f := &fakeHostHelper{resp: &rootdpb.SpawnHostResponse{Pid: 9, StartTicks: 3, Socket: sock}}
 	var gotReq *rootdpb.SpawnHostRequest
 	l := splitWasmLauncher{h: recordSpawn{f, &gotReq}, kind: rootdpb.HostKind_HOST_KIND_WASM_WORKER, cacheRoot: "/c"}
+	t.Setenv("SB_AUDIT_SPILL_DIR", "")
 	t.Setenv("SB_AUDIT_INGEST_PORT", "7000")
 	t.Setenv("SB_NODE_ID", "")
 	if _, err := l.Launch(ctx, "sb-1", sock, "/c/owners/operator"); err != nil {
@@ -242,6 +248,60 @@ func TestSplitWasmLauncher(t *testing.T) {
 	f.err = errors.New("boom")
 	if _, err := l.Launch(ctx, "sb-1", sock, ""); !errors.Is(err, f.err) {
 		t.Fatalf("Launch = %v", err)
+	}
+}
+
+// TestSplitWasmLauncherSpillFolder: sandboxd makes each worker's audit
+// spill folder, sandboxd's and in the worker group, and passes the helper
+// only its name, which the helper takes. With no folder the worker starts
+// all the same, without one.
+func TestSplitWasmLauncherSpillFolder(t *testing.T) {
+	sock := "/run/aerolvm-rootd/wasm/w-sb-1.sock"
+	f := &fakeHostHelper{resp: &rootdpb.SpawnHostResponse{Pid: 9, StartTicks: 3, Socket: sock}}
+	var gotReq *rootdpb.SpawnHostRequest
+	gid := os.Getgid()
+	l := splitWasmLauncher{h: recordSpawn{f, &gotReq}, kind: rootdpb.HostKind_HOST_KIND_WASM_WORKER, spillGID: gid}
+	root := t.TempDir()
+	t.Setenv("SB_AUDIT_SPILL_DIR", root)
+	launch := func(ctx context.Context) string {
+		t.Helper()
+		if _, err := l.Launch(ctx, "sb-1", sock, ""); err != nil {
+			t.Fatal(err)
+		}
+		return gotReq.GetWasm().GetSpill()
+	}
+
+	// A sandbox's own worker: its folder, named for the sandbox.
+	if got := launch(worker.WithSpillLabel(context.Background(), "sb-1")); got != "sb-1" {
+		t.Fatalf("spill = %q, want sb-1", got)
+	}
+	st, err := os.Stat(filepath.Join(root, "sb-1"))
+	if err != nil || st.Mode().Perm() != 0o770 || int(st.Sys().(*syscall.Stat_t).Gid) != gid {
+		t.Fatalf("folder %v, %v: want 0770 in gid %d", st, err, gid)
+	}
+	// A warm slot's or a resident host's: named for its socket.
+	if got := launch(context.Background()); got != worker.SpillLabel(context.Background(), sock) || rootpolicy.CheckWasmSpill(got) != nil {
+		t.Fatalf("unlabelled spill = %q", got)
+	}
+	// A name the helper would refuse (a sandbox id it does not take) is
+	// not passed, and no folder is made for it.
+	if got := launch(worker.WithSpillLabel(context.Background(), "sb-a.b")); got != "" {
+		t.Fatalf("spill = %q, want none", got)
+	}
+	if _, err := os.Stat(filepath.Join(root, "sb-a.b")); !os.IsNotExist(err) {
+		t.Fatalf("a folder was made for a refused name: %v", err)
+	}
+	// A folder that cannot be made, or no spill root: none.
+	old := makeSpillFolder
+	t.Cleanup(func() { makeSpillFolder = old })
+	makeSpillFolder = func(string, int) error { return errors.New("not mine") }
+	if got := launch(worker.WithSpillLabel(context.Background(), "sb-2")); got != "" {
+		t.Fatalf("spill = %q after a failed make", got)
+	}
+	makeSpillFolder = old
+	t.Setenv("SB_AUDIT_SPILL_DIR", "")
+	if got := launch(worker.WithSpillLabel(context.Background(), "sb-3")); got != "" {
+		t.Fatalf("spill = %q with no spill root", got)
 	}
 }
 

@@ -13,9 +13,11 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/egresspolicy"
 	"github.com/aerol-ai/microvm/pkg/hostproc"
 	wasmengine "github.com/aerol-ai/microvm/pkg/wasm"
@@ -576,5 +578,146 @@ func TestConfineRefusesAnUnsafeDrop(t *testing.T) {
 func TestCheckDropSafeIsHostprocs(t *testing.T) {
 	if reflect.ValueOf(checkDropSafe).Pointer() != reflect.ValueOf(hostproc.CheckDropSafe).Pointer() {
 		t.Fatal("checkDropSafe is not hostproc.CheckDropSafe")
+	}
+}
+
+// TestSharedSpillFolder: in privilege mode split sandboxd makes each
+// worker's spill folder itself, in the folder SB_AUDIT_SPILL_DIR names. It
+// is sandboxd's, in the worker group, 0770: the worker writes through the
+// group, and the root helper hands it over only in that shape. A name it
+// does not make, and a folder that is not its own, are refused.
+func TestSharedSpillFolder(t *testing.T) {
+	// Without root a folder can go only to one of the user's own groups;
+	// root's gid 0 is never a worker group (CI runs this as root too).
+	gid := os.Getgid()
+	if os.Geteuid() == 0 {
+		gid = 65534
+	}
+	t.Setenv(spillEnv, "")
+	if err := SharedSpillFolder("sb-a", gid); !errors.Is(err, ErrNoSpillRoot) {
+		t.Fatalf("no spill root: %v", err)
+	}
+	root := t.TempDir()
+	t.Setenv(spillEnv, root)
+	for _, tc := range []struct {
+		name  string
+		label string
+		gid   int
+	}{
+		{"up the tree", "../a", gid},
+		{"a path", "sb-a/b", gid},
+		{"empty", "", gid},
+		{"a retired folder's name", auditlog.WorkerSpillRetiredPrefix + "sb-a", gid},
+		{"no worker group", "sb-a", 0},
+	} {
+		if err := SharedSpillFolder(tc.label, tc.gid); err == nil {
+			t.Errorf("%s: %q/%d made", tc.name, tc.label, tc.gid)
+		}
+	}
+	if entries, _ := os.ReadDir(root); len(entries) != 0 {
+		t.Fatalf("refused names left %v", entries)
+	}
+
+	dir := filepath.Join(root, "sb-a")
+	check := func() {
+		t.Helper()
+		st, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sys := st.Sys().(*syscall.Stat_t)
+		if !st.IsDir() || st.Mode().Perm() != 0o770 || int(sys.Uid) != os.Geteuid() || int(sys.Gid) != gid {
+			t.Fatalf("folder %v uid %d gid %d, want a folder 0770 of uid %d gid %d", st.Mode(), sys.Uid, sys.Gid, os.Geteuid(), gid)
+		}
+	}
+	if err := SharedSpillFolder("sb-a", gid); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	// A respawn finds it with a worker's records in it: kept, and put back
+	// in shape if its mode moved.
+	if err := os.WriteFile(filepath.Join(dir, auditlog.SpillFileName), []byte("{}\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := SharedSpillFolder("sb-a", gid); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if _, err := os.Stat(filepath.Join(dir, auditlog.SpillFileName)); err != nil {
+		t.Fatalf("records lost on respawn: %v", err)
+	}
+	// Not a folder: a file, or a link to one.
+	if err := os.WriteFile(filepath.Join(root, "sb-file"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dir, filepath.Join(root, "sb-link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, label := range []string{"sb-file", "sb-link"} {
+		if err := SharedSpillFolder(label, gid); err == nil || !strings.Contains(err.Error(), "not a folder") {
+			t.Errorf("%s: %v, want not a folder", label, err)
+		}
+	}
+	// A spill root that is gone: nothing is made.
+	t.Setenv(spillEnv, filepath.Join(root, "gone"))
+	if err := SharedSpillFolder("sb-a", gid); err == nil {
+		t.Error("made a folder under a spill root that is gone")
+	}
+	t.Setenv(spillEnv, root)
+	// A worker group sandboxd cannot give the folder to (not root, not one
+	// of its groups): an error, never a folder left open to another group.
+	if os.Geteuid() != 0 {
+		other := 1
+		if groups, _ := os.Getgroups(); slices.Contains(groups, other) {
+			other = 64999
+		}
+		if err := SharedSpillFolder("sb-other", other); err == nil {
+			t.Errorf("gave a folder to group %d", other)
+		}
+	}
+	// Not this sandboxd's (single mode gave it to the worker's user): left
+	// as it is. Without root no folder of another user can be made, so the
+	// test points the spill root at / and names /usr, root's.
+	if os.Geteuid() == 0 {
+		foreign := filepath.Join(root, "sb-single")
+		if err := os.Mkdir(foreign, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chown(foreign, 65534, 65534); err != nil {
+			t.Fatal(err)
+		}
+		if err := SharedSpillFolder("sb-single", gid); err == nil || !strings.Contains(err.Error(), "not this sandboxd's") {
+			t.Fatalf("a folder of uid 65534: %v", err)
+		}
+		if st, _ := os.Stat(foreign); st.Mode().Perm() != 0o700 {
+			t.Fatalf("a refused folder was changed: %v", st.Mode())
+		}
+	} else {
+		t.Setenv(spillEnv, "/")
+		before, err := os.Stat("/usr")
+		if err != nil {
+			t.Skip("no /usr")
+		}
+		if err := SharedSpillFolder("usr", gid); err == nil || !strings.Contains(err.Error(), "not this sandboxd's") {
+			t.Fatalf("root's /usr: %v", err)
+		}
+		if after, _ := os.Stat("/usr"); after.Mode() != before.Mode() {
+			t.Fatalf("/usr changed: %v -> %v", before.Mode(), after.Mode())
+		}
+	}
+}
+
+// SpillLabel is the name the launcher passes to the root helper: the
+// sandbox's own, or one named for the socket.
+func TestSpillLabel(t *testing.T) {
+	if got := SpillLabel(WithSpillLabel(context.Background(), "sb-x"), "/s"); got != "sb-x" {
+		t.Fatalf("labelled = %q", got)
+	}
+	got := SpillLabel(context.Background(), "/run/w-1.sock")
+	if got != spillLabel(spawnSpec{}, "/run/w-1.sock") || !strings.HasPrefix(got, "w-") || len(got) != 18 {
+		t.Fatalf("unlabelled = %q", got)
 	}
 }

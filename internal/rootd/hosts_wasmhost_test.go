@@ -54,7 +54,8 @@ func (m *memWorkerFence) count() int {
 
 func testWasmHostsConfig(t testing.TB, dir string) *WasmHostsConfig {
 	return &WasmHostsConfig{Binary: "/usr/local/bin/aerolvm-rootd", UID: 61000, GID: 61000, SocketDir: filepath.Join(dir, "wasm"),
-		SocketGID: os.Getgid(), CacheRoot: filepath.Join(dir, "cache"), AgentUID: 65531, ReadyWait: 2 * time.Second,
+		SocketGID: os.Getgid(), CacheRoot: filepath.Join(dir, "cache"), SpillRoot: filepath.Join(dir, "audit", "wasm-spill"),
+		AgentUID: 65531, ReadyWait: 2 * time.Second,
 		Fence: true, Env: []string{"PATH=/usr/bin"}, NodePorts: []uint16{80}}
 }
 
@@ -71,8 +72,12 @@ func wasmRig(t *testing.T) (*wasmHosts, *memWorkerFence, string) {
 	w := newWasmHosts(cfg, rootpolicy.HostWasmWorker, wf, filepath.Join(dir, "hosts.log"))
 	w.listen = func(path string, _ int) (*os.File, error) { return os.Create(path + ".fake") }
 	w.openCache = func(d string, _ uint32) (*os.File, error) { return os.Open(d) }
+	w.openSpill = func(d, _ string, _ uint32, _ int) (*os.File, error) { return os.Open(d) }
 	w.dropSafe = func() error { return nil }
 	if err := os.MkdirAll(filepath.Join(cfg.CacheRoot, "owners", "operator"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(cfg.SpillRoot, "sb-1"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(cfg.SocketDir, 0o755); err != nil {
@@ -126,6 +131,85 @@ func TestWasmHostCommand(t *testing.T) {
 		t.Fatalf("a cache it could not open was handed: %v", cmd2.Env)
 	}
 	_ = w.started(context.Background(), cmd2)
+
+	// The spill folder, by name under the helper's own spill root, handed
+	// as the next descriptor after the cache, or after the ready pipe when
+	// there is no cache.
+	w.openCache = func(d string, _ uint32) (*os.File, error) { return os.Open(d) }
+	var spillArgs []string
+	w.openSpill = func(d, root string, agent uint32, gid int) (*os.File, error) {
+		spillArgs = append(spillArgs, d, root, fmt.Sprint(agent), fmt.Sprint(gid))
+		return os.Open(d)
+	}
+	for _, tc := range []struct {
+		cache, fd string
+		files     int
+	}{{"operator", "6", 4}, {"", "5", 3}} {
+		spillArgs = nil
+		cmd, done, err := w.command(context.Background(), "sb-1", &rootdpb.SpawnHostRequest{Wasm: &rootdpb.WasmHostSpec{Cache: tc.cache, Spill: "sb-1"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		done()
+		_ = w.started(context.Background(), cmd)
+		spillDir := filepath.Join(w.cfg.SpillRoot, "sb-1")
+		if !slices.Equal(spillArgs, []string{spillDir, w.cfg.SpillRoot, "65531", "61000"}) {
+			t.Fatalf("cache %q: spill opened with %v", tc.cache, spillArgs)
+		}
+		if !slices.Contains(cmd.Env, worker.SpillDirEnv+"=/proc/self/fd/"+tc.fd) || len(cmd.ExtraFiles) != tc.files ||
+			cmd.ExtraFiles[tc.files-1].Name() != spillDir {
+			t.Fatalf("cache %q: env %v, extra files %d", tc.cache, cmd.Env, len(cmd.ExtraFiles))
+		}
+	}
+	// A folder it cannot open is no spill folder, never a failed start;
+	// without a spill root, the name is not looked at.
+	opens := 0
+	w.openSpill = func(string, string, uint32, int) (*os.File, error) {
+		opens++
+		return nil, errors.New("not the agent's")
+	}
+	for _, root := range []string{w.cfg.SpillRoot, ""} {
+		w.cfg.SpillRoot, opens = root, 0
+		cmd, done, err := w.command(context.Background(), "sb-1", &rootdpb.SpawnHostRequest{Wasm: &rootdpb.WasmHostSpec{Spill: "sb-1"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		done()
+		_ = w.started(context.Background(), cmd)
+		if slices.ContainsFunc(cmd.Env, func(e string) bool { return strings.HasPrefix(e, worker.SpillDirEnv) }) || len(cmd.ExtraFiles) != 2 {
+			t.Fatalf("root %q: a spill folder it could not open was handed: %v", root, cmd.Env)
+		}
+		if want := min(len(root), 1); opens != want {
+			t.Fatalf("root %q: %d opens, want %d", root, opens, want)
+		}
+	}
+	// Where no folder can ever be opened (a Kubernetes split pod, #2273),
+	// only the helper's first such start warns; the rest log at debug.
+	for _, tc := range []struct {
+		name        string
+		starts      int
+		warn, debug int
+	}{{"one start", 1, 1, 0}, {"three starts", 3, 1, 2}} {
+		var logs strings.Builder
+		w.spillWarned.Store(false)
+		w.cfg.SpillRoot = t.TempDir()
+		w.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		for range tc.starts {
+			cmd, done, err := w.command(context.Background(), "sb-1", &rootdpb.SpawnHostRequest{Wasm: &rootdpb.WasmHostSpec{Spill: "sb-1"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			done()
+			_ = w.started(context.Background(), cmd)
+		}
+		out := logs.String()
+		if got := strings.Count(out, "level=WARN"); got != tc.warn || !strings.Contains(out, "later WASM hosts with none log at debug level") {
+			t.Fatalf("%s: %d warnings, want %d:\n%s", tc.name, got, tc.warn, out)
+		}
+		if got := strings.Count(out, "level=DEBUG msg=\"root helper: WASM host has no audit spill folder\""); got != tc.debug {
+			t.Fatalf("%s: %d debug lines, want %d:\n%s", tc.name, got, tc.debug, out)
+		}
+	}
 }
 
 // TestWasmHostRefusals: the agent names no path and no setting off the
@@ -139,6 +223,9 @@ func TestWasmHostRefusals(t *testing.T) {
 	}{
 		{"a cache up the tree", &rootdpb.WasmHostSpec{Cache: "../../root"}, string(rootpolicy.RuleHost)},
 		{"a cache by its folder", &rootdpb.WasmHostSpec{Env: []string{worker.CacheDirEnv + "=/"}}, ReasonBadRequest},
+		{"a spill folder up the tree", &rootdpb.WasmHostSpec{Spill: "../../etc"}, string(rootpolicy.RuleHost)},
+		{"a retired spill folder", &rootdpb.WasmHostSpec{Spill: "gone-sb-1"}, string(rootpolicy.RuleHost)},
+		{"a spill folder by its path", &rootdpb.WasmHostSpec{Env: []string{worker.SpillDirEnv + "=/var/lib/sandboxd/audit"}}, ReasonBadRequest},
 		{"a library to load as root", &rootdpb.WasmHostSpec{Env: []string{"LD_PRELOAD=/tmp/x.so"}}, ReasonBadRequest},
 		{"the operator's file", &rootdpb.WasmHostSpec{Env: []string{"SB_EGRESS_OPERATOR_FILE=/etc/shadow"}}, ReasonBadRequest},
 		{"no drop", &rootdpb.WasmHostSpec{Env: []string{worker.ConfineEnv + "=0:0"}}, ReasonBadRequest},
@@ -318,6 +405,80 @@ func TestOpenAgentFolder(t *testing.T) {
 	}
 	if _, err := openAgentFolder(link, uint32(os.Getuid())); err == nil {
 		t.Fatal("a link was followed")
+	}
+}
+
+// TestOpenSpillFolder: the helper hands a worker its spill folder only when
+// the agent made it as worker.SharedSpillFolder does, in a root that is the
+// agent's alone, and follows no link to it. Workers share one uid and gid:
+// a root open to them would open every worker's folder to every worker.
+func TestOpenSpillFolder(t *testing.T) {
+	agent, gid := uint32(os.Getuid()), os.Getgid()
+	rig := func(t *testing.T) (root, dir string) {
+		t.Helper()
+		root = filepath.Join(shortDir(t), "audit", "wasm-spill")
+		dir = filepath.Join(root, "sb-1")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range []string{root, dir} {
+			if err := os.Chown(d, -1, gid); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Chmod(root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0o770); err != nil {
+			t.Fatal(err)
+		}
+		return root, dir
+	}
+	root, dir := rig(t)
+	f, err := openSpillFolder(dir, root, agent, gid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	for _, tc := range []struct {
+		name  string
+		setup func(root, dir string) (string, string)
+		agent uint32
+		gid   int
+		want  string
+	}{
+		{"a root its group can enter", func(root, dir string) (string, string) { _ = os.Chmod(root, 0o750); return dir, root }, agent, gid, "agent's alone"},
+		{"a root anyone can enter", func(root, dir string) (string, string) { _ = os.Chmod(root, 0o701); return dir, root }, agent, gid, "agent's alone"},
+		{"a folder open to others", func(root, dir string) (string, string) { _ = os.Chmod(dir, 0o771); return dir, root }, agent, gid, "closed to others"},
+		{"a folder of another group", func(root, dir string) (string, string) { return dir, root }, agent, gid + 1, "worker group"},
+		// The walk checks the root first: a root of another user is
+		// refused for what it is, before the folder is looked at.
+		{"a root and folder of another user", func(root, dir string) (string, string) { return dir, root }, agent + 1, gid, "agent's alone"},
+		{"a folder below a folder", func(root, dir string) (string, string) {
+			sub := filepath.Join(dir, "x")
+			_ = os.Mkdir(sub, 0o770)
+			return sub, root
+		}, agent, gid, "not a folder of the spill root"},
+		{"a link", func(root, dir string) (string, string) {
+			link := filepath.Join(root, "sb-link")
+			_ = os.Symlink(dir, link)
+			return link, root
+		}, agent, gid, "without following a link"},
+		{"no folder", func(root, dir string) (string, string) { return filepath.Join(root, "sb-none"), root }, agent, gid, "no such file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, dir := rig(t)
+			d, r := tc.setup(root, dir)
+			f, err := openSpillFolder(d, r, tc.agent, tc.gid)
+			if err == nil {
+				_ = f.Close()
+				t.Fatal("opened")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%v, want %q", err, tc.want)
+			}
+		})
 	}
 }
 
