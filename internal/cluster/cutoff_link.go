@@ -119,6 +119,14 @@ type LinkCutoffShare struct {
 type CutoffShareRef struct {
 	HolderID string `json:"holder_id"`
 	ShareSeq uint64 `json:"share_seq"`
+	// Generation is the cell generation of the named share, on a return or
+	// an ack the leader sends. share_seq is a Raft index, and a restore puts
+	// the index back below numbers the old history already used, so one
+	// number can name a share from before the restore and one from after
+	// it (10.1). A holder acts only on a ref that names its own share's
+	// generation. "" comes from a leader of an older build, and names the
+	// share by holder and share_seq alone, as before.
+	Generation string `json:"generation,omitempty"`
 }
 
 // errCutoffLinkReport is a cut-off report the leader does not act on.

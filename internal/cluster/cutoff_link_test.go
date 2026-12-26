@@ -1217,11 +1217,10 @@ func TestCutoffLinkLeaderRules(t *testing.T) {
 			t.Fatalf("a share with creates was not asked back: %+v", a)
 		}
 	})
-	// An ack names only the holder and the share's seq, and the holder
-	// does not check its generation, so the leader is the one place that
-	// stops a new generation's leader (after a restore) from acking an old
-	// generation's share: the holder would drop records the new cell never
-	// saw.
+	// A new generation's leader (after a restore) never acks an old
+	// generation's share that has records: the holder would drop records
+	// the new cell never saw, and the cell cannot account for them yet
+	// (oldShareLocked, cutoffOldGenerationAccounting).
 	t.Run("an ack only in the share's own generation", func(t *testing.T) {
 		for _, tc := range []struct {
 			name  string

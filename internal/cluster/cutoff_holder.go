@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 )
@@ -331,8 +332,7 @@ func cutoffShareAbove(m cutoffShareMark, last *cutoffShareMark) bool {
 // holder's current one. A return names the holder: share_seq alone could
 // match another pod's share (round-3 review P3-4).
 func (h *cutoffHolder) returnLocked(r CutoffShareRef, final bool) bool {
-	cur := h.st.Share
-	if r.HolderID != h.id || cur == nil || cur.ShareSeq != r.ShareSeq {
+	if !h.namesShareLocked(r) {
 		return false
 	}
 	if h.st.Returned && (h.st.Final || !final) {
@@ -351,8 +351,7 @@ func (h *cutoffHolder) returnLocked(r CutoffShareRef, final bool) bool {
 // counts it as issued. Only a returned share is forgotten: an ack never
 // takes away a share this gateway may still spend from.
 func (h *cutoffHolder) ackedLocked(a CutoffShareRef) {
-	cur := h.st.Share
-	if a.HolderID != h.id || cur == nil || cur.ShareSeq != a.ShareSeq || !h.st.Returned {
+	if !h.namesShareLocked(a) || !h.st.Returned {
 		return
 	}
 	st := cutoffShareState{HolderID: h.id, Last: h.st.Last}
@@ -362,6 +361,48 @@ func (h *cutoffHolder) ackedLocked(a CutoffShareRef) {
 	}
 	close(h.acked)
 	h.acked = make(chan struct{})
+}
+
+// namesShareLocked reports whether ref names this holder's current share:
+// its holder id, its share_seq, and, when the ref carries one, its
+// generation. After a restore the same share_seq can name a share of the
+// old history and one of the new, so a return or an ack meant for one
+// never touches the other (10.1).
+func (h *cutoffHolder) namesShareLocked(ref CutoffShareRef) bool {
+	cur := h.st.Share
+	return ref.HolderID == h.id && cur != nil && cur.ShareSeq == ref.ShareSeq &&
+		(ref.Generation == "" || ref.Generation == cur.Generation)
+}
+
+// cutoffOldGenerationAccounting says the cell can account for creates
+// made from a share of an older cell generation (10.1). With it, the FSM
+// keeps such a share by (generation, holder, share_seq), counts its whole
+// amount in unknown, and settles each record through the restore flow
+// (the cut-off note, 14.2).
+//
+// It is false. This build's leader never acks an old-generation share
+// that has creates: the gateway keeps it, and the cell does not count it
+// (cutoffLinkLeader.oldShareLocked). That is safe only while no create is
+// ever written to a held share. The gateway part (PR D) writes the first
+// one, so it must build the accounting and turn this on.
+// TestCutoffRecordsWaitForOldGenerationAccounting fails when this changes,
+// and it fails if a create reaches a share any other way.
+const cutoffOldGenerationAccounting = false
+
+// errCutoffRecordsNeedAccounting refuses a create on a held share while
+// the cell cannot account for one made under an older generation.
+var errCutoffRecordsNeedAccounting = errors.New("cut-off holder: no create is written to a share before the cell accounts for old-generation shares (cut-off note 10.1, 14.2)")
+
+// addRecordLocked is the one place a create made from the held share is
+// written to it. It refuses every create until the old-generation
+// accounting exists. PR D adds the spend rules (2.3) here.
+func (h *cutoffHolder) addRecordLocked(rec CutoffShareRecord) error {
+	if !cutoffOldGenerationAccounting {
+		return errCutoffRecordsNeedAccounting
+	}
+	st := h.st
+	st.Records = append(slices.Clone(st.Records), rec)
+	return h.saveLocked(st)
 }
 
 // shutdownReturn returns the held share on SIGTERM and waits, at most

@@ -24,6 +24,13 @@ import (
 // gateway) is per term. A new leader starts it empty, so a share's expiry
 // clock starts again at the term's start: an expiry comes later, never
 // earlier.
+//
+// After a restore (a cell generation that cuts a history, 10.1) the cell
+// no longer counts the shares it issued after the backup, and gateways may
+// still hold some. Two rules cover them. A share of another generation is
+// asked back and acked with no FSM op (oldShareLocked). And no share is
+// issued until every gateway has been heard holding none, or a share's
+// life has run (restoreWaitOverLocked).
 
 // The data-plane floor is the build every data-plane node, and the
 // gateway, must report before the leader issues any share (P2-6, the #2030
@@ -67,7 +74,9 @@ var (
 	// ("issue", "ack", "expire", and "<op>_refused" or "<op>_failed"), and
 	// the reports it answered with nothing: "report_refused" (malformed)
 	// and "gateway_mismatch" (a holder id whose share is another
-	// gateway's).
+	// gateway's). Shares of another generation answered with no op count
+	// as "old_generation_return", "old_generation_ack" and, once per
+	// holder and term, "old_generation_kept" (one with creates).
 	cutoffLinkProposals = expvar.NewMap("aerolvm_cutoff_share_proposals_total")
 )
 
@@ -83,6 +92,12 @@ type cutoffHolderSeen struct {
 	// lastShare is when this leader last answered it with its share: the
 	// gateway refreshes its life only on such an answer (2.4).
 	lastShare time.Time
+	// oldShare: its last report held a share of another generation. Such
+	// a holder blocks the issue wait after a restore, and is kept in
+	// memory however long it is silent.
+	oldShare bool
+	// oldKept: it was counted under old_generation_kept this term.
+	oldKept bool
 }
 
 // cutoffLinkLeader is the leader's share driver.
@@ -159,6 +174,9 @@ type cutoffLinkView struct {
 	issued      []CutoffShare
 	outstanding CutoffAmount
 	generation  string
+	// generationCuts: the current generation put a history back (a
+	// restore or recover-quorum), so the issue wait applies.
+	generationCuts bool
 }
 
 func (f *placementFSM) cutoffLinkView(holder string) cutoffLinkView {
@@ -181,7 +199,7 @@ func (f *placementFSM) cutoffLinkView(holder string) cutoffLinkView {
 		}
 	}
 	if g, ok := f.cellGenerationCurrentLocked(); ok {
-		v.generation = g.ID
+		v.generation, v.generationCuts = g.ID, g.cuts()
 	}
 	return v
 }
@@ -230,7 +248,12 @@ func (l *cutoffLinkLeader) answer(gw string, r LinkCutoffReport) *LinkCutoffAnsw
 	seen.lastSync = now
 	ans := &LinkCutoffAnswer{}
 	held := r.Held
+	// A share of another generation was issued before a restore (10.1).
+	// It is checked first: its share_seq may equal the FSM's share's.
+	seen.oldShare = held != nil && v.generation != "" && held.Generation != v.generation
 	switch {
+	case seen.oldShare:
+		l.oldShareLocked(r, seen, ans)
 	case held != nil && held.Returned:
 		if v.share != nil && v.share.ShareSeq == held.ShareSeq {
 			// Only a report with every record: a gateway whose view names
@@ -242,7 +265,7 @@ func (l *cutoffLinkLeader) answer(gw string, r LinkCutoffReport) *LinkCutoffAnsw
 		} else if held.Generation == v.generation {
 			// The cell counts the share as issued no longer: its return
 			// committed, or it expired. The holder may forget it.
-			ans.Acked = &CutoffShareRef{HolderID: r.HolderID, ShareSeq: held.ShareSeq}
+			ans.Acked = &CutoffShareRef{HolderID: r.HolderID, ShareSeq: held.ShareSeq, Generation: held.Generation}
 		}
 	case v.share != nil:
 		s := *v.share
@@ -255,14 +278,14 @@ func (l *cutoffLinkLeader) answer(gw string, r LinkCutoffReport) *LinkCutoffAnsw
 			seen.lastShare = now
 		}
 		if l.returnWantedLocked(gw, r, v, now) {
-			ans.Return = &CutoffShareRef{HolderID: r.HolderID, ShareSeq: s.ShareSeq}
+			ans.Return = &CutoffShareRef{HolderID: r.HolderID, ShareSeq: s.ShareSeq, Generation: v.generation}
 		}
 	case held != nil:
 		// It holds a share the cell no longer counts as issued: one that
 		// expired while it was cut off. Asked back, so it reports what it
 		// made and gets its ack.
 		if held.Generation == v.generation {
-			ans.Return = &CutoffShareRef{HolderID: r.HolderID, ShareSeq: held.ShareSeq}
+			ans.Return = &CutoffShareRef{HolderID: r.HolderID, ShareSeq: held.ShareSeq, Generation: held.Generation}
 		}
 	default:
 		l.maybeIssueLocked(gw, r, v, now)
@@ -271,6 +294,41 @@ func (l *cutoffLinkLeader) answer(gw string, r LinkCutoffReport) *LinkCutoffAnsw
 		return nil
 	}
 	return ans
+}
+
+// oldShareLocked answers a holder that holds a share of another cell
+// generation (10.1). The cell was restored from a backup, so it may never
+// have seen that share, and no FSM op touches it: the ack op matches
+// share_seq alone, and after a restore that number can name a share of
+// the new history. Every ref this sends names the old generation, so the
+// holder never applies it to a newer share with the same number.
+//
+//   - No creates: asked back, and once returned, acked with no op. Nothing
+//     was spent from it, so there is nothing for the cell to count.
+//   - Creates: left with its gateway, which keeps it while it has records
+//     (takeShareLocked), and not counted. The cell cannot account for such
+//     a share yet, so no build writes a create to a share
+//     (cutoffOldGenerationAccounting). It is logged once per term.
+func (l *cutoffLinkLeader) oldShareLocked(r LinkCutoffReport, seen *cutoffHolderSeen, ans *LinkCutoffAnswer) {
+	held := r.Held
+	ref := &CutoffShareRef{HolderID: r.HolderID, ShareSeq: held.ShareSeq, Generation: held.Generation}
+	switch {
+	case held.Made > 0 || len(held.Records) > 0:
+		if !seen.oldKept {
+			seen.oldKept = true
+			cutoffLinkProposals.Add("old_generation_kept", 1)
+			if l.logger != nil {
+				l.logger.Warn("cut-off share: a share from before a restore has creates; the cell cannot account for it",
+					"holder", r.HolderID, "share_seq", held.ShareSeq, "generation", held.Generation, "made", held.Made)
+			}
+		}
+	case held.Returned:
+		ans.Acked = ref
+		cutoffLinkProposals.Add("old_generation_ack", 1)
+	default:
+		ans.Return = ref
+		cutoffLinkProposals.Add("old_generation_return", 1)
+	}
 }
 
 // returnWantedLocked reports whether the holder should return the share
@@ -313,7 +371,10 @@ func (l *cutoffLinkLeader) newestLocked(gw, holder string, now time.Time) bool {
 // gateways it has, and whether every node is at the floor.
 type cutoffPlane struct {
 	gateways int64
-	atFloor  bool
+	// gatewayIDs are the gateways' node ids, for the issue wait after a
+	// restore.
+	gatewayIDs []string
+	atFloor    bool
 }
 
 // planeLocked reads the data plane, at most once per cutoffPlaneCache: the
@@ -334,6 +395,7 @@ func (l *cutoffLinkLeader) planeLocked(now time.Time) cutoffPlane {
 			}
 			if hasCutoffIngressRole(m.Role) {
 				p.gateways++
+				p.gatewayIDs = append(p.gatewayIDs, m.NodeID)
 			}
 		}
 		l.plane, l.planeAt = p, now
@@ -369,13 +431,15 @@ func hasCutoffIngressRole(role string) bool {
 // maybeIssueLocked proposes a share for a holder that holds none, when the
 // rules of 2.2 hold: a live, unpaused grant; a holder that did not opt out
 // and is the newest under its gateway id; a cell generation id to issue
-// under; every data-plane node at the floor; and room under the grant.
-// Apply checks the grant, the pause and the room again.
+// under; every data-plane node at the floor; after a restore, the issue
+// wait (10.1); and room under the grant. Apply checks the grant, the pause
+// and the room again.
 func (l *cutoffLinkLeader) maybeIssueLocked(gw string, r LinkCutoffReport, v cutoffLinkView, now time.Time) {
 	switch {
 	case v.grant == nil || v.paused || r.OptedOut || v.generation == "",
 		l.inflight[r.HolderID], !l.newestLocked(gw, r.HolderID, now),
-		r.Build < cutoffSharesFSMOpsVersion, !l.planeLocked(now).atFloor:
+		r.Build < cutoffSharesFSMOpsVersion, !l.planeLocked(now).atFloor,
+		!l.restoreWaitOverLocked(v, now):
 		return
 	}
 	amount := l.targetLocked(*v.grant, now)
@@ -384,6 +448,44 @@ func (l *cutoffLinkLeader) maybeIssueLocked(gw string, r LinkCutoffReport, v cut
 	}
 	l.proposeLocked("issue", opIssueCutoffShare, CutoffShareCommand{HolderID: r.HolderID, GatewayID: gw,
 		GrantID: v.grantID, Amount: amount})
+}
+
+// restoreWaitOverLocked reports whether the leader may issue under a
+// generation that put a history back (10.1). The cell no longer counts
+// the shares it issued after the backup, and a gateway may still hold
+// one, so nothing is issued until either:
+//   - every gateway of the data plane has a holder heard this term, and
+//     no holder heard this term holds a share of another generation; or
+//   - the grant's life and the slack have run since this term began.
+//
+// The FSM keeps no wall time for the change, so each new term waits
+// again: a later first share is the safe side. "Every gateway" counts only
+// from linkReportAlive into the term: the plane is this server's memory of
+// the gateways' reports, and one it has not heard yet is not in it.
+func (l *cutoffLinkLeader) restoreWaitOverLocked(v cutoffLinkView, now time.Time) bool {
+	if !v.generationCuts {
+		return true
+	}
+	waited := now.Sub(l.termStart)
+	switch {
+	case waited >= time.Duration(v.grant.LifeSeconds)*time.Second+cutoffExpireSlack:
+		return true
+	case waited < linkReportAlive:
+		return false
+	}
+	heard := make(map[string]bool, len(l.holders))
+	for _, h := range l.holders {
+		if h.oldShare {
+			return false
+		}
+		heard[h.gatewayID] = true
+	}
+	for _, gw := range l.planeLocked(now).gatewayIDs {
+		if !heard[gw] {
+			return false
+		}
+	}
+	return true
 }
 
 // ackLocked proposes the ack of a returned share, with its records, once
@@ -472,7 +574,7 @@ func (l *cutoffLinkLeader) tick() {
 	}
 	cutoffSharesSilent.Set(silent)
 	for id, h := range l.holders {
-		if now.Sub(h.lastSync) > cutoffHolderForget && !l.holdsShare(v, id) {
+		if now.Sub(h.lastSync) > cutoffHolderForget && !l.holdsShare(v, id) && !h.oldShare {
 			delete(l.holders, id)
 		}
 	}
