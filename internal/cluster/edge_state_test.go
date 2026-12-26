@@ -223,6 +223,10 @@ func TestEdgeStateGenerations(t *testing.T) {
 		{name: "the report before, from a gateway behind", at: time.Minute + 30*time.Second, term: 1, rep: gen(5, "34.120.7.10"), stale: true, kept: "34.120.7.11"},
 		{name: "a repeat of the kept one", at: 2 * time.Minute, term: 1, rep: gen(6, "34.120.7.11"), kept: "34.120.7.11"},
 		{name: "the operator changes back", at: 3 * time.Minute, term: 1, rep: gen(7, "34.120.7.10"), changed: true, kept: "34.120.7.10"},
+		// Every gateway repeats the kept report every 5 minutes: a repeat
+		// must not push the grace on, or an older report is never taken
+		// again, and a second data plane never shows as a flip.
+		{name: "a repeat late in the grace", at: 3*time.Minute + grace - 2*time.Second, term: 1, rep: gen(7, "34.120.7.10"), kept: "34.120.7.10"},
 		{name: "older, just inside the grace", at: 3*time.Minute + grace - time.Second, term: 1, rep: gen(6, "34.120.7.11"), stale: true, kept: "34.120.7.10"},
 		{name: "older, past the grace", at: 3*time.Minute + grace, term: 1, rep: gen(6, "34.120.7.11"), changed: true, flip: true, kept: "34.120.7.11"},
 		{name: "no generation", at: 3*time.Minute + grace + time.Second, term: 1, rep: edgeReport("34.120.7.12"), changed: true, kept: "34.120.7.12"},
