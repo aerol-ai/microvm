@@ -144,8 +144,10 @@ func TestSharedReadOutlivesTheSenderThatGaveUp(t *testing.T) {
 	for _, id := range ids {
 		err := got[id]
 		if id == sender {
-			if !errors.Is(err, context.Canceled) || errors.Is(err, ErrOwnershipFenced) {
-				t.Fatalf("%s, which gave up while its read was out: %v; want its own context's error, never a start", id, err)
+			// The sentinel is what the API answers without a WARN line
+			// (apihttp.Classify).
+			if !errors.Is(err, context.Canceled) || !errors.Is(err, ErrCreateEndedBeforeOwnershipRead) || errors.Is(err, ErrOwnershipFenced) {
+				t.Fatalf("%s, which gave up while its read was out: %v; want its own context's error, marked as the create's end, never a start", id, err)
 			}
 			continue
 		}
