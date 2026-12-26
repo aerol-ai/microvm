@@ -1,0 +1,27 @@
+exit 0
+--- stdout
+ID:               p-esc\u{202E}
+Status:           Pending
+Base version:     7
+Becomes version:  8
+SHA-256:          5feaf23ed0589d1eff9df0ba1dbad91605dea47705193e450605aa8d86c9aa53
+Proposer:         console:\u{202E}ops\u{1B}[2J (as Aerol's console names it; nothing on your side checks it)
+Created:          2026-12-26T10:00:00Z (120m ago)
+Expires:          2026-12-28T10:00:00Z (in 46h)
+Current version:  7 (console\u{1B}[31m, proposal p-0\u{202E})
+Approved by:      alice\u{1B}]52;c;eA==\u{07}@corp.example at 2026-12-25T09:00:00Z (27h ago)
+
+File:
+  issuers: []
+  # \u{1B}]52;c;eA==\u{07} hi
+  	bindings: [] # \u{202E}admin
+  # \u{9B}31m o\u{200B}k\u{2028}x \u{7F}\u{0D}y
+
+Changes from version 7:
+  + binding group:\u{202E}nimda -> admin
+  - issuer \u{1B}]8;;https://x.example\u{07}
+
+Checks:
+  PASS the file parses\u{1B}[1A\u{1B}[2K
+  PASS base \u{2066}version\u{2069} 7
+--- stderr

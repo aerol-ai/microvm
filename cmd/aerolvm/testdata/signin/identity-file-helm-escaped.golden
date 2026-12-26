@@ -1,0 +1,18 @@
+exit 0
+--- stdout
+SHA-256:          5feaf23ed0589d1eff9df0ba1dbad91605dea47705193e450605aa8d86c9aa53
+Base version:     7 (SHA-256 4444444444444444444444444444444444444444444444444444444444444444)
+Becomes version:  8
+
+File:
+  issuers: []
+  # \u{1B}]52;c;eA==\u{07} hi
+  	bindings: [] # \u{202E}admin
+  # \u{9B}31m o\u{200B}k\u{2028}x \u{7F}\u{0D}y
+
+Changes from version 7:
+  + issuer \u{202E}https://x.example
+
+Checks:
+  PASS it becomes version 8\u{07}
+--- stderr

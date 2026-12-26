@@ -4,7 +4,7 @@ ID:               p-bad
 Status:           Pending
 Base version:     7
 Becomes version:  8
-SHA-256:          1111111111111111111111111111111111111111111111111111111111111111
+SHA-256:          7e6e2187ed78a2af82e7dec9b49987c8eb19c77b57ae653ff7f871e94c1a654e
 Proposer:         console:ops@aerol.example (as Aerol's console names it; nothing on your side checks it)
 Created:          2026-12-26T10:00:00Z (120m ago)
 Expires:          2026-12-28T10:00:00Z (in 46h)

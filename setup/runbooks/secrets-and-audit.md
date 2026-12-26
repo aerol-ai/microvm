@@ -1427,7 +1427,9 @@ cell's own operator token is refused.
 2. Choose the file to approve on that version:
    - The Helm file: `aerolvm identity-file helm` shows it, its SHA-256
      and the checks. `aerolvm identity-file approve-helm` shows the same,
-     asks, and approves it on the cell's version and hash from step 1.
+     asks, and approves it on the base the helm view shows: its base
+     version and that version's SHA-256. After a wiped Secret, that base
+     is the cell's version from step 1.
    - Or a file the console proposes again on the cell's version: approve
      that proposal as any other (`aerolvm get signinproposals`, then
      `aerolvm approve signinproposal <id>`).
@@ -1443,6 +1445,14 @@ version fails for another reason: see
 back from a backup taken before the last approval key rotation holds an
 older approved version and lost the newer key: this step does not cover
 that case yet.
+
+A file that holds a control or invisible character gets a FAIL check
+and is never approved. That covers a terminal escape, a bidi control
+such as U+202E, a zero-width space and a line separator. Tabs and line
+ends (LF or CR LF) are fine. The same check stops a gateway from signing
+a Helm change by itself: it logs "the Helm identity file changed but is
+not signed", with the line and the character. Take the character out of
+the Helm values, and the next pass signs the file.
 
 ### Identity approval unpublished
 

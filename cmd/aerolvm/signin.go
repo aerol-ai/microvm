@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/aerol-ai/microvm/internal/agenttools"
 )
@@ -26,9 +29,12 @@ import (
 // the wire shapes are declared here, as pkg/models/signin_approvals.go has
 // them.
 //
-// The gateway runs every check and words it; the CLI prints the words and
-// never judges a file itself. An approval names the base version and the
-// SHA-256 of the file the admin read, so only those bytes are approved.
+// The gateway runs the checks and words them. The CLI judges two things
+// itself. The file it shows must hash to the SHA-256 it sends, so an
+// approval names the bytes the admin read and no others. And nothing that
+// came through Aerol's side of the cell reaches the terminal raw: every
+// gateway string a person reads goes through visibleLine or visibleText
+// first. JSON and YAML output stay the gateway's bytes, for programs.
 
 const (
 	kindSignInProposal = "signinproposal"
@@ -194,6 +200,94 @@ type signInApproveResult struct {
 	Checks     []signInCheck `json:"checks"`
 }
 
+// visibleLine is a gateway string as a person may see it on one line. A
+// control character (tab and newline too), a format character such as the
+// bidi override U+202E or a zero-width space, a line or paragraph
+// separator, and bytes that are not UTF-8 print as escapes: \u{202E},
+// \x{FF}. The text passed through Aerol's side of the cell. A terminal
+// escape in it could write to the admin's clipboard, and a bidi control
+// could show a line that reads otherwise than its bytes. The set is the
+// one identity.unprintableRune refuses in an approver's name; sso.go's
+// printable drops the controls from a provider's text the same way.
+func visibleLine(s string) string { return visible(s, false) }
+
+// visibleText is visibleLine for a whole file: its tabs and line ends (LF,
+// or CR LF, shown as LF) stay, as identity.HiddenRune lets them.
+func visibleText(s string) string { return visible(s, true) }
+
+func visible(s string, text bool) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == utf8.RuneError && size == 1:
+			fmt.Fprintf(&b, `\x{%02X}`, s[i])
+		case text && (r == '\n' || r == '\t'):
+			b.WriteRune(r)
+		case text && r == '\r' && strings.HasPrefix(s[i+1:], "\n"):
+			// A CR LF line end: the LF writes it.
+		case unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp):
+			fmt.Fprintf(&b, `\u{%02X}`, r)
+		default:
+			b.WriteRune(r)
+		}
+		i += size
+	}
+	return b.String()
+}
+
+func visibleLines(lines []string) []string {
+	out := make([]string, len(lines))
+	for i, l := range lines {
+		out[i] = visibleLine(l)
+	}
+	return out
+}
+
+func visibleChecks(checks []signInCheck) []signInCheck {
+	out := make([]signInCheck, len(checks))
+	for i, ch := range checks {
+		out[i] = signInCheck{Pass: ch.Pass, Text: visibleLine(ch.Text)}
+	}
+	return out
+}
+
+// The visible copies are what the human views print. The decoded values
+// stay as the gateway sent them: an approval sends those, and the hash
+// check reads them.
+
+func (p signInProposal) visible() signInProposal {
+	p.ID, p.ContentSHA256, p.Proposer, p.Status = visibleLine(p.ID), visibleLine(p.ContentSHA256), visibleLine(p.Proposer), visibleLine(p.Status)
+	return p
+}
+
+func (d signInProposalDetail) visible() signInProposalDetail {
+	d.signInProposal = d.signInProposal.visible()
+	d.Content, d.Changes, d.Checks = visibleText(d.Content), visibleLines(d.Changes), visibleChecks(d.Checks)
+	return d
+}
+
+func (f signInFile) visible() signInFile {
+	f.ContentSHA256, f.Source, f.ProposalID, f.Approver = visibleLine(f.ContentSHA256), visibleLine(f.Source), visibleLine(f.ProposalID), visibleLine(f.Approver)
+	if f.Pending != nil {
+		p := *f.Pending
+		p.Source, p.ProposalID, p.Approver = visibleLine(p.Source), visibleLine(p.ProposalID), visibleLine(p.Approver)
+		f.Pending = &p
+	}
+	if f.Recovery != nil {
+		r := *f.Recovery
+		r.CellSHA256 = visibleLine(r.CellSHA256)
+		f.Recovery = &r
+	}
+	return f
+}
+
+func (h signInHelm) visible() signInHelm {
+	h.Content, h.ContentSHA256, h.BaseSHA256 = visibleText(h.Content), visibleLine(h.ContentSHA256), visibleLine(h.BaseSHA256)
+	h.Changes, h.Checks = visibleLines(h.Changes), visibleChecks(h.Checks)
+	return h
+}
+
 // signInStatusWords is the STATUS column for each status the gateway sends.
 var signInStatusWords = map[string]string{
 	"pending":            "Pending",
@@ -227,12 +321,14 @@ func whenUntil(now, t time.Time) string {
 	return whenAgo(now, t)
 }
 
-// approvalRefusal adds the fix for the refusals people meet.
+// approvalRefusal adds the fix for the refusals people meet. The gateway's
+// words may quote the cell's, so they print through visibleLine too.
 func approvalRefusal(err error) error {
 	e := agenttools.Classify(err)
 	if e.HTTPStatus == http.StatusNotFound && strings.Contains(e.Message, "remote cell's gateways only") {
 		e.Hint = "point aerolvm at one of your gateways: aerolvm login <gateway URL>"
 	}
+	e.Message = visibleLine(e.Message)
 	return e
 }
 
@@ -287,7 +383,7 @@ func getSignInProposalsKind(ctx context.Context, a *app, c *commonFlags, call ki
 		return exitOK
 	case "name":
 		for _, p := range list {
-			fmt.Fprintf(a.stdout, "%s/%s\n", kindSignInProposal, p.p.ID)
+			fmt.Fprintf(a.stdout, "%s/%s\n", kindSignInProposal, visibleLine(p.p.ID))
 		}
 		return exitOK
 	}
@@ -301,7 +397,7 @@ func getSignInProposalsKind(ctx context.Context, a *app, c *commonFlags, call ki
 		}
 		rows := make([][]string, 0, len(list))
 		for _, raw := range list {
-			p := raw.p
+			p := raw.p.visible()
 			row := []string{p.ID, strconv.FormatUint(p.BaseVersion, 10), p.status(), p.ExpiresAt.UTC().Format(time.RFC3339), dash(p.Proposer)}
 			if format == "wide" {
 				approved := "-"
@@ -314,7 +410,7 @@ func getSignInProposalsKind(ctx context.Context, a *app, c *commonFlags, call ki
 		}
 		table(a.stdout, header, rows)
 	}
-	a.noteSignInFile(now, resp.File)
+	a.noteSignInFile(now, resp.File.visible())
 	return exitOK
 }
 
@@ -351,10 +447,11 @@ func pendingFrom(p signInPending) string {
 	return p.Source
 }
 
-// shortSum is the first 12 hex characters of a SHA-256, for a table.
+// shortSum is the first 12 hex characters of a SHA-256, for a table. It
+// counts runes, so a value that is not hex is never cut inside one.
 func shortSum(s string) string {
-	if len(s) > 12 {
-		return s[:12]
+	if r := []rune(s); len(r) > 12 {
+		return string(r[:12])
 	}
 	return dash(s)
 }
@@ -375,7 +472,7 @@ func describeSignInProposalKind(ctx context.Context, a *app, c *commonFlags, cal
 		a.printObjects(format, "proposals", rawItems([]json.RawMessage{raw}), true)
 		return exitOK
 	}
-	a.writeSignInProposal(a.stdout, d, file)
+	a.writeSignInProposal(a.stdout, d.visible(), file.visible())
 	return exitOK
 }
 
@@ -499,15 +596,16 @@ func approveSignInProposalKind(ctx context.Context, a *app, c *commonFlags, call
 	if err != nil {
 		return a.fail(c, err, exitError)
 	}
+	shown := d.visible()
 	if !(c.json && call.yes) {
-		a.writeSignInProposal(a.stderr, d, file)
+		a.writeSignInProposal(a.stderr, shown, file.visible())
 	}
-	if code, ok := a.confirmSignInApproval(c, call, d.Checks, d.ContentSHA256,
-		fmt.Sprintf("Approve sign-in proposal %s as version %d? [y/N] ", d.ID, d.BaseVersion+1)); !ok {
+	if code, ok := a.confirmSignInApproval(c, call, d.Checks, d.Content, d.ContentSHA256,
+		fmt.Sprintf("Approve sign-in proposal %s as version %d? [y/N] ", shown.ID, d.BaseVersion+1)); !ok {
 		return code
 	}
 	body := signInApproveRequest{BaseVersion: d.BaseVersion, ContentSHA256: d.ContentSHA256}
-	return a.sendSignInApproval(ctx, c, signInPath+"/proposals/"+url.PathEscape(d.ID)+"/approve", body, kindSignInProposal+"/"+d.ID)
+	return a.sendSignInApproval(ctx, c, signInPath+"/proposals/"+url.PathEscape(d.ID)+"/approve", body, kindSignInProposal+"/"+shown.ID)
 }
 
 // checkApproveFlags refuses what approve cannot do before any call: a
@@ -533,13 +631,20 @@ func isSHA256Hex(s string) bool {
 }
 
 // confirmSignInApproval runs the gateway's checks and the admin's: any
-// FAIL ends it with no question; --sha256 must name the file read now;
-// then, without --yes, a person answers y.
-func (a *app) confirmSignInApproval(c *commonFlags, call kindCall, checks []signInCheck, sum, question string) (int, bool) {
+// FAIL ends it with no question; the file shown must hash to sum, the
+// hash the approval sends; --sha256 must name the file read now; then,
+// without --yes, a person answers y.
+func (a *app) confirmSignInApproval(c *commonFlags, call kindCall, checks []signInCheck, content, sum, question string) (int, bool) {
 	if fail := firstFail(checks); fail != "" {
 		return a.fail(c, &agenttools.Error{Code: agenttools.CodeConflict, HTTPStatus: http.StatusConflict,
-			Message: "nothing approved: a check failed: " + fail}, exitError), false
+			Message: "nothing approved: a check failed: " + visibleLine(fail)}, exitError), false
 	}
+	if got := sha256.Sum256([]byte(content)); !strings.EqualFold(hex.EncodeToString(got[:]), sum) {
+		return a.fail(c, &agenttools.Error{Code: agenttools.CodeConflict, HTTPStatus: http.StatusConflict,
+			Message: fmt.Sprintf("nothing approved: the file shown has SHA-256 %x, but the gateway names %s", got, visibleLine(sum)),
+			Hint:    "the approval would name other bytes than the ones you read; read it again, and tell your gateway's operator if this repeats"}, exitError), false
+	}
+	// sum is the content's hex now, so it prints as it is.
 	if call.sha256 != "" && !strings.EqualFold(call.sha256, sum) {
 		return a.fail(c, &agenttools.Error{Code: agenttools.CodeConflict, HTTPStatus: http.StatusConflict,
 			Message: "nothing approved: the file is not the one you named: its SHA-256 is " + sum + " now", Hint: "read it again, and approve it only if you still want it"}, exitError), false
@@ -597,8 +702,8 @@ func (a *app) sendSignInApproval(ctx context.Context, c *commonFlags, path strin
 			return exitError
 		}
 		fmt.Fprintln(a.stderr, "\nChecks at the approval:")
-		writeChecks(a.stderr, res.Checks)
-		a.note("aerolvm: %s", res.Message)
+		writeChecks(a.stderr, visibleChecks(res.Checks))
+		a.note("aerolvm: %s", visibleLine(res.Message))
 		return exitError
 	}
 	return a.fail(c, approvalRefusal(refusalFrom(resp, raw)), exitError)
@@ -657,6 +762,7 @@ func runIdentityFileShow(ctx context.Context, a *app, args []string) int {
 		a.printJSON(raw)
 		return exitOK
 	}
+	f = f.visible()
 	now := a.clock()
 	cell := "unknown: this gateway has not read the cell yet"
 	if f.CellVersion != nil {
@@ -708,7 +814,7 @@ func runIdentityFileHelm(ctx context.Context, a *app, args []string) int {
 		a.printJSON(raw)
 		return exitOK
 	}
-	writeSignInHelm(a.stdout, h)
+	writeSignInHelm(a.stdout, h.visible())
 	return exitOK
 }
 
@@ -770,9 +876,9 @@ func runIdentityFileApproveHelm(ctx context.Context, a *app, args []string) int 
 		return a.fail(c, err, exitError)
 	}
 	if !(c.json && call.yes) {
-		writeSignInHelm(a.stderr, h)
+		writeSignInHelm(a.stderr, h.visible())
 	}
-	if code, ok := a.confirmSignInApproval(c, call, h.Checks, h.ContentSHA256,
+	if code, ok := a.confirmSignInApproval(c, call, h.Checks, h.Content, h.ContentSHA256,
 		fmt.Sprintf("Approve the Helm file as version %d? [y/N] ", h.BaseVersion+1)); !ok {
 		return code
 	}

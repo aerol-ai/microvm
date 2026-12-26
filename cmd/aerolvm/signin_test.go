@@ -15,10 +15,13 @@ import (
 // signInNow is the clock the sign-in goldens are written at.
 var signInNow = time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
 
+// The SHA-256 of fakeP1's, fakeP2's and fakeHelm's content: approve checks
+// that the file it shows hashes to the one it sends. sumCell is the cell's
+// version 7, which the CLI never hashes.
 const (
-	sumP1   = "1111111111111111111111111111111111111111111111111111111111111111"
-	sumP2   = "2222222222222222222222222222222222222222222222222222222222222222"
-	sumHelm = "3333333333333333333333333333333333333333333333333333333333333333"
+	sumP1   = "7e6e2187ed78a2af82e7dec9b49987c8eb19c77b57ae653ff7f871e94c1a654e"
+	sumP2   = "08d10430a18ce0fb5074c702d926f702b659d51e57c73c050f071e7468782d3b"
+	sumHelm = "90154f14df7ad3dc6e8f61126b1e65b785e01a4018a0c6bb68f2680f0b69b958"
 	sumCell = "4444444444444444444444444444444444444444444444444444444444444444"
 )
 

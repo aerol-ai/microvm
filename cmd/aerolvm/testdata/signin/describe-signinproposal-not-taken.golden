@@ -4,7 +4,7 @@ ID:               p-2
 Status:           approved, not yet taken by the cell; approved at 2026-12-26T11:55:00Z (5m ago)
 Base version:     7
 Becomes version:  8
-SHA-256:          2222222222222222222222222222222222222222222222222222222222222222
+SHA-256:          08d10430a18ce0fb5074c702d926f702b659d51e57c73c050f071e7468782d3b
 Proposer:         console:ops@aerol.example (as Aerol's console names it; nothing on your side checks it)
 Created:          2026-12-26T09:00:00Z (3h ago)
 Expires:          2026-12-28T09:00:00Z (in 45h)

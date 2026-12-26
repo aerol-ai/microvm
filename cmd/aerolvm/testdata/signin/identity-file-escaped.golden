@@ -1,0 +1,9 @@
+exit 0
+--- stdout
+Version:       7 (console\u{1B}[31m, proposal p-0\u{202E})
+SHA-256:       4444444444444444444444444444444444444444444444444444444444444444
+Approved by:   alice\u{1B}]52;c;eA==\u{07}@corp.example at 2026-12-25T09:00:00Z (27h ago)
+Cell version:  7
+Sign-in:       works
+Pending:       version 8 (console, proposal p-\u{200B}2): approved, not yet taken by the cell; approved at 2026-12-26T11:55:00Z (5m ago), by bob\u{2028}@corp.example
+--- stderr
