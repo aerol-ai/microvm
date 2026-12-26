@@ -9,13 +9,28 @@ import (
 	"github.com/aerol-ai/microvm/pkg/dnssuffix"
 )
 
-// cloudApexes are cloud providers' whole domains that the Public Suffix
-// List does not mark as wide. amazonaws.com sits over plain rules
-// (us-east-1.amazonaws.com), not over a wildcard rule, so neither probe in
-// HostZoneKind sees it, and its own suffix is com, in the ICANN section,
-// as a customer's domain's is. A zone that is one is refused; a zone under
-// one is the cloud's, never a customer's own (#2207).
-var cloudApexes = []string{"amazonaws.com", "amazonaws.com.cn", "azure.com"}
+// cloudApexes are the known cloud and CDN providers' whole domains that
+// the Public Suffix List does not mark as wide. amazonaws.com sits over
+// plain rules (us-east-1.amazonaws.com), not over a wildcard rule, so
+// neither probe in HostZoneKind sees it, and its own suffix is com, in the
+// ICANN section, as a customer's domain's is. The others are the same. A
+// zone that is one is refused; a zone under one is the cloud's, never a
+// customer's own (#2207). A load balancer zone under one, such as
+// cloudapp.usgovcloudapi.net, is not listed: it is a shared zone under its
+// apex, as cloudapp.azure.com is. A provider not listed here sorts as a
+// customer's own zone: the docs say so.
+var cloudApexes = []string{
+	// AWS: the commercial, China and European Sovereign Cloud partitions,
+	// the isolated partitions, and its other service domains.
+	"amazonaws.com", "amazonaws.com.cn", "amazonaws.eu",
+	"c2s.ic.gov", "sc2s.sgov.gov", "cloud.adc-e.uk", "csp.hci.ic.gov",
+	"on.aws", "api.aws", "aws.dev", "amazonlightsail.com", "amazoncognito.com",
+	// Azure: the public, US Government and China clouds.
+	"azure.com", "windows.net", "usgovcloudapi.net", "chinacloudapi.cn", "chinacloudapp.cn", "azure.cn",
+	// Google Cloud (bc.googleusercontent.com names spell any VM's
+	// address), Oracle Cloud, Fastly.
+	"googleusercontent.com", "oraclecloud.com", "fastly.net",
+}
 
 // ZoneKind is who answers the DNS of a host zone a cell takes.
 type ZoneKind int

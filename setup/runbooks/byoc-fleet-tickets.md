@@ -110,8 +110,15 @@ and on the AerolCluster:
   Load Balancers in a region);
 - a zone whose every child is a public suffix, such as
   `elb.amazonaws.com` or `compute-1.amazonaws.com`;
-- a cloud's whole domain: `amazonaws.com`, `amazonaws.com.cn`,
-  `azure.com`;
+- a known cloud or CDN provider's whole domain:
+  - AWS: `amazonaws.com`, `amazonaws.com.cn`, `amazonaws.eu`,
+    `c2s.ic.gov`, `sc2s.sgov.gov`, `cloud.adc-e.uk`, `csp.hci.ic.gov`,
+    `on.aws`, `api.aws`, `aws.dev`, `amazonlightsail.com`,
+    `amazoncognito.com`;
+  - Azure: `azure.com`, `windows.net`, `usgovcloudapi.net`,
+    `chinacloudapi.cn`, `chinacloudapp.cn`, `azure.cn`;
+  - Google Cloud `googleusercontent.com`, Oracle Cloud `oraclecloud.com`
+    and Fastly `fastly.net`;
 - a zone under a top-level domain the Public Suffix List does not know,
   such as `corp`.
 
@@ -119,11 +126,20 @@ No setting turns these on. So a host name of an Application or Classic
 Load Balancer is never taken: use a Network Load Balancer and its
 addresses.
 
+A zone under one of those domains, such as
+`cloudapp.usgovcloudapi.net`, is a shared cloud zone (below). A zone in
+the Public Suffix List's private section is one too. The list above
+holds only the providers we know. **Any other zone counts as the
+customer's own**, even if a cloud runs it.
+
 **A customer's own zone** (for example `lb.bank.example.com`) is taken.
 The cell shows the `EdgeHostZoneRisk` condition (reason `OwnZone`), and
 each server warns at start. The customer runs that DNS, so they can
 point a name somewhere else after the check, and the deny list sees
-only the name.
+only the name. So with an own zone listed, nothing stops a report's
+host name from pointing at Aerol's machines later. "Never at Aerol's
+machines" holds only for addresses, and for host names under a shared
+cloud zone with Aerol's names in the deny list.
 
 **A shared cloud zone** (for example `elb.us-east-1.amazonaws.com`,
 where Network Load Balancers have their names) is taken only with
