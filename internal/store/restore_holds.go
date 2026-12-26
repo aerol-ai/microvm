@@ -298,7 +298,8 @@ func (s *Store) ReleaseRestoreHolds(ctx context.Context, generation string, rele
 // carry the reason heldAs (#2296). It is for a caller whose proof rests on
 // that reason: the unproven-hold recheck ends only an unproven hold. A
 // hold's reason can change after the caller read it, with no lifecycle
-// lock (SetRestoreHoldReasons), and the release then ends nothing.
+// lock (a reset's confirm writes every open hold as pending), and the
+// release then ends nothing.
 func (s *Store) ReleaseRestoreHoldsHeldAs(ctx context.Context, generation, heldAs string, release map[string]string) (int, error) {
 	if strings.TrimSpace(heldAs) == "" {
 		return 0, errors.New("release restore holds: the reason the holds must carry is required")
@@ -343,8 +344,20 @@ func (s *Store) releaseRestoreHolds(ctx context.Context, generation, heldAs stri
 	return len(done), nil
 }
 
+// restoreHoldReasonSQL is the release pass's reason write: a claim on a
+// hold still open and pending under the pass's cell id, in one statement
+// with no read before it.
+const restoreHoldReasonSQL = `UPDATE restore_holds SET reason = ? WHERE sandbox_id = ? AND generation_to = ? AND state = 'open' AND reason = 'pending'`
+
 // SetRestoreHoldReasons records why each hold stays, for holds opened for
-// generation.
+// generation that are still pending: the release pass decides only the
+// holds it read as pending. A hold that has changed since the pass read
+// it keeps what it has now (#2324). The admin's keep or a local decision
+// may have closed it and HoldUnprovenCopy opened it again as unproven
+// under the same id, and the unproven-hold recheck owns that hold. A
+// reason written on it would stop the recheck's release
+// (ReleaseRestoreHoldsHeldAs) from ever ending it, and it would wait for
+// the admin or the next reset.
 func (s *Store) SetRestoreHoldReasons(ctx context.Context, generation string, reasons map[string]string) error {
 	if len(reasons) == 0 {
 		return nil
@@ -355,8 +368,7 @@ func (s *Store) SetRestoreHoldReasons(ctx context.Context, generation string, re
 	}
 	defer tx.Rollback()
 	for id, reason := range reasons {
-		if _, err := tx.ExecContext(ctx, `UPDATE restore_holds SET reason = ? WHERE sandbox_id = ? AND state = 'open' AND generation_to = ?`,
-			reason, strings.TrimSpace(id), generation); err != nil {
+		if _, err := tx.ExecContext(ctx, restoreHoldReasonSQL, reason, strings.TrimSpace(id), generation); err != nil {
 			return fmt.Errorf("set restore hold reasons: %w", err)
 		}
 	}

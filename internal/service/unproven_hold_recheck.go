@@ -209,12 +209,14 @@ func (s *Service) closePlacedUnprovenHold(ctx context.Context, gen string, h sto
 		return false, nil
 	}
 	// Two steps can change the hold since the re-read, as neither takes the
-	// lifecycle lock: the admin's keep may have ended it, and the release
-	// pass may have written another reason on it (SetRestoreHoldReasons).
-	// So the release matches the reason too (#2296): it ends only a hold
-	// that is still unproven, and otherwise finds nothing and counts
-	// nothing. A hold with another reason is not the hold the re-read
-	// checked; the pass that owns that reason decides it.
+	// lifecycle lock: the admin's keep may have ended it, and a reset's
+	// confirm, retried under the same cell id, may have written it as
+	// pending. (The release pass writes its reasons only on pending holds,
+	// #2324, so it never turns this one.) So the release matches the
+	// reason too (#2296): it ends only a hold that is still unproven, and
+	// otherwise finds nothing and counts nothing. A hold with another
+	// reason is not the hold the re-read checked; the pass that owns that
+	// reason decides it.
 	n, err := s.store.ReleaseRestoreHoldsHeldAs(ctx, gen, store.RestoreHoldUnproven, map[string]string{h.SandboxID: store.RestoreHoldReleasedPlaced})
 	if err != nil || n == 0 {
 		return false, err
