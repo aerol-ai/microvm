@@ -352,11 +352,12 @@ func (r *ClusterReconciler) edgeReport(ctx context.Context, c *v1.AerolCluster) 
 	default:
 		r.dns().drop(key)
 	}
-	slices.Sort(rep.Addresses)
+	edgedns.SortAddresses(rep.Addresses)
 	rep.Addresses = slices.Compact(rep.Addresses)
 	// The cell refuses a report with more (edgedns.Report.Check). An NLB
-	// in 5 zones with IPv6 has 10. The cut is the same on every pass (the
-	// list is sorted), and the Warning says what it left out.
+	// in 5 zones with IPv6 has 10. The cut keeps IPv4 addresses first, so
+	// IPv4-only clients reach every zone (#2234). It is the same on every
+	// pass (the order is total), and the Warning says what it left out.
 	if n := len(rep.Addresses); n > edgedns.MaxReportAddresses {
 		cut := fmt.Sprintf("the gateways' load balancer has %d addresses, and a report takes at most %d: it leaves out %s, so Aerol's records do not point at them", n, edgedns.MaxReportAddresses, strings.Join(rep.Addresses[edgedns.MaxReportAddresses:], ", "))
 		why = strings.Join(slices.DeleteFunc([]string{why, cut}, func(s string) bool { return s == "" }), "; ")

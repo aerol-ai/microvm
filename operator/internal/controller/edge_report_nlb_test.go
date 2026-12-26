@@ -48,11 +48,18 @@ func TestEdgeReportLoadBalancerAddresses(t *testing.T) {
 		{name: "GKE: an IP", ingress: []corev1.LoadBalancerIngress{{IP: "34.120.7.10"}}, ok: true, want: []string{"34.120.7.10"}},
 		{name: "Azure: IPv4 and IPv6", ingress: []corev1.LoadBalancerIngress{{IP: "20.51.1.2"}, {IP: "2603:1030::7"}, {IP: "20.51.1.2"}}, ok: true, want: []string{"20.51.1.2", "2603:1030::7"}},
 		{name: "a name under no AWS domain", ingress: []corev1.LoadBalancerIngress{{Hostname: "lb.example.net"}}, ok: true, want: []string{"lb.example.net"}},
+		// A host name goes after the addresses, even one that string
+		// order puts first (#2234).
+		{name: "a host name after an IP", ingress: []corev1.LoadBalancerIngress{{Hostname: "1.lb.example.net"}, {IP: "34.120.7.10"}}, ok: true, want: []string{"34.120.7.10", "1.lb.example.net"}},
 		{name: "no address yet", ok: true, want: []string{}},
-		// An NLB: its A and AAAA records, sorted, each once.
+		// An NLB: its A and AAAA records, each once, IPv4 first, each in
+		// address order (#2234).
 		{name: "an NLB", ingress: []corev1.LoadBalancerIngress{{Hostname: reportNLB}},
 			hosts: map[string][]string{reportNLB: {"44.200.1.2", "2600:1f18::5", "3.4.5.6", "::ffff:44.200.1.2"}},
-			ok:    true, want: []string{"2600:1f18::5", "3.4.5.6", "44.200.1.2"}, asked: true},
+			ok:    true, want: []string{"3.4.5.6", "44.200.1.2", "2600:1f18::5"}, asked: true},
+		{name: "address order, not string order", ingress: []corev1.LoadBalancerIngress{{Hostname: reportNLB}},
+			hosts: map[string][]string{reportNLB: {"18.1.1.1", "9.9.9.9", "2600:1f18::10", "2600:1f18::9"}},
+			ok:    true, want: []string{"9.9.9.9", "18.1.1.1", "2600:1f18::9", "2600:1f18::10"}, asked: true},
 		{name: "an NLB in China", ingress: []corev1.LoadBalancerIngress{{Hostname: reportNLBCN}},
 			hosts: map[string][]string{reportNLBCN: {"52.80.1.2"}}, ok: true, want: []string{"52.80.1.2"}, asked: true},
 		{name: "an NLB listed twice", ingress: []corev1.LoadBalancerIngress{{Hostname: reportNLB}, {Hostname: reportNLB}},
@@ -80,10 +87,12 @@ func TestEdgeReportLoadBalancerAddresses(t *testing.T) {
 		{name: "only NAT64", ingress: []corev1.LoadBalancerIngress{{Hostname: reportNLB}}, hosts: map[string][]string{reportNLB: {"64:ff9b::304:506"}},
 			ok: true, want: []string{}, why: "a DNS64 resolver", asked: true},
 		// A dual-stack NLB in 5 zones has 10 addresses; a report takes 8.
+		// The cut keeps every IPv4 address, so IPv4-only clients reach
+		// every zone, and drops the last IPv6 ones (#2234).
 		{name: "more addresses than a report takes", ingress: []corev1.LoadBalancerIngress{{Hostname: reportNLB}},
 			hosts: map[string][]string{reportNLB: {"3.4.5.1", "3.4.5.2", "3.4.5.3", "3.4.5.4", "3.4.5.5", "2600:1f18::1", "2600:1f18::2", "2600:1f18::3", "2600:1f18::4", "2600:1f18::5"}},
-			ok:    true, want: []string{"2600:1f18::1", "2600:1f18::2", "2600:1f18::3", "2600:1f18::4", "2600:1f18::5", "3.4.5.1", "3.4.5.2", "3.4.5.3"},
-			why: "has 10 addresses, and a report takes at most 8: it leaves out 3.4.5.4, 3.4.5.5,", asked: true},
+			ok:    true, want: []string{"3.4.5.1", "3.4.5.2", "3.4.5.3", "3.4.5.4", "3.4.5.5", "2600:1f18::1", "2600:1f18::2", "2600:1f18::3"},
+			why: "has 10 addresses, and a report takes at most 8: it leaves out 2600:1f18::4, 2600:1f18::5,", asked: true},
 		// The IP path, for comparison: a private address the Service
 		// publishes goes as it is, as before, and the cell refuses it
 		// (TestReportEdgeStateWhenDue).
@@ -122,6 +131,11 @@ func TestEdgeReportLoadBalancerAddresses(t *testing.T) {
 			}
 			if ok && rep.CertNotAfterUnix != notAfter.Unix() {
 				t.Fatalf("the report lost the certificate: %+v", rep)
+			}
+			// The next pass makes the same report, cut included: no change
+			// to send.
+			if again, againWhy, againOK := pass(); againOK != ok || !slices.Equal(again.Addresses, rep.Addresses) || againWhy != why {
+				t.Fatalf("the next pass made %q %q %v, after %q %q %v", again.Addresses, againWhy, againOK, rep.Addresses, why, ok)
 			}
 		})
 	}
