@@ -400,3 +400,13 @@ func TestWireWasmWarmPoolSplit(t *testing.T) {
 		t.Fatal("a socket for a bad slot id")
 	}
 }
+
+// TestWasmWorkerCgroupIsTheHelpersKindGroup: privilege mode single starts
+// its WASM workers in the group the root helper keeps for its WASM hosts.
+// aerolvm-rootd agent-folders finds the workers single left by that name
+// (rootd SingleWasmWorkersFromEnv, #2341).
+func TestWasmWorkerCgroupIsTheHelpersKindGroup(t *testing.T) {
+	if wasmWorkerCgroup != rootpolicy.WasmHostsGroup {
+		t.Fatalf("single's WASM workers' group %q, the helper's %q", wasmWorkerCgroup, rootpolicy.WasmHostsGroup)
+	}
+}

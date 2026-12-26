@@ -18,7 +18,9 @@ func TestAgentFoldersCode(t *testing.T) {
 		got = f
 		return rootd.AgentFolderResult{Changed: 3, Walked: 9}, nil
 	}
-	t.Cleanup(func() { giveToAgent = rootd.GiveToAgent })
+	// No host's WASM workers are looked at here (TestAgentFoldersStopsSingleWasmWorkers).
+	stopSingleWorkers = func(rootd.SingleWasmWorkers) rootd.SingleWorkersResult { return rootd.SingleWorkersResult{} }
+	t.Cleanup(func() { giveToAgent, stopSingleWorkers = rootd.GiveToAgent, rootd.StopSingleWasmWorkers })
 	env := map[string]string{"SB_CLUSTER_TLS_DIR": "/etc/sandboxd/tls"}
 	getenv := func(k string) string { return env[k] }
 
@@ -83,5 +85,66 @@ func TestAgentFoldersCode(t *testing.T) {
 	out.Reset()
 	if code := agentFoldersCode([]string{"--user", "65531"}, getenv, &out); code != 0 || out.Len() != 0 {
 		t.Fatalf("code %d: %q", code, out.String())
+	}
+}
+
+// TestAgentFoldersStopsSingleWasmWorkers (#2341): before the walk, the
+// one-shot stops the WASM workers privilege mode single left running, and
+// says each one; a process it leaves, or a worker it could not stop, is
+// said too, and never stops sandboxd's start.
+func TestAgentFoldersStopsSingleWasmWorkers(t *testing.T) {
+	var order []string
+	giveToAgent = func(rootd.AgentFolders) (rootd.AgentFolderResult, error) {
+		order = append(order, "walk")
+		return rootd.AgentFolderResult{Walked: 4}, nil
+	}
+	var looked rootd.SingleWasmWorkers
+	result := rootd.SingleWorkersResult{
+		Stopped: []rootd.SingleWorkerProc{{PID: 10, Socket: "/run/sandboxd/wasm/.sockets/sb-1.sock"}, {PID: 11, Resident: true, Socket: "/run/sandboxd/wasm/resident/b.sock"}},
+		Left:    []rootd.SingleWorkerProc{{PID: 20, Exe: "/usr/bin/sleep", Why: "it does not run sandboxd"}},
+		Errors:  []string{"WASM worker pid 13 (socket /s.sock) is still there 2s after SIGKILL"},
+	}
+	stopSingleWorkers = func(w rootd.SingleWasmWorkers) rootd.SingleWorkersResult {
+		order = append(order, "stop")
+		looked = w
+		return result
+	}
+	t.Cleanup(func() { giveToAgent, stopSingleWorkers = rootd.GiveToAgent, rootd.StopSingleWasmWorkers })
+	env := map[string]string{"SB_HOST_PROCESS_CGROUP_PARENT": "/aerolvm.slice"}
+	getenv := func(k string) string { return env[k] }
+
+	var out bytes.Buffer
+	if code := agentFoldersCode([]string{"--user", "65531"}, getenv, &out); code != 0 {
+		t.Fatalf("code %d: %s", code, out.String())
+	}
+	if strings.Join(order, ",") != "stop,walk" || looked.Dir() != "/sys/fs/cgroup/aerolvm.slice/aerolvm-wasm" {
+		t.Fatalf("order %v, group %s", order, looked.Dir())
+	}
+	for _, want := range []string{
+		`msg="stopped a WASM worker privilege mode single started; sandboxd starts its sandboxes again in split" pid=10 resident_host=false socket=/run/sandboxd/wasm/.sockets/sb-1.sock`,
+		`pid=11 resident_host=true socket=/run/sandboxd/wasm/resident/b.sock`,
+		`msg="left a process in the WASM workers' cgroup that is not a WASM worker" pid=20 exe=/usr/bin/sleep reason="it does not run sandboxd" cgroup=/sys/fs/cgroup/aerolvm.slice/aerolvm-wasm`,
+		`level=WARN msg="a WASM worker privilege mode single started may still run; the next start tries again" error="WASM worker pid 13`,
+		`msg="looked for the WASM workers privilege mode single started" stopped=2 left=1 errors=1`,
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, out.String())
+		}
+	}
+
+	// A node that was always split: nothing found, nothing said.
+	result = rootd.SingleWorkersResult{}
+	out.Reset()
+	if code := agentFoldersCode([]string{"--user", "65531"}, getenv, &out); code != 0 || out.Len() != 0 {
+		t.Fatalf("code %d: %q", code, out.String())
+	}
+	// A parent the workers' group cannot be under: said, and the walk
+	// still runs.
+	env["SB_HOST_PROCESS_CGROUP_PARENT"] = "relative"
+	order = nil
+	out.Reset()
+	if code := agentFoldersCode([]string{"--user", "65531"}, getenv, &out); code != 0 ||
+		!strings.Contains(out.String(), "cannot look for the WASM workers privilege mode single started") || strings.Join(order, ",") != "walk" {
+		t.Fatalf("code %d, order %v: %q", code, order, out.String())
 	}
 }
