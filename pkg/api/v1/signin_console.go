@@ -99,7 +99,7 @@ func (h *handlers) clusterSignInPropose(w http.ResponseWriter, r *http.Request) 
 		}
 		proposer, ok := signInProposer(r)
 		if !ok {
-			apihttp.WriteError(w, http.StatusForbidden, "a proposal needs a caller with a name: a fleet ticket, the cell's PAT or an API token")
+			apihttp.WriteError(w, http.StatusForbidden, "a proposal needs a caller with a name: a fleet ticket that names its person, the cell's PAT or an API token")
 			return
 		}
 		p, err := cell.ProposeSignInFile(r.Context(), cluster.SignInProposalWrite{
@@ -141,7 +141,9 @@ func writeSignInRefusal(w http.ResponseWriter, err error) {
 // id (cluster sameSignInProposal compares it). A fleet ticket serves one
 // call, so the console retries with a new ticket: its proposer is the
 // person at Aerol the tickets name ("alice@aerol.ai (fleet ticket)"),
-// never the ticket, whose id the action log and the API record keep.
+// never the ticket, whose id the action log and the API record keep. A
+// ticket whose name is only white space (the ticket check allows it) is
+// refused: falling back to its id would make each retry another proposer.
 // Any other caller is its credential's ID, with its name when it has one
 // ("operator" for the PAT).
 func signInProposer(r *http.Request) (string, bool) {
@@ -150,7 +152,10 @@ func signInProposer(r *http.Request) (string, bool) {
 		return "", false
 	}
 	name := strings.TrimSpace(controlplane.SanitizeDisplayName(access.Principal.Name))
-	if access.Principal.Kind == controlplane.PrincipalFleetTicket && name != "" {
+	if access.Principal.Kind == controlplane.PrincipalFleetTicket {
+		if name == "" {
+			return "", false
+		}
 		return name + " (fleet ticket)", true
 	}
 	id := strings.TrimSpace(access.Principal.ID)

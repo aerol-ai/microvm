@@ -193,6 +193,13 @@ func TestClusterSignInConsoleViews(t *testing.T) {
 	if json.Unmarshal(rr.Body.Bytes(), &wire) != nil || !slices.Equal(slices.Sorted(maps.Keys(wire)), []string{"file", "proposals"}) {
 		t.Fatalf("list fields: %s", rr.Body.String())
 	}
+	// A cell with no proposal lists [], not null: the console reads an
+	// empty list, not a missing one.
+	stub.state.Proposals = nil
+	rr = signInConsoleCall(h, signInConsoleRequest(http.MethodGet, "/cluster/signin/proposals", "", &signInConsoleTicket))
+	if json.Unmarshal(rr.Body.Bytes(), &wire) != nil || string(wire["proposals"]) != "[]" {
+		t.Fatalf("an empty cell's list: %s", rr.Body.String())
+	}
 }
 
 // The writes: a proposal names its caller and carries the file as sent; a
@@ -215,7 +222,6 @@ func TestClusterSignInConsoleWrites(t *testing.T) {
 		// the cell answers the stored proposal and not 409.
 		{"a fleet ticket", signInConsoleTicket, "alice@aerol.ai (fleet ticket)"},
 		{"the same person's next ticket", controlplane.Principal{Kind: controlplane.PrincipalFleetTicket, ID: "fleet_ticket:fedcba9876543210", Name: "alice@aerol.ai"}, "alice@aerol.ai (fleet ticket)"},
-		{"a ticket with no name", controlplane.Principal{Kind: controlplane.PrincipalFleetTicket, ID: "fleet_ticket:fedcba9876543210", Name: "\x1b"}, "fleet_ticket:fedcba9876543210"},
 		{"the cell's PAT", controlplane.Principal{Kind: controlplane.PrincipalOperator, ID: "operator", Name: "operator"}, "operator"},
 		{"an API token", controlplane.Principal{Kind: controlplane.PrincipalToken, ID: "tok_1", Name: "aerolvm-operator\x1b[31m"}, "aerolvm-operator[31m (tok_1)"},
 		{"a credential with no name", controlplane.Principal{Kind: controlplane.PrincipalControlPlane, ID: "control_plane:console"}, "control_plane:console"},
@@ -262,10 +268,22 @@ func TestClusterSignInConsoleWrites(t *testing.T) {
 	}{
 		{"no caller", signInConsoleRequest(http.MethodPost, "/cluster/signin/proposals", body("p-1"), nil), http.StatusForbidden},
 		{"a blank caller", signInConsoleRequest(http.MethodPost, "/cluster/signin/proposals", body("p-1"), &controlplane.Principal{Kind: controlplane.PrincipalToken, ID: " "}), http.StatusForbidden},
+		// The ticket check lets an actor of white space through; its id
+		// is new on each ticket, so it must not stand in for the person.
+		{"a ticket named only with a space", signInConsoleRequest(http.MethodPost, "/cluster/signin/proposals", body("p-1"),
+			&controlplane.Principal{Kind: controlplane.PrincipalFleetTicket, ID: "fleet_ticket:fedcba9876543210", Name: " "}), http.StatusForbidden},
+		{"a ticket named only with U+3000", signInConsoleRequest(http.MethodPost, "/cluster/signin/proposals", body("p-1"),
+			&controlplane.Principal{Kind: controlplane.PrincipalFleetTicket, ID: "fleet_ticket:fedcba9876543210", Name: "\u3000"}), http.StatusForbidden},
+		{"a ticket named only with a control character", signInConsoleRequest(http.MethodPost, "/cluster/signin/proposals", body("p-1"),
+			&controlplane.Principal{Kind: controlplane.PrincipalFleetTicket, ID: "fleet_ticket:fedcba9876543210", Name: "\x1b"}), http.StatusForbidden},
 		{"a bad body", signInConsoleRequest(http.MethodPost, "/cluster/signin/proposals", `{"id":`, &signInConsoleTicket), http.StatusBadRequest},
 		{"content as bytes", signInConsoleRequest(http.MethodPost, "/cluster/signin/proposals", `{"id":"p-1","content":[1,2]}`, &signInConsoleTicket), http.StatusBadRequest},
 		{"a body over the bound", signInConsoleRequest(http.MethodPost, "/cluster/signin/proposals",
 			`{"id":"p-1","content":"`+strings.Repeat("a", signInProposeMaxBody)+`"}`, &signInConsoleTicket), http.StatusBadRequest},
+		// In bytes, not from the bound: a full-size file escaped six to a
+		// byte fits (above), and 7 MiB does not.
+		{"a body of 7 MiB", signInConsoleRequest(http.MethodPost, "/cluster/signin/proposals",
+			`{"id":"p-1","content":"`+strings.Repeat("a", 7<<20)+`"}`, &signInConsoleTicket), http.StatusBadRequest},
 	} {
 		if rr := signInConsoleCall(h, tc.r); rr.Code != tc.want {
 			t.Errorf("%s: %d %s, want %d", tc.name, rr.Code, rr.Body.String(), tc.want)
