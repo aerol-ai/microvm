@@ -1,0 +1,93 @@
+# promtool unit tests for SandboxdIdentityFloorReset (sandboxd-alerts.yml,
+# #2228): an operator's reset of a node's identity floor pages at once,
+# the first one on a node too, though its series is born at 1 where
+# increase() sees no rise; a later reset on the same node pages again
+# through increase(); a reset whose signer Secret write did not finish
+# (key failed) pages too, since it may have landed; refused resets never
+# page; a restart that drops the counter does not fire. alerts_test.go
+# runs them on this file and again on the chart's copy of the rule.
+rule_files:
+  - ../sandboxd-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # A gateway's first reset at 10m pages at once, and clears once the
+  # series is 15 minutes old. Its refusals before it never page.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_identity_floor_resets_total{instance="gw2:8080",job="sandboxd",key="refused"}'
+        values: '1x5 3x40'
+      - series: 'aerolvm_identity_floor_resets_total{instance="gw2:8080",job="sandboxd",key="done"}'
+        values: '_x9 1x40'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SandboxdIdentityFloorReset
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: SandboxdIdentityFloorReset
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "gw2:8080"
+            exp_annotations:
+              summary: "an operator reset a node's identity floor"
+              description: "gw2:8080's operator reset its identity floor, the guard that keeps a node from taking an older identity file, or ran a reset whose signer Secret write did not finish (key failed: it may have landed; run show). It is only for a restore of the signer Secret or the cell. Read the node's identity_approval audit record (reason floor:reset, or failed:floor reset) and its ticket; treat a reset whose ticket you do not know as a security incident."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-floor-reset"
+      - eval_time: 26m
+        alertname: SandboxdIdentityFloorReset
+        exp_alerts: []
+
+  # A worker reset at 0m (not paged after 15m), then again an hour later:
+  # the second one pages through increase(). A pod restart at 100m drops
+  # the counter: no page.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_identity_floor_resets_total{instance="wk1:8080",job="sandboxd",key="done"}'
+        values: '1x59 2x40 _x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: SandboxdIdentityFloorReset
+        exp_alerts: []
+      - eval_time: 62m
+        alertname: SandboxdIdentityFloorReset
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "wk1:8080"
+            exp_annotations:
+              summary: "an operator reset a node's identity floor"
+              description: "wk1:8080's operator reset its identity floor, the guard that keeps a node from taking an older identity file, or ran a reset whose signer Secret write did not finish (key failed: it may have landed; run show). It is only for a restore of the signer Secret or the cell. Read the node's identity_approval audit record (reason floor:reset, or failed:floor reset) and its ticket; treat a reset whose ticket you do not know as a security incident."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-floor-reset"
+      - eval_time: 110m
+        alertname: SandboxdIdentityFloorReset
+        exp_alerts: []
+
+  # A gateway's reset whose signer Secret write did not finish (key
+  # failed) at 5m pages too: it may have landed. Its refusals never page.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_identity_floor_resets_total{instance="gw3:8080",job="sandboxd",key="refused"}'
+        values: '1x40'
+      - series: 'aerolvm_identity_floor_resets_total{instance="gw3:8080",job="sandboxd",key="failed"}'
+        values: '_x4 1x40'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: SandboxdIdentityFloorReset
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: SandboxdIdentityFloorReset
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "gw3:8080"
+            exp_annotations:
+              summary: "an operator reset a node's identity floor"
+              description: "gw3:8080's operator reset its identity floor, the guard that keeps a node from taking an older identity file, or ran a reset whose signer Secret write did not finish (key failed: it may have landed; run show). It is only for a restore of the signer Secret or the cell. Read the node's identity_approval audit record (reason floor:reset, or failed:floor reset) and its ticket; treat a reset whose ticket you do not know as a security incident."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-floor-reset"
+      - eval_time: 21m
+        alertname: SandboxdIdentityFloorReset
+        exp_alerts: []

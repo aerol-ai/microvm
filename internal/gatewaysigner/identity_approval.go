@@ -64,6 +64,11 @@ type IdentityApproval struct {
 	// rekey approves again. The write is refused while the Secret holds
 	// that key: then the key was not lost.
 	NotSignedBy string
+	// FloorIs, when set, allows the write only while the Secret's floor
+	// is exactly that version and file, and no key the Secret holds
+	// approved it: the floor an operator's reset moved to the cell's
+	// version (ResetIdentityFloor). The admin's recovery over it sets it.
+	FloorIs *CheckedIdentity
 }
 
 // IdentityApproved is ApproveIdentity's answer.
@@ -105,6 +110,8 @@ func (g *Signer) ApproveIdentity(ctx context.Context, req IdentityApproval) (Ide
 				return st, false, nil
 			}
 			return st, false, fmt.Errorf("%w: the Secret holds version %d, this approval makes version %d", ErrIdentityStale, cur.Version, a.Version)
+		case req.FloorIs != nil && !isResetFloor(st, cur, *req.FloorIs, a.Cell):
+			return st, false, fmt.Errorf("%w: the Secret no longer holds the reset floor, version %d, that this recovery was made over", ErrIdentityStale, req.FloorIs.Version)
 		case cur != nil && cur.Version == a.BaseVersion && !bytes.Equal(cur.ContentSHA256, a.BaseSHA256[:]):
 			// The same number, another file: this gateway checked another
 			// line of versions than the gateways approved.
@@ -190,7 +197,8 @@ func (g *Signer) RaiseIdentityFloor(ctx context.Context, f IdentityFloor, cell s
 // floor above every version the cell serves would leave every restarted
 // gateway waiting. Any other floor (a newer approval since) is kept. was,
 // when not nil, must be the version below made, approved under a key the
-// Secret holds, for cell. The caller passes nil only for a made version
+// Secret holds, for cell, or the reset floor that made was approved over
+// (madeOver). The caller passes nil only for a made version
 // that had no floor below it: one made against version 0, or the admin's
 // approval after a wipe (FloorBelow 1). reverted reports a write.
 func (g *Signer) RevertIdentity(ctx context.Context, made IdentityFloor, was *IdentityFloor, cell string) (reverted bool, err error) {
@@ -201,7 +209,7 @@ func (g *Signer) RevertIdentity(ctx context.Context, made IdentityFloor, was *Id
 		}
 		if was != nil {
 			a, ok := floorApproval(st, *was, cell)
-			if !ok || was.Version+1 != made.Version || a.Version != was.Version || !bytes.Equal(a.ContentSHA256[:], was.ContentSHA256) {
+			if (!ok || was.Version+1 != made.Version || a.Version != was.Version || !bytes.Equal(a.ContentSHA256[:], was.ContentSHA256)) && !madeOver(st, made, *was, cell) {
 				return st, false, fmt.Errorf("%w: identity-file version %d's approval does not check under the Secret's approval keys", ErrInvalid, was.Version)
 			}
 		}
@@ -213,6 +221,17 @@ func (g *Signer) RevertIdentity(ctx context.Context, made IdentityFloor, was *Id
 		}
 		return next, true, nil
 	})
+}
+
+// madeOver reports whether was is the reset floor (ResetIdentityFloor)
+// that made, the admin's recovery, was approved over: made checks under
+// the state's keys and names was's version and file as its base, the
+// version just below. No key approved was, so this is how its approval
+// is known: the recovery's own approval names it.
+func madeOver(st State, made, was IdentityFloor, cell string) bool {
+	a, ok := floorApproval(st, made, cell)
+	return ok && was.Version > 0 && was.Version+1 == made.Version && len(was.Approval) > 0 &&
+		a.BaseVersion == was.Version && bytes.Equal(a.BaseSHA256[:], was.ContentSHA256)
 }
 
 // floorApproval is the floor's approval, checked under the state's own

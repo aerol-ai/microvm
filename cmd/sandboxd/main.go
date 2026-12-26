@@ -105,6 +105,14 @@ func main() {
 		}
 		return
 	}
+	// A remote cell node's identity floor reset (identity_floor.go): it
+	// asks the node's own daemon, so it never boots one.
+	if len(os.Args) >= 2 && os.Args[1] == identityFloorSubcommand {
+		if code := runIdentityFloorCLI(os.Args[2:], os.Stdout, os.Stderr); code != 0 {
+			osExit(code)
+		}
+		return
+	}
 
 	// Server-key custody tool (plans/customer-key-custody.md §3). Runs
 	// outside systemd and never opens the database.
@@ -242,7 +250,7 @@ func isDaemonArgv(argv []string) bool {
 	case isVersionArg(a), isNodeCommand(a),
 		a == upgradeSubcommand, a == hostSubcommand, a == keySubcommand,
 		a == backupSubcommand, a == restoreSubcommand, a == recoverQuorumSubcommand,
-		a == gatewaySignerSubcommand,
+		a == gatewaySignerSubcommand, a == identityFloorSubcommand,
 		a == "--wasm-worker", a == "--wasm-resident-host", a == worker.PrecompileFlag, a == pkcs11.HelperFlag,
 		a == isolate.JailShimFlag, a == cntr.ContextUnpackFlag, a == gatewayd.Subcommand,
 		a == firecracker.SnapshotIOFlag:

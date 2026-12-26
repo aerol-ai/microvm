@@ -41,6 +41,9 @@ type signerSecret struct {
 	down    bool
 	// putDown fails writes only: a read still answers.
 	putDown bool
+	// putLost takes a write, then answers 503: an answer lost on the way
+	// back, the write landed.
+	putLost bool
 }
 
 func (f *signerSecret) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -68,6 +71,10 @@ func (f *signerSecret) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		f.version++
 		f.data, _ = in["data"].(map[string]any)
+		if f.putLost {
+			http.Error(w, "answer lost", http.StatusServiceUnavailable)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(obj())
 	}
 }

@@ -1127,6 +1127,32 @@ groups:
           description: "{{ $labels.instance }} holds an identity-file approval the cell has not taken for over 20 minutes. Nodes keep the file they use; a node that restarts waits for the approved one. The gateways send it again every pass."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-approval-unpublished"
 
+      # The operator of a remote cell's gateway or worker reset its
+      # identity floor (internal/service identity_floor_reset.go, #2228):
+      # a guard weakened on purpose, after a restore of the signer Secret
+      # or the cell. It pages on every reset, so a reset no one planned is
+      # seen at once. The node's audit chain holds the record
+      # (identity_approval, reason floor:reset) with the ticket. A reset
+      # whose signer Secret write did not finish counts under key failed
+      # and pages too: it may have landed (run show), the same event for
+      # key custody. Refused resets count under key refused and do not
+      # page. A series is
+      # born at 1, where increase() sees no rise, so the second clause
+      # fires on a new series.
+      - alert: SandboxdIdentityFloorReset
+        expr: |
+          sum by (instance) (increase(aerolvm_identity_floor_resets_total{key=~"done|failed"}[15m])) > 0
+          or
+          count by (instance) (aerolvm_identity_floor_resets_total{key=~"done|failed"} unless aerolvm_identity_floor_resets_total{key=~"done|failed"} offset 15m)
+        for: 0m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "an operator reset a node's identity floor"
+          description: "{{ $labels.instance }}'s operator reset its identity floor, the guard that keeps a node from taking an older identity file, or ran a reset whose signer Secret write did not finish (key failed: it may have landed; run show). It is only for a restore of the signer Secret or the cell. Read the node's identity_approval audit record (reason floor:reset, or failed:floor reset) and its ticket; treat a reset whose ticket you do not know as a security incident."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-floor-reset"
+
       # A remote cell's signer gateway read a changed Helm identity file
       # and did not sign it (internal/service identity_approval.go
       # helmPass): a check refused it (key: hidden, parse or size). The

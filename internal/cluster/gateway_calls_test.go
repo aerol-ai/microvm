@@ -212,3 +212,66 @@ func TestGatewayMembers(t *testing.T) {
 		t.Fatalf("%d calls went out", calls.Load())
 	}
 }
+
+// #2228: a worker's floor reset reads the feed from every live gateway,
+// not the first that answers, in node id order. A gateway that refuses, a
+// peer that does not prove the ingress role, and a gateway that answers
+// 503 are each in the list with their error; nothing is sent twice, and
+// with no gateway at all the read fails.
+func TestFetchGatewayKeysFromEveryGateway(t *testing.T) {
+	ca, base := tokenForwardCA(t)
+	var calls, notCalls atomic.Int32
+	a := signingAgent(base,
+		gw("gw-2", gatewayPeer(t, ca, "gw-2", JoinRoleIngress, 0, &calls)),
+		gw("gw-1", gatewayPeer(t, ca, "gw-1", JoinRoleIngress, 0, &calls)),
+		gw("gw-3", gatewayPeer(t, ca, "gw-3", JoinRoleIngress, http.StatusServiceUnavailable, &calls)),
+		gw("wkr-9", gatewayPeer(t, ca, "wkr-9", JoinRoleWorker, 0, &notCalls)),
+	)
+	got, err := a.FetchGatewayKeysFromEveryGateway(context.Background(), GatewayKeysAsk{SignIn: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []struct {
+		id    string
+		entry string
+		err   error
+	}{{"gw-1", "gw-1", nil}, {"gw-2", "gw-2", nil}, {"gw-3", "", nil}, {"wkr-9", "", ErrPeerCertNotGateway}}
+	if len(got) != len(want) {
+		t.Fatalf("answers = %+v, want %d", got, len(want))
+	}
+	for i, w := range want {
+		g := got[i]
+		if g.NodeID != w.id {
+			t.Fatalf("answer %d is from %s, want %s", i, g.NodeID, w.id)
+		}
+		if w.entry != "" {
+			if g.Err != nil || len(g.Answer.Entries) != 1 || string(g.Answer.Entries[0]) != w.entry {
+				t.Fatalf("%s = %+v, %v", w.id, g.Answer, g.Err)
+			}
+			continue
+		}
+		if g.Err == nil || g.Answer.Generation != 0 {
+			t.Fatalf("%s answered %+v, want only an error", w.id, g.Answer)
+		}
+		if w.err != nil && !errors.Is(g.Err, w.err) {
+			t.Fatalf("%s: %v, want %v", w.id, g.Err, w.err)
+		}
+	}
+	if !isStatus(got[2].Err, http.StatusServiceUnavailable) {
+		t.Fatalf("gw-3: %v, want its 503", got[2].Err)
+	}
+	if calls.Load() != 3 || notCalls.Load() != 0 {
+		t.Fatalf("gateways took %d calls, others %d; want 3 and 0", calls.Load(), notCalls.Load())
+	}
+	if _, err := signingAgent(base).FetchGatewayKeysFromEveryGateway(context.Background(), GatewayKeysAsk{}); !errors.Is(err, ErrNoGateway) {
+		t.Fatalf("no gateway: %v, want ErrNoGateway", err)
+	}
+	// A member whose id is blank once trimmed gets no pinned client (the
+	// client cache hands back the base client): it is never called through
+	// a client that does not check its certificate's role.
+	var blankCalls atomic.Int32
+	blank := signingAgent(base, gw(" ", gatewayPeer(t, ca, "gw-blank", JoinRoleIngress, 0, &blankCalls)))
+	if got, err := blank.FetchGatewayKeysFromEveryGateway(context.Background(), GatewayKeysAsk{}); err != nil || len(got) != 1 || !errors.Is(got[0].Err, ErrPeerCertNotGateway) || blankCalls.Load() != 0 {
+		t.Fatalf("a member with a blank id: %+v, %v; %d calls", got, err, blankCalls.Load())
+	}
+}

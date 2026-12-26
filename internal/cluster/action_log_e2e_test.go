@@ -56,6 +56,10 @@ var actionLogNotOnAServer = map[string]string{
 	// a signer gateway holds; the cell's write is the gateway's call.
 	"POST /v1/identity/signin/proposals/{id}/approve": "a signer gateway (#2168)",
 	"POST /v1/identity/signin/helm/approve":           "a signer gateway (#2168)",
+	// The identity floor reset moves a gateway's or a worker's own floor;
+	// only that node's operator calls it, on its local listener. It logs an
+	// identity_approval audit record there.
+	"POST /v1/identity/floor/reset": "a gateway or a worker of a remote cell (#2228)",
 }
 
 // TestActionLogEveryInApplyRouteLogsInItsApply is the full stack: the

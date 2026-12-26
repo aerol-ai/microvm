@@ -226,6 +226,7 @@ func TestIsDaemonArgv(t *testing.T) {
 		"hostSubcommand":             hostSubcommand,
 		"keySubcommand":              keySubcommand,
 		"gatewaySignerSubcommand":    gatewaySignerSubcommand,
+		"identityFloorSubcommand":    identityFloorSubcommand,
 		"gatewayd.Subcommand":        gatewayd.Subcommand,
 		"isolate.JailShimFlag":       isolate.JailShimFlag,
 		"cntr.ContextUnpackFlag":     cntr.ContextUnpackFlag,

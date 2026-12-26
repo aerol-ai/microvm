@@ -30,6 +30,8 @@ func TestGatewayApprovalKeyRoutes(t *testing.T) {
 		}
 	}
 	const key, rotate, ack = "/v1/cluster/gateway-signer/approval-key", "/v1/cluster/gateway-signer/approval-key/rotate", "/v1/cluster/gateway-signer/reset/ack"
+	const floor, reset = "/v1/identity/floor", "/v1/identity/floor/reset"
+	const resetBody = `{"from":"2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","to":"1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ticket":"INC-1"}`
 	for _, tc := range []struct {
 		name         string
 		access       controlplane.Access
@@ -48,6 +50,15 @@ func TestGatewayApprovalKeyRoutes(t *testing.T) {
 		{"a fleet admin, ack", controlplane.Access{Fleet: true, Role: controlplane.RoleAdmin}, http.MethodPost, ack, `{"generation":8}`, http.StatusForbidden},
 		{"the operator off a gateway, ack", controlplane.OperatorAccess(), http.MethodPost, ack, `{"generation":8}`, http.StatusConflict},
 		{"the operator, ack not JSON", controlplane.OperatorAccess(), http.MethodPost, ack, `{`, http.StatusBadRequest},
+		// The identity floor (#2228): the node's operator only.
+		{"a customer, floor", controlplane.Access{Identity: controlplane.Identity{OwnerRef: "acme"}}, http.MethodGet, floor, "", http.StatusForbidden},
+		{"a customer, floor reset", controlplane.Access{Identity: controlplane.Identity{OwnerRef: "acme"}}, http.MethodPost, reset, resetBody, http.StatusForbidden},
+		{"a fleet admin, floor", controlplane.Access{Fleet: true, Role: controlplane.RoleAdmin}, http.MethodGet, floor, "", http.StatusForbidden},
+		{"a fleet admin, floor reset", controlplane.Access{Fleet: true, Role: controlplane.RoleAdmin}, http.MethodPost, reset, resetBody, http.StatusForbidden},
+		{"the operator off a remote cell, floor", controlplane.OperatorAccess(), http.MethodGet, floor, "", http.StatusConflict},
+		{"the operator off a remote cell, floor reset", controlplane.OperatorAccess(), http.MethodPost, reset, resetBody, http.StatusConflict},
+		{"the operator, floor reset with no ticket", controlplane.OperatorAccess(), http.MethodPost, reset, strings.Replace(resetBody, "INC-1", "", 1), http.StatusBadRequest},
+		{"the operator, floor reset not JSON", controlplane.OperatorAccess(), http.MethodPost, reset, `{`, http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mux := http.NewServeMux()

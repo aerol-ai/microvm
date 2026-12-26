@@ -1617,6 +1617,25 @@ runbook:
 gateway pod's "has not taken the gateways' approved identity file yet"
 log line for the version and the error.
 
+## SandboxdIdentityFloorReset
+
+**What it means.** The operator of a gateway or worker pod of a remote
+cell reset the pod's identity floor with `sandboxd identity-floor reset`.
+The floor keeps a pod from taking an older identity file, and the reset
+weakens it on purpose, after a restore of the signer Secret or the cell.
+It pages on every reset, and on a reset whose signer Secret write did
+not finish (key `failed`): that one may have landed, so run
+`sandboxd identity-floor show` in the pod to see. This alert is the same
+rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name
+and its runbook:
+[Identity floor reset](secrets-and-audit.md#identity-floor-reset).
+
+**Check.** The alert's `pod` is the node. Find the change ticket of the
+restore: the pod's log line "the operator reset this node's identity
+floor" names it, and so does the pod's `identity_approval` audit record
+(reason `floor:reset`, or `failed:floor reset`). If no one you know
+planned it, treat it as a security incident: see the runbook.
+
 ## SandboxdIdentityHelmChangeRefused
 
 **What it means.** A gateway pod of a remote cell read a changed Helm

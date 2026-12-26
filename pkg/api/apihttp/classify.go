@@ -509,6 +509,19 @@ func Classify(err error) Classification {
 	case errors.Is(err, service.ErrApprovalKeyUnavailable):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Log: true, LogLevel: slog.LevelWarn,
 			Message: service.ErrApprovalKeyUnavailable.Error()}
+	// The break-glass reset of a remote cell node's identity floor
+	// (#2228). A refusal's text names its guard and what to do.
+	case errors.Is(err, service.ErrIdentityFloorResetOperatorOnly):
+		return Classification{Status: http.StatusForbidden, Message: service.ErrIdentityFloorResetOperatorOnly.Error()}
+	case errors.Is(err, service.ErrIdentityFloorResetNotHere):
+		return Classification{Status: http.StatusConflict, Message: service.ErrIdentityFloorResetNotHere.Error()}
+	case errors.Is(err, service.ErrIdentityFloorResetInvalid):
+		return Classification{Status: http.StatusBadRequest, Message: err.Error()}
+	case errors.Is(err, service.ErrIdentityFloorResetRefused):
+		return Classification{Status: http.StatusConflict, Message: err.Error()}
+	case errors.Is(err, service.ErrIdentityFloorResetUnavailable):
+		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Log: true, LogLevel: slog.LevelWarn,
+			Message: service.ErrIdentityFloorResetUnavailable.Error()}
 	// The customer's approval of a remote cell's identity file (Phase 4i
 	// part 2, #2168). The texts carry what to do next, never a file.
 	case errors.Is(err, service.ErrSignInApprovalsOff):

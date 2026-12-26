@@ -121,6 +121,19 @@ The command answers `503` right after a gateway starts, before its first pass ha
 
 Only someone who can run commands in a gateway pod can rotate the key. The orchestrator cannot. There is no SDK method for it.
 
+### If the rotation is refused after a restore
+
+The rotation can answer `409` with "has not checked the approved identity file" after a restore. That happens when your gateways hold an approved identity file, the backup is older than your last approval key rotation, and every gateway restarted after the restore. The gateways then wait for the identity file, and sign-in through your identity provider gets `503`.
+
+Then rotate with the identity floor reset. It rotates the approval key and moves the gateways' identity floor to the orchestrator's version, in one write. Run it in one gateway pod. `show` prints the reset to run, with its values:
+
+```bash
+kubectl -n <namespace> exec <gateway pod> -c agent -- sandboxd identity-floor show
+kubectl -n <namespace> exec <gateway pod> -c agent -- sandboxd identity-floor reset --from <floor> --to <version> --ticket <ticket> --yes --rotate-approval-key <K>
+```
+
+The reset weakens a guard on purpose. It is audited, the `SandboxdIdentityFloorReset` alert pages, and it is allowed once an hour per pod. Your admin then approves the next identity-file version with `aerolvm identity-file approve-helm`, and sign-in works again. Read the [runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-floor-reset) before you run it.
+
 ## If the generation jumps too high
 
 The generation only goes up. The orchestrator refuses a generation lower than the one it holds, and each new key's id includes its generation. So if the orchestrator ever holds a generation far above your Secret's (written by a bug, or by a node that should not write it), nothing in the cell can lower it. There is no command for it. What you see depends on the keys in that generation:
@@ -259,6 +272,7 @@ Each alert has a runbook section with the steps to take.
 | [`SandboxdGatewaySignerNotReady`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-not-ready) | A gateway has not been ready for 10 minutes. Its `/health` shows why, in `gateway_signer`. Workers ask another gateway. If every gateway shows it, no new token can be made in the cell. |
 | [`SandboxdGatewaySignerReset`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset) | A gateway found the Secret `wiped` or `rolled-back`, and wrote new keys above the orchestrator's generation. |
 | [`SandboxdGatewaySignerResetPending`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset-pending) | After a restore, API token creates get `503` (`reset_pending`) until you [rotate the approval key or acknowledge the reset](#start-api-token-creates-again). |
+| [`SandboxdIdentityFloorReset`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-floor-reset) | Someone ran `sandboxd identity-floor reset` in a gateway or worker pod. Match it to a planned restore and its ticket. If it was not planned, treat it as a security incident. |
 | [`SandboxdGatewayKeysRefused`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-keys-refused) | A gateway or worker refused key entries: `unverified` (your data ring did not sign them) or `conflict` (two keys share one key id). |
 | [`SandboxdGatewayRevokedListFull`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-revoked-list-full) | A gateway revoked API tokens it could not add to the revoked list, because the list was full. Their records were removed, but they are not listed. Only API tokens made after the backup of a restored Secret fill the list that far. |
 
