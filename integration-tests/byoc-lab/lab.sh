@@ -50,8 +50,8 @@
 #              the sandbox through a B gateway is run by that gateway and
 #              sent to A as its own proposal (the route wall's abandoned
 #              delete): 204, the gateway's audit line, then 404; the
-#              preview URL goes from 503 (in flux) to 404; only codes are
-#              checked, so sandboxd's "not found" passes as the edge's
+#              preview URL goes from 503 (in flux) to 404 with a known
+#              body: sandboxd's "not found" or the edge's
 #              "Sandbox not found", the worker's AerolNode and pod go,
 #              and a new worker serves. It notes how long the sandbox's
 #              container still ran after the 204
@@ -1221,20 +1221,21 @@ preview() {
 
 # preview_wait <host> <answers|influx|gone> <seconds>: until the preview URL
 # answers the sandbox's server (answers: "200 byoc-preview"), a placement
-# in flux (influx: 503), or a host with no route (gone: 404). Only the
-# code is checked for the last two: with ingress proxy routing a gateway's
-# own router answers them (503 "sandbox is moving; retry", 404 "not
-# found", pkg/api/ingressproxy/router.go), and on a gateway without it the
-# edge's routes do (503 "Sandbox placement in flux", 404 "Sandbox not
-# found"). Prints the last answer; fails at the bound.
+# in flux (influx: 503), or a host with no route (gone: 404). The last two
+# take either known body for the code, so any other 503 or 404 still
+# fails: with ingress proxy routing a gateway's own router answers them
+# (503 "sandbox is moving; retry", 404 "not found",
+# pkg/api/ingressproxy/router.go), and on a gateway without it the edge's
+# routes do (503 "Sandbox placement in flux", 404 "Sandbox not found").
+# Prints the last answer; fails at the bound.
 preview_wait() {
   local out="" ok=1 end=$((SECONDS + $3))
   while ((SECONDS < end)); do
     if out="$(preview "$1")"; then
       case "$2" in
         answers) [[ "$out" == "200 byoc-preview" ]] && ok=0 ;;
-        influx) [[ "$out" == "503 "* ]] && ok=0 ;;
-        gone) [[ "$out" == "404 "* ]] && ok=0 ;;
+        influx) [[ "$out" == "503 Sandbox placement in flux"* || "$out" == '503 {"error":"sandbox is moving; retry"}'* ]] && ok=0 ;;
+        gone) [[ "$out" == "404 Sandbox not found"* || "$out" == '404 {"error":"not found"}'* ]] && ok=0 ;;
       esac
       ((ok == 0)) && break
     fi
