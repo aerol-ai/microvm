@@ -1,0 +1,671 @@
+package controller
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"errors"
+	"math/big"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+
+	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
+	"github.com/aerol-ai/microvm/pkg/enrollwire"
+	"github.com/aerol-ai/microvm/pkg/enrollwire/enrolltest"
+	"github.com/aerol-ai/microvm/pkg/subcawire"
+)
+
+var issueSecret = enrollwire.SubCAIssueSecret("prod")
+
+// maybeSecret reads a Secret, nil when it is not there.
+func maybeSecret(t *testing.T, cl client.Client, name string) *corev1.Secret {
+	t.Helper()
+	var s corev1.Secret
+	err := cl.Get(context.Background(), client.ObjectKey{Namespace: testNS, Name: name}, &s)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &s
+}
+
+// publishedCSR is the CSR in the first-issue Secret, parsed.
+func publishedCSR(t *testing.T, cl client.Client) (string, *x509.CertificateRequest) {
+	t.Helper()
+	m := maybeSecret(t, cl, issueSecret)
+	if m == nil {
+		t.Fatal("no first-issue Secret")
+	}
+	raw := string(m.Data[enrollwire.SubCAIssueCSRKey])
+	csr, err := subcawire.ParseCSR(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw, csr
+}
+
+// keyOf is the key in Secret name.
+func keyOf(t *testing.T, cl client.Client, name string) crypto.Signer {
+	t.Helper()
+	s := maybeSecret(t, cl, name)
+	if s == nil {
+		t.Fatalf("no Secret %s", name)
+	}
+	return mustKey(t, s.Data[corev1.TLSPrivateKeyKey])
+}
+
+func onKey(key crypto.Signer, csr *x509.CertificateRequest) bool {
+	pub, ok := key.Public().(interface{ Equal(crypto.PublicKey) bool })
+	return ok && pub.Equal(csr.PublicKey)
+}
+
+// signFirst has p's root sign csr as asked (enrolltest.Limits(), edited),
+// and is the sign-back the enrollment service writes.
+func signFirst(t *testing.T, p *enrolltest.PKI, csr string, edit func(*x509.Certificate)) enrollwire.SignBack {
+	t.Helper()
+	p.CSR = csr
+	return p.SignBack(t, edit)
+}
+
+// handBack writes a sign-back into the first-issue Secret, as the
+// enrollment service does: a merge of its three keys.
+func handBack(t *testing.T, cl client.Client, back enrollwire.SignBack) {
+	t.Helper()
+	m := maybeSecret(t, cl, issueSecret)
+	for k, v := range enrollwire.SubCAIssueData(back) {
+		m.Data[k] = v
+	}
+	if err := cl.Update(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// extIDs is the extensions a CSR asks for, by id.
+func extIDs(csr *x509.CertificateRequest) []string {
+	var out []string
+	for _, e := range csr.Extensions {
+		out = append(out, e.Id.String())
+	}
+	slices.Sort(out)
+	return out
+}
+
+// The first issue, end to end: a key in the Issuer's Secret, a CSR that
+// asks for exactly what CheckCSR wants, published once; nothing more on
+// later passes; then the sign-back checked and installed beside the key.
+func TestFirstSubCAIssue(t *testing.T) {
+	ctx := context.Background()
+	c := cellCluster()
+	r, _, cl := clusterRig(t, c, caIssuer(subCASecretName))
+	r.reconcileFirstSubCA(ctx, c)
+
+	s := maybeSecret(t, cl, subCASecretName)
+	if s == nil || len(s.OwnerReferences) != 0 || len(s.Data[corev1.TLSCertKey]) != 0 {
+		t.Fatalf("the Issuer's Secret: %+v", s)
+	}
+	key := keyOf(t, cl, subCASecretName)
+	if ec, ok := key.(*ecdsa.PrivateKey); !ok || ec.Curve != elliptic.P256() {
+		t.Fatalf("the key is a %T, want ECDSA P-256", key)
+	}
+	raw, csr := publishedCSR(t, cl)
+	if !onKey(key, csr) {
+		t.Fatal("the CSR is not on the Secret's key")
+	}
+	if _, err := enrollwire.CheckCSR(raw); err != nil {
+		t.Fatalf("CheckCSR: %v", err)
+	}
+	asked, err := csrAsked(csr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !asked.IsCA || !asked.BasicConstraintsValid || !asked.MaxPathLenZero || asked.MaxPathLen != 0 ||
+		asked.KeyUsage != enrollwire.SubCAKeyUsage || !slices.Equal(asked.ExtKeyUsage, enrollwire.SubCAExtKeyUsage) {
+		t.Fatalf("the CSR asks: CA %v, path length %d (zero %v), key usage %v, extended %v", asked.IsCA, asked.MaxPathLen, asked.MaxPathLenZero, asked.KeyUsage, asked.ExtKeyUsage)
+	}
+	// Basic constraints, key usage and extended key usage: no name limits,
+	// no names, nothing else.
+	if got := extIDs(csr); !slices.Equal(got, []string{"2.5.29.15", "2.5.29.19", "2.5.29.37"}) || len(csr.DNSNames)+len(csr.URIs)+len(csr.IPAddresses) != 0 {
+		t.Fatalf("the CSR's extensions: %v", got)
+	}
+	if !slices.Equal(csr.Subject.Organization, []string{enrollwire.SubCAOrganization}) || csr.Subject.CommonName != "orchestrator sub-CA "+testNS {
+		t.Fatalf("the CSR names %q", csr.Subject)
+	}
+	m := maybeSecret(t, cl, issueSecret)
+	if m.Labels[enrollwire.SubCAIssueLabel] != "true" || !metav1.IsControlledBy(m, c) || len(m.Data) != 1 {
+		t.Fatalf("the first-issue Secret: labels %v, owners %v, %d keys", m.Labels, m.OwnerReferences, len(m.Data))
+	}
+	if ev := subCAEvents(r); len(ev) != 2 || !strings.Contains(ev[0], "SubCAIssueKeyMade") || !strings.Contains(ev[1], "SubCAIssueCSRPublished") {
+		t.Fatalf("events = %v", ev)
+	}
+
+	// More passes: the same key, the same CSR, nothing told again.
+	keyPEM := string(maybeSecret(t, cl, subCASecretName).Data[corev1.TLSPrivateKeyKey])
+	for range 3 {
+		r.reconcileFirstSubCA(ctx, c)
+	}
+	if got := string(maybeSecret(t, cl, subCASecretName).Data[corev1.TLSPrivateKeyKey]); got != keyPEM {
+		t.Fatal("a later pass changed the key")
+	}
+	if again, _ := publishedCSR(t, cl); again != raw {
+		t.Fatal("a later pass wrote another CSR")
+	}
+	if ev := subCAEvents(r); len(ev) != 0 {
+		t.Fatalf("later passes told %v", ev)
+	}
+
+	// The sign-back: installed beside the key, the root last.
+	p := enrolltest.NewPKI(t)
+	back := signFirst(t, p, raw, nil)
+	handBack(t, cl, back)
+	r.reconcileFirstSubCA(ctx, c)
+	s = maybeSecret(t, cl, subCASecretName)
+	chain, err := subcawire.ParseChain(string(s.Data[corev1.TLSCertKey]))
+	if err != nil || len(chain) != 2 || !chain[1].Equal(p.Root) || !samePublicKey(key, chain[0]) {
+		t.Fatalf("tls.crt: %d certificates, %v", len(chain), err)
+	}
+	if string(s.Data["ca.crt"]) != enrolltest.PEM(p.Root) || string(s.Data[corev1.TLSPrivateKeyKey]) != keyPEM {
+		t.Fatal("ca.crt is not the root, or the key changed")
+	}
+	if gaugeValue(t, c) != float64(chain[0].NotAfter.Unix()) {
+		t.Fatalf("gauge = %v", gaugeValue(t, c))
+	}
+	if ev := subCAEvents(r); len(ev) != 1 || !strings.Contains(ev[0], "Normal SubCAIssued") {
+		t.Fatalf("install events = %v", ev)
+	}
+	// Past the first issue: nothing more, whatever the Secret beside it.
+	rv := s.ResourceVersion
+	r.reconcileFirstSubCA(ctx, c)
+	if s = maybeSecret(t, cl, subCASecretName); s.ResourceVersion != rv || len(subCAEvents(r)) != 0 {
+		t.Fatal("a pass after the install wrote or told something")
+	}
+}
+
+// A key already in the Issuer's Secret is the key: never replaced, and the
+// CSR is on it. A Secret with an empty tls.key gets one, and keeps the
+// rest. One with a certificate is past the first issue.
+func TestFirstSubCAIssueKeepsTheKey(t *testing.T) {
+	ctx := context.Background()
+	theirs := newECKey(t)
+	for _, tc := range []struct {
+		name    string
+		data    map[string][]byte
+		sameKey bool // the key bytes stay as they were
+		csr     bool // a CSR is published
+		event   string
+	}{
+		{name: "a key there", data: map[string][]byte{corev1.TLSPrivateKeyKey: pkcs8PEM(t, theirs)}, sameKey: true, csr: true, event: "SubCAIssueCSRPublished"},
+		{name: "an empty key", data: map[string][]byte{corev1.TLSPrivateKeyKey: []byte(" \n"), corev1.TLSCertKey: nil, "note": []byte("keep")}, csr: true, event: "SubCAIssueKeyMade"},
+		{name: "a key that is not one", data: map[string][]byte{corev1.TLSPrivateKeyKey: []byte("junk")}, sameKey: true, event: "SubCAIssueRefused"},
+		{name: "a certificate there", data: map[string][]byte{corev1.TLSPrivateKeyKey: pkcs8PEM(t, theirs), corev1.TLSCertKey: []byte(certPEM(newSubCAPKI(t, time.Hour).sub))}, sameKey: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := cellCluster()
+			was := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: subCASecretName, Namespace: testNS, Labels: map[string]string{"by": "fleet"}}, Data: tc.data}
+			r, _, cl := clusterRig(t, c, caIssuer(subCASecretName), was)
+			r.reconcileFirstSubCA(ctx, c)
+			s := maybeSecret(t, cl, subCASecretName)
+			if same := bytes.Equal(s.Data[corev1.TLSPrivateKeyKey], tc.data[corev1.TLSPrivateKeyKey]); same != tc.sameKey {
+				t.Fatalf("key kept = %v, want %v", same, tc.sameKey)
+			}
+			if s.Labels["by"] != "fleet" || (tc.data["note"] != nil && string(s.Data["note"]) != "keep") {
+				t.Fatal("the rest of the Secret changed")
+			}
+			m := maybeSecret(t, cl, issueSecret)
+			if (m != nil) != tc.csr {
+				t.Fatalf("CSR published = %v, want %v", m != nil, tc.csr)
+			}
+			if tc.csr {
+				if _, csr := publishedCSR(t, cl); !onKey(keyOf(t, cl, subCASecretName), csr) {
+					t.Fatal("the CSR is not on the Secret's key")
+				}
+			}
+			ev := strings.Join(subCAEvents(r), "\n")
+			if tc.event == "" && ev != "" || !strings.Contains(ev, tc.event) {
+				t.Fatalf("events %q, want %s", ev, tc.event)
+			}
+		})
+	}
+}
+
+// twoAtOnce has another operator's pass run, whole, just before this
+// one's first write of a Secret: the race a second replica or a requeue
+// makes.
+func twoAtOnce(t *testing.T, c *v1.AerolCluster, objs ...client.Object) (first *ClusterReconciler, cl client.Client) {
+	t.Helper()
+	base := newFakeClient(t, append([]client.Object{c}, objs...)...)
+	second := &ClusterReconciler{Client: base, Scheme: base.Scheme(), Recorder: record.NewFakeRecorder(100), Now: time.Now}
+	ran := false
+	before := func(obj client.Object) {
+		if _, ok := obj.(*corev1.Secret); ok && !ran {
+			ran = true
+			second.reconcileFirstSubCA(context.Background(), c.DeepCopy())
+		}
+	}
+	wrapped := interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			before(obj)
+			return cl.Create(ctx, obj, opts...)
+		},
+		Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			before(obj)
+			return cl.Update(ctx, obj, opts...)
+		},
+	})
+	first = &ClusterReconciler{Client: wrapped, Scheme: base.Scheme(), Recorder: record.NewFakeRecorder(100), Now: time.Now}
+	t.Cleanup(func() {
+		if !ran {
+			t.Error("the second pass never ran")
+		}
+	})
+	return first, base
+}
+
+// One key, however the passes fall: two at once (the loser takes the
+// winner's key), or a pass that stops between the key and the CSR.
+func TestFirstSubCAIssueMakesOneKey(t *testing.T) {
+	ctx := context.Background()
+	for name, objs := range map[string][]client.Object{
+		"no Secret yet":   nil,
+		"an empty Secret": {&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: subCASecretName, Namespace: testNS}}},
+	} {
+		t.Run("two at once, "+name, func(t *testing.T) {
+			c := cellCluster()
+			r, cl := twoAtOnce(t, c, append(objs, caIssuer(subCASecretName))...)
+			r.reconcileFirstSubCA(ctx, c)
+			key := keyOf(t, cl, subCASecretName)
+			raw, csr := publishedCSR(t, cl)
+			if !onKey(key, csr) {
+				t.Fatal("the CSR is not on the Secret's key")
+			}
+			// The loser goes on with the winner's key.
+			r.reconcileFirstSubCA(ctx, c)
+			if again, _ := publishedCSR(t, cl); again != raw || !onKey(keyOf(t, cl, subCASecretName), csr) {
+				t.Fatal("the loser made another key or CSR")
+			}
+		})
+	}
+
+	t.Run("stopped before the CSR", func(t *testing.T) {
+		c := cellCluster()
+		base := newFakeClient(t, c, caIssuer(subCASecretName))
+		stops := interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{
+			Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if obj.GetName() == issueSecret {
+					return errors.New("the operator stopped")
+				}
+				return cl.Create(ctx, obj, opts...)
+			},
+		})
+		r := &ClusterReconciler{Client: stops, Scheme: base.Scheme(), Recorder: record.NewFakeRecorder(100), Now: time.Now}
+		r.reconcileFirstSubCA(ctx, c)
+		if maybeSecret(t, base, issueSecret) != nil {
+			t.Fatal("the CSR went out")
+		}
+		key := keyOf(t, base, subCASecretName)
+		// A new operator, with no memory of the last.
+		r = &ClusterReconciler{Client: base, Scheme: base.Scheme(), Recorder: record.NewFakeRecorder(100), Now: time.Now}
+		r.reconcileFirstSubCA(ctx, c)
+		if _, csr := publishedCSR(t, base); !onKey(key, csr) || !onKey(keyOf(t, base, subCASecretName), csr) {
+			t.Fatal("after the restart the CSR is not on the first key")
+		}
+	})
+}
+
+// With no cert-manager in the cluster the key and CSR are still made: in
+// SubCAKeySecret, which no Issuer names yet, and with no call to any
+// cert-manager kind but the Issuer read that found none.
+func TestFirstSubCAIssueWithNoCertManager(t *testing.T) {
+	ctx := context.Background()
+	c := cellCluster()
+	var other []string
+	noCM := func(gvk schema.GroupVersionKind, what string) error {
+		if gvk.Group != "cert-manager.io" {
+			return nil
+		}
+		if what != "get "+issuerGVK.Kind {
+			other = append(other, what+" "+gvk.Kind)
+		}
+		return &meta.NoKindMatchError{GroupKind: gvk.GroupKind(), SearchedVersions: []string{gvk.Version}}
+	}
+	gvkOf := func(obj client.Object) schema.GroupVersionKind {
+		if u, ok := obj.(*unstructured.Unstructured); ok {
+			return u.GroupVersionKind()
+		}
+		return schema.GroupVersionKind{}
+	}
+	cl := newFakeClientWith(t, interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := noCM(gvkOf(obj), "get "+gvkOf(obj).Kind); err != nil {
+				return err
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		},
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if err := noCM(gvkOf(obj), "create"); err != nil {
+				return err
+			}
+			return cl.Create(ctx, obj, opts...)
+		},
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if u, ok := list.(*unstructured.UnstructuredList); ok {
+				if err := noCM(u.GroupVersionKind(), "list"); err != nil {
+					return err
+				}
+			}
+			return cl.List(ctx, list, opts...)
+		},
+	}, c)
+	r := &ClusterReconciler{Client: cl, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(100), Now: time.Now}
+	r.reconcileFirstSubCA(ctx, c)
+	key := keyOf(t, cl, SubCAKeySecret("prod"))
+	raw, csr := publishedCSR(t, cl)
+	if !onKey(key, csr) {
+		t.Fatal("the CSR is not on the key")
+	}
+	if _, err := enrollwire.CheckCSR(raw); err != nil {
+		t.Fatal(err)
+	}
+	if len(other) != 0 {
+		t.Fatalf("called cert-manager: %v", other)
+	}
+	if ev := strings.Join(subCAEvents(r), "\n"); !strings.Contains(ev, "cert-manager is not installed") || !strings.Contains(ev, "must name "+SubCAKeySecret("prod")) {
+		t.Fatalf("events = %q", ev)
+	}
+}
+
+// When the first issue does not run, or stops and says why. Nothing is
+// made in any row.
+func TestFirstSubCAIssueStops(t *testing.T) {
+	ctx := context.Background()
+	other := newECKey(t)
+	shape, err := firstSubCAShape(cellCluster())
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherCSR, err := subCACSR(shape, other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue := func(data map[string][]byte, ours bool) *corev1.Secret {
+		s := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: issueSecret, Namespace: testNS}, Data: data}
+		if ours {
+			s.OwnerReferences = []metav1.OwnerReference{{APIVersion: v1.GroupVersion.String(), Kind: "AerolCluster", Name: "prod", UID: "cell-uid", Controller: ptrTo(true)}}
+		}
+		return s
+	}
+	keySecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: subCASecretName, Namespace: testNS}, Data: map[string][]byte{corev1.TLSPrivateKeyKey: pkcs8PEM(t, newECKey(t))}}
+	forbidden := interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == issuerGVK {
+			return apierrors.NewForbidden(schema.GroupResource{Group: "cert-manager.io", Resource: "issuers"}, key.Name, errors.New("no"))
+		}
+		return cl.Get(ctx, key, obj, opts...)
+	}}
+	for _, tc := range []struct {
+		name      string
+		cluster   func(*v1.AerolCluster) *v1.AerolCluster
+		objs      []client.Object
+		funcs     *interceptor.Funcs
+		event     string // "" when nothing is told
+		keepIssue bool   // the first-issue Secret is there and stays as it was
+	}{
+		{name: "a ClusterIssuer", cluster: func(c *v1.AerolCluster) *v1.AerolCluster {
+			c.Spec.Security.ExternalCA.IssuerRef.Kind = "ClusterIssuer"
+			return c
+		}, event: "SubCAIssueByHand"},
+		{name: "an Issuer it may not read", objs: []client.Object{caIssuer(subCASecretName)}, funcs: &forbidden, event: "SubCAIssueByHand"},
+		{name: "not a CA issuer", objs: []client.Object{caIssuer("")}, event: "SubCAIssueByHand"},
+		{name: "no Issuer yet"},
+		{name: "started", cluster: func(c *v1.AerolCluster) *v1.AerolCluster { return startedControlOnly(c) }, objs: []client.Object{caIssuer(subCASecretName)}},
+		{name: "a restore", cluster: func(c *v1.AerolCluster) *v1.AerolCluster {
+			c.Spec.Servers.RestoreFrom = &v1.RestoreSpec{ID: "r1"}
+			return c
+		}, objs: []client.Object{caIssuer(subCASecretName)}},
+		{name: "no external CA", cluster: func(c *v1.AerolCluster) *v1.AerolCluster {
+			c.Spec.Security.ExternalCA = nil
+			return c
+		}, objs: []client.Object{caIssuer(subCASecretName)}},
+		{name: "a cell with its own data plane", cluster: func(c *v1.AerolCluster) *v1.AerolCluster {
+			c.Spec.Orchestrator = nil
+			return c
+		}, objs: []client.Object{caIssuer(subCASecretName)}},
+		{name: "a first-issue Secret not the cell's", objs: []client.Object{caIssuer(subCASecretName), issue(map[string][]byte{"x": nil}, false)}, event: "SubCAIssueRefused", keepIssue: true},
+		// The key went missing with a CSR out: no second key.
+		{name: "a CSR out and no key", objs: []client.Object{caIssuer(subCASecretName), issue(map[string][]byte{enrollwire.SubCAIssueCSRKey: []byte(otherCSR)}, true)}, event: "no second key", keepIssue: true},
+		{name: "a CSR out on another key", objs: []client.Object{caIssuer(subCASecretName), keySecret, issue(map[string][]byte{enrollwire.SubCAIssueCSRKey: []byte(otherCSR)}, true)}, event: "it is not on the key in Secret " + subCASecretName, keepIssue: true},
+		{name: "a CSR out that CheckCSR refuses", objs: []client.Object{caIssuer(subCASecretName), keySecret, issue(map[string][]byte{enrollwire.SubCAIssueCSRKey: []byte("junk")}, true)}, event: "delete Secret " + issueSecret, keepIssue: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := cellCluster()
+			if tc.cluster != nil {
+				c = tc.cluster(c)
+			}
+			r, _, cl := clusterRig(t, c, tc.objs...)
+			if tc.funcs != nil {
+				r.Reader = newFakeClientWith(t, *tc.funcs, tc.objs...)
+			}
+			before := maybeSecret(t, cl, issueSecret)
+			keyBefore := maybeSecret(t, cl, subCASecretName)
+			for range 2 {
+				r.reconcileFirstSubCA(ctx, c)
+			}
+			ev := subCAEvents(r)
+			if tc.event == "" && len(ev) != 0 || tc.event != "" && (len(ev) != 1 || !strings.Contains(ev[0], tc.event)) {
+				t.Fatalf("events %v, want one with %q", ev, tc.event)
+			}
+			after := maybeSecret(t, cl, issueSecret)
+			if tc.keepIssue != (after != nil) || after != nil && after.ResourceVersion != before.ResourceVersion {
+				t.Fatalf("the first-issue Secret: %+v", after)
+			}
+			if k := maybeSecret(t, cl, subCASecretName); (keyBefore == nil) != (k == nil) || k != nil && k.ResourceVersion != keyBefore.ResourceVersion {
+				t.Fatal("the Issuer's Secret was written")
+			}
+		})
+	}
+}
+
+// shapeWith is firstSubCAShape edited: a first CSR that is wrong in one way.
+func shapeWith(t *testing.T, edit func(*x509.Certificate)) *x509.Certificate {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := enrolltest.Limits()
+	tmpl.SerialNumber, tmpl.Subject = big.NewInt(1), pkix.Name{Organization: []string{enrollwire.SubCAOrganization}, CommonName: "cell"}
+	tmpl.NotBefore, tmpl.NotAfter = time.Unix(0, 0), time.Unix(1, 0)
+	edit(tmpl)
+	return enrolltest.Sign(t, tmpl, nil, pub, priv)
+}
+
+// A CSR CheckCSR refuses is never published, whatever made it: the check
+// runs on the CSR itself, before the write.
+func TestFirstSubCAIssueChecksTheCSRFirst(t *testing.T) {
+	ctx := context.Background()
+	for name, edit := range map[string]func(*x509.Certificate){
+		"no basic constraints": func(c *x509.Certificate) { c.BasicConstraintsValid, c.IsCA, c.MaxPathLenZero = false, false, false },
+		"no path length":       func(c *x509.Certificate) { c.MaxPathLenZero = false },
+		"path length 1":        func(c *x509.Certificate) { c.MaxPathLen, c.MaxPathLenZero = 1, false },
+		"name limits":          func(c *x509.Certificate) { c.PermittedDNSDomains = []string{"aerolvm-cluster-node"} },
+		"code signing":         func(c *x509.Certificate) { c.ExtKeyUsage = append(c.ExtKeyUsage, x509.ExtKeyUsageCodeSigning) },
+		"another organization": func(c *x509.Certificate) { c.Subject.Organization = []string{"Someone"} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := cellCluster()
+			r, _, cl := clusterRig(t, c)
+			if err := r.publishFirstCSR(ctx, c, nil, newECKey(t), subCASecretName, shapeWith(t, edit)); err != nil {
+				t.Fatal(err)
+			}
+			if maybeSecret(t, cl, issueSecret) != nil {
+				t.Fatal("a CSR CheckCSR refuses was published")
+			}
+			if ev := subCAEvents(r); len(ev) != 1 || !strings.Contains(ev[0], "Warning SubCAIssueRefused the orchestrator sub-CA's CSR was not published: ") {
+				t.Fatalf("events = %v", ev)
+			}
+		})
+	}
+}
+
+// What the install refuses, and what it waits for. Nothing is installed
+// in a refused row; the event names the reason.
+func TestFirstSubCAIssueInstallChecks(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		// back makes the sign-back for the published CSR raw; csrKey, when
+		// set, is the key the published CSR is made on instead of the
+		// Secret's.
+		back    func(t *testing.T, p *enrolltest.PKI, raw string) enrollwire.SignBack
+		csrKey  crypto.Signer
+		want    string // in the event; "" installs
+		waits   bool   // nothing yet, and no event
+		warning bool   // installed, with a Warning
+	}{
+		{name: "as asked", back: func(t *testing.T, p *enrolltest.PKI, raw string) enrollwire.SignBack {
+			return signFirst(t, p, raw, nil)
+		}},
+		{name: "path length 1", back: func(t *testing.T, p *enrolltest.PKI, raw string) enrollwire.SignBack {
+			return signFirst(t, p, raw, func(c *x509.Certificate) { c.MaxPathLen, c.MaxPathLenZero = 1, false })
+		}, want: "compared with what the CSR asked for"},
+		{name: "no path length, as cert-manager's CA issuer signs", back: func(t *testing.T, p *enrolltest.PKI, raw string) enrollwire.SignBack {
+			return signFirst(t, p, raw, func(c *x509.Certificate) { c.MaxPathLenZero = false })
+		}, warning: true},
+		{name: "on the CSR's key, not the Secret's", csrKey: newECKey(t), back: func(t *testing.T, p *enrolltest.PKI, raw string) enrollwire.SignBack {
+			return signFirst(t, p, raw, nil)
+		},
+			want: "the certificate is not on the key in Secret " + subCASecretName},
+		{name: "on another key than the CSR's", back: func(t *testing.T, p *enrolltest.PKI, raw string) enrollwire.SignBack {
+			back := signFirst(t, p, raw, nil)
+			other := signFirst(t, p, enrolltest.CSR(t, enrolltest.Key(t), pkix.Name{Organization: []string{enrollwire.SubCAOrganization}, CommonName: "orchestrator sub-CA " + testNS}, enrolltest.Limits()), nil)
+			back.Certificate = other.Certificate
+			return back
+		}, want: "not on the CSR's key"},
+		{name: "not PEM", back: func(t *testing.T, p *enrolltest.PKI, raw string) enrollwire.SignBack {
+			back := signFirst(t, p, raw, nil)
+			back.Certificate = "junk"
+			return back
+		}, want: "sub-CA: certificate"},
+		{name: "a moment ahead", back: func(t *testing.T, p *enrolltest.PKI, raw string) enrollwire.SignBack {
+			return signFirst(t, p, raw, func(c *x509.Certificate) { c.NotBefore = time.Now().Add(subcawire.ClockSkew / 2) })
+		}, waits: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := cellCluster()
+			key := newECKey(t)
+			objs := []client.Object{caIssuer(subCASecretName), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: subCASecretName, Namespace: testNS}, Data: map[string][]byte{corev1.TLSPrivateKeyKey: pkcs8PEM(t, key)}}}
+			r, _, cl := clusterRig(t, c, objs...)
+			if tc.csrKey != nil {
+				shape, err := firstSubCAShape(c)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := r.publishFirstCSR(ctx, c, nil, tc.csrKey, subCASecretName, shape); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r.reconcileFirstSubCA(ctx, c)
+			subCAEvents(r)
+			raw, _ := publishedCSR(t, cl)
+			handBack(t, cl, tc.back(t, enrolltest.NewPKI(t), raw))
+			r.reconcileFirstSubCA(ctx, c)
+			ev := subCAEvents(r)
+			installed := len(maybeSecret(t, cl, subCASecretName).Data[corev1.TLSCertKey]) > 0
+			switch {
+			case tc.waits:
+				if installed || len(ev) != 0 {
+					t.Fatalf("installed %v, events %v; want a wait", installed, ev)
+				}
+				r.Now = func() time.Time { return time.Now().Add(subcawire.ClockSkew) }
+				r.reconcileFirstSubCA(ctx, c)
+				if len(maybeSecret(t, cl, subCASecretName).Data[corev1.TLSCertKey]) == 0 {
+					t.Fatal("not installed once it started")
+				}
+			case tc.want != "":
+				if installed || len(ev) != 1 || !strings.Contains(ev[0], "Warning SubCAIssueRefused") || !strings.Contains(ev[0], tc.want) {
+					t.Fatalf("installed %v, events %v; want %q", installed, ev, tc.want)
+				}
+			default:
+				typ := "Normal SubCAIssued"
+				if tc.warning {
+					typ = "Warning SubCAIssued"
+				}
+				if !installed || len(ev) != 1 || !strings.Contains(ev[0], typ) {
+					t.Fatalf("installed %v, events %v; want %s", installed, ev, typ)
+				}
+			}
+		})
+	}
+}
+
+// The first issue and the renewal build their CSRs the same way: a
+// renewal of the sub-CA signed as the first CSR asked asks for exactly
+// what that CSR asked, byte for byte with a key whose signatures have no
+// randomness, and so passes CheckCSR too. The renewal's own rule holds.
+func TestFirstSubCAIssueAndRenewalShareTheBuilder(t *testing.T) {
+	ctx := context.Background()
+	_, ed, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := cellCluster()
+	r, _, cl := clusterRig(t, c, caIssuer(subCASecretName),
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: subCASecretName, Namespace: testNS}, Data: map[string][]byte{corev1.TLSPrivateKeyKey: pkcs8PEM(t, ed)}})
+	r.reconcileFirstSubCA(ctx, c)
+	first, _ := publishedCSR(t, cl)
+	handBack(t, cl, signFirst(t, enrolltest.NewPKI(t), first, nil))
+	r.reconcileFirstSubCA(ctx, c)
+	chain, err := subcawire.ParseChain(string(maybeSecret(t, cl, subCASecretName).Data[corev1.TLSCertKey]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	renewal, err := renewalCSR(chain[0], ed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if renewal != first {
+		t.Fatal("the renewal's CSR of the first-issued sub-CA is not the first CSR")
+	}
+	csr, err := enrollwire.CheckCSR(renewal)
+	if err != nil {
+		t.Fatalf("CheckCSR on the renewal: %v", err)
+	}
+	if err := subcawire.CheckRequest(csr, chain[0]); err != nil {
+		t.Fatalf("the renewal's rule: %v", err)
+	}
+}
+
+// The pass runs the first issue before its first server: a control-only
+// cell with an external CA has its key and CSR after its first passes,
+// and server 0 waits for its certificate.
+func TestFirstSubCAIssueInThePass(t *testing.T) {
+	c := cellCluster()
+	r, _, cl := clusterRig(t, c, caIssuer(subCASecretName))
+	for range 2 {
+		reconcileCluster(t, r)
+	}
+	if maybeSecret(t, cl, subCASecretName) == nil || maybeSecret(t, cl, issueSecret) == nil {
+		t.Fatal("no key or CSR after the cell's first passes")
+	}
+	if nodes := nodesByRole(t, cl); len(nodes[v1.RoleServer]) != 1 {
+		t.Fatalf("servers = %v", nodes[v1.RoleServer])
+	}
+}

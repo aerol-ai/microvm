@@ -155,7 +155,8 @@ func (r *ClusterReconciler) apiReader() client.Reader { return pastCache(r.Reade
 // In enterprise mode only: the operator's first API token (operator_token.go).
 // +kubebuilder:rbac:groups="",resources=pods/portforward,verbs=create
 // The orchestrator sub-CA's renewal (subca_renewal.go): a control-only cell
-// reads its CA Issuer, and once the sub-CA is renewed asks cert-manager to
+// reads its CA Issuer (also for the Secret it makes the sub-CA's first key
+// in, subca_issue.go), and once the sub-CA is renewed asks cert-manager to
 // sign its servers' certificates again (the Issuing condition, as cmctl
 // renew sets it); a remote cell asks its sub-CA issuer for one certificate
 // per renewal.
@@ -416,6 +417,9 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			r.updateStatus(ctx, &c, nodes)
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, r.Status().Update(ctx, &c)
 		}
+		// A control-only cell's sub-CA key and CSR, before its first
+		// server: that server's certificate waits for the CA this makes.
+		r.reconcileFirstSubCA(ctx, &c)
 		if err := r.ensureServers(ctx, &c, nodes); err != nil {
 			return ctrl.Result{}, err
 		}
