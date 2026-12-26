@@ -59,6 +59,14 @@ func TestProblems(t *testing.T) {
 			want: []string{"uid 1000 is the user ubuntu, in the sudo group", "uid 1000 is the user ubuntu, with the login shell /bin/bash"}},
 		{name: "nologin in /sbin", users: []string{"a:x:900:2000::/:/sbin/nologin"}, uid: 900, gid: 2000},
 		{name: "false", users: []string{"a:x:900:2000::/:/bin/false"}, uid: 900, gid: 2000},
+		// Debian's sync user has nogroup as its group: 65534 is not a
+		// login user's group, and the jail may share it.
+		{name: "Debian's sync user", users: []string{"sync:x:4:65534:sync:/bin:/bin/sync"}, uid: 61001, gid: 65534},
+		{name: "sync in /usr/bin", users: []string{"a:x:900:2000::/:/usr/bin/sync"}, uid: 61001, gid: 2000},
+		{name: "halt", users: []string{"halt:x:7:2000:halt:/sbin:/sbin/halt"}, uid: 61001, gid: 2000},
+		{name: "halt in /usr/sbin", users: []string{"a:x:900:2000::/:/usr/sbin/halt"}, uid: 61001, gid: 2000},
+		{name: "shutdown", users: []string{"shutdown:x:6:2000:shutdown:/sbin:/sbin/shutdown"}, uid: 61001, gid: 2000},
+		{name: "shutdown in /usr/sbin", users: []string{"a:x:900:2000::/:/usr/sbin/shutdown"}, uid: 61001, gid: 2000},
 		{name: "true", users: []string{"a:x:900:2000::/:/usr/bin/true"}, uid: 900, gid: 2000},
 		{name: "an empty shell is /bin/sh", users: []string{"a:x:900:2000::/:"}, uid: 900, gid: 2000, want: []string{"a, with the login shell /bin/sh (no shell set)"}},
 		{name: "a shell that is not nologin", users: []string{"a:x:900:2000::/:/usr/bin/nologin-wrapper"}, uid: 900, gid: 2000, want: []string{"login shell /usr/bin/nologin-wrapper"}},

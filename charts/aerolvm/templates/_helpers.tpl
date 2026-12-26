@@ -584,9 +584,14 @@ In a pod sandboxd checks the image's user file, not the machine's, so it
 cannot see that an id is a login user on the machine: the chart refuses
 the ids machine images give login users, 1000 to 60000 (UID_MIN and
 UID_MAX in /etc/login.defs on Debian, Ubuntu, Amazon Linux and Fedora),
-and root's 0. A number from a values file is a float64 to Helm: it is
-printed as a whole number first, and anything that is not one is
-refused. */ -}}
+and root's 0. It also refuses an id another process in the pod or on the
+node runs as: the WASM workers' 61000 (config.DefaultWasmWorkerID, which
+sandboxd refuses even with WASM off), Kubernetes' nonroot 65532 and
+nobody's 65534 (other pods run as them), and worker.firecracker.jailerUID
+when Firecracker is on (every VM runs as it). And an id no process can
+have: past 4294967294 ((uid_t)-1 is "leave the id"). A number from a
+values file is a float64 to Helm: it is printed as a whole number first,
+and anything that is not one is refused. */ -}}
 {{- define "aerolvm.isolateJailUID" -}}
 {{- $v := .Values.worker.isolate.jailUID }}
 {{- $s := toString $v }}
@@ -601,8 +606,25 @@ refused. */ -}}
 {{- if eq $n 0 }}
 {{- fail "worker.isolate.jailUID cannot be 0: every V8 sandbox's workerd would run as root" }}
 {{- end }}
+{{- if gt $n 4294967294 }}
+{{- fail (printf "worker.isolate.jailUID %s is past 4294967294, the largest id a process can have: every V8 group would fail to start" $s) }}
+{{- end }}
 {{- if and (ge $n 1000) (le $n 60000) }}
 {{- fail (printf "worker.isolate.jailUID %s is in 1000 to 60000, the ids machine images give login users: whoever logs in as it on the node could read every V8 sandbox's open files and memory. Use an id above 60000 that no one on the node uses, such as the default 61001" $s) }}
+{{- end }}
+{{- if eq $n 61000 }}
+{{- fail "worker.isolate.jailUID 61000 is the WASM workers' uid, which sandboxd refuses for the V8 jail even with WASM off: an escape from either runtime could read the other's processes. Use another id, such as the default 61001" }}
+{{- end }}
+{{- if or (eq $n 65532) (eq $n 65534) }}
+{{- fail (printf "worker.isolate.jailUID %s is %s, which other pods' processes run as: they could read every V8 sandbox's open files. Use an id no one on the node uses, such as the default 61001" $s (ternary "Kubernetes' nonroot user" "nobody" (eq $n 65532))) }}
+{{- end }}
+{{- if .Values.worker.firecracker.enabled }}
+{{- $j := .Values.worker.firecracker.jailerUID }}
+{{- $js := toString $j }}
+{{- if kindIs "float64" $j }}{{ $js = printf "%.0f" $j }}{{ end }}
+{{- if eq $js $s }}
+{{- fail (printf "worker.isolate.jailUID %s is worker.firecracker.jailerUID, the user every Firecracker VM runs as: an escape from a V8 sandbox or a VM could signal the other's processes and read their files. Use another id, such as the default 61001" $s) }}
+{{- end }}
 {{- end }}
 {{- $s }}
 {{- end -}}

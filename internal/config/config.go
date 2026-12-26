@@ -63,18 +63,28 @@ const DefaultWasmWorkerID = 61000
 // files and memory, and whom an escaped workerd would run as.
 const DefaultIsolateJailID = 61001
 
+// MaxUnixID is the largest uid or gid a process can have: ids are 32 bits,
+// and 4294967295 is (uid_t)-1, which setresuid and setresgid read as
+// "leave this id as it is". A bigger id would load here and then fail at
+// the first drop to it.
+const MaxUnixID = 4294967294
+
 // isolateUserFiles are the user and group files the jail user check reads
 // (tests point it elsewhere).
 var isolateUserFiles = hostuser.HostFiles()
 
 // checkIsolateJailUser refuses a jail user that the WASM workers run as
 // (whatever their drop setting: a worker started before a change may still
-// run as it), or that is not a system user of its own on this host
+// run as it), that every Firecracker VM runs as (jailerUID, 0 when the
+// jailer is off), or that is not a system user of its own on this host
 // (hostuser: root, a login shell, an admin group such as docker, a login
 // user's group).
-func checkIsolateJailUser(uid, gid, wasmUID int) error {
+func checkIsolateJailUser(uid, gid, wasmUID, jailerUID int) error {
 	if uid == wasmUID {
 		return fmt.Errorf("SB_ISOLATE_JAIL_UID=%d is the WASM workers' uid (SB_WASM_WORKER_UID): an escape from either runtime could read the other's processes; leave SB_ISOLATE_JAIL_UID unset for its default %d", uid, DefaultIsolateJailID)
+	}
+	if uid == jailerUID {
+		return fmt.Errorf("SB_ISOLATE_JAIL_UID=%d is the Firecracker jailer's uid (SB_JAILER_UID): an escape from a V8 sandbox or a VM could signal the other's processes and read their files; leave SB_ISOLATE_JAIL_UID unset for its default %d", uid, DefaultIsolateJailID)
 	}
 	db, err := hostuser.Read(isolateUserFiles)
 	if err != nil {
@@ -3775,7 +3785,14 @@ func load(keyTool bool) (Config, error) {
 			if cfg.IsolateJailUID == 0 || cfg.IsolateJailGID == 0 {
 				return Config{}, errors.New("SB_ISOLATE_JAIL_UID/SB_ISOLATE_JAIL_GID must be non-root (> 0) when SB_ISOLATE_USE_JAIL=true")
 			}
-			if err := checkIsolateJailUser(cfg.IsolateJailUID, cfg.IsolateJailGID, cfg.WasmWorkerUID); err != nil {
+			if cfg.IsolateJailUID > MaxUnixID || cfg.IsolateJailGID > MaxUnixID {
+				return Config{}, fmt.Errorf("SB_ISOLATE_JAIL_UID/SB_ISOLATE_JAIL_GID must be at most %d (got %d/%d): no process can have a bigger id, so every V8 group would fail to start", MaxUnixID, cfg.IsolateJailUID, cfg.IsolateJailGID)
+			}
+			jailerUID := 0 // 0 matches no jail uid: it is refused above
+			if cfg.EnableFirecracker && cfg.UseJailer {
+				jailerUID = cfg.JailerUID
+			}
+			if err := checkIsolateJailUser(cfg.IsolateJailUID, cfg.IsolateJailGID, cfg.WasmWorkerUID, jailerUID); err != nil {
 				return Config{}, err
 			}
 			if cfg.IsolateJailCgroupRoot == "" || !filepath.IsAbs(cfg.IsolateJailCgroupRoot) {

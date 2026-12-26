@@ -46,8 +46,12 @@ var AdminGroups = map[string]bool{
 // AdminGroupList names AdminGroups for an error message.
 const AdminGroupList = "root, sudo, wheel, admin, docker, lxd, libvirt, incus-admin, disk"
 
-// noLoginShells are the shells that refuse a login (by base name).
-var noLoginShells = map[string]bool{"nologin": true, "false": true, "true": true}
+// noLoginShells are the shells that refuse a login (by base name). sync,
+// halt and shutdown are the "shells" of the system accounts that Debian
+// (sync:x:4:65534:…:/bin/sync) and Red Hat (halt, shutdown) ship: a login
+// as them runs the command and ends, so they are no login users, and
+// their groups (65534, nogroup, for sync) are no login user's group.
+var noLoginShells = map[string]bool{"nologin": true, "false": true, "true": true, "sync": true, "halt": true, "shutdown": true}
 
 // Files names the user and group files to read.
 type Files struct {
