@@ -46,12 +46,9 @@ func RenewalTokenID(oldID string) (string, bool) {
 	if !ValidAPITokenID(oldID) {
 		return "", false
 	}
+	// hashStream never fails a read, so err is nil.
 	id, err := randomBase62(&hashStream{seed: renewalIDLabel + "\x00" + oldID}, idLen)
-	if err != nil {
-		// hashStream never fails a read.
-		return "", false
-	}
-	return APITokenIDPrefix + id, true
+	return APITokenIDPrefix + id, err == nil
 }
 
 // RenewalTokenName is the successor's name: the old name without the

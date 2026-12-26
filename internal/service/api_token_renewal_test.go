@@ -6,6 +6,7 @@ import (
 	"errors"
 	"expvar"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -241,6 +242,51 @@ func TestRenewAPITokenStolenCredentialUsedFirst(t *testing.T) {
 	if len(sink.kind(KindAPITokenRenew)) != 1 || len(sink.kind(KindAPITokenRenewProven)) != 1 {
 		t.Fatalf("records: %d renewals, %d proofs", len(sink.kind(KindAPITokenRenew)), len(sink.kind(KindAPITokenRenewProven)))
 	}
+}
+
+// A renewal that cannot finish stores nothing and names why: a server key
+// dropped since the call began, a store that fails, a cluster node with no
+// token store. A record with no service to write it is skipped.
+func TestRenewAPITokenFailures(t *testing.T) {
+	t.Run("the server key dropped", func(t *testing.T) {
+		svc, _ := newRenewalService(t)
+		old := newEnrollmentCredential(t, svc, "30d")
+		ctx := callerCtx(t, svc, old.Token)
+		svc.cipher.Revoke()
+		if _, err := svc.RenewAPIToken(ctx, old.Token); !errors.Is(err, ErrAPITokenRenewalUnavailable) {
+			t.Fatalf("%v, want ErrAPITokenRenewalUnavailable", err)
+		}
+		rec, _, _ := svc.APITokenLookup().LookupToken(old.ID)
+		if _, ok := renewedSecretFor(svc.cipher, "secret", rec); ok {
+			t.Fatal("a dropped key made a secret again")
+		}
+	})
+	t.Run("the store fails", func(t *testing.T) {
+		svc, _ := newRenewalService(t)
+		old := newEnrollmentCredential(t, svc, "30d")
+		ctx := callerCtx(t, svc, old.Token)
+		_ = svc.store.Close()
+		if _, err := svc.RenewAPIToken(ctx, old.Token); !errors.Is(err, ErrAPITokensUnavailable) {
+			t.Fatalf("%v, want ErrAPITokensUnavailable", err)
+		}
+		wantID, _ := identitywire.RenewalTokenID(old.ID)
+		if _, found, _ := svc.APITokenLookup().LookupToken(wantID); found {
+			t.Fatal("a failed renewal put its successor in the set")
+		}
+	})
+	t.Run("a cluster node with no token store", func(t *testing.T) {
+		svc, _ := newRenewalService(t)
+		svc.cfg.EnableCluster, svc.cfg.NodeRole = true, config.NodeRoleServer
+		svc.cluster = cluster.NewNoop("srv-1", "http://srv-1", "")
+		if _, err := svc.putRenewedAPIToken(context.Background(), identity.TokenRecord{ID: "tok_abcdefghijkl"}, nil); !errors.Is(err, ErrAPITokensUnavailable) {
+			t.Fatalf("%v, want ErrAPITokensUnavailable", err)
+		}
+	})
+	t.Run("no service", func(t *testing.T) {
+		var s *Service
+		s.recordAPITokenRenewal(context.Background(), identity.TokenRecord{}, "tok_abcdefghijkl", http.StatusOK, "")
+		s.recordAPITokenRenewProven(identity.TokenRecord{}, nil)
+	})
 }
 
 // A successor lives no longer than SB_TOKEN_MAX_TTL says now, even when

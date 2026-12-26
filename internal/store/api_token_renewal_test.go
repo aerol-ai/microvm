@@ -219,3 +219,120 @@ func TestAPITokenRenewalStoreClosed(t *testing.T) {
 		t.Fatal("renewal on a closed store")
 	}
 }
+
+// The new writes fail whole: a row that does not read back, a revoke the
+// database refuses, and a replace the database refuses or whose name
+// another token holds each return an error and leave the rows as they were.
+func TestAPITokenRenewalStoreFaults(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 10, 17, 9, 0, 0, 0, time.UTC)
+	exec := func(t *testing.T, st *Store, q string, args ...any) {
+		t.Helper()
+		if _, err := st.db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// setup is a store holding an enrollment token and, if succ, its
+	// unused successor.
+	setup := func(t *testing.T, succ bool) (*Store, identity.TokenRecord, identity.TokenRecord) {
+		t.Helper()
+		st := newTestStore(t)
+		old := storeTokenRecord(t, "cell-a-enrollment", controlplane.FleetTeam, controlplane.RoleEnrollment, now.Add(90*24*time.Hour))
+		if err := st.InsertAPIToken(ctx, old); err != nil {
+			t.Fatal(err)
+		}
+		next := storeSuccessor(t, old, now)
+		if succ {
+			if _, err := st.PutRenewedAPIToken(ctx, next, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return st, old, next
+	}
+	byID := func(t *testing.T, st *Store, id string) (identity.TokenRecord, bool) {
+		t.Helper()
+		list, err := st.ListAPITokens(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range list {
+			if r.ID == id {
+				return r, true
+			}
+		}
+		return identity.TokenRecord{}, false
+	}
+	count := func(t *testing.T, st *Store) int {
+		t.Helper()
+		list, err := st.ListAPITokens(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(list)
+	}
+
+	t.Run("a mark whose row does not read back", func(t *testing.T) {
+		st, _, next := setup(t, true)
+		exec(t, st, `UPDATE api_tokens SET created_at = 'not a time' WHERE id = ?`, next.ID)
+		if _, _, _, err := st.MarkAPITokenFirstUse(ctx, next.ID, now); err == nil {
+			t.Fatal("a mark of a row that does not read back")
+		}
+		var first int64
+		if err := st.db.QueryRowContext(ctx, `SELECT first_used_at FROM api_tokens WHERE id = ?`, next.ID).Scan(&first); err != nil || first != 0 {
+			t.Fatalf("the failed mark was kept: %d %v", first, err)
+		}
+	})
+	t.Run("a mark whose revoke is refused", func(t *testing.T) {
+		st, old, next := setup(t, true)
+		exec(t, st, `CREATE TRIGGER no_delete BEFORE DELETE ON api_tokens BEGIN SELECT RAISE(ABORT, 'no delete'); END`)
+		if _, _, _, err := st.MarkAPITokenFirstUse(ctx, next.ID, now); err == nil {
+			t.Fatal("a mark whose revoke failed")
+		}
+		if rec, found := byID(t, st, next.ID); !found || !rec.FirstUsedAt.IsZero() {
+			t.Fatalf("the successor after a failed mark: %+v %v", rec, found)
+		}
+		if _, found := byID(t, st, old.ID); !found {
+			t.Fatal("the old token went with a failed mark")
+		}
+	})
+	t.Run("a renewal of a token that does not read back", func(t *testing.T) {
+		st, old, next := setup(t, false)
+		exec(t, st, `UPDATE api_tokens SET created_at = 'not a time' WHERE id = ?`, old.ID)
+		if _, err := st.PutRenewedAPIToken(ctx, next, nil); err == nil || errors.Is(err, identity.ErrRenewedTokenGone) {
+			t.Fatalf("a renewal of an unreadable token: %v", err)
+		}
+	})
+	t.Run("a stored successor that does not read back", func(t *testing.T) {
+		st, _, next := setup(t, true)
+		exec(t, st, `UPDATE api_tokens SET expires_at = 'never' WHERE id = ?`, next.ID)
+		if _, err := st.PutRenewedAPIToken(ctx, next, nil); err == nil {
+			t.Fatal("a retry over an unreadable successor")
+		}
+	})
+	t.Run("a replace the database refuses", func(t *testing.T) {
+		st, old, next := setup(t, true)
+		exec(t, st, `CREATE TRIGGER no_update BEFORE UPDATE ON api_tokens BEGIN SELECT RAISE(ABORT, 'no update'); END`)
+		again := storeSuccessor(t, old, now.Add(time.Minute))
+		if _, err := st.PutRenewedAPIToken(ctx, again, next.SecretHash); err == nil || errors.Is(err, ErrAPITokenNameTaken) {
+			t.Fatalf("a refused replace: %v", err)
+		}
+		if rec, _ := byID(t, st, next.ID); !bytes.Equal(rec.SecretHash, next.SecretHash) || count(t, st) != 2 {
+			t.Fatalf("a refused replace changed the successor: %+v", rec)
+		}
+	})
+	t.Run("a replace onto a name another token holds", func(t *testing.T) {
+		st, old, next := setup(t, true)
+		other := storeTokenRecord(t, "taken", controlplane.FleetTeam, controlplane.RoleEnrollment, now.Add(time.Hour))
+		if err := st.InsertAPIToken(ctx, other); err != nil {
+			t.Fatal(err)
+		}
+		again := storeSuccessor(t, old, now.Add(time.Minute))
+		again.Name = other.Name
+		if _, err := st.PutRenewedAPIToken(ctx, again, next.SecretHash); !errors.Is(err, ErrAPITokenNameTaken) {
+			t.Fatalf("a replace onto a taken name: %v", err)
+		}
+		if count(t, st) != 3 {
+			t.Fatal("a refused replace changed the rows")
+		}
+	})
+}

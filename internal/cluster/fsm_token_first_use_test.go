@@ -539,6 +539,14 @@ func TestWriteAPITokenRenewalAndFirstUse(t *testing.T) {
 	if err := c.ApplyEncoded(ctx, payload); !errors.Is(err, errAPITokenFirstUseNotForwardable) {
 		t.Fatalf("raw forward = %v", err)
 	}
+	// A first use of the wrong shape is refused before any apply, and the
+	// apply refuses one that skipped that check.
+	if _, err := c.WriteAPIToken(ctx, APITokenWriteRequest{FirstUse: &APITokenFirstUse{ID: next.ID}}); !errors.Is(err, ErrAPITokenFirstUseShape) {
+		t.Fatalf("a first use with no time = %v", err)
+	}
+	if _, err := c.markAPITokenFirstUse(ctx, APITokenWriteRequest{FirstUse: &APITokenFirstUse{ID: "nope"}}, now); !errors.Is(err, ErrAPITokenFirstUseShape) {
+		t.Fatalf("a bad first use at the apply = %v", err)
+	}
 }
 
 // The new refusals survive the forwarding hops as their sentinels.
