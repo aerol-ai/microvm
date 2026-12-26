@@ -97,6 +97,12 @@ func TestTakeEdgeReport(t *testing.T) {
 		{name: "no role pins", peer: "gw-1", overLink: true, unpinned: true, status: http.StatusForbidden, code: edgedns.ErrCodeNoRolePins, warned: true},
 		{name: "no recorded domain", peer: "gw-1", overLink: true, noDomain: true, status: http.StatusConflict, code: edgedns.ErrCodeNoRecordedDomain, warned: true},
 		{name: "a follower", peer: "gw-1", overLink: true, follower: true, status: http.StatusServiceUnavailable, code: edgedns.ErrCodeNotLeader},
+		// Only the leader judges a report. In a settings roll the servers'
+		// rules differ for a while, and a follower's 400 would show on the
+		// gateway's /health, and as an EdgeStateRefused event, for a report
+		// the leader may take.
+		{name: "a follower, with a report the leader would refuse", peer: "gw-1", overLink: true, follower: true, status: http.StatusServiceUnavailable, code: edgedns.ErrCodeNotLeader,
+			rep: func(r edgedns.Report) edgedns.Report { r.Addresses = []string{"10.0.0.5"}; return r }},
 		{name: "another domain", peer: "gw-1", overLink: true, status: http.StatusBadRequest, code: edgedns.ErrCodeInvalidReport, warned: true,
 			rep: func(r edgedns.Report) edgedns.Report { r.Domain = "other.example.com"; return r }},
 		{name: "a private address", peer: "gw-1", overLink: true, status: http.StatusBadRequest, code: edgedns.ErrCodeInvalidReport, warned: true,
