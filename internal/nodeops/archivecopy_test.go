@@ -323,6 +323,134 @@ func TestNoRoomForTheCopy(t *testing.T) {
 	}
 }
 
+// Room for the copy but not for the files the restore writes: refused
+// after the scan and before anything else is written (the bootstrap's
+// marker included), with the code the copy's refusal has. The first ask
+// is the copy's; every later one finds 10 bytes.
+func TestNoRoomForTheFiles(t *testing.T) {
+	fillsUp := func() func(string) (uint64, error) {
+		asked := 0
+		return func(string) (uint64, error) {
+			if asked++; asked == 1 {
+				return 1 << 40, nil
+			}
+			return 10, nil
+		}
+	}
+	b := newCellBackup(t, cellOpts{})
+	dst := t.TempDir()
+	o := b.opts(t)
+	o.TargetRoot, o.freeSpace = dst, fillsUp()
+	_, out, err := bootstrap(t, o)
+	var refused *RefusalError
+	// The files of etc/ sort first, so the disk is named by the target.
+	room := regexp.MustCompile(`^` + regexp.QuoteMeta(dst) + `: the files this restore writes on that disk need at least [1-9][0-9]* bytes, and 10 are free: `)
+	if !errors.As(err, &refused) || refused.Code != RefusedNoSpace || !room.MatchString(refused.Msg) {
+		t.Fatalf("err = %v, want a refusal %s\n%s", err, RefusedNoSpace, out)
+	}
+	if got := tree(t, dst); len(got) != 1 {
+		t.Errorf("a bootstrap with no room wrote %v", got)
+	}
+
+	src := newDefaultNode(t, "SB_NODE_ID=node-a\n")
+	makeDB(t, filepath.Join(src.lib, "state.db"), "restored")
+	dst = t.TempDir()
+	_, out, err = restore(t, RestoreOptions{Input: src.backup(t, BackupOptions{}).Output, TargetRoot: dst, freeSpace: fillsUp()})
+	if err == nil || !strings.Contains(err.Error(), ": the files this restore writes on that disk need at least ") {
+		t.Fatalf("err = %v, want no room\n%s", err, out)
+	}
+	if got := tree(t, dst); len(got) != 1 {
+		t.Errorf("a restore with no room wrote %v", got)
+	}
+}
+
+// roomToRestore adds up each disk's files on its own. Two disks are faked
+// under one folder: lib (and what is below it) is disk 2, the rest disk 1.
+func TestRoomToRestore(t *testing.T) {
+	root := t.TempDir()
+	lib := filepath.Join(root, "var", "lib", "sandboxd")
+	if err := os.MkdirAll(lib, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A link to nowhere and a file, each where a folder goes: the restore
+	// replaces both, so their files land in usr/.
+	usr := filepath.Join(root, "usr")
+	symlink(t, filepath.Join(root, "nowhere"), filepath.Join(usr, "tls"))
+	write(t, filepath.Join(usr, "file"), "x")
+	devErr := errors.New("stat broke")
+	for _, tc := range []struct {
+		name    string
+		sizes   map[string]int64
+		free    map[string]uint64 // by the folder asked; a folder not here has none
+		freeErr error
+		devErr  bool
+		want    string // a part of the error; "" is success
+		noSpace *errNoSpace
+	}{
+		{name: "nothing to write", sizes: map[string]int64{}},
+		{name: "each disk just room for its own files",
+			sizes: map[string]int64{"etc/sandboxd/sandboxd.env": 30, "var/lib/sandboxd/state.db": 500, "var/lib/sandboxd/raft/raft.db": 200},
+			free:  map[string]uint64{root: 30, lib: 700}},
+		{name: "the data disk a byte short",
+			sizes:   map[string]int64{"etc/sandboxd/sandboxd.env": 30, "var/lib/sandboxd/state.db": 500, "var/lib/sandboxd/raft/raft.db": 200},
+			free:    map[string]uint64{root: 1000, lib: 699},
+			noSpace: &errNoSpace{dir: lib, free: 699, need: 700, files: true}},
+		{name: "the other disk a byte short",
+			sizes:   map[string]int64{"etc/sandboxd/sandboxd.env": 30, "var/lib/sandboxd/state.db": 500},
+			free:    map[string]uint64{root: 29, lib: 1 << 20},
+			noSpace: &errNoSpace{dir: root, free: 29, need: 30, files: true}},
+		// A folder not made yet is asked of the nearest that is there.
+		{name: "folders not made yet",
+			sizes:   map[string]int64{"var/lib/sandboxd/db/deep/state.db": 10, "opt/x/y": 5},
+			free:    map[string]uint64{root: 4, lib: 10},
+			noSpace: &errNoSpace{dir: root, free: 4, need: 5, files: true}},
+		{name: "a link and a file where folders go",
+			sizes:   map[string]int64{"usr/tls/ca.crt": 3, "usr/file/x": 3},
+			free:    map[string]uint64{usr: 5},
+			noSpace: &errNoSpace{dir: usr, free: 5, need: 6, files: true}},
+		{name: "a size below zero counts none", sizes: map[string]int64{"var/lib/sandboxd/x": -5}, free: map[string]uint64{lib: 0}},
+		{name: "the free space is unknown", sizes: map[string]int64{"var/lib/sandboxd/x": 1}, freeErr: errors.New("statfs broke"), want: "free space in " + lib + ": statfs broke"},
+		{name: "the disk is unknown", sizes: map[string]int64{"var/lib/sandboxd/x": 1}, devErr: true, want: "stat " + lib + ": stat broke"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deviceOf = func(dir string) (uint64, error) {
+				if tc.devErr {
+					return 0, devErr
+				}
+				if dir == lib || strings.HasPrefix(dir, lib+string(filepath.Separator)) {
+					return 2, nil
+				}
+				return 1, nil
+			}
+			t.Cleanup(func() { deviceOf = deviceOfFS })
+			err := roomToRestore(root, tc.sizes, func(dir string) (uint64, error) { return tc.free[dir], tc.freeErr })
+			var full *errNoSpace
+			switch {
+			case tc.noSpace != nil:
+				if !errors.As(err, &full) || *full != *tc.noSpace {
+					t.Fatalf("err = %#v, want %#v", err, tc.noSpace)
+				}
+			case tc.want != "":
+				if err == nil || errors.As(err, &full) || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("err = %v, want it to say %q", err, tc.want)
+				}
+			case err != nil:
+				t.Fatal(err)
+			}
+		})
+	}
+	// The real deviceOf: one disk for the folder and its files, and an
+	// error for a path that is not there.
+	a, errA := deviceOfFS(root)
+	b, errB := deviceOfFS(filepath.Join(usr, "file"))
+	if errA != nil || errB != nil || a != b {
+		t.Errorf("devices %d (%v), %d (%v), want one", a, errA, b, errB)
+	}
+	if _, err := deviceOfFS(filepath.Join(root, "nowhere")); err == nil {
+		t.Error("a path that is not there has a device")
+	}
+}
+
 // The copy is made only in a folder this user owns and no one else may
 // open: a folder put in its place with another mode or owner, or a link,
 // is refused.

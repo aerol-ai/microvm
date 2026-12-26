@@ -90,7 +90,8 @@ const (
 	// a new disk.
 	RefusedArchiveChanged = restorewire.ArchiveChanged
 	// RefusedNoSpace: the target disk has no room for the one copy of the
-	// archive the bootstrap reads (copyArchive). The fix is room.
+	// archive the bootstrap reads (copyArchive), or then for the files it
+	// restores (roomToRestore). The fix is room.
 	RefusedNoSpace = restorewire.NoSpace
 	// RefusedCopyNotPrivate: the folder for that copy is not this user's
 	// alone (errNotPrivate), mostly a file system with no POSIX owners or
@@ -219,7 +220,8 @@ var sha256Hex = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 //     database and Raft log in places a restore writes (places), and its
 //     node-tls/ the given Secret's, 3. an empty target there (or this
 //     command's own unfinished run, of this archive), and the folder this environment's
-//     SB_RAFT_WAL_DIR names, if any, empty too (walMove.check). None of
+//     SB_RAFT_WAL_DIR names, if any, empty too (walMove.check), and room on
+//     each disk for the files the restore writes (roomToRestore). None of
 //     these writes but the copy, which goes when the run ends.
 //  4. BootstrapMarker, 5. the restore, 5b. the log moved into
 //     SB_RAFT_WAL_DIR (moveWAL), 6. the address lines, 7. a wrapped key
@@ -343,6 +345,13 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 		}
 		fmt.Fprintf(o.Err, "WARNING: the run that did not finish copied the Raft log into %s; %s, so that copy is not used: empty %s by hand\n", before.walDir, now, before.walDir)
 	}
+	// Room for what the restore writes, now: past the marker a full disk
+	// stops the run half done, and a run again stops there again.
+	if err := roomToRestore(root, idx.sizes, o.freeSpace); errors.As(err, &full) {
+		return res, refuse(RefusedNoSpace, "%v", full)
+	} else if err != nil {
+		return res, err
+	}
 	if err := o.stop("checked"); err != nil {
 		return res, err
 	}
@@ -371,7 +380,7 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 	// which peers.json replaces below, so its report would mislead.
 	if _, err := Restore(ctx, RestoreOptions{Input: o.Input, archive: in, TargetRoot: root, Force: true, Host: o.Host,
 		Out: o.Out, Err: o.Err, now: o.now, liveRoot: o.liveRoot, getenv: o.getenv, noGenerationReport: true,
-		walMoved: wal.dir != ""}); err != nil {
+		walMoved: wal.dir != "", freeSpace: o.freeSpace}); err != nil {
 		return res, err
 	}
 	if err := o.stop("restored"); err != nil {

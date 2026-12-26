@@ -52,7 +52,7 @@ const (
 	// another archive, or its marker names none.
 	ArchiveChanged = "ArchiveChanged"
 	// NoSpace: the target disk has no room for the one copy of the archive
-	// the command reads.
+	// the command reads, or then for the files it restores.
 	NoSpace = "NoSpace"
 	// NoAdvertise: a run in a pod the Kubernetes operator made
 	// (SB_UPGRADE_DRIVER=operator) had no --advertise.

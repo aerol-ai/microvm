@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"golang.org/x/sys/unix"
 )
@@ -67,14 +69,90 @@ func (e *errNotPrivate) Error() string {
 	return fmt.Sprintf("%s is not a folder only this restore can open (owner %d, mode %o): the restore keeps its copy of the archive there, private, which needs a file system that keeps POSIX owners and modes (not NFS with root squash, an EFS access point, SMB or FAT)", e.dir, e.uid, e.mode)
 }
 
-// errNoSpace: the target disk has no room for the copy.
+// errNoSpace: the target disk has no room for the copy (copyArchive), or,
+// with files set, for the files the restore writes there (roomToRestore).
 type errNoSpace struct {
 	dir        string
 	free, need uint64
+	files      bool
 }
 
 func (e *errNoSpace) Error() string {
+	if e.files {
+		return fmt.Sprintf("%s: the files this restore writes on that disk need at least %d bytes, and %d are free: free space there, or use a bigger disk", e.dir, e.need, e.free)
+	}
 	return fmt.Sprintf("%s: the restore's one copy of the archive needs %d bytes, and %d are free: free space there, or use a bigger disk", e.dir, e.need, e.free)
+}
+
+// deviceOf is the file system dir is on (deviceOfFS); tests put two disks
+// under one temporary folder with it.
+var deviceOf = deviceOfFS
+
+func deviceOfFS(dir string) (uint64, error) {
+	var st unix.Stat_t
+	// Stat, not Lstat: free space (freeBytes) is asked through a link too.
+	if err := unix.Stat(dir, &st); err != nil {
+		return 0, err
+	}
+	return uint64(st.Dev), nil //nolint:gosec // a key, never a size; int32 on darwin
+}
+
+// roomToRestore refuses (errNoSpace), before anything is written, a
+// restore whose files do not fit: on each file system below root, the
+// regular files the restore writes there (sizes, from the scan) against
+// its free space. The copy of the archive is made first, so the space it
+// takes is already gone. A size is a floor of the room a file takes
+// (blocks round up), so a restore this passes may still run out; one it
+// refuses would have failed part way, with a plain error that a run again
+// gets again.
+func roomToRestore(root string, sizes map[string]int64, freeSpace func(string) (uint64, error)) error {
+	type disk struct {
+		dir  string // the folder free space is asked of: the first one met there
+		need uint64
+	}
+	var disks []*disk
+	byDevice := map[uint64]*disk{}
+	nearest := map[string]string{} // a file's folder → the nearest folder that is there
+	for _, name := range slices.Sorted(maps.Keys(sizes)) {
+		parent := filepath.Dir(filepath.Join(root, filepath.FromSlash(name)))
+		have, ok := nearest[parent]
+		if !ok {
+			// Below root, a link or a file where a folder goes is replaced
+			// (the restore never writes through one), so the file lands in
+			// the folder above it. At root and above, a link is followed,
+			// as the restore follows it.
+			above := false
+			for have = parent; ; have = filepath.Dir(have) {
+				above = above || have == root
+				fi, err := os.Lstat(have)
+				if err == nil && (fi.IsDir() || above) || filepath.Dir(have) == have {
+					break
+				}
+			}
+			nearest[parent] = have
+		}
+		dev, err := deviceOf(have)
+		if err != nil {
+			return fmt.Errorf("stat %s: %w", have, err)
+		}
+		d := byDevice[dev]
+		if d == nil {
+			d = &disk{dir: have}
+			byDevice[dev] = d
+			disks = append(disks, d)
+		}
+		d.need += uint64(max(sizes[name], 0)) //nolint:gosec // not negative after max
+	}
+	for _, d := range disks {
+		free, err := freeSpace(d.dir)
+		if err != nil {
+			return fmt.Errorf("free space in %s: %w", d.dir, err)
+		}
+		if d.need > free {
+			return &errNoSpace{dir: d.dir, free: free, need: d.need, files: true}
+		}
+	}
+	return nil
 }
 
 // copyArchive reads input once, into a file in lib (the target's

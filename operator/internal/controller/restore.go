@@ -98,7 +98,7 @@ var restoreRefusals = map[string]restoreHelp{
 	restorewire.WALDirUnusable:  {"server 0's Raft log volume is not where the restore pod looks for it", runbookLogVolume},
 	restorewire.WALDirNotEmpty:  {"server 0's Raft log volume holds files this restore did not write. Delete the AerolCluster and server 0's claims, then make it again", runbookLogVolume},
 	restorewire.ArchiveChanged:  {"a restore that did not finish on server 0's disk used another backup. Use that backup, or clear the half-done restore", runbookStartOver},
-	restorewire.NoSpace:         {"server 0's data disk has no room for the restore's one copy of the backup file. Delete the AerolCluster and server 0's claims, then make it again with a larger servers.storage.size", runbookBootstrap},
+	restorewire.NoSpace:         {"server 0's data disk has no room for the restore's one copy of the backup file, or then for the files it restores. Delete the AerolCluster and server 0's claims, then make it again with a larger servers.storage.size", runbookBootstrap},
 	// restoreCommand always passes --advertise, so this is a bug in the
 	// restore pod's command, not in the person's input.
 	restorewire.NoAdvertise: {"the restore pod gave sandboxd no --advertise, which this operator always passes: a bug. Report it with the pod's command (kubectl get pod -o yaml)", runbookBootstrap},
