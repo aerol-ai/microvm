@@ -9,4 +9,9 @@ public class WhoAmI {
     public String team;
     /** When the credential stops working (RFC 3339); null if it never does. */
     public String expiresAt;
+    /**
+     * When the credential was made (RFC 3339): an API token's creation time.
+     * Null for other credentials, and from servers older than this field.
+     */
+    public String createdAt;
 }
