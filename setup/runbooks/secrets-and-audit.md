@@ -722,6 +722,37 @@ worker made and shut. It then logs `cannot be removed` once for that
 folder, counts it on `aerolvm_audit_worker_spill_stuck_total`, and tries
 again on later scans. Remove the folder as root.
 
+### Worker spill the drain cannot open (`"reason":"spill_unreadable"`)
+
+In privilege mode `split`, sandboxd is not root. It reads a worker's
+spill file and lock through the workers' group, which the worker gives
+them (mode 0640). It cannot open a file without that, now or later.
+
+- **A spill file it cannot open.** The drain writes one gap marker
+  (`"result":"gap","reason":"spill_unreadable"`, `dropped` 1, which is a
+  floor), removes the file unread, and logs `spill segment cannot be
+  opened` with the folder, the sandbox and the path. The records in it
+  are lost. Before
+  [#2274](https://github.com/aerol-ai/microvm/issues/2274) the drain
+  stopped at such a file with nothing said, and no spill file after it
+  was drained.
+- **A lock it cannot open.** The drain leaves that folder and goes on to
+  the others. It logs `spill lock cannot be opened` once for the folder,
+  with the sandbox and the path. The records wait in the folder.
+
+`aerolvm_audit_spill_unreadable_total` counts both, the lock once per
+folder each time sandboxd starts.
+
+Two kinds of worker make such a file:
+
+- a WASM sandbox that `single` started and that kept running after the
+  node switched to `split`. Its worker still makes files for `single`.
+  Recreate the sandbox. For a lock, restart sandboxd:
+  `aerolvm-rootd agent-folders` gives the folder the layout `split` uses
+  before sandboxd starts, and the records drain.
+- a worker whose guest escaped the WASM engine and shut its own files.
+  Treat it as a security event, as for a file over the cap.
+
 ### Torn tail at boot (`"reason":"torn_tail"`)
 
 Appends are one write per batch and fsynced at least once per second, so an
@@ -936,8 +967,9 @@ A worker has none when:
   restart sandboxd.
 - a WASM sandbox that `single` started keeps running after the switch.
   Its worker chose its file modes when it started, so a spill file it
-  makes after the switch is one the agent cannot read. Recreate the WASM
-  sandboxes that were running when you switched.
+  makes after the switch is one the agent cannot read: see
+  [Worker spill the drain cannot open](#worker-spill-the-drain-cannot-open-reasonspill_unreadable).
+  Recreate the WASM sandboxes that were running when you switched.
 - sandboxd could not make its folder, or the root helper could not open
   it. Both log a warning that says `has no audit spill folder`, with the
   reason. The root helper warns only for the first worker it could not

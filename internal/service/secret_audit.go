@@ -55,6 +55,10 @@ const (
 	// a worker spill segment over auditlog.WorkerSpillMaxBytes, in place of
 	// its records, which it does not read (chainSpillTooLarge).
 	secretAuditReasonSpillTooLarge = "spill_too_large"
+	// secretAuditReasonSpillUnreadable marks the one gap the drain chains
+	// for a worker spill segment it may not open, in place of its records
+	// (dropUnreadableSpill).
+	secretAuditReasonSpillUnreadable = "spill_unreadable"
 
 	// secretAuditKindSecretOpen is an explicit stored kind. Missing Kind is not
 	// reinterpreted. secretAuditKindEgress is host-mediated destination
@@ -132,6 +136,11 @@ var (
 	// here and in the log, not in the record (as for a torn tail).
 	auditSpillTooLargeTotal      = expvar.NewInt("aerolvm_audit_spill_too_large_total")
 	auditSpillTooLargeBytesTotal = expvar.NewInt("aerolvm_audit_spill_too_large_bytes_total")
+	// Worker spill segments the drain may not open, each one
+	// spill_unreadable gap in the chain; and worker folders whose lock it
+	// may not open, once each per sandboxd, whose records wait. Both are a
+	// warning in the log too (dropUnreadableSpill, claimSpillFrom).
+	auditSpillUnreadableTotal = expvar.NewInt("aerolvm_audit_spill_unreadable_total")
 	// Boot-time torn-tail repairs. Each one is also a gap marker in the chain
 	// and a log line; the counters exist so the alert fires without log access.
 	auditTornTailRepairsTotal = expvar.NewInt("aerolvm_audit_torn_tail_repairs_total")
@@ -246,6 +255,9 @@ type fileAuditSink struct {
 	// workerStuck names the retired folders the drain could not remove,
 	// warned about and counted once each (removeRetiredSpill).
 	workerStuck map[string]struct{}
+	// workerLockShut names the worker folders whose lock the drain may not
+	// open, warned about and counted once each (claimSpillFrom).
+	workerLockShut map[string]struct{}
 	// workerScanEvery bounds how often the drain lists the per-worker spill
 	// folders (0: every drain); workerScanAt is the last listing and
 	// workerPending the folders it found a segment in, not yet claimed.
@@ -1266,9 +1278,10 @@ func (s *fileAuditSink) claimSpillFrom(dir, label, working string) (bool, error)
 		return false, nil
 	}
 	claimed := false
+	lock := filepath.Join(dir, auditlog.LockFileName)
 	// No lock yet means no worker has spilled: a worker takes its lock
 	// before it writes a record.
-	_, err := auditlog.WithExistingFileLock(filepath.Join(dir, auditlog.LockFileName), func() error {
+	locked, err := auditlog.WithExistingFileLock(lock, func() error {
 		st, err := os.Lstat(spill)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -1308,6 +1321,25 @@ func (s *fileAuditSink) claimSpillFrom(dir, label, working string) (bool, error)
 		// forever. The folder is tried again on the next listing.
 		auditWorkerSpillBusyTotal.Add(1)
 		slog.Debug("audit drain: a worker holds its spill lock; folder skipped this round", "folder", label)
+		return false, nil
+	}
+	if !locked && errors.Is(err, os.ErrPermission) {
+		// The drain may not open the worker's lock, so it never takes the
+		// segment beside it: in privilege mode split sandboxd is not root,
+		// and reads through the workers' group, which this lock does not
+		// give it. Said once per folder, and the drain goes on to the next
+		// one, rather than end this round with nothing said, as it did.
+		// The records wait: aerolvm-rootd agent-folders gives a folder
+		// privilege mode single left split's layout at the next start.
+		if _, warned := s.workerLockShut[label]; !warned {
+			if s.workerLockShut == nil {
+				s.workerLockShut = map[string]struct{}{}
+			}
+			s.workerLockShut[label] = struct{}{}
+			auditSpillUnreadableTotal.Add(1)
+			slog.Warn("audit drain: a WASM worker's spill lock cannot be opened; its records wait",
+				"folder", label, "sandbox", labelSandbox(label), "path", lock, "error", err)
+		}
 		return false, nil
 	}
 	return claimed, err
@@ -1366,25 +1398,68 @@ func spillFromWorker(working string) bool {
 // liked. Dropped is a floor: one record at least was there. A crash after
 // the gap and before the offset chains the gap again on the next drain.
 func (s *fileAuditSink) chainSpillTooLarge(working, offsetPath string, size int64) error {
-	label, _ := os.ReadFile(working + spillFromSuffix)
-	gap := SecretAuditEvent{
-		Time:    time.Now().UTC(),
-		Result:  secretAuditResultGap,
-		Reason:  secretAuditReasonSpillTooLarge,
-		Kind:    secretAuditKindGap,
-		Dropped: 1,
-	}
-	if err := s.writeEventBatch([]SecretAuditEvent{gap}, true, false); err != nil {
-		return err
-	}
-	if err := persistSpillOffset(offsetPath, size); err != nil {
+	label, err := s.chainUnreadSpill(working, offsetPath, size, secretAuditReasonSpillTooLarge)
+	if err != nil {
 		return err
 	}
 	auditSpillTooLargeTotal.Add(1)
 	auditSpillTooLargeBytesTotal.Add(size)
 	slog.Warn("audit drain: a WASM worker's spill segment is over the cap; removed unread, one gap chained",
-		"folder", strings.TrimSpace(string(label)), "bytes", size, "max_bytes", auditlog.WorkerSpillMaxBytes)
+		"folder", label, "bytes", size, "max_bytes", auditlog.WorkerSpillMaxBytes)
 	return nil
+}
+
+// chainUnreadSpill chains one gap, for reason, in place of a worker
+// segment the drain does not read, and marks it read (its offset at size),
+// so the drain removes it. It returns the folder the segment came from.
+func (s *fileAuditSink) chainUnreadSpill(working, offsetPath string, size int64, reason string) (string, error) {
+	label, _ := os.ReadFile(working + spillFromSuffix)
+	gap := SecretAuditEvent{
+		Time:    time.Now().UTC(),
+		Result:  secretAuditResultGap,
+		Reason:  reason,
+		Kind:    secretAuditKindGap,
+		Dropped: 1,
+	}
+	if err := s.writeEventBatch([]SecretAuditEvent{gap}, true, false); err != nil {
+		return "", err
+	}
+	if err := persistSpillOffset(offsetPath, size); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(label)), nil
+}
+
+// dropUnreadableSpill stands one gap in for a worker segment the drain may
+// not open, and removes it. In privilege mode split sandboxd is not root:
+// it reads a worker's segment through the workers' group, which a worker
+// gives it (0640). A segment without that, such as one made after a switch
+// to split by a worker that privilege mode single started (#2274), or one
+// a worker shut on purpose, this sandboxd can never read. Left as the
+// working segment, it held back every later segment, the daemon's own
+// included, on every drain, with nothing said. Its records are lost: the
+// gap, aerolvm_audit_spill_unreadable_total and a warning say so. Dropped
+// is a floor, as for a segment over the cap. A drain stopped after the gap
+// and its offset removes the segment next time with no second gap.
+func (s *fileAuditSink) dropUnreadableSpill(working, offsetPath string, start, claimed int64, openErr error) bool {
+	if start < claimed {
+		label, err := s.chainUnreadSpill(working, offsetPath, claimed, secretAuditReasonSpillUnreadable)
+		if err != nil {
+			return false
+		}
+		auditSpillUnreadableTotal.Add(1)
+		slog.Warn("audit drain: a WASM worker's spill segment cannot be opened; removed unread, one gap chained",
+			"folder", label, "sandbox", labelSandbox(label), "path", working, "bytes", claimed, "error", openErr)
+	}
+	return s.withAuditFileLock(func() error { return removeSpillSegment(working, offsetPath) }) == nil
+}
+
+// removeSpillSegment removes a drained segment and the notes beside it.
+func removeSpillSegment(working, offsetPath string) error {
+	_ = os.Remove(offsetPath)
+	_ = os.Remove(working + spillFromSuffix)
+	_ = os.Remove(working + spillSizeSuffix)
+	return os.Remove(working)
 }
 
 // spillSandbox is the sandbox a segment's folder is named for ("sb-<id>"),
@@ -1394,8 +1469,13 @@ func spillSandbox(working string) string {
 	if err != nil {
 		return ""
 	}
-	label := strings.TrimPrefix(strings.TrimSpace(string(raw)), auditlog.WorkerSpillRetiredPrefix)
-	id, ok := strings.CutPrefix(label, "sb-")
+	return labelSandbox(strings.TrimSpace(string(raw)))
+}
+
+// labelSandbox is the sandbox a worker folder's name is for ("sb-<id>" or
+// a retired "gone-sb-<id>"), "" when it is not one sandbox's.
+func labelSandbox(label string) string {
+	id, ok := strings.CutPrefix(strings.TrimPrefix(label, auditlog.WorkerSpillRetiredPrefix), "sb-")
 	if !ok {
 		return ""
 	}
@@ -1485,6 +1565,9 @@ func (s *fileAuditSink) drainSpill() bool {
 	}
 	f, err := os.Open(working)
 	if err != nil {
+		if errors.Is(err, os.ErrPermission) && spillFromWorker(working) {
+			return s.dropUnreadableSpill(working, offsetPath, start, claimed, err)
+		}
 		return false
 	}
 	defer f.Close()
@@ -1603,12 +1686,7 @@ func (s *fileAuditSink) drainSpill() bool {
 	if !closeRun() || !flush() {
 		return false
 	}
-	if err := s.withAuditFileLock(func() error {
-		_ = os.Remove(offsetPath)
-		_ = os.Remove(working + spillFromSuffix)
-		_ = os.Remove(working + spillSizeSuffix)
-		return os.Remove(working)
-	}); err != nil {
+	if err := s.withAuditFileLock(func() error { return removeSpillSegment(working, offsetPath) }); err != nil {
 		return false
 	}
 	return true
