@@ -169,9 +169,12 @@ func (e *UnsupportedError) Error() string {
 			e.Helper.HelperVersion, e.Helper.API, rootdpb.MinHelperAPI)
 	}
 	if e.HostKind != "" {
-		return fmt.Sprintf("root helper %s (API %d) does not start %s hosts (%s). It starts only the runtimes its settings turned on (%s) when it started: "+
-			"if that runtime was turned on since, restart the helper (systemctl restart aerolvm-rootd; sandboxes keep running). Otherwise the helper is older than this agent (API %d): upgrade it",
-			e.Helper.HelperVersion, e.Helper.API, e.HostKind, e.Feature, hostKindSetting(e.HostKind), rootdpb.APIVersion)
+		// The fix comes first: the API cuts this text at 200 bytes
+		// (apihttp.Classify), after whatever the create path put before it.
+		// On Kubernetes a restart of the helper's container ends the
+		// worker's sandboxes, so the command is the systemd hosts' only.
+		return fmt.Sprintf("root helper does not start %s hosts: if %s was set after it started, run systemctl restart aerolvm-rootd (systemd hosts); else upgrade it (%s, needs API %d)",
+			e.HostKind, hostKindSetting(e.HostKind), e.Helper.HelperVersion, rootdpb.APIVersion)
 	}
 	return fmt.Sprintf("root helper %s (API %d) does not have %s; this agent (API %d) needs a newer helper",
 		e.Helper.HelperVersion, e.Helper.API, e.Feature, rootdpb.APIVersion)

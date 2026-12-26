@@ -222,7 +222,7 @@ func TestHostKindRefusalSaysRestartTheHelper(t *testing.T) {
 		if !errors.As(err, &ue) || !errors.Is(err, ErrUnsupported) || ue.HostKind != kind || ue.Feature != rootdpb.FeatureSpawnHost {
 			t.Fatalf("%s: %v, want an UnsupportedError for SpawnHost of %s", tc.name, err, kind)
 		}
-		for _, want := range []string{"does not start " + kind + " hosts", "(" + tc.setting + ")", "systemctl restart aerolvm-rootd", "upgrade it"} {
+		for _, want := range []string{"does not start " + kind + " hosts", "if " + tc.setting + " was set", "systemctl restart aerolvm-rootd (systemd hosts)", "upgrade it"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("%s: %q does not say %q", tc.name, err, want)
 			}

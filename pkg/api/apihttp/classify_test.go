@@ -1120,3 +1120,23 @@ func TestClassifyMoreRefusals(t *testing.T) {
 		}
 	}
 }
+
+// A host kind the root helper does not start: the caller's 503 keeps the
+// fix, the helper's restart, though the API cuts the text at 200 bytes and
+// a create path puts its own words first. Every kind, a long version.
+func TestClassifyHostKindTheHelperDoesNotStartKeepsTheFix(t *testing.T) {
+	for _, kind := range []rootdpb.HostKind{rootdpb.HostKind_HOST_KIND_WASM_WORKER, rootdpb.HostKind_HOST_KIND_WASM_RESIDENT,
+		rootdpb.HostKind_HOST_KIND_WORKERD, rootdpb.HostKind_HOST_KIND_FIRECRACKER} {
+		ue := &rootclient.UnsupportedError{Feature: rootdpb.FeatureSpawnHost, HostKind: rootdpb.HostKindName(kind),
+			Helper: rootclient.Info{HelperVersion: "v0.10.12-rc.3", API: rootdpb.APIVersion}}
+		for _, err := range []error{ue, fmt.Errorf("start resident host: %w", ue), fmt.Errorf("wasm worker not started: start worker sb-0123456789abcdef: %w", ue)} {
+			c := Classify(err)
+			if c.Status != http.StatusServiceUnavailable || !strings.Contains(c.Message, "systemctl restart aerolvm-rootd") {
+				t.Errorf("%v → %d %q: want 503 with the restart", err, c.Status, c.Message)
+			}
+		}
+		if n := len(ue.Error()); n > 200 {
+			t.Errorf("%s: the text alone is %d bytes, past the API's 200", rootdpb.HostKindName(kind), n)
+		}
+	}
+}
