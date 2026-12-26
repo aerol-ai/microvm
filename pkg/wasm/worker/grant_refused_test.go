@@ -391,3 +391,25 @@ func TestWriteGrantedLogsTheSandbox(t *testing.T) {
 		t.Fatalf("lines %v, want one for sb-msg and %s", lines, missing)
 	}
 }
+
+// A key that finds the limiter full gets no line, and the next line logged
+// says how many keys went that way.
+func TestGrantRefusedReportsAFullLimiter(t *testing.T) {
+	logs := recordLogs(t, slog.LevelDebug)
+	now := freshRefusalLog(t)
+	grantRefusalLog = newRefusalLimiter(grantRefusalWindow, 1)
+	missing := filepath.Join(t.TempDir(), "none")
+	for _, sb := range []string{"sb-1", "sb-2", "sb-3"} {
+		closeFiles(must(openGrantsStrict(sb, []string{missing}, nil)))
+	}
+	*now = now.Add(grantRefusalWindow)
+	closeFiles(must(openGrantsStrict("sb-4", []string{missing}, nil)))
+	lines := logs.take()
+	if len(lines) != 2 || lines[0].attrs["sandbox"] != "sb-1" || lines[1].attrs["sandbox"] != "sb-4" ||
+		lines[1].attrs["unlogged_limiter_full"] != "2" {
+		t.Fatalf("lines %v, want sb-1's, then sb-4's saying 2 went unlogged", lines)
+	}
+	if _, has := lines[0].attrs["unlogged_limiter_full"]; has {
+		t.Fatal("the first line reports a full limiter")
+	}
+}
