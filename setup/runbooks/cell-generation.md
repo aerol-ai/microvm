@@ -419,8 +419,14 @@ moves or deletes it on the cell's word, and a gateway does not route to it.
 
    If the cell places this copy on this worker by now (a create that
    finished late, for example), keep ends the hold at once: the worker
-   checks the placement with a strict read and closes the hold. Nothing
-   else checks an unproven hold again, so it waits for you until then.
+   checks the placement with a strict read and closes the hold.
+
+   The worker also checks each unproven hold again on every reconcile
+   pass (`SB_RECONCILE_INTERVAL`, 5 minutes by default). When a strict
+   read shows the cell now places this very copy on this worker, the
+   worker ends the hold itself, and the sandbox leaves the list. If the
+   cell has a record that it deleted this sandbox, the hold still waits
+   for you: keep answers `lifetime_deleted`, and delete destroys the copy.
 
    The sandbox's own lifetime timer also ends the hold. The owner's
    delete does not reach it: the owner calls a gateway, the gateway routes

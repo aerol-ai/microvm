@@ -25,7 +25,10 @@ import (
 //
 // A failed read changes nothing: the rows stay pending and the pass goes
 // again. A row with a reason stays held until the admin or a local fact
-// ends it (11.5); the cell never ends it, nor does time.
+// ends it (11.5); the cell never ends it, nor does time. One more proof
+// ends a remote cell's unproven hold (reason unproven, never pending): a
+// strict read that places this very copy here, on a Reconcile pass
+// (unproven_hold_recheck.go).
 
 // restoreReleaseClient is the cluster client of a node that holds
 // sandboxes: a worker's Agent, or a server that hosts them.
@@ -58,7 +61,8 @@ var (
 	restoreHoldsReleased = expvar.NewMap("aerolvm_cluster_restore_holds_released_total")
 	// restoreReleaseFailures counts passes that left rows pending, by
 	// cause: store, read, audit, confirm, version (the control plane does
-	// not apply the confirm yet).
+	// not apply the confirm yet); and unproven_recheck, a Reconcile pass
+	// that could not check the unproven holds again.
 	restoreReleaseFailures = expvar.NewMap("aerolvm_cluster_restore_release_failures_total")
 )
 

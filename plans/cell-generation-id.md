@@ -1820,3 +1820,18 @@ acts. Built in `internal/cluster/delete_proof_await.go` (the cell) and
   destroy it (11.7). `SB_AUDIT_DELETED_GRACE=0` holds it too in a remote
   cell, at any age: a row kept with no hold is in no list, and there the
   operator must see it. A flat cluster keeps it unlisted (`kept_grace_off`).
+- **Unproven holds checked again (#2242, after v0.8.0).** The replay
+  skips held rows, so it never looked at an unproven hold again. Each
+  Reconcile pass now does, on a remote cell's node only: an ordinary
+  batched read of the held ids picks the ones the cell may place here,
+  and for each, under the lifecycle lock, with the hold and the row's
+  lifetime read again, a strict read must show the cell places this very
+  copy on this node, live (not reserved, deleting or orphaned). Then the
+  hold is released as `placed_same_incarnation`, the release pass's
+  proof, so a later admin keep answers `closed`. Every other answer
+  leaves the hold for the admin, a delete record for the lifetime
+  included: a hold ends on proof that the cell keeps the copy or on a
+  local decision, never on the cell's word that it is gone (the safe
+  default; destroying it as a flat cluster does would be a product
+  change). No FSM change, no gate. A failed pass counts
+  `aerolvm_cluster_restore_release_failures_total{key=unproven_recheck}`.
