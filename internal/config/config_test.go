@@ -413,8 +413,8 @@ func TestLoadCases(t *testing.T) {
 				if !cfg.IsolateUseJail {
 					t.Fatal("expected IsolateUseJail=true by default (unjailed workerd is dev-only)")
 				}
-				if cfg.IsolateJailUID != 1000 || cfg.IsolateJailGID != 1000 {
-					t.Fatalf("jail uid/gid = %d/%d, want 1000/1000", cfg.IsolateJailUID, cfg.IsolateJailGID)
+				if cfg.IsolateJailUID != DefaultIsolateJailID || cfg.IsolateJailGID != DefaultIsolateJailID {
+					t.Fatalf("jail uid/gid = %d/%d, want %d", cfg.IsolateJailUID, cfg.IsolateJailGID, DefaultIsolateJailID)
 				}
 				if cfg.IsolateJitless {
 					t.Fatal("expected IsolateJitless=false by default")

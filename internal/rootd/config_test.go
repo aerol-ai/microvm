@@ -271,7 +271,8 @@ func TestConfigFromEnvRefuses(t *testing.T) {
 		{"the agent as the chart's shared uid", map[string]string{"SB_ROOTD_AGENT_UID": "65532", "SB_HOST_MEMORY_MB": "1"}, nil, "egress gateway, edge and the operator"},
 		{"the agent as the egress gateway", map[string]string{"SB_ROOTD_AGENT_UID": "65532", "SB_EGRESS_GATEWAY_USER": "65532", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_EGRESS_GATEWAY_USER"},
 		{"the agent as the egress gateway, uid:gid", map[string]string{"SB_ROOTD_AGENT_UID": "4000", "SB_EGRESS_GATEWAY_USER": "4000:4001", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_EGRESS_GATEWAY_USER"},
-		{"the agent as the jails' default user", map[string]string{"SB_ROOTD_AGENT_UID": "1000", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_ISOLATE_JAIL_UID"},
+		{"the agent as the V8 jail's default user", map[string]string{"SB_ROOTD_AGENT_UID": "61001", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_ISOLATE_JAIL_UID"},
+		{"the agent as the jailer's default user", map[string]string{"SB_ROOTD_AGENT_UID": "1000", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_JAILER_UID"},
 		{"the agent as the jailer", map[string]string{"SB_ROOTD_AGENT_UID": "2000", "SB_JAILER_UID": "2000", "SB_ISOLATE_JAIL_UID": "3000", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_JAILER_UID"},
 		// WASM workers run guests' code as their own user (M1 PR 9).
 		{"the agent as the WASM worker", map[string]string{"SB_ROOTD_AGENT_UID": "61000", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_WASM_WORKER_UID"},
@@ -786,7 +787,7 @@ func TestWasmHostsFromEnv(t *testing.T) {
 		m    map[string]string
 		want string
 	}{
-		{"the worker is the V8 jail's user", map[string]string{"SB_WASM_WORKER_UID": "1000"}, "V8 jail's too"},
+		{"the worker is the V8 jail's user", map[string]string{"SB_WASM_WORKER_UID": "61001"}, "V8 jail's too"},
 		{"the V8 jail is the worker's user", map[string]string{"SB_ISOLATE_JAIL_UID": "61000"}, "V8 jail's too"},
 		{"sockets in the agent's folder", map[string]string{"SB_ROOTD_WASM_SOCKET_DIR": "/run/sandboxd/wasm"}, "which the agent writes"},
 		{"sockets as the agent's folder", map[string]string{"SB_ROOTD_WASM_SOCKET_DIR": "/var/lib/sandboxd"}, "which the agent writes"},

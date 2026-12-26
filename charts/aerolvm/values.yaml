@@ -292,9 +292,13 @@ worker:
   # shared. A first container copies workerd from the agent image into a
   # folder of root's. The jails' folder is the pod's one two-way mount, from
   # the runtime container; the agent mounts it read only and sees each
-  # jail's run folder there, which the helper makes for it.
+  # jail's run folder there, which the helper makes for it. jailUID is the
+  # uid and gid each jailed workerd runs as: an id no one logs in as on the
+  # machine (sandboxd refuses 0 and the WASM workers' 61000; 1000 is the
+  # first login user on most machine images).
   isolate:
     enabled: false
+    jailUID: 61001
   # Firecracker microVM sandboxes on workers (§8.9): only on machines with
   # /dev/kvm, a metal instance or, on EKS, an m7i/c7i/r7i/m8i/c8i/r8i
   # machine with nested virtualization on (spike S6). The worker's

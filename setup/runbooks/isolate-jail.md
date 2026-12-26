@@ -7,7 +7,7 @@ default) every group process runs:
 
 | Property | Mechanism | How to see it |
 |---|---|---|
-| Not root | shim drops to `SB_ISOLATE_JAIL_UID/GID` (`sandboxd-isolate`, created by `install.sh --with-isolate`) | `grep Uid /proc/<pid>/status` |
+| Not root, and no one logs in as it | shim drops to `SB_ISOLATE_JAIL_UID/GID`: `sandboxd-isolate`, which `install.sh --with-isolate` makes with uid and gid 61001 when they are free; unset, 61001. sandboxd and the root helper refuse 0, the WASM workers' uid, and a uid whose `/etc/passwd` entry has a login shell | `grep Uid /proc/<pid>/status` |
 | Cannot regain privilege | `PR_SET_NO_NEW_PRIVS` | `grep NoNewPrivs /proc/<pid>/status` → `1` |
 | Syscall allowlist | classic-BPF seccomp, installed before `execve` so the loader runs under it | `grep Seccomp /proc/<pid>/status` → `2` |
 | Sees only its files | chroot into `SB_ISOLATE_JAIL_CHROOT_BASE/<group>`: `/workerd`, its shared libs, `/dev/{null,zero,random,urandom}`, `/tmp`, and a writable `/run` for its sockets | `readlink /proc/<pid>/root` |
@@ -63,6 +63,8 @@ filter in or out when a group misbehaves, never as a steady state.
 | Create fails: `workerd exited during startup`, `sandboxd --isolate-jail-exec` printed `chroot ... operation not permitted` | daemon not root | Run as root |
 | Create fails: `workerd exited during startup`, kernel log shows `type=1326 ... comm="workerd"` | allowlist gap | Audit mode procedure above |
 | Group works but `/proc/<pid>/status` shows `Seccomp: 0` | `SB_ISOLATE_SECCOMP_MODE=off` left behind | Set `enforce`; enterprise boot refuses `off` |
+| `sandboxd` (or `aerolvm-rootd`) will not start: `SB_ISOLATE_JAIL_UID=1000 is the login user ubuntu` | The jail user is a user people log in as. They could read a jailed workerd's open files and memory, and an escaped workerd would run as them. Before this check the default was 1000, the first login user on most machine images | Remove `SB_ISOLATE_JAIL_UID` and `SB_ISOLATE_JAIL_GID` from `/etc/sandboxd/sandboxd.env` for the default 61001, or re-run `install.sh --with-isolate` and use the `sandboxd-isolate` ids it writes. The check reads `/etc/passwd` only, so a user only LDAP or SSSD knows is not seen; in a pod it reads the image's file, not the machine's |
+| Log at start: `isolate adopt: group host not taken over … runs as 1000:1000, not the jail user 61001:61001` | The jail user changed (an upgrade from the old default 1000, or a new `SB_ISOLATE_JAIL_UID`). A running workerd cannot change its uid, so it is stopped and its jail removed | Nothing. Its sandboxes start a fresh isolate, in a jail built for the new user, on their next request; in-memory state is lost, as after an idle reap |
 
 ## What the jail does not do
 

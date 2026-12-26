@@ -1028,7 +1028,7 @@ func TestCoverage98RootLocks(t *testing.T) {
 func TestCoverage98RootMore(t *testing.T) {
 	ctx := context.Background()
 	stubHost(t, 8192, nil)
-	if _, err := ConfigFromEnv(cov98Env(map[string]string{"SB_ENABLE_WASM": "true", "SB_WASM_WORKER_UID": "1000"})); err == nil || !strings.Contains(err.Error(), "V8 jail") {
+	if _, err := ConfigFromEnv(cov98Env(map[string]string{"SB_ENABLE_WASM": "true", "SB_WASM_WORKER_UID": "61001"})); err == nil || !strings.Contains(err.Error(), "V8 jail") {
 		t.Fatal(err)
 	}
 	fn := newFakeNet()

@@ -290,6 +290,10 @@ ROOTD_SOCKET_GROUP="aerolvm"
 ROOTD_MOUNT_USER="aerolvm-mounts"
 WASM_WORKER_GROUP="aerolvm-wasm"
 WASM_WORKER_GID="61000"
+# The user each jailed workerd (--with-isolate) runs as, and the ids it
+# gets when they are free: sandboxd's default, beside the WASM workers'.
+ISOLATE_JAIL_USER="sandboxd-isolate"
+ISOLATE_JAIL_ID="61001"
 ROOTD_BIN_DIR="/usr/local/lib/aerolvm-rootd"
 ROOTD_UNIT_FILE="/etc/systemd/system/aerolvm-rootd.service"
 ROOTD_ENV_FILE="/etc/sandboxd/rootd.env"
@@ -3219,13 +3223,10 @@ EOF
 		if [[ -n "${WORKERD_BIN_RESOLVED:-}" && "$WORKERD_BIN_RESOLVED" != "/usr/local/bin/workerd" ]]; then
 			echo "SB_ISOLATE_WORKERD_PATH=$WORKERD_BIN_RESOLVED" >> /etc/sandboxd/sandboxd.env
 		fi
-		# The jail drops each workerd group process to a dedicated system
-		# user. The daemon's default (uid/gid 1000) is the first login user on
-		# most images — on AWS Ubuntu that is `ubuntu`, with sudo — so give the
-		# jail an identity that owns nothing and can log in nowhere.
-		if ! getent passwd sandboxd-isolate >/dev/null 2>&1; then
-			useradd --system --no-create-home --shell /usr/sbin/nologin --user-group sandboxd-isolate
-		fi
+		# The jail drops each workerd group process to a system user of its
+		# own, which owns nothing and logs in nowhere (sandboxd refuses a
+		# jail user with a login shell).
+		ensure_isolate_user
 		isolate_environment >> /etc/sandboxd/sandboxd.env
 		install -d -m 0755 "$ISOLATE_JAIL_CHROOT_BASE"
 	fi
@@ -5029,6 +5030,29 @@ firecracker_environment() {
 	echo "SB_FIRECRACKER_KERNEL=$FIRECRACKER_KERNEL_PATH"
 }
 
+# ensure_isolate_user makes the user each jailed workerd runs as: a system
+# user with no login shell, with uid and gid $ISOLATE_JAIL_ID when they are
+# free, else ids useradd and groupadd pick. An existing user keeps its ids:
+# a release before this one made it the same way, with ids picked for it,
+# and its running groups' jails are its.
+ensure_isolate_user() {
+	getent passwd "$ISOLATE_JAIL_USER" >/dev/null 2>&1 && return 0
+	if ! getent group "$ISOLATE_JAIL_USER" >/dev/null 2>&1; then
+		if getent group "$ISOLATE_JAIL_ID" >/dev/null 2>&1; then
+			groupadd --system "$ISOLATE_JAIL_USER"
+		else
+			groupadd --system --gid "$ISOLATE_JAIL_ID" "$ISOLATE_JAIL_USER"
+		fi
+	fi
+	if getent passwd "$ISOLATE_JAIL_ID" >/dev/null 2>&1; then
+		useradd --system --gid "$ISOLATE_JAIL_USER" --no-create-home --home-dir /nonexistent \
+			--shell /usr/sbin/nologin "$ISOLATE_JAIL_USER"
+	else
+		useradd --system --uid "$ISOLATE_JAIL_ID" --gid "$ISOLATE_JAIL_USER" --no-create-home --home-dir /nonexistent \
+			--shell /usr/sbin/nologin "$ISOLATE_JAIL_USER"
+	fi
+}
+
 # isolate_environment prints the sandboxd.env lines for --with-isolate's
 # jail: the jail user (made by write_environment), its chroot base and its
 # cgroup root. In split the root helper builds each group's jail and runs
@@ -5038,8 +5062,8 @@ firecracker_environment() {
 # removes in it, and each group's run folder there is the helper's tmpfs.
 isolate_environment() {
 	local uid gid
-	uid="$(id -u sandboxd-isolate)"
-	gid="$(id -g sandboxd-isolate)"
+	uid="$(id -u "$ISOLATE_JAIL_USER")"
+	gid="$(id -g "$ISOLATE_JAIL_USER")"
 	echo "SB_ISOLATE_JAIL_UID=$uid"
 	echo "SB_ISOLATE_JAIL_GID=$gid"
 	echo "SB_ISOLATE_JAIL_CHROOT_BASE=$ISOLATE_JAIL_CHROOT_BASE"
@@ -5665,7 +5689,7 @@ ensure_split_users() {
 	SANDBOXD_UID="$(id -u "$SANDBOXD_USER")"
 	# The root helper lets one uid in; others' uids would let them in too.
 	case "$SANDBOXD_UID" in
-	0 | 1000 | "$WASM_WORKER_GID" | 65532 | 65534)
+	0 | 1000 | "$WASM_WORKER_GID" | "$ISOLATE_JAIL_ID" | 65532 | 65534)
 		echo "--privilege-mode split: the user $SANDBOXD_USER has uid $SANDBOXD_UID, which other processes run as; it needs a uid of its own" >&2
 		exit 1
 		;;
