@@ -28,11 +28,13 @@ func TestEgressSeen(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		max     int
+		share   int // 0: max
 		ttl     time.Duration
 		adds    []add
 		checkAt time.Duration
 		want    map[string]bool
 		size    int
+		full    int64 // keys dropped early (aerolvm_audit_egress_seen_full_total)
 	}{
 		{
 			name: "a key it took is seen",
@@ -49,6 +51,7 @@ func TestEgressSeen(t *testing.T) {
 			checkAt: 3 * time.Second,
 			want:    map[string]bool{"a": false, "b": true, "c": true},
 			size:    2,
+			full:    1,
 		},
 		{
 			// The front is given back once it is half the slice.
@@ -58,6 +61,7 @@ func TestEgressSeen(t *testing.T) {
 			checkAt: 5 * time.Second,
 			want:    map[string]bool{"a": false, "b": false, "c": false, "d": true, "e": true},
 			size:    2,
+			full:    3,
 		},
 		{
 			// Its first entry, past the ttl, must not take the new one.
@@ -93,6 +97,55 @@ func TestEgressSeen(t *testing.T) {
 			size:    2,
 		},
 		{
+			name: "past its share a sandbox's oldest key goes",
+			max:  8, share: 2, ttl: time.Hour,
+			adds:    []add{{"a\x001", 0}, {"a\x002", time.Second}, {"a\x003", 2 * time.Second}},
+			checkAt: 3 * time.Second,
+			want:    map[string]bool{"a\x001": false, "a\x002": true, "a\x003": true},
+			size:    2,
+			full:    1,
+		},
+		{
+			// ac1591b's note on #2304: one sandbox keying every record
+			// must not push out another's keys.
+			name: "a sandbox at its share does not push out another's key",
+			max:  4, share: 2, ttl: time.Hour,
+			adds: []add{{"b\x001", 0}, {"a\x001", time.Second}, {"a\x002", 2 * time.Second}, {"a\x003", 3 * time.Second},
+				{"a\x004", 4 * time.Second}, {"a\x005", 5 * time.Second}},
+			checkAt: 6 * time.Second,
+			want:    map[string]bool{"b\x001": true, "a\x003": false, "a\x004": true, "a\x005": true},
+			size:    3,
+			full:    3,
+		},
+		{
+			name: "a key the ttl passed frees its sandbox's share",
+			max:  8, share: 2, ttl: time.Minute,
+			adds:    []add{{"a\x001", 0}, {"a\x002", 10 * time.Second}, {"a\x003", 65 * time.Second}},
+			checkAt: 66 * time.Second,
+			want:    map[string]bool{"a\x001": false, "a\x002": true, "a\x003": true},
+			size:    2,
+		},
+		{
+			name: "a sandbox whose keys all went starts over",
+			max:  8, share: 1, ttl: time.Minute,
+			adds:    []add{{"a\x001", 0}, {"a\x002", 2 * time.Minute}, {"a\x003", 2*time.Minute + time.Second}},
+			checkAt: 2*time.Minute + 2*time.Second,
+			want:    map[string]bool{"a\x001": false, "a\x002": false, "a\x003": true},
+			size:    1,
+			full:    1,
+		},
+		{
+			// a1's first entry is stale in a's queue: the oldest kept key
+			// is a2.
+			name: "a key added again takes no more of the share",
+			max:  8, share: 2, ttl: time.Hour,
+			adds:    []add{{"a\x001", 0}, {"a\x002", time.Second}, {"a\x001", 2 * time.Second}, {"a\x003", 3 * time.Second}},
+			checkAt: 4 * time.Second,
+			want:    map[string]bool{"a\x001": true, "a\x002": false, "a\x003": true},
+			size:    2,
+			full:    1,
+		},
+		{
 			name: "an empty key is never kept",
 			max:  4, ttl: time.Minute,
 			adds:    []add{{"", 0}},
@@ -102,7 +155,12 @@ func TestEgressSeen(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			seen := newEgressSeen(tc.max, tc.ttl)
+			share := tc.share
+			if share == 0 {
+				share = tc.max
+			}
+			full := auditEgressSeenFullTotal.Value()
+			seen := newEgressSeen(tc.max, share, tc.ttl)
 			for _, a := range tc.adds {
 				seen.add(a.key, t0.Add(a.at))
 			}
@@ -114,11 +172,49 @@ func TestEgressSeen(t *testing.T) {
 			if got := seen.len(); got != tc.size {
 				t.Errorf("len = %d, want %d", got, tc.size)
 			}
+			if d := auditEgressSeenFullTotal.Value() - full; d != tc.full {
+				t.Errorf("aerolvm_audit_egress_seen_full_total +%d, want +%d", d, tc.full)
+			}
 		})
 	}
 	var none *egressSeen
 	if none.has("a", t0) || none.len() != 0 {
 		t.Fatal("a nil set must see nothing")
+	}
+}
+
+// A sandbox past its share leaves a stale entry in the middle of order for
+// every key it adds. The set's memory must follow its kept keys, not its
+// adds.
+func TestEgressSeenStaysSmall(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 9, 0, 0, 0, time.UTC)
+	full := auditEgressSeenFullTotal.Value()
+	seen := newEgressSeen(1<<16, 4, time.Hour)
+	seen.add("b\x00first", t0)
+	for i := range 10000 {
+		seen.add(fmt.Sprintf("a\x00%d", i), t0.Add(time.Duration(i+1)*time.Millisecond))
+	}
+	if got := seen.len(); got != 5 {
+		t.Fatalf("len = %d, want b's key and a's 4", got)
+	}
+	if d := auditEgressSeenFullTotal.Value() - full; d != 10000-4 {
+		t.Fatalf("aerolvm_audit_egress_seen_full_total +%d, want +%d", d, 10000-4)
+	}
+	bound := 2*seen.len() + 17
+	if n := len(seen.order.entries) - seen.order.head; n > bound {
+		t.Fatalf("order holds %d entries for %d keys, want at most %d", n, seen.len(), bound)
+	}
+	q := seen.bySandbox["a"]
+	if q == nil || q.live != 4 || len(q.entries)-q.head > 2*4+17 {
+		t.Fatalf("a's queue = %+v", q)
+	}
+	if len(seen.bySandbox) != 2 || !seen.has("b\x00first", t0.Add(time.Minute)) {
+		t.Fatalf("b's key or queue went: %d queues", len(seen.bySandbox))
+	}
+	// An hour on, every key has gone, and so have their sandboxes' queues.
+	seen.add("c\x00later", t0.Add(2*time.Hour))
+	if _, ok := seen.bySandbox["c"]; seen.len() != 1 || len(seen.bySandbox) != 1 || !ok {
+		t.Fatalf("after the hour: %d keys, %d queues", seen.len(), len(seen.bySandbox))
 	}
 }
 
@@ -132,6 +228,9 @@ func TestEgressSeenBounds(t *testing.T) {
 	}
 	if egressSeenMax < 1<<12 || egressSeenMax > 1<<17 {
 		t.Fatalf("egressSeenMax = %d, want between 4096 and 131072", egressSeenMax)
+	}
+	if egressSeenShare < 1<<10 || egressSeenShare > egressSeenMax/8 {
+		t.Fatalf("egressSeenShare = %d, want between 1024 and an eighth of the set", egressSeenShare)
 	}
 }
 

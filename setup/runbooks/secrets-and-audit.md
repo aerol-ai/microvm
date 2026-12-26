@@ -824,7 +824,8 @@ no answer. Other records keep no key, so the set stays small.
 - A worker from before this change sends no id. Its copies are written, as
   before.
 
-Limits. The keys live in memory, for an hour, at most 65,536 of them.
+Limits. The keys live in memory, for an hour, at most 65,536 of them, and
+at most 4,096 of one sandbox.
 
 - A sandboxd restart between the two copies lets the second one through.
 - So does a copy that comes more than an hour after the first. The drain
@@ -838,6 +839,15 @@ Limits. The keys live in memory, for an hour, at most 65,536 of them.
 - Past 65,536 keys the oldest goes first. Each worker that loses the
   ingest keys only the posts it had in flight (at most 8), then spills
   without posting for 5 seconds, so this covers a stall across about 8,000
+  workers.
+- Past 4,096 keys of one sandbox, that sandbox's oldest goes first. So a
+  sandbox whose worker marks every record as maybe copied pushes out only
+  its own keys, never another sandbox's.
+- A full set: `aerolvm_audit_egress_seen_full_total` counts the keys that
+  went early because the set, or their sandbox's share, was full. A late
+  copy of such a record is written again. That is a duplicate in the
+  chain, never a lost record. If it rises, look for a sandbox with many
+  `egress` records sent while the ingest was slow, or a stall across many
   workers.
 
 ## Egress records lost (`SandboxdAuditEgressRecordsLost`)

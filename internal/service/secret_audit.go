@@ -365,7 +365,7 @@ func newFileAuditSinkFrom(auditDir string, opts fileAuditSinkOptions) (*fileAudi
 		spillEnabled:     spillEnabled,
 		bootVerify:       bootVerify,
 		egressQuota:      newEgressAuditQuota(opts.egressRate, opts.egressBurst, opts.egressMarkerDelay),
-		egressSeen:       newEgressSeen(egressSeenMax, egressSeenTTL),
+		egressSeen:       newEgressSeen(egressSeenMax, egressSeenShare, egressSeenTTL),
 		apiFlood:         opts.apiFlood,
 		spillVerify:      opts.spillVerify,
 		spillActor:       opts.spillActor,
