@@ -1,0 +1,45 @@
+POC 0001 first boot 2026-12-22T05:16:30Z; 4 vCPU; kernel 6.18.65-135.196.amzn2023.x86_64; /dev/nitro_enclaves: crw-rw----. 1 root root 10, 258 Dec 22 05:16 /dev/nitro_encl
+POC 0002 reserved the Nitro memory pool (nitro_enclaves.mempool=2G@0); rebooting
+POC 0003 second boot 2026-12-22T05:16:44Z; kernel 6.18.65-135.196.amzn2023.x86_64; nitro_enclaves.mempool=2G@0
+POC 0004 setup: done: Firecracker v1.18.0; kernel 9327616 bytes; rootfs 512M (setup took 44 s)
+POC 0005 === direct mode: 1 vCPU, 512 MiB ===
+POC 0006 parent: /dev/nitro_enclaves present; /dev/kvm absent (not KVM); pcie_slots_in_use=0 cpu_pool/in_use=0 mem_pool/in_use=4194304 mem_pool/total=2147483648
+POC 0007 sandbox up: guest kernel 6.18.62+, python 3.12.16, 1 vCPU
+POC 0008 timing: firecracker start 8 ms, configure 21 ms, InstanceStart 96 ms, boot to agent 774 ms; total 899 ms
+POC 0009 parent while it runs: pcie_slots_in_use=1 cpu_pool/in_use=0 mem_pool/in_use=543162368 mem_pool/total=2147483648
+POC 0010 run python: exit 0, 269 ms in the guest, 270 ms round trip
+POC 0011   | hello from inside an AWS Nitro Sandbox
+POC 0012   | python 3.12.16, kernel 6.18.62+, 1 vCPU
+POC 0013   | memory: 468 MiB
+POC 0014   | primes below 100000: 9592 (186 ms)
+POC 0015   | sha256(b'nitro') = 7b0aaacd69a8b83a07fe186dbef1c704a3ca72e72eb8a03b0389eae32ed45c3f
+POC 0016 run sh: exit 0, 4 ms in the guest, 5 ms round trip
+POC 0017   | PCI devices: 44 (virtio over PCIe)
+POC 0018   | network interfaces: lo
+POC 0019   | /dev/nsm: absent (this guest kernel has no NSM driver)
+POC 0020   | boot args: console=ttyS0 reboot=k panic=1 nomodules quiet ipv6.disable_ipv6=1 init=/init root=/dev/vda rw
+POC 0021   guest console | init: sandbox is up; kernel 6.18.62+; 1 vCPU; 468 MiB
+POC 0022   guest console | agent: listening on vsock port 5000
+POC 0023 sandbox stopped; parent after: pcie_slots_in_use=0 cpu_pool/in_use=0 mem_pool/in_use=4194304 mem_pool/total=2147483648
+POC 0024 RESULT direct mode: PASS
+POC 0025 === confidential mode: 1 vCPU, 512 MiB ===
+POC 0026 parent: /dev/nitro_enclaves present; /dev/kvm absent (not KVM); pcie_slots_in_use=0 cpu_pool/in_use=0 mem_pool/in_use=4194304 mem_pool/total=2147483648
+POC 0027 sandbox up: guest kernel 6.18.62+, python 3.12.16, 1 vCPU
+POC 0028 timing: firecracker start 1 ms, configure 16 ms, InstanceStart 106 ms, boot to agent 882 ms; total 1005 ms
+POC 0029 parent while it runs: pcie_slots_in_use=1 cpu_pool/in_use=0 mem_pool/in_use=576716800 mem_pool/total=2147483648
+POC 0030 run python: exit 0, 261 ms in the guest, 262 ms round trip
+POC 0031   | hello from inside an AWS Nitro Sandbox
+POC 0032   | python 3.12.16, kernel 6.18.62+, 1 vCPU
+POC 0033   | memory: 466 MiB
+POC 0034   | primes below 100000: 9592 (178 ms)
+POC 0035   | sha256(b'nitro') = 7b0aaacd69a8b83a07fe186dbef1c704a3ca72e72eb8a03b0389eae32ed45c3f
+POC 0036 run sh: exit 0, 6 ms in the guest, 7 ms round trip
+POC 0037   | PCI devices: 45 (virtio over PCIe)
+POC 0038   | network interfaces: lo
+POC 0039   | /dev/nsm: absent (this guest kernel has no NSM driver)
+POC 0040   | boot args: console=ttyS0 reboot=k panic=1 nomodules quiet ipv6.disable_ipv6=1 init=/init root=/dev/vda rw
+POC 0041   guest console | init: sandbox is up; kernel 6.18.62+; 1 vCPU; 466 MiB
+POC 0042   guest console | agent: listening on vsock port 5000
+POC 0043 sandbox stopped; parent after: pcie_slots_in_use=0 cpu_pool/in_use=0 mem_pool/in_use=4194304 mem_pool/total=2147483648
+POC 0044 RESULT confidential mode: PASS
+POC 0045 DONE
