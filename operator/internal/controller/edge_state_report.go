@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -319,7 +320,7 @@ func podEdgeReport(ctx context.Context, p *corev1.Pod) (*models.EdgeReportStatus
 // SERVFAIL): nothing is posted, so the cell keeps the last report, and a
 // later pass reports.
 //
-// An address the Service publishes (Azure, GKE) is reported as it is. On
+// An address the Service publishes (Azure, GKE) goes in plain form. On
 // AWS the Service publishes a name only, so the report gives the cell the
 // Network Load Balancer's addresses (edgedns.LoadBalancerAddresses), which
 // the cell checks against its deny list on every report. The lookup runs
@@ -331,8 +332,8 @@ func podEdgeReport(ctx context.Context, p *corev1.Pod) (*models.EdgeReportStatus
 // and says why (why): Aerol's record could point at an address another
 // AWS account now holds. An NLB name's answers that are not public
 // (an internal NLB, or a DNS firewall's) are left out too, with a why:
-// no public report names them. A Service's own IP addresses go as they
-// are, as before, and the cell refuses one that is not public. A name
+// no public report names them. A Service's own IP addresses go as
+// plainIP writes them, and the cell refuses one that is not public. A name
 // from any other cloud goes as it is, and the cell's host zones decide.
 func (r *ClusterReconciler) edgeReport(ctx context.Context, c *v1.AerolCluster) (rep edgedns.Report, why string, ok bool) {
 	rep = edgedns.Report{Domain: c.Spec.Edge.Domain, Addresses: []string{}}
@@ -348,7 +349,7 @@ func (r *ClusterReconciler) edgeReport(ctx context.Context, c *v1.AerolCluster) 
 		if svc.Spec.Type == corev1.ServiceTypeLoadBalancer {
 			for _, in := range svc.Status.LoadBalancer.Ingress {
 				if in.IP != "" {
-					rep.Addresses = append(rep.Addresses, in.IP)
+					rep.Addresses = append(rep.Addresses, plainIP(in.IP))
 				}
 				switch h := in.Hostname; {
 				case h == "":
@@ -413,6 +414,20 @@ func (r *ClusterReconciler) edgeReport(ctx context.Context, c *v1.AerolCluster) 
 	}
 	rep.CertNotAfterUnix = r.edgeCertNotAfter(ctx, c)
 	return rep, why, true
+}
+
+// plainIP writes a Service's IP address the way the NLB path writes its
+// own (edgedns.LoadBalancerAddresses): an IPv4-mapped address as IPv4,
+// and IPv6 in short, lower-case form. Otherwise "3.4.5.6" and
+// "::ffff:3.4.5.6" both pass slices.Compact and take two of the report's
+// slots, though the cell keeps one (#2311). What does not parse goes as
+// it is, and the cell refuses it.
+func plainIP(s string) string {
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		return s
+	}
+	return a.Unmap().String()
 }
 
 // edgeCertNotAfter is when the edge certificate expires, from the TLS
