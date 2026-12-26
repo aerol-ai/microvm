@@ -410,6 +410,30 @@ func TestEdgeReportNewerCellCodeReachesHealth(t *testing.T) {
 	}
 }
 
+// The refusal's wire form, written out (#2337). Gateways and cells of
+// different builds talk through these bytes, so a renamed JSON field must
+// fail here even when both sides of one build agree on the new name.
+// The cell writes exactly this body, and a gateway reads a refusal in
+// this form, from a cell of any later build, as the route's own.
+func TestEdgeRefusalWireForm(t *testing.T) {
+	const wire = `{"error":"a_newer_refusal","reason":"why","route":"/internal/edge-state"}`
+	t.Run("the cell writes", func(t *testing.T) {
+		rr := httptest.NewRecorder()
+		writeEdgeReportError(rr, &edgeReportError{http.StatusConflict, "a_newer_refusal", "why"})
+		// The whole body, so "error" and "reason", which gateways from
+		// before the mark read, are pinned with "route".
+		if got := rr.Body.String(); got != wire+"\n" {
+			t.Fatalf("the route wrote %q, want %q", got, wire+"\n")
+		}
+	})
+	t.Run("the gateway reads", func(t *testing.T) {
+		state, code, wait := edgeReportOutcome(statusError{status: http.StatusConflict, message: wire})
+		if state != edgedns.GatewayReportRefused || code != "a_newer_refusal" || wait != edgeReportEvery {
+			t.Fatalf("the gateway read %s as %s %s %v", wire, state, code, wait)
+		}
+	})
+}
+
 // End to end, under role pins: a real cell server with the link, and a
 // real gateway whose certificate the data plane's CA signed. The gateway
 // reads the report file and sends it over its link session; the leader
