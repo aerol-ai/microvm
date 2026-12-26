@@ -171,6 +171,14 @@ type auditWriteReq struct {
 	// given (EmitDurableBatch).
 	batch     []SecretAuditEvent
 	batchDone chan auditBatchResult
+	// onceKey, set with durable, is a worker egress record's key
+	// (egressSeenKey): when the writer already wrote a record with that
+	// key, this one is a copy, answered as written and not written (#2290).
+	onceKey string
+	// onceSent is when the worker sent the post (zero: not known). Its key
+	// is kept once written only if the worker may have given up on it
+	// (egressPostMayBeSpilled).
+	onceSent time.Time
 }
 
 // auditBatchResult is an EmitDurableBatch answer: the records as linked.
@@ -266,6 +274,10 @@ type fileAuditSink struct {
 	// egressQuota is the per-sandbox egress evidence budget, applied on the
 	// writer goroutine at every funnel a record can take. nil = unbounded.
 	egressQuota *egressAuditQuota
+	// egressSeen is the keys of the worker egress records written lately,
+	// so a copy that comes later is not written again (#2290). nil keeps
+	// nothing: every copy is written.
+	egressSeen *egressSeen
 	// apiFlood merges and budgets kind "api" records (api_audit_flood.go),
 	// on the writer goroutine next to egressQuota. nil = no flood control.
 	apiFlood *apiFloodControl
@@ -350,6 +362,7 @@ func newFileAuditSinkFrom(auditDir string, opts fileAuditSinkOptions) (*fileAudi
 		spillEnabled:     spillEnabled,
 		bootVerify:       bootVerify,
 		egressQuota:      newEgressAuditQuota(opts.egressRate, opts.egressBurst, opts.egressMarkerDelay),
+		egressSeen:       newEgressSeen(egressSeenMax, egressSeenTTL),
 		apiFlood:         opts.apiFlood,
 		spillVerify:      opts.spillVerify,
 		spillActor:       opts.spillActor,
@@ -692,6 +705,22 @@ func (s *fileAuditSink) Emit(ev SecretAuditEvent) {
 }
 
 func (s *fileAuditSink) EmitDurable(ev SecretAuditEvent) error {
+	return s.emitDurable(ev, "", time.Time{})
+}
+
+// EmitDurableOnce is EmitDurable for a worker's egress record that carries
+// the worker's id: when a record with the same sandbox and id was written
+// lately (its spilled copy, or this post sent before), it answers nil and
+// writes nothing. An id that makes no key (egressSeenKey) is written as
+// EmitDurable writes it. The id is only the key: the record keeps its own
+// event id. sent is when the worker sent the post (zero: not known): the
+// key is kept, once written, only when the worker may have given up on
+// the post and spilled the record (egressPostMayBeSpilled).
+func (s *fileAuditSink) EmitDurableOnce(ev SecretAuditEvent, id string, sent time.Time) error {
+	return s.emitDurable(ev, egressSeenKey(ev.SandboxID, id), sent)
+}
+
+func (s *fileAuditSink) emitDurable(ev SecretAuditEvent, onceKey string, onceSent time.Time) error {
 	if s == nil {
 		return errors.New("secret audit sink unavailable")
 	}
@@ -703,7 +732,7 @@ func (s *fileAuditSink) EmitDurable(ev SecretAuditEvent) error {
 	}
 	// Durable means waiting for a slot when the writer is busy. The read side
 	// keeps Close from closing the channel mid-send without excluding Emit.
-	s.ch <- auditWriteReq{ev: ev, durable: done}
+	s.ch <- auditWriteReq{ev: ev, durable: done, onceKey: onceKey, onceSent: onceSent}
 	s.sendMu.RUnlock()
 	return <-done
 }
@@ -915,11 +944,34 @@ func (s *fileAuditSink) loop() {
 				// durable request below is still in events, at idx.
 				events := make([]SecretAuditEvent, 0, end)
 				idx := make([]int, 0, end)
+				// A worker egress record whose copy was written is answered
+				// here, before the budget, so a copy spends no token (#2290).
+				// A copy waiting in this batch with its first copy gets the
+				// first one's answer.
+				now := time.Now()
+				var firstOf map[string]int
+				var copies [][2]int // queued index of a copy, of its first
 				for i := range end {
-					if queued[i].durable == nil && s.apiFlood.absorb(queued[i].ev) {
+					q := queued[i]
+					if q.durable == nil && s.apiFlood.absorb(q.ev) {
 						continue
 					}
-					events = append(events, queued[i].ev)
+					if q.onceKey != "" && q.durable != nil {
+						if s.egressSeen.has(q.onceKey, now) {
+							auditEgressDuplicateTotal.Add(1)
+							q.durable <- nil
+							continue
+						}
+						if first, ok := firstOf[q.onceKey]; ok {
+							copies = append(copies, [2]int{i, first})
+							continue
+						}
+						if firstOf == nil {
+							firstOf = map[string]int{}
+						}
+						firstOf[q.onceKey] = i
+					}
+					events = append(events, q.ev)
 					idx = append(idx, i)
 				}
 				// The budget decides here, at the funnel, so a record refused
@@ -930,15 +982,39 @@ func (s *fileAuditSink) loop() {
 				if len(kept) > 0 {
 					err = s.writeEventBatch(kept, durable, true)
 				}
+				var answers map[int]error
+				if len(copies) > 0 {
+					answers = make(map[int]error, len(firstOf))
+				}
 				for j, i := range idx {
 					if queued[i].durable == nil {
 						continue
 					}
+					answer := err
 					if suppressed != nil && suppressed[j] {
-						queued[i].durable <- errAuditRateLimited
-					} else {
-						queued[i].durable <- err
+						answer = errAuditRateLimited
 					}
+					queued[i].durable <- answer
+					if key := queued[i].onceKey; key != "" {
+						// Kept only once written: a record whose write
+						// failed is spilled by its worker, and that copy
+						// must then be written. And only when its worker
+						// may have given up on it: a post answered in time
+						// has no spilled copy.
+						if answer == nil && egressPostMayBeSpilled(queued[i].onceSent, time.Now()) {
+							s.egressSeen.add(key, now)
+						}
+						if answers != nil {
+							answers[i] = answer
+						}
+					}
+				}
+				for _, c := range copies {
+					answer := answers[c[1]]
+					if answer == nil {
+						auditEgressDuplicateTotal.Add(1)
+					}
+					queued[c[0]].durable <- answer
 				}
 				queued = queued[end:]
 				// Merges whose one-second window closed are written as soon
@@ -1320,25 +1396,38 @@ func (s *fileAuditSink) drainSpill() bool {
 	br := bufio.NewReaderSize(io.LimitReader(f, max(claimed-start, 0)), 64*1024)
 	var consumed int64
 	batch := make([]SecretAuditEvent, 0, 256)
+	// posted[i]: batch[i]'s line says its post got no answer (#2290).
+	posted := make([]bool, 0, 256)
 	flush := func() bool {
 		if len(batch) == 0 {
 			return true
 		}
+		// A record the ingest already wrote (its post reached the ingest
+		// after the worker gave up on it) is a copy: out before the budget
+		// and the markers, so it spends no token and is not counted as
+		// unverified (#2290).
+		now := time.Now()
+		fresh, keys, copies := s.dropEgressCopies(batch, posted, now)
 		// Worker-spilled records take the same budget as everything else:
 		// the spill file is a path into the log, not around the quota.
-		kept, _ := s.egressQuota.admit(batch)
+		kept, suppressed := s.egressQuota.admit(fresh)
 		// After the budget: a marker counts only records that are written,
 		// and is never refused itself.
-		kept = append(kept, s.unverifiedEgressMarkers(kept, time.Now().UTC())...)
+		kept = append(kept, s.unverifiedEgressMarkers(kept, now.UTC())...)
 		if len(kept) > 0 {
 			if err := s.writeEventBatch(kept, true, false); err != nil {
 				return false
 			}
 		}
+		// Counted and kept only once written: a batch whose write failed
+		// is read again, and its records must then be written.
+		s.markEgressWritten(keys, suppressed, now)
+		auditEgressDuplicateTotal.Add(copies)
 		if err := persistSpillOffset(offsetPath, start+consumed); err != nil {
 			return false
 		}
 		batch = batch[:0]
+		posted = posted[:0]
 		return true
 	}
 	now := time.Now().UTC()
@@ -1349,6 +1438,7 @@ func (s *fileAuditSink) drainSpill() bool {
 			if tooLong {
 				auditSpillMalformedTotal.Add(1)
 				batch = append(batch, spillMalformedGap([]byte("too-long")))
+				posted = append(posted, false)
 				if len(batch) == cap(batch) && !flush() {
 					return false
 				}
@@ -1364,6 +1454,7 @@ func (s *fileAuditSink) drainSpill() bool {
 						ev = s.sanitizeSpillRecordFrom(rec, now, folderSandbox)
 					}
 					batch = append(batch, ev)
+					posted = append(posted, rec.Posted)
 					if len(batch) == cap(batch) && !flush() {
 						return false
 					}

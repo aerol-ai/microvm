@@ -788,6 +788,51 @@ own incarnation, so it never mixes into a later lifetime's history. The
 owner check. It uses only existing fields, so the chain format and older
 verifiers are unchanged.
 
+## One egress record, not two
+
+A WASM worker posts each egress record to the ingest with a 2-second
+timeout, and keeps the record in its spill folder when the post gets no
+answer. A post can time out at the worker and still reach the ingest: the
+ingest was slow to write it (a stalled fsync, a busy writer), or the kernel
+kept sending a closed socket's data. The drain then took the spilled copy
+too, and the log held the record twice.
+
+Now the worker gives the post and the spill line the same id, and sends
+the time it sent the post. The node's audit writer keeps the sandbox and
+id of each record that may have a copy, and does not write a copy that
+comes later. A record may have a copy when its post was written a second
+or more after the worker sent it, or when its spill line says the post got
+no answer. Other records keep no key, so the set stays small.
+
+- `aerolvm_audit_egress_duplicate_total` counts the copies it skipped. A
+  skipped copy leaves no record in the chain: this counter is the only
+  place it shows. A copy takes none of the sandbox's budget, is not counted
+  in an `egress_unverified` record, and the ingest answers it `202`.
+- The sandbox in the key is the one the record's capability names, after
+  the check. So a worker can only skip records of its own sandbox; sending
+  another sandbox's ids, or naming another sandbox on its spill lines,
+  skips nothing.
+- A record is kept only once it is written. When a write fails, the ingest
+  answers `503`, the worker spills the record, and that copy is written.
+- A worker from before this change sends no id. Its copies are written, as
+  before.
+
+Limits. The keys live in memory, for an hour, at most 65,536 of them.
+
+- A sandboxd restart between the two copies lets the second one through.
+- So does a copy that comes more than an hour after the first. The drain
+  lists the worker folders every second and takes one folder's spill per
+  pass of the audit writer, which passes at least once a second. After a
+  stall that made many workers spill at once, on an idle node the last
+  folder waits about a second for each folder ahead of it: 600 folders take
+  about 10 minutes, and an hour covers about 3,500. A worker whose spill
+  write failed writes the record again within 30 seconds, or drops it and
+  reports a gap.
+- Past 65,536 keys the oldest goes first. Each worker that loses the
+  ingest keys only the posts it had in flight (at most 8), then spills
+  without posting for 5 seconds, so this covers a stall across about 8,000
+  workers.
+
 ## Egress records lost (`SandboxdAuditEgressRecordsLost`)
 
 A WASM worker posts each egress record to the node's audit ingest. When

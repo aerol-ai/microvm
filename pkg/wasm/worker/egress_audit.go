@@ -44,6 +44,13 @@ const (
 	// record it answers 5xx ("1") or drops it ("0"), so the ingest counts
 	// only real losses (internal/service auditIngestUnverifiedLostTotal).
 	workerEgressSpillHdr = "X-Aerol-Audit-Spill"
+	// workerEgressEventIDHdr carries the record's event id. A post can
+	// time out here and still reach the ingest; the record then also goes
+	// to the spill with the same id, so sandboxd keeps one copy (#2290).
+	workerEgressEventIDHdr = "X-Aerol-Audit-Event-Id"
+	// workerEgressSentHdr is when the post was sent (Unix microseconds),
+	// so the ingest can tell a post this worker may have given up on.
+	workerEgressSentHdr = "X-Aerol-Audit-Sent"
 	// workerEgressIngestRetry is how long records go straight to the spill
 	// after a post the ingest never answered. A worker that outlives a
 	// sandboxd restart keeps the old port (SB_AUDIT_INGEST_PORT=0 picks a
@@ -77,6 +84,9 @@ type egressAuditJob struct {
 	eventTime                                  time.Time
 	// deniedReason marks a policy denial (H5); empty for a connection made.
 	deniedReason string
+	// eventID is the record's id: the post's header and the spill line
+	// carry the same one. postOrSpillWorkerEgress makes it, once.
+	eventID string
 }
 
 type egressAuditBinding struct {
@@ -200,6 +210,14 @@ func postOrSpillWorkerEgress(job egressAuditJob) {
 	if job.eventTime.IsZero() {
 		job.eventTime = time.Now().UTC()
 	}
+	if job.eventID == "" {
+		// Made here, not on the dial path: one random read per record,
+		// and only for a record that is sent.
+		job.eventID = auditlog.NewEventID(job.node)
+	}
+	// posted: a post went out and got no answer. It may still reach the
+	// ingest, so the spill line says so, and sandboxd keeps its id.
+	posted := false
 	post := job.port != "" && job.capability != ""
 	if post && job.spill != nil && !workerEgressIngestUp(job.port, workerEgressNow()) {
 		// A worker with no spill folder keeps trying each post: it can
@@ -224,6 +242,7 @@ func postOrSpillWorkerEgress(job egressAuditJob) {
 			// No answer at all: the ingest is gone, or on another port.
 			// A 5xx is an answer, about this record only.
 			workerEgressIngestDown.Store(&ingestDown{port: job.port, until: workerEgressNow().Add(workerEgressIngestRetry)})
+			posted = true
 		}
 		workerEgressIPCFail.Add(1)
 	}
@@ -238,6 +257,7 @@ func postOrSpillWorkerEgress(job egressAuditJob) {
 	}
 	job.spill.enqueueRecord(workerEgressSpillRecord{
 		Event: workerEgressAuditEvent{
+			EventID:       job.eventID,
 			Time:          job.eventTime,
 			Actor:         job.node,
 			SandboxID:     sandboxID,
@@ -250,6 +270,7 @@ func postOrSpillWorkerEgress(job egressAuditJob) {
 			IncarnationID: strings.TrimSpace(job.incarnationID),
 		},
 		Capability: strings.TrimSpace(job.capability),
+		Posted:     posted,
 	})
 }
 
@@ -278,6 +299,10 @@ func postWorkerEgressAudit(job egressAuditJob) error {
 	}
 	if job.capability != "" {
 		req.Header.Set(workerEgressCapHdr, job.capability)
+	}
+	if job.eventID != "" {
+		req.Header.Set(workerEgressEventIDHdr, job.eventID)
+		req.Header.Set(workerEgressSentHdr, strconv.FormatInt(time.Now().UnixMicro(), 10))
 	}
 	resp, err := workerEgressHTTP.Do(req)
 	if err != nil {

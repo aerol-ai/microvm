@@ -36,6 +36,7 @@ func newDrainTestSink(t *testing.T) *fileAuditSink {
 		},
 		spillActor:    func() string { return "node-self" },
 		spillOwnerRef: func(sandboxID string) string { return "acct-" + sandboxID },
+		egressSeen:    newEgressSeen(egressSeenMax, egressSeenTTL),
 	}
 }
 

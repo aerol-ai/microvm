@@ -132,6 +132,10 @@ func SpillFileIn(dir string) SpillFile {
 type SpillRecord struct {
 	Event
 	Capability string `json:"capability,omitempty"`
+	// Posted marks a record whose post got no answer: it may have reached
+	// the ingest anyway, so the drain keeps its id against that late copy
+	// (#2290). Not part of the event, so not in its hash.
+	Posted bool `json:"posted,omitempty"`
 }
 
 // Append durable-appends events with no capability (gap markers, daemon-side

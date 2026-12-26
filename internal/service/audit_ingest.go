@@ -31,7 +31,33 @@ const (
 	// (pkg/wasm/worker workerEgressSpillHdr). Workers from before it say
 	// nothing.
 	auditIngestHeaderSpill = "X-Aerol-Audit-Spill"
+	// auditIngestHeaderEventID is the worker's id for the record (pkg/wasm/
+	// worker workerEgressEventIDHdr), the same id its spill line carries if
+	// the post fails. It is only a key against that copy (#2290): the
+	// record keeps an event id this daemon makes. Workers from before it
+	// send none, and their copies are written as before.
+	auditIngestHeaderEventID = "X-Aerol-Audit-Event-Id"
+	// auditIngestHeaderSent is when the worker sent the post, in Unix
+	// microseconds (workerEgressSentHdr): a post written soon after it was
+	// answered in time, so it has no spilled copy and its id is not kept.
+	auditIngestHeaderSent = "X-Aerol-Audit-Sent"
 )
+
+// auditIngestSentAt parses auditIngestHeaderSent; zero when it is missing
+// or not a number, which keeps the record's id as if the post were late.
+func auditIngestSentAt(v string) time.Time {
+	us, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	if err != nil || us <= 0 {
+		return time.Time{}
+	}
+	return time.UnixMicro(us)
+}
+
+// egressOnceSink is a durable sink that skips a copy of a worker egress
+// record it wrote lately (fileAuditSink.EmitDurableOnce).
+type egressOnceSink interface {
+	EmitDurableOnce(ev SecretAuditEvent, id string, sent time.Time) error
+}
 
 var (
 	auditIngestAcceptedTotal = expvar.NewInt("aerolvm_audit_ingest_accepted_total")
@@ -440,7 +466,13 @@ func (ing *auditIngestServer) handleEgress(w http.ResponseWriter, r *http.Reques
 	}
 	_, event.OwnerRef = ing.svc.auditIdentityFor(sandboxID)
 	if durable, ok := sink.(DurableSecretAuditSink); ok {
-		if err := durable.EmitDurable(event); err != nil {
+		emit := durable.EmitDurable
+		if once, ok := sink.(egressOnceSink); ok {
+			id := r.Header.Get(auditIngestHeaderEventID)
+			sent := auditIngestSentAt(r.Header.Get(auditIngestHeaderSent))
+			emit = func(ev SecretAuditEvent) error { return once.EmitDurableOnce(ev, id, sent) }
+		}
+		if err := emit(event); err != nil {
 			if errors.Is(err, errAuditRateLimited) {
 				// Over the per-sandbox budget. Terminal for the worker: the
 				// daemon has already counted this record toward the
