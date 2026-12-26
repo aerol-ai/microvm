@@ -1,9 +1,11 @@
 package wasm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/aerol-ai/microvm/pkg/hostproc"
+	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/mounts"
 	"github.com/aerol-ai/microvm/pkg/wasm/worker"
 )
@@ -192,4 +195,119 @@ func shareGID() int {
 		return g
 	}
 	return 4242
+}
+
+// TestSplitRefusesAWorkerSingleStarted (#2341): after a switch to privilege
+// mode split, a record of a worker privilege mode single started (its
+// socket in the run dir) is refused: counted, said, removed, and the
+// sandbox is restored in split. A record split wrote, by any release, is
+// never taken for one, nor is any record in single mode.
+func TestSplitRefusesAWorkerSingleStarted(t *testing.T) {
+	bucket := residentBucketID("", "dig", 128)
+	slot := "0123456789abcdef0123456789abcdef"
+	for _, tc := range []struct {
+		name    string
+		split   bool
+		rec     func(d *Driver) instanceRecord
+		refused bool
+	}{
+		{name: "single's own worker", split: true, refused: true, rec: func(d *Driver) instanceRecord {
+			return instanceRecord{Socket: filepath.Join(d.cfg.RunDir, socketsDirName, "sb-1.sock"), WorkerKey: "sb-1"}
+		}},
+		{name: "single's resident host", split: true, refused: true, rec: func(d *Driver) instanceRecord {
+			return instanceRecord{Socket: filepath.Join(d.cfg.RunDir, "resident", bucket+".sock"), WorkerKey: bucket, Resident: true}
+		}},
+		{name: "single's warm slot", split: true, refused: true, rec: func(d *Driver) instanceRecord {
+			return instanceRecord{Socket: filepath.Join(d.cfg.RunDir, "pool", "dig", slot, "worker.sock"), WorkerKey: slot, WarmPool: true}
+		}},
+		{name: "single's worker of a release with its socket in /work", split: true, refused: true, rec: func(d *Driver) instanceRecord {
+			return instanceRecord{Socket: d.legacyWorkerSocketPath("sb-1"), WorkerKey: "sb-1"}
+		}},
+		{name: "split's own worker, a record with nothing new in it", split: true, rec: func(d *Driver) instanceRecord {
+			return instanceRecord{Socket: d.workerSocketPath("sb-1"), WorkerKey: "sb-1"}
+		}},
+		{name: "split's resident host", split: true, rec: func(d *Driver) instanceRecord {
+			return instanceRecord{Socket: d.residentSocketPath(bucket, 0), WorkerKey: d.residentHostKey(bucket, 0), Resident: true}
+		}},
+		{name: "a socket in neither folder is unusable, not a change", split: true, rec: func(*Driver) instanceRecord {
+			return instanceRecord{Socket: "/elsewhere/sb-1.sock", WorkerKey: "sb-1"}
+		}},
+		{name: "in single, single's own worker is single's", rec: func(d *Driver) instanceRecord {
+			return instanceRecord{Socket: d.workerSocketPath("sb-1"), WorkerKey: "sb-1"}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var d *Driver
+			if tc.split {
+				d, _, _, _ = splitDriver(t)
+			} else {
+				d, _, _, _ = adoptDriver(t, true)
+			}
+			var logs bytes.Buffer
+			d.logger = slog.New(slog.NewTextHandler(&logs, nil))
+			if err := d.ensureHostDirs(); err != nil {
+				t.Fatal(err)
+			}
+			rec := tc.rec(d)
+			rec.SandboxID = "sb-1"
+			path := d.instanceRecordPath("sb-1")
+			if err := writeFileAtomic(path, rec); err != nil {
+				t.Fatal(err)
+			}
+			before := adoptModeChangedTotal.Value()
+			_, _, ok := d.readInstanceRecord("sb-1")
+			counted := adoptModeChangedTotal.Value() - before
+			_, statErr := os.Stat(path)
+			said := strings.Contains(logs.String(), "wasm adopt refused: the privilege mode changed")
+			if tc.refused {
+				if ok || counted != 1 || !errors.Is(statErr, os.ErrNotExist) || !said ||
+					!strings.Contains(logs.String(), "sandbox_id=sb-1") || !strings.Contains(logs.String(), "socket="+rec.Socket) {
+					t.Fatalf("ok %v counted %d record %v said %v: %s", ok, counted, statErr, said, logs.String())
+				}
+				// The record is gone, so the next sandboxd start does not
+				// count the sandbox again.
+				if _, _, ok := d.readInstanceRecord("sb-1"); ok || adoptModeChangedTotal.Value()-before != 1 {
+					t.Fatal("counted twice")
+				}
+				// AdoptSandbox refuses it, and the caller restores it.
+				if err := writeFileAtomic(path, rec); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := d.AdoptSandbox(context.Background(), &models.Sandbox{ID: "sb-1"}, nil); !errors.Is(err, ErrNotAdopted) {
+					t.Fatalf("AdoptSandbox: %v", err)
+				}
+				return
+			}
+			if counted != 0 || said {
+				t.Fatalf("counted %d said %v: %s", counted, said, logs.String())
+			}
+		})
+	}
+}
+
+// TestRefuseModeChangedRecordNotRemoved: a record that cannot be removed
+// is said, and the sandbox is still refused.
+func TestRefuseModeChangedRecordNotRemoved(t *testing.T) {
+	d, _, _, _ := splitDriver(t)
+	var logs bytes.Buffer
+	d.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	// A folder at the record's name: os.Remove fails on a folder that is
+	// not empty.
+	path := filepath.Join(t.TempDir(), "sb-1.json")
+	if err := os.MkdirAll(filepath.Join(path, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d.refuseModeChanged(path, instanceRecord{SandboxID: "sb-1", Socket: "/run/s.sock"})
+	if !strings.Contains(logs.String(), "was not removed") || !strings.Contains(logs.String(), "wasm adopt refused") {
+		t.Fatalf("logs: %s", logs.String())
+	}
+	d.logger = nil
+	d.refuseModeChanged(path, instanceRecord{SandboxID: "sb-1"})
+	if d.startedBySingle(instanceRecord{}) {
+		t.Fatal("a record with no socket")
+	}
+	d.cfg.RunDir = ""
+	if d.startedBySingle(instanceRecord{Socket: "/run/s.sock"}) {
+		t.Fatal("no run dir")
+	}
 }
