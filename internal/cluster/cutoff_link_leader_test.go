@@ -42,8 +42,8 @@ func TestCutoffLinkOldGenerationShare(t *testing.T) {
 		{"held, no creates", LinkCutoffHeld{}, true, false, "old_generation_return"},
 		{"returned, no creates", LinkCutoffHeld{Returned: true}, false, true, "old_generation_ack"},
 		{"held, with creates", LinkCutoffHeld{Made: 1}, false, false, "old_generation_kept"},
-		{"returned, with its records", LinkCutoffHeld{Returned: true, Made: 1, Records: []CutoffShareRecord{
-			{SandboxID: "sb-1", IncarnationID: "inc-1", WorkerID: "w1", Amount: csAmount(1, 1000, 1024)}}}, false, false, "old_generation_kept"},
+		{"returned, with its records", LinkCutoffHeld{Returned: true, Made: 1, Records: csRecords(t,
+			CutoffShareRecord{SandboxID: "sb-1", IncarnationID: "inc-1", WorkerID: "w1", Amount: csAmount(1, 1000, 1024)})}, false, false, "old_generation_kept"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRestoredCLRig(t)

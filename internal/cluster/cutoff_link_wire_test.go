@@ -74,7 +74,7 @@ func TestCutoffRecordsGoOnlyToTheLeader(t *testing.T) {
 			h.mu.Lock()
 			st := h.st
 			st.Returned = true
-			st.Records = []CutoffShareRecord{{SandboxID: "sb-1", IncarnationID: "inc-1", WorkerID: "w1", Amount: csAmount(1, 1000, 1024)}}
+			st.Records = csRecords(t, CutoffShareRecord{SandboxID: "sb-1", IncarnationID: "inc-1", WorkerID: "w1", Amount: csAmount(1, 1000, 1024)})
 			err := h.saveLocked(st)
 			h.mu.Unlock()
 			if err != nil {
@@ -103,8 +103,8 @@ func TestCutoffRecordsGoOnlyToTheLeader(t *testing.T) {
 			if last.Held == nil || last.Held.Made != 1 || !last.Held.Returned {
 				t.Fatalf("the report does not name the returned share: %+v", last.Held)
 			}
-			if got := len(last.Held.Records) == 1; got != tc.records {
-				t.Fatalf("records sent to %s: %v, want %v", tc.node, last.Held.Records, tc.records)
+			if got := last.Held.Records.Len() == 1; got != tc.records {
+				t.Fatalf("records sent to %s: %v, want %v", tc.node, last.Held.Records.Items(), tc.records)
 			}
 		})
 	}

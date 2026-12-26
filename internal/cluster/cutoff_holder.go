@@ -16,9 +16,10 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"slices"
 	"sync"
 	"time"
+
+	"github.com/aerol-ai/microvm/internal/cutoffheld"
 )
 
 // The gateway's cut-off holder (the cut-off design note, 2.2 and 2.3).
@@ -78,8 +79,10 @@ type cutoffShareState struct {
 	// Final marks a return on shutdown.
 	Final bool `json:"final,omitempty"`
 	// Records are the creates made from Share (none until cut-off creates
-	// exist).
-	Records []CutoffShareRecord `json:"records,omitempty"`
+	// exist). Only cutoffheld's Add grows it, and Add refuses every create
+	// until the cell can account for old-generation shares, so no code in
+	// this package can write a create to a held share.
+	Records cutoffheld.Records[CutoffShareRecord] `json:"records,omitzero"`
 	// Last is the highest share this holder took. A share at or below it
 	// is never taken again.
 	Last *cutoffShareMark `json:"last,omitempty"`
@@ -222,9 +225,9 @@ func (h *cutoffHolder) report(toLeader bool) *LinkCutoffReport {
 	r := &LinkCutoffReport{HolderID: h.id, OptedOut: h.optedOut || h.stopping, Build: h.build}
 	if s := h.st.Share; s != nil {
 		r.Held = &LinkCutoffHeld{Generation: s.Generation, GrantID: s.GrantID, ShareSeq: s.ShareSeq,
-			Returned: h.st.Returned, Final: h.st.Final, Made: len(h.st.Records)}
+			Returned: h.st.Returned, Final: h.st.Final, Made: h.st.Records.Len()}
 		if toLeader && h.st.Returned {
-			r.Held.Records = append([]CutoffShareRecord(nil), h.st.Records...)
+			r.Held.Records = h.st.Records
 		}
 	}
 	return r
@@ -297,7 +300,7 @@ func (h *cutoffHolder) takeShareLocked(s LinkCutoffShare) {
 	if !cutoffShareAbove(mark, h.st.Last) {
 		return
 	}
-	if len(h.st.Records) > 0 {
+	if h.st.Records.Len() > 0 {
 		// Creates made from the share held are reported only with it:
 		// it goes once its return is acked, never under a new share.
 		return
@@ -372,37 +375,6 @@ func (h *cutoffHolder) namesShareLocked(ref CutoffShareRef) bool {
 	cur := h.st.Share
 	return ref.HolderID == h.id && cur != nil && cur.ShareSeq == ref.ShareSeq &&
 		(ref.Generation == "" || ref.Generation == cur.Generation)
-}
-
-// cutoffOldGenerationAccounting says the cell can account for creates
-// made from a share of an older cell generation (10.1). With it, the FSM
-// keeps such a share by (generation, holder, share_seq), counts its whole
-// amount in unknown, and settles each record through the restore flow
-// (the cut-off note, 14.2).
-//
-// It is false. This build's leader never acks an old-generation share
-// that has creates: the gateway keeps it, and the cell does not count it
-// (cutoffLinkLeader.oldShareLocked). That is safe only while no create is
-// ever written to a held share. The gateway part (PR D) writes the first
-// one, so it must build the accounting and turn this on.
-// TestCutoffRecordsWaitForOldGenerationAccounting fails when this changes,
-// and it fails if a create reaches a share any other way.
-const cutoffOldGenerationAccounting = false
-
-// errCutoffRecordsNeedAccounting refuses a create on a held share while
-// the cell cannot account for one made under an older generation.
-var errCutoffRecordsNeedAccounting = errors.New("cut-off holder: no create is written to a share before the cell accounts for old-generation shares (cut-off note 10.1, 14.2)")
-
-// addRecordLocked is the one place a create made from the held share is
-// written to it. It refuses every create until the old-generation
-// accounting exists. PR D adds the spend rules (2.3) here.
-func (h *cutoffHolder) addRecordLocked(rec CutoffShareRecord) error {
-	if !cutoffOldGenerationAccounting {
-		return errCutoffRecordsNeedAccounting
-	}
-	st := h.st
-	st.Records = append(slices.Clone(st.Records), rec)
-	return h.saveLocked(st)
 }
 
 // shutdownReturn returns the held share on SIGTERM and waits, at most

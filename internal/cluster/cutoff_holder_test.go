@@ -1,14 +1,12 @@
 package cluster
 
 import (
+	"encoding/json"
 	"errors"
-	"go/ast"
-	"go/parser"
-	"go/token"
-	"path/filepath"
-	"slices"
-	"strings"
+	"reflect"
 	"testing"
+
+	"github.com/aerol-ai/microvm/internal/cutoffheld"
 )
 
 // holderTake hands h an answer as the leader's, on its own session.
@@ -65,11 +63,16 @@ func TestCutoffHolderRefsNameTheGeneration(t *testing.T) {
 // cell can account for one held from before a restore (10.1, 14.2). This
 // build's leader never acks such a share once it has creates, and never
 // counts it. The gateway part (PR D) writes the first create, so it must
-// build that accounting first. This test fails if the switch is turned
-// on, or if any code other than addRecordLocked writes a create.
+// build that accounting first.
+//
+// The compiler keeps the rule. A held share's creates live in a
+// cutoffheld.Records, whose only writer is its Add, and Add refuses while
+// cutoffheld.Accounting is false. This test fails if the switch is turned
+// on, if a create lands on a held share anyway, or if a struct that
+// carries a held share's creates keeps them as any other type.
 func TestCutoffRecordsWaitForOldGenerationAccounting(t *testing.T) {
-	if cutoffOldGenerationAccounting {
-		t.Fatal("cutoffOldGenerationAccounting is on. Turn it on only with the old-generation accounting " +
+	if cutoffheld.Accounting {
+		t.Fatal("cutoffheld.Accounting is on. Turn it on only with the old-generation accounting " +
 			"(cut-off note 10.1 and 14.2): the FSM keeps a share from before a restore by generation, holder " +
 			"and share_seq, counts its amount in unknown, and settles its records through the restore flow, " +
 			"and the leader's oldShareLocked acks it with an op. Then replace this test with tests of that.")
@@ -83,105 +86,77 @@ func TestCutoffRecordsWaitForOldGenerationAccounting(t *testing.T) {
 	holderTake(h, &LinkCutoffAnswer{Share: &LinkCutoffShare{CutoffShare: CutoffShare{HolderID: h.id, GrantID: 2, ShareSeq: 7},
 		Generation: b, LifeSeconds: 600}})
 	h.mu.Lock()
-	err = h.addRecordLocked(CutoffShareRecord{SandboxID: "sb-1", IncarnationID: "inc-1", WorkerID: "w1", Amount: csAmount(1, 1000, 1024)})
+	_, err = h.st.Records.Add(CutoffShareRecord{SandboxID: "sb-1", IncarnationID: "inc-1", WorkerID: "w1", Amount: csAmount(1, 1000, 1024)})
 	h.mu.Unlock()
-	if !errors.Is(err, errCutoffRecordsNeedAccounting) {
-		t.Fatalf("addRecordLocked = %v, want %v", err, errCutoffRecordsNeedAccounting)
+	if !errors.Is(err, cutoffheld.ErrNeedAccounting) {
+		t.Fatalf("adding a create to the held share = %v, want %v", err, cutoffheld.ErrNeedAccounting)
 	}
-	if st := h.state(); len(st.Records) != 0 || st.Share == nil {
+	if st := h.state(); st.Records.Len() != 0 || st.Share == nil {
 		t.Fatalf("the refused create changed the share: %+v", st)
 	}
 	again, err := openCutoffHolder(dir, false, func() string { return b }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st := again.state(); len(st.Records) != 0 {
+	if st := again.state(); st.Records.Len() != 0 {
 		t.Fatalf("the refused create reached the disk: %+v", st)
 	}
 
-	// The only writers of any Records field in this package. A create on
-	// a held share goes through addRecordLocked; report copies the
-	// records onto the wire, and ackLocked into the ack op.
-	want := []string{"cutoff_holder.go:addRecordLocked", "cutoff_holder.go:report", "cutoff_link_leader.go:ackLocked"}
-	if got := cutoffRecordsWriters(t); !slices.Equal(got, want) {
-		t.Fatalf("the functions that write a Records field are %v, want %v. A create written to a held share must go "+
-			"through addRecordLocked, which waits for the old-generation accounting. A function that writes another "+
-			"struct's Records belongs in this list.", got, want)
+	// Each place a held share's creates are kept: the holder's state file
+	// and the report on the wire. A field that keeps them as anything but a
+	// cutoffheld.Records would let code in this package write one.
+	want := reflect.TypeFor[cutoffheld.Records[CutoffShareRecord]]()
+	for _, typ := range []reflect.Type{reflect.TypeFor[cutoffShareState](), reflect.TypeFor[LinkCutoffHeld]()} {
+		if f, ok := typ.FieldByName("Records"); !ok || f.Type != want {
+			t.Errorf("%s.Records is not a %s", typ.Name(), want)
+		}
+		for i := range typ.NumField() {
+			f := typ.Field(i)
+			if f.Type != want && keepsCutoffRecords(f.Type, want, map[reflect.Type]bool{}) {
+				t.Errorf("%s.%s keeps creates as %s, not as %s. A create could then be written to a held share without "+
+					"cutoffheld's Add, which waits for the old-generation accounting.", typ.Name(), f.Name, f.Type, want)
+			}
+		}
 	}
 }
 
-// cutoffRecordsWriters lists, as file:func, the functions in this
-// package's non-test files that assign to a Records field, or set one in
-// a composite literal.
-func cutoffRecordsWriters(t *testing.T) []string {
+// keepsCutoffRecords reports whether a value of type t can hold a
+// CutoffShareRecord outside a cutoffheld.Records (want): the record
+// itself, or one inside a slice, array, map, pointer, channel or struct.
+func keepsCutoffRecords(t, want reflect.Type, seen map[reflect.Type]bool) bool {
+	if t == want || seen[t] {
+		return false
+	}
+	seen[t] = true
+	if t == reflect.TypeFor[CutoffShareRecord]() {
+		return true
+	}
+	switch t.Kind() {
+	case reflect.Slice, reflect.Array, reflect.Pointer, reflect.Chan:
+		return keepsCutoffRecords(t.Elem(), want, seen)
+	case reflect.Map:
+		return keepsCutoffRecords(t.Key(), want, seen) || keepsCutoffRecords(t.Elem(), want, seen)
+	case reflect.Struct:
+		for i := range t.NumField() {
+			if keepsCutoffRecords(t.Field(i).Type, want, seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// csRecords is a held share's creates as a state file or a report carries
+// them. A test cannot add one any other way: cutoffheld's Add refuses.
+func csRecords(t *testing.T, recs ...CutoffShareRecord) cutoffheld.Records[CutoffShareRecord] {
 	t.Helper()
-	names, err := filepath.Glob("*.go")
+	b, err := json.Marshal(recs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fset := token.NewFileSet()
-	seen := map[string]bool{}
-	for _, name := range names {
-		if strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		f, err := parser.ParseFile(fset, name, nil, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, d := range f.Decls {
-			fd, ok := d.(*ast.FuncDecl)
-			if !ok || fd.Body == nil {
-				continue
-			}
-			where := name + ":" + fd.Name.Name
-			ast.Inspect(fd.Body, func(n ast.Node) bool {
-				switch n := n.(type) {
-				case *ast.AssignStmt:
-					for _, lhs := range n.Lhs {
-						if writesRecordsField(lhs) {
-							seen[where] = true
-						}
-					}
-				case *ast.IncDecStmt:
-					if writesRecordsField(n.X) {
-						seen[where] = true
-					}
-				case *ast.KeyValueExpr:
-					if id, ok := n.Key.(*ast.Ident); ok && id.Name == "Records" {
-						seen[where] = true
-					}
-				}
-				return true
-			})
-		}
+	var out cutoffheld.Records[CutoffShareRecord]
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
 	}
-	out := make([]string, 0, len(seen))
-	for w := range seen {
-		out = append(out, w)
-	}
-	slices.Sort(out)
 	return out
-}
-
-// writesRecordsField reports whether an assignment to e writes into a
-// Records field: x.Records, x.Records[i], x.Records[i].f and the like.
-func writesRecordsField(e ast.Expr) bool {
-	for {
-		switch x := e.(type) {
-		case *ast.SelectorExpr:
-			if x.Sel.Name == "Records" {
-				return true
-			}
-			e = x.X
-		case *ast.IndexExpr:
-			e = x.X
-		case *ast.StarExpr:
-			e = x.X
-		case *ast.ParenExpr:
-			e = x.X
-		default:
-			return false
-		}
-	}
 }

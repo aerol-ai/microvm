@@ -259,7 +259,7 @@ func (l *cutoffLinkLeader) answer(gw string, r LinkCutoffReport) *LinkCutoffAnsw
 			// Only a report with every record: a gateway whose view names
 			// another leader sends none, and an ack without them would
 			// drop its creates from U.
-			if len(held.Records) == held.Made {
+			if held.Records.Len() == held.Made {
 				l.ackLocked(r)
 			}
 		} else if held.Generation == v.generation {
@@ -308,12 +308,12 @@ func (l *cutoffLinkLeader) answer(gw string, r LinkCutoffReport) *LinkCutoffAnsw
 //   - Creates: left with its gateway, which keeps it while it has records
 //     (takeShareLocked), and not counted. The cell cannot account for such
 //     a share yet, so no build writes a create to a share
-//     (cutoffOldGenerationAccounting). It is logged once per term.
+//     (cutoffheld.Accounting). It is logged once per term.
 func (l *cutoffLinkLeader) oldShareLocked(r LinkCutoffReport, seen *cutoffHolderSeen, ans *LinkCutoffAnswer) {
 	held := r.Held
 	ref := &CutoffShareRef{HolderID: r.HolderID, ShareSeq: held.ShareSeq, Generation: held.Generation}
 	switch {
-	case held.Made > 0 || len(held.Records) > 0:
+	case held.Made > 0 || held.Records.Len() > 0:
 		if !seen.oldKept {
 			seen.oldKept = true
 			cutoffLinkProposals.Add("old_generation_kept", 1)
@@ -496,7 +496,7 @@ func (l *cutoffLinkLeader) ackLocked(r LinkCutoffReport) {
 		return
 	}
 	l.proposeLocked("ack", opAckCutoffShare, CutoffShareCommand{HolderID: r.HolderID, ShareSeq: ref.ShareSeq,
-		Records: append([]CutoffShareRecord(nil), r.Held.Records...)})
+		Records: r.Held.Records.Items()})
 }
 
 // proposeLocked proposes one op for a holder, in the background: a sync
