@@ -586,8 +586,11 @@ the ids machine images give login users, 1000 to 60000 (UID_MIN and
 UID_MAX in /etc/login.defs on Debian, Ubuntu, Amazon Linux and Fedora),
 and root's 0. It also refuses an id another process in the pod or on the
 node runs as: the WASM workers' 61000 (config.DefaultWasmWorkerID, which
-sandboxd refuses even with WASM off), Kubernetes' nonroot 65532 and
-nobody's 65534 (other pods run as them), and worker.firecracker.jailerUID
+sandboxd refuses even with WASM off), sandboxd's own 65531 in privilege
+mode split (rootd.DefaultAgentUID; the root helper refuses it too, and
+the chart refuses it in every mode so a change of mode cannot make it
+clash), Kubernetes' nonroot 65532 and nobody's 65534 (other pods run as
+them), and worker.firecracker.jailerUID
 when Firecracker is on (every VM runs as it). And an id no process can
 have: past 4294967294 ((uid_t)-1 is "leave the id"). A number from a
 values file is a float64 to Helm: it is printed as a whole number first,
@@ -614,6 +617,9 @@ and anything that is not one is refused. */ -}}
 {{- end }}
 {{- if eq $n 61000 }}
 {{- fail "worker.isolate.jailUID 61000 is the WASM workers' uid, which sandboxd refuses for the V8 jail even with WASM off: an escape from either runtime could read the other's processes. Use another id, such as the default 61001" }}
+{{- end }}
+{{- if eq $n 65531 }}
+{{- fail "worker.isolate.jailUID 65531 is the user sandboxd runs as in privilege mode split: an escaped workerd would run as sandboxd, and could read every file it keeps. Use another id, such as the default 61001" }}
 {{- end }}
 {{- if or (eq $n 65532) (eq $n 65534) }}
 {{- fail (printf "worker.isolate.jailUID %s is %s, which other pods' processes run as: they could read every V8 sandbox's open files. Use an id no one on the node uses, such as the default 61001" $s (ternary "Kubernetes' nonroot user" "nobody" (eq $n 65532))) }}

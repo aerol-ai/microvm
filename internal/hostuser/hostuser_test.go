@@ -1,6 +1,7 @@
 package hostuser
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -164,6 +165,139 @@ func TestFindUserAndHasGroup(t *testing.T) {
 	}
 	if HostFiles() != (Files{Users: "/etc/passwd", Groups: "/etc/group"}) {
 		t.Fatalf("HostFiles = %+v", HostFiles())
+	}
+}
+
+// vmUsers and vmGroups are a VM install.sh set up in privilege mode split:
+// sandboxd with a group of its own and the socket and WASM groups, the
+// egress gateway's user, and the V8 jail's.
+var (
+	vmUsers = []string{
+		"sandboxd:x:65531:65531::/var/lib/sandboxd:/usr/sbin/nologin",
+		"aerolvm-egress:x:996:996::/nonexistent:/usr/sbin/nologin",
+		"sandboxd-isolate:x:61001:61001::/nonexistent:/usr/sbin/nologin",
+		"lost:x:997:4242::/nonexistent:/usr/sbin/nologin",
+		"big:x:3000000000:4343::/nonexistent:/usr/sbin/nologin",
+	}
+	vmGroups = []string{
+		"sandboxd:x:65531:",
+		"aerolvm:x:988:sandboxd",
+		"aerolvm-wasm:x:61000:sandboxd,other",
+		"aerolvm-egress:x:996:",
+		"sandboxd-isolate:x:61001:",
+		"also-sandboxd:x:65531:",
+		"bigs:x:4344:big",
+	}
+)
+
+// TestOtherNames: a uid or gid that another named user or group has is
+// named, and so is each other user in the group at gid, by its primary gid
+// or the group's list (#2363 review); no entry, or the jail's own name, is
+// none. byUID only when a user is at the uid.
+func TestOtherNames(t *testing.T) {
+	vm, err := Read(writeFiles(t, vmUsers, vmGroups))
+	if err != nil {
+		t.Fatal(err)
+	}
+	jail := "sandboxd-isolate:x:61001:61001::/nonexistent:/usr/sbin/nologin"
+	// X1: another user's primary group is the jail's.
+	primary, err := Read(writeFiles(t, []string{jail, "aerolvm-egress:x:996:61001::/nonexistent:/usr/sbin/nologin"},
+		[]string{"sandboxd-isolate:x:61001:aerolvm-egress,sandboxd-isolate"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// X2: the jail's group lists another user.
+	listed, err := Read(writeFiles(t, []string{jail, "aerolvm-egress:x:996:996::/nonexistent:/usr/sbin/nologin"},
+		[]string{"aerolvm-egress:x:996:", "sandboxd-isolate:x:61001:aerolvm-egress"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		db        DB
+		uid, gid  int
+		want      []string
+		wantByUID bool
+	}{
+		{"the jail's own", vm, 61001, 61001, nil, false},
+		{"no entry", vm, 61500, 61500, nil, false},
+		{"the egress gateway's", vm, 996, 996, []string{"uid 996 is the user aerolvm-egress", "gid 996 is the aerolvm-egress group"}, true},
+		{"its own uid, another's gid", vm, 61001, 61000, []string{"gid 61000 is the aerolvm-wasm group",
+			"the aerolvm-wasm group (gid 61000) lists the user other", "the aerolvm-wasm group (gid 61000) lists the user sandboxd"}, false},
+		{"a gid with two names", vm, 61001, 65531, []string{"gid 65531 is the sandboxd group", "gid 65531 is the also-sandboxd group",
+			"gid 65531 is the primary group of the user sandboxd"}, false},
+		{"another user's primary group", primary, 61001, 61001, []string{"gid 61001 is the primary group of the user aerolvm-egress"}, false},
+		{"another user in the jail's group", listed, 61001, 61001, []string{"the sandboxd-isolate group (gid 61001) lists the user aerolvm-egress"}, false},
+		{"another user's uid: its group is not named twice", primary, 996, 61001, []string{"uid 996 is the user aerolvm-egress"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, byUID := tc.db.OtherNames(tc.uid, tc.gid, V8JailName)
+			if !slices.Equal(got, tc.want) || byUID != tc.wantByUID {
+				t.Fatalf("OtherNames(%d, %d) = %q, %v; want %q, %v", tc.uid, tc.gid, got, byUID, tc.want, tc.wantByUID)
+			}
+		})
+	}
+}
+
+// TestOtherNamesHarm: signal and trace need a uid; a gid alone reaches the
+// group's files and the V8 run folders open to it.
+func TestOtherNamesHarm(t *testing.T) {
+	if h := OtherNamesHarm(true); !strings.Contains(h, "signal and trace") {
+		t.Fatalf("by uid: %q", h)
+	}
+	if h := OtherNamesHarm(false); strings.Contains(h, "signal") || !strings.Contains(h, "read its group's files") {
+		t.Fatalf("by gid only: %q", h)
+	}
+}
+
+// TestGroupsOf: a user's groups are its primary group, named when the
+// group file has it, and each group that lists it; other users' are not.
+func TestGroupsOf(t *testing.T) {
+	db, err := Read(writeFiles(t, vmUsers, vmGroups))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[int]Membership{
+		65531: {Words: "the sandboxd group, the primary group of the user sandboxd", User: "sandboxd", Group: "sandboxd"},
+		988:   {Words: "the aerolvm group, which the user sandboxd is in", User: "sandboxd", Group: "aerolvm", Listed: true},
+		61000: {Words: "the aerolvm-wasm group, which the user sandboxd is in", User: "sandboxd", Group: "aerolvm-wasm", Listed: true},
+	}
+	if got := db.GroupsOf(65531); !maps.Equal(got, want) {
+		t.Fatalf("GroupsOf(65531) = %+v, want %+v", got, want)
+	}
+	if got := db.GroupsOf(997); !maps.Equal(got, map[int]Membership{4242: {Words: "gid 4242, the primary group of the user lost", User: "lost"}}) {
+		t.Fatalf("GroupsOf(997) = %+v", got)
+	}
+	if got := db.GroupsOf(12345); len(got) != 0 {
+		t.Fatalf("GroupsOf of a uid with no entry = %+v", got)
+	}
+	// A uid past MaxInt32 is still that user's, never a wrapped one.
+	if got := db.GroupsOf(3000000000); !maps.Equal(got, map[int]Membership{
+		4343: {Words: "gid 4343, the primary group of the user big", User: "big"},
+		4344: {Words: "the bigs group, which the user big is in", User: "big", Group: "bigs", Listed: true},
+	}) {
+		t.Fatalf("GroupsOf(3000000000) = %+v", got)
+	}
+	// A group that is both the primary one and lists the user is its
+	// primary group: it cannot be left with gpasswd.
+	both, err := Read(writeFiles(t, []string{"sandboxd:x:65531:65531::/:/usr/sbin/nologin"}, []string{"sandboxd:x:65531:sandboxd"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := both.GroupsOf(65531)[65531]; got.Listed || got.Group != "sandboxd" {
+		t.Fatalf("a primary group that also lists the user: %+v", got)
+	}
+}
+
+// TestV8JailNameIsTheInstallers: the name the jail checks allow is the one
+// install.sh gives the jail's user and group.
+func TestV8JailNameIsTheInstallers(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "scripts", "install.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "\nISOLATE_JAIL_USER=\""+V8JailName+"\"\n") {
+		t.Fatalf("scripts/install.sh does not set ISOLATE_JAIL_USER=%q", V8JailName)
 	}
 }
 
