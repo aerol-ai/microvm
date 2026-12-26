@@ -66,7 +66,7 @@ The chart's `templates/operator.yaml` names every one:
 - **Cluster-wide, read only:** Nodes, ServiceCIDRs, Karpenter NodeClaims (and delete one, to hand back a machine it emptied).
 - **Cluster-wide:** create TokenReviews, to check which pod is asking to join.
 - **In `default`:** read the `kubernetes` Service and its EndpointSlice, to keep sandboxes away from the API server.
-- **In external-CA mode only:** create and delete cert-manager `Certificate` objects in its two namespaces, one per node. On a control-only cell, also read its node `Issuer`, and update a `Certificate`'s status to have it signed again once the orchestrator's sub-CA is renewed ([below](#renew-the-orchestrators-sub-ca)).
+- **In external-CA mode only:** create and delete cert-manager `Certificate` objects in its two namespaces, one per node. On a control-only cell, also read its node `Issuer` to find the Secret it signs with, where the operator makes the orchestrator sub-CA's first key ([below](#the-sub-cas-first-key)), and update a `Certificate`'s status to have it signed again once the orchestrator's sub-CA is renewed ([below](#renew-the-orchestrators-sub-ca)).
 - **With `cluster.orchestrator.remote.subCAIssuerRef` only:** list and create cert-manager `CertificateRequest` objects, one per sub-CA renewal.
 - **In enterprise mode only:** open a port-forward to a pod in its own namespace, to make its own API token on a server ([below](#turn-on-enterprise-mode)).
 - **In [pod mode](/kubernetes/pod-mode/) only, in the sandbox namespace:** get, list and delete pods (to remove a lost worker's sandbox pods); create ConfigMaps, and get and update the one that holds the cell's CA; with NetworkPolicy on, manage NetworkPolicies (one gateway policy per worker).
@@ -244,7 +244,7 @@ Check these before you install, and again once the cell runs:
 The `Enrolled` condition on the `AerolCluster` shows how far the trade got:
 
 1. **`Reserved`**: Aerol is still setting up. The operator asks again later.
-2. **`CSRHandedOut`**: the cell has made the sub-CA's key, and its request (a CSR) is here. The operator checks that the CSR asks only for what an orchestrator sub-CA needs: a CA with path length 0, key usage digital signature, certificate sign and CRL sign, server and client authentication only, and no name limits. Then your root signs it:
+2. **`CSRHandedOut`**: the cell has made the sub-CA's key ([how](#the-sub-cas-first-key)), and its request (a CSR) is here. The operator checks that the CSR asks only for what an orchestrator sub-CA needs: a CA with path length 0, key usage digital signature, certificate sign and CRL sign, server and client authentication only, and no name limits. Then your root signs it:
    - With `subCAIssuerRef` set, through one cert-manager `CertificateRequest`. Your approver, such as approver-policy, or a person must approve it.
    - Otherwise, or if the issuer refuses, a person signs. The CSR waits in the Secret `<cluster>-sub-ca-enrollment` under `csr.pem`, and a `SubCAEnrollmentNeedsSigning` Warning event says what to sign. Put the signed PEM certificate there under `signed.pem`, followed by any CA between it and your root.
 
@@ -262,6 +262,20 @@ If the service refuses the token (it is wrong, replaced, or the reservation ran 
 cert-manager's CA issuer cannot set a path length. The operator takes a sub-CA with none, with a Warning event and a note on the condition: the role pins still keep it from signing a gateway or a worker.
 
 If the trade carries an acme-dns login for your edge name, the operator writes it to the Secret `edge.acmeDNS.loginSecret` names, or to `aerolvm-acme-dns-login` when it names none. The edge uses the login only with `edge.acmeDNS` on, from the Secret its `loginSecret` names. The operator never overwrites a Secret of that name, or `<cluster>-enrollment`, that it did not make. The token, the credential and the login never show in the status or in an event.
+
+### The sub-CA's first key
+
+The orchestrator's cell makes the sub-CA's key itself, before its first server starts. The key never leaves the cell. Only its request (a CSR) does.
+
+1. The operator of the control-only cell reads its CA `Issuer` for the Secret it signs with (`spec.ca.secretName`). If that Secret has no `tls.key`, the operator makes one there: an ECDSA P-256 key. It never replaces a key that is there. If two passes race, both use the key that was written first.
+2. It makes the CSR on that key, on the same path as a renewal. The CSR asks for the organization `AerolVM`, a CA with path length 0, key usage digital signature, certificate sign and CRL sign, and server and client authentication. It asks for nothing else.
+3. It checks the CSR the way your operator will. A CSR that fails is never sent. Then it puts the CSR in the Secret `<cluster>-sub-ca-issue` (label `aerolvm.io/sub-ca-issue: "true"`) under `csr.pem`, once.
+4. The enrollment service hands it out, and your root signs it. The service puts the signed sub-CA back in the same Secret, under `certificate.pem`, `chain.pem` and `data-plane-ca.pem`.
+5. The operator checks it again, as the service did, and checks that it is on the key. Then it writes it beside the key, in `tls.crt` (the sub-CA, then the CAs above it) and `ca.crt` (your root). cert-manager's CA issuer then signs the servers' certificates with it.
+
+cert-manager does not make this key. Its request for a CA asks for no CA flag and no path length, so the check refuses it. cert-manager only signs the servers' certificates with the key. With no cert-manager installed, the key goes in the Secret `<cluster>-sub-ca`, and the CA `Issuer` you add later must name that Secret.
+
+The key's Secret has no owner, so deleting the `AerolCluster` does not delete the key. Keep it with your backups. The operator makes no second key while a CSR is out. If the key is lost then, a `SubCAIssueRefused` event says so: put the key back, or delete `<cluster>-sub-ca-issue` to start again. The events `SubCAIssueKeyMade`, `SubCAIssueCSRPublished` and `SubCAIssued` show each step. `SubCAIssueRefused` and `SubCAIssueByHand` say what stops it, such as a `ClusterIssuer`, whose Secret the operator does not read.
 
 ### Renew the orchestrator's sub-CA
 
