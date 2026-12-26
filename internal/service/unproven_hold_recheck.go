@@ -19,7 +19,8 @@ import (
 //
 //	open unproven holds under this node's cell id   (one local read)
 //	  ─► their placements, one ordinary batched read  (a hint only)
-//	  ─► per id the hint places here, under the lifecycle lock:
+//	  ─► per id the hint places here, under the lifecycle lock (an id
+//	     whose lock another step holds is left for the next pass):
 //	       the hold, the row and its lifetime unchanged, and a strict
 //	       read places this copy here, live ─► release (placed_same_incarnation)
 //
@@ -119,10 +120,14 @@ func (s *Service) recheckUnprovenHolds(ctx context.Context) {
 // timer) takes the same lock, so none can end it between the read and the
 // release. done is false when anything changed or the read does not show
 // the copy here.
+//
+// It does not wait for the lock: while another step holds it, the hold
+// stays as it is and the next pass looks again (tryReconcileLock). The pass
+// goes on to the next hold.
 func (s *Service) closePlacedUnprovenHold(ctx context.Context, gen string, h store.RestoreHold) (done bool, err error) {
-	unlock, err := s.lifecycleLocks.lockCtx(ctx, h.SandboxID)
-	if err != nil {
-		return false, err
+	unlock, ok := s.tryReconcileLock(h.SandboxID, lockSkipUnprovenRecheck)
+	if !ok {
+		return false, nil
 	}
 	defer unlock()
 	cur, open, err := s.store.RestoreHoldFor(ctx, h.SandboxID)

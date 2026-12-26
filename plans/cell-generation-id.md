@@ -1835,3 +1835,14 @@ acts. Built in `internal/cluster/delete_proof_await.go` (the cell) and
   default; destroying it as a flat cluster does would be a product
   change). No FSM change, no gate. A failed pass counts
   `aerolvm_cluster_restore_release_failures_total{key=unproven_recheck}`.
+- **Reconcile does not wait for a busy lifecycle lock (#2270, after
+  v0.8.0).** The recheck above, the replay's hold and the replay's
+  destroy of an unplaced row try the lock. While another step holds it (a
+  create, start, stop or delete), they leave that sandbox as it is for the
+  next pass and go on, so one slow step cannot hold up a whole pass. Each
+  skip counts in `aerolvm_reconcile_lifecycle_lock_skips_total`, by
+  `unproven_recheck`, `unproven_hold` or `unplaced_destroy`. The replay
+  reports a skipped row (`errLifecycleLockBusy`), so the boot replay
+  retries it. A skip never releases a hold and never destroys. The checks
+  under the lock are unchanged. Paths outside Reconcile (API calls, the
+  admin's keep and delete) still wait.

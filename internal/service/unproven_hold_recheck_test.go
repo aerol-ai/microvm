@@ -257,9 +257,10 @@ func TestReconcileOwnershipRechecksUnprovenHolds(t *testing.T) {
 
 // TestClosePlacedUnprovenHoldRechecksUnderTheLock: under the lifecycle lock
 // the close reads the hold again and leaves it unless it is still this
-// open unproven hold under this cell id; a cancelled lock wait and a
-// failed read are reported; and a keep that lands between the strict read
-// and the release ends the hold once, counted once.
+// open unproven hold under this cell id; a lock another step holds is
+// skipped, with no error and no read; a failed read is reported; and a
+// keep that lands between the strict read and the release ends the hold
+// once, counted once.
 func TestClosePlacedUnprovenHoldRechecksUnderTheLock(t *testing.T) {
 	ctx := context.Background()
 	svc, st, _, c := newRecheckHarness(t, "sb-1", "sb-2", "sb-3", "sb-4")
@@ -291,13 +292,15 @@ func TestClosePlacedUnprovenHoldRechecksUnderTheLock(t *testing.T) {
 	}
 	requireHold(t, st, "sb-1", store.RestoreHoldOpen, store.RestoreHoldUnproven)
 
-	unlock := svc.lifecycleLocks.lock("sb-1")
-	cancelled, cancel := context.WithCancel(ctx)
-	cancel()
-	if done, err := svc.closePlacedUnprovenHold(cancelled, genB, hold("sb-1", "inc-sb-1")); done || err == nil {
-		t.Fatalf("a cancelled lock wait: done=%v err=%v", done, err)
+	release := holdLifecycleLock(t, svc, "sb-1")
+	skips, busyReads := expvarMapValue(reconcileLockSkips, lockSkipUnprovenRecheck), c.strictReads
+	if done, err := svc.closePlacedUnprovenHold(ctx, genB, hold("sb-1", "inc-sb-1")); done || err != nil || c.strictReads != busyReads {
+		t.Fatalf("a busy lock: done=%v err=%v, strict reads %d -> %d", done, err, busyReads, c.strictReads)
 	}
-	unlock()
+	release()
+	if got := expvarMapValue(reconcileLockSkips, lockSkipUnprovenRecheck) - skips; got != 1 {
+		t.Fatalf("a busy lock counted %d skips, want 1", got)
+	}
 	requireHold(t, st, "sb-1", store.RestoreHoldOpen, store.RestoreHoldUnproven)
 
 	// The admin's keep lands after the strict read: the release finds the
@@ -335,41 +338,38 @@ func TestClosePlacedUnprovenHoldRechecksUnderTheLock(t *testing.T) {
 	}
 }
 
-// TestRecheckUnprovenHoldsWaitsForTheLifecycleLock: the close waits behind
-// a step that holds the sandbox's lifecycle lock (a user's delete, the
-// admin's delete), and ends the hold only once that step is done.
-func TestRecheckUnprovenHoldsWaitsForTheLifecycleLock(t *testing.T) {
+// TestRecheckUnprovenHoldsSkipsABusyLock: while a step holds one
+// sandbox's lifecycle lock (a user's delete, the admin's delete), the
+// recheck does not wait for it (#2270). It leaves that hold open, reads
+// nothing for it, counts a skip, and goes on to close the next hold. The
+// next pass, with the lock free, closes the first.
+func TestRecheckUnprovenHoldsSkipsABusyLock(t *testing.T) {
 	ctx := context.Background()
-	svc, st, _, c := newRecheckHarness(t, "sb-1")
+	svc, st, _, c := newRecheckHarness(t, "sb-1", "sb-2")
 	c.placeBoth(copyOf("sb-1", "self", "inc-sb-1"))
+	c.placeBoth(copyOf("sb-2", "self", "inc-sb-2"))
 
-	unlock := svc.lifecycleLocks.lock("sb-1")
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
+	release := holdLifecycleLock(t, svc, "sb-1")
+	skips := expvarMapValue(reconcileLockSkips, lockSkipUnprovenRecheck)
+	returnsWhileLocked(t, release, func() error {
 		svc.recheckUnprovenHolds(ctx)
-	}()
-	deadline := time.Now().Add(10 * time.Second)
-	for svc.lifecycleLocks.refs("sb-1") < 2 {
-		select {
-		case <-done:
-			unlock()
-			t.Fatal("the recheck ended while another step held the lifecycle lock")
-		default:
-		}
-		if time.Now().After(deadline) {
-			unlock()
-			t.Fatal("the recheck did not wait for the lifecycle lock")
-		}
-		time.Sleep(time.Millisecond)
+		return nil
+	})
+	requireHold(t, st, "sb-1", store.RestoreHoldOpen, store.RestoreHoldUnproven)
+	requireHold(t, st, "sb-2", store.RestoreHoldReleased, store.RestoreHoldReleasedPlaced)
+	if c.strictReads != 1 {
+		t.Fatalf("%d strict reads, want 1: none for the hold whose lock is busy", c.strictReads)
 	}
-	if !st.CellHeld("sb-1") {
-		unlock()
-		t.Fatal("the hold ended while another step held the lifecycle lock")
+	if got := expvarMapValue(reconcileLockSkips, lockSkipUnprovenRecheck) - skips; got != 1 {
+		t.Fatalf("the skip counted %d, want 1", got)
 	}
-	unlock()
-	<-done
+	release()
+
+	svc.recheckUnprovenHolds(ctx)
 	requireHold(t, st, "sb-1", store.RestoreHoldReleased, store.RestoreHoldReleasedPlaced)
+	if got := expvarMapValue(reconcileLockSkips, lockSkipUnprovenRecheck) - skips; got != 1 {
+		t.Fatalf("the next pass counted a skip: %d in all", got)
+	}
 }
 
 // TestRecheckUnprovenHoldsBatches: the hint is read a batch at a time; a

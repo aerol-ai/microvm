@@ -162,8 +162,9 @@ func TestDestroyUnplacedLocalSandboxRechecksRow(t *testing.T) {
 
 // TestHoldUnprovenLocalSandboxRechecksRow: the remote cell's hold makes
 // the destroy's checks under the same lock. A row that is gone, of
-// another lifetime, or held by now is left alone; a failed lock, read or
-// write is reported for the replay's retry, and holds nothing.
+// another lifetime, or held by now is left alone; a failed read or write
+// is reported for the replay's retry, and holds nothing; a lock another
+// step holds is skipped, reported as busy, and holds nothing.
 func TestHoldUnprovenLocalSandboxRechecksRow(t *testing.T) {
 	ctx := context.Background()
 	rt := &recordingRuntime{}
@@ -197,15 +198,18 @@ func TestHoldUnprovenLocalSandboxRechecksRow(t *testing.T) {
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
 	if err := svc.holdUnprovenLocalSandbox(cancelled, c, row("sb-reused"), "inc-new"); err == nil {
-		t.Fatal("a cancelled lock wait held the row")
+		t.Fatal("a cancelled context held the row")
 	}
-	// The same, while another step holds the lock: the wait itself ends.
-	unlock := svc.lifecycleLocks.lock("sb-reused")
-	if err := svc.holdUnprovenLocalSandbox(cancelled, c, row("sb-reused"), "inc-new"); err == nil || st.CellHeld("sb-reused") {
-		unlock()
-		t.Fatalf("a cancelled wait for a held lock: err=%v held=%v", err, st.CellHeld("sb-reused"))
+	// Another step holds the lock: skipped, reported as busy, and counted.
+	release := holdLifecycleLock(t, svc, "sb-reused")
+	skips := expvarMapValue(reconcileLockSkips, lockSkipUnprovenHold)
+	if err := svc.holdUnprovenLocalSandbox(ctx, c, row("sb-reused"), "inc-new"); !errors.Is(err, errLifecycleLockBusy) || st.CellHeld("sb-reused") {
+		t.Fatalf("a busy lock: err=%v held=%v", err, st.CellHeld("sb-reused"))
 	}
-	unlock()
+	release()
+	if got := expvarMapValue(reconcileLockSkips, lockSkipUnprovenHold) - skips; got != 1 {
+		t.Fatalf("a busy lock counted %d skips, want 1", got)
+	}
 	// A create being undone: the store opens no hold on it, and that is
 	// no error.
 	seedReplayRow(t, st, "sb-undo", "inc-undo", time.Now().UTC())
@@ -234,11 +238,13 @@ func TestHoldUnprovenLocalSandboxRechecksRow(t *testing.T) {
 	}
 }
 
-// TestHoldUnprovenLocalSandboxWaitsForTheLifecycleLock: the hold runs
-// under the sandbox's lifecycle lock, so it waits behind a step that holds
-// the lock (a user's delete, a start), and two replay passes that race on
-// one row open one hold between them: the second finds the row held.
-func TestHoldUnprovenLocalSandboxWaitsForTheLifecycleLock(t *testing.T) {
+// TestHoldUnprovenLocalSandboxSkipsABusyLock: the hold runs under the
+// sandbox's lifecycle lock, but does not wait for it (#2270). While a step
+// holds the lock (a user's delete, a start), the hold returns at once,
+// reports the row as busy, holds nothing and counts a skip, and the next
+// pass holds the row. Two passes that race on the free lock open one hold
+// between them: the second skips, or finds the row held.
+func TestHoldUnprovenLocalSandboxSkipsABusyLock(t *testing.T) {
 	ctx := context.Background()
 	rt := &recordingRuntime{}
 	svc, st, _ := newServiceRuntimeHarness(t, rt)
@@ -250,38 +256,40 @@ func TestHoldUnprovenLocalSandboxWaitsForTheLifecycleLock(t *testing.T) {
 	seedReplayRow(t, st, "sb-race", "inc-race", time.Now().UTC())
 	before := expvarMapValue(clusterUnplacedRows, unplacedHeldUnproven)
 
-	unlock := svc.lifecycleLocks.lock("sb-race")
+	release := holdLifecycleLock(t, svc, "sb-race")
+	skips := expvarMapValue(reconcileLockSkips, lockSkipUnprovenHold)
+	err := returnsWhileLocked(t, release, func() error {
+		return svc.holdUnprovenLocalSandbox(ctx, c, &models.Sandbox{ID: "sb-race"}, "inc-race")
+	})
+	if !errors.Is(err, errLifecycleLockBusy) || st.CellHeld("sb-race") {
+		t.Fatalf("a pass while another step holds the lock: err=%v held=%v", err, st.CellHeld("sb-race"))
+	}
+	if got := expvarMapValue(reconcileLockSkips, lockSkipUnprovenHold) - skips; got != 1 {
+		t.Fatalf("the skip counted %d, want 1", got)
+	}
+	if got := svc.lifecycleLocks.refs("sb-race"); got != 1 {
+		t.Fatalf("the skip left %d calls on the lock, want the holder's alone", got)
+	}
+	release()
+
+	// The next pass, twice at once on the free lock.
 	errs := make(chan error, 2)
 	for range 2 {
 		go func() {
 			errs <- svc.holdUnprovenLocalSandbox(ctx, c, &models.Sandbox{ID: "sb-race"}, "inc-race")
 		}()
 	}
-	// Both passes wait on the key: three calls hold or wait for it. A pass
-	// that ends first did not wait.
-	deadline := time.Now().Add(10 * time.Second)
-	for svc.lifecycleLocks.refs("sb-race") < 3 {
-		select {
-		case err := <-errs:
-			unlock()
-			t.Fatalf("a pass ended while another step held the lifecycle lock: err=%v held=%v", err, st.CellHeld("sb-race"))
-		default:
-		}
-		if time.Now().After(deadline) {
-			unlock()
-			t.Fatalf("the passes did not wait for the lifecycle lock: %d calls on it", svc.lifecycleLocks.refs("sb-race"))
-		}
-		time.Sleep(time.Millisecond)
-	}
-	if st.CellHeld("sb-race") {
-		unlock()
-		t.Fatal("held while another step held the lifecycle lock")
-	}
-	unlock()
+	settled := 0
 	for range 2 {
-		if err := <-errs; err != nil {
+		switch err := <-errs; {
+		case err == nil:
+			settled++
+		case !errors.Is(err, errLifecycleLockBusy):
 			t.Fatal(err)
 		}
+	}
+	if settled == 0 {
+		t.Fatal("neither pass took the free lock")
 	}
 	h, ok, err := st.RestoreHoldFor(ctx, "sb-race")
 	if err != nil || !ok || h.Reason != store.RestoreHoldUnproven || !st.CellHeld("sb-race") {
@@ -292,6 +300,57 @@ func TestHoldUnprovenLocalSandboxWaitsForTheLifecycleLock(t *testing.T) {
 	}
 	if len(rt.destroyIDs) != 0 {
 		t.Fatalf("the hold destroyed: %v", rt.destroyIDs)
+	}
+}
+
+// TestReplayClusterOwnershipSkipsABusyLock: the replay does not wait for a
+// lifecycle lock another step holds (#2270). A row it would destroy, because
+// the cluster deleted its lifetime, is left as it is: not destroyed, not
+// handed to the cluster, one skip counted, and the replay reports it as
+// busy, so the boot replay retries. The next pass, with the lock free,
+// destroys it. The boot replay and every Reconcile pass take this path.
+func TestReplayClusterOwnershipSkipsABusyLock(t *testing.T) {
+	ctx := context.Background()
+	rt := &recordingRuntime{}
+	svc, st, _ := newServiceRuntimeHarness(t, rt)
+	svc.cfg.EnableCluster = true
+	c := newDeletedLifecycleCluster(map[string]string{"sb-deleted": "inc-deleted"})
+	svc.AttachCluster(c)
+	seedReplayRow(t, st, "sb-deleted", "inc-deleted", time.Now().UTC())
+
+	release := holdLifecycleLock(t, svc, "sb-deleted")
+	skips := expvarMapValue(reconcileLockSkips, lockSkipUnplacedDestroy)
+	destroyed := expvarMapValue(clusterUnplacedRows, unplacedDestroyedDeleted)
+	n := -1
+	err := returnsWhileLocked(t, release, func() (err error) {
+		n, err = svc.ReplayClusterOwnership(ctx)
+		return err
+	})
+	if !errors.Is(err, errLifecycleLockBusy) || n != 0 {
+		t.Fatalf("a replay while another step holds the lock = %d, %v; want 0 and the busy error", n, err)
+	}
+	if len(rt.destroyIDs) != 0 || slices.Contains(c.assertedIDs(), "sb-deleted") {
+		t.Fatalf("a skipped row was destroyed %v or handed to the cluster %v", rt.destroyIDs, c.assertedIDs())
+	}
+	if _, err := st.Get(ctx, "sb-deleted"); err != nil {
+		t.Fatalf("a skipped row was removed: %v", err)
+	}
+	if got := expvarMapValue(reconcileLockSkips, lockSkipUnplacedDestroy) - skips; got != 1 {
+		t.Fatalf("the skip counted %d, want 1", got)
+	}
+	release()
+
+	if _, err := svc.ReplayClusterOwnership(ctx); err != nil {
+		t.Fatalf("the next replay: %v", err)
+	}
+	if _, err := st.Get(ctx, "sb-deleted"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("the next replay left the deleted lifetime's row: %v", err)
+	}
+	if got := expvarMapValue(clusterUnplacedRows, unplacedDestroyedDeleted) - destroyed; got != 1 {
+		t.Fatalf("destroyed %d times, want once, on the next pass", got)
+	}
+	if got := expvarMapValue(reconcileLockSkips, lockSkipUnplacedDestroy) - skips; got != 1 {
+		t.Fatalf("the next pass counted a skip: %d in all", got)
 	}
 }
 

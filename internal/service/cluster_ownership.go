@@ -254,7 +254,9 @@ func (s *Service) settleUnplacedRow(ctx context.Context, c cluster.Client, sb *m
 // The checks are destroyUnplacedLocalSandbox's, under the same lock: the
 // row is still this lifetime, not held by now, and a strict read of the
 // cell shows no placement. A node with no cell id has no list to show the
-// hold in; the row is kept and logged, and the next pass holds it.
+// hold in; the row is kept and logged, and the next pass holds it. While
+// another step holds the lock, the row is left as it is and reported as
+// errLifecycleLockBusy, and the next pass holds it (tryReconcileLock).
 func (s *Service) holdUnprovenLocalSandbox(ctx context.Context, c cluster.Client, sb *models.Sandbox, incarnationID string) error {
 	gen := ""
 	if g, ok := c.(interface{ CellGeneration() string }); ok {
@@ -265,9 +267,9 @@ func (s *Service) holdUnprovenLocalSandbox(ctx context.Context, c cluster.Client
 			"cluster: local sandbox has no placement and no delete record; this node has no cell id yet, so it is kept and held on a later pass")
 		return nil
 	}
-	unlock, err := s.lifecycleLocks.lockCtx(ctx, sb.ID)
-	if err != nil {
-		return err
+	unlock, ok := s.tryReconcileLock(sb.ID, lockSkipUnprovenHold)
+	if !ok {
+		return fmt.Errorf("ownership replay of %s: hold: %w", sb.ID, errLifecycleLockBusy)
 	}
 	defer unlock()
 	current, err := s.store.Get(ctx, sb.ID)
@@ -327,14 +329,19 @@ func (s *Service) keepUnplacedRow(sb *models.Sandbox, outcome, message string) {
 // leader read with no barrier of its own can also say "none" from before
 // the placement (reapStaleCandidates has why). Any placement leaves the row
 // to the paths that handle placed rows.
+//
+// While another step holds the lifecycle lock, the row is left as it is
+// and reported as errLifecycleLockBusy, and the next pass decides it again
+// (tryReconcileLock): nothing is destroyed without the lock and the checks
+// under it.
 func (s *Service) destroyUnplacedLocalSandbox(ctx context.Context, sandboxID, incarnationID, outcome string) error {
 	c := s.Cluster()
 	if c == nil {
 		return fmt.Errorf("%w: placement client unavailable", ErrClusterFinalizationUnavailable)
 	}
-	unlock, err := s.lifecycleLocks.lockCtx(ctx, sandboxID)
-	if err != nil {
-		return err
+	unlock, ok := s.tryReconcileLock(sandboxID, lockSkipUnplacedDestroy)
+	if !ok {
+		return fmt.Errorf("ownership replay of %s: destroy: %w", sandboxID, errLifecycleLockBusy)
 	}
 	defer unlock()
 	current, err := s.store.Get(ctx, sandboxID)
