@@ -239,6 +239,7 @@ func TestKeyCustodyAlertRules(t *testing.T) {
 		"SandboxdIdentityApprovalRefused":     "critical",
 		"SandboxdIdentityWaiting":             "warning",
 		"SandboxdIdentityApprovalUnpublished": "warning",
+		"SandboxdIdentityHelmChangeRefused":   "warning",
 		// Tokens made at a gateway (Phase 4i part 3b).
 		"SandboxdGatewayTokenCreateLimit": "warning",
 		"SandboxdGatewayRevokedListFull":  "critical",

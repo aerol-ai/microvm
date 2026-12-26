@@ -1611,6 +1611,21 @@ runbook:
 gateway pod's "has not taken the gateways' approved identity file yet"
 log line for the version and the error.
 
+## SandboxdIdentityHelmChangeRefused
+
+**What it means.** A gateway pod of a remote cell read a changed Helm
+identity file (`identity.file.content`, or the ConfigMap named in
+`identity.file.existingConfigMap`) and did not sign it: it
+holds a hidden character, does not parse, or is too large (the `key`
+label). The edit has not taken effect; pods keep the version they use.
+This alert is the same rule as in `setup/prometheus/sandboxd-alerts.yml`,
+so it keeps that name and its runbook:
+[Identity Helm change refused](secrets-and-audit.md#identity-helm-change-refused).
+
+**Check.** Read the gateway pod's "the Helm identity file changed but is
+not signed" log line for the reason, then fix the file and apply it
+(`helm upgrade`, or edit your own ConfigMap).
+
 ## SandboxdGatewayTokenCreateLimit
 
 **What it means.** A gateway pod of a remote cell refused API token

@@ -144,16 +144,25 @@ func TestFloorContentFromEachCopy(t *testing.T) {
 }
 
 // The Helm approval's checks fail on a file changed since the admin read
-// it, and on a file over the size limit (which is not parsed).
+// it, and on a file over the size limit (which is not parsed). The reason
+// is the first FAIL's, even when a later check fails too.
 func TestHelmChecksRefusals(t *testing.T) {
 	b := signInBase{version: 1}
-	cfg, checks := helmChecks([]byte(helmIdentityFile), b, &models.SignInApproveRequest{ContentSHA256: sumHex(identityDoc("Other"))})
-	if cfg == nil || len(checks) == 0 || checks[0].Pass || !strings.Contains(checks[0].Text, "changed since you read it") {
-		t.Fatalf("a changed file: %+v", checks)
+	cfg, checks, reason := helmChecks([]byte(helmIdentityFile), b, &models.SignInApproveRequest{ContentSHA256: sumHex(identityDoc("Other"))})
+	if cfg == nil || len(checks) == 0 || checks[0].Pass || !strings.Contains(checks[0].Text, "changed since you read it") || reason != helmRefusedChanged {
+		t.Fatalf("a changed file: %q, %+v", reason, checks)
 	}
-	cfg, checks = helmChecks(bytes.Repeat([]byte("#"), identity.MaxFileBytes+1), b, nil)
-	if cfg != nil || len(checks) != 1 || checks[0].Pass || !strings.Contains(checks[0].Text, "the most is") {
-		t.Fatalf("a file over the limit: %v, %+v", cfg != nil, checks)
+	cfg, checks, reason = helmChecks(bytes.Repeat([]byte("#"), identity.MaxFileBytes+1), b, nil)
+	if cfg != nil || len(checks) != 1 || checks[0].Pass || !strings.Contains(checks[0].Text, "the most is") || reason != helmRefusedSize {
+		t.Fatalf("a file over the limit: %v, %q, %+v", cfg != nil, reason, checks)
+	}
+	// Hidden and not parsing: the first is the reason.
+	_, checks, reason = helmChecks([]byte("version: 1\nissuers: [\u202e\n"), b, nil)
+	if reason != helmRefusedHidden || len(checks) != 2 || checks[1].Pass {
+		t.Fatalf("hidden and not parsing: %q, %+v", reason, checks)
+	}
+	if _, checks, reason = helmChecks([]byte(helmIdentityFile), b, nil); reason != "" || failed(checks) {
+		t.Fatalf("a good file: %q, %+v", reason, checks)
 	}
 }
 

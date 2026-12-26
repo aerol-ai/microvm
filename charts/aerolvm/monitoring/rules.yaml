@@ -795,6 +795,20 @@ groups:
           description: "{{ $labels.instance }} holds an identity-file approval the cell has not taken for over 15 minutes. Nodes keep the file they use; a node that restarts waits for the approved one. The gateways send it again every pass."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-approval-unpublished"
 
+      - alert: SandboxdIdentityHelmChangeRefused
+        expr: |
+          sum by (instance, key) (increase(aerolvm_identity_helm_refused_total[15m])) > 0
+          or
+          count by (instance, key) (aerolvm_identity_helm_refused_total unless aerolvm_identity_helm_refused_total offset 15m)
+        for: 0m
+        labels:
+          severity: warning
+          component: key-custody
+        annotations:
+          summary: "a change to the Helm identity file was not signed ({{ $labels.key }})"
+          description: "{{ $labels.instance }} read a changed Helm identity file and did not sign it ({{ $labels.key }}): the edit has not taken effect, and nodes keep the identity file they use. The gateway logs the reason under \"the Helm identity file changed but is not signed\". Fix the Helm values; the next pass signs the file."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-helm-change-refused"
+
       - alert: SandboxdGatewayTokenCreateLimit
         expr: |
           sum by (instance) (increase(aerolvm_gateway_token_creates_refused_total{key=~"create_limit|cell_limit"}[15m])) > 0
