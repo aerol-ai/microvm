@@ -1715,11 +1715,21 @@ jobs:
           fi
           # The servers' lab shared-ring switch: off by default, an
           # annotation when on, and only on an orchestrator-only cell.
-          if grep -q 'insecure-shared-ring' <<<"$out"; then
+          # Only a real annotation counts, read with yq from each
+          # document's metadata: the CRD upgrade hook's ConfigMap holds
+          # the CRDs, whose docs name the annotation. A yq error fails the
+          # step (set -e), never passes it. integration-tests/safety
+          # TestSharedRingCheckReadsAnnotationsOnly runs these lines.
+          command -v yq >/dev/null || { echo "::error::the shared-ring check needs yq"; exit 1; }
+          ring_q='[.metadata.annotations["aerolvm.io/insecure-shared-ring"] | select(. != null)] | join(",")'
+          ring_off="$(yq ea "$ring_q" <<<"$out")"
+          if [[ -n "$ring_off" ]]; then
             echo "::error::an orchestrator-only cell kept a shared key ring by default"
             exit 1
           fi
-          helm template t charts/aerolvm $control --set cluster.orchestrator.controlOnly.insecureSharedRing=true | grep -q 'aerolvm.io/insecure-shared-ring: "true"' || { echo "::error::the lab shared-ring switch rendered no annotation"; exit 1; }
+          ring_on="$(helm template t charts/aerolvm $control --set cluster.orchestrator.controlOnly.insecureSharedRing=true | yq ea "$ring_q")"
+          [[ "$ring_on" == "true" ]] || { echo "::error::the lab shared-ring switch rendered no annotation"; exit 1; }
+          # End of the shared-ring check.
           # The servers-only upgrade's floor: rendered when set, and not
           # at all by default (the operator then starts no upgrade).
           if grep -q 'upgradeFromMin: "' <<<"$out"; then
