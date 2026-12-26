@@ -1433,11 +1433,15 @@ and `EnrollmentCredentialRefused`, each sent once for each state. With
 `enrollmentSecret` there are three more, also sent once:
 
 - `EnrollmentCredentialSecretBehind` (Normal): your Secret holds an old
-  credential, one the operator has renewed since. The operator uses the
-  current one, from `<cluster>-credential`. See the GitOps note below.
-- `EnrollmentCredentialAdopted` (Normal): your Secret holds a credential
-  that is not an old one, so a person put it there. The operator uses it
-  from now on, and copies it to `<cluster>-credential`.
+  credential, one the operator has renewed since, or one the control cell
+  refuses. The operator uses the current one, from `<cluster>-credential`.
+  See the GitOps note below.
+- `EnrollmentCredentialAdopted` (Normal): your Secret holds a new
+  credential, and the control cell takes it, so a person put it there.
+  The operator copies it to `<cluster>-credential` and uses it from its
+  next pass. Before that it checks the credential with one call: a
+  credential the control cell refuses is never used. It checks a refused
+  one again after 1 minute, then 2, 4 and so on, up to once an hour.
 - `EnrollmentCredentialMirrorFailed` (Warning): the renewal wrote the
   successor in `<cluster>-credential`, but not in your Secret. The event
   has the error. The operator goes on from `<cluster>-credential`. Fix the
@@ -1451,7 +1455,9 @@ that one. The Secret belongs to the AerolCluster, so it goes when the
 AerolCluster goes. **Do not delete `<cluster>-credential`.** Without it,
 the operator reads your Secret again, and the old credential there is
 refused. To give the cell a new credential, put it in your Secret (or in
-git): the operator takes it as yours.
+git): the operator takes it once the control cell does. An old credential
+the tool puts back is refused there, so the operator never takes it, however
+many renewals ago it was replaced.
 
 ## AerolVMEnrollmentCredentialExpiring
 
@@ -1483,8 +1489,9 @@ and 10), so a refusal that clears does not page.
   If the Secret has other keys (`<cluster>-enrollment` can hold
   `ca.crt`), use `kubectl edit` instead and change `token` only. The
   operator reads it at its next pass, and the condition goes back to
-  `Valid`. With `enrollmentSecret`, the operator also copies it to
-  `<cluster>-credential` (an `EnrollmentCredentialAdopted` event).
+  `Valid`. With `enrollmentSecret`, the operator first checks it with the
+  control cell, then copies it to `<cluster>-credential` (an
+  `EnrollmentCredentialAdopted` event) and uses it from its next pass.
 
 ## SandboxdEdgeCertExpiring
 

@@ -39,13 +39,24 @@ import (
 //	one the copy's was renewed    the copy: a tool put the old one back.
 //	  from (up to RenewalChainMax   One Normal event says so; the
 //	  renewals back)                person's Secret is left as it is
-//	anything else                 the person's: a person changed it on
-//	                              purpose, and the copy takes it
+//	anything else                 the copy, this pass. The renewal step
+//	                              asks the cell who the person's
+//	                              credential is (one whoami with it).
+//	                              If the cell takes it, a person put it
+//	                              there on purpose: the copy takes it,
+//	                              and the next pass uses it. If the cell
+//	                              refuses it (an old credential renewed
+//	                              more than RenewalChainMax times ago, or
+//	                              one revoked), it is told once and left
 //	nothing (missing, empty)      the copy
 //	(no copy yet)                 the person's Secret, as before any
 //	                              renewal; and after a person deletes
 //	                              the copy
 //
+// So a credential the copy does not know is never used for a pass, and
+// never written over the copy, before the cell has taken it: what the
+// copy holds is replaced only by a credential that works, however many
+// renewals the person's Secret is behind.
 // A cell that traded an enrollment token needs none of this: its
 // credential is in the operator's own EnrollmentCredentialSecret already,
 // and the person's Secret holds only the spent enrollment token.
@@ -66,11 +77,14 @@ type credSource struct {
 	// renewed from, with id userID. The copy is used.
 	behind bool
 	userID string
-	// adopt: the person's Secret holds a credential that is neither the
-	// copy's nor one it was renewed from; it is used, and the copy, which
-	// held copyHash, takes it.
-	adopt    bool
-	copyHash [32]byte
+	// candidate: the person's Secret holds a credential that is neither
+	// the copy's nor one it was renewed from, with id userID ("" if not
+	// an API token) and hash userHash. The copy is used; the renewal step
+	// asks the cell about the person's, and the copy, which held
+	// copyHash, takes it once the cell does.
+	candidate bool
+	userHash  [32]byte
+	copyHash  [32]byte
 }
 
 // copiedToken is the operator's copy's credential, or "" with ok false
@@ -96,7 +110,7 @@ func chooseCredential(user, own string) (string, credSource) {
 	case renewedFrom(user, own):
 		return own, credSource{copied: true, copyHash: h, behind: true, userID: tokenID(user)}
 	}
-	return user, credSource{adopt: true, copyHash: h}
+	return own, credSource{copied: true, copyHash: h, candidate: true, userID: tokenID(user), userHash: sha256.Sum256([]byte(user))}
 }
 
 // renewedFrom says whether cur was renewed from old: cur's id is old's
@@ -210,16 +224,29 @@ func (r *ClusterReconciler) mirrorCredential(ctx context.Context, c *v1.AerolClu
 	return r.Update(ctx, &s)
 }
 
+// personsCredential is the credential in the person's Secret, read past
+// the cache, if its hash is still want.
+func (r *ClusterReconciler) personsCredential(ctx context.Context, c *v1.AerolCluster, want [32]byte) (string, bool) {
+	var s corev1.Secret
+	if err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: remoteOrchestrator(c).EnrollmentSecret.Name}, &s); err != nil {
+		return "", false
+	}
+	tok := strings.TrimSpace(string(s.Data[EnrollmentTokenKey]))
+	return tok, sha256.Sum256([]byte(tok)) == want
+}
+
 // adoptCredential makes the operator's copy hold tok, a credential a
 // person put in their Secret, in place of the one it held (hash was). A
-// copy that changed meanwhile is left for the next pass.
+// copy that changed meanwhile (a renewal, or another operator process
+// that took tok first) is left for the next pass: errCredentialMoved, so
+// only the process that wrote it tells it.
 func (r *ClusterReconciler) adoptCredential(ctx context.Context, c *v1.AerolCluster, tok string, was [32]byte) error {
 	var s corev1.Secret
 	if err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: CredentialCopySecret(c.Name)}, &s); err != nil {
 		return err
 	}
 	if sha256.Sum256([]byte(strings.TrimSpace(string(s.Data[EnrollmentTokenKey])))) != was || !metav1.IsControlledBy(&s, c) {
-		return nil
+		return errCredentialMoved
 	}
 	s.Data[EnrollmentTokenKey] = []byte(tok)
 	return r.Update(ctx, &s)

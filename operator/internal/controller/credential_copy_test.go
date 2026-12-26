@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -136,24 +137,30 @@ func TestCredentialCopyKeepsTheCellThroughAGitOpsRevert(t *testing.T) {
 }
 
 // A credential a person puts in their Secret that is neither the copy's
-// nor one it was renewed from is a change on purpose: it is used, the copy
-// takes it, and that is told once.
+// nor one it was renewed from: the cell is asked about it with one whoami,
+// and it takes it, so a person put it there on purpose. The copy takes it,
+// the next pass uses it, and that is told once.
 func TestCredentialCopyAdoptsAPersonsCredential(t *testing.T) {
 	ctx := context.Background()
 	created := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
 	g := newCredRig(t, created, interceptor.Funcs{})
 	t.Cleanup(func() { g.r.forgetCredential(prodName) })
-	next, _ := g.renewOnce(ctx)
+	next, rec := g.renewOnce(ctx)
 
 	fresh := g.cell.add("enrollment", g.now)
 	g.put("enroll", fresh)
 	g.now = g.now.Add(time.Minute)
 	g.pass(ctx, false)
-	if g.copied() != fresh || g.clientsWith(fresh) == 0 {
-		t.Fatalf("the person's credential: in the copy %v, used %d times", g.copied() == fresh, g.clientsWith(fresh))
+	if g.copied() != fresh || g.clientsWith(fresh) != 1 || !slices.Equal(g.cell.callsNaming(idOf(fresh)), []string{"whoami " + idOf(fresh)}) {
+		t.Fatalf("the person's credential: in the copy %v, clients %d, calls %q; want the copy to hold it after one whoami", g.copied() == fresh, g.clientsWith(fresh), g.cell.callsNaming(idOf(fresh)))
 	}
-	if c := g.cond(); c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, idOf(fresh)) {
-		t.Fatalf("condition %+v", c)
+	if c := g.cond(); c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, rec.tok.ID) {
+		t.Fatalf("condition in the pass that asked %+v; want the copy's credential still", c)
+	}
+	g.now = g.now.Add(time.Minute)
+	g.pass(ctx, false)
+	if c := g.cond(); c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, idOf(fresh)) || g.clientsWith(fresh) < 2 {
+		t.Fatalf("the next pass: condition %+v, clients with the person's %d", c, g.clientsWith(fresh))
 	}
 	ev := g.events()
 	if len(ev) != 1 || !strings.Contains(ev[0], "Normal "+eventCredentialAdopted) || !strings.Contains(ev[0], idOf(fresh)) {
@@ -167,8 +174,8 @@ func TestCredentialCopyAdoptsAPersonsCredential(t *testing.T) {
 	}
 
 	t.Run("the copy changed meanwhile", func(t *testing.T) {
-		if err := g.r.adoptCredential(ctx, g.c, "not-this", sha256.Sum256([]byte("another"))); err != nil {
-			t.Fatal(err)
+		if err := g.r.adoptCredential(ctx, g.c, "not-this", sha256.Sum256([]byte("another"))); !errors.Is(err, errCredentialMoved) {
+			t.Fatalf("err %v; want errCredentialMoved", err)
 		}
 		if g.copied() != fresh {
 			t.Fatal("the copy took a credential over one the pass did not read")
@@ -181,11 +188,11 @@ func TestCredentialCopyAdoptsAPersonsCredential(t *testing.T) {
 		if err := g.cl.Delete(lctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: CredentialCopySecret("prod"), Namespace: testNS}}); err != nil {
 			t.Fatal(err)
 		}
-		cred := Credentials{Token: fresh}
-		src := credSource{adopt: true, copyHash: sha256.Sum256([]byte(next))}
+		cred := Credentials{Token: next}
+		src := credSource{copied: true, candidate: true, userID: idOf(fresh), userHash: sha256.Sum256([]byte(fresh)), copyHash: sha256.Sum256([]byte(next))}
 		m := &credMemory{}
-		tok, _ := identitywire.ParseAPIToken(fresh)
-		g.r.reconcileCredentialSecrets(lctx, g.c, cred, src, tok, m)
+		tok, _ := identitywire.ParseAPIToken(next)
+		g.r.reconcileCredentialSecrets(lctx, g.c, cred, src, tok, m, g.now)
 		if !strings.Contains(logs.String(), "could not take the person's enrollment credential") || m.secretEvent != "" {
 			t.Fatalf("log %q, event key %q", logs.String(), m.secretEvent)
 		}
@@ -725,18 +732,21 @@ func TestRenewedFrom(t *testing.T) {
 }
 
 func TestChooseCredential(t *testing.T) {
-	c := renewalChain(t, 2)
+	c := renewalChain(t, identitywire.RenewalChainMax+1)
 	other := renewalChain(t, 0)[0]
 	for name, tc := range map[string]struct {
 		user, own, want string
 		src             credSource
 	}{
-		"the same":        {c[1], c[1], c[1], credSource{copied: true}},
-		"none":            {"", c[1], c[1], credSource{copied: true}},
-		"one back":        {c[1], c[2], c[2], credSource{copied: true, behind: true, userID: idOf(c[1])}},
-		"two back":        {c[0], c[2], c[2], credSource{copied: true, behind: true, userID: idOf(c[0])}},
-		"a person's":      {other, c[2], other, credSource{adopt: true}},
-		"one on, adopted": {c[2], c[1], c[2], credSource{adopt: true}},
+		"the same":                   {c[1], c[1], c[1], credSource{copied: true}},
+		"none":                       {"", c[1], c[1], credSource{copied: true}},
+		"one back":                   {c[1], c[2], c[2], credSource{copied: true, behind: true, userID: idOf(c[1])}},
+		"two back":                   {c[0], c[2], c[2], credSource{copied: true, behind: true, userID: idOf(c[0])}},
+		"a person's":                 {other, c[2], c[2], credSource{copied: true, candidate: true, userID: idOf(other), userHash: sha256.Sum256([]byte(other))}},
+		"one on":                     {c[2], c[1], c[1], credSource{copied: true, candidate: true, userID: idOf(c[2]), userHash: sha256.Sum256([]byte(c[2]))}},
+		"not a token":                {"admin-token", c[1], c[1], credSource{copied: true, candidate: true, userHash: sha256.Sum256([]byte("admin-token"))}},
+		"the last renewal it knows":  {c[0], c[identitywire.RenewalChainMax], c[identitywire.RenewalChainMax], credSource{copied: true, behind: true, userID: idOf(c[0])}},
+		"past the renewals it knows": {c[0], c[identitywire.RenewalChainMax+1], c[identitywire.RenewalChainMax+1], credSource{copied: true, candidate: true, userID: idOf(c[0]), userHash: sha256.Sum256([]byte(c[0]))}},
 	} {
 		tok, src := chooseCredential(tc.user, tc.own)
 		tc.src.copyHash = sha256.Sum256([]byte(tc.own))
