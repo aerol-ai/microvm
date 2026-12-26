@@ -246,11 +246,19 @@ func writeActiveVersionForTest(t *testing.T, leader *Cluster) {
 	}
 }
 
+// AgentGatesForTest is what AgentVersionGatesForTest set up: each gate's
+// name with the version it needs from the servers and from the cell (0 for
+// a gate that reads only the servers), the servers' version the worker
+// reads through its link, and the lowest version in its cell.
+type AgentGatesForTest struct {
+	Needs, CellNeeds  map[string]int
+	ServersAt, CellAt int
+}
+
 // AgentVersionGatesForTest points the gate expvars at a remote worker
-// whose servers all run this build (every gate on), or at no agent, until
-// t ends. It returns each gate's name with the version it needs, and the
-// servers' version the worker reads through its link.
-func AgentVersionGatesForTest(t testing.TB, withAgent bool) (needs map[string]int, serversAt int) {
+// whose servers and cell all run this build (every gate on), or at no
+// agent, until t ends.
+func AgentVersionGatesForTest(t testing.TB, withAgent bool) AgentGatesForTest {
 	prev := agentGateSource.Load()
 	t.Cleanup(func() { useAgentGateSource(prev) })
 	var a *Agent
@@ -258,9 +266,14 @@ func AgentVersionGatesForTest(t testing.TB, withAgent bool) (needs map[string]in
 		a = gateAgent(fsmOpsVersion, true, linkServers(fsmOpsVersion, fsmOpsVersion))
 	}
 	useAgentGateSource(a)
-	needs = make(map[string]int, len(agentVersionGates))
+	out := AgentGatesForTest{Needs: map[string]int{}, CellNeeds: map[string]int{}, ServersAt: fsmOpsVersion, CellAt: fsmOpsVersion}
 	for _, g := range agentVersionGates {
-		needs[g.name] = g.v
+		out.Needs[g.name] = g.v
+		if !g.controlPlane {
+			out.CellNeeds[g.name] = g.v
+		} else {
+			out.CellNeeds[g.name] = 0
+		}
 	}
-	return needs, fsmOpsVersion
+	return out
 }

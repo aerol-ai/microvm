@@ -47,6 +47,23 @@ func (a *Agent) liveMembersAtLeast(v int) bool {
 	return a.link == nil || a.controlPlaneAtLeast(v)
 }
 
+// cellFloor is the gossip floor that liveMembersAtLeast compares: the
+// lowest fv among the live members this node sees, and 0 while that view
+// proves nothing (no live member, or this node alone with peers still to
+// join). So liveMembersAtLeast(v) is cellFloor() >= v for every gate
+// version (TestGossipCellFloorMatchesTheGate). In remote mode the gossip
+// holds only the node's cell.
+func (g *gossipNode) cellFloor() int64 {
+	if g == nil {
+		return 0
+	}
+	floor, alive := g.currentMemberIndex().featureFloor()
+	if alive == 0 || (alive == 1 && len(g.rejoinPeers()) > 0) {
+		return 0
+	}
+	return floor
+}
+
 // linkServersAtLeast reports whether every server advertises fv >= v;
 // false for none.
 func linkServersAtLeast(servers []LinkMember, v int) bool {
@@ -105,11 +122,21 @@ var (
 	// aerolvm_agent_version_gate_needs is the cluster version each gate
 	// waits for, keyed and emptied like the gauge. Together with
 	// aerolvm_agent_link_servers_fsm_ops_version it tells a gate the
-	// servers hold off from one held off by something else, which
-	// SandboxdAgentVersionGateStuckOff (setup/prometheus/sandboxd-alerts.yml)
-	// alerts on. A rule cannot hold the versions itself: they change with
-	// each release.
+	// servers hold off from one held off by something else, which the
+	// gate alerts in setup/prometheus/sandboxd-alerts.yml read. A rule
+	// cannot hold the versions itself: they change with each release.
 	agentGateNeeds = expvar.NewMap("aerolvm_agent_version_gate_needs")
+	// aerolvm_agent_version_gate_cell_needs is the version each gate needs
+	// from the members of the node's own gossip (its cell, in remote
+	// mode): its version for a gate on the whole cluster, 0 for one that
+	// reads only the servers. Keyed and emptied like the gauge. With
+	// aerolvm_agent_cell_fsm_ops_version it tells a gate a node of the
+	// cell holds off (SandboxdAgentVersionGatesHeldByCell, expected during
+	// a rollout) from a gate that reads the wrong thing
+	// (SandboxdAgentVersionGateStuckOff, a bug). Without it the rule could
+	// not tell the two apart: every gate needs the servers, only some need
+	// the cell.
+	agentGateCellNeeds = expvar.NewMap("aerolvm_agent_version_gate_cell_needs")
 )
 
 // aerolvm_agent_version_gates is the same gates as one JSON object, with
@@ -121,6 +148,7 @@ var (
 func init() {
 	expvar.Publish("aerolvm_agent_version_gates", expvar.Func(func() any { return agentGateReport(agentGateSource.Load()) }))
 	expvar.Publish("aerolvm_agent_link_servers_fsm_ops_version", expvar.Func(func() any { return agentLinkServersFloor(agentGateSource.Load()) }))
+	expvar.Publish("aerolvm_agent_cell_fsm_ops_version", expvar.Func(func() any { return agentCellFloor(agentGateSource.Load()) }))
 }
 
 // useAgentGateSource points the gate expvars at a; nil empties the gauge.
@@ -134,6 +162,7 @@ func useAgentGateSourceLocked(a *Agent) {
 	agentGateSource.Store(a)
 	agentGateGauge.Init()
 	agentGateNeeds.Init()
+	agentGateCellNeeds.Init()
 	if a == nil {
 		return
 	}
@@ -142,6 +171,11 @@ func useAgentGateSourceLocked(a *Agent) {
 		needs := new(expvar.Int)
 		needs.Set(int64(g.v))
 		agentGateNeeds.Set(g.name, needs)
+		cellNeeds := new(expvar.Int)
+		if !g.controlPlane {
+			cellNeeds.Set(int64(g.v))
+		}
+		agentGateCellNeeds.Set(g.name, cellNeeds)
 	}
 }
 
@@ -185,6 +219,18 @@ func agentLinkServersFloor(a *Agent) any {
 	return floor
 }
 
+// agentCellFloor is aerolvm_agent_cell_fsm_ops_version on a: the gossip
+// floor its gates on the whole cluster compare (gossipNode.cellFloor). A
+// gate on the whole cluster is on exactly when this and, in remote mode,
+// the link floor are both at or above its version. With no agent it is
+// nil, which neither exporter emits.
+func agentCellFloor(a *Agent) any {
+	if a == nil {
+		return nil
+	}
+	return a.gossip.cellFloor()
+}
+
 // agentGateServer is one orchestrator node in the gate report.
 type agentGateServer struct {
 	NodeID        string `json:"node_id"`
@@ -192,8 +238,9 @@ type agentGateServer struct {
 }
 
 // agentGateReport is the JSON expvar's value for a. With no agent it is
-// {"agent": false} and nothing else. With one, "agent" is true and "gates"
-// maps each gate to 1 or 0. An agent with a link adds "link_servers", the
+// {"agent": false} and nothing else. With one, "agent" is true, "gates"
+// maps each gate to 1 or 0, and "cell_fsm_ops_version" is the gossip floor
+// (gossipNode.cellFloor). An agent with a link adds "link_servers", the
 // servers its gates read, and "link_view_updated_unix", when that list
 // last came from an answer (0 before the first).
 func agentGateReport(a *Agent) map[string]any {
@@ -204,7 +251,7 @@ func agentGateReport(a *Agent) map[string]any {
 	for _, g := range agentVersionGates {
 		gates[g.name] = agentGateValue(g, a)
 	}
-	out := map[string]any{"agent": true, "gates": gates}
+	out := map[string]any{"agent": true, "gates": gates, "cell_fsm_ops_version": a.gossip.cellFloor()}
 	if a.link == nil {
 		return out
 	}

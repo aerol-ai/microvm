@@ -404,24 +404,51 @@ groups:
           description: "New features of the new version stay off, and rollback stays possible, until the upgrade is finalized. Finalize it, or upgrade or delete the node it waits for."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmfinalizepending"
 
-      # A copy of SandboxdAgentVersionGateStuckOff in setup/prometheus/
-      # sandboxd-alerts.yml's sandboxd.rollouts group, with its runbook: a
-      # gateway or worker pod of a remote cell kept a version gate off for
-      # an hour while every orchestrator node it reads through the cell
-      # link runs a version that has it. Per pod and per gate (key).
+      # Copies of SandboxdAgentVersionGateStuckOff and
+      # SandboxdAgentVersionGatesHeldByCell in setup/prometheus/
+      # sandboxd-alerts.yml's sandboxd.rollouts group, with their runbook.
+      # A gateway or worker pod of a remote cell keeps a version gate off.
+      # The first fires after 15 minutes when every node the gate reads is
+      # new enough (a gate that reads the wrong thing), per pod and gate
+      # (key).
       - alert: SandboxdAgentVersionGateStuckOff
         expr: |
           aerolvm_agent_version_gate == 0
           and
           aerolvm_agent_version_gate_needs <= ignoring (key) group_left aerolvm_agent_link_servers_fsm_ops_version
+          and
+          aerolvm_agent_version_gate_cell_needs <= ignoring (key) group_left aerolvm_agent_cell_fsm_ops_version
+        for: 15m
+        labels:
+          severity: warning
+          component: rollout
+        annotations:
+          summary: "a node keeps a feature off though every node it reads has it"
+          description: "{{ $labels.instance }} has kept the {{ $labels.key }} version gate off for 15 minutes, while every node the gate reads runs a version that has it: the orchestrator nodes it reads through the cell link and, for a gate on the whole cluster, the live nodes of its own cell. So the gate should be on, and the node stays on the old path for the feature. Save the node's /debug/vars and log, and open an issue."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#agent-version-gate-stuck-off"
+
+      # The second fires after an hour when a live node of the pod's cell
+      # is behind what the gate needs while every server is new enough
+      # (expected during a data-plane rollout), one per pod.
+      - alert: SandboxdAgentVersionGatesHeldByCell
+        expr: |
+          aerolvm_agent_cell_fsm_ops_version
+          and ignoring (key)
+          (
+            aerolvm_agent_version_gate == 0
+            and
+            aerolvm_agent_version_gate_needs <= ignoring (key) group_left aerolvm_agent_link_servers_fsm_ops_version
+            and
+            aerolvm_agent_version_gate_cell_needs > ignoring (key) group_left aerolvm_agent_cell_fsm_ops_version
+          )
         for: 1h
         labels:
           severity: warning
           component: rollout
         annotations:
-          summary: "a node keeps a feature off though every server it reads has it"
-          description: "{{ $labels.instance }} has kept the {{ $labels.key }} version gate off for an hour, while every orchestrator node it reads through the cell link runs a version that has it. That node stays on the old path for the feature. Usually a gateway or worker in its cell runs an older build, or reports no version."
-          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#agent-version-gate-stuck-off"
+          summary: "a node in a cell holds features off on the other nodes"
+          description: "{{ $labels.instance }} has kept one or more version gates off for an hour. Every orchestrator node it reads through the cell link has them, but the lowest version among the live nodes of its own cell is {{ $value }}, below what those gates need. During a data-plane rollout this is expected until the last node is done. Otherwise upgrade the node that is behind, or delete it if it is gone. 0 means the node has not joined its cell."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#agent-version-gates-held-by-the-cell"
 
   # BYOC (cluster.orchestrator.remote): the link from this install's gateways to
   # the control cell (plans/managed-sandbox-plane.md Phase 3 item 4). Each

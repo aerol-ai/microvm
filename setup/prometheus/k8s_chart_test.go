@@ -104,6 +104,7 @@ var chartSetupAlerts = map[string]bool{
 	"SandboxdClusterLinkServersMissing":     true,
 	"SandboxdClockSkew":                     true,
 	"SandboxdAgentVersionGateStuckOff":      true,
+	"SandboxdAgentVersionGatesHeldByCell":   true,
 }
 
 // operatorMetrics are the operator's (P2) series, registered in its own Go

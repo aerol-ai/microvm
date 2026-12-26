@@ -17,37 +17,56 @@ import (
 )
 
 // gateSeries is one line of a gate map in /v1/metrics: name, key, value.
-var gateSeries = regexp.MustCompile(`(?m)^(aerolvm_agent_version_gate(?:_needs)?)\{key="([^"]+)"\} (\S+)$`)
+var gateSeries = regexp.MustCompile(`(?m)^(aerolvm_agent_version_gate(?:_needs|_cell_needs)?)\{key="([^"]+)"\} (\S+)$`)
 
-// linkFloorSeries is the link floor's line in /v1/metrics.
-var linkFloorSeries = regexp.MustCompile(`(?m)^aerolvm_agent_link_servers_fsm_ops_version (\S+)$`)
+// floorSeries is a floor's line in /v1/metrics: name, value.
+var floorSeries = regexp.MustCompile(`(?m)^(aerolvm_agent_(?:link_servers|cell)_fsm_ops_version) (\S+)$`)
 
-// Both exporters emit what SandboxdAgentVersionGateStuckOff reads:
-// aerolvm_agent_version_gate and aerolvm_agent_version_gate_needs, one
-// series per gate with the gate as its label, and the agent's
-// aerolvm_agent_link_servers_fsm_ops_version. With no agent they emit none
-// of them: no gate reads as off where there is none.
+// gateMaps are the gate expvar maps, one series per gate with the gate as
+// its key label.
+var gateMaps = []string{"aerolvm_agent_version_gate", "aerolvm_agent_version_gate_needs", "aerolvm_agent_version_gate_cell_needs"}
+
+// gateFloors are the floor expvars, one unlabelled series each.
+var gateFloors = []string{"aerolvm_agent_link_servers_fsm_ops_version", "aerolvm_agent_cell_fsm_ops_version"}
+
+func emptyGateMaps() map[string]map[string]string {
+	out := map[string]map[string]string{}
+	for _, name := range gateMaps {
+		out[name] = map[string]string{}
+	}
+	return out
+}
+
+// Both exporters emit what the two gate alerts read:
+// aerolvm_agent_version_gate, aerolvm_agent_version_gate_needs and
+// aerolvm_agent_version_gate_cell_needs, one series per gate with the gate
+// as its label, and the agent's two floors,
+// aerolvm_agent_link_servers_fsm_ops_version and
+// aerolvm_agent_cell_fsm_ops_version. With no agent they emit none of
+// them: no gate reads as off where there is none.
 func TestAgentVersionGateReachesBothExporters(t *testing.T) {
 	for _, withAgent := range []bool{true, false} {
-		needs, serversAt := cluster.AgentVersionGatesForTest(t, withAgent)
-		want := map[string]map[string]string{"aerolvm_agent_version_gate": {}, "aerolvm_agent_version_gate_needs": {}}
-		wantFloor := ""
+		gates := cluster.AgentVersionGatesForTest(t, withAgent)
+		want := emptyGateMaps()
+		wantFloors := map[string]string{}
 		if withAgent {
-			for n, v := range needs {
+			for n, v := range gates.Needs {
 				want["aerolvm_agent_version_gate"][n] = "1"
 				want["aerolvm_agent_version_gate_needs"][n] = strconv.Itoa(v)
+				want["aerolvm_agent_version_gate_cell_needs"][n] = strconv.Itoa(gates.CellNeeds[n])
 			}
-			wantFloor = strconv.Itoa(serversAt)
+			wantFloors["aerolvm_agent_link_servers_fsm_ops_version"] = strconv.Itoa(gates.ServersAt)
+			wantFloors["aerolvm_agent_cell_fsm_ops_version"] = strconv.Itoa(gates.CellAt)
 		}
 
-		otel := map[string]map[string]string{"aerolvm_agent_version_gate": {}, "aerolvm_agent_version_gate_needs": {}}
-		otelFloor := ""
+		otel := emptyGateMaps()
+		otelFloors := map[string]string{}
 		for _, s := range observability.CollectAerolVMExpvars() {
-			if s.Name == "aerolvm_agent_link_servers_fsm_ops_version" {
+			if s.Name == gateFloors[0] || s.Name == gateFloors[1] {
 				if len(s.Labels) != 0 || s.Int64 == nil {
 					t.Fatalf("OTEL sample %+v, want no label and an integer", s)
 				}
-				otelFloor = strconv.FormatInt(*s.Int64, 10)
+				otelFloors[s.Name] = strconv.FormatInt(*s.Int64, 10)
 				continue
 			}
 			series, ok := otel[s.Name]
@@ -64,8 +83,8 @@ func TestAgentVersionGateReachesBothExporters(t *testing.T) {
 				t.Errorf("agent %v: OTEL %s series %v, want %v", withAgent, name, otel[name], w)
 			}
 		}
-		if otelFloor != wantFloor {
-			t.Errorf("agent %v: OTEL link floor %q, want %q", withAgent, otelFloor, wantFloor)
+		if !sameSeries(otelFloors, wantFloors) {
+			t.Errorf("agent %v: OTEL floors %v, want %v", withAgent, otelFloors, wantFloors)
 		}
 
 		srv := api.NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil, nil, config.Config{}, "pat-token", nil)
@@ -77,7 +96,7 @@ func TestAgentVersionGateReachesBothExporters(t *testing.T) {
 			t.Fatalf("GET /v1/metrics = %d: %s", rec.Code, rec.Body.String())
 		}
 		body := rec.Body.String()
-		prom := map[string]map[string]string{"aerolvm_agent_version_gate": {}, "aerolvm_agent_version_gate_needs": {}}
+		prom := emptyGateMaps()
 		for _, m := range gateSeries.FindAllStringSubmatch(body, -1) {
 			prom[m[1]][m[2]] = m[3]
 		}
@@ -86,17 +105,18 @@ func TestAgentVersionGateReachesBothExporters(t *testing.T) {
 				t.Errorf("agent %v: Prometheus %s series %v, want %v", withAgent, name, prom[name], w)
 			}
 		}
-		promFloor := ""
-		if m := linkFloorSeries.FindAllStringSubmatch(body, -1); len(m) == 1 {
-			promFloor = m[0][1]
-		} else if len(m) > 1 {
-			t.Errorf("agent %v: %d link floor lines, want one", withAgent, len(m))
+		promFloors := map[string]string{}
+		for _, m := range floorSeries.FindAllStringSubmatch(body, -1) {
+			if _, dup := promFloors[m[1]]; dup {
+				t.Errorf("agent %v: %s twice, want one line", withAgent, m[1])
+			}
+			promFloors[m[1]] = m[2]
 		}
-		if promFloor != wantFloor {
-			t.Errorf("agent %v: Prometheus link floor %q, want %q", withAgent, promFloor, wantFloor)
+		if !sameSeries(promFloors, wantFloors) {
+			t.Errorf("agent %v: Prometheus floors %v, want %v", withAgent, promFloors, wantFloors)
 		}
 		if withAgent {
-			for _, name := range []string{"aerolvm_agent_version_gate", "aerolvm_agent_version_gate_needs", "aerolvm_agent_link_servers_fsm_ops_version"} {
+			for _, name := range append(append([]string{}, gateMaps...), gateFloors...) {
 				if !strings.Contains(body, "# TYPE "+name+" gauge\n") {
 					t.Errorf("/v1/metrics does not declare %s a gauge", name)
 				}

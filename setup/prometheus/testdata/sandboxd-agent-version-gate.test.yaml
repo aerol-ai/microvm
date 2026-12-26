@@ -1,11 +1,21 @@
-# promtool unit tests for SandboxdAgentVersionGateStuckOff
-# (sandboxd-alerts.yml). It fires for a gate that has been off for an hour
-# while the lowest server version the node reads through the cell link is
-# at or above the gate's needs, one alert per node and gate, and clears
-# when the gate turns on. It never fires for a gate that is on, a gate its
-# servers are too old for, a node with no link (no floor series), or a
-# gate off for less than an hour. alerts_test.go runs them on this file
-# and again on the chart's copy of the rule.
+# promtool unit tests for the two agent version gate alerts
+# (sandboxd-alerts.yml's sandboxd.rollouts group). alerts_test.go runs them
+# on this file and again on the chart's copies of the rules.
+#
+# SandboxdAgentVersionGateStuckOff fires for a gate that has been off for
+# 15 minutes while both floors it reads are at or above its needs: the
+# lowest server version the node reads through the cell link, and the
+# lowest version among the live nodes of its cell (a gate that reads only
+# the servers needs 0 from the cell). One alert per node and gate; it
+# clears when the gate turns on.
+#
+# SandboxdAgentVersionGatesHeldByCell fires for a node whose gates have
+# been off for an hour while its servers are new enough and its cell is
+# not: one alert per node, whatever the number of gates, with the cell's
+# lowest version as its value.
+#
+# Neither fires for a gate that is on, a gate its servers are too old for,
+# a node with no link (no link floor), or before its `for:`.
 rule_files:
   - ../sandboxd-alerts.yml
 
@@ -14,89 +24,119 @@ evaluation_interval: 1m
 tests:
   - interval: 1m
     input_series:
-      # A gateway. At 10m its servers reach version 6, exactly what
-      # DestroyAtAllowed needs; that gate stays off until 100m.
-      # TokenPortsAllowed on the same node is on throughout.
+      # A gateway. Its servers reach version 6 at 10m; its cell is at 49
+      # throughout. DestroyAtAllowed (6 from the servers and from the cell)
+      # stays off until 40m: the gate reads the wrong thing.
+      # RestoredConfirmSupported reads only the servers (0 from the cell) and
+      # is off until 40m as well. TokenPortsAllowed is on throughout.
       - series: 'aerolvm_agent_link_servers_fsm_ops_version{job="sandboxd",instance="10.0.1.1:21212"}'
         values: '5x9 6x140'
+      - series: 'aerolvm_agent_cell_fsm_ops_version{job="sandboxd",instance="10.0.1.1:21212"}'
+        values: '49x150'
       - series: 'aerolvm_agent_version_gate{job="sandboxd",instance="10.0.1.1:21212",key="DestroyAtAllowed"}'
-        values: '0x99 1x50'
+        values: '0x39 1x110'
       - series: 'aerolvm_agent_version_gate_needs{job="sandboxd",instance="10.0.1.1:21212",key="DestroyAtAllowed"}'
         values: '6x150'
+      - series: 'aerolvm_agent_version_gate_cell_needs{job="sandboxd",instance="10.0.1.1:21212",key="DestroyAtAllowed"}'
+        values: '6x150'
+      - series: 'aerolvm_agent_version_gate{job="sandboxd",instance="10.0.1.1:21212",key="RestoredConfirmSupported"}'
+        values: '0x39 1x110'
+      - series: 'aerolvm_agent_version_gate_needs{job="sandboxd",instance="10.0.1.1:21212",key="RestoredConfirmSupported"}'
+        values: '6x150'
+      - series: 'aerolvm_agent_version_gate_cell_needs{job="sandboxd",instance="10.0.1.1:21212",key="RestoredConfirmSupported"}'
+        values: '0x150'
       - series: 'aerolvm_agent_version_gate{job="sandboxd",instance="10.0.1.1:21212",key="TokenPortsAllowed"}'
         values: '1x150'
       - series: 'aerolvm_agent_version_gate_needs{job="sandboxd",instance="10.0.1.1:21212",key="TokenPortsAllowed"}'
         values: '6x150'
-      # A chart worker, off from the start while its servers are new: its
-      # pod labels reach the alert.
+      - series: 'aerolvm_agent_version_gate_cell_needs{job="sandboxd",instance="10.0.1.1:21212",key="TokenPortsAllowed"}'
+        values: '6x150'
+      # A chart worker whose cell has a node on 7 until 100m: IdentityAllowed
+      # and AuditCallerWritesAllowed (8 from both) are held off by the cell,
+      # and turn on when that node upgrades. One alert, for the pod, with
+      # its pod labels and the cell's version as its value.
       - series: 'aerolvm_agent_link_servers_fsm_ops_version{namespace="dp",aerolvm_cluster="dp",aerolvm_component="worker",pod="dp-worker-0",instance="10.0.2.4:21212"}'
         values: '49x150'
+      - series: 'aerolvm_agent_cell_fsm_ops_version{namespace="dp",aerolvm_cluster="dp",aerolvm_component="worker",pod="dp-worker-0",instance="10.0.2.4:21212"}'
+        values: '7x99 49x50'
       - series: 'aerolvm_agent_version_gate{namespace="dp",aerolvm_cluster="dp",aerolvm_component="worker",pod="dp-worker-0",instance="10.0.2.4:21212",key="IdentityAllowed"}'
-        values: '0x150'
+        values: '0x99 1x50'
       - series: 'aerolvm_agent_version_gate_needs{namespace="dp",aerolvm_cluster="dp",aerolvm_component="worker",pod="dp-worker-0",instance="10.0.2.4:21212",key="IdentityAllowed"}'
         values: '8x150'
-      # Its servers are below what the gate needs: off is right.
+      - series: 'aerolvm_agent_version_gate_cell_needs{namespace="dp",aerolvm_cluster="dp",aerolvm_component="worker",pod="dp-worker-0",instance="10.0.2.4:21212",key="IdentityAllowed"}'
+        values: '8x150'
+      - series: 'aerolvm_agent_version_gate{namespace="dp",aerolvm_cluster="dp",aerolvm_component="worker",pod="dp-worker-0",instance="10.0.2.4:21212",key="AuditCallerWritesAllowed"}'
+        values: '0x99 1x50'
+      - series: 'aerolvm_agent_version_gate_needs{namespace="dp",aerolvm_cluster="dp",aerolvm_component="worker",pod="dp-worker-0",instance="10.0.2.4:21212",key="AuditCallerWritesAllowed"}'
+        values: '8x150'
+      - series: 'aerolvm_agent_version_gate_cell_needs{namespace="dp",aerolvm_cluster="dp",aerolvm_component="worker",pod="dp-worker-0",instance="10.0.2.4:21212",key="AuditCallerWritesAllowed"}'
+        values: '8x150'
+      # A worker that has not joined its cell (cell floor 0) and whose gate
+      # on the whole cluster stays off: held by the cell, with 0 as its value.
+      # At 130m it joins and its cell floor reaches 10, exactly what the gate
+      # needs, and the gate is still off: now it reads the wrong thing.
+      - series: 'aerolvm_agent_link_servers_fsm_ops_version{job="sandboxd",instance="10.0.1.6:21212"}'
+        values: '49x150'
+      - series: 'aerolvm_agent_cell_fsm_ops_version{job="sandboxd",instance="10.0.1.6:21212"}'
+        values: '0x129 10x20'
+      - series: 'aerolvm_agent_version_gate{job="sandboxd",instance="10.0.1.6:21212",key="VolumeReclaimsReplicated"}'
+        values: '0x150'
+      - series: 'aerolvm_agent_version_gate_needs{job="sandboxd",instance="10.0.1.6:21212",key="VolumeReclaimsReplicated"}'
+        values: '10x150'
+      - series: 'aerolvm_agent_version_gate_cell_needs{job="sandboxd",instance="10.0.1.6:21212",key="VolumeReclaimsReplicated"}'
+        values: '10x150'
+      # Its servers are below what the gate needs: off is right, whatever its
+      # cell (here behind too).
       - series: 'aerolvm_agent_link_servers_fsm_ops_version{job="sandboxd",instance="10.0.1.2:21212"}'
         values: '44x150'
+      - series: 'aerolvm_agent_cell_fsm_ops_version{job="sandboxd",instance="10.0.1.2:21212"}'
+        values: '40x150'
       - series: 'aerolvm_agent_version_gate{job="sandboxd",instance="10.0.1.2:21212",key="RestoreHoldReportSupported"}'
         values: '0x150'
       - series: 'aerolvm_agent_version_gate_needs{job="sandboxd",instance="10.0.1.2:21212",key="RestoreHoldReportSupported"}'
         values: '48x150'
-      # A worker with no link (no floor series): never compared.
+      - series: 'aerolvm_agent_version_gate_cell_needs{job="sandboxd",instance="10.0.1.2:21212",key="RestoreHoldReportSupported"}'
+        values: '0x150'
+      - series: 'aerolvm_agent_version_gate{job="sandboxd",instance="10.0.1.2:21212",key="SSHSessionOwnerRecordAllowed"}'
+        values: '0x150'
+      - series: 'aerolvm_agent_version_gate_needs{job="sandboxd",instance="10.0.1.2:21212",key="SSHSessionOwnerRecordAllowed"}'
+        values: '48x150'
+      - series: 'aerolvm_agent_version_gate_cell_needs{job="sandboxd",instance="10.0.1.2:21212",key="SSHSessionOwnerRecordAllowed"}'
+        values: '48x150'
+      # A worker with no link (no link floor series): never compared, though
+      # its cell is behind and its gate is off.
+      - series: 'aerolvm_agent_cell_fsm_ops_version{job="sandboxd",instance="10.0.1.3:21212"}'
+        values: '7x150'
       - series: 'aerolvm_agent_version_gate{job="sandboxd",instance="10.0.1.3:21212",key="IdentityAllowed"}'
         values: '0x150'
       - series: 'aerolvm_agent_version_gate_needs{job="sandboxd",instance="10.0.1.3:21212",key="IdentityAllowed"}'
         values: '8x150'
-      # Off for 50 minutes while the servers are new, then on.
+      - series: 'aerolvm_agent_version_gate_cell_needs{job="sandboxd",instance="10.0.1.3:21212",key="IdentityAllowed"}'
+        values: '8x150'
+      # Off for 14 minutes while every floor is new, then on: below the
+      # 15-minute bar.
       - series: 'aerolvm_agent_link_servers_fsm_ops_version{job="sandboxd",instance="10.0.1.5:21212"}'
         values: '49x150'
-      - series: 'aerolvm_agent_version_gate{job="sandboxd",instance="10.0.1.5:21212",key="VolumeReclaimsReplicated"}'
-        values: '0x49 1x100'
-      - series: 'aerolvm_agent_version_gate_needs{job="sandboxd",instance="10.0.1.5:21212",key="VolumeReclaimsReplicated"}'
+      - series: 'aerolvm_agent_cell_fsm_ops_version{job="sandboxd",instance="10.0.1.5:21212"}'
+        values: '49x150'
+      - series: 'aerolvm_agent_version_gate{job="sandboxd",instance="10.0.1.5:21212",key="specVersionFenceReplicated"}'
+        values: '0x13 1x136'
+      - series: 'aerolvm_agent_version_gate_needs{job="sandboxd",instance="10.0.1.5:21212",key="specVersionFenceReplicated"}'
+        values: '10x150'
+      - series: 'aerolvm_agent_version_gate_cell_needs{job="sandboxd",instance="10.0.1.5:21212",key="specVersionFenceReplicated"}'
         values: '10x150'
     alert_rule_test:
-      # The chart worker has been off for 59 minutes: still pending.
-      - eval_time: 59m
+      # The gateway's gates have been off for 14 minutes since its servers
+      # reached 6: still pending. This pins `for: 15m`; a shorter `for:`
+      # fires here and fails this case.
+      - eval_time: 24m
         alertname: SandboxdAgentVersionGateStuckOff
         exp_alerts: []
-      - eval_time: 60m
-        alertname: SandboxdAgentVersionGateStuckOff
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              component: rollout
-              namespace: dp
-              aerolvm_cluster: dp
-              aerolvm_component: worker
-              pod: dp-worker-0
-              instance: "10.0.2.4:21212"
-              key: IdentityAllowed
-            exp_annotations:
-              summary: "a node keeps a feature off though every server it reads has it"
-              description: "10.0.2.4:21212 has kept the IdentityAllowed version gate off for an hour, while every orchestrator node it reads through the cell link runs a version that has it. That node stays on the old path for the feature. Usually a gateway or worker in its cell runs an older build, or reports no version."
-              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#agent-version-gate-stuck-off"
-      # The gateway's gate has been off for 59 minutes since its servers
-      # reached 6: still pending. This pins `for: 1h`; a shorter `for:`
-      # fires here and fails this case.
-      - eval_time: 69m
-        alertname: SandboxdAgentVersionGateStuckOff
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              component: rollout
-              namespace: dp
-              aerolvm_cluster: dp
-              aerolvm_component: worker
-              pod: dp-worker-0
-              instance: "10.0.2.4:21212"
-              key: IdentityAllowed
-            exp_annotations:
-              summary: "a node keeps a feature off though every server it reads has it"
-              description: "10.0.2.4:21212 has kept the IdentityAllowed version gate off for an hour, while every orchestrator node it reads through the cell link runs a version that has it. That node stays on the old path for the feature. Usually a gateway or worker in its cell runs an older build, or reports no version."
-              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#agent-version-gate-stuck-off"
-      # An hour since its servers reached 6: the gateway's gate fires (the
-      # floor equals the need), and only the gate that is off.
-      - eval_time: 70m
+      # 15 minutes: both of the gateway's gates fire, and only the ones that
+      # are off. The gate that reads only the servers fires too: it needs 0
+      # from the cell. The worker that has not joined does not: its cell is
+      # behind.
+      - eval_time: 25m
         alertname: SandboxdAgentVersionGateStuckOff
         exp_alerts:
           - exp_labels:
@@ -106,25 +146,33 @@ tests:
               instance: "10.0.1.1:21212"
               key: DestroyAtAllowed
             exp_annotations:
-              summary: "a node keeps a feature off though every server it reads has it"
-              description: "10.0.1.1:21212 has kept the DestroyAtAllowed version gate off for an hour, while every orchestrator node it reads through the cell link runs a version that has it. That node stays on the old path for the feature. Usually a gateway or worker in its cell runs an older build, or reports no version."
+              summary: "a node keeps a feature off though every node it reads has it"
+              description: "10.0.1.1:21212 has kept the DestroyAtAllowed version gate off for 15 minutes, while every node the gate reads runs a version that has it: the orchestrator nodes it reads through the cell link and, for a gate on the whole cluster, the live nodes of its own cell. So the gate should be on, and the node stays on the old path for the feature. Save the node's /debug/vars and log, and open an issue."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#agent-version-gate-stuck-off"
           - exp_labels:
               severity: warning
               component: rollout
-              namespace: dp
-              aerolvm_cluster: dp
-              aerolvm_component: worker
-              pod: dp-worker-0
-              instance: "10.0.2.4:21212"
-              key: IdentityAllowed
+              job: sandboxd
+              instance: "10.0.1.1:21212"
+              key: RestoredConfirmSupported
             exp_annotations:
-              summary: "a node keeps a feature off though every server it reads has it"
-              description: "10.0.2.4:21212 has kept the IdentityAllowed version gate off for an hour, while every orchestrator node it reads through the cell link runs a version that has it. That node stays on the old path for the feature. Usually a gateway or worker in its cell runs an older build, or reports no version."
+              summary: "a node keeps a feature off though every node it reads has it"
+              description: "10.0.1.1:21212 has kept the RestoredConfirmSupported version gate off for 15 minutes, while every node the gate reads runs a version that has it: the orchestrator nodes it reads through the cell link and, for a gate on the whole cluster, the live nodes of its own cell. So the gate should be on, and the node stays on the old path for the feature. Save the node's /debug/vars and log, and open an issue."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#agent-version-gate-stuck-off"
-      # The gateway's gate turned on at 100m: its alert clears.
-      - eval_time: 100m
+      # The gateway's gates turned on at 40m: cleared. The cell-held nodes
+      # never fire this alert.
+      - eval_time: 40m
         alertname: SandboxdAgentVersionGateStuckOff
+        exp_alerts: []
+      # The chart worker and the worker that has not joined have been held
+      # for 59 minutes: still pending. This pins `for: 1h`.
+      - eval_time: 59m
+        alertname: SandboxdAgentVersionGatesHeldByCell
+        exp_alerts: []
+      # An hour: one alert per node, not per gate, valued at the cell's
+      # lowest version (0 for the node that has not joined).
+      - eval_time: 60m
+        alertname: SandboxdAgentVersionGatesHeldByCell
         exp_alerts:
           - exp_labels:
               severity: warning
@@ -134,8 +182,54 @@ tests:
               aerolvm_component: worker
               pod: dp-worker-0
               instance: "10.0.2.4:21212"
-              key: IdentityAllowed
             exp_annotations:
-              summary: "a node keeps a feature off though every server it reads has it"
-              description: "10.0.2.4:21212 has kept the IdentityAllowed version gate off for an hour, while every orchestrator node it reads through the cell link runs a version that has it. That node stays on the old path for the feature. Usually a gateway or worker in its cell runs an older build, or reports no version."
+              summary: "a node in a cell holds features off on the other nodes"
+              description: "10.0.2.4:21212 has kept one or more version gates off for an hour. Every orchestrator node it reads through the cell link has them, but the lowest version among the live nodes of its own cell is 7, below what those gates need. During a data-plane rollout this is expected until the last node is done. Otherwise upgrade the node that is behind, or delete it if it is gone. 0 means the node has not joined its cell."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#agent-version-gates-held-by-the-cell"
+          - exp_labels:
+              severity: warning
+              component: rollout
+              job: sandboxd
+              instance: "10.0.1.6:21212"
+            exp_annotations:
+              summary: "a node in a cell holds features off on the other nodes"
+              description: "10.0.1.6:21212 has kept one or more version gates off for an hour. Every orchestrator node it reads through the cell link has them, but the lowest version among the live nodes of its own cell is 0, below what those gates need. During a data-plane rollout this is expected until the last node is done. Otherwise upgrade the node that is behind, or delete it if it is gone. 0 means the node has not joined its cell."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#agent-version-gates-held-by-the-cell"
+      # Its cell's last old node upgraded at 100m and the gates turned on: the
+      # chart worker's alert clears.
+      - eval_time: 100m
+        alertname: SandboxdAgentVersionGatesHeldByCell
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: rollout
+              job: sandboxd
+              instance: "10.0.1.6:21212"
+            exp_annotations:
+              summary: "a node in a cell holds features off on the other nodes"
+              description: "10.0.1.6:21212 has kept one or more version gates off for an hour. Every orchestrator node it reads through the cell link has them, but the lowest version among the live nodes of its own cell is 0, below what those gates need. During a data-plane rollout this is expected until the last node is done. Otherwise upgrade the node that is behind, or delete it if it is gone. 0 means the node has not joined its cell."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#agent-version-gates-held-by-the-cell"
+      # At 130m the worker joined its cell and its gate is still off: no
+      # longer held by the cell.
+      - eval_time: 130m
+        alertname: SandboxdAgentVersionGatesHeldByCell
+        exp_alerts: []
+      # 14 minutes later it is still pending as a wrong gate.
+      - eval_time: 144m
+        alertname: SandboxdAgentVersionGateStuckOff
+        exp_alerts: []
+      # 15 minutes after it joined: the wrong gate fires, its cell floor equal
+      # to what it needs.
+      - eval_time: 145m
+        alertname: SandboxdAgentVersionGateStuckOff
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: rollout
+              job: sandboxd
+              instance: "10.0.1.6:21212"
+              key: VolumeReclaimsReplicated
+            exp_annotations:
+              summary: "a node keeps a feature off though every node it reads has it"
+              description: "10.0.1.6:21212 has kept the VolumeReclaimsReplicated version gate off for 15 minutes, while every node the gate reads runs a version that has it: the orchestrator nodes it reads through the cell link and, for a gate on the whole cluster, the live nodes of its own cell. So the gate should be on, and the node stays on the old path for the feature. Save the node's /debug/vars and log, and open an issue."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#agent-version-gate-stuck-off"
