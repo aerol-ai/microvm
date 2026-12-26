@@ -90,10 +90,10 @@ func (s *Service) StartRestoreHoldRelease(ctx context.Context) {
 	}
 	events, unsubscribe := c.SubscribeCellGeneration()
 	s.publishRestoreHolds(ctx)
-	go s.runRestoreHoldRelease(ctx, c, events, unsubscribe)
+	s.restoreHoldLoops.Go(func() { s.runRestoreHoldRelease(ctx, c, events, unsubscribe) })
 	// The held list for the admin (restore_hold_report.go).
 	if rc, ok := c.(restoreHoldReportClient); ok {
-		go s.runRestoreHoldReport(ctx, rc)
+		s.restoreHoldLoops.Go(func() { s.runRestoreHoldReport(ctx, rc) })
 	}
 }
 

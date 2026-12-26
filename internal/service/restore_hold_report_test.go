@@ -232,10 +232,8 @@ func TestStartRestoreHoldReport(t *testing.T) {
 	c.supported = false
 	svc.cfg.EnableCluster = true
 	svc.AttachCluster(c)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	version := restoreMetric(restoreHoldReports, "version")
-	svc.StartRestoreHoldRelease(ctx)
+	cancel := startRestoreHoldLoops(t, svc)
 	waitRelease(t, func() bool { return restoreMetric(restoreHoldReports, "version") > version })
 	c.rmu.Lock()
 	c.supported = true
@@ -244,6 +242,8 @@ func TestStartRestoreHoldReport(t *testing.T) {
 	if got := c.reports()[0]; got.Total != 1 || got.Rows[0].SandboxID != "sb-1" {
 		t.Fatalf("sent %+v", got)
 	}
+	cancel()
+	waitRestoreHoldLoops(t, svc)
 }
 
 // cancelGenCluster ends the tick's context when the tick reads the cell's

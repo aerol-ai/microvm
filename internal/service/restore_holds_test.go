@@ -403,8 +403,7 @@ func TestStartRestoreHoldRelease(t *testing.T) {
 	}
 
 	svc.AttachCluster(c)
-	ctx, cancel := context.WithCancel(context.Background())
-	svc.StartRestoreHoldRelease(ctx)
+	cancel := startRestoreHoldLoops(t, svc)
 	// A failed read retries on its own.
 	waitRelease(t, func() bool { return c.readCount() >= 2 })
 	c.mu.Lock()
@@ -442,13 +441,129 @@ func TestStartRestoreHoldRelease(t *testing.T) {
 	// A closed event stream ends the loop too.
 	c2 := newReleaseCluster(genB)
 	svc.AttachCluster(c2)
-	svc.StartRestoreHoldRelease(context.Background())
+	startRestoreHoldLoops(t, svc)
 	close(c2.events)
 	select {
 	case <-c2.stopped:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the release loop did not stop when its events closed")
 	}
+}
+
+// startRestoreHoldLoops starts the release pass's loops with a context the
+// test ends. Its cleanup, registered after the test's own and so run before
+// them, ends that context and waits for both loops to stop: a loop left
+// running read restoreReleaseJitterMax while the next test wrote it.
+func startRestoreHoldLoops(t *testing.T, svc *Service) context.CancelFunc {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	svc.StartRestoreHoldRelease(ctx)
+	t.Cleanup(func() {
+		cancel()
+		waitRestoreHoldLoops(t, svc)
+	})
+	return cancel
+}
+
+// waitRestoreHoldLoops waits for the loops StartRestoreHoldRelease started.
+// Their end orders every read they made before the test's next step.
+func waitRestoreHoldLoops(t *testing.T, svc *Service) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		svc.restoreHoldLoops.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("the restore hold loops did not stop")
+	}
+}
+
+// gatedHoldCluster holds the release loop in its placements read and the
+// list loop in its version check until the test lets each go.
+type gatedHoldCluster struct {
+	*reportCluster
+	releaseIn, listIn     chan struct{}
+	releaseGate, listGate chan struct{}
+	releaseOnce, listOnce sync.Once
+}
+
+func (c *gatedHoldCluster) RestoreReleasePlacementsByIDs(ctx context.Context, ids []string) (map[string]cluster.Placement, error) {
+	c.releaseOnce.Do(func() { close(c.releaseIn) })
+	<-c.releaseGate
+	return c.reportCluster.RestoreReleasePlacementsByIDs(ctx, ids)
+}
+
+func (c *gatedHoldCluster) RestoreHoldReportSupported() bool {
+	c.listOnce.Do(func() { close(c.listIn) })
+	<-c.listGate
+	return c.reportCluster.RestoreHoldReportSupported()
+}
+
+// TestRestoreHoldLoopsEndBeforeTheTestGoesOn: a test can wait for the
+// loops themselves to end, not only for their context. A release loop that
+// TestStartRestoreHoldReport left running read restoreReleaseJitterMax
+// while TestStartRestoreHoldRelease wrote it, and go-race failed on main
+// (run 51893081669). Here each loop is held in a call when the context ends;
+// the wait must not return until both are let go, and the timings are
+// written only after it, as the next test would.
+func TestRestoreHoldLoopsEndBeforeTheTestGoesOn(t *testing.T) {
+	prevJitter, prevRetry, prevEvery := restoreReleaseJitterMax, restoreReleaseRetry, restoreHoldReportEvery
+	t.Cleanup(func() {
+		restoreReleaseJitterMax, restoreReleaseRetry, restoreHoldReportEvery = prevJitter, prevRetry, prevEvery
+	})
+	// The release pass runs at once; neither loop ticks again by itself.
+	restoreReleaseJitterMax, restoreReleaseRetry, restoreHoldReportEvery = 0, time.Hour, time.Hour
+
+	svc, st, _ := newServiceRuntimeHarness(t, &recordingRuntime{})
+	holdAfterReset(t, st, map[string]string{"sb-1": "inc-1"})
+	c := &gatedHoldCluster{
+		reportCluster: newReportCluster(genB),
+		releaseIn:     make(chan struct{}), listIn: make(chan struct{}),
+		releaseGate: make(chan struct{}), listGate: make(chan struct{}),
+	}
+	svc.cfg.EnableCluster = true
+	svc.AttachCluster(c)
+	cancel := startRestoreHoldLoops(t, svc)
+	// Run before the wait above if the test stops early: let both go.
+	letGo := func(gate chan struct{}) {
+		select {
+		case <-gate:
+		default:
+			close(gate)
+		}
+	}
+	t.Cleanup(func() { letGo(c.releaseGate); letGo(c.listGate) })
+
+	for name, in := range map[string]chan struct{}{"release": c.releaseIn, "list": c.listIn} {
+		select {
+		case <-in:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("the %s loop never reached the cluster", name)
+		}
+	}
+	cancel()
+	done := make(chan struct{})
+	go func() {
+		svc.restoreHoldLoops.Wait()
+		close(done)
+	}()
+	for _, gate := range []chan struct{}{c.releaseGate, c.listGate} {
+		select {
+		case <-done:
+			t.Fatal("the wait returned while a loop was still in a call")
+		case <-time.After(100 * time.Millisecond):
+		}
+		letGo(gate)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the loops did not end once let go")
+	}
+	restoreReleaseJitterMax, restoreReleaseRetry, restoreHoldReportEvery = time.Second, time.Second, time.Second
 }
 
 func waitRelease(t *testing.T, cond func() bool) {
