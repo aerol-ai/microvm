@@ -384,6 +384,8 @@ A pod-mode sandbox cannot move with its memory. When its worker goes, a `failove
 
 **The lease fence.** Two copies of a sandbox must never run at once, even when the old worker is cut off rather than gone. So each `recreate` sandbox's pod holds a lease, which its worker renews: 15 seconds by default (half of the cluster's dead-owner grace, `SB_DEAD_OWNER_GRACE`, 30 seconds). When the lease runs out, the agent in the pod ends every process and exits with code 75 and the message `aerolvm: the worker's lease ran out`. The pod does not restart. The new worker makes the new pod only after the old pod is gone from Kubernetes. If the old pod's machine never confirms it stopped, the new worker removes it by force, but only once twice its lease has passed, when its agent has surely ended it.
 
+A worker can also come back before the cluster gives its sandboxes to another worker: after a short cut, or a longer cut of a whole remote cell, which the cluster does not count as dead workers. Its sandbox is still its own, but the pod has already ended. The sandbox shows `stopped` with the reason `ownership_lease_expired`. Once the worker is back in touch and the cluster says the sandbox is still its own, the worker starts it again by itself, fresh from its image, with the reason `failover`. Its files and memory are not kept, the same as a move to another worker. If you stop or pause it before then, it stays stopped.
+
 What you see, measured on kind:
 
 | Event | What happens | On kind |
@@ -452,7 +454,7 @@ If the machine is too full to take the pull pod, the kubelet refuses it (`OutOfp
 
 Know these:
 
-- **Fenced sandboxes need the agent back within the lease.** While `agent` restarts, it renews no lease. If it is down longer than 15 seconds, its `recreate` sandboxes end by their lease. The pull step keeps a slow download out of that window.
+- **Fenced sandboxes need the agent back within the lease.** While `agent` restarts, it renews no lease. If it is down longer than 15 seconds, its `recreate` sandboxes end by their lease. The pull step keeps a slow download out of that window. If they do end, the agent starts them again once it is back and the cluster says they are still its own, fresh from their images, as after a network cut.
 - **Each worker's egress gateway restarts.** For a moment, that worker's sandboxes cannot reach the network, until `sandboxd` gives the new gateway their rules again.
 - **New sandbox pods get the new agent.** Each sandbox pod's first container copies `toolboxd` from the release the worker runs now, not the one its pod was made with. Running sandbox pods keep their `toolboxd` until they are stopped and started, or made again. A worker that sees a sandbox's `toolboxd` from another release logs it once per version and counts it in `aerolvm_kubepod_toolbox_version_mismatch_total`. An image you set in `podMode.toolbox.image` is used as it is.
 
@@ -530,7 +532,7 @@ The pod's name is the sandbox's ID with `-0` at the end (or `sb-h-<hash>-0` for 
 | `501 sandbox_links_unavailable` on a port expose, a Daytona preview link or an E2B create with `mcp` | Pod mode has no sandbox links | Reach the sandbox through the toolbox API (`/v1/sandboxes/{id}/toolbox`) |
 | An AerolNode shows the event `PrePullFailing` during an upgrade | Its machine cannot pull the new image, or the pull pod ended after 10 minutes without it (`DeadlineExceeded`) | The event names why (`ErrImagePull`, `ImagePullBackOff`, `DeadlineExceeded`). Fix the image name, the pull access or the registry; the worker keeps the old version until then |
 | An AerolNode shows `PrePullRefused`, then `PrePullSkipped` | Its machine was too full to take the small pull pod | Nothing to fix for the upgrade: after 3 refusals the worker restarts without the pull step, and its agent is down while the image downloads. To keep the pull step, leave room on worker machines (`podMode.sandboxPods` can put sandbox pods on machines of their own) |
-| A sandbox pod ended with exit code 75, `aerolvm: the worker's lease ran out` | Its worker stopped renewing its lease | Normal after a lost worker: the sandbox is made again elsewhere. Otherwise check the worker's log |
+| A sandbox pod ended with exit code 75, `aerolvm: the worker's lease ran out` | Its worker stopped renewing its lease | Normal after a lost worker: the sandbox is made again elsewhere. After a cut, its worker starts it again once it is back in touch. If it stays `ownership_lease_expired`, check the worker's log for `could not start a sandbox again that its pod lease ended` |
 | An AerolNode says `Failed` | A worker failed a start check | `kubectl describe aerolnode <name>` names the check |
 
 Metrics to watch:

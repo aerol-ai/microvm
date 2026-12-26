@@ -125,6 +125,17 @@ type ownershipLease struct {
 	// a create whose placement moved to another node (or another lifetime)
 	// while it ran, even on a read recent enough to need no new one.
 	startingSeen map[string]cluster.Placement
+
+	// leaseProven is, for each local sandbox its pod lease stopped, the
+	// last read that proved this node still owns that lifetime of it; a
+	// read that does not prove it removes it. restarts is their
+	// single-flight and backoff state, base the daemon context they run
+	// under, and goRestart a test seam that runs one
+	// (ownership_lease_restart.go).
+	leaseProven map[string]leaseProof
+	restarts    leaseRestarts
+	base        context.Context
+	goRestart   func(func())
 }
 
 // ownershipReadFailures counts authoritative reads that failed: a read the
@@ -248,6 +259,7 @@ func (s *Service) StartOwnershipLease(ctx context.Context) {
 		return
 	}
 	s.ownership.started = true
+	s.ownership.base = ctx
 	s.ownership.mu.Unlock()
 	s.beginOwnershipLease(time.Now())
 	// The moves a previous process took in but never started (N4).
@@ -418,6 +430,8 @@ func (s *Service) readOwnership(ctx context.Context, sent time.Time, extra ...st
 	}
 
 	self := strings.TrimSpace(c.SelfNodeID())
+	// Read before s.ownership.mu, which podReads takes.
+	leaseRestarts := s.podLeaseRestartsOn()
 	if proven {
 		// The file first, so the runtime supervisor thaws a group it froze
 		// before the thaws below resume the tasks in it.
@@ -441,6 +455,16 @@ func (s *Service) readOwnership(ctx context.Context, sent time.Time, extra ...st
 			}
 		}
 		s.ownership.owned, s.ownership.ownedAt = owned, sent
+	}
+	// Pod mode: the sandboxes a pod lease stopped that this read proves
+	// are still this node's are started again below, once the fences are
+	// lifted.
+	var restart []string
+	if leaseRestarts {
+		s.forgetGoneLeaseRestartsLocked(rows)
+	}
+	if proven && leaseRestarts {
+		restart = s.noteLeaseProofLocked(sent, rows, placements, self)
 	}
 	firstSinceStart := !s.ownership.confirmedSinceStart && len(rows) > 0
 	if len(rows) > 0 {
@@ -491,11 +515,17 @@ func (s *Service) readOwnership(ctx context.Context, sent time.Time, extra ...st
 			s.unfenceLocked(sb.ID)
 			s.ownership.mu.Unlock()
 			if s.logger != nil {
-				s.logger.Info("cluster: ownership confirmed; sandbox resumed", "sandbox_id", sb.ID)
+				// A stopped one was not resumed: only its fence is gone.
+				msg := "cluster: ownership confirmed; sandbox resumed"
+				if sb.Status != models.SandboxStatusStarted {
+					msg = "cluster: ownership confirmed; the sandbox may start again"
+				}
+				s.logger.Info(msg, "sandbox_id", sb.ID, "status", string(sb.Status))
 			}
 		}
 	}
 	s.restoreFencedRoutes(ctx)
+	s.startLeaseRestarts(restart)
 	return placements, nil
 }
 

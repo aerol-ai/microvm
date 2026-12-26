@@ -32,6 +32,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/failpoint"
 	"github.com/aerol-ai/microvm/internal/identity"
 	"github.com/aerol-ai/microvm/internal/netsplice"
+	"github.com/aerol-ai/microvm/internal/podtrust"
 	"github.com/aerol-ai/microvm/internal/runtime"
 	wasmruntime "github.com/aerol-ai/microvm/internal/runtime/wasm"
 	"github.com/aerol-ai/microvm/internal/scaleobs"
@@ -4739,6 +4740,13 @@ const (
 	// Two causes for the node's work for now; one shared cause is a listed
 	// follow-up.
 	startForFormatConversion
+	// startForLeaseRestart is a pod-mode worker's start of a sandbox its
+	// pod lease ended, once the leader proves the worker still owns it
+	// (ownership_lease_restart.go). It keeps LastActiveAt, and a failed
+	// one leaves the row stopped with its reason, so a later read tries
+	// again: the sandbox was running when its worker lost touch, and an
+	// error row would need a person.
+	startForLeaseRestart
 )
 
 // tenantActivity reports whether the start is the tenant's own doing,
@@ -4786,6 +4794,12 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	}
 	// Read before anything below changes the row in memory.
 	failStatus := s.failedStartStatus(sandbox)
+	// A failed lease restart leaves the row stopped, for a later read to
+	// try again; error would need a person. The rollback writes failStatus
+	// too (rolledBackStatus), so this covers both.
+	if cause == startForLeaseRestart {
+		failStatus = models.SandboxStatusStopped
+	}
 	// A start of a sandbox whose row says started did not begin its run:
 	// the start API takes any status (a retry, the second of two
 	// concurrent calls), and every runtime answers a start of a running
@@ -4985,6 +4999,11 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	answered := sandbox.StatusReason
 	sandbox.StatusReason = ""
 	sandbox.ExitCode = nil
+	if cause == startForLeaseRestart {
+		// It runs as a recreate on another worker would have made it:
+		// fresh from its image, its programs and files gone.
+		sandbox.StatusReason = models.StatusReasonFailover
+	}
 	// It also clears the error of a start that failed before (the store
 	// writes last_error with every write): a stopped row with last_error is
 	// how a failed start shows (start_failure.go), and a started one must
@@ -5186,6 +5205,8 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	switch cause {
 	case startForRestart:
 		recordSandboxStart(startKindRestarted)
+	case startForLeaseRestart:
+		recordSandboxStart(startKindFailover)
 	case startForUpgradeFlush:
 		recordSandboxStart(startKindUpgradeFlush)
 	case startForFormatConversion:
@@ -8391,6 +8412,16 @@ func (s *Service) Reconcile(ctx context.Context) error {
 			case models.SandboxStatusStopped:
 				sandbox.StatusReason, sandbox.ExitCode = models.StatusReasonReconcile, nil
 				foundStopped = sandbox.Status == models.SandboxStatusStarted
+				// A pod its lease ended while sandboxd was down (an upgrade
+				// that outlasted the lease, a crash loop): the die event was
+				// never seen, so the pod's own end says what happened. It is
+				// the lease's stop, which the worker starts again once the
+				// leader proves the sandbox is still its own (#2249).
+				if foundStopped && state.LeaseEnded && podLeaseEnds(sandbox) {
+					code := podtrust.LeaseEndExitCode
+					sandbox.StatusReason, sandbox.ExitCode = statusReasonOwnershipLeaseExpired, &code
+					sandbox.LastError = podLeaseEndError
+				}
 			case models.SandboxStatusStarted:
 				sandbox.StatusReason, sandbox.ExitCode = "", nil
 			}
@@ -8532,8 +8563,11 @@ func (s *Service) Reconcile(ctx context.Context) error {
 		// has recorded since, and that stop has its own record.
 		recordFound := func(error) {}
 		if foundStopped && s.rowStillStarted(ctx, sandbox.ID) {
-			recordFound = s.beginSystemActionReason(ctx, sandbox.ID, systemActionFoundStopped, models.StatusReasonReconcile)
-			recordSandboxStop(models.StatusReasonReconcile)
+			recordFound = s.beginSystemActionReason(ctx, sandbox.ID, systemActionFoundStopped, sandbox.StatusReason)
+			recordSandboxStop(sandbox.StatusReason)
+			if sandbox.StatusReason == statusReasonOwnershipLeaseExpired {
+				podLeaseEndsTotal.Add(1)
+			}
 		}
 		// Only the run state: this pass read every row before it asked the
 		// runtimes, and a change made since (a policy, tags, lifecycle

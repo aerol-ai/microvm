@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/podtrust"
 	"github.com/aerol-ai/microvm/pkg/docker"
 )
 
@@ -240,9 +242,23 @@ func (c *podCache) observeLocked(p *Pod, emit bool) {
 			if t.Reason == "OOMKilled" {
 				c.publishFor(p, "oom", 0, t.FinishedAt)
 			}
-			c.publishFor(p, "die", int(t.ExitCode), t.FinishedAt)
+			ev := eventOf(p, "die", int(t.ExitCode), t.FinishedAt)
+			ev.LeaseEnded = endedByLease(p, t)
+			c.publishEvent(p, ev)
 		}
 	}
+}
+
+// endedByLease reports whether t, the end of p's sandbox container, is its
+// toolboxd ending the sandbox because its lease ran out: a pod that holds a
+// lease, exit podtrust.LeaseEndExitCode, and toolboxd's termination message.
+// The exit code alone is not enough, since the image's own program may exit
+// with 75 too. A program that also writes that message ends only its own
+// sandbox, which the worker then starts again only once the leader proves
+// the sandbox is still this node's: what a start call would do.
+func endedByLease(p *Pod, t *StateTerminated) bool {
+	return t != nil && leaseOf(p) > 0 && t.ExitCode == podtrust.LeaseEndExitCode &&
+		strings.TrimSpace(t.Message) == podtrust.LeaseEndMessage
 }
 
 // removedLocked records that p is gone. A sandbox seen running whose exit
@@ -327,6 +343,12 @@ func (c *podCache) endedLocked(p *Pod) {
 // publishFor publishes an event of p's sandbox, and nothing for a parked
 // pod. Callers hold mu.
 func (c *podCache) publishFor(p *Pod, action string, exit int, at *time.Time) {
+	c.publishEvent(p, eventOf(p, action, exit, at))
+}
+
+// publishEvent publishes ev, an event of p, under the sandbox p serves; a
+// pod that serves none (a parked pod) publishes nothing. Callers hold mu.
+func (c *podCache) publishEvent(p *Pod, ev docker.DockerEvent) {
 	id, ok := sandboxIDOf(p), true
 	if c.idOf != nil {
 		id, ok = c.idOf(p)
@@ -334,7 +356,6 @@ func (c *podCache) publishFor(p *Pod, action string, exit int, at *time.Time) {
 	if !ok {
 		return
 	}
-	ev := eventOf(p, action, exit, at)
 	ev.SandboxID = id
 	c.publishLocked(ev)
 }

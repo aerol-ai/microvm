@@ -342,13 +342,19 @@ func TestEndPodSandbox(t *testing.T) {
 		oldUser := userCommandPID.Load()
 		userCommandPID.Store(userPID)
 		t.Cleanup(func() { userCommandPID.Store(oldUser) })
-		endPodSandbox(logger, "the worker's lease ran out", func(code int) { exit = code })
+		endPodSandbox(logger, podtrust.LeaseEndReason, func(code int) { exit = code })
 		msg, _ := os.ReadFile(terminationLogPath)
 		return kills, exit, string(msg)
 	}
 	kills, exit, msg := run(t, 1, 0)
 	if len(kills) != 1 || kills[0] != (kill{-1, syscall.SIGKILL}) || exit != podLeaseExitCode || !strings.Contains(msg, "lease ran out") {
 		t.Fatalf("as PID 1: kills %v, exit %d, message %q; want kill -1, exit %d, the reason", kills, exit, msg, podLeaseExitCode)
+	}
+	// The worker tells a lease end from the sandbox's own exit by exactly
+	// these two (kubepod endedByLease), and starts only a lease end again
+	// once the leader proves it still owns the sandbox (#2241).
+	if exit != podtrust.LeaseEndExitCode || msg != podtrust.LeaseEndMessage {
+		t.Fatalf("lease end: exit %d message %q, want %d %q", exit, msg, podtrust.LeaseEndExitCode, podtrust.LeaseEndMessage)
 	}
 	if kills, exit, _ := run(t, 4242, 777); len(kills) != 1 || kills[0] != (kill{-777, syscall.SIGKILL}) || exit != podLeaseExitCode {
 		t.Fatalf("not PID 1: kills %v, exit %d; want only the command's group", kills, exit)

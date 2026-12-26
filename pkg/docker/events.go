@@ -25,6 +25,13 @@ type DockerEvent struct {
 	// (internal/service/run_starts.go), so seconds are not enough: a start
 	// often follows the exit within the same second. Zero when unknown.
 	Time time.Time
+	// LeaseEnded is a "die" of a pod-mode sandbox that ended itself because
+	// its lease ran out (podtrust.LeaseEndExitCode with toolboxd's
+	// LeaseEndMessage), not because its program exited. Only the kubepod
+	// driver sets it. The service records the stop as
+	// ownership_lease_expired and starts the sandbox again once the leader
+	// proves this node still owns it.
+	LeaseEnded bool
 }
 
 // StreamEvents subscribes to Docker's /events feed for managed containers and

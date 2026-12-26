@@ -43,8 +43,9 @@ import (
 
 // podLeaseExitCode is toolboxd's exit code when its lease ran out
 // (EX_TEMPFAIL): the pod ends Failed with it, and the termination message
-// says why.
-const podLeaseExitCode = 75
+// says why. The worker reads both to tell a lease end from the sandbox's
+// own exit (podtrust.LeaseEndExitCode, podtrust.LeaseEndMessage).
+const podLeaseExitCode = podtrust.LeaseEndExitCode
 
 // maxLeaseBody bounds one renewal: two small fields.
 const maxLeaseBody = 4 << 10
@@ -100,7 +101,7 @@ func (l *podLease) grant(g podtrust.LeaseGrant) (podtrust.LeaseState, error) {
 		fire := l.endLocked()
 		l.mu.Unlock()
 		if fire {
-			l.end("the worker's lease ran out")
+			l.end(podtrust.LeaseEndReason)
 		}
 		return podtrust.LeaseState{}, errLeaseEnded
 	}
@@ -131,7 +132,7 @@ func (l *podLease) check() {
 	fire := l.lapsedLocked(now, ok) && l.endLocked()
 	l.mu.Unlock()
 	if fire {
-		l.end("the worker's lease ran out")
+		l.end(podtrust.LeaseEndReason)
 	}
 }
 

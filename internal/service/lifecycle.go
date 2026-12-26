@@ -49,6 +49,14 @@ func (s *Service) PauseSandbox(ctx context.Context, id string) (*models.Sandbox,
 			}
 			return s.scopedGet(ctx, id)
 		}
+		// Or stopped by its pod lease, which its worker starts again once
+		// it is back in touch (ownership_lease_restart.go).
+		if sandbox.StatusReason == statusReasonOwnershipLeaseExpired {
+			if _, err := s.store.SetStatusReasonIfStatus(ctx, id, models.SandboxStatusStopped, models.StatusReasonUserStop, nil); err != nil {
+				return nil, err
+			}
+			return s.scopedGet(ctx, id)
+		}
 		return sandbox, nil
 	case models.SandboxStatusStarted:
 		if err := s.refuseConfidentialPause(sandbox); err != nil {

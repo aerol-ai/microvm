@@ -296,10 +296,10 @@ Every sandbox has a `statusReason`. It tells you why the sandbox is in its curre
 | `reconcile` | stopped | The server found the sandbox stopped but did not see it stop, so it cannot say why. This can happen after the server itself restarts. |
 | `format_conversion` | stopped | A Firecracker sandbox's server is being taken out of service, and no other server can load its saved memory. So the server stopped it to boot it again from its disks, in a form the other servers can load. It is started again at once, so you usually see this reason only for a moment. This finishes even if the server restarts in the middle. If the server is no longer being taken out of service by then, it starts the sandbox again on its next [reconcile](/reconcile/) check, within 5 minutes by default. Its running programs restart, and its files stay. A sandbox that was already stopped keeps its own reason. Its audit log gets a `node.snapshot_format_conversion` record. |
 | `program_exited` | stopped or started | The sandbox's main program ended. `exitCode` says how. |
-| `failover` | started | The server the sandbox ran on failed, so the sandbox was created again on another server. Running programs and files outside a volume were lost. |
+| `failover` | started | The server the sandbox ran on failed, so the sandbox was created again on another server. Running programs and files outside a volume were lost. In pod mode, this also means the sandbox's own server started it again, fresh from its image, after it was cut off from the cluster for too long (see `ownership_lease_expired`). |
 | `restarted` | started | The sandbox crashed and was started again for you. `exitCode` is the exit code of the crash. |
 | `failover_disabled` | started | Its worker cannot freeze it alone, so its `failover.policy=recreate` was turned off (Kubernetes workers). It keeps running, but is not created again elsewhere if its worker dies. |
-| `ownership_lease_expired` | stopped | Its worker lost touch with the cluster, could not freeze it alone, and stopped it so it never runs beside a copy made elsewhere. Start it again once the worker is back. |
+| `ownership_lease_expired` | stopped | Its worker lost touch with the cluster, could not freeze it alone, and stopped it so it never runs beside a copy made elsewhere. In pod mode, the sandbox's pod stops itself this way. When the worker is back in touch and the cluster says the sandbox is still its own, the worker starts it again by itself, fresh from its image, and the reason becomes `failover`. If you stop or pause it first, it stays stopped. On other installs, start it again once the worker is back. |
 
 A sandbox that you created or started yourself has no reason. Starting a sandbox clears the reason. `lastError` still holds the full message, such as `container exited with code 3`.
 
@@ -476,15 +476,16 @@ Each record's `ref` says what happened, and `reason` says why, using the same wo
 | `SYSTEM lifecycle.auto_delete` | `system:lifecycle` | A delete timer ran out. `reason` is `idle`, `max_age` (this includes `destroyAt`) or `program_exited`. |
 | `SYSTEM lifecycle.disk_limit_stop` | `system:lifecycle` | The sandbox wrote more than its disk size. |
 | `SYSTEM lifecycle.restart_on_failure` | `system:lifecycle` | `restartOnFailure` started it again. `reason` is the crash: `crashed` or `out_of_memory`. |
-| `SYSTEM runtime.exited` | `system:runtime` | The sandbox went down without anyone asking. `reason` is `crashed`, `out_of_memory` or `program_exited`. |
+| `SYSTEM runtime.exited` | `system:runtime` | The sandbox went down without anyone asking. `reason` is `crashed`, `out_of_memory`, `program_exited` or, in pod mode, `ownership_lease_expired`. |
 | `SYSTEM runtime.removed` | `system:runtime` | The sandbox's container was removed outside the server. |
-| `SYSTEM reconcile.found_stopped` | `system:reconcile` | The server found the sandbox stopped without seeing it stop. |
+| `SYSTEM reconcile.found_stopped` | `system:reconcile` | The server found the sandbox stopped without seeing it stop. `reason` is `reconcile` or, in pod mode, `ownership_lease_expired` for a pod that stopped itself while the server was down. |
 | `SYSTEM reconcile.reap` | `system:reconcile` | The sandbox's container was gone, so the server deleted the sandbox. |
 | `SYSTEM cluster.deleted_while_away` | `system:boot-restore` or `system:reconcile` | The sandbox was deleted while its server was cut off from the cluster. When the server came back, it deleted its leftover copy. |
 | `SYSTEM cluster.unproven_while_away` | `system:boot-restore` or `system:reconcile` | The server came back after being cut off for longer than the cluster keeps its delete records (`SB_AUDIT_DELETED_GRACE`, 1 hour by default). The cluster had no record of this sandbox, so nothing showed it was still meant to exist, and the server deleted its copy. |
 | `SYSTEM failover.recreated` | `system:failover` | The sandbox was created again on another server after its server failed. |
 | `SYSTEM failover.disabled` | `system:failover` | Its server cannot freeze it alone, so its `recreate` policy was turned off. `reason` says why. |
 | `SYSTEM failover.lease_stop` | `system:failover` | Its server lost touch with the cluster and could not freeze it alone, so it stopped it. |
+| `SYSTEM failover.lease_restart` | `system:failover` | Pod mode only. The sandbox's pod had stopped itself while its server was cut off from the cluster. When the server was back and the cluster said the sandbox was still its own, the server started it again. `reason` is `ownership_lease_expired`. |
 | `SYSTEM move.restored` | `system:move` | A machine replacement moved the running gVisor sandbox to another server with its memory: its programs kept running. `reason` is `moved`. |
 
 A stop or delete that you ask for is in the same log, under your own caller. Reading the audit log needs the `audit.read` permission.
