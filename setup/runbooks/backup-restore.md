@@ -415,7 +415,9 @@ Then the operator:
    `nodeCertSecret`. cert-manager then signs that key again for server 0's
    Certificate. Once `<cell>-server-0-cert` exists (phase `SecretWritten`
    or later), the operator does not read `nodeCertSecret` again. Delete
-   it then: it holds server 0's private key.
+   it then: it holds server 0's private key. Do not put another key in
+   `<cell>-server-0-cert`: the restored cell accepts only the backup's
+   key for server 0, and refuses server 0's calls with any other.
 4. Starts server 0. It leads alone with the backup's records: condition
    `Bootstrapped`, reason `Restored`. The `Restored` event names the
    backup file and its SHA-256.

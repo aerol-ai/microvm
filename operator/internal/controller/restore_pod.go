@@ -307,11 +307,15 @@ func certManagerAnnotations(c *v1.AerolCluster, certificate string) map[string]s
 // A Secret this restore wrote (owned by this AerolCluster) is the one:
 // the source is not read again, so a person may delete it once this one
 // is written (the runbook says when), and the pass that finds it after a
-// lost status write goes on. A Secret someone else wrote is compared with
-// the source by its public key, never by its bytes: the same key in
-// another PEM encoding is the same key. Another key here would lock
-// server 0 out, so that is said and waited on: deleting a key is a
-// person's call.
+// lost status write goes on. Its key is not checked again either, and
+// need not be: cert-manager signs that key again and keeps it
+// (rotationPolicy Never), and a key put there by hand is refused by the
+// cell itself, whose restored state admits only the backup's key for
+// server 0 (internal/cluster checkPeerKey, on the Raft link and the
+// internal routes). A Secret someone else wrote is compared with the
+// source by its public key, never by its bytes: the same key in another
+// PEM encoding is the same key. Another key here would lock server 0 out,
+// so that is said and waited on: deleting a key is a person's call.
 func (r *ClusterReconciler) writeServer0Cert(ctx context.Context, c *v1.AerolCluster) (bool, error) {
 	rf, server0 := c.Spec.Servers.RestoreFrom, ServerName(c.Name, 0)
 	name := types.NamespacedName{Namespace: c.Namespace, Name: NodeCert(server0)}
