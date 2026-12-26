@@ -24,14 +24,15 @@ func NewLogger(w io.Writer) *slog.Logger {
 
 // parseLogLevel maps SB_LOG_LEVEL's word to a level. ok is false for any
 // other word, and the level is then INFO. Upper case and spaces are
-// accepted: the setting took any word before it did anything.
+// accepted, and so is "warning" for warn: the setting took any word before
+// it did anything, and that one is the likeliest to be there already.
 func parseLogLevel(word string) (slog.Level, bool) {
 	switch strings.ToLower(strings.TrimSpace(word)) {
 	case "debug":
 		return slog.LevelDebug, true
 	case "", "info":
 		return slog.LevelInfo, true
-	case "warn":
+	case "warn", "warning":
 		return slog.LevelWarn, true
 	case "error":
 		return slog.LevelError, true

@@ -147,6 +147,7 @@ each try, the new connections reach this gateway's own site again.
      they are replaced.
    - On a host, put `SB_LOG_LEVEL=debug` in `/etc/sandboxd/sandboxd.env`
      and restart sandboxd.
+   - On a managed build, see microvm-billing#34.
 
    Each `421` then logs `ingress host answered 421` with the host and the
    owner node the index gave. Check that the owner node the line names is

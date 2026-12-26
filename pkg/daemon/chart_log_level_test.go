@@ -45,3 +45,45 @@ func TestChartLogLevelReachesEveryNode(t *testing.T) {
 		}
 	})
 }
+
+// Only SB_LOG_LEVEL was added to what control pods take from
+// worker.extraEnv: a worker-only setting still reaches workers alone, and
+// a platform-volume setting still reaches servers and workers, never a
+// gateway. A wider pass-through (every SB_ setting, say) fails here.
+func TestChartLogLevelPassThroughIsNarrow(t *testing.T) {
+	helm := chartHelm(t)
+	const (
+		level   = "SB_LOG_LEVEL"
+		worker  = "SB_TOOLBOX_WAIT_TIMEOUT"
+		volumes = "SB_PLATFORM_VOLUMES_NFS_OPTIONS"
+	)
+	out, err := renderChart(helm, append(slices.Clone(chartClusterFlags),
+		"--set", "worker.extraEnv."+level+"=debug",
+		"--set", "worker.extraEnv."+worker+"=45s",
+		"--set", "worker.extraEnv."+volumes+"=nfsvers=4.1")...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		role string
+		want map[string]bool // setting -> it must be in the pod's env
+	}{
+		{"server", map[string]bool{level: true, worker: false, volumes: true}},
+		{"gateway", map[string]bool{level: true, worker: false, volumes: false}},
+		{"worker", map[string]bool{level: true, worker: true, volumes: true}},
+	} {
+		t.Run(tc.role, func(t *testing.T) {
+			var env map[string]string
+			if tc.role == "worker" {
+				env = workerEnv(t, out, "agent")
+			} else {
+				env = controlEnv(t, out, tc.role)
+			}
+			for k, want := range tc.want {
+				if _, got := env[k]; got != want {
+					t.Errorf("the %s pod has %s: %v; want %v", tc.role, k, got, want)
+				}
+			}
+		})
+	}
+}

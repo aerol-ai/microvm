@@ -153,10 +153,12 @@ func fchPy(t *testing.T, stdin, code string, args ...string) string {
 	return string(out)
 }
 
-// sandboxd logs the jailer-user switch with slog's text handler
-// (cmd/sandboxd). The line here is made the same way, with the message and
-// fields pkg/daemon logs, and fchost-check.py must read every field back;
-// the strings it looks for must still be in sandboxd's code.
+// sandboxd logs the jailer-user switch with slog's text handler on stdout:
+// cmd/sandboxd builds its logger with daemon.NewLogger(os.Stdout), and
+// NewLogger (pkg/daemon log_level.go) is a slog text handler. The line here
+// is made the same way, with the message and fields pkg/daemon logs, and
+// fchost-check.py must read every field back; the strings it looks for must
+// still be in sandboxd's code.
 func TestFCHostReadsSandboxdsSwitchLine(t *testing.T) {
 	src := map[string][]string{
 		filepath.Join("pkg", "daemon", "firecracker_jailer_user.go"): {
@@ -166,7 +168,8 @@ func TestFCHostReadsSandboxdsSwitchLine(t *testing.T) {
 		},
 		filepath.Join("internal", "runtime", "firecracker", "jailer_user.go"): {`JailerUserName = "sandboxd-jailer"`},
 		filepath.Join("pkg", "daemon", "daemon.go"):                           {`"firecracker: running VMs taken over from the previous sandboxd"`},
-		filepath.Join("cmd", "sandboxd", "main.go"):                           {"slog.NewTextHandler(os.Stdout"},
+		filepath.Join("cmd", "sandboxd", "main.go"):                           {"daemon.NewLogger(os.Stdout)"},
+		filepath.Join("pkg", "daemon", "log_level.go"):                        {"slog.New(slog.NewTextHandler(w, "},
 	}
 	for f, wants := range src {
 		b, err := os.ReadFile(filepath.Join(repoRoot(t), f))
