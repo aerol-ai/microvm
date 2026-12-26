@@ -1608,6 +1608,8 @@ with `source` (what it asks) and `last_error` (why the last ask failed).
      floor file the worker could not write. The worker keeps the version
      it uses, but after a restart it starts from the file as it was.
      Check the disk that holds `SB_DB_PATH`.
+   - Both keys fire `SandboxdIdentityFloorFileErrors`: see
+     [Identity floor file errors](#identity-floor-file-errors).
    - A new worker has no file, and takes "none" as before. So does a
      worker pod on the chart's default `emptyDir` state volume after its
      pod was replaced; a container restart keeps the file.
@@ -1625,6 +1627,39 @@ with `source` (what it asks) and `last_error` (why the last ask failed).
 
 No restart is needed: the node asks every 5 s and stops waiting on the
 first answer.
+
+### Identity floor file errors
+
+`SandboxdIdentityFloorFileErrors` (warning) fires when a worker of a
+remote cell fails on its floor file, `identity-approved-floor.json` in
+the folder of `SB_DB_PATH` (see step 4 of
+[Identity waiting](#identity-waiting)). The file keeps the worker from
+taking an older identity file after a restart. The `key` label says
+which step failed, and `aerolvm_identity_floor_file_errors_total{key}`
+counts each failure.
+
+- `key="write"`: the worker could not write the file, or wrote it but
+  could not sync its folder. Its log says "could not write this worker's
+  approved identity floor file", "could not sync its folder", or "still
+  cannot sync the folder". The floor in memory is right, and the worker
+  keeps the version it uses. But if the node crashes before the disk
+  catches up, the file may come back one version behind. Check the disk
+  under `SB_DB_PATH`: is it full, read-only, or are there I/O errors in
+  the kernel log? Fix the disk; no restart is needed:
+  - after a folder sync that failed, the worker syncs the folder again
+    on every pass (every 60 s, or every 5 s while it waits), and logs
+    "the file is durable" when a sync works;
+  - after a write that failed, the next version it takes writes the
+    file again.
+- `key="read"`: the worker cannot read or parse the file. Until it
+  can, it refuses the answer that the cell holds no approved file. Follow
+  step 4 of [Identity waiting](#identity-waiting): fix the file or
+  remove it.
+
+The counter rises on every pass while the disk keeps failing, so the
+alert stays on. It clears 15 minutes after the last failure. Its
+severity is warning: one failed write is a disk problem, and the floor
+in memory stays right. The key-custody owners may raise it.
 
 ### Identity file after a Secret restore
 

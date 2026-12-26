@@ -201,11 +201,30 @@ func (f *workerIdentityFloor) raise(version uint64, sum [32]byte) error {
 
 // settle syncs the folder again after a write that moved the file but
 // failed its fsync (errRenamedNotSynced), and clears that mark once it
-// works: a raise to the same version and a reset's Again run it (#2299).
+// works: a raise to the same version and a reset's Again run it (#2299),
+// and so does each worker pass (resync).
 func (f *workerIdentityFloor) settle() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.settleLocked()
+}
+
+// resync is settle for a worker's pass (#2326). A plain pass never raises
+// to the version it holds (identity.ApprovedFiles.Offer offers nothing
+// for it), so without this a write left unsynced stayed so until the
+// next version. It syncs only while the mark is set: a pass after a
+// clean write takes the lock and no fsync. synced is true when this call
+// cleared the mark.
+func (f *workerIdentityFloor) resync() (synced bool, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !errors.Is(f.err, errRenamedNotSynced) {
+		return false, nil
+	}
+	if err := f.settleLocked(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (f *workerIdentityFloor) settleLocked() error {
@@ -261,6 +280,30 @@ func (s *Service) raiseWorkerFloor(a *approvedIdentity, ap identity.SignInApprov
 	default:
 		s.logger.Warn("identity: could not write this worker's approved identity floor file; it keeps the version, but a restart before the next write starts from the file as it was",
 			"version", ap.Version, "path", a.workerFloor.path, "error", err)
+	}
+}
+
+// settleWorkerFloor runs resync on a worker's pass. A sync that fails
+// keeps the mark and counts key write again (settleLocked), so
+// SandboxdIdentityFloorFileErrors stays firing while the disk fails; its
+// line is logged at once, then at most once a minute, as floorLogDue
+// does for the wait.
+func (s *Service) settleWorkerFloor(a *approvedIdentity) {
+	if a.workerFloor == nil {
+		return
+	}
+	synced, err := a.workerFloor.resync()
+	switch {
+	case s.logger == nil:
+	case err != nil:
+		if s.approvedLogDue(&a.settleLogged) {
+			s.logger.Warn("identity: still cannot sync the folder of this worker's approved identity floor file; a crash before the disk catches up may bring back the floor as it was",
+				"path", a.workerFloor.path, "error", err,
+				"hint", "check the disk under SB_DB_PATH; see the SandboxdIdentityFloorFileErrors runbook")
+		}
+	case synced:
+		s.logger.Info("identity: synced the folder of this worker's approved identity floor file; the file is durable",
+			"path", a.workerFloor.path)
 	}
 }
 

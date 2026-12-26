@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/identity"
@@ -369,6 +370,102 @@ func TestWorkerIdentityFloorRaise(t *testing.T) {
 			}
 		}
 	})
+}
+
+// #2326: a worker took version 1, and its floor file's rename landed but
+// the folder fsync failed. A plain pass offers nothing (the worker holds
+// version 1), so it never raises: it syncs the folder again itself. A
+// sync that fails keeps the write unclear and counts key write again, and
+// its line is logged at once, then at most once a minute. One that works
+// clears the mark. A pass with the mark clear never syncs.
+func TestWorkerIdentityFloorPassResyncs(t *testing.T) {
+	ctx := context.Background()
+	rc := newRemoteCell(t)
+	path := rc.withWorkerDisk()
+	gw := rc.approvedGateway("gw-1")
+	rc.st.setSignIn(approvedFile(t, approvalKeyOf(t, gw.svc), approvedTestCell, 0, nil, 1, identityDoc("One")))
+	gw.pass(ctx)
+	rc.st.setGateways(gw.svc)
+
+	wk := rc.approvedWorker()
+	now := time.Now()
+	wk.svc.gatewayMirror().now = func() time.Time { return now }
+	f := wk.a.workerFloor
+	syncs, failing := 0, true
+	f.syncDir = func(*os.File) error {
+		syncs++
+		if failing {
+			return errors.New("the folder's fsync failed")
+		}
+		return nil
+	}
+	writes := func() int64 { return mapCount(workerFloorErrorsMetric(), workerFloorErrWrite) }
+	unclear := func() bool {
+		_, _, err := f.state()
+		return errors.Is(err, errRenamedNotSynced)
+	}
+	lines := func() int { return strings.Count(wk.logs.String(), "still cannot sync the folder") }
+	before := writes()
+
+	wk.pass(ctx) // takes version 1; the rename lands, the fsync fails
+	if inForce(wk) != "One" || readFloorFile(t, path) != 1 || syncs != 1 || writes() != before+1 || !unclear() {
+		t.Fatalf("the raise: %q in force, file %d, %d syncs, +%d counted, unclear %v", inForce(wk), readFloorFile(t, path), syncs, writes()-before, unclear())
+	}
+	// The disk still fails: each plain pass syncs, fails and counts; the
+	// line is logged once.
+	for i := 2; i <= 3; i++ {
+		wk.pass(ctx)
+		if syncs != i || writes() != before+int64(i) || !unclear() || lines() != 1 {
+			t.Fatalf("plain pass %d: %d syncs, +%d counted, unclear %v, %d lines\n%s", i, syncs, writes()-before, unclear(), lines(), wk.logs.String())
+		}
+	}
+	now = now.Add(approvedWaitLogEvery)
+	wk.pass(ctx)
+	if syncs != 4 || writes() != before+4 || !unclear() || lines() != 2 {
+		t.Fatalf("a minute later: %d syncs, +%d counted, unclear %v, %d lines", syncs, writes()-before, unclear(), lines())
+	}
+	// The disk is back: the next pass syncs and clears the mark.
+	failing = false
+	wk.pass(ctx)
+	if syncs != 5 || writes() != before+4 || unclear() || !strings.Contains(wk.logs.String(), "the file is durable") {
+		t.Fatalf("the sync that works: %d syncs, +%d counted, unclear %v\n%s", syncs, writes()-before, unclear(), wk.logs.String())
+	}
+	// Clean: no pass syncs again.
+	for range 3 {
+		wk.pass(ctx)
+	}
+	if syncs != 5 || inForce(wk) != "One" || readFloorFile(t, path) != 1 {
+		t.Fatalf("passes after a clean write: %d syncs, %q in force, file %d", syncs, inForce(wk), readFloorFile(t, path))
+	}
+}
+
+// A worker whose floor file was written cleanly never syncs on a pass,
+// and a gateway, which keeps no floor file, has nothing to sync (#2326).
+func TestWorkerIdentityFloorCleanPassNeverSyncs(t *testing.T) {
+	ctx := context.Background()
+	rc := newRemoteCell(t)
+	rc.withWorkerDisk()
+	gw := rc.approvedGateway("gw-1")
+	rc.st.setSignIn(approvedFile(t, approvalKeyOf(t, gw.svc), approvedTestCell, 0, nil, 1, identityDoc("One")))
+	gw.pass(ctx)
+	rc.st.setGateways(gw.svc)
+	wk := rc.approvedWorker()
+	wk.pass(ctx) // a clean write of version 1, with the real fsync
+	var syncs int
+	wk.a.workerFloor.syncDir = func(*os.File) error { syncs++; return nil }
+	for range 3 {
+		wk.pass(ctx)
+	}
+	if syncs != 0 || inForce(wk) != "One" {
+		t.Fatalf("clean passes: %d syncs, %q in force", syncs, inForce(wk))
+	}
+	if gw.a.workerFloor != nil {
+		t.Fatal("a gateway keeps a floor file")
+	}
+	gw.svc.settleWorkerFloor(gw.a)
+	if synced, err := (&workerIdentityFloor{path: filepath.Join(t.TempDir(), workerIdentityFloorName)}).resync(); synced || err != nil {
+		t.Fatalf("a floor never written: synced %v, %v", synced, err)
+	}
 }
 
 // syncFailsOnce is a folder fsync that fails its first call only; calls

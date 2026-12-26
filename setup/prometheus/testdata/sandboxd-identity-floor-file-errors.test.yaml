@@ -1,0 +1,171 @@
+# promtool unit tests for SandboxdIdentityFloorFileErrors
+# (sandboxd-alerts.yml, #2326): a worker's first floor file error fires
+# at once, though its series is born at 1 where increase() sees no rise;
+# a later error on the same node fires again through increase(); a disk
+# that keeps failing keeps it firing, and it clears 15 minutes after the
+# last error; each key fires on its own; a restart that drops the counter
+# does not fire. A new series fires for its first 15 minutes, no less,
+# and a rise of exactly 1 fires. alerts_test.go runs them on this file
+# and again on the chart's copy of the rule.
+rule_files:
+  - ../sandboxd-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # A worker's first write error at 10m fires at once, and clears once
+  # the series is 15 minutes old.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_identity_floor_file_errors_total{instance="wk1:8080",job="sandboxd",key="write"}'
+        values: '_x9 1x40'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SandboxdIdentityFloorFileErrors
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: SandboxdIdentityFloorFileErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "wk1:8080"
+              key: write
+            exp_annotations:
+              summary: "a worker's identity floor file failed (write)"
+              description: "wk1:8080, a worker of a remote cell, failed on its identity floor file (key write), the file that keeps it from taking an older identity file after a restart. Key write: it could not write the file, or wrote it but could not sync its folder; the floor in memory is right, but a crash before the disk catches up may bring the file back one version. Key read: it cannot read the file, and refuses the answer that the cell holds no approved file. Check the disk under SB_DB_PATH."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-floor-file-errors"
+      - eval_time: 26m
+        alertname: SandboxdIdentityFloorFileErrors
+        exp_alerts: []
+
+  # A disk that keeps failing: each pass's sync of the folder fails and
+  # counts, from 5m to 25m. The alert holds, and clears 15 minutes after
+  # the last error.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_identity_floor_file_errors_total{instance="wk2:8080",job="sandboxd",key="write"}'
+        values: '_x4 1+1x20 21x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: SandboxdIdentityFloorFileErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "wk2:8080"
+              key: write
+            exp_annotations:
+              summary: "a worker's identity floor file failed (write)"
+              description: "wk2:8080, a worker of a remote cell, failed on its identity floor file (key write), the file that keeps it from taking an older identity file after a restart. Key write: it could not write the file, or wrote it but could not sync its folder; the floor in memory is right, but a crash before the disk catches up may bring the file back one version. Key read: it cannot read the file, and refuses the answer that the cell holds no approved file. Check the disk under SB_DB_PATH."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-floor-file-errors"
+      - eval_time: 45m
+        alertname: SandboxdIdentityFloorFileErrors
+        exp_alerts: []
+
+  # A file it cannot read and a write that fails, on one worker: each key
+  # is its own alert.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_identity_floor_file_errors_total{instance="wk3:8080",job="sandboxd",key="read"}'
+        values: '_x2 1x30'
+      - series: 'aerolvm_identity_floor_file_errors_total{instance="wk3:8080",job="sandboxd",key="write"}'
+        values: '_x2 1x30'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: SandboxdIdentityFloorFileErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "wk3:8080"
+              key: read
+            exp_annotations:
+              summary: "a worker's identity floor file failed (read)"
+              description: "wk3:8080, a worker of a remote cell, failed on its identity floor file (key read), the file that keeps it from taking an older identity file after a restart. Key write: it could not write the file, or wrote it but could not sync its folder; the floor in memory is right, but a crash before the disk catches up may bring the file back one version. Key read: it cannot read the file, and refuses the answer that the cell holds no approved file. Check the disk under SB_DB_PATH."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-floor-file-errors"
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "wk3:8080"
+              key: write
+            exp_annotations:
+              summary: "a worker's identity floor file failed (write)"
+              description: "wk3:8080, a worker of a remote cell, failed on its identity floor file (key write), the file that keeps it from taking an older identity file after a restart. Key write: it could not write the file, or wrote it but could not sync its folder; the floor in memory is right, but a crash before the disk catches up may bring the file back one version. Key read: it cannot read the file, and refuses the answer that the cell holds no approved file. Check the disk under SB_DB_PATH."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-floor-file-errors"
+
+  # A write error at 0m (cleared after 15m), then a second one an hour
+  # later: it fires again through increase(). A pod restart at 100m drops
+  # the counter: no alert.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_identity_floor_file_errors_total{instance="wk4:8080",job="sandboxd",key="write"}'
+        values: '1x59 2x40 _x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: SandboxdIdentityFloorFileErrors
+        exp_alerts: []
+      - eval_time: 62m
+        alertname: SandboxdIdentityFloorFileErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "wk4:8080"
+              key: write
+            exp_annotations:
+              summary: "a worker's identity floor file failed (write)"
+              description: "wk4:8080, a worker of a remote cell, failed on its identity floor file (key write), the file that keeps it from taking an older identity file after a restart. Key write: it could not write the file, or wrote it but could not sync its folder; the floor in memory is right, but a crash before the disk catches up may bring the file back one version. Key read: it cannot read the file, and refuses the answer that the cell holds no approved file. Check the disk under SB_DB_PATH."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-floor-file-errors"
+      - eval_time: 110m
+        alertname: SandboxdIdentityFloorFileErrors
+        exp_alerts: []
+
+  # A new series fires for its first 15 minutes, no less. Born at 6m, it
+  # still fires at 20m, 14 minutes in; at 21m it is 15 minutes old and
+  # stops.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_identity_floor_file_errors_total{instance="wk5:8080",job="sandboxd",key="read"}'
+        values: '_x6 1x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: SandboxdIdentityFloorFileErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "wk5:8080"
+              key: read
+            exp_annotations:
+              summary: "a worker's identity floor file failed (read)"
+              description: "wk5:8080, a worker of a remote cell, failed on its identity floor file (key read), the file that keeps it from taking an older identity file after a restart. Key write: it could not write the file, or wrote it but could not sync its folder; the floor in memory is right, but a crash before the disk catches up may bring the file back one version. Key read: it cannot read the file, and refuses the answer that the cell holds no approved file. Check the disk under SB_DB_PATH."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-floor-file-errors"
+      - eval_time: 21m
+        alertname: SandboxdIdentityFloorFileErrors
+        exp_alerts: []
+
+  # A rise of exactly 1 fires. The series is at 0 for 20 minutes, then 1.
+  # From 0, increase() does not reach back past the counter's zero, so at
+  # 25m it is exactly 1: the rule must fire on any rise above 0, not only
+  # on a rise above 1.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_identity_floor_file_errors_total{instance="wk6:8080",job="sandboxd",key="write"}'
+        values: '0x19 1x20'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: SandboxdIdentityFloorFileErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "wk6:8080"
+              key: write
+            exp_annotations:
+              summary: "a worker's identity floor file failed (write)"
+              description: "wk6:8080, a worker of a remote cell, failed on its identity floor file (key write), the file that keeps it from taking an older identity file after a restart. Key write: it could not write the file, or wrote it but could not sync its folder; the floor in memory is right, but a crash before the disk catches up may bring the file back one version. Key read: it cannot read the file, and refuses the answer that the cell holds no approved file. Check the disk under SB_DB_PATH."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-floor-file-errors"
+      - eval_time: 36m
+        alertname: SandboxdIdentityFloorFileErrors
+        exp_alerts: []
