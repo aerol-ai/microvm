@@ -138,7 +138,7 @@ What the report says as the NLB changes:
 | A lookup fails (a timeout, `SERVFAIL`) | Nothing. Aerol keeps the last report, so the records stay. |
 | The name gives addresses that are not public: an internal NLB, or a DNS firewall that answers for public names | Only its public addresses. With none, no address, so Aerol removes the records. A Warning `EdgeStateRefused` names the addresses and says what to fix. |
 | The cluster's DNS adds NAT64 addresses (`64:ff9b::`), as an IPv6 cluster's DNS64 resolver does | The NLB's own addresses, without the NAT64 ones. If the DNS gives only NAT64 addresses, no address, and a Warning says to list other servers in `edge.dnsCheck.nameservers`. |
-| The NLB has more than 8 addresses (IPv4 and IPv6 in 5 or more zones) | The first 8 in sorted order: the orchestrator takes at most 8 in a report. A Warning names the addresses left out. |
+| The NLB has more than 8 addresses (IPv4 and IPv6 in 5 or more zones) | 8 of them, because the orchestrator takes at most 8 in a report. The IPv4 addresses come first, so IPv4-only clients still reach every zone; the last IPv6 addresses are left out. A Warning names the addresses left out. |
 
 The operator knows NLB names in the AWS regions, GovCloud and China. It does not know the AWS European Sovereign Cloud's names (`amazonaws.eu`) yet: it writes such a name as it is, and an orchestrator with no zones listed (the default) refuses it.
 

@@ -55,8 +55,8 @@ func TestLoadBalancerAddresses(t *testing.T) {
 		ok     bool
 		reason string
 		want   []string
-		msg    string // in the message, when set
-		notMsg string // not in the message, when set
+		msg    string   // in the message, when set
+		notMsg []string // none of these in the message
 	}{
 		{name: "A and AAAA, sorted and each once", r: fakeResolver{hosts: map[string][]string{
 			a: {"44.200.1.2", "2600:1f18::5", "3.4.5.6", "::ffff:3.4.5.6"},
@@ -79,10 +79,23 @@ func TestLoadBalancerAddresses(t *testing.T) {
 		// A DNS64 resolver makes up NAT64 addresses for a name with no
 		// IPv6 address: they are not the load balancer's, and no fault.
 		{name: "NAT64 beside the real addresses", r: fakeResolver{hosts: map[string][]string{a: {"3.4.5.6", "64:ff9b::304:506", "64:ff9b:1::a:b"}}},
-			names: []string{a}, known: true, ok: true, reason: LoadBalancerResolved, want: []string{"3.4.5.6"}, notMsg: "64:ff9b"},
+			names: []string{a}, known: true, ok: true, reason: LoadBalancerResolved, want: []string{"3.4.5.6"}, notMsg: []string{"64:ff9b", "only to NAT64"}},
 		{name: "only NAT64", r: fakeResolver{hosts: map[string][]string{a: {"64:ff9b::304:506"}}}, names: []string{a}, known: true, reason: LoadBalancerOnlyNAT64, msg: "only to NAT64 addresses, which a DNS64 resolver makes up"},
-		{name: "NAT64 and a private address", r: fakeResolver{hosts: map[string][]string{a: {"10.0.0.1", "64:ff9b::a00:1"}}}, names: []string{a}, known: true, reason: LoadBalancerNotPublic, msg: "takes: 10.0.0.1", notMsg: "64:ff9b"},
+		// The private address is the name's own, so the name is not
+		// "only NAT64": the message names neither the NAT64 address nor
+		// that clause (#2234).
+		{name: "NAT64 and a private address", r: fakeResolver{hosts: map[string][]string{a: {"10.0.0.1", "64:ff9b::a00:1"}}}, names: []string{a}, known: true, reason: LoadBalancerNotPublic, msg: "takes: 10.0.0.1",
+			notMsg: []string{"64:ff9b", "only to NAT64"}},
 		{name: "one name only NAT64, one public", r: fakeResolver{hosts: map[string][]string{a: {"64:ff9b::304:506"}, b: {"3.4.5.6"}}}, names: []string{a, b}, known: true, reason: LoadBalancerOnlyNAT64, want: []string{"3.4.5.6"}, msg: a},
+		// Two names that disagree: the reason is what a person fixes
+		// first, not the first name's (#2234). Not public, then only
+		// NAT64, then gone ("not public, and one gone" above). Each lists
+		// the lesser reason's name first, and the message keeps every
+		// clause in that order.
+		{name: "only NAT64, and one not public", r: fakeResolver{hosts: map[string][]string{a: {"64:ff9b::304:506"}, b: {"10.0.0.1"}}}, names: []string{a, b}, known: true, reason: LoadBalancerNotPublic,
+			msg: "takes: 10.0.0.1; the load balancer name " + a + " resolves only to NAT64 addresses"},
+		{name: "gone, and one only NAT64", r: fakeResolver{hosts: map[string][]string{b: {"64:ff9b::304:506"}}}, names: []string{a, b}, known: true, reason: LoadBalancerOnlyNAT64,
+			msg: "the load balancer name " + b + " resolves only to NAT64 addresses, which a DNS64 resolver makes up and which are not the load balancer's; the load balancer name " + a + " does not exist"},
 		// A lookup that failed tells nothing: the caller keeps what it had.
 		{name: "a timeout", r: fakeResolver{hosts: map[string][]string{a: {"3.4.5.6"}},
 			errs: map[string]error{b: &net.DNSError{Err: "i/o timeout", Name: b, IsTimeout: true}}}, names: []string{a, b}, reason: LookupFailed},
@@ -93,8 +106,10 @@ func TestLoadBalancerAddresses(t *testing.T) {
 			if got.Known != tc.known || got.OK != tc.ok || got.Reason != tc.reason || !slices.Equal(got.Addresses, tc.want) || got.Message == "" || !strings.Contains(got.Message, tc.msg) {
 				t.Fatalf("LoadBalancerAddresses = %+v, want known %v ok %v %s %q", got, tc.known, tc.ok, tc.reason, tc.want)
 			}
-			if tc.notMsg != "" && strings.Contains(got.Message, tc.notMsg) {
-				t.Fatalf("message %q names %q", got.Message, tc.notMsg)
+			for _, bad := range tc.notMsg {
+				if strings.Contains(got.Message, bad) {
+					t.Fatalf("message %q names %q", got.Message, bad)
+				}
 			}
 		})
 	}
