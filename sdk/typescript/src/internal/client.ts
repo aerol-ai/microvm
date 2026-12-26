@@ -248,6 +248,7 @@ interface ApiWhoAmI {
   role: string;
   team?: string;
   expires_at?: string;
+  created_at?: string;
 }
 
 interface ApiAPIToken {
@@ -269,6 +270,7 @@ function fromApiWhoAmI(w: ApiWhoAmI): WhoAmI {
   if (w.principal.name) out.principal.name = w.principal.name;
   if (w.team) out.team = w.team;
   if (w.expires_at) out.expiresAt = w.expires_at;
+  if (w.created_at) out.createdAt = w.created_at;
   return out;
 }
 

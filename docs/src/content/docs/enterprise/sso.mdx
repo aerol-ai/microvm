@@ -76,6 +76,7 @@ Any credential can ask the server who it is. Run this first when a call is refus
     const me = await client.whoami();
     console.log(me.principal.name ?? me.principal.id);
     console.log(me.role, me.team ?? "", me.expiresAt ?? "never expires");
+    console.log("made", me.createdAt ?? "(not a token)");
     ```
   </TabItem>
   <TabItem label="Python">
@@ -87,6 +88,7 @@ Any credential can ask the server who it is. Run this first when a call is refus
     me = client.whoami()
     print(me["principal"].get("name", me["principal"]["id"]))
     print(me["role"], me.get("team", ""), me.get("expiresAt", "never expires"))
+    print("made", me.get("createdAt", "(not a token)"))
     ```
   </TabItem>
   <TabItem label="Go">
@@ -105,6 +107,9 @@ Any credential can ask the server who it is. Run this first when a call is refus
     if me.ExpiresAt != nil {
         fmt.Println("expires", me.ExpiresAt)
     }
+    if me.CreatedAt != nil {
+        fmt.Println("made", me.CreatedAt)
+    }
     ```
   </TabItem>
   <TabItem label="Rust">
@@ -116,6 +121,7 @@ Any credential can ask the server who it is. Run this first when a call is refus
     let me = client.whoami()?;
     println!("{} {}", me.principal.id, me.principal.name);
     println!("{} {:?} {:?}", me.role, me.team, me.expires_at);
+    println!("made {:?}", me.created_at);
     ```
   </TabItem>
   <TabItem label="Java">
@@ -128,6 +134,7 @@ Any credential can ask the server who it is. Run this first when a call is refus
     WhoAmI me = client.whoami();
     System.out.println(me.principal.id + " " + me.principal.name);
     System.out.println(me.role + " " + me.team + " " + me.expiresAt);
+    System.out.println("made " + me.createdAt);
     ```
   </TabItem>
 </Tabs>
@@ -136,6 +143,7 @@ Any credential can ask the server who it is. Run this first when a call is refus
 - `principal.name` is for people to read, such as `ci-deploy` or `alice@acme.com`.
 - `team` is a team name, or `*` for every team.
 - `expiresAt` is when the credential stops working. The server token never expires, so it has none.
+- `createdAt` is when an API token was made. Other credentials have none. With `expiresAt`, it tells how much of the token's life is left.
 
 From a terminal, `aerolvm whoami` prints the same thing. `aerolvm whoami --explain` also shows which rule gave you your role. See the [CLI](/cli/#check-who-you-are).
 

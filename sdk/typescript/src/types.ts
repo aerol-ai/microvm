@@ -1296,6 +1296,11 @@ export interface WhoAmI {
   team?: string;
   /** When the credential stops working (RFC 3339); absent if it never does. */
   expiresAt?: string;
+  /**
+   * When the credential was made (RFC 3339): an API token's creation time.
+   * Absent for other credentials, and from servers older than this field.
+   */
+  createdAt?: string;
 }
 
 /** One scoped API token as `microvm.tokens.list()` returns it. Never the secret. */
