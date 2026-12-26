@@ -173,6 +173,36 @@ func TestStopSingleWasmWorkersOnLinux(t *testing.T) {
 	}
 }
 
+// TestStopSingleWasmWorkersLeavesOthersQuickly: real pidfds. Letting go
+// of a handle whose process still runs waits for its watcher's poll, up to
+// a second; four processes left running hold the start about a second,
+// not four.
+func TestStopSingleWasmWorkersLeavesOthersQuickly(t *testing.T) {
+	var listed []int
+	for i := 0; i < 4; i++ {
+		listed = append(listed, startStandIn(t, "", "sleep", "60").Process.Pid)
+	}
+	w := SingleWasmWorkers{Mount: "/sys/fs/cgroup", Group: "/aerolvm-wasm", Grace: singleWorkerGrace, KillWait: singleWorkerKillWait}
+	oldPIDs, oldCgroup := singleGroupPIDs, singleProcCgroup
+	t.Cleanup(func() { singleGroupPIDs, singleProcCgroup = oldPIDs, oldCgroup })
+	singleGroupPIDs = func(string) ([]int, error) { return listed, nil }
+	singleProcCgroup = func(int) (string, error) { return w.Group, nil }
+	start := time.Now()
+	res := StopSingleWasmWorkers(w)
+	took := time.Since(start)
+	if len(res.Left) != 4 || len(res.Stopped) != 0 || len(res.Errors) != 0 {
+		t.Fatalf("result %+v", res)
+	}
+	for _, pid := range listed {
+		if !alive(pid) {
+			t.Fatalf("pid %d, not a worker, is gone", pid)
+		}
+	}
+	if took > 2*time.Second {
+		t.Fatalf("the stop took %v with four processes left running, want about a second", took)
+	}
+}
+
 // realSingleGroup makes a WASM workers' group of its own, with a group
 // below it, under the cgroup v2 mount, when this process may (root on a
 // writable mount), and removes both at the end.

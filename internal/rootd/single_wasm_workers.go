@@ -6,6 +6,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -120,9 +121,16 @@ var (
 
 // StopSingleWasmWorkers stops the WASM workers privilege mode single left
 // in w's group: SIGTERM to each, SIGKILL to those still there after Grace,
-// and at most KillWait more for the kernel to end them.
+// and at most KillWait more for the kernel to end them. Then it lets go of
+// every handle at once, which takes up to a second more for one whose
+// process still runs (closeAll). So the stop holds a start for Grace +
+// KillWait + about a second, unless a /proc read of a process stuck in
+// the kernel blocks first: reading another process's command line waits
+// for its memory lock.
 func StopSingleWasmWorkers(w SingleWasmWorkers) SingleWorkersResult {
 	var res SingleWorkersResult
+	var handles []hostproc.Process
+	defer func() { closeAll(handles) }()
 	pids, err := singleGroupPIDs(filepath.Join(w.Dir(), "cgroup.procs"))
 	if err != nil {
 		res.Errors = append(res.Errors, fmt.Sprintf("list %s: %v", w.Dir(), err))
@@ -144,9 +152,9 @@ func StopSingleWasmWorkers(w SingleWasmWorkers) SingleWorkersResult {
 			res.Errors = append(res.Errors, fmt.Sprintf("pid %d in %s: %v", pid, w.Dir(), err))
 			continue
 		}
+		handles = append(handles, p)
 		found, ok := singleWorker(w, pid)
 		if !ok {
-			_ = p.Close()
 			if found.Why != "" {
 				res.Left = append(res.Left, found)
 			}
@@ -175,9 +183,24 @@ func StopSingleWasmWorkers(w SingleWasmWorkers) SingleWorkersResult {
 		} else {
 			res.Errors = append(res.Errors, fmt.Sprintf("WASM worker pid %d (socket %s) is still there %s after SIGKILL", h.PID, h.Socket, w.KillWait))
 		}
-		_ = h.proc.Close()
 	}
 	return res
+}
+
+// closeAll lets go of the handles together. A pidfd handle's Close waits
+// up to a second for its watcher when the process still runs (hostproc),
+// so one after another would hold the start a second for each process
+// left running: one that is not a worker, or a worker stuck in the kernel.
+func closeAll(procs []hostproc.Process) {
+	var wg sync.WaitGroup
+	for _, p := range procs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = p.Close()
+		}()
+	}
+	wg.Wait()
 }
 
 // singleWorker reads what pid is. ok is true for a WASM worker single

@@ -25,6 +25,9 @@ type fakeWorker struct {
 	got    []syscall.Signal
 	done   chan struct{}
 	closed bool
+	// closeWait is how long Close takes: a pidfd handle's Close waits for
+	// its watcher when the process still runs.
+	closeWait time.Duration
 }
 
 func newFakeWorker(pid int, exitOn ...syscall.Signal) *fakeWorker {
@@ -50,7 +53,13 @@ func (w *fakeWorker) Signal(sig syscall.Signal) error {
 	return nil
 }
 func (w *fakeWorker) Done() <-chan struct{} { return w.done }
-func (w *fakeWorker) Close() error          { w.mu.Lock(); w.closed = true; w.mu.Unlock(); return nil }
+func (w *fakeWorker) Close() error {
+	time.Sleep(w.closeWait)
+	w.mu.Lock()
+	w.closed = true
+	w.mu.Unlock()
+	return nil
+}
 func (w *fakeWorker) signals() string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -231,6 +240,90 @@ func TestStopSingleWasmWorkers(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestStopSingleWasmWorkersHoldsBeforeReading (#2341): each pid is held
+// before anything about it is read by pid (its cgroup, binary, command
+// line). Read first and held after, a pid reused between the two would be
+// held unchecked, and signalled.
+func TestStopSingleWasmWorkersHoldsBeforeReading(t *testing.T) {
+	const exe = "/usr/local/bin/sandboxd"
+	procs := map[int]fakeProcInfo{
+		10: {cgroup: "/aerolvm-wasm", exe: exe, argv: []string{exe, worker.WorkerFlag, "/run/sandboxd/wasm/.sockets/sb-1.sock"}},
+		20: {cgroup: "/aerolvm-wasm", exe: "/usr/bin/sleep"},
+		30: {cgroup: "/aerolvm-wasm", exe: exe, argv: []string{exe, "serve"}},
+		40: {cgroup: "/aerolvm-wasm/w-sb-2", exe: exe},
+	}
+	held := map[int]*fakeWorker{}
+	for pid := range procs {
+		held[pid] = newFakeWorker(pid, syscall.SIGTERM)
+	}
+	fakeSingleHost(t, procs, held, nil)
+	var mu sync.Mutex
+	var calls []string
+	note := func(what string, pid int) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls = append(calls, fmt.Sprintf("%s %d", what, pid))
+	}
+	open, cgroup, exePath, cmdline := openSingleProc, singleProcCgroup, singleProcExe, singleProcCmdline
+	openSingleProc = func(pid int) (hostproc.Process, error) { note("open", pid); return open(pid) }
+	singleProcCgroup = func(pid int) (string, error) { note("cgroup", pid); return cgroup(pid) }
+	singleProcExe = func(pid int) (string, error) { note("exe", pid); return exePath(pid) }
+	singleProcCmdline = func(pid int) ([]string, error) { note("argv", pid); return cmdline(pid) }
+
+	res := StopSingleWasmWorkers(singleWorkersAt())
+	if len(res.Stopped) != 1 || res.Stopped[0].PID != 10 || len(res.Left) != 2 {
+		t.Fatalf("result %+v", res)
+	}
+	for pid := range procs {
+		var seen []string
+		for _, c := range calls {
+			if what, p, _ := strings.Cut(c, " "); p == fmt.Sprint(pid) {
+				seen = append(seen, what)
+			}
+		}
+		if len(seen) < 2 || seen[0] != "open" || slices.Contains(seen[1:], "open") {
+			t.Errorf("pid %d: calls %v, want it held first, then read", pid, seen)
+		}
+	}
+}
+
+// TestStopSingleWasmWorkersLetsGoTogether: the handles are let go of
+// together. Each Close of a process that still runs waits up to a second
+// (hostproc's pidfd watcher), so one after another would hold the start a
+// second for each one.
+func TestStopSingleWasmWorkersLetsGoTogether(t *testing.T) {
+	const exe = "/usr/local/bin/sandboxd"
+	const wait = 300 * time.Millisecond
+	procs := map[int]fakeProcInfo{
+		10: {cgroup: "/aerolvm-wasm", exe: exe, argv: []string{exe, worker.WorkerFlag, "/run/sandboxd/wasm/.sockets/sb-1.sock"}},
+	}
+	held := map[int]*fakeWorker{10: newFakeWorker(10)} // stuck: no signal ends it
+	for pid := 20; pid < 24; pid++ {
+		procs[pid] = fakeProcInfo{cgroup: "/aerolvm-wasm", exe: "/usr/bin/sleep"}
+		held[pid] = newFakeWorker(pid)
+	}
+	for _, w := range held {
+		w.closeWait = wait
+	}
+	fakeSingleHost(t, procs, held, nil)
+	w := singleWorkersAt()
+	start := time.Now()
+	res := StopSingleWasmWorkers(w)
+	took := time.Since(start)
+	if len(res.Left) != 4 || len(res.Errors) != 1 || !strings.Contains(res.Errors[0], "still there") {
+		t.Fatalf("result %+v", res)
+	}
+	for pid, h := range held {
+		if !h.closed {
+			t.Errorf("pid %d still held", pid)
+		}
+	}
+	// One Close's wait, not five: 5 x 300 ms one after another.
+	if bound := w.Grace + w.KillWait + 2*wait; took > bound {
+		t.Fatalf("the stop took %v, want at most %v", took, bound)
 	}
 }
 

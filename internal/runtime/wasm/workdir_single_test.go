@@ -175,6 +175,43 @@ func TestSplitGivesSingleWorkSplitsLayout(t *testing.T) {
 	}
 }
 
+// TestShareSingleWorkDirMarkNeedsTheGroup: the mark is both halves, the
+// workers' group and the setgid bit. A /work single made that is setgid
+// with sandboxd's own group is not split's layout yet, and is walked.
+func TestShareSingleWorkDirMarkNeedsTheGroup(t *testing.T) {
+	d, _, _, _ := splitDriver(t)
+	g := workGroup()
+	own := os.Getgid()
+	if own == g {
+		t.Skip("needs a group other than this user's own for the workers")
+	}
+	d.cfg.Worker.GID = g
+	var logs bytes.Buffer
+	d.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	work := filepath.Join(d.cfg.RunDir, "sb-1")
+	singleWork(t, work, t.TempDir())
+	if err := os.Lchown(work, -1, own); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(work, os.ModeSetgid|0o700); err != nil {
+		t.Fatal(err)
+	}
+	if mode, gid := fileState(t, work); mode != os.ModeSetgid|0o700 || gid != own {
+		t.Fatalf("set up: /work %v group %d", mode, gid)
+	}
+	if err := d.ensureWorkDir(work); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]os.FileMode{".": os.ModeSetgid | 0o770, "file": 0o664} {
+		if mode, gid := fileState(t, filepath.Join(work, name)); mode != want || gid != g {
+			t.Errorf("%s: %v group %d, want %v group %d: not walked", name, mode, gid, want, g)
+		}
+	}
+	if !strings.Contains(logs.String(), "gave a /work privilege mode single made split's layout") {
+		t.Fatalf("log: %s", logs.String())
+	}
+}
+
 // TestShareSingleWorkDirBounds: a /work that is a link is refused; a tree
 // deeper than the bound, and a folder the walk cannot list, keep
 // single's layout below, and the start goes on.

@@ -285,6 +285,31 @@ func TestSplitRefusesAWorkerSingleStarted(t *testing.T) {
 	}
 }
 
+// TestStartedBySingle: only a socket in the run dir is one single
+// served; split's helper folder is not, even inside the run dir, nor is a
+// folder whose name only starts with the run dir's.
+func TestStartedBySingle(t *testing.T) {
+	d, _, _, _ := splitDriver(t)
+	run := d.cfg.RunDir
+	for _, tc := range []struct {
+		name, sock, helper string
+		want               bool
+	}{
+		{"a worker socket in the run dir", run + "/.sockets/sb-1.sock", helperSockets, true},
+		{"a resident host's socket in the run dir", run + "/resident/b.sock", helperSockets, true},
+		{"the helper's folder", helperSockets + "/w-sb-1.sock", helperSockets, false},
+		{"the helper's folder inside the run dir", run + "/helper/w-sb-1.sock", run + "/helper", false},
+		{"a folder beside the run dir with its name as a prefix", run + "-old/.sockets/sb-1.sock", helperSockets, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d.cfg.HelperSockets = tc.helper
+			if got := d.startedBySingle(instanceRecord{Socket: tc.sock}); got != tc.want {
+				t.Fatalf("startedBySingle(%s) = %v, want %v", tc.sock, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestRefuseModeChangedRecordNotRemoved: a record that cannot be removed
 // is said, and the sandbox is still refused.
 func TestRefuseModeChangedRecordNotRemoved(t *testing.T) {
