@@ -437,6 +437,14 @@ func TestRenewAPITokenKeyRingGap(t *testing.T) {
 	}
 }
 
+// markingTokenWorker is a worker whose cluster value could also write a
+// first use, so only the mirror keeps the worker from marking.
+type markingTokenWorker struct{ fakeTokenWorker }
+
+func (markingTokenWorker) MarkAPITokenFirstUse(context.Context, string, time.Time) (identity.TokenRecord, bool, error) {
+	return identity.TokenRecord{}, true, nil
+}
+
 // renewalCluster is a Raft server's token store as the service sees it,
 // with the FSM's renewal and first-use rules (the FSM's own tests prove
 // those): one successor per token, a replace only while unused, a first
@@ -722,13 +730,15 @@ func TestNoteAPITokenUse(t *testing.T) {
 		nilSvc.NoteAPITokenUse(context.Background(), "tok_abcdefghijkl")
 	})
 	t.Run("a worker", func(t *testing.T) {
+		// Its cluster could write a first use; the token mirror is what
+		// says this node does not.
 		svc := newTokenService(t, true)
 		svc.cfg.EnableCluster, svc.cfg.NodeRole = true, config.NodeRoleWorker
-		svc.cluster = fakeTokenWorker{newFakeTokenCluster()}
+		svc.cluster = markingTokenWorker{fakeTokenWorker{newFakeTokenCluster()}}
 		if err := svc.StartAPITokens(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		if svc.apiTokenFirstUseMarker() != nil {
+		if svc.apiTokenMirror == nil || svc.apiTokenFirstUseMarker() != nil {
 			t.Fatal("a worker writes no first use")
 		}
 		svc.NoteAPITokenUse(context.Background(), "tok_abcdefghijkl")
