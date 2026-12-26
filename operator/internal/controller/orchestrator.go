@@ -147,9 +147,10 @@ func insecureSharedRing(c *v1.AerolCluster) bool {
 // at a time, the servers would hold different key rings partway through,
 // and a server that holds a plain key refuses to start as a control-only
 // server (checkControlRing in internal/config). So nothing is restarted.
-// A cell that started before the record existed records the annotation as
-// it is: until now nothing could have changed it under running servers
-// either way.
+// A cell that started before the record existed takes it from its server
+// pods first (ringFromPods), since before #2247 the annotation could
+// change under running servers and need not match them. Only a started
+// cell with no server pod left records the annotation as it is.
 func syncSharedRing(c *v1.AerolCluster, nodes []v1.AerolNode) string {
 	if !controlOnly(c) {
 		return ""
@@ -739,7 +740,7 @@ func addOrchestrator(spec *corev1.PodSpec, in StampInput) {
 		// otherwise holds the control ring alone (config.KeyRing). Read
 		// through the cell's record (sharedRing), not the annotation alone.
 		if sharedRing(c) {
-			env = append(env, corev1.EnvVar{Name: "SB_CLUSTER_INSECURE_SHARED_RING", Value: "true"})
+			env = append(env, corev1.EnvVar{Name: envSharedRing, Value: "true"})
 		}
 		// A trial's limits (cell_limits.go); syncCellLimits keeps running
 		// servers in line when they change.
