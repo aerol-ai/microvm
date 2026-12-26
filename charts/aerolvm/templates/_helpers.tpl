@@ -579,6 +579,34 @@ worker that leaves it at 0 renders as before. */ -}}
 {{- end }}
 {{- end -}}
 
+{{- /* worker.isolate.jailUID, the uid and gid each jailed workerd runs as.
+In a pod sandboxd checks the image's user file, not the machine's, so it
+cannot see that an id is a login user on the machine: the chart refuses
+the ids machine images give login users, 1000 to 60000 (UID_MIN and
+UID_MAX in /etc/login.defs on Debian, Ubuntu, Amazon Linux and Fedora),
+and root's 0. A number from a values file is a float64 to Helm: it is
+printed as a whole number first, and anything that is not one is
+refused. */ -}}
+{{- define "aerolvm.isolateJailUID" -}}
+{{- $v := .Values.worker.isolate.jailUID }}
+{{- $s := toString $v }}
+{{- if kindIs "float64" $v }}
+{{- $whole := printf "%.0f" $v }}
+{{- if eq (float64 $whole) $v }}{{ $s = $whole }}{{ end }}
+{{- end }}
+{{- if not (regexMatch "^[0-9]{1,10}$" $s) }}
+{{- fail (printf "worker.isolate.jailUID is a whole number, got %q" $s) }}
+{{- end }}
+{{- $n := int64 $s }}
+{{- if eq $n 0 }}
+{{- fail "worker.isolate.jailUID cannot be 0: every V8 sandbox's workerd would run as root" }}
+{{- end }}
+{{- if and (ge $n 1000) (le $n 60000) }}
+{{- fail (printf "worker.isolate.jailUID %s is in 1000 to 60000, the ids machine images give login users: whoever logs in as it on the node could read every V8 sandbox's open files and memory. Use an id above 60000 that no one on the node uses, such as the default 61001" $s) }}
+{{- end }}
+{{- $s }}
+{{- end -}}
+
 {{- /* The database's WAL size limit (worker.database.walSizeLimit): the
 agent's SB_DB_WAL_SIZE_LIMIT, or nothing when it is empty, so a worker that
 leaves it alone renders as before. 0 is a value (cut the WAL back after
