@@ -32,8 +32,9 @@ func TestIsolateJailUser(t *testing.T) {
 			"ubuntu:x:1000:1000:Ubuntu:/home/ubuntu:/bin/bash",
 			"sandboxd-isolate:x:998:998::/nonexistent:/usr/sbin/nologin",
 			"ci:x:997:997::/nonexistent:/usr/sbin/nologin",
+			"aerolvm-egress:x:996:996::/nonexistent:/usr/sbin/nologin",
 		},
-		host.Groups: {"root:x:0:", "sudo:x:27:ubuntu", "docker:x:999:ci", "sandboxd-isolate:x:998:", "ci:x:997:"},
+		host.Groups: {"root:x:0:", "sudo:x:27:ubuntu", "docker:x:999:ci", "sandboxd-isolate:x:998:", "ci:x:997:", "aerolvm-egress:x:996:"},
 	} {
 		if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
 			t.Fatal(err)
@@ -94,6 +95,22 @@ func TestIsolateJailUser(t *testing.T) {
 			want: "SB_ISOLATE_JAIL_UID/SB_ISOLATE_JAIL_GID must be at most 4294967294 (got 4294967295/61001)"},
 		{name: "a gid past 32 bits", files: host, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_GID": "4294967296"}),
 			want: "must be at most 4294967294 (got 61001/4294967296)"},
+		// Another system user's ids pass the checks above, but an escaped
+		// workerd would run as that user: the egress gateway's could get
+		// past the egress rules.
+		{name: "another system user's ids", files: host, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_UID": "996", "SB_ISOLATE_JAIL_GID": "996"}),
+			want: "SB_ISOLATE_JAIL_UID=996 SB_ISOLATE_JAIL_GID=996: uid 996 is the user aerolvm-egress; gid 996 is the aerolvm-egress group. An escaped workerd would run as that user or group"},
+		{name: "another system group's gid", files: host, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_GID": "996"}),
+			want: "SB_ISOLATE_JAIL_UID=61001 SB_ISOLATE_JAIL_GID=996: gid 996 is the aerolvm-egress group. An escaped workerd"},
+		// A peer moved onto the jail's default: moving the jail back cannot
+		// help, so the step names the peer's setting.
+		{name: "the WASM workers' gid moved onto the jail's default", files: host, env: mergeEnv(jail, map[string]string{"SB_WASM_WORKER_GID": "61001"}),
+			want: "SB_ISOLATE_JAIL_GID=61001 is the WASM workers' gid (SB_WASM_WORKER_UID/SB_WASM_WORKER_GID): an escape from a V8 sandbox or from them could reach what the other shares with its group, such as every V8 group's sockets or a VM's files; " +
+				"SB_ISOLATE_JAIL_GID is at its default 61001, so set SB_WASM_WORKER_GID to another id"},
+		{name: "the jailer's uid moved onto the jail's default", files: host, env: mergeEnv(jail, map[string]string{"SB_ENABLE_FIRECRACKER": "true", "SB_JAILER_UID": "61001"}),
+			want: "SB_ISOLATE_JAIL_UID is at its default 61001, so set SB_JAILER_UID to another id"},
+		{name: "the jail moved onto the jailer's gid", files: host, env: mergeEnv(jail, map[string]string{"SB_ENABLE_FIRECRACKER": "true", "SB_JAILER_GID": "62000", "SB_ISOLATE_JAIL_GID": "62000"}),
+			want: "leave SB_ISOLATE_JAIL_GID unset for its default 61001, or set SB_JAILER_GID to another id"},
 		{name: "a user file it cannot read", files: hostuser.Files{Users: t.TempDir(), Groups: host.Groups}, env: jail, want: "cannot check that it is a system user of its own"},
 		{name: "a group file it cannot read", files: hostuser.Files{Users: host.Users, Groups: t.TempDir()}, env: jail, want: "cannot check that it is a system user of its own"},
 		{name: "no user or group file at all (a minimal image)", files: noUserFiles, env: jail, wantUID: DefaultIsolateJailID},
@@ -121,11 +138,29 @@ func TestIsolateJailUser(t *testing.T) {
 	}
 }
 
+// TestIsolateJailDefaultTakenByAnotherUser: when the default ids are
+// another user's, leaving the settings unset cannot help, so the step
+// names only the installer's user.
+func TestIsolateJailDefaultTakenByAnotherUser(t *testing.T) {
+	dir := t.TempDir()
+	isolateUserFiles = hostuser.Files{Users: filepath.Join(dir, "passwd"), Groups: filepath.Join(dir, "group")}
+	t.Cleanup(func() { isolateUserFiles = noUserFiles })
+	if err := os.WriteFile(isolateUserFiles.Users, []byte("squatter:x:61001:61001::/nonexistent:/usr/sbin/nologin\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := checkIsolateJailUser(DefaultIsolateJailID, DefaultIsolateJailID)
+	if err == nil || !strings.Contains(err.Error(), "uid 61001 is the user squatter") ||
+		!strings.HasSuffix(err.Error(), "Use the sandboxd-isolate user install.sh --with-isolate makes (with ids of its own when 61001 is taken)") {
+		t.Fatalf("the default taken: %v", err)
+	}
+}
+
 // TestCheckIsolateJailPeers: the first peer with the jail's uid or gid is
 // named; 0 is no id, so a peer without a gid never matches one.
 func TestCheckIsolateJailPeers(t *testing.T) {
 	wasm := IsolateJailPeer{Who: "the WASM workers'", Source: "w", UID: 61000, GID: 61000}
-	jailer := IsolateJailPeer{Who: "the Firecracker jailer's", Source: "j", UID: 990, GID: 991}
+	jailer := IsolateJailPeer{Who: "the Firecracker jailer's", Source: "j", MoveUID: "move j's uid", MoveGID: "move j's gid", UID: 990, GID: 991}
+	onDefault := IsolateJailPeer{Who: "p's", Source: "p", MoveUID: "move p's uid", MoveGID: "move p's gid", UID: 62000, GID: DefaultIsolateJailID}
 	for _, tc := range []struct {
 		name     string
 		uid, gid int
@@ -138,6 +173,10 @@ func TestCheckIsolateJailPeers(t *testing.T) {
 		{"the second peer's gid", 61001, 991, []IsolateJailPeer{wasm, jailer}, "SB_ISOLATE_JAIL_GID=991 is the Firecracker jailer's gid (j)"},
 		{"the uid is named before the gid", 61000, 61000, []IsolateJailPeer{wasm}, "SB_ISOLATE_JAIL_UID=61000"},
 		{"a peer with no ids", 61001, 61001, []IsolateJailPeer{{Who: "x", Source: "y"}}, ""},
+		// The step: the jail back to its default, or, already there, the peer.
+		{"the jail moved onto a peer's uid", 990, 61001, []IsolateJailPeer{jailer}, "files; leave SB_ISOLATE_JAIL_UID unset for its default 61001, or move j's uid"},
+		{"the jail moved onto a peer's gid", 61001, 991, []IsolateJailPeer{jailer}, "files; leave SB_ISOLATE_JAIL_GID unset for its default 61001, or move j's gid"},
+		{"a peer moved onto the jail's default", 61001, 61001, []IsolateJailPeer{onDefault}, "files; SB_ISOLATE_JAIL_GID is at its default 61001, so move p's gid"},
 	} {
 		err := CheckIsolateJailPeers(tc.uid, tc.gid, tc.peers...)
 		if tc.want == "" {

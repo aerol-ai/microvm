@@ -84,7 +84,11 @@ type IsolateJailPeer struct {
 	// Who names the user ("the WASM workers'"), Source the settings or
 	// the pick its ids come from.
 	Who, Source string
-	UID, GID    int
+	// MoveUID and MoveGID say how to give the peer another uid or gid
+	// ("set SB_WASM_WORKER_GID to another id"): the step when the jail is
+	// already at its default, where moving the jail cannot help.
+	MoveUID, MoveGID string
+	UID, GID         int
 }
 
 // CheckIsolateJailPeers refuses a V8 jail uid or gid that one of peers
@@ -93,13 +97,24 @@ type IsolateJailPeer struct {
 func CheckIsolateJailPeers(jailUID, jailGID int, peers ...IsolateJailPeer) error {
 	for _, p := range peers {
 		if p.UID != 0 && p.UID == jailUID {
-			return fmt.Errorf("SB_ISOLATE_JAIL_UID=%d is %s uid (%s): an escape from a V8 sandbox or from them could signal the other's processes and read their files; leave SB_ISOLATE_JAIL_UID unset for its default %d", jailUID, p.Who, p.Source, DefaultIsolateJailID)
+			return fmt.Errorf("SB_ISOLATE_JAIL_UID=%d is %s uid (%s): an escape from a V8 sandbox or from them could signal the other's processes and read their files; %s",
+				jailUID, p.Who, p.Source, isolateJailMove("SB_ISOLATE_JAIL_UID", jailUID, p.MoveUID))
 		}
 		if p.GID != 0 && p.GID == jailGID {
-			return fmt.Errorf("SB_ISOLATE_JAIL_GID=%d is %s gid (%s): an escape from a V8 sandbox or from them could reach what the other shares with its group, such as every V8 group's sockets or a VM's files; leave SB_ISOLATE_JAIL_GID unset for its default %d", jailGID, p.Who, p.Source, DefaultIsolateJailID)
+			return fmt.Errorf("SB_ISOLATE_JAIL_GID=%d is %s gid (%s): an escape from a V8 sandbox or from them could reach what the other shares with its group, such as every V8 group's sockets or a VM's files; %s",
+				jailGID, p.Who, p.Source, isolateJailMove("SB_ISOLATE_JAIL_GID", jailGID, p.MoveGID))
 		}
 	}
 	return nil
+}
+
+// isolateJailMove is the next step for a jail id a peer has too: move the
+// jail back to its default or, when it is already there, the peer (move).
+func isolateJailMove(setting string, id int, move string) string {
+	if id == DefaultIsolateJailID {
+		return fmt.Sprintf("%s is at its default %d, so %s", setting, DefaultIsolateJailID, move)
+	}
+	return fmt.Sprintf("leave %s unset for its default %d, or %s", setting, DefaultIsolateJailID, move)
 }
 
 // checkIsolateJailUser refuses a jail user that shares an id with one of
@@ -119,6 +134,19 @@ func checkIsolateJailUser(uid, gid int, peers ...IsolateJailPeer) error {
 			"It must be a system user of its own: not root, no login shell, in no group that gives root rights (%s), and no group of a user who can log in. "+
 			"Use the sandboxd-isolate user install.sh --with-isolate makes, or leave SB_ISOLATE_JAIL_UID and SB_ISOLATE_JAIL_GID unset for their default %d",
 			uid, gid, strings.Join(why, "; "), hostuser.AdminGroupList, DefaultIsolateJailID)
+	}
+	// Ids that pass the checks above can still be another system user's,
+	// such as the egress gateway's aerolvm-egress: an escaped workerd
+	// running as it could signal or trace the gateway and get past the
+	// egress rules. Allowed: no entry (the chart's ids), or the jail's own
+	// name.
+	if why := db.OtherNames(uid, gid, hostuser.V8JailName); len(why) > 0 {
+		step := "Use the " + hostuser.V8JailName + " user install.sh --with-isolate makes (with ids of its own when " + strconv.Itoa(DefaultIsolateJailID) + " is taken)"
+		if uid != DefaultIsolateJailID || gid != DefaultIsolateJailID {
+			step += fmt.Sprintf(", or leave SB_ISOLATE_JAIL_UID and SB_ISOLATE_JAIL_GID unset for their default %d", DefaultIsolateJailID)
+		}
+		return fmt.Errorf("SB_ISOLATE_JAIL_UID=%d SB_ISOLATE_JAIL_GID=%d: %s. An escaped workerd would run as that user or group, and could signal and trace its processes and read its files. "+
+			"The V8 jail's ids must be ones that no other user or group has, or %s's. %s", uid, gid, strings.Join(why, "; "), hostuser.V8JailName, step)
 	}
 	return nil
 }
@@ -3814,11 +3842,13 @@ func load(keyTool bool) (Config, error) {
 			}
 			// The WASM workers whatever their drop setting: a worker started
 			// before a change may still run as them.
-			peers := []IsolateJailPeer{{Who: "the WASM workers'", Source: "SB_WASM_WORKER_UID/SB_WASM_WORKER_GID", UID: cfg.WasmWorkerUID, GID: cfg.WasmWorkerGID}}
+			peers := []IsolateJailPeer{{Who: "the WASM workers'", Source: "SB_WASM_WORKER_UID/SB_WASM_WORKER_GID",
+				MoveUID: "set SB_WASM_WORKER_UID to another id", MoveGID: "set SB_WASM_WORKER_GID to another id", UID: cfg.WasmWorkerUID, GID: cfg.WasmWorkerGID}}
 			// The jailer as set. In single mode sandboxd may pick another
 			// user at start; pkg/daemon checks that one.
 			if cfg.EnableFirecracker && cfg.UseJailer {
-				peers = append(peers, IsolateJailPeer{Who: "the Firecracker jailer's", Source: "SB_JAILER_UID/SB_JAILER_GID", UID: cfg.JailerUID, GID: cfg.JailerGID})
+				peers = append(peers, IsolateJailPeer{Who: "the Firecracker jailer's", Source: "SB_JAILER_UID/SB_JAILER_GID",
+					MoveUID: "set SB_JAILER_UID to another id", MoveGID: "set SB_JAILER_GID to another id", UID: cfg.JailerUID, GID: cfg.JailerGID})
 			}
 			if err := checkIsolateJailUser(cfg.IsolateJailUID, cfg.IsolateJailGID, peers...); err != nil {
 				return Config{}, err

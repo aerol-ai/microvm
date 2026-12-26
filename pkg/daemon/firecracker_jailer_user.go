@@ -84,12 +84,14 @@ func checkJailerAgainstIsolateJail(cfg config.Config, split, picked bool) error 
 	if !cfg.EnableIsolate || !(cfg.IsolateUseJail || split) {
 		return nil
 	}
-	source := "SB_JAILER_UID/SB_JAILER_GID"
+	peer := config.IsolateJailPeer{Who: "the Firecracker jailer's", Source: "SB_JAILER_UID/SB_JAILER_GID",
+		MoveUID: "set SB_JAILER_UID to another id", MoveGID: "set SB_JAILER_GID to another id", UID: cfg.JailerUID, GID: cfg.JailerGID}
 	if picked {
-		source = fcruntime.JailerUserName + ", which sandboxd runs every VM as in place of SB_JAILER_UID/SB_JAILER_GID"
+		peer.Source = fcruntime.JailerUserName + ", which sandboxd runs every VM as in place of SB_JAILER_UID/SB_JAILER_GID"
+		peer.MoveUID = "give the " + fcruntime.JailerUserName + " user another uid (usermod -u)"
+		peer.MoveGID = "give the " + fcruntime.JailerUserName + " group another gid (groupmod -g)"
 	}
-	return config.CheckIsolateJailPeers(cfg.IsolateJailUID, cfg.IsolateJailGID,
-		config.IsolateJailPeer{Who: "the Firecracker jailer's", Source: source, UID: cfg.JailerUID, GID: cfg.JailerGID})
+	return config.CheckIsolateJailPeers(cfg.IsolateJailUID, cfg.IsolateJailGID, peer)
 }
 
 // addJailerUser makes the jailer's system user with install.sh's command:

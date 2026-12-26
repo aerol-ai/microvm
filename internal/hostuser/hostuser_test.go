@@ -1,6 +1,7 @@
 package hostuser
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -164,6 +165,87 @@ func TestFindUserAndHasGroup(t *testing.T) {
 	}
 	if HostFiles() != (Files{Users: "/etc/passwd", Groups: "/etc/group"}) {
 		t.Fatalf("HostFiles = %+v", HostFiles())
+	}
+}
+
+// vmUsers and vmGroups are a VM install.sh set up in privilege mode split:
+// sandboxd with a group of its own and the socket and WASM groups, the
+// egress gateway's user, and the V8 jail's.
+var (
+	vmUsers = []string{
+		"sandboxd:x:65531:65531::/var/lib/sandboxd:/usr/sbin/nologin",
+		"aerolvm-egress:x:996:996::/nonexistent:/usr/sbin/nologin",
+		"sandboxd-isolate:x:61001:61001::/nonexistent:/usr/sbin/nologin",
+		"lost:x:997:4242::/nonexistent:/usr/sbin/nologin",
+	}
+	vmGroups = []string{
+		"sandboxd:x:65531:",
+		"aerolvm:x:988:sandboxd",
+		"aerolvm-wasm:x:61000:sandboxd,other",
+		"aerolvm-egress:x:996:",
+		"sandboxd-isolate:x:61001:",
+		"also-sandboxd:x:65531:",
+	}
+)
+
+// TestOtherNames: a uid or gid that another named user or group has is
+// named; no entry, or the jail's own name, is none.
+func TestOtherNames(t *testing.T) {
+	db, err := Read(writeFiles(t, vmUsers, vmGroups))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		uid, gid int
+		want     []string
+	}{
+		{"the jail's own", 61001, 61001, nil},
+		{"no entry", 61500, 61500, nil},
+		{"the egress gateway's", 996, 996, []string{"uid 996 is the user aerolvm-egress", "gid 996 is the aerolvm-egress group"}},
+		{"its own uid, another's gid", 61001, 61000, []string{"gid 61000 is the aerolvm-wasm group"}},
+		{"a gid with two names", 61001, 65531, []string{"gid 65531 is the sandboxd group", "gid 65531 is the also-sandboxd group"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := db.OtherNames(tc.uid, tc.gid, V8JailName); !slices.Equal(got, tc.want) {
+				t.Fatalf("OtherNames(%d, %d) = %q, want %q", tc.uid, tc.gid, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestGroupsOf: a user's groups are its primary group, named when the
+// group file has it, and each group that lists it; other users' are not.
+func TestGroupsOf(t *testing.T) {
+	db, err := Read(writeFiles(t, vmUsers, vmGroups))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[int]string{
+		65531: "the sandboxd group, the primary group of the user sandboxd",
+		988:   "the aerolvm group, which the user sandboxd is in",
+		61000: "the aerolvm-wasm group, which the user sandboxd is in",
+	}
+	if got := db.GroupsOf(65531); !maps.Equal(got, want) {
+		t.Fatalf("GroupsOf(65531) = %v, want %v", got, want)
+	}
+	if got := db.GroupsOf(997); !maps.Equal(got, map[int]string{4242: "gid 4242, the primary group of the user lost"}) {
+		t.Fatalf("GroupsOf(997) = %v", got)
+	}
+	if got := db.GroupsOf(12345); len(got) != 0 {
+		t.Fatalf("GroupsOf of a uid with no entry = %v", got)
+	}
+}
+
+// TestV8JailNameIsTheInstallers: the name the jail checks allow is the one
+// install.sh gives the jail's user and group.
+func TestV8JailNameIsTheInstallers(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "scripts", "install.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "\nISOLATE_JAIL_USER=\""+V8JailName+"\"\n") {
+		t.Fatalf("scripts/install.sh does not set ISOLATE_JAIL_USER=%q", V8JailName)
 	}
 }
 

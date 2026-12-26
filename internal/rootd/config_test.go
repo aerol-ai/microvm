@@ -710,8 +710,14 @@ func TestHostsFromEnv(t *testing.T) {
 	// The agent's group, which may open this helper's socket, is never
 	// the V8 jail's (#2357); RootJail refuses the agent's uid.
 	if _, err := ConfigFromEnv(env(map[string]string{"SB_ROOTD_SOCKET_GROUP": gid, "SB_ENABLE_ISOLATE": "true", "SB_ISOLATE_JAIL_GID": gid})); err == nil ||
-		!strings.Contains(err.Error(), "SB_ISOLATE_JAIL_GID="+gid+" is SB_ROOTD_SOCKET_GROUP's gid") {
+		!strings.Contains(err.Error(), "SB_ISOLATE_JAIL_GID="+gid+" is SB_ROOTD_SOCKET_GROUP's gid") ||
+		!strings.HasSuffix(err.Error(), "; leave SB_ISOLATE_JAIL_GID unset for its default 61001, or give SB_ROOTD_SOCKET_GROUP another id") {
 		t.Errorf("the jail in the agent's group: %v", err)
+	}
+	// The socket group at the jail's default: the step moves the group.
+	if _, err := ConfigFromEnv(env(map[string]string{"SB_ROOTD_SOCKET_GROUP": "61001", "SB_ENABLE_ISOLATE": "true"})); err == nil ||
+		!strings.HasSuffix(err.Error(), "; SB_ISOLATE_JAIL_GID is at its default 61001, so give SB_ROOTD_SOCKET_GROUP another id") {
+		t.Errorf("the socket group at the jail's default: %v", err)
 	}
 	if _, err := ConfigFromEnv(env(map[string]string{"SB_ROOTD_SOCKET_GROUP": gid, "SB_ENABLE_ISOLATE": "true", "SB_ISOLATE_JAIL_UID": strconv.Itoa(DefaultAgentUID)})); err == nil ||
 		!strings.Contains(err.Error(), "also the uid of SB_ISOLATE_JAIL_UID") {
@@ -731,7 +737,8 @@ func TestHostsConfigRefusesSharedV8JailGroup(t *testing.T) {
 	h := testHostsConfig(t)
 	h.Workerd.Jail.UID, h.Workerd.Jail.GID = 61001, 61001
 	h.Wasm = &WasmHostsConfig{Binary: "/b", UID: 61000, GID: 61001, SocketDir: "/run/w", AgentUID: 65531, ReadyWait: time.Second}
-	if err := h.validate(); err == nil || !strings.Contains(err.Error(), "SB_WASM_WORKER_GID=61001 is the V8 jail's group too") {
+	if err := h.validate(); err == nil || !strings.Contains(err.Error(), "SB_WASM_WORKER_GID=61001 is the V8 jail's group too") ||
+		!strings.HasSuffix(err.Error(), "; SB_ISOLATE_JAIL_GID is at its default 61001, so give SB_WASM_WORKER_GID another id") {
 		t.Fatalf("the WASM workers in the V8 jail's group: %v", err)
 	}
 	h.Wasm.GID = 61000
@@ -962,7 +969,8 @@ func TestFirecrackerHostsValidate(t *testing.T) {
 	}
 	// Nor a group (#2357): the helper shares each VM's files 0640 with it.
 	h.Workerd.Jail.UID, h.Workerd.Jail.GID = 61001, good.GID
-	if err := h.validate(); err == nil || !strings.Contains(err.Error(), "SB_JAILER_GID=1500 is the V8 jail's group too") {
+	if err := h.validate(); err == nil || !strings.Contains(err.Error(), "SB_JAILER_GID=1500 is the V8 jail's group too") ||
+		!strings.HasSuffix(err.Error(), "; leave SB_ISOLATE_JAIL_GID unset for its default 61001, or give SB_JAILER_GID another id") {
 		t.Errorf("the jailer's group as the V8 jail's: %v", err)
 	}
 	h.Workerd.Jail.GID = 61001

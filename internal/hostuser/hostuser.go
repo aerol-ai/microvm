@@ -171,6 +171,58 @@ func shellName(shell string) string {
 	return shell
 }
 
+// V8JailName is the user and the group install.sh --with-isolate makes for
+// the V8 jail (scripts/install.sh, ISOLATE_JAIL_USER).
+const V8JailName = "sandboxd-isolate"
+
+// OtherNames lists each user at uid and each group at gid whose name is
+// not own. A uid or gid with another name is something else's on this
+// host, such as the egress gateway's aerolvm-egress or the mount tools'
+// user, even when Problems finds nothing wrong with it: a process that
+// escapes as it could signal and trace that user's processes and read its
+// files. No entry, or own's, is none.
+func (db DB) OtherNames(uid, gid int, own string) []string {
+	var why []string
+	for _, u := range db.Users {
+		if u.UID == uid && u.Name != own {
+			why = append(why, fmt.Sprintf("uid %d is the user %s", uid, u.Name))
+		}
+	}
+	for _, g := range db.Groups {
+		if g.GID == gid && g.Name != own {
+			why = append(why, fmt.Sprintf("gid %d is the %s group", gid, g.Name))
+		}
+	}
+	return why
+}
+
+// GroupsOf maps each gid that a user at uid is in, by its primary gid or as
+// a member, to words naming it for a message. A process with one of these
+// gids reads what that user keeps readable to the group.
+func (db DB) GroupsOf(uid int) map[int]string {
+	in := map[int]string{}
+	for _, u := range db.Users {
+		if u.UID != uid {
+			continue
+		}
+		if _, ok := in[u.GID]; !ok {
+			in[u.GID] = fmt.Sprintf("gid %d, the primary group of the user %s", u.GID, u.Name)
+			for _, g := range db.Groups {
+				if g.GID == u.GID {
+					in[u.GID] = fmt.Sprintf("the %s group, the primary group of the user %s", g.Name, u.Name)
+					break
+				}
+			}
+		}
+		for _, g := range db.Groups {
+			if _, ok := in[g.GID]; !ok && g.Members[u.Name] {
+				in[g.GID] = fmt.Sprintf("the %s group, which the user %s is in", g.Name, u.Name)
+			}
+		}
+	}
+	return in
+}
+
 // FindUser is the user named name.
 func (db DB) FindUser(name string) (User, bool) {
 	for _, u := range db.Users {

@@ -265,7 +265,8 @@ func (h HostsConfig) validate() error {
 	}
 	// Each V8 group's run folder is 0770 to the jail's group (RootJail).
 	if w, wa := h.Workerd, h.Wasm; w != nil && wa != nil && w.Jail.GID == wa.GID {
-		return fmt.Errorf("root helper: SB_WASM_WORKER_GID=%d is the V8 jail's group too: a WASM worker could open every V8 group's sockets", wa.GID)
+		return fmt.Errorf("root helper: SB_WASM_WORKER_GID=%d is the V8 jail's group too: a WASM worker could open every V8 group's sockets; %s",
+			wa.GID, v8JailMove("SB_ISOLATE_JAIL_GID", w.Jail.GID, "SB_WASM_WORKER_GID"))
 	}
 	if fc := h.Firecracker; fc != nil {
 		if err := fc.validate(); err != nil {
@@ -276,7 +277,8 @@ func (h HostsConfig) validate() error {
 		}
 		// The helper shares each VM's files with the jailer's group (0640).
 		if w := h.Workerd; w != nil && w.Jail.GID == fc.GID {
-			return fmt.Errorf("root helper: SB_JAILER_GID=%d is the V8 jail's group too: an escaped workerd could read every VM's files, and a VM's escape every V8 group's sockets", fc.GID)
+			return fmt.Errorf("root helper: SB_JAILER_GID=%d is the V8 jail's group too: an escaped workerd could read every VM's files, and a VM's escape every V8 group's sockets; %s",
+				fc.GID, v8JailMove("SB_ISOLATE_JAIL_GID", w.Jail.GID, "SB_JAILER_GID"))
 		}
 		if w := h.Wasm; w != nil && w.UID == fc.UID {
 			return fmt.Errorf("root helper: SB_JAILER_UID=%d is the WASM worker's user too", fc.UID)
@@ -878,7 +880,8 @@ func hostsFromEnv(getenv func(string) string, path func(k, def string) string, s
 	// (SB_ROOTD_SOCKET_GROUP) may open this helper's socket, and reaches
 	// what the agent keeps readable to its group.
 	if jailGID == agentGID {
-		return h, fmt.Errorf("SB_ISOLATE_JAIL_GID=%d is SB_ROOTD_SOCKET_GROUP's gid, the agent's group, too: an escaped workerd could open the root helper's socket and read every file sandboxd keeps readable to its group", jailGID)
+		return h, fmt.Errorf("SB_ISOLATE_JAIL_GID=%d is SB_ROOTD_SOCKET_GROUP's gid, the agent's group, too: an escaped workerd could open the root helper's socket and read every file sandboxd keeps readable to that group; %s",
+			jailGID, v8JailMove("SB_ISOLATE_JAIL_GID", jailGID, "SB_ROOTD_SOCKET_GROUP"))
 	}
 	// The helper starts workerd as this user, so it checks what sandboxd's
 	// config checks too: a system user of its own on this host (hostuser).
@@ -888,6 +891,21 @@ func hostsFromEnv(getenv func(string) string, path func(k, def string) string, s
 		return h, fmt.Errorf("SB_ISOLATE_JAIL_UID=%d SB_ISOLATE_JAIL_GID=%d: %s. The root helper starts no V8 group as a user that is not a system user of its own "+
 			"(not root, no login shell, in no group that gives root rights: %s, and no group of a user who can log in); use the sandboxd-isolate user install.sh --with-isolate makes, or leave both unset for %d",
 			jailUID, jailGID, strings.Join(why, "; "), hostuser.AdminGroupList, defaultV8JailID)
+	} else if in, ok := db.GroupsOf(int(agentUID))[jailGID]; ok {
+		// Not only the socket group: on a VM sandboxd has a group of its
+		// own too (install.sh's useradd --user-group, the unit's Group=),
+		// and the WASM group lists it. It keeps its state readable to them.
+		return h, fmt.Errorf("SB_ISOLATE_JAIL_GID=%d is %s, sandboxd's (uid %d): an escaped workerd could read every file sandboxd keeps readable to that group; %s",
+			jailGID, in, agentUID, v8JailMove("SB_ISOLATE_JAIL_GID", jailGID, "sandboxd's group"))
+	} else if why := db.OtherNames(jailUID, jailGID, hostuser.V8JailName); len(why) > 0 {
+		// Ids that pass the checks above can still be another system
+		// user's, such as the egress gateway's aerolvm-egress: an escaped
+		// workerd running as it could signal or trace the gateway and get
+		// past the egress rules. Allowed: no entry (the chart's ids), or
+		// the jail's own name.
+		return h, fmt.Errorf("SB_ISOLATE_JAIL_UID=%d SB_ISOLATE_JAIL_GID=%d: %s. An escaped workerd would run as that user or group, and could signal and trace its processes and read its files. "+
+			"The root helper starts V8 groups only as ids that no other user or group has, or as %s's; %s",
+			jailUID, jailGID, strings.Join(why, "; "), hostuser.V8JailName, v8JailOwnIDs(jailUID, jailGID))
 	}
 	jitless, err := envBool(getenv, "SB_ISOLATE_JITLESS")
 	if err != nil {
@@ -938,6 +956,24 @@ func hostsFromEnv(getenv func(string) string, path func(k, def string) string, s
 }
 
 // wasmHostsFromEnv is the WASM hosts' settings, under sandboxd's names.
+// v8JailMove is the next step for a V8 jail id that other has too: move
+// the jail back to its default, or, when it is already there, other.
+func v8JailMove(setting string, id int, other string) string {
+	if id == defaultV8JailID {
+		return fmt.Sprintf("%s is at its default %d, so give %s another id", setting, defaultV8JailID, other)
+	}
+	return fmt.Sprintf("leave %s unset for its default %d, or give %s another id", setting, defaultV8JailID, other)
+}
+
+// v8JailOwnIDs is the next step for jail ids another user or group has.
+func v8JailOwnIDs(uid, gid int) string {
+	step := "use the " + hostuser.V8JailName + " user install.sh --with-isolate makes (with ids of its own when " + strconv.Itoa(defaultV8JailID) + " is taken)"
+	if uid != defaultV8JailID || gid != defaultV8JailID {
+		step += fmt.Sprintf(", or leave both unset for %d", defaultV8JailID)
+	}
+	return step
+}
+
 func wasmHostsFromEnv(getenv func(string) string, path func(k, def string) string, agentUID uint32, agentGID int,
 	enterprise bool, nodePorts []rootpolicy.NodePort, agentDirs []string) (*WasmHostsConfig, error) {
 	uid, err := envInt(getenv, "SB_WASM_WORKER_UID", defaultWasmWorkerID)
