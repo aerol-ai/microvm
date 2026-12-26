@@ -21,6 +21,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/service"
 	storepkg "github.com/aerol-ai/microvm/internal/store"
+	"github.com/aerol-ai/microvm/pkg/api/clustercreate"
 	"github.com/aerol-ai/microvm/pkg/caddy"
 	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/docker"
@@ -600,6 +601,49 @@ func TestCreateSandboxOnSelectedNode_PausedEarlyBootsNothing(t *testing.T) {
 	}
 	if rt.createCalls != 0 || len(stub.recordCalls) != 0 {
 		t.Fatalf("runtime creates %d, promotes %v; want none", rt.createCalls, stub.recordCalls)
+	}
+}
+
+// While paused, a retry with the Idempotency-Key of a create that landed
+// before the pause still gets that sandbox: the v1 call site hands the
+// key's id to the early check, which sees its row. A new key is refused
+// early.
+func TestCreateSandboxOnSelectedNode_PausedEarlyReplaysALandedKey(t *testing.T) {
+	rt := &apiRecordingRuntime{}
+	stub := &promoteStubCluster{Noop: cluster.NewNoop("node-a", "http://node-a", "")}
+	h, _ := newClusterCreateHarness(t, rt, stub)
+	req := models.CreateSandboxRequest{Image: "alpine:3.20", ImageDistributionMode: models.ImageDistributionLocalOnly}
+	keyed := func(key string) (*httptest.ResponseRecorder, models.CreateSandboxResponse) {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil)
+		r.Header.Set(clustercreate.HeaderIdempotencyKey, key)
+		h.createSandboxOnSelectedNode(rr, withIdempotencyKey(r), req, "")
+		var resp models.CreateSandboxResponse
+		if rr.Code == http.StatusCreated {
+			if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode: %v; body=%s", err, rr.Body.String())
+			}
+		}
+		return rr, resp
+	}
+	rr, landed := keyed("key-landed")
+	if rr.Code != http.StatusCreated || landed.ID == "" {
+		t.Fatalf("the create before the pause = %d; body=%s", rr.Code, rr.Body.String())
+	}
+
+	stub.pausedHint = true
+	creates, promotes := rt.createCalls, len(stub.recordCalls)
+	rr, again := keyed("key-landed")
+	if rr.Code != http.StatusCreated || again.ID != landed.ID {
+		t.Fatalf("the keyed retry while paused = %d (id %q, want %q); body=%s", rr.Code, again.ID, landed.ID, rr.Body.String())
+	}
+	if rr, _ := keyed("key-new"); rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a new key while paused = %d, want 503; body=%s", rr.Code, rr.Body.String())
+	}
+	if rt.createCalls != creates || len(stub.recordCalls) != promotes {
+		t.Fatalf("while paused: %d runtime creates, %d promotes; want none (a replay and a refusal)",
+			rt.createCalls-creates, len(stub.recordCalls)-promotes)
 	}
 }
 

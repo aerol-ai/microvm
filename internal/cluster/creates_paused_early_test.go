@@ -23,6 +23,12 @@ func TestCreatesPausedLatch(t *testing.T) {
 		t.Fatal("the zero latch is active")
 	}
 	l.note(t0)
+	// The window the PR and the docs promise, read on a fixed clock: 10 s
+	// from the answer, not whatever the constant says.
+	if !l.active(t0.Add(10*time.Second-time.Nanosecond)) || l.active(t0.Add(10*time.Second)) {
+		t.Fatalf("the latch from %v: active just before 10 s %v, at 10 s %v; want true, false",
+			t0, l.active(t0.Add(10*time.Second-time.Nanosecond)), l.active(t0.Add(10*time.Second)))
+	}
 	for _, tc := range []struct {
 		at   time.Duration
 		want bool
@@ -115,6 +121,19 @@ func TestCreatesPausedEarly(t *testing.T) {
 	}
 	if until := time.Unix(0, agent.createsPaused.until.Load()); time.Until(until) > createsPausedLatchFor {
 		t.Fatalf("the latch runs %v, more than %v", time.Until(until), createsPausedLatchFor)
+	}
+	// An early refusal never renews the latch; only a server's answer
+	// does. Otherwise a worker with steady local-only creates would keep
+	// refusing after a resume for as long as the creates keep coming.
+	until := agent.createsPaused.until.Load()
+	for i := 0; i < 50; i++ {
+		if !CreatesPausedEarly(agent) {
+			t.Fatalf("read %d: the latch ended early", i)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if got := agent.createsPaused.until.Load(); got != until {
+		t.Fatalf("50 early refusals moved the latch's end by %v", time.Duration(got-until))
 	}
 }
 
