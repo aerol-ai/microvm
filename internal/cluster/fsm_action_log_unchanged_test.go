@@ -211,7 +211,7 @@ var actionLogOpAnswers = map[string][]any{
 	"opDeleteVolume": nil, "opPutVolumeAttach": nil, "opDeleteVolumeAttach": nil, "opPruneAuditACL": nil,
 	"opUpdateSecretRecipients": nil, "opBeginDelete": nil, "opRetireNodeStorage": nil, "opRevokeNodeStorage": nil,
 	"opPublishArtifactCatalog": nil, "opReportStorageObligations": nil, "opDeleteEgressProfile": nil,
-	"opRegisterSnapshotNode": nil, "opForgetSnapshotNode": nil, "opDeleteAPIToken": nil, "opDeleteWarmPool": nil,
+	"opRegisterSnapshotNode": nil, "opForgetSnapshotNode": nil, "opDeleteWarmPool": nil,
 	"opDeleteIdentityRole": nil, "opDeleteTeamQuota": nil, "opAckVolumeReclaim": nil, "opClaimVolumeReclaim": nil,
 	"opDeleteJoinToken": nil, "opMoveHandoff": nil, "opRecordMoveAudit": nil, "opSetBrake": nil,
 
@@ -262,6 +262,9 @@ var actionLogOpAnswers = map[string][]any{
 	// already used answers nil and sets applyUnchanged
 	// (fsm_token_first_use.go).
 	"opMarkAPITokenFirstUse": {apiTokenApplyResult{}},
+	// A revoke that ended a pending renewal names it; every other delete
+	// answers nil, as before the gate (fsm_tokens.go).
+	"opDeleteAPIToken": {apiTokenApplyResult{}},
 
 	// A stamp on opActionLog is never read (recordStampedActionLocked):
 	// the entry is the event.

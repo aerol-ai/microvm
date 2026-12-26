@@ -82,11 +82,14 @@ var (
 // the route and the successor (Target) with its role and team (Grant), and
 // Reason names the old id, the new id and the cell. KindAPITokenRenewProven
 // is the record of a successor's first use, which revoked the token it
-// renews (Target). New Kinds and no new field, as KindAPITokenPeerWrite, so
-// every build re-marshals them byte for byte.
+// renews (Target). KindAPITokenRenewEnded is the record of an unused
+// successor (Target) a revoke of the token it renews ended with it. New
+// Kinds and no new field, as KindAPITokenPeerWrite, so every build
+// re-marshals them byte for byte.
 const (
 	KindAPITokenRenew       = "api_token.renew"
 	KindAPITokenRenewProven = "api_token.renew_proven"
+	KindAPITokenRenewEnded  = "api_token.renew_ended"
 )
 
 // apiTokenRenewAttempts bounds a renewal that keeps meeting another one: a
@@ -399,9 +402,10 @@ func (m *apiTokenFirstUses) release(id string, until time.Time) {
 	m.until[id] = until
 }
 
-// apiTokenFirstUseMarker writes a token's first use at at; marked reports
-// whether this call wrote it, with the record it wrote.
-type apiTokenFirstUseMarker func(ctx context.Context, id string, at time.Time) (rec identity.TokenRecord, marked bool, err error)
+// apiTokenFirstUseMarker writes a token's first use at at, if the record
+// still holds secretHash; marked reports whether this call wrote it, with
+// the record it wrote.
+type apiTokenFirstUseMarker func(ctx context.Context, id string, secretHash []byte, at time.Time) (rec identity.TokenRecord, marked bool, err error)
 
 // apiTokenFirstUseMarker is this node's marker, or nil on a node that
 // writes no token: a worker or a gateway, or a cluster node with no token
@@ -414,7 +418,7 @@ func (s *Service) apiTokenFirstUseMarker() apiTokenFirstUseMarker {
 		return nil
 	}
 	if m, ok := s.Cluster().(interface {
-		MarkAPITokenFirstUse(ctx context.Context, id string, at time.Time) (identity.TokenRecord, bool, error)
+		MarkAPITokenFirstUse(ctx context.Context, id string, secretHash []byte, at time.Time) (identity.TokenRecord, bool, error)
 	}); ok {
 		return m.MarkAPITokenFirstUse
 	}
@@ -422,9 +426,13 @@ func (s *Service) apiTokenFirstUseMarker() apiTokenFirstUseMarker {
 }
 
 // NoteAPITokenUse is called by the API edge after a token authenticated a
-// call. A token with no first use yet gets one written in the background;
-// for every other token it is one map read. The call never waits.
-func (s *Service) NoteAPITokenUse(ctx context.Context, id string) {
+// call, with the bearer it presented. A token with no first use yet gets
+// one written in the background; for every other token it is one map
+// read. The call never waits. The mark names the hash of the secret the
+// call presented, and takes only a record that still holds it: a
+// key-ring-gap replace keeps the id and changes the secret, and a call
+// made with the replaced secret is not the new one's first use.
+func (s *Service) NoteAPITokenUse(ctx context.Context, id, bearer string) {
 	if s == nil || !s.cfg.IdentityEnabled {
 		return
 	}
@@ -434,6 +442,15 @@ func (s *Service) NoteAPITokenUse(ctx context.Context, id string) {
 	}
 	rec, found, fresh := s.APITokenLookup().LookupToken(id)
 	if !found || !fresh || !rec.FirstUsedAt.IsZero() {
+		return
+	}
+	tok, err := identitywire.ParseAPIToken(bearer)
+	if err != nil || tok.ID != id {
+		return
+	}
+	hash := tok.SecretHash()
+	if subtle.ConstantTimeCompare(hash[:], rec.SecretHash) != 1 {
+		// Replaced since the call was authenticated.
 		return
 	}
 	now := s.apiTokenNow()
@@ -446,14 +463,14 @@ func (s *Service) NoteAPITokenUse(ctx context.Context, id string) {
 	s.apiTokenFirstUses.wg.Add(1)
 	go func() {
 		defer s.apiTokenFirstUses.wg.Done()
-		s.markAPITokenFirstUse(mark, id, now, caller)
+		s.markAPITokenFirstUse(mark, id, hash[:], now, caller)
 	}()
 }
 
-func (s *Service) markAPITokenFirstUse(mark apiTokenFirstUseMarker, id string, at time.Time, caller *auditlog.Caller) {
+func (s *Service) markAPITokenFirstUse(mark apiTokenFirstUseMarker, id string, secretHash []byte, at time.Time, caller *auditlog.Caller) {
 	ctx, cancel := context.WithTimeout(context.Background(), apiTokenFirstUseTimeout)
 	defer cancel()
-	rec, marked, err := mark(ctx, id, at)
+	rec, marked, err := mark(ctx, id, secretHash, at)
 	switch {
 	case errors.Is(err, cluster.ErrClusterVersion):
 		apiTokenFirstUseResults.Add("held_back", 1)
@@ -485,10 +502,10 @@ func (s *Service) markAPITokenFirstUse(mark apiTokenFirstUseMarker, id string, a
 // markAPITokenFirstUseLocal is a single node's marker: SQLite, then the
 // in-memory set, under the lock every local token write takes so a revoke
 // racing the mark is never undone in memory.
-func (s *Service) markAPITokenFirstUseLocal(ctx context.Context, id string, at time.Time) (identity.TokenRecord, bool, error) {
+func (s *Service) markAPITokenFirstUseLocal(ctx context.Context, id string, secretHash []byte, at time.Time) (identity.TokenRecord, bool, error) {
 	s.apiTokenLocalWrites.Lock()
 	defer s.apiTokenLocalWrites.Unlock()
-	rec, revoked, changed, err := s.store.MarkAPITokenFirstUse(ctx, id, at)
+	rec, revoked, changed, err := s.store.MarkAPITokenFirstUse(ctx, id, secretHash, at)
 	if err != nil || !changed {
 		return identity.TokenRecord{}, false, err
 	}
@@ -497,6 +514,19 @@ func (s *Service) markAPITokenFirstUseLocal(ctx context.Context, id string, at t
 		s.apiTokenSet.Delete(revoked)
 	}
 	return rec, true, nil
+}
+
+// recordAPITokenRenewEnded writes the record of the unused successor a
+// revoke of old ended with it (ended; none when empty).
+func (s *Service) recordAPITokenRenewEnded(ctx context.Context, old, ended string) {
+	if s == nil || ended == "" || !s.auditCallerWritesAllowed() {
+		return
+	}
+	ev := s.apiEvent(ctx, APICall{Method: http.MethodDelete, Route: "/v1/tokens/{id}", Status: http.StatusNoContent, Target: ended})
+	ev.Kind = KindAPITokenRenewEnded
+	ev.Caller = AuditCallerFromContext(ctx)
+	ev.Reason = "renewed_from=" + old + " successor=" + ended + " ended: the revoke of " + old + " ends its unused renewal cell=" + strings.TrimSpace(s.cfg.FleetCellID)
+	s.emitAPIEvent(ev, s.cfg.AuditAPIDurable)
 }
 
 // recordAPITokenRenewProven writes the record of a successor's first use,

@@ -14,6 +14,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/identity"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
+	"github.com/aerol-ai/microvm/pkg/identitywire"
 )
 
 // Scoped API tokens in the Raft FSM (plans/identity-and-access.md §5.4).
@@ -64,6 +65,9 @@ type apiTokenApplyResult struct {
 	// Retry: a retried proposal of the same create, answered with the row
 	// it made.
 	Retry bool
+	// Ended, on a revoke, is the unused successor it ended with the token
+	// (applyDeleteAPITokenLocked).
+	Ended string
 }
 
 // apiTokenState is the replicated token table plus its change ring. It has
@@ -167,26 +171,72 @@ func (f *placementFSM) applyPutAPITokenLocked(cmd command) (any, error) {
 	return s.insertLocked(f.version, cmd.StampUnixNano, in)
 }
 
-func (f *placementFSM) applyDeleteAPITokenLocked(cmd command) error {
+// applyDeleteAPITokenLocked removes the token the entry names. A revoke
+// (APITokenExpired unset) also ends its renewal still pending, and answers
+// the ended successor's id (apiTokenApplyResult.Ended); otherwise it
+// answers nil. Only a successor's put makes a pending renewal, and the
+// apply refuses that put below apiTokenFirstUseFSMOpsVersion. So an entry
+// an older build can apply finds none, changes what it changed before, and
+// answers nil as before: the answer becomes a result only past that gate,
+// which is the gate the action log's replay rule asks for
+// (actionLogUnchanged). A result never says "unchanged" (Retry is false),
+// so its stamp writes an event exactly when nil would.
+func (f *placementFSM) applyDeleteAPITokenLocked(cmd command) (any, error) {
 	id := strings.TrimSpace(cmd.APITokenID)
 	if id == "" {
-		return fmt.Errorf("placementFSM: opDeleteAPIToken requires a token id")
+		return nil, fmt.Errorf("placementFSM: opDeleteAPIToken requires a token id")
 	}
 	s := f.apiTokens()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rec, ok := s.byID[id]
-	if !ok {
+	changed := false
+	if rec, ok := s.byID[id]; ok {
+		s.removeLocked(rec)
+		s.ring.record(f.version, id, true, cmd.StampUnixNano, f.applyOrigin)
+		changed = true
+	}
+	var ended string
+	if !cmd.APITokenExpired {
+		// Else a thief who renewed before the revoke keeps a fresh
+		// credential with a full life. It runs when the token itself is
+		// already gone too (the sweep took it once it expired), so its
+		// revoke still ends the successor it left. A used successor stays:
+		// its first use already revoked id, and only its own revoke ends
+		// it. The expiry sweep sets APITokenExpired: a successor is meant
+		// to outlive the token it renews.
+		if next := s.pendingRenewalLocked(id); next != nil {
+			ended = next.ID
+			s.removeLocked(next)
+			s.ring.record(f.version, next.ID, true, cmd.StampUnixNano, f.applyOrigin)
+			changed = true
+		}
+	}
+	if !changed {
 		// Revoke is idempotent: a token already gone is not a change, so
 		// no mirror is woken for it.
 		f.applyUnchanged = true
-		return nil
+		return nil, nil
 	}
-	s.removeLocked(rec)
-	s.ring.record(f.version, id, true, cmd.StampUnixNano, f.applyOrigin)
 	s.last = f.version
 	s.sorted.Store(nil)
-	return nil
+	if ended == "" {
+		return nil, nil
+	}
+	return apiTokenApplyResult{Ended: ended}, nil
+}
+
+// pendingRenewalLocked is id's unused successor, or nil: the record under
+// the id its renewal derives that still names id and was never used.
+func (s *apiTokenState) pendingRenewalLocked(id string) *identity.TokenRecord {
+	nextID, ok := identitywire.RenewalTokenID(id)
+	if !ok {
+		return nil
+	}
+	next, ok := s.byID[nextID]
+	if !ok || next.RenewedFrom != id || !next.FirstUsedAt.IsZero() {
+		return nil
+	}
+	return next
 }
 
 // lookup answers the request path on a server node: a map read under the

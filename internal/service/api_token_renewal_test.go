@@ -99,6 +99,15 @@ func newEnrollmentCredential(t *testing.T, svc *Service, ttl string) models.Crea
 	return created
 }
 
+func mustParseToken(t *testing.T, plaintext string) identitywire.APIToken {
+	t.Helper()
+	tok, err := identitywire.ParseAPIToken(plaintext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tok
+}
+
 // waitFirstUses waits for the marks svc started.
 func waitFirstUses(svc *Service) { svc.apiTokenFirstUses.wg.Wait() }
 
@@ -135,7 +144,9 @@ func TestRenewAPITokenSingleNode(t *testing.T) {
 		t.Fatal("both work until the successor is used")
 	}
 
-	// A retry, and eight renewals at once: the one successor.
+	// A retry, and eight renewals at once, a minute on (so each works out
+	// a secret of its own first): the one successor, and its secret.
+	advanceTokenClock(t, svc, time.Minute)
 	var wg sync.WaitGroup
 	plains := make([]string, 8)
 	errs := make([]error, 8)
@@ -163,7 +174,7 @@ func TestRenewAPITokenSingleNode(t *testing.T) {
 	// The successor's first call: the mark revokes the old credential.
 	marked := firstUseCount("marked")
 	newCtx := callerCtx(t, svc, got.Token)
-	svc.NoteAPITokenUse(newCtx, got.ID)
+	svc.NoteAPITokenUse(newCtx, got.ID, got.Token)
 	waitFirstUses(svc)
 	if firstUseCount("marked") != marked+1 {
 		t.Fatal("the successor's first use was not written")
@@ -231,7 +242,7 @@ func TestRenewAPITokenStolenCredentialUsedFirst(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc.NoteAPITokenUse(callerCtx(t, svc, thief.Token), thief.ID)
+	svc.NoteAPITokenUse(callerCtx(t, svc, thief.Token), thief.ID, thief.Token)
 	waitFirstUses(svc)
 	if authenticates(svc, old.Token) {
 		t.Fatal("the old credential still works after the successor's first use")
@@ -286,6 +297,7 @@ func TestRenewAPITokenFailures(t *testing.T) {
 		var s *Service
 		s.recordAPITokenRenewal(context.Background(), identity.TokenRecord{}, "tok_abcdefghijkl", http.StatusOK, "")
 		s.recordAPITokenRenewProven(identity.TokenRecord{}, nil)
+		s.recordAPITokenRenewEnded(context.Background(), "tok_aaaaaaaaaaaa", "tok_bbbbbbbbbbbb")
 	})
 }
 
@@ -377,7 +389,9 @@ func TestRenewAPITokenRefusals(t *testing.T) {
 		t.Fatalf("the no-op seam: %v", err)
 	}
 
-	// No server ring here: a data node, or none configured.
+	// No server ring here: a data node, or none configured. The caller is
+	// checked first: anyone but the enrollment credential gets 403
+	// whatever the node can do.
 	for name, edit := range map[string]func(*Service){
 		"no key ring": func(s *Service) { s.cipher = nil },
 		"a data node": func(s *Service) {
@@ -389,9 +403,17 @@ func TestRenewAPITokenRefusals(t *testing.T) {
 			s, _ := newRenewalService(t)
 			c := newEnrollmentCredential(t, s, "30d")
 			ctx := callerCtx(t, s, c.Token)
+			r, err := s.CreateAPIToken(adminCtx(), createReq("ci", "runner", "payments", "30d"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rctx := callerCtx(t, s, r.Token)
 			edit(s)
 			if _, err := s.RenewAPIToken(ctx, c.Token); !errors.Is(err, ErrAPITokenRenewalUnavailable) {
 				t.Fatalf("%v, want ErrAPITokenRenewalUnavailable", err)
+			}
+			if _, err := s.RenewAPIToken(rctx, r.Token); !errors.Is(err, ErrAPITokenRenewEnrollmentOnly) {
+				t.Fatalf("a runner token: %v, want ErrAPITokenRenewEnrollmentOnly", err)
 			}
 		})
 	}
@@ -469,8 +491,24 @@ func TestRenewAPITokenKeyRingGap(t *testing.T) {
 	if again, err := svc.RenewAPIToken(oldCtx, old.Token); err != nil || again.Token != replaced.Token {
 		t.Fatalf("a retry after the replace: %v", err)
 	}
+	// That call is no first use of the replacement: not at the edge (the
+	// record holds another secret now), and not where the mark is written
+	// (a mark that left before the replace landed after it).
+	marked, unchanged := firstUseCount("marked"), firstUseCount("unchanged")
+	svc.NoteAPITokenUse(staleCtx, first.ID, first.Token)
+	waitFirstUses(svc)
+	if firstUseCount("unchanged") != unchanged {
+		t.Fatal("the edge sent a mark for a secret the record no longer holds")
+	}
+	staleHash := identitywire.HashAPITokenSecret(mustParseToken(t, first.Token).Secret)
+	if _, wrote, err := svc.markAPITokenFirstUseLocal(context.Background(), first.ID, staleHash[:], tokenSvcNow); err != nil || wrote {
+		t.Fatalf("a mark from the replaced secret: wrote %v, %v", wrote, err)
+	}
+	if rec, _, _ := svc.APITokenLookup().LookupToken(replaced.ID); !rec.FirstUsedAt.IsZero() || firstUseCount("marked") != marked || !authenticates(svc, old.Token) {
+		t.Fatal("a call made with the replaced secret counted as the replacement's first use")
+	}
 	// Used: the old credential is gone, so nothing is replaced.
-	svc.NoteAPITokenUse(callerCtx(t, svc, replaced.Token), replaced.ID)
+	svc.NoteAPITokenUse(callerCtx(t, svc, replaced.Token), replaced.ID, replaced.Token)
 	waitFirstUses(svc)
 	if err := svc.cipher.SetRing([]secrets.RingKey{{ID: firstKey + 2, Key: bytes.Repeat([]byte{9}, 32), Current: true}}); err != nil {
 		t.Fatal(err)
@@ -487,7 +525,7 @@ func TestRenewAPITokenKeyRingGap(t *testing.T) {
 // first use, so only the mirror keeps the worker from marking.
 type markingTokenWorker struct{ fakeTokenWorker }
 
-func (markingTokenWorker) MarkAPITokenFirstUse(context.Context, string, time.Time) (identity.TokenRecord, bool, error) {
+func (markingTokenWorker) MarkAPITokenFirstUse(context.Context, string, []byte, time.Time) (identity.TokenRecord, bool, error) {
 	return identity.TokenRecord{}, true, nil
 }
 
@@ -512,6 +550,22 @@ func (c *renewalCluster) LookupToken(id string) (identity.TokenRecord, bool, boo
 }
 
 func (c *renewalCluster) WriteAPIToken(ctx context.Context, req cluster.APITokenWriteRequest) (cluster.APITokenWriteResponse, error) {
+	if req.Delete {
+		// A revoke ends the unused successor that names it.
+		c.mu.Lock()
+		nextID, _ := identitywire.RenewalTokenID(req.ID)
+		next, pending := c.rows[nextID]
+		c.mu.Unlock()
+		resp, err := c.fakeTokenCluster.WriteAPIToken(ctx, req)
+		if err != nil || !pending || next.RenewedFrom != req.ID || !next.FirstUsedAt.IsZero() {
+			return resp, err
+		}
+		c.mu.Lock()
+		delete(c.rows, nextID)
+		c.mu.Unlock()
+		resp.EndedRenewal = nextID
+		return resp, nil
+	}
 	if req.Token.RenewedFrom == "" {
 		return c.fakeTokenCluster.WriteAPIToken(ctx, req)
 	}
@@ -546,7 +600,7 @@ func (c *renewalCluster) WriteAPIToken(ctx context.Context, req cluster.APIToken
 	return cluster.APITokenWriteResponse{Token: req.Token}, nil
 }
 
-func (c *renewalCluster) MarkAPITokenFirstUse(_ context.Context, id string, at time.Time) (identity.TokenRecord, bool, error) {
+func (c *renewalCluster) MarkAPITokenFirstUse(_ context.Context, id string, secretHash []byte, at time.Time) (identity.TokenRecord, bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.marks++
@@ -558,7 +612,7 @@ func (c *renewalCluster) MarkAPITokenFirstUse(_ context.Context, id string, at t
 		}
 	}
 	rec, ok := c.rows[id]
-	if !ok || !rec.FirstUsedAt.IsZero() {
+	if !ok || !rec.FirstUsedAt.IsZero() || !bytes.Equal(rec.SecretHash, secretHash) {
 		return identity.TokenRecord{}, false, nil
 	}
 	rec.FirstUsedAt = at.UTC()
@@ -635,9 +689,9 @@ func TestRenewAPITokenOnAServer(t *testing.T) {
 	newCtx := callerCtx(t, svc, got.Token)
 	rc.markErr = []error{cluster.ErrClusterVersion}
 	held := firstUseCount("held_back")
-	svc.NoteAPITokenUse(newCtx, got.ID)
+	svc.NoteAPITokenUse(newCtx, got.ID, got.Token)
 	waitFirstUses(svc)
-	svc.NoteAPITokenUse(newCtx, got.ID) // inside the pause
+	svc.NoteAPITokenUse(newCtx, got.ID, got.Token) // inside the pause
 	waitFirstUses(svc)
 	if rc.marks != 1 || firstUseCount("held_back") != held+1 {
 		t.Fatalf("marks %d while held back", rc.marks)
@@ -645,15 +699,15 @@ func TestRenewAPITokenOnAServer(t *testing.T) {
 	advanceTokenClock(t, svc, apiTokenFirstUseHeldBack+time.Second)
 	rc.markErr = []error{errors.New("leader lost")}
 	failed := firstUseCount("failed")
-	svc.NoteAPITokenUse(newCtx, got.ID)
+	svc.NoteAPITokenUse(newCtx, got.ID, got.Token)
 	waitFirstUses(svc)
 	if rc.marks != 2 || firstUseCount("failed") != failed+1 {
 		t.Fatalf("marks %d after the pause", rc.marks)
 	}
-	svc.NoteAPITokenUse(newCtx, got.ID) // inside the failure's pause
+	svc.NoteAPITokenUse(newCtx, got.ID, got.Token) // inside the failure's pause
 	waitFirstUses(svc)
 	advanceTokenClock(t, svc, apiTokenFirstUseHeldBack+apiTokenFirstUseRetry+2*time.Second)
-	svc.NoteAPITokenUse(newCtx, got.ID)
+	svc.NoteAPITokenUse(newCtx, got.ID, got.Token)
 	waitFirstUses(svc)
 	if rc.marks != 3 {
 		t.Fatalf("marks %d, want 3", rc.marks)
@@ -665,7 +719,7 @@ func TestRenewAPITokenOnAServer(t *testing.T) {
 		t.Fatalf("%d proof records, want 1", n)
 	}
 	// Used now: no more marks, and the old credential renews nothing.
-	svc.NoteAPITokenUse(newCtx, got.ID)
+	svc.NoteAPITokenUse(newCtx, got.ID, got.Token)
 	waitFirstUses(svc)
 	if rc.marks != 3 {
 		t.Fatal("a used token was marked again")
@@ -699,7 +753,7 @@ func TestNoteAPITokenUseAnotherServerFirst(t *testing.T) {
 	r.FirstUsedAt = time.Now()
 	rc.rows[got.ID] = r
 	rc.mu.Unlock()
-	svc.NoteAPITokenUse(ctx, got.ID)
+	svc.NoteAPITokenUse(ctx, got.ID, got.Token)
 	waitFirstUses(svc)
 	if firstUseCount("unchanged") != unchanged+1 || len(sink.kind(KindAPITokenRenewProven)) != 0 {
 		t.Fatal("a mark another server wrote first must count as no change and write no proof")
@@ -770,10 +824,10 @@ func TestRenewAPITokenUsedSuccessor(t *testing.T) {
 func TestNoteAPITokenUse(t *testing.T) {
 	t.Run("identity off", func(t *testing.T) {
 		svc := newTokenService(t, false)
-		svc.NoteAPITokenUse(context.Background(), "tok_abcdefghijkl")
-		svc.NoteAPITokenUse(context.Background(), "tok_abcdefghijkl")
+		svc.NoteAPITokenUse(context.Background(), "tok_abcdefghijkl", "")
+		svc.NoteAPITokenUse(context.Background(), "tok_abcdefghijkl", "")
 		var nilSvc *Service
-		nilSvc.NoteAPITokenUse(context.Background(), "tok_abcdefghijkl")
+		nilSvc.NoteAPITokenUse(context.Background(), "tok_abcdefghijkl", "")
 	})
 	t.Run("a worker", func(t *testing.T) {
 		// Its cluster could write a first use; the token mirror is what
@@ -787,7 +841,7 @@ func TestNoteAPITokenUse(t *testing.T) {
 		if svc.apiTokenMirror == nil || svc.apiTokenFirstUseMarker() != nil {
 			t.Fatal("a worker writes no first use")
 		}
-		svc.NoteAPITokenUse(context.Background(), "tok_abcdefghijkl")
+		svc.NoteAPITokenUse(context.Background(), "tok_abcdefghijkl", "")
 	})
 	t.Run("a cluster node with no token store", func(t *testing.T) {
 		svc := newTokenService(t, true)
@@ -805,9 +859,21 @@ func TestNoteAPITokenUse(t *testing.T) {
 		}
 		ctx := callerCtx(t, svc, created.Token)
 		marked := firstUseCount("marked")
+		// Only the bearer the call presented, of this token, marks it.
+		other, err := svc.CreateAPIToken(adminCtx(), createReq("ci-2", "runner", "payments", "30d"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, bearer := range []string{"", "not-a-token", other.Token} {
+			svc.NoteAPITokenUse(ctx, created.ID, bearer)
+		}
+		waitFirstUses(svc)
+		if firstUseCount("marked") != marked {
+			t.Fatal("a call marked a token with a bearer that is not its own")
+		}
 		var wg sync.WaitGroup
 		for range 20 {
-			wg.Go(func() { svc.NoteAPITokenUse(ctx, created.ID) })
+			wg.Go(func() { svc.NoteAPITokenUse(ctx, created.ID, created.Token) })
 		}
 		wg.Wait()
 		waitFirstUses(svc)
@@ -820,13 +886,13 @@ func TestNoteAPITokenUse(t *testing.T) {
 		}
 		// A later call writes nothing.
 		advanceTokenClock(t, svc, time.Hour)
-		svc.NoteAPITokenUse(ctx, created.ID)
+		svc.NoteAPITokenUse(ctx, created.ID, created.Token)
 		waitFirstUses(svc)
 		if again, _, _ := svc.APITokenLookup().LookupToken(created.ID); !again.FirstUsedAt.Equal(tokenSvcNow) || firstUseCount("marked") != marked+1 {
 			t.Fatal("a later call changed the first use")
 		}
 		// Unknown tokens are not marked.
-		svc.NoteAPITokenUse(ctx, "tok_abcdefghijkl")
+		svc.NoteAPITokenUse(ctx, "tok_abcdefghijkl", created.Token)
 	})
 	t.Run("a store that fails", func(t *testing.T) {
 		svc, _ := newRenewalService(t)
@@ -837,7 +903,7 @@ func TestNoteAPITokenUse(t *testing.T) {
 		ctx := callerCtx(t, svc, created.Token)
 		_ = svc.store.Close()
 		failed := firstUseCount("failed")
-		svc.NoteAPITokenUse(ctx, created.ID)
+		svc.NoteAPITokenUse(ctx, created.ID, created.Token)
 		waitFirstUses(svc)
 		if firstUseCount("failed") != failed+1 {
 			t.Fatal("a failed mark must be counted")
@@ -925,5 +991,203 @@ func TestNoControlText(t *testing.T) {
 	}
 	if got := noControlText(strings.Repeat("x", 600)); len(got) != 512 {
 		t.Fatalf("len %d", len(got))
+	}
+}
+
+// A revoke ends the renewal still pending (the #2318 review's P2): the
+// unused successor stops working with the old credential, and a record
+// names both. A used successor stays (its first use already revoked the
+// old one); the expiry sweep leaves an unused one; a revoke of the old id
+// once it is gone still ends one. The revoke's answer never changes.
+func TestRevokeAPITokenEndsPendingRenewal(t *testing.T) {
+	ended := func(t *testing.T, sink *renewSink, old, next string) {
+		t.Helper()
+		recs := sink.kind(KindAPITokenRenewEnded)
+		if len(recs) != 1 || recs[0].Request.Target != next || !strings.Contains(recs[0].Reason, "renewed_from="+old) ||
+			!strings.Contains(recs[0].Reason, "successor="+next) || !strings.Contains(recs[0].Reason, "revoke") ||
+			recs[0].Caller == nil || recs[0].Caller.Kind != string(controlplane.PrincipalOperator) {
+			t.Fatalf("records of an ended renewal = %+v", recs)
+		}
+	}
+	t.Run("a single node", func(t *testing.T) {
+		svc, sink := newRenewalService(t)
+		old := newEnrollmentCredential(t, svc, "30d")
+		next, err := svc.RenewAPIToken(callerCtx(t, svc, old.Token), old.Token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.RevokeAPIToken(adminCtx(), old.ID); err != nil {
+			t.Fatal(err)
+		}
+		if authenticates(svc, old.Token) || authenticates(svc, next.Token) {
+			t.Fatal("a revoke left the old credential or its unused successor working")
+		}
+		if list, _ := svc.ListAPITokens(adminCtx()); len(list.Tokens) != 0 {
+			t.Fatalf("after the revoke: %+v", list.Tokens)
+		}
+		ended(t, sink, old.ID, next.ID)
+		// Again: the same answer, nothing more ended.
+		if err := svc.RevokeAPIToken(adminCtx(), old.ID); err != nil || len(sink.kind(KindAPITokenRenewEnded)) != 1 {
+			t.Fatalf("a second revoke: %v", err)
+		}
+	})
+	t.Run("a used successor stays", func(t *testing.T) {
+		svc, sink := newRenewalService(t)
+		old := newEnrollmentCredential(t, svc, "30d")
+		next, err := svc.RenewAPIToken(callerCtx(t, svc, old.Token), old.Token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc.NoteAPITokenUse(callerCtx(t, svc, next.Token), next.ID, next.Token)
+		waitFirstUses(svc)
+		if err := svc.RevokeAPIToken(adminCtx(), old.ID); err != nil {
+			t.Fatal(err)
+		}
+		if !authenticates(svc, next.Token) || len(sink.kind(KindAPITokenRenewEnded)) != 0 {
+			t.Fatal("a revoke of the old id ended a used successor")
+		}
+	})
+	t.Run("after the sweep", func(t *testing.T) {
+		svc, sink := newRenewalService(t)
+		old := newEnrollmentCredential(t, svc, "30d")
+		// Renewed 20 days in, so the successor outlives the old one.
+		advanceTokenClock(t, svc, 20*24*time.Hour)
+		next, err := svc.RenewAPIToken(callerCtx(t, svc, old.Token), old.Token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		advanceTokenClock(t, svc, 30*24*time.Hour+apiTokenRetentionAfterExpiry+time.Hour)
+		if n := svc.SweepExpiredAPITokens(context.Background()); n != 1 {
+			t.Fatalf("the sweep took %d tokens, want the old one only", n)
+		}
+		if _, found, _ := svc.APITokenLookup().LookupToken(next.ID); !found {
+			t.Fatal("the sweep ended the successor")
+		}
+		if err := svc.RevokeAPIToken(adminCtx(), old.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, found, _ := svc.APITokenLookup().LookupToken(next.ID); found {
+			t.Fatal("a revoke of the swept token left its unused successor")
+		}
+		ended(t, sink, old.ID, next.ID)
+	})
+	t.Run("a server", func(t *testing.T) {
+		svc, rc, sink := newRenewalClusterService(t)
+		old := newEnrollmentCredential(t, svc, "30d")
+		next, err := svc.RenewAPIToken(callerCtx(t, svc, old.Token), old.Token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.RevokeAPIToken(adminCtx(), old.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, found, _ := rc.LookupToken(next.ID); found {
+			t.Fatal("a revoke left the unused successor")
+		}
+		ended(t, sink, old.ID, next.ID)
+	})
+}
+
+// From the #2318 review's probe: an admin revokes the enrollment credential
+// (say it leaked) after someone renewed it and before anyone used the
+// successor. Nothing that works is left.
+func TestRevokeAPITokenLeavesNoSuccessor(t *testing.T) {
+	svc, _ := newRenewalService(t)
+	old := newEnrollmentCredential(t, svc, "30d")
+	// Whoever holds the leaked plaintext renews it and keeps the successor.
+	succ, err := svc.RenewAPIToken(callerCtx(t, svc, old.Token), old.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFirstUses(svc)
+	if err := svc.RevokeAPIToken(adminCtx(), old.ID); err != nil {
+		t.Fatal(err)
+	}
+	if authenticates(svc, old.Token) {
+		t.Fatal("the revoked credential still works")
+	}
+	if authenticates(svc, succ.Token) {
+		t.Fatalf("the revoked credential's unused successor %s still works", succ.ID)
+	}
+	if list, _ := svc.ListAPITokens(adminCtx()); len(list.Tokens) != 0 {
+		t.Fatalf("tokens left after the revoke: %+v", list.Tokens)
+	}
+}
+
+// From the #2318 review's probe, on both backends: a key-ring-gap replace
+// races the first call of the replaced secret. The call passed the edge
+// before the replace; its note, and a mark that left before the replace,
+// land after it. Neither proves the replacement (a secret that caller
+// never had), and the old credential keeps working.
+func TestRenewAPITokenReplaceThenStaleMark(t *testing.T) {
+	for name, build := range map[string]func(t *testing.T) *Service{
+		"a single node": func(t *testing.T) *Service { svc, _ := newRenewalService(t); return svc },
+		"a server":      func(t *testing.T) *Service { svc, _, _ := newRenewalClusterService(t); return svc },
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc := build(t)
+			old := newEnrollmentCredential(t, svc, "30d")
+			oldCtx := callerCtx(t, svc, old.Token)
+			waitFirstUses(svc)
+			first, err := svc.RenewAPIToken(oldCtx, old.Token)
+			if err != nil {
+				t.Fatal(err)
+			}
+			firstKey := svc.cipher.CurrentKeyID()
+			if err := svc.cipher.SetRing([]secrets.RingKey{{ID: firstKey + 1, Key: []byte("0123456789abcdef0123456789abcdef"), Current: true}}); err != nil {
+				t.Fatal(err)
+			}
+			staleCtx := callerCtx(t, svc, first.Token) // passed the edge with the first secret
+			replaced, err := svc.RenewAPIToken(oldCtx, old.Token)
+			if err != nil || replaced.Token == first.Token {
+				t.Fatalf("the replace = %+v, %v", replaced.APIToken, err)
+			}
+			// The edge's note for the stale call runs now, after the replace,
+			// and a mark from that secret reaches the store after it too.
+			svc.NoteAPITokenUse(staleCtx, first.ID, first.Token)
+			waitFirstUses(svc)
+			staleHash := identitywire.HashAPITokenSecret(mustParseToken(t, first.Token).Secret)
+			if _, wrote, err := svc.apiTokenFirstUseMarker()(context.Background(), first.ID, staleHash[:], tokenSvcNow); err != nil || wrote {
+				t.Fatalf("a mark from the replaced secret: wrote %v, %v", wrote, err)
+			}
+			if !authenticates(svc, old.Token) || authenticates(svc, first.Token) || !authenticates(svc, replaced.Token) {
+				t.Fatal("after the stale mark: the old credential and the replacement must work, the replaced secret not")
+			}
+			if rec, _, _ := svc.APITokenLookup().LookupToken(replaced.ID); !rec.FirstUsedAt.IsZero() {
+				t.Fatal("a call made with the replaced secret counted as the replacement's first use")
+			}
+		})
+	}
+}
+
+// From the #2318 review (plant S07): the successor's secret is made under
+// the ring's current key. A ring that also holds an older key, which then
+// leaves, still makes the retry's secret again: the same successor comes
+// back, and nothing is replaced.
+func TestRenewAPITokenUnderTheCurrentKey(t *testing.T) {
+	svc, rc, _ := newRenewalClusterService(t)
+	firstKey := svc.cipher.CurrentKeyID()
+	if err := svc.cipher.SetRing([]secrets.RingKey{{ID: firstKey}, {ID: firstKey + 1, Key: bytes.Repeat([]byte{5}, 32), Current: true}}); err != nil {
+		t.Fatal(err)
+	}
+	old := newEnrollmentCredential(t, svc, "30d")
+	oldCtx := callerCtx(t, svc, old.Token)
+	got, err := svc.RenewAPIToken(oldCtx, old.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The older key leaves the ring; the retry comes a minute later.
+	if err := svc.cipher.SetRing([]secrets.RingKey{{ID: firstKey + 1, Current: true}}); err != nil {
+		t.Fatal(err)
+	}
+	advanceTokenClock(t, svc, time.Minute)
+	again, err := svc.RenewAPIToken(oldCtx, old.Token)
+	if err != nil || again.Token != got.Token {
+		t.Fatalf("the retry after the older key left = %q, %v; want the first successor", again.Token, err)
+	}
+	for _, w := range rc.writes {
+		if len(w.ReplaceHash) > 0 {
+			t.Fatalf("the retry replaced the successor: %+v", w)
+		}
 	}
 }

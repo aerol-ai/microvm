@@ -36,18 +36,26 @@ func TestAPITokenFirstUseStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	first := time.Date(2026, 10, 20, 1, 2, 3, 4, time.UTC)
-	got, revoked, changed, err := st.MarkAPITokenFirstUse(ctx, rec.ID, first)
+	// A call that presented another secret (one a replace took away) is
+	// not this token's first use.
+	if _, _, changed, err := st.MarkAPITokenFirstUse(ctx, rec.ID, bytes.Repeat([]byte{7}, 32), first); err != nil || changed {
+		t.Fatalf("a mark from another secret: %v %v", changed, err)
+	}
+	got, revoked, changed, err := st.MarkAPITokenFirstUse(ctx, rec.ID, rec.SecretHash, first)
 	if err != nil || !changed || revoked != "" || !got.FirstUsedAt.Equal(first) || got.ID != rec.ID {
 		t.Fatalf("first mark = %+v %q %v %v", got, revoked, changed, err)
 	}
-	if _, _, changed, err := st.MarkAPITokenFirstUse(ctx, rec.ID, first.Add(time.Hour)); err != nil || changed {
+	if _, _, changed, err := st.MarkAPITokenFirstUse(ctx, rec.ID, rec.SecretHash, first.Add(time.Hour)); err != nil || changed {
 		t.Fatalf("a second mark must change nothing: %v %v", changed, err)
 	}
-	if _, _, changed, err := st.MarkAPITokenFirstUse(ctx, "tok_abcdefghijkl", first); err != nil || changed {
+	if _, _, changed, err := st.MarkAPITokenFirstUse(ctx, "tok_abcdefghijkl", rec.SecretHash, first); err != nil || changed {
 		t.Fatalf("a mark of no token: %v %v", changed, err)
 	}
-	if _, _, _, err := st.MarkAPITokenFirstUse(ctx, rec.ID, time.Time{}); err == nil {
+	if _, _, _, err := st.MarkAPITokenFirstUse(ctx, rec.ID, rec.SecretHash, time.Time{}); err == nil {
 		t.Fatal("a mark with no time must fail")
+	}
+	if _, _, _, err := st.MarkAPITokenFirstUse(ctx, rec.ID, nil, first); err == nil {
+		t.Fatal("a mark with no secret hash must fail")
 	}
 	list, err := st.ListAPITokens(ctx)
 	if err != nil || len(list) != 1 || !list[0].FirstUsedAt.Equal(first) || list[0].RenewedFrom != "" {
@@ -101,8 +109,16 @@ func TestPutRenewedAPIToken(t *testing.T) {
 	if list, _ := st.ListAPITokens(ctx); len(list) != 2 {
 		t.Fatalf("after the replace: %d tokens, want the old one and one successor", len(list))
 	}
+	// A call made with the replaced secret is not the replacement's first
+	// use: nothing is marked, and the old token stays.
+	if _, _, changed, err := st.MarkAPITokenFirstUse(ctx, next.ID, next.SecretHash, now.Add(time.Hour)); err != nil || changed {
+		t.Fatalf("a mark from the replaced secret: %v %v", changed, err)
+	}
+	if list, _ := st.ListAPITokens(ctx); len(list) != 2 {
+		t.Fatal("a mark from the replaced secret revoked the old token")
+	}
 	// The first use revokes the old token.
-	marked, revoked, changed, err := st.MarkAPITokenFirstUse(ctx, next.ID, now.Add(time.Hour))
+	marked, revoked, changed, err := st.MarkAPITokenFirstUse(ctx, next.ID, retry.SecretHash, now.Add(time.Hour))
 	if err != nil || !changed || revoked != old.ID || marked.RenewedFrom != old.ID {
 		t.Fatalf("mark = %+v %q %v %v", marked, revoked, changed, err)
 	}
@@ -152,7 +168,7 @@ func TestPutRenewedAPITokenRefuses(t *testing.T) {
 	if _, err := st.PutRenewedAPIToken(ctx, next, nil); !errors.Is(err, ErrAPITokenNameTaken) {
 		t.Fatalf("a taken name: %v", err)
 	}
-	if _, err := st.DeleteAPIToken(ctx, squat.ID); err != nil {
+	if _, _, err := st.DeleteAPIToken(ctx, squat.ID); err != nil {
 		t.Fatal(err)
 	}
 	// The successor's id held by a token that renews nothing.
@@ -212,7 +228,7 @@ func TestAPITokenRenewalStoreClosed(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 10, 17, 9, 0, 0, 0, time.UTC)
 	old := storeTokenRecord(t, "e", controlplane.FleetTeam, controlplane.RoleEnrollment, now.Add(time.Hour))
-	if _, _, _, err := st.MarkAPITokenFirstUse(ctx, old.ID, now); err == nil {
+	if _, _, _, err := st.MarkAPITokenFirstUse(ctx, old.ID, old.SecretHash, now); err == nil {
 		t.Fatal("mark on a closed store")
 	}
 	if _, err := st.PutRenewedAPIToken(ctx, storeSuccessor(t, old, now), nil); err == nil {
@@ -274,7 +290,7 @@ func TestAPITokenRenewalStoreFaults(t *testing.T) {
 	t.Run("a mark whose row does not read back", func(t *testing.T) {
 		st, _, next := setup(t, true)
 		exec(t, st, `UPDATE api_tokens SET created_at = 'not a time' WHERE id = ?`, next.ID)
-		if _, _, _, err := st.MarkAPITokenFirstUse(ctx, next.ID, now); err == nil {
+		if _, _, _, err := st.MarkAPITokenFirstUse(ctx, next.ID, next.SecretHash, now); err == nil {
 			t.Fatal("a mark of a row that does not read back")
 		}
 		var first int64
@@ -285,7 +301,7 @@ func TestAPITokenRenewalStoreFaults(t *testing.T) {
 	t.Run("a mark whose revoke is refused", func(t *testing.T) {
 		st, old, next := setup(t, true)
 		exec(t, st, `CREATE TRIGGER no_delete BEFORE DELETE ON api_tokens BEGIN SELECT RAISE(ABORT, 'no delete'); END`)
-		if _, _, _, err := st.MarkAPITokenFirstUse(ctx, next.ID, now); err == nil {
+		if _, _, _, err := st.MarkAPITokenFirstUse(ctx, next.ID, next.SecretHash, now); err == nil {
 			t.Fatal("a mark whose revoke failed")
 		}
 		if rec, found := byID(t, st, next.ID); !found || !rec.FirstUsedAt.IsZero() {
@@ -320,6 +336,38 @@ func TestAPITokenRenewalStoreFaults(t *testing.T) {
 			t.Fatalf("a refused replace changed the successor: %+v", rec)
 		}
 	})
+	t.Run("a revoke whose renewal's end is refused", func(t *testing.T) {
+		st, old, _ := setup(t, true)
+		exec(t, st, `CREATE TRIGGER keep_successor BEFORE DELETE ON api_tokens WHEN OLD.renewed_from != '' BEGIN SELECT RAISE(ABORT, 'no delete'); END`)
+		if _, _, err := st.DeleteAPIToken(ctx, old.ID); err == nil {
+			t.Fatal("a revoke whose renewal's end failed")
+		}
+		if count(t, st) != 2 {
+			t.Fatal("a failed revoke removed the token without its renewal")
+		}
+	})
+	t.Run("a revoke the database refuses", func(t *testing.T) {
+		st, old, _ := setup(t, true)
+		exec(t, st, `CREATE TRIGGER no_delete BEFORE DELETE ON api_tokens BEGIN SELECT RAISE(ABORT, 'no delete'); END`)
+		if _, _, err := st.DeleteAPIToken(ctx, old.ID); err == nil {
+			t.Fatal("a refused revoke")
+		}
+		if count(t, st) != 2 {
+			t.Fatal("a refused revoke changed the rows")
+		}
+	})
+	t.Run("a used successor is never replaced", func(t *testing.T) {
+		// A state the store never makes (the first use revokes the old
+		// token in the same transaction), as a restored backup could hold
+		// it: the old token stored and its successor used.
+		st, old, next := setup(t, true)
+		exec(t, st, `UPDATE api_tokens SET first_used_at = 1 WHERE id = ?`, next.ID)
+		again := storeSuccessor(t, old, now.Add(time.Minute))
+		got, err := st.PutRenewedAPIToken(ctx, again, next.SecretHash)
+		if err != nil || !bytes.Equal(got.SecretHash, next.SecretHash) {
+			t.Fatalf("a replace of a used successor = %+v, %v; want it as stored", got, err)
+		}
+	})
 	t.Run("a replace onto a name another token holds", func(t *testing.T) {
 		st, old, next := setup(t, true)
 		other := storeTokenRecord(t, "taken", controlplane.FleetTeam, controlplane.RoleEnrollment, now.Add(time.Hour))
@@ -335,4 +383,82 @@ func TestAPITokenRenewalStoreFaults(t *testing.T) {
 			t.Fatal("a refused replace changed the rows")
 		}
 	})
+}
+
+// TestDeleteAPITokenEndsPendingRenewal (the #2318 review's P2): a revoke
+// ends the token's unused successor in the same transaction, even once the
+// token is gone; a used successor, a record under the derived id that
+// renews nothing, and the expiry sweep's delete leave it.
+func TestDeleteAPITokenEndsPendingRenewal(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 10, 17, 9, 0, 0, 0, time.UTC)
+	renewed := func(t *testing.T, st *Store, name string) (identity.TokenRecord, identity.TokenRecord) {
+		t.Helper()
+		old := storeTokenRecord(t, name, controlplane.FleetTeam, controlplane.RoleEnrollment, now.Add(24*time.Hour))
+		if err := st.InsertAPIToken(ctx, old); err != nil {
+			t.Fatal(err)
+		}
+		next := storeSuccessor(t, old, now)
+		if _, err := st.PutRenewedAPIToken(ctx, next, nil); err != nil {
+			t.Fatal(err)
+		}
+		return old, next
+	}
+	has := func(t *testing.T, st *Store, id string) bool {
+		t.Helper()
+		list, err := st.ListAPITokens(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range list {
+			if r.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+	st := newTestStore(t)
+
+	old, next := renewed(t, st, "cell-a-enrollment")
+	if removed, ended, err := st.DeleteAPIToken(ctx, old.ID); err != nil || !removed || ended != next.ID || has(t, st, next.ID) {
+		t.Fatalf("a revoke = %v %q %v; the successor must end with it", removed, ended, err)
+	}
+
+	old, next = renewed(t, st, "cell-b-enrollment")
+	if _, _, _, err := st.MarkAPITokenFirstUse(ctx, next.ID, next.SecretHash, now); err != nil {
+		t.Fatal(err)
+	}
+	if removed, ended, err := st.DeleteAPIToken(ctx, old.ID); err != nil || removed || ended != "" || !has(t, st, next.ID) {
+		t.Fatalf("a revoke after the successor's use = %v %q %v; the used successor stays", removed, ended, err)
+	}
+
+	// The sweep takes the expired token and leaves its successor; a revoke
+	// of the swept id then ends it.
+	old, next = renewed(t, st, "cell-c-enrollment")
+	if _, err := st.db.ExecContext(ctx, `UPDATE api_tokens SET expires_at = ? WHERE id = ?`, now.Add(-time.Hour).UnixNano(), old.ID); err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := st.DeleteAPITokensExpiredBefore(ctx, now); err != nil || len(ids) != 1 || ids[0] != old.ID || !has(t, st, next.ID) {
+		t.Fatalf("the sweep = %v %v; the successor must stay", ids, err)
+	}
+	if removed, ended, err := st.DeleteAPIToken(ctx, old.ID); err != nil || removed || ended != next.ID || has(t, st, next.ID) {
+		t.Fatalf("a revoke of the swept token = %v %q %v; its unused successor must end", removed, ended, err)
+	}
+
+	// A record under the derived id that renews nothing stays.
+	plain := storeTokenRecord(t, "cell-d-enrollment", controlplane.FleetTeam, controlplane.RoleEnrollment, now.Add(24*time.Hour))
+	holder := storeTokenRecord(t, "holder", controlplane.FleetTeam, controlplane.RoleViewer, now.Add(24*time.Hour))
+	holder.ID, _ = identitywire.RenewalTokenID(plain.ID)
+	for _, rec := range []identity.TokenRecord{plain, holder} {
+		if err := st.InsertAPIToken(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if removed, ended, err := st.DeleteAPIToken(ctx, plain.ID); err != nil || !removed || ended != "" || !has(t, st, holder.ID) {
+		t.Fatalf("a revoke beside a record that renews nothing = %v %q %v", removed, ended, err)
+	}
+	// An id that is no token id has no successor.
+	if removed, ended, err := st.DeleteAPIToken(ctx, "nope"); err != nil || removed || ended != "" {
+		t.Fatalf("a revoke of a bad id = %v %q %v", removed, ended, err)
+	}
 }

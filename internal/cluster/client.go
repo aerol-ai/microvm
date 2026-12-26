@@ -1974,6 +1974,12 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 		// (Cluster.WriteAPIToken); a raw forward could skip the gate.
 		return errAPITokenFirstUseNotForwardable
 	}
+	if cmd.Op == opDeleteAPIToken && cmd.APITokenExpired {
+		// Only the leader's own expiry sweep marks a delete expired
+		// (SweepExpiredAPITokens); a forwarded one could revoke a token
+		// and leave its pending renewal working.
+		return errAPITokenExpiredNotForwardable
+	}
 	if cmd.Op == opUncarryAPITokens {
 		// Only the leader's uncarry path proposes it, after its upgrade
 		// gate and with the current generation (writeTokenUncarry); a raw

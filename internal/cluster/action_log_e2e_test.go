@@ -286,12 +286,16 @@ func TestActionLogEveryInApplyRouteLogsInItsApply(t *testing.T) {
 		prev = out
 		var phases []string
 		var id string
+		var firstUses []cluster.ActionLogEvent
 		for _, e := range orch.ActionLogSince(before, 0).Events {
-			if e.Action == cluster.ActionLogStarted || e.Action == cluster.ActionLogTokenFirstUse {
-				// The log's own first event, with the first call; and a
-				// token's first use, the system's own write under its own
-				// call id, made in the background after a token's first
-				// call (#2309).
+			if e.Action == cluster.ActionLogStarted {
+				continue // the log's own first event, with the first call
+			}
+			if e.Action == cluster.ActionLogTokenFirstUse {
+				// A token's first use: the system's own write, made in the
+				// background after a token's first call (#2309). Checked
+				// below: it is under a call of its own.
+				firstUses = append(firstUses, e)
 				continue
 			}
 			if id == "" {
@@ -305,6 +309,7 @@ func TestActionLogEveryInApplyRouteLogsInItsApply(t *testing.T) {
 		if want := []string{cluster.ActionLogPhaseInApply, cluster.ActionLogPhaseOutcome}; !slices.Equal(phases, want) {
 			t.Errorf("%s: events %v, want %v", c.pattern, phases, want)
 		}
+		checkFirstUses(t, c.pattern, id, firstUses)
 
 		// The same call again, as a retry sends it. Unless it makes a new
 		// thing, it changes nothing, so it writes its outcome and no
@@ -312,11 +317,20 @@ func TestActionLogEveryInApplyRouteLogsInItsApply(t *testing.T) {
 		before = orch.ActionLogSince(0, 0).Last
 		code, _, raw = call(method, path, body, c.bearer)
 		var inApply []int
+		var retryID string
+		firstUses = firstUses[:0]
 		for _, e := range orch.ActionLogSince(before, 0).Events {
-			if e.Phase == cluster.ActionLogPhaseInApply && e.Action != cluster.ActionLogTokenFirstUse {
+			switch {
+			case e.Action == cluster.ActionLogTokenFirstUse:
+				firstUses = append(firstUses, e)
+			case e.Phase == cluster.ActionLogPhaseInApply:
 				inApply = append(inApply, cluster.OpAtForTest(t, orch, e.RaftIndex))
 			}
+			if e.Route == c.pattern && retryID == "" {
+				retryID = e.CallID
+			}
 		}
+		checkFirstUses(t, c.pattern, retryID, firstUses)
 		want := 0
 		if c.repeatIsNew {
 			want = 1
@@ -324,6 +338,21 @@ func TestActionLogEveryInApplyRouteLogsInItsApply(t *testing.T) {
 		if len(inApply) != want {
 			t.Errorf("%s: a repeat (answered %d: %.120s) wrote %d in-apply events (ops %v), want %d", c.pattern, code, raw, len(inApply), inApply, want)
 		}
+	}
+}
+
+// checkFirstUses checks the first-use events written while one route's
+// call ran: each is the system's own, under a call id of its own, never
+// the route call's (callID), and names no route.
+func checkFirstUses(t *testing.T, pattern, callID string, events []cluster.ActionLogEvent) {
+	t.Helper()
+	seen := map[string]bool{}
+	for _, e := range events {
+		if e.CallID == "" || e.CallID == callID || e.Route == pattern || seen[e.CallID] ||
+			e.Actor != cluster.ActionLogActorSystem || e.ActorKind != cluster.ActionLogActorSystem {
+			t.Errorf("%s: a first use not under a call of its own: %+v", pattern, e)
+		}
+		seen[e.CallID] = true
 	}
 }
 

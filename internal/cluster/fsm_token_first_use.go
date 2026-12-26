@@ -3,6 +3,7 @@ package cluster
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"time"
@@ -48,20 +49,34 @@ const (
 	apiTokenFirstUseFSMOpsVersion = 51
 )
 
-// APITokenFirstUse is opMarkAPITokenFirstUse's payload: the token and the
-// time the server that took the call saw it first, in Unix nanoseconds.
+// APITokenFirstUse is opMarkAPITokenFirstUse's payload: the token, the
+// hash of the secret the call presented, and the time the server that took
+// the call saw it first, in Unix nanoseconds. The mark takes only a record
+// that still holds that hash: a key-ring-gap replace keeps the id and
+// changes the secret, so a call made with the replaced secret must not
+// count as the new secret's first use, which would revoke the old token
+// for a credential nobody has used.
 type APITokenFirstUse struct {
 	ID         string `json:"id"`
+	SecretHash []byte `json:"secret_hash"`
 	AtUnixNano int64  `json:"at_unix_nano"`
+}
+
+// validFirstUse is the payload's shape: a token id, a SHA-256 and a time.
+func validFirstUse(m *APITokenFirstUse) bool {
+	return m != nil && identitywire.ValidAPITokenID(m.ID) && len(m.SecretHash) == sha256.Size && m.AtUnixNano > 0
 }
 
 var (
 	// errAPITokenFirstUseNotForwardable refuses the mark on the raw
 	// forward route: only the token write path proposes it, after its gate.
 	errAPITokenFirstUseNotForwardable = errors.New("cluster: a token's first use is written only through the token write path")
+	// errAPITokenExpiredNotForwardable refuses the sweep's delete on the
+	// raw forward: only the leader's own sweep proposes it.
+	errAPITokenExpiredNotForwardable = errors.New("cluster: only the leader's expiry sweep deletes a token as expired")
 	// ErrAPITokenFirstUseShape is a token write that names a first use and
 	// also something else, or a first use with no token or time.
-	ErrAPITokenFirstUseShape = errors.New("cluster: a token's first use names one token and a time, and nothing else")
+	ErrAPITokenFirstUseShape = errors.New("cluster: a token's first use names one token, its secret hash and a time, and nothing else")
 )
 
 // ActionLogTokenFirstUse is the action of a mark, a server's own change no
@@ -69,8 +84,9 @@ var (
 const ActionLogTokenFirstUse = "token.first-use"
 
 // applyMarkAPITokenFirstUseLocked writes the first use of the token the
-// entry names, once, and answers the record it wrote. A token gone or
-// already used is no change: nil, and the action log writes no event. So
+// entry names, once, and answers the record it wrote. A token gone, already
+// used, or holding another secret now (a replace since the call) is no
+// change: nil, and the action log writes no event. So
 // exactly one mark in the cluster gets the record back, the one that
 // changed it. A renewal's successor deletes its old token in the same
 // apply; the change ring keeps both, at this index.
@@ -80,14 +96,14 @@ func (f *placementFSM) applyMarkAPITokenFirstUseLocked(cmd command) (any, error)
 			ErrClusterVersion, apiTokenFirstUseFSMOpsVersion, active)
 	}
 	mark := cmd.APITokenFirstUse
-	if mark == nil || !identitywire.ValidAPITokenID(mark.ID) || mark.AtUnixNano <= 0 {
+	if !validFirstUse(mark) {
 		return nil, fmt.Errorf("placementFSM: opMarkAPITokenFirstUse: %w", ErrAPITokenFirstUseShape)
 	}
 	s := f.apiTokens()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cur, ok := s.byID[mark.ID]
-	if !ok || !cur.FirstUsedAt.IsZero() {
+	if !ok || !cur.FirstUsedAt.IsZero() || !bytes.Equal(cur.SecretHash, mark.SecretHash) {
 		f.applyUnchanged = true
 		return nil, nil
 	}
@@ -205,7 +221,7 @@ func (c *Cluster) apiTokenFirstUseWriteAllowed(req APITokenWriteRequest) error {
 func firstUseShape(req APITokenWriteRequest) error {
 	if req.FirstUse != nil {
 		if req.Delete || req.SignedOnly || req.ID != "" || req.Uncarry != nil || len(req.ReplaceHash) > 0 || req.Token.ID != "" ||
-			!identitywire.ValidAPITokenID(req.FirstUse.ID) || req.FirstUse.AtUnixNano <= 0 {
+			!validFirstUse(req.FirstUse) {
 			return ErrAPITokenFirstUseShape
 		}
 		return nil
@@ -217,13 +233,14 @@ func firstUseShape(req APITokenWriteRequest) error {
 }
 
 // MarkAPITokenFirstUse writes the first use of token id at at, through the
-// leader. A token gone or already used is no error: the apply changes
-// nothing, and marked is false. marked is true for the one mark that wrote
+// leader, if the record still holds secretHash, the hash of the secret the
+// call presented. A token gone, already used or replaced is no error: the
+// apply changes nothing, and marked is false. marked is true for the one mark that wrote
 // it, with the record it wrote. It is a server's own change, so on a
 // remote cell it writes an action-log event under a call of its own.
-func (c *Cluster) MarkAPITokenFirstUse(ctx context.Context, id string, at time.Time) (rec identity.TokenRecord, marked bool, err error) {
+func (c *Cluster) MarkAPITokenFirstUse(ctx context.Context, id string, secretHash []byte, at time.Time) (rec identity.TokenRecord, marked bool, err error) {
 	ctx = c.systemActionLogCall(ctx, ActionLogTokenFirstUse, id, "a call the token authenticated was taken for the first time; a renewal's successor revokes the token it renews")
-	resp, err := c.WriteAPIToken(ctx, APITokenWriteRequest{FirstUse: &APITokenFirstUse{ID: id, AtUnixNano: at.UnixNano()}})
+	resp, err := c.WriteAPIToken(ctx, APITokenWriteRequest{FirstUse: &APITokenFirstUse{ID: id, SecretHash: secretHash, AtUnixNano: at.UnixNano()}})
 	if err != nil {
 		return identity.TokenRecord{}, false, err
 	}

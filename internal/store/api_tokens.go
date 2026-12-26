@@ -11,6 +11,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/identity"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
+	"github.com/aerol-ai/microvm/pkg/identitywire"
 )
 
 // Scoped API tokens on a single node (plans/identity-and-access.md §5.4).
@@ -124,21 +125,24 @@ func apiTokenInTx(ctx context.Context, tx *sql.Tx, id string) (identity.TokenRec
 
 // MarkAPITokenFirstUse writes a token's first use, at, once: only while it
 // has none, so a second mark (two calls at once, a retry) leaves the first
-// time. A renewal's successor revokes the token it renews in the same
-// transaction (#2300): the old credential stops working only once the new
-// one has worked, and never before. It returns the record as stored after
-// the call and the id it revoked, if any; changed is false when it wrote
-// nothing (no such token, or one already marked).
-func (s *Store) MarkAPITokenFirstUse(ctx context.Context, id string, at time.Time) (rec identity.TokenRecord, revoked string, changed bool, err error) {
-	if at.UnixNano() <= 0 {
-		return identity.TokenRecord{}, "", false, fmt.Errorf("mark API token first use: no time")
+// time, and only while it holds secretHash, the hash of the secret the call
+// presented: a call made with a secret a key-ring-gap replace took away is
+// not the new secret's first use. A renewal's successor revokes the token
+// it renews in the same transaction (#2300): the old credential stops
+// working only once the new one has worked, and never before. It returns
+// the record as stored after the call and the id it revoked, if any;
+// changed is false when it wrote nothing (no such token, one already
+// marked, or one holding another secret).
+func (s *Store) MarkAPITokenFirstUse(ctx context.Context, id string, secretHash []byte, at time.Time) (rec identity.TokenRecord, revoked string, changed bool, err error) {
+	if at.UnixNano() <= 0 || len(secretHash) == 0 {
+		return identity.TokenRecord{}, "", false, fmt.Errorf("mark API token first use: no time or secret hash")
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return identity.TokenRecord{}, "", false, fmt.Errorf("mark API token first use: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	res, err := tx.ExecContext(ctx, `UPDATE api_tokens SET first_used_at = ? WHERE id = ? AND first_used_at = 0`, at.UnixNano(), id)
+	res, err := tx.ExecContext(ctx, `UPDATE api_tokens SET first_used_at = ? WHERE id = ? AND first_used_at = 0 AND secret_hash = ?`, at.UnixNano(), id, secretHash)
 	if err != nil {
 		return identity.TokenRecord{}, "", false, fmt.Errorf("mark API token first use: %w", err)
 	}
@@ -229,18 +233,43 @@ func (s *Store) PutRenewedAPIToken(ctx context.Context, rec identity.TokenRecord
 	return stored, nil
 }
 
-// DeleteAPIToken removes a token. A missing id is not an error (revoke is
-// idempotent); removed reports whether a row went.
-func (s *Store) DeleteAPIToken(ctx context.Context, id string) (removed bool, err error) {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM api_tokens WHERE id = ?`, id)
+// DeleteAPIToken revokes a token, and in the same transaction ends its
+// renewal still pending: the unused successor that names it, as the Raft
+// FSM's revoke does (internal/cluster fsm_tokens.go). It ends one even
+// when the token is already gone (swept once it expired), so a revoke of a
+// stolen credential never leaves the thief's successor working. A used
+// successor stays: its first use already revoked id. The expiry sweep
+// (DeleteAPITokensExpiredBefore) leaves a pending renewal, which is meant
+// to outlive the token it renews. A missing id is not an error (revoke is
+// idempotent); removed reports whether the token's row went, and ended
+// names the successor it ended, if any.
+func (s *Store) DeleteAPIToken(ctx context.Context, id string) (removed bool, ended string, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, fmt.Errorf("delete API token: %w", err)
+		return false, "", fmt.Errorf("delete API token: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `DELETE FROM api_tokens WHERE id = ?`, id)
+	if err != nil {
+		return false, "", fmt.Errorf("delete API token: %w", err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return false, fmt.Errorf("delete API token: %w", err)
+		return false, "", fmt.Errorf("delete API token: %w", err)
 	}
-	return n > 0, nil
+	if next, ok := identitywire.RenewalTokenID(id); ok {
+		res, err := tx.ExecContext(ctx, `DELETE FROM api_tokens WHERE id = ? AND renewed_from = ? AND first_used_at = 0`, next, id)
+		if err != nil {
+			return false, "", fmt.Errorf("end the pending renewal of API token: %w", err)
+		}
+		if m, _ := res.RowsAffected(); m > 0 {
+			ended = next
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, "", fmt.Errorf("delete API token: %w", err)
+	}
+	return n > 0, ended, nil
 }
 
 // DeleteAPITokensExpiredBefore removes every token that expired before

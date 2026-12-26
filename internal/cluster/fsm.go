@@ -282,6 +282,11 @@ type command struct {
 	// (fsm_tokens.go).
 	APIToken   *identity.TokenRecord `json:"api_token,omitempty"`
 	APITokenID string                `json:"api_token_id,omitempty"`
+	// APITokenExpired, on opDeleteAPIToken, marks the expiry sweep's
+	// delete: it leaves the token's pending renewal, which a revoke ends
+	// (fsm_tokens.go). Only the leader's own sweep sets it
+	// (SweepExpiredAPITokens); the raw forward refuses it.
+	APITokenExpired bool `json:"api_token_expired,omitempty"`
 	// APITokenReplaceHash, on an opPutAPIToken of a renewal's successor,
 	// is the secret hash of the stored successor the record may replace
 	// while it is unused; APITokenFirstUse carries opMarkAPITokenFirstUse
@@ -2408,10 +2413,11 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		}
 		return result
 	case opDeleteAPIToken:
-		if err := f.applyDeleteAPITokenLocked(cmd); err != nil {
+		result, err := f.applyDeleteAPITokenLocked(cmd)
+		if err != nil {
 			return err
 		}
-		return nil
+		return result
 	case opMarkAPITokenFirstUse:
 		result, err := f.applyMarkAPITokenFirstUseLocked(cmd)
 		if err != nil {

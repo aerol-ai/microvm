@@ -27,9 +27,25 @@ import (
 // renewal gets the one successor, a replace takes only an unused one, and
 // a full replay and every snapshot cut end the same.
 
+// mark is a first use made with the secret the token holds now (any hash
+// for a token that is not stored).
 func (l *tokenLog) mark(id string, at time.Time) any {
-	return l.apply(command{Op: opMarkAPITokenFirstUse, APITokenFirstUse: &APITokenFirstUse{ID: id, AtUnixNano: at.UnixNano()}})
+	return l.markWith(id, l.hashOf(id), at)
 }
+
+func (l *tokenLog) markWith(id string, hash []byte, at time.Time) any {
+	return l.apply(command{Op: opMarkAPITokenFirstUse, APITokenFirstUse: &APITokenFirstUse{ID: id, SecretHash: hash, AtUnixNano: at.UnixNano()}})
+}
+
+func (l *tokenLog) hashOf(id string) []byte {
+	if rec, ok := l.fsm.apiTokens().lookup(id); ok {
+		return rec.SecretHash
+	}
+	return anyHash
+}
+
+// anyHash is a SHA-256 no token holds.
+var anyHash = bytes.Repeat([]byte{7}, 32)
 
 func (l *tokenLog) putReplacing(rec identity.TokenRecord, replace []byte) any {
 	return l.apply(command{Op: opPutAPIToken, APIToken: &rec, APITokenReplaceHash: replace})
@@ -116,8 +132,8 @@ func TestFSMTokenFirstUseMark(t *testing.T) {
 		t.Fatalf("the feed: %+v", ch.Changes)
 	}
 	for name, cmd := range map[string]command{
-		"a later mark": {Op: opMarkAPITokenFirstUse, APITokenFirstUse: &APITokenFirstUse{ID: rec.ID, AtUnixNano: first.Add(time.Hour).UnixNano()}},
-		"no token":     {Op: opMarkAPITokenFirstUse, APITokenFirstUse: &APITokenFirstUse{ID: "tok_abcdefghijkl", AtUnixNano: first.UnixNano()}},
+		"a later mark": {Op: opMarkAPITokenFirstUse, APITokenFirstUse: &APITokenFirstUse{ID: rec.ID, SecretHash: rec.SecretHash, AtUnixNano: first.Add(time.Hour).UnixNano()}},
+		"no token":     {Op: opMarkAPITokenFirstUse, APITokenFirstUse: &APITokenFirstUse{ID: "tok_abcdefghijkl", SecretHash: anyHash, AtUnixNano: first.UnixNano()}},
 	} {
 		if res := l.apply(cmd); res != nil || !l.fsm.applyUnchanged {
 			t.Errorf("%s: %v, unchanged %v", name, res, l.fsm.applyUnchanged)
@@ -127,9 +143,11 @@ func TestFSMTokenFirstUseMark(t *testing.T) {
 		t.Fatalf("a mark after the first changed the record: %+v, last %d", got, s.last)
 	}
 	for name, mark := range map[string]*APITokenFirstUse{
-		"no payload": nil,
-		"a bad id":   {ID: "tok_x", AtUnixNano: 1},
-		"no time":    {ID: rec.ID},
+		"no payload":   nil,
+		"a bad id":     {ID: "tok_x", SecretHash: rec.SecretHash, AtUnixNano: 1},
+		"no time":      {ID: rec.ID, SecretHash: rec.SecretHash},
+		"no hash":      {ID: rec.ID, AtUnixNano: 1},
+		"a short hash": {ID: rec.ID, SecretHash: rec.SecretHash[:16], AtUnixNano: 1},
 	} {
 		if err := asApplyErr(l.apply(command{Op: opMarkAPITokenFirstUse, APITokenFirstUse: mark})); !errors.Is(err, ErrAPITokenFirstUseShape) {
 			t.Errorf("%s: %v", name, err)
@@ -277,6 +295,57 @@ func TestFSMTokenRenewalRefuses(t *testing.T) {
 	}
 }
 
+// A used successor is never replaced, even in a state the log never makes
+// (its first use deletes the old token at the same index), as a hand-built
+// snapshot could hold it: the old token stored and its successor used.
+func TestFSMTokenRenewalNeverReplacesAUsedSuccessor(t *testing.T) {
+	l := newTokenLog(t)
+	l.setActive(apiTokenFirstUseFSMOpsVersion, 0)
+	old := enrollmentRecord(t, "cell-a-enrollment")
+	next := successorOf(t, old, tokenTestEpoch)
+	l.put(old)
+	l.put(next)
+	s := l.fsm.apiTokens()
+	s.mu.Lock()
+	s.byID[next.ID].FirstUsedAt = tokenTestEpoch
+	s.mu.Unlock()
+	res, ok := l.putReplacing(successorOf(t, old, tokenTestEpoch.Add(time.Minute)), next.SecretHash).(apiTokenApplyResult)
+	if !ok || !res.Retry || !bytes.Equal(res.Token.SecretHash, next.SecretHash) {
+		t.Fatalf("a replace of a used successor = %#v; want it as stored", res)
+	}
+}
+
+// The mark takes only the secret the record holds: after a key-ring-gap
+// replace, a mark from a call made with the replaced secret (it left
+// before the replace and landed after) writes nothing, and the old token
+// stays; the replacement's own first use then revokes it.
+func TestFSMTokenFirstUseNeedsItsSecret(t *testing.T) {
+	l := newTokenLog(t)
+	l.setActive(apiTokenFirstUseFSMOpsVersion, 0)
+	old := enrollmentRecord(t, "cell-a-enrollment")
+	next := successorOf(t, old, tokenTestEpoch)
+	other := successorOf(t, old, tokenTestEpoch.Add(time.Minute))
+	l.put(old)
+	l.put(next)
+	l.putReplacing(other, next.SecretHash)
+	s := l.fsm.apiTokens()
+	if res := l.markWith(next.ID, next.SecretHash, tokenTestEpoch); res != nil || !l.fsm.applyUnchanged {
+		t.Fatalf("a mark from the replaced secret = %#v", res)
+	}
+	if got, _ := s.lookup(next.ID); !got.FirstUsedAt.IsZero() {
+		t.Fatal("a mark from the replaced secret wrote a first use")
+	}
+	if _, ok := s.lookup(old.ID); !ok {
+		t.Fatal("a mark from the replaced secret revoked the old token")
+	}
+	if res, ok := l.markWith(next.ID, other.SecretHash, tokenTestEpoch).(apiTokenApplyResult); !ok || res.Token.FirstUsedAt.IsZero() {
+		t.Fatalf("the replacement's mark = %#v", res)
+	}
+	if _, ok := s.lookup(old.ID); ok {
+		t.Fatal("the replacement's first use left the old token")
+	}
+}
+
 // Replay safety: a full replay, and a snapshot at every cut followed by
 // the rest of the log, hold the same tokens with the same versions, first
 // uses and hashes.
@@ -286,18 +355,19 @@ func TestFSMTokenFirstUseReplay(t *testing.T) {
 	next := successorOf(t, old, tokenTestEpoch)
 	other := successorOf(t, old, tokenTestEpoch.Add(time.Minute))
 	at := func(d time.Duration) *APITokenFirstUse {
-		return &APITokenFirstUse{ID: next.ID, AtUnixNano: tokenTestEpoch.Add(d).UnixNano()}
+		return &APITokenFirstUse{ID: next.ID, SecretHash: other.SecretHash, AtUnixNano: tokenTestEpoch.Add(d).UnixNano()}
 	}
 	log := []command{
 		{Op: opPutAPIToken, APIToken: &old},
 		{Op: opPutAPIToken, APIToken: &ci},
 		{Op: opPutAPIToken, APIToken: &next}, // refused: below the version
-		{Op: opMarkAPITokenFirstUse, APITokenFirstUse: &APITokenFirstUse{ID: ci.ID, AtUnixNano: 7}}, // refused too
+		{Op: opMarkAPITokenFirstUse, APITokenFirstUse: &APITokenFirstUse{ID: ci.ID, SecretHash: ci.SecretHash, AtUnixNano: 7}}, // refused too
 		{Op: opSetActiveVersion, ActiveVersion: &ActiveVersionCommand{FV: apiTokenFirstUseFSMOpsVersion}},
 		{Op: opPutAPIToken, APIToken: &next},
 		{Op: opPutAPIToken, APIToken: &other}, // a racing renewal: answered
 		{Op: opPutAPIToken, APIToken: &other, APITokenReplaceHash: next.SecretHash},
-		{Op: opMarkAPITokenFirstUse, APITokenFirstUse: &APITokenFirstUse{ID: ci.ID, AtUnixNano: 9}},
+		{Op: opMarkAPITokenFirstUse, APITokenFirstUse: &APITokenFirstUse{ID: next.ID, SecretHash: next.SecretHash, AtUnixNano: 8}}, // the replaced secret: nothing
+		{Op: opMarkAPITokenFirstUse, APITokenFirstUse: &APITokenFirstUse{ID: ci.ID, SecretHash: ci.SecretHash, AtUnixNano: 9}},
 		{Op: opMarkAPITokenFirstUse, APITokenFirstUse: at(time.Hour)},
 		{Op: opMarkAPITokenFirstUse, APITokenFirstUse: at(2 * time.Hour)}, // a second server's mark
 	}
@@ -382,7 +452,7 @@ func TestFSMTokenFirstUseDeleteNamesItsProposer(t *testing.T) {
 	l.put(next)
 	before := l.fsm.apiTokens().last
 	l.apply(command{Op: opMarkAPITokenFirstUse, Proposer: ServerProposer("srv-1"),
-		APITokenFirstUse: &APITokenFirstUse{ID: next.ID, AtUnixNano: tokenTestEpoch.UnixNano()}})
+		APITokenFirstUse: &APITokenFirstUse{ID: next.ID, SecretHash: next.SecretHash, AtUnixNano: tokenTestEpoch.UnixNano()}})
 	ch, _ := l.fsm.apiTokens().changesSince(before)
 	for _, c := range ch.Changes {
 		if c.ID == old.ID && c.Proposer != "server:srv-1" {
@@ -394,7 +464,7 @@ func TestFSMTokenFirstUseDeleteNamesItsProposer(t *testing.T) {
 // The write path's own checks: the shape of a first use, and the gate
 // every server runs before it proposes or forwards one.
 func TestAPITokenFirstUseWriteChecks(t *testing.T) {
-	mark := &APITokenFirstUse{ID: "tok_abcdefghijkl", AtUnixNano: 1}
+	mark := &APITokenFirstUse{ID: "tok_abcdefghijkl", SecretHash: anyHash, AtUnixNano: 1}
 	old := enrollmentRecord(t, "e")
 	used := newTokenRecord(t, "u", "payments", controlplane.RoleRunner)
 	used.FirstUsedAt = tokenTestEpoch
@@ -408,8 +478,9 @@ func TestAPITokenFirstUseWriteChecks(t *testing.T) {
 		"a mark and a create":       {APITokenWriteRequest{FirstUse: mark, Token: old}, ErrAPITokenFirstUseShape, true},
 		"a mark and an uncarry":     {APITokenWriteRequest{FirstUse: mark, Uncarry: &TokenUncarryRequest{All: true}}, ErrAPITokenFirstUseShape, true},
 		"a mark and a replace":      {APITokenWriteRequest{FirstUse: mark, ReplaceHash: []byte("h")}, ErrAPITokenFirstUseShape, true},
-		"a mark with no time":       {APITokenWriteRequest{FirstUse: &APITokenFirstUse{ID: mark.ID}}, ErrAPITokenFirstUseShape, true},
-		"a mark of a bad id":        {APITokenWriteRequest{FirstUse: &APITokenFirstUse{ID: "x", AtUnixNano: 1}}, ErrAPITokenFirstUseShape, true},
+		"a mark with no time":       {APITokenWriteRequest{FirstUse: &APITokenFirstUse{ID: mark.ID, SecretHash: anyHash}}, ErrAPITokenFirstUseShape, true},
+		"a mark with no hash":       {APITokenWriteRequest{FirstUse: &APITokenFirstUse{ID: mark.ID, AtUnixNano: 1}}, ErrAPITokenFirstUseShape, true},
+		"a mark of a bad id":        {APITokenWriteRequest{FirstUse: &APITokenFirstUse{ID: "x", SecretHash: anyHash, AtUnixNano: 1}}, ErrAPITokenFirstUseShape, true},
 		"a used create":             {APITokenWriteRequest{Token: used}, identity.ErrInvalidTokenRecord, false},
 		"a replace of no successor": {APITokenWriteRequest{Token: old, ReplaceHash: []byte("h")}, identity.ErrInvalidTokenRecord, true},
 		"a successor":               {APITokenWriteRequest{Token: successorOf(t, old, tokenTestEpoch)}, nil, true},
@@ -466,7 +537,7 @@ func TestAPITokenFirstUseGateBeforeForward(t *testing.T) {
 			c := &Cluster{nodeID: "eg-raft-follower", raft: &raftNode{raft: follower}, internalClient: leader.Client(),
 				patToken: "pat", gossip: &gossipNode{memberIndex: index}, fsm: newPlacementFSM()}
 			c.fsm.activeFV.Store(tc.active)
-			_, _, err := c.MarkAPITokenFirstUse(context.Background(), "tok_abcdefghijkl", tokenTestEpoch)
+			_, _, err := c.MarkAPITokenFirstUse(context.Background(), "tok_abcdefghijkl", anyHash, tokenTestEpoch)
 			if got := forwards.Load() == 1; got != tc.forwarded {
 				t.Fatalf("forwarded = %v (err %v), want %v", got, err, tc.forwarded)
 			}
@@ -476,7 +547,7 @@ func TestAPITokenFirstUseGateBeforeForward(t *testing.T) {
 				}
 				return
 			}
-			if sent, _ := body.Load().(string); err != nil || !strings.Contains(sent, `"proposed_by":"server:eg-raft-follower"`) || !strings.Contains(sent, `"first_use":`) {
+			if sent, _ := body.Load().(string); err != nil || !strings.Contains(sent, `"proposed_by":"server:eg-raft-follower"`) || !strings.Contains(sent, `"first_use":`) || !strings.Contains(sent, `"secret_hash":`) {
 				t.Fatalf("forwarded %q, %v", sent, err)
 			}
 		})
@@ -515,12 +586,17 @@ func TestWriteAPITokenRenewalAndFirstUse(t *testing.T) {
 	if resp, err := c.WriteAPIToken(ctx, APITokenWriteRequest{Token: racing}); err != nil || !bytes.Equal(resp.Token.SecretHash, next.SecretHash) {
 		t.Fatalf("a racing renewal = %+v, %v; want the stored successor", resp.Token, err)
 	}
-	if rec, marked, err := c.MarkAPITokenFirstUse(ctx, next.ID, now); err != nil || !marked || rec.ID != next.ID || !rec.FirstUsedAt.Equal(now) {
+	// A mark from a secret the successor does not hold (a replace since
+	// the call) writes nothing.
+	if rec, marked, err := c.MarkAPITokenFirstUse(ctx, next.ID, anyHash, now); err != nil || marked || rec.ID != "" {
+		t.Fatalf("a mark from another secret = %+v %v, %v", rec, marked, err)
+	}
+	if rec, marked, err := c.MarkAPITokenFirstUse(ctx, next.ID, next.SecretHash, now); err != nil || !marked || rec.ID != next.ID || !rec.FirstUsedAt.Equal(now) {
 		t.Fatalf("the mark = %+v %v, %v", rec, marked, err)
 	}
 	// A second mark, as from another server: no error, and not the one
 	// that wrote it.
-	if rec, marked, err := c.MarkAPITokenFirstUse(ctx, next.ID, now.Add(time.Second)); err != nil || marked || rec.ID != "" {
+	if rec, marked, err := c.MarkAPITokenFirstUse(ctx, next.ID, next.SecretHash, now.Add(time.Second)); err != nil || marked || rec.ID != "" {
 		t.Fatalf("a second mark = %+v %v, %v", rec, marked, err)
 	}
 	if _, found, _ := c.LookupToken(old.ID); found {
@@ -532,7 +608,7 @@ func TestWriteAPITokenRenewalAndFirstUse(t *testing.T) {
 	if _, err := c.WriteAPIToken(ctx, APITokenWriteRequest{Token: next}); !errors.Is(err, identity.ErrRenewedTokenGone) {
 		t.Fatalf("a renewal after the first use: %v", err)
 	}
-	payload, err := encodeCommand(command{Op: opMarkAPITokenFirstUse, APITokenFirstUse: &APITokenFirstUse{ID: next.ID, AtUnixNano: 1}})
+	payload, err := encodeCommand(command{Op: opMarkAPITokenFirstUse, APITokenFirstUse: &APITokenFirstUse{ID: next.ID, SecretHash: next.SecretHash, AtUnixNano: 1}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -541,7 +617,7 @@ func TestWriteAPITokenRenewalAndFirstUse(t *testing.T) {
 	}
 	// A first use of the wrong shape is refused before any apply, and the
 	// apply refuses one that skipped that check.
-	if _, err := c.WriteAPIToken(ctx, APITokenWriteRequest{FirstUse: &APITokenFirstUse{ID: next.ID}}); !errors.Is(err, ErrAPITokenFirstUseShape) {
+	if _, err := c.WriteAPIToken(ctx, APITokenWriteRequest{FirstUse: &APITokenFirstUse{ID: next.ID, SecretHash: next.SecretHash}}); !errors.Is(err, ErrAPITokenFirstUseShape) {
 		t.Fatalf("a first use with no time = %v", err)
 	}
 	if _, err := c.markAPITokenFirstUse(ctx, APITokenWriteRequest{FirstUse: &APITokenFirstUse{ID: "nope"}}, now); !errors.Is(err, ErrAPITokenFirstUseShape) {

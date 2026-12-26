@@ -285,7 +285,8 @@ func (s *Service) revokeAPITokenAtGateway(ctx context.Context, id string) error 
 		gatewayTokenRevokesRefused.Add("signer", 1)
 		return fmt.Errorf("%w: %v", ErrAPITokenRevokeUnavailable, err)
 	}
-	if err := s.apiTokenBackend().remove(ctx, id); err != nil {
+	ended, err := s.apiTokenBackend().remove(ctx, id)
+	if err != nil {
 		switch {
 		case errors.Is(err, ErrAPITokenRevokeCellOnly):
 			gatewayTokenRevokesRefused.Add("cell_only", 1)
@@ -307,6 +308,7 @@ func (s *Service) revokeAPITokenAtGateway(ctx context.Context, id string) error 
 		}
 		return err
 	}
+	s.recordAPITokenRenewEnded(ctx, id, ended)
 	if full {
 		return ErrAPITokenRevokedListFull
 	}

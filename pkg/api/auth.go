@@ -947,7 +947,7 @@ func (s *Server) withAuth(surface authSurface, next http.Handler) http.Handler {
 		case controlplane.PrincipalToken:
 			// The token's first use (#2309): one map read once it has one;
 			// until then a mark in the background, never on this call.
-			s.service.NoteAPITokenUse(ctx, access.Principal.ID)
+			s.service.NoteAPITokenUse(ctx, access.Principal.ID, credential)
 		}
 		next.ServeHTTP(w, r.WithContext(withCorrelationID(ctx, r)))
 	})

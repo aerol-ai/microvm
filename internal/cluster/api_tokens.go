@@ -124,6 +124,11 @@ type APITokenWriteRequest struct {
 	// token's first use.
 	ReplaceHash []byte            `json:"replace_hash,omitempty"`
 	FirstUse    *APITokenFirstUse `json:"first_use,omitempty"`
+	// expired marks the leader's expiry sweep: its delete leaves the
+	// token's pending renewal (opDeleteAPIToken APITokenExpired).
+	// Unexported, so it never crosses the wire: a forwarded or decoded
+	// delete is a revoke, and ends the renewal.
+	expired bool
 }
 
 // TokenUncarryRequest names the tokens to lift from the carry, or all. The
@@ -139,6 +144,9 @@ type APITokenWriteResponse struct {
 	Token   identity.TokenRecord `json:"token"`
 	Code    string               `json:"code,omitempty"`
 	Message string               `json:"message,omitempty"`
+	// EndedRenewal, on a revoke, is the unused successor it ended with
+	// the token, for the revoking node's audit record.
+	EndedRenewal string `json:"ended_renewal,omitempty"`
 	// Uncarry is the stored record after an uncarry: the generation's ids
 	// so far, all of them, or all.
 	Uncarry *identity.TokenUncarry `json:"uncarry,omitempty"`
@@ -250,6 +258,12 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 		return APITokenWriteResponse{}, err
 	}
 	if c.raft.raft.State() != raft.Leader {
+		if req.expired {
+			// The sweep lost the lead mid-run. Forwarded, its delete
+			// would be a revoke and end the pending renewal; the next
+			// leader's sweep deletes the token instead.
+			return APITokenWriteResponse{}, ErrNotLeader
+		}
 		if req.Delete && req.SignedOnly {
 			// A leader on a build before signed tokens drops the mark (an
 			// unknown JSON field) and would remove whatever it holds, one
@@ -305,7 +319,7 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 	}
 	cmd := command{Op: opPutAPIToken, StampUnixNano: now.UnixNano()}
 	if req.Delete {
-		cmd.Op, cmd.APITokenID = opDeleteAPIToken, req.ID
+		cmd.Op, cmd.APITokenID, cmd.APITokenExpired = opDeleteAPIToken, req.ID, req.expired
 		// The gateway or server the write names, or this leader
 		// (action_log_proposer.go).
 		cmd.Proposer = c.tokenDeleteProposer(cmd, req.ProposedBy)
@@ -323,7 +337,7 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 		return APITokenWriteResponse{}, err
 	}
 	if applied, ok := result.(apiTokenApplyResult); ok {
-		return APITokenWriteResponse{Token: applied.Token}, nil
+		return APITokenWriteResponse{Token: applied.Token, EndedRenewal: applied.Ended}, nil
 	}
 	return APITokenWriteResponse{}, nil
 }
@@ -564,7 +578,9 @@ func (c *Cluster) SweepExpiredAPITokens(ctx context.Context, cutoff time.Time) (
 	for _, id := range c.fsm.apiTokens().expiredBefore(cutoff) {
 		// No admin call deletes it: the sweep's own call logs the change.
 		sctx := c.systemActionLogCall(ctx, ActionLogTokenExpired, id, "the token expired")
-		if _, err := c.WriteAPIToken(sctx, APITokenWriteRequest{Delete: true, ID: id}); err != nil {
+		// expired: the token's pending renewal stays, as a successor
+		// is meant to outlive the token it renews.
+		if _, err := c.WriteAPIToken(sctx, APITokenWriteRequest{Delete: true, ID: id, expired: true}); err != nil {
 			return swept, err
 		}
 		swept++

@@ -76,7 +76,9 @@ const apiTokenIDAttempts = 3
 type apiTokenBackend interface {
 	put(ctx context.Context, rec identity.TokenRecord) (identity.TokenRecord, error)
 	list(ctx context.Context) ([]identity.TokenRecord, error)
-	remove(ctx context.Context, id string) error
+	// remove revokes id, and ends its renewal still pending: ended names
+	// the unused successor it removed with it, if any.
+	remove(ctx context.Context, id string) (ended string, err error)
 }
 
 // apiTokenCluster is the replicated store: the Raft FSM on a server
@@ -299,11 +301,13 @@ func (s *Service) RevokeAPIToken(ctx context.Context, id string) error {
 	if err := s.takesAPITokenWrites(); err != nil {
 		return err
 	}
-	if err := s.apiTokenBackend().remove(ctx, id); err != nil {
+	ended, err := s.apiTokenBackend().remove(ctx, id)
+	if err != nil {
 		return err
 	}
+	s.recordAPITokenRenewEnded(ctx, id, ended)
 	if s.logger != nil {
-		s.logger.Info("API token revoked", "token_id", id, "actor", apiTokenCreator(ctx))
+		s.logger.Info("API token revoked", "token_id", id, "ended_renewal", ended, "actor", apiTokenCreator(ctx))
 	}
 	return nil
 }
@@ -538,14 +542,18 @@ func (b localAPITokens) list(ctx context.Context) ([]identity.TokenRecord, error
 	return b.store.ListAPITokens(ctx)
 }
 
-func (b localAPITokens) remove(ctx context.Context, id string) error {
+func (b localAPITokens) remove(ctx context.Context, id string) (string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if _, err := b.store.DeleteAPIToken(ctx, id); err != nil {
-		return err
+	_, ended, err := b.store.DeleteAPIToken(ctx, id)
+	if err != nil {
+		return "", err
 	}
 	b.set.Delete(id)
-	return nil
+	if ended != "" {
+		b.set.Delete(ended)
+	}
+	return ended, nil
 }
 
 // clusterAPITokens adapts the replicated store to apiTokenBackend.
@@ -567,11 +575,12 @@ func (b clusterAPITokens) list(ctx context.Context) ([]identity.TokenRecord, err
 	return recs, nil
 }
 
-func (b clusterAPITokens) remove(ctx context.Context, id string) error {
-	if _, err := b.c.WriteAPIToken(ctx, cluster.APITokenWriteRequest{Delete: true, ID: id}); err != nil {
-		return clusterAPITokenError(err)
+func (b clusterAPITokens) remove(ctx context.Context, id string) (string, error) {
+	resp, err := b.c.WriteAPIToken(ctx, cluster.APITokenWriteRequest{Delete: true, ID: id})
+	if err != nil {
+		return "", clusterAPITokenError(err)
 	}
-	return nil
+	return resp.EndedRenewal, nil
 }
 
 // clusterAPITokenError maps the cluster's verdicts onto the service's: the
@@ -614,4 +623,6 @@ func (noClusterAPITokens) list(context.Context) ([]identity.TokenRecord, error) 
 	return nil, errNoClusterAPITokens
 }
 
-func (noClusterAPITokens) remove(context.Context, string) error { return errNoClusterAPITokens }
+func (noClusterAPITokens) remove(context.Context, string) (string, error) {
+	return "", errNoClusterAPITokens
+}

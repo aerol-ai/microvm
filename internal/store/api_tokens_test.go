@@ -71,11 +71,11 @@ func TestAPITokenStore(t *testing.T) {
 		t.Fatalf("round trip = %+v, want %+v", got, ci)
 	}
 
-	removed, err := st.DeleteAPIToken(ctx, ci.ID)
-	if err != nil || !removed {
-		t.Fatalf("delete: %v %v", removed, err)
+	removed, ended, err := st.DeleteAPIToken(ctx, ci.ID)
+	if err != nil || !removed || ended != "" {
+		t.Fatalf("delete: %v %q %v", removed, ended, err)
 	}
-	if removed, err := st.DeleteAPIToken(ctx, ci.ID); err != nil || removed {
+	if removed, _, err := st.DeleteAPIToken(ctx, ci.ID); err != nil || removed {
 		t.Fatalf("a repeat delete is a no-op: %v %v", removed, err)
 	}
 	if err := st.InsertAPIToken(ctx, storeTokenRecord(t, "ci-deploy", "payments", controlplane.RoleRunner, soon)); err != nil {
@@ -123,7 +123,7 @@ func TestAPITokenStoreReopenAndErrors(t *testing.T) {
 	if _, err := st.ListAPITokens(ctx); err == nil {
 		t.Fatal("list on a closed store")
 	}
-	if _, err := st.DeleteAPIToken(ctx, rec.ID); err == nil {
+	if _, _, err := st.DeleteAPIToken(ctx, rec.ID); err == nil {
 		t.Fatal("delete on a closed store")
 	}
 	if _, err := st.DeleteAPITokensExpiredBefore(ctx, time.Now()); err == nil {
