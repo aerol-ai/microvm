@@ -119,7 +119,9 @@ func walkOpen(path string, p GrantPolicy, strict bool) (*os.File, error) {
 			root, rel = r, strings.TrimPrefix(clean, r+"/")
 		}
 	}
-	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	// Every open in the walk goes through openatRetry, this one too: a root
+	// on an NFS or FUSE mount can end an open with EINTR as well.
+	fd, err := openatRetry(unix.AT_FDCWD, root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: root, Err: err}
 	}
