@@ -88,15 +88,61 @@ func jitlessWorkerd(t *testing.T, workerd string) bool {
 	return ok
 }
 
+// oldWorkerdAbort is what a workerd older than JitlessMinWorkerd prints
+// when it stops itself under --jitless: it needs the WebAssembly global,
+// which V8 has none of then (cloudflare/workerd#7907).
+const oldWorkerdAbort = `expected lock.global().get(lock, "WebAssembly")`
+
 // oldWorkerdFailsClosed checks a jitless start on a workerd too old for
-// it: the start fails, and not by the filter (workerd aborts by itself
-// on the missing WebAssembly global), so no group serves.
-func oldWorkerdFailsClosed(t *testing.T, err error) {
+// it: the start fails because workerd stopped itself on the missing
+// WebAssembly global (its output says so), not by the filter and not for
+// any other reason, so no group serves. A start that fails for another
+// reason (no cgroup, a mount the container refuses) proves nothing about
+// jitless, so it fails the test.
+func oldWorkerdFailsClosed(t *testing.T, err error, out string) {
 	t.Helper()
 	if err == nil {
 		t.Fatal("a workerd older than " + JitlessMinWorkerd + " started under --jitless")
 	}
+	if !strings.Contains(out, oldWorkerdAbort) {
+		t.Fatalf("Start: %v; workerd's output lacks %q, so it did not stop for the missing WebAssembly global. Output:\n%s", err, oldWorkerdAbort, out)
+	}
+	if strings.Contains(err.Error(), "bad system call") {
+		t.Fatalf("Start: %v; an old workerd aborts on its own under --jitless, so the filter should not be what stopped it", err)
+	}
 	t.Logf("workerd older than %s fails closed, as it should: %v", JitlessMinWorkerd, err)
+}
+
+// startCatchingStderr runs h.Start with this process's fd 2 pointed at a
+// file, and answers what was written there and its error. In privilege
+// mode single, workerd writes to sandboxd's stderr, which it takes at exec
+// (Host.Start), so this is its output. Only for a start expected to fail:
+// a workerd that kept running would keep writing to the file.
+func startCatchingStderr(t *testing.T, ctx context.Context, h *Host) (string, error) {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "workerd-out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	saved, err := syscall.Dup(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Dup3(int(f.Fd()), 2, 0); err != nil {
+		_ = syscall.Close(saved)
+		t.Fatal(err)
+	}
+	startErr := h.Start(ctx)
+	if err := syscall.Dup3(saved, 2, 0); err != nil {
+		t.Fatal(err)
+	}
+	_ = syscall.Close(saved)
+	out, err := os.ReadFile(f.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out), startErr
 }
 
 // TestJitlessWorkerdUnderTheFilter runs a real workerd in the jail, as
@@ -156,14 +202,12 @@ func TestJitlessWorkerdUnderTheFilter(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
-			err = h.Start(ctx)
 			if tc.jitless && !canJitless {
-				oldWorkerdFailsClosed(t, err)
-				if strings.Contains(err.Error(), "bad system call") {
-					t.Fatalf("Start: %v; an old workerd aborts on its own under --jitless, so the filter should not be what stopped it", err)
-				}
+				out, err := startCatchingStderr(t, ctx, h)
+				oldWorkerdFailsClosed(t, err, out)
 				return
 			}
+			err = h.Start(ctx)
 			if tc.wantWasm == "" {
 				if err == nil {
 					_ = h.Stop()
@@ -313,7 +357,18 @@ func TestJitlessWorkerdSplit(t *testing.T) {
 			defer cancel()
 			err = h.Start(ctx)
 			if tc.agentJitless && !canJitless {
-				oldWorkerdFailsClosed(t, err)
+				l.mu.Lock()
+				p := l.procs[group]
+				l.mu.Unlock()
+				if p == nil {
+					t.Fatalf("Start: %v, and no workerd was started", err)
+				}
+				select {
+				case <-p.done:
+				case <-time.After(30 * time.Second):
+					t.Fatalf("Start: %v, and workerd still runs", err)
+				}
+				oldWorkerdFailsClosed(t, err, p.out.String())
 				return
 			}
 			if !tc.serves {
