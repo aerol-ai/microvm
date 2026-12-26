@@ -4,8 +4,12 @@ package worker
 
 import (
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -36,6 +40,10 @@ func hungOpens(t *testing.T, fifos ...string) *atomic.Int32 {
 		hung[f] = true
 	}
 	prev := grantOpener
+	// In a cleanup of its own, registered first so it runs last: a release
+	// below that fails (t.Fatalf) ends its own cleanup there, and the tests
+	// after this one must not keep the stand-in (#2323).
+	t.Cleanup(func() { grantOpener = prev })
 	grantOpener = func(path string, strict bool) (*os.File, error) {
 		if !hung[path] {
 			return openGrantPath(path, strict)
@@ -54,9 +62,44 @@ func hungOpens(t *testing.T, fifos ...string) *atomic.Int32 {
 			defer releaseFIFO(t, f)()
 		}
 		waitFor(t, "the stuck opens to return", func() bool { return stuck.Load() == 0 })
-		grantOpener = prev
 	})
 	return &stuck
+}
+
+// hungOpensChildEnv runs TestHungOpensRestoresTheOpener as the child it
+// starts.
+const hungOpensChildEnv = "AEROL_TEST_HUNG_OPENS_CHILD"
+
+// #2323 (P3-a): hungOpens puts the real opener back even when its release
+// fails. A failing test cannot be run in this process without failing it,
+// so the test runs itself again as a child, where a subtest's FIFO is gone
+// before its cleanup releases it, and the child reports whether the opener
+// came back.
+func TestHungOpensRestoresTheOpener(t *testing.T) {
+	if os.Getenv(hungOpensChildEnv) == "1" {
+		t.Run("release fails", func(t *testing.T) {
+			fifo := filepath.Join(t.TempDir(), "gone")
+			hungOpens(t, fifo)
+			if err := os.Remove(fifo); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if reflect.ValueOf(grantOpener).Pointer() == reflect.ValueOf(openGrantPath).Pointer() {
+			fmt.Println("child: opener restored")
+		} else {
+			fmt.Println("child: opener NOT restored")
+		}
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHungOpensRestoresTheOpener$", "-test.v", "-test.count=1")
+	cmd.Env = append(os.Environ(), hungOpensChildEnv+"=1")
+	out, _ := cmd.CombinedOutput() // the child fails on purpose
+	if !strings.Contains(string(out), "release ") || !strings.Contains(string(out), "--- FAIL: TestHungOpensRestoresTheOpener/release_fails") {
+		t.Fatalf("the child's release did not fail as planned:\n%s", out)
+	}
+	if !strings.Contains(string(out), "child: opener restored") {
+		t.Fatalf("hungOpens left its stand-in opener after a failed release:\n%s", out)
+	}
 }
 
 // releaseFIFO lets every open of fifo for reading return, until the
