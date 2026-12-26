@@ -331,8 +331,16 @@ func TestEdgeReportOverTheLink(t *testing.T) {
 	w := newPinWorld(t)
 	pins := w.pinsPath(t, cas(w.aerol), cas(w.data))
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	defer func(d time.Duration) { edgeReportPoll = d }(edgeReportPoll)
+	// Restored in a cleanup registered before the agent's, so after it
+	// closes: its loop reads them.
+	poll, retry := edgeReportPoll, edgeReportRetry
+	t.Cleanup(func() { edgeReportPoll, edgeReportRetry = poll, retry })
 	edgeReportPoll = 20 * time.Millisecond
+	// The gateway's first call to the cell carries no cell generation id
+	// yet: the cell answers 503 with its id (a mismatch, which reads as
+	// ErrNotLeader), the gateway learns the id, and the report goes again
+	// after edgeReportRetry. At 30 s that is the whole of linkWaitLong.
+	edgeReportRetry = 100 * time.Millisecond
 
 	ocfg := testClusterConfig(t, "orch-1", true, nil, fmt.Sprintf("http://127.0.0.1:%d", pickFreeTCPPort(t)), t.TempDir())
 	ocfg.NodeRole = config.NodeRoleServer
