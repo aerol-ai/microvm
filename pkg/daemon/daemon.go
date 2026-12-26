@@ -101,6 +101,8 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
+	// Before the first line that may be DEBUG (log_level.go).
+	applyLogLevel(cfg.LogLevel, logger)
 	// First, before any slow boot step: the watchdog reads "booting" from
 	// here on instead of "connection refused" (liveness.go).
 	live := startLiveness(cfg.LivenessSocket, logger)
