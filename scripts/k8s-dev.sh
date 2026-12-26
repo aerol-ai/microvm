@@ -55,6 +55,11 @@
 #                                  # cluster, no install (the BYOC lab,
 #                                  # integration-tests/byoc-lab, loads them
 #                                  # into two clusters of its own)
+#   AEROL_BUILDKIT_SYNTAX=<ref> ... # the Dockerfiles' frontend, passed on
+#                                  # to build-images.sh as the BUILDKIT_SYNTAX
+#                                  # build arg (the BYOC lab sets a mirror's
+#                                  # copy). Unset, the Dockerfiles' own
+#                                  # "# syntax" line picks it, as always
 #
 # Needs Docker, kind, kubectl and Helm 3.8 or later (HELM names another).
 # sandboxd links glibc, so it is compiled in a golang container; toolboxd, the
