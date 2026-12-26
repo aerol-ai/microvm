@@ -208,6 +208,18 @@ func TestFailedBootstrapRetriesLater(t *testing.T) {
 	}
 }
 
+// TestInfoCarriesTheHelpersV8Mode: the handshake keeps the helper's
+// SB_ISOLATE_JITLESS, and no value from a helper that does not say it.
+func TestInfoCarriesTheHelpersV8Mode(t *testing.T) {
+	on, off := true, false
+	for _, want := range []*bool{&on, &off, nil} {
+		got := infoOf(&rootdpb.VersionResponse{IsolateJitless: want}).IsolateJitless
+		if (got == nil) != (want == nil) || (got != nil && *got != *want) {
+			t.Fatalf("IsolateJitless = %v, want %v", got, want)
+		}
+	}
+}
+
 // TestDownHelperFailsFast: every way of being down ends in ErrUnavailable
 // within the client's timeout, never a hang.
 func TestDownHelperFailsFast(t *testing.T) {

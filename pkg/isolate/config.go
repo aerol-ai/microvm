@@ -106,18 +106,39 @@ func egressSlotSocketName(n int) string { return fmt.Sprintf("egress-%d.sock", n
 // External services are dialed lazily by workerd (spike-confirmed 2026-07-18):
 // declaring K egress services whose UDS have no listener yet is fine — workerd
 // only connects on a subrequest, so an unassigned slot is never dialed.
-func capnpConfig(controlSock, hostSock string, egressSocks []string, denySock, loaderID string) string {
+//
+// jitless puts --jitless in the config's v8Flags, the only way workerd takes
+// a V8 flag (#2358). V8 then never makes memory executable: no compiler, no
+// RWX code range, and no WebAssembly. The jitless seccomp profile relies on
+// that, since it refuses PROT_EXEC; without the flag V8 makes its code
+// range RWX at start and the filter kills workerd. workerd before
+// v1.20261025.1 aborts at start under --jitless (it asserts the WebAssembly
+// global exists; cloudflare/workerd#7907), so jitless needs a newer one.
+//
+// The "internet" service is workerd's implicit outbound for any worker with
+// no globalOutbound of its own. Every sandbox's isolate gets one (its egress
+// slot or EGRESS_DENY), so only the controller falls back to it, and the
+// controller fetches through its bindings alone. Defining it here as the
+// deny socket keeps that true, and keeps workerd from loading a TLS trust
+// store for it: newer workerd builds the default "internet" service at
+// start and exits when it finds no CA certificates, and the jail has none.
+func capnpConfig(controlSock, hostSock string, egressSocks []string, denySock, loaderID string, jitless bool) string {
 	var svcs, binds strings.Builder
 	for i, sock := range egressSocks {
 		fmt.Fprintf(&svcs, "    (name = \"egress%d\", external = (address = \"unix:%s\", http = ())),\n", i, sock)
 		fmt.Fprintf(&binds, "    (name = \"EGRESS_%d\", service = \"egress%d\"),\n", i, i)
 	}
+	flags := ""
+	if jitless {
+		flags = "  v8Flags = [\"--jitless\"],\n"
+	}
 	return fmt.Sprintf(`using Workerd = import "/workerd/workerd.capnp";
 const config :Workerd.Config = (
-  services = [
+%s  services = [
     (name = "controller", worker = .controller),
     (name = "host", external = (address = "unix:%s", http = ())),
     (name = "egressDeny", external = (address = "unix:%s", http = ())),
+    (name = "internet", external = (address = "unix:%s", http = ())),
 %s  ],
   sockets = [
     (name = "control", address = "unix:%s", http = (), service = "controller"),
@@ -133,7 +154,7 @@ const controller :Workerd.Worker = (
     (name = "EGRESS_DENY", service = "egressDeny"),
 %s  ],
 );
-`, hostSock, denySock, svcs.String(), controlSock, controllerModuleName, controllerModuleName, strconv.Quote(loaderID), binds.String())
+`, flags, hostSock, denySock, denySock, svcs.String(), controlSock, controllerModuleName, controllerModuleName, strconv.Quote(loaderID), binds.String())
 }
 
 // bundleWireJSON is the shape the bundle-server returns and the controller

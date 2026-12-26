@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -54,15 +55,59 @@ func TestHostSupervisorSpawnStartFailure(t *testing.T) {
 }
 
 func TestHostSupervisorSpawnNewHostFailure(t *testing.T) {
-	// Empty RunDir makes NewHost fail before Start — covers SpawnGroup's
-	// construction error branch without waiting on readiness.
-	sup := NewHostSupervisor(Config{WorkerdPath: "/nonexistent-workerd", RunDir: ""})
+	// No workerd path makes NewHost fail before Start: SpawnGroup's
+	// construction error branch, with nothing written. (An empty RunDir did
+	// not: the group's run dir became the relative path "acme", so Start
+	// wrote its config into this package's folder.)
+	sup := NewHostSupervisor(Config{WorkerdPath: "", RunDir: t.TempDir()})
 	spec, err := BuildJailSpec(Config{JailChrootBase: "/srv/jail", JailUID: 1000, JailGID: 1000}, "acme", 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sup.SpawnGroup(context.Background(), spec); err == nil {
-		t.Fatal("SpawnGroup should fail with empty RunDir")
+	if _, err := sup.SpawnGroup(context.Background(), spec); err == nil || !strings.Contains(err.Error(), "workerd path is required") {
+		t.Fatalf("SpawnGroup with no workerd path: %v", err)
+	}
+}
+
+// TestHostSupervisorPassesJitlessToTheHost: the spec's jitless reaches the
+// group's config, as V8's --jitless, offline: workerd is missing, so the
+// start stops after the config is written.
+func TestHostSupervisorPassesJitlessToTheHost(t *testing.T) {
+	for _, jitless := range []bool{true, false} {
+		run := shortRunDirDriver(t) // the group's sockets live in it
+		sup := NewHostSupervisor(Config{WorkerdPath: filepath.Join(run, "no-workerd"), RunDir: run})
+		if _, err := sup.SpawnGroup(context.Background(), JailSpec{GroupKey: "acme", Jitless: jitless}); err == nil {
+			t.Fatal("SpawnGroup with no workerd should fail")
+		}
+		raw, err := os.ReadFile(filepath.Join(run, "acme", "config.capnp"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(string(raw), `v8Flags = ["--jitless"]`); got != jitless {
+			t.Fatalf("jitless %v: the config has --jitless: %v", jitless, got)
+		}
+	}
+}
+
+// TestHostSupervisorAdoptsInItsOwnV8Mode: boot adoption holds each record
+// to this node's SB_ISOLATE_JITLESS, jailed or not (pkg/isolate stops a
+// host in the other mode).
+func TestHostSupervisorAdoptsInItsOwnV8Mode(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+		want pkgisolate.JailConfig
+	}{
+		{"unjailed, jitless", Config{Jitless: true}, pkgisolate.JailConfig{Jitless: true}},
+		{"unjailed, JIT", Config{}, pkgisolate.JailConfig{}},
+		{"jailed, jitless", Config{UseJail: true, JailUID: 61001, JailGID: 61002, Jitless: true}, pkgisolate.JailConfig{UID: 61001, GID: 61002, Jitless: true}},
+		{"jailed, JIT", Config{UseJail: true, JailUID: 61001, JailGID: 61002}, pkgisolate.JailConfig{UID: 61001, GID: 61002}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := newWorkerdSupervisor(tc.cfg, nil).adoptJail(); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("adoptJail = %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }
 

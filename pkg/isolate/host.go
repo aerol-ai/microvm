@@ -428,7 +428,7 @@ func (h *Host) writeConfig() error {
 	for i, s := range h.egressSocks {
 		egress[i] = h.inJail(s)
 	}
-	cfg := capnpConfig(h.inJail(h.controlSock), h.inJail(h.hostSock), egress, h.inJail(h.egressDenySock), h.cfg.GroupKey)
+	cfg := capnpConfig(h.inJail(h.controlSock), h.inJail(h.hostSock), egress, h.inJail(h.egressDenySock), h.cfg.GroupKey, h.cfg.Jail.Jitless)
 	if err := os.WriteFile(filepath.Join(h.cfg.RunDir, "config.capnp"), []byte(cfg), 0o600); err != nil {
 		return fmt.Errorf("isolate: write config: %w", err)
 	}

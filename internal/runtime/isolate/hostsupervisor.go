@@ -43,6 +43,9 @@ type workerdSupervisor struct {
 	// launcher realizes jails and runs workerd in privilege mode split
 	// (Config.Launcher); nil in single.
 	launcher pkgisolate.JailLauncher
+	// jitless is SB_ISOLATE_JITLESS: an adopted group must run the same
+	// mode (pkg/isolate AdoptHosts).
+	jitless bool
 }
 
 // SetLearnObserver installs learn-mode recording on every group host.
@@ -83,6 +86,7 @@ func newWorkerdSupervisor(cfg Config, logger *slog.Logger) *workerdSupervisor {
 		jailChrootBase: cfg.JailChrootBase,
 		jailUID:        cfg.JailUID,
 		jailGID:        cfg.JailGID,
+		jitless:        cfg.Jitless,
 		logger:         logger,
 		hostsCgroup:    hostsCgroup,
 		launcher:       cfg.Launcher,
@@ -216,13 +220,13 @@ func (s *workerdSupervisor) AdoptGroups(ctx context.Context) []AdoptedGroup {
 	return out
 }
 
-// adoptJail is the jail user AdoptHosts holds a jailed host's record to:
-// none when workerd runs unjailed.
+// adoptJail is what AdoptHosts holds each record to: V8's mode, jailed or
+// not, and the jail user (none when workerd runs unjailed).
 func (s *workerdSupervisor) adoptJail() pkgisolate.JailConfig {
 	if !s.useJail {
-		return pkgisolate.JailConfig{}
+		return pkgisolate.JailConfig{Jitless: s.jitless}
 	}
-	return pkgisolate.JailConfig{UID: s.jailUID, GID: s.jailGID}
+	return pkgisolate.JailConfig{UID: s.jailUID, GID: s.jailGID, Jitless: s.jitless}
 }
 
 // hostAdapter bridges pkg/isolate.Host onto the driver's GroupHost +

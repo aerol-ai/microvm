@@ -230,6 +230,62 @@ func TestAdoptHostsTakesOverALiveHost(t *testing.T) {
 	}
 }
 
+// TestAdoptHostsHoldsTheV8Mode: a host recorded in V8's other mode (JIT
+// or jitless) than this sandboxd's SB_ISOLATE_JITLESS is stopped at boot,
+// never taken over, in both directions; a record from before the field
+// counts as the JIT. One in the same mode is taken over and keeps its mode
+// in the record it writes next.
+func TestAdoptHostsHoldsTheV8Mode(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		rec, node    bool
+		taken        bool
+		recordHasKey bool
+	}{
+		{"jitless, and the node is jitless", true, true, true, true},
+		{"JIT, and the node runs the JIT", false, false, true, false},
+		{"JIT (a record from before the field), and the node turned jitless on", false, true, false, false},
+		{"jitless, and the node turned it off", true, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := newHeldWorkerd()
+			withHostSeams(t, proc, nil)
+			run := shortRunDir(t)
+			records := filepath.Join(t.TempDir(), ".hosts")
+			path := filepath.Join(records, "g1.json")
+			if err := writeRecordFile(path, hostRecord{GroupKey: "g1", PID: 4321, StartTicks: 777, BootID: "boot-1", RunDir: run,
+				EgressPoolSize: 2, Jitless: tc.rec}); err != nil {
+				t.Fatal(err)
+			}
+			if raw, _ := os.ReadFile(path); strings.Contains(string(raw), `"jitless"`) != tc.recordHasKey {
+				t.Fatalf("record %s: want the jitless key %v", raw, tc.recordHasKey)
+			}
+			fakeController(t, filepath.Join(run, controlSocketName))
+			var log strings.Builder
+			got := AdoptHosts(context.Background(), HostConfig{RecordDir: records, Logger: slog.New(slog.NewTextHandler(&log, nil)),
+				Jail: JailConfig{Jitless: tc.node}})
+			if !tc.taken {
+				if len(got) != 0 || !proc.killed() || !strings.Contains(log.String(), "SB_ISOLATE_JITLESS") {
+					t.Fatalf("adopted %d, workerd killed %v, log %s; want it stopped", len(got), proc.killed(), log.String())
+				}
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Fatalf("its record is left: %v", err)
+				}
+				return
+			}
+			if len(got) != 1 || proc.killed() {
+				t.Fatalf("adopted %d, workerd killed %v; log %s", len(got), proc.killed(), log.String())
+			}
+			h := got[0].Host
+			t.Cleanup(func() { _ = h.Stop() })
+			h.writeRecord()
+			if rec := readRecord(t, path); rec.Jitless != tc.rec {
+				t.Fatalf("the adopted host's next record says jitless=%v, want %v", rec.Jitless, tc.rec)
+			}
+		})
+	}
+}
+
 // TestAdoptHostsRefusesWhatItCannotTrust: a record from another boot, a
 // workerd that is gone or does not answer, and a file that is no record
 // are all dropped; a workerd that does not answer is killed.

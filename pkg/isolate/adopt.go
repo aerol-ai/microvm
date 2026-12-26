@@ -51,6 +51,10 @@ type hostRecord struct {
 	CgroupDir      string `json:"cgroup_dir,omitempty"`
 	UID            int    `json:"uid,omitempty"`
 	GID            int    `json:"gid,omitempty"`
+	// Jitless: workerd runs V8 with --jitless (JailConfig.Jitless). A
+	// record from a release before the field has none: that host runs the
+	// JIT.
+	Jitless bool `json:"jitless,omitempty"`
 	// Slots is each egressing sandbox's slot; Loaded every sandbox with a
 	// pinned bundle.
 	Slots  map[string]int `json:"slots,omitempty"`
@@ -99,6 +103,7 @@ func (h *Host) writeRecord() {
 		GroupKey: h.cfg.GroupKey, PID: h.pid, StartTicks: h.startTicks, BootID: h.bootID,
 		RunDir: h.cfg.RunDir, EgressPoolSize: h.cfg.EgressPoolSize,
 		Jailed: h.cfg.Jail.Require, ChrootDir: h.cfg.Jail.ChrootDir, UID: h.cfg.Jail.UID, GID: h.cfg.Jail.GID,
+		Jitless: h.cfg.Jail.Jitless,
 	}
 	if h.jail != nil {
 		rec.CgroupDir = h.jail.cgroupDir
@@ -208,7 +213,10 @@ type AdoptedHost struct {
 // from the record. base.Jail's UID and GID, when set, are the jail user
 // this sandboxd runs workerd as: a jailed host recorded with another (a
 // release that ran workerd as 1000, a login user on most cloud images) is
-// not taken over. A host that cannot be taken over is stopped and its
+// not taken over. base.Jail.Jitless is this sandboxd's SB_ISOLATE_JITLESS:
+// a host recorded with the other mode is not taken over either, so a
+// switch either way reaches every group at the next start. A host that
+// cannot be taken over is stopped and its
 // jail torn down; its sandboxes start a fresh isolate on their next
 // request, in a jail built for the current user. Call it once at boot,
 // before any group is spawned.
@@ -237,7 +245,7 @@ func adoptHost(ctx context.Context, base HostConfig, rec hostRecord, boot string
 	cfg.GroupKey = rec.GroupKey
 	cfg.RunDir = rec.RunDir
 	cfg.EgressPoolSize = rec.EgressPoolSize
-	cfg.Jail = JailConfig{Require: rec.Jailed, ChrootDir: rec.ChrootDir, UID: rec.UID, GID: rec.GID}
+	cfg.Jail = JailConfig{Require: rec.Jailed, ChrootDir: rec.ChrootDir, UID: rec.UID, GID: rec.GID, Jitless: rec.Jitless}
 	if cfg.WorkerdPath == "" {
 		cfg.WorkerdPath = "workerd" // an adopted host never starts workerd
 	}
@@ -286,6 +294,13 @@ func adoptHost(ctx context.Context, base HostConfig, rec hostRecord, boot string
 	}
 	// A chown cannot move a running workerd to another uid: it and its
 	// jail go, and the group is built again for the current user.
+	// Nor can it switch V8's JIT on or off: a group left in the other mode
+	// would serve this sandboxd's new sandboxes in it, and a busy one never
+	// idles out.
+	if rec.Jitless != base.Jail.Jitless {
+		return kill(fmt.Errorf("runs V8 with jitless=%v, not this sandboxd's SB_ISOLATE_JITLESS=%v; its sandboxes start a fresh isolate on their next request",
+			rec.Jitless, base.Jail.Jitless))
+	}
 	if want := base.Jail; rec.Jailed && want.UID > 0 && (rec.UID != want.UID || rec.GID != want.GID) {
 		return kill(fmt.Errorf("runs as %d:%d, not the jail user %d:%d (SB_ISOLATE_JAIL_UID/GID); its sandboxes start a fresh isolate on their next request",
 			rec.UID, rec.GID, want.UID, want.GID))

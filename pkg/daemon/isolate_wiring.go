@@ -50,7 +50,7 @@ func wireIsolateRuntime(ctx context.Context, cfg config.Config, logger *slog.Log
 	if hosts != nil {
 		// The helper builds the jail's base tree on its first group, from
 		// its own settings, and refuses an unjailed group.
-		isoCfg.Launcher = splitWorkerdLauncher{h: hosts}
+		isoCfg.Launcher = newSplitWorkerdLauncher(hosts, cfg.IsolateJitless, logger)
 	} else if cfg.IsolateUseJail {
 		// Bootstrap belongs at daemon start: a jail that cannot be realized
 		// here must fail boot, not the first tenant's create. The base tree
@@ -154,7 +154,40 @@ func wireIsolateRuntime(ctx context.Context, cfg config.Config, logger *slog.Log
 		"idle_ttl", cfg.IsolateGroupIdleTTL,
 		"pool", cfg.IsolatePoolEnabled,
 	)
+	if cfg.IsolateJitless {
+		logJitless(ctx, logger, cfg.IsolateWorkerdPath)
+	}
 	return driver, nil
+}
+
+// isolateWorkerdVersion reads workerd's release date; tests stand it in.
+var isolateWorkerdVersion = pkgisolate.WorkerdVersion
+
+// logJitless says once, at boot, what SB_ISOLATE_JITLESS does to every V8
+// group, so an operator can tell why a Worker that uses WebAssembly fails,
+// and whether this workerd can run jitless at all (#2358): one older than
+// pkgisolate.JitlessMinWorkerd aborts at every group start. The agent and
+// the root helper run the same workerd (one install, or one image), so the
+// agent's binary answers for split too. One workerd --version, at boot and
+// only in jitless mode; no create pays for it.
+func logJitless(ctx context.Context, logger *slog.Logger, workerdPath string) {
+	vctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	date, err := isolateWorkerdVersion(vctx, workerdPath)
+	switch {
+	case err != nil:
+		logger.Warn("isolate jitless mode is on (SB_ISOLATE_JITLESS): V8 runs with --jitless, so Workers have no WebAssembly. "+
+			"The workerd version could not be read; a workerd older than "+pkgisolate.JitlessMinWorkerd+" fails every V8 group at start in this mode",
+			"workerd_path", workerdPath, "error", err)
+	case !pkgisolate.WorkerdRunsJitless(date):
+		logger.Error("isolate jitless mode is on (SB_ISOLATE_JITLESS), but this workerd cannot run it: every V8 group will fail at start (it fails closed). "+
+			"Jitless needs workerd "+pkgisolate.JitlessMinWorkerd+" or newer; upgrade workerd, or set SB_ISOLATE_JITLESS=false",
+			"workerd_path", workerdPath, "workerd_version", date, "jitless_needs", pkgisolate.JitlessMinWorkerd)
+	default:
+		logger.Info("isolate jitless mode is on (SB_ISOLATE_JITLESS): V8 runs with --jitless, so it never makes memory executable. "+
+			"Workers have no WebAssembly, and JavaScript runs in V8's interpreter only, slower than with the JIT",
+			"workerd_path", workerdPath, "workerd_version", date)
+	}
 }
 
 // startIsolateBackground starts the idle-TTL reaper and bundle GC loops.
@@ -191,8 +224,10 @@ func (s *poolSpawner) Spawn(ctx context.Context) (isolateruntime.GroupHost, erro
 	if err != nil {
 		if !s.cfg.UseJail {
 			// Unjailed pools never needed a valid jail identity; keep the
-			// run-dir-only spec they always had.
-			return s.supervisor.SpawnGroup(ctx, isolateruntime.JailSpec{GroupKey: key})
+			// run-dir-only spec they always had. Jitless still applies: it
+			// is a V8 flag, and a tenant that claims this blank must get
+			// the engine every other group of this node has.
+			return s.supervisor.SpawnGroup(ctx, isolateruntime.JailSpec{GroupKey: key, Jitless: s.cfg.Jitless})
 		}
 		return nil, fmt.Errorf("isolate warm pool: jail spec for %s: %w", key, err)
 	}

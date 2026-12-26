@@ -68,6 +68,11 @@ filter in or out when a group misbehaves, never as a steady state.
 | Create fails: `jail required but not realized here` | per-group realization failed after boot (cgroup root not delegated, chroot base removed) | Log line names the step; check `SB_ISOLATE_JAIL_CGROUP_ROOT` is a writable cgroup v2 directory and `<base>/.base` still exists |
 | Create fails: `workerd exited during startup`, `sandboxd --isolate-jail-exec` printed `chroot ... operation not permitted` | daemon not root | Run as root |
 | Create fails: `workerd exited during startup`, kernel log shows `type=1326 ... comm="workerd"` | allowlist gap | Audit mode procedure above |
+| Every create fails: `workerd exited during startup`; workerd printed `expected lock.global().get(lock, "WebAssembly")`; sandboxd logged `isolate jitless mode is on (SB_ISOLATE_JITLESS), but this workerd cannot run it` at start | `SB_ISOLATE_JITLESS=true` with workerd older than v1.20261025.1 (#2358) | Upgrade workerd (isolate-workerd-upgrade.md), or set `SB_ISOLATE_JITLESS=false` |
+| Every create fails in split with jitless on: `workerd exited during startup`, kernel log `type=1326 ... comm="workerd" sig=31 syscall=226` (arm64; 10 on x86-64) | `aerolvm-rootd` has `SB_ISOLATE_JITLESS=true` and sandboxd does not, so workerd JITs under the jitless filter. A sandboxd from this release refuses the group first (next row); this is a sandboxd with an older helper, which does not say its setting | Give both the same setting, and restart both: `systemctl restart aerolvm-rootd sandboxd` |
+| Every create fails in split: `isolate: the root helper has SB_ISOLATE_JITLESS=… and sandboxd has …`, logged once as ERROR | The two read different settings, or only `sandboxd` was restarted after a change: the helper reads its settings once, at its start | Set both the same, then `systemctl restart aerolvm-rootd sandboxd`. On Kubernetes, `worker.extraEnv` reaches both containers |
+| A Worker fails with `WebAssembly is not defined` | Jitless mode: V8 has no WebAssembly | Expected: jitless is node-wide. Run that code on a node without it |
+| Log at start: `isolate adopt: group host not taken over … runs V8 with jitless=false, not this sandboxd's SB_ISOLATE_JITLESS=true` (or the other way) | Jitless mode was switched. A running workerd cannot change mode, so it is stopped and its jail removed | Nothing. Its sandboxes start a fresh isolate in the new mode on their next request; in-memory state is lost, as after an idle reap |
 | Group works but `/proc/<pid>/status` shows `Seccomp: 0` | `SB_ISOLATE_SECCOMP_MODE=off` left behind | Set `enforce`; enterprise boot refuses `off` |
 | `sandboxd` (or `aerolvm-rootd`) will not start: `SB_ISOLATE_JAIL_UID=1000 SB_ISOLATE_JAIL_GID=1000: uid 1000 is the user ubuntu, …` | The jail user is not a system user of its own: it is root, has a login shell, or is in a group that gives root rights (root, sudo, wheel, admin, docker, lxd, libvirt, incus-admin, disk), by its primary group or as a member. Or the jail gid is the group of a user who can log in, as their own group or one they are in: `gid 1000 is the group of the user ubuntu, …`. Whoever logs in as it, or has root through its groups, could read a jailed workerd's open files and memory, and an escaped workerd would run as them. Before this check the default was 1000, the first login user on most machine images. The Firecracker jailer user has the same rules | Remove `SB_ISOLATE_JAIL_UID` and `SB_ISOLATE_JAIL_GID` from `/etc/sandboxd/sandboxd.env` for the default 61001, or re-run `install.sh --with-isolate` and use the `sandboxd-isolate` ids it writes. The check reads `/etc/passwd` and `/etc/group` only, so a user or group only LDAP or SSSD knows is not seen; in a pod it reads the image's files, not the machine's, so the chart refuses a `worker.isolate.jailUID` from 1000 to 60000 |
 | Log at start: `isolate adopt: group host not taken over … runs as 1000:1000, not the jail user 61001:61001` | The jail user changed (an upgrade from the old default 1000, or a new `SB_ISOLATE_JAIL_UID`). A running workerd cannot change its uid, so it is stopped and its jail removed | Nothing. Its sandboxes start a fresh isolate, in a jail built for the new user, on their next request; in-memory state is lost, as after an idle reap |
@@ -83,4 +88,13 @@ filter in or out when a group misbehaves, never as a steady state.
   per sandbox.
 - A JIT profile must allow W^X page flips. `SB_ISOLATE_JITLESS=true` removes
   them (mprotect/mmap with `PROT_EXEC` on anonymous memory are refused by
-  argument rule) at a large throughput cost.
+  argument rule) at a large throughput cost: plain JavaScript runs 6-9x
+  slower in a hot loop, and isolates have no WebAssembly. It needs workerd
+  v1.20261025.1 or newer (#2358); the server logs at start whether its
+  workerd can run it. In split, set it where both the server and
+  `aerolvm-rootd` read it (`/etc/sandboxd/sandboxd.env`, or
+  `worker.extraEnv`): the server writes `--jitless` into each group's
+  config, and the helper picks the filter. Restart both after a change
+  (`systemctl restart aerolvm-rootd sandboxd`): the helper reads its
+  settings once. The server asks the helper for its setting and starts no
+  group while the two differ.
