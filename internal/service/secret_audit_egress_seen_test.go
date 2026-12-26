@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -118,6 +119,42 @@ func TestEgressSeen(t *testing.T) {
 			full:    3,
 		},
 		{
+			// a2aa903's P2-2 on #2313: the share goes before the set's
+			// bound, so b's and c's keys stay.
+			name: "a sandbox at its share in a full set drops its own key",
+			max:  4, share: 2, ttl: time.Hour,
+			adds: []add{{"b\x001", 0}, {"c\x001", time.Second}, {"a\x001", 2 * time.Second}, {"a\x002", 3 * time.Second},
+				{"a\x003", 4 * time.Second}},
+			checkAt: 5 * time.Second,
+			want:    map[string]bool{"b\x001": true, "c\x001": true, "a\x001": false, "a\x002": true, "a\x003": true},
+			size:    4,
+			full:    1,
+		},
+		{
+			name: "a sandbox below its share in a full set drops the set's oldest key",
+			max:  4, share: 2, ttl: time.Hour,
+			adds: []add{{"b\x001", 0}, {"b\x002", time.Second}, {"c\x001", 2 * time.Second}, {"a\x001", 3 * time.Second},
+				{"a\x002", 4 * time.Second}},
+			checkAt: 5 * time.Second,
+			want:    map[string]bool{"b\x001": false, "b\x002": true, "c\x001": true, "a\x001": true, "a\x002": true},
+			size:    4,
+			full:    1,
+		},
+		{
+			// a1, the set's oldest key, is a's last one: a's queue goes,
+			// and a2 must count in the new one, or a4 would find a under
+			// its share and push out b2.
+			name: "a sandbox whose last key the full set dropped counts its new keys",
+			max:  3, share: 2, ttl: time.Hour,
+			adds: []add{{"a\x001", 0}, {"b\x001", time.Second}, {"b\x002", 2 * time.Second}, {"a\x002", 3 * time.Second},
+				{"a\x003", 4 * time.Second}, {"a\x004", 5 * time.Second}},
+			checkAt: 6 * time.Second,
+			want: map[string]bool{"a\x001": false, "b\x001": false, "b\x002": true, "a\x002": false, "a\x003": true,
+				"a\x004": true},
+			size: 3,
+			full: 3,
+		},
+		{
 			name: "a key the ttl passed frees its sandbox's share",
 			max:  8, share: 2, ttl: time.Minute,
 			adds:    []add{{"a\x001", 0}, {"a\x002", 10 * time.Second}, {"a\x003", 65 * time.Second}},
@@ -215,6 +252,89 @@ func TestEgressSeenStaysSmall(t *testing.T) {
 	seen.add("c\x00later", t0.Add(2*time.Hour))
 	if _, ok := seen.bySandbox["c"]; seen.len() != 1 || len(seen.bySandbox) != 1 || !ok {
 		t.Fatalf("after the hour: %d keys, %d queues", seen.len(), len(seen.bySandbox))
+	}
+}
+
+// Keys that go with their hour leave dead entries at the front of order.
+// push compacts only the entries past the head, so front must give the dead
+// front back, or the slice would grow with every add under steady churn
+// (a2aa903's plant X14 on #2313).
+func TestEgressSeenStaysSmallUnderTTLChurn(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 9, 0, 0, 0, time.UTC)
+	seen := newEgressSeen(1<<16, 1<<12, time.Minute)
+	for i := range 20000 {
+		seen.add(fmt.Sprintf("%c\x00%d", 'a'+i%3, i), t0.Add(time.Duration(i)*time.Second))
+		if i%1000 != 999 {
+			continue
+		}
+		n := seen.len()
+		if n != 60 {
+			t.Fatalf("after %d adds: %d keys, want the last minute's 60", i+1, n)
+		}
+		o := &seen.order
+		if o.head > len(o.entries)/2 || cap(o.entries) > 8*(n+17) {
+			t.Fatalf("after %d adds: order has head %d, length %d, capacity %d for %d keys", i+1, o.head, len(o.entries), cap(o.entries), n)
+		}
+		for sb, q := range seen.bySandbox {
+			if cap(q.entries) > 8*(q.live+17) {
+				t.Fatalf("after %d adds: %s's queue has capacity %d for %d keys", i+1, sb, cap(q.entries), q.live)
+			}
+		}
+	}
+}
+
+// A loss record has no posted copy, so it is never taken for one and keeps
+// no key, whatever its id and its posted mark (a2aa903's P3 on #2313).
+func TestDropEgressCopiesLeavesLossRecordsOut(t *testing.T) {
+	now := time.Date(2026, 12, 26, 9, 0, 0, 0, time.UTC)
+	egress := func(id string, dropped int64) SecretAuditEvent {
+		return SecretAuditEvent{Kind: secretAuditKindEgress, SandboxID: "sb-a", EventID: id, Dropped: dropped}
+	}
+	for _, tc := range []struct {
+		name       string
+		written    []string // ids of sb-a already written
+		batch      []SecretAuditEvent
+		posted     []bool
+		wantFresh  int
+		wantKeys   []string
+		wantCopies int64
+	}{
+		{
+			name:    "a record already written is a copy",
+			written: []string{"ae-1"}, batch: []SecretAuditEvent{egress("ae-1", 0)}, posted: []bool{false},
+			wantCopies: 1,
+		},
+		{
+			name:    "a loss record with a written record's id is kept",
+			written: []string{"ae-1"}, batch: []SecretAuditEvent{egress("ae-1", 3)}, posted: []bool{false},
+			wantFresh: 1, wantKeys: []string{""},
+		},
+		{
+			name:  "two loss records with one id are both kept",
+			batch: []SecretAuditEvent{egress("ae-2", 1), egress("ae-2", 2)}, posted: []bool{true, true},
+			wantFresh: 2, wantKeys: []string{"", ""},
+		},
+		{
+			name:  "a record whose post got no answer keeps its key",
+			batch: []SecretAuditEvent{egress("ae-3", 0)}, posted: []bool{true},
+			wantFresh: 1, wantKeys: []string{egressSeenKey("sb-a", "ae-3")},
+		},
+		{
+			name:  "a loss record marked posted keeps no key",
+			batch: []SecretAuditEvent{egress("ae-4", 5)}, posted: []bool{true},
+			wantFresh: 1, wantKeys: []string{""},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &fileAuditSink{egressSeen: newEgressSeen(16, 16, time.Hour)}
+			for _, id := range tc.written {
+				s.egressSeen.add(egressSeenKey("sb-a", id), now)
+			}
+			fresh, keys, copies := s.dropEgressCopies(tc.batch, tc.posted, now)
+			if len(fresh) != tc.wantFresh || !slices.Equal(keys, tc.wantKeys) || copies != tc.wantCopies {
+				t.Fatalf("fresh %d, keys %q, copies %d; want %d, %q, %d", len(fresh), keys, copies, tc.wantFresh, tc.wantKeys, tc.wantCopies)
+			}
+		})
 	}
 }
 

@@ -170,12 +170,15 @@ func (e *egressSeen) has(key string, now time.Time) bool {
 	return ok && now.Sub(at) < e.ttl
 }
 
-// add keeps key as written at now. It first drops the keys ttl has passed,
-// then, for a new key, the oldest one while the set is full, and the
-// sandbox's oldest one while the sandbox holds its share. The share keeps
-// one sandbox from pushing out the others' keys: a worker decides which of
-// its records keep one (a posted mark, a missing send time), so a sandbox
-// that keys every record only pushes out its own.
+// add keeps key as written at now. It first drops the keys ttl has passed.
+// Then, for a new key, it drops the sandbox's oldest key while the sandbox
+// holds its share, and only then the set's oldest key while the set is
+// still full. The share goes first so that a sandbox at its share makes
+// room with its own key, even in a full set, and never pushes out another
+// sandbox's: a worker decides which of its records keep a key (a posted
+// mark, a missing send time), so one that keys every record must push out
+// only its own. A sandbox below its share, in a full set, pushes out the
+// set's oldest key, as every key did before the share.
 func (e *egressSeen) add(key string, now time.Time) {
 	if e == nil || key == "" {
 		return
@@ -192,15 +195,6 @@ func (e *egressSeen) add(key string, now time.Time) {
 	sandbox := egressSeenSandbox(key)
 	q := e.bySandbox[sandbox]
 	if _, kept := e.at[key]; !kept {
-		for len(e.at) >= e.limit {
-			first, ok := e.front(&e.order)
-			if !ok {
-				break
-			}
-			e.forget(first.key)
-			auditEgressSeenFullTotal.Add(1)
-		}
-		q = e.bySandbox[sandbox]
 		for q != nil && q.live >= e.share {
 			first, ok := e.front(q)
 			if !ok {
@@ -210,6 +204,16 @@ func (e *egressSeen) add(key string, now time.Time) {
 			auditEgressSeenFullTotal.Add(1)
 			q = e.bySandbox[sandbox]
 		}
+		for len(e.at) >= e.limit {
+			first, ok := e.front(&e.order)
+			if !ok {
+				break
+			}
+			e.forget(first.key)
+			auditEgressSeenFullTotal.Add(1)
+		}
+		// The set's oldest key may have been the sandbox's last one.
+		q = e.bySandbox[sandbox]
 		if q == nil {
 			q = &egressSeenQueue{}
 			e.bySandbox[sandbox] = q
@@ -292,7 +296,10 @@ func (s *fileAuditSink) dropEgressCopies(batch []SecretAuditEvent, posted []bool
 	fresh = batch[:0:0]
 	for i, ev := range batch {
 		key := ""
-		if ev.Kind == secretAuditKindEgress {
+		// A loss record (Dropped > 0) has no posted copy: the worker writes
+		// its marker only to the spill file. So it neither keeps a key nor
+		// is skipped as a copy, as unverifiedEgressMarkers leaves it out.
+		if ev.Kind == secretAuditKindEgress && ev.Dropped == 0 {
 			key = egressSeenKey(ev.SandboxID, ev.EventID)
 		}
 		if key != "" {

@@ -840,9 +840,11 @@ at most 4,096 of one sandbox.
   ingest keys only the posts it had in flight (at most 8), then spills
   without posting for 5 seconds, so this covers a stall across about 8,000
   workers.
-- Past 4,096 keys of one sandbox, that sandbox's oldest goes first. So a
-  sandbox whose worker marks every record as maybe copied pushes out only
-  its own keys, never another sandbox's.
+- Past 4,096 keys of one sandbox, that sandbox's oldest goes first, even
+  when the whole set is full. So a sandbox whose worker marks every record
+  as maybe copied holds at most 4,096 keys. Once it holds them, it pushes
+  out only its own keys, never another sandbox's. It takes 16 sandboxes at
+  their share to fill the set.
 - A full set: `aerolvm_audit_egress_seen_full_total` counts the keys that
   went early because the set, or their sandbox's share, was full. A late
   copy of such a record is written again. That is a duplicate in the
