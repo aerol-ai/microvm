@@ -404,6 +404,25 @@ groups:
           description: "New features of the new version stay off, and rollback stays possible, until the upgrade is finalized. Finalize it, or upgrade or delete the node it waits for."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmfinalizepending"
 
+      # A copy of SandboxdAgentVersionGateStuckOff in setup/prometheus/
+      # sandboxd-alerts.yml's sandboxd.rollouts group, with its runbook: a
+      # gateway or worker pod of a remote cell kept a version gate off for
+      # an hour while every orchestrator node it reads through the cell
+      # link runs a version that has it. Per pod and per gate (key).
+      - alert: SandboxdAgentVersionGateStuckOff
+        expr: |
+          aerolvm_agent_version_gate == 0
+          and
+          aerolvm_agent_version_gate_needs <= ignoring (key) group_left aerolvm_agent_link_servers_fsm_ops_version
+        for: 1h
+        labels:
+          severity: warning
+          component: rollout
+        annotations:
+          summary: "a node keeps a feature off though every server it reads has it"
+          description: "{{ $labels.instance }} has kept the {{ $labels.key }} version gate off for an hour, while every orchestrator node it reads through the cell link runs a version that has it. That node stays on the old path for the feature. Usually a gateway or worker in its cell runs an older build, or reports no version."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#agent-version-gate-stuck-off"
+
   # BYOC (cluster.orchestrator.remote): the link from this install's gateways to
   # the control cell (plans/managed-sandbox-plane.md Phase 3 item 4). Each
   # gateway reports aerolvm_cluster_cell_link_up{key=<SB_CELL_ID>}: 1 while

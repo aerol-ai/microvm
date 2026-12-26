@@ -102,6 +102,14 @@ var (
 	// server node, a single node, cluster mode off), so a gate never reads
 	// as off where there is none.
 	agentGateGauge = expvar.NewMap("aerolvm_agent_version_gate")
+	// aerolvm_agent_version_gate_needs is the cluster version each gate
+	// waits for, keyed and emptied like the gauge. Together with
+	// aerolvm_agent_link_servers_fsm_ops_version it tells a gate the
+	// servers hold off from one held off by something else, which
+	// SandboxdAgentVersionGateStuckOff (setup/prometheus/sandboxd-alerts.yml)
+	// alerts on. A rule cannot hold the versions itself: they change with
+	// each release.
+	agentGateNeeds = expvar.NewMap("aerolvm_agent_version_gate_needs")
 )
 
 // aerolvm_agent_version_gates is the same gates as one JSON object, with
@@ -112,6 +120,7 @@ var (
 // /debug/vars only: the exporters take numbers and maps of numbers.
 func init() {
 	expvar.Publish("aerolvm_agent_version_gates", expvar.Func(func() any { return agentGateReport(agentGateSource.Load()) }))
+	expvar.Publish("aerolvm_agent_link_servers_fsm_ops_version", expvar.Func(func() any { return agentLinkServersFloor(agentGateSource.Load()) }))
 }
 
 // useAgentGateSource points the gate expvars at a; nil empties the gauge.
@@ -124,11 +133,15 @@ func useAgentGateSource(a *Agent) {
 func useAgentGateSourceLocked(a *Agent) {
 	agentGateSource.Store(a)
 	agentGateGauge.Init()
+	agentGateNeeds.Init()
 	if a == nil {
 		return
 	}
 	for _, g := range agentVersionGates {
 		agentGateGauge.Set(g.name, expvar.Func(func() any { return agentGateValue(g, agentGateSource.Load()) }))
+		needs := new(expvar.Int)
+		needs.Set(int64(g.v))
+		agentGateNeeds.Set(g.name, needs)
 	}
 }
 
@@ -148,6 +161,28 @@ func agentGateValue(g agentGate, a *Agent) int {
 		return 1
 	}
 	return 0
+}
+
+// agentLinkServersFloor is aerolvm_agent_link_servers_fsm_ops_version on
+// a: the lowest version among the servers its gates read through the link
+// (agentLink.serverVersions), and 0 while it knows of none. A gate that
+// reads the servers is on exactly when this is at or above the gate's
+// version. With no agent or no link it is nil, which neither exporter
+// emits (they take numbers only): a node with no link has no servers to
+// compare, so the alert sees no series there.
+func agentLinkServersFloor(a *Agent) any {
+	if a == nil || a.link == nil {
+		return nil
+	}
+	servers := a.link.serverVersions()
+	if len(servers) == 0 {
+		return 0
+	}
+	floor := servers[0].FSMOpsVersion
+	for _, s := range servers[1:] {
+		floor = min(floor, s.FSMOpsVersion)
+	}
+	return floor
 }
 
 // agentGateServer is one orchestrator node in the gate report.

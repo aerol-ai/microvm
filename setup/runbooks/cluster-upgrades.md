@@ -367,6 +367,75 @@ The metric `aerolvm_rollout_operator_skew_refusals_total` counts the
 refusals: key `skew` for an operator that is too old, key `unknown` for
 one that never reported.
 
+## Agent version gate stuck off
+
+Alert `SandboxdAgentVersionGateStuckOff`. A gateway or worker in a remote
+cell has kept a version gate off for an hour. A remote cell reaches its
+servers through the cell link. Every server that node reads through the
+link runs a version that has the gate. The alert's `key` names the gate,
+and `instance` names the node.
+
+A version gate turns on a feature once every node, or every server, is
+new enough for it. While a gate is off, the node keeps the old path for
+that feature. Nothing breaks, but the node does not use the feature.
+
+Each gateway and worker exports three series for its gates:
+
+- `aerolvm_agent_version_gate{key}`: 1 when the gate is on, 0 when it is
+  off.
+- `aerolvm_agent_version_gate_needs{key}`: the cluster version the gate
+  needs.
+- `aerolvm_agent_link_servers_fsm_ops_version`: the lowest version among
+  the servers the node reads through the link, or 0 before the first
+  answer. A node with no link has no such series, so the alert never
+  fires there. On those nodes `SandboxdMemberBelowActiveVersion` shows a
+  node that is behind.
+
+**Check.**
+
+1. Open `/debug/vars` on the node's own API port, as `admin`. Read
+   `aerolvm_agent_version_gates`. `gates` shows each gate as 1 or 0.
+   `link_servers` lists the servers with the version each one reports.
+   `link_view_updated_unix` is when that list last came from an answer.
+2. Run `aerolvm get nodes -o yaml`. Look for a gateway or worker whose
+   `fsm_ops_version` is below the gate's need, or missing.
+
+**Usual causes.**
+
+- **A node in the cell is behind.** Most gates need every node in the
+  cluster to be new enough, not only the servers. A gateway or worker on
+  an older build, or one that reports no version, holds them off on
+  every node of its cell. During a data-plane rollout this is expected,
+  and the alert clears once the rollout's last node is done. Otherwise
+  upgrade that node, or delete it if it is gone
+  (`aerolvm delete node <id>`).
+- **The node cannot join its cell.** A node that has just restarted
+  keeps these gates off until it joins the other nodes of its cell. Look
+  in its log for join errors.
+- **Neither.** Every node is new enough and the node has joined, yet the
+  gate is off. Then the gate does not read what it should. Save
+  `/debug/vars` and the node's log, and open an issue. The gates that
+  read only the servers fire this alert only in this case:
+  `RestoredConfirmSupported`, `RestoreHoldReportSupported`,
+  `moveHandoffReplicated` and `deleteProofReadServed`.
+
+A gate turns on by itself within seconds once its cause is gone, and the
+alert clears. Nothing needs a restart.
+
+**What this alert cannot see.** It compares a gate with the servers the
+node reads, so it stays quiet when that list is itself wrong:
+
+- **The node never got an answer.** Its lowest server version stays 0,
+  below every gate's need, so no gate is compared. A gateway with no link
+  to its cell fires `SandboxdCellLinkDown`. Servers in the cell that do
+  not serve the link fire `SandboxdClusterLinkServersMissing`.
+- **The node's view still names an old server.** A session can stay up
+  while its syncs fail, and the gateway then keeps that server's last
+  answer. The old server's version holds down both the gate and the
+  lowest server version, so the rule sees nothing wrong. The gateway logs
+  `cluster link: sync failed` for that server. #2260 makes a gateway stop
+  using an answer whose syncs have failed for 15 s.
+
 ## Finalize and rollback in short
 
 - `aerolvm upgrade finalize` commits the new active cluster version

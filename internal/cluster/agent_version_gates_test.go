@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -722,48 +723,89 @@ func TestAgentVersionGatesExpvar(t *testing.T) {
 	}
 }
 
-// gaugeValues reads aerolvm_agent_version_gate: gate name -> value.
-func gaugeValues(t *testing.T) map[string]string {
+// mapValues reads an expvar.Map of the gate expvars: key -> value.
+func mapValues(t *testing.T, name string) map[string]string {
 	t.Helper()
-	m, ok := expvar.Get("aerolvm_agent_version_gate").(*expvar.Map)
+	m, ok := expvar.Get(name).(*expvar.Map)
 	if !ok {
-		t.Fatal("aerolvm_agent_version_gate is not an *expvar.Map, so no exporter reads it")
+		t.Fatalf("%s is not an *expvar.Map, so no exporter reads it", name)
 	}
 	out := map[string]string{}
 	m.Do(func(kv expvar.KeyValue) { out[kv.Key] = kv.Value.String() })
 	return out
 }
 
+// gaugeValues reads aerolvm_agent_version_gate: gate name -> value.
+func gaugeValues(t *testing.T) map[string]string {
+	t.Helper()
+	return mapValues(t, "aerolvm_agent_version_gate")
+}
+
+// linkFloorValue reads aerolvm_agent_link_servers_fsm_ops_version as JSON:
+// "null" where the exporters emit no series.
+func linkFloorValue(t *testing.T) string {
+	t.Helper()
+	v := expvar.Get("aerolvm_agent_link_servers_fsm_ops_version")
+	if v == nil {
+		t.Fatal("aerolvm_agent_link_servers_fsm_ops_version is not published")
+	}
+	return v.String()
+}
+
 // The numeric gauge holds one key per gate in agentVersionGates, each the
-// gate's own value, and none with no agent. Close empties it only when its
-// agent is still the source.
+// gate's own value, and none with no agent; the needs map holds the same
+// keys with each gate's version. The link floor is the lowest server
+// version a remote agent reads, and no number without a link. Close
+// empties them only when its agent is still the source.
+//
+// stuck is what SandboxdAgentVersionGateStuckOff compares: the gates that
+// are off while the floor is at or above what they need. A control-plane
+// gate is never among them, since it reads that floor itself; a gate on
+// the whole cluster is, while a node in the cell is older.
 func TestAgentVersionGateGauge(t *testing.T) {
 	fv, low := fsmOpsVersion, lowestAgentGate()
 	prev := agentGateSource.Load()
 	t.Cleanup(func() { useAgentGateSource(prev) })
+	gateway := gateAgent(fv, true, nil)
+	gateway.link = &agentLink{client: &LinkClient{infos: newLinkInfoBook()}}
+	gateway.link.client.infos.put(LinkInfo{NodeID: "orch-1", Servers: linkServers(fv, low)}, time.Unix(1_798_000_000, 0))
+	var wholeCluster []string
+	for _, g := range agentVersionGates {
+		if !g.controlPlane {
+			wholeCluster = append(wholeCluster, g.name)
+		}
+	}
 	for _, tc := range []struct {
-		name string
-		a    *Agent
+		name  string
+		a     *Agent
+		floor string
+		stuck []string
 	}{
-		{"no agent (a server)", nil},
-		{"flat: every server new", gateAgent(fv, false, linkServers(fv, fv))},
-		{"flat: one server below every gate", gateAgent(fv, false, linkServers(fv, low-1))},
-		{"remote: every server new", gateAgent(fv, true, linkServers(fv, fv))},
-		{"remote: no answer yet", gateAgent(fv, true, nil)},
-		{"remote: a control-plane gate on, the rest off", gateAgent(low-1, true, linkServers(fv))},
+		{"no agent (a server)", nil, "null", nil},
+		{"flat: every server new", gateAgent(fv, false, linkServers(fv, fv)), "null", nil},
+		{"flat: one server below every gate", gateAgent(fv, false, linkServers(fv, low-1)), "null", nil},
+		{"remote: every server new", gateAgent(fv, true, linkServers(fv, fv)), strconv.Itoa(fv), nil},
+		{"remote: one server below every gate", gateAgent(fv, true, linkServers(fv, low-1)), strconv.Itoa(low - 1), nil},
+		{"remote: no answer yet", gateAgent(fv, true, nil), "0", nil},
+		{"remote: a control-plane gate on, the rest off", gateAgent(low-1, true, linkServers(fv)), strconv.Itoa(fv), wholeCluster},
+		{"gateway: the lower server is the floor", gateway, strconv.Itoa(low), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			useAgentGateSource(tc.a)
-			got := gaugeValues(t)
+			got, needs, floor := gaugeValues(t), mapValues(t, "aerolvm_agent_version_gate_needs"), linkFloorValue(t)
+			if floor != tc.floor {
+				t.Errorf("link floor %s, want %s", floor, tc.floor)
+			}
 			if tc.a == nil {
-				if len(got) != 0 {
-					t.Fatalf("no agent: gauge %v, want empty", got)
+				if len(got) != 0 || len(needs) != 0 {
+					t.Fatalf("no agent: gauge %v, needs %v, want both empty", got, needs)
 				}
 				return
 			}
-			if len(got) != len(agentVersionGates) {
-				t.Errorf("%d keys, want the %d gates in agentVersionGates: %v", len(got), len(agentVersionGates), got)
+			if len(got) != len(agentVersionGates) || len(needs) != len(agentVersionGates) {
+				t.Errorf("%d gauge keys and %d needs keys, want the %d gates in agentVersionGates: %v %v", len(got), len(needs), len(agentVersionGates), got, needs)
 			}
+			var stuck []string
 			for _, g := range agentVersionGates {
 				want := "0"
 				if g.allowed(tc.a) {
@@ -772,6 +814,15 @@ func TestAgentVersionGateGauge(t *testing.T) {
 				if got[g.name] != want {
 					t.Errorf("%s = %q, want %q", g.name, got[g.name], want)
 				}
+				if needs[g.name] != strconv.Itoa(g.v) {
+					t.Errorf("%s needs %q, want %d", g.name, needs[g.name], g.v)
+				}
+				if f, err := strconv.Atoi(floor); err == nil && got[g.name] == "0" && f >= g.v {
+					stuck = append(stuck, g.name)
+				}
+			}
+			if !slices.Equal(stuck, tc.stuck) {
+				t.Errorf("gates the alert would see stuck off: %v, want %v", stuck, tc.stuck)
 			}
 		})
 	}
@@ -779,11 +830,36 @@ func TestAgentVersionGateGauge(t *testing.T) {
 	a, b := gateAgent(fv, false, linkServers(fv)), gateAgent(fv, false, linkServers(fv))
 	useAgentGateSource(b)
 	dropAgentGateSource(a)
-	if agentGateSource.Load() != b || len(gaugeValues(t)) != len(agentVersionGates) {
+	if agentGateSource.Load() != b || len(gaugeValues(t)) != len(agentVersionGates) || len(mapValues(t, "aerolvm_agent_version_gate_needs")) != len(agentVersionGates) {
 		t.Fatal("closing an older agent cleared the newer one's gauge")
 	}
 	dropAgentGateSource(b)
-	if agentGateSource.Load() != nil || len(gaugeValues(t)) != 0 {
-		t.Fatalf("closing the source agent left %v", gaugeValues(t))
+	if agentGateSource.Load() != nil || len(gaugeValues(t)) != 0 || len(mapValues(t, "aerolvm_agent_version_gate_needs")) != 0 {
+		t.Fatalf("closing the source agent left %v and %v", gaugeValues(t), mapValues(t, "aerolvm_agent_version_gate_needs"))
+	}
+}
+
+// The runbook for SandboxdAgentVersionGateStuckOff names the gates that read
+// only the servers: for them the alert means the gate reads the wrong thing.
+// A gate added to agentVersionGates as a control-plane gate must be named
+// there, and a gate on the whole cluster must not be.
+func TestStuckOffRunbookNamesTheServerOnlyGates(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "setup", "runbooks", "cluster-upgrades.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, ok := strings.Cut(string(raw), "\n## Agent version gate stuck off\n")
+	if !ok {
+		t.Fatal(`cluster-upgrades.md has no "## Agent version gate stuck off" section`)
+	}
+	section, _, _ = strings.Cut(section, "\n## ")
+	for _, g := range agentVersionGates {
+		named := strings.Contains(section, "`"+g.name+"`")
+		if g.controlPlane && !named {
+			t.Errorf("the runbook section does not name %s, a gate that reads only the servers", g.name)
+		}
+		if !g.controlPlane && named {
+			t.Errorf("the runbook section names %s with the gates that read only the servers; it reads the whole cluster", g.name)
+		}
 	}
 }
