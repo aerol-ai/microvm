@@ -40,13 +40,18 @@
 #              link; it leaves, a new one serves, and a create works
 #   previews   a sandbox's port, exposed through a B gateway, answers at
 #              its preview URL on B's edge (the gateways' Caddy, on the
-#              lab's domain with a self-signed certificate)
+#              lab's domain with a self-signed certificate), fetched by a
+#              pod in B from the gateway Service, so the connection
+#              reaches a gateway pod's own address as a load balancer's
+#              does. A port-forward brings it in on the pod's loopback,
+#              which the gateway keeps for itself: that answer is a note
 #   abandoned  the worker holding a sandbox with an exposed port is
 #              deleted on A (force), its pod still running; a DELETE of
 #              the sandbox through a B gateway is run by that gateway and
 #              sent to A as its own proposal (the route wall's abandoned
 #              delete): 204, the gateway's audit line, then 404; the
-#              preview URL goes from the in-flux 503 to the edge's 404
+#              preview URL goes from 503 (in flux) to 404; only codes are
+#              checked, so sandboxd's "not found" passes as the edge's
 #              "Sandbox not found", the worker's AerolNode and pod go,
 #              and a new worker serves. It notes how long the sandbox's
 #              container still ran after the 204
@@ -703,9 +708,15 @@ worker:
         kb apply -f - >/dev/null 2>&1 && break
       sleep 2
     done
+    # extraIngressFrom: the workers take callers from the gateways and
+    # servers alone, so previews_per_pod's fetch at the owner worker's
+    # 443 from the fetcher pod (fetcher_up) needs its own allow.
     mode_vals="worker: { diskFloorRatio: \"0\" }
 networkPolicy:
   extraEgressCIDRs: [\"$join/32\"]
+  extraIngressFrom:
+    - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: $NS } }
+      podSelector: { matchLabels: { app: byoc-lab-fetch } }
 edge:
   enabled: true
   domain: $domain
@@ -1084,7 +1095,7 @@ check_drain() {
 
 # A port-forward to B's edge (the gateway Service's 443), up when it
 # answers HTTPS for the domain at all (Caddy picks its certificate by the
-# name, so a bare address would get no handshake).
+# name, so a bare address would get no handshake). edge_preview uses it.
 b_edge_answers() { curl -sk -o /dev/null --max-time 2 --resolve "$domain:$port_edge:127.0.0.1" "https://$domain:$port_edge/"; }
 edge_forward() {
   local i
@@ -1107,32 +1118,123 @@ serve() {
   run "$1" "echo $srv | base64 -d >/tmp/$2.sh && (setsid sh /tmp/$2.sh >/dev/null 2>&1 </dev/null &) && echo started" >/dev/null
 }
 
-# preview <host>: what B's edge answers at https://<host>/, as "<code>
-# <body>", with the name pinned to the port-forward. Fails when the edge
-# sends no HTTP answer for that host (curl's code 000: no port-forward, a
-# reset, a timeout), so no answer is never read as an answer.
-preview() {
+# edge_preview <host>: what B's edge answers at https://<host>/ through the
+# port-forward, as "<code> <body>". A port-forward brings the connection
+# into the gateway pod on its loopback, and the gateway's TLS listener
+# hands every loopback arrival to its own HTTPS site (tls-mux route 0,
+# pkg/caddy/static_routes.go), never to the sandbox's worker. So this is
+# a note, not the check: preview is.
+edge_preview() {
   local code
-  edge_forward || return 1
+  edge_forward || { echo "000 no port-forward"; return 0; }
   code="$(curl -sk -o "$sd/preview-body" -w '%{http_code}' --max-time 10 --resolve "$1:$port_edge:127.0.0.1" "https://$1:$port_edge/" || true)"
-  [[ -n "$code" && "$code" != 000 ]] || return 1
-  printf '%s %s' "$code" "$(cat "$sd/preview-body" 2>/dev/null)"
+  printf '%s %s' "${code:-000}" "$(tr '\n' ' ' <"$sd/preview-body" 2>/dev/null | redact | cut -c1-200)"
+}
+
+# fetcher_up: a pod in B (byoc-lab-fetch) that preview and in_b_fetch run
+# their fetches in. It waits until the pod runs.
+fetcher_up() {
+  [[ "$(kb -n "$NS" get pod byoc-lab-fetch -o jsonpath='{.status.phase}' 2>/dev/null || true)" == Running ]] && return 0
+  kb -n "$NS" delete pod byoc-lab-fetch --ignore-not-found --wait=true >/dev/null
+  kind load docker-image --name "$B" "$python_image" >/dev/null
+  kb -n "$NS" apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  name: byoc-lab-fetch
+  labels: { app: byoc-lab-fetch }
+spec:
+  restartPolicy: Never
+  securityContext: { runAsNonRoot: true, runAsUser: 65534, seccompProfile: { type: RuntimeDefault } }
+  containers:
+    - name: fetch
+      image: $python_image
+      imagePullPolicy: Never
+      securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+      command: [python3, -c, "import time; time.sleep(86400)"]
+YAML
+  kb -n "$NS" wait --for=condition=Ready pod/byoc-lab-fetch --timeout=3m >/dev/null
+}
+
+# in_b_fetch <host> <address> [<port>]: https://<host>/ fetched from the
+# fetcher pod at <address>:<port> (443), with <host> as the TLS name and
+# the Host, as "<code> <body>" (the body on one line, cut to 200
+# characters), or "000 <error>" when no HTTP answer came. The connection
+# arrives at the address's own pod, as a load balancer delivers one, not
+# on its loopback.
+in_b_fetch() {
+  local out
+  fetcher_up || { echo "000 no fetcher pod"; return 0; }
+  out="$(kb -n "$NS" exec byoc-lab-fetch -- python3 -I -c 'import socket, ssl, sys
+host, addr, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+data = b""
+try:
+    with socket.create_connection((addr, port), 10) as raw:
+        with ctx.wrap_socket(raw, server_hostname=host) as s:
+            s.settimeout(10)
+            s.sendall(("GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % host).encode())
+            while len(data) < 65536:
+                c = s.recv(65536)
+                if not c:
+                    break
+                data += c
+except (OSError, ValueError) as e:
+    if not data:
+        print("000 %s: %s" % (type(e).__name__, str(e)[:150]))
+        sys.exit(0)
+if not data:
+    print("000 the connection closed with no answer")
+    sys.exit(0)
+head, _, body = data.partition(b"\r\n\r\n")
+lines = head.decode("latin-1").split("\r\n")
+parts = lines[0].split(" ")
+code = parts[1] if len(parts) > 1 and parts[1].isdigit() else "000"
+if any(l.lower().replace(" ", "") == "transfer-encoding:chunked" for l in lines[1:]):
+    out = b""
+    while body:
+        size, _, rest = body.partition(b"\r\n")
+        n = int(size.split(b";")[0] or b"0", 16)
+        if n == 0:
+            break
+        out, body = out + rest[:n], rest[n + 2:]
+    body = out
+print(code + " " + " ".join(body.decode("utf-8", "replace").split())[:200])' "$1" "$2" "${3:-443}" 2>&1 | redact | tail -n 1)" || true
+  # kubectl's own error (no pod, no exec) is no answer either.
+  [[ "$out" =~ ^[0-9]{3}( |$) ]] || out="000 $(cut -c1-150 <<<"$out")"
+  printf '%s' "$out"
+}
+
+# preview <host>: what B's edge answers at https://<host>/, as "<code>
+# <body>": fetched from a pod in B at the gateway Service, so the
+# connection reaches a gateway pod's own address, as one from the edge's
+# load balancer does. Fails when no HTTP answer came (a reset, a timeout,
+# no fetcher pod), so no answer is never read as an answer.
+preview() {
+  local out
+  out="$(in_b_fetch "$1" "aerolvm-gateway.$NS.svc")"
+  [[ -n "$out" && "$out" != 000* ]] || return 1
+  printf '%s' "$out"
 }
 
 # preview_wait <host> <answers|influx|gone> <seconds>: until the preview URL
-# answers the sandbox's server (answers: "200 byoc-preview"), the gateways'
-# route for a placement in flux (influx: 503, the route an orphaned
-# placement gets, ingress_delta.go), or the edge's own answer for a host
-# with no route (gone: 404 "Sandbox not found", edge-config.yaml). Prints
-# the last answer; fails at the bound.
+# answers the sandbox's server (answers: "200 byoc-preview"), a placement
+# in flux (influx: 503), or a host with no route (gone: 404). Only the
+# code is checked for the last two: with ingress proxy routing a gateway's
+# own router answers them (503 "sandbox is moving; retry", 404 "not
+# found", pkg/api/ingressproxy/router.go), and on a gateway without it the
+# edge's routes do (503 "Sandbox placement in flux", 404 "Sandbox not
+# found"). Prints the last answer; fails at the bound.
 preview_wait() {
   local out="" ok=1 end=$((SECONDS + $3))
   while ((SECONDS < end)); do
     if out="$(preview "$1")"; then
       case "$2" in
         answers) [[ "$out" == "200 byoc-preview" ]] && ok=0 ;;
-        influx) [[ "$out" == "503 Sandbox placement in flux"* ]] && ok=0 ;;
-        gone) [[ "$out" == "404 Sandbox not found"* ]] && ok=0 ;;
+        influx) [[ "$out" == "503 "* ]] && ok=0 ;;
+        gone) [[ "$out" == "404 "* ]] && ok=0 ;;
       esac
       ((ok == 0)) && break
     fi
@@ -1177,7 +1279,8 @@ workers_serving() {
 
 # previews: a busybox nc loop in the sandbox answers HTTP on 8080; the
 # port is exposed through a B gateway, and its preview URL is fetched from
-# B's edge with the name pinned to the port-forward.
+# B's edge, the gateway Service, by a pod in B (preview). What the same
+# URL gets through the port-forward is a note (edge_preview).
 check_previews() {
   local id url host out="" rc=0 since
   if [[ "$(b_mode)" == pod ]]; then
@@ -1197,6 +1300,7 @@ check_previews() {
   step 0 "previews: port 8080 exposed with a URL on $domain" "$url"
   out="$(preview_wait "$host" answers 120)" || rc=1
   step "$rc" "previews: the preview URL answers through B's edge" "$(cut -c1-200 <<<"$out")"
+  note "previews: through the port-forward to B's edge (arrives on the gateway's loopback): $(edge_preview "$host")"
   previews_per_pod "$host" "$id" "$since"
   api b DELETE "/sandboxes/$id" >/dev/null || true
 }
@@ -1250,7 +1354,7 @@ check_abandoned() {
   t0=$SECONDS
   rc=0
   out="$(preview_wait "$host" influx 60)" || rc=1
-  step "$rc" "abandoned: the preview URL answers \"in flux\" after the node delete" "$((SECONDS - t0)) s: $(cut -c1-120 <<<"$out")"
+  step "$rc" "abandoned: the preview URL answers 503 (in flux) after the node delete" "$((SECONDS - t0)) s: $(cut -c1-120 <<<"$out")"
   # Until a gateway has copied A's deny set (it asks every 5 s), it cannot
   # tell a deleted node from one that died: it answers 410 for the orphan
   # and sends nothing on. 503 comes from a leader change, or from a server
@@ -1281,12 +1385,13 @@ check_abandoned() {
   [[ "$code" == 404 ]] || rc=1
   step "$rc" "abandoned: a second DELETE answers 404" "HTTP $code"
   # The route goes with the placement, while the container may still run.
-  # The edge then answers the host itself; the in-flux route staying is
-  # the route left behind. Its removal rides the ingress delta, and the
-  # audit pass that puts Caddy right runs once a minute.
+  # The gateway then answers the host as one with no route (404); the
+  # in-flux 503 staying is the route left behind. Its removal rides the
+  # ingress delta, and the audit pass that puts Caddy right runs once a
+  # minute.
   rc=0
   out="$(preview_wait "$host" gone 120)" || rc=1
-  step "$rc" "abandoned: the preview URL ends in the edge's 404 \"Sandbox not found\"" "$((SECONDS - t0)) s after the 204: $(cut -c1-120 <<<"${out:-no answer}")"
+  step "$rc" "abandoned: the preview URL ends in 404 (no route)" "$((SECONDS - t0)) s after the 204: $(cut -c1-120 <<<"${out:-no answer}")"
   # The operator retires a deleted node: its AerolNode, then its pod, go.
   # Until the pod goes, the sandbox's container keeps running in it.
   end=$((SECONDS + 600))
@@ -1442,7 +1547,7 @@ b_nodes() {
 
 # pod_vars <namespace> <pod>: a B pod's expvar JSON, read on the pod with
 # the node's own admin token (SB_PAT_TOKEN): B's nodes take it only on
-# their own loopback (the route wall). The client token is what is under
+# their own admin listener (pod_get). The client token is what is under
 # test, and a node that refuses it would show no counters. The token is
 # expanded in the pod, on no command line here. The agent image has bash
 # but no curl or wget, so the call goes over bash's /dev/tcp, as HTTP/1.0
@@ -1455,13 +1560,19 @@ pod_vars() {
   printf '%s' "$out"
 }
 
-# pod_get <namespace> <pod> <path>: the body of a GET to the pod's own API
-# on its loopback, with the node's admin token, as pod_vars reads it. A
+# pod_get <namespace> <pod> <path>: the body of a GET to the pod's own
+# admin listener, with the node's admin token, as pod_vars reads it. A
 # gateway's or worker's pod has no SB_PAT_TOKEN in its env: its join wrote
 # the node's own into /etc/sandboxd/sandboxd.env, where sandboxd and its
 # tools read it, so the call reads it there, without the quotes a value may
 # carry. With no token it sends no call at all, rather than an empty
 # Bearer the node would refuse, and pod_vars asks with the client token.
+# The chart gives the admin token a listener of its own, on the pod's
+# loopback (SB_PAT_LOCAL_LISTEN, 127.0.0.1:21219): the API port refuses
+# it from any address, loopback too (401, counted as
+# aerolvm_auth_failures_total operator local_only), since a port-forward
+# or a mesh sidecar brings outside callers in on loopback. So the call
+# goes to that listener, and to the API port only on a node without one.
 pod_get() {
   # shellcheck disable=SC2016
   kb -n "$1" exec "$2" -c agent -- timeout 15 bash -c 't="${SB_PAT_TOKEN:-}"
@@ -1469,7 +1580,13 @@ pod_get() {
 q="$(printf "\047")"
 t="${t%\"}" t="${t#\"}" t="${t%"$q"}" t="${t#"$q"}"
 [ -n "$t" ] || exit 3
-exec 3<>"/dev/tcp/127.0.0.1/${SB_API_PORT:-21212}" || exit 1
+l="${SB_PAT_LOCAL_LISTEN:-}"
+[ -n "$l" ] || l="$(sed -n "s/^SB_PAT_LOCAL_LISTEN=//p" /etc/sandboxd/sandboxd.env 2>/dev/null | tail -n 1)"
+l="${l%\"}" l="${l#\"}" l="${l%"$q"}" l="${l#"$q"}"
+[ -n "$l" ] || l="127.0.0.1:${SB_API_PORT:-21212}"
+h="${l%:*}" h="${h#[}" h="${h%]}"
+[ -n "$h" ] || h=127.0.0.1
+exec 3<>"/dev/tcp/$h/${l##*:}" || exit 1
 printf "GET %s HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer %s\r\n\r\n" "$1" "$t" >&3
 sed "1,/^\r\$/d" <&3' _ "$3" 2>/dev/null || true
 }
@@ -1635,23 +1752,138 @@ mints_per_pod() {
   ((bad == 0)) || evidence "tokens-$2" "$3" "$1|token|sign"
 }
 
+# The route a gateway's TLS listener (tls-mux) takes for a preview, seen
+# from the gateway's own pod (#2198). Both run Perl, which the agent image
+# has (Debian's perl-base): it has no curl, dig or Python.
+#
+# route_lookup_pl asks the pod's route responder (SB_ROUTE_DNS_ADDR,
+# 127.0.0.1:53053) the question tls-mux's SNI route asks for a name,
+# "A <name>.rt.internal.", and prints the answer: the rcode, then each
+# record (A: the address it dials, CNAME: the owner's name, which it
+# resolves and dials). The responder answers only its own pod.
+# shellcheck disable=SC2016
+route_lookup_pl='use strict; use IO::Socket::INET;
+my $buf = "";
+sub name { my ($o) = @_; my (@l, $end);
+  while ($o < length $buf) { my $n = ord(substr($buf, $o, 1));
+    if ($n == 0) { $o++; last }
+    if (($n & 0xC0) == 0xC0) { $end = $o + 2 unless defined $end; $o = unpack("n", substr($buf, $o, 2)) & 0x3FFF; next }
+    push @l, substr($buf, $o + 1, $n); $o += $n + 1 }
+  return (join(".", @l), defined $end ? $end : $o) }
+my $addr = $ENV{SB_ROUTE_DNS_ADDR} || "127.0.0.1:53053";
+my $q = pack("n6", int(rand(65535)), 0, 1, 0, 0, 0) . join("", map { chr(length $_) . $_ } split /\./, $ARGV[0]) . "\0" . pack("n2", 1, 1);
+my $s = IO::Socket::INET->new(PeerAddr => $addr, Proto => "udp") or do { print "no socket to $addr: $!\n"; exit 0 };
+$s->send($q);
+my $rin = ""; vec($rin, fileno($s), 1) = 1;
+select(my $rout = $rin, undef, undef, 3) or do { print "no answer from $addr in 3 s\n"; exit 0 };
+(defined $s->recv($buf, 4096) && length($buf) >= 12) or do { print "no answer from $addr: $!\n"; exit 0 };
+my ($flags, $an) = (unpack("n4", $buf))[1, 3];
+my %rc = (0 => "NOERROR", 2 => "SERVFAIL", 3 => "NXDOMAIN", 5 => "REFUSED");
+my ($x, $o) = name(12); $o += 4; my @out;
+for (1 .. $an) { ($x, $o) = name($o); my ($t, $len) = (unpack("n2 N n", substr($buf, $o, 10)))[0, 3]; $o += 10;
+  if ($t == 1 && $len == 4) { push @out, "A " . join(".", unpack("C4", substr($buf, $o, 4))) }
+  elsif ($t == 5) { push @out, "CNAME " . (name($o))[0] }
+  else { push @out, "type $t" }
+  $o += $len }
+print(($rc{$flags & 15} // "rcode " . ($flags & 15)) . (@out ? " " . join(", ", @out) : "") . " (at $addr)\n");'
+#
+# caddy_get_pl GETs a path from the pod's Caddy admin API
+# (SB_CADDY_ADMIN_URL: the admin socket on the chart's pods) and prints
+# the body.
+# shellcheck disable=SC2016
+caddy_get_pl='use strict; use IO::Socket::INET; use IO::Socket::UNIX;
+my $u = $ENV{SB_CADDY_ADMIN_URL} || "http://127.0.0.1:2019"; my $s;
+if ($u =~ m{^unix://(.+)$}) { $s = IO::Socket::UNIX->new(Peer => $1) }
+elsif ($u =~ m{^https?://([^/]+)}) { $s = IO::Socket::INET->new(PeerAddr => $1) }
+$s or do { print "{\"lab_error\": \"no Caddy admin API at $u\"}\n"; exit 0 };
+print $s "GET $ARGV[0] HTTP/1.0\r\nHost: localhost\r\n\r\n";
+local $/; my $r = <$s> // ""; $r =~ s/^.*?\r\n\r\n//s; print $r;'
+
+# route_lookup <gateway pod> <host>: route_lookup_pl's answer for <host>.
+route_lookup() {
+  kb -n "$NS" exec "$1" -c agent -- perl -e "$route_lookup_pl" "$2.rt.internal" 2>&1 | tail -n 1 | cut -c1-300
+}
+
+# caddy_get <gateway pod> <path>: the body of a GET to the pod's Caddy
+# admin API.
+caddy_get() {
+  kb -n "$NS" exec "$1" -c agent -- perl -e "$caddy_get_pl" "$2" 2>&1 || true
+}
+
+# tls_mux <layer4 servers JSON file>: each layer4 server's listen
+# addresses and its routes in order, as @id[matchers>handlers], one line.
+tls_mux() {
+  python3 -I -c 'import json, sys
+try:
+    with open(sys.argv[1]) as fh:
+        d = json.load(fh)
+except (OSError, ValueError) as e:
+    print("no layer4 config (%s)" % e)
+    sys.exit(0)
+out = []
+if d is None:
+    d = {}
+if not isinstance(d, dict):
+    d = {"(not an object)": d}
+for name, srv in sorted(d.items()):
+    if not isinstance(srv, dict):
+        out.append("%s: %s" % (name, str(srv)[:150]))
+        continue
+    rs = srv.get("routes") or []
+    shown = []
+    for r in rs[:8]:
+        m = ",".join(sorted(k for mm in (r.get("match") or []) for k in mm)) or "any"
+        h = ">".join(x.get("handler", "?") for x in (r.get("handle") or []))
+        shown.append("%s[%s>%s]" % (r.get("@id", "-"), m, h))
+    more = " +%d more" % (len(rs) - 8) if len(rs) > 8 else ""
+    out.append("%s on %s: %s%s" % (name, ",".join(srv.get("listen") or []), " ".join(shown), more))
+print("; ".join(out) or "no layer4 servers")' "$1"
+}
+
+# l4_counts <gateway pod>: the aerolvm_route layer4 handler's lookup
+# counters (caddymod L4AdminPath), on one line. tls-mux's SNI route moves
+# them; a connection its loopback route takes moves none.
+l4_counts() {
+  caddy_get "$1" /aerolvm/l4-route | tr -s ' \n' ' ' | cut -c1-300
+}
+
 # previews_per_pod <host> <sandbox> <since>: B's edge at each gateway pod
-# alone, with every B pod's counters that moved meanwhile, a NOTE line
-# each. On any answer but the sandbox's, also the owner as the cell has it
-# and B's worker pods' addresses, to set against the owner's record, and
-# the evidence.
+# alone, a NOTE line each: through a port-forward (on the pod's loopback)
+# and from a pod in B at the gateway pod's address, with what its route
+# responder answers for the host, its tls-mux routes (the whole layer4
+# config kept in <state-dir>/evidence/previews), the aerolvm_route lookup
+# counters around each fetch, and every B pod's counters that moved. Then
+# the owner worker's 443 alone, from a pod in B. On any wrong answer from
+# a pod in B, also the owner as the cell has it and B's worker pods'
+# addresses, to set against the owner's record, and the evidence. The
+# port-forward's answer is not counted: a loopback arrival stays on the
+# gateway (see edge_preview).
 previews_per_pod() {
-  local p out dir="$sd/evidence/previews" bad=0 owner line
+  local p out dir="$sd/evidence/previews" bad=0 owner line ip
+  mkdir -p "$dir"
   for p in $(gateway_pods); do
+    ip="$(kb -n "$NS" get pod "$p" -o jsonpath='{.status.podIP}' 2>/dev/null || true)"
+    note "previews: $p: its route responder for $1: $(route_lookup "$p" "$1")"
+    caddy_get "$p" /config/apps/layer4/servers | redact_tokens >"$dir/$p-layer4.json"
+    note "previews: $p: layer4: $(tls_mux "$dir/$p-layer4.json")"
     snap "$dir/$p-before"
+    note "previews: $p: aerolvm_route lookups before: $(l4_counts "$p")"
     out="$(pod_preview "$p" "$1")"
-    snap "$dir/$p-after"
+    note "previews: B's edge at $p alone, through a port-forward (its loopback): $out"
+    note "previews: $p: aerolvm_route lookups after the port-forward: $(l4_counts "$p")"
+    out="$(in_b_fetch "$1" "${ip:-none}")"
     [[ "$out" == "200 byoc-preview" ]] || bad=1
-    note "previews: B's edge at $p alone: $out"
-    while IFS= read -r line; do note "previews: counters after the call at $p: $line"; done < <(delta "$dir/$p-before" "$dir/$p-after")
+    note "previews: B's edge at $p alone, from a pod in B at ${ip:-no address}: $out"
+    note "previews: $p: aerolvm_route lookups after that: $(l4_counts "$p")"
+    snap "$dir/$p-after"
+    while IFS= read -r line; do note "previews: counters after the calls at $p: $line"; done < <(delta "$dir/$p-before" "$dir/$p-after")
   done
-  ((bad)) || return 0
   owner="$(api b GET "/cluster/placements/$2" | j "d['owner']['node_id']" 2>/dev/null || true)"
+  ip="$(kb -n "$WNS" get pod "${owner:-none}" -o jsonpath='{.status.podIP}' 2>/dev/null || true)"
+  out="$(in_b_fetch "$1" "${ip:-none}")"
+  [[ "$out" == "200 byoc-preview" ]] || bad=1
+  note "previews: the owner worker ${owner:-none} alone, from a pod in B at ${ip:-no address}: $out"
+  ((bad)) || return 0
   note "previews: the owner as the cell has it: ${owner:-none}; its record: $(api b GET /cluster/members |
     j "[{k: m.get(k) for k in ('role', 'alive', 'data_plane_host', 'internal_url', 'api_url')} for m in d.get('members', []) if m.get('node_id') == '$owner']" 2>/dev/null || true)"
   note "previews: B's worker pods: $(kb -n "$WNS" get pods -o jsonpath='{range .items[*]}{.metadata.name}={.status.podIP} {end}' 2>/dev/null || true)"
