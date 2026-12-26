@@ -2371,6 +2371,10 @@ type Config struct {
 	ClusterEdgeDomain    string
 	ClusterEdgeDenied    edgedns.Denied
 	ClusterEdgeHostZones []string
+	// ClusterEdgeAllowSharedCloudZone is
+	// SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE=true: ClusterEdgeHostZones
+	// may hold a zone a cloud runs for all its customers (#2207).
+	ClusterEdgeAllowSharedCloudZone bool
 	// ClusterNoSandboxRoutes is SB_CLUSTER_SERVE_SANDBOX_ROUTES=false: an
 	// orchestrator node that serves no sandbox route (D5). Stored the
 	// other way round so a Config built in code serves them, as before.

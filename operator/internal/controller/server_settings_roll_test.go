@@ -22,8 +22,9 @@ func settingsCluster(f *v1.FleetTicketSpec) *v1.AerolCluster {
 	c.Status.Version = c.Spec.Version
 	co := c.Spec.Orchestrator.ControlOnly
 	co.EdgeDomain = "acme.aerol.cloud"
-	co.EdgeDeny = []string{"44.200.0.0/16", "aerol.cloud"}
-	co.EdgeHostZones = []string{"elb.us-east-1.amazonaws.com", "elb.amazonaws.com"}
+	co.EdgeDeny = []string{"44.200.0.0/16", "aerol.cloud", "aerol-edge-1.elb.us-east-1.amazonaws.com"}
+	co.EdgeHostZones = []string{"elb.us-east-1.amazonaws.com", "lb.bank.example.com"}
+	co.AllowSharedCloudZone = true
 	co.Fleet = f
 	return c
 }
@@ -33,9 +34,11 @@ func settingsCluster(f *v1.FleetTicketSpec) *v1.AerolCluster {
 // server of every cell with settings. The values were worked out apart
 // from this code (sha256 of NAME=len:value lines, in the names' order).
 func TestSettingsDigest(t *testing.T) {
-	// The link endpoints were added last (#2199): a name is only ever added
-	// at the end, so the six's digests below did not move.
-	if want := []string{"SB_CLUSTER_EDGE_DOMAIN", "SB_CLUSTER_EDGE_DENY", "SB_CLUSTER_EDGE_HOST_ZONES", "SB_FLEET_CELL_ID", "SB_FLEET_TICKET_KEY", "SB_FLEET_TICKET_KEY_NEXT", "SB_CLUSTER_LINK_ENDPOINTS"}; !slices.Equal(serverSettingEnvNames, want) {
+	// The link endpoints were added last (#2199), then the shared-zone
+	// opt-in (#2207): a name is only ever added at the end, so the
+	// digests below did not move.
+	if want := []string{"SB_CLUSTER_EDGE_DOMAIN", "SB_CLUSTER_EDGE_DENY", "SB_CLUSTER_EDGE_HOST_ZONES", "SB_FLEET_CELL_ID", "SB_FLEET_TICKET_KEY", "SB_FLEET_TICKET_KEY_NEXT", "SB_CLUSTER_LINK_ENDPOINTS",
+		"SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE"}; !slices.Equal(serverSettingEnvNames, want) {
 		t.Fatalf("names = %q, want %q", serverSettingEnvNames, want)
 	}
 	all := map[string]string{
@@ -54,6 +57,13 @@ func TestSettingsDigest(t *testing.T) {
 	}
 	if got := settingsDigest(seven); got != "settings=sha256:3635ba69ad3d6ecd" {
 		t.Fatalf("all seven = %q", got)
+	}
+	seven[envEdgeAllowSharedCloudZone] = "true"
+	if got := settingsDigest(seven); got != "settings=sha256:6084137b486f78ea" {
+		t.Fatalf("all eight = %q", got)
+	}
+	if got := settingsDigest(map[string]string{envEdgeAllowSharedCloudZone: "true"}); got != "settings=sha256:607be774097fce93" {
+		t.Fatalf("the shared-zone opt-in alone = %q", got)
 	}
 	// Most control-only cells have link endpoints and nothing else.
 	if got := settingsDigest(map[string]string{envLinkEndpoints: "link.cell-1.example:443"}); got != "settings=sha256:1f1b662b2f32c6b2" {
@@ -124,8 +134,8 @@ func TestServerSettingsEnv(t *testing.T) {
 	// The link endpoints first, where the pod has always listed them.
 	want := []string{
 		"SB_CLUSTER_LINK_ENDPOINTS=link-a.cell-1.example:443,link-b.cell-1.example:443",
-		"SB_CLUSTER_EDGE_DOMAIN=acme.aerol.cloud", "SB_CLUSTER_EDGE_DENY=44.200.0.0/16,aerol.cloud",
-		"SB_CLUSTER_EDGE_HOST_ZONES=elb.us-east-1.amazonaws.com,elb.amazonaws.com",
+		"SB_CLUSTER_EDGE_DOMAIN=acme.aerol.cloud", "SB_CLUSTER_EDGE_DENY=44.200.0.0/16,aerol.cloud,aerol-edge-1.elb.us-east-1.amazonaws.com",
+		"SB_CLUSTER_EDGE_HOST_ZONES=elb.us-east-1.amazonaws.com,lb.bank.example.com", "SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE=true",
 		"SB_FLEET_CELL_ID=use1-acme-7", "SB_FLEET_TICKET_KEY=key-one", "SB_FLEET_TICKET_KEY_NEXT=key-two",
 	}
 	if !slices.Equal(got, want) {
@@ -201,6 +211,9 @@ func TestWantCellLimitsNoOpEdits(t *testing.T) {
 	}{
 		{"an endpoint added", func(co *v1.ControlOnlySpec) { co.LinkEndpoints = append(co.LinkEndpoints, "link-2.cell-1.example:443") }},
 		{"an endpoint replaced", func(co *v1.ControlOnlySpec) { co.LinkEndpoints = []string{"link-new.cell-1.example:443"} }},
+		// The shared-zone opt-in (#2207): turning it on restarts the
+		// servers, as any edge setting does.
+		{"allowSharedCloudZone turned on", func(co *v1.ControlOnlySpec) { co.AllowSharedCloudZone = true }},
 	} {
 		c := base()
 		tc.edit(c.Spec.Orchestrator.ControlOnly)
@@ -334,7 +347,7 @@ func TestSettingsRollKeyRotation(t *testing.T) {
 		}
 	}
 	for _, s := range said {
-		for _, secretish := range []string{key, next, "44.200.0.0/16", "elb.amazonaws.com"} {
+		for _, secretish := range []string{key, next, "44.200.0.0/16", "aerol-edge-1", "lb.bank.example.com"} {
 			if strings.Contains(s, secretish) {
 				t.Fatalf("%q carries the value %q", s, secretish)
 			}
@@ -465,8 +478,9 @@ func TestSettingsUnchangedSpecNeverRolls(t *testing.T) {
 	co := c.Spec.Orchestrator.ControlOnly
 	co.LinkEndpoints = []string{"link-a.cell-1.example:443", "link-b.cell-1.example:443"}
 	co.EdgeDomain = "acme.aerol.cloud"
-	co.EdgeDeny = []string{"44.200.0.0/16", "aerol.cloud"}
-	co.EdgeHostZones = []string{"elb.us-east-1.amazonaws.com", "elb.amazonaws.com"}
+	co.EdgeDeny = []string{"44.200.0.0/16", "aerol.cloud", "aerol-edge-1.elb.us-east-1.amazonaws.com"}
+	co.EdgeHostZones = []string{"elb.us-east-1.amazonaws.com", "lb.bank.example.com"}
+	co.AllowSharedCloudZone = true
 	co.Fleet = &v1.FleetTicketSpec{CellID: "use1-acme-7", TicketKey: fleetKey(t, 1)}
 	pod := stampedServer(t, c, "prod-server-0", "pod-0")
 	agent := &pod.Spec.Containers[containerIndex(pod.Spec.Containers, AgentContainer)]
@@ -504,7 +518,7 @@ func TestSettingsUnchangedSpecNeverRolls(t *testing.T) {
 		t.Fatal(err)
 	}
 	got.Spec.Orchestrator.ControlOnly.LinkEndpoints = []string{"link-a.cell-1.example:443", "link-b.cell-1.example:443"}
-	got.Spec.Orchestrator.ControlOnly.EdgeDeny = []string{"44.200.0.0/16", "aerol.cloud"}
+	got.Spec.Orchestrator.ControlOnly.EdgeDeny = []string{"44.200.0.0/16", "aerol.cloud", "aerol-edge-1.elb.us-east-1.amazonaws.com"}
 	got.Spec.Orchestrator.ControlOnly.Fleet.TicketKeyNext = ""
 	if err := cl.Update(ctx, &got); err != nil {
 		t.Fatal(err)

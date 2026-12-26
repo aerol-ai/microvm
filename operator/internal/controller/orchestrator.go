@@ -431,7 +431,8 @@ func checkLinkEndpoints(field string, eps []string, required bool) string {
 }
 
 // checkEdgeSettings mirrors sandboxd's check of SB_CLUSTER_EDGE_DOMAIN,
-// SB_CLUSTER_EDGE_DENY and SB_CLUSTER_EDGE_HOST_ZONES (internal/config
+// SB_CLUSTER_EDGE_DENY, SB_CLUSTER_EDGE_HOST_ZONES and
+// SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE (internal/config
 // edge_state.go), so a bad setting is named on the AerolCluster, not in a
 // crash-looping server.
 func checkEdgeSettings(co *v1.ControlOnlySpec) string {
@@ -447,7 +448,8 @@ func checkEdgeSettings(co *v1.ControlOnlySpec) string {
 			return fmt.Sprintf("orchestrator.controlOnly.edgeDeny: %q is not one range, address or zone", d)
 		}
 	}
-	if _, err := edgedns.ParseDenied("orchestrator.controlOnly.edgeDeny", strings.Join(co.EdgeDeny, ",")); err != nil {
+	denied, err := edgedns.ParseDenied("orchestrator.controlOnly.edgeDeny", strings.Join(co.EdgeDeny, ","))
+	if err != nil {
 		return err.Error()
 	}
 	for _, z := range co.EdgeHostZones {
@@ -455,10 +457,49 @@ func checkEdgeSettings(co *v1.ControlOnlySpec) string {
 			return fmt.Sprintf("orchestrator.controlOnly.edgeHostZones: %q is not one DNS zone", z)
 		}
 	}
-	if _, err := edgedns.ParseHostZones("orchestrator.controlOnly.edgeHostZones", strings.Join(co.EdgeHostZones, ",")); err != nil {
+	zones, err := edgedns.ParseHostZones("orchestrator.controlOnly.edgeHostZones", strings.Join(co.EdgeHostZones, ","))
+	if err != nil {
+		return err.Error()
+	}
+	if err := edgedns.CheckHostZones(edgedns.HostZoneSettings{Zones: "orchestrator.controlOnly.edgeHostZones", Deny: "orchestrator.controlOnly.edgeDeny",
+		AllowShared: "orchestrator.controlOnly.allowSharedCloudZone"}, zones, denied, co.AllowSharedCloudZone); err != nil {
 		return err.Error()
 	}
 	return ""
+}
+
+// CondEdgeHostZoneRisk (#2207) is True while a control-only cell takes
+// report host names under a zone where the deny list is the only guard:
+// a zone a cloud runs for all its customers (reason SharedCloudZone, on
+// allowSharedCloudZone), or a customer's own zone (reason OwnZone), whose
+// owner can point a name somewhere else after the check. The servers log
+// the same at start. Gone when the cell lists no such zone.
+const CondEdgeHostZoneRisk = "EdgeHostZoneRisk"
+
+// syncEdgeHostZoneRisk keeps CondEdgeHostZoneRisk on a spec that passed
+// checkEdgeSettings.
+func (r *ClusterReconciler) syncEdgeHostZoneRisk(c *v1.AerolCluster) {
+	var shared, own []string
+	if controlOnly(c) {
+		// The zones as the servers read them: the spec may say
+		// "ELB.us-east-1.amazonaws.com." (the CRD has no pattern), which
+		// the check takes but which no zone kind matches as written. The
+		// spec passed checkEdgeSettings, so the parse cannot fail.
+		zones, _ := edgedns.ParseHostZones("", strings.Join(c.Spec.Orchestrator.ControlOnly.EdgeHostZones, ","))
+		shared, own = edgedns.SplitHostZones(zones)
+	}
+	switch {
+	case len(shared) > 0:
+		msg := "edge reports may name a load balancer under " + strings.Join(shared, ", ") + ", zones a cloud runs for all its customers (allowSharedCloudZone): other tenants' load balancers and Aerol's own are there too, and edgeDeny is the only guard against them"
+		if len(own) > 0 {
+			msg += "; and under " + strings.Join(own, ", ") + ", whose owner can point a name somewhere else after the check"
+		}
+		r.setCondition(c, CondEdgeHostZoneRisk, metav1.ConditionTrue, "SharedCloudZone", msg)
+	case len(own) > 0:
+		r.setCondition(c, CondEdgeHostZoneRisk, metav1.ConditionTrue, "OwnZone", "edge reports may name a host under "+strings.Join(own, ", ")+": its owner can point the name somewhere else after the check, and edgeDeny sees only the name")
+	default:
+		meta.RemoveStatusCondition(&c.Status.Conditions, CondEdgeHostZoneRisk)
+	}
 }
 
 // checkFleetSettings mirrors sandboxd's check of SB_FLEET_CELL_ID,

@@ -9,7 +9,8 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/net/idna"
-	"golang.org/x/net/publicsuffix"
+
+	"github.com/aerol-ai/microvm/pkg/dnssuffix"
 )
 
 // Caps from plans/egress-domain-filtering.md §5.1. Only hostname entries
@@ -251,7 +252,7 @@ func parseEntry(raw string) (Entry, string) {
 	if reason != "" {
 		return Entry{}, reason
 	}
-	if kind == KindWildcard && isPublicSuffix(name) {
+	if kind == KindWildcard && dnssuffix.IsPublicSuffix(name) {
 		return Entry{}, fmt.Sprintf("a wildcard on the public suffix %q would match every site under it", name)
 	}
 	return Entry{Kind: kind, Host: name, Port: port}, ""
@@ -338,16 +339,6 @@ func validateLabels(name string, strict bool) string {
 		return "looks like an IP address, not a hostname"
 	}
 	return ""
-}
-
-// isPublicSuffix reports whether name is itself a public suffix ("com",
-// "co.uk", "github.io"), where a wildcard would cover unrelated tenants.
-// publicsuffix's default rule also reports unlisted single-label TLDs
-// ("internal", "corp") as public suffixes, which is the right answer for a
-// user wildcard: "*.internal" is never a deliberate scope.
-func isPublicSuffix(name string) bool {
-	ps, _ := publicsuffix.PublicSuffix(name)
-	return ps == name
 }
 
 // canonicalName normalizes a name observed on the wire (SNI, Host header,

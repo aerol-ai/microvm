@@ -91,7 +91,7 @@ In a remote cell (`cluster.orchestrator.remote`), the operator tells the orchest
 - the `EdgeDNS` condition (see [How AerolVM checks](#how-aerolvm-checks)),
 - when the edge certificate expires.
 
-It sends them when they change, and again every 5 minutes. The orchestrator takes them only for the name Aerol gave your cell, and refuses private addresses and Aerol's own. When it refuses a report, the operator records a Warning event, `EdgeStateRefused`, that says why. AerolVM still calls no DNS provider: only Aerol's fleet manager writes the records. With `manual` or `externalDNS`, the operator sends nothing.
+It sends them when they change, and again every 5 minutes. The orchestrator takes them only for the name Aerol gave your cell, and refuses private addresses and Aerol's own. By default it takes addresses only, so on AWS [use a Network Load Balancer](#on-aws-use-a-network-load-balancer): the operator sends its addresses. A host name is taken only under a zone on the orchestrator's list. A zone that a cloud shares between all its customers needs an extra setting on Aerol's side, and some zones, such as the one for Application Load Balancers, are never taken. Under a zone you run yourself, the orchestrator checks only the name, and you can point the name somewhere else after the check. So Aerol flags each such zone on its side. When it refuses a report, the operator records a Warning event, `EdgeStateRefused`, that says why. AerolVM still calls no DNS provider: only Aerol's fleet manager writes the records. With `manual` or `externalDNS`, the operator sends nothing.
 
 On GKE and AKS, the load balancer has IP addresses, and the operator sends them as they are.
 

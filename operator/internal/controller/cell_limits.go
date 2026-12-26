@@ -115,13 +115,16 @@ const (
 	envFleetCellID        = "SB_FLEET_CELL_ID"
 	envFleetTicketKey     = "SB_FLEET_TICKET_KEY"
 	envFleetTicketKeyNext = "SB_FLEET_TICKET_KEY_NEXT"
+	// The opt-in for a shared cloud host zone (#2207): an edge setting.
+	envEdgeAllowSharedCloudZone = "SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE"
 )
 
 // serverSettingEnvNames are those settings, in the one order the digest
 // reads them. A name is only ever added at the end: a setting with no
 // value is not read, so a cell without the new one keeps its digest, and
 // an operator upgrade restarts nothing.
-var serverSettingEnvNames = []string{envEdgeDomain, envEdgeDeny, envEdgeHostZones, envFleetCellID, envFleetTicketKey, envFleetTicketKeyNext, envLinkEndpoints}
+var serverSettingEnvNames = []string{envEdgeDomain, envEdgeDeny, envEdgeHostZones, envFleetCellID, envFleetTicketKey, envFleetTicketKeyNext, envLinkEndpoints,
+	envEdgeAllowSharedCloudZone}
 
 // serverSettingsEnv is a control-only server's link endpoints, edge and
 // fleet settings. Each is set only when it has a value, so a cell without
@@ -143,6 +146,9 @@ func serverSettingsEnv(c *v1.AerolCluster) []corev1.EnvVar {
 	add(envEdgeDomain, co.EdgeDomain)
 	add(envEdgeDeny, strings.Join(co.EdgeDeny, ","))
 	add(envEdgeHostZones, strings.Join(co.EdgeHostZones, ","))
+	if co.AllowSharedCloudZone {
+		add(envEdgeAllowSharedCloudZone, "true")
+	}
 	if f := co.Fleet; f != nil {
 		add(envFleetCellID, f.CellID)
 		add(envFleetTicketKey, f.TicketKey)

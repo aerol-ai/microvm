@@ -3,6 +3,8 @@ package egresspolicy
 import (
 	"strings"
 	"testing"
+
+	"github.com/aerol-ai/microvm/pkg/dnssuffix"
 )
 
 // FuzzParseEntry asserts the grammar's invariants (EF-71): no panics; any
@@ -43,7 +45,7 @@ func FuzzParseEntry(f *testing.F) {
 		if canonicalName(e.Host) != e.Host {
 			t.Fatalf("matcher would normalize accepted host %q to %q", e.Host, canonicalName(e.Host))
 		}
-		if e.Kind == KindWildcard && isPublicSuffix(e.Host) {
+		if e.Kind == KindWildcard && dnssuffix.IsPublicSuffix(e.Host) {
 			t.Fatalf("ParseEntry(%q) accepted a wildcard on public suffix %q", raw, e.Host)
 		}
 	})

@@ -44,6 +44,7 @@ import (
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/docker"
 	"github.com/aerol-ai/microvm/pkg/docker/netrules"
+	"github.com/aerol-ai/microvm/pkg/edgedns"
 	fcapi "github.com/aerol-ai/microvm/pkg/firecracker"
 	"github.com/aerol-ai/microvm/pkg/hostproc"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -160,6 +161,7 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	}()
 	logger.Info("starting sandboxd", "version", version.Version, "addr", cfg.ListenAddr())
 	warnSharedRingLab(logger, cfg)
+	warnEdgeHostZones(logger, cfg)
 	configureHostMediatedNodeGuard(cfg, logger)
 	configureEgressRanges(cfg, logger)
 	// Before anything dials a toolbox: every toolbox connection is
@@ -2349,6 +2351,27 @@ func warnSharedRingLab(logger *slog.Logger, cfg config.Config) {
 	}
 	logger.Warn("LAB ONLY: SB_CLUSTER_INSECURE_SHARED_RING=true: this orchestrator node keeps ONE SHARED KEY RING instead of the control ring alone, so it could open the data plane's sealed data; never run a customer's cell like this",
 		"key_ring", service.KeyRingInsecureShared)
+}
+
+// warnEdgeHostZones says, at start, which of the zones an edge report's
+// host names may be under rest on the deny list alone (#2207): a zone a
+// cloud runs for all its customers, taken on the opt-in, holds other
+// tenants' load balancers and Aerol's own; a customer's own zone can
+// point a name somewhere else after the check. Config refused every other
+// zone before this runs.
+func warnEdgeHostZones(logger *slog.Logger, cfg config.Config) {
+	if logger == nil {
+		return
+	}
+	shared, own := edgedns.SplitHostZones(cfg.ClusterEdgeHostZones)
+	if len(shared) > 0 {
+		logger.Warn("SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE=true: an edge report may name a load balancer in a zone a cloud runs for all its customers; other tenants' load balancers and Aerol's own are there too, and the deny list (SB_CLUSTER_EDGE_DENY) is the only guard against them",
+			"zones", strings.Join(shared, ","))
+	}
+	if len(own) > 0 {
+		logger.Warn("SB_CLUSTER_EDGE_HOST_ZONES lists zones whose owner answers their DNS: a name there can be pointed somewhere else after the check, and the deny list sees only the name",
+			"zones", strings.Join(own, ","))
+	}
 }
 
 // writeBypassMarker persists the current bypass flag for the next boot's

@@ -242,6 +242,8 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 	// Fixed: the status update at the end of this pass clears it.
 	meta.RemoveStatusCondition(&c.Status.Conditions, CondRefused)
+	// The spec passed checkEdgeSettings: say what its host zones rest on.
+	r.syncEdgeHostZoneRisk(&c)
 	remote := remoteOrchestrator(&c) != nil
 	if !remote {
 		// A remote cell's servers are elsewhere: nothing here runs init.

@@ -186,6 +186,36 @@ func TestWarnSwitchedOffRuntimes(t *testing.T) {
 	}
 }
 
+// TestWarnEdgeHostZones (#2207): a shared cloud zone and a customer's own
+// zone each warn once at start, naming the zones; no zones and no logger
+// stay quiet.
+func TestWarnEdgeHostZones(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	warnEdgeHostZones(logger, config.Config{})
+	warnEdgeHostZones(nil, config.Config{ClusterEdgeHostZones: []string{"lb.bank.example.com"}})
+	if buf.Len() != 0 {
+		t.Fatalf("logged with no zones or no logger: %s", buf.String())
+	}
+	warnEdgeHostZones(logger, config.Config{ClusterEdgeHostZones: []string{"elb.us-east-1.amazonaws.com", "elb.eu-west-1.amazonaws.com"}, ClusterEdgeAllowSharedCloudZone: true})
+	out := buf.String()
+	if strings.Count(out, "level=WARN") != 1 || !strings.Contains(out, "zones=elb.us-east-1.amazonaws.com,elb.eu-west-1.amazonaws.com") ||
+		!strings.Contains(out, "SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE=true") || !strings.Contains(out, "the only guard") {
+		t.Fatalf("shared zone warning = %q", out)
+	}
+	buf.Reset()
+	warnEdgeHostZones(logger, config.Config{ClusterEdgeHostZones: []string{"lb.bank.example.com"}})
+	out = buf.String()
+	if strings.Count(out, "level=WARN") != 1 || !strings.Contains(out, "zones=lb.bank.example.com") || !strings.Contains(out, "pointed somewhere else after the check") {
+		t.Fatalf("own zone warning = %q", out)
+	}
+	buf.Reset()
+	warnEdgeHostZones(logger, config.Config{ClusterEdgeHostZones: []string{"lb.bank.example.com", "elb.us-east-1.amazonaws.com"}, ClusterEdgeAllowSharedCloudZone: true})
+	if out := buf.String(); strings.Count(out, "level=WARN") != 2 {
+		t.Fatalf("both kinds: %q, want two warnings", out)
+	}
+}
+
 // TestWarnSharedRingLab: a lab's orchestrator node on one shared ring
 // warns once at start; a control node, a single node and no logger stay
 // quiet.

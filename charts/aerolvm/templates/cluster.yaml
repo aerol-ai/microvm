@@ -525,6 +525,9 @@ spec:
         - {{ . | quote }}
         {{- end }}
       {{- end }}
+      {{- if .Values.cluster.orchestrator.controlOnly.allowSharedCloudZone }}
+      allowSharedCloudZone: true
+      {{- end }}
       {{- if $fleetSet }}
       fleet:
         cellID: {{ $fleet.cellID | quote }}
