@@ -616,6 +616,7 @@ const whoamiBody = {
   role: "runner",
   team: "payments",
   expires_at: "2027-01-02T03:04:05Z",
+  created_at: "2026-10-04T03:04:05Z",
 };
 
 test("MicroVM resolves the token and team from options and the environment", async () => {
@@ -647,7 +648,7 @@ test("MicroVM resolves the token and team from options and the environment", asy
   }
 });
 
-test("MicroVM.whoami maps the principal, role, team and expiry", async () => {
+test("MicroVM.whoami maps the principal, role, team, expiry and creation time", async () => {
   const { seen, fetchFn } = recordingFetch((request) =>
     new URL(request.url).pathname === "/v1/whoami" && request.method === "GET"
       ? jsonResponse(200, whoamiBody)
@@ -659,9 +660,11 @@ test("MicroVM.whoami maps the principal, role, team and expiry", async () => {
     role: "runner",
     team: "payments",
     expiresAt: "2027-01-02T03:04:05Z",
+    createdAt: "2026-10-04T03:04:05Z",
   });
 
-  // The operator has no team and a credential that never expires.
+  // The operator has no team, a credential that never expires, and no
+  // creation time.
   const operator = new MicroVM({
     patToken: "pat",
     apiUrl: "https://api.example.com",

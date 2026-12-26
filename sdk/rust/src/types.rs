@@ -1993,6 +1993,11 @@ pub struct WhoAmI {
     /// When the credential stops working (RFC 3339); `None` if it never does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
+    /// When the credential was made (RFC 3339): an API token's creation
+    /// time. `None` for other credentials, and from servers older than this
+    /// field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
 }
 
 /// One scoped API token as `client.tokens().list()` returns it. Never the
