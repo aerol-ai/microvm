@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/internal/rootd"
 )
 
 // TestChartV8JailUser: with V8 isolates on, every container that starts
@@ -77,6 +78,9 @@ func TestChartV8JailUserRefusesLoginIDs(t *testing.T) {
 		// with WASM off; the row is built from that default so the two
 		// cannot drift.
 		{"the WASM workers' uid", strconv.Itoa(config.DefaultWasmWorkerID), fmt.Sprintf("worker.isolate.jailUID %d is the WASM workers' uid", config.DefaultWasmWorkerID)},
+		// The split agent's uid, which the root helper refuses for the jail;
+		// built from its default so the two cannot drift (#2357).
+		{"sandboxd's own in split", strconv.Itoa(rootd.DefaultAgentUID), fmt.Sprintf("worker.isolate.jailUID %d is the user sandboxd runs as in privilege mode split", rootd.DefaultAgentUID)},
 		{"Kubernetes' nonroot", "65532", "worker.isolate.jailUID 65532 is Kubernetes' nonroot user"},
 		{"nobody", "65534", "worker.isolate.jailUID 65534 is nobody"},
 		{"the largest id", strconv.Itoa(config.MaxUnixID), ""},

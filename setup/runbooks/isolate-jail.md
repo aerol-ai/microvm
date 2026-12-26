@@ -7,7 +7,7 @@ default) every group process runs:
 
 | Property | Mechanism | How to see it |
 |---|---|---|
-| Not root, and no one logs in as it | shim drops to `SB_ISOLATE_JAIL_UID/GID`: `sandboxd-isolate`, which `install.sh --with-isolate` makes with uid and gid 61001 when they are free; unset, 61001. sandboxd refuses 0, the WASM workers' uid, the Firecracker jailer's uid (`SB_JAILER_UID`) when the jailer is on, and an id past 4294967294. sandboxd and the root helper both refuse a uid whose `/etc/passwd` entry has a login shell | `grep Uid /proc/<pid>/status` |
+| Not root, and no one logs in as it | shim drops to `SB_ISOLATE_JAIL_UID/GID`: `sandboxd-isolate`, which `install.sh --with-isolate` makes with uid and gid 61001 when they are free; unset, 61001. sandboxd refuses 0, an id past 4294967294, and a uid or gid that the WASM workers or the Firecracker jailer (when the jailer is on) also have, including the `sandboxd-jailer` user single mode picks at start. The root helper refuses the uid and gid of the jailer and of the WASM workers when it runs them, and sandboxd's own uid and group (`SB_ROOTD_SOCKET_GROUP`). sandboxd and the root helper both refuse a uid whose `/etc/passwd` entry has a login shell | `grep Uid /proc/<pid>/status` |
 | Cannot regain privilege | `PR_SET_NO_NEW_PRIVS` | `grep NoNewPrivs /proc/<pid>/status` → `1` |
 | Syscall allowlist | classic-BPF seccomp, installed before `execve` so the loader runs under it | `grep Seccomp /proc/<pid>/status` → `2` |
 | Sees only its files | chroot into `SB_ISOLATE_JAIL_CHROOT_BASE/<group>`: `/workerd`, its shared libs, `/dev/{null,zero,random,urandom}`, `/tmp`, and a writable `/run` for its sockets | `readlink /proc/<pid>/root` |

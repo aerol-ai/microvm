@@ -72,7 +72,21 @@ func TestIsolateJailUser(t *testing.T) {
 		{name: "root", files: host, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_UID": "0"}),
 			want: "SB_ISOLATE_JAIL_UID/SB_ISOLATE_JAIL_GID must be non-root"},
 		{name: "the Firecracker jailer's uid", files: host, env: mergeEnv(jail, map[string]string{"SB_ENABLE_FIRECRACKER": "true", "SB_JAILER_UID": "62000", "SB_ISOLATE_JAIL_UID": "62000"}),
-			want: "SB_ISOLATE_JAIL_UID=62000 is the Firecracker jailer's uid (SB_JAILER_UID)"},
+			want: "SB_ISOLATE_JAIL_UID=62000 is the Firecracker jailer's uid (SB_JAILER_UID/SB_JAILER_GID)"},
+		// A shared gid reaches what each side shares with its group: every
+		// V8 group's run folder (0770 to the jail's gid), a VM's files
+		// (0640 to the jailer's).
+		{name: "the WASM workers' gid, WASM off", files: host, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_GID": "61000"}),
+			want: "SB_ISOLATE_JAIL_GID=61000 is the WASM workers' gid (SB_WASM_WORKER_UID/SB_WASM_WORKER_GID)"},
+		{name: "the WASM workers' moved gid", files: host, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_GID": "62000", "SB_WASM_WORKER_GID": "62000"}),
+			want: "SB_ISOLATE_JAIL_GID=62000 is the WASM workers' gid"},
+		{name: "the Firecracker jailer's gid", files: host, env: mergeEnv(jail, map[string]string{"SB_ENABLE_FIRECRACKER": "true", "SB_JAILER_GID": "62000", "SB_ISOLATE_JAIL_GID": "62000"}),
+			want: "SB_ISOLATE_JAIL_GID=62000 is the Firecracker jailer's gid (SB_JAILER_UID/SB_JAILER_GID)"},
+		{name: "the jailer's gid, jailer off", files: host, env: mergeEnv(jail, map[string]string{"SB_ENABLE_FIRECRACKER": "true", "SB_FIRECRACKER_USE_JAILER": "false", "SB_JAILER_GID": "62000", "SB_ISOLATE_JAIL_GID": "62000"}), wantUID: DefaultIsolateJailID},
+		{name: "the jailer's gid, Firecracker off", files: host, env: mergeEnv(jail, map[string]string{"SB_JAILER_GID": "62000", "SB_ISOLATE_JAIL_GID": "62000"}), wantUID: DefaultIsolateJailID},
+		// Each side's uid may be the other's gid: no file or process is
+		// shared that way.
+		{name: "the jail's gid is the WASM workers' uid", files: host, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_GID": "62000", "SB_WASM_WORKER_UID": "62000"}), wantUID: DefaultIsolateJailID},
 		{name: "the jailer's uid, jailer off", files: host, env: mergeEnv(jail, map[string]string{"SB_ENABLE_FIRECRACKER": "true", "SB_FIRECRACKER_USE_JAILER": "false", "SB_JAILER_UID": "62000", "SB_ISOLATE_JAIL_UID": "62000"}), wantUID: 62000},
 		{name: "the jailer's uid, Firecracker off", files: host, env: mergeEnv(jail, map[string]string{"SB_JAILER_UID": "62000", "SB_ISOLATE_JAIL_UID": "62000"}), wantUID: 62000},
 		{name: "the largest id", files: host, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_UID": "4294967294", "SB_ISOLATE_JAIL_GID": "4294967294"}), wantUID: MaxUnixID},
@@ -104,5 +118,36 @@ func TestIsolateJailUser(t *testing.T) {
 				t.Fatalf("jail uid %d, want %d", cfg.IsolateJailUID, tc.wantUID)
 			}
 		})
+	}
+}
+
+// TestCheckIsolateJailPeers: the first peer with the jail's uid or gid is
+// named; 0 is no id, so a peer without a gid never matches one.
+func TestCheckIsolateJailPeers(t *testing.T) {
+	wasm := IsolateJailPeer{Who: "the WASM workers'", Source: "w", UID: 61000, GID: 61000}
+	jailer := IsolateJailPeer{Who: "the Firecracker jailer's", Source: "j", UID: 990, GID: 991}
+	for _, tc := range []struct {
+		name     string
+		uid, gid int
+		peers    []IsolateJailPeer
+		want     string // "" passes
+	}{
+		{"no peers", 61001, 61001, nil, ""},
+		{"none shared", 61001, 61001, []IsolateJailPeer{wasm, jailer}, ""},
+		{"the second peer's uid", 990, 61001, []IsolateJailPeer{wasm, jailer}, "SB_ISOLATE_JAIL_UID=990 is the Firecracker jailer's uid (j)"},
+		{"the second peer's gid", 61001, 991, []IsolateJailPeer{wasm, jailer}, "SB_ISOLATE_JAIL_GID=991 is the Firecracker jailer's gid (j)"},
+		{"the uid is named before the gid", 61000, 61000, []IsolateJailPeer{wasm}, "SB_ISOLATE_JAIL_UID=61000"},
+		{"a peer with no ids", 61001, 61001, []IsolateJailPeer{{Who: "x", Source: "y"}}, ""},
+	} {
+		err := CheckIsolateJailPeers(tc.uid, tc.gid, tc.peers...)
+		if tc.want == "" {
+			if err != nil {
+				t.Errorf("%s: %v", tc.name, err)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v, want %q", tc.name, err, tc.want)
+		}
 	}
 }

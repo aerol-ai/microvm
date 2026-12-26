@@ -263,12 +263,20 @@ func (h HostsConfig) validate() error {
 			return errors.New("root helper: WASM hosts need a ready wait")
 		}
 	}
+	// Each V8 group's run folder is 0770 to the jail's group (RootJail).
+	if w, wa := h.Workerd, h.Wasm; w != nil && wa != nil && w.Jail.GID == wa.GID {
+		return fmt.Errorf("root helper: SB_WASM_WORKER_GID=%d is the V8 jail's group too: a WASM worker could open every V8 group's sockets", wa.GID)
+	}
 	if fc := h.Firecracker; fc != nil {
 		if err := fc.validate(); err != nil {
 			return err
 		}
 		if w := h.Workerd; w != nil && w.Jail.UID == fc.UID {
 			return fmt.Errorf("root helper: SB_JAILER_UID=%d is the V8 jail's user too: a VM's escape could signal and read a jailed workerd", fc.UID)
+		}
+		// The helper shares each VM's files with the jailer's group (0640).
+		if w := h.Workerd; w != nil && w.Jail.GID == fc.GID {
+			return fmt.Errorf("root helper: SB_JAILER_GID=%d is the V8 jail's group too: an escaped workerd could read every VM's files, and a VM's escape every V8 group's sockets", fc.GID)
 		}
 		if w := h.Wasm; w != nil && w.UID == fc.UID {
 			return fmt.Errorf("root helper: SB_JAILER_UID=%d is the WASM worker's user too", fc.UID)
@@ -865,6 +873,12 @@ func hostsFromEnv(getenv func(string) string, path func(k, def string) string, s
 	jailGID, err := envInt(getenv, "SB_ISOLATE_JAIL_GID", defaultV8JailID)
 	if err != nil {
 		return h, err
+	}
+	// RootJail refuses the agent's uid. The agent's group
+	// (SB_ROOTD_SOCKET_GROUP) may open this helper's socket, and reaches
+	// what the agent keeps readable to its group.
+	if jailGID == agentGID {
+		return h, fmt.Errorf("SB_ISOLATE_JAIL_GID=%d is SB_ROOTD_SOCKET_GROUP's gid, the agent's group, too: an escaped workerd could open the root helper's socket and read every file sandboxd keeps readable to its group", jailGID)
 	}
 	// The helper starts workerd as this user, so it checks what sandboxd's
 	// config checks too: a system user of its own on this host (hostuser).

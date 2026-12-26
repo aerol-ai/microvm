@@ -707,10 +707,42 @@ func TestHostsFromEnv(t *testing.T) {
 			t.Errorf("%s=%s: %v, want a refusal naming it", tc.k, tc.v, err)
 		}
 	}
+	// The agent's group, which may open this helper's socket, is never
+	// the V8 jail's (#2357); RootJail refuses the agent's uid.
+	if _, err := ConfigFromEnv(env(map[string]string{"SB_ROOTD_SOCKET_GROUP": gid, "SB_ENABLE_ISOLATE": "true", "SB_ISOLATE_JAIL_GID": gid})); err == nil ||
+		!strings.Contains(err.Error(), "SB_ISOLATE_JAIL_GID="+gid+" is SB_ROOTD_SOCKET_GROUP's gid") {
+		t.Errorf("the jail in the agent's group: %v", err)
+	}
+	if _, err := ConfigFromEnv(env(map[string]string{"SB_ROOTD_SOCKET_GROUP": gid, "SB_ENABLE_ISOLATE": "true", "SB_ISOLATE_JAIL_UID": strconv.Itoa(DefaultAgentUID)})); err == nil ||
+		!strings.Contains(err.Error(), "also the uid of SB_ISOLATE_JAIL_UID") {
+		t.Errorf("the jail as the agent's user: %v", err)
+	}
 	selfExecutable = func() (string, error) { return "", errors.New("no /proc/self/exe") }
 	if _, err := ConfigFromEnv(env(map[string]string{"SB_ROOTD_SOCKET_GROUP": gid, "SB_ENABLE_ISOLATE": "true"})); err == nil ||
 		!strings.Contains(err.Error(), "shim") {
 		t.Fatalf("no binary of its own: %v", err)
+	}
+}
+
+// TestHostsConfigRefusesSharedV8JailGroup: a WASM worker in the V8 jail's
+// group could open every V8 group's run folder (0770 to that group) and the
+// sockets in it (#2357). Different gids pass, whatever the uids.
+func TestHostsConfigRefusesSharedV8JailGroup(t *testing.T) {
+	h := testHostsConfig(t)
+	h.Workerd.Jail.UID, h.Workerd.Jail.GID = 61001, 61001
+	h.Wasm = &WasmHostsConfig{Binary: "/b", UID: 61000, GID: 61001, SocketDir: "/run/w", AgentUID: 65531, ReadyWait: time.Second}
+	if err := h.validate(); err == nil || !strings.Contains(err.Error(), "SB_WASM_WORKER_GID=61001 is the V8 jail's group too") {
+		t.Fatalf("the WASM workers in the V8 jail's group: %v", err)
+	}
+	h.Wasm.GID = 61000
+	if err := h.validate(); err != nil {
+		t.Fatalf("apart: %v", err)
+	}
+	// One side alone has no group to share.
+	h.Workerd = nil
+	h.Wasm.GID = 61001
+	if err := h.validate(); err != nil {
+		t.Fatalf("WASM alone: %v", err)
 	}
 }
 
@@ -927,6 +959,15 @@ func TestFirecrackerHostsValidate(t *testing.T) {
 	h.Workerd.Jail.UID = good.UID
 	if err := h.validate(); err == nil || !strings.Contains(err.Error(), "V8 jail") {
 		t.Errorf("the jailer as the V8 jail's user: %v", err)
+	}
+	// Nor a group (#2357): the helper shares each VM's files 0640 with it.
+	h.Workerd.Jail.UID, h.Workerd.Jail.GID = 61001, good.GID
+	if err := h.validate(); err == nil || !strings.Contains(err.Error(), "SB_JAILER_GID=1500 is the V8 jail's group too") {
+		t.Errorf("the jailer's group as the V8 jail's: %v", err)
+	}
+	h.Workerd.Jail.GID = 61001
+	if err := h.validate(); err != nil {
+		t.Errorf("the jailer and the V8 jail apart: %v", err)
 	}
 	h.Workerd = nil
 	h.Wasm = &WasmHostsConfig{Binary: "/b", UID: good.UID, GID: 61000, SocketDir: "/run/w", AgentUID: 65531, ReadyWait: time.Second}

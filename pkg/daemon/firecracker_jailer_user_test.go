@@ -90,6 +90,39 @@ func TestEnsureFirecrackerJailerUser(t *testing.T) {
 			split: true, agent: 997, withJailer: true, wantIDs: [2]int{1000, 1000}, wantErr: "the user ubuntu, in the sudo group"},
 		{name: "split as sandboxd-jailer", cfg: config.Config{JailerUID: 996, JailerGID: 996}, split: true, agent: 997,
 			withJailer: true, wantIDs: [2]int{996, 996}},
+		// The jailer's user shares no uid or gid with the V8 jail's (#2357).
+		// config.Load compared the ids as set; single mode may pick
+		// sandboxd-jailer after it, so the pick is compared here, before the
+		// line that says VMs run as it.
+		{name: "single, the pick is the V8 jail's uid: refused, ids kept",
+			cfg:        mergeJail(config.Config{UseJailer: true, JailerUID: 1000, JailerGID: 1000}, true, 996, 61001),
+			withJailer: true, wantIDs: [2]int{1000, 1000},
+			wantErr: "SB_ISOLATE_JAIL_UID=996 is the Firecracker jailer's uid (sandboxd-jailer, which sandboxd runs every VM as in place of SB_JAILER_UID/SB_JAILER_GID)"},
+		{name: "single, the pick is the V8 jail's gid: refused, ids kept",
+			cfg:        mergeJail(config.Config{UseJailer: true, JailerUID: 1000, JailerGID: 1000}, true, 61001, 996),
+			withJailer: true, wantIDs: [2]int{1000, 1000},
+			wantErr: "SB_ISOLATE_JAIL_GID=996 is the Firecracker jailer's gid (sandboxd-jailer, which"},
+		{name: "single, the pick shares nothing with the V8 jail: switched",
+			cfg:        mergeJail(config.Config{UseJailer: true, JailerUID: 1000, JailerGID: 1000}, true, 61001, 61001),
+			withJailer: true, wantIDs: [2]int{996, 996}, wantLog: "uid=996 gid=996 made_user=false"},
+		{name: "single, the pick is the jail's uid, V8 jail off: switched",
+			cfg:        mergeJail(config.Config{UseJailer: true, JailerUID: 1000, JailerGID: 1000}, false, 996, 996),
+			withJailer: true, wantIDs: [2]int{996, 996}, wantLog: "uid=996 gid=996 made_user=false"},
+		{name: "single, the pick is the jail's uid, V8 off: switched",
+			cfg:        config.Config{UseJailer: true, JailerUID: 1000, JailerGID: 1000, IsolateUseJail: true, IsolateJailUID: 996, IsolateJailGID: 996},
+			withJailer: true, wantIDs: [2]int{996, 996}, wantLog: "uid=996 gid=996 made_user=false"},
+		{name: "single, the user as set is the V8 jail's gid: refused",
+			cfg:        mergeJail(config.Config{UseJailer: true, JailerUID: 996, JailerGID: 996}, true, 61001, 996),
+			withJailer: true, wantIDs: [2]int{996, 996}, wantErr: "SB_ISOLATE_JAIL_GID=996 is the Firecracker jailer's gid (SB_JAILER_UID/SB_JAILER_GID)"},
+		// Split jails every V8 group, whatever sandboxd's own setting.
+		{name: "split, the V8 jail's gid: refused",
+			cfg:   mergeJail(config.Config{JailerUID: 996, JailerGID: 996}, false, 61001, 996),
+			split: true, agent: 997, withJailer: true, wantIDs: [2]int{996, 996},
+			wantErr: "SB_ISOLATE_JAIL_GID=996 is the Firecracker jailer's gid (SB_JAILER_UID/SB_JAILER_GID)"},
+		{name: "split, the V8 jail's uid: refused",
+			cfg:   mergeJail(config.Config{JailerUID: 996, JailerGID: 996}, false, 996, 61001),
+			split: true, agent: 997, withJailer: true, wantIDs: [2]int{996, 996},
+			wantErr: "SB_ISOLATE_JAIL_UID=996 is the Firecracker jailer's uid"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fakeJailerUserFiles(t, tc.withJailer)
@@ -114,6 +147,12 @@ func TestEnsureFirecrackerJailerUser(t *testing.T) {
 			}
 		})
 	}
+}
+
+// mergeJail turns on V8 isolates in c, jailed or not, with the jail's ids.
+func mergeJail(c config.Config, jail bool, uid, gid int) config.Config {
+	c.EnableIsolate, c.IsolateUseJail, c.IsolateJailUID, c.IsolateJailGID = true, jail, uid, gid
+	return c
 }
 
 // On a node with no sandboxd-jailer, sandboxd runs install.sh's useradd and
