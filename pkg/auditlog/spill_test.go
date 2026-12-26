@@ -288,6 +288,18 @@ func TestSpillFileMaxBytes(t *testing.T) {
 			}
 		})
 	}
+	t.Run("the sync is the file's own", func(t *testing.T) {
+		// A no-op would pass every other test here and lose the last
+		// write of a stopping worker to a crash.
+		f, err := os.CreateTemp(t.TempDir(), "sync")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+		if syncSpill(f) == nil {
+			t.Fatal("syncSpill on a closed file returned nil: it does not sync")
+		}
+	})
 	t.Run("an append is synced before it returns", func(t *testing.T) {
 		s := SpillFileIn(t.TempDir())
 		var synced []string

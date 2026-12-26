@@ -1035,7 +1035,7 @@ func (s *fileAuditSink) loop() {
 						// must then be written. And only when its worker
 						// may have given up on it: a post answered in time
 						// has no spilled copy.
-						if answer == nil && egressPostMayBeSpilled(queued[i].onceSent, time.Now()) {
+						if answer == nil && egressPostMayBeSpilled(queued[i].onceSent, egressPostWrittenAt()) {
 							s.egressSeen.add(key, now)
 						}
 						if answers != nil {

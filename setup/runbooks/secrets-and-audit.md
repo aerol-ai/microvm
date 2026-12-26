@@ -924,8 +924,10 @@ The 50 ms is for a stopping worker. It gives the posts it has out 100 ms
 to finish, then spills the ones still out, marked as maybe sent. Such a
 post was sent before the stop and had no answer 100 ms later, so the
 writer wrote it 50 ms or more after it was sent (the answer still has to
-travel back), and kept its key. Before, the bound was a second, and every
-busy sandbox's delete wrote a few records twice.
+travel back), and kept its key. The one exception is a post whose answer
+took more than 50 ms to travel back: it is written twice, never lost.
+Before, the bound was a second, and every busy sandbox's delete wrote a
+few records twice.
 
 - `aerolvm_audit_egress_duplicate_total` counts the copies it skipped. A
   skipped copy leaves no record in the chain: this counter is the only

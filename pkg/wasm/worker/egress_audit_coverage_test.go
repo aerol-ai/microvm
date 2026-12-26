@@ -58,7 +58,7 @@ func TestWorkerEgressAuditGapAndErrorHelpers(t *testing.T) {
 	if i := strings.LastIndex(port, ":"); i >= 0 {
 		port = port[i+1:]
 	}
-	if err := postWorkerEgressAudit(egressAuditJob{port: port, capability: "cap", sandboxID: "sb", address: "h:1", network: "tcp"}); err == nil {
+	if err := postWorkerEgressAudit(egressAuditJob{port: port, capability: "cap", sandboxID: "sb", address: "h:1", network: "tcp"}, time.Now()); err == nil {
 		t.Fatal("expected ingest status error")
 	}
 	postOrSpillWorkerEgress(egressAuditJob{port: port, capability: "cap", sandboxID: "sb", address: "h:1"})

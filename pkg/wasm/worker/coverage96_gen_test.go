@@ -105,14 +105,14 @@ func cover96_ptr_Supervisor(recv *Supervisor) {
 }
 
 func cover96_funcs() {
-	cover96Call(func() { DefaultResidentSpawner(cover96Ctx(), zero96[string]()) }) // supervisor.go:35
-	cover96Call(func() { DefaultSpawner(cover96Ctx(), zero96[string]()) })         // supervisor.go:19
-	cover96Call(func() { ServeSocketPath(zero96[string]()) })                      // server.go:598
-	cover96Call(func() { ServeSocketPathResident(zero96[string]()) })              // resident_server.go:387
-	cover96Call(func() { installDefaultEgressObserver(zero96[*NetMediator]()) })   // egress_audit.go:103
-	cover96Call(func() { postWorkerEgressAudit(zero96[egressAuditJob]()) })        // egress_audit.go:211
-	cover96Call(func() { workerEnvironment(context.Background()) })                // supervisor.go:49
-	cover96Call(func() { writeFrame(zero96[io.Writer](), zero96[Envelope]()) })    // codec.go:12
+	cover96Call(func() { DefaultResidentSpawner(cover96Ctx(), zero96[string]()) })       // supervisor.go:35
+	cover96Call(func() { DefaultSpawner(cover96Ctx(), zero96[string]()) })               // supervisor.go:19
+	cover96Call(func() { ServeSocketPath(zero96[string]()) })                            // server.go:598
+	cover96Call(func() { ServeSocketPathResident(zero96[string]()) })                    // resident_server.go:387
+	cover96Call(func() { installDefaultEgressObserver(zero96[*NetMediator]()) })         // egress_audit.go:103
+	cover96Call(func() { postWorkerEgressAudit(zero96[egressAuditJob](), time.Time{}) }) // egress_audit.go:211
+	cover96Call(func() { workerEnvironment(context.Background()) })                      // supervisor.go:49
+	cover96Call(func() { writeFrame(zero96[io.Writer](), zero96[Envelope]()) })          // codec.go:12
 }
 
 func TestCoverage96ErrorBranches(t *testing.T) {

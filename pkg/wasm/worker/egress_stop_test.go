@@ -283,29 +283,257 @@ func TestStopRefusesNewEgressAndRecordsIt(t *testing.T) {
 	}
 }
 
-// A dial that was already under way when the worker stopped is closed and
-// refused once it connects: it is not admitted after the stop.
-func TestStopRefusesADialAlreadyUnderWay(t *testing.T) {
+// #2315 review (P3-B): a dial already under way when the worker stops is
+// cut and refused, and its refusal is recorded before refuseNewEgress
+// returns, so the drain after it writes it. A dial still out after
+// workerStopDialWait is counted (worker_stopped) instead, and records
+// nothing when it comes back. None is admitted, and a direct dial does not
+// reach its destination once the stop began.
+func TestStopCutsADialAlreadyUnderWay(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// held: where the dial waits. "check": its connect check, before
+		// connect(2), which the stop's cancel does not end. "proxy": the
+		// operator proxy's answer to its CONNECT, which the cancel ends.
+		held string
+		// back: the dial is let go while the stop waits for it; else after.
+		back                  bool
+		wantRecorded, counted int
+	}{
+		{name: "a direct dial let go while the stop waits", held: "check", back: true, wantRecorded: 1},
+		{name: "a direct dial still out after the wait", held: "check", counted: 1},
+		{name: "a proxied dial the stop cancels", held: "proxy", wantRecorded: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stopDrainState(t)
+			backend, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer backend.Close()
+			var accepted atomic.Int32
+			go func() {
+				for {
+					c, err := backend.Accept()
+					if err != nil {
+						return
+					}
+					accepted.Add(1)
+					_ = c.Close()
+				}
+			}()
+			entered, release := make(chan struct{}), make(chan struct{})
+			var first sync.Once
+			hold := func() {
+				waits := false
+				first.Do(func() { waits = true; close(entered) })
+				if waits {
+					<-release
+				}
+			}
+			var released sync.Once
+			let := func() { released.Do(func() { close(release) }) }
+			defer let()
+			m := newNetMediator()
+			addr, sb := backend.Addr().String(), "sb-1"
+			if tc.held == "proxy" {
+				m.upstream = connectProxyHook(t, addr, hold)
+				m.SetPolicy(sb, mustPolicy(t, []string{"pypi.org"}, nil))
+				addr = "pypi.org:443"
+			} else {
+				prev := nodeCheck
+				// Only the dial's own check waits: a connection that is
+				// admitted is checked again (track), and that must return,
+				// so a mediator that lets the dial through fails the test
+				// instead of hanging it.
+				nodeCheck = func(netip.AddrPort) error { hold(); return nil }
+				t.Cleanup(func() { nodeCheck = prev })
+			}
+			var mu sync.Mutex
+			var denials []string
+			m.SetEgressDenialObserver(func(_, _, _, reason string) { mu.Lock(); denials = append(denials, reason); mu.Unlock() })
+			var made atomic.Bool
+			m.SetEgressObserver(func(string, string, string) { made.Store(true) })
+			dropped := workerEgressDropped.Load()
+			errc := make(chan error, 1)
+			go func() {
+				conn, err := m.DialContext(context.Background(), sb, "tcp", addr)
+				if conn != nil {
+					_ = conn.Close()
+				}
+				errc <- err
+			}()
+			<-entered
+			before := accepted.Load()
+			if tc.back {
+				refused := make(chan struct{})
+				go func() { m.refuseNewEgress(); close(refused) }()
+				waitFor(t, "the stop to begin", m.stopping.Load)
+				let()
+				<-refused
+			} else {
+				m.refuseNewEgress()
+			}
+			// A second stop does nothing more: the dials are counted once.
+			m.refuseNewEgress()
+			mu.Lock()
+			recorded := len(denials)
+			mu.Unlock()
+			let()
+			err = <-errc
+			var denied *wasmengine.EgressDeniedError
+			if !errors.As(err, &denied) || denied.Reason != reasonWorkerStopping {
+				t.Fatalf("the dial under way = %v, want a worker_stopping denial", err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if recorded != tc.wantRecorded || len(denials) != tc.wantRecorded || made.Load() {
+				t.Fatalf("recorded %d by the stop's end, %d in all (%v), made=%v: want %d, none made",
+					recorded, len(denials), denials, made.Load(), tc.wantRecorded)
+			}
+			for _, r := range denials {
+				if r != reasonWorkerStopping {
+					t.Fatalf("recorded %v, want worker_stopping", denials)
+				}
+			}
+			if d := workerEgressDropped.Load() - dropped; d != int64(tc.counted) {
+				t.Fatalf("counted %d as lost, want %d", d, tc.counted)
+			}
+			if tc.held == "check" {
+				// Give a connect that slipped through time to land.
+				time.Sleep(20 * time.Millisecond)
+				if n := accepted.Load() - before; n != 0 {
+					t.Fatalf("the destination saw %d connections after the stop began, want 0", n)
+				}
+			}
+			m.connMu.Lock()
+			defer m.connMu.Unlock()
+			if len(m.conns) != 0 {
+				t.Fatalf("the refused connection is still tracked: %v", m.conns)
+			}
+		})
+	}
+}
+
+// stoppedDial decides what a dial that comes back after the stop began
+// records. Each way a dial can come back, on its own.
+func TestStoppedDialRecords(t *testing.T) {
+	failed := errors.New("connection refused")
+	for _, tc := range []struct {
+		name    string
+		counted bool // the stop counted the dials still out
+		cut     bool // the stop cancelled this one
+		conn    bool // it connected
+		err     error
+		// want is the reason recorded, "" for none; wantErr the error
+		// returned, nil for a worker_stopping denial.
+		want    string
+		wantErr error
+	}{
+		{name: "it connected", conn: true, want: reasonWorkerStopping},
+		{name: "the stop cancelled it", cut: true, err: context.Canceled, want: reasonWorkerStopping},
+		{name: "its connect check saw the stop", err: errDialStopping, want: reasonWorkerStopping},
+		{name: "the policy refused it", err: &wasmengine.EgressDeniedError{Host: "10.0.0.1", Port: 443, Reason: reasonBlockedIP}, want: reasonBlockedIP},
+		{name: "it failed on its own", err: failed, wantErr: failed},
+		{name: "the stop counted it", counted: true, conn: true},
+		{name: "the stop counted it, and it was cut", counted: true, cut: true, err: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newNetMediator()
+			m.stopping.Store(true)
+			m.dialsCounted = tc.counted
+			var got []string
+			m.SetEgressDenialObserver(func(_, _, _, reason string) { got = append(got, reason) })
+			d := &dialUnderWay{cancel: func() {}}
+			d.cut.Store(tc.cut)
+			var conn, peer net.Conn
+			if tc.conn {
+				conn, peer = net.Pipe()
+				defer peer.Close()
+			}
+			err := m.stoppedDial(d, conn, tc.err, "sb-1", "tcp", "10.0.0.1:443")
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("returned %v, want %v", err, tc.wantErr)
+				}
+			} else {
+				var denied *wasmengine.EgressDeniedError
+				wantReason := reasonWorkerStopping
+				if tc.want != "" {
+					wantReason = tc.want
+				}
+				if !errors.As(err, &denied) || denied.Reason != wantReason {
+					t.Fatalf("returned %v, want a %s denial", err, wantReason)
+				}
+			}
+			if tc.want == "" && len(got) != 0 || tc.want != "" && (len(got) != 1 || got[0] != tc.want) {
+				t.Fatalf("recorded %v, want %q", got, tc.want)
+			}
+			if conn != nil {
+				// net.Pipe answers ErrClosedPipe once closed.
+				if derr := conn.SetDeadline(time.Time{}); !errors.Is(derr, io.ErrClosedPipe) {
+					t.Fatalf("the connection is still open (%v)", derr)
+				}
+			}
+		})
+	}
+}
+
+// stopControl is the last check before connect(2): once the worker is
+// stopping it refuses, so a dial whose earlier checks ran across the stop
+// sends no SYN. The stop's cancel cannot do that: net.Dialer does not look
+// at its context between Control and the connect. A loopback test cannot
+// see a SYN that was sent and then reset, so the check is tested here.
+func TestStopControlRefusesOnceStopping(t *testing.T) {
+	inner := errors.New("the guard's refusal")
+	for _, tc := range []struct {
+		name     string
+		stopping bool
+		guard    error
+		want     error
+	}{
+		{name: "not stopping", want: nil},
+		{name: "stopping", stopping: true, want: errDialStopping},
+		{name: "the guard refuses first", stopping: true, guard: inner, want: inner},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newNetMediator()
+			m.stopping.Store(tc.stopping)
+			err := m.stopControl(func(string, string, syscall.RawConn) error { return tc.guard })("tcp4", "127.0.0.1:1", nil)
+			if !errors.Is(err, tc.want) || (tc.want == nil && err != nil) {
+				t.Fatalf("stopControl = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+// #2315 review (ZZ5): a dial whose connect check still runs when the last
+// write is over was counted before it, and never connects: the destination
+// sees nothing the audit trail does not.
+func TestStopDrainADialUnderWayAtTheLastWrite(t *testing.T) {
 	stopDrainState(t)
+	exits := standInWorkerExit(t)
 	backend, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer backend.Close()
+	var accepted atomic.Int32
 	go func() {
 		for {
 			c, err := backend.Accept()
 			if err != nil {
 				return
 			}
+			accepted.Add(1)
 			_ = c.Close()
 		}
 	}()
 	entered, release := make(chan struct{}), make(chan struct{})
+	var released sync.Once
+	let := func() { released.Do(func() { close(release) }) }
+	defer let()
 	prev := nodeCheck
-	// Only the dial's own check waits. A connection that is admitted is
-	// checked again (track), and that call must return, so a mediator that
-	// lets the dial through fails this test instead of hanging it.
 	var first sync.Once
 	nodeCheck = func(netip.AddrPort) error {
 		waits := false
@@ -316,34 +544,67 @@ func TestStopRefusesADialAlreadyUnderWay(t *testing.T) {
 		return nil
 	}
 	t.Cleanup(func() { nodeCheck = prev })
+	dir := filepath.Join(t.TempDir(), "audit")
+	t.Setenv("SB_EGRESS_ATTRIBUTION_ENABLED", "true")
+	t.Setenv("SB_AUDIT_INGEST_PORT", "")
+	t.Setenv("SB_AUDIT_SPILL_DIR", dir)
+	t.Setenv("SB_NODE_ID", "n-cut")
 	m := newNetMediator()
-	var denials []string
-	m.SetEgressDenialObserver(func(_, _, _, reason string) { denials = append(denials, reason) })
-	made := false
-	m.SetEgressObserver(func(string, string, string) { made = true })
-	errc := make(chan error, 1)
+	installDefaultEgressObserver(m, func(string) (egressAuditBinding, bool) {
+		return egressAuditBinding{capability: "cap-cut", incarnationID: "inc-cut"}, true
+	})
+	made := make(chan error, 1)
 	go func() {
-		conn, err := m.DialContext(context.Background(), "sb-1", "tcp", backend.Addr().String())
+		conn, err := m.DialContext(context.Background(), "sb-cut", "tcp", backend.Addr().String())
 		if conn != nil {
 			_ = conn.Close()
 		}
-		errc <- err
+		made <- err
 	}()
 	<-entered
-	m.refuseNewEgress() // the dial holds no lock while it connects
-	close(release)
-	err = <-errc
+	m.refuseNewEgress()
+	if err := drainWorkerEgress(); err != nil {
+		t.Fatalf("drain: %v", err)
+	}
+	let()
+	var dialErr error
+	deadline := time.After(10 * time.Second)
+	for dialErr == nil {
+		select {
+		case dialErr = <-made:
+			if dialErr == nil {
+				t.Fatal("the dial connected after the stop")
+			}
+		case <-deadline:
+			t.Fatal("the dial never came back")
+		case <-time.After(time.Millisecond):
+			if exits.n.Load() != 0 {
+				t.Fatal("the dial made a record after the last write: it was counted already")
+			}
+		}
+	}
 	var denied *wasmengine.EgressDeniedError
-	if !errors.As(err, &denied) || denied.Reason != reasonWorkerStopping {
-		t.Fatalf("the dial under way = %v, want a worker_stopping denial", err)
+	if !errors.As(dialErr, &denied) || denied.Reason != reasonWorkerStopping {
+		t.Fatalf("the dial = %v, want a worker_stopping denial", dialErr)
 	}
-	if made || len(denials) != 1 || denials[0] != reasonWorkerStopping {
-		t.Fatalf("recorded as made=%v, denials %v", made, denials)
+	time.Sleep(20 * time.Millisecond)
+	if n := accepted.Load(); n != 0 {
+		t.Fatalf("the destination saw %d connections, want 0", n)
 	}
-	m.connMu.Lock()
-	defer m.connMu.Unlock()
-	if len(m.conns) != 0 {
-		t.Fatalf("the refused connection is still tracked: %v", m.conns)
+	if n := exits.n.Load(); n != 0 {
+		t.Fatalf("%d records made after the last write began, want 0: the dial was counted", n)
+	}
+	var stopped int64
+	for _, rec := range readWorkerSpillRecords(t, dir) {
+		switch {
+		case rec.Reason == auditlog.LossWorkerStopped && rec.Kind == "gap":
+			stopped += rec.Dropped
+		default:
+			t.Fatalf("unexpected record %+v", rec)
+		}
+	}
+	if stopped != 1 {
+		t.Fatalf("worker_stopped counted %d on disk, want the 1 dial", stopped)
 	}
 }
 
@@ -933,7 +1194,7 @@ func TestStopDrainLastWriteTakesACountThatCameDuringIt(t *testing.T) {
 }
 
 // The stop's time budget (#2315): the grace sandboxd gives, and the parts
-// of the drain that must fit in it with room for the last write.
+// of the stop that must fit in it with room for the last write.
 func TestWorkerStopBudget(t *testing.T) {
 	if workerStopGrace != 250*time.Millisecond {
 		t.Fatalf("workerStopGrace = %v, want 250ms (the docs and runbook say so)", workerStopGrace)
@@ -941,8 +1202,82 @@ func TestWorkerStopBudget(t *testing.T) {
 	if StopPostWait != 100*time.Millisecond || workerStopSettle >= StopPostWait {
 		t.Fatalf("StopPostWait = %v, settle %v: want 100ms, with the settle inside it", StopPostWait, workerStopSettle)
 	}
-	if workerStopGrace-StopPostWait < 100*time.Millisecond {
-		t.Fatalf("%v left for the last write's fsync", workerStopGrace-StopPostWait)
+	if workerStopDialWait != 20*time.Millisecond {
+		t.Fatalf("workerStopDialWait = %v, want 20ms (the runbook says so)", workerStopDialWait)
+	}
+	if left := workerStopGrace - workerStopDialWait - StopPostWait; left < 100*time.Millisecond {
+		t.Fatalf("%v left for the last write's fsync", left)
+	}
+}
+
+// #2315 review (P3-A): a post's send time is read before its poster checks
+// draining, and the drain's start after it sets draining. So every post
+// out was sent before the drain began, and the drain's wait is a lower
+// bound on how long a post it spills was out.
+func TestStopDrainStartsAfterEveryPostOut(t *testing.T) {
+	t.Run("a drain that begins after the send time stops the post", func(t *testing.T) {
+		stopDrainState(t)
+		workerEgressIngestDown.Store(nil)
+		var posts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			posts.Add(1)
+			w.WriteHeader(http.StatusAccepted)
+		}))
+		defer srv.Close()
+		dir := t.TempDir()
+		spill := newWorkerEgressSpiller(dir, "n-clock")
+		workerEgressSpill.Store(spill)
+		prev := workerStopClock
+		// The drain begins right after the poster reads the send time.
+		workerStopClock = func() time.Time { workerEgressDraining.Store(true); return time.Now() }
+		t.Cleanup(func() { workerStopClock = prev })
+		postOrSpillWorkerEgress(egressAuditJob{port: strings.TrimPrefix(srv.URL, "http://127.0.0.1:"), capability: "cap", node: "n-clock",
+			spill: spill, sandboxID: "sb-clock", network: "tcp", address: "d.example:443"})
+		if n := posts.Load(); n != 0 {
+			t.Fatalf("%d posts went out after the drain began", n)
+		}
+		if err := spill.finish(); err != nil {
+			t.Fatal(err)
+		}
+		got := readWorkerSpillRecords(t, dir)
+		if len(got) != 1 || got[0].Posted {
+			t.Fatalf("spilled %+v, want the record once, not posted", got)
+		}
+	})
+	t.Run("the drain reads its start after it sets draining", func(t *testing.T) {
+		stopDrainState(t)
+		workerEgressSpill.Store(newWorkerEgressSpiller(t.TempDir(), "n-clock"))
+		prev := workerStopClock
+		var saw []bool
+		workerStopClock = func() time.Time { saw = append(saw, workerEgressDraining.Load()); return time.Now() }
+		t.Cleanup(func() { workerStopClock = prev })
+		if err := drainWorkerEgress(); err != nil {
+			t.Fatal(err)
+		}
+		if len(saw) == 0 || !saw[0] {
+			t.Fatalf("the drain read its start with draining %v, want set", saw)
+		}
+	})
+}
+
+// defaultWaitForWorkerExit is waitForWorkerExit as built, before any test
+// stands it in.
+var defaultWaitForWorkerExit = waitForWorkerExit
+
+// waitForWorkerExit as built never returns: a dial or a connection write
+// that makes a record after the last write began must not complete. The
+// goroutine stays blocked for the rest of the test binary, as the real
+// one does until the exit.
+func TestWaitForWorkerExitNeverReturns(t *testing.T) {
+	back := make(chan struct{})
+	go func() {
+		defaultWaitForWorkerExit()
+		close(back)
+	}()
+	select {
+	case <-back:
+		t.Fatal("waitForWorkerExit returned: a record after the last write would complete its dial")
+	case <-time.After(50 * time.Millisecond):
 	}
 }
 
