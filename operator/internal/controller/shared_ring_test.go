@@ -577,6 +577,8 @@ func TestSharedRingPastCacheListFails(t *testing.T) {
 func TestSharedRingRecordPassCarriesTheEdgeZoneCondition(t *testing.T) {
 	ctx := context.Background()
 	c := withSharedRing(controlOnlyCluster(), true)
+	// An edge domain needs role pins (#2268).
+	pinControlOnly(c)
 	c.Spec.Orchestrator.ControlOnly.EdgeDomain = "acme.aerol.cloud"
 	c.Spec.Orchestrator.ControlOnly.EdgeHostZones = []string{"lb.bank.example.com"}
 	r, _, cl := clusterRig(t, c)
