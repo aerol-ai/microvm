@@ -546,6 +546,11 @@ func TestWasmHostsThroughTheServer(t *testing.T) {
 	if err != nil || !slices.Equal(resp.GetHosts(), []string{"wasm_worker", "wasm_resident"}) {
 		t.Fatalf("hosts %v, %v", resp.GetHosts(), err)
 	}
+	// It starts no workerd, so it has no V8 mode to say: the agent must
+	// not read one into it.
+	if resp.IsolateJitless != nil {
+		t.Fatalf("a helper without workerd says isolate_jitless=%v", *resp.IsolateJitless)
+	}
 	// The fake kernel's stand-in never says it serves: the start fails and
 	// the group is killed.
 	_, err = hostClient(r).SpawnHost(callCtx(t), &rootdpb.SpawnHostRequest{Kind: rootdpb.HostKind_HOST_KIND_WASM_WORKER, Id: "sb-1",
