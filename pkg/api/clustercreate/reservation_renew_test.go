@@ -338,6 +338,56 @@ func TestRetractLostReservationFailures(t *testing.T) {
 		if stub.cancels != 0 {
 			t.Fatalf("%d cancels from a lost-reservation retract", stub.cancels)
 		}
+
+		// The local copy goes, but the leader does not take the placement
+		// delete: counted apart, as a retract the next reconcile finishes.
+		placed := &clusterStub{Noop: cluster.NewNoop("node-a", "http://node-a", ""), deleteErr: errors.New("raft delete failed")}
+		svc, _ = newCreateService(t, placed, true)
+		seedReservedPlacement(placed, "sb-lost-placement")
+		if _, err := svc.CreateSandboxWithID(context.Background(), models.CreateSandboxRequest{Image: "alpine:3.20"}, "sb-lost-placement"); err != nil {
+			t.Fatalf("CreateSandboxWithID: %v", err)
+		}
+		before = promoteRetractCount("delete_placement_failed")
+		retractLostReservation(context.Background(), svc, logger, "sb-lost-placement", "inc-sb-lost-placement")
+		if got := promoteRetractCount("delete_placement_failed") - before; got != 1 {
+			t.Fatalf("delete_placement_failed delta = %d, want 1", got)
+		}
+		if placed.deletes == 0 || placed.cancels != 0 {
+			t.Fatalf("deletes %d, cancels %d: want the placement delete tried and no cancel", placed.deletes, placed.cancels)
+		}
+	}
+}
+
+// A create whose own context ends while the hold waits for its next renew
+// stops the hold: no more renews, and no loss, since the leg fails on its
+// own context.
+func TestHoldReservationStopsWhenTheCreateEnds(t *testing.T) {
+	fastRenews(t, time.Minute)
+	c := &renewCluster{clusterStub: &clusterStub{Noop: cluster.NewNoop("node-a", "http://node-a", "")}}
+	ctx, cancel := context.WithCancel(context.Background())
+	lost := make(chan error, 1)
+	stop := holdReservation(ctx, c, quietLogger(), "sb-end", "inc-end", func(err error) { lost <- err })
+	cancel()
+	// Five renew periods before the join: a hold that waited for its
+	// timer rather than the create's end would send renews meanwhile.
+	time.Sleep(5 * 20 * time.Millisecond)
+	done := make(chan error, 1)
+	go func() { done <- stop() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("stop = %v, want nil: the create's own end is not a loss", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the hold did not stop when its create's context ended")
+	}
+	if n := len(c.calls()); n != 0 {
+		t.Fatalf("%d renews after the create's context ended before the first", n)
+	}
+	select {
+	case err := <-lost:
+		t.Fatalf("lost called: %v", err)
+	default:
 	}
 }
 

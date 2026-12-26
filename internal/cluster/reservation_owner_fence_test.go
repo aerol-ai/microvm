@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/hashicorp/raft"
+
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // fenceLog applies entries to one FSM, each at its own entry time, as the
@@ -134,6 +136,22 @@ func TestPlacementFSMReservationRenew(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("a renew whose row cannot be stored leaves the held capacity's expiry", func(t *testing.T) {
+		l := newFenceLog(t)
+		reserve := fenceReserve(id, "node-a", inc, expires)
+		// A spec puts the row's recovery part through the recovery store.
+		reserve.Spec = &models.CreateSandboxRequest{Image: "alpine:3.20"}
+		l.must(fenceT0, reserve)
+		var gets, puts int
+		l.fsm.recoveryStore = noIORecoveryStore{l.fsm.recoveryStore, &gets, &puts}
+		if err := l.apply(fenceT0+40, fenceRenew(id, "node-a", inc, fenceT0+160)); err == nil || !strings.Contains(err.Error(), "forced put failure") {
+			t.Fatalf("renew = %v, want the store's failure", err)
+		}
+		if claim := l.fsm.pendingReservationClaims[id]; claim.ExpiresUnix != expires {
+			t.Fatalf("pending claim expires %d after a renew that did not store, want %d", claim.ExpiresUnix, expires)
+		}
+	})
 
 	t.Run("a renew that names no sandbox or owner is refused", func(t *testing.T) {
 		l := newFenceLog(t)
