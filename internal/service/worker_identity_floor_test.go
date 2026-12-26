@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"expvar"
 	"log/slog"
 	"os"
@@ -305,6 +306,81 @@ func TestWorkerIdentityFloorRaise(t *testing.T) {
 			t.Fatalf("the log:\n%s", logs.String())
 		}
 	})
+	// The rename lands and only the folder's fsync fails (#2299): the file
+	// holds the new version, so the floor in memory follows it, never
+	// below it. Below it, the worker would take "none" that the file, read
+	// at its next start, refuses.
+	t.Run("the folder fsync fails after the rename", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), workerIdentityFloorName)
+		f := openWorkerIdentityFloor(path)
+		f.syncDir = func(*os.File) error { return errors.New("the folder's fsync failed") }
+		before := mapCount(workerFloorErrorsMetric(), workerFloorErrWrite)
+		if err := f.raise(3, sum("three")); !errors.Is(err, errRenamedNotSynced) {
+			t.Fatalf("raise = %v, want errRenamedNotSynced", err)
+		}
+		fl, read, err := f.state()
+		if want := sum("three"); readFloorFile(t, path) != 3 || !read || err == nil || fl.Version != 3 || !bytes.Equal(fl.ContentSHA256, want[:]) {
+			t.Fatalf("the file names %d; the floor %+v, read %v, err %v; want 3 in both", readFloorFile(t, path), fl, read, err)
+		}
+		if mapCount(workerFloorErrorsMetric(), workerFloorErrWrite) != before+1 {
+			t.Fatal("the write that did not finish was not counted")
+		}
+		a := &approvedIdentity{workerFloor: f}
+		if (&Service{}).workerMayUsePathFile(a) {
+			t.Fatal("the worker takes \"none\" over the floor its file names")
+		}
+		var logs bytes.Buffer
+		s := &Service{logger: slog.New(slog.NewTextHandler(&logs, nil))}
+		s.raiseWorkerFloor(a, identity.SignInApproval{Version: 4, ContentSHA256: sum("four")})
+		if line := logs.String(); !strings.Contains(line, "level=WARN") || !strings.Contains(line, "could not sync its folder") || strings.Contains(line, "could not write") || !strings.Contains(line, "version=4") {
+			t.Fatalf("the log:\n%s", line)
+		}
+		if fl, _, _ := f.state(); fl.Version != 4 || readFloorFile(t, path) != 4 {
+			t.Fatalf("after the second raise: the floor %d, the file %d", fl.Version, readFloorFile(t, path))
+		}
+	})
+	// A raise to the same version after such a write syncs the folder
+	// again, and only a sync that works clears the mark.
+	t.Run("a raise to the same version syncs the folder again", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), workerIdentityFloorName)
+		f := openWorkerIdentityFloor(path)
+		f.syncDir = func(*os.File) error { return errors.New("the folder's fsync failed") }
+		if err := f.raise(3, sum("three")); !errors.Is(err, errRenamedNotSynced) {
+			t.Fatalf("raise = %v, want errRenamedNotSynced", err)
+		}
+		var calls int
+		f.syncDir = syncFailsOnce(&calls)
+		before := mapCount(workerFloorErrorsMetric(), workerFloorErrWrite)
+		if err := f.raise(3, sum("three")); !errors.Is(err, errRenamedNotSynced) || calls != 1 {
+			t.Fatalf("raise = %v after %d syncs; want errRenamedNotSynced after 1", err, calls)
+		}
+		if _, _, err := f.state(); !errors.Is(err, errRenamedNotSynced) || mapCount(workerFloorErrorsMetric(), workerFloorErrWrite) != before+1 {
+			t.Fatalf("after a sync that failed: err %v, counted +%d", err, mapCount(workerFloorErrorsMetric(), workerFloorErrWrite)-before)
+		}
+		if err := f.raise(3, sum("three")); err != nil || calls != 2 {
+			t.Fatalf("raise = %v after %d syncs; want nil after 2", err, calls)
+		}
+		if fl, read, err := f.state(); err != nil || !read || fl.Version != 3 {
+			t.Fatalf("after the sync worked: the floor %+v, read %v, err %v", fl, read, err)
+		}
+		for _, v := range []uint64{3, 2} {
+			if err := f.raise(v, sum("three")); err != nil || calls != 2 {
+				t.Fatalf("raise(%d) = %v after %d syncs; want nil and no sync once clear", v, err, calls)
+			}
+		}
+	})
+}
+
+// syncFailsOnce is a folder fsync that fails its first call only; calls
+// counts the calls.
+func syncFailsOnce(calls *int) func(*os.File) error {
+	return func(*os.File) error {
+		*calls++
+		if *calls == 1 {
+			return errors.New("the folder's fsync failed again")
+		}
+		return nil
+	}
 }
 
 // The file sits next to the database; with no database path a worker

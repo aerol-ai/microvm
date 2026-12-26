@@ -1763,12 +1763,16 @@ The answer names the guard:
 | `secret` | The signer Secret changed while the reset ran | Run `show` again. |
 | `rate limit` | A reset ran on this node less than an hour ago | Wait until the time it prints. The same reset again is allowed. |
 | `rate limit file` | The node cannot read `identity-floor-reset.json` | See below. |
-| `floor file` | The worker cannot read its floor file | See step 4 of [Identity waiting](#identity-waiting). |
+| `floor file` | The worker cannot read its floor file, or could not start writing it (nothing was written) | See step 4 of [Identity waiting](#identity-waiting). For a write, check that the folder of `SB_DB_PATH` is writable and not full, then send the same reset again. |
 | `caller` | The call did not come from the node's operator | Run `sandboxd identity-floor` in the node's pod. |
 
-The reset answers 503 when the gateway's write of its signer Secret did
-not finish. The write may have landed anyway, its answer lost: run
-`show`. If the floor moved, the reset is done. If not, send the same
+The reset answers 503 when its write did not finish but may have
+landed. On a gateway, that is the write of its signer Secret, whose
+answer may have been lost. On a worker, the floor file was put in place,
+but the sync of its folder to disk failed: the file holds the new floor,
+and only a crash before the disk catches up could bring back the old
+one. Run `show`. If the floor moved, the reset is done; on a worker,
+also check the node's disk, which failed a sync. If not, send the same
 reset again (the rate limit allows it). The reset counts under
 `aerolvm_identity_floor_resets_total{key="failed"}`, and pages like a
 reset that was done: it may have landed.
@@ -1789,10 +1793,11 @@ When the alert fires:
 
 1. Find the ticket. The node's log line "the operator reset this node's
    identity floor" names it, and so does the `identity_approval` record
-   with the reason `floor:reset`. A reset whose signer Secret
-   write did not finish logs "the reset may have been written" and has
-   the reason `failed:floor reset`: run `show` to see whether the floor
-   moved, and handle it as a reset either way.
+   with the reason `floor:reset`. A reset whose write did not finish
+   (a gateway's signer Secret, or a worker's floor file) logs "the reset
+   may have been written" and has the reason `failed:floor reset`: run
+   `show` to see whether the floor moved, and handle it as a reset
+   either way.
 2. Match it to a planned restore. A reset with no ticket you know is a
    security incident: someone with exec into the node's pod weakened
    the guard. On a gateway, the reset alone puts no file in use: tell

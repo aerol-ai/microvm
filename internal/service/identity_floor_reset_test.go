@@ -547,6 +547,101 @@ func TestIdentityFloorResetWorker(t *testing.T) {
 			t.Fatal("the worker still waits after its floor moved to 0")
 		}
 	})
+	// #2299: the reset's write of the floor file renamed it into place,
+	// and only the folder's fsync failed. The file moved, so the answer is
+	// the 503 that says the reset may have been written, never "nothing
+	// was reset"; show gives the new floor; it counts as failed, which
+	// pages, with its record and WARN line. The same reset sent again
+	// answers Again and writes nothing.
+	t.Run("the rename lands, the folder fsync fails", func(t *testing.T) {
+		rc, wk, _, path := stuckWorker(t)
+		req := workerReset(t, rc, wk)
+		a := rc.worker.gatewaySigning.approved.Load()
+		a.workerFloor.syncDir = func(*os.File) error { return errors.New("the folder's fsync failed") }
+		failed, refused, done := resetsCounted(floorResetFailedKey), resetsCounted(floorResetRefusedKey), resetsCounted(floorResetDone)
+		_, err := rc.worker.ResetIdentityFloor(gatewayOperatorCtx(), req)
+		recs := floorResetRecords(rc.worker.secretAudit.(*approvalSink))
+		unclearWrite(t, err, recs)
+		if !strings.Contains(err.Error(), path) || !strings.Contains(recs[len(recs)-1].Ref, "node=worker/wkr-1") {
+			t.Fatalf("reset = %v; records %+v", err, recs)
+		}
+		unclearWriteLogged(t, wk.logs.String(), "floor file", req.Ticket)
+		if readFloorFile(t, path) != 1 {
+			t.Fatalf("the floor file names %d, want 1: the rename landed", readFloorFile(t, path))
+		}
+		if view, err := rc.worker.IdentityFloor(gatewayOperatorCtx()); err != nil || view.Floor != one {
+			t.Fatalf("show = %+v, %v; want the floor %s, as the file", view, err, one)
+		}
+		if resetsCounted(floorResetFailedKey) != failed+1 || resetsCounted(floorResetRefusedKey) != refused || resetsCounted(floorResetDone) != done {
+			t.Fatalf("failed +%d, refused +%d, done +%d; want +1, 0, 0", resetsCounted(floorResetFailedKey)-failed,
+				resetsCounted(floorResetRefusedKey)-refused, resetsCounted(floorResetDone)-done)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The same reset again syncs the folder before it says Again: a
+		// sync that fails is still unclear, and one that works is Again.
+		var calls int
+		a.workerFloor.syncDir = syncFailsOnce(&calls)
+		_, err = rc.worker.ResetIdentityFloor(gatewayOperatorCtx(), req)
+		if !errors.Is(err, ErrIdentityFloorResetUnavailable) || !strings.Contains(err.Error(), "fsync failed again") || calls != 1 || resetsCounted(floorResetFailedKey) != failed+2 {
+			t.Fatalf("the same reset again, its sync failing = %v after %d syncs, failed +%d; want unclear, 1, +2", err, calls, resetsCounted(floorResetFailedKey)-failed)
+		}
+		for i := range 2 {
+			out, err := rc.worker.ResetIdentityFloor(gatewayOperatorCtx(), req)
+			if err != nil || !out.Again || calls != 2 || resetsCounted(floorResetDone) != done || resetsCounted(floorResetFailedKey) != failed+2 {
+				t.Fatalf("the same reset again (%d) = %+v, %v after %d syncs; want Again after 2", i, out, err, calls)
+			}
+		}
+		if _, _, err := a.workerFloor.state(); err != nil {
+			t.Fatalf("after the sync worked the floor still says %v", err)
+		}
+		if again, err := os.Stat(path); err != nil || !os.SameFile(info, again) {
+			t.Fatal("the same reset again wrote the file")
+		}
+		wk.pass(ctx)
+		if wk.w.Waiting() || inForce(wk) != "One" {
+			t.Fatalf("after the reset the worker uses %q", inForce(wk))
+		}
+	})
+	// A write that fails before the rename wrote nothing: 409 (floor
+	// file), "nothing was reset", counted as refused, not failed.
+	t.Run("the temp file cannot be written", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root writes into a read-only folder")
+		}
+		rc, wk, _, path := stuckWorker(t)
+		req := workerReset(t, rc, wk)
+		a := rc.worker.gatewaySigning.approved.Load()
+		// The floor file in a folder of its own, made read-only: the
+		// rate-limit file, next to the database, is still written.
+		dir := t.TempDir()
+		moved := filepath.Join(dir, workerIdentityFloorName)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(moved, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		a.workerFloor = openWorkerIdentityFloor(moved)
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+		failed, refused := resetsCounted(floorResetFailedKey), resetsCounted(floorResetRefusedKey)
+		_, err = rc.worker.ResetIdentityFloor(gatewayOperatorCtx(), req)
+		if !errors.Is(err, ErrIdentityFloorResetRefused) || !strings.Contains(err.Error(), "(floor file)") || !strings.Contains(err.Error(), "nothing was reset") {
+			t.Fatalf("reset = %v, want refused on the floor file", err)
+		}
+		if readFloorFile(t, moved) != 2 || resetsCounted(floorResetRefusedKey) != refused+1 || resetsCounted(floorResetFailedKey) != failed {
+			t.Fatalf("the file names %d; refused +%d, failed +%d", readFloorFile(t, moved), resetsCounted(floorResetRefusedKey)-refused, resetsCounted(floorResetFailedKey)-failed)
+		}
+		if view, err := rc.worker.IdentityFloor(gatewayOperatorCtx()); err != nil || view.Floor != "2:"+sumHex(identityDoc("Two")) {
+			t.Fatalf("show = %+v, %v; want the floor as it was", view, err)
+		}
+	})
 	t.Run("gateways that disagree", func(t *testing.T) {
 		rc := newRemoteCell(t)
 		path := rc.withWorkerDisk()
@@ -685,6 +780,7 @@ func TestIdentityFloorResetSecretChangedUnderIt(t *testing.T) {
 				if resetsCounted(floorResetFailedKey) != failed+1 {
 					t.Fatalf("failed resets +%d, want +1", resetsCounted(floorResetFailedKey)-failed)
 				}
+				unclearWriteLogged(t, g2.logs.String(), "signer Secret", req.Ticket)
 				tc.retry(t, rc, g2, req)
 			} else if resetsCounted(floorResetFailedKey) != failed {
 				t.Fatal("a refused reset was counted as failed")
@@ -693,8 +789,21 @@ func TestIdentityFloorResetSecretChangedUnderIt(t *testing.T) {
 	}
 }
 
-// unclearWrite checks a reset whose Secret write did not finish: a 503
-// that says the reset may have been written, never that nothing was.
+// unclearWriteLogged checks the node's WARN line of a reset whose write
+// of what (the signer Secret, the floor file) did not finish: it says the
+// reset may have been written and names the ticket, never that nothing
+// was reset (#2303).
+func unclearWriteLogged(t *testing.T, logs, what, ticket string) {
+	t.Helper()
+	line := logLineWith(logs, "identity floor reset")
+	if !strings.Contains(line, what) || !strings.Contains(line, "level=WARN") || !strings.Contains(line, "may have been written") ||
+		!strings.Contains(line, "run show") || !strings.Contains(line, "ticket="+ticket) || strings.Contains(line, "nothing was reset") {
+		t.Fatalf("the reset's log line is %q, want a WARN that the reset of the %s may have been written:\n%s", line, what, logs)
+	}
+}
+
+// unclearWrite checks a reset whose write did not finish: a 503 that says
+// the reset may have been written, never that nothing was.
 func unclearWrite(t *testing.T, err error, recs []SecretAuditEvent) {
 	t.Helper()
 	if !errors.Is(err, ErrIdentityFloorResetUnavailable) || recs[len(recs)-1].Reason != "failed:floor reset" {
@@ -918,6 +1027,34 @@ func TestWorkerIdentityFloorReset(t *testing.T) {
 	}
 	if err := openWorkerIdentityFloor(bad).reset(fl(1, "one"), fl(0, "")); err == nil || !strings.Contains(err.Error(), bad) {
 		t.Fatalf("reset of a file it cannot read = %v", err)
+	}
+
+	// #2299: a write whose rename landed moved the file, and the floor
+	// follows it; one that failed before the rename moved neither.
+	if err := f.raise(2, sha256.Sum256([]byte("two"))); err != nil {
+		t.Fatal(err)
+	}
+	f.syncDir = func(*os.File) error { return errors.New("the folder's fsync failed") }
+	if err := f.reset(fl(2, "two"), fl(1, "one")); !errors.Is(err, errRenamedNotSynced) {
+		t.Fatalf("reset with the folder's fsync failing = %v, want errRenamedNotSynced", err)
+	}
+	if got, read, _ := f.current(); readFloorFile(t, path) != 1 || !read || got.Version != 1 || !bytes.Equal(got.ContentSHA256, fl(1, "one").ContentSHA256) {
+		t.Fatalf("after the rename landed: the file names %d, the node %+v", readFloorFile(t, path), got)
+	}
+	f.syncDir = nil
+	if os.Geteuid() == 0 {
+		t.Skip("root writes into a read-only folder")
+	}
+	dir := filepath.Dir(path)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if err := f.reset(fl(1, "one"), fl(0, "")); err == nil || errors.Is(err, errRenamedNotSynced) {
+		t.Fatalf("reset that cannot make its temp file = %v, want an error before the rename", err)
+	}
+	if got, _, _ := f.current(); readFloorFile(t, path) != 1 || got.Version != 1 {
+		t.Fatalf("a write that failed before the rename moved the floor: the file %d, the node %d", readFloorFile(t, path), got.Version)
 	}
 }
 
