@@ -40,7 +40,11 @@ import (
 // close reads both again under it, after the strict read. A step that ran
 // in between and changed the hold (a delete closes it in the transaction
 // that deletes the row; a reset's confirm writes it again as pending; the
-// admin's keep or delete ends it) is seen, and the close leaves the hold.
+// admin's keep or delete ends it; the release pass writes another reason
+// on it) is seen, and the close leaves the hold. The keep and the reason
+// write take no lifecycle lock, so either can also land after the re-read
+// under it: the release then matches the hold's state, cell id and reason
+// (#2296), and ends nothing.
 // A step that failed half way left the hold and the row as they were, and
 // the release rests on a strict read that was true when it was taken: the
 // same as a cell change that lands just after a read under the lock. The
@@ -169,8 +173,9 @@ func strictHoldPlacements(ctx context.Context, c cluster.Client, holds []store.R
 // under gen and of h's lifetime, and the row is still that lifetime. Each
 // path that ends the copy (a user's or the admin's delete, the lifetime
 // timer) takes the same lock, so none can end it between the re-read and
-// the release. done is false when anything changed or strict does not show
-// the copy here.
+// the release; the admin's keep and the release pass's reason write do
+// not, and the release matches the reason so neither is overrun. done is
+// false when anything changed or strict does not show the copy here.
 //
 // It does not wait for the lock: while another step holds it, the hold
 // stays as it is and the next pass looks again (tryReconcileLock). The pass
@@ -203,9 +208,14 @@ func (s *Service) closePlacedUnprovenHold(ctx context.Context, gen string, h sto
 	if !placesCopy(strict, s.Cluster().SelfNodeID(), h.IncarnationID) {
 		return false, nil
 	}
-	// The admin's keep may have ended it since the re-read (it takes no
-	// lifecycle lock); then this release finds nothing and counts nothing.
-	n, err := s.store.ReleaseRestoreHolds(ctx, gen, map[string]string{h.SandboxID: store.RestoreHoldReleasedPlaced})
+	// Two steps can change the hold since the re-read, as neither takes the
+	// lifecycle lock: the admin's keep may have ended it, and the release
+	// pass may have written another reason on it (SetRestoreHoldReasons).
+	// So the release matches the reason too (#2296): it ends only a hold
+	// that is still unproven, and otherwise finds nothing and counts
+	// nothing. A hold with another reason is not the hold the re-read
+	// checked; the pass that owns that reason decides it.
+	n, err := s.store.ReleaseRestoreHoldsHeldAs(ctx, gen, store.RestoreHoldUnproven, map[string]string{h.SandboxID: store.RestoreHoldReleasedPlaced})
 	if err != nil || n == 0 {
 		return false, err
 	}
