@@ -196,7 +196,10 @@ func main() {
 		return
 	}
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{}))
+	// At INFO until daemon.Run reads SB_LOG_LEVEL. The egress gateway below
+	// never runs Run, so it stays at INFO: its debug lines name every
+	// destination a sandbox dials, and they get their own review first.
+	logger := daemon.NewLogger(os.Stdout)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
