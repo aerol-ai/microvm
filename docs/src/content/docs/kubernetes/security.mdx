@@ -22,6 +22,7 @@ The full record is the chart's **evidence pack**, [`EVIDENCE.md`](https://github
 | Worker: `agent` with `privilegeMode: split` | uid 65531 | None: no capabilities, read-only root, `RuntimeDefault` seccomp | None |
 | Worker: `split-folders` (first, split only) | root | `CAP_CHOWN` only, read-only root, `RuntimeDefault` seccomp | None |
 | Worker: `workerd` (first, split with V8 isolates) | root | None: no capabilities, read-only root, `RuntimeDefault` seccomp | None |
+| Worker: `spill-root` (first, split with WASM) | uid 65531 | None: no capabilities, read-only root, `RuntimeDefault` seccomp | None |
 
 Servers, gateways and the operator run under the `restricted` Pod Security level. The worker pod's `runtime` and `agent` containers are the one exception. With [privilege mode split](#privilege-mode), only `runtime` is.
 
@@ -93,7 +94,7 @@ With `privilegeMode: split`, the default for a new install from v0.7.9, the `age
 
 The helper ships in the `aerolvm` image with a signature. The `agent` copies it to a folder the `runtime` container reads. The `runtime` container runs it only when a release key built into the `aerolvm-runtime` image signed it, and never an older one than it runs now.
 
-No root process writes in a folder the `agent` can write. The `runtime` and `egress` containers, which start as root, mount the folders the `agent` writes read only, or not at all. The one exception is a shared folder that belongs to root: the `agent` writes only in a folder of its own inside it. The egress gateway's control socket sits in a folder of the `egress` container's own, which the `agent` can read but not write. A short first container, `split-folders`, sets those owners before anything else starts.
+No root process writes in a folder the `agent` can write. The `runtime` and `egress` containers, which start as root, mount the folders the `agent` writes read only, or not at all. There are two exceptions. One is a shared folder that belongs to root: the `agent` writes only in a folder of its own inside it. The other, with WASM on, is the WASM workers' audit spill folder ([below](#wasm-and-v8-isolates-in-split)). The egress gateway's control socket sits in a folder of the `egress` container's own, which the `agent` can read but not write. A short first container, `split-folders`, sets those owners before anything else starts.
 
 The chart's default, `privilegeMode: auto`, picks the mode:
 
@@ -125,6 +126,7 @@ Split does run the container warm pool, the kubectl API's warm pools, and gVisor
 Split runs [WASM](/wasm-sandbox/) and [V8 isolate](/isolate-sandbox/) sandboxes. Turn them on as in single mode, with `worker.wasm.enabled` and `worker.isolate.enabled`. The root helper starts their processes in the `runtime` container, as it does on a VM:
 
 - **WASM.** Each worker runs as its own user (uid 61000), with no groups and a system call filter. The `agent` talks to it over a socket in a folder that only root and the `agent` can enter. The `agent` joins the workers' group (61000), because it shares each sandbox's files with its worker that way.
+- **WASM audit spill folder.** A worker keeps the egress records it cannot post in a spill folder of its own, and `sandboxd` adds them to the audit log later. These folders sit in one folder of the `agent`'s state volume, `audit/wasm-spill`. The `runtime` container mounts that one folder, read-write, and nothing else of the volume. The helper only opens a worker's folder there, without following a link, and only when the folder above it belongs to the `agent` alone. It writes nothing there. A first container, `spill-root`, makes the folder as the `agent` (uid 65531, no capabilities) before the pod's other containers start. It stops the pod if the folder is a link, or does not belong to the `agent` alone. The folder sits beside the database, so with WASM on in split the chart refuses `worker.extraEnv.SB_DB_PATH` outside `/var/lib/sandboxd`, where it makes and mounts the folder. The `spill-root` container runs the `aerolvm` image as the `agent`'s uid, so it gets the image's groups for that uid, as the `setup` container does. It mounts only the `agent`'s state volume, where those groups add nothing.
 - **V8 isolates.** The helper builds each group's jail and runs `workerd` in it, never unjailed. A first container, `workerd`, copies `workerd` from the `aerolvm` image into a folder of root's that only `runtime` reads. The `agent` never sees that folder.
 
 These processes live in the `runtime` container, so they keep running when the `agent` restarts, and the next `agent` takes them over. No process namespace is shared.

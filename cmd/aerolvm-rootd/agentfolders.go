@@ -55,6 +55,13 @@ func agentFoldersCode(args []string, getenv func(string) string, stderr io.Write
 	for _, e := range res.CacheErrors {
 		log.Warn("left a WASM compile cache privilege mode single made; its workers compile without it", "error", e)
 	}
+	if res.SpillFolders > 0 || res.SpillFiles > 0 || res.SpillLeft > 0 {
+		log.Info("gave the WASM audit spill folders privilege mode single left split's layout; the drain reads them now",
+			"folders", res.SpillFolders, "files", res.SpillFiles, "left_as_they_were", res.SpillLeft, "spill_root", f.WasmSpillRoot)
+	}
+	for _, e := range res.SpillErrors {
+		log.Warn("left a WASM audit spill folder privilege mode single made; its records wait for the next start", "error", e)
+	}
 	// Quiet once there is nothing left to move: this runs at every start.
 	if res.Changed > 0 || res.SkippedLinks > 0 {
 		log.Info("gave root's files in the agent's folders to the agent", "uid", f.UID, "gid", f.GID,
