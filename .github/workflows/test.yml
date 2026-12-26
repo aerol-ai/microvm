@@ -925,6 +925,7 @@ jobs:
           "$RUNNER_TEMP/caddy" list-modules | grep -qx 'layer4.handlers.aerolvm_route'
           "$RUNNER_TEMP/caddy" list-modules | grep -qx 'admin.api.aerolvm_l4_route'
           "$RUNNER_TEMP/caddy" list-modules | grep -qx 'admin.api.aerolvm_tls_pairs'
+          "$RUNNER_TEMP/caddy" list-modules | grep -qx 'layer4.handlers.aerolvm_limit'
           "$RUNNER_TEMP/caddy" version
           go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 -mode=binary -scan module "$RUNNER_TEMP/caddy"
 

@@ -131,6 +131,8 @@ func caddyBuilders(p caddyPins) map[string][]string {
 			"list-modules | grep -qx 'layer4.handlers.aerolvm_route'",
 			// sandboxd asks it before a certificate reload (pkg/caddy cert_reload.go).
 			"list-modules | grep -qx 'admin.api.aerolvm_tls_pairs'",
+			// The BYOC link routers' per-source limit (caddymod l4limit.go).
+			"list-modules | grep -qx 'layer4.handlers.aerolvm_limit'",
 			`version | grep -q '^` + strings.ReplaceAll(v, ".", `\.`) + ` '`,
 		},
 		"integration-tests/lib/build.sh": {
@@ -154,6 +156,7 @@ func caddyBuilders(p caddyPins) map[string][]string {
 		".github/workflows/test.yml": {
 			caddyBuildCall + `"$RUNNER_TEMP/caddy"`,
 			"list-modules | grep -qx 'layer4.handlers.aerolvm_route'",
+			"list-modules | grep -qx 'layer4.handlers.aerolvm_limit'",
 		},
 		"internal/service/testfixtures/caddyfx/xcaddy.go": {
 			`const caddyVersion = "` + v + `"`,
