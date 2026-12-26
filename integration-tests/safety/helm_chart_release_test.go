@@ -93,15 +93,23 @@ func TestReleaseWorkflowPublishesHelmChart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pin := regexp.MustCompile(`https://get\.helm\.sh/helm-(v[0-9.]+)-linux-amd64\.tar\.gz\n\s*echo "([0-9a-f]{64})  helm\.tgz"`)
-	rel, test := pin.FindStringSubmatch(runs.String()), pin.FindStringSubmatch(string(ci))
-	switch {
-	case rel == nil:
+	// Every Helm test.yml downloads, in any job, so a bump that misses one
+	// copy fails here: each download must be in the pinned form this reads.
+	pin := regexp.MustCompile(`https://get\.helm\.sh/helm-(v[0-9.]+)-linux-amd64\.tar\.gz\n\s*echo "([0-9a-f]{64})  (?:\$RUNNER_TEMP/)?helm\.tgz"`)
+	rel, tests := pin.FindStringSubmatch(runs.String()), pin.FindAllStringSubmatch(string(ci), -1)
+	if rel == nil {
 		t.Error("the chart job does not install a checksum-pinned Helm")
-	case test == nil:
+	}
+	if len(tests) == 0 {
 		t.Error("test.yml no longer installs a checksum-pinned Helm")
-	case rel[1] != test[1] || rel[2] != test[2]:
-		t.Errorf("release.yml packages with Helm %s (%s), test.yml checks the chart with %s (%s)", rel[1], rel[2], test[1], test[2])
+	}
+	if n := strings.Count(string(ci), "https://get.helm.sh/helm-"); n != len(tests) {
+		t.Errorf("test.yml downloads Helm %d times, %d of them in the pinned form (a URL, then its sha256 line for helm.tgz)", n, len(tests))
+	}
+	for _, test := range tests {
+		if rel != nil && (rel[1] != test[1] || rel[2] != test[2]) {
+			t.Errorf("release.yml packages with Helm %s (%s), test.yml checks the chart with %s (%s)", rel[1], rel[2], test[1], test[2])
+		}
 	}
 
 	// The guide's chart reference is the one the job publishes.
@@ -276,16 +284,18 @@ func TestReleaseChartNamesTheImagesByDigest(t *testing.T) {
 	}
 }
 
-// The published chart's default for the servers-only upgrade's floor,
-// cluster.orchestrator.controlOnly.upgradeFromMin, is its release's
-// upgrade_from_min (#2343), so a `helm upgrade` to it needs no hand copy
-// from release.json. The chart job takes the release.json the release job
-// made, checked against the checksums.txt that job handed sign-release,
-// and writes the value into values.yaml before it packages. This runs that
-// step on a copy of the chart with the release.json cmd/releasemeta makes
-// for this tree, then packages the copy as the release does: the packaged
-// chart's default is release.json's upgrade_from_min, an orchestrator-only
-// cell renders it, and an explicit --set still wins.
+// The published chart carries the servers-only upgrade's floor (#2343):
+// its release's upgrade_from_min, as the Chart.yaml annotation
+// aerolvm.io/upgrade-from-min. The chart job takes the release.json the
+// release job made, checked against the checksums.txt that job handed
+// sign-release, and writes the annotation before it packages. An
+// orchestrator-only cell renders it only when no floor is set and the cell
+// runs the chart's own release; otherwise nothing, so the operator starts
+// no upgrade. Not a values.yaml default: `helm upgrade --reuse-values`
+// keeps an older chart's values, so a newer release would get an older
+// floor. This runs the step on a copy of the chart with the release.json
+// cmd/releasemeta makes for this tree, packages the copy as the release
+// does, and renders it.
 func TestReleaseChartDefaultsUpgradeFromMin(t *testing.T) {
 	jobs, _ := readSigJobs(t)
 	chart := jobs["chart"]
@@ -317,8 +327,13 @@ func TestReleaseChartDefaultsUpgradeFromMin(t *testing.T) {
 	if gen < 0 || sum < 0 || gen > sum {
 		t.Fatalf("the release job must write release.json (step %d) before checksums.txt (step %d)", gen, sum)
 	}
+	// The default stays empty, so values an older chart left behind never
+	// carry a floor; the annotation is added only by the release.
 	if n := strings.Count(readRepoFile(t, "charts", "aerolvm", "values.yaml"), "\n      upgradeFromMin: \"\"\n"); n != 1 {
-		t.Fatalf("charts/aerolvm/values.yaml has %d lines `      upgradeFromMin: \"\"`; the release's step fills exactly one", n)
+		t.Fatalf("charts/aerolvm/values.yaml has %d lines `      upgradeFromMin: \"\"`; its default stays empty", n)
+	}
+	if c := readRepoFile(t, "charts", "aerolvm", "Chart.yaml"); strings.Contains(c, "\nannotations:") || strings.Contains(c, floorKey) {
+		t.Fatalf("charts/aerolvm/Chart.yaml has annotations; the release's step adds the block with %s, so it must change to add to one", floorKey)
 	}
 
 	bash, err := exec.LookPath("bash")
@@ -358,11 +373,17 @@ func TestReleaseChartDefaultsUpgradeFromMin(t *testing.T) {
 		t.Fatalf("cmd/releasemeta wrote upgrade_from_min %q", want)
 	}
 
-	valuesPath := filepath.Join(dir, "charts", "aerolvm", "values.yaml")
-	if err := os.CopyFS(filepath.Join(dir, "charts", "aerolvm"), os.DirFS(filepath.Join(repoRoot(t), "charts", "aerolvm"))); err != nil {
+	chartDir := filepath.Join(dir, "charts", "aerolvm")
+	chartPath := filepath.Join(chartDir, "Chart.yaml")
+	valuesPath := filepath.Join(chartDir, "values.yaml")
+	if err := os.CopyFS(chartDir, os.DirFS(filepath.Join(repoRoot(t), "charts", "aerolvm"))); err != nil {
 		t.Fatal(err)
 	}
-	pristine, err := os.ReadFile(valuesPath)
+	pristine, err := os.ReadFile(chartPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pristineValues, err := os.ReadFile(valuesPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,6 +407,15 @@ func TestReleaseChartDefaultsUpgradeFromMin(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	unchanged := func(name string, chartWant []byte) {
+		t.Helper()
+		if now, _ := os.ReadFile(chartPath); string(now) != string(chartWant) {
+			t.Fatalf("%s: the step changed Chart.yaml before it failed", name)
+		}
+		if now, _ := os.ReadFile(valuesPath); string(now) != string(pristineValues) {
+			t.Fatalf("%s: the step changed values.yaml", name)
+		}
+	}
 	// A floor that is not a release tag stops the step before it writes.
 	for _, tc := range []struct {
 		name string
@@ -396,7 +426,7 @@ func TestReleaseChartDefaultsUpgradeFromMin(t *testing.T) {
 		{"empty", "", false, "is not vMAJOR.MINOR.PATCH"},
 		{"no v", strings.TrimPrefix(want, "v"), false, "is not vMAJOR.MINOR.PATCH"},
 		{"a quote", want + `"`, false, "is not vMAJOR.MINOR.PATCH"},
-		{"a second line", want + "\n      upgradeFromMin: v0.0.1", false, "is not vMAJOR.MINOR.PATCH"},
+		{"a second line", want + "\n  " + floorKey + ": v0.0.1", false, "is not vMAJOR.MINOR.PATCH"},
 		{"null", nil, false, ""},
 		{"missing", nil, true, ""},
 	} {
@@ -405,9 +435,7 @@ func TestReleaseChartDefaultsUpgradeFromMin(t *testing.T) {
 		if err == nil || !strings.Contains(string(out), tc.msg) {
 			t.Errorf("%s: err %v, want a failure saying %q\n%s", tc.name, err, tc.msg, out)
 		}
-		if now, _ := os.ReadFile(valuesPath); string(now) != string(pristine) {
-			t.Fatalf("%s: the step changed values.yaml before it failed", tc.name)
-		}
+		unchanged(tc.name, pristine)
 	}
 	if err := os.Remove(relJSON); err != nil {
 		t.Fatal(err)
@@ -415,71 +443,139 @@ func TestReleaseChartDefaultsUpgradeFromMin(t *testing.T) {
 	if out, err := run(); err == nil {
 		t.Errorf("no release.json: the step passed\n%s", out)
 	}
-
 	if err := os.WriteFile(relJSON, relBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// A Chart.yaml that already has annotations, or names the key, is
+	// refused, not given a second block or a second floor.
+	block := "annotations:\n  " + floorKey + ": \"" + want + "\"\n"
+	for _, tc := range []struct{ name, extra string }{
+		{"an annotations block", "annotations:\n  example.com/x: \"y\"\n"},
+		{"the floor already there", block},
+		{"the key in a comment", "# " + floorKey + "\n"},
+	} {
+		doubled := append(slices.Clone(pristine), tc.extra...)
+		if err := os.WriteFile(chartPath, doubled, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := run(); err == nil || !strings.Contains(string(out), "already has annotations") {
+			t.Errorf("%s: err %v, want a refusal\n%s", tc.name, err, out)
+		}
+		unchanged(tc.name, doubled)
+	}
+	// A Chart.yaml with no newline at its end still gets a block of its own.
+	if err := os.WriteFile(chartPath, []byte(strings.TrimRight(string(pristine), "\n")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run(); err != nil {
+		t.Fatalf("no final newline: %v\n%s", err, out)
+	}
+	if now, _ := os.ReadFile(chartPath); string(now) != strings.TrimRight(string(pristine), "\n")+"\n"+block {
+		t.Fatalf("no final newline: Chart.yaml is\n%s", now)
+	}
+
+	if err := os.WriteFile(chartPath, pristine, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if out, err := run(); err != nil {
 		t.Fatalf("the floor step: %v\n%s", err, out)
 	}
-	floorOf := func(raw []byte) string {
-		t.Helper()
-		var v struct {
-			Cluster struct {
-				Orchestrator struct {
-					ControlOnly struct {
-						UpgradeFromMin string `yaml:"upgradeFromMin"`
-					} `yaml:"controlOnly"`
-				} `yaml:"orchestrator"`
-			} `yaml:"cluster"`
-		}
-		if err := yaml.Unmarshal(raw, &v); err != nil {
-			t.Fatal(err)
-		}
-		return v.Cluster.Orchestrator.ControlOnly.UpgradeFromMin
-	}
-	stamped, err := os.ReadFile(valuesPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := floorOf(stamped); got != want {
-		t.Fatalf("values.yaml upgradeFromMin = %q, want release.json's %q", got, want)
-	}
-	// Only that line changed.
-	if got, wantValues := string(stamped), strings.Replace(string(pristine), "\n      upgradeFromMin: \"\"\n", "\n      upgradeFromMin: \""+want+"\"\n", 1); got != wantValues {
-		t.Fatal("the floor step changed more of values.yaml than the upgradeFromMin line")
-	}
-	// A second run finds nothing to fill and says so.
-	if out, err := run(); err == nil || !strings.Contains(string(out), "exactly one line") {
+	// Only the block was added, at the end; values.yaml is untouched.
+	unchanged("the floor step", append(slices.Clone(pristine), block...))
+	// A second run finds the block and says so.
+	if out, err := run(); err == nil || !strings.Contains(string(out), "already has annotations") {
 		t.Fatalf("a second run: err %v\n%s", err, out)
 	}
 
 	// Package the copy as the release does and read the packaged chart.
 	helm := realHelm(t)
-	if out, err := exec.Command(helm, "package", filepath.Join(dir, "charts", "aerolvm"), "--version", "99.0.0", "--app-version", "v99.0.0", "--destination", filepath.Join(dir, "chart-dist")).CombinedOutput(); err != nil {
+	if out, err := exec.Command(helm, "package", chartDir, "--version", "99.0.0", "--app-version", "v99.0.0", "--destination", filepath.Join(dir, "chart-dist")).CombinedOutput(); err != nil {
 		t.Fatalf("helm package: %v\n%s", err, out)
 	}
 	tgz := filepath.Join(dir, "chart-dist", "aerolvm-99.0.0.tgz")
+	shownChart, err := exec.Command(helm, "show", "chart", tgz).Output()
+	if err != nil {
+		t.Fatalf("helm show chart: %v", err)
+	}
+	var meta2 struct {
+		AppVersion  string            `yaml:"appVersion"`
+		Annotations map[string]string `yaml:"annotations"`
+	}
+	if err := yaml.Unmarshal(shownChart, &meta2); err != nil {
+		t.Fatal(err)
+	}
+	if meta2.Annotations[floorKey] != want || meta2.AppVersion != "v99.0.0" {
+		t.Fatalf("the packaged chart has appVersion %q and %s %q, want v99.0.0 and release.json's %q", meta2.AppVersion, floorKey, meta2.Annotations[floorKey], want)
+	}
 	shown, err := exec.Command(helm, "show", "values", tgz).Output()
 	if err != nil {
 		t.Fatalf("helm show values: %v", err)
 	}
-	if got := floorOf(shown); got != want {
-		t.Fatalf("the packaged chart's upgradeFromMin default = %q, want release.json's %q", got, want)
+	var vals struct {
+		Cluster struct {
+			Orchestrator struct {
+				ControlOnly struct {
+					UpgradeFromMin string `yaml:"upgradeFromMin"`
+				} `yaml:"controlOnly"`
+			} `yaml:"orchestrator"`
+		} `yaml:"cluster"`
+	}
+	if err := yaml.Unmarshal(shown, &vals); err != nil {
+		t.Fatal(err)
+	}
+	if got := vals.Cluster.Orchestrator.ControlOnly.UpgradeFromMin; got != "" {
+		t.Fatalf("the packaged chart's upgradeFromMin default = %q, want empty", got)
+	}
+
+	// --reuse-values hands the new chart the values an older chart left:
+	// its whole values.yaml, and what the user set, such as a version.
+	oldValues := filepath.Join(dir, "old-values.yaml")
+	if err := os.WriteFile(oldValues, pristineValues, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldPinned := filepath.Join(dir, "old-pinned.yaml")
+	if err := os.WriteFile(oldPinned, []byte("cluster:\n  version: v98.0.0\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
 	control := []string{"--set", "mode=cluster", "--set", "cluster.zones={a,b,c}", "--set", "cluster.orchestrator.controlOnly.enabled=true", "--set", "identity.enabled=true"}
-	render := func(args ...string) string {
-		t.Helper()
-		out, err := exec.Command(helm, append([]string{"template", "t", tgz, "--namespace", "aerolvm-system", "--show-only", "templates/cluster.yaml"}, append(control, args...)...)...).CombinedOutput()
+	floorLine := regexp.MustCompile(`(?m)^      upgradeFromMin: (.*)$`)
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string // "" renders no floor
+	}{
+		{"no version set: the chart's release", nil, `"` + want + `"`},
+		{"the chart's own release", []string{"--set", "cluster.version=v99.0.0"}, `"` + want + `"`},
+		{"another release", []string{"--set", "cluster.version=v98.0.0"}, ""},
+		{"another release, a floor set", []string{"--set", "cluster.version=v98.0.0", "--set", "cluster.orchestrator.controlOnly.upgradeFromMin=v9.9.9"}, `"v9.9.9"`},
+		{"a floor set wins over the chart's", []string{"--set", "cluster.orchestrator.controlOnly.upgradeFromMin=v9.9.9"}, `"v9.9.9"`},
+		{"an older chart's values (--reuse-values)", []string{"-f", oldValues}, `"` + want + `"`},
+		{"an older chart's values with its version pinned (--reuse-values)", []string{"-f", oldValues, "-f", oldPinned}, ""},
+	} {
+		out, err := exec.Command(helm, append(append([]string{"template", "t", tgz, "--namespace", "aerolvm-system", "--show-only", "templates/cluster.yaml"}, tc.args...), control...)...).CombinedOutput()
 		if err != nil {
-			t.Fatalf("helm template: %v\n%s", err, out)
+			t.Fatalf("%s: helm template: %v\n%s", tc.name, err, out)
 		}
-		return string(out)
+		got := ""
+		if m := floorLine.FindAllStringSubmatch(string(out), -1); len(m) == 1 {
+			got = m[0][1]
+		} else if len(m) > 1 {
+			t.Fatalf("%s: %d floors rendered", tc.name, len(m))
+		}
+		if got != tc.want {
+			t.Errorf("%s: upgradeFromMin %s, want %s", tc.name, orNone(got), orNone(tc.want))
+		}
 	}
-	if out := render(); !strings.Contains(out, "\n      upgradeFromMin: \""+want+"\"\n") {
-		t.Errorf("an orchestrator-only cell from the packaged chart does not render upgradeFromMin %q:\n%s", want, out)
+}
+
+// floorKey is the Chart.yaml annotation the release writes the floor to.
+const floorKey = "aerolvm.io/upgrade-from-min"
+
+// orNone is s, or "none" when it is empty.
+func orNone(s string) string {
+	if s == "" {
+		return "none"
 	}
-	if out := render("--set", "cluster.orchestrator.controlOnly.upgradeFromMin=v9.9.9"); !strings.Contains(out, "\n      upgradeFromMin: \"v9.9.9\"\n") || strings.Contains(out, want) {
-		t.Errorf("an explicit --set did not win over the packaged default:\n%s", out)
-	}
+	return s
 }

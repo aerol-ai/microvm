@@ -253,10 +253,12 @@ shows `servers only` or `data-plane only` under Settings):
    cell's `spec.version` moves. The customer's gateways and workers stay
    on their release. The fleet manager sets
    `spec.orchestrator.controlOnly.upgradeFromMin` in the same update: the
-   new version's `upgrade_from_min`. A `helm upgrade` to the new release's
-   published chart sets it: that chart's default is its own release's
-   value. If it is empty, no upgrade starts, and the operator says why in
-   an `UpgradeNotStarted` Warning event.
+   new version's `upgrade_from_min`. From the first release after v0.8.0,
+   a `helm upgrade` to the new release's published chart sets it when
+   `cluster.version` is empty or names that release: the chart carries its
+   own release's value. v0.8.0's chart does not, so set it by hand there.
+   If it is empty, no upgrade starts, and the operator says why in an
+   `UpgradeNotStarted` Warning event.
 2. Later, in the customer's window, Aerol's fleet manager moves the data
    plane (`scope: data-plane`) through `POST /v1/cluster/upgrade`. The
    customer's operator follows it and swaps each node's image.

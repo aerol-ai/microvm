@@ -835,10 +835,13 @@ jobs:
             grep -qx "    aerolvm.io/release: $VERSION" "$f"
           done
 
-      # The servers-only upgrade's floor (#2343). The chart's default for
-      # cluster.orchestrator.controlOnly.upgradeFromMin is this release's
-      # upgrade_from_min, so a `helm upgrade` to this chart needs no hand
-      # copy from release.json; an explicit --set still wins. Empty, no
+      # The servers-only upgrade's floor (#2343). The chart carries this
+      # release's upgrade_from_min as the Chart.yaml annotation
+      # aerolvm.io/upgrade-from-min, and templates/cluster.yaml renders it
+      # when no floor is set and the cell runs this chart's release. Not a
+      # values.yaml default: `helm upgrade --reuse-values` keeps the old
+      # chart's values, so a stamped default would give a newer release an
+      # older floor; .Chart is always the chart being installed. Empty, no
       # such upgrade starts; a floor too old lets servers start beside
       # workers they cannot run beside. So the value comes from the
       # release.json the release job made, and only once the release serves
@@ -867,16 +870,14 @@ jobs:
             echo "::error::release.json's upgrade_from_min '$from' is not vMAJOR.MINOR.PATCH"
             exit 1
           fi
-          if [[ "$(grep -cx '      upgradeFromMin: ""' charts/aerolvm/values.yaml)" != 1 ]]; then
-            echo "::error::charts/aerolvm/values.yaml must have exactly one line '      upgradeFromMin: \"\"' (cluster.orchestrator.controlOnly.upgradeFromMin) for this step to fill"
+          chart=charts/aerolvm/Chart.yaml
+          if grep -q -e '^annotations:' -e 'aerolvm\.io/upgrade-from-min' "$chart"; then
+            echo "::error::$chart already has annotations: this step adds the block with aerolvm.io/upgrade-from-min, so it must change to add to one"
             exit 1
           fi
-          FROM="$from" awk '
-            $0 == "      upgradeFromMin: \"\"" { print "      upgradeFromMin: \"" ENVIRON["FROM"] "\""; next }
-            { print }
-          ' charts/aerolvm/values.yaml > values.stamped
-          mv values.stamped charts/aerolvm/values.yaml
-          grep -qx "      upgradeFromMin: \"$from\"" charts/aerolvm/values.yaml
+          [[ -z "$(tail -c 1 "$chart")" ]] || echo >> "$chart"
+          printf 'annotations:\n  aerolvm.io/upgrade-from-min: "%s"\n' "$from" >> "$chart"
+          grep -qx "  aerolvm.io/upgrade-from-min: \"$from\"" "$chart"
 
       - name: Package and push
         env:

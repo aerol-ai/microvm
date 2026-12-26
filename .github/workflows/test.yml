@@ -1321,10 +1321,11 @@ jobs:
           AEROLVM_REQUIRE_CFN_LINT: "1"
         run: go test -count=1 -timeout 25m ./integration-tests/safety/ ./integration-tests/suite/harness/ ./Terraform/validate/
 
-      # The published chart's default upgradeFromMin is its release's
-      # upgrade_from_min (#2343): run release.yml's write step on a copy of
-      # the chart with the release.json cmd/releasemeta makes, package it
-      # with the Helm the release pins, and read the packaged default back.
+      # The published chart carries its release's upgrade_from_min as a
+      # Chart.yaml annotation, and renders it for that release only (#2343):
+      # run release.yml's write step on a copy of the chart with the
+      # release.json cmd/releasemeta makes, package it with the Helm the
+      # release pins, and render it.
       # The step above runs this test with whatever Helm the runner has, or
       # skips it without one; here a missing Helm or jq fails it. The Helm
       # stays off PATH, so the step above is unchanged.
@@ -1752,7 +1753,10 @@ jobs:
           [[ "$ring_on" == "true" ]] || { echo "::error::the lab shared-ring switch rendered no annotation"; exit 1; }
           # End of the shared-ring check.
           # The servers-only upgrade's floor: rendered when set, and not
-          # at all by default (the operator then starts no upgrade).
+          # at all by default from a checkout (the operator then starts no
+          # upgrade). A published chart has its release's floor as a
+          # Chart.yaml annotation; integration-tests/safety
+          # TestReleaseChartDefaultsUpgradeFromMin renders that one.
           if grep -q 'upgradeFromMin: "' <<<"$out"; then
             echo "::error::an orchestrator-only cell rendered a floor nobody set"
             exit 1
