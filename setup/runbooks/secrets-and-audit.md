@@ -654,8 +654,10 @@ What to expect and check:
    and is reported by one marker per sandbox and reason. If the spill disk
    fails the worker backs off (1s doubling to 30s, one log line per backoff)
    and keeps the loss owed until the next marker lands. The reason is
-   `overflow` for a full queue and `spill_write_failed` for records lost to
-   a failed write (or queued behind one). A marker carries its sandbox's
+   `overflow` for a full queue, `spill_write_failed` for records lost to
+   a failed write (or queued behind one), and `worker_stopped` for records
+   that reached a worker after its last write began as it stopped (see
+   "Stop" in `setup/runbooks/wasm-runtime-health.md`). A marker carries its sandbox's
    capability, and the drain files it as that sandbox's `egress` record with
    the reason and a `dropped` count, so only that sandbox's page shows it.
    A marker whose capability does not verify, or names another sandbox than

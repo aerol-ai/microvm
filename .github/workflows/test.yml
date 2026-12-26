@@ -461,7 +461,7 @@ jobs:
         timeout-minutes: 5
         run: |
           sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" GOCACHE=/tmp/root-go-build \
-            go test -count=1 -timeout 2m -run '^(TestConfinedWorkerEndToEnd|TestWorkerFenceBlocksConfinedWorker|TestWorkerFenceGuestListeners|TestConfinedWorkerProxiesHTTP|TestWorkerCannotAnswerOnOtherLoopback|TestWorkerSeccompRefusesLingerAndSocketpair|TestWorkerFenceDropsSubnetBroadcast|TestWorkerFenceNATByOriginalTuple|TestFenceTableListsWithNft|TestWorkerSeccompRefusesOtherSocketTypes|TestGuestListenerRefusesSCTPAndDeviceBoundE2E|TestFuseFileFromWorkerHoldsNoSandboxdThread|TestWorkerFenceDropsSubnetNetworkAddress|TestWorkerCannotShutSandboxdsOutput|TestConfinedWorkerSignalsReady|TestWorkerCannotReachASiblingsSpillFolder|TestSharedSpillFolder)$' -v ./pkg/wasm/worker
+            go test -count=1 -timeout 2m -run '^(TestConfinedWorkerEndToEnd|TestWorkerFenceBlocksConfinedWorker|TestWorkerFenceGuestListeners|TestConfinedWorkerProxiesHTTP|TestWorkerCannotAnswerOnOtherLoopback|TestWorkerSeccompRefusesLingerAndSocketpair|TestWorkerFenceDropsSubnetBroadcast|TestWorkerFenceNATByOriginalTuple|TestFenceTableListsWithNft|TestWorkerSeccompRefusesOtherSocketTypes|TestGuestListenerRefusesSCTPAndDeviceBoundE2E|TestFuseFileFromWorkerHoldsNoSandboxdThread|TestWorkerFenceDropsSubnetNetworkAddress|TestWorkerCannotShutSandboxdsOutput|TestConfinedWorkerSignalsReady|TestWorkerCannotReachASiblingsSpillFolder|TestSharedSpillFolder|TestConfinedWorkerDrainsOnStop)$' -v ./pkg/wasm/worker
 
       # A confidential guest's agent runs as root and starts the sandbox's
       # program as the image's user (cmd/toolboxd main_user.go). The start

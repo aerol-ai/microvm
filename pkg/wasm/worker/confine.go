@@ -401,6 +401,9 @@ type workerServer interface {
 	// prepare builds what the worker reads before it drops: the dial
 	// mediator, which reads the operator file and its credentials.
 	prepare()
+	// refuseEgress makes the mediator refuse every new connection: the
+	// worker is stopping (stop.go).
+	refuseEgress()
 }
 
 func (s *Server) prepare() {
@@ -439,6 +442,7 @@ func runWorker(socketPath string, srv workerServer) error {
 	defer srv.close()
 	openWorkerDirs()
 	srv.prepare()
+	defer watchStopSignal(srv)()
 	if err := confineFromEnv(); err != nil {
 		return err
 	}

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/aerol-ai/microvm/pkg/egresspolicy"
 	wasmengine "github.com/aerol-ai/microvm/pkg/wasm"
@@ -58,6 +59,16 @@ type NetMediator struct {
 	// an instance it stops, so the registry holds only open sockets.
 	connMu sync.Mutex
 	conns  map[string]map[*meteredConn]struct{}
+
+	// stopping is set when the worker is told to stop (SIGTERM, #2315).
+	// From then on every new connection is refused, and the refusal is
+	// recorded, so no connection goes out after the worker's last audit
+	// write. stopMu orders that against a dial already past the first
+	// check: refuseNewEgress takes it for writing, so a connection admitted
+	// before has handed its record to the audit queue by then, and the stop
+	// drain empties that queue after.
+	stopMu   sync.RWMutex
+	stopping atomic.Bool
 }
 
 func newNetMediator() *NetMediator {
@@ -167,6 +178,9 @@ func (m *NetMediator) DialContext(ctx context.Context, sandboxID, network, addre
 	if m.egressBlocked(sandboxID) {
 		return nil, wasmengine.ErrNetworkEgressBlocked
 	}
+	if m.stopping.Load() {
+		return nil, m.refuseStopping(sandboxID, network, address)
+	}
 	var conn net.Conn
 	var dest connDest
 	var err error
@@ -182,6 +196,16 @@ func (m *NetMediator) DialContext(ctx context.Context, sandboxID, network, addre
 		}
 		return nil, err
 	}
+	// Admission and the record happen under stopMu, so a stop either comes
+	// first (the connection is closed and refused) or waits for the record
+	// to be queued. The dial itself is outside it: a stop never waits on
+	// the network.
+	m.stopMu.RLock()
+	defer m.stopMu.RUnlock()
+	if m.stopping.Load() {
+		_ = conn.Close()
+		return nil, m.refuseStopping(sandboxID, network, address)
+	}
 	mc, err := m.track(sandboxID, dest, conn)
 	if err != nil {
 		return nil, err
@@ -191,6 +215,28 @@ func (m *NetMediator) DialContext(ctx context.Context, sandboxID, network, addre
 		obs(sandboxID, network, address)
 	}
 	return mc, nil
+}
+
+// refuseNewEgress makes every later dial fail, as a recorded denial
+// (worker_stopping). It returns once no dial is between its admission and
+// its record: what was admitted before is in the audit queue.
+func (m *NetMediator) refuseNewEgress() {
+	if m == nil {
+		return
+	}
+	m.stopMu.Lock()
+	m.stopping.Store(true)
+	m.stopMu.Unlock()
+}
+
+// refuseStopping records and returns a stopping worker's refusal.
+func (m *NetMediator) refuseStopping(sandboxID, network, address string) error {
+	m.observeDenial(sandboxID, network, address, reasonWorkerStopping)
+	denied := &wasmengine.EgressDeniedError{Host: address, Reason: reasonWorkerStopping}
+	if d, err := parseDest(address); err == nil {
+		denied.Host, denied.Port = d.host, d.port
+	}
+	return denied
 }
 
 // track registers a mediated connection against its sandbox, then confirms

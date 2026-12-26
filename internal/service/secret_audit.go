@@ -41,6 +41,10 @@ const (
 	// secretAuditReasonSpillWriteFailed is a WASM worker's loss when its
 	// spill file could not be written (auditlog.LossSpillWriteFailed).
 	secretAuditReasonSpillWriteFailed = auditlog.LossSpillWriteFailed
+	// secretAuditReasonWorkerStopped is a WASM worker's loss of records
+	// that reached it after its last write as it stopped
+	// (auditlog.LossWorkerStopped, #2315).
+	secretAuditReasonWorkerStopped = auditlog.LossWorkerStopped
 	// secretAuditReasonRateLimited marks the coalesced egress record that
 	// stands for Dropped connections the sandbox's evidence budget refused
 	// (see secret_audit_quota.go).
@@ -1833,8 +1837,9 @@ func (s *fileAuditSink) spillCapabilitySandbox(capability string, now time.Time,
 // spillLossReason keeps a worker's loss reason when it is one a worker
 // reports; anything else reads as the old "overflow".
 func spillLossReason(reason string) string {
-	if strings.TrimSpace(reason) == secretAuditReasonSpillWriteFailed {
-		return secretAuditReasonSpillWriteFailed
+	switch r := strings.TrimSpace(reason); r {
+	case secretAuditReasonSpillWriteFailed, secretAuditReasonWorkerStopped:
+		return r
 	}
 	return secretAuditReasonOverflow
 }

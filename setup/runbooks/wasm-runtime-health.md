@@ -48,3 +48,32 @@ wasm rehydrate failed
 ## Drain
 
 Graceful shutdown calls `DrainWasmSandboxes` — ensure `SB_WASM_DRAIN_TIMEOUT` allows checkpoint completion.
+
+## Stop
+
+`sandboxd` stops a WASM worker in two steps (#2315). It sends `SIGTERM`,
+waits up to 250 ms, then sends `SIGKILL`. A worker that broke the protocol
+(quarantined) gets `SIGKILL` at once.
+
+On `SIGTERM` the worker:
+
+1. Refuses every new connection from its sandboxes. Each refusal is an
+   `egress` record with `result: failure` and `reason: worker_stopping`.
+   So no new connection opens without a record.
+2. Stops sending records to the audit ingest. Records it was still
+   sending, or had queued, go to its spill file instead. A record whose
+   send had already gone out is marked `posted`, so the drain keeps one
+   copy if the send landed too.
+3. Writes them all, and the loss counts it owes, in one append and one
+   fsync. A record that comes in after that write started is counted in
+   it as `worker_stopped`.
+4. Exits. If that write failed, it logs `wasm worker stop: the last
+   egress audit write failed` and exits with status 4.
+
+What to watch:
+
+| Signal | Meaning | What to do |
+|---|---|---|
+| `aerolvm_wasm_worker_stop_killed_total` rises (sandboxd expvar) | A worker did not exit within 250 ms of `SIGTERM` and was killed. Records it still held may be missing, with no count. | Check the node's disk: the last write is one fsync. Look for `wasm worker stop` lines in the worker's log |
+| Log line `wasm worker stop: the last egress audit write failed` | The spill disk refused the last write. If the line says the records are counted in loss markers, the loss is on disk with its count; otherwise it is not | Free or fix the disk under the audit folder |
+| `egress` records with `reason: worker_stopped` | Records came in during the last write of a stop and were counted, not written | Expected to be rare. Many of them mean a sandbox kept opening connections while it was being stopped |

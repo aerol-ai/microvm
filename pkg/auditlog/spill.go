@@ -239,6 +239,10 @@ const (
 	// LossSpillWriteFailed: the spill file could not be written, or records
 	// queued for it while it could not (#2290).
 	LossSpillWriteFailed = "spill_write_failed"
+	// LossWorkerStopped: records that reached a WASM worker while it was
+	// stopping, after its last write had closed its queue (#2315). The
+	// worker counts them in that last write; it has no later one.
+	LossWorkerStopped = "worker_stopped"
 )
 
 // GapMarker is the record that stands in for dropped events: one marker

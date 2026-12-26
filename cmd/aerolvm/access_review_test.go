@@ -830,7 +830,8 @@ func TestReviewCountsLostRecords(t *testing.T) {
 		{"a node gap", []auditlog.Event{gap(5)}, 5},
 		{"a worker's queue overflow", []auditlog.Event{egress(auditlog.LossOverflow, 5)}, 5},
 		{"a worker's failed spill write", []auditlog.Event{egress(auditlog.LossSpillWriteFailed, 5)}, 5},
-		{"both kinds on one node", []auditlog.Event{gap(5), egress(auditlog.LossOverflow, 3), egress(auditlog.LossSpillWriteFailed, 2)}, 10},
+		{"a stopping worker's unwritten records", []auditlog.Event{egress(auditlog.LossWorkerStopped, 4)}, 4},
+		{"every kind on one node", []auditlog.Event{gap(5), egress(auditlog.LossOverflow, 3), egress(auditlog.LossSpillWriteFailed, 2), egress(auditlog.LossWorkerStopped, 1)}, 11},
 		{"a rate_limited record is not a loss", []auditlog.Event{egress(auditlog.ReasonRateLimited, 5)}, 0},
 		{"an egress record with no reason is not a loss", []auditlog.Event{egress("", 0)}, 0},
 	} {

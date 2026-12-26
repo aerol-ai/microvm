@@ -1,0 +1,238 @@
+package worker
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// stopWorker's exit status says whether the last write landed.
+func TestStopWorkerExitStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// folder: a spill folder that takes the write, or a file in its
+		// place that does not.
+		folder bool
+		want   int
+	}{
+		{"the last write landed", true, 0},
+		{"the last write failed", false, workerStopUnwritten},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stopDrainState(t)
+			dir := t.TempDir()
+			if !tc.folder {
+				dir = filepath.Join(dir, "not-a-folder")
+				if err := os.WriteFile(dir, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			spill := newWorkerEgressSpiller(dir, "n-exit")
+			workerEgressSpill.Store(spill)
+			spill.enqueueRecord(workerEgressSpillRecord{Event: workerEgressAuditEvent{Kind: "egress", SandboxID: "sb-1", Destination: "d:443"}})
+			m := newNetMediator()
+			srv := &Server{}
+			srv.net.Store(m)
+			hooked := false
+			workerStopRefused = func(s workerServer) {
+				// The hook runs after the refusal and before the drain.
+				hooked = s == workerServer(srv) && m.stopping.Load() && !workerEgressDraining.Load()
+			}
+			t.Cleanup(func() { workerStopRefused = nil })
+			if got := stopWorker(srv); got != tc.want {
+				t.Fatalf("exit status %d, want %d", got, tc.want)
+			}
+			if !hooked {
+				t.Fatal("the stop did not refuse egress before it drained")
+			}
+		})
+	}
+	// A resident host refuses through its own mediator.
+	r := &ResidentServer{net: newNetMediator()}
+	r.refuseEgress()
+	if !r.net.stopping.Load() {
+		t.Fatal("a resident host did not refuse new egress")
+	}
+	(&ResidentServer{}).refuseEgress() // no mediator yet: nothing to refuse
+}
+
+// SIGTERM reaches the handler, which stops the worker and exits with the
+// stop's status. unwatch takes the handler away again.
+func TestWatchStopSignal(t *testing.T) {
+	stopDrainState(t)
+	workerEgressSpill.Store(nil)
+	// A worker run in this process by another test may have left its
+	// handler: only this one must see the signal.
+	signal.Reset(syscall.SIGTERM)
+	codes := make(chan int, 1)
+	workerExit = func(code int) { codes <- code }
+	t.Cleanup(func() { workerExit = os.Exit })
+	unwatch := watchStopSignal(&Server{})
+	defer unwatch()
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case code := <-codes:
+		if code != 0 {
+			t.Fatalf("exit status %d, want 0", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("SIGTERM did not stop the worker")
+	}
+}
+
+const stopChildEnv = "AEROL_WASM_STOP_CHILD"
+
+// TestStopChild is the worker for the Supervisor.Stop tests. "serve": a
+// real worker (RunCLI). "ignore": a worker that ignores SIGTERM, as one
+// stuck in a write would; it says it is ready once it does.
+func TestStopChild(t *testing.T) {
+	mode, sock := os.Getenv(stopChildEnv), os.Getenv(stopChildEnv+"_SOCK")
+	switch mode {
+	case "":
+		t.Skip("child half of the Supervisor.Stop tests")
+	case "serve":
+		_ = RunCLI([]string{sock})
+	case "ignore":
+		signal.Ignore(syscall.SIGTERM)
+		signalReady(takeReadyFD())
+		time.Sleep(time.Minute)
+	}
+	os.Exit(3)
+}
+
+// stopSupervisor starts one TestStopChild in mode and waits until it says
+// it is ready. It returns the slot, for the exit status Stop waits for.
+// noRaceExitSleep turns off the race runtime's sleep at exit for a child.
+// A -race binary that exits 0 sleeps first (GORACE atexit_sleep_ms,
+// default 1000 ms), far past workerStopGrace, so a test that times a
+// worker's own exit after SIGTERM would see it killed. The sleep is
+// test-only: sandboxd is not built with -race.
+func noRaceExitSleep(env []string) []string {
+	return append(env, "GORACE="+strings.TrimSpace(os.Getenv("GORACE")+" atexit_sleep_ms=0"))
+}
+
+func stopSupervisor(t *testing.T, mode string) (*Supervisor, *slotState) {
+	t.Helper()
+	sup := NewSupervisor(func(ctx context.Context, socketPath string) (*exec.Cmd, error) {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestStopChild$")
+		cmd.Env = noRaceExitSleep(append(os.Environ(), stopChildEnv+"="+mode, stopChildEnv+"_SOCK="+socketPath))
+		return cmd, nil
+	})
+	sock := shortTempDir(t) + "/s.sock"
+	t.Cleanup(func() { _ = sup.Stop("sb-stop") })
+	if err := sup.Ensure(context.Background(), "sb-stop", sock); err != nil {
+		t.Fatal(err)
+	}
+	if !readyWithin(sup.Ready("sb-stop"), 20*time.Second) {
+		t.Fatalf("the %s child never said it was ready", mode)
+	}
+	sup.mu.Lock()
+	defer sup.mu.Unlock()
+	return sup, sup.slots["sb-stop"]
+}
+
+// #2315: Supervisor.Stop sends SIGTERM and gives the worker workerStopGrace
+// to drain; a quarantined worker gets none.
+func TestSupervisorStopGrace(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		mode        string
+		quarantined bool
+		// killed: Stop had to SIGKILL after the grace.
+		killed bool
+	}{
+		{name: "a worker exits by itself on SIGTERM", mode: "serve"},
+		{name: "a worker that ignores SIGTERM is killed after the grace", mode: "ignore", killed: true},
+		{name: "a quarantined worker gets no grace", mode: "ignore", quarantined: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sup, st := stopSupervisor(t, tc.mode)
+			if tc.quarantined {
+				// Flagged, its kill not yet landed: Stop must not wait.
+				sup.mu.Lock()
+				st.quarantined = true
+				sup.mu.Unlock()
+			}
+			killed := workerStopKilled.Value()
+			start := time.Now()
+			stopped := make(chan error, 1)
+			go func() { stopped <- sup.Stop("sb-stop") }()
+			select {
+			case err := <-stopped:
+				if err != nil {
+					t.Fatalf("Stop: %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				// Kill the child here: it ignores SIGTERM, and a Stop that
+				// never sends SIGKILL would leave it running after the test.
+				_ = st.cmd.Process.Kill()
+				t.Fatal("Stop never returned: no SIGKILL after the grace")
+			}
+			took := time.Since(start)
+			ws, _ := st.cmd.ProcessState.Sys().(syscall.WaitStatus)
+			switch {
+			case tc.killed:
+				if took < workerStopGrace || workerStopKilled.Value() != killed+1 || !ws.Signaled() || ws.Signal() != syscall.SIGKILL {
+					t.Fatalf("took %v, killed count +%d, status %v: want SIGKILL after %v", took, workerStopKilled.Value()-killed, st.cmd.ProcessState, workerStopGrace)
+				}
+			case tc.quarantined:
+				if took >= workerStopGrace || workerStopKilled.Value() != killed || ws.Signal() != syscall.SIGKILL {
+					t.Fatalf("took %v, killed count +%d, status %v: want SIGKILL at once", took, workerStopKilled.Value()-killed, st.cmd.ProcessState)
+				}
+			default:
+				if took >= workerStopGrace || workerStopKilled.Value() != killed || st.cmd.ProcessState.ExitCode() != 0 {
+					t.Fatalf("took %v, killed count +%d, status %v: want exit 0 within %v", took, workerStopKilled.Value()-killed, st.cmd.ProcessState, workerStopGrace)
+				}
+			}
+		})
+	}
+}
+
+// endWorker's signal errors: a worker already gone is waited for; a
+// SIGTERM that cannot be sent falls through to SIGKILL; a SIGKILL that
+// cannot be sent is the error.
+func TestEndWorkerSignalErrors(t *testing.T) {
+	closed := make(chan struct{})
+	close(closed)
+	refused := os.ErrPermission
+	for _, tc := range []struct {
+		name    string
+		term    error
+		kill    error
+		grace   time.Duration
+		wantErr bool
+		sent    []syscall.Signal
+	}{
+		{name: "gone before SIGTERM", term: os.ErrProcessDone, grace: time.Second, sent: []syscall.Signal{syscall.SIGTERM}},
+		{name: "SIGTERM refused, SIGKILL sent", term: refused, grace: time.Second, sent: []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL}},
+		{name: "SIGKILL refused", kill: refused, wantErr: true, sent: []syscall.Signal{syscall.SIGKILL}},
+		{name: "no grace: SIGKILL alone", sent: []syscall.Signal{syscall.SIGKILL}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sent []syscall.Signal
+			err := endWorker(func(sig syscall.Signal) error {
+				sent = append(sent, sig)
+				if sig == syscall.SIGTERM {
+					return tc.term
+				}
+				return tc.kill
+			}, closed, tc.grace)
+			if (err != nil) != tc.wantErr || len(sent) != len(tc.sent) {
+				t.Fatalf("err %v, sent %v; want error %v, sent %v", err, sent, tc.wantErr, tc.sent)
+			}
+			for i := range sent {
+				if sent[i] != tc.sent[i] {
+					t.Fatalf("sent %v, want %v", sent, tc.sent)
+				}
+			}
+		})
+	}
+}

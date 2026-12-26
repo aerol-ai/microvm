@@ -219,6 +219,7 @@ func TestLossMarker(t *testing.T) {
 	}{
 		{"a full queue", "sb-1", LossOverflow, "overflow"},
 		{"a failed spill write", "sb-1", LossSpillWriteFailed, "spill_write_failed"},
+		{"a stopping worker", "sb-1", LossWorkerStopped, "worker_stopped"},
 		{"no reason", "", "", "overflow"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
