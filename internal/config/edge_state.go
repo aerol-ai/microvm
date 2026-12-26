@@ -24,17 +24,25 @@ import (
 //	                        Aerol point a public name at Aerol's machines.
 //	SB_CLUSTER_EDGE_HOST_ZONES
 //	                        the DNS zones a report's host name must be
-//	                        under, comma separated: load balancer zones
-//	                        where the cloud answers the DNS, not the
-//	                        customer, so the name cannot move to Aerol's
-//	                        machines after the check. Empty, the cell
-//	                        takes IP addresses only. There is no built-in
-//	                        list. An AWS load balancer has a host name and
-//	                        no fixed address, so a cell serving AWS lists
-//	                        each region's zone: a network load balancer is
-//	                        <name>.elb.<region>.amazonaws.com, so
-//	                        elb.us-east-1.amazonaws.com; an application or
-//	                        classic one is under elb.amazonaws.com.
+//	                        under, comma separated. Empty, the cell takes
+//	                        IP addresses only: the default. A data plane on
+//	                        AWS needs no zone: it uses a Network Load
+//	                        Balancer, and its operator reports the NLB's
+//	                        addresses, not its name. No zone may hold
+//	                        unrelated owners' names at once: a public
+//	                        suffix, a wildcard rule's parent and a cloud
+//	                        apex are refused (edgedns.HostZoneKind). A
+//	                        customer's own zone is taken, with a warning
+//	                        at start: its owner can point a name elsewhere
+//	                        after the check.
+//	SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE
+//	                        true takes a zone a cloud runs for all its
+//	                        customers (elb.us-east-1.amazonaws.com), with
+//	                        a warning at start. Other tenants' load
+//	                        balancers and Aerol's own are under it, so
+//	                        SB_CLUSTER_EDGE_DENY must name at least one
+//	                        Aerol load balancer under it by its exact host
+//	                        name (#2207).
 //
 // They are for the servers of a remote cell (RemoteCell): only there does
 // a customer's operator report. Set anywhere else, the node refuses to
@@ -45,12 +53,17 @@ func (cfg *Config) loadEdgeStateConfig() error {
 	domain := strings.TrimSpace(os.Getenv("SB_CLUSTER_EDGE_DOMAIN"))
 	deny := strings.TrimSpace(os.Getenv("SB_CLUSTER_EDGE_DENY"))
 	hostZones := strings.TrimSpace(os.Getenv("SB_CLUSTER_EDGE_HOST_ZONES"))
+	allowShared, allowSet, err := envBoolStrict("SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE")
+	if err != nil {
+		return err
+	}
 	cfg.ClusterEdgeDomain, cfg.ClusterEdgeDenied, cfg.ClusterEdgeHostZones = "", edgedns.Denied{}, nil
-	if domain == "" && deny == "" && hostZones == "" {
+	cfg.ClusterEdgeAllowSharedCloudZone = false
+	if domain == "" && deny == "" && hostZones == "" && !allowSet {
 		return nil
 	}
 	if !cfg.RemoteCell() {
-		return errors.New("SB_CLUSTER_EDGE_DOMAIN, SB_CLUSTER_EDGE_DENY and SB_CLUSTER_EDGE_HOST_ZONES are for the servers of a remote cell: they need SB_CLUSTER_LINK_LISTEN")
+		return errors.New("SB_CLUSTER_EDGE_DOMAIN, SB_CLUSTER_EDGE_DENY, SB_CLUSTER_EDGE_HOST_ZONES and SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE are for the servers of a remote cell: they need SB_CLUSTER_LINK_LISTEN")
 	}
 	if domain != "" {
 		if err := edgedns.ValidDomain(domain); err != nil {
@@ -67,6 +80,10 @@ func (cfg *Config) loadEdgeStateConfig() error {
 	if err != nil {
 		return err
 	}
-	cfg.ClusterEdgeHostZones = zones
+	if err := edgedns.CheckHostZones(edgedns.HostZoneSettings{Zones: "SB_CLUSTER_EDGE_HOST_ZONES", Deny: "SB_CLUSTER_EDGE_DENY",
+		AllowShared: "SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE=true"}, zones, denied, allowShared); err != nil {
+		return err
+	}
+	cfg.ClusterEdgeHostZones, cfg.ClusterEdgeAllowSharedCloudZone = zones, allowShared
 	return nil
 }

@@ -16,6 +16,8 @@ func TestLoadEdgeStateConfig(t *testing.T) {
 		cfg          Config
 		domain, deny string
 		hostZones    string
+		allow        string
+		wantAllow    bool
 		wantErr      string
 		wantDomain   string
 		wantPrefixes []netip.Prefix
@@ -37,17 +39,33 @@ func TestLoadEdgeStateConfig(t *testing.T) {
 		{name: "the deny list on a flat server", cfg: Config{EnableCluster: true, NodeRole: NodeRoleServer}, deny: "3.4.5.6", wantErr: "need SB_CLUSTER_LINK_LISTEN"},
 		{name: "on a remote-mode gateway", cfg: Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorRemote: true}, domain: "acme.aerol.cloud", wantErr: "need SB_CLUSTER_LINK_LISTEN"},
 		{name: "on a single node", cfg: Config{}, domain: "acme.aerol.cloud", wantErr: "need SB_CLUSTER_LINK_LISTEN"},
-		{name: "host zones", cfg: remoteCell(), domain: "acme.aerol.cloud", hostZones: " ELB.us-east-1.amazonaws.com., elb.amazonaws.com",
-			wantDomain: "acme.aerol.cloud", wantHost: []string{"elb.us-east-1.amazonaws.com", "elb.amazonaws.com"}},
+		{name: "a customer's own host zone", cfg: remoteCell(), domain: "acme.aerol.cloud", hostZones: " LB.Bank.Example.com. ",
+			wantDomain: "acme.aerol.cloud", wantHost: []string{"lb.bank.example.com"}},
+		{name: "a shared cloud zone, the opt-in and an Aerol name", cfg: remoteCell(), domain: "acme.aerol.cloud", deny: "aerol-edge-1.elb.us-east-1.amazonaws.com",
+			hostZones: " ELB.us-east-1.amazonaws.com., lb.bank.example.com", allow: "true",
+			wantDomain: "acme.aerol.cloud", wantZones: []string{"aerol-edge-1.elb.us-east-1.amazonaws.com"}, wantHost: []string{"elb.us-east-1.amazonaws.com", "lb.bank.example.com"}, wantAllow: true},
+		{name: "a shared cloud zone", cfg: remoteCell(), domain: "acme.aerol.cloud", deny: "aerol-edge-1.elb.us-east-1.amazonaws.com", hostZones: "elb.us-east-1.amazonaws.com",
+			wantErr: `SB_CLUSTER_EDGE_HOST_ZONES: "elb.us-east-1.amazonaws.com" is a zone a cloud runs for all its customers`},
+		{name: "a shared cloud zone, the opt-in false", cfg: remoteCell(), domain: "acme.aerol.cloud", deny: "aerol-edge-1.elb.us-east-1.amazonaws.com", hostZones: "elb.us-east-1.amazonaws.com", allow: "false",
+			wantErr: "or set SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE=true"},
+		{name: "a shared cloud zone, the opt-in, ranges only", cfg: remoteCell(), domain: "acme.aerol.cloud", deny: "44.200.0.0/16", hostZones: "elb.us-east-1.amazonaws.com", allow: "true",
+			wantErr: "SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE=true takes the shared cloud zone elb.us-east-1.amazonaws.com only when SB_CLUSTER_EDGE_DENY names an Aerol load balancer"},
+		{name: "a wildcard parent, the opt-in and a name", cfg: remoteCell(), domain: "acme.aerol.cloud", deny: "aerol.elb.amazonaws.com", hostZones: "elb.amazonaws.com", allow: "true",
+			wantErr: `SB_CLUSTER_EDGE_HOST_ZONES: every name right under "elb.amazonaws.com" is a public suffix`},
+		{name: "a cloud apex", cfg: remoteCell(), domain: "acme.aerol.cloud", hostZones: "amazonaws.com", wantErr: `SB_CLUSTER_EDGE_HOST_ZONES: "amazonaws.com" is a cloud provider's whole domain`},
+		{name: "the opt-in alone", cfg: remoteCell(), allow: "true", wantAllow: true},
+		{name: "the opt-in not a bool", cfg: remoteCell(), allow: "yes please", wantErr: `SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE must be true or false, got "yes please"`},
 		{name: "a host zone that takes a top-level domain", cfg: remoteCell(), domain: "acme.aerol.cloud", hostZones: "com", wantErr: `SB_CLUSTER_EDGE_HOST_ZONES: "com" is a single label`},
-		{name: "host zones on a flat server", cfg: Config{EnableCluster: true, NodeRole: NodeRoleServer}, hostZones: "elb.amazonaws.com", wantErr: "need SB_CLUSTER_LINK_LISTEN"},
+		{name: "host zones on a flat server", cfg: Config{EnableCluster: true, NodeRole: NodeRoleServer}, hostZones: "lb.bank.example.com", wantErr: "need SB_CLUSTER_LINK_LISTEN"},
+		{name: "the opt-in on a flat server", cfg: Config{EnableCluster: true, NodeRole: NodeRoleServer}, allow: "false", wantErr: "need SB_CLUSTER_LINK_LISTEN"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("SB_CLUSTER_EDGE_DOMAIN", tc.domain)
 			t.Setenv("SB_CLUSTER_EDGE_DENY", tc.deny)
 			t.Setenv("SB_CLUSTER_EDGE_HOST_ZONES", tc.hostZones)
+			t.Setenv("SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE", tc.allow)
 			cfg := tc.cfg
-			cfg.ClusterEdgeDomain, cfg.ClusterEdgeHostZones = "left from before", []string{"left.from.before"}
+			cfg.ClusterEdgeDomain, cfg.ClusterEdgeHostZones, cfg.ClusterEdgeAllowSharedCloudZone = "left from before", []string{"left.from.before"}, true
 			err := cfg.loadEdgeStateConfig()
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
@@ -58,8 +76,8 @@ func TestLoadEdgeStateConfig(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if cfg.ClusterEdgeDomain != tc.wantDomain || !slices.Equal(cfg.ClusterEdgeDenied.Prefixes, tc.wantPrefixes) || !slices.Equal(cfg.ClusterEdgeDenied.Zones, tc.wantZones) || !slices.Equal(cfg.ClusterEdgeHostZones, tc.wantHost) {
-				t.Fatalf("domain %q, denied %+v, host zones %q; want %q, %v %v, %q", cfg.ClusterEdgeDomain, cfg.ClusterEdgeDenied, cfg.ClusterEdgeHostZones, tc.wantDomain, tc.wantPrefixes, tc.wantZones, tc.wantHost)
+			if cfg.ClusterEdgeDomain != tc.wantDomain || !slices.Equal(cfg.ClusterEdgeDenied.Prefixes, tc.wantPrefixes) || !slices.Equal(cfg.ClusterEdgeDenied.Zones, tc.wantZones) || !slices.Equal(cfg.ClusterEdgeHostZones, tc.wantHost) || cfg.ClusterEdgeAllowSharedCloudZone != tc.wantAllow {
+				t.Fatalf("domain %q, denied %+v, host zones %q, shared %v; want %q, %v %v, %q, %v", cfg.ClusterEdgeDomain, cfg.ClusterEdgeDenied, cfg.ClusterEdgeHostZones, cfg.ClusterEdgeAllowSharedCloudZone, tc.wantDomain, tc.wantPrefixes, tc.wantZones, tc.wantHost, tc.wantAllow)
 			}
 		})
 	}
@@ -77,13 +95,13 @@ func TestLoadReadsEdgeState(t *testing.T) {
 	if cfg.ClusterEdgeDomain != "" || len(cfg.ClusterEdgeDenied.Prefixes) != 0 || len(cfg.ClusterEdgeDenied.Zones) != 0 || cfg.ClusterEdgeHostZones != nil {
 		t.Fatalf("edge state settings on by default: %q %+v %q", cfg.ClusterEdgeDomain, cfg.ClusterEdgeDenied, cfg.ClusterEdgeHostZones)
 	}
-	t.Setenv("SB_CLUSTER_EDGE_HOST_ZONES", "elb.amazonaws.com")
-	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SB_CLUSTER_EDGE_HOST_ZONES are for the servers of a remote cell") {
+	t.Setenv("SB_CLUSTER_EDGE_HOST_ZONES", "lb.bank.example.com")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SB_CLUSTER_EDGE_HOST_ZONES and SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE are for the servers of a remote cell") {
 		t.Fatalf("Load on a single node with SB_CLUSTER_EDGE_HOST_ZONES: err = %v, want the remote-cell refusal", err)
 	}
 	t.Setenv("SB_CLUSTER_EDGE_HOST_ZONES", "")
 	t.Setenv("SB_CLUSTER_EDGE_DOMAIN", "acme.aerol.cloud")
-	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SB_CLUSTER_EDGE_DOMAIN, SB_CLUSTER_EDGE_DENY and SB_CLUSTER_EDGE_HOST_ZONES are for the servers of a remote cell") {
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SB_CLUSTER_EDGE_DOMAIN, SB_CLUSTER_EDGE_DENY, SB_CLUSTER_EDGE_HOST_ZONES and SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE are for the servers of a remote cell") {
 		t.Fatalf("Load on a single node with SB_CLUSTER_EDGE_DOMAIN: err = %v, want the remote-cell refusal", err)
 	}
 }

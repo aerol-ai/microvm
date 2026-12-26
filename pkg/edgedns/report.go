@@ -115,7 +115,7 @@ type ReportState struct {
 // them on the cell (SB_CLUSTER_EDGE_DENY), so a customer cannot have Aerol
 // point a name at Aerol's own machines. That holds for an address; a host
 // name's DNS can change after the check, so a host name is taken only
-// under a zone the cloud answers for (ParseHostZones).
+// under a listed zone (ParseHostZones, CheckHostZones).
 type Denied struct {
 	Prefixes []netip.Prefix
 	Zones    []string
@@ -168,9 +168,9 @@ func ParseDenied(name, raw string) (Denied, error) {
 // host name must be under (SB_CLUSTER_EDGE_HOST_ZONES). Aerol points D at
 // a host name with a CNAME. The deny list sees the name, not where its DNS
 // points, so a name whose DNS the customer runs could point at Aerol's own
-// machines after the check. Under a cloud's load balancer zone
-// (elb.us-east-1.amazonaws.com) the cloud answers, not the customer. Each
-// zone has two labels at least, so none takes a whole top-level domain.
+// machines after the check. Each zone has two labels at least, so none
+// takes a whole top-level domain. This checks only the shape: how wide a
+// zone may be, and who answers its DNS, is CheckHostZones's (#2207).
 // name is the setting, for the error.
 func ParseHostZones(name, raw string) ([]string, error) {
 	var zones []string
