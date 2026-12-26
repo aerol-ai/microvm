@@ -83,6 +83,7 @@ func TestIsolateJailBootstrapFailsClosedAtBoot(t *testing.T) {
 	orig := isolateShimPath
 	t.Cleanup(func() { isolateShimPath = orig })
 	isolateShimPath = func() (string, error) { return "/usr/local/bin/sandboxd", nil }
+	stubIsolateDropSafe(t, nil)
 	st := openTestStore(t)
 	svc := service.New(config.Config{EnableIsolate: true}, testLogger(), st, nil, nil, nil, nil, nil, nil)
 	cfg := config.Config{

@@ -453,3 +453,47 @@ func TestMountNoexecTmpfsRejectsRelative(t *testing.T) {
 		t.Fatal("relative dir accepted")
 	}
 }
+
+// The jail's workerd is execute-only, so exec makes it not dumpable when
+// fs.suid_dumpable is 0 or 2 (jailWorkerdMode): the base's copy and every
+// group's link are 0711, while the loader and the libraries it opens stay
+// 0755. A rebuilt base keeps the mode.
+func TestPrepareJailBaseStagesWorkerdExecuteOnly(t *testing.T) {
+	root := physTempDir(t)
+	interp := filepath.Join(root, "sys", "ld.so")
+	lib := filepath.Join(root, "sys", "lib", "libc.so")
+	mustWrite(t, interp)
+	mustWrite(t, lib)
+	bin := filepath.Join(root, "workerd")
+	writeFakeDynamicELF(t, bin, interp)
+	stubLDD(t, lddFor(lib))
+
+	base := filepath.Join(root, "jail")
+	group := filepath.Join(base, "acme")
+	for _, round := range []string{"first build", "rebuild"} {
+		if err := PrepareJailBase(base, bin); err != nil {
+			t.Fatalf("%s: %v", round, err)
+		}
+		if err := linkGroupJail(base, group, os.Getuid(), os.Getgid()); err != nil {
+			t.Fatalf("%s: %v", round, err)
+		}
+		for path, want := range map[string]os.FileMode{
+			filepath.Join(base, jailBaseName, JailWorkerdPath): 0o711,
+			filepath.Join(group, JailWorkerdPath):              0o711,
+			filepath.Join(base, jailBaseName, lib):             0o755,
+			filepath.Join(base, jailBaseName, interp):          0o755,
+			filepath.Join(group, lib):                          0o755,
+		} {
+			st, err := os.Stat(path)
+			if err != nil {
+				t.Fatalf("%s: %v", round, err)
+			}
+			if got := st.Mode().Perm(); got != want {
+				t.Errorf("%s: %s is %o, want %o", round, path, got, want)
+			}
+		}
+	}
+	if jailWorkerdMode&0o044 != 0 || jailWorkerdMode&0o011 != 0o011 {
+		t.Fatalf("jailWorkerdMode %o: group and others must run it and must not read it", jailWorkerdMode)
+	}
+}
