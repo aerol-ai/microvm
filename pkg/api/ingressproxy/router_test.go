@@ -33,11 +33,17 @@ func newRouterHandlerLog(res PortResolver, hosts *HostRoutes, logger *slog.Logge
 }
 
 // misdirectedRise is how much each key of aerolvm_ingress_misdirected_total
-// rose while fn ran.
-func misdirectedRise(fn func()) map[string]int64 {
+// rose while fn ran. It reads the map by its published name, as the
+// /v1/metrics exporter does, so a renamed or unpublished map fails here.
+func misdirectedRise(t *testing.T, fn func()) map[string]int64 {
+	t.Helper()
 	read := func() map[string]int64 {
+		published, ok := expvar.Get("aerolvm_ingress_misdirected_total").(*expvar.Map)
+		if !ok {
+			t.Fatal("aerolvm_ingress_misdirected_total is not a published expvar map")
+		}
 		m := map[string]int64{}
-		ingressMisdirected.Do(func(kv expvar.KeyValue) { m[kv.Key] = scaleobs.IntValue(kv.Value) })
+		published.Do(func(kv expvar.KeyValue) { m[kv.Key] = scaleobs.IntValue(kv.Value) })
 		return m
 	}
 	before := read()
@@ -122,7 +128,7 @@ func TestHostRouterAnswers(t *testing.T) {
 			var logs bytes.Buffer
 			h := newRouterHandlerLog(&fakeResolver{}, tc.hosts, slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 			var rr *httptest.ResponseRecorder
-			rose := misdirectedRise(func() { rr = do(h, tc.host, "/") })
+			rose := misdirectedRise(t, func() { rr = do(h, tc.host, "/") })
 			wantRise := map[string]int64{}
 			wantLine := ""
 			if tc.misdirect != "" {
@@ -198,7 +204,7 @@ func TestHostRouterRemoteIngressPlacesTheOwner(t *testing.T) {
 			before := ownerHostUnplaced.Value()
 			hosts := &HostRoutes{Ingress: ingress, SelfNodeID: "self", ClusterMode: true, OwnerHost: tc.ownerHost}
 			var rr *httptest.ResponseRecorder
-			rose := misdirectedRise(func() { rr = do(newRouterHandler(&fakeResolver{}, hosts), tc.host, "/") })
+			rose := misdirectedRise(t, func() { rr = do(newRouterHandler(&fakeResolver{}, hosts), tc.host, "/") })
 			wantRise := map[string]int64{}
 			if tc.misdirect > 0 {
 				wantRise[misdirectedOwnedElsewhere] = tc.misdirect
@@ -226,6 +232,26 @@ func TestHostRouterRemoteIngressPlacesTheOwner(t *testing.T) {
 				t.Fatalf("aerolvm_ingress_owner_unplaced_total rose by %d, want %d", got, tc.unplaced)
 			}
 		})
+	}
+}
+
+// At the default info level a 421 is counted but writes no line: the host
+// comes from outside traffic, so a line per 421 at info would let any
+// client fill the log.
+func TestHostRouterMisdirectedLineIsDebugOnly(t *testing.T) {
+	var logs bytes.Buffer
+	h := newRouterHandlerLog(&fakeResolver{}, &HostRoutes{Owner: routedns.NewOwnerTable(), ClusterMode: true},
+		slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	var rr *httptest.ResponseRecorder
+	rose := misdirectedRise(t, func() { rr = do(h, "ghost.d.test", "/") })
+	if rr.Code != http.StatusMisdirectedRequest {
+		t.Fatalf("status = %d, want 421", rr.Code)
+	}
+	if !maps.Equal(rose, map[string]int64{misdirectedNotHeld: 1}) {
+		t.Fatalf("aerolvm_ingress_misdirected_total rose by %v, want not_held +1", rose)
+	}
+	if strings.Contains(logs.String(), "answered 421") {
+		t.Fatalf("info-level log has the 421 line: %q", logs.String())
 	}
 }
 
