@@ -221,6 +221,27 @@ func TestDrainMergesBackToBackSpillGaps(t *testing.T) {
 		}
 	})
 
+	// With no verifier, every egress record is a bad-capability gap: it
+	// stays apart from the garbage on either side.
+	t.Run("no verifier: an unverified record next to garbage stays apart", func(t *testing.T) {
+		s, spill := mergeSink(t)
+		s.spillVerify = nil
+		var payload []byte
+		payload = append(payload, strings.Repeat("x\n", 2)...)
+		payload = append(payload, mergeEgress(t, "a.example:443", "alpha")...)
+		payload = append(payload, mergeEgress(t, "b.example:443", "alpha")...)
+		payload = append(payload, strings.Repeat("x\n", 2)...)
+		cov96aWrite(t, spill, payload)
+		egress, gaps := kinds(chained(t, s))
+		var dropped []int64
+		for _, g := range gaps {
+			dropped = append(dropped, g.Dropped)
+		}
+		if len(egress) != 0 || len(dropped) != 3 || dropped[0] != 2 || dropped[1] != 2 || dropped[2] != 2 {
+			t.Fatalf("egress %d, gaps dropped = %v, want none and [2 2 2]", len(egress), dropped)
+		}
+	})
+
 	// A worker's loss markers say why it lost records (#2290): node gaps of
 	// two reasons stay two gaps, and a loss its capability files under its
 	// sandbox is that sandbox's record, not a gap, and ends the run.

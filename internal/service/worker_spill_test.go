@@ -776,3 +776,59 @@ func TestDrainRetiredSpillFolderThatWillNotGo(t *testing.T) {
 		t.Fatalf("stuck after removal = %v", s.workerStuck)
 	}
 }
+
+// A retired folder whose lock a worker still holds keeps its segment. The
+// driver retires the folder after Supervisor.Stop whatever Stop returned
+// (internal/runtime/wasm lifecycle.go), so a worker that did not stop may
+// still be spilling into it. The drain skips the busy lock and removes
+// nothing; once the lock is free it takes the segment, then the folder.
+func TestDrainKeepsARetiredFolderWhoseLockIsBusy(t *testing.T) {
+	s, root := workerSpillSink(t)
+	s.workerScanEvery = 0
+	dir := filepath.Join(root, auditlog.WorkerSpillRetiredPrefix+"w-0000000000000003")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	seg := filepath.Join(dir, auditlog.SpillFileName)
+	line := gapLine(t, "live-worker-gap")
+	cov96aWrite(t, seg, line)
+	lock := filepath.Join(dir, auditlog.LockFileName)
+	cov96aWrite(t, lock, nil)
+	f, err := os.OpenFile(lock, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	malformed := auditSpillMalformedTotal.Value()
+	for range 3 {
+		s.workerScanAt = time.Time{}
+		if s.drainSpill() {
+			t.Fatal("drained a retired folder whose lock a worker holds")
+		}
+	}
+	if raw, err := os.ReadFile(seg); err != nil || string(raw) != string(line) {
+		t.Fatalf("the busy folder's segment was touched: %q, %v", raw, err)
+	}
+	if _, err := os.Lstat(lock); err != nil {
+		t.Fatalf("the busy folder's lock was removed: %v", err)
+	}
+	if d := auditSpillMalformedTotal.Value() - malformed; d != 0 {
+		t.Fatalf("a worker's segment counted malformed %d times", d)
+	}
+	if out, _ := os.ReadFile(s.path); strings.Contains(string(out), "live-worker-gap") {
+		t.Fatal("a segment under a held lock was chained")
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	s.workerScanAt = time.Time{}
+	for s.drainSpill() {
+	}
+	if out, _ := os.ReadFile(s.path); !strings.Contains(string(out), "live-worker-gap") {
+		t.Fatalf("the segment was not taken once its lock was free: %s", out)
+	}
+	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+		t.Fatalf("the folder was kept after its segment was taken: %v", err)
+	}
+}

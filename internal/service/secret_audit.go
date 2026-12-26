@@ -1195,12 +1195,16 @@ var auditWorkerSpillStuckTotal = expvar.NewInt("aerolvm_audit_worker_spill_stuck
 // taken, with whatever else the worker left in it: a folder holding a file
 // of the worker's own would otherwise never empty, and be listed on every
 // scan for as long as sandboxd runs. sandboxd runs this, never the root
-// helper, and the worker is dead: the folder is renamed only after the
-// worker exits (worker.RemoveSpillFolder). The folder was the worker's to
-// write, so nothing in it is trusted: os.RemoveAll never follows a link
-// inside it, and removes a link as a link. A segment with no lock beside
-// it is not one a worker wrote (a worker takes the lock before it writes),
-// so it goes too, counted as malformed. A folder that will not go (in
+// helper. The worker is normally dead: the folder is renamed after
+// Supervisor.Stop, which waits for the worker to exit
+// (worker.RemoveSpillFolder). But the driver retires the folder whatever
+// Stop returned (internal/runtime/wasm lifecycle.go), so a worker that did
+// not stop may still spill into it: a segment with its lock beside it is
+// left for the drain, which takes it once the lock is free. The folder was
+// the worker's to write, so nothing in it is trusted: os.RemoveAll never
+// follows a link inside it, and removes a link as a link. A segment with
+// no lock beside it is not one a worker wrote (a worker takes the lock
+// before it writes), so it goes too, counted as malformed. A folder that will not go (in
 // privilege mode split sandboxd is not root, and cannot empty a folder
 // inside it that the worker shut) is warned about once and tried again on
 // later scans.
