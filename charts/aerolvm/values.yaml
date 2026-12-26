@@ -430,7 +430,9 @@ worker:
   registryCA:
     existingConfigMap: ""
     key: ca.crt
-  # Any other sandboxd setting, as SB_NAME: value.
+  # Any other sandboxd setting, as SB_NAME: value. In cluster mode most
+  # reach workers only; SB_LOG_LEVEL (debug, info, warn or error; info
+  # when unset) reaches the servers and gateways too.
   extraEnv: {}
 
   # containerd's images and every sandbox's writable layer. An emptyDir is
