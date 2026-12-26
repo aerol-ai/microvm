@@ -288,6 +288,26 @@ func TestSpillFileMaxBytes(t *testing.T) {
 			}
 		})
 	}
+	t.Run("an append is synced before it returns", func(t *testing.T) {
+		s := SpillFileIn(t.TempDir())
+		var synced []string
+		syncSpill = func(f *os.File) error {
+			synced = append(synced, f.Name())
+			return f.Sync()
+		}
+		t.Cleanup(func() { syncSpill = (*os.File).Sync })
+		if err := s.Append([]Event{GapMarker("n", 1, time.Unix(1, 0).UTC())}); err != nil {
+			t.Fatal(err)
+		}
+		if len(synced) != 1 || synced[0] != s.Path {
+			t.Fatalf("synced %v, want the spill file once", synced)
+		}
+		bad := errors.New("sync failed")
+		syncSpill = func(*os.File) error { return bad }
+		if err := s.Append([]Event{GapMarker("n", 1, time.Unix(1, 0).UTC())}); !errors.Is(err, bad) {
+			t.Fatalf("err = %v, want the sync error", err)
+		}
+	})
 	t.Run("a file it cannot size is not written", func(t *testing.T) {
 		s := SpillFileIn(t.TempDir())
 		s.MaxBytes = 1 << 20

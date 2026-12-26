@@ -4,12 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -27,10 +32,79 @@ func stopDrainState(t *testing.T) {
 			s.Close()
 		}
 		workerEgressDraining.Store(false)
-		takeHeldWorkerEgress()
+		resetHeldWorkerEgress()
 	})
 	workerEgressDraining.Store(false)
-	takeHeldWorkerEgress()
+	resetHeldWorkerEgress()
+}
+
+func resetHeldWorkerEgress() {
+	takeHeldWorkerEgress(true)
+	workerEgressHeld.mu.Lock()
+	workerEgressHeld.idle = nil
+	workerEgressHeld.mu.Unlock()
+}
+
+// exitWaits stands in waitForWorkerExit for a test: a record made after
+// the last write waits until free, and is counted. Registered after
+// stopDrainState, its cleanup frees the waiters first, so they let go of
+// the held-jobs lock before stopDrainState's cleanup takes it.
+type exitWaits struct {
+	n       atomic.Int32
+	release chan struct{}
+	once    sync.Once
+}
+
+func standInWorkerExit(t *testing.T) *exitWaits {
+	t.Helper()
+	w := &exitWaits{release: make(chan struct{})}
+	prev, prevW := waitForWorkerExit, exitStandIn
+	waitForWorkerExit = func() {
+		w.n.Add(1)
+		<-w.release
+	}
+	exitStandIn = w
+	t.Cleanup(func() {
+		w.free()
+		waitForWorkerExit, exitStandIn = prev, prevW
+	})
+	return w
+}
+
+// exitStandIn is the running test's stand-in (standInWorkerExit).
+var exitStandIn *exitWaits
+
+func (w *exitWaits) free() { w.once.Do(func() { close(w.release) }) }
+
+// lockSpill takes the spill file's lock, as a slow fsync holds an append:
+// the last write waits in it. unlock lets it go.
+func lockSpill(t *testing.T, s *workerEgressSpiller) (unlock func()) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(s.file.LockPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lf, err := os.OpenFile(s.file.LockPath, os.O_CREATE|os.O_RDONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	unlock = func() {
+		once.Do(func() {
+			_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+			_ = lf.Close()
+		})
+	}
+	t.Cleanup(unlock)
+	return unlock
+}
+
+func spillCut(s *workerEgressSpiller) bool {
+	s.intake.RLock()
+	defer s.intake.RUnlock()
+	return s.cut
 }
 
 // hungIngest is an ingest that takes every connection and never answers,
@@ -80,7 +154,7 @@ func heldPosting() int {
 
 // #2315: a stop with the ingest hung. The posters hold one post each, the
 // rest wait in their queue. The stop drain writes every record, marks the
-// held ones posted, and does not wait for a post.
+// held ones posted, and waits for a post no longer than StopPostWait.
 func TestStopDrainTakesHeldAndQueuedRecords(t *testing.T) {
 	stopDrainState(t)
 	port := hungIngest(t)
@@ -106,8 +180,8 @@ func TestStopDrainTakesHeldAndQueuedRecords(t *testing.T) {
 	}
 	// A post waits out workerEgressHTTP's 2 s timeout: a drain that waited
 	// for one would take that long.
-	if took := time.Since(start); took > time.Second {
-		t.Fatalf("the drain took %v: it waited for the hung posts", took)
+	if took := time.Since(start); took < StopPostWait || took > time.Second {
+		t.Fatalf("the drain took %v: want the posts out given %v, and no more", took, StopPostWait)
 	}
 	got := readWorkerSpillRecords(t, dir)
 	if len(got) != n {
@@ -273,6 +347,71 @@ func TestStopRefusesADialAlreadyUnderWay(t *testing.T) {
 	}
 }
 
+// refuseNewEgress waits for a dial that is being admitted (past its
+// second stop check, before its record): once it returns, that
+// connection's record is queued, and the drain after it takes it.
+func TestStopWaitsForADialBeingAdmitted(t *testing.T) {
+	stopDrainState(t)
+	backend, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	go func() {
+		for {
+			c, err := backend.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	entered, release := make(chan struct{}), make(chan struct{})
+	prev := nodeCheck
+	// The second call is track's, which runs while the dial holds the
+	// stop lock for reading.
+	var calls atomic.Int32
+	nodeCheck = func(netip.AddrPort) error {
+		if calls.Add(1) == 2 {
+			close(entered)
+			<-release
+		}
+		return nil
+	}
+	t.Cleanup(func() { nodeCheck = prev })
+	m := newNetMediator()
+	var made atomic.Bool
+	m.SetEgressObserver(func(string, string, string) { made.Store(true) })
+	dialed := make(chan error, 1)
+	go func() {
+		conn, err := m.DialContext(context.Background(), "sb-1", "tcp", backend.Addr().String())
+		if conn != nil {
+			_ = conn.Close()
+		}
+		dialed <- err
+	}()
+	<-entered
+	refused := make(chan struct{})
+	go func() {
+		m.refuseNewEgress()
+		close(refused)
+	}()
+	select {
+	case <-refused:
+		close(release)
+		t.Fatal("refuseNewEgress returned while a dial was being admitted")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	<-refused
+	if !made.Load() {
+		t.Fatal("refuseNewEgress returned before the admitted connection's record was made")
+	}
+	if err := <-dialed; err != nil {
+		t.Fatalf("the dial admitted before the stop: %v", err)
+	}
+}
+
 // The last write on its own, one case per way it can go.
 func TestStopDrainLastWrite(t *testing.T) {
 	rec := func(sb, dest string) workerEgressSpillRecord {
@@ -311,21 +450,64 @@ func TestStopDrainLastWrite(t *testing.T) {
 			},
 		},
 		{
-			name: "a record after the queue closed is counted as worker_stopped",
+			// Its maker (a dial) waits for the exit: nothing to write.
+			name: "a record after the queue closed waits for the exit",
 			setup: func(t *testing.T, s *workerEgressSpiller) {
 				s.intake.Lock()
 				s.cut = true
 				s.intake.Unlock()
-				s.enqueueRecord(rec("sb-a", "late:443"))
-				if len(s.ch) != 0 {
-					t.Fatal("a record entered the closed queue")
-				}
+				waitsForExit(t, s, rec("sb-a", "late:443"))
 			},
 			check: func(t *testing.T, got []workerEgressSpillRecord) {
-				if len(got) != 1 || got[0].Reason != auditlog.LossWorkerStopped || got[0].Dropped != 1 || got[0].SandboxID != "sb-a" || got[0].Capability != "cap-sb-a" {
+				if got != nil {
 					t.Fatalf("wrote %+v", got)
 				}
 			},
+		},
+		{
+			// #2315 review: all or nothing, the first records lost the room
+			// they fit in.
+			name: "a last write past the file's cap goes in chunks",
+			setup: func(t *testing.T, s *workerEgressSpiller) {
+				setFinalChunk(t, 5)
+				recs := make([]workerEgressSpillRecord, 20)
+				for i := range recs {
+					recs[i] = rec("sb-a", fmt.Sprintf("%s-%d:443", strings.Repeat("d", 100), i))
+				}
+				// Room for two chunks and a marker, not a third chunk.
+				probe := auditlog.SpillFileIn(t.TempDir())
+				if err := probe.AppendRecords(recs[:5]); err != nil {
+					t.Fatal(err)
+				}
+				st, err := os.Stat(probe.Path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.file.MaxBytes = 2*st.Size() + 600
+				for _, r := range recs {
+					s.enqueueRecord(r)
+				}
+			},
+			check: func(t *testing.T, got []workerEgressSpillRecord) {
+				if len(got) != 11 || got[10].Reason != auditlog.LossSpillWriteFailed || got[10].Dropped != 10 || got[10].SandboxID != "sb-a" {
+					t.Fatalf("wrote %d lines, last %+v: want 10 records and a count of the other 10", len(got), got[len(got)-1])
+				}
+				for i, r := range got[:10] {
+					if r.Kind != "egress" || r.Destination != fmt.Sprintf("%s-%d:443", strings.Repeat("d", 100), i) {
+						t.Fatalf("line %d: %+v", i, r)
+					}
+				}
+			},
+		},
+		{
+			name: "a count still coming after the rounds is an error",
+			setup: func(t *testing.T, s *workerEgressSpiller) {
+				prev := workerStopFinalRounds
+				workerStopFinalRounds = 0
+				t.Cleanup(func() { workerStopFinalRounds = prev })
+				s.noteLoss("sb-a", "cap-sb-a", auditlog.LossOverflow, 1)
+			},
+			wantErr: true,
 		},
 		{
 			// The records do not fit under the cap; their count does.
@@ -356,6 +538,7 @@ func TestStopDrainLastWrite(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			standInWorkerExit(t)
 			dir := t.TempDir()
 			if tc.dir == "file" {
 				dir = filepath.Join(dir, "not-a-folder")
@@ -376,15 +559,42 @@ func TestStopDrainLastWrite(t *testing.T) {
 			if err := s.finish(); err != nil {
 				t.Fatalf("a second finish wrote again: %v", err)
 			}
-			// After the last write the queue stays closed: a record is
-			// counted, never left in a queue nobody will write.
-			owed := s.owedTotal()
-			s.enqueueRecord(rec("sb-a", "after:443"))
-			if len(s.ch) != 0 || s.owedTotal() != owed+1 {
-				t.Fatalf("a record after the last write: %d queued, %d owed (was %d)", len(s.ch), s.owedTotal(), owed)
-			}
+			// After the last write the queue stays closed: a record's
+			// maker waits for the exit, and the record is neither queued
+			// for a write that will not come nor counted in a ledger the
+			// exit throws away.
+			waitsForExit(t, s, rec("sb-a", "after:443"))
 		})
 	}
+}
+
+// waitsForExit hands r to s, whose queue is closed, and checks that the
+// call waits for the exit (standInWorkerExit) and leaves nothing behind.
+func waitsForExit(t *testing.T, s *workerEgressSpiller, r workerEgressSpillRecord) {
+	t.Helper()
+	w := exitStandIn
+	before := w.n.Load()
+	owed := s.owedTotal()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.enqueueRecord(r)
+	}()
+	waitFor(t, "the record's maker to wait for the exit", func() bool { return w.n.Load() > before })
+	select {
+	case <-done:
+		t.Fatal("enqueueRecord returned before the exit")
+	default:
+	}
+	if len(s.ch) != 0 || s.owedTotal() != owed {
+		t.Fatalf("a record after the last write: %d queued, %d owed (was %d)", len(s.ch), s.owedTotal(), owed)
+	}
+}
+
+func setFinalChunk(t *testing.T, n int) {
+	prev := workerEgressFinalChunk
+	workerEgressFinalChunk = n
+	t.Cleanup(func() { workerEgressFinalChunk = prev })
 }
 
 // The writer's backoff after a failed append does not hold up the stop:
@@ -431,28 +641,308 @@ func TestStopDrainAfterTheWriterWasParked(t *testing.T) {
 	}
 }
 
-// A held job is the poster's or the drain's, never both.
+// A held job is the poster's or the drain's, never both: run through the
+// poster (postOrSpillQueued), with the drain's take at each point it can
+// come.
 func TestStopDrainHeldJobHasOneOwner(t *testing.T) {
-	stopDrainState(t)
-	job := egressAuditJob{sandboxID: "sb-1", address: "d:443"}
+	for _, tc := range []struct {
+		name string
+		// take: when the drain takes the job. "before-post": after the
+		// poster saw no drain, before it marks the post (the clock the
+		// ingest check reads runs there). "in-post": while the post is
+		// out. "": never.
+		take string
+		// status is the ingest's answer.
+		status int
+		// posts: posts the ingest saw. spilled/posted: the spill lines,
+		// and how many are marked posted. ipcFail: the poster counted a
+		// failed post.
+		posts, spilled, posted int
+		ipcFail                bool
+	}{
+		{name: "the drain takes it before its post", take: "before-post", status: http.StatusAccepted, spilled: 1},
+		{name: "the drain takes it while its post is out, then it fails", take: "in-post", status: http.StatusInternalServerError, posts: 1, spilled: 1, posted: 1},
+		{name: "the drain takes it while its post is out, then it lands", take: "in-post", status: http.StatusAccepted, posts: 1, spilled: 1, posted: 1},
+		{name: "nobody takes it, it lands", status: http.StatusAccepted, posts: 1},
+		{name: "nobody takes it, it fails", status: http.StatusInternalServerError, posts: 1, spilled: 1, ipcFail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stopDrainState(t)
+			workerEgressIngestDown.Store(nil)
+			inPost, answer := make(chan struct{}), make(chan struct{})
+			var posts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				posts.Add(1)
+				if tc.take == "in-post" {
+					close(inPost)
+					<-answer
+				}
+				w.WriteHeader(tc.status)
+			}))
+			defer srv.Close()
+			// Before srv.Close (deferred later, run first): a test that
+			// fails with the post held must still let the handler return.
+			var answered sync.Once
+			answerNow := func() { answered.Do(func() { close(answer) }) }
+			defer answerNow()
+			if tc.take == "before-post" {
+				prev := workerEgressNow
+				var once sync.Once
+				workerEgressNow = func() time.Time {
+					once.Do(func() { spillHeldWorkerEgress(false) })
+					return prev()
+				}
+				t.Cleanup(func() { workerEgressNow = prev })
+			}
+			dir := t.TempDir()
+			spill := newWorkerEgressSpiller(dir, "n-owner")
+			fails := workerEgressIPCFail.Value()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				postOrSpillWorkerEgress(egressAuditJob{
+					port: strings.TrimPrefix(srv.URL, "http://127.0.0.1:"), capability: "cap", spill: spill,
+					sandboxID: "sb-1", network: "tcp", address: "d:443",
+				})
+			}()
+			if tc.take == "in-post" {
+				<-inPost
+				spillHeldWorkerEgress(false)
+				if heldPosting() != 1 {
+					t.Fatal("the take of jobs not posted took the one out")
+				}
+				spillHeldWorkerEgress(true)
+				answerNow()
+			}
+			<-done
+			if err := spill.finish(); err != nil {
+				t.Fatal(err)
+			}
+			got := readWorkerSpillRecords(t, dir)
+			posted := 0
+			for _, r := range got {
+				if r.Destination != "d:443" || r.EventID == "" {
+					t.Fatalf("spilled %+v", r)
+				}
+				if r.Posted {
+					posted++
+				}
+			}
+			if int(posts.Load()) != tc.posts || len(got) != tc.spilled || posted != tc.posted {
+				t.Fatalf("%d posts, %d spilled (%d posted): want %d, %d (%d)", posts.Load(), len(got), posted, tc.posts, tc.spilled, tc.posted)
+			}
+			if failed := workerEgressIPCFail.Value() > fails; failed != tc.ipcFail {
+				t.Fatalf("a failed post counted: %v, want %v", failed, tc.ipcFail)
+			}
+			if n := len(takeHeldWorkerEgress(true)); n != 0 {
+				t.Fatalf("%d jobs still held", n)
+			}
+		})
+	}
+}
 
-	taken := holdWorkerEgress(job)
-	if got := takeHeldWorkerEgress(); len(got) != 1 || got[0].posting {
-		t.Fatalf("took %+v, want one job not yet posted", got)
+// #2315 review (P2-1): the stop drain lets the posts already out finish.
+// A post the ingest answers within StopPostWait is in the chain and is not
+// spilled, so sandboxd gets one copy of each record: before, every post out
+// was spilled marked posted, and one answered in under a second kept no key
+// at sandboxd, so both copies were written.
+func TestStopDrainLetsPostsOutFinish(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		// The ingest wrote them: in the chain, not spilled.
+		{name: "answered 2xx", status: http.StatusAccepted},
+		// An answer about the record: spilled by its poster, not posted.
+		{name: "answered 5xx", status: http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stopDrainState(t)
+			workerEgressIngestDown.Store(nil)
+			var mu sync.Mutex
+			took := map[string]bool{}
+			gate := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				<-gate
+				time.Sleep(5 * time.Millisecond) // the ingest's write
+				if tc.status == http.StatusAccepted {
+					mu.Lock()
+					took[r.Header.Get(workerEgressEventIDHdr)] = true
+					mu.Unlock()
+				}
+				w.WriteHeader(tc.status)
+			}))
+			defer srv.Close()
+			var opened sync.Once
+			openGate := func() { opened.Do(func() { close(gate) }) }
+			defer openGate() // before srv.Close, as above
+			dir := t.TempDir()
+			spill := newWorkerEgressSpiller(dir, "n-out")
+			spill.start()
+			workerEgressSpill.Store(spill)
+			ensureWorkerEgressPool()
+			const n = 200
+			for i := range n {
+				sendWorkerEgress(workerEgressQ, egressAuditJob{
+					port: strings.TrimPrefix(srv.URL, "http://127.0.0.1:"), capability: "cap", node: "n-out", spill: spill,
+					sandboxID: "sb-1", network: "tcp", address: fmt.Sprintf("d%d.example:443", i),
+				})
+			}
+			waitFor(t, "every poster to hold a post", func() bool { return heldPosting() == workerEgressWorkers })
+			// The posts out are answered once the drain has begun.
+			workerStopDrainStep = openGate
+			t.Cleanup(func() { workerStopDrainStep = nil })
+			start := time.Now()
+			if err := drainWorkerEgress(); err != nil {
+				t.Fatalf("drain: %v", err)
+			}
+			if d := time.Since(start); d >= StopPostWait {
+				t.Fatalf("the drain took %v: it waited out StopPostWait for posts answered in ms", d)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			spilled := map[string]bool{}
+			for _, rec := range readWorkerSpillRecords(t, dir) {
+				if rec.Posted {
+					t.Fatalf("record %s spilled marked posted: its post was answered", rec.EventID)
+				}
+				if took[rec.EventID] {
+					t.Fatalf("record %s is in the chain and spilled too", rec.EventID)
+				}
+				spilled[rec.EventID] = true
+			}
+			if len(took)+len(spilled) != n {
+				t.Fatalf("%d written by the ingest and %d spilled, want %d in all", len(took), len(spilled), n)
+			}
+			if tc.status == http.StatusAccepted && len(took) == 0 {
+				t.Fatal("no post landed during the drain")
+			}
+		})
 	}
-	if taken.markPosting() {
-		t.Fatal("a job the drain spilled as not posted could still be posted")
-	}
-	if taken.release() {
-		t.Fatal("the poster still owns a job the drain took")
-	}
+}
 
-	mine := holdWorkerEgress(job)
-	if !mine.markPosting() || !mine.release() {
-		t.Fatal("a job nobody took is the poster's")
+// #2315 review (P2-2): a record made while the last write is under way
+// (past its ledger, here waiting on the spill lock as on a slow fsync).
+// Before, it was counted in a ledger the exit threw away. Now its maker
+// waits for the exit: the dial is not refused, no connection opens, and
+// there is nothing to record.
+func TestStopDrainARecordDuringTheLastWriteWaitsForTheExit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// make makes the record: a dial, or a denial on a connection that
+		// is open already (the SNI check's).
+		make func(m *NetMediator) error
+	}{
+		{name: "a dial", make: func(m *NetMediator) error {
+			_, err := m.DialContext(context.Background(), "sb-zz", "tcp", "127.0.0.1:9")
+			return err
+		}},
+		{name: "a denial on an open connection", make: func(m *NetMediator) error {
+			m.observeDenial("sb-zz", "tcp", "other.example:443", reasonSNIMismatch)
+			return nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stopDrainState(t)
+			exits := standInWorkerExit(t)
+			dir := filepath.Join(t.TempDir(), "audit")
+			t.Setenv("SB_EGRESS_ATTRIBUTION_ENABLED", "true")
+			t.Setenv("SB_AUDIT_INGEST_PORT", "")
+			t.Setenv("SB_AUDIT_SPILL_DIR", dir)
+			t.Setenv("SB_NODE_ID", "n-zz")
+			m := newNetMediator()
+			installDefaultEgressObserver(m, func(string) (egressAuditBinding, bool) {
+				return egressAuditBinding{capability: "cap-zz", incarnationID: "inc-zz"}, true
+			})
+			spill := workerEgressSpill.Load()
+			if spill == nil {
+				t.Fatal("no spill writer")
+			}
+			unlock := lockSpill(t, spill)
+			// One record for the last write, so it has an append to make.
+			var once sync.Once
+			workerStopDrainStep = func() {
+				once.Do(func() {
+					spillWorkerEgressJob(egressAuditJob{
+						capability: "cap-zz", node: "n-zz", spill: spill,
+						sandboxID: "sb-zz", network: "tcp", address: "held.example:443",
+					}, false)
+				})
+			}
+			t.Cleanup(func() { workerStopDrainStep = nil })
+			m.refuseNewEgress()
+			res := make(chan error, 1)
+			go func() { res <- drainWorkerEgress() }()
+			waitFor(t, "the last write to close the queue", func() bool { return spillCut(spill) })
+			made := make(chan error, 1)
+			go func() { made <- tc.make(m) }()
+			waitFor(t, "the record's maker to wait for the exit", func() bool { return exits.n.Load() == 1 })
+			select {
+			case err := <-made:
+				t.Fatalf("the maker returned during the last write: %v", err)
+			default:
+			}
+			if n := spill.owedTotal(); n != 0 {
+				t.Fatalf("%d counted in the ledger the exit throws away", n)
+			}
+			unlock()
+			select {
+			case err := <-res:
+				if err != nil {
+					t.Fatalf("drain: %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the drain never ended")
+			}
+			got := readWorkerSpillRecords(t, dir)
+			if len(got) != 1 || got[0].Destination != "held.example:443" {
+				t.Fatalf("wrote %+v: want the held record alone", got)
+			}
+		})
 	}
-	if got := takeHeldWorkerEgress(); len(got) != 0 {
-		t.Fatalf("a released job was still held: %+v", got)
+}
+
+// #2315 review (P2-2): a count that comes in while the last write's first
+// append is under way is written in a next round, not left in memory.
+func TestStopDrainLastWriteTakesACountThatCameDuringIt(t *testing.T) {
+	dir := t.TempDir()
+	s := newWorkerEgressSpiller(dir, "n-round")
+	s.enqueueRecord(workerEgressSpillRecord{Event: workerEgressAuditEvent{Kind: "egress", SandboxID: "sb-a", Destination: "d:443"}, Capability: "cap-a"})
+	s.noteLoss("sb-a", "cap-a", auditlog.LossOverflow, 1)
+	unlock := lockSpill(t, s)
+	res := make(chan error, 1)
+	go func() { res <- s.finish() }()
+	// The first append has the ledger: it waits in the lock now.
+	waitFor(t, "the first append to take the ledger", func() bool { return spillCut(s) && s.owedTotal() == 0 })
+	s.noteLoss("sb-a", "cap-a", auditlog.LossOverflow, 2)
+	unlock()
+	if err := <-res; err != nil {
+		t.Fatal(err)
+	}
+	var counts []int64
+	for _, r := range readWorkerSpillRecords(t, dir) {
+		if r.Reason == auditlog.LossOverflow {
+			counts = append(counts, r.Dropped)
+		}
+	}
+	if len(counts) != 2 || counts[0] != 1 || counts[1] != 2 || s.owedTotal() != 0 {
+		t.Fatalf("overflow markers %v, %d still owed: want 1, then 2, and nothing owed", counts, s.owedTotal())
+	}
+}
+
+// The stop's time budget (#2315): the grace sandboxd gives, and the parts
+// of the drain that must fit in it with room for the last write.
+func TestWorkerStopBudget(t *testing.T) {
+	if workerStopGrace != 250*time.Millisecond {
+		t.Fatalf("workerStopGrace = %v, want 250ms (the docs and runbook say so)", workerStopGrace)
+	}
+	if StopPostWait != 100*time.Millisecond || workerStopSettle >= StopPostWait {
+		t.Fatalf("StopPostWait = %v, settle %v: want 100ms, with the settle inside it", StopPostWait, workerStopSettle)
+	}
+	if workerStopGrace-StopPostWait < 100*time.Millisecond {
+		t.Fatalf("%v left for the last write's fsync", workerStopGrace-StopPostWait)
 	}
 }
 

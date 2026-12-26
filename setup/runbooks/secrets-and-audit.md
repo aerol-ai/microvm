@@ -656,8 +656,9 @@ What to expect and check:
    and keeps the loss owed until the next marker lands. The reason is
    `overflow` for a full queue, `spill_write_failed` for records lost to
    a failed write (or queued behind one), and `worker_stopped` for records
-   that reached a worker after its last write began as it stopped (see
-   "Stop" in `setup/runbooks/wasm-runtime-health.md`). A marker carries its sandbox's
+   a stopping worker could not hand to its last write in time. Those it
+   cannot tie to a sandbox, so their marker is a `gap` (see "Stop" in
+   `setup/runbooks/wasm-runtime-health.md`). A marker carries its sandbox's
    capability, and the drain files it as that sandbox's `egress` record with
    the reason and a `dropped` count, so only that sandbox's page shows it.
    A marker whose capability does not verify, or names another sandbox than
@@ -865,9 +866,17 @@ too, and the log held the record twice.
 Now the worker gives the post and the spill line the same id, and sends
 the time it sent the post. The node's audit writer keeps the sandbox and
 id of each record that may have a copy, and does not write a copy that
-comes later. A record may have a copy when its post was written a second
-or more after the worker sent it, or when its spill line says the post got
-no answer. Other records keep no key, so the set stays small.
+comes later. A record may have a copy when its post was written 50 ms or
+more after the worker sent it, or when its spill line says the post got no
+answer. Other records keep no key, so the set stays small: on a healthy
+ingest a post is written in a few ms.
+
+The 50 ms is for a stopping worker. It gives the posts it has out 100 ms
+to finish, then spills the ones still out, marked as maybe sent. Such a
+post was sent before the stop and had no answer 100 ms later, so the
+writer wrote it 50 ms or more after it was sent (the answer still has to
+travel back), and kept its key. Before, the bound was a second, and every
+busy sandbox's delete wrote a few records twice.
 
 - `aerolvm_audit_egress_duplicate_total` counts the copies it skipped. A
   skipped copy leaves no record in the chain: this counter is the only
@@ -897,7 +906,12 @@ at most 4,096 of one sandbox.
 - Past 65,536 keys the oldest goes first. Each worker that loses the
   ingest keys only the posts it had in flight (at most 8), then spills
   without posting for 5 seconds, so this covers a stall across about 8,000
-  workers.
+  workers. An ingest that is slow but answers (50 ms or more a post) keys
+  every post: at most 8 a post time per worker, so up to 160 a second
+  each at 50 ms. Then the set turns over faster than its hour, and the
+  share below drops each sandbox's oldest keys first. The keys a stop
+  needs are the newest, so they stay; a copy whose key went is written
+  twice, never lost.
 - Past 4,096 keys of one sandbox, that sandbox's oldest goes first, even
   when the whole set is full. So a sandbox whose worker marks every record
   as maybe copied holds at most 4,096 keys. Once it holds them, it pushes

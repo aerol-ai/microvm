@@ -10,6 +10,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/aerol-ai/microvm/pkg/auditlog"
 )
 
 // stopWorker's exit status says whether the last write landed.
@@ -92,7 +94,9 @@ const stopChildEnv = "AEROL_WASM_STOP_CHILD"
 
 // TestStopChild is the worker for the Supervisor.Stop tests. "serve": a
 // real worker (RunCLI). "ignore": a worker that ignores SIGTERM, as one
-// stuck in a write would; it says it is ready once it does.
+// stuck in a write would; it says it is ready once it does. "spill": a
+// worker that holds one record for its last write, in the spill folder
+// sandboxd names for it.
 func TestStopChild(t *testing.T) {
 	mode, sock := os.Getenv(stopChildEnv), os.Getenv(stopChildEnv+"_SOCK")
 	switch mode {
@@ -102,6 +106,13 @@ func TestStopChild(t *testing.T) {
 		_ = RunCLI([]string{sock})
 	case "ignore":
 		signal.Ignore(syscall.SIGTERM)
+		signalReady(takeReadyFD())
+		time.Sleep(time.Minute)
+	case "spill":
+		s := newWorkerEgressSpiller(filepath.Join(os.Getenv(spillEnv), spillLabel(spawnSpec{}, sock)), "n-child")
+		workerEgressSpill.Store(s)
+		s.enqueueRecord(workerEgressSpillRecord{Event: workerEgressAuditEvent{Kind: "egress", SandboxID: "sb-stop", Destination: "held.example:443"}, Capability: "cap"})
+		defer watchStopSignal(&Server{})()
 		signalReady(takeReadyFD())
 		time.Sleep(time.Minute)
 	}
@@ -234,5 +245,30 @@ func TestEndWorkerSignalErrors(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// #2315 review: Stop retires the worker's spill folder only once the
+// worker has exited. The last write runs in the grace: a folder retired
+// before it would be made again by the write (the worker's own, 0700 in
+// privilege mode split), under the live name, and its records would wait
+// there for a worker that never comes.
+func TestSupervisorStopRetiresTheSpillAfterTheLastWrite(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv(spillEnv, root)
+	sup, st := stopSupervisor(t, "spill")
+	label := spillLabel(st.spec, st.socketPath)
+	if err := sup.Stop("sb-stop"); err != nil {
+		t.Fatal(err)
+	}
+	if code := st.cmd.ProcessState.ExitCode(); code != 0 {
+		t.Fatalf("the worker exited %d, want 0", code)
+	}
+	if _, err := os.Lstat(filepath.Join(root, label)); !os.IsNotExist(err) {
+		t.Fatalf("the worker's live folder is there after Stop (%v): its last write landed after the folder was retired", err)
+	}
+	got := readWorkerSpillRecords(t, filepath.Join(root, auditlog.WorkerSpillRetiredPrefix+label))
+	if len(got) != 1 || got[0].Destination != "held.example:443" {
+		t.Fatalf("the retired folder holds %+v, want the held record", got)
 	}
 }

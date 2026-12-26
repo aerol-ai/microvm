@@ -42,7 +42,7 @@ const (
 	// spill file could not be written (auditlog.LossSpillWriteFailed).
 	secretAuditReasonSpillWriteFailed = auditlog.LossSpillWriteFailed
 	// secretAuditReasonWorkerStopped is a WASM worker's loss of records
-	// that reached it after its last write as it stopped
+	// it could not hand to its last write as it stopped
 	// (auditlog.LossWorkerStopped, #2315).
 	secretAuditReasonWorkerStopped = auditlog.LossWorkerStopped
 	// secretAuditReasonRateLimited marks the coalesced egress record that

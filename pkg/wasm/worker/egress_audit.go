@@ -197,8 +197,11 @@ func sendWorkerEgress(q *egressQueue, job egressAuditJob) {
 	select {
 	case q.ch <- job:
 	default:
-		q.pending.Add(-1)
+		// Counted before pending drops: a stop drain that sees pending at
+		// 0 then knows the count is in the ledger, and its last write
+		// takes it.
 		noteWorkerEgressOverflow(job.sandboxID, job.capability)
+		q.pending.Add(-1)
 	}
 }
 
@@ -298,39 +301,47 @@ func postOrSpillQueued(job egressAuditJob, q *egressQueue) {
 	}
 	if post {
 		if !held.markPosting() {
+			// The stop drain took the job first and spilled it, not
+			// posted: a post now would be a copy sandboxd keeps twice.
 			return
 		}
 		err := postWorkerEgressAudit(job)
-		if !held.release() {
+		var status statusError
+		rejected := err != nil && errors.As(err, &status) && status >= http.StatusBadRequest && status < http.StatusInternalServerError
+		// No answer at all: the ingest is gone, or on another port. A 5xx
+		// is an answer, about this record only.
+		posted = err != nil && !errors.As(err, &status)
+		// IPC unavailable — the record goes to the spill writer, as part
+		// of the release; never to secrets.jsonl. A nil writer (no spill
+		// dir) counts a drop.
+		var rec *workerEgressSpillRecord
+		if err != nil && !rejected {
+			r := workerEgressRecord(job, posted)
+			rec = &r
+		}
+		if !held.release(rec) {
 			// The stop drain took the record while its post was out and
 			// spilled it, marked posted.
 			return
 		}
-		if err == nil {
-			return
-		}
-		var status statusError
-		if errors.As(err, &status) && status >= http.StatusBadRequest && status < http.StatusInternalServerError {
-			// The daemon was reachable and refused this record's identity or
-			// shape. Spilling it would only re-present the same rejected
-			// capability to the same daemon's drain.
+		switch {
+		case err == nil:
+		case rejected:
+			// The daemon was reachable and refused this record's identity
+			// or shape. Spilling it would only re-present the same
+			// rejected capability to the same daemon's drain.
 			workerEgressRejected.Add(1)
-			return
+		default:
+			if posted {
+				workerEgressIngestDown.Store(&ingestDown{port: job.port, until: workerEgressNow().Add(workerEgressIngestRetry)})
+			}
+			workerEgressIPCFail.Add(1)
 		}
-		if !errors.As(err, &status) {
-			// No answer at all: the ingest is gone, or on another port.
-			// A 5xx is an answer, about this record only.
-			workerEgressIngestDown.Store(&ingestDown{port: job.port, until: workerEgressNow().Add(workerEgressIngestRetry)})
-			posted = true
-		}
-		workerEgressIPCFail.Add(1)
-	} else if !held.release() {
-		// Taken by the stop drain, which spilled it.
 		return
 	}
-	// IPC unavailable — hand the record to the spill writer; never touch
-	// secrets.jsonl. A nil writer (no spill dir) counts a drop.
-	job.spill.enqueueRecord(workerEgressRecord(job, posted))
+	rec := workerEgressRecord(job, false)
+	// A false release: the stop drain took the job, and spilled it.
+	_ = held.release(&rec)
 }
 
 // workerEgressRecord is job's spill line. The identity fields ride along
@@ -474,10 +485,10 @@ type workerEgressSpiller struct {
 	done     chan struct{}
 
 	// intake and cut close the queue for the last write, when the worker
-	// stops (#2315). Once cut, a record is counted under worker_stopped
-	// instead of queued. enqueueRecord holds intake for reading across its
-	// check and its send, so no record lands in the queue after the last
-	// write has emptied it.
+	// stops (#2315). Once cut, a record is not queued: its maker waits for
+	// the exit (waitForWorkerExit). enqueueRecord holds intake for reading
+	// across its check and its send, so no record lands in the queue after
+	// the last write has emptied it.
 	intake sync.RWMutex
 	cut    bool
 	// finishing carries the stop drain's request for the last write. wake
@@ -644,13 +655,16 @@ func (s *workerEgressSpiller) enqueueRecord(rec workerEgressSpillRecord) {
 		return
 	}
 	s.intake.RLock()
-	defer s.intake.RUnlock()
 	if s.cut {
-		// The last write has closed the queue (#2315). The ledger is
-		// still owed: the last write takes it after the queue.
-		s.noteLoss(rec.Event.SandboxID, rec.Capability, auditlog.LossWorkerStopped, 1)
+		// The last write has closed the queue (#2315), and may have
+		// taken the ledger already: a count now could be lost with the
+		// exit. The dial or write that made this record waits for the
+		// exit instead, so it never completes (waitForWorkerExit).
+		s.intake.RUnlock()
+		waitForWorkerExit()
 		return
 	}
+	defer s.intake.RUnlock()
 	select {
 	case s.ch <- rec:
 	default:

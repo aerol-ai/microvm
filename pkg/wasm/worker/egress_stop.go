@@ -20,15 +20,24 @@ import (
 //
 //  1. refuses every new connection, as a recorded denial
 //     (NetMediator.refuseNewEgress), so none goes out unrecorded;
-//  2. stops posting: a post could outlast the grace, and the spill file is
-//     the record's durable path either way;
-//  3. takes the records the posters hold (a post that went out is spilled
-//     with posted set, so sandboxd keeps one copy if the post landed too)
-//     and the records still queued for them;
-//  4. asks the spill writer for its last write: it closes its queue, then
-//     appends every queued record and the loss ledger in one batch, one
-//     fsync. A record that comes after the queue closed is counted in that
-//     ledger as worker_stopped.
+//  2. stops posting: a new post could outlast the grace, and the spill
+//     file is the record's durable path either way;
+//  3. takes the records still queued for the posters, and the ones a
+//     poster holds but has not posted yet;
+//  4. lets the posts already out finish, up to workerStopPostWait after
+//     the drain began. A post answered 2xx is done: its record is in the
+//     chain and is not spilled. A post still out then is spilled, marked
+//     posted, and sandboxd keeps one copy if it lands too: its ingest
+//     keeps the key of every post it writes egressPostLate or more after
+//     the worker sent it (internal/service), and egressPostLate is half
+//     this wait;
+//  5. asks the spill writer for its last write: it closes its queue, then
+//     appends every queued record and the loss ledger, in chunks under
+//     the file's cap, and the ledger again until nothing is owed. Once the
+//     queue is closed, whatever would make a new record (a dial, a denial
+//     on an open connection) waits for the exit instead
+//     (waitForWorkerExit): it never completes, so it leaves nothing to
+//     record.
 //
 // Then it exits. A worker with nothing to write writes nothing.
 
@@ -42,6 +51,39 @@ var workerEgressDraining atomic.Bool
 // sandbox (the drain cannot see it), so it is still on disk as a loss.
 const workerStopSettle = 50 * time.Millisecond
 
+// StopPostWait is how long, from the start of the stop drain, the posts
+// already out get to finish (step 4 above). It is about 100 ms of the
+// 250 ms grace: the rest is for the last write's fsync. A post on a healthy
+// ingest is answered in a few ms. sandboxd's ingest keys every post it
+// writes half this or more after its send (egressPostLate), so a post the
+// drain spills as posted has a key there: it was sent before the drain
+// began and had no answer this long after. Half, not all: the answer
+// still has to reach the worker after the ingest wrote the record.
+const StopPostWait = 100 * time.Millisecond
+
+// workerStopFinalRounds bounds the last write's rounds for the ledger
+// (writeFinal): a count that came in during an append is written in the
+// next. Once the queue is closed nothing makes a new record, so a second
+// round is rare and a fourth would mean something still counts: the last
+// write then reports an error (exit status 4). A var for tests.
+var workerStopFinalRounds = 3
+
+// workerEgressFinalChunk is the most records one append of the last write
+// takes. The spill file has a cap (auditlog.WorkerSpillMaxBytes): a write
+// past it is refused whole, so the last write goes in chunks, and only the
+// chunks the file cannot take are lost (and counted). A chunk is a few
+// hundred KB; the queue holds at most workerEgressSpillQueue records, so a
+// last write is a few appends at most. A var for tests.
+var workerEgressFinalChunk = 1024
+
+// waitForWorkerExit is what a record that comes after the last write
+// closed the queue does: it waits for the worker's exit, which follows at
+// once. Its caller is the dial, or the connection write, that made the
+// record, so that dial or write never completes: no connection opens and
+// no byte leaves after the last write, and there is nothing to record. A
+// count in memory instead would be lost with the exit. Tests stand it in.
+var waitForWorkerExit = func() { select {} }
+
 // workerEgressHeld are the jobs the posters hold, from when one takes a job
 // off the queue until it has posted it or handed it to the spill writer.
 // The stop drain takes them, so a poster stuck in a post the ingest never
@@ -49,6 +91,9 @@ const workerStopSettle = 50 * time.Millisecond
 var workerEgressHeld struct {
 	mu   sync.Mutex
 	jobs map[*heldEgressJob]struct{}
+	// idle, when set, is closed by the next release of a job whose post
+	// was out: the stop drain waits on it (awaitWorkerEgressPosts).
+	idle chan struct{}
 }
 
 // heldEgressJob is one held job, and whether its post went out.
@@ -82,33 +127,86 @@ func (h *heldEgressJob) markPosting() bool {
 	return true
 }
 
-// release ends the hold. false: the stop drain took the job and spilled
-// it, and the poster does nothing more with it.
-func (h *heldEgressJob) release() bool {
+// release ends the hold. rec, when not nil, is the record's spill line:
+// it goes to its spill writer before the hold ends, under the same lock,
+// so once the stop drain sees the job gone, the record is in the writer's
+// queue and the last write takes it. Queued after the lock, it could reach
+// the queue after the last write closed it. false: the stop drain took the
+// job and spilled it, and the poster does nothing more with it.
+//
+// Lock order: workerEgressHeld.mu, then the writer's intake. The last
+// write takes the intake alone.
+func (h *heldEgressJob) release(rec *workerEgressSpillRecord) bool {
 	workerEgressHeld.mu.Lock()
 	defer workerEgressHeld.mu.Unlock()
-	_, ok := workerEgressHeld.jobs[h]
+	if _, ok := workerEgressHeld.jobs[h]; !ok {
+		return false
+	}
+	if rec != nil {
+		h.job.spill.enqueueRecord(*rec)
+	}
 	delete(workerEgressHeld.jobs, h)
-	return ok
+	if h.posting && workerEgressHeld.idle != nil {
+		close(workerEgressHeld.idle)
+		workerEgressHeld.idle = nil
+	}
+	return true
 }
 
-// takeHeldWorkerEgress takes every held job from the posters.
-func takeHeldWorkerEgress() []heldEgressJob {
+// takeHeldWorkerEgress takes the held jobs from the posters: all of them,
+// or only those whose post is not out.
+func takeHeldWorkerEgress(all bool) []heldEgressJob {
 	workerEgressHeld.mu.Lock()
 	defer workerEgressHeld.mu.Unlock()
 	out := make([]heldEgressJob, 0, len(workerEgressHeld.jobs))
 	for h := range workerEgressHeld.jobs {
+		if h.posting && !all {
+			continue
+		}
 		out = append(out, *h)
+		delete(workerEgressHeld.jobs, h)
 	}
-	clear(workerEgressHeld.jobs)
 	return out
 }
 
-// spillHeldWorkerEgress takes every held job and spills it, marked posted
-// when its post went out.
-func spillHeldWorkerEgress() {
-	for _, h := range takeHeldWorkerEgress() {
+// spillHeldWorkerEgress takes held jobs (takeHeldWorkerEgress) and spills
+// them, marked posted when their post went out.
+func spillHeldWorkerEgress(all bool) {
+	for _, h := range takeHeldWorkerEgress(all) {
 		spillWorkerEgressJob(h.job, h.posting)
+	}
+}
+
+// awaitWorkerEgressPosts waits until no held job's post is out, or until
+// deadline.
+func awaitWorkerEgressPosts(deadline time.Time) {
+	for {
+		workerEgressHeld.mu.Lock()
+		out := false
+		for h := range workerEgressHeld.jobs {
+			if h.posting {
+				out = true
+				break
+			}
+		}
+		if !out {
+			workerEgressHeld.mu.Unlock()
+			return
+		}
+		idle := make(chan struct{})
+		workerEgressHeld.idle = idle
+		workerEgressHeld.mu.Unlock()
+		wait := time.Until(deadline)
+		if wait <= 0 {
+			return
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-idle:
+			t.Stop()
+		case <-t.C:
+			return
+		}
 	}
 }
 
@@ -124,16 +222,17 @@ func spillWorkerEgressJob(job egressAuditJob, posted bool) {
 	job.spill.enqueueRecord(workerEgressRecord(job, posted))
 }
 
-// drainWorkerEgress is steps 2 to 4 above. The mediator refuses new
+// drainWorkerEgress is steps 2 to 5 above. The mediator refuses new
 // connections already. It returns an error when the last write put
 // neither the records nor their loss count on disk.
 func drainWorkerEgress() error {
 	spill := workerEgressSpill.Load()
 	// The writer holds its batches from here, so the last write takes
-	// everything in one append.
+	// everything.
 	spill.hold()
+	start := time.Now()
 	workerEgressDraining.Store(true)
-	settle := time.Now().Add(workerStopSettle)
+	settle := start.Add(workerStopSettle)
 	q := workerEgressQ
 	for {
 		// pending first, then the take. A poster holds its job before it
@@ -141,6 +240,12 @@ func drainWorkerEgress() error {
 		// is held already, and the take below gets it. Taken the other way
 		// round, a job held between the take and the read was missed: the
 		// read saw 0 and the drain ended with the job still held.
+		//
+		// The take leaves a job whose post is out (step 4). A post goes
+		// out only after its poster saw draining unset and marked it,
+		// under the lock this take holds: so every post that is out was
+		// marked before the first take, right after draining was set, and
+		// a job held after it sees draining and is not posted.
 		var left int64
 		if q != nil {
 			left = q.pending.Load()
@@ -148,7 +253,7 @@ func drainWorkerEgress() error {
 		if step := workerStopDrainStep; step != nil {
 			step()
 		}
-		spillHeldWorkerEgress()
+		spillHeldWorkerEgress(false)
 		if q != nil {
 			for drained := false; !drained; {
 				select {
@@ -168,7 +273,7 @@ func drainWorkerEgress() error {
 			// read gets a job held in between, which is then both written
 			// and counted: the count is an upper bound, never short.
 			n := q.pending.Load()
-			spillHeldWorkerEgress()
+			spillHeldWorkerEgress(false)
 			if n > 0 {
 				spill.noteLoss("", "", auditlog.LossWorkerStopped, n)
 			}
@@ -176,6 +281,10 @@ func drainWorkerEgress() error {
 		}
 		time.Sleep(50 * time.Microsecond)
 	}
+	awaitWorkerEgressPosts(start.Add(StopPostWait))
+	// Still out: spilled, marked posted. A poster's answer after this
+	// finds its job gone (release) and does nothing more.
+	spillHeldWorkerEgress(true)
 	return spill.finish()
 }
 
@@ -229,11 +338,13 @@ func (s *workerEgressSpiller) finish() error {
 }
 
 // writeFinal is the last write. It closes the queue, then appends what is
-// queued and what the ledger owes, the ledger last so it counts what came
-// after the close. If the append fails, the records are owed as
-// spill_write_failed and a second, small append carries the markers alone:
-// the loss is then on disk with its count. It returns an error only when
-// neither append landed.
+// queued, in chunks of at most workerEgressFinalChunk records, the first
+// with the markers for what the ledger owes. A chunk the file does not
+// take is lost with every chunk after it: their records are owed as
+// spill_write_failed (failedAppend). Then it appends the markers for what
+// is owed, round after round, until nothing is: a failed chunk's count, or
+// one that came in during an append. So the loss is on disk with its
+// count. It returns an error when a count could not be written.
 func (s *workerEgressSpiller) writeFinal() error {
 	s.intake.Lock()
 	s.cut = true
@@ -248,28 +359,42 @@ func (s *workerEgressSpiller) writeFinal() error {
 			drained = true
 		}
 	}
-	owed := s.takeOwed()
-	batch := append(s.lossMarkers(owed, time.Now().UTC(), len(recs)), recs...)
-	if len(batch) == 0 {
-		return nil
-	}
-	err := s.file.AppendRecords(batch)
-	if err == nil {
+	var failed error
+	lost := 0
+	for first := true; len(recs) > 0; first = false {
+		var owed []owedLoss
+		if first {
+			owed = s.takeOwed()
+		}
+		n := min(len(recs), workerEgressFinalChunk)
+		if err := s.file.AppendRecords(append(s.lossMarkers(owed, time.Now().UTC(), n), recs[:n]...)); err != nil {
+			s.failedAppend(err, owed, recs)
+			failed, lost = err, len(recs)
+			break
+		}
 		s.wroteBatch(len(owed))
-		return nil
+		recs = recs[n:]
 	}
-	s.failedAppend(err, owed, recs)
-	if len(recs) == 0 {
-		// The markers alone did not fit: a second try would not either.
-		return err
+	for round := 0; ; round++ {
+		owed := s.takeOwed()
+		if len(owed) == 0 {
+			break
+		}
+		if round == workerStopFinalRounds {
+			return errors.Join(failed, errStillOwed)
+		}
+		if err := s.file.AppendRecords(s.lossMarkers(owed, time.Now().UTC(), 0)); err != nil {
+			s.failedAppend(err, owed, nil)
+			return errors.Join(failed, err)
+		}
+		s.wroteBatch(len(owed))
 	}
-	owed = s.takeOwed()
-	if err2 := s.file.AppendRecords(s.lossMarkers(owed, time.Now().UTC(), 0)); err2 != nil {
-		s.failedAppend(err2, owed, nil)
-		return errors.Join(err, err2)
+	if failed != nil {
+		slog.Warn("wasm worker stop: the last egress audit write failed; its records are counted in loss markers",
+			"err", failed, "records", lost)
 	}
-	s.wroteBatch(len(owed))
-	slog.Warn("wasm worker stop: the last egress audit write failed; its records are counted in loss markers",
-		"err", err, "records", len(recs))
 	return nil
 }
+
+// errStillOwed: the last write's rounds ran out with a count still owed.
+var errStillOwed = errors.New("loss counts still coming in after the last write's rounds")
