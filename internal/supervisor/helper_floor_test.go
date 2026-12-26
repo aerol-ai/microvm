@@ -43,6 +43,13 @@ func signedOf(t *testing.T, rel *releaser, body []byte, version string) rootswap
 	return rootswap.Signed{Manifest: m, Raw: raw, Signature: sig}
 }
 
+// The keeper's verdicts on a staged helper it does not run: kept out as
+// older while a newer one runs, or refused (as an error).
+const (
+	keptOlder     = "level=WARN msg=\"supervisor: kept the running root helper; the staged one is older\""
+	refusedStaged = "level=ERROR msg=\"supervisor: refused the staged root helper\""
+)
+
 func floorVersion(t *testing.T, bin string) string {
 	t.Helper()
 	f, err := rootswap.ReadFloor(bin)
@@ -91,11 +98,24 @@ func TestHelperFloorResumesAfterRestart(t *testing.T) {
 				return strings.Contains(r2.logs.String(), "starting the root helper that ran last again")
 			})
 			if !tc.swaps {
-				time.Sleep(50 * time.Millisecond) // many ticks
+				if tc.version == "v1.0.1" {
+					time.Sleep(50 * time.Millisecond) // many ticks; the same release logs nothing
+				} else {
+					// The keeper judges the staged helper on the second tick
+					// that sees it unchanged, and logs its verdict. Wait for
+					// that verdict, or for a second start, not a fixed time:
+					// a busy runner can hold the keeper past one. Once judged,
+					// the same staged helper is never judged again, so the
+					// starts counted below are final.
+					eventually(t, "the staged helper judged", func() bool {
+						logs := r2.logs.String()
+						return strings.Contains(logs, keptOlder) || strings.Contains(logs, refusedStaged) || len(r2.starts()) > 1
+					})
+				}
 				if n := len(r2.starts()); n != 1 {
 					t.Fatalf("%d starts; want the floor's copy alone; logs:\n%s", n, r2.logs.String())
 				}
-				if tc.version != "v1.0.1" && !strings.Contains(r2.logs.String(), "level=WARN msg=\"supervisor: kept the running root helper; the staged one is older\"") {
+				if tc.version != "v1.0.1" && !strings.Contains(r2.logs.String(), keptOlder) {
 					t.Fatalf("the older staged helper was not kept out as older; logs:\n%s", r2.logs.String())
 				}
 				return
