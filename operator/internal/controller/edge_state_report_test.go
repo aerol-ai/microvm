@@ -206,7 +206,7 @@ func TestEdgeReportContents(t *testing.T) {
 	t.Run("the gateways' Service not there yet", func(t *testing.T) {
 		c, _, sec := edgeCluster(t, notAfter)
 		r, _, _ := clusterRig(t, c, sec)
-		if _, ok := r.edgeReport(ctx, c); ok {
+		if _, _, ok := r.edgeReport(ctx, c); ok {
 			t.Fatal("a report with no Service to read")
 		}
 	})
@@ -214,7 +214,7 @@ func TestEdgeReportContents(t *testing.T) {
 		c, _, sec := edgeCluster(t, notAfter)
 		c.Spec.Gateways.GatewayRef = &v1.GatewayRef{Name: "bank-gw"}
 		r, _, _ := clusterRig(t, c, sec)
-		rep, ok := r.edgeReport(ctx, c)
+		rep, _, ok := r.edgeReport(ctx, c)
 		if !ok || len(rep.Addresses) != 0 || rep.CertNotAfterUnix != notAfter.Unix() {
 			t.Fatalf("report = %+v %v, want no addresses", rep, ok)
 		}
@@ -223,7 +223,7 @@ func TestEdgeReportContents(t *testing.T) {
 		c, svc, sec := edgeCluster(t, notAfter)
 		svc.Spec.Type = corev1.ServiceTypeClusterIP
 		r, _, _ := clusterRig(t, c, svc, sec)
-		if rep, ok := r.edgeReport(ctx, c); !ok || len(rep.Addresses) != 0 {
+		if rep, _, ok := r.edgeReport(ctx, c); !ok || len(rep.Addresses) != 0 {
 			t.Fatalf("report = %+v %v, want no addresses", rep, ok)
 		}
 	})
@@ -234,16 +234,20 @@ func TestEdgeReportContents(t *testing.T) {
 			svc.Status.LoadBalancer.Ingress = append(svc.Status.LoadBalancer.Ingress, corev1.LoadBalancerIngress{IP: ip})
 		}
 		r, _, _ := clusterRig(t, c, svc, sec)
-		rep, _ := r.edgeReport(ctx, c)
+		rep, why, _ := r.edgeReport(ctx, c)
 		if len(rep.Addresses) != edgedns.MaxReportAddresses || rep.Addresses[0] != "34.120.7.10" || !slices.IsSorted(rep.Addresses) {
 			t.Fatalf("addresses = %v, want the first %d in order", rep.Addresses, edgedns.MaxReportAddresses)
+		}
+		// The cut is said, once per change (reportEdgeState).
+		if !strings.Contains(why, "has 10 addresses, and a report takes at most 8: it leaves out 34.120.7.18, 34.120.7.19,") {
+			t.Fatalf("why = %q, want it to name the 2 addresses left out", why)
 		}
 	})
 	t.Run("no DNS check yet", func(t *testing.T) {
 		c, svc, sec := edgeCluster(t, notAfter)
 		meta.RemoveStatusCondition(&c.Status.Conditions, CondEdgeDNS)
 		r, _, _ := clusterRig(t, c, svc, sec)
-		if rep, _ := r.edgeReport(ctx, c); rep.DNS.Status != edgedns.DNSStatusUnknown || rep.DNS.Reason != "NotChecked" {
+		if rep, _, _ := r.edgeReport(ctx, c); rep.DNS.Status != edgedns.DNSStatusUnknown || rep.DNS.Reason != "NotChecked" {
 			t.Fatalf("DNS = %+v, want Unknown NotChecked", rep.DNS)
 		}
 	})
@@ -267,7 +271,7 @@ func TestEdgeReportContents(t *testing.T) {
 			c, svc, sec := edgeCluster(t, notAfter)
 			edit(c, sec)
 			r, _, _ := clusterRig(t, c, svc, sec)
-			if rep, ok := r.edgeReport(ctx, c); !ok || rep.CertNotAfterUnix != 0 {
+			if rep, _, ok := r.edgeReport(ctx, c); !ok || rep.CertNotAfterUnix != 0 {
 				t.Fatalf("report = %+v %v, want no certificate time", rep, ok)
 			}
 		})

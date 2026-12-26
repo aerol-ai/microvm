@@ -650,7 +650,8 @@ edge:
   #                add them by hand. In a remote cell
   #                (cluster.orchestrator.remote), the operator reports the
   #                edge to the orchestrator: its addresses, DNS state and
-  #                certificate expiry.
+  #                certificate expiry. On AWS, use a Network
+  #                Load Balancer: the operator reports its addresses.
   records: manual
   # Cluster mode: the operator's check that <domain> and *.<domain> point
   # at the gateways' load balancer (the EdgeDNS condition and
@@ -1006,10 +1007,9 @@ cluster:
       edgeDeny: []
       # DNS zones a host name in an edge state report must be under: load
       # balancer zones, where the cloud runs the DNS. Empty: the servers
-      # take IP addresses only. There is no built-in list. A cell serving
-      # AWS lists elb.<region>.amazonaws.com for each region (network load
-      # balancers) and elb.amazonaws.com (application and classic ones).
-      # Used only with edgeDomain.
+      # take IP addresses only. There is no built-in list. A data plane on
+      # AWS needs none: its operator reports the Network Load Balancer's
+      # addresses, not its name. Used only with edgeDomain.
       edgeHostZones: []
       # Fleet tickets: how Aerol's fleet manager calls the servers, with a
       # signed ticket for each call and no standing token. Empty: the

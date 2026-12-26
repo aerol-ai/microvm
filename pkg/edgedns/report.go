@@ -81,8 +81,10 @@ type Report struct {
 	// Domain is D, the edge's domain.
 	Domain string `json:"domain"`
 	// Addresses are the gateways' load balancer: IP addresses, host names
-	// or both, as a Service's status.loadBalancer.ingress lists them.
-	// Empty while the load balancer has none.
+	// or both, as a Service's status.loadBalancer.ingress lists them. On
+	// AWS, the operator sends a Network Load Balancer's addresses, which
+	// it looks up, in place of its name. Empty while the load balancer has
+	// none.
 	Addresses []string `json:"addresses"`
 	// DNS is the operator's EdgeDNS condition.
 	DNS DNSState `json:"dns"`
@@ -324,7 +326,7 @@ var nonPublic = []netip.Prefix{
 	netip.MustParsePrefix("203.0.113.0/24"),
 	netip.MustParsePrefix("240.0.0.0/4"),
 	wellKnownNAT64,
-	netip.MustParsePrefix("64:ff9b:1::/48"),
+	localNAT64,
 	netip.MustParsePrefix("100::/64"),
 	netip.MustParsePrefix("2001::/23"),
 	netip.MustParsePrefix("2001:db8::/32"),
