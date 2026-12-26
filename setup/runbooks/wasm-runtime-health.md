@@ -48,3 +48,37 @@ wasm rehydrate failed
 ## Drain
 
 Graceful shutdown calls `DrainWasmSandboxes` — ensure `SB_WASM_DRAIN_TIMEOUT` allows checkpoint completion.
+
+## Stop
+
+`sandboxd` stops a WASM worker in two steps (#2315). It sends `SIGTERM`,
+waits up to 250 ms, then sends `SIGKILL`. A worker that broke the protocol
+(quarantined) gets `SIGKILL` at once.
+
+On `SIGTERM` the worker:
+
+1. Refuses every new connection from its sandboxes. Each refusal is an
+   `egress` record with `result: failure` and `reason: worker_stopping`.
+   So no new connection opens without a record.
+2. Stops sending records to the audit ingest. Records it had queued go to
+   its spill file instead.
+3. Gives the sends already out up to 100 ms to finish. A send the ingest
+   answers in that time is done: the record is in the audit log, and is
+   not in the spill file. A send still out after 100 ms goes to the spill
+   file too, marked `posted`. The node's audit writer keeps the id of
+   every send it wrote 50 ms or more after it was sent, so if that send
+   lands as well, the log keeps one copy.
+4. Writes the spill file, and the loss counts it owes, in as few appends
+   as its size allows (usually one, one fsync). Whatever would make a new
+   record from then on, such as a connection attempt, waits for the exit
+   instead: it never completes, so there is nothing to record.
+5. Exits. If that write failed, it logs `wasm worker stop: the last
+   egress audit write failed` and exits with status 4.
+
+What to watch:
+
+| Signal | Meaning | What to do |
+|---|---|---|
+| `aerolvm_wasm_worker_stop_killed_total` rises (sandboxd expvar) | A worker did not exit within 250 ms of `SIGTERM` and was killed. Records it still held may be missing, with no count. | Check the node's disk: the last write is one fsync. Look for `wasm worker stop` lines in the worker's log |
+| Log line `wasm worker stop: the last egress audit write failed` | The spill disk refused the last write. If the line says the records are counted in loss markers, the loss is on disk with its count; otherwise it is not | Free or fix the disk under the audit folder |
+| `gap` records with `reason: worker_stopped` | A stopping worker had records it could not tie to a sandbox: a send just taken off its queue was not handed on within 50 ms. The `dropped` count is how many | Expected to be rare: that hand-on is a few instructions. Many of them mean the worker's process was starved of CPU while it stopped |

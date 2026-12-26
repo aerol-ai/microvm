@@ -78,6 +78,16 @@ func TestDrainTurnsAVerifiedLossIntoTheSandboxRecord(t *testing.T) {
 			wantKind: secretAuditKindEgress, wantSB: "sb-a", wantReason: secretAuditReasonSpillWriteFailed, wantDrop: 5,
 		},
 		{
+			// #2315: records that reached a stopping worker after its last
+			// write closed its queue. The reason is kept, not read as
+			// overflow.
+			name: "records a stopping worker could not write",
+			line: func(t *testing.T) []byte {
+				return lossLine(t, "sb-a", "worker_stopped", 4, mintDrainTestCapability(t, "sb-a", "inc-a", now.Add(time.Hour)))
+			},
+			wantKind: secretAuditKindEgress, wantSB: "sb-a", wantReason: secretAuditReasonWorkerStopped, wantDrop: 4,
+		},
+		{
 			name: "the sandbox is the capability's, not the claim's",
 			line: func(t *testing.T) []byte {
 				return lossLine(t, "victim", "overflow", 2, mintDrainTestCapability(t, "sb-a", "inc-a", now.Add(time.Hour)))

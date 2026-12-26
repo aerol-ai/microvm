@@ -55,6 +55,10 @@ var ErrSpillFull = errors.New("audit spill file is full")
 // statSpill sizes the open spill file for the cap (a test makes it fail).
 var statSpill = (*os.File).Stat
 
+// syncSpill makes an append durable before it returns: a WASM worker's
+// last write before its exit relies on it (#2315). A test counts it.
+var syncSpill = (*os.File).Sync
+
 // ErrNoSpillPath reports a SpillFile with no destination.
 var ErrNoSpillPath = errors.New("audit spill path is unset")
 
@@ -223,7 +227,7 @@ func (s SpillFile) AppendRecords(records []SpillRecord) error {
 			_ = f.Close()
 			return err
 		}
-		if err := f.Sync(); err != nil {
+		if err := syncSpill(f); err != nil {
 			_ = f.Close()
 			return err
 		}
@@ -239,6 +243,12 @@ const (
 	// LossSpillWriteFailed: the spill file could not be written, or records
 	// queued for it while it could not (#2290).
 	LossSpillWriteFailed = "spill_write_failed"
+	// LossWorkerStopped: records a stopping WASM worker could not hand to
+	// its last write in time (#2315): a poster had taken them off its
+	// queue but not handed them on when the drain stopped waiting. The
+	// worker counts them in that last write, under no sandbox (it cannot
+	// tell theirs), so the drain files the marker as a gap.
+	LossWorkerStopped = "worker_stopped"
 )
 
 // GapMarker is the record that stands in for dropped events: one marker

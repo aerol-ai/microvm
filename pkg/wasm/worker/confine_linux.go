@@ -22,12 +22,9 @@ func applyConfinement(c Confinement) error {
 	if err := checkDropSafe(); err != nil {
 		return fmt.Errorf("wasm worker: %w", err)
 	}
-	if hostproc.SeccompArch() == 0 {
-		return fmt.Errorf("wasm worker: no seccomp filter for this architecture")
-	}
-	prog, unknown, err := hostproc.BuildSeccomp(hostproc.SeccompArch(), hostproc.SyscallTable(), workerSeccompPolicy())
+	prog, unknown, err := workerSeccompProgram()
 	if err != nil {
-		return fmt.Errorf("wasm worker: %w", err)
+		return err
 	}
 	// One thread for the drop and the load: no_new_privs, which an
 	// unprivileged filter load needs, is set on the calling thread
@@ -48,6 +45,19 @@ func applyConfinement(c Confinement) error {
 		slog.Debug("wasm worker: seccomp names absent on this architecture", "names", unknown)
 	}
 	return nil
+}
+
+// workerSeccompProgram is the filter a worker installs: the one the
+// drop loads, and the one the stop-drain test runs under.
+func workerSeccompProgram() ([]hostproc.SockFilter, []string, error) {
+	if hostproc.SeccompArch() == 0 {
+		return nil, nil, fmt.Errorf("wasm worker: no seccomp filter for this architecture")
+	}
+	prog, unknown, err := hostproc.BuildSeccomp(hostproc.SeccompArch(), hostproc.SyscallTable(), workerSeccompPolicy())
+	if err != nil {
+		return nil, nil, fmt.Errorf("wasm worker: %w", err)
+	}
+	return prog, unknown, nil
 }
 
 // setOwnPIDNamespace starts the worker as PID 1 of a new PID namespace:
