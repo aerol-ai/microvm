@@ -979,8 +979,37 @@ func TestFirecrackerHostsValidate(t *testing.T) {
 	}
 	h.Workerd = nil
 	h.Wasm = &WasmHostsConfig{Binary: "/b", UID: good.UID, GID: 61000, SocketDir: "/run/w", AgentUID: 65531, ReadyWait: time.Second}
-	if err := h.validate(); err == nil || !strings.Contains(err.Error(), "WASM worker") {
+	if err := h.validate(); err == nil || !strings.Contains(err.Error(), "SB_JAILER_UID=1500 is the WASM worker's user too") ||
+		!strings.HasSuffix(err.Error(), "; leave SB_WASM_WORKER_UID unset for its default 61000, or give SB_JAILER_UID another id") {
 		t.Errorf("the jailer as the WASM worker: %v", err)
+	}
+	// Nor a group (#2364): each VM's files are 0640 to the jailer's group,
+	// each WASM sandbox's are shared with the workers'.
+	h.Wasm.UID, h.Wasm.GID = 61000, good.GID
+	if err := h.validate(); err == nil || !strings.Contains(err.Error(), "SB_JAILER_GID=1500 is the WASM worker's group too") ||
+		!strings.HasSuffix(err.Error(), "; leave SB_WASM_WORKER_GID unset for its default 61000, or give SB_JAILER_GID another id") {
+		t.Errorf("the jailer's group as the WASM workers': %v", err)
+	}
+	// The WASM workers at their default: the step moves the jailer.
+	jailerOnDefault := good
+	jailerOnDefault.GID = 61000
+	h.Firecracker = &jailerOnDefault
+	h.Wasm.GID = 61000
+	if err := h.validate(); err == nil || !strings.HasSuffix(err.Error(), "; SB_WASM_WORKER_GID is at its default 61000, so give SB_JAILER_GID another id") {
+		t.Errorf("the jailer's group on the WASM workers' default: %v", err)
+	}
+	// A uid of one that is the other's gid shares nothing.
+	crossed := good
+	crossed.GID = 1600
+	h.Firecracker = &crossed
+	h.Wasm.UID, h.Wasm.GID = 1600, 1500
+	if err := h.validate(); err != nil {
+		t.Errorf("each one's uid as the other's gid: %v", err)
+	}
+	h.Firecracker = &good
+	h.Wasm.UID, h.Wasm.GID = 61000, 61000
+	if err := h.validate(); err != nil {
+		t.Errorf("the jailer and the WASM worker apart: %v", err)
 	}
 	h.Wasm = nil
 	if err := h.validate(); err != nil {

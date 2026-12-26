@@ -128,6 +128,43 @@ func TestEnsureFirecrackerJailerUser(t *testing.T) {
 			cfg:   mergeJail(config.Config{JailerUID: 996, JailerGID: 996}, false, 996, 61001),
 			split: true, agent: 997, withJailer: true, wantIDs: [2]int{996, 996},
 			wantErr: "SB_ISOLATE_JAIL_UID=996 is the Firecracker jailer's uid"},
+		// Nor with the WASM workers' (#2364): a worker in the jailer's
+		// group could read every VM's files.
+		{name: "single, the pick is the WASM workers' gid: refused, ids kept",
+			cfg:        mergeWasm(config.Config{UseJailer: true, JailerUID: 1000, JailerGID: 1000}, true, 61000, 996),
+			withJailer: true, wantIDs: [2]int{1000, 1000},
+			wantErr: "SB_WASM_WORKER_GID=996 is the Firecracker jailer's gid (sandboxd-jailer, which sandboxd runs every VM as in place of SB_JAILER_UID/SB_JAILER_GID): " +
+				"an escape from a WASM sandbox or from them could reach what the other shares with its group, such as every VM's files; leave SB_WASM_WORKER_GID unset for its default 61000, or give the sandboxd-jailer group another gid (groupmod -g)"},
+		{name: "single, the pick is the WASM workers' uid: refused, ids kept",
+			cfg:        mergeWasm(config.Config{UseJailer: true, JailerUID: 1000, JailerGID: 1000}, true, 996, 61000),
+			withJailer: true, wantIDs: [2]int{1000, 1000},
+			wantErr: "SB_WASM_WORKER_UID=996 is the Firecracker jailer's uid (sandboxd-jailer, which"},
+		{name: "single, the pick shares nothing with the WASM workers: switched",
+			cfg:        mergeWasm(config.Config{UseJailer: true, JailerUID: 1000, JailerGID: 1000}, true, 61000, 61000),
+			withJailer: true, wantIDs: [2]int{996, 996}, wantLog: "uid=996 gid=996 made_user=false"},
+		{name: "single, the pick is the WASM workers' gid, workers do not drop: switched",
+			cfg:        mergeWasm(config.Config{UseJailer: true, JailerUID: 1000, JailerGID: 1000}, false, 61000, 996),
+			withJailer: true, wantIDs: [2]int{996, 996}, wantLog: "uid=996 gid=996 made_user=false"},
+		{name: "single, the pick is the WASM workers' gid, WASM off: switched",
+			cfg:        config.Config{UseJailer: true, JailerUID: 1000, JailerGID: 1000, WasmWorkerDropPrivs: true, WasmWorkerUID: 61000, WasmWorkerGID: 996},
+			withJailer: true, wantIDs: [2]int{996, 996}, wantLog: "uid=996 gid=996 made_user=false"},
+		{name: "single, the user as set is the WASM workers' gid: refused",
+			cfg:        mergeWasm(config.Config{UseJailer: true, JailerUID: 996, JailerGID: 996}, true, 61000, 996),
+			withJailer: true, wantIDs: [2]int{996, 996}, wantErr: "SB_WASM_WORKER_GID=996 is the Firecracker jailer's gid (SB_JAILER_UID/SB_JAILER_GID)"},
+		// Split's root helper drops every worker, whatever sandboxd's
+		// own setting.
+		{name: "split, the WASM workers' gid: refused",
+			cfg:   mergeWasm(config.Config{JailerUID: 996, JailerGID: 996}, false, 61000, 996),
+			split: true, agent: 997, withJailer: true, wantIDs: [2]int{996, 996},
+			wantErr: "SB_WASM_WORKER_GID=996 is the Firecracker jailer's gid (SB_JAILER_UID/SB_JAILER_GID)"},
+		{name: "split, the WASM workers apart",
+			cfg:   mergeWasm(config.Config{JailerUID: 996, JailerGID: 996}, false, 61000, 61000),
+			split: true, agent: 997, withJailer: true, wantIDs: [2]int{996, 996}},
+		// The V8 jail is named first when both share the pick's gid.
+		{name: "single, the pick is the V8 jail's and the WASM workers' gid: the jail named",
+			cfg:        mergeWasm(mergeJail(config.Config{UseJailer: true, JailerUID: 1000, JailerGID: 1000}, true, 61001, 996), true, 61000, 996),
+			withJailer: true, wantIDs: [2]int{1000, 1000},
+			wantErr: "SB_ISOLATE_JAIL_GID=996 is the Firecracker jailer's gid"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fakeJailerUserFiles(t, tc.withJailer)
@@ -157,6 +194,12 @@ func TestEnsureFirecrackerJailerUser(t *testing.T) {
 // mergeJail turns on V8 isolates in c, jailed or not, with the jail's ids.
 func mergeJail(c config.Config, jail bool, uid, gid int) config.Config {
 	c.EnableIsolate, c.IsolateUseJail, c.IsolateJailUID, c.IsolateJailGID = true, jail, uid, gid
+	return c
+}
+
+// mergeWasm turns on WASM in c, its workers dropping to their ids or not.
+func mergeWasm(c config.Config, drop bool, uid, gid int) config.Config {
+	c.EnableWasm, c.WasmWorkerDropPrivs, c.WasmWorkerUID, c.WasmWorkerGID = true, drop, uid, gid
 	return c
 }
 
