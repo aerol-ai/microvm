@@ -153,6 +153,14 @@ func TestClient(t *testing.T) {
 	if err != nil || ro.TargetVersion != "v0.7.2" || ro.Source != upgradewire.SourceImages {
 		t.Fatalf("apply = %+v %v", ro, err)
 	}
+	// Refusals reach the caller as they are; a 404 is "no rollout" only
+	// on the read.
+	if _, err := New(c.BaseURL, "wrong").ApplyImages(ctx, "v0.7.2", upgradewire.ApplyRequest{}); !IsStatus(err, http.StatusUnauthorized) {
+		t.Fatalf("a refused apply = %v", err)
+	}
+	if ro, err := New(c.BaseURL, "wrong").Rollout(ctx); ro != nil || !IsStatus(err, http.StatusUnauthorized) {
+		t.Fatalf("a refused read = %+v %v", ro, err)
+	}
 	if err := c.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
