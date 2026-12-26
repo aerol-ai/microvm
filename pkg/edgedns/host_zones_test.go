@@ -46,7 +46,14 @@ func TestHostZoneKind(t *testing.T) {
 		{zone: "amazoncognito.com", err: `"amazoncognito.com" is a cloud provider's whole domain`},
 		{zone: "edge.amazoncognito.com", want: ZoneSharedCloud},
 		{zone: "windows.net", err: `"windows.net" is a cloud provider's whole domain`},
-		{zone: "core.windows.net", want: ZoneSharedCloud},
+		// Azure Storage: an apex under an apex, refused although its
+		// parent is listed first (review P3 on #2282). The names under
+		// it are storage accounts', a shared zone.
+		{zone: "core.windows.net", err: `"core.windows.net" is a cloud provider's whole domain`},
+		{zone: "core.usgovcloudapi.net", err: `"core.usgovcloudapi.net" is a cloud provider's whole domain`},
+		{zone: "core.chinacloudapi.cn", err: `"core.chinacloudapi.cn" is a cloud provider's whole domain`},
+		{zone: "edge.core.windows.net", want: ZoneSharedCloud},
+		{zone: "blob.core.windows.net", err: `"blob.core.windows.net" is a public suffix`},
 		{zone: "usgovcloudapi.net", err: `"usgovcloudapi.net" is a cloud provider's whole domain`},
 		{zone: "cloudapp.usgovcloudapi.net", want: ZoneSharedCloud},
 		{zone: "usgovvirginia.cloudapp.usgovcloudapi.net", want: ZoneSharedCloud},
@@ -162,6 +169,28 @@ func TestCheckHostZonesNamesTheWayOut(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("CheckHostZones = %v, want %q in it", err, want)
 		}
+	}
+}
+
+// Every apex is refused wherever the list puts it: an apex under another
+// one (core.windows.net under windows.net) must not be taken as a shared
+// zone because its parent comes first in cloudApexes. The list has such a
+// pair in that order, which this test checks too, so it fails if
+// HostZoneKind matches a suffix before it checks every apex for equality.
+func TestHostZoneKindRefusesEveryApex(t *testing.T) {
+	nestedAfterParent := false
+	for i, a := range cloudApexes {
+		if _, err := HostZoneKind(a); err == nil || !strings.Contains(err.Error(), "whole domain") {
+			t.Errorf("HostZoneKind(%q) = %v, want the whole-domain refusal", a, err)
+		}
+		for _, parent := range cloudApexes[:i] {
+			if strings.HasSuffix(a, "."+parent) {
+				nestedAfterParent = true
+			}
+		}
+	}
+	if !nestedAfterParent {
+		t.Fatal("no apex is listed after an apex it is under: this test would not see a suffix matched before equality")
 	}
 }
 

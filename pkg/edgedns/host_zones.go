@@ -2,6 +2,7 @@ package edgedns
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"golang.org/x/net/publicsuffix"
@@ -17,8 +18,10 @@ import (
 // zone that is one is refused; a zone under one is the cloud's, never a
 // customer's own (#2207). A load balancer zone under one, such as
 // cloudapp.usgovcloudapi.net, is not listed: it is a shared zone under its
-// apex, as cloudapp.azure.com is. A provider not listed here sorts as a
-// customer's own zone: the docs say so.
+// apex, as cloudapp.azure.com is. A storage zone under one is listed:
+// core.windows.net sits over plain rules (blob.core.windows.net), as
+// amazonaws.com does, and holds every storage account's names. A provider
+// not listed here sorts as a customer's own zone: the docs say so.
 var cloudApexes = []string{
 	// AWS: the commercial, China and European Sovereign Cloud partitions,
 	// the isolated partitions, and its other service domains.
@@ -30,6 +33,11 @@ var cloudApexes = []string{
 	// Google Cloud (bc.googleusercontent.com names spell any VM's
 	// address), Oracle Cloud, Fastly.
 	"googleusercontent.com", "oraclecloud.com", "fastly.net",
+	// Azure Storage in each Azure cloud: each under an apex above, and
+	// listed after it on purpose (HostZoneKind checks every apex for
+	// equality before any suffix, and TestHostZoneKindRefusesEveryApex
+	// pins it).
+	"core.windows.net", "core.usgovcloudapi.net", "core.chinacloudapi.cn",
 }
 
 // ZoneKind is who answers the DNS of a host zone a cell takes.
@@ -62,10 +70,13 @@ func HostZoneKind(z string) (ZoneKind, error) {
 	case dnssuffix.IsPublicSuffix("x." + z):
 		return 0, fmt.Errorf("every name right under %q is a public suffix: the names under it belong to unrelated owners", z)
 	}
+	// Every apex for equality first, then any for a suffix: an apex under
+	// another (core.windows.net under windows.net) must be refused
+	// wherever the list puts it.
+	if slices.Contains(cloudApexes, z) {
+		return 0, fmt.Errorf("%q is a cloud provider's whole domain", z)
+	}
 	for _, a := range cloudApexes {
-		if z == a {
-			return 0, fmt.Errorf("%q is a cloud provider's whole domain", z)
-		}
 		if strings.HasSuffix(z, "."+a) {
 			return ZoneSharedCloud, nil
 		}
