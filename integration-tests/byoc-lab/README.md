@@ -120,6 +120,12 @@ BYOC_LAB_CUT=180 integration-tests/byoc-lab/lab.sh /tmp/byoc-lab podcut
 BYOC_LAB_CUT=90 BYOC_LAB_CUT_MODE=drop integration-tests/byoc-lab/lab.sh /tmp/byoc-lab podcut
 ```
 
+To take a worker's own agent down past the lease instead of the link:
+
+```
+integration-tests/byoc-lab/lab.sh /tmp/byoc-lab agentcut
+```
+
 The pod-mode B uses kind's `runc` RuntimeClass, because kind has no
 gVisor. Pod mode has no edge, so `previews` and `abandoned` print SKIP.
 Each sandbox pod is pulled by B's own nodes, which pull nothing in the
@@ -129,6 +135,8 @@ lab, so `up` loads the sandbox image (`BYOC_LAB_IMAGE`) into B first.
 |---|---|
 | `podcut` | S1 (`failover.policy: recreate`) and S2 (no policy) are made, each with a file in it. S1's pod holds the 60 s lease and S2's pod none. The cut goes first in B's firewall chain, so open link sessions break too. `reject` sends a reset; `drop` makes a black hole. While the cut is on, a pod in B no longer reaches A's link. What passes depends on the cut's length. **A third of the lease or less (20 s):** S1 lives on, keeps its file and stays in the same pod. **The lease plus 5 s or more (90 s, 180 s):** S1's pod ends by its lease with exit 75 and toolboxd's `aerolvm:` message, 45-68 s into the cut. After the cut, S1 answers under its ID again within `BYOC_LAB_HEAL` (240 s), fresh with no file, from a new pod. **In between:** a NOTE, no PASS or FAIL. **Every length:** S2 runs through the cut in the same pod and keeps its file, and S1 never has two live pods at once. One exec on S2 through a B gateway, 10 s into the cut, goes in the report as a NOTE. |
 | `uncut` | Takes podcut's firewall rules off B's nodes, if a killed run left them on. A run that ends normally takes them off itself. |
+| `agentcut` | #2249: a worker's own sandboxd is down longer than the pod lease, as on an upgrade whose pull step was skipped or a new version that crash-loops. S1 (`failover.policy: recreate`) and S2 (no policy, on S1's worker if one of three creates puts it there) are made, each with a file in it. The step stops B's operator and sets the agent container of S1's worker pod to an image that cannot be pulled, so the kubelet stops the agent and cannot start it again. After `BYOC_LAB_AGENT_DOWN` seconds (90: past the 60 s lease, short of the 120 s dead-owner grace) it puts the image and the operator back. S1's pod ends by its lease with exit 75 while the agent is down. Once the agent is back and ready, S1 answers under its ID again within `BYOC_LAB_HEAL` (240 s), fresh with no file, from a new pod, and the API shows it `started` with reason `failover`. S2 runs through it in the same pod and keeps its file. S1 never has two live pods at once. The new agent counts one pod lease end and one `started` lease restart. |
+| `agentback` | Puts back the agent image and B's operator, if a killed agentcut left them out. A run that ends normally puts them back itself. |
 
 The 180 s cut runs past the 120 s grace: A sees every B worker die at
 once, and its brake holds the moves. The 90 s cut stays inside it.
