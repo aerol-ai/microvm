@@ -14,9 +14,11 @@ import (
 )
 
 // fakeEntryGateway is a gateway's link end as its entry sees it: linked
-// names the orchestrator nodes it holds a session to.
+// names the orchestrator nodes it holds a session to. Its current view is
+// info, or book's current view when book is set.
 type fakeEntryGateway struct {
 	info   LinkInfo
+	book   *linkInfoBook
 	linked map[string]bool
 	calls  atomic.Int32
 }
@@ -35,7 +37,12 @@ func (g *fakeEntryGateway) openRaw(_ context.Context, serverID, _, _ string) (ne
 	return a, nil
 }
 
-func (g *fakeEntryGateway) Info() LinkInfo { return g.info }
+func (g *fakeEntryGateway) currentInfo() LinkInfo {
+	if g.book != nil {
+		return g.book.currentView()
+	}
+	return g.info
+}
 
 func (g *fakeEntryGateway) Linked() []string {
 	var out []string
@@ -145,6 +152,53 @@ func TestLinkEntryRefusesInfoWithoutSession(t *testing.T) {
 				t.Fatalf("info = %v; want a gateway refusal", err)
 			}
 		})
+	}
+}
+
+// TestLinkEntryServesWorkersOnlyCurrentAnswers is the worker's side of
+// #2233. Gateway A holds a session to orch-1, but its syncs have failed for
+// longer than linkInfoMaxAge, so its book holds only an old answer, naming
+// orch-old. Before, A's entry handed that old view to every worker that
+// asked it. Now A refuses, and the worker takes B's current view. After a
+// single failed sync A still answers: a short hiccup sends no worker away.
+func TestLinkEntryServesWorkersOnlyCurrentAnswers(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		age  time.Duration
+		want string
+	}{
+		{"A's syncs failed past the age", linkInfoMaxAge + 10*time.Second, "orch-1"},
+		{"A missed one sync", linkSyncEvery + 2*linkSyncTimeout - 3*time.Second, "orch-old"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bookA, bookB := newLinkInfoBook(), newLinkInfoBook()
+			bookA.put(orchAnswer("orch-1", "orch-old", "orch-old"), time.Now().Add(-tc.age))
+			bookB.put(orchAnswer("orch-1", "orch-1", "orch-1"), time.Now())
+			gwA := &fakeEntryGateway{book: bookA, linked: map[string]bool{"orch-1": true}}
+			gwB := &fakeEntryGateway{book: bookB, linked: map[string]bool{"orch-1": true}}
+			addrA, addrB := startFakeEntry(t, gwA), startFakeEntry(t, gwB)
+			d := newLinkEntryDialer(func() []string { return []string{addrA, addrB} })
+			d.shuffle = func([]string) {} // A first
+
+			info, err := d.info(context.Background())
+			if err != nil {
+				t.Fatalf("info: %v", err)
+			}
+			if got := viewIDs(info); !slices.Equal(got, []string{tc.want}) {
+				t.Fatalf("worker's view = %v, want [%s]", got, tc.want)
+			}
+		})
+	}
+
+	// A alone, past the age: the worker gets a refusal, not the old view,
+	// and so keeps its own last good one (refreshInfo).
+	bookA := newLinkInfoBook()
+	bookA.put(orchAnswer("orch-1", "orch-old", "orch-old"), time.Now().Add(-linkInfoMaxAge-10*time.Second))
+	only := newLinkEntryDialer(func() []string {
+		return []string{startFakeEntry(t, &fakeEntryGateway{book: bookA, linked: map[string]bool{"orch-1": true}})}
+	})
+	if info, err := only.info(context.Background()); !gatewayRefusal(err) {
+		t.Fatalf("info from only A = %+v, %v; want a gateway refusal", info, err)
 	}
 }
 

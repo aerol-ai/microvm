@@ -1674,6 +1674,10 @@ func (c *LinkClient) Linked() []string { return c.reg.peers() }
 // orchestrator nodes and the current leader.
 func (c *LinkClient) Info() LinkInfo { return c.infos.view() }
 
+// currentInfo is Info from current answers alone, and empty when no answer
+// is current (linkInfoBook.currentView). The entry hands it to workers.
+func (c *LinkClient) currentInfo() LinkInfo { return c.infos.currentView() }
+
 // syncLeader runs one sync, now, with the node the view names leader, on
 // this gateway's own session to it, and hands the answer to the cut-off
 // holder as the sync loop does. It reports whether that node answered as

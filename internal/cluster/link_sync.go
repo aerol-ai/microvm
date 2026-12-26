@@ -48,6 +48,15 @@ const (
 	linkSyncEvery = 2 * time.Second
 	// linkSyncTimeout bounds one exchange.
 	linkSyncTimeout = 5 * time.Second
+	// linkInfoMaxAge is how old a node's last answer may be and still
+	// count in a gateway's view next to newer ones (linkInfoBook.viewLocked).
+	// A session can stay up while its syncs fail, and its last answer stays
+	// in the book until the session ends. Past this age the node's syncs
+	// have failed for a while: at least two in a row, each run to its
+	// timeout. One failed sync, even a slow one, leaves the answer at most
+	// linkSyncEvery + 2*linkSyncTimeout (12 s) old, so a short hiccup
+	// changes nothing.
+	linkInfoMaxAge = 3 * linkSyncTimeout
 	// linkMaxSyncBytes bounds one report or answer. 2,000 workers at
 	// about 350 bytes each is 700 KB; the cap leaves room.
 	linkMaxSyncBytes = 4 << 20
@@ -910,10 +919,10 @@ func (b *linkInfoBook) endLanes(serverID string) {
 	}
 }
 
-// keepKnownLocked takes the view's servers into known, as of at, unless
-// the view names none. The caller holds the write lock.
+// keepKnownLocked takes the view as of at into known, unless it names no
+// server. The caller holds the write lock.
 func (b *linkInfoBook) keepKnownLocked(at time.Time) {
-	if v := b.viewLocked(); len(v.Servers) > 0 {
+	if v := b.viewLocked(at); len(v.Servers) > 0 {
 		b.known, b.knownAt = v.Servers, at
 	}
 }
@@ -935,15 +944,61 @@ func (b *linkInfoBook) knownView() ([]LinkMember, time.Time) {
 
 // view merges the answers: every orchestrator node any answer names (the
 // freshest answer's entry wins), and the leader from the freshest answer
-// that names one.
-func (b *linkInfoBook) view() LinkInfo {
+// that names one. Only current answers count while there are any
+// (viewLocked).
+func (b *linkInfoBook) view() LinkInfo { return b.viewAt(time.Now()) }
+
+// viewAt is view as of now.
+func (b *linkInfoBook) viewAt(now time.Time) LinkInfo {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return b.viewLocked()
+	return b.viewLocked(now)
 }
 
-// viewLocked is view; the caller holds the lock.
-func (b *linkInfoBook) viewLocked() LinkInfo {
+// currentView is view from current answers alone: empty when none is
+// current. The entry hands it to workers (LinkClient.currentInfo), so a
+// gateway whose syncs all fail sends them to a gateway whose syncs work
+// instead of passing on its old view.
+func (b *linkInfoBook) currentView() LinkInfo { return b.currentViewAt(time.Now()) }
+
+// currentViewAt is currentView as of now.
+func (b *linkInfoBook) currentViewAt(now time.Time) LinkInfo {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if v, current := b.mergeLocked(now); current {
+		return v
+	}
+	return LinkInfo{}
+}
+
+// viewLocked is view as of now; the caller holds the lock.
+//
+// An answer is current while it is no older than linkInfoMaxAge. While any
+// answer is current, the view merges only those (#2233). A node whose
+// session stays up while its syncs fail keeps its last answer in the book,
+// and that answer must not keep a server that has left next to answers
+// that work, hold an old version in known, or name an old leader while the
+// current answers name none (an election). With no current answer the
+// view merges them all, as through a link outage: this gateway's own
+// routing keeps the last servers rather than none.
+func (b *linkInfoBook) viewLocked(now time.Time) LinkInfo {
+	v, _ := b.mergeLocked(now)
+	return v
+}
+
+// linkAnswerCurrent reports whether an answer taken at at is current at
+// now.
+func linkAnswerCurrent(at, now time.Time) bool { return now.Sub(at) <= linkInfoMaxAge }
+
+// mergeLocked is viewLocked, and whether any answer was current.
+func (b *linkInfoBook) mergeLocked(now time.Time) (LinkInfo, bool) {
+	current := false
+	for _, e := range b.byID {
+		if linkAnswerCurrent(e.at, now) {
+			current = true
+			break
+		}
+	}
 	var out LinkInfo
 	var leaderAt time.Time
 	type seen struct {
@@ -952,6 +1007,9 @@ func (b *linkInfoBook) viewLocked() LinkInfo {
 	}
 	servers := map[string]seen{}
 	for _, e := range b.byID {
+		if current && !linkAnswerCurrent(e.at, now) {
+			continue
+		}
 		if e.info.LeaderID != "" && e.at.After(leaderAt) {
 			out.LeaderID, leaderAt = e.info.LeaderID, e.at
 		}
@@ -965,5 +1023,5 @@ func (b *linkInfoBook) viewLocked() LinkInfo {
 		out.Servers = append(out.Servers, s.m)
 	}
 	slices.SortFunc(out.Servers, func(a, b LinkMember) int { return strings.Compare(a.NodeID, b.NodeID) })
-	return out
+	return out, current
 }
