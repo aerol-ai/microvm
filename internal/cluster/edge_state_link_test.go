@@ -26,6 +26,10 @@ import (
 
 const edgeLinkDomain = "sandboxes.bank.example.com"
 
+// edgeLinkAerolLB is Aerol's own load balancer in TestEdgeReportOverTheLink:
+// on the cell's deny list, and under the host zone the cell takes.
+const edgeLinkAerolLB = "k8s-aerol-edge-9z.elb.us-east-1.amazonaws.com"
+
 // edgeLinkCell is a pinned cell server that leads (leading), with the
 // edge rules for edgeLinkDomain and a log to read, and the certificates
 // of the callers the matrix tries.
@@ -323,7 +327,10 @@ func TestEdgeNotLeaderReadsAsErrNotLeader(t *testing.T) {
 // real gateway whose certificate the data plane's CA signed. The gateway
 // reads the report file and sends it over its link session; the leader
 // checks and keeps it; the gateway's /health status follows the cell's
-// answers, and a new file goes at its next read.
+// answers, and a new file goes at its next read. The cell's deny list and
+// host zones come from its config through New, so a report naming Aerol's
+// own range or load balancer is refused, and a load balancer's name under
+// a host zone is taken, on the path a real cell runs.
 func TestEdgeReportOverTheLink(t *testing.T) {
 	if testing.Short() {
 		t.Skip("starts a Raft node and an agent")
@@ -348,6 +355,17 @@ func TestEdgeReportOverTheLink(t *testing.T) {
 	ocfg.ClusterCAPinsFile = pins
 	ocfg.ClusterLinkListenAddr = "127.0.0.1:0"
 	ocfg.ClusterEdgeDomain = edgeLinkDomain
+	// Aerol's own range and load balancer, the last under the one zone the
+	// cell takes host names under: only the deny list refuses it.
+	denied, err := edgedns.ParseDenied("SB_CLUSTER_EDGE_DENY", "44.200.0.0/16, "+edgeLinkAerolLB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zones, err := edgedns.ParseHostZones("SB_CLUSTER_EDGE_HOST_ZONES", "elb.us-east-1.amazonaws.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ocfg.ClusterEdgeDenied, ocfg.ClusterEdgeHostZones = denied, zones
 	orch, closeOrch := newTestClusterFromConfig(t, ocfg)
 	defer closeOrch()
 	linkWaitLong(t, "orchestrator leader", func() bool { return orch.Leader() == "orch-1" })
@@ -409,12 +427,26 @@ func TestEdgeReportOverTheLink(t *testing.T) {
 		t.Fatalf("the leader holds %+v, %v", kept, err)
 	}
 
-	d = write(`{"domain":"` + edgeLinkDomain + `","addresses":["10.0.0.5"],"dns":{"status":"True"}}`)
-	linkWaitLong(t, "the report refused", func() bool {
-		return status() == edgedns.GatewayReportRefused+"/"+edgedns.ErrCodeInvalidReport+"/"+d
-	})
-	if kept, _ := orch.EdgeState(); !slices.Equal(kept.Report.Addresses, []string{"34.120.7.10"}) {
-		t.Fatalf("a refused report replaced the kept one: %+v", kept.Report)
+	// A load balancer's name under the cell's host zone: taken. With no
+	// host zones the cell takes IP addresses only.
+	lb := "k8s-aerolvm-edge-1a2b.elb.us-east-1.amazonaws.com"
+	d = write(`{"domain":"` + edgeLinkDomain + `","addresses":["34.120.7.10","` + lb + `"],"dns":{"status":"True","reason":"Pointed"}}`)
+	linkWaitLong(t, "the host name taken", func() bool { return status() == edgedns.GatewayReportTaken+"//"+d })
+	want := []string{"34.120.7.10", lb}
+	if kept, err := orch.EdgeState(); err != nil || kept.Report == nil || !slices.Equal(kept.Report.Addresses, want) {
+		t.Fatalf("the leader holds %+v, %v; want addresses %q", kept, err, want)
+	}
+
+	// An address in Aerol's range, Aerol's own load balancer, and a private
+	// address: each refused, and the kept report stays.
+	for _, addr := range []string{"44.200.1.1", edgeLinkAerolLB, "10.0.0.5"} {
+		d = write(`{"domain":"` + edgeLinkDomain + `","addresses":["` + addr + `"],"dns":{"status":"True"}}`)
+		linkWaitLong(t, "the report naming "+addr+" refused", func() bool {
+			return status() == edgedns.GatewayReportRefused+"/"+edgedns.ErrCodeInvalidReport+"/"+d
+		})
+		if kept, _ := orch.EdgeState(); !slices.Equal(kept.Report.Addresses, want) {
+			t.Fatalf("a refused report naming %s replaced the kept one: %+v", addr, kept.Report)
+		}
 	}
 
 	d = write(`not json`)
