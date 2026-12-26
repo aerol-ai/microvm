@@ -50,6 +50,10 @@ const (
 	// secretAuditReasonBindingNotChecked is the reason on an
 	// egress_unverified record (unverifiedEgressMarkers).
 	secretAuditReasonBindingNotChecked = "binding_not_checked"
+	// secretAuditReasonSpillTooLarge marks the one gap the drain chains for
+	// a worker spill segment over auditlog.WorkerSpillMaxBytes, in place of
+	// its records, which it does not read (chainSpillTooLarge).
+	secretAuditReasonSpillTooLarge = "spill_too_large"
 
 	// secretAuditKindSecretOpen is an explicit stored kind. Missing Kind is not
 	// reinterpreted. secretAuditKindEgress is host-mediated destination
@@ -122,6 +126,11 @@ var (
 	auditSpillUnauthenticatedTotal = expvar.NewInt("aerolvm_audit_spill_unauthenticated_total")
 	auditTipWriteFailTotal         = expvar.NewInt("aerolvm_audit_tip_write_fail_total")
 	secretAuditSinkHealthy         = expvar.NewInt("aerolvm_secret_audit_sink_healthy")
+	// Worker spill segments over the cap, and their bytes: each is one
+	// spill_too_large gap in the chain and a warning in the log. The size is
+	// here and in the log, not in the record (as for a torn tail).
+	auditSpillTooLargeTotal      = expvar.NewInt("aerolvm_audit_spill_too_large_total")
+	auditSpillTooLargeBytesTotal = expvar.NewInt("aerolvm_audit_spill_too_large_bytes_total")
 	// Boot-time torn-tail repairs. Each one is also a gap marker in the chain
 	// and a log line; the counters exist so the alert fires without log access.
 	auditTornTailRepairsTotal = expvar.NewInt("aerolvm_audit_torn_tail_repairs_total")
@@ -233,6 +242,9 @@ type fileAuditSink struct {
 	// workerSpillPath is the WASM workers' spill
 	// (auditlog.WorkerSpillDirName), drained after the daemon's own.
 	workerSpillPath string
+	// workerStuck names the retired folders the drain could not remove,
+	// warned about and counted once each (removeRetiredSpill).
+	workerStuck map[string]struct{}
 	// workerScanEvery bounds how often the drain lists the per-worker spill
 	// folders (0: every drain); workerScanAt is the last listing and
 	// workerPending the folders it found a segment in, not yet claimed.
@@ -1165,17 +1177,53 @@ func (s *fileAuditSink) claimWorkerSpill(working string) (bool, error) {
 		dir := filepath.Join(root, name)
 		claimed, err := s.claimSpillFrom(dir, name, working)
 		if err == nil && strings.HasPrefix(name, auditlog.WorkerSpillRetiredPrefix) {
-			// Its worker is gone: once its records are taken, so is the folder.
-			if _, serr := os.Lstat(filepath.Join(dir, auditlog.SpillFileName)); os.IsNotExist(serr) {
-				_ = os.Remove(filepath.Join(dir, auditlog.LockFileName))
-				_ = os.Remove(dir)
-			}
+			s.removeRetiredSpill(dir, name)
 		}
 		if claimed || err != nil {
 			return claimed, err
 		}
 	}
 	return false, nil
+}
+
+// auditWorkerSpillStuckTotal counts retired worker spill folders the drain
+// could not remove, once each.
+var auditWorkerSpillStuckTotal = expvar.NewInt("aerolvm_audit_worker_spill_stuck_total")
+
+// removeRetiredSpill removes a retired worker's folder once its records are
+// taken, with whatever else the worker left in it: a folder holding a file
+// of the worker's own would otherwise never empty, and be listed on every
+// scan for as long as sandboxd runs. sandboxd runs this, never the root
+// helper, and the worker is dead: the folder is renamed only after the
+// worker exits (worker.RemoveSpillFolder). The folder was the worker's to
+// write, so nothing in it is trusted: os.RemoveAll never follows a link
+// inside it, and removes a link as a link. A segment with no lock beside
+// it is not one a worker wrote (a worker takes the lock before it writes),
+// so it goes too, counted as malformed. A folder that will not go (in
+// privilege mode split sandboxd is not root, and cannot empty a folder
+// inside it that the worker shut) is warned about once and tried again on
+// later scans.
+func (s *fileAuditSink) removeRetiredSpill(dir, name string) {
+	if _, err := os.Lstat(filepath.Join(dir, auditlog.SpillFileName)); err == nil {
+		if _, lerr := os.Lstat(filepath.Join(dir, auditlog.LockFileName)); !os.IsNotExist(lerr) {
+			return // records still to take, under the worker's lock
+		}
+		auditSpillMalformedTotal.Add(1)
+	} else if !os.IsNotExist(err) {
+		return
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		if _, warned := s.workerStuck[name]; !warned {
+			if s.workerStuck == nil {
+				s.workerStuck = map[string]struct{}{}
+			}
+			s.workerStuck[name] = struct{}{}
+			auditWorkerSpillStuckTotal.Add(1)
+			slog.Warn("audit drain: a retired WASM worker spill folder cannot be removed; tried again on later scans", "folder", name, "error", err)
+		}
+		return
+	}
+	delete(s.workerStuck, name)
 }
 
 // workerSpillScanEvery is how often the drain lists the per-worker spill
@@ -1296,6 +1344,44 @@ func spillClaim(working string) (int64, error) {
 	return st.Size(), keepSpillClaim(working, st.Size())
 }
 
+// spillFromWorker is whether working came from a WASM worker's folder:
+// claimSpillFrom keeps a folder note beside every segment it takes, even
+// for the root folder (an empty name). The daemon's own spill has none.
+func spillFromWorker(working string) bool {
+	_, err := os.Lstat(working + spillFromSuffix)
+	return err == nil
+}
+
+// chainSpillTooLarge stands one gap in for a worker segment over the cap
+// and marks the segment read, so the drain removes it unread. A worker
+// that keeps to the cap never writes one (auditlog.SpillFile.MaxBytes):
+// this is a worker that does not, such as one whose guest escaped the
+// engine, or one started by a release before the cap. Reading it line by
+// line would hold every audit write on the node for as long as the worker
+// liked. Dropped is a floor: one record at least was there. A crash after
+// the gap and before the offset chains the gap again on the next drain.
+func (s *fileAuditSink) chainSpillTooLarge(working, offsetPath string, size int64) error {
+	label, _ := os.ReadFile(working + spillFromSuffix)
+	gap := SecretAuditEvent{
+		Time:    time.Now().UTC(),
+		Result:  secretAuditResultGap,
+		Reason:  secretAuditReasonSpillTooLarge,
+		Kind:    secretAuditKindGap,
+		Dropped: 1,
+	}
+	if err := s.writeEventBatch([]SecretAuditEvent{gap}, true, false); err != nil {
+		return err
+	}
+	if err := persistSpillOffset(offsetPath, size); err != nil {
+		return err
+	}
+	auditSpillTooLargeTotal.Add(1)
+	auditSpillTooLargeBytesTotal.Add(size)
+	slog.Warn("audit drain: a WASM worker's spill segment is over the cap; removed unread, one gap chained",
+		"folder", strings.TrimSpace(string(label)), "bytes", size, "max_bytes", auditlog.WorkerSpillMaxBytes)
+	return nil
+}
+
 // spillSandbox is the sandbox a segment's folder is named for ("sb-<id>"),
 // "" when it is not one sandbox's.
 func spillSandbox(working string) string {
@@ -1385,6 +1471,12 @@ func (s *fileAuditSink) drainSpill() bool {
 	claimed, err := spillClaim(working)
 	if err != nil {
 		return false
+	}
+	if start < claimed && claimed > auditlog.WorkerSpillMaxBytes && spillFromWorker(working) {
+		if err := s.chainSpillTooLarge(working, offsetPath, claimed); err != nil {
+			return false
+		}
+		start = claimed
 	}
 	f, err := os.Open(working)
 	if err != nil {

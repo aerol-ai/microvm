@@ -231,3 +231,73 @@ func TestLossMarker(t *testing.T) {
 		})
 	}
 }
+
+// A capped spill file takes a batch only whole and only while it fits; a
+// refused batch leaves the file as it was. No cap is no limit.
+func TestSpillFileMaxBytes(t *testing.T) {
+	line := func(t *testing.T, s SpillFile) int64 {
+		t.Helper()
+		if err := s.Append([]Event{GapMarker("n", 1, time.Unix(1, 0).UTC())}); err != nil {
+			t.Fatal(err)
+		}
+		st, err := os.Stat(s.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Size()
+	}
+	one := line(t, SpillFileIn(t.TempDir()))
+	for _, tc := range []struct {
+		name    string
+		max     int64
+		batches int
+		want    error
+	}{
+		{"no cap", 0, 5, nil},
+		{"fits exactly", 3 * one, 3, nil},
+		{"one past the cap", 3*one - 1, 3, ErrSpillFull},
+		{"one line over an empty file", one - 1, 1, ErrSpillFull},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := SpillFileIn(t.TempDir())
+			s.MaxBytes = tc.max
+			var err error
+			var before int64
+			for i := 0; i < tc.batches; i++ {
+				if st, serr := os.Stat(s.Path); serr == nil {
+					before = st.Size()
+				}
+				err = s.Append([]Event{GapMarker("n", 1, time.Unix(1, 0).UTC())})
+				if err != nil {
+					break
+				}
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("err = %v, want %v", err, tc.want)
+			}
+			st, serr := os.Stat(s.Path)
+			if serr != nil {
+				t.Fatal(serr)
+			}
+			if tc.want != nil && st.Size() != before {
+				t.Fatalf("a refused batch changed the file: %d -> %d", before, st.Size())
+			}
+			if tc.max > 0 && st.Size() > tc.max {
+				t.Fatalf("file %d bytes is past the cap %d", st.Size(), tc.max)
+			}
+		})
+	}
+	t.Run("a file it cannot size is not written", func(t *testing.T) {
+		s := SpillFileIn(t.TempDir())
+		s.MaxBytes = 1 << 20
+		bad := errors.New("stat failed")
+		statSpill = func(*os.File) (os.FileInfo, error) { return nil, bad }
+		t.Cleanup(func() { statSpill = (*os.File).Stat })
+		if err := s.Append([]Event{GapMarker("n", 1, time.Unix(1, 0).UTC())}); !errors.Is(err, bad) {
+			t.Fatalf("err = %v, want the stat error", err)
+		}
+		if st, err := os.Stat(s.Path); err != nil || st.Size() != 0 {
+			t.Fatalf("a file it could not size was written: %v, %v", st, err)
+		}
+	})
+}

@@ -36,7 +36,24 @@ const (
 	// gone but its records are not drained yet: the drain removes the
 	// folder when it has taken them, and no new worker gets that name.
 	WorkerSpillRetiredPrefix = "gone-"
+	// WorkerSpillMaxBytes caps one WASM worker's spill file. A worker spills
+	// only while it cannot post to sandboxd's ingest, and nothing else bounds
+	// the file on the data disk. The worker stops appending at the cap and
+	// counts what it holds back as drops, owed as one gap marker once the
+	// drain has taken the file (SpillFile.MaxBytes). The drain does not read
+	// a worker segment over the cap, so a worker that ignores it gets one
+	// gap, not its records chained. At a few hundred bytes a record this is
+	// thousands of records, well past what the per-sandbox egress budget
+	// keeps of one segment (it admits a burst, then the rate).
+	WorkerSpillMaxBytes = 4 << 20
 )
+
+// ErrSpillFull: the batch would take the spill file past SpillFile.MaxBytes.
+// Nothing of it was written.
+var ErrSpillFull = errors.New("audit spill file is full")
+
+// statSpill sizes the open spill file for the cap (a test makes it fail).
+var statSpill = (*os.File).Stat
 
 // ErrNoSpillPath reports a SpillFile with no destination.
 var ErrNoSpillPath = errors.New("audit spill path is unset")
@@ -105,6 +122,11 @@ type SpillFile struct {
 	// runs as sandboxd, which is not the worker's user but is in its
 	// group, and must read both (pkg/wasm/worker newWorkerEgressSpiller).
 	Mode fs.FileMode
+	// MaxBytes, when above zero, is how large the file may grow: a batch
+	// that would take it past is refused whole with ErrSpillFull. Checked
+	// under the lock the drain takes to move the file, so the size is the
+	// file's, not a stale one. The daemon's own spill has no cap.
+	MaxBytes int64
 }
 
 // mode is the mode new files get.
@@ -183,6 +205,19 @@ func (s SpillFile) AppendRecords(records []SpillRecord) error {
 		f, err := os.OpenFile(s.Path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, s.mode())
 		if err != nil {
 			return err
+		}
+		if s.MaxBytes > 0 {
+			// A file it cannot size is not written to: the cap would be a
+			// guess.
+			st, err := statSpill(f)
+			if err != nil {
+				_ = f.Close()
+				return err
+			}
+			if st.Size()+int64(len(buf)) > s.MaxBytes {
+				_ = f.Close()
+				return ErrSpillFull
+			}
 		}
 		if _, err := f.Write(buf); err != nil {
 			_ = f.Close()

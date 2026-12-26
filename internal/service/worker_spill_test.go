@@ -515,3 +515,264 @@ func TestSplitWorkerSpillSurvivesARestartOnANewPort(t *testing.T) {
 		t.Fatalf("the chain does not verify: %v", err)
 	}
 }
+
+// spillPadding is whitespace lines: the drain skips them, so a segment can
+// be grown to an exact size around the records that matter.
+func spillPadding(n int) []byte {
+	pad := make([]byte, n)
+	for i := range pad {
+		pad[i] = ' '
+		if i%1024 == 1023 || i == n-1 {
+			pad[i] = '\n'
+		}
+	}
+	return pad
+}
+
+// #2276: a worker segment over the cap is not read. One spill_too_large gap
+// stands in for it, and it is removed. At the cap it is read as before, and
+// the daemon's own spill has no cap.
+func TestDrainWorkerSpillOverTheCap(t *testing.T) {
+	egress := func(t *testing.T, dest string) []byte {
+		t.Helper()
+		line, err := json.Marshal(auditlog.SpillRecord{Event: SecretAuditEvent{EventID: dest, Kind: secretAuditKindEgress, Destination: dest}, Capability: "alpha"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return append(line, '\n')
+	}
+	sized := func(head []byte, size int) []byte {
+		return append(head, spillPadding(size-len(head))...)
+	}
+	accept := func(capability string, _ time.Time) (string, string, error) {
+		return capability, "inc-" + capability, nil
+	}
+	drained := func(t *testing.T, s *fileAuditSink) string {
+		t.Helper()
+		s.workerScanAt = time.Time{}
+		for s.drainSpill() {
+		}
+		out, err := os.ReadFile(s.path)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		return string(out)
+	}
+	tooLarge := `"reason":"` + secretAuditReasonSpillTooLarge + `"`
+
+	for _, tc := range []struct {
+		name   string
+		folder string // "" is the root folder (a worker kept root)
+		size   int
+		cut    bool
+	}{
+		{"root folder, one byte over", "", auditlog.WorkerSpillMaxBytes + 1, true},
+		{"own folder, far over", "sb-alpha", 2 * auditlog.WorkerSpillMaxBytes, true},
+		{"own folder, at the cap", "sb-alpha", auditlog.WorkerSpillMaxBytes, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, root := workerSpillSink(t)
+			s.spillVerify = accept
+			dir := root
+			if tc.folder != "" {
+				dir = filepath.Join(root, tc.folder)
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				cov96aWrite(t, filepath.Join(dir, auditlog.LockFileName), nil)
+			}
+			cov96aWrite(t, filepath.Join(dir, auditlog.SpillFileName), sized(egress(t, "kept.example:443"), tc.size))
+			segments, bytes := auditSpillTooLargeTotal.Value(), auditSpillTooLargeBytesTotal.Value()
+			log := drained(t, s)
+			if got := strings.Count(log, tooLarge); got != map[bool]int{true: 1, false: 0}[tc.cut] {
+				t.Fatalf("spill_too_large gaps = %d in %s", got, log)
+			}
+			if strings.Contains(log, "kept.example:443") == tc.cut {
+				t.Fatalf("records of the segment read = %v, want %v", !tc.cut, !tc.cut)
+			}
+			wantSegments, wantBytes := int64(0), int64(0)
+			if tc.cut {
+				wantSegments, wantBytes = 1, int64(tc.size)
+			}
+			if auditSpillTooLargeTotal.Value()-segments != wantSegments || auditSpillTooLargeBytesTotal.Value()-bytes != wantBytes {
+				t.Fatalf("counted %d segments, %d bytes; want %d, %d", auditSpillTooLargeTotal.Value()-segments, auditSpillTooLargeBytesTotal.Value()-bytes, wantSegments, wantBytes)
+			}
+			for _, p := range []string{filepath.Join(dir, auditlog.SpillFileName), s.spillWorkingPath, s.spillWorkingPath + ".off", s.spillWorkingPath + spillFromSuffix, s.spillWorkingPath + spillSizeSuffix} {
+				if _, err := os.Lstat(p); !os.IsNotExist(err) {
+					t.Fatalf("%s left behind: %v", p, err)
+				}
+			}
+		})
+	}
+
+	t.Run("the daemon's own spill has no cap", func(t *testing.T) {
+		s, _ := workerSpillSink(t)
+		cov96aWrite(t, s.spillPath, sized(gapLine(t, "daemon-gap"), auditlog.WorkerSpillMaxBytes+1))
+		log := drained(t, s)
+		if !strings.Contains(log, "daemon-gap") || strings.Contains(log, tooLarge) {
+			t.Fatalf("daemon spill over the worker cap: %s", log)
+		}
+	})
+
+	// A drain that stopped after the gap and its offset does not chain a
+	// second; one that stopped before the offset chains it again (a floor
+	// can repeat, never vanish).
+	for _, tc := range []struct {
+		name   string
+		offset bool
+		want   int
+	}{
+		{"stopped after the offset", true, 0},
+		{"stopped before the offset", false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := workerSpillSink(t)
+			size := auditlog.WorkerSpillMaxBytes + 10
+			cov96aWrite(t, s.spillWorkingPath, sized(egress(t, "resumed.example:443"), size))
+			cov96aWrite(t, s.spillWorkingPath+spillFromSuffix, []byte("sb-alpha"))
+			if err := keepSpillClaim(s.spillWorkingPath, int64(size)); err != nil {
+				t.Fatal(err)
+			}
+			if tc.offset {
+				if err := persistSpillOffset(s.spillWorkingPath+".off", int64(size)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			log := drained(t, s)
+			if got := strings.Count(log, tooLarge); got != tc.want || strings.Contains(log, "resumed.example:443") {
+				t.Fatalf("resumed drain chained %d gaps (want %d): %s", got, tc.want, log)
+			}
+			if _, err := os.Lstat(s.spillWorkingPath); !os.IsNotExist(err) {
+				t.Fatalf("working segment left: %v", err)
+			}
+		})
+	}
+
+	t.Run("the offset cannot be kept", func(t *testing.T) {
+		s, _ := workerSpillSink(t)
+		size := auditlog.WorkerSpillMaxBytes + 1
+		cov96aWrite(t, s.spillWorkingPath, spillPadding(size))
+		cov96aWrite(t, s.spillWorkingPath+spillFromSuffix, nil)
+		if err := keepSpillClaim(s.spillWorkingPath, int64(size)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.chainSpillTooLarge(s.spillWorkingPath, "", int64(size)); err == nil {
+			t.Fatal("a gap with no offset to keep reported success")
+		}
+	})
+}
+
+// A retired folder goes once its records are taken, with whatever else its
+// worker left in it. The worker wrote it, so a link in it is removed as a
+// link: what it points at, outside the folder, is untouched.
+func TestDrainRemovesRetiredSpillFolders(t *testing.T) {
+	s, root := workerSpillSink(t)
+	outside := t.TempDir()
+	target := filepath.Join(outside, "host-file")
+	cov96aWrite(t, target, []byte("keep"))
+	targetDir := filepath.Join(outside, "host-dir")
+	if err := os.Mkdir(targetDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cov96aWrite(t, filepath.Join(targetDir, "inside"), []byte("keep"))
+
+	left := filepath.Join(root, auditlog.WorkerSpillRetiredPrefix+"w-0000000000000001")
+	if err := os.MkdirAll(filepath.Join(left, "sub", "deeper"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cov96aWrite(t, filepath.Join(left, auditlog.LockFileName), nil)
+	cov96aWrite(t, filepath.Join(left, "junk"), []byte("x"))
+	cov96aWrite(t, filepath.Join(left, "sub", "deeper", "junk"), []byte("x"))
+	for name, to := range map[string]string{"to-file": target, "to-dir": targetDir} {
+		if err := os.Symlink(to, filepath.Join(left, name)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(to, filepath.Join(left, "sub", name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A segment with no lock: no worker wrote it. It goes, unread.
+	nolock := filepath.Join(root, auditlog.WorkerSpillRetiredPrefix+"w-0000000000000002")
+	if err := os.Mkdir(nolock, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cov96aWrite(t, filepath.Join(nolock, auditlog.SpillFileName), gapLine(t, "no-lock-gap"))
+	// A live folder with no segment is not the drain's to remove.
+	live := filepath.Join(root, "sb-live")
+	if err := os.Mkdir(live, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cov96aWrite(t, filepath.Join(live, "junk"), nil)
+
+	malformed := auditSpillMalformedTotal.Value()
+	s.workerScanAt = time.Time{}
+	for s.drainSpill() {
+	}
+	for _, d := range []string{left, nolock} {
+		if _, err := os.Lstat(d); !os.IsNotExist(err) {
+			t.Fatalf("retired folder %s kept: %v", d, err)
+		}
+	}
+	if _, err := os.Stat(live); err != nil {
+		t.Fatalf("a live folder was removed: %v", err)
+	}
+	if got := auditSpillMalformedTotal.Value() - malformed; got != 1 {
+		t.Fatalf("lock-less segment counted %d times, want 1", got)
+	}
+	if out, _ := os.ReadFile(s.path); strings.Contains(string(out), "no-lock-gap") {
+		t.Fatal("a segment no worker wrote was chained")
+	}
+	for _, p := range []string{target, filepath.Join(targetDir, "inside")} {
+		if raw, err := os.ReadFile(p); err != nil || string(raw) != "keep" {
+			t.Fatalf("%s behind a link was touched: %q, %v", p, raw, err)
+		}
+	}
+	if len(s.workerStuck) != 0 {
+		t.Fatalf("stuck = %v", s.workerStuck)
+	}
+}
+
+// A retired folder the drain cannot empty (in privilege mode split, a
+// folder inside it the worker shut) is warned about and counted once, and
+// removed on a later scan once it can be.
+func TestDrainRetiredSpillFolderThatWillNotGo(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root empties a shut folder")
+	}
+	s, root := workerSpillSink(t)
+	name := auditlog.WorkerSpillRetiredPrefix + "w-0000000000000003"
+	shut := filepath.Join(root, name, "shut")
+	if err := os.MkdirAll(shut, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cov96aWrite(t, filepath.Join(shut, "junk"), nil)
+	if err := os.Chmod(shut, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(shut, 0o700) })
+
+	stuck := auditWorkerSpillStuckTotal.Value()
+	for range 3 {
+		s.workerScanAt = time.Time{}
+		for s.drainSpill() {
+		}
+	}
+	if got := auditWorkerSpillStuckTotal.Value() - stuck; got != 1 {
+		t.Fatalf("stuck folder counted %d times over three scans, want 1", got)
+	}
+	if _, ok := s.workerStuck[name]; !ok {
+		t.Fatalf("stuck = %v", s.workerStuck)
+	}
+	if err := os.Chmod(shut, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s.workerScanAt = time.Time{}
+	for s.drainSpill() {
+	}
+	if _, err := os.Lstat(filepath.Join(root, name)); !os.IsNotExist(err) {
+		t.Fatalf("folder kept once it could go: %v", err)
+	}
+	if len(s.workerStuck) != 0 {
+		t.Fatalf("stuck after removal = %v", s.workerStuck)
+	}
+}
