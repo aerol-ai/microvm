@@ -169,6 +169,15 @@ func syncSharedRing(c *v1.AerolCluster, nodes []v1.AerolNode) string {
 	return ""
 }
 
+// sameRing is whether two shared-ring records are the same: both unset,
+// or both set to the same value.
+func sameRing(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
 // sharedRing is whether a control-only cell's server pods are made with
 // one shared key ring: the record once there is one, so a pod made again
 // after a refused change (a lost node, an eviction) still holds the ring

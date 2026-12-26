@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
@@ -246,5 +247,174 @@ func TestSharedRingChangeRefusedThroughReconcile(t *testing.T) {
 	}
 	if api.transfers != 0 {
 		t.Fatalf("%d leadership transfers", api.transfers)
+	}
+}
+
+// reconcileResult runs one pass and returns its result and error, which
+// reconcileCluster does not.
+func reconcileResult(r *ClusterReconciler) (ctrl.Result, error) {
+	return r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: testNS, Name: "prod"}})
+}
+
+// A pass that changes the record of a cell that has not started stores it
+// and makes nothing else, so no node is made from a record held only in
+// memory (#2256); the next pass goes on. A started cell, a record that is
+// already stored, and a refused pass go on as before.
+func TestSharedRingStoredBeforeTheFirstNode(t *testing.T) {
+	ctx := context.Background()
+	notStarted := func(annotation bool, rec *bool) *v1.AerolCluster {
+		c := withSharedRing(controlOnlyCluster(), annotation)
+		c.Status.InsecureSharedRing = rec
+		return c
+	}
+	badEndpoint := func(c *v1.AerolCluster) *v1.AerolCluster {
+		c.Spec.Orchestrator.ControlOnly.LinkEndpoints = []string{"no-port"}
+		return c
+	}
+	for _, tc := range []struct {
+		name    string
+		c       *v1.AerolCluster
+		objs    []client.Object
+		stores  bool  // the first pass only stores the record
+		refused bool  // the first pass is refused
+		wantRec *bool // the record after the first pass
+	}{
+		{name: "a new cell, no annotation", c: notStarted(false, nil), stores: true, wantRec: ringRecord(false)},
+		{name: "a new cell, the annotation", c: notStarted(true, nil), stores: true, wantRec: ringRecord(true)},
+		{name: "not started, the annotation added since the record", c: notStarted(true, ringRecord(false)), stores: true, wantRec: ringRecord(true)},
+		{name: "not started, the annotation dropped since the record", c: notStarted(false, ringRecord(true)), stores: true, wantRec: ringRecord(false)},
+		{name: "not started, the record already stored", c: notStarted(true, ringRecord(true)), wantRec: ringRecord(true)},
+		{name: "started, no record yet", c: startedControlOnly(withSharedRing(controlOnlyCluster(), true)),
+			objs: []client.Object{server("prod-server-0", v1.StateServing)}, wantRec: ringRecord(true)},
+		{name: "a new cell refused for another reason", c: badEndpoint(notStarted(true, nil)), refused: true, wantRec: ringRecord(true)},
+		{name: "a cell of its own", c: testCluster()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _, cl := clusterRig(t, tc.c, tc.objs...)
+			res, err := reconcileResult(r)
+			if err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+			var got v1.AerolCluster
+			if err := cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: "prod"}, &got); err != nil {
+				t.Fatal(err)
+			}
+			rec := got.Status.InsecureSharedRing
+			if (tc.wantRec == nil) != (rec == nil) || (rec != nil && *rec != *tc.wantRec) {
+				t.Fatalf("stored record %v, want %v", rec, tc.wantRec)
+			}
+			cond := meta.FindStatusCondition(got.Status.Conditions, CondRefused)
+			if (cond != nil) != tc.refused || (tc.refused && got.Status.Phase != "Refused") {
+				t.Fatalf("refused %+v, phase %q; want refused %v", cond, got.Status.Phase, tc.refused)
+			}
+			// Services come before any node in a pass: none made means the
+			// pass stopped at the record.
+			var svc corev1.Service
+			made := cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: ServersService("prod")}, &svc) == nil
+			servers := len(nodesByRole(t, cl)[v1.RoleServer])
+			switch {
+			case tc.stores && (made || servers != 0 || res.RequeueAfter != time.Second):
+				t.Fatalf("the record's pass made objects (service %v, servers %d) or did not come back in a second (%v)", made, servers, res.RequeueAfter)
+			case !tc.stores && !tc.refused && !made:
+				t.Fatalf("the pass stopped at the record: no %s", ServersService("prod"))
+			}
+			if !tc.stores {
+				return
+			}
+			// The next pass goes on: server 0 is made, from the stored record.
+			reconcileCluster(t, r)
+			if servers := nodesByRole(t, cl)[v1.RoleServer]; len(servers) != 1 {
+				t.Fatalf("the pass after the record: servers %v, want server 0", servers)
+			}
+		})
+	}
+}
+
+// The window #2256 closes, through the whole reconcile: the first status
+// write of a new cell fails, and its annotation is changed before the
+// next pass. The record must still name the ring the first server pod is
+// made with, and a later change must be refused, not recorded. The test
+// plays the node controller: after each pass it makes a missing server
+// pod from the AerolCluster as stored, as the node controller reads it.
+func TestSharedRingRecordMatchesThePodsAfterAFailedFirstWrite(t *testing.T) {
+	ctx := context.Background()
+	key := types.NamespacedName{Namespace: testNS, Name: "prod"}
+	writes := 0
+	failFirstStatusWrite := func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+		if _, ok := obj.(*v1.AerolCluster); ok {
+			if writes++; writes == 1 {
+				return errAPIAway
+			}
+		}
+		return cl.SubResource(sub).Update(ctx, obj, opts...)
+	}
+	cl := interceptedCellClient(t, interceptor.Funcs{SubResourceUpdate: failFirstStatusWrite}, withSharedRing(controlOnlyCluster(), true))
+	api := newFakeAPI()
+	api.ready = false
+	r := &ClusterReconciler{Client: cl, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(100), API: api.factory, Now: time.Now}
+	stored := func() *v1.AerolCluster {
+		t.Helper()
+		var c v1.AerolCluster
+		if err := cl.Get(ctx, key, &c); err != nil {
+			t.Fatal(err)
+		}
+		return &c
+	}
+	nodeController := func() {
+		t.Helper()
+		for _, n := range nodesByRole(t, cl)[v1.RoleServer] {
+			var pod corev1.Pod
+			if err := cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: n.Name}, &pod); err == nil {
+				continue
+			}
+			if err := cl.Create(ctx, stampedServer(t, stored(), n.Name, "pod-"+n.Name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	pass := func() error {
+		t.Helper()
+		_, err := reconcileResult(r)
+		nodeController()
+		return err
+	}
+	setAnnotation := func(on bool) {
+		t.Helper()
+		if err := cl.Update(ctx, withSharedRing(stored(), on)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := pass(); !errors.Is(err, errAPIAway) {
+		t.Fatalf("first pass = %v, want the failed status write", err)
+	}
+	setAnnotation(false)
+	for i := 0; i < 3; i++ {
+		if err := pass(); err != nil {
+			t.Fatalf("pass %d: %v", i+2, err)
+		}
+	}
+	c := stored()
+	if c.Status.InsecureSharedRing == nil {
+		t.Fatal("no record after four passes")
+	}
+	var pod corev1.Pod
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: "prod-server-0"}, &pod); err != nil {
+		t.Fatalf("server 0's pod: %v", err)
+	}
+	held := env(pod.Spec.Containers[containerIndex(pod.Spec.Containers, AgentContainer)], "SB_CLUSTER_INSECURE_SHARED_RING") == "true"
+	if held != *c.Status.InsecureSharedRing {
+		t.Fatalf("server 0's pod holds the shared ring %v, the record says %v", held, *c.Status.InsecureSharedRing)
+	}
+
+	// The cell has started: a change now is refused, and the record stays.
+	setAnnotation(!held)
+	if err := pass(); err != nil {
+		t.Fatal(err)
+	}
+	c = stored()
+	cond := meta.FindStatusCondition(c.Status.Conditions, CondRefused)
+	if cond == nil || cond.Reason != "SharedRingChanged" || c.Status.InsecureSharedRing == nil || *c.Status.InsecureSharedRing != held {
+		t.Fatalf("the annotation changed after the start: refused %+v, record %v; want SharedRingChanged and %v kept", cond, c.Status.InsecureSharedRing, held)
 	}
 }
