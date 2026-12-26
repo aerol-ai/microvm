@@ -36,8 +36,8 @@ var (
 // made here if the host has none (fcruntime.EnsureJailerUser). One line
 // says so at each start until the env file names that user; the env file
 // is left as it is. Either way the user must share no uid or gid with the
-// V8 jail's (checkJailerAgainstIsolateJail): config.Load compared only the
-// ids as set, before any pick.
+// V8 jail's or the WASM workers' (checkJailerPeers): config.Load compared
+// only the ids as set, before any pick.
 func ensureFirecrackerJailerUser(ctx context.Context, cfg *config.Config, split bool, logger *slog.Logger) error {
 	if !cfg.UseJailer && !split {
 		return nil
@@ -50,19 +50,19 @@ func ensureFirecrackerJailerUser(ctx context.Context, cfg *config.Config, split 
 		if err := fcruntime.CheckJailerUser(check); err != nil {
 			return err
 		}
-		return checkJailerAgainstIsolateJail(*cfg, split, false)
+		return checkJailerPeers(*cfg, split, false)
 	}
 	u, err := fcruntime.EnsureJailerUser(check, func(groupExists bool) error { return addJailerUser(ctx, groupExists) })
 	if err != nil {
 		return err
 	}
 	if len(u.Replaced) == 0 {
-		return checkJailerAgainstIsolateJail(*cfg, split, false)
+		return checkJailerPeers(*cfg, split, false)
 	}
 	// Checked before the line below says VMs run as the pick.
 	picked := *cfg
 	picked.JailerUID, picked.JailerGID = u.UID, u.GID
-	if err := checkJailerAgainstIsolateJail(picked, split, true); err != nil {
+	if err := checkJailerPeers(picked, split, true); err != nil {
 		return err
 	}
 	logger.Warn("firecracker: new VMs run as the system user "+fcruntime.JailerUserName+", not the configured SB_JAILER_UID/SB_JAILER_GID; "+
@@ -74,24 +74,31 @@ func ensureFirecrackerJailerUser(ctx context.Context, cfg *config.Config, split 
 	return nil
 }
 
-// checkJailerAgainstIsolateJail refuses a jailer user that the V8 jail
-// runs as too, by uid or by gid (config.CheckIsolateJailPeers): an escape
-// from either side would reach the other. picked says the ids are
-// sandboxd-jailer's, which single mode took in place of the ones set. Only
-// when V8 groups are jailed: in single mode with SB_ISOLATE_USE_JAIL, and
-// always in split, whose root helper runs every group in its jail.
-func checkJailerAgainstIsolateJail(cfg config.Config, split, picked bool) error {
-	if !cfg.EnableIsolate || !(cfg.IsolateUseJail || split) {
-		return nil
-	}
-	peer := config.IsolateJailPeer{Who: "the Firecracker jailer's", Source: "SB_JAILER_UID/SB_JAILER_GID",
-		MoveUID: "set SB_JAILER_UID to another id", MoveGID: "set SB_JAILER_GID to another id", UID: cfg.JailerUID, GID: cfg.JailerGID}
+// checkJailerPeers refuses a jailer user that the V8 jail or the WASM
+// workers run as too, by uid or by gid (config.CheckIsolateJailPeers,
+// config.CheckWasmWorkerPeers): an escape from either side would reach the
+// other. picked says the ids are sandboxd-jailer's, which single mode took
+// in place of the ones set. Each only when its runtime drops to its user:
+// V8 groups with SB_ISOLATE_USE_JAIL and WASM workers with
+// SB_WASM_WORKER_DROP_PRIVS in single mode, and both always in split,
+// whose root helper runs every V8 group in its jail and every WASM worker
+// as its user.
+func checkJailerPeers(cfg config.Config, split, picked bool) error {
+	peer := config.FirecrackerJailerPeer(cfg)
 	if picked {
 		peer.Source = fcruntime.JailerUserName + ", which sandboxd runs every VM as in place of SB_JAILER_UID/SB_JAILER_GID"
 		peer.MoveUID = "give the " + fcruntime.JailerUserName + " user another uid (usermod -u)"
 		peer.MoveGID = "give the " + fcruntime.JailerUserName + " group another gid (groupmod -g)"
 	}
-	return config.CheckIsolateJailPeers(cfg.IsolateJailUID, cfg.IsolateJailGID, peer)
+	if cfg.EnableIsolate && (cfg.IsolateUseJail || split) {
+		if err := config.CheckIsolateJailPeers(cfg.IsolateJailUID, cfg.IsolateJailGID, peer); err != nil {
+			return err
+		}
+	}
+	if cfg.EnableWasm && (cfg.WasmWorkerDropPrivs || split) {
+		return config.CheckWasmWorkerPeers(cfg.WasmWorkerUID, cfg.WasmWorkerGID, peer)
+	}
+	return nil
 }
 
 // addJailerUser makes the jailer's system user with install.sh's command:

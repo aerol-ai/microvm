@@ -75,11 +75,12 @@ var isolateUserFiles = hostuser.HostFiles()
 
 // IsolateJailPeer is another user that runs code on this node: the WASM
 // workers, or the jailer every Firecracker VM runs as. The V8 jail user
-// shares neither its uid nor its gid. The same uid could signal the other's
-// processes and read their files. The same gid reaches what each shares
-// with its group: every V8 group's run folder is 0770 to the jail's gid
-// (pkg/isolate RootJail), and the root helper shares each VM's files 0640
-// with the jailer's gid. 0 is no such id: the jail refuses root first.
+// shares neither its uid nor its gid with them, and the WASM workers none
+// with the jailer (CheckWasmWorkerPeers). The same uid could signal the
+// other's processes and read their files. The same gid reaches what each
+// shares with its group: every V8 group's run folder is 0770 to the jail's
+// gid (pkg/isolate RootJail), and each VM's files are 0640 to the
+// jailer's gid. 0 is no such id: each side refuses root first.
 type IsolateJailPeer struct {
 	// Who names the user ("the WASM workers'"), Source the settings or
 	// the pick its ids come from.
@@ -95,26 +96,60 @@ type IsolateJailPeer struct {
 // has too, naming the first such peer. pkg/daemon calls it again once
 // single mode has picked the jailer's user.
 func CheckIsolateJailPeers(jailUID, jailGID int, peers ...IsolateJailPeer) error {
+	return v8JailUser.checkPeers(jailUID, jailGID, peers)
+}
+
+// CheckWasmWorkerPeers refuses a WASM worker uid or gid that one of peers
+// (the Firecracker jailer) has too (#2364). pkg/daemon calls it again once
+// single mode has picked the jailer's user.
+func CheckWasmWorkerPeers(workerUID, workerGID int, peers ...IsolateJailPeer) error {
+	return wasmWorkerUser.checkPeers(workerUID, workerGID, peers)
+}
+
+// sandboxUser is a runtime's user that shares no id with its peers: its
+// settings and their default, and words for the refusal.
+type sandboxUser struct {
+	uidSetting, gidSetting string
+	def                    int
+	sandbox                string // whose escape runs as it
+	groupShares            string // what the two sides share with their groups
+}
+
+var (
+	v8JailUser     = sandboxUser{"SB_ISOLATE_JAIL_UID", "SB_ISOLATE_JAIL_GID", DefaultIsolateJailID, "a V8 sandbox", "every V8 group's sockets or a VM's files"}
+	wasmWorkerUser = sandboxUser{"SB_WASM_WORKER_UID", "SB_WASM_WORKER_GID", DefaultWasmWorkerID, "a WASM sandbox", "every VM's files"}
+)
+
+// checkPeers refuses uid or gid when one of peers has it too, naming the
+// first such peer and the next step.
+func (u sandboxUser) checkPeers(uid, gid int, peers []IsolateJailPeer) error {
 	for _, p := range peers {
-		if p.UID != 0 && p.UID == jailUID {
-			return fmt.Errorf("SB_ISOLATE_JAIL_UID=%d is %s uid (%s): an escape from a V8 sandbox or from them could signal the other's processes and read their files; %s",
-				jailUID, p.Who, p.Source, isolateJailMove("SB_ISOLATE_JAIL_UID", jailUID, p.MoveUID))
+		if p.UID != 0 && p.UID == uid {
+			return fmt.Errorf("%s=%d is %s uid (%s): an escape from %s or from them could signal the other's processes and read their files; %s",
+				u.uidSetting, uid, p.Who, p.Source, u.sandbox, u.move(u.uidSetting, uid, p.MoveUID))
 		}
-		if p.GID != 0 && p.GID == jailGID {
-			return fmt.Errorf("SB_ISOLATE_JAIL_GID=%d is %s gid (%s): an escape from a V8 sandbox or from them could reach what the other shares with its group, such as every V8 group's sockets or a VM's files; %s",
-				jailGID, p.Who, p.Source, isolateJailMove("SB_ISOLATE_JAIL_GID", jailGID, p.MoveGID))
+		if p.GID != 0 && p.GID == gid {
+			return fmt.Errorf("%s=%d is %s gid (%s): an escape from %s or from them could reach what the other shares with its group, such as %s; %s",
+				u.gidSetting, gid, p.Who, p.Source, u.sandbox, u.groupShares, u.move(u.gidSetting, gid, p.MoveGID))
 		}
 	}
 	return nil
 }
 
-// isolateJailMove is the next step for a jail id a peer has too: move the
-// jail back to its default or, when it is already there, the peer (move).
-func isolateJailMove(setting string, id int, move string) string {
-	if id == DefaultIsolateJailID {
-		return fmt.Sprintf("%s is at its default %d, so %s", setting, DefaultIsolateJailID, move)
+// move is the next step for an id a peer has too: move setting back to its
+// default or, when it is already there, the peer (move).
+func (u sandboxUser) move(setting string, id int, move string) string {
+	if id == u.def {
+		return fmt.Sprintf("%s is at its default %d, so %s", setting, u.def, move)
 	}
-	return fmt.Sprintf("leave %s unset for its default %d, or %s", setting, DefaultIsolateJailID, move)
+	return fmt.Sprintf("leave %s unset for its default %d, or %s", setting, u.def, move)
+}
+
+// FirecrackerJailerPeer is the jailer as SB_JAILER_UID/SB_JAILER_GID set
+// it. pkg/daemon names its own pick in place of these.
+func FirecrackerJailerPeer(cfg Config) IsolateJailPeer {
+	return IsolateJailPeer{Who: "the Firecracker jailer's", Source: "SB_JAILER_UID/SB_JAILER_GID",
+		MoveUID: "set SB_JAILER_UID to another id", MoveGID: "set SB_JAILER_GID to another id", UID: cfg.JailerUID, GID: cfg.JailerGID}
 }
 
 // checkIsolateJailUser refuses a jail user that shares an id with one of
@@ -3789,6 +3824,14 @@ func load(keyTool bool) (Config, error) {
 			if cfg.EnableIsolate && cfg.IsolateUseJail && cfg.WasmWorkerUID == cfg.IsolateJailUID {
 				return Config{}, fmt.Errorf("SB_WASM_WORKER_UID must differ from SB_ISOLATE_JAIL_UID (both %d)", cfg.WasmWorkerUID)
 			}
+			// Nor any id with the jailer as set: each VM's files are 0640
+			// to its group (#2364). In single mode sandboxd may pick another
+			// user at start; pkg/daemon checks that one.
+			if cfg.EnableFirecracker && cfg.UseJailer {
+				if err := CheckWasmWorkerPeers(cfg.WasmWorkerUID, cfg.WasmWorkerGID, FirecrackerJailerPeer(cfg)); err != nil {
+					return Config{}, err
+				}
+			}
 		}
 		if cfg.WasmCheckpointMaxParallel < 0 {
 			return Config{}, errors.New("SB_WASM_CHECKPOINT_MAX_PARALLEL must be >= 0")
@@ -3848,8 +3891,7 @@ func load(keyTool bool) (Config, error) {
 			// The jailer as set. In single mode sandboxd may pick another
 			// user at start; pkg/daemon checks that one.
 			if cfg.EnableFirecracker && cfg.UseJailer {
-				peers = append(peers, IsolateJailPeer{Who: "the Firecracker jailer's", Source: "SB_JAILER_UID/SB_JAILER_GID",
-					MoveUID: "set SB_JAILER_UID to another id", MoveGID: "set SB_JAILER_GID to another id", UID: cfg.JailerUID, GID: cfg.JailerGID})
+				peers = append(peers, FirecrackerJailerPeer(cfg))
 			}
 			if err := checkIsolateJailUser(cfg.IsolateJailUID, cfg.IsolateJailGID, peers...); err != nil {
 				return Config{}, err

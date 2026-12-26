@@ -281,7 +281,14 @@ func (h HostsConfig) validate() error {
 				fc.GID, v8JailMove("SB_ISOLATE_JAIL_GID", w.Jail.GID, "SB_JAILER_GID"))
 		}
 		if w := h.Wasm; w != nil && w.UID == fc.UID {
-			return fmt.Errorf("root helper: SB_JAILER_UID=%d is the WASM worker's user too", fc.UID)
+			return fmt.Errorf("root helper: SB_JAILER_UID=%d is the WASM worker's user too: a VM's escape could signal and read a WASM worker, and a WASM worker's escape a VM; %s",
+				fc.UID, idMove("SB_WASM_WORKER_UID", w.UID, defaultWasmWorkerID, "SB_JAILER_UID"))
+		}
+		// The helper shares each VM's files with the jailer's group (0640),
+		// which a WASM worker in that group could read (#2364).
+		if w := h.Wasm; w != nil && w.GID == fc.GID {
+			return fmt.Errorf("root helper: SB_JAILER_GID=%d is the WASM worker's group too: an escaped WASM worker could read every VM's files; %s",
+				fc.GID, idMove("SB_WASM_WORKER_GID", w.GID, defaultWasmWorkerID, "SB_JAILER_GID"))
 		}
 	}
 	return nil
@@ -957,13 +964,18 @@ func hostsFromEnv(getenv func(string) string, path func(k, def string) string, s
 }
 
 // wasmHostsFromEnv is the WASM hosts' settings, under sandboxd's names.
-// v8JailMove is the next step for a V8 jail id that other has too: move
-// the jail back to its default, or, when it is already there, other.
+// v8JailMove is the next step for a V8 jail id that other has too.
 func v8JailMove(setting string, id int, other string) string {
-	if id == defaultV8JailID {
-		return fmt.Sprintf("%s is at its default %d, so give %s another id", setting, defaultV8JailID, other)
+	return idMove(setting, id, defaultV8JailID, other)
+}
+
+// idMove is the next step for an id, setting's, that other has too: move
+// setting back to its default def, or, when it is already there, other.
+func idMove(setting string, id, def int, other string) string {
+	if id == def {
+		return fmt.Sprintf("%s is at its default %d, so give %s another id", setting, def, other)
 	}
-	return fmt.Sprintf("leave %s unset for its default %d, or give %s another id", setting, defaultV8JailID, other)
+	return fmt.Sprintf("leave %s unset for its default %d, or give %s another id", setting, def, other)
 }
 
 // agentGroupMove is the next step for a jail gid that is one of sandboxd's
