@@ -53,9 +53,14 @@ with its random password and client secret, and `lab.txt`, which lists
 each step as PASS or FAIL. The script exits non-zero when any step fails.
 
 The tokens and previews steps also run once at each B gateway pod alone,
-through a port-forward to that pod, so `lab.txt` names the pod behind each
-answer. Previews also note which counters moved on each B pod during each
-call. When a pod answers wrongly, `evidence/` in the state folder keeps
+so `lab.txt` names the pod behind each answer. Tokens go through a
+port-forward to that pod. Previews go both ways: through a port-forward
+(which arrives on the pod's loopback) and from a pod in B at the gateway
+pod's own address. For each gateway, previews also note what its route
+responder answers for the preview's name, its TLS listener's routes, its
+route-lookup counters around each fetch, and which counters moved on each
+B pod. Then the sandbox's own worker is asked alone, from a pod in B.
+When a pod answers wrongly, `evidence/` in the state folder keeps
 every B pod's and A server's log since the step began, and `lab.txt`
 notes each pod's WARN and ERROR lines. Tokens (API, sandbox, fleet
 ticket, Bearer values, JWTs) are blanked out of everything kept.
@@ -70,8 +75,8 @@ ticket, Bearer values, JWTs) are blanked out of everything kept.
 | `create-exec` | A sandbox made through a B gateway runs a command. |
 | `failover` | A create works after A's Raft leader pod is deleted, and again after a B gateway pod is deleted. |
 | `drain` | A worker holding a sandbox is decommissioned through the link. It leaves, B has its minimum of Serving workers again besides the drained one (B's phase counts only gateways and servers), and a create works. |
-| `previews` | B's gateways run the chart's edge (`edge.enabled`, domain `byoc.test`, a self-signed issuer). A server in a sandbox on port 8080 gets a URL, and the URL answers through the edge. |
-| `abandoned` | The worker holding a sandbox is deleted on A with force while its pod still runs, so the sandbox is left on a deleted node. A DELETE through a B gateway answers 204: the gateway runs it and sends it to A as its own proposal, and its log has the audit line naming the caller. Then a GET and a second DELETE answer 404, the sandbox's preview URL (a port exposed before the delete) first answers the 503 "in flux" route the orphaned placement gets, then ends in the edge's own 404 "Sandbox not found", the worker's AerolNode and pod go, and a new worker serves: B has its minimum of Serving workers besides the deleted one. The report notes how long the sandbox's container still ran after the 204: sandboxd does not act on its own node's deletion, so it runs until the operator retires the pod. |
+| `previews` | B's gateways run the chart's edge (`edge.enabled`, domain `byoc.test`, a self-signed issuer). A server in a sandbox on port 8080 gets a URL, and the URL answers through the edge. A pod in B fetches it from the gateway Service, so the connection reaches a gateway pod's own address, as one from a load balancer does. A port-forward would bring it in on the pod's loopback, and the gateway answers every loopback arrival itself (its TLS listener's first route), so it never reaches the sandbox's worker: the report notes that answer but does not check it. |
+| `abandoned` | The worker holding a sandbox is deleted on A with force while its pod still runs, so the sandbox is left on a deleted node. A DELETE through a B gateway answers 204: the gateway runs it and sends it to A as its own proposal, and its log has the audit line naming the caller. Then a GET and a second DELETE answer 404, the sandbox's preview URL (a port exposed before the delete) first answers 503 (the orphaned placement is in flux), then ends in 404 (no route). Each answer must carry a known body: the gateway's own router's ("sandbox is moving; retry", "not found") with ingress proxy routing, or the edge's ("Sandbox placement in flux", "Sandbox not found") without it. Then the worker's AerolNode and pod go, and a new worker serves: B has its minimum of Serving workers besides the deleted one. The report notes how long the sandbox's container still ran after the 204: sandboxd does not act on its own node's deletion, so it runs until the operator retires the pod. |
 | `upgrade` | A second build. Only A's `spec.version` is raised. A's servers and B's nodes both move to it. B, still asking for the old version, rolls nothing back. |
 | `logs` | Not a check. Every B pod's and A server's log since the run began goes to `evidence/logs` in the state folder, tokens blanked out, and `lab.txt` notes each B pod's token and routing counters. Run it before `down`, which takes the logs with the clusters. |
 
