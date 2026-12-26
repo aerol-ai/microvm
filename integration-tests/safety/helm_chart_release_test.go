@@ -1,6 +1,7 @@
 package safety
 
 import (
+	"encoding/json"
 	"maps"
 	"os"
 	"os/exec"
@@ -272,5 +273,213 @@ func TestReleaseChartNamesTheImagesByDigest(t *testing.T) {
 				t.Errorf("%s: %s, want %s with the digest only for the release's own", tc.name, img, tc.want)
 			}
 		}
+	}
+}
+
+// The published chart's default for the servers-only upgrade's floor,
+// cluster.orchestrator.controlOnly.upgradeFromMin, is its release's
+// upgrade_from_min (#2343), so a `helm upgrade` to it needs no hand copy
+// from release.json. The chart job takes the release.json the release job
+// made, checked against the checksums.txt that job handed sign-release,
+// and writes the value into values.yaml before it packages. This runs that
+// step on a copy of the chart with the release.json cmd/releasemeta makes
+// for this tree, then packages the copy as the release does: the packaged
+// chart's default is release.json's upgrade_from_min, an orchestrator-only
+// cell renders it, and an explicit --set still wins.
+func TestReleaseChartDefaultsUpgradeFromMin(t *testing.T) {
+	jobs, _ := readSigJobs(t)
+	chart := jobs["chart"]
+	sums := stepAt(chart.Steps, func(s sigStep) bool {
+		return strings.HasPrefix(s.Uses, "actions/download-artifact@") && s.With["name"] == "release-checksums"
+	})
+	fetch := stepAt(chart.Steps, func(s sigStep) bool {
+		return strings.Contains(s.Run, `gh release download "$VERSION" --pattern release.json --dir published`)
+	})
+	stamp := stepAt(chart.Steps, func(s sigStep) bool { return s.Name == "Write upgrade_from_min into the chart" })
+	pack := stepAt(chart.Steps, func(s sigStep) bool { return strings.Contains(s.Run, "helm package charts/aerolvm") })
+	if sums < 0 || fetch < 0 || stamp < 0 || pack < 0 || sums > fetch || fetch > stamp || stamp > pack {
+		t.Fatalf("the chart job must take the release job's checksums.txt (step %d), download and check release.json (step %d) and write the floor (step %d) before it packages (step %d)", sums, fetch, stamp, pack)
+	}
+	if got := chart.Steps[sums].With["path"]; got != "built" {
+		t.Errorf("the release job's checksums.txt goes to %q, want built (the check reads ../built/checksums.txt)", got)
+	}
+	if !strings.Contains(chart.Steps[fetch].Run, "grep -E '^[0-9a-f]{64}  release\\.json$' ../built/checksums.txt | sha256sum --check --strict") {
+		t.Errorf("the chart job does not check release.json against the release job's checksums.txt:\n%s", chart.Steps[fetch].Run)
+	}
+	if chart.Steps[fetch].Env["GH_TOKEN"] == "" || chart.Steps[fetch].Env["GH_REPO"] == "" {
+		t.Errorf("the release.json download has env %v; gh needs GH_TOKEN and GH_REPO", chart.Steps[fetch].Env)
+	}
+	// checksums.txt covers release.json only if the release job writes
+	// release.json first.
+	release := jobs["release"]
+	gen := stepAt(release.Steps, func(s sigStep) bool { return strings.Contains(s.Run, "go run ./cmd/releasemeta") })
+	sum := stepAt(release.Steps, func(s sigStep) bool { return s.Name == "Generate checksums" })
+	if gen < 0 || sum < 0 || gen > sum {
+		t.Fatalf("the release job must write release.json (step %d) before checksums.txt (step %d)", gen, sum)
+	}
+	if n := strings.Count(readRepoFile(t, "charts", "aerolvm", "values.yaml"), "\n      upgradeFromMin: \"\"\n"); n != 1 {
+		t.Fatalf("charts/aerolvm/values.yaml has %d lines `      upgradeFromMin: \"\"`; the release's step fills exactly one", n)
+	}
+
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not available")
+	}
+	if _, err := exec.LookPath("jq"); err != nil {
+		if os.Getenv("AEROLVM_CHART_TOOLS") == "require" {
+			t.Fatal("jq not available")
+		}
+		t.Skip("jq not available")
+	}
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go not available")
+	}
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "published"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	relJSON := filepath.Join(dir, "published", "release.json")
+	mk := exec.Command(goBin, "run", "./cmd/releasemeta", "-version", "v99.0.0", "-o", relJSON)
+	mk.Dir = repoRoot(t)
+	if out, err := mk.CombinedOutput(); err != nil {
+		t.Fatalf("cmd/releasemeta: %v\n%s", err, out)
+	}
+	relBytes, err := os.ReadFile(relJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta map[string]any
+	if err := json.Unmarshal(relBytes, &meta); err != nil {
+		t.Fatal(err)
+	}
+	want, _ := meta["upgrade_from_min"].(string)
+	if !regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+`).MatchString(want) {
+		t.Fatalf("cmd/releasemeta wrote upgrade_from_min %q", want)
+	}
+
+	valuesPath := filepath.Join(dir, "charts", "aerolvm", "values.yaml")
+	if err := os.CopyFS(filepath.Join(dir, "charts", "aerolvm"), os.DirFS(filepath.Join(repoRoot(t), "charts", "aerolvm"))); err != nil {
+		t.Fatal(err)
+	}
+	pristine, err := os.ReadFile(valuesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func() ([]byte, error) {
+		cmd := exec.Command(bash, "-e", "-c", chart.Steps[stamp].Run)
+		cmd.Dir = dir
+		return cmd.CombinedOutput()
+	}
+	writeMeta := func(from any, drop bool) {
+		t.Helper()
+		m := maps.Clone(meta)
+		m["upgrade_from_min"] = from
+		if drop {
+			delete(m, "upgrade_from_min")
+		}
+		b, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(relJSON, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A floor that is not a release tag stops the step before it writes.
+	for _, tc := range []struct {
+		name string
+		from any
+		drop bool
+		msg  string
+	}{
+		{"empty", "", false, "is not vMAJOR.MINOR.PATCH"},
+		{"no v", strings.TrimPrefix(want, "v"), false, "is not vMAJOR.MINOR.PATCH"},
+		{"a quote", want + `"`, false, "is not vMAJOR.MINOR.PATCH"},
+		{"a second line", want + "\n      upgradeFromMin: v0.0.1", false, "is not vMAJOR.MINOR.PATCH"},
+		{"null", nil, false, ""},
+		{"missing", nil, true, ""},
+	} {
+		writeMeta(tc.from, tc.drop)
+		out, err := run()
+		if err == nil || !strings.Contains(string(out), tc.msg) {
+			t.Errorf("%s: err %v, want a failure saying %q\n%s", tc.name, err, tc.msg, out)
+		}
+		if now, _ := os.ReadFile(valuesPath); string(now) != string(pristine) {
+			t.Fatalf("%s: the step changed values.yaml before it failed", tc.name)
+		}
+	}
+	if err := os.Remove(relJSON); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run(); err == nil {
+		t.Errorf("no release.json: the step passed\n%s", out)
+	}
+
+	if err := os.WriteFile(relJSON, relBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run(); err != nil {
+		t.Fatalf("the floor step: %v\n%s", err, out)
+	}
+	floorOf := func(raw []byte) string {
+		t.Helper()
+		var v struct {
+			Cluster struct {
+				Orchestrator struct {
+					ControlOnly struct {
+						UpgradeFromMin string `yaml:"upgradeFromMin"`
+					} `yaml:"controlOnly"`
+				} `yaml:"orchestrator"`
+			} `yaml:"cluster"`
+		}
+		if err := yaml.Unmarshal(raw, &v); err != nil {
+			t.Fatal(err)
+		}
+		return v.Cluster.Orchestrator.ControlOnly.UpgradeFromMin
+	}
+	stamped, err := os.ReadFile(valuesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := floorOf(stamped); got != want {
+		t.Fatalf("values.yaml upgradeFromMin = %q, want release.json's %q", got, want)
+	}
+	// Only that line changed.
+	if got, wantValues := string(stamped), strings.Replace(string(pristine), "\n      upgradeFromMin: \"\"\n", "\n      upgradeFromMin: \""+want+"\"\n", 1); got != wantValues {
+		t.Fatal("the floor step changed more of values.yaml than the upgradeFromMin line")
+	}
+	// A second run finds nothing to fill and says so.
+	if out, err := run(); err == nil || !strings.Contains(string(out), "exactly one line") {
+		t.Fatalf("a second run: err %v\n%s", err, out)
+	}
+
+	// Package the copy as the release does and read the packaged chart.
+	helm := realHelm(t)
+	if out, err := exec.Command(helm, "package", filepath.Join(dir, "charts", "aerolvm"), "--version", "99.0.0", "--app-version", "v99.0.0", "--destination", filepath.Join(dir, "chart-dist")).CombinedOutput(); err != nil {
+		t.Fatalf("helm package: %v\n%s", err, out)
+	}
+	tgz := filepath.Join(dir, "chart-dist", "aerolvm-99.0.0.tgz")
+	shown, err := exec.Command(helm, "show", "values", tgz).Output()
+	if err != nil {
+		t.Fatalf("helm show values: %v", err)
+	}
+	if got := floorOf(shown); got != want {
+		t.Fatalf("the packaged chart's upgradeFromMin default = %q, want release.json's %q", got, want)
+	}
+	control := []string{"--set", "mode=cluster", "--set", "cluster.zones={a,b,c}", "--set", "cluster.orchestrator.controlOnly.enabled=true", "--set", "identity.enabled=true"}
+	render := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command(helm, append([]string{"template", "t", tgz, "--namespace", "aerolvm-system", "--show-only", "templates/cluster.yaml"}, append(control, args...)...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("helm template: %v\n%s", err, out)
+		}
+		return string(out)
+	}
+	if out := render(); !strings.Contains(out, "\n      upgradeFromMin: \""+want+"\"\n") {
+		t.Errorf("an orchestrator-only cell from the packaged chart does not render upgradeFromMin %q:\n%s", want, out)
+	}
+	if out := render("--set", "cluster.orchestrator.controlOnly.upgradeFromMin=v9.9.9"); !strings.Contains(out, "\n      upgradeFromMin: \"v9.9.9\"\n") || strings.Contains(out, want) {
+		t.Errorf("an explicit --set did not win over the packaged default:\n%s", out)
 	}
 }

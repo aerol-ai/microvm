@@ -238,6 +238,10 @@ jobs:
               # chart_values_docs_test checks the Helm values page names
               # every setting in the chart's values.yaml.
               - 'charts/aerolvm/values.yaml'
+              # helm_chart_release_test writes release.json's
+              # upgrade_from_min into a copy of the chart and renders it.
+              - 'cmd/releasemeta/**'
+              - 'charts/aerolvm/templates/cluster.yaml'
               - 'docs/src/content/docs/kubernetes/values.mdx'
               # helm_chart_release_test checks the guide names the chart
               # reference release.yml publishes.
@@ -1316,6 +1320,22 @@ jobs:
           # Here cfn-lint must run: a missing one fails, not skips.
           AEROLVM_REQUIRE_CFN_LINT: "1"
         run: go test -count=1 -timeout 25m ./integration-tests/safety/ ./integration-tests/suite/harness/ ./Terraform/validate/
+
+      # The published chart's default upgradeFromMin is its release's
+      # upgrade_from_min (#2343): run release.yml's write step on a copy of
+      # the chart with the release.json cmd/releasemeta makes, package it
+      # with the Helm the release pins, and read the packaged default back.
+      # The step above runs this test with whatever Helm the runner has, or
+      # skips it without one; here a missing Helm or jq fails it. The Helm
+      # stays off PATH, so the step above is unchanged.
+      - name: Check the packaged chart's upgradeFromMin against release.json
+        env:
+          AEROLVM_CHART_TOOLS: require
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/helm.tgz" https://get.helm.sh/helm-v3.22.1-linux-amd64.tar.gz
+          echo "896cf63684a42a723d61c980369d6e588330927deb13676ca0d85006dd6da0ea  $RUNNER_TEMP/helm.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$RUNNER_TEMP" linux-amd64/helm
+          HELM="$RUNNER_TEMP/linux-amd64/helm" go test -count=1 -run '^TestReleaseChartDefaultsUpgradeFromMin$' -v ./integration-tests/safety/
 
       # The live suite (build tag integration) only runs against a real
       # cluster, so a test there that reads source instead of a cluster used

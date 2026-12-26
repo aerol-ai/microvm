@@ -835,6 +835,49 @@ jobs:
             grep -qx "    aerolvm.io/release: $VERSION" "$f"
           done
 
+      # The servers-only upgrade's floor (#2343). The chart's default for
+      # cluster.orchestrator.controlOnly.upgradeFromMin is this release's
+      # upgrade_from_min, so a `helm upgrade` to this chart needs no hand
+      # copy from release.json; an explicit --set still wins. Empty, no
+      # such upgrade starts; a floor too old lets servers start beside
+      # workers they cannot run beside. So the value comes from the
+      # release.json the release job made, and only once the release serves
+      # those bytes: anyone who can write the release could swap its copy.
+      # integration-tests/safety TestReleaseChartDefaultsUpgradeFromMin runs
+      # the write step on a copy of the chart, then packages and renders it.
+      - name: Download the checksums.txt the release job made
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-checksums
+          path: built
+
+      - name: Download release.json and check it against those checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release download "$VERSION" --pattern release.json --dir published
+          cd published || exit 1
+          grep -E '^[0-9a-f]{64}  release\.json$' ../built/checksums.txt | sha256sum --check --strict
+
+      - name: Write upgrade_from_min into the chart
+        run: |
+          from="$(jq -er '.upgrade_from_min' published/release.json)"
+          if [[ ! "$from" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::release.json's upgrade_from_min '$from' is not vMAJOR.MINOR.PATCH"
+            exit 1
+          fi
+          if [[ "$(grep -cx '      upgradeFromMin: ""' charts/aerolvm/values.yaml)" != 1 ]]; then
+            echo "::error::charts/aerolvm/values.yaml must have exactly one line '      upgradeFromMin: \"\"' (cluster.orchestrator.controlOnly.upgradeFromMin) for this step to fill"
+            exit 1
+          fi
+          FROM="$from" awk '
+            $0 == "      upgradeFromMin: \"\"" { print "      upgradeFromMin: \"" ENVIRON["FROM"] "\""; next }
+            { print }
+          ' charts/aerolvm/values.yaml > values.stamped
+          mv values.stamped charts/aerolvm/values.yaml
+          grep -qx "      upgradeFromMin: \"$from\"" charts/aerolvm/values.yaml
+
       - name: Package and push
         env:
           GHCR_USER: ${{ github.actor }}
