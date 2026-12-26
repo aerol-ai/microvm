@@ -188,7 +188,7 @@ func (s *Service) createWasmSandbox(ctx context.Context, req models.CreateSandbo
 
 	// The runtime instance exists before the row: reconcile's orphan sweep
 	// must not take it for a leak until this create has returned.
-	defer s.createsInFlight.begin(sandboxID)()
+	defer s.beginCreate(ctx, sandboxID)()
 	// A catalogue id in module_ref resolves in the namespace of the owner the
 	// row will carry, which a failover recreate knows only from its placement
 	// (its context has no caller). Computed once, here, and reused below.

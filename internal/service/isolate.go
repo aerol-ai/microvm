@@ -204,7 +204,7 @@ func (s *Service) createIsolateSandbox(ctx context.Context, req models.CreateSan
 	// the driver's own state (Destroy).
 	// The runtime instance exists before the row: reconcile's orphan sweep
 	// must not take it for a leak until this create has returned.
-	defer s.createsInFlight.begin(sandboxID)()
+	defer s.beginCreate(ctx, sandboxID)()
 	state, err := s.isolate.Create(ctx, req, sandboxID, "", nil)
 	if err != nil {
 		releaseAdmission()

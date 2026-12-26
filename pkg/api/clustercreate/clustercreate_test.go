@@ -62,6 +62,10 @@ type clusterStub struct {
 	recordErr   error
 	recordCalls []recordCall
 	onRecord    func()
+	// onRecordID runs inside RecordPlacement with the promoted id.
+	onRecordID func(string)
+	// pausedHint is what CreatesPausedHint answers (cluster.CreatesPausedHinter).
+	pausedHint bool
 
 	selfNodePanic bool
 	placements    map[string]cluster.Placement
@@ -73,6 +77,8 @@ func (s *clusterStub) SelfNodeID() string {
 	}
 	return s.Noop.SelfNodeID()
 }
+
+func (s *clusterStub) CreatesPausedHint() bool { return s.pausedHint }
 
 type reserveCall struct {
 	sandboxID string
@@ -235,6 +241,9 @@ func (s *clusterStub) RecordPlacement(ctx context.Context, sandboxID string, spe
 	// budget must surface, so the B13 fresh-timeout fix is observable.
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if s.onRecordID != nil {
+		s.onRecordID(sandboxID)
 	}
 	if s.onRecord != nil {
 		s.onRecord()
@@ -1637,6 +1646,76 @@ func TestCreateOnSelectedNode_LocalCreateWhilePaused(t *testing.T) {
 	}
 	if rr.Code != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") != strconv.Itoa(cluster.CreatesPausedRetryAfterSeconds) {
 		t.Fatalf("answer = %d, Retry-After %q; want 503 and %d", rr.Code, rr.Header().Get("Retry-After"), cluster.CreatesPausedRetryAfterSeconds)
+	}
+	if svc.CreateInFlightForTest(stub.recordCalls[0].sandboxID) {
+		t.Fatal("the refused create stayed marked as running")
+	}
+}
+
+// A local-only create on a node that can tell creates are paused is refused
+// before it boots: no runtime create, no seal, no promote. A keyed retry of
+// a create that landed still replays.
+func TestCreateOnSelectedNode_PausedEarlyBootsNothing(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	rt := newFakeRuntime()
+	stub := &clusterStub{Noop: cluster.NewNoop("node-a", "http://node-a", "")}
+	svc, _ := newCreateServiceWithRuntime(t, stub, rt, true)
+	req := models.CreateSandboxRequest{Image: "alpine:3.20", ImageDistributionMode: models.ImageDistributionLocalOnly}
+	landed, err := CreateOnSelectedNode(context.Background(), svc, logger, req, "", CreateOptions{SandboxID: "sb-landed"})
+	if err != nil {
+		t.Fatalf("the create before the pause: %v", err)
+	}
+
+	stub.pausedHint = true
+	creates, promotes := rt.creates.Load(), len(stub.recordCalls)
+	for _, id := range []string{"", "sb-new"} {
+		if _, err := CreateOnSelectedNode(context.Background(), svc, logger, req, "", CreateOptions{SandboxID: id}); !errors.Is(err, cluster.ErrCreatesPaused) {
+			t.Fatalf("create %q while paused = %v, want ErrCreatesPaused", id, err)
+		}
+	}
+	if rt.creates.Load() != creates || len(stub.recordCalls) != promotes {
+		t.Fatalf("a refused create booted (%d runtime creates) or promoted (%d)", rt.creates.Load()-creates, len(stub.recordCalls)-promotes)
+	}
+	replay, err := CreateOnSelectedNode(context.Background(), svc, logger, req, "", CreateOptions{SandboxID: "sb-landed"})
+	if err != nil || !replay.Replayed || replay.Sandbox.ID != landed.Sandbox.ID {
+		t.Fatalf("a keyed retry of a create that landed, while paused = %+v %v, want its replay", replay, err)
+	}
+}
+
+// The create stays marked as running through its seal and promote, so the
+// reconcile pass cannot place it, unmarked, in between; the mark ends once
+// the create path is done.
+func TestCreateOnSelectedNode_LocalCreateHeldThroughPromote(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	stub := &clusterStub{Noop: cluster.NewNoop("node-a", "http://node-a", "")}
+	// With a delete-record grace, a young row with no placement is placed
+	// by the reconcile pass (unplacedRowPlaceable).
+	svc, _ := newCreateServiceWithConfig(t, stub, newFakeRuntime(), true, func(cfg *config.Config) { cfg.AuditDeletedGrace = time.Hour })
+	var heldAtPromote []bool
+	var replayed []int
+	stub.onRecordID = func(id string) {
+		heldAtPromote = append(heldAtPromote, svc.CreateInFlightForTest(id))
+		// A reconcile pass after the seal, before the promote lands: the
+		// young row has no placement yet, and must not be placed unmarked.
+		n, err := svc.ReplayClusterOwnership(context.Background())
+		if err != nil {
+			t.Errorf("a reconcile pass during the promote: %v", err)
+		}
+		replayed = append(replayed, n)
+	}
+	req := models.CreateSandboxRequest{Image: "alpine:3.20", ImageDistributionMode: models.ImageDistributionLocalOnly}
+	resp, err := CreateOnSelectedNode(context.Background(), svc, logger, req, "", CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(heldAtPromote) != 1 || !heldAtPromote[0] {
+		t.Fatalf("marked as running at the promote: %v, want [true]", heldAtPromote)
+	}
+	if len(replayed) != 1 || replayed[0] != 0 {
+		t.Fatalf("a reconcile pass during the promote placed %v sandboxes, want [0]", replayed)
+	}
+	if svc.CreateInFlightForTest(resp.Sandbox.ID) {
+		t.Fatal("the mark outlived the create path")
 	}
 }
 

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"strings"
 	"sync"
 )
@@ -70,4 +71,67 @@ func (c *createsInFlight) running(id string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.n[id] > 0
+}
+
+// beginCreate marks a create of id as running (createsInFlight.begin). When
+// ctx carries a CreateHold, the mark is handed to the hold and the returned
+// func does nothing: the mark then lasts until the caller's own steps after
+// the create are done, with no moment between the two without one.
+func (s *Service) beginCreate(ctx context.Context, id string) func() {
+	release := s.createsInFlight.begin(id)
+	if h, _ := ctx.Value(createHoldKey{}).(*CreateHold); h != nil {
+		h.add(release)
+		return func() {}
+	}
+	return release
+}
+
+type createHoldKey struct{}
+
+// CreateHold keeps a create marked as running after the service create
+// returns. A cluster create that made no reservation (a local-only image)
+// seals its secrets and then promotes, its only Raft write, after the
+// create returns. Without the mark, the reconcile pass could find the young
+// row with no placement in that gap and place it itself, with no team-quota
+// mark, so neither the team quota nor a create pause would be checked for
+// it (assertClusterOwnership skips a create that is running).
+type CreateHold struct {
+	mu       sync.Mutex
+	releases []func()
+	done     bool
+}
+
+// WithCreateHold returns ctx carrying a new hold. Release must run once
+// the promote, or the rollback, is done.
+func WithCreateHold(ctx context.Context) (context.Context, *CreateHold) {
+	h := &CreateHold{}
+	return context.WithValue(ctx, createHoldKey{}, h), h
+}
+
+func (h *CreateHold) add(release func()) {
+	h.mu.Lock()
+	if !h.done {
+		h.releases = append(h.releases, release)
+		h.mu.Unlock()
+		return
+	}
+	h.mu.Unlock()
+	// A create that began after Release (a caller bug) holds nothing.
+	release()
+}
+
+// Release drops every mark the hold took. It may run more than once.
+func (h *CreateHold) Release() {
+	h.mu.Lock()
+	releases := h.releases
+	h.releases, h.done = nil, true
+	h.mu.Unlock()
+	for _, release := range releases {
+		release()
+	}
+}
+
+// CreateInFlightForTest reports whether a create of id is marked running.
+func (s *Service) CreateInFlightForTest(id string) bool {
+	return s.createsInFlight.running(id)
 }

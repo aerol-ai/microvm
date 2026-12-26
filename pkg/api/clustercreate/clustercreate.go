@@ -1143,6 +1143,13 @@ func CreateOnSelectedNode(ctx context.Context, svc *service.Service, logger *slo
 		return nil, err
 	}
 	defer release()
+	// The create stays marked as running through the seal and promote, so
+	// the reconcile pass cannot place it unmarked in between (CreateHold).
+	ctx, hold := service.WithCreateHold(ctx)
+	defer hold.Release()
+	if err := svc.RefuseLocalOnlyCreateWhilePaused(ctx, id); err != nil {
+		return nil, err
+	}
 	var resp *models.CreateSandboxResponse
 	if id != "" {
 		resp, err = svc.CreateSandboxWithID(ctx, req, id)
