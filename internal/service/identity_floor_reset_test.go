@@ -576,14 +576,26 @@ func TestIdentityFloorResetWorker(t *testing.T) {
 			t.Fatalf("failed +%d, refused +%d, done +%d; want +1, 0, 0", resetsCounted(floorResetFailedKey)-failed,
 				resetsCounted(floorResetRefusedKey)-refused, resetsCounted(floorResetDone)-done)
 		}
-		a.workerFloor.syncDir = nil
 		info, err := os.Stat(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		out, err := rc.worker.ResetIdentityFloor(gatewayOperatorCtx(), req)
-		if err != nil || !out.Again || resetsCounted(floorResetDone) != done || resetsCounted(floorResetFailedKey) != failed+1 {
-			t.Fatalf("the same reset again = %+v, %v; want Again", out, err)
+		// The same reset again syncs the folder before it says Again: a
+		// sync that fails is still unclear, and one that works is Again.
+		var calls int
+		a.workerFloor.syncDir = syncFailsOnce(&calls)
+		_, err = rc.worker.ResetIdentityFloor(gatewayOperatorCtx(), req)
+		if !errors.Is(err, ErrIdentityFloorResetUnavailable) || !strings.Contains(err.Error(), "fsync failed again") || calls != 1 || resetsCounted(floorResetFailedKey) != failed+2 {
+			t.Fatalf("the same reset again, its sync failing = %v after %d syncs, failed +%d; want unclear, 1, +2", err, calls, resetsCounted(floorResetFailedKey)-failed)
+		}
+		for i := range 2 {
+			out, err := rc.worker.ResetIdentityFloor(gatewayOperatorCtx(), req)
+			if err != nil || !out.Again || calls != 2 || resetsCounted(floorResetDone) != done || resetsCounted(floorResetFailedKey) != failed+2 {
+				t.Fatalf("the same reset again (%d) = %+v, %v after %d syncs; want Again after 2", i, out, err, calls)
+			}
+		}
+		if _, _, err := a.workerFloor.state(); err != nil {
+			t.Fatalf("after the sync worked the floor still says %v", err)
 		}
 		if again, err := os.Stat(path); err != nil || !os.SameFile(info, again) {
 			t.Fatal("the same reset again wrote the file")

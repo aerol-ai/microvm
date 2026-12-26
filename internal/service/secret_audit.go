@@ -2574,6 +2574,12 @@ func writeFileAtomicDurableSync(path string, data []byte, perm os.FileMode, sync
 		return err
 	}
 	remove = false
+	return syncFolder(dir, syncDir)
+}
+
+// syncFolder fsyncs the folder a rename landed in; nil syncDir is
+// (*os.File).Sync. Its error wraps errRenamedNotSynced.
+func syncFolder(dir string, syncDir func(*os.File) error) error {
 	if syncDir == nil {
 		syncDir = (*os.File).Sync
 	}

@@ -339,6 +339,48 @@ func TestWorkerIdentityFloorRaise(t *testing.T) {
 			t.Fatalf("after the second raise: the floor %d, the file %d", fl.Version, readFloorFile(t, path))
 		}
 	})
+	// A raise to the same version after such a write syncs the folder
+	// again, and only a sync that works clears the mark.
+	t.Run("a raise to the same version syncs the folder again", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), workerIdentityFloorName)
+		f := openWorkerIdentityFloor(path)
+		f.syncDir = func(*os.File) error { return errors.New("the folder's fsync failed") }
+		if err := f.raise(3, sum("three")); !errors.Is(err, errRenamedNotSynced) {
+			t.Fatalf("raise = %v, want errRenamedNotSynced", err)
+		}
+		var calls int
+		f.syncDir = syncFailsOnce(&calls)
+		before := mapCount(workerFloorErrorsMetric(), workerFloorErrWrite)
+		if err := f.raise(3, sum("three")); !errors.Is(err, errRenamedNotSynced) || calls != 1 {
+			t.Fatalf("raise = %v after %d syncs; want errRenamedNotSynced after 1", err, calls)
+		}
+		if _, _, err := f.state(); !errors.Is(err, errRenamedNotSynced) || mapCount(workerFloorErrorsMetric(), workerFloorErrWrite) != before+1 {
+			t.Fatalf("after a sync that failed: err %v, counted +%d", err, mapCount(workerFloorErrorsMetric(), workerFloorErrWrite)-before)
+		}
+		if err := f.raise(3, sum("three")); err != nil || calls != 2 {
+			t.Fatalf("raise = %v after %d syncs; want nil after 2", err, calls)
+		}
+		if fl, read, err := f.state(); err != nil || !read || fl.Version != 3 {
+			t.Fatalf("after the sync worked: the floor %+v, read %v, err %v", fl, read, err)
+		}
+		for _, v := range []uint64{3, 2} {
+			if err := f.raise(v, sum("three")); err != nil || calls != 2 {
+				t.Fatalf("raise(%d) = %v after %d syncs; want nil and no sync once clear", v, err, calls)
+			}
+		}
+	})
+}
+
+// syncFailsOnce is a folder fsync that fails its first call only; calls
+// counts the calls.
+func syncFailsOnce(calls *int) func(*os.File) error {
+	return func(*os.File) error {
+		*calls++
+		if *calls == 1 {
+			return errors.New("the folder's fsync failed again")
+		}
+		return nil
+	}
 }
 
 // The file sits next to the database; with no database path a worker

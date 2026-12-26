@@ -321,6 +321,12 @@ func (s *Service) ResetIdentityFloor(ctx context.Context, req models.IdentityFlo
 	within := stamp != nil && now.Before(time.Unix(stamp.At, 0).Add(identityFloorResetEvery))
 	retry := within && stamp.From == from.String() && stamp.To == to.String()
 	if retry && s.floorIs(a, to) {
+		// The earlier write may have moved the file but not synced it.
+		if a.floor == nil {
+			if err := a.workerFloor.settle(); err != nil {
+				return out, s.floorResetUnclear(ctx, kind, "floor file", ask, fmt.Errorf("%s: %w", a.workerFloor.path, err))
+			}
+		}
 		out.Again = true
 		out.Message = fmt.Sprintf("the floor already is %s, from this reset at %s; nothing was written", to, time.Unix(stamp.At, 0).UTC().Format(time.RFC3339))
 		return out, nil

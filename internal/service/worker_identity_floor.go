@@ -172,11 +172,15 @@ func (f *workerIdentityFloor) forVersions() (identity.ApprovedFloor, bool) {
 // again. A write whose rename landed but whose folder fsync failed
 // (errRenamedNotSynced) moved the file: the floor follows it, since a
 // floor below its own file would take "none" that the file, read at the
-// next start, refuses (#2299).
+// next start, refuses (#2299). A raise to the floor's own version runs
+// settle.
 func (f *workerIdentityFloor) raise(version uint64, sum [32]byte) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if version <= f.fl.Version {
+	if version == f.fl.Version {
+		return f.settleLocked()
+	}
+	if version < f.fl.Version {
 		return nil
 	}
 	raw, err := json.Marshal(workerFloorFile{Version: version, ContentSHA256: hex.EncodeToString(sum[:])})
@@ -192,6 +196,27 @@ func (f *workerIdentityFloor) raise(version uint64, sum [32]byte) error {
 		return err
 	}
 	f.fl, f.read, f.err = identity.ApprovedFloor{Version: version, ContentSHA256: bytes.Clone(sum[:])}, true, nil
+	return nil
+}
+
+// settle syncs the folder again after a write that moved the file but
+// failed its fsync (errRenamedNotSynced), and clears that mark once it
+// works: a raise to the same version and a reset's Again run it (#2299).
+func (f *workerIdentityFloor) settle() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.settleLocked()
+}
+
+func (f *workerIdentityFloor) settleLocked() error {
+	if !errors.Is(f.err, errRenamedNotSynced) {
+		return nil
+	}
+	if err := syncFolder(filepath.Dir(f.path), f.syncDir); err != nil {
+		workerFloorErrors.Add(workerFloorErrWrite, 1)
+		return err
+	}
+	f.err = nil
 	return nil
 }
 
