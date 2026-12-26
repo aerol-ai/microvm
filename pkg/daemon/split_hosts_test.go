@@ -196,6 +196,7 @@ func TestHostLimitsOnTheWire(t *testing.T) {
 // the helper as its jail launcher, and boot builds no jail base and needs
 // no root: the helper does both.
 func TestWireIsolateRuntimeSplit(t *testing.T) {
+	stubIsolateDropSafe(t, nil)
 	st := openTestStore(t)
 	svc := service.New(config.Config{EnableIsolate: true}, testLogger(), st, nil, nil, nil, nil, nil, nil)
 	f := &fakeHostHelper{}
