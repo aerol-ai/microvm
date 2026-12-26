@@ -40,6 +40,7 @@ adm:x:4:syslog,ubuntu
 lxd:x:110:ubuntu
 docker:x:999:dockeruser
 admin:x:115:
+disk:x:6:
 ubuntu:x:1000:
 ec2-user:x:1001:
 sandboxd:x:997:
@@ -95,6 +96,11 @@ func TestCheckJailerUser(t *testing.T) {
 		// it, and so does this one.
 		{name: "8 fields in sudo", uid: 2005, gid: 2005, want: []string{"the user eightfields, in the sudo group", "the user eightfields, with the login shell /bin/bash:x"}},
 		{name: "the admin group as the jailer's group", uid: 990, gid: 115, want: []string{"gid 115 is the admin group"}},
+		{name: "the disk group as the jailer's group", uid: 990, gid: 6, want: []string{"gid 6 is the disk group"}},
+		// A group a login user has: the VMs' files would be the user's to
+		// read, and the user's group files the jailer's.
+		{name: "the login user's own group as the jailer's group", uid: 990, gid: 1000, want: []string{"gid 1000 is the group of the user ubuntu, with the login shell /bin/bash"}},
+		{name: "a group the login user is in as the jailer's group", uid: 990, gid: 4, want: []string{"gid 4 is the adm group, which the user ubuntu is in"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := CheckJailerUser(JailerUserCheck{UID: tc.uid, GID: tc.gid, AgentUID: tc.agent, UsersFile: users, GroupsFile: groups})
@@ -293,6 +299,15 @@ func TestEnsureJailerUserLeavesOrRefuses(t *testing.T) {
 	got, err := EnsureJailerUser(JailerUserCheck{UID: 1000, GID: 1000, UsersFile: users, GroupsFile: groups}, never)
 	if err != nil || got.UID != 996 || got.GID != 996 || got.Made {
 		t.Fatalf("login user with sandboxd-jailer present: %+v, %v", got, err)
+	}
+	// So is a uid of no one's with the login user's group, in single; split
+	// refuses it.
+	got, err = EnsureJailerUser(JailerUserCheck{UID: 990, GID: 1000, UsersFile: users, GroupsFile: groups}, never)
+	if err != nil || got.UID != 996 || got.GID != 996 || len(got.Replaced) != 1 || !strings.Contains(got.Replaced[0], "gid 1000 is the group of the user ubuntu") {
+		t.Fatalf("the login user's group with sandboxd-jailer present: %+v, %v", got, err)
+	}
+	if _, err := EnsureJailerUser(JailerUserCheck{UID: 990, GID: 1000, AgentUID: 997, UsersFile: users, GroupsFile: groups}, never); err == nil || !strings.Contains(err.Error(), "gid 1000 is the group of the user ubuntu") {
+		t.Fatalf("split, the login user's group: %v", err)
 	}
 }
 

@@ -116,7 +116,7 @@ var supportSettings = map[string]settingRule{
 	"SB_CONTAINER_PRIVILEGED":    isBool,
 	"SB_NODE_ROLE":               listOf("server", "worker", "ingress", "mixed"),
 	"SB_PRIVILEGE_MODE":          oneOf("single", "split"),
-	"SB_LOG_LEVEL":               isSet, // read into a field nothing uses; any word goes
+	"SB_LOG_LEVEL":               isSet, // any word boots (an unknown one logs at info), so a wrong one may be anything pasted
 	"SB_NETRULES_BACKEND":        oneOf("netlink", "exec"),
 	"SB_UPGRADE_DRIVER":          oneOf("operator"),
 	"SB_REMOTE_UPGRADE":          isBool,

@@ -502,7 +502,19 @@ spec:
         annotations:
           {{- toYaml . | nindent 10 }}
         {{- end }}
-      {{- with .Values.cluster.orchestrator.controlOnly.upgradeFromMin }}
+      {{- /* The floor: the value set, else the published chart's own
+      release's (its aerolvm.io/upgrade-from-min annotation, which
+      release.yml writes), but only when the cell runs that release. .Chart
+      is always the chart being installed, even with --reuse-values, which
+      keeps an older chart's values. For any other version nothing renders,
+      and the operator starts no upgrade (UpgradeNotStarted): the leader has
+      no other floor, and a wrong one lets servers start beside workers they
+      cannot run beside. */}}
+      {{- $floor := .Values.cluster.orchestrator.controlOnly.upgradeFromMin }}
+      {{- if and (not $floor) (eq (toString (.Values.cluster.version | default .Chart.AppVersion)) (toString .Chart.AppVersion)) }}
+      {{- $floor = index (.Chart.Annotations | default dict) "aerolvm.io/upgrade-from-min" }}
+      {{- end }}
+      {{- with $floor }}
       upgradeFromMin: {{ . | quote }}
       {{- end }}
       {{- with .Values.cluster.orchestrator.controlOnly.trial }}

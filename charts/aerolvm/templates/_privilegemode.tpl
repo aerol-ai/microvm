@@ -184,6 +184,14 @@ worker group. */}}
 {{- if and (hasKey $env "SB_CONTAINER_ENGINE") (ne (index $env "SB_CONTAINER_ENGINE" | toString | trim | lower) "containerd") }}
 - worker.extraEnv.SB_CONTAINER_ENGINE names another engine: split runs the containerd engine only. Remove it.
 {{- end }}
+{{- /* The WASM workers' audit spill root is SB_DB_PATH's folder's
+audit/wasm-spill, for sandboxd and the root helper alike. The chart makes
+it (the spill-root init container) and mounts it in the runtime container
+in /var/lib/sandboxd only, so SB_DB_PATH in another folder would move the
+root where neither reaches (#2273). */}}
+{{- if and $w.wasm.enabled (hasKey $env "SB_DB_PATH") (ne (index $env "SB_DB_PATH" | toString | trim | dir) "/var/lib/sandboxd") }}
+- worker.extraEnv.SB_DB_PATH: with worker.wasm.enabled, the WASM workers' audit spill folder is in the database's folder, and the chart makes and mounts it in /var/lib/sandboxd only. Remove it, or keep the database in /var/lib/sandboxd.
+{{- end }}
 {{- /* The helper's limits are the exception: its move limits and its V8
 jail limit. The chart does not set them, and worker.extraEnv reaches the
 helper's container too. */}}

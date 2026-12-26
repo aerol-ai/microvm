@@ -654,8 +654,11 @@ What to expect and check:
    and is reported by one marker per sandbox and reason. If the spill disk
    fails the worker backs off (1s doubling to 30s, one log line per backoff)
    and keeps the loss owed until the next marker lands. The reason is
-   `overflow` for a full queue and `spill_write_failed` for records lost to
-   a failed write (or queued behind one). A marker carries its sandbox's
+   `overflow` for a full queue, `spill_write_failed` for records lost to
+   a failed write (or queued behind one), and `worker_stopped` for records
+   a stopping worker could not hand to its last write in time. Those it
+   cannot tie to a sandbox, so their marker is a `gap` (see "Stop" in
+   `setup/runbooks/wasm-runtime-health.md`). A marker carries its sandbox's
    capability, and the drain files it as that sandbox's `egress` record with
    the reason and a `dropped` count, so only that sandbox's page shows it.
    A marker whose capability does not verify, or names another sandbox than
@@ -721,6 +724,55 @@ and the drain removes it with everything in it. In privilege mode
 worker made and shut. It then logs `cannot be removed` once for that
 folder, counts it on `aerolvm_audit_worker_spill_stuck_total`, and tries
 again on later scans. Remove the folder as root.
+
+### Worker spill the drain cannot open (`"reason":"spill_unreadable"`)
+
+In privilege mode `split`, sandboxd is not root. It reads a worker's
+spill folder, spill file and lock through the workers' group, which
+`split` gives them (folder 0770, files 0640). It cannot open one without
+that.
+
+- **A spill file it cannot open.** The drain writes one gap marker
+  (`"result":"gap","reason":"spill_unreadable"`, `dropped` 1, which is a
+  floor), removes the file unread, and logs `spill segment cannot be
+  opened` with the folder, the sandbox and the path. The records in it
+  are lost. Before
+  [#2274](https://github.com/aerol-ai/microvm/issues/2274) the drain
+  stopped at such a file with nothing said, and no spill file after it
+  was drained.
+- **A folder it cannot search.** This is a folder `single` made: the
+  worker's alone (0700). The drain leaves it and goes on to the others.
+  It logs `spill folder cannot be searched` once for the folder, with the
+  sandbox and the path. The records wait in the folder.
+  `aerolvm-rootd agent-folders` gives such a folder the layout `split`
+  uses before each sandboxd start. When it cannot, it logs `left a WASM
+  audit spill folder privilege mode single made` with the reason
+  (`journalctl -u sandboxd`). Fix the reason and restart sandboxd. The
+  records then drain.
+- **A lock it cannot open, in a folder it can search.** The drain leaves
+  that folder and goes on to the others. It logs `spill lock cannot be
+  opened` once for the folder, with the sandbox and the path. The records
+  wait in the folder. A restart does not help here: the folder already
+  has the layout `split` uses, and `aerolvm-rootd agent-folders` leaves
+  such a folder alone. As root, give the lock and the spill file beside
+  it read for the workers' group, with the folder from the log:
+  `chmod g+r <folder>/secrets.jsonl.lock <folder>/secrets.spill.jsonl`.
+  The drain takes the records at its next pass.
+
+`aerolvm_audit_spill_unreadable_total` counts all three. It counts a
+folder or a lock once for each sandboxd start.
+
+Two kinds of worker make such a file:
+
+- a WASM worker that `single` started and that kept running after the
+  node switched to `split`. It still makes files for `single`. In
+  `split`, neither a sandboxd restart nor a destroy stops it
+  ([#2341](https://github.com/aerol-ai/microvm/issues/2341)). As root,
+  end the processes in `/sys/fs/cgroup/aerolvm-wasm/cgroup.procs`. That
+  is the group's own list. The groups below it are `split`'s: leave them.
+  Then recreate those sandboxes.
+- a worker whose guest escaped the WASM engine and shut its own files.
+  Treat it as a security event, as for a file over the cap.
 
 ### Torn tail at boot (`"reason":"torn_tail"`)
 
@@ -863,9 +915,17 @@ too, and the log held the record twice.
 Now the worker gives the post and the spill line the same id, and sends
 the time it sent the post. The node's audit writer keeps the sandbox and
 id of each record that may have a copy, and does not write a copy that
-comes later. A record may have a copy when its post was written a second
-or more after the worker sent it, or when its spill line says the post got
-no answer. Other records keep no key, so the set stays small.
+comes later. A record may have a copy when its post was written 50 ms or
+more after the worker sent it, or when its spill line says the post got no
+answer. Other records keep no key, so the set stays small: on a healthy
+ingest a post is written in a few ms.
+
+The 50 ms is for a stopping worker. It gives the posts it has out 100 ms
+to finish, then spills the ones still out, marked as maybe sent. Such a
+post was sent before the stop and had no answer 100 ms later, so the
+writer wrote it 50 ms or more after it was sent (the answer still has to
+travel back), and kept its key. Before, the bound was a second, and every
+busy sandbox's delete wrote a few records twice.
 
 - `aerolvm_audit_egress_duplicate_total` counts the copies it skipped. A
   skipped copy leaves no record in the chain: this counter is the only
@@ -895,7 +955,12 @@ at most 4,096 of one sandbox.
 - Past 65,536 keys the oldest goes first. Each worker that loses the
   ingest keys only the posts it had in flight (at most 8), then spills
   without posting for 5 seconds, so this covers a stall across about 8,000
-  workers.
+  workers. An ingest that is slow but answers (50 ms or more a post) keys
+  every post: at most 8 a post time per worker, so up to 160 a second
+  each at 50 ms. Then the set turns over faster than its hour, and the
+  share below drops each sandbox's oldest keys first. The keys a stop
+  needs are the newest, so they stay; a copy whose key went is written
+  twice, never lost.
 - Past 4,096 keys of one sandbox, that sandbox's oldest goes first, even
   when the whole set is full. So a sandbox whose worker marks every record
   as maybe copied holds at most 4,096 keys. Once it holds them, it pushes
@@ -920,21 +985,36 @@ it has a spill folder, and the ingest counts the records it drops on
 `aerolvm_audit_ingest_unverified_lost_total`. This alert reads that
 counter.
 
-Since [#2056](https://github.com/aerol-ai/microvm/issues/2056), workers on a VM have a spill folder in both
-privilege modes. A worker has none when:
+Workers have a spill folder in both privilege modes: on a VM since
+[#2056](https://github.com/aerol-ai/microvm/issues/2056), and on
+Kubernetes since [#2273](https://github.com/aerol-ai/microvm/issues/2273).
+A worker has none when:
 
-- it runs on Kubernetes in privilege mode `split`. The root helper's
-  container cannot see the audit folder
-  ([#2273](https://github.com/aerol-ai/microvm/issues/2273)).
-- privilege mode `single` left its folder before the node switched to
-  `split`. sandboxd does not take that folder over
-  ([#2274](https://github.com/aerol-ai/microvm/issues/2274)). Recreate
-  the sandbox.
+- privilege mode `single` left its folder before a VM switched to
+  `split`, and `aerolvm-rootd agent-folders` could not change it.
+  That step runs as root before each sandboxd start. Since
+  [#2274](https://github.com/aerol-ai/microvm/issues/2274) it gives such
+  a folder the layout `split` uses: the folder belongs to the agent, in
+  the workers' group, and the worker keeps its files. When it cannot, it
+  logs `left a WASM audit spill folder privilege mode single made`, with
+  the reason, and tries again at the next start. Fix the reason and
+  restart sandboxd.
+- a WASM sandbox that `single` started keeps running after the switch.
+  Its worker chose its file modes when it started, so a spill file it
+  makes after the switch is one the agent cannot read: see
+  [Worker spill the drain cannot open](#worker-spill-the-drain-cannot-open-reasonspill_unreadable).
+  End those workers as that section says, then recreate the WASM
+  sandboxes that were running when you switched.
 - sandboxd could not make its folder, or the root helper could not open
   it. Both log a warning that says `has no audit spill folder`, with the
   reason. The root helper warns only for the first worker it could not
   open a folder for since it started, so that a node where it can open
-  none (Kubernetes, above) does not log one line per worker.
+  none does not log one line per worker.
+- on Kubernetes in `split`, the spill root is a link, or does not belong
+  to the agent alone. Then the worker pod does not start: its
+  `spill-root` init container stops it and prints the reason
+  (`kubectl logs <pod> -c spill-root`; in cluster mode the AerolNode
+  shows it too). Fix the folder on the state volume as the message says.
 - a root helper from before #2056 started it, in privilege mode `split`.
   It keeps having none until it starts again: when the sandbox stops and
   starts, or is recreated.

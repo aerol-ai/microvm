@@ -195,6 +195,11 @@ func TestClassify(t *testing.T) {
 		{"leader does not see this node yet", fmt.Errorf("%w: leader-forward apply: %s", cluster.ErrMembershipPending, cluster.PeerNotInMembershipMessage), http.StatusServiceUnavailable, cluster.LeaderChangeRetryAfterSeconds, "", ErrKindOther},
 		{"placement view catching up", fmt.Errorf("destroy: %w", cluster.ErrNotCaughtUp), http.StatusServiceUnavailable, cluster.CatchUpRetryAfterSeconds, "", ErrKindOther},
 		{"ownership fenced", fmt.Errorf("start: %w", service.ErrOwnershipFenced), http.StatusServiceUnavailable, cluster.LeaderChangeRetryAfterSeconds, "", ErrKindOther},
+		// A recreate-policy create that ended while it waited for an
+		// ownership read: the create handlers' answers for a create's own
+		// end (TestClassifyCreateEndedBeforeOwnershipRead checks the rest).
+		{"create's client left during an ownership read", fmt.Errorf("start: %w: %w", service.ErrCreateEndedBeforeOwnershipRead, context.Canceled), http.StatusServiceUnavailable, 0, "", ErrKindOther},
+		{"create timed out during an ownership read", fmt.Errorf("start: %w: %w", service.ErrCreateEndedBeforeOwnershipRead, context.DeadlineExceeded), http.StatusGatewayTimeout, 0, "", ErrKindOther},
 		// A recreate-policy create of a runtime the node cannot stop alone:
 		// still the 400 every create check is, now with its own code.
 		{"recreate unfenceable", fmt.Errorf("%w: runtime \"wasm\"", service.ErrRecreateUnfenceable), http.StatusBadRequest, 0, models.ErrorCodeFailoverRecreateUnavailable, ErrKindOther},
@@ -1099,6 +1104,32 @@ func TestClassifyPeerReplyBodyFailures(t *testing.T) {
 		}
 		if strings.Contains(c.Message, "EOF") || strings.Contains(c.Message, "reset") {
 			t.Fatalf("%s: message leaks the read error: %q", tc.name, c.Message)
+		}
+	}
+}
+
+// A recreate-policy create whose own context ended while it waited for an
+// ownership read gets the answer the v1 create handler gives a create's own
+// end, on every surface, with no log line: it used to fall to the
+// catch-all's 400 and its WARN "unclassified" line (review of #2361, P3-B).
+// Only the sentinel moves it: a bare context error keeps the catch-all's
+// answer (TestClassifyPeerReplyBodyFailures relies on that).
+func TestClassifyCreateEndedBeforeOwnershipRead(t *testing.T) {
+	for _, tc := range []struct {
+		cause   error
+		status  int
+		message string
+	}{
+		{context.Canceled, http.StatusServiceUnavailable, "sandbox create cancelled"},
+		{context.DeadlineExceeded, http.StatusGatewayTimeout, "sandbox create exceeded timeout"},
+	} {
+		err := fmt.Errorf("start a failover.policy=recreate sandbox: %w: %w", service.ErrCreateEndedBeforeOwnershipRead, tc.cause)
+		c := Classify(fmt.Errorf("create sb-1: %w", err))
+		if c.Status != tc.status || c.Message != tc.message || c.Log || c.RetryAfter != 0 || c.Kind == ErrKindUnclassified {
+			t.Fatalf("%v: classification = %+v, want an unlogged %d %q", tc.cause, c, tc.status, tc.message)
+		}
+		if bare := Classify(fmt.Errorf("create sb-1: %w", tc.cause)); bare.Kind != ErrKindUnclassified || bare.Status != http.StatusBadRequest {
+			t.Fatalf("%v without the sentinel: classification = %+v, want the catch-all's", tc.cause, bare)
 		}
 	}
 }

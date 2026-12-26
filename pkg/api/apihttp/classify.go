@@ -721,6 +721,19 @@ func Classify(err error) Classification {
 	// it or learned where it moved.
 	case errors.Is(err, service.ErrOwnershipFenced):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: cluster.LeaderChangeRetryAfterSeconds, Message: "this sandbox's node has lost contact with the cluster, so the sandbox is paused; retry shortly"}
+	// A recreate-policy create whose own context ended while it waited for
+	// an ownership read: its client went away, or its create timeout ran
+	// out. The same answer the v1 and Daytona create handlers give a
+	// create's own end before they reach here, so the E2B, Runloop and
+	// Daytona-cancel paths give it too: a 504 for the timeout, a 503 for a
+	// client that left. Not logged: nothing failed on this node, and the
+	// catch-all's WARN "unclassified" line would page on every client that
+	// hangs up during a slow read (review of #2361, P3-B).
+	case errors.Is(err, service.ErrCreateEndedBeforeOwnershipRead):
+		if errors.Is(err, context.DeadlineExceeded) {
+			return Classification{Status: http.StatusGatewayTimeout, Message: "sandbox create exceeded timeout"}
+		}
+		return Classification{Status: http.StatusServiceUnavailable, Message: "sandbox create cancelled"}
 	// A failover.policy=recreate create of a runtime this node cannot stop
 	// alone if it loses touch with the cluster: a 400 like every create
 	// check, with a code, and sent whole: the reason and the fix (another

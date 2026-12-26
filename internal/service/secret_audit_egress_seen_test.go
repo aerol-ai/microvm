@@ -18,6 +18,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/models"
+	"github.com/aerol-ai/microvm/pkg/wasm/worker"
 )
 
 func TestEgressSeen(t *testing.T) {
@@ -395,7 +396,9 @@ type egressDupStep struct {
 	id      string
 	code    int // for a post; 0 is 202
 	// sent is a post's X-Aerol-Audit-Sent: "" none (kept, as late),
-	// "now" (in time: not kept), "late" (3 s ago) or "junk".
+	// "now" (in time: not kept), "late" (3 s ago), "stop" (a stopping
+	// worker's wait for its posts out, worker.StopPostWait, ago) or
+	// "junk".
 	sent string
 	// answered: a spill line whose post got an answer (not posted).
 	answered bool
@@ -473,6 +476,16 @@ func TestIngestAndDrainKeepOneEgressRecord(t *testing.T) {
 		{
 			name:  "a late post keeps its key",
 			steps: []egressDupStep{{how: "post", sandbox: "sb-a", id: x, sent: "late"}, {how: "spill", sandbox: "sb-a", id: x}},
+			want:  map[string]int{"sb-a": 1}, dups: 1,
+		},
+		{
+			// #2315 review: a stopping worker spills, marked posted, a post
+			// still out worker.StopPostWait after the stop began. The ingest
+			// wrote it that late or later, so it keeps the key, and the
+			// spilled copy is not written again. At egressPostLate's old 1 s
+			// both copies were written.
+			name:  "a post out through a stop's wait keeps its key",
+			steps: []egressDupStep{{how: "post", sandbox: "sb-a", id: x, sent: "stop"}, {how: "spill", sandbox: "sb-a", id: x}},
 			want:  map[string]int{"sb-a": 1}, dups: 1,
 		},
 		{
@@ -569,6 +582,8 @@ func TestIngestAndDrainKeepOneEgressRecord(t *testing.T) {
 							req.Header.Set(auditIngestHeaderSent, strconv.FormatInt(time.Now().UnixMicro(), 10))
 						case "late":
 							req.Header.Set(auditIngestHeaderSent, strconv.FormatInt(time.Now().Add(-3*time.Second).UnixMicro(), 10))
+						case "stop":
+							req.Header.Set(auditIngestHeaderSent, strconv.FormatInt(time.Now().Add(-worker.StopPostWait).UnixMicro(), 10))
 						case "junk":
 							req.Header.Set(auditIngestHeaderSent, "junk")
 						}
@@ -913,10 +928,11 @@ func TestEgressPostMayBeSpilled(t *testing.T) {
 			}
 		})
 	}
-	// The worker waits 2 s for an answer: a post written within the bound
-	// must still be answered in time.
-	if egressPostLate >= 2*time.Second {
-		t.Fatalf("egressPostLate = %s: not under the worker's 2 s wait", egressPostLate)
+	// The worker waits 2 s for an answer, and a stopping worker
+	// worker.StopPostWait: a post written within the bound must still be
+	// answered in time, with room for the answer to reach the worker.
+	if egressPostLate >= 2*time.Second || egressPostLate > worker.StopPostWait/2 {
+		t.Fatalf("egressPostLate = %s: not under half a stopping worker's %s wait", egressPostLate, worker.StopPostWait)
 	}
 }
 

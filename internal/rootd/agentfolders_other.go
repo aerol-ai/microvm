@@ -29,6 +29,10 @@ func (e *entry) chown(uid, gid uint32) error {
 	return unix.Fchownat(e.dfd, e.name, u, g, unix.AT_SYMLINK_NOFOLLOW)
 }
 
+func (e *entry) chmod(mode uint32) error {
+	return unix.Fchmodat(e.dfd, e.name, mode, unix.AT_SYMLINK_NOFOLLOW)
+}
+
 func (e *entry) mountRoot() bool { return false }
 
 func (e *entry) openDir(dev uint64) (int, error) {

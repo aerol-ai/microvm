@@ -171,11 +171,9 @@ func (s *Service) BuildImage(ctx context.Context, req BuildImageRequest) (BuiltI
 			Tag:               tag,
 			DockerfileContent: dockerfile,
 			ForcePull:         scoped,
-			OnLog: func(line string) {
-				if s.logger != nil {
-					s.logger.Debug("image build", "tag", tag, "line", line)
-				}
-			},
+			// No OnLog: the build's output is the tenant's own (a RUN step
+			// can print a secret), and it must not reach the node's log,
+			// even at SB_LOG_LEVEL=debug.
 		})
 		cancel()
 		if err != nil {

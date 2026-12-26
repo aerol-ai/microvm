@@ -27,6 +27,10 @@ const (
 	reasonIPNotAllowed   = "ip_not_allowed"
 	reasonBlockedIP      = "blocked_ip"
 	reasonSNIMismatch    = "sni_mismatch"
+	// reasonWorkerStopping: the worker was told to stop (SIGTERM) and
+	// refuses every new connection, so none goes out after its last audit
+	// write (#2315).
+	reasonWorkerStopping = "worker_stopping"
 )
 
 // SetPolicy installs (or, with nil, removes) a sandbox's egress policy. With

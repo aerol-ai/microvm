@@ -5,6 +5,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/aerol-ai/microvm/pkg/wasm/worker"
 )
 
 // A WASM worker posts each egress record to the ingest with a 2 s timeout
@@ -22,7 +24,13 @@ import (
 // no spilled copy; and a spilled record whose post got an answer, or was
 // never sent, has no posted copy (the spill line's posted mark). Every
 // record is still checked against the set. So the set holds keys only
-// around a stall, and its count bound is not reached in normal use.
+// around a slow ingest, and its count bound is not reached in normal use.
+//
+// A worker that stops (#2315) gives the posts it has out
+// worker.StopPostWait to finish, then spills the ones still out, marked
+// posted. Such a post was sent before the stop began and had no answer
+// StopPostWait later, so it is written egressPostLate (half that) or more
+// after its send, and keeps its key here.
 //
 // The sandbox in the key is the one the capability names, after the ingest
 // or the drain verified it, never the one a worker wrote. So a worker can
@@ -64,10 +72,14 @@ const (
 	// sandbox on the node, and a worker decides which of its records keep a
 	// key, so without a share one sandbox could push out the keys of all the
 	// others and their late copies would be written twice. An honest
-	// sandbox keeps a key for each post written a second or more after it
-	// was sent: with 8 posts in flight on a slow ingest that is a few a
-	// second, so 4,096 holds its last 10 minutes or so of them, and the
-	// ones that can have a copy are the newest.
+	// sandbox keeps a key for each post written egressPostLate (50 ms) or
+	// more after it was sent. A worker has at most 8 posts out, so on an
+	// ingest that takes 50 ms or more a post that is at most 160 keys a
+	// second, and 4,096 hold its last 25 s or so; at 1 s a post, 8 a
+	// second and about 8 minutes. On a healthy ingest a post takes a few
+	// ms and keeps no key. The keys a copy still needs are the newest (a
+	// stop's posts out), so the share drops the right ones first; a
+	// dropped key costs a duplicate, never a loss.
 	egressSeenShare = egressSeenMax / 16
 	// egressSeenIDMax is the longest worker id that makes a key. An id
 	// from auditlog.NewEventID is 35 bytes; its fallback form, which names
@@ -75,9 +87,13 @@ const (
 	egressSeenIDMax = 128
 	// egressPostLate is how long after the worker sent a post its record
 	// may have a spilled copy. The worker waits 2 s for the answer
-	// (pkg/wasm/worker workerEgressHTTP); a post written within a second
-	// is answered well before that.
-	egressPostLate = time.Second
+	// (pkg/wasm/worker workerEgressHTTP), but a stopping worker waits only
+	// worker.StopPostWait, then spills what is still out (#2315). Half of
+	// it, not all: the answer still has to reach the worker after the
+	// ingest wrote the record, and a post the worker spilled had none by
+	// then. Was 1 s; at 50 ms more posts keep a key on a slow ingest (see
+	// egressSeenShare), none on a healthy one.
+	egressPostLate = worker.StopPostWait / 2
 )
 
 // egressPostMayBeSpilled reports whether a post sent at sent and written
