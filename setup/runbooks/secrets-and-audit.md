@@ -827,7 +827,9 @@ privilege modes. A worker has none when:
 3. Find the workers with no spill folder: search the sandboxd and root
    helper logs for `has no audit spill folder`. The root helper's log
    names only the first one since it started. To check one worker, read
-   its settings as root: `sudo tr '\0' '\n' < /proc/<pid>/environ | grep SB_AUDIT_SPILL_DIR`.
+   its settings as root: `sudo cat /proc/<pid>/environ | tr '\0' '\n' | grep SB_AUDIT_SPILL_DIR`
+   (`sudo cat`, not a `<` redirect: the shell opens a redirect as you,
+   and a worker is not dumpable, so only root can read its `environ`).
    No line means it has no folder.
 4. A sandboxd restart leaves its WASM workers running. They post to the
    old ingest port, where no one answers. A worker with a spill folder
