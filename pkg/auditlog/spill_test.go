@@ -209,3 +209,25 @@ func TestSpillFileAppendAndLockErrors(t *testing.T) {
 		t.Fatalf("lock did not run fn or propagate its error: ran=%v err=%v", ran, err)
 	}
 }
+
+// A loss marker is a gap marker that also says why, and for which sandbox
+// (#2290). An empty reason is the old "overflow".
+func TestLossMarker(t *testing.T) {
+	fixed := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	for _, tc := range []struct {
+		name, sandboxID, reason, wantReason string
+	}{
+		{"a full queue", "sb-1", LossOverflow, "overflow"},
+		{"a failed spill write", "sb-1", LossSpillWriteFailed, "spill_write_failed"},
+		{"no reason", "", "", "overflow"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := LossMarker("node-x", tc.sandboxID, tc.reason, 3, fixed)
+			want := GapMarker("node-x", 3, fixed)
+			want.SandboxID, want.Reason = tc.sandboxID, tc.wantReason
+			if got != want {
+				t.Fatalf("LossMarker = %+v, want %+v", got, want)
+			}
+		})
+	}
+}

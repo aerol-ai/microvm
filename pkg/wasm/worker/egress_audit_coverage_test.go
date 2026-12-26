@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aerol-ai/microvm/pkg/auditlog"
 )
 
 func TestWorkerEgressAuditGapAndErrorHelpers(t *testing.T) {
@@ -21,7 +23,7 @@ func TestWorkerEgressAuditGapAndErrorHelpers(t *testing.T) {
 	idle.Close() // never started
 	before := workerEgressDropped.Load()
 	none.enqueue(workerEgressAuditEvent{SandboxID: "sb-1"})
-	none.noteDrop(2)
+	none.noteLoss("", "", auditlog.LossOverflow, 2)
 	if workerEgressDropped.Load() != before+3 {
 		t.Fatalf("nil writer dropped delta = %d, want 3", workerEgressDropped.Load()-before)
 	}

@@ -650,10 +650,17 @@ What to expect and check:
    lock, through the same writer the daemon uses (`auditlog.SpillFile`): one
    goroutine per worker, one flock and one fsync per batch, and the daemon's
    drain folds the file into the chain. A sandbox's dial only ever does a
-   non-blocking queue send; a full queue costs two atomics and is reported by
-   one coalesced `reason=overflow` marker. If the spill disk fails the worker
-   backs off (1s doubling to 30s, one log line per backoff) and keeps the loss
-   owed until the next marker lands. Counters (worker expvar):
+   non-blocking queue send; a full queue costs a counter and one short lock,
+   and is reported by one marker per sandbox and reason. If the spill disk
+   fails the worker backs off (1s doubling to 30s, one log line per backoff)
+   and keeps the loss owed until the next marker lands. The reason is
+   `overflow` for a full queue and `spill_write_failed` for records lost to
+   a failed write (or queued behind one). A marker carries its sandbox's
+   capability, and the drain files it as that sandbox's `egress` record with
+   the reason and a `dropped` count, so only that sandbox's page shows it.
+   A marker whose capability does not verify, or names another sandbox than
+   the worker's folder, stays a node `gap` (with the reason), counted on
+   `aerolvm_audit_spill_unauthenticated_total`. Counters (worker expvar):
    `aerolvm_wasm_egress_audit_ipc_fail_total`,
    `aerolvm_wasm_egress_audit_spill_batches_total`,
    `aerolvm_wasm_egress_audit_spill_fail_total`,
