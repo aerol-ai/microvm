@@ -466,7 +466,7 @@ func writeEdgeReportError(w http.ResponseWriter, e *edgeReportError) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(e.status)
-	_ = json.NewEncoder(w).Encode(edgedns.ErrorBody{Error: e.code, Reason: e.reason})
+	_ = json.NewEncoder(w).Encode(edgeRefusal{ErrorBody: edgedns.ErrorBody{Error: e.code, Reason: e.reason}, Route: InternalEdgeStatePath})
 }
 
 func (s *internalServer) Addr() string { return s.listener.Addr().String() }

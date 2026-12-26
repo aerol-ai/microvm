@@ -236,9 +236,19 @@ The codes the cell can answer:
 
 A gateway sets these codes itself: `too_large` and `not_a_report` (with
 `bad_file`), `no_leader`, `unreachable` and `no_route` (a cell from
-before #2268; the gateway asks again in 1 hour). An answer with any
-other code, or none, shows as `http_<status>`: it came from something
-between the gateway and the leader, and the gateway's log has its words.
+before #2268; the gateway asks again in 1 hour).
+
+A cell newer than its gateways may answer with a code this table does
+not list. The cell marks its answers, so the gateway still shows the
+code. If the status is `429` or `5xx`, the state is `failed` and the
+gateway tries again in 30 seconds. Otherwise the state is `refused` and
+the gateway sends it again every 5 minutes. Look the code up in the
+runbook for the cell's version. A gateway from before #2321 shows such a
+code as `http_<status>`.
+
+An answer with no code, or with a code the gateway does not know and no
+mark, shows as `http_<status>`: it came from something between the
+gateway and the leader, and the gateway's log has its words.
 
 The operator reads `edge_report` from the gateways once a minute. It
 records a Warning on the AerolCluster:
