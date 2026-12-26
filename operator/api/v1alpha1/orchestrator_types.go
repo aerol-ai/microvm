@@ -330,13 +330,26 @@ type ControlOnlySpec struct {
 	EdgeDeny []string `json:"edgeDeny,omitempty"`
 	// EdgeHostZones are the DNS zones a host name in an edge state report
 	// must be under (SB_CLUSTER_EDGE_HOST_ZONES): load balancer zones,
-	// where the cloud runs the DNS. Empty: the servers take IP addresses
-	// only. There is no built-in list. A data plane on AWS needs none: its
-	// operator reports the Network Load Balancer's addresses, not its name.
-	// Used only with EdgeDomain.
+	// where the cloud runs the DNS. Empty, the default: the servers take
+	// IP addresses only. A data plane on AWS needs none: it uses a Network
+	// Load Balancer, and its operator reports the NLB's addresses, not its
+	// name. A public suffix, a zone over a wildcard rule
+	// (elb.amazonaws.com) and a cloud apex (amazonaws.com) are refused. A
+	// customer's own zone is taken, with the EdgeHostZoneRisk condition:
+	// its owner can point a name somewhere else after the check. A zone a
+	// cloud runs for all its customers (elb.us-east-1.amazonaws.com) needs
+	// AllowSharedCloudZone. Used only with EdgeDomain.
 	// +kubebuilder:validation:MaxItems=64
 	// +optional
 	EdgeHostZones []string `json:"edgeHostZones,omitempty"`
+	// AllowSharedCloudZone lets EdgeHostZones hold a zone a cloud runs for
+	// all its customers (SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE). Other
+	// tenants' load balancers and Aerol's own are under such a zone, and
+	// the deny list is the only guard against them, so EdgeDeny must then
+	// name at least one Aerol load balancer under it by its exact host
+	// name. The cell shows the EdgeHostZoneRisk condition.
+	// +optional
+	AllowSharedCloudZone bool `json:"allowSharedCloudZone,omitempty"`
 	// Fleet is how Aerol's fleet manager calls the servers: with a fleet
 	// ticket, not a standing token. Unset: the servers take no ticket.
 	//

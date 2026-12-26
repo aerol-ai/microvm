@@ -1004,17 +1004,28 @@ cluster:
       # expiry) for this domain only. Empty: the cell takes no report.
       edgeDomain: ""
       # Ranges (CIDRs or addresses), DNS zones and exact host names that no
-      # edge state report may name, such as Aerol's own. With a cloud zone
-      # in edgeHostZones, list here the host name of each Aerol load
-      # balancer in that zone: the zone is shared. Used only with
-      # edgeDomain.
+      # edge state report may name, such as Aerol's own. With
+      # allowSharedCloudZone, list here the host name of each Aerol load
+      # balancer in the shared zone: the zone holds other tenants' load
+      # balancers and Aerol's own. Used only with edgeDomain.
       edgeDeny: []
       # DNS zones a host name in an edge state report must be under: load
-      # balancer zones, where the cloud runs the DNS. Empty: the servers
-      # take IP addresses only. There is no built-in list. A data plane on
-      # AWS needs none: its operator reports the Network Load Balancer's
-      # addresses, not its name. Used only with edgeDomain.
+      # balancer zones, where the cloud runs the DNS. Empty, the default:
+      # the servers take IP addresses only. A data plane on AWS needs none:
+      # it uses a Network Load Balancer, and its operator reports the NLB's
+      # addresses, not its name. Refused: a public suffix, a zone over a
+      # wildcard rule (elb.amazonaws.com) and a cloud apex (amazonaws.com).
+      # A customer's own zone is taken, with the EdgeHostZoneRisk condition
+      # and a warning at start: its owner can point a name somewhere else
+      # after the check. Used only with edgeDomain.
       edgeHostZones: []
+      # true lets edgeHostZones hold a zone a cloud runs for all its
+      # customers, such as elb.us-east-1.amazonaws.com. edgeDeny must then
+      # name at least one Aerol load balancer under it by its exact host
+      # name. The cell shows EdgeHostZoneRisk, and each server warns at
+      # start. A change restarts the servers one at a time, the leader
+      # last, as each edge setting does.
+      allowSharedCloudZone: false
       # Fleet tickets: how Aerol's fleet manager calls the servers, with a
       # signed ticket for each call and no standing token. Empty: the
       # servers take no ticket. A server reads these and the edge settings

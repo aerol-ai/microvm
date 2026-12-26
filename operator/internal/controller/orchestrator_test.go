@@ -227,6 +227,21 @@ func TestRefuseOrchestrator(t *testing.T) {
 			c.Spec.Orchestrator.ControlOnly.EdgeHostZones = []string{"elb.us-east-1.amazonaws.com,elb.amazonaws.com"}
 		}, "is not one DNS zone"},
 		{"control-only edge host zone empty", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.ControlOnly.EdgeHostZones = []string{""} }, "is not one DNS zone"},
+		// The width rules (#2207), the same function as sandboxd's.
+		{"control-only edge host zone a cloud apex", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.ControlOnly.EdgeHostZones = []string{"amazonaws.com"} },
+			`edgeHostZones: "amazonaws.com" is a cloud provider's whole domain`},
+		{"control-only edge host zone over a wildcard rule, the opt-in", controlOnlyCluster, func(c *v1.AerolCluster) {
+			co := c.Spec.Orchestrator.ControlOnly
+			co.EdgeHostZones, co.EdgeDeny, co.AllowSharedCloudZone = []string{"elb.amazonaws.com"}, []string{"aerol.elb.amazonaws.com"}, true
+		}, `edgeHostZones: every name right under "elb.amazonaws.com" is a public suffix`},
+		{"control-only edge host zone shared, no opt-in", controlOnlyCluster, func(c *v1.AerolCluster) {
+			co := c.Spec.Orchestrator.ControlOnly
+			co.EdgeHostZones, co.EdgeDeny = []string{"elb.us-east-1.amazonaws.com"}, []string{"aerol-edge-1.elb.us-east-1.amazonaws.com"}
+		}, "or set orchestrator.controlOnly.allowSharedCloudZone and name each Aerol load balancer under it in orchestrator.controlOnly.edgeDeny"},
+		{"control-only edge host zone shared, the opt-in, ranges only", controlOnlyCluster, func(c *v1.AerolCluster) {
+			co := c.Spec.Orchestrator.ControlOnly
+			co.EdgeHostZones, co.EdgeDeny, co.AllowSharedCloudZone = []string{"elb.us-east-1.amazonaws.com"}, []string{"44.200.0.0/16"}, true
+		}, "orchestrator.controlOnly.allowSharedCloudZone takes the shared cloud zone elb.us-east-1.amazonaws.com only when orchestrator.controlOnly.edgeDeny names an Aerol load balancer"},
 		{"control-only no servers", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Servers.Count = 0 }, "3 or 5"},
 		{"control-only no disk", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Servers.Storage = v1.StorageSpec{} }, "storage.size is empty"},
 		// Each lab key switch on its own shape only.
@@ -798,18 +813,19 @@ func TestOrchestratorPodSettings(t *testing.T) {
 	}
 	// The edge state settings: set only for an Aerol name, so a cell
 	// without one renders as before.
-	for _, name := range []string{"SB_CLUSTER_EDGE_DOMAIN", "SB_CLUSTER_EDGE_DENY", "SB_CLUSTER_EDGE_HOST_ZONES"} {
+	for _, name := range []string{"SB_CLUSTER_EDGE_DOMAIN", "SB_CLUSTER_EDGE_DENY", "SB_CLUSTER_EDGE_HOST_ZONES", "SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE"} {
 		if _, ok := env(srv, AgentContainer, name); ok {
 			t.Fatalf("%s set with no edge domain", name)
 		}
 	}
 	aerolName := controlOnlyCluster()
 	aerolName.Spec.Orchestrator.ControlOnly.EdgeDomain = "acme.aerol.cloud"
-	aerolName.Spec.Orchestrator.ControlOnly.EdgeDeny = []string{"44.200.0.0/16", "aerol.cloud"}
-	aerolName.Spec.Orchestrator.ControlOnly.EdgeHostZones = []string{"elb.us-east-1.amazonaws.com", "elb.amazonaws.com"}
+	aerolName.Spec.Orchestrator.ControlOnly.EdgeDeny = []string{"44.200.0.0/16", "aerol.cloud", "aerol-edge-1.elb.us-east-1.amazonaws.com"}
+	aerolName.Spec.Orchestrator.ControlOnly.EdgeHostZones = []string{"elb.us-east-1.amazonaws.com", "lb.bank.example.com"}
+	aerolName.Spec.Orchestrator.ControlOnly.AllowSharedCloudZone = true
 	edgeSrv := stamp(aerolName, node("prod-server-1", v1.RoleServer, "", "z-b"), TemplateServer)
-	if !has(edgeSrv, "SB_CLUSTER_EDGE_DOMAIN", "acme.aerol.cloud") || !has(edgeSrv, "SB_CLUSTER_EDGE_DENY", "44.200.0.0/16,aerol.cloud") ||
-		!has(edgeSrv, "SB_CLUSTER_EDGE_HOST_ZONES", "elb.us-east-1.amazonaws.com,elb.amazonaws.com") {
+	if !has(edgeSrv, "SB_CLUSTER_EDGE_DOMAIN", "acme.aerol.cloud") || !has(edgeSrv, "SB_CLUSTER_EDGE_DENY", "44.200.0.0/16,aerol.cloud,aerol-edge-1.elb.us-east-1.amazonaws.com") ||
+		!has(edgeSrv, "SB_CLUSTER_EDGE_HOST_ZONES", "elb.us-east-1.amazonaws.com,lb.bank.example.com") || !has(edgeSrv, "SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE", "true") {
 		t.Fatalf("control-only server env with an Aerol name = %+v", edgeSrv.Spec.Containers[containerIndex(edgeSrv.Spec.Containers, AgentContainer)].Env)
 	}
 	if why := refuseSpec(aerolName); why != "" {

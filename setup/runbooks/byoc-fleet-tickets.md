@@ -68,6 +68,10 @@ cell.
 
 ### Edge state settings
 
+A control cell serves exactly one remote cell (#2208, #2268). These
+settings, and the one report the cell keeps, are for that remote cell.
+Never enroll a second customer's data plane with the same control cell.
+
 The customer's operator reports its edge to the cell
 (`POST /v1/cluster/edge-state`). The cell checks each report against
 these settings (`internal/config/edge_state.go`):
@@ -76,36 +80,73 @@ these settings (`internal/config/edge_state.go`):
 |---|---|
 | `SB_CLUSTER_EDGE_DOMAIN` | The domain Aerol recorded for this cell. Without it, the cell takes no report (`409`, `no_recorded_domain`). |
 | `SB_CLUSTER_EDGE_DENY` | Aerol's own address ranges, DNS zones and load balancer host names, comma separated. No report may name one. A host name here matches that exact name. |
-| `SB_CLUSTER_EDGE_HOST_ZONES` | The DNS zones a host name in a report must be under, comma separated. Empty: the cell takes IP addresses only. There is no built-in list. |
+| `SB_CLUSTER_EDGE_HOST_ZONES` | The DNS zones a host name in a report must be under, comma separated. Empty, the default: the cell takes IP addresses only. |
+| `SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE` | `true` lets the zones hold one that a cloud runs for all its customers. Off by default. |
 
 A host name in a report is taken only under a listed zone, because Aerol
 points the domain at it and a name's DNS can change after the check. In
 a load balancer zone the cloud runs the DNS, not the customer.
 
-An AWS load balancer has a host name and no fixed address. The
+**The default: list no zones.** On AWS, use a Network Load Balancer. An
+AWS load balancer has a host name and no fixed address, so the
 customer's operator looks up a Network Load Balancer's name and reports
-its addresses instead, so a cell serving AWS needs no zone. The cell
-checks those addresses against `SB_CLUSTER_EDGE_DENY` on every report,
-as it does any address. A Classic or Application Load Balancer changes
-its addresses while it runs, so for one of those the operator reports no
-address, and records an `EdgeStateRefused` Warning on the customer's
-cluster that says to use a Network Load Balancer. An older operator
-reports the name instead: with no zone listed, the cell refuses it
-(`400`, `invalid_report`).
+its addresses instead: a cell serving AWS needs no zone. A Network Load
+Balancer keeps one fixed IP address per availability zone for as long
+as it exists. The cell checks each address against
+`SB_CLUSTER_EDGE_DENY` on every report, as it does any address, so
+nothing can move them to Aerol's machines later.
 
-A cloud zone is shared. Every load balancer in it has a name under it,
-and that includes Aerol's own, such as the control cell's link load
-balancer. So when you list a cloud zone:
+A Classic or Application Load Balancer changes its addresses while it
+runs, so for one of those the operator reports no address, and records
+an `EdgeStateRefused` Warning on the customer's cluster that says to use
+a Network Load Balancer. An older operator reports the name instead:
+with no zone listed, the cell refuses it (`400`, `invalid_report`).
+
+The cell refuses a zone that holds unrelated owners' names, at start
+and on the AerolCluster:
+
+- a public suffix, such as `com`, `co.uk` or
+  `us-east-1.elb.amazonaws.com` (the zone of Application and Classic
+  Load Balancers in a region);
+- a zone whose every child is a public suffix, such as
+  `elb.amazonaws.com` or `compute-1.amazonaws.com`;
+- a cloud's whole domain: `amazonaws.com`, `amazonaws.com.cn`,
+  `azure.com`;
+- a zone under a top-level domain the Public Suffix List does not know,
+  such as `corp`.
+
+No setting turns these on. So a host name of an Application or Classic
+Load Balancer is never taken: use a Network Load Balancer and its
+addresses.
+
+**A customer's own zone** (for example `lb.bank.example.com`) is taken.
+The cell shows the `EdgeHostZoneRisk` condition (reason `OwnZone`), and
+each server warns at start. The customer runs that DNS, so they can
+point a name somewhere else after the check, and the deny list sees
+only the name.
+
+**A shared cloud zone** (for example `elb.us-east-1.amazonaws.com`,
+where Network Load Balancers have their names) is taken only with
+`SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE=true`
+(`controlOnly.allowSharedCloudZone`). Every load balancer in the region
+has a name under it: other customers' and Aerol's own, such as the
+control cell's link load balancer. So:
 
 - Put the exact host name of each Aerol load balancer in that zone into
-  `SB_CLUSTER_EDGE_DENY`. The deny check runs first, so an exact name
-  there wins over the zone.
+  `SB_CLUSTER_EDGE_DENY`. The cell refuses the setting until the deny
+  list names at least one host name under a shared zone it lists. The
+  deny check runs first, so an exact name there wins over the zone.
 - When Aerol replaces one of those load balancers, its name changes.
   Update the list then.
-- Never list a parent zone such as `amazonaws.com` or
-  `compute-1.amazonaws.com`. An EC2 public DNS name, for example
-  `ec2-44-200-1-1.compute-1.amazonaws.com`, points at whatever address
-  it spells, Aerol's included.
+- The deny list guards only against Aerol's own load balancers. A report
+  can still name another customer's load balancer in the same zone.
+- The cell shows `EdgeHostZoneRisk` (reason `SharedCloudZone`), and each
+  server warns at start.
+
+Each change of these settings restarts the cell's servers one at a time,
+the leader last ([kubernetes.md](kubernetes.md#change-the-link-edge-or-fleet-settings)).
+So adding an Aerol load balancer to the deny list, or turning the
+opt-in on or off, costs one such restart.
 
 Like the ticket settings, these are for the cell's servers only: a node
 without `SB_CLUSTER_LINK_LISTEN` refuses to start with any of them set.

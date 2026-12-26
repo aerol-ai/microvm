@@ -8,8 +8,9 @@ import (
 
 // A control-only cell takes the edge state report of the data plane it
 // serves only for the Aerol name the values give it (Phase 6 item 2,
-// errata E-3): cluster.orchestrator.controlOnly.edgeDomain, edgeDeny and
-// edgeHostZones reach the AerolCluster, which sets them on the servers.
+// errata E-3): cluster.orchestrator.controlOnly.edgeDomain, edgeDeny,
+// edgeHostZones and allowSharedCloudZone (#2207) reach the AerolCluster,
+// which sets them on the servers.
 // With none set, the AerolCluster renders as before.
 func TestChartControlOnlyEdgeState(t *testing.T) {
 	helm := chartHelm(t)
@@ -23,17 +24,18 @@ func TestChartControlOnlyEdgeState(t *testing.T) {
 		return out
 	}
 
-	if out := render(t); strings.Contains(out, "edgeDomain") || strings.Contains(out, "edgeDeny") || strings.Contains(out, "edgeHostZones") {
+	if out := render(t); strings.Contains(out, "edgeDomain") || strings.Contains(out, "edgeDeny") || strings.Contains(out, "edgeHostZones") || strings.Contains(out, "allowSharedCloudZone") {
 		t.Fatalf("a control-only cell with no Aerol name renders the edge settings:\n%s", out)
 	}
 	out := render(t,
 		"--set", "cluster.orchestrator.controlOnly.edgeDomain=acme.aerol.cloud",
-		"--set", "cluster.orchestrator.controlOnly.edgeDeny={44.200.0.0/16,aerol.cloud}",
-		"--set", "cluster.orchestrator.controlOnly.edgeHostZones={elb.us-east-1.amazonaws.com,elb.amazonaws.com}")
+		"--set", "cluster.orchestrator.controlOnly.edgeDeny={44.200.0.0/16,aerol-edge-1.elb.us-east-1.amazonaws.com}",
+		"--set", "cluster.orchestrator.controlOnly.edgeHostZones={elb.us-east-1.amazonaws.com,lb.bank.example.com}",
+		"--set", "cluster.orchestrator.controlOnly.allowSharedCloudZone=true")
 	for _, want := range []string{
 		`      edgeDomain: "acme.aerol.cloud"`,
-		"      edgeDeny:\n        - \"44.200.0.0/16\"\n        - \"aerol.cloud\"",
-		"      edgeHostZones:\n        - \"elb.us-east-1.amazonaws.com\"\n        - \"elb.amazonaws.com\"",
+		"      edgeDeny:\n        - \"44.200.0.0/16\"\n        - \"aerol-edge-1.elb.us-east-1.amazonaws.com\"",
+		"      edgeHostZones:\n        - \"elb.us-east-1.amazonaws.com\"\n        - \"lb.bank.example.com\"\n      allowSharedCloudZone: true",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q in:\n%s", want, out)

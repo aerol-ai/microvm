@@ -1869,7 +1869,8 @@ A control cell's servers also read these settings only when they start:
 
 - the link endpoints: `linkEndpoints`, which the servers send to each
   remote gateway in its join answer;
-- the edge settings: `edgeDomain`, `edgeDeny` and `edgeHostZones`;
+- the edge settings: `edgeDomain`, `edgeDeny`, `edgeHostZones` and
+  `allowSharedCloudZone`;
 - the fleet ticket settings: `fleet.cellID`, `fleet.ticketKey` and
   `fleet.ticketKeyNext`.
 
