@@ -316,7 +316,7 @@ privilegeMode: split
 
 ## Switch a running install
 
-- **One server.** Run the installer again with `--privilege-mode split` and your other flags. Running sandboxes keep running. To go back, run it with `--privilege-mode single`. If you think the server was broken into, rebuild the machine instead of switching back.
+- **One server.** Run the installer again with `--privilege-mode split` and your other flags. Running sandboxes keep running, except WASM sandboxes: each one starts again in `split`. It keeps its `/work` files but loses its memory, because a WASM worker that `single` started cannot keep running under `split`. To go back, run it with `--privilege-mode single`. If you think the server was broken into, rebuild the machine instead of switching back.
 - **Terraform.** Changing `privilege_mode` replaces every node, as the caution above says.
 - **Ansible.** Switch each node with the installer, then change `privilege_mode` to match.
 - **Kubernetes.** A worker gets its mode when its pod is made. Change the value with `helm upgrade`, then replace the workers one at a time. In cluster mode, replacing a worker moves or stops its sandboxes, as each one's failover policy says. In single mode the worker is one pod, and deleting it ends every sandbox on it. Workers of both modes run side by side while you switch. [Switch the privilege mode](/kubernetes/operations/#switch-the-privilege-mode) has the steps.
