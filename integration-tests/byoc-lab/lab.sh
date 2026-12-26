@@ -84,6 +84,12 @@
 #              kept. Never two live pods for S1 at once. BYOC_LAB_CUT_MODE
 #              reject (a reset) or drop (a black hole)
 #   uncut      takes podcut's cut off B's nodes, if a killed run left it on
+#   agentcut   S1's worker's own sandboxd down for BYOC_LAB_AGENT_DOWN seconds
+#              (70-90, default 90), past the lease, as on an upgrade or a crash loop (#2249):
+#              S1 ends by its lease while the agent is down, then runs again
+#              under its ID, fresh, once the agent is back; S2 runs through
+#   agentback  puts back the agent image and B's operator, if a killed
+#              agentcut left them out
 #
 # The spike's steps (Phase 1 item 0), run on cells that are up:
 #   netem      puts BYOC_LAB_NETEM (tc netem arguments, for example
@@ -202,12 +208,14 @@ stop_forwards() {
   while read -r p; do [[ -n "$p" ]] && kill "$p" 2>/dev/null || true; done <"$sd/pf.pids"
   : >"$sd/pf.pids"
 }
-# A run that stops inside podcut must not leave B cut off from A: every
+# A run that stops inside podcut must not leave B cut off from A, nor one
+# inside agentcut a worker's agent down and B's operator stopped: every
 # later step would fail for a reason no step names.
 # shellcheck disable=SC2329 # run by the EXIT trap
 on_exit() {
   stop_forwards
   [[ ! -e "$sd/cut.on" ]] || cut_off || echo "lab.sh: podcut's cut may still be on: run lab.sh $sd uncut" >&2
+  [[ ! -e "$sd/agentcut.on" ]] || agent_back || echo "lab.sh: agentcut's worker agent may still be down: run lab.sh $sd agentback" >&2
 }
 trap on_exit EXIT
 
@@ -2348,6 +2356,245 @@ check_podcut() {
   for id in "$s1" "$s2"; do api b DELETE "/sandboxes/$id" >/dev/null || true; done
 }
 
+# agentcut (#2249): what pod mode does when a worker's own sandboxd is down
+# longer than the pod lease, as on an upgrade whose pull step was skipped
+# (the agent is down while its image downloads) or a new version that
+# crash-loops. S1 has failover.policy recreate, so its pod holds a lease
+# (60 s on a remote cell) only its worker renews; S2 has no policy. Both
+# are given a file. Up to three creates put S2 on S1's worker; otherwise a
+# NOTE says it runs on the other one.
+#
+# The step stops B's operator (so it does not put the image back), then
+# sets the agent container of S1's worker pod to an image that cannot be
+# pulled: the kubelet stops the agent, as an upgrade's restart does, and
+# cannot start it again. After BYOC_LAB_AGENT_DOWN seconds (90: past the
+# lease, short of the 120 s dead-owner grace and restart window, so the
+# leader keeps S1 on this worker) it puts the image back and starts the
+# operator again. The agent's own start adds to the down time, so the top
+# is 90 s: 30 s are left for it before the grace runs out. Past the grace
+# the leader may make S1 again on another worker, and the counter check
+# fails (it never passes falsely). What is left out (a killed run) agentback puts back.
+#   - S1's pod ends by its lease (exit 75, toolboxd's aerolvm: message)
+#     while the agent is down;
+#   - once the agent is back, S1 answers under its ID again within
+#     BYOC_LAB_HEAL (240 s), fresh from its image (no file), from a new pod,
+#     and the API shows it started with reason failover. The worker never
+#     saw the pod's end: its reconcile reads it off the pod. Before #2249 it
+#     recorded "reconcile" and S1 stayed stopped;
+#   - S2 runs through it: the same pod, its file kept;
+#   - never two live pods for S1 at once (one read a second);
+#   - the new agent counts one pod lease end and one started lease restart
+#     (aerolvm_cluster_pod_lease_ends_total, ..._restarts_total).
+check_agentcut() {
+  local down="${BYOC_LAB_AGENT_DOWN:-90}" heal="${BYOC_LAB_HEAL:-240}"
+  local s1 s2 id mark out rc u1 u2 lease l2 worker w2 img op n t0 t_up end live1 max1=0 reads=0 fails=0 tries
+  local ended="" end_at="" s2_bad="" back1="" back2="" new1="" state
+  local bad="aerolvm-agentcut.invalid/aerolvm:never"
+  if [[ "$(b_mode)" != pod ]]; then
+    step 1 "agentcut: cell B runs in pod mode" "B is a $(b_mode) install: run up with BYOC_LAB_INSTALL=pod"
+    return 0
+  fi
+  ((down >= 70 && down <= 90)) || die "BYOC_LAB_AGENT_DOWN is 70-90 s (past the 60 s lease, with 30 s left for the agent's start before the 120 s grace), got $down"
+  [[ ! -e "$sd/agentcut.on" ]] || die "a killed agentcut left an agent down: run lab.sh $sd agentback"
+  mark="agentcut-$RANDOM$RANDOM"
+  s1="$(create ',"failover":{"policy":"recreate"}')" || { step 1 "agentcut: a recreate-policy sandbox (S1)" "$s1"; return 0; }
+  worker="$(sb_worker "$s1")"
+  for tries in 1 2 3; do
+    if ! s2="$(create)"; then
+      step 1 "agentcut: a sandbox with no policy (S2)" "$s2"
+      api b DELETE "/sandboxes/$s1" >/dev/null || true
+      return 0
+    fi
+    w2="$(sb_worker "$s2")"
+    [[ "$w2" == "$worker" || "$tries" == 3 ]] && break
+    api b DELETE "/sandboxes/$s2" >/dev/null || true
+  done
+  [[ "$w2" == "$worker" ]] || note "agentcut: S2 is on ${w2:-no worker}, not S1's worker ${worker:-none}, after 3 creates: its check shows only that the other worker's sandboxes run on"
+  rc=0
+  for id in "$s1" "$s2"; do
+    out="$(run "$id" "echo $mark >/tmp/agentcut-mark && echo marked-\$((40+2))")"
+    grep -q marked-42 <<<"$out" || rc=1
+  done
+  step "$rc" "agentcut: S1 ($s1, failover recreate) and S2 ($s2, no policy) made on worker ${worker:-none} and given a file" "$out"
+  out="$(sb_pods "$s1" "$s2" || true)"
+  u1="$(field id "$s1" 2 "$out")" lease="$(field id "$s1" 4 "$out")"
+  u2="$(field id "$s2" 2 "$out")" l2="$(field id "$s2" 4 "$out")"
+  img="$(kb -n "$WNS" get pod "$worker" -o jsonpath='{.spec.containers[?(@.name=="agent")].image}' 2>/dev/null || true)"
+  op="$(kb -n "$NS" get deploy -l app.kubernetes.io/component=operator -o name 2>/dev/null | head -n 1)"
+  n="$(kb -n "$NS" get "$op" -o jsonpath='{.spec.replicas}' 2>/dev/null || true)"
+  rc=0
+  [[ -n "$u1" && -n "$u2" && "$lease" == 60000 && "$l2" == - && -n "$img" && -n "$op" && "$n" =~ ^[1-9][0-9]*$ ]] || rc=1
+  step "$rc" "agentcut: S1's pod holds the 60 s lease, S2's pod none; the worker pod's agent image and B's operator are known" \
+    "S1 pod ${u1:-none} lease ${lease:-none} ms; S2 pod ${u2:-none} lease ${l2:-none}; worker ${worker:-none} agent ${img:-none}; ${op:-no operator} x${n:-?}"
+  if [[ "$rc" != 0 ]]; then
+    for id in "$s1" "$s2"; do api b DELETE "/sandboxes/$id" >/dev/null || true; done
+    return 0
+  fi
+
+  # What agentback puts back, written before anything is taken away.
+  echo "$worker $img $op $n" >"$sd/agentcut.on"
+  rc=0
+  kb -n "$NS" scale "$op" --replicas=0 >/dev/null || rc=1
+  end=$((SECONDS + 90))
+  while ((rc == 0)) && [[ -n "$(kb -n "$NS" get pods -l app.kubernetes.io/component=operator -o name 2>/dev/null || echo unread)" ]]; do
+    ((SECONDS < end)) || { rc=1; break; }
+    sleep 2
+  done
+  ((rc != 0)) || kb -n "$WNS" patch pod "$worker" -p '{"spec":{"containers":[{"name":"agent","image":"'"$bad"'"}]}}' >/dev/null || rc=1
+  # The agent is down once its container no longer runs.
+  end=$((SECONDS + 60)) state=""
+  while ((rc == 0 && SECONDS < end)); do
+    state="$(agent_state "$worker")"
+    [[ "$state" == running* ]] || break
+    sleep 1
+  done
+  t0=$SECONDS
+  [[ "$rc" == 0 && -n "$state" && "$state" != running* ]] || rc=1
+  step "$rc" "agentcut: B's operator stopped and $worker's agent down (an image it cannot pull)" "agent ${state:-unknown}"
+  if [[ "$rc" != 0 ]]; then
+    agent_back || true
+    for id in "$s1" "$s2"; do api b DELETE "/sandboxes/$id" >/dev/null || true; done
+    return 0
+  fi
+  while ((SECONDS - t0 < down)); do
+    if out="$(sb_pods "$s1" "$s2")" && [[ "$(tail -n 1 <<<"$out")" == "read ok" ]]; then
+      reads=$((reads + 1))
+      live1="$(awk -v v="$s1" '$1 == v && $3 == "live"' <<<"$out" | wc -l | tr -d ' ')"
+      ((live1 <= max1)) || max1="$live1"
+      if [[ -z "$end_at" ]]; then
+        if [[ -z "$(field uid "$u1" 3 "$out")" ]]; then
+          ended=gone end_at=$((SECONDS - t0))
+        elif [[ "$(field uid "$u1" 3 "$out")" != live ]]; then
+          ended="$(field uid "$u1" 3 "$out") $(field uid "$u1" 5 "$out") $(field uid "$u1" 6 "$out")" end_at=$((SECONDS - t0))
+        fi
+      fi
+      if [[ -z "$s2_bad" && "$(field uid "$u2" 3 "$out")" != live ]]; then
+        s2_bad="its pod ${u2} is $(field uid "$u2" 3 "$out" | grep . || echo gone) $((SECONDS - t0)) s after the agent stopped"
+      fi
+    else
+      fails=$((fails + 1))
+    fi
+    sleep 1
+  done
+  state="$(agent_state "$worker")"
+  rc=0
+  agent_back || rc=1
+  t_up=$SECONDS
+  step "$rc" "agentcut: after $((t_up - t0)) s the agent's image and B's operator are back" "the agent was ${state:-unknown}$([[ "$rc" == 0 ]] || echo "; run lab.sh $sd agentback")"
+  rc=0
+  [[ "$ended" == "ended 75 aerolvm:"* ]] || rc=1
+  step "$rc" "agentcut: S1's pod ended by its lease (exit 75, toolboxd's aerolvm: message) while the agent was down" "${ended:-it did not end}${end_at:+, $end_at s after the agent stopped}"
+  rc=0
+  [[ -z "$s2_bad" ]] || rc=1
+  step "$rc" "agentcut: S2's pod ran through it (the same UID, no end)" "${s2_bad:-pod $u2}"
+  end=$((SECONDS + 120)) state=""
+  while ((SECONDS < end)); do
+    state="$(agent_state "$worker")"
+    [[ "$state" == "running ready" ]] && break
+    sleep 2
+  done
+  rc=0
+  [[ "$state" == "running ready" ]] || rc=1
+  step "$rc" "agentcut: $worker's agent runs and is ready again, $((SECONDS - t_up)) s after its image came back" "agent ${state:-unknown}"
+
+  end=$((SECONDS + heal))
+  while ((SECONDS < end)) && [[ -z "$back1" || -z "$back2" ]]; do
+    if out="$(sb_pods "$s1")" && [[ "$(tail -n 1 <<<"$out")" == "read ok" ]]; then
+      live1="$(awk -v v="$s1" '$1 == v && $3 == "live"' <<<"$out" | wc -l | tr -d ' ')"
+      ((live1 <= max1)) || max1="$live1"
+    fi
+    if [[ -z "$back2" ]]; then
+      out="$(api_max=20 run "$s2" 'cat /tmp/agentcut-mark')"
+      [[ "$out" == *"$mark"* ]] && back2=$((SECONDS - t_up))
+    fi
+    if [[ -z "$back1" ]]; then
+      out="$(api_max=20 run "$s1" "test -e /tmp/agentcut-mark && echo kept-\$((40+2)) || echo fresh-\$((40+2))")"
+      case "$out" in
+        *fresh-42*) back1="fresh $((SECONDS - t_up))" ;;
+        *kept-42*) back1="kept $((SECONDS - t_up))" ;;
+      esac
+    fi
+    [[ -n "$back1" && -n "$back2" ]] || sleep 3
+  done
+  out="$(sb_pods "$s1" || true)"
+  new1="$(field id "$s1" 2 "$out")"
+  rc=0
+  [[ "$back1" == fresh* && -n "$new1" && "$new1" != "$u1" ]] || rc=1
+  step "$rc" "agentcut: S1 answers under its ID again, fresh from its image, from a new pod" "${back1:-no answer in $heal s}${back1:+ s after the image came back}; pod ${new1:-none} (was $u1)"
+  out="$(api b GET "/sandboxes/$s1" | j "str(d.get('status'))+' '+str(d.get('status_reason') or '-')" 2>/dev/null || true)"
+  rc=0
+  [[ "$out" == "started failover" ]] || rc=1
+  step "$rc" "agentcut: the API shows S1 started with reason failover" "${out:-no answer}"
+  rc=0
+  [[ -n "$back2" && "$(field id "$s2" 2 "$(sb_pods "$s2" || true)")" == "$u2" ]] || rc=1
+  step "$rc" "agentcut: S2 answers with its file, from the same pod" "${back2:-no answer in $heal s}${back2:+ s after the image came back}"
+  rc=0
+  ((max1 <= 1)) || rc=1
+  step "$rc" "agentcut: never two live pods for S1 at once" "at most $max1; $reads reads while the agent was down, one a second, $fails failed"
+  out="$(pod_vars "$WNS" "$worker" | python3 -c 'import json,sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+r = d.get("aerolvm_cluster_pod_lease_restarts_total") or {}
+print(d.get("aerolvm_cluster_pod_lease_ends_total", "-"), json.dumps(r, sort_keys=True, separators=(",", ":")))' 2>/dev/null || true)"
+  rc=0
+  [[ "${out%% *}" == 1 && "$out" == *'"started":1'* ]] || rc=1
+  step "$rc" "agentcut: the new agent counts one pod lease end and one started lease restart" "ends restarts: ${out:-no counters}"
+  echo "MEASURE agentcut ($down s down, lease $((lease / 1000)) s): S1 ${ended:-did not end}${end_at:+ at $end_at s}; after the image came back S1 ${back1:-no answer}, S2 ${back2:-no answer} s" | tee -a "$report"
+  for id in "$s1" "$s2"; do api b DELETE "/sandboxes/$id" >/dev/null || true; done
+}
+
+# sb_worker <id>: the worker (aerolvm.io/node) of the sandbox's pod not
+# being deleted; its pod in $WNS has the same name.
+sb_worker() {
+  kb -n "$SNS" get pods -o json --request-timeout=10s 2>/dev/null | python3 -c '
+import json, sys
+try:
+    items = json.load(sys.stdin)["items"]
+except Exception:
+    sys.exit(0)
+for p in items:
+    m = p["metadata"]
+    if m.get("annotations", {}).get("aerolvm.io/sandbox-id") == sys.argv[1] and not m.get("deletionTimestamp"):
+        print(m.get("labels", {}).get("aerolvm.io/node", ""))
+        break' "$1"
+}
+
+# agent_state <worker>: the worker pod's agent container, as "running
+# ready", "running" or "waiting <reason>"; empty when the pod cannot be read.
+agent_state() {
+  kb -n "$WNS" get pod "$1" -o json --request-timeout=10s 2>/dev/null | python3 -c '
+import json, sys
+try:
+    s = json.load(sys.stdin).get("status", {})
+except Exception:
+    sys.exit(0)
+for c in s.get("containerStatuses", []):
+    if c["name"] != "agent":
+        continue
+    st = c.get("state", {})
+    if "running" in st:
+        print("running ready" if c.get("ready") else "running")
+    elif "waiting" in st:
+        print("waiting", st["waiting"].get("reason", "-"))
+    else:
+        print("terminated", st.get("terminated", {}).get("reason", "-"))'
+}
+
+# agent_back: puts back what agentcut took away, read from
+# <state-dir>/agentcut.on: the worker pod's agent image, then B's operator
+# at its replicas. Safe to run with nothing taken away.
+agent_back() {
+  local worker img op n rc=0
+  [[ -e "$sd/agentcut.on" ]] || return 0
+  read -r worker img op n <"$sd/agentcut.on"
+  kb -n "$WNS" patch pod "$worker" -p '{"spec":{"containers":[{"name":"agent","image":"'"$img"'"}]}}' >/dev/null || rc=1
+  kb -n "$NS" scale "$op" --replicas="$n" >/dev/null || rc=1
+  ((rc == 0)) || return 1
+  rm -f "$sd/agentcut.on"
+}
+
 down() {
   local c n
   for n in link join api; do docker rm -f "byoc-edge-$n" >/dev/null 2>&1 || true; done
@@ -2377,6 +2624,8 @@ for s in "$@"; do
     latency) check_latency ;;
     podcut) check_podcut ;;
     uncut) cut_off || die "a podcut rule is still on one of B's nodes" ;;
+    agentcut) check_agentcut ;;
+    agentback) agent_back || die "agentcut's worker image or B's operator is not back yet: see $sd/agentcut.on" ;;
     down) down ;;
     *) usage ;;
   esac
