@@ -57,8 +57,10 @@
 #              still works
 #   signin-pending
 #              a proposal changes nothing while it waits (#2168): a second
-#              Dex on B (dex2), proposed on A as a second issuer, changes no
-#              B node's identity file, and a sign-in through it gets 401 at
+#              Dex on B (dex2), proposed on A as a second issuer, passes
+#              every check an approval runs, changes neither A's version
+#              nor any B node's identity file, and a sign-in through it
+#              gets 401 at
 #              a B gateway while one through Dex gets 200; then it is
 #              withdrawn
 #   upgrade    a second build; A's spec.version raised alone: the cell rolls
@@ -970,14 +972,15 @@ check_signin() {
 
 # check_signin_pending (#2168): a proposal changes nothing while it waits.
 # Aerol proposes on A a file that adds a second issuer, B's second Dex
-# (dex2), bound to admin. While the proposal waits at B's gateways, no B
-# node's identity file changes, and a sign-in through dex2 gets 401 at a B
+# (dex2), bound to admin. Every check an approval runs passes on it. While
+# it waits at B's gateways, A's cell keeps its version, no B node's
+# identity file changes, and a sign-in through dex2 gets 401 at a B
 # gateway while one through Dex gets 200. Then Aerol withdraws it, and it
 # leaves B's list. The file names dex2 by its URL alone: a console change
 # may add no jwks_file, and no node fetches dex2's keys, since B's admin
 # never approves it.
 check_signin_pending() {
-  local id base out rc body before after code1 code2 code port i
+  local id base out cur rc body before after code1 code2 code port i
   id="byoc-lab-pending-$(date +%s)"
   rc=0
   (dex_up dex2) || rc=1
@@ -998,32 +1001,41 @@ check_signin_pending() {
   ((rc)) && return 0
   python3 -c 'import sys
 t = open(sys.argv[1]).read()
-iss = "  - name: byoc-lab-dex2\n    display_name: BYOC lab Dex 2 (" + sys.argv[3] + ")\n    url: " + sys.argv[2] + "\n    audiences: [byoc-lab]\n    claims: { username: email }\n"
+iss = "  - name: byoc-lab-dex2\n    display_name: BYOC lab Dex 2\n    url: " + sys.argv[2] + "\n    audiences: [byoc-lab]\n    claims: { username: email }\n"
 bind = "  - issuer: byoc-lab-dex2\n    group: byoc-lab-admins\n    role: admin\n    team: \"*\"\n"
 assert t.count("\nbindings:\n") == 1 and t.endswith("\n")
 sys.stdout.write(t.replace("\nbindings:\n", "\n" + iss + "bindings:\n") + bind)' \
-    "$sd/identity.yaml" "${dex_issuer%/dex}/dex2" "$id" >"$sd/identity-$id.yaml" || : >"$sd/identity-$id.yaml"
+    "$sd/identity.yaml" "${dex_issuer%/dex}/dex2" >"$sd/identity-$id.yaml" || : >"$sd/identity-$id.yaml"
   body="$(python3 -c 'import json,sys; print(json.dumps({"id": sys.argv[1], "base_version": int(sys.argv[2]), "content": open(sys.argv[3]).read()}))' "$id" "$base" "$sd/identity-$id.yaml")"
   out="$(api a POST /cluster/signin/proposals "$body" || true)"
   rc=0
   [[ "$(j "d['status']" <<<"$out" 2>/dev/null)" == pending ]] && grep -qF -- "byoc-lab-dex2" "$sd/identity-$id.yaml" || rc=1
   step "$rc" "signin-pending: Aerol proposes a second issuer, dex2, on A" "$(cut -c1-200 <<<"$out")"
   ((rc)) && return 0
-  # The list, not the proposal's own page: that page runs the approval's
-  # checks, and they would look for dex2's keys.
+  # B's gateways read A's proposals over the link. The proposal's own page
+  # runs the checks an approval runs (base, expiry, hidden runes, parse, no
+  # new jwks_file), with no network call. They must all pass, so the rows
+  # below hold for a file B's admin could approve, not for a broken one.
   for i in $(seq 1 30); do
-    out="$(api b GET /identity/signin/proposals || true)"
-    [[ "$(j "' '.join(p['status'] for p in d['proposals'] if p['id'] == '$id')" <<<"$out" 2>/dev/null)" == pending ]] && break
+    out="$(api b GET "/identity/signin/proposals/$id" || true)"
+    [[ "$(j "d['status']" <<<"$out" 2>/dev/null)" == pending ]] && break
     sleep 2
   done
+  rc=0
+  [[ "$(j "d['status'] + ' ' + str(len(d['checks']) > 0 and all(c['pass'] for c in d['checks']))" <<<"$out" 2>/dev/null)" == "pending True" ]] || rc=1
+  step "$rc" "signin-pending: it waits at a B gateway, and every check an approval runs passes" "$(j "'; '.join(('PASS ' if c['pass'] else 'FAIL ') + c['text'] for c in d['checks'])" <<<"$out" 2>/dev/null | cut -c1-400)"
+  ((rc)) && return 0
   # A node takes a new approved file within a minute of it; give each that
-  # long to take one it must not.
+  # long to take one it must not. Then read every side again.
   sleep 70
   after="$(b_identity)"
+  out="$(api b GET "/identity/signin/proposals/$id" || true)"
+  cur="$(api a GET /cluster/signin/file || true)"
   rc=0
-  [[ "$(j "' '.join(p['status'] for p in d['proposals'] if p['id'] == '$id')" <<<"$out" 2>/dev/null)" == pending ]] || rc=1
+  [[ "$(j "d['status']" <<<"$out" 2>/dev/null)" == pending ]] || rc=1
+  [[ "$(j "str(d['version'])" <<<"$cur" 2>/dev/null)" == "$base" ]] || rc=1
   [[ "$after" == "$before" ]] || rc=1
-  step "$rc" "signin-pending: while it waits at B's gateways, no B node's identity file changes" "$(diff <(echo "$before") <(echo "$after") | tr '\n' ';' | cut -c1-300)"
+  step "$rc" "signin-pending: 70 s on, it still waits, A's cell keeps version $base, and no B node's identity file changes" "status $(j "d['status']" <<<"$out" 2>/dev/null); A: $(cut -c1-120 <<<"$cur"); B: $(diff <(echo "$before") <(echo "$after") | tr '\n' ';' | cut -c1-300)"
   port="$(reach b)" || port=""
   code2=none code1=none
   if dex_login dex2; then
