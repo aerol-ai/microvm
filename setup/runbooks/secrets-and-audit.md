@@ -761,13 +761,17 @@ folder or a lock once for each sandboxd start.
 
 Two kinds of worker make such a file:
 
-- a WASM worker that `single` started and that kept running after the
-  node switched to `split`. It still makes files for `single`. In
-  `split`, neither a sandboxd restart nor a destroy stops it
-  ([#2341](https://github.com/aerol-ai/microvm/issues/2341)). As root,
-  end the processes in `/sys/fs/cgroup/aerolvm-wasm/cgroup.procs`. That
-  is the group's own list. The groups below it are `split`'s: leave them.
-  Then recreate those sandboxes.
+- a WASM worker that `single` started and that was still running after
+  the node switched to `split`. It makes its files for `single`. Since
+  [#2341](https://github.com/aerol-ai/microvm/issues/2341),
+  `aerolvm-rootd agent-folders` stops such workers before sandboxd
+  starts, and sandboxd starts their sandboxes again in `split` (see
+  [WASM runtime health](wasm-runtime-health.md)). It logs `may still
+  run` for one it could not stop. End that process as root. It is in
+  `/sys/fs/cgroup/aerolvm-wasm/cgroup.procs`, the group's own list. The
+  groups below it are `split`'s: leave them. Then restart sandboxd. On a
+  node switched before #2341, a lock such a worker made stays shut after
+  the restart: fix it as the lock item above says.
 - a worker whose guest escaped the WASM engine and shut its own files.
   Treat it as a security event, as for a file over the cap.
 
@@ -983,12 +987,15 @@ A worker has none when:
   logs `left a WASM audit spill folder privilege mode single made`, with
   the reason, and tries again at the next start. Fix the reason and
   restart sandboxd.
-- a WASM sandbox that `single` started keeps running after the switch.
-  Its worker chose its file modes when it started, so a spill file it
-  makes after the switch is one the agent cannot read: see
+- a WASM worker that `single` started was still running after the
+  switch. Its worker chose its file modes when it started, so a spill
+  file it makes then is one the agent cannot read: see
   [Worker spill the drain cannot open](#worker-spill-the-drain-cannot-open-reasonspill_unreadable).
-  End those workers as that section says, then recreate the WASM
-  sandboxes that were running when you switched.
+  Since [#2341](https://github.com/aerol-ai/microvm/issues/2341)
+  `aerolvm-rootd agent-folders` stops those workers before sandboxd
+  starts, and sandboxd starts their sandboxes again in `split`. It logs
+  `may still run` for one it could not stop: end that process as that
+  section says, and restart sandboxd.
 - sandboxd could not make its folder, or the root helper could not open
   it. Both log a warning that says `has no audit spill folder`, with the
   reason. The root helper warns only for the first worker it could not
