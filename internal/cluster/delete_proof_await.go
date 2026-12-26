@@ -78,7 +78,11 @@ const (
 // deleteProofAwaitCap is this server's SB_AUDIT_DELETED_AWAIT_MAX, for
 // the cap gauge; New sets it. The cap that counts is the one the leader
 // stamps into each delete (command.AuditAwaitMax), so every server
-// applies the same one. There are about as many waiting records as the
+// applies the same one. The gauge still shows this server's own value,
+// not the last one stamped: that would need the apply to keep it, and a
+// restarted server would show nothing until the next delete. So the docs
+// ask for the same value on every server, and the half and full alerts
+// are right only then. There are about as many waiting records as the
 // sandboxes deleted while their node was away, so reaching the cap means
 // nodes left without `aerolvm delete node`.
 var deleteProofAwaitCap atomic.Int64

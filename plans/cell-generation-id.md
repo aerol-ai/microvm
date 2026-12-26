@@ -1799,7 +1799,9 @@ acts. Built in `internal/cluster/delete_proof_await.go` (the cell) and
 - **Safety cap.** `SB_AUDIT_DELETED_AWAIT_MAX`, 100,000 by default, at most
   1,000,000; measured at about 0.9 KiB of memory each, plus the copy a
   snapshot takes. Past it a delete keeps an ordinary record, and
-  `SandboxdDeleteProofsAtCap` fires. A warning fires at half.
+  `SandboxdDeleteProofsAtCap` fires. A warning fires at half. The
+  leader's value applies (it is stamped into each delete), while the cap
+  gauge shows each server's own, so every server must have the same value.
 - **Gates.** `fsmOpsVersion` 50. The leader sets the flag and takes the
   confirm only at that active version; Apply ignores both below it.
   Flat clusters keep today's rule (D11).

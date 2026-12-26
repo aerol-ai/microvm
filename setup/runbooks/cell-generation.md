@@ -404,10 +404,14 @@ node is away and does not come back.
 The cell keeps at most `SB_AUDIT_DELETED_AWAIT_MAX` such records (100,000
 by default, at most 1,000,000; `aerolvm_cluster_delete_proofs_awaiting_cap`).
 Each one costs a server about 1 KiB of memory, and a snapshot copies them
-while it runs, so raise it only on servers with memory to spare. Past that, a new delete
-keeps an ordinary record, which the grace and the index cap remove. A node
-that is away then can put that sandbox back when it returns. The warning
-fires at half the cap, the critical alert at the cap.
+while it runs. Every server holds every waiting record, and the cap that
+applies is the leader's: it writes its value into each delete. So set the
+same value on every server, and raise it only when all of them have memory
+to spare. The cap metric and its two alerts read each server's own value:
+on a server set differently they fire too early or too late. Past the
+cap, a new delete keeps an ordinary record, which the grace and the index
+cap remove. A node that is away then can put that sandbox back when it
+returns. The warning fires at half the cap, the critical alert at the cap.
 
 1. Find the nodes that are away:
 
