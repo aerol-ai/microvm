@@ -112,10 +112,10 @@ func nextPodRead(sent, done time.Time, err error, every, retry time.Duration, ji
 }
 
 // ownershipReadsSkipped counts a pod-mode worker's cadence reads that had
-// nothing to send: no recreate-policy sandbox and no create of one in
-// flight. Such a read proves nothing and moves no lease (V3). The v0.8.0
-// pod rehearsal could not tell a read that never went out from one that
-// was lost; this tells them apart.
+// nothing to send: no local sandbox to read and no create in flight
+// (readOwnershipSent). Such a read proves nothing and moves no lease (V3).
+// The v0.8.0 pod rehearsal could not tell a read that never went out from
+// one that was lost; this tells them apart.
 var ownershipReadsSkipped = expvar.NewInt("aerolvm_cluster_ownership_reads_skipped_total")
 
 // podReadWarnEvery is how often a run of failed pod-mode reads is logged

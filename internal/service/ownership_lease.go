@@ -382,9 +382,11 @@ func (s *Service) readOwnership(ctx context.Context, sent time.Time, extra ...st
 }
 
 // readOwnershipSent is readOwnership that also reports whether a read went
-// out: false when there was nothing to read (no recreate-policy sandbox,
-// none starting, no extra), which proves nothing (V3). The pod read loop
-// counts those (ownershipReadsSkipped).
+// out: false when there was nothing to read, which proves nothing (V3): no
+// local sandbox to read (with the owner cache on, the default on a worker,
+// a read covers every live sandbox; without it, the recreate-policy ones),
+// none starting, no extra. The pod read loop counts those
+// (ownershipReadsSkipped).
 func (s *Service) readOwnershipSent(ctx context.Context, sent time.Time, extra ...string) (map[string]cluster.Placement, bool, error) {
 	if !s.ownershipLeaseApplies() {
 		return nil, false, nil
@@ -569,8 +571,8 @@ func (s *Service) readOwnershipSent(ctx context.Context, sent time.Time, extra .
 // where the default install's freeze is undone by the next read, and an
 // older read left a new pod as little as lease/3 of grant, not the
 // lease - lease/5 every other pod has: in the v0.8.0 pod rehearsal a read
-// with nothing to send (the node's last recreate-policy sandbox had just
-// gone) left a create on a 14 s old read, and its pod ended 39 s into a
+// with nothing to send (the node's last sandbox to read had just gone)
+// left a create on a 14 s old read, and its pod ended 39 s into a
 // cut, not 48 or more. A pod-mode create past lease/5 reads now, and if
 // that read fails it is refused (ErrOwnershipFenced) before anything
 // starts. Once it starts, each of the loop's reads carries its id
