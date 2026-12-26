@@ -185,15 +185,19 @@ func sharedRing(c *v1.AerolCluster) bool {
 // chart templates run enterprise mode, would make pods that crash-loop.
 // Refused before any pod instead. The switch's own nodes say: the
 // servers' template for the shared ring, the gateways' and workers' for
-// the data ring. The shared ring is read as the server pods are made
-// (sharedRing): a started cell's record, not the annotation. Otherwise an
-// enterprise cell that started with the shared ring would pass once the
-// annotation is taken off, and its servers, still made with the ring,
-// would crash-loop with no word of enterprise mode.
+// the data ring. The shared ring counts when either the record or the
+// annotation says so. The record: an enterprise cell that started with
+// the shared ring would otherwise pass once the annotation is taken off,
+// and its servers, still made with the ring, would crash-loop with no
+// word of enterprise mode. The annotation: this runs before
+// syncSharedRing, so on a cell that has not started the record can still
+// be an earlier pass's "false" while the annotation is on; that pass
+// would record "true" and make the nodes, and the cell would start with
+// the ring frozen in.
 func (r *ClusterReconciler) refuseLabRingInEnterprise(ctx context.Context, c *v1.AerolCluster) (string, error) {
 	what, roles := "", []string(nil)
 	switch {
-	case sharedRing(c):
+	case sharedRing(c) || insecureSharedRing(c):
 		what, roles = AnnotationInsecureSharedRing, []string{TemplateServer}
 	case insecureDataRing(c):
 		what, roles = AnnotationInsecureDataRing, []string{TemplateGateway, TemplateWorker}
