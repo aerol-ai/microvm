@@ -243,7 +243,7 @@ func (s *server) handleSessionAttach(w http.ResponseWriter, r *http.Request, id 
 	pumpSession(s, conn, sess)
 }
 
-func pumpSession(s *server, conn *websocket.Conn, sess *sessions.Session) {
+func pumpSession(s *server, conn terminalConn, sess terminalSession) {
 	frames, cancel := sess.Subscribe()
 	defer cancel()
 
@@ -277,6 +277,7 @@ func pumpSession(s *server, conn *websocket.Conn, sess *sessions.Session) {
 			}
 		}
 	}()
+	defer endTerminalPump(conn, doneCh)
 
 	// Session → client.
 	for {
@@ -300,13 +301,14 @@ func pumpSession(s *server, conn *websocket.Conn, sess *sessions.Session) {
 				prefix = streamFramePrefixStderrSession
 			}
 			if err := conn.WriteMessage(websocket.BinaryMessage, append([]byte{prefix}, frame.Data...)); err != nil {
+				waitForTerminalInput(doneCh)
 				return
 			}
 		}
 	}
 }
 
-func drain(conn *websocket.Conn, frames <-chan sessions.Frame) {
+func drain(conn terminalConn, frames <-chan sessions.Frame) {
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for {
 		select {
