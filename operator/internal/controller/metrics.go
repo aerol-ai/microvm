@@ -83,6 +83,18 @@ var (
 		Name: "aerolvm_sub_ca_not_after_seconds",
 		Help: "When the orchestrator sub-CA runs out, in Unix seconds: on the cell, the certificate its CA issuer signs with; on the customer's side, the one the open renewal replaces, or the new one once installed (ER20).",
 	}, []string{"aerolcluster_namespace", "aerolcluster"})
+	// The remote cell's enrollment credential (credential_renewal.go,
+	// #2300), labelled like the sub-CA's. The two give its life: the
+	// operator renews it at 2/3, a warning fires at 1/3 left, and a page
+	// at 7 days.
+	credentialExpires = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "aerolvm_enrollment_credential_expires_seconds",
+		Help: "When the remote cell's enrollment credential stops working, in Unix seconds: its end, as the cell says, or once the cell refused it, the time of the refusal (#2300).",
+	}, []string{"aerolcluster_namespace", "aerolcluster"})
+	credentialCreated = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "aerolvm_enrollment_credential_created_seconds",
+		Help: "When the remote cell's enrollment credential was made, in Unix seconds, as the cell says; absent when the cell does not say (#2300).",
+	}, []string{"aerolcluster_namespace", "aerolcluster"})
 	// One per AerolVM CRD (crd_release.go).
 	crdsBehind = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "aerolvm_operator_crd_behind",
@@ -93,5 +105,5 @@ var (
 func init() {
 	metrics.Registry.MustRegister(reconcileErrors, nodeStates, workerPodsLost, decommissionSeconds,
 		upgradeStepFailures, joinTokenErrors, joinRequests, maintenanceServers, nodeCertsPending, certRenewalFailures, egressFloorReadErrors, sandboxPodsSwept,
-		workerCARestored, gatewayPoliciesRestored, edgeDNSOK, subCANotAfter, crdsBehind)
+		workerCARestored, gatewayPoliciesRestored, edgeDNSOK, subCANotAfter, crdsBehind, credentialExpires, credentialCreated)
 }

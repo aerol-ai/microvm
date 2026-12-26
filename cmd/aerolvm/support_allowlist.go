@@ -449,6 +449,9 @@ var supportEventReasons = supportWords(
 	// The orchestrator sub-CA's renewal (subca_renewal.go).
 	"SubCANodeCertsReissued", "SubCARenewalByHand", "SubCARenewalMoved", "SubCARenewalNeedsSigning", "SubCARenewalOvertaken",
 	"SubCARenewalRefused", "SubCARenewalRequested", "SubCARenewalSigned", "SubCARenewalWaits", "SubCARenewed",
+	// The enrollment credential's renewal (credential_renewal.go).
+	"EnrollmentCredentialRenewed", "EnrollmentCredentialRenewalFailed", "EnrollmentCredentialRenewalRefused",
+	"EnrollmentCredentialRefused",
 	// The enrollment token's trade (enroll.go).
 	"EnrollmentFailing", "EnrollmentRefused", "EnrollmentTokenIgnored", "SubCAEnrollmentNeedsSigning",
 	"SubCAEnrollmentSigned", "SubCAEnrollmentWaits",

@@ -122,7 +122,9 @@ func (r TokenRecord) Expired(now time.Time) bool { return !now.Before(r.ExpiresA
 
 // Access is the caller a request presenting this token acts as.
 func (r TokenRecord) Access() controlplane.Access {
-	return controlplane.TokenAccess(r.ID, r.Name, r.Role, r.Team(), r.ExpiresAt)
+	a := controlplane.TokenAccess(r.ID, r.Name, r.Role, r.Team(), r.ExpiresAt)
+	a.IssuedAt = r.CreatedAt
+	return a
 }
 
 // Clone copies r with its own SecretHash and Signed, for a store that

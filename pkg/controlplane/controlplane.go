@@ -81,6 +81,12 @@ type Access struct {
 	// ExpiresAt is when the presented credential stops working; zero for
 	// credentials that do not expire (the PAT, managed provider tokens).
 	ExpiresAt time.Time
+	// IssuedAt is when the presented credential was made; zero when the
+	// credential does not say. An API token sets it, so its holder can
+	// tell how much of its life is left (GET /v1/whoami): the remote
+	// cell's operator renews its enrollment credential at 2/3 of it
+	// (#2300).
+	IssuedAt time.Time
 	// MCPOnly marks a credential that is valid only on /mcp or on a forward a
 	// peer marked X-Cluster-Surface: mcp (an OAuth access token whose audience
 	// is one of an issuer's mcp_audiences, §5.14). The API edge refuses it

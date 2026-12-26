@@ -1864,6 +1864,11 @@ type WhoAmI struct {
 	// ExpiresAt is when the presented credential stops working; absent for
 	// one that does not expire (the operator token).
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	// CreatedAt is when the presented credential was made; absent when
+	// the credential does not say (only an API token does). With
+	// ExpiresAt it gives the credential's life: the remote cell's operator
+	// renews its enrollment credential at 2/3 of it (#2300).
+	CreatedAt *time.Time `json:"created_at,omitempty"`
 }
 
 // WhoAmIPrincipal names who the caller is. ID is stable ("operator",

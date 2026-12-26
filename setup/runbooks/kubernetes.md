@@ -1387,6 +1387,80 @@ cert-manager to sign each server's certificate again, on the same key (a
 check that each server's certificate Secret holds the new one; to move one
 by hand: `cmctl renew -n <namespace> <server>-cert`.
 
+## AerolVMEnrollmentCredentialRenewalLate
+
+*BYOC remote cells (`cluster.orchestrator.remote`).*
+
+**What it means.** A remote cell's operator calls the control cell with
+its enrollment credential. That is an API token in the Secret
+`cluster.orchestrator.remote.enrollmentSecret`, or in
+`<cluster>-enrollment` once an enrollment token was traded for it. The
+credential ends. The operator renews it by itself once two thirds of its
+life have gone:
+
+1. It asks the control cell for the credential's successor. A retry gets
+   the same successor, so a crash or a failed write costs nothing.
+2. It writes the successor in the same Secret, under the key `token`. It
+   keeps the Secret's other keys.
+3. It uses the successor from its next pass. That first call makes the
+   control cell revoke the old credential.
+
+It takes the credential's times from the control cell, never from its own
+clock. This alert fires when less than a third of the life has been left
+for an hour: the renewal is failing.
+
+**Check.** The AerolCluster's `EnrollmentCredential` condition says why:
+`kubectl -n <namespace> get aerolcluster <cluster> -o jsonpath='{.status.conditions[?(@.type=="EnrollmentCredential")]}'`.
+The alert's `aerolcluster_namespace` and `aerolcluster` name the cluster.
+The condition and the events name the credential by its id (`tok_...`)
+only, never the token.
+
+| Reason | What it means | Fix |
+|---|---|---|
+| `RenewalRefused` | The control plane refused the renewal (`credential_renewal_refused`), or the credential is not one that may renew (`enrollment_credential_only`). The message has the code. The operator asks again at most once an hour. | Ask Aerol: the account may be closed or suspended. |
+| `RenewalFailing` | The call or the Secret write failed. The message has the error and the time of the next try (it waits 1 minute after a failure, doubling up to an hour). | Fix what the error names: the control cell out of reach, or the operator not allowed to write the Secret. |
+| `RenewalFailing`, "the credential Secret changed during the renewal" | Someone wrote another credential in the Secret during the renewal. The operator leaves a credential it did not write alone. | Nothing, if the new credential is the one you want. See the GitOps note below. |
+| `Refused` | The control cell no longer takes the credential. | See [AerolVMEnrollmentCredentialExpiring](#aerolvmenrollmentcredentialexpiring). |
+| `CannotRenew` (status Unknown) | The control cell does not say when the credential was made (it is older than this operator), so the operator cannot renew it. Only the page fires for it. | Upgrade the control cell, or ask Aerol for a new credential before this one ends. |
+
+Events on the AerolCluster: `EnrollmentCredentialRenewed`,
+`EnrollmentCredentialRenewalFailed`, `EnrollmentCredentialRenewalRefused`
+and `EnrollmentCredentialRefused`, each sent once for each state.
+
+**GitOps.** If a tool such as Argo CD or Flux syncs the credential Secret,
+it puts the old credential back after each renewal. Once the successor
+has been used, the old credential no longer works. Leave the Secret's
+data out of the tool's sync.
+
+## AerolVMEnrollmentCredentialExpiring
+
+*BYOC remote cells (`cluster.orchestrator.remote`).*
+
+**What it means.** The remote cell's enrollment credential ends within 7
+days, or the control cell already refused it. (Then the operator shows the
+time of the refusal as the credential's end.) Once the credential ends,
+the operator can no longer call the control cell: no upgrades, no
+certificate renewals and no new nodes, and every reconcile fails. A
+credential with a life under 21 days does not page while its renewal is
+still ahead.
+
+**Check.** The `EnrollmentCredential` condition, as in
+[AerolVMEnrollmentCredentialRenewalLate](#aerolvmenrollmentcredentialrenewallate).
+
+**Fix.**
+
+- **`RenewalRefused` or `RenewalFailing`.** Fix the cause as above. The
+  operator renews at its next try.
+- **`Refused`, or the credential has ended.** The control cell revoked
+  the credential, it ended, or another holder of a copy used its
+  successor first. Ask Aerol for a new enrollment credential. Put it in
+  the Secret the condition names, under the key `token`:
+  `kubectl -n <namespace> create secret generic <secret> --from-literal=token=<credential> --dry-run=client -o yaml | kubectl apply -f -`.
+  If the Secret has other keys (`<cluster>-enrollment` can hold
+  `ca.crt`), use `kubectl edit` instead and change `token` only. The
+  operator reads it at its next pass, and the condition goes back to
+  `Valid`.
+
 ## SandboxdEdgeCertExpiring
 
 The per-instance version of
