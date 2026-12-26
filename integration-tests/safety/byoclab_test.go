@@ -330,7 +330,7 @@ pod_done`)
 // s: up stops before it builds anything when another process listens on
 // one of the lab's ports, and names that port.
 func TestByocLabPortsFree(t *testing.T) {
-	names := []string{"A", "B", "EDGE", "VARS", "DEX", "POD"}
+	names := []string{"A", "B", "EDGE", "VARS", "DEX", "DEX2", "POD"}
 	taken := regexp.MustCompile(`port (\d+) on 127\.0\.0\.1 is already taken`)
 	for _, take := range append([]string{""}, names...) {
 		name := "all free"
@@ -689,23 +689,26 @@ func TestByocLabClusterOwner(t *testing.T) {
 }
 
 // q, r and t: a lab.sh process's EXIT trap takes off only the cut it put
-// on and deletes only the S1 and S2 it made; the files in the state folder
-// are every process's, so a logs run in a second terminal acts on none of
-// them. With BYOC_LAB_KEEP=1, podcut keeps S1 and S2, and says so.
+// on, puts back only the agent its agentcut took down, and deletes only
+// the S1 and S2 it made; the files in the state folder are every
+// process's, so a logs run in a second terminal acts on none of them. With BYOC_LAB_KEEP=1, podcut keeps S1 and S2, and says so.
 func TestByocLabCutAndPodcutSandboxesAreTheirMakers(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		keep     bool
-		body     string
-		cutOff   bool
-		deletes  []string
-		bounded  bool   // each delete bounded at 20 s (the trap's: a cut-off A must not hold the exit)
-		kept     string // in the output or lab.txt
-		filesGo  bool   // cut.on and podcut-sandboxes gone after
-		fileKept bool
+		name      string
+		keep      bool
+		body      string
+		cutOff    bool
+		agentBack bool // agent_back ran: the worker pod's image and the operator put back
+		deletes   []string
+		bounded   bool   // each delete bounded at 20 s (the trap's: a cut-off A must not hold the exit)
+		kept      string // in the output or lab.txt
+		filesGo   bool   // cut.on and podcut-sandboxes gone after
+		fileKept  bool
 	}{
-		{name: "another process's cut and sandboxes: left alone",
-			body: `echo reject >"$sd/cut.on"; echo "sb-1 sb-2" >"$sd/podcut-sandboxes"`, fileKept: true},
+		{name: "another process's cut, agent and sandboxes: left alone",
+			body: `echo reject >"$sd/cut.on"; echo "w-pod img deploy/op 1" >"$sd/agentcut.on"; echo "sb-1 sb-2" >"$sd/podcut-sandboxes"`, fileKept: true},
+		{name: "its own agentcut: the agent and the operator put back",
+			body: `agent_taken w-pod img deploy/op 1`, agentBack: true},
 		{name: "its own cut: taken off",
 			body: `node_ip() { echo 172.18.0.9; }; cut_on reject`, cutOff: true, filesGo: true},
 		{name: "its own sandboxes, a signal mid-podcut: deleted",
@@ -732,6 +735,12 @@ stop_forwards() { echo stop_forwards >>"$STUB_LOG"; }
 			// start: the forwards stop after it, or that one outlives the run.
 			if !strings.HasSuffix(calls, "\nstop_forwards\n") && calls != "stop_forwards\n" {
 				t.Errorf("the trap did not stop the port-forwards last:\n%s", calls)
+			}
+			if got := strings.Contains(calls, "patch pod w-pod") && strings.Contains(calls, "scale deploy/op --replicas=1"); got != tc.agentBack {
+				t.Errorf("agent_back ran = %v, want %v:\n%s", got, tc.agentBack, calls)
+			}
+			if _, err := os.Stat(filepath.Join(sd, "agentcut.on")); tc.agentBack && err == nil {
+				t.Errorf("agentcut.on left after its maker put the agent back")
 			}
 			if got := strings.Contains(calls, "-S BYOC-LAB"); got != tc.cutOff {
 				t.Errorf("cut_off ran = %v, want %v:\n%s", got, tc.cutOff, calls)

@@ -245,22 +245,27 @@ stop_forwards() {
   : >"$sd/pf.pids"
 }
 # What this process put on, for its EXIT trap to take off: cut_mine is
-# set by cut_on, podcut_ids by check_podcut. Only the process that made
-# them acts on them. <state-dir>/cut.on and podcut-sandboxes are seen by
-# every lab.sh on the same state folder, so a logs run in a second
-# terminal must not lift a cut, or delete S1 and S2, part way through a
-# podcut. A cut a killed run left on is for lab.sh <state-dir> uncut.
+# set by cut_on, agent_mine by check_agentcut, podcut_ids by
+# check_podcut. Only the process that made them acts on them.
+# <state-dir>/cut.on, agentcut.on and podcut-sandboxes are seen by every
+# lab.sh on the same state folder, so a logs run in a second terminal must
+# not lift a cut, put an agent back, or delete S1 and S2, part way
+# through a step. What a killed run left is for lab.sh <state-dir> uncut
+# and agentback.
 cut_mine=""
+agent_mine=""
 podcut_ids=""
 # A run that stops inside podcut must not leave B cut off from A, nor S1
-# and S2 running until down: every later step would fail, or count them,
-# for a reason no step names. The cut goes first: a delete through a B
-# gateway needs A. The port-forwards go last: the delete goes through
-# one, and one it starts must not outlive the run.
+# and S2 running until down, and one inside agentcut must not leave a
+# worker's agent down and B's operator stopped: every later step would
+# fail, or count them, for a reason no step names. The cut goes first: a
+# delete through a B gateway needs A. The port-forwards go last: the
+# delete goes through one, and one it starts must not outlive the run.
 # shellcheck disable=SC2329 # run by the EXIT trap
 on_exit() {
   local id
   [[ -z "$cut_mine" ]] || cut_off || echo "lab.sh: podcut's cut may still be on: run lab.sh $sd uncut" >&2
+  [[ -z "$agent_mine" ]] || agent_back || echo "lab.sh: agentcut's worker agent may still be down: run lab.sh $sd agentback" >&2
   if [[ -n "$podcut_ids" && "${BYOC_LAB_KEEP:-0}" == 1 ]]; then
     echo "lab.sh: kept podcut's sandboxes ($podcut_ids), as BYOC_LAB_KEEP=1 asks; down removes them" >&2
   elif [[ -n "$podcut_ids" ]]; then
@@ -268,7 +273,6 @@ on_exit() {
     rm -f "$sd/podcut-sandboxes"
   fi
   stop_forwards
-  [[ ! -e "$sd/agentcut.on" ]] || agent_back || echo "lab.sh: agentcut's worker agent may still be down: run lab.sh $sd agentback" >&2
 }
 trap on_exit EXIT
 
@@ -922,10 +926,10 @@ VALUES
 # at enroll with "Client sent an HTTP request to an HTTPS server".
 ports_free() {
   local p who
-  for p in "$port_a" "$port_b" "$port_edge" "$port_vars" "$port_dex" "$port_pod"; do
+  for p in "$port_a" "$port_b" "$port_edge" "$port_vars" "$port_dex" "$port_dex2" "$port_pod"; do
     (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null || continue
     who="$(lsof -nP -iTCP:"$p" -sTCP:LISTEN 2>/dev/null | awk 'NR == 2 {print $1 " (pid " $2 ")"}' || true)"
-    die "port $p on 127.0.0.1 is already taken${who:+ by $who}: stop it, or set BYOC_LAB_PORT_A, _B, _EDGE, _VARS, _DEX and _POD to free ports"
+    die "port $p on 127.0.0.1 is already taken${who:+ by $who}: stop it, or set BYOC_LAB_PORT_A, _B, _EDGE, _VARS, _DEX, _DEX2 and _POD to free ports"
   done
 }
 
@@ -2736,7 +2740,7 @@ check_agentcut() {
   fi
 
   # What agentback puts back, written before anything is taken away.
-  echo "$worker $img $op $n" >"$sd/agentcut.on"
+  agent_taken "$worker" "$img" "$op" "$n"
   rc=0
   kb -n "$NS" scale "$op" --replicas=0 >/dev/null || rc=1
   end=$((SECONDS + 90))
@@ -2886,6 +2890,15 @@ for c in s.get("containerStatuses", []):
         print("terminated", st.get("terminated", {}).get("reason", "-"))'
 }
 
+# agent_taken <worker pod> <agent image> <operator> <replicas>: notes
+# what agentcut is about to take away, for agent_back, in
+# <state-dir>/agentcut.on, and that this process took it (agent_mine), so
+# its EXIT trap puts it back and no other lab.sh's does.
+agent_taken() {
+  echo "$*" >"$sd/agentcut.on"
+  agent_mine=1
+}
+
 # agent_back: puts back what agentcut took away, read from
 # <state-dir>/agentcut.on: the worker pod's agent image, then B's operator
 # at its replicas. Safe to run with nothing taken away.
@@ -2897,6 +2910,7 @@ agent_back() {
   kb -n "$NS" scale "$op" --replicas="$n" >/dev/null || rc=1
   ((rc == 0)) || return 1
   rm -f "$sd/agentcut.on"
+  agent_mine=""
 }
 
 # down: both kind clusters and the forwarders, but only what this state
