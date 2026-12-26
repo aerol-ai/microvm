@@ -1001,8 +1001,10 @@ cluster:
       # older release. Empty here, the published chart of each release after
       # v0.8.0 uses its own release's value (a Chart.yaml annotation
       # release.yml writes) when cluster.version is empty or that release.
-      # Set it yourself for v0.8.0's chart or an older one, for a chart
-      # from a checkout, or when cluster.version names another release.
+      # Set here too, the later of the two is used then. Set it yourself
+      # for v0.8.0's chart or an older one, for a chart from a checkout, or
+      # when cluster.version names another release. Remove a floor you set
+      # by hand when you move to a chart after v0.8.0.
       # Empty, no upgrade starts, and a Warning event says why.
       upgradeFromMin: ""
       # A trial cell: one server, with caps on the sandbox placements and

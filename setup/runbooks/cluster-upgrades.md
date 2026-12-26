@@ -257,6 +257,8 @@ shows `servers only` or `data-plane only` under Settings):
    a `helm upgrade` to the new release's published chart sets it when
    `cluster.version` is empty or names that release: the chart carries its
    own release's value. v0.8.0's chart does not, so set it by hand there.
+   Remove a floor you set by hand when you move to a chart after v0.8.0.
+   Until you do, the chart uses the later of yours and its own.
    If it is empty, no upgrade starts, and the operator says why in an
    `UpgradeNotStarted` Warning event.
 2. Later, in the customer's window, Aerol's fleet manager moves the data
