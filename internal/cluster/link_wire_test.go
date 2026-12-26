@@ -433,6 +433,7 @@ func TestLinkRemoteCell(t *testing.T) {
 		t.Fatal("the orchestrator node does not gossip that it serves the link")
 	}
 	orchSeen := make(chan string, 16)
+	var gwDenyPolls atomic.Int32
 	orch.internalServer.SetExtraHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if placementFeedPath(r.URL.Path) {
 			// The gateway's own placement feed: not a call this test counts.
@@ -440,9 +441,20 @@ func TestLinkRemoteCell(t *testing.T) {
 			return
 		}
 		peer, _ := InternalPeerFromContext(r.Context())
-		select {
-		case orchSeen <- peer:
-		default:
+		switch r.URL.Path {
+		case "/v1/cluster/probe":
+			// Only the probes count. Each agent's background calls reach
+			// this handler too: the deny mirror polls the deny list at
+			// start and every denyMirrorInterval, and in a slow run a poll
+			// lands before the probes.
+			select {
+			case orchSeen <- peer:
+			default:
+			}
+		case PublicInternalDeniedNodesPath:
+			if peer == "gw-1" {
+				gwDenyPolls.Add(1)
+			}
 		}
 		_, _ = fmt.Fprintf(w, `{"served_by":"orch-1","peer":%q}`, peer)
 	}))
@@ -529,6 +541,11 @@ func TestLinkRemoteCell(t *testing.T) {
 	// The worker learns the orchestrator from the gateway's entry, and its
 	// calls reach orch-1 as itself.
 	linkWaitLong(t, "worker sees the orchestrator", func() bool { return len(w.controlPlaneMembers()) == 1 })
+	// A deny poll lands before the probes, as one did in a slow CI run: the
+	// probes must still be the only calls the loop reads.
+	polls := gwDenyPolls.Load()
+	gw.deny.kickPoll()
+	linkWaitLong(t, "the gateway's deny poll", func() bool { return gwDenyPolls.Load() > polls })
 	for _, a := range []*Agent{w, gw} {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		var out struct{ ServedBy, Peer string }
