@@ -88,9 +88,30 @@ func signFirst(t *testing.T, p *enrolltest.PKI, csr string, edit func(*x509.Cert
 	return p.SignBack(t, edit)
 }
 
-// handBack writes a sign-back into the first-issue Secret, as the
+// handBack is the enrollment service's hand-back: it sets c's role pins
+// to the sub-CA's key (the published CSR's) and the data-plane CA, then
+// writes the sign-back (handBackUnpinned).
+func handBack(t *testing.T, cl client.Client, c *v1.AerolCluster, back enrollwire.SignBack) {
+	t.Helper()
+	c.Spec.Security.ExternalCA.RolePins = pinsOf(t, cl, back)
+	handBackUnpinned(t, cl, back)
+}
+
+// pinsOf is the role pins of the published CSR's key and back's
+// data-plane CA, as CheckSubCA gives them.
+func pinsOf(t *testing.T, cl client.Client, back enrollwire.SignBack) *v1.RolePinsSpec {
+	t.Helper()
+	_, csr := publishedCSR(t, cl)
+	pins := &v1.RolePinsSpec{Orchestrator: []string{subcawire.KeyHash(csr.RawSubjectPublicKeyInfo)}}
+	if dp, err := subcawire.ParseChain(back.DataPlaneCA); err == nil {
+		pins.DataPlane = []string{subcawire.KeyHash(dp[0].RawSubjectPublicKeyInfo)}
+	}
+	return pins
+}
+
+// handBackUnpinned writes a sign-back into the first-issue Secret, as the
 // enrollment service does: a merge of its three keys.
-func handBack(t *testing.T, cl client.Client, back enrollwire.SignBack) {
+func handBackUnpinned(t *testing.T, cl client.Client, back enrollwire.SignBack) {
 	t.Helper()
 	m := maybeSecret(t, cl, issueSecret)
 	for k, v := range enrollwire.SubCAIssueData(back) {
@@ -177,7 +198,7 @@ func TestFirstSubCAIssue(t *testing.T) {
 	// The sign-back: installed beside the key, the root last.
 	p := enrolltest.NewPKI(t)
 	back := signFirst(t, p, raw, nil)
-	handBack(t, cl, back)
+	handBack(t, cl, c, back)
 	r.reconcileFirstSubCA(ctx, c)
 	s = maybeSecret(t, cl, subCASecretName)
 	chain, err := subcawire.ParseChain(string(s.Data[corev1.TLSCertKey]))
@@ -624,7 +645,7 @@ func TestFirstSubCAIssueInstallChecks(t *testing.T) {
 			r.reconcileFirstSubCA(ctx, c)
 			subCAEvents(r)
 			raw, _ := publishedCSR(t, cl)
-			handBack(t, cl, tc.back(t, enrolltest.NewPKI(t), raw))
+			handBack(t, cl, c, tc.back(t, enrolltest.NewPKI(t), raw))
 			r.reconcileFirstSubCA(ctx, c)
 			ev := subCAEvents(r)
 			installed := len(maybeSecret(t, cl, subCASecretName).Data[corev1.TLSCertKey]) > 0
@@ -670,7 +691,7 @@ func TestFirstSubCAIssueAndRenewalShareTheBuilder(t *testing.T) {
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: subCASecretName, Namespace: testNS}, Data: map[string][]byte{corev1.TLSPrivateKeyKey: pkcs8PEM(t, ed)}})
 	r.reconcileFirstSubCA(ctx, c)
 	first, _ := publishedCSR(t, cl)
-	handBack(t, cl, signFirst(t, enrolltest.NewPKI(t), first, nil))
+	handBack(t, cl, c, signFirst(t, enrolltest.NewPKI(t), first, nil))
 	r.reconcileFirstSubCA(ctx, c)
 	chain, err := subcawire.ParseChain(string(maybeSecret(t, cl, subCASecretName).Data[corev1.TLSCertKey]))
 	if err != nil {
@@ -697,7 +718,10 @@ func TestFirstSubCAIssueAndRenewalShareTheBuilder(t *testing.T) {
 // and server 0 waits for its certificate.
 func TestFirstSubCAIssueInThePass(t *testing.T) {
 	c := cellCluster()
-	r, _, cl := clusterRig(t, c, caIssuer(subCASecretName))
+	r, api, cl := clusterRig(t, c, caIssuer(subCASecretName))
+	// Server 0 does not answer: it cannot start before the sub-CA signs
+	// its certificate.
+	api.ready = false
 	for range 2 {
 		reconcileCluster(t, r)
 	}
@@ -706,6 +730,41 @@ func TestFirstSubCAIssueInThePass(t *testing.T) {
 	}
 	if nodes := nodesByRole(t, cl); len(nodes[v1.RoleServer]) != 1 {
 		t.Fatalf("servers = %v", nodes[v1.RoleServer])
+	}
+
+	// The enrollment service sets the role pins, then hands back. The
+	// passes between run with pins that name a sub-CA not yet installed:
+	// nothing in them waits for the sub-CA or checks it against the pins,
+	// and the pins reach the nodes' file. The next pass installs.
+	ctx := context.Background()
+	raw, _ := publishedCSR(t, cl)
+	back := signFirst(t, enrolltest.NewPKI(t), raw, nil)
+	cur := reconcileCluster(t, r)
+	cur.Spec.Security.ExternalCA.RolePins = pinsOf(t, cl, back)
+	if err := cl.Update(ctx, cur); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		reconcileCluster(t, r)
+	}
+	if len(maybeSecret(t, cl, subCASecretName).Data[corev1.TLSCertKey]) != 0 {
+		t.Fatal("installed with no sign-back")
+	}
+	var pins corev1.ConfigMap
+	if err := cl.Get(ctx, client.ObjectKey{Namespace: testNS, Name: CAPinsConfigMap("prod")}, &pins); err != nil ||
+		!strings.Contains(pins.Data[CAPinsKey], cur.Spec.Security.ExternalCA.RolePins.Orchestrator[0]) {
+		t.Fatalf("the pins file: %v %q", err, pins.Data[CAPinsKey])
+	}
+	if why := refuseSpec(cur); why != "" {
+		t.Fatalf("the cell with its pins set is refused: %s", why)
+	}
+	if nodes := nodesByRole(t, cl); len(nodes[v1.RoleServer]) == 0 {
+		t.Fatal("no server with the pins set")
+	}
+	handBackUnpinned(t, cl, back)
+	reconcileCluster(t, r)
+	if len(maybeSecret(t, cl, subCASecretName).Data[corev1.TLSCertKey]) == 0 {
+		t.Fatal("not installed in the pass after the hand-back")
 	}
 }
 
@@ -856,7 +915,7 @@ func TestFirstSubCAIssueErrors(t *testing.T) {
 			t.Fatal(err)
 		}
 		raw, _ := publishedCSR(t, base)
-		handBack(t, base, signFirst(t, enrolltest.NewPKI(t), raw, nil))
+		handBack(t, base, c, signFirst(t, enrolltest.NewPKI(t), raw, nil))
 		subCAEvents(r)
 		r.Client = interceptor.NewClient(base.(client.WithWatch), writeFails(subCASecretName, down))
 		if err := r.issueSubCA(ctx, c); !errors.Is(err, down) {
@@ -873,6 +932,180 @@ func TestFirstSubCAIssueErrors(t *testing.T) {
 			t.Fatal("not installed once the API was back")
 		}
 	})
+
+	// The key in the Secret changes between the read and the install's
+	// write (a person put another key back): the write fails on the
+	// Secret's version, and no sub-CA is installed beside a key it is not
+	// on.
+	t.Run("the key changes before the install's write", func(t *testing.T) {
+		c := cellCluster()
+		key := newECKey(t)
+		base := newFakeClient(t, c, caIssuer(subCASecretName), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: subCASecretName, Namespace: testNS}, Data: map[string][]byte{corev1.TLSPrivateKeyKey: pkcs8PEM(t, key)}})
+		r := &ClusterReconciler{Client: base, Scheme: base.Scheme(), Recorder: record.NewFakeRecorder(100), Now: time.Now}
+		if err := r.issueSubCA(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := publishedCSR(t, base)
+		handBack(t, base, c, signFirst(t, enrolltest.NewPKI(t), raw, nil))
+		subCAEvents(r)
+		other := pkcs8PEM(t, newECKey(t))
+		r.Client = interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if obj.GetName() == subCASecretName {
+				s := maybeSecret(t, cl, subCASecretName)
+				s.Data[corev1.TLSPrivateKeyKey] = other
+				if err := cl.Update(ctx, s); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return cl.Update(ctx, obj, opts...)
+		}})
+		if err := r.issueSubCA(ctx, c); !apierrors.IsConflict(err) {
+			t.Fatalf("err = %v, want a conflict", err)
+		}
+		s := maybeSecret(t, base, subCASecretName)
+		if len(s.Data[corev1.TLSCertKey]) != 0 || !bytes.Equal(s.Data[corev1.TLSPrivateKeyKey], other) || len(subCAEvents(r)) != 0 {
+			t.Fatal("installed beside a key the sub-CA is not on, or the key put back was lost")
+		}
+	})
+}
+
+// The sub-CA is installed only once the cell's role pins name both its
+// CAs: the sub-CA under orchestrator and the data-plane CA under
+// dataPlane. Any sign-back under any root passes CheckSubCA; with no pins
+// a node runs no role check, so a sign-back whose CAs no one pinned must
+// never become the servers' CA. One event names the pins it waits for.
+func TestFirstSubCAIssueWaitsForThePins(t *testing.T) {
+	ctx := context.Background()
+	other := func(b byte) string { return "sha256:" + strings.Repeat(string(b), 64) }
+	for _, tc := range []struct {
+		name string
+		pins func(want *v1.RolePinsSpec) *v1.RolePinsSpec
+		ok   bool
+	}{
+		{name: "no pins", pins: func(*v1.RolePinsSpec) *v1.RolePinsSpec { return nil }},
+		{name: "pins that name other CAs", pins: func(*v1.RolePinsSpec) *v1.RolePinsSpec {
+			return &v1.RolePinsSpec{Orchestrator: []string{other('a')}, DataPlane: []string{other('b')}}
+		}},
+		{name: "the sub-CA pinned, not the data-plane CA", pins: func(w *v1.RolePinsSpec) *v1.RolePinsSpec {
+			return &v1.RolePinsSpec{Orchestrator: w.Orchestrator, DataPlane: []string{other('b')}}
+		}},
+		{name: "the data-plane CA pinned, not the sub-CA", pins: func(w *v1.RolePinsSpec) *v1.RolePinsSpec {
+			return &v1.RolePinsSpec{Orchestrator: []string{other('a')}, DataPlane: w.DataPlane}
+		}},
+		{name: "each on the other's list", pins: func(w *v1.RolePinsSpec) *v1.RolePinsSpec {
+			return &v1.RolePinsSpec{Orchestrator: w.DataPlane, DataPlane: w.Orchestrator}
+		}},
+		{name: "both pinned, among others", pins: func(w *v1.RolePinsSpec) *v1.RolePinsSpec {
+			return &v1.RolePinsSpec{Orchestrator: []string{other('a'), w.Orchestrator[0]}, DataPlane: []string{w.DataPlane[0], other('b')}}
+		}, ok: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := cellCluster()
+			r, _, cl := clusterRig(t, c, caIssuer(subCASecretName))
+			r.reconcileFirstSubCA(ctx, c)
+			subCAEvents(r)
+			raw, _ := publishedCSR(t, cl)
+			back := signFirst(t, enrolltest.NewPKI(t), raw, nil) // a root nothing else names
+			want := pinsOf(t, cl, back)
+			c.Spec.Security.ExternalCA.RolePins = tc.pins(want)
+			handBackUnpinned(t, cl, back)
+			for range 2 {
+				r.reconcileFirstSubCA(ctx, c)
+			}
+			ev := subCAEvents(r)
+			installed := len(maybeSecret(t, cl, subCASecretName).Data[corev1.TLSCertKey]) > 0
+			if tc.ok {
+				if !installed || len(ev) != 1 || !strings.Contains(ev[0], "Normal SubCAIssued") {
+					t.Fatalf("installed %v, events %v; want installed", installed, ev)
+				}
+				return
+			}
+			if installed || len(ev) != 1 || !strings.Contains(ev[0], "Warning SubCAIssueWaits") ||
+				!strings.Contains(ev[0], want.Orchestrator[0]+" under orchestrator") || !strings.Contains(ev[0], want.DataPlane[0]+" under dataPlane") {
+				t.Fatalf("installed %v, events %v; want one wait naming both pins", installed, ev)
+			}
+			// The enrollment service sets the pins: the next pass installs.
+			c.Spec.Security.ExternalCA.RolePins = want
+			r.reconcileFirstSubCA(ctx, c)
+			if len(maybeSecret(t, cl, subCASecretName).Data[corev1.TLSCertKey]) == 0 {
+				t.Fatal("not installed once the pins name both CAs")
+			}
+		})
+	}
+}
+
+// Through an intermediate: tls.crt is the sub-CA, the intermediate, then
+// the root; ca.crt is the root, the chain's anchor, never the CA just
+// above the sub-CA.
+func TestFirstSubCAIssueThroughAnIntermediate(t *testing.T) {
+	ctx := context.Background()
+	c := cellCluster()
+	r, _, cl := clusterRig(t, c, caIssuer(subCASecretName))
+	r.reconcileFirstSubCA(ctx, c)
+	subCAEvents(r)
+	raw, csr := publishedCSR(t, cl)
+	p := enrolltest.NewPKI(t)
+	ikey := enrolltest.Key(t)
+	now := time.Now()
+	mid := enrolltest.Sign(t, &x509.Certificate{
+		SerialNumber: big.NewInt(9), Subject: pkix.Name{CommonName: "customer issuing CA"},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(5 * 365 * 24 * time.Hour),
+		IsCA: true, BasicConstraintsValid: true, MaxPathLen: 1, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}, p.Root, ikey.Public(), p.RootKey)
+	tmpl := enrolltest.Limits()
+	tmpl.SerialNumber, tmpl.Subject = big.NewInt(10), csr.Subject
+	tmpl.NotBefore, tmpl.NotAfter = now.Add(-time.Hour), now.Add(365*24*time.Hour)
+	sub := enrolltest.Sign(t, tmpl, mid, csr.PublicKey, ikey)
+	back := enrollwire.SignBack{Certificate: enrolltest.PEM(sub), Chain: enrolltest.PEM(mid, p.Root), DataPlaneCA: enrolltest.PEM(p.DataPlane)}
+	if _, err := enrollwire.CheckSubCA(raw, back, now); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	handBack(t, cl, c, back)
+	r.reconcileFirstSubCA(ctx, c)
+	s := maybeSecret(t, cl, subCASecretName)
+	if got, want := string(s.Data[corev1.TLSCertKey]), enrolltest.PEM(sub, mid, p.Root); got != want {
+		t.Fatalf("tls.crt is not the sub-CA, the intermediate, then the root")
+	}
+	if string(s.Data["ca.crt"]) != enrolltest.PEM(p.Root) {
+		t.Fatal("ca.crt is not the root")
+	}
+	if ev := subCAEvents(r); len(ev) != 1 || !strings.Contains(ev[0], "SubCAIssued") {
+		t.Fatalf("events %v", ev)
+	}
+}
+
+// Each sign-back refused gets its own event: the same one again tells
+// nothing, another one tells again.
+func TestFirstSubCAIssueRefusesEachSignBack(t *testing.T) {
+	ctx := context.Background()
+	c := cellCluster()
+	r, _, cl := clusterRig(t, c, caIssuer(subCASecretName))
+	r.reconcileFirstSubCA(ctx, c)
+	subCAEvents(r)
+	raw, _ := publishedCSR(t, cl)
+	wide := func(c *x509.Certificate) { c.MaxPathLen, c.MaxPathLenZero = 1, false }
+	for i, step := range []struct {
+		back   enrollwire.SignBack
+		events int
+	}{
+		{signFirst(t, enrolltest.NewPKI(t), raw, wide), 1},
+		{enrollwire.SignBack{}, 0}, // the same again: set below
+		{signFirst(t, enrolltest.NewPKI(t), raw, wide), 1},
+	} {
+		if i == 1 {
+			r.reconcileFirstSubCA(ctx, c)
+		} else {
+			handBack(t, cl, c, step.back)
+			r.reconcileFirstSubCA(ctx, c)
+		}
+		ev := subCAEvents(r)
+		if len(ev) != step.events || (step.events == 1 && !strings.Contains(ev[0], "Warning SubCAIssueRefused")) {
+			t.Fatalf("step %d: events %v, want %d refusal", i, ev, step.events)
+		}
+	}
+	if len(maybeSecret(t, cl, subCASecretName).Data[corev1.TLSCertKey]) != 0 {
+		t.Fatal("a refused sign-back was installed")
+	}
 }
 
 // TestFirstSubCAIssueIntoItsOwnSecret: a first-issue Secret of the cell's
@@ -902,6 +1135,18 @@ func TestSubCACommonName(t *testing.T) {
 	c := cellCluster()
 	if got := subCACommonName(c); got != "orchestrator sub-CA "+testNS {
 		t.Fatalf("got %q", got)
+	}
+	// "orchestrator sub-CA " is 20 bytes: a 44-byte namespace makes a
+	// 64-byte name, the most a common name holds; 45 is one too many.
+	at := strings.Repeat("n", 44)
+	c.Namespace = at
+	if got := subCACommonName(c); got != "orchestrator sub-CA "+at || len(got) != subCAIssueCN {
+		t.Fatalf("got %q (%d bytes), want the whole name at %d", got, len(got), subCAIssueCN)
+	}
+	over := strings.Repeat("n", 45)
+	c.Namespace = over
+	if got := subCACommonName(c); got != over {
+		t.Fatalf("got %q, want the namespace alone past %d bytes", got, subCAIssueCN)
 	}
 	long := strings.Repeat("n", 63)
 	c.Namespace = long

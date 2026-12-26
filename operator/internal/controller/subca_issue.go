@@ -365,6 +365,13 @@ func (r *ClusterReconciler) checkPublishedCSR(c *v1.AerolCluster, keySecret stri
 // the root. cert-manager's CA issuer sends that chain with every server
 // certificate, and its last certificate is their ca.crt. A sign-back
 // refused is not installed, and an event says why.
+//
+// It installs only once the cell's role pins name both CAs of the
+// sign-back: the sub-CA under orchestrator and the data-plane CA under
+// dataPlane. CheckSubCA checks the chain's shape, not whose root it is,
+// and a node with no pins runs no role check (internal/cluster
+// ca_pins.go): any CA under that root could then sign a server. The
+// enrollment service sets the pins, then writes the sign-back.
 func (r *ClusterReconciler) installFirstSubCA(ctx context.Context, c *v1.AerolCluster, s *corev1.Secret, key crypto.Signer, m *corev1.Secret, back enrollwire.SignBack) error {
 	sub, err := enrollwire.CheckSubCA(string(m.Data[enrollwire.SubCAIssueCSRKey]), back, r.now())
 	if err == nil && !samePublicKey(key, sub.Certificate) {
@@ -381,6 +388,12 @@ func (r *ClusterReconciler) installFirstSubCA(ctx context.Context, c *v1.AerolCl
 		// subcawire.ClockSkew). Installed now, the servers would be
 		// signed under a CA whose chains fail until it starts.
 		log.FromContext(ctx).Info("the signed sub-CA starts later; installing it then", "notBefore", sub.Certificate.NotBefore)
+		return nil
+	}
+	if p := rolePins(c); p == nil || !pinned(p.Orchestrator, sub.OrchestratorPin) || !pinned(p.DataPlane, sub.DataPlanePin) {
+		r.subCAEvent(c, "issue-waits/"+sub.OrchestratorPin+"/"+sub.DataPlanePin, corev1.EventTypeWarning, "SubCAIssueWaits", fmt.Sprintf(
+			"the signed orchestrator sub-CA in Secret %s waits for the cell's role pins: it is installed once security.externalCA.rolePins lists %s under orchestrator and %s under dataPlane. The enrollment service sets them before it hands the sub-CA back; a sign-back whose CAs no one pinned is never installed",
+			m.Name, sub.OrchestratorPin, sub.DataPlanePin))
 		return nil
 	}
 	s = s.DeepCopy()

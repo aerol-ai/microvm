@@ -450,7 +450,7 @@ var supportEventReasons = supportWords(
 	"SubCANodeCertsReissued", "SubCARenewalByHand", "SubCARenewalMoved", "SubCARenewalNeedsSigning", "SubCARenewalOvertaken",
 	"SubCARenewalRefused", "SubCARenewalRequested", "SubCARenewalSigned", "SubCARenewalWaits", "SubCARenewed",
 	// The sub-CA's first issue on a control-only cell (subca_issue.go).
-	"SubCAIssueByHand", "SubCAIssueCSRPublished", "SubCAIssueKeyMade", "SubCAIssueRefused", "SubCAIssued",
+	"SubCAIssueByHand", "SubCAIssueCSRPublished", "SubCAIssueKeyMade", "SubCAIssueRefused", "SubCAIssueWaits", "SubCAIssued",
 	// The enrollment token's trade (enroll.go).
 	"EnrollmentFailing", "EnrollmentRefused", "EnrollmentTokenIgnored", "SubCAEnrollmentNeedsSigning",
 	"SubCAEnrollmentSigned", "SubCAEnrollmentWaits",
