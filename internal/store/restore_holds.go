@@ -296,10 +296,13 @@ func (s *Store) ReleaseRestoreHolds(ctx context.Context, generation string, rele
 
 // ReleaseRestoreHoldsHeldAs is ReleaseRestoreHolds for holds that still
 // carry the reason heldAs (#2296). It is for a caller whose proof rests on
-// that reason: the unproven-hold recheck ends only an unproven hold. A
-// hold's reason can change after the caller read it, with no lifecycle
-// lock (a reset's confirm writes every open hold as pending), and the
-// release then ends nothing.
+// that reason: the unproven-hold recheck ends only an unproven hold. If a
+// hold's reason changed after the caller read it, the release ends
+// nothing. In sandboxd nothing changes an open hold's reason under the
+// same generation: SetRestoreHoldReasons writes only on pending holds
+// (#2324), and the cluster never confirms the id it holds again. So this
+// match is a backstop. ConfirmCellGenerationReset called again with the
+// same id, as the tests do, is the one way to reach it.
 func (s *Store) ReleaseRestoreHoldsHeldAs(ctx context.Context, generation, heldAs string, release map[string]string) (int, error) {
 	if strings.TrimSpace(heldAs) == "" {
 		return 0, errors.New("release restore holds: the reason the holds must carry is required")

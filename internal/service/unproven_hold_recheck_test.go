@@ -381,13 +381,15 @@ func TestClosePlacedUnprovenHoldRechecksUnderTheLock(t *testing.T) {
 	}
 }
 
-// TestClosePlacedUnprovenHoldLeavesAHoldGivenAnotherReason is #2296: a
-// hold's reason can change with no lifecycle lock. A reset's confirm,
-// retried under the same cell id, writes every open hold as pending. A
-// write that lands after the close's re-read under the lock and before
-// its release leaves the hold open, held, with the new reason, and counts
-// no placed_same_incarnation release. The next close leaves it too: it is
-// no longer an unproven hold.
+// TestClosePlacedUnprovenHoldLeavesAHoldGivenAnotherReason is #2296's
+// backstop: the close's release matches the reason. sandboxd never changes
+// an open hold's reason under the same cell id (#2345), so the test does
+// it by calling the store's ConfirmCellGenerationReset again under that
+// id, which writes every open hold as pending. A write that lands after
+// the close's re-read under the lock and before its release leaves the
+// hold open, held, with the new reason, and counts no
+// placed_same_incarnation release. The next close leaves it too: it is no
+// longer an unproven hold.
 func TestClosePlacedUnprovenHoldLeavesAHoldGivenAnotherReason(t *testing.T) {
 	ctx := context.Background()
 	svc, st, rt, c := newRecheckHarness(t, "sb-1")
@@ -472,7 +474,8 @@ func TestRecheckUnprovenHoldsRereadsAfterTheStrictRead(t *testing.T) {
 		both bool
 	}{
 		{
-			// Retried under the same cell id: it writes every open hold.
+			// The store's confirm called again under the same cell id, a
+			// test-only path (#2345): it writes every open hold.
 			name: "a reset's confirm writes it as pending",
 			step: func(ctx context.Context, st *store.Store) error {
 				_, err := st.ConfirmCellGenerationReset(ctx, genB, "none", time.Now(), store.CellGenerationReset{Hold: true})

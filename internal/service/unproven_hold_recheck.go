@@ -39,12 +39,14 @@ import (
 // holds still is this node's own state, the hold and the row, and the
 // close reads both again under it, after the strict read. A step that ran
 // in between and changed the hold (a delete closes it in the transaction
-// that deletes the row; a reset's confirm writes it again as pending; the
-// admin's keep or delete ends it; the release pass writes another reason
-// on it) is seen, and the close leaves the hold. The keep and the reason
-// write take no lifecycle lock, so either can also land after the re-read
-// under it: the release then matches the hold's state, cell id and reason
-// (#2296), and ends nothing.
+// that deletes the row; a reset's confirm writes it again as pending under
+// a new cell id; the admin's keep or delete ends it) is seen, and the
+// close leaves the hold. The keep and a reset's confirm take no lifecycle
+// lock, so either can also land after the re-read under it: the release
+// then matches the hold's state and cell id, and ends nothing. It matches
+// the reason too (#2296), as a backstop: the release pass writes its
+// reasons only on pending holds (#2324), so no step in sandboxd changes an
+// unproven hold's reason under the same cell id (#2345).
 // A step that failed half way left the hold and the row as they were, and
 // the release rests on a strict read that was true when it was taken: the
 // same as a cell change that lands just after a read under the lock. The
@@ -208,15 +210,18 @@ func (s *Service) closePlacedUnprovenHold(ctx context.Context, gen string, h sto
 	if !placesCopy(strict, s.Cluster().SelfNodeID(), h.IncarnationID) {
 		return false, nil
 	}
-	// Two steps can change the hold since the re-read, as neither takes the
-	// lifecycle lock: the admin's keep may have ended it, and a reset's
-	// confirm, retried under the same cell id, may have written it as
-	// pending. (The release pass writes its reasons only on pending holds,
-	// #2324, so it never turns this one.) So the release matches the
-	// reason too (#2296): it ends only a hold that is still unproven, and
-	// otherwise finds nothing and counts nothing. A hold with another
-	// reason is not the hold the re-read checked; the pass that owns that
-	// reason decides it.
+	// The hold can change since the re-read, as no step below takes the
+	// lifecycle lock. The admin's keep may have ended it, and a reset's
+	// confirm may have written it as pending under a new cell id; the
+	// release matches gen, so it then finds nothing. No step in sandboxd
+	// changes an open hold's reason under gen itself: the release pass
+	// writes its reasons only on pending holds (#2324), and a reset's
+	// confirm never reaches the store under the id the node holds
+	// (nodeCellGeneration.confirmWith returns first). The release still
+	// matches the reason (#2296), as a backstop: it ends only a hold that
+	// is still unproven, and otherwise finds nothing and counts nothing.
+	// The tests reach it by calling the store's ConfirmCellGenerationReset
+	// again under the same id.
 	n, err := s.store.ReleaseRestoreHoldsHeldAs(ctx, gen, store.RestoreHoldUnproven, map[string]string{h.SandboxID: store.RestoreHoldReleasedPlaced})
 	if err != nil || n == 0 {
 		return false, err
