@@ -502,17 +502,29 @@ spec:
         annotations:
           {{- toYaml . | nindent 10 }}
         {{- end }}
-      {{- /* The floor: the value set, else the published chart's own
-      release's (its aerolvm.io/upgrade-from-min annotation, which
-      release.yml writes), but only when the cell runs that release. .Chart
-      is always the chart being installed, even with --reuse-values, which
-      keeps an older chart's values. For any other version nothing renders,
-      and the operator starts no upgrade (UpgradeNotStarted): the leader has
-      no other floor, and a wrong one lets servers start beside workers they
-      cannot run beside. */}}
-      {{- $floor := .Values.cluster.orchestrator.controlOnly.upgradeFromMin }}
-      {{- if and (not $floor) (eq (toString (.Values.cluster.version | default .Chart.AppVersion)) (toString .Chart.AppVersion)) }}
-      {{- $floor = index (.Chart.Annotations | default dict) "aerolvm.io/upgrade-from-min" }}
+      {{- /* The floor. When the cell runs the published chart's own release,
+      the stricter of the value set and that release's (its
+      aerolvm.io/upgrade-from-min annotation, which release.yml writes): a
+      floor set by hand for v0.8.0's chart would otherwise win over every
+      later release's, even a higher one. A higher floor set only fails
+      closed. Two versions are compared only when both are vMAJOR.MINOR.PATCH
+      (the leader refuses any other floor). .Chart is always the chart being
+      installed, even with --reuse-values, which keeps an older chart's
+      values. For any other version, only the value set: with none, the
+      operator starts no upgrade (UpgradeNotStarted), since the leader has
+      no other floor, and a wrong one lets servers start beside workers
+      they cannot run beside. */}}
+      {{- $floor := toString (.Values.cluster.orchestrator.controlOnly.upgradeFromMin | default "") }}
+      {{- if eq (toString (.Values.cluster.version | default .Chart.AppVersion)) (toString .Chart.AppVersion) }}
+      {{- $own := index (.Chart.Annotations | default dict) "aerolvm.io/upgrade-from-min" | default "" }}
+      {{- $ver := "^v[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z.-]+)?$" }}
+      {{- if not $floor }}
+      {{- $floor = $own }}
+      {{- else if and (regexMatch $ver $floor) (regexMatch $ver $own) }}
+      {{- if gt ((semver $own).Compare (semver $floor)) 0 }}
+      {{- $floor = $own }}
+      {{- end }}
+      {{- end }}
       {{- end }}
       {{- with $floor }}
       upgradeFromMin: {{ . | quote }}
