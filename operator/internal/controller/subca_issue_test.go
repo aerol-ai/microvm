@@ -1032,6 +1032,38 @@ func TestFirstSubCAIssueWaitsForThePins(t *testing.T) {
 			}
 		})
 	}
+
+	// A second sign-back, under another root and another data-plane CA,
+	// while the cell still waits: it gets a wait of its own, naming its
+	// own pins, so the person sees what the cell waits for now (#2316).
+	// The pins then set are the second's, and it is the one installed.
+	t.Run("a second sign-back with other pins", func(t *testing.T) {
+		c := cellCluster()
+		r, _, cl := clusterRig(t, c, caIssuer(subCASecretName))
+		r.reconcileFirstSubCA(ctx, c)
+		subCAEvents(r)
+		raw, _ := publishedCSR(t, cl)
+		var root *x509.Certificate
+		for i, name := range []string{"first", "second"} {
+			p := enrolltest.NewPKI(t)
+			back := signFirst(t, p, raw, nil)
+			want := pinsOf(t, cl, back)
+			handBackUnpinned(t, cl, back)
+			for range 2 {
+				r.reconcileFirstSubCA(ctx, c)
+			}
+			ev := subCAEvents(r)
+			if len(maybeSecret(t, cl, subCASecretName).Data[corev1.TLSCertKey]) > 0 || len(ev) != 1 ||
+				!strings.Contains(ev[0], "Warning SubCAIssueWaits") || !strings.Contains(ev[0], want.DataPlane[0]+" under dataPlane") {
+				t.Fatalf("the %s sign-back (%d): events %v; want one wait naming %s", name, i, ev, want.DataPlane[0])
+			}
+			c.Spec.Security.ExternalCA.RolePins, root = want, p.Root
+		}
+		r.reconcileFirstSubCA(ctx, c)
+		if got := string(maybeSecret(t, cl, subCASecretName).Data["ca.crt"]); got != enrolltest.PEM(root) {
+			t.Fatal("the second sign-back is not the one installed under its pins")
+		}
+	})
 }
 
 // Through an intermediate: tls.crt is the sub-CA, the intermediate, then
