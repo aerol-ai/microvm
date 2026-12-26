@@ -188,13 +188,36 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return ctrl.Result{}, err
 		}
 	}
+	// The checks below read the cell's nodes; listed once, only if one of
+	// them runs.
+	var nodes []v1.AerolNode
+	nodesRead := false
+	readNodes := func() error {
+		if nodesRead {
+			return nil
+		}
+		var err error
+		nodes, err = listNodes(ctx, r.Client, &c)
+		nodesRead = err == nil
+		return err
+	}
 	if why == "" && trialOf(&c) != nil {
 		// servers.count 3 to 1: a trial on a cell with more servers.
-		nodes, err := listNodes(ctx, r.Client, &c)
-		if err != nil {
+		if err := readNodes(); err != nil {
 			return ctrl.Result{}, err
 		}
 		why = refuseTrialServers(&c, nodes)
+	}
+	if controlOnly(&c) {
+		// On every pass, refused or not: the record is what the server
+		// pods are made with (sharedRing), so it is taken at the first
+		// pass, not at the first pass with no other refusal.
+		if err := readNodes(); err != nil {
+			return ctrl.Result{}, err
+		}
+		if ring := syncSharedRing(&c, nodes); why == "" && ring != "" {
+			why, reason = ring, "SharedRingChanged"
+		}
 	}
 	if why == "" && !meta.IsStatusConditionTrue(c.Status.Conditions, CondBootstrapped) {
 		// The webhook refuses these names at create; this holds when it
@@ -205,8 +228,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		// was lost (a restore) or a pool added before server 0 answered
 		// also leaves unset, and a refusal then would stop a running
 		// cluster's reconcile until someone renamed it.
-		nodes, err := listNodes(ctx, r.Client, &c)
-		if err != nil {
+		if err := readNodes(); err != nil {
 			return ctrl.Result{}, err
 		}
 		if len(nodes) == 0 {

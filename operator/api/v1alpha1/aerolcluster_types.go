@@ -499,6 +499,14 @@ type AerolClusterStatus struct {
 	// started, the operator gives the nodes no other ring.
 	// +optional
 	DataRing *DataRingStatus `json:"dataRing,omitempty"`
+	// InsecureSharedRing is whether a control-only cell's servers keep one
+	// shared key ring (the lab annotation aerolvm.io/insecure-shared-ring).
+	// It follows the annotation until the cell starts and is kept after:
+	// a later change of the annotation is refused, since the servers,
+	// restarted one at a time, would hold different key rings. A server
+	// pod is made with the ring recorded here.
+	// +optional
+	InsecureSharedRing *bool `json:"insecureSharedRing,omitempty"`
 	// CellLimitsRoll is the last server pod the operator ended because its
 	// cell limits (orchestrator.controlOnly.trial), or its edge or fleet
 	// settings, differed from the spec. A pod made again that still

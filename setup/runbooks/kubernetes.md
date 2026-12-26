@@ -1777,7 +1777,7 @@ The other alerts the plan names wait on work still being built: see
 | The cell was restored from a backup | [backup-restore.md](backup-restore.md#after-a-control-cell-restore-re-apply-revocations) |
 | A trial becomes paid | [Trial to paid](#trial-to-paid) |
 | A trial's caps change, or its restart waits | [Change a trial's caps](#change-a-trials-caps) |
-| The cell's edge or fleet settings change | [Change the edge or fleet settings](#change-the-edge-or-fleet-settings) |
+| The cell's link, edge or fleet settings change, or its shared-ring switch | [Change the link, edge or fleet settings](#change-the-link-edge-or-fleet-settings) |
 | A trial ends | [Trial end](#trial-end) |
 | The edge certificate hits the CA's limit | [The certificate limit](#the-certificate-limit) |
 | A zone is lost | [A lost zone on a remote install](#a-lost-zone-on-a-remote-install) |
@@ -1842,10 +1842,12 @@ settings with `kubectl get pod <cluster>-server-0 -o yaml`. Fix what
 sets them, then delete the pod. The operator makes it again with the
 spec's caps.
 
-### Change the edge or fleet settings
+### Change the link, edge or fleet settings
 
 A control cell's servers also read these settings only when they start:
 
+- the link endpoints: `linkEndpoints`, which the servers send to each
+  remote gateway in its join answer;
 - the edge settings: `edgeDomain`, `edgeDeny` and `edgeHostZones`;
 - the fleet ticket settings: `fleet.cellID`, `fleet.ticketKey` and
   `fleet.ticketKeyNext`.
@@ -1872,6 +1874,29 @@ its `observedGeneration` equal to the AerolCluster's
 Right after the edit, the condition can still say `True` for the old
 spec. See
 [byoc-fleet-tickets.md](byoc-fleet-tickets.md).
+
+A cell that already runs with `linkEndpoints` restarts nothing when the
+operator is upgraded to one that compares them: its servers already
+have them. `CellLimitsInSync` then shows `True` on that cell, where it
+was not set before.
+
+The lab switch for one shared key ring
+(`controlOnly.insecureSharedRing`, the annotation
+`aerolvm.io/insecure-shared-ring`) is different. It decides which key
+ring the servers hold, and servers restarted one at a time would hold
+different rings. So the operator records it when the cell first starts
+(`status.insecureSharedRing`) and refuses a later change: the
+AerolCluster says `Refused` with reason `SharedRingChanged`, and no
+server is restarted. Put the setting back as it was. A cell keeps the
+ring it started with: a server pod made again, after a lost node for
+example, gets the recorded ring, not the changed annotation.
+
+To really use the other ring, make a new cell: a new AerolCluster with
+the setting you want. A cell that has started never counts as not
+started again: its `Bootstrapped` condition stays `True`.
+A cell that started with the shared ring is also refused if the chart
+turns on enterprise mode, even with the annotation taken off, since its
+servers are still made with the shared ring.
 
 ### Trial end
 

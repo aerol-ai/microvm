@@ -284,6 +284,9 @@ type ControlOnlySpec struct {
 	// dial to reach the link Service (a load balancer's name, a
 	// port-forward). The servers send them in a remote join's answer.
 	// Empty: remote gateways get them from their own orchestrator file.
+	// A server reads them only at start, so a change restarts the servers
+	// one at a time, the leader last (status.cellLimitsRoll and the
+	// CellLimitsInSync condition).
 	// +optional
 	LinkEndpoints []string `json:"linkEndpoints,omitempty"`
 	// LinkService shapes the Service in front of the servers' link

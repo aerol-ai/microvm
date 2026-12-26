@@ -33,7 +33,9 @@ func settingsCluster(f *v1.FleetTicketSpec) *v1.AerolCluster {
 // server of every cell with settings. The values were worked out apart
 // from this code (sha256 of NAME=len:value lines, in the names' order).
 func TestSettingsDigest(t *testing.T) {
-	if want := []string{"SB_CLUSTER_EDGE_DOMAIN", "SB_CLUSTER_EDGE_DENY", "SB_CLUSTER_EDGE_HOST_ZONES", "SB_FLEET_CELL_ID", "SB_FLEET_TICKET_KEY", "SB_FLEET_TICKET_KEY_NEXT"}; !slices.Equal(serverSettingEnvNames, want) {
+	// The link endpoints were added last (#2199): a name is only ever added
+	// at the end, so the six's digests below did not move.
+	if want := []string{"SB_CLUSTER_EDGE_DOMAIN", "SB_CLUSTER_EDGE_DENY", "SB_CLUSTER_EDGE_HOST_ZONES", "SB_FLEET_CELL_ID", "SB_FLEET_TICKET_KEY", "SB_FLEET_TICKET_KEY_NEXT", "SB_CLUSTER_LINK_ENDPOINTS"}; !slices.Equal(serverSettingEnvNames, want) {
 		t.Fatalf("names = %q, want %q", serverSettingEnvNames, want)
 	}
 	all := map[string]string{
@@ -45,6 +47,17 @@ func TestSettingsDigest(t *testing.T) {
 	}
 	if got := settingsDigest(map[string]string{envFleetTicketKeyNext: "key-two"}); got != "settings=sha256:d88813c428ceb655" {
 		t.Fatalf("the next key alone = %q", got)
+	}
+	seven := map[string]string{envLinkEndpoints: "link-a.cell-1.example:443,link-b.cell-1.example:443"}
+	for k, v := range all {
+		seven[k] = v
+	}
+	if got := settingsDigest(seven); got != "settings=sha256:3635ba69ad3d6ecd" {
+		t.Fatalf("all seven = %q", got)
+	}
+	// Most control-only cells have link endpoints and nothing else.
+	if got := settingsDigest(map[string]string{envLinkEndpoints: "link.cell-1.example:443"}); got != "settings=sha256:1f1b662b2f32c6b2" {
+		t.Fatalf("the link endpoints alone = %q", got)
 	}
 
 	with := func(edit func(m map[string]string)) map[string]string {
@@ -63,7 +76,7 @@ func TestSettingsDigest(t *testing.T) {
 	}{
 		{"none", map[string]string{}, false},
 		{"an empty value is unset", with(func(m map[string]string) { m[envFleetTicketKeyNext] = "" }), false},
-		{"other names are not read", with(func(m map[string]string) { m["SB_CLUSTER_LINK_ENDPOINTS"] = "x:443" }), true},
+		{"other names are not read", with(func(m map[string]string) { m["SB_CLUSTER_LINK_LISTEN"] = "0.0.0.0:7443" }), true},
 		{"text moved between two settings", with(func(m map[string]string) {
 			m[envEdgeDomain], m[envEdgeDeny] = "acme.aerol.cloud10.0.0.0/8", ",aerol.cloud"
 		}), false},
@@ -99,15 +112,18 @@ func TestServerSettingsEnv(t *testing.T) {
 	if env := serverSettingsEnv(testCluster()); env != nil {
 		t.Fatalf("a cell of its own = %v", env)
 	}
-	if env := serverSettingsEnv(controlOnlyCluster()); env != nil {
+	if env := serverSettingsEnv(limitsCell()); env != nil {
 		t.Fatalf("no settings = %v", env)
 	}
 	c := settingsCluster(&v1.FleetTicketSpec{CellID: "use1-acme-7", TicketKey: "key-one", TicketKeyNext: "key-two"})
+	c.Spec.Orchestrator.ControlOnly.LinkEndpoints = []string{"link-a.cell-1.example:443", "link-b.cell-1.example:443"}
 	var got []string
 	for _, e := range serverSettingsEnv(c) {
 		got = append(got, e.Name+"="+e.Value)
 	}
+	// The link endpoints first, where the pod has always listed them.
 	want := []string{
+		"SB_CLUSTER_LINK_ENDPOINTS=link-a.cell-1.example:443,link-b.cell-1.example:443",
 		"SB_CLUSTER_EDGE_DOMAIN=acme.aerol.cloud", "SB_CLUSTER_EDGE_DENY=44.200.0.0/16,aerol.cloud",
 		"SB_CLUSTER_EDGE_HOST_ZONES=elb.us-east-1.amazonaws.com,elb.amazonaws.com",
 		"SB_FLEET_CELL_ID=use1-acme-7", "SB_FLEET_TICKET_KEY=key-one", "SB_FLEET_TICKET_KEY_NEXT=key-two",
@@ -122,7 +138,7 @@ func TestServerSettingsEnv(t *testing.T) {
 func TestWantCellLimitsNoOpEdits(t *testing.T) {
 	// A cell with neither limits nor settings keeps the want it had before
 	// the settings: none. A trial keeps its exact text.
-	if got := wantCellLimits(controlOnlyCluster()); got != "" {
+	if got := wantCellLimits(limitsCell()); got != "" {
 		t.Fatalf("no limits, no settings = %q", got)
 	}
 	if got := wantCellLimits(trialCluster()); got != "SB_CLUSTER_TRIAL=true,SB_CLUSTER_MAX_SANDBOXES=50,SB_CLUSTER_MAX_WORKERS=2" {
@@ -146,12 +162,50 @@ func TestWantCellLimitsNoOpEdits(t *testing.T) {
 		{"edgeHostZones nil to empty", func(co *v1.ControlOnlySpec) { co.EdgeHostZones = []string{} }},
 		{"edgeDeny one empty entry", func(co *v1.ControlOnlySpec) { co.EdgeDeny = []string{""} }},
 		{"ticketKeyNext cleared", func(co *v1.ControlOnlySpec) { co.Fleet.TicketKeyNext = "" }},
-		{"a setting the roll does not read", func(co *v1.ControlOnlySpec) { co.LinkEndpoints = append(co.LinkEndpoints, "link-2.cell-1.example:443") }},
+		{"a setting the roll does not read", func(co *v1.ControlOnlySpec) {
+			co.LinkService.Annotations = map[string]string{"service.beta.kubernetes.io/aws-load-balancer-type": "external"}
+		}},
 	} {
 		c := base()
 		tc.edit(c.Spec.Orchestrator.ControlOnly)
 		if got := wantCellLimits(c); got != want {
 			t.Errorf("%s: want %q, was %q", tc.name, got, want)
+		}
+	}
+	// The link endpoints (#2199): a change moves the want; an empty list,
+	// or one empty entry, is the same as none.
+	noLinks := func() *v1.AerolCluster {
+		c := base()
+		c.Spec.Orchestrator.ControlOnly.LinkEndpoints = nil
+		return c
+	}
+	if got := wantCellLimits(noLinks()); got == want {
+		t.Fatalf("dropping the link endpoints left the want as it was: %q", got)
+	}
+	for _, tc := range []struct {
+		name  string
+		links []string
+	}{
+		{"linkEndpoints nil to empty", []string{}},
+		{"linkEndpoints one empty entry", []string{""}},
+	} {
+		c := base()
+		c.Spec.Orchestrator.ControlOnly.LinkEndpoints = tc.links
+		if got := wantCellLimits(c); got != wantCellLimits(noLinks()) {
+			t.Errorf("%s: want %q, was %q", tc.name, got, wantCellLimits(noLinks()))
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(co *v1.ControlOnlySpec)
+	}{
+		{"an endpoint added", func(co *v1.ControlOnlySpec) { co.LinkEndpoints = append(co.LinkEndpoints, "link-2.cell-1.example:443") }},
+		{"an endpoint replaced", func(co *v1.ControlOnlySpec) { co.LinkEndpoints = []string{"link-new.cell-1.example:443"} }},
+	} {
+		c := base()
+		tc.edit(c.Spec.Orchestrator.ControlOnly)
+		if got := wantCellLimits(c); got == want {
+			t.Errorf("%s: the want stayed %q", tc.name, got)
 		}
 	}
 	// A trial with settings: the limits as before, then the digest.
@@ -288,11 +342,73 @@ func TestSettingsRollKeyRotation(t *testing.T) {
 	}
 }
 
+// A change of the link endpoints (#2199) reaches every server through the
+// same restart: one at a time, a follower first, the leader last after
+// one leadership transfer. A cell whose servers already run the
+// endpoints is in sync before the change, so an operator upgrade that
+// adds them to the want restarts nothing.
+func TestSettingsRollLinkEndpoints(t *testing.T) {
+	ctx := context.Background()
+	c := controlOnlyCluster()
+	c.Status.Version = c.Spec.Version
+	names := []string{"prod-server-0", "prod-server-1", "prod-server-2"}
+	var objs []client.Object
+	for _, n := range names {
+		objs = append(objs, server(n, v1.StateServing), limitsPod(n, n+"-a",
+			corev1.EnvVar{Name: "SB_CLUSTER_LINK_LISTEN", Value: "0.0.0.0:7443"}, corev1.EnvVar{Name: envLinkEndpoints, Value: "link.cell-1.example:443"}))
+	}
+	g := newCellRig(t, c, objs...)
+	g.api.members = voters("prod-server-0", names...)
+	if err := g.sync(t); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := g.cond(t); st != "True/InSync" || len(g.events()) != 0 {
+		t.Fatalf("before the change: condition %s, events %q", st, g.events())
+	}
+
+	g.c.Spec.Orchestrator.ControlOnly.LinkEndpoints = []string{"link.cell-1.example:443", "link-2.cell-1.example:443"}
+	if err := g.cl.Update(ctx, g.c); err != nil {
+		t.Fatal(err)
+	}
+	var order []string
+	for round := range names {
+		if err := g.sync(t); err != nil {
+			t.Fatal(err)
+		}
+		var ended []string
+		for _, n := range names {
+			if g.podUID(t, n) == "" {
+				ended = append(ended, n)
+			}
+		}
+		if len(ended) != 1 {
+			t.Fatalf("round %d ended %q, want one server", round, ended)
+		}
+		ev := g.events()
+		if len(ev) != 1 || !strings.Contains(ev[0], "restarting "+ended[0]) || !strings.Contains(ev[0], "(settings that differ: SB_CLUSTER_LINK_ENDPOINTS);") {
+			t.Fatalf("round %d events = %q", round, ev)
+		}
+		order = append(order, ended[0])
+		if err := g.cl.Create(ctx, limitsPod(ended[0], ended[0]+"-b", serverSettingsEnv(g.c)...)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if order[2] != "prod-server-0" || g.api.transfers != 1 {
+		t.Fatalf("order %q, transfers %d: the leader goes last, after one transfer", order, g.api.transfers)
+	}
+	if err := g.sync(t); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := g.cond(t); st != "True/InSync" || g.c.Status.CellLimitsRoll != nil {
+		t.Fatalf("after the change: condition %s, record %+v", st, g.c.Status.CellLimitsRoll)
+	}
+}
+
 // Settings removed (fleet dropped) also reach every server; once all run
 // without them, the cell with no limits carries no condition.
 func TestSettingsRollRemoved(t *testing.T) {
 	ctx := context.Background()
-	c := controlOnlyCluster()
+	c := limitsCell()
 	c.Status.Version = c.Spec.Version
 	c.Spec.Orchestrator.ControlOnly.Fleet = &v1.FleetTicketSpec{CellID: "use1-acme-7", TicketKey: fleetKey(t, 1)}
 	old := serverSettingsEnv(c)
@@ -347,6 +463,7 @@ func TestSettingsUnchangedSpecNeverRolls(t *testing.T) {
 	c := startedControlOnly(trialCluster())
 	c.Status.Version = c.Spec.Version
 	co := c.Spec.Orchestrator.ControlOnly
+	co.LinkEndpoints = []string{"link-a.cell-1.example:443", "link-b.cell-1.example:443"}
 	co.EdgeDomain = "acme.aerol.cloud"
 	co.EdgeDeny = []string{"44.200.0.0/16", "aerol.cloud"}
 	co.EdgeHostZones = []string{"elb.us-east-1.amazonaws.com", "elb.amazonaws.com"}
@@ -386,6 +503,7 @@ func TestSettingsUnchangedSpecNeverRolls(t *testing.T) {
 	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: "prod"}, &got); err != nil {
 		t.Fatal(err)
 	}
+	got.Spec.Orchestrator.ControlOnly.LinkEndpoints = []string{"link-a.cell-1.example:443", "link-b.cell-1.example:443"}
 	got.Spec.Orchestrator.ControlOnly.EdgeDeny = []string{"44.200.0.0/16", "aerol.cloud"}
 	got.Spec.Orchestrator.ControlOnly.Fleet.TicketKeyNext = ""
 	if err := cl.Update(ctx, &got); err != nil {

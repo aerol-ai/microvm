@@ -140,19 +140,72 @@ func insecureSharedRing(c *v1.AerolCluster) bool {
 	return c.Annotations[AnnotationInsecureSharedRing] == "true"
 }
 
+// syncSharedRing keeps status.insecureSharedRing (#2199) and names what is
+// wrong, or "". Until the cell starts, the record follows the annotation.
+// Once it has started, the record is the ring its servers hold, and a
+// change of the annotation is refused, never restarted into: one server
+// at a time, the servers would hold different key rings partway through,
+// and a server that holds a plain key refuses to start as a control-only
+// server (checkControlRing in internal/config). So nothing is restarted.
+// A cell that started before the record existed records the annotation as
+// it is: until now nothing could have changed it under running servers
+// either way.
+func syncSharedRing(c *v1.AerolCluster, nodes []v1.AerolNode) string {
+	if !controlOnly(c) {
+		return ""
+	}
+	want := insecureSharedRing(c)
+	if rec := c.Status.InsecureSharedRing; rec != nil && ringStarted(c, nodes) {
+		if *rec == want {
+			return ""
+		}
+		started := "the control ring alone (no annotation)"
+		if *rec {
+			started = `one shared key ring (the annotation set to "true")`
+		}
+		return fmt.Sprintf("the annotation %s cannot change on a cell that has started: restarted one at a time, its servers would hold different key rings. The cell started with %s; put the annotation back as it was. Nothing was restarted", AnnotationInsecureSharedRing, started)
+	}
+	c.Status.InsecureSharedRing = &want
+	return ""
+}
+
+// sharedRing is whether a control-only cell's server pods are made with
+// one shared key ring: the record once there is one, so a pod made again
+// after a refused change (a lost node, an eviction) still holds the ring
+// the other servers hold. The annotation only before the first record.
+func sharedRing(c *v1.AerolCluster) bool {
+	if rec := c.Status.InsecureSharedRing; rec != nil {
+		return *rec
+	}
+	return insecureSharedRing(c)
+}
+
 // refuseLabRingInEnterprise (#1955 review R2-P3-1): sandboxd in enterprise
 // mode refuses both lab ring switches at start, so a cell with one, whose
 // chart templates run enterprise mode, would make pods that crash-loop.
 // Refused before any pod instead. The switch's own nodes say: the
 // servers' template for the shared ring, the gateways' and workers' for
-// the data ring.
+// the data ring. The shared ring counts when either the record or the
+// annotation says so. The record: an enterprise cell that started with
+// the shared ring would otherwise pass once the annotation is taken off,
+// and its servers, still made with the ring, would crash-loop with no
+// word of enterprise mode. The annotation: this runs before
+// syncSharedRing, so on a cell that has not started the record can still
+// be an earlier pass's "false" while the annotation is on; that pass
+// would record "true" and make the nodes, and the cell would start with
+// the ring frozen in.
 func (r *ClusterReconciler) refuseLabRingInEnterprise(ctx context.Context, c *v1.AerolCluster) (string, error) {
 	what, roles := "", []string(nil)
 	switch {
-	case insecureSharedRing(c):
+	case sharedRing(c) || insecureSharedRing(c):
 		what, roles = AnnotationInsecureSharedRing, []string{TemplateServer}
 	case insecureDataRing(c):
 		what, roles = AnnotationInsecureDataRing, []string{TemplateGateway, TemplateWorker}
+	}
+	lab, fix := "the annotation "+what+" is a lab switch", "Take the annotation off, or turn enterprise mode off for the lab"
+	if what == AnnotationInsecureSharedRing && !insecureSharedRing(c) {
+		lab = "this cell's servers started with one shared key ring (status.insecureSharedRing), a lab switch"
+		fix = "A started cell keeps its ring: turn enterprise mode off, or make a new AerolCluster for enterprise mode"
 	}
 	if roles == nil || r.Templates == "" {
 		return "", nil
@@ -167,7 +220,7 @@ func (r *ClusterReconciler) refuseLabRingInEnterprise(ctx context.Context, c *v1
 			continue
 		}
 		if on, err := strconv.ParseBool(strings.TrimSpace(agentEnvValue(&tpl.Spec, "SB_ENTERPRISE_MODE"))); err == nil && on {
-			return fmt.Sprintf("the annotation %s is a lab switch, and the chart's %s template runs sandboxd in enterprise mode (SB_ENTERPRISE_MODE), which refuses it at start: every %s pod would crash-loop. Take the annotation off, or turn enterprise mode off for the lab", what, role, role), nil
+			return fmt.Sprintf("%s, and the chart's %s template runs sandboxd in enterprise mode (SB_ENTERPRISE_MODE), which refuses it at start: every %s pod would crash-loop. %s", lab, role, role, fix), nil
 		}
 	}
 	return "", nil
@@ -627,17 +680,15 @@ func addOrchestrator(spec *corev1.PodSpec, in StampInput) {
 			{Name: "SB_CLUSTER_LINK_LISTEN", Value: fmt.Sprintf("0.0.0.0:%d", LinkPort)},
 			{Name: "SB_CLUSTER_SERVE_SANDBOX_ROUTES", Value: "false"},
 		}
-		if eps := c.Spec.Orchestrator.ControlOnly.LinkEndpoints; len(eps) > 0 {
-			env = append(env, corev1.EnvVar{Name: "SB_CLUSTER_LINK_ENDPOINTS", Value: strings.Join(eps, ",")})
-		}
-		// The edge state report (Phase 6 item 2, errata E-3) and the fleet
-		// tickets (setup/runbooks/byoc-fleet-tickets.md), each only when
-		// set; syncCellLimits keeps running servers in line when they
-		// change (cell_limits.go).
+		// The link endpoints, the edge state report (Phase 6 item 2, errata
+		// E-3) and the fleet tickets (setup/runbooks/byoc-fleet-tickets.md),
+		// each only when set; syncCellLimits keeps running servers in line
+		// when they change (cell_limits.go).
 		env = append(env, serverSettingsEnv(c)...)
 		// Only from the lab annotation: a server with a link listener
-		// otherwise holds the control ring alone (config.KeyRing).
-		if insecureSharedRing(c) {
+		// otherwise holds the control ring alone (config.KeyRing). Read
+		// through the cell's record (sharedRing), not the annotation alone.
+		if sharedRing(c) {
 			env = append(env, corev1.EnvVar{Name: "SB_CLUSTER_INSECURE_SHARED_RING", Value: "true"})
 		}
 		// A trial's limits (cell_limits.go); syncCellLimits keeps running

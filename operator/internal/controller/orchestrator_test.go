@@ -352,6 +352,65 @@ func TestLabRingRefusedInEnterprise(t *testing.T) {
 	}
 }
 
+// TestLabRingInEnterpriseReadsTheRecord (#2247 review P3-3, P2-1): the
+// enterprise check counts the shared ring when either the record or the
+// annotation says so. A cell that started with the ring is refused,
+// naming enterprise mode, even with the annotation taken off: its servers
+// would still be made with the ring and crash-loop. A cell that has not
+// started, whose record is an earlier pass's "false", is refused once the
+// annotation is on: the pass would otherwise record "true", make the
+// nodes, and start the cell with the ring frozen in. No row makes a node.
+func TestLabRingInEnterpriseReadsTheRecord(t *testing.T) {
+	ctx := context.Background()
+	cell := func(start, rec bool, annotation string) *v1.AerolCluster {
+		c := controlOnlyCluster()
+		if start {
+			c = startedControlOnly(c)
+		}
+		c.Status.InsecureSharedRing = &rec
+		if annotation != "" {
+			c.Annotations = map[string]string{AnnotationInsecureSharedRing: annotation}
+		}
+		return c
+	}
+	annotationOn := "the annotation " + AnnotationInsecureSharedRing + " is a lab switch"
+	for _, tc := range []struct {
+		name string
+		c    *v1.AerolCluster
+		want string // the refusal, which the cell's message also has
+		not  string // what the cell's message must not say
+		rec  bool   // the record after the pass
+	}{
+		{"started with the ring, the annotation taken off", cell(true, true, ""), "this cell's servers started with one shared key ring (status.insecureSharedRing)", "Take the annotation off", true},
+		{"started with the ring, the annotation still on", cell(true, true, "true"), annotationOn, "", true},
+		// Taking the annotation off also clears the ring change's refusal.
+		{"started without the ring, the annotation added", cell(true, false, "true"), annotationOn, "", false},
+		// The record follows the annotation until the cell starts.
+		{"not started, an earlier pass's record false, the annotation on", cell(false, false, "true"), annotationOn, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _, cl := clusterRig(t, tc.c, withEnterprise(t, templates(t), TemplateServer, "true"))
+			r.Templates = "aerolvm-pod-templates"
+			got, err := r.refuseLabRingInEnterprise(ctx, tc.c)
+			if err != nil || !strings.Contains(got, tc.want) {
+				t.Fatalf("refusal = %q, %v; want %q", got, err, tc.want)
+			}
+			c := reconcileCluster(t, r)
+			cond := meta.FindStatusCondition(c.Status.Conditions, CondRefused)
+			if cond == nil || cond.Reason != "Unsupported" || c.Status.Phase != "Refused" || !strings.Contains(cond.Message, tc.want) || (tc.not != "" && strings.Contains(cond.Message, tc.not)) {
+				t.Fatalf("condition %+v, phase %s; want Unsupported with %q, without %q", cond, c.Status.Phase, tc.want, tc.not)
+			}
+			if rec := c.Status.InsecureSharedRing; rec == nil || *rec != tc.rec {
+				t.Fatalf("record = %v, want %v", rec, tc.rec)
+			}
+			var nodes v1.AerolNodeList
+			if err := cl.List(ctx, &nodes, client.InNamespace(c.Namespace)); err != nil || len(nodes.Items) != 0 {
+				t.Fatalf("AerolNodes = %d, %v; want none made for a refused cell", len(nodes.Items), err)
+			}
+		})
+	}
+}
+
 // A started cell keeps its shape; one started before the shape existed
 // was local.
 func TestRefuseShapeChange(t *testing.T) {
