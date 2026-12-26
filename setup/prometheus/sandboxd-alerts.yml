@@ -1066,9 +1066,11 @@ groups:
       # floor_hash), was made on another line of versions (base), does not
       # parse, or is a console version that adds or changes a jwks_file.
       # The node keeps the file in force. Not paged: no_keys, no_cell and
-      # no_floor (the node could not check yet) and below_floor (the cell
-      # has not taken the gateways' newest approval yet); a node that
-      # cannot get a file for those shows in SandboxdIdentityWaiting. A
+      # no_floor (the node could not check yet) and below_floor (on a
+      # gateway, the cell has not taken the gateways' newest approval yet;
+      # on a worker, a gateway served a version below the worker's floor
+      # file, #2224); a node that cannot get a file for those shows in
+      # SandboxdIdentityWaiting. A
       # series is born at 1, where increase() sees no rise, so the second
       # clause fires on a new series.
       - alert: SandboxdIdentityApprovalRefused
