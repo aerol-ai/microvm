@@ -518,8 +518,9 @@ func TestHoldUnprovenCopy(t *testing.T) {
 
 // setHoldReason writes id's reason, whatever it is now. The release
 // pass's write takes only a pending hold (SetRestoreHoldReasons, #2324),
-// so a test that needs a hold to change its reason under the same cell id
-// writes it here, as a retried reset's confirm does (pending).
+// and sandboxd never confirms the cell id it holds again (#2345), so no
+// path in sandboxd changes an open hold's reason under the same cell id.
+// A test that needs that writes it here.
 func setHoldReason(t *testing.T, st *Store, id, reason string) {
 	t.Helper()
 	if _, err := st.db.ExecContext(context.Background(), `UPDATE restore_holds SET reason = ? WHERE sandbox_id = ?`, reason, id); err != nil {
@@ -528,8 +529,9 @@ func setHoldReason(t *testing.T, st *Store, id, reason string) {
 }
 
 // ReleaseRestoreHoldsHeldAs (#2296) ends a hold only while it carries the
-// reason the caller read: a reason written since (a reset's confirm takes
-// no lifecycle lock) leaves the hold open, held, with its new reason.
+// reason the caller read: a reason written since (here by setHoldReason;
+// in sandboxd no path does, so the match is a backstop) leaves the hold
+// open, held, with its new reason.
 // ReleaseRestoreHolds, the release pass's and the admin keep's, still ends
 // a hold whatever its reason.
 func TestReleaseRestoreHoldsHeldAs(t *testing.T) {
