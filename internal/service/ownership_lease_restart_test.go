@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -52,6 +53,29 @@ func newPodLeaseHarnessOn(t *testing.T, grace time.Duration, rt *freezeRuntime, 
 		h.mu.Unlock()
 	}
 	return h
+}
+
+// tries is id's restart count and the time left before its next try; 0 and
+// 0 with no record.
+func (h *podLeaseHarness) tries(id string) (int, time.Duration) {
+	r := &h.svc.ownership.restarts
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t := r.tries[id]
+	if t == nil {
+		return 0, 0
+	}
+	return t.n, time.Until(t.notBefore)
+}
+
+// pastTheWait ends id's wait before its next restart, as time would.
+func (h *podLeaseHarness) pastTheWait(id string) {
+	r := &h.svc.ownership.restarts
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if t := r.tries[id]; t != nil {
+		t.notBefore = time.Now().Add(-time.Second)
+	}
 }
 
 // runRestarts runs the queued restarts and says how many there were.
@@ -381,11 +405,47 @@ func TestPodLeaseRestartRefuses(t *testing.T) {
 				if _, err := h.st.Get(ctx, "sb-ha"); !errors.Is(err, storepkg.ErrNotFound) {
 					t.Fatalf("row after delete: %v", err)
 				}
+				if n, _ := h.tries("sb-ha"); n != 0 {
+					t.Fatalf("a deleted sandbox kept its restart count %d", n)
+				}
 				return
 			}
 			sb := getRow(t, h.st, "sb-ha")
 			if sb.Status != tc.wantStatus || sb.StatusReason != tc.wantReason {
 				t.Fatalf("row is %s/%q, want %s/%q", sb.Status, sb.StatusReason, tc.wantStatus, tc.wantReason)
+			}
+			// A try that failed waits before the next, as a failed start
+			// does; one whose row changed or went leaves nothing to wait for.
+			n, wait := h.tries("sb-ha")
+			switch tc.wantResult {
+			case leaseRestartNotOwned, leaseRestartPodAlive:
+				if n != 1 || wait <= 0 {
+					t.Fatalf("after %s the count is %d and the wait %v, want 1 and a wait", tc.wantResult, n, wait)
+				}
+				// Inside the wait even a read that proves the row's lifetime
+				// queues nothing; past it, that read queues a try.
+				proves := selfPlacement("sb-ha")
+				proves.IncarnationID = sb.AuditIncarnationID
+				h.lc.up(proves)
+				for _, past := range []bool{false, true} {
+					if past {
+						h.pastTheWait("sb-ha")
+					}
+					if err := h.svc.confirmOwnership(ctx, time.Now()); err != nil {
+						t.Fatalf("read (past the wait %v): %v", past, err)
+					}
+					want := 0
+					if past {
+						want = 1
+					}
+					if q := h.runRestarts(); q != want {
+						t.Fatalf("after %s a proving read past the wait %v queued %d, want %d", tc.wantResult, past, q, want)
+					}
+				}
+			case leaseRestartChanged, leaseRestartDeleted:
+				if n != 0 {
+					t.Fatalf("after %s the count is %d, want no record", tc.wantResult, n)
+				}
 			}
 		})
 	}
@@ -580,9 +640,7 @@ func TestPodLeaseRestartIsSingleFlightAndBacksOff(t *testing.T) {
 		t.Fatalf("restarts queued inside the backoff = %d, want 0", n)
 	}
 	// Past it, the next read tries again, and this time it starts.
-	h.svc.ownership.restarts.mu.Lock()
-	h.svc.ownership.restarts.notBefore["sb-ha"] = time.Now().Add(-time.Second)
-	h.svc.ownership.restarts.mu.Unlock()
+	h.pastTheWait("sb-ha")
 	h.rt.startErr = nil
 	if err := h.svc.confirmOwnership(ctx, time.Now()); err != nil {
 		t.Fatalf("read: %v", err)
@@ -593,11 +651,9 @@ func TestPodLeaseRestartIsSingleFlightAndBacksOff(t *testing.T) {
 	if sb := getRow(t, h.st, "sb-ha"); sb.Status != models.SandboxStatusStarted || sb.StatusReason != models.StatusReasonFailover || sb.LastError != "" {
 		t.Fatalf("row is %s/%q (last_error %q) after a restart past the backoff, want started/%q with none", sb.Status, sb.StatusReason, sb.LastError, models.StatusReasonFailover)
 	}
-	h.svc.ownership.restarts.mu.Lock()
-	_, waiting := h.svc.ownership.restarts.notBefore["sb-ha"]
-	h.svc.ownership.restarts.mu.Unlock()
-	if waiting {
-		t.Fatal("a started sandbox kept its backoff")
+	// The start counts too: the count goes on until it has run a while.
+	if n, wait := h.tries("sb-ha"); n != 2 || wait <= 0 {
+		t.Fatalf("after a failed try and a start the count is %d and the wait %v, want 2 and a wait", n, wait)
 	}
 }
 
@@ -902,9 +958,7 @@ func TestPodLeaseRestartOnARecentRead(t *testing.T) {
 			if err := h.svc.confirmOwnership(ctx, time.Now()); err != nil {
 				t.Fatalf("a read that proves it again: %v", err)
 			}
-			h.svc.ownership.restarts.mu.Lock()
-			h.svc.ownership.restarts.notBefore = nil
-			h.svc.ownership.restarts.mu.Unlock()
+			h.pastTheWait("sb-ha")
 			if err := h.svc.confirmOwnership(ctx, time.Now()); err != nil {
 				t.Fatalf("read past the backoff: %v", err)
 			}
@@ -994,6 +1048,101 @@ func TestPodLeaseEndFoundByReconcile(t *testing.T) {
 			}
 			if tc.wantRestart && sb.StatusReason != models.StatusReasonFailover {
 				t.Fatalf("restarted with reason %q, want %q", sb.StatusReason, models.StatusReasonFailover)
+			}
+		})
+	}
+}
+
+// A pod whose lease keeps ending soon after each start (its renewals fail
+// while the worker's reads succeed) waits longer before each restart, as
+// restart on failure does: a start counts as a try, and the count starts
+// over only once a start has run restartResetAfter.
+func TestPodLeaseRestartWaitGrowsWhileTheLeaseKeepsEnding(t *testing.T) {
+	ctx := context.Background()
+	h, _ := leaseStoppedHarness(t)
+	h.lc.up(selfPlacement("sb-ha"))
+	end := func() {
+		t.Helper()
+		if err := h.svc.handleDockerEvent(ctx, leaseEndEvent("sb-ha")); err != nil {
+			t.Fatalf("the pod's lease end: %v", err)
+		}
+		if sb := getRow(t, h.st, "sb-ha"); sb.Status != models.SandboxStatusStopped || sb.StatusReason != statusReasonOwnershipLeaseExpired {
+			t.Fatalf("after its lease ended the row is %s/%q", sb.Status, sb.StatusReason)
+		}
+	}
+	restart := func(want int) {
+		t.Helper()
+		if err := h.svc.confirmOwnership(ctx, time.Now()); err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if n := h.runRestarts(); n != want {
+			t.Fatalf("restarts queued = %d, want %d", n, want)
+		}
+	}
+	for i := 1; i <= 4; i++ {
+		if i > 1 {
+			end()
+			// Inside the wait the next restart does not go.
+			restart(0)
+			h.pastTheWait("sb-ha")
+		}
+		restart(1)
+		if sb := getRow(t, h.st, "sb-ha"); sb.Status != models.SandboxStatusStarted {
+			t.Fatalf("try %d: the row is %s, want started", i, sb.Status)
+		}
+		n, wait := h.tries("sb-ha")
+		if want := restartBackoff(i); n != i || wait <= want-time.Second || wait > want {
+			t.Fatalf("after start %d the count is %d and the wait %v, want %d and %v", i, n, wait, i, want)
+		}
+	}
+	if h.rt.startCount != 4 {
+		t.Fatalf("runtime starts = %d, want 4", h.rt.startCount)
+	}
+	// It ran a while since its last start: the count starts over.
+	r := &h.svc.ownership.restarts
+	r.mu.Lock()
+	r.tries["sb-ha"].started = time.Now().Add(-restartResetAfter - time.Second)
+	r.mu.Unlock()
+	end()
+	h.pastTheWait("sb-ha")
+	restart(1)
+	if n, wait := h.tries("sb-ha"); n != 1 || wait > restartBackoff(1) {
+		t.Fatalf("after a long run the count is %d and the wait %v, want 1 and at most %v", n, wait, restartBackoff(1))
+	}
+}
+
+// The proof and the restart count of a sandbox deleted while it waits are
+// dropped at the next read, a read with nothing left to send too.
+func TestPodLeaseRestartForgetsADeletedSandbox(t *testing.T) {
+	for _, other := range []bool{true, false} {
+		t.Run(fmt.Sprintf("another recreate sandbox %v", other), func(t *testing.T) {
+			ctx := context.Background()
+			h, back := leaseStoppedHarness(t)
+			h.lc.up(selfPlacement("sb-ha"))
+			h.rt.startErr = errors.New("kubepod: the API server is down")
+			if err := h.svc.confirmOwnership(ctx, back); err != nil {
+				t.Fatalf("read: %v", err)
+			}
+			h.runRestarts()
+			proof := func() bool {
+				h.svc.ownership.mu.Lock()
+				defer h.svc.ownership.mu.Unlock()
+				_, ok := h.svc.ownership.leaseProven["sb-ha"]
+				return ok
+			}
+			if n, _ := h.tries("sb-ha"); !proof() || n != 1 {
+				t.Fatalf("after a failed restart: proof %v, count %d; want a proof and 1", proof(), n)
+			}
+			if err := h.st.Delete(ctx, "sb-ha"); err != nil {
+				t.Fatalf("delete: %v", err)
+			}
+			if other {
+				seedPodLeaseRow(t, h.st, "sb-other", true)
+				h.lc.up(selfPlacement("sb-other"))
+			}
+			_ = h.svc.confirmOwnership(ctx, time.Now())
+			if n, _ := h.tries("sb-ha"); proof() || n != 0 {
+				t.Fatalf("after the delete: proof %v, count %d; want neither", proof(), n)
 			}
 		})
 	}

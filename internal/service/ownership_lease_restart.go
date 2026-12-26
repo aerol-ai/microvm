@@ -72,9 +72,11 @@ import (
 // read, if it needs one, then the lifecycle lock, then what the start
 // takes under it.
 //
-// One restart per sandbox at a time, and a failed one waits before the next
-// read tries it again (restartBackoff). A started sandbox is no longer a
-// candidate, so repeated confirms start it once. A daemon that restarts
+// One restart per sandbox at a time, and each try waits before the next
+// (restartBackoff): a failed one, and a start too, so a pod whose lease
+// keeps ending soon after each start waits longer each time (leaseTries).
+// A started sandbox is no longer a candidate, so repeated confirms start it
+// once. A daemon that restarts
 // keeps the row's reason, and its first proven read starts it.
 
 // podLeaseEndError is the last_error of a sandbox its pod lease ended.
@@ -122,12 +124,28 @@ func (s *Service) podLeaseRestartsOn() bool {
 
 // leaseRestarts is the single-flight and backoff state of lease restarts,
 // by sandbox ID. In memory only: a restarted daemon tries each candidate at
-// its first proven read.
+// its first proven read. mu comes after ownership.mu when both are held
+// (noteLeaseProofLocked prunes it), never before.
 type leaseRestarts struct {
-	mu        sync.Mutex
-	inflight  map[string]bool
-	failures  map[string]int
-	notBefore map[string]time.Time
+	mu       sync.Mutex
+	inflight map[string]bool
+	tries    map[string]*leaseTries
+}
+
+// leaseTries is one sandbox's run of restarts and the wait before its next.
+// Every try counts, a start too, as restart on failure counts each crash: a
+// pod whose lease keeps ending soon after each start (its renewals fail
+// while the worker's reads succeed) waits longer each time, up to
+// restartBackoffMax, rather than once a lease. The count starts over once
+// a start has run restartResetAfter.
+type leaseTries struct {
+	n         int
+	notBefore time.Time
+	// started is when the last try started the sandbox; zero after a try
+	// that failed.
+	started time.Time
+	// failing is whether the last try failed: a run of failures logs once.
+	failing bool
 }
 
 // podLeaseEnds reports whether sb is a sandbox whose pod holds a lease: a
@@ -177,7 +195,14 @@ func (s *Service) noteLeaseProofLocked(sent time.Time, rows []*models.Sandbox, p
 		}
 		proved = append(proved, sb.ID)
 	}
-	// A row gone since (destroyed, reaped) needs no proof any more.
+	return proved
+}
+
+// forgetGoneLeaseRestartsLocked drops the proof, restart count and wait of
+// each sandbox no longer among rows (destroyed, reaped), at every read, a
+// read with no rows to send too. Absence needs no proof. Caller holds
+// ownership.mu.
+func (s *Service) forgetGoneLeaseRestartsLocked(rows []*models.Sandbox) {
 	present := make(map[string]bool, len(rows))
 	for _, sb := range rows {
 		present[sb.ID] = true
@@ -187,7 +212,14 @@ func (s *Service) noteLeaseProofLocked(sent time.Time, rows []*models.Sandbox, p
 			delete(s.ownership.leaseProven, id)
 		}
 	}
-	return proved
+	r := &s.ownership.restarts
+	r.mu.Lock()
+	for id := range r.tries {
+		if !present[id] {
+			delete(r.tries, id)
+		}
+	}
+	r.mu.Unlock()
 }
 
 // leaseRestartProven reports whether the last read still proves that this
@@ -218,7 +250,7 @@ func (s *Service) startLeaseRestarts(ids []string) {
 	r.mu.Lock()
 	var due []string
 	for _, id := range ids {
-		if r.inflight[id] || now.Before(r.notBefore[id]) {
+		if t := r.tries[id]; r.inflight[id] || (t != nil && now.Before(t.notBefore)) {
 			continue
 		}
 		if r.inflight == nil {
@@ -251,18 +283,35 @@ func (s *Service) runLeaseRestart(base context.Context, id string) {
 	r := &s.ownership.restarts
 	r.mu.Lock()
 	delete(r.inflight, id)
+	firstFailure := false
 	switch result {
-	case leaseRestartStartFailed, leaseRestartNotOwned, leaseRestartPodAlive, leaseRestartBusy:
-		if r.failures == nil {
-			r.failures, r.notBefore = map[string]int{}, map[string]time.Time{}
-		}
-		r.failures[id]++
-		r.notBefore[id] = time.Now().Add(restartBackoff(r.failures[id]))
+	case leaseRestartDeleted, leaseRestartChanged:
+		// Gone, or no longer a stop of its lease (its user started or
+		// stopped it): nothing is left to wait for.
+		delete(r.tries, id)
 	default:
-		delete(r.failures, id)
-		delete(r.notBefore, id)
+		now := time.Now()
+		t := r.tries[id]
+		if t == nil {
+			if r.tries == nil {
+				r.tries = map[string]*leaseTries{}
+			}
+			t = &leaseTries{}
+			r.tries[id] = t
+		}
+		if !t.started.IsZero() && now.Sub(t.started) >= restartResetAfter {
+			t.n = 0
+		}
+		t.n++
+		t.notBefore = now.Add(restartBackoff(t.n))
+		t.started = time.Time{}
+		if result == leaseRestartStarted {
+			t.started = now
+		}
+		failed := result != leaseRestartStarted
+		firstFailure = failed && !t.failing
+		t.failing = failed
 	}
-	failures := r.failures[id]
 	r.mu.Unlock()
 	if s.logger == nil {
 		return
@@ -271,9 +320,9 @@ func (s *Service) runLeaseRestart(base context.Context, id string) {
 	case leaseRestartStarted:
 		s.logger.Info("cluster: started a sandbox again that its pod lease ended; ownership is confirmed", "sandbox_id", id)
 	case leaseRestartStartFailed, leaseRestartNotOwned, leaseRestartPodAlive, leaseRestartBusy:
-		// One line for the first failure of a run, then quiet until the
-		// result changes: a read every few seconds tries it again.
-		if failures == 1 {
+		// One line for the first failure of a run, then quiet until a
+		// try starts it: a later read tries it again.
+		if firstFailure {
 			s.logger.Warn("cluster: could not start a sandbox again that its pod lease ended; a later read tries again",
 				"sandbox_id", id, "result", result, "error", err)
 		}

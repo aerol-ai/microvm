@@ -460,6 +460,9 @@ func (s *Service) readOwnership(ctx context.Context, sent time.Time, extra ...st
 	// are still this node's are started again below, once the fences are
 	// lifted.
 	var restart []string
+	if leaseRestarts {
+		s.forgetGoneLeaseRestartsLocked(rows)
+	}
 	if proven && leaseRestarts {
 		restart = s.noteLeaseProofLocked(sent, rows, placements, self)
 	}

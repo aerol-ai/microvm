@@ -4788,6 +4788,9 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	}
 	// Read before anything below changes the row in memory.
 	failStatus := s.failedStartStatus(sandbox)
+	// A failed lease restart leaves the row stopped, for a later read to
+	// try again; error would need a person. The rollback writes failStatus
+	// too (rolledBackStatus), so this covers both.
 	if cause == startForLeaseRestart {
 		failStatus = models.SandboxStatusStopped
 	}

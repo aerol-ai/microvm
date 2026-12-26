@@ -76,7 +76,7 @@ func (s *Service) failedStartStatus(sb *models.Sandbox) models.SandboxStatus {
 // and one Caddy error must not end them, so the row stays stopped and the
 // backoff goes on.
 func (s *Service) rolledBackStatus(sb *models.Sandbox, failStatus models.SandboxStatus, cause startCause) models.SandboxStatus {
-	if cause == startForRestart || cause == startForLeaseRestart || s.isFirecrackerSandbox(sb) || s.isWasmSandbox(sb) || s.isIsolateSandbox(sb) {
+	if cause == startForRestart || s.isFirecrackerSandbox(sb) || s.isWasmSandbox(sb) || s.isIsolateSandbox(sb) {
 		return models.SandboxStatusStopped
 	}
 	return failStatus
