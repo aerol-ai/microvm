@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"net"
 	"os"
@@ -540,5 +541,31 @@ func TestConfineGate(t *testing.T) {
 	SetConfineGate(nil)
 	if _, err := spawn(context.Background(), "s"); err != nil || starts != 3 {
 		t.Fatalf("spawn with no gate = %v", err)
+	}
+}
+
+// With fs.suid_dumpable 1 a dropped worker is open to every other worker
+// for a moment (hostproc.CheckDropSafe): none that would drop is started,
+// and the error names the sysctl. One kept root is not asked.
+func TestConfineRefusesAnUnsafeDrop(t *testing.T) {
+	old := checkDropSafe
+	t.Cleanup(func() { checkDropSafe = old })
+	starts := 0
+	base := func(context.Context, string) (*exec.Cmd, error) {
+		starts++
+		return exec.Command("true"), nil
+	}
+	spawn := Confine(base, Confinement{UID: 4242, GID: 4242})
+	checkDropSafe = func() error { return fmt.Errorf("%w: set it to 0", hostproc.ErrSuidDumpable) }
+	_, err := spawn(context.Background(), "s")
+	if !errors.Is(err, hostproc.ErrSuidDumpable) || !strings.Contains(err.Error(), "fs.suid_dumpable") || starts != 0 {
+		t.Fatalf("spawn with suid_dumpable 1 = %v, starts=%d", err, starts)
+	}
+	if _, err := spawn(WithoutConfinement(context.Background()), "s"); err != nil || starts != 1 {
+		t.Fatalf("root-only spawn = %v, starts=%d", err, starts)
+	}
+	checkDropSafe = func() error { return nil }
+	if _, err := spawn(context.Background(), "s"); err != nil || starts != 2 {
+		t.Fatalf("spawn with a safe drop = %v, starts=%d", err, starts)
 	}
 }

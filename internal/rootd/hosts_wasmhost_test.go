@@ -3,6 +3,7 @@ package rootd
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/url"
@@ -20,6 +21,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/network/workerfence"
 	"github.com/aerol-ai/microvm/internal/rootd/rootdpb"
 	"github.com/aerol-ai/microvm/internal/rootpolicy"
+	"github.com/aerol-ai/microvm/pkg/hostproc"
 	"github.com/aerol-ai/microvm/pkg/wasm/worker"
 )
 
@@ -68,6 +70,7 @@ func wasmRig(t *testing.T) (*wasmHosts, *memWorkerFence, string) {
 	w := newWasmHosts(cfg, rootpolicy.HostWasmWorker, wf, filepath.Join(dir, "hosts.log"))
 	w.listen = func(path string, _ int) (*os.File, error) { return os.Create(path + ".fake") }
 	w.openCache = func(d string, _ uint32) (*os.File, error) { return os.Open(d) }
+	w.dropSafe = func() error { return nil }
 	if err := os.MkdirAll(filepath.Join(cfg.CacheRoot, "owners", "operator"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -166,6 +169,18 @@ func TestWasmHostRefusals(t *testing.T) {
 	}
 	if _, err := os.Stat(w2.socket("sb-1") + ".fake"); !os.IsNotExist(err) {
 		t.Fatal("a socket was bound for a worker that cannot start")
+	}
+	// fs.suid_dumpable 1: no worker starts, and the create is told why. It
+	// is the node's setting, not sandboxd's request: no reason, so not a
+	// refusal (SandboxdRootHelperRefusal stays quiet).
+	w3, _, _ := wasmRig(t)
+	w3.dropSafe = func() error { return fmt.Errorf("%w: set it to 0", hostproc.ErrSuidDumpable) }
+	_, _, err = w3.command(context.Background(), "sb-1", &rootdpb.SpawnHostRequest{Wasm: &rootdpb.WasmHostSpec{}})
+	if !errors.As(err, &fe) || fe.code != codes.FailedPrecondition || fe.reason != "" || !strings.Contains(err.Error(), "fs.suid_dumpable") {
+		t.Fatalf("suid_dumpable 1: %v", err)
+	}
+	if _, err := os.Stat(w3.socket("sb-1") + ".fake"); !os.IsNotExist(err) {
+		t.Fatal("a socket was bound for a worker that cannot drop safely")
 	}
 	// A listener that cannot be made fails the start.
 	w.listen = func(string, int) (*os.File, error) { return nil, errors.New("folder not root's") }

@@ -17,6 +17,11 @@ const confinementSupported = true
 
 // applyConfinement drops to c and installs the worker's filter.
 func applyConfinement(c Confinement) error {
+	// Checked by the worker itself, at the drop: the launcher's check
+	// (Confine, the root helper) may be from before a sysctl change.
+	if err := checkDropSafe(); err != nil {
+		return fmt.Errorf("wasm worker: %w", err)
+	}
 	if hostproc.SeccompArch() == 0 {
 		return fmt.Errorf("wasm worker: no seccomp filter for this architecture")
 	}

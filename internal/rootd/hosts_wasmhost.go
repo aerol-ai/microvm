@@ -26,6 +26,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/rootfolder"
 	"github.com/aerol-ai/microvm/internal/rootpolicy"
 	"github.com/aerol-ai/microvm/pkg/egresspolicy"
+	"github.com/aerol-ai/microvm/pkg/hostproc"
 	"github.com/aerol-ai/microvm/pkg/wasm/worker"
 )
 
@@ -64,6 +65,8 @@ type wasmHosts struct {
 	// listen and openCache stand in for the kernel in tests.
 	listen    func(path string, gid int) (*os.File, error)
 	openCache func(dir string, agent uint32) (*os.File, error)
+	// dropSafe is hostproc.CheckDropSafe; tests stand it in.
+	dropSafe func() error
 }
 
 // WasmHostsConfig is the WASM hosts' settings.
@@ -118,7 +121,8 @@ func newWasmHosts(cfg *WasmHostsConfig, kind rootpolicy.HostKind, fence *wasmFen
 	if kind == rootpolicy.HostWasmResident {
 		flag = worker.ResidentHostFlag
 	}
-	return &wasmHosts{cfg: cfg, kind: kind, flag: flag, fence: fence, log: logPath, listen: listenHostSocket, openCache: openAgentFolder}
+	return &wasmHosts{cfg: cfg, kind: kind, flag: flag, fence: fence, log: logPath, listen: listenHostSocket, openCache: openAgentFolder,
+		dropSafe: hostproc.CheckDropSafe}
 }
 
 // checkWasmEnv refuses a setting not on the list, a repeat, and a value
@@ -165,6 +169,11 @@ func (w *wasmHosts) command(_ context.Context, id string, req *rootdpb.SpawnHost
 	}
 	if err := w.fence.ensure(spec.GetEnv()); err != nil {
 		return nil, nil, &fileError{code: codes.Unavailable, msg: "root helper: the WASM worker fence is not in place, so no worker starts: " + err.Error()}
+	}
+	// The worker would also refuse to drop (worker applyConfinement); asked
+	// here, the create gets the reason, not a worker that exited.
+	if err := w.dropSafe(); err != nil {
+		return nil, nil, &fileError{code: codes.FailedPrecondition, msg: "root helper: no WASM worker starts: " + err.Error()}
 	}
 	var files []*os.File
 	closeAll := func() {
