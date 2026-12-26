@@ -1461,6 +1461,11 @@ with `source` (what it asks) and `last_error` (why the last ask failed).
    - A new worker has no file, and takes "none" as before. So does a
      worker pod on the chart's default `emptyDir` state volume after its
      pod was replaced; a container restart keeps the file.
+   - The file guards against a gateway that is not honest. It does not
+     guard against someone who can write on the worker's disk: they can
+     lower or remove the file between restarts, and nothing counts it
+     (the start log shows only the new value). Such a writer could change
+     the worker's database too.
 5. If the node logs refusals, see
    [Identity approval refused](#identity-approval-refused). After a
    wiped signer Secret, with every gateway restarted, the gateways refuse
@@ -1496,9 +1501,33 @@ This is a step of the restore. Once Aerol support confirms the restore
 of the cell, on each worker:
 
 1. Remove `identity-approved-floor.json` from the folder of the worker's
-   database (`SB_DB_PATH`).
-2. Restart the worker's sandboxd. It takes the cell's version from a
-   gateway, and writes the file again.
+   database (`SB_DB_PATH`). The command prints the file first, so the
+   change ticket can record the floor that was removed:
+
+   ```
+   ns=<the workers' namespace>
+   pod=<the worker pod>
+   kubectl -n $ns exec $pod -c agent -- sh -c 'f="$(dirname "$SB_DB_PATH")/identity-approved-floor.json"; cat "$f" && rm -- "$f" && echo "removed $f"'
+   ```
+
+   On a VM, remove the file from the folder of `SB_DB_PATH` in
+   `/etc/sandboxd/sandboxd.env`.
+2. Restart only the worker's sandboxd. A file removed while sandboxd
+   runs changes nothing until it starts again. In Kubernetes, use step 2
+   of the
+   [safe restart](kubernetes.md#the-edge-stops-serving-tls-about-an-hour-after-a-refused-certificate),
+   which signals only sandboxd:
+
+   ```
+   kubectl -n $ns exec $pod -c agent -- sh -c 'set -- $(pgrep -P 0 -x -f sandboxd); pgrep -a -P 0 -x -f sandboxd; [ $# = 1 ] || { echo "stop: $# processes match, not 1. Nothing was signalled."; exit 1; }; kill -TERM $1 && echo "sent SIGTERM to $1"'
+   ```
+
+   On a VM: `sudo systemctl restart sandboxd`. Sandboxes keep running
+   through either restart. Do not delete the worker pod: that ends every
+   sandbox on it, and on the chart's default `emptyDir` state volume it
+   also wipes the worker's database.
+3. The worker takes the cell's version from a gateway, and writes the
+   file again.
 
 ### Identity file after a wiped Secret
 
