@@ -284,14 +284,24 @@ type fakeRuntime struct {
 	enterOnce sync.Once
 	failOnce  error
 	creates   atomic.Int32
+	// createHonorsCtx makes createDelay end early when the create's context
+	// ends, as a real image pull does.
+	createHonorsCtx bool
 }
 
 func newFakeRuntime() *fakeRuntime {
 	return &fakeRuntime{states: map[string]*models.SandboxRuntimeState{}}
 }
 
-func (f *fakeRuntime) Create(_ context.Context, _ models.CreateSandboxRequest, sandboxID, _ string, _ []mounts.ContainerBind) (*models.SandboxRuntimeState, error) {
+func (f *fakeRuntime) Create(ctx context.Context, _ models.CreateSandboxRequest, sandboxID, _ string, _ []mounts.ContainerBind) (*models.SandboxRuntimeState, error) {
 	f.creates.Add(1)
+	if f.createHonorsCtx {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(f.createDelay):
+		}
+	}
 	if f.hold != nil {
 		f.enterOnce.Do(func() { close(f.entered) })
 		<-f.hold
@@ -303,7 +313,7 @@ func (f *fakeRuntime) Create(_ context.Context, _ models.CreateSandboxRequest, s
 	if failErr != nil {
 		return nil, failErr
 	}
-	if f.createDelay > 0 {
+	if f.createDelay > 0 && !f.createHonorsCtx {
 		time.Sleep(f.createDelay)
 	}
 	if f.createPanic {

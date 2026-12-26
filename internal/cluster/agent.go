@@ -816,20 +816,21 @@ func (a *Agent) RecordPlacement(ctx context.Context, sandboxID string, spec *mod
 		}
 	}
 	cmd := command{
-		Op:                     opPlace,
-		SandboxID:              sandboxID,
-		OwnerNodeID:            a.nodeID,
-		OwnerAPIURL:            a.apiURL,
-		OwnerDataPlaneHost:     a.dataPlaneHost,
-		Spec:                   QualifySpecName(spec, nameOwnerRef),
-		SecretRef:              secrets.Ref,
-		SecretVersion:          secrets.Version,
-		SecretRecipients:       normalizeSecretRecipientIDs(secrets.Recipients),
-		SecretSealGeneration:   secrets.SealGeneration,
-		IncarnationID:          incarnationID,
-		ExpectedIncarnationID:  expectedIncarnationID,
-		OwnerRef:               secrets.OwnerRef,
-		RefuseDeletedLifecycle: a.deletedLifecycleFenceReplicated(),
+		Op:                          opPlace,
+		SandboxID:                   sandboxID,
+		OwnerNodeID:                 a.nodeID,
+		OwnerAPIURL:                 a.apiURL,
+		OwnerDataPlaneHost:          a.dataPlaneHost,
+		Spec:                        QualifySpecName(spec, nameOwnerRef),
+		SecretRef:                   secrets.Ref,
+		SecretVersion:               secrets.Version,
+		SecretRecipients:            normalizeSecretRecipientIDs(secrets.Recipients),
+		SecretSealGeneration:        secrets.SealGeneration,
+		IncarnationID:               incarnationID,
+		ExpectedIncarnationID:       expectedIncarnationID,
+		OwnerRef:                    secrets.OwnerRef,
+		RefuseDeletedLifecycle:      a.deletedLifecycleFenceReplicated(),
+		RefuseOtherOwnerReservation: a.reservationOwnerFenceReplicated(),
 	}
 	return a.applyCommand(ctx, cmd)
 }
