@@ -38,8 +38,10 @@ func wireIsolateRuntime(ctx context.Context, cfg config.Config, logger *slog.Log
 	// jail user could open each group's /proc/<pid>/fd and environ, so a
 	// jail fails boot here, not on the first create. Split mode always
 	// jails (the helper refuses an unjailed group), and the sysctl is the
-	// host's, so this sandboxd reads it for the helper too. One read of a
-	// /proc/sys file, at boot only; no create pays for it.
+	// host's, so this sandboxd reads it for the helper too. A later change
+	// is caught at each group start (pkg/isolate jailDropSafe, the root
+	// helper's workerd hosts), which reads it again; this read is so a node
+	// set wrong does not boot.
 	if cfg.IsolateUseJail || hosts != nil {
 		if err := isolateDropSafe(); err != nil {
 			return nil, fmt.Errorf("isolate jail: %w", err)

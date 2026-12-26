@@ -55,6 +55,9 @@ const jailBaseName = ".base"
 // bits do not let it read.
 const jailWorkerdMode os.FileMode = 0o711
 
+// linkFile is os.Link; tests make it fail to reach the copy fallback.
+var linkFile = os.Link
+
 // lddCommand runs ldd; tests replace it with canned output.
 var lddCommand = func(binary string) ([]byte, error) {
 	return exec.Command("ldd", binary).CombinedOutput()
@@ -176,7 +179,7 @@ func linkGroupJail(chrootBase, groupDir string, runUID, runGID int) error {
 			return os.Chmod(dst, info.Mode().Perm())
 		case info.Mode().IsRegular():
 			_ = os.Remove(dst)
-			if err := os.Link(path, dst); err != nil {
+			if err := linkFile(path, dst); err != nil {
 				// Different filesystem or a link-restricted mount: fall back
 				// to a copy so the jail still works, only slower.
 				return copyFileMode(path, dst, info.Mode().Perm())

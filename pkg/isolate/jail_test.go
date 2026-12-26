@@ -29,6 +29,8 @@ func TestHostStartFailsClosedWhenJailRequiredUnrealizable(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// This tests the realize gate, not this host's fs.suid_dumpable.
+	stubJailDropSafe(t, nil)
 	jail := JailConfig{Require: true}
 	if runtime.GOOS == "linux" {
 		// On Linux applyJail is available, so force the gate via an invalid
