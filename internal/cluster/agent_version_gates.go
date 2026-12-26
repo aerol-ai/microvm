@@ -1,5 +1,11 @@
 package cluster
 
+import (
+	"expvar"
+	"sync"
+	"sync/atomic"
+)
+
 // Every version gate on a worker or ingress node goes through one of the
 // two methods below, never through a.gossip directly
 // (TestAgentGatesReadNoGossipDirectly). In remote mode no orchestrator node
@@ -50,4 +56,132 @@ func linkServersAtLeast(servers []LinkMember, v int) bool {
 		}
 	}
 	return len(servers) > 0
+}
+
+// agentGate is one version gate a worker or ingress node checks.
+type agentGate struct {
+	name string
+	v    int
+	// controlPlane gates read the orchestrator nodes alone; the others
+	// read every live member.
+	controlPlane bool
+	allowed      func(*Agent) bool
+}
+
+// agentVersionGates are every agent-side gate: the three that read the
+// control plane and the nine that read the whole cluster. The gate expvar
+// reports each one, and the remote-mode tests run each one;
+// TestAgentVersionGatesListEveryGate fails when an Agent method names a
+// gate constant and is not here.
+var agentVersionGates = []agentGate{
+	{"RestoredConfirmSupported", restoreHoldFSMOpsVersion, true, (*Agent).RestoredConfirmSupported},
+	{"RestoreHoldReportSupported", restoreHoldReportFSMOpsVersion, true, (*Agent).RestoreHoldReportSupported},
+	{"moveHandoffReplicated", moveHandoffFSMOpsVersion, true, (*Agent).moveHandoffReplicated},
+	{"AuditCallerWritesAllowed", auditCallerFSMOpsVersion, false, (*Agent).AuditCallerWritesAllowed},
+	{"deletedLifecycleFenceReplicated", deletedLifecycleFenceFSMOpsVersion, false, (*Agent).deletedLifecycleFenceReplicated},
+	{"DestroyAtAllowed", destroyAtFSMOpsVersion, false, (*Agent).DestroyAtAllowed},
+	{"IdentityAllowed", identityFSMOpsVersion, false, (*Agent).IdentityAllowed},
+	{"ServerKeyRingAllowed", ServerKeyRingFSMOpsVersion, false, (*Agent).ServerKeyRingAllowed},
+	{"specVersionFenceReplicated", specVersionFenceFSMOpsVersion, false, (*Agent).specVersionFenceReplicated},
+	{"SSHSessionOwnerRecordAllowed", sshSessionOwnerRecordFSMOpsVersion, false, (*Agent).SSHSessionOwnerRecordAllowed},
+	{"TokenPortsAllowed", tokenPortFSMOpsVersion, false, (*Agent).TokenPortsAllowed},
+	{"VolumeReclaimsReplicated", volumeReclaimFSMOpsVersion, false, (*Agent).VolumeReclaimsReplicated},
+}
+
+// The gate expvars read agentGateSource: the last agent built in this
+// process (one per process in production). NewAgent sets it and Close
+// clears it, both through useAgentGateSource, which agentGateMu keeps in
+// step with the gauge's keys. Neither runs on a request path.
+var (
+	agentGateMu     sync.Mutex
+	agentGateSource atomic.Pointer[Agent]
+	// aerolvm_agent_version_gate is each gate's value, 1 (on) or 0 (off),
+	// keyed by gate: an expvar.Map of numbers, so the Prometheus and OTEL
+	// exporters emit one series per gate. It is empty with no agent (a
+	// server node, a single node, cluster mode off), so a gate never reads
+	// as off where there is none.
+	agentGateGauge = expvar.NewMap("aerolvm_agent_version_gate")
+)
+
+// aerolvm_agent_version_gates is the same gates as one JSON object, with
+// the link view they read in remote mode (agentGateReport). Before these
+// two, nothing showed a gate that stayed off, which is how the remote-mode
+// gates (#2230) hid. Both are computed on read, from the gates' own
+// methods, so they add no work outside a scrape. The JSON object shows on
+// /debug/vars only: the exporters take numbers and maps of numbers.
+func init() {
+	expvar.Publish("aerolvm_agent_version_gates", expvar.Func(func() any { return agentGateReport(agentGateSource.Load()) }))
+}
+
+// useAgentGateSource points the gate expvars at a; nil empties the gauge.
+func useAgentGateSource(a *Agent) {
+	agentGateMu.Lock()
+	defer agentGateMu.Unlock()
+	useAgentGateSourceLocked(a)
+}
+
+func useAgentGateSourceLocked(a *Agent) {
+	agentGateSource.Store(a)
+	agentGateGauge.Init()
+	if a == nil {
+		return
+	}
+	for _, g := range agentVersionGates {
+		agentGateGauge.Set(g.name, expvar.Func(func() any { return agentGateValue(g, agentGateSource.Load()) }))
+	}
+}
+
+// dropAgentGateSource clears the gate expvars' source if it is still a
+// (Agent.Close): a newer agent's stays.
+func dropAgentGateSource(a *Agent) {
+	agentGateMu.Lock()
+	defer agentGateMu.Unlock()
+	if agentGateSource.Load() == a {
+		useAgentGateSourceLocked(nil)
+	}
+}
+
+// agentGateValue is g on a, as the expvars show it: 1 or 0.
+func agentGateValue(g agentGate, a *Agent) int {
+	if g.allowed(a) {
+		return 1
+	}
+	return 0
+}
+
+// agentGateServer is one orchestrator node in the gate report.
+type agentGateServer struct {
+	NodeID        string `json:"node_id"`
+	FSMOpsVersion int    `json:"fsm_ops_version"`
+}
+
+// agentGateReport is the JSON expvar's value for a. With no agent it is
+// {"agent": false} and nothing else. With one, "agent" is true and "gates"
+// maps each gate to 1 or 0. An agent with a link adds "link_servers", the
+// servers its gates read, and "link_view_updated_unix", when that list
+// last came from an answer (0 before the first).
+func agentGateReport(a *Agent) map[string]any {
+	if a == nil {
+		return map[string]any{"agent": false}
+	}
+	gates := make(map[string]int, len(agentVersionGates))
+	for _, g := range agentVersionGates {
+		gates[g.name] = agentGateValue(g, a)
+	}
+	out := map[string]any{"agent": true, "gates": gates}
+	if a.link == nil {
+		return out
+	}
+	servers, updated := a.link.serverView()
+	list := make([]agentGateServer, 0, len(servers))
+	for _, s := range servers {
+		list = append(list, agentGateServer{NodeID: s.NodeID, FSMOpsVersion: s.FSMOpsVersion})
+	}
+	var at int64
+	if !updated.IsZero() {
+		at = updated.Unix()
+	}
+	out["link_servers"] = list
+	out["link_view_updated_unix"] = at
+	return out
 }
