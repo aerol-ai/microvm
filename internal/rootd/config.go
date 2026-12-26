@@ -872,7 +872,7 @@ func hostsFromEnv(getenv func(string) string, path func(k, def string) string, s
 		return h, fmt.Errorf("SB_ISOLATE_JAIL_UID=%d: cannot check that it is a system user of its own: %w", jailUID, err)
 	} else if why := db.Problems(jailUID, jailGID); len(why) > 0 {
 		return h, fmt.Errorf("SB_ISOLATE_JAIL_UID=%d SB_ISOLATE_JAIL_GID=%d: %s. The root helper starts no V8 group as a user that is not a system user of its own "+
-			"(not root, no login shell, in no group that gives root rights: %s); use the sandboxd-isolate user install.sh --with-isolate makes, or leave both unset for %d",
+			"(not root, no login shell, in no group that gives root rights: %s, and no group of a user who can log in); use the sandboxd-isolate user install.sh --with-isolate makes, or leave both unset for %d",
 			jailUID, jailGID, strings.Join(why, "; "), hostuser.AdminGroupList, defaultV8JailID)
 	}
 	jitless, err := envBool(getenv, "SB_ISOLATE_JITLESS")

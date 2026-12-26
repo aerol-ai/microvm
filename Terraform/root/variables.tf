@@ -512,9 +512,10 @@ variable "firecracker" {
     and writes its ids. In single the bootstrap writes uid and gid 1000, as
     before, so a module upgrade leaves each node's start script as it was;
     sandboxd runs as root there, and at start it replaces a jailer user that
-    is a login user or in a group that gives root rights (root, sudo, wheel,
-    admin, docker, lxd) with sandboxd-jailer, which it makes if the node has
-    none. A value set here is written as it is and treated the same way. In
+    is a login user, in a group that gives root rights (root, sudo, wheel,
+    admin, docker, lxd, libvirt, incus-admin, disk) or in a login user's
+    group with sandboxd-jailer, which it makes if the node has none. A
+    value set here is written as it is and treated the same way. In
     split sandboxd refuses to start Firecracker with such a user; root is
     refused in both modes.
   EOT
