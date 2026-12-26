@@ -527,7 +527,10 @@ type DeniedDeleteProofReleaser interface {
 // ForDenied: a deleted node never comes back to confirm. Only the leader
 // sends it, as for the prune: one writer, not one per server. It keeps no
 // state of its own: what is left is in the FSM, so after a leader change
-// the next leader's tick goes on from there. A page that takes no record
+// the next leader's tick goes on from there. It counts the rows the apply
+// took the node off, read back from the FSM around the write, not the rows
+// it sent: applyCommand does not return the apply's answer, and a row
+// another write took off first is not this call's. A page that takes no record
 // (below the gate, or an index row the apply would not change) moves to
 // the next node, so it cannot loop; so does a node that is no longer
 // denied when the entry applies (a fresh join replaced the deny).
@@ -548,6 +551,7 @@ func (c *Cluster) ReleaseDeniedDeleteProofs(ctx context.Context) (int, error) {
 			if releaseDeniedBeforeWrite != nil {
 				releaseDeniedBeforeWrite(node)
 			}
+			before := c.fsm.awaitingAmong(node, page.Rows)
 			err := c.applyCommand(ctx, cmd)
 			if errors.Is(err, ErrDestroyedConfirmNotDenied) {
 				break
@@ -558,10 +562,23 @@ func (c *Cluster) ReleaseDeniedDeleteProofs(ctx context.Context) (int, error) {
 			if next := c.fsm.deleteProofsAwaiting(node, DestroyedRow{}, 1); len(next.Rows) > 0 && next.Rows[0] == page.Rows[0] {
 				break
 			}
-			released += len(page.Rows)
+			released += before - c.fsm.awaitingAmong(node, page.Rows)
 		}
 	}
 	return released, nil
+}
+
+// awaitingAmong counts the rows whose record still waits for node.
+func (f *placementFSM) awaitingAmong(node string, rows []DestroyedRow) int {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	n := 0
+	for _, r := range rows {
+		if acl, ok := f.auditACLs[auditACLKey(r.SandboxID, r.IncarnationID)]; ok && slices.Contains(acl.AwaitNodes, node) {
+			n++
+		}
+	}
+	return n
 }
 
 // deniedNodesAwaited are the deleted nodes some record still waits for, in

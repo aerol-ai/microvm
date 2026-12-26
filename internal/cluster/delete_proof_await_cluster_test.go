@@ -242,6 +242,50 @@ func TestReleaseDeniedDeleteProofsBudgetIsPerCall(t *testing.T) {
 	}
 }
 
+// TestReleaseDeniedDeleteProofsCountsWhatTheApplyTookOff: the call reports
+// the records its writes took a deleted node off, not the rows it sent. A
+// row that another write took the node off first, between the leader's
+// read and its write, is not counted.
+func TestReleaseDeniedDeleteProofsCountsWhatTheApplyTookOff(t *testing.T) {
+	old, oldPages, oldRows := denyReleaseBatch, deniedReleaseMaxPages, deniedReleasePageRows
+	t.Cleanup(func() { denyReleaseBatch, deniedReleaseMaxPages, deniedReleasePageRows = old, oldPages, oldRows })
+	// The deny takes one record; the other two make one page of two.
+	denyReleaseBatch, deniedReleaseMaxPages, deniedReleasePageRows = 1, 1, 2
+
+	c, cleanup := newTestCluster(t, "s-1", true, nil)
+	defer cleanup()
+	waitForLeader(t, c, 10*time.Second)
+	writeActiveVersionForTest(t, c)
+	for i := 1; i <= 3; i++ {
+		id := fmt.Sprintf("sb-w-a-%d", i)
+		applyRaftCommand(t, c, command{Op: opPlace, SandboxID: id, OwnerNodeID: "w-a", IncarnationID: "inc-" + id})
+		applyRaftCommand(t, c, command{Op: opDelete, SandboxID: id, ExpectedIncarnationID: "inc-" + id,
+			ExpiresUnix: time.Now().Add(time.Hour).Unix(), Proposer: ServerProposer("s-1"), AwaitOwnerConfirm: true})
+	}
+	applyRaftCommand(t, c, denyCmd("w-a", time.Now().UnixNano()))
+	if n := c.fsm.deleteProofsAwaitingCount(); n != 2 {
+		t.Fatalf("after the deny %d records wait, want 2 (the batch is 1)", n)
+	}
+
+	t.Cleanup(func() { releaseDeniedBeforeWrite = nil })
+	releaseDeniedBeforeWrite = func(node string) {
+		releaseDeniedBeforeWrite = nil
+		page := c.fsm.deleteProofsAwaiting(node, DestroyedRow{}, 2)
+		r := page.Rows[1]
+		c.fsm.mu.Lock()
+		c.fsm.releaseAwaitNodeLocked(auditACLKey(r.SandboxID, r.IncarnationID), node)
+		c.fsm.mu.Unlock()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if n, err := c.ReleaseDeniedDeleteProofs(ctx); err != nil || n != 1 {
+		t.Fatalf("released %d, %v; want 1: the page sent two rows, and the apply took the node off one", n, err)
+	}
+	if n := c.fsm.deleteProofsAwaitingCount(); n != 0 {
+		t.Fatalf("after the release %d records wait, want 0", n)
+	}
+}
+
 // TestServerConfirmDestroyedNeedsTheGate: a server's own confirm and a
 // forwarded one reach the leader's admit rule, which refuses op 76 until
 // the cell's active version is the feature's; at the gate the server's

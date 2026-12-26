@@ -825,9 +825,21 @@ func TestAgentDeleteProofs(t *testing.T) {
 	if !agent.AwaitsDeleteConfirms() {
 		t.Fatal("a remote worker does not ask")
 	}
+	// The same worker in a flat cluster, its servers now at the version:
+	// it still never asks. Only a remote cell's leader makes records wait,
+	// so its asking would be a wasted call every reconcile pass.
+	agent.cfg.ClusterOrchestratorRemote = false
+	if !agent.deleteProofReadServed() || agent.AwaitsDeleteConfirms() {
+		t.Fatalf("a flat cluster's worker with its servers at the version: served=%v asks=%v",
+			agent.deleteProofReadServed(), agent.AwaitsDeleteConfirms())
+	}
+	agent.cfg.ClusterOrchestratorRemote = true
+	// A remote gateway, the servers at the version: it never owns a
+	// sandbox, so no record waits for it.
 	agent.cfg.NodeRole = config.NodeRoleIngress
-	if agent.AwaitsDeleteConfirms() {
-		t.Fatal("a gateway asks; it never owns a sandbox")
+	if !agent.deleteProofReadServed() || agent.AwaitsDeleteConfirms() {
+		t.Fatalf("a remote gateway with its servers at the version: served=%v asks=%v",
+			agent.deleteProofReadServed(), agent.AwaitsDeleteConfirms())
 	}
 
 	var none *Agent
