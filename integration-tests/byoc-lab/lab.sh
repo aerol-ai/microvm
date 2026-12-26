@@ -22,8 +22,8 @@
 #              B's enrollment credential, B's own identity provider (Dex,
 #              in cell B) and B's identity file naming it, then B, and
 #              waits until both cells are Ready
-#   check      only443, members, create-exec, tokens, failover, drain, previews
-#              and abandoned
+#   check      only443, members, create-exec, tokens, failover, drain, previews,
+#              abandoned and signin
 #   only443    a pod in B reaches A through the forwarders on 443, and none
 #              of A's own ports: B's nodes carry a firewall (chain BYOC-LAB,
 #              the customer's) that lets out only 443 and DNS, and nothing
@@ -50,6 +50,11 @@
 #              "Sandbox not found", the worker's AerolNode and pod go,
 #              and a new worker serves. It notes how long the sandbox's
 #              container still ran after the 204
+#   signin     a sign-in change on the console path (#2168): proposed on A
+#              with A's admin token, it waits at B's gateways; B's admin
+#              approves it at a B gateway; then A's cell holds it as the
+#              console's version, B's gateways use it, and a Dex sign-in
+#              still works
 #   upgrade    a second build; A's spec.version raised alone: the cell rolls
 #              B's nodes too, B follows with its spec.version still on the
 #              old one and rolls nothing back
@@ -610,9 +615,11 @@ dex_reach() {
 # keys are Dex's key set, read here from the running Dex into the key
 # jwks.json (jwks_file): no node fetches the issuer's https URL, so none
 # needs to trust a certificate for it, and no B node needs a path to Dex.
-# TODO(#2168): B's identity file comes from B's own Helm values only until
-# Phase 4i lands. Then the lab takes the console path instead: the file is
-# proposed on A, and B's admin approves it at a B gateway.
+# This Helm file is the install's version: B's admin needs Dex to sign in
+# before they can approve anything, so it cannot come by the console path.
+# A gateway signs it by itself as the first version. Changes after it take
+# the console path (check_signin): proposed on A, approved by B's admin at
+# a B gateway.
 identity_file() {
   dex_reach || die "no port-forward to Dex"
   curl -sf --max-time 30 "http://127.0.0.1:$port_dex/dex/keys" >"$sd/dex-jwks.json" || die "no key set from Dex"
@@ -837,6 +844,89 @@ check_only443() {
   rc=0
   [[ "$out" -gt 0 ]] || rc=1
   step "$rc" "only443: the gateways' links went through the link forwarder ($out connections)"
+}
+
+# check_signin (#2168): a sign-in change on the console path. Aerol
+# proposes it on A with A's admin token, as Aerol's console does with a
+# fleet ticket; B's own people may not. Nothing uses it while it waits at
+# B's gateways. B's admin approves it at a B gateway with the SHA-256 of
+# the file they read; then A's cell holds it as the console's version, B's
+# gateways use it, and sign-in through Dex still works. B's Helm file
+# (identity_file) stays the install's: it names Dex, and the change keeps
+# its jwks_file, which a console change may keep but never add or change.
+# Each run proposes a new display name, so a second run is a new change.
+check_signin() {
+  local id base out rc body sum code port first i
+  id="byoc-lab-$(date +%s)"
+  # A B gateway signs B's Helm file as version 1 on a pass after B is up.
+  # A proposal on version 0 made before then goes stale when version 1
+  # lands, so wait for a signed version: the gateway's, or the console's
+  # after an earlier run.
+  for i in $(seq 1 90); do
+    out="$(api a GET /cluster/signin/file || true)"
+    base="$(j "d['version'] if d['version'] >= 1 and d['source'] in ('gateway', 'console') else ''" <<<"$out" 2>/dev/null)" || base=""
+    [[ -n "$base" ]] && break
+    sleep 2
+  done
+  rc=0
+  [[ "$base" =~ ^[1-9][0-9]*$ && -s "$sd/identity.yaml" ]] || rc=1
+  step "$rc" "signin: A's cell holds a signed sign-in version" "$(cut -c1-200 <<<"$out")"
+  ((rc)) && return 0
+  sed "s/^    display_name: BYOC lab Dex\$/    display_name: BYOC lab Dex ($id)/" "$sd/identity.yaml" >"$sd/identity-$id.yaml"
+  body="$(python3 -c 'import json,sys; print(json.dumps({"id": sys.argv[1], "base_version": int(sys.argv[2]), "content": open(sys.argv[3]).read()}))' "$id" "$base" "$sd/identity-$id.yaml")"
+  out="$(api a POST /cluster/signin/proposals "$body" || true)"
+  first="$(j "d['status'] + ' ' + d['created_at']" <<<"$out" 2>/dev/null)" || first=""
+  rc=0
+  [[ "$first" == "pending "* ]] && grep -qF -- "($id)" "$sd/identity-$id.yaml" || rc=1
+  step "$rc" "signin: Aerol proposes a change on A" "$(cut -c1-200 <<<"$out")"
+  ((rc)) && return 0
+  out="$(api a POST /cluster/signin/proposals "$body" || true)"
+  rc=0
+  [[ "$(j "d['status'] + ' ' + d['created_at']" <<<"$out" 2>/dev/null)" == "$first" ]] || rc=1
+  step "$rc" "signin: the same proposal sent again is the same proposal" "$(cut -c1-200 <<<"$out")"
+  # B's gateways read A's proposals over the link.
+  sum="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$sd/identity-$id.yaml")"
+  for i in $(seq 1 30); do
+    out="$(api b GET "/identity/signin/proposals/$id" || true)"
+    [[ "$(j "d['status']" <<<"$out" 2>/dev/null)" == pending ]] && break
+    sleep 2
+  done
+  rc=0
+  [[ "$(j "d['status'] + ' ' + d['content_sha256']" <<<"$out" 2>/dev/null)" == "pending $sum" ]] || rc=1
+  [[ "$(api b GET /identity/signin/file | j "d['version']" 2>/dev/null)" == "$base" ]] || rc=1
+  step "$rc" "signin: it waits at a B gateway, and B keeps version $base" "$(cut -c1-200 <<<"$out")"
+  ((rc)) && return 0
+  port="$(reach b)" || port=""
+  code="$(curl -s -o "$sd/last-body" -w '%{http_code}' --max-time 60 -H "@$sd/auth-b" -H 'Content-Type: application/json' \
+    -X POST "http://127.0.0.1:$port/v1/identity/signin/proposals/$id/approve" -d '{"base_version":'"$base"',"content_sha256":"'"$sum"'"}' || true)"
+  rc=0
+  [[ "$code" == 200 || "$code" == 202 ]] || rc=1
+  step "$rc" "signin: B's admin approves it at a B gateway ($code)" "$(cut -c1-200 "$sd/last-body")"
+  ((rc)) && return 0
+  for i in $(seq 1 60); do
+    out="$(api a GET /cluster/signin/file || true)"
+    [[ "$(j "d['source'] + ' ' + d.get('proposal_id', '')" <<<"$out" 2>/dev/null)" == "console $id" ]] && break
+    sleep 2
+  done
+  rc=0
+  [[ "$(j "d['source'] + ' ' + d.get('proposal_id', '') + ' ' + str(d['version'] > $base)" <<<"$out" 2>/dev/null)" == "console $id True" ]] || rc=1
+  step "$rc" "signin: A's cell holds it as the console's version" "$(cut -c1-200 <<<"$out")"
+  for i in $(seq 1 30); do
+    out="$(api b GET /identity/signin/file || true)"
+    [[ "$(j "d.get('proposal_id', '')" <<<"$out" 2>/dev/null)" == "$id" ]] && break
+    sleep 2
+  done
+  rc=0
+  [[ "$(j "d.get('proposal_id', '')" <<<"$out" 2>/dev/null)" == "$id" ]] || rc=1
+  # Sign-in through Dex still works on the new version.
+  if dex_login; then
+    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -H "@$sd/auth-dex" "http://127.0.0.1:$port/v1/cluster/members" || true)"
+  else
+    code=none
+  fi
+  rm -f "$sd/auth-dex"
+  [[ "$code" == 200 ]] || rc=1
+  step "$rc" "signin: B's gateways use it, and a Dex sign-in still works ($code)" "$(cut -c1-200 <<<"$out")"
 }
 
 check_members() {
@@ -2038,7 +2128,7 @@ down() {
 for s in "$@"; do
   case "$s" in
     up) up ;;
-    check) check_only443; check_members; check_create_exec; check_tokens; check_failover; check_drain; check_previews; check_abandoned ;;
+    check) check_only443; check_members; check_create_exec; check_tokens; check_failover; check_drain; check_previews; check_abandoned; check_signin ;;
     only443) check_only443 ;;
     members) check_members ;;
     create-exec) check_create_exec ;;
@@ -2047,6 +2137,7 @@ for s in "$@"; do
     drain) check_drain ;;
     previews) check_previews ;;
     abandoned) check_abandoned ;;
+    signin) check_signin ;;
     logs) logs ;;
     upgrade) check_upgrade ;;
     netem) netem ;;

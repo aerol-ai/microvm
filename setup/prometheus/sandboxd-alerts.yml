@@ -1105,12 +1105,13 @@ groups:
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-waiting"
 
       # A remote cell's signer gateway holds an identity-file approval the
-      # cell has not taken for 15 minutes (internal/service
-      # identity_approval.go): the signer Secret's floor is above the
-      # cell's version. The gauge is the time since the approval, set each
-      # pass while the gateways send it again; 0 once the cell takes it.
-      # Nodes keep the file they use, but a node that restarts meanwhile
-      # waits for the approved one (SandboxdIdentityWaiting).
+      # cell has not taken for about 20 minutes: the gauge over 15 minutes,
+      # held for 5 (internal/service identity_approval.go). The signer
+      # Secret's floor is above the cell's version. The gauge is the time
+      # since the approval, set each pass while the gateways send it again;
+      # 0 once the cell takes it. Nodes keep the file they use, but a node
+      # that restarts meanwhile waits for the approved one
+      # (SandboxdIdentityWaiting).
       - alert: SandboxdIdentityApprovalUnpublished
         expr: max by (instance) (aerolvm_identity_approval_unpublished_seconds) > 900
         for: 5m
@@ -1118,8 +1119,8 @@ groups:
           severity: warning
           component: key-custody
         annotations:
-          summary: "an approved identity file has not reached the cell for 15 minutes"
-          description: "{{ $labels.instance }} holds an identity-file approval the cell has not taken for over 15 minutes. Nodes keep the file they use; a node that restarts waits for the approved one. The gateways send it again every pass."
+          summary: "an approved identity file has not reached the cell for 20 minutes"
+          description: "{{ $labels.instance }} holds an identity-file approval the cell has not taken for over 20 minutes. Nodes keep the file they use; a node that restarts waits for the approved one. The gateways send it again every pass."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-approval-unpublished"
 
       # A remote cell's signer gateway read a changed Helm identity file
