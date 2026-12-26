@@ -669,14 +669,19 @@ func (s *server) handleDaytonaPTYConnect(w http.ResponseWriter, r *http.Request,
 	}
 	defer conn.Close()
 
-	sess := pty.sess
-	frames, unsubscribe := sess.Subscribe()
-	defer unsubscribe()
 	// Pings keep proxies that close idle WebSockets from cutting a quiet
 	// terminal, and a client that vanished is noticed by the read deadline.
 	extend, stopLiveness := armExecStreamLiveness(conn, s.execStreamLiveness())
 	defer stopLiveness()
+	pumpDaytonaPTY(conn, pty.sess, extend)
+}
 
+// pumpDaytonaPTY runs one client's connection to a terminal: the client's
+// input to the shell, and the shell's output (the replay buffer first) to
+// the client, until either side ends.
+func pumpDaytonaPTY(conn terminalConn, sess terminalSession, extend func()) {
+	frames, unsubscribe := sess.Subscribe()
+	defer unsubscribe()
 	if err := conn.WriteJSON(daytonaPTYControl{Type: "control", Status: "connected"}); err != nil {
 		return
 	}
@@ -698,6 +703,7 @@ func (s *server) handleDaytonaPTYConnect(w http.ResponseWriter, r *http.Request,
 			_, _ = sess.Write(data)
 		}
 	}()
+	defer endTerminalPump(conn, clientGone)
 
 	for {
 		select {
@@ -713,6 +719,7 @@ func (s *server) handleDaytonaPTYConnect(w http.ResponseWriter, r *http.Request,
 				return
 			}
 			if err := conn.WriteMessage(websocket.BinaryMessage, frame.Data); err != nil {
+				waitForTerminalInput(clientGone)
 				return
 			}
 		}
