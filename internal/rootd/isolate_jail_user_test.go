@@ -10,25 +10,33 @@ import (
 	"github.com/aerol-ai/microvm/internal/hostuser"
 )
 
-// prodPasswdPath is passwdPath as the helper ships it, read before init
-// below points the package's tests at no passwd file: the jail uids the
-// other tests use must not depend on who logs in on the machine running
-// them.
-var prodPasswdPath = passwdPath
+// prodUserFiles is userFiles as the helper ships it, read before init
+// below points the package's tests at no user or group file: the jail ids
+// the other tests use must not depend on the users and groups of the
+// machine running them.
+var prodUserFiles = userFiles
 
-func init() { passwdPath = "/nonexistent/aerolvm-rootd-test-passwd" }
+// noUserFiles are files that are not there: no users, no groups.
+var noUserFiles = hostuser.Files{Users: "/nonexistent/aerolvm-rootd-test-passwd", Groups: "/nonexistent/aerolvm-rootd-test-group"}
 
-// TestV8JailUserIsNoLoginUser: the helper starts no V8 group as a user a
-// person logs in as, and by default runs it as a system id of its own.
+func init() { userFiles = noUserFiles }
+
+// TestV8JailUserIsNoLoginUser: the helper starts no V8 group as a user that
+// is not a system user of its own (hostuser), and by default runs it as a
+// system id of its own.
 func TestV8JailUserIsNoLoginUser(t *testing.T) {
-	if prodPasswdPath != hostuser.PasswdPath {
-		t.Fatalf("the helper reads %s, want %s", prodPasswdPath, hostuser.PasswdPath)
+	if prodUserFiles != hostuser.HostFiles() {
+		t.Fatalf("the helper reads %+v, want %+v", prodUserFiles, hostuser.HostFiles())
 	}
-	passwd := filepath.Join(t.TempDir(), "passwd")
-	if err := os.WriteFile(passwd, []byte("ubuntu:x:1000:1000:Ubuntu:/home/ubuntu:/bin/bash\nsandboxd-isolate:x:998:998::/nonexistent:/usr/sbin/nologin\n"), 0o644); err != nil {
+	dir := t.TempDir()
+	host := hostuser.Files{Users: filepath.Join(dir, "passwd"), Groups: filepath.Join(dir, "group")}
+	if err := os.WriteFile(host.Users, []byte("ubuntu:x:1000:1000:Ubuntu:/home/ubuntu:/bin/bash\nsandboxd-isolate:x:998:998::/nonexistent:/usr/sbin/nologin\nci:x:997:997::/:/usr/sbin/nologin\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { passwdPath = "/nonexistent/aerolvm-rootd-test-passwd" })
+	if err := os.WriteFile(host.Groups, []byte("docker:x:999:ci\nsandboxd-isolate:x:998:\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { userFiles = noUserFiles })
 	stubHost(t, 1024, nil)
 	old := selfExecutable
 	selfExecutable = func() (string, error) { return "/usr/local/bin/aerolvm-rootd", nil }
@@ -37,19 +45,23 @@ func TestV8JailUserIsNoLoginUser(t *testing.T) {
 
 	for _, tc := range []struct {
 		name    string
-		passwd  string
+		files   hostuser.Files
 		env     map[string]string
 		want    string // "" loads
 		wantUID int
 	}{
-		{name: "the default", passwd: passwd, wantUID: defaultV8JailID},
-		{name: "the installer's nologin user", passwd: passwd, env: map[string]string{"SB_ISOLATE_JAIL_UID": "998", "SB_ISOLATE_JAIL_GID": "998"}, wantUID: 998},
-		{name: "a login user", passwd: passwd, env: map[string]string{"SB_ISOLATE_JAIL_UID": "1000", "SB_ISOLATE_JAIL_GID": "1000"},
-			want: `SB_ISOLATE_JAIL_UID=1000 is the login user ubuntu (shell "/bin/bash"`},
-		{name: "a passwd file it cannot read", passwd: t.TempDir(), want: "cannot check that no one logs in as it"},
+		{name: "the default", files: host, wantUID: defaultV8JailID},
+		{name: "the installer's nologin user", files: host, env: map[string]string{"SB_ISOLATE_JAIL_UID": "998", "SB_ISOLATE_JAIL_GID": "998"}, wantUID: 998},
+		{name: "a login user", files: host, env: map[string]string{"SB_ISOLATE_JAIL_UID": "1000", "SB_ISOLATE_JAIL_GID": "1000"},
+			want: "SB_ISOLATE_JAIL_UID=1000 SB_ISOLATE_JAIL_GID=1000: uid 1000 is the user ubuntu, with the login shell /bin/bash"},
+		{name: "a nologin user in the docker group", files: host, env: map[string]string{"SB_ISOLATE_JAIL_UID": "997", "SB_ISOLATE_JAIL_GID": "997"},
+			want: "uid 997 is the user ci, in the docker group"},
+		{name: "the docker group's gid", files: host, env: map[string]string{"SB_ISOLATE_JAIL_GID": "999"}, want: "gid 999 is the docker group"},
+		{name: "a user file it cannot read", files: hostuser.Files{Users: t.TempDir(), Groups: host.Groups}, want: "cannot check that it is a system user of its own"},
+		{name: "a group file it cannot read", files: hostuser.Files{Users: host.Users, Groups: t.TempDir()}, want: "cannot check that it is a system user of its own"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			passwdPath = tc.passwd
+			userFiles = tc.files
 			e := map[string]string{"SB_ROOTD_SOCKET_GROUP": gid, "SB_ENABLE_ISOLATE": "true"}
 			for k, v := range tc.env {
 				e[k] = v

@@ -63,25 +63,27 @@ const DefaultWasmWorkerID = 61000
 // files and memory, and whom an escaped workerd would run as.
 const DefaultIsolateJailID = 61001
 
-// isolatePasswdPath is the passwd file the jail user check reads (tests
-// point it elsewhere).
-var isolatePasswdPath = hostuser.PasswdPath
+// isolateUserFiles are the user and group files the jail user check reads
+// (tests point it elsewhere).
+var isolateUserFiles = hostuser.HostFiles()
 
-// checkIsolateJailUser refuses a jail uid that the WASM workers run as
+// checkIsolateJailUser refuses a jail user that the WASM workers run as
 // (whatever their drop setting: a worker started before a change may still
-// run as it), or that a person logs in as on this host.
-func checkIsolateJailUser(uid, wasmUID int) error {
+// run as it), or that is not a system user of its own on this host
+// (hostuser: root, a login shell, an admin group such as docker).
+func checkIsolateJailUser(uid, gid, wasmUID int) error {
 	if uid == wasmUID {
 		return fmt.Errorf("SB_ISOLATE_JAIL_UID=%d is the WASM workers' uid (SB_WASM_WORKER_UID): an escape from either runtime could read the other's processes; leave SB_ISOLATE_JAIL_UID unset for its default %d", uid, DefaultIsolateJailID)
 	}
-	login, ok, err := hostuser.LoginAs(isolatePasswdPath, uid)
+	db, err := hostuser.Read(isolateUserFiles)
 	if err != nil {
-		return fmt.Errorf("SB_ISOLATE_JAIL_UID=%d: cannot check that no one logs in as it: %w", uid, err)
+		return fmt.Errorf("SB_ISOLATE_JAIL_UID=%d: cannot check that it is a system user of its own: %w", uid, err)
 	}
-	if ok {
-		return fmt.Errorf("SB_ISOLATE_JAIL_UID=%d is the login user %s (shell %q in %s): a person who logs in as it could read a jailed workerd's files and memory, and an escaped workerd would run as them; "+
-			"use a system user of its own, such as the sandboxd-isolate user install.sh --with-isolate makes, or leave SB_ISOLATE_JAIL_UID and SB_ISOLATE_JAIL_GID unset for their default %d",
-			uid, login.Name, login.Shell, isolatePasswdPath, DefaultIsolateJailID)
+	if why := db.Problems(uid, gid); len(why) > 0 {
+		return fmt.Errorf("SB_ISOLATE_JAIL_UID=%d SB_ISOLATE_JAIL_GID=%d: %s. Every jailed workerd runs as this user, so whoever logs in as it, or has root through its groups, could read a jailed workerd's files and memory, and an escaped workerd would run as them. "+
+			"It must be a system user of its own: not root, no login shell, in no group that gives root rights (%s). "+
+			"Use the sandboxd-isolate user install.sh --with-isolate makes, or leave SB_ISOLATE_JAIL_UID and SB_ISOLATE_JAIL_GID unset for their default %d",
+			uid, gid, strings.Join(why, "; "), hostuser.AdminGroupList, DefaultIsolateJailID)
 	}
 	return nil
 }
@@ -3768,7 +3770,7 @@ func load(keyTool bool) (Config, error) {
 			if cfg.IsolateJailUID == 0 || cfg.IsolateJailGID == 0 {
 				return Config{}, errors.New("SB_ISOLATE_JAIL_UID/SB_ISOLATE_JAIL_GID must be non-root (> 0) when SB_ISOLATE_USE_JAIL=true")
 			}
-			if err := checkIsolateJailUser(cfg.IsolateJailUID, cfg.WasmWorkerUID); err != nil {
+			if err := checkIsolateJailUser(cfg.IsolateJailUID, cfg.IsolateJailGID, cfg.WasmWorkerUID); err != nil {
 				return Config{}, err
 			}
 			if cfg.IsolateJailCgroupRoot == "" || !filepath.IsAbs(cfg.IsolateJailCgroupRoot) {

@@ -1,16 +1,19 @@
-// Package hostuser answers one question about a uid a sandbox process will
-// run as: does a person log in as it?
+// Package hostuser decides whether the uid and gid a sandbox process will
+// run as are a system user of their own: not root, no login shell, and in
+// no group that gives root rights. The V8 jail (internal/config,
+// internal/rootd) and the Firecracker jailer
+// (internal/runtime/firecracker) use these same rules.
 //
-// A jailed workerd runs as its jail user. Linux lets any process of the
-// same uid and gid read a dumpable process's /proc/<pid>/fd and memory,
-// and a process that escapes the jail runs as that user. When the jail
-// user is also a login user (uid 1000 is "ubuntu" on Ubuntu cloud images
-// and "ec2-user" on Amazon Linux, usually with sudo), whoever logs in as
-// it gets both. So config refuses such a uid for a jail.
+// All sandboxes of one runtime on a node share that user. Linux lets any
+// process of the same uid and gid read a dumpable process's
+// /proc/<pid>/fd and memory, and a process that escapes its jail runs as
+// that user. So the user must be no one else's: uid 1000 is "ubuntu" on
+// Ubuntu cloud images and "ec2-user" on Amazon Linux, usually with sudo,
+// and a user in the docker group reaches the Docker socket, which is root.
 //
-// Only the passwd file is read, not NSS: a user that only LDAP or SSSD
-// knows is not seen. sandboxd runs with no rights in privilege mode split
-// and must not exec getent at config load.
+// Only the user and group files are read, not NSS: a user or group that
+// only LDAP or SSSD knows is not seen. sandboxd runs with no rights in
+// privilege mode split and must not exec getent at config load.
 package hostuser
 
 import (
@@ -19,60 +22,208 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
 
-// PasswdPath is the passwd file config reads.
-const PasswdPath = "/etc/passwd"
+// The host's user and group files.
+const (
+	PasswdPath = "/etc/passwd"
+	GroupPath  = "/etc/group"
+)
 
-// Login is a passwd entry whose shell lets a person log in.
-type Login struct {
-	Name, Shell string
+// AdminGroups are the groups whose members can become root, or do as much
+// through a daemon (docker, lxd): sudo on Debian and Ubuntu, wheel on
+// Amazon Linux and Fedora, admin on older Ubuntu.
+var AdminGroups = map[string]bool{"root": true, "sudo": true, "wheel": true, "admin": true, "docker": true, "lxd": true}
+
+// AdminGroupList names AdminGroups for an error message.
+const AdminGroupList = "root, sudo, wheel, admin, docker, lxd"
+
+// noLoginShells are the shells that refuse a login (by base name).
+var noLoginShells = map[string]bool{"nologin": true, "false": true, "true": true}
+
+// Files names the user and group files to read.
+type Files struct {
+	Users, Groups string
 }
 
-// LoginAs reports the first entry of the passwd file that has uid and a
-// shell a person can log in with. An empty shell counts: login(1) then
-// runs /bin/sh. Only nologin and false, by base name, do not. A missing
-// passwd file (a minimal container image) has no entries.
-func LoginAs(passwd string, uid int) (Login, bool, error) {
-	f, err := os.Open(passwd)
+// HostFiles are the host's own files.
+func HostFiles() Files { return Files{Users: PasswdPath, Groups: GroupPath} }
+
+// User is one line of the user file.
+type User struct {
+	Name     string
+	UID, GID int
+	Shell    string
+}
+
+// Group is one line of the group file.
+type Group struct {
+	Name    string
+	GID     int
+	Members map[string]bool
+}
+
+// DB is what the two files hold.
+type DB struct {
+	Users  []User
+	Groups []Group
+}
+
+// Read reads f. A missing file has no entries (a container image may have
+// none); a file that cannot be read is an error, never "no such user".
+func Read(f Files) (DB, error) {
+	users, err := readUsers(f.Users)
+	if err != nil {
+		return DB{}, err
+	}
+	groups, err := readGroups(f.Groups)
+	if err != nil {
+		return DB{}, err
+	}
+	return DB{Users: users, Groups: groups}, nil
+}
+
+// Problems lists why uid and gid are not a system user of their own:
+// root's ids, a gid that is an admin group, and for each user with that
+// uid, each admin group it is in (by its primary gid or as a member) and a
+// login shell. An empty shell is one: login(1) then runs /bin/sh. None
+// when they are a user of their own. A uid with no entry is one (the
+// Kubernetes chart's ids are).
+func (db DB) Problems(uid, gid int) []string {
+	var why []string
+	if uid == 0 {
+		why = append(why, "uid 0 is root")
+	}
+	if gid == 0 {
+		why = append(why, "gid 0 is root's group")
+	}
+	for _, g := range db.Groups {
+		if AdminGroups[g.Name] && g.GID == gid && gid != 0 {
+			why = append(why, fmt.Sprintf("gid %d is the %s group", gid, g.Name))
+		}
+	}
+	for _, u := range db.Users {
+		if u.UID != uid || uid == 0 {
+			continue
+		}
+		for _, g := range db.Groups {
+			if AdminGroups[g.Name] && (g.GID == u.GID || g.Members[u.Name]) {
+				why = append(why, fmt.Sprintf("uid %d is the user %s, in the %s group", uid, u.Name, g.Name))
+			}
+		}
+		if !noLoginShells[filepath.Base(u.Shell)] {
+			shell := u.Shell
+			if shell == "" {
+				shell = "/bin/sh (no shell set)"
+			}
+			why = append(why, fmt.Sprintf("uid %d is the user %s, with the login shell %s", uid, u.Name, shell))
+		}
+	}
+	return why
+}
+
+// FindUser is the user named name.
+func (db DB) FindUser(name string) (User, bool) {
+	for _, u := range db.Users {
+		if u.Name == name {
+			return u, true
+		}
+	}
+	return User{}, false
+}
+
+// HasGroup reports a group named name.
+func (db DB) HasGroup(name string) bool {
+	for _, g := range db.Groups {
+		if g.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// readUsers reads the user file's name:x:uid:gid:gecos:home:shell lines as
+// glibc's files backend does (nss/fgetpwent_r.c): the fields after the gid
+// may be missing, and then the shell is "", which login runs as /bin/sh;
+// an id may have spaces before it (strtoul skips them). A line with more
+// than 7 fields names a shell that is not there, so it is skipped; so is
+// one whose ids are not numbers.
+func readUsers(path string) ([]User, error) {
+	var out []User
+	err := eachLine(path, func(f []string) {
+		if len(f) < 4 || len(f) > 7 {
+			return
+		}
+		uid, ok1 := parseID(f[2])
+		gid, ok2 := parseID(f[3])
+		if !ok1 || !ok2 {
+			return
+		}
+		shell := ""
+		if len(f) == 7 {
+			shell = f[6]
+		}
+		out = append(out, User{Name: f[0], UID: uid, GID: gid, Shell: shell})
+	})
+	return out, err
+}
+
+// readGroups reads name:x:gid:member,member lines with the same rules: the
+// member list may be missing, and the gid may have spaces before it.
+func readGroups(path string) ([]Group, error) {
+	var out []Group
+	err := eachLine(path, func(f []string) {
+		if len(f) < 3 {
+			return
+		}
+		gid, ok := parseID(f[2])
+		if !ok {
+			return
+		}
+		g := Group{Name: f[0], GID: gid, Members: map[string]bool{}}
+		if len(f) > 3 {
+			for _, m := range strings.Split(f[3], ",") {
+				if m = strings.TrimSpace(m); m != "" {
+					g.Members[m] = true
+				}
+			}
+		}
+		out = append(out, g)
+	})
+	return out, err
+}
+
+// parseID reads an id field as strtoul does: white space before it is
+// skipped, a + sign is taken.
+func parseID(field string) (int, bool) {
+	n, err := strconv.Atoi(strings.TrimLeft(field, " \t\n\v\f\r"))
+	return n, err == nil && n >= 0
+}
+
+// eachLine calls fn with the colon-separated fields of each line of path
+// that is not empty or a comment.
+func eachLine(path string, fn func([]string)) error {
+	f, err := os.Open(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return Login{}, false, nil
+		return nil
 	}
 	if err != nil {
-		return Login{}, false, fmt.Errorf("read %s: %w", passwd, err)
+		return err
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
-		if line == "" || line[0] == '#' || line[0] == '+' || line[0] == '-' {
-			// NIS compat lines name no local user.
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		fields := strings.Split(line, ":")
-		if len(fields) != 7 {
-			continue
-		}
-		if n, err := strconv.Atoi(fields[2]); err != nil || n != uid {
-			continue
-		}
-		if shell := strings.TrimSpace(fields[6]); canLogIn(shell) {
-			return Login{Name: fields[0], Shell: shell}, true, nil
-		}
+		fn(strings.Split(line, ":"))
 	}
 	if err := sc.Err(); err != nil {
-		return Login{}, false, fmt.Errorf("read %s: %w", passwd, err)
+		return fmt.Errorf("read %s: %w", path, err)
 	}
-	return Login{}, false, nil
-}
-
-func canLogIn(shell string) bool {
-	switch path.Base(shell) {
-	case "nologin", "false":
-		return false
-	}
-	return true
+	return nil
 }

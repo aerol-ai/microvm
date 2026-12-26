@@ -91,9 +91,9 @@ const (
 	imageUID = 65532
 )
 
-// passwdPath is the passwd file the V8 jail user check reads (tests point
-// it elsewhere).
-var passwdPath = hostuser.PasswdPath
+// userFiles are the user and group files the V8 jail user check reads
+// (tests point it elsewhere).
+var userFiles = hostuser.HostFiles()
 
 // Config is the helper's own configuration. It comes from the helper's own
 // environment, which the operator sets (the systemd unit, the worker pod's
@@ -866,12 +866,13 @@ func hostsFromEnv(getenv func(string) string, path func(k, def string) string, s
 		return h, err
 	}
 	// The helper starts workerd as this user, so it checks what sandboxd's
-	// config checks too: no one logs in as it on this host.
-	if login, ok, err := hostuser.LoginAs(passwdPath, jailUID); err != nil {
-		return h, fmt.Errorf("SB_ISOLATE_JAIL_UID=%d: cannot check that no one logs in as it: %w", jailUID, err)
-	} else if ok {
-		return h, fmt.Errorf("SB_ISOLATE_JAIL_UID=%d is the login user %s (shell %q in %s): the root helper starts no V8 group as a user people log in as; "+
-			"use a system user of its own (install.sh --with-isolate makes sandboxd-isolate), or leave it unset for %d", jailUID, login.Name, login.Shell, passwdPath, defaultV8JailID)
+	// config checks too: a system user of its own on this host (hostuser).
+	if db, err := hostuser.Read(userFiles); err != nil {
+		return h, fmt.Errorf("SB_ISOLATE_JAIL_UID=%d: cannot check that it is a system user of its own: %w", jailUID, err)
+	} else if why := db.Problems(jailUID, jailGID); len(why) > 0 {
+		return h, fmt.Errorf("SB_ISOLATE_JAIL_UID=%d SB_ISOLATE_JAIL_GID=%d: %s. The root helper starts no V8 group as a user that is not a system user of its own "+
+			"(not root, no login shell, in no group that gives root rights: %s); use the sandboxd-isolate user install.sh --with-isolate makes, or leave both unset for %d",
+			jailUID, jailGID, strings.Join(why, "; "), hostuser.AdminGroupList, defaultV8JailID)
 	}
 	jitless, err := envBool(getenv, "SB_ISOLATE_JITLESS")
 	if err != nil {

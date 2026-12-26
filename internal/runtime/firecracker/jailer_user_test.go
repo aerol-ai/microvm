@@ -145,25 +145,17 @@ func TestCheckJailerUserFiles(t *testing.T) {
 			t.Errorf("%s file is a folder: %v", name, err)
 		}
 	}
-	if _, err := readUsers(filepath.Join(dir, "nope")); err != nil {
-		t.Fatal(err)
-	}
+	// The files are read by hostuser (its tests cover the reader); the
+	// error comes through with the setting named.
 	if os.Geteuid() != 0 {
 		closed := filepath.Join(dir, "closed")
 		if err := os.WriteFile(closed, []byte(testUsers), 0o000); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := readUsers(closed); err == nil {
-			t.Fatal("a user file sandboxd cannot open read as no users")
+		err := CheckJailerUser(JailerUserCheck{UID: 990, GID: 990, UsersFile: closed, GroupsFile: groups})
+		if err == nil || !strings.Contains(err.Error(), "check the jailer's user (SB_JAILER_UID=990)") {
+			t.Fatalf("a user file sandboxd cannot open: %v", err)
 		}
-	}
-	// A line too long for the scanner is an error, not a silent stop.
-	long := filepath.Join(dir, "long")
-	if err := os.WriteFile(long, []byte(strings.Repeat("x", 70*1024)+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := readGroups(long); err == nil {
-		t.Fatal("a line past the scanner's limit read as nothing")
 	}
 }
 

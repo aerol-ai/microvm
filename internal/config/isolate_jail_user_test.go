@@ -9,32 +9,40 @@ import (
 	"github.com/aerol-ai/microvm/internal/hostuser"
 )
 
-// prodIsolatePasswdPath is isolatePasswdPath as sandboxd ships it, read
-// before init below points the package's tests at no passwd file: the jail
-// uids the other tests use must not depend on who logs in on the machine
-// running them.
-var prodIsolatePasswdPath = isolatePasswdPath
+// prodIsolateUserFiles is isolateUserFiles as sandboxd ships it, read
+// before init below points the package's tests at no user or group file:
+// the jail ids the other tests use must not depend on the users and groups
+// of the machine running them.
+var prodIsolateUserFiles = isolateUserFiles
 
-func init() { isolatePasswdPath = "/nonexistent/aerolvm-config-test-passwd" }
+// noUserFiles are files that are not there: no users, no groups.
+var noUserFiles = hostuser.Files{Users: "/nonexistent/aerolvm-config-test-passwd", Groups: "/nonexistent/aerolvm-config-test-group"}
 
-// TestIsolateJailUser: a jailed workerd never runs as a uid a person logs
-// in as, nor as the WASM workers' uid; the default is a system id of its
-// own.
+func init() { isolateUserFiles = noUserFiles }
+
+// TestIsolateJailUser: a jailed workerd runs only as a system user of its
+// own (hostuser: not root, no login shell, in no admin group), never as
+// the WASM workers' uid; the default is a system id of its own.
 func TestIsolateJailUser(t *testing.T) {
-	passwd := filepath.Join(t.TempDir(), "passwd")
-	if err := os.WriteFile(passwd, []byte(strings.Join([]string{
-		"root:x:0:0:root:/root:/bin/bash",
-		"ubuntu:x:1000:1000:Ubuntu:/home/ubuntu:/bin/bash",
-		"sandboxd-isolate:x:998:998::/nonexistent:/usr/sbin/nologin",
-		"",
-	}, "\n")), 0o644); err != nil {
-		t.Fatal(err)
+	dir := t.TempDir()
+	host := hostuser.Files{Users: filepath.Join(dir, "passwd"), Groups: filepath.Join(dir, "group")}
+	for path, lines := range map[string][]string{
+		host.Users: {
+			"root:x:0:0:root:/root:/bin/bash",
+			"ubuntu:x:1000:1000:Ubuntu:/home/ubuntu:/bin/bash",
+			"sandboxd-isolate:x:998:998::/nonexistent:/usr/sbin/nologin",
+			"ci:x:997:997::/nonexistent:/usr/sbin/nologin",
+		},
+		host.Groups: {"root:x:0:", "sudo:x:27:ubuntu", "docker:x:999:ci", "sandboxd-isolate:x:998:", "ci:x:997:"},
+	} {
+		if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if prodIsolatePasswdPath != hostuser.PasswdPath {
-		t.Fatalf("sandboxd reads %s, want %s", prodIsolatePasswdPath, hostuser.PasswdPath)
+	if prodIsolateUserFiles != hostuser.HostFiles() {
+		t.Fatalf("sandboxd reads %+v, want %+v", prodIsolateUserFiles, hostuser.HostFiles())
 	}
-	prev := isolatePasswdPath
-	t.Cleanup(func() { isolatePasswdPath = prev })
+	t.Cleanup(func() { isolateUserFiles = noUserFiles })
 
 	jail := map[string]string{
 		"SB_PAT_TOKEN":      "operator-pat",
@@ -42,27 +50,32 @@ func TestIsolateJailUser(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name    string
-		passwd  string
+		files   hostuser.Files
 		env     map[string]string
 		want    string // "" loads
 		wantUID int
 	}{
-		{name: "the default is a system id of its own", passwd: passwd, env: jail, wantUID: DefaultIsolateJailID},
-		{name: "the installer's nologin user", passwd: passwd, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_UID": "998", "SB_ISOLATE_JAIL_GID": "998"}), wantUID: 998},
-		{name: "the first cloud login user", passwd: passwd, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_UID": "1000", "SB_ISOLATE_JAIL_GID": "1000"}),
-			want: `SB_ISOLATE_JAIL_UID=1000 is the login user ubuntu (shell "/bin/bash"`},
-		{name: "the WASM workers' uid, WASM off", passwd: passwd, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_UID": "61000"}),
+		{name: "the default is a system id of its own", files: host, env: jail, wantUID: DefaultIsolateJailID},
+		{name: "the installer's nologin user", files: host, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_UID": "998", "SB_ISOLATE_JAIL_GID": "998"}), wantUID: 998},
+		{name: "the first cloud login user", files: host, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_UID": "1000", "SB_ISOLATE_JAIL_GID": "1000"}),
+			want: "SB_ISOLATE_JAIL_UID=1000 SB_ISOLATE_JAIL_GID=1000: uid 1000 is the user ubuntu, in the sudo group; uid 1000 is the user ubuntu, with the login shell /bin/bash"},
+		{name: "a nologin user in the docker group", files: host, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_UID": "997", "SB_ISOLATE_JAIL_GID": "997"}),
+			want: "uid 997 is the user ci, in the docker group"},
+		{name: "the docker group's gid", files: host, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_GID": "999"}),
+			want: "gid 999 is the docker group"},
+		{name: "the WASM workers' uid, WASM off", files: host, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_UID": "61000"}),
 			want: "SB_ISOLATE_JAIL_UID=61000 is the WASM workers' uid"},
-		{name: "the WASM workers' moved uid", passwd: passwd, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_UID": "62000", "SB_WASM_WORKER_UID": "62000"}),
+		{name: "the WASM workers' moved uid", files: host, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_UID": "62000", "SB_WASM_WORKER_UID": "62000"}),
 			want: "SB_ISOLATE_JAIL_UID=62000 is the WASM workers' uid"},
-		{name: "root", passwd: passwd, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_UID": "0"}),
+		{name: "root", files: host, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_UID": "0"}),
 			want: "SB_ISOLATE_JAIL_UID/SB_ISOLATE_JAIL_GID must be non-root"},
-		{name: "a passwd file it cannot read", passwd: t.TempDir(), env: jail, want: "cannot check that no one logs in as it"},
-		{name: "no passwd file at all (a minimal image)", passwd: filepath.Join(t.TempDir(), "none"), env: jail, wantUID: DefaultIsolateJailID},
-		{name: "no jail, no check", passwd: passwd, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_USE_JAIL": "false", "SB_ISOLATE_JAIL_UID": "1000"}), wantUID: 1000},
+		{name: "a user file it cannot read", files: hostuser.Files{Users: t.TempDir(), Groups: host.Groups}, env: jail, want: "cannot check that it is a system user of its own"},
+		{name: "a group file it cannot read", files: hostuser.Files{Users: host.Users, Groups: t.TempDir()}, env: jail, want: "cannot check that it is a system user of its own"},
+		{name: "no user or group file at all (a minimal image)", files: noUserFiles, env: jail, wantUID: DefaultIsolateJailID},
+		{name: "no jail, no check", files: host, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_USE_JAIL": "false", "SB_ISOLATE_JAIL_UID": "1000"}), wantUID: 1000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			isolatePasswdPath = tc.passwd
+			isolateUserFiles = tc.files
 			for k, v := range tc.env {
 				t.Setenv(k, v)
 			}
