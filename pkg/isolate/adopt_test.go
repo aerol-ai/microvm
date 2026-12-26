@@ -547,3 +547,63 @@ func TestUnjailedHostStartsThroughItsCgroup(t *testing.T) {
 		t.Fatalf("Start = %v", err)
 	}
 }
+
+// TestAdoptJailedHostAsAnotherUser: a jailed workerd a release before
+// this one started as another jail user (1000, a login user on most
+// cloud images) is stopped at boot and its jail removed, never taken
+// over; one that runs as the current jail user is not refused for it.
+func TestAdoptJailedHostAsAnotherUser(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		rec, cfg [2]int // uid, gid
+		refused  bool
+	}{
+		{"the old default", [2]int{1000, 1000}, [2]int{61001, 61001}, true},
+		{"only the group differs", [2]int{61001, 1000}, [2]int{61001, 61001}, true},
+		{"only the user differs", [2]int{1000, 61001}, [2]int{61001, 61001}, true},
+		{"the current user", [2]int{61001, 61001}, [2]int{61001, 61001}, false},
+		{"no jail user to hold it to", [2]int{1000, 1000}, [2]int{0, 0}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := filepath.Join(shortRunDir(t), "jail")
+			chroot := filepath.Join(base, "jg")
+			run := filepath.Join(chroot, JailRunDirName)
+			if len(filepath.Join(run, hostSocketName)) > 100 {
+				t.Skip("socket path too long here")
+			}
+			if err := os.MkdirAll(run, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			records := filepath.Join(t.TempDir(), ".hosts")
+			rec := hostRecord{GroupKey: "jg", PID: 1, StartTicks: 1, BootID: "boot-1", RunDir: run, Jailed: true, ChrootDir: chroot,
+				CgroupDir: filepath.Join(t.TempDir(), "elsewhere", "aerolvm-isolate-jg"), UID: tc.rec[0], GID: tc.rec[1]}
+			if err := writeRecordFile(filepath.Join(records, "jg.json"), rec); err != nil {
+				t.Fatal(err)
+			}
+			proc := newHeldWorkerd()
+			withHostSeams(t, proc, nil)
+			var log strings.Builder
+			got := AdoptHosts(context.Background(), HostConfig{RecordDir: records, Logger: slog.New(slog.NewTextHandler(&log, nil)),
+				Jail: JailConfig{UID: tc.cfg[0], GID: tc.cfg[1]}})
+			for _, a := range got {
+				_ = a.Host.Stop()
+			}
+			refused := strings.Contains(log.String(), "not the jail user")
+			if refused != tc.refused {
+				t.Fatalf("refused for its user: %v, want %v (log %s)", refused, tc.refused, log.String())
+			}
+			if !tc.refused {
+				return // the rest of adoption has its own tests
+			}
+			if len(got) != 0 || !proc.killed() {
+				t.Fatalf("adopted %d, workerd killed %v; want it stopped", len(got), proc.killed())
+			}
+			if _, err := os.Stat(chroot); !os.IsNotExist(err) {
+				t.Fatalf("its jail is left: %v", err)
+			}
+			if entries, _ := os.ReadDir(records); len(entries) != 0 {
+				t.Fatalf("its record is left: %d entries", len(entries))
+			}
+		})
+	}
+}

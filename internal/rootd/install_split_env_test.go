@@ -76,7 +76,7 @@ func splitInstallEnv(t *testing.T) (map[string]string, string) {
 	script := `set -euo pipefail
 uname() { echo Linux; }
 id() { case "$1 $2" in "-u sandboxd-jailer") echo 997 ;; "-g sandboxd-jailer") echo 996 ;;
-	"-u sandboxd-isolate") echo 995 ;; "-g sandboxd-isolate") echo 994 ;; *) echo "id $*: no such user in this test" >&2; return 1 ;; esac; }
+	"-u sandboxd-isolate") echo 61001 ;; "-g sandboxd-isolate") echo 61001 ;; *) echo "id $*: no such user in this test" >&2; return 1 ;; esac; }
 ` + installShSettings(src) + installShFuncs(t, src, "flag_given", "check_privilege_mode", "split_environment",
 		"firecracker_environment", "isolate_environment", "write_rootd_env") + `
 PRIVILEGE_MODE=split WITH_CONTAINERD_ENGINE=true WITH_FIRECRACKER=true WITH_ISOLATE=true
@@ -138,7 +138,7 @@ func TestInstallShSplitWithIsolatesAndFirecrackerLoadsIntoTheHelper(t *testing.T
 		"SB_FIRECRACKER_BINARY":       value("FIRECRACKER_BIN"),
 		"SB_JAILER_UID":               "997",
 		"SB_ISOLATE_USE_JAIL":         "true",
-		"SB_ISOLATE_JAIL_UID":         "995",
+		"SB_ISOLATE_JAIL_UID":         "61001",
 		"SB_ISOLATE_JAIL_CHROOT_BASE": value("ISOLATE_JAIL_CHROOT_BASE"),
 	} {
 		if m[k] != want {

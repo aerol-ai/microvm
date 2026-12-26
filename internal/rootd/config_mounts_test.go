@@ -39,7 +39,7 @@ func TestMountsFromEnv(t *testing.T) {
 		}
 	}
 	// A user by name: this test's own, when it is not root.
-	if u, err := user.Current(); err == nil && u.Gid != "0" && !slices.Contains([]string{"0", "1000", "65531", "65532", "65534"}, u.Uid) {
+	if u, err := user.Current(); err == nil && u.Gid != "0" && !slices.Contains([]string{"0", "1000", "61001", "65531", "65532", "65534"}, u.Uid) {
 		m, err := mountsFromEnv(get(map[string]string{"SB_ROOTD_MOUNT_USER": u.Username}), agent, "/m", "/c", "/k")
 		if err != nil || strconv.Itoa(int(m.UID)) != u.Uid {
 			t.Fatalf("by name: %+v %v", m, err)
@@ -54,7 +54,8 @@ func TestMountsFromEnv(t *testing.T) {
 		{map[string]string{"SB_ROOTD_MOUNT_USER": "65531"}, "the agent's"},
 		{map[string]string{"SB_ROOTD_MOUNT_USER": "65534"}, "nobody"},
 		{map[string]string{"SB_ROOTD_MOUNT_USER": "65532"}, "egress gateway"},
-		{map[string]string{"SB_ROOTD_MOUNT_USER": "1000"}, "SB_ISOLATE_JAIL_UID"},
+		{map[string]string{"SB_ROOTD_MOUNT_USER": "61001"}, "SB_ISOLATE_JAIL_UID"},
+		{map[string]string{"SB_ROOTD_MOUNT_USER": "1000"}, "SB_JAILER_UID"},
 		{map[string]string{"SB_ROOTD_MOUNT_USER": "61000"}, "SB_WASM_WORKER_UID"},
 		{map[string]string{"SB_ROOTD_MOUNT_USER": "62000", "SB_WASM_WORKER_UID": "62000"}, "SB_WASM_WORKER_UID"},
 		{map[string]string{"SB_ROOTD_MOUNT_USER": "65520:x"}, "uid:gid"},

@@ -205,8 +205,13 @@ type AdoptedHost struct {
 // AdoptHosts takes over every group host recorded under base.RecordDir
 // whose workerd still runs and still answers. base carries what a record
 // does not (logger, the hosts' cgroup, the start timeout); the rest comes
-// from the record. A host that cannot be taken over is stopped and its
-// jail torn down. Call it once at boot, before any group is spawned.
+// from the record. base.Jail's UID and GID, when set, are the jail user
+// this sandboxd runs workerd as: a jailed host recorded with another (a
+// release that ran workerd as 1000, a login user on most cloud images) is
+// not taken over. A host that cannot be taken over is stopped and its
+// jail torn down; its sandboxes start a fresh isolate on their next
+// request, in a jail built for the current user. Call it once at boot,
+// before any group is spawned.
 func AdoptHosts(ctx context.Context, base HostConfig) []AdoptedHost {
 	if base.RecordDir == "" {
 		return nil
@@ -278,6 +283,12 @@ func adoptHost(ctx context.Context, base HostConfig, rec hostRecord, boot string
 		<-proc.Done()
 		_ = proc.Close()
 		return fail(err)
+	}
+	// A chown cannot move a running workerd to another uid: it and its
+	// jail go, and the group is built again for the current user.
+	if want := base.Jail; rec.Jailed && want.UID > 0 && (rec.UID != want.UID || rec.GID != want.GID) {
+		return kill(fmt.Errorf("runs as %d:%d, not the jail user %d:%d (SB_ISOLATE_JAIL_UID/GID); its sandboxes start a fresh isolate on their next request",
+			rec.UID, rec.GID, want.UID, want.GID))
 	}
 	// The previous sandboxd's listeners died with it; their socket files
 	// are still there. Start them again on the same paths: workerd dials

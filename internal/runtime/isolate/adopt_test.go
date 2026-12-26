@@ -211,7 +211,8 @@ func TestSupervisorAdoptGroupsSweepsWhatItDoesNotKeep(t *testing.T) {
 	}
 	sweepLeftovers = func(l pkgisolate.Leftovers) int { swept = l; return 2 }
 	for _, jail := range []bool{false, true} {
-		s := newWorkerdSupervisor(Config{RunDir: "/run/sandboxd/isolate", UseJail: jail, JailCgroupRoot: "/sys/fs/cgroup/aerolvm-isolate", JailChrootBase: "/srv/isolate-jail"}, nil)
+		s := newWorkerdSupervisor(Config{RunDir: "/run/sandboxd/isolate", UseJail: jail, JailCgroupRoot: "/sys/fs/cgroup/aerolvm-isolate", JailChrootBase: "/srv/isolate-jail",
+			JailUID: 61001, JailGID: 61002}, nil)
 		s.SetEgressObserver(func(string, string, string) {})
 		s.SetEgressDenialObserver(func(string, string, string) {})
 		s.SetLearnObserver(func(string, string, uint16) {})
@@ -221,6 +222,11 @@ func TestSupervisorAdoptGroupsSweepsWhatItDoesNotKeep(t *testing.T) {
 		}
 		if gotBase.RecordDir != "/run/sandboxd/isolate/.hosts" || gotBase.Cgroup == nil {
 			t.Fatalf("adopt base = %+v", gotBase)
+		}
+		// Jailed, a host recorded as another jail user is not taken over;
+		// unjailed, workerd has no jail user to hold it to.
+		if wantUID, wantGID := map[bool]int{true: 61001}[jail], map[bool]int{true: 61002}[jail]; gotBase.Jail.UID != wantUID || gotBase.Jail.GID != wantGID {
+			t.Fatalf("jail=%v: adoption holds hosts to %d:%d, want %d:%d", jail, gotBase.Jail.UID, gotBase.Jail.GID, wantUID, wantGID)
 		}
 		if !swept.Keep["acme"] || swept.HostsCgroup == nil {
 			t.Fatalf("swept = %+v", swept)

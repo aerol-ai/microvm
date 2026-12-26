@@ -357,6 +357,8 @@ containers:
       - { name: SB_ENABLE_ISOLATE, value: "true" }
       - { name: SB_ISOLATE_USE_JAIL, value: "true" }
       - { name: SB_ISOLATE_JAIL_CHROOT_BASE, value: {{ $jailBase }} }
+      - { name: SB_ISOLATE_JAIL_UID, value: {{ $root.Values.worker.isolate.jailUID | quote }} }
+      - { name: SB_ISOLATE_JAIL_GID, value: {{ $root.Values.worker.isolate.jailUID | quote }} }
       - { name: SB_ISOLATE_WORKERD_PATH, value: /opt/aerolvm-workerd/workerd }
       {{- end }}
       {{- if $root.Values.edge.enabled }}
@@ -658,6 +660,10 @@ containers:
       - { name: SB_ISOLATE_USE_JAIL, value: "true" }
       {{- end }}
       - { name: SB_ISOLATE_JAIL_CHROOT_BASE, value: {{ $jailBase }} }
+      # The user each jailed workerd runs as; adoption at a restart stops a
+      # group recorded with another.
+      - { name: SB_ISOLATE_JAIL_UID, value: {{ $root.Values.worker.isolate.jailUID | quote }} }
+      - { name: SB_ISOLATE_JAIL_GID, value: {{ $root.Values.worker.isolate.jailUID | quote }} }
       {{- end }}
       {{- if $root.Values.worker.firecracker.enabled }}
       # The image's guest kernel; the templates, the jailer's chroots and

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/hostuser"
 	"github.com/aerol-ai/microvm/internal/rootpolicy"
 	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/capacity"
@@ -70,8 +71,11 @@ const (
 	// anything larger (EINVAL), so a bigger setting would let the helper
 	// start and then fail every group start.
 	maxKernelPids = 1 << 22
-	// sandboxd's defaults for the users its jails run as.
-	defaultJailUID = 1000
+	// sandboxd's defaults for the users its jails run as: the V8 jail's
+	// (config.DefaultIsolateJailID, a system id of its own: 1000 is the
+	// first login user on most cloud images) and the Firecracker jailer's.
+	defaultV8JailID  = 61001
+	defaultJailerUID = 1000
 	// sandboxd's WASM worker user (config.DefaultWasmWorkerID) and modules
 	// folder.
 	defaultWasmWorkerID   = 61000
@@ -87,6 +91,10 @@ const (
 	// number.
 	imageUID = 65532
 )
+
+// userFiles are the user and group files the V8 jail user check reads
+// (tests point it elsewhere).
+var userFiles = hostuser.HostFiles()
 
 // Config is the helper's own configuration. It comes from the helper's own
 // environment, which the operator sets (the systemd unit, the worker pod's
@@ -850,13 +858,22 @@ func hostsFromEnv(getenv func(string) string, path func(k, def string) string, s
 		// as root.
 		return h, errors.New("SB_ISOLATE_USE_JAIL=false: the root helper runs every V8 group in its jail; an unjailed group is privilege mode single only")
 	}
-	jailUID, err := envInt(getenv, "SB_ISOLATE_JAIL_UID", defaultJailUID)
+	jailUID, err := envInt(getenv, "SB_ISOLATE_JAIL_UID", defaultV8JailID)
 	if err != nil {
 		return h, err
 	}
-	jailGID, err := envInt(getenv, "SB_ISOLATE_JAIL_GID", defaultJailUID)
+	jailGID, err := envInt(getenv, "SB_ISOLATE_JAIL_GID", defaultV8JailID)
 	if err != nil {
 		return h, err
+	}
+	// The helper starts workerd as this user, so it checks what sandboxd's
+	// config checks too: a system user of its own on this host (hostuser).
+	if db, err := hostuser.Read(userFiles); err != nil {
+		return h, fmt.Errorf("SB_ISOLATE_JAIL_UID=%d: cannot check that it is a system user of its own: %w", jailUID, err)
+	} else if why := db.Problems(jailUID, jailGID); len(why) > 0 {
+		return h, fmt.Errorf("SB_ISOLATE_JAIL_UID=%d SB_ISOLATE_JAIL_GID=%d: %s. The root helper starts no V8 group as a user that is not a system user of its own "+
+			"(not root, no login shell, in no group that gives root rights: %s); use the sandboxd-isolate user install.sh --with-isolate makes, or leave both unset for %d",
+			jailUID, jailGID, strings.Join(why, "; "), hostuser.AdminGroupList, defaultV8JailID)
 	}
 	jitless, err := envBool(getenv, "SB_ISOLATE_JITLESS")
 	if err != nil {
@@ -917,7 +934,7 @@ func wasmHostsFromEnv(getenv func(string) string, path func(k, def string) strin
 	if err != nil {
 		return nil, err
 	}
-	jail, err := envInt(getenv, "SB_ISOLATE_JAIL_UID", defaultJailUID)
+	jail, err := envInt(getenv, "SB_ISOLATE_JAIL_UID", defaultV8JailID)
 	if err != nil {
 		return nil, err
 	}
@@ -1002,11 +1019,11 @@ func firecrackerHostsFromEnv(getenv func(string) string, path func(k, def string
 	if !jailer {
 		return nil, errors.New("SB_FIRECRACKER_USE_JAILER=false: the root helper runs every Firecracker VM through the jailer; an unjailed VM is privilege mode single only")
 	}
-	uid, err := envInt(getenv, "SB_JAILER_UID", defaultJailUID)
+	uid, err := envInt(getenv, "SB_JAILER_UID", defaultJailerUID)
 	if err != nil {
 		return nil, err
 	}
-	gid, err := envInt(getenv, "SB_JAILER_GID", defaultJailUID)
+	gid, err := envInt(getenv, "SB_JAILER_GID", defaultJailerUID)
 	if err != nil {
 		return nil, err
 	}
@@ -1371,7 +1388,7 @@ func uidSharedWith(getenv func(string) string, uid uint32) ([]string, error) {
 	for _, id := range []struct {
 		k   string
 		def uint32
-	}{{"SB_ISOLATE_JAIL_UID", defaultJailUID}, {"SB_JAILER_UID", defaultJailUID}, {"SB_WASM_WORKER_UID", defaultWasmWorkerID}} {
+	}{{"SB_ISOLATE_JAIL_UID", defaultV8JailID}, {"SB_JAILER_UID", defaultJailerUID}, {"SB_WASM_WORKER_UID", defaultWasmWorkerID}} {
 		k := id.k
 		// A value outside uid_t would wrap in the conversion and be compared
 		// as some other uid.

@@ -31,10 +31,11 @@ falseshell:x:2002:2002::/:/bin/false
 dockeruser:x:2003:2003::/:/usr/sbin/nologin
 wheelprimary:x:2004:10::/:/sbin/nologin
 quiet1000:x:3000:3000::/:/usr/sbin/nologin
+eightfields:x:2005:2005::/h:/bin/bash:x
 `
 	testGroups = `root:x:0:
 wheel:x:10:ec2-user
-sudo:x:27:ubuntu
+sudo:x:27:ubuntu,eightfields
 adm:x:4:syslog,ubuntu
 lxd:x:110:ubuntu
 docker:x:999:dockeruser
@@ -89,6 +90,10 @@ func TestCheckJailerUser(t *testing.T) {
 		{name: "the docker group", uid: 2003, gid: 2003, want: []string{"the user dockeruser, in the docker group"}},
 		{name: "wheel as the primary group", uid: 2004, gid: 2004, want: []string{"the user wheelprimary, in the wheel group"}},
 		{name: "the sudo group as the jailer's group", uid: 990, gid: 27, want: []string{"gid 27 is the sudo group"}},
+		// glibc reads a line of more than 7 fields as a user whose shell is
+		// the rest of the line; the reader before the shared rules refused
+		// it, and so does this one.
+		{name: "8 fields in sudo", uid: 2005, gid: 2005, want: []string{"the user eightfields, in the sudo group", "the user eightfields, with the login shell /bin/bash:x"}},
 		{name: "the admin group as the jailer's group", uid: 990, gid: 115, want: []string{"gid 115 is the admin group"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -145,25 +150,17 @@ func TestCheckJailerUserFiles(t *testing.T) {
 			t.Errorf("%s file is a folder: %v", name, err)
 		}
 	}
-	if _, err := readUsers(filepath.Join(dir, "nope")); err != nil {
-		t.Fatal(err)
-	}
+	// The files are read by hostuser (its tests cover the reader); the
+	// error comes through with the setting named.
 	if os.Geteuid() != 0 {
 		closed := filepath.Join(dir, "closed")
 		if err := os.WriteFile(closed, []byte(testUsers), 0o000); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := readUsers(closed); err == nil {
-			t.Fatal("a user file sandboxd cannot open read as no users")
+		err := CheckJailerUser(JailerUserCheck{UID: 990, GID: 990, UsersFile: closed, GroupsFile: groups})
+		if err == nil || !strings.Contains(err.Error(), "check the jailer's user (SB_JAILER_UID=990)") {
+			t.Fatalf("a user file sandboxd cannot open: %v", err)
 		}
-	}
-	// A line too long for the scanner is an error, not a silent stop.
-	long := filepath.Join(dir, "long")
-	if err := os.WriteFile(long, []byte(strings.Repeat("x", 70*1024)+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := readGroups(long); err == nil {
-		t.Fatal("a line past the scanner's limit read as nothing")
 	}
 }
 

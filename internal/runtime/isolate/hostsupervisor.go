@@ -30,7 +30,10 @@ type workerdSupervisor struct {
 	egressPoolSize int
 	jailCgroupRoot string
 	jailChrootBase string
-	logger         *slog.Logger
+	// jailUID / jailGID are the user each jailed workerd runs as; boot
+	// adoption stops a host recorded with another.
+	jailUID, jailGID int
+	logger           *slog.Logger
 	// hostsCgroup is where an unjailed workerd starts, outside sandboxd's
 	// unit, so a restart does not stop it (pkg/hostproc).
 	hostsCgroup    *hostproc.Cgroup
@@ -78,6 +81,8 @@ func newWorkerdSupervisor(cfg Config, logger *slog.Logger) *workerdSupervisor {
 		egressPoolSize: cfg.EgressPoolSize,
 		jailCgroupRoot: cfg.JailCgroupRoot,
 		jailChrootBase: cfg.JailChrootBase,
+		jailUID:        cfg.JailUID,
+		jailGID:        cfg.JailGID,
 		logger:         logger,
 		hostsCgroup:    hostsCgroup,
 		launcher:       cfg.Launcher,
@@ -188,6 +193,7 @@ func (s *workerdSupervisor) AdoptGroups(ctx context.Context) []AdoptedGroup {
 		RecordDir:   s.recordDir(),
 		Cgroup:      s.hostsCgroup,
 		Launcher:    s.launcher,
+		Jail:        s.adoptJail(),
 	})
 	out := make([]AdoptedGroup, 0, len(adopted))
 	keep := make(map[string]bool, len(adopted))
@@ -208,6 +214,15 @@ func (s *workerdSupervisor) AdoptGroups(ctx context.Context) []AdoptedGroup {
 		s.logger.Info("isolate adopt: stopped group hosts no record kept", "processes", killed)
 	}
 	return out
+}
+
+// adoptJail is the jail user AdoptHosts holds a jailed host's record to:
+// none when workerd runs unjailed.
+func (s *workerdSupervisor) adoptJail() pkgisolate.JailConfig {
+	if !s.useJail {
+		return pkgisolate.JailConfig{}
+	}
+	return pkgisolate.JailConfig{UID: s.jailUID, GID: s.jailGID}
 }
 
 // hostAdapter bridges pkg/isolate.Host onto the driver's GroupHost +

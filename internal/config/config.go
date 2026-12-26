@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cloudidentity"
+	"github.com/aerol-ai/microvm/internal/hostuser"
 	"github.com/aerol-ai/microvm/pkg/auditexport"
 	"github.com/aerol-ai/microvm/pkg/auditwitness"
 	"github.com/aerol-ai/microvm/pkg/edgedns"
@@ -54,6 +55,38 @@ const DefaultContainerdRunDir = "/var/lib/sandboxd/containerd"
 // dynamic users (from 61184), below container subordinate ids (from
 // 100000), and not Kubernetes' 65532.
 const DefaultWasmWorkerID = 61000
+
+// DefaultIsolateJailID is the uid and gid a jailed workerd drops to by
+// default: the next id after the WASM workers', in the same gap. It was
+// 1000, the first login user on most cloud images ("ubuntu", "ec2-user",
+// usually with sudo), who could then read a dumpable workerd's /proc
+// files and memory, and whom an escaped workerd would run as.
+const DefaultIsolateJailID = 61001
+
+// isolateUserFiles are the user and group files the jail user check reads
+// (tests point it elsewhere).
+var isolateUserFiles = hostuser.HostFiles()
+
+// checkIsolateJailUser refuses a jail user that the WASM workers run as
+// (whatever their drop setting: a worker started before a change may still
+// run as it), or that is not a system user of its own on this host
+// (hostuser: root, a login shell, an admin group such as docker).
+func checkIsolateJailUser(uid, gid, wasmUID int) error {
+	if uid == wasmUID {
+		return fmt.Errorf("SB_ISOLATE_JAIL_UID=%d is the WASM workers' uid (SB_WASM_WORKER_UID): an escape from either runtime could read the other's processes; leave SB_ISOLATE_JAIL_UID unset for its default %d", uid, DefaultIsolateJailID)
+	}
+	db, err := hostuser.Read(isolateUserFiles)
+	if err != nil {
+		return fmt.Errorf("SB_ISOLATE_JAIL_UID=%d: cannot check that it is a system user of its own: %w", uid, err)
+	}
+	if why := db.Problems(uid, gid); len(why) > 0 {
+		return fmt.Errorf("SB_ISOLATE_JAIL_UID=%d SB_ISOLATE_JAIL_GID=%d: %s. Every jailed workerd runs as this user, so whoever logs in as it, or has root through its groups, could read a jailed workerd's files and memory, and an escaped workerd would run as them. "+
+			"It must be a system user of its own: not root, no login shell, in no group that gives root rights (%s). "+
+			"Use the sandboxd-isolate user install.sh --with-isolate makes, or leave SB_ISOLATE_JAIL_UID and SB_ISOLATE_JAIL_GID unset for their default %d",
+			uid, gid, strings.Join(why, "; "), hostuser.AdminGroupList, DefaultIsolateJailID)
+	}
+	return nil
+}
 
 // DefaultRootdSocket is the root helper's socket (internal/rootclient's
 // DefaultSocket, which pkg/daemon's tests pin it to).
@@ -1155,7 +1188,9 @@ type Config struct {
 	// Default /srv/isolate-jail. SB_ISOLATE_JAIL_CHROOT_BASE.
 	IsolateJailChrootBase string
 	// IsolateJailUID / IsolateJailGID are the unprivileged uid/gid workerd
-	// drops to inside the jail. SB_ISOLATE_JAIL_UID / SB_ISOLATE_JAIL_GID.
+	// drops to inside the jail. SB_ISOLATE_JAIL_UID / SB_ISOLATE_JAIL_GID,
+	// default DefaultIsolateJailID. Never root, the WASM workers' uid or a
+	// uid a person logs in as (checkIsolateJailUser).
 	IsolateJailUID int
 	IsolateJailGID int
 	// WasmWorkerDropPrivs makes every WASM worker and resident host drop to
@@ -3238,8 +3273,8 @@ func load(keyTool bool) (Config, error) {
 		IsolateGroupGranularity:      strings.ToLower(strings.TrimSpace(getEnv("SB_ISOLATE_GROUP_GRANULARITY", IsolateGroupPerTenant))),
 		IsolateUseJail:               getEnvBool("SB_ISOLATE_USE_JAIL", true),
 		IsolateJailChrootBase:        getEnv("SB_ISOLATE_JAIL_CHROOT_BASE", "/srv/isolate-jail"),
-		IsolateJailUID:               getEnvInt("SB_ISOLATE_JAIL_UID", 1000),
-		IsolateJailGID:               getEnvInt("SB_ISOLATE_JAIL_GID", 1000),
+		IsolateJailUID:               getEnvInt("SB_ISOLATE_JAIL_UID", DefaultIsolateJailID),
+		IsolateJailGID:               getEnvInt("SB_ISOLATE_JAIL_GID", DefaultIsolateJailID),
 		WasmWorkerDropPrivs:          getEnvBool("SB_WASM_WORKER_DROP_PRIVS", true),
 		WasmWorkerUID:                getEnvInt("SB_WASM_WORKER_UID", DefaultWasmWorkerID),
 		WasmWorkerGID:                getEnvInt("SB_WASM_WORKER_GID", DefaultWasmWorkerID),
@@ -3734,6 +3769,9 @@ func load(keyTool bool) (Config, error) {
 			// jailed-but-root workerd defeats the point of the jail.
 			if cfg.IsolateJailUID == 0 || cfg.IsolateJailGID == 0 {
 				return Config{}, errors.New("SB_ISOLATE_JAIL_UID/SB_ISOLATE_JAIL_GID must be non-root (> 0) when SB_ISOLATE_USE_JAIL=true")
+			}
+			if err := checkIsolateJailUser(cfg.IsolateJailUID, cfg.IsolateJailGID, cfg.WasmWorkerUID); err != nil {
+				return Config{}, err
 			}
 			if cfg.IsolateJailCgroupRoot == "" || !filepath.IsAbs(cfg.IsolateJailCgroupRoot) {
 				return Config{}, fmt.Errorf("SB_ISOLATE_JAIL_CGROUP_ROOT must be an absolute path when SB_ISOLATE_USE_JAIL=true (got %q)", cfg.IsolateJailCgroupRoot)
