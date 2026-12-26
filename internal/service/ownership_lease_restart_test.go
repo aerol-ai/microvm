@@ -1147,3 +1147,59 @@ func TestPodLeaseRestartForgetsADeletedSandbox(t *testing.T) {
 		})
 	}
 }
+
+// startEventRuntime sends the new pod's start event before Start returns,
+// as the kubepod watch can: it sees the pod run while the start still
+// waits for it.
+type startEventRuntime struct {
+	*freezeRuntime
+	onStart func()
+}
+
+func (r *startEventRuntime) Start(ctx context.Context, ref string) (*models.SandboxRuntimeState, error) {
+	st, err := r.freezeRuntime.Start(ctx, ref)
+	if err == nil && r.onStart != nil {
+		r.onStart()
+	}
+	return st, err
+}
+
+// The new pod's start event can write started before the restart does
+// (lab run r12): the store writes a reason only with the status change, so
+// the restart says failover again once the row runs.
+func TestPodLeaseRestartKeepsFailoverWhenTheStartEventIsFirst(t *testing.T) {
+	ctx := context.Background()
+	rt := newFreezeRuntime()
+	ev := &startEventRuntime{freezeRuntime: rt}
+	h := newPodLeaseHarnessOn(t, 120*time.Second, rt, ev)
+	seedPodLeaseRow(t, h.st, "sb-ha", true)
+	h.lc.up(selfPlacement("sb-ha"))
+	t0 := time.Unix(10_000, 0)
+	h.svc.beginOwnershipLease(t0)
+	if err := h.svc.confirmOwnership(ctx, t0); err != nil {
+		t.Fatalf("first read: %v", err)
+	}
+	h.cutAndEnd(t, t0, 90*time.Second, "sb-ha")
+	events := 0
+	ev.onStart = func() {
+		events++
+		// The new pod runs; the event reads it from the runtime.
+		rt.inspect = map[string]*models.SandboxRuntimeState{"sb-ha-0": {SandboxID: "sb-ha", ContainerID: "sb-ha-0", Status: models.SandboxStatusStarted, ContainerIP: "10.0.0.9"}}
+		if err := h.svc.handleDockerEvent(ctx, docker.DockerEvent{SandboxID: "sb-ha", ContainerID: "sb-ha-0", Action: "start"}); err != nil {
+			t.Errorf("start event: %v", err)
+		}
+		if sb := getRow(t, h.st, "sb-ha"); sb.Status != models.SandboxStatusStarted || sb.StatusReason != "" {
+			t.Errorf("the start event wrote %s/%q, want started with no reason (the race this test is about)", sb.Status, sb.StatusReason)
+		}
+	}
+	h.lc.up(selfPlacement("sb-ha"))
+	if err := h.svc.confirmOwnership(ctx, time.Now()); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if n := h.runRestarts(); n != 1 || events != 1 {
+		t.Fatalf("restarts %d, start events %d; want 1 and 1", n, events)
+	}
+	if sb := getRow(t, h.st, "sb-ha"); sb.Status != models.SandboxStatusStarted || sb.StatusReason != models.StatusReasonFailover {
+		t.Fatalf("after the restart the row is %s/%q, want started/%q", sb.Status, sb.StatusReason, models.StatusReasonFailover)
+	}
+}

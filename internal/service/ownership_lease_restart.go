@@ -389,5 +389,15 @@ func (s *Service) restartLeaseEnded(ctx context.Context, id string) (string, err
 	if err != nil {
 		return leaseRestartStartFailed, err
 	}
+	// The new pod's start event takes no lifecycle lock, and the kubepod
+	// watch sees the pod run while the start still waits for it, so the
+	// event can write started first, with no reason. The store writes a
+	// reason only with the status change, so the start's failover is then
+	// lost (lab run r12). Say it again while the row still runs, as restart
+	// on failure does; a row stopped again since keeps that stop's reason.
+	// Best effort: a lost reason costs a hint, not the sandbox.
+	if _, err := s.store.SetStatusReasonIfStatus(ctx, id, models.SandboxStatusStarted, models.StatusReasonFailover, nil); err != nil && s.logger != nil {
+		s.logger.Warn("cluster: the reason of a sandbox started again after its pod lease ended was not recorded", "sandbox_id", id, "error", err)
+	}
 	return leaseRestartStarted, nil
 }
