@@ -53,10 +53,13 @@ const (
 	// GatewayReportTaken: the cell's leader took it.
 	GatewayReportTaken = "taken"
 	// GatewayReportRefused: the cell refused it; Code says why. The
-	// gateway sends it again when it changes, and every 5 minutes.
+	// gateway sends it again when it changes, and every 5 minutes (every
+	// hour for ErrCodeNoRecordedDomain).
 	GatewayReportRefused = "refused"
 	// GatewayReportFailed: it did not reach the leader, or the leader
-	// could not take it now (Code); the gateway tries again soon.
+	// could not take it now (Code). The gateway tries again in 30 seconds;
+	// in 1 hour for GatewayCodeNoRoute, and at its next read of the file
+	// for GatewayCodeNoLeader.
 	GatewayReportFailed = "failed"
 	// GatewayReportBadFile: the file is not a report (Code says how); the
 	// gateway sends nothing until it is.

@@ -180,7 +180,8 @@ only from the data plane's own gateways (#2268):
    (`SB_CLUSTER_EDGE_REPORT_FILE`). It sends the report over its link to
    the cell's leader, as itself: when the report changes, when the cell
    has a new leader, and every 5 minutes. After a failure it tries again
-   in 30 seconds.
+   in 30 seconds. A cell with no domain (`no_recorded_domain`), or one
+   too old to take the report (`no_route`), gets it again in 1 hour.
 3. The leader takes it only over the link, only from a gateway's
    certificate, and only with role pins. The pins prove the certificate
    comes from the data plane's CA.
@@ -203,8 +204,8 @@ file. It never holds the cell's reason.
 |---|---|
 | `waiting` | No report yet: the operator has not written one. |
 | `taken` | The leader took it. |
-| `refused` | The cell refused it. The gateway sends it again when it changes, and every 5 minutes. |
-| `failed` | It did not reach the leader, or the leader could not take it now. The gateway tries again in 30 seconds. |
+| `refused` | The cell refused it. The gateway sends it again when it changes, and every 5 minutes (every hour for `no_recorded_domain`). |
+| `failed` | It did not reach the leader, or the leader could not take it now. The gateway tries again in 30 seconds. For `no_route` it waits 1 hour; for `no_leader`, only until its next read of the file (5 seconds). |
 | `bad_file` | The file is not a report. The gateway sends nothing until it is. |
 
 The codes the cell can answer:
