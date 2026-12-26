@@ -83,7 +83,8 @@ func TestTokenRecordViews(t *testing.T) {
 	}
 	a := team.Access()
 	if a.Principal.Kind != controlplane.PrincipalToken || a.Principal.ID != team.ID || a.Principal.Name != "ci" ||
-		a.Role != controlplane.RoleRunner || a.Fleet || a.Identity.OwnerRef != "team:payments" || !a.ExpiresAt.Equal(team.ExpiresAt) {
+		a.Role != controlplane.RoleRunner || a.Fleet || a.Identity.OwnerRef != "team:payments" || !a.ExpiresAt.Equal(team.ExpiresAt) ||
+		a.IssuedAt.IsZero() || !a.IssuedAt.Equal(team.CreatedAt) {
 		t.Fatalf("team access = %+v", a)
 	}
 	if fa := fleet.Access(); !fa.Fleet || fa.Identity.OwnerRef != "" || fa.Team() != controlplane.FleetTeam {

@@ -385,6 +385,70 @@ func TestTokenRoutes(t *testing.T) {
 	}
 }
 
+// TestCredentialRoutes: Self reads the credential's own times, and
+// RenewToken asks for its successor. Both send Token only: a Fallback sent
+// on a 401 would describe, or renew, another credential. A refusal keeps
+// its status and code.
+func TestCredentialRoutes(t *testing.T) {
+	var seen []string
+	refuse := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		seen = append(seen, r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization")+" "+string(body))
+		switch {
+		case r.Header.Get("Authorization") != "Bearer avm_old":
+			w.WriteHeader(http.StatusUnauthorized)
+		case refuse:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"the account is closed","code":"credential_renewal_refused"}`))
+		case r.URL.Path == "/v1/whoami":
+			_, _ = w.Write([]byte(`{"principal":{"kind":"token","id":"tok_old"},"role":"enrollment","team":"*","expires_at":"2027-03-01T00:00:00Z","created_at":"2026-12-01T00:00:00Z"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/tokens/renew":
+			_, _ = w.Write([]byte(`{"id":"tok_new","role":"enrollment","team":"*","created_at":"2027-01-30T00:00:00Z","expires_at":"2027-04-30T00:00:00Z","renewed_from":"tok_old","token":"avm_new"}`))
+		}
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "avm_old")
+	c.Fallback = "avm_admin"
+	me, err := c.Self(context.Background())
+	if err != nil || me.Principal.ID != "tok_old" || me.Role != "enrollment" || me.CreatedAt == nil || me.ExpiresAt == nil ||
+		!me.CreatedAt.Equal(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)) || !me.ExpiresAt.Equal(time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("self = %+v %v", me, err)
+	}
+	got, err := c.RenewToken(context.Background())
+	if err != nil || got.ID != "tok_new" || got.Token != "avm_new" || !got.ExpiresAt.Equal(time.Date(2027, 4, 30, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("renew = %+v %v", got, err)
+	}
+	if want := []string{"GET /v1/whoami Bearer avm_old ", "POST /v1/tokens/renew Bearer avm_old "}; strings.Join(seen, "|") != strings.Join(want, "|") {
+		t.Fatalf("calls = %q, want %q", seen, want)
+	}
+
+	refuse = true
+	if _, err := c.RenewToken(context.Background()); !IsStatus(err, http.StatusForbidden) || !IsCode(err, "credential_renewal_refused") {
+		t.Fatalf("a refused renewal: %v", err)
+	}
+	// A 401 is not sent again with Fallback.
+	seen = nil
+	c.Token = "avm_gone"
+	if _, err := c.Self(context.Background()); !IsStatus(err, http.StatusUnauthorized) || len(seen) != 1 {
+		t.Fatalf("self with a refused credential: %v, calls %q", err, seen)
+	}
+	if _, err := c.RenewToken(context.Background()); !IsStatus(err, http.StatusUnauthorized) || len(seen) != 2 {
+		t.Fatalf("renew with a refused credential: %v, calls %q", err, seen)
+	}
+}
+
+// An answer with no secret is refused.
+func TestRenewTokenNeedsItsSecret(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"id":"tok_new"}`))
+	}))
+	defer srv.Close()
+	if _, err := New(srv.URL, "avm_old").RenewToken(context.Background()); err == nil {
+		t.Fatal("a renewed credential without its secret was taken")
+	}
+}
+
 // A server that refuses the fallback as an admin token sent from off its
 // own pod (SB_PAT_SCOPE=host) does not get it again from this client
 // (review S1).
