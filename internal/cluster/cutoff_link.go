@@ -5,6 +5,7 @@ import (
 	"expvar"
 	"fmt"
 
+	"github.com/aerol-ai/microvm/internal/cutoffheld"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -77,8 +78,10 @@ type LinkCutoffHeld struct {
 	Final      bool   `json:"final,omitempty"`
 	// Made is how many creates the gateway made from the share: above 0,
 	// a cut happened, and the leader asks for the share back.
-	Made    int                 `json:"made,omitempty"`
-	Records []CutoffShareRecord `json:"records,omitempty"`
+	Made int `json:"made,omitempty"`
+	// Records are the holder's own list (cutoffheld): code in this package
+	// can copy it here, never add to it.
+	Records cutoffheld.Records[CutoffShareRecord] `json:"records,omitzero"`
 }
 
 // linkSessionAnswer is the sync answer on a link session: the LinkInfo
@@ -119,6 +122,14 @@ type LinkCutoffShare struct {
 type CutoffShareRef struct {
 	HolderID string `json:"holder_id"`
 	ShareSeq uint64 `json:"share_seq"`
+	// Generation is the cell generation of the named share, on a return or
+	// an ack the leader sends. share_seq is a Raft index, and a restore puts
+	// the index back below numbers the old history already used, so one
+	// number can name a share from before the restore and one from after
+	// it (10.1). A holder acts only on a ref that names its own share's
+	// generation. "" comes from a leader of an older build, and names the
+	// share by holder and share_seq alone, as before.
+	Generation string `json:"generation,omitempty"`
 }
 
 // errCutoffLinkReport is a cut-off report the leader does not act on.
@@ -153,12 +164,12 @@ func (r *LinkCutoffReport) validate() error {
 		return fmt.Errorf("%w: a held share needs its grant and share_seq", errCutoffLinkReport)
 	case r.Held.Generation != "" && !validCellGenerationID(r.Held.Generation):
 		return fmt.Errorf("%w: a held share's generation is malformed", errCutoffLinkReport)
-	case len(r.Held.Records) > 0 && !r.Held.Returned:
+	case r.Held.Records.Len() > 0 && !r.Held.Returned:
 		return fmt.Errorf("%w: records come only with a returned share", errCutoffLinkReport)
-	case len(r.Held.Records) > maxCutoffLinkShareSandboxes || r.Held.Made < 0 || r.Held.Made > maxCutoffLinkShareSandboxes:
+	case r.Held.Records.Len() > maxCutoffLinkShareSandboxes || r.Held.Made < 0 || r.Held.Made > maxCutoffLinkShareSandboxes:
 		return fmt.Errorf("%w: more records than any share", errCutoffLinkReport)
 	}
-	for _, rec := range r.Held.Records {
+	for _, rec := range r.Held.Records.Items() {
 		if err := validCutoffLinkRecord(rec); err != nil {
 			return err
 		}

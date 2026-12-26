@@ -18,6 +18,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/aerol-ai/microvm/internal/cutoffheld"
 )
 
 // The gateway's cut-off holder (the cut-off design note, 2.2 and 2.3).
@@ -77,8 +79,10 @@ type cutoffShareState struct {
 	// Final marks a return on shutdown.
 	Final bool `json:"final,omitempty"`
 	// Records are the creates made from Share (none until cut-off creates
-	// exist).
-	Records []CutoffShareRecord `json:"records,omitempty"`
+	// exist). Only cutoffheld's Add grows it, and Add refuses every create
+	// until the cell can account for old-generation shares, so no code in
+	// this package can write a create to a held share.
+	Records cutoffheld.Records[CutoffShareRecord] `json:"records,omitzero"`
 	// Last is the highest share this holder took. A share at or below it
 	// is never taken again.
 	Last *cutoffShareMark `json:"last,omitempty"`
@@ -221,9 +225,9 @@ func (h *cutoffHolder) report(toLeader bool) *LinkCutoffReport {
 	r := &LinkCutoffReport{HolderID: h.id, OptedOut: h.optedOut || h.stopping, Build: h.build}
 	if s := h.st.Share; s != nil {
 		r.Held = &LinkCutoffHeld{Generation: s.Generation, GrantID: s.GrantID, ShareSeq: s.ShareSeq,
-			Returned: h.st.Returned, Final: h.st.Final, Made: len(h.st.Records)}
+			Returned: h.st.Returned, Final: h.st.Final, Made: h.st.Records.Len()}
 		if toLeader && h.st.Returned {
-			r.Held.Records = append([]CutoffShareRecord(nil), h.st.Records...)
+			r.Held.Records = h.st.Records
 		}
 	}
 	return r
@@ -296,7 +300,7 @@ func (h *cutoffHolder) takeShareLocked(s LinkCutoffShare) {
 	if !cutoffShareAbove(mark, h.st.Last) {
 		return
 	}
-	if len(h.st.Records) > 0 {
+	if h.st.Records.Len() > 0 {
 		// Creates made from the share held are reported only with it:
 		// it goes once its return is acked, never under a new share.
 		return
@@ -331,8 +335,7 @@ func cutoffShareAbove(m cutoffShareMark, last *cutoffShareMark) bool {
 // holder's current one. A return names the holder: share_seq alone could
 // match another pod's share (round-3 review P3-4).
 func (h *cutoffHolder) returnLocked(r CutoffShareRef, final bool) bool {
-	cur := h.st.Share
-	if r.HolderID != h.id || cur == nil || cur.ShareSeq != r.ShareSeq {
+	if !h.namesShareLocked(r) {
 		return false
 	}
 	if h.st.Returned && (h.st.Final || !final) {
@@ -351,8 +354,7 @@ func (h *cutoffHolder) returnLocked(r CutoffShareRef, final bool) bool {
 // counts it as issued. Only a returned share is forgotten: an ack never
 // takes away a share this gateway may still spend from.
 func (h *cutoffHolder) ackedLocked(a CutoffShareRef) {
-	cur := h.st.Share
-	if a.HolderID != h.id || cur == nil || cur.ShareSeq != a.ShareSeq || !h.st.Returned {
+	if !h.namesShareLocked(a) || !h.st.Returned {
 		return
 	}
 	st := cutoffShareState{HolderID: h.id, Last: h.st.Last}
@@ -362,6 +364,17 @@ func (h *cutoffHolder) ackedLocked(a CutoffShareRef) {
 	}
 	close(h.acked)
 	h.acked = make(chan struct{})
+}
+
+// namesShareLocked reports whether ref names this holder's current share:
+// its holder id, its share_seq, and, when the ref carries one, its
+// generation. After a restore the same share_seq can name a share of the
+// old history and one of the new, so a return or an ack meant for one
+// never touches the other (10.1).
+func (h *cutoffHolder) namesShareLocked(ref CutoffShareRef) bool {
+	cur := h.st.Share
+	return ref.HolderID == h.id && cur != nil && cur.ShareSeq == ref.ShareSeq &&
+		(ref.Generation == "" || ref.Generation == cur.Generation)
 }
 
 // shutdownReturn returns the held share on SIGTERM and waits, at most

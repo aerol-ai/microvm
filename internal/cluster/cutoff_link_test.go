@@ -359,10 +359,10 @@ func TestCutoffLinkIssueRules(t *testing.T) {
 			{HolderID: csHolder(1), Build: -1},
 			{HolderID: csHolder(1), Held: &LinkCutoffHeld{GrantID: 1}},
 			{HolderID: csHolder(1), Held: &LinkCutoffHeld{GrantID: 1, ShareSeq: 1, Generation: "x"}},
-			{HolderID: csHolder(1), Held: &LinkCutoffHeld{GrantID: 1, ShareSeq: 1, Records: []CutoffShareRecord{csRecord("a", 1, 1)}}},
+			{HolderID: csHolder(1), Held: &LinkCutoffHeld{GrantID: 1, ShareSeq: 1, Records: csRecords(t, csRecord("a", 1, 1))}},
 			{HolderID: csHolder(1), Held: &LinkCutoffHeld{GrantID: 1, ShareSeq: 1, Made: -1}},
 			{HolderID: csHolder(1), Held: &LinkCutoffHeld{GrantID: 1, ShareSeq: 1, Returned: true,
-				Records: []CutoffShareRecord{{SandboxID: "a/b", IncarnationID: "i", WorkerID: "w1", Amount: csAmount(1, 1, 1)}}}},
+				Records: csRecords(t, CutoffShareRecord{SandboxID: "a/b", IncarnationID: "i", WorkerID: "w1", Amount: csAmount(1, 1, 1)})}},
 		} {
 			if a := r.answer("gw-1", rep); a != nil {
 				t.Fatalf("report %+v answered %+v", rep, a)
@@ -478,9 +478,11 @@ func TestCutoffLinkRefusedReturn(t *testing.T) {
 	h.mu.Lock()
 	h.returnLocked(CutoffShareRef{HolderID: h.id, ShareSeq: s.ShareSeq}, false)
 	st := h.st
+	var recs []CutoffShareRecord
 	for i := range 51 {
-		st.Records = append(st.Records, csRecord(fmt.Sprintf("sb-%d", i), 1, 1))
+		recs = append(recs, csRecord(fmt.Sprintf("sb-%d", i), 1, 1))
 	}
+	st.Records = csRecords(t, recs...)
 	if err := h.saveLocked(st); err != nil {
 		t.Fatal(err)
 	}
@@ -519,7 +521,7 @@ func TestCutoffLinkAckNeedsEveryRecord(t *testing.T) {
 	h.mu.Lock()
 	h.returnLocked(CutoffShareRef{HolderID: h.id, ShareSeq: s.ShareSeq}, false)
 	st := h.st
-	st.Records = []CutoffShareRecord{csRecord("sb-1", 100, 100), csRecord("sb-2", 100, 100)}
+	st.Records = csRecords(t, csRecord("sb-1", 100, 100), csRecord("sb-2", 100, 100))
 	if err := h.saveLocked(st); err != nil {
 		t.Fatal(err)
 	}
@@ -581,11 +583,13 @@ func TestCutoffLinkExpiry(t *testing.T) {
 		t.Fatal("the holder that synced lost its share")
 	}
 	// The expired share is asked back, then acked, then a new one comes.
-	if a := r.sync("gw-1", h1); a == nil || a.Return == nil || !h1.state().Returned {
-		t.Fatalf("an expired share was not asked back: %+v", a)
+	// Both refs name the share's generation, as every ref does: after a
+	// restore a share_seq can repeat across generations.
+	if a := r.sync("gw-1", h1); a == nil || a.Return == nil || a.Return.Generation != genID('a') || !h1.state().Returned {
+		t.Fatalf("an expired share was not asked back by its generation: %+v", a)
 	}
-	if a := r.sync("gw-1", h1); a == nil || a.Acked == nil {
-		t.Fatalf("an expired share was not acked: %+v", a)
+	if a := r.sync("gw-1", h1); a == nil || a.Acked == nil || a.Acked.Generation != genID('a') {
+		t.Fatalf("an expired share was not acked by its generation: %+v", a)
 	}
 	r.checkLedger()
 
@@ -800,6 +804,7 @@ func TestCutoffLinkReturnFitsTheSync(t *testing.T) {
 	rep := LinkReport{Hash: strings.Repeat("f", 32), Cutoff: &LinkCutoffReport{HolderID: csHolder(1), Build: 1 << 30,
 		Held: &LinkCutoffHeld{Generation: genID('a'), GrantID: 1 << 62, ShareSeq: 1 << 62, Returned: true, Final: true,
 			Made: maxCutoffLinkShareSandboxes}}}
+	var recs []CutoffShareRecord
 	for i := range maxCutoffLinkShareSandboxes {
 		id := fmt.Sprintf("%0128d", i)
 		rec := CutoffShareRecord{SandboxID: id, IncarnationID: id[:maxCutoffIncarnationIDLen], WorkerID: "w" + id[1:],
@@ -807,8 +812,9 @@ func TestCutoffLinkReturnFitsTheSync(t *testing.T) {
 		if err := validCutoffLinkRecord(rec); err != nil {
 			t.Fatalf("the worst-case record is not one the link takes: %v", err)
 		}
-		rep.Cutoff.Held.Records = append(rep.Cutoff.Held.Records, rec)
+		recs = append(recs, rec)
 	}
+	rep.Cutoff.Held.Records = csRecords(t, recs...)
 	if err := rep.Cutoff.validate(); err != nil {
 		t.Fatalf("the worst-case return is refused: %v", err)
 	}
@@ -821,7 +827,7 @@ func TestCutoffLinkReturnFitsTheSync(t *testing.T) {
 	}
 	// One more record than a share holds is refused, so no report grows
 	// past this one.
-	rep.Cutoff.Held.Records = append(rep.Cutoff.Held.Records, rep.Cutoff.Held.Records[0])
+	rep.Cutoff.Held.Records = csRecords(t, append(recs, recs[0])...)
 	if rep.Cutoff.validate() == nil {
 		t.Fatal("a return with more records than any share was taken")
 	}
@@ -1179,14 +1185,14 @@ func TestCutoffHolderShareRules(t *testing.T) {
 		h.mu.Lock()
 		st := h.st
 		st.Returned = true
-		st.Records = []CutoffShareRecord{{SandboxID: "sb-1", IncarnationID: "inc-1", WorkerID: "w1", Amount: csAmount(1, 1000, 1024)}}
+		st.Records = csRecords(t, CutoffShareRecord{SandboxID: "sb-1", IncarnationID: "inc-1", WorkerID: "w1", Amount: csAmount(1, 1000, 1024)})
 		err := h.saveLocked(st)
 		h.mu.Unlock()
 		if err != nil {
 			t.Fatal(err)
 		}
 		offer(h, 9)
-		if st := h.state(); st.Share == nil || st.Share.ShareSeq != 7 || len(st.Records) != 1 {
+		if st := h.state(); st.Share == nil || st.Share.ShareSeq != 7 || st.Records.Len() != 1 {
 			t.Fatalf("a new share replaced one with records: %+v", st)
 		}
 	})
@@ -1217,11 +1223,10 @@ func TestCutoffLinkLeaderRules(t *testing.T) {
 			t.Fatalf("a share with creates was not asked back: %+v", a)
 		}
 	})
-	// An ack names only the holder and the share's seq, and the holder
-	// does not check its generation, so the leader is the one place that
-	// stops a new generation's leader (after a restore) from acking an old
-	// generation's share: the holder would drop records the new cell never
-	// saw.
+	// A new generation's leader (after a restore) never acks an old
+	// generation's share that has records: the holder would drop records
+	// the new cell never saw, and the cell cannot account for them yet
+	// (oldShareLocked, cutoffheld.Accounting).
 	t.Run("an ack only in the share's own generation", func(t *testing.T) {
 		for _, tc := range []struct {
 			name  string
@@ -1239,7 +1244,7 @@ func TestCutoffLinkLeaderRules(t *testing.T) {
 				h.mu.Lock()
 				st := h.st
 				st.Returned = true
-				st.Records = []CutoffShareRecord{{SandboxID: "sb-1", IncarnationID: "inc-1", WorkerID: "w1", Amount: csAmount(1, 1000, 1024)}}
+				st.Records = csRecords(t, CutoffShareRecord{SandboxID: "sb-1", IncarnationID: "inc-1", WorkerID: "w1", Amount: csAmount(1, 1000, 1024)})
 				err := h.saveLocked(st)
 				h.mu.Unlock()
 				if err != nil {
@@ -1252,7 +1257,7 @@ func TestCutoffLinkLeaderRules(t *testing.T) {
 					t.Fatalf("acked %v, want %v: %+v", got, tc.acked, a)
 				}
 				st = h.state()
-				if kept := st.Share != nil && len(st.Records) == 1; kept == tc.acked {
+				if kept := st.Share != nil && st.Records.Len() == 1; kept == tc.acked {
 					t.Fatalf("the holder kept its share and record: %v, want %v: %+v", kept, !tc.acked, st)
 				}
 			})
