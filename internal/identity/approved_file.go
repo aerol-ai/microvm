@@ -26,9 +26,10 @@ import (
 //	              node's own cell
 //	this file     the approval names this version and the SHA-256 of
 //	              these bytes
-//	newer         it is above the version this node uses; on a gateway
-//	              also not below the floor in the gateways' Secret, and of
-//	              the floor's content at the floor's version
+//	newer         it is above the version this node uses, not below the
+//	              node's floor (a gateway: the gateways' Secret; a worker:
+//	              its floor file, #2224), and of the floor's content at
+//	              the floor's version
 //	chained       when the node holds the version it was made against,
 //	              it names that version's hash
 //	valid         it parses as an identity file
@@ -55,9 +56,10 @@ type ApprovedFile struct {
 	Approval []byte
 }
 
-// ApprovedFloor is the newest version the gateways approved, as their
-// Secret holds it (internal/gatewaysigner IdentityFloor). Only a gateway
-// reads one.
+// ApprovedFloor is the lowest version a node may use. A gateway reads it
+// from the gateways' Secret (internal/gatewaysigner IdentityFloor): the
+// newest version they approved. A worker reads it from its own floor file
+// (internal/service worker_identity_floor.go): the newest version it used.
 type ApprovedFloor struct {
 	Version       uint64
 	ContentSHA256 []byte
@@ -98,7 +100,7 @@ const maxRefusalMemo = 64
 // the one it uses.
 type ApprovedFiles struct {
 	keys RecordKeys
-	// floor is a gateway's Secret floor; nil on a worker.
+	// floor is the node's floor: a gateway's Secret, a worker's file.
 	floor  func() (ApprovedFloor, bool)
 	logger *slog.Logger
 
@@ -120,8 +122,9 @@ type approvedHeld struct {
 }
 
 // NewApprovedFiles is the check on a remote data node. floor is nil on a
-// worker. With no keys there is nothing to check against, so it returns
-// nil, and a nil *ApprovedFiles holds nothing and takes nothing.
+// node that keeps none. With no keys there is nothing to check against,
+// so it returns nil, and a nil *ApprovedFiles holds nothing and takes
+// nothing.
 func NewApprovedFiles(keys RecordKeys, floor func() (ApprovedFloor, bool), logger *slog.Logger) *ApprovedFiles {
 	if keys == nil {
 		return nil
@@ -263,10 +266,10 @@ func (a *ApprovedFiles) check(f ApprovedFile, sum [32]byte, held *approvedHeld, 
 		switch {
 		case f.Version < fl.Version:
 			return checked{}, ApprovalRefusedBelowFloor,
-				fmt.Errorf("identity: version %d is below version %d, which the gateways' Secret holds as approved", f.Version, fl.Version)
+				fmt.Errorf("identity: version %d is below version %d, which this node holds as its approved floor", f.Version, fl.Version)
 		case f.Version == fl.Version && !bytes.Equal(fl.ContentSHA256, sum[:]):
 			return checked{}, ApprovalRefusedFloorHash,
-				fmt.Errorf("identity: version %d is not the file the gateways' Secret holds at that version", f.Version)
+				fmt.Errorf("identity: version %d is not the file this node holds as its approved floor at that version", f.Version)
 		}
 	}
 	// The version this one was made against, when the node holds it.

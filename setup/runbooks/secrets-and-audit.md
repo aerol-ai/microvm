@@ -1349,8 +1349,10 @@ reasons:
   changed after a gateway approved it.
 - `other_cell`: a gateway approved it for another cell.
 - `older`: it is below the version the node uses.
-- `floor_hash`: it has the version the gateways' Secret names, with other
-  content.
+- `floor_hash`: it has the version of the node's floor, with other
+  content. A gateway's floor is the version the gateways' Secret names.
+  A worker's floor is the version in its floor file (step 4 of
+  [Identity waiting](#identity-waiting)).
 - `base`: it was made from another version than the one the node holds.
 - `parse`: it does not parse as an identity file on this node.
 - `jwks_file`: a version proposed in the console adds or changes a
@@ -1387,9 +1389,11 @@ reasons:
    sign-in still works as before.
 
 A refusal the node could not check yet (`no_keys`, `no_cell`, `no_floor`)
-and a cell that has not taken the gateways' newest approval yet
-(`below_floor`) are counted but not paged. A node that waits for a file
-because of them shows in [Identity waiting](#identity-waiting).
+and `below_floor` are counted but not paged. On a gateway, `below_floor`
+is a cell that has not taken the gateways' newest approval yet. On a
+worker, it is a gateway that served a version below the worker's floor
+file. A node that waits for a file because of them shows in
+[Identity waiting](#identity-waiting).
 
 A node that uses an approved version never goes back to the Helm file
 when a source answers that the cell holds no approved file. That answer
@@ -1399,6 +1403,8 @@ it" at most once a minute, with the version and the source. A few counts
 right after a new version are a gateway that has not read the cell since.
 A count that keeps rising means the cell, or a gateway, went back: treat
 it as `older` in step 2.
+A worker keeps this rule across a restart, through its floor file: see
+step 4 of [Identity waiting](#identity-waiting).
 
 ### Identity waiting
 
@@ -1431,7 +1437,36 @@ with `source` (what it asks) and `last_error` (why the last ask failed).
    approval yet. The node does not use its install's file in its place,
    since that file is not what the customer approved. Tell Aerol support
    if it lasts.
-4. If the node logs refusals, see
+4. A worker that logs "used approved version before it restarted" heard
+   from a gateway that the cell holds no approved file, but it used that
+   version before it restarted. A worker keeps the newest approved
+   version it used in the file `identity-approved-floor.json`, in the
+   folder of its database (`SB_DB_PATH`). While that file names a
+   version, the worker does not take the Helm file: the answer "none" is
+   not signed, so one gateway alone could send it. The worker waits for a
+   gateway that holds that version or a later one.
+   - A gateway that is behind ends this on its next pass.
+   - If it lasts, the cell went back: check the gateways as in step 3.
+     After a restore of both the cell and the signer Secret, see
+     [Identity file after a Secret restore](#identity-file-after-a-secret-restore).
+   - A worker that logs "cannot read its floor file" waits the same way,
+     and `aerolvm_identity_floor_file_errors_total{key="read"}` counts
+     it. Fix the file, or remove it: the worker reads it again on its
+     next ask. A signed version from a gateway also ends the wait, and
+     the worker writes the file again.
+   - `aerolvm_identity_floor_file_errors_total{key="write"}` counts a
+     floor file the worker could not write. The worker keeps the version
+     it uses, but after a restart it starts from the file as it was.
+     Check the disk that holds `SB_DB_PATH`.
+   - A new worker has no file, and takes "none" as before. So does a
+     worker pod on the chart's default `emptyDir` state volume after its
+     pod was replaced; a container restart keeps the file.
+   - The file guards against a gateway that is not honest. It does not
+     guard against someone who can write on the worker's disk: they can
+     lower or remove the file between restarts, and nothing counts it
+     (the start log shows only the new value). Such a writer could change
+     the worker's database too.
+5. If the node logs refusals, see
    [Identity approval refused](#identity-approval-refused). After a
    wiped signer Secret, with every gateway restarted, the gateways refuse
    the cell's version with `unknown_key` and wait until the customer's
@@ -1455,6 +1490,44 @@ lifts the Secret. The first Helm file it reads later counts as signed,
 and the gateway logs "it counts as signed and was not signed". If the
 customer changed the ConfigMap in that time, they edit it again to sign
 the change.
+
+If the cell went back too, and every gateway restarted, no gateway lifts
+the Secret. The gateways go on from the older version, and the next
+approvals reuse version numbers with new content. Each worker keeps the
+newest version it used in its floor file, so it refuses those versions
+(`below_floor`, then `floor_hash` at its floor's own version, which pages
+`SandboxdIdentityApprovalRefused`) and waits (`SandboxdIdentityWaiting`).
+This is a step of the restore. Once Aerol support confirms the restore
+of the cell, on each worker:
+
+1. Remove `identity-approved-floor.json` from the folder of the worker's
+   database (`SB_DB_PATH`). The command prints the file first, so the
+   change ticket can record the floor that was removed:
+
+   ```
+   ns=<the workers' namespace>
+   pod=<the worker pod>
+   kubectl -n $ns exec $pod -c agent -- sh -c 'f="$(dirname "$SB_DB_PATH")/identity-approved-floor.json"; cat "$f" && rm -- "$f" && echo "removed $f"'
+   ```
+
+   On a VM, remove the file from the folder of `SB_DB_PATH` in
+   `/etc/sandboxd/sandboxd.env`.
+2. Restart only the worker's sandboxd. A file removed while sandboxd
+   runs changes nothing until it starts again. In Kubernetes, use step 2
+   of the
+   [safe restart](kubernetes.md#the-edge-stops-serving-tls-about-an-hour-after-a-refused-certificate),
+   which signals only sandboxd:
+
+   ```
+   kubectl -n $ns exec $pod -c agent -- sh -c 'set -- $(pgrep -P 0 -x -f sandboxd); pgrep -a -P 0 -x -f sandboxd; [ $# = 1 ] || { echo "stop: $# processes match, not 1. Nothing was signalled."; exit 1; }; kill -TERM $1 && echo "sent SIGTERM to $1"'
+   ```
+
+   On a VM: `sudo systemctl restart sandboxd`. Sandboxes keep running
+   through either restart. Do not delete the worker pod: that ends every
+   sandbox on it, and on the chart's default `emptyDir` state volume it
+   also wipes the worker's database.
+3. The worker takes the cell's version from a gateway, and writes the
+   file again.
 
 ### Identity file after a wiped Secret
 

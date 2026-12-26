@@ -24,6 +24,7 @@ import (
 //	aerolvm_identity_file_approved_version                         the approved version in force, 0 for none
 //	aerolvm_identity_waiting                                       1 while the node waits for its first approved-file answer
 //	aerolvm_identity_approval_refused_total{key=<reason>}          approved_file.go
+//	aerolvm_identity_floor_file_errors_total{key=read|write}       a worker's floor file (internal/service worker_identity_floor.go)
 var (
 	identityFileInfo        = expvar.NewMap("aerolvm_identity_file_info")
 	identityFileLoadErrors  = expvar.NewInt("aerolvm_identity_file_load_errors_total")

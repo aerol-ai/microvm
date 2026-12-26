@@ -1596,6 +1596,10 @@ and its runbook:
 **Check.** Read `last_error` in the pod's "waiting for the first answer"
 log line. Check the cell link (`SandboxdCellLinkDown`) and that a gateway
 pod's signer is ready (`SandboxdGatewaySignerNotReady`).
+A worker pod that logs "used approved version before it restarted" keeps
+that version in a floor file next to its database, and waits for a gateway
+that holds it: see step 4 of
+[Identity waiting](secrets-and-audit.md#identity-waiting).
 
 ## SandboxdIdentityApprovalUnpublished
 

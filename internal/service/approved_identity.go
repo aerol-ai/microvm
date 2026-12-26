@@ -34,7 +34,8 @@ import (
 // gets 503, and API tokens and the operator token work throughout. The
 // answer "the cell holds no approved file" puts the Helm file in force; a
 // gateway takes that answer only while its Secret's floor holds no
-// approval either.
+// approval either, and a worker only while its floor file names none
+// (worker_identity_floor.go).
 
 // ApprovedIdentitySink is the identity file in force on this node
 // (identity.Watcher).
@@ -68,8 +69,12 @@ type approvedIdentity struct {
 	mu    sync.Mutex
 	files *identity.ApprovedFiles
 	sink  ApprovedIdentitySink
-	// floor is a gateway's Secret floor; nil on a worker.
+	// floor is a gateway's Secret floor; nil on a worker. A non-nil floor
+	// is what makes this node a gateway here.
 	floor func() (identity.ApprovedFloor, bool)
+	// workerFloor is a worker's floor file (worker_identity_floor.go);
+	// nil on a gateway, and on a node with no database path.
+	workerFloor *workerIdentityFloor
 	// source names what the node reads, for the wait's log line.
 	source string
 
@@ -130,18 +135,25 @@ func (s *Service) useApprovedIdentityFiles(sink ApprovedIdentitySink) *approvedI
 		return nil
 	}
 	a := &approvedIdentity{sink: sink, source: "the gateways"}
+	// filesFloor is the floor the version check holds this node to.
+	var filesFloor func() (identity.ApprovedFloor, bool)
 	if g := s.gatewaySigner(); g != nil {
 		a.source = "the cell and the other gateways"
 		a.floor = func() (identity.ApprovedFloor, bool) {
 			f, ok := g.IdentityFloor()
 			return identity.ApprovedFloor{Version: f.Version, ContentSHA256: f.ContentSHA256}, ok
 		}
+		filesFloor = a.floor
+	} else if path := s.workerIdentityFloorPath(); path != "" {
+		a.workerFloor = openWorkerIdentityFloor(path)
+		filesFloor = a.workerFloor.forVersions
 	}
-	a.files = identity.NewApprovedFiles(s.tokenRecordKeys(), a.floor, s.logger)
+	a.files = identity.NewApprovedFiles(s.tokenRecordKeys(), filesFloor, s.logger)
 	if !s.gatewaySigning.approved.CompareAndSwap(nil, a) {
 		return nil
 	}
 	s.gatewayMirror().setSignInMark(a.files.HeldVersion)
+	s.logWorkerFloor(a)
 	return a
 }
 
@@ -238,6 +250,7 @@ func (s *Service) approvedIdentityPass(ctx context.Context, a *approvedIdentity)
 		cfg, ap, err := a.files.Offer(identity.ApprovedFile{Version: f.Version, Content: f.Content, Approval: f.Approval}, a.sink.LastGood())
 		if err == nil && cfg != nil {
 			a.sink.UseApproved(cfg, ap.Version)
+			s.raiseWorkerFloor(a, ap)
 		}
 	}
 	// "None" is not signed, so it never takes a node back from an approved
@@ -277,21 +290,21 @@ func (s *Service) noneWhileHeld(a *approvedIdentity, held uint64, from []string)
 }
 
 // mayUsePathFile reports whether "the cell holds no approved file" ends
-// the wait with the Helm file. A worker takes it from a gateway, which
-// took it only when it could. A gateway takes it only while its Secret
+// the wait with the Helm file. A gateway takes it only while its Secret
 // holds no approval either: a Secret that names one says the cell went
-// back (a restore) or has not had it yet, and the Helm file is not it.
+// back (a restore) or has not had it yet, and the Helm file is not it. A
+// worker takes it from a gateway, which took it only when it could, and
+// only while its own floor file names no version either
+// (workerMayUsePathFile): one gateway alone could answer "none".
 func (s *Service) mayUsePathFile(a *approvedIdentity) bool {
 	if a.floor == nil {
-		return true
+		return s.workerMayUsePathFile(a)
 	}
 	f, ok := a.floor()
 	if ok && f.Version == 0 {
 		return true
 	}
-	now := s.gatewayMirror().clock()
-	if s.logger != nil && (a.floorLogged.IsZero() || now.Sub(a.floorLogged) >= approvedWaitLogEvery) {
-		a.floorLogged = now
+	if s.floorLogDue(a) {
 		if !ok {
 			s.logger.Warn("identity: the cell holds no approved identity file, but this gateway has not read its signing Secret yet; still waiting")
 		} else {
@@ -302,13 +315,24 @@ func (s *Service) mayUsePathFile(a *approvedIdentity) bool {
 	return false
 }
 
+// floorLogDue reports whether a "none" the node cannot take is due a log
+// line: at once, then at most once a minute.
+func (s *Service) floorLogDue(a *approvedIdentity) bool {
+	now := s.gatewayMirror().clock()
+	if s.logger == nil || (!a.floorLogged.IsZero() && now.Sub(a.floorLogged) < approvedWaitLogEvery) {
+		return false
+	}
+	a.floorLogged = now
+	return true
+}
+
 // approvedForFeed is what a gateway's feed carries for a reader that uses
 // version above: the whole file when it uses a higher one, else its
 // version alone (0 when the cell holds none). It carries nothing while
 // this gateway waits for its own first answer, and nothing while it uses
-// a version below its Secret's floor: a worker has no floor of its own,
-// so a gateway that lags behind an approval would hand a restarted worker
-// the Helm file ("none") or an older version.
+// a version below its Secret's floor: a gateway that lags behind an
+// approval would hand a restarted worker the Helm file ("none") or an
+// older version, and a worker on a new disk has no floor of its own.
 func (s *Service) approvedForFeed(above uint64) *cluster.SignInFile {
 	a := s.gatewaySigning.approved.Load()
 	if a == nil || a.sink.Waiting() {
