@@ -120,6 +120,27 @@ restart causes a few seconds of it.
    a gossip port blocked between the two (`SB_GOSSIP_BIND_ADDR`, port 7001
    by default).
 
+## A preview answers 421 on every try (no alert)
+
+A preview URL answers `421` "misdirected request; reconnect" each time,
+and `aerolvm_ingress_misdirected_total` rises on a gateway with each try.
+A `421` asks the client to open a new connection, and the gateway sends
+the new connection to the sandbox's worker. When the count rises with
+each try, the new connections reach this gateway's own site again.
+
+- `key="owned_elsewhere"`: the gateway's index says another node holds
+  the sandbox.
+- `key="not_held"`: a node with no index got a host it does not hold.
+
+1. Check how the client reaches the gateway. A connection that arrives
+   on the gateway pod's loopback, as one through `kubectl port-forward`
+   does, always goes to the gateway's own site, never to a worker. Test
+   from a pod in the cluster, at the gateway Service, instead.
+2. With `SB_LOG_LEVEL=debug` on the gateway, each `421` logs `ingress
+   host answered 421` with the host and the owner node the index gave.
+   Check that this node is alive in the gateway's own gossip (see the
+   section above).
+
 ## Served only by the orchestrator (no alert)
 
 A caller got `501` with the code `remote_mode_unsupported`, and

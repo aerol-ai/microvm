@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/aerol-ai/microvm/internal/routedns"
+	"github.com/aerol-ai/microvm/internal/scaleobs"
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 )
 
@@ -37,6 +38,23 @@ type HostRoutes struct {
 // keeps rising names a worker the gateway does not see, not a moving
 // sandbox.
 var ownerHostUnplaced = expvar.NewInt("aerolvm_ingress_owner_unplaced_total")
+
+// Keys of aerolvm_ingress_misdirected_total: one per 421 in hostRoute, so
+// the key space grows only with code paths.
+const (
+	// The ingress index says another node owns the host.
+	misdirectedOwnedElsewhere = "owned_elsewhere"
+	// A node in a cluster with no index does not hold the host.
+	misdirectedNotHeld = "not_held"
+)
+
+// ingressMisdirected counts hostRoute's 421s. A 421 asks the client to come
+// back on a new connection, which the route responder then sends to the
+// owner. So a count that rises with each retry means the new connections
+// come back here. One way: a connection that reaches this node's Caddy on
+// its loopback, as a kubectl port-forward's does, which Caddy keeps for
+// this node and never splices to an owner.
+var ingressMisdirected = expvar.NewMap("aerolvm_ingress_misdirected_total")
 
 // placeable reports whether this node can say where nodeID is: always,
 // unless OwnerHost is set and does not place it.
@@ -91,7 +109,7 @@ func (h *handlers) hostRoute(w http.ResponseWriter, r *http.Request) {
 			ownerHostUnplaced.Add(1)
 			inFlux(w)
 		case e.Routable && e.OwnerNodeID != hr.SelfNodeID:
-			misdirected(w)
+			h.misdirected(w, host, misdirectedOwnedElsewhere, e.OwnerNodeID)
 		default:
 			// Owned here but no route entry: not public or not exposed.
 			apihttp.WriteError(w, http.StatusNotFound, "not found")
@@ -99,7 +117,7 @@ func (h *handlers) hostRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if hr.ClusterMode {
-		misdirected(w)
+		h.misdirected(w, host, misdirectedNotHeld, "")
 		return
 	}
 	apihttp.WriteError(w, http.StatusNotFound, "not found")
@@ -114,8 +132,16 @@ func inFlux(w http.ResponseWriter) {
 
 // misdirected answers 421. For HTTP/2 this tells the client to retry the
 // request on a NEW connection, which the ingress splices to the right owner.
-// It also closes this HTTP/1.1 connection, for the same reason.
-func misdirected(w http.ResponseWriter) {
+// It also closes this HTTP/1.1 connection, for the same reason. The debug
+// line names the host and the owner the index gave, so a 421 that keeps
+// coming back can be traced to one sandbox and one node.
+func (h *handlers) misdirected(w http.ResponseWriter, host, reason, owner string) {
+	scaleobs.Add(ingressMisdirected, reason, 1)
+	args := []any{"host", host, "reason", reason}
+	if owner != "" {
+		args = append(args, "owner_node", owner)
+	}
+	h.deps.Logger.Debug("ingress host answered 421", args...)
 	w.Header().Set("Connection", "close")
 	apihttp.WriteError(w, http.StatusMisdirectedRequest, "misdirected request; reconnect")
 }
