@@ -32,6 +32,12 @@ func RunJailShim(args []string) error {
 	if err != nil {
 		return err
 	}
+	// The last read before workerd: the parent's may be from before a
+	// change, and in split the parent is the root helper. Before the
+	// chroot, which hides /proc/sys and would make every read fail.
+	if err := jailDropSafe(); err != nil {
+		return fmt.Errorf("isolate jail shim: no V8 group starts: %w", err)
+	}
 	if err := unix.Chroot(spec.Chroot); err != nil {
 		return fmt.Errorf("isolate jail shim: chroot %s: %w", spec.Chroot, err)
 	}

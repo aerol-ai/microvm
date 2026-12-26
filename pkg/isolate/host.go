@@ -297,6 +297,13 @@ func (h *Host) Start(ctx context.Context) error {
 		return fmt.Errorf("isolate: jail required but not realized here — refusing to spawn workerd unconfined (set SB_ISOLATE_USE_JAIL=false to run without a jail, accepting the risk): %w", err)
 	}
 	if h.cfg.Jail.Require {
+		// Before anything is built: with fs.suid_dumpable at 1 the jailed
+		// workerd would stay open to the jail user for its whole life
+		// (jailDropSafe). Not refuse's advice: the fix is the sysctl, not
+		// turning the jail off.
+		if err := jailDropSafe(); err != nil {
+			return fmt.Errorf("isolate jail: no V8 group starts: %w", err)
+		}
 		var err error
 		if realized, err = prepareJailFS(h.cfg.Jail); err != nil {
 			// A refusal may come after part of the tree was linked. Drop the
