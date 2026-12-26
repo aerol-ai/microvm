@@ -753,6 +753,15 @@ type Service struct {
 	apiTokenMirror  *identity.TokenMirror
 	apiTokenEntropy io.Reader
 	apiTokenClock   func() time.Time
+	// apiTokenFirstUses is the single flight of each token's first-use
+	// mark, and credentialRenewal the control plane's say on a renewal
+	// (api_token_renewal.go); nil allows every renewal.
+	apiTokenFirstUses apiTokenFirstUses
+	credentialRenewal controlplane.CredentialRenewal
+	// apiTokenLocalWrites orders a single node's token writes: each is a
+	// SQLite write and then the set, and a revoke between a mark's two
+	// steps must not be undone in the set.
+	apiTokenLocalWrites sync.Mutex
 
 	// netstatsReady latches the lazy bootstrap of the per-sandbox network
 	// byte-counter poller. Same pattern as l4Ready: atomic fast-path on the

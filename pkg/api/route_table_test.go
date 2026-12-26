@@ -134,6 +134,7 @@ var fleetTicketRoutes = map[string]string{
 	"POST /v1/cluster/join-tokens":                "cluster.server-join-token",
 	"POST /v1/tokens":                             "cluster.enrollment-credential",
 	"DELETE /v1/tokens/{id}":                      "cluster.enrollment-credential-revoke",
+	"GET /v1/tokens/{id}":                         "cluster.enrollment-credential-status",
 	"DELETE /v1/cluster/nodes/{id}":               "server.delete",
 	"POST /v1/cluster/nodes/{id}/gone":            "server.gone",
 	"DELETE /v1/cluster/members/{id}":             "server.remove",
@@ -191,6 +192,11 @@ var ticketReadRoutes = []string{
 	// customer approved stays at their gateways.
 	"GET /v1/cluster/signin/proposals",
 	"GET /v1/cluster/signin/file",
+	// One enrollment credential's times, its first use above all, so the
+	// fleet manager revokes an old credential only once its replacement
+	// worked (#2309). Never a secret or a hash, and never another role's
+	// token: the handler checks the role again.
+	"GET /v1/tokens/{id}",
 }
 
 // enrollmentRoutes are the routes a remote cell's operator calls with the
@@ -222,6 +228,9 @@ var enrollmentRoutes = []string{
 	"POST /v1/cluster/nodes/{id}/upgrade-prepare",
 	"POST /v1/cluster/sub-ca-renewal/certificate",
 	"POST /v1/cluster/upgrade/operator",
+	// Its own successor and nothing else (#2300): same role and team, no
+	// longer a life.
+	"POST /v1/tokens/renew",
 }
 
 // TestRouteTableRules holds the columns to the rules the plan sets, read

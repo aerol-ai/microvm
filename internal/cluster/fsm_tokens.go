@@ -134,6 +134,22 @@ func (f *placementFSM) applyPutAPITokenLocked(cmd command) (any, error) {
 			return nil, fmt.Errorf("placementFSM: opPutAPIToken: %w", err)
 		}
 	}
+	if !in.FirstUsedAt.IsZero() {
+		// Only the mark writes a first use (fsm_token_first_use.go). No
+		// entry before that build carries the field, so the refusal
+		// replays the same everywhere.
+		return nil, fmt.Errorf("placementFSM: opPutAPIToken: %w: a new token has no first use", identity.ErrInvalidTokenRecord)
+	}
+	if in.RenewedFrom != "" || len(cmd.APITokenReplaceHash) > 0 {
+		if active := f.activeFVValue(); active < apiTokenFirstUseFSMOpsVersion {
+			return nil, fmt.Errorf("%w: a renewed API token needs active cluster version %d, it is %d",
+				ErrClusterVersion, apiTokenFirstUseFSMOpsVersion, active)
+		}
+		if in.RenewedFrom == "" {
+			return nil, fmt.Errorf("placementFSM: opPutAPIToken: %w: only a renewal's successor replaces one", identity.ErrInvalidTokenRecord)
+		}
+		return f.applyPutRenewedAPITokenLocked(cmd, in)
+	}
 	s := f.apiTokens()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -141,24 +157,14 @@ func (f *placementFSM) applyPutAPITokenLocked(cmd command) (any, error) {
 		// A retried proposal of the same create is answered with the row
 		// it already made; a different token on the same id never
 		// overwrites one. A different signature is a different write,
-		// so it gets the id error, never the stored row.
-		if old.NameKey() == in.NameKey() && bytes.Equal(old.SecretHash, in.SecretHash) && bytes.Equal(old.Signed, in.Signed) {
+		// so it gets the id error, never the stored row; so does a
+		// create on a renewal's successor's id.
+		if old.NameKey() == in.NameKey() && bytes.Equal(old.SecretHash, in.SecretHash) && bytes.Equal(old.Signed, in.Signed) && old.RenewedFrom == "" {
 			return apiTokenApplyResult{Token: old.Clone(), Retry: true}, nil
 		}
 		return nil, fmt.Errorf("%w: %s", ErrAPITokenIDTaken, in.ID)
 	}
-	if holder, ok := s.byName[in.NameKey()]; ok {
-		return nil, fmt.Errorf("%w: %q (held by %s)", ErrAPITokenNameTaken, in.Name, holder)
-	}
-	rec := in.Clone()
-	rec.Version = f.version
-	s.byID[rec.ID] = &rec
-	s.byName[rec.NameKey()] = rec.ID
-	s.bytes += int64(apiTokenEncodedSize(&rec))
-	s.ring.record(f.version, rec.ID, false, cmd.StampUnixNano, nil)
-	s.last = f.version
-	s.sorted.Store(nil)
-	return apiTokenApplyResult{Token: rec.Clone()}, nil
+	return s.insertLocked(f.version, cmd.StampUnixNano, in)
 }
 
 func (f *placementFSM) applyDeleteAPITokenLocked(cmd command) error {
@@ -176,11 +182,7 @@ func (f *placementFSM) applyDeleteAPITokenLocked(cmd command) error {
 		f.applyUnchanged = true
 		return nil
 	}
-	delete(s.byID, id)
-	if s.byName[rec.NameKey()] == id {
-		delete(s.byName, rec.NameKey())
-	}
-	s.bytes -= int64(apiTokenEncodedSize(rec))
+	s.removeLocked(rec)
 	s.ring.record(f.version, id, true, cmd.StampUnixNano, f.applyOrigin)
 	s.last = f.version
 	s.sorted.Store(nil)
@@ -266,6 +268,13 @@ func apiTokenEncodedSize(rec *identity.TokenRecord) int {
 	size := fixed + len(rec.ID) + len(rec.Name) + len(rec.OwnerRef) + len(rec.CreatedBy) + len(rec.Role)
 	if len(rec.Signed) > 0 {
 		size += len(`,"signed":""`) + base64.StdEncoding.EncodedLen(len(rec.Signed))
+	}
+	if !rec.FirstUsedAt.IsZero() {
+		// RFC 3339 with nanoseconds, the longest a time encodes to.
+		size += len(`,"first_used_at":""`) + len(time.RFC3339Nano)
+	}
+	if rec.RenewedFrom != "" {
+		size += len(`,"renewed_from":""`) + len(rec.RenewedFrom)
 	}
 	return size
 }
@@ -370,7 +379,11 @@ func (s *apiTokenState) changesSince(since uint64) (identity.TokenChanges, bool)
 				size += apiTokenOriginEncodedSize(e.origin)
 			}
 		}
-		if size > budget && len(resp.Changes) > 0 {
+		// Never between two changes of one index (a successor's first use
+		// and the delete of its old token share an apply): the next poll
+		// starts after that index, so the second would be lost. The page
+		// may pass the budget by that one record.
+		if size > budget && len(resp.Changes) > 0 && e.index != next {
 			resp.More = true
 			break
 		}

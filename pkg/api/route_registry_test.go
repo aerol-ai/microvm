@@ -225,6 +225,7 @@ var routePermissions = map[string]string{
 	"GET /v1/templates":                                       "fleet.admin",
 	"GET /v1/templates/{id}":                                  "fleet.admin",
 	"GET /v1/tokens":                                          "token.read",
+	"GET /v1/tokens/{id}":                                     "token.read",
 	"GET /v1/wasm-modules":                                    "sandbox.read",
 	"GET /v1/wasm-modules/{id}":                               "sandbox.read",
 	"GET /v1/whoami":                                          "authenticated",
@@ -316,6 +317,7 @@ var routePermissions = map[string]string{
 	"POST /v1/snapshots":                                      "sandbox.write",
 	"POST /v1/templates":                                      "fleet.admin",
 	"POST /v1/tokens":                                         "token.write",
+	"POST /v1/tokens/renew":                                   "token.write", // granted to the enrollment credential by name; the handler takes it only
 	"POST /v1/templates/{id}/rebuild":                         "fleet.admin",
 	"POST /v1/wasm-modules":                                   "sandbox.write",
 	"POST /v1/wasm-modules/push":                              "sandbox.write",

@@ -258,6 +258,10 @@ var actionLogOpAnswers = map[string][]any{
 	// A node's word that its copies of deleted lifetimes are gone
 	// (delete_proof_await.go).
 	"opConfirmDestroyed": {DestroyedConfirmResult{}},
+	// A token's first use answers the record it wrote; a token gone or
+	// already used answers nil and sets applyUnchanged
+	// (fsm_token_first_use.go).
+	"opMarkAPITokenFirstUse": {apiTokenApplyResult{}},
 
 	// A stamp on opActionLog is never read (recordStampedActionLocked):
 	// the entry is the event.

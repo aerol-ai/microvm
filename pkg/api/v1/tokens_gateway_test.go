@@ -61,6 +61,10 @@ func TestTokenWriteFromAGateway(t *testing.T) {
 	uncarry := func(r *cluster.APITokenWriteRequest) {
 		*r = cluster.APITokenWriteRequest{Uncarry: &cluster.TokenUncarryRequest{All: true}}
 	}
+	// firstUse is the write service.NoteAPITokenUse sends on a server.
+	firstUse := func(r *cluster.APITokenWriteRequest) {
+		*r = cluster.APITokenWriteRequest{FirstUse: &cluster.APITokenFirstUse{ID: "tok_aaaaaaaaaaaa", AtUnixNano: 1}}
+	}
 	for _, tc := range []struct {
 		name     string
 		id, role string
@@ -136,6 +140,16 @@ func TestTokenWriteFromAGateway(t *testing.T) {
 			r.Uncarry = &cluster.TokenUncarryRequest{IDs: []string{"tok_bbbbbbbbbbbb"}}
 		}, false, "token uncarry"},
 		{"a worker, an uncarry", "wkr-1", cluster.JoinRoleWorker, false, uncarry, false, "is not a server"},
+		// A first use and a renewal are the servers' (#2309, #2300): a
+		// first use may revoke the cell's own credential.
+		{"a server, a first use", "srv-1", cluster.JoinRoleServer, false, firstUse, true, ""},
+		{"a gateway, a first use", "gw-1", cluster.JoinRoleIngress, false, firstUse, false, "first use and a renewal"},
+		{"a gateway, signed, a renewal's successor", "gw-1", cluster.JoinRoleIngress, false, func(r *cluster.APITokenWriteRequest) {
+			r.Token.RenewedFrom = "tok_bbbbbbbbbbbb"
+		}, false, "first use and a renewal"},
+		{"a gateway, signed, a replace", "gw-1", cluster.JoinRoleIngress, false, func(r *cluster.APITokenWriteRequest) {
+			r.ReplaceHash = make([]byte, 32)
+		}, false, "first use and a renewal"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logger := slog.New(slog.NewTextHandler(io.Discard, nil))

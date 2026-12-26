@@ -43,6 +43,13 @@ func TestProviderWithDefaultsFillsNils(t *testing.T) {
 	if p.EnforcementFor(stubController{}) == nil {
 		t.Errorf("filled EnforcementFor returned nil enforcement")
 	}
+	// The renewal seam (#2300): filled, and the no-op allows every renewal.
+	if p.CredentialRenewal == nil || Noop().CredentialRenewal == nil {
+		t.Fatal("WithDefaults or Noop left the credential renewal seam nil")
+	}
+	if err := p.CredentialRenewal.AllowCredentialRenewal(ctx, CredentialRenewalRequest{TokenID: "tok_aaaaaaaaaaaa"}); err != nil {
+		t.Errorf("the no-op seam refused a renewal: %v", err)
+	}
 }
 
 // stubController proves the FleetController interface is satisfiable by a host

@@ -235,6 +235,23 @@ var newerSchemaMigrations = []schemaMigration{
 	// 24: restore_holds (restore_holds.go), the sandboxes a node held when
 	// it confirmed a reset of the cell generation. Empty until a restore.
 	{number: 24, name: "restore_holds", n1Safe: true, applyTx: createRestoreHoldsTable},
+	// 25: an API token's first use and the token it renews (#2309, #2300;
+	// api_tokens.go). Added columns only, and their defaults are what the
+	// previous release's rows mean: never used, renews nothing. A previous
+	// release ignores both, so after a rollback a successor is not marked
+	// and its old token is not revoked until the roll forward, when its
+	// next use marks it.
+	{number: 25, name: "api_token_first_use", n1Safe: true, applyTx: func(ctx context.Context, tx *sql.Tx) error {
+		for _, stmt := range []string{
+			`ALTER TABLE api_tokens ADD COLUMN first_used_at INTEGER NOT NULL DEFAULT 0;`,
+			`ALTER TABLE api_tokens ADD COLUMN renewed_from TEXT NOT NULL DEFAULT '';`,
+		} {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+				return err
+			}
+		}
+		return nil
+	}},
 }
 
 // ErrSchemaFromNewerRelease is Open's error for a database on which a newer

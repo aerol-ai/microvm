@@ -54,6 +54,12 @@ const (
 	// record that names no ids or too many.
 	apiTokenCodeUncarryGeneration = "uncarry_generation"
 	apiTokenCodeUncarryInvalid    = "uncarry_invalid"
+	// A token's first use and renewal (fsm_token_first_use.go): the token
+	// a successor renews is gone, the successor is not its renewal, or a
+	// write that names a first use is not one.
+	apiTokenCodeRenewedGone   = "renewed_gone"
+	apiTokenCodeRenewal       = "renewal_invalid"
+	apiTokenCodeFirstUseShape = "first_use_shape"
 )
 
 // MaxLiveSignedTokens is the leader's cap on the live API token records a
@@ -109,8 +115,15 @@ type APITokenWriteRequest struct {
 	// customer's revoke, which the internal write route sets from the
 	// mTLS peer and never takes from a gateway's body; or ServerProposer
 	// of the server the call reached, set there before it forwards. A
-	// server peer's value is kept, so a follower's hop keeps it.
+	// server peer's value is kept, so a follower's hop keeps it. A first
+	// use carries it too: a successor's mark deletes its old token.
 	ProposedBy string `json:"proposed_by,omitempty"`
+	// ReplaceHash, on a renewal's successor (Token.RenewedFrom), is the
+	// secret hash of the stored successor it may replace while unused
+	// (fsm_token_first_use.go). FirstUse, with nothing else set, writes a
+	// token's first use.
+	ReplaceHash []byte            `json:"replace_hash,omitempty"`
+	FirstUse    *APITokenFirstUse `json:"first_use,omitempty"`
 }
 
 // TokenUncarryRequest names the tokens to lift from the carry, or all. The
@@ -153,6 +166,12 @@ func APITokenWriteOutcome(err error) APITokenWriteResponse {
 		return APITokenWriteResponse{Code: apiTokenCodeUncarryGeneration, Message: err.Error()}
 	case errors.Is(err, identity.ErrTokenUncarryInvalid):
 		return APITokenWriteResponse{Code: apiTokenCodeUncarryInvalid, Message: err.Error()}
+	case errors.Is(err, identity.ErrRenewedTokenGone):
+		return APITokenWriteResponse{Code: apiTokenCodeRenewedGone, Message: err.Error()}
+	case errors.Is(err, identity.ErrTokenRenewal):
+		return APITokenWriteResponse{Code: apiTokenCodeRenewal, Message: err.Error()}
+	case errors.Is(err, ErrAPITokenFirstUseShape):
+		return APITokenWriteResponse{Code: apiTokenCodeFirstUseShape, Message: err.Error()}
 	}
 	return APITokenWriteResponse{}
 }
@@ -180,6 +199,12 @@ func (r APITokenWriteResponse) err() error {
 		sentinel = ErrTokenUncarryGeneration
 	case apiTokenCodeUncarryInvalid:
 		sentinel = identity.ErrTokenUncarryInvalid
+	case apiTokenCodeRenewedGone:
+		sentinel = identity.ErrRenewedTokenGone
+	case apiTokenCodeRenewal:
+		sentinel = identity.ErrTokenRenewal
+	case apiTokenCodeFirstUseShape:
+		sentinel = ErrAPITokenFirstUseShape
 	default:
 		return fmt.Errorf("cluster: API token write: %s: %s", r.Code, r.Message)
 	}
@@ -200,6 +225,14 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 		return APITokenWriteResponse{}, err
 	}
 	if err := c.signedTokenWriteAllowed(req); err != nil {
+		return APITokenWriteResponse{}, err
+	}
+	// Before the forward too: an older leader would drop a first use or a
+	// successor's renewal without a word (apiTokenFirstUseFSMOpsVersion).
+	if err := firstUseShape(req); err != nil {
+		return APITokenWriteResponse{}, err
+	}
+	if err := c.apiTokenFirstUseWriteAllowed(req); err != nil {
 		return APITokenWriteResponse{}, err
 	}
 	if req.Uncarry != nil {
@@ -229,8 +262,9 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 				return APITokenWriteResponse{}, err
 			}
 		}
-		if req.Delete && req.ProposedBy == "" {
-			// This server's own revoke: the leader names this server.
+		if (req.Delete || req.FirstUse != nil) && req.ProposedBy == "" {
+			// This server's own revoke, or a first use that may revoke a
+			// successor's old token: the leader names this server.
 			req.ProposedBy = ServerProposer(c.nodeID)
 		}
 		var out APITokenWriteResponse
@@ -244,6 +278,9 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 	}
 	if req.Uncarry != nil {
 		return c.writeTokenUncarry(ctx, *req.Uncarry)
+	}
+	if req.FirstUse != nil {
+		return c.markAPITokenFirstUse(ctx, req, time.Now())
 	}
 	if absent {
 		// Absent counts only on an FSM that applied every committed entry:
@@ -275,6 +312,7 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 	} else {
 		token := req.Token
 		cmd.APIToken = &token
+		cmd.APITokenReplaceHash = req.ReplaceHash
 	}
 	payload, err := encodeCommand(cmd)
 	if err != nil {
@@ -296,7 +334,7 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 // gateway's writes pass (pkg/api/v1 tokenWriteRefusal) are a create's and
 // a revoke's, not an uncarry's.
 func uncarryShape(req APITokenWriteRequest) error {
-	if req.Delete || req.SignedOnly || req.ID != "" || !reflect.ValueOf(req.Token).IsZero() {
+	if req.Delete || req.SignedOnly || req.ID != "" || !reflect.ValueOf(req.Token).IsZero() || len(req.ReplaceHash) > 0 {
 		return fmt.Errorf("%w: an uncarry carries no token create or revoke", identity.ErrTokenUncarryInvalid)
 	}
 	return nil
@@ -333,9 +371,12 @@ func (c *Cluster) signedTokenWriteAllowed(req APITokenWriteRequest) error {
 // The check runs before the proposal, never in the apply, so the log
 // replays the same on every build and needs no version gate: the leader
 // proposes an ordinary opDeleteAPIToken, and only for a record it holds
-// signed. Ids are never reused (a put of a taken id is refused, and a new
-// one is random), so the record the leader checked is the one the apply
-// removes. An absent id is read again after a barrier on the leader
+// signed. A put of a taken id is refused and a new id is random, so the
+// record the leader checked is the one the apply removes. The one id made
+// again is a renewal's successor (fsm_token_first_use.go), never signed,
+// and only after its unused record was revoked; a gateway that gave a
+// record of its own that id could at worst revoke the unused successor,
+// which the operator's next renewal makes again. An absent id is read again after a barrier on the leader
 // (WriteAPIToken): raft applies on its own, so a leader just elected, or
 // one a put reached a moment ago, may not hold a record the log already
 // commits, and the revoke must not leave it on the cell.

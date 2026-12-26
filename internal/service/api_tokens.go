@@ -6,6 +6,7 @@ import (
 	"expvar"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
@@ -94,7 +95,7 @@ func (s *Service) apiTokenBackend() apiTokenBackend {
 		// A node's own SQLite would give each node its own tokens.
 		return noClusterAPITokens{}
 	}
-	return localAPITokens{store: s.store, set: &s.apiTokenSet}
+	return localAPITokens{store: s.store, set: &s.apiTokenSet, mu: &s.apiTokenLocalWrites}
 }
 
 func (s *Service) apiTokenNow() time.Time {
@@ -308,16 +309,22 @@ func (s *Service) RevokeAPIToken(ctx context.Context, id string) error {
 }
 
 func apiTokenView(rec identity.TokenRecord, now time.Time) models.APIToken {
-	return models.APIToken{
-		ID:        rec.ID,
-		Name:      rec.Name,
-		Role:      string(rec.Role),
-		Team:      rec.Team(),
-		CreatedBy: rec.CreatedBy,
-		CreatedAt: rec.CreatedAt.UTC(),
-		ExpiresAt: rec.ExpiresAt.UTC(),
-		Expired:   rec.Expired(now),
+	view := models.APIToken{
+		ID:          rec.ID,
+		Name:        rec.Name,
+		Role:        string(rec.Role),
+		Team:        rec.Team(),
+		CreatedBy:   rec.CreatedBy,
+		CreatedAt:   rec.CreatedAt.UTC(),
+		ExpiresAt:   rec.ExpiresAt.UTC(),
+		Expired:     rec.Expired(now),
+		RenewedFrom: rec.RenewedFrom,
 	}
+	if !rec.FirstUsedAt.IsZero() {
+		first := rec.FirstUsedAt.UTC()
+		view.FirstUsedAt = &first
+	}
+	return view
 }
 
 // APITokenLookup is the token index the apiToken authenticator reads: the
@@ -484,10 +491,12 @@ func (s *Service) SweepExpiredAPITokens(ctx context.Context) int {
 		}
 	} else {
 		var ids []string
+		s.apiTokenLocalWrites.Lock()
 		ids, err = s.store.DeleteAPITokensExpiredBefore(ctx, cutoff)
 		for _, id := range ids {
 			s.apiTokenSet.Delete(id)
 		}
+		s.apiTokenLocalWrites.Unlock()
 		n = len(ids)
 	}
 	if err != nil && s.logger != nil {
@@ -506,9 +515,12 @@ var errAPITokenIDCollision = errors.New("API token id collision")
 type localAPITokens struct {
 	store *store.Store
 	set   *identity.TokenSet
+	mu    *sync.Mutex // Service.apiTokenLocalWrites
 }
 
 func (b localAPITokens) put(ctx context.Context, rec identity.TokenRecord) (identity.TokenRecord, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	err := b.store.InsertAPIToken(ctx, rec)
 	switch {
 	case errors.Is(err, store.ErrAPITokenIDTaken):
@@ -527,6 +539,8 @@ func (b localAPITokens) list(ctx context.Context) ([]identity.TokenRecord, error
 }
 
 func (b localAPITokens) remove(ctx context.Context, id string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if _, err := b.store.DeleteAPIToken(ctx, id); err != nil {
 		return err
 	}

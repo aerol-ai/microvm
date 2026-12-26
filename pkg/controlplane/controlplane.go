@@ -279,6 +279,9 @@ type Provider struct {
 	Witness        Witness
 	AuditExporter  AuditExporter
 	EnforcementFor func(FleetController) Enforcement
+	// CredentialRenewal may refuse an enrollment credential's renewal
+	// (credential_renewal.go).
+	CredentialRenewal CredentialRenewal
 }
 
 // Noop returns a Provider whose capabilities do nothing: every token is
@@ -293,6 +296,8 @@ func Noop() Provider {
 		Witness:        noopWitness{},
 		AuditExporter:  noopAuditExporter{},
 		EnforcementFor: func(FleetController) Enforcement { return noopEnforcement{} },
+		// Every renewal is allowed.
+		CredentialRenewal: noopCredentialRenewal{},
 	}
 }
 
@@ -317,6 +322,9 @@ func (p Provider) WithDefaults() Provider {
 	}
 	if p.EnforcementFor == nil {
 		p.EnforcementFor = func(FleetController) Enforcement { return noopEnforcement{} }
+	}
+	if p.CredentialRenewal == nil {
+		p.CredentialRenewal = noopCredentialRenewal{}
 	}
 	return p
 }

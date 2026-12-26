@@ -15,8 +15,11 @@ import (
 
 // TokenRecord is one API token as sandboxd stores and replicates it: about
 // 200 bytes. The plaintext secret is never in it; SecretHash is SHA-256 of
-// the secret. Records are immutable once created (a token is revoked, never
-// edited), so a copy may share SecretHash's backing array.
+// the secret. A token is revoked, never edited: after its create only its
+// first use is written (FirstUsedAt, once, and Version with it), and an
+// unused renewal successor may be made again (RenewedFrom). Each of those
+// writes stores a new record in place of the old one and never changes a
+// stored one, so a copy may share SecretHash's backing array.
 type TokenRecord struct {
 	// ID is the public id (tok_…): the lookup key and the audit caller id.
 	ID   string            `json:"id"`
@@ -37,10 +40,23 @@ type TokenRecord struct {
 	// orchestrator's servers hold no key to check it, so they store it as it
 	// came. Empty everywhere else (a single node, a flat cluster).
 	Signed []byte `json:"signed,omitempty"`
-	// Version is the Raft log index of the write that created it, in a
-	// cluster; 0 on a single node. Mirrors merge on it, so a delete at a
-	// higher index always wins over a stale copy of the row.
+	// Version is the Raft log index of the last write to it, in a
+	// cluster: its create, or its first-use mark; 0 on a single node.
+	// Mirrors merge on it, so a delete at a higher index always wins over
+	// a stale copy of the row, and a mark over the row before it.
 	Version uint64 `json:"version,omitempty"`
+	// FirstUsedAt is when a call the token authenticated was first taken
+	// on a node that holds the token store (a single node, or a Raft
+	// server): zero until then (#2309). It is written once, and only while
+	// it is zero, so a replay or two servers that mark it at once leave
+	// the first time. It is not in Signed's payload.
+	FirstUsedAt time.Time `json:"first_used_at,omitzero"`
+	// RenewedFrom is the id of the token this one renews (#2300): set on
+	// a successor the renewal route made, empty on every other token. The
+	// mark of the successor's first use also revokes that token, in the
+	// same write, so the old credential stops working only once the new
+	// one has worked.
+	RenewedFrom string `json:"renewed_from,omitempty"`
 }
 
 // ErrInvalidTokenRecord is a record no store accepts.
@@ -62,6 +78,8 @@ func (r TokenRecord) Validate() error {
 		return fmt.Errorf("%w: secret hash is %d bytes", ErrInvalidTokenRecord, len(r.SecretHash))
 	case r.ExpiresAt.IsZero():
 		return fmt.Errorf("%w: no expiry", ErrInvalidTokenRecord)
+	case r.RenewedFrom != "" && (!identitywire.ValidAPITokenID(r.RenewedFrom) || r.RenewedFrom == r.ID):
+		return fmt.Errorf("%w: renewed_from %q", ErrInvalidTokenRecord, r.RenewedFrom)
 	case len(r.Signed) > signing.MaxSignedSize:
 		// No signature is longer, so this is none; the bound also keeps one
 		// record from crowding a mirror page.

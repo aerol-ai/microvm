@@ -79,7 +79,8 @@ const (
 	// (restore_holds.go); 73 is opRegisterCutoff (fsm_cutoff_register.go);
 	// 74 is opReportRestoreHolds (restore_hold_reports.go; a placeholder);
 	// 75 is opAdminEndFreeze (unplaced_decide.go; a placeholder); 76 is
-	// opConfirmDestroyed (delete_proof_await.go; a placeholder).
+	// opConfirmDestroyed (delete_proof_await.go; a placeholder); 77 is
+	// opMarkAPITokenFirstUse (fsm_token_first_use.go; a placeholder).
 	opRegisterSnapshotNode opCode = 29 // record which node holds a snapshot's image (name → node, cluster-wide)
 	opForgetSnapshotNode   opCode = 30 // drop a snapshot's name → node entry (on delete / node death)
 )
@@ -281,6 +282,12 @@ type command struct {
 	// (fsm_tokens.go).
 	APIToken   *identity.TokenRecord `json:"api_token,omitempty"`
 	APITokenID string                `json:"api_token_id,omitempty"`
+	// APITokenReplaceHash, on an opPutAPIToken of a renewal's successor,
+	// is the secret hash of the stored successor the record may replace
+	// while it is unused; APITokenFirstUse carries opMarkAPITokenFirstUse
+	// (fsm_token_first_use.go).
+	APITokenReplaceHash []byte            `json:"api_token_replace_hash,omitempty"`
+	APITokenFirstUse    *APITokenFirstUse `json:"api_token_first_use,omitempty"`
 	// WarmPool carries the entry for opPutWarmPool, and its image for
 	// opDeleteWarmPool (fsm_warm_pools.go).
 	WarmPool *WarmPoolRecord `json:"warm_pool,omitempty"`
@@ -2405,6 +2412,12 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 			return err
 		}
 		return nil
+	case opMarkAPITokenFirstUse:
+		result, err := f.applyMarkAPITokenFirstUseLocked(cmd)
+		if err != nil {
+			return err
+		}
+		return result
 	case opPutWarmPool:
 		result, err := f.applyPutWarmPoolLocked(cmd)
 		if err != nil {

@@ -12,6 +12,7 @@ import (
 	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/edgedns"
+	"github.com/aerol-ai/microvm/pkg/identitywire"
 	"github.com/aerol-ai/microvm/pkg/linkwire"
 	"github.com/aerol-ai/microvm/pkg/subcawire"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
@@ -157,7 +158,12 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	// in a cluster the service writes them through Raft.
 	mux.Handle("POST "+PathPrefix+"/tokens", d.Route(controlplane.PermTokenWrite, http.HandlerFunc(h.createToken)))
 	mux.Handle("GET "+PathPrefix+"/tokens", d.Route(controlplane.PermTokenRead, http.HandlerFunc(h.listTokens)))
+	mux.Handle("GET "+PathPrefix+"/tokens/{id}", d.Route(controlplane.PermTokenRead, http.HandlerFunc(h.getToken)))
 	mux.Handle("DELETE "+PathPrefix+"/tokens/{id}", d.Route(controlplane.PermTokenWrite, http.HandlerFunc(h.revokeToken)))
+	// The enrollment credential renews itself (#2300): the grant lets it
+	// through token.write, which it does not hold, and the handler refuses
+	// every other caller, an admin included.
+	mux.Handle("POST "+identitywire.RenewPath, d.enrolled(enrollAny).Route(controlplane.PermTokenWrite, http.HandlerFunc(h.renewToken)))
 	// A server reads each owner's capacity as itself (capacity leases).
 	mux.Handle("GET "+PathPrefix+"/capacity", d.RouteForNodes(permRead, nodeGrantAny, http.HandlerFunc(h.capacity)))
 	// Which runtimes this deployment offers (plans/security-gaps-m1-m4.md
