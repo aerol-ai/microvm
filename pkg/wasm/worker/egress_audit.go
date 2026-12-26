@@ -123,7 +123,9 @@ var (
 	workerEgressSpillFail    = expvar.NewInt("aerolvm_wasm_egress_audit_spill_fail_total")
 	// workerEgressSpillFull counts batches held back because the spill file
 	// was at its cap (auditlog.WorkerSpillMaxBytes). Their records are drops,
-	// owed as one gap marker once the drain has taken the file.
+	// owed like a failed write's: under each sandbox as spill_write_failed,
+	// written as loss markers once the drain has taken the file. This
+	// counter, not the reason, tells a full file from a failed write.
 	workerEgressSpillFull = expvar.NewInt("aerolvm_wasm_egress_audit_spill_full_total")
 	// workerEgressThrottled counts records the daemon refused under the
 	// sandbox's egress evidence budget (429). They are not spilled: the daemon

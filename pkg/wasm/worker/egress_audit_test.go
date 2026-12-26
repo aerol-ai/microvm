@@ -595,6 +595,31 @@ func TestWorkerEgressSpillerHoldsBackAtTheCap(t *testing.T) {
 		t.Fatalf("after the take = %+v", got)
 	}
 
+	// A queue that overflows while the file is full loses its record to the
+	// refused write, not to a burst: it is owed as spill_write_failed too.
+	over := newWorkerEgressSpiller(t.TempDir(), "n-over")
+	over.file.MaxBytes = 1
+	over.enqueue(workerEgressAuditEvent{SandboxID: "sb", Kind: "egress", Destination: "refused:1", Result: "success"})
+	if _, err := over.drainOnce(nil); !errors.Is(err, auditlog.ErrSpillFull) {
+		t.Fatalf("drain at the cap = %v, want ErrSpillFull", err)
+	}
+	for len(over.ch) < cap(over.ch) {
+		over.enqueue(workerEgressAuditEvent{SandboxID: "sb", Kind: "egress", Destination: "queued:1", Result: "success"})
+	}
+	over.enqueueRecord(workerEgressSpillRecord{
+		Event:      workerEgressAuditEvent{SandboxID: "sb-over", Kind: "egress", Destination: "over:1", Result: "success"},
+		Capability: "cap-over",
+	})
+	var overflow []owedLoss
+	for _, o := range over.takeOwed() {
+		if o.sandboxID == "sb-over" {
+			overflow = append(overflow, o)
+		}
+	}
+	if len(overflow) != 1 || overflow[0].reason != auditlog.LossSpillWriteFailed || overflow[0].n != 1 {
+		t.Fatalf("a queue overflow while the file is full is owed as %+v, want one spill_write_failed", overflow)
+	}
+
 	// The writer loop, at the cap: the same short pause every time.
 	looped := newWorkerEgressSpiller(t.TempDir(), "n-loop")
 	looped.file.MaxBytes = 1

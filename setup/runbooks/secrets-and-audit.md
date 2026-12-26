@@ -667,18 +667,23 @@ What to expect and check:
    `aerolvm_wasm_egress_audit_gap_markers_total`.
 
 6. A worker's spill file is capped at 4 MiB. At the cap the worker stops
-   writing to it. It counts the records it holds back as dropped, and
-   writes one `reason=overflow` marker for them once the drain has taken
-   the file. The drain looks for worker files about once a second. A full
+   writing to it. It counts the records it holds back as dropped and owes
+   them like a failed write's (item 5): one `spill_write_failed` marker
+   per sandbox, written once the drain has taken the file. The counter
+   below, not the reason, tells a full file from a failed write. The
+   drain looks for worker files about once a second. A full
    file is not a disk failure: the worker tries again every second and
    logs `spill file is full` once each time the file fills. Counter
    (worker expvar): `aerolvm_wasm_egress_audit_spill_full_total`, one per
    batch held back.
 
 7. When the drain reads a spill file, it chains back-to-back gap lines of
-   one cause as one gap marker. The causes are: a line that is not a
-   record (or is too long), an egress record whose capability does not
-   verify, and a gap marker. The marker has the first line's time and
+   one cause and one reason as one gap marker. The causes are: a line
+   that is not a record (or is too long), an egress record whose
+   capability does not verify, and a gap marker. Node gap markers of two
+   reasons (`overflow`, `spill_write_failed`) stay two gaps, and a marker
+   filed under its sandbox (item 5) is an egress record, not a gap. The
+   marker has the first line's time and
    event id, and `dropped` is the sum. So a worker cannot grow the log
    faster than its own records, which are under the egress budget. The
    chain does not record how many lines were merged, or the last line's
