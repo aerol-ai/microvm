@@ -1846,3 +1846,11 @@ acts. Built in `internal/cluster/delete_proof_await.go` (the cell) and
   retries it. A skip never releases a hold and never destroys. The checks
   under the lock are unchanged. Paths outside Reconcile (API calls, the
   admin's keep and delete) still wait.
+- **One strict read per batch in the recheck (#2271, after v0.8.0).**
+  The recheck now makes one batched strict read of the ids the hint
+  places here, before the lock, instead of one strict read per id under
+  it. Under the lock it still reads the hold and the row again, and only
+  the strict answer closes a hold. The lock never held the cell still
+  (the leader and other nodes change it without this lock), so the read
+  may run first; a local step that lands in between changes the hold or
+  the row, and the re-read sees it.

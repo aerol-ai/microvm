@@ -4,28 +4,36 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/store"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // recheckCluster is a remote cell's client for the unproven hold recheck.
 // PlacementsByIDs is the ordinary read (the hint); the strict read is
 // AuthoritativePlacementsByIDs (cluster.StrictPlacementsByIDs falls back
 // to it for a client with no strict read of its own), which answers from
-// authoritative, or fails with authErr.
+// authoritative, or fails with authErr. strictIDs keeps the ids of each
+// strict read, in order.
 type recheckCluster struct {
 	*deletedLifecycleCluster
 	hint        map[string]cluster.Placement
 	hintFails   bool
 	hintReads   int
 	strictReads int
+	strictIDs   [][]string
 	unconfirmed bool
 	auditErr    error
 	onHint      func()
 	onStrict    func()
+	// onSelf runs on each SelfNodeID call. The close asks for the node id
+	// after it reads the hold and the row again and before it releases, so
+	// a test can land a step there.
+	onSelf func()
 }
 
 func newRecheckCluster() *recheckCluster {
@@ -54,6 +62,7 @@ func (c *recheckCluster) PlacementsByIDs(ids []string) map[string]cluster.Placem
 
 func (c *recheckCluster) AuthoritativePlacementsByIDs(ctx context.Context, ids []string) (map[string]cluster.Placement, error) {
 	c.strictReads++
+	c.strictIDs = append(c.strictIDs, slices.Clone(ids))
 	if c.onStrict != nil {
 		c.onStrict()
 	}
@@ -68,6 +77,13 @@ func (c *recheckCluster) AuditACLForSandbox(ctx context.Context, id, incarnation
 }
 
 func (c *recheckCluster) CellGenerationUnconfirmed() bool { return c.unconfirmed }
+
+func (c *recheckCluster) SelfNodeID() string {
+	if c.onSelf != nil {
+		c.onSelf()
+	}
+	return c.deletedLifecycleCluster.SelfNodeID()
+}
 
 // placeBoth has the cell place p in both reads.
 func (c *recheckCluster) placeBoth(p cluster.Placement) {
@@ -255,47 +271,53 @@ func TestReconcileOwnershipRechecksUnprovenHolds(t *testing.T) {
 	}
 }
 
-// TestClosePlacedUnprovenHoldRechecksUnderTheLock: under the lifecycle lock
-// the close reads the hold again and leaves it unless it is still this
-// open unproven hold under this cell id; a lock another step holds is
-// skipped, with no error and no read; a failed read is reported; and a
-// keep that lands between the strict read and the release ends the hold
-// once, counted once.
+// TestClosePlacedUnprovenHoldRechecksUnderTheLock: the close gets the
+// strict read's answer from the pass and reads nothing of the cell itself.
+// Under the lifecycle lock it reads the hold again and leaves it unless it
+// is still this open unproven hold under this cell id; it leaves it unless
+// the strict answer places this very copy here, live; a lock another step
+// holds is skipped, with no error; a failed read is reported; and a keep
+// that lands between the re-read and the release ends the hold once,
+// counted once.
 func TestClosePlacedUnprovenHoldRechecksUnderTheLock(t *testing.T) {
 	ctx := context.Background()
 	svc, st, _, c := newRecheckHarness(t, "sb-1", "sb-2", "sb-3", "sb-4")
 	if err := st.SetRestoreHoldReasons(ctx, genB, map[string]string{"sb-4": store.RestoreHoldPending}); err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{"sb-1", "sb-2", "sb-3", "sb-4"} {
-		c.placeBoth(copyOf(id, "self", "inc-"+id))
-	}
 	hold := func(id, incarnationID string) store.RestoreHold {
 		return store.RestoreHold{SandboxID: id, IncarnationID: incarnationID}
 	}
+	here := copyOf("sb-1", "self", "inc-sb-1")
+	with := func(f func(*cluster.Placement)) cluster.Placement { p := here; f(&p); return p }
 	for _, tc := range []struct {
-		name string
-		gen  string
-		h    store.RestoreHold
+		name   string
+		gen    string
+		h      store.RestoreHold
+		strict cluster.Placement
 	}{
-		{"another lifetime's hold", genB, hold("sb-1", "inc-other")},
-		{"a hold under another cell id", genA, hold("sb-1", "inc-sb-1")},
-		{"no hold", genB, hold("sb-none", "inc-sb-none")},
-		{"a restore hold, not an unproven one", genB, hold("sb-4", "inc-sb-4")},
+		{"another lifetime's hold", genB, hold("sb-1", "inc-other"), copyOf("sb-1", "self", "inc-other")},
+		{"a hold under another cell id", genA, hold("sb-1", "inc-sb-1"), here},
+		{"no hold", genB, hold("sb-none", "inc-sb-none"), copyOf("sb-none", "self", "inc-sb-none")},
+		{"a restore hold, not an unproven one", genB, hold("sb-4", "inc-sb-4"), copyOf("sb-4", "self", "inc-sb-4")},
+		{"no strict answer", genB, hold("sb-1", "inc-sb-1"), cluster.Placement{}},
+		{"the strict answer places it elsewhere", genB, hold("sb-1", "inc-sb-1"), copyOf("sb-1", "node-z", "inc-sb-1")},
+		{"the strict answer places another lifetime here", genB, hold("sb-1", "inc-sb-1"), copyOf("sb-1", "self", "inc-later")},
+		{"the strict answer is a reservation", genB, hold("sb-1", "inc-sb-1"), with(func(p *cluster.Placement) { p.State = cluster.PlacementStateReserved })},
+		{"the strict answer is a delete in flight", genB, hold("sb-1", "inc-sb-1"), with(func(p *cluster.Placement) { p.State = cluster.PlacementStateDeleting })},
+		{"the strict answer is orphaned", genB, hold("sb-1", "inc-sb-1"), with(func(p *cluster.Placement) { p.OwnerState = cluster.PlacementOwnerStateOrphaned })},
 	} {
-		if done, err := svc.closePlacedUnprovenHold(ctx, tc.gen, tc.h); done || err != nil {
+		if done, err := svc.closePlacedUnprovenHold(ctx, tc.gen, tc.h, tc.strict); done || err != nil {
 			t.Fatalf("%s: done=%v err=%v", tc.name, done, err)
 		}
 	}
-	if c.strictReads != 0 {
-		t.Fatalf("a hold that changed was read strictly %d times", c.strictReads)
-	}
 	requireHold(t, st, "sb-1", store.RestoreHoldOpen, store.RestoreHoldUnproven)
+	requireHold(t, st, "sb-4", store.RestoreHoldOpen, store.RestoreHoldPending)
 
 	release := holdLifecycleLock(t, svc, "sb-1")
-	skips, busyReads := expvarMapValue(reconcileLockSkips, lockSkipUnprovenRecheck), c.strictReads
-	if done, err := svc.closePlacedUnprovenHold(ctx, genB, hold("sb-1", "inc-sb-1")); done || err != nil || c.strictReads != busyReads {
-		t.Fatalf("a busy lock: done=%v err=%v, strict reads %d -> %d", done, err, busyReads, c.strictReads)
+	skips := expvarMapValue(reconcileLockSkips, lockSkipUnprovenRecheck)
+	if done, err := svc.closePlacedUnprovenHold(ctx, genB, hold("sb-1", "inc-sb-1"), here); done || err != nil {
+		t.Fatalf("a busy lock: done=%v err=%v", done, err)
 	}
 	release()
 	if got := expvarMapValue(reconcileLockSkips, lockSkipUnprovenRecheck) - skips; got != 1 {
@@ -303,46 +325,147 @@ func TestClosePlacedUnprovenHoldRechecksUnderTheLock(t *testing.T) {
 	}
 	requireHold(t, st, "sb-1", store.RestoreHoldOpen, store.RestoreHoldUnproven)
 
-	// The admin's keep lands after the strict read: the release finds the
-	// hold ended, and the close counts nothing.
+	// The admin's keep lands after the re-read under the lock (it takes no
+	// lifecycle lock): the release finds the hold ended, and the close
+	// counts nothing.
 	before := expvarMapValue(restoreHoldsReleased, store.RestoreHoldReleasedPlaced)
-	c.onStrict = func() {
+	c.onSelf = func() {
 		if _, err := st.ReleaseRestoreHolds(ctx, genB, map[string]string{"sb-1": store.RestoreHoldReleasedAdminKeep}); err != nil {
 			t.Error(err)
 		}
 	}
-	if done, err := svc.closePlacedUnprovenHold(ctx, genB, hold("sb-1", "inc-sb-1")); done || err != nil {
+	if done, err := svc.closePlacedUnprovenHold(ctx, genB, hold("sb-1", "inc-sb-1"), here); done || err != nil {
 		t.Fatalf("a keep won the race: done=%v err=%v", done, err)
 	}
-	c.onStrict = nil
+	c.onSelf = nil
 	requireHold(t, st, "sb-1", store.RestoreHoldReleased, store.RestoreHoldReleasedAdminKeep)
 	if got := expvarMapValue(restoreHoldsReleased, store.RestoreHoldReleasedPlaced) - before; got != 0 {
 		t.Fatalf("a close that ended nothing counted %d", got)
 	}
 
-	// A close, then the same close again: the second finds the hold ended
-	// and reads nothing.
-	if done, err := svc.closePlacedUnprovenHold(ctx, genB, hold("sb-2", "inc-sb-2")); !done || err != nil {
+	// A close, then the same close again: the second finds the hold ended.
+	if done, err := svc.closePlacedUnprovenHold(ctx, genB, hold("sb-2", "inc-sb-2"), copyOf("sb-2", "self", "inc-sb-2")); !done || err != nil {
 		t.Fatalf("close: done=%v err=%v", done, err)
 	}
-	reads := c.strictReads
-	if done, err := svc.closePlacedUnprovenHold(ctx, genB, hold("sb-2", "inc-sb-2")); done || err != nil || c.strictReads != reads {
-		t.Fatalf("a second close: done=%v err=%v, strict reads %d -> %d", done, err, reads, c.strictReads)
+	if done, err := svc.closePlacedUnprovenHold(ctx, genB, hold("sb-2", "inc-sb-2"), copyOf("sb-2", "self", "inc-sb-2")); done || err != nil {
+		t.Fatalf("a second close: done=%v err=%v", done, err)
 	}
 	requireHold(t, st, "sb-2", store.RestoreHoldReleased, store.RestoreHoldReleasedPlaced)
+	if got := expvarMapValue(restoreHoldsReleased, store.RestoreHoldReleasedPlaced) - before; got != 1 {
+		t.Fatalf("one close counted %d", got)
+	}
+	// The close reads nothing of the cell: the pass's strict read is the
+	// only one (#2271).
+	if c.strictReads != 0 || c.hintReads != 0 {
+		t.Fatalf("the close read the cell: strict %d, hint %d", c.strictReads, c.hintReads)
+	}
 
 	// A closed store: the hold read fails, and is reported.
 	_ = st.Close()
-	if done, err := svc.closePlacedUnprovenHold(ctx, genB, hold("sb-3", "inc-sb-3")); done || err == nil {
+	if done, err := svc.closePlacedUnprovenHold(ctx, genB, hold("sb-3", "inc-sb-3"), copyOf("sb-3", "self", "inc-sb-3")); done || err == nil {
 		t.Fatalf("a closed store: done=%v err=%v", done, err)
+	}
+}
+
+// TestRecheckUnprovenHoldsRereadsAfterTheStrictRead is why the strict read
+// may run before the lock (#2271): a step that lands after the batch's
+// strict read and before the close takes the lock leaves the hold as that
+// step made it. The re-read under the lock sees the change; the release
+// alone would not, since it matches only the sandbox id and the cell id.
+// The other hold in the batch still closes, and nothing is destroyed.
+func TestRecheckUnprovenHoldsRereadsAfterTheStrictRead(t *testing.T) {
+	cases := []struct {
+		name  string
+		step  func(ctx context.Context, st *store.Store) error
+		check func(t *testing.T, ctx context.Context, st *store.Store)
+	}{
+		{
+			name: "a reset's confirm writes it as pending",
+			step: func(ctx context.Context, st *store.Store) error {
+				return st.SetRestoreHoldReasons(ctx, genB, map[string]string{"sb-1": store.RestoreHoldPending})
+			},
+			check: func(t *testing.T, _ context.Context, st *store.Store) {
+				requireHold(t, st, "sb-1", store.RestoreHoldOpen, store.RestoreHoldPending)
+			},
+		},
+		{
+			name: "the admin's keep",
+			step: func(ctx context.Context, st *store.Store) error {
+				_, err := st.ReleaseRestoreHolds(ctx, genB, map[string]string{"sb-1": store.RestoreHoldReleasedAdminKeep})
+				return err
+			},
+			check: func(t *testing.T, _ context.Context, st *store.Store) {
+				requireHold(t, st, "sb-1", store.RestoreHoldReleased, store.RestoreHoldReleasedAdminKeep)
+			},
+		},
+		{
+			name: "a user's delete",
+			step: func(ctx context.Context, st *store.Store) error {
+				return st.Delete(withCellLocalDecision(ctx, cellReasonUserDelete), "sb-1")
+			},
+			check: func(t *testing.T, ctx context.Context, st *store.Store) {
+				if _, err := st.Get(ctx, "sb-1"); !errors.Is(err, store.ErrNotFound) || st.CellHeld("sb-1") {
+					t.Fatalf("after the delete: row %v, held %v", err, st.CellHeld("sb-1"))
+				}
+			},
+		},
+		{
+			name: "a new lifetime of the id, held in its turn",
+			step: func(ctx context.Context, st *store.Store) error {
+				if err := st.Delete(withCellLocalDecision(ctx, cellReasonUserDelete), "sb-1"); err != nil {
+					return err
+				}
+				if err := st.Create(ctx, &models.Sandbox{ID: "sb-1", Image: "alpine", Status: models.SandboxStatusStarted,
+					Runtime: models.RuntimeDocker, ContainerID: "ctr-sb-1b", AuditIncarnationID: "inc-new"}); err != nil {
+					return err
+				}
+				_, err := st.HoldUnprovenCopy(ctx, "sb-1", "inc-new", genB, time.Now())
+				return err
+			},
+			check: func(t *testing.T, ctx context.Context, st *store.Store) {
+				requireHold(t, st, "sb-1", store.RestoreHoldOpen, store.RestoreHoldUnproven)
+				if h, _, err := st.RestoreHoldFor(ctx, "sb-1"); err != nil || h.IncarnationID != "inc-new" {
+					t.Fatalf("the open hold = %+v, %v; want the new lifetime's", h, err)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			svc, st, rt, c := newRecheckHarness(t, "sb-1", "sb-2")
+			c.placeBoth(copyOf("sb-1", "self", "inc-sb-1"))
+			c.placeBoth(copyOf("sb-2", "self", "inc-sb-2"))
+			c.onStrict = func() {
+				if err := tc.step(ctx, st); err != nil {
+					t.Error(err)
+				}
+			}
+			before := expvarMapValue(restoreHoldsReleased, store.RestoreHoldReleasedPlaced)
+
+			svc.recheckUnprovenHolds(ctx)
+
+			if c.strictReads != 1 {
+				t.Fatalf("%d strict reads, want 1", c.strictReads)
+			}
+			tc.check(t, ctx, st)
+			requireHold(t, st, "sb-2", store.RestoreHoldReleased, store.RestoreHoldReleasedPlaced)
+			if got := expvarMapValue(restoreHoldsReleased, store.RestoreHoldReleasedPlaced) - before; got != 1 {
+				t.Fatalf("released counted %d, want 1 (sb-2 only)", got)
+			}
+			if len(rt.destroyIDs) != 0 {
+				t.Fatalf("the recheck destroyed %v", rt.destroyIDs)
+			}
+		})
 	}
 }
 
 // TestRecheckUnprovenHoldsSkipsABusyLock: while a step holds one
 // sandbox's lifecycle lock (a user's delete, the admin's delete), the
-// recheck does not wait for it (#2270). It leaves that hold open, reads
-// nothing for it, counts a skip, and goes on to close the next hold. The
-// next pass, with the lock free, closes the first.
+// recheck does not wait for it (#2270). The batch's one strict read asks
+// for both ids (#2271); then the pass leaves the busy hold open, counts a
+// skip, and goes on to close the next hold. The next pass, with the lock
+// free, closes the first.
 func TestRecheckUnprovenHoldsSkipsABusyLock(t *testing.T) {
 	ctx := context.Background()
 	svc, st, _, c := newRecheckHarness(t, "sb-1", "sb-2")
@@ -357,8 +480,8 @@ func TestRecheckUnprovenHoldsSkipsABusyLock(t *testing.T) {
 	})
 	requireHold(t, st, "sb-1", store.RestoreHoldOpen, store.RestoreHoldUnproven)
 	requireHold(t, st, "sb-2", store.RestoreHoldReleased, store.RestoreHoldReleasedPlaced)
-	if c.strictReads != 1 {
-		t.Fatalf("%d strict reads, want 1: none for the hold whose lock is busy", c.strictReads)
+	if c.strictReads != 1 || len(c.strictIDs[0]) != 2 {
+		t.Fatalf("strict reads %v, want one for both ids", c.strictIDs)
 	}
 	if got := expvarMapValue(reconcileLockSkips, lockSkipUnprovenRecheck) - skips; got != 1 {
 		t.Fatalf("the skip counted %d, want 1", got)
@@ -372,8 +495,10 @@ func TestRecheckUnprovenHoldsSkipsABusyLock(t *testing.T) {
 	}
 }
 
-// TestRecheckUnprovenHoldsBatches: the hint is read a batch at a time; a
-// failed hint read or a failed strict read ends the pass, since the rest
+// TestRecheckUnprovenHoldsBatches: the hint is read a batch at a time,
+// and so is the strict read (#2271): one per batch, for the ids the hint
+// places here, and none for a batch with no such id. A failed hint read or
+// a failed strict read ends the pass and closes nothing, since the rest
 // would meet the same answer; and a pass whose context ends stops before
 // the next batch.
 func TestRecheckUnprovenHoldsBatches(t *testing.T) {
@@ -385,13 +510,25 @@ func TestRecheckUnprovenHoldsBatches(t *testing.T) {
 		name       string
 		set        func(c *recheckCluster, cancel context.CancelFunc)
 		wantHint   int
-		wantStrict int
+		wantStrict [][]string
 		wantClosed int
 	}{
-		{name: "every batch is read", wantHint: 2, wantStrict: 3, wantClosed: 3},
+		{name: "every batch is read", wantHint: 2, wantStrict: [][]string{{"sb-a", "sb-b"}, {"sb-c"}}, wantClosed: 3},
+		{name: "the strict read asks only for the ids the hint places here", set: func(c *recheckCluster, _ context.CancelFunc) {
+			delete(c.hint, "sb-a")
+		}, wantHint: 2, wantStrict: [][]string{{"sb-b"}, {"sb-c"}}, wantClosed: 2},
+		{name: "a batch the hint places nowhere here has no strict read", set: func(c *recheckCluster, _ context.CancelFunc) {
+			c.hint["sb-a"] = copyOf("sb-a", "node-z", "inc-sb-a")
+			delete(c.hint, "sb-b")
+		}, wantHint: 2, wantStrict: [][]string{{"sb-c"}}, wantClosed: 1},
+		{name: "only the strict read closes", set: func(c *recheckCluster, _ context.CancelFunc) {
+			delete(c.authoritative, "sb-a")
+			c.authoritative["sb-b"] = copyOf("sb-b", "node-z", "inc-sb-b")
+		}, wantHint: 2, wantStrict: [][]string{{"sb-a", "sb-b"}, {"sb-c"}}, wantClosed: 1},
 		{name: "a failed hint read ends the pass", set: func(c *recheckCluster, _ context.CancelFunc) { c.hintFails = true }, wantHint: 1},
-		{name: "a failed strict read ends the pass", set: func(c *recheckCluster, _ context.CancelFunc) { c.authErr = errors.New("no leader") },
-			wantHint: 1, wantStrict: 1},
+		{name: "a failed strict read ends the pass and closes nothing", set: func(c *recheckCluster, _ context.CancelFunc) {
+			c.authErr = errors.New("no leader")
+		}, wantHint: 1, wantStrict: [][]string{{"sb-a", "sb-b"}}},
 		{name: "an ended context stops before the next batch", set: func(c *recheckCluster, cancel context.CancelFunc) {
 			// The first batch's hint shows nothing here, so the pass goes
 			// on to the next batch, after its context ended.
@@ -410,9 +547,15 @@ func TestRecheckUnprovenHoldsBatches(t *testing.T) {
 			if tc.set != nil {
 				tc.set(c, cancel)
 			}
+			failures := expvarMapValue(restoreReleaseFailures, unprovenRecheckCause)
 			svc.recheckUnprovenHolds(ctx)
-			if c.hintReads != tc.wantHint || c.strictReads != tc.wantStrict {
-				t.Fatalf("reads: hint %d strict %d, want %d and %d", c.hintReads, c.strictReads, tc.wantHint, tc.wantStrict)
+			if c.hintReads != tc.wantHint || !slices.EqualFunc(c.strictIDs, tc.wantStrict, slices.Equal) {
+				t.Fatalf("reads: hint %d strict %v, want %d and %v", c.hintReads, c.strictIDs, tc.wantHint, tc.wantStrict)
+			}
+			if c.authErr != nil {
+				if got := expvarMapValue(restoreReleaseFailures, unprovenRecheckCause) - failures; got != 1 {
+					t.Fatalf("a failed strict read counted %d failures, want 1", got)
+				}
 			}
 			closed := 0
 			for _, id := range ids {
@@ -437,6 +580,34 @@ func TestRecheckUnprovenHoldsStoreFailure(t *testing.T) {
 	svc.recheckUnprovenHolds(context.Background())
 	if got := expvarMapValue(restoreReleaseFailures, unprovenRecheckCause) - before; got != 1 || c.hintReads != 0 {
 		t.Fatalf("failures counted %d, hint reads %d", got, c.hintReads)
+	}
+}
+
+// TestRecheckUnprovenHoldsStoreFailsAfterTheStrictRead: the store fails
+// after the batch's strict read, so the close cannot read the hold again
+// under the lock. The pass counts one failure and ends: it does not go on
+// to the next hold, which would meet the same store, and it closes nothing.
+func TestRecheckUnprovenHoldsStoreFailsAfterTheStrictRead(t *testing.T) {
+	svc, st, _, c := newRecheckHarness(t, "sb-1", "sb-2")
+	c.placeBoth(copyOf("sb-1", "self", "inc-sb-1"))
+	c.placeBoth(copyOf("sb-2", "self", "inc-sb-2"))
+	// The close asks for the node id only after it read the hold and the
+	// row again; count that from the strict read on.
+	var pastReread int
+	c.onStrict = func() {
+		_ = st.Close()
+		c.onSelf = func() { pastReread++ }
+	}
+	before := expvarMapValue(restoreReleaseFailures, unprovenRecheckCause)
+	released := expvarMapValue(restoreHoldsReleased, store.RestoreHoldReleasedPlaced)
+
+	svc.recheckUnprovenHolds(context.Background())
+
+	if got := expvarMapValue(restoreReleaseFailures, unprovenRecheckCause) - before; got != 1 || c.strictReads != 1 {
+		t.Fatalf("failures counted %d, strict reads %d; want 1 and 1", got, c.strictReads)
+	}
+	if got := expvarMapValue(restoreHoldsReleased, store.RestoreHoldReleasedPlaced) - released; got != 0 || pastReread != 0 {
+		t.Fatalf("a failed store: released %d, closes that got past the re-read %d", got, pastReread)
 	}
 }
 

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
@@ -18,16 +19,33 @@ import (
 // Each Reconcile pass, after the replay:
 //
 //	open unproven holds under this node's cell id   (one local read)
-//	  ─► their placements, one ordinary batched read  (a hint only)
-//	  ─► per id the hint places here, under the lifecycle lock (an id
-//	     whose lock another step holds is left for the next pass):
-//	       the hold, the row and its lifetime unchanged, and a strict
-//	       read places this copy here, live ─► release (placed_same_incarnation)
+//	  ─► per batch: their placements, one ordinary read (a hint only)
+//	  ─► the ids the hint places here, one strict read  (#2271)
+//	  ─► per id it answers for, under the lifecycle lock (an id whose
+//	     lock another step holds is left for the next pass): the hold,
+//	     the row and its lifetime unchanged, and the strict answer places
+//	     this copy here, live ─► release (placed_same_incarnation)
 //
 // Only the strict read closes a hold. The hint picks which ids to ask
 // about: a worker's ordinary read answers "none" when it fails, and a
 // server's copy may be behind, so a hint can only delay a close to the
 // next pass, never cause one.
+//
+// The strict read runs before the lock, once per batch, so a pass sends
+// the leader one strict read per batch and not one per id. That is as safe
+// as a read under the lock: the lock never held the cell still. The leader
+// and the other nodes change the cell's rows without this node's lock, so
+// the cell could change after the read under the lock too. What the lock
+// holds still is this node's own state, the hold and the row, and the
+// close reads both again under it, after the strict read. A step that ran
+// in between and changed the hold (a delete closes it in the transaction
+// that deletes the row; a reset's confirm writes it again as pending; the
+// admin's keep or delete ends it) is seen, and the close leaves the hold.
+// A step that failed half way left the hold and the row as they were, and
+// the release rests on a strict read that was true when it was taken: the
+// same as a cell change that lands just after a read under the lock. The
+// release ends only the hold. It destroys nothing, and the next replay
+// reads the cell again for the row, as it does for every row.
 //
 // Anything else leaves the hold open for the admin: no placement, a
 // placement elsewhere or of another lifetime, a reservation or a delete in
@@ -93,15 +111,31 @@ func (s *Service) recheckUnprovenHolds(ctx context.Context) {
 			s.noteUnprovenRecheckFailure(errors.New("the placement read failed"))
 			return
 		}
+		var asked []store.RestoreHold
 		for _, h := range batch {
-			p, found := hint[h.SandboxID]
-			if !found || !placesCopy(p, self, h.IncarnationID) {
+			if p, found := hint[h.SandboxID]; found && placesCopy(p, self, h.IncarnationID) {
+				asked = append(asked, h)
+			}
+		}
+		if len(asked) == 0 {
+			continue
+		}
+		strict, err := strictHoldPlacements(ctx, c, asked)
+		if err != nil {
+			// A refused strict read ends the pass and closes nothing: the
+			// next batch would meet the same answer.
+			s.noteUnprovenRecheckFailure(err)
+			return
+		}
+		for _, h := range asked {
+			p, found := strict[h.SandboxID]
+			if !found {
 				continue
 			}
-			done, err := s.closePlacedUnprovenHold(ctx, gen, h)
+			done, err := s.closePlacedUnprovenHold(ctx, gen, h, p)
 			if err != nil {
-				// A refused strict read ends the pass: the next one would
-				// meet the same answer.
+				// A failed read of the hold or the row ends the pass: the
+				// next one would meet the same store.
 				s.noteUnprovenRecheckFailure(err)
 				return
 			}
@@ -112,19 +146,36 @@ func (s *Service) recheckUnprovenHolds(ctx context.Context) {
 	}
 }
 
-// closePlacedUnprovenHold ends h once a strict read shows the cell places
-// its copy here. It runs under the lifecycle lock with
+// strictHoldPlacements is one strict read of the cell's rows for the
+// holds' ids.
+func strictHoldPlacements(ctx context.Context, c cluster.Client, holds []store.RestoreHold) (map[string]cluster.Placement, error) {
+	ids := make([]string, len(holds))
+	for i, h := range holds {
+		ids[i] = h.SandboxID
+	}
+	placements, err := cluster.StrictPlacementsByIDs(ctx, c, ids)
+	if err != nil {
+		return nil, fmt.Errorf("unproven holds: read the cell for %d ids: %w", len(ids), err)
+	}
+	return placements, nil
+}
+
+// closePlacedUnprovenHold ends h when strict, the cell's row for h by a
+// strict read, places h's copy here, live. strict must come from a strict
+// read: no other answer closes a hold. The read ran before the lock (see
+// the file comment for why that is safe); the close then reads the hold
+// and the row again under the lifecycle lock, with
 // holdUnprovenLocalSandbox's checks: the hold is still open, unproven,
-// under gen and of this lifetime, and the row is still this lifetime. Each
+// under gen and of h's lifetime, and the row is still that lifetime. Each
 // path that ends the copy (a user's or the admin's delete, the lifetime
-// timer) takes the same lock, so none can end it between the read and the
-// release. done is false when anything changed or the read does not show
+// timer) takes the same lock, so none can end it between the re-read and
+// the release. done is false when anything changed or strict does not show
 // the copy here.
 //
 // It does not wait for the lock: while another step holds it, the hold
 // stays as it is and the next pass looks again (tryReconcileLock). The pass
 // goes on to the next hold.
-func (s *Service) closePlacedUnprovenHold(ctx context.Context, gen string, h store.RestoreHold) (done bool, err error) {
+func (s *Service) closePlacedUnprovenHold(ctx context.Context, gen string, h store.RestoreHold, strict cluster.Placement) (done bool, err error) {
 	unlock, ok := s.tryReconcileLock(h.SandboxID, lockSkipUnprovenRecheck)
 	if !ok {
 		return false, nil
@@ -149,9 +200,8 @@ func (s *Service) closePlacedUnprovenHold(ctx context.Context, gen string, h sto
 	if err != nil || inc != cur.IncarnationID {
 		return false, ignoreNotFound(err)
 	}
-	placed, err := s.placesThisCopyHere(ctx, cur)
-	if err != nil || !placed {
-		return false, err
+	if !placesCopy(strict, s.Cluster().SelfNodeID(), h.IncarnationID) {
+		return false, nil
 	}
 	// The admin's keep may have ended it since the re-read (it takes no
 	// lifecycle lock); then this release finds nothing and counts nothing.
