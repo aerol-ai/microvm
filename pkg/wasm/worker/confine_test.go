@@ -661,6 +661,23 @@ func TestSharedSpillFolder(t *testing.T) {
 			t.Errorf("%s: %v, want not a folder", label, err)
 		}
 	}
+	// A spill root that is gone: nothing is made.
+	t.Setenv(spillEnv, filepath.Join(root, "gone"))
+	if err := SharedSpillFolder("sb-a", gid); err == nil {
+		t.Error("made a folder under a spill root that is gone")
+	}
+	t.Setenv(spillEnv, root)
+	// A worker group sandboxd cannot give the folder to (not root, not one
+	// of its groups): an error, never a folder left open to another group.
+	if os.Geteuid() != 0 {
+		other := 1
+		if groups, _ := os.Getgroups(); slices.Contains(groups, other) {
+			other = 64999
+		}
+		if err := SharedSpillFolder("sb-other", other); err == nil {
+			t.Errorf("gave a folder to group %d", other)
+		}
+	}
 	// Not this sandboxd's (single mode gave it to the worker's user): left
 	// as it is. Without root no folder of another user can be made, so the
 	// test points the spill root at / and names /usr, root's.

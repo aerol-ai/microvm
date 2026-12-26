@@ -163,9 +163,13 @@ func TestWasmHostCommand(t *testing.T) {
 	}
 	// A folder it cannot open is no spill folder, never a failed start;
 	// without a spill root, the name is not looked at.
-	w.openSpill = func(string, string, uint32, int) (*os.File, error) { return nil, errors.New("not the agent's") }
+	opens := 0
+	w.openSpill = func(string, string, uint32, int) (*os.File, error) {
+		opens++
+		return nil, errors.New("not the agent's")
+	}
 	for _, root := range []string{w.cfg.SpillRoot, ""} {
-		w.cfg.SpillRoot = root
+		w.cfg.SpillRoot, opens = root, 0
 		cmd, done, err := w.command(context.Background(), "sb-1", &rootdpb.SpawnHostRequest{Wasm: &rootdpb.WasmHostSpec{Spill: "sb-1"}})
 		if err != nil {
 			t.Fatal(err)
@@ -174,6 +178,9 @@ func TestWasmHostCommand(t *testing.T) {
 		_ = w.started(context.Background(), cmd)
 		if slices.ContainsFunc(cmd.Env, func(e string) bool { return strings.HasPrefix(e, worker.SpillDirEnv) }) || len(cmd.ExtraFiles) != 2 {
 			t.Fatalf("root %q: a spill folder it could not open was handed: %v", root, cmd.Env)
+		}
+		if want := min(len(root), 1); opens != want {
+			t.Fatalf("root %q: %d opens, want %d", root, opens, want)
 		}
 	}
 }
@@ -418,7 +425,9 @@ func TestOpenSpillFolder(t *testing.T) {
 		{"a root anyone can enter", func(root, dir string) (string, string) { _ = os.Chmod(root, 0o701); return dir, root }, agent, gid, "agent's alone"},
 		{"a folder open to others", func(root, dir string) (string, string) { _ = os.Chmod(dir, 0o771); return dir, root }, agent, gid, "closed to others"},
 		{"a folder of another group", func(root, dir string) (string, string) { return dir, root }, agent, gid + 1, "worker group"},
-		{"a root and folder of another user", func(root, dir string) (string, string) { return dir, root }, agent + 1, gid, "the agent's"},
+		// The walk checks the root first: a root of another user is
+		// refused for what it is, before the folder is looked at.
+		{"a root and folder of another user", func(root, dir string) (string, string) { return dir, root }, agent + 1, gid, "agent's alone"},
 		{"a folder below a folder", func(root, dir string) (string, string) {
 			sub := filepath.Join(dir, "x")
 			_ = os.Mkdir(sub, 0o770)
