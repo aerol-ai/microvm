@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -185,7 +186,7 @@ func TestDrainSpillBindsEgressIdentityToVerifiedCapability(t *testing.T) {
 		t.Fatalf("a bearer capability was written to the audit log:\n%s", raw)
 	}
 	var egress []SecretAuditEvent
-	gaps := 0
+	var gaps []SecretAuditEvent
 	for _, line := range nonEmptyLines(string(raw)) {
 		var ev SecretAuditEvent
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
@@ -195,7 +196,7 @@ func TestDrainSpillBindsEgressIdentityToVerifiedCapability(t *testing.T) {
 		case secretAuditKindEgress:
 			egress = append(egress, ev)
 		case secretAuditKindGap:
-			gaps++
+			gaps = append(gaps, ev)
 		}
 	}
 	if len(egress) != 1 {
@@ -209,8 +210,10 @@ func TestDrainSpillBindsEgressIdentityToVerifiedCapability(t *testing.T) {
 		got.Destination != "exfil.example:443" || got.Network != "tcp" {
 		t.Fatalf("authenticated egress was not fully rebound to the capability + daemon identity: %+v", got)
 	}
-	if gaps != 4 {
-		t.Fatalf("unauthenticated lines chained as gaps = %d, want 4", gaps)
+	// The four lines with no valid capability are back to back: one gap
+	// stands for them all (spillGapRun).
+	if len(gaps) != 1 || gaps[0].Dropped != 4 || !strings.HasPrefix(gaps[0].EventID, "ae-spill-malformed-") {
+		t.Fatalf("unauthenticated lines chained as %+v, want one gap for 4", gaps)
 	}
 	if delta := auditSpillUnauthenticatedTotal.Value() - unauthBefore; delta != 4 {
 		t.Fatalf("aerolvm_audit_spill_unauthenticated_total delta = %d, want 4", delta)

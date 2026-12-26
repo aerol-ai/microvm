@@ -675,6 +675,19 @@ What to expect and check:
    (worker expvar): `aerolvm_wasm_egress_audit_spill_full_total`, one per
    batch held back.
 
+7. When the drain reads a spill file, it chains back-to-back gap lines of
+   one cause as one gap marker. The causes are: a line that is not a
+   record (or is too long), an egress record whose capability does not
+   verify, and a gap marker. The marker has the first line's time and
+   event id, and `dropped` is the sum. So a worker cannot grow the log
+   faster than its own records, which are under the egress budget. The
+   chain does not record how many lines were merged, or the last line's
+   time: a new field would change the hash of every record, which needs
+   the cluster write gate. The count is on
+   `aerolvm_audit_spill_gaps_merged_total` (lines merged into the gap
+   before them). The cause, the count and both times are in a Debug log
+   line, `chained as one gap`.
+
 ### Worker spill over the cap (`"reason":"spill_too_large"`)
 
 A worker that keeps to the cap never writes more than 4 MiB. The drain
