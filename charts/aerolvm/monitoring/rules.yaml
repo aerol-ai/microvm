@@ -429,17 +429,20 @@ groups:
 
       # The second fires after an hour when a live node of the pod's cell
       # is behind what the gate needs while every server is new enough
-      # (expected during a data-plane rollout), one per pod.
+      # (expected during a data-plane rollout), one per pod. It reads the
+      # cell's lowest version over the last 20 minutes, so a cell whose
+      # lowest version goes up and down cannot keep restarting both
+      # rules' timers (#2283; the setup rules say why).
       - alert: SandboxdAgentVersionGatesHeldByCell
         expr: |
-          aerolvm_agent_cell_fsm_ops_version
+          min_over_time(aerolvm_agent_cell_fsm_ops_version[20m])
           and ignoring (key)
           (
             aerolvm_agent_version_gate == 0
             and
             aerolvm_agent_version_gate_needs <= ignoring (key) group_left aerolvm_agent_link_servers_fsm_ops_version
             and
-            aerolvm_agent_version_gate_cell_needs > ignoring (key) group_left aerolvm_agent_cell_fsm_ops_version
+            aerolvm_agent_version_gate_cell_needs > ignoring (key) group_left min_over_time(aerolvm_agent_cell_fsm_ops_version[20m])
           )
         for: 1h
         labels:
@@ -447,7 +450,7 @@ groups:
           component: rollout
         annotations:
           summary: "a node in a cell holds features off on the other nodes"
-          description: "{{ $labels.instance }} has kept one or more version gates off for an hour. Every orchestrator node it reads through the cell link has them, but the lowest version among the live nodes of its own cell is {{ $value }}, below what those gates need. During a data-plane rollout this is expected until the last node is done. Otherwise upgrade the node that is behind, or delete it if it is gone. 0 means the node has not joined its cell."
+          description: "{{ $labels.instance }} has kept one or more version gates off for an hour. Every orchestrator node it reads through the cell link has them, but in the last 20 minutes the lowest version among the live nodes of its own cell was {{ $value }}, below what those gates need. During a data-plane rollout this is expected until the last node is done. Otherwise upgrade the node that is behind, or delete it if it is gone. 0 means the node has not joined its cell."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#agent-version-gates-held-by-the-cell"
 
   # BYOC (cluster.orchestrator.remote): the link from this install's gateways to
