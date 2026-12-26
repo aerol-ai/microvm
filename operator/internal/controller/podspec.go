@@ -381,6 +381,13 @@ func Stamp(t corev1.PodTemplateSpec, in StampInput) (*corev1.Pod, error) {
 func nodeEnv(in StampInput) []corev1.EnvVar {
 	n := in.Node
 	env := []corev1.EnvVar{
+		// The node id is the pod's name, which is the AerolNode's name
+		// (Stamp). It must stay so on every server pod, in every mode:
+		// a router that reads the servers' EndpointSlices maps each
+		// endpoint's targetRef, a pod name, to the node id it routes to,
+		// with no lookup in between. Any other value (a UID, the DNS
+		// name, a prefix) breaks that map.
+		// TestServerPodNodeIDIsThePodName pins it.
 		{Name: "SB_NODE_ID", Value: n.Name},
 		{Name: "SB_NODE_NAME", Value: n.Name},
 		{Name: "SB_NODE_ROLE", Value: sandboxdRole(n.Spec.Role)},
