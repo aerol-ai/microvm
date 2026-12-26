@@ -354,14 +354,14 @@ func (t *ClusterTLS) checkPeerChains(chains [][]*x509.Certificate) error {
 	return nil
 }
 
-// watchPins re-reads the pins file every caPinsEvery until ctx ends, so a
-// change closes the connections it refuses even when no new handshake
-// comes. A no-op without pins.
-func (t *ClusterTLS) watchPins(ctx context.Context) {
+// watchPins re-reads the pins file every every (caPinsEvery) until ctx
+// ends, so a change closes the connections it refuses even when no new
+// handshake comes. A no-op without pins.
+func (t *ClusterTLS) watchPins(ctx context.Context, every time.Duration) {
 	if !t.pinned() {
 		return
 	}
-	tick := time.NewTicker(caPinsEvery)
+	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
 		select {
@@ -379,7 +379,10 @@ func (t *ClusterTLS) startPinsWatch() context.CancelFunc {
 		return nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	go t.watchPins(ctx)
+	// Read once, here, on the caller's goroutine: nothing joins the watch
+	// (the stop cancels, it does not wait), so it must not read the
+	// package value a test sets, or puts back when it ends.
+	go t.watchPins(ctx, caPinsEvery)
 	return cancel
 }
 

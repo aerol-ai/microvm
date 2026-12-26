@@ -3,6 +3,8 @@ package cluster
 import (
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
@@ -176,6 +178,84 @@ func TestCellGenerationLeaderWakeAndHistory(t *testing.T) {
 	}
 	if h := follower.fsm.cellGenerationHistory(); len(h) != 2 || h[1].From != first.ID || h[1].Nonce != genID('w') {
 		t.Fatalf("history after the marker: %+v", h)
+	}
+}
+
+// The cell-generation loops read their tick once, when they start, on the
+// caller's goroutine (the loop audit after #2270). Nothing joins their
+// goroutines: a stop cancels and does not wait. So a goroutine that read a
+// package tick itself could read it while a later test sets it or puts it
+// back, which -race reports. Each test below starts its loop with a short
+// tick, then at once writes the package value, as a test's cleanup does,
+// before anything syncs with the loop. Under -race, a loop that reads the
+// value in its goroutine fails with a race. Without -race, a loop that took
+// the later value (an hour) misses the wait.
+
+// TestCellGenerationLoopReadsItsTickOnce: the leader's loop keeps the tick
+// it started with. With no leadership change to wake it, only that tick
+// names a marker that is pending.
+func TestCellGenerationLoopReadsItsTickOnce(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	old := cellGenerationTick
+	t.Cleanup(func() { cellGenerationTick = old })
+	c, cleanup := newTestCluster(t, "ldr-gen-tick", true, nil)
+	defer cleanup()
+	waitForLeader(t, c, 10*time.Second)
+	first := waitCellGeneration(t, c, 10*time.Second)
+
+	// A loop of this test's own, on a short tick, in place of New's.
+	c.cellGen.stop()
+	cellGenerationTick = 20 * time.Millisecond
+	c.startCellGenerationLoop()
+	cellGenerationTick = time.Hour
+
+	// Its first pass found the latch closed. Open it with a marker
+	// pending: the next tick names the history.
+	c.cellGen.marker.Store(&cellGenerationMarker{Nonce: genID('t'), CutIndex: c.fsm.currentVersion(), Reason: CellGenerationRestore})
+	c.cellGen.done.Store(false)
+	deadline := time.Now().Add(5 * time.Second)
+	for c.cellGenerationMarkerPending() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if c.cellGenerationMarkerPending() {
+		t.Fatal("the loop did not tick at the value it started with")
+	}
+	if h := c.fsm.cellGenerationHistory(); len(h) != 2 || h[1].From != first.ID || h[1].Nonce != genID('t') {
+		t.Fatalf("history after the tick: %+v", h)
+	}
+}
+
+// TestClusterSelfConfirmReadsItsTickOnce: the self-confirm keeps the tick
+// it started with. A marker that goes away is no FSM change, so only that
+// tick confirms the id after it.
+func TestClusterSelfConfirmReadsItsTickOnce(t *testing.T) {
+	old := cellGenerationSelfConfirmTick
+	t.Cleanup(func() {
+		cellGenerationSelfConfirmTick = old
+		cellGenerationUnconfirmedGauge.Set(0)
+	})
+	a := genID('a')
+	c := &Cluster{fsm: newPlacementFSM(), logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	c.cellNode, _ = loadNodeCellGeneration(context.Background(), nil)
+	// The id is in the FSM before the loop subscribes, so no FSM change
+	// wakes it; and a pending marker holds the first pass.
+	applyDenyLogAt(t, c.fsm, 5, genChangeCmd(genBoot(a)))
+	c.cellGen.marker.Store(&cellGenerationMarker{Nonce: "n", Reason: CellGenerationRestore})
+
+	cellGenerationSelfConfirmTick = 20 * time.Millisecond
+	c.startCellGenerationSelfConfirm()
+	defer c.cellGenSelfStop()
+	cellGenerationSelfConfirmTick = time.Hour
+
+	c.cellGen.marker.Store(nil)
+	deadline := time.Now().Add(2 * time.Second)
+	for c.CellGeneration() != a && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if c.CellGeneration() != a {
+		t.Fatal("the self-confirm did not tick at the value it started with")
 	}
 }
 
