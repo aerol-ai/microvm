@@ -91,6 +91,11 @@ func Confine(spawn Spawner, c Confinement) Spawner {
 					return nil, fmt.Errorf("wasm worker not started: %w", err)
 				}
 			}
+			// The worker would refuse to drop (applyConfinement); asked
+			// here, the create gets the reason, not a worker that exited.
+			if err := checkDropSafe(); err != nil {
+				return nil, fmt.Errorf("wasm worker not started: %w", err)
+			}
 		}
 		cmd, err := spawn(ctx, socketPath)
 		if err != nil {
@@ -107,6 +112,10 @@ func Confine(spawn Spawner, c Confinement) Spawner {
 		return cmd, nil
 	}
 }
+
+// checkDropSafe is hostproc.CheckDropSafe: whether fs.suid_dumpable lets
+// a dropped worker stay shut to the other workers. Tests stand it in.
+var checkDropSafe = hostproc.CheckDropSafe
 
 // confineGate is asked before every worker that drops is started.
 var confineGate atomic.Pointer[func() error]
