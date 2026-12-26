@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -343,6 +344,110 @@ func TestOpenGrantPathACLReadErrors(t *testing.T) {
 			t.Fatalf("open = %v, want the EIO", err)
 		}
 	})
+}
+
+// The #2327 review: each retry helper tries a call at most maxEINTR times,
+// then fails closed with errInterrupted, which wraps EINTR. The stand-ins
+// answer EINTR for the first k calls, then succeed: a helper without the
+// cap succeeds on call maxEINTR+1, and a cap that fails open returns no
+// error.
+func TestRetryHelpersCapEINTR(t *testing.T) {
+	helpers := []struct {
+		name string
+		stub func(t *testing.T, calls *int, k int)
+		call func() error
+	}{
+		{"fstat", func(t *testing.T, calls *int, k int) {
+			stubFstat(t, func(int, *unix.Stat_t) error {
+				*calls++
+				if *calls <= k {
+					return unix.EINTR
+				}
+				return nil
+			})
+		}, func() error { var st unix.Stat_t; return fstatRetry(3, &st) }},
+		{"fgetxattr", func(t *testing.T, calls *int, k int) {
+			stubFgetxattr(t, func(int, string, []byte) (int, error) {
+				*calls++
+				if *calls <= k {
+					return -1, unix.EINTR
+				}
+				return 0, nil
+			})
+		}, func() error { _, err := fgetxattrRetry(3, posixACLAccess); return err }},
+		{"openat", func(t *testing.T, calls *int, k int) {
+			prev := openat
+			t.Cleanup(func() { openat = prev })
+			openat = func(int, string, int, uint32) (int, error) {
+				*calls++
+				if *calls <= k {
+					return -1, unix.EINTR
+				}
+				return 9, nil
+			}
+		}, func() error { _, err := openatRetry(3, "x", 0); return err }},
+	}
+	for _, h := range helpers {
+		t.Run(h.name+": interrupted maxEINTR-1 times, then done", func(t *testing.T) {
+			calls := 0
+			h.stub(t, &calls, maxEINTR-1)
+			if err := h.call(); err != nil || calls != maxEINTR {
+				t.Fatalf("err %v after %d calls; want none after %d", err, calls, maxEINTR)
+			}
+		})
+		t.Run(h.name+": interrupted every time: fails after maxEINTR", func(t *testing.T) {
+			calls := 0
+			h.stub(t, &calls, maxEINTR)
+			err := h.call()
+			if !errors.Is(err, errInterrupted) || !errors.Is(err, unix.EINTR) || calls != maxEINTR {
+				t.Fatalf("err %v after %d calls; want errInterrupted and EINTR after %d", err, calls, maxEINTR)
+			}
+		})
+	}
+}
+
+// Through openGrant: an ACL read or a stat interrupted every time is a
+// refusal, at once, and leaves nothing running (the path is not marked
+// stuck, so the next message tries it again).
+func TestOpenGrantRefusesAnEINTRStorm(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "modules", "m.wasm")
+	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("m"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	withGrantPolicy(t, GrantPolicy{Roots: []string{root}, Worker: grantWorker})
+	for _, tc := range []struct {
+		name string
+		stub func(t *testing.T)
+	}{
+		{"fgetxattr", func(t *testing.T) {
+			stubFgetxattr(t, func(int, string, []byte) (int, error) { return -1, unix.EINTR })
+		}},
+		{"fstat", func(t *testing.T) {
+			stubFstat(t, func(int, *unix.Stat_t) error { return unix.EINTR })
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.stub(t)
+			start := time.Now()
+			f, err := openGrant(file, 2*time.Second, false)
+			if f != nil {
+				_ = f.Close()
+			}
+			if !errors.Is(err, errInterrupted) || time.Since(start) > time.Second {
+				t.Fatalf("openGrant = %v after %v; want errInterrupted at once", err, time.Since(start))
+			}
+			grantOpensMu.Lock()
+			_, stuck := grantStuck[file]
+			grantOpensMu.Unlock()
+			if stuck {
+				t.Fatal("the path is stuck: the open is still running")
+			}
+		})
+	}
 }
 
 // TestPlainGrantName: the plain open's name is the path itself for every

@@ -245,43 +245,62 @@ func hasAccessACL(fd int) (bool, error) {
 	return false, err
 }
 
-// fstat and fgetxattr are the raw calls fstatRetry and fgetxattrRetry make
-// (tests stand in ones that fail).
+// fstat, fgetxattr and openat are the raw calls the retry helpers below
+// make (tests stand in ones that fail).
 var (
 	fstat     = unix.Fstat
 	fgetxattr = unix.Fgetxattr
+	openat    = unix.Openat
 )
+
+// maxEINTR caps how often one call is tried again after EINTR. A signal
+// interrupts a call now and then. A FUSE server that answers EINTR to every
+// request would keep the walk asking for good: one goroutine and one thread
+// spinning against it per path, long after openGrant gave up on the open
+// and the message went without the grant (found in the #2327 review). 64
+// in a row is no signal: the call fails, and the grant is refused.
+const maxEINTR = 64
+
+// errInterrupted: a call was interrupted maxEINTR times in a row.
+var errInterrupted = errors.New("interrupted on every try")
+
+func interrupted(call string) error {
+	return fmt.Errorf("%s: %w (%d times): %w", call, errInterrupted, maxEINTR, unix.EINTR)
+}
 
 // fstatRetry is fstat, tried again when a signal interrupts it, as
 // openatRetry does for the opens: on an NFS or FUSE mount an fstat can end
 // with EINTR too, and the grant would be refused for that alone.
 func fstatRetry(fd int, st *unix.Stat_t) error {
-	for {
+	for range maxEINTR {
 		if err := fstat(fd, st); err != unix.EINTR {
 			return err
 		}
 	}
+	return interrupted("fstat")
 }
 
 // fgetxattrRetry is fgetxattr's size query for attr, tried again when a
 // signal interrupts it, as openatRetry does.
 func fgetxattrRetry(fd int, attr string) (int, error) {
-	for {
+	for range maxEINTR {
 		n, err := fgetxattr(fd, attr, nil)
 		if err != unix.EINTR {
 			return n, err
 		}
 	}
+	return -1, interrupted("fgetxattr")
 }
 
 // openatRetry is openat, tried again when a signal interrupts it (the Go
 // runtime's own preemption signal can, while an open waits on a slow
 // mount), as os.Open does. The caller's timeout still bounds the wait.
 func openatRetry(dirfd int, name string, flags int) (int, error) {
-	for {
-		fd, err := unix.Openat(dirfd, name, flags, 0)
+	for range maxEINTR {
+		fd, err := openat(dirfd, name, flags, 0)
 		if err != unix.EINTR {
 			return fd, err
 		}
 	}
+	return -1, interrupted("openat")
 }
