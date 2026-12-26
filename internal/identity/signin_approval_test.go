@@ -311,34 +311,58 @@ func FuzzDecodeSignInApproval(f *testing.F) {
 
 // A file's tabs and line ends are its layout; every other control, format
 // or separator rune, and bytes that are not UTF-8, are found with their
-// line.
+// line. The Helm file's check differs only in the two zero-width joiners:
+// each row says what both find.
 func TestHiddenRune(t *testing.T) {
+	type found struct {
+		r    rune
+		line int
+	}
+	none := found{}
 	for _, tc := range []struct {
-		name    string
-		content string
-		r       rune
-		line    int
+		name         string
+		content      string
+		strict, helm found
 	}{
-		{"plain", "issuers:\n  - url: https://idp.example\n# é, 名前, emoji 🙂\n", 0, 0},
-		{"tab", "a:\t1\n", 0, 0},
-		{"CR LF", "a: 1\r\nb: 2\r\n", 0, 0},
-		{"empty", "", 0, 0},
-		{"lone CR", "a: 1\rb: 2\n", '\r', 1},
-		{"CR at the end", "a: 1\n\r", '\r', 2},
-		{"C0: ESC", "a: 1\nb: \x1b]52;c;eA==\x07\n", 0x1b, 2},
-		{"C0: NUL", "\x00", 0, 1},
-		{"DEL", "a: 1\n\nb: \x7f\n", 0x7f, 3},
-		{"C1: CSI", "a: \u009b31m\n", 0x9b, 1},
-		{"Cf: bidi override", "a: 1\nb: 2\n# \u202eadmin\n", 0x202e, 3},
-		{"Cf: zero-width space", "group: ad\u200bmins\n", 0x200b, 1},
-		{"Cf: byte order mark", "\ufeffa: 1\n", 0xfeff, 1},
-		{"Zl: line separator", "a: 1\u2028b: 2\n", 0x2028, 1},
-		{"Zp: paragraph separator", "a: 1\n\u2029", 0x2029, 2},
-		{"not UTF-8", "a: 1\nb: \xff\n", '\uFFFD', 2},
+		{"plain", "issuers:\n  - url: https://idp.example\n# é, 名前, emoji 🙂\n", none, none},
+		{"tab", "a:\t1\n", none, none},
+		{"CR LF", "a: 1\r\nb: 2\r\n", none, none},
+		{"empty", "", none, none},
+		{"lone CR", "a: 1\rb: 2\n", found{'\r', 1}, found{'\r', 1}},
+		{"CR at the end", "a: 1\n\r", found{'\r', 2}, found{'\r', 2}},
+		{"C0: ESC", "a: 1\nb: \x1b]52;c;eA==\x07\n", found{0x1b, 2}, found{0x1b, 2}},
+		{"C0: NUL", "\x00", found{0, 1}, found{0, 1}},
+		{"DEL", "a: 1\n\nb: \x7f\n", found{0x7f, 3}, found{0x7f, 3}},
+		{"C1: CSI", "a: \u009b31m\n", found{0x9b, 1}, found{0x9b, 1}},
+		{"Cf: bidi override", "a: 1\nb: 2\n# \u202eadmin\n", found{0x202e, 3}, found{0x202e, 3}},
+		{"Cf: zero-width space", "group: ad\u200bmins\n", found{0x200b, 1}, found{0x200b, 1}},
+		{"Cf: byte order mark", "\ufeffa: 1\n", found{0xfeff, 1}, found{0xfeff, 1}},
+		{"Zl: line separator", "a: 1\u2028b: 2\n", found{0x2028, 1}, found{0x2028, 1}},
+		{"Zp: paragraph separator", "a: 1\n\u2029", found{0x2029, 2}, found{0x2029, 2}},
+		{"not UTF-8", "a: 1\nb: \xff\n", found{'\uFFFD', 2}, found{'\uFFFD', 2}},
+		// The joiners pass in the customer's Helm file only.
+		{"ZWNJ in a Persian name", "display_name: \u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645\n", found{0x200c, 1}, none},
+		{"ZWJ in a Devanagari name", "a: 1\ndisplay_name: \u0915\u094d\u200d\u0937\n", found{0x200d, 2}, none},
+		{"ZWJ, then a bidi mark", "a: x\u200dy\nb: \u200e\n", found{0x200d, 1}, found{0x200e, 2}},
+		// Every other format character stays refused in both.
+		{"Cf: Arabic letter mark", "a: \u061c\n", found{0x061c, 1}, found{0x061c, 1}},
+		{"Cf: left-to-right mark", "a: \u200e\n", found{0x200e, 1}, found{0x200e, 1}},
+		{"Cf: right-to-left mark", "a: \u200f\n", found{0x200f, 1}, found{0x200f, 1}},
+		{"Cf: left-to-right embedding", "a: \u202a\n", found{0x202a, 1}, found{0x202a, 1}},
+		{"Cf: right-to-left isolate", "a: \u2067\n", found{0x2067, 1}, found{0x2067, 1}},
+		{"Cf: pop directional isolate", "a: \u2069\n", found{0x2069, 1}, found{0x2069, 1}},
+		{"Cf: word joiner", "a: x\u2060y\n", found{0x2060, 1}, found{0x2060, 1}},
+		{"Cf: soft hyphen", "a: x\u00ady\n", found{0x00ad, 1}, found{0x00ad, 1}},
 	} {
-		r, line, found := HiddenRune([]byte(tc.content))
-		if found != (tc.line != 0) || r != tc.r || line != tc.line {
-			t.Errorf("%s: %U at line %d, found %v; want %U at line %d", tc.name, r, line, found, tc.r, tc.line)
+		for _, side := range []struct {
+			name string
+			fn   func([]byte) (rune, int, bool)
+			want found
+		}{{"strict", HiddenRune, tc.strict}, {"helm", HiddenRuneInHelmFile, tc.helm}} {
+			r, line, ok := side.fn([]byte(tc.content))
+			if ok != (side.want.line != 0) || r != side.want.r || line != side.want.line {
+				t.Errorf("%s, %s: %U at line %d, found %v; want %U at line %d", tc.name, side.name, r, line, ok, side.want.r, side.want.line)
+			}
 		}
 	}
 }

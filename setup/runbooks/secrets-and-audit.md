@@ -1449,10 +1449,11 @@ that case yet.
 A file that holds a control or invisible character gets a FAIL check
 and is never approved. That covers a terminal escape, a bidi control
 such as U+202E, a zero-width space and a line separator. Tabs and line
-ends (LF or CR LF) are fine. The same check stops a gateway from signing
-a Helm change by itself: it logs "the Helm identity file changed but is
-not signed", with the line and the character. Take the character out of
-the Helm values, and the next pass signs the file.
+ends (LF or CR LF) are fine. The Helm file, which the customer writes,
+may also hold the zero-width non-joiner and joiner (U+200C, U+200D),
+which Persian and Indic names need; a file the console proposes may
+not. The same check stops a gateway from signing a Helm change by
+itself: see [Identity Helm change refused](#identity-helm-change-refused).
 
 ### Identity approval unpublished
 
@@ -1481,6 +1482,35 @@ restarts meanwhile waits for the approved one
    since. Put the Helm file back to the approved one (its SHA-256 is in
    the `identity_approval` record), wait until the cell takes it, then
    make the change again.
+
+### Identity Helm change refused
+
+`SandboxdIdentityHelmChangeRefused`: a signer gateway of a remote cell
+read a changed Helm identity file and did not sign it, because a check
+refused it. The customer's edit has not taken effect: nodes keep the
+version they use, and sign-in works as before. Each pass reads the file
+again and counts the refusal in `aerolvm_identity_helm_refused_total`
+by reason, so the alert holds until the Helm values are fixed. It clears
+15 minutes after. The reasons (the `key` label):
+
+- `hidden`: the file holds a control or invisible character. A tab, a
+  line end (LF or CR LF), U+200C and U+200D are fine. Anything else is
+  not: a terminal escape, a lone CR, a bidi control (U+061C, U+200E,
+  U+200F, U+202A to U+202E, U+2066 to U+2069), U+200B, U+2060, U+FEFF
+  (a byte order mark from some editors), a line separator, or bytes that
+  are not UTF-8.
+- `parse`: the file does not parse as an identity file.
+- `size`: the file is over the size limit.
+
+1. Read the gateway's log. "the Helm identity file changed but is not
+   signed" names the reason, and for `hidden` the line and the
+   character as U+XXXX. It repeats at most every 10 minutes.
+2. Fix the Helm values: take out the character, or fix the YAML. To see
+   what the gateway reads, run `aerolvm identity-file helm` against a
+   gateway: it prints the file with each hidden character as an escape
+   such as `\u{202E}`, and the same checks.
+3. Apply the Helm change. The next pass (within a minute) signs the file
+   as the next version, and the counter stops rising.
 
 ### Gateway token create limit
 

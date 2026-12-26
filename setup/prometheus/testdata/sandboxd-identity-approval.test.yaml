@@ -1,12 +1,14 @@
 # promtool unit tests for SandboxdIdentityApprovalRefused,
-# SandboxdIdentityWaiting and SandboxdIdentityApprovalUnpublished
-# (sandboxd-alerts.yml, #2168): a node's first refusal of an identity file
-# fires within 15 minutes, though its series is born at 1 where increase()
-# sees no rise; a later one fires through increase(); what the node could
-# not check yet, and the cell not having the newest approval yet, never
-# page; a node waiting for its first answer warns after 10 minutes; an
-# approval the cell has not taken warns after 20. alerts_test.go runs them
-# when promtool is on PATH.
+# SandboxdIdentityWaiting, SandboxdIdentityApprovalUnpublished and
+# SandboxdIdentityHelmChangeRefused (sandboxd-alerts.yml, #2168): a node's
+# first refusal of an identity file fires within 15 minutes, though its
+# series is born at 1 where increase() sees no rise; a later one fires
+# through increase(); what the node could not check yet, and the cell not
+# having the newest approval yet, never page; a node waiting for its first
+# answer warns after 10 minutes; an approval the cell has not taken warns
+# after 20; a Helm change a gateway does not sign warns at once, holds
+# while each pass refuses it, and clears 15 minutes after the fix.
+# alerts_test.go runs them when promtool is on PATH.
 rule_files:
   - ../sandboxd-alerts.yml
 
@@ -134,4 +136,73 @@ tests:
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-approval-unpublished"
       - eval_time: 35m
         alertname: SandboxdIdentityApprovalUnpublished
+        exp_alerts: []
+
+  # A Helm change a gateway does not sign: the series is born at 1 on the
+  # first refused pass and rises by one a pass while the file stays
+  # refused. It warns at once: at 5m the series has one sample, so only the
+  # "unless ... offset 15m" clause can fire. It holds while it rises, and
+  # clears 15 minutes after the fix (the counter goes flat at 25m).
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_identity_helm_refused_total{instance="gw1:8080",job="sandboxd",key="hidden"}'
+        values: '_x4 1+1x20 21x40'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: SandboxdIdentityHelmChangeRefused
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: SandboxdIdentityHelmChangeRefused
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "gw1:8080"
+              key: hidden
+            exp_annotations:
+              summary: "a change to the Helm identity file was not signed (hidden)"
+              description: "gw1:8080 read a changed Helm identity file and did not sign it (hidden): the edit has not taken effect, and nodes keep the identity file they use. The gateway logs the reason under \"the Helm identity file changed but is not signed\". Fix the Helm values; the next pass signs the file."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-helm-change-refused"
+      - eval_time: 24m
+        alertname: SandboxdIdentityHelmChangeRefused
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "gw1:8080"
+              key: hidden
+            exp_annotations:
+              summary: "a change to the Helm identity file was not signed (hidden)"
+              description: "gw1:8080 read a changed Helm identity file and did not sign it (hidden): the edit has not taken effect, and nodes keep the identity file they use. The gateway logs the reason under \"the Helm identity file changed but is not signed\". Fix the Helm values; the next pass signs the file."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-helm-change-refused"
+      - eval_time: 45m
+        alertname: SandboxdIdentityHelmChangeRefused
+        exp_alerts: []
+
+  # A later refusal on a counter that was flat for 30 minutes fires
+  # through increase(); a counter that stays flat never does.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_identity_helm_refused_total{instance="gw2:8080",job="sandboxd",key="parse"}'
+        values: '3x30 4x30'
+      - series: 'aerolvm_identity_helm_refused_total{instance="gw3:8080",job="sandboxd",key="size"}'
+        values: '2x60'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: SandboxdIdentityHelmChangeRefused
+        exp_alerts: []
+      - eval_time: 33m
+        alertname: SandboxdIdentityHelmChangeRefused
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "gw2:8080"
+              key: parse
+            exp_annotations:
+              summary: "a change to the Helm identity file was not signed (parse)"
+              description: "gw2:8080 read a changed Helm identity file and did not sign it (parse): the edit has not taken effect, and nodes keep the identity file they use. The gateway logs the reason under \"the Helm identity file changed but is not signed\". Fix the Helm values; the next pass signs the file."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-helm-change-refused"
+      - eval_time: 50m
+        alertname: SandboxdIdentityHelmChangeRefused
         exp_alerts: []

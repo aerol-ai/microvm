@@ -1122,6 +1122,28 @@ groups:
           description: "{{ $labels.instance }} holds an identity-file approval the cell has not taken for over 15 minutes. Nodes keep the file they use; a node that restarts waits for the approved one. The gateways send it again every pass."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-approval-unpublished"
 
+      # A remote cell's signer gateway read a changed Helm identity file
+      # and did not sign it (internal/service identity_approval.go
+      # helmPass): a check refused it (key: hidden, parse or size). The
+      # customer's edit has not taken effect, and nodes keep the version
+      # they use. The counter rises each pass while the file stays
+      # refused, so the alert holds until the Helm values are fixed and
+      # clears 15 minutes after. A series is born at 1, where increase()
+      # sees no rise, so the second clause fires on a new series.
+      - alert: SandboxdIdentityHelmChangeRefused
+        expr: |
+          sum by (instance, key) (increase(aerolvm_identity_helm_refused_total[15m])) > 0
+          or
+          count by (instance, key) (aerolvm_identity_helm_refused_total unless aerolvm_identity_helm_refused_total offset 15m)
+        for: 0m
+        labels:
+          severity: warning
+          component: key-custody
+        annotations:
+          summary: "a change to the Helm identity file was not signed ({{ $labels.key }})"
+          description: "{{ $labels.instance }} read a changed Helm identity file and did not sign it ({{ $labels.key }}): the edit has not taken effect, and nodes keep the identity file they use. The gateway logs the reason under \"the Helm identity file changed but is not signed\". Fix the Helm values; the next pass signs the file."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-helm-change-refused"
+
       # A remote cell's gateway refused API token creates because the
       # gateways' token lists are full (internal/gatewaysigner made.go):
       # 10,000 revoked tokens not yet expired, or revoked plus live tokens

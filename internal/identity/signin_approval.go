@@ -295,7 +295,24 @@ func unprintableRune(s string) (rune, bool) {
 // file: Aerol's console wrote it, and a terminal escape in it could act on
 // the admin's terminal, or a bidi control show a line that reads otherwise
 // than its bytes.
-func HiddenRune(content []byte) (rune, int, bool) {
+func HiddenRune(content []byte) (rune, int, bool) { return hiddenRune(content, false) }
+
+// HiddenRuneInHelmFile is HiddenRune for the customer's own Helm file,
+// with one difference: the zero-width non-joiner and joiner (U+200C,
+// U+200D) pass. Persian names need the first and Indic scripts the second,
+// and the customer wrote this file, so a joiner in it is theirs. Every
+// other format character stays refused: the bidi controls (U+061C,
+// U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069) and the invisible
+// ones (U+200B, U+2060, U+FEFF). The CLI shows a joiner as \u{200C}, so an
+// admin who reads the file still sees it.
+func HiddenRuneInHelmFile(content []byte) (rune, int, bool) { return hiddenRune(content, true) }
+
+const (
+	zeroWidthNonJoiner = '\u200C'
+	zeroWidthJoiner    = '\u200D'
+)
+
+func hiddenRune(content []byte, joiners bool) (rune, int, bool) {
 	line := 1
 	for i := 0; i < len(content); {
 		r, size := utf8.DecodeRune(content[i:])
@@ -305,6 +322,7 @@ func HiddenRune(content []byte) (rune, int, bool) {
 		case r == '\n':
 			line++
 		case r == '\t', r == '\r' && i+1 < len(content) && content[i+1] == '\n':
+		case joiners && (r == zeroWidthNonJoiner || r == zeroWidthJoiner):
 		case unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp):
 			return r, line, true
 		}

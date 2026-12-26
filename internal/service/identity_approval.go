@@ -340,7 +340,7 @@ func (s *Service) SignInHelm(ctx context.Context) (models.SignInHelmView, error)
 		out.Checks = []models.SignInCheck{{Text: err.Error()}}
 		return out, nil
 	}
-	cfg, checks := helmChecks(raw, b, nil)
+	cfg, checks, _ := helmChecks(raw, b, nil)
 	out.BaseVersion, out.Checks = b.version, checks
 	if b.version > 0 {
 		out.BaseSHA256 = hex.EncodeToString(b.sha[:])
@@ -386,7 +386,7 @@ func (s *Service) ApproveSignInHelm(ctx context.Context, req models.SignInApprov
 	if err != nil {
 		return models.SignInApproveResult{}, err
 	}
-	cfg, checks := helmChecks(raw, b, &req)
+	cfg, checks, _ := helmChecks(raw, b, &req)
 	if b.version != req.BaseVersion || b.sha != baseSum {
 		checks = append(checks, models.SignInCheck{Text: fmt.Sprintf("you read the cell's version %d (sha256 %s); the cell serves version %d (sha256 %s): read it again",
 			req.BaseVersion, shortHex(baseSum[:]), b.version, shortHex(b.sha[:]))})
@@ -761,10 +761,13 @@ func (s *Service) helmPass(ctx context.Context, a *approvedIdentity, g *gateways
 	if f, _, ok := a.files.Held(); ok {
 		b.version, b.sha = f.Version, sha256.Sum256(f.Content)
 	}
-	cfg, checks := helmChecks(raw, b, nil)
-	if failed(checks) {
+	cfg, checks, reason := helmChecks(raw, b, nil)
+	if reason != "" {
+		// Counted each pass, logged at most every signInApprovalLogEvery:
+		// the alert holds while the edit has not taken effect.
+		identityHelmRefused.Add(reason, 1)
 		s.logApproval("helm-check:"+hex.EncodeToString(sum[:]), "identity: the Helm identity file changed but is not signed: "+firstFail(checks),
-			"sha256", shortHex(sum[:]))
+			"sha256", shortHex(sum[:]), "reason", reason)
 		return
 	}
 	ap := identity.SignInApproval{
@@ -926,7 +929,7 @@ func proposalChecks(p cluster.SignInProposal, b signInBase, want *models.SignInA
 	default:
 		add(true, "it expires in %s", expires.Sub(now).Round(time.Minute))
 	}
-	out = append(out, hiddenCheck(p.Content))
+	out = append(out, hiddenCheck(p.Content, false))
 	cfg, err := identity.Parse(p.Content)
 	if err != nil {
 		add(false, "the file does not parse: %v", err)
@@ -941,44 +944,72 @@ func proposalChecks(p cluster.SignInProposal, b signInBase, want *models.SignInA
 	return cfg, out
 }
 
-// helmChecks runs the checks of a Helm file approval against b.
-func helmChecks(raw []byte, b signInBase, want *models.SignInApproveRequest) (*identity.Config, []models.SignInCheck) {
-	var out []models.SignInCheck
-	add := func(pass bool, format string, args ...any) {
+// The reasons helmChecks refuses a Helm file, first FAIL first: the
+// key of aerolvm_identity_helm_refused_total when helmPass does not sign
+// a change (alert: SandboxdIdentityHelmChangeRefused).
+const (
+	helmRefusedChanged = "changed" // not the file the admin read (an approval only)
+	helmRefusedSize    = "size"
+	helmRefusedHidden  = "hidden"
+	helmRefusedParse   = "parse"
+)
+
+// identityHelmRefused is aerolvm_identity_helm_refused_total{key=<reason>}
+// on a signer gateway: each pass that reads a changed Helm file and does
+// not sign it. A refused file stays refused, so it rises by one a pass
+// until the Helm values are fixed: the customer's edit has not taken
+// effect, and nodes keep the version they use (alert
+// SandboxdIdentityHelmChangeRefused).
+var identityHelmRefused = expvar.NewMap("aerolvm_identity_helm_refused_total")
+
+// helmChecks runs the checks of a Helm file approval against b. reason is
+// the first FAIL's (helmRefused*), "" when every check passes.
+func helmChecks(raw []byte, b signInBase, want *models.SignInApproveRequest) (cfg *identity.Config, out []models.SignInCheck, reason string) {
+	add := func(pass bool, why, format string, args ...any) {
 		out = append(out, models.SignInCheck{Pass: pass, Text: fmt.Sprintf(format, args...)})
+		if !pass && reason == "" {
+			reason = why
+		}
 	}
 	sum := sha256.Sum256(raw)
 	if want != nil {
 		if got, ok := parseSHA256Hex(want.ContentSHA256); ok && got == sum {
-			add(true, "the Helm file is the one you read (sha256 %s)", shortHex(sum[:]))
+			add(true, "", "the Helm file is the one you read (sha256 %s)", shortHex(sum[:]))
 		} else {
-			add(false, "the Helm file changed since you read it: sha256 %s now", shortHex(sum[:]))
+			add(false, helmRefusedChanged, "the Helm file changed since you read it: sha256 %s now", shortHex(sum[:]))
 		}
 	}
 	if len(raw) > identity.MaxFileBytes {
-		add(false, "the file is %d bytes; the most is %d", len(raw), identity.MaxFileBytes)
-		return nil, out
+		add(false, helmRefusedSize, "the file is %d bytes; the most is %d", len(raw), identity.MaxFileBytes)
+		return nil, out, reason
 	}
-	out = append(out, hiddenCheck(raw))
+	hidden := hiddenCheck(raw, true)
+	add(hidden.Pass, helmRefusedHidden, "%s", hidden.Text)
 	cfg, err := identity.Parse(raw)
 	if err != nil {
-		add(false, "the file does not parse: %v", err)
-		return nil, out
+		add(false, helmRefusedParse, "the file does not parse: %v", err)
+		return nil, out, reason
 	}
-	add(true, "the file parses: %d issuers, %d bindings", len(cfg.Issuers), len(cfg.Bindings))
-	add(true, "it becomes version %d", b.version+1)
-	return cfg, out
+	add(true, "", "the file parses: %d issuers, %d bindings", len(cfg.Issuers), len(cfg.Bindings))
+	add(true, "", "it becomes version %d", b.version+1)
+	return cfg, out, reason
 }
 
 // hiddenCheck FAILs a file that holds a rune an admin cannot see as it is
 // (identity.HiddenRune): a terminal escape, a bidi control, an invisible
 // character. What the admin reads must be the file that is approved. The
-// words name the rune and never hold it.
-func hiddenCheck(raw []byte) models.SignInCheck {
-	r, line, found := identity.HiddenRune(raw)
+// words name the rune and never hold it. The customer's own Helm file may
+// hold the two zero-width joiners (identity.HiddenRuneInHelmFile); a
+// console proposal, which Aerol writes, may not.
+func hiddenCheck(raw []byte, helm bool) models.SignInCheck {
+	find, pass := identity.HiddenRune, "the file holds no control or invisible characters"
+	if helm {
+		find, pass = identity.HiddenRuneInHelmFile, "the file holds no control or invisible characters (it may hold U+200C and U+200D, which some scripts need)"
+	}
+	r, line, found := find(raw)
 	switch {
 	case !found:
-		return models.SignInCheck{Pass: true, Text: "the file holds no control or invisible characters"}
+		return models.SignInCheck{Pass: true, Text: pass}
 	case r == utf8.RuneError:
 		return models.SignInCheck{Text: fmt.Sprintf("line %d holds bytes that are not UTF-8: what you read could differ from the file, so it cannot be approved", line)}
 	}
