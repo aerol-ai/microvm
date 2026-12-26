@@ -228,8 +228,9 @@ func TestTerminalPumpsDeliverInputQueuedWhenTheClientLeaves(t *testing.T) {
 
 // The write fails (a timeout) while the client is still connected and
 // sends nothing: its read never ends by itself. The pump closes the
-// connection after the bound, not before and not much later, and the
-// reader is gone when the pump returns.
+// connection after the bound, not before, and within 2 s in all: the
+// limit is absolute, so a larger bound fails here. The reader is gone
+// when the pump returns.
 func TestTerminalPumpsCutOffAClientThatStaysConnected(t *testing.T) {
 	for _, pump := range terminalPumps {
 		t.Run(pump.name, func(t *testing.T) {
@@ -238,8 +239,8 @@ func TestTerminalPumpsCutOffAClientThatStaysConnected(t *testing.T) {
 			})
 			sess := newFakeTerminalSession("prompt$ ")
 			took := runTerminalPump(t, pump.run, conn, sess)
-			if took < terminalDrainWait || took > terminalDrainWait+time.Second {
-				t.Fatalf("the pump took %v, want the bound (%v) and at most 1s more", took, terminalDrainWait)
+			if took < terminalDrainWait || took > 2*time.Second {
+				t.Fatalf("the pump took %v, want at least the bound (%v) and at most 2s", took, terminalDrainWait)
 			}
 			if !conn.isClosed() || conn.reading.Load() != 0 {
 				t.Fatalf("closed=%v, reads in progress=%d: want closed and no reader left", conn.isClosed(), conn.reading.Load())
@@ -252,7 +253,8 @@ func TestTerminalPumpsCutOffAClientThatStaysConnected(t *testing.T) {
 }
 
 // A reader stuck writing to a shell that reads no input is not waited for
-// past the two bounds: one for the input, one after the close.
+// past the two bounds: one for the input, one after the close. That is at
+// most 3 s, whatever the bound says.
 func TestTerminalPumpsLeaveAReaderStuckOnTheShell(t *testing.T) {
 	for _, pump := range terminalPumps {
 		t.Run(pump.name, func(t *testing.T) {
@@ -263,8 +265,8 @@ func TestTerminalPumpsLeaveAReaderStuckOnTheShell(t *testing.T) {
 			sess.block = make(chan struct{})
 			defer close(sess.block)
 			took := runTerminalPump(t, pump.run, conn, sess)
-			if took < 2*terminalDrainWait || took > 2*terminalDrainWait+time.Second {
-				t.Fatalf("the pump took %v, want twice the bound (%v) and at most 1s more", took, 2*terminalDrainWait)
+			if took < 2*terminalDrainWait || took > 3*time.Second {
+				t.Fatalf("the pump took %v, want at least twice the bound (%v) and at most 3s", took, 2*terminalDrainWait)
 			}
 			if !conn.isClosed() {
 				t.Fatal("the connection was not closed")
