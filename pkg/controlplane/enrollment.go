@@ -45,21 +45,28 @@ func enrollmentHint(p Permission) string {
 // manager holds no standing token for the cell to make it with. So it sends
 // a ticket to the token routes (internal/routetable), and the token
 // handlers let such a ticket make or revoke an enrollment token and no
-// other (pkg/api/v1 tokens.go).
+// other (pkg/api/v1 tokens.go). TicketReadEnrollmentCredential reads one
+// enrollment token (GET /v1/tokens/{id}, #2309): its times, its first use
+// above all, so the fleet manager revokes an old credential only once its
+// replacement has worked.
 const (
 	TicketMakeEnrollmentCredential   = "cluster.enrollment-credential"
 	TicketRevokeEnrollmentCredential = "cluster.enrollment-credential-revoke"
+	TicketReadEnrollmentCredential   = "cluster.enrollment-credential-status"
 )
 
 // permission is the one verb a ticket for this call holds: token.write for
-// the enrollment credential's actions, whose routes ask for it, and
-// fleet.admin for every other action. A ticket never holds both, so a
-// ticket for the credential reaches no fleet.admin check, and no other
-// ticket reaches a token write.
+// the enrollment credential's make and revoke, token.read for its read,
+// whose routes ask for them, and fleet.admin for every other action. A
+// ticket holds one, so a ticket for the credential reaches no fleet.admin
+// check, no other ticket reaches a token write or read, and the read's
+// ticket writes nothing.
 func (t FleetTicketCall) permission() Permission {
 	switch t.Action {
 	case TicketMakeEnrollmentCredential, TicketRevokeEnrollmentCredential:
 		return PermTokenWrite
+	case TicketReadEnrollmentCredential:
+		return PermTokenRead
 	}
 	return PermFleetAdmin
 }

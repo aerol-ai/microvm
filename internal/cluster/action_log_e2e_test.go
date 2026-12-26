@@ -147,6 +147,16 @@ func TestActionLogEveryInApplyRouteLogsInItsApply(t *testing.T) {
 		}
 		operator = str(out["token"])
 	}
+	// The customer's operator renews its own enrollment credential
+	// (#2300): the call is the credential's.
+	var enrollment string
+	mintEnrollment := func(t *testing.T) {
+		code, out, raw := call("POST", "/v1/tokens", `{"name":"cell-renew","role":"enrollment","team":"*","expires_in":"1d"}`, nil)
+		if code/100 != 2 || str(out["token"]) == "" {
+			t.Fatalf("enrollment token: %d %s", code, raw)
+		}
+		enrollment = str(out["token"])
+	}
 	csr, current, signed := cluster.SubCARenewalForTest(t, orch)
 	reclaim := func(t *testing.T) {
 		cluster.OrphanForTest(t, orch, "sb-reclaim", orch.SelfNodeID())
@@ -180,6 +190,8 @@ func TestActionLogEveryInApplyRouteLogsInItsApply(t *testing.T) {
 		// operator's); a customer's token is made at a gateway (#2110).
 		{pattern: "POST /v1/tokens", path: fixed("/v1/tokens"), body: fixed(`{"name":"join","role":"enrollment","team":"*","expires_in":"1d"}`)},
 		{pattern: "DELETE /v1/tokens/{id}", path: idOf("/v1/tokens/")},
+		// A retry answers the same successor and changes nothing.
+		{pattern: "POST /v1/tokens/renew", setup: mintEnrollment, path: fixed("/v1/tokens/renew"), bearer: &enrollment},
 		{pattern: "POST /v1/cluster/tokens/uncarry", path: fixed("/v1/cluster/tokens/uncarry"), body: fixed(`{"ids":["tok_restored0001"]}`)},
 		{pattern: "PUT /v1/identity/roles/{tag}", path: fixed("/v1/identity/roles/dev?team=payments"), body: fixed(`{"min_role":"runner"}`)},
 		{pattern: "DELETE /v1/identity/roles/{tag}", path: fixed("/v1/identity/roles/dev?team=payments")},
@@ -274,9 +286,17 @@ func TestActionLogEveryInApplyRouteLogsInItsApply(t *testing.T) {
 		prev = out
 		var phases []string
 		var id string
+		var firstUses []cluster.ActionLogEvent
 		for _, e := range orch.ActionLogSince(before, 0).Events {
 			if e.Action == cluster.ActionLogStarted {
 				continue // the log's own first event, with the first call
+			}
+			if e.Action == cluster.ActionLogTokenFirstUse {
+				// A token's first use: the system's own write, made in the
+				// background after a token's first call (#2309). Checked
+				// below: it is under a call of its own.
+				firstUses = append(firstUses, e)
+				continue
 			}
 			if id == "" {
 				id = e.CallID
@@ -289,6 +309,7 @@ func TestActionLogEveryInApplyRouteLogsInItsApply(t *testing.T) {
 		if want := []string{cluster.ActionLogPhaseInApply, cluster.ActionLogPhaseOutcome}; !slices.Equal(phases, want) {
 			t.Errorf("%s: events %v, want %v", c.pattern, phases, want)
 		}
+		checkFirstUses(t, c.pattern, id, firstUses)
 
 		// The same call again, as a retry sends it. Unless it makes a new
 		// thing, it changes nothing, so it writes its outcome and no
@@ -296,11 +317,20 @@ func TestActionLogEveryInApplyRouteLogsInItsApply(t *testing.T) {
 		before = orch.ActionLogSince(0, 0).Last
 		code, _, raw = call(method, path, body, c.bearer)
 		var inApply []int
+		var retryID string
+		firstUses = firstUses[:0]
 		for _, e := range orch.ActionLogSince(before, 0).Events {
-			if e.Phase == cluster.ActionLogPhaseInApply {
+			switch {
+			case e.Action == cluster.ActionLogTokenFirstUse:
+				firstUses = append(firstUses, e)
+			case e.Phase == cluster.ActionLogPhaseInApply:
 				inApply = append(inApply, cluster.OpAtForTest(t, orch, e.RaftIndex))
 			}
+			if e.Route == c.pattern && retryID == "" {
+				retryID = e.CallID
+			}
 		}
+		checkFirstUses(t, c.pattern, retryID, firstUses)
 		want := 0
 		if c.repeatIsNew {
 			want = 1
@@ -308,6 +338,21 @@ func TestActionLogEveryInApplyRouteLogsInItsApply(t *testing.T) {
 		if len(inApply) != want {
 			t.Errorf("%s: a repeat (answered %d: %.120s) wrote %d in-apply events (ops %v), want %d", c.pattern, code, raw, len(inApply), inApply, want)
 		}
+	}
+}
+
+// checkFirstUses checks the first-use events written while one route's
+// call ran: each is the system's own, under a call id of its own, never
+// the route call's (callID), and names no route.
+func checkFirstUses(t *testing.T, pattern, callID string, events []cluster.ActionLogEvent) {
+	t.Helper()
+	seen := map[string]bool{}
+	for _, e := range events {
+		if e.CallID == "" || e.CallID == callID || e.Route == pattern || seen[e.CallID] ||
+			e.Actor != cluster.ActionLogActorSystem || e.ActorKind != cluster.ActionLogActorSystem {
+			t.Errorf("%s: a first use not under a call of its own: %+v", pattern, e)
+		}
+		seen[e.CallID] = true
 	}
 }
 

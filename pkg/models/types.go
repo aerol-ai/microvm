@@ -2055,6 +2055,27 @@ const ErrorCodeRevokeAtGateway = "revoke_at_gateway"
 // Secret was restored.
 const ErrorCodeRevokedListFull = "revoked_list_full"
 
+// The enrollment credential's renewal (POST /v1/tokens/renew, #2300) and a
+// token read (GET /v1/tokens/{id}, #2309):
+//   - ErrorCodeEnrollmentCredentialOnly (403): a renewal by any caller but
+//     an enrollment credential presenting itself, or a fleet ticket's
+//     read of a token that is not an enrollment credential;
+//   - ErrorCodeCredentialRenewalRefused (403): the control plane refused
+//     the renewal (for example a closed or suspended account);
+//   - ErrorCodeCredentialRenewalUnavailable (503): the node holds no
+//     server key ring to make the successor with;
+//   - ErrorCodeCredentialReplaced (409): the credential was revoked, or
+//     replaced by its successor's first use, while the call ran;
+//   - ErrorCodeTokenNotFound (404): the token is gone or expired. A revoke
+//     deletes the record, so a revoked token reads as one never made.
+const (
+	ErrorCodeEnrollmentCredentialOnly     = "enrollment_credential_only"
+	ErrorCodeCredentialRenewalRefused     = "credential_renewal_refused"
+	ErrorCodeCredentialRenewalUnavailable = "credential_renewal_unavailable"
+	ErrorCodeCredentialReplaced           = "credential_replaced"
+	ErrorCodeTokenNotFound                = "not_found"
+)
+
 // Key-store error codes, each returned with 503 when the key store that wraps
 // sandbox secrets (SB_SECRET_PROVIDER) answers with one of its five error
 // classes (plans/customer-key-custody.md, eng review Section 2). The response

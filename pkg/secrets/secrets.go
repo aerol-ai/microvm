@@ -67,6 +67,9 @@ type keyRing struct {
 	// signingKeys are each key's derived ring signing key
 	// (ring_signing.go), held and dropped exactly like digestKeys.
 	signingKeys map[uint32]ed25519.PrivateKey
+	// renewalKeys are each key's derived credential renewal key
+	// (renewal_keys.go), held and dropped exactly like digestKeys.
+	renewalKeys map[uint32][]byte
 }
 
 // keyIDMarker starts a sealed blob that names its key:
@@ -121,7 +124,7 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 }
 
 func (c *Cipher) buildRing(keys []RingKey, prev *keyRing) (*keyRing, map[uint32][]byte, error) {
-	ring := &keyRing{keys: map[uint32]cipher.AEAD{}, digestKeys: map[uint32][]byte{}, tokenKeys: map[uint32]ed25519.PrivateKey{}, signingKeys: map[uint32]ed25519.PrivateKey{}}
+	ring := &keyRing{keys: map[uint32]cipher.AEAD{}, digestKeys: map[uint32][]byte{}, tokenKeys: map[uint32]ed25519.PrivateKey{}, signingKeys: map[uint32]ed25519.PrivateKey{}, renewalKeys: map[uint32][]byte{}}
 	checks := map[uint32][]byte{}
 	currents := 0
 	for _, k := range keys {
@@ -136,6 +139,7 @@ func (c *Cipher) buildRing(keys []RingKey, prev *keyRing) (*keyRing, map[uint32]
 			ring.digestKeys[k.ID] = prev.digestKeys[k.ID]
 			ring.tokenKeys[k.ID] = prev.tokenKeys[k.ID]
 			ring.signingKeys[k.ID] = prev.signingKeys[k.ID]
+			ring.renewalKeys[k.ID] = prev.renewalKeys[k.ID]
 			checks[k.ID] = c.checks[k.ID]
 			if k.Current {
 				ring.current = k.ID
@@ -163,10 +167,15 @@ func (c *Cipher) buildRing(keys []RingKey, prev *keyRing) (*keyRing, map[uint32]
 		if err != nil {
 			return nil, nil, err
 		}
+		renewalKey, err := deriveCredentialRenewalKey(k.Key)
+		if err != nil {
+			return nil, nil, err
+		}
 		ring.keys[k.ID] = gcm
 		ring.digestKeys[k.ID] = digestKey
 		ring.tokenKeys[k.ID] = tokenKey
 		ring.signingKeys[k.ID] = signingKey
+		ring.renewalKeys[k.ID] = renewalKey
 		checks[k.ID] = check
 		if k.Current {
 			ring.current = k.ID

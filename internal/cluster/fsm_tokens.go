@@ -14,6 +14,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/identity"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
+	"github.com/aerol-ai/microvm/pkg/identitywire"
 )
 
 // Scoped API tokens in the Raft FSM (plans/identity-and-access.md §5.4).
@@ -64,6 +65,10 @@ type apiTokenApplyResult struct {
 	// Retry: a retried proposal of the same create, answered with the row
 	// it made.
 	Retry bool
+	// Ended, on a revoke, is the chain of unused successors it ended with
+	// the token, in order: each renews the one before, the first renews
+	// the token (applyDeleteAPITokenLocked).
+	Ended []string
 }
 
 // apiTokenState is the replicated token table plus its change ring. It has
@@ -134,6 +139,22 @@ func (f *placementFSM) applyPutAPITokenLocked(cmd command) (any, error) {
 			return nil, fmt.Errorf("placementFSM: opPutAPIToken: %w", err)
 		}
 	}
+	if !in.FirstUsedAt.IsZero() {
+		// Only the mark writes a first use (fsm_token_first_use.go). No
+		// entry before that build carries the field, so the refusal
+		// replays the same everywhere.
+		return nil, fmt.Errorf("placementFSM: opPutAPIToken: %w: a new token has no first use", identity.ErrInvalidTokenRecord)
+	}
+	if in.RenewedFrom != "" || len(cmd.APITokenReplaceHash) > 0 {
+		if active := f.activeFVValue(); active < apiTokenFirstUseFSMOpsVersion {
+			return nil, fmt.Errorf("%w: a renewed API token needs active cluster version %d, it is %d",
+				ErrClusterVersion, apiTokenFirstUseFSMOpsVersion, active)
+		}
+		if in.RenewedFrom == "" {
+			return nil, fmt.Errorf("placementFSM: opPutAPIToken: %w: only a renewal's successor replaces one", identity.ErrInvalidTokenRecord)
+		}
+		return f.applyPutRenewedAPITokenLocked(cmd, in)
+	}
 	s := f.apiTokens()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -141,50 +162,92 @@ func (f *placementFSM) applyPutAPITokenLocked(cmd command) (any, error) {
 		// A retried proposal of the same create is answered with the row
 		// it already made; a different token on the same id never
 		// overwrites one. A different signature is a different write,
-		// so it gets the id error, never the stored row.
-		if old.NameKey() == in.NameKey() && bytes.Equal(old.SecretHash, in.SecretHash) && bytes.Equal(old.Signed, in.Signed) {
+		// so it gets the id error, never the stored row; so does a
+		// create on a renewal's successor's id.
+		if old.NameKey() == in.NameKey() && bytes.Equal(old.SecretHash, in.SecretHash) && bytes.Equal(old.Signed, in.Signed) && old.RenewedFrom == "" {
 			return apiTokenApplyResult{Token: old.Clone(), Retry: true}, nil
 		}
 		return nil, fmt.Errorf("%w: %s", ErrAPITokenIDTaken, in.ID)
 	}
-	if holder, ok := s.byName[in.NameKey()]; ok {
-		return nil, fmt.Errorf("%w: %q (held by %s)", ErrAPITokenNameTaken, in.Name, holder)
-	}
-	rec := in.Clone()
-	rec.Version = f.version
-	s.byID[rec.ID] = &rec
-	s.byName[rec.NameKey()] = rec.ID
-	s.bytes += int64(apiTokenEncodedSize(&rec))
-	s.ring.record(f.version, rec.ID, false, cmd.StampUnixNano, nil)
-	s.last = f.version
-	s.sorted.Store(nil)
-	return apiTokenApplyResult{Token: rec.Clone()}, nil
+	return s.insertLocked(f.version, cmd.StampUnixNano, in)
 }
 
-func (f *placementFSM) applyDeleteAPITokenLocked(cmd command) error {
+// applyDeleteAPITokenLocked removes the token the entry names. A revoke
+// (APITokenExpired unset) also ends its renewal chain still pending, and
+// answers the ended successors' ids (apiTokenApplyResult.Ended); otherwise
+// it answers nil. Only a successor's put makes a pending renewal, and the
+// apply refuses that put below apiTokenFirstUseFSMOpsVersion. So an entry
+// an older build can apply finds none, changes what it changed before, and
+// answers nil as before: the answer becomes a result only past that gate,
+// which is the gate the action log's replay rule asks for
+// (actionLogUnchanged). A result never says "unchanged" (Retry is false),
+// so its stamp writes an event exactly when nil would.
+func (f *placementFSM) applyDeleteAPITokenLocked(cmd command) (any, error) {
 	id := strings.TrimSpace(cmd.APITokenID)
 	if id == "" {
-		return fmt.Errorf("placementFSM: opDeleteAPIToken requires a token id")
+		return nil, fmt.Errorf("placementFSM: opDeleteAPIToken requires a token id")
 	}
 	s := f.apiTokens()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rec, ok := s.byID[id]
-	if !ok {
+	changed := false
+	if rec, ok := s.byID[id]; ok {
+		s.removeLocked(rec)
+		s.ring.record(f.version, id, true, cmd.StampUnixNano, f.applyOrigin)
+		changed = true
+	}
+	var ended []string
+	if !cmd.APITokenExpired {
+		// Else a thief who renewed before the revoke keeps a fresh
+		// credential with a full life. It runs when the token itself is
+		// already gone too (the sweep took it once it expired), so its
+		// revoke still ends the successor it left. It follows the chain:
+		// a successor can renew before its own first use lands, and
+		// ending only the first link would leave the next one working.
+		// The chain stops at a used link: that use already revoked the
+		// link before it, and only its own revoke ends it. The expiry
+		// sweep sets APITokenExpired: a successor is meant to outlive the
+		// token it renews. The walk reads only replicated rows and stops
+		// at identitywire.RenewalChainMax, so replay ends the same links.
+		from := id
+		for len(ended) < identitywire.RenewalChainMax {
+			next := s.pendingRenewalLocked(from)
+			if next == nil {
+				break
+			}
+			ended = append(ended, next.ID)
+			s.removeLocked(next)
+			s.ring.record(f.version, next.ID, true, cmd.StampUnixNano, f.applyOrigin)
+			changed = true
+			from = next.ID
+		}
+	}
+	if !changed {
 		// Revoke is idempotent: a token already gone is not a change, so
 		// no mirror is woken for it.
 		f.applyUnchanged = true
-		return nil
+		return nil, nil
 	}
-	delete(s.byID, id)
-	if s.byName[rec.NameKey()] == id {
-		delete(s.byName, rec.NameKey())
-	}
-	s.bytes -= int64(apiTokenEncodedSize(rec))
-	s.ring.record(f.version, id, true, cmd.StampUnixNano, f.applyOrigin)
 	s.last = f.version
 	s.sorted.Store(nil)
-	return nil
+	if len(ended) == 0 {
+		return nil, nil
+	}
+	return apiTokenApplyResult{Ended: ended}, nil
+}
+
+// pendingRenewalLocked is id's unused successor, or nil: the record under
+// the id its renewal derives that still names id and was never used.
+func (s *apiTokenState) pendingRenewalLocked(id string) *identity.TokenRecord {
+	nextID, ok := identitywire.RenewalTokenID(id)
+	if !ok {
+		return nil
+	}
+	next, ok := s.byID[nextID]
+	if !ok || next.RenewedFrom != id || !next.FirstUsedAt.IsZero() {
+		return nil
+	}
+	return next
 }
 
 // lookup answers the request path on a server node: a map read under the
@@ -266,6 +329,13 @@ func apiTokenEncodedSize(rec *identity.TokenRecord) int {
 	size := fixed + len(rec.ID) + len(rec.Name) + len(rec.OwnerRef) + len(rec.CreatedBy) + len(rec.Role)
 	if len(rec.Signed) > 0 {
 		size += len(`,"signed":""`) + base64.StdEncoding.EncodedLen(len(rec.Signed))
+	}
+	if !rec.FirstUsedAt.IsZero() {
+		// RFC 3339 with nanoseconds, the longest a time encodes to.
+		size += len(`,"first_used_at":""`) + len(time.RFC3339Nano)
+	}
+	if rec.RenewedFrom != "" {
+		size += len(`,"renewed_from":""`) + len(rec.RenewedFrom)
 	}
 	return size
 }
@@ -370,7 +440,11 @@ func (s *apiTokenState) changesSince(since uint64) (identity.TokenChanges, bool)
 				size += apiTokenOriginEncodedSize(e.origin)
 			}
 		}
-		if size > budget && len(resp.Changes) > 0 {
+		// Never between two changes of one index (a successor's first use
+		// and the delete of its old token share an apply): the next poll
+		// starts after that index, so the second would be lost. The page
+		// may pass the budget by that one record.
+		if size > budget && len(resp.Changes) > 0 && e.index != next {
 			resp.More = true
 			break
 		}

@@ -11,6 +11,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/identity"
 	"github.com/aerol-ai/microvm/internal/routetable"
+	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
@@ -27,6 +28,12 @@ import (
 //	                                     and any other node there answers 409
 //	                                     create_at_gateway
 //	GET    /v1/tokens       token.read   200 {tokens: […]}, never a hash
+//	GET    /v1/tokens/{id}  token.read   200 one token, never a hash; gone or
+//	                                     expired → 404 not_found; a fleet
+//	                                     ticket reads an enrollment token only
+//	POST   /v1/tokens/renew enrollment   200 {token, id, …}: the caller's own
+//	                                     successor, the same one on a retry
+//	                                     while unused (api_token_renewal.go)
 //	DELETE /v1/tokens/{id}  token.write  204, also when already gone; on a
 //	                                     remote cell a gateway revokes it,
 //	                                     and a worker there answers 409
@@ -67,6 +74,53 @@ func (h *handlers) listTokens(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	apihttp.WriteJSON(w, http.StatusOK, list)
+}
+
+// getToken reads one token (#2309). A fleet ticket reads an enrollment
+// token and no other: the edge took the ticket for the row's action, and
+// the role is checked again here, apart from the row. A token gone or
+// expired is a 404 before that, so a ticket learns no more of another
+// token than that it is not readable.
+func (h *handlers) getToken(w http.ResponseWriter, r *http.Request) {
+	tok, err := h.deps.Service.GetAPIToken(r.Context(), r.PathValue("id"))
+	if err != nil {
+		apihttp.WriteStoreAwareError(h.deps.Logger, w, err)
+		return
+	}
+	if access, _ := controlplane.AccessFromContext(r.Context()); access.Principal.Kind == controlplane.PrincipalFleetTicket &&
+		(ticketAction(access) != routetable.EnrollmentCredentialStatusAction || tok.Role != string(controlplane.RoleEnrollment)) {
+		if h.deps.Logger != nil {
+			h.deps.Logger.Warn("refused a token read for a fleet ticket", "principal", access.Principal.ID, "action", ticketAction(access), "role", tok.Role)
+		}
+		apihttp.WriteErrorCode(w, http.StatusForbidden, models.ErrorCodeEnrollmentCredentialOnly,
+			"a fleet ticket reads enrollment tokens only (action "+routetable.EnrollmentCredentialStatusAction+"); other tokens are the customer's admin's to read")
+		return
+	}
+	apihttp.WriteJSON(w, http.StatusOK, tok)
+}
+
+// renewToken answers the enrollment credential's own successor (#2300).
+// Every other caller is refused here, before a worker's forward, so a
+// refused call costs no hop; the server the forward reaches checks again.
+// The bearer the call authenticated with goes to the service: the
+// successor's secret is made from it, and the cell stores none.
+func (h *handlers) renewToken(w http.ResponseWriter, r *http.Request) {
+	if access, ok := controlplane.AccessFromContext(r.Context()); !ok || access.Principal.Kind != controlplane.PrincipalToken || !access.Enrollment() {
+		apihttp.WriteStoreAwareError(h.deps.Logger, w, service.ErrAPITokenRenewEnrollmentOnly)
+		return
+	}
+	if h.forwardTokenWrite(w, r) {
+		return
+	}
+	created, err := h.deps.Service.RenewAPIToken(r.Context(), apihttp.BearerToken(r))
+	if err != nil {
+		apihttp.WriteStoreAwareError(h.deps.Logger, w, err)
+		return
+	}
+	auditlog.NoteCreatedToken(r.Context(), created.ID, created.Role, created.Team)
+	// The body holds a credential: never cache it anywhere on the way.
+	w.Header().Set("Cache-Control", "no-store")
+	apihttp.WriteJSON(w, http.StatusOK, created)
 }
 
 // revokeToken deletes a token. A malformed id is a 400, so a mistyped id is
@@ -111,10 +165,12 @@ func (h *handlers) refuseTicketTokenCreate(w http.ResponseWriter, r *http.Reques
 
 // refuseTicketTokenRevoke answers a ticket's revoke unless the ticket is
 // for EnrollmentCredentialRevokeAction and the token is an enrollment token
-// or gone: a gone token is a 204 that removes nothing, as for any caller.
+// or gone: a gone token is a 204 that removes nothing but its unused
+// renewal chain, as for any caller (a successor keeps its token's role).
 // The role comes from the token state of this server, the leader, which
-// serves every ticket call. A token's role never changes, and an id is
-// never reused. "Absent" lets the revoke through to a plain delete, so on
+// serves every ticket call. A token's role never changes, and the one id
+// made again, a renewal's successor's, keeps its old token's role
+// (identity.CheckRenewal). "Absent" lets the revoke through to a plain delete, so on
 // a cluster it is read again after a Raft barrier: the leader's state can
 // lag a committed create, as just after an election (the ticket term fence
 // makes that unlikely, but does not rule it out). State this server cannot
@@ -362,6 +418,9 @@ func (h *handlers) clusterInternalAPITokenWrite(w http.ResponseWriter, r *http.R
 //     restore's carry is the admin's call, made on a server
 //     (/v1/cluster/tokens/uncarry), and the checks below are a create's
 //     and a revoke's.
+//   - never a token's first use or the enrollment credential's renewal:
+//     the cell's servers write both for the tokens they check, and a
+//     first use may revoke the cell's own credential.
 //
 // The gateway's role comes from its verified certificate and admitted
 // record (cluster.PeerRole), never from the request. A worker gets
@@ -376,6 +435,8 @@ func (h *handlers) tokenWriteRefusal(peerID string, leaf *x509.Certificate, req 
 	switch {
 	case req.Uncarry != nil:
 		return fmt.Sprintf("gateway %q: the token uncarry is a server's write", peerID)
+	case req.FirstUse != nil || len(req.ReplaceHash) > 0 || req.Token.RenewedFrom != "":
+		return fmt.Sprintf("gateway %q: a token's first use and a renewal are a server's write", peerID)
 	case !h.servesLink():
 		return fmt.Sprintf("gateway %q: only a cell that serves the link takes tokens from its gateways", peerID)
 	case req.Delete:
@@ -404,10 +465,13 @@ func (h *handlers) isTokenWritePeer(peerID string) bool {
 }
 
 // tokenWriteID is the token a write names: the record's for a create, the
-// id for a revoke.
+// id for a revoke or a first use.
 func tokenWriteID(req cluster.APITokenWriteRequest) string {
-	if req.Delete {
+	switch {
+	case req.Delete:
 		return req.ID
+	case req.FirstUse != nil:
+		return req.FirstUse.ID
 	}
 	return req.Token.ID
 }

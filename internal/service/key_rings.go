@@ -25,7 +25,8 @@ import (
 //	             (create idempotency, the audit exec digest), and the
 //	             store's toolbox tokens. nil on a control node.
 //	controlRing  what only orchestrator servers open: the server signing
-//	             seed. nil on a data node.
+//	             seed, and the key an enrollment credential's successor is
+//	             made with (api_token_renewal.go). nil on a data node.
 //	sharedRing   values both sides must open: cloud-identity signing keys
 //	             sealed with the ring, which any node made and opened
 //	             before servers signed. nil on both sides of a split cell,

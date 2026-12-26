@@ -187,6 +187,7 @@ var enrollmentScopeRows = map[string]string{
 	"GET /v1/templates":                                       "---YY",
 	"GET /v1/templates/{id}":                                  "---YY",
 	"GET /v1/tokens":                                          "---YY",
+	"GET /v1/tokens/{id}":                                     "---YY",
 	"GET /v1/warm-pools":                                      "---YY",
 	"GET /v1/warm-pools/{image...}":                           "---YY",
 	"GET /v1/wasm-modules":                                    "---YY",
@@ -297,6 +298,7 @@ var enrollmentScopeRows = map[string]string{
 	"POST /v1/templates":                                      "---YY",
 	"POST /v1/templates/{id}/rebuild":                         "---YY",
 	"POST /v1/tokens":                                         "---YY",
+	"POST /v1/tokens/renew":                                   "Y--YY", // the handler then refuses C and F (TestRenewTokenCallers)
 	"POST /v1/wasm-modules":                                   "---YY",
 	"POST /v1/wasm-modules/push":                              "---YY",
 	"PUT /daytona/sandbox/{idOrName}/labels":                  "---YY",

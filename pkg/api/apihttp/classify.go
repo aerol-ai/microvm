@@ -462,6 +462,22 @@ func Classify(err error) Classification {
 		return Classification{Status: http.StatusConflict, Message: service.ErrAPITokenClusterVersion.Error()}
 	case errors.Is(err, service.ErrAPITokenUncarryGeneration):
 		return Classification{Status: http.StatusConflict, Message: err.Error()}
+	// A token read and the enrollment credential's renewal (#2309, #2300).
+	case errors.Is(err, service.ErrAPITokenNotFound):
+		return Classification{Status: http.StatusNotFound, Code: models.ErrorCodeTokenNotFound, Kind: ErrKindNotFound, Message: service.ErrAPITokenNotFound.Error()}
+	case errors.Is(err, service.ErrAPITokenRenewEnrollmentOnly):
+		return Classification{Status: http.StatusForbidden, Code: models.ErrorCodeEnrollmentCredentialOnly, Message: service.ErrAPITokenRenewEnrollmentOnly.Error()}
+	case errors.Is(err, service.ErrAPITokenRenewalRefused):
+		// The control plane's reason follows the sentinel's text.
+		return Classification{Status: http.StatusForbidden, Code: models.ErrorCodeCredentialRenewalRefused, Log: true, LogLevel: slog.LevelWarn, Message: truncate(err.Error())}
+	case errors.Is(err, service.ErrAPITokenRenewalUnavailable):
+		// No Retry-After: every node of this kind answers the same.
+		return Classification{Status: http.StatusServiceUnavailable, Code: models.ErrorCodeCredentialRenewalUnavailable, Log: true, LogLevel: slog.LevelWarn,
+			Message: service.ErrAPITokenRenewalUnavailable.Error()}
+	case errors.Is(err, service.ErrAPITokenRenewedGone):
+		return Classification{Status: http.StatusConflict, Code: models.ErrorCodeCredentialReplaced, Message: service.ErrAPITokenRenewedGone.Error()}
+	case errors.Is(err, service.ErrAPITokenRenewalConflict):
+		return Classification{Status: http.StatusConflict, Message: truncate(err.Error())}
 	// A remote cell's tokens are made at its gateways (Phase 4i part 3b).
 	case errors.Is(err, service.ErrAPITokenCreateAtGateway):
 		return Classification{Status: http.StatusConflict, Code: models.ErrorCodeCreateAtGateway, Message: service.ErrAPITokenCreateAtGateway.Error()}
