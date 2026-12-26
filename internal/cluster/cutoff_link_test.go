@@ -581,11 +581,13 @@ func TestCutoffLinkExpiry(t *testing.T) {
 		t.Fatal("the holder that synced lost its share")
 	}
 	// The expired share is asked back, then acked, then a new one comes.
-	if a := r.sync("gw-1", h1); a == nil || a.Return == nil || !h1.state().Returned {
-		t.Fatalf("an expired share was not asked back: %+v", a)
+	// Both refs name the share's generation, as every ref does: after a
+	// restore a share_seq can repeat across generations.
+	if a := r.sync("gw-1", h1); a == nil || a.Return == nil || a.Return.Generation != genID('a') || !h1.state().Returned {
+		t.Fatalf("an expired share was not asked back by its generation: %+v", a)
 	}
-	if a := r.sync("gw-1", h1); a == nil || a.Acked == nil {
-		t.Fatalf("an expired share was not acked: %+v", a)
+	if a := r.sync("gw-1", h1); a == nil || a.Acked == nil || a.Acked.Generation != genID('a') {
+		t.Fatalf("an expired share was not acked by its generation: %+v", a)
 	}
 	r.checkLedger()
 

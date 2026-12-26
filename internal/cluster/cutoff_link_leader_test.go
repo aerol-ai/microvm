@@ -250,13 +250,20 @@ func TestCutoffLinkRestoreIssueWait(t *testing.T) {
 		{"an old share with creates: the life and slack", func(t *testing.T, r *clRig, h *cutoffHolder) bool {
 			start := r.now
 			oldWithCreates(r, csHolder(9))
+			// gw-2 also runs a holder with no share, as a gateway rebuilt
+			// with a new holder id would. So gw-2 is heard, and only the
+			// old share holds the wait.
+			fresh := newHolder(t, b)
+			fresh.optedOut = true
 			r.now = start.Add(linkReportAlive)
+			r.sync("gw-2", fresh)
 			r.sync("gw-1", h)
 			if _, ok := r.issued(h.id); ok {
 				t.Fatal("issued while a holder holds an old share")
 			}
 			// Silent past cutoffHolderForget, it is still remembered.
 			r.now = start.Add(cutoffHolderForget + time.Minute)
+			r.sync("gw-2", fresh)
 			r.l.tick()
 			r.l.wg.Wait()
 			r.sync("gw-1", h)
