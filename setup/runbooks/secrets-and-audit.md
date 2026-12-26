@@ -666,6 +666,57 @@ What to expect and check:
    `aerolvm_wasm_egress_audit_spill_fail_total`,
    `aerolvm_wasm_egress_audit_gap_markers_total`.
 
+6. A worker's spill file is capped at 4 MiB. At the cap the worker stops
+   writing to it. It counts the records it holds back as dropped, and
+   writes one `reason=overflow` marker for them once the drain has taken
+   the file. The drain looks for worker files about once a second. A full
+   file is not a disk failure: the worker tries again every second and
+   logs `spill file is full` once each time the file fills. Counter
+   (worker expvar): `aerolvm_wasm_egress_audit_spill_full_total`, one per
+   batch held back.
+
+7. When the drain reads a spill file, it chains back-to-back gap lines of
+   one cause as one gap marker. The causes are: a line that is not a
+   record (or is too long), an egress record whose capability does not
+   verify, and a gap marker. The marker has the first line's time and
+   event id, and `dropped` is the sum. So a worker cannot grow the log
+   faster than its own records, which are under the egress budget. The
+   chain does not record how many lines were merged, or the last line's
+   time: a new field would change the hash of every record, which needs
+   the cluster write gate. The count is on
+   `aerolvm_audit_spill_gaps_merged_total` (lines merged into the gap
+   before them). The cause, the count and both times are in a Debug log
+   line, `chained as one gap`.
+
+### Worker spill over the cap (`"reason":"spill_too_large"`)
+
+A worker that keeps to the cap never writes more than 4 MiB. The drain
+does not read a worker file over the cap. It writes one gap marker
+(`"result":"gap","reason":"spill_too_large"`, `dropped` 1, which is a
+floor), removes the file unread, and logs `spill segment is over the cap`
+with the worker's folder name and the file's size.
+`aerolvm_audit_spill_too_large_total` counts these files, and
+`aerolvm_audit_spill_too_large_bytes_total` counts their bytes. The size
+is in the counter and the log, not in the record.
+
+Two kinds of worker write such a file:
+
+- a worker started by a release before the cap, which spilled for a long
+  time. Its file is real records, and they are lost. The gap marker shows
+  where.
+- a worker whose guest escaped the WASM engine. Treat it as a security
+  event: find the sandbox from the folder name (`sb-<id>`), and keep its
+  logs before you destroy it.
+
+The cap limits what the drain reads, not what a worker can write. A
+worker can write other files in its own folder, and the folder has no
+disk quota. When the worker is gone, its folder is renamed `gone-<name>`,
+and the drain removes it with everything in it. In privilege mode
+`split`, sandboxd is not root. It cannot empty a folder inside that the
+worker made and shut. It then logs `cannot be removed` once for that
+folder, counts it on `aerolvm_audit_worker_spill_stuck_total`, and tries
+again on later scans. Remove the folder as root.
+
 ### Torn tail at boot (`"reason":"torn_tail"`)
 
 Appends are one write per batch and fsynced at least once per second, so an

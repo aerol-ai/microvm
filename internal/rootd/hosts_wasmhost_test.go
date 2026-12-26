@@ -567,3 +567,15 @@ func TestWasmHostsDropSafeIsHostprocs(t *testing.T) {
 		t.Fatal("the WASM hosts' dropSafe is not hostproc.CheckDropSafe")
 	}
 }
+
+// The root helper opens a worker's spill folder with openSpillFolder, which
+// checks the folder before it hands it over. A nil here would panic the
+// helper on the first spill request; anything else would skip the checks.
+func TestWasmHostsOpenSpillIsOpenSpillFolder(t *testing.T) {
+	for _, kind := range []rootpolicy.HostKind{rootpolicy.HostWasmWorker, rootpolicy.HostWasmResident} {
+		w := newWasmHosts(testWasmHostsConfig(t, shortDir(t)), kind, nil, "")
+		if w.openSpill == nil || reflect.ValueOf(w.openSpill).Pointer() != reflect.ValueOf(openSpillFolder).Pointer() {
+			t.Fatalf("%v: the WASM hosts' openSpill is not openSpillFolder", kind)
+		}
+	}
+}

@@ -325,21 +325,27 @@ func SharedSpillFolder(label string, gid int) error {
 
 // RemoveSpillFolder removes a worker's own spill folder once the worker is
 // gone. Records still in it stay for the drain: the folder is renamed
-// (auditlog.WorkerSpillRetiredPrefix) and the drain removes it after.
+// (auditlog.WorkerSpillRetiredPrefix) and the drain removes it after. So is
+// a folder that holds anything else the worker left: the drain empties it
+// (internal/service removeRetiredSpill), and this never walks a folder the
+// worker wrote.
 func RemoveSpillFolder(label string) {
 	root := strings.TrimSpace(os.Getenv(spillEnv))
 	if root == "" || !validSpillLabel(label) {
 		return
 	}
 	dir := filepath.Join(root, label)
+	retired := filepath.Join(root, auditlog.WorkerSpillRetiredPrefix+label)
 	if _, err := os.Lstat(filepath.Join(dir, auditlog.SpillFileName)); err == nil {
-		_ = os.Rename(dir, filepath.Join(root, auditlog.WorkerSpillRetiredPrefix+label))
+		_ = os.Rename(dir, retired)
 		return
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return
 	}
 	_ = os.Remove(filepath.Join(dir, auditlog.LockFileName))
-	_ = os.Remove(dir)
+	if err := os.Remove(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		_ = os.Rename(dir, retired)
+	}
 }
 
 // PrecompileFlag runs sandboxd as the trusted compile step

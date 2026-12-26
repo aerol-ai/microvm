@@ -121,6 +121,10 @@ var (
 	workerEgressGapMarkers   = expvar.NewInt("aerolvm_wasm_egress_audit_gap_markers_total")
 	workerEgressSpillBatches = expvar.NewInt("aerolvm_wasm_egress_audit_spill_batches_total")
 	workerEgressSpillFail    = expvar.NewInt("aerolvm_wasm_egress_audit_spill_fail_total")
+	// workerEgressSpillFull counts batches held back because the spill file
+	// was at its cap (auditlog.WorkerSpillMaxBytes). Their records are drops,
+	// owed as one gap marker once the drain has taken the file.
+	workerEgressSpillFull = expvar.NewInt("aerolvm_wasm_egress_audit_spill_full_total")
 	// workerEgressThrottled counts records the daemon refused under the
 	// sandbox's egress evidence budget (429). They are not spilled: the daemon
 	// already owes them to the sandbox's coalesced rate_limited record, and
@@ -406,6 +410,7 @@ func newWorkerEgressSpiller(dir, node string) *workerEgressSpiller {
 		return nil
 	}
 	file := auditlog.SpillFileIn(dir)
+	file.MaxBytes = auditlog.WorkerSpillMaxBytes
 	if spillSharedWithGroup() {
 		// Privilege mode split: the drain is sandboxd's, which is not this
 		// worker's user but is in its group, and reads the file and takes
@@ -582,7 +587,14 @@ func (s *workerEgressSpiller) drainOnce(first *workerEgressSpillRecord) (written
 		return 0, nil
 	}
 	if err := s.file.AppendRecords(batch); err != nil {
-		workerEgressSpillFail.Add(1)
+		// A full file (ErrSpillFull) is a write the cap refused: its
+		// records are lost as spill_write_failed, like a failed write's,
+		// and counted apart on the spill-full counter.
+		if errors.Is(err, auditlog.ErrSpillFull) {
+			workerEgressSpillFull.Add(1)
+		} else {
+			workerEgressSpillFail.Add(1)
+		}
 		s.failing.Store(true)
 		for _, o := range owed {
 			s.owe(o.workerEgressLoss, o.n)
@@ -604,11 +616,16 @@ func (s *workerEgressSpiller) drainOnce(first *workerEgressSpillRecord) (written
 // to 30s) rather than retrying per event: a dead disk must cost the node
 // one warning per backoff, not one per dial. Records that arrive meanwhile
 // queue up to the spill queue's capacity and are counted beyond it.
+//
+// A full spill file is not a failing disk: the drain takes the file within
+// a scan (about a second) and the worker may write again. So it waits the
+// shortest backoff each time, never longer, and warns once per full spell.
 func (s *workerEgressSpiller) run() {
 	if s.done != nil {
 		defer close(s.done)
 	}
 	var backoff time.Duration
+	full := false
 	for {
 		var first *workerEgressSpillRecord
 		select {
@@ -619,6 +636,16 @@ func (s *workerEgressSpiller) run() {
 		case <-s.kick:
 		}
 		if _, err := s.drainOnce(first); err != nil {
+			if errors.Is(err, auditlog.ErrSpillFull) {
+				if !full {
+					slog.Warn("wasm egress audit spill file is full; records are counted as drops until sandboxd drains it",
+						"max_bytes", s.file.MaxBytes, "dropped_total", workerEgressDropped.Load())
+				}
+				full = true
+				backoff = 0
+				s.sleep(workerEgressSpillBackoffMin)
+				continue
+			}
 			if backoff == 0 {
 				backoff = workerEgressSpillBackoffMin
 			} else {
@@ -630,6 +657,7 @@ func (s *workerEgressSpiller) run() {
 			continue
 		}
 		backoff = 0
+		full = false
 	}
 }
 

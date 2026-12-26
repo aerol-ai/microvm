@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -50,6 +51,10 @@ const (
 	// secretAuditReasonBindingNotChecked is the reason on an
 	// egress_unverified record (unverifiedEgressMarkers).
 	secretAuditReasonBindingNotChecked = "binding_not_checked"
+	// secretAuditReasonSpillTooLarge marks the one gap the drain chains for
+	// a worker spill segment over auditlog.WorkerSpillMaxBytes, in place of
+	// its records, which it does not read (chainSpillTooLarge).
+	secretAuditReasonSpillTooLarge = "spill_too_large"
 
 	// secretAuditKindSecretOpen is an explicit stored kind. Missing Kind is not
 	// reinterpreted. secretAuditKindEgress is host-mediated destination
@@ -122,6 +127,11 @@ var (
 	auditSpillUnauthenticatedTotal = expvar.NewInt("aerolvm_audit_spill_unauthenticated_total")
 	auditTipWriteFailTotal         = expvar.NewInt("aerolvm_audit_tip_write_fail_total")
 	secretAuditSinkHealthy         = expvar.NewInt("aerolvm_secret_audit_sink_healthy")
+	// Worker spill segments over the cap, and their bytes: each is one
+	// spill_too_large gap in the chain and a warning in the log. The size is
+	// here and in the log, not in the record (as for a torn tail).
+	auditSpillTooLargeTotal      = expvar.NewInt("aerolvm_audit_spill_too_large_total")
+	auditSpillTooLargeBytesTotal = expvar.NewInt("aerolvm_audit_spill_too_large_bytes_total")
 	// Boot-time torn-tail repairs. Each one is also a gap marker in the chain
 	// and a log line; the counters exist so the alert fires without log access.
 	auditTornTailRepairsTotal = expvar.NewInt("aerolvm_audit_torn_tail_repairs_total")
@@ -233,6 +243,9 @@ type fileAuditSink struct {
 	// workerSpillPath is the WASM workers' spill
 	// (auditlog.WorkerSpillDirName), drained after the daemon's own.
 	workerSpillPath string
+	// workerStuck names the retired folders the drain could not remove,
+	// warned about and counted once each (removeRetiredSpill).
+	workerStuck map[string]struct{}
 	// workerScanEvery bounds how often the drain lists the per-worker spill
 	// folders (0: every drain); workerScanAt is the last listing and
 	// workerPending the folders it found a segment in, not yet claimed.
@@ -1165,17 +1178,57 @@ func (s *fileAuditSink) claimWorkerSpill(working string) (bool, error) {
 		dir := filepath.Join(root, name)
 		claimed, err := s.claimSpillFrom(dir, name, working)
 		if err == nil && strings.HasPrefix(name, auditlog.WorkerSpillRetiredPrefix) {
-			// Its worker is gone: once its records are taken, so is the folder.
-			if _, serr := os.Lstat(filepath.Join(dir, auditlog.SpillFileName)); os.IsNotExist(serr) {
-				_ = os.Remove(filepath.Join(dir, auditlog.LockFileName))
-				_ = os.Remove(dir)
-			}
+			s.removeRetiredSpill(dir, name)
 		}
 		if claimed || err != nil {
 			return claimed, err
 		}
 	}
 	return false, nil
+}
+
+// auditWorkerSpillStuckTotal counts retired worker spill folders the drain
+// could not remove, once each.
+var auditWorkerSpillStuckTotal = expvar.NewInt("aerolvm_audit_worker_spill_stuck_total")
+
+// removeRetiredSpill removes a retired worker's folder once its records are
+// taken, with whatever else the worker left in it: a folder holding a file
+// of the worker's own would otherwise never empty, and be listed on every
+// scan for as long as sandboxd runs. sandboxd runs this, never the root
+// helper. The worker is normally dead: the folder is renamed after
+// Supervisor.Stop, which waits for the worker to exit
+// (worker.RemoveSpillFolder). But the driver retires the folder whatever
+// Stop returned (internal/runtime/wasm lifecycle.go), so a worker that did
+// not stop may still spill into it: a segment with its lock beside it is
+// left for the drain, which takes it once the lock is free. The folder was
+// the worker's to write, so nothing in it is trusted: os.RemoveAll never
+// follows a link inside it, and removes a link as a link. A segment with
+// no lock beside it is not one a worker wrote (a worker takes the lock
+// before it writes), so it goes too, counted as malformed. A folder that will not go (in
+// privilege mode split sandboxd is not root, and cannot empty a folder
+// inside it that the worker shut) is warned about once and tried again on
+// later scans.
+func (s *fileAuditSink) removeRetiredSpill(dir, name string) {
+	if _, err := os.Lstat(filepath.Join(dir, auditlog.SpillFileName)); err == nil {
+		if _, lerr := os.Lstat(filepath.Join(dir, auditlog.LockFileName)); !os.IsNotExist(lerr) {
+			return // records still to take, under the worker's lock
+		}
+		auditSpillMalformedTotal.Add(1)
+	} else if !os.IsNotExist(err) {
+		return
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		if _, warned := s.workerStuck[name]; !warned {
+			if s.workerStuck == nil {
+				s.workerStuck = map[string]struct{}{}
+			}
+			s.workerStuck[name] = struct{}{}
+			auditWorkerSpillStuckTotal.Add(1)
+			slog.Warn("audit drain: a retired WASM worker spill folder cannot be removed; tried again on later scans", "folder", name, "error", err)
+		}
+		return
+	}
+	delete(s.workerStuck, name)
 }
 
 // workerSpillScanEvery is how often the drain lists the per-worker spill
@@ -1296,6 +1349,44 @@ func spillClaim(working string) (int64, error) {
 	return st.Size(), keepSpillClaim(working, st.Size())
 }
 
+// spillFromWorker is whether working came from a WASM worker's folder:
+// claimSpillFrom keeps a folder note beside every segment it takes, even
+// for the root folder (an empty name). The daemon's own spill has none.
+func spillFromWorker(working string) bool {
+	_, err := os.Lstat(working + spillFromSuffix)
+	return err == nil
+}
+
+// chainSpillTooLarge stands one gap in for a worker segment over the cap
+// and marks the segment read, so the drain removes it unread. A worker
+// that keeps to the cap never writes one (auditlog.SpillFile.MaxBytes):
+// this is a worker that does not, such as one whose guest escaped the
+// engine, or one started by a release before the cap. Reading it line by
+// line would hold every audit write on the node for as long as the worker
+// liked. Dropped is a floor: one record at least was there. A crash after
+// the gap and before the offset chains the gap again on the next drain.
+func (s *fileAuditSink) chainSpillTooLarge(working, offsetPath string, size int64) error {
+	label, _ := os.ReadFile(working + spillFromSuffix)
+	gap := SecretAuditEvent{
+		Time:    time.Now().UTC(),
+		Result:  secretAuditResultGap,
+		Reason:  secretAuditReasonSpillTooLarge,
+		Kind:    secretAuditKindGap,
+		Dropped: 1,
+	}
+	if err := s.writeEventBatch([]SecretAuditEvent{gap}, true, false); err != nil {
+		return err
+	}
+	if err := persistSpillOffset(offsetPath, size); err != nil {
+		return err
+	}
+	auditSpillTooLargeTotal.Add(1)
+	auditSpillTooLargeBytesTotal.Add(size)
+	slog.Warn("audit drain: a WASM worker's spill segment is over the cap; removed unread, one gap chained",
+		"folder", strings.TrimSpace(string(label)), "bytes", size, "max_bytes", auditlog.WorkerSpillMaxBytes)
+	return nil
+}
+
 // spillSandbox is the sandbox a segment's folder is named for ("sb-<id>"),
 // "" when it is not one sandbox's.
 func spillSandbox(working string) string {
@@ -1386,6 +1477,12 @@ func (s *fileAuditSink) drainSpill() bool {
 	if err != nil {
 		return false
 	}
+	if start < claimed && claimed > auditlog.WorkerSpillMaxBytes && spillFromWorker(working) {
+		if err := s.chainSpillTooLarge(working, offsetPath, claimed); err != nil {
+			return false
+		}
+		start = claimed
+	}
 	f, err := os.Open(working)
 	if err != nil {
 		return false
@@ -1399,8 +1496,15 @@ func (s *fileAuditSink) drainSpill() bool {
 	br := bufio.NewReaderSize(io.LimitReader(f, max(claimed-start, 0)), 64*1024)
 	var consumed int64
 	batch := make([]SecretAuditEvent, 0, 256)
-	// posted[i]: batch[i]'s line says its post got no answer (#2290).
+	// posted[i]: batch[i]'s line says its post got no answer (#2290). It
+	// grows only in emit, with batch, so it stays lined up with batch.
 	posted := make([]bool, 0, 256)
+	// batchEnd is where the last line the batch holds ends. A flush keeps
+	// that as the offset, not what has been read: lines in an open gap run
+	// are read but not in the batch yet, and must be read again after a
+	// crash.
+	var batchEnd int64
+	var run spillGapRun
 	flush := func() bool {
 		if len(batch) == 0 {
 			return true
@@ -1426,12 +1530,40 @@ func (s *fileAuditSink) drainSpill() bool {
 		// is read again, and its records must then be written.
 		s.markEgressWritten(keys, suppressed, now)
 		auditEgressDuplicateTotal.Add(copies)
-		if err := persistSpillOffset(offsetPath, start+consumed); err != nil {
+		if err := persistSpillOffset(offsetPath, start+batchEnd); err != nil {
 			return false
 		}
 		batch = batch[:0]
 		posted = posted[:0]
 		return true
+	}
+	// emit puts ev in the batch, with its line's posted mark.
+	emit := func(ev SecretAuditEvent, mark bool, end int64) bool {
+		batch = append(batch, ev)
+		posted = append(posted, mark)
+		batchEnd = end
+		return len(batch) < cap(batch) || flush()
+	}
+	// A run of gaps has no egress key to keep, so no posted mark.
+	closeRun := func() bool {
+		if ev, end, ok := run.close(); ok {
+			return emit(ev, false, end)
+		}
+		return true
+	}
+	// add chains ev, or folds it into the open run of gaps of its class and
+	// reason. mark is its line's posted mark.
+	add := func(ev SecretAuditEvent, class spillGapClass, mark bool, end int64) bool {
+		if run.extend(ev, class, end) {
+			return true
+		}
+		if !closeRun() {
+			return false
+		}
+		if run.open(ev, class, end) {
+			return true
+		}
+		return emit(ev, mark, end)
 	}
 	now := time.Now().UTC()
 	for {
@@ -1440,25 +1572,22 @@ func (s *fileAuditSink) drainSpill() bool {
 			consumed += readConsumed
 			if tooLong {
 				auditSpillMalformedTotal.Add(1)
-				batch = append(batch, spillMalformedGap([]byte("too-long")))
-				posted = append(posted, false)
-				if len(batch) == cap(batch) && !flush() {
+				if !add(spillMalformedGap([]byte("too-long")), spillGapMalformed, false, consumed) {
 					return false
 				}
 			} else {
 				text := strings.TrimSpace(string(line))
 				if text != "" {
 					var ev SecretAuditEvent
+					class := spillGapMalformed
 					var rec auditlog.SpillRecord
 					if json.Unmarshal([]byte(text), &rec) != nil {
 						auditSpillMalformedTotal.Add(1)
 						ev = spillMalformedGap([]byte(text))
 					} else {
-						ev = s.sanitizeSpillRecordFrom(rec, now, folderSandbox)
+						ev, class = s.sanitizeSpillLine(rec, now, folderSandbox)
 					}
-					batch = append(batch, ev)
-					posted = append(posted, rec.Posted)
-					if len(batch) == cap(batch) && !flush() {
+					if !add(ev, class, rec.Posted, consumed) {
 						return false
 					}
 				}
@@ -1471,7 +1600,7 @@ func (s *fileAuditSink) drainSpill() bool {
 			return false
 		}
 	}
-	if !flush() {
+	if !closeRun() || !flush() {
 		return false
 	}
 	if err := s.withAuditFileLock(func() error {
@@ -1601,6 +1730,13 @@ func (s *fileAuditSink) sanitizeSpillRecord(rec auditlog.SpillRecord, now time.T
 // a capability it got hold of. A loss line (a gap marker with a capability)
 // follows the same rule.
 func (s *fileAuditSink) sanitizeSpillRecordFrom(rec auditlog.SpillRecord, now time.Time, folderSandbox string) SecretAuditEvent {
+	ev, _ := s.sanitizeSpillLine(rec, now, folderSandbox)
+	return ev
+}
+
+// sanitizeSpillLine is sanitizeSpillRecordFrom with the class of gap the
+// line became, spillGapNone when it is an egress record.
+func (s *fileAuditSink) sanitizeSpillLine(rec auditlog.SpillRecord, now time.Time, folderSandbox string) (SecretAuditEvent, spillGapClass) {
 	ev := rec.Event
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -1619,7 +1755,7 @@ func (s *fileAuditSink) sanitizeSpillRecordFrom(rec auditlog.SpillRecord, now ti
 			// sandbox only on the same check an egress line passes, so a
 			// worker cannot put a loss on another sandbox's page.
 			if sandboxID, incarnationID, ok := s.spillCapabilitySandbox(rec.Capability, now, folderSandbox); ok {
-				return s.spillLossRecord(ev, sandboxID, incarnationID, reason, dropped)
+				return s.spillLossRecord(ev, sandboxID, incarnationID, reason, dropped), spillGapNone
 			}
 			auditSpillUnauthenticatedTotal.Add(1)
 		}
@@ -1630,12 +1766,12 @@ func (s *fileAuditSink) sanitizeSpillRecordFrom(rec auditlog.SpillRecord, now ti
 			Reason:  reason,
 			Kind:    secretAuditKindGap,
 			Dropped: dropped,
-		}
+		}, spillGapMarker
 	case kind == secretAuditKindEgress:
 		sandboxID, incarnationID, ok := s.spillCapabilitySandbox(rec.Capability, now, folderSandbox)
 		if !ok {
 			auditSpillUnauthenticatedTotal.Add(1)
-			return spillMalformedGap([]byte(ev.EventID + kind + ev.SandboxID))
+			return spillMalformedGap([]byte(ev.EventID + kind + ev.SandboxID)), spillGapCapability
 		}
 		destination := strings.TrimSpace(ev.Destination)
 		if len(destination) > secretAuditSpillDestMax {
@@ -1672,10 +1808,10 @@ func (s *fileAuditSink) sanitizeSpillRecordFrom(rec auditlog.SpillRecord, now ti
 			Kind:          secretAuditKindEgress,
 			Destination:   destination,
 			Network:       strings.TrimSpace(ev.Network),
-		}
+		}, spillGapNone
 	default:
 		auditSpillMalformedTotal.Add(1)
-		return spillMalformedGap([]byte(ev.EventID + kind + ev.SandboxID))
+		return spillMalformedGap([]byte(ev.EventID + kind + ev.SandboxID)), spillGapMalformed
 	}
 }
 
@@ -1731,6 +1867,102 @@ func (s *fileAuditSink) spillLossRecord(ev SecretAuditEvent, sandboxID, incarnat
 		Kind:          secretAuditKindEgress,
 		Dropped:       dropped,
 	}
+}
+
+// spillGapClass is why a spill line became a gap. Back-to-back gap lines of
+// one class and one reason from one segment are chained as one gap
+// (spillGapRun).
+type spillGapClass uint8
+
+const (
+	spillGapNone       spillGapClass = iota // not a gap: an egress record
+	spillGapMalformed                       // not a record, too long, or a kind the spill does not carry
+	spillGapCapability                      // an egress record whose capability does not verify
+	spillGapMarker                          // a gap marker the writer spilled (a worker's, or the daemon's own) that is not a sandbox's verified loss
+)
+
+// String names the class in the Debug line for a merged run.
+func (c spillGapClass) String() string {
+	switch c {
+	case spillGapMalformed:
+		return "malformed"
+	case spillGapCapability:
+		return "bad_capability"
+	case spillGapMarker:
+		return "gap_marker"
+	}
+	return "none"
+}
+
+// auditSpillGapsMergedTotal counts gap lines from worker spills chained
+// into the gap before them (spillGapRun), not on a line of their own. With
+// the gaps chained it is the number of gap lines the drain read. No label:
+// the Debug line names the class.
+var auditSpillGapsMergedTotal = expvar.NewInt("aerolvm_audit_spill_gaps_merged_total")
+
+// spillGapRun is an open run of back-to-back gap lines of one class and
+// one reason from one spill segment, to be chained as one gap. The reason
+// matters for gap markers, which say why a worker lost records (overflow
+// or spill_write_failed, #2290): a merge must not lose that. Each such line would
+// otherwise be a record of its own, about 250 bytes in the chain for a
+// line of two bytes, and gaps are outside the egress budget: a worker
+// whose guest escaped the engine could grow the log a hundred times
+// faster than its spill. Merged, it gets one gap for each record it can
+// chain, and records are under the budget.
+//
+// The run's gap is its first line's (time, event id) with dropped summed,
+// so a run of one is the line's own gap, unchanged. The chain does not
+// carry the run's last time or how many lines it merged: a field for them
+// would change the hash input of every record, which needs the cluster
+// write gate. They are in auditSpillGapsMergedTotal and a Debug line.
+type spillGapRun struct {
+	ev    SecretAuditEvent
+	class spillGapClass
+	lines int64
+	last  time.Time
+	end   int64 // the segment offset just past the run's last line
+}
+
+// open starts a run with ev if it is a gap; false when it is not.
+func (r *spillGapRun) open(ev SecretAuditEvent, class spillGapClass, end int64) bool {
+	if class == spillGapNone {
+		return false
+	}
+	*r = spillGapRun{ev: ev, class: class, lines: 1, last: ev.Time, end: end}
+	return true
+}
+
+// extend folds ev into the open run when it is a gap of the run's class.
+func (r *spillGapRun) extend(ev SecretAuditEvent, class spillGapClass, end int64) bool {
+	if r.lines == 0 || class == spillGapNone || class != r.class || ev.Reason != r.ev.Reason {
+		return false
+	}
+	if ev.Dropped > math.MaxInt64-r.ev.Dropped {
+		r.ev.Dropped = math.MaxInt64
+	} else {
+		r.ev.Dropped += ev.Dropped
+	}
+	r.lines++
+	r.last = ev.Time
+	r.end = end
+	return true
+}
+
+// close ends the run: its gap and where its last line ends. ok is false
+// when no run is open.
+func (r *spillGapRun) close() (ev SecretAuditEvent, end int64, ok bool) {
+	if r.lines == 0 {
+		return SecretAuditEvent{}, 0, false
+	}
+	if r.lines > 1 {
+		auditSpillGapsMergedTotal.Add(r.lines - 1)
+		slog.Debug("audit drain: back-to-back spill gap lines chained as one gap",
+			"class", r.class.String(), "lines", r.lines, "dropped", r.ev.Dropped,
+			"first", r.ev.Time, "last", r.last)
+	}
+	ev, end = r.ev, r.end
+	*r = spillGapRun{}
+	return ev, end, true
 }
 
 func (s *fileAuditSink) syncFile() error {
