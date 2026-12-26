@@ -1,9 +1,13 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -304,53 +308,207 @@ func TestHoldUnprovenLocalSandboxSkipsABusyLock(t *testing.T) {
 }
 
 // TestReplayClusterOwnershipSkipsABusyLock: the replay does not wait for a
-// lifecycle lock another step holds (#2270). A row it would destroy, because
-// the cluster deleted its lifetime, is left as it is: not destroyed, not
-// handed to the cluster, one skip counted, and the replay reports it as
-// busy, so the boot replay retries. The next pass, with the lock free,
-// destroys it. The boot replay and every Reconcile pass take this path.
+// lifecycle lock another step holds (#2270). Over each of the three paths
+// that take the lock, the replay meets two rows with no placement, the
+// first busy (store.List gives the newer first). The busy row is left as
+// it is: not destroyed, not held, not handed to the cluster, one skip
+// counted, and the replay's error wraps errLifecycleLockBusy, so the boot
+// replay retries. The second row is settled in the same pass (review M1,
+// M2, M2b). The next replay, with the lock free, settles the first.
 func TestReplayClusterOwnershipSkipsABusyLock(t *testing.T) {
-	ctx := context.Background()
-	rt := &recordingRuntime{}
-	svc, st, _ := newServiceRuntimeHarness(t, rt)
-	svc.cfg.EnableCluster = true
-	c := newDeletedLifecycleCluster(map[string]string{"sb-deleted": "inc-deleted"})
-	svc.AttachCluster(c)
-	seedReplayRow(t, st, "sb-deleted", "inc-deleted", time.Now().UTC())
+	cases := []struct {
+		name    string
+		remote  bool
+		deleted bool   // the cell deleted both rows' lifetimes
+		step    string // the skip's key
+		outcome string // what each settled row counts in clusterUnplacedRows
+	}{
+		{"a deleted lifetime: destroyed", false, true, lockSkipUnplacedDestroy, unplacedDestroyedDeleted},
+		{"an unproven row in a flat cluster: destroyed", false, false, lockSkipUnplacedDestroy, unplacedDestroyedUnproven},
+		{"an unproven row in a remote cell: held", true, false, lockSkipUnprovenHold, unplacedHeldUnproven},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			svc, st, rt, c := newRecheckHarness(t)
+			svc.cfg.ClusterOrchestratorRemote = tc.remote
+			// Both older than the grace (an hour), so neither may be placed.
+			seedReplayRow(t, st, "sb-busy", "inc-busy", time.Now().Add(-2*time.Hour))
+			seedReplayRow(t, st, "sb-next", "inc-next", time.Now().Add(-3*time.Hour))
+			if tc.deleted {
+				c.deleted = map[string]string{"sb-busy": "inc-busy", "sb-next": "inc-next"}
+			}
+			settled := func(id string) bool {
+				if tc.outcome == unplacedHeldUnproven {
+					h, ok, err := st.RestoreHoldFor(ctx, id)
+					return err == nil && ok && h.Reason == store.RestoreHoldUnproven && st.CellHeld(id)
+				}
+				_, err := st.Get(ctx, id)
+				return errors.Is(err, store.ErrNotFound) && slices.Contains(rt.destroyIDs, id)
+			}
+			skips := expvarMapValue(reconcileLockSkips, tc.step)
+			counted := expvarMapValue(clusterUnplacedRows, tc.outcome)
 
-	release := holdLifecycleLock(t, svc, "sb-deleted")
-	skips := expvarMapValue(reconcileLockSkips, lockSkipUnplacedDestroy)
-	destroyed := expvarMapValue(clusterUnplacedRows, unplacedDestroyedDeleted)
-	n := -1
-	err := returnsWhileLocked(t, release, func() (err error) {
-		n, err = svc.ReplayClusterOwnership(ctx)
-		return err
-	})
-	if !errors.Is(err, errLifecycleLockBusy) || n != 0 {
-		t.Fatalf("a replay while another step holds the lock = %d, %v; want 0 and the busy error", n, err)
-	}
-	if len(rt.destroyIDs) != 0 || slices.Contains(c.assertedIDs(), "sb-deleted") {
-		t.Fatalf("a skipped row was destroyed %v or handed to the cluster %v", rt.destroyIDs, c.assertedIDs())
-	}
-	if _, err := st.Get(ctx, "sb-deleted"); err != nil {
-		t.Fatalf("a skipped row was removed: %v", err)
-	}
-	if got := expvarMapValue(reconcileLockSkips, lockSkipUnplacedDestroy) - skips; got != 1 {
-		t.Fatalf("the skip counted %d, want 1", got)
-	}
-	release()
+			release := holdLifecycleLock(t, svc, "sb-busy")
+			n := -1
+			err := returnsWhileLocked(t, release, func() (err error) {
+				n, err = svc.ReplayClusterOwnership(ctx)
+				return err
+			})
+			if !errors.Is(err, errLifecycleLockBusy) || n != 0 {
+				t.Fatalf("a replay while another step holds the lock = %d, %v; want 0 and the busy error", n, err)
+			}
+			if !settled("sb-next") {
+				t.Fatal("the row after the busy one was not settled in the same pass")
+			}
+			if _, err := st.Get(ctx, "sb-busy"); err != nil || st.CellHeld("sb-busy") || slices.Contains(rt.destroyIDs, "sb-busy") {
+				t.Fatalf("the busy row: err=%v held=%v destroyed=%v", err, st.CellHeld("sb-busy"), rt.destroyIDs)
+			}
+			if ids := c.assertedIDs(); len(ids) != 0 {
+				t.Fatalf("handed to the cluster: %v", ids)
+			}
+			if got := expvarMapValue(reconcileLockSkips, tc.step) - skips; got != 1 {
+				t.Fatalf("%s skips: %d, want 1", tc.step, got)
+			}
+			if got := expvarMapValue(clusterUnplacedRows, tc.outcome) - counted; got != 1 {
+				t.Fatalf("%s: %d, want the second row's 1", tc.outcome, got)
+			}
+			release()
 
-	if _, err := svc.ReplayClusterOwnership(ctx); err != nil {
-		t.Fatalf("the next replay: %v", err)
+			if _, err := svc.ReplayClusterOwnership(ctx); err != nil {
+				t.Fatalf("the next replay: %v", err)
+			}
+			if !settled("sb-busy") {
+				t.Fatal("the next replay did not settle the row that was busy")
+			}
+			if ids := c.assertedIDs(); len(ids) != 0 {
+				t.Fatalf("handed to the cluster: %v", ids)
+			}
+			if got := expvarMapValue(reconcileLockSkips, tc.step) - skips; got != 1 {
+				t.Fatalf("the next replay skipped: %d in all", got)
+			}
+			if got := expvarMapValue(clusterUnplacedRows, tc.outcome) - counted; got != 2 {
+				t.Fatalf("%s: %d after the next replay, want 2", tc.outcome, got)
+			}
+		})
 	}
-	if _, err := st.Get(ctx, "sb-deleted"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("the next replay left the deleted lifetime's row: %v", err)
+}
+
+// failingCellCluster is a remote cell whose post-delete record lookup
+// fails for the ids in lookupFails, and whose AssertOwnership fails with
+// assertErr when set.
+type failingCellCluster struct {
+	*recheckCluster
+	lookupFails map[string]error
+	assertErr   error
+}
+
+func (c *failingCellCluster) AuditACLForSandbox(ctx context.Context, id, incarnationID string) (cluster.AuditACL, bool, error) {
+	if err := c.lookupFails[id]; err != nil {
+		return cluster.AuditACL{}, false, err
 	}
-	if got := expvarMapValue(clusterUnplacedRows, unplacedDestroyedDeleted) - destroyed; got != 1 {
-		t.Fatalf("destroyed %d times, want once, on the next pass", got)
+	return c.recheckCluster.AuditACLForSandbox(ctx, id, incarnationID)
+}
+
+func (c *failingCellCluster) AssertOwnership(ctx context.Context, local []cluster.LocalSandboxState) error {
+	if c.assertErr != nil {
+		return c.assertErr
 	}
-	if got := expvarMapValue(reconcileLockSkips, lockSkipUnplacedDestroy) - skips; got != 1 {
-		t.Fatalf("the next pass counted a skip: %d in all", got)
+	return c.recheckCluster.AssertOwnership(ctx, local)
+}
+
+// syncLog is a log sink a test reads while the service may still write.
+type syncLog struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *syncLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *syncLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// TestReconcileOwnershipAfterABusyRow (#2270, review M3 and P3-2), on a
+// remote cell's Reconcile pass, with a busy row first:
+//   - the unproven recheck still runs after the replay, so a hold the cell
+//     now places here is closed in the same pass;
+//   - the replay keeps a real failure over the busy row's error, in either
+//     order, so a busy row never hides one;
+//   - a pass whose only error is the busy row logs at Info, not Warn; any
+//     real failure, AssertOwnership's included, still logs the Warn.
+func TestReconcileOwnershipAfterABusyRow(t *testing.T) {
+	lookupErr := errors.New("record lookup failed")
+	assertErr := errors.New("assert failed")
+	cases := []struct {
+		name     string
+		rows     []string // in the pass's order; sb-busy is the busy one
+		fail     error    // sb-fail's lookup error
+		assert   error    // AssertOwnership's error
+		wantErr  error    // the replay's error wraps this
+		wantBusy bool     // and also the busy error
+		wantWarn bool
+	}{
+		{name: "busy only", rows: []string{"sb-busy"}, wantErr: errLifecycleLockBusy, wantBusy: true},
+		{name: "busy, then a failed lookup", rows: []string{"sb-busy", "sb-fail"}, fail: lookupErr, wantErr: lookupErr, wantWarn: true},
+		{name: "a failed lookup, then busy", rows: []string{"sb-fail", "sb-busy"}, fail: lookupErr, wantErr: lookupErr, wantWarn: true},
+		{name: "busy, then a failed AssertOwnership", rows: []string{"sb-busy", "sb-young"}, assert: assertErr, wantErr: assertErr, wantBusy: true, wantWarn: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			// sb-held is an unproven hold the cell now places here.
+			svc, st, _, rc := newRecheckHarness(t, "sb-held")
+			rc.placeBoth(copyOf("sb-held", "self", "inc-sb-held"))
+			c := &failingCellCluster{recheckCluster: rc, lookupFails: map[string]error{"sb-fail": tc.fail}, assertErr: tc.assert}
+			svc.AttachCluster(c)
+			logs := &syncLog{}
+			svc.logger = slog.New(slog.NewTextHandler(logs, nil))
+			old := time.Now().Add(-2 * time.Hour)
+			seedReplayRow(t, st, "sb-busy", "inc-busy", old)
+			seedReplayRow(t, st, "sb-fail", "inc-fail", old)
+			// Young: inside the grace, so the replay hands it to the cluster.
+			seedReplayRow(t, st, "sb-young", "inc-young", time.Now())
+			rows := make([]*models.Sandbox, 0, len(tc.rows)+1)
+			for _, id := range append(tc.rows, "sb-held") {
+				sb, err := st.Get(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rows = append(rows, sb)
+			}
+
+			release := holdLifecycleLock(t, svc, "sb-busy")
+			returnsWhileLocked(t, release, func() error {
+				svc.reconcileLocalClusterOwnership(ctx, rows, nil)
+				return nil
+			})
+			requireHold(t, st, "sb-held", store.RestoreHoldReleased, store.RestoreHoldReleasedPlaced)
+			if st.CellHeld("sb-busy") {
+				t.Fatal("the busy row was held")
+			}
+			out := logs.String()
+			warned := strings.Contains(out, "level=WARN") && strings.Contains(out, "local ownership reconcile failed")
+			if warned != tc.wantWarn {
+				t.Fatalf("warned=%v, want %v; log:\n%s", warned, tc.wantWarn, out)
+			}
+			if !tc.wantWarn && !(strings.Contains(out, "level=INFO") && strings.Contains(out, "left sandboxes another step holds for the next pass")) {
+				t.Fatalf("a busy-only pass did not log at Info; log:\n%s", out)
+			}
+
+			// The replay's own error, the lock still held.
+			_, err := svc.assertClusterOwnership(ctx, rows, nil)
+			if !errors.Is(err, tc.wantErr) || errors.Is(err, errLifecycleLockBusy) != tc.wantBusy {
+				t.Fatalf("replay error %v: want %v, busy %v", err, tc.wantErr, tc.wantBusy)
+			}
+			release()
+		})
 	}
 }
 

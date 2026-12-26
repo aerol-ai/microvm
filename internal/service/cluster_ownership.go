@@ -33,7 +33,13 @@ func (s *Service) reconcileLocalClusterOwnership(ctx context.Context, sandboxes 
 	// the replay's result: one row's failure says nothing about the holds.
 	s.recheckUnprovenHolds(ctx)
 	if err != nil {
-		if s.logger != nil {
+		switch {
+		case s.logger == nil:
+		case onlyLockBusy(err):
+			// Not a failure: another step held these sandboxes, and the
+			// next pass settles them.
+			s.logger.Info("cluster: local ownership reconcile left sandboxes another step holds for the next pass", "error", err)
+		default:
 			s.logger.Warn("cluster: local ownership reconcile failed; will retry", "error", err)
 		}
 		return
@@ -86,8 +92,8 @@ func (s *Service) assertClusterOwnership(ctx context.Context, sandboxes []*model
 			// Decided before the row is sealed: a row that is destroyed must
 			// not get its secrets fanned out to peers again on the way out.
 			place, err := s.settleUnplacedRow(ctx, c, sb, now)
-			if err != nil && firstErr == nil {
-				firstErr = err
+			if err != nil {
+				firstErr = keepReplayErr(firstErr, err)
 			}
 			if !place {
 				continue
@@ -98,9 +104,7 @@ func (s *Service) assertClusterOwnership(ctx context.Context, sandboxes []*model
 			// One corrupt or temporarily unreadable local row must not starve
 			// ownership repair for every other sandbox on the node. Keep that row
 			// out of Raft, reconcile the safe rows, and report the failure for retry.
-			if firstErr == nil {
-				firstErr = stateErr
-			}
+			firstErr = keepReplayErr(firstErr, stateErr)
 			continue
 		}
 		states = append(states, state)

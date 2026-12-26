@@ -1,7 +1,9 @@
 package service
 
 import (
+	"errors"
 	"expvar"
+	"fmt"
 	"io"
 	"log/slog"
 	"sync"
@@ -117,5 +119,45 @@ func TestTryReconcileLock(t *testing.T) {
 	again()
 	if after := expvarMapValue(reconcileLockSkips, lockSkipUnplacedDestroy); after != before {
 		t.Fatal("the next pass counted a skip")
+	}
+}
+
+// TestKeepReplayErrAndOnlyLockBusy: the replay keeps its first error,
+// unless that is only a busy row and a real one comes; and only an error
+// made of busy rows alone, a join included, counts as busy only.
+func TestKeepReplayErrAndOnlyLockBusy(t *testing.T) {
+	busy := fmt.Errorf("ownership replay of sb-1: hold: %w", errLifecycleLockBusy)
+	busy2 := fmt.Errorf("ownership replay of sb-2: destroy: %w", errLifecycleLockBusy)
+	real1, real2 := errors.New("lookup failed"), errors.New("read failed")
+	for _, tc := range []struct {
+		name       string
+		prev, next error
+		want       error
+	}{
+		{"the first error", nil, busy, busy},
+		{"a real error replaces a busy one", busy, real1, real1},
+		{"a busy error never replaces a real one", real1, busy, real1},
+		{"the first real error stays", real1, real2, real1},
+		{"the first busy error stays", busy, busy2, busy},
+	} {
+		if got := keepReplayErr(tc.prev, tc.next); got != tc.want {
+			t.Fatalf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"a busy row", busy, true},
+		{"a real error", real1, false},
+		{"busy rows joined", errors.Join(busy, busy2), true},
+		{"a busy row joined with a real error", errors.Join(busy, real1), false},
+		{"an empty join", errors.Join(), false},
+		{"a busy row wrapped in a join, wrapped again", fmt.Errorf("pass: %w", errors.Join(busy)), true},
+	} {
+		if got := onlyLockBusy(tc.err); got != tc.want {
+			t.Fatalf("%s: %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

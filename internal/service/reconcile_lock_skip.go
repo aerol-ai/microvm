@@ -33,6 +33,32 @@ const (
 // comes back. A Reconcile pass logs it, and its next pass tries again.
 var errLifecycleLockBusy = errors.New("another step holds the sandbox's lifecycle lock; the next pass tries again")
 
+// keepReplayErr is the error the replay keeps of prev (what it kept so
+// far) and err (a row's): the first, unless the first is only a busy row
+// and err is not. So a busy row never hides a real failure from the log.
+func keepReplayErr(prev, err error) error {
+	if prev == nil || (errors.Is(prev, errLifecycleLockBusy) && !errors.Is(err, errLifecycleLockBusy)) {
+		return err
+	}
+	return prev
+}
+
+// onlyLockBusy reports whether err says nothing but that rows were left
+// for a busy lock. A join counts only if every error in it does: the
+// replay joins its kept error with AssertOwnership's.
+func onlyLockBusy(err error) bool {
+	if j, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := j.Unwrap()
+		for _, e := range errs {
+			if !onlyLockBusy(e) {
+				return false
+			}
+		}
+		return len(errs) > 0
+	}
+	return errors.Is(err, errLifecycleLockBusy)
+}
+
 // tryReconcileLock takes id's lifecycle lock for a Reconcile step only if
 // it is free. When another step holds it (a create, start, stop or delete,
 // which can take seconds), the step skips id instead of waiting, counted
