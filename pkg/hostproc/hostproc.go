@@ -392,6 +392,19 @@ func OwnsPIDNamespace() (bool, error) {
 	return first == self || strings.HasPrefix(first, strings.TrimSuffix(self, "/")+"/"), nil
 }
 
+// PIDCgroup is pid's cgroup v2 path, as /proc/<pid>/cgroup names it:
+// relative to the cgroup mount, from this process's cgroup namespace.
+func PIDCgroup(pid int) (string, error) {
+	return cgroupV2Path(filepath.Join(ProcRoot, strconv.Itoa(pid), "cgroup"))
+}
+
+// Exe is the file pid runs, as /proc/<pid>/exe names it. A file removed
+// or replaced since the start (an upgrade) has " (deleted)" after its
+// name.
+func Exe(pid int) (string, error) {
+	return os.Readlink(filepath.Join(ProcRoot, strconv.Itoa(pid), "exe"))
+}
+
 // cgroupV2Path is the path on the "0::" line of a /proc/<pid>/cgroup file.
 func cgroupV2Path(file string) (string, error) {
 	raw, err := os.ReadFile(file)
