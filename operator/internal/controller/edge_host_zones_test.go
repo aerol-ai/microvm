@@ -48,6 +48,18 @@ func TestEdgeHostZoneRiskCondition(t *testing.T) {
 			hasNot: []string{"44.200.0.0/16", "aerol-edge-1"}},
 		{name: "the shared zone alone", edit: func(co *v1.ControlOnlySpec) { co.EdgeHostZones = []string{"elb.us-east-1.amazonaws.com"} }, reason: "SharedCloudZone",
 			has: []string{"elb.us-east-1.amazonaws.com"}, hasNot: []string{"lb.bank.example.com", "point a name"}},
+		// The CRD takes any case and a trailing dot, and so do the
+		// servers: the condition must see the zone they see (review P3-1
+		// on #2282).
+		{name: "the shared zone in upper case", edit: func(co *v1.ControlOnlySpec) { co.EdgeHostZones = []string{"ELB.US-EAST-1.AMAZONAWS.COM"} }, reason: "SharedCloudZone",
+			has: []string{"elb.us-east-1.amazonaws.com,", "allowSharedCloudZone"}, hasNot: []string{"ELB.", "point a name"}},
+		{name: "the shared zone with a trailing dot", edit: func(co *v1.ControlOnlySpec) { co.EdgeHostZones = []string{"elb.us-east-1.amazonaws.com."} }, reason: "SharedCloudZone",
+			has: []string{"elb.us-east-1.amazonaws.com,", "allowSharedCloudZone"}, hasNot: []string{"amazonaws.com.", "point a name"}},
+		{name: "the customer's own zone with a trailing dot", edit: func(co *v1.ControlOnlySpec) {
+			co.EdgeHostZones, co.AllowSharedCloudZone = []string{"edge.example.com."}, false
+		}, reason: "OwnZone", has: []string{"edge.example.com:"}, hasNot: []string{"example.com.", "allowSharedCloudZone"}},
+		{name: "the customer's own zone in mixed case", edit: func(co *v1.ControlOnlySpec) { co.EdgeHostZones = []string{"LB.Bank.Example.COM"} },
+			reason: "OwnZone", has: []string{"lb.bank.example.com:"}, hasNot: []string{"LB.Bank"}},
 		{name: "the customer's own zone alone", edit: func(co *v1.ControlOnlySpec) {
 			co.EdgeHostZones, co.AllowSharedCloudZone = []string{"lb.bank.example.com"}, false
 		}, reason: "OwnZone", has: []string{"lb.bank.example.com", "point the name somewhere else"}, hasNot: []string{"elb.us-east-1", "allowSharedCloudZone"}},

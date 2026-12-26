@@ -481,7 +481,12 @@ const CondEdgeHostZoneRisk = "EdgeHostZoneRisk"
 func (r *ClusterReconciler) syncEdgeHostZoneRisk(c *v1.AerolCluster) {
 	var shared, own []string
 	if controlOnly(c) {
-		shared, own = edgedns.SplitHostZones(c.Spec.Orchestrator.ControlOnly.EdgeHostZones)
+		// The zones as the servers read them: the spec may say
+		// "ELB.us-east-1.amazonaws.com." (the CRD has no pattern), which
+		// the check takes but which no zone kind matches as written. The
+		// spec passed checkEdgeSettings, so the parse cannot fail.
+		zones, _ := edgedns.ParseHostZones("", strings.Join(c.Spec.Orchestrator.ControlOnly.EdgeHostZones, ","))
+		shared, own = edgedns.SplitHostZones(zones)
 	}
 	switch {
 	case len(shared) > 0:
