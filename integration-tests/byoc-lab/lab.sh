@@ -427,28 +427,34 @@ load_images() {
 }
 
 # check_owner <cluster>: stops the run when that cluster exists and this
-# state folder did not make it. up runs it for both cells before the
-# build, so a refusal costs seconds, not a build.
+# state folder did not make it, or its owner id cannot be read. up runs it
+# for both cells before the build, so a refusal costs seconds, not a
+# build.
 check_owner() {
   local mine theirs
   kind get clusters 2>/dev/null | grep -qx "$1" || return 0
   mine="$(cat "$sd/owner-id" 2>/dev/null || true)"
-  theirs="$(owner_of "$1")"
+  theirs="$(owner_of "$1")" ||
+    die "could not read the owner id of kind cluster $1 (its API did not answer, for example just after Docker restarted): try again in a minute"
   [[ -n "$mine" && "$theirs" == "$mine" ]] ||
     die "a kind cluster named $1 already exists, and this state folder ($sd${mine:+, owner id $mine}) did not make it: $([[ -n "$theirs" ]] && echo "the state folder with owner id $theirs did (its owner-id file holds it)" || echo "it carries no owner id"). Run down from that state folder, or kind delete cluster --name $1, then up again"
 }
 
 # owner_of <cluster>: the owner id its control-plane node carries (label
-# byoc-lab-owner, set by make_cluster); empty when it has none or its API
-# does not answer. Read with a kubeconfig of its own, so a refused cluster
-# never replaces this folder's.
+# byoc-lab-owner, set by make_cluster); empty when it has none. Fails when
+# the label cannot be read (the cluster's API does not answer, or its node
+# is stopped): an unread id is never taken for "none", which down would
+# take as leave to delete another run's cluster. Read with a kubeconfig
+# of its own, so a refused cluster never replaces this folder's.
 owner_of() {
-  local kc="$sd/kubeconfig-$1.owner" id=""
-  if kind get kubeconfig --name "$1" >"$kc" 2>/dev/null; then
+  local kc="$sd/kubeconfig-$1.owner" id="" ok=0
+  if kind get kubeconfig --name "$1" >"$kc" 2>/dev/null &&
     id="$(kubectl --kubeconfig "$kc" --context "kind-$1" --request-timeout=10s get node "$1-control-plane" \
-      -o go-template='{{index .metadata.labels "byoc-lab-owner"}}' 2>/dev/null || true)"
+      -o go-template='{{index .metadata.labels "byoc-lab-owner"}}' 2>/dev/null)"; then
+    ok=1
   fi
   rm -f "$kc"
+  ((ok)) || return 1
   [[ "$id" == "<no value>" ]] && id=""
   echo "$id"
 }
@@ -1799,6 +1805,9 @@ vars() {
   auth "$1" || return 0
   "$k" -n "${3:-$NS}" port-forward "pod/$2" "$port_vars:21212" >/dev/null 2>&1 &
   pid=$!
+  # In pf.pids, so a run stopped here does not leave it on port_vars, where
+  # the next up's ports_free would find it.
+  echo "$pid" >>"$sd/pf.pids"
   for i in $(seq 1 20); do
     curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$port_vars/ready" && break
     sleep 0.5
@@ -1806,6 +1815,7 @@ vars() {
   out="$(curl -s --max-time 10 -H "@$sd/auth-$1" "http://127.0.0.1:$port_vars/debug/vars" || true)"
   kill "$pid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
+  pf_forget "$pid"
   printf '%s' "$out"
 }
 
@@ -2890,17 +2900,22 @@ agent_back() {
 }
 
 # down: both kind clusters and the forwarders, but only what this state
-# folder made: a cluster whose owner id is another folder's is kept, and
-# so are the forwarders when cell A is (they are A's run's). A cluster
-# with no owner id (made before the lab kept one, or whose API does not
-# answer) goes, as it always did.
+# folder made: a cluster whose owner id is another folder's, or cannot be
+# read, is kept, and so are the forwarders when cell A is (they are A's
+# run's). Several runs share one machine, so down never deletes a cluster
+# it cannot show is this folder's. A cluster with no owner id (made
+# before the lab kept one) goes, as it always did.
 down() {
   local c n mine theirs keep_a=0
   mine="$(cat "$sd/owner-id" 2>/dev/null || true)"
   rm -f "$sd/auth-a" "$sd/auth-b" "$sd/auth-b.new" "$sd/podcut-sandboxes"
   for c in "$A" "$B"; do
     kind get clusters 2>/dev/null | grep -qx "$c" || continue
-    theirs="$(owner_of "$c")"
+    if ! theirs="$(owner_of "$c")"; then
+      echo "lab.sh: kept kind cluster $c: could not read its owner id (its API did not answer). Run down again in a minute; if it is this folder's and its API never answers, kind delete cluster --name $c" >&2
+      [[ "$c" == "$A" ]] && keep_a=1
+      continue
+    fi
     if [[ -n "$theirs" && "$theirs" != "$mine" ]]; then
       echo "lab.sh: kept kind cluster $c: the state folder with owner id $theirs made it, not this one ($sd)" >&2
       [[ "$c" == "$A" ]] && keep_a=1

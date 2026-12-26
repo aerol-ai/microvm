@@ -63,7 +63,10 @@ makes carry that id on their control-plane node (label
 `byoc-lab-owner`). `up` uses a cluster that already exists only when it
 has this folder's id. `down` deletes only this folder's clusters, and a
 cluster with no id (made by an older lab). So a second state folder
-never works on the first one's clusters. `up` also stops before it
+never works on the first one's clusters. When the lab cannot read a
+cluster's id (its API does not answer, for example just after Docker
+restarts), `up` stops and asks you to try again, and `down` keeps the
+cluster. `up` also stops before it
 builds anything when another process listens on one of the lab's ports
 (`BYOC_LAB_PORT_A`, `_B`, `_EDGE`, `_VARS`, `_DEX`, `_POD`), and names
 the port.

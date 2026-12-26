@@ -30,7 +30,8 @@ func byocLabScript(t *testing.T) string {
 //	kind get clusters      $KIND_CLUSTERS, one per line
 //	kind get nodes         $KIND_NODES, one per line
 //	kind get kubeconfig    a kubeconfig that names nothing real
-//	kubectl get node ...   $OWNER_LABEL, or "<no value>" when unset
+//	kubectl get node ...   $OWNER_LABEL, or "<no value>" when unset;
+//	                       fails when $KUBECTL_FAIL is set (no API)
 //	docker buildx inspect  Name and Driver: the builder named (or
 //	                       $BX_CURRENT), its driver from $BX_DRIVER_<name>
 //	docker image inspect   not found
@@ -52,7 +53,7 @@ case "$1 $2" in
 esac
 exit 0`,
 		"kubectl": `echo "kubectl $*" >> "$STUB_LOG"
-case " $* " in *" get node "*) echo "${OWNER_LABEL:-<no value>}" ;; esac
+case " $* " in *" get node "*) [ -z "${KUBECTL_FAIL:-}" ] || exit 1; echo "${OWNER_LABEL:-<no value>}" ;; esac
 exit 0`,
 		"docker": `echo "docker $*" >> "$STUB_LOG"
 case "$1 $2" in
@@ -202,11 +203,19 @@ func TestByocLabStopsOnlyItsOwnPortForwards(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() })
+		// Wait for exec -a to give it its name: a loaded machine can take
+		// a while to run it.
+		pid := strconv.Itoa(cmd.Process.Pid)
+		if !waitFor(30*time.Second, func() bool {
+			out, _ := exec.Command("ps", "-p", pid, "-o", "command=").Output()
+			return strings.HasPrefix(string(out), name)
+		}) {
+			t.Fatalf("%s never took its name", name)
+		}
 		return cmd
 	}
 	stranger := start("some-other-program")
 	forward := start("kubectl -n aerolvm-system port-forward svc/aerolvm-api 31521:21212")
-	time.Sleep(200 * time.Millisecond)
 	sd := t.TempDir()
 	pids := strconv.Itoa(stranger.Process.Pid) + "\n" + strconv.Itoa(forward.Process.Pid) + "\n"
 	if err := os.WriteFile(filepath.Join(sd, "pf.pids"), []byte(pids), 0o644); err != nil {
@@ -224,29 +233,27 @@ func TestByocLabStopsOnlyItsOwnPortForwards(t *testing.T) {
 	}
 	child, _ := strconv.Atoi(m[1])
 	t.Cleanup(func() { _ = syscall.Kill(child, syscall.SIGKILL) })
-	childGone := false
-	for i := 0; i < 50 && !childGone; i++ {
-		childGone = syscall.Kill(child, 0) != nil
-		time.Sleep(100 * time.Millisecond)
-	}
-	if !childGone {
+	// The orphaned child is reaped by init, so signal 0 fails once it is
+	// gone. Polled to a deadline: a loaded machine reaps late.
+	if !waitFor(30*time.Second, func() bool { return syscall.Kill(child, 0) != nil }) {
 		t.Error("the trap left a port-forward the shell itself started running")
 	}
 	done := make(chan error, 1)
 	go func() { _, err := forward.Process.Wait(); done <- err }()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Error("the trap left the lab's own port-forward running")
 	}
 	// A killed child stays a zombie until waited for, and a zombie still
-	// takes signal 0: so wait for it, a while.
+	// takes signal 0: so wait for it. The trap has run by now, so a
+	// signal it sent has arrived; the wait only lets Wait see it.
 	strangerEnded := make(chan struct{})
 	go func() { _, _ = stranger.Process.Wait(); close(strangerEnded) }()
 	select {
 	case <-strangerEnded:
 		t.Error("the trap signalled a process that is not a port-forward")
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Second):
 	}
 	if got := readLog(t, filepath.Join(sd, "pf.pids")); got != "" {
 		t.Errorf("pf.pids after the trap: %q", got)
@@ -261,6 +268,29 @@ func TestByocLabStopsOnlyItsOwnPortForwards(t *testing.T) {
 	}
 	if got := readLog(t, filepath.Join(sd, "after")); got != "4000001\n4000003\n" {
 		t.Errorf("pf.pids after pod_done = %q, want its PID gone and the others kept", got)
+	}
+}
+
+// vars' own port-forward is in pf.pids while it runs, so a run stopped
+// inside vars does not leave it on port_vars (where the next up's
+// ports_free would stop), and leaves pf.pids when vars ends it.
+func TestByocLabVarsRecordsItsForward(t *testing.T) {
+	env, _ := byocLabEnv(t)
+	sd := t.TempDir()
+	out, code := byocLab(t, env, sd, `
+auth() { :; }
+kb() { exec sleep 30; }
+curl() { cp "$sd/pf.pids" "$sd/during"; }
+vars b pod-x
+echo "after=$(tr '\n' ' ' <"$sd/pf.pids")."`)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if during := strings.TrimSpace(readLog(t, filepath.Join(sd, "during"))); !regexp.MustCompile(`^\d+$`).MatchString(during) {
+		t.Errorf("pf.pids while vars ran = %q, want its port-forward's PID", during)
+	}
+	if !strings.Contains(out, "after=.") {
+		t.Errorf("vars left its PID in pf.pids: %s", out)
 	}
 }
 
@@ -301,36 +331,48 @@ pod_done`)
 // one of the lab's ports, and names that port.
 func TestByocLabPortsFree(t *testing.T) {
 	names := []string{"A", "B", "EDGE", "VARS", "DEX", "POD"}
-	for _, taken := range append([]string{""}, names...) {
+	taken := regexp.MustCompile(`port (\d+) on 127\.0\.0\.1 is already taken`)
+	for _, take := range append([]string{""}, names...) {
 		name := "all free"
-		if taken != "" {
-			name = taken + " taken"
+		if take != "" {
+			name = take + " taken"
 		}
 		t.Run(name, func(t *testing.T) {
-			var extra []string
-			takenPort := 0
-			for _, n := range names {
-				p := freePort(t)
-				if n == taken {
-					l, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(p))
-					if err != nil {
-						t.Fatal(err)
+			// A free port is one freePort let go of, and on a busy machine
+			// another process can take it before ports_free looks. A row
+			// that finds a port taken that it did not take runs again with
+			// new ports, up to three times.
+			for attempt := 1; ; attempt++ {
+				var extra []string
+				takenPort := 0
+				for _, n := range names {
+					p := freePort(t)
+					if n == take {
+						l, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(p))
+						if err != nil {
+							t.Fatal(err)
+						}
+						t.Cleanup(func() { l.Close() })
+						takenPort = p
 					}
-					t.Cleanup(func() { l.Close() })
-					takenPort = p
+					extra = append(extra, "BYOC_LAB_PORT_"+n+"="+strconv.Itoa(p))
 				}
-				extra = append(extra, "BYOC_LAB_PORT_"+n+"="+strconv.Itoa(p))
-			}
-			env, _ := byocLabEnv(t, extra...)
-			out, code := byocLab(t, env, t.TempDir(), `ports_free; echo ports-ok`)
-			if taken == "" {
-				if code != 0 || !strings.Contains(out, "ports-ok") {
-					t.Fatalf("free ports refused: exit %d %s", code, out)
+				env, _ := byocLabEnv(t, extra...)
+				out, code := byocLab(t, env, t.TempDir(), `ports_free; echo ports-ok`)
+				if m := taken.FindStringSubmatch(out); m != nil && m[1] != strconv.Itoa(takenPort) && attempt < 3 {
+					t.Logf("attempt %d: port %s was taken by another process; again with new ports", attempt, m[1])
+					continue
+				}
+				if take == "" {
+					if code != 0 || !strings.Contains(out, "ports-ok") {
+						t.Fatalf("free ports refused: exit %d %s", code, out)
+					}
+					return
+				}
+				if code == 0 || !strings.Contains(out, "port "+strconv.Itoa(takenPort)+" on 127.0.0.1 is already taken") {
+					t.Fatalf("a taken port %d (%s) was not refused: exit %d %s", takenPort, take, code, out)
 				}
 				return
-			}
-			if code == 0 || !strings.Contains(out, "port "+strconv.Itoa(takenPort)+" on 127.0.0.1 is already taken") {
-				t.Fatalf("a taken port %d (%s) was not refused: exit %d %s", takenPort, taken, code, out)
 			}
 		})
 	}
@@ -364,6 +406,104 @@ func TestByocLabBuildxBuilder(t *testing.T) {
 				t.Fatalf("exit %d %q, want builder=%s", code, out, tc.want)
 			}
 		})
+	}
+}
+
+// m and j: build_images hands k8s-dev.sh the builder buildx_builder chose
+// and the mirror's frontend, and builds nothing when no builder fits. A
+// stand-in k8s-dev.sh under a stand-in ROOT prints what it was given.
+func TestByocLabBuildImagesHandsOn(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		env     []string
+		builder string // "" when the run must stop before the build
+	}{
+		{"a docker-container builder in use: default goes to the build", []string{"BX_CURRENT=ctr", "BX_DRIVER_ctr=docker-container", "BX_DRIVER_default=docker"}, "default"},
+		{"the current builder fits: it goes to the build", []string{"BX_CURRENT=desktop", "BX_DRIVER_desktop=docker"}, "desktop"},
+		{"no docker-driver builder: no build", []string{"BX_CURRENT=ctr", "BX_DRIVER_ctr=docker-container", "BX_DRIVER_default=docker-container"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(root, "scripts"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			stub := `#!/bin/sh
+echo "k8s-dev BUILDX_BUILDER=$BUILDX_BUILDER AEROL_BUILDKIT_SYNTAX=$AEROL_BUILDKIT_SYNTAX AEROL_K8S_BUILD_ONLY=$AEROL_K8S_BUILD_ONLY AEROL_K8S_VERSION=$AEROL_K8S_VERSION"
+`
+			if err := os.WriteFile(filepath.Join(root, "scripts", "k8s-dev.sh"), []byte(stub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			env, _ := byocLabEnv(t, tc.env...)
+			out, code := byocLab(t, env, t.TempDir(), `local_base() { :; }; ROOT="$2"; build_images v9.9.9`, root)
+			if tc.builder == "" {
+				if code == 0 || strings.Contains(out, "k8s-dev ") {
+					t.Fatalf("built with no docker-driver builder: exit %d %s", code, out)
+				}
+				return
+			}
+			want := "k8s-dev BUILDX_BUILDER=" + tc.builder +
+				" AEROL_BUILDKIT_SYNTAX=mirror.gcr.io/docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183" +
+				" AEROL_K8S_BUILD_ONLY=1 AEROL_K8S_VERSION=v9.9.9"
+			if code != 0 || !strings.Contains(out, want) {
+				t.Fatalf("exit %d:\n%s\nwant %q", code, out, want)
+			}
+		})
+	}
+}
+
+// lab.sh sourced with a state folder and no step defines its functions and
+// runs nothing, so the tests here can call them. Run as a script, it still
+// wants a state folder and a step.
+func TestByocLabSourcedRunsNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		args  []string // after the script
+		run   bool     // run as a script, not sourced
+		usage bool
+	}{
+		{name: "sourced with a state folder", args: []string{"STATE"}},
+		{name: "run with a state folder and no step", args: []string{"STATE"}, run: true, usage: true},
+		{name: "run with nothing", run: true, usage: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, log := byocLabEnv(t)
+			sd := t.TempDir()
+			var args []string
+			for _, a := range tc.args {
+				args = append(args, strings.ReplaceAll(a, "STATE", sd))
+			}
+			var cmd *exec.Cmd
+			if tc.run {
+				cmd = exec.Command("bash", append([]string{byocLabScript(t)}, args...)...)
+			} else {
+				cmd = exec.Command("bash", append([]string{"-c", `source "$0" "$@"; echo sourced-ok`, byocLabScript(t)}, args...)...)
+			}
+			cmd.Env = env
+			out, _ := cmd.CombinedOutput()
+			code := cmd.ProcessState.ExitCode()
+			if tc.usage {
+				if code != 2 || !strings.Contains(string(out), "lab.sh: the BYOC split on one machine") {
+					t.Fatalf("exit %d, want the usage and exit 2:\n%s", code, out)
+				}
+			} else if code != 0 || !strings.Contains(string(out), "sourced-ok") {
+				t.Fatalf("exit %d:\n%s", code, out)
+			}
+			if calls := readLog(t, log); calls != "" {
+				t.Fatalf("called tools:\n%s", calls)
+			}
+		})
+	}
+}
+
+// waitFor polls cond until it holds or d passes.
+func waitFor(d time.Duration, cond func() bool) bool {
+	for end := time.Now().Add(d); ; time.Sleep(50 * time.Millisecond) {
+		if cond() {
+			return true
+		}
+		if time.Now().After(end) {
+			return false
+		}
 	}
 }
 
@@ -455,7 +595,9 @@ func TestByocLabDockerfileFrontendIsLabOnly(t *testing.T) {
 // n: each cluster carries the owner id of the state folder that made it.
 // up uses an existing cluster only when its id is this folder's, and down
 // deletes only this folder's clusters (and one with no id, made before
-// the lab kept one); the forwarders stay with cell A's run.
+// the lab kept one); the forwarders stay with cell A's run. An id that
+// cannot be read (the API does not answer) is never taken for "no id":
+// up says to try again, and down keeps the cluster, whoever made it.
 func TestByocLabClusterOwner(t *testing.T) {
 	const name = "aerolvm-byoc-a"
 	for _, tc := range []struct {
@@ -468,6 +610,7 @@ func TestByocLabClusterOwner(t *testing.T) {
 		reused   bool
 		deleted  bool
 		edgeGone bool
+		noAPI    bool // the cluster's API does not answer
 	}{
 		{name: "no cluster: made, with a new owner id", created: true},
 		{name: "no cluster, an id already: made with it", mine: "1111222233334444", created: true},
@@ -475,11 +618,17 @@ func TestByocLabClusterOwner(t *testing.T) {
 		{name: "another folder's cluster: refused and kept", exists: true, mine: "1111222233334444", label: "9999888877776666", refused: "the state folder with owner id 9999888877776666 did"},
 		{name: "a folder with no id: refused and kept", exists: true, label: "9999888877776666", refused: "the state folder with owner id 9999888877776666 did"},
 		{name: "a cluster with no id: refused by up, deleted by down", exists: true, mine: "1111222233334444", refused: "it carries no owner id", deleted: true, edgeGone: true},
+		{name: "no id in the folder nor on the cluster: refused by up, deleted by down", exists: true, refused: "it carries no owner id", deleted: true, edgeGone: true},
+		{name: "this folder's cluster, its API not answering: try again, and down keeps it", exists: true, mine: "1111222233334444", label: "1111222233334444", noAPI: true, refused: "could not read the owner id of kind cluster " + name},
+		{name: "another folder's cluster, its API not answering: refused and kept", exists: true, mine: "1111222233334444", label: "9999888877776666", noAPI: true, refused: "could not read the owner id of kind cluster " + name},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			extra := []string{"OWNER_LABEL=" + tc.label}
 			if tc.exists {
 				extra = append(extra, "KIND_CLUSTERS="+name)
+			}
+			if tc.noAPI {
+				extra = append(extra, "KUBECTL_FAIL=1")
 			}
 			env, log := byocLabEnv(t, extra...)
 			sd := t.TempDir()
@@ -493,7 +642,7 @@ func TestByocLabClusterOwner(t *testing.T) {
 			_, kcErr := os.Stat(filepath.Join(sd, "kubeconfig-"+name))
 			switch {
 			case tc.refused != "":
-				if code == 0 || !strings.Contains(out, tc.refused) || !strings.Contains(out, sd) {
+				if code == 0 || !strings.Contains(out, tc.refused) || !tc.noAPI && !strings.Contains(out, sd) {
 					t.Fatalf("up used a cluster another run made: exit %d %s", code, out)
 				}
 				if kcErr == nil || strings.Contains(calls, "create cluster") {
@@ -521,8 +670,12 @@ func TestByocLabClusterOwner(t *testing.T) {
 			if err := os.WriteFile(log, nil, 0o644); err != nil {
 				t.Fatal(err)
 			}
-			if out, code := byocLab(t, env, sd, `down`); code != 0 {
+			out, code = byocLab(t, env, sd, `down`)
+			if code != 0 {
 				t.Fatalf("down: exit %d %s", code, out)
+			}
+			if tc.noAPI && !strings.Contains(out, "kept kind cluster "+name+": could not read its owner id") {
+				t.Errorf("down kept a cluster it could not read without saying why:\n%s", out)
 			}
 			calls = readLog(t, log)
 			if got := strings.Contains(calls, "kind delete cluster --name "+name); got != tc.deleted {
@@ -546,6 +699,7 @@ func TestByocLabCutAndPodcutSandboxesAreTheirMakers(t *testing.T) {
 		body     string
 		cutOff   bool
 		deletes  []string
+		bounded  bool   // each delete bounded at 20 s (the trap's: a cut-off A must not hold the exit)
 		kept     string // in the output or lab.txt
 		filesGo  bool   // cut.on and podcut-sandboxes gone after
 		fileKept bool
@@ -555,7 +709,7 @@ func TestByocLabCutAndPodcutSandboxesAreTheirMakers(t *testing.T) {
 		{name: "its own cut: taken off",
 			body: `node_ip() { echo 172.18.0.9; }; cut_on reject`, cutOff: true, filesGo: true},
 		{name: "its own sandboxes, a signal mid-podcut: deleted",
-			body: `podcut_ids="sb-1 sb-2"; echo "$podcut_ids" >"$sd/podcut-sandboxes"; kill -TERM $$`, deletes: []string{"sb-1", "sb-2"}, filesGo: true},
+			body: `podcut_ids="sb-1 sb-2"; echo "$podcut_ids" >"$sd/podcut-sandboxes"; kill -TERM $$`, deletes: []string{"sb-1", "sb-2"}, bounded: true, filesGo: true},
 		{name: "its own sandboxes with BYOC_LAB_KEEP=1: kept",
 			keep: true, body: `podcut_ids="sb-1 sb-2"; echo "$podcut_ids" >"$sd/podcut-sandboxes"`, kept: "kept podcut's sandboxes (sb-1 sb-2)", fileKept: true},
 		{name: "podcut's end: deleted",
@@ -570,7 +724,7 @@ func TestByocLabCutAndPodcutSandboxesAreTheirMakers(t *testing.T) {
 			}
 			env, log := byocLabEnv(t, extra...)
 			sd := t.TempDir()
-			out, _ := byocLab(t, env, sd, `api() { echo "api $*" >>"$STUB_LOG"; }
+			out, _ := byocLab(t, env, sd, `api() { echo "api $*" >>"$STUB_LOG"; [[ -z "${api_max:-}" ]] || echo "api_max=$api_max" >>"$STUB_LOG"; }
 stop_forwards() { echo stop_forwards >>"$STUB_LOG"; }
 `+tc.body)
 			calls := readLog(t, log)
@@ -590,6 +744,9 @@ stop_forwards() { echo stop_forwards >>"$STUB_LOG"; }
 			}
 			if strings.Join(deleted, " ") != strings.Join(tc.deletes, " ") {
 				t.Errorf("deleted %v, want %v:\n%s", deleted, tc.deletes, calls)
+			}
+			if tc.bounded && strings.Count(calls, "api_max=20\n") != len(tc.deletes) {
+				t.Errorf("the trap's deletes are not each bounded at 20 s:\n%s", calls)
 			}
 			if tc.kept != "" && !strings.Contains(out+readLog(t, filepath.Join(sd, "lab.txt")), tc.kept) {
 				t.Errorf("no %q in:\n%s", tc.kept, out)
