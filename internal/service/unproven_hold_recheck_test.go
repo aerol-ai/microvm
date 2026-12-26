@@ -367,6 +367,47 @@ func TestClosePlacedUnprovenHoldRechecksUnderTheLock(t *testing.T) {
 	}
 }
 
+// TestClosePlacedUnprovenHoldLeavesAHoldGivenAnotherReason is #2296: the
+// release pass writes a hold's reason with no lifecycle lock
+// (SetRestoreHoldReasons). A write that lands after the close's re-read
+// under the lock and before its release leaves the hold open, held, with
+// the new reason, and counts no placed_same_incarnation release. The next
+// close leaves it too: it is no longer an unproven hold.
+func TestClosePlacedUnprovenHoldLeavesAHoldGivenAnotherReason(t *testing.T) {
+	for _, reason := range []string{store.RestoreHoldPending, store.RestoreHoldUnplaced, store.RestoreHoldPlacedElsewhere} {
+		t.Run(reason, func(t *testing.T) {
+			ctx := context.Background()
+			svc, st, rt, c := newRecheckHarness(t, "sb-1")
+			hold := store.RestoreHold{SandboxID: "sb-1", IncarnationID: "inc-sb-1"}
+			here := copyOf("sb-1", "self", "inc-sb-1")
+			before := expvarMapValue(restoreHoldsReleased, store.RestoreHoldReleasedPlaced)
+			c.onSelf = func() {
+				if err := st.SetRestoreHoldReasons(ctx, genB, map[string]string{"sb-1": reason}); err != nil {
+					t.Error(err)
+				}
+			}
+			if done, err := svc.closePlacedUnprovenHold(ctx, genB, hold, here); done || err != nil {
+				t.Fatalf("a reason written after the re-read: done=%v err=%v", done, err)
+			}
+			c.onSelf = nil
+			requireHold(t, st, "sb-1", store.RestoreHoldOpen, reason)
+			if !st.CellHeld("sb-1") {
+				t.Fatal("the hold is open, but the guard lets the row go")
+			}
+			if got := expvarMapValue(restoreHoldsReleased, store.RestoreHoldReleasedPlaced) - before; got != 0 {
+				t.Fatalf("a close that ended nothing counted %d", got)
+			}
+			if done, err := svc.closePlacedUnprovenHold(ctx, genB, hold, here); done || err != nil {
+				t.Fatalf("the next close: done=%v err=%v", done, err)
+			}
+			requireHold(t, st, "sb-1", store.RestoreHoldOpen, reason)
+			if _, err := st.Get(ctx, "sb-1"); err != nil || len(rt.destroyIDs) != 0 {
+				t.Fatalf("the close destroyed: row %v, runtime %v", err, rt.destroyIDs)
+			}
+		})
+	}
+}
+
 // TestRecheckUnprovenHoldsRereadsAfterTheStrictRead is why the strict read
 // may run before the lock (#2271): a step that lands after the batch's
 // strict read and before the close takes the lock leaves the hold as that
