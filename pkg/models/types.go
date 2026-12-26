@@ -81,7 +81,9 @@ const (
 	// (lifecycle.destroyAfterExitFor). ExitCode is set.
 	StatusReasonProgramExited = "program_exited"
 	// StatusReasonFailover: the sandbox was recreated on another node after
-	// its owner node failed; its in-memory state did not survive.
+	// its owner node failed; its in-memory state did not survive. In pod
+	// mode it is also a sandbox its own node started again, fresh from its
+	// image, after its pod's lease ended it while the node was cut off.
 	StatusReasonFailover = "failover"
 	// StatusReasonRestarted: lifecycle.restartOnFailure started the sandbox
 	// again after a crash or an out-of-memory kill. ExitCode is the exit

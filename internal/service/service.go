@@ -4733,6 +4733,13 @@ const (
 	// Two causes for the node's work for now; one shared cause is a listed
 	// follow-up.
 	startForFormatConversion
+	// startForLeaseRestart is a pod-mode worker's start of a sandbox its
+	// pod lease ended, once the leader proves the worker still owns it
+	// (ownership_lease_restart.go). It keeps LastActiveAt, and a failed
+	// one leaves the row stopped with its reason, so a later read tries
+	// again: the sandbox was running when its worker lost touch, and an
+	// error row would need a person.
+	startForLeaseRestart
 )
 
 // tenantActivity reports whether the start is the tenant's own doing,
@@ -4780,6 +4787,9 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	}
 	// Read before anything below changes the row in memory.
 	failStatus := s.failedStartStatus(sandbox)
+	if cause == startForLeaseRestart {
+		failStatus = models.SandboxStatusStopped
+	}
 	// A start of a sandbox whose row says started did not begin its run:
 	// the start API takes any status (a retry, the second of two
 	// concurrent calls), and every runtime answers a start of a running
@@ -4979,6 +4989,11 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	answered := sandbox.StatusReason
 	sandbox.StatusReason = ""
 	sandbox.ExitCode = nil
+	if cause == startForLeaseRestart {
+		// It runs as a recreate on another worker would have made it:
+		// fresh from its image, its programs and files gone.
+		sandbox.StatusReason = models.StatusReasonFailover
+	}
 	// It also clears the error of a start that failed before (the store
 	// writes last_error with every write): a stopped row with last_error is
 	// how a failed start shows (start_failure.go), and a started one must
@@ -5180,6 +5195,8 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	switch cause {
 	case startForRestart:
 		recordSandboxStart(startKindRestarted)
+	case startForLeaseRestart:
+		recordSandboxStart(startKindFailover)
 	case startForUpgradeFlush:
 		recordSandboxStart(startKindUpgradeFlush)
 	case startForFormatConversion:

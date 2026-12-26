@@ -193,15 +193,18 @@ func (b *specBootingFC) Start(ctx context.Context, ref string) (*models.SandboxR
 // start, since its stop snapshot is one the node cannot load). Each goes
 // through startSandboxLocked, which sets the start spec; nothing else in
 // the package starts a runtime. A new caller fails this test until it is
-// listed, so it is checked to need nothing more.
+// listed, so it is checked to need nothing more. A pod-mode lease restart
+// (#2241) is one more: a kubepod sandbox, started from its kept pod spec as
+// a restart on failure is, with no snapshot or VM spec to carry.
 var reviewedStartSandboxLockedCallers = map[string]int{
-	"Service.StartSandbox":     1,
-	"Service.ResumeSandbox":    1,
-	"Service.wakeSandbox":      2,
-	"Service.restartIfDue":     1,
-	"Service.resumeLapsedMove": 1,
-	"Service.StartMoved":       1,
-	"Service.convertSteps":     1,
+	"Service.StartSandbox":      1,
+	"Service.ResumeSandbox":     1,
+	"Service.wakeSandbox":       2,
+	"Service.restartIfDue":      1,
+	"Service.resumeLapsedMove":  1,
+	"Service.StartMoved":        1,
+	"Service.convertSteps":      1,
+	"Service.restartLeaseEnded": 1,
 }
 
 // Only startSandboxLocked starts a runtime, so every start carries the

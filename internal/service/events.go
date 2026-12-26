@@ -332,8 +332,17 @@ func (s *Service) markSandboxStopped(ctx context.Context, sandbox *models.Sandbo
 	// anything else is named from the exit. Docker's stop event follows its
 	// die and finds the row already stopped, so the store keeps the die's
 	// reason (the store writes a reason only with a status change).
+	// A pod that ended itself because its lease ran out did not crash: its
+	// worker lost the control plane for longer than the lease. Its own
+	// reason, so the worker starts it again once the leader proves the
+	// sandbox is still its own (ownership_lease_restart.go), and the user
+	// does not read it as their program's failure.
+	leaseEnded := mode == stopModeInvoluntary && podLeaseEndEvent(sandbox, event)
 	if mode == stopModeInvoluntary {
 		sandbox.StatusReason, sandbox.ExitCode = stopReasonForExit(oomKilled, event.ExitCode)
+		if leaseEnded {
+			sandbox.StatusReason = statusReasonOwnershipLeaseExpired
+		}
 	} else {
 		sandbox.StatusReason, sandbox.ExitCode = reason, nil
 	}
@@ -350,6 +359,9 @@ func (s *Service) markSandboxStopped(ctx context.Context, sandbox *models.Sandbo
 	}
 	if oomKilled {
 		sandbox.LastError = "container killed by OOM"
+	} else if leaseEnded {
+		sandbox.LastError = podLeaseEndError
+		podLeaseEndsTotal.Add(1)
 	} else if event.Action == "die" && event.ExitCode != 0 {
 		sandbox.LastError = fmt.Sprintf("container exited with code %d", event.ExitCode)
 	}

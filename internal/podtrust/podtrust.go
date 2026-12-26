@@ -67,6 +67,15 @@ const (
 	// ownership lease); anything past this is a mistake, refused on both
 	// sides.
 	MaxLease = time.Hour
+	// LeaseEndExitCode is toolboxd's exit code when its lease runs out
+	// (EX_TEMPFAIL), and LeaseEndMessage the termination message it writes
+	// then. The worker reads both off the ended pod to tell a lease end from
+	// the sandbox's own exit: it starts a lease end again once the leader
+	// proves it still owns the sandbox (internal/service
+	// ownership_lease_restart.go), never a crash.
+	LeaseEndExitCode = 75
+	LeaseEndReason   = "the worker's lease ran out"
+	LeaseEndMessage  = "aerolvm: " + LeaseEndReason
 
 	// TokenAudience is the audience of the service-account token the pod
 	// proves itself with: a token for any other audience is refused.

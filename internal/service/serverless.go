@@ -218,6 +218,10 @@ func (s *Service) stopSandboxLocked(ctx context.Context, id string, mode stopMod
 	// user's stop makes it theirs, and no later conversion starts it
 	// (snapshot_convert.go).
 	conversionStopped := alreadyStopped && sandbox.StatusReason == models.StatusReasonFormatConversion
+	// A sandbox its pod lease stopped is started again once its worker is
+	// back in touch (ownership_lease_restart.go). A stop of it says stay
+	// down: it takes this stop's reason, so nothing starts it again.
+	leaseStopped := alreadyStopped && sandbox.StatusReason == statusReasonOwnershipLeaseExpired
 	// A stop of an older build's lazy isolate must stop its wake on
 	// traffic, and the store keeps the "reconcile" reason that marks it
 	// (isolateLegacyLazyStop): the reason is written below.
@@ -334,6 +338,13 @@ func (s *Service) stopSandboxLocked(ctx context.Context, id string, mode stopMod
 			if _, err := s.store.SetStatusReasonIfStatus(ctx, id, models.SandboxStatusStopped, reason, nil); err != nil {
 				return nil, err
 			}
+		}
+	}
+	if leaseStopped {
+		// A failed write fails the stop, so the caller retries it rather
+		// than see a "stopped" that the lease restart later undoes.
+		if _, err := s.store.SetStatusReasonIfStatus(ctx, id, models.SandboxStatusStopped, reason, nil); err != nil {
+			return nil, err
 		}
 	}
 	if legacyLazy {
