@@ -234,40 +234,50 @@ func (s *Store) PutRenewedAPIToken(ctx context.Context, rec identity.TokenRecord
 }
 
 // DeleteAPIToken revokes a token, and in the same transaction ends its
-// renewal still pending: the unused successor that names it, as the Raft
-// FSM's revoke does (internal/cluster fsm_tokens.go). It ends one even
-// when the token is already gone (swept once it expired), so a revoke of a
-// stolen credential never leaves the thief's successor working. A used
-// successor stays: its first use already revoked id. The expiry sweep
+// renewal chain still pending: the unused successor that names it, the
+// unused successor that names that one, and so on, as the Raft FSM's
+// revoke does (internal/cluster fsm_tokens.go). A successor can renew
+// before its own first use lands, so ending only the first link would
+// leave the next one working. It ends the chain even when the token is
+// already gone (swept once it expired), so a revoke of a stolen credential
+// never leaves the thief's successors working. The chain stops at a used
+// link (its first use already revoked the link before it) and after
+// identitywire.RenewalChainMax links. The expiry sweep
 // (DeleteAPITokensExpiredBefore) leaves a pending renewal, which is meant
 // to outlive the token it renews. A missing id is not an error (revoke is
 // idempotent); removed reports whether the token's row went, and ended
-// names the successor it ended, if any.
-func (s *Store) DeleteAPIToken(ctx context.Context, id string) (removed bool, ended string, err error) {
+// names the successors it ended, in chain order.
+func (s *Store) DeleteAPIToken(ctx context.Context, id string) (removed bool, ended []string, err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, "", fmt.Errorf("delete API token: %w", err)
+		return false, nil, fmt.Errorf("delete API token: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 	res, err := tx.ExecContext(ctx, `DELETE FROM api_tokens WHERE id = ?`, id)
 	if err != nil {
-		return false, "", fmt.Errorf("delete API token: %w", err)
+		return false, nil, fmt.Errorf("delete API token: %w", err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return false, "", fmt.Errorf("delete API token: %w", err)
+		return false, nil, fmt.Errorf("delete API token: %w", err)
 	}
-	if next, ok := identitywire.RenewalTokenID(id); ok {
-		res, err := tx.ExecContext(ctx, `DELETE FROM api_tokens WHERE id = ? AND renewed_from = ? AND first_used_at = 0`, next, id)
+	for from := id; len(ended) < identitywire.RenewalChainMax; {
+		next, ok := identitywire.RenewalTokenID(from)
+		if !ok {
+			break
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM api_tokens WHERE id = ? AND renewed_from = ? AND first_used_at = 0`, next, from)
 		if err != nil {
-			return false, "", fmt.Errorf("end the pending renewal of API token: %w", err)
+			return false, nil, fmt.Errorf("end the pending renewal of API token: %w", err)
 		}
-		if m, _ := res.RowsAffected(); m > 0 {
-			ended = next
+		if m, _ := res.RowsAffected(); m == 0 {
+			break
 		}
+		ended = append(ended, next)
+		from = next
 	}
 	if err := tx.Commit(); err != nil {
-		return false, "", fmt.Errorf("delete API token: %w", err)
+		return false, nil, fmt.Errorf("delete API token: %w", err)
 	}
 	return n > 0, ended, nil
 }

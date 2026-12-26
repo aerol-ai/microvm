@@ -65,9 +65,10 @@ type apiTokenApplyResult struct {
 	// Retry: a retried proposal of the same create, answered with the row
 	// it made.
 	Retry bool
-	// Ended, on a revoke, is the unused successor it ended with the token
-	// (applyDeleteAPITokenLocked).
-	Ended string
+	// Ended, on a revoke, is the chain of unused successors it ended with
+	// the token, in order: each renews the one before, the first renews
+	// the token (applyDeleteAPITokenLocked).
+	Ended []string
 }
 
 // apiTokenState is the replicated token table plus its change ring. It has
@@ -172,9 +173,9 @@ func (f *placementFSM) applyPutAPITokenLocked(cmd command) (any, error) {
 }
 
 // applyDeleteAPITokenLocked removes the token the entry names. A revoke
-// (APITokenExpired unset) also ends its renewal still pending, and answers
-// the ended successor's id (apiTokenApplyResult.Ended); otherwise it
-// answers nil. Only a successor's put makes a pending renewal, and the
+// (APITokenExpired unset) also ends its renewal chain still pending, and
+// answers the ended successors' ids (apiTokenApplyResult.Ended); otherwise
+// it answers nil. Only a successor's put makes a pending renewal, and the
 // apply refuses that put below apiTokenFirstUseFSMOpsVersion. So an entry
 // an older build can apply finds none, changes what it changed before, and
 // answers nil as before: the answer becomes a result only past that gate,
@@ -195,20 +196,30 @@ func (f *placementFSM) applyDeleteAPITokenLocked(cmd command) (any, error) {
 		s.ring.record(f.version, id, true, cmd.StampUnixNano, f.applyOrigin)
 		changed = true
 	}
-	var ended string
+	var ended []string
 	if !cmd.APITokenExpired {
 		// Else a thief who renewed before the revoke keeps a fresh
 		// credential with a full life. It runs when the token itself is
 		// already gone too (the sweep took it once it expired), so its
-		// revoke still ends the successor it left. A used successor stays:
-		// its first use already revoked id, and only its own revoke ends
-		// it. The expiry sweep sets APITokenExpired: a successor is meant
-		// to outlive the token it renews.
-		if next := s.pendingRenewalLocked(id); next != nil {
-			ended = next.ID
+		// revoke still ends the successor it left. It follows the chain:
+		// a successor can renew before its own first use lands, and
+		// ending only the first link would leave the next one working.
+		// The chain stops at a used link: that use already revoked the
+		// link before it, and only its own revoke ends it. The expiry
+		// sweep sets APITokenExpired: a successor is meant to outlive the
+		// token it renews. The walk reads only replicated rows and stops
+		// at identitywire.RenewalChainMax, so replay ends the same links.
+		from := id
+		for len(ended) < identitywire.RenewalChainMax {
+			next := s.pendingRenewalLocked(from)
+			if next == nil {
+				break
+			}
+			ended = append(ended, next.ID)
 			s.removeLocked(next)
 			s.ring.record(f.version, next.ID, true, cmd.StampUnixNano, f.applyOrigin)
 			changed = true
+			from = next.ID
 		}
 	}
 	if !changed {
@@ -219,7 +230,7 @@ func (f *placementFSM) applyDeleteAPITokenLocked(cmd command) (any, error) {
 	}
 	s.last = f.version
 	s.sorted.Store(nil)
-	if ended == "" {
+	if len(ended) == 0 {
 		return nil, nil
 	}
 	return apiTokenApplyResult{Ended: ended}, nil

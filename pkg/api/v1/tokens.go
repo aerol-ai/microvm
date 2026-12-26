@@ -165,7 +165,8 @@ func (h *handlers) refuseTicketTokenCreate(w http.ResponseWriter, r *http.Reques
 
 // refuseTicketTokenRevoke answers a ticket's revoke unless the ticket is
 // for EnrollmentCredentialRevokeAction and the token is an enrollment token
-// or gone: a gone token is a 204 that removes nothing, as for any caller.
+// or gone: a gone token is a 204 that removes nothing but its unused
+// renewal chain, as for any caller (a successor keeps its token's role).
 // The role comes from the token state of this server, the leader, which
 // serves every ticket call. A token's role never changes, and the one id
 // made again, a renewal's successor's, keeps its old token's role

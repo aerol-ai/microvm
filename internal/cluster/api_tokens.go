@@ -144,9 +144,10 @@ type APITokenWriteResponse struct {
 	Token   identity.TokenRecord `json:"token"`
 	Code    string               `json:"code,omitempty"`
 	Message string               `json:"message,omitempty"`
-	// EndedRenewal, on a revoke, is the unused successor it ended with
-	// the token, for the revoking node's audit record.
-	EndedRenewal string `json:"ended_renewal,omitempty"`
+	// EndedRenewals, on a revoke, is the chain of unused successors it
+	// ended with the token, in order, for the revoking node's audit
+	// records.
+	EndedRenewals []string `json:"ended_renewals,omitempty"`
 	// Uncarry is the stored record after an uncarry: the generation's ids
 	// so far, all of them, or all.
 	Uncarry *identity.TokenUncarry `json:"uncarry,omitempty"`
@@ -337,7 +338,7 @@ func (c *Cluster) WriteAPIToken(ctx context.Context, req APITokenWriteRequest) (
 		return APITokenWriteResponse{}, err
 	}
 	if applied, ok := result.(apiTokenApplyResult); ok {
-		return APITokenWriteResponse{Token: applied.Token, EndedRenewal: applied.Ended}, nil
+		return APITokenWriteResponse{Token: applied.Token, EndedRenewals: applied.Ended}, nil
 	}
 	return APITokenWriteResponse{}, nil
 }
@@ -389,8 +390,8 @@ func (c *Cluster) signedTokenWriteAllowed(req APITokenWriteRequest) error {
 // record the leader checked is the one the apply removes. The one id made
 // again is a renewal's successor (fsm_token_first_use.go), never signed,
 // and only after its unused record was revoked; a gateway that gave a
-// record of its own that id could at worst revoke the unused successor,
-// which the operator's next renewal makes again. An absent id is read again after a barrier on the leader
+// record of its own that id could at worst revoke the unused successors
+// after it, which the operator's next renewal makes again. An absent id is read again after a barrier on the leader
 // (WriteAPIToken): raft applies on its own, so a leader just elected, or
 // one a put reached a moment ago, may not hold a record the log already
 // commits, and the revoke must not leave it on the cell.

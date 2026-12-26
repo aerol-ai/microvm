@@ -38,6 +38,14 @@ const renewalIDLabel = "aerolvm-token-renewal-id/v1"
 // renewalNameSep joins a renewed token's name stem and its id.
 const renewalNameSep = ".r-"
 
+// RenewalChainMax is the most unused successors one revoke ends. A
+// successor can renew before its own first use lands, so a revoke follows
+// the chain (each link renews the one before it, and none was used yet).
+// The bound keeps one apply small, and the Raft FSM and the store must
+// agree on it: an FSM apply that ends more or fewer links on replay than
+// it did live breaks replay, so a change to it needs an FSM ops version.
+const RenewalChainMax = 32
+
 // RenewalTokenID returns the id of the successor of the token with id
 // oldID, or false when oldID is not a token id. It is public: anyone who
 // knows a token's id can work out its successor's, as they can see its

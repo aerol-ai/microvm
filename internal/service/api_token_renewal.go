@@ -83,7 +83,8 @@ var (
 // Reason names the old id, the new id and the cell. KindAPITokenRenewProven
 // is the record of a successor's first use, which revoked the token it
 // renews (Target). KindAPITokenRenewEnded is the record of an unused
-// successor (Target) a revoke of the token it renews ended with it. New
+// successor (Target) a revoke ended with the token it renews, one record
+// per link of the chain. New
 // Kinds and no new field, as KindAPITokenPeerWrite, so every build
 // re-marshals them byte for byte.
 const (
@@ -516,17 +517,33 @@ func (s *Service) markAPITokenFirstUseLocal(ctx context.Context, id string, secr
 	return rec, true, nil
 }
 
-// recordAPITokenRenewEnded writes the record of the unused successor a
-// revoke of old ended with it (ended; none when empty).
-func (s *Service) recordAPITokenRenewEnded(ctx context.Context, old, ended string) {
-	if s == nil || ended == "" || !s.auditCallerWritesAllowed() {
+// recordAPITokenRenewEnded writes one record per unused successor a
+// revoke of old ended with it (ended, in chain order: the first renews
+// old, each other one the link before it).
+func (s *Service) recordAPITokenRenewEnded(ctx context.Context, old string, ended []string) {
+	if s == nil || len(ended) == 0 {
 		return
 	}
-	ev := s.apiEvent(ctx, APICall{Method: http.MethodDelete, Route: "/v1/tokens/{id}", Status: http.StatusNoContent, Target: ended})
-	ev.Kind = KindAPITokenRenewEnded
-	ev.Caller = AuditCallerFromContext(ctx)
-	ev.Reason = "renewed_from=" + old + " successor=" + ended + " ended: the revoke of " + old + " ends its unused renewal cell=" + strings.TrimSpace(s.cfg.FleetCellID)
-	s.emitAPIEvent(ev, s.cfg.AuditAPIDurable)
+	if len(ended) >= identitywire.RenewalChainMax && s.logger != nil {
+		// The revoke stopped at the bound, so links after the last may
+		// still work. A revoke of the last one, gone already, ends the
+		// chain it left.
+		s.logger.Warn("API token revoke ended the most unused renewals one revoke ends; revoke the last one to end any after it",
+			"token_id", old, "ended", len(ended), "last", ended[len(ended)-1])
+	}
+	if !s.auditCallerWritesAllowed() {
+		return
+	}
+	cell := strings.TrimSpace(s.cfg.FleetCellID)
+	from := old
+	for _, next := range ended {
+		ev := s.apiEvent(ctx, APICall{Method: http.MethodDelete, Route: "/v1/tokens/{id}", Status: http.StatusNoContent, Target: next})
+		ev.Kind = KindAPITokenRenewEnded
+		ev.Caller = AuditCallerFromContext(ctx)
+		ev.Reason = "renewed_from=" + from + " successor=" + next + " ended: the revoke of " + old + " ends its unused renewal chain cell=" + cell
+		s.emitAPIEvent(ev, s.cfg.AuditAPIDurable)
+		from = next
+	}
 }
 
 // recordAPITokenRenewProven writes the record of a successor's first use,

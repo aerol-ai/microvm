@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -420,16 +421,16 @@ func TestDeleteAPITokenEndsPendingRenewal(t *testing.T) {
 	st := newTestStore(t)
 
 	old, next := renewed(t, st, "cell-a-enrollment")
-	if removed, ended, err := st.DeleteAPIToken(ctx, old.ID); err != nil || !removed || ended != next.ID || has(t, st, next.ID) {
-		t.Fatalf("a revoke = %v %q %v; the successor must end with it", removed, ended, err)
+	if removed, ended, err := st.DeleteAPIToken(ctx, old.ID); err != nil || !removed || !slices.Equal(ended, []string{next.ID}) || has(t, st, next.ID) {
+		t.Fatalf("a revoke = %v %v %v; the successor must end with it", removed, ended, err)
 	}
 
 	old, next = renewed(t, st, "cell-b-enrollment")
 	if _, _, _, err := st.MarkAPITokenFirstUse(ctx, next.ID, next.SecretHash, now); err != nil {
 		t.Fatal(err)
 	}
-	if removed, ended, err := st.DeleteAPIToken(ctx, old.ID); err != nil || removed || ended != "" || !has(t, st, next.ID) {
-		t.Fatalf("a revoke after the successor's use = %v %q %v; the used successor stays", removed, ended, err)
+	if removed, ended, err := st.DeleteAPIToken(ctx, old.ID); err != nil || removed || ended != nil || !has(t, st, next.ID) {
+		t.Fatalf("a revoke after the successor's use = %v %v %v; the used successor stays", removed, ended, err)
 	}
 
 	// The sweep takes the expired token and leaves its successor; a revoke
@@ -441,8 +442,8 @@ func TestDeleteAPITokenEndsPendingRenewal(t *testing.T) {
 	if ids, err := st.DeleteAPITokensExpiredBefore(ctx, now); err != nil || len(ids) != 1 || ids[0] != old.ID || !has(t, st, next.ID) {
 		t.Fatalf("the sweep = %v %v; the successor must stay", ids, err)
 	}
-	if removed, ended, err := st.DeleteAPIToken(ctx, old.ID); err != nil || removed || ended != next.ID || has(t, st, next.ID) {
-		t.Fatalf("a revoke of the swept token = %v %q %v; its unused successor must end", removed, ended, err)
+	if removed, ended, err := st.DeleteAPIToken(ctx, old.ID); err != nil || removed || !slices.Equal(ended, []string{next.ID}) || has(t, st, next.ID) {
+		t.Fatalf("a revoke of the swept token = %v %v %v; its unused successor must end", removed, ended, err)
 	}
 
 	// A record under the derived id that renews nothing stays.
@@ -454,11 +455,139 @@ func TestDeleteAPITokenEndsPendingRenewal(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if removed, ended, err := st.DeleteAPIToken(ctx, plain.ID); err != nil || !removed || ended != "" || !has(t, st, holder.ID) {
-		t.Fatalf("a revoke beside a record that renews nothing = %v %q %v", removed, ended, err)
+	if removed, ended, err := st.DeleteAPIToken(ctx, plain.ID); err != nil || !removed || ended != nil || !has(t, st, holder.ID) {
+		t.Fatalf("a revoke beside a record that renews nothing = %v %v %v", removed, ended, err)
 	}
 	// An id that is no token id has no successor.
-	if removed, ended, err := st.DeleteAPIToken(ctx, "nope"); err != nil || removed || ended != "" {
-		t.Fatalf("a revoke of a bad id = %v %q %v", removed, ended, err)
+	if removed, ended, err := st.DeleteAPIToken(ctx, "nope"); err != nil || removed || ended != nil {
+		t.Fatalf("a revoke of a bad id = %v %v %v", removed, ended, err)
 	}
+}
+
+// A successor can renew before its own first use lands (the #2318
+// review's P2-2), so a revoke ends the whole chain of unused successors,
+// in one transaction, and stops at a used link, as the Raft FSM's revoke
+// does. In each row the tokens are numbered: 0 is the old token, 1 its
+// successor, 2 the successor's, and so on.
+func TestDeleteAPITokenEndsTheRenewalChain(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	chain := func(t *testing.T, st *Store, n int) []identity.TokenRecord {
+		t.Helper()
+		old := storeTokenRecord(t, "cell-a-enrollment", controlplane.FleetTeam, controlplane.RoleEnrollment, now.Add(24*time.Hour))
+		if err := st.InsertAPIToken(ctx, old); err != nil {
+			t.Fatal(err)
+		}
+		all := []identity.TokenRecord{old}
+		for range n {
+			next := storeSuccessor(t, all[len(all)-1], now)
+			if _, err := st.PutRenewedAPIToken(ctx, next, nil); err != nil {
+				t.Fatal(err)
+			}
+			all = append(all, next)
+		}
+		return all
+	}
+	stored := func(t *testing.T, st *Store) []string {
+		t.Helper()
+		list, err := st.ListAPITokens(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, r := range list {
+			ids = append(ids, r.ID)
+		}
+		slices.Sort(ids)
+		return ids
+	}
+	expire := func(t *testing.T, st *Store, id string) {
+		t.Helper()
+		if _, err := st.db.ExecContext(ctx, `UPDATE api_tokens SET expires_at = ? WHERE id = ?`, now.Add(-time.Hour).UnixNano(), id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.DeleteAPITokensExpiredBefore(ctx, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		links int
+		// act runs after the chain is stored; revoke is the token the
+		// checked revoke names, -1 for none.
+		act    func(t *testing.T, st *Store, all []identity.TokenRecord)
+		revoke int
+		ended  []int
+		left   []int
+	}{
+		{name: "a chain of 2", links: 2, revoke: 0, ended: []int{1, 2}},
+		{name: "a chain of 3", links: 3, revoke: 0, ended: []int{1, 2, 3}},
+		{name: "a revoke of a link ends the links after it", links: 3, revoke: 1, ended: []int{2, 3}, left: []int{0}},
+		{name: "a used link stops it", links: 3, revoke: 0, ended: []int{1}, left: []int{2, 3},
+			act: func(t *testing.T, st *Store, all []identity.TokenRecord) {
+				// 2's first use revokes 1; 0 then renews again, and 1 is
+				// made again, unused, under its id.
+				if _, _, _, err := st.MarkAPITokenFirstUse(ctx, all[2].ID, all[2].SecretHash, now); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := st.PutRenewedAPIToken(ctx, storeSuccessor(t, all[0], now.Add(time.Minute)), nil); err != nil {
+					t.Fatal(err)
+				}
+			}},
+		{name: "a used first link ends nothing", links: 2, revoke: 0, left: []int{1, 2},
+			act: func(t *testing.T, st *Store, all []identity.TokenRecord) {
+				if _, _, _, err := st.MarkAPITokenFirstUse(ctx, all[1].ID, all[1].SecretHash, now); err != nil {
+					t.Fatal(err)
+				}
+			}},
+		{name: "the sweep of the token ends no link", links: 2, revoke: -1, left: []int{1, 2},
+			act: func(t *testing.T, st *Store, all []identity.TokenRecord) { expire(t, st, all[0].ID) }},
+		{name: "the sweep of a link ends no link after it", links: 3, revoke: -1, left: []int{0, 2, 3},
+			act: func(t *testing.T, st *Store, all []identity.TokenRecord) { expire(t, st, all[1].ID) }},
+		{name: "a revoke after the sweep ends the chain", links: 2, revoke: 0, ended: []int{1, 2},
+			act: func(t *testing.T, st *Store, all []identity.TokenRecord) { expire(t, st, all[0].ID) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newTestStore(t)
+			all := chain(t, st, tc.links)
+			if tc.act != nil {
+				tc.act(t, st, all)
+			}
+			var want, left []string
+			for _, i := range tc.ended {
+				want = append(want, all[i].ID)
+			}
+			for _, i := range tc.left {
+				left = append(left, all[i].ID)
+			}
+			slices.Sort(left)
+			if tc.revoke >= 0 {
+				if _, ended, err := st.DeleteAPIToken(ctx, all[tc.revoke].ID); err != nil || !slices.Equal(ended, want) {
+					t.Fatalf("revoke = %v, %v; want ended %v", ended, err, want)
+				}
+			}
+			if ids := stored(t, st); !slices.Equal(ids, left) {
+				t.Fatalf("stored %v, want %v", ids, left)
+			}
+		})
+	}
+
+	// One revoke ends at most identitywire.RenewalChainMax links; a revoke
+	// of the last one it ended, gone already, ends the rest.
+	t.Run("the bound", func(t *testing.T) {
+		st := newTestStore(t)
+		all := chain(t, st, identitywire.RenewalChainMax+2)
+		_, ended, err := st.DeleteAPIToken(ctx, all[0].ID)
+		if err != nil || len(ended) != identitywire.RenewalChainMax || ended[len(ended)-1] != all[identitywire.RenewalChainMax].ID {
+			t.Fatalf("the first revoke = %d links, %v", len(ended), err)
+		}
+		rest := []string{all[identitywire.RenewalChainMax+1].ID, all[identitywire.RenewalChainMax+2].ID}
+		slices.Sort(rest)
+		if ids := stored(t, st); !slices.Equal(ids, rest) {
+			t.Fatalf("after the first revoke: %v, want %v", ids, rest)
+		}
+		if _, ended, err := st.DeleteAPIToken(ctx, ended[len(ended)-1]); err != nil || len(ended) != 2 || len(stored(t, st)) != 0 {
+			t.Fatalf("the revoke of the last ended link = %v, %v", ended, err)
+		}
+	})
 }

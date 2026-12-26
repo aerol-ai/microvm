@@ -6,6 +6,7 @@ import (
 	"errors"
 	"expvar"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -297,7 +298,7 @@ func TestRenewAPITokenFailures(t *testing.T) {
 		var s *Service
 		s.recordAPITokenRenewal(context.Background(), identity.TokenRecord{}, "tok_abcdefghijkl", http.StatusOK, "")
 		s.recordAPITokenRenewProven(identity.TokenRecord{}, nil)
-		s.recordAPITokenRenewEnded(context.Background(), "tok_aaaaaaaaaaaa", "tok_bbbbbbbbbbbb")
+		s.recordAPITokenRenewEnded(context.Background(), "tok_aaaaaaaaaaaa", []string{"tok_bbbbbbbbbbbb"})
 	})
 }
 
@@ -551,19 +552,23 @@ func (c *renewalCluster) LookupToken(id string) (identity.TokenRecord, bool, boo
 
 func (c *renewalCluster) WriteAPIToken(ctx context.Context, req cluster.APITokenWriteRequest) (cluster.APITokenWriteResponse, error) {
 	if req.Delete {
-		// A revoke ends the unused successor that names it.
-		c.mu.Lock()
-		nextID, _ := identitywire.RenewalTokenID(req.ID)
-		next, pending := c.rows[nextID]
-		c.mu.Unlock()
+		// A revoke ends the chain of unused successors after it.
 		resp, err := c.fakeTokenCluster.WriteAPIToken(ctx, req)
-		if err != nil || !pending || next.RenewedFrom != req.ID || !next.FirstUsedAt.IsZero() {
+		if err != nil {
 			return resp, err
 		}
 		c.mu.Lock()
-		delete(c.rows, nextID)
-		c.mu.Unlock()
-		resp.EndedRenewal = nextID
+		defer c.mu.Unlock()
+		for from := req.ID; len(resp.EndedRenewals) < identitywire.RenewalChainMax; {
+			nextID, _ := identitywire.RenewalTokenID(from)
+			next, pending := c.rows[nextID]
+			if !pending || next.RenewedFrom != from || !next.FirstUsedAt.IsZero() {
+				break
+			}
+			delete(c.rows, nextID)
+			resp.EndedRenewals = append(resp.EndedRenewals, nextID)
+			from = nextID
+		}
 		return resp, nil
 	}
 	if req.Token.RenewedFrom == "" {
@@ -1140,6 +1145,76 @@ func TestRevokeAPITokenLeavesNoSuccessor(t *testing.T) {
 	}
 	if list, _ := svc.ListAPITokens(adminCtx()); len(list.Tokens) != 0 {
 		t.Fatalf("tokens left after the revoke: %+v", list.Tokens)
+	}
+}
+
+// From the #2318 review's probe (P2-2), on both backends: the thief
+// renews the old credential, then renews the successor with the
+// successor, before that successor's first use lands. An admin revokes
+// the old credential in that window. The revoke ends the whole chain, and
+// writes one record per link, each naming the token it renewed.
+func TestRevokeAPITokenEndsTheRenewalChain(t *testing.T) {
+	for name, build := range map[string]func(t *testing.T) (*Service, *renewSink){
+		"a single node": newRenewalService,
+		"a server": func(t *testing.T) (*Service, *renewSink) {
+			svc, _, sink := newRenewalClusterService(t)
+			return svc, sink
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc, sink := build(t)
+			old := newEnrollmentCredential(t, svc, "30d")
+			s1, err := svc.RenewAPIToken(callerCtx(t, svc, old.Token), old.Token)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s2, err := svc.RenewAPIToken(callerCtx(t, svc, s1.Token), s1.Token)
+			if err != nil {
+				t.Fatalf("renew the unused successor: %v", err)
+			}
+			if err := svc.RevokeAPIToken(adminCtx(), old.ID); err != nil {
+				t.Fatal(err)
+			}
+			for _, tok := range []string{old.Token, s1.Token, s2.Token} {
+				if authenticates(svc, tok) {
+					t.Fatal("a token of the chain still works after the revoke")
+				}
+			}
+			if list, _ := svc.ListAPITokens(adminCtx()); len(list.Tokens) != 0 {
+				t.Fatalf("tokens left after the revoke: %+v", list.Tokens)
+			}
+			recs := sink.kind(KindAPITokenRenewEnded)
+			if len(recs) != 2 {
+				t.Fatalf("%d records of an ended renewal, want one per link: %+v", len(recs), recs)
+			}
+			for i, want := range []struct{ from, next string }{{old.ID, s1.ID}, {s1.ID, s2.ID}} {
+				r := recs[i]
+				if r.Request.Target != want.next || !strings.Contains(r.Reason, "renewed_from="+want.from+" ") ||
+					!strings.Contains(r.Reason, "successor="+want.next+" ") || !strings.Contains(r.Reason, "the revoke of "+old.ID+" ") {
+					t.Fatalf("record %d = %+v, want %s renewing %s", i, r, want.next, want.from)
+				}
+			}
+		})
+	}
+}
+
+// A revoke that ended RenewalChainMax links says so in the log, with the
+// last one, whose revoke ends the rest; one that ended fewer does not.
+func TestRecordAPITokenRenewEndedAtTheBound(t *testing.T) {
+	svc, sink := newRenewalService(t)
+	var logs bytes.Buffer
+	svc.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	ids := make([]string, identitywire.RenewalChainMax)
+	for i := range ids {
+		ids[i], _ = identitywire.RenewalTokenID(fmt.Sprintf("tok_%012d", i))
+	}
+	svc.recordAPITokenRenewEnded(adminCtx(), "tok_abcdefghijkl", ids[:len(ids)-1])
+	if logs.Len() != 0 || len(sink.kind(KindAPITokenRenewEnded)) != len(ids)-1 {
+		t.Fatalf("below the bound: log %q, %d records", logs.String(), len(sink.kind(KindAPITokenRenewEnded)))
+	}
+	svc.recordAPITokenRenewEnded(adminCtx(), "tok_abcdefghijkl", ids)
+	if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "last="+ids[len(ids)-1]) {
+		t.Fatalf("at the bound: log %q", logs.String())
 	}
 }
 

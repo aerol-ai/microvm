@@ -72,8 +72,8 @@ func TestAPITokenStore(t *testing.T) {
 	}
 
 	removed, ended, err := st.DeleteAPIToken(ctx, ci.ID)
-	if err != nil || !removed || ended != "" {
-		t.Fatalf("delete: %v %q %v", removed, ended, err)
+	if err != nil || !removed || ended != nil {
+		t.Fatalf("delete: %v %v %v", removed, ended, err)
 	}
 	if removed, _, err := st.DeleteAPIToken(ctx, ci.ID); err != nil || removed {
 		t.Fatalf("a repeat delete is a no-op: %v %v", removed, err)
