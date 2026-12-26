@@ -33,6 +33,8 @@ sudo journalctl -u sandboxd -n 50
 
 This prints the last 50 lines of the node's log. Add `-f` to follow new lines as they come. Press `Ctrl-C` to stop.
 
+For more detail, put `SB_LOG_LEVEL=debug` in `/etc/sandboxd/sandboxd.env` and restart sandboxd (`sudo systemctl restart sandboxd`). Debug adds many lines, so set it back to `info` when you are done. The other levels are `warn` and `error`. A word sandboxd does not know logs one warning, and the node logs at `info`.
+
 A node that Terraform made also has a setup log: `sudo tail -n 50 /var/log/aerolvm-bootstrap.log`.
 
 ## Joining
