@@ -229,9 +229,16 @@ func TestStopRefusesADialAlreadyUnderWay(t *testing.T) {
 	}()
 	entered, release := make(chan struct{}), make(chan struct{})
 	prev := nodeCheck
+	// Only the dial's own check waits. A connection that is admitted is
+	// checked again (track), and that call must return, so a mediator that
+	// lets the dial through fails this test instead of hanging it.
+	var first sync.Once
 	nodeCheck = func(netip.AddrPort) error {
-		close(entered)
-		<-release
+		waits := false
+		first.Do(func() { waits = true; close(entered) })
+		if waits {
+			<-release
+		}
 		return nil
 	}
 	t.Cleanup(func() { nodeCheck = prev })
@@ -397,7 +404,10 @@ func TestStopDrainDoesNotWaitOutTheBackoff(t *testing.T) {
 	if err := s.finish(); err == nil {
 		t.Fatal("finish into a file in the folder's place reported nothing")
 	}
-	if took := time.Since(start); took >= workerEgressSpillBackoffMin {
+	// A quarter of the backoff: finish is a few ms when it wakes the
+	// writer, and close to the whole backoff when it does not (it started
+	// a little after the writer went to sleep).
+	if took := time.Since(start); took >= workerEgressSpillBackoffMin/4 {
 		t.Fatalf("finish took %v: it waited out the writer's backoff", took)
 	}
 }
