@@ -90,8 +90,13 @@ const (
 	// a new disk.
 	RefusedArchiveChanged = restorewire.ArchiveChanged
 	// RefusedNoSpace: the target disk has no room for the one copy of the
-	// archive the bootstrap reads (copyArchive). The fix is room.
+	// archive the bootstrap reads (copyArchive), or then for the files it
+	// restores (roomToRestore). The fix is room.
 	RefusedNoSpace = restorewire.NoSpace
+	// RefusedCopyNotPrivate: the folder for that copy is not this user's
+	// alone (errNotPrivate), mostly a file system with no POSIX owners or
+	// modes. The fix is a disk with a POSIX file system.
+	RefusedCopyNotPrivate = restorewire.CopyNotPrivate
 	// RefusedNoAdvertise: a run in a pod the Kubernetes operator made had
 	// no --advertise (noAdvertiseInPod). The fix is the flag.
 	RefusedNoAdvertise = restorewire.NoAdvertise
@@ -208,13 +213,16 @@ var sha256Hex = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 // makes it the only voter: `sandboxd restore` and `sandboxd recover-quorum`
 // in one step, for a cell that starts again from its backup. In order:
 //
-//  1. the archive's SHA-256, 2. the archive: readable, a server's with its
+//  0. no sandboxd running on this machine (step 8 needs it stopped too),
+//  1. the archive copied once onto the target disk (copyArchive), and
+//     the copy's SHA-256, 2. the copy: readable, a server's with its
 //     database, this node's, this cell's, not newer than this binary, its
 //     database and Raft log in places a restore writes (places), and its
 //     node-tls/ the given Secret's, 3. an empty target there (or this
 //     command's own unfinished run, of this archive), and the folder this environment's
-//     SB_RAFT_WAL_DIR names, if any, empty too (walMove.check). None of
-//     these writes.
+//     SB_RAFT_WAL_DIR names, if any, empty too (walMove.check), and room on
+//     each disk for the files the restore writes (roomToRestore). None of
+//     these writes but the copy, which goes when the run ends.
 //  4. BootstrapMarker, 5. the restore, 5b. the log moved into
 //     SB_RAFT_WAL_DIR (moveWAL), 6. the address lines, 7. a wrapped key
 //     opened through the key store, 8. peers.json with this node alone,
@@ -251,16 +259,29 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 	}
 	lib := filepath.Join(root, filepath.FromSlash(archiveLib))
 
+	// 0. Step 8 (RecoverQuorum) refuses while sandboxd runs on this
+	// machine, whatever the target, so a run now would write everything
+	// and then stop half done. It is refused here, before the copy, which
+	// could also take a running node's disk to its last free byte. A plain
+	// error, as the plain restore's (Restore): the operator's restore pod
+	// never runs the daemon, so no code is needed for it.
+	if o.Host != nil && o.Host.UnitActive(ctx, sandboxdUnit) {
+		return res, fmt.Errorf("sandboxd is running on this machine; stop it first (%s): a bootstrap writes the Raft configuration that sandboxd reads when it starts", stopHint(o.Host))
+	}
+
 	// 1-3: read only, but for the archive's one copy, which goes when the
 	// run ends, whatever the end (copyArchive). Everything below reads the
 	// copy, never o.Input again: the SHA-256 checked is the SHA-256 of the
 	// bytes scanned and restored.
 	in, err := copyArchive(o.Input, lib, o.freeSpace)
 	var full *errNoSpace
-	if errors.As(err, &full) {
+	var shared *errNotPrivate
+	switch {
+	case errors.As(err, &full):
 		return res, refuse(RefusedNoSpace, "%v", full)
-	}
-	if err != nil {
+	case errors.As(err, &shared):
+		return res, refuse(RefusedCopyNotPrivate, "%v", shared)
+	case err != nil:
 		return res, fmt.Errorf("backup archive: %w", err)
 	}
 	defer in.close()
@@ -324,6 +345,13 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 		}
 		fmt.Fprintf(o.Err, "WARNING: the run that did not finish copied the Raft log into %s; %s, so that copy is not used: empty %s by hand\n", before.walDir, now, before.walDir)
 	}
+	// Room for what the restore writes, now: past the marker a full disk
+	// stops the run half done, and a run again stops there again.
+	if err := roomToRestore(root, idx.sizes, o.freeSpace); errors.As(err, &full) {
+		return res, refuse(RefusedNoSpace, "%v", full)
+	} else if err != nil {
+		return res, err
+	}
 	if err := o.stop("checked"); err != nil {
 		return res, err
 	}
@@ -352,7 +380,7 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 	// which peers.json replaces below, so its report would mislead.
 	if _, err := Restore(ctx, RestoreOptions{Input: o.Input, archive: in, TargetRoot: root, Force: true, Host: o.Host,
 		Out: o.Out, Err: o.Err, now: o.now, liveRoot: o.liveRoot, getenv: o.getenv, noGenerationReport: true,
-		walMoved: wal.dir != ""}); err != nil {
+		walMoved: wal.dir != "", freeSpace: o.freeSpace}); err != nil {
 		return res, err
 	}
 	if err := o.stop("restored"); err != nil {

@@ -35,6 +35,10 @@ func TestRestoreHoldsAServerOnAnotherCA(t *testing.T) {
 	sameCA := map[string][]byte{"ca.crt": k.caPEM, "tls.crt": resigned, "tls.key": resignedKey}
 	otherCA := map[string][]byte{"ca.crt": other.caPEM, "tls.crt": swapped, "tls.key": swappedKey}
 	noCert := map[string][]byte{"ca.crt": []byte("junk"), "tls.crt": resigned, "tls.key": resignedKey}
+	// A bundle of two CAs: sandboxd takes the cell's ID from the first
+	// (internal/cluster externalCAClusterID), so only the first is compared.
+	backupFirst := map[string][]byte{"ca.crt": append(append([]byte{}, k.caPEM...), other.caPEM...), "tls.crt": resigned, "tls.key": resignedKey}
+	backupSecond := map[string][]byte{"ca.crt": append(append([]byte{}, other.caPEM...), k.caPEM...), "tls.crt": resigned, "tls.key": resignedKey}
 	for _, tc := range []struct {
 		name  string
 		node  string
@@ -53,6 +57,8 @@ func TestRestoreHoldsAServerOnAnotherCA(t *testing.T) {
 		{name: "the restore's own Secret, re-signed by the backup's CA", node: k.server, phase: v1.RestorePhaseSecretWritten, data: sameCA, owned: true},
 		{name: "the restore's own Secret, re-signed by another CA", node: k.server, phase: v1.RestorePhaseSecretWritten, data: otherCA, owned: true, held: true, failed: true},
 		{name: "a ca.crt with no certificate", node: k.server, phase: v1.RestorePhaseSecretWritten, data: noCert, held: true, failed: true},
+		{name: "a bundle with the backup's CA first", node: k.server, phase: v1.RestorePhaseSecretWritten, data: backupFirst},
+		{name: "a bundle with the backup's CA second", node: k.server, phase: v1.RestorePhaseSecretWritten, data: backupSecond, held: true, failed: true},
 		// The servers after server 0 too.
 		{name: "a new server on a swapped issuer", node: ServerName("prod", 1), phase: v1.RestorePhaseGrowing, data: otherCA, held: true, failed: true},
 		{name: "a new server on the backup's CA", node: ServerName("prod", 1), phase: v1.RestorePhaseGrowing, data: sameCA},

@@ -52,17 +52,20 @@ const (
 	// another archive, or its marker names none.
 	ArchiveChanged = "ArchiveChanged"
 	// NoSpace: the target disk has no room for the one copy of the archive
-	// the command reads.
+	// the command reads, or then for the files it restores.
 	NoSpace = "NoSpace"
 	// NoAdvertise: a run in a pod the Kubernetes operator made
 	// (SB_UPGRADE_DRIVER=operator) had no --advertise.
 	NoAdvertise = "NoAdvertise"
+	// CopyNotPrivate: the target disk's file system cannot keep that copy
+	// private (no POSIX owners or modes).
+	CopyNotPrivate = "CopyNotPrivate"
 )
 
 // Codes are every code above.
 var Codes = []string{Checksum, TargetNotEmpty, BadArchive, NoClusterID, ClusterID, NodeID, NotAServer,
 	BackupTooNew, NoNodeTLS, NodeTLSMismatch, Layout, WALDirUnusable, WALDirNotEmpty, ArchiveChanged, NoSpace,
-	NoAdvertise}
+	NoAdvertise, CopyNotPrivate}
 
 const linePrefix = "sandboxd restore: refused ("
 

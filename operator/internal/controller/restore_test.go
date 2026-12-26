@@ -81,6 +81,7 @@ func TestRestoreRefusal(t *testing.T) {
 		{name: "ArchiveChanged", exit: 3, out: line(restorewire.ArchiveChanged), reason: "ArchiveChanged", has: []string{"used another backup", startOver}},
 		{name: "NoSpace", exit: 3, out: line(restorewire.NoSpace), reason: "NoSpace", has: []string{"servers.storage.size", bootstrap}},
 		{name: "NoAdvertise", exit: 3, out: line(restorewire.NoAdvertise), reason: "NoAdvertise", has: []string{"no --advertise", "a bug", bootstrap}},
+		{name: "CopyNotPrivate", exit: 3, out: line(restorewire.CopyNotPrivate), reason: "CopyNotPrivate", has: []string{"POSIX owners and modes", "block storage class", bootstrap}},
 		// A newer sandboxd: still a refusal, its code shown as it came.
 		{name: "a code this operator does not know", exit: 3, out: line("DiskOnFire"), reason: ReasonUnknownRefusal,
 			has: []string{"code DiskOnFire", "does not know", "the why from sandboxd", bootstrap}},

@@ -319,7 +319,8 @@ It checks the archive first, and writes nothing until every check passes:
 
 | Refusal | Cause |
 |---|---|
-| `NoSpace` | The disk has no room for the copy of the archive. The message says how many bytes are free and how many the copy needs. Free space there, or use a bigger disk. |
+| `NoSpace` | The disk has no room for the copy of the archive, or then for the files the restore writes on it. The message names the disk and says how many bytes are free and how many are needed. Free space there, or use a bigger disk. |
+| `CopyNotPrivate` | The folder for the copy of the archive is not only the restore's: the disk's file system keeps no POSIX owners or modes (NFS with root squash, an EFS access point, SMB, FAT). Use a disk with a POSIX file system, such as ext4 or xfs on a block volume. |
 | `NoAdvertise` | No `--advertise`, in a pod the Kubernetes operator made (it sets `SB_UPGRADE_DRIVER=operator`). Give server 0's DNS name, `<node-id>.<cluster>-servers.<namespace>.svc`. |
 | `ChecksumMismatch` | The file's SHA-256 is not `--sha256`: a damaged or wrong file. |
 | `TargetNotEmpty` | The disk already holds a `cluster.env`, a database or Raft files, at the default places or where the backup's node keeps them. |
@@ -407,12 +408,16 @@ Then the operator:
    claim and reads only that copy, so **the data claim
    (`spec.servers.storage.size`) needs room for one copy of the backup
    file**, besides what the restore writes. With less, the restore is
-   refused with `NoSpace`.
+   refused with `NoSpace`. The claim's storage class must give a POSIX
+   file system (a block volume, ext4 or xfs). On NFS with root squash, an
+   EFS access point or SMB, the restore is refused with `CopyNotPrivate`.
 3. With an external CA, writes `<cell>-server-0-cert` from
    `nodeCertSecret`. cert-manager then signs that key again for server 0's
    Certificate. Once `<cell>-server-0-cert` exists (phase `SecretWritten`
    or later), the operator does not read `nodeCertSecret` again. Delete
-   it then: it holds server 0's private key.
+   it then: it holds server 0's private key. Do not put another key in
+   `<cell>-server-0-cert`: the restored cell accepts only the backup's
+   key for server 0, and refuses server 0's calls with any other.
 4. Starts server 0. It leads alone with the backup's records: condition
    `Bootstrapped`, reason `Restored`. The `Restored` event names the
    backup file and its SHA-256.

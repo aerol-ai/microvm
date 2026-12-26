@@ -154,6 +154,11 @@ func Restore(ctx context.Context, o RestoreOptions) (RestoreResult, error) {
 			return res, fmt.Errorf("%s: %w", o.Input, err)
 		}
 	}
+	// Before anything is written: a disk too small for what the restore
+	// writes fails part way through, with the old files already set aside.
+	if err := roomToRestore(root, idx.sizes, o.freeSpace); err != nil {
+		return res, fmt.Errorf("%s: %w", o.Input, err)
+	}
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return res, err
 	}
@@ -356,6 +361,9 @@ type archiveIndex struct {
 	// the bootstrap moves a Raft log only when it is a folder of files
 	// (walFiles).
 	notFile map[string]bool
+	// sizes holds each regular file's size, by name: what the restore
+	// writes (roomToRestore). A hard link takes no room of its own.
+	sizes map[string]int64
 }
 
 // manifestValue is the last value of key in MANIFEST.txt, "" when absent.
@@ -454,7 +462,8 @@ func scanArchive(f io.Reader) (*archiveIndex, error) {
 	if err != nil {
 		return nil, fmt.Errorf("not a gzipped backup archive: %w", err)
 	}
-	idx := &archiveIndex{names: map[string]bool{}, env: map[string][]byte{}, nodeTLS: map[string][]byte{}, notFile: map[string]bool{}}
+	idx := &archiveIndex{names: map[string]bool{}, env: map[string][]byte{}, nodeTLS: map[string][]byte{}, notFile: map[string]bool{},
+		sizes: map[string]int64{}}
 	links := map[string]bool{}
 	tr := tar.NewReader(gz)
 	for {
@@ -520,6 +529,8 @@ func scanArchive(f io.Reader) (*archiveIndex, error) {
 		idx.names[name] = true
 		if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeRegA { //nolint:staticcheck // old tars
 			idx.notFile[name] = true
+		} else {
+			idx.sizes[name] = h.Size
 		}
 	}
 	if _, err := io.Copy(io.Discard, gz); err != nil {
