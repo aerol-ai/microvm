@@ -133,14 +133,15 @@ func (s *Service) closePlacedUnprovenHold(ctx context.Context, gen string, h sto
 	// The hold pins the lifetime on its own today (the store opens it only
 	// for the row's own incarnation, never changes a row's incarnation in
 	// place, and closes it in the transaction that deletes the row). The
-	// row is read again anyway, as the hold's own pass does: the release
-	// must never rest on a hold that outlived its row.
+	// row is read again anyway, as the hold's own pass does, and must be
+	// the hold's lifetime: the release must never rest on a hold that
+	// outlived its row.
 	row, err := s.store.Get(ctx, h.SandboxID)
 	inc := ""
 	if err == nil {
 		inc, err = s.localSandboxAuditIncarnation(ctx, row)
 	}
-	if err != nil || inc != h.IncarnationID {
+	if err != nil || inc != cur.IncarnationID {
 		return false, ignoreNotFound(err)
 	}
 	placed, err := s.placesThisCopyHere(ctx, cur)
