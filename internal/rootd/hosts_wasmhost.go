@@ -73,6 +73,14 @@ type wasmHosts struct {
 	openSpill func(dir, root string, agent uint32, gid int) (*os.File, error)
 	// dropSafe is hostproc.CheckDropSafe; tests stand it in.
 	dropSafe func() error
+	// spillWarned keeps "no audit spill folder" to one warning per helper
+	// process. Where the helper can never see the folders (a Kubernetes
+	// split pod, #2273) every worker start would log it again; later ones
+	// log at debug level. The loss itself is counted by the ingest
+	// (SandboxdAuditEgressRecordsLost), not by this log.
+	spillWarned atomic.Bool
+	// logger is slog.Default() unless a test sets it.
+	logger *slog.Logger
 }
 
 // WasmHostsConfig is the WASM hosts' settings.
@@ -164,7 +172,7 @@ func (w *wasmHosts) socket(id string) string {
 
 func (w *wasmHosts) limits(l rootpolicy.HostLimits) (rootpolicy.HostLimits, bool) { return l, false }
 
-func (w *wasmHosts) command(_ context.Context, id string, req *rootdpb.SpawnHostRequest) (*exec.Cmd, func(), error) {
+func (w *wasmHosts) command(ctx context.Context, id string, req *rootdpb.SpawnHostRequest) (*exec.Cmd, func(), error) {
 	spec := req.GetWasm()
 	if err := rootpolicy.CheckWasmCache(spec.GetCache()); err != nil {
 		return nil, nil, refusedRule(codes.InvalidArgument, err)
@@ -224,7 +232,7 @@ func (w *wasmHosts) command(_ context.Context, id string, req *rootdpb.SpawnHost
 		} else {
 			// Its records are then dropped when it cannot post them, and
 			// the ingest counts those (SandboxdAuditEgressRecordsLost).
-			slog.Warn("root helper: WASM host has no audit spill folder", "kind", w.kind, "id", id, "spill", s, "error", err)
+			w.noSpillFolder(ctx, id, s, err)
 		}
 	}
 	out, err := hostLog(w.log)
@@ -348,6 +356,20 @@ func openAgentFolder(dir string, agent uint32) (*os.File, error) {
 		return nil, err
 	}
 	return os.NewFile(uintptr(fd), dir), nil
+}
+
+// noSpillFolder logs a worker that starts with no audit spill folder: the
+// first one at warn level, later ones at debug (spillWarned).
+func (w *wasmHosts) noSpillFolder(ctx context.Context, id, spill string, err error) {
+	lg := w.logger
+	if lg == nil {
+		lg = slog.Default()
+	}
+	level, msg := slog.LevelDebug, "root helper: WASM host has no audit spill folder"
+	if w.spillWarned.CompareAndSwap(false, true) {
+		level, msg = slog.LevelWarn, msg+"; later WASM hosts with none log at debug level"
+	}
+	lg.Log(ctx, level, msg, "kind", w.kind, "id", id, "spill", spill, "error", err)
 }
 
 // openSpillFolder opens a worker's audit spill folder dir, which the agent

@@ -183,6 +183,33 @@ func TestWasmHostCommand(t *testing.T) {
 			t.Fatalf("root %q: %d opens, want %d", root, opens, want)
 		}
 	}
+	// Where no folder can ever be opened (a Kubernetes split pod, #2273),
+	// only the helper's first such start warns; the rest log at debug.
+	for _, tc := range []struct {
+		name        string
+		starts      int
+		warn, debug int
+	}{{"one start", 1, 1, 0}, {"three starts", 3, 1, 2}} {
+		var logs strings.Builder
+		w.spillWarned.Store(false)
+		w.cfg.SpillRoot = t.TempDir()
+		w.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		for range tc.starts {
+			cmd, done, err := w.command(context.Background(), "sb-1", &rootdpb.SpawnHostRequest{Wasm: &rootdpb.WasmHostSpec{Spill: "sb-1"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			done()
+			_ = w.started(context.Background(), cmd)
+		}
+		out := logs.String()
+		if got := strings.Count(out, "level=WARN"); got != tc.warn || !strings.Contains(out, "later WASM hosts with none log at debug level") {
+			t.Fatalf("%s: %d warnings, want %d:\n%s", tc.name, got, tc.warn, out)
+		}
+		if got := strings.Count(out, "level=DEBUG msg=\"root helper: WASM host has no audit spill folder\""); got != tc.debug {
+			t.Fatalf("%s: %d debug lines, want %d:\n%s", tc.name, got, tc.debug, out)
+		}
+	}
 }
 
 // TestWasmHostRefusals: the agent names no path and no setting off the

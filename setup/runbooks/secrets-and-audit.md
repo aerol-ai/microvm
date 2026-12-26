@@ -812,7 +812,9 @@ privilege modes. A worker has none when:
   the sandbox.
 - sandboxd could not make its folder, or the root helper could not open
   it. Both log a warning that says `has no audit spill folder`, with the
-  reason.
+  reason. The root helper warns only for the first worker it could not
+  open a folder for since it started, so that a node where it can open
+  none (Kubernetes, above) does not log one line per worker.
 - a root helper from before #2056 started it, in privilege mode `split`.
   It keeps having none until it starts again: when the sandbox stops and
   starts, or is recreated.
@@ -823,7 +825,10 @@ privilege modes. A worker has none when:
 2. Record the window, from the alert's start and end, as an evidence gap
    for the WASM sandboxes on that node. The audit log cannot show it.
 3. Find the workers with no spill folder: search the sandboxd and root
-   helper logs for `has no audit spill folder`.
+   helper logs for `has no audit spill folder`. The root helper's log
+   names only the first one since it started. To check one worker, read
+   its settings as root: `sudo tr '\0' '\n' < /proc/<pid>/environ | grep SB_AUDIT_SPILL_DIR`.
+   No line means it has no folder.
 4. A sandboxd restart leaves its WASM workers running. They post to the
    old ingest port, where no one answers. A worker with a spill folder
    keeps every record there, and the new sandboxd's drain adds them to
