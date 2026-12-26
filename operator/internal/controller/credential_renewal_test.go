@@ -13,6 +13,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -74,25 +75,59 @@ func (g *credRig) reconciler() *ClusterReconciler {
 		Now: func() time.Time { return g.now }}
 }
 
-// secret is the credential in the Secret now.
+// secret is the credential in the person's Secret now.
 func (g *credRig) secret() string {
 	g.t.Helper()
+	return g.secretNamed("enroll")
+}
+
+// copied is the credential in the operator's copy now, "" without one.
+func (g *credRig) copied() string {
+	g.t.Helper()
 	var s corev1.Secret
-	if err := g.cl.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: "enroll"}, &s); err != nil {
+	err := g.cl.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: CredentialCopySecret("prod")}, &s)
+	if apierrors.IsNotFound(err) {
+		return ""
+	}
+	if err != nil {
 		g.t.Fatal(err)
 	}
 	return string(s.Data[EnrollmentTokenKey])
 }
 
-// pass runs the renewal step as a reconcile does: the credential from the
-// Secret, a client bound to it.
+func (g *credRig) secretNamed(name string) string {
+	g.t.Helper()
+	var s corev1.Secret
+	if err := g.cl.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: name}, &s); err != nil {
+		g.t.Fatal(err)
+	}
+	return string(s.Data[EnrollmentTokenKey])
+}
+
+// put writes tok in Secret name, as a person or a GitOps tool does.
+func (g *credRig) put(name, tok string) {
+	g.t.Helper()
+	ctx := context.Background()
+	var s corev1.Secret
+	if err := g.cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: name}, &s); err != nil {
+		g.t.Fatal(err)
+	}
+	s.Data[EnrollmentTokenKey] = []byte(tok)
+	if err := g.cl.Update(ctx, &s); err != nil {
+		g.t.Fatal(err)
+	}
+}
+
+// pass runs the renewal step as a reconcile does: the credential read as
+// the reconcile reads it (the operator's copy or the person's Secret), a
+// client bound to it.
 func (g *credRig) pass(ctx context.Context, unauthorized bool) {
 	g.t.Helper()
-	cred, err := remoteCredentials(ctx, g.r.apiReader(), g.c)
+	cred, src, err := remoteCredential(ctx, g.r.apiReader(), g.c)
 	if err != nil {
 		g.t.Fatal(err)
 	}
-	g.r.reconcileCredentialRenewal(ctx, g.c, g.r.API("https://api.cell-1.example/", cred), cred, unauthorized)
+	g.r.reconcileCredentialRenewal(ctx, g.c, g.r.API("https://api.cell-1.example/", cred), cred, src, unauthorized)
 }
 
 // cond is the cluster's credential condition, which must be there.
@@ -164,6 +199,17 @@ func credGauge(t *testing.T, vec *prometheus.GaugeVec) (float64, bool) {
 		}
 	}
 	return 0, false
+}
+
+// noCredGauges: neither credential gauge is there for the test cluster.
+func noCredGauges(t *testing.T) {
+	t.Helper()
+	if _, ok := credGauge(t, credentialExpires); ok {
+		t.Fatal("an expires gauge for a credential the operator does not renew")
+	}
+	if _, ok := credGauge(t, credentialCreated); ok {
+		t.Fatal("a created gauge for a credential the operator does not renew")
+	}
 }
 
 func wantGauge(t *testing.T, vec *prometheus.GaugeVec, name string, at time.Time) {
@@ -258,23 +304,33 @@ func TestCredentialRenewalCrashBeforeTheWrite(t *testing.T) {
 	created := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
 	var mu sync.Mutex
 	failWrites := true
-	g := newCredRig(t, created, interceptor.Funcs{Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+	failing := func(obj client.Object) bool {
 		mu.Lock()
-		fail := failWrites
-		mu.Unlock()
-		if _, ok := obj.(*corev1.Secret); ok && fail {
-			return errors.New("etcd is away")
-		}
-		return cl.Update(ctx, obj, opts...)
-	}})
+		defer mu.Unlock()
+		_, ok := obj.(*corev1.Secret)
+		return ok && failWrites
+	}
+	g := newCredRig(t, created, interceptor.Funcs{
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if failing(obj) {
+				return errors.New("etcd is away")
+			}
+			return cl.Create(ctx, obj, opts...)
+		},
+		Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if failing(obj) {
+				return errors.New("etcd is away")
+			}
+			return cl.Update(ctx, obj, opts...)
+		}})
 	t.Cleanup(func() { g.r.forgetCredential(prodName) })
 	tok, _ := identitywire.ParseAPIToken(g.first)
 
 	g.now = created.Add(61 * 24 * time.Hour)
 	g.pass(ctx, false)
 	answered, _ := g.cell.successor(tok.ID)
-	if answered == "" || g.secret() != g.first {
-		t.Fatal("the cell made no successor, or the failed write changed the Secret")
+	if answered == "" || g.secret() != g.first || g.copied() != "" {
+		t.Fatal("the cell made no successor, or the failed write changed a Secret")
 	}
 	if c := g.cond(); c.Status != metav1.ConditionFalse || c.Reason != "RenewalFailing" || !strings.Contains(c.Message, "etcd is away") {
 		t.Fatalf("condition %+v", c)
@@ -287,8 +343,8 @@ func TestCredentialRenewalCrashBeforeTheWrite(t *testing.T) {
 	g.r = g.reconciler()
 	g.now = g.now.Add(2 * time.Minute)
 	g.pass(ctx, false)
-	if g.secret() != answered || g.cell.made != 1 {
-		t.Fatalf("after the retry: the Secret holds the first answer: %v; the cell made %d", g.secret() == answered, g.cell.made)
+	if g.secret() != answered || g.copied() != answered || g.cell.made != 1 {
+		t.Fatalf("after the retry: the Secrets hold the first answer: %v, %v; the cell made %d", g.secret() == answered, g.copied() == answered, g.cell.made)
 	}
 	if g.clientsWith(answered) != 0 || !g.cell.takes(g.first) {
 		t.Fatal("the successor was used before the pass after its write")
@@ -481,7 +537,7 @@ func TestCredentialRenewalLeavesAlone(t *testing.T) {
 		}
 		g.now = created.Add(61 * 24 * time.Hour)
 		cred := Credentials{Token: g.first} // what this pass read, before the person
-		g.r.reconcileCredentialRenewal(ctx, g.c, g.r.API("https://api.cell-1.example/", cred), cred, false)
+		g.r.reconcileCredentialRenewal(ctx, g.c, g.r.API("https://api.cell-1.example/", cred), cred, credSource{}, false)
 		if g.secret() != theirs {
 			t.Fatal("the operator wrote over a credential a person put in the Secret")
 		}
@@ -494,6 +550,7 @@ func TestCredentialRenewalLeavesAlone(t *testing.T) {
 		for name, bad := range map[string]func(*aerolapi.CreatedAPIToken, string){
 			"another id":           func(a *aerolapi.CreatedAPIToken, _ string) { a.ID = "tok_000000000000" },
 			"another token":        func(a *aerolapi.CreatedAPIToken, other string) { a.Token = other },
+			"another credential":   func(a *aerolapi.CreatedAPIToken, other string) { a.Token, a.ID = other, tokenID(other) },
 			"not a token":          func(a *aerolapi.CreatedAPIToken, _ string) { a.Token = "admin-token" },
 			"another role":         func(a *aerolapi.CreatedAPIToken, _ string) { a.Role = "admin" },
 			"an end that has gone": func(a *aerolapi.CreatedAPIToken, _ string) { a.ExpiresAt = a.CreatedAt.Add(-time.Hour) },
@@ -505,8 +562,8 @@ func TestCredentialRenewalLeavesAlone(t *testing.T) {
 				g.now = created.Add(61 * 24 * time.Hour)
 				cred := Credentials{Token: g.first}
 				api := badRenewal{AerolAPI: g.r.API("https://api.cell-1.example/", cred), change: func(a *aerolapi.CreatedAPIToken) { bad(a, other) }}
-				g.r.reconcileCredentialRenewal(ctx, g.c, api, cred, false)
-				if g.secret() != g.first {
+				g.r.reconcileCredentialRenewal(ctx, g.c, api, cred, credSource{}, false)
+				if g.secret() != g.first || g.copied() != "" {
 					t.Fatal("a wrong answer was written")
 				}
 				if c := g.cond(); c.Reason != "RenewalFailing" || !strings.Contains(c.Message, errSuccessor.Error()) {
@@ -523,7 +580,9 @@ func TestCredentialRenewalLeavesAlone(t *testing.T) {
 		g.now = created.Add(80 * 24 * time.Hour)
 		cred := Credentials{Token: admin}
 		for range 2 {
-			g.r.reconcileCredentialRenewal(ctx, g.c, g.r.API("https://api.cell-1.example/", cred), cred, false)
+			g.r.setCredentialGauges(g.c, created, created.Add(credLife)) // a credential before it
+			g.r.reconcileCredentialRenewal(ctx, g.c, g.r.API("https://api.cell-1.example/", cred), cred, credSource{}, false)
+			noCredGauges(t)
 		}
 		if g.renewCalls() != 0 || len(g.cell.calls) != 1 || meta.FindStatusCondition(g.c.Status.Conditions, CondEnrollmentCredential) != nil {
 			t.Fatalf("an admin token: calls %v, conditions %+v; want one whoami, then nothing", g.cell.calls, g.c.Status.Conditions)
@@ -533,19 +592,29 @@ func TestCredentialRenewalLeavesAlone(t *testing.T) {
 	t.Run("not an API token", func(t *testing.T) {
 		g := newCredRig(t, created, interceptor.Funcs{})
 		cred := Credentials{Token: "enroll-tok"}
-		g.r.reconcileCredentialRenewal(ctx, g.c, g.r.API("https://api.cell-1.example/", cred), cred, false)
+		g.r.setCredentialGauges(g.c, created, created.Add(credLife))
+		g.r.reconcileCredentialRenewal(ctx, g.c, g.r.API("https://api.cell-1.example/", cred), cred, credSource{}, false)
 		if len(g.cell.calls) != 0 {
 			t.Fatalf("calls %v", g.cell.calls)
 		}
+		noCredGauges(t)
 	})
 
 	t.Run("a local cell", func(t *testing.T) {
 		g := newCredRig(t, created, interceptor.Funcs{})
+		g.pass(ctx, false)
 		local := testCluster()
+		local.UID = g.c.UID
 		cred := Credentials{Token: g.first}
-		g.r.reconcileCredentialRenewal(ctx, local, g.r.API("https://api.cell-1.example/", cred), cred, false)
-		if len(g.cell.calls) != 0 {
+		g.r.reconcileCredentialRenewal(ctx, local, g.r.API("https://api.cell-1.example/", cred), cred, credSource{}, false)
+		if len(g.cell.calls) != 1 {
 			t.Fatalf("calls %v", g.cell.calls)
+		}
+		noCredGauges(t)
+		g.r.credMu.Lock()
+		defer g.r.credMu.Unlock()
+		if len(g.r.credMem) != 0 {
+			t.Fatalf("memory left for a cell that is no longer remote: %v", g.r.credMem)
 		}
 	})
 }
@@ -597,6 +666,11 @@ func TestRemoteCellRenewsItsCredentialAndNeverLogsIt(t *testing.T) {
 			return errors.New("etcd is away")
 		}
 		return w.Update(ctx, obj, opts...)
+	}, Create: func(ctx context.Context, w client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+		if s, ok := obj.(*corev1.Secret); ok && s.Name == CredentialCopySecret("prod") && failWrites {
+			return errors.New("etcd is away")
+		}
+		return w.Create(ctx, obj, opts...)
 	}}, labDataRing(remoteCluster()), enrollSecret(first))
 	api := newFakeAPI()
 	api.cell = cell
@@ -748,7 +822,7 @@ func TestCredentialRenewalPaths(t *testing.T) {
 		}
 		g.now = due
 		cred := Credentials{Token: g.first}
-		g.r.reconcileCredentialRenewal(ctx, g.c, g.r.API("https://api.cell-1.example/", cred), cred, false)
+		g.r.reconcileCredentialRenewal(ctx, g.c, g.r.API("https://api.cell-1.example/", cred), cred, credSource{}, false)
 		if c := g.cond(); c.Reason != "RenewalFailing" || !strings.Contains(c.Message, "reading the credential Secret") {
 			t.Fatalf("condition %+v", c)
 		}
@@ -764,7 +838,7 @@ func TestCredentialRenewalPaths(t *testing.T) {
 		g.r = g.reconciler()
 		g.now = due.Add(time.Minute)
 		cred := Credentials{Token: g.first} // the old credential, from a cache behind
-		g.r.reconcileCredentialRenewal(ctx, g.c, g.r.API("https://api.cell-1.example/", cred), cred, false)
+		g.r.reconcileCredentialRenewal(ctx, g.c, g.r.API("https://api.cell-1.example/", cred), cred, credSource{}, false)
 		if g.secret() != next || g.cell.made != 1 {
 			t.Fatalf("the Secret holds the successor: %v; made %d", g.secret() == next, g.cell.made)
 		}

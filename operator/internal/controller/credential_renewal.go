@@ -37,15 +37,21 @@ import (
 //	due (2/3 gone), not backing off ─► POST /v1/tokens/renew ─► the answer
 //	             must be this credential's successor (its derived id, a
 //	             token that parses as itself, role enrollment, an end after
-//	             now) ─► written in the Secret, nothing else
-//	next pass  ─► the Secret's successor: whoami with it is its first use
-//	             (the cell revokes the old one) and gives its times
+//	             now) ─► written in the Secrets, nothing else: the
+//	             operator's copy first, then the person's Secret
+//	             (credential_copy.go); a trade's Secret for a cell that
+//	             traded an enrollment token
+//	next pass  ─► the successor, read as every other caller reads the
+//	             credential: whoami with it is its first use (the cell
+//	             revokes the old one) and gives its times
 //
 // Crash-safe: until the successor's first call the old credential works,
 // and the cell answers a retry with the same successor. So a crash, or a
-// failed write, between the cell's answer and the Secret write costs one
-// more call and gets the same credential. The Secret write always comes
-// before any use.
+// failed write, between the cell's answer and the Secret writes costs one
+// more call and gets the same credential. The writes always come before
+// any use, and one operator process writes: only the leader reconciles,
+// and every write is guarded by what the Secret holds and by its
+// resourceVersion, so a stale writer's write fails instead of landing.
 //
 // A failed renewal waits credentialRetryMin, doubling to
 // credentialRetryMax, before the next: a refusal through the control
@@ -67,6 +73,11 @@ const (
 	// from the cell when nothing else asks: a credential the cell stopped
 	// taking shows within this.
 	credentialCheckEvery = 10 * time.Minute
+	// After a refusal (a 401) the credential is read again after
+	// credentialRecheckMin, doubling to credentialCheckEvery: a 401 that
+	// was not meant clears within a minute, long before the page (whose
+	// alert takes the largest end of the last 15 minutes).
+	credentialRecheckMin = time.Minute
 	// credentialSettle is how long after a renewal a 401 for the successor
 	// is a server not caught up yet (the cell wrote it a moment ago), not
 	// a refusal.
@@ -81,6 +92,10 @@ const (
 	eventCredentialRenewalFailed  = "EnrollmentCredentialRenewalFailed"
 	eventCredentialRenewalRefused = "EnrollmentCredentialRenewalRefused"
 	eventCredentialRefused        = "EnrollmentCredentialRefused"
+	// The person's Secret and the operator's copy (credential_copy.go).
+	eventCredentialSecretBehind = "EnrollmentCredentialSecretBehind"
+	eventCredentialAdopted      = "EnrollmentCredentialAdopted"
+	eventCredentialMirrorFailed = "EnrollmentCredentialMirrorFailed"
 )
 
 // refusedRenewal are the codes of a renewal the cell will not make until a
@@ -108,8 +123,10 @@ type credMemory struct {
 	checked time.Time
 	// renewedAt is when a renewal wrote this credential in the Secret.
 	renewedAt time.Time
-	// refusedAt is when the cell first refused the credential (a 401).
+	// refusedAt is when the cell first refused the credential (a 401),
+	// and recheck how long after a refusal it is read again.
 	refusedAt time.Time
+	recheck   time.Duration
 	// next is the earliest next renewal after a failure, wait the wait
 	// before it, and failed/failReason the failure for the condition.
 	next       time.Time
@@ -117,7 +134,10 @@ type credMemory struct {
 	failed     string
 	failReason string
 	// event names the state the last event told: a state is told once.
-	event string
+	// secretEvent is the same for the Secrets (credential_copy.go), kept
+	// apart so the two never take turns and tell each other's again.
+	event       string
+	secretEvent string
 }
 
 // credMemoryLocked is c's memory, made or started again as needed;
@@ -138,24 +158,33 @@ func (r *ClusterReconciler) credMemoryLocked(c *v1.AerolCluster) *credMemory {
 // forgetCredential drops a cluster's credential gauges and memory once it
 // is deleted: an end left behind would page for a cell that is gone.
 func (r *ClusterReconciler) forgetCredential(name types.NamespacedName) {
-	credentialExpires.DeleteLabelValues(name.Namespace, name.Name)
-	credentialCreated.DeleteLabelValues(name.Namespace, name.Name)
+	clearCredentialGauges(name)
 	r.credMu.Lock()
 	delete(r.credMem, name)
 	r.credMu.Unlock()
 }
 
+// clearCredentialGauges drops a cluster's credential gauges: for a cell
+// with no credential to renew, an end left behind would page for nothing.
+func clearCredentialGauges(name types.NamespacedName) {
+	credentialExpires.DeleteLabelValues(name.Namespace, name.Name)
+	credentialCreated.DeleteLabelValues(name.Namespace, name.Name)
+}
+
 // reconcileCredentialRenewal runs the renewal for a remote cell: api calls
-// the cell with cred, the credential the pass read from the Secret, and
-// unauthorized says a call this pass got a 401. It never fails the pass: a
-// step that did not happen is tried at a later one.
-func (r *ClusterReconciler) reconcileCredentialRenewal(ctx context.Context, c *v1.AerolCluster, api AerolAPI, cred Credentials, unauthorized bool) {
+// the cell with cred, the credential the pass read (src says from where),
+// and unauthorized says a call this pass got a 401. It never fails the
+// pass: a step that did not happen is tried at a later one.
+func (r *ClusterReconciler) reconcileCredentialRenewal(ctx context.Context, c *v1.AerolCluster, api AerolAPI, cred Credentials, src credSource, unauthorized bool) {
+	name := types.NamespacedName{Namespace: c.Namespace, Name: c.Name}
 	if remoteOrchestrator(c) == nil {
+		r.forgetCredential(name)
 		return
 	}
 	tok, err := identitywire.ParseAPIToken(cred.Token)
 	if err != nil {
 		// Not an API token (a lab's admin token): nothing to renew.
+		clearCredentialGauges(name)
 		return
 	}
 	now := r.now()
@@ -163,18 +192,28 @@ func (r *ClusterReconciler) reconcileCredentialRenewal(ctx context.Context, c *v
 	r.credMu.Lock()
 	m := r.credMemoryLocked(c)
 	r.credMu.Unlock()
-	// One reconcile at a time per cluster, so m is this pass's alone.
+	// One reconcile at a time per cluster, so m is this pass's alone. The
+	// events told stay told across a change of credential: a pass that
+	// reads the old credential from a cache behind the renewal's write
+	// gets the same successor, which is not news again.
 	if m.hash != hash {
-		*m = credMemory{uid: m.uid, hash: hash, id: tok.ID, event: m.event}
+		*m = credMemory{uid: m.uid, hash: hash, id: tok.ID, event: m.event, secretEvent: m.secretEvent}
 	}
+	r.reconcileCredentialSecrets(ctx, c, cred, src, tok, m)
 	if m.skip {
+		clearCredentialGauges(name)
 		return
 	}
+	recheck := credentialCheckEvery
+	if !m.refusedAt.IsZero() {
+		recheck = m.recheck
+	}
 	unknown := m.expires.IsZero() && m.refusedAt.IsZero()
-	if unknown || (unauthorized && m.refusedAt.IsZero()) || now.Sub(m.checked) >= credentialCheckEvery {
+	if unknown || (unauthorized && m.refusedAt.IsZero()) || now.Sub(m.checked) >= recheck {
 		r.readCredential(ctx, api, m, now)
 	}
 	if m.skip {
+		clearCredentialGauges(name)
 		return
 	}
 	if m.refusedAt.IsZero() && !m.expires.IsZero() && !m.created.IsZero() && m.created.Before(m.expires) &&
@@ -202,10 +241,7 @@ func (r *ClusterReconciler) readCredential(ctx context.Context, api AerolAPI, m 
 			// caught up yet.
 			return
 		}
-		m.checked = now
-		if m.refusedAt.IsZero() {
-			m.refusedAt = now
-		}
+		m.refused(now)
 		return
 	case err != nil:
 		log.FromContext(ctx).Info("reading the enrollment credential from the cell failed; retrying", "token_id", m.id, "err", err.Error())
@@ -225,8 +261,20 @@ func (r *ClusterReconciler) readCredential(ctx context.Context, api AerolAPI, m 
 	}
 }
 
+// refused notes a 401 for m's credential at now: it is read again after
+// credentialRecheckMin, then twice as long each time, up to
+// credentialCheckEvery.
+func (m *credMemory) refused(now time.Time) {
+	m.checked = now
+	if m.refusedAt.IsZero() {
+		m.refusedAt, m.recheck = now, credentialRecheckMin
+		return
+	}
+	m.recheck = min(2*m.recheck, credentialCheckEvery)
+}
+
 // renewCredential asks the cell for the successor of tok, which cred holds,
-// and writes it in the Secret.
+// and writes it in the Secrets.
 func (r *ClusterReconciler) renewCredential(ctx context.Context, c *v1.AerolCluster, api AerolAPI, cred Credentials, tok identitywire.APIToken, m *credMemory, now time.Time) {
 	next, err := api.RenewToken(ctx)
 	if err == nil {
@@ -234,11 +282,12 @@ func (r *ClusterReconciler) renewCredential(ctx context.Context, c *v1.AerolClus
 	}
 	if aerolapi.IsStatus(err, http.StatusUnauthorized) {
 		// The cell no longer takes it: reportCredential says so.
-		m.refusedAt = now
+		m.refused(now)
 		return
 	}
+	var mirrorErr error
 	if err == nil {
-		err = r.writeCredential(ctx, c, cred.Token, next.Token)
+		mirrorErr, err = r.writeCredential(ctx, c, cred.Token, next.Token)
 	}
 	if err != nil {
 		m.wait = min(max(2*m.wait, credentialRetryMin), credentialRetryMax)
@@ -257,10 +306,50 @@ func (r *ClusterReconciler) renewCredential(ctx context.Context, c *v1.AerolClus
 	// the Secret, and its whoami then is the successor's first use and
 	// reads its times from the cell (checked is zero).
 	*m = credMemory{uid: m.uid, hash: sha256.Sum256([]byte(next.Token)), id: next.ID,
-		created: next.CreatedAt.UTC(), expires: next.ExpiresAt.UTC(), renewedAt: now, event: m.event}
+		created: next.CreatedAt.UTC(), expires: next.ExpiresAt.UTC(), renewedAt: now, event: m.event, secretEvent: m.secretEvent}
+	home := successorSecret(c)
 	r.credEvent(c, m, "renewed:"+next.ID, corev1.EventTypeNormal, eventCredentialRenewed, fmt.Sprintf(
-		"renewed enrollment credential %s: its successor %s ends %s and is in the Secret; the cell revokes %s at the successor's first call",
-		old, next.ID, day(next.ExpiresAt), old))
+		"renewed enrollment credential %s: its successor %s ends %s and is in Secret %s; the cell revokes %s at the successor's first call",
+		old, next.ID, day(next.ExpiresAt), home, old))
+	if mirrorErr != nil {
+		user := remoteOrchestrator(c).EnrollmentSecret.Name
+		log.FromContext(ctx).Info("the successor is in the operator's copy, not in the person's Secret", "token_id", next.ID, "secret", user, "err", mirrorErr.Error())
+		// The key the behind notice would take: this event tells it.
+		eventOnce(r, c, &m.secretEvent, "behind:"+old+":"+next.ID, corev1.EventTypeWarning, eventCredentialMirrorFailed, fmt.Sprintf(
+			"renewed enrollment credential %s into %s, which is in Secret %s; writing it in Secret %s too failed: %v. The operator goes on with %s from Secret %s, so do not delete that Secret: %s stops working at %s's first call",
+			old, next.ID, home, user, mirrorErr, next.ID, home, old, next.ID))
+	}
+}
+
+// successorSecret is where a renewal writes the successor first: the
+// trade's Secret, or the operator's copy.
+func successorSecret(c *v1.AerolCluster) string {
+	if enrollmentMode(c) {
+		return EnrollmentCredentialSecret(c.Name)
+	}
+	return CredentialCopySecret(c.Name)
+}
+
+// reconcileCredentialSecrets acts on where the pass's credential came from
+// (credential_copy.go): the operator's copy takes a credential a person
+// put in their Secret, and a person's Secret that holds one the copy's was
+// renewed from is told once, and left as it is.
+func (r *ClusterReconciler) reconcileCredentialSecrets(ctx context.Context, c *v1.AerolCluster, cred Credentials, src credSource, tok identitywire.APIToken, m *credMemory) {
+	user, own := remoteOrchestrator(c).EnrollmentSecret.Name, CredentialCopySecret(c.Name)
+	switch {
+	case src.adopt:
+		if err := r.adoptCredential(ctx, c, cred.Token, src.copyHash); err != nil {
+			log.FromContext(ctx).Info("the operator's copy could not take the person's enrollment credential; retrying", "token_id", tok.ID, "err", err.Error())
+			return
+		}
+		eventOnce(r, c, &m.secretEvent, "adopted:"+tok.ID, corev1.EventTypeNormal, eventCredentialAdopted, fmt.Sprintf(
+			"Secret %s holds enrollment credential %s, which is neither the one in Secret %s nor one that was renewed into it: a person put it there. The operator uses %s from now on, and Secret %s holds it too",
+			user, tok.ID, own, tok.ID, own))
+	case src.behind:
+		eventOnce(r, c, &m.secretEvent, "behind:"+src.userID+":"+tok.ID, corev1.EventTypeNormal, eventCredentialSecretBehind, fmt.Sprintf(
+			"Secret %s holds enrollment credential %s, which the operator renewed into %s; %s is in Secret %s, and the operator uses it. %s stopped working at its successor's first call. A GitOps tool (Argo CD, Flux, External Secrets) that manages Secret %s puts the old credential back at each sync: that is safe while Secret %s is there, so do not delete it",
+			user, src.userID, tok.ID, tok.ID, own, src.userID, user, own))
+	}
 }
 
 // errSuccessor refuses an answer that is not the credential's successor.
@@ -289,26 +378,36 @@ func checkSuccessor(old identitywire.APIToken, next aerolapi.CreatedAPIToken, no
 // start from, so a person put it there; theirs stands.
 var errCredentialMoved = errors.New("the credential Secret changed during the renewal; the operator leaves it as it is")
 
-// writeCredential puts next in the credential Secret in place of old. A
-// Secret that already holds next is done; one that holds neither is a
-// person's, and is left alone.
-func (r *ClusterReconciler) writeCredential(ctx context.Context, c *v1.AerolCluster, old, next string) error {
+// writeCredential puts next in place of old: in the trade's Secret for a
+// cell that traded an enrollment token; otherwise in the operator's copy,
+// then in the person's Secret (credential_copy.go). A Secret that already
+// holds next is done; one that holds neither is a person's, and is left
+// alone. err is a write the successor is not in yet, so it is not used;
+// mirrorErr is a person's Secret that does not have it, which the
+// operator only tells, since its copy has it.
+func (r *ClusterReconciler) writeCredential(ctx context.Context, c *v1.AerolCluster, old, next string) (mirrorErr, err error) {
+	if !enrollmentMode(c) {
+		if err := r.writeCopy(ctx, c, old, next); err != nil {
+			return nil, err
+		}
+		return r.mirrorCredential(ctx, c, next), nil
+	}
 	var s corev1.Secret
-	if err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: credentialSecretName(c)}, &s); err != nil {
-		return fmt.Errorf("reading the credential Secret: %w", err)
+	if err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: EnrollmentCredentialSecret(c.Name)}, &s); err != nil {
+		return nil, fmt.Errorf("reading the credential Secret: %w", err)
 	}
 	switch strings.TrimSpace(string(s.Data[EnrollmentTokenKey])) {
 	case next:
-		return nil
+		return nil, nil
 	case old:
 	default:
-		return errCredentialMoved
+		return nil, errCredentialMoved
 	}
 	s.Data[EnrollmentTokenKey] = []byte(next)
 	if err := r.Update(ctx, &s); err != nil {
-		return fmt.Errorf("writing the credential Secret: %w", err)
+		return nil, fmt.Errorf("writing the credential Secret: %w", err)
 	}
-	return nil
+	return nil, nil
 }
 
 // credentialSecretName is the Secret c's enrollment credential is in.
@@ -368,9 +467,14 @@ func (r *ClusterReconciler) setCredentialGauges(c *v1.AerolCluster, created, exp
 // credEvent sends an event once for each state: key names the state, and
 // the same key again sends nothing.
 func (r *ClusterReconciler) credEvent(c *v1.AerolCluster, m *credMemory, key, typ, reason, msg string) {
-	if m.event == key {
+	eventOnce(r, c, &m.event, key, typ, reason, msg)
+}
+
+// eventOnce sends an event unless *last is key already, and remembers key.
+func eventOnce(r *ClusterReconciler, c *v1.AerolCluster, last *string, key, typ, reason, msg string) {
+	if *last == key {
 		return
 	}
-	m.event = key
+	*last = key
 	r.event(c, typ, reason, msg)
 }

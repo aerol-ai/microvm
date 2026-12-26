@@ -1400,14 +1400,17 @@ life have gone:
 
 1. It asks the control cell for the credential's successor. A retry gets
    the same successor, so a crash or a failed write costs nothing.
-2. It writes the successor in the same Secret, under the key `token`. It
-   keeps the Secret's other keys.
+2. It writes the successor under the key `token`, and keeps each Secret's
+   other keys. With `enrollmentSecret`, it writes it first in a Secret of
+   its own, `<cluster>-credential`, then in your Secret too. With a traded
+   token, it writes it in `<cluster>-enrollment`.
 3. It uses the successor from its next pass. That first call makes the
    control cell revoke the old credential.
 
 It takes the credential's times from the control cell, never from its own
-clock. This alert fires when less than a third of the life has been left
-for an hour: the renewal is failing.
+clock. This alert fires when the renewal is more than an hour overdue: the
+renewal is failing. An operator that restarts over and over still fires
+it, because the alert reads the last 30 minutes, not only the last value.
 
 **Check.** The AerolCluster's `EnrollmentCredential` condition says why:
 `kubectl -n <namespace> get aerolcluster <cluster> -o jsonpath='{.status.conditions[?(@.type=="EnrollmentCredential")]}'`.
@@ -1419,18 +1422,36 @@ only, never the token.
 |---|---|---|
 | `RenewalRefused` | The control plane refused the renewal (`credential_renewal_refused`), or the credential is not one that may renew (`enrollment_credential_only`). The message has the code. The operator asks again at most once an hour. | Ask Aerol: the account may be closed or suspended. |
 | `RenewalFailing` | The call or the Secret write failed. The message has the error and the time of the next try (it waits 1 minute after a failure, doubling up to an hour). | Fix what the error names: the control cell out of reach, or the operator not allowed to write the Secret. |
-| `RenewalFailing`, "the credential Secret changed during the renewal" | Someone wrote another credential in the Secret during the renewal. The operator leaves a credential it did not write alone. | Nothing, if the new credential is the one you want. See the GitOps note below. |
+| `RenewalFailing`, "the credential Secret changed during the renewal" | Someone wrote another credential in the Secret, or in `<cluster>-credential`, while the renewal ran. The operator does not write over a credential it did not write. At its next pass it uses the new one. | Nothing, if the new credential is the one you want. |
+| `RenewalFailing`, "is not the operator's" | A Secret named `<cluster>-credential` exists, and the AerolCluster does not own it. The operator keeps its copy of the credential there. | Rename or delete that Secret. The operator makes its own at the next renewal. |
 | `Refused` | The control cell no longer takes the credential. | See [AerolVMEnrollmentCredentialExpiring](#aerolvmenrollmentcredentialexpiring). |
 | `CannotRenew` (status Unknown) | The control cell does not say when the credential was made (it is older than this operator), so the operator cannot renew it. Only the page fires for it. | Upgrade the control cell, or ask Aerol for a new credential before this one ends. |
 
 Events on the AerolCluster: `EnrollmentCredentialRenewed`,
 `EnrollmentCredentialRenewalFailed`, `EnrollmentCredentialRenewalRefused`
-and `EnrollmentCredentialRefused`, each sent once for each state.
+and `EnrollmentCredentialRefused`, each sent once for each state. With
+`enrollmentSecret` there are three more, also sent once:
 
-**GitOps.** If a tool such as Argo CD or Flux syncs the credential Secret,
-it puts the old credential back after each renewal. Once the successor
-has been used, the old credential no longer works. Leave the Secret's
-data out of the tool's sync.
+- `EnrollmentCredentialSecretBehind` (Normal): your Secret holds an old
+  credential, one the operator has renewed since. The operator uses the
+  current one, from `<cluster>-credential`. See the GitOps note below.
+- `EnrollmentCredentialAdopted` (Normal): your Secret holds a credential
+  that is not an old one, so a person put it there. The operator uses it
+  from now on, and copies it to `<cluster>-credential`.
+- `EnrollmentCredentialMirrorFailed` (Warning): the renewal wrote the
+  successor in `<cluster>-credential`, but not in your Secret. The event
+  has the error. The operator goes on from `<cluster>-credential`. Fix the
+  error if you want your Secret to hold the current credential.
+
+**GitOps.** A tool such as Argo CD, Flux or External Secrets may manage
+the Secret that `enrollmentSecret` names. After each renewal it puts back
+the credential that git holds, which no longer works. That is safe: the
+operator keeps the current credential in `<cluster>-credential` and uses
+that one. The Secret belongs to the AerolCluster, so it goes when the
+AerolCluster goes. **Do not delete `<cluster>-credential`.** Without it,
+the operator reads your Secret again, and the old credential there is
+refused. To give the cell a new credential, put it in your Secret (or in
+git): the operator takes it as yours.
 
 ## AerolVMEnrollmentCredentialExpiring
 
@@ -1442,7 +1463,9 @@ time of the refusal as the credential's end.) Once the credential ends,
 the operator can no longer call the control cell: no upgrades, no
 certificate renewals and no new nodes, and every reconcile fails. A
 credential with a life under 21 days does not page while its renewal is
-still ahead.
+still ahead. A refusal pages once it has lasted 15 minutes. The operator
+reads a refused credential again after 1 minute (then 2, 4, 8 and 10), so
+a refusal that clears does not page.
 
 **Check.** The `EnrollmentCredential` condition, as in
 [AerolVMEnrollmentCredentialRenewalLate](#aerolvmenrollmentcredentialrenewallate).
@@ -1459,7 +1482,8 @@ still ahead.
   If the Secret has other keys (`<cluster>-enrollment` can hold
   `ca.crt`), use `kubectl edit` instead and change `token` only. The
   operator reads it at its next pass, and the condition goes back to
-  `Valid`.
+  `Valid`. With `enrollmentSecret`, the operator also copies it to
+  `<cluster>-credential` (an `EnrollmentCredentialAdopted` event).
 
 ## SandboxdEdgeCertExpiring
 

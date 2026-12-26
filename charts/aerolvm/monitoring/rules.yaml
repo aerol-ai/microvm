@@ -514,29 +514,44 @@ groups:
       # The remote cell's enrollment credential (#2300): the API token its
       # operator calls the control cell with, which ends. The operator
       # renews it once 2/3 of its life has gone, from the times the cell
-      # gives (the two series), so under 1/3 left for an hour is a renewal
-      # that is failing. created is absent when the cell does not say when
-      # the credential was made: then only the page below can fire.
+      # gives (the two series). created is absent when the cell does not
+      # say when the credential was made: then only the page below can
+      # fire.
+      #
+      # Both alerts read each series' largest value over a window, not the
+      # last one, and say how long the trouble has lasted in the value
+      # itself. So an operator that restarts (a crash loop, a leader
+      # change) and leaves gaps shorter than the window resets nothing, as
+      # a long `for` would. A renewal moves both series up at once, so it
+      # clears an alert at the next evaluation. Of two operator pods'
+      # series (an old leader's, still in the window), the worse one
+      # counts.
+      #
+      # Late: the value is how long ago the renewal was due (2/3 of the
+      # life gone): over an hour is a renewal that is failing.
       - alert: AerolVMEnrollmentCredentialRenewalLate
-        expr: min by (namespace, aerolcluster_namespace, aerolcluster) ((aerolvm_enrollment_credential_expires_seconds - time()) / (aerolvm_enrollment_credential_expires_seconds - aerolvm_enrollment_credential_created_seconds)) < 1 / 3
-        for: 1h
+        expr: max by (namespace, aerolcluster_namespace, aerolcluster) ((max_over_time(aerolvm_enrollment_credential_expires_seconds[30m]) - max_over_time(aerolvm_enrollment_credential_created_seconds[30m])) / 3 - (max_over_time(aerolvm_enrollment_credential_expires_seconds[30m]) - time())) > 3600
+        for: 5m
         labels:
           severity: warning
           component: byoc
         annotations:
           summary: "{{ $labels.aerolcluster }}'s enrollment credential is past its renewal time and not renewed"
-          description: "The enrollment credential the operator of AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} calls the control cell with has {{ $value | humanizePercentage }} of its life left, and the operator renews it once two thirds have gone. The AerolCluster's EnrollmentCredential condition says why the renewal has not happened: RenewalRefused (the control plane refused it, with the code), RenewalFailing (the error), or Refused (the cell no longer takes the credential)."
+          description: "The enrollment credential the operator of AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} calls the control cell with was due for renewal {{ $value | humanizeDuration }} ago: the operator renews it once two thirds of its life have gone. The AerolCluster's EnrollmentCredential condition says why the renewal has not happened: RenewalRefused (the control plane refused it, with the code), RenewalFailing (the error), or Refused (the cell no longer takes the credential)."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmenrollmentcredentialrenewallate"
       # Under 7 days left: the page. A credential the cell refused counts
-      # as ended (the operator sets the end to the refusal). The unless
-      # keeps a short-lived credential (a life under 21 days) quiet while
-      # its renewal is still ahead.
+      # as ended (the operator sets the end to the refusal); the 15-minute
+      # window means a refusal pages only once it has lasted that long,
+      # and the operator reads a refused credential again within a minute,
+      # so one 401 that was not meant never pages. The unless keeps a
+      # short-lived credential (a life under 21 days) quiet while its
+      # renewal is still ahead.
       - alert: AerolVMEnrollmentCredentialExpiring
         expr: |-
-          (min by (namespace, aerolcluster_namespace, aerolcluster) (aerolvm_enrollment_credential_expires_seconds) - time() < 604800)
+          (min by (namespace, aerolcluster_namespace, aerolcluster) (max_over_time(aerolvm_enrollment_credential_expires_seconds[15m])) - time() < 604800)
           unless on (namespace, aerolcluster_namespace, aerolcluster)
-          (min by (namespace, aerolcluster_namespace, aerolcluster) ((aerolvm_enrollment_credential_expires_seconds - time()) / (aerolvm_enrollment_credential_expires_seconds - aerolvm_enrollment_credential_created_seconds)) >= 1 / 3)
-        for: 10m
+          (min by (namespace, aerolcluster_namespace, aerolcluster) ((max_over_time(aerolvm_enrollment_credential_expires_seconds[15m]) - time()) / (max_over_time(aerolvm_enrollment_credential_expires_seconds[15m]) - max_over_time(aerolvm_enrollment_credential_created_seconds[15m]))) >= 1 / 3)
+        for: 5m
         labels:
           severity: critical
           component: byoc
