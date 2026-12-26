@@ -451,8 +451,8 @@ var supportEventReasons = supportWords(
 	"EnrollmentFailing", "EnrollmentRefused", "EnrollmentTokenIgnored", "SubCAEnrollmentNeedsSigning",
 	"SubCAEnrollmentSigned", "SubCAEnrollmentWaits",
 	// The edge state report (edge_state_report.go): Aerol's orchestrator
-	// refused it.
-	"EdgeStateRefused",
+	// refused it, or no gateway sends it.
+	"EdgeStateRefused", "EdgeStateNotSent",
 	// A new cell from server 0's backup (restore.go). The refusal code is
 	// in the message, not the reason.
 	"RestoreStarted", "RestoreRefused", "RestoreClusterIDMismatch", "RestorePodFailed", "Restored",
