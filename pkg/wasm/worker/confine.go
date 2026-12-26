@@ -289,9 +289,10 @@ var ErrNoSpillRoot = errors.New("no worker audit spill folder (SB_AUDIT_SPILL_DI
 // and cannot open the one above. (Workers are also not dumpable, so none
 // can take another's descriptors through /proc.)
 //
-// A folder there that is not this sandboxd's, such as one privilege mode
-// single gave the worker's user before the node switched to split, is
-// refused, never taken over (#2274).
+// A folder there that is not this sandboxd's is refused, never taken
+// over. Privilege mode single gives each folder to the worker's user; on a
+// VM switched to split, the agent-folders walk gives such a folder this
+// layout before sandboxd starts (internal/rootd shareWasmSpill, #2274).
 func SharedSpillFolder(label string, gid int) error {
 	root := strings.TrimSpace(os.Getenv(spillEnv))
 	if root == "" {

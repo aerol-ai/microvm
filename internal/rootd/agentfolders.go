@@ -15,6 +15,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/rootfolder"
 	"github.com/aerol-ai/microvm/internal/rootpolicy"
+	"github.com/aerol-ai/microvm/pkg/auditlog"
 )
 
 // The agent's folders on a VM in privilege mode split (plans/security-gaps-
@@ -36,7 +37,9 @@ import (
 // uid 61000; a V8 jail's) keep their owner, with one exception: a WASM
 // compile cache privilege mode single gave the worker is removed
 // (singleWasmCache), so split makes the cache again in a way its workers
-// can use. It follows no link: each entry
+// can use; and a WASM audit spill folder single gave the worker is given
+// split's layout (shareWasmSpill), so the drain can read what is in it
+// (#2274). It follows no link: each entry
 // is opened without following one (O_PATH|O_NOFOLLOW on Linux), its owner,
 // kind and link count are read from that handle, and the chown goes
 // through the same handle, so a name swapped between the look and the
@@ -65,6 +68,12 @@ type AgentFolders struct {
 	// (singleWasmCache). An empty root turns that off.
 	WasmCacheRoot string
 	WasmWorkerUID uint32
+	// WasmSpillRoot is the WASM workers' audit spill root as sandboxd and
+	// the helper work it out (wasmSpillRoot), and WasmWorkerGID the
+	// workers' group: with WasmWorkerUID they name the spill folders single
+	// mode left (wasmSpillFolder). An empty root turns that off.
+	WasmSpillRoot string
+	WasmWorkerGID uint32
 }
 
 // AgentFolderResult is what one walk did.
@@ -84,6 +93,13 @@ type AgentFolderResult struct {
 	// is left as it was, and the walk goes on.
 	ForgottenCaches int
 	CacheErrors     []string
+	// SpillFolders are the WASM spill folders single mode left that now
+	// have split's layout (shareWasmSpill), and SpillFiles the files in
+	// them given the workers' group. SpillLeft are the other entries in
+	// those folders, left as they were. SpillErrors say why a folder could
+	// not be changed; it stays the worker's, and the next walk tries again.
+	SpillFolders, SpillFiles, SpillLeft int
+	SpillErrors                         []string
 }
 
 // maxAgentFolderDepth bounds the walk. sandboxd's deepest folders are a few
@@ -168,7 +184,37 @@ func AgentFoldersFromEnv(getenv func(string) string, who string) (AgentFolders, 
 		}
 	}
 	cacheRoot, worker := wasmCacheSettings(getenv, uid)
-	return AgentFolders{Dirs: outermost(dirs), UID: uid, GID: gid, WasmCacheRoot: cacheRoot, WasmWorkerUID: worker}, nil
+	f := AgentFolders{Dirs: outermost(dirs), UID: uid, GID: gid, WasmCacheRoot: cacheRoot, WasmWorkerUID: worker}
+	if root, wuid, wgid := wasmSpillSettings(getenv, uid); root != "" {
+		f.WasmSpillRoot, f.WasmWorkerUID, f.WasmWorkerGID = root, wuid, wgid
+	}
+	return f, nil
+}
+
+// wasmSpillSettings are the WASM audit spill root and the WASM worker's
+// uid and group, from sandboxd's settings, for wasmSpillFolder. As for the
+// cache (wasmCacheSettings), a setting that is not usable turns it off
+// rather than stopping sandboxd's start, and so does a worker uid of
+// root's or the agent's.
+func wasmSpillSettings(getenv func(string) string, agent uint32) (string, uint32, uint32) {
+	bad := false
+	path := func(k, def string) string {
+		raw := strings.TrimSpace(getenv(k))
+		if raw == "" {
+			raw = def
+		}
+		if !filepath.IsAbs(raw) {
+			bad = true
+		}
+		return filepath.Clean(raw)
+	}
+	root := wasmSpillRoot(path)
+	uid, uerr := envInt(getenv, "SB_WASM_WORKER_UID", defaultWasmWorkerID)
+	gid, gerr := envInt(getenv, "SB_WASM_WORKER_GID", defaultWasmWorkerID)
+	if bad || uerr != nil || gerr != nil || uid <= 0 || uid > math.MaxInt32 || uint32(uid) == agent || gid <= 0 || gid > math.MaxInt32 {
+		return "", 0, 0
+	}
+	return root, uint32(uid), uint32(gid)
 }
 
 // wasmCacheSettings are the WASM compile cache root and the WASM worker's
@@ -388,6 +434,18 @@ func giveEntry(fd int, name, path string, dev uint64, f AgentFolders, res *Agent
 		res.SkippedLinks++
 		return nil
 	}
+	if typ == unix.S_IFDIR && f.wasmSpillFolder(path) {
+		switch e.st.Uid {
+		case f.WasmWorkerUID:
+			shareWasmSpill(e, path, f, res)
+			return nil
+		case f.UID:
+			// Split's layout already (pkg/wasm/worker SharedSpillFolder,
+			// or an earlier walk): its workers write in it, and root does
+			// not walk a folder they write.
+			return nil
+		}
+	}
 	if typ == unix.S_IFDIR && f.singleWasmCache(path, e.st.Uid) {
 		forgetWasmCache(e, path, dev, res)
 		return nil
@@ -441,6 +499,107 @@ func (f AgentFolders) singleWasmCache(path string, uid uint32) bool {
 		return name != "" && !strings.Contains(name, "/") && rootpolicy.CheckWasmCache(name) == nil
 	}
 	return strings.HasPrefix(rel, "slots/") && rootpolicy.CheckWasmCache(rel) == nil
+}
+
+// wasmSpillFolder reports whether path is a WASM worker's audit spill
+// folder: directly in the spill root, named as the supervisor names one
+// (rootpolicy.CheckWasmSpill) or as a retired one
+// (auditlog.WorkerSpillRetiredPrefix and such a name).
+func (f AgentFolders) wasmSpillFolder(path string) bool {
+	if f.WasmSpillRoot == "" || filepath.Dir(path) != f.WasmSpillRoot {
+		return false
+	}
+	name := strings.TrimPrefix(filepath.Base(path), auditlog.WorkerSpillRetiredPrefix)
+	return name != "" && rootpolicy.CheckWasmSpill(name) == nil
+}
+
+// shareWasmSpill gives a spill folder privilege mode single left split's
+// layout (#2274). Single gives each worker's folder to the worker's user,
+// 0700 (pkg/wasm/worker privateSpill); split's sandboxd, not root, can
+// neither enter nor drain it, and makes no folder in its place
+// (SharedSpillFolder refuses one that is not its own). Split's layout: the
+// folder the agent's, in the workers' group, 0770; the spill file and its
+// lock the worker's, in the workers' group, 0640, so the drain reads them
+// through the group and the worker still appends and locks as their owner.
+//
+// So each plain file in it with one name that the worker owns keeps its
+// owner and goes to the workers' group, 0640. Nothing else in it changes
+// (a link, a folder, a file with a second name or someone else's, another
+// file system: counted in SpillLeft), and the walk goes no deeper. Every
+// change goes through the handle the walk looked at. The files go first and
+// the folder's owner last: a walk stopped half way finds the folder still
+// the worker's, and does the rest next time. A folder that already has the
+// layout changes and counts nothing. A change that fails is named in
+// SpillErrors and the walk goes on, as for a cache: sandboxd still starts,
+// and that folder's records wait for the next walk.
+func shareWasmSpill(e *entry, path string, f AgentFolders, res *AgentFolderResult) {
+	dev := uint64(e.st.Dev)
+	convert := e.st.Uid != f.UID || e.st.Gid != f.WasmWorkerGID || uint32(e.st.Mode)&0o7777 != 0o770
+	err := func() error {
+		sub, err := e.openDir(dev)
+		if err != nil {
+			return err
+		}
+		if sub < 0 {
+			return errors.New("it changed while the walk looked at it")
+		}
+		names, err := readNames(sub)
+		if err == nil {
+			for _, name := range names {
+				if err = shareSpillFile(sub, name, path+"/"+name, dev, f, res, convert); err != nil {
+					break
+				}
+			}
+		}
+		_ = unix.Close(sub)
+		if err != nil || !convert {
+			return err
+		}
+		if err := e.chmod(0o770); err != nil {
+			return err
+		}
+		if err := e.chown(f.UID, f.WasmWorkerGID); err != nil {
+			return err
+		}
+		res.Changed++
+		res.SpillFolders++
+		return nil
+	}()
+	if err != nil && !errors.Is(err, unix.ENOENT) {
+		res.SpillErrors = append(res.SpillErrors, fmt.Sprintf("%s: %v", path, err))
+	}
+}
+
+// shareSpillFile gives one entry of a spill folder (the open folder dfd)
+// the workers' group, 0640, if it is a plain file with one name the worker
+// owns; left counts any other entry in SpillLeft.
+func shareSpillFile(dfd int, name, path string, dev uint64, f AgentFolders, res *AgentFolderResult, left bool) error {
+	e, err := openEntry(dfd, name)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	defer e.close()
+	res.Walked++
+	if e.st.Mode&unix.S_IFMT != unix.S_IFREG || e.st.Nlink != 1 || e.st.Uid != f.WasmWorkerUID || uint64(e.st.Dev) != dev || e.mountRoot() {
+		if left {
+			res.SpillLeft++
+		}
+		return nil
+	}
+	if e.st.Gid == f.WasmWorkerGID && uint32(e.st.Mode)&0o7777 == 0o640 {
+		return nil
+	}
+	if err := e.chown(e.st.Uid, f.WasmWorkerGID); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	if err := e.chmod(0o640); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	res.SpillFiles++
+	return nil
 }
 
 // forgetWasmCache removes a cache single mode left (singleWasmCache):

@@ -3,6 +3,8 @@
 package rootd
 
 import (
+	"strconv"
+
 	"golang.org/x/sys/unix"
 )
 
@@ -33,6 +35,15 @@ func (e *entry) chown(uid, gid uint32) error {
 		return err
 	}
 	return unix.Fchownat(e.fd, "", u, g, unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW)
+}
+
+// chmod changes the mode through the handle. fchmod refuses an O_PATH
+// handle, and fchmodat takes AT_EMPTY_PATH only from Linux 6.6, so it goes
+// through the handle's /proc/self/fd name, which names the file the walk
+// looked at, not whatever is at its name now. The walk calls it on a
+// folder or a plain file only, never a link.
+func (e *entry) chmod(mode uint32) error {
+	return unix.Chmod("/proc/self/fd/"+strconv.Itoa(e.fd), mode)
 }
 
 // mountRoot reports whether the entry is the root of a mount, a bind mount
