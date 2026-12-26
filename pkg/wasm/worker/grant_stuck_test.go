@@ -11,12 +11,20 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // hungOpens stands in an open that hangs in the kernel for each FIFO in
 // fifos (an open of a FIFO for reading waits for a writer, as an open on a
 // stalled NFS or FUSE mount waits for its server), and counts the opens
 // stuck there right now.
+//
+// The open is tried again when a signal ends it with EINTR, as walkOpen's
+// openatRetry and os.Open do. macOS ends a FIFO open that waits for a
+// writer whenever a signal lands on its thread, even under SA_RESTART, and
+// the Go runtime's own signals are enough: the bare open failed
+// TestOpenGrantCapsOpensInFlight about one run in 20 there.
 func hungOpens(t *testing.T, fifos ...string) *atomic.Int32 {
 	t.Helper()
 	var stuck atomic.Int32
@@ -34,7 +42,7 @@ func hungOpens(t *testing.T, fifos ...string) *atomic.Int32 {
 		}
 		stuck.Add(1)
 		defer stuck.Add(-1)
-		fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+		fd, err := openatRetry(unix.AT_FDCWD, path, unix.O_RDONLY|unix.O_CLOEXEC)
 		if err != nil {
 			return nil, err
 		}
@@ -43,14 +51,28 @@ func hungOpens(t *testing.T, fifos ...string) *atomic.Int32 {
 	t.Cleanup(func() {
 		// Let every stuck open return before the next test.
 		for _, f := range fifos {
-			if fd, err := syscall.Open(f, syscall.O_WRONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0); err == nil {
-				_ = syscall.Close(fd)
-			}
+			defer releaseFIFO(t, f)()
 		}
 		waitFor(t, "the stuck opens to return", func() bool { return stuck.Load() == 0 })
 		grantOpener = prev
 	})
 	return &stuck
+}
+
+// releaseFIFO lets every open of fifo for reading return, until the
+// returned func closes it. It holds fifo open for reading and writing,
+// which needs no reader. A write-only open would need a reader in the
+// kernel at that very moment, and a reader between two tries (a signal
+// ended its open: macOS gives EINTR, and Linux leaves the open to run the
+// handler, then restarts it) is not there: the open fails with ENXIO, and
+// the next try waits for good.
+func releaseFIFO(t *testing.T, fifo string) (closeIt func()) {
+	t.Helper()
+	fd, err := syscall.Open(fifo, syscall.O_RDWR|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("release %s: %v", fifo, err)
+	}
+	return func() { _ = syscall.Close(fd) }
 }
 
 // An open stuck on a stalled mount holds one of sandboxd's threads until it
@@ -117,17 +139,14 @@ func TestOpenGrantTimesOut(t *testing.T) {
 	}
 	// The mount answers: the stuck open returns, its file is closed, and
 	// the path opens again.
-	fd, err := syscall.Open(hung, syscall.O_WRONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	release := releaseFIFO(t, hung)
 	waitFor(t, "the stuck open to return", func() bool {
 		grantOpensMu.Lock()
 		defer grantOpensMu.Unlock()
 		_, still := grantStuck[hung]
 		return !still && stuck.Load() == 0
 	})
-	_ = syscall.Close(fd)
+	release()
 }
 
 // At most maxGrantOpens opens run at once, stuck ones included: stalled
@@ -151,9 +170,7 @@ func TestOpenGrantCapsOpensInFlight(t *testing.T) {
 		t.Fatalf("%d stuck, want 2", stuck.Load())
 	}
 	for _, p := range []string{a, b} {
-		if fd, err := syscall.Open(p, syscall.O_WRONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0); err == nil {
-			defer syscall.Close(fd)
-		}
+		defer releaseFIFO(t, p)()
 	}
 	waitFor(t, "the stuck opens to end", func() bool {
 		grantOpensMu.Lock()
