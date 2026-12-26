@@ -592,18 +592,14 @@ the chart refuses it in every mode so a change of mode cannot make it
 clash), Kubernetes' nonroot 65532 and nobody's 65534 (other pods run as
 them), and worker.firecracker.jailerUID
 when Firecracker is on (every VM runs as it). And an id no process can
-have: past 4294967294 ((uid_t)-1 is "leave the id"). A number from a
-values file is a float64 to Helm: it is printed as a whole number first,
-and anything that is not one is refused. */ -}}
+have: past 4294967294 ((uid_t)-1 is "leave the id"). The id is read as
+aerolvm.wholeID reads it, and anything that is not a whole number is
+refused. */ -}}
 {{- define "aerolvm.isolateJailUID" -}}
 {{- $v := .Values.worker.isolate.jailUID }}
-{{- $s := toString $v }}
-{{- if kindIs "float64" $v }}
-{{- $whole := printf "%.0f" $v }}
-{{- if eq (float64 $whole) $v }}{{ $s = $whole }}{{ end }}
-{{- end }}
+{{- $s := include "aerolvm.wholeID" $v }}
 {{- if not (regexMatch "^[0-9]{1,10}$" $s) }}
-{{- fail (printf "worker.isolate.jailUID is a whole number, got %q" $s) }}
+{{- fail (printf "worker.isolate.jailUID is a whole number, got %q" (include "aerolvm.idText" $v)) }}
 {{- end }}
 {{- $n := int64 $s }}
 {{- if eq $n 0 }}
@@ -625,27 +621,85 @@ and anything that is not one is refused. */ -}}
 {{- fail (printf "worker.isolate.jailUID %s is %s, which other pods' processes run as: they could read every V8 sandbox's open files. Use an id no one on the node uses, such as the default 61001" $s (ternary "Kubernetes' nonroot user" "nobody" (eq $n 65532))) }}
 {{- end }}
 {{- if .Values.worker.firecracker.enabled }}
-{{- $j := .Values.worker.firecracker.jailerUID }}
-{{- $js := toString $j }}
-{{- if kindIs "float64" $j }}{{ $js = printf "%.0f" $j }}{{ end }}
-{{- if eq $js $s }}
+{{- if eq (include "aerolvm.jailerUID" .) $s }}
 {{- fail (printf "worker.isolate.jailUID %s is worker.firecracker.jailerUID, the user every Firecracker VM runs as: an escape from a V8 sandbox or a VM could signal the other's processes and read their files. Use another id, such as the default 61001" $s) }}
 {{- end }}
 {{- end }}
 {{- $s }}
 {{- end -}}
 
-{{- /* worker.firecracker.jailerUID is the uid and the gid every Firecracker VM
-runs as. With WASM on it may not be the WASM workers' 61000
-(config.DefaultWasmWorkerID; the chart sets no SB_WASM_WORKER_UID or
-SB_WASM_WORKER_GID): the root helper shares each VM's files with the
-jailer's group, so a worker in it could read them, and sandboxd refuses
-that at start (#2364). Refused here, at install, instead of a pod that
-never starts. From a values file the id is a float64 to Helm, which
-toString still prints as 61000. Prints nothing. */ -}}
+{{- /* An id from values or worker.extraEnv as sandboxd reads it (getEnvInt:
+strconv.Atoi, base 10), printed whole, or nothing when it is not a whole
+number. A number from a values file is a float64 to Helm, which toString
+prints as 4e+06 from a million up: it is printed whole first. Leading
+zeros are dropped: sandboxd reads 061000 as 61000, but Helm's int64 reads
+it as octal, and a text compare as another id. */ -}}
+{{- define "aerolvm.wholeID" -}}
+{{- $s := trim (include "aerolvm.idText" .) }}
+{{- if regexMatch "^[0-9]+$" $s }}{{ regexReplaceAll "^0+([0-9])" $s "${1}" }}{{ end }}
+{{- end -}}
+
+{{- /* An id as the user wrote it, for an error: a whole float64 printed
+whole, anything else as toString prints it. */ -}}
+{{- define "aerolvm.idText" -}}
+{{- $s := toString . }}
+{{- if kindIs "float64" . }}
+{{- $whole := printf "%.0f" . }}
+{{- if eq (float64 $whole) . }}{{ $s = $whole }}{{ end }}
+{{- end }}
+{{- $s }}
+{{- end -}}
+
+{{- /* worker.firecracker.jailerUID, the uid and the gid every Firecracker VM
+runs as, printed whole (aerolvm.wholeID). Anything that is not a whole
+number is refused: sandboxd would not read it, and would run every VM as
+its default 1000, a login user's id on most machine images. */ -}}
+{{- define "aerolvm.jailerUID" -}}
+{{- $v := .Values.worker.firecracker.jailerUID }}
+{{- $s := include "aerolvm.wholeID" $v }}
+{{- if not (regexMatch "^[0-9]{1,10}$" $s) }}
+{{- fail (printf "worker.firecracker.jailerUID is a whole number, got %q" (include "aerolvm.idText" $v)) }}
+{{- end }}
+{{- $s }}
+{{- end -}}
+
+{{- /* The id sandboxd reads for .key: worker.extraEnv's when it sets one
+(it comes last in the agent's env and wins), or .def when it sets none.
+getEnvInt falls back to sandboxd's default (.fallback) for a value it
+cannot read. Takes a dict: root, key, def, fallback. */ -}}
+{{- define "aerolvm.envID" -}}
+{{- $x := .root.Values.worker.extraEnv | default dict }}
+{{- if hasKey $x .key }}{{ include "aerolvm.wholeID" (index $x .key) | default .fallback }}{{ else }}{{ .def }}{{ end }}
+{{- end -}}
+
+{{- /* The jailer shares no uid and no gid with the WASM workers when they
+drop privileges (sandboxd's CheckWasmWorkerPeers, #2364): the root helper
+shares each VM's files with the jailer's group, so a worker in it could
+read them, and sandboxd refuses that at start. Refused here, at install,
+instead of a pod that never starts. The chart sets no WASM worker ids, so
+they are sandboxd's 61000 (config.DefaultWasmWorkerID). Each setting is
+read as sandboxd reads it: worker.extraEnv may turn WASM on
+(SB_ENABLE_WASM), stop the drop (SB_WASM_WORKER_DROP_PRIVS), or set either
+side's ids, and wins over the chart. Prints nothing. */ -}}
 {{- define "aerolvm.checkJailerUID" -}}
-{{- if and .Values.worker.wasm.enabled (eq (toString .Values.worker.firecracker.jailerUID) "61000") }}
-{{- fail "worker.firecracker.jailerUID 61000 is the WASM workers' uid and gid: a WASM worker in the jailer's group could read every VM's files, and sandboxd refuses it at start. Use another id, such as the default 990" }}
+{{- $x := .Values.worker.extraEnv | default dict }}
+{{- $wasm := .Values.worker.wasm.enabled }}
+{{- if hasKey $x "SB_ENABLE_WASM" }}{{ $wasm = has (trim (toString (index $x "SB_ENABLE_WASM"))) (list "1" "t" "T" "TRUE" "true" "True") }}{{ end }}
+{{- $drop := not (has (trim (toString (index $x "SB_WASM_WORKER_DROP_PRIVS"))) (list "0" "f" "F" "FALSE" "false" "False")) }}
+{{- if and $wasm $drop }}
+{{- $j := include "aerolvm.jailerUID" . }}
+{{- range $side := list "UID" "GID" }}
+{{- $jKey := printf "SB_JAILER_%s" $side }}
+{{- $wKey := printf "SB_WASM_WORKER_%s" $side }}
+{{- $jailer := include "aerolvm.envID" (dict "root" $ "key" $jKey "def" $j "fallback" "1000") }}
+{{- $worker := include "aerolvm.envID" (dict "root" $ "key" $wKey "def" "61000" "fallback" "61000") }}
+{{- if eq $jailer $worker }}
+{{- $jFrom := ternary (printf "worker.extraEnv.%s" $jKey) "worker.firecracker.jailerUID" (hasKey $x $jKey) }}
+{{- $wFrom := ternary (printf "worker.extraEnv.%s" $wKey) "sandboxd's default" (hasKey $x $wKey) }}
+{{- $harm := ternary "an escape from a VM or a WASM sandbox could signal the other's processes and read their files" "a WASM worker in the jailer's group could read every VM's files" (eq $side "UID") }}
+{{- fail (printf "the Firecracker jailer's %s (%s) and the WASM workers' %s (%s) are both %s: %s, and sandboxd refuses it at start. Change one of them; the jailer's default is 990" (lower $side) $jFrom (lower $side) $wFrom $jailer $harm) }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- end -}}
 

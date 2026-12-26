@@ -739,8 +739,8 @@ containers:
       {{- end }}
       - { name: SB_JAILER_CHROOT_BASE, value: /var/lib/sandboxd/jailer }
       {{- include "aerolvm.checkJailerUID" $root }}
-      - { name: SB_JAILER_UID, value: {{ $root.Values.worker.firecracker.jailerUID | quote }} }
-      - { name: SB_JAILER_GID, value: {{ $root.Values.worker.firecracker.jailerUID | quote }} }
+      - { name: SB_JAILER_UID, value: {{ include "aerolvm.jailerUID" $root | quote }} }
+      - { name: SB_JAILER_GID, value: {{ include "aerolvm.jailerUID" $root | quote }} }
       {{- end }}
       {{- with include "aerolvm.firecrackerWarmPoolEnv" $root }}{{ . | nindent 6 }}{{ end }}
       # The runtime image's aerolvm-runsc restores a moved gVisor sandbox.
