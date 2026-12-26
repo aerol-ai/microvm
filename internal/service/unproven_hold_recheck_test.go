@@ -461,8 +461,10 @@ func TestClosePlacedUnprovenHoldEndsThoughTheReleasePassWrites(t *testing.T) {
 // TestRecheckUnprovenHoldsRereadsAfterTheStrictRead is why the strict read
 // may run before the lock (#2271): a step that lands after the batch's
 // strict read and before the close takes the lock leaves the hold as that
-// step made it. The re-read under the lock sees the change; the release
-// alone would not, since it matches only the sandbox id and the cell id.
+// step made it. The re-read under the lock sees the change. The release
+// alone would not see every one: it matches the sandbox id, the cell id
+// and the reason (#2296), but not the lifetime, so a new lifetime of the
+// id, held again as unproven, would pass it.
 // The other hold in the batch still closes, unless the step changed it too
 // (a reset's confirm writes every open hold), and nothing is destroyed.
 func TestRecheckUnprovenHoldsRereadsAfterTheStrictRead(t *testing.T) {
