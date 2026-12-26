@@ -33,7 +33,8 @@ const ringRunbook = `setup/runbooks/kubernetes.md, "The lab switch for one share
 //
 // Every server pod that exists counts: a pod that is ending, a pod of a
 // Dead or Suspect node, and an evicted pod were made with a ring too, and
-// what they sealed may still be read. A node with no pod is skipped. When
+// what they sealed may still be read. A node with no pod, in the cache
+// and past it, is skipped. When
 // every pod holds the same ring, that is the record, and a Warning names
 // it when the annotation differs (syncSharedRing then refuses the
 // annotation with SharedRingChanged, as for any change on a started
@@ -59,7 +60,19 @@ func (r *ClusterReconciler) ringFromPods(ctx context.Context, c *v1.AerolCluster
 			continue
 		}
 		var pod corev1.Pod
-		err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: n.Name}, &pod)
+		key := types.NamespacedName{Namespace: c.Namespace, Name: n.Name}
+		err := r.Get(ctx, key, &pod)
+		if apierrors.IsNotFound(err) {
+			// The cache can lag the API server: a pod the node controller
+			// made a moment ago, from the annotation as it was, may not be
+			// in it yet. Skipped, the record would come from the other
+			// pods, or from the annotation as it is now, and could name a
+			// ring that pod does not hold, with nothing to refuse. So a
+			// missing pod is read again past the cache. Only this path
+			// pays for the read: a started cell with no record, and a
+			// server node the cache shows with no pod.
+			err = r.apiReader().Get(ctx, key, &pod)
+		}
 		if apierrors.IsNotFound(err) {
 			continue
 		}

@@ -3,11 +3,13 @@ package controller
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -94,6 +96,7 @@ func TestSharedRingFromPods(t *testing.T) {
 	gw.Labels = map[string]string{LabelCluster: "prod", LabelComponent: v1.RoleGateway}
 	for _, tc := range []struct {
 		name       string
+		full       bool // a started cell that is not control-only
 		annotation bool
 		rec        *bool // the record before the pass
 		objs       []client.Object
@@ -135,9 +138,18 @@ func TestSharedRingFromPods(t *testing.T) {
 			rec:     ringRecord(false),
 			objs:    []client.Object{s0, s1, ringPod(s0.Name, ringEnv("true")), ringPod(s1.Name)},
 			wantRec: ringRecord(false)},
+		// The shared ring is a control-only switch: a cell that is not
+		// control-only gets no record from its pods, whatever they hold.
+		{name: "a cell that is not control-only, its pods agree", full: true,
+			objs: []client.Object{s0, s1, ringPod(s0.Name, ringEnv("true")), ringPod(s1.Name, ringEnv("true"))}},
+		{name: "a cell that is not control-only, one pod's ring from valueFrom", full: true,
+			objs: []client.Object{s0, s1, ringPod(s0.Name, ringEnv("true")), ringPod(s1.Name, fromSecret)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := startedControlOnly(withSharedRing(limitsCell(), tc.annotation))
+			if tc.full {
+				c = bootstrapped(withSharedRing(testCluster(), tc.annotation))
+			}
 			c.Status.InsecureSharedRing = tc.rec
 			r, _, cl := clusterRig(t, c, tc.objs...)
 			rec, ok := r.Recorder.(*record.FakeRecorder)
@@ -385,6 +397,77 @@ func TestSharedRingFromPodsWaitsForALaggingNodeCache(t *testing.T) {
 			cond := meta.FindStatusCondition(got.Status.Conditions, CondRefused)
 			if (tc.reason == "") != (cond == nil) || (cond != nil && cond.Reason != tc.reason) {
 				t.Fatalf("refused %+v, want %q", cond, tc.reason)
+			}
+		})
+	}
+}
+
+// ac1591b's review probe for #2298 (P3-1): server 0's pod exists in the
+// API server but not yet in the reconciler's pod cache. It was made a
+// moment ago, from the annotation as it was (true), and the annotation
+// has changed since (false). The pod is read again past the cache, so the
+// record is the ring that pod holds, and the change is refused. Skipped,
+// the record would be the annotation's false, with nothing to refuse.
+func TestSharedRingFromPodsPastThePodCache(t *testing.T) {
+	ctx := context.Background()
+	key := types.NamespacedName{Namespace: testNS, Name: "prod"}
+	hidePods := func(ctx context.Context, cl client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if _, ok := obj.(*corev1.Pod); ok {
+			return apierrors.NewNotFound(corev1.Resource("pods"), k.Name)
+		}
+		return cl.Get(ctx, k, obj, opts...)
+	}
+	for _, tc := range []struct {
+		name    string
+		reader  func(client.WithWatch) client.Reader // the API server, past the cache
+		wantErr error
+		wantRec *bool
+		reason  string
+	}{
+		{name: "the API server has the pod", reader: func(base client.WithWatch) client.Reader { return base },
+			wantRec: ringRecord(true), reason: "SharedRingChanged"},
+		{name: "the API server cannot be read", reader: func(base client.WithWatch) client.Reader {
+			return interceptor.NewClient(base, interceptor.Funcs{Get: failPodReads})
+		}, wantErr: errAPIAway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s0 := server("prod-server-0", v1.StateServing)
+			base := fake.NewClientBuilder().WithScheme(testScheme(t)).WithStatusSubresource(&v1.AerolCluster{}, &v1.AerolNode{}).
+				WithObjects(startedControlOnly(withSharedRing(limitsCell(), false)), s0, ringPod(s0.Name, ringEnv("true"))).Build()
+			cl := interceptor.NewClient(base, interceptor.Funcs{Get: hidePods})
+			api := newFakeAPI()
+			api.members = voters("prod-server-0", "prod-server-0")
+			rec := record.NewFakeRecorder(100)
+			r := &ClusterReconciler{Client: cl, Reader: tc.reader(base), Scheme: cl.Scheme(), Recorder: rec, API: api.factory, Now: time.Now}
+			_, err := reconcileResult(r)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("reconcile: %v, want %v", err, tc.wantErr)
+			}
+			var got v1.AerolCluster
+			if err := base.Get(ctx, key, &got); err != nil {
+				t.Fatal(err)
+			}
+			if r := got.Status.InsecureSharedRing; (tc.wantRec == nil) != (r == nil) || (r != nil && *r != *tc.wantRec) {
+				show := func(b *bool) string {
+					if b == nil {
+						return "none"
+					}
+					return strconv.FormatBool(*b)
+				}
+				t.Fatalf("record %s, want %s: server 0 holds the shared ring", show(r), show(tc.wantRec))
+			}
+			cond := meta.FindStatusCondition(got.Status.Conditions, CondRefused)
+			if (tc.reason == "") != (cond == nil) || (cond != nil && cond.Reason != tc.reason) {
+				t.Fatalf("refused %+v, want %q", cond, tc.reason)
+			}
+			warned := 0
+			for len(rec.Events) > 0 {
+				if strings.Contains(<-rec.Events, "SharedRingFromPods") {
+					warned++
+				}
+			}
+			if want := tc.reason != ""; want != (warned == 1) {
+				t.Fatalf("%d SharedRingFromPods events, want one: %v", warned, want)
 			}
 		})
 	}
