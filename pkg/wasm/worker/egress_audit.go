@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"expvar"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -282,7 +283,14 @@ func postWorkerEgressAudit(job egressAuditJob) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		// Read the answer to its end, so the client keeps the connection
+		// for the next post. An unread 5xx body closes it, and a run of
+		// them opened a connection per post until the host ran out of
+		// local ports. Bounded: the ingest answers a few bytes.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, workerEgressBodyDrain))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode == http.StatusTooManyRequests {
 		// Terminal: the daemon counted this record toward the sandbox's
 		// coalesced rate_limited entry. Spilling it would re-submit the load
@@ -295,6 +303,10 @@ func postWorkerEgressAudit(job egressAuditJob) error {
 	}
 	return nil
 }
+
+// workerEgressBodyDrain is the most of an answer a post reads to keep its
+// connection. A longer one is not the ingest's: the connection closes.
+const workerEgressBodyDrain = 64 << 10
 
 // ingestDown is an ingest port that did not answer, and until when.
 type ingestDown struct {

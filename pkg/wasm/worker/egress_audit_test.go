@@ -7,9 +7,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -783,5 +785,45 @@ func TestWorkerEgressSkipWindowIsFiveSeconds(t *testing.T) {
 	}
 	if len(spill.ch) != 4 {
 		t.Fatalf("spilled %d records, want all 4", len(spill.ch))
+	}
+}
+
+// A run of 5xx answers reuses one connection: the post reads each answer
+// to its end before it closes it. Left unread, each post opened a new one,
+// and a long run of them used up the host's local ports.
+func TestWorkerEgressPostKeepsItsConnectionOn5xx(t *testing.T) {
+	var conns atomic.Int64
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "ingest busy: the audit writer is behind", http.StatusServiceUnavailable)
+	}))
+	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	port := strings.TrimPrefix(srv.Listener.Addr().String(), "127.0.0.1:")
+	job := egressAuditJob{port: port, capability: "cap", sandboxID: "sb", address: "h:1", network: "tcp"}
+	const posts = 5
+	for i := range posts {
+		if err := postWorkerEgressAudit(job); err == nil || err.Error() != "audit ingest status 503" {
+			t.Fatalf("post %d: %v, want the 503", i, err)
+		}
+	}
+	if n := conns.Load(); n != 1 {
+		t.Fatalf("%d posts that got 503 opened %d connections, want 1", posts, n)
+	}
+
+	// An answer past the bound is not read to its end: the post still
+	// returns its status, and closes that connection.
+	big := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write(make([]byte, 4*workerEgressBodyDrain))
+	}))
+	t.Cleanup(big.Close)
+	job.port = strings.TrimPrefix(big.Listener.Addr().String(), "127.0.0.1:")
+	if err := postWorkerEgressAudit(job); err == nil || err.Error() != "audit ingest status 500" {
+		t.Fatalf("a long answer: %v, want the 500", err)
 	}
 }
