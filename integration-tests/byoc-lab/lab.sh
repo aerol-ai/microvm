@@ -85,7 +85,7 @@
 #              reject (a reset) or drop (a black hole)
 #   uncut      takes podcut's cut off B's nodes, if a killed run left it on
 #   agentcut   S1's worker's own sandboxd down for BYOC_LAB_AGENT_DOWN seconds
-#              (90), past the lease, as on an upgrade or a crash loop (#2249):
+#              (70-90, default 90), past the lease, as on an upgrade or a crash loop (#2249):
 #              S1 ends by its lease while the agent is down, then runs again
 #              under its ID, fresh, once the agent is back; S2 runs through
 #   agentback  puts back the agent image and B's operator, if a killed
@@ -2370,7 +2370,10 @@ check_podcut() {
 # cannot start it again. After BYOC_LAB_AGENT_DOWN seconds (90: past the
 # lease, short of the 120 s dead-owner grace and restart window, so the
 # leader keeps S1 on this worker) it puts the image back and starts the
-# operator again. What is left out (a killed run) agentback puts back.
+# operator again. The agent's own start adds to the down time, so the top
+# is 90 s: 30 s are left for it before the grace runs out. Past the grace
+# the leader may make S1 again on another worker, and the counter check
+# fails (it never passes falsely). What is left out (a killed run) agentback puts back.
 #   - S1's pod ends by its lease (exit 75, toolboxd's aerolvm: message)
 #     while the agent is down;
 #   - once the agent is back, S1 answers under its ID again within
@@ -2391,7 +2394,7 @@ check_agentcut() {
     step 1 "agentcut: cell B runs in pod mode" "B is a $(b_mode) install: run up with BYOC_LAB_INSTALL=pod"
     return 0
   fi
-  ((down >= 70 && down <= 110)) || die "BYOC_LAB_AGENT_DOWN is 70-110 s (past the 60 s lease, short of the 120 s grace), got $down"
+  ((down >= 70 && down <= 90)) || die "BYOC_LAB_AGENT_DOWN is 70-90 s (past the 60 s lease, with 30 s left for the agent's start before the 120 s grace), got $down"
   [[ ! -e "$sd/agentcut.on" ]] || die "a killed agentcut left an agent down: run lab.sh $sd agentback"
   mark="agentcut-$RANDOM$RANDOM"
   s1="$(create ',"failover":{"policy":"recreate"}')" || { step 1 "agentcut: a recreate-policy sandbox (S1)" "$s1"; return 0; }
