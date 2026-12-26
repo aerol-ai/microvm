@@ -47,6 +47,11 @@ import (
 //   - with its compile cache handed as an open folder, found under the
 //     agent's cache root with no link followed and checked to be the
 //     agent's;
+//   - with its audit spill folder handed as an open folder too: one the
+//     agent made for it (worker.SharedSpillFolder) in the spill root,
+//     found with no link followed and checked (openSpillFolder). Workers
+//     share one uid and gid, so the spill root, the agent's alone, is what
+//     keeps one worker out of another's records;
 //   - sharing what its guest writes with its group (worker.ShareGroupEnv),
 //     which the agent is in: the agent serves the sandbox's files and
 //     removes its /work, and is not root;
@@ -65,6 +70,7 @@ type wasmHosts struct {
 	// listen and openCache stand in for the kernel in tests.
 	listen    func(path string, gid int) (*os.File, error)
 	openCache func(dir string, agent uint32) (*os.File, error)
+	openSpill func(dir, root string, agent uint32, gid int) (*os.File, error)
 	// dropSafe is hostproc.CheckDropSafe; tests stand it in.
 	dropSafe func() error
 }
@@ -84,6 +90,9 @@ type WasmHostsConfig struct {
 	// out (SB_WASM_COMPILE_CACHE_DIR, or SB_WASM_CACHE_DIR or
 	// SB_WASM_MODULES_DIR/cache, then wazero-compile); "" for none.
 	CacheRoot string
+	// SpillRoot is the workers' audit spill root, as sandboxd works it
+	// out (wasmSpillRoot): <data dir>/audit/wasm-spill.
+	SpillRoot string
 	AgentUID  uint32
 	// Env are the hosts' fixed settings, NAME=value, from the helper's own
 	// environment: the operator's files, which the host reads as root
@@ -122,7 +131,7 @@ func newWasmHosts(cfg *WasmHostsConfig, kind rootpolicy.HostKind, fence *wasmFen
 		flag = worker.ResidentHostFlag
 	}
 	return &wasmHosts{cfg: cfg, kind: kind, flag: flag, fence: fence, log: logPath, listen: listenHostSocket, openCache: openAgentFolder,
-		dropSafe: hostproc.CheckDropSafe}
+		openSpill: openSpillFolder, dropSafe: hostproc.CheckDropSafe}
 }
 
 // checkWasmEnv refuses a setting not on the list, a repeat, and a value
@@ -158,6 +167,9 @@ func (w *wasmHosts) limits(l rootpolicy.HostLimits) (rootpolicy.HostLimits, bool
 func (w *wasmHosts) command(_ context.Context, id string, req *rootdpb.SpawnHostRequest) (*exec.Cmd, func(), error) {
 	spec := req.GetWasm()
 	if err := rootpolicy.CheckWasmCache(spec.GetCache()); err != nil {
+		return nil, nil, refusedRule(codes.InvalidArgument, err)
+	}
+	if err := rootpolicy.CheckWasmSpill(spec.GetSpill()); err != nil {
 		return nil, nil, refusedRule(codes.InvalidArgument, err)
 	}
 	if err := checkWasmEnv(spec.GetEnv()); err != nil {
@@ -201,6 +213,18 @@ func (w *wasmHosts) command(_ context.Context, id string, req *rootdpb.SpawnHost
 			env = append(env, worker.CacheDirEnv+"=/proc/self/fd/5")
 		} else {
 			slog.Warn("root helper: WASM host compiles without its cache", "kind", w.kind, "id", id, "cache", c, "error", err)
+		}
+	}
+	if s := spec.GetSpill(); s != "" && w.cfg.SpillRoot != "" {
+		// The worker opens it again before it drops (worker openWorkerDirs),
+		// as it does the cache.
+		if dir, err := w.openSpill(filepath.Join(w.cfg.SpillRoot, s), w.cfg.SpillRoot, w.cfg.AgentUID, w.cfg.GID); err == nil {
+			env = append(env, fmt.Sprintf("%s=/proc/self/fd/%d", worker.SpillDirEnv, 3+len(files)))
+			files = append(files, dir)
+		} else {
+			// Its records are then dropped when it cannot post them, and
+			// the ingest counts those (SandboxdAuditEgressRecordsLost).
+			slog.Warn("root helper: WASM host has no audit spill folder", "kind", w.kind, "id", id, "spill", s, "error", err)
 		}
 	}
 	out, err := hostLog(w.log)
@@ -317,6 +341,39 @@ func openAgentFolder(dir string, agent uint32) (*os.File, error) {
 	fd, err := rootfolder.WalkFolder(dir, false, func(at string, st *unix.Stat_t, last bool) error {
 		if last && st.Uid != agent {
 			return fmt.Errorf("%s belongs to uid %d, not the agent's", at, st.Uid)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), dir), nil
+}
+
+// openSpillFolder opens a worker's audit spill folder dir, which the agent
+// made for it in root (worker.SharedSpillFolder), with no link followed on
+// the way. The worker gets it open, as root opened it, and reaches nothing
+// above it. Every worker has the same uid and gid, so neither keeps one out
+// of another's folder: root does, which must be the agent's alone. The
+// folder must be the agent's, in the worker group gid (the worker writes in
+// it through that group), and closed to everyone else.
+func openSpillFolder(dir, root string, agent uint32, gid int) (*os.File, error) {
+	if filepath.Dir(dir) != root {
+		return nil, fmt.Errorf("%s is not a folder of the spill root %s", dir, root)
+	}
+	fd, err := rootfolder.WalkFolder(dir, false, func(at string, st *unix.Stat_t, last bool) error {
+		mode := uint32(st.Mode) & 0o7777
+		switch {
+		case last:
+			if st.Uid != agent || int64(st.Gid) != int64(gid) || mode&0o007 != 0 {
+				return fmt.Errorf("%s is uid %d, gid %d, mode %#o: want the agent's (uid %d), in the worker group (gid %d), closed to others",
+					at, st.Uid, st.Gid, mode, agent, gid)
+			}
+		case at == root:
+			if st.Uid != agent || mode&0o077 != 0 {
+				return fmt.Errorf("%s is uid %d, mode %#o: want the agent's alone (uid %d, 0700), which keeps each worker out of the others' folders",
+					at, st.Uid, mode, agent)
+			}
 		}
 		return nil
 	})

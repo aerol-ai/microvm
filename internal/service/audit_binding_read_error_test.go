@@ -518,10 +518,49 @@ func TestAuditIngestAnswersAFailedPlacementRead503(t *testing.T) {
 	}
 }
 
-// Split privilege mode starts WASM workers with no spill folder, so a 503
-// there is a record lost. The ingest says so on its own counter, which the
-// SandboxdAuditEgressRecordsLost alert reads; it is the only trace of the
-// loss until those workers get a spill folder.
+// A 503 is a lost record only when the worker has no spill folder: it says
+// "0" on auditIngestHeaderSpill. A worker that says "1" spills it, and the
+// drain keeps it (#2056). A worker from before the header says nothing: in
+// split mode the helper started it with no spill folder, in single mode
+// sandboxd gave it one. The counter feeds SandboxdAuditEgressRecordsLost,
+// the only trace of the loss.
+func TestAuditIngestCountsUnverifiedAsLostOnlyWithoutASpillFolder(t *testing.T) {
+	for _, tc := range []struct {
+		mode  privmode.Mode
+		spill string
+		lost  int64
+	}{
+		{privmode.Split, "1", 0},
+		{privmode.Split, "0", 1},
+		{privmode.Split, "", 1},
+		{privmode.Split, "yes", 1},
+		{privmode.Single, "1", 0},
+		{privmode.Single, "0", 1},
+		{privmode.Single, "", 0},
+		{"", "", 0},
+	} {
+		t.Run(fmt.Sprintf("%s/%q", tc.mode, tc.spill), func(t *testing.T) {
+			cl := newLookupCluster("node-a")
+			cl.set(cluster.ErrOrchestratorUnreachable)
+			svc := &Service{cfg: config.Config{EnableCluster: true, PrivilegeMode: tc.mode}, cluster: cl}
+			ing := &auditIngestServer{svc: svc, token: "master-key"}
+			before, lostBefore := auditIngestUnverifiedTotal.Value(), auditIngestUnverifiedLostTotal.Value()
+			rec := postEgressRecordSpill(t, ing, scopedAuditCapability(t, "master-key", "sb-spill", "inc-1"), tc.spill)
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d (%s), want 503", rec.Code, rec.Body.String())
+			}
+			if got := auditIngestUnverifiedTotal.Value() - before; got != 1 {
+				t.Fatalf("aerolvm_audit_ingest_unverified_total delta = %d, want 1", got)
+			}
+			if got := auditIngestUnverifiedLostTotal.Value() - lostBefore; got != tc.lost {
+				t.Fatalf("aerolvm_audit_ingest_unverified_lost_total delta = %d, want %d", got, tc.lost)
+			}
+		})
+	}
+}
+
+// A worker from before the spill header, in split mode, where the helper
+// started it with no spill folder: a 503 is a record lost.
 func TestAuditIngestCountsSplitModeUnverifiedAsLost(t *testing.T) {
 	cl := newLookupCluster("node-a")
 	cl.set(cluster.ErrOrchestratorUnreachable)
@@ -784,9 +823,19 @@ func TestDrainRefusesASpilledUnverifiedMarker(t *testing.T) {
 
 func postEgressRecord(t *testing.T, ing *auditIngestServer, capability string) *httptest.ResponseRecorder {
 	t.Helper()
+	return postEgressRecordSpill(t, ing, capability, "")
+}
+
+// postEgressRecordSpill is postEgressRecord from a worker that says whether
+// it spills (auditIngestHeaderSpill); "" is a worker from before the header.
+func postEgressRecordSpill(t *testing.T, ing *auditIngestServer, capability, spill string) *httptest.ResponseRecorder {
+	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, auditIngestPath, bytes.NewReader([]byte(`{"destination":"example.com:443","network":"tcp"}`)))
 	req.RemoteAddr = "127.0.0.1:1234"
 	req.Header.Set(auditIngestHeaderCap, capability)
+	if spill != "" {
+		req.Header.Set(auditIngestHeaderSpill, spill)
+	}
 	rec := httptest.NewRecorder()
 	ing.handleEgress(rec, req)
 	return rec

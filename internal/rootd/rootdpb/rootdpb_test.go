@@ -202,7 +202,7 @@ func TestWireIsAppendOnly(t *testing.T) {
 		"aerolvm.rootd.v1.RemoveTapResponse":           nil,
 		"aerolvm.rootd.v1.MakeFilesystemRequest":       {"id=1:string", "name=2:string", "source=3:string", "size_mib=4:uint64"},
 		"aerolvm.rootd.v1.MakeFilesystemResponse":      nil,
-		"aerolvm.rootd.v1.WasmHostSpec":                {"cache=1:string", "env=2:repeated string"},
+		"aerolvm.rootd.v1.WasmHostSpec":                {"cache=1:string", "env=2:repeated string", "spill=3:string"},
 		"aerolvm.rootd.v1.SpawnHostRequest":            {"kind=1:enum", "id=2:string", "limits=3:message", "wasm=4:message"},
 		"aerolvm.rootd.v1.SpawnHostResponse":           {"pid=1:uint32", "start_ticks=2:uint64", "already=3:bool", "socket=4:string"},
 		"aerolvm.rootd.v1.StopHostRequest":             {"kind=1:enum", "id=2:string"},

@@ -166,6 +166,22 @@ func CheckWasmCache(name string) error {
 	return nil
 }
 
+// wasmSpillName is a WASM host's audit spill folder under the spill root:
+// a sandbox's own ("sb-<sandbox id>") or one named for the host's socket
+// ("w-<16 hex>"), as pkg/wasm/worker spillLabel names them. One name, so
+// never a path, and never a retired folder's ("gone-..."), which the
+// drain removes.
+var wasmSpillName = regexp.MustCompile(`^(sb-[A-Za-z0-9_-]{1,125}|w-[0-9a-f]{16})$`)
+
+// CheckWasmSpill refuses a spill folder name the WASM supervisor does not
+// make. Empty is no spill folder.
+func CheckWasmSpill(name string) error {
+	if name != "" && !wasmSpillName.MatchString(name) {
+		return violate(RuleHost, "WASM audit spill folder %q: want sb-<sandbox id> or w-<16 hex>", name)
+	}
+	return nil
+}
+
 // maxSocketPath is the longest path a Unix socket may bind (sun_path less
 // its terminating zero).
 const maxSocketPath = 107

@@ -396,3 +396,122 @@ func TestDrainIgnoresStaleFolderNote(t *testing.T) {
 		t.Fatalf("stale note kept: %v", err)
 	}
 }
+
+// TestSplitWorkerSpillSurvivesARestartOnANewPort (#2056): in privilege mode
+// split a WASM worker the root helper started outlives a sandboxd restart,
+// and with SB_AUDIT_INGEST_PORT=0 the new sandboxd's ingest listens on a
+// new port. The worker still posts to the old one, which no one answers,
+// so it spills (pkg/wasm/worker TestWorkerEgressSkipsAnIngestThatDoesNotAnswer)
+// into the folder sandboxd made for it, readable by sandboxd's group. The
+// new sandboxd's drain adds those records to the chain under the folder's
+// sandbox, with the key the old one signed their capabilities with.
+func TestSplitWorkerSpillSurvivesARestartOnANewPort(t *testing.T) {
+	t.Setenv("SB_AUDIT_INGEST_PORT", "")
+	t.Setenv("SB_AUDIT_SPILL_DIR", "")
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	cfg := config.Config{EgressAttributionEnabled: true, DBPath: dbPath, PrivilegeMode: privmode.Split}
+	first := &Service{cfg: cfg}
+	if err := first.StartAuditIngestServer(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	root := os.Getenv("SB_AUDIT_SPILL_DIR")
+	if root != filepath.Join(filepath.Dir(dbPath), "audit", auditlog.WorkerSpillDirName) {
+		t.Fatalf("spill root %q", root)
+	}
+	// The split launcher makes the worker's folder; the helper hands it over.
+	if err := worker.SharedSpillFolder("sb-alpha", os.Getgid()); err != nil {
+		t.Fatal(err)
+	}
+	key, err := first.auditIngestSigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mint := func(sandboxID string) string {
+		c, err := auditlog.MintEgressCapability(key, sandboxID, "inc-"+sandboxID, time.Now().Add(time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	// The folder "sb-alpha" is sandbox "alpha"'s (internal/runtime/wasm
+	// sandboxSpillLabel).
+	alpha, beta := mint("alpha"), mint("beta")
+	first.StopAuditIngestServer()
+
+	second := &Service{cfg: cfg}
+	if err := second.StartAuditIngestServer(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(second.StopAuditIngestServer)
+	if os.Getenv("SB_AUDIT_SPILL_DIR") != root {
+		t.Fatalf("the restart moved the spill root to %q", os.Getenv("SB_AUDIT_SPILL_DIR"))
+	}
+
+	// What the worker writes, as the worker writes it in split mode.
+	spill := auditlog.SpillFileIn(filepath.Join(root, "sb-alpha"))
+	spill.Mode = 0o640
+	rec := func(dest, capability string) auditlog.SpillRecord {
+		return auditlog.SpillRecord{Event: SecretAuditEvent{EventID: dest, Kind: secretAuditKindEgress, Destination: dest, Network: "tcp"}, Capability: capability}
+	}
+	if err := spill.AppendRecords([]auditlog.SpillRecord{rec("kept.example:443", alpha), rec("forged.example:443", beta)}); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := os.Stat(spill.Path); err != nil || st.Mode().Perm()&0o040 == 0 {
+		t.Fatalf("spill file %v, %v: sandboxd's group cannot read it", st, err)
+	}
+
+	sink, err := newFileAuditSinkFrom(filepath.Join(filepath.Dir(dbPath), "audit"), fileAuditSinkOptions{
+		spillVerify: func(capability string, now time.Time) (string, string, error) {
+			k, err := second.auditIngestSigningKey()
+			if err != nil {
+				return "", "", err
+			}
+			return auditlog.ParseAndVerifyEgressCapability(k, capability, now)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sink.Close)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		for sink.drainSpill() {
+		}
+		if _, err := os.Stat(spill.Path); os.IsNotExist(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the worker's segment was not drained")
+		}
+		sink.workerScanAt = time.Time{}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := sink.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(sink.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kept, marked bool
+	for _, line := range nonEmptyLines(string(raw)) {
+		var ev SecretAuditEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case ev.Kind == secretAuditKindEgress && ev.Destination == "kept.example:443":
+			kept = ev.SandboxID == "alpha" && ev.IncarnationID == "inc-alpha"
+		case ev.Kind == secretAuditKindEgressUnverified && ev.SandboxID == "alpha":
+			marked = true
+		case strings.Contains(line, "forged.example"):
+			t.Fatalf("another sandbox's record was taken from sb-alpha's folder: %s", line)
+		}
+	}
+	if !kept || !marked {
+		t.Fatalf("chain kept=%v marked=%v:\n%s", kept, marked, raw)
+	}
+	if _, err := scanSecretAuditChain(sink.path); err != nil {
+		t.Fatalf("the chain does not verify: %v", err)
+	}
+}

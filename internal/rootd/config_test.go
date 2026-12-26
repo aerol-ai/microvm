@@ -741,7 +741,8 @@ func TestWasmHostsFromEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := &WasmHostsConfig{Binary: "/usr/local/bin/aerolvm-rootd", UID: 61000, GID: 61000, SocketDir: DefaultWasmSocketDir, SocketGID: 990,
-		CacheRoot: "/var/lib/sandboxd/wasm/modules/cache/wazero-compile", AgentUID: 65531, ReadyWait: 10 * time.Second, Fence: true,
+		CacheRoot: "/var/lib/sandboxd/wasm/modules/cache/wazero-compile", SpillRoot: "/var/lib/sandboxd/audit/wasm-spill",
+		AgentUID: 65531, ReadyWait: 10 * time.Second, Fence: true,
 		OperatorFile: "/etc/aerolvm/operator.yaml",
 		Env:          []string{"PATH=/usr/bin", "LANG=C.UTF-8", "SB_EGRESS_OPERATOR_FILE=/etc/aerolvm/operator.yaml"},
 		NodePorts:    []uint16{8080}}
@@ -774,6 +775,12 @@ func TestWasmHostsFromEnv(t *testing.T) {
 		if w, err := read(tc.m, false); err != nil || w.CacheRoot != tc.want {
 			t.Errorf("%v: cache root %q, %v; want %q", tc.m, w.CacheRoot, err, tc.want)
 		}
+	}
+	// The spill root, beside sandboxd's database as sandboxd works it out
+	// (internal/service StartAuditIngestServer): the drain moves a segment
+	// into the audit folder with one rename.
+	if w, err := read(map[string]string{"SB_DB_PATH": "/data/sb/state.db"}, false); err != nil || w.SpillRoot != "/data/sb/audit/wasm-spill" {
+		t.Errorf("spill root %q, %v", w.SpillRoot, err)
 	}
 	// Set and empty: no compile cache at all.
 	t.Setenv("SB_WASM_COMPILE_CACHE_DIR", "")

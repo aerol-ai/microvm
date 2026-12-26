@@ -20,6 +20,11 @@ var sharedWithGroup atomic.Bool
 // worker, at its start).
 func ShareFilesWithGroup() { sharedWithGroup.Store(true) }
 
+// SharesFilesWithGroup reports whether ShareFilesWithGroup turned sharing
+// on in this process: the worker's own audit spill file is then made for
+// sandboxd, in its group, to read (pkg/wasm/worker).
+func SharesFilesWithGroup() bool { return sharedWithGroup.Load() }
+
 // sharedFileMode is perm with the group's bits matched to the owner's
 // read and write, when sharing is on.
 func sharedFileMode(perm fs.FileMode) fs.FileMode {

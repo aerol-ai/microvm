@@ -136,6 +136,43 @@ func TestCheckWasmCache(t *testing.T) {
 	}
 }
 
+// TestCheckWasmSpill: the agent names a host's spill folder by one name
+// the supervisor makes; the helper joins it to its own spill root, so the
+// name may never leave that folder or name a retired one.
+func TestCheckWasmSpill(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ok   bool
+	}{
+		{"", true},
+		{"sb-a", true},
+		{"sb-sandbox_01-XY", true},
+		{"sb-" + strings.Repeat("a", 125), true},
+		{"w-0123456789abcdef", true},
+		{"sb-" + strings.Repeat("a", 126), false},
+		{"sb-", false},
+		{"sb-a.b", false},
+		{"sb-..", false},
+		{"sb-a/b", false},
+		{"../sb-a", false},
+		{"/sb-a", false},
+		{"w-0123456789ABCDEF", false},
+		{"w-0123456789abcde", false},
+		{"w-0123456789abcdef0", false},
+		{"gone-sb-a", false},
+		{"operator", false},
+		{"sb-a\n", false},
+	} {
+		err := CheckWasmSpill(tc.name)
+		if (err == nil) != tc.ok {
+			t.Errorf("spill %q: %v, want ok %v", tc.name, err, tc.ok)
+		}
+		if err != nil && RuleOf(err) != RuleHost {
+			t.Errorf("spill %q: rule %q", tc.name, RuleOf(err))
+		}
+	}
+}
+
 func TestWasmHostSocket(t *testing.T) {
 	for _, tc := range []struct {
 		dir  string

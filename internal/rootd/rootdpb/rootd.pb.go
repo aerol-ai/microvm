@@ -4390,7 +4390,15 @@ type WasmHostSpec struct {
 	// the node ports guests may reach, the private ranges), each NAME=value
 	// by its environment name. The helper takes only names from its own
 	// list, none of them a path.
-	Env           []string `protobuf:"bytes,2,rep,name=env,proto3" json:"env,omitempty"`
+	Env []string `protobuf:"bytes,2,rep,name=env,proto3" json:"env,omitempty"`
+	// The host's audit spill folder, by its name under the spill root,
+	// <data dir>/audit/wasm-spill: "sb-<sandbox id>" or "w-<16 hex>". The
+	// agent makes it (pkg/wasm/worker SharedSpillFolder); the helper opens it
+	// with no link followed, checks it is the agent's, in the worker group
+	// and closed to others, in a root that is the agent's alone, and hands it
+	// over open. Empty: none. A helper before this field ignores it, and the
+	// host has no spill folder, as before.
+	Spill         string `protobuf:"bytes,3,opt,name=spill,proto3" json:"spill,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4437,6 +4445,13 @@ func (x *WasmHostSpec) GetEnv() []string {
 		return x.Env
 	}
 	return nil
+}
+
+func (x *WasmHostSpec) GetSpill() string {
+	if x != nil {
+		return x.Spill
+	}
+	return ""
 }
 
 type SpawnHostRequest struct {
@@ -6364,10 +6379,11 @@ const file_rootd_proto_rawDesc = "" +
 	"\arun_dir\x18\x01 \x01(\tR\x06runDir\x12\x1b\n" +
 	"\tstage_dir\x18\x02 \x01(\tR\bstageDir\"+\n" +
 	"\x13FirecrackerHostSpec\x12\x14\n" +
-	"\x05stage\x18\x01 \x03(\tR\x05stage\"6\n" +
+	"\x05stage\x18\x01 \x03(\tR\x05stage\"L\n" +
 	"\fWasmHostSpec\x12\x14\n" +
 	"\x05cache\x18\x01 \x01(\tR\x05cache\x12\x10\n" +
-	"\x03env\x18\x02 \x03(\tR\x03env\"\xbc\x01\n" +
+	"\x03env\x18\x02 \x03(\tR\x03env\x12\x14\n" +
+	"\x05spill\x18\x03 \x01(\tR\x05spill\"\xbc\x01\n" +
 	"\x10SpawnHostRequest\x12.\n" +
 	"\x04kind\x18\x01 \x01(\x0e2\x1a.aerolvm.rootd.v1.HostKindR\x04kind\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\tR\x02id\x124\n" +
