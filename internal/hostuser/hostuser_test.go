@@ -32,13 +32,17 @@ var hostGroups = []string{
 	"wheel:x:10:",
 	"docker:x:999:",
 	"lxd:x:110:",
+	"libvirt:x:120:",
+	"incus-admin:x:121:",
+	"disk:x:6:",
 	"plain:x:2000:",
 	"sandboxd-isolate:x:61001:",
 }
 
 // TestProblems: uid and gid are a system user of their own only when they
 // are not root's, no user at that uid can log in or is in an admin group
-// (as a member or by its primary gid), and the gid is no admin group.
+// (as a member or by its primary gid), and the gid is no admin group and no
+// group of a user who can log in.
 func TestProblems(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -65,10 +69,25 @@ func TestProblems(t *testing.T) {
 		{name: "a member of admin", users: []string{"a:x:900:2000::/:/usr/sbin/nologin"}, groups: []string{"admin:x:115: a"}, uid: 900, gid: 2000, want: []string{"a, in the admin group"}},
 		{name: "a member of docker", users: []string{"d:x:900:2000::/:/usr/sbin/nologin"}, groups: []string{"docker:x:999:d"}, uid: 900, gid: 2000, want: []string{"d, in the docker group"}},
 		{name: "a member of lxd", users: []string{"l:x:900:2000::/:/usr/sbin/nologin"}, groups: []string{"lxd:x:110:l"}, uid: 900, gid: 2000, want: []string{"l, in the lxd group"}},
+		{name: "a member of libvirt", users: []string{"v:x:900:2000::/:/usr/sbin/nologin"}, groups: []string{"libvirt:x:120:v"}, uid: 900, gid: 2000, want: []string{"v, in the libvirt group"}},
+		{name: "a member of incus-admin", users: []string{"c:x:900:2000::/:/usr/sbin/nologin"}, groups: []string{"incus-admin:x:121:c"}, uid: 900, gid: 2000, want: []string{"c, in the incus-admin group"}},
+		{name: "a member of disk", users: []string{"k:x:900:2000::/:/usr/sbin/nologin"}, groups: []string{"disk:x:6:k"}, uid: 900, gid: 2000, want: []string{"k, in the disk group"}},
+		{name: "the gid is disk's", uid: 61001, gid: 6, want: []string{"gid 6 is the disk group"}},
 		{name: "in docker only through its primary gid", users: []string{"d:x:900:999::/:/usr/sbin/nologin"}, groups: []string{"docker:x:999:"}, uid: 900, gid: 2000, want: []string{"d, in the docker group"}},
 		{name: "the gid is docker's", uid: 61001, gid: 999, want: []string{"gid 999 is the docker group"}},
 		{name: "group lines it cannot read are skipped", users: []string{"q:x:900:2000::/:/usr/sbin/nologin"}, groups: []string{"docker:x", "docker:x:nine:q", "plain:x:2000:q"}, uid: 900, gid: 2000},
 		{name: "a member of a plain group", users: []string{"p:x:900:2000::/:/usr/sbin/nologin"}, groups: []string{"plain:x:2000:p"}, uid: 900, gid: 2000},
+		// The gid of a user who can log in: workerd would share the
+		// user's group files, and the user workerd's.
+		{name: "the gid is the login user's own group", uid: 61001, gid: 1000, want: []string{"gid 1000 is the group of the user ubuntu, with the login shell /bin/bash"}},
+		{name: "the gid is a group a login user is in", groups: []string{"devs:x:3000:x,ubuntu"}, uid: 61001, gid: 3000, want: []string{"gid 3000 is the devs group, which the user ubuntu is in, with the login shell /bin/bash"}},
+		{name: "every login user of the gid is named", users: []string{"dev:x:1001:3000::/home/dev:"}, groups: []string{"devs:x:3000:ubuntu"}, uid: 61001, gid: 3000,
+			want: []string{"the devs group, which the user ubuntu is in", "gid 3000 is the group of the user dev, with the login shell /bin/sh (no shell set)"}},
+		{name: "the gid of a user who cannot log in", users: []string{"svc:x:950:3001::/:/usr/sbin/nologin"}, groups: []string{"svc:x:3001:"}, uid: 61001, gid: 3001},
+		{name: "a group whose members cannot log in", users: []string{"svc:x:950:950::/:/usr/sbin/nologin"}, groups: []string{"jobs:x:3002:svc"}, uid: 61001, gid: 3002},
+		{name: "the jail user's own login entry is named once", users: []string{"j:x:900:3003::/:/bin/bash"}, groups: []string{"j:x:3003:j"}, uid: 900, gid: 3003,
+			want: []string{"uid 900 is the user j, with the login shell /bin/bash"}},
+		{name: "an admin gid is named once", uid: 61001, gid: 27, want: []string{"gid 27 is the sudo group"}},
 		// Lines glibc's files backend reads as a login user (nss/fgetpwent_r.c).
 		{name: "6 fields, no shell field", users: []string{"b:x:900:2000::/home/b"}, uid: 900, gid: 2000, want: []string{"b, with the login shell /bin/sh"}},
 		{name: "4 fields, nothing after the gid", users: []string{"c:x:900:2000"}, uid: 900, gid: 2000, want: []string{"c, with the login shell /bin/sh"}},

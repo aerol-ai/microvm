@@ -1,7 +1,7 @@
 // Package hostuser decides whether the uid and gid a sandbox process will
-// run as are a system user of their own: not root, no login shell, and in
-// no group that gives root rights. The V8 jail (internal/config,
-// internal/rootd) and the Firecracker jailer
+// run as are a system user of their own: not root, no login shell, in no
+// group that gives root rights, and no group of a user who can log in. The
+// V8 jail (internal/config, internal/rootd) and the Firecracker jailer
 // (internal/runtime/firecracker) use these same rules.
 //
 // All sandboxes of one runtime on a node share that user. Linux lets any
@@ -34,12 +34,17 @@ const (
 )
 
 // AdminGroups are the groups whose members can become root, or do as much
-// through a daemon (docker, lxd): sudo on Debian and Ubuntu, wheel on
-// Amazon Linux and Fedora, admin on older Ubuntu.
-var AdminGroups = map[string]bool{"root": true, "sudo": true, "wheel": true, "admin": true, "docker": true, "lxd": true}
+// through a daemon or a device: sudo on Debian and Ubuntu, wheel on Amazon
+// Linux and Fedora, admin on older Ubuntu; docker, lxd, libvirt and
+// incus-admin start a container or VM with the host's disks in it; disk
+// writes the host's block devices, so it can change any file.
+var AdminGroups = map[string]bool{
+	"root": true, "sudo": true, "wheel": true, "admin": true,
+	"docker": true, "lxd": true, "libvirt": true, "incus-admin": true, "disk": true,
+}
 
 // AdminGroupList names AdminGroups for an error message.
-const AdminGroupList = "root, sudo, wheel, admin, docker, lxd"
+const AdminGroupList = "root, sudo, wheel, admin, docker, lxd, libvirt, incus-admin, disk"
 
 // noLoginShells are the shells that refuse a login (by base name).
 var noLoginShells = map[string]bool{"nologin": true, "false": true, "true": true}
@@ -87,11 +92,11 @@ func Read(f Files) (DB, error) {
 }
 
 // Problems lists why uid and gid are not a system user of their own:
-// root's ids, a gid that is an admin group, and for each user with that
-// uid, each admin group it is in (by its primary gid or as a member) and a
-// login shell. An empty shell is one: login(1) then runs /bin/sh. None
-// when they are a user of their own. A uid with no entry is one (the
-// Kubernetes chart's ids are).
+// root's ids, a gid that is an admin group or a login user's group, and
+// for each user with that uid, each admin group it is in (by its primary
+// gid or as a member) and a login shell. An empty shell is one: login(1)
+// then runs /bin/sh. None when they are a user of their own. A uid with no
+// entry is one (the Kubernetes chart's ids are).
 func (db DB) Problems(uid, gid int) []string {
 	var why []string
 	if uid == 0 {
@@ -100,10 +105,15 @@ func (db DB) Problems(uid, gid int) []string {
 	if gid == 0 {
 		why = append(why, "gid 0 is root's group")
 	}
+	adminGID := false
 	for _, g := range db.Groups {
 		if AdminGroups[g.Name] && g.GID == gid && gid != 0 {
 			why = append(why, fmt.Sprintf("gid %d is the %s group", gid, g.Name))
+			adminGID = true
 		}
+	}
+	if gid != 0 && !adminGID {
+		why = append(why, db.loginUsersOfGID(uid, gid)...)
 	}
 	for _, u := range db.Users {
 		if u.UID != uid || uid == 0 {
@@ -114,15 +124,47 @@ func (db DB) Problems(uid, gid int) []string {
 				why = append(why, fmt.Sprintf("uid %d is the user %s, in the %s group", uid, u.Name, g.Name))
 			}
 		}
-		if !noLoginShells[filepath.Base(u.Shell)] {
-			shell := u.Shell
-			if shell == "" {
-				shell = "/bin/sh (no shell set)"
-			}
-			why = append(why, fmt.Sprintf("uid %d is the user %s, with the login shell %s", uid, u.Name, shell))
+		if loginShell(u.Shell) {
+			why = append(why, fmt.Sprintf("uid %d is the user %s, with the login shell %s", uid, u.Name, shellName(u.Shell)))
 		}
 	}
 	return why
+}
+
+// loginUsersOfGID lists each user with a login shell, other than uid's own
+// (Problems names those), whose group gid is, by its primary gid or as a
+// member. A process with that gid reads and writes the files the user
+// keeps open to its group, and the user those it makes.
+func (db DB) loginUsersOfGID(uid, gid int) []string {
+	var why []string
+	for _, u := range db.Users {
+		if u.UID == uid || !loginShell(u.Shell) {
+			continue
+		}
+		if u.GID == gid {
+			why = append(why, fmt.Sprintf("gid %d is the group of the user %s, with the login shell %s", gid, u.Name, shellName(u.Shell)))
+			continue
+		}
+		for _, g := range db.Groups {
+			if g.GID == gid && g.Members[u.Name] {
+				why = append(why, fmt.Sprintf("gid %d is the %s group, which the user %s is in, with the login shell %s", gid, g.Name, u.Name, shellName(u.Shell)))
+				break
+			}
+		}
+	}
+	return why
+}
+
+// loginShell reports a shell that lets its user log in: anything but
+// nologin, false and true, the empty shell included.
+func loginShell(shell string) bool { return !noLoginShells[filepath.Base(shell)] }
+
+// shellName is shell for a message: login(1) runs /bin/sh for no shell.
+func shellName(shell string) string {
+	if shell == "" {
+		return "/bin/sh (no shell set)"
+	}
+	return shell
 }
 
 // FindUser is the user named name.

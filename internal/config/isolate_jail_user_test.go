@@ -63,6 +63,8 @@ func TestIsolateJailUser(t *testing.T) {
 			want: "uid 997 is the user ci, in the docker group"},
 		{name: "the docker group's gid", files: host, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_GID": "999"}),
 			want: "gid 999 is the docker group"},
+		{name: "the login user's group", files: host, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_GID": "1000"}),
+			want: "SB_ISOLATE_JAIL_UID=61001 SB_ISOLATE_JAIL_GID=1000: gid 1000 is the group of the user ubuntu, with the login shell /bin/bash. Every jailed workerd"},
 		{name: "the WASM workers' uid, WASM off", files: host, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_UID": "61000"}),
 			want: "SB_ISOLATE_JAIL_UID=61000 is the WASM workers' uid"},
 		{name: "the WASM workers' moved uid", files: host, env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_UID": "62000", "SB_WASM_WORKER_UID": "62000"}),
