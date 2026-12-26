@@ -136,6 +136,9 @@ func wireWasmRuntime(ctx context.Context, cfg config.Config, logger *slog.Logger
 		driver.SetWorkerCgroup(workerCgroup)
 	}
 	driver.SetModuleResolver(resolver)
+	// A worker that ends without writing the egress records it held leaves
+	// a mark under each sandbox it served (#2335).
+	driver.SetWorkerGapRecorder(svc.NoteWasmWorkerGap)
 	driver.SetWorkerSupervisor(supervisor)
 	driver.SetAuditCapabilityIssuer(func(sandboxID string) (string, string, error) {
 		return svc.IssueEgressAuditCapabilityForSandbox(sandboxID, workerAuditCapabilityTTL)

@@ -238,6 +238,13 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 	d.mu.Lock()
 	inst := d.byID[sandboxID]
 	delete(d.byID, sandboxID)
+	workerKey := d.workerKeyForInstance(sandboxID, inst)
+	stopped := func() {}
+	if d.supervisor != nil && (inst == nil || !inst.fromResidentHost) {
+		// In the same hold as the delete, so a worker that ends from here
+		// on is still this sandbox's (#2335).
+		stopped = d.beginDestroyStop(workerKey, sandboxID)
+	}
 	d.mu.Unlock()
 
 	if d.net != nil {
@@ -251,12 +258,9 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 		_ = d.newWorkerClient(inst.socketPath).StopInstance(sandboxID)
 		d.releaseResidentSlotFor(inst)
 	} else if d.supervisor != nil {
-		workerKey := sandboxID
-		if inst != nil && inst.workerKey != "" {
-			workerKey = inst.workerKey
-		}
 		_ = d.supervisor.Stop(workerKey)
 	}
+	stopped()
 	if inst != nil && inst.fromWarmPool && inst.socketPath != "" {
 		if dir := d.warmSlotFolder(inst); dir != "" {
 			_ = os.RemoveAll(dir)

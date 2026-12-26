@@ -129,6 +129,9 @@ type Supervisor struct {
 	// launcher starts workers in another process instead of spawn
 	// (SetLauncher).
 	launcher HostLauncher
+	// onEnd hears of each worker that ended without writing the egress
+	// records it held (SetEndObserver).
+	onEnd func(key string, end WorkerEnd)
 }
 
 // HostLauncher starts a worker in another process: the root helper, in
@@ -171,6 +174,13 @@ type slotState struct {
 	// says so on (ready.go). Both nil for an adopted worker.
 	ready  chan struct{}
 	readyR *os.File
+	// exit is the worker's exit status, and selfEnded says it ended while
+	// its slot was still wanted (a crash, a quarantine's kill), so its
+	// watch noted the end and Stop does not note it again. Both are set by
+	// the watch, under the supervisor's lock, before done closes; Stop
+	// reads them after done.
+	exit      workerExitStatus
+	selfEnded bool
 }
 
 // closeReady ends the slot's ready watcher, if it still waits.
@@ -350,8 +360,7 @@ func (s *Supervisor) launchLocked(ctx context.Context, key, socketPath string) e
 func (s *Supervisor) watch(st *slotState) {
 	_ = st.cmd.Wait()
 	st.closeReady()
-	close(st.done)
-	s.exited(st)
+	s.ended(st, exitStatusOf(st.cmd.ProcessState))
 }
 
 // watchAdopted is watch for an adopted worker: its exit comes from its
@@ -359,6 +368,24 @@ func (s *Supervisor) watch(st *slotState) {
 func (s *Supervisor) watchAdopted(st *slotState) {
 	<-st.proc.Done()
 	_ = st.proc.Close()
+	s.ended(st, workerExitStatus{})
+}
+
+// ended is the end of a watch. A worker whose slot is still wanted ended
+// by itself or by a quarantine: the watch notes that end (#2335), before
+// done closes, so a Stop that comes in meanwhile returns only once it is
+// noted. A worker Stop took the slot of is Stop's to note: only Stop knows
+// whether it had to kill it.
+func (s *Supervisor) ended(st *slotState, exit workerExitStatus) {
+	var end WorkerEnd
+	s.mu.Lock()
+	st.exit = exit
+	if cur, ok := s.slots[st.sandboxID]; ok && cur == st {
+		st.selfEnded = true
+		end = workerEndOf(exit, st.quarantined, false, false)
+	}
+	s.mu.Unlock()
+	s.noteEnd(st.sandboxID, end)
 	close(st.done)
 	s.exited(st)
 }
@@ -444,13 +471,16 @@ var workerStopKilled = expvar.NewInt("aerolvm_wasm_worker_stop_killed_total")
 // egress records it holds, then SIGKILL after workerStopGrace. A
 // quarantined worker is killed at once: it broke the protocol and gets no
 // grace. Stop also ends a quarantine: the next Ensure starts a new worker.
+// A worker that ended without writing the records it held is noted to the
+// end observer before Stop returns (#2335).
 func (s *Supervisor) Stop(sandboxID string) error {
 	s.mu.Lock()
 	st, ok := s.slots[sandboxID]
 	grace := workerStopGrace
+	quarantinedSlot := false
 	if ok {
 		delete(s.slots, sandboxID)
-		if st.quarantined {
+		if quarantinedSlot = st.quarantined; quarantinedSlot {
 			grace = 0
 		}
 	}
@@ -469,8 +499,12 @@ func (s *Supervisor) Stop(sandboxID string) error {
 	default:
 		return nil
 	}
-	if err := endWorker(signal, st.done, grace); err != nil {
+	killed, err := endWorker(signal, st.done, grace)
+	if err != nil {
 		return err
+	}
+	if !st.selfEnded {
+		s.noteEnd(sandboxID, workerEndOf(st.exit, quarantinedSlot, true, killed))
 	}
 	st.removeSpill()
 	return nil
@@ -479,8 +513,8 @@ func (s *Supervisor) Stop(sandboxID string) error {
 // endWorker sends SIGTERM, waits up to grace for the worker to exit, then
 // sends SIGKILL; it returns once the worker's watch has seen the exit. A
 // worker already gone (a quarantine killed it) is waited for all the same.
-// With no grace it sends SIGKILL alone.
-func endWorker(signal func(syscall.Signal) error, done <-chan struct{}, grace time.Duration) error {
+// With no grace it sends SIGKILL alone. killed says it sent SIGKILL.
+func endWorker(signal func(syscall.Signal) error, done <-chan struct{}, grace time.Duration) (killed bool, err error) {
 	if grace > 0 {
 		err := signal(syscall.SIGTERM)
 		if err == nil || workerGone(err) {
@@ -488,7 +522,7 @@ func endWorker(signal func(syscall.Signal) error, done <-chan struct{}, grace ti
 			defer t.Stop()
 			select {
 			case <-done:
-				return nil
+				return false, nil
 			case <-t.C:
 			}
 			workerStopKilled.Add(1)
@@ -497,10 +531,10 @@ func endWorker(signal func(syscall.Signal) error, done <-chan struct{}, grace ti
 		// reports the error if it fails too.
 	}
 	if err := signal(syscall.SIGKILL); err != nil && !workerGone(err) {
-		return err
+		return true, err
 	}
 	<-done
-	return nil
+	return true, nil
 }
 
 // workerGone reports whether a signal failed only because the worker had

@@ -96,7 +96,11 @@ const stopChildEnv = "AEROL_WASM_STOP_CHILD"
 // real worker (RunCLI). "ignore": a worker that ignores SIGTERM, as one
 // stuck in a write would; it says it is ready once it does. "spill": a
 // worker that holds one record for its last write, in the spill folder
-// sandboxd names for it.
+// sandboxd names for it. The rest are the ends of #2335, each after it
+// says it is ready: "unwritten" exits workerStopUnwritten on SIGTERM, as
+// stopWorker does when its last write fails; "panic" panics ("termpanic"
+// too, ignoring SIGTERM); "selfkill" is SIGKILLed, as by the OOM killer;
+// "early" has no SIGTERM handler yet, as a worker that has not served.
 func TestStopChild(t *testing.T) {
 	mode, sock := os.Getenv(stopChildEnv), os.Getenv(stopChildEnv+"_SOCK")
 	switch mode {
@@ -113,6 +117,26 @@ func TestStopChild(t *testing.T) {
 		workerEgressSpill.Store(s)
 		s.enqueueRecord(workerEgressSpillRecord{Event: workerEgressAuditEvent{Kind: "egress", SandboxID: "sb-stop", Destination: "held.example:443"}, Capability: "cap"})
 		defer watchStopSignal(&Server{})()
+		signalReady(takeReadyFD())
+		time.Sleep(time.Minute)
+	case "unwritten":
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGTERM)
+		signalReady(takeReadyFD())
+		<-sig
+		os.Exit(workerStopUnwritten)
+	case "panic":
+		signalReady(takeReadyFD())
+		panic("a worker's own crash")
+	case "termpanic":
+		signal.Ignore(syscall.SIGTERM)
+		signalReady(takeReadyFD())
+		panic("a worker's own crash, as it is stopped")
+	case "selfkill":
+		signalReady(takeReadyFD())
+		_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+		time.Sleep(time.Minute)
+	case "early":
 		signalReady(takeReadyFD())
 		time.Sleep(time.Minute)
 	}
@@ -221,23 +245,25 @@ func TestEndWorkerSignalErrors(t *testing.T) {
 		grace   time.Duration
 		wantErr bool
 		sent    []syscall.Signal
+		// killed: endWorker says it sent SIGKILL (#2335).
+		killed bool
 	}{
 		{name: "gone before SIGTERM", term: os.ErrProcessDone, grace: time.Second, sent: []syscall.Signal{syscall.SIGTERM}},
-		{name: "SIGTERM refused, SIGKILL sent", term: refused, grace: time.Second, sent: []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL}},
-		{name: "SIGKILL refused", kill: refused, wantErr: true, sent: []syscall.Signal{syscall.SIGKILL}},
-		{name: "no grace: SIGKILL alone", sent: []syscall.Signal{syscall.SIGKILL}},
+		{name: "SIGTERM refused, SIGKILL sent", term: refused, grace: time.Second, sent: []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL}, killed: true},
+		{name: "SIGKILL refused", kill: refused, wantErr: true, sent: []syscall.Signal{syscall.SIGKILL}, killed: true},
+		{name: "no grace: SIGKILL alone", sent: []syscall.Signal{syscall.SIGKILL}, killed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var sent []syscall.Signal
-			err := endWorker(func(sig syscall.Signal) error {
+			killed, err := endWorker(func(sig syscall.Signal) error {
 				sent = append(sent, sig)
 				if sig == syscall.SIGTERM {
 					return tc.term
 				}
 				return tc.kill
 			}, closed, tc.grace)
-			if (err != nil) != tc.wantErr || len(sent) != len(tc.sent) {
-				t.Fatalf("err %v, sent %v; want error %v, sent %v", err, sent, tc.wantErr, tc.sent)
+			if (err != nil) != tc.wantErr || len(sent) != len(tc.sent) || killed != tc.killed {
+				t.Fatalf("err %v, sent %v, killed %v; want error %v, sent %v, killed %v", err, sent, killed, tc.wantErr, tc.sent, tc.killed)
 			}
 			for i := range sent {
 				if sent[i] != tc.sent[i] {

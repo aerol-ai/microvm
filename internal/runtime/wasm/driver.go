@@ -78,6 +78,12 @@ type Driver struct {
 
 	mu   sync.Mutex
 	byID map[string]*sandboxInstance
+	// workerGap marks a possible gap under a sandbox whose worker ended
+	// without writing the egress records it held; destroying names, by
+	// worker key, the sandbox Destroy is stopping that worker for
+	// (worker_gap.go, #2335). Both under mu.
+	workerGap  func(sandboxID, cause string)
+	destroying map[string]string
 
 	// codeRunPaths caches the resolved module path per code-run language
 	// (coderun.go); codeRunMu guards it.
@@ -117,6 +123,7 @@ func (d *Driver) SetModuleResolver(r ModuleResolver) {
 // SetWorkerSupervisor injects the worker subprocess supervisor.
 func (d *Driver) SetWorkerSupervisor(s WorkerSupervisor) {
 	d.supervisor = s
+	d.observeWorkerEnds(s)
 }
 
 // SetWorkerClientFactory overrides worker IPC for tests.
@@ -131,6 +138,7 @@ func (d *Driver) SetWorkerClientFactory(f WorkerClientFactory) {
 // default) keeps every create on the per-sandbox worker path.
 func (d *Driver) SetResidentHostSupervisor(s WorkerSupervisor) {
 	d.residentSupervisor = s
+	d.observeWorkerEnds(s)
 }
 
 // SetStateKV wires the durable host-KV store (§4.6).
