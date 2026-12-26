@@ -116,6 +116,16 @@ while IFS='=' read -r key value; do
   args+=(--build-arg "$key=$value")
 done < <(cat "$root/packaging/images/versions.env"; grep -E '^NITRO_KERNEL_(CONFIG_)?SHA256_X86_64=' "$root/packaging/guest-kernel/nitro.env"
   grep -E '^NITRO_GUEST_EIF_SHA256_X86_64=' "$root/packaging/guest-initrd/nitro.env")
+# AEROL_BUILDKIT_SYNTAX, set only by the BYOC lab (integration-tests/
+# byoc-lab/lab.sh, through k8s-dev.sh): the Dockerfiles' frontend from a
+# mirror, as the BUILDKIT_SYNTAX build arg, so a local build fetches
+# nothing from Docker Hub. A pushed image is built with the frontend its
+# Dockerfile names, so a release never runs a frontend the Dockerfile does
+# not.
+if [[ -n "${AEROL_BUILDKIT_SYNTAX:-}" ]]; then
+  [[ "$push" != 1 ]] || { echo "build-images: AEROL_BUILDKIT_SYNTAX is for local builds; a pushed image uses its Dockerfile's own frontend" >&2; exit 2; }
+  args+=(--build-arg "BUILDKIT_SYNTAX=$AEROL_BUILDKIT_SYNTAX")
+fi
 
 for image in ${images//,/ }; do
   case "$image" in aerolvm|aerolvm-runtime|aerolvm-edge|aerolvm-operator|aerolvm-netprobe) ;; *) echo "build-images: unknown image $image" >&2; exit 2 ;; esac

@@ -33,13 +33,19 @@ servers x3, :7443 link  <- NodePort <- byoc-edge-link :443 <- gateways (link)
 
 You need Docker, kind, kubectl, curl, python3, htpasswd and Helm 3.8 or
 later, and perl. Give Docker about 4 CPUs and 8 GiB of memory. The images
-come from ECR Public, but for Dex's and kind's node image, which the lab
-pulls from mirror.gcr.io by digest. The build's debian base must already be
-in Docker, by the digest packaging/images pins: the lab pulls it from
-mirror.gcr.io when it can use that copy, and stops before the build when it
-cannot, so the build never pulls it from Docker Hub. The Dockerfiles'
-`# syntax` line still has Docker's build tool fetch its frontend from
-Docker Hub.
+come from ECR Public, but for Dex's, kind's node image and the Dockerfiles'
+frontend, which the lab pulls from mirror.gcr.io by digest. The build's
+debian base must already be in Docker, by the digest packaging/images
+pins: the lab pulls it from mirror.gcr.io when it can use that copy, and
+stops before the build when it cannot, so the build never pulls it from
+Docker Hub. The build runs on a buildx builder with the docker driver,
+which reads Docker's own images: the current builder, else `default`. The
+lab stops when neither is one.
+
+The Dockerfiles keep their `# syntax` line. The lab gives the build its
+mirror copy of that frontend (`AEROL_BUILDKIT_SYNTAX`, which
+scripts/k8s-dev.sh passes on to scripts/build-images.sh). build-images.sh
+refuses it with `--push`, so release images are built as before.
 
 ```
 HELM=/path/to/helm integration-tests/byoc-lab/lab.sh /tmp/byoc-lab up check logs
@@ -51,6 +57,16 @@ The first argument is a state folder. It holds each cluster's own
 kubeconfig (never `~/.kube/config`), the Go build cache, Dex's config
 with its random password and client secret, and `lab.txt`, which lists
 each step as PASS or FAIL. The script exits non-zero when any step fails.
+
+The state folder also keeps `owner-id`, a random id. The clusters it
+makes carry that id on their control-plane node (label
+`byoc-lab-owner`). `up` uses a cluster that already exists only when it
+has this folder's id. `down` deletes only this folder's clusters, and a
+cluster with no id (made by an older lab). So a second state folder
+never works on the first one's clusters. `up` also stops before it
+builds anything when another process listens on one of the lab's ports
+(`BYOC_LAB_PORT_A`, `_B`, `_EDGE`, `_VARS`, `_DEX`, `_POD`), and names
+the port.
 
 The tokens and previews steps also run once at each B gateway pod alone,
 so `lab.txt` names the pod behind each answer. Tokens go through a
@@ -78,7 +94,7 @@ ticket, Bearer values, JWTs) are blanked out of everything kept.
 | `previews` | B's gateways run the chart's edge (`edge.enabled`, domain `byoc.test`, a self-signed issuer). A server in a sandbox on port 8080 gets a URL, and the URL answers through the edge. A pod in B fetches it from the gateway Service, so the connection reaches a gateway pod's own address, as one from a load balancer does. A port-forward would bring it in on the pod's loopback, and the gateway answers every loopback arrival itself (its TLS listener's first route), so it never reaches the sandbox's worker: the report notes that answer but does not check it. |
 | `abandoned` | The worker holding a sandbox is deleted on A with force while its pod still runs, so the sandbox is left on a deleted node. A DELETE through a B gateway answers 204: the gateway runs it and sends it to A as its own proposal, and its log has the audit line naming the caller. Then a GET and a second DELETE answer 404, the sandbox's preview URL (a port exposed before the delete) first answers 503 (the orphaned placement is in flux), then ends in 404 (no route). Each answer must carry a known body: the gateway's own router's ("sandbox is moving; retry", "not found") with ingress proxy routing, or the edge's ("Sandbox placement in flux", "Sandbox not found") without it. Then the worker's AerolNode and pod go, and a new worker serves: B has its minimum of Serving workers besides the deleted one. The report notes how long the sandbox's container still ran after the 204: sandboxd does not act on its own node's deletion, so it runs until the operator retires the pod. |
 | `upgrade` | A second build. Only A's `spec.version` is raised. A's servers and B's nodes both move to it. B, still asking for the old version, rolls nothing back. |
-| `logs` | Not a check. Every B pod's and A server's log since the run began goes to `evidence/logs` in the state folder, tokens blanked out, and `lab.txt` notes each B pod's token and routing counters. Run it before `down`, which takes the logs with the clusters. |
+| `logs` | Not a check. Every B pod's and A server's log since `up` began (`up` keeps its start in the state folder's `run-start`, so `logs` run on its own keeps them all) goes to `evidence/logs` in the state folder, tokens blanked out, and `lab.txt` notes each B pod's token and routing counters. Run it before `down`, which takes the logs with the clusters. |
 
 `check` runs every step but `upgrade`, which builds a second set of
 images and takes longer. With B in pod mode (below), `previews` and
@@ -134,9 +150,14 @@ lab, so `up` loads the sandbox image (`BYOC_LAB_IMAGE`) into B first.
 | Step | What it checks |
 |---|---|
 | `podcut` | S1 (`failover.policy: recreate`) and S2 (no policy) are made, each with a file in it. S1's pod holds the 60 s lease and S2's pod none. The cut goes first in B's firewall chain, so open link sessions break too. `reject` sends a reset; `drop` makes a black hole. While the cut is on, a pod in B no longer reaches A's link. What passes depends on the cut's length. **A third of the lease or less (20 s):** S1 lives on, keeps its file and stays in the same pod. **The lease plus 5 s or more (90 s, 180 s):** S1's pod ends by its lease with exit 75 and toolboxd's `aerolvm:` message, 45-68 s into the cut. After the cut, S1 answers under its ID again within `BYOC_LAB_HEAL` (240 s), fresh with no file, from a new pod. **In between:** a NOTE, no PASS or FAIL. **Every length:** S2 runs through the cut in the same pod and keeps its file, and S1 never has two live pods at once. One exec on S2 through a B gateway, 10 s into the cut, goes in the report as a NOTE. |
-| `uncut` | Takes podcut's firewall rules off B's nodes, if a killed run left them on. A run that ends normally takes them off itself. |
+| `uncut` | Takes podcut's firewall rules off B's nodes, if a killed run left them on. The run that put them on takes them off itself when it ends, also on Ctrl-C. A second lab.sh on the same state folder (`logs` in another terminal) leaves them alone. |
 | `agentcut` | #2249: a worker's own sandboxd is down longer than the pod lease, as on an upgrade whose pull step was skipped or a new version that crash-loops. S1 (`failover.policy: recreate`) and S2 (no policy, on S1's worker if one of three creates puts it there) are made, each with a file in it. The step stops B's operator and sets the agent container of S1's worker pod to an image that cannot be pulled, so the kubelet stops the agent and cannot start it again. After `BYOC_LAB_AGENT_DOWN` seconds (70–90, default 90: past the 60 s lease, with 30 s left for the agent's own start before the 120 s dead-owner grace) it puts the image and the operator back. S1's pod ends by its lease with exit 75 while the agent is down. Once the agent is back and ready, S1 answers under its ID again within `BYOC_LAB_HEAL` (240 s), fresh with no file, from a new pod, and the API shows it `started` with reason `failover`. S2 runs through it in the same pod and keeps its file. S1 never has two live pods at once. The new agent counts one pod lease end and one `started` lease restart. |
 | `agentback` | Puts back the agent image and B's operator, if a killed agentcut left them out. A run that ends normally puts them back itself. |
+
+`podcut` deletes S1 and S2 when it ends, also when the run is stopped
+part way. With `BYOC_LAB_KEEP=1` it keeps them and prints their IDs in a
+NOTE (the state folder's `podcut-sandboxes` names them too), so you can
+look at a failed S1. `down` removes them with the cluster.
 
 The 180 s cut runs past the 120 s grace: A sees every B worker die at
 once, and its brake holds the moves. The 90 s cut stays inside it.

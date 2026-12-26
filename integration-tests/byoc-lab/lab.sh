@@ -111,27 +111,36 @@
 #              of one push per worker per 5 s, refused none and nothing
 #              failed over
 #
-# Needs Docker, kind, kubectl, curl, python3, htpasswd and Helm 3.8 or
-# later (HELM). It touches only what it makes: the kind clusters
-# aerolvm-byoc-a and aerolvm-byoc-b, the byoc-edge-* containers and
-# <state-dir>, which holds each cluster's own kubeconfig (never
-# ~/.kube/config). About 4 CPUs and 8 GiB of Docker's memory. The images
-# come from ECR Public, not Docker Hub, but for Dex's and kind's node
-# image: they come from Google's Docker Hub mirror, mirror.gcr.io, pinned
-# by digest. The build's debian base must be in Docker already
-# (local_base). Needs perl too, for redact.
+# Needs Docker, kind, kubectl, curl, python3, htpasswd, perl (for redact)
+# and Helm 3.8 or later (HELM). It touches only what it makes: the kind
+# clusters aerolvm-byoc-a and aerolvm-byoc-b, the byoc-edge-* containers
+# and <state-dir>, which holds each cluster's own kubeconfig (never
+# ~/.kube/config). Each cluster carries the owner id of the state folder
+# that made it: up refuses, and down keeps, a cluster another state folder
+# made. up also stops when one of the lab's ports (BYOC_LAB_PORT_*) is
+# already taken. About 4 CPUs and 8 GiB of Docker's memory. The images
+# come from ECR Public, not Docker Hub, but for Dex's, kind's node image
+# and the Dockerfiles' frontend: they come from Google's Docker Hub
+# mirror, mirror.gcr.io, pinned by digest. The build's debian base must be
+# in Docker already (local_base), and the build runs on buildx's docker
+# driver, which reads it (buildx_builder).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 usage() { sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
-[[ $# -ge 2 ]] || usage
+# Sourced with a state folder and no step (the offline tests in
+# integration-tests/safety), the script defines its functions and its EXIT
+# trap and runs no step.
+[[ $# -ge 2 ]] || { [[ $# -eq 1 ]] && (return 0 2>/dev/null); } || usage
 sd="$1"
 shift
 mkdir -p "$sd"
 sd="$(cd "$sd" && pwd)"
 report="$sd/lab.txt"
-# When this run began: the logs step keeps every pod's log from here on.
+# When this process began. up keeps its own in <state-dir>/run-start, and
+# logs reads it from there, so a logs run on its own keeps every pod's log
+# since up, not since logs itself began.
 run_start="$(date -u +%FT%TZ)"
 
 A=aerolvm-byoc-a
@@ -212,19 +221,53 @@ d = json.load(sys.stdin)
 print(eval(sys.argv[1]))' "$1"; }
 
 touch "$sd/pf.pids"
+# pf_mine <pid>: yes when <pid> is still one of the lab's port-forwards:
+# a kubectl port-forward, or a child of this shell (bash before 4 does not
+# exec the last command of a backgrounded function, so there $! is a
+# subshell running kubectl). A port-forward that ended on its own (its pod
+# was deleted) leaves its PID behind, and the system may since have given
+# that number to another process: never signal one that is not ours.
+# shellcheck disable=SC2329 # run by stop_forwards, from the EXIT trap
+pf_mine() {
+  local ppid cmd
+  read -r ppid cmd < <(ps -p "$1" -o ppid= -o command= 2>/dev/null) || return 1
+  [[ "$ppid" == "$$" || " $cmd " == *" port-forward "* ]]
+}
+# pf_forget <pid>: takes a port-forward that has ended out of pf.pids.
+pf_forget() {
+  grep -vx "$1" "$sd/pf.pids" >"$sd/pf.pids.new" || true
+  mv "$sd/pf.pids.new" "$sd/pf.pids"
+}
 # shellcheck disable=SC2329 # run by on_exit, the EXIT trap
 stop_forwards() {
   local p
-  while read -r p; do [[ -n "$p" ]] && kill "$p" 2>/dev/null || true; done <"$sd/pf.pids"
+  while read -r p; do [[ -n "$p" ]] && pf_mine "$p" && kill "$p" 2>/dev/null || true; done <"$sd/pf.pids"
   : >"$sd/pf.pids"
 }
-# A run that stops inside podcut must not leave B cut off from A, nor one
-# inside agentcut a worker's agent down and B's operator stopped: every
-# later step would fail for a reason no step names.
+# What this process put on, for its EXIT trap to take off: cut_mine is
+# set by cut_on, podcut_ids by check_podcut. Only the process that made
+# them acts on them. <state-dir>/cut.on and podcut-sandboxes are seen by
+# every lab.sh on the same state folder, so a logs run in a second
+# terminal must not lift a cut, or delete S1 and S2, part way through a
+# podcut. A cut a killed run left on is for lab.sh <state-dir> uncut.
+cut_mine=""
+podcut_ids=""
+# A run that stops inside podcut must not leave B cut off from A, nor S1
+# and S2 running until down: every later step would fail, or count them,
+# for a reason no step names. The cut goes first: a delete through a B
+# gateway needs A. The port-forwards go last: the delete goes through
+# one, and one it starts must not outlive the run.
 # shellcheck disable=SC2329 # run by the EXIT trap
 on_exit() {
+  local id
+  [[ -z "$cut_mine" ]] || cut_off || echo "lab.sh: podcut's cut may still be on: run lab.sh $sd uncut" >&2
+  if [[ -n "$podcut_ids" && "${BYOC_LAB_KEEP:-0}" == 1 ]]; then
+    echo "lab.sh: kept podcut's sandboxes ($podcut_ids), as BYOC_LAB_KEEP=1 asks; down removes them" >&2
+  elif [[ -n "$podcut_ids" ]]; then
+    for id in $podcut_ids; do api_max=20 api b DELETE "/sandboxes/$id" >/dev/null 2>&1 || true; done
+    rm -f "$sd/podcut-sandboxes"
+  fi
   stop_forwards
-  [[ ! -e "$sd/cut.on" ]] || cut_off || echo "lab.sh: podcut's cut may still be on: run lab.sh $sd uncut" >&2
   [[ ! -e "$sd/agentcut.on" ]] || agent_back || echo "lab.sh: agentcut's worker agent may still be down: run lab.sh $sd agentback" >&2
 }
 trap on_exit EXIT
@@ -343,10 +386,38 @@ local_base() {
   done < <(sed -n 's/^FROM \([^ ]*@sha256:[0-9a-f]*\).*/\1/p' "$ROOT"/packaging/images/*.Dockerfile | sort -u)
 }
 
+# buildx_builder: prints the buildx builder the lab builds with. local_base
+# only keeps the build off Docker Hub when the builder reads Docker's own
+# image store, as buildx's docker driver does; a docker-container builder
+# (after `docker buildx use` of one) cannot see it, and pulls the debian
+# base from Docker Hub. So the current builder when its driver is docker,
+# else the default builder when its driver is docker, else the run stops.
+buildx_builder() {
+  local b out
+  for b in "${BUILDX_BUILDER:-}" default; do
+    out="$(docker buildx inspect ${b:+"$b"} 2>/dev/null || true)"
+    if [[ "$(awk '/^Driver:/ {print $2; exit}' <<<"$out")" == docker ]]; then
+      awk '/^Name:/ {print $2; exit}' <<<"$out"
+      return 0
+    fi
+  done
+  die "buildx's builder is not on the docker driver, and neither is its default builder: the build would pull the debian base from Docker Hub. Run docker buildx use default (or set BUILDX_BUILDER to a docker-driver builder)"
+}
+
+# The Dockerfiles' frontend (each starts with "# syntax=docker/dockerfile:1"),
+# from the mirror by the digest Docker Hub serves for docker/dockerfile:1,
+# so the build fetches nothing from Docker Hub. build-images.sh passes it
+# as the BUILDKIT_SYNTAX build arg only when this is set, and never on a
+# pushed (release) build; the Dockerfiles stay as they are.
+dockerfile_frontend=mirror.gcr.io/docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+
 build_images() {
+  local builder
   echo "lab.sh: building $1" >&2
+  builder="$(buildx_builder)" || exit 1
   local_base
-  (cd "$ROOT" && AEROL_K8S_MODE=cluster AEROL_K8S_EDGE=1 AEROL_K8S_VERSION="$1" AEROL_K8S_BUILD_ONLY=1 \
+  (cd "$ROOT" && BUILDX_BUILDER="$builder" AEROL_BUILDKIT_SYNTAX="$dockerfile_frontend" \
+    AEROL_K8S_MODE=cluster AEROL_K8S_EDGE=1 AEROL_K8S_VERSION="$1" AEROL_K8S_BUILD_ONLY=1 \
     AEROL_K8S_GOCACHE="$sd/gocache" scripts/k8s-dev.sh)
 }
 
@@ -355,16 +426,57 @@ load_images() {
     "ghcr.io/aerol-ai/aerolvm-operator:$2" "ghcr.io/aerol-ai/aerolvm-edge:$2" >/dev/null
 }
 
+# check_owner <cluster>: stops the run when that cluster exists and this
+# state folder did not make it. up runs it for both cells before the
+# build, so a refusal costs seconds, not a build.
+check_owner() {
+  local mine theirs
+  kind get clusters 2>/dev/null | grep -qx "$1" || return 0
+  mine="$(cat "$sd/owner-id" 2>/dev/null || true)"
+  theirs="$(owner_of "$1")"
+  [[ -n "$mine" && "$theirs" == "$mine" ]] ||
+    die "a kind cluster named $1 already exists, and this state folder ($sd${mine:+, owner id $mine}) did not make it: $([[ -n "$theirs" ]] && echo "the state folder with owner id $theirs did (its owner-id file holds it)" || echo "it carries no owner id"). Run down from that state folder, or kind delete cluster --name $1, then up again"
+}
+
+# owner_of <cluster>: the owner id its control-plane node carries (label
+# byoc-lab-owner, set by make_cluster); empty when it has none or its API
+# does not answer. Read with a kubeconfig of its own, so a refused cluster
+# never replaces this folder's.
+owner_of() {
+  local kc="$sd/kubeconfig-$1.owner" id=""
+  if kind get kubeconfig --name "$1" >"$kc" 2>/dev/null; then
+    id="$(kubectl --kubeconfig "$kc" --context "kind-$1" --request-timeout=10s get node "$1-control-plane" \
+      -o go-template='{{index .metadata.labels "byoc-lab-owner"}}' 2>/dev/null || true)"
+  fi
+  rm -f "$kc"
+  [[ "$id" == "<no value>" ]] && id=""
+  echo "$id"
+}
+
 # make_cluster <name> <worker nodes> [<pod subnet> <service subnet>]:
 # every node in zone z-a. A has no worker node (its one node takes pods);
 # B has two, so its two worker pods fit on paper (each node reports the
 # whole machine). B's subnets differ from A's, so B's firewall names B's
 # own pods and Services by address.
+#
+# The lab's cluster names are fixed, so a second run with another state
+# folder would find the first run's clusters and work on them, and both
+# runs would give wrong results without saying so. So the control-plane
+# node carries the owner id of the state folder that made it (label
+# byoc-lab-owner; the folder keeps it in <state-dir>/owner-id), and an
+# existing cluster is used again only by the folder that made it (a
+# second up on the same folder).
 make_cluster() {
-  local i
+  local i mine
   if kind get clusters 2>/dev/null | grep -qx "$1"; then
+    check_owner "$1"
     kind get kubeconfig --name "$1" >"$sd/kubeconfig-$1"
     return 0
+  fi
+  mine="$(cat "$sd/owner-id" 2>/dev/null || true)"
+  if [[ -z "$mine" ]]; then
+    mine="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+    echo "$mine" >"$sd/owner-id"
   fi
   local image="mirror.gcr.io/$kind_node"
   docker image inspect "$kind_node" >/dev/null 2>&1 && image="$kind_node"
@@ -372,7 +484,7 @@ make_cluster() {
     printf 'kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\n'
     [[ -z "${3:-}" ]] || printf 'networking: { podSubnet: "%s", serviceSubnet: "%s" }\n' "$3" "$4"
     printf 'nodes:\n'
-    printf '  - role: control-plane\n    image: %s\n    labels: { topology.kubernetes.io/zone: z-a }\n' "$image"
+    printf '  - role: control-plane\n    image: %s\n    labels: { topology.kubernetes.io/zone: z-a, byoc-lab-owner: "%s" }\n' "$image" "$mine"
     for ((i = 0; i < $2; i++)); do printf '  - role: worker\n    image: %s\n    labels: { topology.kubernetes.io/zone: z-a }\n' "$image"; done
   } >"$sd/kind-$1.yaml"
   kind create cluster --name "$1" --kubeconfig "$sd/kubeconfig-$1" --config "$sd/kind-$1.yaml"
@@ -797,11 +909,29 @@ VALUES
   wait_phase b 1200
 }
 
+# ports_free: stops the run when another process already listens on one
+# of the lab's ports. reach and forward take any HTTP answer on their port
+# for their own port-forward, so a stranger there would get the lab's
+# calls, and its tokens. A run that lost all its results that way stopped
+# at enroll with "Client sent an HTTP request to an HTTPS server".
+ports_free() {
+  local p who
+  for p in "$port_a" "$port_b" "$port_edge" "$port_vars" "$port_dex" "$port_pod"; do
+    (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null || continue
+    who="$(lsof -nP -iTCP:"$p" -sTCP:LISTEN 2>/dev/null | awk 'NR == 2 {print $1 " (pid " $2 ")"}' || true)"
+    die "port $p on 127.0.0.1 is already taken${who:+ by $who}: stop it, or set BYOC_LAB_PORT_A, _B, _EDGE, _VARS, _DEX and _POD to free ports"
+  done
+}
+
 up() {
   local c rc=0
-  need docker; need kind; need kubectl; need curl; need python3; need htpasswd; need "$helm"
+  need docker; need kind; need kubectl; need curl; need python3; need htpasswd; need perl; need "$helm"
   "$helm" version --template '{{.Version}}' | grep -Eq '^v3\.([89]|[1-9][0-9])\.' || die "needs Helm 3.8 or later (HELM=...)"
+  ports_free
+  check_owner "$A"
+  check_owner "$B"
   : >"$report"
+  echo "$run_start" >"$sd/run-start"
   echo "$install_mode" >"$sd/install-mode"
   # A new cell A has a new admin token, and a new cell B a new signer
   # Secret: never use the last run's tokens.
@@ -1693,7 +1823,9 @@ vars() {
 # header cannot blank the rest of the file. Both also blank the value of
 # a JSON string field, escaped or not, whose name ends in token, secret,
 # password or authorization, in any case and with any prefix
-# ("sandbox_token", "Authorization"): those hold secrets with no fixed
+# ("sandbox_token", "Authorization"), and the same names with _previous
+# after them (SB_PAT_TOKEN_PREVIOUS, the old operator token a rotation
+# keeps for a while): those hold secrets with no fixed
 # shape, such as a node's hex admin token or a join id.secret. redact also
 # blanks such a field as key=value (token=, SB_PAT_TOKEN=,
 # client_secret='...'), in log lines. redact_tokens keeps JSON valid, for
@@ -1709,24 +1841,28 @@ redact_tokens() {
     s{(bearer\s+)[A-Za-z0-9._~+/=-]+}{$1\[redacted\]}gi;
     s{(^|[^A-Za-z0-9])(avm[a-z]*_)[A-Za-z0-9._~+/=-]{6,}}{$1$2\[redacted\]}g;
     s{eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*}{\[jwt redacted\]}g;
-    my $k = q{[A-Za-z0-9_.-]*(?:token|secret|password|authorization)};
+    my $k = q{[A-Za-z0-9_.-]*(?:token|secret|password|authorization)(?:_previous)?};
     s{("$k"\s*:\s*)"(?:[^"\\]|\\.)*"}{$1"\[redacted\]"}gi;
     s{(\\"$k\\"\s*:\s*)\\"(?:[^"\\]|\\[^"])*\\"}{$1\\"\[redacted\]\\"}gi;
   '
 }
 redact() {
   redact_tokens | perl -pe '
-    my $k = q{[A-Za-z0-9_.-]*(?:token|secret|password|authorization)};
+    my $k = q{[A-Za-z0-9_.-]*(?:token|secret|password|authorization)(?:_previous)?};
     s{(^|[^A-Za-z0-9_.-])($k=)("[^"]*"|\x27[^\x27]*\x27|[^\s,&;]+)}{$1$2\[redacted\]}gi;
   '
 }
 
 # at_pod <a|b> <namespace> <pod> <remote port>: a port-forward to that one
 # pod on port_pod, its pid in pod_pf, once kubectl says it listens.
-# pod_done stops it.
+# pod_done stops it. The log is emptied here, before kubectl starts: the
+# background shell's own redirect may run after the first read below,
+# which would then take the last call's "Forwarding from" line for this
+# one's.
 at_pod() {
   local k="k$1" i
-  "$k" -n "$2" port-forward "pod/$3" "$port_pod:$4" >"$sd/pf-pod.log" 2>&1 &
+  : >"$sd/pf-pod.log"
+  "$k" -n "$2" port-forward "pod/$3" "$port_pod:$4" >>"$sd/pf-pod.log" 2>&1 &
   pod_pf=$!
   echo "$pod_pf" >>"$sd/pf.pids"
   for i in $(seq 1 40); do
@@ -1740,6 +1876,7 @@ at_pod() {
 pod_done() {
   kill "$pod_pf" 2>/dev/null || true
   wait "$pod_pf" 2>/dev/null || true
+  pf_forget "$pod_pf"
 }
 
 # pod_call <pod> <method> <path> [<json>]: a call to one B gateway pod's
@@ -1954,13 +2091,16 @@ counters() {
   while IFS= read -r line; do note "$1: counters since start: $line"; done < <(delta "$sd/evidence/$1/none" "$sd/evidence/$1/counters")
 }
 
-# logs: every B pod's and A server's log since this run began, kept in
-# <state-dir>/evidence/logs, and each pod's token and routing counters.
-# Run it before down, which takes the logs with the clusters.
+# logs: every B pod's and A server's log since up began (its
+# <state-dir>/run-start; this process's start when up never ran here),
+# kept in <state-dir>/evidence/logs, and each pod's token and routing
+# counters. Run it before down, which takes the logs with the clusters.
 logs() {
+  local since
+  since="$(cat "$sd/run-start" 2>/dev/null || true)"
   counters logs
   cell_pins logs
-  evidence logs "$run_start" "unknown_or_revoked|unauthorized|refus|in flux|misdirect"
+  evidence logs "${since:-$run_start}" "unknown_or_revoked|unauthorized|refus|in flux|misdirect"
 }
 
 # mints_per_pod <sandbox> <tag> <since>: one sandbox-token mint at each B
@@ -2229,12 +2369,14 @@ check_upgrade() {
 # nothing comes back, as a black hole). The rules go first in BYOC-LAB,
 # before its ESTABLISHED rule, so the gateways' open link sessions are cut
 # too, not only new ones. Each carries the comment byoc-lab-podcut, which
-# cut_off takes them off by. <state-dir>/cut.on says a cut may be on.
+# cut_off takes them off by. <state-dir>/cut.on says a cut may be on, and
+# cut_mine that this process put it on, so its EXIT trap takes it off.
 cut_on() {
   local node n ip ips="" target="REJECT --reject-with tcp-reset"
   [[ "$1" == drop ]] && target=DROP
   for n in link join api; do ips+=" $(node_ip "byoc-edge-$n")"; done
   echo "$1" >"$sd/cut.on"
+  cut_mine="$1"
   for node in $(kind get nodes --name "$B"); do
     {
       echo 'set -e'
@@ -2257,6 +2399,7 @@ cut_off() {
   done
   ((left == 0)) || return 1
   rm -f "$sd/cut.on"
+  cut_mine=""
 }
 
 # sb_pods <id>...: one line per pod of those sandboxes in B's sandbox
@@ -2346,11 +2489,15 @@ check_podcut() {
   case "$how" in reject | drop) ;; *) die "BYOC_LAB_CUT_MODE is reject or drop, got $how" ;; esac
   mark="podcut-$RANDOM$RANDOM"
   s1="$(create ',"failover":{"policy":"recreate"}')" || { step 1 "podcut: a recreate-policy sandbox (S1)" "$s1"; return 0; }
+  podcut_ids="$s1"
+  echo "$podcut_ids" >"$sd/podcut-sandboxes"
   if ! s2="$(create)"; then
     step 1 "podcut: a sandbox with no policy (S2)" "$s2"
-    api b DELETE "/sandboxes/$s1" >/dev/null || true
+    podcut_end
     return 0
   fi
+  podcut_ids="$s1 $s2"
+  echo "$podcut_ids" >"$sd/podcut-sandboxes"
   rc=0
   for id in "$s1" "$s2"; do
     out="$(run "$id" "echo $mark >/tmp/podcut-mark && echo marked-\$((40+2))")"
@@ -2364,7 +2511,7 @@ check_podcut() {
   [[ -n "$u1" && -n "$u2" && "$lease" =~ ^[0-9]+$ && "$l2" == - ]] || rc=1
   step "$rc" "podcut: S1's pod holds a lease and S2's pod none" "S1 pod ${u1:-none} lease ${lease:-none} ms; S2 pod ${u2:-none} lease ${l2:-none}"
   if [[ "$rc" != 0 ]]; then
-    for id in "$s1" "$s2"; do api b DELETE "/sandboxes/$id" >/dev/null || true; done
+    podcut_end
     return 0
   fi
   rc=0
@@ -2380,7 +2527,7 @@ check_podcut() {
     expect=either
   fi
 
-  cut_on "$how" || { step 1 "podcut: the cut goes on B's nodes"; cut_off || true; return 0; }
+  cut_on "$how" || { step 1 "podcut: the cut goes on B's nodes"; cut_off || true; podcut_end; return 0; }
   t0=$SECONDS
   out="$(probe "$(node_ip byoc-edge-link)" 443)"
   rc=0
@@ -2483,7 +2630,24 @@ check_podcut() {
   ((max1 <= 1)) || rc=1
   step "$rc" "podcut: never two live pods for S1 at once" "at most $max1; $reads reads in the cut, one a second, $fails failed"
   echo "MEASURE podcut ($how, $cut s cut, lease $lease_s s): S1 ${ended:-did not end}${end_at:+ at $end_at s}; after the cut S1 ${back1:-no answer}, S2 ${back2:-no answer} s" | tee -a "$report"
-  for id in "$s1" "$s2"; do api b DELETE "/sandboxes/$id" >/dev/null || true; done
+  podcut_end
+}
+
+# podcut_end: S1 and S2 go when podcut ends, on every path (a signal too:
+# on_exit), unless BYOC_LAB_KEEP=1 asks to keep them, so that after a
+# FAIL row someone can read S1, look at its ended pod or try a start on
+# it. Kept, their IDs go in a NOTE; down removes them with the cluster.
+podcut_end() {
+  local id s1 s2
+  [[ -n "$podcut_ids" ]] || return 0
+  if [[ "${BYOC_LAB_KEEP:-0}" == 1 ]]; then
+    read -r s1 s2 <<<"$podcut_ids"
+    note "podcut: kept S1 ($s1)${s2:+ and S2 ($s2)}, as BYOC_LAB_KEEP=1 asks; down removes them"
+  else
+    for id in $podcut_ids; do api b DELETE "/sandboxes/$id" >/dev/null || true; done
+    rm -f "$sd/podcut-sandboxes"
+  fi
+  podcut_ids=""
 }
 
 # agentcut (#2249): what pod mode does when a worker's own sandboxd is down
@@ -2725,16 +2889,31 @@ agent_back() {
   rm -f "$sd/agentcut.on"
 }
 
+# down: both kind clusters and the forwarders, but only what this state
+# folder made: a cluster whose owner id is another folder's is kept, and
+# so are the forwarders when cell A is (they are A's run's). A cluster
+# with no owner id (made before the lab kept one, or whose API does not
+# answer) goes, as it always did.
 down() {
-  local c n
-  for n in link join api; do docker rm -f "byoc-edge-$n" >/dev/null 2>&1 || true; done
-  rm -f "$sd/auth-a" "$sd/auth-b" "$sd/auth-b.new"
+  local c n mine theirs keep_a=0
+  mine="$(cat "$sd/owner-id" 2>/dev/null || true)"
+  rm -f "$sd/auth-a" "$sd/auth-b" "$sd/auth-b.new" "$sd/podcut-sandboxes"
   for c in "$A" "$B"; do
-    kind get clusters 2>/dev/null | grep -qx "$c" && kind delete cluster --name "$c"
+    kind get clusters 2>/dev/null | grep -qx "$c" || continue
+    theirs="$(owner_of "$c")"
+    if [[ -n "$theirs" && "$theirs" != "$mine" ]]; then
+      echo "lab.sh: kept kind cluster $c: the state folder with owner id $theirs made it, not this one ($sd)" >&2
+      [[ "$c" == "$A" ]] && keep_a=1
+      continue
+    fi
+    kind delete cluster --name "$c"
   done
+  ((keep_a)) || for n in link join api; do docker rm -f "byoc-edge-$n" >/dev/null 2>&1 || true; done
   return 0
 }
 
+# Sourced with a state folder and no step: the functions only.
+if [[ $# -eq 0 ]] && (return 0 2>/dev/null); then return 0; fi
 for s in "$@"; do
   case "$s" in
     up) up ;;
