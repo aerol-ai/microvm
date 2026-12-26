@@ -65,6 +65,17 @@ func TestAgentFoldersCode(t *testing.T) {
 		!strings.Contains(out.String(), "caches=2") || !strings.Contains(out.String(), "/c/owners/operator: busy") {
 		t.Fatalf("code %d: %q", code, out.String())
 	}
+	// Spill folders single mode left (#2274): the ones given split's
+	// layout and the ones left are said.
+	giveToAgent = func(rootd.AgentFolders) (rootd.AgentFolderResult, error) {
+		return rootd.AgentFolderResult{Walked: 6, Changed: 1, SpillFolders: 1, SpillFiles: 2, SpillLeft: 1,
+			SpillErrors: []string{"/var/lib/sandboxd/audit/wasm-spill/sb-2: operation not permitted"}}, nil
+	}
+	out.Reset()
+	if code := agentFoldersCode([]string{"--user", "65531"}, getenv, &out); code != 0 || !strings.Contains(out.String(), "folders=1 files=2 left_as_they_were=1") ||
+		!strings.Contains(out.String(), "spill_root=/var/lib/sandboxd/audit/wasm-spill") || !strings.Contains(out.String(), "sb-2: operation not permitted") {
+		t.Fatalf("code %d: %q", code, out.String())
+	}
 	// Nothing left to move: nothing said.
 	giveToAgent = func(rootd.AgentFolders) (rootd.AgentFolderResult, error) {
 		return rootd.AgentFolderResult{Walked: 4}, nil

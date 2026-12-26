@@ -920,21 +920,34 @@ it has a spill folder, and the ingest counts the records it drops on
 `aerolvm_audit_ingest_unverified_lost_total`. This alert reads that
 counter.
 
-Since [#2056](https://github.com/aerol-ai/microvm/issues/2056), workers on a VM have a spill folder in both
-privilege modes. A worker has none when:
+Workers have a spill folder in both privilege modes: on a VM since
+[#2056](https://github.com/aerol-ai/microvm/issues/2056), and on
+Kubernetes since [#2273](https://github.com/aerol-ai/microvm/issues/2273).
+A worker has none when:
 
-- it runs on Kubernetes in privilege mode `split`. The root helper's
-  container cannot see the audit folder
-  ([#2273](https://github.com/aerol-ai/microvm/issues/2273)).
-- privilege mode `single` left its folder before the node switched to
-  `split`. sandboxd does not take that folder over
-  ([#2274](https://github.com/aerol-ai/microvm/issues/2274)). Recreate
-  the sandbox.
+- privilege mode `single` left its folder before a VM switched to
+  `split`, and `aerolvm-rootd agent-folders` could not change it.
+  That step runs as root before each sandboxd start. Since
+  [#2274](https://github.com/aerol-ai/microvm/issues/2274) it gives such
+  a folder the layout `split` uses: the folder belongs to the agent, in
+  the workers' group, and the worker keeps its files. When it cannot, it
+  logs `left a WASM audit spill folder privilege mode single made`, with
+  the reason, and tries again at the next start. Fix the reason and
+  restart sandboxd.
+- a WASM sandbox that `single` started keeps running after the switch.
+  Its worker chose its file modes when it started, so a spill file it
+  makes after the switch is one the agent cannot read. Recreate the WASM
+  sandboxes that were running when you switched.
 - sandboxd could not make its folder, or the root helper could not open
   it. Both log a warning that says `has no audit spill folder`, with the
   reason. The root helper warns only for the first worker it could not
   open a folder for since it started, so that a node where it can open
-  none (Kubernetes, above) does not log one line per worker.
+  none does not log one line per worker.
+- on Kubernetes in `split`, the spill root is a link, or does not belong
+  to the agent alone. Then the worker pod does not start: its
+  `spill-root` init container stops it and prints the reason
+  (`kubectl logs <pod> -c spill-root`; in cluster mode the AerolNode
+  shows it too). Fix the folder on the state volume as the message says.
 - a root helper from before #2056 started it, in privilege mode `split`.
   It keeps having none until it starts again: when the sandbox stops and
   starts, or is recreated.
