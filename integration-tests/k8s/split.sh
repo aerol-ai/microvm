@@ -415,9 +415,13 @@ step_hosts() {
   [[ -n "$v8_id" ]] || { fail "hosts: V8 create: $(head -c 300 <<<"$out")"; return; }
   hosts_answer hosts "after its create"
   # The helper runs both hosts in the runtime container: WASM hosts as the
-  # worker user (61000), workerd jailed as the jail user (1000). The agent,
-  # in a process namespace of its own, sees neither.
-  local wasm_pids v8_pids uids seen
+  # worker user (61000), workerd jailed as the jail user. The agent, in a
+  # process namespace of its own, sees neither. The jail's uid is the
+  # chart's worker.isolate.jailUID (61001 by default), read from the
+  # release, so this check follows the chart.
+  local wasm_pids v8_pids uids seen jail_uid
+  jail_uid="$("${HELM:-helm}" --kube-context "kind-$cluster" get values aerolvm -n "$namespace" --all -o json 2>/dev/null | jq -r '.worker.isolate.jailUID // empty')"
+  [[ -n "$jail_uid" ]] || fail "hosts: cannot read worker.isolate.jailUID from the aerolvm release"
   wasm_pids="$(host_pids '--wasm-' | tr '\n' ' ')"
   v8_pids="$(host_pids 'workerd serve' | tr '\n' ' ')"
   # shellcheck disable=SC2086
@@ -425,7 +429,7 @@ step_hosts() {
   check "hosts: WASM hosts run in the runtime container as uid 61000 (pids ${wasm_pids:-none}; uids ${uids:-none})" test "$uids" = "61000 "
   # shellcheck disable=SC2086
   uids="$(host_uids $v8_pids)"
-  check "hosts: workerd runs in the runtime container as the jail's uid 1000 (pids ${v8_pids:-none}; uids ${uids:-none})" test "$uids" = "1000 "
+  check "hosts: workerd runs in the runtime container as the jail's uid ${jail_uid:-unknown} (pids ${v8_pids:-none}; uids ${uids:-none})" test "$uids" = "${jail_uid:-unknown} "
   seen="$(agent sh -c 'for d in /proc/[0-9]*; do [ "${d#/proc/}" = "$$" ] && continue; case "$(tr "\0" " " < "$d/cmdline" 2>/dev/null)" in *--wasm-*|*"workerd serve"*) echo x;; esac; done' | wc -l | tr -d ' ')"
   check "hosts: the agent sees none of them ($seen)" test "$seen" = 0
   # The WASM workers' group (61000) is the agent's alone: its image lists
