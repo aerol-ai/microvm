@@ -13,10 +13,10 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// kubectl grammar for get, describe and delete (plans/kubectl-style-cluster-ops.md
-// §3.3): the word after the verb is a kind when it names one, and each kind
-// brings its own get, describe and delete. Adding a kind is one entry in
-// resourceKinds.
+// kubectl grammar for get, describe, delete and approve
+// (plans/kubectl-style-cluster-ops.md §3.3): the word after the verb is a
+// kind when it names one, and each kind brings its own get, describe,
+// delete and approve. Adding a kind is one entry in resourceKinds.
 //
 // The old forms keep working: after get or describe, a word that is not a
 // kind is a sandbox name, so `aerolvm get my-box` prints what it always did.
@@ -34,6 +34,8 @@ type kindCall struct {
 	output   string // -o
 	selector string // -l
 	force    bool   // delete --force
+	yes      bool   // approve --yes
+	sha256   string // approve --sha256
 }
 
 // resourceKind is one kind. A nil verb means the kind does not take it.
@@ -45,6 +47,7 @@ type resourceKind struct {
 	get      kindFunc
 	describe kindFunc
 	del      kindFunc
+	approve  kindFunc
 	selector bool // get takes -l (only kinds with tags)
 	force    bool // delete takes --force
 }
@@ -61,6 +64,9 @@ func resourceKinds() []resourceKind {
 		// No short name: a word that becomes a kind stops reaching a
 		// sandbox with that name, and "rt" is a likely sandbox name.
 		{plural: "runtimes", singular: "runtime", title: "Runtime", get: getRuntimes},
+		// No two-letter short name ("sp"), for the same reason.
+		{plural: "signinproposals", singular: kindSignInProposal, short: []string{"signin-proposals", "signin-proposal"}, title: "SignInProposal",
+			get: getSignInProposalsKind, describe: describeSignInProposalKind, approve: approveSignInProposalKind},
 	}
 }
 
@@ -111,8 +117,12 @@ func (a *app) parseKindArgs(verbName string, args []string) (*commonFlags, kindC
 	fs.StringVar(&call.output, "output", "", "")
 	fs.StringVar(&call.selector, "l", "", "")
 	fs.StringVar(&call.selector, "selector", "", "")
-	if verbName == "delete" {
+	switch verbName {
+	case "delete":
 		fs.BoolVar(&call.force, "force", false, "")
+	case "approve":
+		fs.BoolVar(&call.yes, "yes", false, "")
+		fs.StringVar(&call.sha256, "sha256", "", "")
 	}
 	pos, _, err := parseArgs(fs, args)
 	if err != nil {
@@ -139,7 +149,7 @@ func (a *app) runKind(ctx context.Context, c *commonFlags, verbName string, call
 // does not take.
 func (a *app) dispatchKind(ctx context.Context, c *commonFlags, verbName string, call kindCall) int {
 	kind := call.kind
-	run := map[string]kindFunc{"get": kind.get, "describe": kind.describe, "delete": kind.del}[verbName]
+	run := map[string]kindFunc{"get": kind.get, "describe": kind.describe, "delete": kind.del, "approve": kind.approve}[verbName]
 	switch {
 	case run == nil:
 		return a.usageError(c, verbName, "%s does not take %s", verbName, kind.plural)
@@ -355,7 +365,7 @@ func runAPIResources(_ context.Context, a *app, args []string) int {
 		for _, v := range []struct {
 			name string
 			fn   kindFunc
-		}{{"get", k.get}, {"describe", k.describe}, {"delete", k.del}} {
+		}{{"get", k.get}, {"describe", k.describe}, {"delete", k.del}, {"approve", k.approve}} {
 			if v.fn != nil {
 				verbs = append(verbs, v.name)
 			}

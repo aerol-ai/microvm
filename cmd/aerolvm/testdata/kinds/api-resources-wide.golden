@@ -1,10 +1,11 @@
 exit 0
 --- stdout
-NAME         SHORTNAMES                  KIND        VERBS
-jointokens   jt,join-token,join-tokens   JoinToken   get,delete
-nodes        no                          Node        get,describe,delete
-runtimes                                 Runtime     get
-sandboxes    sb                          Sandbox     get,describe,delete
-snapshots    snap                        Snapshot    get,describe,delete
-tokens       tok                         Token       get,describe,delete
+NAME              SHORTNAMES                         KIND             VERBS
+jointokens        jt,join-token,join-tokens          JoinToken        get,delete
+nodes             no                                 Node             get,describe,delete
+runtimes                                             Runtime          get
+sandboxes         sb                                 Sandbox          get,describe,delete
+signinproposals   signin-proposals,signin-proposal   SignInProposal   get,describe,approve
+snapshots         snap                               Snapshot         get,describe,delete
+tokens            tok                                Token            get,describe,delete
 --- stderr

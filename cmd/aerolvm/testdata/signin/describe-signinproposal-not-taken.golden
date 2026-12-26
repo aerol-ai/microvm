@@ -1,0 +1,22 @@
+exit 0
+--- stdout
+ID:               p-2
+Status:           approved, not yet taken by the cell; approved at 2026-12-26T11:55:00Z (5m ago)
+Base version:     7
+Becomes version:  8
+SHA-256:          08d10430a18ce0fb5074c702d926f702b659d51e57c73c050f071e7468782d3b
+Proposer:         console:ops@aerol.example (as Aerol's console names it; nothing on your side checks it)
+Created:          2026-12-26T09:00:00Z (3h ago)
+Expires:          2026-12-28T09:00:00Z (in 45h)
+Current version:  7 (console, proposal p-0)
+Approved by:      alice@corp.example at 2026-12-25T09:00:00Z (27h ago)
+
+File:
+  issuers: []
+
+Changes from version 7:
+  none
+
+Checks:
+  PASS base version 7 is the version this gateway uses
+--- stderr

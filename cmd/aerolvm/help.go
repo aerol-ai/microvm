@@ -143,7 +143,8 @@ Usage: aerolvm get <sandbox>
        aerolvm get <kind> [<name>...] [-o wide|json|yaml|name] [-l SELECTOR]
 
 Kinds and their short names: sandboxes (sb), snapshots (snap), tokens
-(tok), nodes (no), jointokens (jt), runtimes. "aerolvm api-resources" lists them. After get, a kind
+(tok), nodes (no), jointokens (jt), runtimes, signinproposals.
+"aerolvm api-resources" lists them. After get, a kind
 lists that kind; any other word is a sandbox, as always, so
 "aerolvm get build-box" prints what it always did. A sandbox named like a
 kind is reached with "aerolvm get sb <name>".
@@ -158,6 +159,14 @@ Listing nodes needs an admin.
 Runtimes are the values "aerolvm create --runtime" takes: what each one
 isolates with, what it can do, and AVAILABLE when a node offers it now.
 -o wide adds NODES (how many nodes offer it) for fleet admins only.
+
+Sign-in proposals are the changes to a remote cell's identity file that
+Aerol's console proposes, as one of your gateways sees them (see "aerolvm
+approve --help"). STATUS is Pending, Stale (made against another version:
+the console must propose it again), Expired, or ApprovedNotTaken (approved,
+not yet taken by the cell; the line under the table gives the time).
+PROPOSER is what Aerol's console says; nothing on your side checks it.
+-o wide adds CREATED, SHA256 and APPROVED.
 
   --json        print JSON: for "get <sandbox>" the sandbox object, as
                 always; for a kind the same as -o json
@@ -527,8 +536,8 @@ const describeHelp = `Show one sandbox, snapshot, token or node in detail, like 
 Usage: aerolvm describe <kind> <name> [-o json|yaml]
        aerolvm describe <sandbox>
 
-Kinds: sandboxes (sb), snapshots (snap), tokens (tok), nodes (no). A word
-that is not a kind is a sandbox.
+Kinds: sandboxes (sb), snapshots (snap), tokens (tok), nodes (no),
+signinproposals. A word that is not a kind is a sandbox.
 
 A node shows role, status, version, Raft voter and leader, addresses,
 labels, and how many sandboxes it owns and runs. "Sandboxes running" comes
@@ -537,6 +546,10 @@ and gives the owned count as the most there could be. Nodes need an admin.
 
 A token is named by its ID (tok_...) or its name; a name used in several
 teams describes each.
+
+A sign-in proposal shows its file, one line per change from the version
+the gateway uses, and the checks an approval runs now, each as PASS or
+FAIL. It also names the version in use and who approved it.
 
 Examples:
   aerolvm describe sb build-box
@@ -717,7 +730,7 @@ Examples:
   aerolvm drain wrk-2 --delete-sandboxes && aerolvm delete node wrk-2
 `
 
-const apiResourcesHelp = `List the kinds get, describe and delete take, with their short names.
+const apiResourcesHelp = `List the kinds get, describe, delete and approve take, with their short names.
 
 Usage: aerolvm api-resources [-o wide|json|yaml|name]
 

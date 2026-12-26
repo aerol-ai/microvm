@@ -52,6 +52,20 @@ exit 0
       ]
     },
     {
+      "name": "signinproposals",
+      "singular_name": "signinproposal",
+      "short_names": [
+        "signin-proposals",
+        "signin-proposal"
+      ],
+      "kind": "SignInProposal",
+      "verbs": [
+        "get",
+        "describe",
+        "approve"
+      ]
+    },
+    {
       "name": "snapshots",
       "singular_name": "snapshot",
       "short_names": [

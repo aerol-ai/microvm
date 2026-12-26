@@ -35,6 +35,16 @@ resources:
         - get
         - describe
         - delete
+    - kind: SignInProposal
+      name: signinproposals
+      short_names:
+        - signin-proposals
+        - signin-proposal
+      singular_name: signinproposal
+      verbs:
+        - get
+        - describe
+        - approve
     - kind: Snapshot
       name: snapshots
       short_names:

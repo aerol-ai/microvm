@@ -373,3 +373,74 @@ func TestWipeRecoveryRefusedOverAFloor(t *testing.T) {
 		t.Fatalf("something was signed: cell %d, floor %d, %d records", rc.st.current().Version, g.floor(t).Version, len(g.sink.approvals()))
 	}
 }
+
+// A wiped Secret read while the gateway still holds version N, before the
+// identity part of the pass approves N again: the admin's Helm recovery
+// is refused, even on a cell at N+1 that no key the gateway knows signed.
+// The rekey after the wipe is the way out, not the recovery (review R3).
+func TestWipeRecoveryRefusedWhileAVersionIsHeld(t *testing.T) {
+	rc := newRemoteCell(t)
+	helm := &helmFile{raw: []byte(helmIdentityFile)}
+	gw := started(t, rc, "gw-1", helm)
+	ctx := oidcCtx("oidc:corp:alice")
+	one := identityDoc("One")
+	rc.st.propose("p1", 0, one, gw.now, time.Hour)
+	if _, err := gw.svc.ApproveSignInProposal(ctx, "p1", approveReq(0, one)); err != nil {
+		t.Fatal(err)
+	}
+	rc.secret.set(func(s *signerSecret) { s.data = nil })
+	gw.svc.gatewayKeysPass(context.Background()) // reads the wiped Secret; the identity part has not run
+	if f := gw.floor(t); f.Version != 0 {
+		t.Fatalf("floor %d after the wipe", f.Version)
+	}
+	_, lost, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	two := identityDoc("Two")
+	rc.st.setSignIn(approvedFile(t, lost, approvedTestCell, 1, one, 2, two))
+	gw.pass(context.Background()) // reads the cell's version 2 and refuses it
+	if gw.w.Waiting() || gw.svc.gatewaySigning.approved.Load().files.HeldVersion() != 1 {
+		t.Fatal("the gateway does not hold version 1")
+	}
+	records := len(gw.sink.approvals())
+	if file, err := gw.svc.SignInFile(ctx); err != nil || file.Recovery != nil {
+		t.Fatalf("the file view offers a recovery while version 1 is held: %+v, %v", file.Recovery, err)
+	}
+	req := models.SignInApproveRequest{BaseVersion: 2, BaseSHA256: sumHex(two), ContentSHA256: sumHex([]byte(helmIdentityFile))}
+	if _, err := gw.svc.ApproveSignInHelm(ctx, req); !errors.Is(err, ErrSignInRecoveryOnly) {
+		t.Fatalf("a recovery while version 1 is held: %v", err)
+	}
+	if rc.st.current().Version != 2 || gw.floor(t).Version != 0 || len(gw.sink.approvals()) != records {
+		t.Fatalf("something was signed: cell %d, floor %d", rc.st.current().Version, gw.floor(t).Version)
+	}
+}
+
+// The Helm path runs only while the cell serves the floor's version. A
+// cell at N+1 under a key no gateway knows (refused, so not held) gets no
+// Helm change signed over it, with the floor and the held version both at
+// N (review B7).
+func TestHelmPathWaitsForTheCell(t *testing.T) {
+	rc := newRemoteCell(t)
+	helm := &helmFile{raw: []byte(helmIdentityFile)}
+	gw := started(t, rc, "gw-1", helm)
+	gw.signingPass() // the install file as version 1
+	if cur := rc.st.current(); cur == nil || cur.Version != 1 || gw.floor(t).Version != 1 {
+		t.Fatal("the install file was not signed as version 1")
+	}
+	_, lost, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc.st.setSignIn(approvedFile(t, lost, approvedTestCell, 1, []byte(helmIdentityFile), 2, identityDoc("Two")))
+	helm.set(identityDoc("Changed"))
+	writes, records := len(rc.st.signInWrites), len(gw.sink.approvals())
+	gw.signingPass()
+	if gw.floor(t).Version != 1 || len(rc.st.signInWrites) != writes || len(gw.sink.approvals()) != records {
+		t.Fatalf("a Helm change was signed over the cell's version 2: floor %d, %d writes, %d records",
+			gw.floor(t).Version, len(rc.st.signInWrites)-writes, len(gw.sink.approvals())-records)
+	}
+	if gw.svc.gatewaySigning.approved.Load().files.HeldVersion() != 1 {
+		t.Fatal("the gateway does not hold version 1")
+	}
+}

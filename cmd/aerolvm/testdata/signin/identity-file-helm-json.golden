@@ -1,0 +1,22 @@
+exit 0
+--- stdout
+{
+  "content": "issuers:\n  - url: https://helm.corp.example\n",
+  "content_sha256": "90154f14df7ad3dc6e8f61126b1e65b785e01a4018a0c6bb68f2680f0b69b958",
+  "base_version": 7,
+  "base_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+  "changes": [
+    "+ issuer https://helm.corp.example"
+  ],
+  "checks": [
+    {
+      "pass": true,
+      "text": "the file parses: 1 issuers, 0 bindings"
+    },
+    {
+      "pass": true,
+      "text": "it becomes version 8"
+    }
+  ]
+}
+--- stderr

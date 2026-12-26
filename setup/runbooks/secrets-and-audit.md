@@ -1415,23 +1415,24 @@ by themselves: that could undo a change approved since, such as a
 removed identity provider or tighter claims. So they wait
 (`SandboxdIdentityWaiting`): sign-in through an identity provider gets
 503, and API tokens and the operator token still work. It ends when the
-customer's admin approves a file. Each step below is a call to a gateway
-as the customer's admin (an identity-provider sign-in, or an API token
-with admin on every team); the cell's own operator token is refused.
+customer's admin approves a file. Each step below runs `aerolvm` against
+a gateway (`aerolvm login <gateway URL>`) as the customer's admin: an
+identity-provider sign-in, or an API token with admin on every team. The
+cell's own operator token is refused.
 
-1. Read the state: `GET /v1/identity/signin/file`. Its `recovery` shows
-   the cell's version and that file's SHA-256. It is there only while the
+1. Read the state: `aerolvm identity-file`. Its `Recovery` line shows the
+   cell's version and that file's SHA-256. It is there only while the
    Secret holds no approved version, the gateway uses none, and the
    cell's version fails its check on `unknown_key` alone.
 2. Choose the file to approve on that version:
-   - The Helm file: `GET /v1/identity/signin/helm` shows it, its SHA-256
-     and the checks. Approve it with `POST
-     /v1/identity/signin/helm/approve`, naming `base_version` and
-     `base_sha256` (the cell's version and hash from step 1) and
-     `content_sha256` (the Helm file's).
+   - The Helm file: `aerolvm identity-file helm` shows it, its SHA-256
+     and the checks. `aerolvm identity-file approve-helm` shows the same,
+     asks, and approves it on the base the helm view shows: its base
+     version and that version's SHA-256. After a wiped Secret, that base
+     is the cell's version from step 1.
    - Or a file the console proposes again on the cell's version: approve
-     that proposal as any other
-     (`POST /v1/identity/signin/proposals/{id}/approve`).
+     that proposal as any other (`aerolvm get signinproposals`, then
+     `aerolvm approve signinproposal <id>`).
 3. The gateway signs it as the cell's version + 1 and sends it to the
    cell. Its audit chain gets an `identity_approval` record with the
    reason `approved:recovery` and the admin's name. The nodes take the
@@ -1445,6 +1446,14 @@ back from a backup taken before the last approval key rotation holds an
 older approved version and lost the newer key: this step does not cover
 that case yet.
 
+A file that holds a control or invisible character gets a FAIL check
+and is never approved. That covers a terminal escape, a bidi control
+such as U+202E, a zero-width space and a line separator. Tabs and line
+ends (LF or CR LF) are fine. The same check stops a gateway from signing
+a Helm change by itself: it logs "the Helm identity file changed but is
+not signed", with the line and the character. Take the character out of
+the Helm values, and the next pass signs the file.
+
 ### Identity approval unpublished
 
 `SandboxdIdentityApprovalUnpublished`: a signer gateway of a remote cell
@@ -1457,7 +1466,10 @@ restarts meanwhile waits for the approved one
 ([Identity waiting](#identity-waiting)).
 
 1. Check the cell link (`SandboxdCellLinkDown`). Most waits are a link
-   cut: the alert ends on the first send that lands.
+   cut: the alert ends on the first send that lands. `aerolvm
+   identity-file`, run against a gateway, shows the approval on its
+   `Pending` line ("approved, not yet taken by the cell", with the time)
+   until the cell takes it.
 2. Read the gateway's log. "the cell has not taken the gateways' approved
    identity file yet" names the version and the error.
 3. The cell refuses an expired or withdrawn proposal for good. The

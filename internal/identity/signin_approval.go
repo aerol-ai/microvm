@@ -287,6 +287,32 @@ func unprintableRune(s string) (rune, bool) {
 	return 0, false
 }
 
+// HiddenRune finds the first rune of an identity file that an admin who
+// reads it cannot see as it is: the runes unprintableRune refuses in an
+// approver, but a tab and a line end (LF, or CR LF) are the file's own
+// layout. It reports the rune (utf8.RuneError for bytes that are not
+// UTF-8) and its line, counted from 1. A gateway refuses to approve such a
+// file: Aerol's console wrote it, and a terminal escape in it could act on
+// the admin's terminal, or a bidi control show a line that reads otherwise
+// than its bytes.
+func HiddenRune(content []byte) (rune, int, bool) {
+	line := 1
+	for i := 0; i < len(content); {
+		r, size := utf8.DecodeRune(content[i:])
+		switch {
+		case r == utf8.RuneError && size == 1:
+			return utf8.RuneError, line, true
+		case r == '\n':
+			line++
+		case r == '\t', r == '\r' && i+1 < len(content) && content[i+1] == '\n':
+		case unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp):
+			return r, line, true
+		}
+		i += size
+	}
+	return 0, 0, false
+}
+
 // checkProposalID accepts 1 to MaxProposalIDLen bytes of A-Z, a-z, 0-9,
 // '-' and '_': safe to print, to log and to put in a URL path.
 func checkProposalID(s string) error {
