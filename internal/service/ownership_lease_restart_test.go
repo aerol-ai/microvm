@@ -1,9 +1,11 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1369,6 +1371,74 @@ func TestPodLeaseRestartCountEndsWhenItsUserActs(t *testing.T) {
 			}
 			if n, wait := h.tries("sb-ha"); n != 1 || wait > restartBackoff(1) {
 				t.Fatalf("after the new lease end's start: count %d, wait %v; want 1 and at most %v", n, wait, restartBackoff(1))
+			}
+		})
+	}
+}
+
+// The first failed try's Warn line names the result and says why, in the
+// error's own words, so an operator can act on it from the log alone; a
+// try with no error (the old pod still runs) logs an empty error.
+func TestPodLeaseRestartWarnSaysWhy(t *testing.T) {
+	cases := []struct {
+		name      string
+		before    func(t *testing.T, h *podLeaseHarness) // before the read
+		after     func(t *testing.T, h *podLeaseHarness) // after it, before the try
+		want      []string
+		wantError string
+	}{
+		{name: "the runtime refuses the start",
+			before: func(t *testing.T, h *podLeaseHarness) {
+				h.rt.startErr = errors.New("kubepod: the API server is down")
+			},
+			want:      []string{"result=" + leaseRestartStartFailed},
+			wantError: `error="kubepod: the API server is down"`},
+		{name: "the store fails",
+			after: func(t *testing.T, h *podLeaseHarness) {
+				if err := h.st.Close(); err != nil {
+					t.Fatalf("close the store: %v", err)
+				}
+			},
+			want:      []string{"result=" + leaseRestartStartFailed},
+			wantError: "database is closed"},
+		{name: "its old pod still runs",
+			before: func(t *testing.T, h *podLeaseHarness) {
+				h.rt.inspect = map[string]*models.SandboxRuntimeState{"sb-ha-0": {Status: models.SandboxStatusStarted}}
+			},
+			want:      []string{"result=" + leaseRestartPodAlive},
+			wantError: `error=""`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, back := leaseStoppedHarness(t)
+			var buf bytes.Buffer
+			h.svc.logger = slog.New(slog.NewTextHandler(&buf, nil))
+			h.lc.up(selfPlacement("sb-ha"))
+			if tc.before != nil {
+				tc.before(t, h)
+			}
+			if err := h.svc.confirmOwnership(context.Background(), back); err != nil {
+				t.Fatalf("read after the cut: %v", err)
+			}
+			if tc.after != nil {
+				tc.after(t, h)
+			}
+			if n := h.runRestarts(); n != 1 {
+				t.Fatalf("restarts = %d, want 1", n)
+			}
+			var line string
+			for _, l := range strings.Split(buf.String(), "\n") {
+				if strings.Contains(l, "could not start a sandbox again that its pod lease ended") {
+					line = l
+				}
+			}
+			if line == "" {
+				t.Fatalf("no Warn line in:\n%s", buf.String())
+			}
+			for _, w := range append(tc.want, "level=WARN", "sandbox_id=sb-ha", tc.wantError) {
+				if !strings.Contains(line, w) {
+					t.Fatalf("Warn line %q lacks %q", line, w)
+				}
 			}
 		})
 	}

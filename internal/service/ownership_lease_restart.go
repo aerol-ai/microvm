@@ -321,10 +321,11 @@ func (s *Service) runLeaseRestart(base context.Context, id string) {
 		s.logger.Info("cluster: started a sandbox again that its pod lease ended; ownership is confirmed", "sandbox_id", id)
 	case leaseRestartStartFailed, leaseRestartNotOwned, leaseRestartPodAlive, leaseRestartBusy:
 		// One line for the first failure of a run, then quiet until a
-		// try starts it: a later read tries it again.
+		// try starts it: a later read tries it again. The error's text,
+		// as the handler would print it: pod_alive has no error.
 		if firstFailure {
 			s.logger.Warn("cluster: could not start a sandbox again that its pod lease ended; a later read tries again",
-				"sandbox_id", id, "result", result, "error", err)
+				"sandbox_id", id, "result", result, "error", errText(err))
 		}
 	}
 }
