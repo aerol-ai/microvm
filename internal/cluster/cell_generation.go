@@ -90,9 +90,13 @@ func (c *Cluster) startCellGenerationLoop() {
 		return ok
 	})
 	c.raft.raft.RegisterObserver(obs)
+	// Read once, here, as startCellGenerationProbe does: nothing joins this
+	// goroutine (the stop cancels, it does not wait), so it must not read
+	// the package value a test sets, or puts back when it ends.
+	every := cellGenerationTick
 	go func() {
 		defer c.raft.raft.DeregisterObserver(obs)
-		t := time.NewTicker(cellGenerationTick)
+		t := time.NewTicker(every)
 		defer t.Stop()
 		for {
 			if err := c.ensureCellGeneration(ctx); err != nil && !errors.Is(err, ErrNotLeader) && ctx.Err() == nil {
@@ -216,9 +220,12 @@ func (c *Cluster) startCellGenerationSelfConfirm() {
 	c.cellGenSelfStop = cancel
 	wake := make(chan struct{}, 1)
 	unsub := c.fsm.subscribe(wake)
+	// Read once, here: nothing joins this goroutine either (see
+	// startCellGenerationLoop).
+	every := cellGenerationSelfConfirmTick
 	go func() {
 		defer unsub()
-		t := time.NewTicker(cellGenerationSelfConfirmTick)
+		t := time.NewTicker(every)
 		defer t.Stop()
 		for {
 			if err := c.selfConfirmCellGeneration(ctx); err != nil && ctx.Err() == nil {

@@ -489,6 +489,37 @@ func TestCAPinsReload(t *testing.T) {
 	}
 }
 
+// TestCAPinsWatchReadsItsTickOnce (the loop audit after #2270): the watch
+// gets caPinsEvery from startPinsWatch, on the caller's goroutine, and
+// keeps it. Nothing joins the watch (its stop cancels, it does not wait),
+// so a watch that read the package value itself could read it while a
+// later test sets it or puts it back, which -race reports. The test starts
+// the watch on a short tick and writes the value at once, as a test's
+// cleanup does, before anything syncs with the watch. With no handshake to
+// prompt a reload, only the watch's tick takes the new file.
+func TestCAPinsWatchReadsItsTickOnce(t *testing.T) {
+	old := caPinsEvery
+	t.Cleanup(func() { caPinsEvery = old })
+	w := newPinWorld(t)
+	path := w.pinsPath(t, cas(w.aerol, w.own), cas(w.data))
+	ct := w.node(t, w.data, "gw-tick", JoinRoleIngress, path)
+
+	caPinsEvery = 20 * time.Millisecond
+	stop := ct.startPinsWatch()
+	t.Cleanup(stop)
+	caPinsEvery = time.Hour
+
+	before := ct.pins.Load()
+	w.writePins(t, path, cas(w.own), cas(w.data))
+	deadline := time.Now().Add(2 * time.Second)
+	for ct.pins.Load() == before && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if ct.pins.Load() == before {
+		t.Fatal("the watch did not tick at the value it started with")
+	}
+}
+
 // TestCAPinsOff: with no pins file nothing new runs: no check, no stat,
 // no tracking, the configs as before.
 func TestCAPinsOff(t *testing.T) {
@@ -497,7 +528,7 @@ func TestCAPinsOff(t *testing.T) {
 	if ct.pinned() || ct.currentPins() != nil || ct.checkPeerChains(nil) != nil || ct.startPinsWatch() != nil {
 		t.Fatal("pins on with no file")
 	}
-	ct.watchPins(context.Background()) // returns at once
+	ct.watchPins(context.Background(), caPinsEvery) // returns at once
 	srv, cli := ct.serverConfig(), ct.clientConfig()
 	if srv.SessionTicketsDisabled || cli.VerifyConnection != nil || cli.ClientSessionCache != nil {
 		t.Fatal("configs changed with no pins")
