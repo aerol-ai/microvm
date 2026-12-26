@@ -73,8 +73,15 @@ source "$HERE/podmode-image.sh"
 # The sandbox image, loaded when Docker can hand it over. Docker's
 # containerd image store keeps one platform of a pulled multi-platform
 # image, and kind's import of all its platforms then fails (CI's runner):
-# the node pulls it from the registry instead.
-docker image inspect "$sandbox_image" >/dev/null 2>&1 || docker pull -q "$sandbox_image" >/dev/null
+# the node pulls it from the registry instead. An ECR Public image comes
+# from its mirror when ECR Public refuses (scripts/pull-image.sh), and the
+# node then pulls the mirror's name too.
+if [[ "$sandbox_image" == public.ecr.aws/docker/library/* ]]; then
+  sandbox_image="$("$ROOT/scripts/pull-image.sh" "$sandbox_image")" || exit 1
+  sandbox_image="${sandbox_image%@*}"
+else
+  docker image inspect "$sandbox_image" >/dev/null 2>&1 || docker pull -q "$sandbox_image" >/dev/null
+fi
 if ! kind load docker-image --name "$cluster" "$sandbox_image" >/dev/null 2>&1; then
   echo "podmode.sh: kind could not load $sandbox_image; the node pulls it"
 fi

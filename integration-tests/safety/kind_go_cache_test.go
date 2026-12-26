@@ -115,7 +115,7 @@ func TestK8sDevKeepsTheGoCacheOnlyWhenAsked(t *testing.T) {
 		wantErr   string
 	}{
 		// As it always was: the cache is the container's own.
-		{name: "unset", wantCode: 97, wantImage: "public.ecr.aws/docker/library/golang:1.26"},
+		{name: "unset", wantCode: 97, wantImage: "public.ecr.aws/docker/library/golang:" + goModGo(t)},
 		{
 			name:      "a folder",
 			env:       []string{"AEROL_K8S_GOCACHE=" + cacheDir, "AEROL_K8S_GO_IMAGE=" + pinned},
@@ -353,8 +353,19 @@ func TestKubernetesJobSharesOneGoCache(t *testing.T) {
 	}
 }
 
+// goModGo is go.mod's go line: the Go every CI job builds with.
+func goModGo(t *testing.T) string {
+	t.Helper()
+	m := regexp.MustCompile(`(?m)^go ([0-9][0-9.]*)$`).FindStringSubmatch(readRepoFile(t, "go.mod"))
+	if m == nil {
+		t.Fatal("go.mod has no go line")
+	}
+	return m[1]
+}
+
 // The workflow pins the image k8s-dev.sh would pull by its tag, reading the
-// tag from the script itself: run its line and compare.
+// tag from the script itself: run its line and compare. The tag is go.mod's
+// Go, so ECR Public and the mirror it falls back to serve the same Go.
 func TestKubernetesJobPinsTheScriptsGoImage(t *testing.T) {
 	needTools(t)
 	m := regexp.MustCompile(`(?m)^go_image="\$\{AEROL_K8S_GO_IMAGE:-([^}]+)\}"$`).FindAllStringSubmatch(readRepoFile(t, "scripts", "k8s-dev.sh"), -1)
@@ -362,6 +373,9 @@ func TestKubernetesJobPinsTheScriptsGoImage(t *testing.T) {
 		t.Fatalf("scripts/k8s-dev.sh has %d go_image=\"${AEROL_K8S_GO_IMAGE:-...}\" lines, want 1", len(m))
 	}
 	def := m[0][1]
+	if want := "public.ecr.aws/docker/library/golang:" + goModGo(t); def != want {
+		t.Errorf("scripts/k8s-dev.sh builds in %q, want %q: the Go of go.mod's go line", def, want)
+	}
 	var step kindStep
 	for _, s := range readTestWorkflow(t).Jobs["kubernetes"].Steps {
 		if s.ID == "golang" {
@@ -387,7 +401,7 @@ func TestKubernetesJobPinsTheScriptsGoImage(t *testing.T) {
 	if string(got) != def {
 		t.Errorf("the workflow reads image %q from k8s-dev.sh, whose default is %q", got, def)
 	}
-	for _, want := range []string{`docker pull -q "$image"`, "RepoDigests", "^sha256:[0-9a-f]{64}$", `echo "image=$image@$digest" >> "$GITHUB_OUTPUT"`} {
+	for _, want := range []string{`pinned="$(scripts/pull-image.sh "$image")"`, "^sha256:[0-9a-f]{64}$", `echo "image=$pinned" >> "$GITHUB_OUTPUT"`} {
 		if !strings.Contains(step.Run, want) {
 			t.Errorf("the golang step does not contain %q", want)
 		}
