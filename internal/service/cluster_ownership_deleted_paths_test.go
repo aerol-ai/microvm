@@ -199,6 +199,26 @@ func TestHoldUnprovenLocalSandboxRechecksRow(t *testing.T) {
 	if err := svc.holdUnprovenLocalSandbox(cancelled, c, row("sb-reused"), "inc-new"); err == nil {
 		t.Fatal("a cancelled lock wait held the row")
 	}
+	// The same, while another step holds the lock: the wait itself ends.
+	unlock := svc.lifecycleLocks.lock("sb-reused")
+	if err := svc.holdUnprovenLocalSandbox(cancelled, c, row("sb-reused"), "inc-new"); err == nil || st.CellHeld("sb-reused") {
+		unlock()
+		t.Fatalf("a cancelled wait for a held lock: err=%v held=%v", err, st.CellHeld("sb-reused"))
+	}
+	unlock()
+	// A create being undone: the store opens no hold on it, and that is
+	// no error.
+	seedReplayRow(t, st, "sb-undo", "inc-undo", time.Now().UTC())
+	if err := st.MarkSandboxRollbackPending(ctx, "sb-undo"); err != nil {
+		t.Fatal(err)
+	}
+	heldBefore := expvarMapValue(clusterUnplacedRows, unplacedHeldUnproven)
+	if err := svc.holdUnprovenLocalSandbox(ctx, c, row("sb-undo"), "inc-undo"); err != nil || st.CellHeld("sb-undo") {
+		t.Fatalf("a create being undone: err=%v held=%v", err, st.CellHeld("sb-undo"))
+	}
+	if got := expvarMapValue(clusterUnplacedRows, unplacedHeldUnproven) - heldBefore; got != 0 {
+		t.Fatalf("a hold the store did not open was counted %d times", got)
+	}
 	if err := svc.holdUnprovenLocalSandbox(ctx, c, row("sb-reused"), "inc-new"); err != nil || !st.CellHeld("sb-reused") {
 		t.Fatalf("hold: err=%v held=%v", err, st.CellHeld("sb-reused"))
 	}

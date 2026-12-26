@@ -28,6 +28,10 @@ func (s *Service) ReplayClusterOwnership(ctx context.Context) (int, error) {
 
 func (s *Service) reconcileLocalClusterOwnership(ctx context.Context, sandboxes []*models.Sandbox, managed map[string]*models.SandboxRuntimeState) {
 	count, err := s.assertClusterOwnership(ctx, sandboxes, managed)
+	// The replay skips held rows, so it never looks at an unproven hold
+	// again; this pass does (unproven_hold_recheck.go). It runs whatever
+	// the replay's result: one row's failure says nothing about the holds.
+	s.recheckUnprovenHolds(ctx)
 	if err != nil {
 		if s.logger != nil {
 			s.logger.Warn("cluster: local ownership reconcile failed; will retry", "error", err)
@@ -235,7 +239,9 @@ func (s *Service) settleUnplacedRow(ctx context.Context, c cluster.Client, sb *m
 // holdUnprovenLocalSandbox holds a remote cell's unproven row for the
 // admin: it shows in the unplaced list with reason unproven, keeps
 // running, and nothing cell-side starts, moves or destroys it until the
-// admin keeps or deletes it (restore_hold_decide.go). It is the
+// admin keeps or deletes it (restore_hold_decide.go), or a strict read on a
+// later Reconcile pass shows the cell places this very copy here
+// (recheckUnprovenHolds). It is the
 // coordinator's rule for N1: in a remote cell a delete's record waits
 // for this node (delete_proof_await.go), so a row with no record and no
 // placement was almost never deleted while the node was away. The cases
