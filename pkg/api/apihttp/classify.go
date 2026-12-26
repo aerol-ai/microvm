@@ -350,8 +350,10 @@ func Classify(err error) Classification {
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 1, Message: "the node's root helper is at its limit of network calls in flight; retry shortly", Log: true, LogLevel: slog.LevelWarn}
 	case errors.Is(err, rootclient.ErrUnavailable):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Message: "the node's root helper is unavailable; retry shortly", Log: true, LogLevel: slog.LevelError}
-	// Cut to 200 bytes, which this short text does not reach: the version
-	// in it is what the helper reports.
+	// Cut to 200 bytes. A missing call's text does not reach it; a missing
+	// host kind's does, wrapped by a create path, so it puts its fix (the
+	// helper's restart) first, well inside the cut. The version in it is
+	// what the helper reports.
 	case errors.Is(err, rootclient.ErrUnsupported):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Message: truncate(err.Error()), Log: true, LogLevel: slog.LevelWarn}
 

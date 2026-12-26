@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -567,5 +568,13 @@ func TestConfineRefusesAnUnsafeDrop(t *testing.T) {
 	checkDropSafe = func() error { return nil }
 	if _, err := spawn(context.Background(), "s"); err != nil || starts != 2 {
 		t.Fatalf("spawn with a safe drop = %v, starts=%d", err, starts)
+	}
+}
+
+// The worker's own check is hostproc's, not a stand-in left from a test:
+// a nil or no-op here would let a worker drop with fs.suid_dumpable 1.
+func TestCheckDropSafeIsHostprocs(t *testing.T) {
+	if reflect.ValueOf(checkDropSafe).Pointer() != reflect.ValueOf(hostproc.CheckDropSafe).Pointer() {
+		t.Fatal("checkDropSafe is not hostproc.CheckDropSafe")
 	}
 }

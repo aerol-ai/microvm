@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -44,6 +45,9 @@ func TestCheckDropSafe(t *testing.T) {
 // On Linux CheckDropSafe reads the sysctl; elsewhere there is no drop,
 // so it has nothing to check.
 func TestCheckDropSafeReadsTheSysctl(t *testing.T) {
+	if dropChecked != (runtime.GOOS == "linux") {
+		t.Fatalf("dropChecked %v on %s: only Linux drops, so only Linux checks", dropChecked, runtime.GOOS)
+	}
 	if dropChecked {
 		// The real one holds 0, 1 or 2.
 		if err := CheckDropSafe(); err != nil && !errors.Is(err, ErrSuidDumpable) {
