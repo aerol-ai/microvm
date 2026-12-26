@@ -175,12 +175,12 @@ func edgeReportOutcome(err error) (state, code string, wait time.Duration) {
 	if !errors.As(err, &se) {
 		return edgedns.GatewayReportFailed, edgedns.GatewayCodeUnreachable, edgeReportRetry
 	}
-	var body edgedns.ErrorBody
+	var body edgeRefusal
 	_ = json.Unmarshal([]byte(se.message), &body)
-	code = body.Error
-	if !edgeCellCodes[code] {
-		code = ""
-	}
+	// A code this gateway does not know, from the route's own answer, is
+	// a newer cell's: the branches below read it by its status, as a
+	// refusal unless it is 429 or 5xx (#2321).
+	code = edgeShownCode(body)
 	switch {
 	case se.status == http.StatusNotFound:
 		return edgedns.GatewayReportFailed, edgedns.GatewayCodeNoRoute, edgeReportIdle
@@ -188,8 +188,9 @@ func edgeReportOutcome(err error) (state, code string, wait time.Duration) {
 		return edgedns.GatewayReportRefused, code, edgeReportIdle
 	case code == "":
 		// Not the route's own answer: the internal server's peer check,
-		// or a hop between, with no JSON or an "error" the route never
-		// writes. Its words stay in the log, not on /health.
+		// or a hop between, with no JSON, or an "error" this gateway does
+		// not know and no route mark. (Or a marked "error" not shaped as
+		// a code.) Its words stay in the log, not on /health.
 		return edgedns.GatewayReportFailed, fmt.Sprintf("http_%d", se.status), edgeReportRetry
 	case code == edgedns.ErrCodeStaleReport:
 		// The kubelet has not swapped this gateway's file yet: the new

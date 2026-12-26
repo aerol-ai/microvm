@@ -26,6 +26,13 @@ func edgeAnswer(status int, code string) error {
 	return statusError{status: status, message: string(b)}
 }
 
+// markedAnswer is an answer with route as the route's mark: the route
+// writes InternalEdgeStatePath.
+func markedAnswer(status int, code, route string) error {
+	b, _ := json.Marshal(edgeRefusal{ErrorBody: edgedns.ErrorBody{Error: code, Reason: "why"}, Route: route})
+	return statusError{status: status, message: string(b)}
+}
+
 // The gateway's loop: it sends when the file changes, when the view names
 // a new leader, and when its wait is over; it sends to the leader only,
 // the report alone; and /health shows each outcome for the file it read.
@@ -226,6 +233,28 @@ func TestEdgeReportOutcome(t *testing.T) {
 		// The peer check's words, not the route's: only the status shows.
 		{"the peer check", statusError{status: http.StatusForbidden, message: "cluster peer not in membership"}, edgedns.GatewayReportFailed, "http_403", edgeReportRetry},
 		{"wrapped", fmt.Errorf("hop: %w", edgeAnswer(http.StatusBadRequest, edgedns.ErrCodeInvalidReport)), edgedns.GatewayReportRefused, edgedns.ErrCodeInvalidReport, edgeReportEvery},
+		// A code this gateway does not know, from the route's own answer:
+		// a newer cell's. It shows, and its status says how soon it goes
+		// again (#2321).
+		{"a newer cell's refusal", markedAnswer(http.StatusConflict, "a_newer_refusal", InternalEdgeStatePath), edgedns.GatewayReportRefused, "a_newer_refusal", edgeReportEvery},
+		{"a newer cell's 4xx", markedAnswer(http.StatusForbidden, "not_this_cell", InternalEdgeStatePath), edgedns.GatewayReportRefused, "not_this_cell", edgeReportEvery},
+		{"a newer cell's 429", markedAnswer(http.StatusTooManyRequests, "busy", InternalEdgeStatePath), edgedns.GatewayReportFailed, "busy", edgeReportRetry},
+		{"a newer cell's 503", markedAnswer(http.StatusServiceUnavailable, "draining", InternalEdgeStatePath), edgedns.GatewayReportFailed, "draining", edgeReportRetry},
+		{"marked, the longest", markedAnswer(http.StatusConflict, strings.Repeat("a_z", edgeCodeMax/3)+"az", InternalEdgeStatePath), edgedns.GatewayReportRefused, strings.Repeat("a_z", edgeCodeMax/3) + "az", edgeReportEvery},
+		{"marked, one letter", markedAnswer(http.StatusConflict, "z", InternalEdgeStatePath), edgedns.GatewayReportRefused, "z", edgeReportEvery},
+		{"a known code, marked", markedAnswer(http.StatusConflict, edgedns.ErrCodeNoRecordedDomain, InternalEdgeStatePath), edgedns.GatewayReportRefused, edgedns.ErrCodeNoRecordedDomain, edgeReportIdle},
+		// The mark shows a code, never words.
+		{"marked, too long", markedAnswer(http.StatusConflict, strings.Repeat("a", edgeCodeMax+1), InternalEdgeStatePath), edgedns.GatewayReportFailed, "http_409", edgeReportRetry},
+		{"marked, words", markedAnswer(http.StatusConflict, "the gateway is not allowed", InternalEdgeStatePath), edgedns.GatewayReportFailed, "http_409", edgeReportRetry},
+		{"marked, upper case", markedAnswer(http.StatusConflict, "Not_Allowed", InternalEdgeStatePath), edgedns.GatewayReportFailed, "http_409", edgeReportRetry},
+		{"marked, a dash", markedAnswer(http.StatusConflict, "not-allowed", InternalEdgeStatePath), edgedns.GatewayReportFailed, "http_409", edgeReportRetry},
+		{"marked, a digit", markedAnswer(http.StatusConflict, "code1", InternalEdgeStatePath), edgedns.GatewayReportFailed, "http_409", edgeReportRetry},
+		{"marked, the byte before a", markedAnswer(http.StatusConflict, "a`b", InternalEdgeStatePath), edgedns.GatewayReportFailed, "http_409", edgeReportRetry},
+		{"marked, the byte after z", markedAnswer(http.StatusConflict, "a{b", InternalEdgeStatePath), edgedns.GatewayReportFailed, "http_409", edgeReportRetry},
+		{"marked, no code", markedAnswer(http.StatusConflict, "", InternalEdgeStatePath), edgedns.GatewayReportFailed, "http_409", edgeReportRetry},
+		// Another route's mark, or none, is not the route's answer.
+		{"another route's mark", markedAnswer(http.StatusConflict, "a_newer_refusal", "/internal/other"), edgedns.GatewayReportFailed, "http_409", edgeReportRetry},
+		{"no mark", edgeAnswer(http.StatusConflict, "a_newer_refusal"), edgedns.GatewayReportFailed, "http_409", edgeReportRetry},
 	} {
 		state, code, wait := edgeReportOutcome(tc.err)
 		if state != tc.state || code != tc.code || wait != tc.wait {

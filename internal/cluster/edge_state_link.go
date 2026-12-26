@@ -52,9 +52,10 @@ func (e *edgeReportError) Error() string { return e.code + ": " + e.reason }
 const edgeCodeInternal = "internal"
 
 // edgeCellCodes are every code the route answers with. A gateway shows
-// only these on /health (edgeReportOutcome): an answer with any other
-// "error" came from something between, whose words may be anything, and
-// they stay in the gateway's log (#2311).
+// these on /health (edgeReportOutcome), and a code it does not know only
+// from an answer with the route's mark (edgeRefusal). An answer with any
+// other "error" came from something between, whose words may be
+// anything, and they stay in the gateway's log (#2311).
 var edgeCellCodes = map[string]bool{
 	edgedns.ErrCodeNotGateway:       true,
 	edgedns.ErrCodeNoRolePins:       true,
@@ -64,6 +65,43 @@ var edgeCellCodes = map[string]bool{
 	edgedns.ErrCodeNotLeader:        true,
 	edgedns.ErrCodeStaleReport:      true,
 	edgeCodeInternal:                true,
+}
+
+// edgeRefusal is the route's refusal on the wire: edgedns.ErrorBody and
+// the route's mark. The route writes Route = InternalEdgeStatePath on
+// every refusal, and no other answer has it, not even the internal
+// server's peer checks. So a gateway can show a code added after it was
+// built, from a newer cell, and still keep any other answer's words off
+// /health (#2321). A gateway from before the mark reads the same body and
+// skips the field.
+type edgeRefusal struct {
+	edgedns.ErrorBody
+	Route string `json:"route,omitempty"`
+}
+
+// edgeCodeMax is the longest code a gateway shows from the mark alone.
+const edgeCodeMax = 32
+
+// edgeShownCode is the code /health may show for an answer: one the route
+// writes today (edgeCellCodes), or, from an answer with the route's mark,
+// any code of 1 to edgeCodeMax lower-case letters and "_". Anything else
+// is "". /health needs no token, so the shape check stays even for a
+// marked answer.
+func edgeShownCode(body edgeRefusal) string {
+	code := body.Error
+	if edgeCellCodes[code] {
+		return code
+	}
+	// "" passes the loop below, and is "" anyway.
+	if body.Route != InternalEdgeStatePath || len(code) > edgeCodeMax {
+		return ""
+	}
+	for i := 0; i < len(code); i++ {
+		if c := code[i]; c != '_' && (c < 'a' || c > 'z') {
+			return ""
+		}
+	}
+	return code
 }
 
 // edgeReportFunc is the internal server's hook: r is the call (its

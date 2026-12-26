@@ -336,6 +336,11 @@ func TestInternalServerEdgeReport(t *testing.T) {
 		if resp.StatusCode != tc.status || eb.Error != tc.code || !edgeCellCodes[eb.Error] || resp.Header.Get("Retry-After") != tc.retryAfter {
 			t.Fatalf("%s: %d %s Retry-After %q", tc.name, resp.StatusCode, raw, resp.Header.Get("Retry-After"))
 		}
+		// Every refusal carries the route's mark (#2321).
+		var mark edgeRefusal
+		if json.Unmarshal([]byte(raw), &mark) != nil || mark.Route != InternalEdgeStatePath {
+			t.Fatalf("%s: no route mark: %s", tc.name, raw)
+		}
 	}
 	srv.SetEdgeReportHandler(nil)
 	if resp, _, _ := post(good); resp.StatusCode != http.StatusNotFound {
@@ -359,6 +364,49 @@ func TestEdgeNotLeaderReadsAsErrNotLeader(t *testing.T) {
 	err := a.doHTTPRequest(context.Background(), srv.Client(), srv.URL, http.MethodPost, []byte("{}"), nil)
 	if !errors.Is(err, ErrNotLeader) {
 		t.Fatalf("err = %v, want ErrNotLeader", err)
+	}
+}
+
+// A code added after a gateway was built (#2321): the route's answer, read
+// through the gateway's peer client, shows that code on /health, and its
+// status says how soon the same report goes again. The same body from
+// anything but the route, with no mark, shows only the status.
+func TestEdgeReportNewerCellCodeReachesHealth(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		e     *edgeReportError
+		state string
+		wait  time.Duration
+	}{
+		{"a refusal", &edgeReportError{http.StatusConflict, "a_newer_refusal", "x"}, edgedns.GatewayReportRefused, edgeReportEvery},
+		{"not now", &edgeReportError{http.StatusServiceUnavailable, "draining", "x"}, edgedns.GatewayReportFailed, edgeReportRetry},
+	} {
+		rr := httptest.NewRecorder()
+		writeEdgeReportError(rr, tc.e)
+		var unmarked edgedns.ErrorBody
+		if err := json.Unmarshal(rr.Body.Bytes(), &unmarked); err != nil {
+			t.Fatal(err)
+		}
+		hop, _ := json.Marshal(unmarked)
+		for _, ans := range []struct {
+			body        []byte
+			state, code string
+			wait        time.Duration
+		}{
+			{rr.Body.Bytes(), tc.state, tc.e.code, tc.wait},
+			{hop, edgedns.GatewayReportFailed, fmt.Sprintf("http_%d", tc.e.status), edgeReportRetry},
+		} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(rr.Code)
+				_, _ = w.Write(ans.body)
+			}))
+			a := &Agent{nodeID: "gw-1"}
+			err := a.doHTTPRequest(context.Background(), srv.Client(), srv.URL, http.MethodPost, []byte("{}"), nil)
+			srv.Close()
+			if state, code, wait := edgeReportOutcome(err); state != ans.state || code != ans.code || wait != ans.wait {
+				t.Fatalf("%s, %s: %s %s %v, want %s %s %v", tc.name, ans.body, state, code, wait, ans.state, ans.code, ans.wait)
+			}
+		}
 	}
 }
 
