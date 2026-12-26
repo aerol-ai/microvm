@@ -180,6 +180,14 @@ func TestGrantRefusedReasons(t *testing.T) {
 			stub: func(t *testing.T) {
 				stubFstat(t, func(int, *unix.Stat_t) error { return unix.EACCES })
 			}},
+		{name: "ACL read interrupted every time", path: plain, reason: reasonInterrupted, level: slog.LevelWarn, errno: "EINTR",
+			stub: func(t *testing.T) {
+				stubFgetxattr(t, func(int, string, []byte) (int, error) { return -1, unix.EINTR })
+			}},
+		{name: "stat interrupted every time", path: plain, reason: reasonInterrupted, level: slog.LevelWarn, errno: "EINTR",
+			stub: func(t *testing.T) {
+				stubFstat(t, func(int, *unix.Stat_t) error { return unix.EINTR })
+			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := recordLogs(t, slog.LevelDebug)
@@ -230,6 +238,9 @@ func TestGrantRefusalReasonOfBoundsAndOthers(t *testing.T) {
 		{errGrantStuck, reasonStuck},
 		{errGrantBusy, reasonBusy},
 		{&os.PathError{Op: "open", Path: "/x", Err: unix.EIO}, reasonOther},
+		{&os.PathError{Op: "open", Path: "/x", Err: interrupted("openat")}, reasonInterrupted},
+		{aclUnread("/x", interrupted("fgetxattr")), reasonInterrupted},
+		{&os.PathError{Op: "open", Path: "/x", Err: unix.EINTR}, reasonOther},
 		{errors.New("something else"), reasonOther},
 		{fmt.Errorf("wrapped: %w", refuse(reasonType, "inner")), reasonType},
 	} {

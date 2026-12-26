@@ -40,6 +40,11 @@ const (
 	reasonType = "type"
 	// reasonBadPath: not absolute, or a name that climbs.
 	reasonBadPath = "bad_path"
+	// reasonInterrupted: a stat, an ACL read or an open was interrupted
+	// maxEINTR times in a row (errInterrupted). A signal does that now and
+	// then, once; every time is a file system, most often a FUSE server,
+	// that answers EINTR to every request.
+	reasonInterrupted = "interrupted"
 	// reasonTimeout, reasonStuck, reasonBusy: openGrant's bounds.
 	reasonTimeout = "timeout"
 	reasonStuck   = "stuck"
@@ -50,7 +55,8 @@ const (
 
 var grantRefusalReasons = []string{
 	reasonMissing, reasonLink, reasonWritable, reasonACLUnread, reasonType,
-	reasonBadPath, reasonTimeout, reasonStuck, reasonBusy, reasonOther,
+	reasonBadPath, reasonInterrupted, reasonTimeout, reasonStuck, reasonBusy,
+	reasonOther,
 }
 
 // grantRefusals counts refused grants by reason. Every key starts at 0, so
@@ -82,10 +88,15 @@ func refuse(reason, format string, args ...any) error {
 }
 
 // grantRefusalReason is the key err counts under. A refusal names its own
-// reason; an open or stat error goes by its errno.
+// reason; an open or stat error goes by its errno. errInterrupted comes
+// first, before a refusal's own reason: an ACL read interrupted every time
+// is refused as acl_unread, but the operator needs to see the file system
+// that keeps answering EINTR, not an access list.
 func grantRefusalReason(err error) string {
 	var r *refusal
 	switch {
+	case errors.Is(err, errInterrupted):
+		return reasonInterrupted
 	case errors.As(err, &r):
 		return r.reason
 	case errors.Is(err, errGrantTimeout):
