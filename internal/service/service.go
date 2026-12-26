@@ -431,6 +431,12 @@ type Service struct {
 	// does not wait: each retry ends within a minute, and the reclaim sweep
 	// finishes any delete a stopped retry leaves.
 	volumeDeleteRetries sync.WaitGroup
+	// restoreHoldLoops tracks the restore hold release and list loops
+	// StartRestoreHoldRelease runs, so a test can wait for them to end before
+	// it restores the timings they read or closes the store they read. A loop
+	// left running read restoreReleaseJitterMax as the next test wrote it.
+	// The daemon does not wait: each loop ends with its context.
+	restoreHoldLoops sync.WaitGroup
 	// snapshotPusher + snapshotPushReconciler are non-nil only when
 	// cfg.SnapshotPushEnabled is true. The snapshot-create path checks
 	// snapshotPusher for nil to decide whether to mark a new row as
