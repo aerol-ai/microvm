@@ -30,7 +30,8 @@ import (
 // named exactly, and a ticket), audited (every reset and every refusal),
 // rate limited (one an hour per node, kept on disk) and never silent (a
 // WARN line, and aerolvm_identity_floor_resets_total{key="done"} pages, as
-// does {key="failed"}, a reset whose Secret write may have landed).
+// does {key="failed"}, a reset whose write may have landed: a gateway's
+// signer Secret, or a worker's floor file).
 //
 // Only the node's own operator runs it: `sandboxd identity-floor` in the
 // node's pod, over the local listener (pkg/api remoteAccess). The cell's
@@ -64,11 +65,12 @@ var (
 	// ErrIdentityFloorResetRefused is a guard that does not hold (409):
 	// nothing was reset.
 	ErrIdentityFloorResetRefused = errors.New("identity floor reset refused")
-	// ErrIdentityFloorResetUnavailable is a gateway whose write of its
-	// signer Secret did not finish (503). The write may have landed and
-	// only its answer been lost, so it never says nothing was reset: show
+	// ErrIdentityFloorResetUnavailable is a reset whose write did not
+	// finish (503): a gateway's write of its signer Secret, or a worker's
+	// floor file renamed into place whose folder fsync failed (#2299). The
+	// write may have landed, so it never says nothing was reset: show
 	// tells, and the same reset sent again answers Again if it landed.
-	ErrIdentityFloorResetUnavailable = errors.New("this gateway's write of its signer Secret did not finish, and the reset may have been written: run show, then send the same reset again")
+	ErrIdentityFloorResetUnavailable = errors.New("this node's write of the reset did not finish, and the reset may have been written: run show, then send the same reset again")
 )
 
 const (
@@ -79,13 +81,13 @@ const (
 	identityFloorResetEvery = time.Hour
 	floorResetDone          = "done"
 	floorResetRefusedKey    = "refused"
-	// floorResetFailedKey is a reset whose Secret write did not finish:
-	// it may have been written, so it pages as done does.
+	// floorResetFailedKey is a reset whose write did not finish: it may
+	// have been written, so it pages as done does.
 	floorResetFailedKey = "failed"
 )
 
-// identityFloorResets counts resets done, refused, and failed (a Secret
-// write that did not finish, which may have landed). Any done or failed
+// identityFloorResets counts resets done, refused, and failed (a write
+// that did not finish, which may have landed). Any done or failed
 // is paged on (SandboxdIdentityFloorReset): a guard was, or may have been,
 // weakened on purpose.
 var identityFloorResets = expvar.NewMap("aerolvm_identity_floor_resets_total")
@@ -376,13 +378,7 @@ func (s *Service) resetGatewayFloor(ctx context.Context, ask floorResetAsk, plan
 	case err != nil:
 		// A write that did not finish may have landed, its answer lost on
 		// the way back: never "nothing was reset".
-		identityFloorResets.Add(floorResetFailedKey, 1)
-		s.auditFloorReset(ctx, secretAuditResultFailure, "failed:floor reset", "gateway", ask, "")
-		if s.logger != nil {
-			s.logger.Warn("identity: the identity floor reset's write of the signer Secret did not finish; the reset may have been written: run show",
-				"from", from.String(), "to", to.String(), "ticket", ask.ticket, "error", err)
-		}
-		return out, fmt.Errorf("%w: %v", ErrIdentityFloorResetUnavailable, err)
+		return out, s.floorResetUnclear(ctx, "gateway", "signer Secret", ask, err)
 	case done.Again:
 		out.Again = true
 		out.Message = fmt.Sprintf("the floor already is %s; nothing was written", to)
@@ -408,6 +404,11 @@ func (s *Service) resetWorkerFloor(ctx context.Context, a *approvedIdentity, ask
 	switch {
 	case errors.Is(err, errWorkerFloorMoved):
 		return out, s.floorResetRefused(ctx, "worker", ask, refuseReset("from", "%v: read it again with show", err))
+	case errors.Is(err, errRenamedNotSynced):
+		// The file was renamed into place: it holds to now. Only its
+		// folder's fsync failed, so a crash could still bring back from.
+		// Never "nothing was reset".
+		return out, s.floorResetUnclear(ctx, "worker", "floor file", ask, fmt.Errorf("%s: %w", a.workerFloor.path, err))
 	case err != nil:
 		return out, s.floorResetRefused(ctx, "worker", ask, refuseReset("floor file", "could not write %s (%v); nothing was reset", a.workerFloor.path, err))
 	}
@@ -664,6 +665,20 @@ func (s *Service) floorResetRefused(ctx context.Context, kind string, ask floorR
 			"node", kind, "guard", ref.guard, "from", nameText(ask.from), "to", nameText(ask.to), "ticket", ask.ticket, "reason", ref.msg)
 	}
 	return ref
+}
+
+// floorResetUnclear is a reset whose write of what did not finish but may
+// have landed. Like a reset done, it counts (key failed, which pages),
+// writes an audit record (failed:floor reset) and a WARN line. It answers
+// 503, which never says that nothing was reset.
+func (s *Service) floorResetUnclear(ctx context.Context, kind, what string, ask floorResetAsk, err error) error {
+	identityFloorResets.Add(floorResetFailedKey, 1)
+	s.auditFloorReset(ctx, secretAuditResultFailure, "failed:floor reset", kind, ask, "")
+	if s.logger != nil {
+		s.logger.Warn("identity: the identity floor reset's write of the "+what+" did not finish; the reset may have been written: run show",
+			"node", kind, "from", nameText(ask.from), "to", nameText(ask.to), "ticket", ask.ticket, "error", err)
+	}
+	return fmt.Errorf("%w: %s: %v", ErrIdentityFloorResetUnavailable, what, err)
 }
 
 // floorResetDoneTrace writes a reset's audit record and log line, and

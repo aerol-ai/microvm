@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"expvar"
 	"log/slog"
 	"os"
@@ -303,6 +304,39 @@ func TestWorkerIdentityFloorRaise(t *testing.T) {
 		s.raiseWorkerFloor(&approvedIdentity{workerFloor: f}, identity.SignInApproval{Version: 2, ContentSHA256: sum("two")})
 		if !strings.Contains(logs.String(), "could not write this worker's approved identity floor file") || !strings.Contains(logs.String(), "version=2") {
 			t.Fatalf("the log:\n%s", logs.String())
+		}
+	})
+	// The rename lands and only the folder's fsync fails (#2299): the file
+	// holds the new version, so the floor in memory follows it, never
+	// below it. Below it, the worker would take "none" that the file, read
+	// at its next start, refuses.
+	t.Run("the folder fsync fails after the rename", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), workerIdentityFloorName)
+		f := openWorkerIdentityFloor(path)
+		f.syncDir = func(*os.File) error { return errors.New("the folder's fsync failed") }
+		before := mapCount(workerFloorErrorsMetric(), workerFloorErrWrite)
+		if err := f.raise(3, sum("three")); !errors.Is(err, errRenamedNotSynced) {
+			t.Fatalf("raise = %v, want errRenamedNotSynced", err)
+		}
+		fl, read, err := f.state()
+		if want := sum("three"); readFloorFile(t, path) != 3 || !read || err == nil || fl.Version != 3 || !bytes.Equal(fl.ContentSHA256, want[:]) {
+			t.Fatalf("the file names %d; the floor %+v, read %v, err %v; want 3 in both", readFloorFile(t, path), fl, read, err)
+		}
+		if mapCount(workerFloorErrorsMetric(), workerFloorErrWrite) != before+1 {
+			t.Fatal("the write that did not finish was not counted")
+		}
+		a := &approvedIdentity{workerFloor: f}
+		if (&Service{}).workerMayUsePathFile(a) {
+			t.Fatal("the worker takes \"none\" over the floor its file names")
+		}
+		var logs bytes.Buffer
+		s := &Service{logger: slog.New(slog.NewTextHandler(&logs, nil))}
+		s.raiseWorkerFloor(a, identity.SignInApproval{Version: 4, ContentSHA256: sum("four")})
+		if line := logs.String(); !strings.Contains(line, "level=WARN") || !strings.Contains(line, "could not sync its folder") || strings.Contains(line, "could not write") || !strings.Contains(line, "version=4") {
+			t.Fatalf("the log:\n%s", line)
+		}
+		if fl, _, _ := f.state(); fl.Version != 4 || readFloorFile(t, path) != 4 {
+			t.Fatalf("after the second raise: the floor %d, the file %d", fl.Version, readFloorFile(t, path))
 		}
 	})
 }

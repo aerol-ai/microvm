@@ -70,6 +70,9 @@ type workerIdentityFloor struct {
 	read bool
 	// err is the last read's or write's failure.
 	err error
+	// syncDir is the folder fsync after the file's rename; nil is the real
+	// one. A test fails it (writeFileAtomicDurableSync).
+	syncDir func(*os.File) error
 }
 
 // workerIdentityFloorPath is the floor file of this node, "" with no
@@ -166,7 +169,10 @@ func (f *workerIdentityFloor) forVersions() (identity.ApprovedFloor, bool) {
 // floor; a file it could not read holds floor 0, so any version is. A
 // write that fails leaves the floor as it was and returns the error: the
 // worker keeps the version in its process, and the next version tries
-// again.
+// again. A write whose rename landed but whose folder fsync failed
+// (errRenamedNotSynced) moved the file: the floor follows it, since a
+// floor below its own file would take "none" that the file, read at the
+// next start, refuses (#2299).
 func (f *workerIdentityFloor) raise(version uint64, sum [32]byte) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -175,11 +181,14 @@ func (f *workerIdentityFloor) raise(version uint64, sum [32]byte) error {
 	}
 	raw, err := json.Marshal(workerFloorFile{Version: version, ContentSHA256: hex.EncodeToString(sum[:])})
 	if err == nil {
-		err = writeFileAtomicDurable(f.path, append(raw, '\n'), 0o600)
+		err = writeFileAtomicDurableSync(f.path, append(raw, '\n'), 0o600, f.syncDir)
 	}
 	if err != nil {
 		workerFloorErrors.Add(workerFloorErrWrite, 1)
 		f.err = err
+		if errors.Is(err, errRenamedNotSynced) {
+			f.fl, f.read = identity.ApprovedFloor{Version: version, ContentSHA256: bytes.Clone(sum[:])}, true
+		}
 		return err
 	}
 	f.fl, f.read, f.err = identity.ApprovedFloor{Version: version, ContentSHA256: bytes.Clone(sum[:])}, true, nil
@@ -218,7 +227,13 @@ func (s *Service) raiseWorkerFloor(a *approvedIdentity, ap identity.SignInApprov
 	if a.workerFloor == nil {
 		return
 	}
-	if err := a.workerFloor.raise(ap.Version, ap.ContentSHA256); err != nil && s.logger != nil {
+	err := a.workerFloor.raise(ap.Version, ap.ContentSHA256)
+	switch {
+	case err == nil || s.logger == nil:
+	case errors.Is(err, errRenamedNotSynced):
+		s.logger.Warn("identity: wrote this worker's approved identity floor file, but could not sync its folder; a crash before the disk catches up may bring back the floor as it was",
+			"version", ap.Version, "path", a.workerFloor.path, "error", err)
+	default:
 		s.logger.Warn("identity: could not write this worker's approved identity floor file; it keeps the version, but a restart before the next write starts from the file as it was",
 			"version", ap.Version, "path", a.workerFloor.path, "error", err)
 	}
@@ -245,7 +260,12 @@ var errWorkerFloorMoved = errors.New("the floor file no longer holds the floor t
 // reset moves the floor from from to to, for an operator's reset
 // (#2228), only while the file holds from exactly: the CAS with raise,
 // which a pass may run at the same time. A to of version 0 writes
-// version 0, so the worker takes "no approved file" again.
+// version 0, so the worker takes "no approved file" again. A write that
+// fails before its rename leaves the file and the floor as they were. One
+// whose rename landed but whose folder fsync failed (errRenamedNotSynced)
+// moved the file: the floor follows it, so show tells the truth and the
+// same reset sent again answers Again, and the caller says the reset may
+// have been written (#2299).
 func (f *workerIdentityFloor) reset(from, to identity.ApprovedFloor) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -264,10 +284,13 @@ func (f *workerIdentityFloor) reset(from, to identity.ApprovedFloor) error {
 	}
 	raw, err := json.Marshal(w)
 	if err == nil {
-		err = writeFileAtomicDurable(f.path, append(raw, '\n'), 0o600)
+		err = writeFileAtomicDurableSync(f.path, append(raw, '\n'), 0o600, f.syncDir)
 	}
 	if err != nil {
 		workerFloorErrors.Add(workerFloorErrWrite, 1)
+		if errors.Is(err, errRenamedNotSynced) {
+			f.fl, f.read, f.err = identity.ApprovedFloor{Version: to.Version, ContentSHA256: bytes.Clone(to.ContentSHA256)}, true, err
+		}
 		return err
 	}
 	f.fl, f.read, f.err = identity.ApprovedFloor{Version: to.Version, ContentSHA256: bytes.Clone(to.ContentSHA256)}, true, nil

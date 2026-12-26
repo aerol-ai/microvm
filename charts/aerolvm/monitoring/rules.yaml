@@ -855,7 +855,7 @@ groups:
           component: key-custody
         annotations:
           summary: "an operator reset a node's identity floor"
-          description: "{{ $labels.instance }}'s operator reset its identity floor, the guard that keeps a node from taking an older identity file, or ran a reset whose signer Secret write did not finish (key failed: it may have landed; run show). It is only for a restore of the signer Secret or the cell. Read the node's identity_approval audit record (reason floor:reset, or failed:floor reset) and its ticket; treat a reset whose ticket you do not know as a security incident."
+          description: "{{ $labels.instance }}'s operator reset its identity floor, the guard that keeps a node from taking an older identity file, or ran a reset whose write did not finish, of a gateway's signer Secret or a worker's floor file (key failed: it may have landed; run show). It is only for a restore of the signer Secret or the cell. Read the node's identity_approval audit record (reason floor:reset, or failed:floor reset) and its ticket; treat a reset whose ticket you do not know as a security incident."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-floor-reset"
 
       - alert: SandboxdIdentityHelmChangeRefused

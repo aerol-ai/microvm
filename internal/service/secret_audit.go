@@ -2524,7 +2524,24 @@ func (s *fileAuditSink) persistGapState(n int64) {
 	persistGapCount(s.gapPath, n)
 }
 
+// errRenamedNotSynced is a durable write whose rename landed but whose
+// folder fsync did not: the file holds the new bytes now, and only a
+// crash before the folder reaches the disk could bring the old ones back.
+// A caller that answers "nothing was written" on an error tells this one
+// apart (the worker's identity floor reset, #2299).
+var errRenamedNotSynced = errors.New("the file was renamed into place, but its folder was not synced")
+
+// writeFileAtomicDurable writes path whole or not at all: a temp file, its
+// fsync, the rename, then an fsync of the folder so the rename survives a
+// crash. An error after the rename wraps errRenamedNotSynced.
 func writeFileAtomicDurable(path string, data []byte, perm os.FileMode) error {
+	return writeFileAtomicDurableSync(path, data, perm, nil)
+}
+
+// writeFileAtomicDurableSync is writeFileAtomicDurable with the folder's
+// fsync given; nil is (*os.File).Sync. A test fails it to reach the error
+// after the rename, which a real disk gives too rarely to test.
+func writeFileAtomicDurableSync(path string, data []byte, perm os.FileMode, syncDir func(*os.File) error) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("durable sidecar path is empty")
 	}
@@ -2557,12 +2574,18 @@ func writeFileAtomicDurable(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	remove = false
+	if syncDir == nil {
+		syncDir = (*os.File).Sync
+	}
 	d, err := os.Open(dir)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errRenamedNotSynced, err)
 	}
 	defer d.Close()
-	return d.Sync()
+	if err := syncDir(d); err != nil {
+		return fmt.Errorf("%w: %w", errRenamedNotSynced, err)
+	}
+	return nil
 }
 
 func (s *Service) ensureSecretAuditSink() {
