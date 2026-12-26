@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -393,5 +394,15 @@ func TestWasmHostsThroughTheServer(t *testing.T) {
 	}
 	if len(kernel.killed) != 1 {
 		t.Fatalf("killed %v", kernel.killed)
+	}
+}
+
+// The root helper asks hostproc before it starts a worker, not a stand-in:
+// a nil or no-op here would start workers with fs.suid_dumpable 1 and
+// leave only the worker's own check.
+func TestWasmHostsDropSafeIsHostprocs(t *testing.T) {
+	w := newWasmHosts(testWasmHostsConfig(t, shortDir(t)), rootpolicy.HostWasmWorker, nil, "")
+	if w.dropSafe == nil || reflect.ValueOf(w.dropSafe).Pointer() != reflect.ValueOf(hostproc.CheckDropSafe).Pointer() {
+		t.Fatal("the WASM hosts' dropSafe is not hostproc.CheckDropSafe")
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -170,12 +171,71 @@ func TestHostKindTheHelperLacks(t *testing.T) {
 	} {
 		err := call()
 		var ue *UnsupportedError
-		if !errors.As(err, &ue) || !errors.Is(err, ErrUnsupported) || ue.Feature == "" {
-			t.Errorf("%s: %v, want an UnsupportedError", name, err)
+		if !errors.As(err, &ue) || !errors.Is(err, ErrUnsupported) || ue.Feature == "" || ue.HostKind != "wasm_worker" {
+			t.Errorf("%s: %v, want an UnsupportedError for wasm_worker", name, err)
 		}
 	}
 	if got := h.seen(); len(got) != 0 {
 		t.Fatalf("a call for an unlisted kind was sent: %v", got)
+	}
+}
+
+// noHostKindsHelper is a helper whose settings turn no host kind on: it
+// lists no host call at all (rootd server.go).
+type noHostKindsHelper struct{ *hostsHelper }
+
+func (noHostKindsHelper) Version(context.Context, *rootdpb.VersionRequest) (*rootdpb.VersionResponse, error) {
+	features := slices.DeleteFunc(rootdpb.Features(), func(f string) bool {
+		return slices.Contains([]string{rootdpb.FeaturePrepareHost, rootdpb.FeatureSpawnHost, rootdpb.FeatureStopHost,
+			rootdpb.FeatureListHosts, rootdpb.FeatureSetHostLimits}, f)
+	})
+	return &rootdpb.VersionResponse{HelperVersion: "n", Api: rootdpb.APIVersion, Features: features}, nil
+}
+
+// TestHostKindRefusalSaysRestartTheHelper: a helper serves only the
+// runtimes its settings turned on when it started. A runtime turned on
+// after that is refused with the setting and the restart that fixes it,
+// not only "upgrade the helper", whether the helper serves other kinds or
+// none (the first runtime turned on).
+func TestHostKindRefusalSaysRestartTheHelper(t *testing.T) {
+	ctx := ctxT(t)
+	some := hostsClient(t, newHostsHelper("workerd"))
+	sock := newOwnedSocket(t)
+	sock.serve(t, noHostKindsHelper{newHostsHelper()})
+	none := New(Config{Socket: sock.path, HelperUID: uint32(os.Getuid())})
+	t.Cleanup(func() { _ = none.Close() })
+	for _, tc := range []struct {
+		name    string
+		c       *Client
+		kind    rootdpb.HostKind
+		setting string
+	}{
+		{"WASM on a helper with V8 groups", some, rootdpb.HostKind_HOST_KIND_WASM_WORKER, "SB_ENABLE_WASM"},
+		{"resident WASM on a helper with V8 groups", some, rootdpb.HostKind_HOST_KIND_WASM_RESIDENT, "SB_ENABLE_WASM"},
+		{"Firecracker on a helper with V8 groups", some, rootdpb.HostKind_HOST_KIND_FIRECRACKER, "SB_ENABLE_FIRECRACKER"},
+		{"WASM on a helper with no host kind", none, rootdpb.HostKind_HOST_KIND_WASM_WORKER, "SB_ENABLE_WASM"},
+		{"V8 groups on a helper with no host kind", none, rootdpb.HostKind_HOST_KIND_WORKERD, "SB_ENABLE_ISOLATE"},
+	} {
+		_, err := tc.c.SpawnHost(ctx, &rootdpb.SpawnHostRequest{Kind: tc.kind, Id: "sb-1"})
+		var ue *UnsupportedError
+		kind := rootdpb.HostKindName(tc.kind)
+		if !errors.As(err, &ue) || !errors.Is(err, ErrUnsupported) || ue.HostKind != kind || ue.Feature != rootdpb.FeatureSpawnHost {
+			t.Fatalf("%s: %v, want an UnsupportedError for SpawnHost of %s", tc.name, err, kind)
+		}
+		for _, want := range []string{"does not start " + kind + " hosts", "(" + tc.setting + ")", "systemctl restart aerolvm-rootd", "upgrade it"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: %q does not say %q", tc.name, err, want)
+			}
+		}
+	}
+	// A kind this build does not know names no one setting; a call that
+	// is no host call keeps the plain message.
+	if got := hostKindSetting("later_kind"); got != "SB_ENABLE_*" {
+		t.Errorf("an unknown kind's setting: %q", got)
+	}
+	plain := (&UnsupportedError{Feature: rootdpb.FeatureReclaimVolume, Helper: Info{HelperVersion: "n", API: 1}}).Error()
+	if strings.Contains(plain, "restart") || !strings.Contains(plain, "needs a newer helper") {
+		t.Errorf("a call that is no host call: %q", plain)
 	}
 }
 

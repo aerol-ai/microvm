@@ -2,6 +2,7 @@ package rootclient
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"syscall"
@@ -88,6 +89,10 @@ func (c *Client) HasHost(ctx context.Context, k rootdpb.HostKind) (bool, error) 
 // for a call.
 func (c *Client) requireHost(ctx context.Context, feature string, k rootdpb.HostKind) error {
 	s, err := c.require(ctx, feature)
+	if ue := (*UnsupportedError)(nil); errors.As(err, &ue) && ue.Feature == feature {
+		// A helper with no host kind on lists no host call at all.
+		ue.HostKind = rootdpb.HostKindName(k)
+	}
 	if err != nil {
 		return err
 	}
@@ -103,7 +108,7 @@ func (c *Client) requireHost(ctx context.Context, feature string, k rootdpb.Host
 		}
 	}
 	info, _ := c.Info()
-	return &UnsupportedError{Feature: feature + "(" + rootdpb.HostKindName(k) + ")", Helper: info}
+	return &UnsupportedError{Feature: feature, Helper: info, HostKind: rootdpb.HostKindName(k)}
 }
 
 // HostProcess is a host the helper started, held by its kind, id, pid and

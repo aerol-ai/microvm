@@ -156,6 +156,11 @@ type UnsupportedError struct {
 	// older than MinHelperAPI.
 	Feature string
 	Helper  Info
+	// HostKind is the host kind a host call was for (rootdpb.HostKindName),
+	// when the helper does not serve it. A helper serves only the kinds
+	// its settings turned on when it started, so a runtime turned on after
+	// that is the likelier cause than an old helper.
+	HostKind string
 }
 
 func (e *UnsupportedError) Error() string {
@@ -163,8 +168,27 @@ func (e *UnsupportedError) Error() string {
 		return fmt.Sprintf("root helper %s speaks API %d; this agent needs %d or newer: upgrade the helper",
 			e.Helper.HelperVersion, e.Helper.API, rootdpb.MinHelperAPI)
 	}
+	if e.HostKind != "" {
+		return fmt.Sprintf("root helper %s (API %d) does not start %s hosts (%s). It starts only the runtimes its settings turned on (%s) when it started: "+
+			"if that runtime was turned on since, restart the helper (systemctl restart aerolvm-rootd; sandboxes keep running). Otherwise the helper is older than this agent (API %d): upgrade it",
+			e.Helper.HelperVersion, e.Helper.API, e.HostKind, e.Feature, hostKindSetting(e.HostKind), rootdpb.APIVersion)
+	}
 	return fmt.Sprintf("root helper %s (API %d) does not have %s; this agent (API %d) needs a newer helper",
 		e.Helper.HelperVersion, e.Helper.API, e.Feature, rootdpb.APIVersion)
+}
+
+// hostKindSetting is the setting that turns the runtime of host kind k on,
+// in the helper's settings as in sandboxd's.
+func hostKindSetting(k string) string {
+	switch k {
+	case rootdpb.HostKindName(rootdpb.HostKind_HOST_KIND_WASM_WORKER), rootdpb.HostKindName(rootdpb.HostKind_HOST_KIND_WASM_RESIDENT):
+		return "SB_ENABLE_WASM"
+	case rootdpb.HostKindName(rootdpb.HostKind_HOST_KIND_WORKERD):
+		return "SB_ENABLE_ISOLATE"
+	case rootdpb.HostKindName(rootdpb.HostKind_HOST_KIND_FIRECRACKER):
+		return "SB_ENABLE_FIRECRACKER"
+	}
+	return "SB_ENABLE_*"
 }
 
 func (e *UnsupportedError) Is(target error) bool { return target == ErrUnsupported }
