@@ -768,6 +768,7 @@ func TestIdentityFloorResetSecretChangedUnderIt(t *testing.T) {
 				if resetsCounted(floorResetFailedKey) != failed+1 {
 					t.Fatalf("failed resets +%d, want +1", resetsCounted(floorResetFailedKey)-failed)
 				}
+				unclearWriteLogged(t, g2.logs.String(), "signer Secret", req.Ticket)
 				tc.retry(t, rc, g2, req)
 			} else if resetsCounted(floorResetFailedKey) != failed {
 				t.Fatal("a refused reset was counted as failed")
