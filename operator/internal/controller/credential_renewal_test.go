@@ -60,7 +60,10 @@ func newCredRig(t *testing.T, created time.Time, funcs interceptor.Funcs) *credR
 	g.cl = newFakeClientWith(t, funcs, g.c, enrollSecret(g.first))
 	g.api = newFakeAPI()
 	g.api.cell = g.cell
-	g.rec = record.NewFakeRecorder(100)
+	// Room for an event on every pass of the longest test (240 passes): a
+	// full FakeRecorder blocks the reconcile, so an event sent each pass
+	// would hang the test instead of failing its event count.
+	g.rec = record.NewFakeRecorder(10000)
 	g.r = g.reconciler()
 	return g
 }
