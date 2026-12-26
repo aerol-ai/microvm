@@ -254,6 +254,42 @@ func TestSplitWorkerdLauncherHoldsTheV8Mode(t *testing.T) {
 	}
 }
 
+// TestSplitWorkerdLauncherSaysEachNewMismatch: the ERROR is logged once
+// per mismatch, not once per sandboxd. Fixed (the helper restarted with the
+// same setting), it goes quiet; broken again by another restart of only one
+// of the two, it is logged again.
+func TestSplitWorkerdLauncherSaysEachNewMismatch(t *testing.T) {
+	on, off := true, false
+	f := &fakeHostHelper{info: &rootclient.Info{IsolateJitless: &off}, resp: &rootdpb.SpawnHostResponse{Pid: 7}}
+	var logs strings.Builder
+	l := newSplitWorkerdLauncher(f, true, slog.New(slog.NewTextHandler(&logs, nil)))
+	ctx := context.Background()
+	logged := func() int { return strings.Count(logs.String(), "level=ERROR") }
+	for i, step := range []struct {
+		helper  *bool
+		refused bool
+		errors  int
+	}{
+		{&off, true, 1}, // the same mismatch as at boot: not logged again
+		{&on, false, 1}, // the helper restarted jitless: they agree
+		{&on, false, 1}, // still agree: quiet
+		{&off, true, 2}, // the helper restarted JIT again: a new mismatch
+		{&off, true, 2}, // the same one: not logged again
+		{nil, false, 2}, // a helper that does not say: not checked, latch kept
+		{&off, true, 2}, // so the mismatch it said before is not new
+	} {
+		if step.helper == nil {
+			f.info = &rootclient.Info{}
+		} else {
+			f.info = &rootclient.Info{IsolateJitless: step.helper}
+		}
+		_, err := l.Prepare(ctx, "g")
+		if (err != nil) != step.refused || logged() != step.errors {
+			t.Fatalf("step %d: prepare %v, %d ERRORs, want refused %v and %d:\n%s", i, err, logged(), step.refused, step.errors, logs.String())
+		}
+	}
+}
+
 // TestWireIsolateRuntimeSplit: in privilege mode split the V8 driver gets
 // the helper as its jail launcher, and boot builds no jail base and needs
 // no root: the helper does both.

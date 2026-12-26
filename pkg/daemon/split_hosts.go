@@ -61,7 +61,8 @@ type splitWorkerdLauncher struct {
 	jitless bool
 	logger  *slog.Logger
 	// said is set once the mismatch is logged, so a warm pool's refills
-	// do not log it again each time.
+	// do not log it again each time; a handshake where the two agree
+	// clears it, so a later mismatch is logged again.
 	said *atomic.Bool
 }
 
@@ -81,7 +82,15 @@ func newSplitWorkerdLauncher(h hostHelper, jitless bool, logger *slog.Logger) sp
 // its setting (older than the field) is not refused: it cannot be checked.
 func (l splitWorkerdLauncher) modeMismatch() error {
 	info, ok := l.h.Info()
-	if !ok || info.IsolateJitless == nil || *info.IsolateJitless == l.jitless {
+	if !ok || info.IsolateJitless == nil {
+		return nil
+	}
+	if *info.IsolateJitless == l.jitless {
+		// They agree: a mismatch after this (another restart of only one
+		// of the two) is a new one, and is logged again.
+		if l.said != nil {
+			l.said.Store(false)
+		}
 		return nil
 	}
 	err := fmt.Errorf("isolate: the root helper has SB_ISOLATE_JITLESS=%v and sandboxd has %v; set both the same and restart both (systemctl restart aerolvm-rootd sandboxd). No V8 group starts until then",
