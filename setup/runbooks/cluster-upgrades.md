@@ -383,10 +383,10 @@ A gate reads one or two groups of nodes:
 
 - Every gate reads the orchestrator nodes (the servers). A remote cell
   reads them through the cell link.
-- Most gates also read every live node of the node's own cell. Four
+- Most gates also read every live node of the node's own cell. Five
   gates read only the servers: `RestoredConfirmSupported`,
-  `RestoreHoldReportSupported`, `moveHandoffReplicated` and
-  `deleteProofReadServed`.
+  `RestoreHoldReportSupported`, `moveHandoffReplicated`,
+  `deleteProofReadServed` and `reservationOwnerFenceReplicated`.
 
 Each gateway and worker exports these series for its gates:
 

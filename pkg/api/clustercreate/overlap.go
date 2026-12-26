@@ -204,7 +204,14 @@ func OverlapCreateAndPromote(
 		}
 		return nil, &OverlapFailure{Phase: OverlapPhaseSeal, Err: bindingErr}
 	}
-	createCtx := secrets.ContextWithIncarnationID(ctx, binding.IncarnationID)
+	// The create leg can outlast the reservation (a cold pull). The renew
+	// loop keeps the row while the legs run, and a lost reservation stops
+	// the create leg (reservation_renew.go). The seal leg is bounded by
+	// commitCtx, far below the first renew.
+	legsCtx, stopLegs := context.WithCancelCause(ctx)
+	defer stopLegs(nil)
+	stopRenew := holdReservation(ctx, c, logger, reservationID, binding.IncarnationID, stopLegs)
+	createCtx := secrets.ContextWithIncarnationID(legsCtx, binding.IncarnationID)
 	sealCtx := secrets.ContextWithIncarnationID(commitCtx, binding.IncarnationID)
 
 	createCh := make(chan createLegResult, 1)
@@ -246,6 +253,12 @@ func OverlapCreateAndPromote(
 
 	cr := <-createCh
 	sr := <-sealCh
+	if lostErr := stopRenew(); lostErr != nil {
+		// Whatever the legs did, the id may be another create's now: no
+		// promote, no cancel. The client's retry reserves afresh (503).
+		retractLostReservation(context.Background(), svc, logger, reservationID, binding.IncarnationID)
+		return nil, &OverlapFailure{Phase: OverlapPhaseCreate, Err: fmt.Errorf("%w: %v", service.ErrReservedPlacementGone, lostErr)}
+	}
 
 	if cr.err != nil || sr.err != nil {
 		// Promote was never attempted, so the FSM row is still Reserved —

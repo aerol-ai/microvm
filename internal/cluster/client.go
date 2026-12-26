@@ -842,6 +842,9 @@ func (c *Cluster) RecordPlacement(ctx context.Context, sandboxID string, spec *m
 		// No caller may place a lifetime the cluster deleted; see
 		// deleted_lifecycle.go for why this is gated on server versions.
 		RefuseDeletedLifecycle: c.deletedLifecycleFenceReplicated(),
+		// Nor take back a reservation a reassign moved to another node
+		// (reservation_owner_fence.go).
+		RefuseOtherOwnerReservation: c.reservationOwnerFenceReplicated(),
 	}
 	return c.applyCommand(ctx, cmd)
 }
@@ -1875,7 +1878,7 @@ func (c *Cluster) applyCommand(ctx context.Context, cmd command) error {
 		if err := c.admitDestroyedConfirm(cmd); err != nil {
 			return err
 		}
-		if cmd.Op == opReserve || cmd.Op == opReserveBatch {
+		if takesReservationAdmission(cmd) {
 			return c.applyReservationEncodedLocal(ctx, payload, cmd)
 		}
 		if c.takesTeamQuotaAdmission(cmd) || c.takesCellLimitAdmission(cmd) {
@@ -2013,7 +2016,7 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 	if err := c.admitDestroyedConfirm(cmd); err != nil {
 		return err
 	}
-	if cmd.Op == opReserve || cmd.Op == opReserveBatch {
+	if takesReservationAdmission(cmd) {
 		return c.applyReservationEncodedLocal(ctx, payload, cmd)
 	}
 	if c.takesTeamQuotaAdmission(cmd) || c.takesCellLimitAdmission(cmd) {

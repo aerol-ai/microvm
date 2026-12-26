@@ -965,6 +965,17 @@ type Client interface {
 	// / late successful promote can race harmlessly.
 	CancelReservation(ctx context.Context, sandboxID string) error
 
+	// RenewReservation moves this node's own live reservation of sandboxID,
+	// for incarnationID, to expire ttl from now. The target sends it while a
+	// create longer than a third of the TTL runs, so the id cannot be
+	// reserved again elsewhere under it (reservation_owner_fence.go). It
+	// refuses and writes nothing when the row is gone, placed, expired, or
+	// another node's or lifetime's (ErrReservationConflict,
+	// ErrIncarnationConflict): the create must stop. It answers
+	// ErrReservationRenewUnavailable, sending nothing, until every server
+	// applies a renew.
+	RenewReservation(ctx context.Context, sandboxID, incarnationID string, ttl time.Duration) error
+
 	// SetNodeDrainState marks nodeID as drained (excluded from
 	// SelectPlacement) or restores it to the candidate pool. Idempotent on
 	// both edges. The mark lives in the FSM and survives the drained node

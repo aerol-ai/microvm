@@ -1,0 +1,167 @@
+package cluster
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// A reservation names the node that runs its create, until the promote.
+//
+// The edge reserves an id on a target for ReservationTTL, and the target
+// promotes it with opPlace when its create ends. Two ways let the id run on
+// two nodes at once for a few seconds:
+//
+//  1. A create longer than the TTL. Nothing kept the row, so a client's
+//     retry could reserve the id again on another node over the expired
+//     row while the first create still ran. The target now renews its
+//     reservation while the create runs (Client.RenewReservation, an
+//     opReserve with RenewOnly). A renew only moves the expiry of a live
+//     Reserved row with the same owner and incarnation; anything else is
+//     refused and writes nothing, and the target then stops its create.
+//  2. A reassign of a Reserved row (the WASM migration's import). opPlace
+//     checked the owner only of a placed row, so the first target's
+//     promote took the reservation back and silently undid the move. With
+//     RefuseOtherOwnerReservation, opPlace refuses a Reserved row another
+//     node owns, and the first target's promote-failure path destroys its
+//     copy.
+//
+// Rolling upgrade: an older server ignores both fields. It would apply a
+// renew as a plain reserve (which can overwrite an expired row) and a
+// promote that a newer server refuses, so a proposer sets them only when
+// every Raft server (Cluster) or every server the agent reads (Agent)
+// runs reservationOwnerFenceFSMOpsVersion. Entries from before carry
+// neither and apply as they always did, so a log replay reaches the same
+// state. Until then a create keeps today's behaviour: no renew, and the
+// promote checks the owner only of a placed row.
+
+// reservationOwnerFenceFSMOpsVersion: opReserve honours RenewOnly and
+// opPlace honours RefuseOtherOwnerReservation. A placeholder that moves to
+// the next free version when it merges.
+const reservationOwnerFenceFSMOpsVersion = 51
+
+// ErrReservationRenewUnavailable answers a renew before every server
+// applies it: the caller keeps the reservation's first expiry, as before
+// renews.
+var ErrReservationRenewUnavailable = errors.New("cluster: reservation renew needs every server on the new version")
+
+func (c *Cluster) reservationOwnerFenceReplicated() bool {
+	if c == nil || c.raft == nil || c.raft.raft == nil {
+		return false
+	}
+	return c.raftServersSupport(reservationOwnerFenceFSMOpsVersion, "reservation owner fence") == nil
+}
+
+func (a *Agent) reservationOwnerFenceReplicated() bool {
+	if a == nil {
+		return false
+	}
+	return a.controlPlaneAtLeast(reservationOwnerFenceFSMOpsVersion)
+}
+
+// takesReservationAdmission is whether the leader admits cmd as a new
+// create (capacity, the pending cap, cell limits, team quota, a reserve
+// slot) before it proposes it. A renew asks for nothing new: its row
+// already holds the capacity, and the FSM alone decides it. Admitting it
+// would let a full node or a burst of new creates refuse the renew, and so
+// stop a create that was admitted long ago.
+func takesReservationAdmission(cmd command) bool {
+	return (cmd.Op == opReserve && !cmd.RenewOnly) || cmd.Op == opReserveBatch
+}
+
+// reservationRenewCommand is the renew owner sends for its own reservation.
+// It carries no spec, secret or name: a renew changes only the expiry.
+func reservationRenewCommand(sandboxID, incarnationID, owner string, ttl time.Duration) (command, error) {
+	sandboxID, incarnationID = strings.TrimSpace(sandboxID), strings.TrimSpace(incarnationID)
+	if sandboxID == "" || incarnationID == "" {
+		return command{}, fmt.Errorf("cluster: renew reservation requires sandbox_id and incarnation_id")
+	}
+	if ttl <= 0 {
+		return command{}, fmt.Errorf("cluster: reservation ttl must be > 0")
+	}
+	return command{
+		Op:            opReserve,
+		RenewOnly:     true,
+		SandboxID:     sandboxID,
+		OwnerNodeID:   owner,
+		IncarnationID: incarnationID,
+		ExpiresUnix:   time.Now().Add(ttl).Unix(),
+	}, nil
+}
+
+// RenewReservation moves this node's live reservation of sandboxID, for
+// incarnationID, to expire ttl from now. See Client.RenewReservation.
+func (c *Cluster) RenewReservation(ctx context.Context, sandboxID, incarnationID string, ttl time.Duration) error {
+	if !c.reservationOwnerFenceReplicated() {
+		return ErrReservationRenewUnavailable
+	}
+	cmd, err := reservationRenewCommand(sandboxID, incarnationID, c.nodeID, ttl)
+	if err != nil {
+		return err
+	}
+	return c.applyCommand(ctx, cmd)
+}
+
+// RenewReservation is Cluster.RenewReservation for a worker: the leader
+// applies it.
+func (a *Agent) RenewReservation(ctx context.Context, sandboxID, incarnationID string, ttl time.Duration) error {
+	if !a.reservationOwnerFenceReplicated() {
+		return ErrReservationRenewUnavailable
+	}
+	cmd, err := reservationRenewCommand(sandboxID, incarnationID, a.nodeID, ttl)
+	if err != nil {
+		return err
+	}
+	return a.applyCommand(ctx, cmd)
+}
+
+// renewReservationLocked applies an opReserve with RenewOnly. It refuses,
+// writing nothing, unless the row is Reserved, held by the renewing owner
+// for the same incarnation, and not expired at the entry's time: the same
+// "live" rule a retry's isReservationRetry uses. Every refusal is a
+// verdict the target acts on by stopping its create, so each wraps a
+// sentinel that survives a leader-forward hop (apply_verdict.go). A renew
+// never makes a row, so one that lands after the GC sweep cancelled the
+// reservation cannot bring it back.
+func (f *placementFSM) renewReservationLocked(cmd command, now int64) error {
+	id := strings.TrimSpace(cmd.SandboxID)
+	if id == "" || strings.TrimSpace(cmd.OwnerNodeID) == "" {
+		return fmt.Errorf("placementFSM: reservation renew requires sandbox_id and owner_node_id")
+	}
+	existing, exists := f.fullPlacementLocked(id)
+	switch {
+	case !exists:
+		return fmt.Errorf("%w: %s has no reservation to renew", ErrReservationConflict, id)
+	case !existing.IsReserved():
+		return reservationConflictPlaced(id)
+	case existing.OwnerNodeID != cmd.OwnerNodeID:
+		return reservedForAnotherNode(id, existing.OwnerNodeID)
+	case strings.TrimSpace(existing.IncarnationID) != strings.TrimSpace(cmd.IncarnationID):
+		return fmt.Errorf("%w: reservation renew for incarnation %q, the row has %q", ErrIncarnationConflict,
+			strings.TrimSpace(cmd.IncarnationID), strings.TrimSpace(existing.IncarnationID))
+	case now > existing.ExpiresUnix:
+		return fmt.Errorf("%w: the reservation of %s expired before its renew", ErrReservationConflict, id)
+	}
+	if cmd.ExpiresUnix <= existing.ExpiresUnix {
+		// A renew delayed behind a later one: the row is already held at
+		// least as long.
+		return nil
+	}
+	existing.ExpiresUnix = cmd.ExpiresUnix
+	existing.Version = f.version
+	existing.UpdatedUnix = now
+	if err := f.storePlacementLocked(id, existing); err != nil {
+		return err
+	}
+	f.refreshPendingReservationExpiryLocked(id, cmd.ExpiresUnix)
+	return nil
+}
+
+// reservedForAnotherNode is the refusal of a write by a node that a
+// Reserved row does not name: a reassign moved it, or it expired and
+// another create reserved it.
+func reservedForAnotherNode(sandboxID, owner string) error {
+	return fmt.Errorf("%w: %s is reserved for node %s", ErrReservationConflict, sandboxID, owner)
+}

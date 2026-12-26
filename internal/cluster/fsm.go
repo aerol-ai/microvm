@@ -325,6 +325,17 @@ type command struct {
 	// (deletedLifecycleFenceFSMOpsVersion), so a mixed-version server tier
 	// never splits on one entry.
 	RefuseDeletedLifecycle bool `json:"refuse_deleted_lifecycle,omitempty"`
+	// RenewOnly makes an opReserve the renewal its own target sends while a
+	// long create runs (renewReservationLocked): it moves a live Reserved
+	// row's expiry forward when the owner and incarnation match, and refuses
+	// anything else without a write. RefuseOtherOwnerReservation asks opPlace
+	// to refuse a Reserved row another node owns, so a promote never moves a
+	// reassigned reservation back. Entries written before the fence carry
+	// false and apply as they did. A proposer sets either only once every
+	// server applies it (reservationOwnerFenceFSMOpsVersion in
+	// reservation_owner_fence.go).
+	RenewOnly                   bool `json:"renew_only,omitempty"`
+	RefuseOtherOwnerReservation bool `json:"refuse_other_owner_reservation,omitempty"`
 	// NodeDeny carries the deleted node for opDenyNode (fsm_node_deny.go).
 	NodeDeny *NodeDenyRecord `json:"node_deny,omitempty"`
 	// JoinToken carries opPutJoinToken, JoinTokenID opDeleteJoinToken,
@@ -1443,6 +1454,9 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		if exists && !existing.IsReserved() && existing.OwnerNodeID != "" && existing.OwnerNodeID != cmd.OwnerNodeID {
 			return reservationConflictPlaced(cmd.SandboxID)
 		}
+		if exists && cmd.RefuseOtherOwnerReservation && existing.IsReserved() && existing.OwnerNodeID != "" && existing.OwnerNodeID != cmd.OwnerNodeID {
+			return reservedForAnotherNode(cmd.SandboxID, existing.OwnerNodeID)
+		}
 		// Cluster-wide name uniqueness. Without this, two concurrent creates
 		// with the same Name landing on different owners would both succeed
 		// (each owner's local SQLite is a separate name namespace) and any
@@ -1594,6 +1608,9 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		// TTL-expired-then-reclaimed reservation can be promoted by a future
 		// re-attempt without re-sealing. The FSM-side name uniqueness check
 		// uses the redacted spec's Name.
+		if cmd.RenewOnly {
+			return f.renewReservationLocked(cmd, now)
+		}
 		if err := f.reservePlacementLocked(cmd, now); err != nil {
 			return err
 		}
