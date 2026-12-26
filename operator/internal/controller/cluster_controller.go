@@ -183,15 +183,9 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 	// The shared-ring record as stored, before this pass changes it: a
 	// pass that changes it stores it before making any node (below).
-	// syncSharedRing sets a new record; it never writes through this one.
+	// ringFromPods and syncSharedRing set a new record; neither writes
+	// through this one.
 	storedRing := c.Status.InsecureSharedRing
-	why, reason := refuseSpec(&c), "Unsupported"
-	if why == "" {
-		var err error
-		if why, err = r.refuseLabRingInEnterprise(ctx, &c); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
 	// The checks below read the cell's nodes; listed once, only if one of
 	// them runs.
 	var nodes []v1.AerolNode
@@ -204,6 +198,32 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		nodes, err = listNodes(ctx, r.Client, &c)
 		nodesRead = err == nil
 		return err
+	}
+	// A started control-only cell with no shared-ring record takes it from
+	// its server pods (#2256), on every pass, refused or not, and before
+	// refuseLabRingInEnterprise, which reads the record (ringFromPods).
+	// "Started" is the cached list's, the same nodes the re-list below
+	// starts from: a cached "started" holds (ringStarted is never false
+	// again), and a stale "not started" reads no pod here and takes the
+	// re-list's wait instead, with nothing written.
+	ringMixed := ""
+	if controlOnly(&c) && c.Status.InsecureSharedRing == nil {
+		if err := readNodes(); err != nil {
+			return ctrl.Result{}, err
+		}
+		if ringStarted(&c, nodes) {
+			var err error
+			if ringMixed, err = r.ringFromPods(ctx, &c, nodes); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+	}
+	why, reason := refuseSpec(&c), "Unsupported"
+	if why == "" {
+		var err error
+		if why, err = r.refuseLabRingInEnterprise(ctx, &c); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	if why == "" && trialOf(&c) != nil {
 		// servers.count 3 to 1: a trial on a cell with more servers.
@@ -236,7 +256,13 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				return ctrl.Result{RequeueAfter: time.Second}, nil
 			}
 		}
-		if ring := syncSharedRing(&c, nodes); why == "" && ring != "" {
+		// Servers that hold different rings: no record, so not
+		// syncSharedRing either, which would record the annotation.
+		if ringMixed != "" {
+			if why == "" {
+				why, reason = ringMixed, "SharedRingMixed"
+			}
+		} else if ring := syncSharedRing(&c, nodes); why == "" && ring != "" {
 			why, reason = ring, "SharedRingChanged"
 		}
 	}

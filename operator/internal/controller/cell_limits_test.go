@@ -518,6 +518,9 @@ func TestCellLimitsReconcileErrors(t *testing.T) {
 
 	c := startedControlOnly(trialCluster())
 	c.Status.Version = c.Spec.Version
+	// With its shared-ring record: one taken from the pods reads them
+	// first, and stops the pass on this error (TestSharedRingPodsUnread).
+	c.Status.InsecureSharedRing = ringRecord(false)
 	cl = interceptedCellClient(t, interceptor.Funcs{Get: failPodReads}, c, server("prod-server-0", v1.StateServing))
 	api = newFakeAPI()
 	api.members = voters("prod-server-0", "prod-server-0")

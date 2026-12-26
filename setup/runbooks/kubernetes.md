@@ -1922,6 +1922,39 @@ A cell that started with the shared ring is also refused if the chart
 turns on enterprise mode, even with the annotation taken off, since its
 servers are still made with the shared ring.
 
+A cell that started under an older operator has no
+`status.insecureSharedRing` yet. After the upgrade, the operator reads
+the ring from the cell's server pods, not from the annotation: an older
+operator passed a change of the annotation only to server pods made
+after it, so the annotation can differ from what the servers hold. It
+reads the agent container's `SB_CLUSTER_INSECURE_SHARED_RING` of every
+server pod that exists, an ending one or a dead server's included. This
+happens once, on the first pass after the upgrade. Then:
+
+- Every pod holds the same ring, and the annotation agrees: the ring is
+  recorded, and nothing else changes.
+- Every pod holds the same ring, and the annotation differs: the ring
+  the pods hold is recorded, a `SharedRingFromPods` Warning event says
+  so, and the AerolCluster says `Refused` with reason
+  `SharedRingChanged`. Nothing is restarted. To fix it, set the
+  annotation to match the servers: on, as `"true"`, if they hold the
+  shared ring; taken off if they hold the control ring alone. To move to
+  the other ring, make a new AerolCluster.
+- The pods hold different rings, or one pod's setting cannot be read (it
+  comes from a `valueFrom` reference, or it is not `true` or `false`):
+  the AerolCluster says `Refused` with reason `SharedRingMixed`, and its
+  message names each server and the ring it holds. No ring is recorded,
+  and nothing is restarted. The cell's servers may already hold
+  different key rings. The safe fix is a new AerolCluster: move the
+  sandboxes and data you need to it, then delete this one. Do not delete
+  a server pod to make the pods agree: the pod made again holds the
+  annotation's ring, and what the old server sealed with the other ring
+  may no longer open.
+- No server pod exists: the annotation is recorded, as before.
+
+A pod the operator cannot read for an API error stops the pass, and the
+next pass tries again. No ring is recorded from part of the pods.
+
 ### Trial end
 
 The plan: when a trial ends, the cell refuses new sandboxes with a named
