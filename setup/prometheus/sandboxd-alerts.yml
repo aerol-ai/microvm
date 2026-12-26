@@ -1154,6 +1154,32 @@ groups:
           description: "{{ $labels.instance }}'s operator reset its identity floor, the guard that keeps a node from taking an older identity file, or ran a reset whose write did not finish, of a gateway's signer Secret or a worker's floor file (key failed: it may have landed; run show). It is only for a restore of the signer Secret or the cell. Read the node's identity_approval audit record (reason floor:reset, or failed:floor reset) and its ticket; treat a reset whose ticket you do not know as a security incident."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-floor-reset"
 
+      # A remote cell's worker failed on its identity floor file
+      # (internal/service worker_identity_floor.go, #2326): key read, it
+      # cannot read the file and refuses "none"; key write, it could not
+      # write the file, or wrote it but could not sync its folder, so a
+      # crash may bring the file back one version. The floor in memory
+      # stays right. Each pass syncs an unsynced folder again and counts
+      # each sync that fails, and each pass reads an unreadable file again,
+      # so the alert holds while the disk fails and clears 15 minutes
+      # after. Warning: one failed write is a disk problem, and the
+      # key-custody owners may raise it. A series is born at 1, where
+      # increase() sees no rise, so the second clause fires on a new
+      # series.
+      - alert: SandboxdIdentityFloorFileErrors
+        expr: |
+          sum by (instance, key) (increase(aerolvm_identity_floor_file_errors_total[15m])) > 0
+          or
+          count by (instance, key) (aerolvm_identity_floor_file_errors_total unless aerolvm_identity_floor_file_errors_total offset 15m)
+        for: 0m
+        labels:
+          severity: warning
+          component: key-custody
+        annotations:
+          summary: "a worker's identity floor file failed ({{ $labels.key }})"
+          description: "{{ $labels.instance }}, a worker of a remote cell, failed on its identity floor file (key {{ $labels.key }}), the file that keeps it from taking an older identity file after a restart. Key write: it could not write the file, or wrote it but could not sync its folder; the floor in memory is right, but a crash before the disk catches up may bring the file back one version. Key read: it cannot read the file, and refuses the answer that the cell holds no approved file. Check the disk under SB_DB_PATH."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-floor-file-errors"
+
       # A remote cell's signer gateway read a changed Helm identity file
       # and did not sign it (internal/service identity_approval.go
       # helmPass): a check refused it (key: hidden, parse or size). The

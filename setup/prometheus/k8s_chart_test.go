@@ -93,6 +93,7 @@ var chartSetupAlerts = map[string]bool{
 	"SandboxdIdentityWaiting":               true,
 	"SandboxdIdentityApprovalUnpublished":   true,
 	"SandboxdIdentityFloorReset":            true,
+	"SandboxdIdentityFloorFileErrors":       true,
 	"SandboxdIdentityHelmChangeRefused":     true,
 	"SandboxdGatewayTokenCreateLimit":       true,
 	"SandboxdGatewayRevokedListFull":        true,

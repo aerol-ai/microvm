@@ -84,6 +84,9 @@ type approvedIdentity struct {
 	waitLogged time.Time
 	// floorLogged throttles the line for a "none" a gateway cannot take.
 	floorLogged time.Time
+	// settleLogged throttles the line for a worker's floor file folder
+	// that a pass still cannot sync (settleWorkerFloor).
+	settleLogged time.Time
 	// noneLogged throttles the line for a "none" heard while the node
 	// uses an approved version.
 	noneLogged time.Time
@@ -246,6 +249,11 @@ func (s *Service) approvedIdentityPass(ctx context.Context, a *approvedIdentity)
 	// answered, and the newer one offered first would make the older one
 	// a refusal (older), which pages as if a source served a bad file.
 	slices.SortStableFunc(files, func(x, y *cluster.SignInFile) int { return cmp.Compare(x.Version, y.Version) })
+	// A worker's floor file whose last write was not synced is synced
+	// again on every pass until it is (#2326). Before the offers, so a
+	// raise in this pass, which writes and syncs on its own, is not
+	// followed by a second sync of the same write.
+	s.settleWorkerFloor(a)
 	for _, f := range files {
 		cfg, ap, err := a.files.Offer(identity.ApprovedFile{Version: f.Version, Content: f.Content, Approval: f.Approval}, a.sink.LastGood())
 		if err == nil && cfg != nil {
@@ -318,11 +326,17 @@ func (s *Service) mayUsePathFile(a *approvedIdentity) bool {
 // floorLogDue reports whether a "none" the node cannot take is due a log
 // line: at once, then at most once a minute.
 func (s *Service) floorLogDue(a *approvedIdentity) bool {
+	return s.approvedLogDue(&a.floorLogged)
+}
+
+// approvedLogDue reports whether a line throttled by last is due: at
+// once, then at most once a minute. The pass holds a.mu.
+func (s *Service) approvedLogDue(last *time.Time) bool {
 	now := s.gatewayMirror().clock()
-	if s.logger == nil || (!a.floorLogged.IsZero() && now.Sub(a.floorLogged) < approvedWaitLogEvery) {
+	if s.logger == nil || (!last.IsZero() && now.Sub(*last) < approvedWaitLogEvery) {
 		return false
 	}
-	a.floorLogged = now
+	*last = now
 	return true
 }
 

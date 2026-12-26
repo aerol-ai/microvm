@@ -1636,6 +1636,22 @@ floor" names it, and so does the pod's `identity_approval` audit record
 (reason `floor:reset`, or `failed:floor reset`). If no one you know
 planned it, treat it as a security incident: see the runbook.
 
+## SandboxdIdentityFloorFileErrors
+
+**What it means.** A worker pod of a remote cell failed on its identity
+floor file, `identity-approved-floor.json` on its state volume (the
+folder of `SB_DB_PATH`). Key `write`: it could not write the file, or
+wrote it but could not sync its folder. Key `read`: it cannot read the
+file. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook:
+[Identity floor file errors](secrets-and-audit.md#identity-floor-file-errors).
+
+**Check.** The alert's `pod` is the worker. Check its state volume: is
+it full or read-only, or does the node log I/O errors? Once the disk
+works, the pod syncs the folder again on its next pass and logs "the
+file is durable". No restart is needed.
+
 ## SandboxdIdentityHelmChangeRefused
 
 **What it means.** A gateway pod of a remote cell read a changed Helm
