@@ -352,6 +352,55 @@ func TestLabRingRefusedInEnterprise(t *testing.T) {
 	}
 }
 
+// TestLabRingInEnterpriseReadsTheRecord (#2247 review P3-3): the
+// enterprise check reads the shared ring as the server pods are made, from
+// a started cell's record, not the annotation. A cell that started with
+// the ring is refused, naming enterprise mode, even with the annotation
+// taken off: its servers would still be made with the ring and
+// crash-loop. One that started without it is not, though the annotation
+// is on: its servers keep the control ring, and the ring change is what
+// is refused.
+func TestLabRingInEnterpriseReadsTheRecord(t *testing.T) {
+	ctx := context.Background()
+	started := func(rec bool, annotation string) *v1.AerolCluster {
+		c := startedControlOnly(controlOnlyCluster())
+		c.Status.InsecureSharedRing = &rec
+		if annotation != "" {
+			c.Annotations = map[string]string{AnnotationInsecureSharedRing: annotation}
+		}
+		return c
+	}
+	for _, tc := range []struct {
+		name   string
+		c      *v1.AerolCluster
+		want   string // this check's refusal; "" for none
+		reason string // the cell's Refused reason after a pass
+		not    string // what the cell's message must not say
+	}{
+		{"started with the ring, the annotation taken off", started(true, ""), "this cell's servers started with one shared key ring (status.insecureSharedRing)", "Unsupported", "Take the annotation off"},
+		{"started with the ring, the annotation still on", started(true, "true"), "the annotation " + AnnotationInsecureSharedRing + " is a lab switch", "Unsupported", ""},
+		{"started without the ring, the annotation added", started(false, "true"), "", "SharedRingChanged", "enterprise mode"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _, _ := clusterRig(t, tc.c, withEnterprise(t, templates(t), TemplateServer, "true"))
+			r.Templates = "aerolvm-pod-templates"
+			got, err := r.refuseLabRingInEnterprise(ctx, tc.c)
+			if err != nil || (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
+				t.Fatalf("refusal = %q, %v; want %q", got, err, tc.want)
+			}
+			c := reconcileCluster(t, r)
+			cond := meta.FindStatusCondition(c.Status.Conditions, CondRefused)
+			if cond == nil || cond.Reason != tc.reason || c.Status.Phase != "Refused" || (tc.not != "" && strings.Contains(cond.Message, tc.not)) {
+				t.Fatalf("condition %+v, phase %s; want reason %s, without %q", cond, c.Status.Phase, tc.reason, tc.not)
+			}
+			// A refusal never moves the record.
+			if rec := c.Status.InsecureSharedRing; rec == nil || *rec != *tc.c.Status.InsecureSharedRing {
+				t.Fatalf("record = %v, want %v", rec, *tc.c.Status.InsecureSharedRing)
+			}
+		})
+	}
+}
+
 // A started cell keeps its shape; one started before the shape existed
 // was local.
 func TestRefuseShapeChange(t *testing.T) {

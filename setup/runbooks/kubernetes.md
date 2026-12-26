@@ -1891,6 +1891,13 @@ server is restarted. Put the setting back as it was. A cell keeps the
 ring it started with: a server pod made again, after a lost node for
 example, gets the recorded ring, not the changed annotation.
 
+To really use the other ring, make a new cell: a new AerolCluster with
+the setting you want. A cell that has started never counts as not
+started again: its `Bootstrapped` condition stays `True`.
+A cell that started with the shared ring is also refused if the chart
+turns on enterprise mode, even with the annotation taken off, since its
+servers are still made with the shared ring.
+
 ### Trial end
 
 The plan: when a trial ends, the cell refuses new sandboxes with a named

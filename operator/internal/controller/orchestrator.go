@@ -185,14 +185,23 @@ func sharedRing(c *v1.AerolCluster) bool {
 // chart templates run enterprise mode, would make pods that crash-loop.
 // Refused before any pod instead. The switch's own nodes say: the
 // servers' template for the shared ring, the gateways' and workers' for
-// the data ring.
+// the data ring. The shared ring is read as the server pods are made
+// (sharedRing): a started cell's record, not the annotation. Otherwise an
+// enterprise cell that started with the shared ring would pass once the
+// annotation is taken off, and its servers, still made with the ring,
+// would crash-loop with no word of enterprise mode.
 func (r *ClusterReconciler) refuseLabRingInEnterprise(ctx context.Context, c *v1.AerolCluster) (string, error) {
 	what, roles := "", []string(nil)
 	switch {
-	case insecureSharedRing(c):
+	case sharedRing(c):
 		what, roles = AnnotationInsecureSharedRing, []string{TemplateServer}
 	case insecureDataRing(c):
 		what, roles = AnnotationInsecureDataRing, []string{TemplateGateway, TemplateWorker}
+	}
+	lab, fix := "the annotation "+what+" is a lab switch", "Take the annotation off, or turn enterprise mode off for the lab"
+	if what == AnnotationInsecureSharedRing && !insecureSharedRing(c) {
+		lab = "this cell's servers started with one shared key ring (status.insecureSharedRing), a lab switch"
+		fix = "A started cell keeps its ring: turn enterprise mode off, or make a new AerolCluster for enterprise mode"
 	}
 	if roles == nil || r.Templates == "" {
 		return "", nil
@@ -207,7 +216,7 @@ func (r *ClusterReconciler) refuseLabRingInEnterprise(ctx context.Context, c *v1
 			continue
 		}
 		if on, err := strconv.ParseBool(strings.TrimSpace(agentEnvValue(&tpl.Spec, "SB_ENTERPRISE_MODE"))); err == nil && on {
-			return fmt.Sprintf("the annotation %s is a lab switch, and the chart's %s template runs sandboxd in enterprise mode (SB_ENTERPRISE_MODE), which refuses it at start: every %s pod would crash-loop. Take the annotation off, or turn enterprise mode off for the lab", what, role, role), nil
+			return fmt.Sprintf("%s, and the chart's %s template runs sandboxd in enterprise mode (SB_ENTERPRISE_MODE), which refuses it at start: every %s pod would crash-loop. %s", lab, role, role, fix), nil
 		}
 	}
 	return "", nil

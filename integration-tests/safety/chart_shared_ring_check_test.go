@@ -21,6 +21,12 @@ import (
 func TestSharedRingCheckReadsAnnotationsOnly(t *testing.T) {
 	for _, tool := range []string{"bash", "yq"} {
 		if _, err := exec.LookPath(tool); err != nil {
+			// The CI step needs both and fails without them, so on CI
+			// this test must too: a runner that lost yq would otherwise
+			// skip it and go green. Off CI, a missing tool only skips.
+			if os.Getenv("CI") != "" {
+				t.Fatalf("%s not available, and CI is set: the kubernetes job's shared-ring check needs it", tool)
+			}
 			t.Skipf("%s not available", tool)
 		}
 	}
@@ -87,6 +93,46 @@ data:
 				t.Errorf("want the error %q:\n%s", tc.err, out)
 			}
 		})
+	}
+}
+
+// TestSharedRingCheckNeedsYqOnCI: with no yq on PATH, the test above
+// fails when CI is set and skips when it is not. It runs this test binary
+// again, with a PATH that has bash and nothing else.
+func TestSharedRingCheckNeedsYqOnCI(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not available")
+	}
+	bin := t.TempDir()
+	if err := os.Symlink(bash, filepath.Join(bin, "bash")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		ci   string
+		fail bool
+		want string
+	}{
+		{ci: "true", fail: true, want: "yq not available, and CI is set"},
+		{ci: "", want: "--- SKIP: TestSharedRingCheckReadsAnnotationsOnly"},
+	} {
+		child := exec.Command(os.Args[0], "-test.run", "^TestSharedRingCheckReadsAnnotationsOnly$", "-test.count=1", "-test.v")
+		for _, kv := range os.Environ() {
+			if !strings.HasPrefix(kv, "PATH=") && !strings.HasPrefix(kv, "CI=") {
+				child.Env = append(child.Env, kv)
+			}
+		}
+		child.Env = append(child.Env, "PATH="+bin)
+		if tc.ci != "" {
+			child.Env = append(child.Env, "CI="+tc.ci)
+		}
+		out, err := child.CombinedOutput()
+		if _, isExit := err.(*exec.ExitError); err != nil && !isExit {
+			t.Fatal(err)
+		}
+		if (err != nil) != tc.fail || !strings.Contains(string(out), tc.want) {
+			t.Errorf("CI=%q, no yq: failed = %v, want %v, and %q in:\n%s", tc.ci, err != nil, tc.fail, tc.want, out)
+		}
 	}
 }
 
