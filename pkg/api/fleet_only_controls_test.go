@@ -23,7 +23,9 @@ import (
 // customer could lift a non-payment pause, or give itself budget. The
 // switch and the budget are one PUT, the create control (pkg/api/v1
 // cluster_create_control.go); cell limits and trial caps add their rows
-// to fleetOnlyControls when they land.
+// to fleetOnlyControls when they land. The console's sign-in proposals
+// are here too (#2168): a gateway shows its admin each one as Aerol's
+// request, so no one else may make one.
 //
 // TestAerolOnlyOnARemoteCell checks the route rule with a probe and an
 // empty body. This drives the real handler with each change, and adds the
@@ -31,18 +33,75 @@ import (
 // reaches the cell, so it must not open what a direct call cannot.
 
 // fleetOnlyControls is each change to a fleet-only control: its route,
-// a body, and the action a fleet ticket for it names.
-var fleetOnlyControls = []struct{ name, method, path, body, action string }{
-	{"pause", http.MethodPut, "/v1/cluster/create-control", `{"version":7,"paused":true,"pause_reason":"non-payment"}`, "cluster.create-control"},
-	{"resume", http.MethodPut, "/v1/cluster/create-control", `{"version":7,"paused":false}`, "cluster.create-control"},
-	{"cut-off grant", http.MethodPut, "/v1/cluster/create-control", `{"version":7,"grant":{"data_plane":"dp-eu-1","sandboxes":20,"vcpu":40,"memory_mb":81920,"life_seconds":86400}}`, "cluster.create-control"},
+// a body, the action a fleet ticket for it names, and what a flat
+// cluster answers the customer's admin (who keeps the create control
+// there; a flat cluster takes no sign-in proposals at all).
+var fleetOnlyControls = []struct {
+	name, method, path, body, action string
+	flat                             int
+}{
+	{"pause", http.MethodPut, "/v1/cluster/create-control", `{"version":7,"paused":true,"pause_reason":"non-payment"}`, "cluster.create-control", http.StatusOK},
+	{"resume", http.MethodPut, "/v1/cluster/create-control", `{"version":7,"paused":false}`, "cluster.create-control", http.StatusOK},
+	{"cut-off grant", http.MethodPut, "/v1/cluster/create-control", `{"version":7,"grant":{"data_plane":"dp-eu-1","sandboxes":20,"vcpu":40,"memory_mb":81920,"life_seconds":86400}}`, "cluster.create-control", http.StatusOK},
+	// The console's sign-in proposals (#2168 part 1): only Aerol proposes;
+	// the customer approves at their gateways.
+	{"sign-in proposal", http.MethodPost, "/v1/cluster/signin/proposals", `{"id":"p-1","base_version":0,"content":"version: 1\n"}`, "signin.propose", http.StatusNotFound},
+	{"sign-in withdraw", http.MethodDelete, "/v1/cluster/signin/proposals/p-1", "", "signin.withdraw", http.StatusNotFound},
 }
 
 // fleetOnlyCell is the leader of a cell with the fleet-only controls. It
 // keeps the credential kind of each change that reached it.
 type fleetOnlyCell struct {
 	cellCluster
-	changes []string
+	changes   []string
+	proposers []string // each sign-in proposal's proposer
+	link      bool     // a remote cell's leader serves the link
+}
+
+func (c *fleetOnlyCell) ServesLink() bool            { return c.link }
+func (c *fleetOnlyCell) SignIn() cluster.SignInState { return cluster.SignInState{} }
+
+func (c *fleetOnlyCell) ProposeSignInFile(ctx context.Context, w cluster.SignInProposalWrite) (*cluster.SignInProposal, error) {
+	return c.signInChange(ctx, w)
+}
+
+func (c *fleetOnlyCell) ProposeSignIn(ctx context.Context, w cluster.SignInProposalWrite) (*cluster.SignInProposal, error) {
+	return c.signInChange(ctx, w)
+}
+
+func (c *fleetOnlyCell) signInChange(ctx context.Context, w cluster.SignInProposalWrite) (*cluster.SignInProposal, error) {
+	access, _ := controlplane.AccessFromContext(ctx)
+	c.changes = append(c.changes, string(access.Principal.Kind))
+	if w.Withdraw {
+		return nil, nil
+	}
+	c.proposers = append(c.proposers, w.Proposer)
+	return &cluster.SignInProposal{ID: w.ID, Content: w.Content, Proposer: w.Proposer}, nil
+}
+
+// TestSignInProposalRetryWithANewTicket: a ticket serves one call, so the
+// console retries a proposal with a new one. The retry must name the same
+// proposer, or the cell refuses it as another proposal under the id
+// (cluster sameSignInProposal): the proposer is the person at Aerol the
+// tickets name, never a ticket.
+func TestSignInProposalRetryWithANewTicket(t *testing.T) {
+	key := ticketKey(1)
+	h, cell := fleetOnlyServer(t, remoteCellConfig(key))
+	body := `{"id":"p-1","base_version":0,"content":"version: 1\n"}`
+	var ids []string
+	for range 2 {
+		req := newTicketRequest(http.MethodPost, "/v1/cluster/signin/proposals", body)
+		tk := ticketFor(t, req, body, "signin.propose")
+		ids = append(ids, tk.IDString())
+		req.Header.Set("Authorization", "Bearer "+bearerOf(t, key, tk))
+		if rec := serveReq(h, req); rec.Code != http.StatusOK {
+			t.Fatalf("a proposal by a ticket: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	if ids[0] == ids[1] || len(cell.proposers) != 2 || cell.proposers[0] != cell.proposers[1] ||
+		cell.proposers[0] != "Ana Lima <ana@aerol.ai> (fleet ticket)" {
+		t.Fatalf("two tickets %v proposed as %q", ids, cell.proposers)
+	}
 }
 
 func (c *fleetOnlyCell) CreateControlStatus() cluster.CreateControlStatus {
@@ -74,7 +133,7 @@ func fleetOnlyServer(t *testing.T, cfg config.Config, opts ...ServerOption) (htt
 		},
 		servers: map[string]bool{leader: true},
 		since:   map[string]time.Time{leader: time.Now().Add(-time.Hour)},
-	}}
+	}, link: cfg.RemoteCell()}
 	svc := service.New(cfg, discardLogger(), st, nil, nil, nil, nil, nil, nil)
 	svc.AttachCluster(cell)
 	return NewServer(discardLogger(), svc, nil, nil, cfg, "pat-token", nil, opts...).Handler(), cell
@@ -159,8 +218,8 @@ func TestFleetOnlyControlsRefuseNodesAndCustomers(t *testing.T) {
 				reached := len(cell.changes) != before
 				what := mode.name + ": a " + ctl.name + " by the " + c.name
 				if !mode.remote && c.customer {
-					if rec.Code != http.StatusOK || !reached {
-						t.Errorf("%s: %d %s, reached the leader %t; want it taken", what, rec.Code, rec.Body.String(), reached)
+					if rec.Code != ctl.flat || reached != (ctl.flat == http.StatusOK) {
+						t.Errorf("%s: %d %s, reached the leader %t; want %d", what, rec.Code, rec.Body.String(), reached, ctl.flat)
 					}
 					continue
 				}
@@ -179,7 +238,7 @@ func TestFleetOnlyControlsRefuseNodesAndCustomers(t *testing.T) {
 			req := newTicketRequest(ctl.method, ctl.path, ctl.body)
 			req.Header.Set("Authorization", "Bearer "+bearerOf(t, key, ticketFor(t, req, ctl.body, ctl.action)))
 			before := len(cell.changes)
-			if rec := serveReq(h, req); rec.Code != http.StatusOK || len(cell.changes) != before+1 || cell.changes[before] != string(controlplane.PrincipalFleetTicket) {
+			if rec := serveReq(h, req); rec.Code/100 != 2 || len(cell.changes) != before+1 || cell.changes[before] != string(controlplane.PrincipalFleetTicket) {
 				t.Fatalf("%s: a %s by a fleet ticket: %d %s, changes %v", mode.name, ctl.name, rec.Code, rec.Body.String(), cell.changes[before:])
 			}
 		}

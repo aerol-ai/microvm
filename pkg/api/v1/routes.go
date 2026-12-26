@@ -396,6 +396,12 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	// new create and the cut-off grant. A change needs a named person.
 	mux.Handle("GET "+PathPrefix+"/cluster/create-control", op(http.HandlerFunc(h.clusterCreateControl)))
 	mux.Handle("PUT "+PathPrefix+"/cluster/create-control", op(http.HandlerFunc(h.clusterPutCreateControl)))
+	// The console's sign-in proposals on a split cell (signin_console.go):
+	// Aerol's on a remote cell; the customer approves at a gateway.
+	mux.Handle("GET "+PathPrefix+"/cluster/signin/proposals", op(http.HandlerFunc(h.clusterSignInProposals)))
+	mux.Handle("POST "+PathPrefix+"/cluster/signin/proposals", op(http.HandlerFunc(h.clusterSignInPropose)))
+	mux.Handle("DELETE "+PathPrefix+"/cluster/signin/proposals/{id}", op(http.HandlerFunc(h.clusterSignInWithdraw)))
+	mux.Handle("GET "+PathPrefix+"/cluster/signin/file", op(http.HandlerFunc(h.clusterSignInFile)))
 	// One decommission pass over a cordoned node (C9): moves its
 	// recreate-policy sandboxes, tells the owners of the rest, and at the
 	// deadline stops them. The operator calls it until done.

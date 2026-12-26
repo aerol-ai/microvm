@@ -114,6 +114,13 @@ const (
 	// ActionLinkStatus reads a remote cell's own view of its link: GET
 	// /v1/cluster/link-status (pkg/linkwire StatusPath).
 	ActionLinkStatus = "cluster.link-status"
+	// ActionSignInProposals reads the console's sign-in proposals on a
+	// remote cell, each with its status: GET /v1/cluster/signin/proposals
+	// (Phase 4i, #2168).
+	ActionSignInProposals = "signin.proposals"
+	// ActionSignInFile reads which identity file version a remote cell
+	// holds, with no content: GET /v1/cluster/signin/file.
+	ActionSignInFile = "signin.file"
 )
 
 // maxPayloadSize is the longest payload Encode makes.

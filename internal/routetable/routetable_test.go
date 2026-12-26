@@ -116,6 +116,10 @@ func TestTicketRows(t *testing.T) {
 		// The create control: Aerol's on a remote cell (the cut-off grant).
 		{"PUT /v1/cluster/create-control", "cluster.create-control", true, false, false},
 		{"PUT /v1/cluster/upgrade/files/{sha256}", "rollout.upload-file", true, false, true},
+		// The console's sign-in proposals (#2168 part 1): Aerol's word to
+		// the customer, who approves at their gateways.
+		{"POST /v1/cluster/signin/proposals", "signin.propose", true, false, false},
+		{"DELETE /v1/cluster/signin/proposals/{id}", "signin.withdraw", true, false, false},
 		// Aerol's for a server, the customer's admin's for the rest.
 		{"DELETE /v1/cluster/nodes/{id}", "server.delete", false, true, false},
 		{"POST /v1/cluster/nodes/{id}/gone", "server.gone", false, true, false},
@@ -140,6 +144,19 @@ func TestTicketRows(t *testing.T) {
 	if r := aerolServerNode("x"); r != (Row{Callers: Customer | FleetTicket, ActionLog: InApply, Ticket: "x", AerolOnServerNode: true}) {
 		t.Fatalf("aerolServerNode = %+v", r)
 	}
+	// A read Aerol alone makes on a remote cell: a ticket opens it, and no
+	// read logs.
+	if r := aerolRead("x"); r != (Row{Callers: Customer | FleetTicket, Ticket: "x", AerolOnRemoteCell: true}) {
+		t.Fatalf("aerolRead = %+v", r)
+	}
+	for pattern, ticket := range map[string]string{
+		"GET /v1/cluster/signin/proposals": "signin.proposals",
+		"GET /v1/cluster/signin/file":      "signin.file",
+	} {
+		if row, ok := Lookup(API, pattern); !ok || row != aerolRead(ticket) {
+			t.Errorf("%s = %+v, %v; want aerolRead(%q)", pattern, row, ok, ticket)
+		}
+	}
 }
 
 // TestActionLogModes: a route with one raft write logs in its apply, a
@@ -155,6 +172,10 @@ func TestActionLogModes(t *testing.T) {
 		{API, "POST /v1/cluster/brake/release", InApply},
 		{API, "POST /v1/tokens", InApply},
 		{API, "DELETE /v1/cluster/orphans/{id}", InApply},
+		{API, "POST /v1/cluster/signin/proposals", InApply},
+		{API, "DELETE /v1/cluster/signin/proposals/{id}", InApply},
+		{API, "GET /v1/cluster/signin/proposals", NoActionLog},
+		{API, "GET /v1/cluster/signin/file", NoActionLog},
 		{Join, "POST /v1/join", InApply},
 		{API, "POST /v1/cluster/nodes/{id}/evacuate", IntentOutcome},
 		{API, "DELETE /v1/cluster/nodes/{id}", IntentOutcome},
