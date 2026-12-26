@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"expvar"
+	"log/slog"
 	"math/rand/v2"
 	"time"
 
@@ -109,6 +111,56 @@ func nextPodRead(sent, done time.Time, err error, every, retry time.Duration, ji
 	return sent.Add(every)
 }
 
+// ownershipReadsSkipped counts a pod-mode worker's cadence reads that had
+// nothing to send: no recreate-policy sandbox and no create of one in
+// flight. Such a read proves nothing and moves no lease (V3). The v0.8.0
+// pod rehearsal could not tell a read that never went out from one that
+// was lost; this tells them apart.
+var ownershipReadsSkipped = expvar.NewInt("aerolvm_cluster_ownership_reads_skipped_total")
+
+// podReadWarnEvery is how often a run of failed pod-mode reads is logged
+// at WARN: its first failure, then at most this often. The others stay at
+// DEBUG (readOwnership), as a failure every lease/15 would flood the log.
+const podReadWarnEvery = time.Minute
+
+// podReadRun is the pod read loop's run of failed reads, for its log. Only
+// the loop's goroutine touches it.
+type podReadRun struct {
+	failed   int       // reads failed in this run
+	since    time.Time // the run's first failed read was sent
+	warnedAt time.Time // the run's last WARN
+}
+
+// note takes one read of the loop, sent at sent and done at now: whether
+// it went out (read) and its error. The first failure of a run is a WARN,
+// then one at most every podReadWarnEvery; a read that works after a run
+// is one INFO line, and ends the run. A read with nothing to send is
+// counted, and neither ends a run nor adds to it.
+func (r *podReadRun) note(logger *slog.Logger, sent, now time.Time, read bool, err error) {
+	switch {
+	case err != nil:
+		r.failed++
+		if r.failed == 1 {
+			r.since = sent
+		}
+		if r.failed == 1 || now.Sub(r.warnedAt) >= podReadWarnEvery {
+			r.warnedAt = now
+			if logger != nil {
+				logger.Warn("cluster: ownership reads to the control plane are failing; pods end when the last read's lease runs out",
+					"failed", r.failed, "failing_for", now.Sub(r.since).Round(time.Second), "error", err)
+			}
+		}
+	case !read:
+		ownershipReadsSkipped.Add(1)
+	case r.failed > 0:
+		if logger != nil {
+			logger.Info("cluster: ownership reads to the control plane recovered",
+				"failed", r.failed, "failed_for", now.Sub(r.since).Round(time.Second))
+		}
+		*r = podReadRun{}
+	}
+}
+
 // runPodOwnershipReads is a pod-mode worker's read loop, in place of the
 // default install's timer: its first read as soon as the loop starts (a
 // restarted worker grants its pods nothing before one, and would otherwise
@@ -116,6 +168,7 @@ func nextPodRead(sent, done time.Time, err error, every, retry time.Duration, ji
 // own goroutine, off the boot path.
 func (s *Service) runPodOwnershipReads(ctx context.Context) {
 	every, retry, timeout := podReadTimes(cluster.OwnershipLease(s.cfg))
+	var run podReadRun
 	t := time.NewTimer(0)
 	defer t.Stop()
 	for {
@@ -129,9 +182,11 @@ func (s *Service) runPodOwnershipReads(ctx context.Context) {
 		}
 		sent := time.Now()
 		c, cancel := context.WithTimeout(ctx, timeout)
-		err := s.confirmOwnership(c, sent)
+		_, read, err := s.readOwnershipSent(c, sent)
 		cancel()
-		next := nextPodRead(sent, time.Now(), err, every, retry, rand.Float64())
+		done := time.Now()
+		run.note(s.logger, sent, done, read, err)
+		next := nextPodRead(sent, done, err, every, retry, rand.Float64())
 		t.Reset(max(time.Until(next), 0))
 	}
 }

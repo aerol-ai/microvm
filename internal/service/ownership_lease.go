@@ -377,14 +377,23 @@ func (s *Service) confirmOwnership(ctx context.Context, sent time.Time) error {
 // that create runs, every read covers it (starting), so the lease moves
 // with each read the leader answers, not only once the row exists.
 func (s *Service) readOwnership(ctx context.Context, sent time.Time, extra ...string) (map[string]cluster.Placement, error) {
+	placements, _, err := s.readOwnershipSent(ctx, sent, extra...)
+	return placements, err
+}
+
+// readOwnershipSent is readOwnership that also reports whether a read went
+// out: false when there was nothing to read (no recreate-policy sandbox,
+// none starting, no extra), which proves nothing (V3). The pod read loop
+// counts those (ownershipReadsSkipped).
+func (s *Service) readOwnershipSent(ctx context.Context, sent time.Time, extra ...string) (map[string]cluster.Placement, bool, error) {
 	if !s.ownershipLeaseApplies() {
-		return nil, nil
+		return nil, false, nil
 	}
 	s.ownership.actionMu.Lock()
 	defer s.ownership.actionMu.Unlock()
 	live, err := s.localLiveSandboxes(ctx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	rows := recreateSandboxes(live)
 	// The lease itself needs only the recreate-policy sandboxes: no other
@@ -424,7 +433,7 @@ func (s *Service) readOwnership(ctx context.Context, sent time.Time, extra ...st
 			if s.logger != nil {
 				s.logger.Debug("cluster: ownership lease read failed", "sandboxes", len(ids), "error", err)
 			}
-			return nil, err
+			return nil, true, err
 		}
 		s.noteStartingPlacements(starting, placements)
 	}
@@ -526,15 +535,16 @@ func (s *Service) readOwnership(ctx context.Context, sent time.Time, extra ...st
 	}
 	s.restoreFencedRoutes(ctx)
 	s.startLeaseRestarts(restart)
-	return placements, nil
+	return placements, proven, nil
 }
 
 // requireFreshOwnership is what a new failover.policy=recreate sandbox needs,
 // on the create, recreate and moved-in paths alike: an authoritative read
 // sent within the last two thirds of a lease. It runs twice: before the
-// create starts anything (requireOwnershipToStart) and again before its row
-// is written (persistSandboxCreate), for a create whose image pull outlasted
-// the first read.
+// create starts anything (requireOwnershipToStart, which takes lease/5 on a
+// pod-mode worker: startReadWithin) and again before its row is written
+// (persistSandboxCreate, two thirds of a lease in every mode), for a create
+// whose image pull outlasted the first read.
 //
 // A node that runs recreate-policy sandboxes reads every lease/3, so it has
 // a fresh read and this costs a clock read. A node that had none (its
@@ -548,17 +558,56 @@ func (s *Service) readOwnership(ctx context.Context, sent time.Time, extra ...st
 // sandbox to another node meanwhile (V3). Two thirds, not the whole lease:
 // the next regular read (every lease/3) then lands before the lease runs
 // out, so a new sandbox is never frozen just because its node was idle.
+//
+// On a pod-mode worker (OnOwnershipRead set) the two calls take different
+// bounds on purpose. Keep them so. A pod's first grant is taken during the
+// start, between the two calls: kubepod reads PodLeaseEnd (this process's
+// last read + lease) before it makes the pod (requireGrant, in
+// Driver.Create) and for the grant itself (renew, in handOver). So the
+// first call decides how old that grant's read may be, and it takes
+// lease/5, the read cadence. A pod that outlives its grant ends for good,
+// where the default install's freeze is undone by the next read, and an
+// older read left a new pod as little as lease/3 of grant, not the
+// lease - lease/5 every other pod has: in the v0.8.0 pod rehearsal a read
+// with nothing to send (the node's last recreate-policy sandbox had just
+// gone) left a create on a 14 s old read, and its pod ended 39 s into a
+// cut, not 48 or more. A pod-mode create past lease/5 reads now, and if
+// that read fails it is refused (ErrOwnershipFenced) before anything
+// starts. Once it starts, each of the loop's reads carries its id
+// (startingRecreates), so however long the start, its grant is within
+// lease/5 of a read. The second call (persistSandboxCreate) shapes no
+// grant; it only guards V3 at the row. At lease/5 it would read again
+// after the pod was made whenever the start outlasted lease/5, and a short
+// blip would then undo a started pod.
 func (s *Service) requireFreshOwnership(ctx context.Context, id, incarnation string) error {
+	lease := cluster.OwnershipLease(s.cfg)
+	return s.requireFreshOwnershipWithin(ctx, id, incarnation, lease-lease/3)
+}
+
+// startReadWithin is how old a read requireOwnershipToStart takes: lease/5
+// on a pod-mode worker, two thirds of a lease elsewhere
+// (requireFreshOwnership says why).
+func (s *Service) startReadWithin() time.Duration {
+	lease := cluster.OwnershipLease(s.cfg)
+	if s.podReads() {
+		every, _, _ := podReadTimes(lease)
+		return every
+	}
+	return lease - lease/3
+}
+
+// requireFreshOwnershipWithin is requireFreshOwnership taking a read up to
+// within old.
+func (s *Service) requireFreshOwnershipWithin(ctx context.Context, id, incarnation string, within time.Duration) error {
 	if !s.ownershipLeaseApplies() {
 		return nil
 	}
-	lease := cluster.OwnershipLease(s.cfg)
 	self := strings.TrimSpace(s.Cluster().SelfNodeID())
 	s.ownership.mu.Lock()
 	read := s.ownership.read
 	seen, starting := s.ownership.startingSeen[id]
 	s.ownership.mu.Unlock()
-	if !read.IsZero() && time.Since(read) <= lease-lease/3 {
+	if !read.IsZero() && time.Since(read) <= within {
 		// A recent read needs no new one, but if a read since the create
 		// began answered for it, that answer must still give it here: the
 		// leader may have handed the sandbox on meanwhile (an operator's
@@ -629,8 +678,9 @@ func placementGivesStart(p cluster.Placement, ok bool, self, incarnation string)
 	return local == "" || placed == "" || local == placed
 }
 
-// requireOwnershipToStart is requireFreshOwnership for a create that is
-// about to reserve capacity and start its instance: called just before
+// requireOwnershipToStart is requireFreshOwnership's first call, for a
+// create that is about to reserve capacity and start its instance (on a
+// pod-mode worker, with a read no older than lease/5): called just before
 // admitCreate on every create path, so a refusal has nothing to roll back
 // and no executor ever ran. Only failover.policy=recreate creates.
 //
@@ -642,7 +692,7 @@ func (s *Service) requireOwnershipToStart(ctx context.Context, id, incarnation s
 	if failover == nil || !failover.ShouldRecreate() || !s.ownershipLeaseApplies() {
 		return func() {}, nil
 	}
-	if err := s.requireFreshOwnership(ctx, id, incarnation); err != nil {
+	if err := s.requireFreshOwnershipWithin(ctx, id, incarnation, s.startReadWithin()); err != nil {
 		return func() {}, err
 	}
 	return s.beginStartingRecreate(id), nil
