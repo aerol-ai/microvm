@@ -894,6 +894,35 @@ func TestNoteAPITokenUse(t *testing.T) {
 		// Unknown tokens are not marked.
 		svc.NoteAPITokenUse(ctx, "tok_abcdefghijkl", created.Token)
 	})
+	t.Run("a used token takes no claim and sends no mark", func(t *testing.T) {
+		// A server, so the cluster's marker counts every mark it is sent.
+		svc, rc, _ := newRenewalClusterService(t)
+		created, err := svc.CreateAPIToken(adminCtx(), createReq("ci", "runner", "payments", "30d"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := callerCtx(t, svc, created.Token)
+		svc.NoteAPITokenUse(ctx, created.ID, created.Token)
+		waitFirstUses(svc)
+		held := func() (time.Time, bool) {
+			svc.apiTokenFirstUses.mu.Lock()
+			defer svc.apiTokenFirstUses.mu.Unlock()
+			until, ok := svc.apiTokenFirstUses.until[created.ID]
+			return until, ok
+		}
+		first, ok := held()
+		if rc.marks != 1 || !ok {
+			t.Fatalf("the first call: %d marks, held %v", rc.marks, ok)
+		}
+		// Past every pause: only the record's first use keeps the call
+		// from claiming the token and sending a mark again.
+		advanceTokenClock(t, svc, time.Hour)
+		svc.NoteAPITokenUse(ctx, created.ID, created.Token)
+		waitFirstUses(svc)
+		if again, _ := held(); rc.marks != 1 || !again.Equal(first) {
+			t.Fatalf("a call by a used token: %d marks, held until %v (was %v)", rc.marks, again, first)
+		}
+	})
 	t.Run("a store that fails", func(t *testing.T) {
 		svc, _ := newRenewalService(t)
 		created, err := svc.CreateAPIToken(adminCtx(), createReq("ci", "runner", "payments", "30d"))
