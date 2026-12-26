@@ -2,6 +2,7 @@ package worker
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"expvar"
@@ -9,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,8 +29,8 @@ import (
 // and format the daemon's own sink uses) for the daemon's drain path.
 //
 // Nothing here runs on a sandbox's dial path except a non-blocking channel
-// send. A full queue costs two atomics and a kick; a full spill queue costs
-// the same. The spill file is written by exactly one goroutine, in batches,
+// send. A full queue costs a counter, one short lock to note whose record it
+// was, and a kick; a full spill queue costs the same. The spill file is written by exactly one goroutine, in batches,
 // one flock and one fsync per batch, with backoff when the disk misbehaves —
 // so audit backpressure can slow evidence down, but it can never stall a
 // tenant's egress, and one tenant's burst can never hold the audit lock
@@ -59,14 +61,18 @@ const (
 	// about 4 records a second, and the rest would overflow into gaps.
 	workerEgressIngestRetry = 5 * time.Second
 	// workerEgressSpillQueue is how many IPC-failed events may wait for the
-	// spill writer before they are counted as dropped (and reported by one
-	// coalesced gap marker). Sized for a daemon restart, not an outage: an
+	// spill writer before they are counted as dropped (and reported by the
+	// next loss marker for their sandbox). Sized for a daemon restart, not an outage: an
 	// outage is what the marker is for.
 	workerEgressSpillQueue = 4096
 	// workerEgressSpillBatch bounds one group-committed append.
 	workerEgressSpillBatch      = 256
 	workerEgressSpillBackoffMin = time.Second
 	workerEgressSpillBackoffMax = 30 * time.Second
+	// workerEgressOwedMax bounds the sandboxes the loss ledger names at once.
+	// A worker serves one sandbox, or one owner's on a resident host; past
+	// this a loss is still counted, in a marker that names no sandbox.
+	workerEgressOwedMax = 1024
 )
 
 type workerEgressAuditEvent = auditlog.Event
@@ -161,21 +167,29 @@ func installDefaultEgressObserver(m *NetMediator, resolvers ...egressAuditBindin
 			sandboxID: sandboxID, incarnationID: binding.incarnationID, network: network, address: address,
 			eventTime: time.Now().UTC(), deniedReason: deniedReason,
 		}
-		select {
-		case workerEgressCh <- job:
-		default:
-			noteWorkerEgressOverflow()
-		}
+		sendWorkerEgress(workerEgressCh, job)
 	}
 	m.SetEgressObserver(func(sandboxID, network, address string) { enqueue(sandboxID, network, address, "") })
 	m.SetEgressDenialObserver(enqueue)
 }
 
-// noteWorkerEgressOverflow is the entire dial-path cost of a full queue: two
-// atomics and a non-blocking kick. The spill writer turns the count into one
-// gap marker.
-func noteWorkerEgressOverflow() {
-	workerEgressSpill.Load().noteDrop(1)
+// sendWorkerEgress queues job for the posters without blocking the dial,
+// or counts it lost to its own sandbox when the queue is full.
+func sendWorkerEgress(ch chan<- egressAuditJob, job egressAuditJob) {
+	select {
+	case ch <- job:
+	default:
+		noteWorkerEgressOverflow(job.sandboxID, job.capability)
+	}
+}
+
+// noteWorkerEgressOverflow is the entire dial-path cost of a full queue: a
+// counter, one short lock to add the record to its sandbox's loss, and a
+// non-blocking kick. The spill writer turns the loss into one marker per
+// sandbox, with that sandbox's capability, so the drain can file it under
+// the sandbox (#2290).
+func noteWorkerEgressOverflow(sandboxID, capability string) {
+	workerEgressSpill.Load().noteLoss(sandboxID, capability, auditlog.LossOverflow, 1)
 }
 
 func ensureWorkerEgressPool() {
@@ -362,16 +376,21 @@ func errStatus(code int) error { return statusError(code) }
 
 // workerEgressSpiller is the single writer of this process's spill records.
 // Producers (the IPC pool on failure, the dial path on overflow) only touch
-// its channel and counters; the goroutine behind run does every byte of I/O.
+// its channel, counters and loss ledger; the goroutine behind run does every
+// byte of I/O.
 type workerEgressSpiller struct {
 	file auditlog.SpillFile
 	node string
 	ch   chan workerEgressSpillRecord
 	kick chan struct{}
-	// pending is the coalesced drop count the next batch reports as one gap
-	// marker. It is never reset by a failed write: the loss stays owed until
-	// the disk takes it.
-	pending atomic.Int64
+	// owed is the loss the next batch reports, one loss marker per sandbox
+	// and reason. It is never cleared by a failed write: the loss stays
+	// owed until the disk takes it.
+	owedMu sync.Mutex
+	owed   map[workerEgressLoss]int64
+	// failing is set while the last append failed: a record the spill
+	// queue cannot take then is lost to the failed write, not to a burst.
+	failing atomic.Bool
 	once    sync.Once
 	// sleep is the retry pause after a failed append (tests replace it).
 	sleep func(time.Duration)
@@ -426,18 +445,82 @@ func (s *workerEgressSpiller) Close() {
 	}
 }
 
-// noteDrop accounts n lost events. Safe on a nil spiller (no spill dir):
-// the counter is then the only evidence.
-func (s *workerEgressSpiller) noteDrop(n int64) {
+// workerEgressLoss is whose lost records the ledger counts, and why: the
+// sandbox and capability they carried (both empty when they carried no
+// capability: the drain could not name a sandbox for them anyway) and an
+// auditlog loss reason.
+type workerEgressLoss struct {
+	sandboxID, capability, reason string
+}
+
+func workerEgressLossFor(sandboxID, capability, reason string) workerEgressLoss {
+	capability = strings.TrimSpace(capability)
+	if capability == "" {
+		return workerEgressLoss{reason: reason}
+	}
+	return workerEgressLoss{sandboxID: strings.TrimSpace(sandboxID), capability: capability, reason: reason}
+}
+
+// noteLoss accounts n lost events of one sandbox, for one reason. Safe on
+// a nil spiller (no spill dir): the counter is then the only evidence.
+func (s *workerEgressSpiller) noteLoss(sandboxID, capability, reason string, n int64) {
 	workerEgressDropped.Add(n)
 	if s == nil {
 		return
 	}
-	s.pending.Add(n)
+	s.owe(workerEgressLossFor(sandboxID, capability, reason), n)
 	select {
 	case s.kick <- struct{}{}:
 	default:
 	}
+}
+
+// owe adds n to the ledger. Past workerEgressOwedMax sandboxes a new one's
+// loss is owed with no sandbox: still counted, only not attributed.
+func (s *workerEgressSpiller) owe(k workerEgressLoss, n int64) {
+	s.owedMu.Lock()
+	defer s.owedMu.Unlock()
+	if s.owed == nil {
+		s.owed = make(map[workerEgressLoss]int64)
+	}
+	if _, ok := s.owed[k]; !ok && len(s.owed) >= workerEgressOwedMax {
+		k = workerEgressLoss{reason: k.reason}
+	}
+	s.owed[k] += n
+}
+
+// owedLoss is one ledger entry taken for a batch.
+type owedLoss struct {
+	workerEgressLoss
+	n int64
+}
+
+// takeOwed empties the ledger, in a fixed order so a batch's markers do
+// not shuffle from one write to the next.
+func (s *workerEgressSpiller) takeOwed() []owedLoss {
+	s.owedMu.Lock()
+	owed := s.owed
+	s.owed = nil
+	s.owedMu.Unlock()
+	out := make([]owedLoss, 0, len(owed))
+	for k, n := range owed {
+		out = append(out, owedLoss{k, n})
+	}
+	slices.SortFunc(out, func(a, b owedLoss) int {
+		return cmp.Or(cmp.Compare(a.reason, b.reason), cmp.Compare(a.sandboxID, b.sandboxID), cmp.Compare(a.capability, b.capability))
+	})
+	return out
+}
+
+// owedTotal is how many lost records the ledger holds (tests).
+func (s *workerEgressSpiller) owedTotal() int64 {
+	s.owedMu.Lock()
+	defer s.owedMu.Unlock()
+	var n int64
+	for _, v := range s.owed {
+		n += v
+	}
+	return n
 }
 
 // enqueue hands one capability-less record (a marker, a test event) to the
@@ -456,24 +539,37 @@ func (s *workerEgressSpiller) enqueueRecord(rec workerEgressSpillRecord) {
 	select {
 	case s.ch <- rec:
 	default:
-		s.noteDrop(1)
+		// The queue fills while the writer backs off after a failed
+		// append: the cause is the write, not the burst.
+		reason := auditlog.LossOverflow
+		if s.failing.Load() {
+			reason = auditlog.LossSpillWriteFailed
+		}
+		s.noteLoss(rec.Event.SandboxID, rec.Capability, reason, 1)
 	}
 }
 
-// drainOnce group-commits one batch: a gap marker for every drop owed, then
-// first (if any) and whatever else is queued, up to workerEgressSpillBatch.
-// One lock, one write, one fsync. On failure every record in the batch is
-// a drop and the owed count grows by the batch, so nothing is lost silently.
+// drainOnce group-commits one batch: a loss marker for each sandbox and
+// reason with records owed, then first (if any) and whatever else is
+// queued, up to workerEgressSpillBatch records. One lock, one write, one
+// fsync. On failure every record in the batch is a loss, owed under its
+// own sandbox as spill_write_failed, and each marker's count is owed again
+// under its own reason, so nothing is lost silently and no reason changes.
 func (s *workerEgressSpiller) drainOnce(first *workerEgressSpillRecord) (written int, err error) {
-	batch := make([]workerEgressSpillRecord, 0, workerEgressSpillBatch+1)
-	gap := s.pending.Swap(0)
-	if gap > 0 {
-		batch = append(batch, workerEgressSpillRecord{Event: auditlog.GapMarker(s.node, gap, time.Now().UTC())})
+	owed := s.takeOwed()
+	batch := make([]workerEgressSpillRecord, 0, len(owed)+workerEgressSpillBatch)
+	now := time.Now().UTC()
+	for _, o := range owed {
+		batch = append(batch, workerEgressSpillRecord{
+			Event:      auditlog.LossMarker(s.node, o.sandboxID, o.reason, o.n, now),
+			Capability: o.capability,
+		})
 	}
+	markers := len(batch)
 	if first != nil {
 		batch = append(batch, *first)
 	}
-	for len(batch) < cap(batch) {
+	for len(batch)-markers < workerEgressSpillBatch {
 		select {
 		case ev := <-s.ch:
 			batch = append(batch, ev)
@@ -487,18 +583,20 @@ func (s *workerEgressSpiller) drainOnce(first *workerEgressSpillRecord) (written
 	}
 	if err := s.file.AppendRecords(batch); err != nil {
 		workerEgressSpillFail.Add(1)
-		lost := int64(len(batch))
-		if gap > 0 {
-			lost-- // the marker itself is not an event
+		s.failing.Store(true)
+		for _, o := range owed {
+			s.owe(o.workerEgressLoss, o.n)
 		}
-		workerEgressDropped.Add(lost)
-		s.pending.Add(gap + lost)
+		lost := batch[markers:]
+		workerEgressDropped.Add(int64(len(lost))) // a marker is not an event
+		for _, rec := range lost {
+			s.owe(workerEgressLossFor(rec.Event.SandboxID, rec.Capability, auditlog.LossSpillWriteFailed), 1)
+		}
 		return 0, err
 	}
+	s.failing.Store(false)
 	workerEgressSpillBatches.Add(1)
-	if gap > 0 {
-		workerEgressGapMarkers.Add(1)
-	}
+	workerEgressGapMarkers.Add(int64(markers))
 	return len(batch), nil
 }
 

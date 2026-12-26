@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/aerol-ai/microvm/pkg/auditlog"
 )
 
 func TestPostOrSpillWorkerEgressUsesIngest(t *testing.T) {
@@ -355,13 +357,13 @@ func TestObserverOverflowDoesNoIOOnDialPath(t *testing.T) {
 		if _, err := os.Stat(dir); !os.IsNotExist(err) {
 			t.Fatalf("overflow touched the filesystem on the dial path (stat err=%v)", err)
 		}
-		noteWorkerEgressOverflow()
+		noteWorkerEgressOverflow("", "")
 	}
 	if got := workerEgressDropped.Load() - before; got != 37 {
 		t.Fatalf("dropped counter delta = %d, want 37", got)
 	}
-	if spill.pending.Load() != 37 {
-		t.Fatalf("pending gap = %d, want 37", spill.pending.Load())
+	if spill.owedTotal() != 37 {
+		t.Fatalf("pending gap = %d, want 37", spill.owedTotal())
 	}
 	select {
 	case <-spill.kick:
@@ -385,7 +387,7 @@ func TestObserverOverflowDoesNoIOOnDialPath(t *testing.T) {
 	// Without a spill writer the counter is the only evidence; no panic.
 	workerEgressSpill.Store(nil)
 	before = workerEgressDropped.Load()
-	noteWorkerEgressOverflow()
+	noteWorkerEgressOverflow("", "")
 	if workerEgressDropped.Load() != before+1 {
 		t.Fatal("overflow without a spill writer must still count")
 	}
@@ -394,7 +396,7 @@ func TestObserverOverflowDoesNoIOOnDialPath(t *testing.T) {
 	}
 	var none *workerEgressSpiller
 	none.start()
-	none.noteDrop(1)
+	none.noteLoss("", "", auditlog.LossOverflow, 1)
 }
 
 func TestWorkerEgressSpillerBatchesAndCoalesces(t *testing.T) {
@@ -403,7 +405,7 @@ func TestWorkerEgressSpillerBatchesAndCoalesces(t *testing.T) {
 	for i := range 300 {
 		spill.enqueue(workerEgressAuditEvent{SandboxID: fmt.Sprintf("sb-%d", i%7), Kind: "egress", Destination: fmt.Sprintf("d:%d", i), Result: "success"})
 	}
-	spill.noteDrop(5)
+	spill.noteLoss("", "", auditlog.LossOverflow, 5)
 	batches := workerEgressSpillBatches.Value()
 	// One marker plus one full batch; the remainder next time. Two lock
 	// acquisitions and two fsyncs for 301 records.
@@ -444,8 +446,8 @@ func TestWorkerEgressSpillerOverflowAndFailureKeepTheLossOwed(t *testing.T) {
 	for i := range 3 {
 		small.enqueue(workerEgressAuditEvent{SandboxID: "sb", Destination: fmt.Sprint(i)})
 	}
-	if workerEgressDropped.Load() != before+1 || small.pending.Load() != 1 {
-		t.Fatalf("overflow: dropped delta %d pending %d", workerEgressDropped.Load()-before, small.pending.Load())
+	if workerEgressDropped.Load() != before+1 || small.owedTotal() != 1 {
+		t.Fatalf("overflow: dropped delta %d pending %d", workerEgressDropped.Load()-before, small.owedTotal())
 	}
 	if n, err := small.drainOnce(nil); err != nil || n != 3 {
 		t.Fatalf("drain = %d, %v (marker + 2)", n, err)
@@ -461,7 +463,7 @@ func TestWorkerEgressSpillerOverflowAndFailureKeepTheLossOwed(t *testing.T) {
 	broken := newWorkerEgressSpiller(bad, "n")
 	broken.enqueue(workerEgressAuditEvent{SandboxID: "a"})
 	broken.enqueue(workerEgressAuditEvent{SandboxID: "b"})
-	broken.noteDrop(4)
+	broken.noteLoss("", "", auditlog.LossOverflow, 4)
 	before = workerEgressDropped.Load()
 	fails := workerEgressSpillFail.Value()
 	n, err := broken.drainOnce(nil)
@@ -471,20 +473,23 @@ func TestWorkerEgressSpillerOverflowAndFailureKeepTheLossOwed(t *testing.T) {
 	if workerEgressDropped.Load() != before+2 {
 		t.Fatalf("failed batch dropped delta = %d, want 2 (the marker is not an event)", workerEgressDropped.Load()-before)
 	}
-	if broken.pending.Load() != 6 {
-		t.Fatalf("owed after failure = %d, want 4 + 2", broken.pending.Load())
+	if broken.owedTotal() != 6 {
+		t.Fatalf("owed after failure = %d, want 4 + 2", broken.owedTotal())
 	}
 	if workerEgressSpillFail.Value() != fails+1 {
 		t.Fatal("spill failure not counted")
 	}
-	// Once the disk is back, one marker reports the whole loss.
+	// Once the disk is back, the whole loss is reported, each part with
+	// its own reason: the 4 a full queue lost keep "overflow", the 2 the
+	// failed write lost say so (#2290).
 	broken.file = newWorkerEgressSpiller(t.TempDir(), "n").file
-	if n, err := broken.drainOnce(nil); err != nil || n != 1 {
+	if n, err := broken.drainOnce(nil); err != nil || n != 2 {
 		t.Fatalf("drain after recovery = %d, %v", n, err)
 	}
 	got := readWorkerSpill(t, filepath.Dir(broken.file.Path))
-	if len(got) != 1 || got[0].Dropped != 6 {
-		t.Fatalf("recovery marker = %+v", got)
+	if len(got) != 2 || got[0].Reason != auditlog.LossOverflow || got[0].Dropped != 4 ||
+		got[1].Reason != auditlog.LossSpillWriteFailed || got[1].Dropped != 2 {
+		t.Fatalf("recovery markers = %+v", got)
 	}
 }
 
@@ -521,7 +526,7 @@ func TestWorkerEgressSpillerRunBacksOffInsteadOfRetryingPerEvent(t *testing.T) {
 	wait(workerEgressSpillBackoffMin)
 	spill.enqueue(workerEgressAuditEvent{SandboxID: "b"})
 	wait(2 * workerEgressSpillBackoffMin)
-	spill.noteDrop(1) // a kick alone also drives a (failing) flush
+	spill.noteLoss("", "", auditlog.LossOverflow, 1) // a kick alone also drives a (failing) flush
 	wait(4 * workerEgressSpillBackoffMin)
 	// Sleeping never blocks producers: the queue and counters keep working.
 	before := workerEgressDropped.Load()

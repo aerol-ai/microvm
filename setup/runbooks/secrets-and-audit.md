@@ -650,10 +650,17 @@ What to expect and check:
    lock, through the same writer the daemon uses (`auditlog.SpillFile`): one
    goroutine per worker, one flock and one fsync per batch, and the daemon's
    drain folds the file into the chain. A sandbox's dial only ever does a
-   non-blocking queue send; a full queue costs two atomics and is reported by
-   one coalesced `reason=overflow` marker. If the spill disk fails the worker
-   backs off (1s doubling to 30s, one log line per backoff) and keeps the loss
-   owed until the next marker lands. Counters (worker expvar):
+   non-blocking queue send; a full queue costs a counter and one short lock,
+   and is reported by one marker per sandbox and reason. If the spill disk
+   fails the worker backs off (1s doubling to 30s, one log line per backoff)
+   and keeps the loss owed until the next marker lands. The reason is
+   `overflow` for a full queue and `spill_write_failed` for records lost to
+   a failed write (or queued behind one). A marker carries its sandbox's
+   capability, and the drain files it as that sandbox's `egress` record with
+   the reason and a `dropped` count, so only that sandbox's page shows it.
+   A marker whose capability does not verify, or names another sandbox than
+   the worker's folder, stays a node `gap` (with the reason), counted on
+   `aerolvm_audit_spill_unauthenticated_total`. Counters (worker expvar):
    `aerolvm_wasm_egress_audit_ipc_fail_total`,
    `aerolvm_wasm_egress_audit_spill_batches_total`,
    `aerolvm_wasm_egress_audit_spill_fail_total`,
@@ -817,7 +824,8 @@ no answer. Other records keep no key, so the set stays small.
 - A worker from before this change sends no id. Its copies are written, as
   before.
 
-Limits. The keys live in memory, for an hour, at most 65,536 of them.
+Limits. The keys live in memory, for an hour, at most 65,536 of them, and
+at most 4,096 of one sandbox.
 
 - A sandboxd restart between the two copies lets the second one through.
 - So does a copy that comes more than an hour after the first. The drain
@@ -831,6 +839,17 @@ Limits. The keys live in memory, for an hour, at most 65,536 of them.
 - Past 65,536 keys the oldest goes first. Each worker that loses the
   ingest keys only the posts it had in flight (at most 8), then spills
   without posting for 5 seconds, so this covers a stall across about 8,000
+  workers.
+- Past 4,096 keys of one sandbox, that sandbox's oldest goes first, even
+  when the whole set is full. So a sandbox whose worker marks every record
+  as maybe copied holds at most 4,096 keys. Once it holds them, it pushes
+  out only its own keys, never another sandbox's. It takes 16 sandboxes at
+  their share to fill the set.
+- A full set: `aerolvm_audit_egress_seen_full_total` counts the keys that
+  went early because the set, or their sandbox's share, was full. A late
+  copy of such a record is written again. That is a duplicate in the
+  chain, never a lost record. If it rises, look for a sandbox with many
+  `egress` records sent while the ingest was slow, or a stall across many
   workers.
 
 ## Egress records lost (`SandboxdAuditEgressRecordsLost`)

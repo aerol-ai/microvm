@@ -810,6 +810,46 @@ func TestReviewShareFolding(t *testing.T) {
 	}
 }
 
+// TestReviewCountsLostRecords: a node's lost records are its writer's gap
+// markers and its WASM workers' loss records, which are filed under their
+// sandbox since #2313 (a2aa903's P2-1). A rate_limited record is the
+// budget's refusal, counted as calls, not lost.
+func TestReviewCountsLostRecords(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 9, 0, 0, 0, time.UTC)
+	gap := func(n int64) auditlog.Event {
+		return auditlog.Event{Time: t0, Kind: auditKindGap, Result: "gap", Reason: auditlog.LossOverflow, Dropped: n}
+	}
+	egress := func(reason string, n int64) auditlog.Event {
+		return auditlog.Event{Time: t0, Kind: auditKindEgress, Result: "success", SandboxID: "sb-1", Reason: reason, Dropped: n}
+	}
+	for _, tc := range []struct {
+		name string
+		evs  []auditlog.Event
+		want int64
+	}{
+		{"a node gap", []auditlog.Event{gap(5)}, 5},
+		{"a worker's queue overflow", []auditlog.Event{egress(auditlog.LossOverflow, 5)}, 5},
+		{"a worker's failed spill write", []auditlog.Event{egress(auditlog.LossSpillWriteFailed, 5)}, 5},
+		{"both kinds on one node", []auditlog.Event{gap(5), egress(auditlog.LossOverflow, 3), egress(auditlog.LossSpillWriteFailed, 2)}, 10},
+		{"a rate_limited record is not a loss", []auditlog.Event{egress(auditlog.ReasonRateLimited, 5)}, 0},
+		{"an egress record with no reason is not a loss", []auditlog.Event{egress("", 0)}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newReviewShare("node-a")
+			for _, ev := range tc.evs {
+				s.observe(ev)
+			}
+			if s.lost != tc.want {
+				t.Fatalf("lost %d, want %d", s.lost, tc.want)
+			}
+			r := buildAccessReview(nil, []*reviewShare{s}, t0.Add(-time.Hour), reviewNow, false)
+			if len(r.Nodes) != 1 || r.Nodes[0].Lost != tc.want {
+				t.Fatalf("the report's records_lost: %+v, want %d", r.Nodes, tc.want)
+			}
+		})
+	}
+}
+
 func TestFleetReadRecords(t *testing.T) {
 	cases := []struct {
 		nodes []string

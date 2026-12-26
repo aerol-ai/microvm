@@ -36,7 +36,10 @@ const (
 	secretAuditReasonVersionMismatch = "version_mismatch"
 	secretAuditReasonDecryptFailed   = "decrypt_failed"
 	secretAuditReasonError           = "error"
-	secretAuditReasonOverflow        = "overflow"
+	secretAuditReasonOverflow        = auditlog.LossOverflow
+	// secretAuditReasonSpillWriteFailed is a WASM worker's loss when its
+	// spill file could not be written (auditlog.LossSpillWriteFailed).
+	secretAuditReasonSpillWriteFailed = auditlog.LossSpillWriteFailed
 	// secretAuditReasonRateLimited marks the coalesced egress record that
 	// stands for Dropped connections the sandbox's evidence budget refused
 	// (see secret_audit_quota.go).
@@ -362,7 +365,7 @@ func newFileAuditSinkFrom(auditDir string, opts fileAuditSinkOptions) (*fileAudi
 		spillEnabled:     spillEnabled,
 		bootVerify:       bootVerify,
 		egressQuota:      newEgressAuditQuota(opts.egressRate, opts.egressBurst, opts.egressMarkerDelay),
-		egressSeen:       newEgressSeen(egressSeenMax, egressSeenTTL),
+		egressSeen:       newEgressSeen(egressSeenMax, egressSeenShare, egressSeenTTL),
 		apiFlood:         opts.apiFlood,
 		spillVerify:      opts.spillVerify,
 		spillActor:       opts.spillActor,
@@ -1506,13 +1509,16 @@ var auditSpillEgressUnverifiedTotal = expvar.NewInt("aerolvm_audit_spill_egress_
 //
 // The event id comes from the batch's content, so a batch written again
 // after a crash mid-drain repeats the same marker id with it.
+//
+// A worker's loss record (Dropped set, spillLossRecord) is no dial, so it
+// is not counted.
 func (s *fileAuditSink) unverifiedEgressMarkers(kept []SecretAuditEvent, now time.Time) []SecretAuditEvent {
 	type key struct{ sandboxID, incarnationID string }
 	var order []key
 	var counts map[key]int64
 	var firstEvent map[key]string
 	for _, ev := range kept {
-		if ev.Kind != secretAuditKindEgress || ev.SandboxID == "" {
+		if ev.Kind != secretAuditKindEgress || ev.SandboxID == "" || ev.Dropped > 0 {
 			continue
 		}
 		k := key{ev.SandboxID, ev.IncarnationID}
@@ -1592,7 +1598,8 @@ func (s *fileAuditSink) sanitizeSpillRecord(rec auditlog.SpillRecord, now time.T
 // sanitizeSpillRecordFrom is sanitizeSpillRecord for a segment from a worker
 // folder named for folderSandbox: an egress record there is that sandbox's
 // or none, so a worker cannot file records under another sandbox even with
-// a capability it got hold of.
+// a capability it got hold of. A loss line (a gap marker with a capability)
+// follows the same rule.
 func (s *fileAuditSink) sanitizeSpillRecordFrom(rec auditlog.SpillRecord, now time.Time, folderSandbox string) SecretAuditEvent {
 	ev := rec.Event
 	if now.IsZero() {
@@ -1605,25 +1612,28 @@ func (s *fileAuditSink) sanitizeSpillRecordFrom(rec auditlog.SpillRecord, now ti
 	result := strings.TrimSpace(ev.Result)
 	switch {
 	case kind == secretAuditKindGap || result == secretAuditResultGap:
-		dropped := ev.Dropped
-		if dropped < 1 {
-			dropped = 1
+		dropped := max(ev.Dropped, 1)
+		reason := spillLossReason(ev.Reason)
+		if strings.TrimSpace(rec.Capability) != "" {
+			// A worker's loss for one sandbox (#2290). Filed under that
+			// sandbox only on the same check an egress line passes, so a
+			// worker cannot put a loss on another sandbox's page.
+			if sandboxID, incarnationID, ok := s.spillCapabilitySandbox(rec.Capability, now, folderSandbox); ok {
+				return s.spillLossRecord(ev, sandboxID, incarnationID, reason, dropped)
+			}
+			auditSpillUnauthenticatedTotal.Add(1)
 		}
 		return SecretAuditEvent{
 			Time:    ev.Time,
 			EventID: ev.EventID,
 			Result:  secretAuditResultGap,
-			Reason:  secretAuditReasonOverflow,
+			Reason:  reason,
 			Kind:    secretAuditKindGap,
 			Dropped: dropped,
 		}
 	case kind == secretAuditKindEgress:
-		if s == nil || s.spillVerify == nil {
-			auditSpillUnauthenticatedTotal.Add(1)
-			return spillMalformedGap([]byte(ev.EventID + kind + ev.SandboxID))
-		}
-		sandboxID, incarnationID, err := s.spillVerify(rec.Capability, now)
-		if err != nil || strings.TrimSpace(sandboxID) == "" || folderSandbox != "" && sandboxID != folderSandbox {
+		sandboxID, incarnationID, ok := s.spillCapabilitySandbox(rec.Capability, now, folderSandbox)
+		if !ok {
 			auditSpillUnauthenticatedTotal.Add(1)
 			return spillMalformedGap([]byte(ev.EventID + kind + ev.SandboxID))
 		}
@@ -1666,6 +1676,60 @@ func (s *fileAuditSink) sanitizeSpillRecordFrom(rec auditlog.SpillRecord, now ti
 	default:
 		auditSpillMalformedTotal.Add(1)
 		return spillMalformedGap([]byte(ev.EventID + kind + ev.SandboxID))
+	}
+}
+
+// spillCapabilitySandbox is the sandbox and incarnation a spill line's
+// capability names: when it verifies under this daemon's key and, for a
+// segment from a sandbox's own folder, names that sandbox. The name the
+// line itself claims is never used.
+func (s *fileAuditSink) spillCapabilitySandbox(capability string, now time.Time, folderSandbox string) (sandboxID, incarnationID string, ok bool) {
+	if s == nil || s.spillVerify == nil {
+		return "", "", false
+	}
+	sandboxID, incarnationID, err := s.spillVerify(capability, now)
+	if err != nil || strings.TrimSpace(sandboxID) == "" || folderSandbox != "" && sandboxID != folderSandbox {
+		return "", "", false
+	}
+	return sandboxID, incarnationID, true
+}
+
+// spillLossReason keeps a worker's loss reason when it is one a worker
+// reports; anything else reads as the old "overflow".
+func spillLossReason(reason string) string {
+	if strings.TrimSpace(reason) == secretAuditReasonSpillWriteFailed {
+		return secretAuditReasonSpillWriteFailed
+	}
+	return secretAuditReasonOverflow
+}
+
+// spillLossRecord is a worker's verified loss for one sandbox: an egress
+// record of that sandbox, made like the budget's rate_limited record
+// (Dropped is the count, no destination), so it is indexed under the
+// sandbox alone. Before #2290 the loss was a node gap with no name, which
+// every sandbox's page shows. Everything identity-bearing is the
+// daemon's; from the worker come the time, the reason and the count.
+func (s *fileAuditSink) spillLossRecord(ev SecretAuditEvent, sandboxID, incarnationID, reason string, dropped int64) SecretAuditEvent {
+	actor := ""
+	if s.spillActor != nil {
+		actor = s.spillActor()
+	}
+	ownerRef := ""
+	if s.spillOwnerRef != nil {
+		ownerRef = s.spillOwnerRef(sandboxID)
+	}
+	return SecretAuditEvent{
+		Time:          ev.Time,
+		EventID:       ev.EventID,
+		Actor:         actor,
+		NodeID:        actor,
+		SandboxID:     sandboxID,
+		IncarnationID: incarnationID,
+		OwnerRef:      ownerRef,
+		Result:        secretAuditResultSuccess,
+		Reason:        reason,
+		Kind:          secretAuditKindEgress,
+		Dropped:       dropped,
 	}
 }
 

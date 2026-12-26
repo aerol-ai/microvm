@@ -196,6 +196,16 @@ func (s SpillFile) AppendRecords(records []SpillRecord) error {
 	})
 }
 
+// Why records were lost, on a gap marker. A reader of the chain sees one of
+// these as the marker's reason.
+const (
+	// LossOverflow: a queue was full.
+	LossOverflow = "overflow"
+	// LossSpillWriteFailed: the spill file could not be written, or records
+	// queued for it while it could not (#2290).
+	LossSpillWriteFailed = "spill_write_failed"
+)
+
 // GapMarker is the record that stands in for dropped events: one marker
 // per flush, carrying the count, so overflow costs the writer one line
 // rather than one per drop and the stream stays honest about the loss.
@@ -204,9 +214,22 @@ func GapMarker(node string, dropped int64, now time.Time) Event {
 		Time:    now,
 		Actor:   node,
 		Result:  "gap",
-		Reason:  "overflow",
+		Reason:  LossOverflow,
 		NodeID:  node,
 		Kind:    "gap",
 		Dropped: dropped,
 	}
+}
+
+// LossMarker is GapMarker with the reason, and the sandbox the lost records
+// were for when they named one. On a spill line it goes with that
+// sandbox's capability: the drain trusts the capability, not this name,
+// and files the loss under the sandbox only when the capability verifies.
+func LossMarker(node, sandboxID, reason string, dropped int64, now time.Time) Event {
+	ev := GapMarker(node, dropped, now)
+	ev.SandboxID = sandboxID
+	if reason != "" {
+		ev.Reason = reason
+	}
+	return ev
 }
