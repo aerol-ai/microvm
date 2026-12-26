@@ -583,6 +583,34 @@ func TestRecheckUnprovenHoldsStoreFailure(t *testing.T) {
 	}
 }
 
+// TestRecheckUnprovenHoldsStoreFailsAfterTheStrictRead: the store fails
+// after the batch's strict read, so the close cannot read the hold again
+// under the lock. The pass counts one failure and ends: it does not go on
+// to the next hold, which would meet the same store, and it closes nothing.
+func TestRecheckUnprovenHoldsStoreFailsAfterTheStrictRead(t *testing.T) {
+	svc, st, _, c := newRecheckHarness(t, "sb-1", "sb-2")
+	c.placeBoth(copyOf("sb-1", "self", "inc-sb-1"))
+	c.placeBoth(copyOf("sb-2", "self", "inc-sb-2"))
+	// The close asks for the node id only after it read the hold and the
+	// row again; count that from the strict read on.
+	var pastReread int
+	c.onStrict = func() {
+		_ = st.Close()
+		c.onSelf = func() { pastReread++ }
+	}
+	before := expvarMapValue(restoreReleaseFailures, unprovenRecheckCause)
+	released := expvarMapValue(restoreHoldsReleased, store.RestoreHoldReleasedPlaced)
+
+	svc.recheckUnprovenHolds(context.Background())
+
+	if got := expvarMapValue(restoreReleaseFailures, unprovenRecheckCause) - before; got != 1 || c.strictReads != 1 {
+		t.Fatalf("failures counted %d, strict reads %d; want 1 and 1", got, c.strictReads)
+	}
+	if got := expvarMapValue(restoreHoldsReleased, store.RestoreHoldReleasedPlaced) - released; got != 0 || pastReread != 0 {
+		t.Fatalf("a failed store: released %d, closes that got past the re-read %d", got, pastReread)
+	}
+}
+
 // TestRecheckUnprovenHoldsNeedsACellClient: a client that keeps no cell
 // id, and the single-node Noop, whose id is empty, read nothing and end
 // nothing.
