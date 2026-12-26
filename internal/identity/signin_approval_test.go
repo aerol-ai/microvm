@@ -308,3 +308,37 @@ func FuzzDecodeSignInApproval(f *testing.F) {
 		}
 	})
 }
+
+// A file's tabs and line ends are its layout; every other control, format
+// or separator rune, and bytes that are not UTF-8, are found with their
+// line.
+func TestHiddenRune(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		content string
+		r       rune
+		line    int
+	}{
+		{"plain", "issuers:\n  - url: https://idp.example\n# é, 名前, emoji 🙂\n", 0, 0},
+		{"tab", "a:\t1\n", 0, 0},
+		{"CR LF", "a: 1\r\nb: 2\r\n", 0, 0},
+		{"empty", "", 0, 0},
+		{"lone CR", "a: 1\rb: 2\n", '\r', 1},
+		{"CR at the end", "a: 1\n\r", '\r', 2},
+		{"C0: ESC", "a: 1\nb: \x1b]52;c;eA==\x07\n", 0x1b, 2},
+		{"C0: NUL", "\x00", 0, 1},
+		{"DEL", "a: 1\n\nb: \x7f\n", 0x7f, 3},
+		{"C1: CSI", "a: \u009b31m\n", 0x9b, 1},
+		{"Cf: bidi override", "a: 1\nb: 2\n# \u202eadmin\n", 0x202e, 3},
+		{"Cf: zero-width space", "group: ad\u200bmins\n", 0x200b, 1},
+		{"Cf: byte order mark", "\ufeffa: 1\n", 0xfeff, 1},
+		{"Zl: line separator", "a: 1\u2028b: 2\n", 0x2028, 1},
+		{"Zp: paragraph separator", "a: 1\n\u2029", 0x2029, 2},
+		{"not UTF-8", "a: 1\nb: \xff\n", '\uFFFD', 2},
+	} {
+		r, line, found := HiddenRune([]byte(tc.content))
+		if found != (tc.line != 0) || r != tc.r || line != tc.line {
+			t.Errorf("%s: %U at line %d, found %v; want %U at line %d", tc.name, r, line, found, tc.r, tc.line)
+		}
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/gatewaysigner"
@@ -925,6 +926,7 @@ func proposalChecks(p cluster.SignInProposal, b signInBase, want *models.SignInA
 	default:
 		add(true, "it expires in %s", expires.Sub(now).Round(time.Minute))
 	}
+	out = append(out, hiddenCheck(p.Content))
 	cfg, err := identity.Parse(p.Content)
 	if err != nil {
 		add(false, "the file does not parse: %v", err)
@@ -957,6 +959,7 @@ func helmChecks(raw []byte, b signInBase, want *models.SignInApproveRequest) (*i
 		add(false, "the file is %d bytes; the most is %d", len(raw), identity.MaxFileBytes)
 		return nil, out
 	}
+	out = append(out, hiddenCheck(raw))
 	cfg, err := identity.Parse(raw)
 	if err != nil {
 		add(false, "the file does not parse: %v", err)
@@ -965,6 +968,21 @@ func helmChecks(raw []byte, b signInBase, want *models.SignInApproveRequest) (*i
 	add(true, "the file parses: %d issuers, %d bindings", len(cfg.Issuers), len(cfg.Bindings))
 	add(true, "it becomes version %d", b.version+1)
 	return cfg, out
+}
+
+// hiddenCheck FAILs a file that holds a rune an admin cannot see as it is
+// (identity.HiddenRune): a terminal escape, a bidi control, an invisible
+// character. What the admin reads must be the file that is approved. The
+// words name the rune and never hold it.
+func hiddenCheck(raw []byte) models.SignInCheck {
+	r, line, found := identity.HiddenRune(raw)
+	switch {
+	case !found:
+		return models.SignInCheck{Pass: true, Text: "the file holds no control or invisible characters"}
+	case r == utf8.RuneError:
+		return models.SignInCheck{Text: fmt.Sprintf("line %d holds bytes that are not UTF-8: what you read could differ from the file, so it cannot be approved", line)}
+	}
+	return models.SignInCheck{Text: fmt.Sprintf("line %d holds %U, a control or invisible character: what you read could differ from the file, so it cannot be approved", line, r)}
 }
 
 // changeLines is one line per change from prev to next: issuers, bindings
