@@ -116,7 +116,9 @@ and on the AerolCluster:
     `on.aws`, `api.aws`, `aws.dev`, `amazonlightsail.com`,
     `amazoncognito.com`;
   - Azure: `azure.com`, `windows.net`, `usgovcloudapi.net`,
-    `chinacloudapi.cn`, `chinacloudapp.cn`, `azure.cn`;
+    `chinacloudapi.cn`, `chinacloudapp.cn`, `azure.cn`, and Azure
+    Storage in each cloud: `core.windows.net`, `core.usgovcloudapi.net`,
+    `core.chinacloudapi.cn`;
   - Google Cloud `googleusercontent.com`, Oracle Cloud `oraclecloud.com`
     and Fastly `fastly.net`;
 - a zone under a top-level domain the Public Suffix List does not know,
