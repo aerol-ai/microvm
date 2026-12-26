@@ -915,3 +915,86 @@ func TestPodLeaseRestartOnARecentRead(t *testing.T) {
 		})
 	}
 }
+
+// #2249: a worker whose sandboxd was down longer than the lease (an upgrade
+// that outlasted it, a crash loop) never sees its pods' die events. Its
+// reconcile finds them ended and reads how off each pod: a lease end is
+// recorded as the lease's stop, as the die event would have, and the next
+// proven read starts it again. Anything else keeps the reason it had.
+func TestPodLeaseEndFoundByReconcile(t *testing.T) {
+	cases := []struct {
+		name        string
+		recreate    bool
+		leaseEnded  bool
+		userStopped bool
+		inError     bool
+		wantReason  string
+		wantRestart bool
+	}{
+		{name: "a lease end", recreate: true, leaseEnded: true,
+			wantReason: statusReasonOwnershipLeaseExpired, wantRestart: true},
+		{name: "a crash", recreate: true,
+			wantReason: models.StatusReasonReconcile},
+		{name: "a lease end of a sandbox with no recreate policy", leaseEnded: true,
+			wantReason: models.StatusReasonReconcile},
+		{name: "stopped by its user before the worker went down", recreate: true, leaseEnded: true, userStopped: true,
+			wantReason: models.StatusReasonUserStop},
+		// Only a row that says started missed its pod's end; one in error
+		// needs a person, as before.
+		{name: "a row in error", recreate: true, leaseEnded: true, inError: true,
+			wantReason: models.StatusReasonReconcile},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			h := newPodLeaseHarness(t, 30*time.Second)
+			seedPodLeaseRow(t, h.st, "sb-ha", tc.recreate)
+			if tc.userStopped {
+				code := 0
+				if err := h.st.UpdateStatusWithReason(ctx, "sb-ha", models.SandboxStatusStopped, "", models.StatusReasonUserStop, &code); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.inError {
+				if err := h.st.UpdateStatus(ctx, "sb-ha", models.SandboxStatusError, "kubepod: start failed"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.rt.managed = map[string]*models.SandboxRuntimeState{"sb-ha": {
+				SandboxID: "sb-ha", ContainerID: "sb-ha-0", Status: models.SandboxStatusStopped, LeaseEnded: tc.leaseEnded,
+			}}
+			ends := podLeaseEndsTotal.Value()
+			if err := h.svc.Reconcile(ctx); err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+			sb := getRow(t, h.st, "sb-ha")
+			if sb.Status != models.SandboxStatusStopped || sb.StatusReason != tc.wantReason {
+				t.Fatalf("after reconcile the row is %s/%q, want stopped/%q", sb.Status, sb.StatusReason, tc.wantReason)
+			}
+			leaseStop := tc.wantReason == statusReasonOwnershipLeaseExpired
+			if leaseStop && (sb.ExitCode == nil || *sb.ExitCode != 75 || sb.LastError != podLeaseEndError) {
+				t.Fatalf("exit %v last_error %q, want 75 and %q", sb.ExitCode, sb.LastError, podLeaseEndError)
+			}
+			wantEnds := int64(0)
+			if leaseStop {
+				wantEnds = 1
+			}
+			if got := podLeaseEndsTotal.Value() - ends; got != wantEnds {
+				t.Fatalf("lease ends counted %d, want %d", got, wantEnds)
+			}
+			// The worker is back in touch: the next proven read decides.
+			h.lc.up(selfPlacement("sb-ha"))
+			if err := h.svc.confirmOwnership(ctx, time.Now()); err != nil {
+				t.Fatalf("read: %v", err)
+			}
+			h.runRestarts()
+			sb = getRow(t, h.st, "sb-ha")
+			if started := sb.Status == models.SandboxStatusStarted; started != tc.wantRestart || (h.rt.startCount == 1) != tc.wantRestart {
+				t.Fatalf("after a proven read the row is %s/%q after %d starts; want restarted %v", sb.Status, sb.StatusReason, h.rt.startCount, tc.wantRestart)
+			}
+			if tc.wantRestart && sb.StatusReason != models.StatusReasonFailover {
+				t.Fatalf("restarted with reason %q, want %q", sb.StatusReason, models.StatusReasonFailover)
+			}
+		})
+	}
+}

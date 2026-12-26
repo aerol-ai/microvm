@@ -157,6 +157,12 @@ type SandboxRuntimeState struct {
 	// Zero when the runtime does not say (Firecracker, WASM and isolate send
 	// no exit events).
 	StartedAt time.Time
+	// LeaseEnded is set, by the kubepod driver only, on a stopped pod whose
+	// toolboxd ended it because the worker's lease ran out. Reconcile then
+	// records the stop as the lease's, as the die event would have, for a
+	// worker that was down when the pod ended: the worker starts it again
+	// once the leader proves the sandbox is still its own (#2249).
+	LeaseEnded bool
 }
 
 // User-facing runtime identifiers. These are the values the API, SDK, and

@@ -454,7 +454,7 @@ If the machine is too full to take the pull pod, the kubelet refuses it (`OutOfp
 
 Know these:
 
-- **Fenced sandboxes need the agent back within the lease.** While `agent` restarts, it renews no lease. If it is down longer than 15 seconds, its `recreate` sandboxes end by their lease. The pull step keeps a slow download out of that window.
+- **Fenced sandboxes need the agent back within the lease.** While `agent` restarts, it renews no lease. If it is down longer than 15 seconds, its `recreate` sandboxes end by their lease. The pull step keeps a slow download out of that window. If they do end, the agent starts them again once it is back and the cluster says they are still its own, fresh from their images, as after a network cut.
 - **Each worker's egress gateway restarts.** For a moment, that worker's sandboxes cannot reach the network, until `sandboxd` gives the new gateway their rules again.
 - **New sandbox pods get the new agent.** Each sandbox pod's first container copies `toolboxd` from the release the worker runs now, not the one its pod was made with. Running sandbox pods keep their `toolboxd` until they are stopped and started, or made again. A worker that sees a sandbox's `toolboxd` from another release logs it once per version and counts it in `aerolvm_kubepod_toolbox_version_mismatch_total`. An image you set in `podMode.toolbox.image` is used as it is.
 

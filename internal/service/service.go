@@ -32,6 +32,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/failpoint"
 	"github.com/aerol-ai/microvm/internal/identity"
 	"github.com/aerol-ai/microvm/internal/netsplice"
+	"github.com/aerol-ai/microvm/internal/podtrust"
 	"github.com/aerol-ai/microvm/internal/runtime"
 	wasmruntime "github.com/aerol-ai/microvm/internal/runtime/wasm"
 	"github.com/aerol-ai/microvm/internal/scaleobs"
@@ -8398,6 +8399,16 @@ func (s *Service) Reconcile(ctx context.Context) error {
 			case models.SandboxStatusStopped:
 				sandbox.StatusReason, sandbox.ExitCode = models.StatusReasonReconcile, nil
 				foundStopped = sandbox.Status == models.SandboxStatusStarted
+				// A pod its lease ended while sandboxd was down (an upgrade
+				// that outlasted the lease, a crash loop): the die event was
+				// never seen, so the pod's own end says what happened. It is
+				// the lease's stop, which the worker starts again once the
+				// leader proves the sandbox is still its own (#2249).
+				if foundStopped && state.LeaseEnded && podLeaseEnds(sandbox) {
+					code := podtrust.LeaseEndExitCode
+					sandbox.StatusReason, sandbox.ExitCode = statusReasonOwnershipLeaseExpired, &code
+					sandbox.LastError = podLeaseEndError
+				}
 			case models.SandboxStatusStarted:
 				sandbox.StatusReason, sandbox.ExitCode = "", nil
 			}
@@ -8539,8 +8550,11 @@ func (s *Service) Reconcile(ctx context.Context) error {
 		// has recorded since, and that stop has its own record.
 		recordFound := func(error) {}
 		if foundStopped && s.rowStillStarted(ctx, sandbox.ID) {
-			recordFound = s.beginSystemActionReason(ctx, sandbox.ID, systemActionFoundStopped, models.StatusReasonReconcile)
-			recordSandboxStop(models.StatusReasonReconcile)
+			recordFound = s.beginSystemActionReason(ctx, sandbox.ID, systemActionFoundStopped, sandbox.StatusReason)
+			recordSandboxStop(sandbox.StatusReason)
+			if sandbox.StatusReason == statusReasonOwnershipLeaseExpired {
+				podLeaseEndsTotal.Add(1)
+			}
 		}
 		// Only the run state: this pass read every row before it asked the
 		// runtimes, and a change made since (a policy, tags, lifecycle

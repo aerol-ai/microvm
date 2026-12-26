@@ -31,7 +31,10 @@ import (
 // sandbox with no policy ran through the same cut.
 //
 // So the die event of a pod its lease ended (docker.DockerEvent.LeaseEnded)
-// records ownership_lease_expired, not crashed, and once a read proves
+// records ownership_lease_expired, not crashed, and so does reconcile for
+// such a pod whose die the worker never saw, because its sandboxd was down
+// longer than the lease (an upgrade, a crash loop: #2249,
+// SandboxRuntimeState.LeaseEnded). Once a read proves
 // again that this node still owns the sandbox, the worker starts it again
 // through the ordinary start: a new pod from its kept spec, fresh from its
 // image, as a recreate on another worker would have made it. Its status
@@ -127,12 +130,18 @@ type leaseRestarts struct {
 	notBefore map[string]time.Time
 }
 
+// podLeaseEnds reports whether sb is a sandbox whose pod holds a lease: a
+// pod-mode row with the recreate policy.
+func podLeaseEnds(sb *models.Sandbox) bool {
+	return isPodSandbox(sb) && sb.Failover != nil && sb.Failover.ShouldRecreate()
+}
+
 // podLeaseEndEvent reports whether event is the end of sb's pod by its
-// lease: a die the kubepod driver marked, of a pod-mode recreate-policy row
-// (only those pods hold a lease).
+// lease: a die the kubepod driver marked, of a row whose pod holds one.
+// Reconcile reads the same off a pod whose die the worker never saw
+// (SandboxRuntimeState.LeaseEnded).
 func podLeaseEndEvent(sb *models.Sandbox, event docker.DockerEvent) bool {
-	return event.Action == "die" && event.LeaseEnded && isPodSandbox(sb) &&
-		sb.Failover != nil && sb.Failover.ShouldRecreate()
+	return event.Action == "die" && event.LeaseEnded && podLeaseEnds(sb)
 }
 
 // podLeaseStopped reports whether sb is a sandbox its pod lease stopped and

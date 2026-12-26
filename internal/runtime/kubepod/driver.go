@@ -1177,6 +1177,11 @@ func stateOf(p *Pod) *models.SandboxRuntimeState {
 	switch p.Status.Phase {
 	case PhaseSucceeded, PhaseFailed:
 		st.Status = models.SandboxStatusStopped
+		// Read off the pod, so a worker that was down when its lease ended
+		// the pod still tells that end from a crash (#2249).
+		if cs := sandboxStatus(p); cs != nil {
+			st.LeaseEnded = endedByLease(p, cs.State.Terminated)
+		}
 	case PhasePending, "":
 		if p.Metadata.DeletionTimestamp != nil {
 			st.Status = models.SandboxStatusStopped
