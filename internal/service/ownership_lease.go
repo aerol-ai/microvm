@@ -289,7 +289,7 @@ func (s *Service) StartOwnershipLease(ctx context.Context) {
 		go s.runPodOwnershipReads(ctx)
 	} else {
 		s.startPeriodic(ctx, probe, probe, func(c context.Context) {
-			_ = s.confirmOwnership(c, time.Now())
+			_ = s.confirmOwnershipNow(c)
 		})
 	}
 	s.startPeriodic(ctx, check, lease, func(c context.Context) {
@@ -369,6 +369,30 @@ func (s *Service) confirmOwnership(ctx context.Context, sent time.Time) error {
 	return err
 }
 
+// confirmOwnershipNow is confirmOwnership sent now, once the action lock is
+// held (readOwnershipNow).
+func (s *Service) confirmOwnershipNow(ctx context.Context) error {
+	_, _, err := s.readOwnershipNow(ctx)
+	return err
+}
+
+// readOwnershipNow is readOwnershipSent with sent taken once actionMu is
+// held, and returned. That is still before the read goes out, so the lease
+// it proves is safe; and a read that waited behind a slow one answers the
+// creates it carries with its real age, so they take its answer rather
+// than send one each (readOwnershipFor). With no lease, sent is the time
+// of the call.
+func (s *Service) readOwnershipNow(ctx context.Context) (sent time.Time, read bool, err error) {
+	if !s.ownershipLeaseApplies() {
+		return time.Now(), false, nil
+	}
+	s.ownership.actionMu.Lock()
+	defer s.ownership.actionMu.Unlock()
+	sent = time.Now()
+	_, read, err = s.readOwnershipLocked(ctx, sent)
+	return sent, read, err
+}
+
 // readOwnership is confirmOwnership that also returns what the leader
 // answered. extra names sandboxes with no row yet that the read must cover
 // too (requireFreshOwnership), so their placements are in the answer.
@@ -414,6 +438,8 @@ var ownershipReadLocalErrors = expvar.NewInt("aerolvm_cluster_ownership_read_loc
 
 // readOwnershipLocked is readOwnershipSent with actionMu held.
 func (s *Service) readOwnershipLocked(ctx context.Context, sent time.Time, extra ...string) (map[string]cluster.Placement, bool, error) {
+	ctx, cancel := s.sharedReadContext(ctx)
+	defer cancel()
 	live, err := s.localLiveSandboxes(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -660,12 +686,14 @@ func (s *Service) requireFreshOwnershipWithin(ctx context.Context, id, incarnati
 	// its ids after this carries this one too (readOwnershipFor).
 	w, unregister := s.waitForRead(id)
 	defer unregister()
-	// Bounded like the lease's own reads: it holds the lease's action lock,
-	// which the next lease read waits on.
-	rctx, cancel := context.WithTimeout(ctx, s.ownershipReadTimeout())
-	defer cancel()
-	p, ok, err := s.readOwnershipFor(rctx, time.Now(), within, w)
+	// The read it sends is bounded on its own (sharedReadContext), so the
+	// wait is bounded by the reads ahead of it on the action lock.
+	p, ok, err := s.readOwnershipFor(ctx, within, w)
 	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			// Its own end, not the leader's: never a start.
+			return fmt.Errorf("start a failover.policy=recreate sandbox: the create ended while it waited for an ownership read: %w", cerr)
+		}
 		return fmt.Errorf("start a failover.policy=recreate sandbox: this node has no recent ownership read and a new one failed (%v): %w", err, ErrOwnershipFenced)
 	}
 	if !placementGivesStart(p, ok, self, incarnation) {
@@ -744,7 +772,14 @@ func (s *Service) answerReadWaits(waits []*readWait, sent time.Time, placements 
 // no recent read costs one read, and one more for those that came while it
 // was out, not one each in turn; and each create still needs the leader's
 // answer for its own sandbox, as before.
-func (s *Service) readOwnershipFor(ctx context.Context, sent time.Time, within time.Duration, w *readWait) (cluster.Placement, bool, error) {
+//
+// Its read is sent once the lock is held, so its age is its own and not
+// the wait behind other reads, and the answer counts only if it came back
+// within the bound of that send. The read runs on its own context
+// (sharedReadContext): a create whose own context ends while the read is
+// out lets it finish for the creates it carries, then returns its own
+// context's error.
+func (s *Service) readOwnershipFor(ctx context.Context, within time.Duration, w *readWait) (cluster.Placement, bool, error) {
 	s.ownership.actionMu.Lock()
 	defer s.ownership.actionMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -757,12 +792,46 @@ func (s *Service) readOwnershipFor(ctx context.Context, sent time.Time, within t
 	if a.answered && (a.err != nil || time.Since(a.sent) <= within) {
 		return a.p, a.ok, a.err
 	}
+	sent := time.Now()
 	placements, _, err := s.readOwnershipLocked(ctx, sent, w.id)
+	if cerr := ctx.Err(); cerr != nil {
+		return cluster.Placement{}, false, cerr
+	}
 	if err != nil {
 		return cluster.Placement{}, false, err
 	}
+	if age := time.Since(sent); age > within {
+		return cluster.Placement{}, false, fmt.Errorf("the ownership read came back %v after it was sent, past the %v a start may take", age.Round(time.Millisecond), within)
+	}
 	p, ok := placements[w.id]
 	return p, ok, nil
+}
+
+// sharedReadContext is the context one ownership read runs on, from the
+// list of local sandboxes to the thaws its answer allows. It keeps ctx's
+// values but not its end: the read answers every create it carries
+// (answerReadWaits), and its answer moves the lease for all of them, so
+// one caller that gives up (a create's client, a create's budget, a loop's
+// tick) must not fail it for the rest. It has its own timeout instead,
+// ownershipReadTimeout from just before the send, so actionMu is held no
+// longer than before, and a timeout means the leader was slow, which is
+// true for everyone it answers. Shutdown still ends it: the daemon's
+// context (ownership.base, set by StartOwnershipLease before the API
+// serves). With no such context (a test that never started the lease) it
+// keeps ctx's end.
+func (s *Service) sharedReadContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	s.ownership.mu.Lock()
+	base := s.ownership.base
+	s.ownership.mu.Unlock()
+	if base == nil {
+		return context.WithTimeout(ctx, s.ownershipReadTimeout())
+	}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.ownershipReadTimeout())
+	stop := context.AfterFunc(base, cancel)
+	return rctx, func() {
+		stop()
+		cancel()
+	}
 }
 
 // ownershipReadTimeout bounds one authoritative read: lease/5 on a

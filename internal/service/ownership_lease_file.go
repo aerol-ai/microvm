@@ -111,7 +111,7 @@ func (s *Service) publishOwnershipFence(ctx context.Context) error {
 	confirmed := !f.confirmed.IsZero()
 	f.mu.Unlock()
 	if !confirmed {
-		if err := s.confirmOwnership(ctx, time.Now()); err != nil {
+		if err := s.confirmOwnershipNow(ctx); err != nil {
 			return fmt.Errorf("fence the new sandbox: this node's first ownership read failed (%v): %w", err, ErrOwnershipFenced)
 		}
 	}

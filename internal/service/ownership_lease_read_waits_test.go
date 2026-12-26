@@ -285,7 +285,7 @@ func TestReadWaitTakesNoAnswerOlderThanTheBound(t *testing.T) {
 	defer unregister()
 	svc.answerReadWaits([]*readWait{w}, time.Now().Add(-within-time.Second), moved, nil)
 	reads := lc.readCount()
-	p, ok, err := svc.readOwnershipFor(ctx, time.Now(), within, w)
+	p, ok, err := svc.readOwnershipFor(ctx, within, w)
 	if err != nil || !ok || p.OwnerNodeID != "worker-a" || lc.readCount() != reads+1 {
 		t.Fatalf("an answer older than the bound: owner %q (%v, %v), %d reads; want a new read naming worker-a",
 			p.OwnerNodeID, ok, err, lc.readCount()-reads)
@@ -296,7 +296,7 @@ func TestReadWaitTakesNoAnswerOlderThanTheBound(t *testing.T) {
 	defer unregister2()
 	svc.answerReadWaits([]*readWait{w2}, time.Now(), moved, nil)
 	reads = lc.readCount()
-	p, ok, err = svc.readOwnershipFor(ctx, time.Now(), within, w2)
+	p, ok, err = svc.readOwnershipFor(ctx, within, w2)
 	if err != nil || !ok || p.OwnerNodeID != "worker-b" || lc.readCount() != reads {
 		t.Fatalf("a recent answer: owner %q (%v, %v), %d reads; want worker-b's, no read", p.OwnerNodeID, ok, err, lc.readCount()-reads)
 	}
@@ -309,7 +309,7 @@ func TestReadWaitTakesNoAnswerOlderThanTheBound(t *testing.T) {
 	ended, cancel := context.WithCancel(ctx)
 	cancel()
 	reads = lc.readCount()
-	if _, ok, err := svc.readOwnershipFor(ended, time.Now(), within, w3); !errors.Is(err, context.Canceled) || ok || lc.readCount() != reads {
+	if _, ok, err := svc.readOwnershipFor(ended, within, w3); !errors.Is(err, context.Canceled) || ok || lc.readCount() != reads {
 		t.Fatalf("a create that is gone: %v, %v, %d reads; want its context's error and no read", ok, err, lc.readCount()-reads)
 	}
 }

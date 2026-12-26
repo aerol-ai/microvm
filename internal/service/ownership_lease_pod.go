@@ -173,7 +173,7 @@ func (r *podReadRun) note(logger *slog.Logger, sent, now time.Time, read bool, e
 // wait out a third of a lease), then the cadence above until ctx ends. Its
 // own goroutine, off the boot path.
 func (s *Service) runPodOwnershipReads(ctx context.Context) {
-	every, retry, timeout := podReadTimes(cluster.OwnershipLease(s.cfg))
+	every, retry, _ := podReadTimes(cluster.OwnershipLease(s.cfg))
 	var run podReadRun
 	t := time.NewTimer(0)
 	defer t.Stop()
@@ -186,10 +186,8 @@ func (s *Service) runPodOwnershipReads(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		sent := time.Now()
-		c, cancel := context.WithTimeout(ctx, timeout)
-		_, read, err := s.readOwnershipSent(c, sent)
-		cancel()
+		// The read bounds itself (sharedReadContext), from its send.
+		sent, read, err := s.readOwnershipNow(ctx)
 		if ctx.Err() != nil {
 			// Shut down mid-read: that read's error is not a failure.
 			return
