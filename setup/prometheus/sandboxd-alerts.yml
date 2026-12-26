@@ -1715,16 +1715,28 @@ groups:
       # so it keeps the rollout's one-hour bar. One alert per node, not
       # per gate: its value is the lowest version in the cell (0 while the
       # node has not joined its cell), and its labels have no key.
+      #
+      # It reads the cell's lowest version over the last 20 minutes, not
+      # at this minute (#2283). When the cell's lowest version goes up and
+      # down (a node that is behind leaves gossip and comes back), a gate
+      # that stays off would otherwise move between this rule and
+      # SandboxdAgentVersionGateStuckOff each time, and each move starts
+      # both `for:` timers again, so neither fires. Now a rise that lasts
+      # under 15 minutes leaves the gate here, and its hour keeps
+      # counting; a rise that lasts 15 minutes or more fires StuckOff.
+      # 20 is StuckOff's 15 plus room for late or missed scrapes. A gate
+      # that turns on leaves this rule at once; only a gate that stays
+      # off after its cell catches up stays here, for up to 20 minutes.
       - alert: SandboxdAgentVersionGatesHeldByCell
         expr: |
-          aerolvm_agent_cell_fsm_ops_version
+          min_over_time(aerolvm_agent_cell_fsm_ops_version[20m])
           and ignoring (key)
           (
             aerolvm_agent_version_gate == 0
             and
             aerolvm_agent_version_gate_needs <= ignoring (key) group_left aerolvm_agent_link_servers_fsm_ops_version
             and
-            aerolvm_agent_version_gate_cell_needs > ignoring (key) group_left aerolvm_agent_cell_fsm_ops_version
+            aerolvm_agent_version_gate_cell_needs > ignoring (key) group_left min_over_time(aerolvm_agent_cell_fsm_ops_version[20m])
           )
         for: 1h
         labels:
@@ -1732,7 +1744,7 @@ groups:
           component: rollout
         annotations:
           summary: "a node in a cell holds features off on the other nodes"
-          description: "{{ $labels.instance }} has kept one or more version gates off for an hour. Every orchestrator node it reads through the cell link has them, but the lowest version among the live nodes of its own cell is {{ $value }}, below what those gates need. During a data-plane rollout this is expected until the last node is done. Otherwise upgrade the node that is behind, or delete it if it is gone. 0 means the node has not joined its cell."
+          description: "{{ $labels.instance }} has kept one or more version gates off for an hour. Every orchestrator node it reads through the cell link has them, but in the last 20 minutes the lowest version among the live nodes of its own cell was {{ $value }}, below what those gates need. During a data-plane rollout this is expected until the last node is done. Otherwise upgrade the node that is behind, or delete it if it is gone. 0 means the node has not joined its cell."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#agent-version-gates-held-by-the-cell"
 
       # Every server runs the build that signs (or the active cluster

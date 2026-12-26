@@ -443,9 +443,16 @@ Alert `SandboxdAgentVersionGatesHeldByCell`. A gateway or worker in a
 remote cell has kept one or more version gates off for an hour. Every
 server it reads through the cell link has those gates, but a live node
 of its own cell does not. The alert's value is the lowest version among
-the live nodes of the cell. `instance` names the node that keeps the
-gates off, not the node that is behind. Each node of the cell fires its
-own alert, one per node, not one per gate.
+the live nodes of the cell in the last 20 minutes. `instance` names the
+node that keeps the gates off, not the node that is behind. Each node of
+the cell fires its own alert, one per node, not one per gate.
+
+The alert looks at the last 20 minutes, not only this minute. So a node
+that is behind still counts while it leaves the cell and comes back. If
+the cell's lowest version reaches the gates' needs and stays there for
+15 minutes, and a gate is still off,
+[Agent version gate stuck off](#agent-version-gate-stuck-off) fires
+instead. For up to 5 minutes, both alerts can fire for the same gate.
 
 Most gates need every node of the cluster to be new enough. So one old
 node holds them off on every node of its cell. The series behind this
@@ -468,6 +475,13 @@ alert are listed under
 - **The node cannot join its cell.** The value is 0. A node that has just
   restarted keeps these gates off until it joins the other nodes of its
   cell.
+- **A node of the cell keeps leaving and coming back.** Its version is
+  the alert's value. In the log of the node in `instance`, look for
+  `cluster gossip member left` and `cluster gossip member joined` lines
+  that repeat for one `node_id`. Upgrade that node, or delete it. If a
+  gate is still off once that node is upgraded,
+  [Agent version gate stuck off](#agent-version-gate-stuck-off) fires 15
+  minutes later.
 
 A gate turns on by itself within seconds once its cause is gone, and the
 alert clears. Nothing needs a restart.

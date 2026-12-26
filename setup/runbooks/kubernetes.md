@@ -1747,8 +1747,8 @@ kubectl -n <namespace> logs <pod> > <pod>.log
 **What it means.** A gateway or worker pod of a remote cell has kept one
 or more version gates off for an hour. Every server it reads has them,
 but a live node of its own cell does not. The alert's value is the
-lowest version among the live nodes of the cell; 0 means the pod has not
-joined its cell. Each pod of the cell fires its own alert. It is the same
+lowest version among the live nodes of the cell in the last 20 minutes;
+0 means the pod has not joined its cell. Each pod of the cell fires its own alert. It is the same
 rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name
 and its runbook:
 [Agent version gates held by the cell](cluster-upgrades.md#agent-version-gates-held-by-the-cell).
