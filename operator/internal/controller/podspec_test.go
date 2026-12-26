@@ -126,6 +126,114 @@ func TestStampServer(t *testing.T) {
 	}
 }
 
+// TestServerPodNodeIDIsThePodName pins SB_NODE_ID to the pod's name, which
+// is the AerolNode's name, on every server pod the operator renders, in
+// every mode it renders one: a new cluster's first server and a joining
+// one, held for maintenance or not, with a Raft log claim or not, and in a
+// plain cluster, one with an external CA, a control-only cell, a
+// federation and a create policy, and with a template that sets
+// SB_NODE_ID itself. Something outside the operator relies on it: a router
+// that reads the servers' EndpointSlices maps each endpoint's targetRef, a
+// pod name, to the node id it routes to, with no lookup in between. The
+// restore pod is the one server pod with another name, and it is in none
+// of the servers' Services.
+func TestServerPodNodeIDIsThePodName(t *testing.T) {
+	withPolicy := testCluster()
+	withPolicy.Spec.Security.CreatePolicy = &corev1.LocalObjectReference{Name: "prod-create-policy"}
+	everything := federated(externalCACluster())
+	everything.Spec.Security.CreatePolicy = &corev1.LocalObjectReference{Name: "prod-create-policy"}
+	clusters := []struct {
+		name string
+		c    *v1.AerolCluster
+	}{
+		{"plain", testCluster()},
+		{"external CA", externalCACluster()},
+		{"control-only cell", controlOnlyCluster()},
+		{"federation", federated(testCluster())},
+		{"create policy", withPolicy},
+		{"federation, external CA and create policy", everything},
+	}
+	// ownID is a template that sets the node's id and name itself: the
+	// operator's values must replace them.
+	ownID := mustTemplate(t, TemplateServer)
+	agent := &ownID.Spec.Containers[containerIndex(ownID.Spec.Containers, AgentContainer)]
+	agent.Env = append(agent.Env, corev1.EnvVar{Name: "SB_NODE_ID", Value: "from-the-template"}, corev1.EnvVar{Name: "SB_NODE_NAME", Value: "from-the-template"})
+	templates := map[string]corev1.PodTemplateSpec{"the chart's template": mustTemplate(t, TemplateServer), "a template that sets SB_NODE_ID": ownID}
+
+	rendered := 0
+	for _, cl := range clusters {
+		for tname, tpl := range templates {
+			for _, server := range []int{0, 2} {
+				for _, maint := range []bool{false, true} {
+					for _, logPVC := range []string{"", "raftlog"} {
+						c := cl.c
+						n := node(ServerName(c.Name, server), v1.RoleServer, "", c.Spec.Zones[server])
+						in := StampInput{JoinURL: testJoinURL, JoinCA: testJoinCA, Cluster: c, Node: n, Namespace: c.Namespace,
+							Version: "v0.7.2", Bootstrap: server == 0, Maintenance: maint, PVC: PVCName(n.Name)}
+						if logPVC != "" {
+							in.LogPVC = logPVC + "-" + n.Name
+						}
+						mode := fmt.Sprintf("%s, %s, %s, maintenance %v, log claim %q", cl.name, tname, n.Name, maint, in.LogPVC)
+						pod, err := Stamp(tpl, in)
+						if err != nil {
+							t.Fatalf("%s: %v", mode, err)
+						}
+						rendered++
+						checkNodeIDIsPodName(t, mode, c, n, pod)
+					}
+				}
+			}
+		}
+	}
+	if want := len(clusters) * len(templates) * 2 * 2 * 2; rendered != want {
+		t.Fatalf("rendered %d server pods, want %d", rendered, want)
+	}
+
+	// The restore pod runs sandboxd restore for server 0 under its own
+	// name. It carries no server label, so no server EndpointSlice lists it.
+	restore, err := restorePod(restoreTemplate(t), restoreCluster(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restore.Name == ServerName("prod", 0) || restore.Labels[LabelComponent] == v1.RoleServer {
+		t.Fatalf("restore pod %s with component %q: a server Service would select it", restore.Name, restore.Labels[LabelComponent])
+	}
+}
+
+// checkNodeIDIsPodName checks one server pod: its name is the AerolNode's,
+// the servers' Services select it (so its name reaches their
+// EndpointSlices), and every container that sets SB_NODE_ID sets it to
+// that name, as a plain value. Setup passes the same id to sandboxd init.
+func checkNodeIDIsPodName(t *testing.T, mode string, c *v1.AerolCluster, n *v1.AerolNode, pod *corev1.Pod) {
+	t.Helper()
+	if pod.Name != n.Name || pod.Labels[LabelNode] != n.Name {
+		t.Fatalf("%s: pod %q, node label %q, want the AerolNode's name %q", mode, pod.Name, pod.Labels[LabelNode], n.Name)
+	}
+	if pod.Labels[LabelCluster] != c.Name || pod.Labels[LabelComponent] != v1.RoleServer {
+		t.Fatalf("%s: labels %v: the servers' Services would not select this pod", mode, pod.Labels)
+	}
+	agentSets := 0
+	for _, ctr := range slices.Concat(pod.Spec.InitContainers, pod.Spec.Containers) {
+		for _, e := range ctr.Env {
+			if e.Name != "SB_NODE_ID" {
+				continue
+			}
+			if e.Value != pod.Name || e.ValueFrom != nil {
+				t.Fatalf("%s: container %s has SB_NODE_ID %q (from %v), want the pod's name %q", mode, ctr.Name, e.Value, e.ValueFrom, pod.Name)
+			}
+			if ctr.Name == AgentContainer {
+				agentSets++
+			}
+		}
+		if ctr.Name == SetupContainer && !strings.Contains(strings.Join(ctr.Command, " "), "--node-id "+pod.Name+" ") {
+			t.Fatalf("%s: setup does not pass --node-id %s: %v", mode, pod.Name, ctr.Command)
+		}
+	}
+	if agentSets != 1 {
+		t.Fatalf("%s: the agent sets SB_NODE_ID %d times, want once", mode, agentSets)
+	}
+}
+
 func TestStampWorkerAndGateway(t *testing.T) {
 	c := testCluster()
 	pool := &c.Spec.WorkerPools[0]
