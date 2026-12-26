@@ -148,13 +148,15 @@ func (db DB) HasGroup(name string) bool {
 // readUsers reads the user file's name:x:uid:gid:gecos:home:shell lines as
 // glibc's files backend does (nss/fgetpwent_r.c): the fields after the gid
 // may be missing, and then the shell is "", which login runs as /bin/sh;
-// an id may have spaces before it (strtoul skips them). A line with more
-// than 7 fields names a shell that is not there, so it is skipped; so is
-// one whose ids are not numbers.
+// an id may have spaces before it (strtoul skips them). The shell is the
+// rest of the line, colons and all (pw_shell = line), so a line with more
+// than 7 fields is still a user, with a shell such as "/bin/bash:x"; it is
+// read that way, never skipped, or a user glibc sees would pass the check.
+// A line whose ids are not numbers is skipped.
 func readUsers(path string) ([]User, error) {
 	var out []User
 	err := eachLine(path, func(f []string) {
-		if len(f) < 4 || len(f) > 7 {
+		if len(f) < 4 {
 			return
 		}
 		uid, ok1 := parseID(f[2])
@@ -163,8 +165,8 @@ func readUsers(path string) ([]User, error) {
 			return
 		}
 		shell := ""
-		if len(f) == 7 {
-			shell = f[6]
+		if len(f) >= 7 {
+			shell = strings.Join(f[6:], ":")
 		}
 		out = append(out, User{Name: f[0], UID: uid, GID: gid, Shell: shell})
 	})

@@ -31,10 +31,11 @@ falseshell:x:2002:2002::/:/bin/false
 dockeruser:x:2003:2003::/:/usr/sbin/nologin
 wheelprimary:x:2004:10::/:/sbin/nologin
 quiet1000:x:3000:3000::/:/usr/sbin/nologin
+eightfields:x:2005:2005::/h:/bin/bash:x
 `
 	testGroups = `root:x:0:
 wheel:x:10:ec2-user
-sudo:x:27:ubuntu
+sudo:x:27:ubuntu,eightfields
 adm:x:4:syslog,ubuntu
 lxd:x:110:ubuntu
 docker:x:999:dockeruser
@@ -89,6 +90,10 @@ func TestCheckJailerUser(t *testing.T) {
 		{name: "the docker group", uid: 2003, gid: 2003, want: []string{"the user dockeruser, in the docker group"}},
 		{name: "wheel as the primary group", uid: 2004, gid: 2004, want: []string{"the user wheelprimary, in the wheel group"}},
 		{name: "the sudo group as the jailer's group", uid: 990, gid: 27, want: []string{"gid 27 is the sudo group"}},
+		// glibc reads a line of more than 7 fields as a user whose shell is
+		// the rest of the line; the reader before the shared rules refused
+		// it, and so does this one.
+		{name: "8 fields in sudo", uid: 2005, gid: 2005, want: []string{"the user eightfields, in the sudo group", "the user eightfields, with the login shell /bin/bash:x"}},
 		{name: "the admin group as the jailer's group", uid: 990, gid: 115, want: []string{"gid 115 is the admin group"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

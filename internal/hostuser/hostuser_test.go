@@ -77,7 +77,12 @@ func TestProblems(t *testing.T) {
 		{name: "a space before the gid puts it in docker", users: []string{"e:x:900: 999::/:/usr/sbin/nologin"}, groups: []string{"docker:x:999:"}, uid: 900, gid: 2000, want: []string{"e, in the docker group"}},
 		{name: "a group line with no member field", users: []string{"f:x:900:999::/:/usr/sbin/nologin"}, groups: []string{"docker:x: 999"}, uid: 900, gid: 2000, want: []string{"f, in the docker group"}},
 		{name: "nologin with a space after it", users: []string{"e:x:900:2000::/:/usr/sbin/nologin "}, uid: 900, gid: 2000},
-		{name: "8 fields: glibc's shell is not there", users: []string{"h:x:900:2000::/h:/bin/bash:x"}, uid: 900, gid: 2000},
+		// glibc's shell is the rest of the line, colons and all: a line with
+		// more than 7 fields is a user, never skipped.
+		{name: "8 fields: the shell is the rest of the line", users: []string{"h:x:900:2000::/h:/bin/bash:x"}, uid: 900, gid: 2000, want: []string{"h, with the login shell /bin/bash:x"}},
+		{name: "8 fields in sudo: the user is there", users: []string{"h:x:1000:1000::/h:/bin/bash:x"}, groups: []string{"sudo:x:27:h"}, uid: 1000, gid: 1000,
+			want: []string{"the user ubuntu, with the login shell /bin/bash", "uid 1000 is the user h, in the sudo group", "uid 1000 is the user h, with the login shell /bin/bash:x"}},
+		{name: "9 fields with nologin first is still a login shell", users: []string{"k:x:900:2000::/:/usr/sbin/nologin:a:b"}, uid: 900, gid: 2000, want: []string{"k, with the login shell /usr/sbin/nologin:a:b"}},
 		{name: "3 fields is no user", users: []string{"g:x:900"}, uid: 900, gid: 2000},
 		{name: "ids that are not numbers", users: []string{"n:x:nine:2000::/:/bin/sh", "m:x:900:-1::/:/bin/sh"}, uid: 900, gid: 2000},
 	} {
