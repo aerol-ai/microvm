@@ -188,8 +188,9 @@ func TestCellGenerationLeaderWakeAndHistory(t *testing.T) {
 // back, which -race reports. Each test below starts its loop with a short
 // tick, then at once writes the package value, as a test's cleanup does,
 // before anything syncs with the loop. Under -race, a loop that reads the
-// value in its goroutine fails with a race. Without -race, a loop that took
-// the later value (an hour) misses the wait.
+// value in its goroutine fails with a race. Then the test waits for the
+// loop's first pass, and makes a change only a tick picks up: a loop on
+// any other tick (the hour, or another loop's) misses the wait.
 
 // TestCellGenerationLoopReadsItsTickOnce: the leader's loop keeps the tick
 // it started with. With no leadership change to wake it, only that tick
@@ -205,17 +206,28 @@ func TestCellGenerationLoopReadsItsTickOnce(t *testing.T) {
 	waitForLeader(t, c, 10*time.Second)
 	first := waitCellGeneration(t, c, 10*time.Second)
 
-	// A loop of this test's own, on a short tick, in place of New's.
+	// A loop of this test's own, on a short tick, in place of New's, with
+	// its latch open, so its first pass closes it.
 	c.cellGen.stop()
+	c.cellGen.done.Store(false)
 	cellGenerationTick = 20 * time.Millisecond
 	c.startCellGenerationLoop()
 	cellGenerationTick = time.Hour
 
-	// Its first pass found the latch closed. Open it with a marker
-	// pending: the next tick names the history.
+	// Wait for that first pass, so the marker below is named by a tick
+	// and not by a first pass that ran late.
+	deadline := time.Now().Add(5 * time.Second)
+	for !c.cellGen.done.Load() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !c.cellGen.done.Load() {
+		t.Fatal("the loop's first pass did not close the latch")
+	}
+	// Open the latch with a marker pending: only the next tick names the
+	// history.
 	c.cellGen.marker.Store(&cellGenerationMarker{Nonce: genID('t'), CutIndex: c.fsm.currentVersion(), Reason: CellGenerationRestore})
 	c.cellGen.done.Store(false)
-	deadline := time.Now().Add(5 * time.Second)
+	deadline = time.Now().Add(5 * time.Second)
 	for c.cellGenerationMarkerPending() && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -244,13 +256,24 @@ func TestClusterSelfConfirmReadsItsTickOnce(t *testing.T) {
 	applyDenyLogAt(t, c.fsm, 5, genChangeCmd(genBoot(a)))
 	c.cellGen.marker.Store(&cellGenerationMarker{Nonce: "n", Reason: CellGenerationRestore})
 
+	cellGenerationUnconfirmedGauge.Set(0)
 	cellGenerationSelfConfirmTick = 20 * time.Millisecond
 	c.startCellGenerationSelfConfirm()
 	defer c.cellGenSelfStop()
 	cellGenerationSelfConfirmTick = time.Hour
 
-	c.cellGen.marker.Store(nil)
+	// Wait for the first pass (it publishes the hold the marker arms), so
+	// the id below is confirmed by a tick and not by a first pass that ran
+	// late.
 	deadline := time.Now().Add(2 * time.Second)
+	for cellGenerationUnconfirmedGauge.Value() != 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if cellGenerationUnconfirmedGauge.Value() != 1 {
+		t.Fatal("the self-confirm's first pass did not publish the hold")
+	}
+	c.cellGen.marker.Store(nil)
+	deadline = time.Now().Add(2 * time.Second)
 	for c.CellGeneration() != a && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
