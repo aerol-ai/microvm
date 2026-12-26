@@ -301,7 +301,7 @@ Every sandbox has a `statusReason`. It tells you why the sandbox is in its curre
 | `failover_disabled` | started | Its worker cannot freeze it alone, so its `failover.policy=recreate` was turned off (Kubernetes workers). It keeps running, but is not created again elsewhere if its worker dies. |
 | `ownership_lease_expired` | stopped | Its worker lost touch with the cluster, could not freeze it alone, and stopped it so it never runs beside a copy made elsewhere. Start it again once the worker is back. |
 
-A sandbox that you created or started yourself has no reason. Starting a sandbox clears the reason. `lastError` still holds the full message, such as `container exited with code 3`.
+A sandbox that you created or started yourself has no reason. Starting a sandbox clears the reason. `lastError` still holds the full message, such as `container exited with code 3`. Stopping a sandbox does not change `lastError` either. If the sandbox crashed, or was stopped with `ownership_lease_expired`, before you stopped it, `lastError` still holds that message, even when `statusReason` says `user_stop`.
 
 <Tabs syncKey="lang">
   <TabItem label="TypeScript">
