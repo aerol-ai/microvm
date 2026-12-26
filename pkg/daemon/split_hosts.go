@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"sync/atomic"
 
 	"google.golang.org/grpc/status"
 
@@ -35,6 +36,8 @@ type hostHelper interface {
 	SetHostLimits(ctx context.Context, kind rootdpb.HostKind, id string, l *rootdpb.HostLimits) error
 	HoldHost(kind rootdpb.HostKind, id string, pid int, ticks uint64) *rootclient.HostProcess
 	OpenHost(ctx context.Context, kind rootdpb.HostKind, id string, pid int, ticks uint64) (*rootclient.HostProcess, error)
+	// Info is the latest handshake's answer, if one succeeded.
+	Info() (rootclient.Info, bool)
 }
 
 // mountLender is the helper's loan of a WASM sandbox's mount points
@@ -47,11 +50,54 @@ type mountLender interface {
 // mode (pkg/isolate JailLauncher): the helper builds each group's jail and
 // runs its workerd; sandboxd keeps the group's servers and config in the
 // run folder the helper makes for it.
-type splitWorkerdLauncher struct{ h hostHelper }
+//
+// The config, so V8's --jitless, is this sandboxd's; the jail's seccomp
+// filter is the helper's. Each reads its own SB_ISOLATE_JITLESS, and a
+// restart of sandboxd alone does not restart the helper, so the two can
+// differ: then no group starts (modeMismatch).
+type splitWorkerdLauncher struct {
+	h hostHelper
+	// jitless is this sandboxd's SB_ISOLATE_JITLESS.
+	jitless bool
+	logger  *slog.Logger
+	// said is set once the mismatch is logged, so a warm pool's refills
+	// do not log it again each time.
+	said *atomic.Bool
+}
+
+// newSplitWorkerdLauncher is the launcher for this sandboxd's
+// SB_ISOLATE_JITLESS. A mismatch is logged now when the handshake is done
+// already; else at the first group start, which it refuses.
+func newSplitWorkerdLauncher(h hostHelper, jitless bool, logger *slog.Logger) splitWorkerdLauncher {
+	l := splitWorkerdLauncher{h: h, jitless: jitless, logger: logger, said: new(atomic.Bool)}
+	_ = l.modeMismatch()
+	return l
+}
+
+// modeMismatch is the error that refuses a group when the helper's
+// SB_ISOLATE_JITLESS is not this sandboxd's. A JIT workerd under the
+// jitless filter is killed at start; a jitless one under the JIT filter
+// runs without the filter jitless asks for. A helper that does not say
+// its setting (older than the field) is not refused: it cannot be checked.
+func (l splitWorkerdLauncher) modeMismatch() error {
+	info, ok := l.h.Info()
+	if !ok || info.IsolateJitless == nil || *info.IsolateJitless == l.jitless {
+		return nil
+	}
+	err := fmt.Errorf("isolate: the root helper has SB_ISOLATE_JITLESS=%v and sandboxd has %v; set both the same and restart both (systemctl restart aerolvm-rootd sandboxd). No V8 group starts until then",
+		*info.IsolateJitless, l.jitless)
+	if l.logger != nil && (l.said == nil || !l.said.Swap(true)) {
+		l.logger.Error(err.Error(), "helper_jitless", *info.IsolateJitless, "sandboxd_jitless", l.jitless)
+	}
+	return err
+}
 
 const workerdKind = rootdpb.HostKind_HOST_KIND_WORKERD
 
 func (l splitWorkerdLauncher) Prepare(ctx context.Context, group string) (string, error) {
+	if err := l.modeMismatch(); err != nil {
+		return "", err
+	}
 	run, err := l.h.PrepareHost(ctx, workerdKind, group)
 	if errors.Is(err, rootclient.ErrBusy) {
 		// The helper keeps as many V8 jails as it may
@@ -69,6 +115,9 @@ func (l splitWorkerdLauncher) Prepare(ctx context.Context, group string) (string
 }
 
 func (l splitWorkerdLauncher) Start(ctx context.Context, group string, lim pkgisolate.Limits) (hostproc.Process, error) {
+	if err := l.modeMismatch(); err != nil {
+		return nil, err
+	}
 	resp, err := l.h.SpawnHost(ctx, &rootdpb.SpawnHostRequest{Kind: workerdKind, Id: group, Limits: hostLimits(lim)})
 	if err != nil {
 		return nil, err

@@ -370,6 +370,15 @@ message VersionResponse {
   // (Unimplemented), so the agent sends host_mac only when this is set,
   // and to an older helper sends the request without it.
   bool tap_host_mac = 7;
+  // The helper's SB_ISOLATE_JITLESS, which picks each V8 jail's seccomp
+  // filter: set by a helper that starts workerd hosts, from the release
+  // that added this field. The agent writes --jitless into each group's
+  // config from its own SB_ISOLATE_JITLESS, and starts a group only when
+  // the two agree: under the jitless filter a JIT workerd is killed, and
+  // under the JIT filter a jitless workerd runs without the strict filter
+  // jitless asks for. Unset by an older helper, and by one that starts no
+  // workerd: the agent cannot check then.
+  optional bool isolate_jitless = 8;
 }
 
 message EnsureHostRequest {}

@@ -595,9 +595,18 @@ type VersionResponse struct {
 	// older helper refuses any request with a field it does not know
 	// (Unimplemented), so the agent sends host_mac only when this is set,
 	// and to an older helper sends the request without it.
-	TapHostMac    bool `protobuf:"varint,7,opt,name=tap_host_mac,json=tapHostMac,proto3" json:"tap_host_mac,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	TapHostMac bool `protobuf:"varint,7,opt,name=tap_host_mac,json=tapHostMac,proto3" json:"tap_host_mac,omitempty"`
+	// The helper's SB_ISOLATE_JITLESS, which picks each V8 jail's seccomp
+	// filter: set by a helper that starts workerd hosts, from the release
+	// that added this field. The agent writes --jitless into each group's
+	// config from its own SB_ISOLATE_JITLESS, and starts a group only when
+	// the two agree: under the jitless filter a JIT workerd is killed, and
+	// under the JIT filter a jitless workerd runs without the strict filter
+	// jitless asks for. Unset by an older helper, and by one that starts no
+	// workerd: the agent cannot check then.
+	IsolateJitless *bool `protobuf:"varint,8,opt,name=isolate_jitless,json=isolateJitless,proto3,oneof" json:"isolate_jitless,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *VersionResponse) Reset() {
@@ -675,6 +684,13 @@ func (x *VersionResponse) GetCgroupParent() string {
 func (x *VersionResponse) GetTapHostMac() bool {
 	if x != nil {
 		return x.TapHostMac
+	}
+	return false
+}
+
+func (x *VersionResponse) GetIsolateJitless() bool {
+	if x != nil && x.IsolateJitless != nil {
+		return *x.IsolateJitless
 	}
 	return false
 }
@@ -6123,7 +6139,7 @@ const file_rootd_proto_rawDesc = "" +
 	"\vrootd.proto\x12\x10aerolvm.rootd.v1\"R\n" +
 	"\x0eVersionRequest\x12#\n" +
 	"\ragent_version\x18\x01 \x01(\tR\fagentVersion\x12\x1b\n" +
-	"\tagent_api\x18\x02 \x01(\rR\bagentApi\"\xf0\x01\n" +
+	"\tagent_api\x18\x02 \x01(\rR\bagentApi\"\xb2\x02\n" +
 	"\x0fVersionResponse\x12%\n" +
 	"\x0ehelper_version\x18\x01 \x01(\tR\rhelperVersion\x12\x10\n" +
 	"\x03api\x18\x02 \x01(\rR\x03api\x12\x1a\n" +
@@ -6132,8 +6148,10 @@ const file_rootd_proto_rawDesc = "" +
 	"\x05hosts\x18\x05 \x03(\tR\x05hosts\x12(\n" +
 	"\rcgroup_parent\x18\x06 \x01(\tH\x00R\fcgroupParent\x88\x01\x01\x12 \n" +
 	"\ftap_host_mac\x18\a \x01(\bR\n" +
-	"tapHostMacB\x10\n" +
-	"\x0e_cgroup_parent\"\x13\n" +
+	"tapHostMac\x12,\n" +
+	"\x0fisolate_jitless\x18\b \x01(\bH\x01R\x0eisolateJitless\x88\x01\x01B\x10\n" +
+	"\x0e_cgroup_parentB\x12\n" +
+	"\x10_isolate_jitless\"\x13\n" +
 	"\x11EnsureHostRequest\"\xae\x01\n" +
 	"\x12EnsureHostResponse\x12(\n" +
 	"\x10ipv6_fence_error\x18\x01 \x01(\tR\x0eipv6FenceError\x12-\n" +

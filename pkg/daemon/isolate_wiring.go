@@ -31,7 +31,7 @@ func wireIsolateRuntime(ctx context.Context, cfg config.Config, logger *slog.Log
 	if hosts != nil {
 		// The helper builds the jail's base tree on its first group, from
 		// its own settings, and refuses an unjailed group.
-		isoCfg.Launcher = splitWorkerdLauncher{h: hosts}
+		isoCfg.Launcher = newSplitWorkerdLauncher(hosts, cfg.IsolateJitless, logger)
 	} else if cfg.IsolateUseJail {
 		// Bootstrap belongs at daemon start: a jail that cannot be realized
 		// here must fail boot, not the first tenant's create. The base tree

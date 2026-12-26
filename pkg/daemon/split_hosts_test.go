@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"net/http"
 	"os"
@@ -36,9 +37,18 @@ type fakeHostHelper struct {
 	hosts []*rootdpb.RunningHost
 	err   error
 	held  *rootclient.HostProcess
+	info  *rootclient.Info
 }
 
 func (f *fakeHostHelper) note(c string) { f.calls = append(f.calls, c) }
+
+// Info is the handshake's answer: none until info is set.
+func (f *fakeHostHelper) Info() (rootclient.Info, bool) {
+	if f.info == nil {
+		return rootclient.Info{}, false
+	}
+	return *f.info, true
+}
 
 func (f *fakeHostHelper) PrepareHost(_ context.Context, kind rootdpb.HostKind, id string) (string, error) {
 	f.note("prepare " + rootdpb.HostKindName(kind) + " " + id)
@@ -192,22 +202,82 @@ func TestHostLimitsOnTheWire(t *testing.T) {
 	}
 }
 
+// TestSplitWorkerdLauncherHoldsTheV8Mode: the helper's SB_ISOLATE_JITLESS
+// picks the jail's filter, and this sandboxd's the config's --jitless. When
+// the helper says another mode, no group is prepared or started, the error
+// names both settings and the fix, and ERROR is logged once, at boot when
+// the handshake is done. A helper that does not say its mode, or no
+// handshake yet, is not refused.
+func TestSplitWorkerdLauncherHoldsTheV8Mode(t *testing.T) {
+	on, off := true, false
+	for _, tc := range []struct {
+		name     string
+		helper   *rootclient.Info
+		sandboxd bool
+		refused  bool
+	}{
+		{"both jitless", &rootclient.Info{IsolateJitless: &on}, true, false},
+		{"both JIT", &rootclient.Info{IsolateJitless: &off}, false, false},
+		{"the helper jitless, sandboxd JIT", &rootclient.Info{IsolateJitless: &on}, false, true},
+		{"the helper JIT, sandboxd jitless", &rootclient.Info{IsolateJitless: &off}, true, true},
+		{"a helper that does not say", &rootclient.Info{}, true, false},
+		{"no handshake yet", nil, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeHostHelper{info: tc.helper, resp: &rootdpb.SpawnHostResponse{Pid: 7}}
+			var logs strings.Builder
+			l := newSplitWorkerdLauncher(f, tc.sandboxd, slog.New(slog.NewTextHandler(&logs, nil)))
+			if tc.refused != strings.Contains(logs.String(), "level=ERROR") {
+				t.Fatalf("boot log %q, want an ERROR: %v", logs.String(), tc.refused)
+			}
+			_, perr := l.Prepare(context.Background(), "g")
+			_, serr := l.Start(context.Background(), "g", pkgisolate.Limits{})
+			if !tc.refused {
+				if perr != nil || serr != nil || !slices.Contains(f.calls, "prepare workerd g") {
+					t.Fatalf("prepare %v, start %v, calls %v", perr, serr, f.calls)
+				}
+				return
+			}
+			for _, err := range []error{perr, serr} {
+				if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("SB_ISOLATE_JITLESS=%v and sandboxd has %v", !tc.sandboxd, tc.sandboxd)) ||
+					!strings.Contains(err.Error(), "systemctl restart aerolvm-rootd sandboxd") {
+					t.Fatalf("refusal %v", err)
+				}
+			}
+			if len(f.calls) != 0 {
+				t.Fatalf("the helper was asked %v", f.calls)
+			}
+			if n := strings.Count(logs.String(), "level=ERROR"); n != 1 {
+				t.Fatalf("logged %d times: %s", n, logs.String())
+			}
+		})
+	}
+}
+
 // TestWireIsolateRuntimeSplit: in privilege mode split the V8 driver gets
 // the helper as its jail launcher, and boot builds no jail base and needs
 // no root: the helper does both.
 func TestWireIsolateRuntimeSplit(t *testing.T) {
 	st := openTestStore(t)
 	svc := service.New(config.Config{EnableIsolate: true}, testLogger(), st, nil, nil, nil, nil, nil, nil)
-	f := &fakeHostHelper{}
+	// The helper said it runs the JIT filter; this sandboxd is jitless.
+	helperJIT := false
+	f := &fakeHostHelper{info: &rootclient.Info{IsolateJitless: &helperJIT}}
+	var logs strings.Builder
 	driver, err := wireIsolateRuntime(context.Background(), config.Config{
 		IsolateWorkerdPath:      "/nonexistent/workerd",
 		IsolateRunDir:           t.TempDir(),
 		IsolateUseJail:          true,
 		IsolateJailChrootBase:   "/nonexistent/jail",
 		IsolateGroupGranularity: config.IsolateGroupPerTenant,
-	}, testLogger(), svc, f)
+		IsolateJitless:          true,
+	}, slog.New(slog.NewTextHandler(&logs, nil)), svc, f)
 	if err != nil || driver == nil {
 		t.Fatalf("wireIsolateRuntime in split = %v, %v", driver, err)
+	}
+	// Boot says the mismatch, with this sandboxd's own setting.
+	if !strings.Contains(logs.String(), "level=ERROR") || !strings.Contains(logs.String(), "SB_ISOLATE_JITLESS=false and sandboxd has true") {
+		t.Fatalf("boot did not say the helper's other V8 mode: %s", logs.String())
 	}
 	// Boot adoption asked the helper what it holds; nothing was jailed here.
 	if !slices.Contains(f.calls, "list") {

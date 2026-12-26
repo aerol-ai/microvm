@@ -263,6 +263,22 @@ func hostsRig(t *testing.T) (*rig, *fakeHostKernel, *fakeLauncher) {
 	return r, kernel, l
 }
 
+// TestHostsVersionSaysJitless: a helper with SB_ISOLATE_JITLESS=true says
+// so in Version.
+func TestHostsVersionSaysJitless(t *testing.T) {
+	kernel, l := newFakeHostKernel(), newFakeLauncher()
+	r := newRig(t, func(c *Config, o *Options) {
+		c.Hosts = testHostsConfig(t)
+		c.Hosts.Workerd.Jail.Jitless = true
+		o.HostKernel = kernel
+		o.hostLaunchers = map[rootpolicy.HostKind]hostLauncher{rootpolicy.HostWorkerd: l}
+	})
+	resp, err := hostClient(r).Version(callCtx(t), &rootdpb.VersionRequest{})
+	if err != nil || resp.IsolateJitless == nil || !*resp.IsolateJitless {
+		t.Fatalf("isolate_jitless %v (%v), want true", resp.IsolateJitless, err)
+	}
+}
+
 // testHostsConfig names the workerd kind, as ConfigFromEnv does with
 // SB_ENABLE_ISOLATE: settings the server checks, never used to start one.
 func testHostsConfig(t testing.TB) HostsConfig {
@@ -296,12 +312,16 @@ func TestHostsVersionListsKinds(t *testing.T) {
 	if !slices.Equal(resp.GetHosts(), []string{"workerd"}) {
 		t.Fatalf("hosts %v, want [workerd]", resp.GetHosts())
 	}
-	// A helper whose settings name no kind lists none, and answers each
-	// host call as one it lacks.
+	// It says its V8 mode, so the agent can check its own against it.
+	if resp.IsolateJitless == nil || *resp.IsolateJitless {
+		t.Fatalf("isolate_jitless %v, want false", resp.IsolateJitless)
+	}
+	// A helper whose settings name no kind lists none, says no V8 mode,
+	// and answers each host call as one it lacks.
 	plain := newRig(t, nil)
 	resp, err = hostClient(plain).Version(callCtx(t), &rootdpb.VersionRequest{})
-	if err != nil || len(resp.GetHosts()) != 0 {
-		t.Fatalf("plain helper hosts %v (%v)", resp.GetHosts(), err)
+	if err != nil || len(resp.GetHosts()) != 0 || resp.IsolateJitless != nil {
+		t.Fatalf("plain helper hosts %v, isolate_jitless %v (%v)", resp.GetHosts(), resp.IsolateJitless, err)
 	}
 	c := hostClient(plain)
 	for name, call := range map[string]func() error{

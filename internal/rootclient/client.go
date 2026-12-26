@@ -131,6 +131,10 @@ type Info struct {
 	// TapHostMAC: the helper reads EnsureTapRequest.host_mac. False from a
 	// helper older than the field, which refuses a request that sets it.
 	TapHostMAC bool
+	// IsolateJitless is the helper's SB_ISOLATE_JITLESS, which picks each
+	// V8 jail's seccomp filter; nil from a helper that starts no workerd,
+	// or one older than the field.
+	IsolateJitless *bool
 }
 
 // HasHost reports whether the helper serves host kind k.
@@ -147,7 +151,7 @@ func (i Info) HasPart(part string) bool { return slices.Contains(i.Parts, part) 
 
 func infoOf(resp *rootdpb.VersionResponse) Info {
 	return Info{HelperVersion: resp.GetHelperVersion(), API: resp.GetApi(), Features: resp.GetFeatures(), Parts: resp.GetParts(),
-		Hosts: resp.GetHosts(), CgroupParent: resp.GetCgroupParent(), TapHostMAC: resp.GetTapHostMac()}
+		Hosts: resp.GetHosts(), CgroupParent: resp.GetCgroupParent(), TapHostMAC: resp.GetTapHostMac(), IsolateJitless: resp.IsolateJitless}
 }
 
 // UnsupportedError is a call or a helper this agent cannot use.

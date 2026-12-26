@@ -270,7 +270,9 @@ Bundles stored in a registry, so that any worker can fetch them, are planned.
 
 V8 turns busy JavaScript into machine code while it runs. This is its JIT (just-in-time) compiler. To do it, V8 must make memory that it wrote executable. A bug in V8 most often becomes an attack in exactly that step. Jitless mode turns the compiler off.
 
-The server operator sets `SB_ISOLATE_JITLESS=true` in `/etc/sandboxd/sandboxd.env` and restarts `sandboxd`. On Kubernetes, put it in `worker.extraEnv`. In [privilege mode split](/enterprise/privilege-mode/), the server and the root helper read the same settings, and both need it: the server tells workerd to run without the JIT, and the helper picks the stricter jail filter.
+The server operator sets `SB_ISOLATE_JITLESS=true` in `/etc/sandboxd/sandboxd.env` and restarts `sandboxd`. On Kubernetes, put it in `worker.extraEnv`. In [privilege mode split](/enterprise/privilege-mode/), the server and the root helper read the same settings, and both need it: the server tells workerd to run without the JIT, and the helper picks the stricter jail filter. Restart both after a change: `systemctl restart aerolvm-rootd sandboxd`. A restart of `sandboxd` alone leaves the helper on its old setting. When the two differ, the server logs an error that names both settings, and starts no isolate group until they match.
+
+A switch, either way, reaches every isolate group at the restart. A group that was running stops, and its sandboxes start a fresh isolate on their next request, so they lose what they held in memory.
 
 In jitless mode:
 
