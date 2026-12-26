@@ -64,6 +64,14 @@ import (
 // to prove it still owns: it is frozen until the control plane answers.
 var ErrOwnershipFenced = errors.New("cluster: this node cannot reach the control plane to confirm it still owns the sandbox; it is paused until it can")
 
+// ErrCreateEndedBeforeOwnershipRead marks a recreate-policy create whose own
+// context ended (its client went away, or its create timeout ran out) while
+// it waited for an ownership read. It always wraps that context's error. It
+// is the create's end, not the control plane's, so it is never
+// ErrOwnershipFenced; the API answers it as the create handlers answer a
+// create's own end (apihttp.Classify), not with the catch-all's logged 400.
+var ErrCreateEndedBeforeOwnershipRead = errors.New("the create ended while it waited for an ownership read")
+
 // ownershipFencedSandboxes is the number of sandboxes this node holds fenced.
 var ownershipFencedSandboxes = expvar.NewInt("aerolvm_cluster_ownership_fenced_sandboxes")
 
@@ -95,7 +103,7 @@ type ownershipLease struct {
 	// freeze or thaw runtime instances. Lock order: actionMu, then a
 	// sandbox's lifecycle lock (enforceOwnershipLease takes them in that
 	// order). So nothing that holds a lifecycle lock may take actionMu:
-	// readOwnership, requireFreshOwnership and persistSandboxCreate all do.
+	// readOwnershipNow, requireFreshOwnership and persistSandboxCreate all do.
 	actionMu sync.Mutex
 
 	// owned is what the last successful authoritative read proved, per
@@ -125,6 +133,12 @@ type ownershipLease struct {
 	// a create whose placement moved to another node (or another lifetime)
 	// while it ran, even on a read recent enough to need no new one.
 	startingSeen map[string]cluster.Placement
+	// readWaits are the creates that found no recent read and wait on
+	// actionMu to send their own (requireFreshOwnershipWithin). Every read
+	// carries their ids and gives each its answer, so a burst of creates
+	// on a node with no recent read costs one read, not one each in turn,
+	// and each create still gets the leader's answer for its own sandbox.
+	readWaits map[*readWait]struct{}
 
 	// leaseProven is, for each local sandbox its pod lease stopped, the
 	// last read that proved this node still owns that lifetime of it; a
@@ -283,7 +297,7 @@ func (s *Service) StartOwnershipLease(ctx context.Context) {
 		go s.runPodOwnershipReads(ctx)
 	} else {
 		s.startPeriodic(ctx, probe, probe, func(c context.Context) {
-			_ = s.confirmOwnership(c, time.Now())
+			_ = s.confirmOwnershipNow(c)
 		})
 	}
 	s.startPeriodic(ctx, check, lease, func(c context.Context) {
@@ -355,47 +369,79 @@ func (s *Service) unfenceLocked(id string) {
 	ownershipFencedSandboxes.Set(int64(len(s.ownership.fenced)))
 }
 
-// confirmOwnership is one authoritative read, sent at sent. On success the
-// lease runs from sent, and every fenced sandbox whose placement proves this
-// node still owns it is thawed.
-func (s *Service) confirmOwnership(ctx context.Context, sent time.Time) error {
-	_, err := s.readOwnership(ctx, sent)
+// confirmOwnershipNow is one authoritative read, sent now (readOwnershipNow).
+// On success the lease runs from its send, and every fenced sandbox whose
+// placement proves this node still owns it is thawed.
+func (s *Service) confirmOwnershipNow(ctx context.Context) error {
+	_, _, err := s.readOwnershipNow(ctx)
 	return err
 }
 
-// readOwnership is confirmOwnership that also returns what the leader
-// answered. extra names sandboxes with no row yet that the read must cover
-// too (requireFreshOwnership), so their placements are in the answer.
+// readOwnershipNow is one authoritative read, with sent taken once
+// actionMu is held, and returned with whether a read went out
+// (readOwnershipLocked). That is still before the read goes out, so the
+// lease it proves is safe; and a read that waited behind a slow one
+// answers the creates it carries with its real age, so they take its
+// answer rather than send one each (readOwnershipFor). With no lease,
+// sent is the time of the call.
 //
-// A node with no recreate-policy sandbox has nothing to read, so it sends
-// no read, and then nothing is proven: the lease is not renewed and the
-// file's read time stays where it was (V3). Renewing it anyway let a late
-// create on an idle node, cut off from the servers, start on a lease the
-// leader never saw, while the leader recreated the sandbox elsewhere. Such
-// a node's lease runs out, which fences nothing until it has a
-// recreate-policy sandbox, and that sandbox's create reads first. While
-// that create runs, every read covers it (starting), so the lease moves
-// with each read the leader answers, not only once the row exists.
-func (s *Service) readOwnership(ctx context.Context, sent time.Time, extra ...string) (map[string]cluster.Placement, error) {
-	placements, _, err := s.readOwnershipSent(ctx, sent, extra...)
-	return placements, err
-}
-
-// readOwnershipSent is readOwnership that also reports whether a read went
-// out: false when there was nothing to read, which proves nothing (V3): no
-// local sandbox to read (with the owner cache on, the default on a worker,
-// a read covers every live sandbox; without it, the recreate-policy ones),
-// none starting, no extra. The pod read loop counts those
-// (ownershipReadsSkipped).
-func (s *Service) readOwnershipSent(ctx context.Context, sent time.Time, extra ...string) (map[string]cluster.Placement, bool, error) {
+// It and readOwnershipFor are the only ways production code reads. The
+// seams that take sent from the caller, so a test can step the clock,
+// live in ownership_lease_seams_test.go, where no production file can call
+// them: a send time taken before the lock counts the wait behind another
+// read as the read's age (review of #2361, P3-A).
+func (s *Service) readOwnershipNow(ctx context.Context) (sent time.Time, read bool, err error) {
 	if !s.ownershipLeaseApplies() {
-		return nil, false, nil
+		return time.Now(), false, nil
 	}
 	s.ownership.actionMu.Lock()
 	defer s.ownership.actionMu.Unlock()
+	sent = time.Now()
+	_, read, err = s.readOwnershipLocked(ctx, sent)
+	return sent, read, err
+}
+
+// errOwnershipLocalList marks a read that never went out because this node
+// could not list its own sandboxes (the store): a local fault, not the
+// control plane's. It proves nothing, like a read the leader did not
+// answer.
+var errOwnershipLocalList = errors.New("ownership read: could not list this node's sandboxes, so no read went out")
+
+// ownershipReadLocalErrors counts those reads. They are not in
+// ownershipReadFailures, which counts reads the leader did not answer.
+var ownershipReadLocalErrors = expvar.NewInt("aerolvm_cluster_ownership_read_local_errors_total")
+
+// readOwnershipLocked is one authoritative read, sent at sent, with
+// actionMu held. It returns what the leader answered and whether a read
+// went out. extra names sandboxes with no row yet that the read must cover
+// too (readOwnershipFor), so their placements are in the answer.
+//
+// It reports false when there was nothing to read, which proves nothing
+// (V3): no local sandbox to read (with the owner cache on, the default on
+// a worker, a read covers every live sandbox; without it, the
+// recreate-policy ones), none starting, no extra, no create waiting. The
+// pod read loop counts those (ownershipReadsSkipped). Renewing the lease
+// anyway let a late create on an idle node, cut off from the servers,
+// start on a lease the leader never saw, while the leader recreated the
+// sandbox elsewhere. Such a node's lease runs out, which fences nothing
+// until it has a recreate-policy sandbox, and that sandbox's create reads
+// first. While that create runs, every read covers it (starting), so the
+// lease moves with each read the leader answers, not only once the row
+// exists.
+func (s *Service) readOwnershipLocked(ctx context.Context, sent time.Time, extra ...string) (map[string]cluster.Placement, bool, error) {
+	ctx, cancel := s.sharedReadContext(ctx)
+	defer cancel()
 	live, err := s.localLiveSandboxes(ctx)
 	if err != nil {
-		return nil, false, err
+		if ctx.Err() != nil {
+			// The caller gave up (shutdown, or its own bound): not a fault.
+			return nil, false, err
+		}
+		ownershipReadLocalErrors.Add(1)
+		if s.logger != nil {
+			s.logger.Debug("cluster: ownership lease read could not list this node's sandboxes", "error", err)
+		}
+		return nil, false, fmt.Errorf("%w: %w", errOwnershipLocalList, err)
 	}
 	rows := recreateSandboxes(live)
 	// The lease itself needs only the recreate-policy sandboxes: no other
@@ -425,6 +471,10 @@ func (s *Service) readOwnershipSent(ctx context.Context, sent time.Time, extra .
 	for _, id := range extra {
 		add(id)
 	}
+	waits := s.openReadWaits()
+	for _, w := range waits {
+		add(w.id)
+	}
 	// proven: a read went out and the leader answered it.
 	proven := len(ids) > 0
 	var placements map[string]cluster.Placement
@@ -435,9 +485,11 @@ func (s *Service) readOwnershipSent(ctx context.Context, sent time.Time, extra .
 			if s.logger != nil {
 				s.logger.Debug("cluster: ownership lease read failed", "sandboxes", len(ids), "error", err)
 			}
+			s.answerReadWaits(waits, sent, nil, err)
 			return nil, true, err
 		}
 		s.noteStartingPlacements(starting, placements)
+		s.answerReadWaits(waits, sent, placements, nil)
 	}
 
 	self := strings.TrimSpace(c.SelfNodeID())
@@ -621,20 +673,156 @@ func (s *Service) requireFreshOwnershipWithin(ctx context.Context, id, incarnati
 		}
 		return nil
 	}
-	// Bounded like the lease's own reads: it holds the lease's action lock,
-	// which the next lease read waits on.
-	rctx, cancel := context.WithTimeout(ctx, s.ownershipReadTimeout())
-	defer cancel()
-	placements, err := s.readOwnership(rctx, time.Now(), id)
+	// Registered before it waits on the action lock, so a read that takes
+	// its ids after this carries this one too (readOwnershipFor).
+	w, unregister := s.waitForRead(id)
+	defer unregister()
+	// The read it sends is bounded on its own (sharedReadContext), so the
+	// wait is bounded by the reads ahead of it on the action lock.
+	p, ok, err := s.readOwnershipFor(ctx, within, w)
 	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			// Its own end, not the leader's: never a start.
+			return fmt.Errorf("start a failover.policy=recreate sandbox: %w: %w", ErrCreateEndedBeforeOwnershipRead, cerr)
+		}
 		return fmt.Errorf("start a failover.policy=recreate sandbox: this node has no recent ownership read and a new one failed (%v): %w", err, ErrOwnershipFenced)
 	}
-	p, ok := placements[id]
 	if !placementGivesStart(p, ok, self, incarnation) {
 		return fmt.Errorf("start a failover.policy=recreate sandbox: the leader does not give %s to this node (owner %q, state %q): %w",
 			id, strings.TrimSpace(p.OwnerNodeID), p.State, ErrOwnershipFenced)
 	}
 	return nil
+}
+
+// readWait is one create that found no recent read and waits for one that
+// carries its sandbox (ownership.readWaits). The read that took its id sets
+// the rest, under ownership.mu.
+type readWait struct {
+	id       string
+	answered bool
+	sent     time.Time         // when the read that answered it went out
+	p        cluster.Placement // the leader's answer for id
+	ok       bool              // the answer named id
+	err      error             // that read failed
+}
+
+// waitForRead registers a create's id for the reads to come. The func it
+// returns removes it again: defer it, so every exit does.
+func (s *Service) waitForRead(id string) (*readWait, func()) {
+	w := &readWait{id: id}
+	s.ownership.mu.Lock()
+	if s.ownership.readWaits == nil {
+		s.ownership.readWaits = make(map[*readWait]struct{})
+	}
+	s.ownership.readWaits[w] = struct{}{}
+	s.ownership.mu.Unlock()
+	return w, func() {
+		s.ownership.mu.Lock()
+		delete(s.ownership.readWaits, w)
+		s.ownership.mu.Unlock()
+	}
+}
+
+// openReadWaits is the registered creates no read has answered yet. A read
+// takes them once it holds actionMu, with its other ids, and answers just
+// those (answerReadWaits): a create that registers after that is not in
+// the read and gets no answer from it.
+func (s *Service) openReadWaits() []*readWait {
+	s.ownership.mu.Lock()
+	defer s.ownership.mu.Unlock()
+	out := make([]*readWait, 0, len(s.ownership.readWaits))
+	for w := range s.ownership.readWaits {
+		if !w.answered {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// answerReadWaits gives each of waits the outcome of the read that carried
+// it, sent at sent: the leader's answer for its id, or the read's error.
+func (s *Service) answerReadWaits(waits []*readWait, sent time.Time, placements map[string]cluster.Placement, err error) {
+	if len(waits) == 0 {
+		return
+	}
+	s.ownership.mu.Lock()
+	defer s.ownership.mu.Unlock()
+	for _, w := range waits {
+		w.answered, w.sent, w.err = true, sent, err
+		w.p, w.ok = placements[w.id]
+	}
+}
+
+// readOwnershipFor is a create's own read (requireFreshOwnershipWithin),
+// for w, registered before it waited on actionMu. If a read that carried
+// w's id ran meanwhile, its answer is w's: within the bound it sends none,
+// and if that read failed it fails too, at once, not after a timeout of its
+// own. Otherwise (w registered after the read in flight took its ids, or
+// that answer is older than within) it sends one, and that read also
+// answers every create still waiting. So a burst of creates on a node with
+// no recent read costs one read, and one more for those that came while it
+// was out, not one each in turn; and each create still needs the leader's
+// answer for its own sandbox, as before.
+//
+// Its read is sent once the lock is held, so its age is its own and not
+// the wait behind other reads, and the answer counts only if it came back
+// within the bound of that send. The read runs on its own context
+// (sharedReadContext): a create whose own context ends while the read is
+// out lets it finish for the creates it carries, then returns its own
+// context's error.
+func (s *Service) readOwnershipFor(ctx context.Context, within time.Duration, w *readWait) (cluster.Placement, bool, error) {
+	s.ownership.actionMu.Lock()
+	defer s.ownership.actionMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		// It ran out while it waited: no read for a create that is gone.
+		return cluster.Placement{}, false, err
+	}
+	s.ownership.mu.Lock()
+	a := *w
+	s.ownership.mu.Unlock()
+	if a.answered && (a.err != nil || time.Since(a.sent) <= within) {
+		return a.p, a.ok, a.err
+	}
+	sent := time.Now()
+	placements, _, err := s.readOwnershipLocked(ctx, sent, w.id)
+	if cerr := ctx.Err(); cerr != nil {
+		return cluster.Placement{}, false, cerr
+	}
+	if err != nil {
+		return cluster.Placement{}, false, err
+	}
+	if age := time.Since(sent); age > within {
+		return cluster.Placement{}, false, fmt.Errorf("the ownership read came back %v after it was sent, past the %v a start may take", age.Round(time.Millisecond), within)
+	}
+	p, ok := placements[w.id]
+	return p, ok, nil
+}
+
+// sharedReadContext is the context one ownership read runs on, from the
+// list of local sandboxes to the thaws its answer allows. It keeps ctx's
+// values but not its end: the read answers every create it carries
+// (answerReadWaits), and its answer moves the lease for all of them, so
+// one caller that gives up (a create's client, a create's budget, a loop's
+// tick) must not fail it for the rest. It has its own timeout instead,
+// ownershipReadTimeout from just before the send, so actionMu is held no
+// longer than before, and a timeout means the leader was slow, which is
+// true for everyone it answers. Shutdown still ends it: the daemon's
+// context (ownership.base, set by StartOwnershipLease before the API
+// serves). With no such context (a test that never started the lease) it
+// keeps ctx's end.
+func (s *Service) sharedReadContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	s.ownership.mu.Lock()
+	base := s.ownership.base
+	s.ownership.mu.Unlock()
+	if base == nil {
+		return context.WithTimeout(ctx, s.ownershipReadTimeout())
+	}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.ownershipReadTimeout())
+	stop := context.AfterFunc(base, cancel)
+	return rctx, func() {
+		stop()
+		cancel()
+	}
 }
 
 // ownershipReadTimeout bounds one authoritative read: lease/5 on a
@@ -688,7 +876,7 @@ func placementGivesStart(p cluster.Placement, ok bool, self, incarnation string)
 //
 // On success the create is counted as starting until done is called (the
 // caller defers it, so it runs after the row is written or the create
-// failed): every lease read covers it meanwhile (readOwnership). done is
+// failed): every lease read covers it meanwhile (readOwnershipLocked). done is
 // never nil.
 func (s *Service) requireOwnershipToStart(ctx context.Context, id, incarnation string, failover *models.Failover) (done func(), err error) {
 	if failover == nil || !failover.ShouldRecreate() || !s.ownershipLeaseApplies() {

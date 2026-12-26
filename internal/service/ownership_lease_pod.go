@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"expvar"
 	"log/slog"
 	"math/rand/v2"
@@ -113,14 +114,14 @@ func nextPodRead(sent, done time.Time, err error, every, retry time.Duration, ji
 
 // ownershipReadsSkipped counts a pod-mode worker's cadence reads that had
 // nothing to send: no local sandbox to read and no create in flight
-// (readOwnershipSent). Such a read proves nothing and moves no lease (V3).
+// (readOwnershipLocked). Such a read proves nothing and moves no lease (V3).
 // The v0.8.0 pod rehearsal could not tell a read that never went out from
 // one that was lost; this tells them apart.
 var ownershipReadsSkipped = expvar.NewInt("aerolvm_cluster_ownership_reads_skipped_total")
 
 // podReadWarnEvery is how often a run of failed pod-mode reads is logged
 // at WARN: its first failure, then at most this often. The others stay at
-// DEBUG (readOwnership), as a failure every lease/15 would flood the log.
+// DEBUG (readOwnershipLocked), as a failure every lease/15 would flood the log.
 const podReadWarnEvery = time.Minute
 
 // podReadRun is the pod read loop's run of failed reads, for its log. Only
@@ -145,9 +146,14 @@ func (r *podReadRun) note(logger *slog.Logger, sent, now time.Time, read bool, e
 		}
 		if r.failed == 1 || now.Sub(r.warnedAt) >= podReadWarnEvery {
 			r.warnedAt = now
+			msg := "cluster: ownership reads to the control plane are failing; pods end when the last read's lease runs out"
+			if errors.Is(err, errOwnershipLocalList) {
+				// No read went out: the fault is this node's store, and
+				// the control plane may be fine.
+				msg = "cluster: ownership reads cannot list this node's sandboxes, so none goes to the control plane; pods end when the last read's lease runs out"
+			}
 			if logger != nil {
-				logger.Warn("cluster: ownership reads to the control plane are failing; pods end when the last read's lease runs out",
-					"failed", r.failed, "failing_for", now.Sub(r.since).Round(time.Second), "error", err)
+				logger.Warn(msg, "failed", r.failed, "failing_for", now.Sub(r.since).Round(time.Second), "error", err)
 			}
 		}
 	case !read:
@@ -167,7 +173,7 @@ func (r *podReadRun) note(logger *slog.Logger, sent, now time.Time, read bool, e
 // wait out a third of a lease), then the cadence above until ctx ends. Its
 // own goroutine, off the boot path.
 func (s *Service) runPodOwnershipReads(ctx context.Context) {
-	every, retry, timeout := podReadTimes(cluster.OwnershipLease(s.cfg))
+	every, retry, _ := podReadTimes(cluster.OwnershipLease(s.cfg))
 	var run podReadRun
 	t := time.NewTimer(0)
 	defer t.Stop()
@@ -180,10 +186,12 @@ func (s *Service) runPodOwnershipReads(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		sent := time.Now()
-		c, cancel := context.WithTimeout(ctx, timeout)
-		_, read, err := s.readOwnershipSent(c, sent)
-		cancel()
+		// The read bounds itself (sharedReadContext), from its send.
+		sent, read, err := s.readOwnershipNow(ctx)
+		if ctx.Err() != nil {
+			// Shut down mid-read: that read's error is not a failure.
+			return
+		}
 		done := time.Now()
 		run.note(s.logger, sent, done, read, err)
 		next := nextPodRead(sent, done, err, every, retry, rand.Float64())
