@@ -72,6 +72,10 @@ type Cluster struct {
 	// raftMemberHook stands in for the raft configuration lookup in
 	// readiness tests (readiness.go). Always nil in production.
 	raftMemberHook func() bool
+	// reservationSweepBeforeReadHook runs between the reservation sweep's
+	// list of expired rows and its read of one, so a test can land a renew
+	// in that gap (reconcileReservations). Always nil in production.
+	reservationSweepBeforeReadHook func(sandboxID string)
 	// reservationSweepReadHook runs between the reservation sweep's read of
 	// an expired row and its cancel, so a test can land a renew in that
 	// gap (reconcileReservations). Always nil in production.

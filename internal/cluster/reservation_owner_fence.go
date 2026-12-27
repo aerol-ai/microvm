@@ -82,6 +82,15 @@ func takesReservationAdmission(cmd command) bool {
 // expiry from the entry's own time, so a proposer cannot move a row
 // further than this past the moment its renew is appended, whatever its
 // clock or its ttl say.
+//
+// Changing it needs its own gate. renewReservationLocked applies the cap,
+// so it is part of what a renew entry means. In a cell where servers run
+// builds with different caps, the same entry would give a row a different
+// expiry on each server. And a server that replays an older renew entry
+// on the new build would give its row a different expiry from a server
+// that restored a snapshot already holding that row. So a new cap must
+// come with a new fsmOpsVersion, and the FSM must apply it only to entries
+// proposed under that version.
 const MaxReservationRenewTTL = 2 * time.Minute
 
 // reservationRenewCommand is the renew owner sends for its own reservation.
