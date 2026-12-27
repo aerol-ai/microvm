@@ -144,6 +144,13 @@ type Status struct {
 	// ResetPending is the state's State.ResetPending: creates stop while
 	// it is not 0.
 	ResetPending uint64
+	// RevokedPutBack and RevokedLost are the last reset's revoked API
+	// tokens: the ones a rolled-back reset put back in the list from
+	// Published.Revoked, and the ones it could not, because the list was
+	// full (MaxListed). Nodes that were running still refuse the lost
+	// ones; a node that starts later does not. Both are 0 after a wipe,
+	// whose new approval key ends every earlier API token.
+	RevokedPutBack, RevokedLost int
 	// Err says why the phase is not ready.
 	Err string
 }
@@ -161,6 +168,12 @@ type Published struct {
 	// gateway holds no verified set. A rolled-back Secret's keys are
 	// bounded by it (boundRestored).
 	TokenKeys map[uint32]PublishedKey
+	// Revoked is every revoked API token the gateway verified in a list
+	// the data ring signed, by its expiry: what its own signer and the
+	// other gateways served it, kept even after a list named fewer. A
+	// rolled-back Secret's reset puts back the ones the backup's list
+	// lacks (keepRevoked, #2033).
+	Revoked map[string]int64
 }
 
 // PublishedKey is one sandbox-token key of a published set.
@@ -310,11 +323,13 @@ func (g *Signer) SyncPublished(ctx context.Context, p Published) (Status, error)
 }
 
 // syncPlan is what a pass's read leaves to do: write next over the read,
-// a reset when reset is set.
+// a reset when reset is set. putBack and lost are a rolled-back reset's
+// revoked tokens (Status.RevokedPutBack, Status.RevokedLost).
 type syncPlan struct {
-	write bool
-	next  State
-	reset Reset
+	write         bool
+	next          State
+	reset         Reset
+	putBack, lost int
 }
 
 // syncOnce reads once and writes at most once. retry is a lost race. The
@@ -333,7 +348,11 @@ func (g *Signer) syncOnce(ctx context.Context, p Published) (retry bool, err err
 	w, err := g.store.Save(ctx, l, plan.next)
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.wroteLocked(w, err, plan.reset)
+	retry, err = g.wroteLocked(w, err, plan.reset)
+	if err == nil && plan.reset != "" {
+		g.status.RevokedPutBack, g.status.RevokedLost = plan.putBack, plan.lost
+	}
+	return retry, err
 }
 
 // floorLocked is the generation the Secret must not be below: the
@@ -386,11 +405,19 @@ func (g *Signer) planLocked(l Loaded, err error, p Published) (syncPlan, error) 
 			return syncPlan{}, g.failWrite(err)
 		}
 		signsAtOnce(next.TokenKeys, now)
+		// The backup's revoked list lacks every revoke made after it, and
+		// the approval key that signed those tokens goes forward. The ones
+		// this gateway verified go back in, so a node that starts after the
+		// restore refuses them too (#2033).
+		next, putBack, lost, err := keepRevoked(next, p.Revoked, now, g.revokedTag)
+		if err != nil {
+			return syncPlan{}, g.failWrite(err)
+		}
 		// The approval key goes forward, so the tokens made after the
 		// backup still work and neither list counts them: creates wait for
 		// the operator (State.ResetPending).
 		next.ResetPending = next.Generation
-		return syncPlan{write: true, next: next, reset: ResetRolledBack}, nil
+		return syncPlan{write: true, next: next, reset: ResetRolledBack, putBack: putBack, lost: lost}, nil
 	}
 	// The Secret's own state: sign with it now, even before a rotation
 	// below is written.

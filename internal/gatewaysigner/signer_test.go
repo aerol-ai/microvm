@@ -614,6 +614,60 @@ func TestSignerTwoGatewaysOneReset(t *testing.T) {
 	}
 }
 
+// #2033: a rolled-back reset puts back the revokes made after the backup
+// that the gateway verified (Published.Revoked), so a gateway that starts
+// after the restore serves them too. With none verified, the backup's
+// list is all the Secret holds.
+func TestSignerRolledBackKeepsRevokes(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		verified bool
+	}{
+		{"the gateway verified the revoke", true},
+		{"nothing verified", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ring, f, clock := dataRing(t), emptySecret(), newClock()
+			g := signerOn(t, f, ring, clock)
+			ctx := context.Background()
+			mustSync(t, g, 0, true) // generation 1
+			exp := clock.now().Unix() + 3600
+			before, after := testID(1), testID(2)
+			revoke := func(id string) {
+				t.Helper()
+				if changed, err := g.Revoke(ctx, map[string]int64{id: exp}); err != nil || !changed {
+					t.Fatalf("Revoke(%s) = %v, %v", id, changed, err)
+				}
+			}
+			revoke(before) // generation 2, the backup
+			var backup map[string]any
+			f.set(func(f *fakeAPI) { backup = f.data })
+			revoke(after) // generation 3
+			l, err := g.RevokedSince(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.set(func(f *fakeAPI) { f.data = backup })
+
+			p := Published{Generation: 3, Known: true}
+			want := 0
+			if tc.verified {
+				p.Revoked, want = l.Revoked, 1
+			}
+			st, err := g.SyncPublished(ctx, p)
+			if err != nil || st.Reset != ResetRolledBack || st.Generation != 4 || st.RevokedPutBack != want || st.RevokedLost != 0 {
+				t.Fatalf("pass = %+v, %v", st, err)
+			}
+			fresh := signerOn(t, f, ring, clock)
+			mustSync(t, fresh, 4, true)
+			got, err := fresh.RevokedSince(nil)
+			if err != nil || got.Signed == nil || got.Revoked[before] != exp || (got.Revoked[after] == exp) != tc.verified {
+				t.Fatalf("a gateway started after the restore lists %v, %v", got.Revoked, err)
+			}
+		})
+	}
+}
+
 // #2033: a pass does not hold the lock signing needs while it waits on the
 // API server. One read, then one write (a ring promote's rotation) hangs;
 // while each waits, the signing calls answer at once from the state held.

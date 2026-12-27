@@ -483,7 +483,11 @@ func (s *Service) noteGatewaySigner(st gatewaysigner.Status) {
 		gatewaySignerResets.Add(string(st.Reset), 1)
 		if s.logger != nil {
 			s.logger.Warn("gateway signer: the signer Secret was "+string(st.Reset)+"; a new state was written above the generation the cell published, and tokens signed with the lost keys no longer work",
-				"generation", st.Generation)
+				"generation", st.Generation, "revoked_put_back", st.RevokedPutBack)
+			if st.RevokedLost > 0 {
+				s.logger.Error("gateway signer: the revoked list is full, so some API tokens revoked after the backup are not in it again; nodes that were running still refuse them, a node that starts later does not (runbook: API tokens after a Secret restore)",
+					"not_put_back", st.RevokedLost)
+			}
 			if st.ResetPending != 0 {
 				s.logger.Warn("gateway signer: API token creates stop until the operator rotates the approval key or acknowledges this reset (sandboxd gateway-signer)",
 					"reset_generation", st.ResetPending)
@@ -949,6 +953,12 @@ func (m *gatewayKeyMirror) publishedSet() gatewaysigner.Published {
 			p.TokenKeys = map[uint32]gatewaysigner.PublishedKey{}
 		}
 		p.TokenKeys[ref.kid] = gatewaysigner.PublishedKey{Public: pub, NotAfter: e.NotAfter}
+	}
+	// The union of the lists the data ring signed, which a restored
+	// Secret's own list may lack (#2033). A copy: the pass reads it with
+	// no lock held.
+	if len(m.revoked) > 0 {
+		p.Revoked = maps.Clone(m.revoked)
 	}
 	return p
 }

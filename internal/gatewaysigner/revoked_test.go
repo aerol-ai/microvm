@@ -283,6 +283,113 @@ func TestAddRevoked(t *testing.T) {
 	}
 }
 
+// #2033: a rolled-back reset puts back the revoked tokens the gateway
+// verified and the backup's list lacks, as one change of the list. Only
+// tokens a state can hold and that have not expired go back. At the
+// list's bound the ones that expire last go back, and the rest are
+// counted as lost. The tag is asked for only when something goes back.
+func TestKeepRevoked(t *testing.T) {
+	now := time.Unix(1_900_000_000, 0)
+	exp := now.Unix() + 3600
+	// base is a backup: token 0 revoked, token 1 made, token 2 revoked
+	// and expired past PruneGrace.
+	base := func() State {
+		st := revokedState(map[string]int64{testID(0): exp, testID(2): now.Add(-PruneGrace).Unix() - 1})
+		st.Made = map[string]int64{testID(1): exp + 100}
+		return st
+	}
+	// full is a backup with room for room more tokens in its lists, one
+	// of them the made token 1.
+	full := func(room int) func() State {
+		return func() State {
+			st := revokedState(map[string]int64{})
+			for i := range MaxListed - room - 1 {
+				st.Revoked[testID(100_000+i)] = exp
+			}
+			st.Made = map[string]int64{testID(1): exp + 100}
+			return st
+		}
+	}
+	noTag := func() (uint64, error) { return 0, errors.New("the tag was asked for") }
+	tag := func() (uint64, error) { return 77, nil }
+	cases := []struct {
+		name     string
+		backup   func() State
+		verified map[string]int64
+		tag      func() (uint64, error)
+		// added is the tokens that go into the list, by expiry; gone the
+		// listed or made tokens that leave.
+		added   map[string]int64
+		gone    []string
+		lost    int
+		wantErr bool
+	}{
+		{name: "nothing verified", backup: base, tag: noTag, gone: []string{testID(2)}},
+		{name: "every verified token is listed", backup: base, tag: noTag, gone: []string{testID(2)},
+			verified: map[string]int64{testID(0): exp}},
+		{name: "a token revoked after the backup goes back", backup: base, tag: tag, gone: []string{testID(2)},
+			verified: map[string]int64{testID(0): exp, testID(5): exp}, added: map[string]int64{testID(5): exp}},
+		{name: "a made token moves to the list at its made expiry", backup: base, tag: tag, gone: []string{testID(2)},
+			verified: map[string]int64{testID(1): exp}, added: map[string]int64{testID(1): exp + 100}},
+		{name: "a listed token goes back with its later expiry", backup: base, tag: tag, gone: []string{testID(2)},
+			verified: map[string]int64{testID(0): exp + 50}, added: map[string]int64{testID(0): exp + 50}},
+		{name: "left out: expired, not a token id, past the bound", backup: base, tag: noTag, gone: []string{testID(2)},
+			verified: map[string]int64{testID(6): now.Unix(), "nope": exp, testID(7): MaxRevokedExpiry}},
+		{name: "full: the made token and the latest expiries go back", backup: full(2), tag: tag,
+			verified: map[string]int64{testID(1): exp, testID(50_000): exp, testID(50_001): exp + 20, testID(50_002): exp + 10, testID(50_003): exp + 30},
+			added:    map[string]int64{testID(1): exp + 100, testID(50_003): exp + 30, testID(50_001): exp + 20}, lost: 2},
+		{name: "full: the lower id wins a tie", backup: full(1), tag: tag,
+			verified: map[string]int64{testID(50_002): exp, testID(50_001): exp},
+			added:    map[string]int64{testID(50_001): exp}, lost: 1},
+		{name: "full: none fits", backup: full(0), tag: noTag,
+			verified: map[string]int64{testID(50_000): exp}, lost: 1},
+		{name: "the tag fails", backup: base, tag: noTag, wantErr: true,
+			verified: map[string]int64{testID(5): exp}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			backup := tc.backup()
+			next, putBack, lost, err := keepRevoked(backup, tc.verified, now, tc.tag)
+			if tc.wantErr {
+				if err == nil || putBack != 0 || lost != 0 {
+					t.Fatalf("keepRevoked = %d put back, %d lost, %v", putBack, lost, err)
+				}
+				return
+			}
+			if err != nil || putBack != len(tc.added) || lost != tc.lost {
+				t.Fatalf("keepRevoked = %d put back, %d lost, %v; want %d, %d", putBack, lost, err, len(tc.added), tc.lost)
+			}
+			if err := next.Validate(); err != nil {
+				t.Fatalf("the reset's state: %v", err)
+			}
+			want := maps.Clone(backup.Revoked)
+			maps.Copy(want, tc.added)
+			for _, id := range tc.gone {
+				delete(want, id)
+			}
+			if !maps.Equal(next.Revoked, want) {
+				t.Fatalf("listed %d tokens, want %d; added %v", len(next.Revoked), len(want), tc.added)
+			}
+			if _, made := next.Made[testID(1)]; made == (tc.added[testID(1)] != 0) {
+				t.Fatalf("the made token: still made %v, added %v", made, tc.added[testID(1)] != 0)
+			}
+			head, was := next.RevokedHead(), backup.RevokedHead()
+			if len(tc.added) == 0 {
+				if head != was {
+					t.Fatalf("nothing went back, yet the list moved from %+v to %+v", was, head)
+				}
+				return
+			}
+			if head != (RevokedMark{Version: was.Version + 1, Tag: 77}) {
+				t.Fatalf("the list's head %+v after %+v", head, was)
+			}
+			if len(next.Revoked)+len(next.Made) > MaxListed {
+				t.Fatalf("%d listed and made, past MaxListed", len(next.Revoked)+len(next.Made))
+			}
+		})
+	}
+}
+
 // The log keeps its bounds by dropping its oldest changes, and its first
 // change always keeps no ids. A change larger than the id bound is kept
 // alone. Every state on the way validates.
