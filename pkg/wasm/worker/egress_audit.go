@@ -511,6 +511,15 @@ type workerEgressSpiller struct {
 	// until it runs writeFinal.
 	holding  atomic.Bool
 	heldBack []workerEgressSpillRecord
+
+	// dir is the spill folder. stopAt is the stop file the worker keeps
+	// in it while it stops (auditlog.WorkerStopDraining and the others,
+	// markStop), "" before; stopBroken is set once a step could not be
+	// made, and then no later step is.
+	dir        string
+	stopMu     sync.Mutex
+	stopAt     string
+	stopBroken bool
 }
 
 func newWorkerEgressSpiller(dir, node string) *workerEgressSpiller {
@@ -527,6 +536,7 @@ func newWorkerEgressSpiller(dir, node string) *workerEgressSpiller {
 	}
 	s := &workerEgressSpiller{
 		file:      file,
+		dir:       dir,
 		node:      node,
 		ch:        make(chan workerEgressSpillRecord, workerEgressSpillQueue),
 		kick:      make(chan struct{}, 1),

@@ -261,6 +261,9 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 		_ = d.supervisor.Stop(workerKey)
 	}
 	stopped()
+	// After the stop, whose end may have added to it: a sandbox that is
+	// gone keeps no owed mark, and no timer.
+	d.flushTrailingMark(sandboxID)
 	if inst != nil && inst.fromWarmPool && inst.socketPath != "" {
 		if dir := d.warmSlotFolder(inst); dir != "" {
 			_ = os.RemoveAll(dir)

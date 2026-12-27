@@ -288,6 +288,12 @@ func TestWireWasmRuntime_WorkerEndReachesTheGapSink(t *testing.T) {
 	if m := marks[0]; m.SandboxID != "sb-gap" || m.Kind != "egress" || m.Reason != "worker_stopped" || m.Dropped != 0 {
 		t.Fatalf("mark = %+v", m)
 	}
+	// The wiring also has the driver write the marks it still owes before
+	// the log closes (#2057). Destroy wrote this sandbox's already.
+	svc.CloseSecretAuditSink()
+	if n := len(sink.list()); n != 1 {
+		t.Fatalf("%d audit records after the close, want the 1 mark: none was owed", n)
+	}
 }
 
 // gapAuditSink keeps the audit records the service writes.

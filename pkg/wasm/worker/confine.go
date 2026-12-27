@@ -260,6 +260,8 @@ func privateSpill(env []string, label string, c Confinement) []string {
 	if err := os.Lchown(dir, c.UID, c.GID); err != nil {
 		return out
 	}
+	// A stop file an earlier worker left must not be read as this one's.
+	clearWorkerStopFiles(dir)
 	return append(out, spillEnv+"="+dir)
 }
 
@@ -321,6 +323,8 @@ func SharedSpillFolder(label string, gid int) error {
 	if err := os.Lchown(dir, -1, gid); err != nil {
 		return err
 	}
+	// A stop file an earlier worker left must not be read as this one's.
+	clearWorkerStopFiles(dir)
 	return os.Chmod(dir, 0o770)
 }
 
@@ -337,6 +341,9 @@ func RemoveSpillFolder(label string) {
 	}
 	dir := filepath.Join(root, label)
 	retired := filepath.Join(root, auditlog.WorkerSpillRetiredPrefix+label)
+	// Stop read the stop file already, if it was the worker's to read
+	// (readStopState); the fixed names only, never a walk.
+	clearWorkerStopFiles(dir)
 	if _, err := os.Lstat(filepath.Join(dir, auditlog.SpillFileName)); err == nil {
 		_ = os.Rename(dir, retired)
 		return

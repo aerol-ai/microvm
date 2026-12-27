@@ -74,10 +74,20 @@ const auditKindGap = "gap"
 // the sandbox's records were lost. It is filed under the sandbox (#2313),
 // where it was a gap before. A worker_stopped one with no Dropped is the
 // node's mark of a worker that ended without writing what it held
-// (#2335): records may be missing, and nobody knows how many. A
-// rate_limited one is not a loss: the budget refused those records
-// (reviewPrincipal.add counts them as calls).
+// (#2335): records may be missing, and nobody knows how many. So is a
+// worker_killed_writing one, always without Dropped: the node killed the
+// worker in its last write (#2057), so some of those records may be in
+// the chain. A rate_limited one is not a loss: the budget refused those
+// records (reviewPrincipal.add counts them as calls).
 const auditKindEgress = "egress"
+
+// workerGapMark reports whether ev is the node's mark of a WASM worker that
+// ended without writing all it held: records may be missing, count
+// unknown.
+func workerGapMark(ev auditlog.Event) bool {
+	return ev.Kind == auditKindEgress && ev.Dropped == 0 &&
+		(ev.Reason == auditlog.LossWorkerStopped || ev.Reason == auditlog.LossWorkerKilledWriting)
+}
 
 // Read-record settings the review infers per node from the records
 // themselves: sandboxd reports SB_AUDIT_API_RECORDS nowhere else.
@@ -524,9 +534,9 @@ func (s *reviewShare) observe(ev auditlog.Event) {
 		return
 	case auditKindEgress:
 		switch ev.Reason {
-		case auditlog.LossOverflow, auditlog.LossSpillWriteFailed, auditlog.LossWorkerStopped:
+		case auditlog.LossOverflow, auditlog.LossSpillWriteFailed, auditlog.LossWorkerStopped, auditlog.LossWorkerKilledWriting:
 			s.lost += ev.Dropped
-			if ev.Reason == auditlog.LossWorkerStopped && ev.Dropped == 0 {
+			if workerGapMark(ev) {
 				s.possibleGaps++
 			}
 		}

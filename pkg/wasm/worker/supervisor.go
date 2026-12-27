@@ -570,8 +570,15 @@ func (s *Supervisor) Stop(sandboxID string) error {
 	if err != nil {
 		return err
 	}
+	// Read, and removed, after the exit and before the folder is retired:
+	// the worker can no longer change it, and it must not travel with the
+	// folder to the drain.
+	stop := readStopState(st.spillFolder())
+	if seen := stopStateRead; seen != nil {
+		seen(sandboxID, stop)
+	}
 	if !st.selfEnded && !st.neverServed() {
-		s.noteEnd(sandboxID, workerEndOf(st.exit, quarantinedSlot, true, killed))
+		s.noteEnd(sandboxID, stopEndOf(workerEndOf(st.exit, quarantinedSlot, true, killed), stop, quarantinedSlot, killed))
 	}
 	st.removeSpill()
 	return nil
@@ -642,6 +649,15 @@ func (st *slotState) removeSpill() {
 	if !st.spec.rootOnly {
 		RemoveSpillFolder(spillLabel(st.spec, st.socketPath))
 	}
+}
+
+// spillFolder is the path of the worker's own spill folder; "" for a
+// worker kept root, which spills into the folder such workers share.
+func (st *slotState) spillFolder() string {
+	if st.spec.rootOnly {
+		return ""
+	}
+	return spillFolderPath(spillLabel(st.spec, st.socketPath))
 }
 
 // RunCLI is the `--wasm-worker <socket>` entrypoint shared by sandboxd and tests.

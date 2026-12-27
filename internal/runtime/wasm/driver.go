@@ -105,6 +105,9 @@ type Driver struct {
 	gapMarks    gapLimit
 	gapLogs     gapLimit
 	gapUnlogged map[string]int
+	// gapTrailing holds the mark each sandbox is owed for ends gapMarks
+	// skipped, with its timer (worker_gap.go, #2057). Under mu.
+	gapTrailing map[string]*trailingGapMark
 
 	// codeRunPaths caches the resolved module path per code-run language
 	// (coderun.go); codeRunMu guards it.

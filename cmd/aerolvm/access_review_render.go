@@ -154,7 +154,7 @@ func nodeNotes(n reviewNode, witnessed bool) string {
 	if n.PossibleGaps > 0 {
 		// One mark per sandbox a worker served, at most one a minute: a
 		// count of marks, not of workers.
-		notes = append(notes, fmt.Sprintf("%d worker_stopped %s: a WASM worker ended without writing the egress records it held; records may be missing, count unknown",
+		notes = append(notes, fmt.Sprintf("%d worker_stopped or worker_killed_writing %s: a WASM worker ended without writing all the egress records it held; records may be missing, count unknown",
 			n.PossibleGaps, plural(n.PossibleGaps, "mark", "marks")))
 	}
 	for _, w := range n.Warnings {

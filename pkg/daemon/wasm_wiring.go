@@ -133,6 +133,9 @@ func wireWasmRuntime(ctx context.Context, cfg config.Config, logger *slog.Logger
 	// A worker that ends without writing the egress records it held leaves
 	// a mark under each sandbox it served (#2335).
 	driver.SetWorkerGapRecorder(svc.NoteWasmWorkerGap)
+	// The marks owed for ends the limit skipped are written before the
+	// log closes, not lost with the daemon (#2057).
+	svc.BeforeAuditSinkClose(func() { driver.FlushWorkerGapMarks() })
 	driver.SetWorkerSupervisor(supervisor)
 	wireWasmAuditCapabilities(driver, svc)
 	// Resident-module host (compile-once/instantiate-many): opt-in, default off.

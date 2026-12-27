@@ -99,13 +99,14 @@ func newEgressAuditQuota(perSecond float64, burst int, markerDelay time.Duration
 // subjectToEgressQuota reports whether a record spends the sandbox's budget:
 // egress records that name a sandbox and are not themselves a coalesced
 // marker. Everything else passes. The node's mark of a worker that ended
-// undrained (worker_stopped with no count, NoteWasmWorkerGap) passes too:
-// one per worker end, and a budget that refused it would hide the gap it
-// marks in a sandbox that is busy, the one most likely to have lost
-// records.
+// undrained (worker_stopped or worker_killed_writing with no count,
+// NoteWasmWorkerGap) passes too: one per worker end, and a budget that
+// refused it would hide the gap it marks in a sandbox that is busy, the
+// one most likely to have lost records.
 func subjectToEgressQuota(ev SecretAuditEvent) bool {
 	return ev.Kind == secretAuditKindEgress && strings.TrimSpace(ev.SandboxID) != "" &&
 		ev.Reason != secretAuditReasonRateLimited && ev.Reason != secretAuditReasonWorkerStopped &&
+		ev.Reason != secretAuditReasonWorkerKilledWriting &&
 		ev.Dropped == 0 && ev.Result != secretAuditResultGap
 }
 

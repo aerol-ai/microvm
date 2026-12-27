@@ -320,8 +320,9 @@ func TestWorkerGapForgetsUnloggedEnds(t *testing.T) {
 
 // TestWorkerCrashLoopMarksOnce: a real supervisor whose worker says it
 // serves and then fails, respawned at once in a loop for half a second,
-// leaves one mark under its sandbox. A worker that fails before it serves
-// leaves none.
+// leaves one mark under its sandbox, and one trailing mark for the ends
+// the limit skipped (#2057). A worker that fails before it serves leaves
+// none.
 func TestWorkerCrashLoopMarksOnce(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -329,7 +330,7 @@ func TestWorkerCrashLoopMarksOnce(t *testing.T) {
 		want   []string
 	}{
 		{name: "fails at its start", script: "exit 1"},
-		{name: "serves, then fails", script: `printf x >&"$` + worker.ReadyFDEnv + `"; exit 1`, want: []string{"sb-loop:crashed"}},
+		{name: "serves, then fails", script: `printf x >&"$` + worker.ReadyFDEnv + `"; exit 1`, want: []string{"sb-loop:crashed", "sb-loop:crashed"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := New(Config{RunDir: t.TempDir()}, slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -351,6 +352,9 @@ func TestWorkerCrashLoopMarksOnce(t *testing.T) {
 			if err := sup.Stop("sb-loop"); err != nil {
 				t.Fatal(err)
 			}
+			// The loop's later ends owe the sandbox one trailing mark
+			// (#2057), written here as before the log closes.
+			d.FlushWorkerGapMarks()
 			if s := spawns.Load(); s < 5 {
 				t.Fatalf("only %d starts: the loop did not run", s)
 			}

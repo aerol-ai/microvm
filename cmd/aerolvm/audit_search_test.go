@@ -258,16 +258,19 @@ func TestFormatAuditRecordWorkerGap(t *testing.T) {
 	at := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name    string
+		reason  string
 		dropped int64
 		want    string
 		notWant string
 	}{
-		{name: "the node's mark", want: "dropped=unknown"},
-		{name: "a worker's own count", dropped: 3, want: "dropped=3", notWant: "dropped=unknown"},
+		{name: "the node's mark", reason: auditlog.LossWorkerStopped, want: "dropped=unknown"},
+		{name: "the node's mark of a worker killed in its last write (#2057)", reason: auditlog.LossWorkerKilledWriting, want: "dropped=unknown"},
+		{name: "a worker's own count", reason: auditlog.LossWorkerStopped, dropped: 3, want: "dropped=3", notWant: "dropped=unknown"},
+		{name: "an overflow with no count is no mark", reason: auditlog.LossOverflow, want: "egress", notWant: "dropped=unknown"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := formatAuditRecord("node-a", auditlog.Event{Time: at, Kind: auditKindEgress, Result: "success",
-				SandboxID: "sb-1", Reason: auditlog.LossWorkerStopped, Dropped: tc.dropped})
+				SandboxID: "sb-1", Reason: tc.reason, Dropped: tc.dropped})
 			if !strings.Contains(got, tc.want) || tc.notWant != "" && strings.Contains(got, tc.notWant) {
 				t.Fatalf("line = %s; want %q and not %q", got, tc.want, tc.notWant)
 			}

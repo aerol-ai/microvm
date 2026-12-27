@@ -139,6 +139,30 @@ func TestStopChild(t *testing.T) {
 	case "early":
 		signalReady(takeReadyFD())
 		time.Sleep(time.Minute)
+	case "writing-hang", "done-hang", "draining-exit", "two-hang", "fifo-hang":
+		// Leave a stop file on SIGTERM, as a worker in that step of its
+		// stop does, then hang (and be killed) or exit 0 (#2057).
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGTERM)
+		signalReady(takeReadyFD())
+		<-sig
+		dir := filepath.Join(os.Getenv(spillEnv), spillLabel(spawnSpec{}, sock))
+		_ = os.MkdirAll(dir, 0o700)
+		switch mode {
+		case "writing-hang":
+			_ = os.WriteFile(filepath.Join(dir, auditlog.WorkerStopWriting), nil, 0o600)
+		case "done-hang":
+			_ = os.WriteFile(filepath.Join(dir, auditlog.WorkerStopDone), nil, 0o600)
+		case "draining-exit":
+			_ = os.WriteFile(filepath.Join(dir, auditlog.WorkerStopDraining), nil, 0o600)
+			os.Exit(0)
+		case "two-hang":
+			_ = os.WriteFile(filepath.Join(dir, auditlog.WorkerStopWriting), nil, 0o600)
+			_ = os.WriteFile(filepath.Join(dir, auditlog.WorkerStopDone), nil, 0o600)
+		case "fifo-hang":
+			_ = syscall.Mkfifo(filepath.Join(dir, auditlog.WorkerStopDone), 0o600)
+		}
+		time.Sleep(time.Minute)
 	}
 	os.Exit(3)
 }

@@ -82,8 +82,11 @@ func (d *Driver) workerEnded(key string, end worker.WorkerEnd) {
 		for _, id := range served {
 			if !d.gapMarks.take(id, now, nil) {
 				skipped++
+				d.oweTrailingMark(id, end)
 				continue
 			}
+			// This mark covers an end the limit skipped before it.
+			d.dropTrailingMark(id)
 			mark = append(mark, id)
 		}
 	}
@@ -111,6 +114,148 @@ func (d *Driver) workerEnded(key string, end worker.WorkerEnd) {
 	for _, id := range mark {
 		note(id, string(end))
 	}
+}
+
+// The trailing mark (#2057). The limit lets one mark through per sandbox a
+// minute, and before this an end it skipped had none: a sandbox whose
+// worker ended twice in a minute showed one mark, the second end's loss
+// none if it came after a review began. Now a skipped end leaves the
+// sandbox owed one mark, written when its minute is up. Later skipped ends
+// in that minute fold into it. A mark that gets through in the meantime
+// covers it.
+//
+// The cost: one timer per sandbox that is owed a mark, never more, and
+// only while it is owed. A sandbox is owed one only after a mark in the
+// last minute and another end since. Destroy writes a sandbox's owed mark
+// at once and stops its timer, so a sandbox that is gone holds none, and
+// FlushWorkerGapMarks does the same for all of them before the audit log
+// closes. So the timers are bounded by the sandboxes that run, each at
+// most one, and at 100,000 sandboxes whose workers all ended twice in one
+// minute that is 100,000 short timers for at most a minute
+// (TestTrailingGapMarksAreBoundedAt100kSandboxes).
+
+// workerGapMarksTrailing counts the marks written for ends the limit had
+// skipped.
+var workerGapMarksTrailing = expvar.NewInt("aerolvm_wasm_worker_gap_marks_trailing_total")
+
+// workerGapAfter arms a trailing mark's timer; tests stand it in.
+var workerGapAfter = func(d time.Duration, f func()) gapTimer { return time.AfterFunc(d, f) }
+
+// gapTimer is the part of *time.Timer a trailing mark uses.
+type gapTimer interface{ Stop() bool }
+
+// trailingGapMark is a mark a sandbox is owed: the cause it is written
+// with, and the timer that writes it.
+type trailingGapMark struct {
+	cause worker.WorkerEnd
+	timer gapTimer
+}
+
+// oweTrailingMark has the sandbox owed a mark for an end the limit
+// skipped. Under d.mu.
+func (d *Driver) oweTrailingMark(id string, end worker.WorkerEnd) {
+	if m := d.gapTrailing[id]; m != nil {
+		// worker_killed_writing says some records may be in the spill
+		// file; any other cause says they are lost. A mark for several
+		// ends says the worse.
+		if m.cause == worker.WorkerEndKilledWriting {
+			m.cause = end
+		}
+		return
+	}
+	if d.gapTrailing == nil {
+		d.gapTrailing = make(map[string]*trailingGapMark)
+	}
+	wait := workerGapMarkEvery
+	if last, ok := d.gapMarks.last[id]; ok {
+		wait = last.Add(workerGapMarkEvery).Sub(workerGapClock())
+	}
+	m := &trailingGapMark{cause: end}
+	m.timer = workerGapAfter(wait, func() { d.writeTrailingMark(id, m) })
+	d.gapTrailing[id] = m
+}
+
+// dropTrailingMark stops and forgets the sandbox's owed mark. Under d.mu.
+func (d *Driver) dropTrailingMark(id string) *trailingGapMark {
+	m := d.gapTrailing[id]
+	if m == nil {
+		return nil
+	}
+	m.timer.Stop()
+	delete(d.gapTrailing, id)
+	return m
+}
+
+// writeTrailingMark is a trailing mark's timer: it writes the mark, unless
+// a mark or a flush got there first.
+func (d *Driver) writeTrailingMark(id string, m *trailingGapMark) {
+	d.mu.Lock()
+	if d.gapTrailing[id] != m {
+		d.mu.Unlock()
+		return
+	}
+	delete(d.gapTrailing, id)
+	note := d.trailingMarkTaken(id)
+	d.mu.Unlock()
+	d.noteTrailing(note, id, m.cause)
+}
+
+// trailingMarkTaken starts the sandbox's next minute at the trailing mark,
+// as a mark the limit let through would. Under d.mu.
+func (d *Driver) trailingMarkTaken(id string) func(sandboxID, cause string) {
+	if d.gapMarks.last == nil {
+		d.gapMarks.last = make(map[string]time.Time)
+	}
+	d.gapMarks.last[id] = workerGapClock()
+	return d.workerGap
+}
+
+func (d *Driver) noteTrailing(note func(sandboxID, cause string), id string, cause worker.WorkerEnd) {
+	if note == nil {
+		return
+	}
+	workerGapMarksTrailing.Add(1)
+	note(id, string(cause))
+}
+
+// flushTrailingMark writes the sandbox's owed mark now, if it has one:
+// Destroy calls it once the sandbox's worker is stopped, so no timer
+// outlives its sandbox and the mark is not lost with it.
+func (d *Driver) flushTrailingMark(id string) {
+	d.mu.Lock()
+	m := d.dropTrailingMark(id)
+	var note func(sandboxID, cause string)
+	if m != nil {
+		note = d.trailingMarkTaken(id)
+	}
+	d.mu.Unlock()
+	if m != nil {
+		d.noteTrailing(note, id, m.cause)
+	}
+}
+
+// FlushWorkerGapMarks writes every owed mark now and stops their timers.
+// sandboxd calls it before its audit log closes
+// (service.Service.BeforeAuditSinkClose): the workers' ends happened, and
+// a timer after the close would write into a closed log.
+func (d *Driver) FlushWorkerGapMarks() int {
+	d.mu.Lock()
+	ids := make([]string, 0, len(d.gapTrailing))
+	for id := range d.gapTrailing {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	owed := make([]*trailingGapMark, 0, len(ids))
+	for _, id := range ids {
+		owed = append(owed, d.dropTrailingMark(id))
+		d.trailingMarkTaken(id)
+	}
+	note := d.workerGap
+	d.mu.Unlock()
+	for i, id := range ids {
+		d.noteTrailing(note, id, owed[i].cause)
+	}
+	return len(ids)
 }
 
 // forgetUnlogged drops a worker's count of ends not logged. Under d.mu.

@@ -839,6 +839,8 @@ func TestReviewCountsLostRecords(t *testing.T) {
 		{"an egress record with no reason is not a loss", []auditlog.Event{egress("", 0)}, 0, 0},
 		{"the node's marks of undrained workers count apart", []auditlog.Event{egress(auditlog.LossWorkerStopped, 0), egress(auditlog.LossWorkerStopped, 0)}, 0, 2},
 		{"a worker's own count and a node mark", []auditlog.Event{egress(auditlog.LossWorkerStopped, 3), egress(auditlog.LossWorkerStopped, 0)}, 3, 1},
+		{"a worker killed in its last write is a mark too (#2057)", []auditlog.Event{egress(auditlog.LossWorkerKilledWriting, 0)}, 0, 1},
+		{"both kinds of node mark count together", []auditlog.Event{egress(auditlog.LossWorkerStopped, 0), egress(auditlog.LossWorkerKilledWriting, 0)}, 0, 2},
 		{"an overflow with no count is no mark", []auditlog.Event{egress(auditlog.LossOverflow, 0)}, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -858,7 +860,7 @@ func TestReviewCountsLostRecords(t *testing.T) {
 				t.Fatalf("notes %q: a possible-gap note %v, want %v", notes, has, tc.possible > 0)
 			}
 			// It counts marks (one per sandbox a worker served), not workers.
-			if tc.possible > 0 && !strings.Contains(notes, fmt.Sprintf("%d worker_stopped mark", tc.possible)) {
+			if tc.possible > 0 && !strings.Contains(notes, fmt.Sprintf("%d worker_stopped or worker_killed_writing mark", tc.possible)) {
 				t.Fatalf("notes %q do not count %d worker_stopped marks", notes, tc.possible)
 			}
 			var csv bytes.Buffer

@@ -16,18 +16,24 @@ func TestNoteWasmWorkerGap(t *testing.T) {
 		name        string
 		attribution bool
 		sandboxID   string
+		cause       string
 		want        int
+		wantReason  string
 	}{
-		{name: "a mark", attribution: true, sandboxID: " sb-1 ", want: 1},
-		{name: "attribution off", sandboxID: "sb-1"},
-		{name: "no sandbox", attribution: true, sandboxID: "  "},
+		{name: "a mark", attribution: true, sandboxID: " sb-1 ", cause: "killed", want: 1, wantReason: secretAuditReasonWorkerStopped},
+		// #2057: a worker killed in its last write has a reason of its own;
+		// every other cause stays worker_stopped.
+		{name: "a worker killed in its last write", attribution: true, sandboxID: "sb-1", cause: "killed_writing", want: 1, wantReason: secretAuditReasonWorkerKilledWriting},
+		{name: "a worker whose last write failed", attribution: true, sandboxID: "sb-1", cause: "unwritten", want: 1, wantReason: secretAuditReasonWorkerStopped},
+		{name: "attribution off", sandboxID: "sb-1", cause: "killed"},
+		{name: "no sandbox", attribution: true, sandboxID: "  ", cause: "killed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sink := &cb96Sink{}
 			svc := &Service{logger: cov98Logger(), cfg: config.Config{EgressAttributionEnabled: tc.attribution}}
 			svc.UseAuditSinkForTest(sink)
 			svc.finalizeAuditIdentity("sb-1", "inc-1", "acct-1")
-			svc.NoteWasmWorkerGap(tc.sandboxID, "killed")
+			svc.NoteWasmWorkerGap(tc.sandboxID, tc.cause)
 			sink.mu.Lock()
 			defer sink.mu.Unlock()
 			if len(sink.events) != tc.want {
@@ -37,7 +43,7 @@ func TestNoteWasmWorkerGap(t *testing.T) {
 				return
 			}
 			ev := sink.events[0]
-			if ev.Kind != secretAuditKindEgress || ev.Reason != secretAuditReasonWorkerStopped || ev.Result != secretAuditResultSuccess ||
+			if ev.Kind != secretAuditKindEgress || ev.Reason != tc.wantReason || ev.Result != secretAuditResultSuccess ||
 				ev.Dropped != 0 || ev.SandboxID != "sb-1" || ev.IncarnationID != "inc-1" || ev.OwnerRef != "acct-1" ||
 				ev.EventID == "" || ev.Destination != "" {
 				t.Fatalf("mark = %+v", ev)
@@ -88,5 +94,43 @@ func TestWorkerGapMarkPassesTheEgressBudget(t *testing.T) {
 	}
 	if subjectToEgressQuota(SecretAuditEvent{Kind: secretAuditKindEgress, SandboxID: "sb-a", Reason: secretAuditReasonWorkerStopped}) {
 		t.Fatal("the mark spends the sandbox's budget")
+	}
+	if subjectToEgressQuota(SecretAuditEvent{Kind: secretAuditKindEgress, SandboxID: "sb-a", Reason: secretAuditReasonWorkerKilledWriting}) {
+		t.Fatal("the worker_killed_writing mark spends the sandbox's budget")
+	}
+}
+
+// TestBeforeAuditSinkCloseRunsOnce (#2057): a hook runs once, before the
+// writer closes, so what it emits (the WASM driver's owed gap marks) is
+// written; a second close runs none.
+func TestBeforeAuditSinkCloseRunsOnce(t *testing.T) {
+	sink, err := newFileAuditSinkFrom(t.TempDir(), fileAuditSinkOptions{buffer: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &Service{logger: cov98Logger(), cfg: config.Config{EgressAttributionEnabled: true}}
+	svc.UseAuditSinkForTest(sink)
+	svc.secretAuditFile = sink
+	runs := 0
+	svc.BeforeAuditSinkClose(func() {
+		runs++
+		svc.NoteWasmWorkerGap("sb-a", "killed")
+	})
+	svc.BeforeAuditSinkClose(nil)
+	var nilSvc *Service
+	nilSvc.BeforeAuditSinkClose(func() { t.Fatal("a nil service ran a hook") })
+	svc.CloseSecretAuditSink()
+	svc.CloseSecretAuditSink()
+	if runs != 1 {
+		t.Fatalf("the hook ran %d times, want 1", runs)
+	}
+	marks := 0
+	for _, ev := range readChain(t, sink.path) {
+		if ev.Reason == secretAuditReasonWorkerStopped && ev.SandboxID == "sb-a" {
+			marks++
+		}
+	}
+	if marks != 1 {
+		t.Fatalf("%d marks in the log, want the hook's 1", marks)
 	}
 }
