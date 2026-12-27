@@ -2036,6 +2036,16 @@ to about 2 minutes after the gateways publish it), so a call with an API
 token in that window gets 503 and this alert may fire once. Otherwise the
 gateways' key feed does not reach this node.
 
+A wiped signer Secret (see [Gateway signer reset](#gateway-signer-reset))
+has a short window too, which also clears by itself. Until a worker's
+mount lists the new root (up to about 2 minutes), the worker keeps the old
+approval key. A new API token is signed with the new key, so on that
+worker it gets 401, counted as `unknown_key`, not as a record it could
+not check: a record signed by a key no gateway made looks the same. Once
+the mount lists the new root, the worker drops the old keys; a call gets
+503 until it reads the new ones, then works. Tokens made before the wipe
+stop working: make new ones.
+
 1. Check that at least one gateway signs: `aerolvm_gateway_signer{key="ready"}`
    is 1 on a gateway. `SandboxdGatewaySignerNotReady` fires when it is not;
    see [Gateway signer reset](#gateway-signer-reset).
