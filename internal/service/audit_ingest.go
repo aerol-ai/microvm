@@ -223,6 +223,18 @@ func unverifiedRecordLost(spill string, mode privmode.Mode) bool {
 	return mode == privmode.Split
 }
 
+// auditSinkWrites reports whether sink writes the events it is given. It is
+// false for no sink, and for the sink a non-strict boot keeps when the audit
+// file cannot be used (unavailableSecretAuditSink): that one only counts
+// each event as dropped.
+func auditSinkWrites(sink SecretAuditSink) bool {
+	if sink == nil {
+		return false
+	}
+	_, down := sink.(unavailableSecretAuditSink)
+	return !down
+}
+
 // StopAuditIngestServer shuts down the loopback ingest listener.
 func (s *Service) StopAuditIngestServer() {
 	if s == nil {
@@ -491,11 +503,21 @@ func (ing *auditIngestServer) handleEgress(w http.ResponseWriter, r *http.Reques
 			http.Error(w, "audit persistence unavailable", http.StatusServiceUnavailable)
 			return
 		}
-	} else if ing.svc.cfg.EnterpriseMode {
+	} else if ing.svc.cfg.EnterpriseMode || !auditSinkWrites(sink) {
+		// No durable write. Enterprise mode accepts nothing less. In any
+		// mode, a sink that writes nothing (a non-strict boot whose audit
+		// file could not be opened, #2060) must not answer 202: the worker
+		// takes a 2xx as kept and does not spill. A 5xx makes a worker with
+		// a spill folder keep the record until a sandboxd with a working
+		// sink drains it.
 		auditIngestRejectedTotal.Add(1)
+		if unverifiedRecordLost(r.Header.Get(auditIngestHeaderSpill), ing.svc.cfg.PrivilegeMode) {
+			// The worker has no spill folder: the record is lost here.
+			auditEventsDroppedTotal.Add(1)
+		}
 		http.Error(w, "durable audit sink unavailable", http.StatusServiceUnavailable)
 		return
-	} else if sink != nil {
+	} else {
 		sink.Emit(event)
 	}
 	auditIngestAcceptedTotal.Add(1)
