@@ -638,7 +638,12 @@ func (c *Cluster) reconcileReservations(ctx context.Context) {
 	now := time.Now().Unix()
 	for _, id := range c.fsm.expiredReservationIDs(now) {
 		p, _ := c.fsm.get(id)
-		if err := c.CancelReservation(ctx, id); err != nil {
+		if c.reservationSweepReadHook != nil {
+			c.reservationSweepReadHook(id)
+		}
+		// Names the expiry read here, so a renew that lands before the
+		// cancel keeps the row (cancelExpiredReservation).
+		if err := c.cancelExpiredReservation(ctx, p); err != nil {
 			c.logger.Warn("cluster: cancel expired reservation failed; will retry next tick",
 				"sandbox_id", id, "owner", p.OwnerNodeID, "err", err)
 			continue

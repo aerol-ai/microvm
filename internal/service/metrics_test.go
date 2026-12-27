@@ -102,6 +102,14 @@ func TestMetricHelpersIncrementExpectedCounters(t *testing.T) {
 	if got := expvarMapValue(clusterPromoteRetractTotal, "destroy_failed") - destroyFailedBefore; got != 1 {
 		t.Fatalf("promote retract destroy_failed delta = %d, want 1", got)
 	}
+
+	for _, result := range []string{"renewed", "unavailable", "refused", "failed"} {
+		before := expvarMapValue(clusterReservationRenewsTotal, result)
+		RecordReservationRenew(result)
+		if got := expvarMapValue(clusterReservationRenewsTotal, result) - before; got != 1 {
+			t.Fatalf("reservation renews %s delta = %d, want 1", result, got)
+		}
+	}
 }
 
 func TestClassifyMetricErrorsAndHelpers(t *testing.T) {

@@ -359,47 +359,57 @@ var ErrReservedPlacementGone = errors.New("reserved placement is no longer autho
 // legs of an overlapped reserved create. Resolving once before either leg
 // starts prevents a follower-cache race from giving the sandbox row and its
 // sealed credentials different incarnations.
-func (s *Service) ReservedSecretBinding(ctx context.Context, sandboxID string) (binding cluster.PlacementSecrets, err error) {
+func (s *Service) ReservedSecretBinding(ctx context.Context, sandboxID string) (cluster.PlacementSecrets, error) {
+	binding, _, err := s.ReservedSecretBindingAndExpiry(ctx, sandboxID)
+	return binding, err
+}
+
+// ReservedSecretBindingAndExpiry is ReservedSecretBinding, and the expiry
+// (Unix seconds; 0 for none) of the reservation it read. The target's renew
+// loop starts from it: the edge reserved the row a forward ago, so a hold
+// counted from the create's own start would run past the row's real end.
+// The expiry stays out of PlacementSecrets, which rides the wire.
+func (s *Service) ReservedSecretBindingAndExpiry(ctx context.Context, sandboxID string) (binding cluster.PlacementSecrets, expiresUnix int64, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			binding = cluster.PlacementSecrets{}
+			binding, expiresUnix = cluster.PlacementSecrets{}, 0
 			err = fmt.Errorf("resolve reserved secret binding: %v", recovered)
 		}
 	}()
 	if s == nil {
-		return cluster.PlacementSecrets{}, errors.New("cluster service is unavailable")
+		return cluster.PlacementSecrets{}, 0, errors.New("cluster service is unavailable")
 	}
 	sandboxID = strings.TrimSpace(sandboxID)
 	if sandboxID == "" {
-		return cluster.PlacementSecrets{}, errors.New("reserved sandbox id is required")
+		return cluster.PlacementSecrets{}, 0, errors.New("reserved sandbox id is required")
 	}
 	c := s.Cluster()
 	if c == nil {
-		return cluster.PlacementSecrets{}, errors.New("cluster placement is unavailable")
+		return cluster.PlacementSecrets{}, 0, errors.New("cluster placement is unavailable")
 	}
 	placements, err := c.AuthoritativePlacementsByIDs(ctx, []string{sandboxID})
 	if err != nil {
-		return cluster.PlacementSecrets{}, fmt.Errorf("authoritative reserved placement read before secret seal: %w", err)
+		return cluster.PlacementSecrets{}, 0, fmt.Errorf("authoritative reserved placement read before secret seal: %w", err)
 	}
 	placement, ok := placements[sandboxID]
 	if !ok || placement.SandboxID != sandboxID || !placement.IsReserved() {
-		return cluster.PlacementSecrets{}, ErrReservedPlacementGone
+		return cluster.PlacementSecrets{}, 0, ErrReservedPlacementGone
 	}
 	if ownerID := strings.TrimSpace(placement.OwnerNodeID); ownerID == "" || ownerID != s.selfNodeID() {
-		return cluster.PlacementSecrets{}, fmt.Errorf("%w: reserved placement is not owned by this node", ErrReservedPlacementGone)
+		return cluster.PlacementSecrets{}, 0, fmt.Errorf("%w: reserved placement is not owned by this node", ErrReservedPlacementGone)
 	}
 	incarnationID := strings.TrimSpace(placement.IncarnationID)
 	if incarnationID == "" {
-		return cluster.PlacementSecrets{}, errors.New("reserved placement incarnation_id is required")
+		return cluster.PlacementSecrets{}, 0, errors.New("reserved placement incarnation_id is required")
 	}
 	if placement.ExpiresUnix > 0 && time.Now().Unix() >= placement.ExpiresUnix {
-		return cluster.PlacementSecrets{}, fmt.Errorf("%w: reserved placement has expired", ErrReservedPlacementGone)
+		return cluster.PlacementSecrets{}, 0, fmt.Errorf("%w: reserved placement has expired", ErrReservedPlacementGone)
 	}
 	recipients := secrets.NormalizeRecipients(placement.SecretRecipients)
 	if len(recipients) == 0 {
 		recipients = []string{s.selfNodeID()}
 	}
-	return cluster.PlacementSecrets{Recipients: recipients, IncarnationID: incarnationID}, nil
+	return cluster.PlacementSecrets{Recipients: recipients, IncarnationID: incarnationID}, placement.ExpiresUnix, nil
 }
 
 func (s *Service) sealAndDistributeForIncarnation(ctx context.Context, sandboxID string, req models.CreateSandboxRequest, recipients []string, incarnationID string) (cluster.PlacementSecrets, error) {

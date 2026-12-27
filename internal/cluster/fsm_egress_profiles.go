@@ -31,7 +31,7 @@ const (
 // it once per release that adds such a feature, and give the feature its
 // own constant naming the version that introduced it.
 const (
-	fsmOpsVersion              = 51
+	fsmOpsVersion              = 52
 	egressProfileFSMOpsVersion = 1 // opPutEgressProfile, opDeleteEgressProfile
 	// auditCallerFSMOpsVersion: audit records carry a hash-covered caller
 	// field (AuditCallerWritesAllowed).
@@ -142,7 +142,11 @@ const (
 // delete_proof_await.go; a placeholder too); 51 is a token's first use,
 // opMarkAPITokenFirstUse, and a renewal's successor on opPutAPIToken
 // (apiTokenFirstUseFSMOpsVersion in fsm_token_first_use.go; a placeholder
-// too).
+// too); 52 is a reservation renew, opPlace's refusal of a reservation
+// another node owns, and the sweep's cancel that skips a renewed row:
+// RenewOnly with RenewTTLSeconds, RefuseOtherOwnerReservation and
+// ExpectedExpiresUnix, no new op (reservationOwnerFenceFSMOpsVersion in
+// reservation_owner_fence.go; a placeholder too).
 // Versions
 // 6 to 8 are the gates in the block above.
 

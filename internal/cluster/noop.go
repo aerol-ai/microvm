@@ -158,6 +158,9 @@ func (n *Noop) ReserveOnTarget(ctx context.Context, sandboxID string, target Pla
 	return nil
 }
 func (n *Noop) CancelReservation(ctx context.Context, sandboxID string) error { return nil }
+
+// RenewReservation: with cluster mode off no reservation expires.
+func (n *Noop) RenewReservation(context.Context, string, string, time.Duration) error { return nil }
 func (n *Noop) SetNodeDrainState(ctx context.Context, nodeID string, drained bool) error {
 	return nil
 }
