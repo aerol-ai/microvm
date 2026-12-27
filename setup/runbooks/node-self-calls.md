@@ -7,8 +7,9 @@ uses it in two ways:
   but belongs on another (the sandbox's owner, or the leader) goes on with
   a forward marker and the caller's own credential. The node that runs it
   checks the caller's rights, not the forwarding node's.
-- **To call a few routes for itself.** No caller is behind these. There
-  are six, and only six:
+- **To call a few routes for itself.** No caller is behind these. Six
+  are customer routes, and no other customer route takes a node's own
+  call:
 
   | Route | Who calls it, and why |
   |---|---|
@@ -19,13 +20,26 @@ uses it in two ways:
   | `DELETE /v1/cluster/nodes/{id}` | a server: a node delete, sent on to the leader |
   | `DELETE /v1/cluster/members/{id}` | a node leaving; a server sending a member remove on to the leader |
 
+  A node also calls the cluster's internal routes as itself. This rule
+  does not count them, and does not change them. Most sit under
+  `/v1/cluster/internal/...`. Four sit beside the customer routes: the
+  leader's commands to one node.
+
+  | Route | Who calls it, and why |
+  |---|---|
+  | `POST /v1/cluster/nodes/{id}/upgrade` | the leader: a rollout step on this node |
+  | `GET /v1/cluster/nodes/{id}/upgrade` | the leader: this node's upgrade state |
+  | `POST /v1/cluster/nodes/{id}/move` | the leader: an evacuate move on this node |
+  | `POST /v1/cluster/nodes/{id}/restore-holds` | the leader: the admin's keep or delete of a copy this node holds after a restore |
+
 Every other customer route refuses a node's call that has no forward
 marker: `403` with "may not make this call as itself" (#2015). Nothing on
-the route runs. The cluster's internal routes (`/v1/cluster/internal/...`)
-are not changed. A single node has no node callers, so it refuses nothing
+the route runs. A single node has no node callers, so it refuses nothing
 (only the [observe-mode alert](#observe-mode-left-on-sandboxdnodeselfcallsobserveon)
-can fire there). The list is the rows marked `selfCall` in
-`internal/routetable/routetable.go`.
+can fire there). The six are the rows marked `selfCall` in
+`internal/routetable/routetable.go`, pinned by `nodeSelfCallRoutes` in
+`pkg/api/route_table_test.go`. The cluster's internal routes have the
+`cluster.internal` permission, which the rule skips.
 
 The refusal happens after the route's own role check, so it only ever
 narrows what a node could do before. Each node logs and counts what it
