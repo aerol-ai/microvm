@@ -1682,12 +1682,13 @@ with the `aerolvm.io/accept-data-ring` annotation the condition gives.
 
 `SandboxdGatewaySignerNotReady`: in a remote cell, the gateways sign
 sandbox tokens with keys they keep in one Kubernetes Secret,
-`<cluster name>-gateway-signer`. Only the gateways' service account may
-read or change it. This gateway has not been ready for 10 minutes (a
-gateway that can read the Secret but not write it still signs, yet is not
-ready). Workers ask
-another gateway, and tokens made before keep working. If every gateway
-shows this, no new sandbox token can be made in the cell.
+`<cluster name>-gateway-signer`. The gateways' service account may
+read and change it, and so may the operator's, whose Role covers every
+Secret in that namespace; workers may not. This gateway has not been
+ready for 10 minutes (a gateway that can read the Secret but not write it
+still signs, yet is not ready). Workers ask another gateway, and tokens
+made before keep working. If every gateway shows this, no new sandbox
+token can be made in the cell.
 
 The gateway's `/health` shows why in `gateway_signer`:
 
@@ -1830,18 +1831,20 @@ worker cannot sign a key that another node takes.
 The gateways write the root's public half to the ConfigMap
 `<cluster name>-gateway-root`, under the key `roots`. The chart makes it in
 two namespaces: the gateways' and the workers' (`cluster.workerNamespace`),
-since a pod can mount only a ConfigMap of its own namespace. Only the
-gateways' service account may change it: the chart's Role gives it get and
-update on that one name in each namespace. Every gateway and worker mounts
-it read-only at `/etc/aerolvm/gateway-root` and takes only keys that a root
-it lists signed. A node that finds no root takes no key. It never falls
-back to anything else.
+since a pod can mount only a ConfigMap of its own namespace. The chart's
+Role for the gateways gives their service account get and update on that
+one name in each namespace. The operator's service account may change it
+too: its Role covers every ConfigMap in both namespaces. A worker's account
+may not. Every gateway and worker mounts it read-only at
+`/etc/aerolvm/gateway-root` and takes only keys that a root it lists
+signed. A node that finds no root takes no key. It never falls back to
+anything else.
 
-The chart gives no one else a right to write it. But anyone your cluster
-lets update ConfigMaps in either namespace (a cluster admin, a CI account
-bound to `edit`) can write it too, and so can add a root of their own:
-nodes then take keys that root signed, until the gateways write theirs
-back. Keep that list short.
+Beyond those two, the chart gives no one a right to write it. But anyone
+your cluster lets update ConfigMaps in either namespace (a cluster admin,
+a CI account bound to `edit`) can write it too, and so can add a root of
+their own: nodes then take keys that root signed, until the gateways write
+theirs back. Keep that list short.
 
 The gateways write exactly one root, the Secret's. If the ConfigMap holds
 anything else (another root added, an old root, text that does not read,

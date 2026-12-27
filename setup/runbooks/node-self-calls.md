@@ -20,10 +20,13 @@ uses it in two ways:
   | `DELETE /v1/cluster/nodes/{id}` | a server: a node delete, sent on to the leader |
   | `DELETE /v1/cluster/members/{id}` | a node leaving; a server sending a member remove on to the leader |
 
-  A node also calls the cluster's internal routes as itself. This rule
-  does not count them, and does not change them. Most sit under
-  `/v1/cluster/internal/...`. Four sit beside the customer routes: the
-  leader's commands to one node.
+  A node also calls the cluster's internal routes as itself. They are
+  not customer routes: no user or admin token reaches them, and the rule
+  skips them (their permission is `cluster.internal`). They are every
+  route under `/v1/cluster/internal/...` and four under
+  `/v1/cluster/nodes/{id}/`. Among them are seven commands a server sends
+  to one node, which are also the only routes Aerol's cell may call on a
+  remote cell's nodes:
 
   | Route | Who calls it, and why |
   |---|---|
@@ -31,15 +34,19 @@ uses it in two ways:
   | `GET /v1/cluster/nodes/{id}/upgrade` | the leader: this node's upgrade state |
   | `POST /v1/cluster/nodes/{id}/move` | the leader: an evacuate move on this node |
   | `POST /v1/cluster/nodes/{id}/restore-holds` | the leader: the admin's keep or delete of a copy this node holds after a restore |
+  | `POST /v1/cluster/internal/upgrade-prepare` | a server: start this node's upgrade pre-step |
+  | `GET /v1/cluster/internal/upgrade-prepare` | a server: this node's pre-step state |
+  | `GET /v1/cluster/internal/audit-export` | a server: how far this node's audit export has got |
 
 Every other customer route refuses a node's call that has no forward
 marker: `403` with "may not make this call as itself" (#2015). Nothing on
 the route runs. A single node has no node callers, so it refuses nothing
 (only the [observe-mode alert](#observe-mode-left-on-sandboxdnodeselfcallsobserveon)
 can fire there). The six are the rows marked `selfCall` in
-`internal/routetable/routetable.go`, pinned by `nodeSelfCallRoutes` in
-`pkg/api/route_table_test.go`. The cluster's internal routes have the
-`cluster.internal` permission, which the rule skips.
+`internal/routetable/routetable.go`, and the seven the rows marked
+`command`. `TestNodeSelfCallsRunbookListsTheRows` in
+`internal/routetable` fails when either table here differs from those
+rows.
 
 The refusal happens after the route's own role check, so it only ever
 narrows what a node could do before. Each node logs and counts what it

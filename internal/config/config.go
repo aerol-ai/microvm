@@ -2515,7 +2515,8 @@ type Config struct {
 	// ClusterGatewayRootConfigMap is the ConfigMap, in the gateway's own
 	// namespace, that a signer gateway publishes the gateways' root to
 	// (#2004, gatewaysigner RootMap), SB_CLUSTER_GATEWAY_ROOT_CONFIGMAP.
-	// The chart makes it and lets only the gateways update it.
+	// The chart makes it and lets the gateways update it; the operator's
+	// Role, which covers every ConfigMap in the namespace, can too.
 	ClusterGatewayRootConfigMap string
 	// ClusterGatewayRootNamespaces are the other namespaces the signer
 	// gateway writes the same ConfigMap in, SB_CLUSTER_GATEWAY_ROOT_NAMESPACES
