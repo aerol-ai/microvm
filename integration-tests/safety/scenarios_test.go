@@ -362,6 +362,52 @@ func TestShortNodeCertScenariosSetTheTTL(t *testing.T) {
 	}
 }
 
+// isolate-jitless and the SB_ISOLATE_JITLESS=true line go together. UC-109
+// wants jitless mode when the capability is declared and fails a node that
+// runs the JIT, so a dropped or misspelt line costs a paid run to find; this
+// finds it offline. The line must be followed by a sandboxd restart, or the
+// running sandboxd never reads it. A scenario that sets the line without the
+// capability has UC-109 want the JIT on a jitless node.
+func TestJitlessScenariosSetTheFlag(t *testing.T) {
+	lineRe := regexp.MustCompile(`(?m)^\s*echo 'SB_ISOLATE_JITLESS=true' \| sudo tee -a /etc/sandboxd/sandboxd\.env\b`)
+	restartRe := regexp.MustCompile(`(?m)^\s*sudo systemctl restart sandboxd\s*$`)
+	commentRe := regexp.MustCompile(`(?m)^\s*#.*$`)
+	checked := 0
+	for _, f := range capsFiles(t) {
+		caps := map[string]bool{}
+		for _, c := range capsList(t, f) {
+			caps[c] = true
+		}
+		declared := caps["isolate-jitless"]
+		tfvars := strings.TrimSuffix(f, ".caps.yml") + ".tfvars"
+		raw, err := os.ReadFile(tfvars)
+		if err != nil {
+			t.Fatal(err)
+		}
+		code := commentRe.ReplaceAll(raw, nil)
+		line := lineRe.FindIndex(code)
+		switch {
+		case declared && line == nil:
+			t.Errorf("%s declares isolate-jitless but %s does not append SB_ISOLATE_JITLESS=true to /etc/sandboxd/sandboxd.env: UC-109 would fail on a JIT node",
+				filepath.Base(f), filepath.Base(tfvars))
+		case declared && !restartRe.Match(code[line[1]:]):
+			t.Errorf("%s: no \"sudo systemctl restart sandboxd\" after the SB_ISOLATE_JITLESS line, so the running sandboxd never reads it", filepath.Base(tfvars))
+		case !declared && strings.Contains(string(code), "SB_ISOLATE_JITLESS"):
+			t.Errorf("%s sets SB_ISOLATE_JITLESS but %s does not declare isolate-jitless, so UC-109 wants the JIT on a jitless node",
+				filepath.Base(tfvars), filepath.Base(f))
+		}
+		if declared && (!caps["isolate"] || !caps["isolate-jail"]) {
+			t.Errorf("%s declares isolate-jitless without isolate and isolate-jail: UC-109, the only case that reads it, would not run", filepath.Base(f))
+		}
+		if declared {
+			checked++
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no scenario declares isolate-jitless; this guard would pass having checked nothing")
+	}
+}
+
 // spare-server and a blank spare-server node go together: UC-694 joins that
 // machine as a late server. A scenario that declares the capability without
 // the machine fails UC-694 on a node that is not there; one with the machine

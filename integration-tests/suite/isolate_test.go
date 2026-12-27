@@ -4,6 +4,7 @@ package suite
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"strings"
 	"testing"
@@ -113,13 +114,23 @@ func newIsolateSandbox(t *testing.T, c *harness.Client, moduleRef, tenant string
 // body as stdout. Returns the stdout.
 func execFetch(t *testing.T, sb *microvm.Sandbox, urlPath string) string {
 	t.Helper()
+	out, err := execFetchErr(sb, urlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// execFetchErr is execFetch that hands the error back, for a check that
+// decides the verdict itself (UC-109's V8 mode check).
+func execFetchErr(sb *microvm.Sandbox, urlPath string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	res, err := sb.ExecCommand(ctx, urlPath)
 	if err != nil {
-		t.Fatalf("exec-fetch %q on %s: %v", urlPath, sb.ID, err)
+		return "", fmt.Errorf("exec-fetch %q on %s: %w", urlPath, sb.ID, err)
 	}
-	return res.Stdout
+	return res.Stdout, nil
 }
 
 // UC-103 — an isolate sandbox runs end-to-end: upload a bundle, create a
@@ -245,11 +256,22 @@ func TestIsolateJSBundleCatalogue(t *testing.T) {
 	}
 }
 
+// jailedBundle answers "jailed-ok", and on /wasm the type of the WebAssembly
+// global: "object" when V8 runs with its JIT, "undefined" under --jitless,
+// where V8 has no WebAssembly.
+const jailedBundle = `export default { async fetch(req) {
+  if (new URL(req.url).pathname === "/wasm") return new Response(typeof WebAssembly);
+  return new Response("jailed-ok");
+}};`
+
 // UC-109 — the workerd jail on a real host. Creates an isolate sandbox (so a
 // group process exists and is serving), then inspects that process over SSH:
 // it must run as the jail uid, with no_new_privs, under an enforcing seccomp
 // filter, rooted in its group chroot, in its own cgroup — and still answer a
 // fetch. This is the only place all five properties are proven together.
+// It also checks that the group's V8 runs in the mode the node's
+// SB_ISOLATE_JITLESS asks for, so single-node-isolate-jail-jitless proves
+// the jitless filter and V8 together.
 func TestIsolateJailRealizedOnHost(t *testing.T) {
 	harness.Require(t, sc, "UC-109")
 	targets := harness.LoadIntegrationTargets()
@@ -260,8 +282,7 @@ func TestIsolateJailRealizedOnHost(t *testing.T) {
 	target, _ := harness.SSHTarget(node)
 	c := client(t)
 
-	ref := uploadBundle(t, c, "itest-isolate-jailed",
-		`export default { async fetch() { return new Response("jailed-ok"); } };`)
+	ref := uploadBundle(t, c, "itest-isolate-jailed", jailedBundle)
 	sb := newIsolateSandbox(t, c, ref, "itest-jail", sdktypes.CreateSandboxOptions{})
 	waitRunning(t, sb)
 	if got := execFetch(t, sb, "/"); got != "jailed-ok" {
@@ -279,7 +300,7 @@ for pid in $pids; do
   echo "CGROUP $(sudo cat /proc/$pid/cgroup)"
   echo "CWD $(sudo readlink /proc/$pid/cwd)"
 done
-grep -E '^SB_ISOLATE_(JAIL_UID|JAIL_CHROOT_BASE|JAIL_CGROUP_ROOT|SECCOMP_MODE|USE_JAIL)=' /etc/sandboxd/sandboxd.env || true`
+grep -E '^SB_ISOLATE_(JAIL_UID|JAIL_CHROOT_BASE|JAIL_CGROUP_ROOT|SECCOMP_MODE|USE_JAIL|JITLESS)=' /etc/sandboxd/sandboxd.env || true`
 	out, err := harness.SSHRun(t, target, script)
 	if err != nil {
 		t.Fatalf("inspect workerd on %s: %v\n%s", target, err, out)
@@ -330,5 +351,16 @@ grep -E '^SB_ISOLATE_(JAIL_UID|JAIL_CHROOT_BASE|JAIL_CGROUP_ROOT|SECCOMP_MODE|US
 	}
 	if seen == 0 {
 		t.Fatalf("no workerd process inspected:\n%s", out)
+	}
+
+	// The setting reaches V8 only through the group's config (v8Flags), and
+	// in #2358 it never did: a node set to jitless ran its groups with the
+	// JIT. So ask the jailed group itself. The mode to want comes from the
+	// scenario, not the node, so a setting that never landed fails the
+	// jitless row instead of passing it as a second JIT row. As for
+	// sandboxd, the last line in sandboxd.env wins (env keeps the last).
+	answer, fetchErr := execFetchErr(sb, "/wasm")
+	if err := harness.CheckIsolateJitMode(sc.Has(harness.CapIsolateJitless), env["SB_ISOLATE_JITLESS"], answer, fetchErr); err != nil {
+		t.Errorf("V8 mode of the jailed group: %v", err)
 	}
 }

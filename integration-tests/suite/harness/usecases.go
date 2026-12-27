@@ -43,10 +43,17 @@ const (
 	CapPrivateCloud Capability = "private-cloud"
 	// CapIsolateJail gates UC-109: the node runs isolate with
 	// SB_ISOLATE_USE_JAIL=true (the default) and the suite may SSH in to
-	// inspect the workerd process. Only single-node-isolate-jail advertises it;
-	// the other isolate scenarios still run jail-off, so their UC-103..105
-	// coverage is unaffected by a jail regression and vice versa.
+	// inspect the workerd process. single-node-isolate-jail advertises it, and
+	// single-node-isolate-jail-jitless for the same box with
+	// SB_ISOLATE_JITLESS=true; single-node-isolate still runs jail-off, so its
+	// UC-103..105 coverage is unaffected by a jail regression and vice versa.
 	CapIsolateJail Capability = "isolate-jail"
+	// CapIsolateJitless says the scenario sets SB_ISOLATE_JITLESS=true on its
+	// node (single-node-isolate-jail-jitless). It gates no use case. UC-109
+	// takes the V8 mode it wants from this capability, not from the node:
+	// a check that asked the node passed a dropped or misspelt setting as a
+	// second JIT row. See CheckIsolateJitMode.
+	CapIsolateJitless Capability = "isolate-jitless"
 	// CapIngressProxyRouting: every node runs SB_INGRESS_PROXY_ROUTING
 	// (plans/ingress-proxy-routing.md). Caddy has static routes only,
 	// sandboxd answers "where" over loopback DNS, and raw TCP host ports are
@@ -342,7 +349,7 @@ type UseCase struct {
 // is supposed to catch typos.
 var KnownCapabilities = map[Capability]bool{
 	CapDocker: true, CapFirecracker: true, CapGvisor: true, CapWasm: true,
-	CapIsolate: true, CapIsolateJail: true, CapGPU: true, CapDomain: true, CapIngressProxyRouting: true,
+	CapIsolate: true, CapIsolateJail: true, CapIsolateJitless: true, CapGPU: true, CapDomain: true, CapIngressProxyRouting: true,
 	CapCluster: true, CapCustomDomains: true, CapExternalDNSZone: true,
 	CapMixedArchNegative: true, CapPlatformVolumes: true, CapBenchmark: true, CapNoHostFirewall: true,
 	CapDockerPool: true, CapDockerNetnsPool: true, CapDockerEngine: true,
