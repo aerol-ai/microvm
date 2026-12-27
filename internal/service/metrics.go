@@ -166,7 +166,9 @@ func RecordCreateReservationState(state string) {
 // RecordPromoteRetract increments aerolvm_cluster_promote_retract_total after
 // an overlapped create/promote failure path finishes its sync retract.
 // result is typically "ok", "delete_placement_failed", or
-// "delete_secrets_failed".
+// "delete_secrets_failed". A lost reservation's retract also gives
+// "secrets_kept_moved" (its lifetime is another node's now) and
+// "secrets_kept_read_failed" (no strict read to tell).
 func RecordPromoteRetract(result string) {
 	result = strings.TrimSpace(result)
 	if result == "" {

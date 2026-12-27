@@ -966,7 +966,8 @@ type Client interface {
 	CancelReservation(ctx context.Context, sandboxID string) error
 
 	// RenewReservation moves this node's own live reservation of sandboxID,
-	// for incarnationID, to expire ttl from now. The target sends it while a
+	// for incarnationID, to expire ttl (at most MaxReservationRenewTTL)
+	// after the leader appends the renew. The target sends it while a
 	// create longer than a third of the TTL runs, so the id cannot be
 	// reserved again elsewhere under it (reservation_owner_fence.go). It
 	// refuses and writes nothing when the row is gone, placed, expired, or

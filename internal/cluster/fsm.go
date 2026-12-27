@@ -336,6 +336,14 @@ type command struct {
 	// reservation_owner_fence.go).
 	RenewOnly                   bool `json:"renew_only,omitempty"`
 	RefuseOtherOwnerReservation bool `json:"refuse_other_owner_reservation,omitempty"`
+	// RenewTTLSeconds is a renew's hold. The FSM moves the expiry to the
+	// entry's own time plus it, capped at MaxReservationRenewTTL, so the
+	// proposer's clock never decides the expiry. ExpectedExpiresUnix, on the
+	// reservation sweep's opCancelReserve, is the expiry the sweep saw: a
+	// row whose expiry moved since (a renew landed) is left alone. Same
+	// gate as RenewOnly; zero on every other entry.
+	RenewTTLSeconds     int64 `json:"renew_ttl_seconds,omitempty"`
+	ExpectedExpiresUnix int64 `json:"expected_expires_unix,omitempty"`
 	// NodeDeny carries the deleted node for opDenyNode (fsm_node_deny.go).
 	NodeDeny *NodeDenyRecord `json:"node_deny,omitempty"`
 	// JoinToken carries opPutJoinToken, JoinTokenID opDeleteJoinToken,
@@ -1647,6 +1655,11 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		if strings.TrimSpace(existing.IncarnationID) != expectedIncarnationID {
 			// A delayed rollback for an older reuse of this ID is already
 			// satisfied and must not cancel the current reservation.
+			return nil
+		}
+		if cmd.ExpectedExpiresUnix != 0 && existing.ExpiresUnix != cmd.ExpectedExpiresUnix {
+			// The sweep read the row expired, and a renew moved it before
+			// this entry: the create still runs and holds it.
 			return nil
 		}
 		f.releaseNameLocked(cmd.SandboxID, placementName(existing))

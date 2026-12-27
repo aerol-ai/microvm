@@ -51,10 +51,14 @@ func fenceReserve(id, owner, incarnation string, expires int64) command {
 	return command{Op: opReserve, SandboxID: id, OwnerNodeID: owner, IncarnationID: incarnation, ExpiresUnix: expires}
 }
 
-func fenceRenew(id, owner, incarnation string, expires int64) command {
-	cmd := fenceReserve(id, owner, incarnation, expires)
-	cmd.RenewOnly = true
+func withExpires(cmd command, expires int64) command {
+	cmd.ExpiresUnix = expires
 	return cmd
+}
+
+// fenceRenew is a renew that holds the row ttl seconds past its entry.
+func fenceRenew(id, owner, incarnation string, ttl int64) command {
+	return command{Op: opReserve, RenewOnly: true, SandboxID: id, OwnerNodeID: owner, IncarnationID: incarnation, RenewTTLSeconds: ttl}
 }
 
 func fencePlace(id, owner, incarnation string, refuse bool) command {
@@ -84,25 +88,31 @@ func TestPlacementFSMReservationRenew(t *testing.T) {
 		wantOwner string
 	}{
 		{name: "live, same owner and lifetime: the expiry moves", at: fenceT0 + 40,
-			cmd: fenceRenew(id, "node-a", inc, fenceT0+160), wantExpires: fenceT0 + 160, wantOwner: "node-a"},
-		{name: "an older renew behind a newer one: the expiry stays", at: fenceT0 + 40,
-			cmd: fenceRenew(id, "node-a", inc, fenceT0+100), wantExpires: expires, wantOwner: "node-a"},
+			cmd: fenceRenew(id, "node-a", inc, 120), wantExpires: fenceT0 + 160, wantOwner: "node-a"},
+		{name: "a hold that ends before the row's: the expiry stays", at: fenceT0 + 40,
+			cmd: fenceRenew(id, "node-a", inc, 60), wantExpires: expires, wantOwner: "node-a"},
 		{name: "at the expiry second: still live", at: expires,
-			cmd: fenceRenew(id, "node-a", inc, expires+120), wantExpires: expires + 120, wantOwner: "node-a"},
+			cmd: fenceRenew(id, "node-a", inc, 120), wantExpires: expires + 120, wantOwner: "node-a"},
+		// P3-2: the entry's time decides. A proposer whose clock is far
+		// behind or ahead sends the same hold and gets the same expiry.
+		{name: "an expiry in the entry is ignored", at: fenceT0 + 40,
+			cmd: withExpires(fenceRenew(id, "node-a", inc, 120), fenceT0+90_000), wantExpires: fenceT0 + 160, wantOwner: "node-a"},
+		{name: "a hold above the cap is capped", at: fenceT0 + 40,
+			cmd: fenceRenew(id, "node-a", inc, 3600), wantExpires: fenceT0 + 40 + int64(MaxReservationRenewTTL/time.Second), wantOwner: "node-a"},
 		{name: "past its expiry: refused", at: expires + 1,
-			cmd: fenceRenew(id, "node-a", inc, expires+121), wantErr: ErrReservationConflict, wantText: "expired before its renew"},
+			cmd: fenceRenew(id, "node-a", inc, 120), wantErr: ErrReservationConflict, wantText: "expired before its renew"},
 		{name: "another node: refused", at: fenceT0 + 40,
-			cmd: fenceRenew(id, "node-b", inc, fenceT0+160), wantErr: ErrReservationConflict, wantText: "reserved for node node-a"},
+			cmd: fenceRenew(id, "node-b", inc, 120), wantErr: ErrReservationConflict, wantText: "reserved for node node-a"},
 		{name: "another lifetime: refused", at: fenceT0 + 40,
-			cmd: fenceRenew(id, "node-a", "inc-other", fenceT0+160), wantErr: ErrIncarnationConflict},
+			cmd: fenceRenew(id, "node-a", "inc-other", 120), wantErr: ErrIncarnationConflict},
 		{name: "promoted: refused as placed", at: fenceT0 + 40,
 			before: []command{fencePlace(id, "node-a", inc, true)},
 			// "is already placed": the sentinel's own words say "already
 			// placed or reserved", so the bare phrase matched every refusal.
-			cmd: fenceRenew(id, "node-a", inc, fenceT0+160), wantErr: ErrReservationConflict, wantText: id + " is already placed"},
+			cmd: fenceRenew(id, "node-a", inc, 120), wantErr: ErrReservationConflict, wantText: id + " is already placed"},
 		{name: "cancelled by the sweep: refused, not made again", at: expires + 6,
 			before: []command{{Op: opCancelReserve, SandboxID: id, ExpectedIncarnationID: inc}},
-			cmd:    fenceRenew(id, "node-a", inc, expires+126), wantErr: ErrReservationConflict, wantText: "has no reservation to renew"},
+			cmd:    fenceRenew(id, "node-a", inc, 120), wantErr: ErrReservationConflict, wantText: "has no reservation to renew"},
 		{name: "entry from before the fence: a plain reserve over the expired row", at: expires + 1,
 			cmd: fenceReserve(id, "node-b", "inc-b", expires+121), wantExpires: expires + 121, wantOwner: "node-b"},
 	}
@@ -131,6 +141,14 @@ func TestPlacementFSMReservationRenew(t *testing.T) {
 			if !hasRow || !after.IsReserved() || after.ExpiresUnix != tc.wantExpires || after.OwnerNodeID != tc.wantOwner {
 				t.Fatalf("row after = %+v (%v), want Reserved by %s until %d", after, hasRow, tc.wantOwner, tc.wantExpires)
 			}
+			// A write that moves the row raises its Version and stamps it
+			// with the entry's time, so a reader that compares versions sees
+			// the change; one that keeps the expiry writes nothing.
+			if moved := tc.wantExpires != before.ExpiresUnix; moved != (after.Version > before.Version) ||
+				(moved && after.UpdatedUnix != tc.at) || (!moved && !reflect.DeepEqual(before, after)) {
+				t.Fatalf("row version %d -> %d, updated %d -> %d at %d; want a raised version and the entry's time only when the expiry moved",
+					before.Version, after.Version, before.UpdatedUnix, after.UpdatedUnix, tc.at)
+			}
 			if claim, ok := l.fsm.pendingReservationClaims[id]; !ok || claim.ExpiresUnix != tc.wantExpires {
 				t.Fatalf("pending claim = %+v (%v), want its expiry at %d: the held capacity must follow the row", claim, ok, tc.wantExpires)
 			}
@@ -153,13 +171,22 @@ func TestPlacementFSMReservationRenew(t *testing.T) {
 		}
 	})
 
-	t.Run("a renew that names no sandbox or owner is refused", func(t *testing.T) {
+	t.Run("a renew that names no sandbox, owner or hold is refused", func(t *testing.T) {
 		l := newFenceLog(t)
 		l.must(fenceT0, fenceReserve(id, "node-a", inc, expires))
 		before, _ := l.fsm.get(id)
-		for _, cmd := range []command{fenceRenew(" ", "node-a", inc, expires+60), fenceRenew(id, " ", inc, expires+60)} {
-			if err := l.apply(fenceT0+1, cmd); err == nil || !strings.Contains(err.Error(), "requires sandbox_id and owner_node_id") {
-				t.Fatalf("renew %+v = %v", cmd, err)
+		for _, tc := range []struct {
+			cmd  command
+			want string
+		}{
+			{fenceRenew(" ", "node-a", inc, 60), "requires sandbox_id and owner_node_id"},
+			{fenceRenew(id, " ", inc, 60), "requires sandbox_id and owner_node_id"},
+			// An entry with only an expiry, as the first renews were sent.
+			{withExpires(fenceRenew(id, "node-a", inc, 0), expires+60), "requires renew_ttl_seconds"},
+			{fenceRenew(id, "node-a", inc, -5), "requires renew_ttl_seconds"},
+		} {
+			if err := l.apply(fenceT0+1, tc.cmd); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("renew %+v = %v, want %q", tc.cmd, err, tc.want)
 			}
 		}
 		if after, _ := l.fsm.get(id); !reflect.DeepEqual(before, after) {
@@ -246,14 +273,21 @@ func TestReservationOwnerFenceReplaysTheSame(t *testing.T) {
 	log := []entry{
 		{fenceT0, fenceReserve("sb-1", "node-a", "inc-1", fenceT0+120)},
 		{fenceT0, fenceReserve("sb-2", "node-a", "inc-2", fenceT0+120)},
-		{fenceT0 + 40, fenceRenew("sb-1", "node-a", "inc-1", fenceT0+160)},
+		{fenceT0 + 40, fenceRenew("sb-1", "node-a", "inc-1", 120)},
 		{fenceT0 + 41, command{Op: opReassign, SandboxID: "sb-2", OwnerNodeID: "node-b", ExpectedIncarnationID: "inc-2"}},
 		// split here
 		{fenceT0 + 42, fencePlace("sb-2", "node-a", "inc-2", true)},
-		{fenceT0 + 100, fenceRenew("sb-2", "node-b", "inc-2", fenceT0+240)},
-		{fenceT0 + 150, fenceRenew("sb-1", "node-a", "inc-1", fenceT0+270)},
+		{fenceT0 + 100, fenceRenew("sb-2", "node-b", "inc-2", 140)},
+		{fenceT0 + 150, fenceRenew("sb-1", "node-a", "inc-1", 120)},
 		{fenceT0 + 151, fencePlace("sb-1", "node-a", "inc-1", true)},
 		{fenceT0 + 152, fencePlace("sb-2", "node-a", "inc-2", false)},
+		// The sweep read sb-3 expired at its first expiry, and a renew
+		// landed before the cancel: kept. A cancel of the expiry the row
+		// has then ends it.
+		{fenceT0 + 153, fenceReserve("sb-3", "node-a", "inc-3", fenceT0+160)},
+		{fenceT0 + 155, fenceRenew("sb-3", "node-a", "inc-3", 120)},
+		{fenceT0 + 161, sweepCancel("sb-3", "inc-3", fenceT0+160)},
+		{fenceT0 + 276, sweepCancel("sb-3", "inc-3", fenceT0+275)},
 	}
 	const split = 4
 	run := func(l *fenceLog, from int) []string {
@@ -294,19 +328,92 @@ func TestReservationOwnerFenceReplaysTheSame(t *testing.T) {
 	if got := run(restored, split); !reflect.DeepEqual(got, first[split:]) {
 		t.Fatalf("answers after a restore %q, live %q", got, first[split:])
 	}
-	for _, id := range []string{"sb-1", "sb-2"} {
-		want, _ := live.fsm.get(id)
+	for _, id := range []string{"sb-1", "sb-2", "sb-3"} {
+		want, wantOK := live.fsm.get(id)
 		for name, l := range map[string]*fenceLog{"replay": replay, "restored": restored} {
-			if got, _ := l.fsm.get(id); !reflect.DeepEqual(got, want) {
-				t.Fatalf("%s %s = %+v, live %+v", name, id, got, want)
+			if got, ok := l.fsm.get(id); ok != wantOK || !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s %s = %+v (%v), live %+v (%v)", name, id, got, ok, want, wantOK)
 			}
 		}
+	}
+	if _, ok := live.fsm.get("sb-3"); ok {
+		t.Fatal("the cancel of the renewed expiry left sb-3")
 	}
 	// The fence did its work in this log: the late promote of sb-2 was
 	// refused, its renew by node-b landed, and only the entry from before
 	// the fence took it back.
 	if !strings.Contains(first[4], "reserved for node node-b") || first[5] != "" || first[8] != "" {
 		t.Fatalf("answers %q", first)
+	}
+}
+
+// sweepCancel is the reservation sweep's cancel of a row it read expiring
+// at expires.
+func sweepCancel(id, incarnation string, expires int64) command {
+	return command{Op: opCancelReserve, SandboxID: id, ExpectedIncarnationID: incarnation, ExpectedExpiresUnix: expires}
+}
+
+// rawApply puts cmd straight into c's log, past every proposer check.
+func rawApply(t *testing.T, c *Cluster, cmd command) {
+	t.Helper()
+	if err := c.raft.raft.Apply(mustEncode(t, cmd), 2*time.Second).Error(); err != nil {
+		t.Fatalf("raw apply %v %s: %v", cmd.Op, cmd.SandboxID, err)
+	}
+}
+
+// P3-1: the sweep reads a row expired, and an entry moves the row's
+// expiry before the sweep's cancel applies (a renew already in flight when
+// the sweep read, or a fresh reserve of the same lifetime). The cancel
+// names the expiry the sweep read, so it leaves that row; a row nothing
+// moved is cancelled as before.
+func TestReservationSweepSkipsARowThatMovedAfterItsRead(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	c, cleanup := newDeletedLifecycleTestCluster(t, "fence-sweep")
+	defer cleanup()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	// This test runs the sweep itself, at the moment it chooses.
+	c.reservationGCStop()
+	past, future := time.Now().Add(-5*time.Second).Unix(), time.Now().Add(time.Minute).Unix()
+	c.reservationSweepReadHook = func(id string) {
+		if id == "sb-moved" {
+			rawApply(t, c, fenceReserve("sb-moved", c.nodeID, "inc-moved", future))
+		}
+	}
+	rawApply(t, c, fenceReserve("sb-moved", c.nodeID, "inc-moved", past))
+	rawApply(t, c, fenceReserve("sb-still", c.nodeID, "inc-still", past))
+	c.reconcileReservations(ctx)
+	if p, ok := c.fsm.get("sb-moved"); !ok || !p.IsReserved() || p.ExpiresUnix != future {
+		t.Fatalf("sb-moved = %+v (%v); want it kept, reserved until %d", p, ok, future)
+	}
+	if p, ok := c.fsm.get("sb-still"); ok {
+		t.Fatalf("the sweep left a row nothing moved: %+v", p)
+	}
+
+	// The cancel itself: an expiry the row no longer has leaves it, the
+	// one it has ends it.
+	p, _ := c.fsm.get("sb-moved")
+	stale := p
+	stale.ExpiresUnix = past
+	if err := c.cancelExpiredReservation(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := c.fsm.get("sb-moved"); !ok || !reflect.DeepEqual(got, p) {
+		t.Fatalf("a cancel of an expiry the row no longer has changed it: %+v (%v)", got, ok)
+	}
+	if err := c.cancelExpiredReservation(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := c.fsm.get("sb-moved"); ok {
+		t.Fatalf("a cancel of the row's own expiry left it: %+v", got)
+	}
+	if err := c.cancelExpiredReservation(ctx, Placement{SandboxID: "sb-placed"}); err != nil {
+		t.Fatalf("a cancel of a row that is not reserved = %v, want nothing", err)
+	}
+	if err := c.cancelExpiredReservation(ctx, Placement{SandboxID: "sb-x", State: PlacementStateReserved}); !errors.Is(err, ErrIncarnationConflict) {
+		t.Fatalf("a cancel with no lifetime = %v, want ErrIncarnationConflict", err)
 	}
 }
 
@@ -338,17 +445,17 @@ func TestReservationOwnerFenceGatesOnServerVersions(t *testing.T) {
 	} {
 		// Straight into the log: the proposer's alive-target check would
 		// refuse a reservation for a node this test does not run.
-		payload, err := encodeCommand(cmd)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := c.raft.raft.Apply(payload, 2*time.Second).Error(); err != nil {
-			t.Fatalf("reserve %s: %v", cmd.SandboxID, err)
-		}
+		rawApply(t, c, cmd)
 	}
 
 	if err := c.RecordPlacement(ctx, "sb-other", nil, PlacementSecrets{IncarnationID: "inc-other"}); !errors.Is(err, ErrReservationConflict) {
 		t.Fatalf("promote of another node's reservation = %v, want ErrReservationConflict", err)
+	}
+	// The same promote forwarded by a peer keeps the field while every
+	// server applies it.
+	peerCtx := ContextWithApplyPeer(ctx, c.nodeID, nil)
+	if err := c.ApplyEncoded(peerCtx, mustEncode(t, fencePlace("sb-other", c.nodeID, "inc-other", true))); !errors.Is(err, ErrReservationConflict) {
+		t.Fatalf("forwarded promote of another node's reservation = %v, want ErrReservationConflict", err)
 	}
 	if p, _ := c.fsm.get("sb-other"); !p.IsReserved() || p.OwnerNodeID != "other-node" {
 		t.Fatalf("the refused promote moved the row: %+v", p)
@@ -401,6 +508,60 @@ func TestReservationOwnerFenceGatesOnServerVersions(t *testing.T) {
 	if p, _ := c.fsm.get("sb-own"); p.ExpiresUnix != own.ExpiresUnix {
 		t.Fatal("a renew with an old server wrote the row")
 	}
+	// P3-4: the leader checks the fields against its own Raft
+	// configuration, whatever the sender judged. A renew that skipped the
+	// proposer's check, or a worker's whose view missed the old server, is
+	// refused on a local apply and on a forward, and the refusal survives
+	// the forward's status.
+	renew, err := reservationRenewCommand("sb-own", "inc-own", c.nodeID, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.applyCommand(ctx, renew); !errors.Is(err, ErrReservationRenewUnavailable) {
+		t.Fatalf("renew applied past the proposer's check = %v, want ErrReservationRenewUnavailable", err)
+	}
+	if err := c.ApplyEncoded(peerCtx, mustEncode(t, renew)); !errors.Is(err, ErrReservationRenewUnavailable) {
+		t.Fatalf("forwarded renew with an old server = %v, want ErrReservationRenewUnavailable", err)
+	}
+	if p, _ := c.fsm.get("sb-own"); p.ExpiresUnix != own.ExpiresUnix {
+		t.Fatal("a gated renew wrote the row")
+	}
+	if got := forwardApplyStatus(ApplyErrorStatus(ErrReservationRenewUnavailable), ErrReservationRenewUnavailable.Error()); !errors.Is(got, ErrReservationRenewUnavailable) ||
+		errors.Is(got, ErrReservationConflict) {
+		t.Fatalf("the renew refusal after a forward = %v", got)
+	}
+	// The other fields are dropped, so the entry applies as before the
+	// fence on every server: a forwarded promote takes another node's
+	// reservation, and the sweep's cancel ends a row whatever expiry it
+	// names.
+	rawApply(t, c, fenceReserve("sb-fwd", "other-node", "inc-fwd", future))
+	if err := c.ApplyEncoded(peerCtx, mustEncode(t, fencePlace("sb-fwd", c.nodeID, "inc-fwd", true))); err != nil {
+		t.Fatalf("forwarded promote with an old server = %v, want the old behaviour", err)
+	}
+	if p, _ := c.fsm.get("sb-fwd"); p.IsReserved() || p.OwnerNodeID != c.nodeID {
+		t.Fatalf("row after the forwarded promote = %+v", p)
+	}
+	rawApply(t, c, fenceReserve("sb-gated", c.nodeID, "inc-gated", future))
+	if err := c.applyCommand(ctx, sweepCancel("sb-gated", "inc-gated", future-1)); err != nil {
+		t.Fatalf("sweep cancel with an old server = %v", err)
+	}
+	if p, ok := c.fsm.get("sb-gated"); ok {
+		t.Fatalf("the cancel kept the row as a newer server would: %+v", p)
+	}
+	rawApply(t, c, fenceReserve("sb-gated-fwd", c.nodeID, "inc-gated-fwd", future))
+	if err := c.ApplyEncoded(peerCtx, mustEncode(t, sweepCancel("sb-gated-fwd", "inc-gated-fwd", future-1))); err != nil {
+		t.Fatalf("forwarded sweep cancel with an old server = %v", err)
+	}
+	if p, ok := c.fsm.get("sb-gated-fwd"); ok {
+		t.Fatalf("the forwarded cancel kept the row as a newer server would: %+v", p)
+	}
+	gated, changed, err := c.gateFenceFields(command{Op: opPlace, SandboxID: "sb", RefuseDeletedLifecycle: true, RefuseOtherOwnerReservation: true})
+	if err != nil || !changed || gated.RefuseDeletedLifecycle || gated.RefuseOtherOwnerReservation {
+		t.Fatalf("gated promote = %+v, %v, %v; want both fields dropped", gated, changed, err)
+	}
+	if gated, changed, err := c.gateFenceFields(command{Op: opPlace, SandboxID: "sb"}); err != nil || changed || gated.SandboxID != "sb" {
+		t.Fatalf("a promote with no fence field = %+v, %v, %v; want it unchanged", gated, changed, err)
+	}
 	// The promote keeps its old behaviour while an old server may apply it.
 	if err := c.RecordPlacement(ctx, "sb-other", nil, PlacementSecrets{IncarnationID: "inc-other"}); err != nil {
 		t.Fatalf("promote with an old server = %v, want the old behaviour", err)
@@ -444,7 +605,6 @@ func TestAgentReservationOwnerFence(t *testing.T) {
 			if err := agent.RecordPlacement(ctx, "sb-a", nil, PlacementSecrets{IncarnationID: "inc-a"}); err != nil {
 				t.Fatalf("RecordPlacement: %v", err)
 			}
-			start := time.Now()
 			err := agent.RenewReservation(ctx, "sb-a", "inc-a", time.Minute)
 			cmds := capture.commandsSnapshot()
 			if len(cmds) == 0 || cmds[0].Op != opPlace || cmds[0].RefuseOtherOwnerReservation != tc.on {
@@ -463,9 +623,14 @@ func TestAgentReservationOwnerFence(t *testing.T) {
 				t.Fatalf("renew with no incarnation = %v; want an argument error and nothing sent", err)
 			}
 			r := cmds[1]
+			// The hold, not an expiry: the leader's entry time sets that.
 			if r.Op != opReserve || !r.RenewOnly || r.SandboxID != "sb-a" || r.OwnerNodeID != "worker-self" || r.IncarnationID != "inc-a" ||
-				r.Spec != nil || r.ExpiresUnix < start.Add(time.Minute).Unix() || r.ExpiresUnix > time.Now().Add(time.Minute).Unix() {
-				t.Fatalf("renew sent %+v, want a RenewOnly opReserve of sb-a for worker-self, inc-a, a minute out", r)
+				r.Spec != nil || r.RenewTTLSeconds != 60 || r.ExpiresUnix != 0 {
+				t.Fatalf("renew sent %+v, want a RenewOnly opReserve of sb-a for worker-self, inc-a, holding 60 s", r)
+			}
+			// A hold that is not whole seconds rounds up.
+			if cmd, err := reservationRenewCommand("sb-a", "inc-a", "worker-self", 1500*time.Millisecond); err != nil || cmd.RenewTTLSeconds != 2 {
+				t.Fatalf("renew of 1.5 s = %+v, %v; want a 2 s hold", cmd, err)
 			}
 		})
 	}

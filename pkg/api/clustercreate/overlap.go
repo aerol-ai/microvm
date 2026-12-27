@@ -184,7 +184,7 @@ func OverlapCreateAndPromote(
 	commitCtx, commitCancel := context.WithTimeout(ctx, overlapCommitTimeout)
 	defer commitCancel()
 	sealStart := time.Now()
-	binding, bindingErr := svc.ReservedSecretBinding(commitCtx, reservationID)
+	binding, reservedUntil, bindingErr := svc.ReservedSecretBindingAndExpiry(commitCtx, reservationID)
 	if bindingErr != nil {
 		if opts.Timing != nil {
 			opts.Timing.RecordStage("cluster_seal", time.Since(sealStart))
@@ -210,7 +210,7 @@ func OverlapCreateAndPromote(
 	// commitCtx, far below the first renew.
 	legsCtx, stopLegs := context.WithCancelCause(ctx)
 	defer stopLegs(nil)
-	stopRenew := holdReservation(ctx, c, logger, reservationID, binding.IncarnationID, stopLegs)
+	stopRenew := holdReservation(ctx, c, logger, reservationID, binding.IncarnationID, reservationHeldUntil(reservedUntil), stopLegs)
 	createCtx := secrets.ContextWithIncarnationID(legsCtx, binding.IncarnationID)
 	sealCtx := secrets.ContextWithIncarnationID(commitCtx, binding.IncarnationID)
 

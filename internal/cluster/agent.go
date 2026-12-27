@@ -2383,6 +2383,14 @@ func (a *Agent) doPeerHTTP(ctx context.Context, client *http.Client, endpoint, m
 			// API answers it 409, not as a fault to retry.
 			return fmt.Errorf("%w: %s", ErrRestoredRowFrozen, message)
 		}
+		if resp.StatusCode == http.StatusConflict && strings.Contains(message, ErrReservationRenewUnavailable.Error()) {
+			// The leader held this worker's renew back: a server it sees
+			// does not apply renews yet (gateFenceFields). The renew loop
+			// keys off errors.Is to keep the create running as before
+			// renews; as a plain failure it would retry, then stop the
+			// create once the row could have expired.
+			return fmt.Errorf("%w: %s", ErrReservationRenewUnavailable, message)
+		}
 		if resp.StatusCode == http.StatusConflict && strings.Contains(message, ErrMemberStillAlive.Error()) {
 			return ErrMemberStillAlive
 		}

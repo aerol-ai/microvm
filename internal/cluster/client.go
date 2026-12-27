@@ -72,6 +72,10 @@ type Cluster struct {
 	// raftMemberHook stands in for the raft configuration lookup in
 	// readiness tests (readiness.go). Always nil in production.
 	raftMemberHook func() bool
+	// reservationSweepReadHook runs between the reservation sweep's read of
+	// an expired row and its cancel, so a test can land a renew in that
+	// gap (reconcileReservations). Always nil in production.
+	reservationSweepReadHook func(sandboxID string)
 
 	// patToken is the bearer this node's own peer calls carry:
 	// cfg.ClusterPeerPAT(), the operator PAT when the node holds it. A node
@@ -1837,6 +1841,10 @@ func (c *Cluster) applyCommand(ctx context.Context, cmd command) error {
 	if err := validateCommandLifecycle(cmd); err != nil {
 		return err
 	}
+	cmd, _, err := c.gateFenceFields(cmd)
+	if err != nil {
+		return err
+	}
 	cmd = markQuotaAdmit(ctx, cmd)
 	cmd = c.outgoingActionLogStamp(ctx, cmd)
 	payload, err := encodeCommand(cmd)
@@ -1906,6 +1914,18 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 	}
 	if err := validateCommandLifecycle(cmd); err != nil {
 		return err
+	}
+	// The sender judged the fence fields from its own view of the servers;
+	// this leader's Raft configuration decides (gateFenceFields).
+	gated, changed, err := c.gateFenceFields(cmd)
+	if err != nil {
+		return err
+	}
+	if changed {
+		if payload, err = encodeCommand(gated); err != nil {
+			return fmt.Errorf("cluster: encode gated command: %w", err)
+		}
+		cmd = gated
 	}
 	if cmd.Op == opDenyNode {
 		// Only this leader's node-delete path writes a deny record, after

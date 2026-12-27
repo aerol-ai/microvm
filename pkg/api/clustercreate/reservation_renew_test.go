@@ -28,6 +28,19 @@ type renewCluster struct {
 	mu     sync.Mutex
 	renews []renewCall
 	moved  *cluster.Placement
+	// strictErr, once set, fails every strict read.
+	strictErr error
+}
+
+// StrictPlacementsByIDs is the authoritative read until strictErr is set.
+func (c *renewCluster) StrictPlacementsByIDs(ctx context.Context, ids []string) (map[string]cluster.Placement, error) {
+	c.mu.Lock()
+	strictErr := c.strictErr
+	c.mu.Unlock()
+	if strictErr != nil {
+		return nil, strictErr
+	}
+	return c.AuthoritativePlacementsByIDs(ctx, ids)
 }
 
 type renewCall struct {
@@ -66,6 +79,12 @@ func (c *renewCluster) move(p cluster.Placement) {
 	c.mu.Unlock()
 }
 
+func (c *renewCluster) failStrictReads(err error) {
+	c.mu.Lock()
+	c.strictErr = err
+	c.mu.Unlock()
+}
+
 func (c *renewCluster) calls() []renewCall {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -73,15 +92,21 @@ func (c *renewCluster) calls() []renewCall {
 }
 
 // fastRenews runs the loop at test speed: a renew every 20 ms, a retry
-// after 10 ms, a hold of ttl.
+// after 10 ms, a hold of ttl, no margin and no jitter.
 func fastRenews(t *testing.T, ttl time.Duration) {
 	t.Helper()
 	oldTTL, oldEvery, oldRetry := reservationRenewTTL, reservationRenewEvery, reservationRenewRetry
+	oldMargin, oldJitter := reservationRenewMargin, renewJitter
 	reservationRenewTTL, reservationRenewEvery, reservationRenewRetry = ttl, 20*time.Millisecond, 10*time.Millisecond
+	reservationRenewMargin, renewJitter = 0, func(d time.Duration) time.Duration { return d }
 	t.Cleanup(func() {
 		reservationRenewTTL, reservationRenewEvery, reservationRenewRetry = oldTTL, oldEvery, oldRetry
+		reservationRenewMargin, renewJitter = oldMargin, oldJitter
 	})
 }
+
+// heldFor is the hold a loop starts with when the row expires ttl from now.
+func heldFor(ttl time.Duration) time.Time { return time.Now().Add(ttl) }
 
 func quietLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
@@ -104,7 +129,7 @@ func TestHoldReservationRenewsUntilStopped(t *testing.T) {
 	fastRenews(t, time.Minute)
 	c := &renewCluster{clusterStub: &clusterStub{Noop: cluster.NewNoop("node-a", "http://node-a", "")}}
 	lost := make(chan error, 1)
-	stop := holdReservation(context.Background(), c, quietLogger(), "sb-h", "inc-h", func(err error) { lost <- err })
+	stop := holdReservation(context.Background(), c, quietLogger(), "sb-h", "inc-h", heldFor(time.Minute), func(err error) { lost <- err })
 	time.Sleep(110 * time.Millisecond)
 	if err := stop(); err != nil {
 		t.Fatalf("stop = %v, want nil: every renew landed", err)
@@ -180,6 +205,10 @@ func TestHoldReservationAnswers(t *testing.T) {
 		{name: "not every server applies renews: kept, as before", ttl: 50 * time.Millisecond,
 			answer: func(int) error { return cluster.ErrReservationRenewUnavailable }, minCalls: 3},
 		{name: "the create's own end: not a loss", ttl: time.Minute, cancel: true, minCalls: 1},
+		// The same end once the hold has run out: the renew's error is the
+		// create's own context, not a renew that failed, so it is still not
+		// a loss (a loss here would count a retract the create never had).
+		{name: "the create's own end after the hold ran out: not a loss", ttl: time.Millisecond, cancel: true, minCalls: 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -192,7 +221,7 @@ func TestHoldReservationAnswers(t *testing.T) {
 				c.answer = func(int) error { cancel(); return context.Canceled }
 			}
 			lost := make(chan error, 1)
-			stop := holdReservation(ctx, c, quietLogger(), "sb-a", "inc-a", func(err error) { lost <- err })
+			stop := holdReservation(ctx, c, quietLogger(), "sb-a", "inc-a", heldFor(tc.ttl), func(err error) { lost <- err })
 			wait := tc.wait
 			if wait == 0 {
 				wait = 250 * time.Millisecond
@@ -235,6 +264,17 @@ type renewCreate struct {
 // createFor, with c's renews answered by answer.
 func runRenewedCreate(t *testing.T, id string, createFor time.Duration, createErr error, answer func(c *renewCluster, n int) error) *renewCreate {
 	t.Helper()
+	return runRenewedCreateOf(t, id, models.CreateSandboxRequest{Image: "alpine:3.20"}, createFor, createErr, answer)
+}
+
+// sealedRequest has a credential, so its create stores a seal.
+func sealedRequest() models.CreateSandboxRequest {
+	return models.CreateSandboxRequest{Image: "alpine:3.20", Env: map[string]string{"TOKEN": "secret-value"}}
+}
+
+// runRenewedCreateOf is runRenewedCreate of req.
+func runRenewedCreateOf(t *testing.T, id string, req models.CreateSandboxRequest, createFor time.Duration, createErr error, answer func(c *renewCluster, n int) error) *renewCreate {
+	t.Helper()
 	stub := &clusterStub{Noop: cluster.NewNoop("node-a", "http://node-a", "")}
 	seedReservedPlacement(stub, id)
 	c := &renewCluster{clusterStub: stub}
@@ -244,7 +284,7 @@ func runRenewedCreate(t *testing.T, id string, createFor time.Duration, createEr
 	rt := newFakeRuntime()
 	rt.createDelay, rt.createErr = createFor, createErr
 	svc, st := newCreateServiceWithRuntime(t, c, rt, true)
-	resp, err := OverlapCreateAndPromote(context.Background(), svc, quietLogger(), models.CreateSandboxRequest{Image: "alpine:3.20"}, id, OverlapOptions{PromoteWithSpec: true})
+	resp, err := OverlapCreateAndPromote(context.Background(), svc, quietLogger(), req, id, OverlapOptions{PromoteWithSpec: true})
 	return &renewCreate{svc: svc, st: st, c: c, rt: rt, resp: resp, err: err}
 }
 
@@ -366,7 +406,7 @@ func TestHoldReservationStopsWhenTheCreateEnds(t *testing.T) {
 	c := &renewCluster{clusterStub: &clusterStub{Noop: cluster.NewNoop("node-a", "http://node-a", "")}}
 	ctx, cancel := context.WithCancel(context.Background())
 	lost := make(chan error, 1)
-	stop := holdReservation(ctx, c, quietLogger(), "sb-end", "inc-end", func(err error) { lost <- err })
+	stop := holdReservation(ctx, c, quietLogger(), "sb-end", "inc-end", heldFor(time.Minute), func(err error) { lost <- err })
 	cancel()
 	// Five renew periods before the join: a hold that waited for its
 	// timer rather than the create's end would send renews meanwhile.
@@ -420,7 +460,9 @@ func TestOverlapLostReservationStopsTheCreateLeg(t *testing.T) {
 func TestOverlapLostBeforeTheRowExistsCleansOnlyItsOwnSeal(t *testing.T) {
 	fastRenews(t, time.Minute)
 	const id = "sb-renew-norow"
-	r := runRenewedCreate(t, id, 80*time.Millisecond, errors.New("image pull: context canceled"), func(*renewCluster, int) error {
+	// A credential, so there is a seal to remove; the row is still this
+	// node's, so lostSealMoved leaves the seal to this create.
+	r := runRenewedCreateOf(t, id, sealedRequest(), 80*time.Millisecond, errors.New("image pull: context canceled"), func(*renewCluster, int) error {
 		return fmt.Errorf("%w: the reservation of %s expired before its renew", cluster.ErrReservationConflict, id)
 	})
 	if !errors.Is(r.err, service.ErrReservedPlacementGone) {
@@ -475,5 +517,270 @@ func TestOverlapLongCreateWithoutRenewsKeepsTodaysBehaviour(t *testing.T) {
 	})
 	if r.err != nil || len(r.c.recordCalls) != 1 {
 		t.Fatalf("create = %v, %d promotes; want it to promote as before", r.err, len(r.c.recordCalls))
+	}
+}
+
+// P3-3: the loop counts from the row's own expiry, and gives up on failed
+// renews reservationRenewMargin before it, not at it: the leader's sweep
+// may cancel the row within seconds of the expiry, on its own clock.
+func TestHoldReservationCountsFromTheRowsExpiry(t *testing.T) {
+	failing := func(int) error { return errors.New("leader-forward: connection reset") }
+	t.Run("a row that ends before the first period is renewed sooner", func(t *testing.T) {
+		fastRenews(t, time.Minute)
+		reservationRenewEvery = time.Minute
+		c := &renewCluster{clusterStub: &clusterStub{Noop: cluster.NewNoop("node-a", "http://node-a", "")}}
+		start := time.Now()
+		stop := holdReservation(context.Background(), c, quietLogger(), "sb-soon", "inc-soon", start.Add(60*time.Millisecond), func(error) {})
+		deadline := time.Now().Add(2 * time.Second)
+		for len(c.calls()) == 0 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		calls := c.calls()
+		if len(calls) == 0 || calls[0].at.Sub(start) > time.Second {
+			t.Fatalf("renews %+v; want the first well before the minute period, as the row ends in 60 ms", calls)
+		}
+	})
+	t.Run("failed renews give up the margin before the hold ends", func(t *testing.T) {
+		fastRenews(t, time.Minute)
+		reservationRenewMargin = 150 * time.Millisecond
+		c := &renewCluster{clusterStub: &clusterStub{Noop: cluster.NewNoop("node-a", "http://node-a", "")}, answer: failing}
+		start := time.Now()
+		heldUntil := start.Add(300 * time.Millisecond)
+		lost := make(chan time.Time, 1)
+		stop := holdReservation(context.Background(), c, quietLogger(), "sb-margin", "inc-margin", heldUntil, func(error) { lost <- time.Now() })
+		var at time.Time
+		select {
+		case at = <-lost:
+		case <-time.After(2 * time.Second):
+			t.Fatal("no loss while every renew failed")
+		}
+		if err := stop(); err == nil || !strings.Contains(err.Error(), "no renew landed") {
+			t.Fatalf("stop = %v", err)
+		}
+		// The loss comes at about 150 ms; without the margin, at 300 ms.
+		if !at.Before(heldUntil.Add(-20 * time.Millisecond)) {
+			t.Fatalf("lost %v after the start, the hold ends at %v: the margin was not kept", at.Sub(start), heldUntil.Sub(start))
+		}
+	})
+	t.Run("a row inside the margin: one renew now, lost if it fails", func(t *testing.T) {
+		fastRenews(t, time.Minute)
+		reservationRenewMargin, reservationRenewEvery = time.Second, time.Minute
+		c := &renewCluster{clusterStub: &clusterStub{Noop: cluster.NewNoop("node-a", "http://node-a", "")}, answer: failing}
+		lost := make(chan error, 1)
+		stop := holdReservation(context.Background(), c, quietLogger(), "sb-late", "inc-late", heldFor(500*time.Millisecond), func(err error) { lost <- err })
+		select {
+		case <-lost:
+		case <-time.After(2 * time.Second):
+			t.Fatal("a row inside the margin with a failed renew was not lost")
+		}
+		if err := stop(); err == nil || len(c.calls()) != 1 {
+			t.Fatalf("stop = %v after %d renews; want the loss after one", err, len(c.calls()))
+		}
+	})
+	t.Run("a failed renew is sent again after the retry wait, not a period", func(t *testing.T) {
+		fastRenews(t, time.Minute)
+		reservationRenewEvery = 400 * time.Millisecond
+		c := &renewCluster{clusterStub: &clusterStub{Noop: cluster.NewNoop("node-a", "http://node-a", "")}, answer: func(n int) error {
+			if n == 1 {
+				return errors.New("leader-forward: connection reset")
+			}
+			return nil
+		}}
+		stop := holdReservation(context.Background(), c, quietLogger(), "sb-retry", "inc-retry", heldFor(time.Minute), func(error) {})
+		deadline := time.Now().Add(3 * time.Second)
+		for len(c.calls()) < 2 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		calls := c.calls()
+		if len(calls) < 2 {
+			t.Fatalf("%d renews; want the failed one sent again", len(calls))
+		}
+		// The retry is 10 ms; a period is 400 ms.
+		if gap := calls[1].at.Sub(calls[0].at); gap > 200*time.Millisecond {
+			t.Fatalf("the failed renew was sent again after %v; want the retry wait (10 ms), not the period (400 ms)", gap)
+		}
+	})
+	t.Run("a renew asks for no more than the leader holds", func(t *testing.T) {
+		fastRenews(t, time.Hour)
+		c := &renewCluster{clusterStub: &clusterStub{Noop: cluster.NewNoop("node-a", "http://node-a", "")}}
+		stop := holdReservation(context.Background(), c, quietLogger(), "sb-cap", "inc-cap", heldFor(time.Hour), func(error) {})
+		time.Sleep(50 * time.Millisecond)
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		calls := c.calls()
+		if len(calls) == 0 || calls[0].ttl != cluster.MaxReservationRenewTTL {
+			t.Fatalf("renews %+v; want each to ask for %v", calls, cluster.MaxReservationRenewTTL)
+		}
+	})
+	t.Run("the hold starts from the expiry read", func(t *testing.T) {
+		at := time.Now().Add(time.Minute).Unix()
+		if got := reservationHeldUntil(at); !got.Equal(time.Unix(at, 0)) {
+			t.Fatalf("held until %v, want %v", got, time.Unix(at, 0))
+		}
+		before := time.Now()
+		if got := reservationHeldUntil(0); got.Before(before.Add(reservationRenewTTL)) || got.After(time.Now().Add(reservationRenewTTL)) {
+			t.Fatalf("with no expiry read, held until %v; want the TTL from now", got)
+		}
+	})
+}
+
+// The defaults: the edge's TTL fits under the leader's cap, and the
+// longest jittered period plus a jittered retry fits twice inside the TTL
+// less the margin. So a renew lost to a leader change, and the next one
+// too, still leave the row held: the reason the period is a third of the
+// TTL. A period of the whole TTL, or a jitter past its bound, fails here.
+func TestReservationRenewDefaults(t *testing.T) {
+	if ReservationTTL > cluster.MaxReservationRenewTTL {
+		t.Fatalf("ReservationTTL %v is above the leader's renew cap %v: each renew would hold less than the loop counts", ReservationTTL, cluster.MaxReservationRenewTTL)
+	}
+	// The jitter's own bound, and the longest wait it gave in many draws:
+	// a jitter that can go past the bound shows up in one or the other.
+	longest := func(d time.Duration) time.Duration {
+		worst := d + d/10
+		for range 2000 {
+			worst = max(worst, renewJitter(d))
+		}
+		return worst
+	}
+	period, retry := longest(reservationRenewEvery), longest(reservationRenewRetry)
+	if room := ReservationTTL - reservationRenewMargin; 2*(period+retry) > room {
+		t.Fatalf("longest period %v plus retry %v, twice, is %v: more than the TTL %v less the margin %v (%v)",
+			period, retry, 2*(period+retry), ReservationTTL, reservationRenewMargin, room)
+	}
+}
+
+// P3-5: each wait is jittered by at most 10% either way, so creates that
+// started together spread their renews.
+func TestRenewJitterStaysWithinTenPercent(t *testing.T) {
+	seen := map[time.Duration]bool{}
+	for range 200 {
+		for _, d := range []time.Duration{40 * time.Second, 5 * time.Second} {
+			got := renewJitter(d)
+			if got < d-d/10 || got > d+d/10 {
+				t.Fatalf("jitter(%v) = %v, outside ±10%%", d, got)
+			}
+			if d == 40*time.Second {
+				seen[got] = true
+			}
+		}
+	}
+	if len(seen) < 10 {
+		t.Fatalf("%d distinct waits in 200 draws: the jitter does not spread them", len(seen))
+	}
+	for _, d := range []time.Duration{0, -time.Second} {
+		if got := renewJitter(d); got != d {
+			t.Fatalf("jitter(%v) = %v, want it unchanged", d, got)
+		}
+	}
+
+	// The loop draws its first wait, each renew period and each retry
+	// from it.
+	fastRenews(t, time.Minute)
+	var mu sync.Mutex
+	asked := map[time.Duration]int{}
+	renewJitter = func(d time.Duration) time.Duration {
+		mu.Lock()
+		asked[d]++
+		mu.Unlock()
+		return d
+	}
+	c := &renewCluster{clusterStub: &clusterStub{Noop: cluster.NewNoop("node-a", "http://node-a", "")}, answer: func(n int) error {
+		if n%2 == 0 {
+			return errors.New("leader-forward: connection reset")
+		}
+		return nil
+	}}
+	stop := holdReservation(context.Background(), c, quietLogger(), "sb-jitter", "inc-jitter", heldFor(time.Minute), func(error) {})
+	time.Sleep(100 * time.Millisecond)
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if asked[reservationRenewEvery] < 2 || asked[reservationRenewRetry] < 1 {
+		t.Fatalf("jitter asked for %v; want the period (first wait and after a renew) and the retry", asked)
+	}
+}
+
+// The overlap path starts the loop from the reservation's expiry, not from
+// its own start: a row that ends in a second is lost then when no renew
+// lands, even with a TTL of an hour.
+func TestOverlapRenewsCountFromTheReservationsExpiry(t *testing.T) {
+	fastRenews(t, time.Hour)
+	const id = "sb-renew-expiry"
+	stub := &clusterStub{Noop: cluster.NewNoop("node-a", "http://node-a", "")}
+	seedReservedPlacement(stub, id)
+	p := stub.placements[id]
+	p.ExpiresUnix = time.Now().Add(2 * time.Second).Unix()
+	stub.placements[id] = p
+	c := &renewCluster{clusterStub: stub, answer: func(int) error { return errors.New("leader-forward: connection reset") }}
+	rt := newFakeRuntime()
+	rt.createDelay, rt.createHonorsCtx = 10*time.Second, true
+	svc, _ := newCreateServiceWithRuntime(t, c, rt, true)
+	start := time.Now()
+	_, err := OverlapCreateAndPromote(context.Background(), svc, quietLogger(), models.CreateSandboxRequest{Image: "alpine:3.20"}, id, OverlapOptions{PromoteWithSpec: true})
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("the create ran %v; its reservation ended within 2 s with no renew landed", took)
+	}
+	if !errors.Is(err, service.ErrReservedPlacementGone) || len(stub.recordCalls) != 0 {
+		t.Fatalf("create = %v, %d promotes; want ErrReservedPlacementGone and no promote", err, len(stub.recordCalls))
+	}
+}
+
+// A lost reservation's create that wrote no row removes its seal only when
+// no other node holds the same lifetime: after a move (the WASM
+// migration's reassign) the seal is the new owner's, and a read that
+// cannot tell keeps it too.
+func TestOverlapLostReservationKeepsAMovedSeal(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		lose       func(c *renewCluster, id string)
+		wantKept   bool
+		wantResult string
+	}{
+		{name: "moved with its lifetime: kept", wantKept: true, wantResult: "secrets_kept_moved",
+			lose: func(c *renewCluster, id string) {
+				c.move(cluster.Placement{SandboxID: id, OwnerNodeID: "node-b", IncarnationID: "inc-" + id,
+					State: cluster.PlacementStateReserved, ExpiresUnix: time.Now().Add(time.Minute).Unix()})
+			}},
+		{name: "another lifetime holds the id: removed", wantResult: "ok",
+			lose: func(c *renewCluster, id string) {
+				c.move(cluster.Placement{SandboxID: id, OwnerNodeID: "node-b", IncarnationID: "inc-retry",
+					State: cluster.PlacementStateReserved, ExpiresUnix: time.Now().Add(time.Minute).Unix()})
+			}},
+		{name: "no read to tell: kept", wantKept: true, wantResult: "secrets_kept_read_failed",
+			lose: func(c *renewCluster, _ string) { c.failStrictReads(errors.New("no leader")) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fastRenews(t, time.Minute)
+			id := "sb-lost-seal-" + strings.ReplaceAll(strings.SplitN(tc.name, ":", 2)[0], " ", "-")
+			before := promoteRetractCount(tc.wantResult)
+			// Two renews land, so the seal leg has stored the seal; the
+			// third is refused after the row moved.
+			r := runRenewedCreateOf(t, id, sealedRequest(), 150*time.Millisecond, errors.New("image pull: context canceled"), func(c *renewCluster, n int) error {
+				if n < 3 {
+					return nil
+				}
+				tc.lose(c, id)
+				return fmt.Errorf("%w: %s is reserved for node node-b", cluster.ErrReservationConflict, id)
+			})
+			if !errors.Is(r.err, service.ErrReservedPlacementGone) || r.c.cancels != 0 || len(r.c.recordCalls) != 0 {
+				t.Fatalf("create = %v, %d cancels, %d promotes; want ErrReservedPlacementGone and neither", r.err, r.c.cancels, len(r.c.recordCalls))
+			}
+			rec, err := r.st.GetClusterSecretForSandboxIncarnation(context.Background(), id, "inc-"+id)
+			if kept := err == nil && rec != nil; kept != tc.wantKept {
+				t.Fatalf("seal kept = %v (%+v, %v), want %v", kept, rec, err, tc.wantKept)
+			}
+			if d := promoteRetractCount(tc.wantResult) - before; d != 1 {
+				t.Fatalf("retracts counted %q %d, want 1", tc.wantResult, d)
+			}
+		})
 	}
 }

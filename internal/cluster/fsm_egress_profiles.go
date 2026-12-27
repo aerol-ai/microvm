@@ -139,9 +139,10 @@ const (
 // in unplaced_decide.go; a placeholder too); 50 is a delete's record that
 // waits for the nodes that may hold a copy, opDelete's AwaitOwnerConfirm
 // and opConfirmDestroyed (deleteProofAwaitFSMOpsVersion in
-// delete_proof_await.go; a placeholder too); 51 is a reservation renew and
-// opPlace's refusal of a reservation another node owns, RenewOnly and
-// RefuseOtherOwnerReservation, no new op
+// delete_proof_await.go; a placeholder too); 51 is a reservation renew,
+// opPlace's refusal of a reservation another node owns, and the sweep's
+// cancel that skips a renewed row: RenewOnly with RenewTTLSeconds,
+// RefuseOtherOwnerReservation and ExpectedExpiresUnix, no new op
 // (reservationOwnerFenceFSMOpsVersion in reservation_owner_fence.go; a
 // placeholder too).
 // Versions
