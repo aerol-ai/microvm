@@ -161,7 +161,9 @@ type InjectFile struct {
 	// read-only file (a rootless build could not open it for writing), a
 	// FIFO or device (opening one could block the build) and an empty
 	// directory. A directory that is not empty fails the build. Without
-	// it, a symlink there fails the build and a file is written in place.
+	// it, a regular file there is written in place, and anything else (a
+	// symlink, a FIFO, a socket, a device, a directory) fails the build
+	// without being opened (#1944).
 	// For /etc/resolv.conf, which images ship as a link to a stub resolver
 	// the guest never runs, as a file of their own, or not at all.
 	ReplaceExisting bool
@@ -401,35 +403,80 @@ func prepareInjectDestination(rootfsSrc, guestPath string, replaceExisting bool)
 			}
 			return "", fmt.Errorf("oci: inject replace %s: %w", dst, err)
 		}
-	case info.Mode()&os.ModeSymlink != 0:
-		return "", fmt.Errorf("oci: inject destination %s is a symlink", dst)
+	case !info.Mode().IsRegular():
+		// Written in place, so only over a regular file. Anything else is
+		// refused without being opened (#1944): an open for writing waits
+		// on a FIFO until a reader comes, which in a build is never, and
+		// the create would hold its TAP and admission slots for good; a
+		// device node can name one of the host's own devices; a symlink
+		// could point the write out of the rootfs.
+		return "", fmt.Errorf("oci: inject destination %s is %s, not a regular file", dst, entryKind(info.Mode()))
 	}
 	return dst, nil
 }
 
+// entryKind names what an image has at a path, for the error that refuses
+// it.
+func entryKind(m os.FileMode) string {
+	switch {
+	case m&os.ModeSymlink != 0:
+		return "a symlink"
+	case m.IsDir():
+		return "a directory"
+	case m&os.ModeNamedPipe != 0:
+		return "a named pipe (FIFO)"
+	case m&os.ModeSocket != 0:
+		return "a socket"
+	case m&os.ModeCharDevice != 0:
+		return "a character device"
+	case m&os.ModeDevice != 0:
+		return "a block device"
+	}
+	return "an irregular file"
+}
+
 // writeInjectFile writes data to dst. fresh: prepareInjectDestination
-// removed whatever was there, so the file is created new; O_EXCL with
-// O_CREATE fails on anything at dst, a symlink included, and never follows
-// one.
+// removed whatever was there, so the file is created new, and O_EXCL fails
+// on anything at dst. Otherwise dst is a regular file of the image's, or
+// nothing.
+//
+// The open never follows a symlink and never waits (injectOpenFlags: a FIFO
+// with no reader fails at once instead of blocking), and what it opened must
+// be a regular file before it is cut short or written. Nothing in the image
+// can change between prepareInjectDestination's Lstat and this open, since
+// nothing runs in it during a build, so this is a second line of defence for
+// the day a caller skips the first.
 func writeInjectFile(dst string, data []byte, mode os.FileMode, fresh bool) error {
-	flags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+	flags := os.O_WRONLY | os.O_CREATE | injectOpenFlags
 	if fresh {
-		flags = os.O_WRONLY | os.O_CREATE | os.O_EXCL
+		flags |= os.O_EXCL
 	}
 	file, err := os.OpenFile(dst, flags, mode)
 	if err != nil {
 		return err
 	}
-	if _, err := file.Write(data); err != nil {
-		_ = file.Close()
-		return err
+	info, err := file.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = fmt.Errorf("%s is %s, not a regular file", dst, entryKind(info.Mode()))
 	}
-	if err := file.Close(); err != nil {
-		return err
+	// Truncated here, not with O_TRUNC at the open: that would act before
+	// the check above.
+	if err == nil {
+		err = file.Truncate(0)
 	}
-	// OpenFile honors umask; force the requested mode (the agent must
-	// be executable regardless of the daemon's umask).
-	return os.Chmod(dst, mode)
+	if err == nil {
+		_, err = file.Write(data)
+	}
+	// OpenFile honors umask; force the requested mode (the agent must be
+	// executable regardless of the daemon's umask). Through the open file,
+	// so the path is not looked up again.
+	if err == nil {
+		err = file.Chmod(mode)
+	}
+	if cerr := file.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
 // runMkfs wraps stage 3. -d copies a directory in as the initial

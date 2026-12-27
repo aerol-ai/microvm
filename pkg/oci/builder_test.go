@@ -714,6 +714,27 @@ func TestInjectFiles_DestinationIsDirectory(t *testing.T) {
 	}
 }
 
+// TestEntryKind: the refusal names what the image had at the path, devices
+// included (a test cannot make a device node without root).
+func TestEntryKind(t *testing.T) {
+	for _, tc := range []struct {
+		mode os.FileMode
+		want string
+	}{
+		{os.ModeSymlink | 0o777, "a symlink"},
+		{os.ModeDir | 0o755, "a directory"},
+		{os.ModeNamedPipe | 0o644, "a named pipe (FIFO)"},
+		{os.ModeSocket | 0o755, "a socket"},
+		{os.ModeDevice | os.ModeCharDevice | 0o666, "a character device"},
+		{os.ModeDevice | 0o660, "a block device"},
+		{os.ModeIrregular, "an irregular file"},
+	} {
+		if got := entryKind(tc.mode); got != tc.want {
+			t.Errorf("entryKind(%v) = %q, want %q", tc.mode, got, tc.want)
+		}
+	}
+}
+
 func TestBuild_InjectFailureCleansStaging(t *testing.T) {
 	cfg, _ := happyConfig(t)
 	b, _ := New(cfg)
