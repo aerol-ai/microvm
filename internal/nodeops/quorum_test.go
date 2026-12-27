@@ -277,7 +277,13 @@ func TestRecoverQuorumRejoin(t *testing.T) {
 		notRaft bool
 		want    string
 	}{
-		"the seed":        {env: "SB_CLUSTER_BOOTSTRAP=true\n", want: "SB_CLUSTER_BOOTSTRAP=true"},
+		"the seed":    {env: "SB_CLUSTER_BOOTSTRAP=true\n", want: "this is the seed server (SB_CLUSTER_BOOTSTRAP=true in "},
+		"the seed, 1": {env: "SB_CLUSTER_BOOTSTRAP=1\n", want: "this is the seed server"},
+		// #2469: the old hint (turn the flag off) left a server that does
+		// not start; the refusal now names the issue and the runbook's way.
+		"the seed: why":   {env: "SB_CLUSTER_BOOTSTRAP=true\n", want: "it cannot rejoin a cell another server leads (#2469)"},
+		"the seed: what":  {env: "SB_CLUSTER_BOOTSTRAP=true\n", want: `Recover on this server instead (lost-quorum-recovery.md, "Pick the Recovery Node")`},
+		"the seed: when":  {env: "SB_CLUSTER_BOOTSTRAP=true\n", want: "If another server already leads, do not: that makes a second cell"},
 		"running":         {host: &fakeHost{active: true}, want: "sandboxd is running"},
 		"a worker":        {env: "SB_NODE_ROLE=worker\n", want: "only a server"},
 		"not a raft dir":  {notRaft: true, want: "holds no Raft data"},

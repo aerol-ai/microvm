@@ -162,6 +162,8 @@ seed): with an empty Raft log that node would start a new cluster of its own.
 Setting `SB_CLUSTER_BOOTSTRAP=false` is not enough: sandboxd then refuses to
 start without `SB_BOOTSTRAP_PEERS` (issue #2469). That is why the seed, when it
 is left, is the node you recover ([Pick the Recovery Node](#pick-the-recovery-node)).
+If another server already leads, do not recover the seed as well: that makes a
+second cell. The refusal says the same.
 
 If the node also lost its cluster settings or certificates, join it again
 instead. From your laptop, delete the old member and make a server token:

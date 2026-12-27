@@ -197,8 +197,12 @@ func rejoin(ctx context.Context, o QuorumOptions, node Node) (QuorumResult, erro
 	var res QuorumResult
 	if v := strings.ToLower(readEnvValue(node.ConfigDir, "SB_CLUSTER_BOOTSTRAP")); v == "true" || v == "1" {
 		// With an empty Raft directory and the bootstrap flag, sandboxd
-		// starts a new one-server cluster of its own: a second leader.
-		return res, fmt.Errorf("SB_CLUSTER_BOOTSTRAP=true in %s: with its Raft log moved aside this node would start a new cluster of its own; set SB_CLUSTER_BOOTSTRAP=false there first", node.ConfigDir)
+		// starts a new one-server cluster of its own: a second leader. The
+		// flag alone cannot be turned off: the seed's cluster.env names no
+		// SB_BOOTSTRAP_PEERS, which config load then requires (#2469). So
+		// the seed is the server to recover, as the runbook says, but only
+		// while no other server leads: a second recovery is a second cell.
+		return res, fmt.Errorf("this is the seed server (SB_CLUSTER_BOOTSTRAP=true in %s), and it cannot rejoin a cell another server leads (#2469): with its Raft log moved aside it would start a cell of its own, and with SB_CLUSTER_BOOTSTRAP=false sandboxd does not start without SB_BOOTSTRAP_PEERS. Recover on this server instead (lost-quorum-recovery.md, \"Pick the Recovery Node\"). If another server already leads, do not: that makes a second cell", node.ConfigDir)
 	}
 	if o.Host.UnitActive(ctx, sandboxdUnit) {
 		return res, fmt.Errorf("sandboxd is running here; stop it first (%s)", stopHint(o.Host))
