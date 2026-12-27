@@ -99,7 +99,7 @@ func TestFindWorkersTakesNoSocketOnItsCommandLineAlone(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(cg, "cgroup.procs"), []byte(procs), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	found, err := FindWorkers(hostproc.NewCgroup(nil, root, "aerolvm-wasm", "WASM workers"))
+	found, err := FindWorkers(hostproc.NewCgroup(nil, root, "aerolvm-wasm", "WASM workers"), func(string) bool { return true })
 	if err != nil {
 		t.Fatal(err)
 	}

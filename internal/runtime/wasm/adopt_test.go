@@ -118,7 +118,7 @@ func withFound(t *testing.T, found []worker.FoundWorker, err error) {
 	t.Helper()
 	oldFind, oldStop := findWorkers, stopProcess
 	t.Cleanup(func() { findWorkers, stopProcess = oldFind, oldStop })
-	findWorkers = func(*hostproc.Cgroup) ([]worker.FoundWorker, error) { return found, err }
+	findWorkers = func(*hostproc.Cgroup, func(string) bool) ([]worker.FoundWorker, error) { return found, err }
 	stopProcess = func(p hostproc.Process) bool {
 		if hp, ok := p.(*heldProc); ok {
 			hp.markStopped()

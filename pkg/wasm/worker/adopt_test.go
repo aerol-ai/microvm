@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -199,14 +201,16 @@ func TestSupervisorStartsInItsCgroup(t *testing.T) {
 // process; processes that are gone are left out, and a non-worker is a
 // stray with no socket. A socket counts only when the process is the one
 // listening on it: one named by a process that is not (a rewritten command
-// line), or that does not answer, is only Claimed.
+// line), or that does not answer, is only Claimed. A socket the caller's
+// dialable refuses is never connected to, even when the process listens
+// there: it too is only Claimed.
 func TestFindWorkers(t *testing.T) {
 	root := t.TempDir()
 	cgDir := filepath.Join(root, "aerolvm-wasm")
 	if err := os.MkdirAll(cgDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(cgDir, "cgroup.procs"), []byte("10\n11\n12\n13\n14\n15\n16\n17\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(cgDir, "cgroup.procs"), []byte("10\n11\n12\n13\n14\n15\n16\n17\n18\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	cmdlines := map[int][]string{
@@ -220,14 +224,19 @@ func TestFindWorkers(t *testing.T) {
 		15: {"/usr/local/bin/sandboxd", WorkerFlag, "/run/sandboxd/wasm/sb-a/worker.sock"},
 		16: {"/usr/local/bin/sandboxd", ResidentHostFlag, "/run/sandboxd/wasm/resident/abc-256mb.sock"},
 		17: {"/usr/local/bin/sandboxd", WorkerFlag, "/run/sandboxd/wasm/sb-gone/worker.sock"},
+		// 18 listens on a socket the caller would not connect to.
+		18: {"/usr/local/bin/sandboxd", WorkerFlag, "/run/elsewhere.sock"},
 	}
 	listeners := map[string]int{
 		"/run/sandboxd/wasm/sb-a/worker.sock":        10,
 		"/run/sandboxd/wasm/resident/abc-256mb.sock": 11,
+		"/run/elsewhere.sock":                        18,
 	}
 	oldCmd, oldOpen, oldListener := workerCmdline, openWorkerPID, socketListener
 	t.Cleanup(func() { workerCmdline, openWorkerPID, socketListener = oldCmd, oldOpen, oldListener })
+	var dialed []string
 	socketListener = func(socket string) (int, error) {
+		dialed = append(dialed, socket)
 		if pid, ok := listeners[socket]; ok {
 			return pid, nil
 		}
@@ -245,12 +254,17 @@ func TestFindWorkers(t *testing.T) {
 		}
 		return newAdoptedProc(pid), nil
 	}
-	found, err := FindWorkers(hostproc.NewCgroup(nil, root, "aerolvm-wasm", "WASM workers"))
+	dialable := func(socket string) bool { return strings.HasPrefix(socket, "/run/sandboxd/wasm/") }
+	cg := hostproc.NewCgroup(nil, root, "aerolvm-wasm", "WASM workers")
+	found, err := FindWorkers(cg, dialable)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(found) != 6 {
-		t.Fatalf("found %d, want 6: %+v", len(found), found)
+	if len(found) != 7 {
+		t.Fatalf("found %d, want 7: %+v", len(found), found)
+	}
+	if slices.Contains(dialed, "/run/elsewhere.sock") {
+		t.Fatalf("connected to %v; never to a socket dialable refuses", dialed)
 	}
 	byPID := map[int]FoundWorker{}
 	for _, f := range found {
@@ -274,10 +288,24 @@ func TestFindWorkers(t *testing.T) {
 		15: "/run/sandboxd/wasm/sb-a/worker.sock",
 		16: "/run/sandboxd/wasm/resident/abc-256mb.sock",
 		17: "/run/sandboxd/wasm/sb-gone/worker.sock",
+		18: "/run/elsewhere.sock",
 	} {
 		if w := byPID[pid]; w.Socket != "" || w.Resident || w.Claimed != claimed || w.Proc == nil {
 			t.Fatalf("pid %d names %s, which it does not listen on: found %+v, want it only Claimed", pid, claimed, w)
 		}
+	}
+	// With no dialable, nothing is connected to and nothing is proved.
+	dialed = nil
+	if found, err = FindWorkers(cg, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range found {
+		if f.Socket != "" {
+			t.Fatalf("with no dialable, pid %d was taken on %s", f.PID, f.Socket)
+		}
+	}
+	if len(dialed) != 0 {
+		t.Fatalf("with no dialable, connected to %v", dialed)
 	}
 	// An unreadable cgroup is an error, not an empty list.
 	if err := os.Remove(filepath.Join(cgDir, "cgroup.procs")); err != nil {
@@ -286,7 +314,7 @@ func TestFindWorkers(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(cgDir, "cgroup.procs"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := FindWorkers(hostproc.NewCgroup(nil, root, "aerolvm-wasm", "WASM workers")); err == nil {
+	if _, err := FindWorkers(cg, dialable); err == nil {
 		t.Fatal("unreadable cgroup listed")
 	}
 }

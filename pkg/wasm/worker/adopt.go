@@ -16,8 +16,9 @@ type FoundWorker struct {
 	// names, once the kernel says this process is the one listening there
 	// (listensOn).
 	Socket string
-	// Claimed is a socket the command line names that this process does
-	// not listen on: another worker's, or one that did not answer. A
+	// Claimed is a socket the command line names that this process was
+	// not shown to listen on: another worker's, one that did not answer,
+	// or one FindWorkers would not connect to (its dialable said no). A
 	// process can rewrite its own command line, so the name alone proves
 	// nothing, and taken back on it one worker would hold another's place.
 	// The caller stops it and holds nothing that socket names to it.
@@ -43,7 +44,15 @@ var (
 // flag and its socket, which is all a restarted sandboxd needs to talk to
 // it again, and the socket must be the one it listens on (Claimed). A
 // process that exits while it is being listed is left out.
-func FindWorkers(cg *hostproc.Cgroup) ([]FoundWorker, error) {
+//
+// To learn who listens on a socket, FindWorkers connects to it, as root.
+// dialable says which names it may connect to: the caller's own sockets
+// only, in folders only root writes, reached with no link. The command
+// line is the process's, so it can name any path on the host, and a
+// connect alone can start a socket-activated service. A name dialable
+// refuses (or a nil dialable) is never connected to: the process is only
+// Claimed.
+func FindWorkers(cg *hostproc.Cgroup, dialable func(socket string) bool) ([]FoundWorker, error) {
 	pids, err := cg.PIDs()
 	if err != nil {
 		return nil, err
@@ -60,7 +69,7 @@ func FindWorkers(cg *hostproc.Cgroup) ([]FoundWorker, error) {
 		}
 		found := FoundWorker{PID: pid, Proc: proc}
 		if n := len(argv); n >= 3 && argv[n-1] != "" && (argv[n-2] == WorkerFlag || argv[n-2] == ResidentHostFlag) {
-			if socket := argv[n-1]; listensOn(socket, pid) {
+			if socket := argv[n-1]; dialable != nil && dialable(socket) && listensOn(socket, pid) {
 				found.Resident, found.Socket = argv[n-2] == ResidentHostFlag, socket
 			} else {
 				found.Claimed = socket

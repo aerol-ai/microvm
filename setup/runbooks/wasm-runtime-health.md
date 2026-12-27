@@ -120,9 +120,8 @@ file. A worker has no spill folder when making it failed, when its label
 was refused, or when `sandboxd` gives workers none (no spill root).
 
 After a restart, `sandboxd` also stops some workers itself instead of
-taking them over (#2382): a worker from a release that kept its socket in
-the guest's `/work`, a worker the supervisor cannot take, and the workers
-no running sandbox claims (log: `wasm adopt: stopping a worker no running
+taking them over (#2382): a worker the supervisor cannot take, and the
+workers no running sandbox claims (log: `wasm adopt: stopping a worker no running
 sandbox claims`). Each of those stops is read the same way: a kill after
 3 s is a mark, the stop file says more, and the end is counted in
 `aerolvm_wasm_worker_ended_undrained_total`. The mark goes under the
@@ -137,6 +136,16 @@ that point, so its mark is one `gap` record for the node, with the same
 reason and no count, shown on every sandbox's view (log: `wasm adopt: a
 resident host not taken back ended without writing the egress records it
 held`).
+
+A process whose command line names a socket it is not shown to listen on
+is stopped too. Its end is also one node `gap` record, read from the kill
+alone (log: `wasm adopt: a process in the workers' group not shown to
+listen on the socket it names was killed`). To check, `sandboxd` connects
+to the socket and asks the kernel which process listens there. It
+connects only to its own worker sockets under the run dir (`.sockets/`,
+`resident/`, and a warm slot's folder in `pool/`), and never through a
+link. So a worker from a release that kept its socket in the guest's
+`/work` is stopped this way, and its sandbox starts again over its files.
 
 A sandbox deleted from a resident host can leave records in the host's
 queue: the host retries a failed write every 30 s at most. So if the host

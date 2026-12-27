@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	wasmpool "github.com/aerol-ai/microvm/internal/pool/wasm"
 	"github.com/aerol-ai/microvm/pkg/hostproc"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/mounts"
@@ -355,7 +356,7 @@ type AdoptReport struct {
 // manage it.
 func (d *Driver) AdoptWorkers(ctx context.Context) AdoptReport {
 	var report AdoptReport
-	find := func() ([]worker.FoundWorker, error) { return findWorkers(d.workerCgroup) }
+	find := func() ([]worker.FoundWorker, error) { return findWorkers(d.workerCgroup, d.dialableWorkerSocket) }
 	switch {
 	case d.workerLister != nil:
 		find = func() ([]worker.FoundWorker, error) { return d.workerLister(ctx) }
@@ -391,7 +392,7 @@ func (d *Driver) AdoptWorkers(ctx context.Context) AdoptReport {
 		case f.Claimed != "":
 			// Never taken back on the socket it names: that socket's real
 			// worker, found too, is (worker.FoundWorker.Claimed).
-			stop(f, "it does not listen on the socket its command line names")
+			stop(f, "it is not shown to listen on the socket its command line names")
 		case f.Socket == "":
 			stop(f, "not a worker")
 		case f.Resident:
@@ -422,6 +423,73 @@ func (d *Driver) AdoptWorkers(ctx context.Context) AdoptReport {
 			"workers", report.Workers, "stopped", report.Stopped)
 	}
 	return report
+}
+
+// dialableWorkerSocket says whether boot adoption may connect to socket to
+// learn who listens on it (worker.FindWorkers). The name comes from a
+// process's command line, which the process can rewrite to any path on the
+// host, and the connect is made as root, so the answer is yes only for a
+// socket this driver names a worker's in privilege mode single:
+//
+//   - a sandbox's worker: .sockets/<sandbox id>.sock (workerSocketPath);
+//   - a resident host: resident/<bucket>[-<n>].sock (residentSocketPath);
+//   - a warm slot: pool/<digest prefix>/<slot id>/worker.sock (the pool's
+//     WarmOne).
+//
+// These are folders the driver makes under the run dir, which only root
+// writes. And no link may be on the way to it below the run dir, with the
+// last name a socket, checked with lstat. The run dir itself is the
+// operator's setting and is taken as given.
+//
+// Anything else is never connected to. That includes the socket a worker
+// from a release before .sockets listened on, in its sandbox's dir: the
+// guest's /work, where the guest can swap it for a link to any socket on
+// the host (legacyWorkerSocketName). Such a worker is only Claimed, so it
+// is stopped here.
+func (d *Driver) dialableWorkerSocket(socket string) bool {
+	runDir := filepath.Clean(d.cfg.RunDir)
+	if d.cfg.RunDir == "" || filepath.Clean(socket) != socket {
+		return false
+	}
+	var ok bool
+	switch dir, name := filepath.Split(socket); filepath.Clean(dir) {
+	case filepath.Join(runDir, socketsDirName):
+		id, isSocket := strings.CutSuffix(name, ".sock")
+		ok = isSocket && models.ValidateSandboxID(id) == nil
+	case filepath.Join(runDir, "resident"):
+		_, _, ok = parseResidentSocket(runDir, socket)
+	default:
+		_, ok = wasmpool.SlotFromSocket(runDir, socket)
+	}
+	return ok && socketWithNoLinkBelow(runDir, socket)
+}
+
+// socketWithNoLinkBelow reports whether socket is a socket file under base
+// with no link at any name below base: each folder on the way is a real
+// folder and the last name is a socket, all seen with lstat. The folders
+// are the driver's own and only root writes them, so nothing can swap a
+// name for a link between this check and the connect.
+func socketWithNoLinkBelow(base, socket string) bool {
+	rel, err := filepath.Rel(base, socket)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	names := strings.Split(rel, string(filepath.Separator))
+	path := base
+	for i, name := range names {
+		path = filepath.Join(path, name)
+		st, err := os.Lstat(path)
+		if err != nil {
+			return false
+		}
+		if i == len(names)-1 {
+			return st.Mode().Type() == fs.ModeSocket
+		}
+		if !st.IsDir() {
+			return false
+		}
+	}
+	return false
 }
 
 // adoptResidentHost registers a running resident host in its bucket. It
@@ -677,10 +745,13 @@ func (d *Driver) workerInWorkDir(sandboxID string, rec instanceRecord) bool {
 // (SO_PEERCRED, LOCAL_PEERPID) would have to follow the worker through
 // every respawn, which would listen in /work again, and every dial path
 // (requests, streams, kills, the proxy); not dialing there at all closes
-// it for good. The worker to stop is found by its own command line
-// (FindWorkers), never through the path, so the one stopped is this
-// sandbox's. The cost is one fresh start, on the upgrade, for sandboxes
-// still on such a worker: their files stay, their memory does not.
+// it for good. Boot adoption does not connect there either
+// (dialableWorkerSocket): such a worker is found only as Claimed, and
+// AdoptWorkers has stopped it already, its end the node's gap. So what is
+// held here is a worker a worker lister reported on that socket, never one
+// found through the path. The cost is one fresh start, on the upgrade, for
+// sandboxes still on such a worker: their files stay, their memory does
+// not.
 func (d *Driver) retireWorkDirWorker(sandboxID string, rec instanceRecord, legacy bool) {
 	d.residentMu.Lock()
 	f, found := d.pendingWorkers[rec.Socket]
@@ -1001,15 +1072,16 @@ func (d *Driver) refusedResidentHostStopped(socket string, killed bool) {
 }
 
 // unprovenWorkerStopped marks the end of a process boot adoption stopped
-// because its command line names a socket it does not listen on
-// (worker.FoundWorker.Claimed). That socket is another worker's, or none,
-// so nothing says which sandboxes the process served: a loss is the
+// because its command line names a socket it was not shown to listen on
+// (worker.FoundWorker.Claimed). That socket is another worker's, none, or
+// one boot adoption does not connect to (dialableWorkerSocket), so nothing
+// says which sandboxes the process served: a loss is the
 // node's gap, as a refused resident host's is. Its end is read from the
 // kill alone; the stop file in the folder the socket names is that
 // socket's worker's, not this process's, and is left alone.
 func (d *Driver) unprovenWorkerStopped(claimed string, killed bool) {
 	d.nodeWorkerEnd(worker.AdoptedWorkerEnd(killed),
-		"wasm adopt: a process in the workers' group that does not listen on the socket it names was killed; records of this node's sandboxes may be missing", claimed)
+		"wasm adopt: a process in the workers' group not shown to listen on the socket it names was killed; records of this node's sandboxes may be missing", claimed)
 }
 
 // nodeWorkerEnd writes a worker's end as the node's gap (no sandbox), when
