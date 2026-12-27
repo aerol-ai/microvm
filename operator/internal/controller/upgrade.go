@@ -12,6 +12,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
+	"github.com/aerol-ai/microvm/operator/internal/aerolapi"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
 
@@ -54,6 +55,7 @@ func statusScope(scope string) string {
 // reconcileUpgrade starts, carries out or rolls back the rollout that
 // takes the cluster to spec.version.
 func (r *ClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1.AerolCluster, api AerolAPI, nodes []v1.AerolNode) error {
+	defer publishRolloutRetries(c)
 	ro, err := api.Rollout(ctx)
 	if err != nil {
 		return err
@@ -85,7 +87,13 @@ func (r *ClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1.AerolClu
 		c.Status.Rollout = &v1.RolloutStatus{ID: ro.ID, State: ro.State, Target: rolloutVersion(ro), Scope: statusScope(ro.Scope)}
 	}
 	want := c.Spec.Version
+	settleRolloutRetry(c, ro)
+	restart, err := r.restartAsked(ctx, c, ro, remote)
+	if err != nil {
+		return err
+	}
 	if ro != nil && rolloutActive(ro.State) {
+		r.releaseHold(c, ro)
 		switch {
 		case rolloutVersion(ro) == want, remote:
 			return r.carryOut(ctx, ro, nodes)
@@ -101,8 +109,24 @@ func (r *ClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1.AerolClu
 			return nil
 		}
 	}
+	// A stopped or failed rollout first, before status.version is read:
+	// it keeps the last version every node ran, so mid-rollout it still
+	// says the version spec.version goes back to for a rollback.
+	plan := endedPlan{}
+	if !remote {
+		plan = r.planEnded(c, ro, want, restart)
+		if plan.kind == endedHold {
+			return nil
+		}
+	}
+	r.releaseHold(c, ro)
+	if plan.kind == endedRollback {
+		// No pins check, as for a rollback during a rollout: the previous
+		// version's images are the ones the nodes ran.
+		return r.rollBackEnded(ctx, c, api, ro, plan, want)
+	}
 	running := c.Status.Version
-	if running == "" || running == want {
+	if plan.kind == endedNone && (running == "" || running == want) {
 		return nil
 	}
 	if ro != nil && ro.State == upgradewire.StateDone && (rolloutVersion(ro) == want || remote) {
@@ -162,14 +186,68 @@ func (r *ClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1.AerolClu
 			return err
 		}
 	}
+	if plan.kind == endedNone {
+		// Start a rollout, or answer the live one; never restart one a
+		// person stopped or one that failed since this pass read it
+		// (#2356). A leader from before the field ignores it, and the
+		// plan above already sends that leader nothing for them.
+		req.StartOnly = true
+		if ro != nil && ro.State == upgradewire.StateRolledBack && ro.TargetVersion == want && ro.Scope == applyScope(c) {
+			// spec.version went back, the rollback ended, and a person set
+			// spec.version up again: their retry of the rollout.
+			req.RetryOf = ro.ID
+		}
+	}
+	if plan.restart {
+		if err := r.dropRestart(ctx, c); err != nil {
+			return err
+		}
+	}
 	if _, err := api.ApplyImages(ctx, want, req); err != nil {
+		if plan.kind == endedNone && aerolapi.IsCode(err, upgradewire.ErrCodeRolloutEnded) {
+			// A person stopped the rollout, or it failed, after this pass
+			// read it: the next pass reads it and holds it. Not a failed
+			// step.
+			r.event(c, corev1.EventTypeWarning, "UpgradeNotStarted", fmt.Sprintf("the upgrade from %s to %s did not start: the rollout ended after the operator read it, and the operator does not restart it: %v", running, want, err))
+			return nil
+		}
 		// Say so where kubectl describe shows it. A leader that refuses (a
 		// v0.7.2 one refused every images rollout) otherwise left only an
 		// info line in this log, beside an "upgrading" event at each retry.
+		r.endedNotSent(c, ro, plan, err)
 		r.event(c, corev1.EventTypeWarning, "UpgradeNotStarted", fmt.Sprintf("the upgrade from %s to %s did not start: %v", running, want, err))
 		return err
 	}
+	if plan.retry || plan.restart {
+		r.endedSent(c, ro, plan)
+		return nil
+	}
 	r.event(c, corev1.EventTypeNormal, "Upgrade", fmt.Sprintf("upgrading from %s to %s", running, want))
+	return nil
+}
+
+// rollBackEnded sends Rollback for this operator's stopped or failed
+// rollout: spec.version went back to where it came from, or a retry or a
+// person's restart of a failed rollback.
+func (r *ClusterReconciler) rollBackEnded(ctx context.Context, c *v1.AerolCluster, api AerolAPI, ro *upgradewire.Rollout, plan endedPlan, want string) error {
+	if plan.restart {
+		if err := r.dropRestart(ctx, c); err != nil {
+			return err
+		}
+	}
+	if !plan.retry && !plan.restart {
+		r.event(c, corev1.EventTypeNormal, "Rollback", fmt.Sprintf("spec.version is back to %s: rolling back %s, which is %s", want, rolloutName(ro), ro.State))
+	}
+	if err := api.Rollback(ctx); err != nil {
+		r.endedNotSent(c, ro, plan, err)
+		r.event(c, corev1.EventTypeWarning, "RollbackNotStarted", fmt.Sprintf("the rollback to %s did not start: %v", want, err))
+		return err
+	}
+	if !plan.retry {
+		// A rollback in place of the retries: their count is not its.
+		c.Status.RolloutRetry = nil
+	}
+	r.endedSent(c, ro, plan)
 	return nil
 }
 

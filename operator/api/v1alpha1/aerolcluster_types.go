@@ -15,6 +15,12 @@ type AerolClusterSpec struct {
 	// +kubebuilder:validation:Pattern=`^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$`
 	Version string `json:"version"`
 
+	// Upgrade says what the operator does with its own rollout to
+	// Version once that rollout fails. A rollout a person stopped
+	// (aerolvm upgrade stop) always stays stopped, whatever this says.
+	// +optional
+	Upgrade UpgradeSpec `json:"upgrade,omitempty"`
+
 	// Cell is this cluster's number, 1 to 255. It goes into every new
 	// sandbox ID (C12), so it never changes after the cluster starts.
 	// +kubebuilder:validation:Minimum=1
@@ -69,6 +75,20 @@ type AerolClusterSpec struct {
 	// without the key are served only by the cell that made them.
 	// +optional
 	Federation *FederationSpec `json:"federation,omitempty"`
+}
+
+// UpgradeSpec is how the operator treats its own rollout that ended
+// before its target (issue #2385).
+type UpgradeSpec struct {
+	// RetryFailed: true (the default) retries a failed rollout after a
+	// wait, 1 minute at first and twice as long each time, up to 30
+	// minutes. Each retry is a Normal event, and the RolloutHeld
+	// condition names the next one. false leaves a failed rollout failed
+	// until a person restarts it (the annotation aerolvm.io/restart-rollout)
+	// or sets version back. Unset is true.
+	// +kubebuilder:default=true
+	// +optional
+	RetryFailed *bool `json:"retryFailed,omitempty"`
 }
 
 // FederationSpec is this cell's place among the others.
@@ -468,6 +488,13 @@ type AerolClusterStatus struct {
 	// Rollout is AerolVM's own upgrade record, when one exists.
 	// +optional
 	Rollout *RolloutStatus `json:"rollout,omitempty"`
+	// RolloutRetry is the operator's retries of its own failed rollout
+	// (spec.upgrade.retryFailed). It is kept here, not in memory, so an
+	// operator restart does not start the waits again from the shortest.
+	// It goes once that rollout is done, finalized, rolled back or
+	// replaced, or a person restarts it.
+	// +optional
+	RolloutRetry *RolloutRetryStatus `json:"rolloutRetry,omitempty"`
 	// ReleaseImages are the release images by digest, for each version
 	// the cluster runs or rolls out to. The operator resolves a version's
 	// tags once and every pod it makes or swaps to that version runs these
@@ -679,6 +706,25 @@ type RolloutStatus struct {
 	// only in a status an operator from before the field wrote.
 	// +optional
 	Scope string `json:"scope,omitempty"`
+}
+
+// RolloutRetryStatus counts the operator's retries of one failed rollout.
+type RolloutRetryStatus struct {
+	// RolloutID is the rollout. A retry restages it and keeps its id, so
+	// the count goes on across its failures.
+	RolloutID string `json:"rolloutID"`
+	// Target is the version the rollout goes to: its target, or the
+	// version a rollback goes back to. A rollback of the same rollout
+	// keeps the id, so the count starts again when this changes.
+	Target string `json:"target"`
+	// Attempts is how many retries the operator has sent for it.
+	// +optional
+	Attempts int32 `json:"attempts,omitempty"`
+	// NextTry is when the operator sends the next retry. It is empty from
+	// a retry until the operator sees the rollout fail again: the wait
+	// starts at the failure, not at the retry.
+	// +optional
+	NextTry *metav1.Time `json:"nextTry,omitempty"`
 }
 
 // RolloutScopeAll is RolloutStatus.Scope for a rollout of every node. The

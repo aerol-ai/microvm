@@ -717,9 +717,35 @@ starts no other node. The failed node runs its old version again.
 
 **Fix.**
 
-- Fix the cause, then run `aerolvm upgrade apply <same version>` to go on.
-- Or put every node back: `aerolvm upgrade rollback`.
-- More detail: [cluster-upgrades.md](cluster-upgrades.md).
+- The operator retries a failed rollout by itself: 1 minute after it
+  fails, then 2, 4 and so on, up to 30 minutes between tries. This alert
+  resolves at each retry. The `RolloutHeld` condition on the AerolCluster
+  names the next try. If the rollout keeps failing,
+  [SandboxdRolloutRetrying](#sandboxdrolloutretrying) fires.
+- To hold it while you look: set `cluster.upgrade.retryFailed` to false.
+- Fix the cause. Then restart it at once with
+  `kubectl -n <namespace> annotate aerolcluster <name> aerolvm.io/restart-rollout=<rollout id>`,
+  or let the next retry run.
+- Or put every node back: set `cluster.version` to the previous version.
+  (`aerolvm upgrade apply` and `rollback` are refused here: the operator
+  owns the version.)
+- More detail: [cluster-upgrades.md](cluster-upgrades.md#rollout-retrying).
+
+## SandboxdRolloutRetrying
+
+**What it means.** The operator retried its failed rollout three times or
+more, and the rollout still fails. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Rollout retrying](cluster-upgrades.md#rollout-retrying).
+
+**Check.** `kubectl -n <namespace> describe aerolcluster <name>`: the
+`RolloutHeld` condition and the `RolloutRetry` events. Then
+`aerolvm upgrade status` for the failed node and its error.
+
+**Fix.** Hold it with `cluster.upgrade.retryFailed: false`, or with
+`aerolvm upgrade stop` while a retry runs. Fix the cause, then restart it
+with the `aerolvm.io/restart-rollout` annotation, or set `cluster.version`
+back. The runbook above has the steps.
 
 ## AerolVMRolloutStuck
 
@@ -738,9 +764,14 @@ still.
 **Fix.**
 
 - `paused`: check the first upgraded nodes, then `aerolvm upgrade resume`.
+- `stopped`: someone ran `aerolvm upgrade stop`, and the operator never
+  restarts it. Go on with
+  `kubectl -n <namespace> annotate aerolcluster <name> aerolvm.io/restart-rollout=<rollout id>`
+  (the `RolloutHeld` condition has the line), or set `cluster.version`
+  back to roll back.
 - A node that does not come back: see
-  [AerolVMPodNotReady](#aerolvmpodnotready). Then `aerolvm upgrade apply`
-  with the same version, or `aerolvm upgrade rollback`.
+  [AerolVMPodNotReady](#aerolvmpodnotready). Once it is back, restart the
+  rollout with that annotation, or set `cluster.version` back.
 
 ## AerolVMUpgradeStepFailing
 
@@ -760,7 +791,10 @@ stopped.
 
 - A pull error: see [AerolVMPodImagePullStuck](#aerolvmpodimagepullstuck).
 - A node that did not get ready: read its agent log.
-- Then go on with `aerolvm upgrade apply <same version>`, or roll back.
+- The operator retries the failed rollout by itself (see
+  [AerolVMRolloutFailed](#aerolvmrolloutfailed)). To go on at once,
+  restart it with the `aerolvm.io/restart-rollout` annotation. To roll
+  back, set `cluster.version` back.
 
 ## AerolVMFinalizePending
 

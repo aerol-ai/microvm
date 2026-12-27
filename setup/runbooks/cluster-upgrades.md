@@ -49,6 +49,60 @@ version.
    cluster_version` and changes nothing: finish the rollback, then apply
    again, which starts a new rollout.
 
+On Kubernetes, `aerolvm upgrade apply` and `rollback` are refused: the
+operator owns the version. The operator retries a failed rollout by
+itself (see [Rollout retrying](#rollout-retrying)). To go back, set
+`spec.version` (the chart's `cluster.version`) to the previous version.
+
+## Rollout retrying
+
+`SandboxdRolloutRetrying`. Kubernetes only. The operator retried its own
+failed rollout three times or more, and the rollout still fails.
+
+The operator retries a failed rollout when `spec.upgrade.retryFailed` is
+true (the chart's `cluster.upgrade.retryFailed`, true by default). It
+waits 1 minute after the failure, then 2, 4, 8 and 16, then 30 minutes
+between tries, with no limit on the count. Each retry sends the rollout
+on from where it failed, under the same rollout id. So
+`SandboxdRolloutFailed` resolves at each retry and fires again after the
+next failure. This alert keeps firing until the rollout finishes.
+
+**What to look at.**
+
+- `kubectl -n <namespace> describe aerolcluster <name>`. The
+  `RolloutHeld` condition names the rollout, its error, the next retry
+  and when it is due. The `RolloutRetry` events list each retry.
+  `status.rolloutRetry` holds the count.
+- `aerolvm upgrade status` names the failed node and its error. Read
+  [Rollout failed](#rollout-failed) for the common errors.
+- `kubectl describe aerolnode <name>` for that node: its events name the
+  image and why its step failed.
+
+**To hold it** while you look:
+
+- Set `spec.upgrade.retryFailed` to false (`helm upgrade --reuse-values
+  --set cluster.upgrade.retryFailed=false`). The rollout stays failed
+  until a person restarts it. The `RolloutHeld` condition says so.
+- Or run `aerolvm upgrade stop` while a retry runs. The operator never
+  restarts a rollout a person stopped, whatever `retryFailed` says.
+
+**To restart it** once the cause is fixed, name the rollout id (from
+`status.rollout.id` or the `RolloutHeld` condition) in an annotation:
+
+```bash
+kubectl -n <namespace> annotate aerolcluster <name> aerolvm.io/restart-rollout=<rollout id>
+```
+
+The operator removes the annotation, then restarts the rollout once. It
+restarts a stopped rollout or a failed one, to the version in
+`spec.version`. A failed rollback is sent back again. It removes an
+annotation that names another rollout, with a `RolloutRestartRefused`
+event that says why. If the restart does not go through, a
+`RolloutRestartFailed` event says so; set the annotation again.
+
+**To go back** instead, set `spec.version` to the previous version. The
+operator rolls back a stopped or failed rollout.
+
 ## Rollout stuck
 
 `SandboxdRolloutStuck`: one state for over an hour.
@@ -56,7 +110,9 @@ version.
 - `paused`: the `--pause-after` canary is done. Check the canary nodes,
   then `aerolvm upgrade resume` (or `aerolvm upgrade rollback`).
 - `stopped`: someone ran `aerolvm upgrade stop`. `aerolvm upgrade apply`
-  with the same version continues; `rollback` undoes it.
+  with the same version continues; `rollback` undoes it. On Kubernetes,
+  restart it with the `aerolvm.io/restart-rollout` annotation (see
+  [Rollout retrying](#rollout-retrying)), or set `spec.version` back.
 - `staging`: a node does not answer its stage call. A node that never
   answers fails after one `--node-timeout`; check that servers can reach
   it on TCP 7002.

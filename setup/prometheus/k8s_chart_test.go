@@ -81,6 +81,7 @@ var k8sAlerts = map[string]string{
 // TestChartCarriesSetupAlertsAsIs checks each copy against its source.
 var chartSetupAlerts = map[string]bool{
 	"SandboxdRootHelperRefusal":             true,
+	"SandboxdRolloutRetrying":               true,
 	"SandboxdAuditEgressRecordsLost":        true,
 	"SandboxdAuditWasmSpillCut":             true,
 	"SandboxdAuditWasmWorkerQuarantined":    true,
@@ -138,6 +139,7 @@ var operatorMetrics = []string{
 	"aerolvm_operator_crd_behind",
 	"aerolvm_enrollment_credential_expires_seconds",
 	"aerolvm_enrollment_credential_created_seconds",
+	"aerolvm_operator_rollout_retries",
 }
 
 // operatorHistograms are operator histograms: their _bucket, _count and
