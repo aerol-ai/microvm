@@ -9,7 +9,10 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
+
+	"github.com/aerol-ai/microvm/pkg/egresspolicy"
 )
 
 // HostPath is the host's resolver configuration.
@@ -51,19 +54,35 @@ type Config struct {
 }
 
 // Render writes c as a resolv.conf: search, then options, then one line
-// per nameserver. It adds nothing: an empty Config renders as "".
+// per nameserver. It adds nothing: an empty Config renders as "". A search
+// or options word with a byte that is not printable ASCII is left out: the
+// confidential guest refuses the whole file for one such word
+// (cmd/aerolvm-guest-init checkResolvConf), and no DNS name has one (an
+// international name is written in its xn-- form).
 func (c Config) Render() string {
 	var b strings.Builder
-	if len(c.Search) > 0 {
-		fmt.Fprintf(&b, "search %s\n", strings.Join(c.Search, " "))
+	if s := printableWords(c.Search); len(s) > 0 {
+		fmt.Fprintf(&b, "search %s\n", strings.Join(s, " "))
 	}
-	if len(c.Options) > 0 {
-		fmt.Fprintf(&b, "options %s\n", strings.Join(c.Options, " "))
+	if o := printableWords(c.Options); len(o) > 0 {
+		fmt.Fprintf(&b, "options %s\n", strings.Join(o, " "))
 	}
 	for _, ns := range c.Nameservers {
 		fmt.Fprintf(&b, "nameserver %s\n", ns)
 	}
 	return b.String()
+}
+
+// printableWords returns the words that are all printable ASCII (0x21 to
+// 0x7e), the guest's resolvConfLineRE.
+func printableWords(words []string) []string {
+	var out []string
+	for _, w := range words {
+		if w != "" && !strings.ContainsFunc(w, func(r rune) bool { return r < 0x21 || r > 0x7e }) {
+			out = append(out, w)
+		}
+	}
+	return out
 }
 
 // Generate renders Parse: the resolv.conf a sandbox gets.
@@ -88,8 +107,11 @@ type Report struct {
 	// Sources.Upstream on a systemd-resolved host. Empty with Fallback.
 	From string
 	// Dropped are the nameservers left out, as read: loopback ones, which
-	// a sandbox cannot reach, and IPv6 ones, since every sandbox runs with
-	// IPv6 off (internal/network/hostnet).
+	// a sandbox cannot reach; IPv6 ones, since every sandbox runs with
+	// IPv6 off (internal/network/hostnet); and ones on the fixed egress
+	// floor, which the host firewall drops for every sandbox. GCP's
+	// resolver is the metadata address 169.254.169.254, and Azure's is
+	// 168.63.129.16, both on the floor (egresspolicy.MetadataPrefixes).
 	Dropped []string
 	// Fallback: no usable nameserver was left, or Host is missing, so the
 	// sandbox gets 8.8.8.8. A network that blocks public DNS drops it.
@@ -103,7 +125,9 @@ type Report struct {
 //     are for the real servers, and the stub's "search ." and "trust-ad"
 //     are not;
 //   - without loopback, unspecified and IPv6 nameservers (an IPv4-mapped
-//     one is written as IPv4);
+//     one is written as IPv4), and without ones on the fixed egress floor
+//     (egresspolicy.WithFixedFloor, the list the host firewall drops):
+//     a sandbox that names one resolves nothing, even where 8.8.8.8 works;
 //   - 8.8.8.8 when no nameserver is left, or when Host is missing, as
 //     before. It is not an error: a create does not need DNS to start, and
 //     the daemon says so at start instead (pkg/daemon).
@@ -125,8 +149,12 @@ func Read(src Sources) (Config, Report, error) {
 		}
 	}
 	c := Config{Search: f.search, Options: f.options}
+	// Read at each call, not once: the node's extra floor is set at start
+	// (pkg/daemon configureEgressRanges), after this package is loaded.
+	floor := egresspolicy.WithFixedFloor(nil)
 	for _, a := range f.servers {
-		if a.Is4() && !a.IsLoopback() && !a.IsUnspecified() {
+		onFloor := slices.ContainsFunc(floor, func(p netip.Prefix) bool { return p.Contains(a) })
+		if a.Is4() && !a.IsLoopback() && !a.IsUnspecified() && !onFloor {
 			c.Nameservers = append(c.Nameservers, a.String())
 		} else {
 			dropped = append(dropped, a.String())

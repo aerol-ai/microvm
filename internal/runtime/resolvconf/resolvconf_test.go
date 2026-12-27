@@ -1,10 +1,13 @@
 package resolvconf
 
 import (
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/aerol-ai/microvm/pkg/egresspolicy"
 )
 
 func TestGenerate(t *testing.T) {
@@ -124,6 +127,32 @@ func TestRead(t *testing.T) {
 			want: "nameserver 10.0.0.2\n", from: "host", dropped: "0.0.0.0"},
 		{name: "no host file", host: "-", upstream: upstream,
 			want: "nameserver 8.8.8.8\n", fallback: true},
+		// A host file that names no server is not the stub: dockerd
+		// switches only on exactly the stub, and so does Read.
+		{name: "a host file with no server", host: "search corp.example\n", upstream: upstream,
+			want: "search corp.example\nnameserver 8.8.8.8\n", fallback: true},
+		{name: "an empty host file", host: "", upstream: upstream,
+			want: "nameserver 8.8.8.8\n", fallback: true},
+		// The fixed egress floor drops the cloud metadata addresses for
+		// every sandbox, so a resolver there answers none: GCP's is the
+		// metadata address, Azure's the WireServer.
+		{name: "a GCP host: the stub, and its upstream list names the metadata address", host: stub,
+			upstream: "nameserver 169.254.169.254\nsearch c.proj.internal google.internal\n",
+			want:     "search c.proj.internal google.internal\nnameserver 8.8.8.8\n", dropped: "127.0.0.53,169.254.169.254", fallback: true},
+		{name: "an Azure host: the stub, and its upstream list names the WireServer", host: stub,
+			upstream: "nameserver 168.63.129.16\nsearch x.internal.cloudapp.net\n",
+			want:     "search x.internal.cloudapp.net\nnameserver 8.8.8.8\n", dropped: "127.0.0.53,168.63.129.16", fallback: true},
+		{name: "the metadata address in the host file itself", host: "nameserver 169.254.169.254\nnameserver 10.0.0.2\n",
+			want: "nameserver 10.0.0.2\n", from: "host", dropped: "169.254.169.254"},
+		{name: "a metadata address beside a real upstream server", host: stub,
+			upstream: "nameserver 168.63.129.16\nnameserver 10.0.0.2\n",
+			want:     "nameserver 10.0.0.2\n", from: "upstream", dropped: "127.0.0.53,168.63.129.16"},
+		// The confidential guest refuses a whole file for one word that
+		// is not printable ASCII, so such words are left out.
+		{name: "search and options words that are not printable ASCII", host: "search b\u00fccher.example ok.example\noptions ndots:2 a\x01b t\x7fx\nnameserver 10.0.0.2\n",
+			want: "search ok.example\noptions ndots:2\nnameserver 10.0.0.2\n", from: "host"},
+		{name: "no search word left", host: "search b\u00fccher.example\nnameserver 10.0.0.2\n",
+			want: "nameserver 10.0.0.2\n", from: "host"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -161,6 +190,26 @@ func TestRead(t *testing.T) {
 				t.Errorf("Generate = %q, %v", gen, err)
 			}
 		})
+	}
+}
+
+// TestReadLeavesOutTheNodeFloor: the node's extra floor
+// (SB_EGRESS_DENY_FLOOR_CIDRS) is part of the fixed floor the host
+// firewall drops, and the daemon sets it at start, so Read takes the floor
+// as it is at each call.
+func TestReadLeavesOutTheNodeFloor(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "resolv.conf")
+	if err := os.WriteFile(path, []byte("nameserver 10.96.0.10\nnameserver 10.0.0.2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	egresspolicy.SetRanges([]netip.Prefix{netip.MustParsePrefix("10.96.0.10/32")}, nil)
+	t.Cleanup(func() { egresspolicy.SetRanges(nil, nil) })
+	c, rep, err := Read(Sources{Host: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(c.Nameservers, ",") != "10.0.0.2" || strings.Join(rep.Dropped, ",") != "10.96.0.10" {
+		t.Fatalf("Read = %+v, %+v; want 10.0.0.2, with 10.96.0.10 left out", c, rep)
 	}
 }
 

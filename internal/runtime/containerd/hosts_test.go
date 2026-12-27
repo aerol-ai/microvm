@@ -39,6 +39,15 @@ func useHostResolvFiles(t *testing.T, host, upstream string) {
 	hostResolvSources = src
 }
 
+// TestHostResolvSourcesAreTheHosts: outside tests the driver reads both of
+// the host's files, systemd-resolved's upstream list included (#1945).
+// The other DNS tests stand in fixtures, so only this one sees the default.
+func TestHostResolvSourcesAreTheHosts(t *testing.T) {
+	if hostResolvSources != resolvconf.HostSources {
+		t.Fatalf("hostResolvSources = %+v, want %+v", hostResolvSources, resolvconf.HostSources)
+	}
+}
+
 // TestSandboxResolvConfFromTheHostFiles is the #1945 guard for containerd,
 // the default engine. A sandbox gets systemd-resolved's real servers when
 // the host file names only its stub, and never an IPv6 server, since every
@@ -58,6 +67,7 @@ func TestSandboxResolvConfFromTheHostFiles(t *testing.T) {
 		{"a dual-stack host", "nameserver 2001:db8::1\nnameserver 192.0.2.1\n", "", "nameserver 192.0.2.1\n"},
 		{"a local dnsmasq is not systemd's", "nameserver 127.0.0.1\n", upstream, "nameserver 8.8.8.8\n"},
 		{"a plain host", "search corp.example\nnameserver 10.0.0.2\n", upstream, "search corp.example\nnameserver 10.0.0.2\n"},
+		{"a GCP host: its resolver is the metadata address", stub, "nameserver 169.254.169.254\nsearch google.internal\n", "search google.internal\nnameserver 8.8.8.8\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			useHostResolvFiles(t, tc.host, tc.upstream)

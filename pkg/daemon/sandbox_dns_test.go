@@ -25,6 +25,8 @@ func TestLogSandboxDNS(t *testing.T) {
 			level: "level=INFO", want: []string{"get the host's DNS servers", "nameservers=[10.0.0.2]", "upstream.conf", "left_out=\"[127.0.0.53 fd00::2]\""}},
 		{name: "an IPv6-only host", host: "nameserver 2001:db8::1\n", upstream: "-",
 			level: "level=WARN", want: []string{"no DNS server a sandbox can reach", "8.8.8.8", "left_out=[2001:db8::1]"}},
+		{name: "a GCP host: its resolver is the metadata address", host: "nameserver 127.0.0.53\n", upstream: "nameserver 169.254.169.254\n",
+			level: "level=WARN", want: []string{"no DNS server a sandbox can reach", "cloud metadata", "left_out=\"[127.0.0.53 169.254.169.254]\""}},
 		{name: "an unreadable host file", host: "dir", upstream: "-",
 			level: "level=WARN", want: []string{"cannot be read", "containerd creates and image builds fail"}},
 	} {

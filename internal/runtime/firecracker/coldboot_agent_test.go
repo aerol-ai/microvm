@@ -314,6 +314,16 @@ func TestColdBootInjectsTheHostResolvers(t *testing.T) {
 	}
 }
 
+// TestHostResolvSourcesAreTheHosts: outside tests a guest's resolvers come
+// from both of the host's files, systemd-resolved's upstream list included
+// (#1945). The other DNS tests stand in fixtures, so only this one sees the
+// default.
+func TestHostResolvSourcesAreTheHosts(t *testing.T) {
+	if hostResolvSources != resolvconf.HostSources {
+		t.Fatalf("hostResolvSources = %+v, want %+v", hostResolvSources, resolvconf.HostSources)
+	}
+}
+
 // TestGuestResolvConfFromTheHostFiles is the #1945 guard for Firecracker: a
 // guest gets systemd-resolved's real servers when the host file names only
 // its stub, and never an IPv6 server, since the guest runs with IPv6 off.
@@ -328,6 +338,7 @@ func TestGuestResolvConfFromTheHostFiles(t *testing.T) {
 		{"an IPv6-only host", "nameserver 2001:db8::1\n", "", "nameserver 8.8.8.8\n"},
 		{"a dual-stack host", "nameserver 2001:db8::1\nnameserver 192.0.2.1\n", "", "nameserver 192.0.2.1\n"},
 		{"a plain host", "nameserver 10.0.0.2\n", upstream, "nameserver 10.0.0.2\n"},
+		{"an Azure host: its resolver is the WireServer", stub, "nameserver 168.63.129.16\n", "nameserver 8.8.8.8\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
