@@ -548,8 +548,11 @@ protection from netrules' new `AEROLVM-INPUT` chain (P0-5, D8).
        root-equivalent (D22).
      - The last-known list is kept in the gateway's snapshot, so a gateway
        restart can bind before sandboxd reconnects. Docker's embedded DNS
-     (127.0.0.11) forwards from inside the sandbox netns, so the redirect still
-     catches it; a UC on a user-defined network proves it.
+     (127.0.0.11) forwards from inside the sandbox netns only for servers the
+     container was given; servers it read from the host's resolv.conf it
+     dials from the host. sandboxd gives every sandbox on a user-defined
+     network its servers (pkg/docker sandbox_dns.go, #2415), so the redirect
+     catches the query.
   3. Bind the DNS and proxy listeners **to those gateway IPs** (REDIRECT
      rewrites the destination to the incoming interface's primary address),
      only after the input-guard chain is in place.
@@ -1940,6 +1943,11 @@ Phase 3 starts.
 10. **Docker user-defined networks** (`SB_DOCKER_NETWORK != bridge`). Embedded DNS
     at 127.0.0.11 forwards from inside the container netns, so the query should
     still exit eth0 and be redirected. Verify on a live host.
+    **Correction (#2415):** it does so only for servers the container was
+    given (HostConfig.Dns or daemon.json `dns`). Servers read from the host's
+    resolv.conf are dialed from the host, past every rule keyed by the
+    sandbox's address. sandboxd now sets HostConfig.Dns on every container
+    that owns a sandbox netns on such a network (pkg/docker sandbox_dns.go).
 
 ---
 

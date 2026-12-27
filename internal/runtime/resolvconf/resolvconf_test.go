@@ -213,6 +213,26 @@ func TestReadLeavesOutTheNodeFloor(t *testing.T) {
 	}
 }
 
+// Filter is Read's rule on its own, for Docker's daemon.json servers
+// (pkg/docker): loopback, unspecified, IPv6 and floor servers are left out,
+// an IPv4-mapped one is kept as IPv4, and the order is kept.
+func TestFilter(t *testing.T) {
+	egresspolicy.SetRanges([]netip.Prefix{netip.MustParsePrefix("10.96.0.10/32")}, nil)
+	t.Cleanup(func() { egresspolicy.SetRanges(nil, nil) })
+	var in []netip.Addr
+	for _, s := range []string{"10.0.0.3", "127.0.0.53", "0.0.0.0", "2001:db8::1", "169.254.169.254", "10.96.0.10", "::ffff:10.0.0.2"} {
+		in = append(in, netip.MustParseAddr(s))
+	}
+	kept, dropped := Filter(in)
+	if strings.Join(kept, ",") != "10.0.0.3,10.0.0.2" ||
+		strings.Join(dropped, ",") != "127.0.0.53,0.0.0.0,2001:db8::1,169.254.169.254,10.96.0.10" {
+		t.Fatalf("Filter = %q, %q", kept, dropped)
+	}
+	if kept, dropped := Filter(nil); kept != nil || dropped != nil {
+		t.Fatalf("Filter(nil) = %q, %q; want nil, nil", kept, dropped)
+	}
+}
+
 // TestHostSources: every runtime reads this host's two files.
 func TestHostSources(t *testing.T) {
 	if HostSources.Host != HostPath || HostSources.Upstream != SystemdUpstreamPath {

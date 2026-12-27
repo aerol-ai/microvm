@@ -47,8 +47,10 @@ import (
 // Nothing else is needed: the toolbox is reached by the host (replies pass
 // the guard's established-return rule), Firecracker's handshake runs over
 // vsock, guests and containers get static addresses (no DHCP), and dockerd's
-// embedded DNS (user-defined networks) answers inside the container's own
-// network namespace.
+// embedded DNS on a user-defined network answers container names itself and
+// sends every other query from the sandbox's own network namespace, to the
+// servers sandboxd set on it: the same ones as above (pkg/docker
+// sandbox_dns.go, #2415).
 
 // nodeGuardReassertInterval paces the check that the guard is still in
 // place, matching the user-chain re-assert (pkg/daemon chainReassertInterval).

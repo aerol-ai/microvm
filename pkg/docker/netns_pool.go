@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -159,6 +160,8 @@ func (p *NetnsPool) reconcile(ctx context.Context) {
 		p.logger.Warn("netns pool reconcile list failed", "error", err)
 		return
 	}
+	// The servers a slot made now would get: read once for the whole pass.
+	wantDNS := p.client.dns.servers()
 	for _, s := range summaries {
 		name := containerSummaryName(s)
 		switch {
@@ -177,9 +180,17 @@ func (p *NetnsPool) reconcile(ctx context.Context) {
 			inspect, err := p.client.inspectContainer(ctx, s.ID)
 			ip := getContainerIP(inspect, p.client.network)
 			// A free pause an older daemon started has IPv6 on in its
-			// netns; a sandbox must never join it. Replace it instead.
+			// netns; a sandbox must never join it. On a user-defined
+			// network it may also have no DNS servers of its own, so
+			// dockerd's resolver would send its adopter's queries from the
+			// host, past the sandbox's egress rules (#2415), or other
+			// servers than a new slot gets. Replace it instead. A slot
+			// goes on the free list only after this check, so no adopter
+			// can take one that is being replaced, and a second removal
+			// of a gone one is a no-op (removeContainer).
 			if err != nil || inspect.State == nil || !inspect.State.Running || ip == "" ||
-				(p.client.network != "host" && !hasSandboxIPv6Off(inspect.HostConfig.Sysctls)) {
+				(p.client.network != "host" && !hasSandboxIPv6Off(inspect.HostConfig.Sysctls)) ||
+				(p.client.dns.on && !slices.Equal(inspect.HostConfig.Dns, wantDNS)) {
 				_ = p.client.removeContainer(ctx, s.ID, true)
 				continue
 			}
@@ -271,8 +282,10 @@ func (c *Client) createNetnsPause(ctx context.Context, image, name string) (stri
 	}
 	// The pause owns the netns its sandbox joins (a pool slot's adopter, or
 	// the restricted create that started it), so IPv6 goes off here, once,
-	// for both.
+	// for both, and the DNS servers are set here too: Docker refuses Dns
+	// on the container: workload.
 	setSandboxIPv6Off(hostConfig, c.network)
+	c.setSandboxDNS(hostConfig)
 	createRequest["HostConfig"] = hostConfig
 
 	var created struct {
