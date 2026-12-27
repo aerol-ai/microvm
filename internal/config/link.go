@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -190,6 +191,14 @@ func (cfg *Config) loadLinkConfig() error {
 	cfg.ClusterOrchestratorFile = strings.TrimSpace(os.Getenv("SB_CLUSTER_ORCHESTRATOR_FILE"))
 	cfg.ClusterGatewaySignerSecret = strings.TrimSpace(os.Getenv("SB_CLUSTER_GATEWAY_SIGNER_SECRET"))
 	cfg.ClusterGatewayIdentityConfigMap = strings.TrimSpace(os.Getenv("SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP"))
+	cfg.ClusterGatewayRootConfigMap = strings.TrimSpace(os.Getenv("SB_CLUSTER_GATEWAY_ROOT_CONFIGMAP"))
+	cfg.ClusterGatewayRootNamespaces = nil
+	for _, ns := range strings.Split(os.Getenv("SB_CLUSTER_GATEWAY_ROOT_NAMESPACES"), ",") {
+		if ns = strings.TrimSpace(ns); ns != "" {
+			cfg.ClusterGatewayRootNamespaces = append(cfg.ClusterGatewayRootNamespaces, ns)
+		}
+	}
+	cfg.GatewayRootFile = strings.TrimSpace(os.Getenv("SB_GATEWAY_ROOT_FILE"))
 	cfg.ClusterLinkEntryListenAddr = getEnv("SB_CLUSTER_LINK_ENTRY_LISTEN", DefaultLinkEntryListenAddr)
 	serve, set, err := envBoolStrict("SB_CLUSTER_SERVE_SANDBOX_ROUTES")
 	if err != nil {
@@ -302,6 +311,35 @@ func (cfg *Config) validateLinkConfig() error {
 			return errors.New("SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP needs SB_IDENTITY_FILE: its file name is the ConfigMap's key")
 		case !isDNSSubdomain(cm):
 			return fmt.Errorf("SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP must be a Kubernetes ConfigMap name, got %q", cm)
+		}
+	}
+	if cm := cfg.ClusterGatewayRootConfigMap; cm != "" {
+		// Only a signer gateway holds the root it publishes (#2004).
+		switch {
+		case cfg.ClusterGatewaySignerSecret == "":
+			return errors.New("SB_CLUSTER_GATEWAY_ROOT_CONFIGMAP is for a remote cell's signer gateway: set SB_CLUSTER_GATEWAY_SIGNER_SECRET too")
+		case !isDNSSubdomain(cm):
+			return fmt.Errorf("SB_CLUSTER_GATEWAY_ROOT_CONFIGMAP must be a Kubernetes ConfigMap name, got %q", cm)
+		}
+	}
+	for i, ns := range cfg.ClusterGatewayRootNamespaces {
+		switch {
+		case cfg.ClusterGatewayRootConfigMap == "":
+			return errors.New("SB_CLUSTER_GATEWAY_ROOT_NAMESPACES needs SB_CLUSTER_GATEWAY_ROOT_CONFIGMAP: it names where else that ConfigMap is written")
+		case len(ns) > 63 || strings.Contains(ns, ".") || !isDNSSubdomain(ns):
+			return fmt.Errorf("SB_CLUSTER_GATEWAY_ROOT_NAMESPACES must list Kubernetes namespace names, got %q", ns)
+		case slices.Contains(cfg.ClusterGatewayRootNamespaces[:i], ns):
+			return fmt.Errorf("SB_CLUSTER_GATEWAY_ROOT_NAMESPACES lists %q twice", ns)
+		}
+	}
+	if f := cfg.GatewayRootFile; f != "" {
+		// The root checks the gateways' entries, which only a remote
+		// cell's gateways and workers read.
+		switch {
+		case !cfg.ClusterOrchestratorRemote || cfg.IsServer():
+			return fmt.Errorf("SB_GATEWAY_ROOT_FILE is for a remote cell's gateway or worker (SB_CLUSTER_ORCHESTRATOR=remote), got SB_NODE_ROLE=%q", cfg.NodeRole)
+		case !filepath.IsAbs(f):
+			return fmt.Errorf("SB_GATEWAY_ROOT_FILE must be an absolute path, got %q", f)
 		}
 	}
 	if !cfg.ClusterOrchestratorRemote {

@@ -5,7 +5,9 @@
 # on a node fires within 15 minutes, though its series is born at 1 where
 # increase() sees no rise; a later one fires through increase(); a flat
 # counter does not. And the gauge alert SandboxdGatewaySignerResetPending
-# (Phase 4i part 3b-4b). alerts_test.go runs them when promtool is on PATH.
+# (Phase 4i part 3b-4b). And SandboxdGatewayRootChanged and
+# SandboxdGatewayRootMissing (#2004). alerts_test.go runs them when
+# promtool is on PATH.
 rule_files:
   - ../sandboxd-alerts.yml
 
@@ -81,7 +83,7 @@ tests:
               key: unverified
             exp_annotations:
               summary: "a node refused the gateways' signed keys (unverified)"
-              description: "w1:8080 refused the gateways' signed key entries or revoked-token list (unverified). unverified: the data ring did not sign them. conflict: two keys share one key id. revoked_overflow: its list of revoked API tokens was full, so it dropped the ones that expire soonest, and those tokens work on this node again. Nobody but the gateways can sign an entry or a list that verifies, so treat an unverified one as a security incident until a ring rotation step done out of order is ruled out."
+              description: "w1:8080 refused the gateways' signed key entries or revoked-token list (unverified). unverified: no gateway root this node pins signed them. conflict: two keys share one key id. revoked_overflow: its list of revoked API tokens was full, so it dropped the ones that expire soonest, and those tokens work on this node again. Nobody but the gateways can sign an entry or a list that verifies, so treat an unverified one as a security incident until a root change (SandboxdGatewayRootChanged) that the node's mount has not caught up with is ruled out."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-keys-refused"
       - eval_time: 30m
         alertname: SandboxdGatewayKeysRefused
@@ -106,7 +108,7 @@ tests:
               key: conflict
             exp_annotations:
               summary: "a node refused the gateways' signed keys (conflict)"
-              description: "w2:8080 refused the gateways' signed key entries or revoked-token list (conflict). unverified: the data ring did not sign them. conflict: two keys share one key id. revoked_overflow: its list of revoked API tokens was full, so it dropped the ones that expire soonest, and those tokens work on this node again. Nobody but the gateways can sign an entry or a list that verifies, so treat an unverified one as a security incident until a ring rotation step done out of order is ruled out."
+              description: "w2:8080 refused the gateways' signed key entries or revoked-token list (conflict). unverified: no gateway root this node pins signed them. conflict: two keys share one key id. revoked_overflow: its list of revoked API tokens was full, so it dropped the ones that expire soonest, and those tokens work on this node again. Nobody but the gateways can sign an entry or a list that verifies, so treat an unverified one as a security incident until a root change (SandboxdGatewayRootChanged) that the node's mount has not caught up with is ruled out."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-keys-refused"
 
   # SandboxdTokenRecordRefused (Phase 4i). The first refused record on a
@@ -369,3 +371,80 @@ tests:
       - eval_time: 31m
         alertname: SandboxdGatewaySignerResetPending
         exp_alerts: []
+
+  # #2004: the first replaced root on a gateway. Its series is born at 1;
+  # it fires at once and clears once the series is 15 minutes old. A
+  # new install's "first" root never fires.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_gateway_root_changes_total{instance="gw1:8080",job="sandboxd",key="replaced"}'
+        values: '_x9 1x30'
+      - series: 'aerolvm_gateway_root_changes_total{instance="gw2:8080",job="sandboxd",key="first"}'
+        values: '_x9 1x30 2x10'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "gw1:8080"
+            exp_annotations:
+              summary: "the gateways' root changed"
+              description: "gw1:8080 wrote over a root ConfigMap that listed something other than the root its signer Secret holds. Either the signer Secret lost its root (wiped, or put back from before the root), or someone other than the gateways wrote a root into the ConfigMap. Nodes take keys the new root signed once their mount holds it, and none the old root signed. Find who changed the Secret or the ConfigMap."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-changed"
+      - eval_time: 30m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts: []
+
+  # A later replaced root fires through increase(); a flat counter does not.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_gateway_root_changes_total{instance="gw3:8080",job="sandboxd",key="replaced"}'
+        values: '1x30 2x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts: []
+      - eval_time: 33m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "gw3:8080"
+            exp_annotations:
+              summary: "the gateways' root changed"
+              description: "gw3:8080 wrote over a root ConfigMap that listed something other than the root its signer Secret holds. Either the signer Secret lost its root (wiped, or put back from before the root), or someone other than the gateways wrote a root into the ConfigMap. Nodes take keys the new root signed once their mount holds it, and none the old root signed. Find who changed the Secret or the ConfigMap."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-changed"
+
+  # No root pinned: a new install's few minutes do not page; 10 minutes do.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_gateway_roots{instance="w1:8080",job="sandboxd",key="pinned"}'
+        values: '0x3 1x40'
+      - series: 'aerolvm_gateway_roots{instance="w2:8080",job="sandboxd",key="pinned"}'
+        values: '1x5 0x30'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: SandboxdGatewayRootMissing
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: SandboxdGatewayRootMissing
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "w2:8080"
+              job: sandboxd
+              key: pinned
+            exp_annotations:
+              summary: "a node pins no gateway root, so it takes no gateway key"
+              description: "w2:8080 has pinned no gateway root for 10 minutes: its mount of the root ConfigMap is empty or unreadable. It takes none of the gateways' signed keys, so sandbox tokens and cloud-identity tokens fail on it. Check that a signer gateway is ready (SandboxdGatewaySignerNotReady) and may update the root ConfigMap in this node's namespace."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-missing"

@@ -431,7 +431,7 @@ It exits 1 if any rule fails:
 
 - every image is signed by the AerolVM release workflow (needs `cosign` v3+);
 - no pod mounts a folder from the node (except a split `agent`'s read-only `/sys/fs/cgroup`), or holds a DNS provider token;
-- only the operator holds a Kubernetes API credential, with two checked cases: in pod mode, a worker's rights stop at pods in the sandbox namespace, and a remote cell's gateways hold one in `agent` only, which may only read and update their signing Secret;
+- only the operator holds a Kubernetes API credential, with two checked cases: in pod mode, a worker's rights stop at pods in the sandbox namespace, and a remote cell's gateways hold one in `agent` only, which may only read and update their signing Secret and their root ConfigMap (and read the identity file's ConfigMap, when one is set);
 - on a remote cell, each gateway holds its link to the control cell, and a cell made from Aerol's console is `Enrolled` with reason `Linked`. Verify reads each gateway's `/health` through the API server's pod proxy, and for a gateway whose link is down, its log. So it needs `get` on `pods/proxy` and `pods/log` in the release namespace. A `/health` it cannot read is a `SKIP`;
 - only the worker pods' `runtime` and `agent` containers are privileged;
 - the worker namespace is labelled `privileged`, and the release namespace enforces `restricted` (cluster mode);

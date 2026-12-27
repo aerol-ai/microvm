@@ -7,7 +7,7 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 A **remote cell** runs only gateways and workers in your Kubernetes cluster. The orchestrator runs in another cluster (`cluster.orchestrator.remote` in the [Helm values](/kubernetes/values/), a preview). In a remote cell, the keys that sign [sandbox tokens](/sandbox-tokens/) stay in your cluster. So do the keys that sign each sandbox's [cloud identity](/sandbox-cloud-identity/) token, when `cloudIdentity.issuerURL` is set.
 
-Your gateways make these keys and keep them in one Kubernetes Secret, `<cluster>-gateway-signer`, where `<cluster>` is your `cluster.name`. The orchestrator gets only the public halves, each one signed by your data ring. A worker trusts no key that your data ring did not sign, so the orchestrator cannot add a key of its own.
+Your gateways make these keys and keep them in one Kubernetes Secret, `<cluster>-gateway-signer`, where `<cluster>` is your `cluster.name`. The orchestrator gets only the public halves, each one signed by the gateways' [root key](#the-gateways-root). Only the gateways hold the root. A worker trusts no key that the root did not sign, so neither the orchestrator nor another worker can add a key of its own.
 
 This page shows how to keep that Secret safe, and what happens when it is deleted, wiped or restored from a backup.
 
@@ -22,6 +22,7 @@ Only the gateways serve the public keys now. So `cloudIdentity.issuerURL` must b
 - **The sandbox token keys.** The key that signs now, a new key that waits its turn, and old keys that stay until every token they signed has expired. At most four.
 - **The cloud identity keys,** when `cloudIdentity.issuerURL` is set. Your cloud trusts them through the public key list (the JWKS) that the gateways serve.
 - **The approval key and two lists,** for API tokens. The gateways sign each API token they make with the approval key, and a node takes an API token only with that signature. The revoked list names the API tokens you revoked, so the orchestrator cannot bring one back. The made list counts the live API tokens the gateways made.
+- **The root key.** It signs every public key above and the revoked list. Its public half is in a ConfigMap that every node reads (see [The gateways' root](#the-gateways-root)). It never changes while the Secret keeps it.
 - **A generation number.** Every write raises it. The orchestrator keeps the newest generation your gateways sent. Workers remember the highest generation they have seen and never take a lower one.
 
 The keys are sealed with your data ring. To open them, a reader needs the data ring, and so your key store too. The seal also names the Secret's namespace and name, so a copy under another name or in another namespace does not open.
@@ -31,6 +32,24 @@ Only the gateways' service account, `<cluster>-gateway`, may use the Secret. It 
 The chart makes the Secret empty. The first gateway that reaches the orchestrator writes the keys. Helm never writes the Secret's data, so `helm upgrade` keeps the keys. `helm uninstall` leaves the Secret in place: the chart marks it `helm.sh/resource-policy: keep`.
 
 The gateways make a new sandbox token key when your data ring gets a new current key, and after a reset: a [restore](#back-up-the-secret-and-restore-it) or a [wipe](#if-the-secret-is-wiped). They never make one on a timer.
+
+## The gateways' root
+
+The gateways write the root's public half to the ConfigMap `<cluster>-gateway-root`, under the key `roots`. The chart makes this ConfigMap twice: in the gateways' namespace and in the workers' namespace (`cluster.workerNamespace`), because a pod can mount only a ConfigMap of its own namespace. Every gateway and worker mounts it read-only and takes only the keys that a root it lists signed. A node with no root takes no key at all. It never falls back to anything else.
+
+Only the gateways' service account may change the ConfigMap: `get` and `update` on that one name, in each of the two namespaces. [`aerolvm k8s verify`](/kubernetes/security/#check-a-live-install) checks this. Keep it that way: anyone who can update the ConfigMap in the workers' namespace can make the workers stop taking your gateways' keys.
+
+The gateways write exactly one root, the one in the Secret. If the ConfigMap lists anything else, the next gateway pass (every 30 seconds) writes the Secret's root over it, and `SandboxdGatewayRootChanged` fires.
+
+**On a new install,** the chart makes the ConfigMap empty, and pods start without a root. The first gateway pass writes the root within 30 seconds of a gateway being ready. kubelet then updates each pod's copy, which takes up to about 2 minutes. Until then, sandbox tokens and cloud identity tokens do not work on that node. It logs `no gateway root yet` at info level, and `SandboxdGatewayRootMissing` waits 10 minutes, so a new install does not page.
+
+`helm uninstall` leaves both ConfigMaps in place (`helm.sh/resource-policy: keep`), like the Secret.
+
+### The emergency stop
+
+Use this only when you suspect a gateway is compromised. Set `cluster.orchestrator.remote.gatewayRootPin` to `false` and run `helm upgrade`. Every gateway and worker restarts without the root. **While it is off, every token your gateways signed stops working on the workers:** sandbox tokens, cloud identity tokens, and API tokens a worker checks. Nothing works through a gateway-signed token on a worker until you set it back to `true`.
+
+The [runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#emergency-stop) has the steps: replace the gateway, make new keys and a new root, then turn the pin back on.
 
 ## Never use `--force` with Helm
 
@@ -61,6 +80,7 @@ After the restore:
 - Sandbox tokens signed with keys made after the backup stop working. They get `401` with the reason `invalid_signature`. Clients must ask for new ones (see [Make new tokens after a reset](#make-new-tokens-after-a-reset)).
 - The backup's active cloud identity key signs until a new key has been in the JWKS for the lead time (`SB_IDENTITY_KEY_LEAD`, 15 minutes by default). Then the new key takes over on its own. Your cloud refuses identity tokens signed with keys made after the backup.
 - API tokens keep working: a restore keeps the approval key.
+- The root is the backup's. It changes only if the backup was taken before the last [wipe](#if-the-secret-is-wiped). Then the gateways write the backup's root over the root ConfigMap, and `SandboxdGatewayRootChanged` fires.
 - API tokens you revoked after the backup stay revoked. The gateway that writes the reset puts them back in the revoked list. It takes them from the revoked lists it read before the restore. So a gateway or worker that starts after the restore refuses them too. The reset's log line says how many went back (`revoked_put_back`).
 - The gateway that writes the reset may have started after the restore. Then it read no such lists, and puts nothing back. Each gateway that was running before the restore then puts its revokes back at its next pass (every 30 seconds), as long as creates still wait for you (see [Start API token creates again](#start-api-token-creates-again)). Its log line says how many (`revoked_put_back`).
 - No gateway can put them back if every gateway restarted after the restore, or you restored the whole namespace: the revoked lists they read are gone. Nodes that kept running still refuse those tokens until they expire. Ones that start later refuse them only because their records are gone. And if the revoked list is full, a gateway puts back the tokens that expire last, and logs an error with how many it left out (`not_put_back`). In either case, ask Aerol whether the orchestrator's token list was also put back from a backup. If it was, [rotate the approval key](#rotate-the-approval-key).
@@ -94,6 +114,7 @@ A gateway may find the Secret empty while the orchestrator holds a generation. T
 - Every sandbox token made before stops working. Clients must ask for new ones.
 - Every API token made before stops working too, with `401`: the old approval key signed it, and that key is gone. `SandboxdTokenRecordRefused` fires with the reason `unknown_key`. Make new API tokens.
 - The cloud identity key is new, and it signs at once. Your cloud refuses identity tokens signed before. A cloud that cached the JWKS can also refuse the new key's tokens for up to about 5 minutes, until it reads the JWKS again. If you copy the issuer documents to a host of your own, copy the JWKS again right away.
+- The root is new too. The gateways write it over the root ConfigMap, and `SandboxdGatewayRootChanged` fires. Each node takes the new keys once its copy of the ConfigMap shows the new root, within about 2 minutes. Until then it refuses them, and `SandboxdGatewayKeysRefused` may fire with `unverified`.
 - Find who emptied the Secret. The Kubernetes API server's audit log names the user, if audit logging is on (on EKS you turn it on yourself). Only the gateways write this Secret, so treat any change you cannot explain as a security incident.
 
 ## Rotate the approval key
@@ -143,9 +164,9 @@ The generation only goes up. The orchestrator refuses a generation lower than th
 
 | The keys in the high generation | What happens | What to do |
 |---|---|---|
-| Your data ring signed them | The gateways act as after a restore. They write a new generation above the high one, with a new key that signs at once. Each of their own keys keeps at most the end the high generation gives it, and a key the high generation does not hold ends at once. `SandboxdGatewaySignerReset` fires with `rolled-back`, though nobody changed the Secret. New tokens work once the new generation reaches the workers, within about a minute. A token signed with a key the high generation does not hold stops working, and its client must ask for a new one. | Check the API server's audit log (it must be on; on EKS you turn it on yourself). If nobody changed the Secret, and you did not restore the cluster's etcd (an etcd restore leaves no audit entry), the orchestrator's generation jumped. Only a node that holds your data ring can sign keys that verify, so treat it as a security incident, and tell Aerol support at once. |
-| Your data ring signed them, at generation 1,073,741,823 or higher | Key ids run out there, so the gateways cannot write above it. They stop signing: `/health` shows the phase `unreadable`, the gateway's log says `has no key id`, and `SandboxdGatewaySignerNotReady` fires. No new token can be made in the cell. | Treat it as a security incident, tell Aerol support at once, and make the cell again. |
-| Your data ring did not sign them | Every node refuses them (`SandboxdGatewayKeysRefused` with `unverified`) and reads the keys from the gateways instead. Tokens keep working. But the orchestrator refuses every write from your gateways. Their log says `the cell did not take the signed key entries`, with the error `a newer generation of gateway key entries is in place`. A data ring key retire cannot finish, because it waits for the orchestrator to hold the Secret's generation. | Treat it as a security incident, and tell Aerol support at once. To clear it, make the cell again. |
+| Your gateways' root signed them | The gateways act as after a restore. They write a new generation above the high one, with a new key that signs at once. Each of their own keys keeps at most the end the high generation gives it, and a key the high generation does not hold ends at once. `SandboxdGatewaySignerReset` fires with `rolled-back`, though nobody changed the Secret. New tokens work once the new generation reaches the workers, within about a minute. A token signed with a key the high generation does not hold stops working, and its client must ask for a new one. | Check the API server's audit log (it must be on; on EKS you turn it on yourself). If nobody changed the Secret, and you did not restore the cluster's etcd (an etcd restore leaves no audit entry), the orchestrator's generation jumped. Only your gateways hold the root, so treat it as a security incident, and tell Aerol support at once. |
+| Your gateways' root signed them, at generation 1,073,741,823 or higher | Key ids run out there, so the gateways cannot write above it. They stop signing: `/health` shows the phase `unreadable`, the gateway's log says `has no key id`, and `SandboxdGatewaySignerNotReady` fires. No new token can be made in the cell. | Treat it as a security incident, tell Aerol support at once, and make the cell again. |
+| Your gateways' root did not sign them | Every node refuses them (`SandboxdGatewayKeysRefused` with `unverified`) and reads the keys from the gateways instead. Tokens keep working. But the orchestrator refuses every write from your gateways. Their log says `the cell did not take the signed key entries`, with the error `a newer generation of gateway key entries is in place`. A data ring key retire cannot finish, because it waits for the orchestrator to hold the Secret's generation. | Treat it as a security incident, and tell Aerol support at once. To clear it, make the cell again. |
 
 ## Make new tokens after a reset
 
@@ -276,7 +297,9 @@ Each alert has a runbook section with the steps to take.
 | [`SandboxdGatewaySignerReset`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset) | A gateway found the Secret `wiped` or `rolled-back`, and wrote new keys above the orchestrator's generation. |
 | [`SandboxdGatewaySignerResetPending`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset-pending) | After a restore, API token creates get `503` (`reset_pending`) until you [rotate the approval key or acknowledge the reset](#start-api-token-creates-again). |
 | [`SandboxdIdentityFloorReset`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-floor-reset) | Someone ran `sandboxd identity-floor reset` in a gateway or worker pod. Match it to a planned restore and its ticket. If it was not planned, treat it as a security incident. |
-| [`SandboxdGatewayKeysRefused`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-keys-refused) | A gateway or worker refused key entries: `unverified` (your data ring did not sign them) or `conflict` (two keys share one key id). |
+| [`SandboxdGatewayKeysRefused`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-keys-refused) | A gateway or worker refused key entries: `unverified` (no root it pins signed them) or `conflict` (two keys share one key id). |
+| [`SandboxdGatewayRootChanged`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-changed) | A gateway wrote its root over a root ConfigMap that listed something else: the Secret lost its root, or someone else wrote the ConfigMap. |
+| [`SandboxdGatewayRootMissing`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-missing) | A gateway or worker has had no root for 10 minutes, so gateway-signed tokens fail on it. |
 | [`SandboxdGatewayRevokedListFull`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-revoked-list-full) | A gateway revoked API tokens it could not add to the revoked list, because the list was full. Their records were removed, but they are not listed. Only API tokens made after the backup of a restored Secret fill the list that far. |
 
 ## Next steps

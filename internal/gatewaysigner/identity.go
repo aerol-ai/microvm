@@ -185,6 +185,10 @@ func (g *Signer) rotateIdentityLocked(ctx context.Context, want *string) (cloudi
 		return cloudidentity.KeySet{}, false, false, fmt.Errorf("gateway signer: identity rotation: %w", err)
 	}
 	st.IdentityKeys = &set
+	// Every version 5 state has a root (made.go change).
+	if st, _, err = st.withRoot(now, g.random()); err != nil {
+		return cloudidentity.KeySet{}, false, false, err
+	}
 	st.Version, st.Generation = StateVersion, l.State.Generation+1
 	if retry, err := g.write(ctx, l, st, ""); err != nil {
 		return cloudidentity.KeySet{}, false, retry, err

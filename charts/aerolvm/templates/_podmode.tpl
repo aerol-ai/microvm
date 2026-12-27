@@ -510,6 +510,7 @@ containers:
       - { name: SSL_CERT_DIR, value: "/etc/ssl/certs:/etc/aerolvm/registry-ca" }
       {{- end }}
       {{- with include "aerolvm.identityEnv" $root }}{{ . | nindent 6 }}{{ end }}
+      {{- with include "aerolvm.gatewayRootEnv" $root }}{{ . | nindent 6 }}{{ end }}
       {{- with include "aerolvm.auditEnv" $root }}{{ . | nindent 6 }}{{ end }}
       {{- range $k, $v := $root.Values.worker.extraEnv }}
       - { name: {{ $k }}, value: {{ $v | quote }} }
@@ -542,6 +543,7 @@ containers:
       - { name: egress-operator, mountPath: /etc/aerolvm/egress-operator, readOnly: true }
       {{- end }}
       {{- with include "aerolvm.identityFileMount" $root }}{{ . | nindent 6 }}{{ end }}
+      {{- with include "aerolvm.gatewayRootMount" $root }}{{ . | nindent 6 }}{{ end }}
       {{- with include "aerolvm.auditMount" $root }}{{ . | nindent 6 }}{{ end }}
   # The egress gateway, explicit mode: sandbox pods name its proxy
   # (toolboxd sets HTTP_PROXY) and use it as their DNS server, and it
@@ -604,6 +606,7 @@ containers:
       {{- end }}
 volumes:
   {{- with include "aerolvm.identityFileVolume" $root }}{{ . | nindent 2 }}{{ end }}
+  {{- with include "aerolvm.gatewayRootVolume" $root }}{{ . | nindent 2 }}{{ end }}
   {{- with include "aerolvm.auditVolume" $root }}{{ . | nindent 2 }}{{ end }}
   # sandboxd's database and each sandbox's kept pod spec. On a
   # PersistentVolume, a new worker pod finds its sandboxes again; on an

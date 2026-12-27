@@ -881,8 +881,34 @@ groups:
           component: key-custody
         annotations:
           summary: "a node refused the gateways' signed keys ({{ $labels.key }})"
-          description: "{{ $labels.instance }} refused the gateways' signed key entries or revoked-token list ({{ $labels.key }}). unverified: the data ring did not sign them. conflict: two keys share one key id. revoked_overflow: its list of revoked API tokens was full, so it dropped the ones that expire soonest, and those tokens work on this node again. Nobody but the gateways can sign an entry or a list that verifies, so treat an unverified one as a security incident until a ring rotation step done out of order is ruled out."
+          description: "{{ $labels.instance }} refused the gateways' signed key entries or revoked-token list ({{ $labels.key }}). unverified: no gateway root this node pins signed them. conflict: two keys share one key id. revoked_overflow: its list of revoked API tokens was full, so it dropped the ones that expire soonest, and those tokens work on this node again. Nobody but the gateways can sign an entry or a list that verifies, so treat an unverified one as a security incident until a root change (SandboxdGatewayRootChanged) that the node's mount has not caught up with is ruled out."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-keys-refused"
+
+      # The gateways' root (#2004): copies of the setup rules.
+      - alert: SandboxdGatewayRootChanged
+        expr: |
+          sum by (instance) (increase(aerolvm_gateway_root_changes_total{key="replaced"}[15m])) > 0
+          or
+          count by (instance) (aerolvm_gateway_root_changes_total{key="replaced"} unless aerolvm_gateway_root_changes_total{key="replaced"} offset 15m)
+        for: 0m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "the gateways' root changed"
+          description: "{{ $labels.instance }} wrote over a root ConfigMap that listed something other than the root its signer Secret holds. Either the signer Secret lost its root (wiped, or put back from before the root), or someone other than the gateways wrote a root into the ConfigMap. Nodes take keys the new root signed once their mount holds it, and none the old root signed. Find who changed the Secret or the ConfigMap."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-changed"
+
+      - alert: SandboxdGatewayRootMissing
+        expr: aerolvm_gateway_roots{key="pinned"} == 0
+        for: 10m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a node pins no gateway root, so it takes no gateway key"
+          description: "{{ $labels.instance }} has pinned no gateway root for 10 minutes: its mount of the root ConfigMap is empty or unreadable. It takes none of the gateways' signed keys, so sandbox tokens and cloud-identity tokens fail on it. Check that a signer gateway is ready (SandboxdGatewaySignerNotReady) and may update the root ConfigMap in this node's namespace."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-missing"
 
       - alert: SandboxdTokenRecordRefused
         expr: |

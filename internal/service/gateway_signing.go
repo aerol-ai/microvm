@@ -28,24 +28,28 @@ import (
 // Sandbox tokens in a remote cell (plans/managed-sandbox-plane.md Phase 4b,
 // D7, O1). The customer's gateways hold the keys that sign them
 // (internal/gatewaysigner), and every data node checks a token only with
-// keys the data ring vouches for:
+// keys the gateways' root vouches for (#2004, gateway_roots.go):
 //
-//	signer gateway   reads its Secret every pass (Signer.Sync), signs for
-//	                 a sandbox's owner (the sign route), and publishes its
-//	                 signed entries to the cell whenever the cell's copy
-//	                 is behind its Secret
+//	signer gateway   reads its Secret every pass (Signer.Sync), publishes
+//	                 its root to the root ConfigMap, signs for a sandbox's
+//	                 owner (the sign route), and publishes its signed
+//	                 entries to the cell whenever the cell's copy is
+//	                 behind its Secret
 //	every gateway    keeps a mirror of the entries: the highest generation
-//	and worker       it has verified, from the cell, from a gateway, or
-//	                 from its own signer. It checks every sandbox token with
-//	                 those keys and no others (the hard cut)
+//	and worker       it has verified under the roots it pins, from the
+//	                 cell, from a gateway, or from its own signer. It
+//	                 checks every sandbox token with those keys and no
+//	                 others (the hard cut)
 //	remote server    refuses the sign route
 //
 // The hard cut. A remote data node takes no token signed with a data-ring
 // key or a server key, whatever the server signing record says: the cell's
 // servers are Aerol's, and a data-ring key is one every worker holds. So a
-// key the cell adds is refused by every worker (it carries no data-ring
+// key the cell adds is refused by every worker (it carries no root
 // signature), and so is a server's token. Remote cells are new, so no
-// older tokens need to keep working.
+// older tokens need to keep working. The entries are signed by the
+// gateways' root, not the data ring, for the same reason: a worker holds
+// the data ring, and with it could sign an entry every other worker took.
 //
 // The server signing record (cluster fsm_server_signing.go) still exists
 // in a remote cell: it gates the SSH bridge key check, confidential
@@ -91,10 +95,12 @@ var (
 	// a wiped or rolled-back Secret this gateway wrote over.
 	gatewaySignerResets = expvar.NewMap("aerolvm_gateway_signer_resets_total")
 	// gatewayKeysRefused is aerolvm_gateway_keys_refused_total{key=reason}:
-	// entries a node did not take. "unverified" is an entry the data ring
-	// did not sign, such as a key the cell added; "conflict" is two keys
-	// under one key id in one generation. A ring-signed entry of another
-	// use is skipped, never counted here (offerLocked).
+	// entries a node did not take. "unverified" is an entry no root this
+	// node pins signed, such as a key the cell or a worker added;
+	// "conflict" is two keys under one key id in one generation. A
+	// root-signed entry of another use is skipped, never counted here
+	// (offerLocked), and so is every entry while the node pins no root
+	// (rootKeysLocked).
 	gatewayKeysRefused = expvar.NewMap("aerolvm_gateway_keys_refused_total")
 	// gatewaySignerResetPending is aerolvm_gateway_signer_reset_pending: the
 	// generation of a rolled-back Secret's reset that waits for the
@@ -205,7 +211,7 @@ func (s *Service) gatewayMirror() *gatewayKeyMirror {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.mirror == nil {
-		m := &gatewayKeyMirror{ring: s.dataRing, now: s.serverSigning.now}
+		m := &gatewayKeyMirror{roots: s.gatewayRoots, now: s.serverSigning.now}
 		if c, ok := s.Cluster().(gatewayKeysCluster); ok {
 			m.cell, m.gateways = c.FetchGatewayKeys, c.FetchGatewayKeysFromGateways
 		}
@@ -439,6 +445,9 @@ func (s *Service) gatewayKeysPass(ctx context.Context) {
 func (s *Service) syncGatewaySigner(ctx context.Context, g *gatewaysigner.Signer, m *gatewayKeyMirror) gatewaysigner.Status {
 	st, _ := g.SyncPublished(ctx, m.publishedSet())
 	s.noteGatewaySigner(st)
+	// The root first: workers take this state's entries only once their
+	// mount of the root ConfigMap holds its root (#2004).
+	s.publishGatewayRoot(ctx, g)
 	if st.Signing {
 		m.offerOwn()
 	}
@@ -553,7 +562,7 @@ func (s *Service) notePublish(err error) {
 // tokens the gateways' lists name (Phase 4i), for the token record gate.
 type gatewayKeyMirror struct {
 	mu       sync.Mutex
-	ring     func() *secrets.Cipher
+	roots    func() []ed25519.PublicKey
 	cell     func(context.Context) (cluster.GatewayKeys, error)
 	gateways func(context.Context, cluster.GatewayKeysAsk) (cluster.GatewayKeysAnswer, error)
 	// own is this gateway's signer's keys and revoked list, from one
@@ -581,7 +590,7 @@ type gatewayKeyMirror struct {
 	approvalGen  uint64
 
 	// revoked is every revoked API token this node has read in a list the
-	// data ring signed, from a gateway or its own signer, kept until the
+	// gateways' root signed, from a gateway or its own signer, kept until the
 	// token's expiry. It is a union and never replaced by a later list: a
 	// Secret restored from an older backup, or wiped, names fewer tokens
 	// than the gateways served before, and a token revoked once stays
@@ -626,23 +635,27 @@ func (m *gatewayKeyMirror) clock() time.Time {
 	return time.Now()
 }
 
-// ringKeysLocked is the data ring's verify keys.
-func (m *gatewayKeyMirror) ringKeysLocked() (signing.KeySet, bool) {
-	if m.ring == nil {
+// rootKeysLocked is the key set of the gateway roots this node pins
+// (gateway_roots.go). false with none: the node then takes nothing, and
+// counts nothing, since every entry would be refused for want of a root,
+// not for a bad signature (SandboxdGatewayRootMissing pages that). It
+// never falls back to the data ring, which every worker holds.
+func (m *gatewayKeyMirror) rootKeysLocked() (signing.KeySet, bool) {
+	if m.roots == nil {
 		return signing.KeySet{}, false
 	}
-	ring := m.ring()
-	if ring == nil {
+	roots := m.roots()
+	if len(roots) == 0 {
 		return signing.KeySet{}, false
 	}
-	ks, err := signing.NewKeySet(ring.RingVerifyKeys()...)
+	ks, err := gatewaysigner.RootKeySet(roots...)
 	return ks, err == nil
 }
 
 // offerLocked takes the entries of one answer and returns the highest
 // generation in it that verified whole. Each entry must verify under the
-// data ring's keys; one that does not is refused and counted. A
-// ring-signed entry of another use (a cloud-identity key, say), or of a
+// roots this node pins; one that does not is refused and counted. A
+// root-signed entry of another use (a cloud-identity key, say), or of a
 // use this build cannot read (a newer build's), is skipped and not
 // counted: the record carries every use, so counting it would page
 // SandboxdGatewayKeysRefused on every read of every node in the cell. A
@@ -653,7 +666,7 @@ func (m *gatewayKeyMirror) offerLocked(entries [][]byte) uint64 {
 	if len(entries) == 0 {
 		return 0
 	}
-	ks, ok := m.ringKeysLocked()
+	ks, ok := m.rootKeysLocked()
 	if !ok {
 		return 0
 	}
@@ -664,7 +677,7 @@ func (m *gatewayKeyMirror) offerLocked(entries [][]byte) uint64 {
 		if errors.Is(err, signedkey.ErrWrongUse) || errors.Is(err, signedkey.ErrMalformed) {
 			// VerifyFor checks the signature first and returns its
 			// refusals as pkg/signing's errors, so these two are entries
-			// the data ring signed: another use (a cloud-identity key), or
+			// a pinned root signed: another use (a cloud-identity key), or
 			// a payload this build cannot read. Not a key anyone added.
 			continue
 		}
@@ -733,9 +746,9 @@ func samePublic(a, b signedkey.Entry) bool {
 	return ok1 && ok2 && pa.Equal(pb) && a.NotAfter.Equal(b.NotAfter)
 }
 
-// offerRevokedLocked adds a revoked list the data ring signed to the
+// offerRevokedLocked adds a revoked list the gateways' root signed to the
 // union: the full list, or the tokens added since asked, the version this
-// node held when it asked. One the ring did not sign, or changes from
+// node held when it asked. One no pinned root signed, or changes from
 // another version than asked, is refused and counted as an unverified
 // entry: taking it would move this node past revocations it never got.
 // After it the node holds the list's version, and asks for what came
@@ -745,7 +758,7 @@ func (m *gatewayKeyMirror) offerRevokedLocked(list map[string]int64, signed []by
 	if len(signed) == 0 {
 		return
 	}
-	ks, ok := m.ringKeysLocked()
+	ks, ok := m.rootKeysLocked()
 	if !ok {
 		return
 	}
@@ -975,7 +988,7 @@ func (m *gatewayKeyMirror) publishedSet() gatewaysigner.Published {
 		}
 		p.TokenKeys[ref.kid] = gatewaysigner.PublishedKey{Public: pub, NotAfter: e.NotAfter}
 	}
-	// The union of the lists the data ring signed, which a restored
+	// The union of the lists a pinned root signed, which a restored
 	// Secret's own list may lack (#2033). A copy: the pass reads it with
 	// no lock held.
 	if len(m.revoked) > 0 {
@@ -1035,7 +1048,7 @@ func (m *gatewayKeyMirror) approvalKeys() (signing.KeySet, uint64, bool) {
 	if s := seen.String(); s != m.approvalSeen {
 		m.approval = signing.KeySet{}
 		if len(pubs) > 0 {
-			// Every entry verified under the ring, and its key was checked
+			// Every entry verified under a root, and its key was checked
 			// when it was encoded, so this does not fail.
 			m.approval, _ = signing.NewKeySet(pubs...)
 		}
@@ -1045,7 +1058,7 @@ func (m *gatewayKeyMirror) approvalKeys() (signing.KeySet, uint64, bool) {
 	return m.approval, m.approvalGen, len(pubs) > 0
 }
 
-// isRevoked reports whether a list the data ring signed names id, and its
+// isRevoked reports whether a list the gateways' root signed names id, and its
 // token has not expired; and whether the node has taken such a list since
 // it started (a gateway signs an empty list too). Before it has, the
 // record gate refuses what it would take (no_revoked_list), since

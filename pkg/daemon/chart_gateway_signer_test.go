@@ -39,7 +39,34 @@ const (
 	gatewayAcct   = "aerolvm-gateway"
 	signerEnv     = "SB_CLUSTER_GATEWAY_SIGNER_SECRET"
 	signerTokenVo = "gateway-api-token"
+	rootMap       = "aerolvm-gateway-root"
+	rootVolume    = "gateway-root"
+	workerNS      = "aerolvm-workers"
 )
+
+// signerRules are the gateways' rules in their own namespace: the signer
+// Secret, the root ConfigMap (#2004), and with an identity file its
+// ConfigMap, read only.
+func signerRules(identityConfigMap string) []any {
+	rules := []any{
+		map[string]any{"apiGroups": []any{""}, "resources": []any{"secrets"}, "resourceNames": []any{signerSecret}, "verbs": []any{"get", "update"}},
+		map[string]any{"apiGroups": []any{""}, "resources": []any{"configmaps"}, "resourceNames": []any{rootMap}, "verbs": []any{"get", "update"}},
+	}
+	if identityConfigMap != "" {
+		rules = append(rules, map[string]any{"apiGroups": []any{""}, "resources": []any{"configmaps"}, "resourceNames": []any{identityConfigMap}, "verbs": []any{"get"}})
+	}
+	return rules
+}
+
+// gatewayRights checks the gateways' account is bound to the signer Role
+// and the workers' root Role, and nothing else.
+func gatewayRights(t *testing.T, docs []map[string]any) {
+	t.Helper()
+	got := rulesGrantedTo(docs, gatewayAcct)
+	if len(got) != 2 || got["Role/"+signerSecret] == nil || got["Role/"+rootMap] == nil {
+		t.Fatalf("the gateway account is bound to %v, want the signer Role and the workers' root Role alone", got)
+	}
+}
 
 // podTemplate is the operator's pod template for role in a render.
 func podTemplate(t *testing.T, rendered, role string) map[string]any {
@@ -145,18 +172,12 @@ func TestChartGatewaySigner(t *testing.T) {
 		}
 	})
 
-	t.Run("the Role grants get and update on that one Secret, nothing else", func(t *testing.T) {
+	t.Run("the Role grants get and update on that one Secret and the root ConfigMap, nothing else", func(t *testing.T) {
 		role := chartObject(docs, "Role", signerSecret)
 		if role == nil {
 			t.Fatal("no signer Role")
 		}
-		want := []any{map[string]any{
-			"apiGroups":     []any{""},
-			"resources":     []any{"secrets"},
-			"resourceNames": []any{signerSecret},
-			"verbs":         []any{"get", "update"},
-		}}
-		if !reflect.DeepEqual(role["rules"], want) {
+		if want := signerRules(""); !reflect.DeepEqual(role["rules"], want) {
 			t.Fatalf("signer Role rules = %v, want exactly %v", role["rules"], want)
 		}
 		rb := chartObject(docs, "RoleBinding", signerSecret)
@@ -166,11 +187,9 @@ func TestChartGatewaySigner(t *testing.T) {
 			t.Fatalf("signer RoleBinding = %v", rb)
 		}
 		// Every right the gateways' account has in this render: the signer
-		// Role is its only one, so the token reaches no other Secret.
-		got := rulesGrantedTo(docs, gatewayAcct)
-		if len(got) != 1 || got["Role/"+signerSecret] == nil {
-			t.Fatalf("the gateway account is bound to %v, want the signer Role alone", got)
-		}
+		// Role and the workers' root Role, so the token reaches no other
+		// Secret.
+		gatewayRights(t, docs)
 		// No other account may touch the Secret.
 		for _, d := range chartKinds(docs, "RoleBinding") {
 			if dig(d, "roleRef")["name"] == signerSecret && d["metadata"].(map[string]any)["name"] != signerSecret {
@@ -263,22 +282,11 @@ func TestChartGatewaySignerIdentityConfigMap(t *testing.T) {
 				t.Fatal(err)
 			}
 			docs := chartDocs(t, out)
-			want := []any{map[string]any{
-				"apiGroups": []any{""}, "resources": []any{"secrets"},
-				"resourceNames": []any{signerSecret}, "verbs": []any{"get", "update"},
-			}}
-			if tc.cm != "" {
-				want = append(want, map[string]any{
-					"apiGroups": []any{""}, "resources": []any{"configmaps"},
-					"resourceNames": []any{tc.cm}, "verbs": []any{"get"},
-				})
-			}
+			want := signerRules(tc.cm)
 			if role := chartObject(docs, "Role", signerSecret); role == nil || !reflect.DeepEqual(role["rules"], want) {
 				t.Fatalf("signer Role rules = %v, want exactly %v", role["rules"], want)
 			}
-			if got := rulesGrantedTo(docs, gatewayAcct); len(got) != 1 || got["Role/"+signerSecret] == nil {
-				t.Fatalf("the gateway account is bound to %v, want the signer Role alone", got)
-			}
+			gatewayRights(t, docs)
 			const cmEnv = "SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP"
 			if env := controlEnv(t, out, "gateway"); env[cmEnv] != tc.cm {
 				t.Fatalf("%s = %q, want %q", cmEnv, env[cmEnv], tc.cm)
@@ -426,6 +434,212 @@ func TestChartGatewaySignerOnlyInARemoteCell(t *testing.T) {
 	if gw := podTemplate(t, out, "gateway"); hasEnv(gw, signerEnv) || volumeOf(gw, signerTokenVo) != nil {
 		t.Fatal("a flat cluster's gateway gets the signer setting or token")
 	}
+	for _, kind := range []string{"ConfigMap", "Role", "RoleBinding"} {
+		if chartObject(docs, kind, rootMap) != nil {
+			t.Fatalf("a flat cluster renders the root %s", kind)
+		}
+	}
+	for _, role := range []string{"gateway", "worker"} {
+		if spec := podTemplate(t, out, role); hasEnv(spec, "SB_GATEWAY_ROOT_FILE") || volumeOf(spec, rootVolume) != nil {
+			t.Fatalf("a flat cluster's %s mounts the root", role)
+		}
+	}
+}
+
+// #2004: the gateways' root. The chart makes the root ConfigMap empty and
+// kept, in the gateways' namespace and the workers', so every pod starts
+// before a gateway publishes. Each signer gateway is told both; every
+// gateway and worker mounts its own namespace's ConfigMap read only, as a
+// folder kubelet updates, in sandboxd's container alone, in host mode and
+// pod mode. gatewayRootPin=false, the emergency stop, removes the mounts
+// and nothing else.
+func TestChartGatewayRoot(t *testing.T) {
+	helm := chartHelm(t)
+	podMode := append(slices.Clone(remoteCellFlags), "--set", "install.mode=pod", "--set", "podMode.networkPolicyEnforced=true",
+		"--set", "cluster.workerPools[0].quota.cpu=4", "--set", "cluster.workerPools[0].quota.memoryGiB=8")
+	for _, tc := range []struct {
+		name  string
+		flags []string
+		pin   bool
+	}{
+		{"host mode", remoteCellFlags, true},
+		{"pod mode", podMode, true},
+		{"the emergency stop", append(slices.Clone(remoteCellFlags), "--set", "cluster.orchestrator.remote.gatewayRootPin=false"), false},
+		{"the emergency stop, pod mode", append(slices.Clone(podMode), "--set", "cluster.orchestrator.remote.gatewayRootPin=false"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := renderChart(helm, tc.flags...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			docs := chartDocs(t, out)
+			var namespaces []string
+			for _, cm := range chartKinds(docs, "ConfigMap") {
+				md := dig(cm, "metadata")
+				if md["name"] != rootMap {
+					continue
+				}
+				namespaces = append(namespaces, fmt.Sprint(md["namespace"]))
+				if cm["data"] != nil || cm["binaryData"] != nil {
+					t.Fatalf("the chart writes the root ConfigMap's data: %v", cm["data"])
+				}
+				if dig(cm, "metadata", "annotations")["helm.sh/resource-policy"] != "keep" {
+					t.Fatal("an uninstall would drop the root: no keep policy")
+				}
+			}
+			if !slices.Equal(namespaces, []string{"aerolvm-system", workerNS}) {
+				t.Fatalf("root ConfigMaps in %v, want the gateways' namespace and the workers'", namespaces)
+			}
+			role := chartObject(docs, "Role", rootMap)
+			wantRules := []any{map[string]any{"apiGroups": []any{""}, "resources": []any{"configmaps"}, "resourceNames": []any{rootMap}, "verbs": []any{"get", "update"}}}
+			if role == nil || dig(role, "metadata")["namespace"] != workerNS || !reflect.DeepEqual(role["rules"], wantRules) {
+				t.Fatalf("the workers' root Role = %v", role)
+			}
+			rb := chartObject(docs, "RoleBinding", rootMap)
+			wantSubjects := []any{map[string]any{"kind": "ServiceAccount", "name": gatewayAcct, "namespace": "aerolvm-system"}}
+			if rb == nil || dig(rb, "metadata")["namespace"] != workerNS || dig(rb, "roleRef")["name"] != rootMap || !reflect.DeepEqual(rb["subjects"], wantSubjects) {
+				t.Fatalf("the workers' root RoleBinding = %v", rb)
+			}
+			gatewayRights(t, docs)
+
+			// Every signer gateway publishes to both, pinned or not, so
+			// turning the pin back on finds the root there.
+			env := controlEnv(t, out, "gateway")
+			if env["SB_CLUSTER_GATEWAY_ROOT_CONFIGMAP"] != rootMap || env["SB_CLUSTER_GATEWAY_ROOT_NAMESPACES"] != workerNS {
+				t.Fatalf("gateway root settings %q in %q", env["SB_CLUSTER_GATEWAY_ROOT_CONFIGMAP"], env["SB_CLUSTER_GATEWAY_ROOT_NAMESPACES"])
+			}
+			for _, role := range []string{"gateway", "worker"} {
+				spec := podTemplate(t, out, role)
+				vol := volumeOf(spec, rootVolume)
+				mounted := containersMounting(spec, rootVolume)
+				if !tc.pin {
+					if hasEnv(spec, "SB_GATEWAY_ROOT_FILE") || vol != nil || len(mounted) > 0 {
+						t.Fatalf("the stop leaves the %s's root mount", role)
+					}
+					continue
+				}
+				if dig(vol, "configMap")["name"] != rootMap || dig(vol, "configMap")["items"] != nil {
+					t.Fatalf("the %s's root volume %v, want the whole ConfigMap", role, vol)
+				}
+				if !slices.Equal(mounted, []string{"agent"}) || mountsOf(t, spec, "agent")[rootVolume] != "/etc/aerolvm/gateway-root:true" {
+					t.Fatalf("the %s mounts the root in %v at %q", role, mounted, mountsOf(t, spec, "agent")[rootVolume])
+				}
+				var file string
+				for _, c := range spec["containers"].([]any) {
+					cm := c.(map[string]any)
+					if cm["name"] != "agent" {
+						continue
+					}
+					for _, e := range cm["env"].([]any) {
+						if kv := e.(map[string]any); kv["name"] == "SB_GATEWAY_ROOT_FILE" {
+							file = fmt.Sprint(kv["value"])
+						}
+					}
+				}
+				if file != "/etc/aerolvm/gateway-root/roots" {
+					t.Fatalf("the %s's SB_GATEWAY_ROOT_FILE = %q", role, file)
+				}
+				if hasEnv(spec, "SB_CLUSTER_GATEWAY_ROOT_CONFIGMAP") != (role == "gateway") {
+					t.Fatalf("the %s's root ConfigMap setting", role)
+				}
+			}
+		})
+	}
+}
+
+// builtinClusterRoles are the Kubernetes ClusterRoles the chart binds
+// without making them, with the rules Kubernetes gives them (the API
+// server's bootstrap policy): no ConfigMap in either.
+var builtinClusterRoles = map[string]map[string]any{
+	"system:auth-delegator": {"rules": []any{
+		map[string]any{"apiGroups": []any{"authentication.k8s.io"}, "resources": []any{"tokenreviews"}, "verbs": []any{"create"}},
+		map[string]any{"apiGroups": []any{"authorization.k8s.io"}, "resources": []any{"subjectaccessreviews"}, "verbs": []any{"create"}},
+	}},
+	"system:service-account-issuer-discovery": {"rules": []any{
+		map[string]any{"nonResourceURLs": []any{"/.well-known/openid-configuration", "/openid/v1/jwks"}, "verbs": []any{"get"}},
+	}},
+}
+
+// #2004: the pin is only as strong as the weakest right to write the root
+// ConfigMap. In the workers' namespace, no subject the chart binds may
+// create, update, patch or delete a ConfigMap but the gateways' account
+// (that one name) and the operator's. The operator is trusted already: it
+// writes every pod spec, so it could point a worker at any file, and it
+// holds the data ring's copy. A worker, a sandbox pod, or any other
+// account gets none, in host mode and in pod mode, and no cluster-wide
+// binding gives one.
+func TestChartGatewayRootOnlyGatewaysWrite(t *testing.T) {
+	helm := chartHelm(t)
+	operatorAcct := "t-operator"
+	writes := func(rule map[string]any) bool {
+		match := func(key string, want ...string) bool {
+			list, _ := rule[key].([]any)
+			for _, v := range list {
+				if s := fmt.Sprint(v); s == "*" || slices.Contains(want, s) {
+					return true
+				}
+			}
+			return false
+		}
+		if !match("apiGroups", "") || !match("resources", "configmaps") || !match("verbs", "create", "update", "patch", "delete", "deletecollection") {
+			return false
+		}
+		names, _ := rule["resourceNames"].([]any)
+		return len(names) == 0 || slices.Contains(names, any(rootMap))
+	}
+	for name, flags := range map[string][]string{
+		"host mode": remoteCellFlags,
+		"pod mode": append(slices.Clone(remoteCellFlags), "--set", "install.mode=pod", "--set", "podMode.networkPolicyEnforced=true",
+			"--set", "cluster.workerPools[0].quota.cpu=4", "--set", "cluster.workerPools[0].quota.memoryGiB=8"),
+		"with the agent-sandbox API": append(slices.Clone(remoteCellFlags), "--set", "cluster.agentSandboxAPI.enabled=true"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := renderChart(helm, flags...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			docs := chartDocs(t, out)
+			checked := 0
+			for _, kind := range []string{"RoleBinding", "ClusterRoleBinding"} {
+				for _, b := range chartKinds(docs, kind) {
+					if kind == "RoleBinding" && dig(b, "metadata")["namespace"] != workerNS {
+						continue
+					}
+					ref := dig(b, "roleRef")
+					role := chartObject(docs, fmt.Sprint(ref["kind"]), fmt.Sprint(ref["name"]))
+					if builtin, ok := builtinClusterRoles[fmt.Sprint(ref["name"])]; ok && ref["kind"] == "ClusterRole" {
+						role = builtin
+					}
+					if role == nil {
+						t.Fatalf("%s %v binds %s %s, which the chart does not make: its rights cannot be checked", kind, dig(b, "metadata")["name"], ref["kind"], ref["name"])
+					}
+					rules, _ := role["rules"].([]any)
+					subjects, _ := b["subjects"].([]any)
+					for _, r := range rules {
+						rule := r.(map[string]any)
+						if !writes(rule) {
+							continue
+						}
+						for _, s := range subjects {
+							sub := s.(map[string]any)
+							checked++
+							switch {
+							case sub["kind"] == "ServiceAccount" && sub["name"] == operatorAcct && sub["namespace"] == "aerolvm-system":
+							case sub["kind"] == "ServiceAccount" && sub["name"] == gatewayAcct && sub["namespace"] == "aerolvm-system" &&
+								reflect.DeepEqual(rule["resourceNames"], []any{rootMap}) && reflect.DeepEqual(rule["verbs"], []any{"get", "update"}):
+							default:
+								t.Errorf("%s %v lets %v write ConfigMaps in the workers' namespace: %v", kind, dig(b, "metadata")["name"], sub, rule)
+							}
+						}
+					}
+				}
+			}
+			// The two writers above, and nothing hid them from the check.
+			if checked != 2 {
+				t.Fatalf("%d subjects may write the root ConfigMap, want the gateways' and the operator's", checked)
+			}
+		})
+	}
 }
 
 // sandboxd starts as the gateway the operator makes from the remote
@@ -451,6 +665,9 @@ func TestChartGatewaySignerReachesSandboxd(t *testing.T) {
 	}
 	if cfg.ClusterGatewaySignerSecret != signerSecret || !cfg.ClusterOrchestratorRemote {
 		t.Fatalf("signer Secret %q, remote %v", cfg.ClusterGatewaySignerSecret, cfg.ClusterOrchestratorRemote)
+	}
+	if cfg.ClusterGatewayRootConfigMap != rootMap || !slices.Equal(cfg.ClusterGatewayRootNamespaces, []string{workerNS}) || cfg.GatewayRootFile != "/etc/aerolvm/gateway-root/roots" {
+		t.Fatalf("root ConfigMap %q in %v, root file %q", cfg.ClusterGatewayRootConfigMap, cfg.ClusterGatewayRootNamespaces, cfg.GatewayRootFile)
 	}
 }
 

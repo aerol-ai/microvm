@@ -25,12 +25,36 @@ metadata:
   annotations:
     helm.sh/resource-policy: keep
 type: Opaque
+{{- range $rootNS := list $ns $.Values.cluster.workerNamespace }}
+---
+# The gateways' root (#2004): the public half of the key that signs every
+# key the gateways hand the workers. The data ring signed them before, and
+# every worker holds the data ring, so any worker could add a key every
+# other node took. The gateways write the root here (data key "roots");
+# every gateway and worker mounts this ConfigMap read-only, one in each
+# namespace since a pod mounts only its own namespace's, and takes only
+# what that root signed. Helm writes no data: an upgrade keeps what the
+# gateways wrote, and the keep policy leaves it on uninstall. Only the
+# gateways' account may update it, and every change of the root pages
+# (SandboxdGatewayRootChanged).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "aerolvm.gatewayRootConfigMap" $ }}
+  namespace: {{ $rootNS }}
+  labels:
+    {{- include "aerolvm.labels" $ | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+{{- end }}
 ---
 # The gateways' one right on it: read and update this Secret by name. No
 # list, watch, create or delete, and no other Secret. A worker's account is
-# bound to nothing here. With an identity file, also read its ConfigMap by
-# name: the gateways sign each change to it as the next approved version
-# (Phase 4i, #2168), and read it through the API, not each pod's mount.
+# bound to nothing here. Read and update the root ConfigMap by name, to
+# publish the root (#2004). With an identity file, also read its ConfigMap
+# by name: the gateways sign each change to it as the next approved
+# version (Phase 4i, #2168), and read it through the API, not each pod's
+# mount.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -42,6 +66,10 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     resourceNames: [{{ $secret | quote }}]
+    verbs: ["get", "update"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ include "aerolvm.gatewayRootConfigMap" . | quote }}]
     verbs: ["get", "update"]
   {{- if include "aerolvm.identityFileOn" . }}
   - apiGroups: [""]
@@ -61,6 +89,36 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: {{ $secret }}
+subjects:
+  - { kind: ServiceAccount, name: {{ $name }}-gateway, namespace: {{ $ns }} }
+---
+# In the workers' namespace, the gateways' one right: read and update the
+# root ConfigMap there by name, which the workers mount. Nothing else
+# there, and no account of that namespace gets it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "aerolvm.gatewayRootConfigMap" . }}
+  namespace: {{ .Values.cluster.workerNamespace }}
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ include "aerolvm.gatewayRootConfigMap" . | quote }}]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "aerolvm.gatewayRootConfigMap" . }}
+  namespace: {{ .Values.cluster.workerNamespace }}
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "aerolvm.gatewayRootConfigMap" . }}
 subjects:
   - { kind: ServiceAccount, name: {{ $name }}-gateway, namespace: {{ $ns }} }
 {{- if not .Values.cluster.agentSandboxAPI.enabled }}

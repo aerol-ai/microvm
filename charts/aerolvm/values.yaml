@@ -958,6 +958,17 @@ cluster:
       # lab on one machine runs without them, with this set to true; its
       # nodes then join with tokens from the orchestrator.
       insecureNoRolePins: false
+      # The gateways' root (#2004). The gateways sign every sandbox-token,
+      # cloud-identity and approval key they hand the workers with a root
+      # key only they hold, and publish its public half to the ConfigMap
+      # <cluster.name>-gateway-root (in this namespace and the workers').
+      # Every gateway and worker mounts it read-only and takes only keys
+      # that root signed. Leave it on. false is an emergency stop only, for
+      # a suspected gateway compromise: it removes the mount, the workers
+      # then take no gateway key at all, and every sandbox token and
+      # cloud-identity token the gateways sign stops working until it is on
+      # again (setup/runbooks/secrets-and-audit.md, "Gateway root").
+      gatewayRootPin: true
       # A cert-manager issuer your root signs CA certificates with, such as
       # { kind: ClusterIssuer, name: bank-root }. Once a year the cell asks
       # to renew the sub-CA your root signed for its orchestrator: 60 days

@@ -1684,13 +1684,40 @@ runbook:
 ## SandboxdGatewayKeysRefused
 
 **What it means.** A gateway or worker refused signed key entries or a
-revoked-token list the data ring did not sign, two keys under one key id,
-or dropped revocations from a full list. This alert is the same rule as
-in `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
-runbook: [Gateway keys refused](secrets-and-audit.md#gateway-keys-refused).
+revoked-token list that no gateway root it pins signed, two keys under one
+key id, or dropped revocations from a full list. This alert is the same
+rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name
+and its runbook:
+[Gateway keys refused](secrets-and-audit.md#gateway-keys-refused).
 
-**Check.** Read the node's ring with `sandboxd key status` and compare it
-with the gateways'.
+**Check.** Compare the node's mounted root,
+`/etc/aerolvm/gateway-root/roots` in its `agent` container, with the
+ConfigMap `<cluster.name>-gateway-root` in the gateways' namespace.
+
+## SandboxdGatewayRootChanged
+
+**What it means.** A signer gateway wrote over a root ConfigMap
+(`<cluster.name>-gateway-root`) that listed something other than the root
+in its signer Secret: the Secret lost its root, or someone else wrote the
+ConfigMap. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Gateway root changed](secrets-and-audit.md#gateway-root-changed).
+
+**Check.** Read the gateways' log for `gateway root:`, and the API
+server's audit log for writes to the ConfigMap in the gateways' and the
+workers' namespaces.
+
+## SandboxdGatewayRootMissing
+
+**What it means.** A gateway or worker of a remote cell has had no gateway
+root for 10 minutes, so it takes no gateway key and gateway-signed tokens
+fail on it. A new install has no root for only a few minutes, so it does
+not page. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Gateway root missing](secrets-and-audit.md#gateway-root-missing).
+
+**Check.** `kubectl -n <namespace> get configmap <cluster.name>-gateway-root -o yaml`
+in the node's namespace: it must list one `ed25519:` line.
 
 ## SandboxdTokenRecordRefused
 

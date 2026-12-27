@@ -216,7 +216,7 @@ func TestStoreNeverReadsUnreadableAsEmpty(t *testing.T) {
 func TestStoreNewerState(t *testing.T) {
 	ctx := context.Background()
 	ring := dataRing(t)
-	plain := fmt.Sprintf(`{"version":%d,"generation":3,"token_keys":[{"id":1073741826,"seed":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","created":1800000000}],"future":{}}`, StateVersion+1)
+	plain := fmt.Sprintf(`{"version":%d,"generation":3,"root":{"seed":"KCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCg=","created":1800000000},"token_keys":[{"id":1073741826,"seed":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","created":1800000000}],"future":{}}`, StateVersion+1)
 	sealed, err := ring.EncryptWithAAD([]byte(plain), stateAAD("aerolvm/t-gateway-signer"))
 	if err != nil {
 		t.Fatal(err)

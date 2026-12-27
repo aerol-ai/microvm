@@ -213,6 +213,11 @@ func (g *Signer) changeLocked(ctx context.Context, f func(State, time.Time) (Sta
 	if err != nil || !changed {
 		return false, false, err
 	}
+	// Every version 5 state has a root: a change to a state an older build
+	// wrote gives it one, so a revoke never waits for a pass.
+	if next, _, err = next.withRoot(now, g.random()); err != nil {
+		return false, false, err
+	}
 	next.Version, next.Generation = StateVersion, l.State.Generation+1
 	if err := next.Validate(); err != nil {
 		return false, false, err
