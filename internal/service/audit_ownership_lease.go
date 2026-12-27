@@ -290,10 +290,15 @@ func (s *Service) validateEgressAuditBinding(ctx context.Context, sandboxID, inc
 	res, _ := resolved.(leaseResolution)
 	// Singleflight reuse is a second way to inherit a stale answer: a caller
 	// that arrived after the boundary can be handed a flight that started
-	// before it. Fail closed instead — the next event re-resolves under the
-	// current lifecycle.
+	// before it. Its answer is not used: the record is not accepted here,
+	// and the next event re-resolves under the current lifecycle. But it is
+	// not refused either (#2058). The record's dial may well have come
+	// before the boundary, under a capability that was good then, and a
+	// worker drops a refused record for good. errAuditIngestBindingRaced is
+	// a 503: the worker spills the record, and the drain keeps it under its
+	// capability, with an egress_unverified record, as for a failed read.
 	if _, _, current := leases.observe(sandboxID, time.Now()); current != res.epoch {
-		return errAuditIngestBindingStale
+		return errAuditIngestBindingRaced
 	}
 	return bindingVerdict(res.lease, incarnationID)
 }
@@ -337,6 +342,13 @@ func (s *Service) resolveAuditBinding(ctx context.Context, sandboxID string) (au
 			if held {
 				return auditOwnershipLease{incarnationID: strings.TrimSpace(inc), ownedBySelf: true, expiresAt: expiresAt}, nil
 			}
+		}
+		// In cluster mode the Noop is only ever New's stand-in: the daemon
+		// attaches its real client, or exits, before it serves sandboxes,
+		// but the ingest is already up. The Noop finds no placement, and
+		// that is not an answer (#2058).
+		if _, pending := c.(*cluster.Noop); pending {
+			return auditOwnershipLease{}, errAuditIngestClusterPending
 		}
 		// A failed read is not an answer (#2054). An agent's PlacementOf
 		// answers a timeout, a 5xx or a connection error with "not found",
