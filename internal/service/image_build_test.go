@@ -409,3 +409,24 @@ func TestBuildImageEdges(t *testing.T) {
 		t.Fatalf("refs = %q", refs)
 	}
 }
+
+// A build's output is the tenant's own (a RUN step can print a secret), so
+// no build starts with a log callback: with SB_LOG_LEVEL=debug the old
+// one wrote every output line to the node's log (#2346).
+func TestBuildImageLogsNoBuildOutput(t *testing.T) {
+	builder := &fakeBuilder{}
+	svc, _ := newBuildService(t, config.Config{}, builder)
+	for _, ctx := range []context.Context{operatorCtx(), userCtx("acme")} {
+		if _, err := svc.BuildImage(ctx, BuildImageRequest{Dockerfile: "FROM python:3.12\nRUN echo hi"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(builder.builds) != 2 {
+		t.Fatalf("builds = %d; want 2", len(builder.builds))
+	}
+	for i, req := range builder.builds {
+		if req.OnLog != nil {
+			t.Fatalf("build %d started with a log callback; its output would reach the node's log", i)
+		}
+	}
+}

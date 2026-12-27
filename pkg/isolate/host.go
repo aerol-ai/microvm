@@ -297,6 +297,13 @@ func (h *Host) Start(ctx context.Context) error {
 		return fmt.Errorf("isolate: jail required but not realized here — refusing to spawn workerd unconfined (set SB_ISOLATE_USE_JAIL=false to run without a jail, accepting the risk): %w", err)
 	}
 	if h.cfg.Jail.Require {
+		// Before anything is built: with fs.suid_dumpable at 1 the jailed
+		// workerd would stay open to the jail user for its whole life
+		// (jailDropSafe). Not refuse's advice: the fix is the sysctl, not
+		// turning the jail off.
+		if err := jailDropSafe(); err != nil {
+			return fmt.Errorf("isolate jail: no V8 group starts: %w", err)
+		}
 		var err error
 		if realized, err = prepareJailFS(h.cfg.Jail); err != nil {
 			// A refusal may come after part of the tree was linked. Drop the
@@ -421,7 +428,7 @@ func (h *Host) writeConfig() error {
 	for i, s := range h.egressSocks {
 		egress[i] = h.inJail(s)
 	}
-	cfg := capnpConfig(h.inJail(h.controlSock), h.inJail(h.hostSock), egress, h.inJail(h.egressDenySock), h.cfg.GroupKey)
+	cfg := capnpConfig(h.inJail(h.controlSock), h.inJail(h.hostSock), egress, h.inJail(h.egressDenySock), h.cfg.GroupKey, h.cfg.Jail.Jitless)
 	if err := os.WriteFile(filepath.Join(h.cfg.RunDir, "config.capnp"), []byte(cfg), 0o600); err != nil {
 		return fmt.Errorf("isolate: write config: %w", err)
 	}

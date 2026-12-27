@@ -680,8 +680,9 @@ the start script, and the next `terraform apply` replaces the node.
 A jailer user that is already a system user of its own is left as it is,
 and so is a uid with no user entry. Root (uid or gid 0) is refused. In
 split sandboxd does not run as root and makes no user: it refuses to start
-Firecracker as a login user or a member of `root`, `sudo`, `wheel`,
-`admin`, `docker` or `lxd`, and the error says how to fix it.
+Firecracker as a login user, a member of `root`, `sudo`, `wheel`,
+`admin`, `docker`, `lxd`, `libvirt`, `incus-admin` or `disk`, or with the
+group of a user who can log in, and the error says how to fix it.
 
 The S3 bucket is private, SSE-encrypted, and `force_destroy = true` by
 default so `terraform destroy` doesn't fail on leftover objects. Flip

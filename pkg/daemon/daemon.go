@@ -101,6 +101,8 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
+	// Before the first line that may be DEBUG (log_level.go).
+	applyLogLevel(cfg.LogLevel, logger)
 	// First, before any slow boot step: the watchdog reads "booting" from
 	// here on instead of "connection refused" (liveness.go).
 	live := startLiveness(cfg.LivenessSocket, logger)
@@ -513,6 +515,9 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	// Wire the managed create-gate. Under Noop() this is the allow-all admitter,
 	// so the open-source build never gates a create.
 	svc.SetFleetAdmitter(cp.Admitter)
+	// The enrollment credential's renewal seam (#2300). Under Noop() it
+	// allows every renewal.
+	svc.SetCredentialRenewal(cp.CredentialRenewal)
 	dockerWarmPool := wireDockerWarmPool(ctx, cfg, logger, dockerClient, admitter)
 	if dockerWarmPool != nil {
 		defer func() { drainDockerWarmPool(dockerWarmPool, logger) }()

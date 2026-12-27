@@ -14,7 +14,11 @@ clusters on Docker. It costs nothing and touches no cloud.
 - **A firewall on B's nodes** (iptables chain `BYOC-LAB`) stands in for
   the customer's firewall. Out of B go only replies, DNS and TCP 443.
   Nothing goes to A's nodes at all. So the only way from B to A is 443
-  through the forwarders.
+  through the forwarders. DNS is let out by the port it was sent to:
+  kind sends a node's lookups on to Docker's own DNS on a high port
+  before the firewall sees them. Right after the firewall goes on, `up`
+  checks that every node still looks up names, and stops with an
+  `ENV:` message if one cannot.
 - **Dex in cell B** stands in for the customer's own identity provider.
   B's identity file names it as the issuer and makes its group
   `byoc-lab-admins` an admin. The lab signs in as Dex's one user and
@@ -89,7 +93,7 @@ ticket, Bearer values, JWTs) are blanked out of everything kept.
 
 | Step | Passes when |
 |---|---|
-| `up` | Both cells say Ready. B's operator reached A only through the API forwarder, with an enrollment token made on A. B's nodes run with B's identity file, which names Dex. |
+| `up` | Every node of both cells looks up names through its DNS once B's firewall is on (else `up` stops with an `ENV:` message). Both cells say Ready. B's operator reached A only through the API forwarder, with an enrollment token made on A. B's nodes run with B's identity file, which names Dex. |
 | `only443` | A pod in B reaches A's link, join and API through the forwarders on 443, and reaches none of A's own ports. The link forwarder logged the gateways' connections. |
 | `members` | A lists every B gateway and worker as alive. |
 | `create-exec` | A sandbox made through a B gateway runs a command. |

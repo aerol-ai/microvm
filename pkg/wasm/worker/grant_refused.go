@@ -25,7 +25,8 @@ import (
 // Why a grant was not sent: the keys of aerolvm_wasm_grant_refused_total.
 const (
 	// reasonMissing: the path is not there (ENOENT, or ENOTDIR for a name
-	// on the way that is a file). Routine: logged at DEBUG only.
+	// on the way that is a file). Routine: logged at DEBUG only, which
+	// SB_LOG_LEVEL=debug turns on in sandboxd (pkg/daemon log_level.go).
 	reasonMissing = "missing"
 	// reasonLink: a name on the path is a link (ELOOP from O_NOFOLLOW for
 	// the last name; walkOpenError for one on the way).
@@ -183,9 +184,10 @@ func grantRefused(sandboxID, path string, err error) {
 // Bound: cur holds the keys that logged this window and prev those of the
 // window before, each at most max, so 2*max keys in all: 8192 keys of a
 // sandbox id and a reason for grantRefusalKeys, well under 1 MiB. A key
-// new to a full window gets no line; the next line logged says how many
-// went that way. Counts held back further back than the window before are
-// only in the counter.
+// new to a full window gets no line, on each try; the next line logged
+// says how many lines were lost that way (lines, not keys: one key that
+// tries twice counts two). Counts held back further back than the window
+// before are only in the counter.
 type refusalLimiter struct {
 	mu     sync.Mutex
 	window time.Duration
@@ -194,7 +196,8 @@ type refusalLimiter struct {
 	// cur maps each key that logged this window to the lines it held back
 	// since; prev is the window before, read by a key's next line.
 	cur, prev map[string]int
-	// full counts the keys that got no line because cur was full.
+	// full counts the lines lost because cur was full: every try of a key
+	// cur had no room for, so a key that tries twice counts two.
 	full int
 }
 
@@ -203,8 +206,8 @@ func newRefusalLimiter(window time.Duration, max int) *refusalLimiter {
 }
 
 // allow reports whether key logs a line at now, and with it how many of
-// key's lines were held back before it and how many keys got no line
-// because the limiter was full.
+// key's lines were held back before it and how many lines, of any key,
+// were lost because the limiter was full.
 func (l *refusalLimiter) allow(key string, now time.Time) (ok bool, held, full int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

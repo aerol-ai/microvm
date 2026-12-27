@@ -137,6 +137,11 @@ type fakeAPI struct {
 	// context deadline (zero: none).
 	nodeReads    int
 	nodeDeadline time.Time
+
+	// cell answers the enrollment credential's own routes (Self,
+	// RenewToken; credential_renewal_test.go); nil answers them 404, as a
+	// cell from before them.
+	cell *fakeCell
 }
 
 // tokenCall is one token-route call, or one client made (op "client").

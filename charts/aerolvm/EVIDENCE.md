@@ -143,6 +143,7 @@ the helper.
 | Folders root writes | n/a | none the `agent` can write: see below |
 | `split-folders` (first) | absent | root with `CAP_CHOWN` only; sets five folders' owners (six with V8 isolates), then exits |
 | `workerd` (first, V8 isolates only) | absent | root with no capability; copies `workerd` from the `aerolvm` image into a volume of its own, then exits |
+| `spill-root` (first, WASM only) | absent | user 65531, the agent's, with no capability; makes the WASM workers' audit spill root the agent's alone (0700), or stops the pod if it is a link or not the agent's alone, then exits |
 
 **Folders shared with the `agent` in split.** No root process writes in a
 folder the `agent` can write. Three containers start as root: `runtime`,
@@ -150,11 +151,14 @@ folder the `agent` can write. Three containers start as root: `runtime`,
 isolates on, a fourth, `workerd`. A test in the
 AerolVM repository renders the pod and fails if any of them writes a
 volume the `agent` writes, other than the two named below, or if another
-container starts as root.
+container starts as root. With WASM on, `runtime` also mounts one folder
+of the `state` volume, the WASM spill root, read-write: the same test
+pins that mount's folder and path, and that no other container or mode
+gets it.
 
 | Volume | `agent` | Root containers | What they do there |
 |---|---|---|---|
-| `state` (sandboxd's data) | writes | `split-folders` writes; `runtime` and `egress`: not mounted | `split-folders` gives the volume's top folder to the agent, before the agent starts |
+| `state` (sandboxd's data) | writes | `split-folders` writes; with WASM on, `runtime` mounts one folder of it, `audit/wasm-spill`, and writes nothing there; `egress`: not mounted | `split-folders` gives the volume's top folder to the agent, before the agent starts. With WASM on, `spill-root` makes `audit/wasm-spill` first, as the agent. The helper opens each WASM worker's folder there, following no link, only while the spill root is the agent's alone and the folder is the agent's, in the workers' group, closed to others. It hands the open folder to the worker, which writes its spill file in it. The kubelet checks the folder is inside the volume, with links resolved, when it mounts it |
 | `run-aerolvm` (`/run/aerolvm`) | writes (ownership lease, its own sockets) | `runtime` and `egress`: read only | the supervisor reads the lease: no link followed, regular files only, size bound; the gateway dials sandboxd's lookup socket |
 | `run-runtime` (`/run/aerolvm-runtime`) | read only | `runtime` writes | the supervisor writes the cgroup parent; temporary file by `O_EXCL`, then rename |
 | `run-egress` (`/run/aerolvm-egress`) | read only | `split-folders` and `egress` write | `split-folders` gives the folder to the gateway's user (65532, 0755); the gateway makes its control socket there, and refuses a folder another user can write |

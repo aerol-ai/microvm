@@ -212,8 +212,10 @@ containers:
       (SB_CONFIDENTIAL_ENV_KEY_ARN, SB_CONFIDENTIAL_ENV_PUBLIC_KEY) must be
       the gateway's too. Neither runs a guest: the settings make no node a
       confidential host (pkg/daemon confidentialHost needs
-      firecracker-nitro). */}}
-      {{- if or (hasPrefix "SB_CLUSTER_" $k) (eq $k "SB_DEAD_OWNER_GRACE") (hasPrefix "SB_CONFIDENTIAL_" $k) (and (not $gateway) (hasPrefix "SB_PLATFORM_VOLUMES_" $k)) }}
+      firecracker-nitro). SB_LOG_LEVEL goes to every node, so debug can
+      be turned on where a runbook looks: a gateway's 421 lines, for one
+      (setup/runbooks/byoc-route-wall.md). */}}
+      {{- if or (hasPrefix "SB_CLUSTER_" $k) (eq $k "SB_DEAD_OWNER_GRACE") (eq $k "SB_LOG_LEVEL") (hasPrefix "SB_CONFIDENTIAL_" $k) (and (not $gateway) (hasPrefix "SB_PLATFORM_VOLUMES_" $k)) }}
       - { name: {{ $k }}, value: {{ $v | quote }} }
       {{- end }}
       {{- end }}

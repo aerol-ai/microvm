@@ -570,6 +570,9 @@ func TestWorkerEgressOutcome(t *testing.T) {
 		{"", "", secretAuditResultSuccess, secretAuditReasonOK, true},
 		{"success", "ok", secretAuditResultSuccess, secretAuditReasonOK, true},
 		{"failure", "host_not_allowed", secretAuditResultFailure, "host_not_allowed", true},
+		// #2315: a stopping worker's refusal is a denial, not a made-up
+		// outcome.
+		{"failure", "worker_stopping", secretAuditResultFailure, "worker_stopping", true},
 		{"failure", "made_up", "", "", false},
 		{"success", "sni_mismatch", "", "", false},
 	} {

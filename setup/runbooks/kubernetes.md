@@ -1387,6 +1387,119 @@ cert-manager to sign each server's certificate again, on the same key (a
 check that each server's certificate Secret holds the new one; to move one
 by hand: `cmctl renew -n <namespace> <server>-cert`.
 
+## AerolVMEnrollmentCredentialRenewalLate
+
+*BYOC remote cells (`cluster.orchestrator.remote`).*
+
+**What it means.** A remote cell's operator calls the control cell with
+its enrollment credential. That is an API token in the Secret
+`cluster.orchestrator.remote.enrollmentSecret`, or in
+`<cluster>-enrollment` once an enrollment token was traded for it. The
+credential ends. The operator renews it by itself once two thirds of its
+life have gone:
+
+1. It asks the control cell for the credential's successor. A retry gets
+   the same successor, so a crash or a failed write costs nothing.
+2. It writes the successor under the key `token`, and keeps each Secret's
+   other keys. With `enrollmentSecret`, it writes it first in a Secret of
+   its own, `<cluster>-credential`, then in your Secret too. With a traded
+   token, it writes it in `<cluster>-enrollment`.
+3. It uses the successor from its next pass. That first call makes the
+   control cell revoke the old credential.
+
+It takes the credential's times from the control cell, never from its own
+clock. This alert fires when the renewal is more than an hour overdue: the
+renewal is failing. An operator that restarts over and over still fires
+it, because the alert reads the last 30 minutes, not only the last value.
+
+**Check.** The AerolCluster's `EnrollmentCredential` condition says why:
+`kubectl -n <namespace> get aerolcluster <cluster> -o jsonpath='{.status.conditions[?(@.type=="EnrollmentCredential")]}'`.
+The alert's `aerolcluster_namespace` and `aerolcluster` name the cluster.
+The condition and the events name the credential by its id (`tok_...`)
+only, never the token.
+
+| Reason | What it means | Fix |
+|---|---|---|
+| `RenewalRefused` | The control plane refused the renewal (`credential_renewal_refused`), or the credential is not one that may renew (`enrollment_credential_only`). The message has the code. The operator asks again at most once an hour. | Ask Aerol: the account may be closed or suspended. |
+| `RenewalFailing` | The call or the Secret write failed. The message has the error and the time of the next try (it waits 1 minute after a failure, doubling up to an hour). | Fix what the error names: the control cell out of reach, or the operator not allowed to write the Secret. |
+| `RenewalFailing`, "the credential Secret changed during the renewal" | Someone wrote another credential in the Secret, or in `<cluster>-credential`, while the renewal ran. The operator does not write over a credential it did not write. At its next pass it uses the new one. | Nothing, if the new credential is the one you want. |
+| `RenewalFailing`, "is not the operator's" | A Secret named `<cluster>-credential` exists, and the AerolCluster does not own it. The operator keeps its copy of the credential there. | Rename or delete that Secret. The operator makes its own at the next renewal. |
+| `Refused` | The control cell no longer takes the credential. | See [AerolVMEnrollmentCredentialExpiring](#aerolvmenrollmentcredentialexpiring). |
+| `CannotRenew` (status Unknown) | The control cell does not say when the credential was made (it is older than this operator), so the operator cannot renew it. Only the page fires for it. | Upgrade the control cell, or ask Aerol for a new credential before this one ends. |
+
+Events on the AerolCluster: `EnrollmentCredentialRenewed`,
+`EnrollmentCredentialRenewalFailed`, `EnrollmentCredentialRenewalRefused`
+and `EnrollmentCredentialRefused`, each sent once for each state. With
+`enrollmentSecret` there are four more, also sent once:
+
+- `EnrollmentCredentialSecretBehind` (Normal): your Secret holds an old
+  credential, one the operator has renewed since, or one the control cell
+  refuses. The operator uses the current one, from `<cluster>-credential`.
+  See the GitOps note below.
+- `EnrollmentCredentialAdopted` (Normal): your Secret holds a new
+  credential, and the control cell takes it, so a person put it there.
+  The operator copies it to `<cluster>-credential` and uses it from its
+  next pass. Before that it checks the credential with one call: a
+  credential the control cell refuses is never used. It checks a refused
+  one again after 1 minute, then 2, 4 and so on, up to once an hour.
+- `EnrollmentCredentialRejected` (Warning): your Secret holds a credential
+  the control cell takes, but not as an enrollment credential that ends,
+  such as an admin or read-only token. The event names its kind and role,
+  never the token. The operator keeps the current credential, from
+  `<cluster>-credential`. Put an enrollment credential in your Secret, and
+  keep other tokens out of git.
+- `EnrollmentCredentialMirrorFailed` (Warning): the renewal wrote the
+  successor in `<cluster>-credential`, but not in your Secret. The event
+  has the error. The operator goes on from `<cluster>-credential`. Fix the
+  error if you want your Secret to hold the current credential.
+
+**GitOps.** A tool such as Argo CD, Flux or External Secrets may manage
+the Secret that `enrollmentSecret` names. After each renewal it puts back
+the credential that git holds, which no longer works. That is safe: the
+operator keeps the current credential in `<cluster>-credential` and uses
+that one. The Secret belongs to the AerolCluster, so it goes when the
+AerolCluster goes: back it up with your other Secrets, again after each
+renewal. **Do not delete `<cluster>-credential`.** Without it,
+the operator reads your Secret again, and the old credential there is
+refused. To give the cell a new credential, put it in your Secret (or in
+git): the operator takes it once the control cell does. An old credential
+the tool puts back is refused there, so the operator never takes it, however
+many renewals ago it was replaced.
+
+## AerolVMEnrollmentCredentialExpiring
+
+*BYOC remote cells (`cluster.orchestrator.remote`).*
+
+**What it means.** The remote cell's enrollment credential ends within 7
+days, or the control cell already refused it. (Then the operator shows the
+time of the refusal as the credential's end.) Once the credential ends,
+the operator can no longer call the control cell: no upgrades, no
+certificate renewals and no new nodes, and every reconcile fails. A
+credential with a life under 21 days does not page while its renewal is
+still ahead. A refusal pages about 20 minutes after it starts: the alert
+waits until the last 15 minutes hold only the refusal, then 5 minutes more.
+The operator reads a refused credential again after 1 minute (then 2, 4, 8
+and 10), so a refusal that clears does not page.
+
+**Check.** The `EnrollmentCredential` condition, as in
+[AerolVMEnrollmentCredentialRenewalLate](#aerolvmenrollmentcredentialrenewallate).
+
+**Fix.**
+
+- **`RenewalRefused` or `RenewalFailing`.** Fix the cause as above. The
+  operator renews at its next try.
+- **`Refused`, or the credential has ended.** The control cell revoked
+  the credential, it ended, or another holder of a copy used its
+  successor first. Ask Aerol for a new enrollment credential. Put it in
+  the Secret the condition names, under the key `token`:
+  `kubectl -n <namespace> create secret generic <secret> --from-literal=token=<credential> --dry-run=client -o yaml | kubectl apply -f -`.
+  If the Secret has other keys (`<cluster>-enrollment` can hold
+  `ca.crt`), use `kubectl edit` instead and change `token` only. The
+  operator reads it at its next pass, and the condition goes back to
+  `Valid`. With `enrollmentSecret`, the operator first checks it with the
+  control cell, then copies it to `<cluster>-credential` (an
+  `EnrollmentCredentialAdopted` event) and uses it from its next pass.
+
 ## SandboxdEdgeCertExpiring
 
 The per-instance version of
@@ -1446,11 +1559,12 @@ Then follow the runbook above.
 
 **What it means.** A worker pod could not read a WASM sandbox's placement
 to check its egress audit records. The WASM worker that sent them has no
-spill folder, so it dropped those records. On Kubernetes that is every
-WASM worker in privilege mode `split`: the root helper's container cannot
-see the audit folder
-([#2273](https://github.com/aerol-ai/microvm/issues/2273)). In privilege
-mode `single` workers have a spill folder, and those records are kept.
+spill folder, so it dropped those records. A worker with a spill folder
+keeps them, and sandboxd adds them to the log later. On Kubernetes, WASM
+workers have a spill folder in both privilege modes. In `split`, the
+`spill-root` init container makes the spill root before the pod's other
+containers start, and the `runtime` container mounts it
+([#2273](https://github.com/aerol-ai/microvm/issues/2273)).
 This alert is the same rule as in `setup/prometheus/sandboxd-alerts.yml`,
 so it keeps that name and its runbook:
 [Egress records lost](secrets-and-audit.md#egress-records-lost-sandboxdauditegressrecordslost).

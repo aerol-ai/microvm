@@ -581,45 +581,66 @@ func (r *ClusterReconciler) recordShape(c *v1.AerolCluster) {
 //
 // A cell that traded an enrollment token reads both from the Secret the
 // trade wrote (EnrollmentCredentialSecret); a caBundleSecret given in the
-// spec still wins for the bundle.
+// spec still wins for the bundle. A cell given its credential in
+// enrollmentSecret reads the operator's copy of it once a renewal wrote
+// one (credential_copy.go).
 func remoteCredentials(ctx context.Context, rd client.Reader, c *v1.AerolCluster) (Credentials, error) {
+	cred, _, err := remoteCredential(ctx, rd, c)
+	return cred, err
+}
+
+// remoteCredential is remoteCredentials, and where the credential came
+// from, for the renewal step.
+func remoteCredential(ctx context.Context, rd client.Reader, c *v1.AerolCluster) (Credentials, credSource, error) {
 	ro := remoteOrchestrator(c)
 	name := ro.EnrollmentSecret.Name
 	if enrollmentMode(c) {
 		name = EnrollmentCredentialSecret(c.Name)
 	}
 	var s corev1.Secret
-	if err := rd.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: name}, &s); err != nil {
+	err := rd.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: name}, &s)
+	tok := ""
+	if err == nil {
+		tok = strings.TrimSpace(string(s.Data[EnrollmentTokenKey]))
+	}
+	var src credSource
+	if !enrollmentMode(c) {
+		if own, ok := copiedToken(ctx, rd, c); ok {
+			// The copy stands in for a person's Secret that is missing.
+			tok, src = chooseCredential(tok, own)
+			err = nil
+		}
+	}
+	if err != nil {
 		if enrollmentMode(c) && apierrors.IsNotFound(err) && c.Status.Enrollment != nil && c.Status.Enrollment.State == string(enrollwire.StateLinked) {
 			// Linked: the token is spent and no trade brings it back.
-			return Credentials{}, fmt.Errorf("the enrollment credential: %w. The enrollment token it was traded for is spent: restore Secret %s from your backup, or ask Aerol for a new enrollment credential and put it there under key %q", err, name, EnrollmentTokenKey)
+			return Credentials{}, src, fmt.Errorf("the enrollment credential: %w. The enrollment token it was traded for is spent: restore Secret %s from your backup, or ask Aerol for a new enrollment credential and put it there under key %q", err, name, EnrollmentTokenKey)
 		}
-		return Credentials{}, fmt.Errorf("the enrollment credential: %w", err)
+		return Credentials{}, src, fmt.Errorf("the enrollment credential: %w", err)
 	}
-	tok := strings.TrimSpace(string(s.Data[EnrollmentTokenKey]))
 	if tok == "" {
-		return Credentials{}, fmt.Errorf("secret %s has no %q", name, EnrollmentTokenKey)
+		return Credentials{}, src, fmt.Errorf("secret %s has no %q", name, EnrollmentTokenKey)
 	}
 	cred := Credentials{Token: tok}
 	if enrollmentMode(c) && ro.CABundleSecret == nil && len(s.Data[CABundleKey]) > 0 {
 		pool := x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(s.Data[CABundleKey]) {
-			return Credentials{}, fmt.Errorf("secret %s holds no PEM certificate under %q", name, CABundleKey)
+			return Credentials{}, src, fmt.Errorf("secret %s holds no PEM certificate under %q", name, CABundleKey)
 		}
 		cred.CABundle = string(s.Data[CABundleKey])
 	}
 	if ref := ro.CABundleSecret; ref != nil {
 		var ca corev1.Secret
 		if err := rd.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: ref.Name}, &ca); err != nil {
-			return Credentials{}, fmt.Errorf("the orchestrator's CA bundle: %w", err)
+			return Credentials{}, src, fmt.Errorf("the orchestrator's CA bundle: %w", err)
 		}
 		pool := x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(ca.Data[CABundleKey]) {
-			return Credentials{}, fmt.Errorf("secret %s holds no PEM certificate under %q", ref.Name, CABundleKey)
+			return Credentials{}, src, fmt.Errorf("secret %s holds no PEM certificate under %q", ref.Name, CABundleKey)
 		}
 		cred.CABundle = string(ca.Data[CABundleKey])
 	}
-	return cred, nil
+	return cred, src, nil
 }
 
 // orchestratorFile is a remote gateway's orchestrator file, as sandboxd

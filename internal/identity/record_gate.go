@@ -287,5 +287,6 @@ func (g *recordGate) retain(rows map[string]TokenRecord) {
 func sameRecord(a, b TokenRecord) bool {
 	return a.ID == b.ID && a.Name == b.Name && a.Role == b.Role && a.OwnerRef == b.OwnerRef &&
 		a.CreatedBy == b.CreatedBy && a.CreatedAt.Equal(b.CreatedAt) && a.ExpiresAt.Equal(b.ExpiresAt) &&
-		a.Version == b.Version && bytes.Equal(a.SecretHash, b.SecretHash) && bytes.Equal(a.Signed, b.Signed)
+		a.Version == b.Version && bytes.Equal(a.SecretHash, b.SecretHash) && bytes.Equal(a.Signed, b.Signed) &&
+		a.FirstUsedAt.Equal(b.FirstUsedAt) && a.RenewedFrom == b.RenewedFrom
 }

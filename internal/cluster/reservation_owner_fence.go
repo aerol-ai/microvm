@@ -47,7 +47,7 @@ import (
 // reservationOwnerFenceFSMOpsVersion: opReserve honours RenewOnly and
 // opPlace honours RefuseOtherOwnerReservation. A placeholder that moves to
 // the next free version when it merges.
-const reservationOwnerFenceFSMOpsVersion = 51
+const reservationOwnerFenceFSMOpsVersion = 52
 
 // ErrReservationRenewUnavailable answers a renew before every server
 // applies it: the caller keeps the reservation's first expiry, as before

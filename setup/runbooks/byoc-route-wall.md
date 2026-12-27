@@ -136,12 +136,24 @@ each try, the new connections reach this gateway's own site again.
    on the gateway pod's loopback, as one through `kubectl port-forward`
    does, always goes to the gateway's own site, never to a worker. Test
    from a pod in the cluster, at the gateway Service, instead.
-2. With `SB_LOG_LEVEL=debug` on the gateway, each `421` logs `ingress
-   host answered 421` with the host and the owner node the index gave.
-   Check that the owner node the line names is alive in the gateway's
-   own gossip (see the section above). At debug level, outside traffic
-   gets one log line per `421`, so set the level back to `info` when you
-   are done.
+2. Turn on debug logs on the gateway. sandboxd reads `SB_LOG_LEVEL`
+   only when it starts.
+   - On Kubernetes, set `worker.extraEnv.SB_LOG_LEVEL: debug` in the
+     chart's values and upgrade. This one setting also reaches the
+     servers and gateways. A pod reads it only when it is made, and the
+     upgrade replaces no pod. So delete the gateway pods one at a time,
+     each after the last one's replacement says `Serving`; the operator
+     makes each again with debug on. Other pods keep their level until
+     they are replaced.
+   - On a host, put `SB_LOG_LEVEL=debug` in `/etc/sandboxd/sandboxd.env`
+     and restart sandboxd.
+   - On a managed build, see microvm-billing#34.
+
+   Each `421` then logs `ingress host answered 421` with the host and the
+   owner node the index gave. Check that the owner node the line names is
+   alive in the gateway's own gossip (see the section above). At debug
+   level, outside traffic gets one log line per `421`, so set the level
+   back to `info` when you are done, the same way.
 
 ## Served only by the orchestrator (no alert)
 

@@ -275,8 +275,9 @@ func TestNodeSetupFailing(t *testing.T) {
 }
 
 // TestSetupFailingNamesAnyInitContainer: past failAfter, any init
-// container in a crash loop is named (split mode's split-folders and
-// workerd as well as the setup container), with its last exit; a main
+// container in a crash loop is named (split mode's split-folders,
+// spill-root and workerd as well as the setup container), with its last
+// exit; a main
 // container's crash loop is not setup, but its image pull is.
 func TestSetupFailingNamesAnyInitContainer(t *testing.T) {
 	created := time.Now()
@@ -302,6 +303,10 @@ func TestSetupFailingNamesAnyInitContainer(t *testing.T) {
 		{"workerd, with the last line it left", 10 * time.Minute,
 			[]corev1.ContainerStatus{crash("workerd", 1, "copying\ninstall: cannot stat '/usr/local/bin/workerd': No such file or directory\n")}, nil,
 			"workerd: CrashLoopBackOff (exit 1: install: cannot stat '/usr/local/bin/workerd': No such file or directory) back-off 5m0s restarting failed container=workerd"},
+		// spill-root's refusal (#2273), as sandboxd spill-root prints it.
+		{"spill-root, refusing a link", 10 * time.Minute,
+			[]corev1.ContainerStatus{crash("spill-root", 1, "spill-root: /var/lib/sandboxd/audit/wasm-spill is a link; sandboxd makes a folder there: remove the link, and check what wrote it\n")}, nil,
+			"spill-root: CrashLoopBackOff (exit 1: spill-root: /var/lib/sandboxd/audit/wasm-spill is a link; sandboxd makes a folder there: remove the link, and check what wrote it) back-off 5m0s restarting failed container=spill-root"},
 		{"not yet failAfter", time.Minute, []corev1.ContainerStatus{crash("split-folders", 1, "")}, nil, ""},
 		{"an init container that runs", 10 * time.Minute, []corev1.ContainerStatus{{Name: "workerd",
 			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}, nil, ""},

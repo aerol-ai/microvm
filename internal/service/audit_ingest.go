@@ -113,6 +113,9 @@ var workerDenialReasons = map[string]bool{
 	"ip_not_allowed":   true,
 	"blocked_ip":       true,
 	"sni_mismatch":     true,
+	// worker_stopping: the worker was stopping and refused every new
+	// connection, so none went out unrecorded (#2315).
+	"worker_stopping": true,
 }
 
 // workerEgressOutcome validates a worker-reported outcome: ("", "") is a

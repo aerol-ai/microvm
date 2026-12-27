@@ -44,12 +44,12 @@ func TestWorkerEgressLossMarkers(t *testing.T) {
 			run: func(t *testing.T, s *workerEgressSpiller) {
 				prev := workerEgressSpill.Swap(s)
 				t.Cleanup(func() { workerEgressSpill.Store(prev) })
-				full := make(chan egressAuditJob, 1)
+				full := newEgressQueue(1)
 				sendWorkerEgress(full, egressAuditJob{sandboxID: "sb-a", capability: "cap-a"})
 				sendWorkerEgress(full, egressAuditJob{sandboxID: "sb-a", capability: "cap-a"})
 				sendWorkerEgress(full, egressAuditJob{sandboxID: "sb-b", capability: "cap-b"})
-				if len(full) != 1 {
-					t.Fatalf("queue holds %d jobs, want the first", len(full))
+				if len(full.ch) != 1 || full.pending.Load() != 1 {
+					t.Fatalf("queue holds %d jobs (%d pending), want the first", len(full.ch), full.pending.Load())
 				}
 			},
 			want: []lossWant{{"sb-a", "cap-a", auditlog.LossOverflow, 1}, {"sb-b", "cap-b", auditlog.LossOverflow, 1}},

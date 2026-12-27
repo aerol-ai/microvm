@@ -1293,6 +1293,9 @@ class WhoAmI(TypedDict, total=False):
     team: str
     # When the credential stops working (RFC 3339); absent if it never does.
     expiresAt: str
+    # When the credential was made (RFC 3339): an API token's creation time.
+    # Absent for other credentials, and from servers older than this field.
+    createdAt: str
 
 
 class APIToken(TypedDict):

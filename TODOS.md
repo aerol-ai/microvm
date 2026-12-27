@@ -298,6 +298,35 @@ Every entry was re-verified against `main` at `704c9e74` on 2026-10-06.
 
 ---
 
+## Check a switch to split with WASM sandboxes running on a real VM (lab, privilege mode)
+
+- **What:** #2341 stops the WASM workers privilege mode `single` left
+  running (`aerolvm-rootd agent-folders`, `internal/rootd`
+  `StopSingleWasmWorkers`), restores their sandboxes in `split`
+  (`internal/runtime/wasm` `refuseModeChanged`), and gives each `/work`
+  the layout `split` uses (`shareSingleWorkDir`). The unit tests use real
+  processes, a real cgroup and real pidfds in a container. The systemd
+  step the `/work` fix depends on (split's `RuntimeDirectory=sandboxd`
+  gives the whole `/run/sandboxd` tree to sandboxd before the first
+  `ExecStartPre`) was checked on systemd 257 in a container, not on a
+  node's own systemd.
+- **Why:** nothing has run the whole switch on a real VM: install
+  `single` with WASM on, start WASM sandboxes (one per-sandbox worker,
+  one on a resident host, one serving a port, each with files in
+  `/work` and a spill file), then `install.sh --privilege-mode split`.
+- **Check:** `journalctl -u sandboxd` has one `stopped a WASM worker
+  privilege mode single started` line per worker, and no `may still
+  run`. `/sys/fs/cgroup/aerolvm-wasm/cgroup.procs` is empty.
+  `aerolvm_wasm_adopt_mode_changed_total` equals the number of sandboxes.
+  Each sandbox runs, its guest can write its old files and make new ones,
+  and its exposed port answers. The audit drain logs no
+  `spill_unreadable`. Run it on each OS the installer supports, since
+  each has its own systemd.
+- **Effort:** human S / CC S on the lab. **Priority:** P1, before a
+  release that ships #2341.
+
+---
+
 ## A reused sandbox ID drops the old lifetime's WASM push rows (cleanup obligations)
 
 - **What:** `finalizeStaleLocalSandbox` (`internal/service/service.go`)

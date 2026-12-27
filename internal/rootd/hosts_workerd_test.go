@@ -3,8 +3,10 @@ package rootd
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/rootd/rootdpb"
 	"github.com/aerol-ai/microvm/internal/rootpolicy"
+	"github.com/aerol-ai/microvm/pkg/hostproc"
 )
 
 // TestWorkerdHosts drives the V8 group hosts' own part with the jail's
@@ -67,8 +70,23 @@ func TestWorkerdHosts(t *testing.T) {
 		t.Fatal("a base that did not build was used")
 	}
 	// No command for a group with no whole jail.
-	if _, _, err := w.command(context.Background(), "g3", &rootdpb.SpawnHostRequest{}); !errors.As(err, &fe) || fe.code != codes.FailedPrecondition {
+	w.dropSafe = func() error { return nil }
+	if _, _, err := w.command(context.Background(), "g3", &rootdpb.SpawnHostRequest{}); !errors.As(err, &fe) || fe.code != codes.FailedPrecondition ||
+		!strings.Contains(fe.msg, "has no jail") {
 		t.Fatalf("command of an unprepared group = %v", err)
+	}
+	// Nor with fs.suid_dumpable at 1 (or unknown): the jailed workerd would
+	// stay open to the jail user for its whole life. Read at each spawn,
+	// before anything else, and the create gets the fix.
+	reads := 0
+	w.dropSafe = func() error { reads++; return fmt.Errorf("%w: set it to 0", hostproc.ErrSuidDumpable) }
+	if _, _, err := w.command(context.Background(), "g3", &rootdpb.SpawnHostRequest{}); !errors.As(err, &fe) || fe.code != codes.FailedPrecondition ||
+		fe.msg != "root helper: no V8 group starts: fs.suid_dumpable is 1: set it to 0" || reads != 1 {
+		t.Fatalf("command with fs.suid_dumpable at 1 = %v (%d reads)", err, reads)
+	}
+	if newWorkerdHosts(cfg.Workerd, cfg.LogPath).dropSafe == nil ||
+		reflect.ValueOf(newWorkerdHosts(cfg.Workerd, cfg.LogPath).dropSafe).Pointer() != reflect.ValueOf(hostproc.CheckDropSafe).Pointer() {
+		t.Fatal("the V8 hosts' dropSafe is not hostproc.CheckDropSafe")
 	}
 	for _, tc := range []struct{ in, want uint32 }{{0, 512}, {100, 100}, {512, 512}, {10000, 512}} {
 		if l, ok := w.limits(rootpolicy.HostLimits{Pids: tc.in}); !ok || l.Pids != tc.want {

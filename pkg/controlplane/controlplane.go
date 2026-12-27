@@ -81,6 +81,12 @@ type Access struct {
 	// ExpiresAt is when the presented credential stops working; zero for
 	// credentials that do not expire (the PAT, managed provider tokens).
 	ExpiresAt time.Time
+	// IssuedAt is when the presented credential was made; zero when the
+	// credential does not say. An API token sets it, so its holder can
+	// tell how much of its life is left (GET /v1/whoami): the remote
+	// cell's operator renews its enrollment credential at 2/3 of it
+	// (#2300).
+	IssuedAt time.Time
 	// MCPOnly marks a credential that is valid only on /mcp or on a forward a
 	// peer marked X-Cluster-Surface: mcp (an OAuth access token whose audience
 	// is one of an issuer's mcp_audiences, §5.14). The API edge refuses it
@@ -279,6 +285,9 @@ type Provider struct {
 	Witness        Witness
 	AuditExporter  AuditExporter
 	EnforcementFor func(FleetController) Enforcement
+	// CredentialRenewal may refuse an enrollment credential's renewal
+	// (credential_renewal.go).
+	CredentialRenewal CredentialRenewal
 }
 
 // Noop returns a Provider whose capabilities do nothing: every token is
@@ -293,6 +302,8 @@ func Noop() Provider {
 		Witness:        noopWitness{},
 		AuditExporter:  noopAuditExporter{},
 		EnforcementFor: func(FleetController) Enforcement { return noopEnforcement{} },
+		// Every renewal is allowed.
+		CredentialRenewal: noopCredentialRenewal{},
 	}
 }
 
@@ -317,6 +328,9 @@ func (p Provider) WithDefaults() Provider {
 	}
 	if p.EnforcementFor == nil {
 		p.EnforcementFor = func(FleetController) Enforcement { return noopEnforcement{} }
+	}
+	if p.CredentialRenewal == nil {
+		p.CredentialRenewal = noopCredentialRenewal{}
 	}
 	return p
 }

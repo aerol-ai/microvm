@@ -420,9 +420,9 @@ CADDY_PACKAGE_SHA256_ARMV6="cba34c8025ee631a538b78652186511e5aafa0d7cf166846c881
 # Phase 1). Upstream ships gzipped standalone binaries with no checksum
 # sidecar, so the per-arch SHA-256 is pinned here and MUST be bumped together
 # with the version — see setup/runbooks for the upgrade recipe.
-WORKERD_VERSION="v1.20260717.1"
-WORKERD_SHA256_LINUX_64="7ff61e052347ab3122c43b1e2419ccd68bd91e3c766f9770320591798e0e89a0"
-WORKERD_SHA256_LINUX_ARM64="3ef71b4a692d2705fa4db0636724409be833402f1c9b99094294a5901989680d"
+WORKERD_VERSION="v1.20261223.1"
+WORKERD_SHA256_LINUX_64="2e748c9b469139bd740d01a7ed9cadc6b54f071c5e371b72921a7efe48ac4dc6"
+WORKERD_SHA256_LINUX_ARM64="6c6e315297d1d40b2a3d663ff5f380e84d53681b67944223d21250b624b42098"
 
 # Version-pinned Firecracker for --with-firecracker, per CPU type: the
 # release, the guest kernel and its build config this script installs, and

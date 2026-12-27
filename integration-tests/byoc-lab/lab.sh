@@ -18,7 +18,8 @@
 # Steps (each prints PASS or FAIL into <state-dir>/lab.txt):
 #   up         builds the images (scripts/k8s-dev.sh with AEROL_K8S_BUILD_ONLY),
 #              makes both kind clusters and cert-manager in each, installs A,
-#              the forwarders, an enrollment token on A (role enrollment) as
+#              the forwarders, B's firewall (then stops if any node can no
+#              longer look up names), an enrollment token on A (role enrollment) as
 #              B's enrollment credential, B's own identity provider (Dex,
 #              in cell B) and B's identity file naming it, then B, and
 #              waits until both cells are Ready
@@ -625,6 +626,15 @@ edge_up() {
 # B's own nodes, pods and Services, DNS and TCP 443; nothing at all goes to
 # A's nodes. Set before B is installed, so B never had another way to A.
 # Run again, it starts the chain over.
+#
+# DNS is let out by the port it was sent to, not the port it leaves on.
+# kind points a node's resolv.conf at Docker's host address and a nat
+# OUTPUT rule sends that on to Docker's own DNS at 127.0.0.11, on a high
+# port. nat OUTPUT runs before filter OUTPUT, so a plain --dport 53 rule
+# never sees port 53: the lookup reached the final REJECT, and the node's
+# resolver got EPERM (#2352). Nothing showed until a node had to dial
+# by name again: an image pull, or the kubelet or kube-proxy dialing the
+# API server after a stall.
 firewall() {
   local node aips="" bips="" ip
   for node in $(kind get nodes --name "$A"); do aips+=" $(node_ip "$node")"; done
@@ -640,8 +650,8 @@ firewall() {
       echo 'iptables -A BYOC-LAB -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN'
       for ip in $aips; do echo "iptables -A BYOC-LAB -d $ip -j REJECT"; done
       for ip in $bips "$b_pods" "$b_services"; do echo "iptables -A BYOC-LAB -d $ip -j RETURN"; done
-      echo 'iptables -A BYOC-LAB -p udp --dport 53 -j RETURN'
-      echo 'iptables -A BYOC-LAB -p tcp --dport 53 -j RETURN'
+      echo 'iptables -A BYOC-LAB -p udp -m conntrack --ctorigdstport 53 -j RETURN'
+      echo 'iptables -A BYOC-LAB -p tcp -m conntrack --ctorigdstport 53 -j RETURN'
       echo 'iptables -A BYOC-LAB -p tcp --dport 443 -j RETURN'
       echo 'iptables -A BYOC-LAB -j REJECT'
       for c in FORWARD OUTPUT; do
@@ -652,14 +662,30 @@ firewall() {
       echo 'ip6tables -L >/dev/null 2>&1 || exit 0'
       echo 'ip6tables -N BYOC-LAB 2>/dev/null || ip6tables -F BYOC-LAB'
       echo 'ip6tables -A BYOC-LAB -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN'
-      echo 'ip6tables -A BYOC-LAB -p udp --dport 53 -j RETURN'
-      echo 'ip6tables -A BYOC-LAB -p tcp --dport 53 -j RETURN'
+      echo 'ip6tables -A BYOC-LAB -p udp -m conntrack --ctorigdstport 53 -j RETURN'
+      echo 'ip6tables -A BYOC-LAB -p tcp -m conntrack --ctorigdstport 53 -j RETURN'
       echo 'ip6tables -A BYOC-LAB -p tcp --dport 443 -j RETURN'
       echo 'ip6tables -A BYOC-LAB -j REJECT'
       for c in FORWARD OUTPUT; do
         echo "ip6tables -C $c -o eth0 -j BYOC-LAB 2>/dev/null || ip6tables -I $c 1 -o eth0 -j BYOC-LAB"
       done
     } | docker exec -i "$node" bash || die "the firewall on $node"
+  done
+}
+
+# node_dns: every node of both cells must still look up names through
+# Docker's DNS once the firewall is on. A broken node resolver stays
+# hidden while the kubelet and kube-proxy keep their API connections
+# open, and then fails steps far from its cause, so up stops here. Each
+# node asks for both control planes' names: a control plane finds its
+# own in /etc/hosts, and the other cell's name makes it ask DNS too.
+node_dns() {
+  local c node
+  for c in "$A" "$B"; do
+    for node in $(kind get nodes --name "$c"); do
+      docker exec "$node" getent hosts "$A-control-plane" "$B-control-plane" >/dev/null ||
+        die "ENV: node $node cannot look up $A-control-plane and $B-control-plane through its DNS after the firewall went on; the node's resolver is broken, so later steps would fail for this reason (#2352)"
+    done
   done
 }
 
@@ -968,6 +994,7 @@ up() {
   install_a
   edge_up
   firewall
+  node_dns
   enroll
   install_b
   step 0 "up: cell A (controlOnly) and cell B (remote, $install_mode install) are Ready"

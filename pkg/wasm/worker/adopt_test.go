@@ -14,14 +14,16 @@ import (
 	"github.com/aerol-ai/microvm/pkg/hostproc"
 )
 
-// adoptedProc is a worker process a test controls: it exits when killed.
+// adoptedProc is a worker process a test controls: it exits when killed,
+// and on SIGTERM unless ignoreTerm (a worker stuck in its last write).
 type adoptedProc struct {
-	pid    int
-	mu     sync.Mutex
-	done   chan struct{}
-	closed bool
-	sigs   []syscall.Signal
-	sigErr error
+	pid        int
+	mu         sync.Mutex
+	done       chan struct{}
+	closed     bool
+	sigs       []syscall.Signal
+	sigErr     error
+	ignoreTerm bool
 }
 
 func newAdoptedProc(pid int) *adoptedProc { return &adoptedProc{pid: pid, done: make(chan struct{})} }
@@ -34,7 +36,7 @@ func (p *adoptedProc) Signal(sig syscall.Signal) error {
 	if p.sigErr != nil {
 		return p.sigErr
 	}
-	if sig == syscall.SIGKILL {
+	if sig == syscall.SIGKILL || sig == syscall.SIGTERM && !p.ignoreTerm {
 		p.exitLocked()
 	}
 	return nil
@@ -87,11 +89,23 @@ func TestSupervisorAdoptsARunningWorker(t *testing.T) {
 	if err := s.Stop("sb-1"); err != nil {
 		t.Fatal(err)
 	}
-	if len(proc.sigs) != 1 || proc.sigs[0] != syscall.SIGKILL {
-		t.Fatalf("signals = %v, want SIGKILL", proc.sigs)
+	// #2315: SIGTERM, and the worker drains and exits by itself.
+	if len(proc.sigs) != 1 || proc.sigs[0] != syscall.SIGTERM {
+		t.Fatalf("signals = %v, want SIGTERM", proc.sigs)
 	}
 	if spawned != 0 {
 		t.Fatalf("Stop respawned the worker (%d spawns)", spawned)
+	}
+	// One that does not exit is killed by its pidfd after the grace.
+	stuck := newAdoptedProc(4343)
+	stuck.ignoreTerm = true
+	s.Adopt("sb-1", "/tmp/a.sock", stuck)
+	killed := workerStopKilled.Value()
+	if err := s.Stop("sb-1"); err != nil {
+		t.Fatal(err)
+	}
+	if len(stuck.sigs) != 2 || stuck.sigs[0] != syscall.SIGTERM || stuck.sigs[1] != syscall.SIGKILL || workerStopKilled.Value() != killed+1 {
+		t.Fatalf("signals = %v, killed count +%d; want SIGTERM then SIGKILL", stuck.sigs, workerStopKilled.Value()-killed)
 	}
 }
 

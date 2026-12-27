@@ -203,6 +203,7 @@ func TestSignTokenRecordRefuses(t *testing.T) {
 		// The cap is a contract (Q3: a year), not only a constant.
 		"a year and a second":     with(func(r *TokenRecord) { r.ExpiresAt = r.CreatedAt.Add(365*24*time.Hour + time.Second) }),
 		"an enrollment token":     with(func(r *TokenRecord) { r.Role, r.OwnerRef = controlplane.RoleEnrollment, "" }),
+		"a renewal successor":     with(func(r *TokenRecord) { r.RenewedFrom = "tok_abcdefghijkl" }),
 		"a sub-second created at": with(func(r *TokenRecord) { r.CreatedAt = r.CreatedAt.Add(time.Nanosecond) }),
 		"a sub-second expiry":     with(func(r *TokenRecord) { r.ExpiresAt = r.ExpiresAt.Add(-time.Millisecond) }),
 	}

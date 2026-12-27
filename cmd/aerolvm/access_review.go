@@ -68,11 +68,15 @@ const (
 const auditKindGap = "gap"
 
 // auditKindEgress is an egress record (internal/service's
-// secretAuditKindEgress). One with reason auditlog.LossOverflow or
-// auditlog.LossSpillWriteFailed is a WASM worker's loss record: Dropped of
+// secretAuditKindEgress). One with reason auditlog.LossOverflow,
+// auditlog.LossSpillWriteFailed or auditlog.LossWorkerStopped (#2315) is a
+// WASM worker's loss record: Dropped of
 // the sandbox's records were lost. It is filed under the sandbox (#2313),
-// where it was a gap before. A rate_limited one is not a loss: the budget
-// refused those records (reviewPrincipal.add counts them as calls).
+// where it was a gap before. A worker_stopped one with no Dropped is the
+// node's mark of a worker that ended without writing what it held
+// (#2335): records may be missing, and nobody knows how many. A
+// rate_limited one is not a loss: the budget refused those records
+// (reviewPrincipal.add counts them as calls).
 const auditKindEgress = "egress"
 
 // Read-record settings the review infers per node from the records
@@ -215,6 +219,10 @@ type reviewNode struct {
 	// Lost is how many records the node lost: its writer's gap markers,
 	// and the loss records of its WASM workers (auditKindEgress).
 	Lost int64 `json:"records_lost"`
+	// PossibleGaps is how many times a WASM worker on the node ended
+	// without writing the egress records it held (#2335). Each may have
+	// lost records, a number Lost cannot hold: nobody knows it.
+	PossibleGaps int64 `json:"possible_gaps,omitempty"`
 	// IdentityHash is the file the node's newest identity_config record in
 	// the window names; empty when it wrote none.
 	IdentityHash string `json:"identity_file_hash,omitempty"`
@@ -393,6 +401,9 @@ type reviewShare struct {
 	apiRecords int64
 	plainReads int64
 	lost       int64
+	// possibleGaps counts the node's marks of a worker that ended
+	// undrained (reviewNode.PossibleGaps).
+	possibleGaps int64
 	// identityChanges are the node's identity_config records; identityHash
 	// is the file the newest of them names, at identityAt.
 	identityChanges []reviewIdentityChange
@@ -512,8 +523,12 @@ func (s *reviewShare) observe(ev auditlog.Event) {
 		s.lost += ev.Dropped
 		return
 	case auditKindEgress:
-		if ev.Reason == auditlog.LossOverflow || ev.Reason == auditlog.LossSpillWriteFailed {
+		switch ev.Reason {
+		case auditlog.LossOverflow, auditlog.LossSpillWriteFailed, auditlog.LossWorkerStopped:
 			s.lost += ev.Dropped
+			if ev.Reason == auditlog.LossWorkerStopped && ev.Dropped == 0 {
+				s.possibleGaps++
+			}
 		}
 	case auditlog.KindAuthDenied:
 		s.refusal(ev)
@@ -761,7 +776,7 @@ func (m *reviewMerge) add(s *reviewShare) {
 		reads = readRecordsMutations
 	}
 	m.nodeReads = append(m.nodeReads, reads)
-	r.Nodes = append(r.Nodes, reviewNode{NodeReport: s.report, ReadRecords: reads, APIRecords: s.apiRecords, Lost: s.lost, IdentityHash: s.identityHash})
+	r.Nodes = append(r.Nodes, reviewNode{NodeReport: s.report, ReadRecords: reads, APIRecords: s.apiRecords, Lost: s.lost, PossibleGaps: s.possibleGaps, IdentityHash: s.identityHash})
 	r.IdentityChanges = append(r.IdentityChanges, s.identityChanges...)
 	for id, p := range s.principals {
 		if have, ok := m.principals[id]; ok {

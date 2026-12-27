@@ -6,6 +6,7 @@ import (
 	"encoding/base32"
 	"fmt"
 	"maps"
+	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
@@ -27,6 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
+	"github.com/aerol-ai/microvm/operator/internal/aerolapi"
 	"github.com/aerol-ai/microvm/pkg/edgedns"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/runtimeoffer"
@@ -137,6 +139,12 @@ type ClusterReconciler struct {
 	// dropped with the cluster (forgetSubCA).
 	subCAMu  sync.Mutex
 	subCAMem map[types.NamespacedName]*subCAMemory
+
+	// The enrollment credential renewal's memory of each remote cell
+	// (credential_renewal.go), dropped with the cluster
+	// (forgetCredential).
+	credMu  sync.Mutex
+	credMem map[types.NamespacedName]*credMemory
 }
 
 func (r *ClusterReconciler) now() time.Time {
@@ -177,6 +185,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			r.forgetEdge(req.NamespacedName)
 			r.forgetSubCA(req.NamespacedName)
 			r.forgetEnrollment(req.NamespacedName)
+			r.forgetCredential(req.NamespacedName)
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
@@ -184,6 +193,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		r.forgetEdge(req.NamespacedName)
 		r.forgetSubCA(req.NamespacedName)
 		r.forgetEnrollment(req.NamespacedName)
+		r.forgetCredential(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
 	// The shared-ring record as stored, before this pass changes it: a
@@ -317,6 +327,9 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 	remote := remoteOrchestrator(&c) != nil
 	if !remote {
+		// A cell that is not remote (or no longer) has no enrollment
+		// credential to renew: no gauge of one may page.
+		r.forgetCredential(req.NamespacedName)
 		// A remote cell's servers are elsewhere: nothing here runs init.
 		if _, err := r.ensureAdminSecret(ctx, &c); err != nil {
 			return ctrl.Result{}, err
@@ -358,6 +371,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		logger.Info("pinning release images by digest failed; retrying", "err", err.Error())
 	}
 	var cred Credentials
+	var credSrc credSource
 	if remote && enrollmentMode(&c) {
 		// The token trade comes first: until it gives the credential,
 		// nothing below can run.
@@ -376,7 +390,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 	}
 	if remote {
-		if cred, err = remoteCredentials(ctx, r.Client, &c); err != nil {
+		if cred, credSrc, err = remoteCredential(ctx, r.Client, &c); err != nil {
 			// Not there yet, most likely: the enrollment Secret comes with
 			// the customer's install. Say why on the cell.
 			r.setCondition(&c, CondOrchestratorReachable, metav1.ConditionFalse, "NoEnrollmentCredential", err.Error())
@@ -511,6 +525,11 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		logger.Info("keeping the servers' cell limits failed; retrying", "err", err)
 	}
 	r.reconcileSubCARenewal(ctx, &c, api)
+	if remote {
+		// Last of the calls: a renewal writes the successor in the
+		// Secret, and the next pass is the first to use it.
+		r.reconcileCredentialRenewal(ctx, &c, api, cred, credSrc, aerolapi.IsStatus(merr, http.StatusUnauthorized))
+	}
 	r.reportEdgeState(ctx, &c)
 	r.updateStatus(ctx, &c, nodes)
 	return ctrl.Result{RequeueAfter: 30 * time.Second}, r.Status().Update(ctx, &c)

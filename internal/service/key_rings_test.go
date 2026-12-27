@@ -156,6 +156,7 @@ var reviewedRingUses = map[string]ringUse{
 	"Service.UpkeepServerSigning":      {"control", 1, "the server signing seed: servers only"},
 	"Service.writeServerSigningRecord": {"control", 1, "the server signing seed: servers only"},
 	"Service.StartServerSigning":       {"control", 1, "the server signing seed: servers only"},
+	"Service.RenewAPIToken":            {"control", 1, "the enrollment credential's successor secret: the control cell's servers make it, every one the same"},
 	"Service.newIdentityKeyRecord":     {"shared", 1, "ring-sealed cloud-identity keys are opened by whichever node signs"},
 	"Service.openIdentityKey":          {"shared", 1, "ring-sealed cloud-identity keys are opened by whichever node signs"},
 	"Service.resealIdentityKeys":       {"shared", 1, "ring-sealed cloud-identity keys are opened by whichever node signs"},
